@@ -1115,8 +1115,8 @@ impl Lua {
     // The registry keeps the canonical FILE* metatable alive even if
     // debug.setmetatable replaces it on every currently open stream.
     pub(super) fn create_file_metatable(&mut self) -> usize {
-        let mt = self.alloc();
-        let methods = self.alloc();
+        let mt = super::Builtin::FileMeta.id();
+        let methods = super::Builtin::FileMethods.id();
         self.tables[methods] = super::TableSlot::new(|| {
             let mut table = super::Table::new();
             table.reserve_fields(7);

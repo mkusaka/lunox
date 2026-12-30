@@ -280,9 +280,90 @@ static void nested_warning(void *ud, const char *msg, int more) {
 }
 
 static int forced_cycle(lua_State *L) {
-    for (int n=1;n<=32;++n)
+    for (int n=1;n<=64;++n)
         if (lua_gc(L,LUA_GCSTEP,(size_t)0)) return n;
     return 0;
+}
+
+static void nested_collector_steps(void) {
+    /* The 19th link crosses a sweep boundary. The same root is also
+     * reachable from the bottom and must be charged only once. */
+    static const int cases[][3]={{8,18,32},{8,19,33},{96,19,9},{96,20,10}};
+    for (size_t i=0;i<sizeof(cases)/sizeof(*cases);++i) {
+        lua_State *L=luaL_newstate();
+        assert(L);
+        lua_gc(L,LUA_GCINC);
+        lua_gc(L,LUA_GCSTOP);
+        lua_gc(L,LUA_GCPARAM,LUA_GCPSTEPSIZE,cases[i][0]);
+        lua_createtable(L,1,0);
+        for (int k=0;k<cases[i][1];++k) {
+            lua_createtable(L,1,0);
+            lua_pushvalue(L,-2);
+            lua_rawseti(L,-2,1);
+            lua_remove(L,-2);
+        }
+        lua_pushvalue(L,-1);
+        for (int k=0;k<cases[i][1];++k) {
+            lua_rawgeti(L,-1,1);
+            lua_remove(L,-2);
+        }
+        lua_pushvalue(L,1);
+        lua_rawseti(L,-2,1);
+        lua_pop(L,1);
+        lua_gc(L,LUA_GCCOLLECT);
+        assert(forced_cycle(L)==cases[i][2]);
+        lua_close(L);
+    }
+}
+
+static void global_collector_steps(void) {
+    static const int cases[][3]={{8,2,15},{16,5,16},{56,19,16},{96,19,10}};
+    for (size_t i=0;i<sizeof(cases)/sizeof(*cases);++i) {
+        lua_State *L=luaL_newstate();
+        assert(L);
+        lua_gc(L,LUA_GCINC);
+        lua_gc(L,LUA_GCSTOP);
+        lua_gc(L,LUA_GCPARAM,LUA_GCPSTEPSIZE,cases[i][0]);
+        lua_createtable(L,1,0);
+        for (int k=0;k<cases[i][1];++k) {
+            lua_createtable(L,1,0);
+            lua_pushvalue(L,-2);
+            lua_rawseti(L,-2,1);
+            lua_remove(L,-2);
+        }
+        lua_setglobal(L,"tree");
+        assert(lua_gettop(L)==0);
+        lua_gc(L,LUA_GCCOLLECT);
+        assert(forced_cycle(L)==cases[i][2]);
+        assert(lua_getglobal(L,"tree")==LUA_TTABLE);
+        lua_close(L);
+    }
+}
+
+/* 21 references cross one sweep batch only for distinct strings.
+ * lua_pushstring uses the API cache, lua_pushlstring bypasses it. */
+static void string_collector_steps(void) {
+    static const char text[]="abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    for (int kind=0;kind<5;kind++) {
+        lua_State *L=luaL_newstate();
+        assert(L);
+        lua_gc(L,LUA_GCINC);
+        lua_gc(L,LUA_GCSTOP);
+        lua_gc(L,LUA_GCPARAM,LUA_GCPSTEPSIZE,8);
+        lua_createtable(L,21,0);
+        for (int k=1;k<=21;k++) {
+            if (kind==0) lua_pushlstring(L,"aaa",3);
+            else if (kind==1) lua_pushfstring(L,"aaa%d",k);
+            else if (kind==2 && k>1) lua_rawgeti(L,-1,1);
+            else if (kind==4) lua_pushstring(L,text);
+            else lua_pushlstring(L,text,sizeof(text)-1);
+            lua_rawseti(L,-2,k);
+        }
+        lua_setglobal(L,"tree");
+        lua_gc(L,LUA_GCCOLLECT);
+        assert(forced_cycle(L)==(kind==1 || kind==3 ? 14 : 13));
+        lua_close(L);
+    }
 }
 
 static void small_collector_steps(void) {
@@ -311,6 +392,9 @@ static void small_collector_steps(void) {
 
 static void collector_steps(void) {
     small_collector_steps();
+    nested_collector_steps();
+    global_collector_steps();
+    string_collector_steps();
     lua_State *L=luaL_newstate();
     assert(L);
     assert(lua_gc(L,LUA_GCINC)==LUA_GCINC);

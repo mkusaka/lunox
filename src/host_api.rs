@@ -1018,13 +1018,27 @@ impl Lua {
 
     #[cfg(target_os = "linux")]
     fn host_copy_string(&mut self, bytes: &[u8], owner: Option<&Rc<Vec<u8>>>) -> Result<i64> {
+        if let Some(wire) = self.host_try_copy_string(bytes, owner)? {
+            return Ok(wire);
+        }
+        self.host_quota_error()?;
+        Err("not enough memory".into())
+    }
+
+    // lua_pushvfstring can return NULL without raising a memory error.
+    #[cfg(target_os = "linux")]
+    pub(super) fn host_try_copy_string(
+        &mut self,
+        bytes: &[u8],
+        owner: Option<&Rc<Vec<u8>>>,
+    ) -> Result<Option<i64>> {
         let peer = self.peer.as_mut().ok_or("no host")?;
         let (wire, payload, fresh) = peer.copies.expose_bytes(bytes, owner)?;
         if fresh && !Self::host_reserve(Reply::StringCopy, wire, payload)? {
             peer.copies.forget(wire);
-            self.host_quota_error()?;
+            return Ok(None);
         }
-        Ok(wire)
+        Ok(Some(wire))
     }
 
     #[cfg(target_os = "linux")]

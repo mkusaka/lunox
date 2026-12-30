@@ -62,25 +62,28 @@ impl Lua {
         self.stderr = Some(Box::new(stream));
     }
 
-    pub(super) fn open_io(&mut self) -> usize {
-        let module = self.alloc();
-        let stdout = self.alloc();
+    pub(super) fn open_io(&mut self) {
+        use super::Builtin;
+        let module = Builtin::Io.id();
+        let stdout = Builtin::Stdout.id();
+        let stderr = Builtin::Stderr.id();
         self.stdout_id = stdout;
-        let stderr = self.alloc();
         self.readers.stderr_id = Some(stderr);
         let mt = self.create_file_metatable();
         self.install_metatable(stdout, mt);
         self.install_metatable(stderr, mt);
         self.tables[0].install_field(b"io", Value::Table(module));
-        let table: &mut super::Table = &mut self.tables[module];
-        table.reserve_fields(6);
-        table.install_field(b"stderr", Value::Userdata(stderr));
-        table.install_field(b"stdout", Value::Userdata(stdout));
-        table.install_natives(
-            "io.".len(),
-            &["io.write", "io.output", "io.flush", "io.type"],
-        );
-        module
+        self.tables[module] = super::TableSlot::new(|| {
+            let mut table = super::Table::new();
+            table.reserve_fields(6);
+            table.install_field(b"stderr", Value::Userdata(Builtin::Stderr.id()));
+            table.install_field(b"stdout", Value::Userdata(Builtin::Stdout.id()));
+            table.install_natives(
+                "io.".len(),
+                &["io.write", "io.output", "io.flush", "io.type"],
+            );
+            table
+        });
     }
 
     fn plain_text<'a>(&self, value: &'a Value, digits: &'a mut [u8; 20]) -> Option<&'a [u8]> {

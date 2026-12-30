@@ -240,12 +240,31 @@ fn fast_placement(
         && (erase || (len < entries && len < index && vacant))
 }
 
+// The dummy hash node counts as one even on an array-only table.
+#[cfg(any(feature = "c-host", kani))]
+fn traversal_charge(array: usize, nodes: usize) -> usize {
+    1 + array + 2 * nodes.max(1)
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn traversal_charge_fits_rust_capacities() {
+    let array = kani::any::<usize>();
+    let nodes = kani::any::<usize>();
+    kani::assume(array <= isize::MAX as usize / size_of::<Value>());
+    kani::assume(nodes <= isize::MAX as usize / size_of::<Entry>());
+    assert!(array <= usize::MAX / 32);
+    assert!(nodes <= usize::MAX / 64);
+    let charge = traversal_charge(array, nodes);
+    let hash = if nodes == 0 { 2 } else { 2 * nodes as u128 };
+    assert_eq!(charge as u128, 1 + array as u128 + hash);
+}
+
 impl Table {
     // Keep allocation limits and the host memory API in real Rust bytes.
     #[cfg(feature = "c-host")]
     pub(super) fn traversal_work(&self) -> usize {
-        // The dummy hash node counts as one even on an array-only table.
-        1 + self.array.capacity() + 2 * self.sparse.capacity().max(1)
+        traversal_charge(self.array.capacity(), self.sparse.capacity())
     }
 
     pub(super) fn guest_storage_bytes(&self) -> u128 {

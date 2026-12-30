@@ -1284,6 +1284,13 @@ sequence. A budget at least that large gives exact final free membership.
 For smaller budgets, the returned worklist and free lists satisfy the
 same partition required for another slice or an intervening allocation.
 
+`traversal_charge` counts one table, its array capacity and two
+units per hash node, with at least one node even for an empty table.
+Kani uses the LP64 allocation bounds of the actual `Vec<Value>` and
+`Vec<(Key, Value)>` to derive the conservative capacity limits in the
+Verus contract. Both compare the charge with untruncated arithmetic.
+The checker pins both vector element types and the capacity reads.
+
 The source-matched `advance_work` consumes a consecutive prefix from
 the supplied cursor. It advances exactly when budget and entries remain,
 including over zero-cost entries. Every earlier prefix costs strictly
@@ -1303,17 +1310,80 @@ empty worklist with outstanding transition costs.
 The proof allows positive, zero and negative signed requests. It excludes
 the generational and zero-quota full-collection branches.
 
-`planned_host_to_pause` starts at the first traversal cost. Positive
-refill credit can delay a slice, but every such call strictly reduces it.
-A slice advances the cursor or enters atomic with a positive remainder.
-Exact exhaustion at the last entry therefore requires another slice.
-The model rounds up the two fixed items, planned root count and actual
-mark candidates together in groups of twenty, then adds six transition
-batches. It passes this count and the reset credit to `host_to_pause`.
-It assumes the supplied partition is the result of the atomic mark,
-a representable total item count and no intervening allocation. It
-does not derive liveness from the cost plan or prove the cost of each
-object matches Lua.
+The `host_frontier` invariant partitions the visited IDs between
+an ordered stack and a history of paid tables. `host_seed` starts with
+only the registry ID pending. `host_discover`
+uses `BTreeSet::insert` to push only a new ID. `host_pop` transfers the
+last entry to the history without changing membership. Thus repeated
+edges and cycles cannot requeue a paid or pending ID. At exhaustion the
+set size is the history length, including both reserved IDs. These
+transitions assume representable pushes and ordered integer keys.
+
+After the registry graph drains, `host_stack_plan` records table
+variants in API stack order using the existing visited set. Repeated
+stack references and tables already reached through the registry
+are skipped.
+For a stored entry, `host_pair` offers its table key before its table
+value. It skips weak keys and weak values and suppresses the value
+behind a collectable weak key, including a function, userdata or thread.
+This is the work estimator. The collector's separate mark pass handles
+ephemeron liveness.
+
+`host_visit` composes one LIFO pop, the exact capacity charge,
+metatable discovery and all stored entries in iteration order. The
+metatable precedes the entries even on a range table, where no entries
+are scanned. The proof uses the checked weak-mode byte scan when a
+metatable is present. It assumes a snapshot of the popped table at that
+request and enough index space for all possible pushes. Later changes
+to that table are outside the snapshot. `stack_strings` proves the
+initial byte slot count cannot exceed the stack length. Each row adds
+one unit per byte key or byte value with saturation, including aliases
+and entries omitted from traversal by the weak flags. A compressed
+range adds no string slots.
+
+`host_transcript` replays a sequence of table snapshots. The next ID
+must match the top of the pending stack. The registry graph must drain
+at the stated thread boundary and the stack-rooted graph must drain
+at the end. On success the verified stream contains one capacity
+charge per distinct table and one thread charge at that boundary.
+Its string count incorporates the initial stack and every visited row,
+and the visited set size equals the number of rows. The snapshots are
+inputs. This does not establish that a real heap supplied a particular
+transcript.
+
+`planned_host_to_pause` starts with a unit restart cost. The next
+charges are registry propagation, one main thread charge and remaining
+stack-rooted tables. A positive refill credit can delay a slice, but
+every such request strictly reduces it. A slice advances a cursor,
+charges entry to atomic, or completes the plan. `propagate_charges`
+proves the terminal unit is charged exactly once, including when that
+consumes the last unit of a request.
+
+The model subtracts the thread charge from the visit count, then adds
+the distinct string count and actual mark candidates with saturation.
+The main thread offsets the first live item already paid during atomic.
+The rounded-up count in groups of twenty plus six transition batches
+feeds `host_to_pause`. This assumes the supplied partition is the result
+of the atomic mark and no intervening allocation. The estimate is limited to the observed
+strings and tables, and does not establish an exact Lua heap count.
+
+In `guest_layout.rs`, `sweep_identities` counts distinct string
+identities over all observed byte slots, separately from the guest
+storage census. Borrowed keys and shared strings of at most 40 bytes
+use content equality. Longer shared strings use the owner address.
+The two sets have disjoint tags, so equal numeric tokens cannot
+collide across them. `sweep_record` proves each insertion preserves
+membership and the combined cardinality. The checker pins the weak
+owner handles and the saturating sum. The proof takes stable identity
+tokens as input and checks the occurrence count against replayed slots.
+It assumes the tokens describe those slots and does not verify the
+lifetime semantics of Rust weak references.
+
+`checked_host_cycle` connects the two stages. On successful replay,
+the charge stream and distinct string count feed the pause proof,
+yielding exact free-list membership and no pending work. A rejected
+transcript leaves the supplied candidate and free lists unchanged.
+The rejection is a property of the proof model, not a runtime API.
 
 ## Loop optimizations and frame bounds
 

@@ -195,52 +195,66 @@ impl Lua {
 }
 
 impl Lua {
-    pub(super) fn open_package(&mut self, libraries: super::BuiltinIds, io: usize) {
-        let package = self.alloc();
-        let preload = self.alloc();
-        let loaded = self.alloc();
-        // The preloader is a native scalar without any GC references.
-        // Cached require calls need only package.loaded.
-        let searchers = self.tables.len();
-        self.tables.push(super::TableSlot::new(|| {
-            let mut table = super::Table::new();
+    pub(super) fn open_package(&mut self, command: bool) {
+        use super::{Builtin, Table, TableSlot};
+        fn loaded(command: bool) -> Table {
+            let mut cache = Table::new();
+            cache.reserve_fields(9);
+            cache.install_field(b"_G", Value::Table(0));
+            for (name, slot) in [
+                ("io", Builtin::Io),
+                ("debug", Builtin::Debug),
+                ("coroutine", Builtin::Coroutine),
+                ("package", Builtin::Package),
+                ("math", Builtin::Math),
+                ("table", Builtin::TableLib),
+                ("string", Builtin::StringLib),
+                ("utf8", Builtin::Utf8),
+            ] {
+                cache.install_field(name.as_bytes(), Value::Table(slot.id()));
+            }
+            if command {
+                cache.install_field(b"os", Value::Table(Builtin::Os.id()));
+            }
+            cache
+        }
+
+        self.tables[Builtin::Searchers.id()] = TableSlot::new(|| {
+            let mut table = Table::new();
             table.install_array([Value::Native("package.preloader")]);
             table
-        }));
-        let table: &mut super::Table = &mut self.tables[package];
-        table.reserve_fields(7);
-        for (name, id) in [
-            ("preload", preload),
-            ("loaded", loaded),
-            ("searchers", searchers),
-        ] {
-            table.install_field(name.as_bytes(), Value::Table(id));
-        }
-        let config = [std::path::MAIN_SEPARATOR_STR, "\n;\n?\n!\n-\n"].concat();
-        table.install_field(b"loadlib", Value::Native("package.loadlib"));
-        table.install_field(b"config", Value::bytes(config.into_bytes()));
-        table.install_field(b"cpath", bytes(""));
-        table.install_field(b"path", bytes("./?.lua;./?/init.lua"));
+        });
+        self.tables[Builtin::Package.id()] = TableSlot::new(|| {
+            let mut table = Table::new();
+            table.reserve_fields(7);
+            for (name, slot) in [
+                ("preload", Builtin::Preload),
+                ("loaded", Builtin::Loaded),
+                ("searchers", Builtin::Searchers),
+            ] {
+                table.install_field(name.as_bytes(), Value::Table(slot.id()));
+            }
+            let config = [std::path::MAIN_SEPARATOR_STR, "\n;\n?\n!\n-\n"].concat();
+            table.install_field(b"loadlib", Value::Native("package.loadlib"));
+            table.install_field(b"config", Value::bytes(config.into_bytes()));
+            table.install_field(b"cpath", bytes(""));
+            table.install_field(b"path", bytes("./?.lua;./?/init.lua"));
 
-        let globals: &mut super::Table = &mut self.tables[0];
-        globals.install_field(b"package", Value::Table(package));
+            table
+        });
+        self.tables[Builtin::Loaded.id()] = if command {
+            TableSlot::new(|| loaded(true))
+        } else {
+            TableSlot::new(|| loaded(false))
+        };
+        let globals: &mut Table = &mut self.tables[0];
+        globals.install_field(b"package", Value::Table(Builtin::Package.id()));
         globals.install_field(b"require", Value::Native("require"));
-        let cache: &mut super::Table = &mut self.tables[loaded];
-        cache.reserve_fields(9);
-        for (name, id) in [
-            ("_G", 0),
-            ("io", io),
-            ("debug", libraries.debug),
-            ("coroutine", libraries.coroutine),
-            ("package", package),
-            ("math", libraries.math),
-            ("table", libraries.table),
-            ("string", libraries.string),
-            ("utf8", libraries.utf8),
-        ] {
-            cache.install_field(name.as_bytes(), Value::Table(id));
-        }
-        self.modules = [package, preload, loaded];
+        self.modules = [
+            Builtin::Package.id(),
+            Builtin::Preload.id(),
+            Builtin::Loaded.id(),
+        ];
     }
 
     pub(super) fn preload_searcher(&self, name: Value) -> Values {

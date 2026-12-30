@@ -335,6 +335,19 @@ impl Lua {
 
     #[cold]
     pub(super) fn argument_detail(&self, name: &str, index: usize, detail: &[u8]) -> String {
+        self.debug_state
+            .argument_text(self.argument_parts(name, index, detail).0)
+    }
+
+    // Only a name found by searching the loaded modules is pushed onto
+    // the Lua stack. A lexical name comes directly from debug metadata.
+    #[cold]
+    pub(super) fn argument_parts(
+        &self,
+        name: &str,
+        index: usize,
+        detail: &[u8],
+    ) -> (Vec<u8>, Option<Vec<u8>>) {
         let extra = self
             .debug_state
             .locals
@@ -354,7 +367,7 @@ impl Lua {
             Some(n) => format!("bad argument #{n} to '"),
         }
         .into_bytes();
-        message.extend_from_slice(label);
+        message.extend_from_slice(crate::stdlib::option_name(label));
         if arg == Some(0) {
             message.extend_from_slice(b"' on bad self (");
         } else {
@@ -362,7 +375,8 @@ impl Lua {
         }
         message.extend_from_slice(detail);
         message.push(b')');
-        self.debug_state.argument_text(message)
+        let loaded = site.and_then(|(text, kind)| (kind == "function").then(|| text.into_owned()));
+        (message, loaded)
     }
 
     #[cold]

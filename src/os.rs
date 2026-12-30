@@ -271,18 +271,19 @@ fn os_table() -> super::Table {
 impl Lua {
     /// Standalone defaults, including the UTC calendar and command errors.
     /// Environment access and filesystem access still require separate opt-in.
+    #[inline]
     pub fn new_command() -> Self {
-        let mut lua = Self::new();
+        Self::bootstrap(true)
+    }
+
+    pub(super) fn install_command_defaults(&mut self) {
         // Both bootstrap tables have reserved capacity and no guest edits.
         // Keep the same table ID and insertion order as a later enable_os.
-        let id = lua.tables.len();
-        lua.tables.push(super::TableSlot::new(os_table));
-        lua.clock_origin = Some(Instant::now());
-        for table in [0, lua.modules[2]] {
-            lua.tables[table].install_field(b"os", Value::Table(id));
-        }
-        lua.enable_command_diagnostics();
-        lua
+        let id = super::Builtin::Os.id();
+        self.tables[id] = super::TableSlot::new(os_table);
+        self.clock_origin = Some(Instant::now());
+        self.tables[0].install_field(b"os", Value::Table(id));
+        self.enable_command_diagnostics();
     }
 }
 

@@ -224,9 +224,15 @@ for probe in ("gc-closure-delta", "gc-shared-captures", "gc-string-delta", "gc-t
     CASES[probe + "-registers"] = f"assert(load(string.dump(function() {CASES[probe]} end)))()"
 
 
-def run(binary, source):
+def lunox_args(name):
+    # These diagnostics call io.open with invalid arguments. Expose the
+    # file API in memory, without access to the host filesystem.
+    return ("--temp-files",) if name in {"script-debug-options", "script-table-sites"} else ()
+
+
+def run(binary, source, *args):
     return subprocess.run(
-        [binary, "-"],
+        [binary, *args, "-"],
         input=source.encode(),
         env={**os.environ, "LC_ALL": "C", "TZ": "UTC", "LUA_INIT": "", "LUA_INIT_5_5": ""},
         capture_output=True,
@@ -252,7 +258,7 @@ def main():
     for name, source in CASES.items():
         try:
             expected = run(options.lua, source)
-            actual = run(options.lunox, source)
+            actual = run(options.lunox, source, *lunox_args(name))
         except subprocess.TimeoutExpired:
             print(f"FAIL {name}: timed out", file=sys.stderr)
             failed += 1

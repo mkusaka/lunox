@@ -11,7 +11,7 @@ import subprocess
 import sys
 import tempfile
 
-from compat import CASES, ROOT
+from compat import CASES, ROOT, lunox_args
 
 
 def invoke(cwd, binary, data, *args, timeout=5):
@@ -26,11 +26,11 @@ def invoke(cwd, binary, data, *args, timeout=5):
     )
 
 
-def compare(cwd, tools, source):
+def compare(cwd, tools, source, *args):
     expected = invoke(cwd, tools.lua, source)
     if expected.returncode:
         raise ValueError(f"reference source exited {expected.returncode}")
-    source_run = invoke(cwd, tools.lunox, source)
+    source_run = invoke(cwd, tools.lunox, source, *args)
     if source_run.returncode or source_run.stdout != expected.stdout or source_run.stderr != expected.stderr:
         raise ValueError("Lunox source execution differs from reference")
     for mode, flags in (("debug", []), ("stripped", ["-s"])):
@@ -41,14 +41,14 @@ def compare(cwd, tools, source):
         reference = invoke(cwd, tools.lua, source, "-E", "-e", dump)
         if reference.returncode or not reference.stdout.startswith(b"\x1bLua\x55"):
             raise ValueError(f"{mode} reference compilation failed")
-        actual = invoke(cwd, tools.lunox, reference.stdout)
+        actual = invoke(cwd, tools.lunox, reference.stdout, *args)
         if actual.returncode or actual.stdout != expected.stdout or actual.stderr != expected.stderr:
             raise ValueError(f"{mode} reference chunk execution differs from source")
         result = invoke(cwd, tools.lunoxc, source, *flags, "-o", "-")
         if result.returncode or result.stderr or not result.stdout.startswith(b"\x1bLua\x55"):
             raise ValueError(f"{mode} compiler failed (exit {result.returncode})")
         for name, binary in (("lua", tools.lua), ("lunox", tools.lunox)):
-            actual = invoke(cwd, binary, result.stdout)
+            actual = invoke(cwd, binary, result.stdout, *(args if name == "lunox" else ()))
             if actual.returncode:
                 raise ValueError(f"{name} {mode} chunk exited {actual.returncode}")
             if actual.stdout != expected.stdout or actual.stderr != expected.stderr:
@@ -74,7 +74,7 @@ def main():
             parser.error("reference does not report Lua 5.5")
         for name, source in CASES.items():
             try:
-                compare(cwd, tools, source.encode())
+                compare(cwd, tools, source.encode(), *lunox_args(name))
             except (ValueError, OSError, subprocess.TimeoutExpired) as error:
                 message = str(error) if isinstance(error, ValueError) else type(error).__name__
                 print(f"FAIL {name}: {message}", file=sys.stderr)

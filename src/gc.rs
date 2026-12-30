@@ -467,6 +467,40 @@ struct HostCycle {
     costs: Vec<usize>,
     cursor: usize,
     sweep_steps: usize,
+    pending: Vec<usize>,
+    visited: BTreeSet<usize>,
+    entered: bool,
+    thread_work: Option<usize>,
+    stack_tables: Vec<usize>,
+    strings: HostStrings,
+}
+
+// A weak handle reserves the Rc allocation address across guest writes
+// without prolonging the lifetime of an exported string or its buffer.
+#[cfg(feature = "c-host")]
+#[derive(Default)]
+struct HostStrings {
+    content: BTreeSet<super::ByteKey>,
+    objects: BTreeMap<*const Vec<u8>, std::rc::Weak<Vec<u8>>>,
+}
+
+#[cfg(feature = "c-host")]
+impl HostStrings {
+    fn record(&mut self, key: super::ByteKey) {
+        if let super::ByteKey::Shared(bytes) = &key
+            && bytes.len() > 40
+        {
+            self.objects
+                .entry(Rc::as_ptr(bytes))
+                .or_insert_with(|| Rc::downgrade(bytes));
+        } else {
+            self.content.insert(key);
+        }
+    }
+
+    fn count(&self) -> usize {
+        self.content.len().saturating_add(self.objects.len())
+    }
 }
 
 #[cfg(feature = "c-host")]
@@ -837,7 +871,15 @@ impl Lua {
 
     /// As [`Lua::close`], also report an exit requested during finalization.
     /// The embedding process remains in control of termination.
+    #[inline]
     pub fn close_with_exit(mut self) -> (Vec<u8>, Option<super::ExitRequest>) {
+        self.shutdown()
+    }
+
+    // Keep the public operation consuming, but let the dispatcher borrow
+    // the existing state in place until its ordinary destructor runs.
+    #[inline(never)]
+    fn shutdown(&mut self) -> (Vec<u8>, Option<super::ExitRequest>) {
         self.exit_request = None;
         let pending = std::mem::take(&mut self.finalizers.order);
         if !self.quiet_stream_shutdown(&pending) {
@@ -1092,9 +1134,8 @@ impl Lua {
         self.sweep(usize::MAX);
     }
 
-    // Charge the registry before the main thread and visit directly
-    // rooted tables in reverse stack order. Retain costs only. The real
-    // tracing pass must use current roots after intervening guest writes.
+    // Record only arena indices. Intervening mutations are observed by
+    // the atomic trace. No slot here can retain a guest object.
     #[cfg(feature = "c-host")]
     pub(super) fn plan_host_step(&mut self, stack: &[Value], prefix: usize) {
         if self.collector.mode != Mode::Incremental
@@ -1103,26 +1144,84 @@ impl Lua {
         {
             return;
         }
-        let costs = &mut self.collector.cycle.costs;
-        costs.clear();
-        costs.extend([
-            1,
-            self.tables[self.registry].traversal_work(),
-            self.tables[0].traversal_work(),
-            prefix + stack.len() + 2,
-        ]);
-        let mut visited = BTreeSet::new();
+        let cycle = &mut self.collector.cycle;
+        // Lua restarts with the main thread and registry both gray.
+        // The registry is the newest gray root, so process it first.
+        cycle.costs.push(1);
+        cycle.visited.insert(self.registry);
+        cycle.pending.push(self.registry);
+        cycle.thread_work = Some(prefix + stack.len() + 2);
         for value in stack {
-            if let Value::Table(id) = value
-                && *id != 0
-                && *id != self.registry
-                && visited.insert(*id)
-            {
-                costs.push(self.tables[*id].traversal_work());
+            match value {
+                Value::Table(id) => cycle.stack_tables.push(*id),
+                Value::Bytes(bytes) => cycle.strings.record(super::ByteKey::Shared(bytes.clone())),
+                _ => {}
             }
         }
-        costs[4..].reverse();
-        costs.push(1); // enter atomic
+    }
+
+    // Process at most one table per indivisible propagation charge.
+    // Add edges at discovery, so aliases and cycles cost only one visit.
+    #[cfg(feature = "c-host")]
+    fn propagate_host_tables(&mut self, mut left: usize) -> bool {
+        let cycle = &mut self.collector.cycle;
+        if cycle.entered {
+            return left != 0;
+        }
+        while left != 0 {
+            let Some(id) = cycle.pending.pop() else {
+                if let Some(charge) = cycle.thread_work.take() {
+                    left = left.saturating_sub(charge);
+                    for root in cycle.stack_tables.drain(..) {
+                        if cycle.visited.insert(root) {
+                            cycle.pending.push(root);
+                        }
+                    }
+                    continue;
+                }
+                cycle.entered = true;
+                return left > 1;
+            };
+            let table = &self.tables[id];
+            left = left.saturating_sub(table.traversal_work());
+            let mut enqueue = |next: usize| {
+                if cycle.visited.insert(next) {
+                    cycle.pending.push(next);
+                }
+            };
+            let mut weak = (false, false);
+            if let Some(&mt) = self.metatables.get(&id) {
+                enqueue(mt);
+                if let Some(Value::Bytes(mode)) = self.tables[mt].get(&Key::literal(b"__mode")) {
+                    weak = edges::weak_mode(&mode);
+                }
+            }
+            if table.is_range() {
+                continue;
+            }
+            for (key, value) in table.stored_entries() {
+                // String objects are swept but never queued as gray.
+                if let Key::Bytes(bytes) = &key {
+                    cycle.strings.record(bytes.clone());
+                }
+                if let Value::Bytes(bytes) = value {
+                    cycle.strings.record(super::ByteKey::Shared(bytes.clone()));
+                }
+                let weak_key = weak.0 && Object::from_key(&key).is_some();
+                if !weak.0
+                    && let Key::Table(k) = key
+                {
+                    enqueue(k);
+                }
+                if !weak.1
+                    && !weak_key
+                    && let Value::Table(v) = value
+                {
+                    enqueue(*v);
+                }
+            }
+        }
+        false
     }
 
     // A host charge advances the next checkpoint, not the work quota.
@@ -1152,16 +1251,25 @@ impl Lua {
             c.after_atomic = Some(c.stepsize as u64);
             let (next, left) = advance_work(&c.cycle.costs, c.cycle.cursor, work);
             c.cycle.cursor = next;
-            if left == 0 {
+            if !self.propagate_host_tables(left) {
                 return false;
             }
             // Each sweep list costs at least one batch and a transition.
             // Finish the sweep before reporting a pause, even if there
             // are no unreachable objects in the Rust arena.
-            let roots = c.cycle.costs.len().saturating_sub(5);
-            c.cycle = HostCycle::default();
+            // The first surviving allgc entry is paid during atomic.
+            // The main thread balances that subtraction.
+            let ordinary = self
+                .collector
+                .cycle
+                .visited
+                .len()
+                .saturating_add(self.collector.cycle.strings.count());
+            self.collector.cycle = HostCycle::default();
             self.mark_live(false);
-            let ordinary = (2 + roots + self.collector.work.len()).div_ceil(20);
+            let ordinary = ordinary
+                .saturating_add(self.collector.work.len())
+                .div_ceil(20);
             self.collector.cycle.sweep_steps = ordinary + 6;
             return false;
         }
@@ -1200,6 +1308,19 @@ impl Lua {
         self.trace_live(full, false)
     }
     fn trace_live(&mut self, full: bool, stop_before_atomic: bool) {
+        // A first collection can precede all library access. Expose the
+        // bootstrap tables that contain other arena references before
+        // scanning. This does not root any of them or bypass weak modes.
+        use super::Builtin;
+        for slot in [
+            Builtin::StringMeta,
+            Builtin::Io,
+            Builtin::Package,
+            Builtin::Loaded,
+            Builtin::Registry,
+        ] {
+            TableSlot::force(&self.tables[slot.id()]);
+        }
         let mut queue: Vec<_> = self.exported.iter().copied().collect();
         queue.extend(self.roots.objects.iter().copied());
         for extra in &self.roots.extras {

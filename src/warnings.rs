@@ -69,26 +69,39 @@ impl Lua {
 
     pub(super) fn warn(&mut self, args: &[Value]) -> Result<Values> {
         if args.is_empty() {
-            return Err("bad argument #1 to 'warn' (string expected, got no value)".into());
+            return self.base_argument("warn", vec![], 1, Some("string"));
         }
         #[cfg(feature = "c-host")]
-        if self.warnings.forward {
-            // Validate all arguments before emitting even the first part.
-            let mut parts = Vec::with_capacity(args.len());
-            for (i, v) in args.iter().enumerate() {
-                parts.push(match v {
-                    Value::Bytes(_) => v.clone(),
-                    Value::Int(_) | Value::Float(_) => Value::bytes(render(v)),
-                    _ => return Err(self.bad_argument("warn", i + 1, "string", v)),
-                });
+        let mut parts;
+        #[cfg(feature = "c-host")]
+        let args = if self.peer.is_some() {
+            // luaL_checkstring converts each number in place before
+            // dispatching anything, even when the warning sink is off.
+            parts = args.to_vec();
+            for i in 0..parts.len() {
+                match &parts[i] {
+                    Value::Bytes(_) => {}
+                    number @ (Value::Int(_) | Value::Float(_)) => {
+                        let text = Value::bytes(render(number));
+                        #[cfg(target_os = "linux")]
+                        self.host_error_part(&text, || parts.clone())?;
+                        parts[i] = text;
+                    }
+                    _ => return self.base_argument("warn", parts, i + 1, Some("string")),
+                }
             }
-            self.host_warning(parts)?;
-            return Ok(vec![]);
-        }
+            if self.warnings.forward {
+                self.host_warning(parts)?;
+                return Ok(vec![]);
+            }
+            parts.as_slice()
+        } else {
+            args
+        };
         let mut message = Vec::new();
         for (i, v) in args.iter().enumerate() {
             if !matches!(v, Value::Bytes(_) | Value::Int(_) | Value::Float(_)) {
-                return Err(self.bad_argument("warn", i + 1, "string", v));
+                return self.base_argument("warn", args.to_vec(), i + 1, Some("string"));
             }
             if args.len() == 1
                 || self.warnings.store

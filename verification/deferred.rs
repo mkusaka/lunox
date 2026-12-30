@@ -1447,6 +1447,9 @@ verus! {
     }
     // BEGIN LOOKUP
     // pub(super) fn lookup_op(&self, base: Value, key: Value) -> Result<Operation> {
+    //     if let Value::Bytes(text) = &key {
+    //         return self.lookup_text(base, text);
+    //     }
     //     // Normalize once for all raw probes. The handler still receives
     //     // the original value, including nil, NaN and negative zero.
     //     let slot = Key::new(key.clone());
@@ -1457,6 +1460,54 @@ verus! {
     //     )
     // }
     // END LOOKUP
+
+    // BEGIN LOOKUP TEXT
+    // pub(super) fn lookup_text(&self, base: Value, text: &super::Rc<Vec<u8>>) -> Result<Operation> {
+    //     self.lookup_chain(
+    //         base,
+    //         |id| self.tables[id].get_name(text),
+    //         || Value::Bytes(text.clone()),
+    //     )
+    // }
+    // END LOOKUP TEXT
+
+    // BEGIN REGISTER FIELD
+    // Opcode::Gettabup
+    // | Opcode::Gettable
+    // | Opcode::Geti
+    // | Opcode::Getfield
+    // | Opcode::SelfOp => {
+    //     let base = if name == Opcode::Gettabup {
+    //         self.live_upvalue(r, b)?.borrow().clone()
+    //     } else {
+    //         r.read(b)?
+    //     };
+    //     let operation = match name {
+    //         Opcode::Gettable => self.lookup_op(base, r.read(c)?),
+    //         Opcode::Geti => self.lookup_op(base, Value::Int(c as i64)),
+    //         _ => {
+    //             let Some(Constant::Bytes(key)) = r.function.proto.constants.get(c)
+    //             else {
+    //                 return Err("expected short string field name".into());
+    //             };
+    //             if name == Opcode::SelfOp {
+    //                 r.write(a + 1, base.clone())?;
+    //             }
+    //             self.lookup_text(base, key)
+    //         }
+    //     }
+    //     .map_err(|err| {
+    //         if name == Opcode::Gettabup {
+    //             err
+    //         } else {
+    //             self.register_error(r, b, err)
+    //         }
+    //     })?;
+    //     if let Some(step) = r.evaluate(operation, Destination::Register(a))? {
+    //         return Ok(step);
+    //     }
+    // }
+    // END REGISTER FIELD
 
     // BEGIN LOOKUP CHAIN
     // pub(super) fn lookup_chain(
@@ -2290,7 +2341,10 @@ verus! {
 
     // BEGIN LUA NEXT
     // "next" => {
-    //     let tab = &self.tables[self.base_table(name, &args)?];
+    //     let Value::Table(id) = first else {
+    //         return self.base_argument(name, args, 1, Some("table"));
+    //     };
+    //     let tab = &self.tables[id];
     //     let key = at(&args, 1);
     //     let pair = tab.next(if key == Value::Nil {
     //         None

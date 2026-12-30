@@ -432,18 +432,21 @@ impl DebugState {
 
 impl Lua {
     pub(super) fn open_registry(&mut self) {
-        let registry = self.alloc();
-        self.registry = registry;
-        let table: &mut super::Table = &mut self.tables[registry];
-        table.reserve_fields(3);
-        for (key, value) in [
-            ("_PRELOAD", Value::Table(self.modules[1])),
-            ("_LOADED", Value::Table(self.modules[2])),
-            ("_IO_output", Value::Userdata(self.stdout_id)),
-        ] {
-            table.install_field(key.as_bytes(), value);
-        }
-        table.install_array([Value::Bool(false), Value::Table(0), Value::Thread(0)]);
+        use super::Builtin;
+        self.registry = Builtin::Registry.id();
+        self.tables[self.registry] = super::TableSlot::new(|| {
+            let mut table = super::Table::new();
+            table.reserve_fields(3);
+            for (key, value) in [
+                ("_PRELOAD", Value::Table(Builtin::Preload.id())),
+                ("_LOADED", Value::Table(Builtin::Loaded.id())),
+                ("_IO_output", Value::Userdata(Builtin::Stdout.id())),
+            ] {
+                table.install_field(key.as_bytes(), value);
+            }
+            table.install_array([Value::Bool(false), Value::Table(0), Value::Thread(0)]);
+            table
+        });
     }
 
     pub(super) fn hook_function(&self, thread: usize) -> Value {

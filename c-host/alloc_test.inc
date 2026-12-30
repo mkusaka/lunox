@@ -2432,6 +2432,258 @@ static void coroutine_diagnostics(void) {
     }
 }
 
+static void interrupted_type_error(void) {
+    static const int counts[]={3,9,9,5,5,6,3,4,5,5};
+    for (int mode=0;mode<10;++mode) {
+        Ledger state={0};
+        lua_State *L=lua_newstate(diagnostic_alloc,&state,1);
+        assert(L);
+        luaL_openselectedlibs(L,LUA_GLIBK|LUA_COLIBK,0);
+        lua_State *t=lua_newthread(L);
+        if (mode<6) {
+            lua_getglobal(t,"coroutine");
+            lua_getfield(t,-1,"resume");
+            lua_remove(t,-2);
+            lua_pushinteger(t,21);
+            lua_pushinteger(t,98);
+        } else {
+            static const char source[]="coroutine.resume(21,98)";
+            assert(!luaL_loadbuffer(t,source,sizeof(source)-1,"=w"));
+        }
+        int warmed=mode<6 ? mode : mode-6;
+        if (warmed>=1) lua_pushliteral(L,"thread expected, got number");
+        if (warmed>=2) { lua_pushliteral(L,"."); lua_pushliteral(L,"w:1: "); }
+        if (warmed>=3) lua_pushliteral(L,"coroutine.resume");
+        if (warmed>=4) lua_pushliteral(L,"");
+        int n=0;
+        state.reject_tag=mode==5 || mode==9 ? 0 : LUA_TSTRING;
+        int status=lua_resume(t,L,mode<6 ? 2 : 0,&n);
+        state.reject_tag=0;
+        assert(state.denied==(mode==5 || mode==9 ? 0u : mode==8 ? 4u : 2u));
+        assert(status==(mode==4 || mode==5 || mode==9 ? LUA_ERRRUN : LUA_ERRMEM));
+        assert(n==counts[mode] && n==lua_gettop(t));
+        assert(lua_tointeger(t,1)==21 && lua_tointeger(t,2)==98);
+        if (n>3) assert(!strcmp(lua_tostring(t,3),"thread expected, got number"));
+        if (status==LUA_ERRMEM) assert(!strcmp(lua_tostring(t,-1),"not enough memory"));
+        else assert(lua_rawequal(t,-2,-1));
+        if (mode==1 || mode==2) {
+            assert(lua_isfunction(t,4) && lua_istable(t,5));
+            assert(!strcmp(lua_tostring(t,6),"coroutine"));
+            if (mode==1) assert(lua_istable(t,7));
+            else assert(!strcmp(lua_tostring(t,7),"."));
+            assert(!strcmp(lua_tostring(t,8),"resume"));
+        }
+        if (mode>=3 && mode<=5) assert(!strcmp(lua_tostring(t,4),"coroutine.resume"));
+        if (mode==5) assert(!strcmp(lua_tostring(t,5),
+            "bad argument #1 to 'coroutine.resume' (thread expected, got number)"));
+        if (mode==8) assert(!strcmp(lua_tostring(t,4),"w:1: "));
+        if (mode==9) assert(!strcmp(lua_tostring(t,4),
+            "w:1: bad argument #1 to 'resume' (thread expected, got number)"));
+        lua_close(L);
+        assert(!state.live);
+    }
+}
+
+static int blocked_parent_resume(lua_State *L) {
+    lua_State *child=lua_tothread(L,1);
+    int n;
+    int status=lua_resume(child,L,0,&n);
+    assert(n==lua_gettop(child));
+    lua_pushinteger(L,status);
+    return 2;
+}
+
+static void blocked_close_slots(void) {
+    static const char *const calls[]={
+        "coroutine.close()", "coroutine.close(main)", "coroutine.close(main,11)",
+        "coroutine.close(main)"
+    };
+    for (int mode=0;mode<8;++mode) {
+        int i=mode%4, denied=mode>=4, parent=i==3;
+        Ledger state={0};
+        lua_State *L=lua_newstate(diagnostic_alloc,&state,1);
+        assert(L);
+        luaL_openselectedlibs(L,LUA_GLIBK|LUA_COLIBK,0);
+        lua_pushthread(L);
+        lua_setglobal(L,"main");
+        if (parent) lua_pushcfunction(L,blocked_parent_resume);
+        lua_State *t=parent ? lua_newthread(L) : L;
+        assert(!luaL_loadbuffer(t,calls[i],strlen(calls[i]),"=w"));
+        state.reject_tag=denied ? LUA_TSTRING : 0;
+        int n=0, status;
+        if (parent) {
+            assert(lua_pcall(L,1,2,0)==LUA_OK);
+            status=(int)lua_tointeger(L,-1);
+            n=lua_gettop(t);
+        } else status=lua_resume(t,L,0,&n);
+        state.reject_tag=0;
+        assert(state.denied==(denied ? 2u : 0u));
+        assert(status==(denied ? LUA_ERRMEM : LUA_ERRRUN));
+        int slots=parent ? 1 : i+1;
+        assert(n==slots+(denied ? 1 : 2) && n==lua_gettop(t));
+        assert(lua_tothread(t,1)==L && lua_tothread(t,slots)==L);
+        if (i==2) assert(lua_tointeger(t,2)==11);
+        if (denied) assert(!strcmp(lua_tostring(t,-1),"not enough memory"));
+        else {
+            assert(lua_rawequal(t,-2,-1));
+            assert(!strcmp(lua_tostring(t,-1),parent ?
+                "w:1: cannot close a normal coroutine" : "w:1: cannot close main thread"));
+        }
+        lua_close(L);
+        assert(!state.live);
+    }
+}
+
+static void base_argument_slots(void) {
+    static const char *const cases[][2]={
+        {"rawget(1)","bad argument #1 to 'rawget' (table expected, got number)"},
+        {"rawset({},7)","bad argument #3 to 'rawset' (value expected)"},
+        {"rawlen(true)","bad argument #1 to 'rawlen' (table or string expected, got boolean)"},
+        {"rawequal(nil)","bad argument #2 to 'rawequal' (value expected)"},
+        {"next()","bad argument #1 to 'next' (table expected, got no value)"},
+        {"setmetatable({})","bad argument #2 to 'setmetatable' (nil or table expected, got no value)"},
+        {"setmetatable(setmetatable({},{__metatable=false}),{})","cannot change a protected metatable"},
+        {"getmetatable()","bad argument #1 to 'getmetatable' (value expected)"},
+        {"local t={['hi\\0there']=type};t['hi\\0there']()","bad argument #1 to 'hi' (value expected)"},
+        {"local f=tonumber;f()","bad argument #1 to 'f' (value expected)"},
+        {"local f=tostring;f()","bad argument #1 to 'f' (value expected)"},
+        {"local f=assert;f()","bad argument #1 to 'f' (value expected)"}
+    };
+    for (int denied=0;denied<2;++denied) {
+        Ledger state={0};
+        lua_State *L=lua_newstate(diagnostic_alloc,&state,1);
+        assert(L);
+        luaL_openselectedlibs(L,LUA_GLIBK,0);
+        lua_State *t=lua_newthread(L);
+        lua_getglobal(t,"type");
+        int n;
+        state.reject_tag=denied ? LUA_TSTRING : 0;
+        int status=lua_resume(t,L,0,&n);
+        state.reject_tag=0;
+        assert(state.denied==(denied ? 2u : 0u));
+        assert(status==(denied ? LUA_ERRMEM : LUA_ERRRUN));
+        assert(n==lua_gettop(t) && n==(denied ? 6 : 3));
+        if (denied) {
+            assert(lua_isfunction(t,1) && lua_istable(t,2) && lua_istable(t,4));
+            assert(!strcmp(lua_tostring(t,3),"_G") && !strcmp(lua_tostring(t,5),"type"));
+            assert(!strcmp(lua_tostring(t,6),"not enough memory"));
+        } else {
+            assert(!strcmp(lua_tostring(t,1),"type") && lua_rawequal(t,2,3));
+            assert(!strcmp(lua_tostring(t,2),"bad argument #1 to 'type' (value expected)"));
+        }
+        lua_pop(L,1);
+        if (!denied) {
+            for (size_t i=0;i<sizeof(cases)/sizeof(*cases);++i) {
+                lua_State *c=lua_newthread(L);
+                assert(!luaL_loadbuffer(c,cases[i][0],strlen(cases[i][0]),"=w"));
+                assert(lua_resume(c,L,0,&n)==LUA_ERRRUN && n==lua_gettop(c));
+                assert(n>=2 && lua_rawequal(c,-2,-1));
+                const char *text=lua_tostring(c,-1);
+                assert(text && !strncmp(text,"w:1: ",5) && !strcmp(text+5,cases[i][1]));
+                if (i==6) assert(n==5 && lua_isboolean(c,3) && !lua_toboolean(c,3));
+                lua_pop(L,1);
+            }
+        }
+        lua_close(L);
+        assert(!state.live);
+    }
+}
+
+static void base_integer_slots(void) {
+    static const struct {
+        const char *call, *message;
+        int slots;
+    } cases[]={
+        {"tonumber(2,2)","bad argument #1 to 'tonumber' (string expected, got number)",5},
+        {"tonumber({},2147483648)","bad argument #1 to 'tonumber' (string expected, got table)",5},
+        {"tonumber({},'x')","bad argument #2 to 'tonumber' (number expected, got string)",5},
+        {"tonumber('1',37)","bad argument #2 to 'tonumber' (base out of range)",4},
+        {"tonumber('1',2.5)","bad argument #2 to 'tonumber' (number has no integer representation)",4},
+        {"select()","bad argument #1 to 'select' (number expected, got no value)",3},
+        {"select(false)","bad argument #1 to 'select' (number expected, got boolean)",4},
+        {"select(-5,1)","bad argument #1 to 'select' (index out of range)",4},
+        {"select(2.5)","bad argument #1 to 'select' (number has no integer representation)",3},
+        {"error('e',false)","bad argument #2 to 'error' (number expected, got boolean)",5},
+        {"error('e',1.1)","bad argument #2 to 'error' (number has no integer representation)",4}
+    };
+    lua_State *L=luaL_newstate();
+    assert(L);
+    luaL_openselectedlibs(L,LUA_GLIBK,0);
+    for (size_t i=0;i<sizeof(cases)/sizeof(*cases);++i) {
+        lua_State *t=lua_newthread(L);
+        assert(!luaL_loadbuffer(t,cases[i].call,strlen(cases[i].call),"=w"));
+        int n;
+        assert(lua_resume(t,L,0,&n)==LUA_ERRRUN && n==lua_gettop(t));
+        assert(n==cases[i].slots && lua_rawequal(t,-2,-1));
+        const char *text=lua_tostring(t,-1);
+        assert(text && !strncmp(text,"w:1: ",5) && !strcmp(text+5,cases[i].message));
+        lua_pop(L,1);
+    }
+    assert(!luaL_dostring(L,"assert(tonumber('ff','16')==255 and tonumber('10',nil)==10); "
+        "assert(select('2',false,3)==3 and select('#x',false,3)==2)"));
+    lua_close(L);
+}
+
+typedef struct {
+    lua_State *thread;
+    int count, total;
+} WarningParts;
+
+static void converted_warning(void *ud,const char *message,int more) {
+    WarningParts *parts=ud;
+    assert(parts->count<parts->total);
+    const char *expected=parts->count==0 ? "42361" :
+        parts->total==2 ? "71865" : parts->count==1 ? "ab" : "7.5";
+    assert(!strcmp(message,expected));
+    assert(lua_gettop(parts->thread)==parts->total);
+    for (int i=1;i<=parts->total;++i) assert(lua_type(parts->thread,i)==LUA_TSTRING);
+    ++parts->count;
+    assert(more==(parts->count<parts->total));
+}
+
+static void warning_quota(void) {
+    static const char *const cases[]={
+        "warn()", "warn('a',false)", "warn('a',42361)", "warn(42361,false)",
+        "warn(42361,71865)", "warn(42361,71865)", "warn(42361,71865)",
+        "warn(42361,'ab\\0de',7.5)"
+    };
+    for (int mode=0;mode<10;++mode) {
+        Ledger state={0};
+        lua_State *L=lua_newstate(diagnostic_alloc,&state,1);
+        assert(L);
+        luaL_openselectedlibs(L,LUA_GLIBK,0);
+        int i=mode<8 ? mode : mode-4;
+        if (i==5 || i==6) lua_pushliteral(L,"42361");
+        if (i==6) lua_pushliteral(L,"71865");
+        lua_State *t=lua_newthread(L);
+        WarningParts parts={t,0,i==7 ? 3 : 2};
+        if (mode<8) lua_setwarnf(L,converted_warning,&parts);
+        assert(!luaL_loadbuffer(t,cases[i],strlen(cases[i]),"=w"));
+        int n;
+        int memory=i==2 || i==4 || i==5;
+        state.reject_tag=memory || i==6 ? LUA_TSTRING : 0;
+        int status=lua_resume(t,L,0,&n);
+        state.reject_tag=0;
+        assert(state.denied==(memory ? 2u : 0u));
+        assert(status==(memory ? LUA_ERRMEM : i>=6 ? LUA_OK : LUA_ERRRUN));
+        assert(parts.count==(i>=6 ? parts.total : 0));
+        assert(n==lua_gettop(t));
+        if (memory) {
+            assert(n==3 && !strcmp(lua_tostring(t,-1),"not enough memory"));
+            assert(lua_type(t,1)==(i==4 ? LUA_TNUMBER : LUA_TSTRING));
+            assert(lua_type(t,2)==LUA_TNUMBER);
+        } else if (i<6) {
+            assert(n==(i ? 5 : 3) && lua_rawequal(t,-2,-1));
+            assert(!strcmp(lua_tostring(t,-1),i ?
+                "w:1: bad argument #2 to 'warn' (string expected, got boolean)" :
+                "w:1: bad argument #1 to 'warn' (string expected, got no value)"));
+            if (i==3) assert(lua_type(t,1)==LUA_TSTRING && !strcmp(lua_tostring(t,1),"42361"));
+        } else assert(!n);
+        lua_close(L);
+        assert(!state.live);
+    }
+}
+
 static int main_resume_events;
 
 static void main_resume_hook(lua_State *L, lua_Debug *ar) {
@@ -4593,6 +4845,11 @@ static void alloc_test(void) {
     direct_refusal_quota();
     wrapped_error_quota();
     coroutine_diagnostics();
+    interrupted_type_error();
+    blocked_close_slots();
+    base_argument_slots();
+    base_integer_slots();
+    warning_quota();
     native_error_frames();
     preserved_operands(L);
     deferred_metamethods();

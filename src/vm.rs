@@ -141,15 +141,37 @@ use storage::Table;
 
 type TableSlot = std::cell::LazyCell<Table>;
 
-// Only needed during construction. Keep the exact assigned IDs for
-// package.loaded and the string metatable without re-reading globals.
-struct BuiltinIds {
-    math: usize,
-    debug: usize,
-    string: usize,
-    coroutine: usize,
-    table: usize,
-    utf8: usize,
+// The initial arena is reserved before the first guest allocation.
+// Names for the original allocation order let lazy initializers refer
+// to other slots without capturing the VM or allocating a closure.
+// After collection a slot is an ordinary reusable table ID.
+#[derive(Clone, Copy)]
+#[repr(usize)]
+enum Builtin {
+    Math = 1,
+    Debug,
+    StringLib,
+    Coroutine,
+    TableLib,
+    Utf8,
+    StringMeta,
+    Io,
+    Stdout,
+    Stderr,
+    FileMeta,
+    FileMethods,
+    Package,
+    Preload,
+    Loaded,
+    Searchers,
+    Registry,
+    Os,
+}
+
+impl Builtin {
+    const fn id(self) -> usize {
+        self as usize
+    }
 }
 
 // A closure captures bindings at declaration, sharing the cells of those
@@ -525,13 +547,21 @@ impl Default for Lua {
 }
 
 impl Lua {
+    #[inline]
     pub fn new() -> Self {
+        Self::bootstrap(false)
+    }
+
+    // Complete the selected bootstrap in the same frame. The standalone
+    // constructor need not receive and then return a second full VM.
+    fn bootstrap(command: bool) -> Self {
         let mut lua = Self {
             modules: [0; 3],
             registry: 0,
             tables: {
                 let mut tables = Vec::with_capacity(32);
-                tables.push(TableSlot::default());
+                let slots = Builtin::Os.id() + usize::from(command);
+                tables.resize_with(slots, TableSlot::default);
                 tables
             },
             metatables: HashMap::new(),
@@ -582,34 +612,31 @@ impl Lua {
             command_diagnostics: false,
             final_script: false,
         };
-        let libraries = lua.init();
-        lua.init_string_metatable(libraries.string);
-        let io = lua.open_io();
-        lua.open_package(libraries, io);
+        lua.init();
+        lua.init_string_metatable();
+        lua.open_io();
+        lua.open_package(command);
         lua.open_registry();
+        if command {
+            lua.install_command_defaults();
+        }
         lua
     }
 
-    // Once per library during construction. Keep arena growth and field
-    // installation in a single copy, independent of the lazy initializer.
     #[inline(never)]
     fn install_library(
         &mut self,
         globals: &mut Table,
+        module: Builtin,
         name: &'static [u8],
         init: fn() -> Table,
-    ) -> usize {
-        let id = self.tables.len();
-        self.tables.push(TableSlot::new(init));
+    ) {
+        let id = module.id();
+        self.tables[id] = TableSlot::new(init);
         globals.install_field(name, Value::Table(id));
-        id
     }
 
-    fn init(&mut self) -> BuiltinIds {
-        // Only the global placeholder exists at this point. Populate it
-        // outside the arena so appending lazy libraries cannot invalidate
-        // the borrow or force another initialization check for each name.
-        debug_assert_eq!(self.tables.len(), 1);
+    fn init(&mut self) {
         let mut slot = TableSlot::default();
         let globals: &mut Table = &mut slot;
         // The original hint of 40 rounds to 64 slots for both stores.
@@ -636,8 +663,8 @@ impl Lua {
         // access, iteration or memory accounting. Initializers
         // have no VM references and cannot run guest code.
         macro_rules! library {
-            ($module:literal, $hint:literal, $($field:literal),+ $(; $finish:ident)?) => {{
-                self.install_library(globals, $module.as_bytes(), || {
+            ($slot:ident, $module:literal, $hint:literal, $($field:literal),+ $(; $finish:ident)?) => {{
+                self.install_library(globals, Builtin::$slot, $module.as_bytes(), || {
                     let mut table = Table::new();
                     table.reserve_fields($hint);
                     table.install_natives(
@@ -649,7 +676,8 @@ impl Lua {
                 })
             }};
         }
-        let math = library!(
+        library!(
+            Math,
             "math",
             32,
             "random",
@@ -678,7 +706,8 @@ impl Lua {
             "type",
             "ult"; math_constants
         );
-        let debug = library!(
+        library!(
+            Debug,
             "debug",
             16,
             "debug",
@@ -698,11 +727,13 @@ impl Lua {
             "setuservalue",
             "upvaluejoin"
         );
-        let string = library!(
-            "string", 17, "gmatch", "dump", "byte", "char", "pack", "unpack", "packsize", "format",
-            "find", "match", "gsub", "len", "lower", "rep", "reverse", "sub", "upper"
+        library!(
+            StringLib, "string", 17, "gmatch", "dump", "byte", "char", "pack", "unpack",
+            "packsize", "format", "find", "match", "gsub", "len", "lower", "rep", "reverse", "sub",
+            "upper"
         );
-        let coroutine = library!(
+        library!(
+            Coroutine,
             "coroutine",
             8,
             "create",
@@ -738,21 +769,13 @@ impl Lua {
                 "rawset",
             ],
         );
-        let table = library!(
-            "table", 8, "insert", "remove", "concat", "unpack", "pack", "move", "sort", "create"
+        library!(
+            TableLib, "table", 8, "insert", "remove", "concat", "unpack", "pack", "move", "sort",
+            "create"
         );
         globals.install_natives(0, &["type", "tonumber"]);
-        let utf8 =
-            library!("utf8", 8, "char", "codes", "codepoint", "len", "offset"; utf8_constants);
+        library!(Utf8, "utf8", 8, "char", "codes", "codepoint", "len", "offset"; utf8_constants);
         self.tables[0] = slot;
-        BuiltinIds {
-            math,
-            debug,
-            string,
-            coroutine,
-            table,
-            utf8,
-        }
     }
 
     /// Bind a Rust callback as a global Lua function.
@@ -2983,6 +3006,10 @@ impl Lua {
         expected: &str,
         value: Option<&Value>,
     ) -> String {
+        self.argument_detail(name, index, &self.base_type_detail(expected, value))
+    }
+
+    fn base_type_detail(&self, expected: &str, value: Option<&Value>) -> Vec<u8> {
         let mut detail = format!("{expected} expected, got ").into_bytes();
         match value {
             None => detail.extend_from_slice(b"no value"),
@@ -2993,21 +3020,51 @@ impl Lua {
                 _ => detail.extend_from_slice(self.diagnostic_type(v).as_bytes()),
             },
         }
-        self.argument_detail(name, index, &detail)
+        detail
     }
 
-    fn base_table(&self, name: &str, args: &[Value]) -> Result<usize> {
-        match args.first() {
-            Some(Value::Table(id)) => Ok(*id),
-            other => Err(self.base_type_error(name, 1, "table", other)),
-        }
+    // luaL_checkany reports a missing value directly. A type check also
+    // pushes a separate description and may consult an explicit __name.
+    #[cold]
+    fn base_argument(
+        &mut self,
+        name: &str,
+        args: Values,
+        index: usize,
+        expected: Option<&str>,
+    ) -> Result<Values> {
+        self.base_failure(name, args, index, expected, "value expected")
     }
 
-    fn require_values(&self, name: &str, args: &[Value], count: usize) -> Result<()> {
-        if args.len() < count {
-            return Err(self.argument_error(name, args.len() + 1, "value expected"));
+    #[cold]
+    fn base_integer_error(
+        &mut self,
+        name: &str,
+        args: Values,
+        index: usize,
+        reason: &str,
+    ) -> Result<Values> {
+        let expected = (reason == "integer expected").then_some("number");
+        self.base_failure(name, args, index, expected, reason)
+    }
+
+    #[cold]
+    fn base_failure(
+        &mut self,
+        name: &str,
+        args: Values,
+        index: usize,
+        expected: Option<&str>,
+        reason: &str,
+    ) -> Result<Values> {
+        let detail = expected.map(|kind| self.base_type_detail(kind, args.get(index - 1)));
+        let (body, _loaded) =
+            self.argument_parts(name, index, detail.as_deref().unwrap_or(reason.as_bytes()));
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if self.peer.is_some() {
+            return self.host_argument_frame(args, detail.map(|text| (index, text)), body, _loaded);
         }
-        Ok(())
+        Err(self.caller_location(self.debug_state.argument_text(body)))
     }
 
     #[inline(never)]
@@ -3019,32 +3076,58 @@ impl Lua {
                 return (dispatch.native)(self, name, args);
             }
             "command message handler" => self.command_message(first)?,
-            "tostring" if args.is_empty() => {
-                return Err("bad argument #1 to 'tostring' (value expected)".into());
+            "type" | "tonumber" | "tostring" | "assert" | "pairs" | "ipairs" | "getmetatable"
+                if args.is_empty() =>
+            {
+                return self.base_argument(name, args, 1, None);
             }
             "tostring" => self.tostring_result(first)?,
+            "tonumber" if args.get(1).is_some_and(|base| !matches!(base, Value::Nil)) => {
+                // Lua checks integer conversion first, then the input
+                // string, and only then the range of the supplied base.
+                let radix = match crate::stdlib::integer(&args[1]) {
+                    Ok(value) => value,
+                    Err(reason) => return self.base_integer_error(name, args, 2, &reason),
+                };
+                if !matches!(first, Value::Bytes(_)) {
+                    return self.base_argument(name, args, 1, Some("string"));
+                }
+                if !(2..=36).contains(&radix) {
+                    return self.base_failure(name, args, 2, None, "base out of range");
+                }
+                args[1] = Value::Int(radix);
+                return crate::stdlib::call(name, args);
+            }
             "rawequal" => {
-                self.require_values(name, &args, 2)?;
+                if args.len() < 2 {
+                    let index = args.len() + 1;
+                    return self.base_argument(name, args, index, None);
+                }
                 binary("==", first, at(&args, 1))?
             }
             "rawlen" => match first {
                 Value::Table(id) => Value::Int(self.len(id)),
                 Value::Bytes(s) => Value::Int(s.len() as i64),
-                _ => return Err(self.base_type_error(name, 1, "table or string", args.first())),
+                _ => return self.base_argument(name, args, 1, Some("table or string")),
             },
-            "getmetatable" => {
-                self.require_values(name, &args, 1)?;
-                self.metatable_of(&first)
-            }
+            "getmetatable" => self.metatable_of(&first),
             "setmetatable" => {
-                let id = self.base_table(name, &args)?;
+                let Value::Table(id) = first else {
+                    return self.base_argument(name, args, 1, Some("table"));
+                };
                 let mt = match args.get(1) {
                     Some(Value::Table(mt)) => Some(*mt),
                     Some(Value::Nil) => None,
-                    other => return Err(self.base_type_error(name, 2, "nil or table", other)),
+                    _ => return self.base_argument(name, args, 2, Some("nil or table")),
                 };
-                if self.metamethod(&first, "__metatable").is_some() {
-                    return Err("cannot change a protected metatable".into());
+                if let Some(_protected) = self.metamethod(&first, "__metatable") {
+                    let message = "cannot change a protected metatable";
+                    #[cfg(all(feature = "c-host", target_os = "linux"))]
+                    if self.peer.is_some() {
+                        args.push(_protected);
+                        return self.host_located_error(args, message.as_bytes().to_vec());
+                    }
+                    return Err(self.caller_location(message.into()));
                 }
                 if let Some(mt) = mt {
                     self.install_metatable(id, mt);
@@ -3056,7 +3139,10 @@ impl Lua {
             "error" => {
                 let level = match args.get(1) {
                     None | Some(Value::Nil) => 1,
-                    Some(v) => crate::stdlib::integer(v)?,
+                    Some(v) => match crate::stdlib::integer(v) {
+                        Ok(level) => level,
+                        Err(reason) => return self.base_integer_error(name, args, 2, &reason),
+                    },
                 };
                 return self.raise_base_error(first, level as i32);
             }
@@ -3074,9 +3160,6 @@ impl Lua {
             "assert" => {
                 if truth(&first) {
                     return Ok(args);
-                }
-                if args.is_empty() {
-                    return Err("bad argument #1 to 'assert' (value expected)".into());
                 }
                 // luaB_assert pushes the default even with an explicit
                 // second argument, then truncates to the first message.
@@ -3141,24 +3224,15 @@ impl Lua {
                 if matches!(&first, Value::Bytes(s) if s.first()==Some(&b'#')) {
                     return Ok(vec![Value::Int(n - 1)]);
                 }
-                if args.is_empty() {
-                    return Err(self.argument_error(name, 1, "number expected, got no value"));
-                }
-                let i = crate::stdlib::integer(&first).map_err(|err| {
-                    if err == "integer expected" {
-                        self.bad_argument(name, 1, "number", &first)
-                    } else {
-                        self.argument_error(name, 1, &err)
-                    }
-                })?;
+                let i = match crate::stdlib::integer(&first) {
+                    Ok(index) => index,
+                    Err(reason) => return self.base_integer_error(name, args, 1, &reason),
+                };
                 let start = if i < 0 { n + i } else { i.min(n) };
                 if start < 1 {
-                    return Err(self.argument_error(name, 1, "index out of range"));
+                    return self.base_failure(name, args, 1, None, "index out of range");
                 }
                 return Ok(args.split_off(start as usize));
-            }
-            "pairs" | "ipairs" if args.is_empty() => {
-                return Err(format!("bad argument #1 to '{name}' (value expected)"));
             }
             "pairs" => {
                 if let Some(method) = self.metamethod(&first, "__pairs") {
@@ -3178,7 +3252,10 @@ impl Lua {
                 Value::Nil
             }
             "next" => {
-                let tab = &self.tables[self.base_table(name, &args)?];
+                let Value::Table(id) = first else {
+                    return self.base_argument(name, args, 1, Some("table"));
+                };
+                let tab = &self.tables[id];
                 let key = at(&args, 1);
                 let pair = tab.next(if key == Value::Nil {
                     None
@@ -3191,15 +3268,25 @@ impl Lua {
                 Value::Nil
             }
             "rawget" => {
-                let id = self.base_table(name, &args)?;
-                self.require_values(name, &args, 2)?;
+                let Value::Table(id) = first else {
+                    return self.base_argument(name, args, 1, Some("table"));
+                };
+                if args.len() < 2 {
+                    let index = args.len() + 1;
+                    return self.base_argument(name, args, index, None);
+                }
                 self.get(id, at(&args, 1))
             }
             "rawset" => {
-                let id = self.base_table(name, &args)?;
+                let Value::Table(id) = first else {
+                    return self.base_argument(name, args, 1, Some("table"));
+                };
                 // Validate both arguments before normalizing the key or
                 // mutating the table. An omitted value is not deletion.
-                self.require_values(name, &args, 3)?;
+                if args.len() < 3 {
+                    let index = args.len() + 1;
+                    return self.base_argument(name, args, index, None);
+                }
                 let key = Key::writable(at(&args, 1))?;
                 self.raw_set(id, key, at(&args, 2), false)?;
                 Value::Table(id)
@@ -3661,6 +3748,49 @@ print(temps())
         Lua::new().run(code)?;
         let proto = crate::codegen::compile_chunk(code, b"=redirected")?;
         Lua::new().run_bytecode(&crate::chunk::dump(&proto, false)?)?;
+        Ok(())
+    }
+
+    #[test]
+    fn boot_tables_are_lazy_across_ordinary_command_execution() -> Result<()> {
+        let mut lua = Lua::new_command();
+        let count = |vm: &Lua| {
+            vm.tables
+                .iter()
+                .filter(|slot| TableSlot::get(slot).is_some())
+                .count()
+        };
+        assert_eq!(count(&lua), 2); // globals and the shared file metatable
+        lua.set_args(&[b"-".to_vec()], 0);
+        lua.mark_final_script();
+        lua.run_command_script(b"print(42)", b"=stdin")?;
+        assert_eq!(lua.take_output(), b"42\n");
+        assert_eq!(count(&lua), 3); // plus arg
+        assert!(lua.close().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn first_collection_preserves_hidden_bootstrap_references() -> Result<()> {
+        for mut lua in [Lua::new(), Lua::new_command()] {
+            let os = lua.command_diagnostics;
+            lua.run(
+                br#"
+                math, io, string, table, utf8, coroutine, os = nil,nil,nil,nil,nil,nil,nil
+                collectgarbage()
+                assert(package.loaded.math.abs(-3)==3)
+                assert(package.loaded.table.concat({'a','b'})=='ab')
+                assert(package.loaded.io.type(package.loaded.io.stderr)=='file')
+                assert(debug.getmetatable('').__index == package.loaded.string)
+                assert(debug.getregistry()._LOADED == package.loaded)
+                assert(debug.getregistry()._PRELOAD == package.preload)
+                assert(debug.getregistry()._IO_output == package.loaded.io.stdout)
+                assert(type(package.searchers[1])=='function')
+            "#,
+            )?;
+            let module = lua.get_literal(lua.modules[2], b"os");
+            assert_eq!(matches!(module, Value::Table(_)), os);
+        }
         Ok(())
     }
 

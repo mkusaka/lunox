@@ -261,7 +261,8 @@ and control flow through callbacks.
   even under `lua_pcall`. A truthy second argument requests state closure
   first. The Rust embedding API handles exit requests separately.
 * Warning callbacks can inspect the arguments of warn, reenter Lua and
-  raise a protected error. Line and count hooks may yield
+  raise a protected error. Numeric arguments convert in order even when
+  the sink is disabled. A failed conversion emits no partial warning. Line and count hooks may yield
   zero results without a continuation. The hook must return after
   requesting a yield. On Linux a signal handler may call lua_sethook to
   interrupt a running script. The setter publishes the latest update for
@@ -437,14 +438,16 @@ and control flow through callbacks.
 * A new C state starts in incremental mode. Explicit incremental steps
   account for byte requests between atomic marking and sweep. A zero or
   negative signed request forces work. The user stop flag survives a step.
-  The C entry point charges traversal of the registry, globals, main
-  stack and distinct table arguments before the atomic checkpoint.
-  Sweep work includes 20-object batches and transitions through the
-  three sweep lists. The comparison client checks repeated cycles and
-  a reserved array with nine step sizes. Reachability still uses a
-  complete atomic trace. Nested references, mutations between steps,
-  allocation charges and finalizer pacing can change cycle lengths
-  relative to the reference.
+  Explicit C steps process the registry and reachable tables before
+  the main thread and its stack. The work queue charges table capacity
+  once per identity, including cycles. The comparison client checks
+  repeated cycles, array reservations, global and stack roots, and the
+  20-object sweep boundary. Reachability still uses an atomic trace.
+  Sweep estimates deduplicate short strings by content and long shared
+  strings by allocation. External strings and mutations during a cycle
+  can still affect timing.
+  Mutations between steps, weak keys, function captures, allocation
+  charges and finalizers can also change cycle lengths.
 * Respect stack preconditions and the one-million-slot ceiling.
   `lua_checkstack` reserves Rust slots and counts the private function
   position. On LP64 the guest count includes 216 bytes per child state
@@ -526,6 +529,9 @@ and control flow through callbacks.
   For `error` and `assert`, the default message, source location,
   concatenated text and nil replacement are separate allocation points.
   A failed resume exposes only those temporaries already constructed.
+  For coroutine and base table argument errors this includes the type detail, a module
+  lookup when the name is unknown, and the caller location. If the
+  formatter returns NULL, concatenation uses the two remaining operands.
   A `coroutine.wrap` closure keeps the original error below the result
   of closing the child. It reserves the location and decorated message
   separately and skips decoration for memory errors from either stage.

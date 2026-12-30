@@ -839,12 +839,10 @@ impl Lua {
                             None
                         };
                         #[cfg(feature = "c-host")]
-                        // A wrapper is a C closure. Its original error and the
-                        // result of closing the child can occupy distinct slots.
-                        let capture = matches!(
-                            target,
-                            Value::Native("error" | "assert") | Value::Function(_)
-                        ) && self.threads.peer_failure.is_some()
+                        // API-style native errors may leave a partial stack.
+                        // Only the unprotected activation publishes it.
+                        let capture = matches!(target, Value::Native(_) | Value::Function(_))
+                            && self.threads.peer_failure.is_some()
                             && protected_boundary(stack).is_none();
                         #[cfg(feature = "c-host")]
                         if capture {
@@ -1272,7 +1270,7 @@ impl Lua {
         #[cfg(feature = "c-host")]
         if self.peer.is_some() && id != self.threads.current {
             if self.threads.host_lua_status(id) == "normal" {
-                return Err(self.caller_location("cannot close a normal coroutine".into()));
+                return Err("cannot close a normal coroutine".into());
             }
             let exposed = matches!(
                 self.threads.states.get(&id),
@@ -1304,19 +1302,19 @@ impl Lua {
     ) -> Result<Option<Value>> {
         if !remote_main && id == self.threads.current {
             if id == 0 {
-                return Err(self.caller_location("cannot close main thread".into()));
+                return Err("cannot close main thread".into());
             }
             self.threads.self_close = Some(id);
             return Err("coroutine closed itself".into());
         }
         if !remote_main && id == 0 {
-            return Err(self.caller_location("cannot close a normal coroutine".into()));
+            return Err("cannot close a normal coroutine".into());
         }
         if matches!(self.threads.states.get(&id), Some(State::Active)) {
-            return Err(self.caller_location(format!(
+            return Err(format!(
                 "cannot close a {} coroutine",
                 self.threads.status(id)
-            )));
+            ));
         }
         let (mut stack, outcome) = match self.threads.states.insert(id, State::Active) {
             Some(State::Suspended(stack)) => (stack, Ok(())),
@@ -1572,6 +1570,8 @@ impl Lua {
 
     pub(super) fn coroutine(&mut self, name: &str, mut args: Values) -> Result<Values> {
         let current = self.threads.current;
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        let implicit = args.is_empty();
         match name {
             "coroutine.running" => {
                 return Ok(vec![Value::Thread(current), Value::Bool(current == 0)]);
@@ -1590,15 +1590,10 @@ impl Lua {
                 return self.raise(error);
             }
             "coroutine.create" | "coroutine.wrap" => {
-                let target = args.into_iter().next();
-                let Some(target @ (Value::Function(_) | Value::Native(_))) = target else {
-                    return Err(self.caller_location(self.base_type_error(
-                        name,
-                        1,
-                        "function",
-                        target.as_ref(),
-                    )));
-                };
+                if !matches!(args.first(), Some(Value::Function(_) | Value::Native(_))) {
+                    return self.base_argument(name, args, 1, Some("function"));
+                }
+                let target = args.into_iter().next().unwrap();
                 self.test_alloc(size_of::<State>())?;
                 self.threads.next = self.threads.next.checked_add(1).ok_or("too many threads")?;
                 let id = self.threads.next;
@@ -1621,12 +1616,7 @@ impl Lua {
             _ => {}
         }
         let Some(&Value::Thread(id)) = args.first() else {
-            return Err(self.caller_location(self.base_type_error(
-                name,
-                1,
-                "thread",
-                args.first(),
-            )));
+            return self.base_argument(name, args, 1, Some("thread"));
         };
         match name {
             #[cfg(feature = "c-host")]
@@ -1674,6 +1664,15 @@ impl Lua {
                 Ok(Some(error)) => Ok(vec![Value::Bool(false), error]),
                 Ok(None) => Ok(vec![Value::Bool(true)]),
                 Err(message) if message.starts_with("cannot close ") => {
+                    #[cfg(all(feature = "c-host", target_os = "linux"))]
+                    if self.peer.is_some() {
+                        // The running case pushes the main thread from
+                        // the registry. An omitted argument has no slot.
+                        if id == current && !implicit {
+                            args.push(Value::Thread(0));
+                        }
+                        return self.host_located_error(args, message.into_bytes());
+                    }
                     Err(self.caller_location(message))
                 }
                 Err(message) => Err(message),
@@ -2345,6 +2344,114 @@ impl Lua {
                 .push(super::test_api::ApiContinuation::peer(slots, vec![], None));
         }
         Ok(())
+    }
+
+    // Mirror the loaded-name search while retaining the table identities
+    // exposed by an interrupted nested lookup. A direct key needs no join.
+    #[cfg(target_os = "linux")]
+    fn host_loaded_slots(&self) -> Option<([Value; 5], Value)> {
+        let target = self.debug_state.stack.last()?;
+        let Value::Table(loaded) = self.tables.get(self.registry)?.get_name(b"_LOADED")? else {
+            return None;
+        };
+        for (module, value) in self.tables.get(loaded)?.named_entries() {
+            if value == target {
+                return None;
+            }
+            if let Value::Table(id) = value
+                && let Some((key, _)) = self
+                    .tables
+                    .get(*id)?
+                    .named_entries()
+                    .find(|(_, v)| *v == target)
+            {
+                let lookup = [
+                    target.clone(),
+                    Value::Table(loaded),
+                    Value::bytes(module.to_vec()),
+                    value.clone(),
+                    Value::bytes(key.to_vec()),
+                ];
+                return Some((lookup, Value::bytes([module, b".", key].concat())));
+            }
+        }
+        None
+    }
+
+    // luaL_typeerror and luaL_argerror leave their arguments and
+    // successfully pushed intermediates on the interrupted C stack.
+    #[cfg(target_os = "linux")]
+    pub(super) fn host_argument_frame(
+        &mut self,
+        mut slots: Values,
+        typed: Option<(usize, Vec<u8>)>,
+        body: Vec<u8>,
+        loaded: Option<Vec<u8>>,
+    ) -> Result<Values> {
+        if let Some((index, detail)) = typed {
+            if let Some(value) = slots.get(index - 1)
+                && let Some(label) = self.metamethod(value, "__name")
+            {
+                slots.push(label);
+            }
+            let detail = Value::bytes(detail);
+            self.host_error_part(&detail, || slots.clone())?;
+            slots.push(detail);
+        }
+        if let Some(label) = loaded {
+            // display_name strips _G. only after the lookup. findfield
+            // first joins the actual module and field on the Lua stack.
+            if let Some((lookup, full)) = self.host_loaded_slots() {
+                // findfield replaces its module slot with the separator
+                // before concatenating module, separator and field.
+                let start = slots.len();
+                slots.extend(lookup);
+                let separator = bytes(".");
+                self.host_error_part(&separator, || slots.clone())?;
+                slots[start + 3] = separator;
+                self.host_error_part(&full, || slots.clone())?;
+                slots.truncate(start);
+            }
+            slots.push(Value::bytes(label));
+        }
+        self.host_located_error(slots, body)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn host_located_error(
+        &mut self,
+        mut slots: Values,
+        body: Vec<u8>,
+    ) -> Result<Values> {
+        let location = Value::bytes(self.error_location(1).unwrap_or_default());
+        self.host_error_part(&location, || slots.clone())?;
+        slots.push(location);
+        // luaL_error continues with lua_concat even if lua_pushvfstring
+        // returned NULL. In that case the previous slot is its left operand.
+        let text = Rc::new(body);
+        if !self.peer.as_ref().unwrap().custom_allocator
+            || self.host_try_copy_string(&text, Some(&text))?.is_some()
+        {
+            slots.push(Value::Bytes(text));
+        }
+        let pair = slots
+            .len()
+            .checked_sub(2)
+            .ok_or("missing diagnostic operands")?;
+        let error = match self.binary_op("..", slots[pair].clone(), slots[pair + 1].clone()) {
+            Ok(error) => error,
+            Err(message) => {
+                self.host_error_frame(|| slots)?;
+                return Err(message);
+            }
+        };
+        self.host_error_frame(|| {
+            slots.truncate(pair);
+            slots.push(error.clone());
+            slots
+        })?;
+        self.host_thrown_value(&error);
+        self.raise(error)
     }
 
     #[cfg(target_os = "linux")]

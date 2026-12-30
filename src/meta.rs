@@ -97,14 +97,18 @@ const STRING_ARITHMETIC: [(&str, &str); 8] = [
 ];
 
 impl Lua {
-    pub(super) fn init_string_metatable(&mut self, string: usize) {
-        let mt = self.alloc();
-        let table: &mut super::Table = &mut self.tables[mt];
-        table.reserve_fields(9);
-        table.install_field(b"__index", Value::Table(string));
-        for (event, _) in STRING_ARITHMETIC {
-            table.install_field(event.as_bytes(), Value::Native(event));
-        }
+    pub(super) fn init_string_metatable(&mut self) {
+        use super::Builtin;
+        let mt = Builtin::StringMeta.id();
+        self.tables[mt] = super::TableSlot::new(|| {
+            let mut table = super::Table::new();
+            table.reserve_fields(9);
+            table.install_field(b"__index", Value::Table(Builtin::StringLib.id()));
+            for (event, _) in STRING_ARITHMETIC {
+                table.install_field(event.as_bytes(), Value::Native(event));
+            }
+            table
+        });
         self.primitive_metatables[STRING_PRIMITIVE] = Some(mt);
     }
 
@@ -231,6 +235,9 @@ impl Lua {
     }
 
     pub(super) fn lookup_op(&self, base: Value, key: Value) -> Result<Operation> {
+        if let Value::Bytes(text) = &key {
+            return self.lookup_text(base, text);
+        }
         // Normalize once for all raw probes. The handler still receives
         // the original value, including nil, NaN and negative zero.
         let slot = Key::new(key.clone());
@@ -238,6 +245,16 @@ impl Lua {
             base,
             |id| slot.as_ref().and_then(|k| self.tables[id].get(k)),
             || key,
+        )
+    }
+
+    // Keep the original string owner for host-provided bytes. A callback
+    // can retain it after a yield, while a raw hit needs only a slice.
+    pub(super) fn lookup_text(&self, base: Value, text: &super::Rc<Vec<u8>>) -> Result<Operation> {
+        self.lookup_chain(
+            base,
+            |id| self.tables[id].get_name(text),
+            || Value::Bytes(text.clone()),
         )
     }
 
@@ -770,6 +787,58 @@ mod tests {
             )?;
             assert_eq!(result.finish(&mut vm)?, expected);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn forwarded_text_keeps_the_same_string_owner() -> Result<()> {
+        let mut vm = Lua::new();
+        let source = vm.alloc();
+        let meta = vm.alloc();
+        vm.install_metatable(source, meta);
+        vm.set(meta, Key::literal(b"__index"), Value::Native("print"));
+        let key = std::rc::Rc::new(vec![0xff, 0, 1]);
+        let op = vm.lookup_text(Value::Table(source), &key)?;
+        let Operation::Call(_, args, "index") = op else {
+            panic!("expected a callback");
+        };
+        assert!(matches!(&args[1], Value::Bytes(s) if std::rc::Rc::ptr_eq(s, &key)));
+        Ok(())
+    }
+
+    #[test]
+    fn field_keys_survive_yielding_index_handlers() -> Result<()> {
+        let code = br#"
+            local function check()
+                local function probe(t,k)
+                    coroutine.yield(k)
+                    if k=='method' then return function(self) return self end end
+                    return k
+                end
+                local leaf=setmetatable({}, {__index=probe})
+                local proxy=setmetatable({}, {__index=leaf})
+                local co=coroutine.create(function()
+                    local _ENV=proxy
+                    local global=globalName
+                    local field=proxy['a\0b']
+                    local method=proxy:method()
+                    local dynamic=proxy[global..field]
+                    return global,field,method,dynamic
+                end)
+                for _,name in ipairs({'globalName','a\0b','method','globalNamea\0b'}) do
+                    local ok,key=coroutine.resume(co)
+                    assert(ok and key==name)
+                    collectgarbage()
+                end
+                local ok,g,f,m,d=coroutine.resume(co)
+                assert(ok and g=='globalName' and f=='a\0b' and m==proxy and d=='globalNamea\0b')
+            end
+            check()
+            assert(load(string.dump(check)))()
+        "#;
+        Lua::new().run(code)?;
+        let proto = crate::codegen::compile_chunk(code, b"=keys")?;
+        Lua::new().run_bytecode(&crate::chunk::dump(&proto, true)?)?;
         Ok(())
     }
 

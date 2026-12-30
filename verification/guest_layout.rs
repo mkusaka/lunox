@@ -177,6 +177,99 @@ fn charge_string(c:&mut StringCensus,s:Occurrence,Ghost(h):Ghost<Seq<StringRef>>
     string_bytes(len,fresh)
 }
 
+// Sweep estimates use the shared owner address rather than the payload
+// address. A borrowed key has no owner, even when longer than 40 bytes.
+pub(crate) type SweepString=(usize,u64,Option<u64>);
+
+spec fn sweep_key(s:SweepString) -> (bool,u64) {
+    match s.2 {
+        Some(owner) if s.0>40 => (false,owner),
+        _ => (true,s.1),
+    }
+}
+
+spec fn sweep_set(src:Seq<SweepString>,n:int) -> Set<(bool,u64)>
+    decreases n
+{
+    if n<=0 { Set::empty() }
+    else { sweep_set(src,n-1).insert(sweep_key(src[n-1])) }
+}
+
+struct SweepKeys {
+    content:BTreeSet<u64>,
+    objects:BTreeSet<u64>,
+}
+
+spec fn sweep_tracks(c:&SweepKeys,ids:Set<(bool,u64)>) -> bool {
+    &&& btree_set_inv(&c.content)
+    &&& btree_set_inv(&c.objects)
+    &&& c.content@.len()+c.objects@.len()==ids.len()
+    &&& forall |k:u64| #[trigger] c.content@.contains(k)==ids.contains((true,k))
+    &&& forall |k:u64| #[trigger] c.objects@.contains(k)==ids.contains((false,k))
+}
+
+// The object map is projected to its keys. Its weak handle values
+// keep allocation addresses reserved and are not part of the count.
+fn sweep_record(c:&mut SweepKeys,s:SweepString,Ghost(ids):Ghost<Set<(bool,u64)>>)
+    requires
+        obeys_cmp::<u64>(),obeys_cmp_concrete_eq::<u64>(),
+        sweep_tracks(old(c),ids),
+    ensures sweep_tracks(final(c),ids.insert(sweep_key(s))),
+{
+    broadcast use vstd::set::group_set_lemmas;
+    let owner=if s.0>40 { s.2 } else { None };
+    if let Some(id)=owner {
+        assert(sweep_key(s)==(false,id));
+        assert(c.objects@.contains(id)==ids.contains((false,id)));
+        c.objects.insert(id);
+        assert(c.objects@.len()==old(c).objects@.len()+
+            if ids.contains((false,id)) {0int} else {1int});
+    } else {
+        assert(sweep_key(s)==(true,s.1));
+        assert(c.content@.contains(s.1)==ids.contains((true,s.1)));
+        c.content.insert(s.1);
+        assert(c.content@.len()==old(c).content@.len()+
+            if ids.contains((true,s.1)) {0int} else {1int});
+    }
+    let ghost next=ids.insert(sweep_key(s));
+    assert forall |k:u64| #[trigger] c.content@.contains(k)==next.contains((true,k)) by {
+        assert(old(c).content@.contains(k)==ids.contains((true,k)));
+    }
+    assert forall |k:u64| #[trigger] c.objects@.contains(k)==next.contains((false,k)) by {
+        assert(old(c).objects@.contains(k)==ids.contains((false,k)));
+    }
+    assert(c.content@.len()+c.objects@.len()==next.len());
+}
+
+pub(crate) fn sweep_identities(src:&[SweepString]) -> (count:usize)
+    requires obeys_cmp::<u64>(),obeys_cmp_concrete_eq::<u64>(),
+    ensures count==sweep_set(src@,src.len() as int).len(),count<=src.len(),
+{
+    let mut c=SweepKeys{content:BTreeSet::new(),objects:BTreeSet::new()};
+    let mut i=0usize;
+    assert(sweep_tracks(&c,Set::empty()));
+    while i<src.len()
+        invariant
+            obeys_cmp::<u64>(),obeys_cmp_concrete_eq::<u64>(),i<=src.len(),
+            sweep_tracks(&c,sweep_set(src@,i as int)),
+            sweep_set(src@,i as int).len()<=i,
+        decreases src.len()-i
+    {
+        let ghost ids=sweep_set(src@,i as int);
+        sweep_record(&mut c,src[i],Ghost(ids));
+        proof {
+            broadcast use vstd::set::group_set_lemmas;
+            let key=sweep_key(src@[i as int]);
+            assert(sweep_set(src@,i+1)==ids.insert(key));
+            assert(ids.insert(key).len()<=ids.len()+1);
+        }
+        i+=1;
+    }
+    assert(c.content.len()==c.content@.len());
+    assert(c.objects.len()==c.objects@.len());
+    c.content.len().saturating_add(c.objects.len())
+}
+
 pub(crate) closed spec fn visited(h:Seq<StringRef>,src:Seq<Occurrence>,ext:Set<u64>) -> Seq<StringRef>
     decreases src.len(),
 {

@@ -1358,15 +1358,21 @@ impl Lua {
                     } else {
                         r.read(b)?
                     };
-                    let key = match name {
-                        Opcode::Gettable => r.read(c)?,
-                        Opcode::Geti => Value::Int(c as i64),
-                        _ => r.constant(c)?,
-                    };
-                    if name == Opcode::SelfOp {
-                        r.write(a + 1, base.clone())?;
+                    let operation = match name {
+                        Opcode::Gettable => self.lookup_op(base, r.read(c)?),
+                        Opcode::Geti => self.lookup_op(base, Value::Int(c as i64)),
+                        _ => {
+                            let Some(Constant::Bytes(key)) = r.function.proto.constants.get(c)
+                            else {
+                                return Err("expected short string field name".into());
+                            };
+                            if name == Opcode::SelfOp {
+                                r.write(a + 1, base.clone())?;
+                            }
+                            self.lookup_text(base, key)
+                        }
                     }
-                    let operation = self.lookup_op(base, key).map_err(|err| {
+                    .map_err(|err| {
                         if name == Opcode::Gettabup {
                             err
                         } else {
