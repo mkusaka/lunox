@@ -142,24 +142,106 @@ fn rounded(n: f64) -> Value {
     exact_int(n).map_or(Float(n), Int)
 }
 
-pub(crate) fn less(a: &Value, b: &Value) -> Result<bool, String> {
-    fn compare(i: i64, f: f64) -> Option<Ordering> {
-        // i64::MAX rounds up to 2^63 as a float, so casting i first would
-        // incorrectly compare these unequal values as equal.
-        if f >= -(i64::MIN as f64) {
-            Some(Ordering::Less)
-        } else if let Some(n) = exact_int(f) {
-            Some(i.cmp(&n))
+fn integer_float_order(i: i64, f: f64) -> Option<Ordering> {
+    // i64::MAX rounds up to 2^63 as a float, so casting i first would
+    // incorrectly compare these unequal values as equal.
+    if f >= -(i64::MIN as f64) {
+        Some(Ordering::Less)
+    } else if let Some(n) = exact_int(f) {
+        Some(i.cmp(&n))
+    } else {
+        (i as f64).partial_cmp(&f)
+    }
+}
+
+// Independent bit-level oracle. A fractional remainder breaks an
+// integer tie in magnitude. Reverse the order for a negative pair.
+#[cfg(any(test, kani))]
+fn binary64_rank(i: i64, raw: u64) -> Option<Ordering> {
+    let exp = (raw >> 52) & 0x7ff;
+    let fraction = raw & ((1u64 << 52) - 1);
+    if exp == 0x7ff && fraction != 0 {
+        return None;
+    }
+    let negative = raw >> 63 != 0 && raw << 1 != 0;
+    if (i < 0) != negative {
+        return Some(if negative {
+            Ordering::Greater
         } else {
-            (i as f64).partial_cmp(&f)
+            Ordering::Less
+        });
+    }
+    // The remaining exponents >= 1087 represent at least 2^64 or infinity.
+    let magnitude = if exp >= 1087 {
+        Ordering::Less
+    } else {
+        let significand = fraction | (1u64 << 52);
+        let (whole, remainder) = if exp < 1023 {
+            (0, raw << 1 != 0)
+        } else if exp < 1075 {
+            let shift = 1075 - exp;
+            (
+                significand >> shift,
+                significand & ((1u64 << shift) - 1) != 0,
+            )
+        } else {
+            (significand << (exp - 1075), false)
+        };
+        match i.unsigned_abs().cmp(&whole) {
+            Ordering::Equal if remainder => Ordering::Less,
+            order => order,
+        }
+    };
+    Some(if negative {
+        magnitude.reverse()
+    } else {
+        magnitude
+    })
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn mixed_large_binary64() {
+    let raw = kani::any::<u64>();
+    let i = kani::any::<i64>();
+    kani::assume(((raw >> 52) & 0x7ff) >= 1075);
+    assert!(integer_float_order(i, f64::from_bits(raw)) == binary64_rank(i, raw));
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn mixed_small_binary64() {
+    let raw = kani::any::<u64>();
+    let i = kani::any::<i64>();
+    kani::assume(((raw >> 52) & 0x7ff) < 1075);
+    assert!(integer_float_order(i, f64::from_bits(raw)) == binary64_rank(i, raw));
+}
+
+#[test]
+fn mixed_order_edges() {
+    let beyond = (1i64 << 53) + 1;
+    for exponent in 0..=2047u64 {
+        for sign in [0, 1u64 << 63] {
+            for fraction in [0, 1, 1 << 51, (1 << 52) - 1] {
+                let raw = sign | (exponent << 52) | fraction;
+                let f = Float(f64::from_bits(raw));
+                for i in [i64::MIN, -beyond, -1, 0, 1, beyond, i64::MAX] {
+                    let expected = binary64_rank(i, raw);
+                    assert_eq!(less(&Int(i), &f), Ok(expected == Some(Ordering::Less)));
+                    assert_eq!(less(&f, &Int(i)), Ok(expected == Some(Ordering::Greater)));
+                }
+            }
         }
     }
+}
+
+pub(crate) fn less(a: &Value, b: &Value) -> Result<bool, String> {
     Ok(match (a, b) {
         (Bytes(a), Bytes(b)) => a < b,
         (Int(a), Int(b)) => a < b,
         (Float(a), Float(b)) => a < b,
-        (Int(a), Float(b)) => compare(*a, *b) == Some(Ordering::Less),
-        (Float(a), Int(b)) => compare(*b, *a) == Some(Ordering::Greater),
+        (Int(a), Float(b)) => integer_float_order(*a, *b) == Some(Ordering::Less),
+        (Float(a), Int(b)) => integer_float_order(*b, *a) == Some(Ordering::Greater),
         _ => {
             let (left, right) = (type_name(a), type_name(b));
             return Err(if left == right {

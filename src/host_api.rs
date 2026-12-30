@@ -909,6 +909,11 @@ impl Lua {
         }
         result
     }
+    pub(super) fn host_cancel_frame(&self, handle: i64) -> Result<()> {
+        let tid = i64::try_from(self.threads.current).map_err(|_| "invalid callback thread")?;
+        send(Reply::CancelFrame, handle, &tid.to_le_bytes())
+    }
+
     pub(super) fn host_release_frame(&self) -> Result<()> {
         send(Reply::ReleaseFrame, self.threads.current as i64, &[])
     }
@@ -977,7 +982,7 @@ impl Lua {
         let target = s.pop()?;
         let handler = (handler != Nil).then_some(handler);
         let previous = std::mem::take(&mut self.handler_exhausted);
-        let result = self.host_nested_call(target, args, handler);
+        let result = self.host_nested_call(target, args, handler, protected);
         let exhausted = std::mem::replace(&mut self.handler_exhausted, previous);
         let (paused, mut values) = result?;
         if paused {

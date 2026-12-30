@@ -5106,6 +5106,90 @@ static void reset_before_close_records(void) {
     }
 }
 
+static int bridge_depth, bridge_caught;
+static size_t bridge_base, bridge_bytes;
+
+static int bridge_fail(lua_State *L,int status,lua_KContext ctx) {
+    assert(status==LUA_YIELD && ctx==1);
+    lua_pushinteger(L,99);
+    return lua_error(L);
+}
+
+static int bridge_leaf(lua_State *L) {
+    lua_pushinteger(L,11);
+    return lua_yieldk(L,0,1,bridge_fail);
+}
+
+static int bridge_call(lua_State *L) {
+    lua_pushinteger(L,22);
+    --bridge_depth;
+    lua_pushcfunction(L,bridge_depth ? bridge_call : bridge_leaf);
+    lua_callk(L,0,0,1,never_resume_reset);
+    abort();
+}
+
+static int bridge_recover(lua_State *L,int status,lua_KContext ctx) {
+    assert(status==LUA_ERRRUN && ctx==1);
+    assert(lua_gettop(L)==1 && lua_tointeger(L,1)==99);
+    bridge_bytes=reported_bytes(L)-bridge_base;
+    ++bridge_caught;
+    return lua_yield(L,0);
+}
+
+static int bridge_outer(lua_State *L) {
+    lua_pushcfunction(L,bridge_call);
+    lua_pcallk(L,0,0,0,1,bridge_recover);
+    abort();
+}
+
+static void interrupted_call_chain(void) {
+    if (sizeof(void *)!=8 || LUA_EXTRASPACE!=8) return;
+    for (int child=0;child<2;++child)
+    for (int caught=0;caught<2;++caught)
+    for (int depth=1;depth<=3;++depth) {
+        lua_State *L=luaL_newstate();
+        assert(L);
+        lua_gc(L,LUA_GCSTOP);
+        lua_State *t=child ? lua_newthread(L) : L;
+        lua_State *from=child ? L : NULL;
+        bridge_base=reported_bytes(L);
+        bridge_depth=depth;
+        bridge_caught=0;
+        lua_pushcfunction(t,caught ? bridge_outer : bridge_call);
+        int n=-1;
+        assert(lua_resume(t,from,0,&n)==LUA_YIELD && !n);
+        lua_gc(L,LUA_GCCOLLECT);
+        size_t suspended=bridge_base+64*(size_t)(depth+1+caught);
+        assert(reported_bytes(L)==suspended);
+        int status=lua_resume(t,from,0,&n);
+        lua_gc(L,LUA_GCCOLLECT);
+        assert(bridge_caught==caught);
+        if (caught) {
+            assert(status==LUA_YIELD && !n && lua_tointeger(t,1)==99);
+            assert(bridge_bytes==(depth==1 ? 128u : 192u));
+            assert(reported_bytes(L)==bridge_base+128);
+            assert(lua_resume(t,from,0,&n)==LUA_OK && !n);
+            lua_gc(L,LUA_GCCOLLECT);
+            assert(reported_bytes(L)==bridge_base+64);
+        } else {
+            assert(status==LUA_ERRRUN && n==3 && lua_gettop(t)==3);
+            assert(lua_tointeger(t,1)==11 && lua_tointeger(t,2)==99 && lua_tointeger(t,3)==99);
+            assert(reported_bytes(L)==suspended);
+            for (int level=1;level<=depth;++level) {
+                lua_Debug ar;
+                assert(lua_getstack(t,level,&ar) && lua_getlocal(t,&ar,1));
+                assert(lua_tointeger(t,-1)==22);
+                lua_pop(t,1);
+            }
+            assert(lua_closethread(t,from)==LUA_ERRRUN);
+            assert(lua_status(t)==LUA_OK && lua_tointeger(t,-1)==99);
+            lua_gc(L,LUA_GCCOLLECT);
+            assert(reported_bytes(L)==bridge_base-304+(depth==1 ? 64 : 128));
+        }
+        lua_close(L);
+    }
+}
+
 static void implicit_close_errors(void) {
     /* A protected caller receives only the error. The other entries
      * leave the closer's own object and both copies of the error. */
@@ -8328,6 +8412,7 @@ static void alloc_test(void) {
     bare_yield_records();
     implicit_return_records();
     implicit_close_errors();
+    interrupted_call_chain();
     reset_before_close_records();
     protected_record_counts();
     self_stack_counts();

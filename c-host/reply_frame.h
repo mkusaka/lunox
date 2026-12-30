@@ -70,6 +70,7 @@ static inline int reply_frame_fits(int64_t status, int64_t value, int64_t n,
     case LX_WRITE_FILE:
         /* A foreign callback must never observe unread worker payload. */
         return value > 0 || (value < 0 && value != INT64_MIN && n <= LUNOX_FILE_BLOCK);
+    case LX_CANCEL_FRAME: return value>0 && n==8;
     case LX_CALL: case LX_HOOK: case LX_CLOSE_FILE:
     case LX_RESUME_YIELD: case LX_RESUME_ERROR:
     case LX_RESUME_HANDLER: case LX_RESUME_MEMORY:

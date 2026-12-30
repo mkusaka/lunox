@@ -28,6 +28,7 @@ static int shape(int64_t tag, int64_t value, int64_t length, uint64_t limit) {
     if (tag == 202) return value >= 0 && value <= 8 && length == 8;
     if (tag == 205) return !length || (value == 1024 && length == 1024);
     if (tag == 204) return value == length;
+    if (tag==230) return value>=1 && length==8;
     if (tag==227) return value>=1 && length>=1025 && (__int128)length+1<=limit;
     if (tag==226) return value>=1 && (length==0 || length>=41);
     if (tag == 219 || tag == 221 || tag == 224 || tag == 225) {
@@ -225,6 +226,7 @@ int main(void) {
                 assert(count<capacity && capacity<=INT64_MAX);
             }
         }
+        if (tag == LX_CANCEL_FRAME) assert(value>0 && length==sizeof(int64_t));
         if (tag == LX_RESET_FRAMES) assert(value>=0 && !length);
         if (tag == LX_LINE_STACK) {
             assert(length==sizeof(int64_t));

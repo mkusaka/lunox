@@ -88,6 +88,9 @@ constants. `binding_space` proves the length-only shortcut and fallback
 equivalent to the exact count plus hidden slots and requested temporaries.
 The model preserves binding tags and abstracts name and string contents.
 It assumes the parser supplies the intended scope slice and counts.
+Source checks pin the live prefix passed to nested calls and its reset
+on entering a new function. Agreement with Lua's temporary allocation
+for arbitrary expression trees remains outside this proof.
 
 [prototype.rs](prototype.rs) checks the Rust descriptor and child
 capture predicates. Its projected tree walk accepts exactly when every
@@ -294,6 +297,13 @@ resumed C frame. Given one debug identity per activation and a nonempty
 installed prefix through the resumed frame, unwinding records just the
 nested calls. Replaying those identities in reverse restores the original
 stack, including repeated functions, without duplicating the prefix.
+A suspended `lua_callk` retains a return depth and no longer catches
+errors. It projects to `Other` in the protected stack model. Its marker
+preserves the parent row for collection and local access. Only a resumed
+`lua_pcallk` can intercept a propagated error. An abandoned continuation
+releases its exact handle before the caller closes. The C tests retain
+the inner error and inspect every parent through three levels, then
+exercise reset or recovery through another yield.
 A new C call uses the depth before the function push. A resumed call
 subtracts its installed function slot. The checker pins both depth
 scopes, nested increment and decrement, save and restoration order. The model assumes balanced debug push and pop.
@@ -3102,6 +3112,19 @@ preserve the live arguments and callback failures retain their own slots.
 The model assumes a fixed caller arity, Lua truthiness and the supplied
 comparison outcomes. It does not impose a total order on metamethods.
 The source guard pins the complete reviewed `math_extreme` body.
+
+The Kani harnesses `mixed_small_binary64` and `mixed_large_binary64` in
+[stdlib.rs](../src/stdlib.rs) compare the integer–float ordering helper
+against an independent sign, exponent and significand calculation.
+Both quantify over every signed 64-bit integer. The first covers biased
+exponents below 1075, including both zeros, subnormals and fractions.
+The second covers the remaining exponents, including the transition
+past 2^53, both signed integer bounds, infinities and every NaN payload.
+NaN is unordered, so the integer model's earliest-tie theorem does not
+apply to arbitrary floating-point sequences. The ordinary
+[reentrant comparison test](../tests/lua/math-reentrant.lua) exercises
+both operand orders and a callback that switches the remaining comparisons
+from metamethod dispatch to mixed numeric operands.
 
 The [protected activation model](handler_frames.rs) checks the order
 of frame identities restored for an error handler and recovery of the

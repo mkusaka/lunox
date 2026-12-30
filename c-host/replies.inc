@@ -59,4 +59,5 @@ enum LunoxReply {
     LX_END_FORMAT = 226,
     LX_SCRATCH_FORMAT = 227,
     LX_RESET_FRAMES = 228,
+    LX_CANCEL_FRAME = 230,
 };

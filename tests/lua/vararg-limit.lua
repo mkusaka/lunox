@@ -74,3 +74,33 @@ main_error("return f("..string.rep("x,",254).."x)", "registers", "<eof>")
 main_error("return "..string.rep("x,",254).."x", "returns", "<eof>")
 main_error("return "..string.rep("x,",255).."x", "registers", "<eof>")
 main_error("return "..string.rep("x,",256).."x", "registers", "'x'")
+
+-- Only the outer call's live prefix occupies registers during a
+-- nested argument. Siblings release their private arguments on return.
+local base = "local function f("..fixed..",...v)\n local z <const> = 1\n return p1("
+local function nested(used, tail)
+    local src = base..string.rep("z,",used)..tail..") end return f(function(...) return select('#', ...) end)"
+    return load(src, "=nested")
+end
+for _, row in ipairs({
+    {52, "p1(z,z),p1(z),p1()", 55},
+    {52, "p1(p1(p1()))", 53},
+    {54, "p1()", 55},
+    {54, "(function() return p1(z,z) end)()", 55},
+}) do
+    local chunk = assert(nested(row[1], row[2]))
+    assert(chunk() == row[3])
+    assert(assert(load(string.dump(chunk)))() == row[3])
+    assert(assert(load(string.dump(chunk, true)))() == row[3])
+end
+for _, row in ipairs({
+    {54, "p1(1)", ")"}, {54, "p1(1,2)", "2"},
+    {54, "p1:m()", "("}, {54, "p1:m(1)", "("},
+    {54, "p1({})", "{"}, {54, "p1{x}", "{"},
+    {54, "p1 'str'", ")"}, {54, "p1(1,...)", "..."},
+    {54, "p1(p1())", "("}, {54, "p1(p1(1))", "("},
+    {53, "p1(p1(p1()))", "("},
+}) do
+    local chunk, why = nested(row[1], row[2])
+    assert(not chunk and why == "nested:3"..prefix.."'"..row[3].."'", why)
+end

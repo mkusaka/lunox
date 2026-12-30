@@ -10,6 +10,9 @@ enum Activation {
     // A host protection boundary belongs to the already active callback.
     // Only a Lua pcall/xpcall owns a separate debug frame.
     Protected(Option<Value>, Option<usize>),
+    // A suspended lua_callk keeps its return depth but cannot catch.
+    #[cfg(feature = "c-host")]
+    Call(usize),
     // A protected error survives a successful, possibly yielding, __close.
     // An error in that handler replaces this one.
     Closing(Value, String),
@@ -40,6 +43,12 @@ fn base_error_prefix(target: &Value, args: &[Value]) -> Option<Value> {
         _ => return None,
     };
     matches!(original, Value::Bytes(_)).then(|| original.clone())
+}
+
+// A fresh host request starts at index zero. Once parked behind an
+// API record it has left the native stack, even when it still catches.
+fn charged_boundary(index: usize, base: Option<usize>) -> bool {
+    index == 0 || base.is_none()
 }
 
 fn protected_boundary(stack: &[Activation]) -> Option<(usize, Option<usize>)> {
@@ -253,20 +262,12 @@ impl Threads {
         if level == 0 {
             return None;
         }
-        match self.states.get_mut(&id)? {
-            State::Failed(stack, ..) => {
-                let Activation::Api(frame) = stack.iter_mut().rev().nth(level)? else {
-                    return None;
-                };
-                if !frame.direct {
-                    return None;
-                }
-                Some(frame.peer_values())
-            }
-            State::Suspended(stack) => {
-                // host_nested_call records the caller's debug depth on a
-                // synthetic protection boundary. That boundary has no Lua
-                // frame of its own, so activation offsets need not match.
+        let state = self.states.get_mut(&id)?;
+        let failed = matches!(state, State::Failed(..));
+        match state {
+            State::Failed(stack, ..) | State::Suspended(stack) => {
+                // A parked call has no extra Lua debug frame. Synchronous
+                // failures above it can also leave direct API frames.
                 let depth = if self.current == id {
                     current_depth
                 } else {
@@ -274,8 +275,18 @@ impl Threads {
                 };
                 let target = depth.checked_sub(level)?;
                 let position = stack.windows(2).position(|pair| {
-                    matches!(pair[1], Activation::Protected(_, Some(base)) if base == target)
-                })?;
+                    matches!(pair[1], Activation::Protected(_, Some(base)) | Activation::Call(base)
+                        if base == target)
+                });
+                let Some(position) = position else {
+                    if failed
+                        && let Some(Activation::Api(frame)) = stack.iter_mut().rev().nth(level)
+                        && frame.direct
+                    {
+                        return Some(frame.peer_values());
+                    }
+                    return None;
+                };
                 let Activation::Api(frame) = &mut stack[position] else {
                     return None;
                 };
@@ -430,13 +441,13 @@ impl Threads {
             Some(State::Suspended(stack)) if self.visible_yield_slots(id) => {
                 if let Some(debug) = self.debug.get(&id) {
                     // Each nested host call parks its caller immediately
-                    // before a protection boundary tagged by debug depth.
+                    // before a call boundary tagged by debug depth.
                     let mut parents = stack
                         .windows(2)
                         .filter_map(|pair| match pair {
                             [
                                 Activation::Api(frame),
-                                Activation::Protected(_, Some(depth)),
+                                Activation::Protected(_, Some(depth)) | Activation::Call(depth),
                             ] => Some((*depth, frame.saved_peer_values())),
                             _ => None,
                         })
@@ -530,6 +541,8 @@ impl Threads {
                     visit(handler)
                 }
                 Activation::Pairs | Activation::Forward | Activation::Protected(None, _) => {}
+                #[cfg(feature = "c-host")]
+                Activation::Call(_) => {}
             }
         }
     }
@@ -706,6 +719,8 @@ impl Lua {
             .fold(result, |outcome, activation| match activation {
                 Activation::Lua(frame) => frame.close(self, outcome),
                 Activation::Api(_) => outcome,
+                #[cfg(feature = "c-host")]
+                Activation::Call(_) => outcome,
                 Activation::Pairs
                 | Activation::Forward
                 | Activation::Protected(_, _)
@@ -734,6 +749,8 @@ impl Lua {
                     self.roots.value(handler)
                 }
                 Activation::Pairs | Activation::Forward | Activation::Protected(None, _) => {}
+                #[cfg(feature = "c-host")]
+                Activation::Call(_) => {}
             }
         }
     }
@@ -1204,11 +1221,20 @@ impl Lua {
                         action = ByteExit::Return(out);
                         continue;
                     }
+                    #[cfg(feature = "c-host")]
+                    Some(Activation::Call(_)) => {
+                        stack.pop();
+                        values.insert(0, Value::Bool(true));
+                        action = ByteExit::Return(values);
+                        continue;
+                    }
                     Some(Activation::Pairs | Activation::Forward | Activation::Protected(_, _)) => {
                         match stack.pop() {
                             Some(Activation::Pairs) => values.resize(4, Value::Nil),
                             Some(Activation::Protected(_, base)) => {
-                                self.native_depth -= 1;
+                                if charged_boundary(stack.len(), base) {
+                                    self.native_depth -= 1;
+                                }
                                 values.insert(0, Value::Bool(true));
                                 if base.is_some() {
                                     action = ByteExit::Return(values);
@@ -1266,7 +1292,10 @@ impl Lua {
         let outer = self.native_depth;
         self.native_depth += stack
             .iter()
-            .filter(|a| matches!(a, Activation::Protected(_, _)))
+            .enumerate()
+            .filter(
+                |(i, a)| matches!(a, Activation::Protected(_, base) if charged_boundary(*i, *base)),
+            )
             .count();
         let result = self.resume_protected(stack, action);
         self.native_depth = outer;
@@ -1353,7 +1382,9 @@ impl Lua {
             } else {
                 stack[index] = Activation::Forward;
             }
-            self.native_depth -= 1;
+            if charged_boundary(index, base) {
+                self.native_depth -= 1;
+            }
             #[cfg(feature = "c-host")]
             if self.debug_state.require_base.is_some()
                 && self.debug_state.retry_depth == Some(self.native_depth)
@@ -2959,6 +2990,7 @@ impl Lua {
         target: Value,
         args: Values,
         handler: Option<Value>,
+        protected: bool,
     ) -> Result<(bool, Values)> {
         if self.native_depth + 1 >= super::NATIVE_LIMIT {
             return Ok((false, vec![Value::Bool(false), bytes("C stack overflow")]));
@@ -2970,6 +3002,11 @@ impl Lua {
         self.threads.yield_depth = depth;
         match result {
             Ok(Stop::Yield(values)) => {
+                // The temporary boundary only services the original
+                // synchronous request. After a yield, only pcallk catches.
+                if !protected {
+                    frames[0] = Activation::Call(original);
+                }
                 self.threads.peer_callee = frames;
                 Ok((true, values))
             }

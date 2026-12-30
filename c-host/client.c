@@ -940,6 +940,14 @@ retry_request:
             if (status == LX_EXIT_CLOSE) release(owner(L));
             exit((int)value);
         }
+        if (status == LX_CANCEL_FRAME) {
+            int64_t tid;
+            if (!transfer(L->fd,&tid,sizeof(tid),0) || tid<0) abort();
+            lua_State *t=try_thread_state(L,tid);
+            if (!t) abort();
+            (void)take_k(t,value,unpark_frame(t->frames,value));
+            continue;
+        }
         if (status == LX_CALL || (status==LX_RESUME_YIELD || status==LX_RESUME_ERROR ||
             status==LX_RESUME_HANDLER || status==LX_HOOK) || status == LX_RESUME_MEMORY) {
             int64_t tid;

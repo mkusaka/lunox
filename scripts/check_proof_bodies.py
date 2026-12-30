@@ -662,6 +662,20 @@ def check(module, model, name):
             reset_records(t->frames);
             continue;
         }"""
+        cancel_owner = """    pub(super) fn host_cancel_frame(&self, handle: i64) -> Result<()> {
+        let tid = i64::try_from(self.threads.current).map_err(|_| "invalid callback thread")?;
+        send(Reply::CancelFrame, handle, &tid.to_le_bytes())
+    }"""
+        cancel_dispatch = """        if (status == LX_CANCEL_FRAME) {
+            int64_t tid;
+            if (!transfer(L->fd,&tid,sizeof(tid),0) || tid<0) abort();
+            lua_State *t=try_thread_state(L,tid);
+            if (!t) abort();
+            (void)take_k(t,value,unpark_frame(t->frames,value));
+            continue;
+        }"""
+        if host.count(cancel_owner) != 1 or client.count(cancel_dispatch) != 1:
+            raise ValueError("review abandoned C continuation release")
         if host.count(reset_frames) != 1 or client.count(release_frames) != 1:
             raise ValueError("review call record reset before implicit cleanup")
         if (client.count(owned) != 1 or client.count(confirm) != 1
@@ -762,6 +776,15 @@ impl FailedCallback {
         if returning {
             super::test_api::ApiContinuation::finish_held(self)?;
         }"""
+        abandon = """        #[cfg(feature = "c-host")]
+        if !self.direct
+            && !self.protected
+            && let Some(handle) = self.peer
+        {
+            lua.host_cancel_frame(handle)?;
+        }"""
+        if api.count(abandon) != 1 or api.index(abandon) >= api.index("let held = self.held;"):
+            raise ValueError("review cancellation before unwinding an interrupted call")
         if (client.count("int64_t value = result==-2 && frame ? -6 : result;") != 1
                 or rust.count(capture_prefix) != 1 or host.count(hold_return) != 1
                 or host.count(finish_return) != 1 or host.index(hold_return) >= host.index(finish_return)
@@ -1041,7 +1064,13 @@ impl FailedCallback {
             "hidden_registers:usize::from(vararg.as_deref()==Some(\"\")),",
             ".push(Binding::Local(name.clone(),LocalKind::Vararg));",
             "ifself.has_registers(200,extra){",
-            "ifslots>255-200&&!self.has_registers(255,slots){",
+            "slots>255-200&&!self.has_registers(255,slots)",
+            "ifself.register_overflow(slots){",
+            "letprefix=self.expression_slots+prefix;",
+            "self.with_expression_slots(prefix,|p|p.expr(0))?",
+            "self.with_expression_slots(slots,|p|p.expr(0))?",
+            "self.expression_slots=0;",
+            "(self.loops,self.vararg,self.expression_slots)=old;",
             "self.register_exprs(prefix,Some(line))",
             "self.register_exprs(0,None)?",
         ):
@@ -1835,6 +1864,11 @@ impl FailedCallback {
         self.threads.yield_depth = depth;
         match result {
             Ok(Stop::Yield(values)) => {
+                // The temporary boundary only services the original
+                // synchronous request. After a yield, only pcallk catches.
+                if !protected {
+                    frames[0] = Activation::Call(original);
+                }
                 self.threads.peer_callee = frames;
                 Ok((true, values))
             }"""
@@ -1850,7 +1884,7 @@ impl FailedCallback {
         let target = s.pop()?;
         let handler = (handler != Nil).then_some(handler);
         let previous = std::mem::take(&mut self.handler_exhausted);
-        let result = self.host_nested_call(target, args, handler);
+        let result = self.host_nested_call(target, args, handler, protected);
         let exhausted = std::mem::replace(&mut self.handler_exhausted, previous);
         let (paused, mut values) = result?;
         if paused {
@@ -1886,13 +1920,13 @@ impl FailedCallback {
             Some(State::Suspended(stack)) if self.visible_yield_slots(id) => {
                 if let Some(debug) = self.debug.get(&id) {
                     // Each nested host call parks its caller immediately
-                    // before a protection boundary tagged by debug depth.
+                    // before a call boundary tagged by debug depth.
                     let mut parents = stack
                         .windows(2)
                         .filter_map(|pair| match pair {
                             [
                                 Activation::Api(frame),
-                                Activation::Protected(_, Some(depth)),
+                                Activation::Protected(_, Some(depth)) | Activation::Call(depth),
                             ] => Some((*depth, frame.saved_peer_values())),
                             _ => None,
                         })
@@ -2811,6 +2845,8 @@ impl HostStrings {
                     visit(handler)
                 }
                 Activation::Pairs | Activation::Forward | Activation::Protected(None, _) => {}
+                #[cfg(feature = "c-host")]
+                Activation::Call(_) => {}
             }
         }
     }"""
@@ -3870,6 +3906,16 @@ impl HostStrings {
             if source.count(text) != 1:
                 raise ValueError("review native close depth or transformation timing")
     if name == "protected_boundary":
+        charged = """// A fresh host request starts at index zero. Once parked behind an
+// API record it has left the native stack, even when it still catches.
+fn charged_boundary(index: usize, base: Option<usize>) -> bool {
+    index == 0 || base.is_none()
+}"""
+        if (rust.count(charged) != 1 or rust.count("charged_boundary(") != 4
+                or rust.count("if charged_boundary(stack.len(), base)") != 1
+                or rust.count("if charged_boundary(index, base)") != 1
+                or rust.count("if charged_boundary(*i, *base)") != 1):
+            raise ValueError("review active versus suspended protection charges")
         clauses = """        while i != 0
             invariant
                 i<=stack.len(),

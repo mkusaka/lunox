@@ -275,8 +275,15 @@ impl ApiContinuation {
     }
 
     // A protected caller can recover from a failing implicit closer.
-    // A reset instead discards every record after all closers complete.
+    // A reset instead clears interrupted records before any closer runs.
     pub(super) fn unwind(self, lua: &mut Lua, cause: Result<()>) -> Result<()> {
+        #[cfg(feature = "c-host")]
+        if !self.direct
+            && !self.protected
+            && let Some(handle) = self.peer
+        {
+            lua.host_cancel_frame(handle)?;
+        }
         #[cfg(feature = "c-host")]
         let held = self.held;
         let result = self.close(lua, cause);

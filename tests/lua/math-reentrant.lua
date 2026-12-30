@@ -52,3 +52,38 @@ for _, maximum in ipairs({false,true}) do
     local ok, err = pcall(select_outer,a,b,c)
     assert(not ok and err==token)
 end
+-- A callback can replace every remaining operand with a primitive.
+-- A second metamethod call or a lossy integer conversion changes the winner.
+for _, maximum in ipairs({false,true}) do
+    local extreme = maximum and math.max or math.min
+    local count, mt = 0, {}
+    local input = setmetatable({},mt)
+    local function compare(current,next_value)
+        function mt.__lt()
+            count = count + 1
+            assert(debug.setlocal(2,2,current)=='(C temporary)')
+            assert(debug.setlocal(2,3,next_value)=='(C temporary)')
+            return true
+        end
+        return extreme(input,input,input)
+    end
+    local whole, rounded = 9007199254740993, 9007199254740992.0
+    local winner = compare(whole,rounded)
+    if maximum then
+        assert(winner==whole and math.type(winner)=='integer')
+    else
+        assert(winner==rounded and math.type(winner)=='float')
+    end
+    assert(1/compare(-0.0,0.0)==-math.huge)
+    assert(compare(4,0/0)==4)
+    local nan = compare(0/0,4)
+    assert(nan~=nan)
+    local high = compare(math.maxinteger,0x1p63)
+    if maximum then
+        assert(high==0x1p63 and math.type(high)=='float')
+    else
+        assert(high==math.maxinteger and math.type(high)=='integer')
+    end
+    assert(math.type(compare(math.mininteger,-0x1p63))=='integer')
+    assert(compare(-0x1p63,math.mininteger)==math.mininteger and count==7)
+end

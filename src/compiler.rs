@@ -171,6 +171,7 @@ pub(crate) fn parse_bounded(
         nesting: 0,
         loops: 0,
         vararg: true,
+        expression_slots: 0,
         labels: None,
         literals: LiteralPool::default(),
         identifiers: None,
@@ -487,6 +488,7 @@ struct Parser<'a> {
     nesting: usize,
     loops: usize,
     vararg: bool,
+    expression_slots: usize,
     bindings: Vec<Binding>,
     labels: Option<HashMap<String, VisibleLabel>>,
     literals: LiteralPool,
@@ -1378,9 +1380,10 @@ impl Parser<'_> {
             self.bindings
                 .push(Binding::Local(name.clone(), LocalKind::Vararg));
         }
-        let old = (self.loops, self.vararg);
+        let old = (self.loops, self.vararg, self.expression_slots);
         self.loops = 0;
         self.vararg = vararg.is_some();
+        self.expression_slots = 0;
         let labels = self.labels.take();
         let pending = std::mem::take(&mut self.pending);
         let outer = std::mem::take(&mut self.lines);
@@ -1402,7 +1405,7 @@ impl Parser<'_> {
         self.labels = labels;
         self.pending = pending;
         self.bindings.truncate(saved);
-        (self.loops, self.vararg) = old;
+        (self.loops, self.vararg, self.expression_slots) = old;
         let last = self.token_lines[self.position - 1];
         Ok(Expr::Function(
             params,
@@ -1553,12 +1556,30 @@ impl Parser<'_> {
         }
     }
 
+    // Only the callee, receiver and preceding results stay live while
+    // parsing a nested call. Its own arguments are released on return.
+    fn with_expression_slots<T>(
+        &mut self,
+        slots: usize,
+        parse: impl FnOnce(&mut Self) -> Parsed<T>,
+    ) -> Parsed<T> {
+        let saved = std::mem::replace(&mut self.expression_slots, slots);
+        let result = parse(self);
+        self.expression_slots = saved;
+        result
+    }
+
+    fn register_overflow(&self, slots: usize) -> bool {
+        // At most 200 locals (including hidden registers) are live.
+        slots > 255 - 200 && !self.has_registers(255, slots)
+    }
+
     // The function and optional receiver precede call arguments.
     // Returns have no prefix. Lua commits each preceding expression
     // after consuming the comma, and the last scalar after matching ')'.
     fn register_exprs(&mut self, prefix: usize, closing: Option<u32>) -> Parsed<Vec<Expr>> {
         let mut start = self.position;
-        let mut values = vec![self.expr(0)?];
+        let mut values = vec![self.with_expression_slots(prefix, |p| p.expr(0))?];
         loop {
             let end = self.position;
             let more = self.eat(",");
@@ -1566,13 +1587,10 @@ impl Parser<'_> {
                 self.close(")", "(", line)?;
             }
             let slots = prefix + values.len();
-            // At most 200 locals (including hidden registers) are live.
-            if slots > 255 - 200 && !self.has_registers(255, slots) {
+            if self.register_overflow(slots) {
                 let position = match values.last() {
                     // These operands need a temporary before the caller
                     // commits the result to a register.
-                    Some(Expr::Call(f, ..)) if matches!(f.as_ref(), Expr::Var(_)) => start + 1,
-                    Some(Expr::Method(f, ..)) if matches!(f.as_ref(), Expr::Var(_)) => start + 3,
                     Some(Expr::Table(_)) => start,
                     Some(Expr::Function(..)) => end,
                     Some(Expr::Vararg) if !more => end,
@@ -1584,11 +1602,15 @@ impl Parser<'_> {
                 return Ok(values);
             }
             start = self.position;
-            values.push(self.expr(0)?);
+            values.push(self.with_expression_slots(slots, |p| p.expr(0))?);
         }
     }
 
     fn arguments(&mut self, prefix: usize) -> Parsed<Vec<Expr>> {
+        let prefix = self.expression_slots + prefix;
+        if self.register_overflow(prefix) {
+            return Err(self.limit_error(self.position, "registers", 255));
+        }
         match self.take() {
             Token::Sym("(") => {
                 if self.eat(")") {
@@ -1597,8 +1619,18 @@ impl Parser<'_> {
                 let line = self.token_lines[self.position - 1];
                 self.register_exprs(prefix, Some(line))
             }
-            Token::Sym("{") => Ok(vec![self.table()?]),
-            Token::Bytes(s) => Ok(vec![self.literal(s)]),
+            Token::Sym("{") => {
+                if self.register_overflow(prefix + 1) {
+                    return Err(self.limit_error(self.position - 1, "registers", 255));
+                }
+                Ok(vec![self.with_expression_slots(prefix, Self::table)?])
+            }
+            Token::Bytes(s) => {
+                if self.register_overflow(prefix + 1) {
+                    return Err(self.limit_error(self.position, "registers", 255));
+                }
+                Ok(vec![self.literal(s)])
+            }
             _ => Err(self.previous_error("function arguments expected")),
         }
     }
