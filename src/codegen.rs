@@ -2455,6 +2455,77 @@ a=1
     }
 
     #[test]
+    fn two_result_calls_match_proof_words() -> Result<()> {
+        for (left, l) in [("x", 0), ("y", 1)] {
+            for (right, r) in [("x", 0), ("y", 1)] {
+                let source = format!("return function(x,y) return {left},{right} end");
+                let p = compile_chunk(source.as_bytes(), b"=returns")?;
+                assert_eq!(
+                    p.protos[0].code,
+                    [
+                        Instruction::abc("MOVE", 2, l, 0, false)?.0,
+                        Instruction::abc("MOVE", 3, r, 0, false)?.0,
+                        Instruction::abc("RETURN", 2, 3, 0, true)?.0,
+                        Instruction::abc("RETURN0", 0, 1, 0, false)?.0,
+                    ],
+                    "{source}"
+                );
+            }
+        }
+        for (targets, l, r) in [("x,y", 1, 2), ("y,x", 2, 1), ("x,x", 1, 1), ("y,y", 2, 2)] {
+            let source = format!("return function(f,x,y) {targets}=f(x,y); return x,y end");
+            let p = compile_chunk(source.as_bytes(), b"=targets")?;
+            assert_eq!(
+                p.protos[0].code,
+                [
+                    Instruction::abc("MOVE", 3, 0, 0, false)?.0,
+                    Instruction::abc("MOVE", 4, 1, 0, false)?.0,
+                    Instruction::abc("MOVE", 5, 2, 0, false)?.0,
+                    Instruction::abc("CALL", 3, 3, 3, false)?.0,
+                    Instruction::abc("MOVE", r, 4, 0, false)?.0,
+                    Instruction::abc("MOVE", l, 3, 0, false)?.0,
+                    Instruction::abc("MOVE", 3, 1, 0, false)?.0,
+                    Instruction::abc("MOVE", 4, 2, 0, false)?.0,
+                    Instruction::abc("RETURN", 3, 3, 0, true)?.0,
+                    Instruction::abc("RETURN0", 0, 1, 0, false)?.0,
+                ],
+                "{source}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn aliased_result_assignments_match_lua_5_5_1() -> Result<()> {
+        // Independent outputs from Lua 5.5.1. Duplicate destinations
+        // observe the leftmost returned value, not the rightmost.
+        for (projection, expected) in [
+            ("x,x", "11,11 11,11 11,22 11,11"),
+            ("x,y", "11,22 22,11 11,22 11,11"),
+            ("y,x", "22,11 11,22 22,22 11,22"),
+            ("y,y", "22,22 22,22 22,22 11,22"),
+        ] {
+            for (targets, pair) in ["x,y", "y,x", "x,x", "y,y"]
+                .into_iter()
+                .zip(expected.split_whitespace())
+            {
+                let source = format!(
+                    "local function f(x,y) return {projection} end
+                    local function g(f,x,y) {targets}=f(x,y); return x,y end
+                    print(g(f,11,22))"
+                );
+                let proto = compile_chunk(source.as_bytes(), b"=overlap")?;
+                crate::validate::validate(&proto)?;
+                let mut vm = crate::Lua::new();
+                vm.run_bytecode(&crate::chunk::dump(&proto, true)?)?;
+                let expected = format!("{}\n", pair.replace(',', "\t"));
+                assert_eq!(vm.take_output(), expected.as_bytes(), "{source}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn tailcall_only_for_unadjusted_final_calls() -> Result<()> {
         for (source, expected) in [
             ("return f(...)", true),

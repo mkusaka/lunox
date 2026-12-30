@@ -97,3 +97,120 @@ impl Rc {
         // END RUST
     }
 }
+
+mod active {
+use super::*;
+verus! {
+pub(super) struct Roots {
+    pub(super) slots: Vec<Slot>,
+    pub(super) extras: Vec<u64>,
+    pub(super) objects: Vec<u64>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Mark {
+    pub(super) slots: usize,
+    pub(super) extras: usize,
+    pub(super) objects: usize,
+}
+
+pub(super) open spec fn clip(n:nat,b:usize) -> int {
+    if n<=b { n as int } else { b as int }
+}
+
+pub(super) open spec fn limit(n:nat,prev:Option<Mark>) -> int {
+    match prev {
+        None => n as int,
+        Some(b) => clip(n,b.slots),
+    }
+}
+
+impl Roots {
+    pub(super) fn frame(
+        &mut self,
+        previous: Option<Mark>,
+        regs: &[Slot],
+        captures: &[Slot],
+    ) -> (out: Mark)
+        requires limit(old(self).slots@.len(),previous)+regs.len()+captures.len()<=usize::MAX,
+        ensures
+            out.slots==limit(old(self).slots@.len(),previous),
+            out.extras==(match previous {
+                None => old(self).extras@.len() as int,
+                Some(b) => clip(old(self).extras@.len(),b.extras),
+            }),
+            out.objects==(match previous {
+                None => old(self).objects@.len() as int,
+                Some(b) => clip(old(self).objects@.len(),b.objects),
+            }),
+            final(self).slots@==old(self).slots@.take(out.slots as int)+regs@+captures@,
+            final(self).extras@==old(self).extras@.take(out.extras as int),
+            final(self).objects@==old(self).objects@.take(out.objects as int),
+    {
+        // START RUST
+        let mut base = self.mark();
+        if let Some(mark) = previous {
+            self.extras.truncate(mark.extras);
+            self.objects.truncate(mark.objects);
+            base = self.mark();
+            base.slots = base.slots.min(mark.slots);
+        }
+        root_slots(&mut self.slots, base.slots, regs, captures);
+        base
+        // END RUST
+    }
+
+    pub(super) fn mark(&self) -> (out: Mark)
+        ensures out.slots==self.slots@.len(), out.extras==self.extras@.len(),
+            out.objects==self.objects@.len(),
+    {
+        // START RUST
+        Mark {
+            slots: self.slots.len(),
+            extras: self.extras.len(),
+            objects: self.objects.len(),
+        }
+        // END RUST
+    }
+
+    pub(super) fn restore(&mut self, mark: Mark) -> (out: ())
+        ensures
+            final(self).slots@==old(self).slots@.take(clip(old(self).slots@.len(),mark.slots)),
+            final(self).extras@==old(self).extras@.take(clip(old(self).extras@.len(),mark.extras)),
+            final(self).objects@==old(self).objects@.take(clip(old(self).objects@.len(),mark.objects)),
+    {
+        // START RUST
+        self.slots.truncate(mark.slots);
+        self.extras.truncate(mark.extras);
+        self.objects.truncate(mark.objects);
+        // END RUST
+    }
+}
+
+// A child installs a fresh frame, then replaces it via the returned
+// boundary. Neither pass may reorder caller identities even if the
+// replacement window has a different size or aliases the caller.
+fn replace_and_return(roots:&mut Roots,a:&[Slot],b:&[Slot],c:&[Slot],d:&[Slot])
+    requires
+        old(roots).slots@.len()+a.len()+b.len()<=usize::MAX,
+        old(roots).slots@.len()+c.len()+d.len()<=usize::MAX,
+    ensures
+        final(roots).slots@==old(roots).slots@,
+        final(roots).extras@==old(roots).extras@,
+        final(roots).objects@==old(roots).objects@,
+{
+    let ghost caller=roots.slots@;
+    let ghost extra=roots.extras@;
+    let ghost objects=roots.objects@;
+    let start=roots.frame(None,a,b);
+    assert(caller.take(caller.len() as int) =~= caller);
+    assert(extra.take(extra.len() as int) =~= extra);
+    assert(objects.take(objects.len() as int) =~= objects);
+    assert(roots.slots@.take(start.slots as int) =~= caller);
+    let again=roots.frame(Some(start),c,d);
+    assert(roots.slots@ =~= caller+c@+d@);
+    assert(roots.slots@.take(start.slots as int) =~= caller);
+    roots.restore(again);
+}
+}
+}

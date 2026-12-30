@@ -44,3 +44,37 @@ Parsing, lexical lookup across the caller and callee, dynamic function
 selection, hooks, metamethods, captured slots, pending closers and GC
 are outside this result. It uses the modeled register vector and
 selected source-checked kernels.
+
+## Two returned values
+
+The `pair` theorem uses the same machinery for a callee returning two
+parameters. Each result independently selects either parameter. The
+caller assigns the pair to two locals and returns both locals. The
+proof covers all projected values, including nil, identical inputs,
+opaque identities and closures. When both destinations name the same
+local, the right-hand store precedes the left-hand store. The first
+result wins and the other local is unchanged.
+
+`two_result_calls_match_proof_words` compares all four callee projections
+and four caller destination combinations against the compiler.
+`aliased_result_assignments_match_lua_5_5_1` checks the 16 combinations
+through the actual bytecode interpreter with two distinguishable
+integers and reference outputs from Lua 5.5.1.
+
+## Arbitrary straight-line callees
+
+[The sequence proof](fragments/sequence.rs) extends the arithmetic
+example to a finite sequence of resolved local assignments. The CALL
+and return counts vary independently. Parameters come from the old
+caller, any unused callee slots are initialized to nil, and every
+assignment reads the previous assignment's state. A separate source
+evaluator defines the result. Its success requires valid register
+indices and integer operations, including nonzero divisors.
+
+The theorem constructs the CALL, arithmetic pairs and specialized
+RETURN0, RETURN1 or general fixed RETURN. It executes the emitted words
+and proves every final caller slot agrees with the evaluator, including
+discarded, padded and overlapping results. The returned range is already
+contiguous. Lowering a list of arbitrary expressions into that range
+and deciding eligibility for return specialization remain separate
+obligations. The general fixed RETURN assumes no pending closers.

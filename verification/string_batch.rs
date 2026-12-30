@@ -163,3 +163,51 @@ verus! {
         assert(prefix * cost == cost * prefix) by(nonlinear_arith);
     }
 }
+
+verus! {
+    fn charge_count(threshold: usize, debt: usize, bytes: usize) -> (count: usize)
+        requires bytes > 0,
+        ensures count>=1,
+            debt>=threshold ==> count==1,
+            debt<threshold ==> count==(threshold-debt-1)/(bytes as int)+1,
+    {
+        assert((threshold.saturating_sub(debt).saturating_sub(1) as int)/(bytes as int)<usize::MAX)
+            by(nonlinear_arith)
+            requires bytes>0, threshold.saturating_sub(debt).saturating_sub(1)<usize::MAX;
+        // START RUST
+        threshold.saturating_sub(debt).saturating_sub(1) / bytes + 1
+        // END RUST
+    }
+}
+
+verus! {
+    // Compose the production cap and control update with the debt model.
+    // An already-due collector can only delay the check for the current visit.
+    fn checked_batch(threshold:usize, debt:usize, cost:usize, left:i64, x:i64, delta:i64)
+        -> (out:(i64,i64,usize))
+        requires cost>0,
+        ensures
+            1<=out.2<=1024,
+            debt>=threshold ==> out.2==1,
+            forall |n:nat| 0<n<out.2 ==> debts(debt as int,cost as int,n)<threshold,
+            out.0!=0 && out.2<1024 ==> debts(debt as int,cost as int,out.2 as nat)>=threshold,
+    {
+        let count=charge_count(threshold,debt,cost);
+        let cap=count.min(1024);
+        let out=transform_batch(left,x,delta,cap);
+        assert forall |n:nat| 0<n<out.2 implies debts(debt as int,cost as int,n)<threshold by {
+            no_early_checkpoint(debt as int,cost as int,threshold as int,cap as int,out.2 as int,n);
+        }
+        if out.0!=0 && out.2<1024 {
+            assert(out.2==count);
+            proof {
+                sum_charges(debt as int,cost as int,out.2 as nat);
+                let d=threshold as int - debt as int;
+                let c=cost as int;
+                assert(d<=c*count) by(nonlinear_arith)
+                    requires c>0,count>=1,d>0 ==> count==(d-1)/c+1;
+            }
+        }
+        out
+    }
+}

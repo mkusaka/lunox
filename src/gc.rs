@@ -342,6 +342,12 @@ impl Default for Collector {
     }
 }
 
+// Number of positive charges up to and including the first checkpoint.
+// Subtract before dividing to avoid overflow even at usize::MAX.
+fn charge_count(threshold: usize, debt: usize, bytes: usize) -> usize {
+    threshold.saturating_sub(debt).saturating_sub(1) / bytes + 1
+}
+
 impl Collector {
     pub(super) fn observe(&mut self) {
         self.observations.get_or_insert_with(Default::default);
@@ -358,10 +364,7 @@ impl Collector {
 
     // Include the allocation that triggers the next checkpoint.
     pub(super) fn charges_until_due(&self, bytes: usize) -> usize {
-        self.threshold()
-            .saturating_sub(self.debt)
-            .div_ceil(bytes)
-            .max(1)
+        charge_count(self.threshold(), self.debt, bytes)
     }
 
     pub(super) fn charge(&mut self, bytes: usize) {
@@ -1078,6 +1081,34 @@ impl Lua {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checkpoint_charges_include_the_triggering_visit() {
+        let points = [
+            0,
+            1,
+            2,
+            23,
+            24,
+            25,
+            1023,
+            1024,
+            1025,
+            usize::MAX - 1,
+            usize::MAX,
+        ];
+        for threshold in points {
+            for debt in points {
+                for &bytes in &points[1..] {
+                    let n = charge_count(threshold, debt, bytes);
+                    assert_eq!(n, threshold.saturating_sub(debt).div_ceil(bytes).max(1));
+                    let after = |i: usize| debt.saturating_add(i.saturating_mul(bytes));
+                    assert!(after(n) >= threshold);
+                    assert!(n == 1 || after(n - 1) < threshold);
+                }
+            }
+        }
+    }
 
     #[test]
     fn only_uninstrumented_standard_streams_can_bypass_shutdown_dispatch()

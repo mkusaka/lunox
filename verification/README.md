@@ -96,7 +96,11 @@ discipline or that register contents match.
 The source checker also compares `register_span` in [frame.rs](frame.rs)
 against the validator.
 
-The same file checks `slot_prefix` and `root_slots` from the collector.
+The same file checks `slot_prefix`, `root_slots` and the collector's
+`mark`, `frame` and `restore` methods. A mark snapshots all three lengths.
+Reusing it clips each vector independently, even if intervening calls
+already shortened the roots. Extra arguments and objects are modeled
+as opaque identities and slot aliases are preserved.
 For arbitrary register and upvalue windows, refreshing a frame leaves
 the precise caller prefix, then each register and each capture in order,
 including aliases. It models `Rc::ptr_eq` as equality of immutable cell
@@ -728,8 +732,12 @@ compares two executable helpers with [string_call.rs](../src/string_call.rs).
 The debt model checks that one saturating charge for the batch equals
 charging after each visit. Given a positive cost, debt below a fixed
 threshold and a cap no greater than the first threshold-crossing visit,
-every proper prefix remains below the threshold. This assumes the
-collector supplies that cap. The proof does not cover binding resolution,
+every proper prefix remains below the threshold. The source checker
+also compares the collector's `charge_count`. The composed `checked_batch`
+uses that count, the 1,024 limit and the actual control update. If the
+collector was already due, exactly one visit is admitted. If a batch
+stops short of 1,024 with visits remaining, the threshold has been met.
+The proof does not cover binding resolution,
 copy-on-write storage, standard library byte routines, the timing of
 interrupts or revalidation after a finalizer.
 

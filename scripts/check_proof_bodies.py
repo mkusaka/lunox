@@ -88,6 +88,10 @@ KERNELS = [
     ("validate", "frame", "register_span"),
     ("gc", "frame", "slot_prefix"),
     ("gc", "frame", "root_slots"),
+    ("gc", "string_batch", "charge_count"),
+    ("gc", "frame", "mark"),
+    ("gc", "frame", "frame"),
+    ("gc", "frame", "restore"),
     ("bytevm", "register", "primitive_integer"),
     ("bytevm", "fragments/fallback", "arithmetic_operands"),
     ("ops", "register", "shift"),
@@ -292,7 +296,10 @@ def check(module, model, name):
             definitions = re.findall(pattern, source, re.M | re.S)
             if len(definitions) != 1 or definitions != re.findall(pattern, verus, re.M | re.S):
                 raise ValueError(f"continuation {record} mismatch")
-    if name in ("batch", "pop_from", "pause_hook", "take_destination",
+    if name == "restore":
+        rust = rust.replace("fn restore(&mut self, mark: Mark) {",
+                            "fn restore(&mut self, mark: Mark) -> () {")
+    if name in ("frame", "mark", "restore", "batch", "pop_from", "pause_hook", "take_destination",
                 "accept", "complete", "evaluate"):
         methods = re.findall(rf"^    (?:pub\(super\) )?fn {name}\(.*?^    \}}$", rust, re.M | re.S)
         if len(methods) != 1:
