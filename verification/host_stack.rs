@@ -34,6 +34,45 @@ verus! {
         // END RUST
     }
 
+    fn thread_baseline(children: usize) -> (total: u128)
+        requires children <= u64::MAX,
+        ensures total == children * 216 + (children + 1) * ((40 + 5) * 16),
+    {
+        // START RUST
+        720 + children as u128 * 936
+        // END RUST
+    }
+
+    fn replace_stack(total: u128, bytes: usize) -> (out: u128)
+        requires
+            720 <= total,
+            total <= u128::MAX - u64::MAX,
+            bytes <= u64::MAX,
+        ensures out + 720 == total + bytes,
+    {
+        // START RUST
+        total - 720 + bytes as u128
+        // END RUST
+    }
+
+    // One unique, live override consumes one not-yet-replaced default
+    // stack. The bound permits either growth or shrinkage.
+    fn replace_live_stack(children: usize, done: usize, charged: u128,
+                          total: u128, slots: usize) -> (next: u128)
+        requires
+            children <= u64::MAX,
+            done <= children,
+            charged <= done * 16000080,
+            total == children * 216 + (children + 1 - done) * 720 + charged,
+            1 <= slots <= MAX,
+        ensures
+            next == children * 216 + (children - done) * 720
+                    + charged + (slots + 5) * 16,
+            charged + (slots + 5) * 16 <= (done + 1) * 16000080,
+    {
+        replace_stack(total, (slots + 5) * 16)
+    }
+
     proof fn quota_bytes(target: int)
         requires 1 <= target <= MAX,
         ensures

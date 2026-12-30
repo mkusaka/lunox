@@ -157,7 +157,8 @@ spec fn valid(tables:usize, functions:usize, obj:Object) -> bool {
 // arithmetic precondition from the arena bounds, including empty ranges.
 fn object_roundtrip(tables:usize, functions:usize, obj:Object) -> (out:Option<usize>)
     requires tables + functions <= usize::MAX, valid(tables,functions,obj),
-    ensures match out {
+    ensures out==encode(tables,obj),
+        match out {
         Some(i) => i < tables + functions && decode(tables,i)==obj,
         None => obj is Thread,
     },
@@ -172,7 +173,7 @@ fn object_roundtrip(tables:usize, functions:usize, obj:Object) -> (out:Option<us
 
 fn slot_roundtrip(tables:usize, functions:usize, i:usize) -> (out:Object)
     requires tables + functions <= usize::MAX, i < tables + functions,
-    ensures valid(tables,functions,out), encode(tables,out)==Some(i),
+    ensures out==decode(tables,i), valid(tables,functions,out), encode(tables,out)==Some(i),
             (out is Table) == (i < tables), (out is Function) == (i >= tables),
 {
     let item = object(tables,i);
@@ -1261,6 +1262,290 @@ fn seed_stack(r:&RootSnapshot,Ghost(h):Ghost<Heap>) -> (out:Vec<Object>)
             == h.roots.contains(x) by {
             ids_member(None,out@,x);
         }
+    }
+    out
+}
+
+// Both sweep paths enumerate the same complement. The excluded slice
+// contains every previously free table/function and all marked objects.
+// Repetition and order are irrelevant. Threads never have arena slots.
+spec fn in_range(t:usize,f:usize,xs:Seq<Object>) -> bool {
+    forall |i:int| 0<=i<xs.len() ==> valid(t,f,#[trigger] xs[i])
+}
+
+proof fn slot_inverse(t:usize,f:usize,j:usize)
+    requires t+f<=usize::MAX, j<t+f,
+    ensures valid(t,f,decode(t,j)), encode(t,decode(t,j))==Some(j),
+{}
+
+fn all_candidates(n:usize) -> (out:Vec<bool>)
+    ensures out.len()==n, forall |j:int| 0<=j<n ==> #[trigger] out@[j],
+{
+    let mut bits=Vec::new();
+    while bits.len()<n
+        invariant
+            bits.len()<=n,
+            forall |j:int| 0<=j<bits.len() ==> #[trigger] bits@[j],
+        decreases n-bits.len(),
+    {
+        bits.push(true);
+    }
+    bits
+}
+
+fn candidate_bits(t:usize,f:usize,excluded:&[Object]) -> (bits:Vec<bool>)
+    requires t+f<=usize::MAX, in_range(t,f,excluded@),
+    ensures
+        bits.len()==t+f,
+        forall |j:int| 0<=j<t+f ==> #[trigger] bits@[j]==!excluded@.contains(decode(t,j as usize)),
+{
+    let mut bits=all_candidates(t+f);
+    let mut i=0usize;
+    while i<excluded.len()
+        invariant
+            t+f<=usize::MAX, in_range(t,f,excluded@), i<=excluded.len(), bits.len()==t+f,
+            forall |j:int| 0<=j<t+f ==> #[trigger] bits@[j]
+                == !excluded@.take(i as int).contains(decode(t,j as usize)),
+        decreases excluded.len()-i,
+    {
+        let ghost prior=bits@;
+        let ghost before=excluded@.take(i as int);
+        let obj=excluded[i];
+        let location=object_roundtrip(t,f,obj);
+        if let Some(j)=location { bits.set(j,false); }
+        assert(before.push(obj) =~= excluded@.take(i+1));
+        assert forall |j:int| 0<=j<t+f implies #[trigger] bits@[j]
+            == !excluded@.take(i+1).contains(decode(t,j as usize)) by {
+            let item=decode(t,j as usize);
+            slot_inverse(t,f,j as usize);
+            pushed(before,obj,item);
+            assert(prior[j]==!before.contains(item));
+            if item==obj { assert(location==Some(j as usize)); }
+            else if let Some(index)=location { assert(index!=j); }
+        }
+        i+=1;
+    }
+    assert(excluded@.take(i as int) =~= excluded@);
+    bits
+}
+
+spec fn victims(t:usize,excluded:Seq<Object>,n:nat) -> Seq<Object>
+    decreases n,
+{
+    if n==0 { Seq::empty() }
+    else {
+        let prior=victims(t,excluded,(n-1) as nat);
+        let obj=decode(t,(n-1) as usize);
+        if excluded.contains(obj) { prior } else { prior.push(obj) }
+    }
+}
+
+proof fn victims_member(t:usize,f:usize,excluded:Seq<Object>,n:nat,obj:Object)
+    requires t+f<=usize::MAX, n<=t+f, valid(t,f,obj),
+    ensures victims(t,excluded,n).contains(obj)==(!excluded.contains(obj)
+        && match encode(t,obj) { Some(j) => j<n, None => false }),
+    decreases n,
+{
+    if n>0 {
+        let j=(n-1) as usize;
+        let item=decode(t,j);
+        let prior=victims(t,excluded,(n-1) as nat);
+        victims_member(t,f,excluded,(n-1) as nat,obj);
+        slot_inverse(t,f,j);
+        if encode(t,obj)==Some(j) { injective(t,f,item,obj,j); }
+        pushed(prior,item,obj);
+    }
+}
+
+proof fn fresh_push<T>(xs:Seq<T>,x:T)
+    requires xs.no_duplicates(), !xs.contains(x),
+    ensures xs.push(x).no_duplicates(),
+{
+    let ys=xs.push(x);
+    assert forall |i:int,j:int| 0<=i<ys.len() && 0<=j<ys.len() && i!=j
+        implies ys[i]!=ys[j] by {
+        if i==xs.len() { assert(xs[j]!=x); }
+        else if j==xs.len() { assert(xs[i]!=x); }
+        else { assert(xs[i]!=xs[j]); }
+    }
+}
+
+proof fn victims_unique(t:usize,f:usize,excluded:Seq<Object>,n:nat)
+    requires t+f<=usize::MAX, n<=t+f,
+    ensures victims(t,excluded,n).no_duplicates(),
+    decreases n,
+{
+    if n>0 {
+        let j=(n-1) as usize;
+        let item=decode(t,j);
+        let prior=victims(t,excluded,(n-1) as nat);
+        victims_unique(t,f,excluded,(n-1) as nat);
+        if !excluded.contains(item) {
+            slot_inverse(t,f,j);
+            victims_member(t,f,excluded,(n-1) as nat,item);
+            fresh_push(prior,item);
+        }
+    }
+}
+
+fn sweep_work(t:usize,f:usize,excluded:&[Object],dense:bool) -> (out:Vec<Object>)
+    requires t+f<=usize::MAX, in_range(t,f,excluded@),
+    ensures
+        out@==victims(t,excluded@,(t+f) as nat),
+        out@.no_duplicates(),
+        forall |o:Object| valid(t,f,o) ==> #[trigger] out@.contains(o)
+            == (!(o is Thread) && !excluded@.contains(o)),
+{
+    let bits=if dense { candidate_bits(t,f,excluded) } else { Vec::new() };
+    let mut out=Vec::new();
+    let mut i=0usize;
+    while i<t+f
+        invariant
+            t+f<=usize::MAX, i<=t+f, out@==victims(t,excluded@,i as nat),
+            dense ==> bits.len()==t+f,
+            dense ==> (forall |j:int| 0<=j<t+f ==> #[trigger] bits@[j]
+                == !excluded@.contains(decode(t,j as usize))),
+        decreases t+f-i,
+    {
+        let obj=slot_roundtrip(t,f,i);
+        let dead=if dense { bits[i] } else { !marked_before(excluded,obj) };
+        proof { decode_identity(obj); }
+        assert(dead==!excluded@.contains(obj));
+        if dead { out.push(obj); }
+        assert(out@==victims(t,excluded@,(i+1) as nat));
+        i+=1;
+    }
+    proof {
+        victims_unique(t,f,excluded@,i as nat);
+        assert forall |o:Object| valid(t,f,o) implies #[trigger] out@.contains(o)
+            == (!(o is Thread) && !excluded@.contains(o)) by {
+            victims_member(t,f,excluded@,i as nat,o);
+            match o {
+                Object::Table(_) => {}
+                Object::Function(_) => {}
+                Object::Thread(_) => {}
+            }
+        }
+    }
+    out
+}
+
+// Keep arena tags distinct even when a table and a function share the
+// same integer slot. No uniqueness assumption on the free slices is needed.
+spec fn listed(xs:Seq<usize>,functions:bool,obj:Object) -> bool {
+    match obj {
+        Object::Table(id) => !functions && xs.contains(id),
+        Object::Function(id) => functions && xs.contains(id),
+        Object::Thread(_) => false,
+    }
+}
+
+fn free_objects(t:usize,f:usize,xs:&[usize],functions:bool) -> (out:Vec<Object>)
+    requires forall |i:int| 0<=i<xs.len() ==> #[trigger] xs@[i] < (if functions { f } else { t }),
+    ensures
+        in_range(t,f,out@),
+        forall |o:Object| #[trigger] out@.contains(o)==listed(xs@,functions,o),
+{
+    let mut out=Vec::new();
+    let mut i=0usize;
+    while i<xs.len()
+        invariant
+            i<=xs.len(),in_range(t,f,out@),
+            forall |j:int| 0<=j<xs.len() ==> #[trigger] xs@[j] < (if functions { f } else { t }),
+            forall |o:Object| #[trigger] out@.contains(o)==listed(xs@.take(i as int),functions,o),
+        decreases xs.len()-i,
+    {
+        let ghost prior=out@;
+        let ghost prefix=xs@.take(i as int);
+        let id=xs[i];
+        let obj=if functions { Object::Function(id) } else { Object::Table(id) };
+        assert(valid(t,f,obj));
+        out.push(obj);
+        assert forall |j:int| 0<=j<out.len() implies valid(t,f,#[trigger] out@[j]) by {
+            if j<prior.len() { assert(valid(t,f,prior[j])); }
+        }
+        assert(prefix.push(id) =~= xs@.take(i+1));
+        assert forall |o:Object| #[trigger] out@.contains(o)==listed(xs@.take(i+1),functions,o) by {
+            pushed(prior,obj,o);
+            assert(prior.contains(o)==listed(prefix,functions,o));
+            match o {
+                Object::Table(index) => pushed(prefix,id,index),
+                Object::Function(index) => pushed(prefix,id,index),
+                Object::Thread(_) => {}
+            }
+        }
+        i+=1;
+    }
+    assert(xs@.take(i as int) =~= xs@);
+    out
+}
+
+proof fn union_exclusions(t:usize,f:usize,a:Seq<Object>,b:Seq<Object>)
+    requires in_range(t,f,a),in_range(t,f,b),
+    ensures ({
+        let joined=a+b;
+        &&& in_range(t,f,joined)
+        &&& forall |o:Object| #[trigger] joined.contains(o)==(a.contains(o)||b.contains(o))
+    }),
+{
+    let joined=a+b;
+    assert forall |i:int| 0<=i<joined.len() implies valid(t,f,#[trigger] joined[i]) by {
+        if i<a.len() { assert(valid(t,f,a[i])); }
+        else { assert(valid(t,f,b[i-a.len()])); }
+    }
+    assert forall |o:Object| #[trigger] joined.contains(o)==(a.contains(o)||b.contains(o)) by {
+        if (a+b).contains(o) {
+            let i=choose |i:int| 0<=i<(a+b).len() && (a+b)[i]==o;
+            if i<a.len() { assert(a[i]==o); }
+            else { assert(b[i-a.len()]==o); }
+        }
+        if a.contains(o) {
+            let i=choose |i:int| 0<=i<a.len() && a[i]==o;
+            assert((a+b)[i]==o);
+        }
+        if b.contains(o) {
+            let i=choose |i:int| 0<=i<b.len() && b[i]==o;
+            assert((a+b)[a.len()+i]==o);
+        }
+    }
+}
+
+// The mark iterator is represented by its snapshot. This is the only
+// hypothesis relating the iterator to the marked set, and imposes no order.
+fn sweep_from_mark(t:usize,f:usize,tables:&[usize],functions:&[usize],marks:&[Object],
+                   Ghost(seen):Ghost<Set<Object>>,Ghost(live):Ghost<ISet<int>>)
+                   -> (out:Vec<Object>)
+    requires
+        t+f<=usize::MAX, tables.len()+functions.len()<=usize::MAX,
+        forall |i:int| 0<=i<tables.len() ==> #[trigger] tables@[i]<t,
+        forall |i:int| 0<=i<functions.len() ==> #[trigger] functions@[i]<f,
+        in_range(t,f,marks@),
+        forall |o:Object| #[trigger] marks@.contains(o)==seen.contains(o),
+        gc_graph::marked_exact(object_code(),seen,live),
+    ensures
+        out@.no_duplicates(),
+        forall |o:Object| valid(t,f,o) ==> #[trigger] out@.contains(o)==(
+            !(o is Thread) && !listed(tables@,false,o) && !listed(functions@,true,o)
+            && !live.contains(label(o))),
+{
+    let dense=tables.len()+functions.len()>512;
+    let mut excluded=free_objects(t,f,tables,false);
+    let mut other=free_objects(t,f,functions,true);
+    let ghost a=excluded@;
+    let ghost b=other@;
+    proof {
+        union_exclusions(t,f,a,b);
+        union_exclusions(t,f,a+b,marks@);
+    }
+    excluded.append(&mut other);
+    put_objects(&mut excluded,marks);
+    let out=sweep_work(t,f,excluded.as_slice(),dense);
+    assert forall |o:Object| valid(t,f,o) implies #[trigger] out@.contains(o)==(
+        !(o is Thread) && !listed(tables@,false,o) && !listed(functions@,true,o)
+        && !live.contains(label(o))) by {
+        assert((a+b).contains(o)==(a.contains(o)||b.contains(o)));
+        assert(excluded@.contains(o)==((a+b).contains(o)||marks@.contains(o)));
+        assert(seen.contains(o)==live.contains(label(o)));
     }
     out
 }

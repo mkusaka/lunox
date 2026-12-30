@@ -161,6 +161,11 @@ and control flow through callbacks.
   table key and for a new result. An unchanged `string.gsub` result keeps
   its original string. `tostring` also preserves a string supplied by its
   caller or a metamethod and charges for newly rendered values.
+  A `string.gmatch` iterator exposes its source, pattern and 576-byte
+  state as three upvalues on 64-bit Linux. A C closure made from that
+  function and those upvalues shares the cursor. Captures are charged
+  after the cursor advances. The userdata is opaque. Rust retains the
+  cursor and does not interpret writes to its C storage.
   For table constructors, `table.create`, `table.pack` and explicit
   `lua_createtable` capacity hints,
   a custom allocator reserves Lua-sized hash and array

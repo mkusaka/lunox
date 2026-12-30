@@ -173,7 +173,7 @@ impl Copies {
                             Key::Bytes(ByteKey::Shared(text)) => {
                                 visit(&text, Some(Rc::as_ptr(&text)))
                             }
-                            Key::Bytes(ByteKey::Static(text)) => visit(text, None),
+                            Key::Bytes(ByteKey::Borrowed(text)) => visit(text, None),
                             _ => {}
                         }
                         if let Value::Bytes(text) = value {

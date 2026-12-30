@@ -49,6 +49,8 @@ KERNELS = [
     ("lowering", "fragments/branch", "boolean_words"),
     ("lowering", "fragments/lowering", "indexed_event"),
     ("lowering", "fragments/lowering", "indexed_pair"),
+    ("host_api", "host_stack", "thread_baseline"),
+    ("host_api", "host_stack", "replace_stack"),
     ("host_api", "host_stack", "stack_target"),
     ("coroutine", "host_threads", "resume_count"),
     ("chunk", "fragments/constants", "string_budget"),
@@ -235,6 +237,40 @@ def check(module, model, name):
         code = re.sub(r"(?m)^ *//[^\n]*\n", "", rust)
         if code.count(wiring) != 1:
             raise ValueError("collector root, pop or object edge dispatch changed")
+        complement = """        let tables = self.tables.len();
+        let functions = self.functions.len();
+        if self.free_tables.len() + self.free_functions.len() > 512 {
+            let mut candidates = vec![true; tables + functions];
+            for &id in &self.free_tables {
+                candidates[id] = false
+            }
+            for &id in &self.free_functions {
+                candidates[tables + id] = false
+            }
+            for obj in marked {
+                if let Some(slot) = edges::slot(tables, obj) {
+                    candidates[slot] = false;
+                }
+            }
+            self.collector.work.extend(
+                candidates
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(_, dead)| *dead)
+                    .map(|(i, _)| edges::object(tables, i)),
+            );
+        } else {
+            marked.extend(self.free_tables.iter().copied().map(Object::Table));
+            marked.extend(self.free_functions.iter().copied().map(Object::Function));
+            self.collector.work.extend(
+                (0..tables)
+                    .map(Object::Table)
+                    .chain((0..functions).map(Object::Function))
+                    .filter(|obj| !marked.contains(obj)),
+            );
+        }"""
+        if code.count(complement) != 1:
+            raise ValueError("sweep bitmap or sparse exclusions changed")
         coroutine = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
         trace = """    pub(super) fn trace(&self, id: usize, mut visit: impl FnMut(&Value)) {
         #[cfg(feature = "c-host")]
@@ -508,7 +544,14 @@ def check(module, model, name):
         vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
         for kind in ("Key", "Value"):
             variant = rf"^(?:pub )?enum {kind} \{{\n(.*?)^\}}$"
-            actual = re.findall(variant, vm, re.M | re.S)
+            concrete = variant
+            if kind == "Key":
+                # Lookups may borrow a shorter-lived key. The map and GC
+                # keep the static specialization with the same variants.
+                if vm.count("type Key = KeyRef<'static>;") != 1:
+                    raise ValueError("expected owned or static stored keys")
+                concrete = variant.replace("enum Key ", "enum KeyRef<'a> ")
+            actual = re.findall(concrete, vm, re.M | re.S)
             if len(actual) != 1:
                 raise ValueError(f"expected one {kind} definition")
             scalar = r"^    (Bool|Int|Float|Bytes|Native|UpvalueId)\(.*\),$"

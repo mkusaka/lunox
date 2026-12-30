@@ -163,13 +163,9 @@ impl Lua {
     }
 
     pub(super) fn stringify(&mut self, v: &Value) -> Result<Vec<u8>> {
-        if let Some(method) = self.metamethod(v, "__tostring") {
-            match self.call(method, vec![v.clone()])?.into_iter().next() {
-                Some(Value::Bytes(s)) => Ok(std::rc::Rc::unwrap_or_clone(s)),
-                _ => Err("'__tostring' must return a string".into()),
-            }
-        } else {
-            Ok(self.default_text(v))
+        match self.tostring_result(v.clone())? {
+            Value::Bytes(s) => Ok(std::rc::Rc::unwrap_or_clone(s)),
+            _ => unreachable!("tostring produces a string"),
         }
     }
 

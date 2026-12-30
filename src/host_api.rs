@@ -25,6 +25,7 @@ pub(super) struct Peer {
     copies: host_copies::Copies,
     pub(super) custom_allocator: bool,
     streams: std::collections::HashMap<i64, host_random::Stream>,
+    patterns: std::collections::HashMap<i64, super::ScalarCallback>,
     thread_handles: std::collections::HashSet<usize>,
     stack_bytes: std::collections::HashMap<usize, usize>,
     identities: std::collections::BTreeMap<super::gc::Object, i64>,
@@ -36,14 +37,22 @@ pub(super) struct Peer {
     pub(super) objects: std::collections::HashMap<usize, (Handle, usize, usize)>,
 }
 
+fn thread_baseline(children: usize) -> u128 {
+    720 + children as u128 * 936
+}
+
+fn replace_stack(total: u128, bytes: usize) -> u128 {
+    total - 720 + bytes as u128
+}
+
 impl Peer {
     // Count all initial stacks, including those without a C handle.
     // A reset can shrink a stack below its initial 40 slots.
-    pub(super) fn stack_cost(&self, threads: &super::coroutine::Threads) -> u128 {
-        let mut total = threads.test_count() as u128 * 720;
+    pub(super) fn thread_cost(&self, threads: &super::coroutine::Threads) -> u128 {
+        let mut total = thread_baseline(threads.test_count() - 1);
         for (&id, &bytes) in &self.stack_bytes {
             if threads.has_thread(id) {
-                total = total - 720 + bytes as u128;
+                total = replace_stack(total, bytes);
             }
         }
         total
@@ -93,6 +102,8 @@ mod host_control;
 mod host_copies;
 #[path = "host_debug.rs"]
 mod host_debug;
+#[path = "host_gmatch.rs"]
+mod host_gmatch;
 #[path = "host_libraries.rs"]
 mod host_libraries;
 #[path = "host_random.rs"]
@@ -268,7 +279,12 @@ impl Lua {
         // Assign the same one-based native IDs in every state before the
         // client can change any library tables. Include functions returned
         // by iterators or installed lazily, absent from the initial tables.
-        let mut natives = vec!["ipairsaux", "utf8.codes.strict", "utf8.codes.lax"];
+        let mut natives = vec![
+            "ipairsaux",
+            "utf8.codes.strict",
+            "utf8.codes.lax",
+            host_gmatch::NAME,
+        ];
         for table in &vm.tables {
             for (_, value) in table.stored_entries() {
                 if let Native(name) = value {
@@ -294,6 +310,7 @@ impl Lua {
             copies: Default::default(),
             custom_allocator: false,
             streams: Default::default(),
+            patterns: Default::default(),
             thread_handles: Default::default(),
             stack_bytes: Default::default(),
             // The client reserves these two addresses before publishing
@@ -349,13 +366,17 @@ impl Lua {
                 .natives
                 .get(count(!handle)?)
                 .ok_or("invalid host builtin")?;
+            let pattern = name == host_gmatch::NAME;
             let state = self
                 .callback_slots
                 .get(&id)
-                .and_then(|slots| slots.first())
-                .ok_or("missing random state")?
+                .and_then(|slots| slots.get(if pattern { 2 } else { 0 }))
+                .ok_or("missing builtin state")?
                 .borrow()
                 .clone();
+            if pattern {
+                return self.call_gmatch(state);
+            }
             return self.call_random(name, state, &args);
         }
         let mut s = ApiStack::new(&[], vec![])?;
@@ -911,6 +932,11 @@ impl Lua {
             if let Some(peer) = &mut self.peer
                 && std::mem::take(&mut peer.swept)
             {
+                // Dead iterator cursors can own the last reference to
+                // an external source or pattern. Drop them before sweep.
+                for handle in &peer.disposed {
+                    peer.patterns.remove(handle);
+                }
                 peer.external.retain(|(handle, bytes, _)| {
                     handle.retain_external(bytes.strong_count(), |wire| peer.disposed.push(wire))
                 });
@@ -1310,7 +1336,18 @@ impl Lua {
                     .natives
                     .get(count(a)?)
                     .ok_or("invalid builtin")?;
-                if b != 0
+                if b != 0 && *name == host_gmatch::NAME {
+                    let state = s.upvalues.get(2).ok_or("missing pattern state")?;
+                    let state = state.borrow().clone();
+                    let results = self.call_gmatch(state)?;
+                    // Zero already requests ordinary builtin dispatch.
+                    n = if results.is_empty() {
+                        -1
+                    } else {
+                        results.len() as i64
+                    };
+                    s.values.extend(results);
+                } else if b != 0
                     && matches!(*name, "math.random" | "math.randomseed")
                     && let Some(state) = s.upvalues.first()
                 {

@@ -55,6 +55,15 @@ void run_vm(void (*ready)(uintptr_t,int), uintptr_t token,
             assert(!words[0] && words[1]==1 && !words[2]);
             continue;
         }
+        if (!strcmp(op,"cursor")) {
+            int64_t plan[]={125,576,0};
+            assert(transfer(fd,plan,sizeof(plan),1));
+            assert(transfer(fd,op,sizeof(op),0) && transfer(fd,words,sizeof(words),0));
+            assert(!strcmp(op,"matchready") && !words[1] && !words[2]);
+            int64_t done[]={0,words[0],0};
+            assert(transfer(fd,done,sizeof(done),1));
+            continue;
+        }
         if (!strcmp(op,"produce")) {
             int64_t id=words[0];
             int64_t plan[]={124,id,sizeof(error)};
@@ -156,6 +165,15 @@ int main(void) {
     memcpy(roots,L->identities,sizeof(roots));
     rehash(L);
     size_t before=live;
+    deny=userdata_bytes(0,_Alignof(HostAlign),576);
+    assert(!request(L,"cursor",0,0,NULL,0) && live==before);
+    deny=0;
+    int64_t cursor=request(L,"cursor",0,0,NULL,0);
+    assert(cursor>0 && live==before+1);
+    HostObject *state=*object_slot(L,cursor);
+    assert(state && state->bytes==state->offset+576);
+    dispose_handle(L,cursor);
+    assert(live==before);
     deny=string_allocation(8193);
     assert(!request(L,"produce",2,0,NULL,0) && live==before && !*copy_slot(L,2));
     deny=0;

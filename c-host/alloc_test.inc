@@ -1810,6 +1810,56 @@ static void guest_concat_quota(void) {
     assert(!state.live);
 }
 
+static void pattern_quota(lua_State *L,Ledger *state) {
+    static const char source[]="abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ xy";
+    lua_gc(L,LUA_GCCOLLECT);
+    size_t baseline=state->userdata;
+    assert(!luaL_loadstring(L,"local s=...; return string.gmatch(s,'()(%a+)')"));
+    const char *text=lua_pushexternalstring(L,source,sizeof(source)-1,NULL,NULL);
+    for (int i=0;i<=2;i++) {
+        lua_pushvalue(L,1);
+        lua_pushvalue(L,2);
+        state->reject_tag=i==0 ? LUA_TUSERDATA : i==1 ? LUA_TFUNCTION : 0;
+        int status=lua_pcall(L,1,1,0);
+        state->reject_tag=0;
+        if (i<2) {
+            assert(status==LUA_ERRMEM);
+            lua_pop(L,1);
+            lua_gc(L,LUA_GCCOLLECT);
+            assert(state->userdata==baseline);
+        } else assert(status==LUA_OK);
+    }
+    assert(lua_iscfunction(L,3));
+    lua_CFunction next=lua_tocfunction(L,3);
+    assert(next && state->userdata==baseline+1);
+    assert(lua_getupvalue(L,3,1) && lua_tostring(L,4)==text);
+    assert(lua_getupvalue(L,3,2) && !strcmp(lua_tostring(L,5),"()(%a+)"));
+    assert(lua_getupvalue(L,3,3) && lua_type(L,6)==LUA_TUSERDATA);
+    assert(lua_rawlen(L,6)==576 && lua_touserdata(L,6));
+    lua_pushcclosure(L,next,3);
+    /* Both closures own the same cursor. A refused first capture
+     * advances it before unwinding the protected call. */
+    lua_pushvalue(L,3);
+    state->reject_tag=LUA_TSTRING;
+    int status=lua_pcall(L,0,2,0);
+    state->reject_tag=0;
+    assert(status==LUA_ERRMEM);
+    lua_pop(L,1);
+    lua_pushvalue(L,4);
+    assert(!lua_pcall(L,0,2,0));
+    state->reject=1;
+    assert(lua_tointeger(L,5)==54 && !strcmp(lua_tostring(L,6),"xy"));
+    state->reject=0;
+    lua_pop(L,2);
+    lua_call(L,0,LUA_MULTRET);
+    assert(lua_gettop(L)==3);
+    lua_call(L,0,LUA_MULTRET);
+    assert(lua_gettop(L)==2);
+    lua_settop(L,0);
+    lua_gc(L,LUA_GCCOLLECT);
+    assert(state->userdata==baseline);
+}
+
 static void borrowed_text(lua_State *L,Ledger *state) {
     static const char bytes[]="preserve a borrowed external string through conversion";
     const char *original=lua_pushexternalstring(L,bytes,sizeof(bytes)-1,NULL,NULL);
@@ -1841,6 +1891,7 @@ static void native_string_quota(void) {
     lua_State *L=lua_newstate(tracked_alloc,&state,1);
     assert(L);
     luaL_openselectedlibs(L,LUA_GLIBK|LUA_STRLIBK|LUA_TABLIBK,0);
+    pattern_quota(L,&state);
     borrowed_text(L,&state);
     static const struct { int result; size_t len; const char *source; } scripts[]={
         {1,128,"return string.rep('a',128)"},

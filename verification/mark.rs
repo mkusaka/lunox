@@ -1205,7 +1205,7 @@ verus! {
             end.stack.len()==0,
             reach(h,n+1)==reach(h,n),
         ensures
-            forall |k:K| #[trigger] end.seen.contains(k)==reach(h,n).contains(code(k)),
+            gc_graph::marked_exact(code,end.seen,reach(h,n)),
     {
         keeps_roots(h,n);
         pass_invariant(h,code,roots,steps,end,reach(h,n));

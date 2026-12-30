@@ -307,6 +307,32 @@ mod tests {
     }
 
     #[test]
+    fn numeric_tostring_results_are_convertible_by_lua_auxlib() -> Result<()> {
+        let code = br#"
+            local t = setmetatable({}, {__tostring=function() return 42 end})
+            assert(tostring(t) == "42" and string.format("%s", t) == "42")
+            print(t)
+            getmetatable(t).__tostring = function() return 1.25 end
+            print(string.format("%s", t), t)
+            getmetatable(t).__tostring = function() return false end
+            assert(not pcall(tostring, t))
+            assert(not pcall(string.format, "%s", t))
+            assert(not pcall(print, t))
+        "#;
+        for compiled in [false, true] {
+            let mut vm = Lua::new();
+            if compiled {
+                let proto = crate::codegen::compile_chunk(code, b"=numeric")?;
+                vm.run_bytecode(&crate::chunk::dump(&proto, true)?)?;
+            } else {
+                vm.run(code)?;
+            }
+            assert_eq!(vm.take_output(), b"42\n1.25\t1.25\n");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn stdout_capture_preserves_bytes_and_order() -> Result<()> {
         let mut vm = Lua::new();
         vm.run(

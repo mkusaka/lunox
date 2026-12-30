@@ -6,48 +6,48 @@ use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 #[derive(Clone)]
-pub(super) enum ByteKey {
-    Static(&'static [u8]),
+pub(super) enum ByteKey<'a> {
+    Borrowed(&'a [u8]),
     Shared(Rc<Vec<u8>>),
 }
 
-impl ByteKey {
+impl ByteKey<'_> {
     pub(super) fn as_slice(&self) -> &[u8] {
         match self {
-            Self::Static(s) => s,
+            Self::Borrowed(s) => s,
             Self::Shared(s) => s.as_slice(),
         }
     }
 
     pub(super) fn shared(&self) -> Rc<Vec<u8>> {
         match self {
-            Self::Static(s) => Rc::new(s.to_vec()),
+            Self::Borrowed(s) => Rc::new(s.to_vec()),
             Self::Shared(s) => s.clone(),
         }
     }
 }
 
-impl PartialEq for ByteKey {
+impl PartialEq for ByteKey<'_> {
     fn eq(&self, other: &Self) -> bool {
         self.as_slice() == other.as_slice()
     }
 }
 
-impl Eq for ByteKey {}
+impl Eq for ByteKey<'_> {}
 
-impl Ord for ByteKey {
+impl Ord for ByteKey<'_> {
     fn cmp(&self, other: &Self) -> Ordering {
         self.as_slice().cmp(other.as_slice())
     }
 }
 
-impl PartialOrd for ByteKey {
+impl PartialOrd for ByteKey<'_> {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
 
-impl Hash for ByteKey {
+impl Hash for ByteKey<'_> {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.as_slice().hash(state);
     }
@@ -65,8 +65,14 @@ mod tests {
         table.insert(Key::literal(b"b"), Value::Int(2));
         table.insert(name(), Value::Int(3));
         assert_eq!(table.len(), 2);
+        let dynamic = name().value();
+        let Value::Bytes(buffer) = dynamic else {
+            panic!("missing string")
+        };
+        assert_eq!(table.get_name(&buffer), Some(Value::Int(3)));
         assert_eq!(table.get(&name()), Some(Value::Int(3)));
         table.remove(&name());
+        assert_eq!(table.get_name(&buffer), None);
         assert_eq!(table.get(&Key::literal(b"a\0\xff")), None);
         let (next, value) = table.next(Some(name())).unwrap().unwrap();
         assert_eq!(next.value(), Value::bytes(b"b".to_vec()));

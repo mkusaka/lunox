@@ -598,6 +598,22 @@ retry_request:
             L->data=small_metadata(L,(size_t)n);
             return value;
         }
+        if (status == 125) {
+            if (n || value!=576) abort();
+            unsigned char reply[40]="matchready";
+            size_t offset=userdata_offset(0,_Alignof(HostAlign));
+            size_t bytes=userdata_bytes(0,_Alignof(HostAlign),(size_t)value);
+            HostObject *obj=owner(L)->next_object==INT64_MAX ? NULL :
+                constructor_alloc(L,LUA_TUSERDATA,bytes);
+            int64_t id=0;
+            if (obj) {
+                id=publish_userdata(L,obj,bytes,offset);
+                memset((unsigned char *)obj+offset,0,(size_t)value);
+            }
+            memcpy(reply+16,&id,8);
+            if (!transfer(L->fd,reply,sizeof(reply),1)) abort();
+            continue;
+        }
         if (status == 121) {
             unsigned char initial[32], reply[40]="rngready";
             if (n!=32 || !transfer(L->fd,initial,32,0)) abort();
@@ -904,6 +920,7 @@ static void push_field_key(lua_State *L,const char *key) {
 static int invoke_native(lua_State *L,int index) {
     int args=lua_gettop(L);
     int results=(int)R("native",index,1);
+    if (results<0) return 0;  /* exhausted native iterator */
     if (results) return results;
     lua_insert(L,1);
     lua_call(L,args,LUA_MULTRET);

@@ -176,7 +176,11 @@ the differential tests.
 
 [host_stack.rs](host_stack.rs) checks explicit C API stack requests
 against the one-million-slot limit, including the private function
-position, 1.5× growth and byte accounting for five emergency slots. This
+position, 1.5× growth and byte accounting for five emergency slots.
+The production census starts with one default stack per live thread and
+one LP64 state block per child. Replacing a default cost with an approved
+capacity preserves the sum and its bound, including on shrink. This step
+assumes unique, live overrides, as supplied by the filtered map. This
 does not account for hidden Rust frames. The [C host checks](../docs/c-host.md)
 also cover the shared C growth and index arithmetic with CBMC in
 [host_bounds.c](host_bounds.c).
@@ -733,6 +737,21 @@ encodes the roots and each first visit enumerates the graph's outgoing
 and deferred edges. It does not establish those hypotheses for the full
 VM, verify the library entry operation, or cover iterator internals,
 arena bounds, bitmap allocation or the sweep into free sets.
+
+`sweep_work` checks both ways of constructing the sweep candidates from
+valid arena snapshots. The dense path clears a bitmap at each excluded
+slot. The sparse model tests membership by a linear scan. Both produce
+the same ordered sequence, without duplicates, for any representable
+combined arena size. For a valid identity, membership means it is a table
+or function outside the exclusions. Threads have no slot. The proof
+uses the supplied exclusions. `sweep_from_mark` constructs them from
+separate table and function free lists and a marked-set snapshot. It
+selects the dense path for more than 512 free slots. Given the
+`gc_graph::marked_exact` postcondition of `drained_pass`, its candidates
+are precisely the non-free table and function IDs outside the live set.
+The checker pins both production branches. This assumes in-range
+snapshots and accurate membership of the marked iterator. It does not
+establish free-list integrity or cleanup on reuse.
 
 ## Loop optimizations and frame bounds
 

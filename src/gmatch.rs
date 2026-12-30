@@ -9,13 +9,17 @@ fn string_arg(arg: Option<Value>) -> Result<Vec<u8>> {
     }
 }
 
+fn shared_arg(arg: Option<Value>) -> Result<std::rc::Rc<Vec<u8>>> {
+    match arg {
+        Some(Value::Bytes(s)) => Ok(s),
+        other => string_arg(other).map(std::rc::Rc::new),
+    }
+}
+
 impl Lua {
     pub(super) fn gsub(&mut self, args: Values) -> Result<Values> {
         let mut args = args.into_iter();
-        let source = match args.next() {
-            Some(Value::Bytes(s)) => s,
-            v => std::rc::Rc::new(string_arg(v)?),
-        };
+        let source = shared_arg(args.next())?;
         let pattern = string_arg(args.next())?;
         let replacement = args.next().ok_or("missing replacement value")?;
         let limit = match args.next() {
@@ -44,8 +48,8 @@ impl Lua {
 
     pub(super) fn gmatch(&mut self, args: Values) -> Result<Values> {
         let mut args = args.into_iter();
-        let source = string_arg(args.next())?;
-        let pattern = string_arg(args.next())?;
+        let source = shared_arg(args.next())?;
+        let pattern = shared_arg(args.next())?;
         let init = match args.next() {
             None | Some(Value::Nil) => 1,
             Some(v) => crate::stdlib::integer(&v)?,
@@ -57,10 +61,14 @@ impl Lua {
         } else {
             usize::try_from(init.saturating_sub(1).max(0)).unwrap_or(usize::MAX)
         };
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if self.peer.is_some()
+            && let Some(values) = self.host_gmatch(&source, &pattern, start)?
+        {
+            return Ok(values);
+        }
         let id = self.guest_function(None)?;
         // As in Lua, keep both strings alive through the iterator closure.
-        let source = std::rc::Rc::new(source);
-        let pattern = std::rc::Rc::new(pattern);
         self.callback_slots.insert(
             id,
             vec![

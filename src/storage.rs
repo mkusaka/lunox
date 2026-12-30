@@ -1,7 +1,7 @@
 //! Positive consecutive integers have direct slots. Other keys use a hash
 //! index and an iteration vector. Deleted keys are retained until insertion,
 //! so clearing the current field during next/pairs remains well-defined.
-use super::{HashMap, Key, Result, Value};
+use super::{HashMap, Key, KeyRef, Result, Value};
 
 #[path = "table_growth.rs"]
 mod growth;
@@ -274,14 +274,15 @@ impl Table {
     // Only bootstrap installers can create a nonempty sparse vector
     // without an index. The slots remain the ordinary iteration vector,
     // so next, weak references and deletion see the same positions.
-    fn sparse_slot(&self, key: &Key) -> Option<usize> {
+    fn sparse_slot<'a>(&self, key: &KeyRef<'a>) -> Option<usize> {
         if !self.index.is_empty() {
-            return self.index.get(key).copied();
+            let index: &HashMap<KeyRef<'a>, usize> = &self.index;
+            return index.get(key).copied();
         }
         // Deferred entries are exclusively static byte keys. Compare the
         // length and first byte before touching the rest of either name.
-        let Key::Bytes(name) = key else { return None };
-        let target = name.as_slice();
+        let KeyRef::Bytes(n) = key else { return None };
+        let target = n.as_slice();
         self.sparse.iter().position(|(k, _)| {
             let Key::Bytes(field) = k else { return false };
             let field = field.as_slice();
@@ -558,6 +559,12 @@ impl Table {
             return Self::offset(key).is_some_and(|i| i < self.live);
         }
         self.stored(key).is_some()
+    }
+
+    pub(super) fn get_name(&self, name: &[u8]) -> Option<Value> {
+        let key = KeyRef::Bytes(super::byte_key::ByteKey::Borrowed(name));
+        let value = &self.sparse[self.sparse_slot(&key)?].1;
+        (*value != Value::Nil).then(|| value.clone())
     }
 
     pub(super) fn get(&self, key: &Key) -> Option<Value> {

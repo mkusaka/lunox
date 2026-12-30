@@ -28,14 +28,17 @@ pub enum Value {
 
 #[path = "byte_key.rs"]
 mod byte_key;
-use byte_key::ByteKey;
+// Stored keys own their bytes or refer to static names. A read-only
+// lookup can reborrow the key type for the lifetime of an AST identifier.
+type ByteKey = byte_key::ByteKey<'static>;
+type Key = KeyRef<'static>;
 
 #[derive(Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
-enum Key {
+enum KeyRef<'a> {
     Bool(bool),
     Int(i64),
     Float(u64),
-    Bytes(ByteKey),
+    Bytes(byte_key::ByteKey<'a>),
     Table(usize),
     Userdata(usize),
     Function(usize),
@@ -57,7 +60,7 @@ impl Key {
     }
 
     fn literal(data: &'static [u8]) -> Self {
-        Self::Bytes(ByteKey::Static(data))
+        Self::Bytes(ByteKey::Borrowed(data))
     }
 
     fn bytes(data: Vec<u8>) -> Self {
@@ -739,10 +742,20 @@ impl Lua {
         id
     }
 
-    fn get_literal(&self, id: usize, name: &'static [u8]) -> Value {
-        self.tables[id]
-            .get(&Key::literal(name))
-            .unwrap_or(Value::Nil)
+    fn get_literal(&self, id: usize, name: &[u8]) -> Value {
+        self.tables[id].get_name(name).unwrap_or(Value::Nil)
+    }
+
+    fn lookup_identifier(&self, base: Value, name: &str) -> Result<meta::Operation> {
+        if let Value::Table(id) = base {
+            let raw = self.get_literal(id, name.as_bytes());
+            if raw != Value::Nil || !self.metatables.contains_key(&id) {
+                return Ok(meta::Operation::Ready(raw));
+            }
+        }
+        // A metamethod may retain its key or suspend. Give it ordinary
+        // owned bytes and preserve the full __index chain limit.
+        self.lookup_op(base, bytes(name))
     }
 
     fn get(&self, id: usize, key: Value) -> Value {
@@ -1045,7 +1058,7 @@ impl Lua {
                 Some(cell) => cell.borrow().clone(),
                 None => {
                     let globals = env.locals["_ENV"].borrow().clone();
-                    self.lookup(globals, bytes(name))?
+                    self.lookup_identifier(globals, name)?.finish(self)?
                 }
             },
             Expr::Vararg => {
@@ -1344,7 +1357,7 @@ impl Lua {
             Expr::Method(base, name, args, line) => {
                 let recv = self.one(env, base)?;
                 let f = self
-                    .lookup_op(recv.clone(), bytes(name))
+                    .lookup_identifier(recv.clone(), name)
                     .map_err(|err| self.context(err, env, base))?
                     .finish(self)?;
                 self.roots.value(&f);
@@ -2618,6 +2631,31 @@ mod warnings;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn borrowed_identifiers_respect_overwrites_and_retained_missing_keys() -> Result<()> {
+        let code = br#"
+            local names, check = {}, assert
+            local proxy = setmetatable({present = false}, {__index = function(_, name)
+                names[#names + 1] = name
+                return function(self) return self.value end
+            end})
+            proxy.value = 8
+            do
+                local _ENV = proxy
+                check(present == false and remote(proxy) == 8)
+            end
+            check(proxy:extra() == 8)
+            proxy.extra = function() return 9 end
+            check(proxy:extra() == 9)
+            collectgarbage()
+            check(#names == 2 and names[1] == "remote" and names[2] == "extra")
+        "#;
+        Lua::new().run(code)?;
+        let proto = crate::codegen::compile_chunk(code, b"=identifiers")?;
+        Lua::new().run_bytecode(&crate::chunk::dump(&proto, false)?)?;
+        Ok(())
+    }
 
     #[test]
     fn unused_modules_keep_their_identity_without_building_fields() -> Result<()> {
