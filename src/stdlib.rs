@@ -18,12 +18,29 @@ fn text(s: &str) -> Value {
     Value::bytes(s.as_bytes().to_vec())
 }
 
+fn number_space(byte: u8) -> bool {
+    byte == b' ' || matches!(byte, 9..=13)
+}
+
+fn numeric_span(bytes: &[u8]) -> (usize, usize, bool) {
+    let mut lo = 0;
+    let mut hi = bytes.len();
+    while lo < bytes.len() && number_space(bytes[lo]) {
+        lo += 1;
+    }
+    while lo < hi && number_space(bytes[hi - 1]) {
+        hi -= 1;
+    }
+    let negative = lo < hi && bytes[lo] == b'-';
+    if negative || (lo < hi && bytes[lo] == b'+') {
+        lo += 1;
+    }
+    (lo, hi, negative)
+}
+
 fn numeric_string(bytes: &[u8], base: Option<u32>) -> Option<Value> {
-    let s = str::from_utf8(bytes)
-        .ok()?
-        .trim_matches(|c| matches!(c, ' ' | '\t'..='\r'));
-    let negative = s.starts_with('-');
-    let unsigned = s.strip_prefix(['-', '+']).unwrap_or(s);
+    let (lo, hi, negative) = numeric_span(bytes);
+    let unsigned = str::from_utf8(&bytes[lo..hi]).ok()?;
     if unsigned.is_empty() {
         return None;
     }

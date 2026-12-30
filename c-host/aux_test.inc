@@ -243,6 +243,47 @@ static void aux_tail_hooks(lua_State *L) {
     lua_pushnil(L); lua_setglobal(L, "via");
 }
 
+/* Stack-index and named-slot writes must share the same cells even for
+   call/return events, where yielding is not allowed. */
+static int aux_transfer_phase;
+
+static void aux_transfer_hook(lua_State *L, lua_Debug *ar) {
+    assert(lua_getinfo(L, "Sr", ar));
+    if (strcmp(ar->what, "C")) return;
+    int returning = ar->event == LUA_HOOKRET;
+    assert(aux_transfer_phase++ == returning);
+    int slot = returning ? 2 : 1;
+    assert(ar->ftransfer == slot && ar->ntransfer == 1);
+    assert(lua_gettop(L) == slot);
+    assert(lua_tointeger(L, slot) == (returning ? 44 : -3));
+    lua_Debug frame;
+    assert(lua_getstack(L, 0, &frame));
+    assert(lua_getlocal(L, &frame, slot + 1) == NULL);
+    lua_pushinteger(L, returning ? 71 : -42);
+    lua_replace(L, slot);
+    assert(lua_getlocal(L, &frame, slot));
+    assert(lua_tointeger(L, -1) == (returning ? 71 : -42));
+    lua_pop(L, 1);
+    lua_pushinteger(L, returning ? 73 : -44);
+    assert(lua_setlocal(L, &frame, slot));
+    assert(lua_tointeger(L, slot) == (returning ? 73 : -44));
+    if (returning) {
+        lua_pushinteger(L, 79);
+        lua_replace(L, slot);
+    }
+}
+
+static void aux_native_transfers(lua_State *L) {
+    const char src[] = "return math.abs(-3)";
+    assert(luaL_loadbuffer(L, src, sizeof(src)-1, "=transfer") == LUA_OK);
+    aux_transfer_phase = 0;
+    lua_sethook(L, aux_transfer_hook, LUA_MASKCALL | LUA_MASKRET, 0);
+    assert(lua_pcall(L, 0, 1, 0) == LUA_OK);
+    lua_sethook(L, NULL, 0, 0);
+    assert(aux_transfer_phase == 2 && lua_tointeger(L, -1) == 79);
+    lua_pop(L, 1);
+}
+
 static int aux_failure(lua_State *L) {
     return luaL_error(L, "error %d (%s)", 42, lua_tostring(L, 1));
 }
@@ -829,6 +870,7 @@ static void aux_test(lua_State *L) {
     aux_debug_slots(L);
     aux_tail_calls(L);
     aux_tail_hooks(L);
+    aux_native_transfers(L);
     lua_register(L, "aux_badtype", aux_badtype);
     lua_register(L, "aux_failure", aux_failure);
     const char type_src[] = "local t = setmetatable({}, {__name='widget'})\naux_badtype(t)";

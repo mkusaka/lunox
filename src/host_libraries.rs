@@ -38,6 +38,9 @@ impl Lua {
         cell: &super::super::Slot,
         args: &[Value],
     ) -> Result<Values> {
+        if !matches!(args.first(), Some(Bytes(_) | Int(_) | Float(_))) {
+            return self.base_argument(name, args.to_vec(), 1, Some("string"));
+        }
         let module = self.module_name(name, args.first())?;
         let table = || cell.borrow().clone();
         let result = match name {
@@ -117,6 +120,33 @@ impl Lua {
         }
     }
 
+    // Defaults come from the same headers as the embedding application.
+    // The client publishes real external strings and a registry __index
+    // can call back into Lua while deciding whether to use the environment.
+    #[cfg(target_os = "linux")]
+    fn package_paths(&mut self, table: usize) -> Result<()> {
+        if !CHANNEL.with(|ch| ch.get().is_some()) {
+            return Ok(());
+        }
+        let mut stack = ApiStack::new(&[], vec![Table(table)])?;
+        stack.registry = Table(self.registry);
+        let mut response = FileReply {
+            marker: false,
+            name: "pathready",
+            received: None,
+        };
+        let tid = search_thread(self.threads.current).ok_or("invalid package thread")?;
+        send(Reply::SearchPath, tid, &[])?;
+        let closing = self.host_run(&mut stack, vec![], Some(&mut response))?;
+        let result = match response.received {
+            Some((0, 0, data)) if data.is_empty() && stack.values == [Table(table)] => Ok(()),
+            Some((4, 0, data)) if data.is_empty() => self.host_quota_error(),
+            Some((2, 0, data)) if data.is_empty() => self.raise(stack.get(-1)).map(|_| ()),
+            _ => Err("invalid package path response".into()),
+        };
+        self.unwind(closing, result)
+    }
+
     fn library_table(&mut self, fields: usize) -> Result<usize> {
         let id = self.guest_table()?;
         #[cfg(target_os = "linux")]
@@ -141,7 +171,13 @@ impl Lua {
             .map(|(key, value)| (key, value.clone()))
             .collect();
         let table = self.library_table(entries.len())?;
+        #[cfg(target_os = "linux")]
+        let paths = template == self.modules[0] && CHANNEL.with(|ch| ch.get().is_some());
         for (key, value) in entries {
+            #[cfg(target_os = "linux")]
+            if paths && (key == Key::literal(b"path") || key == Key::literal(b"cpath")) {
+                continue;
+            }
             #[cfg(target_os = "linux")]
             if self.peer.as_ref().is_some_and(|peer| peer.custom_allocator) {
                 self.host_string_result(&key.value())?;
@@ -391,6 +427,8 @@ impl Lua {
                     self.checked_set(searchers, Key::Int(i as i64 + 1), entry)?;
                 }
                 self.checked_set(table, Key::literal(b"searchers"), Table(searchers))?;
+                #[cfg(target_os = "linux")]
+                self.package_paths(table)?;
                 let loaded = self.module_registry(b"_LOADED")?;
                 let preload = self.module_registry(b"_PRELOAD")?;
                 self.checked_set(table, Key::literal(b"loaded"), Table(loaded))?;

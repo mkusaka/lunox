@@ -28,7 +28,7 @@ static int shape(int64_t tag, int64_t value, int64_t length) {
     if (tag == 205) return !length || (value == 1024 && length == 1024);
     if (tag == 204) return value == length;
     if (tag == 217) return length==8 && value>=21 && value<=1000000;
-    if (tag == 215) return !length && value>=0;
+    if (tag == 215 || tag == 218) return !length && value>=0;
     if (tag == 216) return !length && value>=0 && value<=1;
     if (tag == 214) return (!value && !length) || (value && length==16);
     if (tag == 213) return value > INT64_MIN && value <= -1 && length == 16;
@@ -39,6 +39,17 @@ static int shape(int64_t tag, int64_t value, int64_t length) {
 }
 
 int main(void) {
+    size_t path,position;
+    __CPROVER_havoc_object(&path);
+    __CPROVER_havoc_object(&position);
+    size_t suffix=path_suffix(path,position);
+    assert((suffix!=SIZE_MAX)==((__uint128_t)position+2<=path));
+    if (suffix!=SIZE_MAX) {
+        assert(position+2<=path && position+2+suffix==path);
+        size_t delimiters=(position!=0 ? 1u : 0u)+(suffix!=0 ? 1u : 0u);
+        assert(position+suffix+delimiters<=path);
+        assert((position+2==path)==(suffix==0));
+    }
     uint64_t slots,native;
     __CPROVER_havoc_object(&slots);
     __CPROVER_havoc_object(&native);

@@ -28,7 +28,9 @@ pub(super) struct HookSlots(Vec<(super::super::Slot, Value)>);
 
 impl HookSlots {
     pub(super) fn capture(vm: &Lua, stack: &ApiStack) -> Option<Self> {
-        if stack.status != "HOOK" || !vm.debug_state.yieldable_hook {
+        // Call and return hooks can edit transfers through the API
+        // stack too. Only the separate yield operation needs permission.
+        if stack.status != "HOOK" {
             return None;
         }
         let frame = vm.debug_state.locals.last()?;

@@ -53,15 +53,25 @@ assert(load(string.dump(native_slots)))()
 assert(load(string.dump(native_slots, true)))()
 -- Inspect a register frame, including its protected area after an open
 -- return. Replacing the hook dispatcher's table must not edit arguments.
-local function inspect_registers()
+local function inspect_registers(binary)
     local registry = debug.getregistry()
-    local var = assert(load(string.dump(function(first, ...)
+    local function var(first, ...)
         return first + 1, ...
-    end)))
-    local fixed = assert(load(string.dump(function(first)
+    end
+    local function fixed(first)
         return first + 1
-    end)))
+    end
+    if binary then
+        var = assert(load(string.dump(var)))
+        fixed = assert(load(string.dump(fixed)))
+    end
     local seen = {}
+    local function nested(index, event)
+        local thread = coroutine.running()
+        local name, cell = debug.getlocal(thread, 3, index)
+        assert(name == "(temporary)" and cell.tag == event)
+        assert(debug.setlocal(3, index, {nested=event}) == name)
+    end
     debug.sethook(function(event)
         local info = debug.getinfo(2, "fr")
         if info.func ~= fixed and info.func ~= var then return end
@@ -80,8 +90,9 @@ local function inspect_registers()
         end
         assert(debug.setlocal(2, last, {tag=event}) == "(temporary)")
         if not seen[event] then collectgarbage("collect") end
+        nested(last, event)
         local _, replacement = debug.getlocal(2, last)
-        assert(replacement.tag == event)
+        assert(replacement.nested == event)
         seen[event] = true
     end, "crl", 1)
     local result = fixed(9, 10, 11, 12, 13, 14, 15)
@@ -90,5 +101,6 @@ local function inspect_registers()
     assert(result == 10 and a == 13 and b == 13 and c == 14)
     assert(seen.call and seen["return"] and seen.count and seen.line)
 end
-inspect_registers()
+inspect_registers(false)
+inspect_registers(true)
 print("native hook slots ok")

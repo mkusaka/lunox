@@ -48,4 +48,5 @@ enum LunoxReply {
     LX_SEARCH = 215,
     LX_SEARCH_STEP = 216,
     LX_LINE_STACK = 217,
+    LX_SEARCH_PATH = 218,
 };

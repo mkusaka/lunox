@@ -134,6 +134,45 @@ impl Returning {
     }
 }
 
+// Keep the suffix in the active hook's root scope. A replacement made
+// through setlocal must survive collection after that call has returned.
+pub(super) struct HookWindow {
+    depth: usize,
+    source: Option<usize>,
+    cells: Extra,
+}
+
+impl HookWindow {
+    pub(super) fn new(
+        depth: usize,
+        source: Option<usize>,
+        table: Value,
+        roots: &mut super::gc::Roots,
+    ) -> Self {
+        let cells = Rc::new(RefCell::new(vec![table]));
+        roots.extra(&cells);
+        Self {
+            depth,
+            source,
+            cells,
+        }
+    }
+
+    // This is called only after normal binding lookup has missed. Source
+    // frames have no backing register file. Unknown spare cells start nil.
+    fn expand(&mut self, functions: &[Option<Rc<super::Closure>>], live: usize) {
+        if let Some(id) = self.source.take()
+            && let Some(Some(closure)) = functions.get(id)
+            && let Ok(frame) = closure.compile_frame()
+        {
+            let gap = usize::from(frame.proto.max_stack).saturating_sub(live);
+            let mut cells = self.cells.borrow_mut();
+            cells.resize(gap + 1, Value::Nil);
+            cells.swap(0, gap);
+        }
+    }
+}
+
 struct RegisterView {
     function: Rc<super::bytevm::ByteFn>,
     pc: usize,
@@ -394,16 +433,21 @@ impl Lua {
             return Ok(vec![name, slot.clone()]);
         }
         let Some((name, slot)) = frame.bindings.get(index) else {
-            if index == frame.bindings.len()
-                && let Some((depth, table)) = &state.instruction_hook_table
-                && state.stack.len().checked_sub(level) == Some(*depth)
+            if n > 0
+                && let Some(window) = &mut state.hook_window
+                && state.stack.len().checked_sub(level) == Some(window.depth)
             {
-                let name = bytes("(temporary)");
-                if let Some(v) = replacement {
-                    table.replace(v);
-                    return Ok(vec![name]);
+                let live = frame.bindings.len();
+                window.expand(&self.functions, live);
+                let mut cells = window.cells.borrow_mut();
+                if let Some(slot) = cells.get_mut(index - live) {
+                    let name = bytes("(temporary)");
+                    if let Some(v) = replacement {
+                        *slot = v;
+                        return Ok(vec![name]);
+                    }
+                    return Ok(vec![name, slot.clone()]);
                 }
-                return Ok(vec![name, table.borrow().clone()]);
             }
             return Ok(vec![Value::Nil]);
         };

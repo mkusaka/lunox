@@ -723,6 +723,81 @@ static void pointer_reply(lua_State *L,int64_t id,unsigned tag);
 
 typedef struct { char *bytes; size_t size; } TextTarget;
 
+#ifndef LUA_PATH_VAR
+#define LUA_PATH_VAR "LUA_PATH"
+#endif
+#ifndef LUA_CPATH_VAR
+#define LUA_CPATH_VAR "LUA_CPATH"
+#endif
+
+/* Only the client consults the two package variables. Keep the versioned
+ * name live through each lookup. Read LUA_NOENV only for a present setting
+ * and snapshot a substitution before any allocating buffer operation. */
+static int64_t package_paths(lua_State *L) {
+    if (!L) return LUA_ERRMEM;
+    const char *const names[]={LUA_PATH_VAR,LUA_CPATH_VAR};
+    const char *const fields[]={"path","cpath"};
+    const char *const defaults[]={LUA_PATH_DEFAULT,LUA_CPATH_DEFAULT};
+    jmp_buf scope,*previous=L->handler;
+    char *volatile copy=NULL;
+    L->handler=&scope;
+    switch (setjmp(scope)) {
+    case 0: break;
+    case 4:
+        L->handler=previous;
+        free(copy);
+        return LUA_ERRMEM;
+    default:
+        L->handler=previous;
+        free(copy);
+        return LUA_ERRRUN;
+    }
+    for (unsigned i=0;i<2;i++) {
+        const char *versioned=lua_pushfstring(L,"%s%s",names[i],LUA_VERSUFFIX);
+        const char *key=getenv(versioned) ? versioned : names[i];
+        int disabled=0;
+        if (getenv(key)) {
+            lua_getfield(L,LUA_REGISTRYINDEX,"LUA_NOENV");
+            disabled=lua_toboolean(L,-1);
+            lua_pop(L,1);
+        }
+        const char *value=disabled ? NULL : getenv(key);
+        if (!value) {
+            lua_pushexternalstring(L,defaults[i],strlen(defaults[i]),NULL,NULL);
+        } else if (!strstr(value,";;")) {
+            lua_pushstring(L,value);
+        } else {
+            copy=strdup(value);
+            if (!copy) client_oom(L);
+            const char *mark=strstr(copy,";;");
+            if (!mark) abort();
+            size_t prefix=(size_t)(mark-copy);
+            size_t suffix=path_suffix(strlen(copy),prefix);
+            if (suffix==SIZE_MAX) abort();
+            luaL_Buffer b;
+            luaL_buffinit(L,&b);
+            /* Keep separators separate. A large prefix first reserves
+             * its own bytes plus the single spare byte in luaL_Buffer. */
+            if (prefix) {
+                luaL_addlstring(&b,copy,prefix);
+                luaL_addchar(&b,';');
+            }
+            luaL_addstring(&b,defaults[i]);
+            if (suffix) {
+                luaL_addchar(&b,';');
+                luaL_addlstring(&b,mark+2,suffix);
+            }
+            luaL_pushresult(&b);
+            free(copy);
+            copy=NULL;
+        }
+        lua_setfield(L,1,fields[i]);
+        lua_pop(L,1);
+    }
+    L->handler=previous;
+    return LUA_OK;
+}
+
 static void search_scope(lua_State *L,int64_t tid);
 
 /* A searcher's error message is already on the VM stack. Reuse the
@@ -933,6 +1008,13 @@ retry_request:
             unsigned char reply[40]="linestack";
             int64_t actual=t ? t->stack.bytes : 0;
             memcpy(reply+16,&actual,8);
+            if (!transfer(L->fd,reply,sizeof(reply),1)) abort();
+            continue;
+        }
+        if (status == LX_SEARCH_PATH) {
+            unsigned char reply[40]="pathready";
+            int64_t code=package_paths(try_thread_state(L,value));
+            memcpy(reply+16,&code,8);
             if (!transfer(L->fd,reply,sizeof(reply),1)) abort();
             continue;
         }

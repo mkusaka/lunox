@@ -302,8 +302,14 @@ separately.
 [host_reply.c](host_reply.c) uses CBMC to compare C frame validation
 against an independent numeric specification for arbitrary signed tags,
 lengths, values and pending resize IDs, and an unsigned size ceiling.
-A pending transaction accepts only its own commit or rollback. Search
-requests require a nonnegative thread ID. The two buffer operations
+A pending transaction accepts only its own commit or rollback. Module searches
+and path initialization require a nonnegative thread ID. For every path
+length and first-marker offset, `path_suffix` accepts exactly the
+two-byte spans that fit. The prefix and suffix exclude both marker
+bytes and leave room for the separators on either side of the inserted
+default. This assumes the caller found the first marker in a stable
+copy and does not prove memory allocation or environment lookup.
+The two buffer operations
 carry no payload and use exactly the append and finish selectors. The
 fixed-literal and file-operation requests have distinct tags and payload
 lengths. An accepted foreign write has a negatable handle and fits one
@@ -2137,6 +2143,14 @@ the order and the bytecode writeback. The checks assume all three edited
 slots have the same numeric type and do not model callback execution. These
 checks use Kani's floating-point and cast semantics.
 
+The decimal loop composition in [loops.rs](loops.rs) starts from the raw
+byte slice. It proves the bounds and whitespace and sign rules used by
+`numeric_span`, including empty inputs and sign-only strings. A valid
+decimal integer then uses the signed recurrence and the exact integer
+trip count. The outer optional result separates the fallback path from
+a valid empty loop. UTF-8 validation, nondecimal conversion and the
+floating fallback are separate obligations.
+
 ## Next checks against the runtime
 
 These are open obligations. Each item identifies an observable failure
@@ -2453,7 +2467,16 @@ establish equality of absolute VM memory counts.
 
 ## Instruction-count hooks
 
-[hook_count.rs](hook_count.rs) checks the production counter transition.
+[hook_count.rs](hook_count.rs) checks the protected top of a register
+transfer, including surplus arguments of fixed-arity calls. Its writeback
+model proves that arbitrary edits above the transfer cannot overwrite
+the caller's argument suffix. The guard compares the top calculation
+and checks the order of padding, hook-table insertion and bounded
+writeback. This assumes the supplied register window and transfer size
+and does not model stale bytes outside the register file or prove the
+native-library argument prefixes.
+
+The same file checks the production counter transition.
 Within each segment of fixed period, delivery occurs at multiples of the
 period outside a callback. Callback instructions still decrement and reset
 the counter. A zero period disables it. This assumes one tick per traced

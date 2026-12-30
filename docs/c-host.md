@@ -171,6 +171,11 @@ and control flow through callbacks.
   Each nested search has its own client-side `luaL_Buffer`. Longer error
   lists promote its placeholder to a closeable userdata allocated by
   the caller. No buffer pointer crosses into the worker.
+  C package openers take default paths from the client's Lua headers.
+  Versioned `LUA_PATH` and `LUA_CPATH` variables take precedence over the
+  corresponding unversioned variables. A truthy registry `LUA_NOENV`
+  disables these overrides. Only the first `;;` inserts the default.
+  A path never grants filesystem access outside the VM's configured reader.
   The opener creates or reuses the registry's `_CLIBS` table before
   constructing the module and interns `require` on publication.
   `package.loadlib` matches Lua's generic build with dynamic loading disabled.

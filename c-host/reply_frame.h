@@ -21,6 +21,13 @@ static inline size_t closure_extent(uint64_t slots,uint64_t native) {
     return 32+(size_t)slots*(native ? 16 : 8);
 }
 
+/* The first double separator is replaced by the default. A zero
+ * suffix is valid. SIZE_MAX cannot represent a tail after two bytes. */
+static inline size_t path_suffix(size_t len,size_t marker) {
+    if (marker>len || len-marker<2) return SIZE_MAX;
+    return len-marker-2;
+}
+
 static inline int read_binding_valid(int64_t file,int64_t thread) {
     return file<0 && file!=INT64_MIN && thread>=0;
 }
@@ -50,7 +57,7 @@ static inline int reply_frame_fits(int64_t status, int64_t value, int64_t n,
     case LX_DONE: case LX_OUTPUT:
         return 1;
     case LX_LINE_STACK: return value>=21 && value<=1000000 && n==8;
-    case LX_SEARCH: return value>=0 && !n;
+    case LX_SEARCH: case LX_SEARCH_PATH: return value>=0 && !n;
     case LX_SEARCH_STEP: return (value==0 || value==1) && !n;
     case LX_PRINT: return value ? n==16 : n==0;
     case LX_WRITE_STRING: return value<0 && value!=INT64_MIN && n==16;

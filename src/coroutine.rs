@@ -2395,7 +2395,7 @@ impl Lua {
     }
 
     #[cfg(target_os = "linux")]
-    fn host_error_frame(&mut self, prefix: impl FnOnce() -> Values) -> Result<()> {
+    pub(super) fn host_error_frame(&mut self, prefix: impl FnOnce() -> Values) -> Result<()> {
         if let Some(failure) = &mut self.threads.peer_failure
             && failure.id == self.threads.current
             && failure.base_error_depth == Some(self.depth)
@@ -2770,6 +2770,22 @@ impl Lua {
             };
             let count = resume_count(false, false, slots.len(), 0).unwrap();
             return Ok((status, count.to_le_bytes().to_vec()));
+        }
+        // C entry checks space before allocating its first CallInfo.
+        // A refused growth therefore exposes the entire unentered base,
+        // including its function and arguments, followed by the error.
+        #[cfg(target_os = "linux")]
+        if needs_body
+            && let Some(Value::Function(function)) = slots.last()
+            && matches!(self.callbacks.get(function), Some(super::Callback::Peer(h)) if *h > 0)
+            && !self.callback_space(id, slots.len(), nargs)?
+        {
+            let memory = bytes("not enough memory");
+            self.begin_refusal_reset(id, memory.clone());
+            slots.extend(args);
+            slots.push(memory);
+            let n = resume_count(true, false, slots.len(), 0).ok_or("stack overflow")?;
+            return Ok((4, n.to_le_bytes().to_vec()));
         }
         if needs_body && let Some(body) = slots.pop() {
             self.threads.states.insert(id, State::New(body));

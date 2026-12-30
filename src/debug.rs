@@ -112,7 +112,7 @@ pub(super) struct DebugState {
     pub(super) failed: Option<Vec<FailedFrame>>,
     pub(super) failed_at: Option<usize>,
     pub(super) retry_depth: Option<usize>,
-    pub(super) instruction_hook_table: Option<(usize, super::Slot)>,
+    pub(super) hook_window: Option<super::locals::HookWindow>,
     // A present empty prefix denotes a native throw.
     pub(super) overflow_site: Option<Vec<u8>>,
     argument_bytes: std::cell::Cell<Option<Box<[u8]>>>,
@@ -426,6 +426,15 @@ fn hook_flags(mask: &[u8]) -> u8 {
     (call as u8) + 2 * (ret as u8) + 4 * (line as u8)
 }
 
+fn hook_top(live: usize, registers: usize, args: usize, fixed: bool) -> usize {
+    let protected = if fixed && args > registers {
+        args
+    } else {
+        registers
+    };
+    live.max(protected)
+}
+
 // Hook callbacks suppress recursive delivery, but their own instructions
 // still advance the counter and reload it when a period elapses.
 fn count_event(remaining: &mut u32, period: u32, busy: bool) -> bool {
@@ -504,19 +513,31 @@ impl Lua {
             };
             self.debug_state.yieldable_hook = matches!(event, "line" | "count");
             let args = vec![bytes(event), line];
-            // Instruction events already have a register view. Keep the
-            // dispatcher's table separately so a count hook that never
-            // inspects locals need not materialize the entire register file.
+            // Register transfers already include the hook table. For
+            // instruction events and source calls, keep the suffix apart
+            // so ordinary hooks need no source lowering or slot expansion.
+            let source = match self.debug_state.stack.last() {
+                Some(Value::Function(id))
+                    if self.functions.get(*id).is_some_and(Option::is_some)
+                        && !self.byte_functions.contains_key(id) =>
+                {
+                    Some(*id)
+                }
+                _ => None,
+            };
+            let instruction = matches!(event, "line" | "count")
+                && matches!(self.debug_state.positions.last(), Some(Position::Byte(..)));
             let extra = if !external
-                && matches!(event, "line" | "count")
-                && matches!(self.debug_state.positions.last(), Some(Position::Byte(..)))
+                && (instruction || source.is_some())
                 && let table @ Value::Table(_) = self.get_literal(self.registry, b"_HOOKKEY")
             {
                 let mark = self.roots.mark();
-                let slot = std::rc::Rc::new(std::cell::RefCell::new(table));
-                self.roots.slot(&slot);
-                self.debug_state.instruction_hook_table =
-                    Some((self.debug_state.stack.len(), slot));
+                self.debug_state.hook_window = Some(super::locals::HookWindow::new(
+                    self.debug_state.stack.len(),
+                    if instruction { None } else { source },
+                    table,
+                    &mut self.roots,
+                ));
                 Some(mark)
             } else {
                 None
@@ -530,7 +551,7 @@ impl Lua {
             #[cfg(not(feature = "c-host"))]
             let result = self.call_named(f, args, Some(("?", "hook")));
             if let Some(mark) = extra {
-                self.debug_state.instruction_hook_table = None;
+                self.debug_state.hook_window = None;
                 self.roots.restore(mark);
             }
             self.debug_state.yieldable_hook = false;
@@ -752,6 +773,7 @@ impl Lua {
                 }
             } else if let Some(Some(f)) = self.functions.get(*id) {
                 lua = true;
+                fixed_arguments = !returning && f.variadic.is_none();
                 if !returning {
                     entry_line = Some(i64::from(
                         *f.lines.statements.first().unwrap_or(&f.lines.return_line),
@@ -792,12 +814,8 @@ impl Lua {
         }
         // A Lua hook protects the entire register window. On entry to
         // fixed-arity calls, explicit surplus arguments also remain visible.
-        if let Some(top) = register_top {
-            let limit = if fixed_arguments {
-                top.max(values.len())
-            } else {
-                top
-            };
+        if let Some(top) = register_top.or(fixed_arguments.then_some(0)) {
+            let limit = hook_top(slots.len(), top, values.len(), fixed_arguments);
             for i in slots.len()..limit {
                 let value = if fixed_arguments {
                     at(values, i)

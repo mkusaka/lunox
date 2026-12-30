@@ -29,7 +29,14 @@ impl Lua {
         if target == capacity {
             return Ok(true);
         }
-        let tid = i64::try_from(id).map_err(|_| "invalid line thread")?;
+        self.grow_host_stack(id, target)
+    }
+
+    // Both callers have checked the target against the current capacity.
+    // Commit the allocator's actual size even when it refused to grow.
+    #[cfg(target_os = "linux")]
+    pub(super) fn grow_host_stack(&mut self, id: usize, target: usize) -> Result<bool> {
+        let tid = i64::try_from(id).map_err(|_| "invalid stack thread")?;
         send(Reply::LineStack, target as i64, &tid.to_le_bytes())?;
         let (op, actual, _, data) = receive().map_err(|e| e.to_string())?;
         if op != "linestack"
@@ -39,6 +46,13 @@ impl Lua {
         {
             return Err("invalid line stack reply".into());
         }
+        let sizes = self
+            .peer
+            .as_mut()
+            .unwrap()
+            .stack_bytes
+            .entry(id)
+            .or_insert((720, 0));
         sizes.0 = actual as usize;
         Ok(sizes.0 >= (target + 5) * 16)
     }

@@ -68,6 +68,7 @@ KERNELS = [
     ("codegen", "fragments/upvalues", "child_upvalue"),
     ("debug", "hook_count", "set_host_hook"),
     ("debug", "hook_count", "count_event"),
+    ("debug", "hook_count", "hook_top"),
     ("debug", "hook_count", "hook_flags"),
     ("storage", "deferred", "compact_sparse"),
     ("storage", "deferred", "field_candidate"),
@@ -257,6 +258,8 @@ KERNELS = [
     ("register_loop", "batch", "batch"),
     ("lexer", "lexer", "identifier_len"),
     ("lexer", "lexer", "literal_run"),
+    ("stdlib", "loops", "number_space"),
+    ("stdlib", "loops", "numeric_span"),
     ("lexer", "loops", "signed_digit"),
     ("lexer", "loops", "decimal_integer"),
     ("numeric_loop", "loops", "integer_remaining"),
@@ -1743,7 +1746,8 @@ impl HostStrings {
             raise ValueError("review line generator stack limit and field padding")
     if name == "search_thread":
         package = (ROOT / "src/package.rs").read_text(encoding="utf8")
-        if (rust.count("search_thread(self.threads.current).ok_or(") != 1
+        if (rust.count("search_thread(self.threads.current).ok_or(") != 2
+                or rust.count("send(Reply::SearchPath, tid, &[])?;") != 1
                 or rust.count("send(Reply::Search, tid, &[])?;") != 1
                 or package.count("let token = self.host_search_start()?;") != 1
                 or package.count("let result = self.find_loader(name, &mut frame);") != 1
@@ -1772,14 +1776,17 @@ impl HostStrings {
                 let loaded = self.lookup(Table(self.registry), bytes("_LOADED"))?;
                 self.require_from(table, loaded, module, argument)?
             }"""
-        miss = """        let cached = self.lookup(loaded.clone(), name.clone())?;
+        cache = "let cached = self.lookup(loaded.clone(), name.clone());"
+        miss = """        let cached = cached?;
         if truth(&cached) {
             return Ok(vec![cached]);
         }
         // A registry or cache __index may have redirected require's
         // upvalue. Resolve it only after the cache miss, like findloader.
-        let Value::Table(searchers) = self.lookup(package(), bytes("searchers"))? else {"""
+        let searchers = self.lookup(package(), bytes("searchers"))?;"""
         if (library.count(capture) != 1 or package.count(miss) != 1
+                or package.count(cache) != 1 or package.index(cache) > package.index(miss)
+                or package.count("self.lookup(package(),") != 1
                 or rust.count("self.call_package(name, &cell, &args)") != 1
                 or rust.count("self.call_package(name, cell, &s.values)?") != 1):
             raise ValueError("review require's mutable cell and post-cache lookup")
@@ -2076,16 +2083,21 @@ impl HostStrings {
             return Ok(vec![name, slot.clone()]);
         }
         let Some((name, slot)) = frame.bindings.get(index) else {
-            if index == frame.bindings.len()
-                && let Some((depth, table)) = &state.instruction_hook_table
-                && state.stack.len().checked_sub(level) == Some(*depth)
+            if n > 0
+                && let Some(window) = &mut state.hook_window
+                && state.stack.len().checked_sub(level) == Some(window.depth)
             {
-                let name = bytes("(temporary)");
-                if let Some(v) = replacement {
-                    table.replace(v);
-                    return Ok(vec![name]);
+                let live = frame.bindings.len();
+                window.expand(&self.functions, live);
+                let mut cells = window.cells.borrow_mut();
+                if let Some(slot) = cells.get_mut(index - live) {
+                    let name = bytes("(temporary)");
+                    if let Some(v) = replacement {
+                        *slot = v;
+                        return Ok(vec![name]);
+                    }
+                    return Ok(vec![name, slot.clone()]);
                 }
-                return Ok(vec![name, table.borrow().clone()]);
             }
             return Ok(vec![Value::Nil]);
         };
@@ -2602,6 +2614,21 @@ impl HostStrings {
         body = rust[rust.index("    fn info(&mut self,"):rust.index("    pub(super) fn debug_library(")]
         if any(body.count(x) != 1 for x in order) or sorted(order, key=body.index) != order:
             raise ValueError("review debug option and stack-level validation order")
+    if name == "hook_top":
+        order = (
+            "let base = slots.len();",
+            "frame.transfer = (base + 1, count);",
+            "let limit = hook_top(slots.len(), top, values.len(), fixed_arguments);",
+            "for i in slots.len()..limit {",
+            "if (!lua || register_top.is_some())",
+            "slots.push((Rc::from(temporary), Rc::new(RefCell::new(table))));",
+            "let result = self.hook(event);",
+            ".take(count)\n                .zip(Rc::make_mut(&mut frame.bindings).drain(base..))",
+        )
+        transfer = rust.split("fn transfer_values(", 1)[1].split("fn peer_entry(", 1)[0]
+        if (any(transfer.count(step) != 1 for step in order)
+                or tuple(sorted(order, key=transfer.index)) != order):
+            raise ValueError("review register protection and hook writeback")
     if name == "hook_flags":
         clauses = """        while i < mask.len() && mask[i] != 0
             invariant
@@ -3235,6 +3262,31 @@ let method = method?;
         excerpt = "".join(line.removeprefix("    // ") for line in blocks[0].splitlines(True))
         if not methods[0].endswith(indent(excerpt, " " * 8) + "    }"):
             raise ValueError("review sparse compaction, insertion and revival against the model")
+    if name == "numeric_span":
+        # Only annotations may differ inside the two trimming scans.
+        for annotation in (
+            """
+            invariant
+                lo<=bytes.len(),
+                forall |i:int| 0<=i<lo ==> space(#[trigger] bytes@[i]),
+            decreases bytes.len()-lo,
+        {""",
+            """
+            invariant
+                lo<=hi<=bytes.len(),
+                lo<bytes.len() ==> !space(bytes@[lo as int]),
+                forall |i:int| 0<=i<lo ==> space(#[trigger] bytes@[i]),
+                forall |i:int| hi<=i<bytes.len() ==> space(#[trigger] bytes@[i]),
+            decreases hi-lo,
+        {""",
+        ):
+            if verus.count(annotation) != 1:
+                raise ValueError("review numeric string trimming invariants")
+            verus = verus.replace(annotation, " {")
+        verus = verus.replace("        let ghost start = lo;\n", "")
+        verus = verus.replace("        proof { assert(trimmed_at(bytes@,start as int,lo as int,hi as int,negative)); }\n", "")
+        if rust.count("let (lo, hi, negative) = numeric_span(bytes);") != 1 or rust.count("str::from_utf8(&bytes[lo..hi]).ok()?") != 1:
+            raise ValueError("numeric string conversion must consume the verified range")
     if name == "decimal_integer":
         step = """        while i < digits.len()
             invariant

@@ -393,6 +393,16 @@ impl Lua {
         self.require_from(|| Value::Table(package), loaded, name, argument)
     }
 
+    fn require_error(&mut self, _slots: impl FnOnce() -> Values, body: Vec<u8>) -> Result<Values> {
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if self.peer.is_some() {
+            return self.host_located_error(_slots(), body);
+        }
+        let mut message = self.error_location(1).unwrap_or_default();
+        message.extend(body);
+        self.raise(Value::bytes(message))
+    }
+
     pub(super) fn require_from(
         &mut self,
         package: impl FnOnce() -> Value,
@@ -401,16 +411,41 @@ impl Lua {
         argument: super::Slot,
     ) -> Result<Values> {
         let cache = self.require_slot(loaded.clone());
-        let cached = self.lookup(loaded.clone(), name.clone())?;
+        let cached = self.lookup(loaded.clone(), name.clone());
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if let Err(message) = &cached
+            && self.peer.is_some()
+            && self.pending_error.is_none()
+            && !matches!(loaded, Value::Table(_))
+            && self.metamethod(&loaded, "__index").is_none()
+        {
+            // A failed getfield leaves its key above the invalid cache.
+            // A failed allocation did not push the diagnostic itself.
+            let error = self.generated_diagnostic(message);
+            let pushed = !self.host_allocation_error(&error);
+            self.host_error_frame(|| {
+                let mut slots = vec![argument.borrow().clone(), loaded, name];
+                if pushed {
+                    slots.push(error.clone());
+                }
+                slots
+            })?;
+            return self.raise(error);
+        }
+        let cached = cached?;
         if truth(&cached) {
             return Ok(vec![cached]);
         }
         // A registry or cache __index may have redirected require's
         // upvalue. Resolve it only after the cache miss, like findloader.
-        let Value::Table(searchers) = self.lookup(package(), bytes("searchers"))? else {
-            return Err(self.caller_location("'package.searchers' must be a table".into()));
-        };
-        let searchers = self.require_slot(Value::Table(searchers));
+        let searchers = self.lookup(package(), bytes("searchers"))?;
+        if !matches!(searchers, Value::Table(_)) {
+            return self.require_error(
+                || vec![argument.borrow().clone(), cache.borrow().clone(), searchers],
+                b"'package.searchers' must be a table".to_vec(),
+            );
+        }
+        let searchers = self.require_slot(searchers);
         let marker = self.require_slot(Value::Nil);
         #[cfg(all(feature = "c-host", target_os = "linux"))]
         let token = self.host_search_start()?;
@@ -497,17 +532,29 @@ impl Lua {
         if frame.hosted {
             self.host_search_step(&frame.marker, &mut frame.promoted, None)?;
         }
-        let message = frame.marker.borrow();
-        let reasons = match &*message {
-            Value::Bytes(text) => text.as_slice(),
-            _ => &reasons,
+        let message = frame.marker.borrow().clone();
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        let reasons = match &message {
+            Value::Bytes(text) if frame.hosted => text.as_slice(),
+            _ => reasons.as_slice(),
         };
-        let mut error = self.error_location(1).unwrap_or_default();
-        error.extend_from_slice(b"module '");
+        #[cfg(not(all(feature = "c-host", target_os = "linux")))]
+        let reasons = reasons.as_slice();
+        let mut error = b"module '".to_vec();
         error.extend_from_slice(text);
         error.extend_from_slice(b"' not found:");
         error.extend_from_slice(crate::stdlib::option_name(reasons));
-        self.raise(Value::bytes(error))
+        self.require_error(
+            || {
+                vec![
+                    frame.argument.borrow().clone(),
+                    frame.loaded.borrow().clone(),
+                    frame.searchers.borrow().clone(),
+                    message,
+                ]
+            },
+            error,
+        )
     }
 }
 

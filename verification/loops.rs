@@ -307,4 +307,89 @@ verus! {
         let bound = decimal_integer(digits,neg).unwrap();
         integer_remaining(start,bound,step)
     }
+
+    spec fn space(b:u8) -> bool {
+        b==32 || 9<=b<=13
+    }
+
+    fn number_space(byte: u8) -> (out: bool)
+        ensures out==space(byte),
+    {
+        // START RUST
+        byte == b' ' || matches!(byte, 9..=13)
+        // END RUST
+    }
+
+    spec fn trimmed_at(s:Seq<u8>, start:int, lo:int, hi:int, neg:bool) -> bool {
+        0<=start<=lo<=hi<=s.len()
+            && (forall |i:int| 0<=i<start ==> space(#[trigger] s[i]))
+            && (forall |i:int| hi<=i<s.len() ==> space(#[trigger] s[i]))
+            && (start<hi ==> !space(s[start]) && !space(s[hi-1]))
+            && neg==(start<hi && s[start]==45)
+            && lo==(if start<hi && (s[start]==45 || s[start]==43) { start+1 } else { start })
+    }
+
+    spec fn trimmed(s:Seq<u8>, lo:int, hi:int, neg:bool) -> bool {
+        exists |a:int| #[trigger] trimmed_at(s,a,lo,hi,neg)
+    }
+
+    fn numeric_span(bytes: &[u8]) -> (out: (usize, usize, bool))
+        ensures out.0<=out.1<=bytes.len(),
+            trimmed(bytes@,out.0 as int,out.1 as int,out.2),
+    {
+        // START RUST
+        let mut lo = 0;
+        let mut hi = bytes.len();
+        while lo < bytes.len() && number_space(bytes[lo])
+            invariant
+                lo<=bytes.len(),
+                forall |i:int| 0<=i<lo ==> space(#[trigger] bytes@[i]),
+            decreases bytes.len()-lo,
+        {
+            lo += 1;
+        }
+        while lo < hi && number_space(bytes[hi - 1])
+            invariant
+                lo<=hi<=bytes.len(),
+                lo<bytes.len() ==> !space(bytes@[lo as int]),
+                forall |i:int| 0<=i<lo ==> space(#[trigger] bytes@[i]),
+                forall |i:int| hi<=i<bytes.len() ==> space(#[trigger] bytes@[i]),
+            decreases hi-lo,
+        {
+            hi -= 1;
+        }
+        let ghost start = lo;
+        let negative = lo < hi && bytes[lo] == b'-';
+        if negative || (lo < hi && bytes[lo] == b'+') {
+            lo += 1;
+        }
+        proof { assert(trimmed_at(bytes@,start as int,lo as int,hi as int,negative)); }
+        (lo, hi, negative)
+        // END RUST
+    }
+
+    // Outer None selects the nondecimal or floating fallback.
+    // Some(None) is a well-formed decimal whose loop must be skipped.
+    fn text_limit(start:i64, raw:&[u8], step:i64) -> (out:(usize,usize,bool,Option<Option<u64>>))
+        requires step!=0,
+        ensures out.0<=out.1<=raw.len(),
+            trimmed(raw@,out.0 as int,out.1 as int,out.2),
+            ({
+                let digits=raw@.subrange(out.0 as int,out.1 as int);
+                let bound=signed_prefix(digits,digits.len(),out.2);
+                &&& out.3.is_some()==(digits.len()>0 && bound.is_some())
+                &&& out.3.is_some() ==> ({
+                    let count=out.3.unwrap();
+                    &&& count.is_none() == (step>0 && start>bound.unwrap() || step<0 && start<bound.unwrap())
+                    &&& count.is_some() ==> live(start as int,bound.unwrap(),step as int,count.unwrap() as int)
+                })
+            }),
+    {
+        let (lo,hi,neg)=numeric_span(raw);
+        let digits=vstd::slice::slice_subrange(raw,lo,hi);
+        if decimal_integer(digits,neg).is_none() {
+            return (lo,hi,neg,None);
+        }
+        (lo,hi,neg,Some(decimal_limit(start,digits,neg,step)))
+    }
 }

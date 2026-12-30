@@ -818,6 +818,45 @@ static void package_frames(void) {
     assert(!ledger.live);
 }
 
+static void package_failures(void) {
+    lua_State *L=luaL_newstate();
+    assert(L);
+    luaL_openlibs(L);
+    assert(luaL_dostring(L,
+        "package.searchers={function() return 'miss' end}; "
+        "local co=coroutine.create(require); local ok,err=coroutine.resume(co,'gone'); "
+        "assert(not ok and err==[[module 'gone' not found:]]..'\\n\\tmiss'); "
+        "collectgarbage(); "
+        "local slots={'gone',package.loaded,package.searchers,'\\n\\tmiss',err}; "
+        "for i=1,5 do local n,v=debug.getlocal(co,0,i); assert(n=='(C temporary)' and v==slots[i]) end; "
+        "assert(debug.getlocal(co,0,6)==nil)"
+    )==LUA_OK);
+    for (int test=0;test<4;test++) {
+        lua_State *T=lua_newthread(L);
+        assert(lua_getglobal(T,"require")==LUA_TFUNCTION);
+        if (test!=2) lua_pushliteral(T,"gone");
+        if (test==1) assert(luaL_dostring(L,"package.searchers=false")==LUA_OK);
+        if (test==3) assert(luaL_dostring(L,"debug.getregistry()._LOADED=nil")==LUA_OK);
+        int n=0;
+        int expected[]={6,5,4,5};
+        assert(lua_resume(T,L,test!=2,&n)==LUA_ERRRUN);
+        assert(n==expected[test] && lua_gettop(T)==n && lua_rawequal(T,-1,-2));
+        if (test==0) {
+            assert(lua_istable(T,2) && lua_istable(T,3));
+            assert(!strcmp(lua_tostring(T,4),"\n\tmiss"));
+        } else if (test==1) {
+            assert(lua_istable(T,2) && lua_isboolean(T,3) && !lua_toboolean(T,3));
+        } else if (test==2) {
+            assert(!strcmp(lua_tostring(T,1),"string expected, got no value"));
+            assert(!strcmp(lua_tostring(T,2),"require"));
+        } else {
+            assert(lua_isnil(T,2) && lua_rawequal(T,1,3));
+        }
+        lua_pop(L,1);
+    }
+    lua_close(L);
+}
+
 static void package_search_paths(void) {
     lua_State *L=luaL_newstate();
     assert(L);
@@ -983,6 +1022,7 @@ static void fresh_library_quotas(void) {
     closure_quotas();
     package_reentry();
     package_frames();
+    package_failures();
     package_search_paths();
     package_loadlib();
     package_closures();

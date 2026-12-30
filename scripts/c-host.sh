@@ -29,6 +29,13 @@ for name in compare extra threads streams; do
     diff -u "$out/$name.expected" "$out/$name.actual"
     cat "$out/$name.actual"
     if [[ $name == extra ]]; then
+        for exe in reference candidate; do
+            env -u LUA_CPATH_5_5 LUA_PATH=ignored LUA_PATH_5_5=';;versioned;;later' \
+                LUA_CPATH='fallback;;' timeout 10 "$out/$exe" package-paths
+            env LUA_PATH_5_5='' LUA_CPATH_5_5=native timeout 10 "$out/$exe" package-plain
+            env LUA_PATH_5_5="$(printf '%01600d;;%02000d' 0 0)" LUA_CPATH_5_5='' \
+                timeout 10 "$out/$exe" package-quota
+        done
         for mode in exit exit-close; do
             for exe in reference candidate; do
                 status=0

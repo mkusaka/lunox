@@ -358,6 +358,13 @@ fn stack_target(top: usize, n: usize, capacity: usize) -> Option<usize> {
     }
 }
 
+// The prefix includes the callback's own function slot. stack_target
+// counts the private base slot. C entries need LUA_MINSTACK spare slots.
+#[cfg(target_os = "linux")]
+fn callback_target(prefix: usize, values: usize, capacity: usize) -> Option<usize> {
+    stack_target(prefix.saturating_add(values), 20, capacity)
+}
+
 fn transfer_prefix(top: usize, count: usize) -> Option<usize> {
     top.checked_sub(count)
 }
@@ -581,6 +588,23 @@ impl Lua {
         self.resume_wrapped_from(id, args, Some(cells))
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn callback_space(
+        &mut self,
+        id: usize,
+        prefix: usize,
+        values: usize,
+    ) -> Result<bool> {
+        let peer = self.peer.as_ref().ok_or("no host")?;
+        let bytes = peer.stack_bytes.get(&id).map_or(720, |sizes| sizes.0);
+        let capacity = (bytes / 16).checked_sub(5).ok_or("invalid stack size")?;
+        let target = callback_target(prefix, values, capacity).ok_or("stack overflow")?;
+        if target == capacity {
+            return Ok(true);
+        }
+        self.grow_host_stack(id, target)
+    }
+
     pub(super) fn host_callback(&mut self, handle: i64, id: usize, args: Values) -> Result<Values> {
         if handle < 0 {
             let name = *self
@@ -621,6 +645,16 @@ impl Lua {
         let mut s = ApiStack::new(&[], vec![])?;
         if args.len() > MAX {
             return Err("stack overflow".into());
+        }
+        // Direct requests park a function position in call_bases. A
+        // fresh resume checked its complete base before moving arguments.
+        #[cfg(target_os = "linux")]
+        {
+            let thread = self.threads.current;
+            let prefix = thread_prefix(&self.peer.as_ref().unwrap().call_bases, thread);
+            if prefix != 0 && !self.callback_space(thread, prefix, args.len())? {
+                self.host_quota_error()?;
+            }
         }
         s.values = args;
         s.registry = Table(self.registry);
@@ -1231,6 +1265,11 @@ impl Lua {
                 && op == waiting.name
             {
                 waiting.received = Some((a, b, data));
+                // A failed path expansion can leave a registered UBox.
+                // Close it with the original error before pcall returns.
+                if op == "pathready" && a != 0 {
+                    return Ok(closing.into_iter().map(|slot| s.get(slot as i64)).collect());
+                }
                 return Ok(vec![]);
             }
             let mut id = 0;

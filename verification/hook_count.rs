@@ -159,3 +159,53 @@ impl DebugState {
     }
 }
 }
+
+verus! {
+    fn hook_top(live: usize, registers: usize, args: usize, fixed: bool) -> (top: usize)
+        ensures
+            top >= live, top >= registers, fixed ==> top >= args,
+            top == live || top == registers || (fixed && top == args),
+    {
+        // START RUST
+        let protected = if fixed && args > registers {
+            args
+        } else {
+            registers
+        };
+        live.max(protected)
+        // END RUST
+    }
+
+    // After arbitrary hook edits, a transfer can read only actual values,
+    // never protected spare registers or the hook-table temporary. The
+    // caller's suffix (including varargs) keeps its original identities.
+    fn writeback(values:&mut Vec<usize>,edited:&Vec<usize>,base:usize,
+                 count:usize,registers:usize,fixed:bool)
+        requires
+            count<=old(values).len(),
+            base+count<=usize::MAX,
+            base+count<edited.len(),
+            registers<edited.len(),
+            fixed ==> old(values).len()<edited.len(),
+        ensures
+            final(values).len()==old(values).len(),
+            forall |i:int| 0<=i<final(values).len() ==> #[trigger] final(values)@[i]==
+                if i<count {edited@[base+i]} else {old(values)@[i]},
+    {
+        let top=hook_top(base+count,registers,values.len(),fixed);
+        assert(top<edited.len());
+        let mut i=0usize;
+        while i<count
+            invariant
+                i<=count<=values.len(),values.len()==old(values).len(),
+                base+count<=top<edited.len(),
+                forall |j:int| 0<=j<values.len() ==> #[trigger] values@[j]==
+                    if j<i {edited@[base+j]} else {old(values)@[j]},
+            decreases count-i,
+        {
+            assert(base+i<top);
+            values.set(i,edited[base+i]);
+            i+=1;
+        }
+    }
+}

@@ -4132,6 +4132,52 @@ static void native_cursor_quota(void) {
 
 #include "library_test.inc"
 
+static int checked_entry(lua_State *L) {
+    assert(lua_gettop(L)==17);
+    return 0;
+}
+
+static void entry_stack_counts(void) {
+    if (sizeof(void *)!=8 || LUA_EXTRASPACE!=8) return;
+    for (int direct=0;direct<2;++direct) {
+        for (int refuse=0;refuse<2;++refuse) {
+            for (int prefix=0;prefix<2;++prefix) {
+                Ledger state={0};
+                lua_State *L=lua_newstate(tracked_alloc,&state,1);
+                assert(L);
+                lua_gc(L,LUA_GCSTOP);
+                size_t before=reported_bytes(L);
+                if (prefix) lua_pushinteger(L,91);
+                lua_pushcfunction(L,checked_entry);
+                for (int i=0;i<17;++i) lua_pushinteger(L,i);
+                int n=-1;
+                state.fail_growth_once=refuse;
+                int status=direct ? lua_pcall(L,17,0,0) : lua_resume(L,NULL,17,&n);
+                assert(state.fail_growth_once==(refuse && !prefix));
+                state.fail_growth_once=0;
+                /* Exactly 20 spare slots force the 40 to 60 growth.
+                 * On refusal the callback has no CallInfo yet. */
+                if (refuse && prefix) {
+                    assert(status==LUA_ERRMEM && reported_bytes(L)==before);
+                    assert(lua_gettop(L)==(direct ? 2 : 20));
+                    assert(!strcmp(lua_tostring(L,-1),"not enough memory"));
+                    if (!direct) {
+                        assert(n==20 && lua_status(L)==LUA_ERRMEM);
+                        assert(lua_tocfunction(L,2)==checked_entry);
+                        assert(lua_tointeger(L,19)==16);
+                    }
+                } else {
+                    assert(status==LUA_OK && lua_gettop(L)==prefix);
+                    assert(reported_bytes(L)==before+64+(prefix ? 320 : 0));
+                }
+                if (prefix) assert(lua_tointeger(L,1)==91);
+                lua_close(L);
+                assert(!state.live);
+            }
+        }
+    }
+}
+
 static int counted_entry(lua_State *L) {
     (void)L;
     return 0;
@@ -4162,6 +4208,12 @@ static void main_thread_counts(void) {
             assert(reported_bytes(t)==total);
             assert(lua_closethread(t,from)==LUA_OK);
             assert(reported_bytes(L)==total);
+            lua_pushcfunction(t,counted_entry);
+            int n=-1;
+            assert(lua_resume(t,from,0,&n)==LUA_OK && n==0);
+            /* The reset left 21 slots. Reentry now needs 22 and grows
+             * to 31. Reuse a cached CallInfo, if present. */
+            assert(reported_bytes(L)==total+160+(call ? 0 : 64));
             lua_close(L);
         }
     }
@@ -5184,6 +5236,7 @@ static void alloc_test(void) {
     close_base_slots();
     shutdown_main_stack();
     main_thread_counts();
+    entry_stack_counts();
     main_resume_debug();
     parked_caller_yield();
     suspended_caller_slots();

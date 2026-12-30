@@ -1,6 +1,7 @@
 /* Supplement compare.c with direct probes for the remaining basic
  * stack, optional argument, table and metatable operations. */
 #include <stdio.h>
+#include <stdlib.h>
 #include <math.h>
 #include <string.h>
 #include <assert.h>
@@ -374,9 +375,115 @@ static void builtin_functions(lua_State *L) {
     lua_settop(L, 0);
 }
 
+/* The runner supplies synthetic settings. Never print search paths. */
+static int path_reads;
+static int path_option(lua_State *L) {
+    const char *key=lua_tostring(L,2);
+    if (key && !strcmp(key,"LUA_NOENV")) {
+        ++path_reads;
+        if (path_reads==2) {
+            lua_pushliteral(L,"option failed");
+            return lua_error(L);
+        }
+    }
+    return 0;
+}
+
+static void check_path(lua_State *L,const char *key,const char *expected) {
+    assert(lua_getfield(L,-1,key)==LUA_TSTRING);
+    assert(!strcmp(lua_tostring(L,-1),expected));
+    lua_pop(L,1);
+}
+
+static void path_options(lua_State *L,int plain) {
+    assert(luaopen_package(L)==1);
+    check_path(L,"path",plain ? "" : LUA_PATH_DEFAULT ";versioned;;later");
+    check_path(L,"cpath",plain ? "native" : "fallback;" LUA_CPATH_DEFAULT);
+    lua_pop(L,1);
+    lua_pushboolean(L,1);
+    lua_setfield(L,LUA_REGISTRYINDEX,"LUA_NOENV");
+    assert(luaopen_package(L)==1);
+    check_path(L,"path",LUA_PATH_DEFAULT);
+    check_path(L,"cpath",LUA_CPATH_DEFAULT);
+    assert(lua_getfield(L,-1,"path")==LUA_TSTRING);
+    const char *data=lua_tostring(L,-1);
+    const void *wrapper=lua_topointer(L,-1);
+    assert(luaopen_package(L)==1);
+    assert(lua_getfield(L,-1,"path")==LUA_TSTRING);
+    assert(lua_tostring(L,-1)==data && lua_topointer(L,-1)!=wrapper);
+    lua_settop(L,0);
+    lua_pushnil(L);
+    lua_setfield(L,LUA_REGISTRYINDEX,"LUA_NOENV");
+    lua_newtable(L);
+    lua_pushcfunction(L,path_option);
+    lua_setfield(L,-2,"__index");
+    lua_setmetatable(L,LUA_REGISTRYINDEX);
+    lua_pushcfunction(L,luaopen_package);
+    assert(lua_pcall(L,0,1,0)==LUA_ERRRUN);
+    assert(path_reads==2 && lua_gettop(L)==1 && !strcmp(lua_tostring(L,-1),"option failed"));
+    lua_pop(L,1);
+    lua_pushnil(L);
+    lua_setmetatable(L,LUA_REGISTRYINDEX);
+    assert(luaopen_package(L)==1 && lua_gettop(L)==1);
+    check_path(L,"path",plain ? "" : LUA_PATH_DEFAULT ";versioned;;later");
+}
+
+/* A 1600-byte prefix outgrows the inline buffer. Refuse the next
+ * growth and require the protected boundary to release the first block. */
+typedef struct {
+    void *pending;
+    int refuse,denied;
+} PathQuota;
+
+static void *path_alloc(void *ud,void *ptr,size_t old,size_t size) {
+    PathQuota *q=ud;
+    int tracked=ptr && ptr==q->pending;
+    if (!size) {
+        if (tracked) q->pending=NULL;
+        free(ptr);
+        return NULL;
+    }
+    if (tracked && q->refuse && size>old) {
+        assert(old==1601 && size==2401);
+        q->denied=1;
+        return NULL;
+    }
+    int first=!ptr && !old && size==1601;
+    void *p=realloc(ptr,size);
+    if (p && (first || tracked)) q->pending=p;
+    return p;
+}
+
+static void path_rollback(void) {
+    PathQuota quota={0};
+    lua_State *L=lua_newstate(path_alloc,&quota,1);
+    assert(L);
+    lua_pushcfunction(L,luaopen_package);
+    quota.refuse=1;
+    int status=lua_pcall(L,0,1,0);
+    quota.refuse=0;
+    assert(status==LUA_ERRMEM && quota.denied && !quota.pending);
+    assert(lua_gettop(L)==1);
+    lua_pop(L,1);
+    assert(luaopen_package(L)==1);
+    assert(lua_getfield(L,-1,"path")==LUA_TSTRING);
+    assert(lua_rawlen(L,-1)==3602+strlen(LUA_PATH_DEFAULT));
+    lua_close(L);
+    assert(!quota.pending);
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "package-quota")) {
+        path_rollback();
+        return 0;
+    }
     lua_State *L = luaL_newstate();
     assert(L);
+    if (argc == 2 && (!strcmp(argv[1], "package-paths") || !strcmp(argv[1], "package-plain"))) {
+        path_options(L,!strcmp(argv[1],"package-plain"));
+        lua_close(L);
+        return 0;
+    }
     luaL_openlibs(L);
     if (argc == 2) {
         assert(!strcmp(argv[1], "exit") || !strcmp(argv[1], "exit-close"));
