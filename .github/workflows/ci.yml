@@ -2,12 +2,14 @@ name: CI
 on: [push, pull_request, workflow_dispatch]
 permissions:
   contents: read
+# A release needs all jobs from one attempt. Finish a running main
+# revision together and coalesce only pending pushes. Manual and
+# scheduled runs keep their own groups.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref != 'refs/heads/main') }}
 jobs:
   pins:
-    # A busy runner or slow suite must not hold up unrelated feedback.
-    concurrency:
-      group: ci-pins-${{ github.ref }}
-      cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -26,10 +28,6 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
   test:
-    # A busy runner or slow suite must not hold up unrelated feedback.
-    concurrency:
-      group: ci-test-${{ github.ref }}
-      cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
@@ -84,10 +82,6 @@ jobs:
       - if: ${{ !cancelled() }}
         run: python3 scripts/upstream.py
   portable:
-    # A busy runner or slow suite must not hold up unrelated feedback.
-    concurrency:
-      group: ci-portable-${{ github.ref }}-${{ matrix.os }}
-      cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
     strategy:
       fail-fast: false
       matrix:

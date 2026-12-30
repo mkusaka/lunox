@@ -8,12 +8,14 @@ on:
     - cron: '43 3 * * 1'
 permissions:
   contents: read
+# A release needs all jobs from one attempt. Finish a running main
+# revision together and coalesce only pending pushes. Manual and
+# scheduled runs keep their own groups.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref != 'refs/heads/main') }}
 jobs:
   verify:
-    # A busy runner or slow suite must not hold up unrelated feedback.
-    concurrency:
-      group: verification-verify-${{ github.ref }}-${{ matrix.suite }}
-      cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
