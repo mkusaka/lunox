@@ -564,6 +564,14 @@ fn assignment_conflict(operand: &Operand, written: &Slot, upvalue: Option<&str>)
     }
 }
 
+// Pending operands are addressed by position, not a reference into the
+// vector. Nested calls may grow it, but remove only their own suffix.
+fn push_pending(slots: &mut Vec<(usize, Value)>, depth: usize, value: Value) -> usize {
+    let index = slots.len();
+    slots.push((depth, value));
+    index
+}
+
 impl Operand {
     fn protect(&mut self, written: &Slot, upvalue: Option<&str>, index: usize) -> bool {
         if assignment_conflict(self, written, upvalue) {
@@ -1383,6 +1391,21 @@ impl Lua {
         Ok(Operand::Saved(self.one(env, expr)?))
     }
 
+    // Even a bare global can enter guest code via _ENV.__index. Skip
+    // the editable prefix only for expressions with no implicit callback.
+    fn assignment_call(env: &Env, expr: &Expr) -> bool {
+        match expr.unparen() {
+            Expr::Nil
+            | Expr::Bool(_)
+            | Expr::Int(_)
+            | Expr::Float(_)
+            | Expr::Bytes(_)
+            | Expr::Vararg => false,
+            Expr::Var(name) => !env.locals.contains_key(name.as_str()),
+            _ => true,
+        }
+    }
+
     fn target(&mut self, env: &Env, expr: &Expr) -> Result<Target> {
         match expr {
             Expr::Var(name) => {
@@ -1413,7 +1436,7 @@ impl Lua {
                 let mark = self.roots.mark();
                 let mut table = self.operand(env, base, true)?;
                 let index = if let Operand::Saved(value) = &mut table
-                    && Self::argument_call(key)
+                    && Self::assignment_call(env, key)
                 {
                     let start = self.stage_operands(Some(value), &mut [], mark);
                     let result = self.operand(env, key, false);
@@ -1461,9 +1484,8 @@ impl Lua {
             Expr::Index(base, index) => {
                 let index = index.fallthrough_operand();
                 let stored = match index {
-                    Expr::Int(0..=255) => false,
                     Expr::Bytes(s) => env.save_field(true, s),
-                    _ => true,
+                    _ => index.immediate_key().is_none(),
                 };
                 let captured =
                     matches!(base.as_ref(), Expr::Var(n) if env.locals.contains_key(n.as_str()));
@@ -1489,7 +1511,7 @@ impl Lua {
         key: &mut Operand,
         mark: gc::Mark,
     ) -> Result<Value> {
-        if !Self::argument_call(rhs) {
+        if !Self::assignment_call(env, rhs) {
             return self.one(env, rhs);
         }
         let receiver = match table {
@@ -1505,7 +1527,11 @@ impl Lua {
             Some(v) => std::slice::from_mut(v),
             None => &mut [],
         };
-        self.scalar_argument(env, rhs, first, tail, mark)
+        if first.is_none() && tail.is_empty() {
+            return self.one(env, rhs);
+        }
+        let values = self.nested_argument(env, rhs, first, tail, mark)?;
+        Ok(values.into_iter().next().unwrap_or(Value::Nil))
     }
 
     // A redirected setter receives the final table, but the caller's
@@ -1599,8 +1625,8 @@ impl Lua {
                 let slots = &mut self.debug_state.operands;
                 for operand in first.into_iter().chain(last) {
                     if let Operand::Saved(value) = operand {
-                        let index = slots.len();
-                        slots.push((depth, std::mem::replace(value, Value::Nil)));
+                        let index =
+                            push_pending(slots, depth, std::mem::replace(value, Value::Nil));
                         *operand = Operand::Staged(index);
                     }
                 }
@@ -1623,9 +1649,12 @@ impl Lua {
                 }
                 if saved {
                     // One MOVE or GETUPVAL protects every alias.
-                    self.debug_state
-                        .operands
-                        .push((depth, written.borrow().clone()));
+                    let position = push_pending(
+                        &mut self.debug_state.operands,
+                        depth,
+                        written.borrow().clone(),
+                    );
+                    debug_assert_eq!(position, index);
                 }
             }
             places.push(place);
@@ -2322,10 +2351,11 @@ impl Lua {
                 } else {
                     self.operand(env, k, false)?
                 };
+                let selected = k.fallthrough_operand();
                 let key = match key {
                     Operand::Saved(value)
-                        if !matches!(k, Expr::Int(0..=255))
-                            && !matches!(k, Expr::Bytes(s) if s.len() <= crate::chunk::MAX_SHORT_STRING) =>
+                        if selected.immediate_key().is_none()
+                            && !matches!(selected, Expr::Bytes(s) if !env.save_field(true, s)) =>
                     {
                         pending.push(value);
                         None

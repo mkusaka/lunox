@@ -281,6 +281,10 @@ enum LocalKind {
     Text(Rc<Vec<u8>>),
 }
 
+fn integer_key(value: i64) -> Option<u8> {
+    u8::try_from(value).ok()
+}
+
 fn key_falls_through(conjunction: bool, truth: Option<bool>) -> bool {
     match truth {
         Some(value) => value == conjunction,
@@ -326,6 +330,15 @@ impl Expr {
                 }
                 _ => return key,
             }
+        }
+    }
+
+    // Lua uses an immediate integer key after constant folding. Float
+    // constants keep their own slot even if their value is integral.
+    pub(crate) fn immediate_key(&self) -> Option<u8> {
+        match self.numeric_constant()? {
+            crate::Value::Int(i) => integer_key(i),
+            _ => None,
         }
     }
 

@@ -1713,6 +1713,7 @@ verus! {
     //         }
     //     })?;
     //     if let Some(step) = r.evaluate(operation, Destination::Register(a))? {
+    //         self.expose_index_call(r);
     //         return Ok(step);
     //     }
     // }

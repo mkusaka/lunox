@@ -1252,6 +1252,23 @@ impl Lua {
         frame.close(self, result)
     }
 
+    // Index metamethods run above the full register frame. A preceding
+    // CALL might have exposed only the prefix below its result slot.
+    fn expose_index_call(&mut self, frame: &Frame) {
+        let pc = frame.pc - 1;
+        let f = &frame.function;
+        if let Some(locals) = self.debug_state.locals.last_mut() {
+            locals.registers(
+                f,
+                pc,
+                &frame.regs,
+                frame.varargs.as_ref(),
+                usize::from(f.proto.max_stack),
+            );
+        }
+        self.debug_state.byte_line(f.clone(), pc);
+    }
+
     fn invoke_register(
         &mut self,
         frame: &Frame,
@@ -1594,6 +1611,7 @@ impl Lua {
                         }
                     })?;
                     if let Some(step) = r.evaluate(operation, Destination::Register(a))? {
+                        self.expose_index_call(r);
                         return Ok(step);
                     }
                 }
@@ -1623,13 +1641,7 @@ impl Lua {
                         }
                     })?;
                     if let Some(step) = r.evaluate(operation, Destination::Discard)? {
-                        // __newindex runs above the full caller frame, not
-                        // the prefix exposed by a preceding RHS call.
-                        let pc = r.pc - 1;
-                        if let Some(locals) = self.debug_state.locals.last_mut() {
-                            locals.registers(&f, pc, &r.regs, extra, usize::from(p.max_stack));
-                        }
-                        self.debug_state.byte_line(f.clone(), pc);
+                        self.expose_index_call(r);
                         return Ok(step);
                     }
                 }

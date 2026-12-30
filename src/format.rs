@@ -584,6 +584,91 @@ mod tests {
     }
 
     #[test]
+    fn hex_float_round_trip() -> Result<(), String> {
+        // The implicit leading bit is one for normal numbers. At precision
+        // zero it decides the tie independently of the biased exponent.
+        let check = |field: u64, fraction: u64| -> Result<(), String> {
+            let magnitude = (field << 52) | fraction;
+            for sign in [0, 1_u64 << 63] {
+                let args = [Float(f64::from_bits(magnitude | sign))];
+                let round_trip = |form: &str, precision: usize| -> Result<(), String> {
+                    let shift = 52 - 4 * precision.min(13);
+                    let expected = if shift == 0 {
+                        magnitude
+                    } else {
+                        let lower = magnitude >> shift;
+                        let floor = lower << shift;
+                        let residual = magnitude - floor;
+                        let half = 1_u64 << (shift - 1);
+                        let odd = if precision == 0 {
+                            field != 0
+                        } else {
+                            lower & 1 != 0
+                        };
+                        let advance = residual > half || (residual == half && odd);
+                        (lower + u64::from(advance)) << shift
+                    };
+                    let output = apply(form.as_bytes(), &args)?;
+                    let Some(Float(value)) = crate::stdlib::numeric(&Value::bytes(output)) else {
+                        panic!("failed to parse {form} for {args:?}");
+                    };
+                    assert_eq!(value.to_bits(), expected | sign, "{form} for {args:?}");
+                    Ok(())
+                };
+                for form in ["%a", "%A", "%#a", "%#A", "%+#020a", "%-#28A"] {
+                    round_trip(form, 13)?;
+                }
+                for p in 0..=15 {
+                    round_trip(&format!("%.{p}a"), p)?;
+                    round_trip(&format!("%#.{p}A"), p)?;
+                }
+                round_trip("%.99A", 99)?;
+                round_trip("%+020.4a", 4)?;
+                round_trip("% 015.3a", 3)?;
+            }
+            Ok(())
+        };
+        let one = 1_u64 << 52;
+        for field in [0, 1, 2, 1022, 1023, 1024, 2045, 2046] {
+            for fraction in [
+                0,
+                1,
+                7,
+                8,
+                9,
+                24,
+                one / 2 - 1,
+                one / 2,
+                one / 2 + 1,
+                one - 8,
+                one - 1,
+            ] {
+                check(field, fraction)?;
+            }
+        }
+        for bit in 1..=51 {
+            check(0, 1 << bit)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn hex_float_text_keeps_the_input_binade() -> Result<(), String> {
+        let values = [
+            Float(-0.0),
+            Float(f64::from_bits(1)),
+            Float(f64::MIN_POSITIVE),
+            Float(1.5),
+            Float(f64::MAX),
+        ];
+        assert_eq!(
+            apply(b"%a %A %#.0a %.0A %.0a", &values)?,
+            b"-0x0p+0 0X0.0000000000001P-1022 0x1.p-1022 0X2P+0 0x2p+1023"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn unsupported_or_incomplete_format() {
         for format in [b"%".as_slice(), b"%100d", b"%0s", b"%+u", b"%.1q", b"%*s"] {
             assert!(apply(format, &[Int(1)]).is_err());

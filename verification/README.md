@@ -2,7 +2,13 @@
 
 [Verification CI](../.github/workflows/verification.yml) runs
 `cargo kani --lib --no-default-features` on the selected Rust target,
-omitting the optional process-wide signal handler. Each top-level Rust file in this
+omitting the optional process-wide signal handler. Three jobs read the
+pinned compiler's library proof inventory after code generation. Each
+runs every third fully qualified name in sorted order with exact filters.
+[The shard runner](../scripts/kani_shard.py) compares the actual starts
+with its assigned names and requires success. Shard zero also checks the
+C harnesses. Release evidence requires all three jobs in one attempt.
+Each top-level Rust file in this
 directory is a Verus unit. The register unit includes the modules in
 `fragments/`. Before running Verus, use
 `python3 scripts/check_proof_bodies.py` to compare the executable kernels
@@ -461,7 +467,9 @@ This proof excludes filesystem behavior.
 The `worker_room` kernel in [host_stack.rs](host_stack.rs) proves the exact
 interval test for deep C callback admission, including unknown stack bounds,
 addresses outside the worker and arithmetic at the machine limits. The
-source checker tracks the pthread bounds handoff and positive callback
+[CBMC harness](host_bounds.c) checks both worker sizes, containment and
+address wraparound on the C side. The source checker tracks the pthread
+bounds handoff and positive callback
 selection. The theorem assumes numeric addresses. It does not verify the
 pthread implementation, generated frame sizes or stack use of client code.
 
@@ -2669,6 +2677,34 @@ The source checker tracks the paths connecting these kernels. The Verus
 argument does not model arbitrary Rust string splitting or the decimal
 floating-point fallback in `str::parse`.
 
+## Hexadecimal floating-point output
+
+[hex_format.smt2](hex_format.smt2) checks the unsigned significand and
+power emitted by `%a` and `%A` for every finite binary64 magnitude.
+Thirteen queries cover precisions zero through twelve. A fourteenth
+covers keeping all fraction digits, including the default precision
+and padding after the thirteenth digit. The independent specification
+compares distances to adjacent values in the input exponent's precision
+grid. At a midpoint with precision zero, parity comes from the implicit
+leading bit. The model includes the largest subnormal rounding into the
+normal range and the largest exponent carrying to infinity.
+
+A fifteenth query applies the lexer’s binary64 conversion to every
+canonical significand and exponent in the output domain established by
+the first fourteen queries. The canonical form uses exactly thirteen
+fraction digits, with no discarded nonzero tail. A six-step bit search
+computes the leading-zero count and verifies that it locates the highest
+bit. The parser returns the predicted bits without a second rounding.
+This composition assumes the text has been reduced to its canonical
+numerical value. It does not model digit padding or trimming in the
+actual formatter and scanner.
+
+The checker compares formatter and lexer functions with the reviewed source
+in the model. Numeric reconstruction assumes hexadecimal digits have
+their ordinary positional values. Text conversion, sign, case, padding
+and parsing are exercised together by `hex_float_round_trip` in
+[format.rs](../src/format.rs).
+
 ## Decimal integer input to FORPREP
 
 The lexical integer path and default-base decimal conversion share
@@ -3337,7 +3373,7 @@ apply to arbitrary floating-point sequences. The ordinary
 both operand orders and a callback that switches the remaining comparisons
 from metamethod dispatch to mixed numeric operands.
 
-[Mixed ordering](mixed_order.smt2) checks sixteen integer arithmetic
+[Mixed ordering](mixed_order.smt2) checks seventeen integer arithmetic
 obligations with Z3. It models binary64 conversion as rounding to the
 nearest grid point, breaking ties toward an even significand. It first
 checks the nearest-point rule and monotonicity for arbitrary signed
@@ -3347,7 +3383,7 @@ power-of-two boundaries. For the fractional case it admits every
 significand below 2^53 and every integer denominator of at least two.
 This includes all subnormals. It proves the two neighboring integers
 lie in the exact range and reduces both strict comparisons to those
-endpoints. The last five obligations check the oracle's zero and
+endpoints. Checks 12–16 cover the oracle's zero and
 subunit cases, ordering by quotient and remainder, sign reversal,
 unsigned shift range and overflow cutoff. These use the binary64
 significand and exponent interpretation, with right shifts and masks
@@ -3361,6 +3397,17 @@ partition all encodings at 1075 and that the model enumerates every
 integer spacing from 1 to 1024. These checks detect source drift.
 The arithmetic model assumes IEEE round-to-nearest, ties-to-even.
 
+Check 17 composes all three runtime branches for every signed 64-bit
+integer and every finite binary64 expressed as a signed rational. It
+allows any rounded integer satisfying the proved binade bound and any
+positive denominator. A nonzero remainder requires an unsigned numerator
+below 2^53, as established from the encoded fraction. Under these bounds
+the runtime result equals the sign-aware oracle and the exact rational
+comparison. Negating the result gives the exact reverse comparison.
+The same check verifies exact integer conversion for equality and
+inequality and the disjunction of strict comparison with equality
+for both non-strict operators.
+
 [Binary64 fields](mixed_bits.smt2) checks five bit-vector obligations
 for the oracle used by the mixed ordering harnesses. It compares shifts
 and masks with independent IEEE field slices, including both zeros,
@@ -3371,6 +3418,27 @@ using 116-bit intermediates. The same widening checks that the integral
 shift discards no high bits below the overflow threshold. These facts
 supply the field and division interpretations in the integer model.
 The source guard checks the shared shift limits and exponent cutoffs.
+
+[IEEE conversions](mixed_float.smt2) checks six obligations using Z3's
+binary64 and bit-vector theories. It checks rounded signed endpoints,
+the exact upper and lower range guards and both strict comparison
+directions for infinities and NaNs against any rounded integer in
+the proved bounds. Neither special case can enter the exact integer branch. For finite values it checks that subtracting the
+truncation gives zero exactly when the bit oracle reports an integer.
+Within the signed range, truncation to a signed integer agrees with
+the independent magnitude and sign calculation. The proof uses IEEE
+round-to-zero for truncation and round-to-nearest for subtraction.
+It assumes those operations implement the corresponding Rust semantics.
+
+[Signed integer casts](mixed_cast.smt2) compares IEEE conversion of
+arbitrary signed 64-bit integers with the rounding model. It checks
+domain coverage and the exact minimum, then proves an integral result
+and exact signed round trip for magnitudes through 2^53. In larger
+binades it compares the converted value against a separately packed
+binary64. The packed form shifts the unsigned magnitude, rounds its
+quotient up above the midpoint or on an odd midpoint, propagates
+carry into the exponent and restores the sign. The binade index
+ranges over every shift from 1 through 10.
 
 For binary64 and signed 64-bit integers, the production comparison is
 exact by cases. NaNs remain unordered. Every float at least 2^63 exceeds
@@ -3697,8 +3765,13 @@ weak collection, parenthesized calls and failing setters.
 The copied argument of the current setter is unaffected. Only an earlier
 index can still observe the change. Guards check operand staging across
 the callback and the register view for SET instructions. This model
-assumes a resolved slot number and excludes additional table or key
-temporaries, nested callback effects and arbitrary debug-frame layouts.
+assumes a resolved slot number. `staged_alias` uses the production
+`push_pending` body and checks that conflicting operands referring to one
+temporary see the same update after an arbitrary nested suffix is removed.
+Both the active depth and the earlier prefix are preserved. Guards cover
+call-owned key positions and relocatable simple keys. Arbitrary debugger
+layouts and the ordering of complex expression temporaries are outside
+the proof.
 
 The declaration projection in [assignment.rs](assignment.rs) distinguishes
 the receiver before initialization, the one checked after the RHS and
@@ -3714,6 +3787,11 @@ successfully lowered body, a token count bounding its distinct constants,
 and correct equality for byte keys. The model treats each callback result
 as an input. Same-line siblings and repeated closure creation exercise the
 statement-vector identity used by the source cache.
+
+`integer_key` checks the exact signed range and index used by SETI and
+GETI. Guards check the source register projection and constructor lowering.
+The proof takes the already-folded integer as input. A regression retains
+a separate temporary for a numerically equal floating-point key.
 
 `direct_suffix` checks that a chain of logical key operands can reuse
 its final register exactly when every preceding known predicate selects

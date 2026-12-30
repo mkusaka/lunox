@@ -55,6 +55,29 @@
 ; }
 ; END hex_float
 
+; BEGIN lexer::hex_float
+; fn hex_float(significand: u64, scale: i64, sticky: bool) -> f64 {
+;     if significand == 0 {
+;         return 0.0;
+;     }
+;     let zeros = significand.leading_zeros();
+;     let bits = significand << zeros;
+;     let exponent = scale.saturating_add(i64::from(63 - zeros));
+;     if exponent < -1075 {
+;         return 0.0;
+;     }
+;     if exponent > 1023 {
+;         return f64::INFINITY;
+;     }
+;     let discard = 11 + (-1022 - exponent).max(0) as u32;
+;     let keep = bits.checked_shr(discard).unwrap_or(0);
+;     let half = 1_u64 << (discard - 1);
+;     let round_up = bits & half != 0 && (sticky || bits & (half - 1) != 0 || keep & 1 != 0);
+;     let biased = (exponent + 1022).max(0) as u64;
+;     f64::from_bits((biased << 52) + keep + u64::from(round_up))
+; }
+; END lexer::hex_float
+
 (set-logic QF_BV)
 (define-sort U () (_ BitVec 64))
 (define-fun zero () U (_ bv0 64))
@@ -88,8 +111,14 @@
 ; For a subnormal the exponent code contributes zero. For a normal
 ; the implicit one already contributes one exponent step. A carry
 ; at the top finite exponent yields exactly positive infinity.
-(define-fun encode ((m U)) U
-  (ite (= m zero) zero (bvadd (bvshl (bvadd power (_ bv1022 64)) (_ bv52 64)) m)))
+(define-fun emin () U (bvneg (_ bv1022 64)))
+(define-fun emax () U (_ bv1023 64))
+(define-fun canonical ((m U) (e U)) Bool
+  (and (bvsle emin e) (bvsle e emax)
+       (bvule m #x0020000000000000)
+       (or (= m zero) (bvuge m lead) (= e emin))))
+(define-fun encode ((m U) (e U)) U
+  (ite (= m zero) zero (bvadd (bvshl (bvadd e (_ bv1022 64)) (_ bv52 64)) m)))
 ; Independent oracle on the ordered magnitude codes. Neighbors on
 ; this precision grid are equally spaced in the input binade. Choose
 ; by distance, using the implicit bit for parity at zero precision.
@@ -106,9 +135,9 @@
        (bvuge (adjusted p) mantissa)
        (bvule (high p) (_ bv2 64))
        (=> (= (high p) (_ bv2 64)) (= (fraction p) zero))
-       (bvule (rendered p) #x0020000000000000)
-       (bvule (encode (rendered p)) #x7ff0000000000000)
-       (= (encode (rendered p)) (target p))))
+       (canonical (rendered p) power)
+       (bvule (encode (rendered p) power) #x7ff0000000000000)
+       (= (encode (rendered p) power) (target p))))
 (push) (assert (not (agrees (_ bv0 64)))) (check-sat) (pop)
 (push) (assert (not (agrees (_ bv1 64)))) (check-sat) (pop)
 (push) (assert (not (agrees (_ bv2 64)))) (check-sat) (pop)
@@ -123,3 +152,52 @@
 (push) (assert (not (agrees (_ bv11 64)))) (check-sat) (pop)
 (push) (assert (not (agrees (_ bv12 64)))) (check-sat) (pop)
 (push) (assert (not (agrees (_ bv13 64)))) (check-sat) (pop)
+
+; src/lexer.rs hex_float at the canonical scale e-52. A trailing zero
+; digit represents multiplication by 16 and a scale decrease of four.
+; Here the input has exactly 13 fractional nibbles and no sticky tail.
+; Supply the leading-zero count by an explicit six-step search and
+; check that it really selects the highest set bit on nonzero inputs.
+(define-fun probe ((x U) (n U)) U
+  (ite (bvuge x (bvshl one n)) n zero))
+(define-fun highest ((x U)) U
+  (let ((i (probe x (_ bv32 64))))
+    (let ((j (bvadd i (probe (bvlshr x i) (_ bv16 64)))))
+      (let ((k (bvadd j (probe (bvlshr x j) (_ bv8 64)))))
+        (let ((l (bvadd k (probe (bvlshr x k) (_ bv4 64)))))
+          (let ((m (bvadd l (probe (bvlshr x l) (_ bv2 64)))))
+            (bvadd m (probe (bvlshr x m) one))))))))
+(declare-const sig U)
+(declare-const e U)
+(define-fun top () U (highest sig))
+(define-fun zeros () U (bvsub (_ bv63 64) top))
+(define-fun normalized () U (bvshl sig zeros))
+(define-fun scale () U (bvsub e (_ bv52 64)))
+(define-fun exponent () U (bvadd scale top))
+(define-fun discard () U
+  (bvadd (_ bv11 64) (ite (bvslt exponent emin) (bvsub emin exponent) zero)))
+(define-fun keep () U (bvlshr normalized discard))
+(define-fun half () U (bvshl one (bvsub discard one)))
+(define-fun up () Bool
+  (and (distinct (bvand normalized half) zero)
+       (or (distinct (bvand normalized (bvsub half one)) zero)
+           (distinct (bvand keep one) zero))))
+(define-fun biased () U (ite (bvslt exponent emin) zero (bvsub exponent emin)))
+(define-fun parsed () U
+  (ite (or (= sig zero) (bvslt exponent (bvneg (_ bv1075 64)))) zero
+       (ite (bvsgt exponent emax) #x7ff0000000000000
+            (bvadd (bvshl biased (_ bv52 64)) (bvadd keep (ite up one zero))))))
+(push)
+(assert (canonical sig e))
+(assert (not
+  (and (=> (distinct sig zero)
+           (and (bvule top (_ bv53 64))
+                (= (bvlshr sig top) one)
+                (bvsge exponent (bvneg (_ bv1074 64)))
+                (bvsle exponent (_ bv1024 64))
+                (bvule (_ bv11 64) discard)
+                (bvule discard (_ bv63 64))
+                (not up)))
+       (= parsed (encode sig e)))))
+(check-sat)
+(pop)

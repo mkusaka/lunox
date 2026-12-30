@@ -200,6 +200,8 @@ KERNELS = [
     ("vm", "selection", "vararg_count"),
     ("vm", "selection", "selector_prefix"),
     ("vm", "assignment", "assignment_conflict"),
+    ("vm", "assignment", "push_pending"),
+    ("compiler", "assignment", "integer_key"),
     ("compiler", "assignment", "key_falls_through"),
     ("vm", "assignment", "save_environment"),
     ("codegen", "assignment", "short_constant"),
@@ -3855,7 +3857,9 @@ impl HostStrings {
         if (vm.count("letrhs=self.roots.mark();letmutvalues=self.fixed_list(env,exprs,targets.len())?;") != 1
                 or vm.count("values.resize(targets.len(),Value::Nil);letstart=self.stage_operands(None,&mutvalues,rhs);") != 1
                 or vm.count("letresult=operation.finish(self);ifresult.is_err(){self.capture_operands();}self.restore_operands(start,None,&mutvalues);result?;") != 1
-                or registers.count("locals.registers(&f,pc,&r.regs,extra,usize::from(p.max_stack));") != 1
+                or registers.count("self.expose_index_call(r);returnOk(step);") != 2
+                or registers.count("locals.registers(f,pc,&frame.regs,frame.varargs.as_ref(),usize::from(f.proto.max_stack),);") != 1
+                or vm.count("Expr::Var(name)=>!env.locals.contains_key(name.as_str()),") != 1
                 or vm.count("for(i,place)inplaces.into_iter().enumerate().rev(){letvalue=at(&values,i);") != 1
                 or vm.count("self.scalar_argument(env,expr,None,&mutout,base)?") != 1
                 or emitter.count("letarity=adjusted_arity(count,i).ok_or(") != 1
@@ -3873,6 +3877,11 @@ impl HostStrings {
         dump = "".join((ROOT / "src/dump.rs").read_text().split())
         if (chunk.count("constMAX_SHORT_STRING:usize=40;") != 1
                 or parser.count("iftokens>256{") != 1
+                or parser.count("matchself.numeric_constant()?{crate::Value::Int(i)=>integer_key(i),_=>None,}") != 1
+                or compact.count("selected.immediate_key().is_none()") != 1
+                or compact.count("_=>index.immediate_key().is_none(),") != 1
+                or emitter.count("ifletSome(index)=key.immediate_key(){") != 1
+                or emitter.count("key.immediate_key().map(|i|(Op::Seti,usize::from(i)))") != 1
                 or parser.count(".fields.get(&Rc::as_ptr(&info.statements))") != 1
                 or parser.count(".insert(Rc::as_ptr(&statements),FieldPool::new());") != 1
                 or dump.count("pool.get_or_init(||crate::codegen::inline_fields(&result.0.proto));") != 1
@@ -3888,6 +3897,10 @@ impl HostStrings {
                 or compact.count("env.save_field(captured,name.as_bytes())") != 3
                 or compact.count("letExpr::Var(name)=inner.fallthrough_operand()") != 1
                 or compact.count("!matches!(key.fallthrough_operand(),Expr::Bytes(s)if!env.save_field(true,s))") != 1
+                or compact.count("(stored,captured&&!index.deferred_key())") != 1
+                or compact.count("letresult=self.assign_many(env,targets,exprs);") != 1
+                or compact.count("Self::Staged(index)=>vm.debug_state.operands[index].1.clone(),") != 1
+                or emitter.count("ifkey.deferred_key(){") != 1
                 or compact.count("letresult=self.one(env,expr);self.roots.restore(mark);result?;returnOk(Operand::Live(slot.clone()));") != 1
                 or emitter.count("ifletExpr::Var(name)=expr.fallthrough_operand()") != 1
                 or emitter.count("letkey=key.fallthrough_operand();ifletExpr::Bytes(bytes)=key{") != 1
@@ -3899,12 +3912,21 @@ impl HostStrings {
                 or emitter.count("self.global(&names[i],&mutscratch)?.0") != 1
                 or emitter.count("self.read(temp,check)?;") != 1):
             raise ValueError("review global declaration receiver selection and key width")
+    if name == "push_pending":
+        compact = "".join(rust.split())
+        if (compact.replace(",);", ");").count("push_pending(slots,depth,std::mem::replace(value,Value::Nil));") != 1
+                or compact.replace(",);", ");").count("push_pending(&mutself.debug_state.operands,depth,written.borrow().clone());") != 1
+                or compact.count("debug_assert_eq!(position,index);") != 1
+                or compact.count("*self=Self::Staged(index);") != 1
+                or compact.count("*operand=Operand::Staged(index);") != 1
+                or compact.count("self.debug_state.operands.truncate(start);result") != 1):
+            raise ValueError("review pending assignments and nested operand cleanup")
     if name == "assignment_conflict":
         compiler = (ROOT / "src/codegen.rs").read_text(encoding="utf8")
         key_prefix = """                let mark = self.roots.mark();
                 let mut table = self.operand(env, base, true)?;
                 let index = if let Operand::Saved(value) = &mut table
-                    && Self::argument_call(key)
+                    && Self::assignment_call(env, key)
                 {
                     let start = self.stage_operands(Some(value), &mut [], mark);
                     let result = self.operand(env, key, false);
@@ -3926,9 +3948,8 @@ impl HostStrings {
             Expr::Index(base, index) => {
                 let index = index.fallthrough_operand();
                 let stored = match index {
-                    Expr::Int(0..=255) => false,
                     Expr::Bytes(s) => env.save_field(true, s),
-                    _ => true,
+                    _ => index.immediate_key().is_none(),
                 };
                 let captured =
                     matches!(base.as_ref(), Expr::Var(n) if env.locals.contains_key(n.as_str()));
@@ -3954,7 +3975,7 @@ impl HostStrings {
         key: &mut Operand,
         mark: gc::Mark,
     ) -> Result<Value> {
-        if !Self::argument_call(rhs) {
+        if !Self::assignment_call(env, rhs) {
             return self.one(env, rhs);
         }
         let receiver = match table {
@@ -3970,7 +3991,11 @@ impl HostStrings {
             Some(v) => std::slice::from_mut(v),
             None => &mut [],
         };
-        self.scalar_argument(env, rhs, first, tail, mark)
+        if first.is_none() && tail.is_empty() {
+            return self.one(env, rhs);
+        }
+        let values = self.nested_argument(env, rhs, first, tail, mark)?;
+        Ok(values.into_iter().next().unwrap_or(Value::Nil))
     }
 
     // A redirected setter receives the final table, but the caller's
@@ -4043,7 +4068,17 @@ impl HostStrings {
             return Ok(());
         }"""
         deferred = """                    if key.deferred_key() {
-                        let reg = self.operand(table, next)?;
+                        let reg = *next;
+                        self.register(reg)?;
+                        *next += 1;
+                        // Discharge variables before loading the table, but
+                        // place a relocatable result in the following slot.
+                        if matches!(key, Expr::Var(_)) {
+                            let key = self.operand(key, next)?;
+                            self.emit(Op::Getupval, reg, id, 0)?;
+                            return Ok(Place::Index(reg, key));
+                        }
+                        self.emit(Op::Getupval, reg, id, 0)?;
                         return Ok(Place::Index(reg, self.operand(key, next)?));
                     }
                     let key = self.operand(key, next)?;
@@ -4106,8 +4141,8 @@ impl HostStrings {
                 let slots = &mut self.debug_state.operands;
                 for operand in first.into_iter().chain(last) {
                     if let Operand::Saved(value) = operand {
-                        let index = slots.len();
-                        slots.push((depth, std::mem::replace(value, Value::Nil)));
+                        let index =
+                            push_pending(slots, depth, std::mem::replace(value, Value::Nil));
                         *operand = Operand::Staged(index);
                     }
                 }
@@ -4130,9 +4165,12 @@ impl HostStrings {
                 }
                 if saved {
                     // One MOVE or GETUPVAL protects every alias.
-                    self.debug_state
-                        .operands
-                        .push((depth, written.borrow().clone()));
+                    let position = push_pending(
+                        &mut self.debug_state.operands,
+                        depth,
+                        written.borrow().clone(),
+                    );
+                    debug_assert_eq!(position, index);
                 }
             }
             places.push(place);
@@ -6997,10 +7035,11 @@ let method = method?;
                 } else {
                     self.operand(env, k, false)?
                 };
+                let selected = k.fallthrough_operand();
                 let key = match key {
                     Operand::Saved(value)
-                        if !matches!(k, Expr::Int(0..=255))
-                            && !matches!(k, Expr::Bytes(s) if s.len() <= crate::chunk::MAX_SHORT_STRING) =>
+                        if selected.immediate_key().is_none()
+                            && !matches!(selected, Expr::Bytes(s) if !env.save_field(true, s)) =>
                     {
                         pending.push(value);
                         None
@@ -7278,6 +7317,42 @@ def check_calendar():
     print("Gregorian and ISO week arithmetic excerpts match")
 
 
+def check_hex_format():
+    source = (ROOT / "src/format.rs").read_text(encoding="utf8")
+    model = (ROOT / "verification/hex_format.smt2").read_text(encoding="utf8")
+    for name, pad in (("float", "    "), ("hex_float", "")):
+        code = re.findall(rf"^{pad}fn {name}\(.*?^{pad}\}}$", source, re.M | re.S)
+        block = re.findall(rf"^; BEGIN {name}\n(.*?)^; END {name}$", model, re.M | re.S)
+        if len(code) != 1 or block != [indent(code[0], "; ") + "\n"]:
+            raise ValueError(f"review hexadecimal formatting correspondence for {name}")
+    quoted = """        Value::Float(f) => {
+            let sign = if f.is_sign_negative() { "-" } else { "" };
+            let s = if f.is_nan() {
+                "(0/0)".to_owned()
+            } else if f.is_infinite() {
+                format!("{sign}1e9999")
+            } else {
+                format!("{sign}0x{}", hex_float(f.abs(), None, false))
+            };
+            Ok(s.into_bytes())
+        }"""
+    if source.count(quoted) != 1:
+        raise ValueError("review quoted numeric literals and hexadecimal formatting")
+    lexer = (ROOT / "src/lexer.rs").read_text(encoding="utf8")
+    code = re.findall(r"^fn hex_float\(.*?^\}$", lexer, re.M | re.S)
+    block = re.findall(r"^; BEGIN lexer::hex_float\n(.*?)^; END lexer::hex_float$", model, re.M | re.S)
+    if len(code) != 1 or block != [indent(code[0], "; ") + "\n"]:
+        raise ValueError("review canonical hexadecimal parser correspondence")
+    if model.count("(check-sat)") != 15 or model.count("(assert (canonical sig e))") != 1:
+        raise ValueError("review canonical hexadecimal parser coverage")
+    queries = re.findall(r"^\(push\).*", model, re.M)
+    if queries != [
+        f"(push) (assert (not (agrees (_ bv{p} 64)))) (check-sat) (pop)"
+        for p in range(14)
+    ] + ["(push)"]:
+        raise ValueError("review precision coverage for hexadecimal formatting")
+
+
 def check_mixed_order(sources, model):
     """Bind the integer model to reviewed comparison paths and Kani partitions."""
     for module, name in (
@@ -7307,6 +7382,8 @@ def check_mixed_order(sources, model):
         {
             return binary(op, a, b).map(Operation::Ready);
         }"""),
+        ("ops", '"==" => return Ok(Bool(equal(&a, &b))),'),
+        ("ops", '"~=" => return Ok(Bool(!equal(&a, &b))),'),
         ("ops", '"<" | "<=" => return Ok(Bool(less(&a, &b)? || (op == "<=" && equal(&a, &b)))),'),
         ("ops", '">" | ">=" => return Ok(Bool(less(&b, &a)? || (op == ">=" && equal(&a, &b)))),'),
     ):
@@ -7349,7 +7426,21 @@ fn mixed_{name}_binary64() {{
     ):
         if smt.count(term) != 1:
             raise ValueError(f"review binary64 arithmetic model for {term}")
-    if smt.count("(check-sat)") != 16:
+    for term in (
+        "(ite (>= z (* limit s)) (- 1)",
+        "(and (<= (- (* limit s)) z) (< z (* limit s)) (= r 0))",
+        "(or (= r 0) (< x h))",
+        "(distinct runtime oracle)",
+        "(distinct runtime (cmp (* a s) z))",
+        "(distinct (- runtime) (cmp z (* a s)))",
+        "(distinct equal (= runtime 0))",
+        "(distinct (not equal) (distinct runtime 0))",
+        "(distinct (or (= runtime (- 1)) equal) (<= runtime 0))",
+        "(distinct (or (= runtime 1) equal) (>= runtime 0))",
+    ):
+        if smt.count(term) != 1:
+            raise ValueError(f"review finite comparison composition for {term}")
+    if smt.count("(check-sat)") != 17:
         raise ValueError("review mixed ordering proof obligations")
 
     bits = (ROOT / "verification/mixed_bits.smt2").read_text(encoding="utf8")
@@ -7367,6 +7458,40 @@ fn mixed_{name}_binary64() {{
             raise ValueError(f"review binary64 bit model for {term}")
     if bits.count("(check-sat)") != 5:
         raise ValueError("review mixed ordering bit obligations")
+
+    ieee = (ROOT / "verification/mixed_float.smt2").read_text(encoding="utf8")
+    ieee = re.sub(r";[^\n]*", "", ieee)
+    for term in (
+        f"(define-sort F () (_ FloatingPoint 11 {fraction_bits + 1}))",
+        f"(bvsub (_ bv{cutoff} 64) e)",
+        f"(bvuge e (_ bv{overflow - 1} 64))",
+        "(and (fp.geq x lower) (fp.lt x upper))",
+        "(fp.isZero (fp.sub RNE x (fp.roundToIntegral RTZ x)))",
+        "((_ fp.to_sbv 64) RTZ x)",
+        "inside\n            (fp.eq y x)",
+    ):
+        if ieee.count(term) != 1:
+            raise ValueError(f"review IEEE conversion model for {term}")
+    if ieee.count("(check-sat-using ") != 6:
+        raise ValueError("review mixed IEEE conversion obligations")
+
+    cast = (ROOT / "verification/mixed_cast.smt2").read_text(encoding="utf8")
+    cast = re.sub(r";[^\n]*", "", cast)
+    last = 63 - (fraction_bits + 1)
+    if re.findall(r"\(bin \(_ bv(\d+) 64\)\)", cast) != [str(n) for n in range(1, last + 1)]:
+        raise ValueError("review integer cast binade coverage")
+    for term in (
+        f"((_ to_fp 11 {fraction_bits + 1}) RNE i)",
+        f"(bvshl (bvadd (_ bv{cutoff} 64) k) (_ bv{fraction_bits} 64))",
+        f"(and (bvuge k (_ bv1 64)) (bvule k (_ bv{last} 64)))",
+        "(assert (failure k))",
+        "(assert (bvule mag h))",
+        "(distinct i ((_ fp.to_sbv 64) RTZ y))",
+    ):
+        if cast.count(term) != 1:
+            raise ValueError(f"review signed integer cast model for {term}")
+    if cast.count("(check-sat-using ") != 3:
+        raise ValueError("review mixed cast obligations")
 
 
 def check_math_order():
@@ -7582,6 +7707,7 @@ def check_register_fragment():
 if __name__ == "__main__":
     check_calendar()
     check_loaded_name()
+    check_hex_format()
     check_math_order()
     check_handler_frames()
     check_register_fragment()

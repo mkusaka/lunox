@@ -1040,9 +1040,7 @@ impl Generator<'_> {
                     let k = self.constant(Constant::Bytes(bytes.clone()));
                     return self.string_field(source, k, bytes.len(), next);
                 }
-                if let Expr::Int(i) = key
-                    && let Ok(index) = u8::try_from(*i)
-                {
+                if let Some(index) = key.immediate_key() {
                     return Ok(Place::Integer(self.operand(table, next)?, index.into()));
                 }
                 if let Expr::Var(name) = table.as_ref()
@@ -1050,7 +1048,17 @@ impl Generator<'_> {
                     && let Some(id) = self.upvalue(name)
                 {
                     if key.deferred_key() {
-                        let reg = self.operand(table, next)?;
+                        let reg = *next;
+                        self.register(reg)?;
+                        *next += 1;
+                        // Discharge variables before loading the table, but
+                        // place a relocatable result in the following slot.
+                        if matches!(key, Expr::Var(_)) {
+                            let key = self.operand(key, next)?;
+                            self.emit(Op::Getupval, reg, id, 0)?;
+                            return Ok(Place::Index(reg, key));
+                        }
+                        self.emit(Op::Getupval, reg, id, 0)?;
                         return Ok(Place::Index(reg, self.operand(key, next)?));
                     }
                     let key = self.operand(key, next)?;
@@ -1798,14 +1806,14 @@ impl Generator<'_> {
     // A literal key can travel in the opcode itself. All other keys must
     // still be evaluated once before the value expression.
     fn key_operand(&mut self, key: &Expr) -> Option<(Op, usize)> {
-        match key {
-            Expr::Int(i) => Some((Op::Seti, usize::from(u8::try_from(*i).ok()?))),
-            Expr::Bytes(s) if s.len() <= crate::chunk::MAX_SHORT_STRING => {
-                let index = self.constant(Constant::Bytes(s.clone()));
-                (short_constant(index)).then_some((Op::Setfield, index))
-            }
-            _ => None,
+        let key = key.fallthrough_operand();
+        if let Expr::Bytes(s) = key
+            && s.len() <= crate::chunk::MAX_SHORT_STRING
+        {
+            let index = self.constant(Constant::Bytes(s.clone()));
+            return short_constant(index).then_some((Op::Setfield, index));
         }
+        key.immediate_key().map(|i| (Op::Seti, usize::from(i)))
     }
 
     fn folded_number(expr: &Expr) -> Option<Constant> {
@@ -3343,6 +3351,25 @@ print(obj:sum(1),get():sum(2),obj:abcdefghijklmnopqrstuvwxyz0123456789abcdef(3),
         for strip in [false, true] {
             crate::Lua::new().run_bytecode(&crate::chunk::dump(&proto, strip)?)?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn folded_integer_keys_choose_immediate_opcodes() -> Result<()> {
+        let source = b"local a={[1+1]=9,[1.0+1.0]=8}; a[256-1]=7; a[255+1]=6; return a[3*4],a[1-2]";
+        let proto = compile_chunk(source, b"=key")?;
+        let accesses = proto
+            .code
+            .iter()
+            .copied()
+            .map(Instruction)
+            .filter_map(|i| i.name().ok())
+            .filter(|&op| matches!(op, "SETI" | "SETTABLE" | "GETI" | "GETTABLE"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            accesses,
+            ["SETI", "SETTABLE", "SETI", "SETTABLE", "GETI", "GETTABLE"]
+        );
         Ok(())
     }
 

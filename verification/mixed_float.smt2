@@ -53,6 +53,7 @@
 (assert (or (distinct (fp.isNaN x) (distinct fraction (_ bv0 64)))
             (distinct (fp.lt y x) (and (not neg) (= fraction (_ bv0 64))))
             (distinct (fp.gt y x) (and neg (= fraction (_ bv0 64))))
+            inside
             (fp.eq y x)))
 (check-sat-using (then simplify fpa2bv simplify solve-eqs bit-blast sat))
 (pop)

@@ -1,5 +1,8 @@
 /* Compile this consumer once and link it unchanged to both libraries. */
 #include <assert.h>
+#include <stdint.h>
+#include <sys/resource.h>
+#include <unistd.h>
 #include <stdio.h>
 #include <string.h>
 #include <lua.h>
@@ -199,7 +202,34 @@ static void run(lua_State *L) {
     assert(lua_tointeger(L,1)==42 && lua_isnil(L,2));
     printf("ok %d %d %lld\n",count,lua_gettop(L),(long long)lua_tointeger(L,1));
 }
-int main(void) {
+/* Run in a fresh process before pthread stack caching. Bound address
+ * space only during creation, so the 32 MiB request cannot fit. Restore
+ * the original limit before exercising the ordinary recursive client. */
+static void fallback_limit(void) {
+    struct rlimit saved;
+    assert(!getrlimit(RLIMIT_AS,&saved));
+    FILE *statm=fopen("/proc/self/statm","r");
+    unsigned long pages;
+    assert(statm && fscanf(statm,"%lu",&pages)==1);
+    fclose(statm);
+    long page=sysconf(_SC_PAGESIZE);
+    assert(page>0 && pages<=(UINT64_MAX-(24u<<20))/(unsigned long)page);
+    struct rlimit limit=saved;
+    limit.rlim_cur=pages*(unsigned long)page+(24u<<20);
+    assert(limit.rlim_cur<=saved.rlim_cur && !setrlimit(RLIMIT_AS,&limit));
+    lua_State *L=luaL_newstate();
+    assert(!setrlimit(RLIMIT_AS,&saved));
+    assert(L);
+    check_peer_limit(L,199);
+    assert(lua_gettop(L)==0);
+    lua_close(L);
+}
+
+int main(int argc,char **argv) {
+    if (argc==2 && !strcmp(argv[1],"fallback-limit")) {
+        fallback_limit();
+        return 0;
+    }
     alloc_test();
     lua_State *a=luaL_newstate(),*b=luaL_newstate();
     assert(a && b);

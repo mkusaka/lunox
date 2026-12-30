@@ -215,6 +215,38 @@
             (not (= (cmp (ite (< a 0) (- a) a) (* significand s)) (- 1)))))
 (check-sat)
 (pop)
+
+; Compose the upper guard, exact integer branch and cast fallback with
+; the bit oracle for every finite binary64 decomposition. Values with
+; any fractional remainder have an unsigned numerator below 2^53.
+; We only require the rounding bound already checked for each binade.
+(define-fun runtime () Int
+  (ite (>= z (* limit s)) (- 1)
+       (ite (and (<= (- (* limit s)) z) (< z (* limit s)) (= r 0))
+            (cmp a (ite neg (- q) q))
+            (cmp (* ra s) z))))
+(define-fun equal () Bool
+  (and (<= (- (* limit s)) z) (< z (* limit s)) (= r 0)
+       (= a (ite neg (- q) q))))
+(define-fun abs-int () Int (ite (< a 0) (- a) a))
+(define-fun mag-rank () Int
+  (ite (>= q (* 2 limit)) (- 1) (unsigned-rank abs-int q r)))
+(define-fun oracle () Int
+  (ite (distinct (< a 0) negative)
+       (ite negative 1 (- 1))
+       (ite negative (- mag-rank) mag-rank)))
+(push)
+(assert (and (valid a u) (bounded a u ra) (<= (- limit) a) (< a limit)
+             (>= q 0) (or (= r 0) (< x h))))
+(assert (or (distinct runtime oracle)
+            (distinct runtime (cmp (* a s) z))
+            (distinct (- runtime) (cmp z (* a s)))
+            (distinct equal (= runtime 0))
+            (distinct (not equal) (distinct runtime 0))
+            (distinct (or (= runtime (- 1)) equal) (<= runtime 0))
+            (distinct (or (= runtime 1) equal) (>= runtime 0))))
+(check-sat)
+(pop)
 (pop)
 
 ; Reviewed source correspondence, checked by check_proof_bodies.py.

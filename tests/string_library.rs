@@ -27,6 +27,39 @@ fn format_bytes_flags_and_literals() -> Result<(), String> {
 }
 
 #[test]
+fn hexadecimal_literals_round_trip_through_both_parsers() -> Result<(), String> {
+    check(
+        r#"
+        local function bits(x)
+            assert(math.type(x) == "float")
+            return string.pack(">d", x)
+        end
+        local function check(form, input, expected)
+            local text = string.format(form, input)
+            local literal = assert(load("return " .. text))()
+            assert(bits(literal) == bits(expected))
+            assert(bits(tonumber(text)) == bits(expected))
+        end
+        for _, sign in ipairs{1, -1} do
+            for _, x in ipairs{0., 0x1p-1074, 0x0.fffffffffffffp-1022,
+                                0x1p-1022, 0x1.fffffffffffffp1023} do
+                local value = sign * x
+                check("%q", value, value)
+                check("%a", value, value)
+                check("%#.13A", value, value)
+                check("%.99a", value, value)
+            end
+            check("%#.0A", sign * 0x1p-1023, sign * 0.)
+            check("%.0a", sign * 0x0.8000000000001p-1022, sign * 0x1p-1022)
+            check("%.0a", sign * 1.5, sign * 2.)
+            check("%.0A", sign * 0x1.fffffffffffffp1023, sign * math.huge)
+            check("%q", sign * math.huge, sign * math.huge)
+        end
+    "#,
+    )
+}
+
+#[test]
 fn pack_alignment_offsets_and_byte_order() -> Result<(), String> {
     check(
         r#"

@@ -49,6 +49,77 @@ local function fill()
 end
 fill()
 
+local calls, token, marker = 0, {}, {}
+local handler = setmetatable({}, {__newindex=function(_, key, value)
+    calls = calls + 1
+    assert(key == "right")
+    assert(debug.setlocal(2, 1, marker))
+    error(token, 0)
+end})
+local function results() return "initial", "last" end
+local function attempt()
+    handler.left, handler.right = results()
+end
+local function inspect(err)
+    if err ~= token then return "wrong-error" end
+    for depth = 1, 10 do
+        local info = debug.getinfo(depth, "f")
+        if not info then break end
+        if info.func == attempt then
+            local label, value = debug.getlocal(depth, 1)
+            if value == marker and label == "(temporary)" then return marker end
+            return value
+        end
+    end
+    return "not-found"
+end
+local ok, err = xpcall(attempt, inspect)
+assert(not ok and err == marker and calls == 1, tostring(err))
+
+-- A call owns its result register. Relocatable keys leave the
+-- receiver in the first slot even when their load is emitted first.
+local original, replacement = {}, {}
+local key = "before"
+local function argument() return key end
+local function pair2() return 33, 44 end
+local key_first = false
+local edit = setmetatable({}, {__newindex=function(_, k, v)
+    assert(k == "last" and v == 44)
+    local a, b = 1, 2
+    if key_first then a, b = b, a end
+    local la, base = debug.getlocal(2, a)
+    local lb, index = debug.getlocal(2, b)
+    assert(la == "(temporary)" and lb == la)
+    assert(base == original and index == key)
+    assert(debug.setlocal(2, a, replacement))
+    assert(debug.setlocal(2, b, "after"))
+    local label, value = debug.getlocal(2, 3)
+    assert(label == la and value == 33)
+    assert(debug.setlocal(2, 3, 55))
+end})
+local function test()
+    original[key], edit.last = pair2()
+    assert(original.before == nil and replacement.after == 55)
+    replacement = {}
+    key_first = true
+    original[argument()], edit.last = pair2()
+    assert(original.before == nil and replacement.after == 55)
+end
+test()
+
+local alias, updated = {}, {}
+local function switch()
+    local label, base = debug.getlocal(2, 1)
+    assert(label == "(temporary)" and base == alias)
+    assert(debug.setlocal(2, 1, updated))
+    return 1, 2, {}
+end
+local function conflict()
+    alias.x, alias.y, alias = switch()
+    assert(alias.x == nil and updated.x == 1 and updated.y == 2)
+end
+conflict()
+
 -- __newindex receives copies. Replacing any of the caller's computed
 -- slots must not alter the arguments already passed to the callback.
 do
@@ -78,6 +149,81 @@ do
     local function store() table_value()[key()]=value() end
     store()
     assert(seen==1)
+end
+
+-- Discharging a variable can invoke __index before a captured table
+-- is read. The register slot of the key is nevertheless after the table.
+do
+    local before, after = {}, {}
+    local t = before
+    local env = setmetatable({}, {__index = function(_, name)
+        assert(name == "missing")
+        t = after
+        return "selected"
+    end})
+    local function write()
+        local _ENV = env
+        t[missing] = 31
+    end
+    write()
+    assert(after.selected == 31 and before.selected == nil)
+end
+
+-- An integer in [0,255] has no key register, including folded
+-- expressions. A numerically equal float is still loaded separately.
+do
+    local t, expect = {}, nil
+    local function inspect()
+        local label, receiver = debug.getlocal(2, 1)
+        local name, key = debug.getlocal(2, 2)
+        assert(label == "(temporary)" and receiver == t)
+        if expect == nil then
+            assert(name == nil)
+        else
+            assert(name == label and key == expect and math.type(key) == math.type(expect))
+        end
+        return 17
+    end
+    local function fill()
+        t[1+1] = inspect()
+        t[1-1] = inspect()
+        t[256-1] = inspect()
+        t[true and (3*4)] = inspect()
+        expect = 256
+        t[255+1] = inspect()
+        expect = -1
+        t[1-2] = inspect()
+        expect = 2.0
+        t[1.0+1.0] = inspect()
+    end
+    fill()
+    assert(t[2]==17 and t[0]==17 and t[255]==17 and t[12]==17 and t[256]==17 and t[-1]==17)
+end
+
+do
+    local first, middle, last = {}, {}, {}
+    local function base() return first end
+    local env = setmetatable({}, {__index = function(_, key)
+        local label, value = debug.getlocal(2,1)
+        assert(label == "(temporary)")
+        if key == "index" then
+            assert(value == first)
+            assert(debug.setlocal(2,1,middle))
+            return "key"
+        end
+        assert(key == "rhs" and value == middle)
+        local name, k = debug.getlocal(2,2)
+        assert(name == label and k == "key")
+        assert(debug.setlocal(2,1,last))
+        assert(debug.setlocal(2,2,"updated"))
+        collectgarbage()
+        return 72
+    end})
+    local check = assert
+    local _ENV = env
+    local function store() base()[index] = rhs end
+    store()
+    check(last.updated == 72 and first.key == nil and middle.key == nil)
 end
 
 -- A computed destination lives across later targets, the RHS and

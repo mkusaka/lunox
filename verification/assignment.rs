@@ -422,6 +422,17 @@ mod chunk {
         // END RUST
     }
 
+    fn integer_key(value: i64) -> (index: Option<u8>)
+        ensures match index {
+            Some(i) => i as int == value as int,
+            None => value < 0 || value > 255,
+        },
+    {
+        // START RUST
+        u8::try_from(value).ok()
+        // END RUST
+    }
+
     fn key_falls_through(conjunction: bool, truth: Option<bool>) -> (direct: bool)
         ensures
             direct == (match truth {
@@ -641,6 +652,48 @@ fn commit_suffix(prefix:&[u64], tail:&[u64], targets:&[u64], stop:usize,
         }
     }
     (hit, value)
+}
+}
+
+verus! {
+type Value = u64;
+
+    fn push_pending(slots: &mut Vec<(usize, Value)>, depth: usize, value: Value) -> (index: usize)
+        requires old(slots).len() < usize::MAX,
+        ensures
+            index == old(slots).len(),
+            final(slots)@ == old(slots)@.push((depth, value)),
+    {
+        // START RUST
+        let index = slots.len();
+        slots.push((depth, value));
+        index
+        // END RUST
+    }
+
+// Project one protected destination shared by multiple conflicting
+// operands. A nested callback may append any suffix and rewrite the
+// shared entry. Popping either scope preserves the earlier prefix.
+fn staged_alias(slots:&mut Vec<(usize,Value)>, nested:&[(usize,Value)],
+                depth:usize, original:Value, replacement:Value)
+    -> (observed:(Value,Value))
+    requires old(slots).len() + nested.len() < usize::MAX,
+    ensures final(slots)@ == old(slots)@, observed == (replacement,replacement),
+{
+    let ghost initial = slots@;
+    let start = slots.len();
+    let index = push_pending(slots, depth, original);
+    let alias = index;
+    let child = slots.len();
+    slots.extend_from_slice(nested);
+    assert(slots@[index as int] == (depth, original));
+    slots.set(index, (depth, replacement));
+    slots.truncate(child);
+    let a = slots[index].1;
+    let b = slots[alias].1;
+    slots.truncate(start);
+    assert(slots@ =~= initial);
+    (a,b)
 }
 }
 
