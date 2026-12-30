@@ -3153,11 +3153,39 @@ over individual arrivals, including nil entries and out-of-window keys.
 The checked Rust `record_bucket` write changes one count only. The
 increment is safe when the prior live count is below the machine limit.
 The induction assumes the selected slot matches the key window. Kani
-checks that mapping separately. The source checker pins the pending,
-sparse and array input loops. Debug assertions check the final
-bounds and cardinalities. The checker also compares the migration loop
-with the commented excerpt in the model for review. This assumes successful reservation and
-abstract map and vector operations.
+checks that mapping separately. The projected executable
+`record_entries` carries the induction through an arbitrary finite
+slice of bucket decisions. `projected_selection` tallies the pending key
+and sparse entries first, skips the array when those counts are all zero,
+and otherwise includes the array and calls the source-checked prefix
+selector. It proves the selected capacities cover every physical drain
+prefix even though the drain visits entries in a different order. The
+projection assumes correct entry and bucket snapshots and representable
+tallies. The source checker pins the pending, sparse and array input loops.
+Debug assertions check the final bounds and cardinalities. The checker also
+compares the migration loop with its excerpt in the model. The drain
+proof assumes successful reservation and abstract map and vector operations.
+
+`stored_after_migration` connects the original materialized-table lookup
+to the published layout. It allows sparse tombstones to reuse array keys.
+It assumes no live sparse entry shadows any original array slot and the
+old sparse index or scan selects the unique matching live slot when one
+exists. `range_after_migration` establishes the same lookup and live count
+for a compact range materialized as one-based integer values with
+representable offsets. The source checker pins the lookup, range expansion
+and publication of the fresh table. The proof treats sparse key equality
+and container operations through their projected contracts.
+
+`reserved_indexed_migration` connects both reservation paths to the
+published lookup and reverse index. The projected source index maps
+each live sparse entry back to its own position, which establishes
+distinct live keys together with array enumeration and the absence of
+live sparse entries inside the array. For every drain prefix, the array,
+sparse vector and index fit independently in their reserved capacities.
+For the final layout, every key retains its value and every sparse
+position maps back to itself. The proof assumes successful reservation,
+monotone rounding and a valid source index snapshot. The checker pins the
+growth route from rounding through the call to physical migration.
 
 When the histogram is skipped, `retained_reservation` uses the old
 array capacity. An enumerated array contributes no sparse entries,

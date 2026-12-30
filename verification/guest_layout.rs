@@ -925,7 +925,14 @@ fn charge_prototypes(c:&mut StringCensus,src:&[ProtoVisit],Ghost(h):Ghost<Seq<St
         let ghost prior=proto_walk(src@,i as int,h,ext);
         let (enabled,cost)=visit_prototype(c,&mut owners,active,src[i],Ghost(prior));
         assert(proto_walk(src@,i+1,h,ext)==proto_step(prior,src@[i as int],ext));
-        assert((i+1)*per_item_bound()<=u128::MAX);
+        proof {
+            let bound=per_item_bound();
+            assert(bound>0);
+            assert((i+1)*bound<=src.len()*bound) by(nonlinear_arith)
+                requires i+1<=src.len(),bound>0;
+            assert((i+1)*bound==i*bound+bound) by(nonlinear_arith);
+            assert(total+cost<=(i+1)*bound);
+        }
         total+=cost;
         active=enabled;
         i+=1;

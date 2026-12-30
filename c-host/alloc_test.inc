@@ -2706,6 +2706,37 @@ static void converted_warning(void *ud,const char *message,int more) {
     assert(more==(parts->count<parts->total));
 }
 
+typedef struct {
+    Ledger *ledger;
+    int calls;
+    char long_message[513];
+} WarningTransport;
+
+static void reject_warning_allocations(void *ud,const char *message,int more) {
+    WarningTransport *probe=ud;
+    int part=probe->calls++;
+    assert(part<3 && more==(part<2));
+    assert(!strcmp(message,part==0 ? "start" : part==1 ? probe->long_message : ""));
+    probe->ledger->reject=1;
+}
+
+static void warning_transport_quota(void) {
+    Ledger ledger={0};
+    WarningTransport probe={.ledger=&ledger};
+    memset(probe.long_message,'x',sizeof(probe.long_message)-1);
+    lua_State *L=lua_newstate(tracked_alloc,&ledger,1);
+    assert(L);
+    luaL_openselectedlibs(L,LUA_GLIBK,0);
+    lua_setwarnf(L,reject_warning_allocations,&probe);
+    assert(luaL_loadstring(L,"local long=...; warn('start',long,'')")==LUA_OK);
+    lua_pushlstring(L,probe.long_message,sizeof(probe.long_message)-1);
+    int status=lua_pcall(L,1,0,0);
+    ledger.reject=0;
+    assert(status==LUA_OK && probe.calls==3 && lua_gettop(L)==0);
+    lua_close(L);
+    assert(!ledger.live);
+}
+
 static void warning_quota(void) {
     static const char *const cases[]={
         "warn()", "warn('a',false)", "warn('a',42361)", "warn(42361,false)",
@@ -8565,6 +8596,7 @@ static void alloc_test(void) {
     base_argument_slots();
     base_integer_slots();
     warning_quota();
+    warning_transport_quota();
     protected_argument_slots();
     interrupted_tostring();
     edited_warning_slots();

@@ -275,6 +275,141 @@ spec fn enumerated(a: Items) -> bool {
     forall |i:int| 0 <= i < a.len() ==> #[trigger] a[i].0 == i
 }
 
+// The original stored lookup checks array bounds before sparse lookup.
+// An in-bounds nil array slot suppresses a same-key sparse tombstone.
+spec fn stored(array: Items, sparse: Items, sparse_slot: Option<int>, key: Key) -> Option<int> {
+    if 0 <= key < array.len() {
+        array[key].1
+    } else if sparse_slot.is_some() {
+        sparse[sparse_slot.unwrap()].1
+    } else {
+        None
+    }
+}
+
+proof fn array_lookup(array: Items, key: Key)
+    requires enumerated(array),
+    ensures lookup(array, key) == (
+        if 0 <= key < array.len() { array[key].1 } else { None }
+    ),
+    decreases array.len(),
+{
+    if array.len() > 0 {
+        let earlier = array.drop_last();
+        let last = array.len() - 1;
+        assert(array.last() == array[last]);
+        assert(array.last().0 == last);
+        assert forall |i:int| 0 <= i < earlier.len() implies #[trigger] earlier[i].0 == i by {
+            assert(earlier[i] == array[i]);
+        }
+        array_lookup(earlier, key);
+        if 0 <= key < earlier.len() {
+            assert(earlier[key] == array[key]);
+        }
+    }
+}
+
+proof fn lookup_concat(first: Items, second: Items, key: Key)
+    ensures lookup(first + second, key) == (
+        if lookup(second, key).is_some() { lookup(second, key) } else { lookup(first, key) }
+    ),
+    decreases second.len(),
+{
+    if second.len() == 0 {
+        assert(first + second =~= first);
+    } else {
+        assert((first + second).last() == second.last());
+        assert((first + second).drop_last() =~= first + second.drop_last());
+        lookup_concat(first, second.drop_last(), key);
+    }
+}
+
+// The source index or scan must return the unique live matching slot.
+// A missing key may have no slot or a tombstone slot.
+proof fn sparse_lookup_from_slot(sparse: Items, slot: Option<int>, key: Key)
+    requires
+        slot.is_some() ==> 0 <= slot.unwrap() < sparse.len() && sparse[slot.unwrap()].0 == key,
+        forall |i:int| 0 <= i < sparse.len() && (#[trigger] sparse[i]).0 == key
+            && sparse[i].1.is_some() ==> slot == Some(i),
+    ensures lookup(sparse, key) == if slot.is_some() { sparse[slot.unwrap()].1 } else { None },
+    decreases sparse.len(),
+{
+    if sparse.len() > 0 {
+        let prior = sparse.drop_last();
+        let last = sparse.len() - 1;
+        assert(sparse.last() == sparse[last]);
+        if sparse.last().0 == key && sparse.last().1.is_some() {
+            assert(slot == Some(last));
+        } else {
+            let earlier_slot = if slot == Some(last) { None } else { slot };
+            assert forall |i:int| 0 <= i < prior.len() && (#[trigger] prior[i]).0 == key
+                && prior[i].1.is_some() implies earlier_slot == Some(i) by {
+                assert(prior[i] == sparse[i]);
+            }
+            if earlier_slot.is_some() {
+                assert(prior[earlier_slot.unwrap()] == sparse[earlier_slot.unwrap()]);
+            }
+            sparse_lookup_from_slot(prior, earlier_slot, key);
+        }
+    }
+}
+
+proof fn stored_after_migration(
+    array: Items, sparse: Items, sparse_slot: Option<int>, key: Key, capacity: nat,
+)
+    requires
+        enumerated(array),
+        0 <= key < array.len() ==> lookup(sparse, key).is_none(),
+        sparse_slot.is_some() ==> 0 <= sparse_slot.unwrap() < sparse.len()
+            && sparse[sparse_slot.unwrap()].0 == key,
+        forall |i:int| 0 <= i < sparse.len() && (#[trigger] sparse[i]).0 == key
+            && sparse[i].1.is_some() ==> sparse_slot == Some(i),
+    ensures ({
+        let fresh = drain(array + sparse, capacity);
+        &&& (if 0 <= key < fresh.array.len() { fresh.array[key] } else { indexed(fresh, key) })
+            == stored(array, sparse, sparse_slot, key)
+        &&& fresh.live == live(array + sparse)
+    }),
+{
+    array_lookup(array, key);
+    lookup_concat(array, sparse, key);
+    sparse_lookup_from_slot(sparse, sparse_slot, key);
+    table_read_after_drain(array + sparse, capacity, key);
+}
+
+// The compact range has integer value i + 1 at zero-based offset i.
+// The materialization builds exactly these array entries before draining.
+spec fn range_entries(len: nat) -> Items {
+    Seq::new(len, |i:int| (i, Some(i + 1)))
+}
+
+proof fn range_after_migration(len: nat, key: Key, capacity: nat)
+    ensures ({
+        let fresh = drain(range_entries(len) + Seq::<Entry>::empty(), capacity);
+        &&& (if 0 <= key < fresh.array.len() { fresh.array[key] } else { indexed(fresh, key) })
+            == if 0 <= key < len { Some(key + 1) } else { None }
+        &&& fresh.live == len
+    }),
+{
+    let entries = range_entries(len);
+    assert forall |i:int| 0 <= i < entries.len() implies #[trigger] entries[i].0 == i by {}
+    range_live_count(len);
+    assert(entries + Seq::<Entry>::empty() =~= entries);
+    stored_after_migration(entries, Seq::empty(), None, key, capacity);
+}
+
+proof fn range_live_count(len: nat)
+    ensures live(range_entries(len)) == len,
+    decreases len,
+{
+    if len > 0 {
+        let entries = range_entries(len);
+        assert(entries.drop_last() =~= range_entries((len - 1) as nat));
+        assert(entries.last() == entries[len - 1]);
+        range_live_count((len - 1) as nat);
+    }
+}
+
 // The sparse suffix can include promoted keys and holes. Each live
 // entry adds at most one sparse slot, independent of its identity.
 proof fn retained_sparse_bound(a: Items, s: Items, cap: nat)
@@ -678,4 +813,403 @@ proof fn tally_entry(before:Seq<usize>,after:Seq<usize>,src:Items,
             (entry.1.is_some() && window(i,limit)<=entry.0<window(i+1,limit)));
     }
 }
+
+spec fn projected_slots(slots: Seq<Option<usize>>, entries: Items, width: nat, limit: nat)
+    -> bool
+{
+    &&& slots.len() == entries.len()
+    &&& forall |j:int| 0 <= j < entries.len() ==>
+        (#[trigger] slots[j]).is_some() ==> slots[j].unwrap() < width
+    &&& forall |j:int, bucket:nat| #![trigger slots[j], window(bucket, limit)]
+        0 <= j < entries.len() && bucket < width ==>
+            ((slots[j].is_some() && slots[j].unwrap() == bucket) <==>
+                (entries[j].1.is_some()
+                    && window(bucket, limit) <= entries[j].0 < window(bucket + 1, limit)))
+}
+
+spec fn tally_room(prior: Items, entries: Items) -> bool {
+    forall |j:int| 0 <= j < entries.len() ==>
+        #[trigger] live(prior + entries.take(j)) < usize::MAX
+}
+
+// Whole-batch tally over the projected decisions made while scanning the
+// pending key and live sparse/array slots. The same checked write is used
+// for every accepted offset; the caller supplies the offset-to-slot witness.
+fn record_entries(
+    counts: &mut [usize],
+    slots: &[Option<usize>],
+    Ghost(prior): Ghost<Items>,
+    Ghost(entries): Ghost<Items>,
+    Ghost(limit): Ghost<nat>,
+)
+    requires
+        projected_slots(slots@, entries, old(counts)@.len(), limit),
+        counted(old(counts)@, prior, limit),
+        tally_room(prior, entries),
+    ensures
+        final(counts)@.len() == old(counts)@.len(),
+        counted(final(counts)@, prior + entries, limit),
+{
+    let ghost width = counts@.len();
+    let mut i = 0;
+    proof {
+        assert(prior + entries.take(0) =~= prior);
+    }
+    while i < slots.len()
+        invariant
+            i <= slots@.len(),
+            counts@.len() == width,
+            projected_slots(slots@, entries, width, limit),
+            counted(counts@, prior + entries.take(i as int), limit),
+            tally_room(prior, entries),
+        decreases slots.len() - i,
+    {
+        let chosen = slots[i];
+        let ghost before = counts@;
+        let ghost source = prior + entries.take(i as int);
+        if let Some(slot) = chosen {
+            proof {
+                population_limit(source, slot as nat, limit);
+                assert(population(source, slot as nat, limit) == before[slot as int]);
+            }
+            record_bucket(counts, slot);
+        }
+        proof {
+            let entry = entries[i as int];
+            assert forall |bucket:nat| #![trigger window(bucket, limit)] bucket < width implies
+                ((chosen.is_some() && chosen.unwrap() == bucket) <==>
+                    (entry.1.is_some()
+                        && window(bucket, limit) <= entry.0 < window(bucket + 1, limit))) by {
+                assert(chosen == slots@[i as int]);
+            }
+            tally_entry(before, counts@, source, entry, chosen, limit);
+            assert(source.push(entry) =~= prior + entries.take(i as int + 1));
+        }
+        i += 1;
+    }
+    assert(entries.take(i as int) =~= entries);
+}
+
+
+proof fn population_concat(first: Items, second: Items, bucket: nat, limit: nat)
+    ensures
+        population(first + second, bucket, limit)
+            == population(first, bucket, limit) + population(second, bucket, limit),
+    decreases second.len(),
+{
+    if second.len() == 0 {
+        assert(first + second =~= first);
+    } else {
+        assert((first + second).last() == second.last());
+        assert((first + second).drop_last() =~= first + second.drop_last());
+        population_concat(first, second.drop_last(), bucket, limit);
+    }
+}
+
+// Production counts the pending key and sparse slots before the array.
+// Physical migration drains array slots before sparse slots.
+proof fn counts_in_drain_order(
+    counts: Seq<usize>, pending: Key, sparse: Items, array: Items, limit: nat,
+)
+    requires counted(counts, (seq![(pending, Some(0))] + sparse) + array, limit),
+    ensures counted(counts, (array + sparse).push((pending, Some(0))), limit),
+{
+    let pending_only = seq![(pending, Some(0int))];
+    let drain = (array + sparse).push((pending, Some(0int)));
+    assert(drain =~= array + sparse + pending_only);
+    assert forall |bucket:nat| bucket < counts.len() implies
+        #[trigger] population(drain, bucket, limit) == counts[bucket as int] by {
+        population_concat(pending_only + sparse, array, bucket, limit);
+        population_concat(pending_only, sparse, bucket, limit);
+        population_concat(array + sparse, pending_only, bucket, limit);
+        population_concat(array, sparse, bucket, limit);
+        assert(population((pending_only + sparse) + array, bucket, limit)
+            == counts[bucket as int]);
+    }
+}
+
+fn has_bucket(counts: &[usize]) -> (out: bool)
+    ensures out == exists |i:int| 0 <= i < counts@.len() && #[trigger] counts@[i] != 0,
+{
+    let mut i = 0;
+    while i < counts.len()
+        invariant
+            i <= counts@.len(),
+            forall |j:int| 0 <= j < i ==> #[trigger] counts@[j] == 0,
+        decreases counts.len() - i,
+    {
+        if counts[i] != 0 {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+// The returned pair is the array hint and the sparse entries needed before
+// rounding. None represents the runtime path that retains the old capacity.
+fn projected_selection(
+    counts: &mut [usize],
+    pending_and_sparse: &[Option<usize>],
+    array_slots: &[Option<usize>],
+    total: usize,
+    Ghost(pending): Ghost<Key>,
+    Ghost(sparse): Ghost<Items>,
+    Ghost(array): Ghost<Items>,
+    Ghost(limit): Ghost<nat>,
+) -> (chosen: Option<(usize, usize)>)
+    requires
+        forall |i:int| 0 <= i < old(counts)@.len() ==> #[trigger] old(counts)@[i] == 0,
+        projected_slots(pending_and_sparse@, seq![(pending, Some(0))] + sparse,
+            old(counts)@.len(), limit),
+        projected_slots(array_slots@, array, old(counts)@.len(), limit),
+        tally_room(Seq::empty(), seq![(pending, Some(0))] + sparse),
+        tally_room(seq![(pending, Some(0))] + sparse, array),
+        live((array + sparse).push((pending, Some(0)))) == total,
+        forall |i:nat| i < old(counts)@.len() ==> #[trigger] width(i) <= usize::MAX,
+        forall |i:nat| i < old(counts)@.len() && #[trigger] width(i) > limit ==>
+            window(i, limit) == limit,
+    ensures
+        final(counts)@.len() == old(counts)@.len(),
+        chosen.is_none() ==> counted(final(counts)@, seq![(pending, Some(0))] + sparse, limit)
+            && forall |i:int| 0 <= i < final(counts)@.len() ==> #[trigger] final(counts)@[i] == 0,
+        chosen.is_some() ==> ({
+            let all = (array + sparse).push((pending, Some(0)));
+            let (capacity, sparse_needed) = chosen.unwrap();
+            &&& total == live(array + sparse) + 1
+            &&& histogram(final(counts)@, total)
+            &&& corresponds(final(counts)@, all)
+            &&& counted(final(counts)@, all, limit)
+            &&& chosen.unwrap() == largest(final(counts)@, final(counts)@.len(), total)
+            &&& forall |n:nat| n <= (array + sparse).len() ==>
+                (#[trigger] drain((array + sparse).take(n as int), capacity as nat)).sparse.len()
+                    <= sparse_needed
+                    && drain((array + sparse).take(n as int), capacity as nat).array.len()
+                        <= capacity
+        }),
+{
+    let ghost first = seq![(pending, Some(0int))] + sparse;
+    proof {
+        empty_counts(counts@, limit);
+        assert(Seq::<Entry>::empty() + first =~= first);
+    }
+    record_entries(counts, pending_and_sparse, Ghost(Seq::empty()), Ghost(first), Ghost(limit));
+    if !has_bucket(counts) {
+        return None;
+    }
+    record_entries(counts, array_slots, Ghost(first), Ghost(array), Ghost(limit));
+    proof {
+        counts_in_drain_order(counts@, pending, sparse, array, limit);
+        histogram_from_buckets(counts@, (array + sparse).push((pending, Some(0))), total, limit);
+    }
+    let chosen = growth::select_prefix(counts, total);
+    proof {
+        let stored = array + sparse;
+        let with_pending = stored.push((pending, Some(0int)));
+        assert(with_pending.drop_last() == stored);
+        assert(with_pending.last() == (pending, Some(0int)));
+        assert(live(with_pending) == live(stored) + 1);
+        assert forall |n:nat| n <= (array + sparse).len() implies
+            (#[trigger] drain((array + sparse).take(n as int), chosen.0 as nat)).sparse.len()
+                <= chosen.1
+                && drain((array + sparse).take(n as int), chosen.0 as nat).array.len()
+                    <= chosen.0 by {
+            selected_reservation(array + sparse, pending, counts@, total, chosen.1, n);
+        }
+    }
+    Some(chosen)
+}
+
+
+spec fn index_slot(index: Map<Key, int>, key: Key) -> Option<int> {
+    if index.dom().contains(key) { Some(index[key]) } else { None }
+}
+
+spec fn indexed_source(array: Items, sparse: Items, index: Map<Key, int>) -> bool {
+    &&& enumerated(array)
+    &&& forall |key:Key| (#[trigger] index.dom().contains(key)) ==>
+        0 <= index[key] < sparse.len() && sparse[index[key]].0 == key
+    &&& forall |i:int| 0 <= i < sparse.len() && (#[trigger] sparse[i]).1.is_some() ==>
+        !(0 <= sparse[i].0 < array.len())
+        && index.dom().contains(sparse[i].0) && index[sparse[i].0] == i
+}
+
+spec fn unique_positions(src: Items) -> bool {
+    forall |i:int, j:int| #![trigger src[i], src[j]]
+        0 <= i < j < src.len() && src[i].1.is_some() && src[j].1.is_some()
+            ==> src[i].0 != src[j].0
+}
+
+proof fn live_position(src: Items, key: Key)
+    ensures lookup(src, key).is_some() ==> exists |i:int| 0 <= i < src.len()
+        && (#[trigger] src[i]).1.is_some() && src[i].0 == key,
+    decreases src.len(),
+{
+    if src.len() > 0 {
+        let last = src.len() - 1;
+        let earlier = src.drop_last();
+        assert(src.last() == src[last]);
+        if src.last().1.is_none() || src.last().0 != key {
+            live_position(earlier, key);
+            if lookup(src, key).is_some() {
+                let i = choose |i:int| 0 <= i < earlier.len()
+                    && (#[trigger] earlier[i]).1.is_some() && earlier[i].0 == key;
+                assert(src[i] == earlier[i]);
+            }
+        }
+    }
+}
+
+proof fn distinct_from_positions(src: Items)
+    requires unique_positions(src),
+    ensures distinct_live(src),
+    decreases src.len(),
+{
+    if src.len() > 0 {
+        let prior = src.drop_last();
+        let last = src.len() - 1;
+        assert(src.last() == src[last]);
+        assert forall |i:int, j:int| #![trigger prior[i], prior[j]]
+            0 <= i < j < prior.len() && prior[i].1.is_some() && prior[j].1.is_some()
+                implies prior[i].0 != prior[j].0 by {
+            assert(src[i] == prior[i]);
+            assert(src[j] == prior[j]);
+        }
+        distinct_from_positions(prior);
+        let key = src[last].0;
+        if src[last].1.is_some() && lookup(prior, key).is_some() {
+            live_position(prior, key);
+            let i = choose |i:int| 0 <= i < prior.len()
+                && (#[trigger] prior[i]).1.is_some() && prior[i].0 == key;
+            assert(src[i] == prior[i]);
+            assert(src[i].0 != src[last].0);
+        }
+    }
+}
+
+proof fn indexed_source_distinct(array: Items, sparse: Items, index: Map<Key, int>)
+    requires indexed_source(array, sparse, index),
+    ensures distinct_live(array + sparse),
+{
+    let src = array + sparse;
+    assert forall |i:int, j:int| #![trigger src[i], src[j]]
+        0 <= i < j < src.len() && src[i].1.is_some() && src[j].1.is_some()
+            implies src[i].0 != src[j].0 by {
+        if j < array.len() {
+            assert(src[i] == array[i] && src[j] == array[j]);
+        } else if i < array.len() {
+            assert(src[i] == array[i] && src[j] == sparse[j - array.len()]);
+        } else {
+            let u = i - array.len();
+            let v = j - array.len();
+            assert(src[i] == sparse[u] && src[j] == sparse[v]);
+            assert(index[sparse[u].0] == u && index[sparse[v].0] == v);
+        }
+    }
+    distinct_from_positions(src);
+}
+
+spec fn published_value(layout: Layout, key: Key) -> Option<int> {
+    if 0 <= key < layout.array.len() { layout.array[key] } else { indexed(layout, key) }
+}
+
+proof fn indexed_source_lookup(
+    array: Items, sparse: Items, index: Map<Key, int>, capacity: nat, key: Key,
+)
+    requires indexed_source(array, sparse, index),
+    ensures published_value(drain(array + sparse, capacity), key)
+        == stored(array, sparse, index_slot(index, key), key),
+{
+    let slot = index_slot(index, key);
+    assert forall |i:int| 0 <= i < sparse.len() && (#[trigger] sparse[i]).0 == key
+        && sparse[i].1.is_some() implies slot == Some(i) by {
+        assert(index.dom().contains(sparse[i].0));
+    }
+    if 0 <= key < array.len() {
+        sparse_lookup_from_slot(sparse, slot, key);
+        if slot.is_some() {
+            let i = slot.unwrap();
+            assert(sparse[i].0 == key);
+            assert(sparse[i].1.is_some() ==> !(0 <= sparse[i].0 < array.len()));
+            assert(sparse[i].1.is_none());
+        }
+    }
+    stored_after_migration(array, sparse, slot, key, capacity);
+}
+
+spec fn room_for_layout(layout: Layout, array_room: nat, slot_room: nat, index_room: nat) -> bool {
+    &&& layout.array.len() <= array_room
+    &&& layout.sparse.len() <= slot_room
+    &&& layout.sparse.len() <= index_room
+}
+
+// Production either takes the prefix selected by the histogram or keeps
+// the old array capacity. Rounding and a successful reservation can
+// increase the room available to the drain, independently for each buffer.
+proof fn reserved_indexed_migration(
+    array: Items, sparse: Items, index: Map<Key, int>, pending: Key,
+    choice: Option<(usize, usize)>, counts: Seq<usize>, total: usize,
+    capacity: nat, retained_capacity: nat, holes: nat, sparse_hint: nat,
+    array_room: nat, slot_room: nat, index_room: nat,
+)
+    requires
+        indexed_source(array, sparse, index),
+        choice.is_some() ==> ({
+            &&& histogram(counts, total)
+            &&& corresponds(counts, (array + sparse).push((pending, Some(0))))
+            &&& total == live(array + sparse) + 1
+            &&& choice.unwrap() == largest(counts, counts.len(), total)
+            &&& capacity == choice.unwrap().0
+            &&& capacity <= array_room
+            &&& choice.unwrap().1 <= sparse_hint
+        }),
+        choice.is_none() ==> ({
+            &&& capacity == retained_capacity
+            &&& array.len() <= capacity <= array_room
+            &&& live(sparse) + holes == sparse.len()
+            &&& sparse_hint + holes >= sparse.len() + 1
+        }),
+        sparse_hint <= slot_room,
+        sparse_hint <= index_room,
+    ensures ({
+        let old = array + sparse;
+        let fresh = drain(old, capacity);
+        &&& fresh.live == live(old)
+        &&& forall |prefix:nat| prefix <= old.len() ==>
+            #[trigger] room_for_layout(drain(old.take(prefix as int), capacity),
+                array_room, slot_room, index_room)
+        &&& forall |key:Key| #[trigger] published_value(fresh, key)
+            == stored(array, sparse, index_slot(index, key), key)
+        &&& forall |i:int| 0 <= i < fresh.sparse.len() ==>
+            (#[trigger] fresh.sparse[i]).1.is_some()
+                && fresh.index.dom().contains(fresh.sparse[i].0)
+                && fresh.index[fresh.sparse[i].0] == i
+    }),
+{
+    let old = array + sparse;
+    let fresh = drain(old, capacity);
+    table_read_after_drain(old, capacity, pending);
+    indexed_source_distinct(array, sparse, index);
+    assert forall |prefix:nat| prefix <= old.len() implies
+        #[trigger] room_for_layout(drain(old.take(prefix as int), capacity),
+            array_room, slot_room, index_room) by {
+        if choice.is_some() {
+            selected_reservation(old, pending, counts, total, choice.unwrap().1, prefix);
+        } else {
+            retained_reservation(array, sparse, capacity, holes, sparse_hint,
+                array_room, slot_room, index_room, prefix);
+        }
+    }
+    assert forall |key:Key| #[trigger] published_value(fresh, key)
+        == stored(array, sparse, index_slot(index, key), key) by {
+        indexed_source_lookup(array, sparse, index, capacity, key);
+    }
+    assert forall |i:int| 0 <= i < fresh.sparse.len() implies
+        (#[trigger] fresh.sparse[i]).1.is_some()
+            && fresh.index.dom().contains(fresh.sparse[i].0)
+            && fresh.index[fresh.sparse[i].0] == i by {
+        reverse_index(old, capacity, i);
+    }
+}
+
 }

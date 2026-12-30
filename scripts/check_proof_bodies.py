@@ -6334,6 +6334,22 @@ let method = method?;
 """
         if rust.count(histogram) != 1:
             raise ValueError("review sparse, pending and array histogram inputs")
+        migrate_route = """        sparse = growth::round_slots(sparse, self.holes != 0).ok_or("table overflow")?;
+        approve(capacity, sparse)?;
+        if capacity == self.array.capacity() && self.holes == 0 && sparse >= self.sparse.len() {
+            let additional = sparse - self.sparse.len();
+            self.index_mut()
+                .try_reserve(additional)
+                .map_err(|_| "not enough memory")?;
+            self.sparse
+                .try_reserve_exact(sparse - self.sparse.len())
+                .map_err(|_| "not enough memory")?;
+            self.reset_length_hint();
+            return Ok(());
+        }
+        self.migrate(capacity, sparse, Self::reserve)"""
+        if rust.count(migrate_route) != 1:
+            raise ValueError("review rounded growth hints and the physical migration route")
         reservation = """        let mut fresh = Self::new();
         reserve(&mut fresh, capacity, sparse)?;
         fresh.newindex_unknown = self.newindex_unknown;
@@ -6351,6 +6367,48 @@ let method = method?;
 """
         if rust.count(reservation) != 1:
             raise ValueError("review physical capacity and drain order in retained_reservation")
+        lookup = """    pub(super) fn get(&self, key: &Key) -> Option<Value> {
+        if self.is_range() {
+            return self.contains_key(key).then(|| key.value());
+        }
+        self.stored(key).cloned()
+    }
+
+    fn stored(&self, key: &Key) -> Option<&Value> {
+        let entry = Self::offset(key)
+            .and_then(|i| self.array.get(i))
+            .or_else(|| self.sparse_slot(key).map(|i| &self.sparse[i].1))?;
+        (*entry != Value::Nil).then_some(entry)
+    }"""
+        if rust.count(lookup) != 1:
+            raise ValueError("review original and migrated array-first lookup")
+        range_condition = """    pub(super) fn is_range(&self) -> bool {
+        self.live != 0 && self.array.is_empty() && self.sparse.is_empty()
+    }"""
+        materialize = """    fn materialize(&mut self) {
+        if self.is_range() {
+            debug_assert!(self.live <= self.array.capacity());
+            self.array.extend((1..=self.live as i64).map(Value::Int));
+        }
+    }"""
+        offset_and_contains = """    fn offset(key: &Key) -> Option<usize> {
+        let Key::Int(n) = key else { return None };
+        growth::array_offset(*n)
+    }
+
+    pub(super) fn contains_key(&self, key: &Key) -> bool {
+        if self.live == 0 {
+            return false;
+        }
+        if self.is_range() {
+            return Self::offset(key).is_some_and(|i| i < self.live);
+        }
+        self.stored(key).is_some()
+    }"""
+        if any(rust.count(block) != 1 for block in (
+            range_condition, materialize, offset_and_contains
+        )):
+            raise ValueError("review range lookup and materialization before table migration")
         signature = "fn record_bucket(counts: &mut [usize], slot: usize)"
         start = rust.index(signature)
         body = rust[start:].split("\n}", 1)[0].split("{\n", 1)[1]
@@ -6365,6 +6423,11 @@ let method = method?;
         excerpt = "".join(line.removeprefix("// ") for line in blocks[0].splitlines(True))
         if methods[0].count(indent(excerpt, " " * 12)) != 1:
             raise ValueError("review table layout model against migration loop")
+        publication = """        debug_assert_eq!(fresh.live, self.live);
+        *self = fresh;
+        Ok(())"""
+        if methods[0].count(publication) != 1:
+            raise ValueError("review publication of migrated table")
     if model == "bitmap":
         objects = (ROOT / "src/gc.rs").read_text(encoding="utf8")
         enum = r"^pub\(super\) enum Object \{\n.*?^\}$"

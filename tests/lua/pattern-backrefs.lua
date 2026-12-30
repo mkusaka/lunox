@@ -45,3 +45,27 @@ local co=coroutine.create(function()
 end)
 ok,err=coroutine.resume(co)
 assert(not ok and err=="yield.lua:2: "..message,err)
+
+-- A generic loop invokes its iterator implicitly, including through __call.
+-- Neither the protected boundary nor an earlier call supplies its line.
+for _,target in ipairs{broken,setmetatable({},{__call=broken})} do
+    local loop=assert(load("local f=...\nfor x in\nf do end","@generic.lua"))
+    ok,err=pcall(loop,target)
+    assert(not ok and err=="generic.lua:3: "..message,err)
+    ok,err=coroutine.resume(coroutine.create(loop),target)
+    assert(not ok and err=="generic.lua:3: "..message,err)
+end
+
+-- A call inside the body changes the active site before the next iteration.
+local loop=assert(load([[local f=...
+for x in f do
+    tostring(x)
+end]],"@loop.lua"))
+local function step(_,k)
+    if k then error("stop",2) end
+    return 1
+end
+ok,err=pcall(loop,step)
+assert(not ok and err=="loop.lua:2: stop",err)
+ok,err=coroutine.resume(coroutine.create(loop),step)
+assert(not ok and err=="loop.lua:2: stop",err)

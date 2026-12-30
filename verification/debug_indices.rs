@@ -896,7 +896,7 @@ verus! {
 // of a binary or indexed expression, chain steps, CONCAT operands and
 // constructor keys and values. A nested function body contributes no
 // edge: creating the closure does not execute its body.
-spec fn call_scan(edges:Set<(int,int)>,calls:Set<int>,node:int,depth:int) -> bool
+spec fn call_scan(edges:vstd::set::Set<(int,int)>,calls:vstd::set::Set<int>,node:int,depth:int) -> bool
     decreases depth
 {
     depth<=0 || calls.contains(node) || (exists|child:int|
@@ -905,7 +905,7 @@ spec fn call_scan(edges:Set<(int,int)>,calls:Set<int>,node:int,depth:int) -> boo
 
 // An arbitrary path to an explicit call cannot be missed, even when
 // the remaining path is longer than the lookahead budget.
-proof fn explicit_call_visible(edges:Set<(int,int)>,calls:Set<int>,path:Seq<int>,i:int,depth:int)
+proof fn explicit_call_visible(edges:vstd::set::Set<(int,int)>,calls:vstd::set::Set<int>,path:Seq<int>,i:int,depth:int)
     requires
         0<=i<path.len(),0<=depth,
         calls.contains(path.last()),

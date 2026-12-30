@@ -3411,10 +3411,15 @@ fn sweep_after_drain(
         let mut i=0usize;
         while i<ids.len()
             invariant
+                obj==Object::Table(id),
                 i<=ids.len(),forall |j:int| 0<=j<i ==> #[trigger] ids@[j]!=id,
             decreases ids.len()-i
         {
-            if ids[i]==id {assert(ids@[i as int]==id);return true;}
+            if ids[i]==id {
+                assert(ids@[i as int]==id);
+                assert(ids@.contains(id));
+                return true;
+            }
             i+=1;
         }
         false
@@ -5450,7 +5455,9 @@ fn sweep_after_drain(
         assert(scaled>=100);
         let quota=scaled/100;
         let refill=stepsize as u64;
-        let costs=vec![1usize];
+        let mut costs=Vec::new();
+        costs.push(1usize);
+        assert(costs@ =~= seq![1usize]);
         let (visited,batches)=host_plan(costs.as_slice(),visits,quota,refill,request,work.len(),
             strings,immediate,separate,registered,pending);
         assert(visited==visits.len());

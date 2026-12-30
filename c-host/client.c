@@ -1379,8 +1379,20 @@ retry_request:
             dispose_handle(L,value);
             continue;
         }
-        if (status == LX_WARNING && !n) {
-            warning_reply(L,"",(int)value);
+        if (status == LX_WARNING) {
+            /* Forward an existing Lua string without charging the
+             * client allocator for the transport copy. */
+            char local[256];
+            char *message=(size_t)n<sizeof(local) ? local : malloc((size_t)n+1);
+            if (message) {
+                if (n && !transfer(L->fd,message,(size_t)n,0)) abort();
+                message[n]=0;
+                warning_reply(L,message,(int)value);
+                if (message!=local) free(message);
+            } else {
+                drain_payload(L,(size_t)n,NULL);
+                warning_reply(L,NULL,0);
+            }
             continue;
         }
         int ordinary = status == LX_DONE && string_id(value).kind==STRING_COPY && !strcmp(op,"tostring");
@@ -1400,8 +1412,7 @@ retry_request:
             Buffer *buf = client_resize(L,NULL,ordinary ? LUA_TSTRING : 0,size);
             if (!buf) {
                 drain_payload(L,(size_t)n,status==LX_OUTPUT ? stdout : NULL);
-                if (status == LX_WARNING) warning_reply(L,NULL,0);
-                if (status == LX_OUTPUT || status == LX_WARNING) continue;
+                if (status == LX_OUTPUT) continue;
                 if (ordinary) {
                     /* Finish draining the failed export before collecting.
                      * The stack slot still owns the converted string. */
@@ -1416,9 +1427,8 @@ retry_request:
             }
             if (!transfer(L->fd,buf->bytes+prefix,n,0)) abort();
             buf->bytes[prefix+n] = 0;
-            if (status == LX_OUTPUT || status == LX_WARNING) {
-                if (status == LX_WARNING) warning_reply(L,buf->bytes,(int)value);
-                else fwrite(buf->bytes,1,n,stdout);
+            if (status == LX_OUTPUT) {
+                fwrite(buf->bytes,1,n,stdout);
                 client_resize(L,buf,size,0);
                 continue;
             }

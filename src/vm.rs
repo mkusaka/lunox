@@ -3428,11 +3428,17 @@ impl Lua {
         body: &Block,
         close_slot: Option<&Slot>,
     ) -> Result<Flow> {
+        // TFORCALL uses the iterator expression site even when hooks are off.
+        // Resolve it once, then restore it after each pass through the body.
+        let iterator_line = debug::current_statement_line(env);
         let mut control = at(iter, 2);
         let mark = self.roots.mark();
         loop {
             self.roots.restore(mark);
             self.tick()?;
+            if let Some(line) = iterator_line {
+                self.debug_state.source_line(line);
+            }
             let vals = self.call_named(
                 at(iter, 0),
                 vec![at(iter, 1), control],

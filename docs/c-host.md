@@ -327,6 +327,9 @@ and control flow through callbacks.
   the sink is disabled. Failed initial validation emits no partial warning.
   If a callback changes a later argument to a number, conversion runs
   again before delivery. Earlier callbacks have already completed.
+  Forwarding the resulting text does not charge the client allocator
+  for a copy. The quota fixture rejects all client allocations between
+  warning parts, including a long and an empty part.
   Line and count hooks may yield
   zero results without a continuation. The hook must return after
   requesting a yield. On Linux a signal handler may call lua_sethook to

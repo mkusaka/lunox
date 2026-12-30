@@ -110,7 +110,7 @@ verus! {
 }
 
 verus! {
-    pub(crate) open spec fn c_length(bytes:Seq<u8>,n:int) -> bool {
+    pub open spec fn c_length(bytes:Seq<u8>,n:int) -> bool {
         &&& 0<=n<=bytes.len()
         &&& n<bytes.len() ==> bytes[n]==0
         &&& forall |i:int| 0<=i<n ==> #[trigger] bytes[i]!=0

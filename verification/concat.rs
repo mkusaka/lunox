@@ -78,7 +78,8 @@ verus! {
             assert(after+1==limit);
             assert(next<left<after);
         }
-        assert(metamethod_limit(frame,None)==frame);
+        let restored=metamethod_limit(frame,None);
+        assert(restored==frame);
     }
 
     spec fn suffix(r: Seq<Vec<u8>>, i: int, end: int) -> Seq<u8>

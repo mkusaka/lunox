@@ -66,6 +66,15 @@ int main(int argc,char **argv) {
     size_t size=0;
     const char *s=lua_tolstring(L,-1,&size);
     assert(size==length && s[0]=='a' && !s[1] && s[size-1]=='b');
+    static const char binary[]={'s','\0','t'};
+    const char *short_string=lua_pushlstring(L,binary,sizeof(binary));
+    assert(lua_checkstack(L,1024));
+    for (int i=0;i<1024;++i) lua_pushinteger(L,i);
+    lua_gc(L,LUA_GCCOLLECT);
+    assert(s[0]=='a' && !s[1] && s[length-1]=='b' && !s[length]);
+    assert(!memcmp(short_string,binary,sizeof(binary)) && !short_string[sizeof(binary)]);
+    assert(lua_tolstring(L,1,&size)==s && size==length);
+    assert(lua_tolstring(L,2,&size)==short_string && size==sizeof(binary));
     lua_close(L);
     pthread_t threads[4];
     for(int i=0;i<4;i++) assert(!pthread_create(&threads[i],NULL,client,NULL));

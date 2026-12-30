@@ -2153,19 +2153,22 @@ pub(super) fn error_source(source: &[u8]) -> Vec<u8> {
     }
 }
 
+pub(super) fn current_statement_line(env: &super::Env) -> Option<u32> {
+    let closure = env.captured.as_ref()?;
+    statement_line(
+        &closure.body,
+        env.statement,
+        &mut closure.lines.statements.iter(),
+    )
+}
+
 pub(super) fn statement_location(env: &super::Env, line: Option<u32>) -> Option<Vec<u8>> {
     let closure = env.captured.as_ref()?;
     let source = closure.lines.source.as_ref()?;
     if source.as_slice() == b"=?" {
         return None;
     }
-    let line = line.or_else(|| {
-        statement_line(
-            &closure.body,
-            env.statement,
-            &mut closure.lines.statements.iter(),
-        )
-    })?;
+    let line = line.or_else(|| current_statement_line(env))?;
     let mut prefix = error_source(source);
     prefix.extend_from_slice(format!(":{line}: ").as_bytes());
     Some(prefix)
