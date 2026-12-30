@@ -292,7 +292,12 @@ which records survive, the reported size and single releases, assuming
 a valid acyclic list and an allocator that returns normally. Suspended
 continuations and hidden Rust frames are outside these bounds. The [C host checks](../docs/c-host.md)
 also cover the shared C growth and index arithmetic with CBMC in
-[host_bounds.c](host_bounds.c).
+[host_bounds.c](host_bounds.c). The finalizer reservation check uses
+the production stack target for arbitrary top positions and capacities
+up to a million slots. It checks the exact 40-slot boundary, the cap
+and the byte conversion. The reply harness checks the request shape.
+Allocation failure, deferred execution and retry are differential tests,
+outside those arithmetic and framing checks.
 
 [host_load.rs](host_load.rs) checks the signed length fields, including
 the two -1 sentinels for source reuse and absent mode. `load_splits`
@@ -1000,6 +1005,10 @@ The `cleanup` module projects nine arena maps onto standard-library
 `HashMap` values. Given well-formed maps, detaching a table removes its
 metatable, host stream, C file and reader handle entries and resets
 stdin only on an ID match. Handle values are stable identity tokens.
+Before removing the table bindings, `forget_template` resets its C peer
+visibility flag when the ID lies inside the original bitmap. Later slots
+are always guest-visible. Live flags survive the sweep. A recycled table
+cannot retain the exemption from the guest memory count.
 Detaching a function removes its callback, slots, API flag, coroutine
 wrapper and bytecode, leaving the table maps unchanged even when the
 same integer names a table. The mutable release
@@ -1898,7 +1907,10 @@ Rendering itself and publication to a host allocator remain assumptions.
 The checker pins the opcode number, validator arm, fetch, ordinary
 byte-string conversion, pair and group dispatch, ready write and the
 C stack call site. `host_window` applies the mixed scan to a projected
-stack, truncating or popping operands and pushing one result. It proves
+stack, truncating operands and pushing one result. For the pair fallback
+`stage_pair` leaves both operands in place when the supplied binary
+operation fails. It assumes the operation itself preserves the stack
+and models the error by its presence. On success, the loop proves
 the prefix stays intact, zero operands push an empty string, one keeps
 the original numeric tag and a longer window yields the concatenated
 bytes. An excessive count leaves the operands untouched. External

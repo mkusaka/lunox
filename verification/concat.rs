@@ -646,6 +646,26 @@ fn mixed_run(r:&Vec<Vec<u8>>,strings:&Vec<bool>,flags:&Vec<bool>,numeric:&Vec<bo
 }
 
 verus! {
+// The caller reads both operands without popping them. Only a
+// successful binary operation permits removal of the operand suffix.
+fn stage_pair(values:&mut Vec<Vec<u8>>,result:Result<Vec<u8>,()>)
+    -> (out:Result<(usize,Vec<u8>),()>)
+    requires old(values).len()>=2,
+    ensures
+        match result {
+            Ok(bytes) => {
+                &&& out==Ok(((old(values).len()-2) as usize,bytes))
+                &&& final(values)@==old(values)@.take(old(values).len()-2)
+            }
+            Err(_) => out is Err && final(values)@==old(values)@,
+        },
+{
+    let value=result?;
+    let first=values.len()-2;
+    values.truncate(first);
+    Ok((first,value))
+}
+
 // API stack projection. Values are bytes or pre-rendered numbers;
 // numeric distinguishes an untouched number from its byte spelling.
 // strings and flags are the scan projections for ordinary operands.
@@ -719,14 +739,17 @@ fn host_window(values:&mut Vec<Vec<u8>>,numeric:&mut Vec<bool>,
                 (first,run.unwrap())
             }
             Scan::Pair(_) => {
-                let right=values.pop().unwrap();
-                let mut left=values.pop().unwrap();
-                assert(right==before[end-1]);
-                assert(left==before[end-2]);
-                left.extend_from_slice(&right);
+                let mut left=Vec::new();
+                left.extend_from_slice(values[end-2].as_slice());
+                assert(left@ =~= before[end-2]@);
+                left.extend_from_slice(values[end-1].as_slice());
                 assert(suffix(before,end-1,end as int)==before[end-1]@);
                 assert(left@==suffix(before,end-2,end as int));
-                (end-2,left)
+                let Ok(pair)=stage_pair(values,Ok(left)) else {
+                    assert(false);
+                    return false;
+                };
+                pair
             }
             Scan::Overflow(i) => {
                 proof { shorter(before,base as int,i as int,end as int); }

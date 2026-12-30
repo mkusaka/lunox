@@ -107,6 +107,15 @@ static inline size_t shrink_slots(size_t capacity,size_t top,size_t limit) {
     return capacity>3*live ? 2*live : 0;
 }
 
+/* luaD_checkminstack accepts equality, unlike lua_checkstack. */
+static inline size_t finalizer_slots(size_t top,size_t capacity) {
+    if (top>1000000-40 || capacity>1000000) return 0;
+    if (top+40<=capacity) return capacity;
+    size_t target=capacity+capacity/2;
+    if (target>1000000) target=1000000;
+    return target<top+40 ? top+40 : target;
+}
+
 static inline size_t stack_slots(size_t bytes) {
     return bytes / 16 - 5;
 }

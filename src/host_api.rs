@@ -51,6 +51,7 @@ pub(super) struct Peer {
     streams: std::collections::HashMap<i64, host_random::Stream>,
     patterns: std::collections::HashMap<i64, super::ScalarCallback>,
     thread_handles: std::collections::HashSet<usize>,
+    gc_top: Option<usize>,
     stack_bytes: std::collections::HashMap<usize, (usize, usize)>,
     // Coroutine and stack prefix beneath a direct host call.
     call_bases: Vec<(usize, usize)>,
@@ -470,6 +471,7 @@ impl Lua {
             streams: Default::default(),
             patterns: Default::default(),
             thread_handles: Default::default(),
+            gc_top: None,
             stack_bytes: Default::default(),
             call_bases: Vec::new(),
             // The client reserves these two addresses before publishing
@@ -1430,9 +1432,9 @@ impl Lua {
                 s.values.truncate(start);
                 s.values.push(value);
             } else {
-                let right = s.pop()?;
-                let left = s.pop()?;
-                s.values.push(self.binary_op("..", left, right)?);
+                let value = self.binary_op("..", s.get(-2), s.get(-1))?;
+                s.values.truncate(s.values.len() - 2);
+                s.values.push(value);
             }
         }
         Ok(())
@@ -1841,24 +1843,42 @@ impl Lua {
                     s.values.push(error)
                 }
             }
-            "get" | "rawget" | "set" | "rawset" => {
-                let set = op.ends_with("set");
-                let value = if set { s.pop()? } else { Nil };
-                let key = s.pop()?;
+            "get" | "rawget" | "set" | "rawset" | "setfield" | "geti" | "rawgeti" | "seti"
+            | "rawseti" => {
+                // A failed lua_resume exposes the operands in their
+                // original order. Integer keys never occupy a stack slot.
+                let set = matches!(op, "set" | "rawset" | "setfield" | "seti" | "rawseti");
+                let integer_key = op.ends_with('i');
+                let consumed = usize::from(set) + usize::from(!integer_key);
+                let base = s
+                    .values
+                    .len()
+                    .checked_sub(consumed)
+                    .ok_or("stack underflow")?;
+                let key = if integer_key {
+                    Int(b)
+                } else if op == "setfield" {
+                    s.get(-1)
+                } else {
+                    s.values[base].clone()
+                };
                 let table = if a == 0 { self.host_globals() } else { x };
                 if set {
-                    if op == "rawset" {
-                        self.raw_set(table_id(table)?, Key::writable(key)?, value, b == 1)?
+                    let value = s.get(if op == "setfield" { -2 } else { -1 });
+                    if op.starts_with("raw") {
+                        self.raw_set(table_id(table)?, Key::writable(key)?, value, integer_key)?
                     } else {
                         self.assign_op(table, key, value)?.finish(self)?;
                     }
+                    s.values.truncate(base);
                 } else {
-                    let v = if op == "rawget" {
+                    let v = if op.starts_with("raw") {
                         self.get(table_id(table)?, key)
                     } else {
                         self.lookup(table, key)?
                     };
                     n = kind(&v);
+                    s.values.truncate(base);
                     s.values.push(v);
                 }
             }
@@ -1893,9 +1913,10 @@ impl Lua {
             }
             "len" => s.values.push(self.unary_op("#", x)?),
             "next" => {
-                let key = s.pop()?;
+                let key = s.get(-1);
                 // Raw C operations do not introduce call or return hooks.
                 let r = self.native("next", vec![x, key])?;
+                s.pop()?;
                 if at(&r, 0) != Nil {
                     n = 1;
                     s.values.extend(r)
@@ -1927,21 +1948,34 @@ impl Lua {
                 }
             }
             "arith" => {
-                let rhs = s.pop()?;
                 let op = *[
                     "+", "-", "*", "%", "^", "/", "//", "&", "|", "~", "<<", ">>", "-", "~",
                 ]
                 .get(a as usize)
                 .ok_or("invalid operator")?;
+                if a >= 12 {
+                    // lua_arith duplicates the unary operand before dispatch.
+                    s.values.push(s.get(-1));
+                }
+                let base = s.values.len().checked_sub(2).ok_or("stack underflow")?;
                 let v = if a >= 12 {
-                    self.unary_op(op, rhs)?
+                    self.unary_op(op, s.get(-1))?
                 } else {
-                    self.binary_op(op, s.pop()?, rhs)?
+                    self.binary_op(op, s.get(-2), s.get(-1))?
                 };
+                s.values.truncate(base);
                 s.values.push(v);
             }
             "concat" => self.host_concat(s, count(a)?)?,
-            "gc" | "gcparam" | "setwarn" => n = self.host_control(op, a, b, data)?,
+            "gc" => {
+                let peer = self.peer.as_mut().unwrap();
+                let prefix = thread_prefix(&peer.call_bases, self.threads.current);
+                let previous = peer.gc_top.replace(prefix + 1 + s.values.len());
+                let result = self.host_control(op, a, b, data);
+                self.peer.as_mut().unwrap().gc_top = previous;
+                n = result?;
+            }
+            "gcparam" | "setwarn" => n = self.host_control(op, a, b, data)?,
             "dump" if b != 0 => match self.dump_blocks(s.get(-1), a != 0) {
                 Ok(blocks) => payload = blocks,
                 Err(_) => n = 1,

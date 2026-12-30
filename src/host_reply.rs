@@ -66,4 +66,5 @@ pub(crate) enum Reply {
     FileOperation = 210,
     #[cfg(target_os = "linux")]
     BufferedInput = 211,
+    ReserveFinalizers = 212,
 }

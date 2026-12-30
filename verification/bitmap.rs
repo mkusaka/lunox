@@ -2792,7 +2792,45 @@ impl ReaderBindings {
     }
 }
 
+    // A peer starts with a fixed-size visibility bitmap. IDs allocated
+    // past that prefix have no entry and are always guest-visible.
+    spec fn hidden(flags:Seq<bool>,id:usize) -> bool {
+        id<flags.len() && flags[id as int]
+    }
+
+    spec fn cleared(flags:Seq<bool>,next:Seq<bool>,obj:Object) -> bool {
+        &&& flags.len()==next.len()
+        &&& forall |i:usize| #[trigger] hidden(next,i)==(hidden(flags,i) && obj!=Object::Table(i))
+    }
+
+    fn forget_template(flags:&mut Vec<bool>,id:usize)
+        ensures cleared(old(flags)@,final(flags)@,Object::Table(id)),
+    {
+        if id<flags.len() { flags.set(id,false); }
+        assert forall |i:usize| #[trigger] hidden(flags@,i)
+            ==(hidden(old(flags)@,i) && i!=id) by {
+            if i<flags.len() && i!=id { assert(flags@[i as int]==old(flags)@[i as int]); }
+        }
+    }
+
+    spec fn kept_templates(flags:Seq<bool>,live:ISet<int>) -> ISet<usize> {
+        ISet::new(|i:usize| hidden(flags,i) && live.contains(label(Object::Table(i))))
+    }
+
+    proof fn preserve_templates(before:Seq<bool>,after:Seq<bool>,obj:Object,live:ISet<int>)
+        requires cleared(before,after,obj),!live.contains(label(obj)),
+        ensures kept_templates(after,live)==kept_templates(before,live),
+    {
+        let a=kept_templates(after,live);
+        let b=kept_templates(before,live);
+        assert forall |i:usize| #[trigger] a.contains(i)==b.contains(i) by {
+            assert(hidden(after,i)==(hidden(before,i) && obj!=Object::Table(i)));
+        }
+        assert(a =~= b);
+    }
+
     struct Metadata<C,S,F> {
+        templates:Vec<bool>,
         readers:ReaderBindings,
         metatables:HashMap<usize,usize>,
         callbacks:HashMap<usize,C>,
@@ -2820,6 +2858,7 @@ impl ReaderBindings {
     }
 
     spec fn detached<C,S,F>(before:&Metadata<C,S,F>,after:&Metadata<C,S,F>,obj:Object) -> bool {
+        &&& cleared(before.templates@,after.templates@,obj)
         &&& reader_change(&before.readers,&after.readers,obj)
         &&& after.metatables@==(match obj {
             Object::Table(id) => before.metatables@.remove(id),
@@ -2856,14 +2895,15 @@ impl ReaderBindings {
     spec fn records<C,S,F>(m:&Metadata<C,S,F>,live:ISet<int>) ->
         (ISet<(usize,usize)>,ISet<(usize,C)>,ISet<(usize,Vec<S>)>,
          ISet<(usize,bool)>,ISet<(usize,usize)>,ISet<(usize,F)>,
-         (ISet<(usize,usize)>,ISet<(usize,i64)>,ISet<(usize,usize)>,Option<usize>))
+         (ISet<(usize,usize)>,ISet<(usize,i64)>,ISet<(usize,usize)>,Option<usize>),ISet<usize>)
     {
         (retained(m.metatables@,live,false),
          retained(m.callbacks@,live,true),
          retained(m.callback_slots@,live,true),
          retained(m.api_closures@,live,true),
          retained(m.threads.wrappers@,live,true),
-         retained(m.byte_functions@,live,true),reader_records(&m.readers,live))
+         retained(m.byte_functions@,live,true),reader_records(&m.readers,live),
+         kept_templates(m.templates@,live))
     }
 
     proof fn erase_dead<V>(m:Map<usize,V>,live:ISet<int>,functions:bool,id:usize)
@@ -2888,6 +2928,7 @@ impl ReaderBindings {
         requires detached(before,after,obj),!live.contains(label(obj)),
         ensures records(after,live)==records(before,live),
     {
+        preserve_templates(before.templates@,after.templates@,obj,live);
         match obj {
             Object::Table(id) => {
                 erase_dead(before.metatables@,live,false,id);
@@ -2917,6 +2958,7 @@ impl ReaderBindings {
             &&& !m.threads.wrappers@.contains_key(id)
             &&& !m.byte_functions@.contains_key(id)
         } else {
+            &&& !hidden(m.templates@,id)
             &&& !m.metatables@.contains_key(id)
             &&& !m.readers.host_streams@.contains_key(id)
             &&& !m.readers.c_files@.contains_key(id)
@@ -3077,6 +3119,7 @@ impl<C,S,F> Metadata<C,S,F> {
         broadcast use {group_hash_axioms,vstd::laws_eq::group_laws_eq};
         match obj {
             Object::Table(id) => {
+                forget_template(&mut self.templates,id);
                 self.metatables.remove(&id);
                 self.readers.remove(id);
             }

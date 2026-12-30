@@ -415,6 +415,46 @@ static int foreign_close(lua_State *,int64_t);
 
 #include "shrink_frames.inc"
 
+/* Sweep unused records before reserving the two spare CallInfos.
+ * Bit 1 keeps the outer lua_gc from immediately sweeping them again. */
+static void reserve_finalizers(lua_State *L,size_t top) {
+    sweep_frames(L);
+    CallFrame **slot=&L->frames;
+    size_t depth=0;
+    while (*slot && (*slot)->handler) { depth++; slot=&(*slot)->next; }
+    size_t count=depth;
+    for (CallFrame *p=*slot;p;p=p->next) count++;
+    int ok=depth<198;
+    while (ok && count<depth+2) {
+        while (*slot) slot=&(*slot)->next;
+        CallFrame *fresh=client_resize(L,NULL,0,sizeof(*fresh));
+        if (!fresh) { ok=0; break; }
+        *fresh=(CallFrame){0};
+        *slot=fresh;
+        count++;
+    }
+    size_t capacity=stack_slots(L->stack.bytes);
+    size_t target=finalizer_slots(top,capacity);
+    if (!target) ok=0;
+    if (ok && target>capacity) {
+        size_t bytes=stack_bytes(target);
+        void *data=client_resize(L,L->stack.data,L->stack.bytes,bytes);
+        if (!data) ok=0;
+        else {
+            L->stack.data=data;
+            L->stack.bytes=(uint32_t)bytes;
+            L->callback_growth|=1;
+        }
+    }
+    L->callback_growth|=2;
+    unsigned char reply[40]={0};
+    memcpy(reply,ok ? "reserved" : "deferred",8);
+    int64_t stack=L->stack.bytes, frames=count*sizeof(CallFrame);
+    memcpy(reply+16,&stack,8);
+    memcpy(reply+24,&frames,8);
+    if (!transfer(L->fd,reply,sizeof(reply),1)) abort();
+}
+
 static CallFrame *enter_frame(lua_State *L,int64_t handle) {
     CallFrame **slot=&L->frames;
     size_t depth=1;
@@ -915,6 +955,10 @@ retry_request:
             if (!transfer(L->fd,reply,sizeof(reply),1)) abort();
             continue;
         }
+        if (status == LX_RESERVE_FINALIZERS) {
+            reserve_finalizers(L,(size_t)value);
+            continue;
+        }
         if (status == LX_NEW_THREAD && !n) {
             /* Snapshot extraspace at creation. A rejected allocation must
              * return to the VM's protected call, never longjmp past it. */
@@ -1088,7 +1132,7 @@ int lua_checkstack(lua_State *L,int n) {
     if (!data) return 0;
     L->stack.data=data; L->stack.bytes=(uint32_t)bytes;
     if (limit>L->stack.base_limit) L->stack.base_limit=limit;
-    if (L->handler) L->callback_growth=1;
+    if (L->handler) L->callback_growth|=1;
     R("stackbytes",bytes,0);
     return 1;
 }
@@ -1240,7 +1284,7 @@ lua_CFunction lua_tocfunction(lua_State *L,int i) {
 }
 int lua_iscfunction(lua_State *L,int i) { return R("isc",i,0); }
 int lua_getglobal(lua_State *L,const char *k) { push_field_key(L,k); return R("get",0,0); }
-void lua_setglobal(lua_State *L,const char *k) { push_field_key(L,k);lua_insert(L,-2);R("set",0,0); }
+void lua_setglobal(lua_State *L,const char *k) { push_field_key(L,k);R("setfield",0,0); }
 int lua_gettable(lua_State *L,int i) { return R("get",i,0); }
 int lua_rawget(lua_State *L,int i) { return R("rawget",i,0); }
 void lua_settable(lua_State *L,int i) { R("set",i,0); }
@@ -1249,19 +1293,19 @@ int lua_getfield(lua_State *L,int i,const char *k) {
     i=lua_absindex(L,i);push_field_key(L,k);return lua_gettable(L,i);
 }
 void lua_setfield(lua_State *L,int i,const char *k) {
-    i=lua_absindex(L,i);push_field_key(L,k);lua_insert(L,-2);lua_settable(L,i);
+    i=lua_absindex(L,i);push_field_key(L,k);R("setfield",i,0);
 }
 int lua_geti(lua_State *L,int i,lua_Integer k) {
-    i=lua_absindex(L,i);lua_pushinteger(L,k);return lua_gettable(L,i);
+    return R("geti",i,k);
 }
 int lua_rawgeti(lua_State *L,int i,lua_Integer k) {
-    i=lua_absindex(L,i);lua_pushinteger(L,k);return lua_rawget(L,i);
+    return R("rawgeti",i,k);
 }
 void lua_seti(lua_State *L,int i,lua_Integer k) {
-    i=lua_absindex(L,i);lua_pushinteger(L,k);lua_insert(L,-2);lua_settable(L,i);
+    R("seti",i,k);
 }
 void lua_rawseti(lua_State *L,int i,lua_Integer k) {
-    i=lua_absindex(L,i);lua_pushinteger(L,k);lua_insert(L,-2);R("rawset",i,1);
+    R("rawseti",i,k);
 }
 void lua_createtable(lua_State *L,int narr,int nrec) {
     if (narr<0) narr=0;
@@ -1328,9 +1372,11 @@ int lua_gc(lua_State *L,int op,...) {
     int result=R("gc",op,amount);
     if ((op==LUA_GCCOLLECT && result>=0) || (op==LUA_GCSTEP && result>0)) {
         shrink_copies(owner(L));
-        shrink_callback_stack(L);
-        for (lua_State *t=owner(L); t; t=t->next_thread) shrink_frames(t);
+        if (!(L->callback_growth&2)) shrink_callback_stack(L);
+        for (lua_State *t=owner(L); t; t=t->next_thread)
+            if (t!=L || !(t->callback_growth&2)) shrink_frames(t);
     }
+    if (result>=0 && (op==LUA_GCCOLLECT || op==LUA_GCSTEP)) L->callback_growth&=1;
     return result;
 }
 

@@ -109,8 +109,22 @@ pub(crate) fn parse_bounded(
     allow_deep: bool,
     reserve_global: bool,
 ) -> Parsed<(Block, FunctionLines, bool)> {
-    let mut token_lines = Vec::with_capacity(crate::lexer::token_capacity(source));
-    let mut tokens = lex_with_lines(source, |line| token_lines.push(line as u32))?;
+    // A non-EOF token consumes at least one byte. A short source with
+    // no Lua line endings can therefore share one immutable line map,
+    // including the EOF entry. Bound the extra scan for larger inputs.
+    static SINGLE_LINE: [u32; 129] = [1; 129];
+    let mut lines;
+    let (mut tokens, token_lines) =
+        if source.len() < SINGLE_LINE.len() && !source.contains(&b'\n') && !source.contains(&b'\r')
+        {
+            let tokens = crate::lexer::lex(source)?;
+            let map = &SINGLE_LINE[..tokens.len()];
+            (tokens, map)
+        } else {
+            lines = Vec::with_capacity(crate::lexer::token_capacity(source));
+            let tokens = lex_with_lines(source, |line| lines.push(line as u32))?;
+            (tokens, lines.as_slice())
+        };
     // The Lua test library is built with LUA_COMPAT_GLOBAL=0. Restrict
     // this extra pass to diagnostic states, including their nested loads.
     if reserve_global {
@@ -317,7 +331,7 @@ struct Parser<'a> {
     scopes: Vec<FunctionScope>,
     input: &'a [u8],
     source: Option<Rc<Vec<u8>>>,
-    token_lines: Vec<u32>,
+    token_lines: &'a [u32],
     lines: Vec<u32>,
     tokens: std::vec::IntoIter<Token>,
     position: usize,
@@ -1310,6 +1324,23 @@ impl Parser<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn line_map_includes_eof_and_preserves_every_lua_newline() -> Parsed<()> {
+        for size in [0, 1, 127, 128, 129] {
+            let (_, lines) = parse(&vec![b';'; size])?;
+            assert_eq!(lines.return_line, 1);
+        }
+        for sep in ["\r", "\n", "\r\n", "\n\r"] {
+            let text = format!("local x=1{sep}x=x+1{sep}return x");
+            let (_, lines) = parse(text.as_bytes())?;
+            assert_eq!(lines.statements.as_slice(), [1, 2, 3]);
+            assert_eq!(lines.return_line, 3);
+            let bad = format!("local x=1{sep}return (");
+            assert!(parse(bad.as_bytes()).unwrap_err().contains("chunk:2:"));
+        }
+        Ok(())
+    }
 
     #[test]
     fn literal_identity_survives_promotion_and_nested_functions() -> Parsed<()> {

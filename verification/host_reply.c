@@ -25,6 +25,7 @@ static int shape(int64_t tag, int64_t value, int64_t length) {
     if (tag == 201) return value >= 0 && value <= (length ? 2 : 5);
     if (tag == 202) return value >= 0 && value <= 8 && length == 8;
     if (tag == 204) return value == length;
+    if (tag == 212) return !length && value > 0 && value <= 1000000;
     if (tag == 211) return length == 8 && value >= -1 && value <= 1024 && value != 0;
     if (tag == 206) return value >= 0 && length == 8;
     return 0;

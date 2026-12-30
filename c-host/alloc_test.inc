@@ -1449,6 +1449,63 @@ static void captured_error_slots(void) {
     lua_close(L);
 }
 
+static int failing_operation;
+
+static int fail_with_operands(lua_State *L) {
+    lua_pushinteger(L,42);
+    lua_pushnil(L);
+    switch (failing_operation) {
+    case 0: lua_arith(L,LUA_OPADD); break;
+    case 1: lua_arith(L,LUA_OPUNM); break;
+    case 2: lua_concat(L,2); break;
+    case 3: lua_gettable(L,-2); break;
+    case 4: lua_pushinteger(L,3); lua_settable(L,-3); break;
+    case 5: lua_getfield(L,1,"test"); break;
+    case 6: lua_setfield(L,1,"test"); break;
+    case 7: lua_geti(L,1,3); break;
+    case 8: lua_seti(L,1,3); break;
+    case 9:
+        lua_newtable(L);
+        lua_pushnil(L);
+        lua_pushinteger(L,5);
+        lua_rawset(L,3);
+        break;
+    case 10:
+        lua_newtable(L);
+        lua_pushliteral(L,"missing");
+        lua_next(L,3);
+        break;
+    }
+    abort();
+}
+
+static void preserved_operands(lua_State *L) {
+    static const int counts[]={4,5,4,4,5,5,5,4,4,7,6};
+    for (size_t i=0; i<sizeof counts/sizeof counts[0]; ++i) {
+        failing_operation=(int)i;
+        lua_State *t=lua_newthread(L);
+        lua_pushcfunction(t,fail_with_operands);
+        int n=-1;
+        assert(lua_resume(t,L,0,&n)==LUA_ERRRUN);
+        assert(n==counts[i] && lua_gettop(t)==n);
+        assert(lua_tointeger(t,1)==42 && lua_isnil(t,2));
+        assert(lua_isstring(t,-1) && lua_rawequal(t,-1,-2));
+        if (i==1) assert(lua_isnil(t,3));
+        if (i==4) assert(lua_tointeger(t,3)==3);
+        if (i==5 || i==6) assert(!strcmp(lua_tostring(t,3),"test"));
+        if (i==9) assert(lua_istable(t,3) && lua_isnil(t,4) && lua_tointeger(t,5)==5);
+        if (i==10) assert(lua_istable(t,3) && !strcmp(lua_tostring(t,4),"missing"));
+        lua_pop(L,1);
+    }
+    lua_newtable(L);
+    lua_pushinteger(L,77);
+    lua_seti(L,-2,LUA_MININTEGER);
+    assert(lua_geti(L,-1,LUA_MININTEGER)==LUA_TNUMBER && lua_tointeger(L,-1)==77);
+    lua_rawseti(L,-2,LUA_MAXINTEGER);
+    assert(lua_rawgeti(L,-1,LUA_MAXINTEGER)==LUA_TNUMBER && lua_tointeger(L,-1)==77);
+    lua_pop(L,2);
+}
+
 static void native_error_frames(void) {
     lua_State *L=luaL_newstate();
     assert(L);
@@ -3182,6 +3239,48 @@ static void direct_child_call(void) {
     assert(lua_pushthread(main) && lua_tothread(main,-1)==main);
     lua_close(main);
 }
+typedef struct { StartupLedger ledger; int fail, step, calls; } FinalLedger;
+static void *final_alloc(void *ud,void *p,size_t old,size_t size) {
+    FinalLedger *log=ud;
+    if (log->fail && (size==64 || size==1040) && ++log->step==log->fail)
+        return NULL;
+    return startup_alloc(&log->ledger,p,old,size);
+}
+static int final_check(lua_State *L) {
+    void *ud;
+    lua_getallocf(L,&ud);
+    FinalLedger *log=ud;
+    assert(log->ledger.bytes==5569);
+    log->calls++;
+    return 0;
+}
+static void final_layout(int fail) {
+    FinalLedger log={0};
+    lua_State *L=lua_newstate(final_alloc,&log,1);
+    assert(L);
+    lua_gc(L,LUA_GCSTOP);
+    lua_newtable(L);
+    lua_newtable(L);
+    lua_pushcfunction(L,final_check);
+    lua_setfield(L,-2,"__gc");
+    lua_setmetatable(L,-2);
+    lua_pop(L,1);
+    assert(log.ledger.bytes==5121);
+    if (fail) {
+        log.fail=fail;
+        lua_gc(L,LUA_GCCOLLECT);
+        assert(!log.calls && log.step==fail);
+        assert(log.ledger.bytes==5121+64*(size_t)(fail-1));
+        assert(reported_bytes(L)==log.ledger.bytes);
+        log.fail=0;
+    }
+    lua_gc(L,LUA_GCCOLLECT);
+    assert(log.calls==1 && reported_bytes(L)==5569 && log.ledger.bytes==5569);
+    lua_gc(L,LUA_GCCOLLECT);
+    assert(log.calls==1 && reported_bytes(L)==5385 && log.ledger.bytes==5385);
+    lua_close(L);
+    assert(!log.ledger.bytes);
+}
 static void frame_layout(int child) {
     StartupLedger log={0};
     lua_State *L=lua_newstate(startup_alloc,&log,1);
@@ -3218,6 +3317,7 @@ static void state_layout(void) {
 }
 static void alloc_test(void) {
     state_layout();
+    for (int fail=0;fail<=3;fail++) final_layout(fail);
     frame_layout(0);
     frame_layout(1);
     direct_child_call();
@@ -3261,6 +3361,7 @@ static void alloc_test(void) {
     cleared_error_stack(L);
     captured_error_slots();
     native_error_frames();
+    preserved_operands(L);
     failed_register_frames(L);
     deferred_closing(L);
     deferred_nested_closing(L,0);

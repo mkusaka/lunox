@@ -2204,9 +2204,10 @@ verus! {
 
     // BEGIN C NEXT
     // "next" => {
-    //     let key = s.pop()?;
+    //     let key = s.get(-1);
     //     // Raw C operations do not introduce call or return hooks.
     //     let r = self.native("next", vec![x, key])?;
+    //     s.pop()?;
     //     if at(&r, 0) != Nil {
     //         n = 1;
     //         s.values.extend(r)

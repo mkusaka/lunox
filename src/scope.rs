@@ -1,25 +1,35 @@
 //! Lexical lookups and captures. A main chunk starts with just _ENV,
-//! and many nested functions have zero or one upvalue. Keep that case
-//! inline, promoting only when a second distinct name becomes visible.
+//! and a first local or second upvalue can share the same inline space
+//! as a HashMap header on 64-bit targets.
 use super::{HashMap, Rc, RefCell, Slot, Value};
+
+type Binding = (Rc<str>, Slot);
 
 #[derive(Clone, Default)]
 pub(super) enum Scope {
     #[default]
     Empty,
-    Single(Rc<str>, Slot),
+    Single(Binding),
+    Pair([Binding; 2]),
     Many(HashMap<Rc<str>, Slot>),
 }
 
 impl Scope {
     pub(super) fn environment(value: Value) -> Self {
-        Self::Single(Rc::from("_ENV"), Rc::new(RefCell::new(value)))
+        Self::Single((Rc::from("_ENV"), Rc::new(RefCell::new(value))))
     }
 
     pub(super) fn get_key_value(&self, name: &str) -> Option<(&Rc<str>, &Slot)> {
         match self {
             Self::Empty => None,
-            Self::Single(key, slot) => (key.as_ref() == name).then_some((key, slot)),
+            Self::Single((key, slot)) => (key.as_ref() == name).then_some((key, slot)),
+            Self::Pair([first, second]) => {
+                if second.0.as_ref() == name {
+                    Some((&second.0, &second.1))
+                } else {
+                    (first.0.as_ref() == name).then_some((&first.0, &first.1))
+                }
+            }
             Self::Many(map) => map.get_key_value(name),
         }
     }
@@ -34,11 +44,13 @@ impl Scope {
 
     pub(super) fn insert(&mut self, name: Rc<str>, slot: Slot) {
         match self {
-            Self::Empty => *self = Self::Single(name, slot),
-            Self::Single(key, old) if *key == name => *old = slot,
-            Self::Single(key, old) => {
-                let previous = (Rc::clone(key), Rc::clone(old));
-                *self = Self::Many(HashMap::from([previous, (name, slot)]));
+            Self::Empty => *self = Self::Single((name, slot)),
+            Self::Single((key, old)) if *key == name => *old = slot,
+            Self::Single(first) => *self = Self::Pair([first.clone(), (name, slot)]),
+            Self::Pair([first, _]) if first.0 == name => first.1 = slot,
+            Self::Pair([_, second]) if second.0 == name => second.1 = slot,
+            Self::Pair([first, second]) => {
+                *self = Self::Many(HashMap::from([first.clone(), second.clone(), (name, slot)]));
             }
             Self::Many(map) => {
                 map.insert(name, slot);
@@ -48,7 +60,13 @@ impl Scope {
 
     pub(super) fn remove(&mut self, name: &str) {
         match self {
-            Self::Single(key, _) if key.as_ref() == name => *self = Self::Empty,
+            Self::Single((key, _)) if key.as_ref() == name => *self = Self::Empty,
+            Self::Pair([first, second]) if first.0.as_ref() == name => {
+                *self = Self::Single(second.clone())
+            }
+            Self::Pair([first, second]) if second.0.as_ref() == name => {
+                *self = Self::Single(first.clone())
+            }
             Self::Many(map) => {
                 map.remove(name);
             }
@@ -60,17 +78,22 @@ impl Scope {
         match self {
             Self::Empty => 0,
             Self::Single(..) => 1,
+            Self::Pair(..) => 2,
             Self::Many(map) => map.len(),
         }
     }
 
     fn entries(&self) -> impl Iterator<Item = (&Rc<str>, &Slot)> {
-        let (single, many) = match self {
-            Self::Empty => (None, None),
-            Self::Single(name, slot) => (Some((name, slot)), None),
-            Self::Many(map) => (None, Some(map)),
+        let (inline, many) = match self {
+            Self::Empty => (&[][..], None),
+            Self::Single(one) => (std::slice::from_ref(one), None),
+            Self::Pair(pair) => (pair.as_slice(), None),
+            Self::Many(map) => (&[][..], Some(map)),
         };
-        single.into_iter().chain(many.into_iter().flatten())
+        inline
+            .iter()
+            .map(|(key, slot)| (key, slot))
+            .chain(many.into_iter().flatten())
     }
 
     pub(super) fn keys(&self) -> impl Iterator<Item = &Rc<str>> {
@@ -136,7 +159,7 @@ mod tests {
     fn lexical_index_tracks_shared_cells_through_shadowing_and_promotion() {
         let mut scope = Scope::default();
         let mut model = HashMap::new();
-        for name in ["x", "x", "x", "_ENV", "y", "z", "_ENV"] {
+        for name in ["x", "x", "x", "_ENV", "x", "_ENV", "y", "z", "_ENV"] {
             let key: Rc<str> = Rc::from(name);
             let slot = Rc::new(RefCell::new(Value::Int(model.len() as i64)));
             scope.insert(key.clone(), slot.clone());
@@ -144,6 +167,10 @@ mod tests {
             assert_eq!(scope.len(), model.len());
             if model.len() == 1 {
                 assert!(matches!(scope, Scope::Single(..)));
+            } else if model.len() == 2 {
+                assert!(matches!(scope, Scope::Pair(..)));
+            } else {
+                assert!(matches!(scope, Scope::Many(..)));
             }
             let mut copy: Scope = scope
                 .entries()
@@ -157,6 +184,12 @@ mod tests {
             }
             copy.remove(name);
             assert!(!copy.contains_key(name));
+            assert_eq!(copy.len() + 1, model.len());
+            for (other, slot) in &model {
+                if other.as_ref() != name {
+                    assert!(Rc::ptr_eq(&copy[other.as_ref()], slot));
+                }
+            }
             assert!(scope.contains_key(name));
         }
     }

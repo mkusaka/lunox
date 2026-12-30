@@ -220,6 +220,32 @@ fn digit(byte: u8) -> Option<u32> {
     char::from(byte).to_digit(16)
 }
 
+// A literal run ends at a delimiter, an escape or a physical newline.
+// Long brackets have no escapes, so both stop bytes are ']'.
+#[inline]
+fn literal_run(bytes: &[u8], delimiter: u8, escape: u8) -> usize {
+    bytes
+        .iter()
+        .position(|&b| b == delimiter || b == escape || matches!(b, b'\r' | b'\n'))
+        .unwrap_or(bytes.len())
+}
+
+#[cfg(kani)]
+#[kani::proof]
+#[kani::unwind(10)]
+fn literal_run_stops_at_the_first_control_byte() {
+    let bytes: [u8; 8] = kani::any();
+    let delimiter: u8 = kani::any();
+    let escape: u8 = kani::any();
+    let n = literal_run(&bytes, delimiter, escape);
+    assert!(n <= bytes.len());
+    let j: usize = kani::any();
+    if j < bytes.len() && j <= n {
+        let b = bytes[j];
+        assert_eq!(j == n, b == delimiter || b == escape || b == 10 || b == 13);
+    }
+}
+
 impl Scanner<'_> {
     #[cold]
     fn diagnostic(&self, message: &str) -> String {
@@ -349,6 +375,11 @@ impl Scanner<'_> {
         self.newline();
         let mut bytes = Vec::new();
         loop {
+            let n = literal_run(self.rest, b']', b']');
+            if !comment {
+                bytes.extend_from_slice(&self.rest[..n]);
+            }
+            self.rest = &self.rest[n..];
             if self.rest.starts_with(b"]")
                 && self.rest[1..].starts_with(&rest[..equals])
                 && self.rest.get(equals + 1) == Some(&b']')
@@ -374,54 +405,70 @@ impl Scanner<'_> {
     fn quoted(&mut self, quote: u8) -> Result<Vec<u8>, &'static str> {
         let mut bytes = Vec::new();
         loop {
-            if matches!(self.peek(), Some(b'\n' | b'\r')) {
+            let n = literal_run(self.rest, quote, b'\\');
+            let (plain, rest) = self.rest.split_at(n);
+            self.rest = rest;
+            if self.take(quote) {
+                if bytes.is_empty() {
+                    return Ok(plain.to_vec());
+                }
+                bytes.extend_from_slice(plain);
+                return Ok(bytes);
+            }
+            if !self.take(b'\\') {
                 return Err("unfinished string");
             }
-            match self.pop().ok_or("unfinished string")? {
-                b if b == quote => return Ok(bytes),
-                b'\\' if self.newline() => bytes.push(b'\n'),
-                b'\\' => match self.pop().ok_or("unfinished escape")? {
-                    b'a' => bytes.push(7),
-                    b'b' => bytes.push(8),
-                    b'f' => bytes.push(12),
-                    b'n' => bytes.push(b'\n'),
-                    b'r' => bytes.push(b'\r'),
-                    b't' => bytes.push(b'\t'),
-                    b'v' => bytes.push(11),
-                    b @ (b'\\' | b'\'' | b'"') => bytes.push(b),
-                    b'z' => self.skip_space(),
-                    b'x' => {
-                        let hi = self
-                            .pop()
-                            .and_then(digit)
-                            .ok_or("hexadecimal digit expected")?;
-                        let lo = self
-                            .pop()
-                            .and_then(digit)
-                            .ok_or("hexadecimal digit expected")?;
-                        bytes.push((hi * 16 + lo) as u8);
-                    }
-                    b'u' => self.unicode(&mut bytes)?,
-                    b @ b'0'..=b'9' => {
-                        let mut n = u16::from(b - b'0');
-                        for _ in 0..2 {
-                            if let Some(d @ b'0'..=b'9') = self.peek() {
-                                n = n * 10 + u16::from(d - b'0');
-                                self.pop();
-                            }
-                        }
-                        let Ok(value) = u8::try_from(n) else {
-                            // Lua's esccheck saves the lookahead after the digits.
-                            self.pop();
-                            return Err("decimal escape too large");
-                        };
-                        bytes.push(value);
-                    }
-                    _ => return Err("invalid escape sequence"),
-                },
-                b => bytes.push(b),
+            bytes.extend_from_slice(plain);
+            if self.newline() {
+                bytes.push(b'\n');
+            } else {
+                self.escape(&mut bytes)?;
             }
         }
+    }
+
+    #[inline(never)]
+    fn escape(&mut self, bytes: &mut Vec<u8>) -> Result<(), &'static str> {
+        match self.pop().ok_or("unfinished escape")? {
+            b'a' => bytes.push(7),
+            b'b' => bytes.push(8),
+            b'f' => bytes.push(12),
+            b'n' => bytes.push(b'\n'),
+            b'r' => bytes.push(b'\r'),
+            b't' => bytes.push(b'\t'),
+            b'v' => bytes.push(11),
+            b @ (b'\\' | b'\'' | b'"') => bytes.push(b),
+            b'z' => self.skip_space(),
+            b'x' => {
+                let hi = self
+                    .pop()
+                    .and_then(digit)
+                    .ok_or("hexadecimal digit expected")?;
+                let lo = self
+                    .pop()
+                    .and_then(digit)
+                    .ok_or("hexadecimal digit expected")?;
+                bytes.push((hi * 16 + lo) as u8);
+            }
+            b'u' => self.unicode(bytes)?,
+            b @ b'0'..=b'9' => {
+                let mut n = u16::from(b - b'0');
+                for _ in 0..2 {
+                    if let Some(d @ b'0'..=b'9') = self.peek() {
+                        n = n * 10 + u16::from(d - b'0');
+                        self.pop();
+                    }
+                }
+                let Ok(value) = u8::try_from(n) else {
+                    // Lua's esccheck saves the lookahead after the digits.
+                    self.pop();
+                    return Err("decimal escape too large");
+                };
+                bytes.push(value);
+            }
+            _ => return Err("invalid escape sequence"),
+        }
+        Ok(())
     }
 
     // Lua accepts the original UTF-8 range up to 31 bits, including surrogates.
@@ -794,6 +841,29 @@ mod tests {
                 Eof
             ])
         );
+    }
+
+    #[test]
+    fn literal_runs_keep_binary_data_and_exact_delimiters() {
+        let plain = b"\x00\xffabc".repeat(2048);
+        let mut source = vec![b'\''];
+        source.extend_from_slice(&plain);
+        source.extend_from_slice(
+            b"' --[==[x]=]y]==]\r\n[=[one]]two\r\nthree]=] \"a\\\r\nb\\z  \rc\"",
+        );
+        let mut lines = Vec::new();
+        let tokens = super::lex_with_lines(&source, |line| lines.push(line)).unwrap();
+        assert_eq!(
+            tokens,
+            [
+                Bytes(plain),
+                Bytes(b"one]]two\nthree".to_vec()),
+                Bytes(b"a\nbc".to_vec()),
+                Eof
+            ]
+        );
+        assert_eq!(lines, [1, 2, 3, 5]);
+        assert!(lex(b"'run\nnext'").unwrap_err().ends_with("near ''run'"));
     }
 
     #[test]

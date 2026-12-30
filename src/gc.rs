@@ -637,6 +637,11 @@ impl Lua {
             self.finalizers.order.extend(pending);
             return;
         }
+        #[cfg(feature = "c-host")]
+        if !self.reserve_host_finalizers().unwrap_or(false) {
+            self.finalizers.order.extend(pending);
+            return;
+        }
         let original = self.pending_error.take();
         let busy = begin_finalization(&mut self.finalizers.busy, &mut self.debug_state.busy);
         let mut exit = None;

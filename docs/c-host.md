@@ -403,6 +403,12 @@ and control flow through callbacks.
   Ordinary native callbacks reuse 64-byte call records per thread.
   An explicit full collection visits each surviving thread, keeps
   its first unused record and frees every second unused record.
+  When an explicit C collection reaches pending finalizers, the client
+  reserves two spare call records and at least 40 free stack slots.
+  Failure defers the batch and preserves successful allocations. The
+  allocator test refuses each of the three allocations in turn and
+  checks the next two collections. This covers the explicit collector
+  path. Automatic collections and shutdown have separate entry points.
   A direct call on a child selects its callback pointer, running thread
   and debug state, and restores the caller on success or error.
   During the call, the child can read and write the parent's C stack
@@ -427,6 +433,9 @@ and control flow through callbacks.
   reset exposes the failed function as the error object.
   Failed arithmetic, indexing and call instructions can expose the
   register frame and an operand description below the error.
+  C arithmetic, concatenation and table operations retain the failing
+  operands until the operation succeeds. Integer-key access passes the
+  key separately, without adding it to the visible stack.
   A failed `error` or `assert` retains the thrown value, plus the
   original text when Lua adds a source location.
   Pending closers in those frames run on reset and

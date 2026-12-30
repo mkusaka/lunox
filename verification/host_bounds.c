@@ -136,6 +136,18 @@ static void check_stack(void) {
     assert(bytes >= 80 && bytes <= UINT32_MAX);
     assert(stack_slots(bytes) == slots);
     size_t top=arbitrary_size(), limit=arbitrary_size();
+    size_t reserve=finalizer_slots(top,slots);
+    assert((reserve!=0)==(top<=999960));
+    if (reserve) {
+        assert(reserve>=slots && reserve<=1000000 && reserve>=top+40);
+        assert((reserve==slots)==(top+40<=slots));
+        if (reserve>slots) {
+            size_t grown=slots+(slots>>1);
+            if (grown>1000000) grown=1000000;
+            assert(reserve==(grown>top+40 ? grown : top+40));
+        }
+        assert(stack_slots(stack_bytes(reserve))==reserve);
+    }
     size_t target=shrink_slots(slots,top,limit);
     if (target) {
         assert(target>=44 && target<slots && target>top && target>limit);

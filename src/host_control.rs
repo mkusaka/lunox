@@ -3,6 +3,34 @@ use super::{ApiStack, Lua, Reply, Result, Value, Values, bytes, send};
 use Value::{Bool, Bytes, Float, Int};
 
 impl Lua {
+    // No recursive API request while the client holds a partial reservation.
+    // A failed second allocation still leaves the first spare available.
+    pub(in crate::vm) fn reserve_host_finalizers(&mut self) -> Result<bool> {
+        let Some(peer) = &mut self.peer else {
+            return Ok(true);
+        };
+        let Some(top) = peer.gc_top else {
+            return Ok(true);
+        };
+        if top > 1_000_000 {
+            return Ok(false);
+        }
+        send(Reply::ReserveFinalizers, top as i64, &[])?;
+        let (op, stack, frames, data) = super::receive().map_err(|e| e.to_string())?;
+        if !matches!(op.as_str(), "reserved" | "deferred")
+            || !data.is_empty()
+            || !(720..=16_000_080).contains(&stack)
+            || stack % 16 != 0
+            || frames < 0
+            || frames % 64 != 0
+        {
+            return Err("invalid finalizer reservation".into());
+        }
+        peer.stack_bytes
+            .insert(self.threads.current, (stack as usize, frames as usize));
+        Ok(op == "reserved")
+    }
+
     // Each part is a synchronous callback. Keep the argument slots across
     // parts so the callback can inspect the stack and call Lua recursively.
     pub(in crate::vm) fn host_warning(&mut self, parts: Values) -> Result<()> {

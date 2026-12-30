@@ -606,9 +606,9 @@ def check(module, model, name):
                 s.values.truncate(start);
                 s.values.push(value);
             } else {
-                let right = s.pop()?;
-                let left = s.pop()?;
-                s.values.push(self.binary_op("..", left, right)?);
+                let value = self.binary_op("..", s.get(-2), s.get(-1))?;
+                s.values.truncate(s.values.len() - 2);
+                s.values.push(value);
             }
         }
         Ok(())
@@ -2134,6 +2134,16 @@ def check(module, model, name):
         pattern = (r"(?m)^ *(Object::(?:Table|Function)\(id\) => \{|"
                    r"self\.(?:metatables|callbacks|callback_slots|api_closures|byte_functions|threads|readers)"
                    r"\.(?:remove|forget_wrapper)\(&?id\);)$")
+        clear = """                forget_template(&mut self.templates,id);
+                self.metatables.remove(&id);
+                self.readers.remove(id);"""
+        peer = (ROOT / "src/host_api.rs").read_text(encoding="utf8")
+        initial = """            templates: (0..vm.tables.len())
+                .map(|id| id != 0 && id != vm.registry)
+                .collect(),"""
+        if (detach.count(clear) != 1 or peer.count(initial) != 1
+                or peer.count("templates: Vec<bool>,") != 1):
+            raise ValueError("review initial template visibility or clearing order")
         actual = re.findall(pattern, sweep)
         if len(actual) != 9 or actual != re.findall(pattern, detach):
             raise ValueError("review metadata detach dispatch and order")
