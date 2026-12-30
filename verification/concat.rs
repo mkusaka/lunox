@@ -51,4 +51,33 @@ verus! {
             top = right;
         }
     }
+
+    // After the backward scan finds a string run, the VM fills a single
+    // buffer from left to right. The unconsumed suffix is a ghost value.
+    fn grouped(r: &Vec<Vec<u8>>, first: usize, end: usize) -> (out: Vec<u8>)
+        requires first < end <= r.len(),
+        ensures out@ == suffix(r@, first as int, end as int),
+    {
+        let mut out = Vec::<u8>::new();
+        let mut i = first;
+        assert(out@ + suffix(r@, i as int, end as int) == suffix(r@, first as int, end as int));
+        while i < end
+            invariant
+                first <= i <= end <= r.len(),
+                out@ + suffix(r@, i as int, end as int) == suffix(r@, first as int, end as int),
+            decreases end - i,
+        {
+            let ghost rest = suffix(r@, i + 1, end as int);
+            if i + 1 == end {
+                assert(rest == Seq::<u8>::empty());
+                assert(r@[i as int]@ + rest == r@[i as int]@);
+            }
+            assert(suffix(r@, i as int, end as int) == r@[i as int]@ + rest);
+            assert((out@ + r@[i as int]@) + rest == out@ + (r@[i as int]@ + rest));
+            out.extend_from_slice(&r[i]);
+            i += 1;
+        }
+        assert(suffix(r@, end as int, end as int) == Seq::<u8>::empty());
+        out
+    }
 }

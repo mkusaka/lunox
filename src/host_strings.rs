@@ -1,16 +1,17 @@
-//! Find unexported references to a short string at a C request boundary.
-//! Only used when an exported short string loses all known Rc owners.
+//! Visit literal owners at load time and find unexported references
+//! when an exported short string loses all known Rc owners.
 use super::super::{Lua, Value};
 use crate::chunk::{Constant, Proto};
 use crate::compiler::{Block, Expr, Stmt};
 use std::rc::Rc;
 
+type Literal<'a> = dyn FnMut(&[u8], Option<&Rc<Vec<u8>>>) + 'a;
 type Visit<'a> = dyn FnMut(&[u8], Option<*const Vec<u8>>) + 'a;
 
-fn prototype(p: &Proto, visit: &mut Visit<'_>) {
+fn prototype(p: &Proto, visit: &mut Literal<'_>) {
     for k in &p.constants {
         if let Constant::Bytes(text) = k {
-            visit(text, None);
+            visit(text, Some(text));
         }
     }
     if let Some(source) = &p.source {
@@ -29,15 +30,15 @@ fn prototype(p: &Proto, visit: &mut Visit<'_>) {
     }
 }
 
-fn expressions(items: &[Expr], visit: &mut Visit<'_>) {
+fn expressions(items: &[Expr], visit: &mut Literal<'_>) {
     for item in items {
         expression(item, visit);
     }
 }
 
-fn expression(item: &Expr, visit: &mut Visit<'_>) {
+fn expression(item: &Expr, visit: &mut Literal<'_>) {
     match item {
-        Expr::Bytes(text) => visit(text, None),
+        Expr::Bytes(text) => visit(text, Some(text)),
         Expr::Var(name) => visit(name.as_bytes(), None),
         Expr::Unary(_, x) | Expr::Paren(x) => expression(x, visit),
         Expr::Binary(_, x, y, _) | Expr::Index(x, y) => {
@@ -76,7 +77,7 @@ fn expression(item: &Expr, visit: &mut Visit<'_>) {
     }
 }
 
-fn source(body: &Block, visit: &mut Visit<'_>) {
+fn source(body: &Block, visit: &mut Literal<'_>) {
     for statement in body {
         match statement {
             Stmt::Local(names, items)
@@ -125,15 +126,41 @@ fn source(body: &Block, visit: &mut Visit<'_>) {
     }
 }
 
+#[cfg(target_os = "linux")]
+impl Lua {
+    pub(in crate::vm) fn host_loaded_literals(&mut self, id: usize) -> super::Result<()> {
+        if !self.peer.as_ref().is_some_and(|peer| peer.custom_allocator) {
+            return Ok(());
+        }
+        let compiled = self.byte_functions.get(&id).cloned();
+        let closure = self.functions.get(id).and_then(Clone::clone);
+        let mut result = Ok(());
+        let mut charge = |_: &[u8], owner: Option<&Rc<Vec<u8>>>| {
+            if result.is_ok()
+                && let Some(text) = owner
+            {
+                result = self.host_string_handle(text).map(|_| ());
+            }
+        };
+        if let Some(f) = compiled {
+            prototype(&f.proto, &mut charge);
+        } else if let Some(f) = closure {
+            source(&f.body, &mut charge);
+        }
+        result
+    }
+}
+
 pub(super) fn trace(vm: &Lua, visit: &mut Visit<'_>) {
+    let mut trace_text = |text: &[u8], _: Option<&Rc<Vec<u8>>>| visit(text, None);
     for f in vm.byte_functions.values() {
-        prototype(&f.proto, visit);
+        prototype(&f.proto, &mut trace_text);
     }
     for closure in vm.functions.iter().flatten() {
         if let Some(label) = &closure.lines.source {
-            visit(label, None);
+            trace_text(label, None);
         }
-        source(&closure.body, visit);
+        source(&closure.body, &mut trace_text);
     }
     let mut value = |v: &Value| {
         if let Value::Bytes(text) = v {

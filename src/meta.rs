@@ -409,6 +409,52 @@ impl Lua {
         })
     }
 
+    // Join a run of three or more strings in one allocation. Only the
+    // rightmost pair gets empty-string shortcuts. A non-string boundary
+    // stays in place for numeric conversion or a yielding metamethod.
+    pub(super) fn concat_run(
+        &mut self,
+        base: usize,
+        end: usize,
+        read: impl Fn(usize) -> Result<Value>,
+    ) -> Result<Option<(usize, Value)>> {
+        if end - base < 3 {
+            return Ok(None);
+        }
+        let mut start = end;
+        let mut len = 0usize;
+        while start > base {
+            let Value::Bytes(text) = read(start - 1)? else {
+                break;
+            };
+            if start >= end - 1 && text.is_empty() {
+                #[cfg(feature = "c-host")]
+                let external = self.peer.as_ref().is_some_and(|p| p.is_external(&text));
+                #[cfg(not(feature = "c-host"))]
+                let external = false;
+                if !external {
+                    return Ok(None);
+                }
+            }
+            len = len.checked_add(text.len()).ok_or("string length overflow")?;
+            start -= 1;
+        }
+        if end - start < 3 {
+            return Ok(None);
+        }
+        let mut out = crate::stdlib::string_buffer(len, |n| self.test_alloc(n))?;
+        for i in start..end {
+            let Value::Bytes(text) = read(i)? else {
+                return Err("invalid concat operand".into());
+            };
+            out.extend_from_slice(&text);
+        }
+        let value = Value::bytes(out);
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        self.host_string_result(&value)?;
+        Ok(Some((start, value)))
+    }
+
     pub(super) fn prepare_binary(&mut self, op: &str, a: Value, b: Value) -> Result<Operation> {
         let number = |v: &Value| matches!(v, Value::Int(_) | Value::Float(_));
         let stringlike = |v: &Value| number(v) || matches!(v, Value::Bytes(_));

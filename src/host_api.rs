@@ -497,6 +497,12 @@ impl Lua {
             handler.transformed = true;
         }
     }
+    // An external string with the same bytes is a distinct error.
+    fn host_memory_message(&self, message: &Rc<Vec<u8>>) -> bool {
+        message.as_slice() == b"not enough memory"
+            && !self.peer.as_ref().unwrap().is_external(message)
+    }
+
     fn host_finish(
         &mut self,
         s: &mut ApiStack,
@@ -507,8 +513,7 @@ impl Lua {
         // External strings are never interned, even for the same bytes.
         if results < 0
             && let Bytes(message) = s.get(-1)
-            && message.as_slice() == b"not enough memory"
-            && !self.peer.as_ref().unwrap().is_external(&message)
+            && self.host_memory_message(&message)
         {
             self.mark_allocation_error(&message);
         }
@@ -1524,6 +1529,14 @@ impl Lua {
                     n = peer.identity(super::gc::Object::Function(id))?;
                 }
             }
+            "isloadmem" => {
+                if let Bytes(message) = x
+                    && self.host_memory_message(&message)
+                {
+                    self.peer.as_mut().unwrap().allocation_error = std::rc::Weak::new();
+                    n = 1;
+                }
+            }
             "fixedmore" => n = i64::from(crate::chunk::fixed_needs_more(&data)),
             "load" | "loadbuffer" => {
                 let (source, name, mode) = if op == "load" {
@@ -1560,6 +1573,8 @@ impl Lua {
                         let Function(id) = function else {
                             return Err("missing loaded function".into());
                         };
+                        #[cfg(target_os = "linux")]
+                        self.host_loaded_literals(id)?;
                         n = -self
                             .peer
                             .as_mut()

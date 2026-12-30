@@ -109,6 +109,10 @@ and control flow through callbacks.
   the load returns `LUA_ERRMEM` without entering the reader. With a
   custom allocator, guest `load` and `loadfile` report allocation failures
   for the anchor or resulting closure as nil and an error message.
+  Source and binary loads reserve ordinary string literals, including
+  nested function constants, before publishing the function. A reader
+  raising the interned memory message returns `LUA_ERRMEM`. An external
+  string containing the same bytes gives `LUA_ERRRUN`.
   C loaders accept fixed binary mode `B`. A fixed reader can split a
   header, but each instruction array, line array and long string must
   fit within a single reader block. Keep those blocks unchanged while
@@ -281,8 +285,9 @@ and control flow through callbacks.
   empty string preserves the opposite string's address, while an external
   empty string participates in copying. Both interpreter paths and the C
   API request custom-allocator storage for fresh concatenation results
-  before returning. Guest expressions combine pairs from right to left,
-  so intermediate allocation counts can differ from Lua's grouped copies.
+  before returning. Both guest execution paths group adjacent byte strings into
+  one allocation, preserving empty-string shortcuts at the right edge.
+  Numeric conversions can still split a group.
   The same check applies to `luaL_where` and `luaL_traceback`. For threads
   of one state the traceback moves to the caller before this check, so a
   refused allocation raises on the caller and preserves the inspected stack.

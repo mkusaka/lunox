@@ -1007,6 +1007,31 @@ verus! {
         }
     }
 
+    // A stable major and the following minors have the same fixed point.
+    // Assume unchanged roots and edge relation, with all registrations rooted.
+    proof fn stable_string_pass(h:Heap,old_set:ISet<int>,registered:ISet<int>,minor:bool)
+        requires least(h,old_set), registered.subset_of(h.roots),
+        ensures
+            least(if minor {augmented(h,old_set)} else {h},old_set),
+            batch(registered,old_set)==ISet::<int>::empty(),
+            gc_graph::tenured(false,true,old_set)==old_set,
+    {
+        assert(batch(registered,old_set) =~= ISet::<int>::empty()) by {
+            assert forall |v:int| #[trigger] batch(registered,old_set).contains(v) implies false by {
+                if registered.contains(v) {
+                    assert(h.roots.contains(v));
+                    assert(old_set.contains(v));
+                }
+            }
+        }
+        if minor {
+            let next=augmented(h,old_set);
+            assert(next.roots =~= old_set);
+            assert(round(next,old_set) =~= round(h,old_set));
+            assert(least(next,old_set));
+        }
+    }
+
     proof fn complete_pass(h:Heap,universe:Seq<int>,heap:ISet<int>,edges:Edges,start:State)
         requires
             forall |v:int| heap.contains(v) ==> universe.contains(v),

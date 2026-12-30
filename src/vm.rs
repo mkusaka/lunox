@@ -1194,11 +1194,19 @@ impl Lua {
                 for part in parts {
                     values.push(self.one(env, part)?);
                 }
-                let mut result = values.pop().ok_or("empty concat")?;
-                while let Some(left) = values.pop() {
-                    result = self.binary_op("..", left, result)?;
+                while values.len() > 1 {
+                    if let Some((start, value)) =
+                        self.concat_run(0, values.len(), |i| Ok(values[i].clone()))?
+                    {
+                        values.truncate(start);
+                        values.push(value);
+                    } else {
+                        let right = values.pop().ok_or("empty concat")?;
+                        let left = values.pop().ok_or("empty concat")?;
+                        values.push(self.binary_op("..", left, right)?);
+                    }
                 }
-                result
+                values.pop().ok_or("empty concat")?
             }
             Expr::Binary(op, a, b, lines) => {
                 if let Some((op, _)) = lines {
@@ -2348,7 +2356,10 @@ impl Lua {
                 // A text chunk has one _ENV upvalue. A dumped function
                 // can have any number, including none.
                 let slots = self.byte_functions.get(id).map_or(1, |f| f.upvalues.len());
-                if let Err(error) = self.host_new_closure(*id, slots) {
+                if let Err(error) = self
+                    .host_new_closure(*id, slots)
+                    .and_then(|()| self.host_loaded_literals(*id))
+                {
                     return self.reader_error(error, saved);
                 }
             }

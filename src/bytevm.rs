@@ -952,6 +952,18 @@ impl Lua {
                 CloseAction::Continue => {}
             }
             if let Some((start, end)) = r.concat.take() {
+                if end - start > 2
+                    && let Some((first, value)) = self.concat_run(start, end, |i| r.read(i))?
+                {
+                    if let Value::Bytes(data) = &value {
+                        self.collector.charge(data.len().saturating_add(24));
+                    }
+                    r.write(first, value)?;
+                    if first > start {
+                        r.concat = Some((start, first + 1));
+                    }
+                    continue;
+                }
                 let (left, right, more) = concat_pair(start, end);
                 if more {
                     r.concat = Some((start, right));

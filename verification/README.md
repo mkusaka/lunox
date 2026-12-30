@@ -697,7 +697,13 @@ after eight minors and the full-collection reset. The transition models
 to the ordinary mark snapshot via `gc_graph::tenured`. In `mark.rs`,
 `tenure_after_atomic` shows that a minor preserves prior old roots and that
 pending finalizers cannot enter that snapshot. The checker pins the ordering
-of tenure and finalizer discovery. The graph and comparison assumptions
+of tenure and finalizer discovery. For the stable string loop, a fixed graph
+with every registered finalizer rooted gives the same least mark set on
+either pass. With that cardinality as the base, `stable_checkpoint` resets
+debt, preserves the old set and schedules a major exactly at count eight.
+The checker expands the two arguments read before mutably borrowing the
+collector. These results assume the fast path established stability.
+The graph and comparison assumptions
 still require a faithful projection of runtime objects.
 
 Run `verus --crate-type lib verification/bitmap.rs` to verify the executable
@@ -930,6 +936,17 @@ compares two executable helpers with [string_call.rs](../src/string_call.rs).
   or repeated ASCII upper or lower conversion. Reversing twice restores
   every byte. Applying either case conversion twice has the same effect
   as applying it once.
+
+The collector model checks the production `threshold`, `due` and
+`charges_until_due` methods with the pending queue represented by a vector
+of indices. A pending sweep has a minimum threshold of one. Otherwise the
+threshold is at least 1,024 and uses the selected policy ratio after both
+saturating multiplications. The ordinary `step_quota` uses the native
+`usize` cast on a positive request and a minimum of one unit. The checker
+pins its use in `gc_step`, including the zero-parameter incremental bypass.
+`percent_ceiling` computes the least integer covering the scaled amount
+without overflowing at the maximum input. Kani separately compares it
+with the standard library's `div_ceil(100)`.
 
 The debt model checks that one saturating charge for the batch equals
 charging after each visit. Given a positive cost, debt below a fixed
@@ -1379,8 +1396,11 @@ suffix advances a bounded rank and yields the value at its own key.
 Deleting the current key preserves the successor, weak sweeps preserve
 the cursor position, and live keys remain valid cursors after migration.
 These results assume unique sparse keys and no live sparse duplicate
-inside the reserved array. The proof checks that routing survives
-writes within a reservation and arbitrary sweeps. The checker pins the
+inside the materialized array prefix. A direct append can extend the
+allocation over an existing sparse key. Its sparse slot takes precedence
+over the uninitialized suffix, even after deletion. The stronger routing
+invariant for the entire allocation survives writes within a reservation
+and arbitrary sweeps. The checker pins the
 table scan and the two Lua and C entry paths. `iteration.lua` and
 `mutation_cursors` exercise integer and fractional cursors, raw deletion,
 growth, and weak collection. Lua does not specify hash iteration order
@@ -1522,7 +1542,11 @@ CONCAT on two or more byte strings. For any valid starting window the
 result in each destination slot equals the concatenation of the original
 suffix beginning there. Other slots are unchanged. The checker compares
 the runtime `concat_pair` body used to choose the operands, destination
-and continuation. The proof uses vectors for strings and assumes successful
+and continuation on the pairwise path. The grouped path instead
+writes only the first slot. The `grouped` loop proves that copying a
+selected run forward into a single buffer yields the same suffix at
+that slot. Selection of the run and preservation of register lifetimes
+are separate obligations. The proof uses vectors for strings and assumes successful
 allocation. The actual reference-counted representation, conversion of
 numbers, hooks, collection, yielding and `__concat` are outside this model.
 

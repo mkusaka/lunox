@@ -2051,15 +2051,19 @@ verus! {
     //     let (array, sparse) = match key {
     //         None => (0, 0),
     //         Some(k) => {
-    //             if let Some(start) =
-    //                 array_resume(Self::offset(&k), self.array.capacity(), self.array.len())
-    //             {
-    //                 (start, 0)
+    //             let offset = Self::offset(&k);
+    //             let prefix = self.array.len();
+    //             if let Some(i) = offset.filter(|&i| i < prefix) {
+    //                 (i + 1, 0)
+    //             } else if let Some(i) = self.sparse_slot(&k) {
+    //                 // A direct append can grow the array allocation over
+    //                 // a still-sparse integer. Resume after its actual slot,
+    //                 // including when the current entry has been deleted.
+    //                 (prefix, i + 1)
     //             } else {
-    //                 (
-    //                     self.array.len(),
-    //                     self.sparse_slot(&k).ok_or("invalid key to 'next'")? + 1,
-    //                 )
+    //                 let start = array_resume(offset, self.array.capacity(), prefix)
+    //                     .ok_or("invalid key to 'next'")?;
+    //                 (start, 0)
     //             }
     //         }
     //     };
@@ -2136,12 +2140,12 @@ verus! {
     spec fn resume(t:Mixed,cap:nat,cursor:Option<Key>) -> Option<Start> {
         match cursor {
             None => Some((0,0)),
-            Some(k) => if 0<=offset(k)<cap {
-                let index=if offset(k)<t.array.len() { offset(k)+1 } else { t.array.len() as int };
-                Some((index,0))
+            Some(k) => if dense(t,k) {
+                Some((offset(k)+1,0))
             } else {
                 match find(build(t.sparse.keys),k) {
                     Some(i)=>Some((t.array.len() as int,i+1)),
+                    None if 0<=offset(k)<cap=>Some((t.array.len() as int,0)),
                     None=>None,
                 }
             },
@@ -2200,10 +2204,9 @@ verus! {
     }
 
     // Deleting the current key changes only an already traversed slot.
-    // For an index in the empty suffix, the absence of a live sparse
-    // duplicate means that there is nothing to delete.
+    // A sparse cursor may fall in spare array capacity after growth.
     proof fn delete_cursor(t:Mixed,cap:nat,k:Key,start:Start)
-        requires routed(t,cap),resume(t,cap,Some(k))==Some(start),
+        requires coherent(t),t.array.len()<=cap,resume(t,cap,Some(k))==Some(start),
         ensures ({
             let next=modify(t,k,None,0);
             resume(next,cap,Some(k))==Some(start) && successor(next,start)==successor(t,start)
@@ -2221,15 +2224,8 @@ verus! {
             index_refines_scan(s.keys,k);
             if build(s.keys).contains_key(k) {
                 let j=build(s.keys)[k];
-                if 0<=offset(k)<cap {
-                    deferred_read(s,k);
-                    assert(observe(s,k).is_none());
-                    assert(s.values[j].is_none());
-                    assert(s.values.update(j,None) =~= s.values);
-                } else {
-                    seek_after_update(s.values,start.1,j);
-                    if let Some(i)=seek(s.values,start.1) { assert(s.values[i]==next.sparse.values[i]); }
-                }
+                seek_after_update(s.values,start.1,j);
+                if let Some(i)=seek(s.values,start.1) { assert(s.values[i]==next.sparse.values[i]); }
             }
         }
     }
@@ -2270,7 +2266,8 @@ verus! {
     // without new insertions cannot loop or yield the same key twice.
     proof fn progress(t:Mixed,cap:nat,start:Start,k:Key,v:int)
         requires
-            routed(t,cap),0<=start.0<=t.array.len(),0<=start.1<=t.sparse.values.len(),
+            coherent(t),t.array.len()<=cap,cap<=i64::MAX,
+            0<=start.0<=t.array.len(),0<=start.1<=t.sparse.values.len(),
             start.1==0 || start.0==t.array.len(),
             successor(t,start)==Some((k,v)),
         ensures
@@ -2293,7 +2290,7 @@ verus! {
                 if let Some(j)=seek(t.sparse.values,start.1) {
                     locate_slot(t.sparse,j);
                     assert(observe(t.sparse,k).is_some());
-                    assert(!(0<=offset(k)<cap));
+                    assert(!dense(t,k));
                 }
             },
         }

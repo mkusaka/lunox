@@ -1509,6 +1509,52 @@ static void load_anchors(lua_State *L, Ledger *state) {
     lua_pop(L,1);
 }
 
+static const char *memory_reader(lua_State *L, void *external, size_t *n) {
+    static const char message[]="not enough memory";
+    *n=0;
+    if (external) lua_pushexternalstring(L,message,sizeof(message)-1,NULL,NULL);
+    else lua_pushliteral(L,"not enough memory");
+    lua_error(L);
+    return NULL;
+}
+
+static void load_literals(lua_State *L, Ledger *state) {
+    static const char source[]=
+        "return function() return 'abcdefghijklmnopqrstuvwxyz\\0000123456789ABCDEF' end";
+    static const char expected[]="abcdefghijklmnopqrstuvwxyz\0000123456789ABCDEF";
+    assert(!lua_gettop(L));
+    assert(!luaL_loadbufferx(L,source,sizeof(source)-1,"=literal","t"));
+    ConstructorChunk chunk={0};
+    assert(!lua_dump(L,save_constructor,&chunk,1));
+    lua_pop(L,1);
+    lua_gc(L,LUA_GCCOLLECT);
+    for (int binary=0;binary<=1;binary++) {
+        const char *input=binary ? chunk.bytes : source;
+        size_t len=binary ? chunk.used : sizeof(source)-1;
+        state->reject_tag=LUA_TSTRING;
+        int status=luaL_loadbufferx(L,input,len,"=literal",binary?"b":"t");
+        state->reject_tag=0;
+        assert(status==LUA_ERRMEM && lua_gettop(L)==1);
+        assert(!strcmp(lua_tostring(L,-1),"not enough memory"));
+        lua_pop(L,1);
+        assert(!luaL_loadbufferx(L,input,len,"=literal",binary?"b":"t"));
+        lua_call(L,0,1);
+        lua_gc(L,LUA_GCCOLLECT);
+        lua_call(L,0,1);
+        state->reject=1;
+        size_t n;
+        const char *result=lua_tolstring(L,-1,&n);
+        assert(result && n==sizeof(expected)-1 && !memcmp(result,expected,n));
+        state->reject=0;
+        lua_pop(L,1);
+        lua_gc(L,LUA_GCCOLLECT);
+    }
+    assert(lua_load(L,memory_reader,NULL,"=reader","t")==LUA_ERRMEM);
+    lua_pop(L,1);
+    assert(lua_load(L,memory_reader,state,"=reader","t")==LUA_ERRRUN);
+    lua_pop(L,1);
+}
+
 static void load_quotas(lua_State *L, Ledger *state) {
     assert(lua_gettop(L)==0);
     lua_pushinteger(L,79);
@@ -1863,6 +1909,33 @@ static void startup_quota(void) {
     assert(!state.live);
 }
 
+/* A single CONCAT has one long output and no allocated suffixes. */
+static void grouped_concat_quota(void) {
+    Ledger state={0};
+    lua_State *L=lua_newstate(tracked_alloc,&state,1);
+    assert(L && !luaL_loadstring(L,"local a,b,c,d=...; return a..b..c..d"));
+    ConstructorChunk chunk={0};
+    assert(!lua_dump(L,save_constructor,&chunk,1));
+    assert(!luaL_loadbufferx(L,chunk.bytes,chunk.used,"=group","b"));
+    lua_pushcfunction(L,concatenate);
+    static const char part[]="0123456789abcdefghij\0klmnopqrstuvwxyzABCDEFGHIJ";
+    size_t width=sizeof(part)-1;
+    lua_pushlstring(L,part,width);
+    for (int index=1;index<=3;index++) {
+        lua_pushvalue(L,index);
+        for (int i=0;i<4;i++) lua_pushvalue(L,4);
+        size_t before=state.string_calls;
+        assert(!lua_pcall(L,4,1,0));
+        size_t n=0;
+        const char *out=lua_tolstring(L,5,&n);
+        assert(out && n==4*width && state.string_calls==before+1);
+        for (int i=0;i<4;i++) assert(!memcmp(out+i*width,part,width));
+        lua_pop(L,1);
+    }
+    lua_close(L);
+    assert(!state.live);
+}
+
 static void guest_concat_quota(void) {
     static const char data[]="abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
     Ledger state={0};
@@ -2133,6 +2206,7 @@ static void guest_load_quotas(lua_State *L, Ledger *state) {
 }
 
 static void native_string_quota(void) {
+    grouped_concat_quota();
     guest_concat_quota();
     Ledger state={0};
     lua_State *L=lua_newstate(tracked_alloc,&state,1);
@@ -2269,6 +2343,7 @@ static void alloc_test(void) {
     diagnostic_quota(L, &state);
     cached_api_strings(L, &state);
     stack_quotas(L, &state);
+    load_literals(L, &state);
     load_quotas(L, &state);
     lua_pushcfunction(L, ordinary_strings);
     int ordinary = lua_pcall(L, 0, 0, 0);

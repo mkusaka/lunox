@@ -211,3 +211,116 @@ verus! {
         out
     }
 }
+
+verus! {
+    spec fn ceil_percent(n:int) -> int {
+        (n+99)/100
+    }
+
+    fn percent_ceiling(value: usize) -> (out: usize)
+        ensures
+            out==ceil_percent(value as int),
+            out==0 <==> value==0,
+            (out as int)*100>=value,
+            out>0 ==> (out-1)*100<value,
+    {
+        // START RUST
+        if value == 0 {
+            return 0;
+        }
+        (value - 1) / 100 + 1
+        // END RUST
+    }
+
+    fn step_quota(size: i64, stepsize: usize, stepmul: usize) -> (out: usize)
+        ensures
+            out>=1,
+            ({
+                let units=if size>0 {(size as usize) as int} else {(stepsize as int)/64};
+                let rounded=ceil_percent(sat(units*stepmul));
+                out==(if rounded>0 {rounded} else {1})
+            }),
+    {
+        // START RUST
+        let units = if size > 0 {
+            size as usize
+        } else {
+            stepsize / 64
+        };
+        percent_ceiling(units.saturating_mul(stepmul)).max(1)
+        // END RUST
+    }
+
+}
+
+mod policy {
+use super::*;
+verus! {
+    #[derive(Clone,Copy,PartialEq,Eq,Structural)]
+    enum Mode {
+        Generational,
+        Incremental,
+    }
+
+    struct Collector {
+        work: Vec<usize>,
+        mode: Mode,
+        stepsize: usize,
+        pause: usize,
+        minormul: usize,
+        base: usize,
+        debt: usize,
+    }
+
+    spec fn trigger_level(c:&Collector) -> int {
+        if c.work@.len()>0 {
+            if c.stepsize>0 {c.stepsize as int} else {1}
+        } else {
+            let ratio=if c.mode==Mode::Generational {c.minormul as int}
+                else if c.pause>100 {c.pause-100} else {0};
+            let rounded=ceil_percent(sat(sat(c.base*64)*ratio));
+            if rounded>1024 {rounded} else {1024}
+        }
+    }
+
+impl Collector {
+    fn threshold(&self) -> (out: usize)
+        ensures out==trigger_level(self), out>=1,
+    {
+        // START RUST
+        if !self.work.is_empty() {
+            return self.stepsize.max(1);
+        }
+        let ratio = if self.mode == Mode::Generational {
+            self.minormul
+        } else {
+            self.pause.saturating_sub(100)
+        };
+        let scaled = self.base.saturating_mul(64).saturating_mul(ratio);
+        percent_ceiling(scaled).max(1024)
+        // END RUST
+    }
+
+    pub(super) fn due(&self) -> (out: bool)
+        ensures out==(self.debt>=trigger_level(self)),
+    {
+        // START RUST
+        self.debt >= self.threshold()
+        // END RUST
+    }
+
+    pub(super) fn charges_until_due(&self, bytes: usize) -> (out: usize)
+        requires bytes>0,
+        ensures
+            out>=1,
+            self.debt>=trigger_level(self) ==> out==1,
+            self.debt<trigger_level(self) ==>
+                out==(trigger_level(self)-self.debt-1)/(bytes as int)+1,
+    {
+        // START RUST
+        charge_count(self.threshold(), self.debt, bytes)
+        // END RUST
+    }
+}
+}
+}

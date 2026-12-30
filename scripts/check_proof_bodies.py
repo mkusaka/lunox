@@ -141,6 +141,11 @@ KERNELS = [
     ("gc", "bitmap", "step_credit"),
     ("gc", "generations", "finish_mark"),
     ("gc", "string_batch", "charge_count"),
+    ("gc", "string_batch", "percent_ceiling"),
+    ("gc", "string_batch", "step_quota"),
+    ("gc", "string_batch", "threshold"),
+    ("gc", "string_batch", "due"),
+    ("gc", "string_batch", "charges_until_due"),
     ("gc", "frame", "mark"),
     ("gc", "frame", "frame"),
     ("gc", "frame", "restore"),
@@ -210,6 +215,28 @@ def check(module, model, name):
 """
         if rust.count(scan) != 1:
             raise ValueError("review validator PC advance and open-list scan")
+    if name == "step_quota":
+        gc_step = """    fn gc_step(&mut self, size: i64) -> bool {
+        #[cfg(feature = "c-host")]
+        {
+            self.collector.after_atomic = None;
+        }
+        if self.collector.mode == Mode::Incremental
+            && (self.collector.stepsize == 0 || self.collector.stepmul == 0)
+        {
+            self.collect_live();
+            return true;
+        }
+        self.collector.debt = 0;
+        if self.collector.work.is_empty() {
+            self.mark_live(false);
+        }
+        let work = step_quota(size, self.collector.stepsize, self.collector.stepmul);
+        self.sweep(work);
+        self.collector.work.is_empty()
+    }"""
+        if rust.count(gc_step) != 1:
+            raise ValueError("review ordinary step dispatch and sweep budget")
     if name == "step_credit":
         host = """    fn host_gc_step(&mut self, size: i64) -> bool {
         if self.collector.mode == Mode::Generational {
@@ -1177,13 +1204,64 @@ def check(module, model, name):
     if name == "defer_value":
         rust = rust.replace("key: K, value: K) {", "key: K, value: K) -> () {")
     if name == "finish_mark":
+        stable = """    pub(super) fn string_loop_checkpoint(&mut self, stable: bool) -> bool {
+        if !stable {
+            let c = &self.collector;
+            let may_finalize =
+                self.finalizers.order.iter().any(|&id| {
+                    id != self.stdout_id && !self.readers.roots().any(|root| root == id)
+                });
+            if self.finalizers.busy
+                || may_finalize
+                || c.observations.is_some()
+                || !c.work.is_empty()
+                || c.mode != Mode::Generational
+                || !c.major
+                || !self.callbacks.is_empty()
+                || self.threads.test_count() != 1
+            {
+                return false;
+            }
+            let mode = Key::literal(b"__mode");
+            if self.metatables.values().any(|&id| {
+                matches!(self.tables[id].get(&mode), Some(Value::Bytes(v))
+                    if v.contains(&b'k') || v.contains(&b'v'))
+            }) {
+                return false;
+            }
+            self.gc_step(0);
+            return self.collector.work.is_empty();
+        }
+        let c = &mut self.collector;
+        c.debt = 0;
+        c.finish_mark(false, !c.major, c.old.len());
+        true
+    }"""
+        # Spell out the two read-only arguments before borrowing c mutably.
+        body = """        // START RUST
+        c.debt = 0;
+        let minor = !c.major;
+        let live = c.old.len();
+        c.finish_mark(false, minor, live);
+        true
+        // END RUST"""
+        code = re.sub(r"(?m)^ *//[^\n]*\n", "", rust)
+        caller = (ROOT / "src/string_call.rs").read_text(encoding="utf8")
+        decision = """            drop(value);
+            if !vm.string_loop_checkpoint(stable) {
+                return Ok(false);
+            }
+            stable = true;"""
+        if (code.count(stable) != 1 or verus.count(body) != 1 or caller.count(decision) != 1
+                or re.findall(r"\bstable\s*=\s*([^;]+);", caller) != ["false", "true"]):
+            raise ValueError("stable string-loop checkpoint changed")
         signature = "fn finish_mark(&mut self, full: bool, minor: bool, live: usize)"
         rust = rust.replace(signature + " {", signature + " -> () {")
     if name == "restore":
         rust = rust.replace("fn restore(&mut self, mark: Mark) {",
                             "fn restore(&mut self, mark: Mark) -> () {")
     if name in ("set_host_hook", "frame", "mark", "restore", "finish_mark", "batch", "pop_from", "pause_hook", "take_destination",
-                "accept", "complete", "evaluate"):
+                "threshold", "due", "charges_until_due", "accept", "complete", "evaluate"):
         methods = re.findall(rf"^    (?:pub\(super\) )?fn {name}\(.*?^    \}}$", rust, re.M | re.S)
         if len(methods) != 1:
             raise ValueError(f"expected exactly one {name} method")

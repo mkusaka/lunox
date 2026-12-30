@@ -438,6 +438,30 @@ impl Default for Collector {
     }
 }
 
+// Divide after saturating the product. Avoid an overflowing +99.
+fn percent_ceiling(value: usize) -> usize {
+    if value == 0 {
+        return 0;
+    }
+    (value - 1) / 100 + 1
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn percentage_matches_standard_ceiling() {
+    let value = kani::any::<usize>();
+    assert_eq!(percent_ceiling(value), value.div_ceil(100));
+}
+
+fn step_quota(size: i64, stepsize: usize, stepmul: usize) -> usize {
+    let units = if size > 0 {
+        size as usize
+    } else {
+        stepsize / 64
+    };
+    percent_ceiling(units.saturating_mul(stepmul)).max(1)
+}
+
 // Number of positive charges up to and including the first checkpoint.
 // Subtract before dividing to avoid overflow even at usize::MAX.
 fn charge_count(threshold: usize, debt: usize, bytes: usize) -> usize {
@@ -476,11 +500,8 @@ impl Collector {
         } else {
             self.pause.saturating_sub(100)
         };
-        self.base
-            .saturating_mul(64)
-            .saturating_mul(ratio)
-            .div_ceil(100)
-            .max(1024)
+        let scaled = self.base.saturating_mul(64).saturating_mul(ratio);
+        percent_ceiling(scaled).max(1024)
     }
 
     fn finish_mark(&mut self, full: bool, minor: bool, live: usize) {
@@ -937,13 +958,8 @@ impl Lua {
         if self.collector.work.is_empty() {
             self.mark_live(false);
         }
-        let units = if size > 0 {
-            size as usize
-        } else {
-            self.collector.stepsize / 64
-        };
-        let work = units.saturating_mul(self.collector.stepmul).div_ceil(100);
-        self.sweep(work.max(1));
+        let work = step_quota(size, self.collector.stepsize, self.collector.stepmul);
+        self.sweep(work);
         self.collector.work.is_empty()
     }
 

@@ -11,6 +11,7 @@ verus! {
     struct Collector<K> {
         old: BTreeSet<K>,
         base: usize,
+        debt: usize,
         major: bool,
         minors: usize,
         minormajor: usize,
@@ -32,6 +33,7 @@ impl<K: Ord> Collector<K> {
             minor ==> !full && !old(self).major,
         ensures
             valid(final(self)), final(self).old==old(self).old,
+            final(self).debt==old(self).debt,
             final(self).minormajor==old(self).minormajor,
             final(self).majorminor==old(self).majorminor,
             ({
@@ -95,5 +97,30 @@ impl<K: Ord> Collector<K> {
             c.old.clear();
         }
         minor
+    }
+
+    // Stable arm of string_loop_checkpoint. As on the normal path,
+    // Objects in the old set give the cardinality of the next live set.
+    fn stable_checkpoint<K: Ord>(c:&mut Collector<K>) -> (out:bool)
+        requires
+            key_obeys_cmp_spec::<K>(), valid(old(c)),
+            old(c).base==old(c).old@.len(),
+        ensures
+            out, valid(final(c)), final(c).debt==0,
+            final(c).old==old(c).old, final(c).base==old(c).base,
+            final(c).minors==(if old(c).major {0} else {old(c).minors+1}),
+            final(c).major==(final(c).minors==8),
+    {
+        proof {
+            axiom_spec_btree_set_len(&c.old);
+            assert(clamp(c.base*c.minormajor)>=0);
+        }
+        // START RUST
+        c.debt = 0;
+        let minor = !c.major;
+        let live = c.old.len();
+        c.finish_mark(false, minor, live);
+        true
+        // END RUST
     }
 }

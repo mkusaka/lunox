@@ -922,15 +922,19 @@ impl Table {
         let (array, sparse) = match key {
             None => (0, 0),
             Some(k) => {
-                if let Some(start) =
-                    array_resume(Self::offset(&k), self.array.capacity(), self.array.len())
-                {
-                    (start, 0)
+                let offset = Self::offset(&k);
+                let prefix = self.array.len();
+                if let Some(i) = offset.filter(|&i| i < prefix) {
+                    (i + 1, 0)
+                } else if let Some(i) = self.sparse_slot(&k) {
+                    // A direct append can grow the array allocation over
+                    // a still-sparse integer. Resume after its actual slot,
+                    // including when the current entry has been deleted.
+                    (prefix, i + 1)
                 } else {
-                    (
-                        self.array.len(),
-                        self.sparse_slot(&k).ok_or("invalid key to 'next'")? + 1,
-                    )
+                    let start = array_resume(offset, self.array.capacity(), prefix)
+                        .ok_or("invalid key to 'next'")?;
+                    (start, 0)
                 }
             }
         };
@@ -1314,6 +1318,23 @@ mod tests {
             assert_eq!(lazy.storage_bytes(), normal.storage_bytes());
             assert_eq!(lazy.guest_storage_bytes(), normal.guest_storage_bytes());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_cursor_precedes_spare_array_capacity() -> Result<()> {
+        let mut table = Table::new();
+        table.reserve(0, 4)?;
+        for i in [2, 7, 8, 9, 1] {
+            table.insert(Key::Int(i), Value::Int(i));
+        }
+        assert_eq!(table.array.len(), 1);
+        assert!(table.array.capacity() > 1);
+        assert_eq!(table.next(Some(Key::Int(1)))?.unwrap().1, Value::Int(2));
+        assert_eq!(table.next(Some(Key::Int(2)))?.unwrap().1, Value::Int(7));
+        table.remove(&Key::Int(2));
+        assert_eq!(table.next(Some(Key::Int(2)))?.unwrap().1, Value::Int(7));
+        assert_eq!(table.next(Some(Key::Int(3)))?.unwrap().1, Value::Int(7));
         Ok(())
     }
 
