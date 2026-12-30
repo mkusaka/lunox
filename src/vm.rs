@@ -670,11 +670,10 @@ impl Lua {
     pub fn set_arg_bytes<'a>(&mut self, args: impl Iterator<Item = &'a [u8]>, script_index: usize) {
         let id = self.alloc();
         for (index, arg) in args.enumerate() {
-            self.set(
-                id,
-                Key::Int((index as i64).wrapping_sub(script_index as i64)),
-                Value::bytes(arg.to_vec()),
-            );
+            let position = (index as i64).wrapping_sub(script_index as i64);
+            let value = Value::bytes(arg.to_vec());
+            self.collector.store(id, &Key::Int(position), &value);
+            self.tables[id].install_argument(position, value);
         }
         self.publish_field(0, b"arg", Value::Table(id));
     }
@@ -2319,6 +2318,46 @@ impl Lua {
         if fixed && !allow_fixed {
             return Err("invalid mode".into());
         }
+        // C lua_load owns its anchor on the API stack. Guest loaders
+        // need a separate root across reader callbacks, including GC.
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if !allow_fixed
+            && self.peer.as_ref().is_some_and(|peer| peer.custom_allocator)
+            && matches!(
+                args.first(),
+                Some(
+                    Value::Bytes(_)
+                        | Value::Int(_)
+                        | Value::Float(_)
+                        | Value::Function(_)
+                        | Value::Native(_)
+                )
+            )
+        {
+            let saved = self.debug_state.failed.as_ref().map_or(0, Vec::len);
+            let anchor = self.guest_table()?;
+            if let Err(error) = self.host_new_table(anchor, 0, 0) {
+                return self.reader_error(error, saved);
+            }
+            let mark = self.roots.mark();
+            self.roots.value(&Value::Table(anchor));
+            let result = self.parse_input(args, mode, fixed);
+            self.roots.restore(mark);
+            let result = result?;
+            if let [Value::Function(id)] = result.as_slice() {
+                // A text chunk has one _ENV upvalue. A dumped function
+                // can have any number, including none.
+                let slots = self.byte_functions.get(id).map_or(1, |f| f.upvalues.len());
+                if let Err(error) = self.host_new_closure(*id, slots) {
+                    return self.reader_error(error, saved);
+                }
+            }
+            return Ok(result);
+        }
+        self.parse_input(args, mode, fixed)
+    }
+
+    fn parse_input(&mut self, args: &[Value], mode: &[u8], fixed: bool) -> Result<Values> {
         let permitted = |binary| {
             if binary {
                 fixed || mode.contains(&b'b')

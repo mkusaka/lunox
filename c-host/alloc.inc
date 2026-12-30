@@ -52,16 +52,7 @@ static void *grow_catalog(lua_State *L, void *data, size_t n, size_t initial, si
 }
 
 static int64_t request(lua_State *, const char *, int64_t, int64_t, const char *, size_t);
-/* Only between complete requests. An in-flight payload or an outstanding
- * callback acknowledgement must never be interrupted by this exchange. */
-static void *retry_resize(lua_State *L,void *ptr,size_t old,size_t bytes) {
-    void *result=client_resize(L,ptr,old,bytes);
-    if (!result && bytes) {
-        request(L,"emergency",0,0,NULL,0);
-        result=client_resize(L,ptr,old,bytes);
-    }
-    return result;
-}
+#include "child_alloc.inc"
 
 /* The ordinary interned memory error must be readable even when
  * the allocator is still rejecting every request. */
@@ -255,17 +246,6 @@ static int start_vm(lua_State *L) {
     return !err;
 }
 
-/* Charge the initial stack before publishing a new state. The main
- * state is not complete yet, so its first refusal is terminal. */
-static int init_stack(lua_State *L) {
-    size_t bytes=stack_bytes(2*LUA_MINSTACK);
-    void *p=client_resize(L,NULL,0,bytes);
-    if (!p && L!=owner(L)) p=client_resize(L,NULL,0,bytes);
-    if (!p) return 0;
-    L->stack=(Capacity){p,bytes};
-    return 1;
-}
-
 /* serve_c_host assigns the first two table ordinals to the registry
  * and global table. Incomplete states cannot run an emergency cycle. */
 enum { REGISTRY_ID=3, GLOBALS_ID=4 };
@@ -344,7 +324,7 @@ lua_State *lua_newstate(lua_Alloc f, void *ud, unsigned seed) {
     L->objects = box->objects;
     lua_setallocf(L,f,ud);
     L->seed = seed;
-    if (init_stack(L) && init_roots(L) && start_vm(L)) return L;
+    if (init_stack(L,NULL) && init_roots(L) && start_vm(L)) return L;
     release_strings(L);
     release_identity(L,&L->identities[GLOBALS_ID]);
     release_identity(L,&L->identities[REGISTRY_ID]);

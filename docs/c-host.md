@@ -104,7 +104,12 @@ and control flow through callbacks.
   affects the entire process. There is no isolation or operation timeout.
   Serialize access to a state. Use independent states for parallel work.
   Do not reuse an open state after fork.
-* C loaders accept fixed binary mode `B`. A fixed reader can split a
+* `lua_load` keeps a parser anchor table above the caller's prefix for
+  the duration of reader callbacks. If the allocator refuses this table,
+  the load returns `LUA_ERRMEM` without entering the reader. With a
+  custom allocator, guest `load` and `loadfile` report allocation failures
+  for the anchor or resulting closure as nil and an error message.
+  C loaders accept fixed binary mode `B`. A fixed reader can split a
   header, but each instruction array, line array and long string must
   fit within a single reader block. Keep those blocks unchanged while
   any loaded functions or constants are live. Long literal constants
@@ -189,7 +194,10 @@ and control flow through callbacks.
   This can free unreachable objects while ordinary GC is stopped.
   It defers guest finalizers and skips collection during a finalizer. An ordinary
   string export first drains its reply and discards the failed copy ID.
-  Thread creation and other transport buffers have separate failure paths.
+  Direct `lua_newthread` retries the child wrapper and its initial stack
+  after emergency collection through the parent. The child stays rooted
+  on the parent stack. In-flight coroutine constructors retry locally
+  because the VM is waiting for the client acknowledgement.
   Table and closure constructors in source and bytecode obtain stable
   C addresses before publishing their results. The client acknowledges
   each constructor locally. If it cannot allocate after one local retry,

@@ -311,6 +311,39 @@ impl Table {
         self.live += 1;
     }
 
+    // Finish a new bootstrap table with a dense prefix. Its integer keys
+    // cannot overlap any deferred byte fields. Keep ordinary Vec growth.
+    pub(super) fn install_array<const N: usize>(&mut self, values: [Value; N]) {
+        debug_assert!(self.array.is_empty() && self.index.is_empty() && !self.is_range());
+        debug_assert!(self.sparse.iter().all(|(k, _)| matches!(k, Key::Bytes(_))));
+        debug_assert!(!values.contains(&Value::Nil));
+        self.array.extend(values);
+        self.live += N;
+    }
+
+    // Fresh argv tables receive distinct consecutive integer keys. Keep
+    // their first sparse allocation unindexed. The first key can be 1
+    // for a wrapping host script index, in which case it belongs in the
+    // array. Later keys stay sparse until the first vector fills up.
+    pub(super) fn install_argument(&mut self, position: i64, value: Value) {
+        let key = Key::Int(position);
+        if self.array.capacity() == 0 && self.index.is_empty() {
+            if self.sparse.is_empty() && position != 1 {
+                self.index.reserve(1);
+                self.sparse.reserve(1);
+            }
+            let n = self.sparse.len();
+            if n < self.sparse.capacity() && n < self.index.capacity() {
+                debug_assert!(self.sparse_slot(&key).is_none());
+                self.newindex_unknown = true;
+                self.sparse.push((key, value));
+                self.live += 1;
+                return;
+            }
+        }
+        self.insert(key, value);
+    }
+
     // Only bootstrap installers can create a nonempty sparse vector
     // without an index. The slots remain the ordinary iteration vector,
     // so next, weak references and deletion see the same positions.
@@ -319,8 +352,13 @@ impl Table {
             let index: &HashMap<KeyRef<'a>, usize> = &self.index;
             return index.get(key).copied();
         }
-        // Deferred entries are exclusively static byte keys. Compare the
-        // length and first byte before touching the rest of either name.
+        if let KeyRef::Int(i) = key {
+            return self
+                .sparse
+                .iter()
+                .position(|(k, _)| matches!(k, Key::Int(j) if i == j));
+        }
+        // Compare the length and first byte before reading either name.
         let KeyRef::Bytes(n) = key else { return None };
         let target = n.as_slice();
         self.sparse.iter().position(|(k, _)| {
@@ -935,6 +973,73 @@ impl super::Lua {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn bootstrap_registry_keeps_dense_roots_and_mutable_aliases() -> Result<()> {
+        let mut vm = super::super::Lua::new();
+        assert!(vm.tables[vm.registry].index.is_empty());
+        assert_eq!(vm.tables[vm.registry].array.len(), 3);
+        vm.run(
+            br#"
+            local r = debug.getregistry()
+            assert(r[1] == false and r[2] == _G and r[3] == coroutine.running())
+            assert(r._LOADED == package.loaded and r._PRELOAD == package.preload)
+            assert(r._IO_output == io.stdout)
+            local search = package.searchers[1]
+            assert(type(search) == "function")
+            package.searchers[1] = nil
+            next(package.searchers, 1)
+            package.searchers[1] = search
+            r._PRELOAD = nil
+            next(r, "_PRELOAD")
+            r._PRELOAD = package.preload
+            collectgarbage()
+            package.preload.test = function() return r[2] end
+            assert(require("test") == _G and r._LOADED.test == _G)
+        "#,
+        )?;
+        assert!(!vm.tables[vm.registry].index.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn deferred_arguments_match_scalar_layout_and_mutation() -> Result<()> {
+        for script in [0, 1, 2, 7, usize::MAX, usize::MAX - 1] {
+            let mut args = Table::new();
+            let mut scalar = Table::new();
+            for i in 0..12i64 {
+                let position = i.wrapping_sub(script as i64);
+                args.install_argument(position, Value::Int(i));
+                scalar.insert(Key::Int(position), Value::Int(i));
+                assert_eq!(args.storage_bytes(), scalar.storage_bytes());
+                assert_eq!(args.guest_storage_bytes(), scalar.guest_storage_bytes());
+                assert!(args.stored_entries().eq(scalar.stored_entries()));
+                for (key, value) in scalar.stored_entries() {
+                    assert_eq!(args.get(&key).as_ref(), Some(value));
+                }
+            }
+        }
+        let mut vm = super::super::Lua::new();
+        vm.set_arg_bytes([b"lua".as_slice(), b"-", b"hi"].into_iter(), 1);
+        let Value::Table(id) = vm.get_literal(0, b"arg") else {
+            panic!("missing arguments");
+        };
+        assert!(vm.tables[id].index.is_empty());
+        vm.run(
+            br#"
+            assert(arg[-1.0] == "lua" and arg[-0.0] == "-" and arg[1.0] == "hi")
+            arg[0] = nil
+            next(arg, 0)
+            collectgarbage()
+            arg[0] = "script"
+            arg.extra = 4
+            assert(arg[-1] == "lua" and arg[0] == "script" and arg[1] == "hi")
+            assert(arg.extra == 4 and #arg == 1)
+            "#,
+        )?;
+        assert!(!vm.tables[id].index.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn startup_globals_defer_hashing_until_a_write() -> Result<()> {

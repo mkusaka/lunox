@@ -147,31 +147,9 @@ static void release_identity(lua_State *L,Identity **slot);
 static void detach_file(lua_State *,int64_t);
 #include "alloc.inc"
 
-/* Handles are stable while the Lua thread is reachable. Child handles
- * borrow the socket, allocator and all cross-thread object identities. */
+/* Pending VM acknowledgements cannot re-enter the request loop. */
 static lua_State *try_thread_state(lua_State *L, int64_t tid) {
-    lua_State *main = owner(L);
-    if (!tid) return main;
-    if (tid < 0) return NULL;
-    for (lua_State *t=main->next_thread; t; t=t->next_thread)
-        if (t->tid == tid) return t;
-    ThreadBox *box = client_resize(L,NULL,LUA_TTHREAD,sizeof(*box));
-    if (!box) box=client_resize(L,NULL,LUA_TTHREAD,sizeof(*box));
-    if (!box) return NULL;
-    memset(box,0,sizeof(*box));
-    memcpy(box->extra,lua_getextraspace(main),LUA_EXTRASPACE);
-    lua_State *t = &box->state;
-    init_hook_updates(t);
-    t->main = main;
-    if (!init_stack(t)) {
-        client_resize(L,box,sizeof(*box),0);
-        return NULL;
-    }
-    t->fd = main->fd;
-    t->tid = tid;
-    t->next_thread = main->next_thread;
-    main->next_thread = t;
-    return t;
+    return acquire_thread(L,tid,0);
 }
 
 static lua_State *thread_state(lua_State *L, int64_t tid) {
@@ -1546,6 +1524,9 @@ static int protected_load(lua_State *L,lua_Reader read_fn,void *ud,
     case 0: {
         size_t size=0;
         int fixed=0;
+        /* Lua publishes a parser anchor before entering the first reader.
+         * Its table allocation can fail even for a contiguous input. */
+        if (read_fn || owner(L)->alloc!=luaL_alloc) lua_newtable(L);
         const char *source=read_fn ? NULL : input;
         while (read_fn) {
             size_t len=0;
@@ -1585,7 +1566,7 @@ static int protected_load(lua_State *L,lua_Reader read_fn,void *ud,
             source=bytes;
             if (fixed && !request(L,"fixedmore",0,0,source,size)) break;
         }
-        /* No temporary Lua stack slots. A name length of -1 reuses the
+        /* A name length of -1 reuses the
          * source (luaL_loadstring). A mode length of -1 denotes NULL. */
         size_t len=read_fn ? size : input_len;
         const char *label=name ? name : "?";
@@ -1616,7 +1597,8 @@ static int protected_load(lua_State *L,lua_Reader read_fn,void *ud,
         client_resize(L,part,sizeof(*part),0);
     }
     client_resize(L,bytes,capacity,0);
-    if (status!=LUA_OK && lua_gettop(L)>base+1) {
+    /* Keep only the new function or error above the caller's prefix. */
+    if (lua_gettop(L)>base+1) {
         lua_replace(L,base+1);
         lua_settop(L,base+1);
     }

@@ -299,16 +299,16 @@ impl Lua {
     pub(super) fn open_registry(&mut self) {
         let registry = self.alloc();
         self.registry = registry;
-        self.set(registry, Key::Int(1), Value::Bool(false));
-        self.set(registry, Key::Int(2), Value::Table(0));
-        self.set(registry, Key::Int(3), Value::Thread(0));
+        let table = &mut self.tables[registry];
+        table.reserve_fields(3);
         for (key, value) in [
             ("_PRELOAD", Value::Table(self.modules[1])),
             ("_LOADED", Value::Table(self.modules[2])),
             ("_IO_output", Value::Userdata(self.stdout_id)),
         ] {
-            self.set(registry, Key::literal(key.as_bytes()), value);
+            table.install_field(key.as_bytes(), value);
         }
+        table.install_array([Value::Bool(false), Value::Table(0), Value::Thread(0)]);
     }
 
     pub(super) fn hook_function(&self, thread: usize) -> Value {

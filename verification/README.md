@@ -688,6 +688,18 @@ and weak modes. A suspended coroutine test checks a key retained and
 then cleared through a shared upvalue. These checks do not establish
 completeness of root discovery in arbitrary programs.
 
+Run `verus --crate-type lib verification/generations.rs` to check
+`Collector::finish_mark` on the production policy fields and a generic
+`BTreeSet`. With a lawful key order and the counter invariant, the proof
+checks the saturated growth and recovery comparisons, the mandatory major
+after eight minors and the full-collection reset. The transition models
+`clone_from` by assigning a clone under clone equality. It links the old set
+to the ordinary mark snapshot via `gc_graph::tenured`. In `mark.rs`,
+`tenure_after_atomic` shows that a minor preserves prior old roots and that
+pending finalizers cannot enter that snapshot. The checker pins the ordering
+of tenure and finalizer discovery. The graph and comparison assumptions
+still require a faithful projection of runtime objects.
+
 Run `verus --crate-type lib verification/bitmap.rs` to verify the executable
 `entry_edges`, `endpoint_live`, `slot` and `object` helpers. The first checks key retention
 and value admission for each object variant against the weak flags and
@@ -1301,8 +1313,8 @@ The model schema is checked against the runtime key enum.
 
 The [deferred index proof](deferred.rs) compares a left-to-right
 lookup with a map populated in insertion order for any list of unique
-normalized keys. An unindexed bootstrap table initially contains only
-byte strings. The executable length and first-byte filter is checked
+normalized keys. Unindexed bootstrap fields use byte strings or distinct
+integer argument positions. The executable length and first-byte filter is checked
 against [storage.rs](../src/storage.rs). It cannot reject equal names.
 Appending a fresh field preserves all previous lookups. Removing a value
 keeps its slot available to resume iteration and does not affect other
@@ -1680,3 +1692,16 @@ other registers and selects the original left or right value, including
 when either or both operands alias the destination. It assumes resolved
 local operands and the corresponding encoded words. It does not prove
 that every source expression uses this branch.
+
+### C child publication on allocation failure
+
+[host_child.c](host_child.c) includes the production acquisition, initial
+stack and retry functions from [child_alloc.inc](../c-host/child_alloc.inc).
+It checks all refusal patterns across at most four allocation attempts,
+both between requests and during a pending acknowledgement. No failed
+construction may publish a handle or retain the wrapper. A successful
+one inherits the main state's extra bytes and preserves the sibling.
+The harness projects state onto the fields used by these functions,
+models one existing sibling and an infallible returning transport, and
+assumes the parent and sibling remain rooted throughout the exchange.
+It does not establish the Rust collector's reachability invariants.

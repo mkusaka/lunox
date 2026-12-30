@@ -1,5 +1,5 @@
 //! Normalized sparse keys before and after building the hash index.
-//! A deleted value retains its literal key until the next insertion.
+//! A deleted value retains its original key until the next insertion.
 use vstd::prelude::*;
 
 verus! {
@@ -32,7 +32,7 @@ verus! {
         UpvalueId(u64),
     }
 
-    // Before first indexing the only stored keys are literal byte strings.
+    // Deferred fields are byte strings or integer argument positions.
     // Other key classes participate in the reference scan after insertion.
     spec fn could_match(k: Key, q: Key) -> bool {
         match (k,q) {

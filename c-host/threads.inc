@@ -1,4 +1,11 @@
-lua_State *lua_newthread(lua_State *L) { return thread_state(L,R("newthread",0,0)); }
+lua_State *lua_newthread(lua_State *L) {
+    /* The completed request has rooted the new child on L. Issue any
+     * emergency request through L before publishing its C wrapper. */
+    int64_t tid=R("newthread",0,0);
+    lua_State *t=acquire_thread(L,tid,1);
+    if (!t && tid>=0) client_oom(L);
+    return t;
+}
 lua_State *lua_tothread(lua_State *L,int idx) { return thread_state(L,R("tothread",idx,0)); }
 int lua_pushthread(lua_State *L) { return (int)R("pushthread",0,0); }
 int lua_status(lua_State *L) { return L->hook_yielded ? LUA_YIELD : (int)R("status",0,0); }

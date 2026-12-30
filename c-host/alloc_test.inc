@@ -15,7 +15,7 @@ typedef struct {
     int reject;
     size_t userdata, limit, strings, threads;
     size_t arrays, hashes, denied;
-    int reject_threads;
+    int reject_threads, child_pressure;
     size_t userdata_calls, userdata_bytes;
     int fail_userdata_once;
     size_t userdata_limit;
@@ -41,6 +41,11 @@ static void *tracked_alloc(void *ud, void *ptr, size_t old, size_t size) {
             if (block->thread) --ledger->threads;
             free(block);
         }
+        return NULL;
+    }
+    if (!ptr && ledger->child_pressure && ledger->userdata &&
+        (ledger->child_pressure==1 ? old==LUA_TTHREAD : size==(2*LUA_MINSTACK+5)*16)) {
+        ++ledger->denied;
         return NULL;
     }
     if (!ptr && ledger->reject_initial_stack && size==(2*LUA_MINSTACK+5)*16) return NULL;
@@ -1474,9 +1479,40 @@ static void *close_other_state(void *ud, void *ptr, size_t old, size_t size) {
     return NULL;
 }
 
+typedef struct { int calls; const void *anchor; } LoadProbe;
+static const char *anchored_reader(lua_State *L, void *ud, size_t *len) {
+    LoadProbe *probe=ud;
+    assert(lua_gettop(L)==2 && lua_tointeger(L,1)==79 && lua_istable(L,2));
+    if (!probe->calls) probe->anchor=lua_topointer(L,2);
+    else lua_gc(L,LUA_GCCOLLECT);
+    assert(probe->anchor && probe->anchor==lua_topointer(L,2));
+    switch (++probe->calls) {
+    case 1: *len=7; return "return ";
+    case 2: *len=2; return "42";
+    default: *len=0; return NULL;
+    }
+}
+
+static void load_anchors(lua_State *L, Ledger *state) {
+    LoadProbe probe={0};
+    state->reject_tag=LUA_TTABLE;
+    assert(lua_load(L,anchored_reader,&probe,"=anchor","t")==LUA_ERRMEM);
+    assert(!probe.calls && lua_gettop(L)==2 && !strcmp(lua_tostring(L,-1),"not enough memory"));
+    lua_pop(L,1);
+    assert(luaL_loadstring(L,"return 42")==LUA_ERRMEM);
+    state->reject_tag=0;
+    lua_pop(L,1);
+    assert(lua_load(L,anchored_reader,&probe,"=anchor","t")==LUA_OK);
+    assert(probe.calls==3 && lua_gettop(L)==2 && lua_isfunction(L,2));
+    lua_call(L,0,1);
+    assert(lua_tointeger(L,2)==42 && lua_tointeger(L,1)==79);
+    lua_pop(L,1);
+}
+
 static void load_quotas(lua_State *L, Ledger *state) {
     assert(lua_gettop(L)==0);
     lua_pushinteger(L,79);
+    load_anchors(L,state);
     const char source[]="return 57";
     const char name[]="=chunk with a long name used only for denial and recovery";
     state->reject=1;
@@ -1577,6 +1613,28 @@ static void weak_table_retry(lua_State *L, Ledger *state) {
 static int make_child(lua_State *L) {
     lua_newthread(L);
     return 1;
+}
+
+static void child_pressure(void) {
+    Ledger state={0};
+    lua_State *L=lua_newstate(tracked_alloc,&state,luaL_makeseed(NULL));
+    assert(L);
+    for (int stage=1; stage<=2; ++stage) {
+        lua_gc(L,LUA_GCSTOP);
+        lua_newuserdatauv(L,17,0);
+        lua_pop(L,1);
+        assert(state.userdata==1);
+        state.denied=0;
+        state.child_pressure=stage;
+        lua_State *t=lua_newthread(L);
+        state.child_pressure=0;
+        assert(t && t==lua_tothread(L,-1) && !lua_gettop(t));
+        assert(state.denied==1 && !state.userdata && !lua_gc(L,LUA_GCISRUNNING));
+        lua_pop(L,1);
+        lua_gc(L,LUA_GCCOLLECT);
+    }
+    lua_close(L);
+    assert(!state.live);
 }
 
 static void stack_quotas(lua_State *L, Ledger *state) {
@@ -2037,6 +2095,43 @@ static void native_table_quotas(lua_State *L, Ledger *state) {
     lua_pop(L,1);
 }
 
+static void guest_load_quotas(lua_State *L, Ledger *state) {
+    assert(!lua_gettop(L));
+    static const char *scripts[]={
+        "return load('return 42')",
+        "return load(...)"
+    };
+    assert(!luaL_loadstring(L,"return 42"));
+    ConstructorChunk chunk={0};
+    assert(!lua_dump(L,save_constructor,&chunk,0));
+    lua_pop(L,1);
+    for (int binary=0;binary<=1;binary++) {
+        assert(!luaL_loadstring(L,scripts[binary]));
+        for (int trial=0;trial<3;trial++) {
+            lua_pushvalue(L,1);
+            if (binary) lua_pushlstring(L,chunk.bytes,chunk.used);
+            state->reject_tag=trial==0 ? LUA_TTABLE : trial==1 ? LUA_TFUNCTION : 0;
+            int status=lua_pcall(L,binary,2,0);
+            state->reject_tag=0;
+            assert(status==LUA_OK);
+            if (trial<2) {
+                assert(lua_isnil(L,2) && !strcmp(lua_tostring(L,3),"not enough memory"));
+                lua_pop(L,2);
+            } else {
+                assert(lua_isfunction(L,2) && lua_isnil(L,3));
+                lua_pop(L,1);
+                state->reject=1;
+                assert(lua_topointer(L,-1));
+                state->reject=0;
+                lua_call(L,0,1);
+                assert(lua_tointeger(L,-1)==42);
+                lua_pop(L,1);
+            }
+        }
+        lua_pop(L,1);
+    }
+}
+
 static void native_string_quota(void) {
     guest_concat_quota();
     Ledger state={0};
@@ -2044,6 +2139,7 @@ static void native_string_quota(void) {
     assert(L);
     luaL_openselectedlibs(L,LUA_GLIBK|LUA_STRLIBK|LUA_TABLIBK|LUA_DBLIBK|
                               LUA_OSLIBK|LUA_LOADLIBK,0);
+    guest_load_quotas(L,&state);
     native_table_quotas(L,&state);
     display_identity(L);
     pattern_quota(L,&state);
@@ -2099,6 +2195,7 @@ static void alloc_test(void) {
     native_string_quota();
     native_cursor_quota();
     startup_quota();
+    child_pressure();
     callback_text_quota();
     fresh_library_quotas();
     alternate_callers();

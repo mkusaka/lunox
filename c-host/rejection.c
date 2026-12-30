@@ -43,14 +43,29 @@ void run_vm(void (*ready)(uintptr_t,int), uintptr_t token,
     assert(!socketpair(AF_UNIX,SOCK_STREAM,0,pair));
     ready(token,pair[0]);
     int fd=pair[1];
-    int64_t next=GLOBALS_ID+1;
+    int64_t next=GLOBALS_ID+1, child=0, retries=0;
     char error[8193];
     memset(error,'!',sizeof(error));
     for (;;) {
         char op[16];
         int64_t words[3];
         assert(transfer(fd,op,sizeof(op),0) && transfer(fd,words,sizeof(words),0));
-        if (!strcmp(op,"finish")) break;
+        if (!strcmp(op,"finish")) {
+            assert(child==2 && retries==2);
+            break;
+        }
+        if (!strcmp(op,"newthread") || !strcmp(op,"emergency")) {
+            int64_t result=0;
+            if (!strcmp(op,"newthread")) {
+                assert(child==retries);
+                result=++child;
+            } else {
+                assert(++retries==child);
+            }
+            int64_t reply[]={0,result,0};
+            assert(transfer(fd,reply,sizeof(reply),1));
+            continue;
+        }
         if (!strcmp(op,"context")) {
             assert(!words[0] && words[1]==1 && !words[2]);
             continue;
@@ -184,6 +199,15 @@ int main(void) {
     fail_step=0;
     lua_State *L=lua_newstate(tracked,NULL,1);
     assert(L);
+    for (int i=1; i<=2; ++i) {
+        size_t initial=live;
+        fail_step=attempts+i;
+        lua_State *child=lua_newthread(L);
+        fail_step=0;
+        assert(child && child->tid==i && live==initial+2);
+        release_thread(L,i);
+        assert(live==initial);
+    }
     Identity *roots[256];
     memcpy(roots,L->identities,sizeof(roots));
     rehash(L);

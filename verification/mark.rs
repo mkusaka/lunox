@@ -984,6 +984,29 @@ verus! {
             ==> m.subset_of(c)
     }
 
+    // The first fixed point supplies the next generation. The second can
+    // retain more objects for finalization without making them old.
+    proof fn tenure_after_atomic(h:Heap,old_set:ISet<int>,ordinary:ISet<int>,
+        registered:ISet<int>,retained:ISet<int>,full:bool,generational:bool,minor:bool)
+        requires
+            least(h,ordinary), ordinary.subset_of(retained),
+            minor ==> !full && generational && old_set.subset_of(h.roots),
+        ensures ({
+            let next=gc_graph::tenured(full,generational,ordinary);
+            &&& next.subset_of(retained)
+            &&& minor ==> old_set.subset_of(next)
+            &&& !full && generational ==> round(h,next)==next
+            &&& forall |v:int| #[trigger] batch(registered,ordinary).contains(v)
+                ==> !next.contains(v)
+        }),
+    {
+        if minor {
+            assert forall |v:int| old_set.contains(v) implies ordinary.contains(v) by {
+                assert(h.roots.contains(v));
+            }
+        }
+    }
+
     proof fn complete_pass(h:Heap,universe:Seq<int>,heap:ISet<int>,edges:Edges,start:State)
         requires
             forall |v:int| heap.contains(v) ==> universe.contains(v),

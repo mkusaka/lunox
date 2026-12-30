@@ -139,6 +139,7 @@ KERNELS = [
     ("gc", "frame", "slot_prefix"),
     ("gc", "frame", "root_slots"),
     ("gc", "bitmap", "step_credit"),
+    ("gc", "generations", "finish_mark"),
     ("gc", "string_batch", "charge_count"),
     ("gc", "frame", "mark"),
     ("gc", "frame", "frame"),
@@ -341,7 +342,22 @@ def check(module, model, name):
         code = re.sub(r"(?m)^ *//[^\n]*\n", "", rust)
         if code.count(wiring) != 1:
             raise ValueError("collector root, pop or object edge dispatch changed")
-        atomic = """            self.finalizers.order.retain(|&id| {
+        atomic = """            if stop_before_atomic {
+                if let Some(obs) = &mut self.collector.observations {
+                    obs.pause_before_atomic(marked)
+                }
+                return;
+            }
+            if !finalizing.is_empty() {
+                break;
+            }
+            self.collector.finish_mark(full, minor, marked.len());
+            if !full && self.collector.mode == Mode::Generational {
+                self.collector.old.clone_from(&marked);
+            } else {
+                self.collector.old.clear();
+            }
+            self.finalizers.order.retain(|&id| {
                 pend_finalizer(id, marked.contains(&Object::Table(id)), &mut finalizing)
             });
             if finalizing.is_empty() {
@@ -1160,10 +1176,13 @@ def check(module, model, name):
         rust = rust.replace("pub(super) " + signature + " {", signature + " -> () {")
     if name == "defer_value":
         rust = rust.replace("key: K, value: K) {", "key: K, value: K) -> () {")
+    if name == "finish_mark":
+        signature = "fn finish_mark(&mut self, full: bool, minor: bool, live: usize)"
+        rust = rust.replace(signature + " {", signature + " -> () {")
     if name == "restore":
         rust = rust.replace("fn restore(&mut self, mark: Mark) {",
                             "fn restore(&mut self, mark: Mark) -> () {")
-    if name in ("set_host_hook", "frame", "mark", "restore", "batch", "pop_from", "pause_hook", "take_destination",
+    if name in ("set_host_hook", "frame", "mark", "restore", "finish_mark", "batch", "pop_from", "pause_hook", "take_destination",
                 "accept", "complete", "evaluate"):
         methods = re.findall(rf"^    (?:pub\(super\) )?fn {name}\(.*?^    \}}$", rust, re.M | re.S)
         if len(methods) != 1:

@@ -31,6 +31,10 @@ verus! {
         forall |x:int| #[trigger] ids(code,roots).contains(x)==h.roots.contains(x)
     }
 
+    pub open spec fn tenured(full:bool,generational:bool,ordinary:ISet<int>) -> ISet<int> {
+        if !full && generational {ordinary} else {ISet::empty()}
+    }
+
     pub open spec fn marked_exact<K>(code:spec_fn(K)->int,seen:Set<K>,live:ISet<int>) -> bool {
         forall |k:K| #[trigger] seen.contains(k)==live.contains(code(k))
     }

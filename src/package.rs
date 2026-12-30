@@ -200,7 +200,7 @@ impl Lua {
         self.tables[package].install_field(b"config", Value::bytes(config.into_bytes()));
         self.tables[package].install_field(b"cpath", bytes(""));
         self.tables[package].install_field(b"path", bytes("./?.lua;./?/init.lua"));
-        self.set(searchers, Key::Int(1), Value::Native("package.preloader"));
+        self.tables[searchers].install_array([Value::Native("package.preloader")]);
         self.modules = [package, preload, loaded];
     }
 
