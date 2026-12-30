@@ -276,3 +276,6 @@ fn chosen_exec(error:Failure,handler:Option<Value>) -> (out:Value)
 
 #[path = "pending.rs"]
 mod pending;
+
+#[path = "ordinary.rs"]
+mod ordinary;

@@ -368,6 +368,28 @@ impl Cursor {
         Ok(())
     }
 
+    // A refused string allocation stops a Lua read before the next
+    // format consumes more input. C stdio calls bypass this step.
+    #[cfg(all(feature = "c-host", target_os = "linux"))]
+    fn read_checked(&mut self, formats: &[Format], vm: &mut Lua) -> Result<Values> {
+        let mut values = Vec::new();
+        for format in formats {
+            let mut result = self.read(std::slice::from_ref(format));
+            for value in &result {
+                vm.host_string_result(value)?;
+            }
+            if matches!(result.as_slice(), [Value::Nil, _, ..]) {
+                return Ok(result);
+            }
+            let stop = result.first() == Some(&Value::Nil);
+            values.append(&mut result);
+            if stop {
+                break;
+            }
+        }
+        Ok(values)
+    }
+
     fn read(&mut self, formats: &[Format]) -> Values {
         #[cfg(feature = "c-host")]
         if self.host_input {
@@ -849,11 +871,10 @@ impl Lua {
         if args.len() > 250 {
             return Err("too many arguments".into());
         }
-        let formats = formats(args)?;
         let id = self.guest_function(None)?;
         // FILE* must remain reachable through the iterator even if the
         // fourth result of io.lines is discarded by the caller.
-        let slots = [
+        let slots: Vec<_> = [
             file.clone(),
             Value::Int(args.len() as i64),
             Value::Bool(auto),
@@ -862,8 +883,19 @@ impl Lua {
         .chain(args.iter().cloned())
         .map(|value| Rc::new(RefCell::new(value)))
         .collect();
+        let iterator = Value::Function(id);
+        let results = if auto {
+            vec![iterator, Value::Nil, Value::Nil, file]
+        } else {
+            vec![iterator]
+        };
         #[cfg(all(feature = "c-host", target_os = "linux"))]
-        let raw = self.host_file_handle(&file);
+        if self.peer.is_some() {
+            self.host_line_iterator(id, slots.len())?;
+            self.callback_slots.insert(id, slots);
+            return Ok(results);
+        }
+        let formats = formats(args)?;
         self.callback_slots.insert(id, slots);
         self.callbacks.insert(
             id,
@@ -877,22 +909,13 @@ impl Lua {
                 if values.first() == Some(&Value::Nil) {
                     if auto {
                         *file = None;
-                        #[cfg(all(feature = "c-host", target_os = "linux"))]
-                        if let Some(raw) = raw {
-                            Self::close_host_file(raw)?;
-                        }
                     }
                     return Ok(Vec::new());
                 }
                 Ok(values)
             })),
         );
-        let iterator = Value::Function(id);
-        Ok(if auto {
-            vec![iterator, Value::Nil, Value::Nil, file]
-        } else {
-            vec![iterator]
-        })
+        Ok(results)
     }
 
     fn open_file(&mut self, path: Vec<u8>, mode: &[u8]) -> Result<Values> {
@@ -1089,7 +1112,7 @@ impl Lua {
     }
 
     pub(super) fn read_io(&mut self, name: &str, args: &[Value]) -> Result<Values> {
-        let result = self.read_io_inner(name, args);
+        let result = self.read_io_inner(name, args, false);
         #[cfg(all(feature = "c-host", target_os = "linux"))]
         if matches!(name, "reader.close" | "reader.finish")
             && let Some(value) = args.first()
@@ -1101,7 +1124,12 @@ impl Lua {
         result
     }
 
-    pub(super) fn read_io_inner(&mut self, name: &str, args: &[Value]) -> Result<Values> {
+    pub(super) fn read_io_inner(
+        &mut self,
+        name: &str,
+        args: &[Value],
+        _from_stdio: bool,
+    ) -> Result<Values> {
         match name {
             "reader.execute" | "reader.popen" => return self.command(name, args),
             "reader.getenv" => {
@@ -1359,7 +1387,14 @@ impl Lua {
                 Ok(vec![Value::Bool(true)])
             }
             "reader.read" if !cursor.readable => Ok(failure("file not open for reading", 9)),
-            "reader.read" => Ok(cursor.read(&formats(args)?)),
+            "reader.read" => {
+                let formats = formats(args)?;
+                #[cfg(all(feature = "c-host", target_os = "linux"))]
+                if !_from_stdio && self.peer.as_ref().is_some_and(|peer| peer.custom_allocator) {
+                    return cursor.read_checked(&formats, self);
+                }
+                Ok(cursor.read(&formats))
+            }
             "reader.seek" => cursor.seek(args),
             "reader.write" if !cursor.writable => Ok(failure("file not open for writing", 9)),
             "reader.write" if cursor.sink.is_some() => {

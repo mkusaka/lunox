@@ -1094,6 +1094,84 @@ fn scan_function(id:usize,wrapper:Option<usize>,callbacks:&[Value],upvalues:&[Va
 #[derive(Clone,Copy)]
 enum ThreadState { Inactive, New(Value), Failed(Value), Suspended }
 
+// Slices are snapshots of the borrowed slots in runtime order. For Lua
+// frames the pending slice is pending_results, not a register window.
+enum ActivationView<'a> {
+    Lua(Option<usize>, &'a [Value], &'a [Value], &'a [Value], &'a [Value], &'a [Value]),
+    Api(&'a [Value], &'a [Value], &'a [Value], &'a [Value]),
+    Closing(Value),
+    Protected(Option<Value>),
+    Pairs,
+    Forward,
+}
+
+spec fn owner_slot(id:Option<usize>) -> Seq<Value> {
+    match id { None => Seq::empty(), Some(i) => seq![Value::Function(i)] }
+}
+
+spec fn activation_values(frame:&ActivationView) -> Seq<Value> {
+    match frame {
+        ActivationView::Lua(owner,regs,up,pending,varargs,closers) =>
+            owner_slot(*owner)+regs@+up@+pending@+varargs@+closers@,
+        ActivationView::Api(values,up,returning,close) => values@+up@+returning@+close@,
+        ActivationView::Closing(v) => seq![*v],
+        ActivationView::Protected(Some(v)) => seq![*v],
+        _ => Seq::empty(),
+    }
+}
+
+spec fn stack_values(frames:Seq<ActivationView>) -> Seq<Value>
+    decreases frames.len(),
+{
+    if frames.len()==0 { Seq::empty() }
+    else { stack_values(frames.drop_last())+activation_values(&frames.last()) }
+}
+
+fn trace_frame(out:&mut Vec<Value>,frame:&ActivationView)
+    ensures final(out)@==old(out)@+activation_values(frame),
+{
+    let ghost before=out@;
+    match frame {
+        ActivationView::Lua(owner,regs,up,pending,varargs,closers) => {
+            if let Some(i)=owner { out.push(Value::Function(*i)); }
+            assert(out@ =~= before+owner_slot(*owner));
+            out.extend_from_slice(regs);
+            out.extend_from_slice(up);
+            out.extend_from_slice(pending);
+            out.extend_from_slice(varargs);
+            out.extend_from_slice(closers);
+        }
+        ActivationView::Api(values,up,returning,close) => {
+            out.extend_from_slice(values);
+            out.extend_from_slice(up);
+            out.extend_from_slice(returning);
+            out.extend_from_slice(close);
+        }
+        ActivationView::Closing(v) => out.push(*v),
+        ActivationView::Protected(Some(v)) => out.push(*v),
+        _ => {}
+    }
+    assert(out@ =~= before+activation_values(frame));
+}
+
+fn trace_stack(frames:&[ActivationView]) -> (out:Vec<Value>)
+    ensures out@==stack_values(frames@),
+{
+    let mut out=Vec::new();
+    let mut i=0usize;
+    while i<frames.len()
+        invariant i<=frames.len(), out@==stack_values(frames@.take(i as int)),
+        decreases frames.len()-i,
+    {
+        assert(frames@.take(i+1).drop_last() =~= frames@.take(i as int));
+        assert(frames@.take(i+1).last()==frames@[i as int]);
+        trace_frame(&mut out,&frames[i]);
+        i+=1;
+    }
+    assert(frames@.take(i as int) =~= frames@);
+    out
+}
+
 spec fn thread_slots(prefix:Seq<Value>,state:ThreadState,activations:Seq<Value>) -> Seq<Value> {
     match state {
         ThreadState::Inactive => prefix,
@@ -1103,19 +1181,19 @@ spec fn thread_slots(prefix:Seq<Value>,state:ThreadState,activations:Seq<Value>)
     }
 }
 
-// Each activation is supplied as the values visited by its trace method.
 // The failed-thread error precedes that stream. New threads visit only
 // the entry function after their peer, test and debug slots.
 fn scan_thread(id:usize,peer:&[Value],test:&[Value],bindings:&[Value],debug:&[Value],
-               state:ThreadState,activations:&[Value],Ghost(h):Ghost<Heap>,
+               state:ThreadState,frames:&[ActivationView],Ghost(h):Ghost<Heap>,
                Ghost(m):Ghost<ISet<int>>) -> (out:Vec<Object>)
     requires strong_row(h,Object::Thread(id),
-        thread_slots(peer@+test@+bindings@+debug@,state,activations@)),
+        thread_slots(peer@+test@+bindings@+debug@,state,stack_values(frames@))),
     ensures
-        out@==slot_objects(thread_slots(peer@+test@+bindings@+debug@,state,activations@)),
+        out@==slot_objects(thread_slots(peer@+test@+bindings@+debug@,state,stack_values(frames@))),
         gc_graph::scan(h,m,object_code(),Object::Thread(id),out@,Seq::empty()),
 {
     let mut out=Vec::new();
+    let activations=trace_stack(frames);
     append_slots(&mut out,peer,Ghost(Seq::empty()));
     assert(Seq::<Value>::empty()+peer@ =~= peer@);
     append_slots(&mut out,test,Ghost(peer@));
@@ -1127,11 +1205,11 @@ fn scan_thread(id:usize,peer:&[Value],test:&[Value],bindings:&[Value],debug:&[Va
         ThreadState::New(f) => append_slot(&mut out,&f,Ghost(prefix)),
         ThreadState::Failed(error) => {
             append_slot(&mut out,&error,Ghost(prefix));
-            append_slots(&mut out,activations,Ghost(prefix.push(error)));
+            append_slots(&mut out,activations.as_slice(),Ghost(prefix.push(error)));
         }
-        ThreadState::Suspended => append_slots(&mut out,activations,Ghost(prefix)),
+        ThreadState::Suspended => append_slots(&mut out,activations.as_slice(),Ghost(prefix)),
     }
-    proof { strong_scan(h,m,Object::Thread(id),thread_slots(prefix,state,activations@)); }
+    proof { strong_scan(h,m,Object::Thread(id),thread_slots(prefix,state,stack_values(frames@))); }
     out
 }
 

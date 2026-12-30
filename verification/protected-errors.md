@@ -96,3 +96,23 @@ return or failure, and callable or non-callable nil. It checks the
 handler count and the error observed by the outer resource through
 source execution and serialized bytecode. The same script passes
 Lua 5.5.1.
+
+## Comparing ordinary and resumable xpcall
+
+[The ordinary error proof](fragments/ordinary.rs) checks the production
+owner guard, successful-close update and final handler selection.
+The active handler belongs to one thread, native depth and finalization
+state. A different context, an exit request or self-close leaves the
+marker untouched. Entering a closer in the owning context consumes the
+marker. Success records that the same transformed object should survive
+the next close. A replacement needs a new transformation.
+
+`agree` runs both models on an arbitrary finite sequence of callback
+reports. Ordinary xpcall applies the handler before the next closer or
+at final recovery. Resumable xpcall selects it on the failing transition.
+For an active owner and the same supplied handler outputs, the error
+observed by each closer and the final protected error agree. This
+includes zero resources and failure in the last method. The proof
+assumes balanced nested execution with no change of owner. It does
+not establish that executing the guest handler in different debug or
+thread contexts produces equal outputs.

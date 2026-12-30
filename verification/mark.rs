@@ -1444,6 +1444,9 @@ verus! {
             let h2=augmented(h,batch(registered,reach(h,n)));
             &&& gc_graph::marked_exact(code,a.seen,reach(h,n))
             &&& gc_graph::marked_exact(code,b.seen,reach(h2,j))
+            &&& a.marked==reach(h,n)
+            &&& b.marked==reach(h2,j)
+            &&& a.marked.subset_of(b.marked)
             &&& a.seen.subset_of(b.seen)
             &&& registered.subset_of(b.marked)
             &&& indexed(h2,b.marked,b.pending)
@@ -1460,5 +1463,68 @@ verus! {
         assert(unvisited_rows(h2,post,code,start.seen));
         after_clearing(h2,post,code,start,second,b);
         atomic_trace(h,code,roots,registered,first,a,start,second,b,n,j);
+    }
+}
+
+// The two physical passes need no stabilization index as an input.
+// A finite closed arena suffices. The snapshot after the second drain
+// has precisely the membership required by bitmap::sweep_from_mark.
+verus! {
+    proof fn finite_atomic<K>(h:Heap,post:Heap,universe:Seq<int>,heap:ISet<int>,
+        code:spec_fn(K)->int,table:spec_fn(usize)->K,roots:Seq<K>,
+        registrations:Seq<usize>,live:Seq<bool>,registered:ISet<int>,
+        first:Seq<Visit<K>>,a:Snapshot<K>,start:Snapshot<K>,second:Seq<Visit<K>>,b:Snapshot<K>)
+        requires
+            forall |i:K,j:K| #![trigger code(i),code(j)] code(i)==code(j) ==> i==j,
+            forall |x:int| heap.contains(x) ==> universe.contains(x),
+            round(h,heap)==heap, h.roots.subset_of(heap), registered.subset_of(heap),
+            gc_graph::seeded(h,code,roots),
+            pass_trace(h,code,roots,first,a), a.stack.len()==0,
+            forall |x:int| #[trigger] ids(code,tables(table,registrations)).contains(x)
+                ==registered.contains(x),
+            live.len()==registrations.len(),
+            forall |i:int| 0<=i<registrations.len() ==> #[trigger] live[i]==
+                a.seen.contains(table(registrations[i])),
+            start.seen==a.seen, start.wait==a.wait,
+            start.marked==a.marked, start.pending==a.pending,
+            start.stack==tables(table,partition(registrations,live,registrations.len(),false)),
+            unvisited_rows(h,post,code,a.seen),
+            resumed_trace(post,code,start,second,b), b.stack.len()==0,
+        ensures
+            least(h,a.marked), least(augmented(h,batch(registered,a.marked)),b.marked),
+            gc_graph::marked_exact(code,a.seen,a.marked),
+            gc_graph::marked_exact(code,b.seen,b.marked),
+            registered.subset_of(b.marked), a.marked.subset_of(b.marked),
+            b.marked.subset_of(heap),
+    {
+        converge(h,universe,heap,0);
+        let n=choose |j:nat| 0<=j<=0+missing(universe,reach(h,0)) &&
+            #[trigger] reach(h,j)==reach(h,j+1);
+        drained_pass(h,code,roots,first,a,n);
+        keeps_roots(h,n);
+        pass_invariant(h,code,roots,first,a,reach(h,n));
+        assert(ids(code,a.stack) =~= Seq::<int>::empty());
+        empty_stack(a.marked,a.pending);
+        drained_is_least(h,work_view(code,a),n);
+        assert forall |i:int| 0<=i<registrations.len() implies #[trigger] live[i]==
+            a.marked.contains(code(table(registrations[i]))) by {
+            assert(a.seen.contains(table(registrations[i]))==
+                reach(h,n).contains(code(table(registrations[i]))));
+        }
+        let extra=batch(registered,a.marked);
+        let h2=augmented(h,extra);
+        assert(h2.roots.subset_of(heap));
+        assert(round(h2,heap) =~= round(h,heap));
+        converge(h2,universe,heap,0);
+        let k=choose |j:nat| 0<=j<=0+missing(universe,reach(h2,0)) &&
+            #[trigger] reach(h2,j)==reach(h2,j+1);
+        atomic_pass(h,post,code,table,roots,first,a,registered,registrations,live,
+            partition(registrations,live,registrations.len(),false),start,second,b,n,k);
+        keeps_roots(h2,k);
+        bounded(h2,k,heap);
+        assert forall |c:ISet<int>| h.roots.subset_of(c) && #[trigger] round(h,c)==c
+            implies a.marked.subset_of(c) by { bounded(h,n,c); }
+        assert forall |c:ISet<int>| h2.roots.subset_of(c) && #[trigger] round(h2,c)==c
+            implies b.marked.subset_of(c) by { bounded(h2,k,c); }
     }
 }

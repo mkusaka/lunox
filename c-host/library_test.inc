@@ -285,6 +285,32 @@ static void standard_descriptors(lua_State *L) {
     lua_settop(L,0);
 }
 
+static void read_quotas(lua_State *L,Ledger *ledger) {
+    for (int mode=0; mode<3; ++mode) {
+        assert(!luaL_dostring(L,
+            "input=first.tmpfile(); input:write('abcdefghijklmnopqrstuvwxyz0123456789ABCDEF!'); "
+            "input:seek('set'); first.input(input); line=input:lines(42,1)"));
+        const char *script=mode==0 ? "return input:read(42,1)" :
+                           mode==1 ? "return first.read(42,1)" : "return line()";
+        assert(!luaL_loadstring(L,script));
+        lua_pushvalue(L,1);
+        ledger->reject_tag=LUA_TSTRING;
+        int status=lua_pcall(L,0,2,0);
+        ledger->reject_tag=0;
+        assert(status==LUA_ERRMEM);
+        lua_pop(L,1);
+        assert(!luaL_dostring(L,"assert(input:seek()==42); input:seek('set')"));
+        lua_call(L,0,2);
+        ledger->reject_tag=LUA_TSTRING;
+        size_t len;
+        assert(lua_tolstring(L,1,&len) && len==42);
+        assert(!strcmp(lua_tostring(L,2),"!"));
+        ledger->reject_tag=0;
+        lua_settop(L,0);
+        assert(!luaL_dostring(L,"assert(input:close()); first.input(first.stdin)"));
+    }
+}
+
 static void io_quotas(void) {
     Ledger ledger={0};
     lua_State *L=lua_newstate(tracked_alloc,&ledger,1);
@@ -296,6 +322,7 @@ static void io_quotas(void) {
     assert(status==LUA_ERRMEM);
     lua_pop(L,1);
     standard_descriptors(L);
+    read_quotas(L,&ledger);
     lua_getglobal(L,"first");
     lua_getfield(L,1,"tmpfile");
     ledger.reject_tag=LUA_TUSERDATA;

@@ -709,9 +709,11 @@ thread, callback slots, bytecode upvalues and closure locals. Threads
 visit peer, test and debug values, then the entry function for a new
 thread or the error and activation values for a failed one. Suspended
 threads visit activation values without an error prefix. The source
-checker pins these dispatch sites. The proof assumes correct slot
-snapshots, including the flattened activation values, and graph rows
-describing those slots.
+checker pins these dispatch sites and both frame visitors. `trace_stack`
+constructs the activation sequence in order, including owner, registers,
+upvalues, pending results, varargs, closers, API slots and protected
+handlers. This assumes the supplied slices represent each borrowed
+slot at traversal time and the graph rows describe those slots.
 
 `seed_stack` projects exported and explicit roots, flattened extras,
 live slots, pending errors and debug values. It adds globals, primitive
@@ -774,6 +776,12 @@ are precisely the non-free table and function IDs outside the live set.
 The checker pins both production branches. This assumes in-range
 snapshots and accurate membership of the marked iterator. It does not
 establish free-list integrity or cleanup on reuse.
+
+`finite_atomic` combines scheduling and both traversals on a finite,
+closed arena. It derives both stabilization indices and the
+`marked_exact` premise used by `sweep_from_mark`. The proof takes
+drained traces as inputs and requires accurate registration and root
+snapshots. It does not prove that an arbitrary VM state supplies them.
 
 ## Loop optimizations and frame bounds
 
@@ -1202,7 +1210,11 @@ their bits. The same harness checks that an integral float cannot
 resume iteration from an integer slot, consistent with Lua's
 `findindex`. A second harness checks round trips for booleans, reference
 IDs, light userdata and two representative native names, and rejection
-of nil. The model schema is checked against the runtime key enum.
+of nil. Kani compares borrowed and shared byte names of independent
+lengths up to four, with arbitrary bytes. Verus proves the borrowed
+query uses an in-range slot and returns the ordinary table read for
+arbitrary byte sequences, assuming the map's byte equality contract.
+The model schema is checked against the runtime key enum.
 
 The [deferred index proof](deferred.rs) compares a left-to-right
 lookup with a map populated in insertion order for any list of unique
@@ -1244,6 +1256,15 @@ padding, dense insertion and removal to reviewed excerpts. These
 results concern materialized tables and abstract successful storage
 operations. They do not prove allocator internals or callback reentry.
 Tests cover growth and shrinkage.
+
+For a trace whose final live count fits below `i64::MAX`, `trace_border`
+proves a Lua border for raw table length. Removing the end of a populated
+prefix inductively bounds its length by the live count. This guarantees
+a positive hole at or below the initial probe. Binary search maintains
+a populated lower bound (or zero) and a missing upper bound without
+assuming monotonicity. The checker pins `Lua::len` and the borrowed
+byte-key query, and requires stored keys to have static lifetime.
+A border need not be unique for tables with holes.
 The allocator and container implementations remain trust boundaries.
 The tracked C allocator comparison
 deletes and revives each native library field during iteration, checking

@@ -1164,4 +1164,157 @@ verus! {
             }
         }
     }
+    // BEGIN BORDER
+    // fn len(&self, id: usize) -> i64 {
+    //     let mut lo = 0;
+    //     let mut hi = self.tables[id].len() as i64 + 1;
+    //     // A sparse table can have a value at live_count + 1. Walk down
+    //     // to a guaranteed hole before searching for a border.
+    //     while self.tables[id].contains_key(&Key::Int(hi)) {
+    //         hi -= 1;
+    //     }
+    //     while hi - lo > 1 {
+    //         let mid = lo + (hi - lo) / 2;
+    //         if self.tables[id].contains_key(&Key::Int(mid)) {
+    //             lo = mid;
+    //         } else {
+    //             hi = mid;
+    //         }
+    //     }
+    //     lo
+    // }
+    // END BORDER
+
+    // BEGIN BORROWED QUERY
+    // pub(super) fn get_name(&self, name: &[u8]) -> Option<Value> {
+    //     let key = KeyRef::Bytes(super::byte_key::ByteKey::Borrowed(name));
+    //     let value = &self.sparse[self.sparse_slot(&key)?].1;
+    //     (*value != Value::Nil).then(|| value.clone())
+    // }
+    // END BORROWED QUERY
+
+    // Probe only positive indices. The live count bounds any initial
+    // run of consecutive integer keys even in a mixed sparse table.
+    spec fn stored(t:Mixed,i:int) -> bool {
+        get(t,Key::Int(i as i64)).is_some()
+    }
+
+    proof fn run_bound(t:Mixed,n:int)
+        requires
+            coherent(t),0<=n<=i64::MAX,
+            forall|i:int| 1<=i<=n ==> #[trigger] stored(t,i),
+        ensures live(t)>=n,
+        decreases n,
+    {
+        if n==0 {
+            count_bounds(t.array);
+            count_bounds(t.sparse.values);
+        } else {
+            let k=Key::Int(n as i64);
+            let prev=modify(t,k,None,0);
+            mixed_write(t,k,None,0,k);
+            assert forall|i:int| 1<=i<n implies #[trigger] stored(prev,i) by {
+                assert(stored(t,i));
+                assert(Key::Int(i as i64)!=k);
+                mixed_write(t,k,None,0,Key::Int(i as i64));
+            }
+            run_bound(prev,n-1);
+            assert(stored(t,n));
+            count_modify(t,k,None,0);
+        }
+    }
+
+    spec fn gap(t:Mixed,hi:int) -> int
+        decreases hi,
+    {
+        if hi<=1 || !stored(t,hi) { hi } else { gap(t,hi-1) }
+    }
+
+    proof fn gap_exists(t:Mixed,hi:int)
+        requires
+            coherent(t),1<=hi<=live(t)+1<=i64::MAX,
+            forall|i:int| hi<i<=live(t)+1 ==> #[trigger] stored(t,i),
+        ensures 1<=gap(t,hi)<=hi,!stored(t,gap(t,hi)),
+        decreases hi,
+    {
+        if stored(t,hi) {
+            assert forall|i:int| hi<=i<=live(t)+1 implies #[trigger] stored(t,i) by {}
+            if hi==1 {
+                run_bound(t,live(t)+1);
+                assert(false);
+            }
+            gap_exists(t,hi-1);
+        }
+    }
+
+    // Binary search needs a present left boundary and an absent right
+    // boundary, not monotonicity of the contents between them.
+    spec fn border(t:Mixed,lo:int,hi:int) -> int
+        decreases hi-lo,
+    {
+        if hi-lo<=1 { lo }
+        else {
+            let mid=lo+(hi-lo)/2;
+            if stored(t,mid) { border(t,mid,hi) } else { border(t,lo,mid) }
+        }
+    }
+
+    proof fn binary_border(t:Mixed,lo:int,hi:int)
+        requires 0<=lo<hi<=i64::MAX,lo==0 || stored(t,lo),!stored(t,hi),
+        ensures
+            lo<=border(t,lo,hi)<hi,
+            border(t,lo,hi)==0 || stored(t,border(t,lo,hi)),
+            !stored(t,border(t,lo,hi)+1),
+        decreases hi-lo,
+    {
+        if hi-lo>1 {
+            let mid=lo+(hi-lo)/2;
+            assert(0<hi-lo<=i64::MAX);
+            assert(lo<mid<hi);
+            if stored(t,mid) { binary_border(t,mid,hi); }
+            else { binary_border(t,lo,mid); }
+        }
+    }
+
+    spec fn raw_len(t:Mixed) -> int {
+        border(t,0,gap(t,live(t)+1))
+    }
+
+    proof fn trace_border(t:Mixed,ops:Seq<Update>)
+        requires coherent(t),tally(t,ops)<i64::MAX,
+        ensures ({
+            let out=replay(t,ops);
+            let n=raw_len(out);
+            0<=n<=tally(t,ops) && (n==0 || stored(out,n)) && !stored(out,n+1)
+        }),
+    {
+        let out=replay(t,ops);
+        mixed_trace(t,ops,Key::Bool(false));
+        count_trace(t,ops);
+        count_bounds(out.array);
+        count_bounds(out.sparse.values);
+        gap_exists(out,live(out)+1);
+        binary_border(out,0,gap(out,live(out)+1));
+    }
+
+    // A borrowed key probes only the sparse side, before or after
+    // indexing. No dense slot can shadow a byte string.
+    spec fn name_slot(t:Mixed,name:Seq<u8>) -> Option<int> {
+        let keys=t.sparse.keys;
+        let k=Key::Bytes(name);
+        if t.sparse.indexed { find(build(keys),k) } else { scan(keys,k) }
+    }
+
+    proof fn borrowed_read(t:Mixed,name:Seq<u8>)
+        requires coherent(t),
+        ensures
+            read(t.sparse.values,name_slot(t,name))==get(t,Key::Bytes(name)),
+            match name_slot(t,name) {
+                None => true,
+                Some(i) => 0<=i<t.sparse.values.len() && t.sparse.keys[i]==Key::Bytes(name),
+            },
+    {
+        index_refines_scan(t.sparse.keys,Key::Bytes(name));
+        deferred_read(t.sparse,Key::Bytes(name));
+    }
 }

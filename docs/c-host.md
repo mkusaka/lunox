@@ -127,6 +127,9 @@ and control flow through callbacks.
   file descriptor for `fileno` or access to ambient filesystem paths.
   The [CBMC harness](../verification/host_bounds.c) checks reply sizes
   against C read buffers and progress of successful writes.
+  Line iterators expose their file, format count, auto-close flag and
+  formats as C closure upvalues. Reconstructing an iterator with
+  `lua_pushcclosure` shares the file cursor with the original.
 * The OS library offers UTC calendar functions
   and the adapter uses [virtual temporary files](virtual-files.md). Opening
   the OS library exposes `os.exit`, which **terminates the embedding process**
@@ -169,7 +172,9 @@ and control flow through callbacks.
   after numeric results. A custom allocator also disables in-place loop
   transforms and direct string calls that could skip a refusal. The client
   stores completed bytes before the call succeeds. Intermediate Rust
-  buffers remain independent.
+  buffers remain independent. The same checks apply to strings returned
+  by `io.read`, `file:read` and line iterators. A failed allocation stops
+  a multi-format read before it consumes the next field.
   Substitutions charge for captures passed to a function or used as a
   table key and for a new result. An unchanged `string.gsub` result keeps
   its original string. `tostring` also preserves a string supplied by its

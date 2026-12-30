@@ -70,3 +70,28 @@ fn nonnumeric_keys_keep_their_namespace() {
     roundtrip!(UpvalueId, light);
     roundtrip!(Native, native);
 }
+
+// Compare read-only borrowed names with owned keys, including empty
+// names, embedded NUL, invalid UTF-8 and arbitrary length mismatches
+// within the four-byte bound.
+#[kani::proof]
+#[kani::unwind(8)]
+fn borrowed_names_use_byte_equality() {
+    use super::byte_key::ByteKey;
+    use std::rc::Rc;
+
+    let left = kani::any::<[u8; 4]>();
+    let right = kani::any::<[u8; 4]>();
+    let n = kani::any::<usize>();
+    let m = kani::any::<usize>();
+    kani::assume(n <= 4 && m <= 4);
+    let view = ByteKey::Borrowed(&left[..n]);
+    let stored = ByteKey::Shared(Rc::new(right[..m].to_vec()));
+    let mut equal = n == m;
+    for i in 0..n {
+        equal &= left[i] == right[i];
+    }
+    assert!((view == stored) == equal);
+    assert!(view.as_slice() == &left[..n]);
+    assert!(stored.as_slice() == &right[..m]);
+}

@@ -11,6 +11,9 @@ from textwrap import dedent, indent
 
 ROOT = Path(__file__).resolve().parents[1]
 KERNELS = [
+    ("vm", "fragments/ordinary", "begin_close_error"),
+    ("vm", "fragments/ordinary", "record_close_success"),
+    ("vm", "fragments/ordinary", "finish_close_error"),
     ("bytevm", "fragments/pending", "advance_close"),
     ("bytevm", "fragments/pending", "pending_results"),
     ("coroutine", "fragments/protected", "protected_boundary"),
@@ -342,6 +345,33 @@ def check(module, model, name):
     }"""
         if re.sub(r"(?m)^ *//[^\n]*\n", "", coroutine).count(trace) != 1:
             raise ValueError("thread slot or activation trace changed")
+        frame = (ROOT / "src/bytevm.rs").read_text(encoding="utf8")
+        if frame.count("""    pub(super) fn trace(&self, visit: &mut impl FnMut(&Value)) {
+        if let Some(id) = self.owner {
+            visit(&Value::Function(id));
+        }
+        for cell in self.regs.iter().chain(&self.function.upvalues) {
+            visit(&cell.borrow());
+        }
+        pending_results(&self.closing).iter().for_each(&mut *visit);
+        if let Some(extra) = &self.varargs {
+            extra.borrow().iter().for_each(&mut *visit);
+        }
+        self.closers.values.iter().for_each(visit);
+    }""") != 1:
+            raise ValueError("review bytevm roots against trace_frame")
+        frame = (ROOT / "src/test_api.rs").read_text(encoding="utf8")
+        if frame.count("""    pub(super) fn trace(&self, mut visit: impl FnMut(&Value)) {
+        self.slots.values.iter().for_each(&mut visit);
+        for slot in &self.slots.upvalues {
+            visit(&slot.borrow());
+        }
+        if let Some(values) = &self.returning {
+            values.iter().for_each(&mut visit);
+        }
+        self.close.iter().for_each(|(_, v)| visit(v));
+    }""") != 1:
+            raise ValueError("review test_api roots against trace_frame")
     if name == "bind_slots":
         clauses = """        while slots.len() < items.len()
             invariant
@@ -408,6 +438,25 @@ def check(module, model, name):
                 raise ValueError("pending return dispatch or roots changed")
         if "r.closing.take()" in rust:
             raise ValueError("pending return moved outside verified close transition")
+    if name == "begin_close_error":
+        for kind in ("struct CloseHandler", "enum CloseDecision"):
+            pattern = rf"^{kind} \{{\n.*?^\}}$"
+            actual = re.findall(pattern, rust, re.M | re.S)
+            if len(actual) != 1 or actual != re.findall(pattern, verus, re.M | re.S):
+                raise ValueError(f"close context changed for {kind}")
+        context = """match begin_close_error(
+            &mut self.close_handler,
+            self.threads.current,
+            self.native_depth,
+            finalizing,
+            self.exit_request.is_some(),
+            self.threads.closing_self(),
+        )"""
+        if rust.count(context) != 1:
+            raise ValueError("ordinary close handler context changed")
+    if name == "record_close_success":
+        signature = "fn record_close_success(active: &mut Option<CloseHandler>, transformed: bool)"
+        rust = rust.replace(signature + " {", signature + " -> () {")
     if name == "protected_boundary":
         clauses = """        while i != 0
             invariant
@@ -627,14 +676,16 @@ def check(module, model, name):
         schema = schema.replace("Native(&'static str)", "Native(Seq<u8>)")
         if dedent(schema) != dedent(model[0]):
             raise ValueError("review deferred lookup and normalized key domains")
-        for label, pattern in (
-            ("ARRAY PADDING", r"^    fn pad_array\(.*?^    \}"),
-            ("DENSE INSERT", r"^    pub\(super\) fn insert\(.*?(?=^        self.ensure_index\(\);)"),
-            ("REMOVE", r"^    pub\(super\) fn remove\(.*?^    \}"),
+        for label, source, pattern in (
+            ("BORDER", vm, r"^    fn len\(&self, id: usize\).*?^    \}"),
+            ("BORROWED QUERY", rust, r"^    pub\(super\) fn get_name\(.*?^    \}"),
+            ("ARRAY PADDING", rust, r"^    fn pad_array\(.*?^    \}"),
+            ("DENSE INSERT", rust, r"^    pub\(super\) fn insert\(.*?(?=^        self.ensure_index\(\);)"),
+            ("REMOVE", rust, r"^    pub\(super\) fn remove\(.*?^    \}"),
         ):
             marker = rf"^    // BEGIN {label}\n(.*?)^    // END {label}$"
             blocks = re.findall(marker, verus, re.M | re.S)
-            methods = re.findall(pattern, rust, re.M | re.S)
+            methods = re.findall(pattern, source, re.M | re.S)
             if len(blocks) != 1 or len(methods) != 1:
                 raise ValueError(f"{label} needs one runtime body and one model excerpt")
             excerpt = "\n".join(line.removeprefix("    // ") for line in blocks[0].splitlines())

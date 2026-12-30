@@ -296,6 +296,52 @@ struct CloseHandler {
     transformed: bool,
 }
 
+enum CloseDecision {
+    Bypass,
+    Reuse,
+    Transform(Value),
+}
+
+fn begin_close_error(
+    active: &mut Option<CloseHandler>,
+    thread: usize,
+    depth: usize,
+    finalizing: bool,
+    exiting: bool,
+    closing: bool,
+) -> CloseDecision {
+    let Some(handler) = active else {
+        return CloseDecision::Bypass;
+    };
+    if handler.thread != thread
+        || handler.depth != depth
+        || handler.finalizing != finalizing
+        || exiting
+        || closing
+    {
+        return CloseDecision::Bypass;
+    }
+    if handler.transformed {
+        handler.transformed = false;
+        CloseDecision::Reuse
+    } else {
+        CloseDecision::Transform(handler.function.clone())
+    }
+}
+
+fn record_close_success(active: &mut Option<CloseHandler>, transformed: bool) {
+    if let (true, Some(handler)) = (transformed, active) {
+        handler.transformed = true;
+    }
+}
+
+fn finish_close_error(active: Option<CloseHandler>) -> Option<Value> {
+    match active {
+        Some(handler) if !handler.transformed => Some(handler.function),
+        _ => None,
+    }
+}
+
 pub struct Lua {
     modules: [usize; 3],
     registry: usize,
@@ -1669,24 +1715,21 @@ impl Lua {
 
     fn prepare_close_error(&mut self, message: &str) -> bool {
         let finalizing = self.finalizing();
-        let Some(handler) = &mut self.close_handler else {
-            return false;
-        };
-        if handler.thread != self.threads.current
-            || handler.depth != self.native_depth
-            || handler.finalizing != finalizing
-            || self.exit_request.is_some()
-            || self.threads.closing_self()
-        {
-            return false;
+        match begin_close_error(
+            &mut self.close_handler,
+            self.threads.current,
+            self.native_depth,
+            finalizing,
+            self.exit_request.is_some(),
+            self.threads.closing_self(),
+        ) {
+            CloseDecision::Bypass => false,
+            CloseDecision::Reuse => true,
+            CloseDecision::Transform(function) => {
+                self.pending_error = Some(self.apply_handler(function, message));
+                true
+            }
         }
-        // A successful closer keeps the transformed value. A failed closer
-        // starts a new error and may itself have scopes to unwind.
-        if !std::mem::take(&mut handler.transformed) {
-            let function = handler.function.clone();
-            self.pending_error = Some(self.apply_handler(function, message));
-        }
-        true
     }
 
     fn unwind<T>(&mut self, closers: Values, mut outcome: Result<T>) -> Result<T> {
@@ -1752,9 +1795,7 @@ impl Lua {
             match result {
                 Ok(_) => {
                     self.pending_error = pending;
-                    if transformed && let Some(handler) = &mut self.close_handler {
-                        handler.transformed = true;
-                    }
+                    record_close_success(&mut self.close_handler, transformed);
                 }
                 Err(msg) => {
                     clean_exit = false;
@@ -2436,8 +2477,8 @@ impl Lua {
                         return Err(msg);
                     }
                     Err(msg) => {
-                        let handled = if let Some(h) = handler.filter(|h| !h.transformed) {
-                            self.apply_handler(h.function, &msg)
+                        let handled = if let Some(f) = finish_close_error(handler) {
+                            self.apply_handler(f, &msg)
                         } else {
                             self.take_protected_error(&msg)
                         };
@@ -2655,6 +2696,46 @@ mod warnings;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_owning_context_consumes_the_close_handler_marker() {
+        for context in 0..32 {
+            let mut handler = Some(CloseHandler {
+                function: Value::Function(7),
+                thread: 1,
+                depth: 1,
+                finalizing: false,
+                transformed: true,
+            });
+            let decision = begin_close_error(
+                &mut handler,
+                1 + (context & 1),
+                1 + ((context >> 1) & 1),
+                context & 4 != 0,
+                context & 8 != 0,
+                context & 16 != 0,
+            );
+            if context == 0 {
+                assert!(matches!(decision, CloseDecision::Reuse));
+                assert!(!handler.as_ref().unwrap().transformed);
+                assert!(matches!(
+                    begin_close_error(&mut handler, 1, 1, false, false, false),
+                    CloseDecision::Transform(Value::Function(7))
+                ));
+                record_close_success(&mut handler, true);
+            } else {
+                assert!(matches!(decision, CloseDecision::Bypass));
+            }
+            assert!(handler.as_ref().unwrap().transformed);
+            assert_eq!(finish_close_error(handler), None);
+        }
+        let mut none = None;
+        assert!(matches!(
+            begin_close_error(&mut none, 0, 0, false, false, false),
+            CloseDecision::Bypass
+        ));
+        assert_eq!(finish_close_error(none), None);
+    }
 
     #[test]
     fn borrowed_identifiers_respect_overwrites_and_retained_missing_keys() -> Result<()> {

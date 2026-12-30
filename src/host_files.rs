@@ -35,10 +35,10 @@ impl Lua {
         let len = data.len();
         let result = match op {
             "vread" if (1..=65536).contains(&b) => {
-                self.read_io_inner("reader.read", &[file, Int(b)])
+                self.read_io_inner("reader.read", &[file, Int(b)], true)
             }
             "vwrite" if len <= 65536 => {
-                self.read_io_inner("reader.write", &[file, Value::bytes(data)])
+                self.read_io_inner("reader.write", &[file, Value::bytes(data)], true)
             }
             "vseek" => {
                 let origin = match data.as_slice() {
@@ -47,9 +47,9 @@ impl Lua {
                     [2] => "end",
                     _ => return (-22, vec![]),
                 };
-                self.read_io_inner("reader.seek", &[file, bytes(origin), Int(b)])
+                self.read_io_inner("reader.seek", &[file, bytes(origin), Int(b)], true)
             }
-            "vclose" => self.read_io_inner("reader.close", &[file]),
+            "vclose" => self.read_io_inner("reader.close", &[file], true),
             _ => return (-22, vec![]),
         };
         let Ok(result) = result else {

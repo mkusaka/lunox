@@ -116,6 +116,8 @@ mod host_display;
 mod host_gmatch;
 #[path = "host_libraries.rs"]
 mod host_libraries;
+#[path = "host_lines.rs"]
+mod host_lines;
 #[path = "host_random.rs"]
 mod host_random;
 #[path = "host_strings.rs"]
@@ -320,6 +322,7 @@ impl Lua {
             "utf8.codes.strict",
             "utf8.codes.lax",
             host_gmatch::NAME,
+            host_lines::NAME,
         ];
         for table in &vm.tables {
             for (_, value) in table.stored_entries() {
@@ -423,6 +426,14 @@ impl Lua {
                 .natives
                 .get(count(!handle)?)
                 .ok_or("invalid host builtin")?;
+            if name == host_lines::NAME {
+                let slots = self
+                    .callback_slots
+                    .get(&id)
+                    .ok_or("missing line iterator")?
+                    .clone();
+                return self.call_lines(&slots);
+            }
             let pattern = name == host_gmatch::NAME;
             let state = self
                 .callback_slots
@@ -1398,10 +1409,14 @@ impl Lua {
                     .natives
                     .get(count(a)?)
                     .ok_or("invalid builtin")?;
-                if b != 0 && *name == host_gmatch::NAME {
-                    let state = s.upvalues.get(2).ok_or("missing pattern state")?;
-                    let state = state.borrow().clone();
-                    let results = self.call_gmatch(state)?;
+                if b != 0 && matches!(*name, host_gmatch::NAME | host_lines::NAME) {
+                    let results = if *name == host_lines::NAME {
+                        self.call_lines(&s.upvalues)?
+                    } else {
+                        let state = s.upvalues.get(2).ok_or("missing pattern state")?;
+                        let state = state.borrow().clone();
+                        self.call_gmatch(state)?
+                    };
                     // Zero already requests ordinary builtin dispatch.
                     n = if results.is_empty() {
                         -1
