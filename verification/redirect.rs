@@ -244,6 +244,29 @@ spec fn close_layout(args:Seq<int>,route:Seq<int>,resource:int,error:Option<int>
     &&& forall |j:int| 0<=j<route.len() ==> #[trigger] args[j]==route[route.len()-1-j]
 }
 
+// Prove the sequence facts without expanding any heap traversal.
+proof fn close_operands(route:Seq<int>,resource:int,error:Option<int>)
+    ensures ({
+        let actual=arguments(route,close_args(resource,error));
+        &&& close_layout(actual,route,resource,error)
+        &&& route.len()>0 ==> actual[route.len()-1]==route[0]
+    }),
+{
+    let args=close_args(resource,error);
+    let actual=arguments(route,args);
+    let n=route.len() as int;
+    assert forall |j:int| 0<=j<n implies #[trigger] actual[j]==route[n-1-j] by {}
+    match error {
+        None => { assert(args.len()==1 && args[0]==resource); },
+        Some(e) => {
+            assert(args.len()==2 && args[0]==resource && args[1]==e);
+            assert(actual[n+1]==args[1]);
+        },
+    }
+    assert(actual[n]==args[0]);
+    if n>0 { assert(actual[n-1]==route[0]); }
+}
+
 proof fn close_dispatch(h:Heap,method:Option<int>,nil:int,route:Seq<int>,last:int,
                         resource:int,error:Option<int>)
     requires
@@ -264,12 +287,17 @@ proof fn close_dispatch(h:Heap,method:Option<int>,nil:int,route:Seq<int>,last:in
     }),
 {
     let args=close_args(resource,error);
-    let actual=arguments(route,args);
+    close_operands(route,resource,error);
     route_result(h,route,last,args,0);
-    assert forall |j:int| 0<=j<route.len() implies #[trigger] actual[j]==route[route.len()-1-j] by {}
-    if method.is_none() && route.len()>0 {
-        assert(actual[route.len()-1]==route[0]);
+    if route.len()<=15 {
+        let actual=arguments(route,args);
+        assert(resolve(h,close_target(method,nil),args,0)==resolve(h,last,actual,route.len()));
+        match h(last) {
+            Target::Forward(_) => { assert(route.len()==15); },
+            _ => {},
+        }
     }
+
 }
 
 // Removing __close permits an early type error only if nil has no

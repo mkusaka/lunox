@@ -176,7 +176,7 @@ static int write_string(lua_State *L,FILE *file,size_t len,int64_t *written) {
         Buffer *copy=*copy_slot(L,id.handle);
         if (!copy) abort();
         len=copy->len;
-        data=copy->bytes;
+        data=copy->bytes+copy_prefix(copy->len);
     } else if (id.kind==STRING_EXTERNAL) {
         External *ext=*external_slot(L,id.handle);
         len=ext->len;
