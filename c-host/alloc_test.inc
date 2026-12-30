@@ -5372,6 +5372,34 @@ static void check_mixed_peer_limit(lua_State *L) {
         lua_pop(L,1);
     }
 
+    /* A native conversion calls its metamethod via lua_call. It and
+       the reentrant host callback spend one native level apiece. */
+    const char *conversions[] = {
+        "local t=setmetatable({},{__tostring=mixed_peer});"
+        "function mixed_lua() tostring(t) end",
+        "local t=setmetatable({},{__tostring=mixed_peer});"
+        "function mixed_lua() return tostring(t) end",
+        "local t=setmetatable({},{__tostring=mixed_peer});"
+        "function mixed_lua() print(t) end",
+    };
+    for (size_t i=0;i<sizeof(conversions)/sizeof(conversions[0]);++i) {
+        assert(luaL_dostring(L,conversions[i])==LUA_OK);
+        peer_steps=0;
+        lua_getglobal(L,"mixed_lua");
+        assert(lua_pcall(L,0,0,0)==LUA_ERRRUN);
+        assert(peer_steps==99 && lua_gettop(L)==top+1);
+        assert(!strcmp(lua_tostring(L,-1),"C stack overflow"));
+        lua_pop(L,1);
+    }
+
+    assert(luaL_dostring(L,
+        "local t=setmetatable({},{__tostring=mixed_peer});"
+        "function mixed_lua() pcall(tostring,t) end")==LUA_OK);
+    peer_steps=0;
+    lua_getglobal(L,"mixed_lua");
+    assert(lua_pcall(L,0,0,0)==LUA_OK);
+    assert(peer_steps==66 && lua_gettop(L)==top);
+
     peer_steps=0;
     assert(luaL_dostring(L,"function mixed_lua() pcall(mixed_peer) end")==LUA_OK);
     lua_getglobal(L,"mixed_lua");

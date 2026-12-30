@@ -2722,7 +2722,8 @@ impl Lua {
         caller: gc::Mark,
     ) -> Result<Values> {
         self.check_exit()?;
-        let result = self.guarded(|vm| vm.debug_call(f, args, name, false, caller));
+        let limit = self.dispatch_limit(&f, &caller);
+        let result = self.guarded_to(limit, |vm| vm.debug_call(f, args, name, false, caller));
         self.check_exit()?;
         result
     }
@@ -2928,20 +2929,27 @@ impl Lua {
         let retained = callback.unwrap_or(retained);
         // An editable caller row owns its live operands separately.
         let retained = if transfer { mark } else { retained };
-        let limit = 64;
-        #[cfg(all(feature = "c-host", target_os = "linux"))]
-        let limit = if self.depth >= limit {
-            self.host_worker_call_limit(&f, std::ptr::from_ref(&mark).addr())
-                .unwrap_or(limit)
-        } else {
-            limit
-        };
+        let limit = self.dispatch_limit(&f, &mark);
         let result = self.guarded_to(limit, |vm| {
             vm.debug_call(f, args, name, retain_failure, retained)
         });
         self.roots.restore(mark);
         self.check_exit()?;
         result
+    }
+
+    // Both transferred arguments and scoped calls run on the same
+    // worker. Use the same stack interval check before deeper reentry.
+    #[inline]
+    fn dispatch_limit(&self, target: &Value, here: &gc::Mark) -> usize {
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if self.depth >= 64 {
+            return self
+                .host_worker_call_limit(target, std::ptr::from_ref(here).addr())
+                .unwrap_or(64);
+        }
+        let _ = (target, here);
+        64
     }
 
     #[cfg(all(feature = "c-host", target_os = "linux"))]
@@ -2956,6 +2964,13 @@ impl Lua {
         let resolved;
         let id = match target {
             Value::Function(id) => id,
+            // luaL_tolstring invokes its metamethod through lua_call,
+            // so repeated mixed conversion consumes native depth too.
+            Value::Native("tostring" | "print" | "string.format")
+                if self.host_call_reentered() && self.native_depth < NATIVE_LIMIT =>
+            {
+                return Some(NATIVE_LIMIT * 2 + 64);
+            }
             Value::Native(_) => return None,
             _ => {
                 resolved = self.check_call_chain(target).ok()?;

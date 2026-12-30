@@ -62,7 +62,13 @@ impl TostringSlots {
             frame.root_for_hook(&mut vm.roots);
             self.live = Some((base, frame.bindings.clone()));
         }
+        // luaL_callmeta crosses a non-yieldable native call boundary.
+        if vm.native_depth + vm.sync_dispatches + 1 >= super::NATIVE_LIMIT {
+            return Err("C stack overflow".into());
+        }
+        vm.native_depth += 1;
         let outcome = vm.invoke_named_with_transfer(method, vec![value], None, true);
+        vm.native_depth -= 1;
         let (_, cells) = self.live.as_ref().unwrap();
         for (value, (_, cell)) in args.iter_mut().zip(cells.iter()) {
             *value = cell.borrow().clone();

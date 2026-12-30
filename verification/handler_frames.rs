@@ -1566,16 +1566,6 @@ verus! {
 //         failure.unprotected = previous;
 //         if result.is_err() && !failure.deferred.is_empty() && !failure.failed_calls.is_empty() {
 //             failure.require_peer = true;
-//             #[cfg(target_os = "linux")]
-//             if self.debug_state.require_bridge.is_some() {
-//                 self.debug_state
-//                     .loader_callers
-//                     .push(super::debug::LoaderCaller {
-//                         debug_index: depth,
-//                         api_index: failure.deferred.len() - 1,
-//                         close_prefix: self.debug_state.require_closers.len(),
-//                     });
-//             }
 //         }
 //     }
 //     result
@@ -1616,6 +1606,21 @@ verus! {
 //         failure
 //             .deferred
 //             .push(super::test_api::ApiContinuation::peer(stack, closing, None));
+//         // Publish only after this callback committed its own row.
+//         // A transport error can bypass this finish entirely.
+//         #[cfg(target_os = "linux")]
+//         if !resetting
+//             && failure.unprotected != failure.resume_prefix
+//             && self.debug_state.require_bridge.is_some()
+//         {
+//             self.debug_state
+//                 .loader_callers
+//                 .push(super::debug::LoaderCaller {
+//                     debug_index: failure.unprotected,
+//                     api_index: failure.deferred.len() - 1,
+//                     close_prefix: self.debug_state.require_closers.len(),
+//                 });
+//         }
 //     }
 //     return outcome;
 // }
@@ -3224,47 +3229,212 @@ verus! {
     }
 
     fn record_loader_caller(
-        rows: &mut Vec<LoaderCaller>, debug_index: usize, deferred: usize, close_prefix: usize,
-        saved: bool, failed: bool, failed_calls: bool, bridge: bool,
-    ) -> (recorded: bool)
+        rows: &mut Vec<LoaderCaller>, debug_index: usize, ordinal: usize, close_prefix: usize,
+    )
         requires
-            ordered_loader_callers(old(rows)@),
-            saved && failed && failed_calls && bridge && deferred > 0 ==> ({
-                &&& old(rows)@.len() < usize::MAX
-                &&& (old(rows)@.len() > 0 ==> ({
-                    let inner = old(rows)@.last();
-                    &&& inner.debug_index > debug_index
-                    &&& inner.api_index < deferred - 1
-                    &&& inner.close_prefix <= close_prefix
-                }))
+            ordered_loader_callers(old(rows)@), old(rows)@.len() < usize::MAX,
+            old(rows)@.len() > 0 ==> ({
+                let inner = old(rows)@.last();
+                &&& inner.debug_index > debug_index
+                &&& inner.api_index < ordinal
+                &&& inner.close_prefix <= close_prefix
             }),
         ensures
-            recorded == (saved && failed && failed_calls && bridge && deferred > 0),
             ordered_loader_callers(final(rows)@),
-            final(rows)@ == if recorded {
-                old(rows)@.push(LoaderCaller { debug_index, api_index: (deferred - 1) as usize, close_prefix })
-            } else { old(rows)@ },
+            final(rows)@ == old(rows)@.push(LoaderCaller {
+                debug_index, api_index: ordinal, close_prefix,
+            }),
     {
-        if saved && failed && failed_calls && bridge && deferred != 0 {
-            let row = LoaderCaller { debug_index, api_index: deferred - 1, close_prefix };
-            let ghost before = rows@;
-            rows.push(row);
-            assert forall |i:int,j:int| 0 <= i < j < rows@.len() implies {
-                let inner = #[trigger] rows@[i];
-                let outer = #[trigger] rows@[j];
-                inner.debug_index > outer.debug_index && inner.api_index < outer.api_index
-                    && inner.close_prefix <= outer.close_prefix
-            } by {
-                if j == before.len() && i < j - 1 {
-                    assert(before[i].debug_index > before[j - 1].debug_index);
-                    assert(before[i].api_index < before[j - 1].api_index);
-                    assert(before[i].close_prefix <= before[j - 1].close_prefix);
-                }
+        let row = LoaderCaller { debug_index, api_index: ordinal, close_prefix };
+        let ghost before = rows@;
+        rows.push(row);
+        assert forall |i:int,j:int| 0 <= i < j < rows@.len() implies {
+            let inner = #[trigger] rows@[i];
+            let outer = #[trigger] rows@[j];
+            inner.debug_index > outer.debug_index && inner.api_index < outer.api_index
+                && inner.close_prefix <= outer.close_prefix
+        } by {
+            if j == before.len() && i < j - 1 {
+                assert(before[i].debug_index > before[j - 1].debug_index);
+                assert(before[i].api_index < before[j - 1].api_index);
+                assert(before[i].close_prefix <= before[j - 1].close_prefix);
             }
-            true
-        } else {
-            false
         }
+    }
+
+    // Bridge metadata is emitted at the append site, after its own
+    // RetainFrame send succeeds if needed. Older
+    // deferred records, including synthetic Lua error rows, cannot
+    // become the API index for this callback.
+    fn finish_callback_record(
+        rows: &mut Vec<LoaderCaller>, deferred: &mut Vec<u64>, failed_calls: &mut Vec<u64>,
+        identity: u64, function: Option<u64>, failed: bool, resetting: bool,
+        finalizing: bool, owner: bool, stack_len: usize, unprotected: usize, resume_prefix: usize,
+        has_record: bool, has_closers: bool, retain_delivered: bool, bridge: bool, close_prefix: usize,
+    ) -> (ordinal: Option<usize>)
+        requires
+            unprotected < usize::MAX,
+            old(deferred)@.len() < usize::MAX, old(failed_calls)@.len() < usize::MAX,
+            old(rows)@.len() < usize::MAX, ordered_loader_callers(old(rows)@),
+            failed && !resetting && !finalizing && owner && stack_len == unprotected + 1
+                && (!has_record || retain_delivered) && unprotected != resume_prefix && bridge
+                ==> forall |i:int| 0 <= i < old(rows)@.len() ==> ({
+                    let inner = #[trigger] old(rows)@[i];
+                    &&& inner.debug_index > unprotected
+                    &&& inner.api_index < old(deferred)@.len()
+                    &&& inner.close_prefix <= close_prefix
+                }),
+        ensures
+            ordered_loader_callers(final(rows)@),
+            ({
+                let publish = failed && (resetting || !finalizing) && owner
+                    && (resetting || stack_len == unprotected + 1);
+                let committed = publish && (resetting || !has_record || retain_delivered);
+                let append = committed && (!resetting || has_closers);
+                let debug = committed && !resetting && unprotected != resume_prefix && function.is_some();
+                let metadata = append && !resetting && unprotected != resume_prefix && bridge;
+                &&& ordinal == if append { Some(old(deferred).len()) } else { None }
+                &&& final(deferred)@ == if append { old(deferred)@.push(identity) } else { old(deferred)@ }
+                &&& final(failed_calls)@ == if debug {
+                    old(failed_calls)@.push(function.unwrap())
+                } else { old(failed_calls)@ }
+                &&& final(rows)@ == if metadata {
+                    old(rows)@.push(LoaderCaller {
+                        debug_index: unprotected, api_index: old(deferred).len(), close_prefix,
+                    })
+                } else { old(rows)@ }
+                &&& metadata ==> ({
+                    let row = final(rows)@.last();
+                    &&& row.debug_index + 1 == stack_len
+                    &&& row.api_index == final(deferred)@.len() - 1
+                    &&& final(deferred)@[row.api_index as int] == identity
+                })
+            }),
+    {
+        let (retain, note_function, append) = finish_host_failure(
+            failed, resetting, finalizing, owner, stack_len, unprotected, resume_prefix,
+            has_record, function.is_some(), has_closers,
+        );
+        if retain && !retain_delivered {
+            return None;
+        }
+        if note_function {
+            failed_calls.push(function.unwrap());
+        }
+        if append {
+            deferred.push(identity);
+            let ordinal = deferred.len() - 1;
+            if !resetting && unprotected != resume_prefix && bridge {
+                record_loader_caller(rows, unprotected, ordinal, close_prefix);
+            }
+            Some(ordinal)
+        } else {
+            None
+        }
+    }
+
+    // The offset is a stack position, so recursive callbacks of the
+    // same function still have distinct indices. Balanced nesting
+    // restores the outer prefix before its own finish.
+    proof fn nested_callback_debug_depth(outer: Seq<u64>, added: Seq<u64>)
+        requires outer.len() > 0, added.len() > 0,
+        ensures
+            (outer + added).len() - 1 > outer.len() - 1,
+            (outer + added).take(outer.len() as int) == outer,
+    {
+        assert((outer + added).take(outer.len() as int) =~= outer);
+    }
+
+    // Pair the actual finish transitions for nested invocations.
+    // The debug push raises the child's index even for the same
+    // function. The completed child appends first, then its caller.
+    fn finish_nested_callback_pair(
+        rows: &mut Vec<LoaderCaller>, deferred: &mut Vec<u64>, failed_calls: &mut Vec<u64>,
+        outer_len: usize, added: usize, resume_prefix: usize, function: u64,
+        child: u64, outer: u64, inner_prefix: usize, outer_prefix: usize,
+    )
+        requires
+            old(rows)@.len() == 0,
+            old(deferred)@.len() + 2 <= usize::MAX,
+            old(failed_calls)@.len() + 2 <= usize::MAX,
+            outer_len + added <= usize::MAX, added > 0,
+            resume_prefix < outer_len - 1,
+            inner_prefix <= outer_prefix,
+        ensures
+            ordered_loader_callers(final(rows)@), final(rows)@.len() == 2,
+            final(deferred)@ == old(deferred)@.push(child).push(outer),
+            final(failed_calls)@ == old(failed_calls)@.push(function).push(function),
+            final(rows)@[0].debug_index == outer_len + added - 1,
+            final(rows)@[1].debug_index == outer_len - 1,
+            final(rows)@[0].api_index == old(deferred)@.len(),
+            final(rows)@[1].api_index == old(deferred)@.len() + 1,
+    {
+        let child_len = outer_len + added;
+        let child_depth = child_len - 1;
+        let outer_depth = outer_len - 1;
+        finish_callback_record(
+            rows, deferred, failed_calls, child, Some(function), true, false, false, true,
+            child_len, child_depth, resume_prefix, true, false, true, true, inner_prefix,
+        );
+        finish_callback_record(
+            rows, deferred, failed_calls, outer, Some(function), true, false, false, true,
+            outer_len, outer_depth, resume_prefix, true, false, true, true, outer_prefix,
+        );
+    }
+
+    // Even after a finish packet arrives, a failed retain send must
+    // leave both previously recorded rows and their metadata intact.
+    fn interrupted_callback_finish(
+        rows: &mut Vec<LoaderCaller>, deferred: &mut Vec<u64>, failed_calls: &mut Vec<u64>,
+        stack_len: usize, identity: u64, close_prefix: usize,
+    )
+        requires
+            stack_len > 0, old(rows)@.len() < usize::MAX,
+            old(deferred)@.len() < usize::MAX, old(failed_calls)@.len() < usize::MAX,
+            ordered_loader_callers(old(rows)@),
+        ensures
+            final(rows)@ == old(rows)@,
+            final(deferred)@ == old(deferred)@,
+            final(failed_calls)@ == old(failed_calls)@,
+    {
+        let _ = finish_callback_record(
+            rows, deferred, failed_calls, identity, Some(identity), true, false, false, true,
+            stack_len, stack_len - 1, 0, true, false, false, true, close_prefix,
+        );
+    }
+
+    spec fn former_loader_publish(
+        saved: bool, failed: bool, deferred: nat, failed_calls: nat, bridge: bool,
+    ) -> bool {
+        saved && failed && deferred > 0 && failed_calls > 0 && bridge
+    }
+
+    // The former post-session check could observe an earlier direct
+    // record after an interrupted outer callback. It used the last
+    // ordinal again even though the outer finish never appended.
+    proof fn outer_error_cannot_prove_own_append(
+        earlier: Seq<u64>, failed_calls: Seq<u64>, child: LoaderCaller,
+        outer_debug_index: usize, outer_close_prefix: usize,
+    )
+        requires
+            earlier.len() > 0, failed_calls.len() > 0, child.api_index == earlier.len() - 1,
+            outer_debug_index < child.debug_index, child.close_prefix <= outer_close_prefix,
+        ensures former_loader_publish(true, true, earlier.len(), failed_calls.len(), true), ({
+            let mistaken_outer = LoaderCaller {
+                debug_index: outer_debug_index,
+                api_index: (earlier.len() - 1) as usize,
+                close_prefix: outer_close_prefix,
+            };
+            !ordered_loader_callers(seq![child, mistaken_outer])
+        }),
+    {
+        let mistaken_outer = LoaderCaller {
+            debug_index: outer_debug_index,
+            api_index: (earlier.len() - 1) as usize,
+            close_prefix: outer_close_prefix,
+        };
+        let rows = seq![child, mistaken_outer];
+        assert(rows[0].api_index == rows[1].api_index);
     }
 
     // None projects a Lua activation or a non-direct API activation.

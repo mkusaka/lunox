@@ -51,7 +51,9 @@ use both a Lua frame and a C callback while counting once toward the
 boundary after 199 alternating callbacks, including calls redirected
 through one or two callable tables. The same comparison runs on both
 fallback stack sizes. An extra protected Lua call in each iteration
-reduces that count to 99. The client supplies its own callback
+reduces that count to 99. A round trip through a C `__tostring`
+method also reaches 99, including tail calls and `print`. Adding
+`pcall` around the conversion reduces it to 66. The client supplies its own callback
 stack, so recursive C code still needs sufficient space on that thread.
 
 Both `coroutine.create` and `coroutine.wrap` allocate the C thread handle

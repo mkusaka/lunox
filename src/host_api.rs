@@ -826,16 +826,6 @@ impl Lua {
             failure.unprotected = previous;
             if result.is_err() && !failure.deferred.is_empty() && !failure.failed_calls.is_empty() {
                 failure.require_peer = true;
-                #[cfg(target_os = "linux")]
-                if self.debug_state.require_bridge.is_some() {
-                    self.debug_state
-                        .loader_callers
-                        .push(super::debug::LoaderCaller {
-                            debug_index: depth,
-                            api_index: failure.deferred.len() - 1,
-                            close_prefix: self.debug_state.require_closers.len(),
-                        });
-                }
             }
         }
         result
@@ -962,6 +952,21 @@ impl Lua {
                 failure
                     .deferred
                     .push(super::test_api::ApiContinuation::peer(stack, closing, None));
+                // Publish only after this callback committed its own row.
+                // A transport error can bypass this finish entirely.
+                #[cfg(target_os = "linux")]
+                if !resetting
+                    && failure.unprotected != failure.resume_prefix
+                    && self.debug_state.require_bridge.is_some()
+                {
+                    self.debug_state
+                        .loader_callers
+                        .push(super::debug::LoaderCaller {
+                            debug_index: failure.unprotected,
+                            api_index: failure.deferred.len() - 1,
+                            close_prefix: self.debug_state.require_closers.len(),
+                        });
+                }
             }
             return outcome;
         }

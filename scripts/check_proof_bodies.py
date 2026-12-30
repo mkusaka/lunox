@@ -1092,6 +1092,21 @@ impl FailedCallback {
                 failure
                     .deferred
                     .push(super::test_api::ApiContinuation::peer(stack, closing, None));
+                // Publish only after this callback committed its own row.
+                // A transport error can bypass this finish entirely.
+                #[cfg(target_os = "linux")]
+                if !resetting
+                    && failure.unprotected != failure.resume_prefix
+                    && self.debug_state.require_bridge.is_some()
+                {
+                    self.debug_state
+                        .loader_callers
+                        .push(super::debug::LoaderCaller {
+                            debug_index: failure.unprotected,
+                            api_index: failure.deferred.len() - 1,
+                            close_prefix: self.debug_state.require_closers.len(),
+                        });
+                }
             }
             return outcome;
         }"""
@@ -6623,14 +6638,27 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
     if model == "host_stack" and name == "worker_room":
         vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
         adapter = (ROOT / "c-host/alloc.inc").read_text(encoding="utf8")
-        deeper = """        let limit = 64;
+        dispatch_limit = """    #[inline]
+    fn dispatch_limit(&self, target: &Value, here: &gc::Mark) -> usize {
         #[cfg(all(feature = "c-host", target_os = "linux"))]
-        let limit = if self.depth >= limit {
-            self.host_worker_call_limit(&f, std::ptr::from_ref(&mark).addr())
-                .unwrap_or(limit)
-        } else {
-            limit
-        };
+        if self.depth >= 64 {
+            return self
+                .host_worker_call_limit(target, std::ptr::from_ref(here).addr())
+                .unwrap_or(64);
+        }
+        let _ = (target, here);
+        64
+    }"""
+        conversion = """        if vm.native_depth + vm.sync_dispatches + 1 >= super::NATIVE_LIMIT {
+            return Err("C stack overflow".into());
+        }
+        vm.native_depth += 1;
+        let outcome = vm.invoke_named_with_transfer(method, vec![value], None, true);
+        vm.native_depth -= 1;"""
+        if (vm.count(dispatch_limit) != 1 or
+                (ROOT / "src/meta.rs").read_text(encoding="utf8").count(conversion) != 1):
+            raise ValueError("review mixed worker guard and conversion charge")
+        deeper = """        let limit = self.dispatch_limit(&f, &mark);
         let result = self.guarded_to(limit, |vm| {
             vm.debug_call(f, args, name, retain_failure, retained)
         });"""
@@ -6646,6 +6674,13 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
         let resolved;
         let id = match target {
             Value::Function(id) => id,
+            // luaL_tolstring invokes its metamethod through lua_call,
+            // so repeated mixed conversion consumes native depth too.
+            Value::Native("tostring" | "print" | "string.format")
+                if self.host_call_reentered() && self.native_depth < NATIVE_LIMIT =>
+            {
+                return Some(NATIVE_LIMIT * 2 + 64);
+            }
             Value::Native(_) => return None,
             _ => {
                 resolved = self.check_call_chain(target).ok()?;
@@ -8968,7 +9003,8 @@ fn publish_integer(cell: &Slot, value: i64) {
                     "argv.extend(self.eval(env, &Expr::Vararg)?);",
                     "self.invoke_evaluated(f, argv, call_symbol(env, expr), caller)",
                     "self.invoke_evaluated(f, args, call_symbol(env, expr), caller)",
-                    "self.guarded(|vm| vm.debug_call(f, args, name, false, caller))",
+                    "let limit = self.dispatch_limit(&f, &caller);",
+                    "self.guarded_to(limit, |vm| vm.debug_call(f, args, name, false, caller))",
                 ))):
             raise ValueError("review source call operand root coverage")
         rust = rust.replace("fn value(&mut self, value: &Value) {",

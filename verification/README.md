@@ -480,6 +480,14 @@ physical room guard and the wider limit still requires native headroom.
 The source checker pins the raw lookups and redirect bound. The proof
 takes the lookup path and function classifications from the VM snapshot.
 
+Direct entries into `tostring`, `print` and `string.format` can use
+the mixed VM limit on a reentered worker with native headroom.
+`admit_conversion` checks that additional case separately from the
+receiver-chain model. `enter_conversion_callback` accounts for the
+non-yieldable call into the conversion method, assuming both input
+counters are bounded by the native limit. The checker pins the charge
+and repayment and the common guard used by both invocation paths.
+
 A reentrant Lua closure can use a VM limit of 464 if the native depth
 is below 200 and the worker guard passes. A C peer can use that same
 additional VM limit at VM depth 200 or deeper if it is reentrant,

@@ -209,6 +209,41 @@ verus! {
         if depth >= limit { None } else { Some(depth + 1) }
     }
 
+    // Direct standard-library conversion entries are separate from the
+    // receiver-chain model below. The helper's boolean input classifies
+    // the three native identities which use the editable tostring slots.
+    fn admit_conversion(
+        vm_depth: usize, native_depth: usize, conversion: bool, peer: bool,
+        bases: &[(usize, usize)], current: usize, bounds: Option<(usize, usize)>, here: usize,
+    ) -> (entered: Option<usize>)
+        ensures
+            entered.is_some() == (vm_depth < NORMAL_DEPTH ||
+                (conversion && peer && worker_admits(bounds, here) &&
+                reentered(bases@, current) && native_depth < NATIVE_LIMIT && vm_depth < MIXED_DEPTH)),
+            entered.is_some() ==> entered.unwrap() == vm_depth + 1 && entered.unwrap() <= MIXED_DEPTH,
+    {
+        let room = match bounds {
+            Some((low, high)) => worker_room(low, high, here),
+            None => false,
+        };
+        let limit = if vm_depth >= NORMAL_DEPTH && peer && room && conversion
+            && host_call_reentered(bases, current) && native_depth < NATIVE_LIMIT {
+            MIXED_DEPTH
+        } else {
+            NORMAL_DEPTH
+        };
+        begin_guarded(vm_depth, limit)
+    }
+
+    fn enter_conversion_callback(native: usize, dispatches: usize) -> (out: Option<usize>)
+        requires native <= NATIVE_LIMIT, dispatches <= NATIVE_LIMIT,
+        ensures
+            out.is_some() == (native + dispatches + 1 < NATIVE_LIMIT),
+            out.is_some() ==> out.unwrap() == native + 1 && out.unwrap() + dispatches < NATIVE_LIMIT,
+    {
+        if native + dispatches + 1 >= NATIVE_LIMIT { None } else { Some(native + 1) }
+    }
+
     // The worker check never consumes a native-depth allowance. Its two
     // numeric limits bound the VM counter, independently of the
     // native protected-call counter.
