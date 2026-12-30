@@ -2092,9 +2092,10 @@ impl FailedCallback {
         }
         let n = table.array_border();
         table.remember_length(n);
-        if (0..i64::MAX).contains(&n)
+        let n = table.extend_border(n);
+        if n >= 0
             && (n == 0 || table.contains_key(&Key::Int(n)))
-            && !table.contains_key(&Key::Int(n + 1))
+            && (n == i64::MAX || !table.contains_key(&Key::Int(n + 1)))
         {
             return n;
         }
@@ -3132,7 +3133,7 @@ impl HostStrings {
         vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
         table_alloc = """    fn alloc(&mut self) -> usize {
         if let Some(id) = self.free_tables.pop() {
-            if id <= Builtin::Utf8.id() {
+            if id <= Builtin::Os.id() {
                 self.original_libraries = false;
             }
             return id;
@@ -5854,7 +5855,14 @@ let method = method?;
         # unopened native field to the ordinary sparse lookup model.
         definition, = re.findall(r"^const fn library\(.*?^\}", vm, re.M | re.S)
         modules = re.findall(r"library!\(\s*(\w+),([^)]*)\);", definition)
-        slots = ["Math", "Debug", "StringLib", "Coroutine", "TableLib", "Utf8"]
+        slots = ["Math", "Debug", "StringLib", "Coroutine", "TableLib", "Utf8", "Io", "Os"]
+        io = (ROOT / "src/io.rs").read_text(encoding="utf8")
+        os_module = (ROOT / "src/os.rs").read_text(encoding="utf8")
+        if (io.count("const IO_LIBRARY: &super::Library = super::library(super::Builtin::Io.id()).unwrap();") != 1
+                or io.count("table.install_natives(IO_LIBRARY.name.len() + 1, IO_LIBRARY.fields);") != 1
+                or os_module.count("const OS_NAMES: &[&str] = super::library(super::Builtin::Os.id()).unwrap().fields;") != 1
+                or os_module.count('table.install_natives("os.".len(), OS_NAMES);') != 1):
+            raise ValueError("review IO and OS native initializers against their directories")
         if ([slot for slot, _ in modules] != slots
                 or definition.count("directory: native_directory(FIELDS, $module.len() + 1),") != 1
                 or vm.count("original_libraries: true,") != 1
@@ -5864,7 +5872,7 @@ let method = method?;
         for slot, group in modules:
             _, *fields = re.findall(r'"([^"]+)"', group)
             constants = {"Math": {"pi", "huge", "maxinteger", "mininteger"},
-                         "Utf8": {"charpattern"}}.get(slot, set())
+                         "Utf8": {"charpattern"}, "Io": {"stderr", "stdout"}}.get(slot, set())
             if not fields or len(set(fields)) != len(fields) or set(fields) & constants:
                 raise ValueError(f"duplicate native field in {slot}")
         if "type Key = KeyRef<'static>;" not in vm:

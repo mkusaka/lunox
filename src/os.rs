@@ -300,14 +300,7 @@ impl Lua {
     }
 }
 
-const OS_NAMES: &[&str] = &[
-    "os.clock",
-    "os.exit",
-    "os.date",
-    "os.time",
-    "os.difftime",
-    "os.setlocale",
-];
+const OS_NAMES: &[&str] = super::library(super::Builtin::Os.id()).unwrap().fields;
 
 fn os_table() -> super::Table {
     let mut table = super::Table::new();

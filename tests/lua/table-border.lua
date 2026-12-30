@@ -34,3 +34,16 @@ v[9] = nil
 assert(#v == 16)
 v.field = true
 assert(rawlen(v) == 8)
+
+-- A nonempty successor to the array must move the search into the
+-- hash part. These contiguous tails have a unique border there, even
+-- though a separate hole before the array hint is also a valid border.
+for _,n in ipairs{0,2,4,8,16,32} do
+    for _,extra in ipairs{1,2,3,4,5,8} do
+        local tail = table.create(n,16)
+        for i=math.max(1,n//2),n+extra do tail[i]=i end
+        assert(#tail==n+extra and rawlen(tail)==n+extra)
+        tail[n+extra] = nil
+        assert(#tail==n+extra-1)
+    end
+end

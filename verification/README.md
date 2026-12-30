@@ -2465,11 +2465,19 @@ Tests cover growth and shrinkage.
 
 For a trace whose final live count fits below `i64::MAX`, `trace_border`
 proves a Lua border for the sparse fallback. `trace_hinted_border`
-extends this to an arbitrary candidate from the array search. The
-guard checks both adjacent keys before trusting a candidate. A valid
+extends this to an arbitrary candidate from the array and hash searches.
+The guard checks membership at a positive candidate and absence at its
+successor, unless the candidate is already the largest integer. A valid
 border can exceed the live count, so only the fallback has the tighter
 bound. This proves border validity independently of the hint, leaving
 the choice among valid borders to differential tests.
+
+The `hash_window` model covers every unsigned 32-bit initial offset and
+every finite sequence of subsequent probe bits followed by zeros. Starting
+at a populated first hash key, doubling with saturation reaches either a
+hole or the largest key. The same binary search then establishes a border
+above the array, including when unrelated holes occur below it. This model
+assumes stable membership and abstracts the hasher and bit extraction.
 
 Removing the end of a populated
 prefix inductively bounds its length by the live count. This guarantees

@@ -349,6 +349,18 @@ const fn library(id: usize) -> Option<&'static Library> {
         "len",
         "offset"
     );
+    library!(Io, "io", 6, "write", "output", "flush", "type");
+    library!(
+        Os,
+        "os",
+        6,
+        "clock",
+        "exit",
+        "date",
+        "time",
+        "difftime",
+        "setlocale"
+    );
     None
 }
 
@@ -1203,7 +1215,7 @@ impl Lua {
 
     fn alloc(&mut self) -> usize {
         if let Some(id) = self.free_tables.pop() {
-            if id <= Builtin::Utf8.id() {
+            if id <= Builtin::Os.id() {
                 self.original_libraries = false;
             }
             return id;
@@ -1236,7 +1248,11 @@ impl Lua {
                 return value;
             }
         }
+        // Embedded states do not reserve the command's OS slot: the
+        // first guest allocation can have exactly that ID.
         if self.original_libraries
+            && (id != Builtin::Os.id()
+                || !matches!(self.initial_globals, storage::Globals::Embedded))
             && let Some(module) = library(id)
         {
             if let Some(field) = module.lookup(key) {
@@ -1246,6 +1262,13 @@ impl Lua {
                 return math_fields()
                     .into_iter()
                     .find_map(|(name, value)| (name == key).then_some(value));
+            }
+            if id == Builtin::Io.id() {
+                return match key {
+                    b"stderr" => Some(Value::Userdata(Builtin::Stderr.id())),
+                    b"stdout" => Some(Value::Userdata(Builtin::Stdout.id())),
+                    _ => None,
+                };
             }
             if id != Builtin::Utf8.id() || key != b"charpattern" {
                 return None;
@@ -1298,9 +1321,10 @@ impl Lua {
         }
         let n = table.array_border();
         table.remember_length(n);
-        if (0..i64::MAX).contains(&n)
+        let n = table.extend_border(n);
+        if n >= 0
             && (n == 0 || table.contains_key(&Key::Int(n)))
-            && !table.contains_key(&Key::Int(n + 1))
+            && (n == i64::MAX || !table.contains_key(&Key::Int(n + 1)))
         {
             return n;
         }
@@ -5481,6 +5505,64 @@ print(temps())
                 }
             }
         }
+    }
+
+    #[test]
+    fn command_io_and_os_reads_match_materialized_fields_and_reject_reused_slots() -> Result<()> {
+        let mut vm = Lua::new_command();
+        for id in [Builtin::Io.id(), Builtin::Os.id()] {
+            let module = library(id).unwrap();
+            let fields: Vec<_> = module
+                .fields
+                .iter()
+                .map(|name| &name.as_bytes()[module.name.len() + 1..])
+                .chain([b"stdout".as_slice(), b"stderr", b"stdout\0", b"clock\0"])
+                .map(|name| (name, vm.lookup_field(id, name)))
+                .collect();
+            assert!(TableSlot::get(&vm.tables[id]).is_none());
+            TableSlot::force(&vm.tables[id]);
+            for (name, value) in fields {
+                assert_eq!(vm.lookup_field(id, name), value);
+            }
+        }
+        vm.run(b"io=nil os=nil package.loaded.io=nil package.loaded.os=nil collectgarbage()")?;
+        for id in [Builtin::Io.id(), Builtin::Os.id()] {
+            assert!(vm.free_tables.contains(&id));
+        }
+        for _ in 0..vm.free_tables.len() {
+            vm.alloc();
+        }
+        for (id, field) in [(Builtin::Io.id(), b"write"), (Builtin::Os.id(), b"clock")] {
+            vm.tables[id] = TableSlot::default();
+            assert_eq!(vm.lookup_field(id, field), None);
+        }
+        let mut embedded = Lua::new();
+        let id = embedded.alloc();
+        assert_eq!(id, Builtin::Os.id());
+        assert_eq!(embedded.lookup_field(id, b"clock"), None);
+        Ok(())
+    }
+
+    #[test]
+    fn command_module_edits_follow_lazy_reads_in_both_engines() -> Result<()> {
+        let source = br#"
+            assert(io.stdout ~= io.stderr)
+            assert(type(io.write) == "function" and type(os.clock) == "function")
+            assert(io["write\0"] == nil and os["clock\0"] == nil)
+            local clock, out = os.clock, io.stdout
+            os.clock, io.stdout = 41, false
+            assert(os.clock == 41 and io.stdout == false)
+            os.clock, io.stdout = clock, out
+            assert(os.clock() >= 0 and io.stdout == out)
+        "#;
+        let p = crate::codegen::compile_chunk(source, b"=streams")?;
+        let chunk = crate::chunk::dump(&p, false)?;
+        for input in [source.as_slice(), chunk.as_slice()] {
+            let mut vm = Lua::new_command();
+            vm.set_args(&[b"-".to_vec()], 0);
+            vm.run_command_script(input, b"=streams")?;
+        }
+        Ok(())
     }
 
     #[test]

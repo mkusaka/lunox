@@ -1334,9 +1334,10 @@ verus! {
     //     }
     //     let n = table.array_border();
     //     table.remember_length(n);
-    //     if (0..i64::MAX).contains(&n)
+    //     let n = table.extend_border(n);
+    //     if n >= 0
     //         && (n == 0 || table.contains_key(&Key::Int(n)))
-    //         && !table.contains_key(&Key::Int(n + 1))
+    //         && (n == i64::MAX || !table.contains_key(&Key::Int(n + 1)))
     //     {
     //         return n;
     //     }
@@ -1487,6 +1488,52 @@ verus! {
         }
     }
 
+    // Each bit after the first probe can be chosen independently.
+    // This includes all seed streams and assumes only a stable table.
+    spec fn hash_step(hi:int,bit:bool) -> int {
+        if hi < 4611686018427387903 { 2*hi + (if bit { 1int } else { 0int }) }
+        else { i64::MAX as int }
+    }
+
+    spec fn hash_end(t:Mixed,lo:int,hi:int,bits:Seq<bool>) -> int
+        decreases i64::MAX-hi,
+    {
+        if !stored(t,hi) { border(t,lo,hi) }
+        else if hi<=0 || hi>=i64::MAX { hi }
+        else {
+            let bit=bits.len()>0 && bits[0];
+            hash_end(t,hi,hash_step(hi,bit),
+                if bits.len()>0 { bits.drop_first() } else { bits })
+        }
+    }
+
+    proof fn hash_end_valid(t:Mixed,lo:int,hi:int,bits:Seq<bool>)
+        requires 0<lo<hi<=i64::MAX, stored(t,lo),
+        ensures ({
+            let n=hash_end(t,lo,hi,bits);
+            lo<=n<=i64::MAX && stored(t,n) && (n==i64::MAX || !stored(t,n+1))
+        }),
+        decreases i64::MAX-hi,
+    {
+        if !stored(t,hi) { binary_border(t,lo,hi); }
+        else if hi<i64::MAX {
+            let bit=bits.len()>0 && bits[0];
+            assert(hi<hash_step(hi,bit)<=i64::MAX);
+            hash_end_valid(t,hi,hash_step(hi,bit),
+                if bits.len()>0 { bits.drop_first() } else { bits });
+        }
+    }
+
+    proof fn hash_window(t:Mixed,size:u32,offset:u32,bits:Seq<bool>)
+        requires stored(t,size+1),
+        ensures ({
+            let n=hash_end(t,size+1,size+2+offset,bits);
+            size<n<=i64::MAX && stored(t,n) && (n==i64::MAX || !stored(t,n+1))
+        }),
+    {
+        hash_end_valid(t,size+1,size+2+offset,bits);
+    }
+
     spec fn raw_len(t:Mixed) -> int {
         border(t,0,gap(t,live(t)+1))
     }
@@ -1618,7 +1665,7 @@ verus! {
     // A holey array can have a border above the live count. The
     // guarded preference is sound even for an arbitrary proposed hint.
     spec fn hinted_length(t:Mixed,n:int) -> int {
-        if 0<=n<i64::MAX && (n==0 || stored(t,n)) && !stored(t,n+1) { n }
+        if 0<=n<=i64::MAX && (n==0 || stored(t,n)) && (n==i64::MAX || !stored(t,n+1)) { n }
         else { raw_len(t) }
     }
 
@@ -1627,7 +1674,7 @@ verus! {
         ensures ({
             let out=replay(t,ops);
             let n=hinted_length(out,candidate);
-            0<=n<i64::MAX && (n==0 || stored(out,n)) && !stored(out,n+1)
+            0<=n<=i64::MAX && (n==0 || stored(out,n)) && (n==i64::MAX || !stored(out,n+1))
         }),
     {
         trace_border(t,ops);
@@ -1971,7 +2018,11 @@ verus! {
     //             return value;
     //         }
     //     }
+    //     // Embedded states do not reserve the command's OS slot: the
+    //     // first guest allocation can have exactly that ID.
     //     if self.original_libraries
+    //         && (id != Builtin::Os.id()
+    //             || !matches!(self.initial_globals, storage::Globals::Embedded))
     //         && let Some(module) = library(id)
     //     {
     //         if let Some(field) = module.lookup(key) {
@@ -1981,6 +2032,13 @@ verus! {
     //             return math_fields()
     //                 .into_iter()
     //                 .find_map(|(name, value)| (name == key).then_some(value));
+    //         }
+    //         if id == Builtin::Io.id() {
+    //             return match key {
+    //                 b"stderr" => Some(Value::Userdata(Builtin::Stderr.id())),
+    //                 b"stdout" => Some(Value::Userdata(Builtin::Stdout.id())),
+    //                 _ => None,
+    //             };
     //         }
     //         if id != Builtin::Utf8.id() || key != b"charpattern" {
     //             return None;
@@ -1993,7 +2051,7 @@ verus! {
     // BEGIN RECYCLE
     // fn alloc(&mut self) -> usize {
     //     if let Some(id) = self.free_tables.pop() {
-    //         if id <= Builtin::Utf8.id() {
+    //         if id <= Builtin::Os.id() {
     //             self.original_libraries = false;
     //         }
     //         return id;

@@ -33,6 +33,38 @@ pub(super) struct Table {
     pub(super) newindex_unknown: bool,
 }
 
+// The caller observed a value immediately beyond the last array
+// slot. Bracket a hole with Lua's randomized doubling, then bisect.
+// A u32 array size leaves room for both initial probes in an i64.
+fn hash_border(size: u32, seed: u32, present: impl Fn(i64) -> bool) -> i64 {
+    let mut lo = i64::from(size) + 1;
+    let mask = u64::from(size).next_power_of_two() - 1;
+    let mut random = u64::from(seed);
+    let mut hi = lo + (random & mask) as i64 + 1;
+    random >>= mask.count_ones();
+    while present(hi) {
+        lo = hi;
+        if hi == i64::MAX {
+            return hi;
+        }
+        hi = if hi < i64::MAX / 2 {
+            hi * 2 + (random & 1) as i64
+        } else {
+            i64::MAX
+        };
+        random >>= 1;
+    }
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        if present(mid) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
 // len and capacity come from the same Vec<Value>. Its allocation fits
 // in isize::MAX bytes, so the one-past key for a dense run fits in i64.
 #[inline]
@@ -942,6 +974,24 @@ impl Table {
             }
         }
         lo
+    }
+
+    // Use the existing index's stable random state without advancing
+    // the guest random stream or forcing a deferred bootstrap index.
+    pub(super) fn extend_border(&self, n: i64) -> i64 {
+        use std::hash::BuildHasher;
+        if self.sparse.is_empty() || n != self.array.capacity() as i64 {
+            return n;
+        }
+        let Some(index) = self.index.get() else {
+            return n;
+        };
+        let present = |i| self.contains_key(&Key::Int(i));
+        if !present(n + 1) {
+            return n;
+        }
+        let seed = index.hasher().hash_one(b"length") as u32;
+        hash_border(n as u32, seed, present)
     }
 
     // A complete array has a unique border if no positive integer can
@@ -2078,6 +2128,22 @@ mod tests {
         module.remove(&Key::Int(1));
         assert_eq!(module.contiguous_len(), None);
         Ok(())
+    }
+
+    #[test]
+    fn hash_border_stays_above_the_array_and_ends_at_a_hole() {
+        for size in [0, 1, 2, 3, 8, 31, 32, u32::MAX] {
+            let start = i64::from(size) + 1;
+            for seed in [0, 1, 2, 7, 42, 0x5555_5555, u32::MAX] {
+                for bits in (1..4096u32).step_by(2) {
+                    let present = |i: i64| i - start < 12 && bits & (1 << (i - start)) != 0;
+                    let n = hash_border(size, seed, present);
+                    assert!(n >= start && present(n) && !present(n + 1));
+                }
+                assert_eq!(hash_border(size, seed, |_| true), i64::MAX);
+                assert_eq!(hash_border(size, seed, |i| i != i64::MAX), i64::MAX - 1);
+            }
+        }
     }
 
     #[test]

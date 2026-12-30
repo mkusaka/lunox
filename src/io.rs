@@ -75,6 +75,8 @@ fn primitive_text<'a>(value: &'a Value, digits: &'a mut [u8; 20]) -> Option<&'a 
     }
 }
 
+const IO_LIBRARY: &super::Library = super::library(super::Builtin::Io.id()).unwrap();
+
 impl Lua {
     /// Route io.stderr writes and flushes to an explicit host sink.
     /// Without this opt-in, stdout and stderr share the buffered output.
@@ -94,13 +96,10 @@ impl Lua {
         self.create_file_metatable(factories);
         factories[module] = || {
             let mut table = super::Table::new();
-            table.reserve_fields(6);
+            table.reserve_fields(IO_LIBRARY.hint);
             table.install_field(b"stderr", Value::Userdata(Builtin::Stderr.id()));
             table.install_field(b"stdout", Value::Userdata(Builtin::Stdout.id()));
-            table.install_natives(
-                "io.".len(),
-                &["io.write", "io.output", "io.flush", "io.type"],
-            );
+            table.install_natives(IO_LIBRARY.name.len() + 1, IO_LIBRARY.fields);
             table
         };
     }
