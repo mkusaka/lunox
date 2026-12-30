@@ -655,7 +655,7 @@ retry_request:
             if (!transfer(L->fd,reply,sizeof(reply),1)) abort();
             continue;
         }
-        if (status == 206 || status == 207) {
+        if (status == 210 || status == 207) {
             temporary_reply(L,value,status==207,(size_t)n);
             continue;
         }
