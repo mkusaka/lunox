@@ -1378,8 +1378,21 @@ impl Lua {
                 ))
             }
             Expr::Index(base, key) => {
+                let mark = self.roots.mark();
                 let mut table = self.operand(env, base, true)?;
-                let index = self.operand(env, key, false)?;
+                let index = if let Operand::Saved(value) = &mut table
+                    && Self::argument_call(key)
+                {
+                    let start = self.stage_operands(Some(value), &mut [], mark);
+                    let result = self.operand(env, key, false);
+                    if result.is_err() {
+                        self.capture_operands();
+                    }
+                    self.restore_operands(start, Some(value), &mut []);
+                    result?
+                } else {
+                    self.operand(env, key, false)?
+                };
                 // Without SETTABUP, a captured table is loaded after the key
                 // and before the RHS. A local table remains live for the store.
                 if matches!(base.as_ref(), Expr::Var(_))
@@ -1404,10 +1417,60 @@ impl Lua {
         }
     }
 
+    // Only saved registers belong to the temporary prefix. Locals are
+    // already visible and inline integer and field keys have no slot.
+    fn field_value(
+        &mut self,
+        env: &Env,
+        target: &Expr,
+        rhs: &Expr,
+        table: &mut Operand,
+        key: &mut Operand,
+        mark: gc::Mark,
+    ) -> Result<Value> {
+        if !Self::argument_call(rhs) {
+            return self.one(env, rhs);
+        }
+        let (stored, key_first) = match target {
+            Expr::Index(base, index) => {
+                let index = index.fallthrough_operand();
+                let stored = match index {
+                    Expr::Int(0..=255) => false,
+                    Expr::Bytes(s) => env.save_field(true, s),
+                    _ => true,
+                };
+                let captured =
+                    matches!(base.as_ref(), Expr::Var(n) if env.locals.contains_key(n.as_str()));
+                (stored, captured && !index.deferred_key())
+            }
+            Expr::Var(name) => (env.save_field(true, name.as_bytes()), false),
+            _ => return self.one(env, rhs),
+        };
+        let receiver = match table {
+            Operand::Saved(v) => Some(v),
+            _ => None,
+        };
+        let index = match key {
+            Operand::Saved(v) if stored => Some(v),
+            _ => None,
+        };
+        let (first, last) = if key_first {
+            (index, receiver)
+        } else {
+            (receiver, index)
+        };
+        let tail = match last {
+            Some(v) => std::slice::from_mut(v),
+            None => &mut [],
+        };
+        self.scalar_argument(env, rhs, first, tail, mark)
+    }
+
     fn assignment(&mut self, env: &Env, targets: &[Expr], exprs: &[Expr]) -> Result<()> {
         // One store has no later assignment that could invalidate its
         // target. Evaluate the target first and adjust the RHS to one value.
         if let ([target], [rhs]) = (targets, exprs) {
+            let mark = self.roots.mark();
             match self.target(env, target)? {
                 Target::Local(slot) => {
                     // The live binding is rooted by this frame or its
@@ -1415,8 +1478,8 @@ impl Lua {
                     let value = self.one(env, rhs)?;
                     self.destination(env, target, &slot).replace(value);
                 }
-                Target::Field(base, key) => {
-                    let value = self.one(env, rhs)?;
+                Target::Field(mut base, mut key) => {
+                    let value = self.field_value(env, target, rhs, &mut base, &mut key, mark)?;
                     self.assign_op(base.read(self, env), key.read(self, env), value)
                         .map_err(|err| match target {
                             Expr::Index(base, _) => self.context(err, env, base),

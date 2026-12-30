@@ -3900,6 +3900,92 @@ impl HostStrings {
             raise ValueError("review global declaration receiver selection and key width")
     if name == "assignment_conflict":
         compiler = (ROOT / "src/codegen.rs").read_text(encoding="utf8")
+        key_prefix = """                let mark = self.roots.mark();
+                let mut table = self.operand(env, base, true)?;
+                let index = if let Operand::Saved(value) = &mut table
+                    && Self::argument_call(key)
+                {
+                    let start = self.stage_operands(Some(value), &mut [], mark);
+                    let result = self.operand(env, key, false);
+                    if result.is_err() {
+                        self.capture_operands();
+                    }
+                    self.restore_operands(start, Some(value), &mut []);
+                    result?
+                } else {
+                    self.operand(env, key, false)?
+                };"""
+        field_value = """    fn field_value(
+        &mut self,
+        env: &Env,
+        target: &Expr,
+        rhs: &Expr,
+        table: &mut Operand,
+        key: &mut Operand,
+        mark: gc::Mark,
+    ) -> Result<Value> {
+        if !Self::argument_call(rhs) {
+            return self.one(env, rhs);
+        }
+        let (stored, key_first) = match target {
+            Expr::Index(base, index) => {
+                let index = index.fallthrough_operand();
+                let stored = match index {
+                    Expr::Int(0..=255) => false,
+                    Expr::Bytes(s) => env.save_field(true, s),
+                    _ => true,
+                };
+                let captured =
+                    matches!(base.as_ref(), Expr::Var(n) if env.locals.contains_key(n.as_str()));
+                (stored, captured && !index.deferred_key())
+            }
+            Expr::Var(name) => (env.save_field(true, name.as_bytes()), false),
+            _ => return self.one(env, rhs),
+        };
+        let receiver = match table {
+            Operand::Saved(v) => Some(v),
+            _ => None,
+        };
+        let index = match key {
+            Operand::Saved(v) if stored => Some(v),
+            _ => None,
+        };
+        let (first, last) = if key_first {
+            (index, receiver)
+        } else {
+            (receiver, index)
+        };
+        let tail = match last {
+            Some(v) => std::slice::from_mut(v),
+            None => &mut [],
+        };
+        self.scalar_argument(env, rhs, first, tail, mark)
+    }"""
+        deferred = """                    if key.deferred_key() {
+                        let reg = self.operand(table, next)?;
+                        return Ok(Place::Index(reg, self.operand(key, next)?));
+                    }
+                    let key = self.operand(key, next)?;
+                    let reg = *next;
+                    self.register(reg)?;
+                    self.emit(Op::Getupval, reg, id, 0)?;
+                    *next += 1;"""
+        literal = """    pub(crate) fn deferred_key(&self) -> bool {
+        matches!(
+            self,
+            Self::Nil
+                | Self::Bool(_)
+                | Self::Int(_)
+                | Self::Float(_)
+                | Self::Bytes(_)
+                | Self::Var(_)
+        ) || self.numeric_constant().is_some()
+    }"""
+        parser = (ROOT / "src/compiler.rs").read_text(encoding="utf8")
+        if (rust.count(key_prefix) != 1 or rust.count(field_value) != 1
+                or compiler.count(deferred) != 1 or parser.count(literal) != 1
+                or rust.count("self.field_value(env, target, rhs, &mut base, &mut key, mark)?;") != 1):
+            raise ValueError("review assignment operand order during key and value evaluation")
         protect = """                let upvalue = env.captured_slot(name, written).then_some(name.as_str());
                 let written = env.resolve(self, name, written).clone();
                 let mut saved = false;

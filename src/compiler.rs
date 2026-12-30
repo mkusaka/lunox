@@ -329,6 +329,20 @@ impl Expr {
         }
     }
 
+    // These keys can be loaded after a captured receiver. An evaluated
+    // call result instead occupies its register before GETUPVAL.
+    pub(crate) fn deferred_key(&self) -> bool {
+        matches!(
+            self,
+            Self::Nil
+                | Self::Bool(_)
+                | Self::Int(_)
+                | Self::Float(_)
+                | Self::Bytes(_)
+                | Self::Var(_)
+        ) || self.numeric_constant().is_some()
+    }
+
     fn key_truth(&self) -> Option<bool> {
         match self.fallthrough_operand() {
             Self::Nil => Some(false),

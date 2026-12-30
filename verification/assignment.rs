@@ -639,3 +639,35 @@ fn commit_suffix(prefix:&[u64], tail:&[u64], targets:&[u64], stop:usize,
     (hit, value)
 }
 }
+
+verus! {
+// Project the saved receiver and computed key as distinct registers.
+// The two register contents can be equal, even after either is edited.
+spec fn prefix_cell(cell:Option<u64>) -> Seq<u64> {
+    if let Some(value)=cell {seq![value]} else {Seq::empty()}
+}
+
+spec fn field_prefix(receiver:Option<u64>,index:Option<u64>,key_first:bool) -> Seq<u64> {
+    let (first,last)=if key_first {(index,receiver)} else {(receiver,index)};
+    prefix_cell(first)+prefix_cell(last)
+}
+
+fn edited_field(receiver:Option<u64>,index:Option<u64>,key_first:bool,edited:&[u64])
+    -> (out:(Option<u64>,Option<u64>))
+    requires edited.len()==field_prefix(receiver,index,key_first).len(),
+    ensures
+        field_prefix(out.0,out.1,key_first)==edited@,
+        out.0.is_some()==receiver.is_some(),out.1.is_some()==index.is_some(),
+        receiver.is_some() ==> out.0==Some(edited@[if key_first && index.is_some() {1int} else {0int}]),
+        index.is_some() ==> out.1==Some(edited@[if !key_first && receiver.is_some() {1int} else {0int}]),
+{
+    let (first,last)=if key_first {(index,receiver)} else {(receiver,index)};
+    let head=if first.is_some() {Some(edited[0])} else {None};
+    let tail=if last.is_some() {
+        Some(edited[if first.is_some() {1usize} else {0usize}])
+    } else {None};
+    let out=if key_first {(tail,head)} else {(head,tail)};
+    assert(field_prefix(out.0,out.1,key_first) =~= edited@);
+    out
+}
+}

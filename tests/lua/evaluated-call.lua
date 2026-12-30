@@ -227,3 +227,48 @@ do
     local a,t=run()
     assert(a==40 and t[1]==12 and t[2][1]==23 and t[2][2]==42)
 end
+
+-- The index and RHS can both replace a saved assignment receiver.
+-- A captured table is loaded after a call key, before a literal key.
+do
+    local original, middle, last = {}, {}, {}
+    local function make() return original end
+    local function key()
+        assert(select(2,debug.getlocal(2,1))==original)
+        assert(debug.setlocal(2,1,middle))
+        return 1
+    end
+    local function rhs()
+        assert(select(2,debug.getlocal(2,1))==middle)
+        assert(select(2,debug.getlocal(2,2))==1)
+        assert(debug.setlocal(2,1,last))
+        assert(debug.setlocal(2,2,2))
+        collectgarbage()
+        return 42
+    end
+    local function assign() make()[key()]=rhs() end
+    assign()
+    assert(last[2]==42 and next(original)==nil and next(middle)==nil)
+
+    local function computed() return 3 end
+    local function edit()
+        assert(select(2,debug.getlocal(2,1))==3)
+        assert(select(2,debug.getlocal(2,2))==original)
+        assert(debug.setlocal(2,1,4))
+        assert(debug.setlocal(2,2,last))
+        return 43
+    end
+    local function captured() original[computed()]=edit() end
+    captured()
+    assert(last[4]==43 and next(original)==nil)
+    local function update()
+        assert(select(2,debug.getlocal(2,1))==original)
+        assert(select(2,debug.getlocal(2,2))==256)
+        assert(debug.setlocal(2,1,last))
+        assert(debug.setlocal(2,2,5))
+        return 44
+    end
+    local function wide() original[256]=update() end
+    wide()
+    assert(last[5]==44 and next(original)==nil)
+end

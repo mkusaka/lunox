@@ -2842,6 +2842,13 @@ call in the projected expression graph cannot be missed, including paths
 longer than the lookahead. Parentheses and unary wrappers are collapsed.
 This assumes the supplied child edges and prefix selection. It does not
 model implicit metamethod calls.
+For one indexed store, `edited_field` proves that edits to the projected
+prefix return to the correct saved receiver and key, even when their
+values alias. Live lexical slots and immediate keys occupy no additional
+slots. A computed call key can precede the load of a captured table,
+while a wide literal key follows it. The source checker pins the selection
+and staging branches. The theorem assumes the register classification
+and excludes setter dispatch and multiple destinations.
 `argument_position` filters these slots by frame depth in order.
 `preserve_operands` appends the current depth's operands to the
 binding row at the first failed protected transfer. `nested_failure`

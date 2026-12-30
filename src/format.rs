@@ -192,7 +192,21 @@ pub(crate) fn decimal(n: f64, kind: u8, precision: usize, alt: bool) -> String {
             format!("{n:.count$}")
         } else {
             exponent = Some(power);
-            mantissa.to_owned()
+            // glibc retains the zero fractional places of a fixed
+            // conversion that carried into scientific notation. From
+            // 10^16 on, adjacent binary64 values are at least 2 apart,
+            // so no smaller input rounds up across the integer boundary.
+            if cfg!(all(target_os = "linux", target_env = "gnu"))
+                && general
+                && alt
+                && (2..=15).contains(&power)
+                && power as usize == precision
+                && n.abs() < 10_u64.pow(power as u32) as f64
+            {
+                mantissa.trim_end_matches('0').to_owned()
+            } else {
+                mantissa.to_owned()
+            }
         }
     };
     if general && !alt && digits.contains('.') {
@@ -536,6 +550,30 @@ mod tests {
         assert_eq!(
             apply(b"%.1f %.2E %g %q %a", &args)?,
             b"1.2 1.25E+02 0.1 -0x0p+0 0x1.8p+0"
+        );
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn general_format_carry_across_fixed_threshold() -> Result<(), String> {
+        for precision in 2..=15 {
+            let boundary = 10_u64.pow(precision) as f64;
+            let fmt = format!("%#.{precision}g");
+            let rounded = format!("1.e+{precision:02}");
+            let exact = format!("1.{}e+{precision:02}", "0".repeat(precision as usize - 1));
+            assert_eq!(
+                apply(fmt.as_bytes(), &[Float(boundary - 0.5)])?,
+                rounded.as_bytes()
+            );
+            assert_eq!(apply(fmt.as_bytes(), &[Float(boundary)])?, exact.as_bytes());
+        }
+        assert_eq!(
+            apply(
+                b"%#09.2G %#.2g %.2g",
+                &[Float(-99.9), Float(999.9), Float(99.9)]
+            )?,
+            b"-001.E+02 1.0e+03 1e+02"
         );
         Ok(())
     }

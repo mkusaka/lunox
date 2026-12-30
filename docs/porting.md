@@ -113,6 +113,11 @@ On GNU Linux x86-64, `math.frexp` and `math.ldexp` set the quiet bit of a
 signaling NaN and retain the supplied sign and payload. Other targets
 keep their native floating-point behavior.
 
+On GNU Linux, `string.format` follows glibc when rounding an alternate
+`%g` or `%G` conversion changes fixed notation to scientific notation.
+For example, `%#.2g` produces `1.e+02` for 99.9 and `1.0e+02` for 100.
+Other targets keep the requested significant digits in both cases.
+
 The seeded property runner adds 2,500 hexadecimal inputs to 500 general
 programs by default. It compares exact packed floating-point bytes after
 lexical conversion and after calling `tonumber`. Change `--seed`,

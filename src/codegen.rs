@@ -1049,6 +1049,10 @@ impl Generator<'_> {
                     && self.local(name).is_none()
                     && let Some(id) = self.upvalue(name)
                 {
+                    if key.deferred_key() {
+                        let reg = self.operand(table, next)?;
+                        return Ok(Place::Index(reg, self.operand(key, next)?));
+                    }
                     let key = self.operand(key, next)?;
                     let reg = *next;
                     self.register(reg)?;
