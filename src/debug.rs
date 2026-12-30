@@ -105,6 +105,7 @@ pub(super) struct DebugState {
     pub(super) hook_yield: bool,
     pub(super) native_yield: bool,
     pub(super) stack: Values,
+    pub(super) operands: Vec<(usize, Value)>,
     sites: Vec<CallSite>,
     pub(super) locals: Vec<super::locals::Locals>,
     empty_bindings: Option<super::locals::Bindings>,
@@ -616,6 +617,9 @@ impl DebugState {
         // Between the call hook and parameter binding the handoff owns
         // this value. Afterwards only the live slot should keep it alive.
         if let Some((_, value)) = &self.hook_vararg {
+            visit(value);
+        }
+        for (_, value) in &self.operands {
             visit(value);
         }
         for (function, frame) in self.stack.iter().zip(&self.locals) {

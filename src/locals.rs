@@ -646,8 +646,16 @@ impl Lua {
                     return Ok(edit_local(bytes("(temporary)"), slot, replacement));
                 }
             }
-            let live = frame.bindings.len();
+            let mut live = frame.bindings.len();
             if n > 0 && level > 0 {
+                for (depth, value) in &mut state.operands {
+                    if Some(*depth) == state.stack.len().checked_sub(level) {
+                        if index == live {
+                            return Ok(edit_local(bytes("(temporary)"), value, replacement));
+                        }
+                        live += 1;
+                    }
+                }
                 let label = match state.stack.iter().rev().nth(level) {
                     Some(Value::Native(_)) => "(C temporary)",
                     _ => "(temporary)",

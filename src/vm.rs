@@ -1445,7 +1445,7 @@ impl Lua {
     }
 
     fn list(&mut self, env: &Env, exprs: &[Expr]) -> Result<Values> {
-        self.argument_list(env, exprs, None)
+        self.argument_list(env, exprs, None, None, self.roots.mark())
     }
 
     // Like a fixed-width VARARG instruction, only probe as many raw
@@ -1466,11 +1466,40 @@ impl Lua {
         Ok(out)
     }
 
+    // A nested call can inspect or replace the target, receiver and any
+    // earlier arguments. Store them once, in register order, in the
+    // thread's reusable operand stack. Only the editable copies stay live.
+    fn nested_argument(
+        &mut self,
+        env: &Env,
+        expr: &Expr,
+        mut target: Option<&mut Value>,
+        earlier: &mut [Value],
+        base: gc::Mark,
+    ) -> Result<Values> {
+        let depth = self.debug_state.stack.len();
+        let slots = &mut self.debug_state.operands;
+        let start = slots.len();
+        for value in target.as_deref_mut().into_iter().chain(earlier.iter_mut()) {
+            slots.push((depth, std::mem::replace(value, Value::Nil)));
+        }
+        self.roots.restore(base);
+        let result = self.eval(env, expr);
+        let saved = self.debug_state.operands.drain(start..);
+        for (slot, (_, value)) in target.into_iter().chain(earlier).zip(saved) {
+            self.roots.value(&value);
+            *slot = value;
+        }
+        result
+    }
+
     fn argument_list(
         &mut self,
         env: &Env,
         exprs: &[Expr],
         receiver: Option<Value>,
+        mut target: Option<&mut Value>,
+        base: gc::Mark,
     ) -> Result<Values> {
         // Only calls and varargs expand. Other expressions can write a
         // single value into the argument list without a temporary Vec.
@@ -1479,6 +1508,9 @@ impl Lua {
             Some(Expr::Call(..) | Expr::Method(..) | Expr::Vararg)
         );
         if let (true, None, [only]) = (open, &receiver, exprs) {
+            if target.is_some() && !matches!(only, Expr::Vararg) {
+                return self.nested_argument(env, only, target, &mut [], base);
+            }
             return self.eval(env, only);
         }
         let mut out = Vec::with_capacity(exprs.len() + usize::from(receiver.is_some()));
@@ -1487,9 +1519,21 @@ impl Lua {
         }
         if let Some((last, rest)) = exprs.split_last() {
             for expr in rest {
-                out.push(self.one(env, expr)?);
+                let value = if (target.is_some() || !out.is_empty())
+                    && matches!(expr, Expr::Call(..) | Expr::Method(..))
+                {
+                    let values =
+                        self.nested_argument(env, expr, target.as_deref_mut(), &mut out, base)?;
+                    values.into_iter().next().unwrap_or(Value::Nil)
+                } else {
+                    self.one(env, expr)?
+                };
+                out.push(value);
             }
-            if open {
+            if open && !matches!(last, Expr::Vararg) {
+                let values = self.nested_argument(env, last, target, &mut out, base)?;
+                out.extend(values);
+            } else if open {
                 out.extend(self.eval(env, last)?);
             } else {
                 out.push(self.one(env, last)?);
@@ -1941,6 +1985,7 @@ impl Lua {
         }
         if let Expr::Call(target, args, line) = expr
             && let [index, Expr::Vararg] = args.as_slice()
+            && !matches!(index, Expr::Call(..) | Expr::Method(..))
             && let Varargs::Hidden(extra) = &env.varargs
         {
             // Evaluate both expressions once, before borrowing the
@@ -1993,7 +2038,10 @@ impl Lua {
     fn prepare_call(&mut self, env: &Env, expr: &Expr) -> Result<(Value, Values)> {
         match expr {
             Expr::Call(f, args, line) => {
-                let call = (self.one(env, f)?, self.list(env, args)?);
+                let mark = self.roots.mark();
+                let mut target = self.one(env, f)?;
+                let argv = self.argument_list(env, args, None, Some(&mut target), mark)?;
+                let call = (target, argv);
                 if let Some(l) = self.debug_state.locals.last_mut() {
                     l.source(env);
                 }
@@ -2003,13 +2051,14 @@ impl Lua {
                 Ok(call)
             }
             Expr::Method(base, name, args, line) => {
+                let mark = self.roots.mark();
                 let recv = self.one(env, base)?;
-                let f = self
+                let mut f = self
                     .lookup_identifier(recv.clone(), name)
                     .map_err(|err| self.context(err, env, base))?
                     .finish(self)?;
                 self.roots.value(&f);
-                let argv = self.argument_list(env, args, Some(recv))?;
+                let argv = self.argument_list(env, args, Some(recv), Some(&mut f), mark)?;
                 if let Some(l) = self.debug_state.locals.last_mut() {
                     l.source(env);
                 }

@@ -207,6 +207,57 @@ proof fn layout_refines(src: Items, cap: nat, q: int)
     }
 }
 
+// Only live entries must be distinct. In particular, a dead slot in the
+// sparse suffix can still have the same key as a promoted array entry.
+spec fn distinct_live(src: Items) -> bool
+    decreases src.len(),
+{
+    if src.len() == 0 { true }
+    else {
+        distinct_live(src.drop_last()) &&
+        (src.last().1.is_some() ==> lookup(src.drop_last(),src.last().0).is_none())
+    }
+}
+
+// layout_refines starts from a key present in the index. Conversely,
+// start from any sparse position. Its live key maps back to that exact
+// position, so the next insert cannot displace an earlier live entry.
+proof fn reverse_index(src: Items, cap: nat, i: int)
+    requires distinct_live(src), 0 <= i < drain(src,cap).sparse.len(),
+    ensures ({
+        let d = drain(src,cap);
+        let e = d.sparse[i];
+        &&& e.1.is_some()
+        &&& !dense(e.0,cap)
+        &&& lookup(src,e.0) == e.1
+        &&& d.index.dom().contains(e.0)
+        &&& d.index[e.0] == i
+    }),
+    decreases src.len(),
+{
+    if src.len() != 0 {
+        let prior = src.drop_last();
+        let d = drain(prior,cap);
+        let (key, val) = src.last();
+        let after = drain(src,cap);
+        if i < d.sparse.len() {
+            reverse_index(prior,cap,i);
+            let prev = d.sparse[i];
+            assert(after.sparse[i] == prev);
+            if val.is_some() {
+                assert(lookup(prior,key).is_none());
+                assert(prev.0 != key);
+            }
+            assert(after.index[prev.0] == d.index[prev.0]);
+        } else {
+            assert(val.is_some() && !dense(key,cap));
+            assert(i == d.sparse.len());
+            assert(after.sparse[i] == (key,val));
+            assert(after.index[key] == i);
+        }
+    }
+}
+
 proof fn table_read_after_drain(src: Items, cap: nat, q: int)
     ensures ({
         let d = drain(src,cap);

@@ -639,3 +639,74 @@ fn write_caller_extra(active:&[Frame],saved:&[Frame],same:bool,level:i64,raw:i64
     slot
 }
 }
+
+verus! {
+// Nested source calls temporarily move the outer target, receiver and
+// previously evaluated arguments into one editable stack. Project only
+// the requested depth and keep the physical order across nested calls.
+spec fn staged(rows:Seq<(usize,Slot)>,depth:usize,n:int) -> Seq<Slot>
+    decreases n
+{
+    if n<=0 {Seq::empty()} else {
+        let before=staged(rows,depth,n-1);
+        if rows[n-1].0==depth {before.push(rows[n-1].1)} else {before}
+    }
+}
+
+fn argument_position(rows:&[(usize,Slot)],depth:usize,live:usize,index:usize)
+    -> (out:(usize,Option<Slot>))
+    requires live<=index,live+rows.len()<=usize::MAX,
+    ensures ({
+        let visible=staged(rows@,depth,rows.len() as int);
+        &&& out.0==live+visible.len()
+        &&& out.1==if index<out.0 {Some(visible[index-live])} else {None}
+    }),
+{
+    let mut end=live;
+    let mut slot=None;
+    let mut i=0usize;
+    while i<rows.len()
+        invariant
+            i<=rows.len(),live<=index,live+rows.len()<=usize::MAX,
+            live<=end<=live+i,end==live+staged(rows@,depth,i as int).len(),
+            slot==if index<end {Some(staged(rows@,depth,i as int)[index-live])} else {None},
+        decreases rows.len()-i
+    {
+        let ghost before=staged(rows@,depth,i as int);
+        let (owner,address)=rows[i];
+        if owner==depth {
+            assert(staged(rows@,depth,i+1)==before.push(address));
+            if index==end {
+                assert(index-live==before.len());
+                slot=Some(address);
+            } else if index<end {
+                assert(staged(rows@,depth,i+1)[index-live]==before[index-live]);
+            }
+            end+=1;
+        } else {
+            assert(staged(rows@,depth,i+1)==before);
+        }
+        i+=1;
+    }
+    (end,slot)
+}
+
+// A live outer expression shifts the start of a hidden argument row.
+// The two regions never overlap and both precede the relocated function.
+fn source_temporary(rows:&[(usize,Slot)],depth:usize,live:usize,index:usize,
+                    fixed:u8,prefix:&[Slot],extra:&[Slot]) -> (out:Option<Slot>)
+    requires live<=index,live+rows.len()<=usize::MAX,prefix.len()==fixed+1,
+    ensures ({
+        let visible=staged(rows@,depth,rows.len() as int);
+        let end=live+visible.len();
+        out==if index<end {Some(visible[index-live])}
+            else if index<end+prefix.len() {Some(prefix@[index-end])}
+            else if index<end+prefix.len()+extra.len() {Some(extra@[index-end-prefix.len()])}
+            else {None}
+    }),
+{
+    let (end,outer)=argument_position(rows,depth,live,index);
+    if outer.is_some() {outer}
+    else {relocated_slot(index,end,fixed,prefix,extra)}
+}
+}

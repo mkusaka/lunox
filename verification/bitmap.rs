@@ -3616,6 +3616,7 @@ fn sweep_after_drain(
     struct HostLocals {
         hidden:Option<(usize,Vec<Value>)>,
         original:Vec<Value>,
+        operands:Vec<Value>,
         registers:Option<(Vec<Option<Value>>,usize)>,
         bindings:Vec<Option<Value>>,
     }
@@ -3741,7 +3742,7 @@ fn sweep_after_drain(
         if n<=0 {Seq::empty()} else {
             let base=active_stack(functions,frames,groups,n-1)+groups[n-1]@;
             if n<=frames.len() {
-                host_local_values(hidden_row(base,functions[n-1],frames[n-1]),frames[n-1])
+                host_local_values(hidden_row(base,functions[n-1],frames[n-1]),frames[n-1])+frames[n-1].operands@
             } else {base.push(functions[n-1])}
         }
     }
@@ -3785,6 +3786,7 @@ fn sweep_after_drain(
             if i<frames.len() {
                 read_hidden(&mut roots,functions[i],&frames[i]);
                 read_frame_slots(&mut roots,&frames[i]);
+                append_frame_group(&mut roots,frames[i].operands.as_slice());
             } else {roots.push(functions[i]);}
             assert(roots@==active_stack(functions@,frames@,groups@,i+1));
             i+=1;

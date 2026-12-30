@@ -28,3 +28,44 @@ local function forward(...)
     callback({tag=1}, ...)
 end
 forward(spread())
+-- The outer call owns its target and evaluated arguments while a
+-- nested argument runs. Their temporary slots are live and writable.
+do
+    local function unused() error("stale target") end
+    local function edit()
+        local name, target = debug.getlocal(2, 1)
+        assert(name == "(temporary)" and target == unused)
+        assert(select(2, debug.getlocal(2, 2)) == 12)
+        assert(debug.setlocal(2, 1, function(x, y, z) return x.n+y+z end))
+        assert(debug.setlocal(2, 2, {n=40}))
+        collectgarbage()
+        return 1, 2
+    end
+    local function invoke()
+        return unused(12, edit())
+    end
+    assert(invoke() == 43)
+
+    local receiver = {n=12}
+    function receiver:sum(x, y) return self.n+x+y end
+    local function change()
+        assert(select(2,debug.getlocal(2,1)) == receiver.sum)
+        assert(select(2,debug.getlocal(2,2)) == receiver)
+        assert(debug.setlocal(2,2,{n=40}))
+        collectgarbage()
+        return 1, 99
+    end
+    local function method()
+        return receiver:sum(change(), 2)
+    end
+    assert(method() == 43)
+
+    local function rewrite()
+        assert(select(2,debug.getlocal(2,1)) == 4)
+        assert(debug.setlocal(2,1,40))
+        return 2
+    end
+    local function pair() return 4, rewrite() end
+    local a,b = pair()
+    assert(a==40 and b==2)
+end

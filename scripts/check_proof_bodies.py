@@ -2156,6 +2156,12 @@ impl HostStrings {
                     active += 1;
                 });
             }
+            for (depth, value) in &self.debug_state.operands {
+                if *depth == i + 1 {
+                    remember(cycle, value);
+                    active += 1;
+                }
+            }
         }
         for (_, _, value) in callers {
             remember(cycle, value);
@@ -3695,8 +3701,16 @@ impl HostStrings {
                     return Ok(edit_local(bytes("(temporary)"), slot, replacement));
                 }
             }
-            let live = frame.bindings.len();
+            let mut live = frame.bindings.len();
             if n > 0 && level > 0 {
+                for (depth, value) in &mut state.operands {
+                    if Some(*depth) == state.stack.len().checked_sub(level) {
+                        if index == live {
+                            return Ok(edit_local(bytes("(temporary)"), value, replacement));
+                        }
+                        live += 1;
+                    }
+                }
                 let label = match state.stack.iter().rev().nth(level) {
                     Some(Value::Native(_)) => "(C temporary)",
                     _ => "(temporary)",
@@ -6086,6 +6100,84 @@ let method = method?;
                 or vm.count("self.transfer_resume(") != 2
                 or vm.count("self.native_at(name, args, Some(&caller))") != 1):
             raise ValueError("review protected argument handoff and xpcall slots")
+        staged = """    fn nested_argument(
+        &mut self,
+        env: &Env,
+        expr: &Expr,
+        mut target: Option<&mut Value>,
+        earlier: &mut [Value],
+        base: gc::Mark,
+    ) -> Result<Values> {
+        let depth = self.debug_state.stack.len();
+        let slots = &mut self.debug_state.operands;
+        let start = slots.len();
+        for value in target.as_deref_mut().into_iter().chain(earlier.iter_mut()) {
+            slots.push((depth, std::mem::replace(value, Value::Nil)));
+        }
+        self.roots.restore(base);
+        let result = self.eval(env, expr);
+        let saved = self.debug_state.operands.drain(start..);
+        for (slot, (_, value)) in target.into_iter().chain(earlier).zip(saved) {
+            self.roots.value(&value);
+            *slot = value;
+        }
+        result
+    }
+
+    fn argument_list(
+        &mut self,
+        env: &Env,
+        exprs: &[Expr],
+        receiver: Option<Value>,
+        mut target: Option<&mut Value>,
+        base: gc::Mark,
+    ) -> Result<Values> {
+        // Only calls and varargs expand. Other expressions can write a
+        // single value into the argument list without a temporary Vec.
+        let open = matches!(
+            exprs.last(),
+            Some(Expr::Call(..) | Expr::Method(..) | Expr::Vararg)
+        );
+        if let (true, None, [only]) = (open, &receiver, exprs) {
+            if target.is_some() && !matches!(only, Expr::Vararg) {
+                return self.nested_argument(env, only, target, &mut [], base);
+            }
+            return self.eval(env, only);
+        }
+        let mut out = Vec::with_capacity(exprs.len() + usize::from(receiver.is_some()));
+        if let Some(value) = receiver {
+            out.push(value);
+        }
+        if let Some((last, rest)) = exprs.split_last() {
+            for expr in rest {
+                let value = if (target.is_some() || !out.is_empty())
+                    && matches!(expr, Expr::Call(..) | Expr::Method(..))
+                {
+                    let values =
+                        self.nested_argument(env, expr, target.as_deref_mut(), &mut out, base)?;
+                    values.into_iter().next().unwrap_or(Value::Nil)
+                } else {
+                    self.one(env, expr)?
+                };
+                out.push(value);
+            }
+            if open && !matches!(last, Expr::Vararg) {
+                let values = self.nested_argument(env, last, target, &mut out, base)?;
+                out.extend(values);
+            } else if open {
+                out.extend(self.eval(env, last)?);
+            } else {
+                out.push(self.one(env, last)?);
+            }
+        }
+        Ok(out)
+    }"""
+        debug = (ROOT / "src/debug.rs").read_text(encoding="utf8")
+        if (vm.count(staged) != 1
+                or vm.count("self.argument_list(env, exprs, None, None, self.roots.mark())") != 1
+                or vm.count("&& !matches!(index, Expr::Call(..) | Expr::Method(..))") != 1
+                or debug.count("for (_, value) in &self.operands {\n            visit(value);\n        }") != 1):
+            raise ValueError("review nested call prefix visibility and root replacement")
         entry = vm[vm.index("    fn eval_call("):vm.index("    fn call(")]
         one = vm[vm.index("    fn one("):vm.index("    fn eval(")]
         evaluation = vm[vm.index("    fn eval("):vm.index("    fn eval_scoped")]
@@ -6115,9 +6207,10 @@ let method = method?;
                     "argv.extend(self.eval(env, &Expr::Vararg)?);",
                     "self.invoke_evaluated(f, argv, call_symbol(env, expr), caller)",
                     "self.invoke_evaluated(f, args, call_symbol(env, expr), caller)",
-                    "let call = (self.one(env, f)?, self.list(env, args)?);",
-                    "let recv = self.one(env, base)?;",
-                    "self.roots.value(&f);\n                let argv = self.argument_list(env, args, Some(recv))?;",
+                    "let mark = self.roots.mark();\n                let mut target = self.one(env, f)?;",
+                    "let argv = self.argument_list(env, args, None, Some(&mut target), mark)?;\n                let call = (target, argv);",
+                    "let mark = self.roots.mark();\n                let recv = self.one(env, base)?;",
+                    "self.roots.value(&f);\n                let argv = self.argument_list(env, args, Some(recv), Some(&mut f), mark)?;",
                     "self.guarded(|vm| vm.debug_call(f, args, name, false, caller))",
                 ))):
             raise ValueError("review source call operand root coverage")

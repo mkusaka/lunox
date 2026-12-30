@@ -1613,6 +1613,12 @@ impl Lua {
                     active += 1;
                 });
             }
+            for (depth, value) in &self.debug_state.operands {
+                if *depth == i + 1 {
+                    remember(cycle, value);
+                    active += 1;
+                }
+            }
         }
         for (_, _, value) in callers {
             remember(cycle, value);

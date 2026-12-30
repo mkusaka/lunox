@@ -1537,6 +1537,9 @@ fixed parameters, readable extras and function copy before the current
 parameters. Debugger edits override only the corresponding original
 cells. The projection takes these edits as input and assumes a complete
 prefix of one plus the fixed count whenever the prefix is materialized.
+For an active source frame the snapshot appends its per-depth operand
+sequence after the frame's visible slots. The snapshot takes the
+filtered sequence as input.
 A packed vararg table already occupies an ordinary binding.
 
 `caller_slots` counts direct same-thread C calls, removes at most that
@@ -2722,6 +2725,15 @@ The lemma assumes the operand coverage established by expression
 evaluation. Hook substitutions and retries still use the dispatch scan.
 `tests/lua/evaluated-call.lua` exercises a fresh receiver, a method
 returned by a metamethod, and a sparse open list under collection.
+It also checks replacing an outer target, receiver or return prefix
+from a nested call. During direct nested calls in argument lists, the
+source path moves these operands to a reusable thread stack. The
+collector visits those slots instead of retaining stale copies. After
+the call the source path restores the edited operands and roots them.
+`argument_position` filters these slots by frame depth in order.
+`source_temporary` composes their visibility with the adjacent hidden
+vararg suffix. The source guards pin movement and tracing. This does
+not prove which other source expressions require temporary registers.
 
 `bound_parameters` proves that restoring the caller prefix before tracing
 the current parameters keeps exactly their combined object membership.
@@ -2875,7 +2887,10 @@ compares the step and loop after removing only the proof annotations.
 
 `layout_refines` checks the array length, nil padding, pre-push sparse
 index, live count and indexed reads after any finite drain. The resulting
-read theorem follows the runtime's array-first lookup. Kani connects
+read theorem follows the runtime's array-first lookup. Given distinct
+live inputs, `reverse_index` checks the other direction for every sparse
+position. Its live key maps back to the same position and still has its
+original value. Tombstones may duplicate live keys. Kani connects
 `bucket` to every candidate prefix for offsets below the hint limit.
 `reservation_covers_drain` includes the pending key and bounds every
 prefix of the migration by the selected capacities when the histogram
