@@ -28,7 +28,7 @@ local function malformed(replacement, ...values)
     debug.setlocal(1, 2, replacement)
     return saved, ...
 end
-for _, replacement in ipairs({{}, {n=-1}, {n=0.5}, {n=1073741824}, setmetatable({}, {__index={n=2}})}) do
+for _, replacement in ipairs({{}, {n=-1}, {n=0.5}, {n=2.0}, {n="2"}, {n=1073741824}, setmetatable({}, {__index={n=2}})}) do
     local success, message = pcall(malformed, replacement, 5)
     assert(not success and message:match("vararg table has no proper 'n'$"))
 end

@@ -1025,6 +1025,58 @@ static void edited_comparison_failure(void) {
 
 /* A later invalid field leaves the earlier bytes in a closeable box.
  * The direct resume exposes the marker while pcall closes it immediately. */
+static void format_callback_slots(void) {
+    lua_State *L=luaL_newstate();
+    assert(L);
+    luaL_openlibs(L);
+    assert(!luaL_dostring(L,
+        "local prefix=string.rep('P',905)\n"
+        "local large=string.rep('Y',1100)\n"
+        "local mt=assert(debug.getregistry()['_UBOX*'])\n"
+        "local old=mt.__close\n"
+        "local seen,order,token={},'',{}\n"
+        "mt.__close=function(box,e)\n"
+        " if box==seen.inner then order=order..'i'\n"
+        " elseif box==seen.outer then order=order..'o'\n"
+        " elseif box==seen.redirect then order=order..'x'\n"
+        " else error('unknown box') end\n"
+        " old(box,e)\n"
+        "end\n"
+        "local function observe(level)\n"
+        " local tag,box=debug.getlocal(level,3)\n"
+        " assert(tag=='(C temporary)' and getmetatable(box)==mt)\n"
+        " return box\n"
+        "end\n"
+        "local inner=setmetatable({},{__tostring=function()\n"
+        " seen.inner=observe(3)\n"
+        " assert(seen.inner~=seen.outer)\n"
+        " collectgarbage()\n"
+        " return 'nested'\n"
+        "end})\n"
+        "local outer=setmetatable({},{__tostring=function()\n"
+        " seen.outer=observe(3)\n"
+        " assert(string.format(prefix..'%s',inner)==prefix..'nested')\n"
+        " assert(observe(3)==seen.outer)\n"
+        " collectgarbage()\n"
+        " return large\n"
+        "end})\n"
+        "assert(string.format(prefix..'%s',outer)==prefix..large and order=='io')\n"
+        "local redirected=setmetatable({},{__tostring=function()\n"
+        " seen.redirect=observe(3)\n"
+        " local next=setmetatable({},{__close=function(_,e)\n"
+        "  assert(e==token); order=order..'r'\n"
+        " end})\n"
+        " assert(debug.setlocal(2,3,next)=='(C temporary)')\n"
+        " collectgarbage()\n"
+        " error(token,0)\n"
+        "end})\n"
+        "local ok,e=pcall(string.format,prefix..'%s',redirected)\n"
+        "mt.__close=old\n"
+        "assert(not ok and e==token and order=='ior')\n"
+        "collectgarbage()\n"));
+    lua_close(L);
+}
+
 static void partial_format_close(void) {
     lua_State *L=luaL_newstate();
     assert(L);
@@ -1062,6 +1114,40 @@ static void partial_format_close(void) {
         "collectgarbage(); collectgarbage()\n"
         "assert(count==6 and side==1)\n"
         "mt.__close=old\n"));
+    lua_close(L);
+}
+
+static void partial_substitution_close(void) {
+    lua_State *L=luaL_newstate();
+    assert(L);
+    luaL_openlibs(L);
+    assert(!luaL_dostring(L,
+        "local base=string.rep('K',1025)\n"
+        "local mt=debug.getregistry()['_UBOX*']\n"
+        "local old=mt.__close\n"
+        "local calls,last=0\n"
+        "mt.__close=function(box,e)\n"
+        " assert(getmetatable(box)==mt)\n"
+        " calls,last=calls+1,e\n"
+        " old(box,e)\n"
+        "end\n"
+        "local function bad(n,r,delta)\n"
+        " local text=base:sub(1,n)..'a'\n"
+        " local before=calls\n"
+        " local ok,e=pcall(string.gsub,text,'a',r)\n"
+        " assert(not ok and type(e)=='string')\n"
+        " assert(calls==before+delta)\n"
+        " if delta>0 then assert(last==e) end\n"
+        "end\n"
+        "bad(1024,'%',0)\n"
+        "bad(1025,'%',1)\n"
+        "bad(1024,'V%',1)\n"
+        "bad(1025,{a=true},1)\n"
+        "local entered=0\n"
+        "bad(1025,function() entered=entered+1 return {} end,1)\n"
+        "assert(entered==1)\n"
+        "mt.__close=old\n"
+    ));
     lua_close(L);
 }
 
@@ -1741,7 +1827,9 @@ static void fresh_library_quotas(void) {
     package_buffer_failure();
     native_comparison_failure();
     edited_comparison_failure();
+    format_callback_slots();
     partial_format_close();
+    partial_substitution_close();
     partial_pack_close();
     substitution_box_slots();
     substitution_box_close();

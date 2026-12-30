@@ -1793,6 +1793,12 @@ impl Lua {
                     && let Some(f) = &env.captured
                     && f.indexed_only
                     && f.variadic.as_ref() == Some(name)
+                    && (!env.locals.contains_key(name)
+                        || !env
+                            .bindings
+                            .iter()
+                            .skip(f.params.len() + 1)
+                            .any(|(local, _)| local.as_ref() == name))
                     && let Varargs::Hidden(values) = &env.varargs =>
             {
                 let key = Key::new(self.one(env, key)?);

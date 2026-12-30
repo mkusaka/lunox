@@ -506,12 +506,17 @@ verus! {
         }
     }
 
+    // Every name in a declaration saves the depth before any of the
+    // names bind. If a closer is not last, a later name's saved depth
+    // need not count every marker before its own index. Only the first
+    // name at each instruction can be a partition boundary.
     proof fn jump_binding_cut(pcs:Seq<int>, pos:Seq<int>, depths:Seq<int>,
                               ids:Seq<int>, first:int, base:int, target:int, at:int)
         requires pc_order(pcs), 0<=base<=first, ids.len()==first+pcs.len(),
             ids.no_duplicates(), close_indices(pos,base,ids.len() as int),
             depths.len()==pcs.len(),
-            forall |i:int| 0<=i<pcs.len() ==> cursor(pos,first+i,#[trigger] depths[i]),
+            forall |i:int| 0<=i<pcs.len() && (i==0 || pcs[i-1]<pcs[i]) ==>
+                cursor(pos,first+i,#[trigger] depths[i]),
             0<=at<pcs.len(),
             forall |i:int| 0<=i<pcs.len() ==> ((#[trigger] pcs[i]<target)==(i<at)),
         ensures ({
@@ -524,10 +529,15 @@ verus! {
             &&& ids.take(cut).no_duplicates()
             &&& pc_order(pcs.take(at))
             &&& forall |i:int| 0<=i<at ==>
-                 (pcs[i]<target && cursor(pos.take(d),first+i,#[trigger] depths[i]))
+                 (pcs[i]<target && ((i==0 || pcs[i-1]<pcs[i]) ==>
+                     cursor(pos.take(d),first+i,#[trigger] depths[i])))
         }),
     {
         let d=depths[at];
+        if at>0 {
+            assert(pcs[at-1]<target);
+            assert(pcs[at]>=target);
+        }
         assert(cursor(pos,first+at,d));
         split_markers(ids,pos,base,first+at,d);
         let kept=pcs.take(at);
@@ -536,8 +546,11 @@ verus! {
             assert(pcs[i]<=pcs[j]);
         }
         assert forall |i:int| 0<=i<at implies
-            (pcs[i]<target && cursor(pos.take(d),first+i,#[trigger] depths[i])) by {
-            retain_earlier(pos,first+i,depths[i],first+at,d);
+            (pcs[i]<target && ((i==0 || pcs[i-1]<pcs[i]) ==>
+                     cursor(pos.take(d),first+i,#[trigger] depths[i]))) by {
+            if i==0 || pcs[i-1]<pcs[i] {
+                retain_earlier(pos,first+i,depths[i],first+at,d);
+            }
         }
     }
 

@@ -423,7 +423,7 @@ impl Lua {
         Ok(())
     }
 
-    // A failed pack retains only the bytes already written. Reserve
+    // A failed pack or substitution retains only the bytes already written. Reserve
     // their box before building the diagnostic so an earlier allocation
     // failure has priority. Never repeat value conversions.
     pub(in crate::vm) fn host_partial_buffer(
@@ -437,7 +437,7 @@ impl Lua {
         }
         args.pop().ok_or("missing inline buffer slot")?;
         let top = args.len();
-        let count = i64::try_from(prefix.len()).map_err(|_| "packed string too large")?;
+        let count = i64::try_from(prefix.len()).map_err(|_| "resulting string too large")?;
         let (stack, status) = self.begin_host_buffer(Reply::BeginResult, count, &args)?;
         if status != 1 {
             self.host_buffer_failure(stack.values, top, status == -1, status)?;

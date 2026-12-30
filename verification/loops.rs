@@ -445,17 +445,20 @@ verus! {
             trimmed(raw@,out.0 as int,out.1 as int,out.2),
             ({
                 let digits=raw@.subrange(out.0 as int,out.1 as int);
-                let bound=signed_prefix(digits,digits.len(),out.2);
-                &&& out.3.is_some()==(digits.len()>0 && bound.is_some())
+                let m=magnitude(digits,digits.len());
+                let bound=if out.2 { -m } else { m };
+                &&& out.3.is_some()==(digits.len()>0 && ascii_digits(digits,digits.len())
+                    && i64::MIN<=bound<=i64::MAX)
                 &&& out.3.is_some() ==> ({
                     let count=out.3.unwrap();
-                    &&& count.is_none() == (step>0 && start>bound.unwrap() || step<0 && start<bound.unwrap())
-                    &&& count.is_some() ==> live(start as int,bound.unwrap(),step as int,count.unwrap() as int)
+                    &&& count.is_none() == (step>0 && start>bound || step<0 && start<bound)
+                    &&& count.is_some() ==> live(start as int,bound,step as int,count.unwrap() as int)
                 })
             }),
     {
         let (lo,hi,neg)=numeric_span(raw);
         let digits=vstd::slice::slice_subrange(raw,lo,hi);
+        proof { decimal_range(digits@,digits@.len(),neg); }
         if decimal_integer(digits,neg).is_none() {
             return (lo,hi,neg,None);
         }

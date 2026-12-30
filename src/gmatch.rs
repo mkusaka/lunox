@@ -166,6 +166,25 @@ impl Lua {
         Ok(())
     }
 
+    #[cold]
+    fn substitution_error(
+        &mut self,
+        slots: &[Value],
+        _prefix: &[u8],
+        extra: impl IntoIterator<Item = Value>,
+        message: String,
+    ) -> Result<Values> {
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if self.peer.is_some() && _prefix.len() > 1024 {
+            let mut args = slots.to_vec();
+            args.push(self.host_buffer_marker()?);
+            return self.host_partial_buffer(args, _prefix, |vm, args| {
+                vm.pattern_error(&args, false, extra, message)
+            });
+        }
+        self.pattern_error(slots, true, extra, message)
+    }
+
     fn gsub_result(
         &mut self,
         outcome: Result<(Values, usize)>,
@@ -191,6 +210,7 @@ impl Lua {
                 usize::try_from(crate::stdlib::integer(&value)?.max(0)).unwrap_or(usize::MAX)
             }
         };
+        let mut buffer = crate::pattern::Substitution::new(limit);
         #[cfg(all(feature = "c-host", target_os = "linux"))]
         if let Value::Bytes(template) = &replacement {
             let mut refused = false;
@@ -198,7 +218,7 @@ impl Lua {
                 source,
                 &pattern,
                 template,
-                limit,
+                &mut buffer,
                 self.pattern_work,
                 || Ok(()),
                 |offset, position, bytes| {
@@ -219,7 +239,9 @@ impl Lua {
                 },
             );
             return match outcome {
-                Err(message) if !refused => self.pattern_error(slots, true, None, message),
+                Err(message) if !refused => {
+                    self.substitution_error(slots, &buffer.prefix, None, message)
+                }
                 other => self.gsub_result(other, slots, _promoting),
             };
         }
@@ -230,7 +252,7 @@ impl Lua {
                 source,
                 &pattern,
                 &template,
-                limit,
+                &mut buffer,
                 self.pattern_work,
                 || {
                     matched = true;
@@ -246,7 +268,7 @@ impl Lua {
                 // A match with the original numeric slot still in place
                 // failed during conversion and already has its own frame.
                 Err(message) if !matched || matches!(slots[2], Value::Bytes(_)) => {
-                    self.pattern_error(slots, true, None, message)
+                    self.substitution_error(slots, &buffer.prefix, None, message)
                 }
                 other => self.gsub_result(other, slots, _promoting),
             };
@@ -258,7 +280,7 @@ impl Lua {
         let outcome = crate::pattern::gsub_shared_with(
             source,
             &pattern,
-            limit,
+            &mut buffer,
             self.pattern_work,
             table,
             &mut failed,
@@ -318,7 +340,7 @@ impl Lua {
                     rejected.push(replacement);
                     rejected.extend(captures);
                 }
-                self.pattern_error(slots, true, rejected, message)
+                self.substitution_error(slots, &buffer.prefix, rejected, message)
             }
             other => self.gsub_result(other, slots, _promoting),
         }

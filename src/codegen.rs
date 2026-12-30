@@ -563,6 +563,11 @@ impl Generator<'_> {
         lowering::local_slot(&self.locals, name)
     }
 
+    fn hidden_argument(&self, name: &str) -> bool {
+        self.indexed_vararg.as_deref() == Some(name)
+            && self.local(name) == Some(usize::from(self.proto.num_params))
+    }
+
     fn upvalue(&mut self, name: &str) -> Option<usize> {
         upvalue_slot(&mut self.captured, &self.outer, name)
     }
@@ -1026,7 +1031,7 @@ impl Generator<'_> {
                 return self.expr(expr, dest);
             }
             let vararg_lookup = matches!(expr, Expr::Index(table, _)
-                if matches!(table.as_ref(), Expr::Var(v) if Some(v) == self.indexed_vararg.as_ref()));
+                if matches!(table.as_ref(), Expr::Var(v) if self.hidden_argument(v)));
             if matches!(expr, Expr::Var(_) | Expr::Index(..)) && !vararg_lookup {
                 let source = self.place(expr, &mut next)?;
                 if matches!(source, Place::Local(reg) if reg == dest) {
@@ -1841,7 +1846,7 @@ impl Generator<'_> {
             Expr::Vararg => self.varargs(dest, 2),
             Expr::Paren(inner) => self.expr(inner, dest),
             Expr::Table(fields) => self.constructor(fields, dest),
-            Expr::Index(table, key) if matches!(table.as_ref(), Expr::Var(v) if Some(v) == self.indexed_vararg.as_ref()) =>
+            Expr::Index(table, key) if matches!(table.as_ref(), Expr::Var(v) if self.hidden_argument(v)) =>
             {
                 self.expr(key, dest)?;
                 self.emit(Op::Getvarg, dest, usize::from(self.proto.num_params), dest)

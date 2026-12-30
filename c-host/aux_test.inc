@@ -404,7 +404,12 @@ static void aux_vararg_hook(lua_State *L, lua_Debug *ar) {
     assert(ar->event == LUA_HOOKCALL && ar->ftransfer == 1 && ar->ntransfer == 1);
     lua_Debug frame;
     assert(lua_getstack(L, 0, &frame));
-    if (aux_vararg_phase == 0) {
+    if (aux_vararg_phase == 0 || aux_vararg_phase == 2) {
+        if (aux_vararg_phase == 2) {
+            const char *name = lua_getlocal(L, &frame, 2);
+            assert(name && !strcmp(name, "values") && lua_isnil(L, -1));
+            lua_pop(L, 1);
+        }
         assert(lua_getlocal(L, &frame, -1) && lua_tointeger(L, -1) == 3);
         lua_pop(L, 1);
         assert(lua_getlocal(L, &frame, -3) == NULL);
@@ -429,13 +434,18 @@ static void aux_vararg_transfers(lua_State *L) {
     const char src[] =
         "local function f(x,...) return ... end "
         "local function g(x,...values) return values,... end "
-        "local a,b=f(1,3,5); local t,c,d=g(1,3,5); return a,b,t,c,d";
+        "local function h(x,...values) local function noop() end; "
+        "local t={}; t[1]=values[1]; return t[1],... end "
+        "local a,b=f(1,3,5); local t,c,d=g(1,3,5); "
+        "local e,u,v=h(1,3,5); return a,b,t,c,d,e,u,v";
     assert(luaL_loadbuffer(L, src, sizeof(src)-1, "=extras") == LUA_OK);
     aux_vararg_phase = 0;
     lua_sethook(L, aux_vararg_hook, LUA_MASKCALL, 0);
-    assert(lua_pcall(L, 0, 5, 0) == LUA_OK);
+    assert(lua_pcall(L, 0, 8, 0) == LUA_OK);
     lua_sethook(L, NULL, 0, 0);
-    assert(aux_vararg_phase == 2);
+    assert(aux_vararg_phase == 3);
+    assert(lua_tointeger(L, -3) == 81 && lua_tointeger(L, -2) == 81 && lua_isnil(L, -1));
+    lua_pop(L, 3);
     assert(lua_tointeger(L, -5) == 81 && lua_isnil(L, -4));
     assert(lua_istable(L, -3) && lua_tointeger(L, -2) == 91 && lua_tointeger(L, -1) == 5);
     lua_pop(L, 5);

@@ -43,12 +43,12 @@ static void check(unsigned n, unsigned active, unsigned parked) {
     reported=0;
     for (unsigned i=0;i<n;i++) {
         freed[i]=0;
-        pool[i].handler=i<active ? &handler : NULL;
-        pool[i].callback=i+1;
-        if (i<active && (parked & (1u<<i))) {
-            park_frame(&pool[i],&handler,i+1);
-            pool[i].handler=NULL;
-        }
+        /* check_owner proves this exact state at the handoff. Keep
+         * arbitrary parking masks symbolic through both list operations. */
+        int saved=i<active && (parked & (1u<<i));
+        pool[i].handler=i<active && !saved ? &handler : NULL;
+        pool[i].callback=saved ? -(int64_t)(i+1) : (int64_t)(i+1);
+        assert(frame_busy(&pool[i])==(i<active));
         pool[i].next=i+1<n ? &pool[i+1] : NULL;
     }
     recover_frames(&state,0);
@@ -72,13 +72,14 @@ static void check(unsigned n, unsigned active, unsigned parked) {
         if (!drop) {
             assert(next==&pool[i]);
             if (i<active && (parked & (1u<<i))) {
-                assert(!next->handler && next->callback==-(int64_t)(i+1));
-                assert(unpark_frame(next,i+1)==next && !frame_busy(next));
+                /* Exactly the input of the second half of check_owner. */
+                assert(!pool[i].handler && pool[i].callback==-(int64_t)(i+1));
+                assert(frame_busy(&pool[i]));
             } else {
-                assert(next->handler==(i<active ? &handler : NULL));
-                assert(next->callback==(int64_t)(i+1));
+                assert(pool[i].handler==(i<active ? &handler : NULL));
+                assert(pool[i].callback==(int64_t)(i+1));
             }
-            next=next->next;
+            next=pool[i].next;
         }
     }
     for (unsigned i=0;i<added;i++) {
@@ -86,6 +87,32 @@ static void check(unsigned n, unsigned active, unsigned parked) {
         next=next->next;
     }
     assert(!next);
+#ifndef VERIFY_FRAMES
+    /* Also exercise the complete composition on every finite fixture. */
+    for (unsigned i=0;i<active;++i) {
+        if (parked & (1u<<i)) {
+            assert(unpark_frame(&pool[i],i+1)==&pool[i] && !frame_busy(&pool[i]));
+        }
+    }
+#endif
+}
+
+/* Factor first-record park and unpark out of the symbolic list sweep.
+ * A matching head never inspects the successor, including when that
+ * successor carries the same handle. */
+static void check_owner(int64_t handle,int linked) {
+    jmp_buf scope;
+    CallFrame neighbor={.callback=-handle};
+    CallFrame *tail=linked ? &neighbor : NULL;
+    CallFrame owner={.handler=&scope,.callback=handle,.next=tail};
+    CallFrame *record=park_frame(&owner,&scope,handle);
+    assert(record==&owner);
+    owner.handler=NULL;
+    assert(owner.callback==-handle && frame_busy(&owner));
+    assert(owner.next==tail && neighbor.callback==-handle);
+    record=unpark_frame(&owner,handle);
+    assert(record==&owner && !frame_busy(&owner));
+    assert(owner.next==tail && !owner.callback && neighbor.callback==-handle);
 }
 static int resume_callback(lua_State *L,int status,lua_KContext ctx) {
     (void)L; (void)ctx;
@@ -164,6 +191,12 @@ int main(void) {
     __CPROVER_havoc_object(&parked);
     check(FRAME_COUNT, ACTIVE_COUNT, parked);
 #if FRAME_COUNT==0
+    int linked;
+    int64_t handle;
+    __CPROVER_havoc_object(&linked);
+    __CPROVER_havoc_object(&handle);
+    __CPROVER_assume(handle>0);
+    check_owner(handle,linked);
     int64_t first,second;
     __CPROVER_havoc_object(&first);
     __CPROVER_havoc_object(&second);
@@ -176,6 +209,8 @@ int main(void) {
             for (unsigned active=0;active<=n;active++)
                 for (unsigned parked=0;parked<(1u<<active);parked++)
                     check(n,active,parked);
+    check_owner(1,0);
+    check_owner(INT64_MAX,1);
     check_nested(1,INT64_MAX);
 #endif
 }

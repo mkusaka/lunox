@@ -1,38 +1,60 @@
 //! Only direct reads of a named vararg parameter can use the argument
-//! slice. Escapes, capture, writes, and shadowing keep the real table.
+//! slice. Escapes, captures and writes to the parameter need the table.
 use crate::compiler::{Block, Expr, Stmt};
 
 pub(crate) fn indexed_only(name: &str, body: &Block) -> bool {
-    if name.is_empty() || name == "_ENV" {
-        return false;
-    }
+    !name.is_empty() && name != "_ENV" && scan(name, body, None)
+}
+
+fn scan(name: &str, body: &Block, test: Option<&Expr>) -> bool {
     let expr = |e: &Expr| read(name, e);
-    let block = |b: &Block| indexed_only(name, b);
-    let distinct = |names: &[String]| names.iter().all(|n| n != name);
-    body.iter().all(|stmt| match stmt {
-        Stmt::Local(names, values)
-        | Stmt::CloseLocal(names, values, _)
-        | Stmt::Global(names, values) => distinct(names) && values.iter().all(expr),
-        Stmt::Assign(targets, values) => {
-            targets
-                .iter()
-                .all(|e| matches!(e, Expr::Var(v) if v != name))
-                && values.iter().all(expr)
+    let block = |b: &Block| scan(name, b, None);
+    let shadows = |names: &[String]| names.iter().any(|n| n == name);
+    for stmt in body {
+        let safe = match stmt {
+            Stmt::Local(names, values) | Stmt::CloseLocal(names, values, _) => {
+                // Initializers see the outer parameter. From this point
+                // to the block end the new binding hides it, including
+                // the condition at the end of a repeat loop.
+                if shadows(names) {
+                    return values.iter().all(expr);
+                }
+                values.iter().all(expr)
+            }
+            Stmt::LocalFunction(local, rhs) => {
+                if local == name {
+                    return true;
+                }
+                expr(rhs)
+            }
+            Stmt::Global(_, values) | Stmt::Return(values) => values.iter().all(expr),
+            Stmt::Assign(targets, values) => {
+                targets.iter().all(|target| match target {
+                    Expr::Var(v) => v != name,
+                    Expr::Index(base, key) => expr(base) && expr(key),
+                    _ => false,
+                }) && values.iter().all(expr)
+            }
+            Stmt::Call(e) => expr(e),
+            Stmt::Do(b) => block(b),
+            Stmt::If(branches, other) => {
+                branches.iter().all(|(e, b)| expr(e) && block(b)) && block(other)
+            }
+            Stmt::While(e, b) => expr(e) && block(b),
+            Stmt::Repeat(b, e) => scan(name, b, Some(e)),
+            Stmt::For(n, start, end, step, b) => {
+                expr(start) && expr(end) && expr(step) && (n == name || block(b))
+            }
+            Stmt::ForIn(names, values, b) => {
+                values.iter().all(expr) && (shadows(names) || block(b))
+            }
+            Stmt::Break | Stmt::Goto(_) | Stmt::Label(_) => true,
+        };
+        if !safe {
+            return false;
         }
-        Stmt::LocalFunction(..) => false,
-        Stmt::Call(e) => expr(e),
-        Stmt::Return(values) => values.iter().all(expr),
-        Stmt::Do(b) => block(b),
-        Stmt::If(branches, other) => {
-            branches.iter().all(|(e, b)| expr(e) && block(b)) && block(other)
-        }
-        Stmt::While(e, b) | Stmt::Repeat(b, e) => expr(e) && block(b),
-        Stmt::For(n, start, end, step, b) => {
-            n != name && expr(start) && expr(end) && expr(step) && block(b)
-        }
-        Stmt::ForIn(names, values, b) => distinct(names) && values.iter().all(expr) && block(b),
-        Stmt::Break | Stmt::Goto(_) | Stmt::Label(_) => true,
-    })
+    }
+    test.is_none_or(expr)
 }
 
 fn read(name: &str, expr: &Expr) -> bool {
@@ -49,7 +71,8 @@ fn read(name: &str, expr: &Expr) -> bool {
             .all(|(k, v)| k.as_ref().is_none_or(valid) && valid(v)),
         Expr::Chain(first, steps) => valid(first) && steps.iter().all(|(_, e)| valid(e)),
         Expr::Concat(values) => values.iter().all(valid),
-        Expr::Function(..) => false,
+        // The parser propagates captures through intervening functions.
+        Expr::Function(_, _, _, lines) => !lines.captures.iter().any(|n| n == name),
         Expr::Call(f, args, _) | Expr::Method(f, _, args, _) => valid(f) && args.iter().all(valid),
         Expr::Nil
         | Expr::Bool(_)
@@ -84,5 +107,16 @@ fn direct_reads_do_not_allocate_a_table() -> Result<(), String> {
         vm.run(b"local function f(...v) return v end return f(1)")
             .is_err()
     );
+    Ok(())
+}
+
+#[test]
+fn indexed_reads_follow_the_declaring_binding() -> Result<(), String> {
+    let src = include_bytes!("../tests/lua/hidden-varargs.lua");
+    crate::Lua::new().run(src)?;
+    let proto = crate::codegen::compile_chunk(src, b"=hidden-varargs")?;
+    for strip in [false, true] {
+        crate::Lua::new().run_bytecode(&crate::chunk::dump(&proto, strip)?)?;
+    }
     Ok(())
 }

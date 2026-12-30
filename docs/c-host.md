@@ -486,6 +486,8 @@ and control flow through callbacks.
   For changed `string.gsub` results, a position capture or a value
   returned by a replacement table or function can occupy that slot.
   Literal template bytes are copied directly without an operand.
+  A malformed substitution or an invalid replacement value closes a
+  promoted buffer containing the bytes appended before the error.
   When no replacement changes the subject, `string.gsub` returns the
   original string. The client reserves a large temporary buffer for
   the scanned prefix without shrinking it or allocating a new string.
@@ -501,6 +503,9 @@ and control flow through callbacks.
   it immediately. An unprotected failed resume keeps its editable slot
   until reset or close. A throwing `__tostring` is evaluated once and
   keeps the original error value unless a closer replaces it.
+  During conversion, `debug.getlocal` can inspect the current placeholder
+  or buffer. Changing that slot redirects the closer. Nested formatters
+  retain separate storage handles, including across collections.
   `table.concat`, `utf8.char`, `string.dump`, `string.gsub` and
   `string.pack` use one reservation based on the final byte count.
   `os.date` also accounts for its last 250-byte conversion window.

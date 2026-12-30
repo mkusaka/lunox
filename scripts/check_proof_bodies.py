@@ -804,7 +804,20 @@ def check(module, model, name):
                         closers.push(env.locals[name.as_str()].clone());
                     }
                 }""",
-            """                        bindings.push((pc, closers.len(), name, old));""",
+            """                Stmt::Label(_) => seen_label = true,
+                _ if seen_label => {
+                    let names = match stmt {
+                        Stmt::Local(names, _) | Stmt::CloseLocal(names, _, _) => names.as_slice(),
+                        Stmt::LocalFunction(name, _) => std::slice::from_ref(name),
+                        _ => &[],
+                    };
+                    for name in names {
+                        let old = env.locals.get(name.as_str()).cloned();
+                        bindings.push((pc, closers.len(), name, old));
+                    }
+                }
+                _ => {}
+            }""",
             """                        let index = bindings.partition_point(|entry| entry.0 < target);
                         if let Some(&(_, depth, _, _)) = bindings.get(index) {
                             if depth < closers.len() {

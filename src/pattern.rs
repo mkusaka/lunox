@@ -516,8 +516,32 @@ pub(crate) fn gsub_shared(
     limit: usize,
     work: usize,
 ) -> Result<Vec<Value>> {
-    gsub_template(s, p, replacement, limit, work, || Ok(()), |_, _, _| Ok(()))
-        .map(|(values, _)| values)
+    gsub_template(
+        s,
+        p,
+        replacement,
+        &mut Substitution::new(limit),
+        work,
+        || Ok(()),
+        |_, _, _| Ok(()),
+    )
+    .map(|(values, _)| values)
+}
+
+// Keep bytes already appended available to the host on failure.
+// A successful changed result moves the vector into the Lua string.
+pub(crate) struct Substitution {
+    limit: usize,
+    pub prefix: Vec<u8>,
+}
+
+impl Substitution {
+    pub fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            prefix: Vec::new(),
+        }
+    }
 }
 
 // A numeric template becomes a Lua string only at the first match.
@@ -526,13 +550,13 @@ pub(crate) fn gsub_template(
     s: Rc<Vec<u8>>,
     p: &[u8],
     replacement: &[u8],
-    limit: usize,
+    buffer: &mut Substitution,
     work: usize,
     on_first: impl FnOnce() -> Result<()>,
     mut position: impl FnMut(usize, usize, &[u8]) -> Result<()>,
 ) -> Result<(Vec<Value>, usize)> {
     let mut first = Some(on_first);
-    substitute(&s, p, limit, replacement.len(), work, |hit, output| {
+    substitute(&s, p, buffer, replacement.len(), work, |hit, output| {
         if let Some(publish) = first.take() {
             publish()?;
         }
@@ -546,13 +570,13 @@ pub(crate) fn gsub_template(
 pub(crate) fn gsub_shared_with(
     s: Rc<Vec<u8>>,
     p: &[u8],
-    limit: usize,
+    buffer: &mut Substitution,
     work: usize,
     first_only: bool,
     failed: &mut Option<Vec<Value>>,
     mut replace: impl FnMut(Vec<Value>, usize) -> Result<Value>,
 ) -> Result<(Vec<Value>, usize)> {
-    substitute(&s, p, limit, 0, work, |hit, output| {
+    substitute(&s, p, buffer, 0, work, |hit, output| {
         let mut prefix = Vec::new();
         let captures = hit
             .results_with_prefix(&s, false, &mut prefix, first_only)
@@ -577,7 +601,7 @@ pub(crate) fn gsub_shared_with(
 fn substitute(
     s: &Rc<Vec<u8>>,
     p: &[u8],
-    limit: usize,
+    buffer: &mut Substitution,
     template_cost: usize,
     work: usize,
     mut write_match: impl FnMut(&Hit, &mut Vec<u8>) -> Result<bool>,
@@ -588,23 +612,23 @@ fn substitute(
         pattern: &p[usize::from(anchored)..],
         work,
     };
-    let mut output = Vec::new();
+    let output = &mut buffer.prefix;
     let mut pos = 0;
     let mut previous = None;
     let mut count = 0;
     let mut changed = false;
-    while count < limit {
+    while count < buffer.limit {
         if let Some(hit) = matcher
             .attempt(pos)?
             .filter(|hit| Some(hit.end) != previous)
         {
             matcher.spend(template_cost)?;
-            changed |= write_match(&hit, &mut output)?;
+            changed |= write_match(&hit, output)?;
             count += 1;
             pos = hit.end;
             previous = Some(pos);
         } else if let Some(byte) = s.get(pos) {
-            extend(&mut output, &[*byte])?;
+            extend(output, &[*byte])?;
             pos += 1;
         } else {
             break;
@@ -616,8 +640,8 @@ fn substitute(
     // An unchanged subject returns by identity. Only bytes scanned
     // before the limit or anchor stopped us occupied the scratch buffer.
     let (value, discarded) = if changed {
-        extend(&mut output, &s[pos..])?;
-        (Value::bytes(output), 0)
+        extend(output, &s[pos..])?;
+        (Value::bytes(std::mem::take(output)), 0)
     } else {
         (Bytes(s.clone()), output.len())
     };

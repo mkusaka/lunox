@@ -463,8 +463,15 @@ harness passes each surviving list to the production reservation routine
 with success or refusal of either allocation. It checks list order, the
 exact charge including any partial pair, and reuse of existing spares,
 assuming a valid acyclic list and an allocator that returns normally.
-Each record in the live prefix may be executing or suspended. A second
-check uses two ordered positive handles and distinct callback scopes.
+Each record in the live prefix may be executing or suspended. The list
+harness preserves the exact handler and signed handle of each survivor
+for every parking mask. To avoid a nested list search per symbolic
+record, `check_owner` separately proves the handoff for every positive
+handle. Parking a matching head and clearing the departing scope gives
+the negative handle and null handler used by the sweep. Unparking this
+state releases exactly that head, with or without a linked successor.
+The native matrix also unparks every suspended survivor in place.
+A further check uses two ordered positive handles and distinct callback scopes.
 It verifies that resuming the child preserves its parent and cancelling
 newer continuations keeps the checkpoint alive. It checks the saved
 payload and selection of a separate reply buffer while suspended.
@@ -3510,10 +3517,23 @@ valid marker ranges for the retained prefix and leaving suffix. See
 repeated jumps. The ordered-PC model assumes one checkpoint per binding after
 the first label and the standard partition contract for the target PC.
 It checks uniqueness of the split, the suffix length used to rewind,
-and preservation of every earlier checkpoint's marker depth. Appending
+and preservation of earlier declaration checkpoints. Appending
 a PC at least as large as its predecessor preserves the ordering. Deriving
 those input invariants from arbitrary control flow, allocation failure
 and dynamic borrow checks remain open.
+
+Multiple names in a declaration share the same PC and saved depth.
+Only group starts can be chosen by the lower-bound search. A later name
+in the declaration can follow a close marker even though both names
+saved the pre-declaration depth. The [regression](../tests/lua/backward-group.lua)
+puts a close marker before two names with the same spelling.
+
+The [shadowing model](shadow.rs) projects an arbitrary name to its
+optional slot identity. All snapshots for a declaration see the original
+map. It models reverse removal for any number of repeated names and
+the two map updates for a present or absent outer slot. It assumes
+successful binding and storage, and leaves the contents of the cells
+to the separate heap model.
 
 ### Finalizer reservation arithmetic
 
