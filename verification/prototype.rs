@@ -280,6 +280,62 @@ proof fn occupied_bound(live:Seq<Binding>, n:nat)
         // END RUST
     }
 
+    fn constructor_room(base: usize, hidden: usize, live: &[Binding]) -> (room: Option<usize>)
+        ensures
+            match room {
+                Some(n) => base + hidden + occupied(live@, live@.len()) + n == 255,
+                None => base + hidden + occupied(live@, live@.len()) > 255,
+            },
+    {
+        // START RUST
+        let free = 255usize.checked_sub(base)?;
+        let available = free.checked_sub(hidden)?;
+        available.checked_sub(live_registers(live))
+        // END RUST
+    }
+
+    pub(crate) fn constructor_batch(free: usize) -> (n: usize)
+        ensures
+            n > 0,
+            free > 0 ==> n <= free,
+            free < 80 ==> n == 1,
+            80 <= free < 160 ==> n == 10,
+            free >= 160 ==> n == free / 5,
+    {
+        // START RUST
+        if free >= 160 {
+            free / 5
+        } else if free >= 80 {
+            10
+        } else {
+            1
+        }
+        // END RUST
+    }
+
+    fn list_field(free: usize, batch: usize, pending: usize) -> (next: Option<usize>)
+        requires pending < batch, free > 0 ==> batch <= free,
+        ensures
+            next.is_none() == (free == 0),
+            match next {
+                Some(n) => n < batch && n < free
+                    && (n == 0) == (pending + 1 == batch)
+                    && (n > 0 ==> n == pending + 1),
+                None => true,
+            },
+    {
+        // START RUST
+        if pending >= free {
+            return None;
+        }
+        if pending + 1 == batch {
+            Some(0)
+        } else {
+            Some(pending + 1)
+        }
+        // END RUST
+    }
+
     fn binding_space(limit: usize, hidden: usize, slots: usize, live: &[Binding]) -> (ok: bool)
         ensures ok == (hidden + slots + occupied(live@, live@.len()) <= limit),
     {
@@ -291,4 +347,70 @@ proof fn occupied_bound(live:Seq<Binding>, n:nat)
         registers_fit(limit, hidden, slots, live_registers(live))
         // END RUST
     }
+
+// Project the active scope slice. The parser's local-limit check ensures
+// the named bindings and hidden parameters together use at most 200 slots.
+struct ScopeBudget {
+    hidden: usize,
+    live: Vec<Binding>,
+}
+
+impl ScopeBudget {
+    fn has_registers(&self, limit: usize, slots: usize) -> (ok: bool)
+        ensures ok == (self.hidden + occupied(self.live@, self.live@.len()) + slots <= limit),
+    {
+        binding_space(limit, self.hidden, slots, self.live.as_slice())
+    }
+
+    fn register_overflow(&self, slots: usize) -> (overflow: bool)
+        requires self.hidden + occupied(self.live@, self.live@.len()) <= 200,
+        ensures overflow == (self.hidden + occupied(self.live@, self.live@.len()) + slots > 255),
+    {
+        // START RUST
+        // At most 200 locals (including hidden registers) are live.
+        slots > 255 - 200 && !self.has_registers(255, slots)
+        // END RUST
+    }
+}
+
+// Count only list items. A record assignment preserves the pending
+// prefix. This models the register accounting, not evaluation of fields.
+fn constructor_prefix(base: usize, hidden: usize, live: &[Binding], items: usize)
+    -> (result: Option<(usize, usize)>)
+    ensures
+        match result {
+            None => base + hidden + occupied(live@, live@.len()) > 255 ||
+                (items > 0 && base + hidden + occupied(live@, live@.len()) == 255),
+            Some((stored, pending)) =>
+                stored + pending == items &&
+                base + hidden + occupied(live@, live@.len()) + pending <= 255 &&
+                (items > 0 ==> base + hidden + occupied(live@, live@.len()) + pending < 255),
+        },
+{
+    let free = constructor_room(base, hidden, live)?;
+    let batch = constructor_batch(free);
+    let mut stored = 0usize;
+    let mut pending = 0usize;
+    let mut i = 0usize;
+    while i < items
+        invariant
+            i <= items,
+            stored + pending == i,
+            pending < batch,
+            free == 0 ==> i == 0,
+            free > 0 ==> batch <= free,
+            base + hidden + occupied(live@, live@.len()) + free == 255,
+        decreases items - i,
+    {
+        let Some(next) = list_field(free, batch, pending) else {
+            return None;
+        };
+        if next == 0 {
+            stored += batch;
+        }
+        pending = next;
+        i += 1;
+    }
+    Some((stored, pending))
+}
 }

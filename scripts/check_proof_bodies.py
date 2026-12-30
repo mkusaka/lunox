@@ -118,6 +118,7 @@ KERNELS = [
     ("lowering", "fragments/branch", "boolean_words"),
     ("lowering", "fragments/lowering", "indexed_event"),
     ("lowering", "fragments/lowering", "indexed_pair"),
+    ("host_api", "host_stack", "worker_room"),
     ("host_api", "host_stack", "thread_baseline"),
     ("host_api", "host_stack", "replace_stack"),
     ("host_api", "host_stack", "replace_thread"),
@@ -211,7 +212,11 @@ KERNELS = [
     ("validate", "register", "branch_target"),
     ("compiler", "prototype", "registers_fit"),
     ("compiler", "prototype", "live_registers"),
+    ("compiler", "prototype", "constructor_room"),
+    ("compiler", "prototype", "constructor_batch"),
+    ("compiler", "prototype", "list_field"),
     ("compiler", "prototype", "binding_space"),
+    ("compiler", "prototype", "register_overflow"),
     ("validate", "prototype", "vararg_adjustment"),
     ("validate", "prototype", "vararg_register"),
     ("validate", "prototype", "valid_descriptor"),
@@ -1057,14 +1062,35 @@ impl FailedCallback {
         if verus.count(loop) != 1:
             raise ValueError("review lexical register scan invariant")
         verus = verus.replace(loop, "        while i < live.len() {")
+    if name == "list_field":
+        compact = "".join(rust.split())
+        for site in (
+            "letfree=constructor_room(base,scope.hidden_registers,&self.bindings[scope.base..])",
+            "letbatch=constructor_batch(free);letmutpending=0;",
+            "letnext=base+pending;",
+            "letlist=key.is_none();letvalue=self.with_expression_slots(next,|p|p.expr(0))?;",
+            "iflist{pending=list_field(free,batch,pending)",
+        ):
+            if compact.count(site) != 1:
+                raise ValueError("review constructor prefix or SETLIST batch accounting")
+        emit = "".join((ROOT / "src/codegen.rs").read_text().split())
+        if emit.count("letbatch=crate::compiler::constructor_batch(255-(dest+1));") != 1:
+            raise ValueError("review emitter constructor batch capacity")
     if name == "binding_space":
         compact = "".join(rust.split())
+        if compact.count("self.register_exprs(0,None)?") != 5:
+            raise ValueError("review return, initializer, assignment and iterator register lists")
         for site in (
             "letlive=&self.bindings[scope.base..];binding_space(limit,scope.hidden_registers,slots,live)",
             "hidden_registers:usize::from(vararg.as_deref()==Some(\"\")),",
             ".push(Binding::Local(name.clone(),LocalKind::Vararg));",
             "ifself.has_registers(200,extra){",
-            "slots>255-200&&!self.has_registers(255,slots)",
+            "letscope=self.scopes.last().unwrap_or(&self.main_scope);letlive=&self.bindings[scope.base..];",
+            "letlive=self.expression_slots+preceding;",
+            "letvalue=self.with_expression_slots(live,|p|p.expr(precedence))?;",
+            "parts.push(self.concat_operand(left,parts.len())?);",
+            "letlive=self.expression_slots+usize::from(self.operand_temporary(&lhs));",
+            "letrhs=self.with_expression_slots(live,|p|p.expr(right))?;",
             "ifself.register_overflow(slots){",
             "letprefix=self.expression_slots+prefix;",
             "self.with_expression_slots(prefix,|p|p.expr(0))?",
@@ -1072,7 +1098,8 @@ impl FailedCallback {
             "self.expression_slots=0;",
             "(self.loops,self.vararg,self.expression_slots)=old;",
             "self.register_exprs(prefix,Some(line))",
-            "self.register_exprs(0,None)?",
+            "letto=self.with_expression_slots(1,|p|p.expr(0))?;",
+            "self.with_expression_slots(2,|p|p.expr(0))?",
         ):
             if compact.count(site) != 1:
                 raise ValueError("review declaration slots, hidden arguments and binding-space limits")
@@ -4479,6 +4506,35 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
         if verus.count(clauses) != 1:
             raise ValueError("thread prefix loop annotations changed")
         verus = verus.replace(clauses, "        while i > 0 {")
+    if model == "host_stack" and name == "worker_room":
+        vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
+        adapter = (ROOT / "c-host/alloc.inc").read_text(encoding="utf8")
+        deeper = """        let limit = 64;
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        let limit = if self.depth >= limit
+            && let Value::Function(id) = &f
+            && matches!(self.callbacks.get(id), Some(Callback::Peer(h)) if *h > 0)
+            && self.peer.is_some()
+            && host_api::worker_has_room(std::ptr::from_ref(&mark).addr())
+        {
+            NATIVE_LIMIT
+        } else {
+            limit
+        };
+        let result = self.guarded_to(limit, |vm| {
+            vm.debug_call(f, args, name, retain_failure, retained)
+        });"""
+        bounds = """        if (!pthread_attr_getstack(&attr,&base,&size) && size>=(32u<<20)
+                && size<=UINTPTR_MAX-(uintptr_t)base
+                && here>(uintptr_t)base+size/2 && here<(uintptr_t)base+size) {
+            low=(uintptr_t)base;
+            high=low+size;
+        }"""
+        if (vm.count(deeper) != 1 or vm.count("if self.depth >= limit {") != 1
+                or adapter.count(bounds) != 1
+                or adapter.count("run_vm(publish_fd,(uintptr_t)arg,hooks_pending,(uintptr_t)s->state,low,high);") != 1
+                or rust.count("cell.get().is_some_and(|p| worker_room(p.low, p.high, here))") != 1):
+            raise ValueError("review worker stack interval and deep callback admission")
     if model == "host_stack" and name == "resumed_prefix":
         host = (ROOT / "src/host_api.rs").read_text(encoding="utf8")
         scope = """        if !matches!(&self.threads.peer_failure, Some(f) if f.id == id)
@@ -4816,8 +4872,14 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
         api = (ROOT / "src/host_api.rs").read_text(encoding="utf8")
         if rust.count(diagnostic) != 1 or api.count(marker) != 1:
             raise ValueError("review generated diagnostics, nil substitution and allocation identity")
-        loop = """        let initial = self.native_depth;
-        #[cfg(feature = "c-host")]
+        loop = """        if let Some(heap) = &mut self.test_heap
+            && matches!(&error, Value::Bytes(s) if s.as_slice() == b"not enough memory")
+        {
+            heap.handler_outcome = None;
+            self.threads.overflow_handler = previous;
+            return error;
+        }
+        let initial = self.native_depth;
         let mut exhausted = true;
         let mut result = super::bytes("error in error handling");
         let mark = self.roots.mark();
@@ -4854,10 +4916,7 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
             self.debug_state.retry_depth = retry;
             match attempt {
                 Ok(results) => {
-                    #[cfg(feature = "c-host")]
-                    {
-                        exhausted = false;
-                    }
+                    exhausted = false;
                     result = Self::protected_error(super::at(&results, 0));
                     break;
                 }
@@ -4883,6 +4942,9 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
         #[cfg(feature = "c-host")]
         {
             self.handler_exhausted = exhausted;
+        }
+        if let Some(heap) = &mut self.test_heap {
+            heap.handler_outcome = Some(exhausted);
         }
         while self.debug_state.stack.len() > base {
             self.debug_state.pop();
@@ -5949,7 +6011,7 @@ let method = method?;
                 "host_lua_status", "test_count", "has_thread", "resumed_prefix", "is_yieldable", "enter", "leave", "switch",
                 "value", "sequence_read", "sequence_write", "copy_index",
                 "close_metamethod", "protected_error", "set_host_hook", "frame", "mark", "restore", "finish_mark", "batch", "pop_from", "pause_hook", "take_destination",
-                "threshold", "due", "charges_until_due", "forget_wrapper", "truncate", "accept", "complete", "evaluate"):
+                "threshold", "due", "register_overflow", "charges_until_due", "forget_wrapper", "truncate", "accept", "complete", "evaluate"):
         methods = re.findall(rf"^    (?:pub\(super\) )?fn {name}\(.*?^    \}}$", rust, re.M | re.S)
         if len(methods) != 1:
             raise ValueError(f"expected exactly one {name} method")

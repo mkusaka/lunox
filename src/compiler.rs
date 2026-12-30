@@ -326,6 +326,35 @@ fn binding_space(limit: usize, hidden: usize, slots: usize, live: &[Binding]) ->
     registers_fit(limit, hidden, slots, live_registers(live))
 }
 
+fn constructor_room(base: usize, hidden: usize, live: &[Binding]) -> Option<usize> {
+    let free = 255usize.checked_sub(base)?;
+    let available = free.checked_sub(hidden)?;
+    available.checked_sub(live_registers(live))
+}
+
+// Lua 5.5 maxtostore chooses a SETLIST batch using the registers
+// remaining after allocating the constructor itself.
+pub(crate) fn constructor_batch(free: usize) -> usize {
+    if free >= 160 {
+        free / 5
+    } else if free >= 80 {
+        10
+    } else {
+        1
+    }
+}
+
+fn list_field(free: usize, batch: usize, pending: usize) -> Option<usize> {
+    if pending >= free {
+        return None;
+    }
+    if pending + 1 == batch {
+        Some(0)
+    } else {
+        Some(pending + 1)
+    }
+}
+
 // The implicit environment and low lexical slots need no allocation.
 // Large binding numbers can be sparse across multiple outer functions.
 // Collection order is immaterial: the names are sorted before publication.
@@ -1029,7 +1058,7 @@ impl Parser<'_> {
         let stmt = if self.eat("=") {
             self.check_environment(&names[0])?;
             self.check_capture("_ENV")?;
-            Stmt::Global(names, self.exprs()?)
+            Stmt::Global(names, self.register_exprs(0, None)?)
         } else {
             Stmt::Do(Vec::new())
         };
@@ -1155,7 +1184,7 @@ impl Parser<'_> {
             return Err(self.error("syntax error"));
         }
         self.expect("=")?;
-        Ok(Stmt::Assign(targets, self.exprs()?))
+        Ok(Stmt::Assign(targets, self.register_exprs(0, None)?))
     }
 
     fn do_statement(&mut self, line: u32) -> Parsed<Stmt> {
@@ -1208,9 +1237,11 @@ impl Parser<'_> {
         if self.eat("=") {
             let from = self.expr(0)?;
             self.expect(",")?;
-            let to = self.expr(0)?;
+            // The initial value, then the limit, each remain live while
+            // evaluating the next numeric control expression.
+            let to = self.with_expression_slots(1, |p| p.expr(0))?;
             let step = if self.eat(",") {
-                self.expr(0)?
+                self.with_expression_slots(2, |p| p.expr(0))?
             } else {
                 Expr::Int(1)
             };
@@ -1222,7 +1253,7 @@ impl Parser<'_> {
         }
         let names = self.names(first)?;
         self.expect("in")?;
-        let values = self.exprs()?;
+        let values = self.register_exprs(0, None)?;
         let body = self.for_body(&names, 3, line)?;
         Ok(Stmt::ForIn(names, values, body))
     }
@@ -1263,7 +1294,7 @@ impl Parser<'_> {
             prefix.push(binding);
         };
         let mut values = if self.eat("=") {
-            self.exprs()?
+            self.register_exprs(0, None)?
         } else {
             Vec::new()
         };
@@ -1422,14 +1453,6 @@ impl Parser<'_> {
         ))
     }
 
-    fn exprs(&mut self) -> Parsed<Vec<Expr>> {
-        let mut result = vec![self.expr(0)?];
-        while self.eat(",") {
-            result.push(self.expr(0)?);
-        }
-        Ok(result)
-    }
-
     fn primary(&mut self) -> Parsed<Expr> {
         Ok(match self.peek() {
             Token::Name(_) | Token::Sym("(") => self.prefix(false)?,
@@ -1444,7 +1467,13 @@ impl Parser<'_> {
                 Token::Sym("...") => {
                     return Err(self.previous_error("cannot use '...' outside a vararg function"));
                 }
-                Token::Sym("function") => self.function(false, self.token_lines[self.position])?,
+                Token::Sym("function") => {
+                    let closure = self.function(false, self.token_lines[self.position])?;
+                    if self.register_overflow(self.expression_slots + 1) {
+                        return Err(self.limit_error(self.position, "registers", 255));
+                    }
+                    closure
+                }
                 Token::Sym("{") => self.table()?,
                 Token::Sym(op @ ("not" | "#" | "-" | "~")) => {
                     Expr::Unary(op, Box::new(self.expr(12)?))
@@ -1452,6 +1481,47 @@ impl Parser<'_> {
                 _ => return Err(self.previous_error("unexpected symbol")),
             },
         })
+    }
+
+    // Lua can reuse a local's own register while evaluating the RHS.
+    // A global, upvalue, indexed read or call result instead occupies a
+    // temporary. Leave literals and foldable expressions to the emitter.
+    fn operand_temporary(&self, mut value: &Expr) -> bool {
+        while let Expr::Paren(inner) = value {
+            value = inner;
+        }
+        match value {
+            Expr::Var(name) => {
+                let scope = self.scopes.last().unwrap_or(&self.main_scope);
+                !self.bindings[scope.base..]
+                    .iter()
+                    .rev()
+                    .any(|b| matches!(b, Binding::Local(local, _) if local == name))
+            }
+            Expr::Call(..)
+            | Expr::Method(..)
+            | Expr::Index(..)
+            | Expr::Vararg
+            | Expr::Table(..)
+            | Expr::Function(..)
+            | Expr::Concat(..)
+            | Expr::Binary("..", ..) => true,
+            _ => false,
+        }
+    }
+
+    fn concat_operand(&mut self, precedence: u8, preceding: usize) -> Parsed<Expr> {
+        // CONCAT always uses consecutive registers, including locals.
+        // Each infix commits the preceding value after consuming '..'.
+        let live = self.expression_slots + preceding;
+        if self.register_overflow(live) {
+            return Err(self.limit_error(self.position, "registers", 255));
+        }
+        let value = self.with_expression_slots(live, |p| p.expr(precedence))?;
+        if self.register_overflow(live + 1) && self.peek() != &Token::Sym("..") {
+            return Err(self.limit_error(self.position, "registers", 255));
+        }
+        Ok(value)
     }
 
     fn expr(&mut self, limit: u8) -> Parsed<Expr> {
@@ -1471,7 +1541,24 @@ impl Parser<'_> {
             // A concat chain is one Lua CONCAT instruction. Read each
             // operand at higher precedence without recursing per link.
             let concat = op == "..";
-            let next = self.expr(if concat { left } else { right })?;
+            let next = if concat {
+                self.concat_operand(left, 1)?
+            } else {
+                let live = self.expression_slots + usize::from(self.operand_temporary(&lhs));
+                if self.register_overflow(live) {
+                    return Err(self.limit_error(self.position, "registers", 255));
+                }
+                if matches!(op, "and" | "or") {
+                    // The branch consumes the left operand before the right.
+                    self.expr(right)?
+                } else {
+                    let rhs = self.with_expression_slots(live, |p| p.expr(right))?;
+                    if self.register_overflow(live + 1) && self.operand_temporary(&rhs) {
+                        return Err(self.limit_error(self.position, "registers", 255));
+                    }
+                    rhs
+                }
+            };
             self.enter()?;
             if concat && self.eat("..") {
                 let mut parts = vec![lhs, next];
@@ -1479,7 +1566,7 @@ impl Parser<'_> {
                     if parts.len() >= 199 {
                         return Err(self.error("too many concatenation operands"));
                     }
-                    parts.push(self.expr(left)?);
+                    parts.push(self.concat_operand(left, parts.len())?);
                     if !self.eat("..") {
                         break;
                     }
@@ -1575,10 +1662,9 @@ impl Parser<'_> {
     }
 
     // The function and optional receiver precede call arguments.
-    // Returns have no prefix. Lua commits each preceding expression
+    // Other lists have no prefix. Lua commits each preceding expression
     // after consuming the comma, and the last scalar after matching ')'.
     fn register_exprs(&mut self, prefix: usize, closing: Option<u32>) -> Parsed<Vec<Expr>> {
-        let mut start = self.position;
         let mut values = vec![self.with_expression_slots(prefix, |p| p.expr(0))?];
         loop {
             let end = self.position;
@@ -1589,10 +1675,6 @@ impl Parser<'_> {
             let slots = prefix + values.len();
             if self.register_overflow(slots) {
                 let position = match values.last() {
-                    // These operands need a temporary before the caller
-                    // commits the result to a register.
-                    Some(Expr::Table(_)) => start,
-                    Some(Expr::Function(..)) => end,
                     Some(Expr::Vararg) if !more => end,
                     _ => self.position,
                 };
@@ -1601,7 +1683,6 @@ impl Parser<'_> {
             if !more {
                 return Ok(values);
             }
-            start = self.position;
             values.push(self.with_expression_slots(slots, |p| p.expr(0))?);
         }
     }
@@ -1619,12 +1700,7 @@ impl Parser<'_> {
                 let line = self.token_lines[self.position - 1];
                 self.register_exprs(prefix, Some(line))
             }
-            Token::Sym("{") => {
-                if self.register_overflow(prefix + 1) {
-                    return Err(self.limit_error(self.position - 1, "registers", 255));
-                }
-                Ok(vec![self.with_expression_slots(prefix, Self::table)?])
-            }
+            Token::Sym("{") => Ok(vec![self.with_expression_slots(prefix, Self::table)?]),
             Token::Bytes(s) => {
                 if self.register_overflow(prefix + 1) {
                     return Err(self.limit_error(self.position, "registers", 255));
@@ -1637,10 +1713,23 @@ impl Parser<'_> {
 
     fn table(&mut self) -> Parsed<Expr> {
         let line = self.token_lines[self.position - 1];
+        let base = self.expression_slots + 1;
         let mut fields = Vec::new();
-        while !self.eat("}") {
+        if self.eat("}") {
+            if self.register_overflow(base) {
+                return Err(self.limit_error(self.position - 2, "registers", 255));
+            }
+            return Ok(Expr::Table(fields));
+        }
+        let scope = self.scopes.last().unwrap_or(&self.main_scope);
+        let free = constructor_room(base, scope.hidden_registers, &self.bindings[scope.base..])
+            .ok_or_else(|| self.limit_error(self.position - 1, "registers", 255))?;
+        let batch = constructor_batch(free);
+        let mut pending = 0;
+        loop {
+            let next = base + pending;
             let key = if self.eat("[") {
-                let key = self.expr(0)?;
+                let key = self.with_expression_slots(next, |p| p.expr(0))?;
                 self.expect("]")?;
                 self.expect("=")?;
                 Some(key)
@@ -1654,9 +1743,22 @@ impl Parser<'_> {
             } else {
                 None
             };
-            fields.push((key, self.expr(0)?));
-            if !self.eat(",") && !self.eat(";") {
+            let list = key.is_none();
+            let value = self.with_expression_slots(next, |p| p.expr(0))?;
+            fields.push((key, value));
+            let last = if self.eat(",") || self.eat(";") {
+                self.eat("}")
+            } else {
                 self.close("}", "{", line)?;
+                true
+            };
+            // A list item is committed at the next field, or after '}'.
+            // Record fields preserve the unflushed list prefix.
+            if list {
+                pending = list_field(free, batch, pending)
+                    .ok_or_else(|| self.limit_error(self.position, "registers", 255))?;
+            }
+            if last {
                 break;
             }
         }

@@ -38,6 +38,14 @@ frame. A private Unix socket pair carries synchronous stack operations.
 The startup callback passes ownership of a descriptor to C. No worker
 executable, child process or standard stream is used for this channel.
 Closing the state joins its thread. Lua coroutines share that thread.
+The VM requests a 32 MiB stack reservation, retrying with 8 MiB if the
+larger request fails. Direct C callbacks can cross the usual 64-level
+interpreter recursion guard only on a known large downward-growing
+worker stack. Each extra entry checks for at least 4 MiB of headroom
+and counts mixed calls toward the 200-level limit. Fallback workers can
+report a stack overflow earlier. The client supplies its own callback
+stack, so recursive C code still needs sufficient space on that thread.
+
 Both `coroutine.create` and `coroutine.wrap` allocate the C thread handle
 and copy the main state's extraspace during creation. If the client
 allocator rejects this handle, the creating call raises a memory error.

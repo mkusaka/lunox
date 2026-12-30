@@ -5142,6 +5142,65 @@ static int bridge_outer(lua_State *L) {
     abort();
 }
 
+static int peer_chain, peer_protected, peer_steps;
+
+static int recurse_peer(lua_State *L) {
+    ++peer_steps;
+    lua_pushcfunction(L,recurse_peer);
+    lua_call(L,0,0);
+    abort();
+}
+
+static void check_peer_limit(lua_State *L,int expected) {
+    peer_steps=0;
+    lua_pushcfunction(L,recurse_peer);
+    assert(lua_pcall(L,0,0,0)==LUA_ERRRUN);
+    assert(peer_steps==expected);
+    assert(lua_isstring(L,-1));
+    lua_pop(L,1);
+}
+
+static int resume_peer_limit(lua_State *L,int status,lua_KContext ctx) {
+    assert(status==LUA_YIELD && ctx==42);
+    check_peer_limit(L,198);
+    return 0;
+}
+
+static int start_peer_limit(lua_State *L) {
+    check_peer_limit(L,196);
+    return lua_yieldk(L,0,42,resume_peer_limit);
+}
+
+static int peer_limit_return(lua_State *L,int status,lua_KContext ctx) {
+    (void)L;
+    assert(status==LUA_YIELD && ctx==42);
+    return 0;
+}
+
+static int peer_limit_layer(lua_State *L) {
+    --peer_chain;
+    lua_pushcfunction(L,peer_chain ? peer_limit_layer : start_peer_limit);
+    if (peer_protected) lua_pcallk(L,0,0,0,42,peer_limit_return);
+    else lua_callk(L,0,0,42,peer_limit_return);
+    abort();
+}
+
+static void native_depth_limits(void) {
+    for (peer_protected=0;peer_protected<2;++peer_protected) {
+        lua_State *L=luaL_newstate();
+        assert(L);
+        check_peer_limit(L,199);
+        lua_State *t=peer_protected ? lua_newthread(L) : L;
+        lua_State *from=peer_protected ? L : NULL;
+        peer_chain=2;
+        lua_pushcfunction(t,peer_limit_layer);
+        int n=-1;
+        assert(lua_resume(t,from,0,&n)==LUA_YIELD && n==0);
+        assert(lua_resume(t,from,0,&n)==LUA_OK && n==0);
+        lua_close(L);
+    }
+}
+
 static void interrupted_call_chain(void) {
     if (sizeof(void *)!=8 || LUA_EXTRASPACE!=8) return;
     for (int child=0;child<2;++child)
@@ -8413,6 +8472,7 @@ static void alloc_test(void) {
     implicit_return_records();
     implicit_close_errors();
     interrupted_call_chain();
+    native_depth_limits();
     reset_before_close_records();
     protected_record_counts();
     self_stack_counts();

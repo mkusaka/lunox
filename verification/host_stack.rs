@@ -5,6 +5,18 @@ use vstd::prelude::*;
 verus! {
     const MAX: usize = 1_000_000;
 
+    // This arithmetic guard does not establish the true frame cost or
+    // the validity of the stack interval supplied by pthreads.
+    fn worker_room(low: usize, high: usize, here: usize) -> (ok: bool)
+        ensures
+            ok == (0 < low && low + 4_194_304 <= here < high),
+            ok ==> low + 4_194_304 < high,
+    {
+        // START RUST
+        low != 0 && low <= here && here < high && here - low >= 4_194_304
+        // END RUST
+    }
+
     fn stack_target(top: usize, n: usize, capacity: usize) -> (result: Option<usize>)
         ensures
             result.is_some() == (top + n + 1 <= MAX && capacity <= MAX),

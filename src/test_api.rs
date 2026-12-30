@@ -27,6 +27,39 @@ fn resume_target(context: Option<i64>, suspended: bool, failed: bool) -> ResumeT
     }
 }
 
+// A handler may return the VM's own diagnostic text as an ordinary
+// result. Plain pcall also ignores handlers run by nested protected calls.
+fn failure_status(has_handler: bool, outcome: Option<bool>, memory: bool) -> &'static str {
+    match (has_handler, outcome) {
+        (true, Some(true)) => "ERRERR",
+        (true, Some(false)) => "ERRRUN",
+        _ if memory => "not enough memory",
+        _ => "ERRRUN",
+    }
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn api_failure_status_depends_on_own_handler() {
+    let installed = kani::any::<bool>();
+    let outcome = kani::any::<Option<bool>>();
+    let memory = kani::any::<bool>();
+    let status = failure_status(installed, outcome, memory);
+    assert_eq!(status == "ERRERR", installed && outcome == Some(true));
+    assert_eq!(
+        status == "not enough memory",
+        memory && (!installed || outcome.is_none())
+    );
+    assert_eq!(
+        status == "ERRRUN",
+        if installed && outcome.is_some() {
+            outcome == Some(false)
+        } else {
+            !memory
+        }
+    );
+}
+
 // An error object must not be discarded or padded to the requested
 // arity, even when the callee was called for zero results.
 fn result_count(base: usize, received: usize, requested: i64, failed: bool) -> Option<usize> {
@@ -655,17 +688,14 @@ impl Lua {
                 "xpcall"
             };
             args.insert(0, f);
-            let mut r = self.call(Native(func), args)?;
+            let outer = self.test_heap_mut().handler_outcome.take();
+            let result = self.call(Native(func), args);
+            let outcome = std::mem::replace(&mut self.test_heap_mut().handler_outcome, outer);
+            let mut r = result?;
             if r.first() != Some(&Bool(true)) {
                 let e = at(&r, 1);
-                s.status = if e == bytes("not enough memory") {
-                    "not enough memory"
-                } else if e == bytes("error in error handling") {
-                    "ERRERR"
-                } else {
-                    "ERRRUN"
-                }
-                .into();
+                let memory = matches!(&e, Bytes(s) if s.as_slice() == b"not enough memory");
+                s.status = failure_status(handler != 0, outcome, memory).into();
                 s.values.push(e);
                 return Ok(());
             }
@@ -1254,6 +1284,51 @@ mod tests {
             T.checkmemory()
         "#,
         )?;
+        Ok(())
+    }
+
+    #[test]
+    fn api_status_separates_diagnostic_text_from_handler_failure() -> Result<()> {
+        let source = br#"
+            local text="error in error handling"
+            local memory="not enough memory"
+            local function fail() error(text,0) end
+            local function bomb() error(42,0) end
+            local function check(handler, target, expected, status)
+                local value,code=T.testC("pcall 0 1 2; pushstatus; return 2",handler,target)
+                assert(value==expected and code==status,code)
+            end
+            check(bomb, fail, text, "ERRERR")
+            check(function() return memory end, fail, memory, "ERRRUN")
+            check(function() return text end, function()
+                check(bomb, fail, text, "ERRERR")
+                fail()
+            end, text, "ERRRUN")
+            check(bomb, function() error(memory,0) end, memory, memory)
+            local v,k=T.testC("pcall 0 1 0; pushstatus; return 2",function()
+                local ok, err=xpcall(fail,bomb)
+                error(err,0)
+            end)
+            assert(v==text and k=="ERRRUN")
+            local function grow()
+                local a={}
+                for i=1,10 do a[i]=i; a[i.."a"]={} end
+                return a[10]==10 and type(a["10a"])=="table"
+            end
+            for n=0,100 do
+                T.alloccount(n)
+                local value,code=T.testC("pcall 0 1 0; pushstatus; return 2",grow)
+                T.alloccount()
+                if code=="OK" then assert(value); return end
+                assert(value==memory and code==memory,code)
+            end
+            error("allocation budget never sufficed")
+        "#;
+        let mut vm = Lua::new();
+        vm.enable_test_api()?;
+        vm.run_script_named(source, &[], b"@status.lua")?;
+        let proto = crate::codegen::compile_chunk(source, b"=status")?;
+        vm.run_bytecode(&crate::chunk::dump(&proto, true)?)?;
         Ok(())
     }
 

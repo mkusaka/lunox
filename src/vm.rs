@@ -1661,7 +1661,11 @@ impl Lua {
     }
 
     fn guarded<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
-        if self.depth >= 64 {
+        self.guarded_to(64, f)
+    }
+
+    fn guarded_to<T>(&mut self, limit: usize, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        if self.depth >= limit {
             return Err("C stack overflow".into());
         }
         self.depth += 1;
@@ -2103,7 +2107,24 @@ impl Lua {
         self.roots.values(&args);
         // Generic, protected and host invocations retain their inputs.
         let retained = self.roots.mark();
-        let result = self.guarded(|vm| vm.debug_call(f, args, name, retain_failure, retained));
+        // Only a direct C peer on the dedicated worker may cross the
+        // generic limit. Count all mixed frames and check physical space
+        // again for every additional call.
+        let limit = 64;
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        let limit = if self.depth >= limit
+            && let Value::Function(id) = &f
+            && matches!(self.callbacks.get(id), Some(Callback::Peer(h)) if *h > 0)
+            && self.peer.is_some()
+            && host_api::worker_has_room(std::ptr::from_ref(&mark).addr())
+        {
+            NATIVE_LIMIT
+        } else {
+            limit
+        };
+        let result = self.guarded_to(limit, |vm| {
+            vm.debug_call(f, args, name, retain_failure, retained)
+        });
         self.roots.restore(mark);
         self.check_exit()?;
         result

@@ -36,7 +36,9 @@ static void *dispose(void *ud, void *p, size_t old, size_t bytes) {
 /* A diagnostic larger than the drain buffer exercises multiple reads.
  * Each subsequent request also checks that the stream stayed framed. */
 void run_vm(void (*ready)(uintptr_t,int), uintptr_t token,
-            int (*pending)(uintptr_t), uintptr_t state) {
+            int (*pending)(uintptr_t), uintptr_t state, uintptr_t low, uintptr_t high) {
+    uintptr_t here=(uintptr_t)&token;
+    assert((!low && !high) || (low<here && here<high && high-low>=(32u<<20)));
     (void)pending;
     (void)state;
     int pair[2];
@@ -289,7 +291,33 @@ static void reject_read_box(lua_State *L) {
     assert(live==before);
 }
 
+static int worker_attempts, worker_refusals;
+
+static int refuse_worker(pthread_t *thread, const pthread_attr_t *attr,
+                         void *(*entry)(void *), void *arg) {
+    size_t size;
+    assert(thread && entry==vm_entry && arg);
+    assert(!pthread_attr_getstacksize(attr,&size));
+    assert(size==((worker_attempts ? 8u : 32u)<<20));
+    return ++worker_attempts<=worker_refusals ? EAGAIN : 0;
+}
+
+static void worker_retries(void) {
+    pthread_attr_t attr;
+    pthread_t thread;
+    Startup startup;
+    assert(!pthread_attr_init(&attr));
+    for (worker_refusals=0;worker_refusals<=2;++worker_refusals) {
+        worker_attempts=0;
+        int err=create_worker(&thread,&attr,&startup,refuse_worker);
+        assert(err==(worker_refusals==2 ? EAGAIN : 0));
+        assert(worker_attempts==(worker_refusals ? 2 : 1));
+    }
+    pthread_attr_destroy(&attr);
+}
+
 int main(void) {
+    worker_retries();
     assert(reply_frame_fits(LX_OPEN_FORMAT,1025,8,0,LUNOX_PAYLOAD_LIMIT));
     assert(!reply_frame_fits(LX_OPEN_FORMAT,1024,8,0,LUNOX_PAYLOAD_LIMIT));
     assert(!reply_frame_fits(LX_OPEN_FORMAT,1025,7,0,LUNOX_PAYLOAD_LIMIT));

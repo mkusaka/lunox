@@ -1453,10 +1453,9 @@ impl Lua {
                 ..FailedCallback::default()
             })
         });
-        // lua_resume enters one native level above its caller. A remote
-        // main state already has its host entry counted.
+        // lua_resume enters one native level even on the remote main state.
         let outer_depth = self.native_depth;
-        self.native_depth += usize::from(!remote_main);
+        self.native_depth += 1;
         let mut outcome = start.and_then(|()| self.run_protected_stack(&mut stack, action));
         self.native_depth = outer_depth;
         #[cfg(feature = "c-host")]

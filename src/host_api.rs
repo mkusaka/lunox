@@ -229,6 +229,20 @@ thread_local! {
 struct HookPoll {
     pending: extern "C" fn(usize) -> i32,
     token: usize,
+    low: usize,
+    high: usize,
+}
+
+// Reserve space for propagation, hooks and cleanup below the next callback.
+// This is an admission check, not a bound on arbitrary user code.
+#[cfg(target_os = "linux")]
+fn worker_room(low: usize, high: usize, here: usize) -> bool {
+    low != 0 && low <= here && here < high && here - low >= 4_194_304
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn worker_has_room(here: usize) -> bool {
+    HOOK_POLL.with(|cell| cell.get().is_some_and(|p| worker_room(p.low, p.high, here)))
 }
 
 #[cfg(target_os = "linux")]
@@ -242,6 +256,8 @@ impl Lua {
         token: usize,
         pending: extern "C" fn(usize) -> i32,
         state: usize,
+        low: usize,
+        high: usize,
     ) {
         use std::os::{fd::IntoRawFd, unix::net::UnixStream};
         let mut published = false;
@@ -257,6 +273,8 @@ impl Lua {
                     cell.set(HookPoll {
                         pending,
                         token: state,
+                        low,
+                        high,
                     })
                 })
                 .is_err()
@@ -461,6 +479,8 @@ impl Lua {
     /// Do not multiplex other input or output on these streams.
     pub fn serve_c_host() -> Result<()> {
         let mut vm = Self::new();
+        // Embedders do not enter through the command driver's two calls.
+        vm.native_depth = 0;
         // Only the standalone CLI explicitly selects generational GC.
         vm.control_gc(&[bytes("incremental")])?;
         let mut s = ApiStack::new(&[], vec![])?;

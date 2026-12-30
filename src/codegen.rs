@@ -1801,11 +1801,7 @@ impl Generator<'_> {
         self.table_instruction(true, dest, bits, fixed)?;
         // Match maxtostore in Lua's lparser.c. Keep list values in
         // order across record fields and release registers per batch.
-        let batch = match 255 - (dest + 1) {
-            free @ 160.. => free / 5,
-            80.. => 10,
-            _ => 1,
-        };
+        let batch = crate::compiler::constructor_batch(255 - (dest + 1));
         let mut stored = 0;
         let mut pending = 0;
         for (i, (key, value)) in fields.iter().enumerate() {

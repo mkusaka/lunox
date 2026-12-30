@@ -197,7 +197,8 @@ static int hooks_pending(uintptr_t token) {
 }
 
 extern void run_vm(void (*ready)(uintptr_t, int), uintptr_t token,
-                   int (*pending)(uintptr_t), uintptr_t state)
+                   int (*pending)(uintptr_t), uintptr_t state,
+                   uintptr_t low, uintptr_t high)
     __asm__(LUNOX_ENTRY);
 typedef struct {
     pthread_mutex_t mutex;
@@ -218,8 +219,34 @@ static void publish_fd(uintptr_t token, int fd) {
 
 static void *vm_entry(void *arg) {
     Startup *s = arg;
-    run_vm(publish_fd,(uintptr_t)arg,hooks_pending,(uintptr_t)s->state);
+    /* Only extend the peer recursion budget on a known large,
+     * downward-growing stack. Bounds are never sent over the channel. */
+    uintptr_t low=0, high=0, here=(uintptr_t)&s;
+    pthread_attr_t attr;
+    if (!pthread_getattr_np(pthread_self(),&attr)) {
+        void *base;
+        size_t size;
+        if (!pthread_attr_getstack(&attr,&base,&size) && size>=(32u<<20)
+                && size<=UINTPTR_MAX-(uintptr_t)base
+                && here>(uintptr_t)base+size/2 && here<(uintptr_t)base+size) {
+            low=(uintptr_t)base;
+            high=low+size;
+        }
+        pthread_attr_destroy(&attr);
+    }
+    run_vm(publish_fd,(uintptr_t)arg,hooks_pending,(uintptr_t)s->state,low,high);
     return NULL;
+}
+
+typedef int (*SpawnWorker)(pthread_t *,const pthread_attr_t *,void *(*)(void *),void *);
+
+static int create_worker(pthread_t *thread, pthread_attr_t *attr, Startup *s, SpawnWorker spawn) {
+    int err=pthread_attr_setstacksize(attr,32u<<20);
+    if (!err) err=spawn(thread,attr,vm_entry,s);
+    if (!err) return 0;
+    /* A tighter address-space limit can still support the original worker. */
+    err=pthread_attr_setstacksize(attr,8u<<20);
+    return err ? err : spawn(thread,attr,vm_entry,s);
 }
 
 static int start_vm(lua_State *L) {
@@ -227,8 +254,7 @@ static int start_vm(lua_State *L) {
     pthread_attr_t attr;
     int err=pthread_attr_init(&attr);
     if (!err) {
-        err=pthread_attr_setstacksize(&attr,8u<<20);
-        if (!err) err=pthread_create(&shared(L)->vm_thread,&attr,vm_entry,&s);
+        err=create_worker(&shared(L)->vm_thread,&attr,&s,pthread_create);
         pthread_attr_destroy(&attr);
     }
     if (!err) {

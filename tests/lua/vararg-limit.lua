@@ -86,7 +86,15 @@ for _, row in ipairs({
     {52, "p1(z,z),p1(z),p1()", 55},
     {52, "p1(p1(p1()))", 53},
     {54, "p1()", 55},
+    {54, "{}", 55}, {54, "{m=1}", 55},
+    {53, "{z,z,z,z,z,z,z,z,z,z,z,z}", 54},
+    {53, "{z,m=p1(),p1()}", 54},
+    {53, "{z,{},function() end,...}", 54},
     {54, "(function() return p1(z,z) end)()", 55},
+    {53, "z..z", 54}, {53, "(z..z)..z", 54},
+    {52, "z..z..z", 53}, {53, "z..p1()", 54},
+    {52, "p1() + p1(z)", 53}, {53, "p1() and p1(z)", 54},
+    {54, "z + p1()", 55}, {54, "p1() or p1()", 55},
 }) do
     local chunk = assert(nested(row[1], row[2]))
     assert(chunk() == row[3])
@@ -100,7 +108,51 @@ for _, row in ipairs({
     {54, "p1 'str'", ")"}, {54, "p1(1,...)", "..."},
     {54, "p1(p1())", "("}, {54, "p1(p1(1))", "("},
     {53, "p1(p1(p1()))", "("},
+    {54, "{z}", ")"}, {54, "{z,}", ")"}, {54, "{...}", ")"},
+    {54, "{z,z}", "z"}, {54, "{z;p1()}", "p1"}, {54, "{p1()}", "("},
+    {54, "{[p1()]=1}", "("}, {54, "{m=p1()}", "("},
+    {54, "{{}}", "{"}, {54, "{function() end}", "}"},
+    {53, "{z,z,p1(1)}", "}"}, {53, "{z,p1(1),z}", ","},
+    {53, "{{1}}", "}"}, {53, "{{{}}}", "{"},
+    {54, "z..z", ")"}, {54, "z..z,1", ","}, {54, "z..z..z", "z"},
+    {53, "z..z..z", ")"}, {53, "z..z..z..z", "z"},
+    {53, "z..(z..z)", ")"}, {54, "z..p1()", "("},
+    {54, "z..{}", "{"}, {54, "p1(z)..p1(z)", ".."},
+    {53, "x + p1(z)", ")"}, {54, "x + p1()", "("},
+    {54, "(p1()) + p1()", "("}, {53, "p1() + p1(z)", ")"},
+    {54, "x == p1()", "("}, {54, "x < p1()", "("},
+    {54, "p1[1] + p1()", "("}, {54, "p1() + x", ")"},
 }) do
     local chunk, why = nested(row[1], row[2])
     assert(not chunk and why == "nested:3"..prefix.."'"..row[3].."'", why)
+end
+
+-- Initializers and assignments have no function prefix, but earlier
+-- values still occupy one slot each while evaluating the final call.
+local function rhs(head, statement, rest, near)
+    local f, why = load(head..statement..rest.." end", "=rhs")
+    if near then
+        assert(not f and why == "rhs:3"..prefix.."'"..near.."'", why)
+    else
+        assert(f, why)
+        assert(load(string.dump(f)))
+        assert(load(string.dump(f, true)))
+    end
+end
+local locals = "local function f("..fixed..",...v)\n local z <const> = 1\n "
+for _, lhs in ipairs({"local y = ", "p2 = ", "p1[1] = ", "global y = "}) do
+    rhs(locals, lhs..string.rep("z,",55).."p1()", "")
+    rhs(locals, lhs..string.rep("z,",55).."p1(1)", "", "end")
+    rhs(locals, lhs..string.rep("z,",56).."p1()", "", "(")
+    rhs(locals, lhs..string.rep("z,",56).."1", "", "end")
+    rhs(locals, lhs..string.rep("z,",56).."...", "", "end")
+end
+local loop = "local function f("..table.concat(params, ",", 1, 195)..",...v)\n local z <const> = 1\n "
+local iter = "for i in "..string.rep("z,",58)
+rhs(loop, iter.."p1()", " do end")
+rhs(loop, iter.."p1(1)", " do end", "do")
+for _, row in ipairs({{"for i = 1, ", 57}, {"for i = 1,2, ", 56}}) do
+    local call = row[1].."p1("..string.rep("z,",row[2]-1)
+    rhs(loop, call.."z)", " do end")
+    rhs(loop, call.."z,z)", " do end", "do")
 end

@@ -182,8 +182,14 @@ impl Lua {
             self.threads.overflow_handler = previous;
             return error;
         }
+        if let Some(heap) = &mut self.test_heap
+            && matches!(&error, Value::Bytes(s) if s.as_slice() == b"not enough memory")
+        {
+            heap.handler_outcome = None;
+            self.threads.overflow_handler = previous;
+            return error;
+        }
         let initial = self.native_depth;
-        #[cfg(feature = "c-host")]
         let mut exhausted = true;
         let mut result = super::bytes("error in error handling");
         let mark = self.roots.mark();
@@ -220,10 +226,7 @@ impl Lua {
             self.debug_state.retry_depth = retry;
             match attempt {
                 Ok(results) => {
-                    #[cfg(feature = "c-host")]
-                    {
-                        exhausted = false;
-                    }
+                    exhausted = false;
                     result = Self::protected_error(super::at(&results, 0));
                     break;
                 }
@@ -249,6 +252,9 @@ impl Lua {
         #[cfg(feature = "c-host")]
         {
             self.handler_exhausted = exhausted;
+        }
+        if let Some(heap) = &mut self.test_heap {
+            heap.handler_outcome = Some(exhausted);
         }
         while self.debug_state.stack.len() > base {
             self.debug_state.pop();

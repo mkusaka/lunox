@@ -88,6 +88,15 @@ constants. `binding_space` proves the length-only shortcut and fallback
 equivalent to the exact count plus hidden slots and requested temporaries.
 The model preserves binding tags and abstracts name and string contents.
 It assumes the parser supplies the intended scope slice and counts.
+`constructor_room` subtracts hidden slots, live bindings and the prefix
+including the table itself. The shared `constructor_batch` selects Lua's
+SETLIST thresholds and `list_field` checks one pending item. The
+`constructor_prefix` loop tracks arbitrary list lengths, preserving
+the sum of flushed and pending items, with room for another item after
+each flush. It abstracts record-field assignments as preserving this
+prefix and excludes nested field evaluation. The source-linked
+`register_overflow` check uses a projected scope with at most 200 live
+slots and checks the 55-slot shortcut against exact occupancy.
 Source checks pin the live prefix passed to nested calls and its reset
 on entering a new function. Agreement with Lua's temporary allocation
 for arbitrary expression trees remains outside this proof.
@@ -434,6 +443,13 @@ The file-mode proof recognizes all default Linux Lua 5.5 modes through
 the first NUL and returns the exact one- or two-byte access prefix.
 The stock stream fixture covers accepted and rejected extensions.
 This proof excludes filesystem behavior.
+
+The `worker_room` kernel in [host_stack.rs](host_stack.rs) proves the exact
+interval test for deep C callback admission, including unknown stack bounds,
+addresses outside the worker and arithmetic at the machine limits. The
+source checker tracks the pthread bounds handoff and positive callback
+selection. The theorem assumes numeric addresses. It does not verify the
+pthread implementation, generated frame sizes or stack use of client code.
 
 [host_stack.rs](host_stack.rs) checks explicit C API stack requests
 against the one-million-slot limit, including the private function
@@ -3758,3 +3774,12 @@ charge even with a prior table alias or an external owner. The input
 still assumes the frame walk supplies the right values and fixed flags.
 `alias-string-count.lua` checks aliased varargs and the transition from
 shared table and local storage to a local reference and then no owner.
+
+The diagnostic stack interpreter records the outcome of message-handler
+retries across a protected call and restores the previous outcome on
+return. The Kani harness `api_failure_status_depends_on_own_handler`
+checks the status mapping for all combinations of installed handler,
+retry outcome and memory-message flag. Nested invocations and repeated
+allocation failures during table stores are executable tests. The mapping
+alone does not establish which handler ran or whether the guest string
+has the same identity as the reference allocator's message.

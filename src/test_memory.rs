@@ -38,6 +38,8 @@ pub(super) struct TestMemory {
     userdata: HashMap<usize, (Vec<u8>, usize)>,
     states: HashMap<usize, Box<Lua>>,
     trick: Option<Value>,
+    // None until an error handler returns (false) or exhausts retries (true).
+    pub(super) handler_outcome: Option<bool>,
     panic_status: Option<&'static str>,
 }
 
