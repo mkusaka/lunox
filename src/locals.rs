@@ -222,6 +222,7 @@ pub(super) struct Locals {
     pub(super) bindings: Bindings,
     extra: Option<Extra>,
     hidden_fixed: Option<u8>,
+    failed_operands: bool,
     original: Option<Box<[Value]>>,
     view: Option<RegisterView>,
 }
@@ -304,12 +305,32 @@ impl Locals {
             bindings,
             extra: None,
             hidden_fixed: None,
+            failed_operands: false,
             original: None,
             view: None,
         }
     }
 
+    // Every nested argument unwinds separately. Only the first failure
+    // still has the complete caller prefix, including outer expressions.
+    pub(super) fn preserve_operands(&mut self, slots: &[(usize, Value)], depth: usize) {
+        if self.failed_operands {
+            return;
+        }
+        self.failed_operands = true;
+        let label: Rc<str> = Rc::from("(temporary)");
+        let bindings = Rc::make_mut(&mut self.bindings);
+        for (owner, value) in slots {
+            if *owner == depth {
+                bindings.push((label.clone(), Rc::new(RefCell::new(value.clone()))));
+            }
+        }
+    }
+
     pub(super) fn source(&mut self, env: &Env) {
+        if self.failed_operands {
+            return;
+        }
         self.view = None;
         self.bindings = env.bindings.clone();
         self.hidden_fixed = match env.varargs {

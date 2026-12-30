@@ -1247,21 +1247,15 @@ impl Lua {
         self.debug_state.retain_native(retained.chain(suffix));
     }
 
-    fn dispatch_entry(
+    // Keep hook-only peer redirection, prefix retention and string
+    // arithmetic temporaries out of the ordinary invocation frame.
+    #[inline(never)]
+    fn hooked_entry(
         &mut self,
         f: Value,
         mut args: Values,
         caller: super::gc::Mark,
     ) -> Result<Values> {
-        // The caller rooted this native and its arguments. With
-        // no entry hook they cannot change before the first dispatch, and
-        // a native needs neither __call redirection nor the tail-call loop.
-        if !self.debug_state.hook_enabled {
-            return match f {
-                Value::Native(name) => self.native_at(name, args, Some(&caller)),
-                _ => self.dispatch(f, args, true, 0, caller),
-            };
-        }
         let (f, redirects) =
             if !matches!(f, Value::Function(_) | Value::Native(_)) && self.tail_keeps_caller(&f) {
                 self.peer_entry(f, &mut args)?
@@ -1311,8 +1305,17 @@ impl Lua {
         }
         self.debug_state.push(f.clone());
         self.debug_state.set_lexical_name(name);
+        let entry = if self.debug_state.hook_enabled {
+            self.hooked_entry(f, args, caller)
+        } else {
+            // Without entry hooks the rooted inputs have not changed.
+            match f {
+                Value::Native(name) => self.native_at(name, args, Some(&caller)),
+                _ => self.dispatch(f, args, true, 0, caller),
+            }
+        };
         // A native can enable return hooks during the call.
-        let result = self.dispatch_entry(f, args, caller).and_then(|mut v| {
+        let result = entry.and_then(|mut v| {
             if !self.debug_state.native_yield && self.debug_state.hook_enabled {
                 self.roots.values(&v);
                 self.transfer_hook("return", &mut v)?;
@@ -2502,6 +2505,16 @@ fn native_entry_keeps_the_frame_and_checks_return_hooks_after_dispatch() -> Resu
         local first = n
         debug.sethook()
         assert(first == 1)
+        local hits = 0
+        local target = setmetatable({}, {__call = function(_, n) return n + 2 end})
+        debug.sethook(function(event)
+            if event == "call" and debug.getinfo(2, "f").func == type then
+                hits = hits + 1
+                debug.sethook()
+                collectgarbage()
+            end
+        end, "cr")
+        assert(type(target) == "table" and target(2) == 4 and hits == 1)
         local t = setmetatable({}, {__tostring = function()
             collectgarbage()
             assert(debug.getinfo(2, "f").func == tostring)

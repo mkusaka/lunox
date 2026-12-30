@@ -212,7 +212,7 @@ impl Lua {
                     break a;
                 }
                 if i == hi - 1 {
-                    return Err(INVALID.into());
+                    return Err(self.caller_location(INVALID.into()));
                 }
             };
             let keep = self.roots.mark();
@@ -224,7 +224,7 @@ impl Lua {
                     break b;
                 }
                 if j < i {
-                    return Err(INVALID.into());
+                    return Err(self.caller_location(INVALID.into()));
                 }
             };
             if j < i {

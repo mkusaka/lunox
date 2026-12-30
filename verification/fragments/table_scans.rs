@@ -55,6 +55,11 @@ spec fn consistent(before:&Lua,after:&Lua) -> bool {
 }
 
 impl Lua {
+    // Source prefixes do not affect scan bounds or payloads.
+    fn caller_location(&self, message: &'static str) -> &'static str {
+        message
+    }
+
     fn sequence_read(&self,_target:&Value,i:i64) -> (r:Result<Value>)
         requires self.lo<=i<=self.hi<self.data.len(),
         ensures self.tracked ==> r==Ok(self.data@[i as int]),
@@ -152,7 +157,7 @@ impl Lua {
                     break a;
                 }
                 if i == hi - 1 {
-                    return Err(INVALID.into());
+                    return Err(self.caller_location(INVALID.into()));
                 }
             };
             let keep = self.roots.mark();
@@ -167,7 +172,7 @@ impl Lua {
                     break b;
                 }
                 if j < i {
-                    return Err(INVALID.into());
+                    return Err(self.caller_location(INVALID.into()));
                 }
             };
             if j < i {

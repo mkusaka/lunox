@@ -144,3 +144,27 @@ do
     local t=make()
     assert(t[1].n==40 and t[2]==2 and t[3]==3)
 end
+
+-- A message handler sees uncommitted outer operands even though the
+-- innermost argument failed. The restored prefix must remain mutable.
+do
+    local function fail(x,...) error("expected",0) end
+    local function use(...) return ... end
+    local function middle() return use({n=41}, use(39, fail(42,43))) end
+    local function handler(message)
+        local function read(i)
+            local label, v = debug.getlocal(5,i)
+            assert(label=="(temporary)")
+            return v
+        end
+        assert(read(1)==use and read(2).n==41 and read(3)==use and read(4)==39)
+        assert(read(5)==fail and read(6)==nil and read(7)==43)
+        assert(debug.setlocal(4,2,{n=99}))
+        assert(debug.setlocal(4,7,44))
+        collectgarbage()
+        assert(read(2).n==99 and select(2,debug.getlocal(3,-1))==44)
+        return message
+    end
+    local ok,err=xpcall(middle,handler)
+    assert(not ok and err=="expected")
+end

@@ -87,6 +87,77 @@ verus! {
         }
     }
 
+    // Active match depth includes the current call. A failed optional
+    // branch has one alternative and returns to its parent; the other
+    // quantifiers try the suffix again at the same depth.
+    fn retry_level(depth: usize, optional: bool) -> (next: usize)
+        requires 2 <= depth <= 201,
+        ensures next == if optional { depth-1 } else { depth as int },
+    {
+        // START RUST
+        if optional { depth - 1 } else { depth }
+        // END RUST
+    }
+
+    // Each saved pair stores (retry depth, optional flag). The first
+    // i choices predate the frame at i. A retained choice must leave
+    // space for itself as well as all earlier choices on resumption.
+    spec fn choices(stack: Seq<(int,bool)>) -> bool {
+        forall |i:int| 0 <= i < stack.len() ==> (
+            i + (if stack[i].1 { 1int } else { 2int }) <= (#[trigger] stack[i].0) <= 201
+        )
+    }
+
+    proof fn push_choice(stack: Seq<(int,bool)>, depth:int, optional:bool)
+        requires choices(stack), stack.len() < depth <= 200,
+        ensures ({
+            let saved = if optional { depth } else { depth+1 };
+            let next = stack.push((saved,optional));
+            &&& choices(next)
+            &&& next.len() < depth+1 <= 201
+            &&& next.len() <= 200
+        }),
+    {
+        let saved = if optional { depth } else { depth+1 };
+        let next = stack.push((saved,optional));
+        assert forall |i:int| 0 <= i < next.len() implies
+            i + (if next[i].1 { 1int } else { 2int }) <= (#[trigger] next[i].0) <= 201 by {
+            if i < stack.len() {
+                assert(next[i] == stack[i]);
+                assert(i + (if stack[i].1 { 1int } else { 2int }) <= stack[i].0 <= 201);
+            } else {
+                assert(next[i] == (saved,optional));
+            }
+        }
+    }
+
+    // An optional atom consumes exactly one byte on its successful
+    // branch. Decrementing its retry cursor always removes that frame.
+    proof fn optional_exhausted(begin:usize, at:usize)
+        requires at == begin + 1,
+        ensures 0 < at, at-1 == begin,
+    {}
+
+    // Arbitrarily many exhausted inner choices may have been popped.
+    proof fn resume_choice(stack: Seq<(int,bool)>, i:int, remove:bool)
+        requires choices(stack), 0 <= i < stack.len(), stack.len() <= 200,
+                 stack[i].1 ==> remove,
+        ensures ({
+            let next = stack.take(if remove { i } else { i+1 });
+            &&& choices(next)
+            &&& next.len() < stack[i].0 <= 201
+            &&& next.len() <= 200
+        }),
+    {
+        let next = stack.take(if remove { i } else { i+1 });
+        assert(i + (if stack[i].1 { 1int } else { 2int }) <= stack[i].0 <= 201);
+        assert forall |j:int| 0 <= j < next.len() implies
+            j + (if next[j].1 { 1int } else { 2int }) <= (#[trigger] next[j].0) <= 201 by {
+            assert(next[j] == stack[j]);
+            assert(j + (if stack[j].1 { 1int } else { 2int }) <= stack[j].0 <= 201);
+        }
+    }
+
     spec fn reference(captures: Seq<Capture>, n: int) -> Backref {
         if 1 <= n <= captures.len() {
             match captures[n-1] {

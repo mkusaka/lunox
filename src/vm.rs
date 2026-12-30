@@ -1507,6 +1507,16 @@ impl Lua {
         }
     }
 
+    #[cold]
+    fn capture_operands(&mut self) {
+        if self.debug_state.failed.is_some() && self.captures_failures() {
+            let state = &mut self.debug_state;
+            if let Some(frame) = state.locals.last_mut() {
+                frame.preserve_operands(&state.operands, state.stack.len());
+            }
+        }
+    }
+
     fn nested_argument(
         &mut self,
         env: &Env,
@@ -1524,6 +1534,9 @@ impl Lua {
             Ok(())
         };
         let result = event.and_then(|()| self.eval(env, expr));
+        if result.is_err() {
+            self.capture_operands();
+        }
         self.restore_operands(start, target, earlier);
         result
     }
@@ -1542,6 +1555,9 @@ impl Lua {
         }
         let start = self.stage_operands(target.as_deref_mut(), values, base);
         let result = self.expression_hook(line);
+        if result.is_err() {
+            self.capture_operands();
+        }
         self.restore_operands(start, target, values);
         result
     }

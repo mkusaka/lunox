@@ -20,6 +20,22 @@ local function check()
     assert(table.concat(data)=='12345')
     local ok, msg = pcall(table.sort,{1,2,3,4},function() return true end)
     assert(not ok and msg=='invalid order function for sorting')
+    -- The sort's own error names its Lua caller. A user error carrying
+    -- the same text preserves its requested level instead.
+    local located=assert(load([[table.sort({1,2,3,4,5}, ...)]],"@sort-call.lua"))
+    local diagnostic="invalid order function for sorting"
+    for _,always in ipairs{true,false} do
+        local seen=0
+        local ok,reason=pcall(located,function(a,b)
+            seen=seen+1
+            if always then return true end
+            if seen<=3 then return a<b end
+            return a==3
+        end)
+        assert(not ok and reason=="sort-call.lua:1: "..diagnostic,reason)
+    end
+    local ok,reason=pcall(located,function() error(diagnostic,0) end)
+    assert(not ok and reason==diagnostic,reason)
     local t = {3,2,1}
     local calls = 0
     local success, why = pcall(table.sort,t,function(a,b)

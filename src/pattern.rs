@@ -145,6 +145,7 @@ impl Matcher<'_> {
         // call and capture boundaries. Tail transitions cost no depth.
         let mut depth = 1;
         'scan: loop {
+            debug_assert!(stack.len() < depth);
             if depth > MAX_MATCH_DEPTH {
                 return Err("pattern too complex".into());
             }
@@ -277,7 +278,7 @@ impl Matcher<'_> {
                                     stack.push(Choice {
                                         // '?' retries the empty alternative
                                         // by a tail transition in its caller.
-                                        retry_depth: depth - usize::from(*quantifier == b'?'),
+                                        retry_depth: retry_level(depth, *quantifier == b'?'),
                                         at,
                                         resume: end + 1,
                                         retry: Retry::Shorter { min },
@@ -318,6 +319,7 @@ impl Matcher<'_> {
                     if matches!(frame.retry, Retry::Shorter { min } if at == min) {
                         stack.pop();
                     }
+                    debug_assert!(stack.len() < depth);
                     continue 'scan;
                 }
                 stack.pop();
@@ -333,6 +335,10 @@ fn extend(out: &mut Vec<u8>, value: &[u8]) -> Result<()> {
     }
     out.extend_from_slice(value);
     Ok(())
+}
+
+fn retry_level(depth: usize, optional: bool) -> usize {
+    if optional { depth - 1 } else { depth }
 }
 
 fn backreference(captures: &[Capture], number: usize) -> Backref {

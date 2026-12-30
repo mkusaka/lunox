@@ -2803,6 +2803,13 @@ after the first and pops independently. The concat-run fixture checks
 that nested writes change both a literal left operand and a run of
 earlier operands inside a call.
 `argument_position` filters these slots by frame depth in order.
+`preserve_operands` appends the current depth's operands to the
+binding row at the first failed protected transfer. `nested_failure`
+proves that unwinding a second argument scope cannot duplicate the
+remaining prefix or replace the snapshot with a shorter one. The
+model projects binding contents and assumes the handler captures
+the activation. The evaluated-call fixture exercises restoration,
+writes and collection from an xpcall handler.
 `line_position` places them after ordinary bindings and before the
 hook window. The suffix belongs only to the activation that triggered
 the hook. Source line callbacks can edit a copied left operand, both
@@ -3970,3 +3977,16 @@ selects the exact endpoints to compare. `comparison_range` bounds the
 selected slice and its work charge assuming valid capture records.
 The source check pins the three dispatch branches. Subject comparison,
 the search stack and the creation of the records remain separate.
+
+### Pattern choice stack
+
+`retry_level` computes the depth to restore. `push_choice` and
+`resume_choice` show that pending choices use fewer entries than the
+active match depth, including after any number of intervening pops.
+An optional atom retries once at the parent level and removes its frame.
+Other quantifiers may retain the frame at the deeper level. The stack
+can reach 200 entries only on entry to the rejected depth 201.
+The checker compares both pushes, the depth limit and the retry loop.
+This model assumes each optional match consumes one byte, fresh
+captures enter one level and every saved flag describes its quantifier.
+It does not prove search completeness or the work budget.

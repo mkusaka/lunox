@@ -818,3 +818,51 @@ fn line_position(rows:&[(usize,Slot)],stack:usize,level:usize,owner:usize,
     None
 }
 }
+
+verus! {
+// Project the contents of saved bindings, before the handler can edit
+// them. Each matching entry becomes its own mutable temporary.
+fn preserve_operands(saved:&mut Vec<Slot>,captured:&mut bool,
+                     rows:&[(usize,Slot)],depth:usize)
+    requires old(saved).len()+rows.len()<=usize::MAX,
+    ensures
+        *final(captured),
+        final(saved)@==if *old(captured) {old(saved)@}
+            else {old(saved)@+staged(rows@,depth,rows.len() as int)},
+        final(saved).len()<=old(saved).len()+rows.len(),
+{
+    if *captured {return;}
+    *captured=true;
+    let ghost before=saved@;
+    assert(before+staged(rows@,depth,0) =~= before);
+    let mut i=0usize;
+    while i<rows.len()
+        invariant
+            i<=rows.len(),before.len()+rows.len()<=usize::MAX,
+            saved.len()<=before.len()+i,
+            saved@==before+staged(rows@,depth,i as int),
+        decreases rows.len()-i
+    {
+        let (owner,value)=rows[i];
+        if owner==depth {
+            saved.push(value);
+            assert(staged(rows@,depth,i+1)==staged(rows@,depth,i as int).push(value));
+            assert(saved@ =~= before+staged(rows@,depth,i+1));
+        } else {
+            assert(staged(rows@,depth,i+1)==staged(rows@,depth,i as int));
+        }
+        i+=1;
+    }
+}
+
+fn nested_failure(mut bindings:Vec<Slot>,first:&[(usize,Slot)],later:&[(usize,Slot)],depth:usize)
+    -> (out:Vec<Slot>)
+    requires bindings.len()+first.len()+later.len()<=usize::MAX,
+    ensures out@==bindings@+staged(first@,depth,first.len() as int),
+{
+    let mut captured=false;
+    preserve_operands(&mut bindings,&mut captured,first,depth);
+    preserve_operands(&mut bindings,&mut captured,later,depth);
+    bindings
+}
+}

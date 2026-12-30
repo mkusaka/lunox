@@ -322,6 +322,7 @@ KERNELS = [
     ("lexer", "loops", "decimal_integer"),
     ("numeric_loop", "loops", "integer_remaining"),
     ("numeric_loop", "loops", "integer_next"),
+    ("pattern", "pattern_capture", "retry_level"),
     ("pattern", "pattern_capture", "backreference"),
     ("pattern", "pattern_capture", "capture_at"),
     ("pattern", "pattern_capture", "capture_count"),
@@ -333,6 +334,93 @@ KERNELS = [
 def check(module, model, name):
     rust = (ROOT / "src" / f"{module}.rs").read_text(encoding="utf8")
     verus = (ROOT / "verification" / f"{model}.rs").read_text(encoding="utf8")
+    if name == "retry_level":
+        blocks = (
+            """        let mut stack: Vec<Choice> = Vec::new();
+        // Lua counts active calls to match(), including the initial
+        // call and capture boundaries. Tail transitions cost no depth.
+        let mut depth = 1;
+        'scan: loop {
+            debug_assert!(stack.len() < depth);
+            if depth > MAX_MATCH_DEPTH {
+                return Err("pattern too complex".into());
+            }
+""",
+            """                    match p.get(end) {
+                        Some(b'-') => {
+                            if self.accepts(at, i, end)? {
+                                depth += 1;
+                                stack.push(Choice {
+                                    retry_depth: depth,
+                                    at,
+                                    resume: end + 1,
+                                    retry: Retry::Longer { atom: i, end },
+                                    captures: captures.clone(),
+                                });
+                            }
+                            i = end + 1;
+                        }
+                        Some(quantifier @ (b'+' | b'*' | b'?')) => {
+                            let begin = at;
+                            while self.accepts(at, i, end)? {
+                                at += 1;
+                                if *quantifier == b'?' {
+                                    break;
+                                }
+                            }
+                            let min = begin + usize::from(*quantifier == b'+');
+                            if at >= min {
+                                if at > begin {
+                                    // Even an exact single '+' match calls
+                                    // the suffix with one more active level.
+                                    depth += 1;
+                                }
+                                if at > min {
+                                    stack.push(Choice {
+                                        // '?' retries the empty alternative
+                                        // by a tail transition in its caller.
+                                        retry_depth: retry_level(depth, *quantifier == b'?'),
+                                        at,
+                                        resume: end + 1,
+                                        retry: Retry::Shorter { min },
+                                        captures: captures.clone(),
+                                    });
+                                }
+                                i = end + 1;
+                            }
+                        }
+""",
+            """            while let Some(frame) = stack.last_mut() {
+                let possible = match frame.retry {
+                    Retry::Shorter { min } if frame.at > min => {
+                        frame.at -= 1;
+                        true
+                    }
+                    Retry::Longer { atom, end } if self.accepts(frame.at, atom, end)? => {
+                        frame.at += 1;
+                        true
+                    }
+                    _ => false,
+                };
+                if possible {
+                    at = frame.at;
+                    i = frame.resume;
+                    captures.clone_from(&frame.captures);
+                    depth = frame.retry_depth;
+                    if matches!(frame.retry, Retry::Shorter { min } if at == min) {
+                        stack.pop();
+                    }
+                    debug_assert!(stack.len() < depth);
+                    continue 'scan;
+                }
+                stack.pop();
+            }
+""",
+        )
+        if (any(rust.count(block) != 1 for block in blocks)
+                or rust.count("stack.push(Choice {") != 2
+                or rust.count("const MAX_MATCH_DEPTH: usize = 200;") != 1):
+            raise ValueError("review quantifier depth and choice restoration")
     if name == "backreference":
         dispatch = """                    match backreference(&captures, number) {
                         Backref::Compare(a, z) => {
@@ -6410,6 +6498,16 @@ let method = method?;
         }
     }
 
+    #[cold]
+    fn capture_operands(&mut self) {
+        if self.debug_state.failed.is_some() && self.captures_failures() {
+            let state = &mut self.debug_state;
+            if let Some(frame) = state.locals.last_mut() {
+                frame.preserve_operands(&state.operands, state.stack.len());
+            }
+        }
+    }
+
     fn nested_argument(
         &mut self,
         env: &Env,
@@ -6427,6 +6525,9 @@ let method = method?;
             Ok(())
         };
         let result = event.and_then(|()| self.eval(env, expr));
+        if result.is_err() {
+            self.capture_operands();
+        }
         self.restore_operands(start, target, earlier);
         result
     }
@@ -6445,6 +6546,9 @@ let method = method?;
         }
         let start = self.stage_operands(target.as_deref_mut(), values, base);
         let result = self.expression_hook(line);
+        if result.is_err() {
+            self.capture_operands();
+        }
         self.restore_operands(start, target, values);
         result
     }
@@ -6661,6 +6765,29 @@ let method = method?;
     }"""
         if debug.count(pending_line) != 1 or vm.count(prepare) != 1:
             raise ValueError("review source line event and editable call positions")
+        preserve = """    pub(super) fn preserve_operands(&mut self, slots: &[(usize, Value)], depth: usize) {
+        if self.failed_operands {
+            return;
+        }
+        self.failed_operands = true;
+        let label: Rc<str> = Rc::from("(temporary)");
+        let bindings = Rc::make_mut(&mut self.bindings);
+        for (owner, value) in slots {
+            if *owner == depth {
+                bindings.push((label.clone(), Rc::new(RefCell::new(value.clone()))));
+            }
+        }
+    }
+
+    pub(super) fn source(&mut self, env: &Env) {
+        if self.failed_operands {
+            return;
+        }
+        self.view = None;
+        self.bindings = env.bindings.clone();"""
+        bindings = (ROOT / "src/locals.rs").read_text(encoding="utf8")
+        if bindings.count(preserve) != 1 or bindings.count("failed_operands: false,") != 1:
+            raise ValueError("review protected source frame operand snapshot")
         if (vm.count(staged) != 1
                 or vm.count("self.argument_list(env, exprs, None, None, self.roots.mark())") != 1
                 or vm.count("&& !Self::argument_call(index)") != 1
