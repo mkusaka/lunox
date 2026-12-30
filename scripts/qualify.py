@@ -14,8 +14,9 @@ import sys
 gate = runpy.run_path(str(Path(__file__).with_name("check-release.py")))
 CI = {"test", "pins", "portable (macos-latest)", "portable (windows-latest)"}
 MUTATIONS = {f"verify ({suite}-{i})" for suite in ("operators", "opcodes") for i in range(3)}
-EXTENDED = MUTATIONS | {f"verify ({name})" for name in
-            "coverage upstream soak fuzz verus kani".split()}
+KANI = tuple(f"verify (kani-{i})" for i in range(3))
+EXTENDED = MUTATIONS | set(KANI) | {f"verify ({name})" for name in
+            "coverage upstream soak fuzz verus".split()}
 MANUAL = {"in-process-abi", "vm-refinement", "matched-dynamic",
           "language", "stdlib", "official-suite", "resource-limits",
           "assumptions-reviewed", "documentation", "licenses", "upstream-policy"}
@@ -89,7 +90,7 @@ def assemble(sha, ci, extended, review):
     require("platforms", *sorted(CI))
     require("language stdlib official-suite differential", "test", "verify (upstream)")
     require("in-process-abi", "test", "verify (upstream)")
-    require("vm-refinement", "test", "verify (kani)", "verify (verus)")
+    require("vm-refinement", "test", *KANI, "verify (verus)")
     require("benchmarks matched-dynamic", "verify (upstream)")
     upstream = next(j for j in extended["jobs"] if j["name"] == "verify (upstream)")
     for key in ("in-process-abi", "vm-refinement", "matched-dynamic"):
@@ -115,7 +116,7 @@ def assemble(sha, ci, extended, review):
     require("memory gc-pause soak", "verify (soak)")
     require("resource-limits", "test", "verify (soak)")
     require("mutation", *sorted(MUTATIONS))
-    require("proofs assumptions-reviewed", "verify (kani)", "verify (verus)")
+    require("proofs assumptions-reviewed", *KANI, "verify (verus)")
     require("documentation licenses upstream-policy", "pins")
     if set(checks) != set(gate["REQUIRED"]):
         raise ValueError("qualification criteria have changed")

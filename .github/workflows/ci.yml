@@ -45,6 +45,7 @@ jobs:
       - run: python3 scripts/host-replies.py --check
       - run: python3 scripts/test_release.py
       - run: python3 scripts/test_qualify.py
+      - run: python3 scripts/test_kani_shard.py
       - run: python3 scripts/test_full_suite.py
       - run: python3 scripts/test_bench.py
       - run: cargo fmt --all -- --check

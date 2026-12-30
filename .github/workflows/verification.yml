@@ -21,7 +21,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [verus, kani, operators-0, operators-1, operators-2, opcodes-0, opcodes-1, opcodes-2, coverage, fuzz, upstream, soak]
+        suite: [verus, kani-0, kani-1, kani-2, operators-0, operators-1, operators-2, opcodes-0, opcodes-1, opcodes-2, coverage, fuzz, upstream, soak]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -48,6 +48,8 @@ jobs:
           diff -u <(printf 'unsat\n%.0s' {1..16}) "$RUNNER_TEMP/mixed_order"
           ./verus-x86-linux/z3 -smt2 verification/mixed_bits.smt2 > "$RUNNER_TEMP/mixed_bits"
           diff -u <(printf 'unsat\n%.0s' {1..5}) "$RUNNER_TEMP/mixed_bits"
+          ./verus-x86-linux/z3 -smt2 verification/mixed_float.smt2 > "$RUNNER_TEMP/mixed_float"
+          diff -u <(printf 'unsat\n%.0s' {1..6}) "$RUNNER_TEMP/mixed_float"
           python3 scripts/check_proof_bodies.py
           status=0
           for unit in verification/*.rs; do
@@ -55,10 +57,16 @@ jobs:
             ./verus-x86-linux/verus --crate-type lib "$unit" || status=1
           done
           exit "$status"
-      - if: matrix.suite == 'kani'
+      - if: startsWith(matrix.suite, 'kani-')
+        env:
+          SUITE: ${{ matrix.suite }}
         run: |
           cargo install --locked kani-verifier --version 0.69.0
           cargo kani setup
+          if [[ "$SUITE" != kani-0 ]]; then
+            python3 scripts/kani_shard.py "${SUITE#kani-}"
+            exit 0
+          fi
           # Run independent size arithmetic alongside the pointer harnesses
           # and two Rust workers. Collect every result even on failure.
           cbmc="${KANI_HOME:-$HOME/.kani}/kani-0.69.0/bin/cbmc"
@@ -86,7 +94,7 @@ jobs:
           ) >"$RUNNER_TEMP/host-proofs.log" 2>&1 &
           host_pid=$!
           status=0
-          cargo kani --lib --no-default-features --jobs=2 --output-format=terse || status=1
+          python3 scripts/kani_shard.py 0 || status=1
           wait "$bounds_pid" || status=1
           wait "$host_pid" || status=1
           cat "$RUNNER_TEMP/bounds.log" "$RUNNER_TEMP/host-proofs.log"
