@@ -223,15 +223,26 @@ impl Lua {
         {
             return Ok(text);
         }
-        if let (Value::Table(id) | Value::Userdata(id), Some(Value::Bytes(name))) =
-            (v, self.metamethod(v, "__name"))
-        {
-            let mut name = std::rc::Rc::unwrap_or_clone(name);
-            name.extend_from_slice(format!(": {id:#x}").as_bytes());
-            Ok(name)
-        } else {
-            Ok(render(v))
+        if matches!(
+            v,
+            Value::Nil | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Bytes(_)
+        ) {
+            return Ok(render(v));
         }
+        let suffix = crate::stdlib::format::opaque_pointer(v);
+        Ok(self.object_text(v, &suffix))
+    }
+
+    // luaL_tolstring uses a C string for the type and the same identity
+    // as %p. Outside a C session that identity is an opaque hash.
+    pub(super) fn object_text(&self, value: &Value, suffix: &[u8]) -> Vec<u8> {
+        let mut bytes = match self.metamethod(value, "__name") {
+            Some(Value::Bytes(name)) => name.split(|&b| b == 0).next().unwrap_or_default().to_vec(),
+            _ => crate::stdlib::type_name(value).as_bytes().to_vec(),
+        };
+        bytes.extend_from_slice(b": ");
+        bytes.extend_from_slice(suffix);
+        bytes
     }
 
     // tostring returns the actual string, including a string supplied

@@ -1419,18 +1419,12 @@ impl Lua {
 
     // Only saved registers belong to the temporary prefix. Locals are
     // already visible and inline integer and field keys have no slot.
-    fn field_value(
-        &mut self,
+    fn field_prefix<T>(
         env: &Env,
         target: &Expr,
-        rhs: &Expr,
-        table: &mut Operand,
-        key: &mut Operand,
-        mark: gc::Mark,
-    ) -> Result<Value> {
-        if !Self::argument_call(rhs) {
-            return self.one(env, rhs);
-        }
+        receiver: Option<T>,
+        index: Option<T>,
+    ) -> (Option<T>, Option<T>) {
         let (stored, key_first) = match target {
             Expr::Index(base, index) => {
                 let index = index.fallthrough_operand();
@@ -1444,26 +1438,71 @@ impl Lua {
                 (stored, captured && !index.deferred_key())
             }
             Expr::Var(name) => (env.save_field(true, name.as_bytes()), false),
-            _ => return self.one(env, rhs),
+            _ => return (None, None),
         };
+        let index = if stored { index } else { None };
+        if key_first {
+            (index, receiver)
+        } else {
+            (receiver, index)
+        }
+    }
+
+    fn field_value(
+        &mut self,
+        env: &Env,
+        target: &Expr,
+        rhs: &Expr,
+        table: &mut Operand,
+        key: &mut Operand,
+        mark: gc::Mark,
+    ) -> Result<Value> {
+        if !Self::argument_call(rhs) {
+            return self.one(env, rhs);
+        }
         let receiver = match table {
             Operand::Saved(v) => Some(v),
             _ => None,
         };
         let index = match key {
-            Operand::Saved(v) if stored => Some(v),
+            Operand::Saved(v) => Some(v),
             _ => None,
         };
-        let (first, last) = if key_first {
-            (index, receiver)
-        } else {
-            (receiver, index)
-        };
+        let (first, last) = Self::field_prefix(env, target, receiver, index);
         let tail = match last {
             Some(v) => std::slice::from_mut(v),
             None => &mut [],
         };
         self.scalar_argument(env, rhs, first, tail, mark)
+    }
+
+    // A redirected setter receives the final table, but the caller's
+    // copied receiver is still the originally evaluated table.
+    #[cold]
+    fn setter_slots(
+        env: &Env,
+        target: &Expr,
+        rhs: &Expr,
+        receiver: Option<Value>,
+        saved_key: bool,
+        args: &[Value],
+    ) -> Values {
+        let index = saved_key.then(|| at(args, 1));
+        let (first, last) = Self::field_prefix(env, target, receiver, index);
+        let mut slots = Vec::with_capacity(3);
+        slots.extend(first);
+        slots.extend(last);
+        let stored = match rhs.fallthrough_operand() {
+            Expr::Var(name) => env
+                .locals
+                .get(name)
+                .is_none_or(|cell| env.captured_slot(name, cell)),
+            expr => !expr.deferred_key(),
+        };
+        if stored {
+            slots.push(at(args, 2));
+        }
+        slots
     }
 
     fn assignment(&mut self, env: &Env, targets: &[Expr], exprs: &[Expr]) -> Result<()> {
@@ -1480,12 +1519,28 @@ impl Lua {
                 }
                 Target::Field(mut base, mut key) => {
                     let value = self.field_value(env, target, rhs, &mut base, &mut key, mark)?;
-                    self.assign_op(base.read(self, env), key.read(self, env), value)
+                    let receiver = match &base {
+                        Operand::Saved(v) => Some(v.clone()),
+                        _ => None,
+                    };
+                    let saved_key = matches!(key, Operand::Saved(_));
+                    let operation = self
+                        .assign_op(base.read(self, env), key.read(self, env), value)
                         .map_err(|err| match target {
                             Expr::Index(base, _) => self.context(err, env, base),
                             _ => err,
-                        })?
-                        .finish(self)?;
+                        })?;
+                    if let meta::Operation::Call(_, args, _) = &operation {
+                        let mut slots =
+                            Self::setter_slots(env, target, rhs, receiver, saved_key, args);
+                        let start = self.stage_operands(None, &mut slots, mark);
+                        let result = operation.finish(self);
+                        if result.is_err() {
+                            self.capture_operands();
+                        }
+                        self.restore_operands(start, None, &mut slots);
+                        result?;
+                    }
                 }
             }
             return Ok(());

@@ -86,12 +86,6 @@ impl Lua {
         if matches!(value, Nil | Bool(_) | Int(_) | Float(_)) {
             return Ok(Some(suffix));
         }
-        let mut bytes = match self.metamethod(value, "__name") {
-            Some(Bytes(name)) => name.split(|&b| b == 0).next().unwrap_or_default().to_vec(),
-            _ => crate::stdlib::type_name(value).as_bytes().to_vec(),
-        };
-        bytes.extend_from_slice(b": ");
-        bytes.extend_from_slice(&suffix);
-        Ok(Some(bytes))
+        Ok(Some(self.object_text(value, &suffix)))
     }
 }

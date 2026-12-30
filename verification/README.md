@@ -2848,7 +2848,12 @@ values alias. Live lexical slots and immediate keys occupy no additional
 slots. A computed call key can precede the load of a captured table,
 while a wide literal key follows it. The source checker pins the selection
 and staging branches. The theorem assumes the register classification
-and excludes setter dispatch and multiple destinations.
+and excludes multiple destinations. `setter_copy` models a single
+store invoking a setter. It keeps a saved receiver, key and RHS in
+order, while the setter sees a separate copy with the final redirected
+receiver. Editing any of the three caller slots leaves those arguments
+intact. This assumes the supplied register and argument classification
+and excludes unused scratch cells and constant pool overflow.
 `argument_position` filters these slots by frame depth in order.
 `preserve_operands` appends the current depth's operands to the
 binding row at the first failed protected transfer. `nested_failure`

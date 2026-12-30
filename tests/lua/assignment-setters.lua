@@ -48,3 +48,34 @@ local function fill()
     sparse.first, sparse.last = none()
 end
 fill()
+
+-- __newindex receives copies. Replacing any of the caller's computed
+-- slots must not alter the arguments already passed to the callback.
+do
+    local receiver, redirect
+    local seen = 0
+    local function setter(t,k,v)
+        assert(t==redirect and k==17 and v==23)
+        local function read(i)
+            local label, x = debug.getlocal(3,i)
+            assert(label=="(temporary)")
+            return x
+        end
+        assert(read(1)==receiver and read(2)==17 and read(3)==23)
+        assert(debug.setlocal(2,1,{n=40}))
+        assert(debug.setlocal(2,2,41))
+        assert(debug.setlocal(2,3,42))
+        collectgarbage()
+        assert(read(1).n==40 and read(2)==41 and read(3)==42)
+        assert(t==redirect and k==17 and v==23)
+        seen=seen+1
+    end
+    redirect=setmetatable({}, {__newindex=setter})
+    receiver=setmetatable({}, {__newindex=redirect})
+    local function table_value() return receiver end
+    local function key() return 17 end
+    local function value() return 23 end
+    local function store() table_value()[key()]=value() end
+    store()
+    assert(seen==1)
+end

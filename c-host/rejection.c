@@ -38,7 +38,13 @@ static void *dispose(void *ud, void *p, size_t old, size_t bytes) {
 void run_vm(void (*ready)(uintptr_t,int), uintptr_t token,
             int (*pending)(uintptr_t), uintptr_t state, uintptr_t low, uintptr_t high) {
     uintptr_t here=(uintptr_t)&token;
-    assert((!low && !high) || (low<here && here<high && high-low>=(32u<<20)));
+    assert((!low && !high) || (low<here && here<high && high-low>=(8u<<20)));
+    if (!state) {
+        /* A real fallback pthread must publish its measured interval.
+         * libc may reuse an even larger cached stack. */
+        assert(low && high-low>=(8u<<20));
+        return;
+    }
     (void)pending;
     (void)state;
     int pair[2];
@@ -302,6 +308,12 @@ static int refuse_worker(pthread_t *thread, const pthread_attr_t *attr,
     return ++worker_attempts<=worker_refusals ? EAGAIN : 0;
 }
 
+static int fallback_worker(pthread_t *thread, const pthread_attr_t *attr,
+                           void *(*entry)(void *), void *arg) {
+    int err=refuse_worker(thread,attr,entry,arg);
+    return err ? err : pthread_create(thread,attr,entry,arg);
+}
+
 static void worker_retries(void) {
     pthread_attr_t attr;
     pthread_t thread;
@@ -313,6 +325,12 @@ static void worker_retries(void) {
         assert(err==(worker_refusals==2 ? EAGAIN : 0));
         assert(worker_attempts==(worker_refusals ? 2 : 1));
     }
+    worker_attempts=0;
+    worker_refusals=1;
+    startup.state=NULL;
+    assert(!create_worker(&thread,&attr,&startup,fallback_worker));
+    assert(worker_attempts==2);
+    assert(!pthread_join(thread,NULL));
     pthread_attr_destroy(&attr);
 }
 

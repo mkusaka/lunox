@@ -62,7 +62,9 @@ impl Lua {
             let Value::Table(id) = *env.locals.get("_ENV")?.borrow() else {
                 return None;
             };
-            Some(self.get_literal(id, name.as_bytes()))
+            // A speculative probe must not populate a whole library or
+            // the global table just to reject an unrelated callee.
+            self.lookup_field(id, name.as_bytes())
         };
         // Never execute an __index here. If the field isn't present the
         // ordinary path must invoke any metamethod exactly once.
@@ -221,6 +223,37 @@ impl<'a> Transform<'a> {
             stable = true;
         }
     }
+}
+
+#[test]
+fn string_probes_leave_global_and_module_tables_lazy() -> super::Result<()> {
+    let source = br#"
+        local text = "abc"
+        assert(type(text) == "string")
+        assert(string.upper(text) == "ABC")
+    "#;
+    let mut vm = Lua::new_command();
+    vm.mark_final_script();
+    vm.run(source)?;
+    for id in [0, super::Builtin::StringLib.id()] {
+        assert!(super::TableSlot::get(&vm.tables[id]).is_none());
+    }
+    Lua::new().run(
+        br#"
+        local text = "abc"
+        local calls = 0
+        local function check()
+            local _ENV = setmetatable({}, {__index = function(_, key)
+                calls = calls + 1
+                if key == "convert" then return string.reverse end
+            end})
+            local result = convert(text)
+            return result
+        end
+        assert(check() == "cba" and calls == 1)
+        "#,
+    )?;
+    Ok(())
 }
 
 #[test]

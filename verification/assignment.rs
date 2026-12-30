@@ -671,3 +671,30 @@ fn edited_field(receiver:Option<u64>,index:Option<u64>,key_first:bool,edited:&[u
     out
 }
 }
+
+verus! {
+// An evaluated receiver, call key and call result make three slots.
+// The callback owns a distinct argument copy after __newindex redirects.
+fn setter_copy(receiver:u64,redirect:u64,key:u64,value:u64,key_first:bool,
+               slot:usize,replacement:u64) -> (out:(Vec<u64>,Vec<u64>))
+    requires slot<3,
+    ensures
+        out.0@==(field_prefix(Some(receiver),Some(key),key_first).push(value))
+            .update(slot as int,replacement),
+        out.1@==seq![redirect,key,value],
+{
+    let mut caller=Vec::new();
+    let (first,last)=if key_first {(key,receiver)} else {(receiver,key)};
+    caller.push(first);
+    caller.push(last);
+    assert(caller@ =~= field_prefix(Some(receiver),Some(key),key_first));
+    caller.push(value);
+    let mut callback=Vec::new();
+    callback.push(redirect);
+    callback.push(key);
+    callback.push(value);
+    caller.set(slot,replacement);
+    assert(callback@ =~= seq![redirect,key,value]);
+    (caller,callback)
+}
+}

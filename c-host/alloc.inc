@@ -219,14 +219,14 @@ static void publish_fd(uintptr_t token, int fd) {
 
 static void *vm_entry(void *arg) {
     Startup *s = arg;
-    /* Only extend the peer recursion budget on a known large,
+    /* Only extend the peer recursion budget on a known,
      * downward-growing stack. Bounds are never sent over the channel. */
     uintptr_t low=0, high=0, here=(uintptr_t)&s;
     pthread_attr_t attr;
     if (!pthread_getattr_np(pthread_self(),&attr)) {
         void *base;
         size_t size;
-        if (!pthread_attr_getstack(&attr,&base,&size) && size>=(32u<<20)
+        if (!pthread_attr_getstack(&attr,&base,&size) && size>=(8u<<20)
                 && size<=UINTPTR_MAX-(uintptr_t)base
                 && here>(uintptr_t)base+size/2 && here<(uintptr_t)base+size) {
             low=(uintptr_t)base;
