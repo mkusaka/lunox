@@ -220,10 +220,11 @@ the generated diagnostic on that frame. An allocation failure skips it.
 Both paths append the reported error and count the complete result.
 The model takes the allocation outcome as input.
 For callbacks, `retain_callback` distinguishes the first failed frame from
-outer frames forwarding an error. It removes a temporary transport slot
-for a known allocation failure before deferring the frame. Explicitly
-throwing the same text can change the error classification only after
-that decision. A self-reset retains just frames with close work.
+outer frames forwarding an error. In the innermost frame, only the
+client's memory jump result (−5) removes a temporary transport slot.
+A direct throw of the same interned string keeps its real stack slot
+even if another failed thread holds that identity. The source checker
+pins the request status, client jump and callback result. A self-reset retains just frames with close work.
 `expose_callback` swaps the innermost frame with the supplied base,
 preserves the other frames and appends the error result before counting.
 The model assumes the thread and protection boundary have matched.
@@ -2440,8 +2441,12 @@ previous image is available. It models the two snapshots at the API
 boundary and does not establish an ordering of intermediate writes that
 leave identical snapshots or prove allocator liveness.
 
-The source checker anchors the load and commit loops, comparator and
-request boundaries. The C fixture `captured_error_slots` checks writes
+The executable projections `load_slots`, `commit_slots` and `clear_tail`
+implement these three row transitions on mutable vectors of identity
+tokens. The commit starts from the current registers and accepts any
+previous image, including an empty one. This permits intervening writes
+through live aliases. The source checker anchors the load and commit
+loops, comparator and request boundaries. The C fixture `captured_error_slots` checks writes
 through the exposed stack, a closure on a second thread, a protected
 call on the failed thread itself, and direct `lua_setupvalue` before GC.
 
@@ -2472,7 +2477,12 @@ and destination refer to API rows, excluding private stack prefixes.
 The model in `host_stack.rs` uses the checked subtraction from
 `transfer_prefix`, checks no-op and refusal branches, and proves ordered
 delivery, conservation, reversibility and preservation of unrelated
-rows. It also proves that restoring a parked caller gives the same
+rows. The executable `move_values` projection models the suffix drain
+with a vector split and append. A new destination can still hold the
+entry function separately. An unsuccessful reservation may materialize
+that function at the bottom of its row but leaves both visible rows
+unchanged. Identity tokens stand for values and the reservation result
+is supplied by the caller. The model also proves that restoring a parked caller gives the same
 visible stacks when the caller is the source, destination or neither.
 It assumes distinct valid identities for a real move, an initial backing
 row for each thread (empty if absent), successful reservation and normal
@@ -2489,6 +2499,15 @@ cell. `transfer_roots` shows that, when both failed threads remain
 reachable, the two rows together preserve exactly the same non-nil
 identities, including any retained memory errors. This assumes disjoint
 register banks with no intervening guest code.
+The `move_and_collect` projection calls the executable load, commit
+and clear loops around a vector split and append. Its four resulting
+vectors refine the two abstract states after collection.
+For a nonempty move, `close_after_move` checks the source fallback
+when all its visible slots move, and the destination's new top. A
+memory failure in either frame keeps its original object. `move_back`
+shows that transferring the suffix back restores both visible rows
+and both choices of close error even with a collection after each
+transfer. The statement permits unused registers to remain cleared.
 
 ### Errors during ordinary scope unwinding
 
@@ -2542,3 +2561,10 @@ prefix, top and frame limit. These arithmetic results assume an acyclic
 list with the modeled sweep count and a realloc that preserves the live
 prefix on success and the old block on failure. They do not establish
 those pointer properties or execution of the finalizers themselves.
+
+The first query includes the induction step for any finite sequence of
+reservation attempts at fixed depth, top and limit. The new counts satisfy
+the same input bounds for every choice of allocator outcomes. A nonempty
+spare list stays nonempty. While it has more than two entries it strictly
+decreases, and after a partial success at most one new frame is needed on
+the next successful attempt. This does not imply eventual allocation.

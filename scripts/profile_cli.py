@@ -152,3 +152,7 @@ if __name__ == "__main__":
     profile(tool, "compact", {"OPT_LEVEL": "s", "LTO": "fat"})
     profile(tool, "compact-icf", {"OPT_LEVEL": "s", "LTO": "fat"},
             ("-C", "link-arg=-Wl,--icf=safe"))
+    # This comparison is confined to the standalone executable. The C
+    # host relies on catch_unwind and must retain unwinding. Compare to
+    # compact above to isolate the cost of unwind landing pads on launch.
+    profile(tool, "compact-abort", {"OPT_LEVEL": "s", "LTO": "fat", "PANIC": "abort"})

@@ -51,20 +51,20 @@ verus! {
     }
 
     // The caller has matched the failing thread and unprotected depth.
-    // known_oom is read before an explicitly thrown message can change it.
+    // A transport slot is identified by the jump path, never by its text.
     fn retain_callback(deferred:&mut Vec<Vec<u64>>,mut frame:Vec<u64>,results:i64,
-                       known_oom:bool,resetting:bool,closing:bool)
+                       resetting:bool,closing:bool)
         requires results<0,old(deferred).len()<usize::MAX,
         ensures ({
             let n=old(deferred).len();
-            let discard=!resetting && (n>0 || results == -5 || known_oom);
+            let discard=!resetting && (n>0 || results == -5);
             let kept=if discard && frame.len()>0 {frame@.drop_last()} else {frame@};
             &&& final(deferred).len()==n+if resetting && !closing {0int} else {1int}
             &&& forall |i:int| 0<=i<n ==> (#[trigger] final(deferred)@[i])@==old(deferred)@[i]@
             &&& (final(deferred).len()>n ==> final(deferred)@[n as int]@==kept)
         }),
     {
-        let allocation_failed=results == -5 || (results<0 && known_oom);
+        let allocation_failed=results == -5;
         let expose=!resetting && deferred.is_empty();
         if !resetting {
             if !expose || allocation_failed {

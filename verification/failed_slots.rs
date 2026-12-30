@@ -444,4 +444,241 @@ verus! {
         joined_member(left, moved, id);
         joined_member(load(dst), moved, id);
     }
+
+    // Non-memory errors are retaken from the current top at close. The
+    // fallback is the failed function when the visible row is empty.
+    proof fn close_after_move(src: State, dst: State, n: int, src_body: int, dst_body: int,
+                              src_error: int, src_memory: bool, dst_error: int, dst_memory: bool)
+        requires 0 < n <= src.stack.len(),
+        ensures ({
+            let cut = src.stack.len() - n;
+            let a = after_collection(src, load(src).take(cut));
+            let b = after_collection(dst, load(dst) + load(src).skip(cut));
+            &&& closing(a, src_body, src_error, src_memory) == if src_memory {
+                src_error
+            } else if cut == 0 { src_body } else { load(src)[cut-1] }
+            &&& closing(b, dst_body, dst_error, dst_memory) ==
+                if dst_memory { dst_error } else { load(src).last() }
+        }),
+    {
+        let cut = src.stack.len() - n;
+        let left = load(src).take(cut);
+        let moved = load(src).skip(cut);
+        let right = load(dst) + moved;
+        let a = after_collection(src, left);
+        let b = after_collection(dst, right);
+        edited_view(src, left);
+        edited_view(dst, right);
+        assert(load(src).len() == src.stack.len());
+        assert(a.stack.len() == cut);
+        assert(b.stack.len() == right.len());
+        assert(moved[n-1] == load(src).last());
+        assert(right[right.len()-1] == moved[n-1]);
+        if cut > 0 {
+            assert(left[cut-1] == load(src)[cut-1]);
+        }
+    }
+
+    // Reverse a successful move with a collection after each transfer.
+    // Only the exposed rows and close choices must be restored. Unused
+    // registers may have been cleared by the first pass.
+    proof fn move_back(src: State, dst: State, n: int, body: int, err: int, memory: bool)
+        requires 0 <= n <= src.stack.len(),
+        ensures ({
+            let cut = src.stack.len() - n;
+            let a = after_collection(src, load(src).take(cut));
+            let b = after_collection(dst, load(dst) + load(src).skip(cut));
+            let split = b.stack.len() - n;
+            let restored_src = after_collection(a, load(a) + load(b).skip(split));
+            let restored_dst = after_collection(b, load(b).take(split));
+            &&& load(restored_src) == load(src)
+            &&& load(restored_dst) == load(dst)
+            &&& closing(restored_src, body, err, memory) == closing(src, body, err, memory)
+            &&& closing(restored_dst, body, err, memory) == closing(dst, body, err, memory)
+        }),
+    {
+        let cut = src.stack.len() - n;
+        let a = after_collection(src, load(src).take(cut));
+        let b = after_collection(dst, load(dst) + load(src).skip(cut));
+        transfer_and_collect(src, dst, n);
+        assert(load(b).len() == b.stack.len());
+        let split = b.stack.len() - n;
+        assert(split == dst.stack.len());
+        assert(load(a) + load(b).skip(split) == load(src));
+        assert(load(b).take(split) == load(dst));
+        edited_view(a, load(src));
+        edited_view(b, load(dst));
+        assert(after_collection(a, load(src)).stack.len() == src.stack.len());
+        assert(after_collection(b, load(dst)).stack.len() == dst.stack.len());
+    }
+
+    // Project representation identities into the mathematical rows.
+    // Token zero denotes nil. Copying a token models cloning the value.
+    spec fn tokens(xs: Seq<u64>) -> Seq<int> {
+        Seq::new(xs.len(), |i:int| xs[i] as int)
+    }
+
+    spec fn image(regs: Seq<u64>, slots: Seq<u64>) -> State {
+        State { regs: tokens(regs), stack: tokens(slots) }
+    }
+
+    proof fn replace_token(xs: Seq<u64>, i: int, value: u64)
+        requires 0 <= i < xs.len(),
+        ensures tokens(xs.update(i, value)) == tokens(xs).update(i, value as int),
+    {
+        assert(tokens(xs.update(i, value)) =~= tokens(xs).update(i, value as int));
+    }
+
+    fn load_slots(regs: &[u64], slots: &mut Vec<u64>) -> (copy: Vec<u64>)
+        ensures ({
+            let s = image(regs@, old(slots)@);
+            &&& tokens(final(slots)@) == load(s)
+            &&& tokens(copy@) == snapshot(s)
+            &&& final(slots).len() == old(slots).len()
+        }),
+    {
+        let ghost s = image(regs@, old(slots)@);
+        let count = if regs.len() < slots.len() { regs.len() } else { slots.len() };
+        let mut copy = Vec::new();
+        let mut i = 0usize;
+        while i < count
+            invariant
+                s == image(regs@, old(slots)@),
+                i <= count, count == overlap(s), count <= regs.len(), count <= slots.len(),
+                slots.len() == old(slots).len(), copy.len() == i,
+                forall |j:int| 0 <= j < i ==> #[trigger] copy@[j] == regs@[j],
+                forall |j:int| 0 <= j < slots.len() ==> #[trigger] slots@[j] ==
+                    if j < i { regs@[j] } else { old(slots)@[j] },
+            decreases count-i,
+        {
+            let value = regs[i];
+            slots.set(i, value);
+            copy.push(value);
+            i += 1;
+        }
+        assert(tokens(slots@) =~= load(s)) by {
+            assert forall |j:int| 0 <= j < slots.len() implies
+                #[trigger] tokens(slots@)[j] == load(s)[j] by {
+                lend(s, j);
+                assert(slots@[j] == if j < count { regs@[j] } else { old(slots)@[j] });
+            }
+        }
+        assert(tokens(copy@) =~= snapshot(s)) by {
+            assert forall |j:int| 0 <= j < count implies
+                #[trigger] tokens(copy@)[j] == snapshot(s)[j] by {
+                lend(s, j);
+                assert(copy@[j] == regs@[j]);
+            }
+        }
+        copy
+    }
+
+    // The register values may have changed since load_slots returned.
+    // Import edited slots and clear every duplicate API representation.
+    fn commit_slots(regs: &mut Vec<u64>, slots: &mut Vec<u64>, saved: &[u64])
+        ensures
+            image(final(regs)@, final(slots)@) == ({
+                let s = image(old(regs)@, old(slots)@);
+                sync(s, tokens(saved@), overlap(s))
+            }),
+            final(regs).len() == old(regs).len(), final(slots).len() == old(slots).len(),
+    {
+        let ghost s = image(old(regs)@, old(slots)@);
+        let count = if regs.len() < slots.len() { regs.len() } else { slots.len() };
+        let mut i = 0usize;
+        while i < count
+            invariant
+                s == image(old(regs)@, old(slots)@),
+                i <= count, count == overlap(s), count <= regs.len(), count <= slots.len(),
+                regs.len() == old(regs).len(), slots.len() == old(slots).len(),
+                image(regs@, slots@) == sync(s, tokens(saved@), i as int),
+            decreases count-i,
+        {
+            let ghost j = i as int;
+            let ghost prior = sync(s, tokens(saved@), j);
+            let next = slots[i];
+            assert(prior.stack[j] == next as int);
+            proof {
+                replace_token(slots@, j, 0);
+                replace_token(regs@, j, next);
+            }
+            slots.set(i, 0);
+            if i >= saved.len() || saved[i] != next {
+                regs.set(i, next);
+            }
+            assert(image(regs@, slots@) == sync(s, tokens(saved@), j+1));
+            i += 1;
+        }
+    }
+
+    fn clear_tail(regs: &mut Vec<u64>, slots: &[u64])
+        ensures
+            image(final(regs)@, slots@) == clear(image(old(regs)@, slots@), old(regs).len() as int),
+            final(regs).len() == old(regs).len(),
+    {
+        let ghost s = image(old(regs)@, slots@);
+        let mut i = if regs.len() < slots.len() { regs.len() } else { slots.len() };
+        while i < regs.len()
+            invariant
+                s == image(old(regs)@, slots@),
+                overlap(s) <= i <= regs.len(), regs.len() == old(regs).len(),
+                image(regs@, slots@) == clear(s, i as int),
+            decreases regs.len()-i,
+        {
+            assert(i >= slots.len());
+            proof { replace_token(regs@, i as int, 0); }
+            regs.set(i, 0);
+            assert(image(regs@, slots@) == clear(s, i+1));
+            i += 1;
+        }
+    }
+
+    // An immediate transfer has no intervening write through an open
+    // upvalue. The load image therefore still names the current register
+    // bank when the rewritten API row is committed.
+    fn commit_and_clear(regs: &mut Vec<u64>, slots: &mut Vec<u64>, saved: &[u64],
+                        Ghost(before):Ghost<State>)
+        requires before.regs == tokens(old(regs)@), snapshot(before) == tokens(saved@),
+        ensures image(final(regs)@, final(slots)@) == after_collection(before, tokens(old(slots)@)),
+    {
+        let ghost row = tokens(slots@);
+        commit_slots(regs, slots, saved);
+        assert(image(regs@, slots@) == after_move(before, row));
+        clear_tail(regs, slots.as_slice());
+    }
+
+    // Successful transfer between distinct exposed failed frames.
+    // The two vectors model the actual source drain and destination
+    // append. The host has already reserved space for the full suffix.
+    fn move_and_collect(src_regs: &mut Vec<u64>, src_slots: &mut Vec<u64>,
+                        dst_regs: &mut Vec<u64>, dst_slots: &mut Vec<u64>, n: usize)
+        requires 0 < n <= old(src_slots).len(), old(dst_slots).len() + n <= usize::MAX,
+        ensures ({
+            let src = image(old(src_regs)@, old(src_slots)@);
+            let dst = image(old(dst_regs)@, old(dst_slots)@);
+            let a = image(final(src_regs)@, final(src_slots)@);
+            let b = image(final(dst_regs)@, final(dst_slots)@);
+            let cut = src.stack.len() - n;
+            &&& a == after_collection(src, load(src).take(cut))
+            &&& b == after_collection(dst, load(dst) + load(src).skip(cut))
+            &&& load(a).len() == cut
+            &&& load(b).len() == dst.stack.len() + n
+            &&& load(a) + load(b).skip(dst.stack.len() as int) == load(src)
+            &&& load(b).take(dst.stack.len() as int) == load(dst)
+        }),
+    {
+        let ghost src = image(src_regs@, src_slots@);
+        let ghost dst = image(dst_regs@, dst_slots@);
+        let a = load_slots(src_regs.as_slice(), src_slots);
+        let b = load_slots(dst_regs.as_slice(), dst_slots);
+        let cut = src_slots.len() - n;
+        let mut moved = src_slots.split_off(cut);
+        assert(tokens(src_slots@) =~= load(src).take(cut as int));
+        assert(tokens(moved@) =~= load(src).skip(cut as int));
+        dst_slots.append(&mut moved);
+        assert(tokens(dst_slots@) =~= load(dst) + load(src).skip(cut as int));
+        commit_and_clear(src_regs, src_slots, a.as_slice(), Ghost(src));
+        commit_and_clear(dst_regs, dst_slots, b.as_slice(), Ghost(dst));
+        proof { transfer_and_collect(src, dst, n as int); }
+    }
 }

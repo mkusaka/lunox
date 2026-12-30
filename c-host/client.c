@@ -764,6 +764,9 @@ retry_request:
                 if (op[0]=='u') dispose_handle(L,id);
                 else release_identity(L,identity_slot(L,id));
             }
+            /* A temporary memory error belongs to the request. A direct
+             * lua_error can throw the same interned string as a real slot. */
+            if (value==LUA_ERRMEM && L->handler) longjmp(*L->handler,4);
             return lua_error(L);
         }
         if ((status == LX_EXIT || status == LX_EXIT_CLOSE) && !n) {

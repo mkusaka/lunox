@@ -440,6 +440,67 @@ verus! {
         if !present || !room { None } else { start }
     }
 
+    // Before its first API request a new coroutine can still store the
+    // bottom slot separately. Zero denotes absence of that dormant body.
+    spec fn visible_entry(body:u64,slots:Seq<u64>) -> Seq<u64> {
+        if body==0 {slots} else {slots.insert(0,body)}
+    }
+
+    fn materialize_entry(body:&mut u64,slots:&mut Vec<u64>)
+        requires visible_entry(*old(body),old(slots)@).len()<=usize::MAX,
+        ensures *final(body)==0,final(slots)@==visible_entry(*old(body),old(slots)@),
+    {
+        if *body!=0 {
+            let value=*body;
+            *body=0;
+            slots.insert(0,value);
+        }
+    }
+
+    // Project drain/extend to a split and append on identity tokens.
+    // Refusal can materialize the target's dormant body but cannot
+    // change the visible contents of either row.
+    fn move_values(src:&mut Vec<u64>,dst:&mut Vec<u64>,body:&mut u64,n:usize,
+                   from:usize,to:usize,present:bool,room:bool) -> (ok:bool)
+        requires
+            visible_entry(*old(body),old(dst)@).len()<=usize::MAX,
+            from!=to && n<=old(src).len() && present && room ==>
+                visible_entry(*old(body),old(dst)@).len()+n<=usize::MAX,
+        ensures ({
+            let original=visible_entry(*old(body),old(dst)@);
+            let visible=visible_entry(*final(body),final(dst)@);
+            let noop=from==to || n==0;
+            let eligible=!noop && n<=old(src).len() && present;
+            &&& ok==(noop || (eligible && room))
+            &&& (!eligible ==> *final(body)==*old(body) && final(dst)@==old(dst)@)
+            &&& (eligible ==> *final(body)==0)
+            &&& if ok && !noop {
+                let start=old(src).len()-n;
+                &&& final(src)@==old(src)@.take(start)
+                &&& visible==original+old(src)@.skip(start)
+                &&& final(src)@+visible.skip(original.len() as int)==old(src)@
+                &&& visible.take(original.len() as int)==original
+            } else {
+                final(src)@==old(src)@ && visible==original
+            }
+        }),
+    {
+        let allowed=checked_transfer(src.len(),n,from,to,present,room);
+        if from==to || n==0 {return true;}
+        if n>src.len() || !present {return false;}
+        materialize_entry(body,dst);
+        let Some(start)=allowed else {return false;};
+        let ghost original=dst@;
+        let mut moved=src.split_off(start);
+        assert(src@ =~= old(src)@.take(start as int));
+        assert(moved@ =~= old(src)@.skip(start as int));
+        dst.append(&mut moved);
+        assert(dst@.take(original.len() as int) =~= original);
+        assert(dst@.skip(original.len() as int) =~= old(src)@.skip(start as int));
+        assert(src@+dst@.skip(original.len() as int) =~= old(src)@);
+        true
+    }
+
     proof fn move_suffix(rows: ApiRows, from: usize, to: usize, n: int)
         requires
             rows.dom().contains(from), rows.dom().contains(to),

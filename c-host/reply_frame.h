@@ -38,7 +38,9 @@ static inline int reply_frame_fits(int64_t status, int64_t value, int64_t n,
         return pending > 0 && status == LX_END_RESIZE && !n &&
                (value == pending || value == -pending);
     switch (status) {
-    case LX_DONE: case LX_ERROR: case LX_OUTPUT:
+    /* Ordinary Lua throw or a temporary memory-error transport slot. */
+    case LX_ERROR: return value == 0 || value == 4;
+    case LX_DONE: case LX_OUTPUT:
         return 1;
     case LX_PRINT: return value ? n==16 : n==0;
     case LX_WRITE_STRING: return value<0 && value!=INT64_MIN && n==16;

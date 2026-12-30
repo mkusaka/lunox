@@ -4,7 +4,8 @@
 #include <assert.h>
 
 static int shape(int64_t tag, int64_t value, int64_t length) {
-    if (tag == -1 || tag == 0 || tag == 101) return 1;
+    if (tag == -1) return value == 0 || value == 4;
+    if (tag == 0 || tag == 101) return 1;
     if (tag == 207)
         return value != INT64_MIN && value != 0 && (length <= 1024 || value > 0);
     if (tag == 100 || (tag >= 104 && tag <= 107) || tag == 111 || tag == 209)

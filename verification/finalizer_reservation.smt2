@@ -36,9 +36,19 @@
 (define-fun ready () Bool
   (and pairOK (> target 0) (or (= target afterShrink) growOK)))
 (define-fun finalSlots () Int (ite ready target afterShrink))
-; Surviving records are exactly the old prefix plus successful allocations.
+; Closure under arbitrary allocator outcomes gives an induction step
+; for any finite retry sequence at the same depth, top and limit.
+(define-fun validNext () Bool
+  (and (<= active n2) (<= (* n2 64) 9223372036854775807)
+       (<= 21 finalSlots) (<= top finalSlots) (<= limit finalSlots)
+       (<= finalSlots 1000000)))
+; Nonempty spare lists stay nonempty. With three or more spares, the
+; excess above two strictly decreases even on repeated allocation refusal.
 (push)
-(assert (not (and (<= active kept) (<= kept total)
+(assert (not (and validNext
+                  (=> (> total active) (> n2 active))
+                  (=> (> total (+ active 2)) (< n2 total))
+                  (<= active kept) (<= kept total)
                   (<= kept n2) (<= n2 (larger kept (+ active 2)))
                   (= pairOK (and depthOK (or (not needsFirst) firstOK)
                                  (or (not needsSecond) secondOK))))))
@@ -69,7 +79,8 @@
   (ite (and canShrink (> finalSlots (* 3 high))) (* 2 high) finalSlots))
 (push)
 (assert (and depthOK (<= top 999960)
-             (or (> (- retryCount retryKept) 2)
+             (or (and (> n2 active) (> (- retryCount retryKept) 1))
+                 (> (- retryCount retryKept) 2)
                  (< retryCount (+ active 2))
                  (< (room retrySlots) (+ top 40))
                  (> (room retrySlots) 1000000)

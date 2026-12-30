@@ -1627,12 +1627,26 @@ impl Lua {
             }
             "coroutine.resume" => {
                 args.remove(0);
+                #[cfg(all(feature = "c-host", target_os = "linux"))]
+                let prior = self
+                    .peer
+                    .as_ref()
+                    .filter(|peer| peer.custom_allocator)
+                    .map(|_| self.threads.host_lua_status(id));
                 match self.library_resume(id, args, None) {
                     Ok(mut values) => {
                         values.insert(0, Value::Bool(true));
                         Ok(values)
                     }
-                    Err(error) => Ok(vec![Value::Bool(false), error]),
+                    Err(error) => {
+                        #[cfg(all(feature = "c-host", target_os = "linux"))]
+                        if let Some(status) = prior
+                            && status != "suspended"
+                        {
+                            self.reserve_refusal(id, status, &error)?;
+                        }
+                        Ok(vec![Value::Bool(false), error])
+                    }
                 }
             }
             "coroutine.close" => match self.library_close(id, &args, None)? {
@@ -2363,6 +2377,42 @@ impl Lua {
             return Ok(prefix);
         }
         outcome
+    }
+
+    // The refusal string is built before the child's protected body.
+    // A failed reservation therefore escapes to the caller. A dead child
+    // has no active protection and is reset by luaD_throw first.
+    #[cfg(target_os = "linux")]
+    fn reserve_refusal(&mut self, id: usize, status: &str, message: &Value) -> Result<()> {
+        let result = self.host_string_result(message);
+        if result.is_err()
+            && status == "dead"
+            && let Some(memory) = self.pending_error.take()
+        {
+            if let Some(State::Failed(_, error, kind)) = self.threads.states.get_mut(&id) {
+                *error = memory.clone();
+                *kind = Failure::Memory;
+            } else {
+                self.threads
+                    .states
+                    .insert(id, State::Failed(vec![], memory.clone(), Failure::Memory));
+            }
+            let error = self
+                .library_close(id, &[Value::Thread(id)], None)?
+                .unwrap_or(memory);
+            self.host_thrown_value(&error);
+            let (saved, kind) = if self.host_allocation_error(&error) {
+                (error.clone(), Failure::Memory)
+            } else {
+                (Value::Nil, Failure::Exposed)
+            };
+            self.threads
+                .states
+                .insert(id, State::Failed(vec![], saved, kind));
+            self.host_slots(id).push(error.clone());
+            self.pending_error = Some(error);
+        }
+        result
     }
 
     pub(super) fn host_status(&self, id: usize) -> i64 {

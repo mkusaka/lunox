@@ -665,8 +665,9 @@ impl Lua {
         // External strings are never interned, even for the same bytes.
         // A failed diagnostic reservation uses one temporary transport
         // slot. An explicit lua_error can throw the same interned message.
-        let allocation_failed =
-            results == -5 || (results < 0 && self.host_allocation_error(&s.get(-1)));
+        // Only the client knows which jump path delivered the slot.
+        // Another failed coroutine can retain this same interned string.
+        let allocation_failed = results == -5;
         let outcome = if results < 0 {
             let error = s.get(-1);
             self.host_thrown_value(&error);
@@ -1469,12 +1470,16 @@ impl Lua {
             if direct {
                 self.peer.as_mut().unwrap().call_bases.pop();
             }
+            let mut error_status = 0;
             if let Err(e) = &result {
-                stack.values.push(
-                    self.pending_error
-                        .take()
-                        .unwrap_or_else(|| self.generated_diagnostic(e)),
-                )
+                let error = self
+                    .pending_error
+                    .take()
+                    .unwrap_or_else(|| self.generated_diagnostic(e));
+                if self.host_allocation_error(&error) {
+                    error_status = 4;
+                }
+                stack.values.push(error);
             }
             if (!current || self.depth == 0)
                 && let Some(frame) = self.threads.failed_lua(id)
@@ -1558,7 +1563,7 @@ impl Lua {
             }
             match result {
                 Ok((n, p)) => send(Reply::Done, n, &p)?,
-                Err(e) => send(Reply::Error, 0, e.as_bytes())?,
+                Err(e) => send(Reply::Error, error_status, e.as_bytes())?,
             }
             if let Some((status, handle, values)) = paused {
                 let (op, code, _, _) = receive().map_err(|e| e.to_string())?;

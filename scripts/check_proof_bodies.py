@@ -304,8 +304,42 @@ def check(module, model, name):
         if rust.count(result) != 1:
             raise ValueError("review final error result, visible stack and count")
         host = (ROOT / "src/host_api.rs").read_text(encoding="utf8")
-        classify = """        let allocation_failed =
-            results == -5 || (results < 0 && self.host_allocation_error(&s.get(-1)));
+        wire = """            let mut error_status = 0;
+            if let Err(e) = &result {
+                let error = self
+                    .pending_error
+                    .take()
+                    .unwrap_or_else(|| self.generated_diagnostic(e));
+                if self.host_allocation_error(&error) {
+                    error_status = 4;
+                }
+                stack.values.push(error);
+            }"""
+        send_error = "Err(e) => send(Reply::Error, error_status, e.as_bytes())?,"
+        client = (ROOT / "c-host/client.c").read_text(encoding="utf8")
+        diagnostic = """        if (status==LX_ERROR) {
+            /* The VM already put the error object on the Lua stack.
+             * Drain the diagnostic without allocating. Roll back handles
+             * the VM did not accept before unwinding to the caller. */
+            drain_payload(L,(size_t)n,0);
+            if (!strcmp(op,"external")) dispose_handle(L,-a);
+            if (!strcmp(op,"ud") || !strcmp(op,"tablecommit")) {
+                int64_t id;
+                if (len!=sizeof(id)) abort();
+                memcpy(&id,data,sizeof(id));
+                if (op[0]=='u') dispose_handle(L,id);
+                else release_identity(L,identity_slot(L,id));
+            }
+            /* A temporary memory error belongs to the request. A direct
+             * lua_error can throw the same interned string as a real slot. */
+            if (value==LUA_ERRMEM && L->handler) longjmp(*L->handler,4);
+            return lua_error(L);
+        }"""
+        jump = "case 4: cancel_continuations(L,checkpoint); result=-5; break;"
+        if (host.count(wire) != 1 or host.count(send_error) != 1 or host.index(wire) >= host.index(send_error)
+                or client.count(diagnostic) != 1 or client.count(jump) != 1):
+            raise ValueError("review temporary memory error transport and jump result")
+        classify = """        let allocation_failed = results == -5;
         let outcome = if results < 0 {
             let error = s.get(-1);
             self.host_thrown_value(&error);
@@ -2394,6 +2428,20 @@ def check(module, model, name):
     if (owner(from)!=owner(to) || n<0) abort();
     request(from,"xmove",n,to->tid,NULL,0);
 }"""
+        threads = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
+        entry = """    pub(super) fn host_slots(&mut self, id: usize) -> &mut Values {
+        let slots = self.threads.test_slots.entry(id).or_default();
+        // coroutine.create puts its function on the new thread. Transfer
+        // the dormant value to the editable C stack on first exposure.
+        if let Some(State::New(body)) = self.threads.states.get_mut(&id)
+            && !matches!(body, Value::Nil)
+        {
+            slots.insert(0, std::mem::replace(body, Value::Nil));
+        }
+        slots
+    }"""
+        if threads.count(entry) != 1:
+            raise ValueError("review dormant body placement before stack reservation")
         if (wire.count(request) != 1 or rust.count(host_move) != 1
                 or rust.count(".host_move(id, &mut stack.values, count(b)?, count(a)?)") != 1):
             raise ValueError("review xmove suffix, caller parking and failed frame ownership")

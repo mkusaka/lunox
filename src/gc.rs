@@ -1696,7 +1696,10 @@ mod tests {
         lua.close();
         let warnings = warnings.borrow();
         assert_eq!(warnings.len(), 1);
-        assert!(String::from_utf8_lossy(&warnings[0]).contains("file expected"));
+        assert_eq!(
+            warnings[0],
+            b"error in __gc (bad argument #1 to '__gc' (FILE* expected, got userdata))"
+        );
         Ok(())
     }
 

@@ -510,7 +510,10 @@ and control flow through callbacks.
   A failed resume exposes only those temporaries already constructed.
   A non-callable resume target leaves the base prefix, attempted function,
   implicit receivers, arguments and diagnostic on the failed thread.
-  Refused resume attempts leave the result count untouched.
+  Refused resume attempts leave the result count untouched. If the
+  allocator denies a fresh refusal message, Lua's `coroutine.resume`
+  raises a memory error in the caller. A memory error inside the body
+  instead returns the usual false and error object.
   When a direct C callback yields or fails, its stack slots are visible
   through the thread and debug APIs. An edited to-be-closed slot uses
   its replacement value on resume or reset. On that exposed frame,

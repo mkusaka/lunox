@@ -352,6 +352,16 @@ impl Table {
     // without an index. The slots remain the ordinary iteration vector,
     // so next, weak references and deletion see the same positions.
     fn sparse_slot<'a>(&self, key: &KeyRef<'a>) -> Option<usize> {
+        // A lone entry needs one equality check even in an indexed
+        // table. Deleted entries still serve as iteration cursors.
+        match self.sparse.as_slice() {
+            [] => return None,
+            [(stored, _)] => {
+                let stored: &KeyRef<'a> = stored;
+                return (stored == key).then_some(0);
+            }
+            _ => {}
+        }
         if let Some(map) = self.index.get().filter(|map| !map.is_empty()) {
             let index: &HashMap<KeyRef<'a>, usize> = map;
             return index.get(key).copied();
@@ -692,6 +702,9 @@ impl Table {
     }
 
     pub(super) fn contains_key(&self, key: &Key) -> bool {
+        if self.live == 0 {
+            return false;
+        }
         if self.is_range() {
             return Self::offset(key).is_some_and(|i| i < self.live);
         }
@@ -1046,6 +1059,38 @@ impl super::Lua {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn a_single_sparse_entry_keeps_its_cursor_after_deletion() -> Result<()> {
+        for key in [
+            Key::Bool(false),
+            Key::Int(-5),
+            Key::Float(1.5f64.to_bits()),
+            Key::literal(b"__newindex"),
+            Key::bytes(b"a\0b".to_vec()),
+            Key::Table(7),
+            Key::Function(8),
+        ] {
+            let mut t = Table::new();
+            assert_eq!(t.sparse_slot(&key), None);
+            t.insert(key.clone(), Value::Int(7));
+            assert_eq!(t.sparse_slot(&key), Some(0));
+            assert_eq!(t.sparse_slot(&Key::Bool(true)), None);
+            assert!(t.contains_key(&key));
+            if let Key::Bytes(name) = &key {
+                let borrowed = name.as_slice().to_vec();
+                assert_eq!(t.get_name(&borrowed), Some(Value::Int(7)));
+                assert_eq!(t.get_name(b"__index"), None);
+            }
+            t.remove(&key);
+            assert!(!t.contains_key(&key));
+            assert_eq!(t.sparse_slot(&key), Some(0));
+            assert!(t.next(Some(key.clone()))?.is_none());
+            t.insert(key.clone(), Value::Int(9));
+            assert_eq!(t.get(&key), Some(Value::Int(9)));
+        }
+        Ok(())
+    }
 
     #[test]
     fn bootstrap_registry_keeps_dense_roots_and_mutable_aliases() -> Result<()> {

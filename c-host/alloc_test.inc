@@ -2199,6 +2199,44 @@ static void native_name_quota(void) {
     }
 }
 
+static void resume_refusal_quota(void) {
+    static const char *const targets[]={
+        "return coroutine.resume(coroutine.running())",
+        "return coroutine.resume(child)",
+        "return coroutine.resume(done)",
+        "return coroutine.resume(fail)",
+        "return coroutine.resume(mem)"
+    };
+    for (size_t i=0;i<sizeof(targets)/sizeof(*targets);++i) {
+        Ledger state={0};
+        lua_State *L=lua_newstate(diagnostic_alloc,&state,1);
+        assert(L);
+        luaL_openselectedlibs(L,LUA_GLIBK|LUA_COLIBK,0);
+        lua_State *child=lua_newthread(L);
+        lua_setglobal(L,"child");
+        assert(!luaL_dostring(L,
+            "done=coroutine.create(function() return 1 end); coroutine.resume(done); "
+            "fail=coroutine.create(function() error('copy') end); "
+            "mem=coroutine.create(function() error('not enough memory',0) end)"));
+        assert(!luaL_loadstring(L,targets[i]));
+        state.reject_tag=LUA_TSTRING;
+        int status=lua_pcall(L,0,LUA_MULTRET,0);
+        state.reject_tag=0;
+        assert(state.denied==(i==4 ? 0 : 2));
+        assert(status==(i<3 ? LUA_ERRMEM : LUA_OK));
+        assert(lua_gettop(L)==(i<3 ? 1 : 2));
+        assert(!strcmp(lua_tostring(L,-1),"not enough memory"));
+        if (i>=3) assert(!lua_toboolean(L,1));
+        if (i==1) {
+            assert(lua_status(child)==LUA_ERRMEM && lua_gettop(child)==1);
+            assert(!strcmp(lua_tostring(child,1),"not enough memory"));
+            assert(lua_closethread(child,L)==LUA_ERRMEM);
+        }
+        lua_close(L);
+        assert(!state.live);
+    }
+}
+
 static int main_resume_events;
 
 static void main_resume_hook(lua_State *L, lua_Debug *ar) {
@@ -4293,6 +4331,7 @@ static void alloc_test(void) {
     vm_fault_quota();
     base_fault_quota();
     native_name_quota();
+    resume_refusal_quota();
     native_error_frames();
     preserved_operands(L);
     deferred_metamethods();

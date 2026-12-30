@@ -145,6 +145,26 @@ verus! {
         }
     }
 
+    // The physical slot and the live value are separate. Deleting the
+    // sole value preserves index zero for next while reads see None.
+    proof fn small_sparse_probe(fields: Fields, values: Seq<Option<int>>, name: Key)
+        requires fields.len()<=1, values.len()==fields.len(),
+        ensures ({
+            let direct=if fields.len()==1 && fields[0]==name { Some(0int) } else { None };
+            &&& direct==scan(fields,name)
+            &&& direct==find(build(fields),name)
+            &&& read(values,direct)==read(values,find(build(fields),name))
+            &&& fields.len()==1 && fields[0]==name && values[0].is_none() ==>
+                direct==Some(0int) && read(values,direct).is_none()
+        }),
+    {
+        assert(unique(fields));
+        index_refines_scan(fields,name);
+        if fields.len()==1 && fields[0]==name {
+            if scan(fields,name).is_none() { assert(fields[0]!=name); }
+        }
+    }
+
     proof fn remove_and_resume(fields: Fields, values: Seq<Option<int>>, key: Key, query: Key)
         requires
             unique(fields),
@@ -1173,6 +1193,16 @@ verus! {
     }
     // BEGIN SPARSE SLOT
     // fn sparse_slot<'a>(&self, key: &KeyRef<'a>) -> Option<usize> {
+    //     // A lone entry needs one equality check even in an indexed
+    //     // table. Deleted entries still serve as iteration cursors.
+    //     match self.sparse.as_slice() {
+    //         [] => return None,
+    //         [(stored, _)] => {
+    //             let stored: &KeyRef<'a> = stored;
+    //             return (stored == key).then_some(0);
+    //         }
+    //         _ => {}
+    //     }
     //     if let Some(map) = self.index.get().filter(|map| !map.is_empty()) {
     //         let index: &HashMap<KeyRef<'a>, usize> = map;
     //         return index.get(key).copied();
