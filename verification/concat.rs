@@ -377,7 +377,7 @@ impl Instruction {
         // END RUST
     }
 
-spec fn admitted(word:u32,top:int) -> bool {
+spec fn admitted_word(word:u32,top:int) -> bool {
     (word&127u32)==53 && b_of(word)>=2 && a_of(word)+b_of(word)<=top
 }
 
@@ -391,7 +391,7 @@ fn checked_concat(code:&[u32],pc:&mut usize,r:&mut Vec<Vec<u8>>,
             let w=code@[*old(pc) as int];
             let a=a_of(w);
             let end=a+b_of(w);
-            admitted(w,old(r).len() as int) ==> (
+            admitted_word(w,old(r).len() as int) ==> (
                 ordinary(strings@,flags@,a,end)
                 && suffix(old(r)@,a,end).len()<=usize::MAX)
         }),
@@ -399,7 +399,7 @@ fn checked_concat(code:&[u32],pc:&mut usize,r:&mut Vec<Vec<u8>>,
         let w=code@[*old(pc) as int];
         let a=a_of(w);
         let end=a+b_of(w);
-        &&& ok==admitted(w,old(r).len() as int)
+        &&& ok==admitted_word(w,old(r).len() as int)
         &&& *final(pc)==*old(pc)+(if ok {1int} else {0int})
         &&& final(r).len()==old(r).len()
         &&& !ok ==> final(r)@==old(r)@
