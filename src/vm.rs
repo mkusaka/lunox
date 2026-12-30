@@ -3293,21 +3293,7 @@ impl Lua {
             }
             _ if name.starts_with("table.") => return self.table_lib(name, args),
             "loadfile" | "dofile" => return self.load_file(name, args),
-            "package.loadlib" => {
-                for i in 0..2 {
-                    if !matches!(
-                        args.get(i),
-                        Some(Value::Bytes(_) | Value::Int(_) | Value::Float(_))
-                    ) {
-                        return Err(self.bad_argument(name, i + 1, "string", &at(&args, i)));
-                    }
-                }
-                return Ok(vec![
-                    Value::Nil,
-                    bytes("dynamic libraries not enabled"),
-                    bytes("absent"),
-                ]);
-            }
+            "package.loadlib" => return self.load_library(&args),
             "package.searchpath" => return self.search_path(args),
             "package.lua_searcher" | "package.native_searcher" | "package.root_searcher" => {
                 let module = self.module_name(name, args.first())?;
@@ -3321,7 +3307,7 @@ impl Lua {
             name if name.starts_with("reader.") => return self.read_io(name, &args),
             "debug.debug" => return self.debug_console(),
             name if name.starts_with("debug.") => return self.debug_library(name, &args),
-            "require" => return self.require_module(self.module_name(name, args.first())?),
+            "require" => return self.require_module(&args),
             "package.preloader" => {
                 return Ok(self.preload_searcher(self.module_name(name, args.first())?));
             }

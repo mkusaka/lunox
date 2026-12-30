@@ -71,4 +71,8 @@ pub(crate) enum Reply {
     WriteString = 213,
     #[cfg(target_os = "linux")]
     Print = 214,
+    #[cfg(target_os = "linux")]
+    Search = 215,
+    #[cfg(target_os = "linux")]
+    SearchStep = 216,
 }

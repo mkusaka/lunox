@@ -434,13 +434,9 @@ impl Threads {
             Some(State::Suspended(_)) => "suspended",
             Some(State::Failed(..)) => "dead",
             Some(State::Active) => "normal",
-            _ if self.debug.get(&id).is_some_and(|d| !d.stack.is_empty()) => "normal",
+            _ if matches!(self.debug.get(&id), Some(d) if !d.stack.is_empty()) => "normal",
             Some(State::New(Value::Nil) | State::Dead) | None => {
-                if self
-                    .test_slots
-                    .get(&id)
-                    .is_some_and(|slots| !slots.is_empty())
-                {
+                if matches!(self.test_slots.get(&id), Some(slots) if !slots.is_empty()) {
                     "suspended"
                 } else {
                     "dead"
@@ -520,18 +516,31 @@ impl Lua {
         // The first heap activation already occupies the caller's debug
         // slot. Retain the other Lua positions for the outer xpcall handler.
         if self.debug_state.failed.is_some() {
+            // Preserve live Lua cells for a normal xpcall. An overflow
+            // uses the existing emergency path and its rendered trace.
+            let inspectable = result
+                .as_ref()
+                .is_err_and(|message| message != STACK_OVERFLOW || self.pending_error.is_some())
+                && self.captures_failures()
+                && stack
+                    .iter()
+                    .all(|frame| matches!(frame, Activation::Lua(_)));
             for pair in stack.windows(2).rev() {
                 if let [parent, Activation::Lua(frame)] = pair {
                     let caller = match parent {
                         Activation::Lua(parent) => parent.last_instruction(),
                         _ => None,
                     };
-                    self.debug_state.record_failed_frame(frame, caller);
+                    self.debug_state
+                        .record_failed_frame(frame, caller, inspectable);
                 }
             }
             if let Some(Activation::Lua(first)) = stack.first()
                 && let Some((f, pc)) = first.last_instruction()
             {
+                if inspectable && let Some(locals) = self.debug_state.locals.last_mut() {
+                    *locals = first.failed_locals(pc);
+                }
                 self.debug_state.byte_line(f, pc);
             }
         }
@@ -1916,6 +1925,7 @@ mod tests {
             include_bytes!("../tests/lua/native-boundary.lua").as_slice(),
             include_bytes!("../tests/lua/yield-callbacks.lua").as_slice(),
             include_bytes!("../tests/lua/yield-handler.lua").as_slice(),
+            include_bytes!("../tests/lua/nested-close-yields.lua").as_slice(),
         ] {
             Lua::new().run(source)?;
             Lua::new().run_script(

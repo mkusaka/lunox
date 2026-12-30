@@ -1,7 +1,18 @@
 //! Lua module searchers. There is no implicit host filesystem access.
 use super::{Key, Lua, Result, Value, Values, at, bytes, truth};
 
-use std::borrow::Cow;
+use std::{borrow::Cow, cell::RefCell, rc::Rc};
+
+struct Require {
+    argument: super::Slot,
+    loaded: super::Slot,
+    searchers: super::Slot,
+    marker: super::Slot,
+    #[cfg(all(feature = "c-host", target_os = "linux"))]
+    hosted: bool,
+    #[cfg(all(feature = "c-host", target_os = "linux"))]
+    promoted: bool,
+}
 
 enum Search {
     Found(Vec<u8>, Vec<u8>),
@@ -95,6 +106,38 @@ impl Lua {
             message.push(b'\'');
         }
         Ok(Search::Missing(Value::bytes(message)))
+    }
+
+    // Match Lua's generic build. A caller may prepopulate the registry
+    // cache. Recognize opaque entries without loading or dereferencing them.
+    pub(super) fn load_library(&mut self, args: &[Value]) -> Result<Values> {
+        let path = self.module_name("loadlib", args.first())?;
+        let init = string_arg(args.get(1), None).ok_or_else(|| {
+            self.caller_location(self.base_type_error("loadlib", 2, "string", args.get(1)))
+        })?;
+        let catalog = self.lookup(Value::Table(self.registry), bytes("_CLIBS"))?;
+        // Only explicit package openers install the C library registry.
+        #[cfg(feature = "c-host")]
+        let optional = self.peer.is_none();
+        #[cfg(not(feature = "c-host"))]
+        let optional = true;
+        let registered = if optional && catalog == Value::Nil {
+            false
+        } else {
+            match self.lookup(catalog, path)? {
+                Value::UpvalueId(id) => id != 0,
+                Value::Userdata(_) => true,
+                _ => false,
+            }
+        };
+        if registered && init.first() == Some(&b'*') {
+            return Ok(vec![Value::Bool(true)]);
+        }
+        Ok(vec![
+            Value::Nil,
+            bytes("dynamic libraries not enabled; check your Lua installation"),
+            bytes(if registered { "init" } else { "absent" }),
+        ])
     }
 
     pub(super) fn search_path(&mut self, args: Values) -> Result<Values> {
@@ -277,9 +320,36 @@ impl Lua {
         }
     }
 
-    pub(super) fn require_module(&mut self, name: Value) -> Result<Values> {
+    fn require_slot(&mut self, value: Value) -> super::Slot {
+        let slot = Rc::new(RefCell::new(value));
+        self.roots.slot(&slot);
+        if let Some(frame) = self.debug_state.locals.last_mut() {
+            frame.materialize();
+            Rc::make_mut(&mut frame.bindings).push((Rc::from("(C temporary)"), slot.clone()));
+        }
+        slot
+    }
+
+    // ll_require keeps the entire checked argument in slot 1. Its C
+    // string view, truncated at NUL, is the cache key and searcher input.
+    pub(super) fn require_argument(&mut self, name: &Value, args: &[Value]) -> super::Slot {
+        let value = match args.first() {
+            Some(v @ Value::Bytes(_)) => v.clone(),
+            _ => name.clone(),
+        };
+        self.require_slot(value)
+    }
+
+    pub(super) fn require_module(&mut self, args: &[Value]) -> Result<Values> {
+        let name = self.module_name("require", args.first())?;
+        let argument = self.require_argument(&name, args);
         let [package, _, loaded] = self.modules;
-        self.require_from(|| Value::Table(package), Value::Table(loaded), name)
+        self.require_from(
+            || Value::Table(package),
+            Value::Table(loaded),
+            name,
+            argument,
+        )
     }
 
     pub(super) fn require_from(
@@ -287,11 +357,9 @@ impl Lua {
         package: impl FnOnce() -> Value,
         loaded: Value,
         name: Value,
+        argument: super::Slot,
     ) -> Result<Values> {
-        let Value::Bytes(ref text) = name else {
-            return Err("module name must be a string".into());
-        };
-        self.roots.value(&loaded);
+        let cache = self.require_slot(loaded.clone());
         let cached = self.lookup(loaded.clone(), name.clone())?;
         if truth(&cached) {
             return Ok(vec![cached]);
@@ -301,10 +369,49 @@ impl Lua {
         let Value::Table(searchers) = self.lookup(package(), bytes("searchers"))? else {
             return Err(self.caller_location("'package.searchers' must be a table".into()));
         };
-        self.roots.value(&Value::Table(searchers));
+        let searchers = self.require_slot(Value::Table(searchers));
+        let marker = self.require_slot(Value::Nil);
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        let token = self.host_search_start()?;
+        #[cfg(not(all(feature = "c-host", target_os = "linux")))]
+        let token: Option<Value> = None;
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        let hosted = token.is_some();
+        marker.replace(match token {
+            Some(id) => id,
+            None => self.upvalue_ids.get(&marker)?,
+        });
+        let mut frame = Require {
+            argument,
+            loaded: cache,
+            searchers,
+            marker,
+            #[cfg(all(feature = "c-host", target_os = "linux"))]
+            hosted,
+            #[cfg(all(feature = "c-host", target_os = "linux"))]
+            promoted: false,
+        };
+        let result = self.find_loader(name, &mut frame);
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if hosted {
+            Self::host_search_end()?;
+            if frame.promoted {
+                return self.unwind(vec![frame.marker], result);
+            }
+        }
+        result
+    }
+
+    fn find_loader(&mut self, name: Value, frame: &mut Require) -> Result<Values> {
+        let Value::Bytes(ref text) = name else {
+            return Err("module name must be a string".into());
+        };
         let mut reasons = Vec::new();
         for index in 1.. {
             self.tick()?;
+            let Value::Table(searchers) = *frame.searchers.borrow() else {
+                return Err("table expected".into());
+            };
             let searcher = self.get(searchers, Value::Int(index));
             if searcher == Value::Nil {
                 break;
@@ -312,32 +419,53 @@ impl Lua {
             let found = self.call(searcher, vec![name.clone()])?;
             match at(&found, 0) {
                 func @ (Value::Function(_) | Value::Native(_)) => {
-                    let data = at(&found, 1);
-                    self.roots.value(&data);
-                    let result = self.call(func, vec![name.clone(), data.clone()])?;
+                    let data = self.require_slot(at(&found, 1));
+                    // Drop the cell borrows before callbacks. The loader may
+                    // change its caller's slots independently of its arguments.
+                    let args = vec![frame.argument.borrow().clone(), data.borrow().clone()];
+                    let result = self.call(func, args)?;
                     let value = at(&result, 0);
+                    let loaded = || frame.loaded.borrow().clone();
                     if value != Value::Nil {
-                        self.assign_value(loaded.clone(), Key::shared(text.clone()), value)?;
+                        self.assign_value(loaded(), Key::shared(text.clone()), value)?;
                     }
-                    let mut module = self.lookup(loaded.clone(), name.clone())?;
+                    let mut module = self.lookup(loaded(), name.clone())?;
                     if module == Value::Nil {
                         module = Value::Bool(true);
-                        self.assign_value(loaded, Key::shared(text.clone()), module.clone())?;
+                        self.assign_value(loaded(), Key::shared(text.clone()), module.clone())?;
                     }
-                    return Ok(vec![module, data]);
+                    // The last two slots rotate into the return transfer.
+                    if let Some(locals) = self.debug_state.locals.last_mut() {
+                        Rc::make_mut(&mut locals.bindings).pop();
+                    }
+                    return Ok(vec![module, data.borrow().clone()]);
                 }
                 reason @ (Value::Bytes(_) | Value::Int(_) | Value::Float(_)) => {
+                    #[cfg(all(feature = "c-host", target_os = "linux"))]
+                    if frame.hosted {
+                        self.host_search_step(&frame.marker, &mut frame.promoted, Some(reason))?;
+                        continue;
+                    }
                     reasons.extend_from_slice(b"\n\t");
                     reasons.extend_from_slice(&super::render(&reason));
                 }
                 _ => {}
             }
         }
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if frame.hosted {
+            self.host_search_step(&frame.marker, &mut frame.promoted, None)?;
+        }
+        let message = frame.marker.borrow();
+        let reasons = match &*message {
+            Value::Bytes(text) => text.as_slice(),
+            _ => &reasons,
+        };
         let mut error = self.error_location(1).unwrap_or_default();
         error.extend_from_slice(b"module '");
         error.extend_from_slice(text);
         error.extend_from_slice(b"' not found:");
-        error.extend_from_slice(crate::stdlib::option_name(&reasons));
+        error.extend_from_slice(crate::stdlib::option_name(reasons));
         self.raise(Value::bytes(error))
     }
 }
@@ -419,6 +547,49 @@ mod tests {
                 assert(not ok and err == expected, err)
             end
             local entries = package.searchers
+            do
+                local cache={}
+                local loader=function(name,data)
+                    assert(name=="later" and data==41)
+                    local n,v=debug.getlocal(2,5)
+                    assert(n=="(C temporary)" and v==41 and debug.getlocal(2,6)==nil)
+                    assert(debug.setlocal(2,2,cache)=="(C temporary)")
+                    assert(debug.setlocal(2,5,{x=56})=="(C temporary)")
+                    collectgarbage()
+                    return 73
+                end
+                local nextset={[2]=function(k)
+                    assert(k=="fresh")
+                    local n,v=debug.getlocal(2,4)
+                    assert(n=="(C temporary)" and type(v)=="userdata")
+                    return loader,41
+                end}
+                package.searchers={function(k)
+                    assert(k=="fresh")
+                    local n,v=debug.getlocal(2,1)
+                    assert(n=="(C temporary)" and v=="fresh\0tail")
+                    n,v=debug.getlocal(2,2)
+                    assert(n=="(C temporary)" and v==package.loaded)
+                    n,v=debug.getlocal(2,3)
+                    assert(n=="(C temporary)" and v==package.searchers)
+                    n,v=debug.getlocal(2,4)
+                    assert(n=="(C temporary)" and type(v)=="userdata" and debug.getlocal(2,5)==nil)
+                    assert(debug.setlocal(2,1,"later")=="(C temporary)")
+                    assert(debug.setlocal(2,3,nextset)=="(C temporary)")
+                    collectgarbage()
+                    return "miss"
+                end}
+                local v,d=require("fresh\0tail", "discarded")
+                assert(v==73 and d.x==56 and cache.fresh==73 and package.loaded.fresh==nil)
+                package.searchers={function(k) return function(name) return name end end}
+                assert(require("raw\0suffix")=="raw\0suffix" and package.loaded.raw=="raw\0suffix")
+                assert(require(53)=="53")
+            end
+            package.searchers = entries
+            local value, why, kind = package.loadlib("unavailable", "*")
+            assert(value == nil and kind == "absent")
+            assert(why == "dynamic libraries not enabled; check your Lua installation")
+            fail("bad argument #2 to 'package.loadlib' (string expected, got no value)", package.loadlib, "x")
             fail("bad argument #1 to 'require' (string expected, got no value)", require)
             fail("bad argument #1 to 'package.searchpath' (string expected, got boolean)", package.searchpath, false, "")
             fail("bad argument #2 to 'package.searchpath' (string expected, got no value)", package.searchpath, "x")

@@ -239,7 +239,7 @@ verus! {
             &&& done.dom()==saved.dom()
             &&& saved.dom().contains(b) ==> done[b]==child
             &&& forall |k:usize| saved.dom().contains(k) && k!=b ==>
-                #[trigger] done[k]==edits[k]
+                done[k]==#[trigger] edits[k]
         }),
     {
         let rest=edits.remove(a);

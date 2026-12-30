@@ -218,7 +218,14 @@ The checker guards the C array extent and registration sites.
 A separate sequence model shows that two package openers allocate
 five distinct cells apiece with matching entry addresses and independent
 package references. Cloning then redirecting one cell leaves its alias
-and all other cells unchanged. This assumes fresh function identities,
+and all other cells unchanged. A cache-hit projection skips the package
+lookup. A miss observes any redirection of the active closure made by
+a cache metamethod. Overwriting a unique target removes that target from
+the projected capture roots. The checker guards the two callback paths
+and the order of cache and upvalue reads. A second projection checks
+EOF cleanup on line iterators. With the post-read flag and owner,
+only an auto-closing iterator at EOF selects a file and it selects the
+current owner. This assumes fresh function identities,
 stable catalog order and successful allocation. It does not prove
 pointer equality, collection, callback execution or registry lookup.
 
@@ -2440,6 +2447,19 @@ allocator and does not cover arbitrary chain lengths or Rust reachability.
 
 ## Debug-library integer arguments
 
+The [protected activation model](handler_frames.rs) checks the order
+of frame identities restored for an error handler and recovery of the
+protected caller prefix after nested attempts. Mixed traces containing
+a rendered-only position and the emergency stack-overflow route stay
+unchanged. The guard checks the runtime transfer against its model
+excerpt. The model also verifies that a finalizer batch starts with
+an empty failure trace, insertion point and overflow site, then restores
+all three for arbitrary callback writes. The guard checks the corresponding
+save and restore blocks. The projection assumes a valid snapshot and
+rooted live slots.
+It does not prove capture completeness, GC reachability, or the
+availability of every failed activation during overflow.
+
 The [frame lookup proof](frame_lookup.rs) relates Lua's reversed levels
 to one-based C frame tokens, including a nested invocation with a changed
 stack depth. It checks the index returned by `lua_getinfo` under the C int
@@ -2447,7 +2467,9 @@ depth bound while the activation remains live. Traceback lookup accounts
 for the optional bottom host frame, a reversed block of failed frames
 and the remaining live frames. Each step of the renderer is in bounds
 and advances, including the skip from the first ten to the final eleven
-frames. The insertion position, source metadata and collected stack
+frames. The full loop projection proves the count and order of all rows
+for any starting level, including one beyond the stack. The insertion
+position, source metadata and collected stack
 contents are inputs. The proof does not establish frame identity after
 a return and subsequent stack reuse. Lua fixtures exercise both sides
 of the 22-row threshold on suspended threads.
@@ -2554,6 +2576,34 @@ owner entry all retain the original sequence. A present row selects
 the current sequence even when it is empty. Source checks also pin
 the register operand used at the four indexed access sites. The
 projection assumes valid shared cell identities and hash-map invariants.
+
+The publication proof relates the concrete hash map insertion and
+removal to the model's override updates. Given checked indices, the
+source identity at the destination and preservation of the remaining
+cells, the proof connects the new row to the canonical heap and all
+existing frames. The checker guards the two backend writes and their
+publication order. Resolving names, compiling lexical frames and
+copy-on-write allocation still supply the row premises.
+
+### Line iterator capacity
+
+[line_fields.rs](line_fields.rs) checks every signed 32-bit generator
+count after C integer conversion. Nonpositive counts select a default
+line. The control argument, formats, results, private function position
+and minimum stack reserve must fit the absolute Lua stack limit. This
+bound excludes the caller's existing frame usage. It does not establish
+quota acceptance. A missing format becomes nil and fails only when read.
+The host test checks the consumed byte and subsequent EOF independently.
+
+### Host coroutine status
+
+[host_status.rs](host_status.rs) checks the body of `host_lua_status`
+against the decision order in Lua 5.5.1's `auxstatus`. The current
+thread takes precedence over yield and failure. For a healthy peer,
+a live activation takes precedence over a pending entry or nonempty
+public stack. The projection uses only the presence of these values,
+assuming the state, debug frame and public stack maps are current.
+The proof does not establish that every host operation maintains them.
 
 ### Reentrant API calls between threads
 

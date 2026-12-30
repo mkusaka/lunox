@@ -163,8 +163,19 @@ and control flow through callbacks.
   preloaded module caches from the current registry. A cache miss can
   run an `__index` metamethod. If it redirects the closure's package
   upvalue, that same call searches the replacement package.
+  Searchers and loaders can inspect and change the live C temporaries
+  of `require`. The cache and searchers use the name through the first
+  NUL. The loader receives the full checked argument, including any suffix.
+  Each nested search has its own client-side `luaL_Buffer`. Longer error
+  lists promote its placeholder to a closeable userdata allocated by
+  the caller. No buffer pointer crosses into the worker.
   The opener creates or reuses the registry's `_CLIBS` table before
   constructing the module and interns `require` on publication.
+  `package.loadlib` matches Lua's generic build with dynamic loading disabled.
+  A non-null userdata cached under a path in `_CLIBS` satisfies a
+  load-only request. Named symbol lookup reports `init` for such a
+  registration and `absent` for missing entries. The worker never
+  opens the path or dereferences a client pointer.
   The allocator tests reject each closure in turn, collect partially
   built modules and check sparse C closures through 255 upvalues.
   Each math opener creates separate random and seed closures sharing

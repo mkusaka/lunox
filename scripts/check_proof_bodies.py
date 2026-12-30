@@ -19,6 +19,8 @@ KERNELS = [
     ("debug", "debug_indices", "upvalue_replacement"),
     ("bytevm", "fragments/debug_join", "direct_captures"),
     ("bytevm", "joined", "live_upvalues"),
+    ("coroutine", "host_status", "host_lua_status"),
+    ("host_lines", "line_fields", "line_fields"),
     ("locals", "debug_indices", "temporary"),
     ("ops", "fragments/registration", "truth"),
     ("vm", "fragments/registration", "needs_close"),
@@ -1099,13 +1101,27 @@ impl HostStrings {
             return;
         }
         let original = self.pending_error.take();
+        // Finalizer errors are warnings. Keep them out of any enclosing
+        // message handler, including its overflow traceback position.
+        let failed = self.debug_state.failed.take();
+        let failed_at = self.debug_state.failed_at.take();
+        let overflow_site = self.debug_state.overflow_site.take();
         let busy = begin_finalization(&mut self.finalizers.busy, &mut self.debug_state.busy);
         let mut exit = None;
         let mark = self.roots.mark();
         for id in pending.into_iter().rev() {
             self.finalizers.set_registered(id, false);"""
-        if rust.count(dispatch) != 1:
-            raise ValueError("review deferred finalizer retry and reverse dispatch order")
+        restored = """        self.finalizers.busy = false;
+        self.pending_error = original;
+        self.debug_state.failed = failed;
+        self.debug_state.failed_at = failed_at;
+        self.debug_state.overflow_site = overflow_site;
+    }"""
+        if rust.count(dispatch) != 1 or rust.count(restored) != 1:
+            raise ValueError("review deferred finalizer retry, dispatch and handler restoration")
+        batch = rust.split(dispatch, 1)[1].split(restored, 1)[0]
+        if "return" in batch or "?" in batch:
+            raise ValueError("review early exits before handler restoration")
     if name == "pop_mark":
         readers = (ROOT / "src/reader.rs").read_text(encoding="utf8")
         reader_roots = """    pub(super) fn roots(&self) -> impl Iterator<Item = usize> {
@@ -1578,6 +1594,15 @@ impl HostStrings {
                 or rust.count("if library && level == 0 && thread.is_none_or(|id| id == self.threads.current)") != 1
                 or rust.count("if !temporary(index, raw.len(), write, thread.is_some())") != 1):
             raise ValueError("review level-zero debug-library argument selection")
+    if name == "line_fields":
+        host = (ROOT / "src/host_api.rs").read_text(encoding="utf8")
+        if (host.count("const MAX: usize = 1_000_000;") != 1
+                or verus.count("const MAX:usize=1_000_000;") != 1
+                or rust.count("let raw = integer(&n.borrow()).unwrap_or(0) as i32;") != 1
+                or rust.count("let count = line_fields(raw)") != 1
+                or rust.count("args.extend(formats.iter().take(count).map(|v| v.borrow().clone()));") != 1
+                or rust.count("args.resize(count + 1, Nil);") != 1):
+            raise ValueError("review line generator stack limit and field padding")
     if name == "native_handle":
         client = (ROOT / "c-host/client.c").read_text(encoding="utf8")
         library = (ROOT / "src/host_libraries.rs").read_text(encoding="utf8")
@@ -1591,6 +1616,34 @@ impl HostStrings {
                 or library.count("self.package_function(name, table)?;") != 1
                 or library.count('self.package_function("require", table)?;') != 1):
             raise ValueError("review native trampoline extent and closure registration")
+        package = (ROOT / "src/package.rs").read_text(encoding="utf8")
+        capture = """        let table = || cell.borrow().clone();
+        let result = match name {
+            "require" => {
+                let argument = self.require_argument(&module, args);
+                let loaded = self.lookup(Table(self.registry), bytes("_LOADED"))?;
+                self.require_from(table, loaded, module, argument)?
+            }"""
+        miss = """        let cached = self.lookup(loaded.clone(), name.clone())?;
+        if truth(&cached) {
+            return Ok(vec![cached]);
+        }
+        // A registry or cache __index may have redirected require's
+        // upvalue. Resolve it only after the cache miss, like findloader.
+        let Value::Table(searchers) = self.lookup(package(), bytes("searchers"))? else {"""
+        if (library.count(capture) != 1 or package.count(miss) != 1
+                or rust.count("self.call_package(name, &cell, &args)") != 1
+                or rust.count("self.call_package(name, cell, &s.values)?") != 1):
+            raise ValueError("review require's mutable cell and post-cache lookup")
+        lines = (ROOT / "src/host_lines.rs").read_text(encoding="utf8")
+        eof = """        if truth(&auto.borrow()) {
+            // A stdio callback can redirect the iterator during the read.
+            let file = owner.borrow().clone();
+            self.read_io("reader.close", &[file])?;
+        }"""
+        if (lines.count("let [owner, n, auto, formats @ ..] = slots") != 1
+                or lines.count(eof) != 1 or lines.index(eof) < lines.index("self.read_io_inner(")):
+            raise ValueError("review line iterator EOF capture reads")
     if name == "next_upvalue":
         catalog = """        let key = std::rc::Rc::downgrade(slot);
         self.entries.retain(|(s, _)| s.strong_count() > 0);
@@ -1603,6 +1656,22 @@ impl HostStrings {
         if rust.count(catalog) != 1:
             raise ValueError("review upvalue ID liveness filter and token reuse")
     if name == "live_upvalues":
+        debug = (ROOT / "src/debug.rs").read_text(encoding="utf8")
+        publish = "self.upvalue_ids.joined.insert(dest.function, slots);"
+        updates = (
+            "std::rc::Rc::make_mut(f).upvalues[dest.index] = src.slot;",
+            "f.upvalues.clone()",
+            "let mut slots = f.compile_frame()?.upvalues;",
+            "let Some(cell) = slots.get_mut(dest.index) else {",
+            "*cell = src.slot.clone();",
+            "std::rc::Rc::make_mut(f).locals.insert(key.into(), src.slot);",
+            publish,
+        )
+        join = debug.split('"debug.upvaluejoin" => {', 1)[-1].split("return Ok(vec![]);", 1)[0]
+        if (verus.count(publish) != 1 or debug.count(publish) != 1
+                or any(join.count(line) != 1 for line in updates)
+                or [join.index(line) for line in updates] != sorted(join.index(line) for line in updates)):
+            raise ValueError("review joined row publication")
         accesses = (
             "let value = self.live_upvalue(r, b)?.borrow().clone();",
             "self.live_upvalue(r, b)?.replace(r.read(a)?);",
@@ -2153,6 +2222,13 @@ impl HostStrings {
         if coroutine.count(select_base) != 1 or coroutine.count(finish_close) != 1:
             raise ValueError("review base marker selection and activation close order")
         bytevm = (ROOT / "src/bytevm.rs").read_text(encoding="utf8")
+        suspended = """        let (mut stack, outcome) = match self.threads.states.insert(id, State::Active) {
+            Some(State::Suspended(stack)) => (stack, Ok(())),"""
+        reset = "let outcome = self.finish_close(stack, outcome);"
+        frame_close = "let result = vm.unwind(self.closers.values, outcome);"
+        if (coroutine.count(suspended) != 1 or coroutine.count(reset) != 1
+                or coroutine.index(suspended) >= coroutine.index(reset) or bytevm.count(frame_close) != 1):
+            raise ValueError("review suspended reset and remaining frame registrations")
         ordinary = """        let object = error.filter(|_| !clean_exit).map(|msg| {
             let object = pending.cloned().unwrap_or_else(|| bytes(msg));
             Self::protected_error(object)
@@ -2337,7 +2413,7 @@ impl HostStrings {
                     n += skip;
                 }
                 TraceRow::Host => text.extend_from_slice(b"[C]: in ?"),
-                TraceRow::Failed(i) => text.extend_from_slice(&failed[i]),
+                TraceRow::Failed(i) => text.extend_from_slice(&failed[i].text),
                 TraceRow::Live(i) => self.describe_frame(debug, i, &mut text),
             }
             n += 1;
@@ -2680,6 +2756,13 @@ impl HostStrings {
         let mut result = super::bytes("error in error handling");
         let mark = self.roots.mark();
         let base = self.debug_state.stack.len();
+        self.restore_handler_frames();
+        // A suspended protected call already has its original frames live.
+        // It still needs somewhere to collect failures during retries.
+        let temporary = self.debug_state.failed.is_none();
+        if temporary {
+            self.debug_state.failed = Some(Vec::new());
+        }
         self.roots.value(&handler);
         let mut current = initial;
         while let Some((depth, overflow)) = next_handler_depth(current) {
@@ -2693,7 +2776,10 @@ impl HostStrings {
                 self.debug_state.overflow_site = None;
             }
             let before = self.debug_state.stack.len();
-            match self.invoke_scoped(handler.clone(), vec![error], None, true) {
+            let retry = self.debug_state.retry_depth.replace(depth);
+            let attempt = self.invoke_scoped(handler.clone(), vec![error], None, true);
+            self.debug_state.retry_depth = retry;
+            match attempt {
                 Ok(results) => {
                     #[cfg(feature = "c-host")]
                     {
@@ -2711,6 +2797,9 @@ impl HostStrings {
                         frame.materialize();
                         frame.root_for_hook(&mut self.roots);
                     }
+                    // The handler stays live. Restore children above it
+                    // before the next attempt observes the stack.
+                    self.restore_handler_frames();
                     error = self
                         .pending_error
                         .take()
@@ -2724,6 +2813,9 @@ impl HostStrings {
         }
         while self.debug_state.stack.len() > base {
             self.debug_state.pop();
+        }
+        if temporary {
+            self.debug_state.failed = None;
         }
         self.roots.restore(mark);
         self.roots.value(&result);
@@ -3451,6 +3543,7 @@ let method = method?;
             rust = rust.replace("seed = RandomState::new().hash_one(0_u64) as u32;",
                                 "seed = self.next_seed();")
     if name in ("sort_get", "sort_swap", "partition", "sort_range", "identity",
+                "host_lua_status",
                 "value", "sequence_read", "copy_index",
                 "close_metamethod", "protected_error", "set_host_hook", "frame", "mark", "restore", "finish_mark", "batch", "pop_from", "pause_hook", "take_destination",
                 "threshold", "due", "charges_until_due", "forget_wrapper", "truncate", "accept", "complete", "evaluate"):
@@ -3477,6 +3570,19 @@ let method = method?;
     if len(matches) != 1 or dedent(matches[0]) != dedent(body):
         raise ValueError(f"{name} mismatch between src/{module}.rs and verification/{model}.rs")
     print(f"{name} matches")
+
+
+def check_handler_frames():
+    rust = (ROOT / "src/traceback.rs").read_text(encoding="utf8")
+    model = (ROOT / "verification/handler_frames.rs").read_text(encoding="utf8")
+    code = re.findall(r"^    pub\(in crate::vm\) fn restore_handler_frames\(.*?^    \}$", rust, re.M | re.S)
+    projection = re.findall(r"^// BEGIN restore_handler_frames\n(.*?)^// END restore_handler_frames$", model, re.M | re.S)
+    if len(code) != 1 or len(projection) != 1:
+        raise ValueError("expected one handler frame restoration excerpt")
+    excerpt = "\n".join(line.removeprefix("// ") for line in projection[0].splitlines())
+    if dedent(code[0]) != excerpt:
+        raise ValueError("review handler frame ordering, slot roots and cleanup boundary")
+    print("handler activation transfer matches")
 
 
 def check_loaded_name():
@@ -3611,6 +3717,7 @@ def check_register_fragment():
 
 if __name__ == "__main__":
     check_loaded_name()
+    check_handler_frames()
     check_register_fragment()
     for entry in KERNELS:
         check(*entry)

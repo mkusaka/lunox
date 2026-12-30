@@ -749,6 +749,115 @@ static void package_reentry(void) {
     lua_close(L);
 }
 
+/* The placeholder is a real luaL_Buffer during a search, including when
+ * the C searcher invokes another require on the same or a child thread. */
+static int inspect_search(lua_State *L) {
+    lua_Debug ar;
+    assert(lua_getstack(L,1,&ar));
+    assert(!strcmp(lua_getlocal(L,&ar,4),"(C temporary)"));
+    assert(lua_islightuserdata(L,-1));
+    luaL_Buffer *msg=lua_touserdata(L,-1);
+    assert(msg && msg->L==L && msg->b==msg->init.b && msg->size==LUAL_BUFFERSIZE);
+    const char *k=luaL_checkstring(L,1);
+    if (!strcmp(k,"inner")) {
+        assert(msg->n==2 && !memcmp(msg->b,"\n\t",2));
+        lua_pushlightuserdata(L,msg);
+        lua_setglobal(L,"inner_marker");
+    } else {
+        assert(msg->n==9 && !memcmp(msg->b,"\n\tfirst\n\t",9));
+        lua_getglobal(L,"require");
+        lua_pushliteral(L,"inner");
+        lua_call(L,1,1);
+        assert(lua_tointeger(L,-1)==123);
+        assert(lua_getglobal(L,"inner_marker")==LUA_TLIGHTUSERDATA);
+        assert(lua_touserdata(L,-1)!=msg && msg->n==9 && !memcmp(msg->b,"\n\tfirst\n\t",9));
+    }
+    lua_getglobal(L,"module_loader");
+    return 1;
+}
+
+static void package_frames(void) {
+    Ledger ledger={0};
+    lua_State *L=lua_newstate(tracked_alloc,&ledger,1);
+    assert(L);
+    luaL_openlibs(L);
+    lua_pushcfunction(L,inspect_search);
+    lua_setglobal(L,"inspect_search");
+    assert(luaL_dostring(L,
+        "function module_loader() return 123 end; "
+        "package.searchers={function(k) if k~='inner' then return 'first' end end, inspect_search}; "
+        "assert(coroutine.wrap(function() return require('outer') end)()==123); "
+        "local long=string.rep('!',1400); "
+        "package.searchers={function() return long end,function(k) "
+        "local n,v=debug.getlocal(2,4); assert(n=='(C temporary)' and type(v)=='userdata'); "
+        "assert(getmetatable(v)==debug.getregistry()['_UBOX*']); "
+        "saved_box=v; collectgarbage(); if k=='ok' then return module_loader end end}; "
+        "assert(require('ok')==123); "
+        "local ok,err=pcall(require,'missing'); "
+        "assert(not ok and err==[[module 'missing' not found:]]..'\\n\\t'..long); "
+        "saved_box=nil; collectgarbage(); collectgarbage()"
+    )==LUA_OK);
+    lua_settop(L,0);
+    lua_getglobal(L,"require");
+    lua_pushliteral(L,"denied");
+    ledger.reject_tag=LUA_TUSERDATA;
+    int status=lua_pcall(L,1,1,0);
+    ledger.reject_tag=0;
+    assert(status==LUA_ERRMEM && lua_gettop(L)==1);
+    lua_pop(L,1);
+    assert(luaL_dostring(L,"assert(require('ok')==123)")==LUA_OK);
+    lua_close(L);
+    assert(!ledger.live);
+}
+
+static void package_loadlib(void) {
+    Ledger ledger={0};
+    lua_State *L=lua_newstate(tracked_alloc,&ledger,1);
+    assert(L);
+    luaL_openselectedlibs(L,LUA_GLIBK|LUA_LOADLIBK|LUA_DBLIBK,0);
+    assert(lua_getglobal(L,"package")==LUA_TTABLE);
+    assert(lua_getfield(L,1,"loadlib")==LUA_TFUNCTION);
+    lua_pushliteral(L,"missing");
+    lua_pushliteral(L,"*");
+    ledger.reject_tag=LUA_TSTRING;
+    assert(lua_pcall(L,2,3,0)==LUA_ERRMEM);
+    ledger.reject_tag=0;
+    lua_pop(L,2);
+    /* Use the generic build. The entries are opaque registration tokens;
+     * no dynamic loader receives a pointer or a path. */
+    assert(lua_getfield(L,LUA_REGISTRYINDEX,"_CLIBS")==LUA_TTABLE);
+    lua_pushlightuserdata(L,NULL);
+    lua_setfield(L,1,"null");
+    lua_pushlightuserdata(L,&ledger);
+    lua_setfield(L,1,"light");
+    lua_newuserdatauv(L,8,0);
+    lua_setfield(L,1,"full");
+    lua_setglobal(L,"catalog");
+    assert(luaL_dostring(L,
+        "local msg='dynamic libraries not enabled; check your Lua installation'; "
+        "for _,path in ipairs{'missing','null','light','full'} do "
+        "local known=path=='light' or path=='full'; "
+        "local ok,why,kind=package.loadlib(path,'fn'); "
+        "assert(ok==nil and why==msg and kind==(known and 'init' or 'absent')); "
+        "if known then assert(package.loadlib(path..'\\0tail','*extra')==true) "
+        "else assert(package.loadlib(path,'*')==nil) end end; "
+        "local calls=0;setmetatable(catalog,{__index=function(t,k) "
+        "calls=calls+1; collectgarbage(); return t.full end}); "
+        "assert(package.loadlib('fresh','*')==true and calls==1); "
+        "local ok,err=pcall(package.loadlib); "
+        "assert(not ok and err==[[bad argument #1 to 'package.loadlib' (string expected, got no value)]]); "
+        "ok,err=pcall(package.loadlib,'fresh'); "
+        "assert(not ok and err==[[bad argument #2 to 'package.loadlib' (string expected, got no value)]]); "
+        "assert(calls==1); "
+        "local weak=setmetatable({catalog.full},{__mode='v'}); "
+        "catalog.full=nil; collectgarbage(); collectgarbage(); assert(weak[1]==nil); "
+        "debug.getregistry()._CLIBS=nil; ok,err=pcall(package.loadlib,'x','*'); "
+        "assert(not ok and err=='attempt to index a nil value')"
+    )==LUA_OK);
+    lua_close(L);
+    assert(!ledger.live);
+}
+
 static void package_closures(void) {
     Ledger ledger={0};
     lua_State *L=lua_newstate(tracked_alloc,&ledger,1);
@@ -823,6 +932,8 @@ static void package_closures(void) {
 static void fresh_library_quotas(void) {
     closure_quotas();
     package_reentry();
+    package_frames();
+    package_loadlib();
     package_closures();
     metatable_capacity();
     io_quotas();

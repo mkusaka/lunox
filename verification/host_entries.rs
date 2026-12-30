@@ -90,4 +90,74 @@ verus! {
             assert(cloned[j]==cells[j]);
         }
     }
+
+    // Project the live cell table after the registry and cache lookups.
+    // A truthy cache hit bypasses the package table completely.
+    spec fn search_table(after: Seq<Capture>, caller:int, hit:bool) -> Option<usize>
+        recommends 0<=caller<after.len(),
+    {
+        if hit {None} else {Some(after[caller].target)}
+    }
+
+    spec fn captured(cells: Seq<Capture>, package:usize) -> bool {
+        exists |j:int| 0<=j<cells.len() && (#[trigger] cells[j]).target==package
+    }
+
+    // The cache metamethod can update the active cell or another one.
+    // A clone with the same C entry still owns a distinct cell.
+    proof fn cache_update(cells:Seq<Capture>, caller:int, changed:int,
+                          target:usize, hit:bool)
+        requires 0<=caller<cells.len(), 0<=changed<cells.len(),
+        ensures ({
+            let after=redirect(cells,changed,target);
+            let selected=search_table(after,caller,hit);
+            &&& selected.is_none()==hit
+            &&& !hit ==> selected==Some(if caller==changed {target} else {cells[caller].target})
+            &&& !hit ==> captured(after,selected.unwrap())
+            &&& after[caller].entry==cells[caller].entry
+        }),
+    {
+        let after=redirect(cells,changed,target);
+        if !hit {
+            let package=search_table(after,caller,hit).unwrap();
+            assert(after[caller].target==package);
+            assert(captured(after,package));
+        }
+    }
+
+    // If the replaced value was unique, no capture keeps the old package
+    // alive. Other roots and the timing of a collection are separate.
+    proof fn last_capture(cells:Seq<Capture>, caller:int,target:usize)
+        requires
+            0<=caller<cells.len(), cells[caller].target!=target,
+            forall |j:int| 0<=j<cells.len() && j!=caller ==>
+                (#[trigger] cells[j]).target!=cells[caller].target,
+        ensures
+            !captured(redirect(cells,caller,target),cells[caller].target),
+    {
+        let after=redirect(cells,caller,target);
+        assert forall |j:int| 0<=j<after.len() implies
+            (#[trigger] after[j]).target!=cells[caller].target by {
+            if j!=caller {assert(after[j]==cells[j]);}
+        }
+    }
+
+    // A line iterator reads from the entry target. EOF cleanup instead
+    // uses the current owner and auto-close flag after a stdio callback.
+    spec fn cleanup(cells:Seq<Capture>, i:int, auto:bool, eof:bool) -> Option<usize>
+        recommends 0<=i<cells.len(),
+    {
+        if auto && eof {Some(cells[i].target)} else {None}
+    }
+
+    proof fn iterator_update(cells:Seq<Capture>, i:int, target:usize,
+                             auto:bool, eof:bool)
+        requires 0<=i<cells.len(),
+        ensures ({
+            let closed=cleanup(redirect(cells,i,target),i,auto,eof);
+            &&& closed.is_some()==(auto && eof)
+            &&& closed.is_some() ==> closed.unwrap()==target
+            &&& cells[i].target!=target ==> closed!=Some(cells[i].target)
+        }),
+    {}
 }

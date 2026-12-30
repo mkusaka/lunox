@@ -235,5 +235,74 @@ impl Lua {
         // END RUST
     }
 }
+// Both backends construct the replacement vector before publication.
+// Map the concrete insertion to the same update used by join(), even
+// when the old row was absent or its cells already aliased the source.
+struct Destination {function:usize}
+
+impl Lua {
+    fn publish(&mut self, dest:Destination, slots:Vec<Slot>)
+        requires hash_map_inv(&old(self).upvalue_ids.joined),
+        ensures
+            hash_map_inv(&final(self).upvalue_ids.joined),
+            final(self).upvalue_ids.joined@==old(self).upvalue_ids.joined@.insert(dest.function,slots),
+    {
+        broadcast use {group_hash_axioms,vstd::laws_eq::group_laws_eq};
+        self.upvalue_ids.joined.insert(dest.function, slots);
+    }
+}
+
+proof fn project_update(rows:Map<usize,Vec<Slot>>,catalog:Catalog,id:usize,slots:Vec<Slot>)
+    requires projects(rows,catalog),
+    ensures
+        projects(rows.insert(id,slots),catalog.insert(id as nat,identities(slots@))),
+        projects(rows.remove(id),catalog.remove(id as nat)),
+{
+    let next=rows.insert(id,slots);
+    let after=catalog.insert(id as nat,identities(slots@));
+    assert forall |i:usize| true implies ({
+        &&& #[trigger] next.dom().contains(i)==after.dom().contains(i as nat)
+        &&& next.dom().contains(i) ==> identities(next[i]@)==after[i as nat]
+    }) by {
+        assert(rows.dom().contains(i)==catalog.dom().contains(i as nat));
+        if i!=id {assert(i as nat!=id as nat);}
+    }
+    let left=rows.remove(id);
+    let rest=catalog.remove(id as nat);
+    assert forall |i:usize| true implies ({
+        &&& #[trigger] left.dom().contains(i)==rest.dom().contains(i as nat)
+        &&& left.dom().contains(i) ==> identities(left[i]@)==rest[i as nat]
+    }) by {
+        assert(rows.dom().contains(i)==catalog.dom().contains(i as nat));
+        if i!=id {assert(i as nat!=id as nat);}
+    }
+}
+
+// The physical row comes from the backend's resolved, checked operands.
+// It is sufficient to verify the destination cell and the unchanged prefix
+// and suffix. The conclusion refers to the heap, independently of snapshots.
+proof fn after_publish(rows:Map<usize,Vec<Slot>>,catalog:Catalog,heap:Catalog,
+    frames:Seq<super::Frame>,frame:&Frame,k:int,dst:usize,src:usize,a:int,b:int,row:Vec<Slot>)
+    requires
+        projects(rows,catalog),super::agrees(heap,catalog,frames),
+        0<=k<frames.len(),frame.owner==Some(dst),
+        frames[k]==(super::Frame{owner:dst as nat,captured:identities(frame.function.upvalues@)}),
+        heap.dom().contains(dst as nat),heap.dom().contains(src as nat),
+        0<=a<heap[dst as nat].len(),0<=b<heap[src as nat].len(),
+        row.len()==heap[dst as nat].len(),
+        row@[a]==heap[src as nat][b],
+        forall |i:int| 0<=i<row.len() && i!=a ==> #[trigger] row@[i]==heap[dst as nat][i],
+    ensures
+        identities(current(frame,rows.insert(dst,row)))==
+            heap[dst as nat].update(a,heap[src as nat][b]),
+        super::agrees(heap.insert(dst as nat,identities(row@)),
+            catalog.insert(dst as nat,identities(row@)),frames),
+{
+    let expected=heap[dst as nat].update(a,heap[src as nat][b]);
+    assert(identities(row@) =~= expected);
+    project_update(rows,catalog,dst,row);
+    super::join(heap,catalog,frames,dst as nat,src as nat,a,b);
+    matches_resolution(frame,rows.insert(dst,row),catalog.insert(dst as nat,expected),dst);
+}
 }
 }

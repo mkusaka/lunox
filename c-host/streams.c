@@ -213,6 +213,38 @@ static void line_closures(lua_State *L) {
     assert(lua_gettop(L)==2);
     lua_settop(L,0);
     run(L,"assert(source:close()); source=nil");
+    run(L,"source=assert(io.tmpfile()); source:write('a1\\nb2\\nc3\\nd4'); "
+          "source:seek('set'); return source:lines(1)");
+    for (int i=0;i<4;++i) {
+        if (i==0) lua_pushnil(L);
+        else if (i==1) lua_pushnumber(L,1.5);
+        else if (i==2) lua_pushinteger(L,4294967296LL);
+        else lua_pushliteral(L,"1");
+        assert(lua_setupvalue(L,1,2));
+        lua_pushvalue(L,1);
+        lua_call(L,0,1);
+        const char *expected[]={"a1","b2","c3","d"};
+        assert(!strcmp(lua_tostring(L,-1),expected[i]));
+        lua_pop(L,1);
+    }
+    /* Increasing the count exposes missing upvalues as nil, only
+     * after prior reads succeed. A short read may instead hit EOF. */
+    lua_pushinteger(L,2);
+    assert(lua_setupvalue(L,1,2));
+    lua_pushvalue(L,1);
+    assert(lua_pcall(L,0,1,0)==LUA_ERRRUN);
+    assert(!strcmp(lua_tostring(L,-1),"bad argument #3 to '?' (string expected, got nil)"));
+    lua_pop(L,1);
+    lua_pushvalue(L,1);
+    lua_call(L,0,LUA_MULTRET);
+    assert(lua_gettop(L)==1);
+    lua_pushinteger(L,1000001);
+    assert(lua_setupvalue(L,1,2));
+    lua_pushvalue(L,1);
+    assert(lua_pcall(L,0,1,0)==LUA_ERRRUN);
+    assert(!strcmp(lua_tostring(L,-1),"stack overflow (too many arguments)"));
+    lua_pop(L,2);
+    run(L,"assert(source:close()); source=nil");
 }
 
 typedef struct {

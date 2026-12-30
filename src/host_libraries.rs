@@ -33,8 +33,9 @@ impl Lua {
         let table = || cell.borrow().clone();
         let result = match name {
             "require" => {
+                let argument = self.require_argument(&module, args);
                 let loaded = self.lookup(Table(self.registry), bytes("_LOADED"))?;
-                self.require_from(table, loaded, module)?
+                self.require_from(table, loaded, module, argument)?
             }
             "package.preloader" => {
                 let preload = self.lookup(Table(self.registry), bytes("_PRELOAD"))?;
@@ -50,6 +51,61 @@ impl Lua {
         #[cfg(target_os = "linux")]
         self.host_native_result(name, &result)?;
         Ok(result)
+    }
+
+    // The client enters a nested exchange with a stack-local luaL_Buffer.
+    // No pointer crosses the channel. Even a failing search must acknowledge
+    // that exchange before propagating its error to the calling API frame.
+    #[cfg(target_os = "linux")]
+    pub(in crate::vm) fn host_search_start(&mut self) -> Result<Option<Value>> {
+        if !CHANNEL.with(|ch| ch.get().is_some()) {
+            return Ok(None);
+        }
+        let tid = i64::try_from(self.threads.current).map_err(|_| "invalid search thread")?;
+        send(Reply::Search, tid, &[])?;
+        let (op, id, b, data) = receive().map_err(|e| e.to_string())?;
+        if op != "findloader" || id > 0 || b != 0 || !data.is_empty() {
+            return Err("invalid search buffer".into());
+        }
+        if id == 0 {
+            self.host_quota_error()?;
+        }
+        Ok(Some(UpvalueId(id as u64)))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(in crate::vm) fn host_search_end() -> Result<()> {
+        send(Reply::Done, 0, &[])
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(in crate::vm) fn host_search_step(
+        &mut self,
+        marker: &super::super::Slot,
+        promoted: &mut bool,
+        reason: Option<Value>,
+    ) -> Result<()> {
+        let finish = reason.is_none();
+        let mut stack = ApiStack::new(&[], vec![marker.borrow().clone()])?;
+        stack.registry = Table(self.registry);
+        stack.values.extend(reason);
+        let closing = if *promoted { vec![1] } else { vec![] };
+        let mut response = FileReply {
+            marker: false,
+            name: "searchstep",
+            received: None,
+        };
+        send(Reply::SearchStep, i64::from(finish), &[])?;
+        self.host_run(&mut stack, closing, Some(&mut response))?;
+        let saved = at(&stack.values, 0);
+        *promoted = matches!(saved, Userdata(_));
+        marker.replace(saved);
+        match response.received {
+            Some((0, 0, data)) if data.is_empty() && stack.values.len() == 1 => Ok(()),
+            Some((4, 0, data)) if data.is_empty() => self.host_quota_error(),
+            Some((2, 0, data)) if data.is_empty() => self.raise(stack.get(-1)).map(|_| ()),
+            _ => Err("invalid search step".into()),
+        }
     }
 
     fn library_table(&mut self, fields: usize) -> Result<usize> {

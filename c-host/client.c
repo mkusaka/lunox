@@ -723,9 +723,41 @@ static void pointer_reply(lua_State *L,int64_t id,unsigned tag);
 
 typedef struct { char *bytes; size_t size; } TextTarget;
 
-static int64_t exchange_into(lua_State *L, const char *op, int64_t a, int64_t b,
+static void search_scope(lua_State *L,int64_t tid);
+
+/* A searcher's error message is already on the VM stack. Reuse the
+ * auxiliary operations, including their userdata and quota handling.
+ * A failed operation must reply before unwinding the outer exchange. */
+static void search_step(lua_State *L,luaL_Buffer *msg,int finish) {
+    if (!msg || msg->L!=L) abort();
+    jmp_buf scope,*previous=L->handler;
+    L->handler=&scope;
+    volatile int64_t status=0;
+    switch (setjmp(scope)) {
+    case 0:
+        if (finish) {
+            if (msg->n<2) abort();
+            luaL_buffsub(msg,2);
+            luaL_pushresult(msg);
+        } else {
+            luaL_addvalue(msg);
+            luaL_addstring(msg,"\n\t");
+        }
+        break;
+    case 4: status=LUA_ERRMEM;break;
+    default: status=LUA_ERRRUN;break;
+    }
+    L->handler=previous;
+    unsigned char reply[40]="searchstep";
+    int64_t code=status;
+    memcpy(reply+16,&code,8);
+    if (!transfer(L->fd,reply,sizeof(reply),1)) abort();
+}
+
+static int64_t exchange_scope(lua_State *L, const char *op, int64_t a, int64_t b,
                              const char *data, size_t len, const char *name, const char *mode,
-                             const FixedInput *fixed_input, const TextTarget *target) {
+                             const FixedInput *fixed_input, const TextTarget *target,
+                             luaL_Buffer *search) {
     PendingResize pending={0};
     ReadBox *read_box=NULL;
     size_t read_used=0;
@@ -735,7 +767,7 @@ static int64_t exchange_into(lua_State *L, const char *op, int64_t a, int64_t b,
     if (!load_fits(len,namesize,modesize,LUNOX_PAYLOAD_LIMIT)) client_oom(L);
     if (strlen(op) >= 16) abort();
 retry_request:
-    send_context(L,L->tid);
+    if (!search) send_context(L,L->tid);
     memcpy(header,op,strlen(op));
     int64_t words[] = {a,b,(int64_t)(len+namesize+modesize)};
     memcpy(header+16,words,sizeof(words));
@@ -883,6 +915,14 @@ retry_request:
             } else result=finish_read(L,&read_box,(size_t)n);
             memcpy(reply+16,&result,8);
             if (!transfer(L->fd,reply,sizeof(reply),1)) abort();
+            continue;
+        }
+        if (status == LX_SEARCH) {
+            search_scope(L,value);
+            continue;
+        }
+        if (status == LX_SEARCH_STEP) {
+            search_step(L,search,(int)value);
             continue;
         }
         if (status == LX_PRINT) {
@@ -1136,6 +1176,32 @@ retry_request:
         if (status != LX_DONE) lua_error(L);
         return value;
     }
+}
+
+/* Keep a real inline luaL_Buffer alive for the nested search. Its
+ * address stays in the pointer catalog, including across recursion.
+ * The worker acknowledges completion on both success and failure. */
+static void search_scope(lua_State *L,int64_t tid) {
+    luaL_Buffer msg;
+    lua_State *active=try_thread_state(L,tid);
+    int64_t token=active ? try_pointer_handle(active,&msg) : 0;
+    if (!token) {
+        unsigned char reply[40]="findloader";
+        if (!transfer(L->fd,reply,sizeof(reply),1)) abort();
+        return;
+    }
+    msg.L=active;
+    msg.b=msg.init.b;
+    msg.size=sizeof(msg.init.b);
+    msg.n=2;
+    memcpy(msg.b,"\n\t",2);
+    exchange_scope(active,"findloader",token,0,NULL,0,NULL,NULL,NULL,NULL,&msg);
+}
+
+static int64_t exchange_into(lua_State *L, const char *op, int64_t a, int64_t b,
+                             const char *data, size_t len, const char *name, const char *mode,
+                             const FixedInput *fixed_input, const TextTarget *target) {
+    return exchange_scope(L,op,a,b,data,len,name,mode,fixed_input,target,NULL);
 }
 
 static int64_t exchange(lua_State *L, const char *op, int64_t a, int64_t b,
@@ -1712,6 +1778,8 @@ static int64_t try_pointer_handle(lua_State *L,void *p) {
 }
 
 void lua_pushlightuserdata(lua_State *L,void *p) {
+    /* Zero is neither an upvalue identity nor a pointer catalog entry. */
+    if (!p) { R("push",2,0); return; }
     int64_t handle=try_pointer_handle(L,p);
     if (!handle) client_oom(L);
     R("push",2,handle);

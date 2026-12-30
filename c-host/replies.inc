@@ -45,4 +45,6 @@ enum LunoxReply {
     LX_RESERVE_FINALIZERS = 212,
     LX_WRITE_STRING = 213,
     LX_PRINT = 214,
+    LX_SEARCH = 215,
+    LX_SEARCH_STEP = 216,
 };

@@ -47,7 +47,7 @@ fn next_upvalue(current: u64) -> Option<u64> {
 impl UpvalueIds {
     // Never return a host address. Weak handles do not keep captured values
     // alive and expired identities are not recycled.
-    fn get(&mut self, slot: &Slot) -> Result<Value> {
+    pub(super) fn get(&mut self, slot: &Slot) -> Result<Value> {
         let key = std::rc::Rc::downgrade(slot);
         self.entries.retain(|(s, _)| s.strong_count() > 0);
         if let Some((_, id)) = self.entries.iter().find(|(s, _)| s.ptr_eq(&key)) {
@@ -109,8 +109,9 @@ pub(super) struct DebugState {
     pub(super) locals: Vec<super::locals::Locals>,
     pub(super) names: Vec<Option<CallName>>,
     empty_bindings: Option<super::locals::Bindings>,
-    pub(super) failed: Option<Vec<Vec<u8>>>,
+    pub(super) failed: Option<Vec<FailedFrame>>,
     pub(super) failed_at: Option<usize>,
+    pub(super) retry_depth: Option<usize>,
     // A present empty prefix denotes a native throw.
     pub(super) overflow_site: Option<Vec<u8>>,
     argument_bytes: std::cell::Cell<Option<Box<[u8]>>>,
@@ -182,6 +183,20 @@ impl Position {
             }
         }
     }
+}
+
+// A failed ordinary call can still be inspected by xpcall before
+// protected unwind. Heap-overflow positions carry only rendered text.
+pub(super) struct FailedFrame {
+    text: Vec<u8>,
+    activation: Option<Box<FailedActivation>>,
+}
+
+struct FailedActivation {
+    function: Value,
+    position: Position,
+    locals: super::locals::Locals,
+    name: Option<CallName>,
 }
 
 pub(super) struct SuspendedFrames {

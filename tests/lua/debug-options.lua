@@ -170,4 +170,92 @@ for _,f in ipairs({failed_levels,assert(load(string.dump(failed_levels))),
     assert(load(string.dump(failed_levels,true)))}) do
     assert(coroutine.resume(coroutine.create(f)))
 end
+
+-- The main thread unwinds through host calls, not suspended activations.
+local function inspect_failures(depth)
+    local function fail(n)
+        local marker={n}
+        if n==0 then error("boom",0) end
+        return fail(n-1)+marker[1]
+    end
+    local function handler(msg)
+        if msg~="boom" then return "unexpected nested error" end
+        collectgarbage()
+        if debug.getinfo(2,"f").func~=error then return "throwing callback" end
+        for n=0,depth do
+            local info=debug.getinfo(3+n,"f")
+            if not info or info.func~=fail then return "failed frame" end
+            local _,value=debug.getlocal(3+n,2)
+            if type(value)~="table" or value[1]~=n then return "original local" end
+        end
+        if debug.getinfo(4+depth,"f").func~=xpcall then return "boundary" end
+        if not debug.setlocal(3,2,{99}) then return "missing local" end
+        collectgarbage()
+        local _,updated=debug.getlocal(3,2)
+        if updated[1]~=99 then return "updated local" end
+        local trace=debug.traceback()
+        local _,count=trace:gsub("'error'","")
+        if count~=1 then return "duplicate trace" end
+        return "seen"
+    end
+    local ok,reason=xpcall(fail,handler,depth)
+    assert(not ok and reason=="seen",reason)
+    assert(debug.getinfo(1,"f").func~=fail)
+end
+for _,check_failed in ipairs({inspect_failures,assert(load(string.dump(inspect_failures))),
+    assert(load(string.dump(inspect_failures,true)))}) do
+    check_failed(2)
+    -- Cross the boundary from ordinary calls to heap activations.
+    check_failed(36)
+end
+-- A warning from a finalizer must leave the enclosing xpcall intact.
+local function isolated_finalizer()
+    local touched, calls = false, 0
+    local function drop()
+        setmetatable({}, {__gc = function()
+            local x <close> = setmetatable({}, {__close = function() end})
+            touched = true
+            error("hidden", 0)
+        end})
+    end
+    local ok, msg = xpcall(function()
+        drop()
+        collectgarbage("collect")
+        error("visible", 0)
+    end, function(err)
+        calls = calls + 1
+        return debug.traceback(err)
+    end)
+    assert(touched and not ok and calls == 1 and msg:find("visible", 1, true) == 1)
+    local _, count = msg:gsub("'error'", "")
+    assert(count == 1 and not msg:find("__gc", 1, true), msg)
+end
+isolated_finalizer()
+assert(load(string.dump(isolated_finalizer)))()
+assert(load(string.dump(isolated_finalizer, true)))()
+-- Retrying the same handler preserves the thrower of each attempt.
+local function retry_frames()
+    local function body()
+        error("first", 0)
+    end
+    local function handler(msg)
+        if msg == "first" then error("second", 0) end
+        if msg ~= "second" then return "unexpected retry" end
+        collectgarbage("collect")
+        local expected = {handler, error, handler, error, body, xpcall}
+        for i, f in ipairs(expected) do
+            local info = debug.getinfo(i, "f")
+            if not info or info.func ~= f then return "wrong frame " .. i end
+        end
+        local _, count = debug.traceback():gsub("'error'", "")
+        if count ~= 2 then return "wrong traceback" end
+        return "seen"
+    end
+    local ok, reason = xpcall(body, handler)
+    assert(not ok and reason == "seen", reason)
+end
+retry_frames()
+assert(load(string.dump(retry_frames)))()
+assert(load(string.dump(retry_frames, true)))()
+assert(coroutine.resume(coroutine.create(retry_frames)))
 print("debug options ok")

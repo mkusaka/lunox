@@ -803,6 +803,11 @@ impl Lua {
             return;
         }
         let original = self.pending_error.take();
+        // Finalizer errors are warnings. Keep them out of any enclosing
+        // message handler, including its overflow traceback position.
+        let failed = self.debug_state.failed.take();
+        let failed_at = self.debug_state.failed_at.take();
+        let overflow_site = self.debug_state.overflow_site.take();
         let busy = begin_finalization(&mut self.finalizers.busy, &mut self.debug_state.busy);
         let mut exit = None;
         let mark = self.roots.mark();
@@ -841,6 +846,9 @@ impl Lua {
         self.debug_state.busy = busy;
         self.finalizers.busy = false;
         self.pending_error = original;
+        self.debug_state.failed = failed;
+        self.debug_state.failed_at = failed_at;
+        self.debug_state.overflow_site = overflow_site;
     }
 
     // Only at owning shutdown: no subsequent GC step can inspect the

@@ -604,6 +604,23 @@ impl Frame {
         }
     }
 
+    // Non-yieldable heap recursion shares a single active debug slot.
+    // Reconstruct the same register view as CALL for a failed caller.
+    pub(super) fn failed_locals(&self, pc: usize) -> super::locals::Locals {
+        let mut locals = super::locals::Locals::default();
+        let limit = self
+            .function
+            .proto
+            .code
+            .get(pc)
+            .copied()
+            .map(Instruction)
+            .filter(|ins| matches!(ins.opcode(), Ok(Opcode::Call | Opcode::Tailcall)))
+            .map_or(self.regs.len(), Instruction::a);
+        locals.registers(&self.function, pc, &self.regs, self.varargs.as_ref(), limit);
+        locals
+    }
+
     pub(super) fn last_instruction(&self) -> Option<(Rc<ByteFn>, usize)> {
         Some((self.function.clone(), self.pc.checked_sub(1)?))
     }

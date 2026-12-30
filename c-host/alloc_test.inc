@@ -1647,6 +1647,44 @@ static void move_back_errors(void) {
     }
 }
 
+/* A client can discard the exposed yield result while a protected Lua
+ * error is suspended. Reset skips the active closer and its handler. */
+static void reset_suspended_handler(void) {
+    for (int fail=0;fail<2;++fail) {
+        lua_State *L=luaL_newstate();
+        assert(L);
+        luaL_openselectedlibs(L,LUA_GLIBK|LUA_COLIBK,0);
+        lua_State *t=lua_newthread(L);
+        lua_pushboolean(L,fail);
+        lua_setglobal(L,"fail");
+        assert(luaL_loadstring(t,
+            "calls=0; steps=0; replacement={};"
+            "local function guard(i) return setmetatable({}, {__close=function(_,e) "
+            "  steps=steps+1; assert(steps==i);"
+            "  if i==1 then coroutine.yield(e); error('resumed') "
+            "  elseif i==2 then assert(e==nil); if fail then error(replacement,0) end "
+            "  else assert(e==(fail and replacement or nil)) end end}) end;"
+            "xpcall(function() "
+            "  local a <close> = guard(3); local b <close> = guard(2);"
+            "  local c <close> = guard(1); error({},0) "
+            "end,function(e) calls=calls+1; return {e} end)")==LUA_OK);
+        int n;
+        assert(lua_resume(t,L,0,&n)==LUA_YIELD && n==1 && lua_istable(t,-1));
+        lua_pop(t,1);
+        lua_gc(L,LUA_GCCOLLECT);
+        assert(lua_closethread(t,L)==(fail ? LUA_ERRRUN : LUA_OK));
+        assert(lua_gettop(t)==fail);
+        if (fail) {
+            lua_getglobal(L,"replacement");
+            assert(lua_topointer(L,-1)==lua_topointer(t,1));
+            lua_pop(L,1);
+        }
+        assert(lua_closethread(t,L)==LUA_OK);
+        assert(!luaL_dostring(L,"assert(calls==1 and steps==3)"));
+        lua_close(L);
+    }
+}
+
 static int moved_arguments(lua_State *t,int status,lua_KContext ctx) {
     assert(status==LUA_YIELD && ctx==1);
     assert(lua_gettop(t)==2 && lua_tointeger(t,1)==22 && lua_tointeger(t,2)==77);
@@ -4830,6 +4868,7 @@ static void alloc_test(void) {
     parked_stack_moves();
     move_failed_slots();
     move_back_errors();
+    reset_suspended_handler();
     move_yielded_suffix();
     close_base_slots();
     shutdown_main_stack();

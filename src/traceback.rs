@@ -1,5 +1,8 @@
 //! Render suspended and active threads, preserving failed frames across unwind.
-use super::{DebugState, Lua, Position, Result, Value, at, error_source, render};
+use super::{
+    DebugState, FailedActivation, FailedFrame, Lua, Position, Result, Value, at, error_source,
+    render,
+};
 
 enum TraceRow {
     Gap(usize),
@@ -100,7 +103,7 @@ impl Lua {
                     n += skip;
                 }
                 TraceRow::Host => text.extend_from_slice(b"[C]: in ?"),
-                TraceRow::Failed(i) => text.extend_from_slice(&failed[i]),
+                TraceRow::Failed(i) => text.extend_from_slice(&failed[i].text),
                 TraceRow::Live(i) => self.describe_frame(debug, i, &mut text),
             }
             n += 1;
@@ -108,12 +111,66 @@ impl Lua {
         Ok(Value::bytes(text))
     }
 
+    // Called inside the handler's root mark. Its normal cleanup pops
+    // these restored slots together with any failed recursive handlers.
+    pub(in crate::vm) fn restore_handler_frames(&mut self) {
+        let state = &mut self.debug_state;
+        let Some(trace) = &mut state.failed else {
+            return;
+        };
+        if state.failed_at.is_some() || trace.iter().any(|entry| entry.activation.is_none()) {
+            return;
+        }
+        // Failed frames arrive innermost first. Materialize shared slots
+        // before publishing the frame so a handler can edit a binding,
+        // collect, and inspect the new value again.
+        while let Some(entry) = trace.pop() {
+            let Some(mut frame) = entry.activation else {
+                break;
+            };
+            frame.locals.materialize();
+            frame.locals.root_for_hook(&mut self.roots);
+            self.roots.value(&frame.function);
+            state.stack.push(frame.function);
+            state.positions.push(frame.position);
+            state.locals.push(frame.locals);
+            state.names.push(frame.name);
+        }
+    }
+
+    pub(in crate::vm) fn captures_failures(&self) -> bool {
+        // A retry runs one level deeper than the original protected call.
+        // pcall and finalizers remove the trace for their own dispatch.
+        self.debug_state.retry_depth == Some(self.native_depth)
+            || self.close_handler.as_ref().is_some_and(|h| {
+                h.thread == self.threads.current && h.depth == self.native_depth && !h.transformed
+            })
+    }
+
     pub(in crate::vm) fn record_failed_call(&mut self) {
         if let Some(index) = self.debug_state.stack.len().checked_sub(1) {
             let mut frame = Vec::new();
             self.describe_frame(&self.debug_state, index, &mut frame);
-            if let Some(trace) = &mut self.debug_state.failed {
-                trace.push(frame);
+            let capture = self.captures_failures();
+            let state = &mut self.debug_state;
+            if let Some(trace) = &mut state.failed {
+                let activation = if !state.native_yield && capture {
+                    Some(Box::new(FailedActivation {
+                        function: state.stack[index].clone(),
+                        position: std::mem::replace(
+                            &mut state.positions[index],
+                            Position::Line(-1),
+                        ),
+                        locals: std::mem::take(&mut state.locals[index]),
+                        name: state.names[index].take(),
+                    }))
+                } else {
+                    None
+                };
+                trace.push(FailedFrame {
+                    text: frame,
+                    activation,
+                });
             }
         }
     }
@@ -201,6 +258,7 @@ impl DebugState {
         &mut self,
         frame: &super::super::bytevm::Frame,
         caller: Option<(std::rc::Rc<super::super::bytevm::ByteFn>, usize)>,
+        inspectable: bool,
     ) {
         if let Some(trace) = &mut self.failed
             && let Some((f, pc)) = frame.last_instruction()
@@ -216,7 +274,20 @@ impl DebugState {
                 name,
                 &mut line,
             );
-            trace.push(line);
+            let activation = if inspectable && let Some(id) = frame.owner {
+                Some(Box::new(FailedActivation {
+                    function: Value::Function(id),
+                    position: Position::Byte(f, pc),
+                    locals: frame.failed_locals(pc),
+                    name: name.map(|(key, kind)| (super::Cow::Owned(key.to_owned()), kind)),
+                }))
+            } else {
+                None
+            };
+            trace.push(FailedFrame {
+                text: line,
+                activation,
+            });
         }
     }
 }

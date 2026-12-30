@@ -948,6 +948,7 @@ impl Lua {
                     | "os.date"
                     | "reader.getenv"
                     | "reader.tmpname"
+                    | "package.loadlib"
                     | "package.searchpath"
                     | "package.lua_searcher"
                     | "package.native_searcher"

@@ -136,4 +136,49 @@ verus! {
             TraceRow::Gap(_)=>{},
         }
     }
+    spec fn row_at(r:TraceRow,j:int,count:usize,host:usize,start:usize,failed:usize) -> bool {
+        if count>22 && j==10 {
+            r==TraceRow::Gap((count-22) as usize)
+        } else {
+            let n=if count>22 && j>10 {j+count-22} else {j};
+            denotes(r,count-1-n,host,start,failed)
+        }
+    }
+
+    // Project each emitted line to its originating frame. The renderer
+    // writes bytes instead of allocating this proof-only list.
+    fn project(host:usize,live:usize,start:usize,failed:usize,level:usize) -> (out:Vec<TraceRow>)
+        requires host<=1, start<=live, host+failed+live<=usize::MAX,
+        ensures ({
+            let count=if level>=host+failed+live {0int} else {host+failed+live-level};
+            &&& out.len()==if count>22 {22int} else {count}
+            &&& forall |j:int| 0<=j<out.len() ==>
+                row_at(#[trigger] out@[j],j,count as usize,host,start,failed)
+        }),
+    {
+        let count=(host+failed+live).saturating_sub(level);
+        let mut out=Vec::<TraceRow>::new();
+        let mut n=0usize;
+        while n<count
+            invariant
+                host<=1, start<=live, host+failed+live<=usize::MAX,
+                count==if level>=host+failed+live {0int} else {host+failed+live-level},
+                n<=count, count<=22 || n<=10 || n>=count-11,
+                out.len()==if count>22 && n>10 {n+22-count} else {n as int},
+                forall |j:int| 0<=j<out.len() ==>
+                    row_at(#[trigger] out@[j],j,count,host,start,failed),
+            decreases count-n,
+        {
+            let row=trace_row(count,n,host,start,failed);
+            proof { projection(row,host,start,failed,live,level,n,count); }
+            let ghost j=out.len() as int;
+            if let TraceRow::Gap(skip)=row {
+                n+=skip;
+            }
+            assert(row_at(row,j,count,host,start,failed));
+            out.push(row);
+            n+=1;
+        }
+        out
+    }
 }

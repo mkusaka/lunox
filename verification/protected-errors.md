@@ -42,6 +42,39 @@ three closers with two yields each. The middle closer fails. The test
 checks object identity through collections, exact xpcall invocation
 counts and the final replacement. The same script passes Lua 5.5.1.
 
+The recursive `nested_calls` model covers any representable finite
+nest of protected closers above a caller prefix. Each level pushes its
+own handler and suspended message. After deeper calls have changed the
+pending error, the nearest protected boundary still belongs to that
+level. A successful return restores the saved error and message and
+skips the handler. A replacement consumes the closing activation and
+selects the same level's handler for its fresh error. The model proves
+these results in unwind order and restores the entire caller prefix.
+It treats each replacement as an input and stops before applying the
+handler. It assumes callback frames above each marker have returned.
+
+[The nested yield fixture](../tests/lua/nested-close-yields.lua)
+suspends six nested close methods twice each. It collects after every
+yield and checks object identity and handler counts on success and
+after a replacement in the outer, middle or inner call. A weak observer
+checks that dropping the close method's argument does not collect the
+pending errors before resumption, and that the errors are collectible
+once the coroutine and its calls have been released. The Rust
+coroutine test also runs the fixture after stripping debug information.
+
+The `abandon` proof models `coroutine.close` during a yielding
+error closer. The attempted registration has already been consumed.
+Discarding the suspended marker starts cleanup of the remaining frame
+with no error. The old error reaches only the suspended method. Each
+remaining method receives the latest new failure, if any. This assumes
+no younger activation contributes a cleanup error, a stable snapshot of
+the remaining close targets and no self-reset during cleanup. The source
+checker guards the suspended-state transition, activation traversal and
+handoff of frame registrations. The fixture exercises both successful
+reset and a replacement from a remaining method. The direct C fixture
+`reset_suspended_handler` drops the exposed result, forces collection
+and checks the replacement identity after the reset.
+
 ## Ordinary CLOSE and RETURN
 
 [The pending return proof](fragments/pending.rs) checks

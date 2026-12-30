@@ -171,6 +171,13 @@ impl Lua {
         let mut result = super::bytes("error in error handling");
         let mark = self.roots.mark();
         let base = self.debug_state.stack.len();
+        self.restore_handler_frames();
+        // A suspended protected call already has its original frames live.
+        // It still needs somewhere to collect failures during retries.
+        let temporary = self.debug_state.failed.is_none();
+        if temporary {
+            self.debug_state.failed = Some(Vec::new());
+        }
         self.roots.value(&handler);
         let mut current = initial;
         while let Some((depth, overflow)) = next_handler_depth(current) {
@@ -184,7 +191,10 @@ impl Lua {
                 self.debug_state.overflow_site = None;
             }
             let before = self.debug_state.stack.len();
-            match self.invoke_scoped(handler.clone(), vec![error], None, true) {
+            let retry = self.debug_state.retry_depth.replace(depth);
+            let attempt = self.invoke_scoped(handler.clone(), vec![error], None, true);
+            self.debug_state.retry_depth = retry;
+            match attempt {
                 Ok(results) => {
                     #[cfg(feature = "c-host")]
                     {
@@ -202,6 +212,9 @@ impl Lua {
                         frame.materialize();
                         frame.root_for_hook(&mut self.roots);
                     }
+                    // The handler stays live. Restore children above it
+                    // before the next attempt observes the stack.
+                    self.restore_handler_frames();
                     error = self
                         .pending_error
                         .take()
@@ -215,6 +228,9 @@ impl Lua {
         }
         while self.debug_state.stack.len() > base {
             self.debug_state.pop();
+        }
+        if temporary {
+            self.debug_state.failed = None;
         }
         self.roots.restore(mark);
         self.roots.value(&result);

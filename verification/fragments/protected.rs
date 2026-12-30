@@ -353,3 +353,116 @@ mod ordinary;
 
 #[path = "retry.rs"]
 mod retry;
+
+// Each item describes a protected call made from a suspended close
+// callback. The youngest request is first, so a completed trace can be
+// compared pointwise to its inputs. Transient errors from nested calls
+// may overwrite pending before the next resume.
+verus! {
+struct Pause {
+    resource:Value,
+    method:Option<Value>,
+    error:Value,
+    message:String,
+    handler:Option<Value>,
+    replacement:Option<Value>,
+}
+
+type Reply = (Value,Option<String>,Option<Value>);
+
+spec fn receipt(p:Pause) -> Reply {
+    match p.replacement {
+        Some(raw)=>(raw,None,p.handler),
+        None=>(p.error,Some(p.message),None),
+    }
+}
+
+fn nested_calls(stack:&mut Stack,pauses:&mut Vec<Pause>,pending:&mut Option<Value>)
+    -> (out:Option<Vec<Reply>>)
+    requires old(stack).len()+2*old(pauses).len()<=usize::MAX,
+    ensures
+        final(stack)@==old(stack)@,
+        final(pauses).len()==0,
+        out.is_some(),out.unwrap().len()==old(pauses).len(),
+        forall |i:int| 0<=i<old(pauses).len() ==> #[trigger] out.unwrap()@[i]==receipt(old(pauses)@[i]),
+        old(pauses).len()==0 ==> *final(pending)==*old(pending),
+        old(pauses).len()>0 ==> *final(pending)==Some(receipt(old(pauses)@.last()).0),
+    decreases old(pauses).len(),
+{
+    if pauses.is_empty() {return Some(Vec::new());}
+    let ghost source=pauses@;
+    let item=pauses.pop()?;
+    let index=stack.len();
+    stack.push(Activation::Protected(item.handler,Some(index)));
+    let ghost mark=stack@;
+    let request=suspend_closer(stack,item.method,item.resource,item.error,item.message);
+    let ByteExit::TailCall(method,args)=request;
+    assert(method==target(item.method) && args@==seq![item.resource,item.error]);
+    let ghost parked=stack@;
+    let mut trace=nested_calls(stack,pauses,pending)?;
+    assert(stack@==parked);
+    proof {append(mark,parked.last(),mark.len());}
+    let (at,base)=protected_boundary(stack)?;
+    assert(at==index && base==Some(index));
+    let mut resumed=false;
+    let message=match item.replacement {
+        Some(raw)=>{
+            stack.pop();
+            *pending=Some(raw);
+            None
+        }
+        None=>Some(resume_closer(stack,pending,&mut resumed)?),
+    };
+    assert(stack@==mark);
+    let handler=recovery_handler(&stack[at],resumed);
+    stack.pop();
+    let error=(*pending)?;
+    let ghost before=trace@;
+    trace.push((error,message,handler));
+    assert forall |i:int| 0<=i<source.len() implies #[trigger] trace@[i]==receipt(source[i]) by {
+        if i<before.len() {
+            assert(before[i]==receipt(source.drop_last()[i]));
+        }
+    }
+    Some(trace)
+}
+}
+
+// coroutine.close drops the suspended marker without resuming its
+// original error. Assume no younger frame contributes a cleanup error.
+// The projected frame has one attempted closer and an arbitrary remainder.
+verus! {
+fn abandon(stack:&mut Stack,mut closers:CloseStack,old_error:Value,method:Option<Value>,
+           reports:&[Option<Value>])
+    -> (out:Option<(super::Values,Vec<super::Values>,Option<Value>)>)
+    requires
+        old(stack).len()<usize::MAX,
+        closers.registers.len()==closers.values.len()==reports.len()+1,
+    ensures
+        out.is_some(),final(stack)@==old(stack)@,
+        out.unwrap().0@==seq![closers.values@.last(),old_error],
+        out.unwrap().1.len()==reports.len(),
+        out.unwrap().2==super::carried(None,reports@,reports.len() as int),
+        forall |i:int| 0<=i<reports.len() ==> (#[trigger] out.unwrap().1@[i])@==
+            match super::carried(None,reports@,i) {
+                Some(e)=>seq![closers.values@[reports.len()-1-i],e],
+                None=>seq![closers.values@[reports.len()-1-i]],
+            },
+{
+    let ghost all=closers.values@;
+    let resource=closers.pop_from(0)?;
+    let action=suspend_closer(stack,method,resource,old_error,String::new());
+    let ByteExit::TailCall(_,args)=action;
+    let marker=stack.pop()?;
+    assert(marker is Closing);
+    let (calls,error)=super::unwind_trace(closers.values.as_slice(),reports,None);
+    assert forall |i:int| 0<=i<reports.len() implies (#[trigger] calls@[i])@==
+        match super::carried(None,reports@,i) {
+            Some(e)=>seq![all[reports.len()-1-i],e],
+            None=>seq![all[reports.len()-1-i]],
+        } by {
+        assert(closers.values@[reports.len()-1-i]==all[reports.len()-1-i]);
+    }
+    Some((args,calls,error))
+}
+}

@@ -26,10 +26,17 @@ impl Lua {
         if self.readers.file_type(&file) != Some("file") {
             return Err(self.caller_location("file is already closed".into()));
         }
-        let count = count(integer(&n.borrow())?)?;
-        let formats = formats.get(..count).ok_or("missing line iterator format")?;
-        let mut args = vec![file];
-        args.extend(formats.iter().map(|v| v.borrow().clone()));
+        // io_readline uses lua_tointeger and an int loop bound. An
+        // unconvertible or nonpositive count selects the default line.
+        let raw = integer(&n.borrow()).unwrap_or(0) as i32;
+        let count = line_fields(raw)
+            .ok_or_else(|| self.caller_location("stack overflow (too many arguments)".into()))?;
+        // lua_pushvalue on an absent upvalue yields nil. Keep the full
+        // callback frame, but validate each format only after earlier reads.
+        let mut args = Vec::with_capacity(count + 1);
+        args.push(file);
+        args.extend(formats.iter().take(count).map(|v| v.borrow().clone()));
+        args.resize(count + 1, Nil);
         #[cfg(target_os = "linux")]
         let result = self.read_io_inner(
             "reader.read",
@@ -52,5 +59,19 @@ impl Lua {
             self.read_io("reader.close", &[file])?;
         }
         Ok(vec![])
+    }
+}
+
+// The generator has its control argument and n formats. g_read checks
+// room for n results and LUA_MINSTACK before consuming any input.
+fn line_fields(raw: i32) -> Option<usize> {
+    if raw <= 0 {
+        return Some(0);
+    }
+    let n = raw as usize;
+    if n > (MAX - 2 - 20) / 2 {
+        None
+    } else {
+        Some(n)
     }
 }
