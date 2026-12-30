@@ -64,6 +64,8 @@ typedef struct {
     unsigned char bytes[112];
 } DebugPool;
 
+#include "call_frame.h"
+
 struct lua_State {
     lua_State *main;
     lua_State *next_thread;
@@ -75,8 +77,8 @@ struct lua_State {
     int64_t yield_count, resume_count;
     int64_t continuation;
     jmp_buf *handler;
-    Capacity stack;
-    size_t base_limit;
+    struct { void *data; uint32_t bytes, base_limit; } stack;
+    CallFrame *frames;
     size_t length;
     const char *data;
 };
@@ -223,9 +225,14 @@ static void cancel_continuations(lua_State *L, int64_t after) {
 }
 
 static void release_stack(lua_State *L) {
+    while (L->frames) {
+        CallFrame *frame=L->frames;
+        L->frames=frame->next;
+        client_resize(L,frame,sizeof(*frame),0);
+    }
     if (L->stack.data) {
         client_resize(L,L->stack.data,L->stack.bytes,0);
-        L->stack=(Capacity){0};
+        memset(&L->stack,0,sizeof(L->stack));
     }
 }
 
@@ -406,6 +413,28 @@ static void send_context(lua_State *L,int64_t tid) {
 static int dispatch_hook(lua_State *L, int64_t handle);
 static int foreign_close(lua_State *,int64_t);
 
+#include "shrink_frames.inc"
+
+static CallFrame *enter_frame(lua_State *L,int64_t handle) {
+    CallFrame **slot=&L->frames;
+    size_t depth=1;
+    while (*slot && (*slot)->handler) {
+        slot=&(*slot)->next;
+        depth++;
+    }
+    if (!*slot) {
+        CallFrame *fresh=retry_resize(L,NULL,0,sizeof(*fresh));
+        if (!fresh) client_oom(L);
+        *fresh=(CallFrame){0};
+        *slot=fresh;
+        request(L,"framebytes",depth*sizeof(*fresh),0,NULL,0);
+    }
+    CallFrame *frame=*slot;
+    frame->handler=L->handler;
+    frame->callback=handle;
+    return frame;
+}
+
 static void invoke(lua_State *L, int64_t handle, int resuming) {
     if (!resuming && (handle <= 0 || (uint64_t)handle > shared(L)->count)) abort();
     jmp_buf scope;
@@ -415,21 +444,24 @@ static void invoke(lua_State *L, int64_t handle, int resuming) {
     int previous_hook = L->yieldable_hook;
     int previous_yield = L->hook_yielded;
     L->yieldable_hook = L->hook_yielded = 0;
+    CallFrame *volatile frame=NULL;
     volatile int result = -1;
     switch (setjmp(scope)) {
         case 0:
+            if (!resuming) frame=enter_frame(L,handle);
             if (resuming==-2) result=foreign_close(L,handle);
             else if (resuming<0) result=dispatch_hook(L,handle);
             else if (resuming) {
                 Continuation k=take_k(L,handle);
                 result=k.resume(L,resuming,k.ctx);
-            } else result=shared(L)->callbacks[handle-1](L);
+            } else result=shared(L)->callbacks[frame->callback-1](L);
             break;
         case 1: cancel_continuations(L,checkpoint); break;
         case 4: cancel_continuations(L,checkpoint); result=-5; break;
         case 2: result=L->continuation ? -3 : -2; break;
         case 3: result=-4; break;
     }
+    if (frame) frame->handler=NULL;
     L->handler = previous;
     if (result == 0 && L->hook_yielded) {
         result = -2;
@@ -438,7 +470,10 @@ static void invoke(lua_State *L, int64_t handle, int resuming) {
     L->yieldable_hook = previous_hook;
     L->hook_yielded = previous_yield;
     if (result!=-4) send_context(L,0);
-    unsigned char header[40] = "finish";
+    unsigned char local[40];
+    unsigned char *header=frame ? frame->reply : local;
+    memset(header,0,40);
+    memcpy(header,"finish",6);
     int64_t value = result;
     memcpy(header+16,&value,8);
     if(result==-2 || result==-3) memcpy(header+24,&L->yield_count,8);
@@ -446,7 +481,7 @@ static void invoke(lua_State *L, int64_t handle, int resuming) {
         int64_t len=8;
         memcpy(header+32,&len,8);
     }
-    if (!transfer(L->fd,header,sizeof(header),1)) abort();
+    if (!transfer(L->fd,header,40,1)) abort();
     if(result==-3 && !transfer(L->fd,&L->continuation,8,1)) abort();
 }
 
@@ -1021,15 +1056,15 @@ int lua_checkstack(lua_State *L,int n) {
     size_t limit=0;
     if (!L->handler) limit=1+(size_t)lua_gettop(L)+(size_t)n;
     if (target==1) {
-        if (limit>L->base_limit) L->base_limit=limit;
+        if (limit>L->stack.base_limit) L->stack.base_limit=limit;
         return 1;
     }
     size_t bytes=stack_bytes((size_t)target);
     /* Lua disables emergency collection while stack pointers move. */
     void *data=client_resize(L,L->stack.data,L->stack.bytes,bytes);
     if (!data) return 0;
-    L->stack=(Capacity){data,bytes};
-    if (limit>L->base_limit) L->base_limit=limit;
+    L->stack.data=data; L->stack.bytes=(uint32_t)bytes;
+    if (limit>L->stack.base_limit) L->stack.base_limit=limit;
     if (L->handler) L->callback_growth=1;
     R("stackbytes",bytes,0);
     return 1;
@@ -1244,12 +1279,12 @@ void luaL_unref(lua_State *L,int i,int n) { if(n>=0) R("unref",i,n); }
 static void shrink_callback_stack(lua_State *L) {
     if (L!=owner(L) || L->handler || !L->callback_growth) return;
     size_t top=1+(size_t)lua_gettop(L);
-    size_t target=shrink_slots(stack_slots(L->stack.bytes),top,L->base_limit);
+    size_t target=shrink_slots(stack_slots(L->stack.bytes),top,L->stack.base_limit);
     if (!target) return;
     size_t bytes=stack_bytes(target);
     void *data=client_resize(L,L->stack.data,L->stack.bytes,bytes);
     if (!data) return;
-    L->stack=(Capacity){data,bytes};
+    L->stack.data=data; L->stack.bytes=(uint32_t)bytes;
     L->callback_growth=0;
     R("stackbytes",bytes,0);
 }
@@ -1271,6 +1306,7 @@ int lua_gc(lua_State *L,int op,...) {
     if ((op==LUA_GCCOLLECT && result>=0) || (op==LUA_GCSTEP && result>0)) {
         shrink_copies(owner(L));
         shrink_callback_stack(L);
+        shrink_frames(L);
     }
     return result;
 }

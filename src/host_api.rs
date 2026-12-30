@@ -49,7 +49,7 @@ pub(super) struct Peer {
     streams: std::collections::HashMap<i64, host_random::Stream>,
     patterns: std::collections::HashMap<i64, super::ScalarCallback>,
     thread_handles: std::collections::HashSet<usize>,
-    stack_bytes: std::collections::HashMap<usize, usize>,
+    stack_bytes: std::collections::HashMap<usize, (usize, usize)>,
     // Coroutine and stack prefix beneath a direct host call.
     call_base: (usize, usize),
     identities: std::collections::BTreeMap<super::gc::Object, i64>,
@@ -69,14 +69,18 @@ fn replace_stack(total: u128, bytes: usize) -> u128 {
     total - 720 + bytes as u128
 }
 
+fn replace_thread(total: u128, bytes: usize, frames: usize) -> u128 {
+    replace_stack(total, bytes) + frames as u128
+}
+
 impl Peer {
     // Count all initial stacks, including those without a C handle.
     // A reset can shrink a stack below its initial 40 slots.
     pub(super) fn thread_cost(&self, threads: &super::coroutine::Threads) -> u128 {
         let mut total = thread_baseline(threads.test_count() - 1);
-        for (&id, &bytes) in &self.stack_bytes {
+        for (&id, &(bytes, frames)) in &self.stack_bytes {
             if threads.has_thread(id) {
-                total = replace_stack(total, bytes);
+                total = replace_thread(total, bytes, frames);
             }
         }
         total
@@ -1112,9 +1116,20 @@ impl Lua {
                 }
                 // The client has already committed a successful resize.
                 // Record it before any hook update can raise an error.
-                "stackbytes" => {
+                "stackbytes" | "framebytes" => {
                     let bytes = usize::try_from(a).map_err(|_| "invalid stack size")?;
-                    self.peer.as_mut().unwrap().stack_bytes.insert(id, bytes);
+                    let sizes = self
+                        .peer
+                        .as_mut()
+                        .unwrap()
+                        .stack_bytes
+                        .entry(id)
+                        .or_insert((720, 0));
+                    if op == "stackbytes" {
+                        sizes.0 = bytes;
+                    } else {
+                        sizes.1 = bytes;
+                    }
                     Ok((0, vec![]))
                 }
                 _ if !self.host_poll_hooks()? => Err("not enough memory".into()),

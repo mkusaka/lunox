@@ -124,12 +124,8 @@ pub(crate) fn parse_bounded(
         input: source,
         limit: if allow_deep { 104 } else { 48 },
         deep: false,
-        scopes: vec![FunctionScope {
-            base: 1,
-            hidden_registers: 0,
-            first: 0,
-            captured: HashSet::new(),
-        }],
+        main_scope: FunctionScope::default(),
+        scopes: Vec::new(),
         source: name.clone(),
         tokens: tokens.into_iter(),
         token_lines,
@@ -141,7 +137,7 @@ pub(crate) fn parse_bounded(
         labels: HashMap::new(),
         literals: LiteralPool::default(),
         pending: Vec::new(),
-        bindings: vec![Binding::Local("_ENV".into(), LocalKind::Mutable)],
+        bindings: Vec::new(),
     };
     let block = parser.block()?;
     if parser.peek() != &Token::Eof {
@@ -255,10 +251,13 @@ pub(crate) fn call_fits(hidden: usize, slots: usize, locals: usize) -> bool {
         .is_some_and(|remaining| locals <= remaining)
 }
 
+#[derive(Default)]
 struct FunctionScope {
     base: usize,
     hidden_registers: usize,
     first: u32,
+    // The main _ENV is implicit and has capture number zero. Explicit
+    // bindings use one-based numbers so shadowing retains slot identity.
     captured: HashSet<usize>,
 }
 
@@ -268,6 +267,13 @@ fn capture_start(scopes: &[FunctionScope], index: usize) -> usize {
         n -= 1;
     }
     n
+}
+
+fn capture_route(scopes: &[FunctionScope], binding: Option<usize>) -> (usize, usize) {
+    match binding {
+        Some(index) => (capture_start(scopes, index), index + 1),
+        None => (0, 0),
+    }
 }
 
 // Keep short source chunks out of the hash table. Promote all prior
@@ -307,6 +313,7 @@ impl LiteralPool {
 struct Parser<'a> {
     limit: usize,
     deep: bool,
+    main_scope: FunctionScope,
     scopes: Vec<FunctionScope>,
     input: &'a [u8],
     source: Option<Rc<Vec<u8>>>,
@@ -342,9 +349,7 @@ fn binding_power(op: &str) -> Option<(u8, u8)> {
 
 impl Parser<'_> {
     fn check_locals(&self, extra: usize) -> Parsed<()> {
-        let Some(scope) = self.scopes.last() else {
-            return Ok(());
-        };
+        let scope = self.scopes.last().unwrap_or(&self.main_scope);
         let locals = &self.bindings[scope.base..];
         if locals.len() + extra > 200
             && locals
@@ -365,20 +370,19 @@ impl Parser<'_> {
     // Every intervening function captures the same outer binding. No
     // bookkeeping is needed for the main chunk itself.
     fn check_capture(&mut self, name: &str) -> Parsed<()> {
-        if self.scopes.len() == 1 {
+        if self.scopes.is_empty() {
             return Ok(());
         }
-        let Some(index) = self
+        let binding = self
             .bindings
             .iter()
-            .rposition(|b| matches!(b, Binding::Local(n,_) if n==name))
-        else {
+            .rposition(|b| matches!(b, Binding::Local(n,_) if n==name));
+        if binding.is_none() && name != "_ENV" {
             return Ok(());
-        };
-        let nested = &mut self.scopes[1..];
-        let start = capture_start(nested, index);
-        for scope in nested[start..].iter_mut().rev() {
-            if scope.captured.insert(index) && scope.captured.len() > 255 {
+        }
+        let (start, capture) = capture_route(&self.scopes, binding);
+        for scope in self.scopes[start..].iter_mut().rev() {
+            if scope.captured.insert(capture) && scope.captured.len() > 255 {
                 let first = scope.first;
                 return Err(self.previous_error(&format!(
                     "too many upvalues (limit is 255) in function at line {first}"
@@ -655,6 +659,11 @@ impl Parser<'_> {
                 _ => {}
             }
         }
+        // The implicit main binding predates every declaration. An
+        // explicit local or global _ENV above always takes precedence.
+        if name == "_ENV" {
+            return Ok((false, LocalKind::Mutable));
+        }
         if strict && wildcard.is_none() {
             return Err(self.previous_error(&format!("variable '{name}' not declared")));
         }
@@ -753,10 +762,15 @@ impl Parser<'_> {
             self.bindings.push(Binding::Local(name.clone(), kind));
         }
         let first_jump = self.pending.len();
-        let scope = self.scopes.len() - 1;
-        self.scopes[scope].hidden_registers += hidden;
+        self.scopes
+            .last_mut()
+            .unwrap_or(&mut self.main_scope)
+            .hidden_registers += hidden;
         let body = self.loop_body("end")?;
-        self.scopes[scope].hidden_registers -= hidden;
+        self.scopes
+            .last_mut()
+            .unwrap_or(&mut self.main_scope)
+            .hidden_registers -= hidden;
         for (_, depth, _) in &mut self.pending[first_jump..] {
             *depth = saved;
         }
@@ -1049,8 +1063,10 @@ impl Parser<'_> {
         self.check_jumps()?;
         let scope = self.scopes.pop().expect("function scope");
         let mut captures = Vec::with_capacity(scope.captured.len());
-        for index in scope.captured {
-            if let Binding::Local(name, _) = &self.bindings[index] {
+        for capture in scope.captured {
+            if capture == 0 {
+                captures.push("_ENV".into());
+            } else if let Binding::Local(name, _) = &self.bindings[capture - 1] {
                 captures.push(name.clone());
             }
         }
@@ -1227,7 +1243,7 @@ impl Parser<'_> {
     // large enough to risk overflow. Temporary expressions are checked
     // separately during register lowering.
     fn check_call_registers(&self, slots: usize) -> Parsed<()> {
-        let scope = &self.scopes[self.scopes.len() - 1];
+        let scope = self.scopes.last().unwrap_or(&self.main_scope);
         let live = &self.bindings[scope.base..];
         if !call_fits(scope.hidden_registers, slots, live.len()) {
             let locals = live
@@ -1422,6 +1438,31 @@ mod tests {
             t:test { 1, 2 }
         "#;
         assert!(compile(source).is_ok());
+    }
+
+    #[test]
+    fn main_environment_and_local_shadows_capture_distinct_slots() -> Parsed<()> {
+        crate::Lua::new().run(
+            br#"
+            local root = _ENV
+            local function outer()
+                local function original() return _ENV, print end
+                local _ENV = { print = 42 }
+                local function replacement() return _ENV, print end
+                return original, replacement
+            end
+            local original, replacement = outer()
+            local a, b = original()
+            local c, d = replacement()
+            assert(a == root and b == print and c ~= a and d == 42)
+            for i = 1, 3 do
+                local function nested() return function() return i, _ENV end end
+                local k, env = nested()()
+                assert(k == i and env == root)
+            end
+            "#,
+        )?;
+        Ok(())
     }
 
     #[test]

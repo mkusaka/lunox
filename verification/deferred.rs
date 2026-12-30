@@ -351,14 +351,18 @@ verus! {
     }
     struct State { keys: Fields, values: Values, indexed: bool }
 
+    spec fn deferred_key(k:Key) -> bool {
+        (k is Bytes) || (k is Int)
+    }
+
     spec fn valid(s:State) -> bool {
         unique(s.keys) && s.keys.len() == s.values.len()
-            && (s.indexed || forall|i:int| 0 <= i < s.keys.len() ==> s.keys[i] is Bytes)
+            && (s.indexed || forall|i:int| 0 <= i < s.keys.len() ==> #[trigger] deferred_key(s.keys[i]))
     }
 
     spec fn observe(s:State, query:Key) -> Option<int> {
         if s.indexed { value(s.keys,s.values,query) }
-        else if query is Bytes { read(s.values,scan(s.keys,query)) }
+        else if deferred_key(query) { read(s.values,scan(s.keys,query)) }
         else { None }
     }
 
@@ -367,9 +371,9 @@ verus! {
         ensures observe(s,q) == value(s.keys,s.values,q),
     {
         index_refines_scan(s.keys,q);
-        if !s.indexed && !(q is Bytes) {
+        if !s.indexed && !deferred_key(q) {
             if let Some(i) = scan(s.keys,q) {
-                assert(s.keys[i] is Bytes);
+                assert(deferred_key(s.keys[i]));
                 assert(s.keys[i] == q);
             }
         }
@@ -1167,18 +1171,64 @@ verus! {
             }
         }
     }
+    // BEGIN SPARSE SLOT
+    // fn sparse_slot<'a>(&self, key: &KeyRef<'a>) -> Option<usize> {
+    //     if let Some(map) = self.index.get().filter(|map| !map.is_empty()) {
+    //         let index: &HashMap<KeyRef<'a>, usize> = map;
+    //         return index.get(key).copied();
+    //     }
+    //     if let KeyRef::Int(i) = key {
+    //         return self
+    //             .sparse
+    //             .iter()
+    //             .position(|(k, _)| matches!(k, Key::Int(j) if i == j));
+    //     }
+    //     // Compare the length and first byte before reading either name.
+    //     let KeyRef::Bytes(n) = key else { return None };
+    //     let target = n.as_slice();
+    //     self.sparse.iter().position(|(k, _)| {
+    //         let Key::Bytes(field) = k else { return false };
+    //         let field = field.as_slice();
+    //         field_candidate(field, target) && field == target
+    //     })
+    // }
+    // END SPARSE SLOT
+
+    // BEGIN CONTIGUOUS
+    // pub(super) fn contiguous_len(&self) -> Option<i64> {
+    //     if self.sparse.is_empty() {
+    //         return (self.array.is_empty() || self.live == self.array.len())
+    //             .then_some(self.live as i64);
+    //     }
+    //     if self.unindexed()
+    //         && self.live == self.array.len() + (self.sparse.len() - self.holes)
+    //         && !self
+    //             .sparse
+    //             .iter()
+    //             .any(|(k, _)| matches!(k, Key::Int(i) if *i > 0))
+    //     {
+    //         return Some(self.array.len() as i64);
+    //     }
+    //     None
+    // }
+    // END CONTIGUOUS
+
     // BEGIN BORDER
     // fn len(&self, id: usize) -> i64 {
+    //     let table: &Table = &self.tables[id];
+    //     if let Some(n) = table.contiguous_len() {
+    //         return n;
+    //     }
     //     let mut lo = 0;
-    //     let mut hi = self.tables[id].len() as i64 + 1;
+    //     let mut hi = table.len() as i64 + 1;
     //     // A sparse table can have a value at live_count + 1. Walk down
     //     // to a guaranteed hole before searching for a border.
-    //     while self.tables[id].contains_key(&Key::Int(hi)) {
+    //     while table.contains_key(&Key::Int(hi)) {
     //         hi -= 1;
     //     }
     //     while hi - lo > 1 {
     //         let mid = lo + (hi - lo) / 2;
-    //         if self.tables[id].contains_key(&Key::Int(mid)) {
+    //         if table.contains_key(&Key::Int(mid)) {
     //             lo = mid;
     //         } else {
     //             hi = mid;
@@ -1281,6 +1331,51 @@ verus! {
 
     spec fn raw_len(t:Mixed) -> int {
         border(t,0,gap(t,live(t)+1))
+    }
+
+    spec fn positive_integer(k:Key) -> bool {
+        match k { Key::Int(i) => i>0, _ => false }
+    }
+
+    // Accounting subtracts sparse tombstones, so equality with the
+    // prefix length excludes missing values even after a weak sweep.
+    proof fn contiguous_border(t:Mixed)
+        requires
+            coherent(t),live(t)<i64::MAX,
+            live(t)==t.array.len()+(t.sparse.keys.len()-holes(t.sparse)),
+            forall|i:int| 0<=i<t.sparse.keys.len() ==>
+                !positive_integer(#[trigger] t.sparse.keys[i]),
+        ensures raw_len(t)==t.array.len(),
+    {
+        count_bounds(t.array);
+        count_bounds(t.sparse.values);
+        assert(occupied(t.array)==t.array.len());
+        gap_exists(t,live(t)+1);
+        binary_border(t,0,gap(t,live(t)+1));
+        let n=raw_len(t);
+        assert(0<=n<=live(t));
+        if n<t.array.len() {
+            let key=Key::Int((n+1) as i64);
+            assert(dense(t,key));
+            assert(!stored(t,n+1));
+            assert(t.array[n].is_none());
+            count_set(t.array,n,Some(0));
+            count_bounds(t.array.update(n,Some(0)));
+            assert(false);
+        } else if n>t.array.len() {
+            let key=Key::Int(n as i64);
+            assert(stored(t,n));
+            assert(!dense(t,key));
+            deferred_read(t.sparse,key);
+            index_refines_scan(t.sparse.keys,key);
+            assert(value(t.sparse.keys,t.sparse.values,key).is_some());
+            if let Some(i)=scan(t.sparse.keys,key) {
+                assert(0<=i<t.sparse.keys.len());
+                assert(t.sparse.keys[i]==key);
+                assert(!positive_integer(t.sparse.keys[i]));
+                assert(n<=0);
+            } else { assert(false); }
+        }
     }
 
     proof fn trace_border(t:Mixed,ops:Seq<Update>)
@@ -2403,6 +2498,12 @@ verus! {
             if 1<=k<=t.run { Some(k) } else { None }
         } else { get(t.table,Key::Int(k as i64)) }
     }
+
+    // With no physical slots, a nonzero live count represents 1..=run.
+    proof fn implicit_border(t:RangeTable)
+        requires range_ready(t),0<t.run<i64::MAX,
+        ensures range_get(t,t.run).is_some(),range_get(t,t.run+1).is_none(),
+    {}
 
     spec fn range_emits(t:RangeTable,lo:int,hi:int,k:int,v:int) -> bool {
         let a=t.table.array;

@@ -29,6 +29,25 @@ spec fn ordered(s: Seq<FunctionScope>) -> bool {
         // END RUST
     }
 
+    // The implicit environment crosses every nested scope. Numbering
+    // explicit bindings from one preserves each original strict bound.
+    fn capture_route(scopes: &[FunctionScope], binding: Option<usize>) -> (out: (usize, usize))
+        requires
+            ordered(scopes@),
+            match binding { Some(i) => i < usize::MAX, None => true },
+        ensures
+            out.0 <= scopes.len(),
+            match binding { Some(i) => out.1 == i + 1, None => out.1 == 0 },
+            forall|i:int| 0 <= i < scopes.len() ==> (i >= out.0 <==> out.1 <= scopes@[i].base),
+    {
+        // START RUST
+        match binding {
+            Some(index) => (capture_start(scopes, index), index + 1),
+            None => (0, 0),
+        }
+        // END RUST
+    }
+
     fn cell_cost(fresh: bool) -> (out: u128)
         ensures out == if fresh { 40int } else { 0int },
     {
@@ -79,7 +98,7 @@ struct Reference {
 }
 
 spec fn crosses(s: Seq<FunctionScope>, level: int, r: Reference) -> bool {
-    0 <= level < r.depth && r.depth <= s.len() && r.binding < s[level].base
+    0 <= level < r.depth && r.depth <= s.len() && r.binding <= s[level].base
 }
 
 spec fn needed(s: Seq<FunctionScope>, level: int, rs: Seq<Reference>, key: usize) -> bool {

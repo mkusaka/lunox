@@ -2726,6 +2726,33 @@ static void *startup_alloc(void *ud, void *ptr, size_t old, size_t size) {
     assert(block);
     return block;
 }
+static int frame_depth(lua_State *L) {
+    int n=(int)lua_tointeger(L,1);
+    if (n>1) {
+        lua_pushcfunction(L,frame_depth);
+        lua_pushinteger(L,n-1);
+        lua_call(L,1,0);
+    }
+    return 0;
+}
+static void frame_layout(void) {
+    StartupLedger log={0};
+    lua_State *L=lua_newstate(startup_alloc,&log,1);
+    assert(L);
+    for (int depth=1;depth<=6;depth++) {
+        lua_pushcfunction(L,frame_depth);
+        lua_pushinteger(L,depth);
+        lua_call(L,1,0);
+        assert(log.bytes==5001+64*(size_t)depth && reported_bytes(L)==log.bytes);
+    }
+    const size_t remaining[]={3,2,1,1};
+    for (size_t i=0;i<4;i++) {
+        lua_gc(L,LUA_GCCOLLECT);
+        assert(log.bytes==5001+64*remaining[i] && reported_bytes(L)==log.bytes);
+    }
+    lua_close(L);
+    assert(!log.bytes);
+}
 static void state_layout(void) {
     StartupLedger log={0};
     lua_State *main=lua_newstate(startup_alloc,&log,1);
@@ -2741,6 +2768,7 @@ static void state_layout(void) {
 }
 static void alloc_test(void) {
     state_layout();
+    frame_layout();
     callback_capacity();
     empty_identity();
     short_bucket_pressure();

@@ -57,6 +57,7 @@ jobs:
             "$cbmc" verification/host_reply.c "${flags[@]}" || status=1
             "$cbmc" verification/host_readbox.c "${flags[@]}" || status=1
             "$cbmc" verification/host_child.c "${flags[@]}" --unwind 12 --unwinding-assertions || status=1
+            "$cbmc" verification/host_frames.c -DVERIFY_FRAMES "${flags[@]}" --unwind 8 --unwinding-assertions || status=1
             "$cbmc" verification/host_copies.c "${flags[@]}" --unwind 6 --unwinding-assertions || status=1
             "$cbmc" verification/host_hooks.c "${flags[@]}" --unwind 5 --unwinding-assertions || status=1
             "$cbmc" verification/host_resize.c -DVERIFY_RESIZE "${flags[@]}" --unwind 6 --unwinding-assertions || status=1

@@ -942,16 +942,20 @@ impl Lua {
     }
 
     fn len(&self, id: usize) -> i64 {
+        let table: &Table = &self.tables[id];
+        if let Some(n) = table.contiguous_len() {
+            return n;
+        }
         let mut lo = 0;
-        let mut hi = self.tables[id].len() as i64 + 1;
+        let mut hi = table.len() as i64 + 1;
         // A sparse table can have a value at live_count + 1. Walk down
         // to a guaranteed hole before searching for a border.
-        while self.tables[id].contains_key(&Key::Int(hi)) {
+        while table.contains_key(&Key::Int(hi)) {
             hi -= 1;
         }
         while hi - lo > 1 {
             let mid = lo + (hi - lo) / 2;
-            if self.tables[id].contains_key(&Key::Int(mid)) {
+            if table.contains_key(&Key::Int(mid)) {
                 lo = mid;
             } else {
                 hi = mid;

@@ -16,7 +16,7 @@ static int init_stack(lua_State *L, lua_State *caller) {
     void *p=caller ? retry_resize(caller,NULL,0,bytes) : client_resize(L,NULL,0,bytes);
     if (!p && !caller && L!=owner(L)) p=client_resize(L,NULL,0,bytes);
     if (!p) return 0;
-    L->stack=(Capacity){p,bytes};
+    L->stack.data=p; L->stack.bytes=(uint32_t)bytes;
     return 1;
 }
 

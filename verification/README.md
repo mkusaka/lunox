@@ -260,8 +260,14 @@ capacity preserves the sum and its bound, including on shrink. `census`
 proves the resulting total for any ordering of unique overrides, even
 when some thread IDs have died. Each live override replaces exactly one
 default. This assumes the live-ID snapshot and membership tests agree,
-and each committed size is at most (MAX + 5) × 16 bytes. This
-does not account for hidden Rust frames. The [C host checks](../docs/c-host.md)
+each committed stack size is at most (MAX + 5) × 16 bytes and native
+record charges fit a nonnegative signed wire value. The projection
+keeps the stack and record charges separate across stack replacement.
+[host_frames.c](host_frames.c) checks the actual shrink routine with
+up to six records, including every possible active prefix. It checks
+which records survive, the reported size and single releases, assuming
+a valid acyclic list and an allocator that returns normally. Suspended
+continuations and hidden Rust frames are outside these bounds. The [C host checks](../docs/c-host.md)
 also cover the shared C growth and index arithmetic with CBMC in
 [host_bounds.c](host_bounds.c).
 
@@ -957,7 +963,10 @@ surviving table lengths and closure payloads are unchanged, and the
 map invariants required by `allocate_clean` still hold. For every live
 owner, `records` also preserves the complete key and value in all six
 metadata maps, including when a dead object in the other arena shares
-the same numeric index. This assumes
+the same numeric index. If all initial free rows are reset, every free
+table has length zero and every free closure slot contains `None` after
+the sweep. Empty live tables remain distinguished by the free lists.
+This assumes
 an accurate mark iterator, valid initial maps and free lists, a total
 arena cost that fits the budget, and no intervening finalizer mutations.
 The source checker pins the ordering of the full mark and sweep calls.

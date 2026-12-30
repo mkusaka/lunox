@@ -2690,6 +2690,34 @@ impl<C,S,F> Metadata<C,S,F> {
     }
 }
 
+// Free table slots project to length zero and free closures to None.
+// A live table can also be empty, so the converse is not assumed.
+spec fn reset_rows<V>(rows:Seq<V>,free:Seq<usize>,reset:V) -> bool {
+    forall |i:int| 0<=i<free.len() ==> ({
+        let id=#[trigger] free[i];
+        id<rows.len() && rows[id as int]==reset
+    })
+}
+
+proof fn reset_push<V>(rows:Seq<V>,free:Seq<usize>,reset:V,id:usize)
+    requires reset_rows(rows,free,reset),id<rows.len(),
+    ensures reset_rows(rows.update(id as int,reset),free.push(id),reset),
+{
+    let next=free.push(id);
+    let after=rows.update(id as int,reset);
+    assert forall |i:int| 0<=i<next.len() implies ({
+        let k=#[trigger] next[i];
+        k<after.len() && after[k as int]==reset
+    }) by {
+        if i<free.len() {
+            assert(next[i]==free[i]);
+            assert(rows[free[i] as int]==reset);
+        } else {
+            assert(next[i]==id);
+        }
+    }
+}
+
 // Mutable projection of the same release. Table payloads are represented
 // by their live count. A closure is present or absent in its arena slot.
 fn release_payload<K,C,S,F>(metadata:&mut Metadata<C,S,F>,
@@ -2704,6 +2732,10 @@ fn release_payload<K,C,S,F>(metadata:&mut Metadata<C,S,F>,
         free_ok(old(closures).len(),true,live,old(functions)@),
     ensures
         valid_maps(final(metadata)),
+        reset_rows(old(sizes)@,old(tables)@,0usize) ==>
+            reset_rows(final(sizes)@,final(tables)@,0usize),
+        reset_rows(old(closures)@,old(functions)@,None::<K>) ==>
+            reset_rows(final(closures)@,final(functions)@,None::<K>),
         detached(old(metadata),final(metadata),old(work)@.last()),
         records(final(metadata),live)==records(old(metadata),live),
         final(sizes).len()==old(sizes).len(), final(closures).len()==old(closures).len(),
@@ -2747,9 +2779,19 @@ fn release_payload<K,C,S,F>(metadata:&mut Metadata<C,S,F>,
             sizes.set(id,0);
             metadata.detach(obj);
             tables.push(id);
-            proof { clear_off_stack(work@,original,id); }
+            proof {
+                clear_off_stack(work@,original,id);
+                if reset_rows(original,old(tables)@,0usize) {
+                    reset_push(original,old(tables)@,0usize,id);
+                }
+            }
         }
         Object::Function(id) => {
+            proof {
+                if reset_rows(closures@,functions@,None::<K>) {
+                    reset_push(closures@,functions@,None::<K>,id);
+                }
+            }
             closures.set(id,None);
             metadata.detach(obj);
             functions.push(id);
@@ -2835,6 +2877,10 @@ fn full_after_drain<K,C,S,F>(
         free_ok(old(closures).len(),true,mark_ids(arena),old(functions)@),
     ensures
         valid_maps(final(m)),records(final(m),live)==records(old(m),live),
+        reset_rows(old(sizes)@,old(tables)@,0usize) ==>
+            reset_rows(final(sizes)@,final(tables)@,0usize),
+        reset_rows(old(closures)@,old(functions)@,None::<K>) ==>
+            reset_rows(final(closures)@,final(functions)@,None::<K>),
         clean(final(m),false,final(tables)@),clean(final(m),true,final(functions)@),
         confined(final(m),false,final(sizes).len()),confined(final(m),true,final(closures).len()),
         keeps(old(sizes)@,final(sizes)@,live,false),
@@ -2863,6 +2909,9 @@ fn full_after_drain<K,C,S,F>(
         invariant
             t==sizes.len(),f==closures.len(),valid_maps(m),
             records(m,live)==records(old(m),live),
+            reset_rows(old(sizes)@,old(tables)@,0usize) ==> reset_rows(sizes@,tables@,0usize),
+            reset_rows(old(closures)@,old(functions)@,None::<K>) ==>
+                reset_rows(closures@,functions@,None::<K>),
             keeps(old(sizes)@,sizes@,live,false),keeps(old(closures)@,closures@,live,true),
             clean(m,false,tables@),clean(m,true,functions@),
             confined(m,false,t),confined(m,true,f),

@@ -387,6 +387,11 @@ and control flow through callbacks.
   and 16 bytes per stack slot including five extra slots. Explicit growth
   and reset update this count only after successful allocation.
   Direct calls account for the caller prefix and function position.
+  Ordinary native callbacks reuse 64-byte call records per thread.
+  An explicit collection on that thread keeps the first unused record
+  and frees every second unused record. The test compares six nested
+  callbacks and four collections with the reference. Hook dispatch,
+  suspended continuations and Lua frames have separate representations.
   After a callback grows the stack, an explicit full collection on the
   main base frame can release the excess. The host retains earlier
   base-frame reservations and retries a refused shrink on the next cycle.

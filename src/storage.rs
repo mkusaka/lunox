@@ -666,6 +666,26 @@ impl Table {
         self.live
     }
 
+    // A complete array has a unique border if no positive integer can
+    // be hidden among sparse entries. Only scan small deferred startup
+    // lists (notably argv); indexed tables retain the binary search.
+    pub(super) fn contiguous_len(&self) -> Option<i64> {
+        if self.sparse.is_empty() {
+            return (self.array.is_empty() || self.live == self.array.len())
+                .then_some(self.live as i64);
+        }
+        if self.unindexed()
+            && self.live == self.array.len() + (self.sparse.len() - self.holes)
+            && !self
+                .sparse
+                .iter()
+                .any(|(k, _)| matches!(k, Key::Int(i) if *i > 0))
+        {
+            return Some(self.array.len() as i64);
+        }
+        None
+    }
+
     fn offset(key: &Key) -> Option<usize> {
         let Key::Int(n) = key else { return None };
         growth::array_offset(*n)
@@ -1570,6 +1590,37 @@ mod tests {
         }
         assert!(model.is_empty());
         assert_eq!(table.len(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn contiguous_length_requires_a_full_prefix_and_no_positive_sparse_keys() -> Result<()> {
+        let mut table = Table::new();
+        assert_eq!(table.contiguous_len(), Some(0));
+        table.reserve(8, 0)?;
+        table.store_identity_run(1, 8)?;
+        assert_eq!(table.contiguous_len(), Some(8));
+        table.remove(&Key::Int(3));
+        assert_eq!(table.contiguous_len(), None);
+        table.insert(Key::Int(3), Value::Bool(false));
+        assert_eq!(table.contiguous_len(), Some(8));
+        table.insert(Key::Int(20), Value::Int(99));
+        assert_eq!(table.contiguous_len(), None);
+
+        let mut args = Table::new();
+        args.install_argument(-1, Value::Int(1));
+        args.install_argument(0, Value::Int(2));
+        assert_eq!(args.contiguous_len(), Some(0));
+        args.install_argument(1, Value::Int(3));
+        assert_eq!(args.contiguous_len(), None);
+        let mut module = Table::new();
+        module.reserve_fields(3);
+        module.install_natives(0, &["a", "b", "c"]);
+        module.install_array([Value::Int(5), Value::Int(6)]);
+        module.remove(&Key::literal(b"b"));
+        assert_eq!(module.contiguous_len(), Some(2));
+        module.remove(&Key::Int(1));
+        assert_eq!(module.contiguous_len(), None);
         Ok(())
     }
 
