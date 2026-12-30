@@ -1134,15 +1134,26 @@ impl Lua {
             );
             table
         });
-        let table: &mut super::Table = &mut self.tables[mt];
-        table.reserve_fields(5);
-        table.install_field(b"__index", Value::Table(methods));
-        table.install_field(b"__name", bytes("FILE*"));
-        table.install_field(b"__close", Value::Native("reader.finish"));
-        table.install_field(b"__tostring", Value::Native("reader.describe"));
-        table.install_field(b"__gc", Value::Native("reader.finish"));
+        self.tables[mt] = super::TableSlot::new(|| {
+            let mut table = super::Table::new();
+            table.reserve_fields(5);
+            table.install_field(b"__index", Value::Table(super::Builtin::FileMethods.id()));
+            table.install_field(b"__name", bytes("FILE*"));
+            table.install_field(b"__close", Value::Native("reader.finish"));
+            table.install_field(b"__tostring", Value::Native("reader.describe"));
+            table.install_field(b"__gc", Value::Native("reader.finish"));
+            table
+        });
         self.readers.file_metatable = Some(mt);
         mt
+    }
+
+    // An untouched stream metatable has the registration and no-op
+    // handler above. Looking up or changing any field opens the slot.
+    pub(super) fn unopened_file_metatable(&self, mt: usize) -> bool {
+        mt == super::Builtin::FileMeta.id()
+            && self.readers.file_metatable == Some(mt)
+            && super::TableSlot::get(&self.tables[mt]).is_none()
     }
 
     // Check the entire snapshot before omitting any calls. If even one
@@ -1154,10 +1165,12 @@ impl Lua {
         let Some(mt) = self.readers.file_metatable else {
             return false;
         };
-        if !matches!(
-            self.get_literal(mt, b"__gc"),
-            Value::Native("reader.finish")
-        ) {
+        if !self.unopened_file_metatable(mt)
+            && !matches!(
+                self.get_literal(mt, b"__gc"),
+                Value::Native("reader.finish")
+            )
+        {
             return false;
         }
         pending.iter().all(|&id| {
@@ -1167,18 +1180,13 @@ impl Lua {
                 self.readers.stdin_id,
                 self.readers.stderr_id,
             );
-            plain_stream(
-                direction,
-                include_input,
-                mt,
-                self.metatables.get(&id).copied(),
-            )
+            plain_stream(direction, include_input, mt, self.table_metatable(id))
         })
     }
 
     pub(super) fn has_file_metatable(&self, value: &Value) -> bool {
         matches!((value, self.readers.file_metatable), (Value::Userdata(id), Some(mt))
-            if self.metatables.get(id) == Some(&mt))
+            if self.table_metatable(*id) == Some(mt))
     }
 
     // Only explicit C API metatable assignments register foreign bytes.

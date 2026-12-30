@@ -1298,6 +1298,14 @@ Kani uses the LP64 allocation bounds of the actual `Vec<Value>` and
 Verus contract. Both compare the charge with untruncated arithmetic.
 The checker pins both vector element types and the capacity reads.
 
+The `step_entry` proof composes both calls to the source-matched
+`start_host_cycle`. An idle incremental cycle gets exactly one restart
+charge and registry seed. A C caller supplies its stack first. A Lua
+`collectgarbage` call in the same VM supplies its arguments at dispatch.
+Existing plans, outstanding credit and pending sweep work prevent
+reseeding. The C fixture checks that a Lua step with one unit of work
+clears a weak value before reporting the next pause.
+
 The source-matched `advance_work` consumes a consecutive prefix from
 the supplied cursor. It advances exactly when budget and entries remain,
 including over zero-cost entries. Every earlier prefix costs strictly
@@ -1326,8 +1334,8 @@ edges and cycles cannot requeue a paid or pending ID. At exhaustion the
 set size is the history length, including both reserved IDs. These
 transitions assume representable pushes and ordered integer keys.
 
-After the registry graph drains, `host_stack_plan` records table
-variants in API stack order using the existing visited set. Repeated
+After the registry graph drains, `host_stack_plan` records tables
+and queued userdata in API stack order using the existing visited set. Repeated
 stack references and tables already reached through the registry
 are skipped.
 For a stored entry, `host_pair` offers its table key before its table
@@ -1336,7 +1344,19 @@ behind a collectable weak key, including a function, userdata or thread.
 This is the work estimator. The collector's separate mark pass handles
 ephemeron liveness.
 
-`host_visit` composes one LIFO pop, the exact capacity charge,
+`settle_userdata` handles zero user slots separately. It inserts a fresh
+ID into the visited set and paid history without adding a propagation
+charge. Only its metatable can become pending. Discovering the same ID
+again leaves both sets and the stack unchanged. `projected_userdata`
+proves that removing slotless IDs from the visited set preserves the
+queue effect of offering just the metatable on the first encounter. It
+requires metatables to be ordinary tables. A later encounter has no
+effect, even if a different metatable is now attached. For one through 65,535
+slots, userdata enters the ordinary queue, costs one plus the slot count
+and ignores weak-mode flags on its metatable. Its stored user values
+are scanned as strong edges.
+
+`host_visit` composes one LIFO pop, the table or userdata charge,
 metatable discovery and all stored entries in iteration order. The
 metatable precedes the entries even on a range table, where no entries
 are scanned. The proof uses the checked weak-mode byte scan when a
@@ -1348,11 +1368,37 @@ one unit per byte key or byte value with saturation, including aliases
 and entries omitted from traversal by the weak flags. A compressed
 range adds no string slots.
 
+For the explicit C-host estimate, `gray_token` uses the checked
+arena encoding. Table and userdata IDs remain below the table bound,
+while captured functions occupy the disjoint interval above it.
+Non-main thread tokens start above both intervals. The main thread
+already has its own charge. Callbacks with absent or empty capture
+rows are skipped.
+`gray_key` preserves the original weak-key test even on a skipped
+function, and `gray_value` preserves byte occurrences. The bounds used
+for these projections must cover the entire replay.
+
+`capture_snapshot` maps a nonempty C callback row to the same strong
+slot scan used for userdata. It charges one unit plus the capture count,
+without a metatable. Each captured value supplies a projected target
+and byte flag in cell order. The inputs use the current cell contents
+and assume the queued callback registration still exists at its pop.
+The replay accepts these projected rows and tokens as inputs.
+
+`thread_snapshot` projects a child thread to an ordered strong row.
+A non-nil dormant body precedes the public API slots. After the body
+moves to the public stack, a nil placeholder contributes nothing.
+The charge is two units plus the resulting length. Both callbacks and
+threads use `strong_entries` to preserve edge and byte occurrence order.
+The checker pins the body and API lookup in `host_step_row`. This
+projection takes the current row and representable token bounds as
+inputs and does not describe suspended Lua registers.
+
 `host_transcript` replays a sequence of table snapshots. The next ID
 must match the top of the pending stack. The registry graph must drain
 at the stated thread boundary and the stack-rooted graph must drain
 at the end. On success the verified stream contains one capacity
-charge per distinct table and one thread charge at that boundary.
+charge per distinct queued object and one thread charge at that boundary.
 Its string count incorporates the initial stack and every visited row,
 and the visited set size equals the number of rows. The snapshots are
 inputs. This does not establish that a real heap supplied a particular
@@ -1367,7 +1413,12 @@ proves the terminal unit is charged exactly once, including when that
 consumes the last unit of a request.
 
 The model subtracts the thread charge from the visit count, then adds
-the distinct string count and actual mark candidates with saturation.
+the immediate userdata count, distinct string count and actual mark
+candidates with saturation. The replay receives the zero-slot IDs and
+their projected metatable edges. `count_immediate` inserts those IDs
+into the visited set after replay, proving its total size increases
+only by the number of previously unseen IDs. This yields the exact
+visited count for the supplied discoveries without charging aliases.
 The main thread offsets the first live item already paid during atomic.
 The rounded-up count in groups of twenty plus six transition batches
 feeds `host_to_pause`. This assumes the supplied partition is the result
@@ -1390,7 +1441,13 @@ lifetime semantics of Rust weak references.
 the charge stream and distinct string count feed the pause proof,
 yielding exact free-list membership and no pending work. A rejected
 transcript leaves the supplied candidate and free lists unchanged.
-The rejection is a property of the proof model, not a runtime API.
+The replay accepts every trace with a matching occurrence count and a
+`plan_history` witness. Each witness lists the visited set and pending
+stack before and after a step. Its conditions cover the initial registry,
+the two empty-stack boundaries, representable capacities and the exact
+ordered transitions for each row and the main thread. The proof checks
+these conditions without assuming the replay succeeds. Neither the
+witness nor the rejection path is part of the runtime API.
 
 ## Loop optimizations and frame bounds
 

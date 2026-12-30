@@ -154,7 +154,7 @@ impl Lua {
 
     pub(super) fn raw_metatable(&self, v: &Value) -> Option<usize> {
         match v {
-            Value::Table(id) | Value::Userdata(id) => self.metatables.get(id).copied(),
+            Value::Table(id) | Value::Userdata(id) => self.table_metatable(*id),
             _ => self.primitive_metatables[primitive(v)],
         }
     }
@@ -186,7 +186,7 @@ impl Lua {
     }
 
     pub(super) fn stringify(&mut self, v: &Value) -> Result<Vec<u8>> {
-        match self.tostring_result(v.clone())? {
+        match self.tostring_result(v.clone(), None)? {
             Value::Bytes(s) => Ok(std::rc::Rc::unwrap_or_clone(s)),
             _ => unreachable!("tostring produces a string"),
         }
@@ -212,21 +212,55 @@ impl Lua {
 
     // tostring returns the actual string, including a string supplied
     // by __tostring. Rendering an owned byte vector would lose its owner.
-    pub(super) fn tostring_result(&mut self, v: Value) -> Result<Value> {
-        let bytes = if let Some(method) = self.metamethod(&v, "__tostring") {
+    pub(super) fn tostring_result(&mut self, v: Value, args: Option<&[Value]>) -> Result<Value> {
+        let (bytes, _temporary) = if let Some(method) = self.metamethod(&v, "__tostring") {
             match self.call(method, vec![v])?.into_iter().next() {
                 Some(text @ Value::Bytes(_)) => return Ok(text),
-                Some(n @ (Value::Int(_) | Value::Float(_))) => self.default_text(&n)?,
-                _ => return Err("'__tostring' must return a string".into()),
+                Some(n @ (Value::Int(_) | Value::Float(_))) => (self.default_text(&n)?, Some(n)),
+                _invalid => {
+                    let message = "'__tostring' must return a string";
+                    #[cfg(all(feature = "c-host", target_os = "linux"))]
+                    if self.peer.is_some()
+                        && let Some(args) = args
+                    {
+                        let mut slots = args.to_vec();
+                        slots.push(_invalid.unwrap_or(Value::Nil));
+                        self.host_located_error(slots, message.as_bytes().to_vec())?;
+                    }
+                    return Err(if args.is_some() {
+                        self.caller_location(message.into())
+                    } else {
+                        message.into()
+                    });
+                }
             }
         } else if matches!(v, Value::Bytes(_)) {
             return Ok(v);
         } else {
-            self.default_text(&v)?
+            // luaL_tolstring retains the __name field until the formatted
+            // object string has been created, even for a non-string field.
+            #[cfg(all(feature = "c-host", target_os = "linux"))]
+            let temporary = if self.peer.as_ref().is_some_and(|p| p.custom_allocator)
+                && args.is_some()
+                && !matches!(
+                    v,
+                    Value::Nil | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+                ) {
+                self.metamethod(&v, "__name")
+            } else {
+                None
+            };
+            #[cfg(not(all(feature = "c-host", target_os = "linux")))]
+            let temporary = None;
+            (self.default_text(&v)?, temporary)
         };
         let result = Value::bytes(bytes);
         #[cfg(all(feature = "c-host", target_os = "linux"))]
-        self.host_string_result(&result)?;
+        if let Some(args) = args {
+            self.host_error_part(&result, || args.iter().cloned().chain(_temporary).collect())?;
+        } else {
+            self.host_string_result(&result)?;
+        }
         Ok(result)
     }
 

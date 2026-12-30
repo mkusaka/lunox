@@ -1,7 +1,18 @@
 //! Atomic graph tracing and incremental sweep from live VM roots.
-use super::{Env, Key, Lua, Slot, TableSlot, Value, Varargs};
+use super::{Builtin, Env, Key, Lua, Slot, TableSlot, Value, Varargs};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
+
+fn linked_bootstrap() -> [Builtin; 6] {
+    [
+        Builtin::StringMeta,
+        Builtin::Io,
+        Builtin::FileMeta,
+        Builtin::Package,
+        Builtin::Loaded,
+        Builtin::Registry,
+    ]
+}
 
 // Lua 5.5.1 default 64-bit layout. A light C function is a value,
 // while a C closure embeds TValue slots and a Lua closure stores pointers.
@@ -467,11 +478,11 @@ struct HostCycle {
     costs: Vec<usize>,
     cursor: usize,
     sweep_steps: usize,
-    pending: Vec<usize>,
-    visited: BTreeSet<usize>,
+    pending: Vec<Object>,
+    visited: BTreeSet<Object>,
     entered: bool,
     thread_work: Option<usize>,
-    stack_tables: Vec<usize>,
+    stack_objects: Vec<Object>,
     strings: HostStrings,
 }
 
@@ -501,6 +512,11 @@ impl HostStrings {
     fn count(&self) -> usize {
         self.content.len().saturating_add(self.objects.len())
     }
+}
+
+#[cfg(feature = "c-host")]
+fn start_host_cycle(incremental: bool, credit: bool, sweeping: bool, planned: bool) -> bool {
+    incremental && !credit && !sweeping && !planned
 }
 
 #[cfg(feature = "c-host")]
@@ -775,9 +791,16 @@ impl Lua {
         if let Some(obs) = &mut self.collector.observations {
             obs.metatable(id, mt)
         }
-        self.metatables.insert(id, mt);
+        // During bootstrap these two bindings are already represented
+        // by STREAMS. Still register the finalizers in installation order.
+        if std::cell::LazyCell::get(&self.metatables).is_some()
+            || super::stream_binding(id, super::STREAMS) != Some(mt)
+        {
+            self.metatables.insert(id, mt);
+        }
         // Adding __gc to a metatable later does not mark earlier instances.
-        if self.tables[mt].contains_key(&Key::literal(b"__gc"))
+        if (self.unopened_file_metatable(mt)
+            || self.tables[mt].contains_key(&Key::literal(b"__gc")))
             && self.finalizers.set_registered(id, true)
         {
             self.finalizers.order.push(id);
@@ -1001,6 +1024,9 @@ impl Lua {
                 };
                 #[cfg(feature = "c-host")]
                 if self.peer.is_some() {
+                    // The C entry already supplied its stack. A Lua call to
+                    // collectgarbage reaches this point without that entry.
+                    self.plan_host_step(args, 0);
                     return Ok(Value::Bool(self.host_gc_step(size)));
                 }
                 return Ok(Value::Bool(self.gc_step(size)));
@@ -1146,61 +1172,121 @@ impl Lua {
     // the atomic trace. No slot here can retain a guest object.
     #[cfg(feature = "c-host")]
     pub(super) fn plan_host_step(&mut self, stack: &[Value], prefix: usize) {
-        if self.collector.mode != Mode::Incremental
-            || self.collector.after_atomic.is_some()
-            || !self.collector.work.is_empty()
-        {
+        if !start_host_cycle(
+            self.collector.mode == Mode::Incremental,
+            self.collector.after_atomic.is_some(),
+            !self.collector.work.is_empty(),
+            !self.collector.cycle.costs.is_empty(),
+        ) {
             return;
         }
         let cycle = &mut self.collector.cycle;
         // Lua restarts with the main thread and registry both gray.
         // The registry is the newest gray root, so process it first.
         cycle.costs.push(1);
-        cycle.visited.insert(self.registry);
-        cycle.pending.push(self.registry);
+        cycle.visited.insert(Object::Table(self.registry));
+        cycle.pending.push(Object::Table(self.registry));
         cycle.thread_work = Some(prefix + stack.len() + 2);
         for value in stack {
             match value {
-                Value::Table(id) => cycle.stack_tables.push(*id),
+                Value::Table(id) | Value::Userdata(id) => {
+                    cycle.stack_objects.push(Object::Table(*id))
+                }
+                Value::Function(id) => cycle.stack_objects.push(Object::Function(*id)),
+                Value::Thread(id) => cycle.stack_objects.push(Object::Thread(*id)),
                 Value::Bytes(bytes) => cycle.strings.record(super::ByteKey::Shared(bytes.clone())),
                 _ => {}
             }
         }
     }
 
-    // Process at most one table per indivisible propagation charge.
+    // Process at most one gray object per indivisible propagation charge.
     // Add edges at discovery, so aliases and cycles cost only one visit.
     #[cfg(feature = "c-host")]
-    fn propagate_host_tables(&mut self, mut left: usize) -> bool {
+    fn propagate_host_objects(&mut self, mut left: usize) -> bool {
         let cycle = &mut self.collector.cycle;
         if cycle.entered {
             return left != 0;
         }
+        let slots = |id: usize| self.peer.as_ref()?.objects.get(&id).map(|object| object.2);
+        let discover = |next: Object, visited: &mut BTreeSet<Object>, pending: &mut Vec<Object>| {
+            match next {
+                // Light C functions have no separately swept object.
+                Object::Function(id) if self.callback_slots.get(&id).is_none_or(Vec::is_empty) => {
+                    return;
+                }
+                Object::Thread(0) => return,
+                _ => {}
+            }
+            if !visited.insert(next) {
+                return;
+            }
+            // Without user values Lua marks the metatable immediately.
+            // The userdata is swept but never enters the gray queue.
+            if let Object::Table(id) = next
+                && slots(id) == Some(0)
+            {
+                if let Some(&mt) = self.metatables.get(&id)
+                    && visited.insert(Object::Table(mt))
+                {
+                    pending.push(Object::Table(mt));
+                }
+            } else {
+                pending.push(next);
+            }
+        };
         while left != 0 {
-            let Some(id) = cycle.pending.pop() else {
+            let Some(object) = cycle.pending.pop() else {
                 if let Some(charge) = cycle.thread_work.take() {
                     left = left.saturating_sub(charge);
-                    for root in cycle.stack_tables.drain(..) {
-                        if cycle.visited.insert(root) {
-                            cycle.pending.push(root);
-                        }
+                    for root in cycle.stack_objects.drain(..) {
+                        discover(root, &mut cycle.visited, &mut cycle.pending);
                     }
                     continue;
                 }
                 cycle.entered = true;
                 return left > 1;
             };
-            let table = &self.tables[id];
-            left = left.saturating_sub(table.traversal_work());
-            let mut enqueue = |next: usize| {
-                if cycle.visited.insert(next) {
-                    cycle.pending.push(next);
+            let mut enqueue = |next: Object| discover(next, &mut cycle.visited, &mut cycle.pending);
+            let id = match object {
+                Object::Table(id) => id,
+                Object::Function(id) => {
+                    if let Some(captures) = self.callback_slots.get(&id) {
+                        left = left.saturating_sub(1 + captures.len());
+                        for slot in captures {
+                            let value = slot.borrow();
+                            if let Value::Bytes(bytes) = &*value {
+                                cycle.strings.record(super::ByteKey::Shared(bytes.clone()));
+                            } else if let Some(child) = Object::from_value(&value) {
+                                enqueue(child);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                Object::Thread(id) => {
+                    let (body, row) = self.threads.host_step_row(id);
+                    left = left.saturating_sub(2 + row.len() + usize::from(body.is_some()));
+                    for value in body.into_iter().chain(row) {
+                        if let Value::Bytes(bytes) = value {
+                            cycle.strings.record(super::ByteKey::Shared(bytes.clone()));
+                        } else if let Some(child) = Object::from_value(value) {
+                            enqueue(child);
+                        }
+                    }
+                    continue;
                 }
             };
+            let table = &self.tables[id];
+            let user_slots = slots(id);
+            let work = user_slots.map_or_else(|| table.traversal_work(), |n| 1 + n);
+            left = left.saturating_sub(work);
             let mut weak = (false, false);
             if let Some(&mt) = self.metatables.get(&id) {
-                enqueue(mt);
-                if let Some(Value::Bytes(mode)) = self.tables[mt].get(&Key::literal(b"__mode")) {
+                enqueue(Object::Table(mt));
+                if user_slots.is_none()
+                    && let Some(Value::Bytes(mode)) = self.tables[mt].get(&Key::literal(b"__mode"))
+                {
                     weak = edges::weak_mode(&mode);
                 }
             }
@@ -1217,15 +1303,15 @@ impl Lua {
                 }
                 let weak_key = weak.0 && Object::from_key(&key).is_some();
                 if !weak.0
-                    && let Key::Table(k) = key
+                    && let Some(k) = Object::from_key(&key)
                 {
                     enqueue(k);
                 }
                 if !weak.1
                     && !weak_key
-                    && let Value::Table(v) = value
+                    && let Some(v) = Object::from_value(value)
                 {
-                    enqueue(*v);
+                    enqueue(v);
                 }
             }
         }
@@ -1259,7 +1345,7 @@ impl Lua {
             c.after_atomic = Some(c.stepsize as u64);
             let (next, left) = advance_work(&c.cycle.costs, c.cycle.cursor, work);
             c.cycle.cursor = next;
-            if !self.propagate_host_tables(left) {
+            if !self.propagate_host_objects(left) {
                 return false;
             }
             // Each sweep list costs at least one batch and a transition.
@@ -1319,14 +1405,7 @@ impl Lua {
         // A first collection can precede all library access. Expose the
         // bootstrap tables that contain other arena references before
         // scanning. This does not root any of them or bypass weak modes.
-        use super::Builtin;
-        for slot in [
-            Builtin::StringMeta,
-            Builtin::Io,
-            Builtin::Package,
-            Builtin::Loaded,
-            Builtin::Registry,
-        ] {
+        for slot in linked_bootstrap() {
             TableSlot::force(&self.tables[slot.id()]);
         }
         let mut queue: Vec<_> = self.exported.iter().copied().collect();
@@ -1597,7 +1676,7 @@ impl Lua {
                 {
                     return Err("inconsistent free list".into());
                 }
-                for (&t, &mt) in &self.metatables {
+                for (&t, &mt) in self.metatables.iter() {
                     if t >= self.tables.len() || mt >= self.tables.len() || tables.contains(&mt) {
                         return Err("invalid metatable reference".into());
                     }
@@ -1845,6 +1924,31 @@ mod tests {
     }
 
     #[test]
+    fn unopened_streams_register_and_recheck_replaced_handlers() -> super::super::Result<()> {
+        let mut vm = Lua::new_command();
+        let mt = vm.readers.file_metatable.unwrap();
+        assert!(vm.unopened_file_metatable(mt));
+        assert_eq!(
+            vm.finalizers.order,
+            [vm.stdout_id, vm.readers.stderr_id.unwrap()]
+        );
+        assert!(vm.quiet_stream_shutdown(&vm.finalizers.order));
+        assert!(std::cell::LazyCell::get(&vm.metatables).is_none());
+        assert!(vm.unopened_file_metatable(mt));
+        vm.run(
+            br#"
+            debug.getmetatable(io.stdout).__gc = function(f)
+                if f == io.stdout then print("out") elseif f == io.stderr then print("err") end
+            end
+        "#,
+        )?;
+        assert!(!vm.unopened_file_metatable(mt));
+        assert!(!vm.quiet_stream_shutdown(&vm.finalizers.order));
+        assert_eq!(vm.close(), b"err\nout\n");
+        Ok(())
+    }
+
+    #[test]
     fn only_uninstrumented_standard_streams_can_bypass_shutdown_dispatch()
     -> super::super::Result<()> {
         let mut lua = Lua::new();
@@ -2058,7 +2162,7 @@ mod tests {
     fn errors_and_reuse_do_not_leak_metatables_or_closures() -> super::super::Result<()> {
         let mut vm = Lua::new();
         let initial = vm.tables.len();
-        let initial_mts = vm.metatables.clone();
+        let initial_mts = (*vm.metatables).clone();
         for _ in 0..64 {
             vm.set_budget(Some(200));
             vm.set_allocation_budget(Some(2), Some(1));
@@ -2069,7 +2173,7 @@ mod tests {
             assert_eq!(vm.tables.len(), initial + 2);
             assert_eq!(vm.free_tables.len(), 2);
             assert_eq!(vm.free_functions.len(), 1);
-            assert_eq!(vm.metatables, initial_mts);
+            assert_eq!(*vm.metatables, initial_mts);
             assert!(vm.pending_error.is_none());
             vm.set_allocation_budget(Some(1), Some(0));
             vm.run(b"local t = {}; assert(getmetatable(t) == nil and next(t) == nil)")?;

@@ -84,9 +84,8 @@ impl Lua {
         });
     }
 
-    pub(super) fn dofile_chunk(&mut self, mut args: Values) -> Result<Value> {
-        args.truncate(1);
-        let loaded = self.load_file("loadfile", args)?;
+    pub(super) fn dofile_chunk(&mut self, args: Values) -> Result<Value> {
+        let loaded = self.file_chunk("dofile", args)?;
         match at(&loaded, 0) {
             Value::Nil => Err(String::from_utf8_lossy(&render(&at(&loaded, 1))).into_owned()),
             function => Ok(function),
@@ -98,22 +97,33 @@ impl Lua {
             let function = self.dofile_chunk(args)?;
             return self.call(function, Vec::new());
         }
+        self.file_chunk(name, args)
+    }
+
+    fn file_chunk(&mut self, name: &str, mut args: Values) -> Result<Values> {
+        // dofile discards extra arguments only after validating the path.
+        // Both loaders must reject bad options before calling the reader.
+        if self.argument_string(&mut args, 0)?.is_none()
+            && args.first().is_some_and(|v| !matches!(v, Value::Nil))
+        {
+            return self.base_argument(name, args, 1, Some("string"));
+        }
+        if name == "dofile" {
+            args.truncate(1);
+        } else if let Some(mode) = self.argument_string(&mut args, 1)? {
+            if crate::stdlib::option_name(mode).contains(&b'B') {
+                return self.base_failure(name, args, 2, None, "invalid mode");
+            }
+        } else if args.get(1).is_some_and(|v| !matches!(v, Value::Nil)) {
+            return self.base_argument(name, args, 2, Some("string"));
+        }
         let reader = self.file_loader.as_ref().ok_or("file loading disabled")?;
         let mut args = args.into_iter();
         let filename = match args.next() {
             Some(Value::Bytes(path)) => Some(std::rc::Rc::unwrap_or_clone(path)),
-            Some(n @ (Value::Int(_) | Value::Float(_))) => Some(render(&n)),
-            Some(Value::Nil) | None => None,
-            _ => return Err("filename must be a string".into()),
+            _ => None,
         };
-        let mode = match args.next() {
-            None | Some(Value::Nil) => Value::Nil,
-            Some(Value::Bytes(m)) if !crate::stdlib::option_name(&m).contains(&b'B') => {
-                Value::Bytes(m)
-            }
-            Some(n @ (Value::Int(_) | Value::Float(_))) => Value::bytes(render(&n)),
-            _ => return Err("invalid mode".into()),
-        };
+        let mode = args.next().unwrap_or(Value::Nil);
         let data = match reader(filename.as_deref()) {
             Ok(data) if self.input_fits(data.len()) => data,
             Ok(_) => return Ok(vec![Value::Nil, bytes("file data limit exceeded")]),

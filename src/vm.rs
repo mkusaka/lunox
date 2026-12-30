@@ -174,6 +174,23 @@ impl Builtin {
     }
 }
 
+// Initially only the standard output streams have individual metatables.
+// All writes and whole-map traversals see an ordinary mutable hash map.
+const STREAMS: [(usize, usize); 2] = [
+    (Builtin::Stdout.id(), Builtin::FileMeta.id()),
+    (Builtin::Stderr.id(), Builtin::FileMeta.id()),
+];
+
+fn stream_binding(id: usize, pair: [(usize, usize); 2]) -> Option<usize> {
+    if id == pair[0].0 {
+        Some(pair[0].1)
+    } else if id == pair[1].0 {
+        Some(pair[1].1)
+    } else {
+        None
+    }
+}
+
 // A closure captures bindings at declaration, sharing the cells of those
 // bindings. Objects only contain numeric references into the owning VM.
 type Slot = Rc<RefCell<Value>>;
@@ -403,13 +420,6 @@ fn table_id(value: Value) -> Result<usize> {
     }
 }
 
-fn integer(value: Value) -> Result<i64> {
-    match Key::new(value) {
-        Some(Key::Int(n)) => Ok(n),
-        _ => Err("integer expected".into()),
-    }
-}
-
 // Offset into the available tail of a logical argument list. An index
 // before that tail needs the full call, even when it is otherwise valid.
 fn select_offset(index: i64, len: usize, available: usize) -> Option<usize> {
@@ -490,7 +500,7 @@ pub struct Lua {
     modules: [usize; 3],
     registry: usize,
     tables: Vec<TableSlot>,
-    metatables: HashMap<usize, usize>,
+    metatables: std::cell::LazyCell<HashMap<usize, usize>>,
     primitive_metatables: [Option<usize>; 7],
     functions: Vec<Option<Rc<Closure>>>,
     callbacks: HashMap<usize, Callback>,
@@ -564,7 +574,7 @@ impl Lua {
                 tables.resize_with(slots, TableSlot::default);
                 tables
             },
-            metatables: HashMap::new(),
+            metatables: std::cell::LazyCell::new(|| HashMap::from(STREAMS)),
             primitive_metatables: [None; 7],
             functions: Vec::new(),
             callbacks: HashMap::new(),
@@ -988,6 +998,14 @@ impl Lua {
         let id = self.tables.len();
         self.tables.push(TableSlot::default());
         id
+    }
+
+    #[inline]
+    fn table_metatable(&self, id: usize) -> Option<usize> {
+        match std::cell::LazyCell::get(&self.metatables) {
+            Some(map) => map.get(&id).copied(),
+            None => stream_binding(id, STREAMS),
+        }
     }
 
     fn get_literal(&self, id: usize, name: &[u8]) -> Value {
@@ -2748,6 +2766,54 @@ impl Lua {
         Ok(vec![Value::Nil, error])
     }
 
+    // lua_tolstring publishes the replacement only after allocation
+    // succeeds. A suspended failure retains earlier replacements.
+    fn argument_string<'a>(
+        &mut self,
+        parts: &'a mut [Value],
+        index: usize,
+    ) -> Result<Option<&'a [u8]>> {
+        if let Some(number @ (Value::Int(_) | Value::Float(_))) = parts.get(index) {
+            let text = Value::bytes(render(number));
+            #[cfg(all(feature = "c-host", target_os = "linux"))]
+            self.host_error_part(&text, || parts.to_vec())?;
+            parts[index] = text;
+        }
+        Ok(match parts.get(index) {
+            Some(Value::Bytes(text)) => Some(text.as_slice()),
+            _ => None,
+        })
+    }
+
+    fn native_load(&mut self, mut args: Values) -> Result<Values> {
+        // luaB_load tries a numeric source first. Mode and name checks
+        // precede reader validation and the protected parser call.
+        let _ = self.argument_string(&mut args, 0)?;
+        if let Some(mode) = self.argument_string(&mut args, 2)? {
+            if crate::stdlib::option_name(mode).contains(&b'B') {
+                return self.base_failure("load", args, 3, None, "invalid mode");
+            }
+        } else if args.get(2).is_some_and(|v| !matches!(v, Value::Nil)) {
+            return self.base_argument("load", args, 3, Some("string"));
+        }
+        if self.argument_string(&mut args, 1)?.is_none()
+            && args.get(1).is_some_and(|v| !matches!(v, Value::Nil))
+        {
+            return self.base_argument("load", args, 2, Some("string"));
+        }
+        match args.first() {
+            Some(Value::Bytes(_)) => self.load_value(&args),
+            Some(Value::Function(_) | Value::Native(_)) if self.command_reader() => {
+                let previous = self.debug_state.failed.replace(Vec::new());
+                let outcome = self.load_value(&args);
+                self.debug_state.failed = previous;
+                outcome
+            }
+            Some(Value::Function(_) | Value::Native(_)) => self.load_value(&args),
+            _ => self.base_argument("load", args, 1, Some("function")),
+        }
+    }
+
     fn load_value(&mut self, args: &[Value]) -> Result<Values> {
         self.load_input(args, false)
     }
@@ -3067,6 +3133,16 @@ impl Lua {
         Err(self.caller_location(self.debug_state.argument_text(body)))
     }
 
+    // Only valid protected calls can install a resumable boundary.
+    // A missing target differs from a present, non-callable value.
+    fn valid_protection(name: &str, args: &[Value]) -> bool {
+        if name == "xpcall" {
+            matches!(args.get(1), Some(Value::Native(_) | Value::Function(_)))
+        } else {
+            !args.is_empty()
+        }
+    }
+
     #[inline(never)]
     fn native_library(&mut self, name: &str, mut args: Values) -> Result<Values> {
         let first = at(&args, 0);
@@ -3081,7 +3157,7 @@ impl Lua {
             {
                 return self.base_argument(name, args, 1, None);
             }
-            "tostring" => self.tostring_result(first)?,
+            "tostring" => self.tostring_result(first, Some(&args))?,
             "tonumber" if args.get(1).is_some_and(|base| !matches!(base, Value::Nil)) => {
                 // Lua checks integer conversion first, then the input
                 // string, and only then the range of the supplied base.
@@ -3146,16 +3222,7 @@ impl Lua {
                 };
                 return self.raise_base_error(first, level as i32);
             }
-            "load"
-                if self.command_reader()
-                    && matches!(first, Value::Function(_) | Value::Native(_)) =>
-            {
-                let previous = self.debug_state.failed.replace(Vec::new());
-                let outcome = self.load_value(&args);
-                self.debug_state.failed = previous;
-                return outcome;
-            }
-            "load" => return self.load_value(&args),
+            "load" => return self.native_load(args),
             "collectgarbage" => self.control_gc(&args)?,
             "assert" => {
                 if truth(&first) {
@@ -3176,12 +3243,16 @@ impl Lua {
                 return self.raise_base_error(message, 1);
             }
             "pcall" | "xpcall" => {
+                if !Self::valid_protection(name, &args) {
+                    return if name == "xpcall" {
+                        self.base_argument(name, args, 2, Some("function"))
+                    } else {
+                        self.base_argument(name, args, 1, None)
+                    };
+                }
                 let mut arguments = args.into_iter().skip(1);
                 let handler = if name == "xpcall" {
-                    match arguments.next() {
-                        Some(f @ (Value::Function(_) | Value::Native(_))) => Some(f),
-                        _ => return Err("xpcall expects a message handler".into()),
-                    }
+                    arguments.next()
                 } else {
                     None
                 };
@@ -3244,7 +3315,10 @@ impl Lua {
             }
             "ipairs" => return Ok(vec![Value::Native("ipairsaux"), first, Value::Int(0)]),
             "ipairsaux" => {
-                let index = Value::Int(integer(at(&args, 1))?.wrapping_add(1));
+                let index = match crate::stdlib::integer(&at(&args, 1)) {
+                    Ok(number) => Value::Int(number.wrapping_add(1)),
+                    Err(reason) => return self.base_integer_error(name, args, 2, &reason),
+                };
                 let v = self.lookup(first, index.clone())?;
                 if v != Value::Nil {
                     return Ok(vec![index, v]);
@@ -3746,13 +3820,40 @@ print(temps())
                 .filter(|slot| TableSlot::get(slot).is_some())
                 .count()
         };
-        assert_eq!(count(&lua), 2); // globals and the shared file metatable
+        assert_eq!(count(&lua), 1); // globals
         lua.set_args(&[b"-".to_vec()], 0);
         lua.mark_final_script();
         lua.run_command_script(b"print(42)", b"=stdin")?;
         assert_eq!(lua.take_output(), b"42\n");
-        assert_eq!(count(&lua), 3); // plus arg
+        assert_eq!(count(&lua), 2); // plus arg
+        assert!(std::cell::LazyCell::get(&lua.metatables).is_none());
         assert!(lua.close().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn deferred_stream_bindings_match_mutable_metadata() -> Result<()> {
+        let mut vm = Lua::new();
+        let stdout = vm.stdout_id;
+        let stderr = vm.readers.stderr_id.unwrap();
+        let expected = HashMap::from(STREAMS);
+        for id in 0..vm.tables.len() {
+            assert_eq!(vm.table_metatable(id), expected.get(&id).copied());
+        }
+        assert!(std::cell::LazyCell::get(&vm.metatables).is_none());
+        vm.set_raw_metatable(&Value::Userdata(stdout), None);
+        assert_eq!(vm.table_metatable(stdout), None);
+        assert_eq!(vm.table_metatable(stderr), vm.readers.file_metatable);
+
+        let mut vm = Lua::new();
+        let other = vm.alloc();
+        vm.set_raw_metatable(&Value::Table(other), Some(0));
+        assert_eq!(vm.table_metatable(other), Some(0));
+        for (stream, mt) in STREAMS {
+            assert_eq!(vm.table_metatable(stream), Some(mt));
+        }
+        vm.run(b"collectgarbage()")?;
+        assert_eq!(vm.table_metatable(other), None);
         Ok(())
     }
 

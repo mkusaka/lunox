@@ -41,7 +41,7 @@ impl Lua {
         let Value::Table(id) = self.command_global("arg")? else {
             return Err("'arg' is not a table".into());
         };
-        let n = if self.metatables.contains_key(&id) {
+        let n = if self.table_metatable(id).is_some() {
             // A length handler can clear the global and run a collection.
             self.roots.value(&Value::Table(id));
             let length = self.unary_op("#", Value::Table(id))?;

@@ -188,7 +188,7 @@ spec fn sweep_key(s:SweepString) -> (bool,u64) {
     }
 }
 
-spec fn sweep_set(src:Seq<SweepString>,n:int) -> Set<(bool,u64)>
+pub(crate) closed spec fn sweep_set(src:Seq<SweepString>,n:int) -> Set<(bool,u64)>
     decreases n
 {
     if n<=0 { Set::empty() }

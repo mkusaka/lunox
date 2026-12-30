@@ -1,0 +1,200 @@
+//! Lazy bootstrap tables and the collector's strong-edge graph.
+//! Pending edges are those still hidden after any earlier field reads,
+//! writes and weak-mode filtering. The slot-to-object encoding is an input.
+use super::gc_graph::{Heap,reachable};
+use vstd::prelude::*;
+
+verus! {
+    #[derive(Clone,Copy,PartialEq,Eq,Structural)]
+    enum Builtin {
+        Math, Debug, StringLib, Coroutine, TableLib, Utf8, StringMeta, Io,
+        Stdout, Stderr, FileMeta, FileMethods, Package, Preload, Loaded,
+        Searchers, Registry, Os,
+    }
+
+    enum Endpoint { Global, MainThread, Arena(Builtin) }
+
+    spec fn initial(owner:Builtin,target:Endpoint,command:bool) -> bool {
+        match owner {
+            Builtin::StringMeta => target==Endpoint::Arena(Builtin::StringLib),
+            Builtin::Io => target==Endpoint::Arena(Builtin::Stderr)
+                || target==Endpoint::Arena(Builtin::Stdout),
+            Builtin::FileMeta => target==Endpoint::Arena(Builtin::FileMethods),
+            Builtin::Package => target==Endpoint::Arena(Builtin::Preload)
+                || target==Endpoint::Arena(Builtin::Loaded)
+                || target==Endpoint::Arena(Builtin::Searchers),
+            Builtin::Loaded => target==Endpoint::Global
+                || target==Endpoint::Arena(Builtin::Io)
+                || target==Endpoint::Arena(Builtin::Debug)
+                || target==Endpoint::Arena(Builtin::Coroutine)
+                || target==Endpoint::Arena(Builtin::Package)
+                || target==Endpoint::Arena(Builtin::Math)
+                || target==Endpoint::Arena(Builtin::TableLib)
+                || target==Endpoint::Arena(Builtin::StringLib)
+                || target==Endpoint::Arena(Builtin::Utf8)
+                || (command && target==Endpoint::Arena(Builtin::Os)),
+            Builtin::Registry => target==Endpoint::Global || target==Endpoint::MainThread
+                || target==Endpoint::Arena(Builtin::Preload)
+                || target==Endpoint::Arena(Builtin::Loaded)
+                || target==Endpoint::Arena(Builtin::Stdout),
+            _ => false,
+        }
+    }
+
+    spec fn exposed(slots:[Builtin;6],owner:Builtin) -> bool {
+        owner==slots[0] || owner==slots[1] || owner==slots[2] || owner==slots[3] || owner==slots[4] || owner==slots[5]
+    }
+
+    spec fn covers(slots:[Builtin;6]) -> bool {
+        forall |o:Builtin,t:Endpoint,command:bool| #[trigger] initial(o,t,command)
+            ==> exposed(slots,o)
+    }
+
+    fn linked_bootstrap() -> (slots: [Builtin; 6])
+        ensures covers(slots),
+    {
+        // START RUST
+        [
+            Builtin::StringMeta,
+            Builtin::Io,
+            Builtin::FileMeta,
+            Builtin::Package,
+            Builtin::Loaded,
+            Builtin::Registry,
+        ]
+        // END RUST
+    }
+
+    // Before the first mutation, direct stream reads agree with the
+    // two-entry map materialized on demand. Object IDs are distinct.
+    spec fn streams(pair:[(usize,usize);2]) -> Map<usize,usize> {
+        Map::empty().insert(pair[0].0,pair[0].1).insert(pair[1].0,pair[1].1)
+    }
+
+    spec fn lookup(m:Map<usize,usize>,id:usize) -> Option<usize> {
+        if m.dom().contains(id) { Some(m[id]) } else { None }
+    }
+
+    fn stream_binding(id: usize, pair: [(usize, usize); 2]) -> (out: Option<usize>)
+        requires pair[0].0 != pair[1].0,
+        ensures out == lookup(streams(pair),id),
+    {
+        // START RUST
+        if id == pair[0].0 {
+            Some(pair[0].1)
+        } else if id == pair[1].0 {
+            Some(pair[1].1)
+        } else {
+            None
+        }
+        // END RUST
+    }
+
+    proof fn redundant_binding(m:Map<usize,usize>,id:usize,mt:usize)
+        requires lookup(m,id)==Some(mt),
+        ensures m.insert(id,mt)==m,
+    {
+        assert(m.insert(id,mt) =~= m);
+    }
+
+    type Edge = (int,int);
+    type Owner = spec_fn(Edge)->Builtin;
+    type Target = spec_fn(Edge)->Endpoint;
+
+    // LazyCell::force retains the original table on a repeated force.
+    // Revealing slots can restore edges, but never adds a root.
+    spec fn scanned(h:Heap,pending:ISet<Edge>,owner:Owner,slots:[Builtin;6]) -> Heap {
+        Heap {
+            edges:ISet::new(|e:Edge| h.edges.contains(e)
+                && (!pending.contains(e) || exposed(slots,owner(e)))),
+            ..h
+        }
+    }
+
+    proof fn before_scan(h:Heap,pending:ISet<Edge>,owner:Owner,target:Target,
+                         command:bool,slots:[Builtin;6])
+        requires
+            covers(slots),
+            forall |e:Edge| #[trigger] pending.contains(e) ==> initial(owner(e),target(e),command),
+        ensures
+            scanned(h,pending,owner,slots)==h,
+            reachable(scanned(h,pending,owner,slots))==reachable(h),
+    {
+        let after=scanned(h,pending,owner,slots);
+        assert forall |e:Edge| #[trigger] after.edges.contains(e)==h.edges.contains(e) by {
+            if pending.contains(e) {
+                assert(initial(owner(e),target(e),command));
+                assert(exposed(slots,owner(e)));
+            }
+        }
+        assert(after.edges =~= h.edges);
+    }
+}
+
+// BEGIN init_string_metatable
+// let mt = Builtin::StringMeta.id();
+// self.tables[mt] = super::TableSlot::new(|| {
+// table.install_field(b"__index", Value::Table(Builtin::StringLib.id()));
+// table.install_field(event.as_bytes(), Value::Native(event));
+// END init_string_metatable
+
+// BEGIN open_io
+// let module = Builtin::Io.id();
+// let stdout = Builtin::Stdout.id();
+// let stderr = Builtin::Stderr.id();
+// self.tables[0].install_field(b"io", Value::Table(module));
+// self.tables[module] = super::TableSlot::new(|| {
+// table.install_field(b"stderr", Value::Userdata(Builtin::Stderr.id()));
+// table.install_field(b"stdout", Value::Userdata(Builtin::Stdout.id()));
+// END open_io
+
+// BEGIN open_package
+// cache.install_field(b"_G", Value::Table(0));
+// ("io", Builtin::Io),
+// ("debug", Builtin::Debug),
+// ("coroutine", Builtin::Coroutine),
+// ("package", Builtin::Package),
+// ("math", Builtin::Math),
+// ("table", Builtin::TableLib),
+// ("string", Builtin::StringLib),
+// ("utf8", Builtin::Utf8),
+// cache.install_field(name.as_bytes(), Value::Table(slot.id()));
+// cache.install_field(b"os", Value::Table(Builtin::Os.id()));
+// self.tables[Builtin::Searchers.id()] = TableSlot::new(|| {
+// table.install_array([Value::Native("package.preloader")]);
+// self.tables[Builtin::Package.id()] = TableSlot::new(|| {
+// ("preload", Builtin::Preload),
+// ("loaded", Builtin::Loaded),
+// ("searchers", Builtin::Searchers),
+// table.install_field(name.as_bytes(), Value::Table(slot.id()));
+// table.install_field(b"loadlib", Value::Native("package.loadlib"));
+// table.install_field(b"config", Value::bytes(config.into_bytes()));
+// self.tables[Builtin::Loaded.id()] = if command {
+// TableSlot::new(|| loaded(true))
+// TableSlot::new(|| loaded(false))
+// globals.install_field(b"package", Value::Table(Builtin::Package.id()));
+// globals.install_field(b"require", Value::Native("require"));
+// Builtin::Package.id(),
+// Builtin::Preload.id(),
+// Builtin::Loaded.id(),
+// END open_package
+
+// BEGIN open_registry
+// self.registry = Builtin::Registry.id();
+// self.tables[self.registry] = super::TableSlot::new(|| {
+// ("_PRELOAD", Value::Table(Builtin::Preload.id())),
+// ("_LOADED", Value::Table(Builtin::Loaded.id())),
+// ("_IO_output", Value::Userdata(Builtin::Stdout.id())),
+// table.install_array([Value::Bool(false), Value::Table(0), Value::Thread(0)]);
+// END open_registry
+
+// BEGIN create_file_metatable
+// let mt = super::Builtin::FileMeta.id();
+// let methods = super::Builtin::FileMethods.id();
+// self.tables[methods] = super::TableSlot::new(|| {
+// self.tables[mt] = super::TableSlot::new(|| {
+// table.install_field(b"__index", Value::Table(super::Builtin::FileMethods.id()));
+// table.install_field(b"__close", Value::Native("reader.finish"));
+// table.install_field(b"__tostring", Value::Native("reader.describe"));
+// table.install_field(b"__gc", Value::Native("reader.finish"));
+// END create_file_metatable

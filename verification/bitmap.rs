@@ -2724,6 +2724,30 @@ fn sweep_after_drain(
         // END RUST
     }
 
+    fn start_host_cycle(incremental: bool, credit: bool, sweeping: bool, planned: bool) -> (out: bool)
+        ensures out==(incremental && !credit && !sweeping && !planned),
+    {
+        // START RUST
+        incremental && !credit && !sweeping && !planned
+        // END RUST
+    }
+
+    // A C API request reaches both sites. A Lua library call reaches
+    // only the second. A prepared plan contains the unit restart cost.
+    fn step_entry(incremental:bool,credit:bool,sweeping:bool,planned:bool,api:bool)
+        -> (out:(bool,bool))
+        ensures
+            !(out.0 && out.1),
+            (out.0 || out.1)==(incremental && !credit && !sweeping && !planned),
+            out.0 ==> api,
+            out.1 ==> !api,
+            incremental && !credit && !sweeping ==> planned || out.0 || out.1,
+    {
+        let first=api && start_host_cycle(incremental,credit,sweeping,planned);
+        let second=start_host_cycle(incremental,credit,sweeping,planned || first);
+        (first,second)
+    }
+
     // A cost can exceed the remaining budget. Use mathematical sums
     // here so the specification does not overflow even for a full slice.
     spec fn work_sum(costs: Seq<usize>, start: int, end: int) -> int
@@ -3018,8 +3042,100 @@ fn sweep_after_drain(
         }
     }
 
+    // A slotless userdata joins the paid history immediately. Its
+    // metatable still follows ordinary discovery and can be pending.
+    fn settle_userdata(seen:&mut BTreeSet<usize>,waiting:&mut Vec<usize>,
+                       id:usize,mt:Option<usize>,Ghost(paid):Ghost<Seq<usize>>) -> (fresh:bool)
+        requires
+            obeys_cmp::<usize>(),obeys_cmp_concrete_eq::<usize>(),
+            btree_set_inv(old(seen)),old(waiting).len()<usize::MAX,
+            host_frontier(old(seen)@,old(waiting)@,paid),
+        ensures
+            btree_set_inv(final(seen)),
+            fresh==!old(seen)@.contains(id),
+            host_frontier(final(seen)@,final(waiting)@,if fresh {paid.push(id)} else {paid}),
+            !fresh ==> final(seen)@==old(seen)@ && final(waiting)@==old(waiting)@,
+            fresh ==> (final(seen)@,final(waiting)@)==
+                offer_step((old(seen)@.insert(id),old(waiting)@),mt),
+            fresh ==> !final(waiting)@.contains(id),
+    {
+        let ghost prior=seen@;
+        if !seen.insert(id) {
+            assert(prior.contains(id));
+            assert(seen@ =~= prior);
+            return false;
+        }
+        proof {
+            broadcast use vstd::set::group_set_lemmas;
+            assert(!prior.contains(id));
+            assert(seen@.len()==prior.len()+1);
+            fresh_push(paid,id);
+            assert forall |v:usize| #[trigger] seen@.contains(v) ==
+                (waiting@.contains(v) || paid.push(id).contains(v)) by {
+                pushed(paid,id,v);
+                assert(prior.contains(v)==(waiting@.contains(v)||paid.contains(v)));
+            }
+            assert forall |v:usize| #[trigger] waiting@.contains(v)
+                implies !paid.push(id).contains(v) by {
+                pushed(paid,id,v);
+                assert(v!=id);
+            }
+            assert(host_frontier(seen@,waiting@,paid.push(id)));
+        }
+        host_offer(seen,waiting,mt,Ghost(paid.push(id)));
+        proof { pushed(paid,id,id); }
+        assert(!waiting@.contains(id));
+        true
+    }
+
+    // Forget slotless IDs when predicting the gray stack. Already-paid
+    // userdata must not offer a newly attached metatable on a later hit.
+    spec fn queued_view(state:PlanStack,zero:Set<usize>) -> PlanStack {
+        (state.0.difference(zero),state.1)
+    }
+
+    proof fn projected_offer(state:PlanStack,zero:Set<usize>,item:Option<usize>)
+        requires item.is_some() ==> !zero.contains(item.unwrap()),
+        ensures queued_view(offer_step(state,item),zero)==
+            offer_step(queued_view(state,zero),item),
+    {
+        if let Some(id)=item {
+            assert(state.0.insert(id).difference(zero) =~= state.0.difference(zero).insert(id));
+            assert(state.0.difference(zero).contains(id)==state.0.contains(id));
+        }
+    }
+
+    fn projected_userdata(seen:&mut BTreeSet<usize>,waiting:&mut Vec<usize>,
+                          id:usize,mt:Option<usize>,Ghost(paid):Ghost<Seq<usize>>,
+                          Ghost(zero):Ghost<Set<usize>>) -> (edge:Option<usize>)
+        requires
+            obeys_cmp::<usize>(),obeys_cmp_concrete_eq::<usize>(),
+            btree_set_inv(old(seen)),old(waiting).len()<usize::MAX,
+            host_frontier(old(seen)@,old(waiting)@,paid),
+            zero.contains(id),mt.is_some() ==> !zero.contains(mt.unwrap()),
+        ensures
+            edge==if old(seen)@.contains(id) {None} else {mt},
+            queued_view((final(seen)@,final(waiting)@),zero)==
+                offer_step(queued_view((old(seen)@,old(waiting)@),zero),edge),
+            btree_set_inv(final(seen)),
+            host_frontier(final(seen)@,final(waiting)@,
+                if old(seen)@.contains(id) {paid} else {paid.push(id)}),
+    {
+        let ghost prior=seen@;
+        let ghost stack=waiting@;
+        if settle_userdata(seen,waiting,id,mt,Ghost(paid)) {
+            proof {
+                assert(prior.insert(id).difference(zero) =~= prior.difference(zero));
+                projected_offer((prior.insert(id),stack),zero,mt);
+            }
+            mt
+        } else {
+            None
+        }
+    }
+
     spec fn root_table(value:Value) -> Option<usize> {
-        match value { Value::Table(id)=>Some(id), _=>None }
+        match value { Value::Table(id)|Value::Userdata(id)=>Some(id), _=>None }
     }
 
     spec fn stack_plan(initial:Set<usize>,stack:Seq<Value>,n:int) -> PlanStack
@@ -3051,7 +3167,7 @@ fn sweep_after_drain(
                 (seen@,waiting@)==stack_plan(initial,stack@,i as int),
             decreases stack.len()-i
         {
-            let item=match stack[i] { Value::Table(id)=>Some(id), _=>None };
+            let item=match stack[i] { Value::Table(id)|Value::Userdata(id)=>Some(id), _=>None };
             host_offer(seen,waiting,item,Ghost(paid));
             assert((seen@,waiting@)==stack_plan(initial,stack@,i+1));
             i+=1;
@@ -3061,7 +3177,7 @@ fn sweep_after_drain(
     // Table keys precede table values. A collectable key on a weak-key
     // table blocks the value even when it is not itself a table.
     spec fn host_pair_step(before:PlanStack,wk:bool,wv:bool,k:Key,v:Value) -> PlanStack {
-        let key=match k { Key::Table(id)=>Some(id), _=>None };
+        let key=match k { Key::Table(id)|Key::Userdata(id)=>Some(id), _=>None };
         let first=offer_step(before,if wk {None} else {key});
         if wv || (wk && key_object(k).is_some()) { first }
         else { offer_step(first,root_table(v)) }
@@ -3081,10 +3197,10 @@ fn sweep_after_drain(
                 host_pair_step((old(seen)@,old(waiting)@),wk,wv,key,value),
     {
         let weak_key=wk && Object::from_key(&key).is_some();
-        let k=if !wk { match key { Key::Table(id)=>Some(id), _=>None } } else { None };
+        let k=if !wk { match key { Key::Table(id)|Key::Userdata(id)=>Some(id), _=>None } } else { None };
         host_offer(seen,waiting,k,Ghost(paid));
         if !wv && !weak_key {
-            let v=match value { Value::Table(id)=>Some(id), _=>None };
+            let v=match value { Value::Table(id)|Value::Userdata(id)=>Some(id), _=>None };
             host_offer(seen,waiting,v,Ghost(paid));
         }
     }
@@ -3143,10 +3259,17 @@ fn sweep_after_drain(
         }
     }
 
+    spec fn visit_cost(array:usize,nodes:usize,units:Option<usize>) -> int {
+        match units {
+            Some(n)=>1+n,
+            None=>1+array+if nodes==0 {2int} else {2*nodes},
+        }
+    }
+
     // Take the supplied row snapshot at the actual pop, before any
     // later requests can mutate the table or change its metatable.
     fn host_visit(seen:&mut BTreeSet<usize>,waiting:&mut Vec<usize>,left:usize,
-                  array:usize,nodes:usize,mt:Option<usize>,mode:&[u8],range:bool,
+                  array:usize,nodes:usize,units:Option<usize>,mt:Option<usize>,mode:&[u8],range:bool,
                   entries:&[(Key,Value)],strings:usize,Ghost(paid):Ghost<Seq<usize>>)
         -> (out:(usize,usize,usize))
         requires
@@ -3154,6 +3277,7 @@ fn sweep_after_drain(
             btree_set_inv(old(seen)),old(waiting).len()>0,left>0,
             old(waiting).len()+2*entries.len()<=usize::MAX,
             array<=usize::MAX/32,nodes<=usize::MAX/64,
+            units!=Some(0usize),units!=Some(usize::MAX),
             host_frontier(old(seen)@,old(waiting)@,paid),
         ensures
             btree_set_inv(final(seen)),
@@ -3162,24 +3286,30 @@ fn sweep_after_drain(
             out.1<left,
             out.2==counted_bytes(strings,entries@,if range {0int} else {entries.len() as int}),
             ({
-                let charge=1+array+if nodes==0 {2int} else {2*nodes};
+                let charge=visit_cost(array,nodes,units);
                 out.1==if charge>=left {0int} else {left-charge}
             }),
             ({
                 let start=(old(seen)@,old(waiting)@.drop_last());
                 let n=if range {0int} else {entries.len() as int};
                 (final(seen)@,final(waiting)@)==host_row_plan(start,mt,
-                    mt.is_some() && appears(mode@,0,b'k'),mt.is_some() && appears(mode@,0,b'v'),
+                    units.is_none() && mt.is_some() && appears(mode@,0,b'k'),
+                    units.is_none() && mt.is_some() && appears(mode@,0,b'v'),
                     entries@,n)
             }),
     {
         let ghost initial=waiting.len();
         let id=host_pop(waiting,Ghost(seen@),Ghost(paid));
-        let remaining=left.saturating_sub(traversal_charge(array,nodes));
+        let cost=match units {
+            Some(n)=>1+n,
+            None=>traversal_charge(array,nodes),
+        };
+        assert(cost==visit_cost(array,nodes,units));
+        let remaining=left.saturating_sub(cost);
         let ghost start=(seen@,waiting@);
         let ghost done=paid.push(id);
         host_offer(seen,waiting,mt,Ghost(done));
-        let (wk,wv)=if mt.is_some() { weak_mode(mode) } else { (false,false) };
+        let (wk,wv)=if units.is_none() && mt.is_some() { weak_mode(mode) } else { (false,false) };
         if range { return (id,remaining,strings); }
         let mut slots=strings;
         let mut i=0usize;
@@ -3209,6 +3339,7 @@ fn sweep_after_drain(
         id:usize,
         array:usize,
         nodes:usize,
+        units:Option<usize>,
         mt:Option<usize>,
         mode:Vec<u8>,
         range:bool,
@@ -3223,7 +3354,7 @@ fn sweep_after_drain(
     }
 
     spec fn row_cost(row:HostRow) -> int {
-        1+row.array+if row.nodes==0 {2int} else {2*row.nodes}
+        visit_cost(row.array,row.nodes,row.units)
     }
 
     spec fn trace_slots(rows:Seq<HostRow>,n:int,initial:usize) -> int
@@ -3250,16 +3381,212 @@ fn sweep_after_drain(
         }
     }
 
+    // The three identity spaces may have equal raw indices. Number
+    // non-main threads from the first token after both arena ranges.
+    spec fn gray_decode(t:usize,f:usize,token:usize) -> Object {
+        if token<t+f { decode(t,token) }
+        else { Object::Thread((token-t-f+1) as usize) }
+    }
+
+    spec fn gray_id(t:usize,f:usize,obj:Option<Object>,captures:usize) -> Option<usize> {
+        match obj {
+            Some(Object::Table(id))=>Some(id),
+            Some(Object::Function(id)) if captures>0=>Some((t+id) as usize),
+            Some(Object::Thread(id)) if id>0=>Some((t+f+id-1) as usize),
+            _=>None,
+        }
+    }
+
+    spec fn endpoint_ok(t:usize,f:usize,obj:Option<Object>) -> bool {
+        match obj {
+            Some(Object::Thread(id))=>t+f+id<=usize::MAX,
+            Some(id)=>valid(t,f,id),
+            None=>true,
+        }
+    }
+
+    fn gray_token(t:usize,f:usize,obj:Option<Object>,captures:usize) -> (out:Option<usize>)
+        requires t+f<=usize::MAX,endpoint_ok(t,f,obj),
+        ensures
+            out==gray_id(t,f,obj,captures),
+            out.is_some() ==> out.unwrap()<usize::MAX && obj==Some(gray_decode(t,f,out.unwrap())),
+            out.is_some() ==> (out.unwrap()<t <==> obj.unwrap() is Table),
+            out.is_some() ==> (out.unwrap()>=t+f <==> obj.unwrap() is Thread),
+    {
+        let Some(item)=obj else {return None;};
+        match item {
+            Object::Function(_) if captures==0 => None,
+            Object::Thread(id) => if id==0 {None} else {Some(t+f+(id-1))},
+            _ => object_roundtrip(t,f,item),
+        }
+    }
+
+    // Reuse the table-token branch of the work estimator. Preserving
+    // nonqueued keys matters for the weak-key test on their values.
+    fn gray_key(t:usize,f:usize,key:Key,captures:usize) -> (out:Key)
+        requires t+f<=usize::MAX,endpoint_ok(t,f,key_object(key)),
+        ensures
+            (match out {Key::Table(id)|Key::Userdata(id)=>Some(id),_=>None})==
+                gray_id(t,f,key_object(key),captures),
+            key_object(out).is_some()==key_object(key).is_some(),
+            (out is Bytes)==(key is Bytes),
+    {
+        match gray_token(t,f,Object::from_key(&key),captures) {
+            Some(id)=>Key::Table(id),
+            None=>key,
+        }
+    }
+
+    fn gray_value(t:usize,f:usize,value:Value,captures:usize) -> (out:Value)
+        requires t+f<=usize::MAX,endpoint_ok(t,f,value_object(value)),
+        ensures
+            root_table(out)==gray_id(t,f,value_object(value),captures),
+            byte_slot(out)==byte_slot(value),
+    {
+        match gray_token(t,f,Object::from_value(&value),captures) {
+            Some(id)=>Value::Table(id),
+            None=>value,
+        }
+    }
+
+    // Each (value, count) is the capture cell read at propagation and
+    // the callback width of that value if it is itself a function.
+    spec fn capture_ok(t:usize,f:usize,cells:Seq<(Value,usize)>) -> bool {
+        forall |i:int| 0<=i<cells.len() ==>
+            endpoint_ok(t,f,value_object((#[trigger] cells[i]).0))
+    }
+
+    spec fn capture_entry(t:usize,f:usize,cell:(Value,usize),entry:(Key,Value)) -> bool {
+        &&& entry.0 is Int
+        &&& root_table(entry.1)==gray_id(t,f,value_object(cell.0),cell.1)
+        &&& byte_slot(entry.1)==byte_slot(cell.0)
+    }
+
+    fn strong_entries(t:usize,f:usize,cells:&[(Value,usize)]) -> (out:Vec<(Key,Value)>)
+        requires t+f<=usize::MAX,capture_ok(t,f,cells@),
+        ensures
+            out.len()==cells.len(),
+            forall |i:int| 0<=i<cells.len() ==>
+                capture_entry(t,f,cells@[i],#[trigger] out@[i]),
+    {
+        let mut entries=Vec::new();
+        let mut i=0usize;
+        while i<cells.len()
+            invariant
+                t+f<=usize::MAX,capture_ok(t,f,cells@),
+                entries.len()==i<=cells.len(),
+                forall |j:int| 0<=j<i ==>
+                    capture_entry(t,f,cells@[j],#[trigger] entries@[j]),
+            decreases cells.len()-i
+        {
+            let (value,width)=cells[i];
+            let projected=gray_value(t,f,value,width);
+            entries.push((Key::Int,projected));
+            assert(capture_entry(t,f,cells@[i as int],entries@[i as int]));
+            i+=1;
+        }
+        entries
+    }
+
+    fn capture_snapshot(t:usize,f:usize,id:usize,cells:&[(Value,usize)]) -> (row:HostRow)
+        requires
+            t+f<=usize::MAX,id<f,0<cells.len()<usize::MAX,
+            capture_ok(t,f,cells@),
+        ensures
+            row.id==t+id,gray_decode(t,f,row.id)==Object::Function(id),
+            t<=row.id<t+f,row.mt.is_none(),!row.range,
+            row.array==0,row.nodes==0,row.units==Some(cells.len()),
+            row_cost(row)==1+cells.len(),row.entries.len()==cells.len(),
+            forall |i:int| 0<=i<cells.len() ==>
+                capture_entry(t,f,cells@[i],#[trigger] row.entries@[i]),
+    {
+        let token=gray_token(t,f,Some(Object::Function(id)),cells.len()).unwrap();
+        let entries=strong_entries(t,f,cells);
+        HostRow{id:token,array:0,nodes:0,units:Some(cells.len()),
+                mt:None,mode:Vec::new(),range:false,entries}
+    }
+
+    spec fn thread_prefix(new:Option<(Value,usize)>) -> Seq<(Value,usize)> {
+        match new {
+            Some(cell) if !(cell.0 is Nil)=>seq![cell],
+            _=>Seq::empty(),
+        }
+    }
+
+    fn thread_snapshot(t:usize,f:usize,id:usize,new:Option<(Value,usize)>,
+                       mut api:Vec<(Value,usize)>) -> (row:HostRow)
+        requires
+            id>0,t+f+id<=usize::MAX,
+            api.len()+thread_prefix(new).len()+2<=usize::MAX,
+            capture_ok(t,f,thread_prefix(new)+api@),
+        ensures ({
+            let cells=thread_prefix(new)+api@;
+            &&& row.id==t+f+id-1
+            &&& gray_decode(t,f,row.id)==Object::Thread(id)
+            &&& row.array==0 && row.nodes==0 && row.mt.is_none() && !row.range
+            &&& row.units==Some((cells.len()+1) as usize)
+            &&& row_cost(row)==2+cells.len()
+            &&& row.entries.len()==cells.len()
+            &&& forall |i:int| 0<=i<cells.len() ==>
+                capture_entry(t,f,cells[i],#[trigger] row.entries@[i])
+        }),
+    {
+        let token=gray_token(t,f,Some(Object::Thread(id)),0).unwrap();
+        let mut cells=Vec::new();
+        if let Some(cell)=new {
+            if !matches!(cell.0,Value::Nil) { cells.push(cell); }
+        }
+        assert(cells@==thread_prefix(new));
+        let ghost expected=thread_prefix(new)+api@;
+        cells.append(&mut api);
+        assert(cells@==expected);
+        let entries=strong_entries(t,f,cells.as_slice());
+        HostRow{id:token,array:0,nodes:0,units:Some(cells.len()+1),
+                mt:None,mode:Vec::new(),range:false,entries}
+    }
+
+    // An independent witness for a valid replay consists only of the
+    // visited sets and pending stacks before and after each expansion.
+    spec fn planned_row(prior:PlanStack,row:HostRow,next:PlanStack) -> bool {
+        let before=(prior.0,prior.1.drop_last());
+        let wk=row.units.is_none() && row.mt.is_some() && appears(row.mode@,0,b'k');
+        let wv=row.units.is_none() && row.mt.is_some() && appears(row.mode@,0,b'v');
+        let count=if row.range {0int} else {row.entries.len() as int};
+        &&& prior.1.len()>0
+        &&& prior.1.last()==row.id
+        &&& row.units!=Some(0usize) && row.units!=Some(usize::MAX)
+        &&& row.array<=usize::MAX/32 && row.nodes<=usize::MAX/64
+        &&& prior.1.len()+2*row.entries.len()<=usize::MAX
+        &&& next==host_row_plan(before,row.mt,wk,wv,row.entries@,count)
+    }
+
+    spec fn plan_history(registry:usize,stack:Seq<Value>,rows:Seq<HostRow>,cut:usize,
+                         states:Seq<PlanStack>) -> bool {
+        &&& 0<cut<=rows.len()
+        &&& states.len()==rows.len()+2
+        &&& states[0]==(Set::<usize>::empty().insert(registry),seq![registry])
+        &&& states[cut as int].1.len()==0
+        &&& states[cut+1]==stack_plan(states[cut as int].0,stack,stack.len() as int)
+        &&& states[rows.len()+1].1.len()==0
+        &&& forall |i:int| 0<=i<rows.len() ==> ({
+            let j=if i<cut {i} else {i+1};
+            planned_row(states[j],#[trigger] rows[i],states[j+1])
+        })
+    }
+
     // Each row is a snapshot taken at the corresponding pop. Validate
     // the pop ID, both empty-stack boundaries and the thread location
     // before reporting the stream of indivisible charges.
-    fn host_transcript(registry:usize,stack:&[Value],prefix:usize,rows:&[HostRow],cut:usize)
+    fn host_transcript(registry:usize,stack:&[Value],prefix:usize,rows:&[HostRow],cut:usize,
+                       Ghost(states):Ghost<Seq<PlanStack>>)
         -> (out:Option<(Vec<usize>,usize,BTreeSet<usize>)>)
         requires
             obeys_cmp::<usize>(),obeys_cmp_concrete_eq::<usize>(),
             prefix+stack.len()+2<=usize::MAX,rows.len()<usize::MAX,
             0<cut<=rows.len(),
-        ensures out.is_some() ==> ({
+        ensures
+            plan_history(registry,stack@,rows@,cut,states) ==> out.is_some(),
+            out.is_some() ==> ({
             let (visits,slots,seen)=out.unwrap();
             let paid=paid_ids(rows@,rows.len() as int);
             let thread=(prefix+stack.len()+2) as usize;
@@ -3272,6 +3599,7 @@ fn sweep_after_drain(
             &&& slots==trace_slots(rows@,rows.len() as int,stack_bytes(stack@,stack.len() as int) as usize)
         }),
     {
+        let ghost certified=plan_history(registry,stack@,rows@,cut,states);
         let (mut seen,mut waiting)=host_seed(registry);
         let initial=stack_strings(stack);
         let mut strings=initial;
@@ -3286,6 +3614,8 @@ fn sweep_after_drain(
                 drained ==> cut<=i,
                 !drained ==> i<=cut,
                 visits.len()==i+if drained {1int} else {0int},
+                certified==plan_history(registry,stack@,rows@,cut,states),
+                certified ==> states[visits.len() as int]==(seen@,waiting@),
                 visits@==trace_costs(rows@,i as int,cut,thread,drained),
                 strings==trace_slots(rows@,i as int,initial),
                 obeys_cmp::<usize>(),obeys_cmp_concrete_eq::<usize>(),
@@ -3296,15 +3626,23 @@ fn sweep_after_drain(
         {
             let ghost paid=paid_ids(rows@,i as int);
             if !drained && i==cut {
+                assert(certified ==> waiting.len()==0);
                 if !waiting.is_empty() { return None; }
                 host_stack_plan(&mut seen,&mut waiting,stack,Ghost(paid));
+                assert(certified ==> states[cut+1]==(seen@,waiting@));
                 visits.push(thread);
                 drained=true;
                 assert(visits@==trace_costs(rows@,i as int,cut,thread,true));
             } else {
                 assert(i<rows.len());
                 let row=&rows[i];
+                let ghost j=visits.len() as int;
+                assert(j==if i<cut {i as int} else {i+1});
+                assert(certified ==> planned_row((seen@,waiting@),*row,states[j+1]));
+                assert(certified ==> waiting.len()>0 && waiting@[waiting.len()-1]==row.id);
+                assert(certified ==> row.entries.len()<=(usize::MAX-waiting.len())/2);
                 if waiting.len()==0 || row.id!=waiting[waiting.len()-1]
+                    || row.units==Some(0usize) || row.units==Some(usize::MAX)
                     || row.array>usize::MAX/32 || row.nodes>usize::MAX/64
                     || row.entries.len()>(usize::MAX-waiting.len())/2 {
                     return None;
@@ -3312,9 +3650,10 @@ fn sweep_after_drain(
                 assert(waiting@.last()==row.id);
                 assert(waiting.len()+2*row.entries.len()<=usize::MAX);
                 let (id,remaining,slots)=host_visit(&mut seen,&mut waiting,usize::MAX,
-                    row.array,row.nodes,row.mt,row.mode.as_slice(),row.range,
+                    row.array,row.nodes,row.units,row.mt,row.mode.as_slice(),row.range,
                     row.entries.as_slice(),strings,Ghost(paid));
                 assert(id==row.id);
+                assert(certified ==> states[j+1]==(seen@,waiting@));
                 assert(paid_ids(rows@,i+1)==paid.push(id));
                 assert(row_cost(*row)<=usize::MAX);
                 assert(usize::MAX-remaining==row_cost(*row));
@@ -3325,6 +3664,7 @@ fn sweep_after_drain(
                 i+=1;
             }
         }
+        assert(certified ==> waiting.len()==0);
         if !waiting.is_empty() { return None; }
         assert(waiting@ =~= Seq::<usize>::empty());
         Some((visits,strings,seen))
@@ -3371,13 +3711,13 @@ fn sweep_after_drain(
     }
 
     fn host_plan(costs:&[usize], visits:&[usize], quota:usize, refill:u64, request:i64,
-                 candidates:usize, strings:usize) -> (out:(usize,usize))
+                 candidates:usize, strings:usize, immediate:usize) -> (out:(usize,usize))
         requires
             quota>0, costs@==seq![1usize], visits.len()>=2,
         ensures
             out.0==visits.len(),
             ({
-                let units=ordinary_items(visits.len()-1,strings as int,candidates as int);
+                let units=ordinary_items(visits.len()-1+immediate,strings as int,candidates as int);
                 &&& out.1>=7
                 &&& (out.1-7)*20<units<=(out.1-6)*20
             }),
@@ -3410,9 +3750,10 @@ fn sweep_after_drain(
                 if done {
                     assert(next==costs.len());
                     assert(visited==visits.len());
-                    let count=(visited-1).saturating_add(strings);
+                    let tables=(visited-1).saturating_add(immediate);
+                    let count=tables.saturating_add(strings);
                     let units=count.saturating_add(candidates);
-                    assert(units==ordinary_items(visits.len()-1,strings as int,candidates as int));
+                    assert(units==ordinary_items(visits.len()-1+immediate,strings as int,candidates as int));
                     assert(units>0);
                     let ordinary=(units-1)/20+1;
                     assert((ordinary-1)*20<units<=ordinary*20);
@@ -3430,7 +3771,7 @@ fn sweep_after_drain(
     // The vectors supplied here are the output of mark_live at the
     // atomic boundary, never a stale snapshot from plan construction.
     fn planned_host_to_pause(
-        visits:&[usize],strings:usize,work:&mut Vec<Object>,
+        visits:&[usize],strings:usize,immediate:usize,work:&mut Vec<Object>,
         tables:&mut Vec<usize>,functions:&mut Vec<usize>,
         sizes:&[usize],f:usize,stepsize:usize,stepmul:usize,request:i64,
         Ghost(live):Ghost<ISet<int>>,
@@ -3452,10 +3793,53 @@ fn sweep_after_drain(
         let quota=scaled/100;
         let refill=stepsize as u64;
         let costs=vec![1usize];
-        let (visited,batches)=host_plan(costs.as_slice(),visits,quota,refill,request,work.len(),strings);
+        let (visited,batches)=host_plan(costs.as_slice(),visits,quota,refill,request,work.len(),strings,immediate);
         assert(visited==visits.len());
         host_to_pause(work,tables,functions,sizes,f,stepsize,stepmul,request,
                       refill,0,batches,Ghost(live));
+    }
+
+    spec fn with_immediate(seen:Set<usize>,ids:Seq<usize>,n:int) -> Set<usize>
+        decreases n
+    {
+        if n<=0 {seen} else {with_immediate(seen,ids,n-1).insert(ids[n-1])}
+    }
+
+    // The transcript supplies every slotless discovery, including
+    // aliases. Only the first insertion contributes to sweep work.
+    fn count_immediate(seen:&mut BTreeSet<usize>,ids:&[usize]) -> (fresh:usize)
+        requires
+            obeys_cmp::<usize>(),obeys_cmp_concrete_eq::<usize>(),btree_set_inv(old(seen)),
+        ensures
+            btree_set_inv(final(seen)),fresh<=ids.len(),
+            final(seen)@==with_immediate(old(seen)@,ids@,ids.len() as int),
+            final(seen)@.len()==old(seen)@.len()+fresh,
+    {
+        let ghost prior=seen@;
+        let mut i=0usize;
+        let mut total=0usize;
+        while i<ids.len()
+            invariant
+                obeys_cmp::<usize>(),obeys_cmp_concrete_eq::<usize>(),btree_set_inv(seen),
+                total<=i<=ids.len(),
+                seen@==with_immediate(prior,ids@,i as int),
+                seen@.len()==prior.len()+total,
+            decreases ids.len()-i
+        {
+            let ghost before=seen@;
+            let id=ids[i];
+            let first=seen.insert(id);
+            proof {
+                broadcast use vstd::set::group_set_lemmas;
+                assert(first==!before.contains(id));
+                assert(seen@==before.insert(id));
+                assert(seen@.len()==before.len()+if first {1int} else {0int});
+                assert(seen@==with_immediate(prior,ids@,i+1));
+            }
+            if first {total+=1;}
+            i+=1;
+        }
+        total
     }
 
     // Certification rejects an inconsistent history before touching
@@ -3463,10 +3847,10 @@ fn sweep_after_drain(
     // charges and the distinct string count to the pause proof.
     fn checked_host_cycle(
         registry:usize,stack:&[Value],prefix:usize,rows:&[HostRow],cut:usize,
-        occurrences:&[crate::guest_layout::SweepString],
+        occurrences:&[crate::guest_layout::SweepString],slotless:&[usize],
         work:&mut Vec<Object>,tables:&mut Vec<usize>,functions:&mut Vec<usize>,
         sizes:&[usize],f:usize,stepsize:usize,stepmul:usize,request:i64,
-        Ghost(live):Ghost<ISet<int>>,
+        Ghost(live):Ghost<ISet<int>>,Ghost(states):Ghost<Seq<PlanStack>>,
     ) -> (accepted:bool)
         requires
             obeys_cmp::<usize>(),obeys_cmp_concrete_eq::<usize>(),
@@ -3477,6 +3861,9 @@ fn sweep_after_drain(
             free_ok(sizes.len(),false,live,old(tables)@),
             free_ok(f,true,live,old(functions)@),
         ensures
+            plan_history(registry,stack@,rows@,cut,states) &&
+                occurrences.len()==trace_slots(rows@,rows.len() as int,
+                    stack_bytes(stack@,stack.len() as int) as usize) ==> accepted,
             accepted ==> final(work).len()==0 &&
                 reclaimed(sizes.len(),f,live,final(tables)@,final(functions)@),
             !accepted ==> final(work)@==old(work)@ && final(tables)@==old(tables)@
@@ -3484,13 +3871,15 @@ fn sweep_after_drain(
             free_ok(sizes.len(),false,live,final(tables)@),
             free_ok(f,true,live,final(functions)@),
     {
-        let Some((visits,slots,seen))=host_transcript(registry,stack,prefix,rows,cut)
+        let Some((visits,slots,mut seen))=host_transcript(registry,stack,prefix,rows,cut,Ghost(states))
             else { return false; };
         if slots!=occurrences.len() { return false; }
         let strings=crate::guest_layout::sweep_identities(occurrences);
         assert(strings<=slots);
         assert(visits.len()==seen@.len()+1);
-        planned_host_to_pause(visits.as_slice(),strings,work,tables,functions,
+        let immediate=count_immediate(&mut seen,slotless);
+        assert(seen@.len()==visits.len()-1+immediate);
+        planned_host_to_pause(visits.as_slice(),strings,immediate,work,tables,functions,
                               sizes,f,stepsize,stepmul,request,Ghost(live));
         true
     }

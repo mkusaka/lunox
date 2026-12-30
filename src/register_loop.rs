@@ -272,7 +272,7 @@ fn resolve(vm: &Lua, r: &Frame, a: usize, len: usize) -> Option<Plan> {
         let Value::Table(id) = r.read(dst).ok()? else {
             return None;
         };
-        if vm.metatables.contains_key(&id) {
+        if vm.table_metatable(id).is_some() {
             return None;
         }
         let source = if op.c() == a + 2 {

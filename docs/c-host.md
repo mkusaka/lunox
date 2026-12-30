@@ -139,7 +139,9 @@ and control flow through callbacks.
   storage. The [CBMC harness](../verification/host_bounds.c) checks
   literal offsets including the trailing NUL. Mode
   rejection reads at most one nonempty reader block. Lua's `load` and
-  `loadfile` reject `B` before invoking a reader. The C helper
+  `loadfile` reject `B` before invoking a reader. Lua's `load` converts
+  a numeric source, mode and name in that order before validating a
+  reader. A failed conversion exposes the earlier edits. The C helper
   `luaL_loadfilex` reopens named binary inputs and skips the BOM and
   first-line comment again. Standard input is read in one pass.
 * `lua_dump` presents the writer with individual serialized fields and
@@ -273,7 +275,10 @@ and control flow through callbacks.
   first. The Rust embedding API handles exit requests separately.
 * Warning callbacks can inspect the arguments of warn, reenter Lua and
   raise a protected error. Numeric arguments convert in order even when
-  the sink is disabled. A failed conversion emits no partial warning. Line and count hooks may yield
+  the sink is disabled. Failed initial validation emits no partial warning.
+  If a callback changes a later argument to a number, conversion runs
+  again before delivery. Earlier callbacks have already completed.
+  Line and count hooks may yield
   zero results without a continuation. The hook must return after
   requesting a yield. On Linux a signal handler may call lua_sethook to
   interrupt a running script. The setter publishes the latest update for
@@ -344,8 +349,10 @@ and control flow through callbacks.
   Substitutions charge for captures passed to a function or used as a
   table key and for a new result. An unchanged `string.gsub` result keeps
   its original string. `tostring` also preserves a string supplied by its
-  caller or a metamethod and charges for newly rendered values. For
-  object labels the client formats the same address as `luaL_tolstring`.
+  caller or a metamethod and charges for newly rendered values. If
+  conversion fails in `tostring` or `print`, a resumed thread exposes the
+  arguments and any temporary metamethod result or `__name` field.
+  For object labels the client formats the same address as `luaL_tolstring`.
   Long `__name` values use the formatter's scratch storage without
   requiring a userdata allocation in `luaL_tolstring`.
   The `%p` conversion in `string.format` uses the same object address as
@@ -455,8 +462,12 @@ and control flow through callbacks.
   repeated cycles, array reservations, global and stack roots, and the
   20-object sweep boundary. Reachability still uses an atomic trace.
   Sweep estimates deduplicate short strings by content and long shared
-  strings by allocation. External strings and mutations during a cycle
-  can still affect timing.
+  strings by allocation. Userdata with no user slots marks its metatable
+  immediately. Other userdata costs one unit plus its declared slot count,
+  including nil slots. A C closure charges for all upvalues and traces
+  their contents in order. A light C function has no sweep entry.
+  A new child thread charges its visible stack and private function
+  position. Suspended frames and external strings can still affect timing.
   Mutations between steps, weak keys, function captures, allocation
   charges and finalizers can also change cycle lengths.
 * Respect stack preconditions and the one-million-slot ceiling.

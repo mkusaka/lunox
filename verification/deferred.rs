@@ -17,6 +17,27 @@ verus! {
         // END RUST
     }
 
+    // Reserve for each distinct argument position without touching a
+    // hash table. An already observed smaller capacity still forces growth.
+    fn argument_hint(n: usize, slots: usize, index: Option<usize>) -> (out: Option<u8>)
+        ensures
+            out.is_some() == (n < slots && n < u8::MAX
+                && (index.is_none() || n < index.unwrap())),
+            out.is_some() ==> out.unwrap() as int == n as int + 1,
+    {
+        // START RUST
+        let limit = match index {
+            Some(allocated) => slots.min(allocated),
+            None => slots,
+        };
+        if n < limit && n < u8::MAX as usize {
+            Some((n + 1) as u8)
+        } else {
+            None
+        }
+        // END RUST
+    }
+
     // Key::new canonicalizes a numeric input before table selection.
     // Float is the residual bit-pattern domain. Integer aliases use Int.
     enum Key {

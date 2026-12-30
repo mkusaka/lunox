@@ -264,7 +264,7 @@ impl<'a> Store<'a> {
                 };
                 // A metatable can intercept the first missing key, or
                 // change behavior part-way through the assignment series.
-                if vm.metatables.contains_key(&id) {
+                if vm.table_metatable(id).is_some() {
                     return None;
                 }
                 Dest::Indexed(id)

@@ -206,6 +206,21 @@ fn field_candidate(field: &[u8], target: &[u8]) -> bool {
     field.len() == target.len() && field.first() == target.first()
 }
 
+// A fresh argv entry needs one more index position even if the hash
+// table has not been built yet. An observed reservation cannot grow
+// implicitly. Fall back to normal insertion when either store is full.
+fn argument_hint(n: usize, slots: usize, index: Option<usize>) -> Option<u8> {
+    let limit = match index {
+        Some(allocated) => slots.min(allocated),
+        None => slots,
+    };
+    if n < limit && n < u8::MAX as usize {
+        Some((n + 1) as u8)
+    } else {
+        None
+    }
+}
+
 #[inline]
 fn compact_sparse(holes: usize, len: usize) -> bool {
     holes > 16 && holes >= len / 2
@@ -358,12 +373,13 @@ impl Table {
         let key = Key::Int(position);
         if self.array.capacity() == 0 && self.unindexed() {
             if self.sparse.is_empty() && position != 1 {
-                self.index_mut().reserve(1);
                 self.sparse.reserve(1);
             }
             let n = self.sparse.len();
-            if n < self.sparse.capacity() && n < self.index_capacity() {
+            let index = self.index.get().map(HashMap::capacity);
+            if let Some(hint) = argument_hint(n, self.sparse.capacity(), index) {
                 debug_assert!(self.sparse_slot(&key).is_none());
+                self.index_hint = hint;
                 self.newindex_unknown = true;
                 self.sparse.push((key, value));
                 self.live += 1;
@@ -1142,6 +1158,40 @@ mod tests {
         "#,
         )?;
         assert!(!vm.tables[vm.registry].unindexed());
+        Ok(())
+    }
+
+    #[test]
+    fn argv_reservation_waits_for_mutation_or_accounting() -> Result<()> {
+        for script in [0, 1, 2, 7, usize::MAX, usize::MAX - 1] {
+            for count in 1..=12i64 {
+                let mut lazy = Table::new();
+                let mut scalar = Table::new();
+                for i in 0..count {
+                    let position = i.wrapping_sub(script as i64);
+                    lazy.install_argument(position, Value::Int(i));
+                    scalar.insert(Key::Int(position), Value::Int(i));
+                }
+                for (key, value) in scalar.stored_entries() {
+                    assert_eq!(lazy.get(&key).as_ref(), Some(value));
+                }
+                if script == 1 && count <= 3 {
+                    assert!(lazy.index.get().is_none());
+                }
+                assert_eq!(lazy.storage_bytes(), scalar.storage_bytes());
+                assert_eq!(lazy.guest_storage_bytes(), scalar.guest_storage_bytes());
+                assert!(lazy.stored_entries().eq(scalar.stored_entries()));
+                let first = Key::Int(0i64.wrapping_sub(script as i64));
+                lazy.remove(&first);
+                scalar.remove(&first);
+                let next = lazy.next(Some(first.clone()))?;
+                let other = scalar.next(Some(first.clone()))?;
+                assert_eq!(next.map(|(_, v)| v), other.map(|(_, v)| v));
+                lazy.insert(first.clone(), Value::Bool(false));
+                scalar.insert(first, Value::Bool(false));
+                assert!(lazy.stored_entries().eq(scalar.stored_entries()));
+            }
+        }
         Ok(())
     }
 

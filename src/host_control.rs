@@ -38,7 +38,9 @@ impl Lua {
         stack.registry = Value::Table(self.registry);
         let count = stack.values.len();
         for i in 0..count {
-            let Some(Bytes(part)) = stack.values.get(i) else {
+            // A preceding callback can replace this slot with a number.
+            // luaB_warn calls lua_tostring again immediately before delivery.
+            let Some(part) = self.argument_string(&mut stack.values, i)? else {
                 return Err("invalid warning argument".into());
             };
             let message = part.split(|&b| b == 0).next().unwrap_or_default();

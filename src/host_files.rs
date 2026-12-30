@@ -129,7 +129,8 @@ impl Lua {
         let mut stack = ApiStack::new(&[], args.to_vec())?;
         stack.registry = Table(self.registry);
         for i in 0..args.len() {
-            let Bytes(text) = self.tostring_result(stack.values[i].clone())? else {
+            let Bytes(text) = self.tostring_result(stack.values[i].clone(), Some(&stack.values))?
+            else {
                 return Err("invalid print value".into());
             };
             let wire = self.host_string_handle(&text)?;

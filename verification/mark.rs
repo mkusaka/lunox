@@ -4,6 +4,8 @@ use vstd::prelude::*;
 
 #[path = "fragments/gc_graph.rs"]
 mod gc_graph;
+#[path = "fragments/bootstrap.rs"]
+mod bootstrap;
 #[path = "fragments/queue_step.rs"]
 mod queue_step;
 use gc_graph::{Heap,enqueues,outgoing,Edges,precise,ids,round,least};

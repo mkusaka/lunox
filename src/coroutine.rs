@@ -357,6 +357,18 @@ impl Threads {
         previous
     }
 
+    // The unstarted C API stack has a private function position and
+    // optionally a dormant coroutine.create body before the visible row.
+    #[cfg(feature = "c-host")]
+    pub(super) fn host_step_row(&self, id: usize) -> (Option<&Value>, &[Value]) {
+        let body = match self.states.get(&id) {
+            Some(State::New(value)) if !matches!(value, Value::Nil) => Some(value),
+            _ => None,
+        };
+        let row = self.test_slots.get(&id).map_or(&[][..], Vec::as_slice);
+        (body, row)
+    }
+
     pub(super) fn trace(&self, id: usize, mut visit: impl FnMut(&Value)) {
         #[cfg(feature = "c-host")]
         if let Some(values) = self.peer_prefix.get(&id) {
@@ -665,12 +677,27 @@ impl Lua {
                         self.debug_state.push(Value::Native("dofile"));
                         self.transfer_hook("call", &mut args)?;
                     }
-                    let target = self.dofile_chunk(args)?;
+                    // This resumable entry skips call_named. Capture a
+                    // rejected filename at the current depth instead.
+                    #[cfg(feature = "c-host")]
+                    let capture =
+                        self.threads.peer_failure.is_some() && protected_boundary(stack).is_none();
+                    #[cfg(feature = "c-host")]
+                    if capture {
+                        self.threads.peer_failure.as_mut().unwrap().base_error_depth =
+                            Some(self.depth);
+                    }
+                    let result = self.dofile_chunk(args);
+                    #[cfg(feature = "c-host")]
+                    if capture {
+                        self.threads.peer_failure.as_mut().unwrap().base_error_depth = None;
+                    }
+                    let target = result?;
                     stack.push(Activation::Forward);
                     action = ByteExit::TailCall(target, vec![]);
                     continue;
                 }
-                ByteExit::TailCall(Value::Native("pairs"), mut args) => {
+                ByteExit::TailCall(Value::Native("pairs"), mut args) if !args.is_empty() => {
                     if self.threads.yield_depth == Some(self.depth + 1) {
                         self.debug_state.push(Value::Native("pairs"));
                         self.transfer_hook("call", &mut args)?;
@@ -697,21 +724,22 @@ impl Lua {
                     }
                     return Ok(Stop::Yield(args));
                 }
-                ByteExit::TailCall(Value::Native(name @ ("pcall" | "xpcall")), mut args) => {
+                ByteExit::TailCall(Value::Native(name @ ("pcall" | "xpcall")), mut args)
+                    if Self::valid_protection(name, &args) =>
+                {
                     if self.threads.yield_depth == Some(self.depth + 1) {
                         self.debug_state.push(Value::Native(name));
                         self.transfer_hook("call", &mut args)?;
                     }
+                    // A call hook may have replaced the message handler.
+                    if name == "xpcall" && !Self::valid_protection(name, &args) {
+                        return self
+                            .base_argument(name, args, 2, Some("function"))
+                            .map(Stop::Return);
+                    }
                     let mut args = args.into_iter();
                     let target = args.next().ok_or("function expected")?;
-                    let handler = if name == "xpcall" {
-                        match args.next() {
-                            Some(h @ (Value::Native(_) | Value::Function(_))) => Some(h),
-                            _ => return Err("xpcall expects a message handler".into()),
-                        }
-                    } else {
-                        None
-                    };
+                    let handler = if name == "xpcall" { args.next() } else { None };
                     if self.native_depth + 1 >= super::NATIVE_LIMIT {
                         stack.push(Activation::Forward);
                         action =

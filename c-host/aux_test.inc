@@ -366,6 +366,87 @@ static void string_collector_steps(void) {
     }
 }
 
+static void userdata_collector_steps(void) {
+    /* Step size, user slots, metatable, nested table, calls until pause. */
+    static const int cases[][5]={
+        {8,0,0,0,12},{8,0,1,0,13},{16,1,0,0,11},{16,2,0,0,12},
+        {32,5,1,0,13},{40,2,0,1,11},{96,19,0,1,6},{8,21,1,1,15}
+    };
+    for (size_t i=0;i<sizeof(cases)/sizeof(*cases);i++) {
+        lua_State *L=luaL_newstate();
+        assert(L);
+        lua_gc(L,LUA_GCINC);
+        lua_gc(L,LUA_GCSTOP);
+        lua_gc(L,LUA_GCPARAM,LUA_GCPSTEPSIZE,cases[i][0]);
+        lua_newuserdatauv(L,8,cases[i][1]);
+        if (cases[i][2]) {
+            lua_createtable(L,20,0);
+            lua_setmetatable(L,-2);
+        }
+        if (cases[i][3]) {
+            lua_createtable(L,5,0);
+            assert(lua_setiuservalue(L,-2,cases[i][1]));
+        }
+        lua_gc(L,LUA_GCCOLLECT);
+        assert(forced_cycle(L)==cases[i][4]);
+        lua_close(L);
+    }
+}
+
+static int gc_capture_noop(lua_State *L) {
+    (void)L;
+    return 0;
+}
+
+static void capture_collector_steps(void) {
+    /* Step size, upvalues, table captures, calls until pause. */
+    static const int cases[][4]={
+        {8,0,0,12},{8,1,0,13},{16,2,0,12},{40,5,0,11},
+        {8,1,1,14},{8,2,2,15},{32,5,2,14},{96,21,2,7}
+    };
+    for (size_t i=0;i<sizeof(cases)/sizeof(*cases);i++) {
+        lua_State *L=luaL_newstate();
+        assert(L);
+        lua_gc(L,LUA_GCINC);
+        lua_gc(L,LUA_GCSTOP);
+        lua_gc(L,LUA_GCPARAM,LUA_GCPSTEPSIZE,cases[i][0]);
+        assert(lua_checkstack(L,cases[i][1]+2));
+        for (int k=0;k<cases[i][1];k++) {
+            if (k<cases[i][2]) lua_createtable(L,k==0 ? 20 : 5,0);
+            else lua_pushnil(L);
+        }
+        lua_pushcclosure(L,gc_capture_noop,cases[i][1]);
+        lua_gc(L,LUA_GCCOLLECT);
+        assert(forced_cycle(L)==cases[i][3]);
+        lua_close(L);
+    }
+}
+
+static void child_collector_steps(void) {
+    /* Charge the visible top, not the child's reserved capacity. */
+    static const int cases[][4]={
+        {8,0,0,13},{16,0,0,11},{16,1,0,12},{32,5,0,12},
+        {8,1,1,14},{8,2,2,15},{32,5,2,14},{96,21,2,7}
+    };
+    for (size_t i=0;i<sizeof(cases)/sizeof(*cases);i++) {
+        lua_State *L=luaL_newstate();
+        assert(L);
+        lua_gc(L,LUA_GCINC);
+        lua_gc(L,LUA_GCSTOP);
+        lua_gc(L,LUA_GCPARAM,LUA_GCPSTEPSIZE,cases[i][0]);
+        lua_State *child=lua_newthread(L);
+        assert(lua_checkstack(child,cases[i][1]+2));
+        for (int k=0;k<cases[i][1];k++) {
+            if (k<cases[i][2]) lua_createtable(child,k==0 ? 20 : 5,0);
+            else lua_pushnil(child);
+        }
+        lua_gc(L,LUA_GCCOLLECT);
+        assert(forced_cycle(L)==cases[i][3]);
+        assert(lua_gettop(child)==cases[i][1]);
+        lua_close(L);
+    }
+}
+
 static void small_collector_steps(void) {
     /* Lua 5.5.1 LP64. Each row covers the pause, re-entry from the
      * previous pause, and one additional gray array on the stack. */
@@ -390,11 +471,34 @@ static void small_collector_steps(void) {
     }
 }
 
+static void lua_collector_step(void) {
+    lua_State *L=luaL_newstate();
+    assert(L);
+    luaL_openlibs(L);
+    lua_gc(L,LUA_GCINC);
+    lua_gc(L,LUA_GCSTOP);
+    lua_gc(L,LUA_GCPARAM,LUA_GCPSTEPSIZE,8);
+    lua_gc(L,LUA_GCPARAM,LUA_GCPSTEPMUL,100);
+    lua_gc(L,LUA_GCCOLLECT);
+    /* At one unit per request a premature pause leaves the value live. */
+    assert(!luaL_dostring(L,
+        "local w=setmetatable({}, {__mode='v'}) "
+        "local function put() w[1]={} end put() "
+        "for i=1,4096 do if collectgarbage('step',0) then "
+        "assert(w[1]==nil) return end end error('no GC pause')"));
+    assert(!lua_gc(L,LUA_GCISRUNNING));
+    lua_close(L);
+}
+
 static void collector_steps(void) {
+    lua_collector_step();
     small_collector_steps();
     nested_collector_steps();
     global_collector_steps();
     string_collector_steps();
+    userdata_collector_steps();
+    capture_collector_steps();
+    child_collector_steps();
     lua_State *L=luaL_newstate();
     assert(L);
     assert(lua_gc(L,LUA_GCINC)==LUA_GCINC);

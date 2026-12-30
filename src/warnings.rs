@@ -79,15 +79,8 @@ impl Lua {
             // dispatching anything, even when the warning sink is off.
             parts = args.to_vec();
             for i in 0..parts.len() {
-                match &parts[i] {
-                    Value::Bytes(_) => {}
-                    number @ (Value::Int(_) | Value::Float(_)) => {
-                        let text = Value::bytes(render(number));
-                        #[cfg(target_os = "linux")]
-                        self.host_error_part(&text, || parts.clone())?;
-                        parts[i] = text;
-                    }
-                    _ => return self.base_argument("warn", parts, i + 1, Some("string")),
+                if self.argument_string(&mut parts, i)?.is_none() {
+                    return self.base_argument("warn", parts, i + 1, Some("string"));
                 }
             }
             if self.warnings.forward {

@@ -32,8 +32,11 @@ KERNELS = [
     ("bytevm", "fragments/continuation", "error_argument"),
     ("debug", "fragments/retry", "overflow_site"),
     ("storage", "deferred", "array_resume"),
+    ("storage", "deferred", "argument_hint"),
     ("coroutine", "fragments/protected", "normal_close_depth"),
     ("gc", "fragments/handler_roots", "slot"),
+    ("gc", "fragments/bootstrap", "linked_bootstrap"),
+    ("vm", "fragments/bootstrap", "stream_binding"),
     ("storage", "deferred", "fast_placement"),
     ("diagnostics", "fragments/retry", "next_handler_depth"),
     ("bytevm", "fragments/live_close", "rebind_closers"),
@@ -198,6 +201,7 @@ KERNELS = [
     ("gc", "frame", "slot_prefix"),
     ("gc", "frame", "root_slots"),
     ("storage", "bitmap", "traversal_charge"),
+    ("gc", "bitmap", "start_host_cycle"),
     ("gc", "bitmap", "advance_work"),
     ("gc", "bitmap", "step_credit"),
     ("coroutine", "bitmap", "forget_wrapper"),
@@ -279,6 +283,54 @@ def check(module, model, name):
             let word = str::from_utf8(name).map_err(|_| "invalid identifier")?;"""
         if rust.count(scan) != 1:
             raise ValueError("review the identifier prefix and suffix")
+    if name == "stream_binding":
+        gc = (ROOT / "src/gc.rs").read_text(encoding="utf8")
+        streams = """const STREAMS: [(usize, usize); 2] = [
+    (Builtin::Stdout.id(), Builtin::FileMeta.id()),
+    (Builtin::Stderr.id(), Builtin::FileMeta.id()),
+];"""
+        read = """        match std::cell::LazyCell::get(&self.metatables) {
+            Some(map) => map.get(&id).copied(),
+            None => stream_binding(id, STREAMS),
+        }"""
+        attach = """        if std::cell::LazyCell::get(&self.metatables).is_some()
+            || super::stream_binding(id, super::STREAMS) != Some(mt)
+        {
+            self.metatables.insert(id, mt);
+        }"""
+        init = "metatables: std::cell::LazyCell::new(|| HashMap::from(STREAMS)),"
+        if (rust.count(streams) != 1 or rust.count(init) != 1 or rust.count(read) != 1
+                or gc.count(attach) != 1):
+            raise ValueError("review initial metatable projection and first mutation")
+    if name == "linked_bootstrap":
+        vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
+        layout, = re.findall(r"^enum Builtin \{(.*?)^\}", vm, re.M | re.S)
+        model_slots, = re.findall(r"enum Builtin \{([^}]+)\}", verus)
+        if (layout.count(" = 1,") != 1
+                or re.findall(r"\w+", layout.replace(" = 1,", ",")) != re.findall(r"\w+", model_slots)
+                or "let slots = Builtin::Os.id() + usize::from(command);" not in vm):
+            raise ValueError("review reserved arena layout and command-only OS slot")
+        # Require review when a linked initializer gains or loses an edge.
+        for module_name, method in (("meta", "init_string_metatable"), ("io", "open_io"),
+                                    ("package", "open_package"), ("debug", "open_registry"),
+                                    ("reader", "create_file_metatable")):
+            source = (ROOT / f"src/{module_name}.rs").read_text(encoding="utf8")
+            body, = re.findall(rf"^    pub\(super\) fn {method}\(.*?^    \}}", source, re.M | re.S)
+            projection = [line.strip() for line in body.splitlines()
+                          if "Builtin::" in line or "Value::" in line or "TableSlot::" in line]
+            start = f"// BEGIN {method}\n"
+            end = f"// END {method}"
+            if verus.count(start + "".join(f"// {line}\n" for line in projection) + end) != 1:
+                raise ValueError(f"review deferred references in {method}")
+        reader = (ROOT / "src/reader.rs").read_text(encoding="utf8")
+        unopened = """    pub(super) fn unopened_file_metatable(&self, mt: usize) -> bool {
+        mt == super::Builtin::FileMeta.id()
+            && self.readers.file_metatable == Some(mt)
+            && super::TableSlot::get(&self.tables[mt]).is_none()
+    }"""
+        if (reader.count(unopened) != 1 or reader.count("if !self.unopened_file_metatable(mt)") != 1
+                or rust.count("if (self.unopened_file_metatable(mt)") != 1):
+            raise ValueError("review lazy file handler registration and shutdown")
     if name == "block_fits":
         constant = "const FILE_BLOCK: usize = 1024;"
         if rust.count(constant) != 1 or verus.count(constant) != 1:
@@ -892,7 +944,32 @@ def check(module, model, name):
                 or rust.count("    array: Vec<Value>,") != 1
                 or rust.count("    sparse: Vec<Entry>,") != 1):
             raise ValueError("review table traversal charge and element width assumptions")
+    if name == "start_host_cycle":
+        dispatch = """                if self.peer.is_some() {
+                    // The C entry already supplied its stack. A Lua call to
+                    // collectgarbage reaches this point without that entry.
+                    self.plan_host_step(args, 0);
+                    return Ok(Value::Bool(self.host_gc_step(size)));
+                }"""
+        api = (ROOT / "src/host_api.rs").read_text(encoding="utf8")
+        preplan = """                if a == 5 {
+                    self.plan_host_step(&s.values, prefix);
+                }
+                let result = self.host_control(op, a, b, data);"""
+        if rust.count(dispatch) != 1 or api.count(preplan) != 1:
+            raise ValueError("review Lua and C step entry planning")
     if name == "advance_work":
+        coroutine = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
+        thread_row = """    pub(super) fn host_step_row(&self, id: usize) -> (Option<&Value>, &[Value]) {
+        let body = match self.states.get(&id) {
+            Some(State::New(value)) if !matches!(value, Value::Nil) => Some(value),
+            _ => None,
+        };
+        let row = self.test_slots.get(&id).map_or(&[][..], Vec::as_slice);
+        (body, row)
+    }"""
+        if coroutine.count(thread_row) != 1:
+            raise ValueError("review dormant body and API row propagation")
         sweep_keys = """struct HostStrings {
     content: BTreeSet<super::ByteKey>,
     objects: BTreeMap<*const Vec<u8>, std::rc::Weak<Vec<u8>>>,
@@ -919,61 +996,121 @@ impl HostStrings {
         if rust.count(sweep_keys) != 1 or rust.count("    strings: HostStrings,") != 1:
             raise ValueError("review sweep content and owner identity counts")
         propagation = """    pub(super) fn plan_host_step(&mut self, stack: &[Value], prefix: usize) {
-        if self.collector.mode != Mode::Incremental
-            || self.collector.after_atomic.is_some()
-            || !self.collector.work.is_empty()
-        {
+        if !start_host_cycle(
+            self.collector.mode == Mode::Incremental,
+            self.collector.after_atomic.is_some(),
+            !self.collector.work.is_empty(),
+            !self.collector.cycle.costs.is_empty(),
+        ) {
             return;
         }
         let cycle = &mut self.collector.cycle;
         // Lua restarts with the main thread and registry both gray.
         // The registry is the newest gray root, so process it first.
         cycle.costs.push(1);
-        cycle.visited.insert(self.registry);
-        cycle.pending.push(self.registry);
+        cycle.visited.insert(Object::Table(self.registry));
+        cycle.pending.push(Object::Table(self.registry));
         cycle.thread_work = Some(prefix + stack.len() + 2);
         for value in stack {
             match value {
-                Value::Table(id) => cycle.stack_tables.push(*id),
+                Value::Table(id) | Value::Userdata(id) => {
+                    cycle.stack_objects.push(Object::Table(*id))
+                }
+                Value::Function(id) => cycle.stack_objects.push(Object::Function(*id)),
+                Value::Thread(id) => cycle.stack_objects.push(Object::Thread(*id)),
                 Value::Bytes(bytes) => cycle.strings.record(super::ByteKey::Shared(bytes.clone())),
                 _ => {}
             }
         }
     }
 
-    // Process at most one table per indivisible propagation charge.
+    // Process at most one gray object per indivisible propagation charge.
     // Add edges at discovery, so aliases and cycles cost only one visit.
     #[cfg(feature = "c-host")]
-    fn propagate_host_tables(&mut self, mut left: usize) -> bool {
+    fn propagate_host_objects(&mut self, mut left: usize) -> bool {
         let cycle = &mut self.collector.cycle;
         if cycle.entered {
             return left != 0;
         }
+        let slots = |id: usize| self.peer.as_ref()?.objects.get(&id).map(|object| object.2);
+        let discover = |next: Object, visited: &mut BTreeSet<Object>, pending: &mut Vec<Object>| {
+            match next {
+                // Light C functions have no separately swept object.
+                Object::Function(id) if self.callback_slots.get(&id).is_none_or(Vec::is_empty) => {
+                    return;
+                }
+                Object::Thread(0) => return,
+                _ => {}
+            }
+            if !visited.insert(next) {
+                return;
+            }
+            // Without user values Lua marks the metatable immediately.
+            // The userdata is swept but never enters the gray queue.
+            if let Object::Table(id) = next
+                && slots(id) == Some(0)
+            {
+                if let Some(&mt) = self.metatables.get(&id)
+                    && visited.insert(Object::Table(mt))
+                {
+                    pending.push(Object::Table(mt));
+                }
+            } else {
+                pending.push(next);
+            }
+        };
         while left != 0 {
-            let Some(id) = cycle.pending.pop() else {
+            let Some(object) = cycle.pending.pop() else {
                 if let Some(charge) = cycle.thread_work.take() {
                     left = left.saturating_sub(charge);
-                    for root in cycle.stack_tables.drain(..) {
-                        if cycle.visited.insert(root) {
-                            cycle.pending.push(root);
-                        }
+                    for root in cycle.stack_objects.drain(..) {
+                        discover(root, &mut cycle.visited, &mut cycle.pending);
                     }
                     continue;
                 }
                 cycle.entered = true;
                 return left > 1;
             };
-            let table = &self.tables[id];
-            left = left.saturating_sub(table.traversal_work());
-            let mut enqueue = |next: usize| {
-                if cycle.visited.insert(next) {
-                    cycle.pending.push(next);
+            let mut enqueue = |next: Object| discover(next, &mut cycle.visited, &mut cycle.pending);
+            let id = match object {
+                Object::Table(id) => id,
+                Object::Function(id) => {
+                    if let Some(captures) = self.callback_slots.get(&id) {
+                        left = left.saturating_sub(1 + captures.len());
+                        for slot in captures {
+                            let value = slot.borrow();
+                            if let Value::Bytes(bytes) = &*value {
+                                cycle.strings.record(super::ByteKey::Shared(bytes.clone()));
+                            } else if let Some(child) = Object::from_value(&value) {
+                                enqueue(child);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                Object::Thread(id) => {
+                    let (body, row) = self.threads.host_step_row(id);
+                    left = left.saturating_sub(2 + row.len() + usize::from(body.is_some()));
+                    for value in body.into_iter().chain(row) {
+                        if let Value::Bytes(bytes) = value {
+                            cycle.strings.record(super::ByteKey::Shared(bytes.clone()));
+                        } else if let Some(child) = Object::from_value(value) {
+                            enqueue(child);
+                        }
+                    }
+                    continue;
                 }
             };
+            let table = &self.tables[id];
+            let user_slots = slots(id);
+            let work = user_slots.map_or_else(|| table.traversal_work(), |n| 1 + n);
+            left = left.saturating_sub(work);
             let mut weak = (false, false);
             if let Some(&mt) = self.metatables.get(&id) {
-                enqueue(mt);
-                if let Some(Value::Bytes(mode)) = self.tables[mt].get(&Key::literal(b"__mode")) {
+                enqueue(Object::Table(mt));
+                if user_slots.is_none()
+                    && let Some(Value::Bytes(mode)) = self.tables[mt].get(&Key::literal(b"__mode"))
+                {
                     weak = edges::weak_mode(&mode);
                 }
             }
@@ -990,15 +1127,15 @@ impl HostStrings {
                 }
                 let weak_key = weak.0 && Object::from_key(&key).is_some();
                 if !weak.0
-                    && let Key::Table(k) = key
+                    && let Some(k) = Object::from_key(&key)
                 {
                     enqueue(k);
                 }
                 if !weak.1
                     && !weak_key
-                    && let Value::Table(v) = value
+                    && let Some(v) = Object::from_value(value)
                 {
-                    enqueue(*v);
+                    enqueue(v);
                 }
             }
         }
@@ -1052,7 +1189,7 @@ impl HostStrings {
             c.after_atomic = Some(c.stepsize as u64);
             let (next, left) = advance_work(&c.cycle.costs, c.cycle.cursor, work);
             c.cycle.cursor = next;
-            if !self.propagate_host_tables(left) {
+            if !self.propagate_host_objects(left) {
                 return false;
             }
             // Each sweep list costs at least one batch and a transition.
@@ -1159,14 +1296,7 @@ impl HostStrings {
         # Scan order, before/after marking and the pending-map update
         # are part of the bridge to the runtime trace in mark.rs.
         wiring = """    fn trace_live(&mut self, full: bool, stop_before_atomic: bool) {
-        use super::Builtin;
-        for slot in [
-            Builtin::StringMeta,
-            Builtin::Io,
-            Builtin::Package,
-            Builtin::Loaded,
-            Builtin::Registry,
-        ] {
+        for slot in linked_bootstrap() {
             TableSlot::force(&self.tables[slot.id()]);
         }
         let mut queue: Vec<_> = self.exported.iter().copied().collect();
@@ -2992,6 +3122,28 @@ let method = method?;
             raise ValueError("review short-string fast placement boundary")
         if "fresh.newindex_unknown = self.newindex_unknown;" not in rust:
             raise ValueError("rehash must preserve the negative newindex cache")
+    if name == "argument_hint":
+        arguments = """    pub(super) fn install_argument(&mut self, position: i64, value: Value) {
+        let key = Key::Int(position);
+        if self.array.capacity() == 0 && self.unindexed() {
+            if self.sparse.is_empty() && position != 1 {
+                self.sparse.reserve(1);
+            }
+            let n = self.sparse.len();
+            let index = self.index.get().map(HashMap::capacity);
+            if let Some(hint) = argument_hint(n, self.sparse.capacity(), index) {
+                debug_assert!(self.sparse_slot(&key).is_none());
+                self.index_hint = hint;
+                self.newindex_unknown = true;
+                self.sparse.push((key, value));
+                self.live += 1;
+                return;
+            }
+        }
+        self.insert(key, value);
+    }"""
+        if rust.count(arguments) != 1:
+            raise ValueError("review argument index reservation and sequential insertion")
     if name == "field_candidate":
         vm = (ROOT / "src/vm.rs").read_text()
         if "type Key = KeyRef<'static>;" not in vm:
@@ -3413,7 +3565,7 @@ let method = method?;
         rust = rust.replace("fn forget_wrapper(&mut self, id: usize) {",
                             "fn forget_wrapper(&mut self, id: usize) -> () {")
         vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
-        fields = ("metatables: HashMap<usize, usize>,", "callbacks: HashMap<usize, Callback>,",
+        fields = ("metatables: std::cell::LazyCell<HashMap<usize, usize>>,", "callbacks: HashMap<usize, Callback>,",
                   "callback_slots: HashMap<usize, Vec<Slot>>,", "api_closures: HashMap<usize, bool>,",
                   "byte_functions: HashMap<usize, Rc<bytevm::ByteFn>>,")
         if ("wrappers: HashMap<usize, usize>," not in rust
