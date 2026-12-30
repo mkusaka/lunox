@@ -1391,3 +1391,220 @@ verus! {
         ensures !widen_base_throw(stack, native, Some(retry), true, true),
     {}
 }
+
+verus! {
+    spec fn marked_lua(entry: Activation) -> bool {
+        matches!(entry, Activation::Lua(frame) if frame.native_dispatch)
+    }
+
+    // Updating the marker of one Lua activation changes exactly one
+    // term. Replacing its status cannot add a protection boundary.
+    proof fn replace_lua_marker_count(
+        stack: Seq<Activation>, i: int, frame: Frame, end: int,
+    )
+        requires
+            0 <= i < stack.len(), 0 <= end <= stack.len(),
+            stack[i] is Lua,
+        ensures
+            heap_named_count(stack.update(i, Activation::Lua(frame)), end)
+                + (if i < end && marked_lua(stack[i]) { 1int } else { 0int })
+                == heap_named_count(stack, end)
+                + (if i < end && frame.native_dispatch { 1int } else { 0int }),
+        decreases end,
+    {
+        if end > 0 {
+            replace_lua_marker_count(stack, i, frame, end - 1);
+        }
+    }
+
+    spec fn live_heap_count(stack: Seq<Activation>, parked_prefix: int) -> int {
+        heap_named_count(stack, stack.len() as int) - heap_named_count(stack, parked_prefix)
+    }
+
+    // A freshly entered Lua frame and a frame whose results have been
+    // accepted both dispatch from a clear marker.
+    fn mark_heap_step(
+        stack: &mut Vec<Activation>, native: &mut usize,
+        parked_prefix: usize, unmarked_depth: usize, direct: usize, named: bool,
+    ) -> (admitted: bool)
+        requires
+            0 < old(stack)@.len(), parked_prefix < old(stack)@.len(),
+            old(stack)@.last() is Lua, !marked_lua(old(stack)@.last()),
+            *old(native) == unmarked_depth + live_heap_count(old(stack)@, parked_prefix as int),
+            *old(native) + direct < usize::MAX,
+        ensures
+            admitted == (!named || *old(native) + direct + 1 < 200),
+            final(stack)@.len() == old(stack)@.len(),
+            final(stack)@.drop_last() == old(stack)@.drop_last(),
+            final(stack)@.last() is Lua,
+            marked_lua(final(stack)@.last()) == (named && admitted),
+            *final(native) == unmarked_depth + live_heap_count(final(stack)@, parked_prefix as int),
+    {
+        let i = stack.len() - 1;
+        let Activation::Lua(frame) = &stack[i] else { return false; };
+        let closing = frame.closing;
+        let mut marker = frame.native_dispatch;
+        let admitted = begin_native_dispatch(native, &mut marker, direct, named);
+        let row = Frame { closing, native_dispatch: marker };
+        proof {
+            replace_lua_marker_count(stack@, i as int, row, stack@.len() as int);
+            replace_lua_marker_count(stack@, i as int, row, parked_prefix as int);
+        }
+        stack.set(i, Activation::Lua(row));
+        assert(stack@.drop_last() =~= old(stack)@.drop_last());
+        admitted
+    }
+
+    // Accepting a result clears the top frame's marker before the
+    // next step, including when accepting those results fails.
+    fn accept_heap_dispatch(
+        stack: &mut Vec<Activation>, native: &mut usize, parked_prefix: usize, floor: usize, unmarked_depth: usize,
+    ) -> (next_parked: usize)
+        requires
+            0 < old(stack)@.len(), parked_prefix <= old(stack)@.len(),
+            old(stack)@.last() is Lua,
+            floor <= unmarked_depth,
+            parked_prefix == old(stack)@.len() ==> unmarked_depth == floor,
+            *old(native) == unmarked_depth + live_heap_count(old(stack)@, parked_prefix as int),
+        ensures
+            next_parked == if parked_prefix == old(stack)@.len() {
+                (parked_prefix - 1) as int
+            } else { parked_prefix as int },
+            final(stack)@.len() == old(stack)@.len(),
+            final(stack)@.drop_last() == old(stack)@.drop_last(),
+            final(stack)@.last() is Lua && !marked_lua(final(stack)@.last()),
+            *final(native) == unmarked_depth + live_heap_count(final(stack)@, next_parked as int),
+            *final(native) == if parked_prefix < old(stack)@.len() && marked_lua(old(stack)@.last()) {
+                *old(native) - 1
+            } else { *old(native) as int },
+    {
+        let i = stack.len() - 1;
+        let Activation::Lua(frame) = &stack[i] else { return parked_prefix; };
+        let closing = frame.closing;
+        let mut marker = frame.native_dispatch;
+        let next_parked = parked_prefix.min(i);
+        proof {
+            if parked_prefix <= i {
+                heap_count_monotone(stack@, parked_prefix as int, i as int);
+            }
+        }
+        end_native_dispatch(native, &mut marker, floor);
+        let row = Frame { closing, native_dispatch: marker };
+        proof {
+            replace_lua_marker_count(stack@, i as int, row, stack@.len() as int);
+            replace_lua_marker_count(stack@, i as int, row, next_parked as int);
+        }
+        stack.set(i, Activation::Lua(row));
+        assert(stack@.drop_last() =~= old(stack)@.drop_last());
+        next_parked
+    }
+
+    proof fn heap_count_monotone(stack: Seq<Activation>, low: int, high: int)
+        requires 0 <= low <= high <= stack.len(),
+        ensures heap_named_count(stack, low) <= heap_named_count(stack, high),
+        decreases high - low,
+    {
+        if low < high {
+            heap_count_monotone(stack, low, high - 1);
+        }
+    }
+
+    // Synchronous recovery clears only the failed suffix. The native
+    // floor and any protection charge below it remain available.
+    fn repay_heap_suffix(
+        stack: &mut Vec<Activation>, native: &mut usize, base: usize, floor: usize, first: usize,
+    )
+        requires
+            first <= old(stack)@.len(), floor <= base,
+            *old(native) == base + live_heap_count(old(stack)@, first as int),
+        ensures
+            *final(native) == base,
+            final(stack)@.take(first as int) == old(stack)@.take(first as int),
+            final(stack)@.len() == old(stack)@.len(),
+            forall |i:int| first <= i < final(stack)@.len() ==> !marked_lua(#[trigger] final(stack)@[i]),
+    {
+        let ghost before = stack@;
+        let mut i = first;
+        while i < stack.len()
+            invariant
+                first <= i <= stack.len(), stack@.len() == before.len(), floor <= base,
+                stack@.take(first as int) == before.take(first as int),
+                heap_named_count(stack@, i as int) == heap_named_count(before, first as int),
+                heap_named_count(stack@, first as int) == heap_named_count(before, first as int),
+                *native == base + live_heap_count(stack@, first as int),
+                forall |j:int| first <= j < i ==> !marked_lua(#[trigger] stack@[j]),
+            decreases stack.len() - i,
+        {
+            if let Activation::Lua(frame) = &stack[i] {
+                let closing = frame.closing;
+                let mut marker = frame.native_dispatch;
+                proof {
+                    heap_count_monotone(stack@, i as int + 1, stack@.len() as int);
+                    assert(!marker || *native > floor);
+                }
+                end_native_dispatch(native, &mut marker, floor);
+                let row = Frame { closing, native_dispatch: marker };
+                proof {
+                    replace_lua_marker_count(stack@, i as int, row, stack@.len() as int);
+                    replace_lua_marker_count(stack@, i as int, row, i as int + 1);
+                    replace_lua_marker_count(stack@, i as int, row, first as int);
+                }
+                stack.set(i, Activation::Lua(row));
+                assert(stack@.take(first as int) =~= before.take(first as int));
+            }
+            i += 1;
+        }
+    }
+
+    // Coroutine recovery resets the number of live charges without
+    // clearing the physical marker bits. No old bit counts as paid.
+    fn park_heap_recovery(
+        stack: &[Activation], native: &mut usize, floor: usize,
+    ) -> (parked: usize)
+        ensures
+            parked == stack@.len(),
+            *final(native) == floor,
+            *final(native) == floor + live_heap_count(stack@, parked as int),
+    {
+        *native = floor;
+        stack.len()
+    }
+    // The concrete frame constructor is unmarked. Step::End removes
+    // that ready frame after the last acceptance has repaid any mark.
+    proof fn unmarked_frame_bounds(stack: Seq<Activation>, frame: Frame)
+        requires !frame.native_dispatch,
+        ensures
+            heap_named_count(stack.push(Activation::Lua(frame)), stack.len() as int + 1)
+                == heap_named_count(stack, stack.len() as int),
+            stack.push(Activation::Lua(frame)).drop_last() == stack,
+    {
+        let after = stack.push(Activation::Lua(frame));
+        assert(after.drop_last() =~= stack);
+        pushed_frame_preserves_prefix_count(stack, frame, stack.len() as int);
+    }
+
+    proof fn pushed_frame_preserves_prefix_count(stack: Seq<Activation>, frame: Frame, end: int)
+        requires 0 <= end <= stack.len(),
+        ensures
+            heap_named_count(stack.push(Activation::Lua(frame)), end) == heap_named_count(stack, end),
+        decreases end,
+    {
+        if end > 0 {
+            assert(stack.push(Activation::Lua(frame))[end - 1] == stack[end - 1]);
+            pushed_frame_preserves_prefix_count(stack, frame, end - 1);
+        }
+    }
+
+    // At a Lua-only synchronous retry point, the local ledger has no
+    // parked prefix or protection charge. The difference accepted by
+    // the base-throw guard is exactly the outstanding named dispatches.
+    proof fn concrete_bridge_retry_accounting(stack: Seq<Activation>, native: usize, retry: usize)
+        requires
+            lua_only(stack, stack.len() as int),
+            native == retry + live_heap_count(stack, 0),
+        ensures
+            widen_base_throw(stack, native, Some(retry), true, true)
+                == (heap_named_count(stack, stack.len() as int) > 0),
+    {}
+
+}

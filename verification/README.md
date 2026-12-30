@@ -5055,3 +5055,18 @@ depth. The model projects the current heap stack and assumes its
 active markers represent the corresponding live native charges.
 It assumes the native call returns normally to its Rust caller,
 including when it returns an error value.
+
+The protected-stack marker proof connects that comparison to concrete
+Lua activations. A fresh or ready frame has a clear marker. Admitting
+a named call sets its marker and adds one native charge. Accepting
+results clears the marker before the frame runs again. A live marker
+repays one charge, while replay of an already parked marker leaves
+the native floor intact. A ready frame can leave without changing the
+count. Synchronous recovery clears and repays only the failed suffix.
+Coroutine recovery resets the live depth and leaves the old marker
+bits parked. These transitions establish the named-call depth
+difference at Lua-only synchronous bridge retry points when the
+retry depth is the surrounding floor. The model assumes unrelated
+native calls balance their own charges, and any outstanding
+protection or close charge is accounted for separately. Parked
+activations precede newly charged activations.

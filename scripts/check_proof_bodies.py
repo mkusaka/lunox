@@ -5591,11 +5591,19 @@ impl HostStrings {
             self.roots.slot(marker);
         }
         #[cfg(all(feature = "c-host", target_os = "linux"))]
+        let initial_prefix = markers.len();
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
         if let Some((_, count)) = self.debug_state.require_bridge.take() {
             // The nested Lua scope sits above the C caller's own slots.
             let inner = markers.drain(..count).rev().collect();
             outcome = self.unwind(inner, outcome);
         }
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        let mut callers = std::mem::take(&mut self.debug_state.loader_callers)
+            .into_iter()
+            .peekable();
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        let mut api_index = 0;
         // Visit every boundary, including zero after the last pop.
         // A pending require buffer may need closing on an empty stack.
         for _ in 0..=stack.len() {
@@ -5610,6 +5618,18 @@ impl HostStrings {
                 break;
             };
             if let Activation::Api(frame) = activation {
+                #[cfg(all(feature = "c-host", target_os = "linux"))]
+                if frame.direct {
+                    if callers.peek().is_some_and(|row| row.api_index == api_index) {
+                        let prefix = callers.next().unwrap().close_prefix;
+                        let already_closed = initial_prefix - markers.len();
+                        let count = prefix.saturating_sub(already_closed).min(markers.len());
+                        if count > 0 {
+                            outcome = self.unwind(markers.drain(..count).rev().collect(), outcome);
+                        }
+                    }
+                    api_index += 1;
+                }
                 outcome = frame.close(self, outcome);
             } else if let Activation::Lua(frame) = activation {
                 outcome = frame.close(self, outcome);
@@ -9332,6 +9352,11 @@ def check_handler_frames():
         ("coroutine", "require_bridge_heap_guard"),
         ("coroutine", "require_bridge_heap_save"),
         ("coroutine", "require_bridge_retry_scope"),
+        ("coroutine", "heap_marker_fresh_spare"),
+        ("coroutine", "heap_marker_accept"),
+        ("coroutine", "heap_marker_named_step"),
+        ("coroutine", "heap_marker_repay_recovery"),
+        ("coroutine", "heap_marker_sync_floor"),
         ("traceback", "require_bridge_retry_capture"),
         ("vm", "require_bridge_retry_error_prefix"),
         ("coroutine", "heap_hook_entry_guard"),

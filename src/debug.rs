@@ -85,6 +85,13 @@ fn frame_name(function: Option<&Value>, name: &[u8]) -> Cow<'static, [u8]> {
     Cow::Owned(name.to_owned())
 }
 
+#[cfg(all(feature = "c-host", target_os = "linux"))]
+pub(super) struct LoaderCaller {
+    pub(super) debug_index: usize,
+    pub(super) api_index: usize,
+    pub(super) close_prefix: usize,
+}
+
 #[derive(Default)]
 pub(super) struct DebugState {
     pub(super) root_chunk: Option<std::rc::Rc<super::Closure>>,
@@ -128,6 +135,8 @@ pub(super) struct DebugState {
     pub(super) require_bridge: Option<(usize, usize)>,
     #[cfg(all(feature = "c-host", target_os = "linux"))]
     pub(super) bridge_entry: Option<usize>,
+    #[cfg(all(feature = "c-host", target_os = "linux"))]
+    pub(super) loader_callers: Vec<LoaderCaller>,
     pub(super) hook_window: Option<super::locals::HookWindow>,
     // A mutable named vararg table is prepared before its entry hook.
     // Carry its identity into binding, even if the hook disables itself.

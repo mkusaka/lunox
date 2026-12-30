@@ -1264,7 +1264,7 @@ verus! {
 //     if peer && self.debug_state.require_bridge.is_some() {
 //         // The full trace already contains the failed C caller.
 //         if let Some(frame) = &mut self.threads.peer_failure {
-//             frame.failed_calls.pop();
+//             frame.failed_calls.clear();
 //         }
 //     } else if peer
 //         && let Some(trace) = &mut self.debug_state.failed
@@ -1483,20 +1483,26 @@ verus! {
 //         handle,
 //         &(self.threads.current as i64).to_le_bytes(),
 //     )?;
-//     // Loader helpers may call one another before reaching C. Cross
-//     // only Lua functions and require, never another native boundary.
+//     // An unprotected lua_call starts a fresh Lua segment. Only
+//     // inspect helpers above that C caller; a pcall changes retry depth.
 //     let depth = self.debug_state.stack.len().saturating_sub(1);
+//     #[cfg(target_os = "linux")]
+//     let entry = self.debug_state.bridge_entry;
+//     #[cfg(not(target_os = "linux"))]
+//     let entry = None::<usize>;
 //     let saved = if !self.debug_state.stack.is_empty()
 //         && let Some(base) = self.debug_state.require_base
 //         && depth > base + 1
 //         && self.debug_state.retry_depth == Some(self.native_depth)
 //         && self.debug_state.failed.as_ref().is_some_and(Vec::is_empty)
-//         && self.debug_state.stack[base..depth]
+//         && let start = entry.unwrap_or(base)
+//         && start < depth
+//         && self.debug_state.stack[start..depth]
 //             .iter()
 //             .enumerate()
 //             .all(|(i, f)| {
 //                 self.host_require_target(f)
-//                     || (i > 0
+//                     || ((i > 0 || entry.is_some())
 //                         && matches!(f, Function(id) if self.byte_functions.contains_key(id)
 //                         || self.functions.get(*id).is_some_and(Option::is_some)))
 //             })
@@ -1518,6 +1524,16 @@ verus! {
 //         failure.unprotected = previous;
 //         if result.is_err() && !failure.deferred.is_empty() && !failure.failed_calls.is_empty() {
 //             failure.require_peer = true;
+//             #[cfg(target_os = "linux")]
+//             if self.debug_state.require_bridge.is_some() {
+//                 self.debug_state
+//                     .loader_callers
+//                     .push(super::debug::LoaderCaller {
+//                         debug_index: depth,
+//                         api_index: failure.deferred.len() - 1,
+//                         close_prefix: self.debug_state.require_closers.len(),
+//                     });
+//             }
 //         }
 //     }
 //     result
@@ -1671,7 +1687,12 @@ verus! {
 // #[cfg(all(feature = "c-host", target_os = "linux"))]
 // if name == "call" {
 //     self.debug_state.retry_depth = Some(self.native_depth);
-//     self.debug_state.bridge_entry = None;
+//     self.debug_state.bridge_entry = previous_bridge;
+//     if self.debug_state.require_bridge.is_some()
+//         && matches!(&result, Ok(values) if matches!(values.first(), Some(Value::Bool(false))))
+//     {
+//         return result;
+//     }
 //     if let Some(failure) = &self.threads.peer_failure
 //         && !failure.bridge_frames.is_empty()
 //     {
@@ -1702,14 +1723,42 @@ verus! {
 
 // BEGIN require_bridge_close
 // #[cfg(all(feature = "c-host", target_os = "linux"))]
+// let initial_prefix = markers.len();
+// #[cfg(all(feature = "c-host", target_os = "linux"))]
 // if let Some((_, count)) = self.debug_state.require_bridge.take() {
 //     // The nested Lua scope sits above the C caller's own slots.
 //     let inner = markers.drain(..count).rev().collect();
 //     outcome = self.unwind(inner, outcome);
 // }
+// #[cfg(all(feature = "c-host", target_os = "linux"))]
+// let mut callers = std::mem::take(&mut self.debug_state.loader_callers)
+//     .into_iter()
+//     .peekable();
+// #[cfg(all(feature = "c-host", target_os = "linux"))]
+// let mut api_index = 0;
 // END require_bridge_close
 
 // BEGIN require_bridge_level
+// // Lua helpers can separate two failed C callbacks.
+// // Their debug levels do not count C records alone.
+// #[cfg(target_os = "linux")]
+// if failed
+//     && let Some(debug) = self.debug.get(&id)
+//     && debug.loader_callers.len() > 1
+// {
+//     let row = debug
+//         .loader_callers
+//         .iter()
+//         .find(|row| row.debug_index.checked_add(1) == Some(target))?;
+//     return stack
+//         .iter_mut()
+//         .rev()
+//         .filter_map(|activation| match activation {
+//             Activation::Api(frame) if frame.direct => Some(frame.peer_values()),
+//             _ => None,
+//         })
+//         .nth(row.api_index);
+// }
 // let level = if let Some((inner, _)) =
 //     self.debug.get(&id).and_then(|debug| debug.require_bridge)
 // {
@@ -1800,6 +1849,8 @@ verus! {
 
 // BEGIN require_bridge_entry
 // self.native_depth += 1;
+// #[cfg(all(feature = "c-host", target_os = "linux"))]
+// let previous_bridge = self.debug_state.bridge_entry;
 // #[cfg(all(feature = "c-host", target_os = "linux"))]
 // if name == "call" {
 //     self.debug_state.failed = Some(Vec::new());
@@ -3024,3 +3075,84 @@ verus! {
 //             (level > 0 && matches!(value, Value::Bytes(_))).then(|| value.clone());
 //     }
 // END require_bridge_retry_error_prefix
+
+// BEGIN heap_marker_fresh_spare
+// debug_assert!(stack.is_empty());
+// stack.clear();
+// memory.frames.spare = stack;
+// END heap_marker_fresh_spare
+
+// BEGIN heap_marker_accept
+// Some(Activation::Lua(frame)) => {
+//     if std::mem::take(&mut frame.native_dispatch)
+//         && self.native_depth > native_floor
+//     {
+//         self.native_depth -= 1;
+//     }
+//     frame.accept(values)?;
+// }
+// END heap_marker_accept
+
+// BEGIN heap_marker_named_step
+// let Some(Activation::Lua(frame)) = stack.last_mut() else {
+//     return Err("missing coroutine frame".into());
+// };
+// action = match self.step_frame(frame)? {
+//     Step::HookYield => return Ok(Stop::Yield(vec![])),
+//     Step::Call(target, args, call_name) => {
+//         // Lua enters metamethods and generic iterators through
+//         // luaD_call. Ordinary CALL (including __call redirects)
+//         // continues in the interpreter without that native level.
+//         if call_name.is_some() {
+//             if self.native_depth + self.sync_dispatches + 1 >= super::NATIVE_LIMIT {
+//                 if let Some((f, pc)) = frame.last_instruction() {
+//                     self.debug_state.byte_line(f, pc);
+//                 }
+//                 let mut site = self.error_location(0);
+//                 if site.is_none()
+//                     && frame
+//                         .last_instruction()
+//                         .is_some_and(|(f, _)| f.proto.source.is_none())
+//                 {
+//                     site = Some(b"?:?: ".to_vec());
+//                 }
+//                 return Err(self.operand_error(site, "C stack overflow".into(), None));
+//             }
+//             self.native_depth += 1;
+//             frame.native_dispatch = true;
+//         }
+//         name = call_name;
+//         ByteExit::TailCall(target, args)
+//     }
+//     Step::End(mut exit) => {
+//         let Some(Activation::Lua(frame)) = stack.pop() else {
+//             return Err("missing coroutine frame".into());
+//         };
+// END heap_marker_named_step
+
+// BEGIN heap_marker_repay_recovery
+// if coroutine_resume {
+//     self.native_depth = native_floor;
+// } else {
+//     for entry in &mut stack[index + 1..] {
+//         if let Activation::Lua(frame) = entry
+//             && std::mem::take(&mut frame.native_dispatch)
+//             && self.native_depth > native_floor
+//         {
+//             self.native_depth -= 1;
+//         }
+//     }
+// }
+// END heap_marker_repay_recovery
+
+// BEGIN heap_marker_sync_floor
+// fn run_protected_stack(&mut self, stack: &mut Stack, action: ByteExit) -> Result<Stop> {
+//     // A fresh synchronous entry includes the host protection record.
+//     // Only this native invocation pays for it.
+//     let outer = self.native_depth;
+//     self.native_depth += charged_depth(stack);
+//     let result = self.resume_protected(stack, action, outer, false);
+//     self.native_depth = outer;
+//     result
+// }
+// END heap_marker_sync_floor

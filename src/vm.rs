@@ -5007,6 +5007,8 @@ impl Lua {
         self.debug_state.failed = handler.as_ref().map(|_| Vec::new());
         self.native_depth += 1;
         #[cfg(all(feature = "c-host", target_os = "linux"))]
+        let previous_bridge = self.debug_state.bridge_entry;
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
         if name == "call" {
             self.debug_state.failed = Some(Vec::new());
             self.debug_state.retry_depth = Some(self.native_depth);
@@ -5063,7 +5065,12 @@ impl Lua {
         #[cfg(all(feature = "c-host", target_os = "linux"))]
         if name == "call" {
             self.debug_state.retry_depth = Some(self.native_depth);
-            self.debug_state.bridge_entry = None;
+            self.debug_state.bridge_entry = previous_bridge;
+            if self.debug_state.require_bridge.is_some()
+                && matches!(&result, Ok(values) if matches!(values.first(), Some(Value::Bool(false))))
+            {
+                return result;
+            }
             if let Some(failure) = &self.threads.peer_failure
                 && !failure.bridge_frames.is_empty()
             {

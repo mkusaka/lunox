@@ -333,6 +333,26 @@ impl Threads {
                         if base == target)
                 });
                 let Some(position) = position else {
+                    // Lua helpers can separate two failed C callbacks.
+                    // Their debug levels do not count C records alone.
+                    #[cfg(target_os = "linux")]
+                    if failed
+                        && let Some(debug) = self.debug.get(&id)
+                        && debug.loader_callers.len() > 1
+                    {
+                        let row = debug
+                            .loader_callers
+                            .iter()
+                            .find(|row| row.debug_index.checked_add(1) == Some(target))?;
+                        return stack
+                            .iter_mut()
+                            .rev()
+                            .filter_map(|activation| match activation {
+                                Activation::Api(frame) if frame.direct => Some(frame.peer_values()),
+                                _ => None,
+                            })
+                            .nth(row.api_index);
+                    }
                     let level = if let Some((inner, _)) =
                         self.debug.get(&id).and_then(|debug| debug.require_bridge)
                     {
@@ -1993,11 +2013,19 @@ impl Lua {
             self.roots.slot(marker);
         }
         #[cfg(all(feature = "c-host", target_os = "linux"))]
+        let initial_prefix = markers.len();
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
         if let Some((_, count)) = self.debug_state.require_bridge.take() {
             // The nested Lua scope sits above the C caller's own slots.
             let inner = markers.drain(..count).rev().collect();
             outcome = self.unwind(inner, outcome);
         }
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        let mut callers = std::mem::take(&mut self.debug_state.loader_callers)
+            .into_iter()
+            .peekable();
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        let mut api_index = 0;
         // Visit every boundary, including zero after the last pop.
         // A pending require buffer may need closing on an empty stack.
         for _ in 0..=stack.len() {
@@ -2012,6 +2040,18 @@ impl Lua {
                 break;
             };
             if let Activation::Api(frame) = activation {
+                #[cfg(all(feature = "c-host", target_os = "linux"))]
+                if frame.direct {
+                    if callers.peek().is_some_and(|row| row.api_index == api_index) {
+                        let prefix = callers.next().unwrap().close_prefix;
+                        let already_closed = initial_prefix - markers.len();
+                        let count = prefix.saturating_sub(already_closed).min(markers.len());
+                        if count > 0 {
+                            outcome = self.unwind(markers.drain(..count).rev().collect(), outcome);
+                        }
+                    }
+                    api_index += 1;
+                }
                 outcome = frame.close(self, outcome);
             } else if let Activation::Lua(frame) = activation {
                 outcome = frame.close(self, outcome);
@@ -3164,7 +3204,7 @@ impl Lua {
         if peer && self.debug_state.require_bridge.is_some() {
             // The full trace already contains the failed C caller.
             if let Some(frame) = &mut self.threads.peer_failure {
-                frame.failed_calls.pop();
+                frame.failed_calls.clear();
             }
         } else if peer
             && let Some(trace) = &mut self.debug_state.failed

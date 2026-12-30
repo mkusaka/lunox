@@ -785,20 +785,26 @@ impl Lua {
             handle,
             &(self.threads.current as i64).to_le_bytes(),
         )?;
-        // Loader helpers may call one another before reaching C. Cross
-        // only Lua functions and require, never another native boundary.
+        // An unprotected lua_call starts a fresh Lua segment. Only
+        // inspect helpers above that C caller; a pcall changes retry depth.
         let depth = self.debug_state.stack.len().saturating_sub(1);
+        #[cfg(target_os = "linux")]
+        let entry = self.debug_state.bridge_entry;
+        #[cfg(not(target_os = "linux"))]
+        let entry = None::<usize>;
         let saved = if !self.debug_state.stack.is_empty()
             && let Some(base) = self.debug_state.require_base
             && depth > base + 1
             && self.debug_state.retry_depth == Some(self.native_depth)
             && self.debug_state.failed.as_ref().is_some_and(Vec::is_empty)
-            && self.debug_state.stack[base..depth]
+            && let start = entry.unwrap_or(base)
+            && start < depth
+            && self.debug_state.stack[start..depth]
                 .iter()
                 .enumerate()
                 .all(|(i, f)| {
                     self.host_require_target(f)
-                        || (i > 0
+                        || ((i > 0 || entry.is_some())
                             && matches!(f, Function(id) if self.byte_functions.contains_key(id)
                             || self.functions.get(*id).is_some_and(Option::is_some)))
                 })
@@ -820,6 +826,16 @@ impl Lua {
             failure.unprotected = previous;
             if result.is_err() && !failure.deferred.is_empty() && !failure.failed_calls.is_empty() {
                 failure.require_peer = true;
+                #[cfg(target_os = "linux")]
+                if self.debug_state.require_bridge.is_some() {
+                    self.debug_state
+                        .loader_callers
+                        .push(super::debug::LoaderCaller {
+                            debug_index: depth,
+                            api_index: failure.deferred.len() - 1,
+                            close_prefix: self.debug_state.require_closers.len(),
+                        });
+                }
             }
         }
         result

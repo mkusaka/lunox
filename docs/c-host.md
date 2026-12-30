@@ -213,9 +213,13 @@ and control flow through callbacks.
   collects between edits, and checks error replacement during cleanup.
   A hook-free two-argument `setmetatable` on a plain table preserves
   the temporary closure above its arguments for post-error inspection.
-  The recursive fixture checks one, two, five, eight and sixteen recursive calls,
+  The recursive fixture checks depths one, two, three, five, eight,
+  twelve and sixteen,
   including protected failures and editing every pending guard before
-  resetting the coroutine. Deep unprotected loader errors retain the
+  resetting the coroutine. At depths three and twelve a Lua helper
+  separates two C calls. The test edits both C slots and the Lua
+  guard between them, then checks the close order after collection.
+  Deep unprotected loader errors retain the
   heap frames above their native callers. Explicit errors retain the
   editable close slots with the native error frame. This also covers
   an error inside a Lua index method and a failed assertion inside
