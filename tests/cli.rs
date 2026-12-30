@@ -81,6 +81,21 @@ fn script_arguments_and_negative_indices() -> io::Result<()> {
 }
 
 #[test]
+fn script_arguments_do_not_enable_options_after_the_script_name() -> io::Result<()> {
+    let flags = ["-eprint(1)", "--help", "--limits=bad", "--allow-env", "-"];
+    let mut args = vec!["-"];
+    args.extend(flags);
+    let output = invoke(&args, b"print(arg[0], ...)")?;
+    assert!(output.status.success());
+    assert!(output.stderr.is_empty());
+    assert_eq!(
+        output.stdout,
+        b"-\t-eprint(1)\t--help\t--limits=bad\t--allow-env\t-\n"
+    );
+    Ok(())
+}
+
+#[test]
 fn command_prefix_survives_argument_replacement_and_hidden_flags() -> io::Result<()> {
     let output = invoke(
         &[

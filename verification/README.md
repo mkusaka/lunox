@@ -977,6 +977,21 @@ of refusals, including empty batches. For every event reached, the offset
 of a batch equals the number of IDs in earlier batches. Reservation outcomes
 are inputs.
 
+`post_atomic_step` applies the rounded sweep allowance and callback
+selection in one request. It models the candidate vector by length,
+as established by `release_objects`. For any positive work quota,
+a request either pauses or strictly decreases at least one of the
+remaining batch, candidate and callback counts. The strict pause
+comparison includes the original sweep work, the selected reservation
+outcome and the emptiness of the remaining candidate vector.
+
+`scheduled_dispatch` uses the [same production budget helpers](fragments/host_budget.rs)
+as the sweep proof. It composes the computed suffix length with
+`dispatch_suffix` and the strict pause comparison. A successful
+reservation with empty arena work signals pause exactly when the
+available balance exceeds ten times the original queue length.
+On refusal, any positive remaining balance suffices with empty work.
+
 `dispatch_suffix` checks the incremental host path. Only the suffix
 selected by the work quota is offered to `attempt`. On refusal the
 entire original queue is restored. Otherwise the prefix remains and
@@ -1533,8 +1548,11 @@ values. The snapshot depends on the supplied parked main row and
 capture widths. It does not reconstruct unrelated suspended frames.
 
 `thread_snapshot` projects a child thread to an ordered strong row.
-A non-nil dormant body precedes the public API slots. After the body
-moves to the public stack, a nil placeholder contributes nothing.
+The pre-resume prefix precedes the function slot and public API slots.
+A dormant body or the saved function of a directly yielded C callback
+occupies that slot. After a dormant body moves to the public stack, a
+nil placeholder contributes nothing. The checker also pins the test
+for a visible direct callback.
 The charge is two units plus the resulting length. Both callbacks and
 threads use `strong_entries` to preserve edge and byte occurrence order.
 The checker pins the body and API lookup in `host_step_row`. This
@@ -1629,7 +1647,13 @@ production functions and pins the argument order at the atomic step.
 It removes only the two checked arithmetic assertions from these bodies.
 The counts supplied by the trace still depend on the snapshot assumptions.
 
-`sweep_and_invoke` proves that only remaining budget can start callbacks.
+Three source-checked helpers drive the post-atomic step. `sweep_batches`
+returns the outstanding batch count, remaining callback budget and
+saturating object allowance rounded up to twenty. `callback_starts`
+caps indivisible starts by the deferred list length. `sweep_pause`
+tests strict exhaustion against the amount actually charged.
+`sweep_and_invoke` composes these helpers and forwards the same
+object allowance to reclamation. Only remaining budget can start callbacks.
 Each callback costs ten units and exact exhaustion requires another
 request before pause. `host_to_pause` now decreases the outstanding
 callback count as well as work, batches and credit. A refused suffix

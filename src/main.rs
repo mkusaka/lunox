@@ -3,6 +3,7 @@ mod limit;
 use lunox::{Lua, compiler::compile};
 use std::ffi::OsString;
 use std::io::{self, BufRead, IsTerminal, Write};
+use std::ops::ControlFlow;
 use std::process::ExitCode;
 use std::rc::Rc;
 
@@ -203,23 +204,43 @@ fn stdin_script(
     }
 }
 
-fn run() -> Result<ExitCode, String> {
-    let argv: Vec<OsString> = std::env::args_os().collect();
+// Store the original argv index and payload offset. Host flags
+// disappear from guest arg, and a startup chunk can replace arg.
+enum Command {
+    Eval(usize, usize),
+    Module(usize, usize),
+    Warnings,
+}
+
+#[derive(Default)]
+struct Options<'a> {
+    index: usize,
+    commands: Vec<Command>,
+    interactive: bool,
+    version: bool,
+    literal: bool,
+    allow_env: bool,
+    ignore_env: bool,
+    files: bool,
+    temp_files: bool,
+    writes: bool,
+    native_host: Option<&'a std::path::Path>,
+    pattern_work: Option<usize>,
+    host_flags: Vec<usize>,
+}
+
+// A filename or a lone dash terminates option processing immediately.
+// Keep flag parsing, validation and early exits off that launch path.
+#[inline(never)]
+fn parse_options(argv: &[OsString]) -> Result<ControlFlow<ExitCode, Options<'_>>, String> {
     if let Some(spec) = argv
         .get(1)
         .and_then(|arg| arg.to_str())
         .and_then(|s| s.strip_prefix("--limits="))
     {
-        return limit::supervise(spec, &argv[2..]);
+        return limit::supervise(spec, &argv[2..]).map(ControlFlow::Break);
     }
     let mut index = 1;
-    // Store the original argv index and payload offset. Host flags
-    // disappear from guest arg, and a startup chunk can replace arg.
-    enum Command {
-        Eval(usize, usize),
-        Module(usize, usize),
-        Warnings,
-    }
     let mut commands = Vec::new();
     let mut interactive = false;
     let mut version = false;
@@ -277,7 +298,7 @@ fn run() -> Result<ExitCode, String> {
             b"-v" => version = true,
             b"--help" => {
                 println!("{USAGE}");
-                return Ok(ExitCode::SUCCESS);
+                return Ok(ControlFlow::Break(ExitCode::SUCCESS));
             }
             b"-E" => ignore_env = true,
             b"-W" => commands.push(Command::Warnings),
@@ -320,6 +341,89 @@ fn run() -> Result<ExitCode, String> {
     if native_host.is_some() && !files {
         return Err("--native-host requires --allow-files".into());
     }
+    Ok(ControlFlow::Continue(Options {
+        index,
+        commands,
+        interactive,
+        version,
+        literal,
+        allow_env,
+        ignore_env,
+        files,
+        temp_files,
+        writes,
+        native_host,
+        pattern_work,
+        host_flags,
+    }))
+}
+
+#[inline(never)]
+fn run_commands(
+    lua: &mut Lua,
+    commands: Vec<Command>,
+    inputs: &[Rc<Vec<u8>>],
+    final_command: bool,
+) -> Result<(), String> {
+    let count = commands.len();
+    for (i, cmd) in commands.into_iter().enumerate() {
+        match cmd {
+            Command::Eval(at, offset) => {
+                let code = &inputs[at][offset..];
+                if i + 1 == count && final_command {
+                    lua.mark_final_script();
+                }
+                execute(lua, code, false, false, b"=(command line)")?;
+            }
+            Command::Warnings => lua.enable_warnings(true),
+            Command::Module(at, offset) => {
+                let spec = &inputs[at][offset..];
+                let (global, module) = if let Some(pos) = spec.iter().position(|b| *b == b'=') {
+                    (&spec[..pos], &spec[pos + 1..])
+                } else {
+                    (spec.split(|b| *b == b'-').next().unwrap_or_default(), spec)
+                };
+                let result = lua.require_as(module, global);
+                io::stdout()
+                    .write_all(&lua.take_output())
+                    .map_err(|e| e.to_string())?;
+                result?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn run() -> Result<ExitCode, String> {
+    let argv: Vec<OsString> = std::env::args_os().collect();
+    let Options {
+        index,
+        commands,
+        mut interactive,
+        version,
+        literal,
+        allow_env,
+        ignore_env,
+        files,
+        temp_files,
+        writes,
+        native_host,
+        pattern_work,
+        host_flags,
+    } = if argv
+        .get(1)
+        .is_some_and(|arg| matches!(arg.as_encoded_bytes(), [b'-', _, ..]))
+    {
+        match parse_options(&argv)? {
+            ControlFlow::Break(status) => return Ok(status),
+            ControlFlow::Continue(options) => options,
+        }
+    } else {
+        Options {
+            index: 1,
+            ..Options::default()
+        }
+    };
     let has_eval = commands.iter().any(|cmd| matches!(cmd, Command::Eval(..)));
     if index == argv.len() && !has_eval && !version && io::stdin().is_terminal() {
         interactive = true;
@@ -405,31 +509,8 @@ fn run() -> Result<ExitCode, String> {
         if use_env {
             startup(&mut lua, files)?;
         }
-        let count = commands.len();
-        for (i, cmd) in commands.into_iter().enumerate() {
-            match cmd {
-                Command::Eval(at, offset) => {
-                    let code = &inputs[at][offset..];
-                    if i + 1 == count && index == argc && !interactive {
-                        lua.mark_final_script();
-                    }
-                    execute(&mut lua, code, false, false, b"=(command line)")?;
-                }
-                Command::Warnings => lua.enable_warnings(true),
-                Command::Module(at, offset) => {
-                    let spec = &inputs[at][offset..];
-                    let (global, module) = if let Some(pos) = spec.iter().position(|b| *b == b'=') {
-                        (&spec[..pos], &spec[pos + 1..])
-                    } else {
-                        (spec.split(|b| *b == b'-').next().unwrap_or_default(), spec)
-                    };
-                    let result = lua.require_as(module, global);
-                    io::stdout()
-                        .write_all(&lua.take_output())
-                        .map_err(|e| e.to_string())?;
-                    result?;
-                }
-            }
+        if !commands.is_empty() {
+            run_commands(&mut lua, commands, &inputs, index == argc && !interactive)?;
         }
         if index < argc || implicit_stdin {
             let mut filename;

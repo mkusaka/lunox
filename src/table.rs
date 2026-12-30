@@ -444,6 +444,8 @@ impl Lua {
             _ => &[],
         };
         let mut result = Vec::new();
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        let mut promoting = None;
         for i in start..=end {
             self.tick()?;
             let mark = self.roots.mark();
@@ -483,10 +485,22 @@ impl Lua {
             }
             result.extend_from_slice(&field);
             self.roots.restore(mark);
+            // luaL_addlstring appends the separator with no operand on
+            // the stack. Only luaL_addvalue leaves a converted field
+            // above the buffer when its first reservation fails.
+            #[cfg(all(feature = "c-host", target_os = "linux"))]
+            if self.peer.is_some() && result.len() > 1024 && result.len() - field.len() <= 1024 {
+                let text = match &value {
+                    Value::Bytes(_) => value.clone(),
+                    _ => Value::bytes(field.into_owned()),
+                };
+                self.roots.value(&text);
+                promoting = Some(text);
+            }
         }
         let value = Value::bytes(result);
         #[cfg(all(feature = "c-host", target_os = "linux"))]
-        self.host_buffer_string(&value, &args, None)?;
+        self.host_result_buffer(&value, &args, promoting)?;
         Ok(vec![value])
     }
 

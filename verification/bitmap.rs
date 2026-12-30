@@ -5,6 +5,9 @@ use vstd::prelude::*;
 #[path = "fragments/gc_graph.rs"]
 mod gc_graph;
 mod guest_layout;
+#[path = "fragments/host_budget.rs"]
+mod host_budget;
+use host_budget::{callback_starts,list_batches,list_sweeps,sweep_batches,sweep_pause};
 use gc_graph::{Heap,enqueues,outgoing};
 
 mod bitmap {
@@ -2827,32 +2830,14 @@ fn sweep_after_drain(
         }
     }
 
-    // For positive quota this is div_ceil(20) without any addition
-    // before division. At exact exhaustion another step is required.
-    fn sweep_batches(quota:usize, remaining:usize) -> (out:(usize,bool))
-        requires quota>0,
-        ensures
-            out.0<=remaining,
-            remaining>0 ==> out.0<remaining,
-            out.1==(quota>remaining*20),
-            out.1 ==> out.0==0,
-            remaining==0 ==> out.1,
-    {
-        let batches=(quota-1)/20+1;
-        assert((batches-1)*20<quota<=batches*20);
-        let next=remaining.saturating_sub(batches);
-        let at_pause=quota>remaining.saturating_mul(20);
-        (next,at_pause)
-    }
-
     // Only a positive balance after *all* sweep batches can start a
     // callback. The last started callback is indivisible, even if its
     // cost exceeds that balance. Exact exhaustion cannot signal pause.
     fn sweep_and_invoke(quota:usize,remaining:usize,pending:usize,ready:bool)
-        -> (out:(usize,usize,bool))
+        -> (out:(usize,usize,bool,usize))
         requires quota>0,
         ensures
-            out.0<=remaining,out.1<=pending,
+            out.0<=remaining,out.1<=pending,quota<=out.3<quota+20,
             remaining>0 ==> out.0<remaining,
             ready && remaining==0 && pending>0 ==> out.1<pending,
             ready ==> out.2==(quota>remaining*20+pending*10),
@@ -2862,20 +2847,19 @@ fn sweep_after_drain(
             ready && out.1>0 ==> quota<=remaining*20+(pending-out.1)*10,
             !out.2 ==> out.0<remaining || out.1<pending,
     {
-        let (next,swept)=sweep_batches(quota,remaining);
-        let available=quota.saturating_sub(remaining.saturating_mul(20));
-        assert(available==if swept {quota-remaining*20} else {0int});
-        if available==0 {return (next,pending,false);}
+        let (next,available,budget)=sweep_batches(quota,remaining);
+        if available==0 {return (next,pending,false,budget);}
         let starts=(available-1)/10+1;
         assert((starts-1)*10<available<=starts*10);
-        let count=starts.min(pending);
+        let count=callback_starts(available,pending);
+        assert(count==if starts<pending {starts} else {pending});
         // A refused suffix is put back unmodified. No callback ran,
         // so the available balance can transition straight to pause.
         let charged=if ready {count} else {0usize};
-        let pause=available>charged.saturating_mul(10);
+        let pause=sweep_pause(available,charged);
         assert(pause==(available>charged*10));
         assert(ready ==> pause==(available>pending*10));
-        (next,pending-charged,pause)
+        (next,pending-charged,pause,budget)
     }
 
     // A host sweep pops whole objects. Field counts do not contribute
@@ -3188,21 +3172,6 @@ fn sweep_after_drain(
         cut
     }
 
-    fn host_object_budget(quota:usize) -> (budget:usize)
-        requires quota>0,
-        ensures
-            budget>=quota,
-            ({
-                let rounded=((quota-1)/20+1)*20;
-                &&& budget==if rounded>usize::MAX {usize::MAX as int} else {rounded}
-                &&& budget<quota+20
-            }),
-    {
-        let batches=(quota-1)/20+1;
-        assert((batches-1)*20<quota<=batches*20);
-        batches.saturating_mul(20)
-    }
-
     // Repeated explicit host calls after the atomic phase. Only the
     // initial call has outstanding debt. No new guest allocation or
     // parameter change occurs between these requests.
@@ -3246,10 +3215,9 @@ fn sweep_after_drain(
                 let ghost count=work@.len();
                 let ghost previous=remaining;
                 let ghost prior_pending=pending;
-                let (next,later,at_pause)=sweep_and_invoke(quota,remaining,pending,ready);
+                let (next,later,at_pause,budget)=sweep_and_invoke(quota,remaining,pending,ready);
                 remaining=next;
                 pending=later;
-                let budget=host_object_budget(quota);
                 release_objects(work,tables,functions,sizes.len(),f,budget,Ghost(live));
                 if at_pause && work.len()==0 { return; }
                 assert(work.len()<count || (work.len()==count &&
@@ -4410,14 +4378,15 @@ fn sweep_after_drain(
         // END RUST
     }
 
-    fn thread_snapshot(t:usize,f:usize,id:usize,new:Option<(Value,usize)>,
+    fn thread_snapshot(t:usize,f:usize,id:usize,base:Vec<(Value,usize)>,
+                       new:Option<(Value,usize)>,
                        mut api:Vec<(Value,usize)>) -> (row:HostRow)
         requires
             id>0,t+f+id<=usize::MAX,
-            api.len()+thread_prefix(new).len()+2<=usize::MAX,
-            capture_ok(t,f,thread_prefix(new)+api@),
+            base.len()+api.len()+thread_prefix(new).len()+2<=usize::MAX,
+            capture_ok(t,f,base@+thread_prefix(new)+api@),
         ensures ({
-            let cells=thread_prefix(new)+api@;
+            let cells=base@+thread_prefix(new)+api@;
             &&& row.id==t+f+id-1
             &&& gray_decode(t,f,row.id)==Object::Thread(id)
             &&& row.array==0 && row.nodes==0 && row.mt.is_none() && !row.range
@@ -4429,12 +4398,13 @@ fn sweep_after_drain(
         }),
     {
         let token=gray_token(t,f,Some(Object::Thread(id)),0).unwrap();
-        let mut cells=Vec::new();
+        let ghost before=base@;
+        let mut cells=base;
         if let Some(cell)=new {
             if !matches!(cell.0,Value::Nil) { cells.push(cell); }
         }
-        assert(cells@==thread_prefix(new));
-        let ghost expected=thread_prefix(new)+api@;
+        assert(cells@ =~= before+thread_prefix(new));
+        let ghost expected=before+thread_prefix(new)+api@;
         cells.append(&mut api);
         assert(cells@==expected);
         let entries=strong_entries(t,f,cells.as_slice());
@@ -4719,21 +4689,6 @@ fn sweep_after_drain(
         let count=if objects>usize::MAX {usize::MAX as int} else {objects};
         let rest=if separate>=count {0int} else {count-separate};
         if rest+candidates>usize::MAX {usize::MAX as int} else {rest+candidates}
-    }
-
-    spec fn list_batches(n:int) -> int {
-        if n<=0 {1} else {(n-1)/20+1}
-    }
-
-    fn list_sweeps(n: usize) -> (batches: usize)
-        ensures
-            batches==list_batches(n as int),1<=batches,
-            n>0 ==> (batches-1)*20<n<=batches*20,
-            (batches-1)*20<=usize::MAX,
-    {
-        // START RUST
-        if n == 0 { 1 } else { (n - 1) / 20 + 1 }
-        // END RUST
     }
 
     fn all_sweeps(

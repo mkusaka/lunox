@@ -380,16 +380,20 @@ impl Threads {
         self.peer_prefix.get(&id).map_or(&[], Vec::as_slice)
     }
 
-    // The unstarted C API stack has a private function position and
-    // optionally a dormant coroutine.create body before the visible row.
+    // A direct yield exposes the editable callback slots. The values
+    // below the resumed function and the function itself remain hidden.
+    // An unstarted coroutine may still hold its body outside the API row.
     #[cfg(feature = "c-host")]
-    pub(super) fn host_step_row(&self, id: usize) -> (Option<&Value>, &[Value]) {
+    pub(super) fn host_step_row(&self, id: usize) -> (&[Value], Option<&Value>, &[Value]) {
         let body = match self.states.get(&id) {
             Some(State::New(value)) if !matches!(value, Value::Nil) => Some(value),
+            Some(State::Suspended(_)) if self.visible_callback(id) => {
+                self.debug.get(&id).and_then(|debug| debug.stack.last())
+            }
             _ => None,
         };
         let row = self.test_slots.get(&id).map_or(&[][..], Vec::as_slice);
-        (body, row)
+        (self.host_prefix(id), body, row)
     }
 
     pub(super) fn trace(&self, id: usize, mut visit: impl FnMut(&Value)) {

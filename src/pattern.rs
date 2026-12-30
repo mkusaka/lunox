@@ -317,13 +317,29 @@ impl Hit {
     }
 
     fn results(&self, s: &[u8], find: bool) -> Result<Vec<Value>> {
-        let mut result = Vec::new();
+        self.results_with_prefix(s, find, &mut Vec::new(), false)
+    }
+
+    fn results_with_prefix(
+        &self,
+        s: &[u8],
+        find: bool,
+        result: &mut Vec<Value>,
+        first_only: bool,
+    ) -> Result<Vec<Value>> {
         if find {
             result.push(Int(self.start as i64 + 1));
             result.push(Int(self.end as i64));
         }
         let mut remaining = MAX_OUTPUT;
-        for i in 1..=self.captures.len().max(usize::from(!find)) {
+        // A replacement table uses just the first capture as its key.
+        // Any unfinished capture after it must stay unobserved.
+        let count = if first_only {
+            1
+        } else {
+            self.captures.len().max(usize::from(!find))
+        };
+        for i in 1..=count {
             result.push(match self.capture(i)? {
                 Capture::Position(at) => Int(at as i64 + 1),
                 Capture::Span(a, b) => {
@@ -335,10 +351,16 @@ impl Hit {
                 Capture::Open(_) => return Err("unfinished capture".into()),
             });
         }
-        Ok(result)
+        Ok(std::mem::take(result))
     }
 
-    fn replace(&self, out: &mut Vec<u8>, source: &[u8], replacement: &[u8]) -> Result<()> {
+    fn replace(
+        &self,
+        out: &mut Vec<u8>,
+        source: &[u8],
+        replacement: &[u8],
+        position: &mut impl FnMut(usize, usize, &[u8]) -> Result<()>,
+    ) -> Result<()> {
         let mut bytes = replacement.iter();
         while let Some(&b) = bytes.next() {
             if b != b'%' {
@@ -349,7 +371,11 @@ impl Hit {
                 Some(b'%') => extend(out, b"%")?,
                 Some(n @ b'0'..=b'9') => match self.capture(usize::from(*n - b'0'))? {
                     Capture::Span(a, b) => extend(out, &source[a..b])?,
-                    Capture::Position(at) => extend(out, (at + 1).to_string().as_bytes())?,
+                    Capture::Position(at) => {
+                        let text = (at + 1).to_string();
+                        position(out.len(), at + 1, text.as_bytes())?;
+                        extend(out, text.as_bytes())?;
+                    }
                     Capture::Open(_) => return Err("unfinished capture".into()),
                 },
                 _ => return Err("invalid use of '%' in replacement string".into()),
@@ -359,13 +385,28 @@ impl Hit {
     }
 }
 
-pub fn search(
+#[cfg(test)]
+fn search(
     s: &[u8],
     p: &[u8],
     start: usize,
     find: bool,
     plain: bool,
     work: usize,
+) -> Result<Vec<Value>> {
+    search_with_prefix(s, p, start, find, plain, work, &mut Vec::new())
+}
+
+// Leave already pushed positions and captures in the caller's prefix
+// if a subsequent capture is unfinished.
+pub(crate) fn search_with_prefix(
+    s: &[u8],
+    p: &[u8],
+    start: usize,
+    find: bool,
+    plain: bool,
+    work: usize,
+    prefix: &mut Vec<Value>,
 ) -> Result<Vec<Value>> {
     if start > s.len() {
         return Ok(vec![Nil]);
@@ -395,7 +436,7 @@ pub fn search(
     };
     for pos in start..=s.len() {
         if let Some(hit) = matcher.attempt(pos)? {
-            return hit.results(s, find);
+            return hit.results_with_prefix(s, find, prefix, false);
         }
         if anchored {
             break;
@@ -456,7 +497,7 @@ pub(crate) fn gsub_shared(
     limit: usize,
     work: usize,
 ) -> Result<Vec<Value>> {
-    gsub_template(s, p, replacement, limit, work, || Ok(()))
+    gsub_template(s, p, replacement, limit, work, || Ok(()), |_, _, _| Ok(()))
 }
 
 // A numeric template becomes a Lua string only at the first match.
@@ -468,13 +509,14 @@ pub(crate) fn gsub_template(
     limit: usize,
     work: usize,
     on_first: impl FnOnce() -> Result<()>,
+    mut position: impl FnMut(usize, usize, &[u8]) -> Result<()>,
 ) -> Result<Vec<Value>> {
     let mut first = Some(on_first);
     substitute(&s, p, limit, replacement.len(), work, |hit, output| {
         if let Some(publish) = first.take() {
             publish()?;
         }
-        hit.replace(output, &s, replacement)?;
+        hit.replace(output, &s, replacement, &mut position)?;
         Ok(true)
     })
 }
@@ -486,10 +528,16 @@ pub(crate) fn gsub_shared_with(
     p: &[u8],
     limit: usize,
     work: usize,
+    first_only: bool,
+    failed: &mut Option<Vec<Value>>,
     mut replace: impl FnMut(Vec<Value>) -> Result<Value>,
 ) -> Result<Vec<Value>> {
     substitute(&s, p, limit, 0, work, |hit, output| {
-        let result = replace(hit.results(&s, false)?)?;
+        let mut prefix = Vec::new();
+        let captures = hit
+            .results_with_prefix(&s, false, &mut prefix, first_only)
+            .inspect_err(|_| *failed = Some(prefix))?;
+        let result = replace(captures)?;
         match result {
             Nil | Value::Bool(false) => {
                 extend(output, &s[hit.start..hit.end])?;
@@ -497,10 +545,10 @@ pub(crate) fn gsub_shared_with(
             }
             Bytes(bytes) => extend(output, &bytes),
             Int(_) | Value::Float(_) => extend(output, &crate::ops::render(&result)),
-            Value::Table(_) => Err("invalid replacement value (a table)".into()),
-            Value::Bool(true) => Err("invalid replacement value (a boolean)".into()),
-            Value::Thread(_) => Err("invalid replacement value (a thread)".into()),
-            _ => Err("invalid replacement value (a function)".into()),
+            other => Err(format!(
+                "invalid replacement value (a {})",
+                crate::stdlib::type_name(&other)
+            )),
         }?;
         Ok(true)
     })

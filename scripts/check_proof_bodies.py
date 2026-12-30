@@ -220,8 +220,11 @@ KERNELS = [
     ("gc", "bitmap", "host_thread_charge"),
     ("gc", "bitmap", "advance_work"),
     ("gc", "bitmap", "step_credit"),
-    ("gc", "bitmap", "list_sweeps"),
+    ("gc", "fragments/host_budget", "list_sweeps"),
     ("gc", "bitmap", "all_sweeps"),
+    ("gc", "fragments/host_budget", "sweep_batches"),
+    ("gc", "fragments/host_budget", "callback_starts"),
+    ("gc", "fragments/host_budget", "sweep_pause"),
     ("coroutine", "bitmap", "forget_wrapper"),
     ("gc", "generations", "finish_mark"),
     ("gc", "string_batch", "charge_count"),
@@ -854,7 +857,7 @@ def check(module, model, name):
         }
         #[cfg(all(feature = "c-host", target_os = "linux"))]
         for (_, text) in &numbers {
-            self.host_string_result(&Value::Bytes(text.clone()))?;
+            self.host_concat_operand(&Value::Bytes(text.clone()))?;
         }
         let mut out = crate::stdlib::string_buffer(len, |n| self.test_alloc(n))?;
         for i in start..end {
@@ -869,7 +872,7 @@ def check(module, model, name):
         }
         let value = Value::bytes(out);
         #[cfg(all(feature = "c-host", target_os = "linux"))]
-        self.host_string_result(&value)?;
+        self.host_concat_result(&value)?;
         Ok(Some((start, value)))
     }"""
         registers = """            if let Some((start, end)) = r.concat.take() {
@@ -955,13 +958,13 @@ def check(module, model, name):
         let stringlike = |v: &Value| number(v) || matches!(v, Value::Bytes(_));
         if op == ".." && stringlike(&a) && stringlike(&b) {
             #[cfg(all(feature = "c-host", target_os = "linux"))]
-            let (b, a) = if self.peer.as_ref().is_some_and(|p| p.custom_allocator) {
+            let (b, a) = if self.peer.is_some() {
                 let mut convert = |v: Value| -> Result<Value> {
                     if !number(&v) {
                         return Ok(v);
                     }
                     let text = Value::bytes(render(&v));
-                    self.host_string_result(&text)?;
+                    self.host_concat_operand(&text)?;
                     Ok(text)
                 };
                 (convert(b)?, convert(a)?)
@@ -990,7 +993,7 @@ def check(module, model, name):
             out.extend_from_slice(&right);
             let value = Value::bytes(out);
             #[cfg(all(feature = "c-host", target_os = "linux"))]
-            self.host_string_result(&value)?;
+            self.host_concat_result(&value)?;
             return Ok(Operation::Ready(value));
         }"""
         fetch = """            let ins = r.fetch()?;
@@ -1255,18 +1258,29 @@ def check(module, model, name):
         if any(locals_source.count(part) != 1 for part in (host_slots, source_hidden, register_hidden)):
             raise ValueError("review active register limits and readable lexical bindings")
         coroutine = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
-        thread_row = """    pub(super) fn host_step_row(&self, id: usize) -> (Option<&Value>, &[Value]) {
+        thread_row = """    pub(super) fn host_step_row(&self, id: usize) -> (&[Value], Option<&Value>, &[Value]) {
         let body = match self.states.get(&id) {
             Some(State::New(value)) if !matches!(value, Value::Nil) => Some(value),
+            Some(State::Suspended(_)) if self.visible_callback(id) => {
+                self.debug.get(&id).and_then(|debug| debug.stack.last())
+            }
             _ => None,
         };
         let row = self.test_slots.get(&id).map_or(&[][..], Vec::as_slice);
-        (body, row)
+        (self.host_prefix(id), body, row)
     }"""
         resume_row = """    pub(super) fn host_prefix(&self, id: usize) -> &[Value] {
         self.peer_prefix.get(&id).map_or(&[], Vec::as_slice)
     }"""
-        if coroutine.count(thread_row) != 1 or coroutine.count(resume_row) != 1:
+        visible_row = """    pub(super) fn visible_callback(&self, id: usize) -> bool {
+        let stack = match self.states.get(&id) {
+            Some(State::Suspended(stack)) if self.peer_prefix.contains_key(&id) => stack,
+            Some(State::Failed(stack, ..)) => stack,
+            _ => return false,
+        };
+        matches!(stack.last(), Some(Activation::Api(frame)) if frame.direct)
+    }"""
+        if any(coroutine.count(part) != 1 for part in (thread_row, resume_row, visible_row)):
             raise ValueError("review dormant body and API row propagation")
         sweep_keys = r"""struct HostStrings {
     content: BTreeSet<super::ByteKey>,
@@ -1397,14 +1411,14 @@ impl HostStrings {
                 charge,
                 std::mem::take(&mut cycle.stack_objects),
             ));
-            let (body, row) = self.threads.host_step_row(0);
+            let (prefix, body, row) = self.threads.host_step_row(0);
             cycle.thread_work = Some(host_thread_charge(
                 0,
-                0,
+                prefix.len(),
                 usize::from(body.is_some()),
                 row.len(),
             ));
-            for value in body.into_iter().chain(row) {
+            for value in prefix.iter().chain(body).chain(row) {
                 remember(cycle, value);
             }
         }
@@ -1523,14 +1537,14 @@ impl HostStrings {
                         }
                         continue;
                     }
-                    let (body, row) = self.threads.host_step_row(id);
+                    let (prefix, body, row) = self.threads.host_step_row(id);
                     left = left.saturating_sub(host_thread_charge(
                         0,
-                        0,
+                        prefix.len(),
                         usize::from(body.is_some()),
                         row.len(),
                     ));
-                    for value in body.into_iter().chain(row) {
+                    for value in prefix.iter().chain(body).chain(row) {
                         if let Value::Bytes(bytes) = value {
                             cycle.strings.record(super::ByteKey::Shared(bytes.clone()));
                         } else if let Some(child) = Object::from_value(value) {
@@ -1603,6 +1617,11 @@ impl HostStrings {
         if verus.count(annotated) != 1:
             raise ValueError("review work prefix annotations")
         verus = verus.replace(annotated, "        while cursor < costs.len() && budget != 0 {\n")
+    if model == "fragments/host_budget":
+        signature = f"    pub(super) fn {name}("
+        if verus.count(signature) != 1:
+            raise ValueError("review shared host budget visibility")
+        verus = verus.replace(signature, f"    fn {name}(")
     if name == "all_sweeps":
         for line in ("        assert(ordinary==ordinary_items(objects as int,separate,candidates));",
                      "        assert(a+b+c+4<=usize::MAX);"):
@@ -1692,17 +1711,15 @@ impl HostStrings {
             );
             return false;
         }
-        let batches = work.div_ceil(20);
-        let remaining = c.cycle.sweep_steps;
-        c.cycle.sweep_steps = remaining.saturating_sub(batches);
-        let available = work.saturating_sub(remaining.saturating_mul(20));
+        let (next, available, budget) = sweep_batches(work, c.cycle.sweep_steps);
+        c.cycle.sweep_steps = next;
         // Sweep counts objects, not their fields. The marking pass
         // already paid for scanning the live table entries.
-        self.sweep_objects(batches.saturating_mul(20), false);
+        self.sweep_objects(budget, false);
         // Each indivisible finalizer costs ten units. A call consuming
         // the last unit leaves the transition to pause for the next step.
         let pending = self.finalizers.deferred.len();
-        let count = available.div_ceil(10).min(pending);
+        let count = callback_starts(available, pending);
         let mut charged = count;
         if count != 0 {
             let mut later = std::mem::take(&mut self.finalizers.deferred);
@@ -1716,7 +1733,7 @@ impl HostStrings {
             later.append(&mut self.finalizers.deferred);
             self.finalizers.deferred = later;
         }
-        let done = available > charged.saturating_mul(10) && self.collector.work.is_empty();
+        let done = sweep_pause(available, charged) && self.collector.work.is_empty();
         self.collector.after_atomic = (!done).then_some(self.collector.stepsize as u64);
         done
     }"""

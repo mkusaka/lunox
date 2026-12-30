@@ -1387,20 +1387,13 @@ impl Lua {
         exprs: &[Expr],
         receiver: Option<Value>,
     ) -> Result<Values> {
-        // Scalar leaves cannot expand. For other single expressions,
-        // reuse the evaluator's result allocation, including open lists.
-        let scalar = exprs.last().is_some_and(|expr| {
-            matches!(
-                expr,
-                Expr::Nil
-                    | Expr::Bool(_)
-                    | Expr::Int(_)
-                    | Expr::Float(_)
-                    | Expr::Bytes(_)
-                    | Expr::Var(_)
-            )
-        });
-        if let (false, None, [only]) = (scalar, &receiver, exprs) {
+        // Only calls and varargs expand. Other expressions can write a
+        // single value into the argument list without a temporary Vec.
+        let open = matches!(
+            exprs.last(),
+            Some(Expr::Call(..) | Expr::Method(..) | Expr::Vararg)
+        );
+        if let (true, None, [only]) = (open, &receiver, exprs) {
             return self.eval(env, only);
         }
         let mut out = Vec::with_capacity(exprs.len() + usize::from(receiver.is_some()));
@@ -1411,10 +1404,10 @@ impl Lua {
             for expr in rest {
                 out.push(self.one(env, expr)?);
             }
-            if scalar {
-                out.push(self.one(env, last)?);
-            } else {
+            if open {
                 out.extend(self.eval(env, last)?);
+            } else {
+                out.push(self.one(env, last)?);
             }
         }
         Ok(out)
@@ -1490,15 +1483,30 @@ impl Lua {
                 }
             };
         }
-        Ok(self
-            .eval(env, expr)?
-            .into_iter()
-            .next()
-            .unwrap_or(Value::Nil))
+        if matches!(expr, Expr::Call(..) | Expr::Method(..)) {
+            // Every result remains rooted until the enclosing expression
+            // completes, even if this use selects only the first.
+            return Ok(self
+                .eval(env, expr)?
+                .into_iter()
+                .next()
+                .unwrap_or(Value::Nil));
+        }
+        let [value] = self.eval_scoped(expr, |vm| vm.eval_scalar(env, expr).map(|v| [v]))?;
+        self.roots.value(&value);
+        Ok(value)
     }
 
     fn eval(&mut self, env: &Env, expr: &Expr) -> Result<Values> {
-        let values = self.eval_scoped(expr, |vm| vm.eval_inner(env, expr))?;
+        let values = self.eval_scoped(expr, |vm| match expr {
+            Expr::Call(..) | Expr::Method(..) => vm.eval_call(env, expr),
+            Expr::Vararg => match &env.varargs {
+                Varargs::None => Err("unexpected '...'".into()),
+                Varargs::Hidden(v) => Ok(locals::with_extra(v.as_ref(), <[Value]>::to_vec)),
+                Varargs::Named(id) => vm.expand_varargs(*id, None),
+            },
+            _ => vm.eval_scalar(env, expr).map(|v| vec![v]),
+        })?;
         self.roots.values(&values);
         Ok(values)
     }
@@ -1506,11 +1514,11 @@ impl Lua {
     // The caller either roots the results immediately or discards them.
     // Both uses must pay the same fuel, depth and allocation charges.
     #[inline]
-    fn eval_scoped(
+    fn eval_scoped<T: AsRef<[Value]>>(
         &mut self,
         expr: &Expr,
-        evaluate: impl FnOnce(&mut Self) -> Result<Values>,
-    ) -> Result<Values> {
+        evaluate: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
         self.tick()?;
         let mark = self.roots.mark();
         let result = self.guarded(evaluate);
@@ -1519,7 +1527,7 @@ impl Lua {
                 expr,
                 Expr::Concat(_) | Expr::Binary("..", ..) | Expr::Call(..) | Expr::Method(..)
             )
-            && let Some(Value::Bytes(data)) = values.first()
+            && let Some(Value::Bytes(data)) = values.as_ref().first()
         {
             self.collector.charge(data.len().saturating_add(24));
         }
@@ -1537,7 +1545,7 @@ impl Lua {
         result
     }
 
-    fn eval_inner(&mut self, env: &Env, expr: &Expr) -> Result<Values> {
+    fn eval_scalar(&mut self, env: &Env, expr: &Expr) -> Result<Value> {
         let v = match expr {
             Expr::Nil => Value::Nil,
             Expr::Bool(x) => Value::Bool(*x),
@@ -1551,13 +1559,7 @@ impl Lua {
                     self.lookup_identifier(globals, name)?.finish(self)?
                 }
             },
-            Expr::Vararg => {
-                return match &env.varargs {
-                    Varargs::None => Err("unexpected '...'".into()),
-                    Varargs::Hidden(v) => Ok(locals::with_extra(v.as_ref(), <[Value]>::to_vec)),
-                    Varargs::Named(id) => self.expand_varargs(*id, None),
-                };
-            }
+            Expr::Vararg | Expr::Call(..) | Expr::Method(..) => unreachable!("open result"),
             Expr::Paren(e) => self.one(env, e)?,
             Expr::Unary(op, e) => {
                 let value = self.one(env, e)?;
@@ -1687,54 +1689,7 @@ impl Lua {
                     }
                 }
             }
-            Expr::Table(fields) => {
-                let id = self.guest_table()?;
-                self.roots.value(&Value::Table(id));
-                if !fields.is_empty() {
-                    let open = matches!(
-                        fields.last(),
-                        Some((None, Expr::Call(..) | Expr::Method(..) | Expr::Vararg))
-                    );
-                    let array = fields.iter().filter(|(key, _)| key.is_none()).count();
-                    let hash = fields.len() - array;
-                    let array = array - usize::from(open);
-                    self.test_alloc(array * size_of::<Value>())?;
-                    self.test_alloc(hash * size_of::<(Key, Value)>())?;
-                    #[cfg(all(feature = "c-host", target_os = "linux"))]
-                    if self.peer.is_some() {
-                        self.host_new_table(id, array, hash)?;
-                    }
-                    self.tables[id].reserve(array, hash)?;
-                }
-                #[cfg(all(feature = "c-host", target_os = "linux"))]
-                if fields.is_empty() && self.peer.is_some() {
-                    self.host_new_table(id, 0, 0)?;
-                }
-                let mut seq = 1;
-                for (i, (key, e)) in fields.iter().enumerate() {
-                    if let Some(k) = key {
-                        let key = self.operand(env, k, false)?;
-                        let v = self.one(env, e)?;
-                        let k = Key::writable(key.read(self, env))
-                            .map_err(|err| self.context(err.into(), env, k))?;
-                        self.checked_set(id, k, v)?;
-                    } else {
-                        let vals = if i + 1 == fields.len() {
-                            self.eval(env, e)?
-                        } else {
-                            vec![self.one(env, e)?]
-                        };
-                        if i + 1 == fields.len() && !vals.is_empty() {
-                            self.reserve_list(id, seq as usize - 1 + vals.len())?;
-                        }
-                        for v in vals {
-                            self.checked_set(id, Key::Int(seq), v)?;
-                            seq += 1;
-                        }
-                    }
-                }
-                Value::Table(id)
-            }
+            Expr::Table(fields) => self.table_expression(env, fields)?,
             Expr::Index(base, key)
                 if let Expr::Var(name) = base.as_ref()
                     && let Some(f) = &env.captured
@@ -1784,9 +1739,62 @@ impl Lua {
                 }
                 Value::Function(id)
             }
-            Expr::Call(..) | Expr::Method(..) => return self.eval_call(env, expr),
         };
-        Ok(vec![v])
+        Ok(v)
+    }
+
+    // List fields contribute one value each, except a final unparenthesized
+    // call or vararg. Keep growth approval after evaluation and before stores.
+    fn table_expression(&mut self, env: &Env, fields: &[(Option<Expr>, Expr)]) -> Result<Value> {
+        let id = self.guest_table()?;
+        self.roots.value(&Value::Table(id));
+        let open = matches!(
+            fields.last(),
+            Some((None, Expr::Call(..) | Expr::Method(..) | Expr::Vararg))
+        );
+        if !fields.is_empty() {
+            let array = fields.iter().filter(|(key, _)| key.is_none()).count();
+            let hash = fields.len() - array;
+            let array = array - usize::from(open);
+            self.test_alloc(array * size_of::<Value>())?;
+            self.test_alloc(hash * size_of::<(Key, Value)>())?;
+            #[cfg(all(feature = "c-host", target_os = "linux"))]
+            if self.peer.is_some() {
+                self.host_new_table(id, array, hash)?;
+            }
+            self.tables[id].reserve(array, hash)?;
+        }
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if fields.is_empty() && self.peer.is_some() {
+            self.host_new_table(id, 0, 0)?;
+        }
+        let mut seq = 1;
+        for (i, (key, e)) in fields.iter().enumerate() {
+            if let Some(k) = key {
+                let key = self.operand(env, k, false)?;
+                let v = self.one(env, e)?;
+                let k = Key::writable(key.read(self, env))
+                    .map_err(|err| self.context(err.into(), env, k))?;
+                self.checked_set(id, k, v)?;
+            } else if open && i + 1 == fields.len() {
+                let values = self.eval(env, e)?;
+                if !values.is_empty() {
+                    self.reserve_list(id, seq as usize - 1 + values.len())?;
+                }
+                for value in values {
+                    self.checked_set(id, Key::Int(seq), value)?;
+                    seq += 1;
+                }
+            } else {
+                let value = self.one(env, e)?;
+                if i + 1 == fields.len() {
+                    self.reserve_list(id, seq as usize)?;
+                }
+                self.checked_set(id, Key::Int(seq), value)?;
+                seq += 1;
+            }
+        }
+        Ok(Value::Table(id))
     }
 
     // eval_scoped restores the temporary roots before eval roots the
@@ -2657,12 +2665,22 @@ impl Lua {
                 env.locals[name.as_str()].replace(value);
             }
             Stmt::Assign(targets, exprs) => self.assignment(env, targets, exprs)?,
-            Stmt::Do(body) => {
-                let flow = self.block(&mut env.clone(), body)?;
-                if !matches!(flow, Flow::Continue) {
-                    return Ok(flow);
-                }
-            }
+            Stmt::Do(_)
+            | Stmt::If(..)
+            | Stmt::While(..)
+            | Stmt::Repeat(..)
+            | Stmt::For(..)
+            | Stmt::ForIn(..) => return self.nested_statement(env, stmt),
+        }
+        Ok(Flow::Continue)
+    }
+
+    // Nested blocks own their lexical scope. Keep loop state, close
+    // targets and cloned bindings out of the straight-line dispatch frame.
+    #[inline(never)]
+    fn nested_statement(&mut self, env: &Env, stmt: &Stmt) -> Result<Flow> {
+        match stmt {
+            Stmt::Do(body) => return self.block(&mut env.clone(), body),
             Stmt::If(branches, fallback) => {
                 let mut selected = fallback;
                 for (condition, body) in branches {
@@ -2671,10 +2689,7 @@ impl Lua {
                         break;
                     }
                 }
-                let flow = self.block(&mut env.clone(), selected)?;
-                if !matches!(flow, Flow::Continue) {
-                    return Ok(flow);
-                }
+                return self.block(&mut env.clone(), selected);
             }
             Stmt::While(condition, body) => {
                 let mark = self.roots.mark();
@@ -2803,11 +2818,9 @@ impl Lua {
                     pending.push(slot);
                 }
                 let result = self.for_in(env, stmt, names, &iter, body, pending.first());
-                let flow = self.close_targets(pending, result)?;
-                if !matches!(flow, Flow::Continue) {
-                    return Ok(flow);
-                }
+                return self.close_targets(pending, result);
             }
+            _ => unreachable!("nested statement"),
         }
         Ok(Flow::Continue)
     }
@@ -3556,6 +3569,8 @@ impl Lua {
         let utf8 = name == "utf8.char";
         #[cfg(all(feature = "c-host", target_os = "linux"))]
         let buffered = !utf8 || args.len() != 1;
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        let mut promoting = None;
         let mut output = Vec::with_capacity(args.len());
         for (i, arg) in args.iter().enumerate() {
             #[cfg(all(feature = "c-host", target_os = "linux"))]
@@ -3576,17 +3591,26 @@ impl Lua {
             // utf8.char creates and adds a separate string for each
             // character. A refusal precedes later argument checks.
             #[cfg(all(feature = "c-host", target_os = "linux"))]
-            if utf8 && buffered && self.peer.as_ref().is_some_and(|p| p.custom_allocator) {
-                let text = Value::bytes(output[start..].to_vec());
-                self.host_buffer_string(&text, &args, None)?;
+            if utf8
+                && buffered
+                && let Some(peer) = &self.peer
+            {
+                // luaL_addvalue still has this character on the stack if
+                // the inline buffer cannot be promoted to userdata.
+                let crosses = start <= 1024 && output.len() > 1024;
+                if peer.custom_allocator || crosses {
+                    let text = Value::bytes(output[start..].to_vec());
+                    self.host_buffer_string(&text, &args, None)?;
+                    if crosses {
+                        promoting = Some(text);
+                    }
+                }
             }
         }
         let value = Value::bytes(output);
         #[cfg(all(feature = "c-host", target_os = "linux"))]
-        if !utf8 {
-            self.host_fixed_buffer(&value, &args)?;
-        } else if buffered {
-            self.host_buffer_string(&value, &args, None)?;
+        if buffered {
+            self.host_result_buffer(&value, &args, promoting)?;
         } else {
             self.host_error_part(&value, || args)?;
         }
@@ -4905,6 +4929,51 @@ print(temps())
     }
 
     #[test]
+    fn scalar_results_preserve_open_calls_and_rooted_siblings() -> Result<()> {
+        let source = br#"
+            local function none() end
+            local function many() return 10, nil, 12 end
+            local function gc() collectgarbage() return 4 end
+            local function check(t, n, ...)
+                assert(t[1] == "ab" and t[2] == 7 and n == 4)
+                local p = table.pack(...)
+                assert(p.n == 6 and p[1] == 10 and p[2] == nil and p[3] == 7)
+                assert(p[4] == 10 and p[5] == nil and p[6] == 12)
+            end
+            local a, b = "a", "b"
+            check({a..b, ({7})[1]}, gc(), (many()), (none()), 3+gc(), many())
+            local obj = { many = many }
+            assert(table.pack(1, (obj:many())).n == 2)
+            assert(table.pack(1, obj:many()).n == 4)
+            assert(table.pack(1, none()).n == 1)
+        "#;
+        Lua::new().run(source)?;
+        let proto = crate::codegen::compile_chunk(source, b"=scalar")?;
+        Lua::new().run_bytecode(&crate::chunk::dump(&proto, false)?)?;
+        Ok(())
+    }
+
+    #[test]
+    fn table_fields_expand_only_the_final_open_value() -> Result<()> {
+        let source = br#"
+            local function none() end
+            local function triple() collectgarbage() return {x=7}, nil, 9 end
+            local t = {triple(), none(), named=triple(), (triple()), triple()}
+            assert(t[1].x == 7 and t[2] == nil and t.named.x == 7)
+            assert(t[3].x == 7 and t[4].x == 7 and t[5] == nil and t[6] == 9)
+            local function pack(...) return { false, ..., key=1, ... } end
+            local p = pack(10, nil, 30)
+            assert(p.key == 1 and not p[1] and p[2] == 10 and p[3] == 10 and p[4] == nil and p[5] == 30)
+            assert(next({none()}) == nil)
+            assert(({ false, (none()) })[2] == nil)
+        "#;
+        Lua::new().run(source)?;
+        let proto = crate::codegen::compile_chunk(source, b"=list")?;
+        Lua::new().run_bytecode(&crate::chunk::dump(&proto, false)?)?;
+        Ok(())
+    }
+
+    #[test]
     fn call_values_survive_collection_in_later_arguments() -> Result<()> {
         Lua::new().run(
             br#"
@@ -4930,6 +4999,45 @@ print(temps())
             check(forward(chain(42)), drain())
             "#,
         )?;
+        Ok(())
+    }
+
+    #[test]
+    fn nested_statements_transfer_flow_and_close_in_order() -> Result<()> {
+        let source = br#"
+            local events = ""
+            local function guard(name)
+                return setmetatable({}, {__close=function() events = events .. name end})
+            end
+            local function f()
+                local a <close> = guard("a")
+                do
+                    local d <close> = guard("d")
+                    local running = true
+                    while running do
+                        running = false
+                        local w <close> = guard("w")
+                        repeat
+                            local r <close> = guard("r")
+                            for i=1,2 do
+                                for k,v in ipairs({10}) do
+                                    if i == 2 and v == 10 then goto out end
+                                    break
+                                end
+                            end
+                        until true
+                    end
+                end
+                ::out::
+                if events == "rwd" then return 42, nil, 51 end
+                error(events)
+            end
+            local x,y,z = f()
+            assert(x == 42 and y == nil and z == 51 and events == "rwda")
+        "#;
+        Lua::new().run(source)?;
+        let proto = crate::codegen::compile_chunk(source, b"=nested")?;
+        Lua::new().run_bytecode(&crate::chunk::dump(&proto, false)?)?;
         Ok(())
     }
 

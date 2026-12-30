@@ -1032,8 +1032,6 @@ impl Lua {
                     | "io.type"
                     | "coroutine.status"
                     | "os.setlocale"
-                    | "string.find"
-                    | "string.match"
                     | "debug.traceback"
                     | "os.date"
                     | "reader.getenv"
@@ -1790,6 +1788,42 @@ impl Lua {
         Ok(())
     }
 
+    // An interned short string or a live C cache hit does not add
+    // an allgc head. Distinct long strings have distinct copy IDs.
+    fn observe_string_allocation(&mut self, text: &Rc<Vec<u8>>) {
+        if !self.collector.recent_slots.is_empty()
+            && self
+                .peer
+                .as_ref()
+                .is_some_and(|p| p.copies.published(text).is_none())
+        {
+            self.collector.recent_slots.clear();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn host_concat_operand(&mut self, text: &Value) -> Result<()> {
+        self.host_string_result(text)?;
+        if self.peer.is_some()
+            && let Bytes(bytes) = text
+        {
+            self.collector.numeric_operand(bytes);
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn host_concat_result(&mut self, value: &Value) -> Result<()> {
+        let fresh = matches!(value, Bytes(text)
+            if !self.collector.recent_slots.is_empty()
+                && self.peer.as_ref().is_some_and(|p| p.copies.published(text).is_none()));
+        self.host_string_result(value)?;
+        if fresh {
+            self.collector.recent_slots.clear();
+        }
+        Ok(())
+    }
+
     fn host_step(
         &mut self,
         s: &mut ApiStack,
@@ -1992,10 +2026,7 @@ impl Lua {
             "cstring" => {
                 let peer = self.peer.as_mut().ok_or("no host")?;
                 let text = peer.copies.c_string(a, data)?;
-                if !self.collector.recent_slots.is_empty() && peer.copies.published(&text).is_none()
-                {
-                    self.collector.recent_slots.clear();
-                }
+                self.observe_string_allocation(&text);
                 s.values.push(Bytes(text));
             }
             "tostring" => {
@@ -2004,6 +2035,7 @@ impl Lua {
                     Int(_) | Float(_) => {
                         let value = Rc::new(host_text(&x));
                         s.put(a, Bytes(value.clone()))?;
+                        self.observe_string_allocation(&value);
                         value
                     }
                     _ => return Ok((0, vec![])),
@@ -2027,19 +2059,7 @@ impl Lua {
                 3 => Int(b),
                 4 => {
                     let text = Rc::new(data);
-                    // Reusing a published short string leaves allgc unchanged.
-                    // Long strings have distinct identities on every push.
-                    if !self.collector.recent_slots.is_empty()
-                        && self
-                            .peer
-                            .as_ref()
-                            .ok_or("no host")?
-                            .copies
-                            .published(&text)
-                            .is_none()
-                    {
-                        self.collector.recent_slots.clear();
-                    }
+                    self.observe_string_allocation(&text);
                     Bytes(text)
                 }
                 5 => Float(f64::from_bits(b as u64)),

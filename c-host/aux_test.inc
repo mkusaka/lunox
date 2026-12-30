@@ -674,6 +674,67 @@ static void finalizer_collector_steps(void) {
 
 static int sweep_noop(lua_State *L) { (void)L; return 0; }
 
+static void library_sweep_steps(void) {
+    /* Match the two command keys explicitly. The callback itself
+     * is a light function, with no separately swept object. */
+    lua_State *L=luaL_newstate();
+    assert(L && lua_checkstack(L,64));
+    luaL_openlibs(L);
+    lua_getglobal(L,"io");
+    lua_pushcfunction(L,sweep_noop);
+    lua_setfield(L,-2,"popen");
+    lua_pop(L,1);
+    lua_getglobal(L,"os");
+    lua_pushcfunction(L,sweep_noop);
+    lua_setfield(L,-2,"execute");
+    lua_pop(L,1);
+    lua_gc(L,LUA_GCINC);
+    lua_gc(L,LUA_GCSTOP);
+    lua_gc(L,LUA_GCPARAM,LUA_GCPSTEPSIZE,8);
+    lua_gc(L,LUA_GCPARAM,LUA_GCPSTEPMUL,100);
+    for (int i=0;i<=20;i++) {
+        if (i) lua_newuserdatauv(L,0,0);
+        lua_gc(L,LUA_GCCOLLECT);
+        int steps=1;
+        while (!lua_gc(L,LUA_GCSTEP,(size_t)0)) { assert(steps<100); steps++; }
+        assert(steps==46+(i==20));
+    }
+    lua_close(L);
+}
+
+static void numeric_sweep_steps(void) {
+    /* A fresh numeric conversion interrupts the dead table run. An
+     * interned conversion does not. Both operands of a concatenation
+     * survive in allgc until the first sweep, including only one copy
+     * of a repeated numeric string. */
+    for (int kind=0;kind<4;kind++) {
+        for (int count=15;count<=18;count++) {
+            lua_State *L=luaL_newstate();
+            assert(L);
+            lua_gc(L,LUA_GCINC);
+            lua_gc(L,LUA_GCSTOP);
+            lua_gc(L,LUA_GCPARAM,LUA_GCPSTEPSIZE,8);
+            lua_gc(L,LUA_GCPARAM,LUA_GCPSTEPMUL,100);
+            if (kind==1) lua_pushliteral(L,"237128");
+            lua_gc(L,LUA_GCCOLLECT);
+            for (int j=0;j<count;j++) { lua_newtable(L); lua_pop(L,1); }
+            lua_pushinteger(L,237128);
+            if (kind<2) {
+                assert(!strcmp(lua_tostring(L,-1),"237128"));
+            } else {
+                lua_pushinteger(L,kind==2?381957:237128);
+                lua_concat(L,2);
+                assert(lua_rawlen(L,-1)==12);
+            }
+            int steps=1;
+            while (!lua_gc(L,LUA_GCSTEP,(size_t)0)) { assert(steps<64); steps++; }
+            const int boundary[]={18,INT_MAX,16,17};
+            assert(steps==14+(count>=boundary[kind]));
+            lua_close(L);
+        }
+    }
+}
+
 static void sweep_head_steps(void) {
     /* A live allocation above the dead run keeps it in sweep. A light
      * C function has no allocation, so entersweep skips the run. */
@@ -835,7 +896,84 @@ static void active_collector_steps(void) {
     }
 }
 
+static int resumed_gc_step(lua_State *L) {
+    lua_pushinteger(L,forced_cycle(L));
+    return 1;
+}
+
+static void resumed_collector_steps(void) {
+    /* The child has a distinct gray row. The retained function prefix
+     * contributes to its width, with one edge per retained table. */
+    static const int cases[][5]={
+        /* child, retained, tables, step size, calls */
+        {0,0,0,8,14},{0,6,0,72,11},{0,3,1,8,17},{0,6,1,72,16},
+        {1,0,0,8,15},{1,3,0,72,11},{1,3,1,8,18},{1,3,1,72,13},
+        {1,6,1,8,21},{1,6,1,72,16}
+    };
+    for (size_t i=0;i<sizeof(cases)/sizeof(*cases);++i) {
+        const int *c=cases[i];
+        lua_State *L=luaL_newstate();
+        assert(L);
+        lua_gc(L,LUA_GCINC);
+        lua_gc(L,LUA_GCSTOP);
+        lua_gc(L,LUA_GCPARAM,LUA_GCPSTEPMUL,100);
+        lua_State *T=c[0]?lua_newthread(L):L;
+        for (int j=0;j<c[1];++j) {
+            if (c[2]) lua_createtable(T,j*3,0);
+            else lua_pushinteger(T,42);
+        }
+        lua_pushcfunction(T,resumed_gc_step);
+        lua_gc(L,LUA_GCPARAM,LUA_GCPSTEPSIZE,c[3]);
+        lua_gc(L,LUA_GCCOLLECT);
+        int n=0;
+        assert(lua_resume(T,c[0]?L:NULL,0,&n)==LUA_OK);
+        assert(n==c[1]+1 && lua_tointeger(T,-1)==c[4]);
+        lua_close(L);
+    }
+}
+
+static int park_gc_callback(lua_State *L) {
+    if (lua_gettop(L)==0) return lua_yield(L,0);
+    lua_pushinteger(L,1);
+    lua_pushinteger(L,2);
+    return lua_yield(L,2);
+}
+
+static void suspended_collector_steps(void) {
+    /* At yield, the visible row can be empty while both the callback
+     * and its pre-resume data remain in the suspended thread. */
+    static const int cases[][5]={
+        /* retained, tables, args, step size, calls */
+        {0,0,0,144,10},{0,0,2,168,6},{3,0,0,72,11},{3,1,0,8,18},
+        {3,1,2,72,13},{6,1,0,8,21},{6,1,2,168,8}
+    };
+    for (size_t i=0;i<sizeof(cases)/sizeof(*cases);++i) {
+        const int *c=cases[i];
+        lua_State *L=luaL_newstate();
+        assert(L);
+        lua_gc(L,LUA_GCINC);
+        lua_gc(L,LUA_GCSTOP);
+        lua_gc(L,LUA_GCPARAM,LUA_GCPSTEPMUL,100);
+        lua_State *T=lua_newthread(L);
+        for (int j=0;j<c[0];++j) {
+            if (c[1]) lua_createtable(T,j*3,0);
+            else lua_pushinteger(T,42);
+        }
+        lua_pushcfunction(T,park_gc_callback);
+        for (int j=0;j<c[2];++j) lua_pushinteger(T,33);
+        int n=0;
+        assert(lua_resume(T,L,c[2],&n)==LUA_YIELD && n==c[2]);
+        lua_gc(L,LUA_GCPARAM,LUA_GCPSTEPSIZE,c[3]);
+        lua_gc(L,LUA_GCCOLLECT);
+        assert(forced_cycle(L)==c[4]);
+        assert(lua_status(T)==LUA_YIELD && lua_gettop(T)==2*c[2]);
+        lua_close(L);
+    }
+}
+
 static void collector_steps(void) {
+    suspended_collector_steps();
+    resumed_collector_steps();
     active_collector_steps();
     lua_collector_step();
     small_collector_steps();
@@ -847,6 +985,8 @@ static void collector_steps(void) {
     child_collector_steps();
     loaded_collector_steps();
     sweep_head_steps();
+    numeric_sweep_steps();
+    library_sweep_steps();
     finalizer_collector_steps();
     discarded_collector_steps();
     loaded_prototype_bytes();

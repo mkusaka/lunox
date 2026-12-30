@@ -332,6 +332,15 @@ impl Lua {
     // between them. The nested scope installs the same userdata and
     // registry metatable used by C luaL_Buffer operations.
     pub(in crate::vm) fn host_fixed_buffer(&mut self, value: &Value, args: &[Value]) -> Result<()> {
+        self.host_result_buffer(value, args, None)
+    }
+
+    pub(in crate::vm) fn host_result_buffer(
+        &mut self,
+        value: &Value,
+        args: &[Value],
+        promoting: Option<Value>,
+    ) -> Result<()> {
         let Bytes(text) = value else {
             return Err("invalid buffer result".into());
         };
@@ -354,6 +363,18 @@ impl Lua {
             _ => return Err("invalid result buffer reply".into()),
         };
         let promoted = matches!(status, 1 | -1);
+        // Before newbox succeeds the operand follows the arguments.
+        // Once the box moves into its slot the operand sits above it.
+        // A successful reserve consumes it before final publication.
+        if status != 1
+            && let Some(operand) = promoting
+        {
+            let index = args.len() + usize::from(promoted);
+            if index > stack.values.len() {
+                return Err("missing buffer slot".into());
+            }
+            stack.values.insert(index, operand);
+        }
         let status = if status == 1 {
             send(Reply::PublishRead, count, text)?;
             let owner = Self::read_box_status()?;

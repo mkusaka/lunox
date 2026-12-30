@@ -567,7 +567,7 @@ impl Lua {
         }
         #[cfg(all(feature = "c-host", target_os = "linux"))]
         for (_, text) in &numbers {
-            self.host_string_result(&Value::Bytes(text.clone()))?;
+            self.host_concat_operand(&Value::Bytes(text.clone()))?;
         }
         let mut out = crate::stdlib::string_buffer(len, |n| self.test_alloc(n))?;
         for i in start..end {
@@ -582,7 +582,7 @@ impl Lua {
         }
         let value = Value::bytes(out);
         #[cfg(all(feature = "c-host", target_os = "linux"))]
-        self.host_string_result(&value)?;
+        self.host_concat_result(&value)?;
         Ok(Some((start, value)))
     }
 
@@ -591,13 +591,13 @@ impl Lua {
         let stringlike = |v: &Value| number(v) || matches!(v, Value::Bytes(_));
         if op == ".." && stringlike(&a) && stringlike(&b) {
             #[cfg(all(feature = "c-host", target_os = "linux"))]
-            let (b, a) = if self.peer.as_ref().is_some_and(|p| p.custom_allocator) {
+            let (b, a) = if self.peer.is_some() {
                 let mut convert = |v: Value| -> Result<Value> {
                     if !number(&v) {
                         return Ok(v);
                     }
                     let text = Value::bytes(render(&v));
-                    self.host_string_result(&text)?;
+                    self.host_concat_operand(&text)?;
                     Ok(text)
                 };
                 (convert(b)?, convert(a)?)
@@ -626,7 +626,7 @@ impl Lua {
             out.extend_from_slice(&right);
             let value = Value::bytes(out);
             #[cfg(all(feature = "c-host", target_os = "linux"))]
-            self.host_string_result(&value)?;
+            self.host_concat_result(&value)?;
             return Ok(Operation::Ready(value));
         }
         if numeric_primitive(op, &a, &b)

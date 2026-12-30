@@ -287,6 +287,13 @@ and control flow through callbacks.
   the OS library exposes `os.exit`, which **terminates the embedding process**
   even under `lua_pcall`. A truthy second argument requests state closure
   first. The Rust embedding API handles exit requests separately.
+* The default C libraries do not install `os.execute` or `io.popen`.
+  Their two absent keys affect the ordinary string census. When all
+  ten libraries are open, the default state can cross a 20-object sweep
+  boundary one step earlier than Lua. A host can assign its own C
+  functions to these fields after opening the libraries. The sweep
+  fixture compares object counts with identical fields on both sides.
+  It never invokes the handlers and does not establish shell behavior.
 * Warning callbacks can inspect the arguments of warn, reenter Lua and
   raise a protected error. Numeric arguments convert in order even when
   the sink is disabled. Failed initial validation emits no partial warning.
@@ -468,7 +475,13 @@ and control flow through callbacks.
   buffer metatable is visible at `_UBOX*` in the registry. If the
   final shrink fails during a resume, the box retains its original
   payload until reset or close. A protected call closes it on unwind.
-  `string.dump`, `string.format` and `string.pack` use one reservation
+  If promotion fails inside `utf8.char`, the character crossing the
+  inline limit stays on the stack. A later failure during publication
+  leaves the box without that character.
+  For `table.concat`, an element that crosses the limit similarly
+  stays on the stack. A separator crossing the limit leaves no element.
+  `table.concat`, `utf8.char`, `string.dump`, `string.format` and
+  `string.pack` use one reservation
   based on the final byte count. Lua can grow its buffer in several
   stages, so the size and timing of allocator calls can differ. The
   dump writer records the first index of each distinct saved string

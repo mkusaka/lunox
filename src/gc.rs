@@ -787,6 +787,71 @@ fn all_sweeps(
     a + b + c + 4
 }
 
+// Sweep whole batches. Only work left after the last sweep can
+// start a finalizer, even if the last batch was partially occupied.
+#[cfg(any(feature = "c-host", test))]
+fn sweep_batches(quota: usize, remaining: usize) -> (usize, usize, usize) {
+    if quota == 0 {
+        return (remaining, 0, 0);
+    }
+    let batches = list_sweeps(quota);
+    let next = remaining.saturating_sub(batches);
+    let available = quota.saturating_sub(remaining.saturating_mul(20));
+    (next, available, batches.saturating_mul(20))
+}
+
+#[cfg(any(feature = "c-host", test))]
+fn callback_starts(available: usize, pending: usize) -> usize {
+    if available == 0 {
+        return 0;
+    }
+    let starts = (available - 1) / 10 + 1;
+    starts.min(pending)
+}
+
+#[cfg(any(feature = "c-host", test))]
+fn sweep_pause(available: usize, charged: usize) -> bool {
+    available > charged.saturating_mul(10)
+}
+
+#[test]
+fn sweep_budget_and_callback_boundaries() {
+    let values = [
+        0,
+        1,
+        9,
+        10,
+        11,
+        19,
+        20,
+        21,
+        39,
+        40,
+        41,
+        usize::MAX - 1,
+        usize::MAX,
+    ];
+    for quota in values {
+        for remaining in values {
+            let (next, available, budget) = sweep_batches(quota, remaining);
+            let batches = quota.div_ceil(20);
+            assert_eq!(next, remaining.saturating_sub(batches));
+            assert_eq!(budget, batches.saturating_mul(20));
+            let balance = (quota as u128).saturating_sub(20 * remaining as u128);
+            assert_eq!(available as u128, balance);
+            for pending in values {
+                let count = callback_starts(available, pending);
+                assert_eq!(count, available.div_ceil(10).min(pending));
+                assert_eq!(
+                    sweep_pause(available, count),
+                    balance > 10 * pending as u128
+                );
+                assert_eq!(sweep_pause(available, 0), balance > 0);
+            }
+        }
+    }
+}
+
 #[test]
 fn sweep_charges_saturate_before_rounding() {
     for n in [0, 1, 19, 20, 21, 40, 41, usize::MAX - 1, usize::MAX] {
@@ -880,6 +945,18 @@ fn charge_count(threshold: usize, debt: usize, bytes: usize) -> usize {
 }
 
 impl Collector {
+    // Numeric operands become short strings before concatenation. They
+    // leave the stack before the next step but remain in allgc until
+    // swept. Use the same content set as the live stack and table scan.
+    #[cfg(all(feature = "c-host", target_os = "linux"))]
+    pub(super) fn numeric_operand(&mut self, text: &Rc<Vec<u8>>) {
+        if self.mode == Mode::Incremental && self.after_atomic.is_none() {
+            self.cycle
+                .strings
+                .record(super::ByteKey::Shared(text.clone()));
+        }
+    }
+
     pub(super) fn observe(&mut self) {
         self.observations.get_or_insert_with(Default::default);
     }
@@ -1514,14 +1591,14 @@ impl Lua {
                 charge,
                 std::mem::take(&mut cycle.stack_objects),
             ));
-            let (body, row) = self.threads.host_step_row(0);
+            let (prefix, body, row) = self.threads.host_step_row(0);
             cycle.thread_work = Some(host_thread_charge(
                 0,
-                0,
+                prefix.len(),
                 usize::from(body.is_some()),
                 row.len(),
             ));
-            for value in body.into_iter().chain(row) {
+            for value in prefix.iter().chain(body).chain(row) {
                 remember(cycle, value);
             }
         }
@@ -1640,14 +1717,14 @@ impl Lua {
                         }
                         continue;
                     }
-                    let (body, row) = self.threads.host_step_row(id);
+                    let (prefix, body, row) = self.threads.host_step_row(id);
                     left = left.saturating_sub(host_thread_charge(
                         0,
-                        0,
+                        prefix.len(),
                         usize::from(body.is_some()),
                         row.len(),
                     ));
-                    for value in body.into_iter().chain(row) {
+                    for value in prefix.iter().chain(body).chain(row) {
                         if let Value::Bytes(bytes) = value {
                             cycle.strings.record(super::ByteKey::Shared(bytes.clone()));
                         } else if let Some(child) = Object::from_value(value) {
@@ -1783,17 +1860,15 @@ impl Lua {
             );
             return false;
         }
-        let batches = work.div_ceil(20);
-        let remaining = c.cycle.sweep_steps;
-        c.cycle.sweep_steps = remaining.saturating_sub(batches);
-        let available = work.saturating_sub(remaining.saturating_mul(20));
+        let (next, available, budget) = sweep_batches(work, c.cycle.sweep_steps);
+        c.cycle.sweep_steps = next;
         // Sweep counts objects, not their fields. The marking pass
         // already paid for scanning the live table entries.
-        self.sweep_objects(batches.saturating_mul(20), false);
+        self.sweep_objects(budget, false);
         // Each indivisible finalizer costs ten units. A call consuming
         // the last unit leaves the transition to pause for the next step.
         let pending = self.finalizers.deferred.len();
-        let count = available.div_ceil(10).min(pending);
+        let count = callback_starts(available, pending);
         let mut charged = count;
         if count != 0 {
             let mut later = std::mem::take(&mut self.finalizers.deferred);
@@ -1807,7 +1882,7 @@ impl Lua {
             later.append(&mut self.finalizers.deferred);
             self.finalizers.deferred = later;
         }
-        let done = available > charged.saturating_mul(10) && self.collector.work.is_empty();
+        let done = sweep_pause(available, charged) && self.collector.work.is_empty();
         self.collector.after_atomic = (!done).then_some(self.collector.stepsize as u64);
         done
     }

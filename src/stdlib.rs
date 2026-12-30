@@ -556,6 +556,15 @@ pub(crate) fn append_char(utf8: bool, value: i64, out: &mut Vec<u8>) -> Result<(
 }
 
 pub(crate) fn string(name: &str, args: &[Value], work: usize) -> Result<Vec<Value>, String> {
+    string_with_prefix(name, args, work, &mut Vec::new())
+}
+
+pub(crate) fn string_with_prefix(
+    name: &str,
+    args: &[Value],
+    work: usize,
+    prefix: &mut Vec<Value>,
+) -> Result<Vec<Value>, String> {
     if name == "string.char" || name == "utf8.char" {
         let mut bytes = Vec::new();
         for v in args {
@@ -588,13 +597,14 @@ pub(crate) fn string(name: &str, args: &[Value], work: usize) -> Result<Vec<Valu
             }
             let start = relative(opt_int(args.get(2), 1)?, len).max(1) - 1;
             let plain = !matches!(args.get(3), None | Some(Nil | Bool(false)));
-            return crate::pattern::search(
+            return crate::pattern::search_with_prefix(
                 s,
                 pattern,
                 start as usize,
                 name == "string.find",
                 plain,
                 work,
+                prefix,
             );
         }
         "string.pack" => pack::pack(s, &args[1..])?,

@@ -28,7 +28,28 @@ impl Lua {
             return self.gmatch(args);
         }
         if name != "string.gsub" {
-            return crate::stdlib::string(name, &args, self.pattern_work);
+            let mut prefix = Vec::new();
+            let result =
+                crate::stdlib::string_with_prefix(name, &args, self.pattern_work, &mut prefix);
+            // Both a complete match and an unfinished capture publish
+            // all preceding captures in order. A denied string interrupts
+            // that sequence before any later capture can raise.
+            #[cfg(all(feature = "c-host", target_os = "linux"))]
+            if self.peer.as_ref().is_some_and(|p| p.custom_allocator) {
+                let pushed = result.as_ref().unwrap_or(&prefix);
+                for (i, capture) in pushed.iter().enumerate() {
+                    self.host_error_part(capture, || {
+                        args.iter().chain(&pushed[..i]).cloned().collect()
+                    })?;
+                }
+            }
+            return match result {
+                Ok(values) => Ok(values),
+                Err(message) => {
+                    args.extend(prefix);
+                    self.pattern_error(&args, false, None, message)
+                }
+            };
         }
         // Validate the replacement after the count. Keep a numeric
         // replacement unchanged until a match actually uses it.
@@ -40,7 +61,12 @@ impl Lua {
                 | Value::Int(_)
                 | Value::Float(_),
             ) => self.gsub(&mut args)?,
-            Some(Value::Bytes(_)) => crate::stdlib::string(name, &args, self.pattern_work)?,
+            #[cfg(all(feature = "c-host", target_os = "linux"))]
+            Some(Value::Bytes(_)) if self.peer.is_some() => self.gsub(&mut args)?,
+            Some(Value::Bytes(_)) => match crate::stdlib::string(name, &args, self.pattern_work) {
+                Ok(values) => values,
+                Err(message) => return self.pattern_error(&args, true, None, message),
+            },
             _ => return self.base_argument(name, args, 3, Some("string/function/table")),
         };
         #[cfg(all(feature = "c-host", target_os = "linux"))]
@@ -50,6 +76,28 @@ impl Lua {
             self.host_buffer_string(value, &args, None)?;
         }
         Ok(results)
+    }
+
+    // Pattern errors come from luaL_error. A replacement callback
+    // can throw any Lua value and must bypass this path unchanged.
+    #[cold]
+    fn pattern_error(
+        &mut self,
+        _args: &[Value],
+        _buffered: bool,
+        _extra: impl IntoIterator<Item = Value>,
+        message: String,
+    ) -> Result<Values> {
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if self.peer.is_some() {
+            let mut slots = _args.to_vec();
+            if _buffered {
+                slots.push(self.host_buffer_marker()?);
+            }
+            slots.extend(_extra);
+            return self.host_located_error(slots, message.into_bytes());
+        }
+        Err(self.caller_location(message))
     }
 
     // luaL_buffinit leaves a light-userdata placeholder on the stack.
@@ -75,6 +123,30 @@ impl Lua {
         Ok(())
     }
 
+    #[cfg(all(feature = "c-host", target_os = "linux"))]
+    fn host_capture_args(
+        &mut self,
+        slots: &[Value],
+        replacement: &Value,
+        captures: &[Value],
+    ) -> Result<()> {
+        for (i, capture) in captures.iter().enumerate() {
+            if let Err(message) = self.host_string_result(capture) {
+                let marker = self.host_buffer_marker()?;
+                self.host_error_frame(|| {
+                    slots
+                        .iter()
+                        .cloned()
+                        .chain([marker, replacement.clone()])
+                        .chain(captures[..i].iter().cloned())
+                        .collect()
+                })?;
+                return Err(message);
+            }
+        }
+        Ok(())
+    }
+
     fn gsub(&mut self, slots: &mut [Value]) -> Result<Values> {
         let mut args = slots.iter().cloned();
         let source = shared_arg(args.next())?;
@@ -86,48 +158,123 @@ impl Lua {
                 usize::try_from(crate::stdlib::integer(&value)?.max(0)).unwrap_or(usize::MAX)
             }
         };
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if let Value::Bytes(template) = &replacement {
+            let mut refused = false;
+            let outcome = crate::pattern::gsub_template(
+                source,
+                &pattern,
+                template,
+                limit,
+                self.pattern_work,
+                || Ok(()),
+                |_, position, bytes| {
+                    // A position capture is pushed as an integer, then
+                    // converted in place by luaL_addvalue. A refusal
+                    // precedes any later malformed template directive.
+                    if self.peer.as_ref().is_some_and(|p| p.custom_allocator) {
+                        let text = Value::bytes(bytes.to_vec());
+                        self.host_buffer_string(&text, slots, Some(Value::Int(position as i64)))
+                            .inspect_err(|_| refused = true)?;
+                    }
+                    Ok(())
+                },
+            );
+            return match outcome {
+                Err(message) if !refused => self.pattern_error(slots, true, None, message),
+                other => other,
+            };
+        }
         if matches!(replacement, Value::Int(_) | Value::Float(_)) {
             let template = std::rc::Rc::new(crate::ops::render(&replacement));
-            return crate::pattern::gsub_template(
+            let mut matched = false;
+            let outcome = crate::pattern::gsub_template(
                 source,
                 &pattern,
                 &template,
                 limit,
                 self.pattern_work,
                 || {
+                    matched = true;
                     let text = Value::Bytes(template.clone());
                     #[cfg(all(feature = "c-host", target_os = "linux"))]
                     self.host_buffer_string(&text, slots, None)?;
                     slots[2] = text;
                     Ok(())
                 },
+                |_, _, _| Ok(()),
             );
-        }
-        crate::pattern::gsub_shared_with(source, &pattern, limit, self.pattern_work, |captures| {
-            self.tick()?;
-            let result = if matches!(replacement, Value::Table(_)) {
-                let key = captures.into_iter().next().ok_or("missing match")?;
-                #[cfg(all(feature = "c-host", target_os = "linux"))]
-                self.host_string_result(&key)?;
-                self.lookup(replacement.clone(), key)?
-            } else {
-                #[cfg(all(feature = "c-host", target_os = "linux"))]
-                for capture in &captures {
-                    self.host_string_result(capture)?;
+            return match outcome {
+                // A match with the original numeric slot still in place
+                // failed during conversion and already has its own frame.
+                Err(message) if !matched || matches!(slots[2], Value::Bytes(_)) => {
+                    self.pattern_error(slots, true, None, message)
                 }
-                let values = self.call(replacement.clone(), captures)?;
-                values.into_iter().next().unwrap_or(Value::Nil)
+                other => other,
             };
-            #[cfg(all(feature = "c-host", target_os = "linux"))]
-            if matches!(result, Value::Int(_) | Value::Float(_))
-                && self.peer.as_ref().is_some_and(|p| p.custom_allocator)
-            {
-                let text = Value::bytes(crate::ops::render(&result));
-                self.host_buffer_string(&text, slots, Some(result))?;
-                return Ok(text);
+        }
+        let mut in_callback = false;
+        let mut rejected = Vec::new();
+        let table = matches!(replacement, Value::Table(_));
+        let mut failed = None;
+        let outcome = crate::pattern::gsub_shared_with(
+            source,
+            &pattern,
+            limit,
+            self.pattern_work,
+            table,
+            &mut failed,
+            |captures| {
+                in_callback = true;
+                self.tick()?;
+                let result = if table {
+                    let key = captures.into_iter().next().ok_or("missing match")?;
+                    #[cfg(all(feature = "c-host", target_os = "linux"))]
+                    self.host_buffer_string(&key, slots, None)?;
+                    self.lookup(replacement.clone(), key)?
+                } else {
+                    #[cfg(all(feature = "c-host", target_os = "linux"))]
+                    self.host_capture_args(slots, &replacement, &captures)?;
+                    let values = self.call(replacement.clone(), captures)?;
+                    values.into_iter().next().unwrap_or(Value::Nil)
+                };
+                #[cfg(all(feature = "c-host", target_os = "linux"))]
+                if matches!(result, Value::Int(_) | Value::Float(_))
+                    && self.peer.as_ref().is_some_and(|p| p.custom_allocator)
+                {
+                    let text = Value::bytes(crate::ops::render(&result));
+                    self.host_buffer_string(&text, slots, Some(result))?;
+                    in_callback = false;
+                    return Ok(text);
+                }
+                in_callback = false;
+                if !matches!(
+                    result,
+                    Value::Nil
+                        | Value::Bool(false)
+                        | Value::Bytes(_)
+                        | Value::Int(_)
+                        | Value::Float(_)
+                ) {
+                    rejected.push(result.clone());
+                }
+                Ok(result)
+            },
+        );
+        match outcome {
+            Err(message) if !in_callback => {
+                if let Some(captures) = failed
+                    && !table
+                {
+                    #[cfg(all(feature = "c-host", target_os = "linux"))]
+                    self.host_capture_args(slots, &replacement, &captures)?;
+                    rejected.push(replacement);
+                    rejected.extend(captures);
+                }
+                self.pattern_error(slots, true, rejected, message)
             }
-            Ok(result)
-        })
+            other => other,
+        }
     }
 
     fn gmatch(&mut self, args: Values) -> Result<Values> {
@@ -205,6 +352,8 @@ mod tests {
             local with_pos = string.gsub("ab", "()", {[1] = "A", [3] = "Z"})
             assert(with_pos == "AabZ")
             assert(not pcall(string.gsub, "a", ".", {a=true}))
+            assert(string.gsub("abcd", "(ab)(", {ab="Z"}) == "Zcd")
+            assert(not pcall(string.gsub,"abcd","(ab)(",function() return "Z" end))
         "#,
         )?;
         Ok(())

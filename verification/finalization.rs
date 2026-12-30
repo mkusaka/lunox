@@ -6,6 +6,9 @@ use vstd::prelude::*;
 #[path = "fragments/finalizer_batch.rs"]
 mod finalizer_batch;
 use finalizer_batch::partition;
+#[path = "fragments/host_budget.rs"]
+mod host_budget;
+use host_budget::{allowance,callback_starts,reserved,residue,sweep_batches,sweep_pause};
 
 verus! {
     fn combine_finalizers(mut fresh: Vec<usize>, deferred: &mut Vec<usize>) -> (out: Vec<usize>)
@@ -252,6 +255,78 @@ fn dispatch_suffix(deferred:&mut Vec<usize>,count:usize,ready:bool,reports:&Vec<
     assert(ready ==> later@ =~= original.take(offset as int));
     *deferred=later;
     events
+}
+
+// Combine the exact host budget with the queue transition. A callback
+// report can stop dispatch early. Charging still uses the selected
+// suffix length, with no charge at all on a reservation failure.
+fn scheduled_dispatch(available:usize,idle:bool,deferred:&mut Vec<usize>,
+                      ready:bool,reports:&Vec<Report>,active:&mut bool,
+                      hooks:&mut bool,error:&mut Option<usize>)
+    -> (out:(Vec<Event>,bool))
+    requires ready ==> !*old(active) &&
+        reports.len()==reserved(available,old(deferred).len()),
+    ensures
+        *final(active)==*old(active),*final(hooks)==*old(hooks),*final(error)==*old(error),
+        out.1==(idle && available>(if ready {old(deferred).len()*10} else {0int})),
+        !ready ==> out.0.len()==0 && final(deferred)@==old(deferred)@,
+        ready ==> ({
+            let selected=reserved(available,old(deferred).len());
+            &&& final(deferred)@==old(deferred)@.take(old(deferred).len()-selected)
+            &&& out.0.len()<=selected
+            &&& ordered(old(deferred)@,reports@,out.0@)
+            &&& out.0.len()<selected ==> out.0.len()>0 && stop(reports@[out.0.len()-1])
+            &&& out.1 ==> final(deferred).len()==0
+        }),
+{
+    let pending=deferred.len();
+    let count=callback_starts(available,pending);
+    let events=dispatch_suffix(deferred,count,ready,reports,active,hooks,error);
+    let charged=if ready {count} else {0usize};
+    let pause=sweep_pause(available,charged);
+    assert(available>pending*10 ==> count==pending);
+    assert(count<pending ==> available<=count*10);
+    (events,pause && idle)
+}
+
+// One post-atomic call computes the allowance consumed by release_objects
+// and dispatches the finalizer suffix selected by the same quota. The
+// arena is represented here by the length of its candidate vector.
+fn post_atomic_step(quota:usize,remaining:usize,candidates:usize,deferred:&mut Vec<usize>,
+                    ready:bool,reports:&Vec<Report>,active:&mut bool,
+                    hooks:&mut bool,error:&mut Option<usize>)
+    -> (out:(usize,usize,bool,Vec<Event>))
+    requires
+        quota>0,
+        ready ==> !*old(active) &&
+            reports.len()==reserved(residue(quota,remaining),old(deferred).len()),
+    ensures
+        *final(active)==*old(active),*final(hooks)==*old(hooks),*final(error)==*old(error),
+        out.0<=remaining,out.1<=candidates,
+        out.1==if candidates>allowance(quota) {candidates-allowance(quota)} else {0int},
+        !out.2 ==> out.0<remaining || out.1<candidates || final(deferred).len()<old(deferred).len(),
+        out.2==(out.1==0 && quota>remaining*20+(if ready {old(deferred).len()*10} else {0int})),
+        out.2 ==> out.0==0 && (!ready || final(deferred).len()==0),
+        !ready ==> out.3.len()==0 && final(deferred)@==old(deferred)@,
+        ready ==> ({
+            let selected=reserved(residue(quota,remaining),old(deferred).len());
+            &&& final(deferred)@==old(deferred)@.take(old(deferred).len()-selected)
+            &&& out.3.len()<=selected
+            &&& ordered(old(deferred)@,reports@,out.3@)
+            &&& out.3.len()<selected ==> out.3.len()>0 && stop(reports@[out.3.len()-1])
+        }),
+{
+    let (next,available,budget)=sweep_batches(quota,remaining);
+    let left=candidates.saturating_sub(budget);
+    assert(candidates>0 ==> left<candidates);
+    let (events,pause)=scheduled_dispatch(available,left==0,deferred,ready,reports,active,hooks,error);
+    if !pause && remaining==0 && candidates==0 {
+        assert(available==quota);
+        assert(ready && old(deferred).len()>0);
+        assert(reserved(available,old(deferred).len())>0);
+        assert(deferred.len()<old(deferred).len());
+    }
+    (next,left,pause,events)
 }
 
 // Batches in the ghost history are in chronological order. Each retry

@@ -5906,6 +5906,205 @@ static void dump_error_slots(void) {
     }
 }
 
+static void position_replacements(void) {
+    static const struct {const char *args; int normal,denied,position;} cases[]={
+        {"'a','()','%1'",0,6,1},
+        {"'abcd','()(','%1'",0,6,1},
+        {"'abcd','()(','%2'",6,5,0},
+        {"'abcd','()(','%1%2'",6,6,1},
+        {"'abcdefghijklmnop','abcdefghijkl()','%1'",0,6,13},
+        {"'abcd','()','%%1'",0,5,0},
+        {"'abcd','()','%0'",0,0,0},
+        {"'abcd','()','%1',0",0,0,0},
+        {"'abcd','()','%1',1",0,7,1},
+        {"'abcd','()','%1',1,'1'",0,7,0},
+        {"'abcd','()','%1%2',1,'1'",8,7,0}
+    };
+    for (int deny=0;deny<=1;++deny) {
+        for (size_t i=0;i<sizeof(cases)/sizeof(*cases);++i) {
+            Ledger state={0};
+            lua_State *L=lua_newstate(diagnostic_alloc,&state,1);
+            assert(L);
+            luaL_openselectedlibs(L,LUA_GLIBK|LUA_STRLIBK,0);
+            lua_State *t=lua_newthread(L);
+            char source[160];
+            int size=snprintf(source,sizeof(source),"string.gsub(%s)",cases[i].args);
+            assert(size>0 && (size_t)size<sizeof(source));
+            assert(!luaL_loadbuffer(t,source,(size_t)size,"=w"));
+            if (deny) state.reject_tag=LUA_TSTRING;
+            int n,status=lua_resume(t,L,0,&n);
+            state.reject_tag=0;
+            assert(n==(deny ? cases[i].denied : cases[i].normal));
+            if (!n) assert(status==LUA_OK && !state.denied);
+            else if (deny) {
+                assert(status==LUA_ERRMEM && state.denied==2);
+                assert(!strcmp(lua_tostring(t,n),"not enough memory"));
+                if (cases[i].position) {
+                    assert(lua_isinteger(t,n-1) && lua_tointeger(t,n-1)==cases[i].position);
+                    assert(lua_islightuserdata(t,n-2));
+                } else assert(lua_islightuserdata(t,n-1));
+            } else {
+                assert(status==LUA_ERRRUN && lua_rawequal(t,n-1,n));
+                assert(lua_islightuserdata(t,n-2));
+                assert(!strcmp(lua_tostring(t,n),i==10 ? "w:1: invalid capture index %2" :
+                    "w:1: unfinished capture"));
+            }
+            lua_close(L);
+            assert(!state.live);
+        }
+    }
+}
+
+static void partial_replacements(void) {
+    position_replacements();
+    static const struct {const char *args; int normal,denied;} cases[]={
+        {"'a','[',123",6,5},
+        {"'a','a',27918166",0,5},
+        {"'abcd','(ab)(',function() end",8,6},
+        {"'abcd','(ab)(',{}",0,5},
+        {"'abcd','(',function() end",7,6},
+        {"'abcd','(',{}",6,5},
+        {"'abcd','()(',function() end",8,7},
+        {"'abcd','()(',{}",0,0}
+    };
+    for (int deny=0;deny<=1;++deny) {
+        for (size_t i=0;i<sizeof(cases)/sizeof(*cases);++i) {
+            Ledger state={0};
+            lua_State *L=lua_newstate(diagnostic_alloc,&state,1);
+            assert(L);
+            luaL_openselectedlibs(L,LUA_GLIBK|LUA_STRLIBK,0);
+            lua_State *t=lua_newthread(L);
+            char source[160];
+            int size=snprintf(source,sizeof(source),"string.gsub(%s)",cases[i].args);
+            assert(size>0 && (size_t)size<sizeof(source));
+            assert(!luaL_loadbuffer(t,source,(size_t)size,"=w"));
+            if (deny) state.reject_tag=LUA_TSTRING;
+            int n,status=lua_resume(t,L,0,&n);
+            state.reject_tag=0;
+            assert(n==(deny ? cases[i].denied : cases[i].normal));
+            if (!n) assert(status==LUA_OK && !state.denied);
+            else {
+                assert(lua_islightuserdata(t,4));
+                if (i<2) assert(lua_isinteger(t,3));
+                if (lua_isfunction(t,3)) assert(lua_rawequal(t,3,5));
+                if (i==6) assert(lua_tointeger(t,6)==1);
+                if (deny) {
+                    assert(status==LUA_ERRMEM && state.denied==2);
+                    assert(!strcmp(lua_tostring(t,n),"not enough memory"));
+                } else {
+                    assert(status==LUA_ERRRUN && lua_rawequal(t,n-1,n));
+                    assert(!strcmp(lua_tostring(t,n),i ? "w:1: unfinished capture" :
+                        "w:1: malformed pattern (missing ']')"));
+                    if (i==2) assert(!strcmp(lua_tostring(t,6),"ab"));
+                }
+            }
+            lua_close(L);
+            assert(!state.live);
+        }
+    }
+}
+
+static void capture_error_slots(void) {
+    partial_replacements();
+    static const struct {const char *call; int normal,refused;} cases[]={
+        {"gsub('abcd','(..)(..)',function() end)",0,6},
+        {"gsub('abcd','(..)(..)',{})",0,5},
+        {"gsub('abcd','()(..)',function() end)",0,7},
+        {"match('abcd','(..)(..)')",0,3},
+        {"find('abcd','(..)(..)')",0,5},
+        {"match('abcd','()(.)(.)')",0,4},
+        {"find('abcd','(')",6,5},
+        {"find('abcd','(ab)(')",7,5},
+        {"match('abcd','(ab)(')",5,3}
+    };
+    for (int deny=0;deny<=1;++deny) {
+        for (size_t i=0;i<sizeof(cases)/sizeof(*cases);++i) {
+            Ledger state={0};
+            lua_State *L=lua_newstate(diagnostic_alloc,&state,1);
+            assert(L);
+            luaL_openselectedlibs(L,LUA_GLIBK|LUA_STRLIBK,0);
+            lua_State *t=lua_newthread(L);
+            char source[160];
+            int size=snprintf(source,sizeof(source),"string.%s",cases[i].call);
+            assert(size>0 && (size_t)size<sizeof(source));
+            assert(!luaL_loadbuffer(t,source,(size_t)size,"=w"));
+            if (deny) state.reject_tag=LUA_TSTRING;
+            int n,status=lua_resume(t,L,0,&n);
+            state.reject_tag=0;
+            if (deny) {
+                assert(status==LUA_ERRMEM && n==cases[i].refused && state.denied==2);
+                assert(!strcmp(lua_tostring(t,n),"not enough memory"));
+                if (i<3) assert(lua_islightuserdata(t,4));
+                if (i==0 || i==2) assert(lua_rawequal(t,3,5));
+                if (i==2) assert(lua_tointeger(t,6)==1);
+                if (i==5) assert(lua_tointeger(t,3)==1);
+            } else {
+                assert(n==cases[i].normal && status==(n ? LUA_ERRRUN : LUA_OK));
+                if (n) {
+                    assert(lua_rawequal(t,n-1,n) && !strcmp(lua_tostring(t,n),"w:1: unfinished capture"));
+                    if (i>=7) assert(!strcmp(lua_tostring(t,n-2),"ab"));
+                }
+            }
+            if (cases[i].call[0]=='f' && n) {
+                assert(lua_tointeger(t,3)==1 && lua_isinteger(t,4));
+                assert(lua_tointeger(t,4)==(i==4 ? 4 : i==6 ? 0 : 2));
+            }
+            lua_close(L);
+            assert(!state.live);
+        }
+    }
+}
+
+static void pattern_error_slots(void) {
+    static const struct {const char *call,*message; int extra;} cases[]={
+        {"gsub('a','a','%')","invalid use of '%' in replacement string",0},
+        {"gsub('a','a','%2')","invalid capture index %2",0},
+        {"gsub('a','a',{a=true})","invalid replacement value (a boolean)",LUA_TBOOLEAN},
+        {"gsub('a','a',function() return {} end)","invalid replacement value (a table)",LUA_TTABLE},
+        {"gsub('a','a',function() return coroutine.running() end)","invalid replacement value (a thread)",LUA_TTHREAD},
+        {"gsub('a','a',function() return type end)","invalid replacement value (a function)",LUA_TFUNCTION},
+        {"gsub('a','a',{a=obj})","invalid replacement value (a userdata)",LUA_TUSERDATA},
+        {"gsub('a','[','')","malformed pattern (missing ']')",0},
+        {"gsub('a','%','')","malformed pattern (ends with '%')",0},
+        {"gsub('a','[',{})","malformed pattern (missing ']')",0},
+        {"match('a','(')","unfinished capture",0},
+        {"find('a','[')","malformed pattern (missing ']')",0}
+    };
+    for (int deny=0;deny<=1;++deny) {
+        for (size_t i=0;i<sizeof(cases)/sizeof(*cases);++i) {
+            Ledger state={0};
+            lua_State *L=lua_newstate(diagnostic_alloc,&state,1);
+            assert(L);
+            luaL_openselectedlibs(L,LUA_GLIBK|LUA_STRLIBK|LUA_COLIBK,0);
+            lua_newuserdatauv(L,1,0);lua_setglobal(L,"obj");
+            lua_State *t=lua_newthread(L);
+            char source[160];
+            int size=snprintf(source,sizeof(source),"string.%s",cases[i].call);
+            assert(size>0 && (size_t)size<sizeof(source));
+            assert(!luaL_loadbuffer(t,source,(size_t)size,"=w"));
+            if (deny) state.reject_tag=LUA_TSTRING;
+            int n,status=lua_resume(t,L,0,&n);
+            state.reject_tag=0;
+            int buffered=cases[i].call[0]=='g';
+            int prefix=buffered ? 4+(cases[i].extra!=0) : 2;
+            assert(n==prefix+2-deny);
+            if (buffered) assert(lua_islightuserdata(t,4));
+            if (cases[i].extra) assert(lua_type(t,5)==cases[i].extra);
+            if (deny) {
+                assert(status==LUA_ERRMEM && state.denied==2);
+                assert(!strcmp(lua_tostring(t,n),"not enough memory"));
+            } else {
+                char message[128];
+                snprintf(message,sizeof(message),"w:1: %s",cases[i].message);
+                assert(status==LUA_ERRRUN && lua_rawequal(t,n-1,n));
+                assert(!strcmp(lua_tostring(t,n),message));
+            }
+            lua_close(L);
+            assert(!state.live);
+        }
+    }
+}
+
 static void format_error_slots(void) {
     static const struct {const char *call,*message; int count,refused;} cases[]={
         {"format(2186547)",NULL,0,2},
@@ -6270,13 +6469,106 @@ static void format_validation_order(void) {
     assert(!state.live);
 }
 
+static void utf8_promotion(void) {
+    for (int mode=0;mode<6;++mode) {
+        Ledger state={0};
+        lua_State *L=lua_newstate(diagnostic_alloc,&state,1);
+        assert(L);
+        luaL_openselectedlibs(L,LUA_GLIBK|LUA_UTF8LIBK,0);
+        lua_State *t=lua_newthread(L);
+        lua_getglobal(t,"utf8");lua_getfield(t,-1,"char");lua_remove(t,-2);
+        int count=mode==5 ? 170 : 171;
+        assert(lua_checkstack(t,count+12));
+        for (int i=0;i<count;++i) lua_pushinteger(t,0x7fffffff);
+        assert(lua_getfield(L,LUA_REGISTRYINDEX,"_UBOX*")==LUA_TNIL);
+        lua_pop(L,1);
+        state.reject_tag=mode==1 ? LUA_TUSERDATA : mode==4 ? LUA_TSTRING : 0;
+        state.deny_part=mode==2 ? 1536 : 0;
+        state.watch_stack=1536;
+        state.refuse_shrink=mode==3;
+        int n,status=lua_resume(t,L,count,&n);
+        state.reject_tag=state.deny_part=state.refuse_shrink=0;
+        int promoted=mode==0 || mode==2 || mode==3;
+        assert(lua_getfield(L,LUA_REGISTRYINDEX,"_UBOX*")==(promoted ? LUA_TTABLE : LUA_TNIL));
+        if (mode==0 || mode==5) {
+            assert(status==LUA_OK && n==1 && lua_rawlen(t,1)==(size_t)count*6);
+            assert(state.resized==(mode==0 ? 1027u : 0u));
+        } else {
+            assert(status==LUA_ERRMEM && !strcmp(lua_tostring(t,n),"not enough memory"));
+            assert(n==count+(mode==2 ? 4 : mode==3 ? 3 : 2));
+            if (mode==1 || mode==2) {
+                int pos=count+1+promoted;
+                assert(lua_type(t,pos)==LUA_TSTRING && lua_rawlen(t,pos)==6);
+            }
+            if (mode==2 || mode==3) {
+                assert(lua_type(t,count+1)==LUA_TUSERDATA && lua_rawequal(t,n-1,n));
+            }
+            if (mode==4) assert(lua_islightuserdata(t,count+1));
+            assert(lua_closethread(t,L)==LUA_ERRMEM);
+        }
+        lua_close(L);
+        assert(!state.live);
+    }
+}
+
+static void concat_promotion(void) {
+    for (int mode=0;mode<9;++mode) {
+        Ledger state={0};
+        lua_State *L=lua_newstate(diagnostic_alloc,&state,1);
+        assert(L);
+        luaL_openselectedlibs(L,LUA_GLIBK|LUA_TABLIBK,0);
+        lua_State *t=lua_newthread(L);
+        lua_getglobal(t,"table");lua_getfield(t,-1,"concat");lua_remove(t,-2);
+        char fill[1024];memset(fill,'X',sizeof(fill));
+        int count=mode>=4 ? 2 : 1;
+        lua_newtable(t);
+        lua_pushlstring(t,fill,mode==8 ? 1022 : 1024);lua_seti(t,-2,1);
+        lua_pushinteger(t,count==2 ? 1 : 42);lua_seti(t,-2,2);
+        if (count==2) lua_pushliteral(t,"!");
+        assert(lua_getfield(L,LUA_REGISTRYINDEX,"_UBOX*")==LUA_TNIL);
+        lua_pop(L,1);
+        int fail=mode%4;
+        state.reject_tag=fail==1 ? LUA_TUSERDATA : 0;
+        state.deny_part=fail==2 ? 1536 : 0;
+        state.watch_stack=1536;
+        state.refuse_shrink=fail==3;
+        int n,status=lua_resume(t,L,count,&n);
+        state.reject_tag=state.deny_part=state.refuse_shrink=0;
+        int promoted=mode!=8 && fail!=1;
+        assert(lua_getfield(L,LUA_REGISTRYINDEX,"_UBOX*")==(promoted ? LUA_TTABLE : LUA_TNIL));
+        if (!fail) {
+            assert(status==LUA_OK && n==1 && lua_rawlen(t,1)==(mode==8 ? 1024u : 1026u));
+            assert(state.resized==(mode==8 ? 0u : 1027u));
+        } else {
+            assert(status==LUA_ERRMEM && !strcmp(lua_tostring(t,n),"not enough memory"));
+            int field=count==1 && fail!=3;
+            assert(n==count+2*promoted+field+1 && lua_istable(t,1));
+            if (count==2) assert(!strcmp(lua_tostring(t,2),"!"));
+            if (field) {
+                int slot=count+1+promoted;
+                assert(lua_type(t,slot)==LUA_TSTRING && !strcmp(lua_tostring(t,slot),"42"));
+            }
+            if (promoted) {
+                assert(lua_type(t,count+1)==LUA_TUSERDATA && lua_rawequal(t,n-1,n));
+            }
+            assert(lua_closethread(t,L)==LUA_ERRMEM);
+        }
+        lua_close(L);
+        assert(!state.live);
+    }
+}
+
 static void native_string_quota(void) {
+    concat_promotion();
+    utf8_promotion();
     format_validation_order();
     pack_option_errors();
     setter_failure_slots();
     sequence_growth_slots();
     unpack_error_slots();
     pack_error_slots();
+    capture_error_slots();
+    pattern_error_slots();
     format_error_slots();
     dump_error_slots();
     utf8_error_slots();
