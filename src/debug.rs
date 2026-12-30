@@ -60,9 +60,7 @@ pub(super) struct DebugState {
     pub(super) hook_enabled: bool,
     // Positive handles refer to C hooks interned by the client. The Lua
     // debug library has a single distinct hook (-1) and owns _HOOKKEY.
-    #[cfg(feature = "c-host")]
     pub(super) hook_token: i64,
-    #[cfg(feature = "c-host")]
     pub(super) hook_mask: u8,
     // The API reports the caller’s signed count even without MASKCOUNT.
     pub(super) hook_count: i32,
@@ -125,18 +123,22 @@ pub(super) struct SuspendedFrames {
 }
 
 impl DebugState {
-    pub(super) fn set_host_hook(&mut self, _token: i64, mask: u8, count: i32) {
-        #[cfg(feature = "c-host")]
-        {
-            self.hook_token = if mask == 0 { 0 } else { _token };
-            self.hook_mask = mask;
-        }
+    pub(super) fn set_host_hook(&mut self, token: i64, mask: u8, count: i32) {
+        // C disables a hook before narrowing the mask to a byte. The
+        // retained pointer may thus be non-null with no enabled events.
+        self.hook_token = token;
+        self.hook_mask = mask;
         self.hook_count = count;
-        self.mask = b"crl"
-            .iter()
-            .enumerate()
-            .filter_map(|(i, &c)| (mask & (1 << i) != 0).then_some(c))
-            .collect();
+        self.mask.clear();
+        if mask & 1 != 0 {
+            self.mask.push(b'c');
+        }
+        if mask & 2 != 0 {
+            self.mask.push(b'r');
+        }
+        if mask & 4 != 0 {
+            self.mask.push(b'l');
+        }
         self.count = if mask & 8 != 0 {
             count.max(0) as u32
         } else {
@@ -998,7 +1000,7 @@ impl Lua {
                 if name=="debug.gethook" {
                     let f=self.hook_function(id);
                     let state=self.threads.debug_for(id,&mut self.debug_state);
-                    if !state.hook_enabled { return Ok(vec![Value::Nil]); }
+                    if state.hook_token == 0 { return Ok(vec![Value::Nil]); }
                     #[cfg(feature="c-host")]
                     let f=if state.hook_token>0 {bytes("external hook")} else {f};
                     let count=i64::from(state.hook_count);
@@ -1042,7 +1044,7 @@ impl Lua {
                 };
                 self.set(hooks,Key::Thread(id),f);
                 let state=self.threads.debug_for(id,&mut self.debug_state);
-                state.set_host_hook(-1,mask,count);
+                state.set_host_hook(if mask==0 {0} else {-1},mask,count);
                 return Ok(vec![]);
             }
             "debug.traceback" => self.traceback(args)?,

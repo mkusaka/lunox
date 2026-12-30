@@ -79,6 +79,18 @@ pub(super) struct Threads {
 }
 
 impl Threads {
+    // Copy the base count, never a partially elapsed period. A disabled
+    // hook can retain a nonzero count observable through lua_gethookcount.
+    fn inherit_hook(&mut self, id: usize, parent: &super::debug::DebugState) {
+        if parent.hook_token != 0 || parent.hook_count != 0 {
+            self.debug.entry(id).or_default().set_host_hook(
+                parent.hook_token,
+                parent.hook_mask,
+                parent.hook_count,
+            );
+        }
+    }
+
     #[cfg(feature = "c-host")]
     pub(super) fn visible_callback(&self, id: usize) -> bool {
         self.peer_prefix.contains_key(&id)
@@ -961,15 +973,7 @@ impl Lua {
             self.threads.next = self.threads.next.checked_add(1).ok_or("too many threads")?;
             let id = self.threads.next;
             self.threads.states.insert(id, State::New(Value::Nil));
-            #[cfg(feature = "c-host")]
-            if self.debug_state.hook_token != 0 {
-                let hook = &self.debug_state;
-                self.threads.debug.entry(id).or_default().set_host_hook(
-                    hook.hook_token,
-                    hook.hook_mask,
-                    hook.hook_count,
-                );
-            }
+            self.threads.inherit_hook(id, &self.debug_state);
             self.roots.value(&Value::Thread(id));
             s.values.push(Value::Thread(id));
             return Ok(());
@@ -1147,15 +1151,7 @@ impl Lua {
                     self.threads.wrappers.insert(f, id);
                 }
                 self.threads.states.insert(id, State::New(target));
-                #[cfg(feature = "c-host")]
-                if self.debug_state.hook_token != 0 {
-                    let hook = &self.debug_state;
-                    self.threads.debug.entry(id).or_default().set_host_hook(
-                        hook.hook_token,
-                        hook.hook_mask,
-                        hook.hook_count,
-                    );
-                }
+                self.threads.inherit_hook(id, &self.debug_state);
                 return Ok(vec![result]);
             }
             _ => {}

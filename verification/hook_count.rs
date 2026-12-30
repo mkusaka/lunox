@@ -105,3 +105,57 @@ verus! {
         // END RUST
     }
 }
+
+verus! {
+    struct DebugState {
+        hook_token:i64,
+        hook_mask:u8,
+        hook_count:i32,
+        mask:Vec<u8>,
+        count:u32,
+        remaining:u32,
+        hook_enabled:bool,
+    }
+
+    spec fn letters(m:u8) -> Seq<u8> {
+        let a=if m&1u8 !=0 {seq![b'c']} else {Seq::empty()};
+        let b=if m&2u8 !=0 {a.push(b'r')} else {a};
+        if m&4u8 !=0 {b.push(b'l')} else {b}
+    }
+
+impl DebugState {
+    fn set_host_hook(&mut self, token: i64, mask: u8, count: i32) -> (out: ())
+        ensures
+            final(self).hook_token==token, final(self).hook_mask==mask,
+            final(self).hook_count==count, final(self).mask@==letters(mask),
+            final(self).hook_enabled==(mask!=0),
+            final(self).remaining==final(self).count,
+            final(self).count==if mask&8u8!=0 && count>0 {count as int} else {0int},
+    {
+        // START RUST
+        // C disables a hook before narrowing the mask to a byte. The
+        // retained pointer may thus be non-null with no enabled events.
+        self.hook_token = token;
+        self.hook_mask = mask;
+        self.hook_count = count;
+        self.mask.clear();
+        if mask & 1 != 0 {
+            self.mask.push(b'c');
+        }
+        if mask & 2 != 0 {
+            self.mask.push(b'r');
+        }
+        if mask & 4 != 0 {
+            self.mask.push(b'l');
+        }
+        self.count = if mask & 8 != 0 {
+            count.max(0) as u32
+        } else {
+            0
+        };
+        self.remaining = self.count;
+        self.hook_enabled = mask != 0;
+        // END RUST
+    }
+}
+}

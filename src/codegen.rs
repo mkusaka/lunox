@@ -2115,11 +2115,7 @@ mod tests {
 
     #[test]
     fn captured_write_and_read_match_proof_words() -> Result<()> {
-        for (name, index, expected) in [
-            ("x", 0, "true\t41\n"),
-            ("y", 1, "true\t41\n"),
-            ("f", 1, "true\t41\n"),
-        ] {
+        for (name, index) in [("x", 0), ("y", 1), ("f", 1)] {
             let source = format!(
                 "local x,y=11,22
                 local function f(v) x=v; return {name} end
@@ -2142,9 +2138,22 @@ mod tests {
                 let i = Instruction(*w);
                 i.name() == Ok("CLOSURE") && i.a() == 2 && i.bx() == 0
             }));
+            assert!(p.code.windows(3).any(|words| {
+                let copy = Instruction(words[0]);
+                let argument = Instruction(words[1]);
+                let call = Instruction(words[2]);
+                copy.name() == Ok("MOVE")
+                    && copy.b() == 2
+                    && copy.a() == call.a()
+                    && argument.name() == Ok("LOADI")
+                    && argument.a() == call.a() + 1
+                    && call.name() == Ok("CALL")
+                    && call.b() == 2
+                    && call.c() == 2
+            }));
             let mut vm = crate::Lua::new();
             vm.run_bytecode(&crate::chunk::dump(&p, true)?)?;
-            assert_eq!(vm.take_output(), expected.as_bytes(), "{source}");
+            assert_eq!(vm.take_output(), b"true\t41\n", "{source}");
         }
         Ok(())
     }

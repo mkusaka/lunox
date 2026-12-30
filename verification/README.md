@@ -1381,6 +1381,11 @@ runs 20,000 deterministic combinations.
 `hook_flags` recognizes the call, return and line bits only before the
 first NUL, independently of repeated or unrelated bytes. The signed count
 reported by the API is independent of whether count events are enabled.
+The checked `set_host_hook` method resets the countdown and reconstructs
+the visible mask letters in canonical order while preserving both the
+signed base count and the normalized callback identity. The C publication
+harness accepts every signed mask. A nonzero mask that narrows to zero
+still retains the pointer. Child threads restart from the base count.
 The guest regression covers numeric masks, embedded zeros and conversion
 at signed 32-bit boundaries.
 

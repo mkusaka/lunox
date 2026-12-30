@@ -157,3 +157,21 @@ against the actual compiler and bytecode interpreter. The theorem
 takes a resolved one-argument child, an allocated function identity
 and a cell map. It excludes function allocation, table insertion,
 debug hooks and GC.
+
+## Dispatch from source names
+
+`from_names` begins with the two free names in a child such as
+`function(v) x=v; return y end`. It uses the real capture search twice.
+Equal names select index zero twice. Distinct names select zero and
+one in order. Neither descriptor indices nor a return value are inputs.
+
+The caller uses a separate temporary window above the parent locals.
+`dispatch` copies the installed function into that window, decodes
+CALL, checks the function identity and prototype, loads the argument
+and delivers the result through the register machine's `return_to`.
+The theorem includes the same-cell case even for differently named
+aliases. The compiler regression also checks the MOVE, LOADI and CALL
+sequence that prepares this window. The theorem assumes environment
+membership, available names, a representable frame and a single
+resolved child. It excludes dynamic callable metamethods, varargs,
+yield and dispatch to other functions.

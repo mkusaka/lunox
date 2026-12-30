@@ -20,7 +20,7 @@ static inline void publish_hook(HookSlot *updates, atomic_int *latest, atomic_in
         int free_slot=0;
         if (!atomic_compare_exchange_strong(&slot->busy,&free_slot,1)) continue;
         slot->hook=mask ? hook : NULL;
-        slot->mask=hook ? (unsigned char)mask : 0;
+        slot->mask=hook ? (mask & 255) : 0;
         slot->count=count;
         int previous=atomic_exchange(latest,i+1);
         if (previous) atomic_store(&updates[previous-1].busy,0);

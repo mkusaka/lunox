@@ -15,6 +15,7 @@ KERNELS = [
     ("codegen", "fragments/upvalues", "upvalue_slot"),
     ("codegen", "fragments/upvalues", "resolve_parent"),
     ("codegen", "fragments/upvalues", "child_upvalue"),
+    ("debug", "hook_count", "set_host_hook"),
     ("debug", "hook_count", "count_event"),
     ("debug", "hook_count", "hook_flags"),
     ("storage", "deferred", "compact_sparse"),
@@ -400,10 +401,13 @@ def check(module, model, name):
             definitions = re.findall(pattern, source, re.M | re.S)
             if len(definitions) != 1 or definitions != re.findall(pattern, verus, re.M | re.S):
                 raise ValueError(f"continuation {record} mismatch")
+    if name == "set_host_hook":
+        signature = "fn set_host_hook(&mut self, token: i64, mask: u8, count: i32)"
+        rust = rust.replace("pub(super) " + signature + " {", signature + " -> () {")
     if name == "restore":
         rust = rust.replace("fn restore(&mut self, mark: Mark) {",
                             "fn restore(&mut self, mark: Mark) -> () {")
-    if name in ("frame", "mark", "restore", "batch", "pop_from", "pause_hook", "take_destination",
+    if name in ("set_host_hook", "frame", "mark", "restore", "batch", "pop_from", "pause_hook", "take_destination",
                 "accept", "complete", "evaluate"):
         methods = re.findall(rf"^    (?:pub\(super\) )?fn {name}\(.*?^    \}}$", rust, re.M | re.S)
         if len(methods) != 1:

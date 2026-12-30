@@ -71,6 +71,18 @@ static void replace_hook(lua_State *L) {
     assert(!lua_gethook(L) && !lua_gethookmask(L) && !lua_gethookcount(L));
     lua_sethook(L,NULL,0,41);
     assert(!lua_gethook(L) && !lua_gethookmask(L) && lua_gethookcount(L)==41);
+    T=lua_newthread(L);
+    assert(!lua_gethook(T) && !lua_gethookmask(T) && lua_gethookcount(T)==41);
+    lua_pop(L,1);
+    const int masks[]={0,256,-256,-1,257,16};
+    for (size_t i=0;i<sizeof(masks)/sizeof(*masks);++i) {
+        lua_sethook(L,nested_hook,masks[i],-10);
+        assert(lua_gethook(L)==(masks[i] ? nested_hook : NULL));
+        assert(lua_gethookmask(L)==(unsigned char)masks[i]);
+        assert(lua_gethookcount(L)==-10);
+        lua_sethook(L,NULL,masks[i],0);
+        assert(!lua_gethook(L) && !lua_gethookmask(L));
+    }
     lua_sethook(L,NULL,0,0);
 }
 

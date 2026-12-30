@@ -672,11 +672,12 @@ verus! {
         ensures ({
             let u=code(stack.last());
             let fresh=!m.contains(u);
+            let remaining=if fresh { p.remove(u) } else { p };
             let q=discovered(m,ids(code,stack));
             let after=if fresh { ids(code,next)+ready } else { ids(code,next) };
             &&& out==Some((stack.last(),fresh))
             &&& forall |k:K| #[trigger] reflects(code,k,m.insert(u),
-                if fresh { p.remove(u) } else { p },visited,left)
+                remaining,visited,left)
             &&& progress(h,(true,m,q,p),seq![(u,list)])==
                 (true,m.insert(u),discovered(m.insert(u),after),
                  if fresh { consume(p,u,list) } else { p })
@@ -685,12 +686,13 @@ verus! {
         let top=stack.last();
         let u=code(top);
         let fresh=!m.contains(u);
+        let remaining=if fresh { p.remove(u) } else { p };
         let xs=ids(code,stack);
         assert(reflects(code,top,m,p,seen,wait));
         assert(xs.last()==u);
         assert(ids(code,stack.drop_last()) =~= xs.drop_last());
         assert forall |k:K| #[trigger] reflects(code,k,m.insert(u),
-            if fresh { p.remove(u) } else { p },visited,left) by {
+            remaining,visited,left) by {
             assert(reflects(code,k,m,p,seen,wait));
             if k!=top { assert(code(k)!=u); }
         }

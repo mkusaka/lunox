@@ -18,3 +18,10 @@ for _, args in ipairs({
     print(pcall(debug.sethook, table.unpack(args)))
     print(pcall(debug.sethook, thread, table.unpack(args)))
 end
+
+-- lua_newthread copies the hook settings, but the weak registry table
+-- holds a callback for the parent thread only.
+debug.sethook(function() end, "r", 17)
+local child = coroutine.create(function() end)
+debug.sethook()
+print(debug.gethook(child))

@@ -37,7 +37,6 @@ int main(void) {
     atomic_init(&latest, old);
     atomic_init(&pending, 0);
     int mask = arbitrary_int(), count = arbitrary_int();
-    __CPROVER_assume(mask >= 0 && mask <= 15);
     lua_Hook hook = arbitrary_int() ? callback : NULL;
     publish_hook(slots, &latest, &pending, hook, mask, count);
     if (first < 0) {
@@ -48,7 +47,7 @@ int main(void) {
         assert(reader == &slots[first]);
         assert(atomic_load(&reader->busy));
         assert(reader->hook == (mask ? hook : NULL));
-        assert(reader->mask == (hook ? mask : 0));
+        assert(reader->mask == (hook ? (mask & 255) : 0));
         assert(reader->count == count);
         release_hook(reader);
         assert(!take_hook(slots, &latest));

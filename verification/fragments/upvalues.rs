@@ -311,7 +311,7 @@ proof fn shared(locals:Seq<(String,usize)>,parent:Seq<String>,name:Seq<char>,
 // its destination, which may itself be captured. Call with one argument.
 fn install_and_call(locals:&[(String,usize)],captured:&mut Vec<String>,outer:&HashSet<String>,
                     names:&[String],regs:&[Slot],up:&[Slot],mut cells:Vec<crate::Value>,
-                    dest:u8,proto:usize,id:usize,arg:crate::Value,put:u8,get:u8)
+                    dest:u8,proto:usize,id:usize,arg:crate::Value,put:u8,get:u8,base:u8)
     -> (out:Option<(Vec<crate::Value>,crate::Value,Slot,Slot)>)
     requires
         hash_set_inv(outer), names.len()<=255, old(captured).len()+names.len()<=256,
@@ -319,7 +319,7 @@ fn install_and_call(locals:&[(String,usize)],captured:&mut Vec<String>,outer:&Ha
         forall |j:int| 0<=j<names.len() ==>
             available(locals@,old(captured)@,outer,#[trigger] names@[j]@),
         cells.len()+2<=usize::MAX, dest<regs.len(), proto<=131071,
-        put<names.len(),get<names.len(),
+        put<names.len(),get<names.len(),base<=253,
         forall |j:int| 0<=j<regs.len() ==> #[trigger] regs@[j]<cells.len(),
         forall |j:int| 0<=j<up.len() ==> #[trigger] up@[j]<cells.len(),
     ensures
@@ -351,7 +351,52 @@ fn install_and_call(locals:&[(String,usize)],captured:&mut Vec<String>,outer:&Ha
     let write = super::super::encode(10,0,put,0,false);
     let read = super::super::encode(9,1,get,0,false);
     let ret = super::super::encode(72,1,2,0,false);
-    let (after,value) = crate::bindings::exchange::invoke(cells,slots,arg,write,read,ret);
+    let call = super::super::encode(68,base,2,2,false);
+    let (after,value) = crate::bindings::exchange::dispatch(cells,slots,arg,regs[i.a()],
+                                                            id,proto,call,write,read,ret)?;
     Some((after,value,w,r))
+}
+
+// Resolve both source names in first-use order. No capture indices,
+// descriptor lists, closure body words or returned values are inputs.
+fn from_names(locals:&[(String,usize)],captured:&mut Vec<String>,outer:&HashSet<String>,
+              child_outer:&HashSet<String>,write:&str,read:&str,regs:&[Slot],up:&[Slot],
+              cells:Vec<crate::Value>,dest:u8,proto:usize,id:usize,arg:crate::Value,base:u8)
+    -> (out:Option<(Vec<crate::Value>,crate::Value,Slot,Slot)>)
+    requires
+        hash_set_inv(outer), hash_set_inv(child_outer), old(captured).len()<=254,
+        visible(child_outer,write@), visible(child_outer,read@),
+        available(locals@,old(captured)@,outer,write@),
+        available(locals@,old(captured)@,outer,read@),
+        forall |j:int| 0<=j<locals.len() ==> locals@[j].1<regs.len(),
+        cells.len()+2<=usize::MAX, dest<regs.len(), proto<=131071, base<=253,
+        forall |j:int| 0<=j<regs.len() ==> #[trigger] regs@[j]<cells.len(),
+        forall |j:int| 0<=j<up.len() ==> #[trigger] up@[j]<cells.len(),
+    ensures
+        up.len()>=final(captured).len() ==> out.is_some(),
+        out.is_some() ==> ({
+            let (after,value,w,r) = out.unwrap();
+            let closure = crate::Value::Closure(id,proto);
+            let target = regs@[dest as int];
+            lexical(locals@,final(captured)@,write@,regs@,up@,w)
+            && lexical(locals@,final(captured)@,read@,regs@,up@,r)
+            && w<cells.len() && r<cells.len()
+            && after@==cells@.update(target as int,closure).update(w as int,arg)
+            && value==(if w==r { arg } else if r==target { closure } else { cells@[r as int] })
+            && (write@==read@ ==> value==arg)
+        }),
+{
+    let mut names = Vec::new();
+    let put = upvalue_slot(&mut names,child_outer,write)?;
+    assert(put==0 && names.len()==1 && names@[0]@==write@);
+    let get = upvalue_slot(&mut names,child_outer,read)?;
+    assert(names@[0]@==write@ && names@[get as int]@==read@);
+    assert(get==if write@==read@ { 0usize } else { 1usize });
+    assert forall |j:int| 0<=j<names.len() implies
+        available(locals@,captured@,outer,#[trigger] names@[j]@) by {
+        assert(j==put || j==get);
+    }
+    install_and_call(locals,captured,outer,&names,regs,up,cells,dest,proto,id,arg,
+                     put as u8,get as u8,base)
 }
 }
