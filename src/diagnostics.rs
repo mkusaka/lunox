@@ -21,7 +21,8 @@ pub(super) fn symbol<'a>(env: &Env, expr: &'a Expr) -> Option<(&'a str, &'static
         }
         Expr::Index(_, key) => match key.as_ref() {
             Expr::Bytes(key) => str::from_utf8(key).ok().map(|s| (s, "field")),
-            _ => None,
+            Expr::Int(i) if u8::try_from(*i).is_ok() => Some(("integer index", "field")),
+            _ => Some(("?", "field")),
         },
         Expr::Method(_, name, _, _) => Some((name.as_str(), "method")),
         Expr::Paren(inner) => symbol(env, inner),
@@ -64,6 +65,18 @@ fn describe(message: String, env: &Env, expr: &Expr) -> String {
         format!("{message} ({kind} '{name}')")
     } else {
         message
+    }
+}
+
+// Hidden __call receivers keep their own ordinals. In a method call
+// the first argument after those receivers is self, represented by 0.
+fn argument_position(index: usize, extra: usize, method: bool) -> Option<usize> {
+    if index <= extra {
+        None
+    } else if method {
+        Some(index - extra - 1)
+    } else {
+        Some(index - extra)
     }
 }
 
@@ -232,12 +245,11 @@ impl Lua {
             .locals
             .last()
             .map_or(0, |frame| usize::from(frame.redirects));
-        let method = self.debug_state.method_name();
-        let name = method.unwrap_or(name);
-        if index <= extra {
+        let (name, method) = self.debug_state.argument_site(name, extra != 0);
+        let name = name.split('\0').next().unwrap_or(name);
+        let Some(arg) = argument_position(index, extra, method) else {
             return format!("bad extra argument #{index} to '{name}' ({detail})");
-        }
-        let arg = index - extra - usize::from(method.is_some());
+        };
         if arg == 0 {
             return format!("calling '{name}' on bad self ({detail})");
         }

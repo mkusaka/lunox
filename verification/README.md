@@ -1603,6 +1603,19 @@ table scan and the two Lua and C entry paths. `iteration.lua` and
 growth, and weak collection. Lua does not specify hash iteration order
 or stable positions across new insertions.
 
+The [register name proof](writer.rs) checks how call-site lookup
+selects the last write to a register. A jump bypassing that write and
+landing before or at the call invalidates it. A branch in an argument
+after the write leaves the selected name intact. This assumes decoded
+register effects and targets and compares the runtime update with a
+recursive search over those events.
+
+The [argument position proof](redirect.rs) checks that hidden receivers
+retain their own argument numbers, that a method reports the next slot
+as self and that ordinary arguments are numbered without underflow.
+`tests/lua/table-sites.lua` compares lexical names in aliases, method
+calls and native tail returns with the C runtime.
+
 The [call redirect proof](redirect.rs) checks the four-bit redirect
 counter and the ordering of all receivers before the original arguments.
 A path can include cycles. A function after fifteen redirects is callable,
@@ -2063,3 +2076,30 @@ slots while writes see at most the optional thread, level, position
 and replacement. The call's own temporary slots expire on return.
 The host API bypasses this library-specific view. Suspended host
 callbacks use their actual API stack.
+
+The `resolve` projection selects the current or saved register stack,
+checks the signed level against its depth, counts from the top, and
+filters extra slots by the prototype's hidden-vararg bit. It composes
+this with materialization and position selection. A missing frame and
+a missing local remain distinct. Under the valid-address condition,
+`replace` updates exactly the selected heap cell. Other addresses are
+unchanged and every alias sees the replacement. An integration case
+mutates a suspended coroutine's parameter and vararg, checks a closure
+that captured the parameter, and resumes the coroutine. This assumes
+the two frame sequences and their saved PCs are supplied correctly.
+
+The validation model verifies error precedence after projecting the
+integer conversions. getlocal checks the position first and accepts a
+function instead of a level. setlocal checks both integers in argument
+order and validates the stack level before rejecting a missing
+replacement. Argument numbers account for an explicit thread. String
+formatting remains covered by Lua differential cases.
+
+The checked `upvalue_replacement` helper requires a third argument
+and selects the actual top of the stack, even with additional
+arguments. The `setup` model verifies the order of the missing-value,
+integer and function checks, followed by signed index selection.
+Given valid closure addresses, the selected cell receives the last
+argument and every other address stays unchanged. Absent upvalues
+and argument errors preserve the heap. Upvalue name lookup and
+closure resolution remain outside this projection.

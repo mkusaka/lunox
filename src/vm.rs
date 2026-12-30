@@ -2201,6 +2201,15 @@ impl Lua {
                 if let [call @ (Expr::Call(..) | Expr::Method(..))] = exprs.as_slice() {
                     self.tick()?;
                     let (target, args) = self.prepare_call(env, call)?;
+                    if !matches!(target, Value::Function(_)) {
+                        let callee = match call {
+                            Expr::Call(expr, _, _) => expr.as_ref(),
+                            _ => call,
+                        };
+                        if let Some((label, kind)) = symbol(env, callee) {
+                            self.debug_state.native_tail_site(&target, label, kind);
+                        }
+                    }
                     return Ok(Flow::TailCall(target, args));
                 }
                 return Ok(Flow::Return(self.list(env, exprs)?));

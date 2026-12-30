@@ -3,6 +3,26 @@
 use vstd::prelude::*;
 
 verus! {
+    fn argument_position(index: usize, extra: usize, method: bool) -> (out: Option<usize>)
+        ensures
+            out.is_none() == (index<=extra),
+            (out==Some(0)) == (method && index==extra+1),
+            match out {
+                None=>true,
+                Some(n)=>n+extra+(if method { 1int } else { 0int })==index,
+            },
+    {
+        // START RUST
+        if index <= extra {
+            None
+        } else if method {
+            Some(index - extra - 1)
+        } else {
+            Some(index - extra)
+        }
+        // END RUST
+    }
+
     fn next_redirect(count: u8) -> (out: Option<u8>)
         ensures
             count>=15 ==> out.is_none(),

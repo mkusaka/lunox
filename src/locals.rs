@@ -1,8 +1,6 @@
 //! View lexical bindings without copying their values. Numeric levels count
 //! down from the active native debug call, just like the Lua stack API.
-use super::debug::debug_integer;
 use super::{Env, Key, Lua, Rc, RefCell, Result, Slot, Value, Values, Varargs, at, bytes};
-use crate::stdlib::integer;
 
 pub(super) type Bindings = Rc<Vec<(Rc<str>, Slot)>>;
 pub(super) type Extra = Rc<RefCell<Values>>;
@@ -153,8 +151,18 @@ impl Lua {
             [Value::Thread(id), tail @ ..] => (Some(*id), tail),
             _ => (None, raw),
         };
+        let function = if write {
+            "debug.setlocal"
+        } else {
+            "debug.getlocal"
+        };
+        let first = 1 + usize::from(thread.is_some());
+        let number = |i: usize| self.debug_position(function, first + i, args.get(i));
+        // setlocal checks the level first. getlocal checks the position
+        // first and permits a function instead of a level.
+        let early = if write { Some(number(0)?) } else { None };
+        let n = number(1)?;
         let target = at(args, 0);
-        let n = debug_integer(integer(&at(args, 1))?);
         let index = usize::try_from(n.wrapping_sub(1)).unwrap_or(usize::MAX);
         if !write {
             if let Value::Function(id) = target {
@@ -179,13 +187,26 @@ impl Lua {
                 return Ok(vec![Value::Nil]);
             }
         }
-        let level =
-            usize::try_from(debug_integer(integer(&target)?)).map_err(|_| "level out of range")?;
-        let replacement = if write {
-            Some(args.get(2).ok_or("value expected")?.clone())
-        } else {
-            None
+        let level = match early {
+            Some(level) => level,
+            None => number(0)?,
         };
+        let level = usize::try_from(level)
+            .map_err(|_| self.argument_error(function, first, "level out of range"))?;
+        // lua_getstack precedes luaL_checkany for the replacement.
+        if write && args.len() < 3 {
+            let depth = match thread {
+                Some(id) if id != self.threads.current => {
+                    self.threads.saved_debug(id).map_or(0, |s| s.locals.len())
+                }
+                _ => self.debug_state.locals.len(),
+            };
+            if level >= depth {
+                return Err(self.argument_error(function, first, "level out of range"));
+            }
+            return Err(self.argument_error(function, first + 2, "value expected"));
+        }
+        let replacement = write.then(|| args[2].clone());
         #[cfg(feature = "c-host")]
         if let Some(id) = thread {
             let slots = if level == 0 && self.threads.visible_callback(id) {
@@ -223,12 +244,9 @@ impl Lua {
         } else {
             &mut self.debug_state
         };
-        let frame = state
-            .locals
-            .iter_mut()
-            .rev()
-            .nth(level)
-            .ok_or("level out of range")?;
+        let Some(frame) = state.locals.iter_mut().rev().nth(level) else {
+            return Err(self.argument_error(function, first, "level out of range"));
+        };
         frame.materialize();
         if n < 0 {
             let Some(extra) = &frame.extra else {
@@ -254,6 +272,57 @@ impl Lua {
         }
         Ok(vec![bytes(name), slot.borrow().clone()])
     }
+}
+
+#[test]
+fn upvalue_arguments_select_the_stack_top_and_validate_pairs_in_order() -> Result<()> {
+    let src = br#"
+        local x = 1
+        local function f() return x end
+        assert(debug.setupvalue(f,1,2,3,4)=="x" and x==4)
+        assert(debug.setupvalue(f,1,5,nil)=="x" and f()==nil)
+        assert(select('#',debug.setupvalue(f,2,9))==0)
+        assert(select('#',debug.getupvalue(print,1))==0)
+        assert(debug.upvalueid(print,1)==nil)
+        local function check(f,expected,...)
+            local ok,message=pcall(debug[f],...)
+            assert(not ok and message==expected,message)
+        end
+        check("setupvalue","bad argument #3 to 'debug.setupvalue' (value expected)",false,true)
+        check("getupvalue","bad argument #2 to 'debug.getupvalue' (number expected, got string)",false,"!")
+        check("upvalueid","bad argument #1 to 'debug.upvalueid' (function expected, got boolean)",false,1)
+        check("upvaluejoin","bad argument #2 to 'debug.upvaluejoin' (invalid upvalue index)",f,2,false,true)
+        check("upvaluejoin","bad argument #4 to 'debug.upvaluejoin' (number expected, got no value)",f,1)
+        check("upvaluejoin","bad argument #3 to 'debug.upvaluejoin' (function expected, got boolean)",f,1,false,1)
+        check("upvaluejoin","bad argument #4 to 'debug.upvaluejoin' (invalid upvalue index)",f,1,print,1)
+    "#;
+    Lua::new().run(src)?;
+    let proto = crate::codegen::compile_chunk(src, b"=debug-upvalues")?;
+    Lua::new().run_bytecode(&crate::chunk::dump(&proto, false)?)?;
+    Ok(())
+}
+
+#[test]
+fn debug_local_argument_errors_follow_lua_check_order() -> Result<()> {
+    let src = br#"
+        local self = coroutine.running()
+        local function check(f,expected,...)
+            local ok,message = pcall(debug[f],...)
+            assert(not ok and message == expected, message)
+        end
+        check("getlocal","bad argument #2 to 'debug.getlocal' (number expected, got boolean)",false,false)
+        check("setlocal","bad argument #1 to 'debug.setlocal' (number expected, got boolean)",false,false)
+        check("getlocal","bad argument #3 to 'debug.getlocal' (number expected, got no value)",self,1)
+        check("setlocal","bad argument #3 to 'debug.setlocal' (number has no integer representation)",self,99,1.5)
+        check("getlocal","bad argument #1 to 'debug.getlocal' (level out of range)",-1,2)
+        check("setlocal","bad argument #2 to 'debug.setlocal' (level out of range)",self,99,1)
+        check("setlocal","bad argument #4 to 'debug.setlocal' (value expected)",self,0,2)
+        check("setlocal","bad argument #3 to 'debug.setlocal' (value expected)",0,2)
+    "#;
+    Lua::new().run(src)?;
+    let proto = crate::codegen::compile_chunk(src, b"=debug-local-errors")?;
+    Lua::new().run_bytecode(&crate::chunk::dump(&proto, false)?)?;
+    Ok(())
 }
 
 #[test]
@@ -301,6 +370,23 @@ fn debug_positions_narrow_before_slot_selection() -> Result<()> {
         end
         run()
         coroutine.wrap(run)()
+
+        local co = coroutine.create(function(a,...)
+            local function capture() return a end
+            coroutine.yield(capture)
+            return a,...
+        end)
+        local ok, captured = coroutine.resume(co,11,42)
+        assert(ok and captured()==11)
+        local name,v = debug.getlocal(co,0x100000001,0x100000001)
+        assert(name=="a" and v==11)
+        assert(debug.setlocal(co,0x100000001,1,33)=="a")
+        assert(captured()==33)
+        local tag,x = debug.getlocal(co,1,-1)
+        assert(tag=="(vararg)" and x==42)
+        assert(debug.setlocal(co,1,math.maxinteger,77)=="(vararg)")
+        local ok,a,v = coroutine.resume(co)
+        assert(ok and a==33 and v==77)
     "#;
     Lua::new().run(src)?;
     let proto = crate::codegen::compile_chunk(src, b"=debug-indices")?;

@@ -130,6 +130,10 @@ fn callback_values(
 }
 
 impl FileCall {
+    fn first_field(&self) -> usize {
+        if matches!(self, Self::Default) { 1 } else { 2 }
+    }
+
     fn is_cookie(&self) -> bool {
         #[cfg(all(feature = "c-host", target_os = "linux"))]
         {
@@ -453,8 +457,13 @@ impl Cursor {
 
     // Validate only the format being consumed. A failed allocation, EOF
     // or an I/O error stops the read before later formats are examined.
-    fn read_checked(&mut self, args: &[Value], host: Option<&mut Lua>) -> Result<Values> {
-        Self::read_fields(args, host, |format, _vm, _capacity, _previous| {
+    fn read_checked(
+        &mut self,
+        args: &[Value],
+        host: Option<&mut Lua>,
+        origin: &FileCall,
+    ) -> Result<Values> {
+        Self::read_fields(args, host, origin, |format, _vm, _capacity, _previous| {
             #[cfg(all(feature = "c-host", target_os = "linux"))]
             let mut vm = _vm;
             self.read_one(format, |_used| {
@@ -470,6 +479,7 @@ impl Cursor {
     fn read_fields(
         args: &[Value],
         host: Option<&mut Lua>,
+        origin: &FileCall,
         mut read: impl FnMut(
             Format,
             Option<&mut Lua>,
@@ -482,7 +492,29 @@ impl Cursor {
         let mut host = host;
         let mut values = Vec::new();
         for i in 0..args.len().max(1) {
-            let format = args.get(i).map_or(Ok(Format::Line(false)), read_format)?;
+            let format = match args.get(i) {
+                None => Format::Line(false),
+                Some(arg) => read_format(arg).map_err(|cause| {
+                    let Some(vm) = host.as_deref() else {
+                        return cause;
+                    };
+                    let index = origin.first_field() + i;
+                    let name = "read";
+                    #[cfg(all(feature = "c-host", target_os = "linux"))]
+                    let name = if matches!(origin, FileCall::Lines(..)) {
+                        "?"
+                    } else {
+                        name
+                    };
+                    let detail = match arg {
+                        Value::Bytes(_) | Value::Int(_) | Value::Float(_) => {
+                            vm.argument_error(name, index, &cause)
+                        }
+                        _ => vm.base_type_error(name, index, "string", Some(arg)),
+                    };
+                    vm.file_location(detail)
+                })?,
+            };
             #[cfg(all(feature = "c-host", target_os = "linux"))]
             let boxed = if let (Some(vm), Format::Count(n)) = (host.as_deref_mut(), &format) {
                 vm.host_read_box(*n)?
@@ -1180,7 +1212,7 @@ impl Lua {
                 if !cursor.readable {
                     return Err("file not open for reading".into());
                 }
-                let values = cursor.read_checked(&formats, None)?;
+                let values = cursor.read_checked(&formats, None, &FileCall::Method)?;
                 if values.first() == Some(&Value::Nil) {
                     if auto {
                         *file = None;
@@ -1406,6 +1438,37 @@ impl Lua {
         })
     }
 
+    #[cold]
+    fn file_location(&self, message: String) -> String {
+        match self.error_location(1) {
+            Some(prefix) => format!("{}{message}", String::from_utf8_lossy(&prefix)),
+            None => message,
+        }
+    }
+
+    #[cfg(all(feature = "c-host", target_os = "linux"))]
+    fn native_control(&self, name: &str, fields: &[Value]) -> Result<(i64, i64)> {
+        let request = if name == "seek" {
+            Cursor::seek_request(fields)
+        } else {
+            host_buffering(fields)
+        };
+        request.map_err(|reason| {
+            let message = match reason.as_str() {
+                "integer expected" => self.base_type_error(name, 3, "number", fields.get(1)),
+                "number has no integer representation" => self.argument_error(name, 3, &reason),
+                _ => match filename(fields.first()) {
+                    Ok(option) => {
+                        let option = String::from_utf8_lossy(crate::stdlib::option_name(&option));
+                        self.argument_error(name, 2, &format!("invalid option '{option}'"))
+                    }
+                    Err(_) => self.base_type_error(name, 2, "string", fields.first()),
+                },
+            };
+            self.file_location(message)
+        })
+    }
+
     // No borrow of a registered cursor can cross a call into libc.
     #[cfg(all(feature = "c-host", target_os = "linux"))]
     fn caller_io(
@@ -1426,6 +1489,7 @@ impl Lua {
                 return Cursor::read_fields(
                     fields,
                     Some(self),
+                    origin,
                     |format, vm, capacity, previous| {
                         if let Some(value) = previous.last() {
                             stack.values.push(value.clone());
@@ -1442,11 +1506,6 @@ impl Lua {
             }
             "reader.write" => {
                 let mut count = 0;
-                let first = if matches!(origin, FileCall::Default) {
-                    1
-                } else {
-                    2
-                };
                 for (index, arg) in fields.iter().enumerate() {
                     let number;
                     let data = match arg {
@@ -1455,7 +1514,14 @@ impl Lua {
                             number = render(arg);
                             number.as_slice()
                         }
-                        _ => return Err(self.bad_argument("write", index + first, "string", arg)),
+                        _ => {
+                            return Err(self.file_location(self.base_type_error(
+                                "write",
+                                index + origin.first_field(),
+                                "string",
+                                Some(arg),
+                            )));
+                        }
                     };
                     let end = write_end(0, count as usize, data.len(), MAX_SIZE);
                     if !standard && !end.is_some_and(|n| self.readers.usage.permits(0, n)) {
@@ -1472,10 +1538,10 @@ impl Lua {
                 }
                 return Ok(vec![args[0].clone()]);
             }
-            "reader.seek" => Cursor::seek_request(fields)?,
+            "reader.seek" => self.native_control("seek", fields)?,
             "reader.flush" => (3, 0),
             "reader.setvbuf" => {
-                let (mode, size) = host_buffering(fields)?;
+                let (mode, size) = self.native_control("setvbuf", fields)?;
                 (6 + mode, size)
             }
             _ => return Err("unsupported file operation".into()),
@@ -1652,13 +1718,13 @@ impl Lua {
                         let mut file = handle.borrow_mut();
                         let cursor = file.as_mut().ok_or("closed file")?;
                         cursor.host_input = Some(Input::Standard(role as u8));
-                        return cursor.read_checked(&args[1..], Some(self));
+                        return cursor.read_checked(&args[1..], Some(self), &origin);
                     }
                     "reader.write" if stdin => return self.io_library("io.file.write", args),
-                    "reader.seek" => Some(Cursor::seek_request(&args[1..])?),
+                    "reader.seek" => Some(self.native_control("seek", &args[1..])?),
                     "reader.flush" if stdin => Some((3, 0)),
                     "reader.setvbuf" => {
-                        let (mode, size) = host_buffering(&args[1..])?;
+                        let (mode, size) = self.native_control("setvbuf", &args[1..])?;
                         return Ok(match self.host_setvbuf(role, mode, size) {
                             Ok(()) => vec![Value::Bool(true)],
                             Err(error) => io_failure(error),
@@ -1811,12 +1877,12 @@ impl Lua {
         #[cfg(all(feature = "c-host", target_os = "linux"))]
         if let Some(Input::File(stream)) = cursor.host_input {
             let command = match name {
-                "reader.seek" => Some(Cursor::seek_request(args)?),
+                "reader.seek" => Some(self.native_control("seek", args)?),
                 "reader.flush" => Some((3, 0)),
                 "reader.write" => Some((4, 0)),
                 "reader.read" => Some((5, 0)),
                 "reader.setvbuf" => {
-                    let (mode, size) = host_buffering(args)?;
+                    let (mode, size) = self.native_control("setvbuf", args)?;
                     Some((6 + mode, size))
                 }
                 _ => None,
@@ -1870,7 +1936,9 @@ impl Lua {
                 Ok(vec![Value::Bool(true)])
             }
             "reader.read" if !cursor.readable => Ok(failure("file not open for reading", 9)),
-            "reader.read" => cursor.read_checked(args, (!origin.is_cookie()).then_some(self)),
+            "reader.read" => {
+                cursor.read_checked(args, (!origin.is_cookie()).then_some(self), &origin)
+            }
             "reader.seek" => cursor.seek(args),
             "reader.write" if !cursor.writable => Ok(failure("file not open for writing", 9)),
             "reader.write" if cursor.sink.is_some() => {
@@ -1896,7 +1964,8 @@ impl Lua {
                 };
                 let mut parts = Vec::new();
                 let mut pending = 0;
-                for arg in args {
+                let mut invalid = None;
+                for (index, arg) in args.iter().enumerate() {
                     let number;
                     let data = match arg {
                         Value::Bytes(bytes) => bytes.as_slice(),
@@ -1904,7 +1973,12 @@ impl Lua {
                             number = render(arg);
                             number.as_slice()
                         }
-                        _ => return Err("string expected".into()),
+                        _ => {
+                            // Lua writes earlier fields before converting this
+                            // one. Keep batching the valid prefix for the sink.
+                            invalid = Some((index, arg));
+                            break;
+                        }
                     };
                     let Some(end) = write_end(start, pending, data.len(), MAX_SIZE) else {
                         return Ok(failure("virtual file too large", 27));
@@ -1970,6 +2044,14 @@ impl Lua {
                     }
                     cursor.pending = if flush { tail } else { pending };
                     cursor.position = end;
+                }
+                if let Some((index, arg)) = invalid {
+                    return Err(self.file_location(self.base_type_error(
+                        "write",
+                        index + origin.first_field(),
+                        "string",
+                        Some(arg),
+                    )));
                 }
                 Ok(vec![Value::Userdata(*id)])
             }

@@ -12,6 +12,7 @@ from textwrap import dedent, indent
 ROOT = Path(__file__).resolve().parents[1]
 KERNELS = [
     ("debug", "debug_indices", "debug_integer"),
+    ("debug", "debug_indices", "upvalue_replacement"),
     ("locals", "debug_indices", "temporary"),
     ("ops", "fragments/registration", "truth"),
     ("vm", "fragments/registration", "needs_close"),
@@ -28,6 +29,8 @@ KERNELS = [
     ("storage", "deferred", "fast_placement"),
     ("diagnostics", "fragments/retry", "next_handler_depth"),
     ("bytevm", "fragments/live_close", "rebind_closers"),
+    ("symbols", "writer", "writer_step"),
+    ("diagnostics", "redirect", "argument_position"),
     ("diagnostics", "redirect", "next_redirect"),
     ("vm", "fragments/ordinary", "begin_close_error"),
     ("vm", "fragments/ordinary", "record_close_success"),
@@ -1024,6 +1027,24 @@ def check(module, model, name):
                 or rust.count("if library && level == 0 && thread.is_none_or(|id| id == self.threads.current)") != 1
                 or rust.count("if !temporary(index, raw.len(), write, thread.is_some())") != 1):
             raise ValueError("review level-zero debug-library argument selection")
+    if name == "upvalue_replacement":
+        access = """            "debug.getupvalue" | "debug.setupvalue" => {
+                let replacement = if name == "debug.setupvalue" {
+                    Some(upvalue_replacement(args.len())
+                        .ok_or_else(|| self.argument_error(name, 3, "value expected"))?)
+                } else {
+                    None
+                };
+                let Some(up) = self.debug_upvalue(name, args, 0)? else { return Ok(vec![]); };
+                if let Some(index) = replacement {
+                    up.slot.replace(args[index].clone());
+                    up.label
+                } else {
+                    return Ok(vec![up.label, up.slot.borrow().clone()]);
+                }
+            }"""
+        if rust.count(access) != 1:
+            raise ValueError("review upvalue lookup and topmost assignment")
     if name == "debug_integer":
         locals_rs = (ROOT / "src/locals.rs").read_text(encoding="utf8")
         bindings = """        let active = proto
@@ -1070,15 +1091,63 @@ def check(module, model, name):
             slot.replace(v);"""
         if locals_rs.count(bindings) != 1 or locals_rs.count(address) != 1:
             raise ValueError("review debugger binding materialization and slot access")
+        coroutine = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
+        select_state = """        if id == self.current {
+            current
+        } else {
+            self.debug.entry(id).or_default()
+        }"""
+        frame = """        let state = if let Some(thread) = thread {
+            self.threads.debug_for(thread, &mut self.debug_state)
+        } else {
+            &mut self.debug_state
+        };
+        let Some(frame) = state.locals.iter_mut().rev().nth(level) else {
+            return Err(self.argument_error(function, first, "level out of range"));
+        };
+        frame.materialize();"""
+        varargs = "self.extra = extra.filter(|_| function.proto.flags & 1 != 0).cloned();"
+        if (coroutine.count(select_state) != 1 or locals_rs.count(frame) != 1
+                or locals_rs.count(varargs) != 1):
+            raise ValueError("review register frame and vararg visibility")
         narrowing = "(#[verifier::truncate] (n as i32)) as i64"
         if verus.count(narrowing) != 1:
             raise ValueError("review 32-bit debug argument truncation")
         verus = verus.replace(narrowing, "n as i32 as i64")
-        if (locals_rs.count("debug_integer(integer(&at(args, 1))?)") != 1
-                or locals_rs.count("usize::try_from(debug_integer(integer(&target)?))") != 1
+        checks = """        let early = if write { Some(number(0)?) } else { None };
+        let n = number(1)?;
+        let target = at(args, 0);
+        let index = usize::try_from(n.wrapping_sub(1)).unwrap_or(usize::MAX);
+        if !write {
+            if let Value::Function(id) = target {"""
+        depth = """        let level = match early {
+            Some(level) => level,
+            None => number(0)?,
+        };
+        let level = usize::try_from(level)
+            .map_err(|_| self.argument_error(function, first, "level out of range"))?;
+        // lua_getstack precedes luaL_checkany for the replacement.
+        if write && args.len() < 3 {
+            let depth = match thread {
+                Some(id) if id != self.threads.current => {
+                    self.threads.saved_debug(id).map_or(0, |s| s.locals.len())
+                }
+                _ => self.debug_state.locals.len(),
+            };
+            if level >= depth {
+                return Err(self.argument_error(function, first, "level out of range"));
+            }
+            return Err(self.argument_error(function, first + 2, "value expected"));
+        }
+        let replacement = write.then(|| args[2].clone());"""
+        if (locals_rs.count("self.debug_position(function, first + i, args.get(i))") != 1
+                or rust.count("integer(value).map(debug_integer)") != 1
+                or locals_rs.count(checks) != 1 or locals_rs.count(depth) != 1
+                or locals_rs.count("let first = 1 + usize::from(thread.is_some());") != 1
                 or rust.count("debug_integer(integer(&v)?)") != 1
-                or rust.count("debug_integer(integer(&at(args, 1))?).wrapping_sub(1)") != 3
-                or rust.count("debug_integer(integer(&at(args, 3))?).wrapping_sub(1)") != 1
+                or rust.count("self.debug_position(name, base + 2, args.get(base + 1))?") != 1
+                or rust.count("self.debug_upvalue(name, args, 0)?") != 3
+                or rust.count("self.debug_upvalue(name, args, 2)?") != 1
                 or rust.count("debug_integer(args.get(") != 2):
             raise ValueError("review debug-library index conversions")
     if name == "rebind_closers":

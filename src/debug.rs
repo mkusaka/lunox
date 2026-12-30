@@ -12,6 +12,19 @@ pub(super) fn debug_integer(n: i64) -> i64 {
     n as i32 as i64
 }
 
+// lua_setupvalue pops the topmost argument after checking that the
+// third argument exists. Additional arguments are therefore observable.
+fn upvalue_replacement(argc: usize) -> Option<usize> {
+    if argc < 3 { None } else { Some(argc - 1) }
+}
+
+struct DebugUpvalue {
+    function: usize,
+    index: usize,
+    label: Value,
+    slot: Slot,
+}
+
 #[derive(Default)]
 pub(super) struct UpvalueIds {
     entries: Vec<(std::rc::Weak<std::cell::RefCell<Value>>, u64)>,
@@ -101,13 +114,15 @@ pub(super) struct DebugState {
 // Defer line-table decoding to inspection. Most calls never ask for it.
 enum Position {
     Line(i64),
+    NativeTail(i64, bool),
+    AliasedTail(i64, Box<CallName>),
     Byte(std::rc::Rc<super::bytevm::ByteFn>, usize),
 }
 
 impl Position {
     fn line(&self) -> i64 {
         match self {
-            Self::Line(n) => *n,
+            Self::Line(n) | Self::NativeTail(n, _) | Self::AliasedTail(n, _) => *n,
             Self::Byte(f, pc) => {
                 let p = &f.proto;
                 let debug = &p.debug;
@@ -187,6 +202,70 @@ impl DebugState {
         self.positions.extend(frames.positions);
         self.locals.extend(frames.locals);
         self.names.extend(frames.names);
+    }
+
+    // A native tail call keeps the Lua caller alive. Keep its source
+    // position without changing the transfer path or the Flow payload.
+    // The usual module.field spelling needs no additional allocation.
+    pub(super) fn native_tail_site(&mut self, target: &Value, label: &str, kind: &'static str) {
+        let Some(pos) = self.positions.last_mut() else {
+            return;
+        };
+        let line = pos.line();
+        *pos = if let Value::Native(native) = target
+            && native.rsplit('.').next() == Some(label)
+        {
+            Position::NativeTail(line, kind == "method")
+        } else {
+            let site = (frame_name(Some(target), label), kind);
+            Position::AliasedTail(line, Box::new(site))
+        };
+    }
+
+    // luaL_argerror uses the lexical call site when available. Resolve
+    // register names only on failure, including native tail returns.
+    pub(super) fn argument_site<'a>(
+        &'a self,
+        fallback: &'a str,
+        redirected: bool,
+    ) -> (&'a str, bool) {
+        // Tail dispatch through __call reuses the caller's frame. Its
+        // position, not its own caller's name, identifies this call.
+        let position = if redirected
+            && matches!(
+                self.positions.last(),
+                Some(Position::Byte(_, _) | Position::AliasedTail(_, _))
+            ) {
+            self.positions.last()
+        } else {
+            if let Some(method) = self.method_name() {
+                return (method, method.len() <= crate::chunk::MAX_SHORT_STRING);
+            }
+            if let Some(Some((name, kind))) = self.names.last() {
+                return match *kind {
+                    "global" | "field" | "upvalue" | "local" => (name.as_ref(), false),
+                    _ => (fallback, false),
+                };
+            }
+            self.positions.iter().rev().nth(1)
+        };
+        match position {
+            Some(Position::AliasedTail(_, alias)) => (
+                alias.0.as_ref(),
+                alias.1 == "method" && alias.0.len() <= crate::chunk::MAX_SHORT_STRING,
+            ),
+            Some(Position::NativeTail(_, method)) => {
+                (fallback.rsplit('.').next().unwrap_or(fallback), *method)
+            }
+            Some(Position::Byte(f, pc)) => super::symbols::argument_site(&f.proto, *pc)
+                .and_then(|(key, kind)| {
+                    std::str::from_utf8(key)
+                        .ok()
+                        .map(|name| (name, kind == "method"))
+                })
+                .unwrap_or((fallback, false)),
+            _ => (fallback, false),
+        }
     }
 
     pub(super) fn method_name(&self) -> Option<&str> {
@@ -729,6 +808,47 @@ impl Lua {
         result
     }
 
+    pub(super) fn debug_position(
+        &self,
+        function: &str,
+        index: usize,
+        arg: Option<&Value>,
+    ) -> Result<i64> {
+        let Some(value) = arg else {
+            return Err(self.base_type_error(function, index, "number", None));
+        };
+        integer(value).map(debug_integer).map_err(|reason| {
+            if reason == "integer expected" {
+                self.base_type_error(function, index, "number", Some(value))
+            } else {
+                self.argument_error(function, index, &reason)
+            }
+        })
+    }
+
+    fn debug_upvalue(
+        &self,
+        name: &str,
+        args: &[Value],
+        base: usize,
+    ) -> Result<Option<DebugUpvalue>> {
+        let n = self.debug_position(name, base + 2, args.get(base + 1))?;
+        let index = n.wrapping_sub(1) as usize;
+        let id = match args.get(base) {
+            Some(Value::Function(id)) => *id,
+            Some(Value::Native(_)) => return Ok(None),
+            other => return Err(self.base_type_error(name, base + 1, "function", other)),
+        };
+        Ok(self
+            .upvalue_at(id, index)
+            .map(|(label, slot)| DebugUpvalue {
+                function: id,
+                index,
+                label,
+                slot,
+            }))
+    }
+
     fn upvalue_at(&self, id: usize, index: usize) -> Option<(Value, Slot)> {
         if let Some(f) = self.byte_functions.get(&id) {
             let name = f
@@ -1008,44 +1128,43 @@ impl Lua {
                 target => self.info(None,target,at(args,1))?,
             },
             "debug.upvalueid" => {
-                let index = debug_integer(integer(&at(args, 1))?).wrapping_sub(1) as usize;
-                let Value::Function(id) = first else {
-                    if matches!(first, Value::Native(_)) { return Ok(vec![Value::Nil]); }
-                    return Err("function expected".into());
-                };
-                let Some((_, slot)) = self.upvalue_at(id, index) else { return Ok(vec![Value::Nil]); };
-                self.upvalue_ids.get(&slot)?
+                let Some(up) = self.debug_upvalue(name, args, 0)? else { return Ok(vec![Value::Nil]); };
+                self.upvalue_ids.get(&up.slot)?
             }
             "debug.upvaluejoin" => {
-                let (Value::Function(dest), Value::Function(src)) = (first, at(args, 2))
-                    else { return Err("Lua function expected".into()); };
-                if self.callbacks.contains_key(&dest) || self.callbacks.contains_key(&src) {
-                    return Err("Lua function expected".into());
+                let dest = self.debug_upvalue(name, args, 0)?
+                    .ok_or_else(|| self.argument_error(name, 2, "invalid upvalue index"))?;
+                let src = self.debug_upvalue(name, args, 2)?
+                    .ok_or_else(|| self.argument_error(name, 4, "invalid upvalue index"))?;
+                for (id, position) in [(dest.function, 1), (src.function, 3)] {
+                    if self.callbacks.contains_key(&id) {
+                        return Err(self.argument_error(name, position, "Lua function expected"));
+                    }
                 }
-                let i = debug_integer(integer(&at(args, 1))?).wrapping_sub(1) as usize;
-                let j = debug_integer(integer(&at(args, 3))?).wrapping_sub(1) as usize;
-                let (name, _) = self.upvalue_at(dest, i).ok_or("invalid upvalue index")?;
-                let (_, slot) = self.upvalue_at(src, j).ok_or("invalid upvalue index")?;
-                if let Some(f) = self.byte_functions.get_mut(&dest) {
-                    std::rc::Rc::make_mut(f).upvalues[i] = slot;
+                if let Some(f) = self.byte_functions.get_mut(&dest.function) {
+                    std::rc::Rc::make_mut(f).upvalues[dest.index] = src.slot;
                 } else {
-                    let f = self.functions[dest].as_mut().ok_or("Lua function expected")?;
-                    let Value::Bytes(key) = name else { return Err("missing upvalue name".into()); };
+                    let f = self.functions[dest.function].as_mut().ok_or("Lua function expected")?;
+                    let Value::Bytes(key) = dest.label else { return Err("missing upvalue name".into()); };
                     let key = std::str::from_utf8(&key).map_err(|_| "invalid upvalue name")?;
-                    std::rc::Rc::make_mut(f).locals.insert(key.into(), slot);
+                    std::rc::Rc::make_mut(f).locals.insert(key.into(), src.slot);
                 }
                 return Ok(vec![]);
             }
             "debug.getupvalue" | "debug.setupvalue" => {
-                let Value::Function(id) = first else {
-                    if matches!(first, Value::Native(_)) { return Ok(vec![]); }
-                    return Err("function expected".into());
+                let replacement = if name == "debug.setupvalue" {
+                    Some(upvalue_replacement(args.len())
+                        .ok_or_else(|| self.argument_error(name, 3, "value expected"))?)
+                } else {
+                    None
                 };
-                let index = debug_integer(integer(&at(args, 1))?).wrapping_sub(1) as usize;
-                let Some((key, slot)) = self.upvalue_at(id, index) else { return Ok(vec![]); };
-                if name == "debug.getupvalue" { return Ok(vec![key, slot.borrow().clone()]); }
-                slot.replace(args.get(2).ok_or("missing upvalue")?.clone());
-                key
+                let Some(up) = self.debug_upvalue(name, args, 0)? else { return Ok(vec![]); };
+                if let Some(index) = replacement {
+                    up.slot.replace(args[index].clone());
+                    up.label
+                } else {
+                    return Ok(vec![up.label, up.slot.borrow().clone()]);
+                }
             }
             "debug.getregistry" => Value::Table(self.registry),
             "debug.sethook" | "debug.gethook" => {

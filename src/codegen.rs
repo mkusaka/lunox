@@ -1366,7 +1366,9 @@ impl Generator<'_> {
                 self.expr(obj, base + 1)?;
                 let k = self.constant(Constant::Bytes(key.as_bytes().to_vec().into()));
                 if key.len() <= crate::chunk::MAX_SHORT_STRING && short_constant(k) {
-                    self.emit("GETFIELD", base, base + 1, k)?;
+                    // Keep the receiver in A+1 and preserve method identity
+                    // for argument diagnostics, hooks and debug.getinfo.
+                    self.emit("SELF", base, base + 1, k)?;
                 } else {
                     self.load_index(base, k)?;
                     self.emit("GETTABLE", base, base + 1, base)?;

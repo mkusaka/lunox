@@ -205,8 +205,8 @@ and control flow through callbacks.
   non-reentrant.
   The [CBMC harness](../verification/host_bounds.c) checks reply sizes
   against C read buffers and progress of successful writes.
-  Writes to native files convert each argument immediately before writing
-  it. A short write returns the byte count across earlier arguments and
+  An invalid write argument leaves the valid prefix written on native
+  and named workspace files. A short native write returns the byte count across earlier arguments and
   the completed prefix of the failing argument as the fourth result.
   Line iterators expose their file, format count, auto-close flag and
   formats as C closure upvalues. Invalid formats are checked when reached,

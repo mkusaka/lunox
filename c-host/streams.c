@@ -29,6 +29,46 @@ static void check_description(lua_State *L) {
     lua_pop(L,1);
 }
 
+static void invalid_arguments(lua_State *L) {
+    static const struct { const char *call,*error; } cases[]={
+        {"io.stdout:read('?')","bad argument #1 to 'read' (invalid format)"},
+        {"io.stdout:read(false)","bad argument #1 to 'read' (string expected, got boolean)"},
+        {"f:read(1.5)","bad argument #1 to 'read' (number has no integer representation)"},
+        {"io.read('?')","bad argument #1 to 'read' (invalid format)"},
+        {"f:seek('bad')","bad argument #1 to 'seek' (invalid option 'bad')"},
+        {"f:seek(23)","bad argument #1 to 'seek' (invalid option '23')"},
+        {"f:seek({})","bad argument #1 to 'seek' (string expected, got table)"},
+        {"f:seek(nil,{})","bad argument #2 to 'seek' (number expected, got table)"},
+        {"io.stdout:setvbuf()","bad argument #1 to 'setvbuf' (string expected, got no value)"},
+        {"f:setvbuf(nil)","bad argument #1 to 'setvbuf' (string expected, got nil)"},
+        {"f:setvbuf('bad')","bad argument #1 to 'setvbuf' (invalid option 'bad')"},
+        {"f:setvbuf('line',1.5)","bad argument #2 to 'setvbuf' (number has no integer representation)"},
+        {"io.stdout:write({})","bad argument #1 to 'write' (string expected, got table)"},
+        {"io.write({})","bad argument #1 to 'write' (string expected, got table)"},
+        {"f:write({})","bad argument #1 to 'write' (string expected, got table)"},
+        {"io.stdin:seek(nil,'a')","bad argument #2 to 'seek' (number expected, got string)"}
+    };
+    run(L,"f=assert(io.tmpfile())");
+    for (size_t i=0;i<sizeof(cases)/sizeof(*cases);++i) {
+        char expected[180];
+        snprintf(expected,sizeof(expected),"stream:1: %s",cases[i].error);
+        const char *call=cases[i].call;
+        assert(luaL_loadbuffer(L,call,strlen(call),"=stream")==LUA_OK);
+        assert(lua_pcall(L,0,0,0)==LUA_ERRRUN);
+        const char *message=lua_tostring(L,-1);
+        if (!message || strcmp(message,expected)) {
+            fprintf(stderr,"%s returned %s, expected %s\n",call,message ? message : "(null)",expected);
+            assert(0);
+        }
+        lua_pop(L,1);
+    }
+    run(L,"assert(f:close()); f=nil; "
+          "local path=os.tmpname(); local f=assert(io.open(path,'w+b')); "
+          "assert(not pcall(f.write,f,'a',23,{},'later')); "
+          "assert(f:seek()==3 and f:seek('set')==0 and f:read('a')=='a23'); "
+          "assert(f:close()); assert(os.remove(path))");
+}
+
 static void line_boundaries(lua_State *L) {
     run(L,"local f=assert(io.tmpfile()); assert(f:setvbuf('no',math.mininteger)); "
           "assert(f:write('ok')); assert(f:close()); "
@@ -551,6 +591,7 @@ int main(int argc,char **argv) {
     assert(lua_tointeger(L,-1)==EBADF && !strcmp(lua_tostring(L,-2),strerror(EBADF)));
     lua_pop(L,2);
     clearerr(stdout);
+    invalid_arguments(L);
     line_boundaries(L);
     run(L,"return io.stderr");
     check_description(L);
