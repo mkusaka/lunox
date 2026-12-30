@@ -1849,5 +1849,145 @@ fn sweep_slice(work:&mut Vec<Object>,tables:&mut Vec<usize>,functions:&mut Vec<u
     }
     remaining
 }
+
+// The two arenas have the same identity policy. Their payload writes
+// differ, but each successful allocation takes the newest free slot or
+// appends precisely one slot if no identity is reusable.
+spec fn arena_id(functions:bool,id:usize) -> Object {
+    if functions { Object::Function(id) } else { Object::Table(id) }
+}
+
+spec fn pick(limit:usize,prior:Seq<usize>,id:usize,next:usize,rest:Seq<usize>) -> bool {
+    if prior.len()==0 {
+        id==limit && next==limit+1 && rest==prior
+    } else {
+        id==prior.last() && next==limit && rest==prior.drop_last()
+    }
+}
+
+fn allocate_id(limit:usize,free:&mut Vec<usize>) -> (out:(usize,usize))
+    requires old(free).len()>0 || limit<usize::MAX,
+    ensures pick(limit,old(free)@,out.0,out.1,final(free)@),
+{
+    if let Some(id)=free.pop() {
+        return (id,limit);
+    }
+    (limit,limit+1)
+}
+
+proof fn picked_fresh(limit:usize,prior:Seq<usize>,functions:bool,live:ISet<int>,
+                      id:usize,next:usize,rest:Seq<usize>)
+    requires
+        free_ok(limit,functions,live,prior),
+        pick(limit,prior,id,next,rest),
+        prior.len()==0 ==> !live.contains(label(arena_id(functions,limit))),
+    ensures
+        id<next, limit<=next, !live.contains(label(arena_id(functions,id))),
+        prior.len()>0 ==> prior.contains(id),
+        !rest.contains(id),
+        free_ok(next,functions,live,rest),
+        forall |j:usize| #[trigger] rest.contains(j)==(prior.contains(j) && j!=id),
+{
+    if prior.len()>0 {
+        assert(prior[prior.len()-1]==id);
+        assert(rest.push(id) =~= prior);
+        assert(!rest.contains(id)) by {
+            if rest.contains(id) {
+                let i=choose |i:int| 0<=i<rest.len() && rest[i]==id;
+                assert(i!=prior.len()-1);
+                assert(prior[i]==prior[prior.len()-1]);
+            }
+        }
+        assert(rest.no_duplicates()) by {
+            assert forall |i:int,j:int| 0<=i<rest.len() && 0<=j<rest.len() && i!=j
+                implies rest[i]!=rest[j] by { assert(prior[i]!=prior[j]); }
+        }
+        assert forall |i:int| 0<=i<rest.len() implies ({
+            let k=#[trigger] rest[i];
+            k<next && !live.contains(label(arena_id(functions,k)))
+        }) by {
+            assert(prior[i]==rest[i]);
+        }
+        assert forall |j:usize| #[trigger] rest.contains(j)==(prior.contains(j) && j!=id)
+            by { pushed(rest,id,j); }
+    }
+}
+
+proof fn reserve_identity(limit:usize,xs:Seq<usize>,functions:bool,live:ISet<int>,obj:Object)
+    requires free_ok(limit,functions,live,xs), !listed(xs,functions,obj),
+    ensures free_ok(limit,functions,live.insert(label(obj)),xs),
+{
+    assert forall |i:int| 0<=i<xs.len() implies ({
+        let id=#[trigger] xs[i];
+        let o=arena_id(functions,id);
+        id<limit && !live.insert(label(obj)).contains(label(o))
+    }) by {
+        let o=arena_id(functions,xs[i]);
+        assert(xs.contains(xs[i]));
+        assert(listed(xs,functions,o));
+        distinct_labels(o,obj);
+    }
+}
+
+proof fn reuse_during_sweep(t:usize,f:usize,a:Seq<usize>,b:Seq<usize>,work:Seq<Object>,
+                            live:ISet<int>,functions:bool,id:usize,next:usize,rest:Seq<usize>)
+    requires
+        work_partition(t,f,live,work,a,b),
+        free_ok(t,false,live,a),free_ok(f,true,live,b),
+        pick(if functions { f } else { t },if functions { b } else { a },id,next,rest),
+        functions && b.len()==0 ==> !live.contains(label(Object::Function(f))),
+        !functions && a.len()==0 ==> !live.contains(label(Object::Table(t))),
+    ensures ({
+        let obj=arena_id(functions,id);
+        let protected=live.insert(label(obj));
+        let nt=if functions { t } else { next };
+        let nf=if functions { next } else { f };
+        let na=if functions { a } else { rest };
+        let nb=if functions { rest } else { b };
+        &&& valid(nt,nf,obj) && !live.contains(label(obj)) && !work.contains(obj)
+        &&& !listed(na,false,obj) && !listed(nb,true,obj)
+        &&& free_ok(nt,false,protected,na) && free_ok(nf,true,protected,nb)
+        &&& work_partition(nt,nf,protected,work,na,nb)
+    }),
+{
+    let obj=arena_id(functions,id);
+    let protected=live.insert(label(obj));
+    let nt=if functions { t } else { next };
+    let nf=if functions { next } else { f };
+    let na=if functions { a } else { rest };
+    let nb=if functions { rest } else { b };
+    if functions { picked_fresh(f,b,true,live,id,next,rest); }
+    else { picked_fresh(t,a,false,live,id,next,rest); }
+    if work.contains(obj) {
+        let i=choose |i:int| 0<=i<work.len() && work[i]==obj;
+        assert(valid(t,f,work[i]));
+        if functions { assert(b.contains(id)); }
+        else { assert(a.contains(id)); }
+        assert(false);
+    }
+    reserve_identity(nt,na,false,live,obj);
+    reserve_identity(nf,nb,true,live,obj);
+    assert forall |i:int| 0<=i<work.len() implies valid(nt,nf,#[trigger] work[i]) by {
+        assert(valid(t,f,work[i]));
+        match work[i] {
+            Object::Table(_) => {}
+            Object::Function(_) => {}
+            Object::Thread(_) => {}
+        }
+    }
+    assert forall |o:Object| valid(nt,nf,o) implies #[trigger] work.contains(o)==(
+        !(o is Thread) && !listed(na,false,o) && !listed(nb,true,o)
+        && !protected.contains(label(o))) by {
+        if o!=obj {
+            distinct_labels(o,obj);
+            match o {
+                Object::Table(k) => { if !functions { assert(rest.contains(k)==(a.contains(k)&&k!=id)); } }
+                Object::Function(k) => { if functions { assert(rest.contains(k)==(b.contains(k)&&k!=id)); } }
+                Object::Thread(_) => {}
+            }
+            assert(valid(t,f,o));
+        }
+    }
+}
 }
 }

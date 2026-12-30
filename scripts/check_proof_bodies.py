@@ -389,6 +389,26 @@ def check(module, model, name):
     }"""
         if code.count(sweep) != 1:
             raise ValueError("sweep budget, cleanup or free-list transfer changed")
+        vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
+        table_alloc = """    fn alloc(&mut self) -> usize {
+        if let Some(id) = self.free_tables.pop() {
+            return id;
+        }
+        let id = self.tables.len();
+        self.tables.push(TableSlot::default());
+        id
+    }"""
+        function_alloc = """    fn alloc_function(&mut self, closure: Option<Rc<Closure>>) -> usize {
+        if let Some(id) = self.free_functions.pop() {
+            self.functions[id] = closure;
+            id
+        } else {
+            self.functions.push(closure);
+            self.functions.len() - 1
+        }
+    }"""
+        if vm.count(table_alloc) != 1 or vm.count(function_alloc) != 1:
+            raise ValueError("table or function arena reuse changed")
         coroutine = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
         trace = """    pub(super) fn trace(&self, id: usize, mut visit: impl FnMut(&Value)) {
         #[cfg(feature = "c-host")]
@@ -811,6 +831,37 @@ def check(module, model, name):
         if not methods[0].endswith(indent(excerpt, " " * 8) + "    }"):
             raise ValueError("review sparse compaction, insertion and revival against the model")
     if name == "migration_slot":
+        histogram = """        let mut counts = [0usize; usize::BITS as usize];
+        let mut record = |k: &Key| {
+            if let Some(i) = Self::offset(k).filter(|&i| i < growth::MAX_HINT) {
+                record_bucket(&mut counts, growth::bucket(i));
+            }
+        };
+        record(key);
+        for (k, v) in &self.sparse {
+            if *v != Value::Nil {
+                record(k);
+            }
+        }
+        let mut capacity = self.array.capacity();
+        let mut sparse = self.sparse.len() - self.holes + 1;
+        if counts.iter().any(|&n| n != 0) {
+            for (i, v) in self.array.iter().enumerate() {
+                if *v != Value::Nil && i < growth::MAX_HINT {
+                    record_bucket(&mut counts, growth::bucket(i));
+                }
+            }
+            (capacity, sparse) = growth::select_prefix(&counts, total);
+        }
+"""
+        if rust.count(histogram) != 1:
+            raise ValueError("review sparse, pending and array histogram inputs")
+        signature = "fn record_bucket(counts: &mut [usize], slot: usize)"
+        start = rust.index(signature)
+        body = rust[start:].split("\n}", 1)[0].split("{\n", 1)[1]
+        update = "// BEGIN BUCKET\n" + indent(body, "    ") + "\n        // END BUCKET"
+        if rust.count(signature) != 1 or verus.count(signature) != 1 or verus.count(update) != 1:
+            raise ValueError("record_bucket mismatch between storage and migration")
         marker = r"^// BEGIN MIGRATION\n(.*?)^// END MIGRATION$"
         blocks = re.findall(marker, verus, re.M | re.S)
         methods = re.findall(r"^    fn migrate\(.*?^    \}", rust, re.M | re.S)

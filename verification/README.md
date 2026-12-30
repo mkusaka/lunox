@@ -798,7 +798,16 @@ or one per function, clamped at zero. The last pop starts with positive
 credit, even when its own cost exceeds the original budget. A positive
 budget makes progress whenever work exists. The checker pins the
 production sweep dispatch. The model excludes table and
-closure metadata cleanup, peer disposal and concurrent changes to marks.
+closure metadata cleanup and peer disposal.
+
+`allocate_id` models the shared last-in, first-out rule of the table and
+function allocators. `reuse_during_sweep` proves that a successful pop
+or growth cannot select an unswept or live identity. Adding the new
+identity to the protected set leaves the pending worklist unchanged
+and preserves the partition and both free lists. Growth requires room
+for a slot and a new index outside the protected set. The source checker
+compares both allocator branches. The model concerns identity selection,
+not payload replacement or allocation failure.
 
 `finite_atomic` combines scheduling and both traversals on a finite,
 closed arena. It derives both stabilization indices and the
@@ -1437,11 +1446,18 @@ hint. This also covers no eligible prefix. `histogram_from_buckets`
 derives the prefix precondition from individual bucket populations.
 It accounts for large sparse offsets intentionally excluded beyond
 the hint limit, assuming the limit is on a bucket boundary, each
-bucket width is representable, and individual counts are correct. Debug assertions check the final
+bucket width is representable, and individual counts are correct.
+`empty_counts` and `tally_entry` establish this last condition by induction
+over individual arrivals, including nil entries and out-of-window keys.
+The checked Rust `record_bucket` write changes one count only. The
+increment is safe when the prior live count is below the machine limit.
+The induction assumes the selected slot matches the key window. Kani
+checks that mapping separately. The source checker pins the pending,
+sparse and array input loops. Debug assertions check the final
 bounds and cardinalities. The checker also compares the migration loop
 with the commented excerpt in the model for review. This assumes successful reservation and
-abstract map and vector operations. The Rust iterator, histogram
-accumulation and standard-library allocation internals remain outside
+abstract map and vector operations. The iterator order, branch that skips the array histogram when no
+new dense key is present, and allocator internals remain outside
 the proof.
 
 `chunk_read_fields_and_padding` checks every machine-word cursor, field

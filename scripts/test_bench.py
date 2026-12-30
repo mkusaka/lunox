@@ -57,6 +57,41 @@ Anonymous: 4 kB
         self.assertEqual(launch.resident_kib(data, "/bin/tool")["code"],
                          {"rss": 12, "private_dirty": 12, "anonymous": 4})
 
+    def test_present_code_uses_only_own_executable_pages(self):
+        import struct
+        data = """2000-5000 r-xp 001000 08:01 1 /bin/owned cli
+5000-6000 r--p 004000 08:01 1 /bin/owned cli
+6000-7000 r-xp 005000 08:01 1 /bin/other
+"""
+        present = 1 << 63
+        entries = (0, 0, present, 1 << 62, present, present, present)
+        pagemap = io.BytesIO(struct.pack("=7Q", *entries))
+        self.assertEqual(launch.present_code(data, "/bin/owned cli", pagemap, 4096), {1, 3})
+        with self.assertRaises(ValueError):
+            launch.present_code(data, "/bin/owned cli", io.BytesIO(), 4096)
+
+    def test_residency_clips_aliases_and_non_aligned_executable_segments(self):
+        headers = """LOAD 0x0 0x0 0x0 0x1000 0x1000 R 0x1000
+LOAD 0x1800 0x3800 0x3800 0x2000 0x2000 R E 0x1000"""
+        symbols = """0010 0020 t ignored
+3800 1000 T lunox::vm::gc::trace
+3800 1000 T lunox::vm::gc::alias
+4800 0800 t std::hidden::name
+5000 1000 t core::hidden::name
+"""
+        groups = launch.text_coverage(headers, symbols, {1, 3}, 4096)
+        self.assertEqual(groups, {
+            "lunox::vm::gc": {"total": 4096, "resident": 2048},
+            "std": {"total": 2048, "resident": 0},
+            "core": {"total": 2048, "resident": 2048},
+        })
+        self.assertEqual(launch.text_coverage(headers, "", set(), 4096), {})
+
+    def test_missing_page_permissions_keep_rss_available(self):
+        from pathlib import Path
+        with patch.object(Path, "open", side_effect=PermissionError):
+            self.assertIsNone(launch.resident_symbols(Path("tool"), "", Path("proc")))
+
     def test_unavailable_procfs(self):
         with patch.object(launch, "snapshot", side_effect=PermissionError):
             self.assertIsNone(launch.footprint(None))

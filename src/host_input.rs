@@ -1,7 +1,7 @@
 //! Read the embedding process's standard stream via bounded C requests.
 //! One byte of lookahead suffices for read(0) and the number scanner.
 use super::super::host_api::read_stdin;
-use super::{Format, NumberCursor, Value, Values, failure};
+use super::{Format, NumberCursor, Value};
 use std::io;
 
 fn input_count(goal: usize, done: usize) -> Option<i64> {
@@ -37,7 +37,7 @@ fn number() -> io::Result<Value> {
     Ok(result)
 }
 
-fn one(format: &Format) -> io::Result<Value> {
+pub(super) fn one(format: &Format) -> io::Result<Value> {
     if matches!(format, Format::Number) {
         return number();
     }
@@ -74,24 +74,4 @@ fn one(format: &Format) -> io::Result<Value> {
         }
     }
     Ok(Value::bytes(bytes))
-}
-
-pub(super) fn read(formats: &[Format]) -> Values {
-    let mut values = Vec::new();
-    for format in formats {
-        match one(format) {
-            Ok(Value::Nil) => {
-                values.push(Value::Nil);
-                break;
-            }
-            Ok(value) => values.push(value),
-            Err(error) => {
-                return failure(
-                    &error.to_string(),
-                    i64::from(error.raw_os_error().unwrap_or(5)),
-                );
-            }
-        }
-    }
-    values
 }

@@ -62,6 +62,12 @@ fn dense_run_stops_at_capacity_or_count() {
     }
 }
 
+#[inline]
+fn record_bucket(counts: &mut [usize], slot: usize) {
+    let next = counts[slot] + 1;
+    counts[slot] = next;
+}
+
 // Route live entries only after the destination reservation succeeds.
 #[inline]
 fn migration_slot(offset: Option<usize>, capacity: usize) -> Option<usize> {
@@ -394,7 +400,7 @@ impl Table {
         let mut counts = [0usize; usize::BITS as usize];
         let mut record = |k: &Key| {
             if let Some(i) = Self::offset(k).filter(|&i| i < growth::MAX_HINT) {
-                counts[growth::bucket(i)] += 1;
+                record_bucket(&mut counts, growth::bucket(i));
             }
         };
         record(key);
@@ -408,7 +414,7 @@ impl Table {
         if counts.iter().any(|&n| n != 0) {
             for (i, v) in self.array.iter().enumerate() {
                 if *v != Value::Nil && i < growth::MAX_HINT {
-                    counts[growth::bucket(i)] += 1;
+                    record_bucket(&mut counts, growth::bucket(i));
                 }
             }
             (capacity, sparse) = growth::select_prefix(&counts, total);

@@ -311,6 +311,79 @@ static void read_quotas(lua_State *L,Ledger *ledger) {
     }
 }
 
+/* Iterators expose the same callable C closure even on output streams.
+ * A later invalid format is reached only after a successful read. */
+static void line_closures(lua_State *L, Ledger *ledger, FILE *file) {
+    char data[156];
+    for (size_t i=0;i<3;i++) memset(data+i*52,(int)('a'+i),52);
+    assert(fwrite(data,1,sizeof(data),file)==sizeof(data));
+    assert(!fseek(file,0,SEEK_SET));
+    lua_getfield(L,2,"read");
+    lua_pushvalue(L,2);
+    lua_pushinteger(L,1);
+    lua_pushliteral(L,"?");
+    assert(lua_pcall(L,3,2,0)==LUA_ERRRUN && ftell(file)==1);
+    lua_pop(L,1);
+    assert(!fseek(file,0,SEEK_SET));
+    lua_CFunction next=NULL;
+    for (int stream=0;stream<3;stream++) {
+        if (stream) lua_getfield(L,1,stream==1?"stdout":"stderr");
+        int handle=lua_gettop(L);
+        for (int trial=0;trial<2;trial++) {
+            lua_getfield(L,handle,"lines");
+            lua_pushvalue(L,handle);
+            lua_pushinteger(L,52);
+            ledger->reject_tag=trial?0:LUA_TFUNCTION;
+            int status=lua_pcall(L,2,1,0);
+            ledger->reject_tag=0;
+            if (!trial) {
+                assert(status==LUA_ERRMEM);
+                lua_pop(L,1);
+            }
+            else assert(status==LUA_OK);
+        }
+        int iterator=handle+1;
+        assert(lua_iscfunction(L,iterator));
+        if (!stream) next=lua_tocfunction(L,iterator);
+        assert(next && next==lua_tocfunction(L,iterator));
+        assert(lua_getupvalue(L,iterator,1) && lua_rawequal(L,handle,-1));
+        assert(lua_getupvalue(L,iterator,2) && lua_tointeger(L,-1)==1);
+        assert(lua_getupvalue(L,iterator,3) && !lua_toboolean(L,-1));
+        assert(lua_getupvalue(L,iterator,4) && lua_tointeger(L,-1)==52);
+        if (!stream) lua_pushcclosure(L,next,4);
+        else lua_pop(L,6);
+    }
+    lua_pushvalue(L,3);
+    lua_call(L,0,1);
+    assert(lua_rawlen(L,-1)==52);
+    lua_pop(L,1);
+    lua_pushvalue(L,4);
+    lua_call(L,0,1);
+    ledger->reject=1;
+    size_t len;
+    const char *chunk=lua_tolstring(L,-1,&len);
+    assert(chunk && len==52 && !memcmp(chunk,data+52,len));
+    ledger->reject=0;
+    lua_pop(L,1);
+    lua_pushinteger(L,1);
+    assert(lua_setupvalue(L,4,4));
+    lua_call(L,0,1);
+    assert(!strcmp(lua_tostring(L,-1),"c"));
+    lua_pop(L,1);
+    lua_pushvalue(L,3);
+    lua_call(L,0,1);
+    assert(lua_rawlen(L,-1)==51);
+    lua_pop(L,1);
+    lua_call(L,0,LUA_MULTRET);
+    assert(lua_gettop(L)==2);
+    lua_getfield(L,2,"read");
+    lua_pushvalue(L,2);
+    lua_pushinteger(L,1);
+    lua_pushliteral(L,"?");
+    assert(lua_pcall(L,3,1,0)==LUA_OK && lua_isnil(L,3));
+    lua_pop(L,1);
+}
+
 static void io_quotas(void) {
     Ledger ledger={0};
     lua_State *L=lua_newstate(tracked_alloc,&ledger,1);
@@ -334,6 +407,7 @@ static void io_quotas(void) {
     assert(lua_pcall(L,0,1,0)==LUA_OK);
     luaL_Stream *stream=luaL_checkudata(L,-1,LUA_FILEHANDLE);
     assert(stream && stream->f && stream->closef);
+    line_closures(L,&ledger,stream->f);
     lua_settop(L,0);
     lua_gc(L,LUA_GCCOLLECT);
     lua_gc(L,LUA_GCCOLLECT);

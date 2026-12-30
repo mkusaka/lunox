@@ -1352,6 +1352,52 @@ mod tests {
     }
 
     #[test]
+    fn allocation_between_sweep_steps_never_reuses_pending_slots() {
+        let mut vm = Lua::new();
+        vm.collect_live();
+        // Drain any startup free lists so both arenas grow after reuse.
+        while !vm.free_tables.is_empty() {
+            let id = vm.alloc();
+            vm.roots.objects.push(Object::Table(id));
+        }
+        while !vm.free_functions.is_empty() {
+            let id = vm.alloc_function(None);
+            vm.roots.objects.push(Object::Function(id));
+        }
+        let pending = vm.alloc();
+        let table = vm.alloc();
+        let function = vm.alloc_function(None);
+        vm.mark_live(true);
+
+        vm.sweep(1);
+        let reused_fn = vm.alloc_function(None);
+        let grown_fn = vm.alloc_function(None);
+        assert_eq!(reused_fn, function);
+        assert_eq!(grown_fn, function + 1);
+
+        vm.sweep(1);
+        let reused = vm.alloc();
+        let grown = vm.alloc();
+        assert_eq!(reused, table);
+        assert_eq!(grown, table + 1);
+        assert!(vm.collector.work == [Object::Table(pending)]);
+        vm.set(reused, Key::Int(1), Value::Function(reused_fn));
+        vm.set(grown, Key::Int(1), Value::Function(grown_fn));
+        vm.set(grown, Key::Int(2), Value::Table(reused));
+        vm.roots.objects.push(Object::Table(grown));
+
+        vm.sweep(usize::MAX);
+        assert_eq!(vm.free_tables, [pending]);
+        assert!(vm.free_functions.is_empty());
+        vm.collect_live();
+        assert_eq!(vm.free_tables, [pending]);
+        assert!(vm.free_functions.is_empty());
+        assert_eq!(vm.tables[reused].len(), 1);
+        assert_eq!(vm.tables[grown].len(), 2);
+        assert_eq!(vm.alloc(), pending);
+    }
+
+    #[test]
     fn unopened_tables_have_no_hidden_edges_and_keep_their_metatables() {
         let mut vm = Lua::new();
         vm.enable_os();

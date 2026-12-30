@@ -126,6 +126,90 @@ def resident_kib(smaps, executable):
     return groups if "code" in groups else None
 
 
+def present_code(smaps, executable, pagemap, page_size):
+    """File page indices present in our own child's executable mappings."""
+    import struct
+    pages = set()
+    for line in smaps.splitlines():
+        if not re.match(r"^[0-9a-f]+-[0-9a-f]+ ", line):
+            continue
+        row = line.split(None, 5)
+        if len(row) != 6 or row[5] != executable or "x" not in row[1]:
+            continue
+        start, end = (int(value, 16) for value in row[0].split("-"))
+        offset = int(row[2], 16) // page_size
+        pagemap.seek(8 * (start // page_size))
+        size = 8 * ((end - start) // page_size)
+        data = pagemap.read(size)
+        if len(data) != size:
+            raise ValueError("incomplete pagemap")
+        for i, (entry,) in enumerate(struct.iter_unpack("=Q", data)):
+            if entry >> 63:
+                pages.add(offset + i)
+    return pages
+
+
+def symbol_group(name):
+    # Publish only module names, never addresses, hashes, paths or raw symbols.
+    module = re.search(r"\blunox::(?:vm::)?([a-z_][a-z0-9_]*)::", name)
+    if module:
+        return module[0].removesuffix("::")
+    for prefix in ("lunox", "std", "core", "alloc", "signal_hook", "signal_hook_registry"):
+        if name.startswith(prefix + "::"):
+            return prefix
+    return "other"
+
+
+def text_coverage(headers, symbols, pages, page_size):
+    """Resident symbol bytes including fault-around, not an execution trace."""
+    segments = []
+    for line in headers.splitlines():
+        row = line.split()
+        if row and row[0] == "LOAD" and "E" in row[6:-1]:
+            segments.append(tuple(int(row[i], 16) for i in (1, 2, 5)))
+    groups = {}
+    # nm -n returns increasing virtual addresses. Clip aliases (including
+    # identical code folding) so one byte never contributes twice.
+    covered = 0
+    for line in symbols.splitlines():
+        row = line.split(None, 3)
+        if len(row) != 4 or row[2] not in ("t", "T", "w", "W"):
+            continue
+        address, size = (int(word, 16) for word in row[:2])
+        for offset, base, length in segments:
+            start = max(address, covered, base)
+            end = min(address + size, base + length)
+            if start >= end:
+                continue
+            covered = end
+            group = groups.setdefault(symbol_group(row[3]), {"total": 0, "resident": 0})
+            group["total"] += end - start
+            while start < end:
+                page, within = divmod(offset + start - base, page_size)
+                count = min(page_size - within, end - start)
+                if page in pages:
+                    group["resident"] += count
+                start += count
+    return groups
+
+
+def resident_symbols(path, smaps, proc):
+    try:
+        size = os.sysconf("SC_PAGE_SIZE")
+        with (proc / "pagemap").open("rb", buffering=0) as stream:
+            pages = present_code(smaps, str(path.resolve()), stream, size)
+        if not pages:
+            return None
+        opts = dict(text=True, errors="replace", stderr=subprocess.DEVNULL,
+                    env=dict(os.environ, LC_ALL="C"), timeout=10)
+        headers = subprocess.check_output(["readelf", "-Wl", path], **opts)
+        symbols = subprocess.check_output(["nm", "-nSC", "--defined-only", path], **opts)
+        return text_coverage(headers, symbols, pages, size) or None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        # Keep ordinary RSS totals if symbols or the presence bits are unavailable.
+        return None
+
+
 def snapshot(path, evaluate):
     """Hold a child at stdin, optionally after one completed -e chunk."""
     import select
@@ -143,7 +227,10 @@ def snapshot(path, evaluate):
             while time.monotonic() < deadline and child.poll() is None:
                 if re.search(r"^State:\s+S\b", (proc / "status").read_text(), re.M):
                     data = (proc / "smaps").read_text(errors="replace")
-                    return resident_kib(data, str(path.resolve()))
+                    groups = resident_kib(data, str(path.resolve()))
+                    if groups:
+                        groups["code"]["symbol_bytes"] = resident_symbols(path, data, proc)
+                    return groups
                 time.sleep(0.002)
             return None
         finally:

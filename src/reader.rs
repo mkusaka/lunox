@@ -266,23 +266,18 @@ enum Format {
     Number,
 }
 
-fn formats(args: &[Value]) -> Result<Vec<Format>> {
-    if args.is_empty() {
-        return Ok(vec![Format::Line(false)]);
+fn read_format(arg: &Value) -> Result<Format> {
+    match arg {
+        Value::Int(_) | Value::Float(_) => Ok(Format::Count(integer(arg)? as usize)),
+        Value::Bytes(text) => match text.strip_prefix(b"*").unwrap_or(text).first() {
+            Some(b'l') => Ok(Format::Line(false)),
+            Some(b'L') => Ok(Format::Line(true)),
+            Some(b'a') => Ok(Format::All),
+            Some(b'n') => Ok(Format::Number),
+            _ => Err("invalid format".into()),
+        },
+        _ => Err("string or integer expected".into()),
     }
-    args.iter()
-        .map(|arg| match arg {
-            Value::Int(_) | Value::Float(_) => Ok(Format::Count(integer(arg)? as usize)),
-            Value::Bytes(text) => match text.strip_prefix(b"*").unwrap_or(text).first() {
-                Some(b'l') => Ok(Format::Line(false)),
-                Some(b'L') => Ok(Format::Line(true)),
-                Some(b'a') => Ok(Format::All),
-                Some(b'n') => Ok(Format::Number),
-                _ => Err("invalid format".into()),
-            },
-            _ => Err("string or integer expected".into()),
-        })
-        .collect()
 }
 
 // Reserved output streams exist only in the opt-in memory workspace.
@@ -368,21 +363,28 @@ impl Cursor {
         Ok(())
     }
 
-    // A refused string allocation stops a Lua read before the next
-    // format consumes more input. C stdio calls bypass this step.
-    #[cfg(all(feature = "c-host", target_os = "linux"))]
-    fn read_checked(&mut self, formats: &[Format], vm: &mut Lua) -> Result<Values> {
+    // Validate only the format being consumed. A failed allocation, EOF
+    // or an I/O error stops the read before later formats are examined.
+    fn read_checked(
+        &mut self,
+        args: &[Value],
+        mut charge: impl FnMut(&Value) -> Result<()>,
+    ) -> Result<Values> {
         let mut values = Vec::new();
-        for format in formats {
-            let mut result = self.read(std::slice::from_ref(format));
-            for value in &result {
-                vm.host_string_result(value)?;
-            }
-            if matches!(result.as_slice(), [Value::Nil, _, ..]) {
-                return Ok(result);
-            }
-            let stop = result.first() == Some(&Value::Nil);
-            values.append(&mut result);
+        for i in 0..args.len().max(1) {
+            let format = args.get(i).map_or(Ok(Format::Line(false)), read_format)?;
+            let value = match self.read_one(format) {
+                Ok(value) => value,
+                Err(failure) => {
+                    for value in &failure {
+                        charge(value)?;
+                    }
+                    return Ok(failure);
+                }
+            };
+            charge(&value)?;
+            let stop = value == Value::Nil;
+            values.push(value);
             if stop {
                 break;
             }
@@ -390,40 +392,36 @@ impl Cursor {
         Ok(values)
     }
 
-    fn read(&mut self, formats: &[Format]) -> Values {
+    fn read_one(&mut self, format: Format) -> std::result::Result<Value, Values> {
         #[cfg(feature = "c-host")]
         if self.host_input {
-            return host_input::read(formats);
+            return host_input::one(&format).map_err(|error| {
+                failure(
+                    &error.to_string(),
+                    i64::from(error.raw_os_error().unwrap_or(5)),
+                )
+            });
         }
-        let mut results = Vec::new();
-        for format in formats {
-            let rest = self.data.get(self.position..).unwrap_or_default();
-            let value = match *format {
-                Format::All => {
-                    self.position += rest.len();
-                    Value::bytes(rest.to_vec())
-                }
-                _ if rest.is_empty() => Value::Nil,
-                Format::Count(count) => {
-                    let n = count.min(rest.len());
-                    self.position += n;
-                    Value::bytes(rest[..n].to_vec())
-                }
-                Format::Line(include_newline) => {
-                    let n = rest.iter().position(|&b| b == b'\n').unwrap_or(rest.len());
-                    let newline = n < rest.len();
-                    self.position += n + usize::from(newline);
-                    Value::bytes(rest[..n + usize::from(include_newline && newline)].to_vec())
-                }
-                Format::Number => self.number(),
-            };
-            let stop = value == Value::Nil;
-            results.push(value);
-            if stop {
-                break;
+        let rest = self.data.get(self.position..).unwrap_or_default();
+        Ok(match format {
+            Format::All => {
+                self.position += rest.len();
+                Value::bytes(rest.to_vec())
             }
-        }
-        results
+            _ if rest.is_empty() => Value::Nil,
+            Format::Count(count) => {
+                let n = count.min(rest.len());
+                self.position += n;
+                Value::bytes(rest[..n].to_vec())
+            }
+            Format::Line(include_newline) => {
+                let n = rest.iter().position(|&b| b == b'\n').unwrap_or(rest.len());
+                let newline = n < rest.len();
+                self.position += n + usize::from(newline);
+                Value::bytes(rest[..n + usize::from(include_newline && newline)].to_vec())
+            }
+            Format::Number => self.number(),
+        })
     }
 
     fn number(&mut self) -> Value {
@@ -860,12 +858,12 @@ impl Lua {
 
     fn read_lines(
         &mut self,
-        handle: Handle,
+        handle: Option<Handle>,
         args: &[Value],
         file: Value,
         auto: bool,
     ) -> Result<Values> {
-        if handle.borrow().is_none() {
+        if handle.as_ref().is_some_and(|h| h.borrow().is_none()) {
             return Err("file is already closed".into());
         }
         if args.len() > 250 {
@@ -895,17 +893,17 @@ impl Lua {
             self.callback_slots.insert(id, slots);
             return Ok(results);
         }
-        let formats = formats(args)?;
+        let formats = args.to_vec();
         self.callback_slots.insert(id, slots);
         self.callbacks.insert(
             id,
             super::Callback::Rust(Box::new(move |_| {
-                let mut file = handle.borrow_mut();
+                let mut file = handle.as_ref().ok_or("bad file descriptor")?.borrow_mut();
                 let cursor = file.as_mut().ok_or("file is already closed")?;
                 if !cursor.readable {
                     return Err("file not open for reading".into());
                 }
-                let values = cursor.read(&formats);
+                let values = cursor.read_checked(&formats, |_| Ok(()))?;
                 if values.first() == Some(&Value::Nil) {
                     if auto {
                         *file = None;
@@ -1244,12 +1242,7 @@ impl Lua {
                 "reader.flush" => return self.io_library("io.file.flush", args),
                 "reader.read" if stdout => return Ok(failure("bad file descriptor", 9)),
                 "reader.lines" if stdout => {
-                    let id = self.guest_function(None)?;
-                    self.callbacks.insert(
-                        id,
-                        super::Callback::Rust(Box::new(|_| Err("bad file descriptor".into()))),
-                    );
-                    return Ok(vec![Value::Function(id)]);
+                    return self.read_lines(None, &args[1..], value.clone(), false);
                 }
                 _ => {}
             }
@@ -1271,7 +1264,7 @@ impl Lua {
         let args = &args[1..];
         if matches!(name, "reader.lines" | "reader.auto_lines") {
             return self.read_lines(
-                handle,
+                Some(handle),
                 args,
                 Value::Userdata(*id),
                 name == "reader.auto_lines",
@@ -1393,14 +1386,13 @@ impl Lua {
                 Ok(vec![Value::Bool(true)])
             }
             "reader.read" if !cursor.readable => Ok(failure("file not open for reading", 9)),
-            "reader.read" => {
-                let formats = formats(args)?;
+            "reader.read" => cursor.read_checked(args, |_value| {
                 #[cfg(all(feature = "c-host", target_os = "linux"))]
-                if !_from_stdio && self.peer.as_ref().is_some_and(|peer| peer.custom_allocator) {
-                    return cursor.read_checked(&formats, self);
+                if !_from_stdio {
+                    self.host_string_result(_value)?;
                 }
-                Ok(cursor.read(&formats))
-            }
+                Ok(())
+            }),
             "reader.seek" => cursor.seek(args),
             "reader.write" if !cursor.writable => Ok(failure("file not open for writing", 9)),
             "reader.write" if cursor.sink.is_some() => {
@@ -1554,6 +1546,10 @@ mod tests {
             assert(f:read()=="A\0B")
             assert(f:read("a")=="last")
             assert(f:read(0)==nil and f:read("*a")=="")
+            assert(f:read(1,"?")==nil)
+            local iter = f:lines(1,"?")
+            assert(iter()==nil)
+            assert(f:seek("set")==0 and not pcall(iter) and f:seek()==1)
             assert(f:seek("end",-4) and f:read(2)=="la")
             assert(f:seek("cur",-1) and f:read(5)=="ast")
             assert(f:seek("set",0)==0 and f:read(1)==" ")

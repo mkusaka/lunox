@@ -516,4 +516,69 @@ proof fn histogram_from_buckets(h:Seq<usize>,src:Items,total:usize,limit:nat)
         assert(window(i+1,limit)==width(i));
     }
 }
+
+// One physical counter write. The Kani bucket check relates the index
+// to the zero-based prefix boundaries for every in-range machine offset.
+    fn record_bucket(counts: &mut [usize], slot: usize)
+        requires slot < old(counts)@.len(), old(counts)@[slot as int] < usize::MAX,
+        ensures
+            final(counts)@.len() == old(counts)@.len(),
+            forall |j:int| 0 <= j < old(counts)@.len() ==>
+                #[trigger] final(counts)@[j] == old(counts)@[j] +
+                    if j == slot { 1int } else { 0int },
+    {
+        // BEGIN BUCKET
+        let next = counts[slot] + 1;
+        counts[slot] = next;
+        // END BUCKET
+    }
+
+proof fn population_limit(src:Items,i:nat,limit:nat)
+    ensures population(src,i,limit) <= live(src),
+    decreases src.len(),
+{
+    if src.len() > 0 {
+        population_limit(src.drop_last(),i,limit);
+    }
+}
+
+proof fn empty_counts(h:Seq<usize>,limit:nat)
+    requires forall |j:int| 0<=j<h.len() ==> #[trigger] h[j] == 0,
+    ensures counted(h,Seq::empty(),limit),
+{
+    assert forall |i:nat| i<h.len() implies
+        #[trigger] population(Seq::<Entry>::empty(),i,limit)==h[i as int] by {}
+}
+
+// A tombstone or out-of-window key changes no count. For an eligible
+// live key, 'chosen' is the single slot supplied by growth::bucket.
+proof fn tally_entry(before:Seq<usize>,after:Seq<usize>,src:Items,
+                     entry:Entry,chosen:Option<usize>,limit:nat)
+    requires
+        counted(before,src,limit), live(src)<usize::MAX,
+        before.len()==after.len(),
+        chosen.is_some() ==> chosen.unwrap()<before.len(),
+        forall |i:nat| i<before.len() ==> (
+            (chosen.is_some() && chosen.unwrap()==i) <==>
+            (entry.1.is_some() && window(i,limit)<=entry.0<window(i+1,limit))),
+        forall |j:int| 0<=j<before.len() ==> #[trigger] after[j] == before[j]
+            + if chosen.is_some() && chosen.unwrap()==j { 1int } else { 0int },
+    ensures
+        counted(after,src.push(entry),limit),
+        chosen.is_some() ==> before[chosen.unwrap() as int] < usize::MAX,
+{
+    if chosen.is_some() {
+        let k=chosen.unwrap() as nat;
+        population_limit(src,k,limit);
+        assert(population(src,k,limit)==before[k as int]);
+    }
+    assert(src.push(entry).drop_last()==src);
+    assert(src.push(entry).last()==entry);
+    assert forall |i:nat| i<after.len() implies
+        #[trigger] population(src.push(entry),i,limit)==after[i as int] by {
+        assert(population(src,i,limit)==before[i as int]);
+        assert((chosen.is_some() && chosen.unwrap()==i) <==>
+            (entry.1.is_some() && window(i,limit)<=entry.0<window(i+1,limit)));
+    }
+}
 }
