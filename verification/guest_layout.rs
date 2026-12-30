@@ -566,12 +566,15 @@ fn charge_closures(seen:&mut BTreeSet<u64>,rows:&[Vec<u64>],Ghost(h):Ghost<Seq<u
             obeys_cmp::<u64>(),obeys_cmp_concrete_eq::<u64>(),
             btree_set_inv(seen),seen@==members(closures(rows@,h,i as nat).0),
             total==closures(rows@,h,i as nat).1,
-            total<=i*(32+48*(u64::MAX as int)),
+            // Every row is smaller than 2^70 bytes. Keeping the
+            // coefficient literal makes the running bound linear.
+            total<=i*1180591620717411303423int,
         decreases rows.len()-i,
     {
         let ghost history=closures(rows@,h,i as nat).0;
         let slots=&rows[i];
         let bytes=account_ordered(seen,slots.as_slice(),Ghost(history));
+        assert(bytes<=1180591620717411303423int);
         total+=bytes;
         assert(seen@==members(closures(rows@,h,(i+1) as nat).0));
         assert(total==closures(rows@,h,(i+1) as nat).1);
@@ -596,11 +599,11 @@ fn callbacks(slots:&[usize]) -> (out:u128)
     while i<slots.len()
         invariant
             usize::MAX<=u64::MAX,i<=slots.len()<=288230376151711744int,
-            total==callback_cost(slots@,i as nat),total<=i*(32+16*(u64::MAX as int)),
+            total==callback_cost(slots@,i as nat),total<=i*1180591620717411303423int,
         decreases slots.len()-i,
     {
         let bytes=closure_bytes(true,slots[i]);
-        assert(bytes<=32+16*(u64::MAX as int));
+        assert(bytes<=1180591620717411303423int);
         total+=bytes;
         assert(total==callback_cost(slots@,(i+1) as nat));
         i+=1;
@@ -631,10 +634,15 @@ pub(crate) fn function_census(root:Option<u64>,locals:&[Vec<u64>],upvalues:&[Vec
 {
     let mut seen=BTreeSet::<u64>::new();
     assert(btree_set_inv(&seen));
+    assert(seen@==Set::<u64>::empty());
+    assert(members(Seq::<u64>::empty())==Set::<u64>::empty());
     if let Some(id)=root {
         seen.insert(id);
+        assert(seen@==Set::<u64>::empty().insert(id));
         assert(seq![id].last()==id);
         assert(seq![id].drop_last() =~= Seq::<u64>::empty());
+        assert(members(seq![id].drop_last())==Set::<u64>::empty());
+        assert(members(seq![id])==members(seq![id].drop_last()).insert(id));
         assert(seen@==members(seq![id]));
     }
     let ghost initial=environment(root);

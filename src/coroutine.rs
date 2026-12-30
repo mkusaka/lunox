@@ -1300,19 +1300,19 @@ impl Lua {
     ) -> Result<Option<Value>> {
         if !remote_main && id == self.threads.current {
             if id == 0 {
-                return Err("cannot close main thread".into());
+                return Err(self.caller_location("cannot close main thread".into()));
             }
             self.threads.self_close = Some(id);
             return Err("coroutine closed itself".into());
         }
         if !remote_main && id == 0 {
-            return Err("cannot close a normal coroutine".into());
+            return Err(self.caller_location("cannot close a normal coroutine".into()));
         }
         if matches!(self.threads.states.get(&id), Some(State::Active)) {
-            return Err(format!(
+            return Err(self.caller_location(format!(
                 "cannot close a {} coroutine",
                 self.threads.status(id)
-            ));
+            )));
         }
         let (mut stack, outcome) = match self.threads.states.insert(id, State::Active) {
             Some(State::Suspended(stack)) => (stack, Ok(())),
@@ -1572,10 +1572,14 @@ impl Lua {
                 }));
             }
             "coroutine.create" | "coroutine.wrap" => {
-                let Some(target @ (Value::Function(_) | Value::Native(_))) =
-                    args.into_iter().next()
-                else {
-                    return Err("function expected".into());
+                let target = args.into_iter().next();
+                let Some(target @ (Value::Function(_) | Value::Native(_))) = target else {
+                    return Err(self.caller_location(self.base_type_error(
+                        name,
+                        1,
+                        "function",
+                        target.as_ref(),
+                    )));
                 };
                 self.test_alloc(size_of::<State>())?;
                 self.threads.next = self.threads.next.checked_add(1).ok_or("too many threads")?;
@@ -1599,7 +1603,12 @@ impl Lua {
             _ => {}
         }
         let Some(&Value::Thread(id)) = args.first() else {
-            return Err("thread expected".into());
+            return Err(self.caller_location(self.base_type_error(
+                name,
+                1,
+                "thread",
+                args.first(),
+            )));
         };
         match name {
             #[cfg(feature = "c-host")]
@@ -1661,6 +1670,66 @@ impl Lua {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coroutine_argument_locations() -> Result<()> {
+        for (source, detail) in [
+            (
+                "coroutine.create()",
+                "bad argument #1 to 'create' (function expected, got no value)",
+            ),
+            (
+                "coroutine.create(nil)",
+                "bad argument #1 to 'create' (function expected, got nil)",
+            ),
+            (
+                "coroutine.wrap(23)",
+                "bad argument #1 to 'wrap' (function expected, got number)",
+            ),
+            (
+                "coroutine.resume(false)",
+                "bad argument #1 to 'resume' (thread expected, got boolean)",
+            ),
+            (
+                "coroutine.isyieldable(nil)",
+                "bad argument #1 to 'isyieldable' (thread expected, got nil)",
+            ),
+            (
+                "coroutine.status()",
+                "bad argument #1 to 'status' (thread expected, got no value)",
+            ),
+            (
+                "coroutine.close({})",
+                "bad argument #1 to 'close' (thread expected, got table)",
+            ),
+            ("coroutine.close()", "cannot close main thread"),
+            (
+                "local t={x=coroutine.wrap};t:x()",
+                "calling 'x' on bad self (function expected, got table)",
+            ),
+            (
+                "local t=setmetatable({},{__name='sample',__call=coroutine.create});t()",
+                "bad extra argument #1 to 't' (function expected, got sample)",
+            ),
+            (
+                "local m=coroutine.running();local w=coroutine.wrap(function() coroutine.close(m) end); w()",
+                "stream:1: cannot close a normal coroutine",
+            ),
+        ] {
+            let expected = format!("stream:1: {detail}");
+            let source = source.as_bytes();
+            assert_eq!(
+                Lua::new()
+                    .run_script_named(source, &[], b"=stream")
+                    .unwrap_err(),
+                expected
+            );
+            let proto = crate::codegen::compile_chunk(source, b"=stream")?;
+            let image = crate::chunk::dump(&proto, false)?;
+            assert_eq!(Lua::new().run_bytecode(&image).unwrap_err(), expected);
+        }
+        Ok(())
+    }
 
     #[test]
     fn nested_yields_preserve_state_across_chunks() -> Result<()> {

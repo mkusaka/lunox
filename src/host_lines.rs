@@ -8,16 +8,9 @@ pub(super) const NAME: &str = "io.lines iterator";
 impl Lua {
     #[cfg(target_os = "linux")]
     pub(in crate::vm) fn host_line_iterator(&mut self, id: usize, slots: usize) -> Result<()> {
-        let index = self
-            .peer
-            .as_ref()
-            .ok_or("no host")?
-            .natives
-            .binary_search(&NAME)
-            .map_err(|_| "missing line iterator")?;
+        let handle = self.native_id(NAME)?;
         self.host_register_object(super::super::gc::Object::Function(id), [slots as u64, 1])?;
-        self.callbacks
-            .insert(id, Callback::Peer(-(index as i64 + 1)));
+        self.callbacks.insert(id, Callback::Peer(handle));
         Ok(())
     }
 
@@ -31,7 +24,7 @@ impl Lua {
         };
         let file = file.borrow().clone();
         if self.readers.file_type(&file) != Some("file") {
-            return Err(self.file_location("file is already closed".into()));
+            return Err(self.caller_location("file is already closed".into()));
         }
         let count = count(integer(&n.borrow())?)?;
         let formats = formats.get(..count).ok_or("missing line iterator format")?;
@@ -49,7 +42,9 @@ impl Lua {
             return Ok(result);
         }
         if let Some(message) = result.get(1) {
-            return Err(self.file_location(String::from_utf8_lossy(&render(message)).into_owned()));
+            return Err(
+                self.caller_location(String::from_utf8_lossy(&render(message)).into_owned())
+            );
         }
         if truth(&auto.borrow()) {
             self.read_io("reader.close", &args[..1])?;

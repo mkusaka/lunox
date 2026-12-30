@@ -261,13 +261,13 @@ impl Lua {
             return Ok(fallback);
         }
         let Some(v) = value else {
-            return Err(self.base_type_error(name, i + 1, "number", None));
+            return Err(self.caller_location(self.base_type_error(name, i + 1, "number", None)));
         };
         crate::stdlib::integer(v).map_err(|err| {
             if err == "integer expected" {
-                self.base_type_error(name, i + 1, "number", value)
+                self.caller_location(self.base_type_error(name, i + 1, "number", value))
             } else {
-                self.argument_error(name, i + 1, &err)
+                self.caller_location(self.argument_error(name, i + 1, &err))
             }
         })
     }
@@ -283,7 +283,7 @@ impl Lua {
         };
         for (v, n, event) in [(&source, 1, "__index"), (&dest, dest_arg, "__newindex")] {
             if !matches!(v, Value::Table(_)) && self.metamethod(v, event).is_none() {
-                return Err(self.base_type_error(name, n, "table", Some(v)));
+                return Err(self.caller_location(self.base_type_error(name, n, "table", Some(v))));
             }
         }
         let count = move_count(first, last, target).map_err(|arg| {
@@ -292,7 +292,7 @@ impl Lua {
             } else {
                 "destination wrap around"
             };
-            self.argument_error(name, usize::from(arg), reason)
+            self.caller_location(self.argument_error(name, usize::from(arg), reason))
         })?;
         if count != 0 {
             let span = count - 1;
@@ -365,7 +365,11 @@ impl Lua {
             let hash = self.sequence_index(name, &args, 1, Some(0))?;
             for (arg, hint) in [(1, array), (2, hash)] {
                 if !(0..=i64::from(i32::MAX)).contains(&hint) {
-                    return Err(self.argument_error(name, arg, "out of range"));
+                    return Err(self.caller_location(self.argument_error(
+                        name,
+                        arg,
+                        "out of range",
+                    )));
                 }
             }
             let id = self.guest_table()?;
@@ -395,7 +399,11 @@ impl Lua {
         }
         if name == "table.unpack" {
             let Some(source) = args.first().cloned() else {
-                return Err(self.argument_error(name, 1, "table expected, got no value"));
+                return Err(self.caller_location(self.argument_error(
+                    name,
+                    1,
+                    "table expected, got no value",
+                )));
             };
             // Lua 5.5 tunpack validates the sequence and evaluates its
             // length before either index, even for an explicit empty range.
@@ -404,7 +412,12 @@ impl Lua {
                     || (!matches!(source, Value::Bytes(_))
                         && self.metamethod(&source, "__len").is_none()))
             {
-                return Err(self.base_type_error(name, 1, "table", Some(&source)));
+                return Err(self.caller_location(self.base_type_error(
+                    name,
+                    1,
+                    "table",
+                    Some(&source),
+                )));
             }
             let len = self.sequence_length(&source)?;
             let start = self.sequence_index(name, &args, 1, Some(1))?;
@@ -467,7 +480,7 @@ impl Lua {
                     || (name != "table.concat"
                         && self.metamethod(&target, "__newindex").is_none())))
         {
-            return Err(self.base_type_error(name, 1, "table", args.first()));
+            return Err(self.caller_location(self.base_type_error(name, 1, "table", args.first())));
         }
         let len = self.sequence_length(&target)?;
         match name {
@@ -476,11 +489,20 @@ impl Lua {
                     return Ok(Vec::new());
                 }
                 if len >= i64::from(i32::MAX) {
-                    return Err(self.argument_error(name, 1, "array too big"));
+                    return Err(self.caller_location(self.argument_error(
+                        name,
+                        1,
+                        "array too big",
+                    )));
                 }
                 let cmp = at(&args, 1);
                 if !matches!(cmp, Value::Nil | Value::Function(_) | Value::Native(_)) {
-                    return Err(self.base_type_error(name, 2, "function", Some(&cmp)));
+                    return Err(self.caller_location(self.base_type_error(
+                        name,
+                        2,
+                        "function",
+                        Some(&cmp),
+                    )));
                 }
                 self.sort_range(&target, &cmp, 1, len as u32, 0)?;
                 Ok(Vec::new())
@@ -496,7 +518,11 @@ impl Lua {
                     _ => return Err("wrong number of arguments to 'insert'".into()),
                 };
                 if !sequence_position(pos, end, true) {
-                    return Err(self.argument_error(name, 2, "position out of bounds"));
+                    return Err(self.caller_location(self.argument_error(
+                        name,
+                        2,
+                        "position out of bounds",
+                    )));
                 }
                 let mut i = end;
                 while i > pos {
@@ -509,7 +535,11 @@ impl Lua {
             "table.remove" => {
                 let pos = self.sequence_index(name, &args, 1, Some(len))?;
                 if !sequence_position(pos, len, false) {
-                    return Err(self.argument_error(name, 2, "position out of bounds"));
+                    return Err(self.caller_location(self.argument_error(
+                        name,
+                        2,
+                        "position out of bounds",
+                    )));
                 }
                 let value = self.sequence_read(&target, pos)?;
                 for i in pos..len {
@@ -521,8 +551,9 @@ impl Lua {
             "table.concat" => {
                 let separator = match args.get(1) {
                     None | Some(Value::Nil) => std::borrow::Cow::Borrowed(&[][..]),
-                    Some(value) => as_string(value)
-                        .map_err(|_| self.base_type_error(name, 2, "string", Some(value)))?,
+                    Some(value) => as_string(value).map_err(|_| {
+                        self.caller_location(self.base_type_error(name, 2, "string", Some(value)))
+                    })?,
                 };
                 let start = self.sequence_index(name, &args, 2, Some(1))?;
                 let end = self.sequence_index(name, &args, 3, Some(len))?;

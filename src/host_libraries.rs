@@ -3,7 +3,55 @@
 use super::super::reader::stream_pair;
 use super::*;
 
+const SEARCHERS: [&str; 4] = [
+    "package.preloader",
+    "package.lua_searcher",
+    "package.native_searcher",
+    "package.root_searcher",
+];
+
+pub(super) fn package_entry(name: &str) -> bool {
+    name == "require" || SEARCHERS.contains(&name)
+}
+
 impl Lua {
+    fn package_function(&mut self, name: &str, table: usize) -> Result<Value> {
+        let function = self.alloc_function(None);
+        self.capture_native(function, name, Table(table))?;
+        Ok(Function(function))
+    }
+
+    // Every luaopen_package invocation captures its own export table.
+    // The preload and loaded caches are read from the registry at call time.
+    pub(super) fn call_package(
+        &mut self,
+        name: &str,
+        table: Value,
+        args: &[Value],
+    ) -> Result<Values> {
+        let module = self.module_name(name, args.first())?;
+        let result = match name {
+            "require" => {
+                self.roots.value(&table);
+                let loaded = self.lookup(Table(self.registry), bytes("_LOADED"))?;
+                self.require_from(table, loaded, module)?
+            }
+            "package.preloader" => {
+                let preload = self.lookup(Table(self.registry), bytes("_PRELOAD"))?;
+                let loader = self.lookup(preload, module.clone())?;
+                self.preload_result(module, loader)
+            }
+            "package.lua_searcher" => self.file_searcher_from(table, module)?,
+            "package.native_searcher" | "package.root_searcher" => {
+                self.native_searcher_from(table, module, name == "package.root_searcher")?
+            }
+            _ => return Err("unknown package entry".into()),
+        };
+        #[cfg(target_os = "linux")]
+        self.host_native_result(name, &result)?;
+        Ok(result)
+    }
+
     fn library_table(&mut self, fields: usize) -> Result<usize> {
         let id = self.guest_table()?;
         #[cfg(target_os = "linux")]
@@ -39,7 +87,7 @@ impl Lua {
         Ok(table)
     }
 
-    fn module_registry(&mut self, index: usize, field: &'static [u8]) -> Result<usize> {
+    fn module_registry(&mut self, field: &'static [u8]) -> Result<usize> {
         self.library_name(field)?;
         let table =
             if let Table(id) = self.lookup(Table(self.registry), Key::literal(field).value())? {
@@ -49,7 +97,7 @@ impl Lua {
                 self.assign(self.registry, Key::literal(field), Table(id))?;
                 id
             };
-        self.modules[index] = table;
+        self.roots.value(&Table(table));
         Ok(table)
     }
 
@@ -262,20 +310,24 @@ impl Lua {
                 self.set_raw_metatable(&bytes(""), Some(mt));
             }
             b"package" => {
-                let loaded = self.module_registry(2, b"_LOADED")?;
-                let preload = self.module_registry(1, b"_PRELOAD")?;
+                // Registry and global metamethods may collect during the open.
+                // Retain these tables only for the duration of this request.
+                self.roots.value(&Table(table));
+                let searchers = self.guest_table()?;
+                #[cfg(target_os = "linux")]
+                self.host_new_table(searchers, SEARCHERS.len(), 0)?;
+                self.tables[searchers].reserve(SEARCHERS.len(), 0)?;
+                for (i, name) in SEARCHERS.into_iter().enumerate() {
+                    let entry = self.package_function(name, table)?;
+                    self.checked_set(searchers, Key::Int(i as i64 + 1), entry)?;
+                }
+                self.checked_set(table, Key::literal(b"searchers"), Table(searchers))?;
+                let loaded = self.module_registry(b"_LOADED")?;
+                let preload = self.module_registry(b"_PRELOAD")?;
                 self.checked_set(table, Key::literal(b"loaded"), Table(loaded))?;
                 self.checked_set(table, Key::literal(b"preload"), Table(preload))?;
-                if let Table(original) = self.get_literal(template, b"searchers") {
-                    let searchers = self.copy_library(original)?;
-                    self.checked_set(table, Key::literal(b"searchers"), Table(searchers))?;
-                }
-                self.modules[0] = table;
-                self.assign_value(
-                    self.host_globals(),
-                    Key::literal(b"require"),
-                    Native("require"),
-                )?;
+                let require = self.package_function("require", table)?;
+                self.assign_value(self.host_globals(), Key::literal(b"require"), require)?;
             }
             #[cfg(target_os = "linux")]
             b"io" if CHANNEL.with(|ch| ch.get().is_some()) => {
@@ -301,12 +353,12 @@ impl Lua {
         // Even an empty selection creates PRELOAD. LOADED appears only
         // when the first module is required. Use the registry's current
         // tables so a C host may populate them before opening libraries.
-        self.module_registry(1, b"_PRELOAD")?;
+        self.module_registry(b"_PRELOAD")?;
         for (i, &name) in LIBRARIES.iter().enumerate() {
             if mask & (1 << i) == 0 {
                 continue;
             }
-            let loaded = self.module_registry(2, b"_LOADED")?;
+            let loaded = self.module_registry(b"_LOADED")?;
             self.library_name(name)?;
             let mut value = self.lookup(Table(loaded), Key::literal(name).value())?;
             if !truth(&value) {

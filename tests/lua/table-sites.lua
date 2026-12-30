@@ -301,4 +301,60 @@ end
 arithmetic(outer_stripped)
 assert(load(string.dump(arithmetic)))(outer_stripped)
 assert(load(string.dump(arithmetic,true)))(true)
+
+-- All three names render identically after lossy UTF-8 conversion.
+-- The active frame owns the raw bytes even when a handler calls Lua.
+local function aliases()
+    local t={["a\255"]=table.move,["a\254"]=table.move,["a\239\191\189"]=table.move}
+    local function first() return t["a\255"]({},false) end
+    local function second() return t["a\254"]({},false) end
+    local function valid() return t["a\239\191\189"]({},false) end
+    local function label(ok,msg)
+        assert(not ok and type(msg)=="string",msg)
+        return msg:match("bad argument #2 to 'a(.-)'")
+    end
+    local function handler(msg)
+        assert(label(pcall(second))=="\254")
+        return msg
+    end
+    for suffix,f in pairs({["\255"]=first,["\254"]=second,["\239\191\189"]=valid}) do
+        assert(label(pcall(f))==suffix)
+        assert(label(xpcall(f,handler))==suffix)
+        assert(label(coroutine.resume(coroutine.create(f)))==suffix)
+    end
+    local hook
+    debug.sethook(function()
+        if not hook then hook=label(pcall(first)) end
+    end,"c")
+    local actual=label(pcall(valid))
+    debug.sethook()
+    assert(hook=="\255" and actual=="\239\191\189")
+    local closed
+    local function withclose()
+        local obj <close> = setmetatable({},{__close=function(_,err)
+            closed=label(false,err)
+            assert(label(pcall(second))=="\254")
+        end})
+        first()
+    end
+    assert(label(pcall(withclose))=="\255" and closed=="\255")
+end
+aliases()
+assert(load(string.dump(aliases)))()
+
+-- A location and its alias can contain different invalid bytes.
+local function located(code,reason)
+    local f=assert(load(code,"=chunk\254"))
+    for _,call in ipairs({f,assert(load(string.dump(f)))}) do
+        local ok,msg=pcall(call)
+        assert(not ok and msg=="chunk\254:1: "..reason,msg)
+    end
+end
+located([[local t={["a\255"]=table.move} return t["a\255"]({},false)]],
+    "bad argument #2 to 'a\255' (number expected, got boolean)")
+located([[local t={["a\255"]=io.open} return t["a\255"]("unused","?")]],
+    "bad argument #2 to 'a\255' (invalid mode)")
+located([[local t={} return t["a\255"]()]],"attempt to call a nil value (field 'a\255')")
+located([[local t={} return t["a\255"].x]],"attempt to index a nil value (field 'a\255')")
+located([[local t={} return t["a\255"]+1]],"attempt to perform arithmetic on a nil value (field 'a\255')")
 print('table sites ok')

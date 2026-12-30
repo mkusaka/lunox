@@ -155,6 +155,12 @@ and control flow through callbacks.
   `__index` and `__newindex`. Mixed preload and load requests run in
   library mask order. An empty selection creates the preload table
   without installing the loaded-module table or standard output.
+  Each package opener creates five C closures. The four searchers and
+  global `require` each have their own upvalue holding the package table.
+  A subsequent opener leaves previous closures bound to their original
+  tables. A host can replace the table with `lua_setupvalue` or rebuild
+  a closure from its C entry and a table. Calls read the loaded and
+  preloaded module caches from the current registry.
   Each math opener creates separate random and seed closures sharing
   one 32-byte userdata. Each pair owns an independent stream. Once its
   address is exported, the adapter synchronizes the words on each call.

@@ -1660,6 +1660,51 @@ proof fn reader_root(r:&RootSnapshot,i:usize)
     decode_identity(table);
 }
 
+// A native wrapper captures its thread in the first callback cell. A
+// write during the call redirects future entries, while resume_target
+// keeps the originally selected thread in the explicit root list.
+proof fn host_wrapper_redirect<V>(
+    h:Heap, arena:ISet<int>, seen:Set<Object>, r:&RootSnapshot, f:usize,
+    active:usize, next:usize, cells:Map<usize,Value>, cell:usize, map:Map<usize,V>)
+    requires
+        gc_graph::completed(h,arena,object_code(),seen),
+        seen.contains(Object::Function(f)),
+        h.roots==mark_ids(root_objects(r)),
+        r.explicit@.contains(Object::Thread(active)),
+        cells.contains_key(cell), cells[cell]==Value::Thread(active),
+        strong_row(h,Object::Function(f),wrapper_slot(None)
+            +seq![cells.insert(cell,Value::Thread(next))[cell]]),
+    ensures
+        seen.contains(Object::Thread(active)),
+        seen.contains(Object::Thread(next)),
+        map.contains_key(active) ==> thread_filter(map,seen).contains_key(active)
+            && thread_filter(map,seen)[active]==map[active],
+        map.contains_key(next) ==> thread_filter(map,seen).contains_key(next)
+            && thread_filter(map,seen)[next]==map[next],
+        forall|other:usize| other!=cell && cells.contains_key(other) ==>
+            #[trigger] cells.insert(cell,Value::Thread(next))[other]==cells[other],
+{
+    let entry=Object::Thread(active);
+    let current=cells.insert(cell,Value::Thread(next));
+    assert(wrapper_slot(None)+seq![current[cell]] =~=
+           wrapper_slot(Some(next))+Seq::empty()+Seq::empty()+Seq::empty());
+    wrapped_entry(h,arena,seen,f,next,Seq::empty(),Seq::empty(),Seq::empty(),map);
+
+    let i=choose |i:int| 0<=i<r.explicit.len() && r.explicit@[i]==entry;
+    let j=r.exported.len()+i;
+    assert((r.exported@+r.explicit@)[j]==entry);
+    assert(before_readers(r)[j]==entry);
+    let fixed=reader_prefix(before_readers(r),r.readers);
+    assert(fixed[j]==entry);
+    assert(root_objects(r)[j]==entry);
+    assert(root_objects(r).contains(entry));
+    decode_identity(entry);
+    assert(h.roots.contains(label(entry)));
+    assert(gc_graph::reachable(h).contains(label(entry)));
+    assert(seen.contains(entry));
+    thread_entry(map,seen,active);
+}
+
 proof fn deferred_root(r:&RootSnapshot,i:usize)
     requires r.deferred@.contains(i),
     ensures mark_ids(root_objects(r)).contains(label(Object::Table(i))),

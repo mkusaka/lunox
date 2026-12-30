@@ -29,10 +29,7 @@ impl Lua {
         };
         let peer = self.peer.as_mut().ok_or("no host")?;
         peer.objects.insert(state, (handle, SIZE, 0));
-        let index = peer
-            .natives
-            .binary_search(&NAME)
-            .map_err(|_| "missing pattern iterator")?;
+        let handle = self.native_id(NAME)?;
         let id = self.guest_function(None)?;
         self.host_register_object(super::super::gc::Object::Function(id), [3, 1])?;
         let iterator =
@@ -42,8 +39,7 @@ impl Lua {
             .unwrap()
             .patterns
             .insert(raw, Box::new(iterator));
-        self.callbacks
-            .insert(id, Callback::Peer(-(index as i64 + 1)));
+        self.callbacks.insert(id, Callback::Peer(handle));
         self.callback_slots.insert(
             id,
             vec![

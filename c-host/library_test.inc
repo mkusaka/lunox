@@ -646,7 +646,79 @@ static void metatable_capacity(void) {
     assert(!ledger.live);
 }
 
+static void package_closures(void) {
+    Ledger ledger={0};
+    lua_State *L=lua_newstate(tracked_alloc,&ledger,1);
+    assert(L);
+    luaL_openselectedlibs(L,LUA_GLIBK|LUA_LOADLIBK|LUA_DBLIBK,0);
+    assert(lua_getglobal(L,"package")==LUA_TTABLE);
+    assert(lua_getglobal(L,"require")==LUA_TFUNCTION);
+    lua_pushvalue(L,2);
+    lua_setglobal(L,"first_require");
+    lua_pushcfunction(L,luaopen_package);
+    ledger.reject_tag=LUA_TFUNCTION;
+    assert(lua_pcall(L,0,1,0)==LUA_ERRMEM);
+    ledger.reject_tag=0;
+    lua_pop(L,1);
+    assert(lua_getglobal(L,"require")==LUA_TFUNCTION && lua_rawequal(L,2,-1));
+    lua_pop(L,1);
+    assert(luaopen_package(L)==1 && !lua_rawequal(L,1,3));
+    assert(lua_getglobal(L,"require")==LUA_TFUNCTION && !lua_rawequal(L,2,4));
+    lua_pushvalue(L,3);
+    lua_setglobal(L,"second");
+    assert(lua_getfield(L,1,"searchers")==LUA_TTABLE);
+    assert(lua_getfield(L,3,"searchers")==LUA_TTABLE && !lua_rawequal(L,5,6));
+    for (int i=0;i<=4;++i) {
+        if (!i) {lua_pushvalue(L,2);lua_pushvalue(L,4);}
+        else {lua_rawgeti(L,5,i);lua_rawgeti(L,6,i);}
+        lua_CFunction entry=lua_tocfunction(L,7);
+        assert(entry && entry==lua_tocfunction(L,8) && !lua_rawequal(L,7,8));
+        assert(lua_upvalueid(L,7,1)!=lua_upvalueid(L,8,1));
+        assert(!lua_getupvalue(L,7,2));
+        const char *name=lua_getupvalue(L,7,1);
+        assert(name && !*name && lua_rawequal(L,1,-1));
+        lua_pushcclosure(L,entry,1);
+        assert(lua_upvalueid(L,7,1)!=lua_upvalueid(L,9,1));
+        if (i==0) lua_setglobal(L,"alias_require");
+        else if (i==2) lua_setglobal(L,"alias_search");
+        else lua_pop(L,1);
+        assert(lua_getupvalue(L,8,1) && lua_rawequal(L,3,-1));
+        assert(lua_setupvalue(L,7,1));
+        lua_pop(L,2);
+    }
+    lua_settop(L,0);
+    lua_gc(L,LUA_GCCOLLECT);
+    assert(luaL_dostring(L,
+        "package.path='A?Z'; second.path='B?Z'; second.cpath='C?Z'; "
+        "local s=package.searchers; assert(s[2]('m')==[[no file 'BmZ']]); "
+        "assert(alias_search('m')==[[no file 'AmZ']]); "
+        "assert(s[3]('m')==[[no file 'CmZ']]); assert(s[4]('m.n')==[[no file 'CmZ']]); "
+        "local registry=debug.getregistry(); local loaded,preload={},{}; "
+        "registry._LOADED=loaded; registry._PRELOAD=preload; "
+        "preload.x=function(name,data) assert(name=='x' and data==':preload:'); return 23 end; "
+        "local value,where=alias_require('x'); assert(value==23 and where==':preload:'); "
+        "assert(loaded.x==23 and package.loaded.x==nil and first_require('x')==23); "
+        "local function search(k) return function(name,data) return k..name..data end,'!' end; "
+        "package.searchers={function() return search('a') end}; "
+        "second.searchers={function() return search('b') end}; "
+        "assert(first_require('u')=='bu!' and require('v')=='bv!' and alias_require('w')=='aw!'); "
+        "local weak=setmetatable({second},{__mode='v'}); "
+        "second=nil; first_require=nil; require=nil; s=nil; collectgarbage(); collectgarbage(); "
+        "assert(weak[1]==nil and alias_require('x')==23); "
+        "package.path='A?\\0B?'; assert(alias_search('m')==[[no file 'Am']]); "
+        "package.searchers={function(name) return preload[name] end}; "
+        "preload['42']=function(name) return name end; "
+        "assert(alias_require(42)=='42' and alias_require('42\\0tail')=='42'); "
+        "package.searchers={function() return 43 end,function() return '\\254a\\0b' end}; "
+        "local ok,err=pcall(alias_require,'z\\255'); "
+        "assert(not ok and err==[[module 'z]]..'\\255'..[[' not found:]]..'\\n\\t43\\n\\t\\254a')"
+    )==LUA_OK);
+    lua_close(L);
+    assert(!ledger.live);
+}
+
 static void fresh_library_quotas(void) {
+    package_closures();
     metatable_capacity();
     io_quotas();
     lua_State *ordinary=luaL_newstate();

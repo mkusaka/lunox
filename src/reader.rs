@@ -515,7 +515,7 @@ impl Cursor {
                         }
                         _ => vm.base_type_error(name, index, "string", Some(arg)),
                     };
-                    vm.file_location(detail)
+                    vm.caller_location(detail)
                 })?,
             };
             #[cfg(all(feature = "c-host", target_os = "linux"))]
@@ -1243,10 +1243,10 @@ impl Lua {
         auto: bool,
     ) -> Result<Values> {
         if handle.as_ref().is_some_and(|h| h.borrow().is_none()) {
-            return Err(self.file_location("attempt to use a closed file".into()));
+            return Err(self.caller_location("attempt to use a closed file".into()));
         }
         if args.len() > 250 {
-            return Err(self.file_location(self.argument_error(
+            return Err(self.caller_location(self.argument_error(
                 "lines",
                 252,
                 "too many arguments",
@@ -1312,7 +1312,7 @@ impl Lua {
         // In particular, denial must never truncate an existing file.
         let reserved = self.reserve_host_file()?;
         let Some(width) = file_mode(mode) else {
-            return Err(self.file_location(self.argument_error("open", 2, "invalid mode")));
+            return Err(self.caller_location(self.argument_error("open", 2, "invalid mode")));
         };
         let mode = &mode[..width];
         if self.readers.virtual_sinks
@@ -1443,9 +1443,9 @@ impl Lua {
                         if self.has_file_metatable(value)
                             && self.readers.file_type(value) == Some("closed file") =>
                     {
-                        self.file_location("attempt to use a closed file".into())
+                        self.caller_location("attempt to use a closed file".into())
                     }
-                    Some(value) => self.file_location(self.bad_argument(
+                    Some(value) => self.caller_location(self.bad_argument(
                         if output { "output" } else { "input" },
                         1,
                         "FILE*",
@@ -1547,14 +1547,6 @@ impl Lua {
         })
     }
 
-    #[cold]
-    pub(super) fn file_location(&self, message: String) -> String {
-        match self.error_location(1) {
-            Some(prefix) => format!("{}{message}", String::from_utf8_lossy(&prefix)),
-            None => message,
-        }
-    }
-
     #[cfg(all(feature = "c-host", target_os = "linux"))]
     fn native_control(&self, name: &str, fields: &[Value]) -> Result<(i64, i64)> {
         let request = if name == "seek" {
@@ -1574,7 +1566,7 @@ impl Lua {
                     Err(_) => self.base_type_error(name, 2, "string", fields.first()),
                 },
             };
-            self.file_location(message)
+            self.caller_location(message)
         })
     }
 
@@ -1636,7 +1628,7 @@ impl Lua {
                             number.as_slice()
                         }
                         _ => {
-                            return Err(self.file_location(self.base_type_error(
+                            return Err(self.caller_location(self.base_type_error(
                                 "write",
                                 index + origin.first_field(),
                                 "string",
@@ -1679,7 +1671,7 @@ impl Lua {
 
     fn io_string(&self, name: &str, index: usize, arg: Option<&Value>) -> Result<Vec<u8>> {
         filename(arg)
-            .map_err(|_| self.file_location(self.base_type_error(name, index, "string", arg)))
+            .map_err(|_| self.caller_location(self.base_type_error(name, index, "string", arg)))
     }
 
     pub(super) fn read_io(&mut self, name: &str, args: &[Value]) -> Result<Values> {
@@ -1754,7 +1746,7 @@ impl Lua {
                     } else {
                         "default input file is closed"
                     };
-                    return Err(self.file_location(message.into()));
+                    return Err(self.caller_location(message.into()));
                 }
                 let mut call = vec![file];
                 call.extend_from_slice(if is_lines {
@@ -1780,7 +1772,12 @@ impl Lua {
             args.first().filter(|value| self.has_file_metatable(value))
         else {
             let method = name.strip_prefix("reader.").unwrap_or(name);
-            return Err(self.file_location(self.base_type_error(method, 1, "FILE*", args.first())));
+            return Err(self.caller_location(self.base_type_error(
+                method,
+                1,
+                "FILE*",
+                args.first(),
+            )));
         };
         #[cfg(all(feature = "c-host", target_os = "linux"))]
         if name == "reader.describe"
@@ -1794,7 +1791,7 @@ impl Lua {
                 return if name == "reader.finish" {
                     Ok(Vec::new())
                 } else {
-                    Err(self.file_location("attempt to use a closed file".into()))
+                    Err(self.caller_location("attempt to use a closed file".into()))
                 };
             }
             if matches!(name, "reader.close" | "reader.finish") {
@@ -2003,7 +2000,7 @@ impl Lua {
         }
         let cursor = file
             .as_mut()
-            .ok_or_else(|| self.file_location("attempt to use a closed file".into()))?;
+            .ok_or_else(|| self.caller_location("attempt to use a closed file".into()))?;
         #[cfg(all(feature = "c-host", target_os = "linux"))]
         if let Some(Input::File(stream)) = cursor.host_input {
             let command = match name {
@@ -2100,7 +2097,7 @@ impl Lua {
                             return Ok(result);
                         }
                         _ => {
-                            return Err(self.file_location(self.base_type_error(
+                            return Err(self.caller_location(self.base_type_error(
                                 "write",
                                 index + origin.first_field(),
                                 "string",
@@ -2217,7 +2214,7 @@ impl Lua {
                     cursor.position = end;
                 }
                 if let Some((index, arg)) = invalid {
-                    return Err(self.file_location(self.base_type_error(
+                    return Err(self.caller_location(self.base_type_error(
                         "write",
                         index + origin.first_field(),
                         "string",

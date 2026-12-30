@@ -2985,17 +2985,17 @@ impl Lua {
         expected: &str,
         value: Option<&Value>,
     ) -> String {
-        let kind = match value {
-            None => "no value".to_owned(),
+        let mut detail = format!("{expected} expected, got ").into_bytes();
+        match value {
+            None => detail.extend_from_slice(b"no value"),
             Some(v) => match self.metamethod(v, "__name") {
                 Some(Value::Bytes(label)) => {
-                    String::from_utf8_lossy(label.split(|&b| b == 0).next().unwrap_or_default())
-                        .into_owned()
+                    detail.extend_from_slice(crate::stdlib::option_name(&label));
                 }
-                _ => self.diagnostic_type(v),
+                _ => detail.extend_from_slice(self.diagnostic_type(v).as_bytes()),
             },
-        };
-        self.argument_error(name, index, &format!("{expected} expected, got {kind}"))
+        }
+        self.argument_detail(name, index, &detail)
     }
 
     fn base_table(&self, name: &str, args: &[Value]) -> Result<usize> {
@@ -3224,15 +3224,22 @@ impl Lua {
                 ]);
             }
             "package.searchpath" => return self.search_path(args),
-            "package.lua_searcher" => return self.file_searcher(first),
-            "package.native_searcher" => return self.native_searcher(first, false),
-            "package.root_searcher" => return self.native_searcher(first, true),
+            "package.lua_searcher" | "package.native_searcher" | "package.root_searcher" => {
+                let module = self.module_name(name, args.first())?;
+                return if name == "package.lua_searcher" {
+                    self.file_searcher(module)
+                } else {
+                    self.native_searcher(module, name == "package.root_searcher")
+                };
+            }
             name if name.starts_with("os.") => return self.os_library(name, &args),
             name if name.starts_with("reader.") => return self.read_io(name, &args),
             "debug.debug" => return self.debug_console(),
             name if name.starts_with("debug.") => return self.debug_library(name, &args),
-            "require" => return self.require_module(first),
-            "package.preloader" => return Ok(self.preload_searcher(first)),
+            "require" => return self.require_module(self.module_name(name, args.first())?),
+            "package.preloader" => {
+                return Ok(self.preload_searcher(self.module_name(name, args.first())?));
+            }
             "string.sub" | "string.byte" => {
                 if !matches!(first, Value::Bytes(_)) {
                     return Err(self.bad_argument(name, 1, "string", &first));

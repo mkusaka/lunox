@@ -3196,6 +3196,43 @@ static int check_snapshot(lua_State *L) {
     return 0;
 }
 
+static int redirect_running_wrapper(lua_State *L) {
+    lua_getglobal(L,"redirect");
+    lua_getglobal(L,"replacement");
+    assert(lua_setupvalue(L,-2,1));
+    lua_pop(L,1);
+    lua_pushnil(L);
+    lua_setglobal(L,"replacement");
+    lua_gc(L,LUA_GCCOLLECT);
+    lua_getglobal(L,"seen");
+    assert(lua_rawgeti(L,-1,1)==LUA_TTHREAD && lua_tothread(L,-1)==L);
+    assert(lua_rawgeti(L,-2,2)==LUA_TTHREAD && lua_tothread(L,-1)!=L);
+    lua_pushinteger(L,11);
+    return 1;
+}
+
+static void wrapper_roots(void) {
+    lua_State *L=luaL_newstate();
+    assert(L);
+    luaL_openselectedlibs(L,LUA_GLIBK|LUA_COLIBK,0);
+    lua_pushcfunction(L,redirect_running_wrapper);
+    lua_setglobal(L,"rebind");
+    assert(!luaL_dostring(L,
+        "redirect=coroutine.wrap(rebind); "
+        "replacement=coroutine.create(function() return 22 end); "
+        "seen=setmetatable({[2]=replacement},{__mode='v'})"));
+    lua_getglobal(L,"seen");
+    lua_getglobal(L,"redirect");
+    assert(lua_getupvalue(L,-1,1));
+    lua_rawseti(L,-3,1);
+    lua_pop(L,2);
+    assert(!luaL_dostring(L,"assert(redirect()==11)"));
+    lua_gc(L,LUA_GCCOLLECT);
+    lua_gc(L,LUA_GCCOLLECT);
+    assert(!luaL_dostring(L,"assert(seen[1]==nil and seen[2]); assert(redirect()==22)"));
+    lua_close(L);
+}
+
 static void lua_thread_handles(lua_State *L, Ledger *state) {
     assert(!lua_gettop(L));
     luaL_requiref(L, LUA_COLIBNAME, luaopen_coroutine, 1);
@@ -4375,6 +4412,7 @@ static void alloc_test(void) {
     thread_lifetimes(L, &state);
     unreachable_threads(L, &state);
     lua_thread_handles(L, &state);
+    wrapper_roots();
     writer_boundaries(L, &state);
     dump_lifetimes(L, &state);
     object_lifetimes(L, &state);

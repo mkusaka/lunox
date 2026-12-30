@@ -246,17 +246,11 @@ impl Lua {
             };
             (name, kind)
         });
-        let message = if let Some(prefix) =
-            super::debug::statement_location(env, line).or_else(|| self.error_location(0))
-        {
-            if self.native_depth == NATIVE_LIMIT - 1 && self.debug_state.overflow_site.is_none() {
-                self.debug_state.overflow_site = Some(prefix.clone());
-            }
-            format!("{}{message}", String::from_utf8_lossy(&prefix))
-        } else {
-            message
-        };
-        self.operand_error(message, label)
+        let prefix = super::debug::statement_location(env, line).or_else(|| self.error_location(0));
+        if self.native_depth == NATIVE_LIMIT - 1 && self.debug_state.overflow_site.is_none() {
+            self.debug_state.overflow_site = prefix.clone();
+        }
+        self.operand_error(prefix, message, label)
     }
 
     // A lexical label is a Lua byte string read as a C string. Keep the
@@ -264,29 +258,32 @@ impl Lua {
     #[cold]
     pub(super) fn operand_error(
         &mut self,
+        prefix: Option<Vec<u8>>,
         message: String,
         label: Option<(&[u8], &'static str)>,
     ) -> String {
-        let Some((name, kind)) = label else {
+        let mut raw = prefix.unwrap_or_default();
+        let conversion = message == "number has no integer representation";
+        if let Some((name, kind)) = label
+            && (conversion || message.ends_with(" value"))
+        {
+            let (start, end) = if conversion {
+                message.split_at("number".len())
+            } else {
+                (message.as_str(), "")
+            };
+            raw.extend_from_slice(start.as_bytes());
+            raw.extend_from_slice(b" (");
+            raw.extend_from_slice(kind.as_bytes());
+            raw.extend_from_slice(b" '");
+            raw.extend_from_slice(crate::stdlib::option_name(name));
+            raw.extend_from_slice(b"')");
+            raw.extend_from_slice(end.as_bytes());
+        } else if raw.is_empty() {
             return message;
-        };
-        let (start, end) = if message.ends_with("number has no integer representation") {
-            message.split_at(message.len() - " has no integer representation".len())
-        } else if message.ends_with(" value") {
-            (message.as_str(), "")
         } else {
-            return message;
-        };
-        let raw = [
-            start.as_bytes(),
-            b" (",
-            kind.as_bytes(),
-            b" '",
-            crate::stdlib::option_name(name),
-            b"')",
-            end.as_bytes(),
-        ]
-        .concat();
+            raw.extend_from_slice(message.as_bytes());
+        }
         match String::from_utf8(raw) {
             Ok(text) => text,
             Err(error) => {
@@ -320,12 +317,24 @@ impl Lua {
         expected: &str,
         value: &Value,
     ) -> String {
-        let kind = self.diagnostic_type(value);
-        self.argument_error(name, index, &format!("{expected} expected, got {kind}"))
+        self.base_type_error(name, index, expected, Some(value))
+    }
+
+    #[cold]
+    pub(super) fn caller_location(&self, message: String) -> String {
+        match self.error_location(1) {
+            Some(prefix) => self.debug_state.located_argument(prefix, message),
+            None => message,
+        }
     }
 
     #[cold]
     pub(super) fn argument_error(&self, name: &str, index: usize, detail: &str) -> String {
+        self.argument_detail(name, index, detail.as_bytes())
+    }
+
+    #[cold]
+    pub(super) fn argument_detail(&self, name: &str, index: usize, detail: &[u8]) -> String {
         let extra = self
             .debug_state
             .locals
@@ -351,7 +360,7 @@ impl Lua {
         } else {
             message.extend_from_slice(b"' (");
         }
-        message.extend_from_slice(detail.as_bytes());
+        message.extend_from_slice(detail);
         message.push(b')');
         self.debug_state.argument_text(message)
     }

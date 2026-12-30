@@ -168,7 +168,7 @@ impl Lua {
             if !self.readers.host_streams.is_empty() && matches!(name, "io.write" | "io.flush") {
                 match self.default_stream(true, None)? {
                     Value::Userdata(id) => Some(id),
-                    _ => return Err(self.file_location("default output file is closed".into())),
+                    _ => return Err(self.caller_location("default output file is closed".into())),
                 }
             } else {
                 output
@@ -178,7 +178,7 @@ impl Lua {
         {
             let file = Value::Userdata(id);
             if self.readers.file_type(&file) == Some("closed file") {
-                return Err(self.file_location("default output file is closed".into()));
+                return Err(self.caller_location("default output file is closed".into()));
             }
             let mut call = vec![file];
             call.extend_from_slice(args);
@@ -218,7 +218,7 @@ impl Lua {
                 Some(value) if *value == stdout => bytes("file"),
                 Some(value) => self.readers.file_type(value).map_or(Value::Nil, bytes),
                 None => {
-                    return Err(self.file_location(self.argument_error(
+                    return Err(self.caller_location(self.argument_error(
                         "type",
                         1,
                         "value expected",

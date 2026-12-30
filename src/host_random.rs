@@ -38,21 +38,8 @@ impl Lua {
             },
         );
         for name in ["math.random", "math.randomseed"] {
-            let index = self
-                .peer
-                .as_ref()
-                .unwrap()
-                .natives
-                .binary_search(&name)
-                .map_err(|_| "missing math builtin")?;
             let id = self.alloc_function(None);
-            self.host_register_object(super::super::gc::Object::Function(id), [1, 1])?;
-            // Negative callback handles identify VM builtins. The same
-            // handle resolves to the same callable C address in all states.
-            self.callbacks
-                .insert(id, Callback::Peer(-(index as i64 + 1)));
-            self.callback_slots
-                .insert(id, vec![Rc::new(RefCell::new(Userdata(state)))]);
+            self.capture_native(id, name, Userdata(state))?;
             self.checked_set(table, Key::literal(&name.as_bytes()[5..]), Function(id))?;
         }
         Ok(())

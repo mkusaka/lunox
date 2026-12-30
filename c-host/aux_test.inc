@@ -20,6 +20,10 @@ static int aux_badtype(lua_State *L) {
     return luaL_typeerror(L, 1, "integer");
 }
 
+static int aux_binary_type(lua_State *L) {
+    return luaL_typeerror(L, 1, "integer");
+}
+
 static int aux_badself(lua_State *L) {
     return luaL_argerror(L, 1, "expected widget");
 }
@@ -80,6 +84,20 @@ static void aux_tail_calls(lua_State *L) {
     assert(luaL_loadbuffer(L, aliases, sizeof(aliases)-1, "=aux") == LUA_OK);
     lua_pushcfunction(L, aux_badself);
     assert(lua_pcall(L, 1, 0, 0) == LUA_OK);
+
+    /* Distinct non-UTF-8 bytes in the source, alias and __name must
+       survive luaL_where and luaL_typeerror through the same callback. */
+    const char detail[] =
+        "local t={['a\\254']=...};local arg=setmetatable({},{__name='x\\255y\\0z'}) "
+        "return t['a\\254'](arg)";
+    const char want[] = "chunk\375:1: bad argument #1 to 'a\376' (integer expected, got x\377y)";
+    assert(luaL_loadbuffer(L, detail, sizeof(detail)-1, "=chunk\375") == LUA_OK);
+    lua_pushcfunction(L, aux_binary_type);
+    assert(lua_pcall(L, 1, 0, 0) == LUA_ERRRUN);
+    size_t len;
+    const char *error = lua_tolstring(L, -1, &len);
+    assert(error && len == sizeof(want)-1 && !memcmp(want, error, len));
+    lua_pop(L, 1);
 }
 
 /* Replacing __call in the entry hook cannot redirect the in-flight call.

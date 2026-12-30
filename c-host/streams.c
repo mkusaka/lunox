@@ -46,6 +46,17 @@ static void numeric_lookahead(lua_State *L) {
 
 static void invalid_arguments(lua_State *L) {
     static const struct { const char *call,*error; } cases[]={
+        {"coroutine.create()","bad argument #1 to 'create' (function expected, got no value)"},
+        {"coroutine.create(nil)","bad argument #1 to 'create' (function expected, got nil)"},
+        {"coroutine.wrap(23)","bad argument #1 to 'wrap' (function expected, got number)"},
+        {"coroutine.resume(false)","bad argument #1 to 'resume' (thread expected, got boolean)"},
+        {"coroutine.isyieldable(nil)","bad argument #1 to 'isyieldable' (thread expected, got nil)"},
+        {"coroutine.status()","bad argument #1 to 'status' (thread expected, got no value)"},
+        {"coroutine.close({})","bad argument #1 to 'close' (thread expected, got table)"},
+        {"coroutine.close()","cannot close main thread"},
+        {"local t={x=coroutine.wrap};t:x()","calling 'x' on bad self (function expected, got table)"},
+        {"local t=setmetatable({},{__name='sample',__call=coroutine.create});t()","bad extra argument #1 to 't' (function expected, got sample)"},
+        {"local m=coroutine.running();local w=coroutine.wrap(function() coroutine.close(m) end); w()","stream:1: cannot close a normal coroutine"},
         {"f:lines('?')()","bad argument #2 to '?' (invalid format)"},
         {"local it=f:lines('?'); it()","bad argument #2 to 'it' (invalid format)"},
         {"local it=f:lines(false); it()","bad argument #2 to 'it' (string expected, got boolean)"},

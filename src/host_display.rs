@@ -5,14 +5,7 @@ use super::*;
 impl Lua {
     pub(super) fn host_cfunction(&self, value: &Value) -> Result<i64> {
         if let Native(name) = value {
-            let index = self
-                .peer
-                .as_ref()
-                .ok_or("no host")?
-                .natives
-                .binary_search(name)
-                .map_err(|_| "unknown builtin")?;
-            return Ok(-(index as i64 + 1));
+            return self.native_id(name);
         }
         if let Function(id) = value
             && let Some(Callback::Peer(handle)) = self.callbacks.get(id)

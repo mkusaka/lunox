@@ -282,6 +282,20 @@ impl DebugState {
         }
     }
 
+    // Both the chunk name and the function alias can contain arbitrary
+    // Lua bytes. Join them before rendering the Rust error text.
+    #[cold]
+    pub(super) fn located_argument(&self, mut prefix: Vec<u8>, message: String) -> String {
+        if let Some(raw) = self.argument_bytes.take()
+            && String::from_utf8_lossy(&raw) == message
+        {
+            prefix.extend_from_slice(&raw);
+        } else {
+            prefix.extend_from_slice(message.as_bytes());
+        }
+        self.argument_text(prefix)
+    }
+
     pub(super) fn push(&mut self, f: Value) {
         self.stack.push(f);
         self.positions.push(Position::Line(-1));
@@ -1005,7 +1019,35 @@ impl Lua {
         Some((crate::stdlib::option_name(name), kind))
     }
 
-    fn info(&mut self, thread: Option<usize>, target: Value, options: Value) -> Result<Value> {
+    fn info(&mut self, thread: Option<usize>, args: &[Value]) -> Result<Value> {
+        let offset = usize::from(thread.is_some());
+        let function = "debug.getinfo";
+        // luaL_optstring and the leading '>' check precede lua_getstack.
+        // Other invalid options are diagnosed only for an existing frame.
+        let converted;
+        let opts: &[u8] = match args.get(offset + 1) {
+            None | Some(Value::Nil) => b"flnSrtu",
+            Some(Value::Bytes(v)) => crate::stdlib::option_name(v),
+            Some(v @ (Value::Int(_) | Value::Float(_))) => {
+                converted = render(v);
+                &converted
+            }
+            value => {
+                return Err(self.caller_location(self.base_type_error(
+                    function,
+                    offset + 2,
+                    "string",
+                    value,
+                )));
+            }
+        };
+        if opts.first() == Some(&b'>') {
+            return Err(self.caller_location(self.argument_error(
+                function,
+                offset + 2,
+                "invalid option '>'",
+            )));
+        }
         let mut currentline = -1;
         let mut extraargs = 0;
         let mut tail_call = false;
@@ -1013,10 +1055,12 @@ impl Lua {
         let mut name = Value::Nil;
         let mut namewhat = "";
         let mut root_source = None;
-        let f = match target {
-            Value::Native(_) | Value::Function(_) => target,
-            v => {
-                let level = debug_integer(integer(&v)?);
+        let f = match args.get(offset) {
+            Some(target @ (Value::Native(_) | Value::Function(_))) => target.clone(),
+            target => {
+                let level = self
+                    .debug_position(function, offset + 1, target)
+                    .map_err(|err| self.caller_location(err))?;
                 let state = if let Some(id) = thread.filter(|id| *id != self.threads.current) {
                     let Some(state) = self.threads.saved_debug(id) else {
                         return Ok(Value::Nil);
@@ -1033,9 +1077,7 @@ impl Lua {
                 if *f == Value::Nil {
                     root_source = state.root_source.clone();
                 }
-                if matches!(&options, Value::Nil)
-                    || matches!(&options, Value::Bytes(opts) if crate::stdlib::option_name(opts).contains(&b'n'))
-                {
+                if opts.contains(&b'n') {
                     let index = state.stack.len() - 1 - level as usize;
                     if let Some((label, kind)) = self.inspected_name(state, index) {
                         name = Value::bytes(label.to_vec());
@@ -1056,13 +1098,12 @@ impl Lua {
                 f.clone()
             }
         };
-        let opts: &[u8] = match &options {
-            Value::Nil => b"flnSrtu",
-            Value::Bytes(v) => crate::stdlib::option_name(v),
-            _ => return Err("invalid debug options".into()),
-        };
         if !opts.iter().all(|b| b"flnSLrtu".contains(b)) {
-            return Err("invalid debug options".into());
+            return Err(self.caller_location(self.argument_error(
+                function,
+                offset + 2,
+                "invalid option",
+            )));
         }
         // Create a guest handle only when inspection requests the main
         // function. Subsequent inspections reuse the rooted stack entry.
@@ -1181,52 +1222,92 @@ impl Lua {
         Ok(Value::Table(id))
     }
 
+    fn debug_uservalue(&mut self, name: &str, args: &[Value]) -> Result<Values> {
+        let write = name == "debug.setuservalue";
+        // Check the optional integer even when the target is not userdata.
+        let position = if write { 3 } else { 2 };
+        let index = match args.get(position - 1) {
+            None | Some(Value::Nil) => 1,
+            arg => self
+                .debug_position(name, position, arg)
+                .map_err(|err| self.caller_location(err))?,
+        };
+        let Some(&Value::Userdata(id)) = args.first() else {
+            if write {
+                return Err(self.caller_location(self.base_type_error(
+                    name,
+                    1,
+                    "userdata",
+                    args.first(),
+                )));
+            }
+            return Ok(vec![Value::Nil]);
+        };
+        if write && args.len() < 2 {
+            return Err(self.caller_location(self.argument_error(name, 2, "value expected")));
+        }
+        if index <= 0 || self.test_user_slots(id).is_none_or(|n| index as usize > n) {
+            return Ok(vec![Value::Nil]);
+        }
+        if write {
+            self.set(id, Key::Int(index), args[1].clone());
+            Ok(vec![Value::Userdata(id)])
+        } else {
+            Ok(vec![self.get(id, Value::Int(index)), Value::Bool(true)])
+        }
+    }
+
     pub(super) fn debug_library(&mut self, name: &str, args: &[Value]) -> Result<Values> {
         let first = at(args, 0);
         let result = match name {
-            "debug.getlocal" | "debug.setlocal" => return self.debug_local(name=="debug.setlocal",args,true),
-            "debug.getuservalue" => {
-                if let Value::Userdata(id)=first && let Some(slots)=self.test_user_slots(id){
-                    let index=debug_integer(args.get(1).filter(|v| !matches!(v,Value::Nil)).map(integer).transpose()?.unwrap_or(1));
-                    if index>0 && index as usize<=slots{
-                        return Ok(vec![self.get(id,Value::Int(index)), Value::Bool(true)]);
-                    }
-                }
-                Value::Nil
+            "debug.getlocal" | "debug.setlocal" => {
+                return self.debug_local(name == "debug.setlocal", args, true);
             }
-            "debug.setuservalue" => match first {
-                Value::Userdata(id) => {
-                    let index=debug_integer(args.get(2).filter(|v| !matches!(v,Value::Nil)).map(integer).transpose()?.unwrap_or(1));
-                    if index>0 && self.test_user_slots(id).is_some_and(|n|index as usize<=n){
-                        self.set(id,Key::Int(index),at(args,1));
-                        first
-                    } else {Value::Nil}
-                },
-                Value::UpvalueId(_) => return Err("bad argument #1 to 'setuservalue' (full userdata expected, got light userdata)".into()),
-                _ => return Err(self.bad_argument("debug.setuservalue",1,"full userdata",&first)),
-            },
-            "debug.getmetatable" => self.raw_metatable(&first).map(Value::Table).unwrap_or(Value::Nil),
+            "debug.getuservalue" | "debug.setuservalue" => return self.debug_uservalue(name, args),
+            "debug.getmetatable" => {
+                if args.is_empty() {
+                    return Err(self.caller_location(self.argument_error(
+                        name,
+                        1,
+                        "value expected",
+                    )));
+                }
+                self.raw_metatable(&first)
+                    .map(Value::Table)
+                    .unwrap_or(Value::Nil)
+            }
             "debug.setmetatable" => {
                 let mt = match args.get(1) {
                     Some(Value::Nil) => None,
                     Some(Value::Table(mt)) => Some(*mt),
-                    _ => return Err("table or nil expected".into()),
+                    arg => {
+                        return Err(self.caller_location(self.base_type_error(
+                            name,
+                            2,
+                            "nil or table",
+                            arg,
+                        )));
+                    }
                 };
                 self.set_raw_metatable(&first, mt);
                 first
             }
             "debug.getinfo" => match first {
-                Value::Thread(id) => self.info(Some(id),at(args,1),at(args,2))?,
-                target => self.info(None,target,at(args,1))?,
+                Value::Thread(id) => self.info(Some(id), args)?,
+                _ => self.info(None, args)?,
             },
             "debug.upvalueid" => {
-                let Some(up) = self.debug_upvalue(name, args, 0)? else { return Ok(vec![Value::Nil]); };
+                let Some(up) = self.debug_upvalue(name, args, 0)? else {
+                    return Ok(vec![Value::Nil]);
+                };
                 self.upvalue_ids.get(&up.slot)?
             }
             "debug.upvaluejoin" => {
-                let dest = self.debug_upvalue(name, args, 0)?
+                let dest = self
+                    .debug_upvalue(name, args, 0)?
                     .ok_or_else(|| self.argument_error(name, 2, "invalid upvalue index"))?;
-                let src = self.debug_upvalue(name, args, 2)?
+                let src = self
+                    .debug_upvalue(name, args, 2)?
                     .ok_or_else(|| self.argument_error(name, 4, "invalid upvalue index"))?;
                 for (id, position) in [(dest.function, 1), (src.function, 3)] {
                     if self.callbacks.contains_key(&id) {
@@ -1237,8 +1318,12 @@ impl Lua {
                     std::rc::Rc::make_mut(f).upvalues[dest.index] = src.slot;
                     f.upvalues.clone()
                 } else {
-                    let f = self.functions[dest.function].as_mut().ok_or("Lua function expected")?;
-                    let Value::Bytes(key) = dest.label else { return Err("missing upvalue name".into()); };
+                    let f = self.functions[dest.function]
+                        .as_mut()
+                        .ok_or("Lua function expected")?;
+                    let Value::Bytes(key) = dest.label else {
+                        return Err("missing upvalue name".into());
+                    };
                     let key = std::str::from_utf8(&key).map_err(|_| "invalid upvalue name")?;
                     let mut slots = f.compile_frame()?.upvalues;
                     let Some(cell) = slots.get_mut(dest.index) else {
@@ -1253,12 +1338,16 @@ impl Lua {
             }
             "debug.getupvalue" | "debug.setupvalue" => {
                 let replacement = if name == "debug.setupvalue" {
-                    Some(upvalue_replacement(args.len())
-                        .ok_or_else(|| self.argument_error(name, 3, "value expected"))?)
+                    Some(
+                        upvalue_replacement(args.len())
+                            .ok_or_else(|| self.argument_error(name, 3, "value expected"))?,
+                    )
                 } else {
                     None
                 };
-                let Some(up) = self.debug_upvalue(name, args, 0)? else { return Ok(vec![]); };
+                let Some(up) = self.debug_upvalue(name, args, 0)? else {
+                    return Ok(vec![]);
+                };
                 if let Some(index) = replacement {
                     up.slot.replace(args[index].clone());
                     up.label
@@ -1268,59 +1357,77 @@ impl Lua {
             }
             "debug.getregistry" => Value::Table(self.registry),
             "debug.sethook" | "debug.gethook" => {
-                let first=if matches!(args.first(),Some(Value::Thread(_))) {2} else {1};
-                let (id,args)=match args {
-                    [Value::Thread(id),rest @ ..]=>(*id,rest),
-                    _=>(self.threads.current,args),
+                let first = if matches!(args.first(), Some(Value::Thread(_))) {
+                    2
+                } else {
+                    1
                 };
-                if name=="debug.gethook" {
-                    let f=self.hook_function(id);
-                    let state=self.threads.debug_for(id,&mut self.debug_state);
-                    if state.hook_token == 0 { return Ok(vec![Value::Nil]); }
-                    #[cfg(feature="c-host")]
-                    let f=if state.hook_token>0 {bytes("external hook")} else {f};
-                    let count=i64::from(state.hook_count);
-                    return Ok(vec![f,Value::bytes(state.mask.clone()),Value::Int(count)]);
+                let (id, args) = match args {
+                    [Value::Thread(id), rest @ ..] => (*id, rest),
+                    _ => (self.threads.current, args),
+                };
+                if name == "debug.gethook" {
+                    let f = self.hook_function(id);
+                    let state = self.threads.debug_for(id, &mut self.debug_state);
+                    if state.hook_token == 0 {
+                        return Ok(vec![Value::Nil]);
+                    }
+                    #[cfg(feature = "c-host")]
+                    let f = if state.hook_token > 0 {
+                        bytes("external hook")
+                    } else {
+                        f
+                    };
+                    let count = i64::from(state.hook_count);
+                    return Ok(vec![f, Value::bytes(state.mask.clone()), Value::Int(count)]);
                 }
-                let (f,mask,count)=match at(args,0) {
-                    Value::Nil=>(Value::Nil,0,0),
+                let (f, mask, count) = match at(args, 0) {
+                    Value::Nil => (Value::Nil, 0, 0),
                     f => {
                         // luaL_checkstring runs before the callback type check.
-                        let flags=match args.get(1) {
+                        let flags = match args.get(1) {
                             Some(Value::Bytes(mask)) => hook_flags(mask),
                             Some(Value::Int(_) | Value::Float(_)) => 0,
-                            Some(other) => return Err(self.bad_argument(name,first+1,"string",other)),
-                            None => return Err(self.argument_error(name,first+1,"string expected, got no value")),
+                            Some(other) => {
+                                return Err(self.bad_argument(name, first + 1, "string", other));
+                            }
+                            None => {
+                                return Err(self.argument_error(
+                                    name,
+                                    first + 1,
+                                    "string expected, got no value",
+                                ));
+                            }
                         };
-                        if !matches!(f,Value::Native(_) | Value::Function(_)) {
-                            return Err(self.bad_argument(name,first,"function",&f));
+                        if !matches!(f, Value::Native(_) | Value::Function(_)) {
+                            return Err(self.bad_argument(name, first, "function", &f));
                         }
-                        let count=match args.get(2) {
-                            None|Some(Value::Nil)=>0,
-                            Some(n)=>integer(n).map_err(|reason| {
-                                if reason=="integer expected" {
-                                    self.bad_argument(name,first+2,"number",n)
+                        let count = match args.get(2) {
+                            None | Some(Value::Nil) => 0,
+                            Some(n) => integer(n).map_err(|reason| {
+                                if reason == "integer expected" {
+                                    self.bad_argument(name, first + 2, "number", n)
                                 } else {
-                                    self.argument_error(name,first+2,&reason)
+                                    self.argument_error(name, first + 2, &reason)
                                 }
                             })? as i32,
                         };
-                        (f,flags | if count>0 {8} else {0},count)
+                        (f, flags | if count > 0 { 8 } else { 0 }, count)
                     }
                 };
-                let hooks=match self.get(self.registry,bytes("_HOOKKEY")) {
-                    Value::Table(t)=>t,
-                    _=>{
-                        let t=self.guest_table()?;
-                        self.set(t,Key::literal(b"__mode"),bytes("k"));
-                        self.install_metatable(t,t);
-                        self.set(self.registry,Key::literal(b"_HOOKKEY"),Value::Table(t));
+                let hooks = match self.get(self.registry, bytes("_HOOKKEY")) {
+                    Value::Table(t) => t,
+                    _ => {
+                        let t = self.guest_table()?;
+                        self.set(t, Key::literal(b"__mode"), bytes("k"));
+                        self.install_metatable(t, t);
+                        self.set(self.registry, Key::literal(b"_HOOKKEY"), Value::Table(t));
                         t
                     }
                 };
-                self.set(hooks,Key::Thread(id),f);
-                let state=self.threads.debug_for(id,&mut self.debug_state);
-                state.set_host_hook(if mask==0 {0} else {-1},mask,count);
+                self.set(hooks, Key::Thread(id), f);
+                let state = self.threads.debug_for(id, &mut self.debug_state);
+                state.set_host_hook(if mask == 0 { 0 } else { -1 }, mask, count);
                 return Ok(vec![]);
             }
             "debug.traceback" => self.traceback(args)?,

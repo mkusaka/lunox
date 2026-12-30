@@ -1317,6 +1317,7 @@ static int invoke_native(lua_State *L,int index) {
 NATIVE_ROWS(NATIVE_FUNC)
 #define NATIVE_ADDR(x,y) native_##x##y,
 static const lua_CFunction natives[]={ NATIVE_ROWS(NATIVE_ADDR) };
+_Static_assert(sizeof(natives)/sizeof(*natives)==256,"native_handle entry count");
 #undef NATIVE_ADDR
 #undef NATIVE_FUNC
 #undef NATIVE_ROWS

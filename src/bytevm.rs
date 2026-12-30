@@ -1126,21 +1126,26 @@ impl Lua {
         })
     }
 
-    fn instruction_error(&mut self, r: &Frame, err: String) -> String {
-        if self.pending_error.is_none() && r.pc > 0 {
-            self.debug_state.byte_line(r.function.clone(), r.pc - 1);
-            if let Some(prefix) = self.error_location(0) {
-                return format!("{}{err}", String::from_utf8_lossy(&prefix));
-            }
+    #[cold]
+    fn instruction_prefix(&mut self, r: &Frame) -> Option<Vec<u8>> {
+        if self.pending_error.is_some() || r.pc == 0 {
+            return None;
         }
-        err
+        self.debug_state.byte_line(r.function.clone(), r.pc - 1);
+        self.error_location(0)
+    }
+
+    #[cold]
+    fn instruction_error(&mut self, r: &Frame, err: String) -> String {
+        let prefix = self.instruction_prefix(r);
+        self.operand_error(prefix, err, None)
     }
 
     #[cold]
     fn register_error(&mut self, r: &Frame, reg: usize, err: String) -> String {
-        let message = self.instruction_error(r, err);
+        let prefix = self.instruction_prefix(r);
         let label = super::symbols::register(&r.function.proto, r.pc - 1, reg);
-        self.operand_error(message, label)
+        self.operand_error(prefix, err, label)
     }
 
     #[cold]

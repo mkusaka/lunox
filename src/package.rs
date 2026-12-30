@@ -1,6 +1,8 @@
 //! Lua module searchers. There is no implicit host filesystem access.
 use super::{Key, Lua, Result, Value, Values, at, bytes, truth};
 
+use std::borrow::Cow;
+
 enum Search {
     Found(Vec<u8>, Vec<u8>),
     Missing(Value),
@@ -26,16 +28,25 @@ fn replace(mut input: &[u8], pattern: &[u8], replacement: &[u8]) -> Result<Vec<u
     Ok(output)
 }
 
-fn string_arg(value: Option<Value>, default: Option<&[u8]>) -> Result<Vec<u8>> {
+fn string_arg<'a>(value: Option<&'a Value>, default: Option<&'a [u8]>) -> Option<Cow<'a, [u8]>> {
     match value {
-        Some(Value::Bytes(data)) => Ok(std::rc::Rc::unwrap_or_clone(data)),
-        Some(n @ (Value::Int(_) | Value::Float(_))) => Ok(super::render(&n)),
-        None | Some(Value::Nil) if default.is_some() => Ok(default.unwrap_or_default().to_vec()),
-        _ => Err("string expected".into()),
+        Some(Value::Bytes(data)) => Some(Cow::Borrowed(crate::stdlib::option_name(data))),
+        Some(n @ (Value::Int(_) | Value::Float(_))) => Some(Cow::Owned(super::render(n))),
+        None | Some(Value::Nil) => default.map(Cow::Borrowed),
+        _ => None,
     }
 }
 
 impl Lua {
+    pub(super) fn module_name(&self, name: &str, first: Option<&Value>) -> Result<Value> {
+        match first {
+            Some(Value::Bytes(s)) if !s.contains(&0) => Ok(Value::Bytes(s.clone())),
+            Some(Value::Bytes(s)) => Ok(Value::bytes(crate::stdlib::option_name(s).to_vec())),
+            Some(n @ (Value::Int(_) | Value::Float(_))) => Ok(Value::bytes(super::render(n))),
+            _ => Err(self.caller_location(self.base_type_error(name, 1, "string", first))),
+        }
+    }
+
     pub(super) fn install_file_searcher(&mut self) {
         let package = self.modules[0];
         self.set(
@@ -87,11 +98,16 @@ impl Lua {
     }
 
     pub(super) fn search_path(&mut self, args: Values) -> Result<Values> {
-        let mut args = args.into_iter();
-        let name = string_arg(args.next(), None)?;
-        let path = string_arg(args.next(), None)?;
-        let sep = string_arg(args.next(), Some(b"."))?;
-        let dir = string_arg(args.next(), Some(std::path::MAIN_SEPARATOR_STR.as_bytes()))?;
+        let field = |index: usize, default: Option<&'static [u8]>| {
+            let value = args.get(index);
+            string_arg(value, default).ok_or_else(|| {
+                self.caller_location(self.base_type_error("searchpath", index + 1, "string", value))
+            })
+        };
+        let name = field(0, None)?;
+        let path = field(1, None)?;
+        let sep = field(2, Some(b"."))?;
+        let dir = field(3, Some(std::path::MAIN_SEPARATOR_STR.as_bytes()))?;
         Ok(match self.find_module(&name, &path, &sep, &dir)? {
             Search::Found(filename, _) => vec![Value::bytes(filename)],
             Search::Missing(reason) => vec![Value::Nil, reason],
@@ -101,7 +117,16 @@ impl Lua {
     // Generic Lua still searches cpath before reporting that dynamic
     // linking is disabled. Never load, decode or execute these bytes.
     pub(super) fn native_searcher(&mut self, name: Value, root: bool) -> Result<Values> {
-        let name = string_arg(Some(name), None)?;
+        self.native_searcher_from(Value::Table(self.modules[0]), name, root)
+    }
+
+    pub(super) fn native_searcher_from(
+        &mut self,
+        package: Value,
+        name: Value,
+        root: bool,
+    ) -> Result<Values> {
+        let name = string_arg(Some(&name), None).ok_or("string expected")?;
         let key = if root {
             // The all-in-one searcher only handles submodules. The candidate
             // uses the first segment, but diagnostics retain the full name.
@@ -110,10 +135,11 @@ impl Lua {
             };
             &name[..dot]
         } else {
-            name.as_slice()
+            name.as_ref()
         };
-        let path = string_arg(Some(self.get_literal(self.modules[0], b"cpath")), None)
-            .map_err(|_| "package.cpath must be a string")?;
+        let raw = self.lookup(package, bytes("cpath"))?;
+        let path = string_arg(Some(&raw), None)
+            .ok_or_else(|| self.caller_location("'package.cpath' must be a string".into()))?;
         if path.is_empty() {
             return Ok(vec![bytes("no file ''")]);
         }
@@ -129,10 +155,14 @@ impl Lua {
     }
 
     pub(super) fn file_searcher(&mut self, name: Value) -> Result<Values> {
-        let name = string_arg(Some(name), None)?;
-        let Value::Bytes(path) = self.get_literal(self.modules[0], b"path") else {
-            return Err("package.path must be a string".into());
-        };
+        self.file_searcher_from(Value::Table(self.modules[0]), name)
+    }
+
+    pub(super) fn file_searcher_from(&mut self, package: Value, name: Value) -> Result<Values> {
+        let name = string_arg(Some(&name), None).ok_or("string expected")?;
+        let raw = self.lookup(package, bytes("path"))?;
+        let path = string_arg(Some(&raw), None)
+            .ok_or_else(|| self.caller_location("'package.path' must be a string".into()))?;
         let dir = std::path::MAIN_SEPARATOR_STR.as_bytes();
         match self.find_module(&name, &path, b".", dir)? {
             Search::Missing(reason) => Ok(vec![reason]),
@@ -215,33 +245,48 @@ impl Lua {
 
     pub(super) fn preload_searcher(&self, name: Value) -> Values {
         let loader = self.get(self.modules[1], name.clone());
+        self.preload_result(name, loader)
+    }
+
+    pub(super) fn preload_result(&self, name: Value, loader: Value) -> Values {
         if loader == Value::Nil {
-            vec![bytes(&format!(
-                "no field package.preload['{}']",
-                String::from_utf8_lossy(&super::render(&name))
-            ))]
+            vec![Value::bytes(
+                [
+                    b"no field package.preload['".as_slice(),
+                    &super::render(&name),
+                    b"']",
+                ]
+                .concat(),
+            )]
         } else {
             vec![loader, bytes(":preload:")]
         }
     }
 
     pub(super) fn require_module(&mut self, name: Value) -> Result<Values> {
+        let [package, _, loaded] = self.modules;
+        self.require_from(Value::Table(package), Value::Table(loaded), name)
+    }
+
+    pub(super) fn require_from(
+        &mut self,
+        package: Value,
+        loaded: Value,
+        name: Value,
+    ) -> Result<Values> {
         let Value::Bytes(ref text) = name else {
             return Err("module name must be a string".into());
         };
-        let [package, _, loaded] = self.modules;
-        let cached = self.get(loaded, name.clone());
+        self.roots.value(&loaded);
+        let cached = self.lookup(loaded.clone(), name.clone())?;
         if truth(&cached) {
             return Ok(vec![cached]);
         }
-        let Value::Table(searchers) = self.get_literal(package, b"searchers") else {
-            return Err("package.searchers must be a table".into());
+        let Value::Table(searchers) = self.lookup(package, bytes("searchers"))? else {
+            return Err(self.caller_location("'package.searchers' must be a table".into()));
         };
         self.roots.value(&Value::Table(searchers));
-        let mut reasons = vec![format!(
-            "module '{}' not found:",
-            String::from_utf8_lossy(text)
-        )];
+        let mut reasons = Vec::new();
         for index in 1.. {
             self.tick()?;
             let searcher = self.get(searchers, Value::Int(index));
@@ -252,22 +297,32 @@ impl Lua {
             match at(&found, 0) {
                 func @ (Value::Function(_) | Value::Native(_)) => {
                     let data = at(&found, 1);
+                    self.roots.value(&data);
                     let result = self.call(func, vec![name.clone(), data.clone()])?;
-                    let mut module = at(&result, 0);
-                    if module == Value::Nil {
-                        module = self.get(loaded, name.clone());
-                        if module == Value::Nil {
-                            module = Value::Bool(true);
-                        }
+                    let value = at(&result, 0);
+                    if value != Value::Nil {
+                        self.assign_value(loaded.clone(), Key::shared(text.clone()), value)?;
                     }
-                    self.set(loaded, Key::shared(text.clone()), module.clone());
+                    let mut module = self.lookup(loaded.clone(), name.clone())?;
+                    if module == Value::Nil {
+                        module = Value::Bool(true);
+                        self.assign_value(loaded, Key::shared(text.clone()), module.clone())?;
+                    }
                     return Ok(vec![module, data]);
                 }
-                Value::Bytes(reason) => reasons.push(String::from_utf8_lossy(&reason).into_owned()),
+                reason @ (Value::Bytes(_) | Value::Int(_) | Value::Float(_)) => {
+                    reasons.extend_from_slice(b"\n\t");
+                    reasons.extend_from_slice(&super::render(&reason));
+                }
                 _ => {}
             }
         }
-        Err(reasons.join("\n\t"))
+        let mut error = self.error_location(1).unwrap_or_default();
+        error.extend_from_slice(b"module '");
+        error.extend_from_slice(text);
+        error.extend_from_slice(b"' not found:");
+        error.extend_from_slice(crate::stdlib::option_name(&reasons));
+        self.raise(Value::bytes(error))
     }
 }
 
@@ -337,6 +392,51 @@ mod tests {
         "#,
         )?;
         vm.run(b"assert(require('example') == package.loaded.example)")?;
+        Ok(())
+    }
+
+    #[test]
+    fn module_names_paths_and_binary_reasons() -> Result<()> {
+        let source = br#"
+            local function fail(expected, call, ...)
+                local ok, err = pcall(call, ...)
+                assert(not ok and err == expected, err)
+            end
+            local entries = package.searchers
+            fail("bad argument #1 to 'require' (string expected, got no value)", require)
+            fail("bad argument #1 to 'package.searchpath' (string expected, got boolean)", package.searchpath, false, "")
+            fail("bad argument #2 to 'package.searchpath' (string expected, got no value)", package.searchpath, "x")
+            fail("bad argument #3 to 'package.searchpath' (string expected, got boolean)", package.searchpath, "x", "", false)
+            fail("bad argument #4 to 'package.searchpath' (string expected, got boolean)", package.searchpath, "x", "", nil, false)
+            package.path, package.cpath = false, false
+            fail("'package.path' must be a string", entries[2], "x")
+            fail("'package.cpath' must be a string", entries[3], "x")
+            package.path, package.cpath = 473, 491
+            assert(entries[2]("x") == "no file '473'")
+            assert(entries[3]("x") == "no file '491'")
+            package.path, package.cpath = "A?\0B?", "C?\0D?"
+            assert(entries[2]("x") == "no file 'Ax'")
+            assert(entries[3]("x") == "no file 'Cx'")
+            package.preload["42"] = function(name) return name end
+            assert(require(42) == "42")
+            assert(require("42\0more") == "42")
+            package.searchers = false
+            fail("'package.searchers' must be a table", require, "z")
+            package.searchers = {}
+            fail("module 'z' not found:", require, "z")
+            package.searchers = {function() return 43 end, function() return "\254a\0b" end}
+            fail("module 'z\255' not found:\n\t43\n\t\254a", require, "z\255")
+        "#;
+        let proto = crate::codegen::compile_chunk(source, b"=pkg")?;
+        for strip in [None, Some(false), Some(true)] {
+            let mut vm = Lua::new();
+            vm.set_file_loader(|_| Err("not found".into()));
+            if let Some(strip) = strip {
+                vm.run_bytecode(&crate::chunk::dump(&proto, strip)?)?;
+            } else {
+                vm.run_script_named(source, &[], b"=pkg")?;
+            }
+        }
         Ok(())
     }
 

@@ -121,6 +121,7 @@ KERNELS = [
     ("coroutine", "host_threads", "resume_count"),
     ("chunk", "fragments/constants", "string_budget"),
     ("chunk", "fragments/constants", "string_field"),
+    ("host_api", "host_entries", "native_handle"),
     ("debug", "host_upvalues", "next_upvalue"),
     ("codegen", "fragments/constants", "constant_words"),
     ("codegen", "fragments/constants", "short_constant"),
@@ -1371,10 +1372,23 @@ def check(module, model, name):
         host = (ROOT / "src/host_debug.rs").read_text(encoding="utf8")
         debug = (ROOT / "src/debug.rs").read_text(encoding="utf8")
         if (host.count("vm.debug_local(write, &args, false)?") != 1
-                or debug.count('self.debug_local(name=="debug.setlocal",args,true)') != 1
+                or debug.count('self.debug_local(name == "debug.setlocal", args, true)') != 1
                 or rust.count("if library && level == 0 && thread.is_none_or(|id| id == self.threads.current)") != 1
                 or rust.count("if !temporary(index, raw.len(), write, thread.is_some())") != 1):
             raise ValueError("review level-zero debug-library argument selection")
+    if name == "native_handle":
+        client = (ROOT / "c-host/client.c").read_text(encoding="utf8")
+        library = (ROOT / "src/host_libraries.rs").read_text(encoding="utf8")
+        if (client.count('_Static_assert(sizeof(natives)/sizeof(*natives)==256,') != 1
+                or client.count("uint64_t index=pointer_index(h);") < 1
+                or rust.count("native_handle(index).ok_or_else") != 1
+                or rust.count("let handle = self.native_id(name)?;") != 1
+                or rust.count(".get(count(!handle)?)") != 1
+                or library.count("const SEARCHERS: [&str; 4]") != 1
+                or library.count("self.capture_native(function, name, Table(table))?;") != 1
+                or library.count("self.package_function(name, table)?;") != 1
+                or library.count('self.package_function("require", table)?;') != 1):
+            raise ValueError("review native trampoline extent and closure registration")
     if name == "next_upvalue":
         catalog = """        let key = std::rc::Rc::downgrade(slot);
         self.entries.retain(|(s, _)| s.strong_count() > 0);
@@ -1570,12 +1584,16 @@ def check(module, model, name):
     if name == "upvalue_replacement":
         access = """            "debug.getupvalue" | "debug.setupvalue" => {
                 let replacement = if name == "debug.setupvalue" {
-                    Some(upvalue_replacement(args.len())
-                        .ok_or_else(|| self.argument_error(name, 3, "value expected"))?)
+                    Some(
+                        upvalue_replacement(args.len())
+                            .ok_or_else(|| self.argument_error(name, 3, "value expected"))?,
+                    )
                 } else {
                     None
                 };
-                let Some(up) = self.debug_upvalue(name, args, 0)? else { return Ok(vec![]); };
+                let Some(up) = self.debug_upvalue(name, args, 0)? else {
+                    return Ok(vec![]);
+                };
                 if let Some(index) = replacement {
                     up.slot.replace(args[index].clone());
                     up.label
@@ -1684,11 +1702,18 @@ def check(module, model, name):
                 or rust.count("integer(value).map(debug_integer)") != 1
                 or locals_rs.count(checks) != 1 or locals_rs.count(depth) != 1
                 or locals_rs.count("let first = 1 + usize::from(thread.is_some());") != 1
-                or rust.count("debug_integer(integer(&v)?)") != 1
+                or rust.count("let offset = usize::from(thread.is_some());") != 1
+                or rust.count("let f = match args.get(offset) {") != 1
+                or rust.count(".debug_position(function, offset + 1, target)") != 1
+                or rust.count("state.stack.iter().rev().nth(level as usize)") != 1
                 or rust.count("self.debug_position(name, base + 2, args.get(base + 1))?") != 1
-                or rust.count("self.debug_upvalue(name, args, 0)?") != 3
-                or rust.count("self.debug_upvalue(name, args, 2)?") != 1
-                or rust.count("debug_integer(args.get(") != 2):
+                or rust.count("self.debug_upvalue(name, args, 0)?") != 2
+                or rust.count("let dest = self\n                    .debug_upvalue(name, args, 0)?") != 1
+                or rust.count("let src = self\n                    .debug_upvalue(name, args, 2)?") != 1
+                or rust.count('let write = name == "debug.setuservalue";') != 1
+                or rust.count("let position = if write { 3 } else { 2 };") != 1
+                or rust.count("let index = match args.get(position - 1) {") != 1
+                or rust.count(".debug_position(name, position, arg)") != 1):
             raise ValueError("review debug-library index conversions")
     if name == "rebind_closers":
         clauses = """        while i != 0
@@ -2794,6 +2819,64 @@ let method = method?;
         rust = dedent(rust[start - 4:rust.index("\n    }", start) + 6])
         rust = rust.replace(signature, "fn charge(&mut self, bytes: usize) -> () {")
     if name == "identity":
+        threads = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
+        registration = """                if self.peer.is_some() {
+                    self.host_register_thread(id)?;
+                }
+                if let Value::Function(f) = result {
+                    self.register_wrapper(f, id)?;
+                }
+                self.threads.states.insert(id, State::New(target));"""
+        accepted = """        if accepted == 0 {
+            let message = Rc::new(b"not enough memory".to_vec());
+            self.mark_allocation_error(&message);
+            return self.raise(Bytes(message)).map(|_| ());
+        }
+        self.peer.as_mut().unwrap().thread_handles.insert(id);"""
+        refused = """        let wire = peer.identity(object)?;
+        if !Self::host_approve(status, wire, layout)? {
+            peer.identities.remove(&object);
+            return self.host_quota_error();
+        }"""
+        cleanup = """                let handles = &mut peer.thread_handles;
+                let dead = handles.extract_if(|id| !self.threads.has_thread(*id));
+                for id in dead {
+                    peer.closing.remove(&id);
+                    peer.stack_bytes.remove(&id);
+                    send(Reply::ReleaseThread, id as i64, &[])?;
+                }"""
+        if (threads.count(registration) != 1 or threads.count("id == 0 || self.states.contains_key(&id)") != 1
+                or rust.count(accepted) != 1 or rust.count(refused) != 1 or rust.count(cleanup) != 1):
+            raise ValueError("review wrapper constructor order, refusal and child handle drain")
+        threads = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
+        registration = """                if self.peer.is_some() {
+                    self.host_register_thread(id)?;
+                }
+                if let Value::Function(f) = result {
+                    self.register_wrapper(f, id)?;
+                }
+                self.threads.states.insert(id, State::New(target));"""
+        accepted = """        if accepted == 0 {
+            let message = Rc::new(b"not enough memory".to_vec());
+            self.mark_allocation_error(&message);
+            return self.raise(Bytes(message)).map(|_| ());
+        }
+        self.peer.as_mut().unwrap().thread_handles.insert(id);"""
+        refused = """        let wire = peer.identity(object)?;
+        if !Self::host_approve(status, wire, layout)? {
+            peer.identities.remove(&object);
+            return self.host_quota_error();
+        }"""
+        cleanup = """                let handles = &mut peer.thread_handles;
+                let dead = handles.extract_if(|id| !self.threads.has_thread(*id));
+                for id in dead {
+                    peer.closing.remove(&id);
+                    peer.stack_bytes.remove(&id);
+                    send(Reply::ReleaseThread, id as i64, &[])?;
+                }"""
+        if (threads.count(registration) != 1 or threads.count("id == 0 || self.states.contains_key(&id)") != 1
+                or rust.count(accepted) != 1 or rust.count(refused) != 1 or rust.count(cleanup) != 1):
+            raise ValueError("review wrapper constructor order, refusal and child handle drain")
         client = (ROOT / "c-host/client.c").read_text(encoding="utf8")
         bounds = (ROOT / "c-host/bounds.h").read_text(encoding="utf8")
         slot = """static Identity **identity_slot(lua_State *L, int64_t id) {
@@ -2845,6 +2928,23 @@ let method = method?;
         rust = rust.replace("fn identity(&mut self, object: super::gc::Object)",
                             "fn identity(&mut self, object: K)")
     if name == "forget_wrapper":
+        host = (ROOT / "src/host_api.rs").read_text(encoding="utf8")
+        wrapper = """        self.host_register_object(super::gc::Object::Function(function), [1, 1])?;
+        self.callbacks.insert(function, Callback::Peer(handle));
+        self.callback_slots
+            .insert(function, vec![Rc::new(RefCell::new(state))]);"""
+        enter = """        let slot = cells.first().ok_or("missing wrapped coroutine")?;
+        let Thread(id) = slot.borrow().clone() else {
+            return Err("thread expected".into());
+        };
+        self.resume_wrapped_from(id, args, Some(cells))"""
+        active = """        self.roots.value(&Value::Thread(id));
+        self.activate_stack(&mut stack);
+        let depth = self.threads.yield_depth.replace(self.depth + 1);"""
+        if (host.count("self.capture_native(function, WRAP_ENTRY, Thread(thread))") != 1
+                or host.count(wrapper) != 1 or host.count(enter) != 1 or rust.count(active) != 1
+                or rust.count("return self.host_wrapper(function, thread);") != 1):
+            raise ValueError("review native wrapper registration and active thread roots")
         rust = rust.replace("fn forget_wrapper(&mut self, id: usize) {",
                             "fn forget_wrapper(&mut self, id: usize) -> () {")
         vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")

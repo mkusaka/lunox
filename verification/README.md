@@ -199,6 +199,17 @@ interleavings.
 at interruption for every u64 residual distance. It does not establish
 when a host interrupt is delivered.
 
+[host_entries.rs](host_entries.rs) verifies that `native_handle` accepts
+exactly the 256 C trampoline indices, disjoint from positive callbacks,
+and that the C and Rust decoding expressions invert the mapping.
+The checker guards the C array extent and registration sites.
+A separate sequence model shows that two package openers allocate
+five distinct cells apiece with matching entry addresses and independent
+package references. Cloning then redirecting one cell leaves its alias
+and all other cells unchanged. This assumes fresh function identities,
+stable catalog order and successful allocation. It does not prove
+pointer equality, collection, callback execution or registry lookup.
+
 [host_upvalues.rs](host_upvalues.rs) checks that `next_upvalue` issues
 positive IDs disjoint from negative C handles. Both representations
 round trip through signed and unsigned conversion. The Rust weak-entry
@@ -1203,7 +1214,17 @@ every live pair. Tombstones can retain a dead sparse key for iteration.
 For threads, `thread_filter` models map retention by restricting each
 domain independently. A reachable function wrapper keeps its thread
 and every existing binding for that ID in the state, debug, slot and
-host-prefix maps. `thread_successor` checks overflow, and `fresh_thread`
+host-prefix maps. For a single-cell C wrapper, `host_wrapper_redirect`
+connects the callback slot to the same edge proof. When the active
+thread is in the explicit roots and the wrapper is reachable, changing
+its cell keeps both the running thread and the next target marked. It
+preserves map entries for both and leaves distinct cells unchanged.
+The proof assumes the projected root snapshot, the wrapper's strong
+edges and a completed trace. The source checker guards registration,
+selection and active rooting. `wrapper_roots` tests redirection during a
+running callback followed by GC and a second invocation.
+
+`thread_successor` checks overflow, and `fresh_thread`
 shows that publishing a new ID preserves surviving bindings, assuming
 the counter already bounds all existing IDs. The map restriction models
 the contract of `HashMap::retain` and assumes a correct standard library.
@@ -1779,6 +1800,13 @@ landing before or at the call invalidates it. A branch in an argument
 after the write leaves the selected name intact. This assumes decoded
 register effects and targets and compares the runtime update with a
 recursive search over those events.
+
+The same proof checks that the diagnostic operand for MMBIN, MMBINI
+and MMBINK follows the register order in the arithmetic fallback. A
+flipped constant does not acquire a register name. This assumes the
+VM has selected the failing operand. `tests/lua/table-sites.lua` covers
+mixed numeric and nonnumeric operands, stripped upvalue names, NUL
+termination and invalid UTF-8 for calls, table accesses and arithmetic.
 
 The [loaded function name proof](loaded_name.rs) shows that the
 two-level search selects the first matching alias uniquely or finds

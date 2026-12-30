@@ -23,6 +23,15 @@ mod host_files;
 
 const WRAP_ENTRY: &str = "coroutine.wrap closure";
 
+// One private C entry per native, before any closure adds its own cells.
+fn native_handle(index: usize) -> Option<i64> {
+    if index < 256 {
+        Some(-(index as i64 + 1))
+    } else {
+        None
+    }
+}
+
 // A native FILE callback may make nested API requests before returning
 // the result of the interrupted stdio operation.
 struct FileReply {
@@ -537,18 +546,27 @@ impl Lua {
     }
     #[cfg(target_os = "linux")]
     pub(super) fn host_wrapper(&mut self, function: usize, thread: usize) -> Result<()> {
+        self.capture_native(function, WRAP_ENTRY, Thread(thread))
+    }
+
+    fn native_id(&self, name: &str) -> Result<i64> {
         let index = self
             .peer
             .as_ref()
             .ok_or("no host")?
             .natives
-            .binary_search(&WRAP_ENTRY)
-            .map_err(|_| "missing coroutine wrapper")?;
+            .binary_search(&name)
+            .map_err(|_| "unknown builtin")?;
+        native_handle(index).ok_or_else(|| "too many C builtins".into())
+    }
+
+    fn capture_native(&mut self, function: usize, name: &str, state: Value) -> Result<()> {
+        let handle = self.native_id(name)?;
+        #[cfg(target_os = "linux")]
         self.host_register_object(super::gc::Object::Function(function), [1, 1])?;
-        self.callbacks
-            .insert(function, Callback::Peer(-(index as i64 + 1)));
+        self.callbacks.insert(function, Callback::Peer(handle));
         self.callback_slots
-            .insert(function, vec![Rc::new(RefCell::new(Thread(thread)))]);
+            .insert(function, vec![Rc::new(RefCell::new(state))]);
         Ok(())
     }
 
@@ -594,6 +612,9 @@ impl Lua {
                 .clone();
             if pattern {
                 return self.call_gmatch(state);
+            }
+            if host_libraries::package_entry(name) {
+                return self.call_package(name, state, &args);
             }
             return self.call_random(name, state, &args);
         }
@@ -1865,8 +1886,19 @@ impl Lua {
                     .natives
                     .get(count(a)?)
                     .ok_or("invalid builtin")?;
-                if b != 0 && matches!(*name, host_gmatch::NAME | host_lines::NAME | WRAP_ENTRY) {
-                    let results = if *name == WRAP_ENTRY {
+                if b != 0
+                    && (matches!(*name, host_gmatch::NAME | host_lines::NAME | WRAP_ENTRY)
+                        || host_libraries::package_entry(name))
+                {
+                    let results = if host_libraries::package_entry(name) {
+                        let state = s
+                            .upvalues
+                            .first()
+                            .ok_or("missing package state")?
+                            .borrow()
+                            .clone();
+                        self.call_package(name, state, &s.values)?
+                    } else if *name == WRAP_ENTRY {
                         self.call_host_wrapper(&s.upvalues, s.values.clone())?
                     } else if *name == host_lines::NAME {
                         self.call_lines(&s.upvalues, s.values.first())?
