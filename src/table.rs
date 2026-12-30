@@ -146,11 +146,19 @@ impl Lua {
                 }
             }
             let id = self.guest_table()?;
+            #[cfg(all(feature = "c-host", target_os = "linux"))]
+            if self.peer.is_some() {
+                self.host_new_table(id, array as usize, hash as usize)?;
+            }
             self.tables[id].reserve(array as usize, hash as usize)?;
             return Ok(vec![Value::Table(id)]);
         }
         if name == "table.pack" {
             let id = self.guest_table()?;
+            #[cfg(all(feature = "c-host", target_os = "linux"))]
+            if self.peer.is_some() {
+                self.host_new_table(id, args.len(), 1)?;
+            }
             if self.test_limits_active() {
                 self.test_alloc(args.len() * size_of::<Value>())?;
                 self.test_alloc(size_of::<(Key, Value)>())?;

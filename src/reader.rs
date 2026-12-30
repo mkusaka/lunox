@@ -442,7 +442,7 @@ impl Cursor {
     fn seek(&mut self, args: &[Value]) -> Result<Values> {
         let base = match args.first() {
             None | Some(Value::Nil) => self.position,
-            Some(Value::Bytes(s)) => match s.as_slice() {
+            Some(Value::Bytes(s)) => match crate::stdlib::option_name(s) {
                 b"set" => 0,
                 b"cur" => self.position,
                 b"end" => self.data.len(),
@@ -470,7 +470,8 @@ impl Cursor {
 
 fn buffer_mode(args: &[Value]) -> Result<(usize, bool)> {
     let mode = filename(args.first())?;
-    if !matches!(mode.as_slice(), b"no" | b"line" | b"full") {
+    let mode = crate::stdlib::option_name(&mode);
+    if !matches!(mode, b"no" | b"line" | b"full") {
         return Err("invalid buffer mode".into());
     }
     let size = match args.get(1) {
@@ -1377,6 +1378,24 @@ mod tests {
             None => Ok(b"x\ny\nz".to_vec()),
             _ => Err("denied".into()),
         }
+    }
+
+    #[test]
+    fn c_options_stop_at_nul() -> Result<()> {
+        assert_eq!(buffer_mode(&[bytes("no\0full")])?, (0, false));
+        assert_eq!(buffer_mode(&[bytes("line\0no")])?, (8192, true));
+        let mut vm = Lua::new();
+        vm.set_file_loader(input);
+        vm.run(
+            br#"
+            local f = assert(io.open("sample","rb"))
+            assert(f:seek("set\0cur", 2) == 2)
+            assert(f:seek("cur\0set", 2) == 4)
+            assert(not pcall(f.seek, f, "cu\0r"))
+            f:close()
+            "#,
+        )?;
+        Ok(())
     }
 
     #[test]

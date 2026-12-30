@@ -21,7 +21,7 @@ typedef struct {
     size_t userdata_limit;
     size_t string_calls, string_bytes;
     int fail_string_once, single_hash;
-    int reject_tag;
+    int reject_tag, reject_initial_stack, fail_growth_once;
     size_t function_bytes;
 } Ledger;
 
@@ -40,6 +40,11 @@ static void *tracked_alloc(void *ud, void *ptr, size_t old, size_t size) {
             if (block->thread) --ledger->threads;
             free(block);
         }
+        return NULL;
+    }
+    if (!ptr && ledger->reject_initial_stack && size==(2*LUA_MINSTACK+5)*16) return NULL;
+    if (ptr && ledger->fail_growth_once && size>old) {
+        ledger->fail_growth_once=0;
         return NULL;
     }
     if (!ptr && old==LUA_TFUNCTION) ledger->function_bytes=size;
@@ -355,6 +360,48 @@ static void string_quota(lua_State *L, Ledger *state) {
     lua_pushcfunction(L,oversized_string);
     assert(lua_pcall(L,0,1,0)==LUA_ERRRUN);
     assert(!strcmp(lua_tostring(L,-1),"memory allocation error: block too big"));
+    lua_pop(L,1);
+}
+
+static int missing_field(lua_State *L) {
+    void *ud=NULL;
+    lua_getallocf(L,&ud);
+    ((Ledger *)ud)->reject=1;
+    lua_getfield(L,1,"a new field name that must allocate a long string for lookup");
+    return 1;
+}
+
+static void cached_api_strings(lua_State *L, Ledger *state) {
+    assert(!lua_gettop(L));
+    char name[65];
+    memset(name,'x',sizeof(name)-1);
+    name[sizeof(name)-1]=0;
+    const char *x=lua_pushstring(L,name);
+    name[0]='y';
+    const char *y=lua_pushstring(L,name);
+    assert(y!=x);
+    name[0]='x';
+    state->reject=1;
+    assert(lua_pushstring(L,name)==x);
+    state->reject=0;
+    name[0]='z';
+    assert(lua_pushstring(L,name)!=x);
+    name[0]='x';
+    const char *fresh=lua_pushstring(L,name);
+    assert(fresh!=x && !strcmp(fresh,x));
+    assert(lua_pushlstring(L,name,sizeof(name)-1)!=fresh);
+    lua_settop(L,0);
+    lua_gc(L,LUA_GCCOLLECT);
+    size_t calls=state->string_calls;
+    lua_pushstring(L,name);
+    assert(state->string_calls==calls+1);
+    lua_pop(L,1);
+
+    lua_pushcfunction(L,missing_field);
+    lua_newtable(L);
+    int status=lua_pcall(L,1,1,0);
+    state->reject=0;
+    assert(status==LUA_ERRMEM);
     lua_pop(L,1);
 }
 
@@ -772,6 +819,42 @@ static void load_quotas(lua_State *L, Ledger *state) {
     lua_pop(L,1);
 }
 
+static void library_quotas(lua_State *L, Ledger *state) {
+    assert(!lua_gettop(L));
+    luaL_requiref(L,LUA_TABLIBNAME,luaopen_table,1);
+    lua_getfield(L,1,"create");
+    lua_pushinteger(L,4096);
+    lua_pushinteger(L,129);
+    state->denied=0;
+    state->limit=HASH_BYTES;
+    int status=lua_pcall(L,2,1,0);
+    state->limit=0;
+    assert(status==LUA_ERRMEM && state->denied==ARRAY_BYTES);
+    lua_pop(L,1);
+    lua_gc(L,LUA_GCCOLLECT);
+    assert(!state->hashes && !state->arrays);
+    for (int pack=0; pack<=1; ++pack) {
+        lua_getfield(L,1,pack ? "pack" : "create");
+        lua_pushinteger(L,4096);
+        lua_pushinteger(L,129);
+        assert(lua_pcall(L,2,1,0)==LUA_OK);
+        state->reject=1;
+        const void *id=lua_topointer(L,2);
+        state->reject=0;
+        assert(id && lua_topointer(L,2)==id);
+        if (pack) {
+            assert(lua_rawlen(L,2)==2);
+            lua_getfield(L,2,"n");
+            assert(lua_tointeger(L,3)==2);
+            lua_pop(L,1);
+        } else assert(state->hashes==1 && state->arrays==1);
+        lua_pop(L,1);
+        lua_gc(L,LUA_GCCOLLECT);
+        assert(!state->hashes && !state->arrays);
+    }
+    lua_pop(L,1);
+}
+
 static void weak_table_retry(lua_State *L, Ledger *state) {
     assert(!lua_gettop(L));
     lua_gc(L,LUA_GCSTOP);
@@ -803,8 +886,28 @@ static void weak_table_retry(lua_State *L, Ledger *state) {
     assert(!state->arrays && !state->hashes);
 }
 
+static int make_child(lua_State *L) {
+    lua_newthread(L);
+    return 1;
+}
+
 static void stack_quotas(lua_State *L, Ledger *state) {
+    assert(!lua_gettop(L));
+    lua_gc(L,LUA_GCCOLLECT);
+    size_t threads=state->threads;
+    lua_pushcfunction(L,make_child);
+    state->reject_initial_stack=1;
+    int status=lua_pcall(L,0,1,0);
+    state->reject_initial_stack=0;
+    assert(status==LUA_ERRMEM);
+    lua_pop(L,1);
+    lua_gc(L,LUA_GCCOLLECT);
+    assert(state->threads==threads);
+
     lua_State *t=lua_newthread(L);
+    state->fail_growth_once=1;
+    assert(!lua_checkstack(t,4096));
+    assert(!state->fail_growth_once);
     lua_pushinteger(t,31);
     state->reject=1;
     assert(lua_checkstack(t,1));
@@ -819,8 +922,14 @@ static void stack_quotas(lua_State *L, Ledger *state) {
     state->reject=0;
     assert(lua_gettop(t)==1 && lua_tointeger(t,1)==31);
     assert(lua_checkstack(t,8192));
+    state->reject=1;
+    assert(!lua_closethread(t,L));
+    assert(lua_checkstack(t,4096));
+    state->reject=0;
     assert(!lua_closethread(t,L));
     state->reject=1;
+    assert(lua_checkstack(t,LUA_MINSTACK-1));
+    assert(!lua_checkstack(t,LUA_MINSTACK));
     assert(!lua_checkstack(t,8192));
     state->reject=0;
     lua_pop(L,1);
@@ -875,6 +984,9 @@ static void alloc_test(void) {
     assert(!lua_newstate(tracked_alloc, &state, seed));
     assert(!state.live);
     state.reject = 0;
+    state.reject_initial_stack = 1;
+    assert(!lua_newstate(tracked_alloc, &state, seed) && !state.live);
+    state.reject_initial_stack = 0;
     lua_State *L = lua_newstate(tracked_alloc, &state, seed);
     assert(L && state.live);
     void *ud = NULL;
@@ -921,7 +1033,9 @@ static void alloc_test(void) {
     script_allocations(L, &state);
     table_quotas(L, &state);
     weak_table_retry(L, &state);
+    library_quotas(L, &state);
     string_quota(L, &state);
+    cached_api_strings(L, &state);
     stack_quotas(L, &state);
     load_quotas(L, &state);
     lua_pushcfunction(L, ordinary_strings);

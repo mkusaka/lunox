@@ -1,7 +1,7 @@
 //! Opt-in clock and calendar functions. The portable local timezone is UTC.
 //! The C locale is fixed and no process or environment access is provided.
 use super::{Key, Lua, Result, Value, Values, at, bytes, render};
-use crate::stdlib::integer;
+use crate::stdlib::{integer, option_name};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// A guest requested termination. The embedding application chooses whether
@@ -369,14 +369,14 @@ impl Lua {
                     None | Some(Value::Nil) => (),
                     Some(Value::Bytes(cat))
                         if matches!(
-                            cat.as_slice(),
+                            option_name(cat),
                             b"all" | b"collate" | b"ctype" | b"monetary" | b"numeric" | b"time"
                         ) => {}
                     _ => return Err("invalid locale category".into()),
                 }
                 match args.first() {
                     None | Some(Value::Nil) => bytes("C"),
-                    Some(Value::Bytes(s)) if matches!(s.as_slice(), b"C" | b"POSIX" | b"") => {
+                    Some(Value::Bytes(s)) if matches!(option_name(s), b"C" | b"POSIX" | b"") => {
                         bytes("C")
                     }
                     Some(Value::Bytes(_) | Value::Int(_) | Value::Float(_)) => Value::Nil,
@@ -405,6 +405,21 @@ mod tests {
             assert(os.clock() >= 0 and type(os.time()) == "number")
             assert(os.setlocale("C","time") == "C" and os.setlocale(nil) == "C")
             assert(os.setlocale("missing") == nil and not pcall(os.setlocale, "C", "bogus"))
+        "#,
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn enabling_os_twice_refreshes_existing_fields_without_replacing_the_table() -> Result<()> {
+        let mut vm = Lua::new();
+        vm.enable_os();
+        vm.run(b"saved = os; os.time = false; os.custom = 17")?;
+        vm.enable_os();
+        vm.run(
+            br#"
+            assert(saved == os and os == package.loaded.os)
+            assert(type(os.time) == "function" and os.custom == 17)
         "#,
         )?;
         Ok(())

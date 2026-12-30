@@ -237,6 +237,18 @@ static int start_vm(lua_State *L) {
     return !err;
 }
 
+/* Charge the initial stack before publishing a new state. The main
+ * state is not complete yet, so its first refusal is terminal. */
+static int init_stack(lua_State *L) {
+    if (owner(L)->alloc==luaL_alloc) return 1;
+    size_t bytes=stack_bytes(2*LUA_MINSTACK);
+    void *p=client_resize(L,NULL,0,bytes);
+    if (!p && L!=owner(L)) p=client_resize(L,NULL,0,bytes);
+    if (!p) return 0;
+    L->stack=(Capacity){p,bytes};
+    return 1;
+}
+
 lua_State *lua_newstate(lua_Alloc f, void *ud, unsigned seed) {
     if (!f) return NULL;
     StateBox *box = f(ud,NULL,LUA_TTHREAD,sizeof(*box));
@@ -261,7 +273,8 @@ lua_State *lua_newstate(lua_Alloc f, void *ud, unsigned seed) {
     L->objects = box->objects;
     lua_setallocf(L,f,ud);
     L->seed = seed;
-    if (start_vm(L)) return L;
+    if (init_stack(L) && start_vm(L)) return L;
+    if (L->stack.data) client_resize(L,L->stack.data,L->stack.bytes,0);
     client_resize(L,box,sizeof(*box),0);
     return NULL;
 }

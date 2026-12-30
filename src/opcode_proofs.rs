@@ -54,3 +54,39 @@ fn signed_operands_preserve_every_bit() {
     assert_eq!((i.sbx() + 65_535) * 32_768 + raw % 32_768, raw);
     assert_eq!((i.sj() + 16_777_215) * 128 + raw % 128, raw);
 }
+
+// The independently reconstructed Lua word must agree for all 49 input
+// bits. Kani also checks the additions for overflow at each intermediate.
+#[kani::proof]
+fn table_fields_are_disjoint_and_decode_exactly() {
+    let new: bool = kani::any();
+    let dest: u8 = kani::any();
+    let count: u8 = kani::any();
+    let offset: u32 = kani::any();
+    let words = Instruction::table_words(new, dest, count, offset);
+    assert_eq!(words.is_some(), count < 64);
+    if let Some((ins, suffix)) = words {
+        let tag = if new { 19u32 } else { 78u32 };
+        let high = offset / 1024;
+        let expected = tag
+            | (u32::from(dest) << 7)
+            | (u32::from(high != 0) << 15)
+            | (u32::from(count) << 16)
+            | ((offset % 1024) << 22);
+        assert_eq!(ins.0, expected);
+        assert_eq!(ins.a(), usize::from(dest));
+        assert_eq!(ins.vb(), usize::from(count));
+        assert_eq!(suffix.is_some(), new || high != 0);
+        if let Some(extra) = suffix {
+            assert_eq!(extra.0, 84 | (high << 7));
+        }
+        let decoded = ins.table_offset(suffix.map_or(0, Instruction::ax));
+        assert_eq!(decoded, Some(offset as usize));
+        let slots = if count == 0 {
+            Some(0)
+        } else {
+            usize::try_from(1u64 << (count - 1)).ok()
+        };
+        assert_eq!(ins.hash_slots(), slots);
+    }
+}

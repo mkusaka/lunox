@@ -2,13 +2,11 @@
 //! Each round can use only objects marked in the preceding round.
 use vstd::prelude::*;
 
-verus! {
-    struct Heap {
-        roots: ISet<int>,
-        edges: ISet<(int,int)>,
-        weak_keys: ISet<(int,int,int)>,
-    }
+#[path = "fragments/gc_graph.rs"]
+mod gc_graph;
+use gc_graph::{Heap,enqueues,outgoing};
 
+verus! {
     spec fn round(h:Heap, m:ISet<int>) -> ISet<int> {
         ISet::new(|v:int|
             m.contains(v)
@@ -334,14 +332,6 @@ verus! {
         }
     }
 
-    // The supplied list is the projection of this object's entries onto
-    // Target::Wait, in arbitrary order, after marking u. The self-key case
-    // must be ready immediately and cannot be appended to the bucket.
-    spec fn enqueues(h:Heap,m:ISet<int>,u:int,list:Seq<(int,int)>) -> bool {
-        forall |k:int,v:int| #[trigger] list.contains((k,v)) ==
-            (h.weak_keys.contains((u,k,v)) && !m.contains(k) && k!=u)
-    }
-
     spec fn consume(p:Pending,u:int,list:Seq<(int,int)>) -> Pending {
         append_all(p.remove(u),list)
     }
@@ -376,8 +366,7 @@ verus! {
     }
 
     spec fn wake(h:Heap,m:ISet<int>,q:ISet<int>,p:Pending,u:int) -> ISet<int> {
-        ISet::new(|v:int| q.contains(v) || waiting(p,u,v) || h.edges.contains((u,v))
-            || exists |k:int| #[trigger] h.weak_keys.contains((u,k,v)) && m.insert(u).contains(k))
+        ISet::new(|v:int| q.contains(v) || waiting(p,u,v) || outgoing(h,m,u,v))
     }
 
     proof fn wake_equivalent(h:Heap,m:ISet<int>,q:ISet<int>,p:Pending,u:int)

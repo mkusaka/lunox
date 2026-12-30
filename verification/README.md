@@ -574,7 +574,17 @@ erasing inline scalar payloads. Userdata shares the table arena while
 function and thread IDs keep their tags. `table_edges` filters nil
 array and sparse slots and checks the edge order against expansion of
 the combined sequence. A compact identity range contributes no edges
-in any weak mode. This assumes accurate snapshots of initialized slots
+in any weak mode. `edge_membership` checks the ready and deferred
+projections separately against strong edges and ephemerons. A pair is
+deferred exactly when its key was previously unmarked and differs from
+the expanded table. `pending_projection` assigns disjoint integer
+identities to table, function and thread objects. It discharges the
+shared [pending-list predicate](fragments/gc_graph.rs) used by
+`mark.rs` for the encoded pairs, assuming the table’s weak-edge row
+matches its entries. `ready_projection` compares the ready stream with
+the outgoing predicate used by `wake`, including the unconditional
+metatable edge and immediate keys. This does not establish completeness of the
+whole-heap snapshot. This assumes accurate snapshots of initialized slots
 and key mark bits. The model does not verify Rust iterator internals,
 the map used to store pending pairs, arena bounds, bitmap allocation
 or the contents of the mark and free sets.
@@ -1167,3 +1177,14 @@ binding at a level if and only if some reference crosses that level.
 Sibling scopes are separate chains. The executable boundary search
 supplies the suffix to update. This does not verify identifier resolution,
 the set container or the allocation of the closure environment.
+
+## GC ratio quantization
+
+`parameter_rounding_interval` checks the production encoder and its
+application to 100 for every u32 input, including clipping above 396,800.
+It checks the unrounded scaled input lies within the adjacent grid
+interval selected by the exponent. The ordinary Rust test enumerates
+all 396,801 in-range integers with an independent grid, checks
+monotonicity and a 16/17 lower bound, and exercises the upper tail.
+Integer percentages can lose precision twice, as in 33 → 32 → 31.
+Application to arbitrary signed values remains outside this check.

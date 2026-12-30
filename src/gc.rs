@@ -244,6 +244,26 @@ fn parameter(value: u32) -> usize {
     apply(encode(value), 100) as usize
 }
 
+// The biased exponent determines the spacing of adjacent representable
+// ratios. Check the entire input domain, including the saturation tail.
+#[cfg(kani)]
+#[kani::proof]
+fn parameter_rounding_interval() {
+    let value = kani::any::<u32>();
+    let capped = value.min(396_800);
+    let scaled = (capped * 32).div_ceil(25);
+    let code = encode(value);
+    let exponent = code >> 4;
+    let step = 1u32 << exponent.saturating_sub(1);
+    let mantissa = u32::from(code & 15) + if exponent == 0 { 0 } else { 16 };
+    let lower = mantissa * step;
+    assert!(lower <= scaled && scaled < lower + step);
+    assert!(step == 1 || scaled >= 16 * step);
+    assert!(scaled < 32 * step);
+    assert_eq!(parameter(value), (lower * 25 / 32) as usize);
+    assert!(parameter(value) <= capped as usize);
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
     Generational,
@@ -351,7 +371,7 @@ impl Collector {
         let Some(Value::Bytes(key)) = args.get(1) else {
             return Err("GC parameter expected".into());
         };
-        let setting = match key.as_slice() {
+        let setting = match crate::stdlib::option_name(key) {
             b"minormul" => &mut self.minormul,
             b"majorminor" => &mut self.majorminor,
             b"minormajor" => &mut self.minormajor,
@@ -504,7 +524,7 @@ impl Lua {
         }
         let action: &[u8] = match args.first().unwrap_or(&Value::Nil) {
             Value::Nil => b"collect",
-            Value::Bytes(b) => b,
+            Value::Bytes(b) => crate::stdlib::option_name(b),
             _ => return Err("collectgarbage expects a string".into()),
         };
         match action {
@@ -652,7 +672,7 @@ impl Lua {
             }
             // Clearing a weak value may release its key only in the next
             // major cycle, or remove a library reachable via a weak _ENV.
-            let mode = Key::bytes(b"__mode".to_vec());
+            let mode = Key::literal(b"__mode");
             if self.metatables.values().any(|&id| {
                 matches!(self.tables[id].get(&mode), Some(Value::Bytes(v))
                     if v.contains(&b'k') || v.contains(&b'v'))
@@ -741,7 +761,7 @@ impl Lua {
         }
         let mut marked = BTreeSet::new();
         let mut weak_tables = Vec::new();
-        let mode_key = Key::bytes(b"__mode".to_vec());
+        let mode_key = Key::literal(b"__mode");
         // A weak-key table's reference to its value becomes strong only
         // when the key is marked through some other path. Waiting on the
         // key lets chains converge without repeatedly scanning the heap.
@@ -1586,6 +1606,29 @@ mod tests {
         "#,
         )?;
         Ok(())
+    }
+
+    #[test]
+    fn parameter_spacing_and_monotonicity() {
+        // Independent construction using an increasing grid, without
+        // relying on the runtime exponent encoder or signed shifts.
+        let mut previous = 0;
+        for value in 0..=396_800u32 {
+            let scaled = (value * 32).div_ceil(25);
+            let mut step = 1;
+            while scaled >= step * 32 {
+                step *= 2;
+            }
+            let expected = scaled / step * step * 25 / 32;
+            let actual = parameter(value);
+            assert_eq!(actual, expected as usize);
+            assert!(previous <= actual && actual <= value as usize);
+            assert!(17 * actual >= 16 * value as usize);
+            previous = actual;
+        }
+        assert_eq!(parameter(u32::MAX), previous);
+        // Quantization need not be idempotent on integer percentages.
+        assert_eq!((parameter(33), parameter(32)), (32, 31));
     }
 
     #[test]

@@ -8,6 +8,12 @@ use crate::lexer::{Token, lex};
 use crate::vm::Value::{self, *};
 use std::cmp::Ordering;
 
+// luaL_checkoption compares C strings. Ordinary Lua byte strings and
+// paths passed to a host loader must keep their original length.
+pub(crate) fn option_name(bytes: &[u8]) -> &[u8] {
+    bytes.split(|&b| b == 0).next().unwrap_or_default()
+}
+
 fn text(s: &str) -> Value {
     Value::bytes(s.as_bytes().to_vec())
 }

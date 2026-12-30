@@ -120,9 +120,9 @@ and control flow through callbacks.
   On 64-bit Linux userdata uses one client allocation for the handle,
   aligned user-value reservation and payload, including zero-byte payloads.
   The VM keeps user-value references separately. Denied userdata,
-  ordinary and external string, object identity, table capacity and
-  explicit stack growth allocations are retried once after an emergency
-  collection. It can free unreachable objects while ordinary GC is stopped.
+  ordinary and external string, object identity and table capacity
+  allocations between requests are retried once after emergency collection.
+  This can free unreachable objects while ordinary GC is stopped.
   It defers guest finalizers and skips collection during a finalizer. An ordinary
   string export first drains its reply and discards the failed copy ID.
   Thread creation and other transport buffers have separate failure paths.
@@ -132,7 +132,8 @@ and control flow through callbacks.
   it releases partial reservations and reports a memory error to the VM.
   This exchange cannot enter the collector while a constructor is pending.
   C closures with upvalues reserve space for the captured slots.
-  For table constructors and explicit `lua_createtable` capacity hints,
+  For table constructors, `table.create`, `table.pack` and explicit
+  `lua_createtable` capacity hints,
   a custom allocator reserves Lua-sized hash and array
   blocks before Rust commits storage. A refusal releases partial reservations
   and raises a memory error. Successful reservations last until sweep or
@@ -150,6 +151,9 @@ and control flow through callbacks.
   VM references. Repeated reads of an exported string reuse its pointer
   without asking the client allocator for memory. Equal ordinary strings
   of up to 40 bytes share an export. Longer strings use allocation identity.
+  Zero-terminated pushes and field/global names share a per-state 53-row,
+  two-entry cache. Explicit-length pushes bypass it. Collection clears
+  entries whose only owner is the cache.
   Finalizers may resurrect objects. Deleted table keys may keep bytes alive
   until compaction. Dump buffers are released after the writer returns
   or raises an error. Keep a Lua reference to every coroutine in use.
@@ -158,8 +162,10 @@ and control flow through callbacks.
   remain until close. The C allocator does not bound total process memory.
 * Respect stack preconditions and the one-million-slot ceiling.
   `lua_checkstack` reserves Rust slots and counts the private function
-  position. With a custom allocator, explicit growth also reserves
-  Lua-sized stack space until reset, sweep or close. This does not account
+  position. A custom allocator reserves the initial stack before publication
+  and resizes it on explicit growth or thread reset. Stack reallocations
+  never trigger an emergency collection. A refused shrink preserves the
+  previous capacity until another reset, sweep or close. This does not account
   for hidden frames on the Rust stack. Unprotected
   errors invoke the panic function and abort if it returns. A protected
   callback can return `LUA_ERRMEM` after the client allocator refuses

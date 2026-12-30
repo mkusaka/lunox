@@ -13,14 +13,21 @@ int lua_getstack(lua_State *L, int level, lua_Debug *ar) {
     return 1;
 }
 
+/* Debug descriptors are internal to the host protocol. Reading their
+ * fields must not allocate a public Lua string or modify the API cache. */
+static int debug_field(lua_State *L,int t,const char *k) {
+    request(L,"push",4,0,k,strlen(k));
+    return lua_gettable(L,t);
+}
+
 static int dbgint(lua_State *L, int t, const char *k) {
-    int kind = lua_getfield(L,t,k);
+    int kind = debug_field(L,t,k);
     int value = kind == LUA_TBOOLEAN ? lua_toboolean(L,-1) : (int)lua_tointeger(L,-1);
     lua_pop(L,1);
     return value;
 }
 static const char *dbgstr(lua_State *L, int t, const char *k, size_t *len) {
-    lua_getfield(L,t,k);
+    debug_field(L,t,k);
     const char *value = R("dbtext",-1,0) ? L->data : NULL;
     if (len) *len = L->length;
     lua_pop(L,1);
@@ -58,8 +65,8 @@ int lua_getinfo(lua_State *L, const char *what, lua_Debug *ar) {
         ar->ftransfer=dbgint(L,t,"ftransfer");
         ar->ntransfer=dbgint(L,t,"ntransfer");
     }
-    if (strchr(what,'f')) lua_getfield(L,t,"func");
-    if (strchr(what,'L')) lua_getfield(L,t,"activelines");
+    if (strchr(what,'f')) debug_field(L,t,"func");
+    if (strchr(what,'L')) debug_field(L,t,"activelines");
     lua_remove(L,t);
     return what[strspn(what,"flnSLrtu")]==0;
 }

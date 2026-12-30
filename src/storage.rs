@@ -169,14 +169,51 @@ impl Table {
                 Value::Native(name),
             )
         }));
+        self.live += names.len();
+        // The initial field list is short and immutable until a guest
+        // writes into it. Retain the exact capacity but defer hashing.
+        // Globals already contain other entries and keep their index.
+        if self.index.is_empty() {
+            return;
+        }
         self.index.extend(
             self.sparse[start..]
                 .iter()
                 .enumerate()
                 .map(|(i, (key, _))| (key.clone(), start + i)),
         );
-        self.live += names.len();
         debug_assert_eq!(self.index.len(), self.sparse.len());
+    }
+
+    // Only install_natives can create a nonempty sparse vector without
+    // an index. The slots are still the ordinary iteration vector, so
+    // next, weak references and deletion see the same positions.
+    fn sparse_slot(&self, key: &Key) -> Option<usize> {
+        if !self.index.is_empty() {
+            return self.index.get(key).copied();
+        }
+        // Deferred entries are exclusively static byte keys. Compare the
+        // length and first byte before touching the rest of either name.
+        let Key::Bytes(name) = key else { return None };
+        let target = name.as_slice();
+        self.sparse.iter().position(|(k, _)| {
+            let Key::Bytes(field) = k else { return false };
+            let field = field.as_slice();
+            field.len() == target.len() && field.first() == target.first() && field == target
+        })
+    }
+
+    #[inline]
+    fn ensure_index(&mut self) {
+        if !self.sparse.is_empty() && self.index.is_empty() {
+            self.index.extend(
+                self.sparse
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (key, _))| (key.clone(), i)),
+            );
+            debug_assert_eq!(self.index.len(), self.sparse.len());
+        }
     }
 
     // Match the capacities reached by repeated string insertion, without
@@ -207,10 +244,11 @@ impl Table {
         let offset = Self::offset(key);
         if offset.is_some_and(|i| i < self.array.capacity())
             || self.sparse.len() < self.sparse.capacity()
-            || self.index.contains_key(key)
+            || self.sparse_slot(key).is_some()
         {
             return Ok(());
         }
+        self.ensure_index();
         self.rebalance(key, offset)
     }
 
@@ -323,7 +361,7 @@ impl Table {
     fn pad_array(&mut self, size: usize) {
         while self.array.len() < size {
             let key = Key::Int(growth::slot_key(self.array.len()));
-            let v = if let Some(&slot) = self.index.get(&key) {
+            let v = if let Some(slot) = self.sparse_slot(&key) {
                 let v = std::mem::replace(&mut self.sparse[slot].1, Value::Nil);
                 self.holes += usize::from(v != Value::Nil);
                 v
@@ -418,7 +456,7 @@ impl Table {
     fn stored(&self, key: &Key) -> Option<&Value> {
         let entry = Self::offset(key)
             .and_then(|i| self.array.get(i))
-            .or_else(|| self.index.get(key).map(|&i| &self.sparse[i].1))?;
+            .or_else(|| self.sparse_slot(key).map(|i| &self.sparse[i].1))?;
         (*entry != Value::Nil).then_some(entry)
     }
 
@@ -431,10 +469,10 @@ impl Table {
                 return self.array.capacity().max(1) * size_of::<Value>();
             }
         }
-        if self.index.contains_key(key) {
+        if self.sparse_slot(key).is_some() {
             return 0;
         }
-        let index = if self.index.len() == self.index.capacity() {
+        let index = if self.sparse.len() == self.index.capacity() {
             self.index.capacity().max(3) * size_of::<(Key, usize)>()
         } else {
             0
@@ -552,6 +590,7 @@ impl Table {
                 return;
             }
         }
+        self.ensure_index();
         // Compact only for a new key. Reviving a deleted slot must
         // preserve its old iteration position. Outside this cold path
         // a single probe both finds and inserts the index entry.
@@ -587,7 +626,7 @@ impl Table {
         self.materialize();
         let slot = if let Some(slot) = Self::offset(key).and_then(|i| self.array.get_mut(i)) {
             slot
-        } else if let Some(&i) = self.index.get(key) {
+        } else if let Some(i) = self.sparse_slot(key) {
             let slot = &mut self.sparse[i].1;
             self.holes += usize::from(*slot != Value::Nil);
             slot
@@ -669,7 +708,7 @@ impl Table {
                 } else {
                     (
                         self.array.len(),
-                        self.index.get(&k).ok_or("invalid key to next")? + 1,
+                        self.sparse_slot(&k).ok_or("invalid key to next")? + 1,
                     )
                 }
             }
@@ -693,6 +732,50 @@ impl Extend<Entry> for Table {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn deferred_native_index_preserves_deletions_revival_and_growth() -> Result<()> {
+        let fields = ["m.a", "m.b", "m.c", "m.d"];
+        let mut lazy = Table::new();
+        let mut normal = Table::new();
+        for table in [&mut lazy, &mut normal] {
+            table.reserve_fields(fields.len());
+        }
+        lazy.install_natives(2, &fields);
+        for field in fields {
+            normal.insert(Key::literal(&field.as_bytes()[2..]), Value::Native(field));
+        }
+        let key = Key::bytes(b"b".to_vec());
+        assert!(lazy.index.is_empty());
+        assert_eq!(lazy.get(&key), normal.get(&key));
+        for absent in [b"".as_slice(), b"ba", b"b\0", b"\xff"] {
+            assert!(lazy.get(&Key::bytes(absent.to_vec())).is_none());
+        }
+        for table in [&mut lazy, &mut normal] {
+            table.ensure_array_size(8)?;
+            table.insert(Key::Int(7), Value::Int(42));
+        }
+        assert!(lazy.index.is_empty());
+        assert_eq!(lazy.get(&Key::Int(7)), Some(Value::Int(42)));
+        for table in [&mut lazy, &mut normal] {
+            table.remove(&key);
+            table.retain(|k, _| *k != Key::literal(b"c"));
+        }
+        assert!(lazy.get(&key).is_none());
+        let next = lazy.next(Some(key.clone()))?;
+        assert_eq!(next.unwrap().1, Value::Native("m.d"));
+        for k in [key, Key::Int(1), Key::literal(b"new"), Key::literal(b"c")] {
+            assert_eq!(lazy.growth_bytes(&k), normal.growth_bytes(&k));
+            for table in [&mut lazy, &mut normal] {
+                table.prepare_insert(&k)?;
+                table.insert(k.clone(), Value::Int(9));
+            }
+            assert!(lazy.stored_entries().eq(normal.stored_entries()));
+            assert_eq!(lazy.storage_bytes(), normal.storage_bytes());
+            assert_eq!(lazy.guest_storage_bytes(), normal.guest_storage_bytes());
+        }
+        Ok(())
+    }
 
     #[test]
     fn dense_keys_are_implicit_across_holes_and_rehashes() -> Result<()> {

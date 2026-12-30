@@ -192,12 +192,14 @@ impl Instruction {
         } else {
             Opcode::Setlist
         };
+        // The fields occupy disjoint 7/8/1/6/10-bit intervals. Addition
+        // cannot carry between them, even with the maximum legal inputs.
         let word = tag as u32
-            | (u32::from(dest) << 7)
-            | (u32::from(extra != 0) << 15)
-            | (u32::from(count) << 16)
-            | ((offset & 1023) << 22);
-        let suffix = (new || extra != 0).then_some(Self(Opcode::Extraarg as u32 | (extra << 7)));
+            + (u32::from(dest) << 7)
+            + (u32::from(extra != 0) << 15)
+            + (u32::from(count) << 16)
+            + ((offset & 1023) << 22);
+        let suffix = (new || extra != 0).then_some(Self(Opcode::Extraarg as u32 + (extra << 7)));
         Some((Self(word), suffix))
     }
 
@@ -228,6 +230,38 @@ impl Instruction {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn table_fields_round_trip_with_independent_hash_sizes() {
+        for new in [false, true] {
+            for count in 0..=u8::MAX {
+                for offset in [0, 1, 1023, 1024, 1025, u32::MAX] {
+                    let words = Instruction::table_words(new, 255, count, offset);
+                    assert_eq!(words.is_some(), count < 64);
+                    let Some((first, suffix)) = words else {
+                        continue;
+                    };
+                    assert_eq!(first.0 % 128, if new { 19 } else { 78 });
+                    assert_eq!(first.a(), 255);
+                    assert_eq!(first.vb(), usize::from(count));
+                    assert_eq!(first.k(), offset >= 1024);
+                    assert_eq!(suffix.is_some(), new || offset >= 1024);
+                    if let Some(extra) = suffix {
+                        assert_eq!(extra.0 % 128, 84);
+                        assert_eq!(extra.ax(), (offset / 1024) as usize);
+                    }
+                    let high = suffix.map_or(0, Instruction::ax);
+                    assert_eq!(first.table_offset(high), Some(offset as usize));
+                    let size = if count == 0 {
+                        0
+                    } else {
+                        2u64.pow(u32::from(count - 1))
+                    };
+                    assert_eq!(first.hash_slots(), usize::try_from(size).ok());
+                }
+            }
+        }
+    }
 
     #[test]
     fn mnemonic_lookup_is_exact_and_preserves_wire_numbers() {

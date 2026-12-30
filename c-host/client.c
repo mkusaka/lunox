@@ -164,12 +164,17 @@ static lua_State *try_thread_state(lua_State *L, int64_t tid) {
     for (lua_State *t=main->next_thread; t; t=t->next_thread)
         if (t->tid == tid) return t;
     ThreadBox *box = client_resize(L,NULL,LUA_TTHREAD,sizeof(*box));
+    if (!box) box=client_resize(L,NULL,LUA_TTHREAD,sizeof(*box));
     if (!box) return NULL;
     memset(box,0,sizeof(*box));
     memcpy(box->extra,lua_getextraspace(main),LUA_EXTRASPACE);
     lua_State *t = &box->state;
     init_hook_updates(t);
     t->main = main;
+    if (!init_stack(t)) {
+        client_resize(L,box,sizeof(*box),0);
+        return NULL;
+    }
     t->fd = main->fd;
     t->tid = tid;
     t->next_thread = main->next_thread;
@@ -720,7 +725,8 @@ int lua_checkstack(lua_State *L,int n) {
         int64_t target=R("checkstack",n,capacity);
         if (target<=1) return (int)target;
         size_t bytes=stack_bytes((size_t)target);
-        void *data=retry_resize(L,L->stack.data,L->stack.bytes,bytes);
+        /* Lua disables emergency collection while stack pointers move. */
+        void *data=client_resize(L,L->stack.data,L->stack.bytes,bytes);
         if (!data) return 0;
         L->stack=(Capacity){data,bytes};
     }
@@ -777,9 +783,24 @@ const char *lua_pushlstring(lua_State *L,const char *s,size_t n) {
     request(L,"push",4,0,s,n);
     return lua_tostring(L,-1);
 }
+static void push_cstring(lua_State *L,const char *s) {
+    /* Lua uses the low unsigned-int bits modulo 53. Only the row
+     * number, never the address, goes to the VM. */
+    unsigned bucket=(unsigned)(uintptr_t)s % 53;
+    request(L,"cstring",bucket,0,s,strlen(s));
+}
+
 const char *lua_pushstring(lua_State *L,const char *s) {
     if (!s) { lua_pushnil(L); return NULL; }
-    return lua_pushlstring(L,s,strlen(s));
+    push_cstring(L,s);
+    return lua_tostring(L,-1);
+}
+
+static void push_field_key(lua_State *L,const char *key) {
+    push_cstring(L,key);
+    /* Enforce a custom allocator's quota for the lookup key. The
+     * default allocator needs no C-visible copy of temporary keys. */
+    if (owner(L)->alloc!=luaL_alloc) (void)lua_tostring(L,-1);
 }
 /* Every builtin needs its own real, callable C address. IDs are determined
  * by the VM's initial sorted catalog, independent of client lookup order,
@@ -845,17 +866,17 @@ lua_CFunction lua_tocfunction(lua_State *L,int i) {
     return h && (uint64_t)h<=owner(L)->count ? owner(L)->callbacks[h-1] : NULL;
 }
 int lua_iscfunction(lua_State *L,int i) { return R("isc",i,0); }
-int lua_getglobal(lua_State *L,const char *k) { request(L,"push",4,0,k,strlen(k)); return R("get",0,0); }
-void lua_setglobal(lua_State *L,const char *k) { request(L,"push",4,0,k,strlen(k));lua_insert(L,-2);R("set",0,0); }
+int lua_getglobal(lua_State *L,const char *k) { push_field_key(L,k); return R("get",0,0); }
+void lua_setglobal(lua_State *L,const char *k) { push_field_key(L,k);lua_insert(L,-2);R("set",0,0); }
 int lua_gettable(lua_State *L,int i) { return R("get",i,0); }
 int lua_rawget(lua_State *L,int i) { return R("rawget",i,0); }
 void lua_settable(lua_State *L,int i) { R("set",i,0); }
 void lua_rawset(lua_State *L,int i) { R("rawset",i,0); }
 int lua_getfield(lua_State *L,int i,const char *k) {
-    i=lua_absindex(L,i);request(L,"push",4,0,k,strlen(k));return lua_gettable(L,i);
+    i=lua_absindex(L,i);push_field_key(L,k);return lua_gettable(L,i);
 }
 void lua_setfield(lua_State *L,int i,const char *k) {
-    i=lua_absindex(L,i);request(L,"push",4,0,k,strlen(k));lua_insert(L,-2);lua_settable(L,i);
+    i=lua_absindex(L,i);push_field_key(L,k);lua_insert(L,-2);lua_settable(L,i);
 }
 int lua_geti(lua_State *L,int i,lua_Integer k) {
     i=lua_absindex(L,i);lua_pushinteger(L,k);return lua_gettable(L,i);

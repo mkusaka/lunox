@@ -980,6 +980,10 @@ impl Lua {
                     .push((handle, Rc::downgrade(&value)));
                 s.values.push(Bytes(value));
             }
+            "cstring" => {
+                let peer = self.peer.as_mut().ok_or("no host")?;
+                s.values.push(Bytes(peer.copies.c_string(a, data)?));
+            }
             "forgetstring" => self.peer.as_mut().ok_or("no host")?.copies.forget(a),
             "tostring" => {
                 let value = match x {

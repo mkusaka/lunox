@@ -61,6 +61,13 @@ end
       local after=collectgarbage("count")
       print((middle-before)*1024,(after-middle)*1024,t[3](),t[4]())
     """,
+    "gc-option-terminator": r"""
+      local gc=collectgarbage
+      print(gc("param\0rest","pause\0rest",33),gc("param","pause",32),gc("param","pause",250))
+      print(gc("stop\0x"),gc("isrunning\0"),gc("restart\0x"),gc("isrunning"))
+      print(os.setlocale("C\0bad","numeric\0bad"))
+      print(string.len("C\0bad"))
+    """,
     "gc-table-delta": """
       collectgarbage("collect")
       collectgarbage("stop")
@@ -75,6 +82,34 @@ end
     "coroutine": "local t=coroutine.create(function(a) local x=coroutine.yield(a,2) return x+4 end) print(coroutine.resume(t,'hi')); print(coroutine.resume(t,8)); print(coroutine.status(t))",
     "coroutine-protected": "local f=coroutine.wrap(function() return pcall(function() coroutine.yield(1); return 5,6 end) end) print(f()); print(f())",
     "pairs-yield": "local t=setmetatable({}, {__pairs=function() coroutine.yield('paused'); return next,{},nil,1 end}); local f=coroutine.wrap(function() return pairs(t) end); print(f());print(select('#',f()))",
+    "weak-key-projection": r"""
+      local function trial(mode)
+        local t=setmetatable({}, {__mode=mode,anchor={tag=11}})
+        local a=setmetatable({}, {__mode='k'})
+        local b=setmetatable({}, {__mode='k'})
+        do
+          local k={}
+          t[t]=k
+          a[k]={tag=17}
+          b[k]={tag=19}
+          local dead={}
+          t[dead]={dead}
+          t[1]={tag=23}
+          t[2]={tag=29}
+          t[1]=nil
+        end
+        collectgarbage("collect")
+        collectgarbage("collect")
+        local k=t[t]
+        local n=0
+        for _ in pairs(t) do n=n+1 end
+        print(n,getmetatable(t).anchor.tag,k and a[k].tag,k and b[k].tag,t[2] and t[2].tag)
+      end
+      trial("k\0v")
+      trial("v\0k")
+      trial("kv")
+      trial("\0kv")
+    """,
     "weak-key": "local t=setmetatable({},{__mode='k'}) do local k={} t[k]={k} end collectgarbage() collectgarbage() print(next(t)==nil)",
     "gc-final": "local t=setmetatable({},{__gc=function() print('final') end}); t=nil; collectgarbage(); print('after')",
     "dump": "local function add(x) return x+2 end print(assert(load(string.dump(add,true)))(40))",

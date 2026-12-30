@@ -18,8 +18,13 @@ struct Export {
     owners: HashMap<*const Vec<u8>, Weak<Vec<u8>>>,
 }
 
+// Each zero-terminated API string lives in one row until eviction or
+// collection. A hit does not move the second entry to the front.
+type CacheRow = [Option<Rc<Vec<u8>>>; 2];
+
 #[derive(Default)]
 pub(super) struct Copies {
+    cache: HashMap<u8, CacheRow>,
     last: i64,
     entries: HashMap<Identity, Export>,
 }
@@ -46,6 +51,22 @@ fn retain_copy(released: &mut Vec<i64>, id: i64, live: usize) -> bool {
 }
 
 impl Copies {
+    pub(super) fn c_string(&mut self, bucket: i64, data: Vec<u8>) -> super::Result<Rc<Vec<u8>>> {
+        if !(0..53).contains(&bucket) {
+            return Err("invalid C string bucket".into());
+        }
+        let row = self.cache.entry(bucket as u8).or_default();
+        for hit in row.iter().flatten() {
+            if hit.as_slice() == data.as_slice() {
+                return Ok(hit.clone());
+            }
+        }
+        let text = Rc::new(data);
+        row.rotate_right(1);
+        row[0] = Some(text.clone());
+        Ok(text)
+    }
+
     pub(super) fn expose(&mut self, bytes: &Rc<Vec<u8>>) -> super::Result<(i64, Vec<u8>)> {
         use std::collections::hash_map::Entry;
         if bytes.is_empty() {
@@ -85,6 +106,11 @@ impl Copies {
     }
 
     pub(super) fn sweep(&mut self, released: &mut Vec<i64>) {
+        // Each miss creates a fresh Rc, so no two cache slots own the
+        // same bytes allocation. Drop cache-only roots before testing Weak.
+        for entry in self.cache.values_mut().flatten() {
+            drop(entry.take_if(|text| Rc::strong_count(text) == 1));
+        }
         self.entries.retain(|_, copy| {
             copy.owners
                 .retain(|_, bytes| owner_alive(bytes.strong_count()));
@@ -134,5 +160,24 @@ fn memory_error_uses_no_copy_id_or_release() -> super::Result<()> {
         assert!(released.is_empty());
     }
     assert_eq!(copies.last, 0);
+    Ok(())
+}
+
+#[test]
+fn c_string_cache_does_not_root_dead_exports() -> super::Result<()> {
+    let mut copies = Copies::default();
+    let first = copies.c_string(0, vec![42; 64])?;
+    let (id, _) = copies.expose(&first)?;
+    let other = copies.c_string(52, vec![42; 64])?;
+    assert!(!Rc::ptr_eq(&first, &other));
+    let mut released = vec![];
+    copies.sweep(&mut released);
+    assert!(released.is_empty());
+    assert!(Rc::ptr_eq(&first, &copies.c_string(0, vec![42; 64])?));
+    drop(first);
+    copies.sweep(&mut released);
+    assert_eq!(released, [id]);
+    assert!(copies.c_string(-1, vec![]).is_err());
+    assert!(copies.c_string(53, vec![]).is_err());
     Ok(())
 }

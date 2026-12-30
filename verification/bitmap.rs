@@ -2,6 +2,10 @@
 //! The collector must supply valid arena indices and a representable size.
 use vstd::prelude::*;
 
+#[path = "fragments/gc_graph.rs"]
+mod gc_graph;
+use gc_graph::{Heap,enqueues,outgoing};
+
 mod bitmap {
 use super::*;
 verus! {
@@ -429,6 +433,259 @@ proof fn implicit_range(es:Seq<Entry>, n:nat, wk:bool, wv:bool)
         assert(last.last()==(Key::Int,Value::Int,false));
         assert(last.drop_last() =~= es+Seq::new((n-1) as nat,|_:int| (Key::Int,Value::Int,false)));
         implicit_range(es,(n-1) as nat,wk,wv);
+    }
+}
+
+// The worklist marks the table before reading its entries. Every
+// snapshot bit used for an object key must include that mark.
+spec fn accurate(es:Seq<Entry>, table:Object, marked:ISet<Object>) -> bool
+    decreases es.len(),
+{
+    if es.len()==0 { true }
+    else {
+        let (k,_,bit)=es.last();
+        accurate(es.drop_last(),table,marked)
+            && match key_object(k) {
+                None => true,
+                Some(id) => bit == (id==table || marked.contains(id)),
+            }
+    }
+}
+
+// Membership of a table-key-value triple in the abstract ephemeron
+// relation, independent of the current mark state.
+spec fn ephemeron(es:Seq<Entry>, wk:bool, wv:bool, key:Object, value:Object) -> bool
+    decreases es.len(),
+{
+    if es.len()==0 { false }
+    else {
+        let (k,v,_)=es.last();
+        (wk && !wv && key_object(k)==Some(key) && value_object(v)==Some(value))
+            || ephemeron(es.drop_last(),wk,wv,key,value)
+    }
+}
+
+// Strong keys and non-weak values with an immediate or live key.
+spec fn follows(es:Seq<Entry>, wk:bool, wv:bool, table:Object, marked:ISet<Object>, obj:Object) -> bool
+    decreases es.len(),
+{
+    if es.len()==0 { false }
+    else {
+        let (k,v,_)=es.last();
+        let live=match key_object(k) {
+            None => true,
+            Some(id) => !wk || id==table || marked.contains(id),
+        };
+        (!wk && key_object(k)==Some(obj))
+            || (!wv && live && value_object(v)==Some(obj))
+            || follows(es.drop_last(),wk,wv,table,marked,obj)
+    }
+}
+
+proof fn pushed<T>(xs:Seq<T>,x:T,y:T)
+    ensures xs.push(x).contains(y)==(xs.contains(y)||x==y),
+{
+    if xs.contains(y) {
+        let i=choose |i:int| 0<=i<xs.len() && xs[i]==y;
+        assert(xs.push(x)[i]==y);
+    } else if x==y {
+        assert(xs.push(x)[xs.len() as int]==y);
+    } else if xs.push(x).contains(y) {
+        let i=choose |i:int| 0<=i<xs.push(x).len() && xs.push(x)[i]==y;
+        assert(i<xs.len());
+        assert(xs[i]==y);
+    }
+}
+
+proof fn edge_membership(es:Seq<Entry>, wk:bool, wv:bool, table:Object, marked:ISet<Object>,
+                         key:Object, value:Object)
+    requires accurate(es,table,marked),
+    ensures
+        expand(es,wk,wv).1.contains((key,value)) ==
+            (ephemeron(es,wk,wv,key,value) && !marked.contains(key) && key!=table),
+        expand(es,wk,wv).0.contains(value) == follows(es,wk,wv,table,marked,value),
+    decreases es.len(),
+{
+    if es.len()!=0 {
+        let prev=es.drop_last();
+        edge_membership(prev,wk,wv,table,marked,key,value);
+        let (ready,wait)=expand(prev,wk,wv);
+        let (k,v,bit)=es.last();
+        let left=key_object(k);
+        let right=value_object(v);
+        let q=if left.is_some() && !wk { ready.push(left.unwrap()) } else { ready };
+        if left.is_some() && !wk {
+            pushed(ready,left.unwrap(),value);
+        }
+        if right.is_some() && !wv {
+            if wk && left.is_some() && !bit {
+                pushed(wait,(left.unwrap(),right.unwrap()),(key,value));
+            } else {
+                pushed(q,right.unwrap(),value);
+            }
+        }
+    }
+}
+
+// Assign disjoint integer identities to the three arenas. Expose the
+// resulting list in the same Heap and enqueues predicate used by mark.rs.
+spec fn label(obj:Object) -> int {
+    match obj {
+        Object::Table(i) => 3*i,
+        Object::Function(i) => 3*i+1,
+        Object::Thread(i) => 3*i+2,
+    }
+}
+
+proof fn distinct_labels(x:Object,y:Object)
+    ensures (label(x)==label(y)) == (x==y),
+{
+    match x {
+        Object::Table(_) => {}
+        Object::Function(_) => {}
+        Object::Thread(_) => {}
+    }
+}
+
+spec fn original(id:int) -> Object {
+    choose |x:Object| label(x)==id
+}
+
+proof fn decode_identity(x:Object)
+    ensures original(label(x)) == x,
+{
+    assert(exists |y:Object| label(y)==label(x));
+    distinct_labels(original(label(x)),x);
+}
+
+spec fn encoded(pairs:Seq<(Object,Object)>) -> Seq<(int,int)>
+    decreases pairs.len(),
+{
+    if pairs.len()==0 { Seq::empty() }
+    else {
+        let (k,v)=pairs.last();
+        encoded(pairs.drop_last()).push((label(k),label(v)))
+    }
+}
+
+proof fn pair_encoding(pairs:Seq<(Object,Object)>, k:int, v:int)
+    ensures encoded(pairs).contains((k,v)) == (
+        label(original(k))==k && label(original(v))==v
+            && pairs.contains((original(k),original(v)))),
+    decreases pairs.len(),
+{
+    if pairs.len()!=0 {
+        let prior=pairs.drop_last();
+        let (x,y)=pairs.last();
+        pair_encoding(prior,k,v);
+        assert(prior.push(pairs.last()) =~= pairs);
+        pushed(prior,pairs.last(),(original(k),original(v)));
+        pushed(encoded(prior),(label(x),label(y)),(k,v));
+        decode_identity(x);
+        decode_identity(y);
+    }
+}
+
+spec fn projection(m:ISet<int>) -> ISet<Object> {
+    ISet::new(|x:Object| m.contains(label(x)))
+}
+
+// Other heap rows, including all edges from unrelated tables, are free.
+proof fn pending_projection(h:Heap, m:ISet<int>, table:Object, es:Seq<Entry>, wk:bool, wv:bool)
+    requires
+        accurate(es,table,projection(m)),
+        forall |k:int,v:int| #[trigger] h.weak_keys.contains((label(table),k,v)) ==
+            (label(original(k))==k && label(original(v))==v
+                && ephemeron(es,wk,wv,original(k),original(v))),
+    ensures enqueues(h,m,label(table),encoded(expand(es,wk,wv).1)),
+{
+    let list=encoded(expand(es,wk,wv).1);
+    assert forall |k:int,v:int| #[trigger] list.contains((k,v)) ==
+        (h.weak_keys.contains((label(table),k,v)) && !m.contains(k) && k!=label(table)) by {
+        pair_encoding(expand(es,wk,wv).1,k,v);
+        distinct_labels(original(k),table);
+        edge_membership(es,wk,wv,table,projection(m),original(k),original(v));
+    }
+}
+
+// Weak keys without a managed identity (e.g. strings) cannot delay a
+// strong value. A table's metatable is a separate unconditional edge.
+spec fn strong(es:Seq<Entry>, wk:bool, wv:bool, obj:Object) -> bool
+    decreases es.len(),
+{
+    if es.len()==0 { false }
+    else {
+        let (k,v,_)=es.last();
+        (!wk && key_object(k)==Some(obj))
+            || (!wv && (!wk || key_object(k).is_none()) && value_object(v)==Some(obj))
+            || strong(es.drop_last(),wk,wv,obj)
+    }
+}
+
+spec fn activated(es:Seq<Entry>, wk:bool, wv:bool, table:Object, m:ISet<Object>, obj:Object) -> bool {
+    exists |k:Object| #[trigger] ephemeron(es,wk,wv,k,obj) && (k==table || m.contains(k))
+}
+
+proof fn activation(es:Seq<Entry>, wk:bool, wv:bool, table:Object, m:ISet<Object>, obj:Object)
+    ensures follows(es,wk,wv,table,m,obj) == (strong(es,wk,wv,obj) || activated(es,wk,wv,table,m,obj)),
+    decreases es.len(),
+{
+    if es.len()!=0 {
+        let rest=es.drop_last();
+        let (key,v,_)=es.last();
+        activation(rest,wk,wv,table,m,obj);
+        if activated(es,wk,wv,table,m,obj) {
+            let k=choose |k:Object| ephemeron(es,wk,wv,k,obj) && (k==table || m.contains(k));
+            if ephemeron(rest,wk,wv,k,obj) {
+                assert(activated(rest,wk,wv,table,m,obj));
+            }
+        }
+        if activated(rest,wk,wv,table,m,obj) {
+            let k=choose |k:Object| ephemeron(rest,wk,wv,k,obj) && (k==table || m.contains(k));
+            assert(ephemeron(es,wk,wv,k,obj));
+            assert(activated(es,wk,wv,table,m,obj));
+        }
+        if wk && !wv && value_object(v)==Some(obj) && key_object(key).is_some() {
+            let k=key_object(key).unwrap();
+            if k==table || m.contains(k) {
+                assert(ephemeron(es,wk,wv,k,obj));
+                assert(activated(es,wk,wv,table,m,obj));
+            }
+        }
+    }
+}
+
+// Queue duplicates are immaterial to the mark set. The integer model's
+// outgoing edges agree with membership of each concrete ready object,
+// including an independently enqueued metatable.
+proof fn ready_projection(h:Heap, m:ISet<int>, table:Object, mt:Option<Object>,
+                          es:Seq<Entry>, wk:bool, wv:bool, obj:Object)
+    requires
+        accurate(es,table,projection(m)),
+        h.edges.contains((label(table),label(obj))) ==
+            (mt==Some(obj) || strong(es,wk,wv,obj)),
+        forall |k:int| #[trigger] h.weak_keys.contains((label(table),k,label(obj))) ==
+            (label(original(k))==k && ephemeron(es,wk,wv,original(k),obj)),
+    ensures outgoing(h,m,label(table),label(obj)) ==
+        (mt==Some(obj) || expand(es,wk,wv).0.contains(obj)),
+{
+    let u=label(table);
+    let v=label(obj);
+    edge_membership(es,wk,wv,table,projection(m),obj,obj);
+    activation(es,wk,wv,table,projection(m),obj);
+    if activated(es,wk,wv,table,projection(m),obj) {
+        let k=choose |k:Object| ephemeron(es,wk,wv,k,obj) && (k==table || projection(m).contains(k));
+        decode_identity(k);
+        assert(h.weak_keys.contains((u,label(k),v)));
+        assert(m.insert(u).contains(label(k)));
+        assert(outgoing(h,m,u,v));
+    }
+    if outgoing(h,m,u,v) && !h.edges.contains((u,v)) {
+        let k=choose |k:int| h.weak_keys.contains((u,k,v)) && m.insert(u).contains(k);
+        assert(ephemeron(es,wk,wv,original(k),obj));
+        distinct_labels(original(k),table);
+        assert(original(k)==table || projection(m).contains(original(k)));
+        assert(activated(es,wk,wv,table,projection(m),obj));
     }
 }
 }
