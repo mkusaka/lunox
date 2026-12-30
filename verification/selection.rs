@@ -6,6 +6,33 @@ mod open_results;
 use open_results::{Slot,expanded,visible};
 
 verus! {
+// Both GETVARG paths receive an already-normalized key.
+    fn extra_index(key: i64, len: usize) -> (out: Option<usize>)
+        ensures
+            out.is_some() <==> 1 <= key <= len,
+            out.is_some() ==> out.unwrap() < len && out.unwrap() + 1 == key,
+    {
+        // START RUST
+        let offset = usize::try_from(key).ok()?.checked_sub(1)?;
+        (offset < len).then_some(offset)
+        // END RUST
+    }
+
+    fn extra_count_key(key: &[u8]) -> (out: bool)
+        ensures out == (key@.len() == 1 && key@[0] == 110),
+    {
+        // START RUST
+        key.len() == 1 && key[0] == b'n'
+        // END RUST
+    }
+
+fn read_extra<T:Copy>(values:&[T],key:i64) -> (out:Option<T>)
+    ensures out == if 1 <= key <= values@.len() {Some(values@[key-1])} else {None},
+{
+    let offset = extra_index(key, values.len())?;
+    Some(values[offset])
+}
+
 // Lua 5.5 getnumargs validates the raw integer independently of wanted.
     fn vararg_count(n: i64, wanted: Option<usize>) -> (out: Option<usize>)
         ensures

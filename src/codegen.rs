@@ -632,11 +632,7 @@ impl Generator<'_> {
     }
 
     fn return_adjustment(&self) -> usize {
-        if self.proto.flags == PF_VAHID {
-            usize::from(self.proto.num_params) + 1
-        } else {
-            0
-        }
+        crate::validate::vararg_adjustment(self.proto.flags, self.proto.num_params)
     }
 
     fn return_values(&mut self, base: usize, count: usize) -> Result<()> {

@@ -554,7 +554,7 @@ pub(crate) fn gsub_template(
     work: usize,
     on_first: impl FnOnce() -> Result<()>,
     mut position: impl FnMut(usize, usize, &[u8]) -> Result<()>,
-) -> Result<(Vec<Value>, usize)> {
+) -> Result<(Vec<Value>, Option<usize>)> {
     let mut first = Some(on_first);
     substitute(&s, p, buffer, replacement.len(), work, |hit, output| {
         if let Some(publish) = first.take() {
@@ -575,7 +575,7 @@ pub(crate) fn gsub_shared_with(
     first_only: bool,
     failed: &mut Option<Vec<Value>>,
     mut replace: impl FnMut(Vec<Value>, usize) -> Result<Value>,
-) -> Result<(Vec<Value>, usize)> {
+) -> Result<(Vec<Value>, Option<usize>)> {
     substitute(&s, p, buffer, 0, work, |hit, output| {
         let mut prefix = Vec::new();
         let captures = hit
@@ -605,7 +605,7 @@ fn substitute(
     template_cost: usize,
     work: usize,
     mut write_match: impl FnMut(&Hit, &mut Vec<u8>) -> Result<bool>,
-) -> Result<(Vec<Value>, usize)> {
+) -> Result<(Vec<Value>, Option<usize>)> {
     let anchored = p.starts_with(b"^");
     let mut matcher = Matcher {
         source: s,
@@ -637,13 +637,14 @@ fn substitute(
             break;
         }
     }
+    // Some(0) discards an empty buffer, distinct from a changed empty result.
     // An unchanged subject returns by identity. Only bytes scanned
     // before the limit or anchor stopped us occupied the scratch buffer.
     let (value, discarded) = if changed {
         extend(output, &s[pos..])?;
-        (Value::bytes(std::mem::take(output)), 0)
+        (Value::bytes(std::mem::take(output)), None)
     } else {
-        (Bytes(s.clone()), output.len())
+        (Bytes(s.clone()), Some(output.len()))
     };
     Ok((vec![value, Int(count as i64)], discarded))
 }

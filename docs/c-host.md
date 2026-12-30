@@ -489,7 +489,9 @@ and control flow through callbacks.
   A malformed substitution or an invalid replacement value closes a
   promoted buffer containing the bytes appended before the error.
   When no replacement changes the subject, `string.gsub` returns the
-  original string. The client reserves a large temporary buffer for
+  current first argument, normally the original string. A callback can
+  change this argument or the next replacement via `debug.setlocal`.
+  The client reserves a large temporary buffer for
   the scanned prefix without shrinking it or allocating a new string.
   Before entering a replacement callback with a promoted prefix, the
   worker reserves the box and exposes its editable stack slot. The same

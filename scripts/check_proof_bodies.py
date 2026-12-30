@@ -187,6 +187,8 @@ KERNELS = [
     ("gc", "concat", "charge"),
     ("validate", "concat", "register_span"),
     ("vm", "selection", "select_offset"),
+    ("locals", "selection", "extra_index"),
+    ("locals", "selection", "extra_count_key"),
     ("vm", "selection", "vararg_space"),
     ("vm", "selection", "vararg_width"),
     ("vm", "selection", "vararg_count"),
@@ -206,6 +208,8 @@ KERNELS = [
     ("bytevm", "open_results", "split_holes"),
     ("bytevm", "open_results", "truncate"),
     ("validate", "register", "branch_target"),
+    ("validate", "prototype", "vararg_adjustment"),
+    ("validate", "prototype", "vararg_register"),
     ("validate", "prototype", "valid_descriptor"),
     ("validate", "prototype", "valid_captures"),
     ("validate", "flow", "instruction_width"),
@@ -649,25 +653,74 @@ def check(module, model, name):
         } else {
             lua.host_release_frame()?;
         }"""
+        swap_prefix = """#[cfg(feature = "c-host")]
+impl FailedCallback {
+    fn replace_prefix(&mut self, next: (usize, usize)) -> (usize, usize) {
+        let saved = (self.unprotected, self.resume_prefix);
+        self.unprotected = next.0;
+        self.resume_prefix = next.1;
+        saved
+    }
+}"""
+        direct_capture = """                        let capture = matches!(target, Value::Native(_) | Value::Function(_))
+                            && self.threads.peer_failure.is_some()
+                            && self.debug_state.require_base.is_none()
+                            && protected_boundary(stack).is_none();"""
+        direct_prefix = """                        // An unprotected native entry has not pushed its
+                        // own function yet. A continuation below already has.
+                        #[cfg(feature = "c-host")]
+                        let saved_prefix = if capture
+                            && let Value::Function(id) = &target
+                            && matches!(self.callbacks.get(id), Some(super::Callback::Peer(h)) if *h > 0)
+                            && let Some(failure) = &mut self.threads.peer_failure
+                        {
+                            let prefix = self.debug_state.stack.len();
+                            Some(failure.replace_prefix((prefix, prefix)))
+                        } else {
+                            None
+                        };
+                        let result = if !tail
+                            && redirects == 0
+                            && name.is_none()
+                            && matches!(
+                                target,
+                                Value::Native("coroutine.resume") | Value::Function(_)
+                            )
+                            && let Some(Activation::Lua(caller)) = stack.last()
+                            && caller.release_arguments(self, &target, &args)
+                        {
+                            let outcome = self.invoke_transferred(target.clone(), args);
+                            if let Ok(values) = &outcome {
+                                self.roots.values(values);
+                            }
+                            outcome
+                        } else {
+                            self.call_named(target.clone(), args, name.take())
+                        };
+                        #[cfg(feature = "c-host")]
+                        if let Some(saved) = saved_prefix
+                            && let Some(failure) = &mut self.threads.peer_failure
+                        {
+                            failure.replace_prefix(saved);
+                        }"""
+        if (rust.count(swap_prefix) != 1 or rust.count(direct_capture) != 1
+                or rust.count(direct_prefix) != 1 or rust.index(direct_capture) >= rust.index(direct_prefix)):
+            raise ValueError("review unprotected C entry depth before pushing the function")
         capture_prefix = """                        #[cfg(feature = "c-host")]
                         let saved_prefix = if let Some(failure) = &mut self.threads.peer_failure
                             && protected_boundary(stack).is_none()
                         {
                             let prefix = self.debug_state.stack.len().saturating_sub(1);
-                            Some((
-                                std::mem::replace(&mut failure.unprotected, prefix),
-                                std::mem::replace(&mut failure.resume_prefix, prefix),
-                            ))
+                            Some(failure.replace_prefix((prefix, prefix)))
                         } else {
                             None
                         };
                         let out = self.guarded(|vm| continuation.resume(vm, values));
                         #[cfg(feature = "c-host")]
-                        if let Some((depth, prefix)) = saved_prefix
+                        if let Some(saved) = saved_prefix
                             && let Some(failure) = &mut self.threads.peer_failure
                         {
-                            failure.unprotected = depth;
-                            failure.resume_prefix = prefix;
+                            failure.replace_prefix(saved);
                         }
                         let mut out = out?;"""
         hold_return = """        let returning = has_record && results >= 0;
@@ -940,6 +993,29 @@ def check(module, model, name):
         if verus.count(annotated) != 1:
             raise ValueError("number scanner loop annotations changed")
         verus = verus.replace(annotated, "        while end < data.len() {\n")
+    if name == "vararg_adjustment":
+        emitter = "".join((ROOT / "src/codegen.rs").read_text().split())
+        check = "ifmatches!(name,Return|Tailcall)&&c!=vararg_adjustment(p.flags,p.num_params){"
+        if ("".join(rust.split()).count(check) != 1
+                or emitter.count("constPF_VAHID:u8=1;") != 1
+                or emitter.count("crate::validate::vararg_adjustment(self.proto.flags,self.proto.num_params)") != 1
+                or emitter.count("self.emit_k(Op::Return,base,count,self.return_adjustment(),true)") != 1
+                or emitter.count("self.emit_call(call,base,argc,self.return_adjustment(),true)") != 1):
+            raise ValueError("review return and tail-call frame adjustment")
+    if name == "vararg_register":
+        uses = """        Vararg => {
+            span(a, c.saturating_sub(1))?;
+            vararg_register(p.flags, p.num_params, b, Some(ins.k()))?;
+        }
+        Getvarg => {
+            reg(a)?;
+            reg(b)?;
+            reg(c)?;
+            vararg_register(p.flags, p.num_params, b, None)?;
+        }"""
+        if (rust.count(uses) != 1 or rust.count("const HIDDEN_ARGS: u8 = 1;") != 1
+                or rust.count("const TABLE_ARGS: u8 = 2;") != 1):
+            raise ValueError("review vararg descriptor flags and operand validation order")
     if name == "valid_captures":
         annotated = """        while i < items.len()
             invariant
@@ -989,6 +1065,18 @@ def check(module, model, name):
                 };"""
         if rust.count(parts) != 1:
             raise ValueError("review loadbuffer mode, name and source ownership")
+    if name == "extra_index":
+        vm = "".join((ROOT / "src/vm.rs").read_text().split())
+        regs = "".join((ROOT / "src/bytevm.rs").read_text().split())
+        compact = "".join(rust.split())
+        for code, expression in (
+            (vm, "letkey=Key::new(self.one(env,key)?);locals::extra_field(values.as_ref(),key)"),
+            (regs, "letvalue=extra_field(extra,Key::new(r.read(c)?));r.write(a,value)?;"),
+            (compact, "extra_index(i,values.len()).map_or(Value::Nil,|offset|values[offset].clone())"),
+            (compact, "Some(Key::Bytes(name))ifextra_count_key(name.as_slice())=>"),
+        ):
+            if code.count(expression) != 1:
+                raise ValueError("review normalized key and live extra lookup")
     if name == "vararg_space":
         compact = "".join(rust.split())
         if (compact.count("ifwanted.is_none()&&!vararg_space(self.vararg_top(live),count){") != 1

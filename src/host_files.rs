@@ -364,17 +364,19 @@ impl Lua {
     pub(in crate::vm) fn host_substitution(
         &mut self,
         mut values: Values,
-        discarded: usize,
+        discarded: Option<usize>,
         args: &[Value],
         promoting: Option<Value>,
     ) -> Result<Values> {
         let Some(value @ Bytes(text)) = values.first() else {
             return Err("missing substitution result".into());
         };
-        let unchanged = matches!(args.first(), Some(Bytes(source)) if Rc::ptr_eq(source, text));
-        let size = if unchanged { discarded } else { text.len() };
+        let unchanged = discarded.is_some();
+        let size = discarded.unwrap_or(text.len());
         if size <= FILE_BLOCK || !CHANNEL.with(|ch| ch.get().is_some()) {
-            if !unchanged {
+            if unchanged {
+                values[0].clone_from(&args[0]);
+            } else {
                 self.host_buffer_string(value, args, None)?;
             }
         } else {
@@ -397,6 +399,10 @@ impl Lua {
         let Some(values) = substitution else {
             return self.unwind(vec![boxed], Ok(()));
         };
+        if unchanged {
+            // lua_pushvalue(L, 1) sees an edit made by a callback.
+            values[0].clone_from(&args[0]);
+        }
         let Some(frame) = self.debug_state.locals.last() else {
             return self.unwind(vec![boxed], Ok(()));
         };
@@ -472,7 +478,9 @@ impl Lua {
         // is the matching byte of its original prefix. Validate this
         // before reserving a box or entering any nested host operation.
         let scratch = if text.is_none() {
-            let Some(Bytes(source)) = args.first() else {
+            // The first argument may have been replaced by debug.setlocal.
+            // Until lua_pushvalue, the matcher keeps the original subject.
+            let Some(Bytes(source)) = substitution.as_deref().and_then(|v| v.first()) else {
                 return Err("missing substitution subject".into());
             };
             Some(source.get(..size).ok_or("invalid substitution prefix")?)
@@ -604,9 +612,9 @@ impl Lua {
         (boxed, id): (Value, i64),
         args: &[Value],
         prefix: &[u8],
-        outcome: Result<(Values, usize)>,
+        outcome: Result<(Values, Option<usize>)>,
     ) -> Result<Values> {
-        if let Ok((values, 0)) = &outcome {
+        if let Ok((values, None)) = &outcome {
             let Some(value @ Bytes(text)) = values.first() else {
                 return Err("missing substitution result".into());
             };
@@ -628,11 +636,7 @@ impl Lua {
         }
         match outcome {
             Ok((mut values, discarded)) => {
-                if discarded != 0 {
-                    // lua_pushvalue(L, 1) observes a replacement made via debug.setlocal.
-                    values[0].clone_from(&args[0]);
-                }
-                self.close_result_box(boxed, args, Some(&mut values), discarded != 0)?;
+                self.close_result_box(boxed, args, Some(&mut values), discarded.is_some())?;
                 Ok(values)
             }
             Err(message) if self.host_format_marker(args.len(), &boxed) => Err(message),

@@ -166,3 +166,25 @@ assert(first == 71 and total == 2)
 assert(table.concat(lines, ",") == "call,line2,line3,line4,return")
 local readonly, why = load("return function(..._ENV) _ENV={} end")
 assert(not readonly and why:find("attempt to assign to const variable '_ENV'", 1, true))
+
+-- Only normalized integral keys are argument positions. The raw byte
+-- string "n" is a separate count key, including after concatenation.
+local function choose()
+    assert(debug.setlocal(2, -1, 63))
+    return 1.0
+end
+local function key_types(...v)
+    local _, first = debug.getlocal(1, -1)
+    assert(first == 15 and v[1] == first and v[1.0] == first and v[2.0] == 22)
+    assert(v.n == 2 and v["" .. "n"] == 2 and v[string.char(110)] == 2)
+    assert(v["n\0"] == nil and v["\0n"] == nil and v["\255"] == nil)
+    assert(v[0] == nil and v[-0.0] == nil and v[-1] == nil and v[3] == nil)
+    assert(v[1.5] == nil and v["1"] == nil and v["1.0"] == nil)
+    assert(v[nil] == nil and v[false] == nil and v[{}] == nil)
+    assert(v[math.mininteger] == nil and v[math.maxinteger] == nil)
+    assert(v[0x1p63] == nil and v[-0x1p63] == nil and v[0x1p53] == nil)
+    assert(v[0/0] == nil and v[math.huge] == nil and v[-math.huge] == nil)
+    return v[choose()], v[1], ...
+end
+local changed, again, left, right = key_types(15, 22)
+assert(changed == 63 and again == 63 and left == 63 and right == 22)

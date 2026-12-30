@@ -134,8 +134,24 @@ impl Lua {
         slots: &[Value],
         extra: Option<Value>,
     ) -> Result<()> {
+        self.host_buffer_operand(value, slots, None, extra)
+    }
+
+    // A refused capture or numeric conversion leaves the current buffer
+    // in place. The pending closer belongs to this precise slot.
+    #[cfg(all(feature = "c-host", target_os = "linux"))]
+    fn host_buffer_operand(
+        &mut self,
+        value: &Value,
+        slots: &[Value],
+        marker: Option<&Value>,
+        extra: impl IntoIterator<Item = Value>,
+    ) -> Result<()> {
         if let Err(message) = self.host_string_result(value) {
-            let marker = self.host_buffer_marker()?;
+            let marker = match marker {
+                Some(value) => value.clone(),
+                None => self.host_buffer_marker()?,
+            };
             self.host_error_frame(|| slots.iter().cloned().chain([marker]).chain(extra).collect())?;
             return Err(message);
         }
@@ -146,22 +162,17 @@ impl Lua {
     fn host_capture_args(
         &mut self,
         slots: &[Value],
+        marker: Option<&Value>,
         replacement: &Value,
         captures: &[Value],
     ) -> Result<()> {
         for (i, capture) in captures.iter().enumerate() {
-            if let Err(message) = self.host_string_result(capture) {
-                let marker = self.host_buffer_marker()?;
-                self.host_error_frame(|| {
-                    slots
-                        .iter()
-                        .cloned()
-                        .chain([marker, replacement.clone()])
-                        .chain(captures[..i].iter().cloned())
-                        .collect()
-                })?;
-                return Err(message);
-            }
+            self.host_buffer_operand(
+                capture,
+                slots,
+                marker,
+                std::iter::once(replacement).chain(&captures[..i]).cloned(),
+            )?;
         }
         Ok(())
     }
@@ -187,7 +198,7 @@ impl Lua {
 
     fn gsub_result(
         &mut self,
-        outcome: Result<(Values, usize)>,
+        outcome: Result<(Values, Option<usize>)>,
         _slots: &[Value],
         _promoting: &mut Option<Value>,
     ) -> Result<Values> {
@@ -223,6 +234,8 @@ impl Lua {
             *live = Some((base, frame.bindings.clone()));
         }
         let (base, cells) = live.as_ref().unwrap();
+        // A later match may have promoted the inline placeholder.
+        cells[*base + args.len()].1.borrow_mut().clone_from(boxed);
         let outcome = call(self);
         for (value, (_, cell)) in args.iter_mut().chain([boxed]).zip(&cells[*base..]) {
             *value = cell.borrow().clone();
@@ -310,6 +323,8 @@ impl Lua {
         let mut capacity = 1024;
         #[cfg(all(feature = "c-host", target_os = "linux"))]
         let mut live = None;
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        let mut inline = None;
         let mut in_callback = false;
         let mut rejected = Vec::new();
         let table = matches!(replacement, Value::Table(_));
@@ -331,12 +346,15 @@ impl Lua {
                 self.tick()?;
                 let target = slots[2].clone();
                 #[cfg(all(feature = "c-host", target_os = "linux"))]
-                if table {
-                    if let Some(key) = captures.first() {
-                        self.host_buffer_string(key, slots, None)?;
+                {
+                    let marker = active.as_ref().map(|(v, _)| v).or(inline.as_ref());
+                    if table {
+                        if let Some(key) = captures.first() {
+                            self.host_buffer_operand(key, slots, marker, None)?;
+                        }
+                    } else {
+                        self.host_capture_args(slots, marker, &target, &captures)?;
                     }
-                } else {
-                    self.host_capture_args(slots, &target, &captures)?;
                 }
                 let call = |vm: &mut Self| -> Result<Value> {
                     if table {
@@ -350,6 +368,11 @@ impl Lua {
                 #[cfg(all(feature = "c-host", target_os = "linux"))]
                 let result = if let Some((boxed, _)) = &mut active {
                     self.substitution_callback(slots, boxed, &mut live, call)?
+                } else if self.peer.is_some() {
+                    if inline.is_none() {
+                        inline = Some(self.host_buffer_marker()?);
+                    }
+                    self.substitution_callback(slots, inline.as_mut().unwrap(), &mut live, call)?
                 } else {
                     call(self)?
                 };
@@ -359,7 +382,8 @@ impl Lua {
                 let result =
                     if matches!(result, Value::Int(_) | Value::Float(_)) && self.peer.is_some() {
                         let text = Value::bytes(crate::ops::render(&result));
-                        self.host_buffer_string(&text, slots, Some(result))?;
+                        let marker = active.as_ref().map(|(v, _)| v).or(inline.as_ref());
+                        self.host_buffer_operand(&text, slots, marker, Some(result))?;
                         text
                     } else {
                         result
@@ -390,7 +414,9 @@ impl Lua {
         #[cfg(all(feature = "c-host", target_os = "linux"))]
         if let Some((base, cells)) = live {
             drop(cells);
-            if let Some(frame) = self.debug_state.locals.last_mut() {
+            let keep =
+                self.debug_state.return_slots() && matches!(&outcome, Ok((_, Some(0..=1024))));
+            if !keep && let Some(frame) = self.debug_state.locals.last_mut() {
                 std::rc::Rc::make_mut(&mut frame.bindings).truncate(base);
             }
         }
@@ -399,7 +425,7 @@ impl Lua {
             // Only a changed result moves out the prefix vector. A
             // failed conversion or unchanged result still owns it.
             let size = match &outcome {
-                Ok((values, 0)) => match values.first() {
+                Ok((values, None)) => match values.first() {
                     Some(Value::Bytes(text)) => text.len(),
                     _ => unreachable!(),
                 },
@@ -416,11 +442,21 @@ impl Lua {
                         if let Some(captures) = failed
                             && !table
                         {
-                            rejected.push(replacement);
+                            if let Err(error) =
+                                self.host_capture_args(slots, Some(&active.0), &slots[2], &captures)
+                            {
+                                return self.finish_substitution(
+                                    active,
+                                    slots,
+                                    &buffer.prefix,
+                                    Err(error),
+                                );
+                            }
+                            rejected.push(slots[2].clone());
                             rejected.extend(captures);
                         }
                         self.pattern_error(&args, false, rejected, message)
-                            .map(|v| (v, 0))
+                            .map(|v| (v, None))
                     }
                     other => other,
                 };
@@ -433,7 +469,7 @@ impl Lua {
                     && !table
                 {
                     #[cfg(all(feature = "c-host", target_os = "linux"))]
-                    self.host_capture_args(slots, &replacement, &captures)?;
+                    self.host_capture_args(slots, inline.as_ref(), &replacement, &captures)?;
                     rejected.push(replacement);
                     rejected.extend(captures);
                 }

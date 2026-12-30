@@ -1249,6 +1249,61 @@ static void format_changed_arguments(void) {
     lua_close(L);
 }
 
+static void inline_substitution_slots(void) {
+    lua_State *L=luaL_newstate();
+    assert(L);
+    luaL_openlibs(L);
+    assert(!luaL_dostring(L,
+        "local saved\n"
+        "local called=0\n"
+        "local function second(s)\n"
+        " local _,box=debug.getlocal(2,4)\n"
+        " assert(box==saved)\n"
+        " called=called+1\n"
+        " return 'S'\n"
+        "end\n"
+        "local function first(s)\n"
+        " local name,box=debug.getlocal(2,4)\n"
+        " assert(name=='(C temporary)' and type(box)=='userdata')\n"
+        " saved=box\n"
+        " assert(debug.setlocal(2,3,second)=='(C temporary)')\n"
+        " return 'F'\n"
+        "end\n"
+        "local s,n=string.gsub('aa','a',first)\n"
+        "assert(s=='FS' and n==2 and called==1)\n"
+        "local marker={}\n"
+        "local function changed(s)\n"
+        " assert(debug.setlocal(2,1,marker)=='(C temporary)')\n"
+        " return false\n"
+        "end\n"
+        "local v,k=string.gsub('q','q',changed)\n"
+        "assert(v==marker and k==1)\n"
+        "v,k=string.gsub('','',changed)\n"
+        "assert(v==marker and k==1)\n"
+        "v,k=string.gsub('q'..string.rep('X',1200),'q',changed)\n"
+        "assert(v==marker and k==1)\n"
+        "v,k=string.gsub('x','',first)\n"
+        "assert(v=='FxS' and k==2 and called==2)\n"
+        "local large=string.rep('Y',1100)\n"
+        "local mt=debug.getregistry()['_UBOX*']\n"
+        "local promoted\n"
+        "local function after()\n"
+        " local _,real=debug.getlocal(2,4)\n"
+        " promoted=real~=saved and getmetatable(real)==mt\n"
+        " return '!'\n"
+        "end\n"
+        "local function before()\n"
+        " local _,box=debug.getlocal(2,4)\n"
+        " saved=box\n"
+        " debug.setlocal(2,3,after)\n"
+        " return large\n"
+        "end\n"
+        "v,k=string.gsub('bb','b',before)\n"
+        "assert(v==large..'!' and k==2 and promoted)\n"
+    ));
+    lua_close(L);
+}
+
 static void partial_pack_close(void) {
     for (int edit=0;edit<2;edit++) {
         lua_State *L=luaL_newstate();
@@ -1930,6 +1985,7 @@ static void fresh_library_quotas(void) {
     partial_substitution_close();
     live_substitution_close();
     format_changed_arguments();
+    inline_substitution_slots();
     partial_pack_close();
     substitution_box_slots();
     substitution_box_close();

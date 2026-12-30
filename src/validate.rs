@@ -30,6 +30,35 @@ fn valid_descriptor(
     Ok(())
 }
 
+pub(crate) fn vararg_adjustment(flags: u8, params: u8) -> usize {
+    if flags == HIDDEN_ARGS {
+        usize::from(params) + 1
+    } else {
+        0
+    }
+}
+
+// VARARG carries a table bit. Hidden bulk reads ignore B. GETVARG
+// has no such bit and must name the hidden parameter slot in B.
+fn vararg_register(
+    flags: u8,
+    params: u8,
+    b: usize,
+    table: Option<bool>,
+) -> std::result::Result<(), &'static str> {
+    if let Some(k) = table {
+        if flags == 0 || k != (flags == TABLE_ARGS) {
+            return Err("wrong vararg storage kind");
+        }
+        if k && b != usize::from(params) {
+            return Err("wrong vararg table register");
+        }
+    } else if flags != HIDDEN_ARGS || b != usize::from(params) {
+        return Err("invalid hidden vararg register");
+    }
+    Ok(())
+}
+
 fn valid_captures(items: &[Upvalue], registers: u8, inherited: usize) -> bool {
     let mut i = 0;
     while i < items.len() {
@@ -333,15 +362,8 @@ fn check_op(p: &Proto, pc: usize) -> Result<()> {
         }
         Ok(())
     };
-    if matches!(name, Return | Tailcall) {
-        let adjustment = if p.flags == HIDDEN_ARGS {
-            usize::from(p.num_params) + 1
-        } else {
-            0
-        };
-        if c != adjustment {
-            return Err("wrong return frame adjustment".into());
-        }
+    if matches!(name, Return | Tailcall) && c != vararg_adjustment(p.flags, p.num_params) {
+        return Err("wrong return frame adjustment".into());
     }
     match name {
         Return0 => return Ok(()),
@@ -515,20 +537,13 @@ fn check_op(p: &Proto, pc: usize) -> Result<()> {
         }
         Vararg => {
             span(a, c.saturating_sub(1))?;
-            if p.flags == 0 || ins.k() != (p.flags == TABLE_ARGS) {
-                return Err("wrong vararg storage kind".into());
-            }
-            if ins.k() && b != usize::from(p.num_params) {
-                return Err("wrong vararg table register".into());
-            }
+            vararg_register(p.flags, p.num_params, b, Some(ins.k()))?;
         }
         Getvarg => {
             reg(a)?;
             reg(b)?;
             reg(c)?;
-            if p.flags != HIDDEN_ARGS || b != usize::from(p.num_params) {
-                return Err("invalid hidden vararg register".into());
-            }
+            vararg_register(p.flags, p.num_params, b, None)?;
         }
         Errnnil => {
             reg(a)?;
@@ -715,6 +730,75 @@ mod tests {
             p.code[0] = op("LOADTRUE", 0, 0, 0)?;
             assert!(validate(&p).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn hidden_frame_adjustment_fits_the_last_byte() -> Result<()> {
+        let mut p = prototype(vec![
+            op("VARARGPREP", 0, 0, 0)?,
+            op("TAILCALL", 0, 1, 255)?,
+            op("RETURN", 0, 0, 255)?,
+        ]);
+        p.num_params = 254;
+        p.max_stack = 255;
+        p.flags = HIDDEN_ARGS;
+        validate(&p)?;
+        for pc in [1, 2] {
+            p.code[pc] ^= 1 << 24;
+            assert_eq!(
+                validate(&p),
+                Err(format!("instruction {pc}: wrong return frame adjustment"))
+            );
+            p.code[pc] ^= 1 << 24;
+        }
+        p.num_params = 255;
+        assert_eq!(validate(&p), Err("invalid variadic frame".into()));
+        p.num_params = 254;
+        p.flags = TABLE_ARGS;
+        p.code[1] = op("TAILCALL", 0, 1, 0)?;
+        p.code[2] = op("RETURN", 0, 0, 0)?;
+        validate(&p)?;
+        assert_eq!(vararg_adjustment(0, 255), 0);
+        assert_eq!(vararg_adjustment(HIDDEN_ARGS, 0), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn variadic_reads_preserve_kind_and_register_error_order() -> Result<()> {
+        let mut p = prototype(vec![
+            op("VARARGPREP", 0, 0, 0)?,
+            op("VARARG", 1, 255, 2)?,
+            op("RETURN", 1, 2, 1)?,
+        ]);
+        p.flags = HIDDEN_ARGS;
+        validate(&p)?; // The hidden bulk read has no table operand.
+        p.flags = TABLE_ARGS;
+        p.code[2] = op("RETURN", 1, 2, 0)?;
+        assert_eq!(
+            validate(&p),
+            Err("instruction 1: wrong vararg storage kind".into())
+        );
+        p.code[1] = Instruction::abc("VARARG", 1, 1, 2, true)?.0;
+        assert_eq!(
+            validate(&p),
+            Err("instruction 1: wrong vararg table register".into())
+        );
+        p.code[1] = Instruction::abc("VARARG", 1, 0, 2, true)?.0;
+        validate(&p)?;
+        p.code[1] = op("GETVARG", 1, 0, 1)?;
+        assert_eq!(
+            validate(&p),
+            Err("instruction 1: invalid hidden vararg register".into())
+        );
+        p.code[1] = op("GETVARG", 1, 2, 1)?;
+        assert!(
+            validate(&p)
+                .unwrap_err()
+                .contains("register range exceeds frame")
+        );
+        p.flags = HIDDEN_ARGS | TABLE_ARGS;
+        assert_eq!(validate(&p), Err("invalid variadic frame".into()));
         Ok(())
     }
 

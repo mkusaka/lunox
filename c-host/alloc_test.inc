@@ -5020,6 +5020,61 @@ static int returning_protected(lua_State *L) {
     abort();
 }
 
+static int close_immediate(lua_State *L) {
+    assert(lua_gettop(L)==1 && lua_topointer(L,1)==returning_object);
+    ++returning_calls;
+    if (returning_fault) {
+        lua_pushinteger(L,44);
+        return lua_error(L);
+    }
+    return 0;
+}
+
+static int return_immediate(lua_State *L) {
+    lua_newtable(L);
+    returning_object=lua_topointer(L,-1);
+    lua_newtable(L);
+    lua_pushcfunction(L,close_immediate);
+    lua_setfield(L,-2,"__close");
+    lua_setmetatable(L,-2);
+    lua_toclose(L,-1);
+    lua_pushinteger(L,42);
+    return 1;
+}
+
+static void implicit_close_errors(void) {
+    /* A protected caller receives only the error. The other entries
+     * leave the closer's own object and both copies of the error. */
+    for (int mode=0;mode<4;++mode)
+    for (returning_fault=0;returning_fault<2;++returning_fault) {
+        lua_State *L=luaL_newstate();
+        assert(L);
+        returning_calls=0;
+        if (mode>=2) {
+            const char *script=mode==2 ? "local f=...; local x=f(); return x"
+                                       : "local f=...; return f()";
+            assert(luaL_loadstring(L,script)==LUA_OK);
+        }
+        lua_pushcfunction(L,return_immediate);
+        int n=-1;
+        int status=mode ? lua_resume(L,NULL,mode>=2,&n) : lua_pcall(L,0,1,0);
+        assert(returning_calls==1);
+        if (!returning_fault) {
+            assert(status==LUA_OK && lua_gettop(L)==1 && lua_tointeger(L,1)==42);
+            if (mode) assert(n==1);
+        } else if (!mode) {
+            assert(status==LUA_ERRRUN && lua_gettop(L)==1 && lua_tointeger(L,1)==44);
+        } else {
+            assert(status==LUA_ERRRUN && n==3 && lua_gettop(L)==3);
+            assert(lua_topointer(L,1)==returning_object);
+            assert(lua_tointeger(L,2)==44 && lua_tointeger(L,3)==44);
+            assert(lua_closethread(L,NULL)==LUA_ERRRUN);
+            assert(lua_status(L)==LUA_OK && lua_tointeger(L,-1)==44);
+        }
+        lua_close(L);
+    }
+}
+
 static void implicit_return_records(void) {
     if (sizeof(void *)!=8 || LUA_EXTRASPACE!=8) return;
     /* Each returning callback and the final yielding closer own a record.
@@ -7390,6 +7445,63 @@ static void utf8_promotion(void) {
     }
 }
 
+static int substitution_number(lua_State *L) {
+    void *ud=NULL;
+    lua_getallocf(L,&ud);
+    Ledger *state=ud;
+    state->reject_tag=LUA_TSTRING;
+    lua_pushinteger(L,15409218);
+    return 1;
+}
+static void substitution_capture_pressure(void) {
+    for (int mode=0;mode<6;mode++) {
+        Ledger state={0};
+        lua_State *L=lua_newstate(diagnostic_alloc,&state,1);
+        assert(L);
+        luaL_openlibs(L);
+        assert(!luaL_dostring(L,
+            "string.rep('P',1100);collectgarbage();collectgarbage();local mt=assert(debug.getregistry()['_UBOX*']);"
+            "local old,gc=mt.__close,mt.__gc;closed=0;freed=0;"
+            "mt.__close=function(b,e) closed=closed+1;old(b,e) end;"
+            "mt.__gc=function(b) freed=freed+1;gc(b) end"));
+        int kind=mode/2,guarded=mode%2;
+        lua_State *t=guarded ? L : lua_newthread(L);
+        lua_getglobal(t,"string");lua_getfield(t,-1,"gsub");lua_remove(t,-2);
+        char data[1090];memset(data,'X',1025);memset(data+1025,'a',65);
+        lua_pushlstring(t,data,sizeof(data));
+        lua_pushliteral(t,"a+");
+        if (kind==1) lua_newtable(t);
+        else lua_pushcfunction(t,substitution_number);
+        if (kind!=2) state.reject_tag=LUA_TSTRING;
+        int n=0,status=guarded ? lua_pcall(t,3,2,0) : lua_resume(t,L,3,&n);
+        state.reject_tag=0;
+        assert(status==LUA_ERRMEM && state.denied);
+        assert(!strcmp(lua_tostring(t,-1),"not enough memory"));
+        lua_getglobal(L,"closed");
+        assert(lua_tointeger(L,-1)==guarded);
+        lua_pop(L,1);
+        if (guarded) assert(lua_gettop(L)==1);
+        else {
+            assert(n==(kind==1 ? 5 : 6) && lua_gettop(t)==n);
+            assert(lua_type(t,4)==LUA_TUSERDATA);
+            assert(lua_getmetatable(t,4));
+            luaL_getmetatable(t,"_UBOX*");
+            assert(lua_rawequal(t,-2,-1));
+            lua_pop(t,2);
+            if (!kind) assert(lua_rawequal(t,3,5));
+            if (kind==2) assert(lua_tointeger(t,5)==15409218);
+            assert(lua_closethread(t,L)==LUA_ERRMEM);
+        }
+        lua_gc(L,LUA_GCCOLLECT);
+        lua_gc(L,LUA_GCCOLLECT);
+        lua_getglobal(L,"closed");
+        lua_getglobal(L,"freed");
+        assert(lua_tointeger(L,-2)==1 && lua_tointeger(L,-1)==1);
+        lua_close(L);
+        assert(!state.live);
+    }
+}
+
 static void unchanged_gsub_buffer(void) {
     for (int mode=0;mode<8;++mode) {
         Ledger state={0};
@@ -7431,6 +7543,7 @@ static void unchanged_gsub_buffer(void) {
 }
 
 static void gsub_promotion(void) {
+    substitution_capture_pressure();
     unchanged_gsub_buffer();
     for (int mode=0;mode<12;++mode) {
         Ledger state={0};
@@ -8150,6 +8263,7 @@ static void alloc_test(void) {
     parked_frame_faults();
     bare_yield_records();
     implicit_return_records();
+    implicit_close_errors();
     protected_record_counts();
     self_stack_counts();
     self_stack_errors();

@@ -43,6 +43,79 @@ spec fn descriptor(params:u8,stack:u8,flags:u8,upvalues:nat,words:nat) -> bool {
         // END RUST
     }
 
+    pub(crate) fn vararg_adjustment(flags: u8, params: u8) -> (out: usize)
+        ensures out == if flags == 1 {params+1} else {0},
+    {
+        // START RUST
+        if flags == HIDDEN_ARGS {
+            usize::from(params) + 1
+        } else {
+            0
+        }
+        // END RUST
+    }
+
+// The compiler can encode the adjustment without truncation. In a
+// hidden frame the displacement also fits the allocated window.
+fn encoded_adjustment(params:u8,stack:u8,flags:u8,upvalues:usize,words:usize) -> (c:u8)
+    requires descriptor(params,stack,flags,upvalues as nat,words as nat),
+    ensures
+        c <= stack,
+        (c == 0) == (flags != 1),
+        flags == 1 ==> c as int == params+1,
+{
+    let value = vararg_adjustment(flags, params);
+    assert(value <= stack);
+    value as u8
+}
+
+spec fn access_ok(flags:u8, params:u8, b:usize, table:Option<bool>) -> bool {
+    match table {
+        None => flags == 1 && b as int == params as int,
+        Some(k) => flags != 0 && k == (flags == 2) && (!k || b as int == params as int),
+    }
+}
+
+    fn vararg_register(
+        flags: u8,
+        params: u8,
+        b: usize,
+        table: Option<bool>,
+    ) -> (out: std::result::Result<(), &'static str>)
+        ensures out.is_ok() == access_ok(flags, params, b, table),
+    {
+        // START RUST
+        if let Some(k) = table {
+            if flags == 0 || k != (flags == TABLE_ARGS) {
+                return Err("wrong vararg storage kind");
+            }
+            if k && b != usize::from(params) {
+                return Err("wrong vararg table register");
+            }
+        } else if flags != HIDDEN_ARGS || b != usize::from(params) {
+            return Err("invalid hidden vararg register");
+        }
+        Ok(())
+        // END RUST
+    }
+
+// Only table expansion and indexed hidden reads consume B. For bulk
+// hidden reads the descriptor still reserves a private parameter slot.
+proof fn variadic_slot(params:u8,stack:u8,flags:u8,upvalues:nat,words:nat,
+                       b:usize,table:Option<bool>)
+    requires descriptor(params,stack,flags,upvalues,words), access_ok(flags,params,b,table),
+    ensures
+        params < stack,
+        (flags == 2) == (table == Some(true)),
+        (flags == 1) == (table != Some(true)),
+        table != Some(false) ==> b as int == params as int && (b as int) < stack as int,
+{
+    match table {
+        None => {},
+        Some(_) => {},
+    }
+}
+
     fn valid_captures(items: &[Upvalue], registers: u8, inherited: usize) -> (ok: bool)
         ensures ok==(forall |i:int| 0<=i<items.len() ==> fits(#[trigger] items@[i],registers,inherited)),
     {

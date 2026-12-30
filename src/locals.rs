@@ -18,12 +18,23 @@ pub(super) fn with_extra<T>(extra: Option<&Extra>, read: impl FnOnce(&[Value]) -
     }
 }
 
+fn extra_index(key: i64, len: usize) -> Option<usize> {
+    let offset = usize::try_from(key).ok()?.checked_sub(1)?;
+    (offset < len).then_some(offset)
+}
+
+fn extra_count_key(key: &[u8]) -> bool {
+    key.len() == 1 && key[0] == b'n'
+}
+
 pub(super) fn extra_field(extra: Option<&Extra>, key: Option<Key>) -> Value {
     with_extra(extra, |values| match key {
-        Some(Key::Int(i)) if i > 0 => usize::try_from(i - 1)
-            .ok()
-            .map_or(Value::Nil, |n| at(values, n)),
-        Some(Key::Bytes(name)) if name.as_slice() == b"n" => Value::Int(values.len() as i64),
+        Some(Key::Int(i)) => {
+            extra_index(i, values.len()).map_or(Value::Nil, |offset| values[offset].clone())
+        }
+        Some(Key::Bytes(name)) if extra_count_key(name.as_slice()) => {
+            Value::Int(values.len() as i64)
+        }
         _ => Value::Nil,
     })
 }

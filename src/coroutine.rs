@@ -159,6 +159,16 @@ pub(super) struct FailedCallback {
     pub(super) deferred: Vec<super::test_api::ApiContinuation>,
 }
 
+#[cfg(feature = "c-host")]
+impl FailedCallback {
+    fn replace_prefix(&mut self, next: (usize, usize)) -> (usize, usize) {
+        let saved = (self.unprotected, self.resume_prefix);
+        self.unprotected = next.0;
+        self.resume_prefix = next.1;
+        saved
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Threads {
     pub(super) current: usize,
@@ -1056,6 +1066,19 @@ impl Lua {
                             self.debug_state.failed = Some(Vec::new());
                             self.debug_state.retry_depth = Some(self.native_depth);
                         }
+                        // An unprotected native entry has not pushed its
+                        // own function yet. A continuation below already has.
+                        #[cfg(feature = "c-host")]
+                        let saved_prefix = if capture
+                            && let Value::Function(id) = &target
+                            && matches!(self.callbacks.get(id), Some(super::Callback::Peer(h)) if *h > 0)
+                            && let Some(failure) = &mut self.threads.peer_failure
+                        {
+                            let prefix = self.debug_state.stack.len();
+                            Some(failure.replace_prefix((prefix, prefix)))
+                        } else {
+                            None
+                        };
                         let result = if !tail
                             && redirects == 0
                             && name.is_none()
@@ -1074,6 +1097,12 @@ impl Lua {
                         } else {
                             self.call_named(target.clone(), args, name.take())
                         };
+                        #[cfg(feature = "c-host")]
+                        if let Some(saved) = saved_prefix
+                            && let Some(failure) = &mut self.threads.peer_failure
+                        {
+                            failure.replace_prefix(saved);
+                        }
                         #[cfg(feature = "c-host")]
                         let restored =
                             trace_nested && self.finish_require_trace(result.is_err(), stack);
@@ -1152,20 +1181,16 @@ impl Lua {
                             && protected_boundary(stack).is_none()
                         {
                             let prefix = self.debug_state.stack.len().saturating_sub(1);
-                            Some((
-                                std::mem::replace(&mut failure.unprotected, prefix),
-                                std::mem::replace(&mut failure.resume_prefix, prefix),
-                            ))
+                            Some(failure.replace_prefix((prefix, prefix)))
                         } else {
                             None
                         };
                         let out = self.guarded(|vm| continuation.resume(vm, values));
                         #[cfg(feature = "c-host")]
-                        if let Some((depth, prefix)) = saved_prefix
+                        if let Some(saved) = saved_prefix
                             && let Some(failure) = &mut self.threads.peer_failure
                         {
-                            failure.unprotected = depth;
-                            failure.resume_prefix = prefix;
+                            failure.replace_prefix(saved);
                         }
                         let mut out = out?;
                         if std::mem::take(&mut self.debug_state.native_yield) {

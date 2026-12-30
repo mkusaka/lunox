@@ -86,8 +86,16 @@ capture predicates. Its projected tree walk accepts exactly when every
 node through depth 100 has a nonempty body, valid argument layout,
 at most 255 upvalues, and every child capture refers to a parent slot
 or a parent upvalue in range. Root upvalues can come from the caller.
-Instruction-specific checks, including the variadic prologue, are
-separate and can reject a structurally valid tree.
+The `vararg_register` check and `variadic_slot` theorem use the same
+descriptor predicate. They establish that table expansion and indexed
+hidden reads name the reserved slot after all fixed arguments. Bulk
+hidden reads ignore B. The guards keep register-range checks ahead of
+storage checks. The compiler and validator share `vararg_adjustment`
+for RETURN and TAILCALL. `encoded_adjustment` establishes that every
+valid descriptor yields an exact one-byte C operand, bounded by the
+frame size, including 254 fixed parameters plus a hidden slot.
+Other operands and the variadic prologue can still reject a structurally
+valid tree.
 
 Kani checks the width against symbolic opcode families for arbitrary pairs
 of 32-bit words. It also checks the arithmetic event, left operand and
@@ -278,8 +286,9 @@ resumed C frame. Given one debug identity per activation and a nonempty
 installed prefix through the resumed frame, unwinding records just the
 nested calls. Replaying those identities in reverse restores the original
 stack, including repeated functions, without duplicating the prefix.
-The checker pins the depth scope, nested increment and decrement, save
-and restoration order. The model assumes balanced debug push and pop.
+A new C call uses the depth before the function push. A resumed call
+subtracts its installed function slot. The checker pins both depth
+scopes, nested increment and decrement, save and restoration order. The model assumes balanced debug push and pop.
 `callback_result` composes these steps for an innermost callback.
 A direct throw keeps the top slot even with a memory marker, whereas
 a reported memory failure contributes only the final error value.
@@ -2259,6 +2268,12 @@ complete list, success requires a nonzero index and a requested suffix
 that fits in that tail. The returned offset exposes exactly those
 values. Positive indices beyond the end select an empty suffix. Zero,
 out-of-range negative indices and unavailable prefixes require fallback.
+For hidden varargs, `extra_index` accepts exactly the normalized integer
+keys in 1 through the current argument count. `read_extra` proves the
+resulting slice access and selected element. `extra_count_key` recognizes
+only the single byte 0x6e. The guards link both lookup paths to these
+helpers after expression evaluation and key normalization. Float
+conversion and byte-storage identity are separate obligations.
 For named varargs, `vararg_count` checks the Lua 5.5 integer range
 before truncating the raw reads to the requested width. Every one-based
 index is within the declared count. `vararg_width` computes the number
