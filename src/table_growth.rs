@@ -1,16 +1,8 @@
 //! Scalar decisions shared by reservations and mixed-table rehashing.
 //! These functions operate on slot counts and never allocate.
+pub(super) use crate::kernels::identity::{array_offset, slot_key};
+
 pub(super) const MAX_HINT: usize = 1 << 24;
-
-/// A slot index always comes from an allocated Vec<Value>, whose byte
-/// length is bounded by isize::MAX. Lua's array keys start at one.
-pub(super) fn slot_key(i: usize) -> i64 {
-    i as i64 + 1
-}
-
-pub(super) fn array_offset(key: i64) -> Option<usize> {
-    usize::try_from(key).ok()?.checked_sub(1)
-}
 
 /// Charge physical hash slots so a source constructor and its encoded
 /// NEWTABLE instruction face the same limit.

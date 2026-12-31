@@ -1,6 +1,8 @@
 //! Atomic graph tracing and incremental sweep from live VM roots.
 use super::{Builtin, Key, Lua, Slot, TableSlot, Value};
 use crate::kernels::finalization::{begin_finalization, pend_finalizer};
+#[cfg(any(feature = "c-host", test))]
+use crate::kernels::host_budget::{callback_starts, list_sweeps, sweep_batches, sweep_pause};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
@@ -809,13 +811,6 @@ pub(super) struct Collector {
     minormajor: usize,
 }
 
-// An empty sweep list still costs one step. Subtract before rounding
-// up so even the largest saturating counter remains representable.
-#[cfg(any(feature = "c-host", test))]
-fn list_sweeps(n: usize) -> usize {
-    if n == 0 { 1 } else { (n - 1) / 20 + 1 }
-}
-
 #[cfg(any(feature = "c-host", test))]
 fn all_sweeps(
     objects: usize,
@@ -829,33 +824,6 @@ fn all_sweeps(
     let b = list_sweeps(registered);
     let c = list_sweeps(pending);
     a + b + c + 4
-}
-
-// Sweep whole batches. Only work left after the last sweep can
-// start a finalizer, even if the last batch was partially occupied.
-#[cfg(any(feature = "c-host", test))]
-fn sweep_batches(quota: usize, remaining: usize) -> (usize, usize, usize) {
-    if quota == 0 {
-        return (remaining, 0, 0);
-    }
-    let batches = list_sweeps(quota);
-    let next = remaining.saturating_sub(batches);
-    let available = quota.saturating_sub(remaining.saturating_mul(20));
-    (next, available, batches.saturating_mul(20))
-}
-
-#[cfg(any(feature = "c-host", test))]
-fn callback_starts(available: usize, pending: usize) -> usize {
-    if available == 0 {
-        return 0;
-    }
-    let starts = (available - 1) / 10 + 1;
-    starts.min(pending)
-}
-
-#[cfg(any(feature = "c-host", test))]
-fn sweep_pause(available: usize, charged: usize) -> bool {
-    available > charged.saturating_mul(10)
 }
 
 #[test]

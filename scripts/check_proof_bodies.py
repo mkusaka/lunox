@@ -56,11 +56,6 @@ KERNELS = [
     ("vm", "fragments/retry", "protected_native_error"),
     ("vm", "fragments/retry", "reject_protected_overflow"),
     ("bytevm", "fragments/live_close", "rebind_closers"),
-    ("symbols", "writer", "writes_register"),
-    ("symbols", "writer", "writer_step"),
-    ("bytevm", "writer", "blame_register"),
-    ("diagnostics", "redirect", "argument_position"),
-    ("diagnostics", "redirect", "next_redirect"),
     ("vm", "fragments/ordinary", "begin_close_error"),
     ("vm", "fragments/ordinary", "record_close_success"),
     ("vm", "fragments/ordinary", "finish_close_error"),
@@ -186,28 +181,16 @@ KERNELS = [
     ("host_copies", "copies", "next_copy"),
     ("host_copies", "copies", "owner_alive"),
     ("host_copies", "copies", "retain_copy"),
-    ("bytevm", "fragments/constructor", "list_key"),
     ("bytevm", "concat", "concat_window"),
-    ("bytevm", "fragments/metamethod_site", "concat_pair"),
-    ("bytevm", "fragments/metamethod_site", "metamethod_site"),
     ("bytevm", "concat", "fetch_word"),
     ("gc", "concat", "charge"),
     ("validate", "concat", "register_span"),
-    ("vm", "selection", "select_offset"),
-    ("locals", "selection", "extra_index"),
-    ("locals", "selection", "extra_count_key"),
-    ("vm", "selection", "vararg_space"),
-    ("vm", "selection", "vararg_count"),
-    ("vm", "selection", "selector_prefix"),
     ("compiler", "assignment", "integer_key"),
     ("compiler", "assignment", "key_falls_through"),
     ("codegen", "assignment", "short_constant"),
     ("codegen", "assignment", "adjusted_arity"),
     ("codegen", "assignment", "rewrite_conflict"),
     ("codegen", "assignment", "frame_size"),
-    ("table_growth", "identity", "slot_key"),
-    ("table_growth", "identity", "array_offset"),
-    ("storage", "identity", "dense_run"),
     ("numeric_loop", "register", "integer_remaining"),
     ("numeric_loop", "register", "integer_next"),
     ("bytevm", "register", "result_end"),
@@ -256,11 +239,7 @@ KERNELS = [
     ("gc", "bitmap", "host_thread_charge"),
     ("gc", "bitmap", "advance_work"),
     ("gc", "bitmap", "step_credit"),
-    ("gc", "fragments/host_budget", "list_sweeps"),
     ("gc", "bitmap", "all_sweeps"),
-    ("gc", "fragments/host_budget", "sweep_batches"),
-    ("gc", "fragments/host_budget", "callback_starts"),
-    ("gc", "fragments/host_budget", "sweep_pause"),
     ("coroutine", "bitmap", "forget_wrapper"),
     ("gc", "generations", "finish_mark"),
     ("gc", "string_batch", "charge_count"),
@@ -276,16 +255,10 @@ KERNELS = [
     ("bytevm", "fragments/fallback", "arithmetic_operands"),
     ("ops", "register", "shift"),
     ("stdlib", "string_batch", "repeat_overflow"),
-    ("table", "unpack", "unpack_offset"),
-    ("table", "table_move", "move_count"),
-    ("table", "table_move", "sequence_position"),
-    ("table", "table_move", "gap_edges"),
     ("gc", "fragments/table_roots", "value"),
     ("table", "fragments/table_roots", "sequence_read"),
     ("table", "fragments/table_roots", "sequence_write"),
     ("table", "fragments/table_roots", "copy_index"),
-    ("table", "table_sort", "sort_pivot"),
-    ("table", "table_sort", "sort_halves"),
     ("table", "fragments/table_scans", "sort_get"),
     ("table", "fragments/table_scans", "sort_swap"),
     ("table", "fragments/table_scans", "partition"),
@@ -328,12 +301,23 @@ KERNELS = [
 
 # Verus reads these from src/kernels. Only their call sites are pinned.
 SHARED = [
+    ("vm", "selection", "select_offset"),
+    ("locals", "selection", "extra_index"),
+    ("vm", "selection", "vararg_space"),
+    ("vm", "selection", "vararg_count"),
+    ("vm", "selection", "selector_prefix"),
+    ("diagnostics", "redirect", "next_redirect"),
+    ("symbols", "writer", "writes_register"),
+    ("table", "unpack", "unpack_offset"),
+    ("bytevm", "fragments/metamethod_site", "concat_pair"),
+    ("bytevm", "fragments/metamethod_site", "metamethod_site"),
     ("lexer", "lexer", "identifier_len"),
     ("lexer", "lexer", "literal_run"),
 ]
 
 
 def check(module, model, name):
+    shared = (module, model, name) in SHARED
     rust = (ROOT / "src" / f"{module}.rs").read_text(encoding="utf8")
     verus = (ROOT / "verification" / f"{model}.rs").read_text(encoding="utf8")
     if name == "unchanged_subject_slot":
@@ -1327,7 +1311,6 @@ def check(module, model, name):
             raise ValueError("review register visibility before a metamethod call")
     if name == "concat_pair":
         meta = (ROOT / "src/meta.rs").read_text(encoding="utf8")
-        vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
         scan = """    pub(super) fn concat_run(
         &mut self,
         base: usize,
@@ -3135,11 +3118,6 @@ impl HostStrings {
         if verus.count(annotated) != 1:
             raise ValueError("review work prefix annotations")
         verus = verus.replace(annotated, "        while cursor < costs.len() && budget != 0 {\n")
-    if model == "fragments/host_budget":
-        signature = f"    pub(super) fn {name}("
-        if verus.count(signature) != 1:
-            raise ValueError("review shared host budget visibility")
-        verus = verus.replace(signature, f"    fn {name}(")
     if name == "all_sweeps":
         for line in ("        assert(ordinary==ordinary_items(objects as int,separate,candidates));",
                      "        assert(a+b+c+4<=usize::MAX);"):
@@ -6154,9 +6132,6 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
             return Ok((false, vec![Value::Bool(false), bytes("C stack overflow")]));
         }
         let original = self.debug_state.stack.len();"""
-        redirect_bound = """fn next_redirect(count: u8) -> Option<u8> {
-    if count >= 15 { None } else { Some(count + 1) }
-}"""
         raw_redirect = """    pub(super) fn call_redirect(&self, value: &Value, redirects: &mut u8) -> Result<Value, String> {
         let next = self
             .metamethod(value, "__call")
@@ -6173,7 +6148,7 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
         Ok(receiver)
     }"""
         diagnostics = (ROOT / "src/diagnostics.rs").read_text(encoding="utf8")
-        if any(diagnostics.count(block) != 1 for block in (redirect_bound, raw_redirect, checked_chain)):
+        if any(diagnostics.count(block) != 1 for block in (raw_redirect, checked_chain)):
             raise ValueError("review bounded raw __call classification for worker admission")
         if (vm.count(deeper) != 1 or vm.count(depth_guard) != 1 or vm.count(worker_limit) != 1
                 or coroutine.count(nested_cutoff) != 1
@@ -7986,7 +7961,7 @@ fn publish_integer(cell: &Slot, value: i64) {
         if rust.count(host) != 1 or rust.count(anchor) != 1 or api.count(direct) != 1:
             raise ValueError("review failed sequence write anchors and retained operands")
         rust = rust.replace(host, "")
-    if (module, model, name) in SHARED:
+    if shared:
         print(f"{name} call sites match")
         return
     if name in ("sort_get", "sort_swap", "partition", "sort_range", "identity",
@@ -8009,8 +7984,6 @@ fn publish_integer(cell: &Slot, value: i64) {
     if len(signatures) != 1:
         raise ValueError(f"{name} expected exactly one Rust function")
     head, ty, body = signatures[0]
-    if model == "fragments/metamethod_site":
-        head = "pub(crate) " + head
     head = indent(head, "    ")
     pattern = (
         rf"^{re.escape(head)}\(\w+: {re.escape(ty)}\)\n"

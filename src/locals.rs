@@ -1,6 +1,7 @@
 //! View lexical bindings without copying their values. Numeric levels count
 //! down from the active native debug call, just like the Lua stack API.
 use super::{Key, Lua, Rc, RefCell, Result, Slot, Value, Values, at, bytes};
+use crate::kernels::selection::{extra_count_key, extra_index};
 
 pub(super) type Bindings = Rc<Vec<(Rc<str>, Slot)>>;
 pub(super) type Extra = Rc<RefCell<Values>>;
@@ -16,15 +17,6 @@ pub(super) fn with_extra<T>(extra: Option<&Extra>, read: impl FnOnce(&[Value]) -
         Some(values) => read(&values.borrow()),
         None => read(&[]),
     }
-}
-
-fn extra_index(key: i64, len: usize) -> Option<usize> {
-    let offset = usize::try_from(key).ok()?.checked_sub(1)?;
-    (offset < len).then_some(offset)
-}
-
-fn extra_count_key(key: &[u8]) -> bool {
-    key.len() == 1 && key[0] == b'n'
 }
 
 pub(super) fn extra_field(extra: Option<&Extra>, key: Option<Key>) -> Value {

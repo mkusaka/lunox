@@ -6,6 +6,9 @@ use super::locals::{extra_field, shared_extra, with_extra};
 use super::meta::Operation;
 use super::{Key, Lua, Rc, RefCell, Result, Slot, Value, Values, at, table_id, truth};
 use crate::chunk::{Constant, Proto, Upvalue};
+use crate::kernels::constructor::list_key;
+use crate::kernels::metamethod_site::{concat_pair, metamethod_site};
+use crate::kernels::writer::blame_register;
 use crate::opcode::{Instruction, Opcode};
 
 pub(super) enum ByteExit {
@@ -465,18 +468,6 @@ fn arithmetic_operands(r: &Frame, helper: Instruction) -> Result<(Value, Value)>
         Ok((y, x))
     } else {
         Ok((x, y))
-    }
-}
-
-// MMBIN has two registers and ignores k. For MMBINI/K the flip
-// exchanges the sole register with an unnameable immediate or constant.
-fn blame_register(a: usize, b: usize, registers: bool, flip: bool, second: bool) -> Option<usize> {
-    if registers {
-        Some(if second { b } else { a })
-    } else if flip == second {
-        Some(a)
-    } else {
-        None
     }
 }
 
@@ -1164,25 +1155,6 @@ fn concat_window(start: usize, end: usize) -> Option<(u16, u16)> {
     } else {
         None
     }
-}
-
-// Reduce the rightmost remaining pair. Its left slot becomes the
-// right operand on the next visit, including after a yielding __concat.
-fn concat_pair(start: usize, end: usize) -> (usize, usize, bool) {
-    (end - 2, end - 1, end > start + 2)
-}
-
-fn metamethod_site(pc: usize, frame: usize, pair: Option<usize>) -> (usize, usize) {
-    let limit = match pair {
-        Some(left) => left.saturating_add(2).min(frame),
-        None => frame,
-    };
-    (pc.saturating_sub(1), limit)
-}
-
-// SETLIST always writes from the first slot after its encoded base.
-fn list_key(base: i64, i: usize) -> i64 {
-    base + i as i64 + 1
 }
 
 fn primitive_integer(op: Opcode, x: i64, y: i64) -> Option<i64> {

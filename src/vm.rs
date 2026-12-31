@@ -1,5 +1,6 @@
 //! Interpreter state, native libraries and Lua's adjustment of result lists.
 use crate::compiler::Block;
+use crate::kernels::selection::{select_offset, selector_prefix, vararg_count, vararg_space};
 use crate::ops::{binary, render, truth, unary};
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
@@ -521,46 +522,11 @@ fn bytes(s: &str) -> Value {
     Value::bytes(s.as_bytes().to_vec())
 }
 
-// Lua validates the raw n field before limiting the number of reads.
-fn vararg_count(n: i64, wanted: Option<usize>) -> Option<usize> {
-    let count = usize::try_from(n).ok()?;
-    if count > i32::MAX as usize / 2 {
-        return None;
-    }
-    match wanted {
-        Some(limit) if limit < count => Some(limit),
-        _ => Some(count),
-    }
-}
-
-fn vararg_space(used: usize, count: usize) -> bool {
-    used <= 1_000_000 && count <= 1_000_000 - used
-}
-
 fn table_id(value: Value) -> Result<usize> {
     match value {
         Value::Table(id) => Ok(id),
         _ => Err("table expected".into()),
     }
-}
-
-// Offset into the available tail of a logical argument list. An index
-// before that tail needs the full call, even when it is otherwise valid.
-fn select_offset(index: i64, len: usize, available: usize) -> Option<usize> {
-    let count = match index {
-        ..=-1 => usize::try_from(index.abs_diff(0)).ok()?,
-        0 => return None,
-        1.. => len.saturating_sub(usize::try_from(index - 1).unwrap_or(usize::MAX)),
-    };
-    available.checked_sub(count)
-}
-
-// select returns a suffix of all slots following the selector. The
-// selector itself remains visible as the first native temporary.
-fn selector_prefix(index: i64, argc: usize) -> Option<usize> {
-    let len = argc.checked_sub(1)?;
-    let start = select_offset(index, len, len)?;
-    Some(start + 1)
 }
 
 // The innermost ordinary xpcall owns its handler until every protected

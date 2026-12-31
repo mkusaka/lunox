@@ -2,6 +2,7 @@
 //! index and an iteration vector. Deleted keys are retained until insertion,
 //! so clearing the current field during next/pairs remains well-defined.
 use super::{HashMap, Key, KeyRef, Result, Value};
+use crate::kernels::identity::dense_run;
 use std::cell::{Cell, OnceCell};
 
 #[path = "table_growth.rs"]
@@ -63,18 +64,6 @@ fn hash_border(size: u32, seed: u32, present: impl Fn(i64) -> bool) -> i64 {
         }
     }
     lo
-}
-
-// len and capacity come from the same Vec<Value>. Its allocation fits
-// in isize::MAX bytes, so the one-past key for a dense run fits in i64.
-#[inline]
-fn dense_run(index: i64, count: usize, len: usize, capacity: usize) -> Option<(usize, i64)> {
-    let n = count.min(capacity - len);
-    if n > 0 && growth::array_offset(index) == Some(len) {
-        Some((n, index + n as i64))
-    } else {
-        None
-    }
 }
 
 #[cfg(kani)]

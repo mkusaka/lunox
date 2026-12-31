@@ -1,14 +1,12 @@
 //! Sequence operations on Lua tables.
 use super::{Key, Lua, Result, Value, Values, at, render, truth};
+use crate::kernels::table_move::{gap_edges, move_count, sequence_position};
+use crate::kernels::table_sort::{sort_halves, sort_pivot};
+use crate::kernels::unpack::unpack_offset;
 
 #[cfg(kani)]
 #[path = "unpack_proofs.rs"]
 mod unpack_proofs;
-
-// Both endpoints were checked against the result limit before the scan.
-fn unpack_offset(start: i64, index: i64) -> usize {
-    start.abs_diff(index) as usize
-}
 
 // Poll before each write, including the first and last slots. On an
 // interrupt, the caller drops the private prefix without reading any keys.
@@ -24,64 +22,6 @@ fn unpack_holes(
         values.push(Value::Nil);
     }
     Ok(())
-}
-
-// Validate both inclusive endpoints before running an equality handler
-// or performing any reads. The error carries the Lua argument number.
-fn move_count(first: i64, last: i64, target: i64) -> std::result::Result<i64, u8> {
-    if last < first {
-        return Ok(0);
-    }
-    if first <= 0 && last >= i64::MAX + first {
-        return Err(3);
-    }
-    let count = last - first + 1;
-    if target > i64::MAX - count + 1 {
-        return Err(4);
-    }
-    Ok(count)
-}
-
-// Lua's library validates a position with unsigned arithmetic. A length
-// metamethod can return negative values or the maximum signed integer.
-fn sequence_position(pos: i64, end: i64, insert: bool) -> bool {
-    let offset = (pos as u64).wrapping_sub(1);
-    if insert {
-        offset < end as u64
-    } else {
-        pos == end || offset <= end as u64
-    }
-}
-
-fn gap_edges(start: i64, end: i64) -> [Option<i64>; 2] {
-    if start == end {
-        [None, None]
-    } else if start + 1 == end {
-        [Some(start), None]
-    } else {
-        [Some(start), Some(end - 1)]
-    }
-}
-
-// The sort entry point bounds every index below INT_MAX. Re-randomize
-// only after a badly skewed partition, without consuming math.random.
-fn sort_pivot(lo: u32, hi: u32, seed: u32) -> u32 {
-    if hi - lo < 100 || seed == 0 {
-        lo + (hi - lo) / 2
-    } else {
-        let quarter = (hi - lo) / 4;
-        lo + quarter + (seed ^ lo ^ hi) % (quarter * 2)
-    }
-}
-
-fn sort_halves(lo: u32, pivot: u32, hi: u32) -> ((u32, u32), (u32, u32)) {
-    let left = (lo, pivot - 1);
-    let right = (pivot + 1, hi);
-    if pivot - lo < hi - pivot {
-        (left, right)
-    } else {
-        (right, left)
-    }
 }
 
 pub(super) fn as_string(value: &Value) -> Result<std::borrow::Cow<'_, [u8]>> {
