@@ -6,7 +6,7 @@ use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 #[derive(Clone)]
-pub(super) enum ByteKey<'a> {
+pub(crate) enum ByteKey<'a> {
     Borrowed(&'a [u8]),
     Shared(Rc<Vec<u8>>),
 }

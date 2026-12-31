@@ -1,7 +1,12 @@
 //! Scheduling and hook discipline during a finalizer snapshot. A report
 //! from a handler can request immediate termination, warn or complete.
 //! Callback effects other than those reports are not modeled here.
+#![feature(proc_macro_hygiene)]
 use vstd::prelude::*;
+
+#[path = "../src/kernels/finalization.rs"]
+mod kernels;
+use kernels::*;
 
 #[path = "fragments/finalizer_batch.rs"]
 mod finalizer_batch;
@@ -11,47 +16,6 @@ mod host_budget;
 use host_budget::{allowance,callback_starts,reserved,residue,sweep_batches,sweep_pause};
 
 verus! {
-    fn combine_finalizers(mut fresh: Vec<usize>, deferred: &mut Vec<usize>) -> (out: Vec<usize>)
-        requires fresh.len()+old(deferred).len()<=usize::MAX,
-        ensures
-            final(deferred).len()==0,
-            out@==if fresh.len()==0 { old(deferred)@ } else { fresh@+old(deferred)@ },
-    {
-        // START RUST
-        if fresh.is_empty() {
-            std::mem::swap(&mut fresh, deferred);
-        } else {
-            fresh.append(deferred);
-        }
-        fresh
-        // END RUST
-    }
-
-    fn pend_finalizer(id: usize, live: bool, pending: &mut Vec<usize>) -> (keep: bool)
-        requires old(pending).len()<usize::MAX,
-        ensures
-            keep==live,
-            final(pending)@==if live { old(pending)@ } else { old(pending)@.push(id) },
-    {
-        // START RUST
-        if !live {
-            pending.push(id);
-        }
-        live
-        // END RUST
-    }
-
-    fn begin_finalization(active: &mut bool, hooks: &mut bool) -> (prior: bool)
-        ensures *final(active), *final(hooks), prior==*old(hooks),
-    {
-        // START RUST
-        *active = true;
-        let prior = *hooks;
-        *hooks = true;
-        prior
-        // END RUST
-    }
-
 fn schedule(ids:&Vec<usize>,live:&Vec<bool>) -> (out:(Vec<usize>,Vec<usize>))
     requires ids.len()==live.len(),
     ensures
@@ -418,20 +382,6 @@ verus! {
 enum Value { Nil, Bool(bool), Token(u64) }
 type Values = Vec<Value>;
 
-    fn close_arguments(value: Value, error: Option<Value>) -> (out: Values)
-        ensures out@==match error {
-            Some(e)=>seq![value,e],
-            None=>seq![value],
-        },
-    {
-        // START RUST
-        match error {
-            Some(error) => vec![value, error],
-            None => vec![value],
-        }
-        // END RUST
-    }
-
 // With live close registrations, Slot projects to a cell identity.
 // Static traces can equivalently project its value at dispatch.
 type Slot = Value;
@@ -531,32 +481,6 @@ fn drain(stack:&mut CloseStack,base:usize) -> (calls:Vec<Value>)
 
 
 verus! {
-    fn standard_stream(
-        id: usize,
-        stdout: usize,
-        stdin: Option<usize>,
-        stderr: Option<usize>,
-    ) -> (directions: (bool, bool))
-        ensures directions==(stdin==Some(id),stdout==id || stderr==Some(id)),
-    {
-        // START RUST
-        (stdin == Some(id), stdout == id || stderr == Some(id))
-        // END RUST
-    }
-
-    fn plain_stream(
-        direction: (bool, bool),
-        include_input: bool,
-        expected: usize,
-        actual: Option<usize>,
-    ) -> (ok: bool)
-        ensures ok==((direction.1 || include_input && direction.0) && actual==Some(expected)),
-    {
-        // START RUST
-        (direction.1 || include_input && direction.0) && actual == Some(expected)
-        // END RUST
-    }
-
 struct Standard { input:Option<usize>,output:usize,err:Option<usize>,file:usize }
 
 spec fn builtin(std:Standard,id:usize,mt:Option<usize>) -> bool {

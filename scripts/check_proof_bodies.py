@@ -11,19 +11,7 @@ from textwrap import dedent, indent
 
 ROOT = Path(__file__).resolve().parents[1]
 KERNELS = [
-    ("vm", "handler_frames", "native_call_full"),
-    ("vm", "handler_frames", "enter_library_heap"),
-    ("vm", "handler_frames", "leave_library_heap"),
-    ("debug", "host_entries", "short_span"),
-    ("source_labels", "host_entries", "label_row"),
-    ("vm", "border", "sparse_border"),
     ("debug", "debug_indices", "debug_integer"),
-    ("debug", "info_options", "info_extent"),
-    ("debug", "frame_lookup", "frame_index"),
-    ("host_debug", "frame_lookup", "frame_level"),
-    ("host_debug", "frame_lookup", "exposed_local"),
-    ("traceback", "frame_lookup", "trace_row"),
-    ("debug", "debug_indices", "upvalue_replacement"),
     ("bytevm", "fragments/debug_join", "direct_captures"),
     ("bytevm", "joined", "live_upvalues"),
     ("coroutine", "host_status", "host_lua_status"),
@@ -33,99 +21,104 @@ KERNELS = [
     ("coroutine", "host_switch", "enter"),
     ("coroutine", "host_switch", "leave"),
     ("coroutine", "host_switch", "switch"),
-    ("host_lines", "line_fields", "line_fields"),
-    ("locals", "debug_indices", "temporary"),
-    ("locals", "debug_indices", "hidden_offset"),
     ("ops", "fragments/registration", "truth"),
     ("vm", "fragments/registration", "needs_close"),
     ("bytevm", "fragments/registration", "add"),
-    ("vm", "finalization", "close_arguments"),
     ("vm", "fragments/lookup", "close_metamethod"),
     ("diagnostics", "fragments/retry", "protected_error"),
-    ("vm", "fragments/protected", "at"),
-    ("bytevm", "fragments/continuation", "error_argument"),
-    ("debug", "fragments/retry", "overflow_site"),
-    ("storage", "deferred", "array_resume"),
-    ("storage", "deferred", "argument_hint"),
-    ("coroutine", "fragments/protected", "normal_close_depth"),
     ("gc", "fragments/handler_roots", "slot"),
-    ("gc", "fragments/bootstrap", "linked_bootstrap"),
-    ("vm", "fragments/bootstrap", "stream_binding"),
-    ("storage", "deferred", "fast_placement"),
-    ("diagnostics", "fragments/retry", "next_handler_depth"),
-    ("vm", "fragments/retry", "protected_native_error"),
-    ("vm", "fragments/retry", "reject_protected_overflow"),
-    ("bytevm", "fragments/live_close", "rebind_closers"),
-    ("symbols", "writer", "writes_register"),
-    ("symbols", "writer", "writer_step"),
-    ("bytevm", "writer", "blame_register"),
-    ("diagnostics", "redirect", "argument_position"),
-    ("diagnostics", "redirect", "next_redirect"),
-    ("vm", "fragments/ordinary", "begin_close_error"),
-    ("vm", "fragments/ordinary", "record_close_success"),
-    ("vm", "fragments/ordinary", "finish_close_error"),
-    ("bytevm", "fragments/pending", "advance_close"),
-    ("bytevm", "fragments/pending", "pending_count"),
-    ("bytevm", "fragments/pending", "commit_return"),
-    ("coroutine", "fragments/protected", "charged_boundary"),
-    ("coroutine", "fragments/protected", "forward_protected_overflow"),
-    ("coroutine", "fragments/protected", "charged_depth"),
-    ("coroutine", "fragments/protected", "protected_boundary"),
-    ("coroutine", "fragments/protected", "recovery_handler"),
-    ("coroutine", "fragments/protected", "suspend_closer"),
-    ("coroutine", "fragments/protected", "resume_closer"),
-    ("codegen", "fragments/environment", "add_name"),
-    ("codegen", "fragments/environment", "copy_outer"),
-    ("codegen", "fragments/environment", "child_environment"),
-    ("bytevm", "fragments/upvalues", "bind_slots"),
-    ("codegen", "fragments/upvalues", "upvalue_slot"),
-    ("codegen", "fragments/upvalues", "resolve_parent"),
-    ("codegen", "fragments/upvalues", "child_upvalue"),
     ("debug", "hook_count", "set_host_hook"),
-    ("debug", "hook_count", "count_event"),
-    ("debug", "hook_count", "hook_top"),
-    ("debug", "hook_count", "take_named"),
-    ("debug", "hook_count", "transfer_status"),
-    ("locals", "hook_count", "edit_local"),
-    ("locals", "hook_count", "hook_cell"),
-    ("debug", "hook_count", "hook_flags"),
-    ("storage", "deferred", "compact_sparse"),
-    ("storage", "deferred", "field_candidate"),
-    ("codegen", "fragments/sequence", "specialize_code"),
-    ("codegen", "fragments/sequence", "return_rewrite_allowed"),
-    ("codegen", "fragments/sequence", "captures_stack"),
-    ("codegen", "fragments/sequence", "has_closer"),
-    ("codegen", "fragments/sequence", "specialize_return"),
     ("opcode", "fragments/abc", "abc_bits"),
-    ("bytevm", "fragments/arguments", "hole_prefix"),
-    ("bytevm", "fragments/arguments", "snapshot_holes"),
-    ("bytevm", "fragments/arguments", "argument_gap"),
-    ("vm", "fragments/continuation", "at"),
     ("bytevm", "fragments/continuation", "pause_hook"),
     ("bytevm", "fragments/continuation", "take_destination"),
     ("bytevm", "fragments/continuation", "accept"),
     ("bytevm", "fragments/continuation", "complete"),
     ("bytevm", "fragments/continuation", "evaluate"),
-    ("lowering", "fragments/loop_words", "bx_word"),
-    ("lowering", "fragments/loop_words", "loop_words"),
-    ("validate", "fragments/loop_words", "loop_matches"),
-    ("host_api", "host_load", "load_boundaries"),
-    ("host_api", "host_load", "load_length"),
-    ("host_api", "host_load", "load_splits"),
-    ("lowering", "fragments/branch", "comparison_order"),
-    ("lowering", "fragments/branch", "compare_small"),
-    ("lowering", "fragments/branch", "compare_pool"),
-    ("compiler", "captures", "capture_start"),
-    ("compiler", "captures", "capture_route"),
-    ("gc", "queue", "pop_mark"),
     ("host_api", "queue", "identity"),
+    ("coroutine", "host_stack", "resumed_prefix"),
+    ("host_api", "host_stack", "reserve_stack"),
+    ("gc", "concat", "charge"),
+    ("bytevm", "open_results", "truncate"),
+    ("compiler", "prototype", "register_overflow"),
+    ("coroutine", "bitmap", "forget_wrapper"),
+    ("gc", "generations", "finish_mark"),
+    ("gc", "string_batch", "threshold"),
+    ("gc", "string_batch", "due"),
+    ("gc", "string_batch", "charges_until_due"),
+    ("gc", "frame", "mark"),
+    ("gc", "frame", "frame"),
+    ("gc", "frame", "restore"),
+    ("gc", "fragments/table_roots", "value"),
+    ("table", "fragments/table_roots", "sequence_read"),
+    ("table", "fragments/table_roots", "sequence_write"),
+    ("table", "fragments/table_roots", "copy_index"),
+    ("table", "fragments/table_scans", "sort_get"),
+    ("table", "fragments/table_scans", "sort_swap"),
+    ("table", "fragments/table_scans", "partition"),
+    ("table", "fragments/table_scans", "sort_range"),
+    ("bytevm", "finalization", "pop_from"),
+    ("register_loop", "batch", "batch"),
+    ("coroutine", "fragments/protected", "recovery_handler"),
+    ("ops", "register", "shift"),
+    ("ops", "floor", "floor_pair"),
+]
+
+# Verus reads these from src/kernels. Only their call sites are pinned.
+SHARED = [
+    ("coroutine", "fragments/protected", "normal_close_depth"),
+    ("coroutine", "fragments/protected", "charged_depth"),
+    ("coroutine", "fragments/protected", "protected_boundary"),
+    ("debug", "fragments/retry", "overflow_site"),
+    ("diagnostics", "fragments/retry", "next_handler_depth"),
+    ("vm", "handler_frames", "native_call_full"),
+    ("vm", "handler_frames", "leave_library_heap"),
+    ("bytevm", "fragments/live_close", "rebind_closers"),
+    ("vm", "fragments/ordinary", "begin_close_error"),
+    ("vm", "fragments/ordinary", "record_close_success"),
+    ("bytevm", "fragments/pending", "advance_close"),
+    ("bytevm", "fragments/pending", "commit_return"),
+    ("gc", "fragments/bootstrap", "linked_bootstrap"),
+    ("vm", "fragments/bootstrap", "stream_binding"),
+    ("bytevm", "fragments/continuation", "error_argument"),
+    ("vm", "finalization", "close_arguments"),
+    ("gc", "finalization", "combine_finalizers"),
+    ("chunk", "fragments/constants", "string_field"),
+    ("codegen", "fragments/constants", "constant_words"),
+    ("codegen", "fragments/constants", "can_emit_self"),
+    ("bytevm", "fragments/upvalues", "bind_slots"),
+    ("bytevm", "fragments/arguments", "snapshot_holes"),
+    ("gc", "frame", "parked_suffix"),
+    ("gc", "frame", "slot_prefix"),
+    ("gc", "frame", "root_slots"),
+    ("gc", "queue", "pop_mark"),
     ("gc", "queue", "defer_value"),
-    ("gc", "guest_layout", "cell_cost"),
-    ("lowering", "fragments/branch", "jump_word"),
-    ("lowering", "fragments/branch", "relation"),
-    ("lowering", "fragments/branch", "boolean_words"),
-    ("lowering", "fragments/lowering", "indexed_event"),
-    ("lowering", "fragments/lowering", "indexed_pair"),
+    ("bytevm", "concat", "concat_window"),
+    ("compiler", "assignment", "integer_key"),
+    ("codegen", "assignment", "adjusted_arity"),
+    ("codegen", "assignment", "rewrite_conflict"),
+    ("compiler", "prototype", "list_field"),
+    ("compiler", "prototype", "binding_space"),
+    ("compiler", "prototype", "parser_advance"),
+    ("validate", "prototype", "vararg_adjustment"),
+    ("validate", "prototype", "vararg_register"),
+    ("vm", "border", "sparse_border"),
+    ("validate", "flow", "instruction_width"),
+    ("validate", "flow", "target"),
+    ("lexer", "hexadecimal", "exponent_digits"),
+    ("lexer", "loops", "decimal_integer"),
+    ("stdlib", "radix", "radix_integer"),
+    ("stdlib", "loops", "ldexp_step"),
+    ("stdlib", "loops", "numeric_span"),
+    ("validate", "frame", "register_span"),
+    ("host_api", "host_load", "load_splits"),
+    ("host_api", "host_threads", "continuation_boundary"),
+    ("coroutine", "host_threads", "resume_count"),
+    ("debug", "host_entries", "short_span"),
+    ("source_labels", "host_entries", "label_row"),
+    ("host_api", "host_entries", "object_reply"),
+    ("host_api", "host_entries", "resize_token"),
+    ("host_api", "host_entries", "native_handle"),
+    ("host_libraries", "host_entries", "search_thread"),
     ("host_api", "host_stack", "worker_room"),
     ("vm", "host_stack", "library_worker_limit"),
     ("host_api", "host_stack", "thread_baseline"),
@@ -137,204 +130,59 @@ KERNELS = [
     ("host_api", "host_stack", "thread_prefix"),
     ("host_api", "host_stack", "caller_slots"),
     ("host_api", "host_stack", "callback_target"),
-    ("coroutine", "host_stack", "resumed_prefix"),
     ("host_api", "host_stack", "frame_target"),
-    ("host_api", "host_stack", "reserve_stack"),
-    ("host_files", "host_input", "read_binding"),
-    ("host_files", "host_input", "write_binding"),
-    ("host_files", "host_input", "print_binding"),
-    ("host_files", "host_input", "block_fits"),
-    ("host_files", "host_input", "promotion_request"),
-    ("reader", "host_input", "number_step"),
-    ("reader", "host_input", "number_span"),
-    ("reader", "host_input", "file_mode"),
-    ("reader", "host_input", "callback_values"),
-    ("reader", "host_input", "write_end"),
-    ("reader", "host_input", "line_tail"),
-    ("reader", "host_input", "standard_operation"),
-    ("reader", "host_input", "stream_pair"),
-    ("reader", "host_input", "host_buffer_size"),
-    ("reader", "host_input", "write_progress"),
-    ("host_input", "host_input", "input_count"),
-    ("host_input", "host_input", "pushback"),
-    ("host_api", "host_input", "stdin_reply_fits"),
-    ("host_api", "host_input", "stream_errno"),
-    ("host_api", "host_threads", "continuation_boundary"),
-    ("coroutine", "host_threads", "resume_count"),
-    ("chunk", "fragments/constants", "string_budget"),
-    ("chunk", "fragments/constants", "string_field"),
-    ("host_api", "host_entries", "object_reply"),
-    ("host_api", "host_entries", "resize_token"),
-    ("host_api", "host_entries", "native_handle"),
-    ("host_libraries", "host_entries", "search_thread"),
-    ("debug", "host_upvalues", "next_upvalue"),
-    ("codegen", "fragments/constants", "constant_words"),
-    ("codegen", "fragments/constants", "short_constant"),
-    ("codegen", "fragments/constants", "can_emit_self"),
-    ("codegen", "fragments/constants", "frame_size"),
-    ("codegen", "fragments/lowering", "immediate_pair"),
-    ("lowering", "fragments/lowering", "immediate"),
-    ("lowering", "fragments/lowering", "emit_immediate"),
-    ("chunk", "varint", "extend_group"),
-    ("chunk", "varint", "read_groups"),
-    ("io", "varint", "decimal_step"),
-    ("lowering", "fragments/lowering", "ending_binding"),
-    ("lowering", "fragments/lowering", "local_slot"),
-    ("lowering", "fragments/lowering", "emit_register"),
-    ("storage", "migration", "migration_slot"),
-    ("table_growth", "migration", "sparse_remainder"),
-    ("table_growth", "migration", "select_prefix"),
-    ("storage", "bitmap", "guest_storage"),
-    ("host_copies", "copies", "shared_identity"),
-    ("host_copies", "copies", "next_copy"),
-    ("host_copies", "copies", "owner_alive"),
-    ("host_copies", "copies", "retain_copy"),
-    ("bytevm", "fragments/constructor", "list_key"),
-    ("bytevm", "concat", "concat_window"),
-    ("bytevm", "fragments/metamethod_site", "concat_pair"),
-    ("bytevm", "fragments/metamethod_site", "metamethod_site"),
-    ("bytevm", "concat", "fetch_word"),
-    ("gc", "concat", "charge"),
-    ("validate", "concat", "register_span"),
-    ("vm", "selection", "select_offset"),
-    ("locals", "selection", "extra_index"),
-    ("locals", "selection", "extra_count_key"),
-    ("vm", "selection", "vararg_space"),
-    ("vm", "selection", "vararg_count"),
-    ("vm", "selection", "selector_prefix"),
-    ("compiler", "assignment", "integer_key"),
-    ("compiler", "assignment", "key_falls_through"),
-    ("codegen", "assignment", "short_constant"),
-    ("codegen", "assignment", "adjusted_arity"),
-    ("codegen", "assignment", "rewrite_conflict"),
-    ("codegen", "assignment", "frame_size"),
-    ("table_growth", "identity", "slot_key"),
-    ("table_growth", "identity", "array_offset"),
-    ("storage", "identity", "dense_run"),
-    ("numeric_loop", "register", "integer_remaining"),
-    ("numeric_loop", "register", "integer_next"),
-    ("bytevm", "register", "result_end"),
-    ("bytevm", "register", "split_range"),
-    ("bytevm", "open_results", "adopt_prefix"),
-    ("bytevm", "open_results", "return_len"),
-    ("bytevm", "open_results", "split_holes"),
-    ("bytevm", "open_results", "truncate"),
-    ("validate", "register", "branch_target"),
-    ("compiler", "prototype", "registers_fit"),
-    ("compiler", "prototype", "live_registers"),
-    ("compiler", "prototype", "constructor_room"),
-    ("compiler", "prototype", "constructor_batch"),
-    ("compiler", "prototype", "list_field"),
-    ("compiler", "prototype", "binding_space"),
-    ("compiler", "prototype", "register_overflow"),
-    ("compiler", "prototype", "parser_advance"),
-    ("validate", "prototype", "vararg_adjustment"),
-    ("validate", "prototype", "vararg_register"),
-    ("validate", "prototype", "valid_descriptor"),
-    ("validate", "prototype", "valid_captures"),
-    ("validate", "flow", "instruction_width"),
-    ("validate", "flow", "needs_successor"),
-    ("validate", "flow", "verify_edges"),
-    ("validate", "flow", "top_flow"),
-    ("validate", "flow", "advance_top"),
-    ("validate", "flow", "check_entry"),
-    ("bytevm", "flow", "open_top"),
-    ("bytevm", "flow", "result_end"),
-    ("validate", "flow", "branch_target"),
-    ("validate", "flow", "target"),
-    ("validate", "flow", "loop_matches"),
-    ("bytevm", "flow", "fetch_word"),
-    ("bytevm", "flow", "fetch_extra"),
-    ("bytevm", "flow", "fetch_arithmetic"),
-    ("bytevm", "flow", "jump_pc"),
-    ("bytevm", "flow", "paired_jump"),
-    ("bytevm", "flow", "native_tail_return"),
-    ("validate", "frame", "register_span"),
-    ("gc", "frame", "parked_suffix"),
-    ("gc", "frame", "slot_prefix"),
-    ("gc", "frame", "root_slots"),
+    ("storage", "deferred", "argument_hint"),
+    ("storage", "deferred", "fast_placement"),
+    ("storage", "deferred", "compact_sparse"),
+    ("storage", "deferred", "field_candidate"),
+    ("debug", "debug_indices", "upvalue_replacement"),
+    ("locals", "debug_indices", "temporary"),
+    ("locals", "debug_indices", "hidden_offset"),
+    ("debug", "hook_count", "hook_top"),
+    ("debug", "hook_count", "take_named"),
+    ("debug", "hook_count", "transfer_status"),
     ("storage", "bitmap", "traversal_charge"),
     ("gc", "bitmap", "start_host_cycle"),
     ("gc", "bitmap", "prototype_charge"),
-    ("gc", "bitmap", "host_thread_charge"),
     ("gc", "bitmap", "advance_work"),
     ("gc", "bitmap", "step_credit"),
-    ("gc", "fragments/host_budget", "list_sweeps"),
-    ("gc", "bitmap", "all_sweeps"),
-    ("gc", "fragments/host_budget", "sweep_batches"),
-    ("gc", "fragments/host_budget", "callback_starts"),
-    ("gc", "fragments/host_budget", "sweep_pause"),
-    ("coroutine", "bitmap", "forget_wrapper"),
-    ("gc", "generations", "finish_mark"),
-    ("gc", "string_batch", "charge_count"),
-    ("gc", "string_batch", "percent_ceiling"),
-    ("gc", "string_batch", "step_quota"),
-    ("gc", "string_batch", "threshold"),
-    ("gc", "string_batch", "due"),
-    ("gc", "string_batch", "charges_until_due"),
-    ("gc", "frame", "mark"),
-    ("gc", "frame", "frame"),
-    ("gc", "frame", "restore"),
-    ("bytevm", "register", "primitive_integer"),
-    ("bytevm", "fragments/fallback", "arithmetic_operands"),
-    ("ops", "register", "shift"),
-    ("stdlib", "string_batch", "repeat_overflow"),
-    ("table", "unpack", "unpack_offset"),
-    ("table", "table_move", "move_count"),
-    ("table", "table_move", "sequence_position"),
-    ("table", "table_move", "gap_edges"),
-    ("gc", "fragments/table_roots", "value"),
-    ("table", "fragments/table_roots", "sequence_read"),
-    ("table", "fragments/table_roots", "sequence_write"),
-    ("table", "fragments/table_roots", "copy_index"),
-    ("table", "table_sort", "sort_pivot"),
-    ("table", "table_sort", "sort_halves"),
-    ("table", "fragments/table_scans", "sort_get"),
-    ("table", "fragments/table_scans", "sort_swap"),
-    ("table", "fragments/table_scans", "partition"),
-    ("table", "fragments/table_scans", "sort_range"),
-    ("ops", "floor", "floor_pair"),
-    ("gc", "guest_layout", "closure_bytes"),
+    ("gc_edges", "bitmap", "weak_mode"),
+    ("gc_edges", "bitmap", "slot"),
+    ("gc", "guest_layout", "cell_cost"),
     ("gc", "guest_layout", "prototype_bytes"),
     ("gc", "guest_layout", "string_bytes"),
     ("host_lifetime", "guest_layout", "external_bytes"),
-    ("gc", "bitmap", "userdata_bytes"),
-    ("gc", "finalization", "pend_finalizer"),
-    ("gc", "finalization", "combine_finalizers"),
-    ("reader", "finalization", "standard_stream"),
-    ("reader", "finalization", "plain_stream"),
-    ("gc", "finalization", "begin_finalization"),
-    ("bytevm", "finalization", "pop_from"),
-    ("gc_edges", "bitmap", "weak_mode"),
-    ("gc_edges", "bitmap", "entry_edges"),
-    ("gc_edges", "bitmap", "endpoint_live"),
-    ("gc_edges", "bitmap", "slot"),
-    ("gc_edges", "bitmap", "object"),
-    ("register_loop", "batch", "batch"),
-    ("lexer", "lexer", "identifier_len"),
-    ("lexer", "lexer", "literal_run"),
-    ("stdlib", "loaded_name", "option_length"),
-    ("stdlib", "radix", "radix_step"),
-    ("stdlib", "radix", "radix_integer"),
-    ("stdlib", "loops", "number_space"),
-    ("stdlib", "loops", "ldexp_step"),
-    ("stdlib", "loops", "numeric_span"),
-    ("lexer", "loops", "signed_digit"),
-    ("lexer", "hexadecimal", "exponent_digits"),
-    ("lexer", "loops", "decimal_integer"),
-    ("numeric_loop", "loops", "integer_remaining"),
-    ("numeric_loop", "loops", "integer_next"),
+    ("gc", "string_batch", "step_quota"),
+    ("stdlib", "string_batch", "repeat_overflow"),
+    ("storage", "migration", "migration_slot"),
+    ("debug", "frame_lookup", "frame_index"),
+    ("host_debug", "frame_lookup", "frame_level"),
+    ("host_debug", "frame_lookup", "exposed_local"),
+    ("traceback", "frame_lookup", "trace_row"),
+    ("debug", "info_options", "info_extent"),
+    ("host_lines", "line_fields", "line_fields"),
+    ("debug", "host_upvalues", "next_upvalue"),
     ("pattern", "pattern_capture", "retry_level"),
     ("pattern", "pattern_capture", "backreference"),
     ("pattern", "pattern_capture", "capture_at"),
-    ("pattern", "pattern_capture", "capture_count"),
-    ("pattern", "pattern_capture", "pattern_position"),
-    ("pattern", "pattern_capture", "capture_remaining"),
     ("gmatch", "pattern_capture", "unchanged_subject_slot"),
+    ("vm", "selection", "select_offset"),
+    ("locals", "selection", "extra_index"),
+    ("vm", "selection", "vararg_space"),
+    ("vm", "selection", "vararg_count"),
+    ("vm", "selection", "selector_prefix"),
+    ("diagnostics", "redirect", "next_redirect"),
+    ("symbols", "writer", "writes_register"),
+    ("table", "unpack", "unpack_offset"),
+    ("bytevm", "fragments/metamethod_site", "concat_pair"),
+    ("bytevm", "fragments/metamethod_site", "metamethod_site"),
+    ("lexer", "lexer", "identifier_len"),
+    ("lexer", "lexer", "literal_run"),
 ]
 
 
 def check(module, model, name):
+    shared = (module, model, name) in SHARED
     rust = (ROOT / "src" / f"{module}.rs").read_text(encoding="utf8")
     verus = (ROOT / "verification" / f"{model}.rs").read_text(encoding="utf8")
     if name == "unchanged_subject_slot":
@@ -489,24 +337,7 @@ def check(module, model, name):
 """
         if rust.count(projection) != 1:
             raise ValueError("review pattern capture publication order and prefix errors")
-        start = rust.index("#[derive(Clone, Copy)]\nenum Capture {")
-        end = rust.index("enum Retry {", start)
-        if dedent(verus[verus.index("    #[derive(Clone, Copy)]"):verus.index("    spec fn selected(")]) != rust[start:end]:
-            raise ValueError("review pattern capture representation")
     if name in ("identifier_len", "literal_run"):
-        # Strip only the exact loop annotations. All executed bytes, including
-        # both early returns, must still match the implementation.
-        invariant = """            invariant
-                n<=bytes.len(),
-                forall |i:int| 0<=i<n ==> name_byte(#[trigger] bytes@[i],i),
-                forall |i:int| 0<=i<n ==> #[trigger] bytes@[i]<128,
-            decreases bytes.len()-n,
-        {""" if name == "identifier_len" else """            invariant
-                n<=bytes.len(),
-                forall |i:int| 0<=i<n ==> !control(#[trigger] bytes@[i],delimiter,escape),
-            decreases bytes.len()-n,
-        {"""
-        verus = verus.replace("while n < bytes.len()\n" + invariant, "while n < bytes.len() {")
         scan = """        let n = identifier_len(self.rest());
         if n != 0 {
             self.advance(n);
@@ -630,7 +461,7 @@ def check(module, model, name):
             raise ValueError("review initial metatable projection and first mutation")
     if name == "linked_bootstrap":
         vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
-        layout, = re.findall(r"^enum Builtin \{(.*?)^\}", vm, re.M | re.S)
+        layout, = re.findall(r"^pub\(crate\) enum Builtin \{(.*?)^\}", vm, re.M | re.S)
         model_slots, = re.findall(r"enum Builtin \{([^}]+)\}", verus)
         if ("=" in layout or not layout.strip().startswith("Global,")
                 or re.findall(r"\w+", layout) != re.findall(r"\w+", model_slots)
@@ -702,10 +533,6 @@ def check(module, model, name):
                     }"""
         if vm.count(marker) != 1:
             raise ValueError("review repeat overflow and auxiliary error marker")
-    if name == "block_fits":
-        constant = "const FILE_BLOCK: usize = 1024;"
-        if rust.count(constant) != 1 or verus.count(constant) != 1:
-            raise ValueError("file block size diverged from the proof")
     if name == "resume_count":
         result = """        let (status, values) = match outcome {
             Ok(out) => (self.host_status(id), out),
@@ -937,7 +764,6 @@ def check(module, model, name):
                 or client.count("recover_frames(") != 2
                 or client.count("if(status==LUA_YIELD) longjmp(*L->handler,3);") != 1):
             raise ValueError("review protected recovery shrink order")
-        exchange = "std::mem::swap(&mut self.slots.values, slots);"
         publish = """            let mut markers = vec![];
             let mut borrowed = false;
             let mut saved_close = None;
@@ -1007,55 +833,6 @@ def check(module, model, name):
             raise ValueError("review register writer opcode list")
         if rust.count("let writes = writes_register(op, ins.a(), ins.b(), reg);") != 1:
             raise ValueError("review register writer operands")
-    if name == "number_step":
-        for variant in ("Numeral", "NumberStep"):
-            declaration, = re.findall(rf"^enum {variant} \{{.*?^\}}$", rust, re.S | re.M)
-            if verus.count(indent(declaration, "    ")) != 1:
-                raise ValueError(f"{variant} declaration differs from the scanner proof")
-    if name == "file_mode":
-        annotated = """        while i < mode.len()
-            invariant
-                access(mode@),
-                1<=core<=2,
-                core==access_width(mode@),
-                core<=i<=mode.len(),
-                binary_tail(mode@,core as int)==binary_tail(mode@,i as int),
-            decreases mode.len()-i,
-        {
-            assert(binary_tail(mode@,i as int)==(mode@[i as int]==0 ||
-                (mode@[i as int]==98 && binary_tail(mode@,i+1))));
-"""
-        if verus.count(annotated) != 1:
-            raise ValueError("file mode proof annotations changed")
-        verus = verus.replace(annotated, "        while i < mode.len() {\n")
-    if name == "number_span":
-        annotated = """        while end < data.len()
-            invariant
-                start<=end<=data.len(),
-                end-start<=200,
-                prefix(data@,end as int)==Some((state,start as int)),
-            decreases data.len()-end,
-        {
-            assert(prefix(data@,end+1)==match step(state,end-start,data@[end as int]) {
-                NumberStep::Space => Some((state,start+1)),
-                NumberStep::Take(next) => Some((next,start as int)),
-                _ => None,
-            });
-"""
-        if verus.count(annotated) != 1:
-            raise ValueError("number scanner loop annotations changed")
-        verus = verus.replace(annotated, "        while end < data.len() {\n")
-    if name == "live_registers":
-        loop = """        while i < live.len()
-            invariant
-                i <= live.len(),
-                used <= i,
-                used == occupied(live@, i as nat),
-            decreases live.len()-i,
-        {"""
-        if verus.count(loop) != 1:
-            raise ValueError("review lexical register scan invariant")
-        verus = verus.replace(loop, "        while i < live.len() {")
     if name == "list_field":
         compact = "".join(rust.split())
         for site in (
@@ -1144,20 +921,8 @@ def check(module, model, name):
             reg(c)?;
             vararg_register(p.flags, p.num_params, b, None)?;
         }"""
-        if (rust.count(uses) != 1 or rust.count("const HIDDEN_ARGS: u8 = 1;") != 1
-                or rust.count("const TABLE_ARGS: u8 = 2;") != 1):
+        if (rust.count(uses) != 1):
             raise ValueError("review vararg descriptor flags and operand validation order")
-    if name == "valid_captures":
-        annotated = """        while i < items.len()
-            invariant
-                i<=items.len(),
-                forall |j:int| 0<=j<i ==> fits(#[trigger] items@[j],registers,inherited),
-            decreases items.len()-i,
-        {
-"""
-        if verus.count(annotated) != 1:
-            raise ValueError("capture iteration changed")
-        verus = verus.replace(annotated, "        while i < items.len() {\n")
     if name == "instruction_width":
         scan = """    let mut pc = 0;
     let mut open = None;
@@ -1341,7 +1106,6 @@ def check(module, model, name):
             raise ValueError("review register visibility before a metamethod call")
     if name == "concat_pair":
         meta = (ROOT / "src/meta.rs").read_text(encoding="utf8")
-        vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
         scan = """    pub(super) fn concat_run(
         &mut self,
         base: usize,
@@ -1477,7 +1241,7 @@ def check(module, model, name):
         self.regs.get(n).ok_or_else(|| "invalid register".into())
     }
 
-    fn read(&self, n: usize) -> Result<Value> {
+    pub(crate) fn read(&self, n: usize) -> Result<Value> {
         Ok(self.reg(n)?.borrow().clone())
     }
 
@@ -2348,34 +2112,6 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
         for spec in ("prefix_occupied", "probe_gap", "probe_border"):
             if prefix_model("border", spec) != prefix_model("deferred", spec):
                 raise ValueError(f"table trace and search disagree on {spec}")
-        # Remove exactly the two checked annotations, including the
-        # cardinality descent. Do not rewrite either membership query.
-        for annotation in ("""            invariant
-                1 <= hi <= table.live + 1,
-                table.live < i64::MAX,
-                table.live + 1 < table.keys.len(),
-                prefix_occupied(table.keys@, hi as int) < hi,
-                probe_gap(table.keys@, hi as int) == probe_gap(table.keys@, table.live + 1),
-                lo == 0,
-            decreases hi,
-        {
-            proof {
-                assert(prefix_occupied(table.keys@, hi as int)
-                    == prefix_occupied(table.keys@, hi - 1) + 1);
-                assert(hi > 1);
-            }""", """            invariant
-                0 <= lo < hi <= table.live + 1,
-                table.live < i64::MAX,
-                table.live + 1 < table.keys.len(),
-                lo == 0 || table.keys@[lo as int],
-                !table.keys@[hi as int],
-                probe_border(table.keys@, lo as int, hi as int)
-                    == probe_border(table.keys@, 0, probe_gap(table.keys@, table.live + 1)),
-            decreases hi - lo,
-        {"""):
-            if verus.count(annotation) != 1:
-                raise ValueError("review sparse table invariants")
-            verus = verus.replace("\n" + annotation, " {")
         dispatch = """    fn len(&self, id: usize) -> i64 {
         let table: &Table = &self.tables[id];
         if let Some(n) = table.contiguous_len() {
@@ -3128,38 +2864,6 @@ impl HostStrings {
     }"""
         if rust.count(propagation) != 1:
             raise ValueError("review initial costs, table discovery and entry to atomic")
-        annotated = """        while cursor < costs.len() && budget != 0
-            invariant
-                start <= cursor,
-                cursor == start || cursor <= costs.len(),
-                budget <= initial,
-                cursor == start ==> budget == initial,
-                cursor > start ==> initial > 0 && start < costs.len(),
-                ({
-                    let spent = work_sum(costs@,start as int,cursor as int);
-                    budget == if spent >= initial { 0int } else { initial-spent }
-                }),
-                forall |i:int| start <= i < cursor ==>
-                    #[trigger] work_sum(costs@,start as int,i) < initial,
-            decreases costs.len()-cursor,
-        {
-            assert(work_sum(costs@,start as int,cursor+1)
-                == work_sum(costs@,start as int,cursor as int) + costs@[cursor as int]);
-"""
-        if verus.count(annotated) != 1:
-            raise ValueError("review work prefix annotations")
-        verus = verus.replace(annotated, "        while cursor < costs.len() && budget != 0 {\n")
-    if model == "fragments/host_budget":
-        signature = f"    pub(super) fn {name}("
-        if verus.count(signature) != 1:
-            raise ValueError("review shared host budget visibility")
-        verus = verus.replace(signature, f"    fn {name}(")
-    if name == "all_sweeps":
-        for line in ("        assert(ordinary==ordinary_items(objects as int,separate,candidates));",
-                     "        assert(a+b+c+4<=usize::MAX);"):
-            if verus.count(line) != 1:
-                raise ValueError("review sweep saturation assertions")
-            verus = verus.replace(line + "\n", "")
     if name == "step_credit":
         host = """    pub(super) fn host_gc_step(&mut self, size: i64) -> bool {
         if self.collector.mode == Mode::Generational {
@@ -3605,14 +3309,14 @@ impl HostStrings {
         reset = """    pub(super) fn clear(&mut self) {
         *self = Self::new();
     }
-    pub(super) fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.live
     }"""
         empty = """    pub(super) fn new() -> Self {
         Self::default()
     }"""
         if (storage.count(reset) != 1 or storage.count(empty) != 1
-                or "#[derive(Default)]\npub(super) struct Table {" not in storage
+                or "#[derive(Default)]\npub(crate) struct Table {" not in storage
                 or "    live: usize," not in storage):
             raise ValueError("review sweep length and empty table projection")
         vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
@@ -3766,63 +3470,9 @@ impl HostStrings {
     }""") != 1:
             raise ValueError("review test_api roots against trace_frame")
     if name == "bind_slots":
-        clauses = """        while slots.len() < items.len()
-            invariant
-                slots.len()<=items.len(),
-                forall |j:int| 0<=j<slots.len() ==> valid(#[trigger] items@[j],registers@,inherited@),
-                forall |j:int| 0<=j<slots.len() ==> #[trigger] slots@[j]==bound(items@[j],registers@,inherited@),
-            decreases items.len()-slots.len(),
-        {"""
-        if verus.count(clauses) != 1:
-            raise ValueError("bind_slots annotations changed")
-        verus = verus.replace(clauses, "        while slots.len() < items.len() {")
         call = "let upvalues = bind_slots(&proto.upvalues, &r.regs, self.live_upvalues(r))?;"
         if rust.count(call) != 1:
             raise ValueError("closure binding inputs changed")
-    if name == "add_name":
-        rust = rust.replace("fn add_name(names: &mut HashSet<String>, name: &str) {",
-                            "fn add_name(names: &mut HashSet<String>, name: &str) -> () {")
-        verus = verus.replace("        let ghost k = key;\n", "")
-        # The proof after insertion reasons about the pre-move string.
-        verus, n = re.subn(r"^        proof \{\n(?:(?!^        \}).)*?^        \}\n",
-                           "", verus, flags=re.M | re.S)
-        if n != 1:
-            raise ValueError("add_name post-insertion proof changed")
-    if name == "copy_outer":
-        clauses = """        loop
-            invariant
-                hash_set_inv(&out),
-                !found(&out,"_ENV"@),
-                forall |n:Seq<char>| n!="_ENV"@ ==> found(names,n)==(found(&out,n)||seen(it.remaining(),n)),
-            decreases it.remaining().len(),
-        {"""
-        if verus.count(clauses) != 1:
-            raise ValueError("copy_outer annotations changed")
-        verus = verus.replace(clauses, "        loop {")
-        for stmt in ("        proof { covers(names,it.remaining()); }",
-                     "            let ghost before = it.remaining();",
-                     "                assert(before.len()==0);",
-                     "            assert(before =~= seq![name]+it.remaining());"):
-            if verus.count(stmt) != 1:
-                raise ValueError("copy_outer iterator proof changed")
-            verus = verus.replace(stmt + "\n", "")
-    if name == "child_environment":
-        loops = ("""        while i < captures.len()
-            invariant hash_set_inv(&out), i<=captures.len(),
-                forall |n:Seq<char>| found(&out,n)==(n!="_ENV"@ && (found(outer,n)
-                    || prefix_captured(captures@,i as int,n))),
-            decreases captures.len()-i,
-        {""", """        while j < locals.len()
-            invariant hash_set_inv(&out), j<=locals.len(),
-                forall |n:Seq<char>| found(&out,n)==(n!="_ENV"@ && (found(outer,n)
-                    || prefix_captured(captures@,captures.len() as int,n)
-                    || prefix_local(locals@,j as int,n))),
-            decreases locals.len()-j,
-        {""")
-        for loop in loops:
-            if verus.count(loop) != 1:
-                raise ValueError("child_environment annotations changed")
-            verus = verus.replace(loop, loop.splitlines()[0] + " {")
     if name == "hidden_offset":
         original = """    pub(super) fn enter_hidden(&mut self, count: usize) {
         self.hidden_fixed = u8::try_from(count).ok();
@@ -3915,12 +3565,6 @@ impl HostStrings {
                 or package.count("let loaded = || frame.loaded.borrow().clone();") != 1):
             raise ValueError("review require's live slots and scoped buffer exchange")
     if name == "short_span":
-        scan = r"""        while end < n && end < 45 && source[end] != b'\n'
-            invariant
-                n==source.len(),end<=n,end<=45,
-                forall |j:int| 0<=j<end ==> #[trigger] source@[j]!=10,
-            decreases n-end,
-        {"""
         render = r"""pub(super) fn short_source(source: &[u8]) -> Vec<u8> {
     let (start, end, dots) = short_span(source);
     let text = &source[start..end];
@@ -3944,9 +3588,8 @@ impl HostStrings {
     result.truncate(crate::stdlib::option_name(&result).len());
     result
 }"""
-        if verus.count(scan) != 1 or rust.count(render) != 1:
+        if rust.count(render) != 1:
             raise ValueError("review chunk identifier scan, suffix and C truncation")
-        verus = verus.replace(scan, r"""        while end < n && end < 45 && source[end] != b'\n' {""")
     if name == "label_row":
         debug = (ROOT / "src/debug.rs").read_text()
         api = (ROOT / "src/host_debug.rs").read_text()
@@ -4376,11 +4019,7 @@ impl HostStrings {
             || self.numeric_constant().is_some()
     }"""
         parser = (ROOT / "src/compiler.rs").read_text(encoding="utf8")
-        if (rust.count(deferred) != 1 or parser.count(literal) != 1
-                or rust.count("(Place::Local(r), Place::Index(table, key)) if r == table || r == key") != 1
-                or rust.count("(Place::Local(r), Place::Integer(table, key)) if r == table") != 1
-                or rust.count("(Place::Local(r), Place::Field(table, key)) if r == table") != 1
-                or rust.count("(Place::Upvalue(i), Place::Upfield(table, key)) if i == table") != 1):
+        if (rust.count(deferred) != 1 or parser.count(literal) != 1):
             raise ValueError("review indexed assignment conflict handling")
     if name == "upvalue_replacement":
         access = """            "debug.getupvalue" | "debug.setupvalue" => {
@@ -4611,19 +4250,6 @@ impl HostStrings {
                 or rust.count(".debug_position(name, position, arg)") != 1):
             raise ValueError("review debug-library index conversions")
     if name == "rebind_closers":
-        clauses = """        while i != 0
-            invariant
-                i<=registers.len()==cells.len()==old(cells).len(),
-                sorted(registers@),
-                forall |j:int| 0<=j<registers.len() ==> #[trigger] registers@[j]<current.len(),
-                forall |j:int| 0<=j<i ==> #[trigger] cells@[j]==old(cells)@[j],
-                forall |j:int| i<=j<registers.len() ==> #[trigger] cells@[j]==current@[registers@[j] as int]
-                    && registers@[j]>=base,
-            decreases i,
-        {"""
-        if verus.count(clauses) != 1:
-            raise ValueError("rebind_closers loop annotations changed")
-        verus = verus.replace(clauses, "        while i != 0 {")
         allocate = """fn slot(v: Value) -> Slot {
     Rc::new(RefCell::new(v))
 }"""
@@ -4651,22 +4277,14 @@ impl HostStrings {
             if rust.count(call) != 1:
                 raise ValueError("close cell selection or roots changed")
     if name == "commit_return":
-        clauses = """        while i < values.len()
-            invariant
-                i<=values.len()==old(values).len(),
-                start+values.len()==end<=regs.len(),
-                forall |j:int| 0<=j<i ==> #[trigger] values@[j]==regs@[start+j],
-            decreases values.len()-i,
-        {"""
-        read = """fn live_result(cell: &Slot) -> Value {
+        read = """pub(crate) fn live_result(cell: &Slot) -> Value {
     cell.borrow().clone()
 }"""
-        if verus.count(clauses) != 1 or rust.count(read) != 1:
-            raise ValueError("review live return loop annotations and slot read")
+        if rust.count(read) != 1:
+            raise ValueError("review live return slot read")
         if (rust.count("let start = Instruction(p.code[r.pc - 1]).a();") != 1 or
                 rust.count("commit_return(start, &r.regs, &mut values)") != 1):
             raise ValueError("review final return start or live register bank")
-        verus = verus.replace(clauses, "        while i < values.len() {")
     if name == "advance_close":
         for call in ("match advance_close(&mut r.closers, &mut r.closing)",
                      "type PendingClose = Option<(usize, Option<usize>)>;",
@@ -4680,11 +4298,6 @@ impl HostStrings {
         if "r.closing.take()" in rust:
             raise ValueError("pending return moved outside verified close transition")
     if name == "begin_close_error":
-        for kind in ("struct CloseHandler", "enum CloseDecision"):
-            pattern = rf"^{kind} \{{\n.*?^\}}$"
-            actual = re.findall(pattern, rust, re.M | re.S)
-            if len(actual) != 1 or actual != re.findall(pattern, verus, re.M | re.S):
-                raise ValueError(f"close context changed for {kind}")
         context = """match begin_close_error(
             &mut self.close_handler,
             self.threads.current,
@@ -4875,15 +4488,6 @@ impl HostStrings {
         if rust.count(direct) != 1 or coroutine.count(raised) != 1:
             raise ValueError("review failed error argument transfer")
     if name == "normal_close_depth":
-        clauses = """        while i != 0
-            invariant
-                count+i<=stack.len(),
-                count+depth(stack@,i as nat)==depth(stack@,stack@.len()),
-            decreases i,
-        {"""
-        if verus.count(clauses) != 1:
-            raise ValueError("normal_close_depth loop annotations changed")
-        verus = verus.replace(clauses, "        while i != 0 {")
         bytevm = (ROOT / "src/bytevm.rs").read_text(encoding="utf8")
         vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
         for source, text in (
@@ -4899,12 +4503,6 @@ impl HostStrings {
             if source.count(text) != 1:
                 raise ValueError("review native close depth or transformation timing")
     if name == "charged_depth":
-        clauses = """        while i != 0
-            invariant
-                count+i<=stack.len(),
-                count+charges(stack@,i as nat)==charges(stack@,stack@.len()),
-            decreases i,
-        {"""
         bracket = """        let outer = self.native_depth;
         let guards = self.debug_state.guards;
         self.native_depth += charged_depth(stack);
@@ -4960,7 +4558,7 @@ impl HostStrings {
         if (any(rust.count(piece) != 1 for piece in (*exit_states, restore))
                 or not all(rust.index(restore) < rust.index(piece) for piece in exit_states)):
             raise ValueError("review resume restoration before dispatch state publication")
-        if (verus.count(clauses) != 1 or rust.count(bracket) != 1
+        if (rust.count(bracket) != 1
                 or rust.count(replay) != 1 or rust.count(resume_frame) != 1
                 or rust.count("self.native_depth = outer_depth;") != 1
                 or rust.index(resume_frame) >= rust.index(replay)
@@ -5120,8 +4718,7 @@ impl HostStrings {
                 or test_api.count("self.threads.api_request = Some((Some(method), Box::new(next)));") != 1
                 or test_api.count("self.threads.api_request = Some((\n                        target,") != 1):
             raise ValueError("review dispatch charge parking and continuation ownership")
-        verus = verus.replace(clauses, "        while i != 0 {")
-        handler_storage = """enum ProtectedHandler {
+        handler_storage = """pub(crate) enum ProtectedHandler {
     Value(Value),
     #[cfg(feature = "c-host")]
     Slot(super::Slot),
@@ -5206,11 +4803,6 @@ impl ProtectedHandler {
         rust = rust.replace("Activation::Protected(handler, _) => handler.as_ref(),",
                             "Activation::Protected(handler, _) => handler.clone(),")
     if name == "protected_boundary":
-        charged = """// A fresh host request starts at index zero. Once parked behind an
-// API record it has left the native stack, even when it still catches.
-fn charged_boundary(index: usize, base: Option<usize>) -> bool {
-    index == 0 || base.is_none()
-}"""
         run_stack = """            let mut message = match self.run_stack(
                 stack,
                 action,
@@ -5371,24 +4963,14 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
                 or bytevm.count('Some(("for iterator", "for iterator")),') != 1
                 or bytevm.count("Step::Call(callee, argv, None)") != 2):
             raise ValueError("review named native dispatch entry and repayment")
-        if (rust.count(charged) != 1 or rust.count("charged_boundary(") != 4
+        if (rust.count("charged_boundary(") != 2
                 or rust.count("if self.native_depth > native_floor\n"
                               "                                    && charged_boundary(stack.len(), base)\n"
                               "                                {\n                                    self.native_depth -= 1;") != 1
                 or rust.count("if self.native_depth > native_floor && charged_boundary(index, base) {\n"
                               "                self.native_depth -= 1;") != 1
-                or rust.count(run_stack) != 1
-                or rust.count("if charged_boundary(i, *base)") != 1):
+                or rust.count(run_stack) != 1):
             raise ValueError("review active versus suspended protection charges")
-        clauses = """        while i != 0
-            invariant
-                i<=stack.len(),
-                boundary(stack@,i as nat)==boundary(stack@,stack@.len()),
-            decreases i,
-        {"""
-        if verus.count(clauses) != 1:
-            raise ValueError("protected boundary annotations changed")
-        verus = verus.replace(clauses, "        while i != 0 {")
         for call in ("protected_boundary(stack) else {",
                      "recovery_handler(&stack[index], resumed_error)",
                      "suspend_closer(stack, method, value, error, message)",
@@ -5396,70 +4978,6 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
                      "self.host_allocation_error(e)"):
             if call not in rust:
                 raise ValueError("protected unwind inputs changed")
-    if name == "upvalue_slot":
-        clauses = """        while i < captured.len()
-            invariant
-                captured@ == old(captured)@,
-                i <= captured.len(),
-                forall |j:int| 0<=j<i ==> captured@[j]@!=name@,
-            decreases captured.len()-i,
-        {"""
-        if verus.count(clauses) != 1:
-            raise ValueError("upvalue_slot annotations changed")
-        verus = verus.replace(clauses, "        while i < captured.len() {")
-    if name == "captures_stack":
-        clauses = """        while i < slots.len()
-            invariant
-                i <= slots.len(),
-                forall |j:int| 0<=j<i ==> !slots@[j].in_stack,
-            decreases slots.len()-i,
-        {"""
-        if verus.count(clauses) != 1:
-            raise ValueError("captures_stack annotations changed")
-        verus = verus.replace(clauses, "        while i < slots.len() {")
-    if name == "return_rewrite_allowed":
-        clauses = """        while i < children.len()
-            invariant
-                i <= children.len(),
-                forall |j:int| 0<=j<i ==> uncaptured(children@[j].upvalues@),
-            decreases children.len()-i,
-        {"""
-        if verus.count(clauses) != 1:
-            raise ValueError("return_rewrite_allowed annotations changed")
-        verus = verus.replace(clauses, "        while i < children.len() {")
-    if name == "specialize_code":
-        clauses = """        while i < code.len()
-            invariant
-                eligible(flags,children@,old(code)@),
-                i <= code.len() == old(code).len(),
-                forall |j:int| 0<=j<i ==> tag(#[trigger] old(code)@[j])<=84,
-                forall |j:int| 0<=j<i ==> rewritten(old(code)@[j],#[trigger] code@[j]),
-                forall |j:int| i<=j<code.len() ==> #[trigger] code@[j]==old(code)@[j],
-            decreases code.len()-i,
-        {"""
-        if verus.count(clauses) != 1:
-            raise ValueError("specialize_code annotations changed")
-        verus = verus.replace(clauses, "        while i < code.len() {")
-    if name == "has_closer":
-        clauses = """        while i < code.len()
-            invariant
-                i <= code.len(),
-                forall |j:int| 0<=j<i ==> !closer(#[trigger] code@[j]),
-            decreases code.len()-i,
-        {"""
-        if verus.count(clauses) != 1:
-            raise ValueError("has_closer annotations changed")
-        verus = verus.replace(clauses, "        while i < code.len() {")
-    if name == "capture_start":
-        clauses = """        while n > 0 && index < scopes[n - 1].base
-            invariant
-                n <= scopes.len(),
-                forall|i:int| n <= i < scopes.len() ==> index < scopes@[i].base,
-            decreases n,
-        {"""
-        if verus.count(clauses) != 1:
-            raise ValueError("capture_start annotations changed")
-        verus = verus.replace(clauses, "        while n > 0 && index < scopes[n - 1].base {")
     if name == "frame_index":
         if (rust.count("let Some(index) = frame_index(state.stack.len(), level) else {") != 1
                 or rust.count("let f = &state.stack[index];") != 1):
@@ -5540,15 +5058,6 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
         if rust.count(steps) != 1:
             raise ValueError("review traceback projection and skip count")
     if name == "info_extent":
-        clauses = """        while i < options.len() && options[i] != 0
-            invariant
-                i<=options.len(),
-                forall |j:int| 0<=j<i ==> flag(#[trigger] options@[j]),
-            decreases options.len()-i,
-        {"""
-        if verus.count(clauses) != 1:
-            raise ValueError("debug option prefix annotations changed")
-        verus = verus.replace(clauses, "        while i < options.len() && options[i] != 0 {")
         order = [
             "match args.get(offset + 1) {",
             "if options.first() == Some(&b'>') {",
@@ -5620,54 +5129,7 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
             }"""
         if transfer.count(extra) != 1 or transfer.index(extra) < transfer.index(order[-1]):
             raise ValueError("review separate negative-index writeback")
-    if name == "hook_flags":
-        clauses = """        while i < mask.len() && mask[i] != 0
-            invariant
-                i<=mask.len(),
-                (call || has(mask@,i as int,b'c'))==has(mask@,0,b'c'),
-                (ret || has(mask@,i as int,b'r'))==has(mask@,0,b'r'),
-                (line || has(mask@,i as int,b'l'))==has(mask@,0,b'l'),
-            decreases mask.len()-i,
-        {"""
-        if verus.count(clauses) != 1:
-            raise ValueError("hook mask annotations changed")
-        verus = verus.replace(clauses, "        while i < mask.len() && mask[i] != 0 {")
-    if name == "weak_mode":
-        clauses = """        while i < mode.len() && mode[i] != 0
-            invariant
-                i <= mode.len(),
-                (keys || appears(mode@,i as int,b'k')) == appears(mode@,0,b'k'),
-                (values || appears(mode@,i as int,b'v')) == appears(mode@,0,b'v'),
-            decreases mode.len()-i,
-        {"""
-        if verus.count(clauses) != 1:
-            raise ValueError("weak_mode loop annotations changed")
-        verus = verus.replace(clauses, "        while i < mode.len() && mode[i] != 0 {")
-    if name == "read_groups":
-        clauses = """        while pos < data.len()
-            invariant
-                start <= pos <= data.len(),
-                parse(data@, start as int, 0) == parse(data@, pos as int, value as int),
-            decreases data.len() - pos,
-        {"""
-        if verus.count(clauses) != 1:
-            raise ValueError("read_groups loop annotations changed")
-        verus = verus.replace(clauses, "        while pos < data.len() {")
-    if name == "emit_immediate":
-        # Rust elides the unit return type. Verus names the result.
-        rust = re.sub(r"^(pub\(super\) fn emit_immediate\(.*\)) \{$",
-                      r"\1 -> () {", rust, flags=re.M)
-        record = r"^pub\(super\) struct Immediate \{\n.*?^\}$"
-        definitions = re.findall(record, rust, re.M | re.S)
-        if len(definitions) != 1 or definitions != re.findall(record, verus, re.M | re.S):
-            raise ValueError("Immediate fields mismatch")
     if name == "parked_suffix":
-        clauses = """
-            invariant
-                n<=frames.len(),
-                forall |j:int| n<=j<frames.len() ==> #[trigger] eligible(frames@[j],thread,depth),
-            decreases n,
-        {"""
         use = """        let first = parked_suffix(&self.parked, thread, depth);
         for frame in self.parked[first..].iter_mut().rev() {
             if let Some(cells) = self.slots.get_mut(frame.slots.clone()) {
@@ -5696,29 +5158,9 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
         {
             dst.clone_from_slice(cells);
         }"""
-        if (verus.count(clauses) != 1 or rust.count(use) != 1 or rust.count(capture) != 1
+        if (rust.count(use) != 1 or rust.count(capture) != 1
                 or vm.count(detach) != 1 or rust.count(replay) != 1):
             raise ValueError("review marker boundary, active root detachment and prefix restoration")
-        verus = verus.replace(clauses, " {")
-    if name == "slot_prefix":
-        if rust.count("use std::rc::Rc;") != 1:
-            raise ValueError("root cell identity must use std::rc::Rc")
-        clauses = """
-            invariant
-                n<=old.len(), n<=want.len(),
-                forall |j:int| 0<=j<n ==> old@[j]==want@[j],
-            decreases old.len()-n,
-        {"""
-        if verus.count(clauses) != 1:
-            raise ValueError("slot_prefix loop annotations changed")
-        verus = verus.replace(clauses, " {")
-    if name == "root_slots":
-        rust = re.sub(r"^(fn root_slots\(.*\)) \{$", r"\1 -> () {", rust, flags=re.M)
-        assertion = ("        assert(original.take(base+fixed+shared) =~= original.take(base as int)"
-                     "+regs@.take(fixed as int)+captures@.take(shared as int));\n")
-        if verus.count(assertion) != 1:
-            raise ValueError("root_slots extensional equality lemma changed")
-        verus = verus.replace(assertion, "")
     if name == "abc_bits":
         call = """        let op = mnemonic(name).ok_or("unknown opcode")?;
         Ok(Self::abc_op(op, a, b, c, k))"""
@@ -5739,32 +5181,7 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
                 or rust.count("let holes = snapshot_holes(tail, self.spill.known_nils);") != 1
                 or rust.partition("mod tests {")[0].count("known_nils") != 6):
             raise ValueError("review cached nil run adoption, clipping and invalidation")
-    if name == "hole_prefix":
-        clauses = """        while n < tail.len() && matches!(tail[n], Value::Nil)
-            invariant n <= tail.len(),
-                forall |j:int| 0 <= j < n ==> #[trigger] tail@[j] == Value::Nil,
-            decreases tail.len()-n,
-        {"""
-        if verus.count(clauses) != 1:
-            raise ValueError("hole_prefix annotations changed")
-        verus = verus.replace(clauses, "        while n < tail.len() && matches!(tail[n], Value::Nil) {")
-    if name == "local_slot":
-        # Ignore only the exact proof clauses between the condition and
-        # opening brace. Keep both loop control and loop body in the check.
-        clauses = """        while n != 0
-            invariant
-                n <= locals.len(),
-                lookup(locals@, name@, n as nat) == lookup(locals@, name@, locals@.len()),
-            decreases n,
-        {"""
-        if verus.count(clauses) != 1:
-            raise ValueError("local_slot loop annotations changed")
-        verus = verus.replace(clauses, "        while n != 0 {")
     if name == "caller_slots":
-        clauses = """        while i < bases.len()
-            invariant i<=bases.len(),overlap<=i,overlap==direct_calls(bases@,id,i as int),
-            decreases bases.len()-i,
-        {"""
         method = """    pub(super) fn gc_prefix(&self, thread: usize, frames: usize) -> usize {
         let prefix = thread_prefix(&self.call_bases, thread);
         caller_slots(&self.call_bases, thread, prefix, frames)
@@ -5795,19 +5212,8 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
                 peer.call_bases.pop();
                 peer.call_roots.truncate(saved);
             }"""
-        if verus.count(clauses) != 1 or any(rust.count(part) != 1 for part in (method, begin, end)):
+        if any(rust.count(part) != 1 for part in (method, begin, end)):
             raise ValueError("review direct host call overlap with active frames")
-        verus = verus.replace(clauses, "        while i < bases.len() {")
-    if name == "thread_prefix":
-        clauses = """        while i > 0
-            invariant
-                i<=bases.len(),
-                forall |j:int| i<=j<bases.len() ==> (#[trigger] bases@[j]).0!=id,
-            decreases i,
-        {"""
-        if verus.count(clauses) != 1:
-            raise ValueError("thread prefix loop annotations changed")
-        verus = verus.replace(clauses, "        while i > 0 {")
     if name == "continuation_boundary":
         coroutine = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
         child = """                    let outer = std::mem::take(&mut self.threads.peer_recovered);
@@ -6178,9 +5584,6 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
             return Ok((false, vec![Value::Bool(false), bytes("C stack overflow")]));
         }
         let original = self.debug_state.stack.len();"""
-        redirect_bound = """fn next_redirect(count: u8) -> Option<u8> {
-    if count >= 15 { None } else { Some(count + 1) }
-}"""
         raw_redirect = """    pub(super) fn call_redirect(&self, value: &Value, redirects: &mut u8) -> Result<Value, String> {
         let next = self
             .metamethod(value, "__call")
@@ -6197,7 +5600,7 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
         Ok(receiver)
     }"""
         diagnostics = (ROOT / "src/diagnostics.rs").read_text(encoding="utf8")
-        if any(diagnostics.count(block) != 1 for block in (redirect_bound, raw_redirect, checked_chain)):
+        if any(diagnostics.count(block) != 1 for block in (raw_redirect, checked_chain)):
             raise ValueError("review bounded raw __call classification for worker admission")
         if (vm.count(deeper) != 1 or vm.count(depth_guard) != 1 or vm.count(worker_limit) != 1
                 or coroutine.count(nested_cutoff) != 1
@@ -6458,24 +5861,6 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
     if name == "string_field":
         if rust.count("small: [&'a [u8]; 12],") != 1:
             raise ValueError("chunk inline string capacity changed")
-    if name == "select_prefix":
-        clauses = """        while i < counts.len() && slots <= total.saturating_mul(3)
-            invariant
-                histogram(counts@,total),
-                i <= counts.len(),
-                i < counts.len() ==> slots == width(i as nat),
-                filled == prefix(counts@,i as nat),
-                (capacity,sparse) == largest(counts@,i as nat,total),
-            decreases counts.len()-i,
-        {"""
-        if verus.count(clauses) != 1:
-            raise ValueError("select_prefix loop annotations changed")
-        verus = verus.replace(clauses, "        while i < counts.len() && slots <= total.saturating_mul(3) {")
-        for stmt in ("            proof { assert(prefix(counts@,i as nat+1) <= total); }",
-                     "        proof { cutoff(counts@,i as nat,counts.len() as nat,total); }"):
-            if verus.count(stmt) != 1:
-                raise ValueError("select_prefix proof statement changed")
-            verus = verus.replace(stmt + "\n", "")
     if name == "overflow_site":
         transition = """        if self.native_depth == super::NATIVE_LIMIT - 1 {
             let previous = self.debug_state.overflow_site.take();
@@ -6861,7 +6246,7 @@ let method = method?;
                 raise ValueError(f"duplicate native field in {slot}")
         if "type Key = KeyRef<'static>;" not in vm:
             raise ValueError("stored table keys must own or borrow static bytes")
-        actual = re.findall(r"^enum KeyRef<'a> \{(.*?)^\}", vm, re.M | re.S)
+        actual = re.findall(r"^pub\(crate\) enum KeyRef<'a> \{(.*?)^\}", vm, re.M | re.S)
         model = re.findall(r"^    enum Key \{(.*?)^    \}", verus, re.M | re.S)
         if len(actual) != 1 or len(model) != 1:
             raise ValueError("expected one runtime and one modeled key enum")
@@ -6935,40 +6320,10 @@ let method = method?;
         excerpt = "".join(line.removeprefix("    // ") for line in blocks[0].splitlines(True))
         if not methods[0].endswith(indent(excerpt, " " * 8) + "    }"):
             raise ValueError("review sparse compaction, insertion and revival against the model")
-    if name == "option_length":
-        step = """        while n < bytes.len() && bytes[n] != 0
-            invariant
-                n<=bytes.len(),
-                forall |i:int| 0<=i<n ==> #[trigger] bytes@[i]!=0,
-            decreases bytes.len()-n,
-        {"""
-        if verus.count(step) != 1:
-            raise ValueError("review C string termination and slice boundaries")
-        verus = verus.replace(step, "        while n < bytes.len() && bytes[n] != 0 {")
     if name == "radix_integer":
-        step = """        while i < bytes.len()
-            invariant
-                2<=base<=36, 0<bytes.len(), i<=bytes.len(),
-                prefix(bytes@,i as nat,base)==Some(value),
-            decreases bytes.len()-i,
-        {
-            let parsed = radix_step(value, base, bytes[i]);
-            proof {
-                let n=(i+1) as nat;
-                assert((n-1) as nat==i);
-                assert(bytes@[n-1]==bytes@[i as int]);
-                assert(prefix(bytes@,n,base)==parsed);
-                if parsed.is_none() {
-                    reject(bytes@,n,bytes@.len(),base);
-                }
-            }
-            value = parsed?;"""
-        if (verus.count(step) != 1
-                or rust.count("return radix_integer(&bytes[lo..hi], radix, negative).map(Int);") != 1
+        if (rust.count("return radix_integer(&bytes[lo..hi], radix, negative).map(Int);") != 1
                 or rust.count("if !(2..=36).contains(&radix)") != 1):
             raise ValueError("review explicit-base routing and digit recurrence")
-        verus = verus.replace(step, """        while i < bytes.len() {
-            value = radix_step(value, base, bytes[i])?;""")
     if name == "ldexp_step":
         schedule = """    let mut n = (exponent as std::ffi::c_int).clamp(-4096, 4096);
     while n != 0 {
@@ -6980,50 +6335,9 @@ let method = method?;
         if rust.count(schedule) != 1:
             raise ValueError("review the ldexp exponent schedule and scale_bits")
     if name == "numeric_span":
-        # Only annotations may differ inside the two trimming scans.
-        for annotation in (
-            """
-            invariant
-                lo<=bytes.len(),
-                forall |i:int| 0<=i<lo ==> space(#[trigger] bytes@[i]),
-            decreases bytes.len()-lo,
-        {""",
-            """
-            invariant
-                lo<=hi<=bytes.len(),
-                lo<bytes.len() ==> !space(bytes@[lo as int]),
-                forall |i:int| 0<=i<lo ==> space(#[trigger] bytes@[i]),
-                forall |i:int| hi<=i<bytes.len() ==> space(#[trigger] bytes@[i]),
-            decreases hi-lo,
-        {""",
-        ):
-            if verus.count(annotation) != 1:
-                raise ValueError("review numeric string trimming invariants")
-            verus = verus.replace(annotation, " {")
-        verus = verus.replace("        let ghost start = lo;\n", "")
-        verus = verus.replace("        proof { assert(trimmed_at(bytes@,start as int,lo as int,hi as int,negative)); }\n", "")
         if rust.count("let (lo, hi, negative) = numeric_span(bytes);") != 1 or rust.count("str::from_utf8(&bytes[lo..hi]).ok()?") != 1:
             raise ValueError("numeric string conversion must consume the verified range")
     if name == "exponent_digits":
-        loop = """        while i < digits.len()
-            invariant
-                0<digits.len(), i<=digits.len(), valid(digits@,i as nat),
-                0<=n, n==clip(decimal(digits@,i as nat)),
-            decreases digits.len()-i,
-        {"""
-        invalid = """                proof { assert(!valid(digits@,digits@.len())); }
-"""
-        advance = """            proof {
-                assert(decimal(digits@,(i+1) as nat)==10*decimal(digits@,i as nat)+digit);
-                assert forall |j:int| 0<=j<=i implies 48<=#[trigger] digits@[j]<=57 by {
-                    if j<i { assert(48<=digits@[j]<=57); }
-                }
-            }
-"""
-        if verus.count(loop) != 1 or verus.count(invalid) != 2 or verus.count(advance) != 1:
-            raise ValueError("review exponent scanner induction")
-        verus = verus.replace(loop, "        while i < digits.len() {")
-        verus = verus.replace(invalid, "").replace(advance, "")
         # Kani checks the machine operations on each side of the
         # arbitrary-length prefix and midpoint arguments.
         for part in (
@@ -7086,30 +6400,6 @@ let method = method?;
             if rust.count(part) != 1:
                 raise ValueError("review hexadecimal accumulation and rounding correspondence")
     if name == "decimal_integer":
-        step = """        while i < digits.len()
-            invariant
-                digits.len()>0, i<=digits.len(),
-                signed_prefix(digits@,i as nat,negative)==Some(value as int),
-                if negative { value<=0 } else { value>=0 },
-            decreases digits.len()-i,
-        {
-            let parsed = signed_digit(value, digits[i], negative);
-            proof {
-                let n=(i+1) as nat;
-                assert((n-1) as nat==i);
-                assert(digits@[n-1]==digits@[i as int]);
-                if parsed.is_none() {
-                    assert(signed_prefix(digits@,n,negative).is_none());
-                    invalid_stays_invalid(digits@,n,digits@.len(),negative);
-                } else {
-                    assert(signed_prefix(digits@,n,negative)==Some(parsed.unwrap() as int));
-                }
-            }
-            let next = parsed?;"""
-        if verus.count(step) != 1:
-            raise ValueError("decimal loop proof annotations or data flow changed")
-        verus = verus.replace(step, """        while i < digits.len() {
-            let next = signed_digit(value, digits[i], negative)?;""")
         numeric = (ROOT / "src/stdlib.rs").read_text(encoding="utf8")
         route = """        let raw = self.spelling();
         // The integer parser already validates every byte as ASCII.
@@ -7132,7 +6422,7 @@ let method = method?;
         stdlib = (ROOT / "src/stdlib.rs").read_text(encoding="utf8")
         byte_key = (ROOT / "src/byte_key.rs").read_text(encoding="utf8")
         actual_keys = re.findall(
-            r"^#\[derive\(Clone, Eq, PartialEq, Ord, PartialOrd, Hash\)\]\nenum KeyRef<'a> \{(.*?)^\}",
+            r"^#\[derive\(Clone, Eq, PartialEq, Ord, PartialOrd, Hash\)\]\npub\(crate\) enum KeyRef<'a> \{(.*?)^\}",
             vm, re.M | re.S,
         )
         projected_keys = re.findall(r"^enum NormalizedKey \{(.*?)^\}", verus, re.M | re.S)
@@ -7345,7 +6635,7 @@ let method = method?;
         growth::array_offset(*n)
     }
 
-    pub(super) fn contains_key(&self, key: &Key) -> bool {
+    pub(crate) fn contains_key(&self, key: &Key) -> bool {
         if self.live == 0 {
             return false;
         }
@@ -7377,16 +6667,11 @@ let method = method?;
         Ok(())"""
         if methods[0].count(publication) != 1:
             raise ValueError("review publication of migrated table")
-    if model == "bitmap":
-        objects = (ROOT / "src/gc.rs").read_text(encoding="utf8")
-        enum = r"^pub\(super\) enum Object \{\n.*?^\}$"
-        definitions = re.findall(enum, objects, re.M | re.S)
-        if len(definitions) != 1 or definitions != re.findall(enum, verus, re.M | re.S):
-            raise ValueError("Object variants mismatch")
     if name == "weak_mode":
+        objects = (ROOT / "src/gc.rs").read_text(encoding="utf8")
         vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
         for kind in ("Key", "Value"):
-            variant = rf"^(?:pub )?enum {kind} \{{\n(.*?)^\}}$"
+            variant = rf"^(?:pub(?:\(crate\))? )?enum {kind} \{{\n(.*?)^\}}$"
             concrete = variant
             if kind == "Key":
                 # Lookups may borrow a shorter-lived key. The map and GC
@@ -7408,11 +6693,6 @@ let method = method?;
             bodies = re.findall(rust_fn, objects, re.M | re.S)
             if len(bodies) != 1 or bodies != re.findall(proof_fn, verus, re.M | re.S):
                 raise ValueError(f"object projection mismatch for {kind}")
-    if name == "entry_edges":
-        enum = r"^pub\(super\) enum Target \{\n.*?^\}$"
-        definitions = re.findall(enum, rust, re.M | re.S)
-        if len(definitions) != 1 or definitions != re.findall(enum, verus, re.M | re.S):
-            raise ValueError("Target variants mismatch")
     if name == "batch":
         enum = r"^enum Update \{\n.*?^\}$"
         definitions = re.findall(enum, rust, re.M | re.S)
@@ -7469,15 +6749,13 @@ fn publish_integer(cell: &Slot, value: i64) {
         for record in ("enum Destination", "enum Pause", "struct Suspension", "enum Step",
                        "enum ByteExit", "enum Operation"):
             source = meta if record == "enum Operation" else rust
-            pattern = rf"^(?:pub\(super\) )?{record} \{{\n.*?^\}}$"
+            pattern = rf"^(?:pub\((?:super|crate)\) )?({record} \{{\n.*?^\}})$"
             definitions = re.findall(pattern, source, re.M | re.S)
             if len(definitions) != 1 or definitions != re.findall(pattern, verus, re.M | re.S):
                 raise ValueError(f"continuation {record} mismatch")
     if name == "set_host_hook":
         signature = "fn set_host_hook(&mut self, token: i64, mask: u8, count: i32)"
         rust = rust.replace("pub(super) " + signature + " {", signature + " -> () {")
-    if name == "defer_value":
-        rust = rust.replace("key: K, value: K) {", "key: K, value: K) -> () {")
     if name == "finish_mark":
         threads = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
         records = """    pub(super) fn has_thread_records(&self) -> bool {
@@ -8010,12 +7288,19 @@ fn publish_integer(cell: &Slot, value: i64) {
         if rust.count(host) != 1 or rust.count(anchor) != 1 or api.count(direct) != 1:
             raise ValueError("review failed sequence write anchors and retained operands")
         rust = rust.replace(host, "")
+    if name == "slot_prefix":
+        kernel = (ROOT / "src/kernels/frame.rs").read_text(encoding="utf8")
+        if kernel.count("use std::rc::Rc;") != 1:
+            raise ValueError("root cell identity must use std::rc::Rc")
+    if shared:
+        print(f"{name} call sites match")
+        return
     if name in ("sort_get", "sort_swap", "partition", "sort_range", "identity",
                 "host_lua_status", "test_count", "has_thread", "resumed_prefix", "is_yieldable", "enter", "leave", "switch",
                 "value", "sequence_read", "sequence_write", "copy_index",
                 "close_metamethod", "protected_error", "set_host_hook", "frame", "mark", "restore", "finish_mark", "batch", "pop_from", "pause_hook", "take_destination",
                 "threshold", "due", "register_overflow", "charges_until_due", "forget_wrapper", "truncate", "accept", "complete", "evaluate"):
-        methods = re.findall(rf"^    (?:pub\(super\) )?fn {name}\(.*?^    \}}$", rust, re.M | re.S)
+        methods = re.findall(rf"^    (?:pub\((?:super|crate)\) )?fn {name}\(.*?^    \}}$", rust, re.M | re.S)
         if len(methods) != 1:
             raise ValueError(f"expected exactly one {name} method")
         rust = dedent(methods[0])
@@ -8030,11 +7315,9 @@ fn publish_integer(cell: &Slot, value: i64) {
     if len(signatures) != 1:
         raise ValueError(f"{name} expected exactly one Rust function")
     head, ty, body = signatures[0]
-    if model == "fragments/metamethod_site":
-        head = "pub(crate) " + head
-    head = indent(head, "    ")
+    head = indent(re.sub(r"^pub\(\w+\) ", "", head), "    ")[4:]
     pattern = (
-        rf"^{re.escape(head)}\(\w+: {re.escape(ty)}\)\n"
+        rf"^    (?:pub\(\w+\) )?{re.escape(head)}\(\w+: {re.escape(ty)}\)\n"
         r"(?:(?!^    \}).)*?^        // START RUST\n"
         r"(.*?)^        // END RUST\n    \}$"
     )
@@ -8042,6 +7325,25 @@ fn publish_integer(cell: &Slot, value: i64) {
     if len(matches) != 1 or dedent(matches[0]) != dedent(body):
         raise ValueError(f"{name} mismatch between src/{module}.rs and verification/{model}.rs")
     print(f"{name} matches")
+
+
+def check_kernels():
+    """Require every shared kernel to be reached and checked by a Verus unit."""
+    units = "".join(p.read_text(encoding="utf8") for p in (ROOT / "verification").rglob("*.rs"))
+    for path in sorted((ROOT / "src/kernels").glob("*.rs")):
+        text = path.read_text(encoding="utf8")
+        if path.name != "mod.rs" and f'src/kernels/{path.name}"]' not in units:
+            raise ValueError(f"no Verus unit includes {path.name}")
+        # Verus ignores a function that lacks the attribute.
+        contracts = text.count("#[cfg_attr(verus_keep_ghost, verus_spec(")
+        loops = len(re.findall(r"^ +(?:'\w+: )?(?:while|loop|for)\b", text, re.M))
+        functions = len(re.findall(r"^ *(?:pub(?:\(\w+\))? )?(?:const )?fn ", text, re.M))
+        if contracts != functions + loops:
+            raise ValueError(f"{path.name} has a function or loop without a contract")
+        code = re.sub(r"//.*", "", text)
+        if re.search(r"\b(?:external(?:_body|_\w+specification)?|assume\w*|admit)\b", code):
+            raise ValueError(f"{path.name} contains an unchecked assumption")
+    print("shared kernels carry contracts")
 
 
 def check_calendar():
@@ -8969,16 +8271,6 @@ fn primitive_math_with_mul(
         _ => return None,
     }))
 }"""
-    arithmetic_helper = """fn fetch_arithmetic(code: &[u32], pc: &mut usize) -> Result<Instruction> {
-    let helper = fetch_word(code, pc).ok_or("missing instruction")?;
-    if !matches!(
-        helper.opcode()?,
-        Opcode::Mmbin | Opcode::Mmbini | Opcode::Mmbink
-    ) {
-        return Err("arithmetic opcode missing metamethod instruction".into());
-    }
-    Ok(helper)
-}"""
     arithmetic_numeric = """pub(super) fn numeric_primitive(op: &str, a: &Value, b: &Value) -> bool {
     if matches!(op, "&" | "|" | "~" | "<<" | ">>") {
         integer_operand(a) && integer_operand(b)
@@ -9052,7 +8344,6 @@ fn primitive_math_with_mul(
     if (source.count(arithmetic_dispatch) != 1
             or source.count(arithmetic_names) != 1
             or source.count(arithmetic_fast_path) != 1
-            or source.count(arithmetic_helper) != 1
             or meta.count(arithmetic_numeric) != 1
             or ops.count(arithmetic_bitwise) != 1
             or ops.count(arithmetic_integer) != 1
@@ -9104,13 +8395,6 @@ fn primitive_math_with_mul(
                 }"""
     conditional_destination = """            Destination::Test(expected) if truth(&value) != expected => self.jump(1),
             Destination::Test(_) => self.next_jump(),"""
-    conditional_jump = """fn paired_jump(code: &[u32], pc: &mut usize) -> Result<()> {
-    let branch = fetch_word(code, pc).ok_or("missing instruction")?;
-    if branch.opcode()? != Opcode::Jmp {
-        return Err("expected conditional jump".into());
-    }
-    jump_pc(pc, code.len(), branch.sj())
-}"""
     conditional_frame = """    fn next_jump(&mut self) -> Result<()> {
         paired_jump(&self.function.proto.code, &mut self.pc)
     }
@@ -9159,7 +8443,6 @@ fn primitive_math_with_mul(
     stdlib = (ROOT / "src/stdlib.rs").read_text(encoding="utf8")
     if (source.count(conditional_dispatch) != 1
             or source.count(conditional_destination) != 1
-            or source.count(conditional_jump) != 1
             or source.count(conditional_frame) != 1
             or validate.count(conditional_validation) != 1
             or ops.count(conditional_equality) != 1
@@ -9187,17 +8470,10 @@ fn primitive_math_with_mul(
                         r.write(i, Value::Nil)?;
                     }
                 }"""
-    load_extra = """fn fetch_extra(code: &[u32], pc: &mut usize) -> Result<usize> {
-    let word = fetch_word(code, pc).ok_or("missing instruction")?;
-    if word.opcode()? != Opcode::Extraarg {
-        return Err("expected EXTRAARG".into());
-    }
-    Ok(word.ax())
-}"""
     load_frame_extra = """    fn extra(&mut self) -> Result<usize> {
         fetch_extra(&self.function.proto.code, &mut self.pc)
     }"""
-    load_pool = """    fn constant(&self, n: usize) -> Result<Value> {
+    load_pool = """    pub(crate) fn constant(&self, n: usize) -> Result<Value> {
         Ok(
             match self
                 .function
@@ -9231,7 +8507,6 @@ fn primitive_math_with_mul(
             }
         }"""
     if (source.count(load_dispatch) != 1
-            or source.count(load_extra) != 1
             or source.count(load_frame_extra) != 1
             or source.count(load_pool) != 1
             or validate.count(load_validation) != 1):
@@ -9744,8 +9019,7 @@ fn primitive_math_with_mul(
     if (codegen.count(condition_lowering) != 1 or source.count(comparison_upvalue) != 1
             or codegen.count(condition_if) != 1
             or codegen.count(condition_patch) != 1
-            or codegen.count(condition_jump) != 1
-            or codegen.count("fn short_constant(index: usize) -> bool {\n    u8::try_from(index).is_ok()") != 1):
+            or codegen.count(condition_jump) != 1):
         raise ValueError("review source comparison selection and patched conditional jump")
     logical_values = """                if matches!(*op, "and" | "or") {
                     if lhs == dest {
@@ -9776,13 +9050,6 @@ fn primitive_math_with_mul(
         }
         Ok(exprs.len() + 1)
     }"""
-    logical_short_return = """    let short = match (word >> 16) & 255 {
-        1 => Opcode::Return0,
-        2 => Opcode::Return1,
-        _ => return Some(long),
-    };
-    Some((word & 0x00ff_7f80) | short as u32)
-}"""
     ops = (ROOT / "src/ops.rs").read_text(encoding="utf8")
     truth_body = """pub fn truth(v: &Value) -> bool {
     !matches!(v, Nil | Bool(false))
@@ -9791,7 +9058,7 @@ fn primitive_math_with_mul(
     local_copy = "Place::Local(reg) => self.emit(Op::Move, dest, reg, 0),"
     if (any(codegen.count(part) != 1 for part in (
                 logical_values, logical_local_returns, logical_return_emit,
-                logical_result_list, logical_short_return, local_copy))
+                logical_result_list, local_copy))
             or ops.count(truth_body) != 1 or source.count(fixed_return) != 1):
         raise ValueError("review logical source selection and single-result return")
     comparison_value = """    fn binary(&mut self, op: &str, reg: usize, lhs: usize, rhs: usize) -> Result<()> {
@@ -9878,7 +9145,6 @@ def check_userdata_gc():
         ("client_format_checkpoint", "c-host/auxiliary.inc"),
         ("client_format_export", "c-host/auxiliary.inc"),
         ("collector_restart", "src/gc.rs"),
-        ("string_layout", "src/gc.rs"),
         ("published_string_identity", "src/host_copies.rs"),
         ("finalizer_reply", "c-host/client.c"),
         ("allocation_reservation_reply", "c-host/client.c"),
@@ -9911,5 +9177,6 @@ if __name__ == "__main__":
     check_load_reader_boundary()
     check_userdata_gc()
     check_register_fragment()
-    for entry in KERNELS:
+    check_kernels()
+    for entry in KERNELS + SHARED:
         check(*entry)

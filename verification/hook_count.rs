@@ -1,27 +1,12 @@
 //! Count hook countdown, including instructions executed by the callback.
+#![feature(proc_macro_hygiene)]
 use vstd::prelude::*;
 
-verus! {
-    fn count_event(remaining: &mut u32, period: u32, busy: bool) -> (fire: bool)
-        ensures
-            fire == (*old(remaining)==1 && !busy),
-            *final(remaining) == (if *old(remaining)==0 { 0int }
-                else if *old(remaining)==1 { period as int }
-                else { *old(remaining)-1 }),
-    {
-        // START RUST
-        if *remaining == 0 {
-            return false;
-        }
-        *remaining -= 1;
-        if *remaining != 0 {
-            return false;
-        }
-        *remaining = period;
-        !busy
-        // END RUST
-    }
+#[path = "../src/kernels/hook_count.rs"]
+mod kernels;
+pub(crate) use kernels::*;
 
+verus! {
     // Mask and period stay fixed during this segment. A callback can
     // install a new period, starting a new segment at the next instruction.
     fn segment(period:u32,busy:&[bool]) -> (out:(u32,Vec<bool>))
@@ -74,36 +59,6 @@ verus! {
         0<=i<s.len() && s[i]!=0 && (s[i]==b || has(s,i+1,b))
     }
 
-    fn hook_flags(mask: &[u8]) -> (flags: u8)
-        ensures
-            flags <= 7,
-            flags == has(mask@,0,b'c') as int + 2*(has(mask@,0,b'r') as int)
-                + 4*(has(mask@,0,b'l') as int),
-    {
-        // START RUST
-        let mut call = false;
-        let mut ret = false;
-        let mut line = false;
-        let mut i = 0usize;
-        while i < mask.len() && mask[i] != 0
-            invariant
-                i<=mask.len(),
-                (call || has(mask@,i as int,b'c'))==has(mask@,0,b'c'),
-                (ret || has(mask@,i as int,b'r'))==has(mask@,0,b'r'),
-                (line || has(mask@,i as int,b'l'))==has(mask@,0,b'l'),
-            decreases mask.len()-i,
-        {
-            match mask[i] {
-                b'c' => call = true,
-                b'r' => ret = true,
-                b'l' => line = true,
-                _ => {}
-            }
-            i += 1;
-        }
-        (call as u8) + 2 * (ret as u8) + 4 * (line as u8)
-        // END RUST
-    }
 }
 
 verus! {
@@ -161,21 +116,6 @@ impl DebugState {
 }
 
 verus! {
-    fn hook_top(live: usize, registers: usize, args: usize, fixed: bool) -> (top: usize)
-        ensures
-            top >= live, top >= registers, fixed ==> top >= args,
-            top == live || top == registers || (fixed && top == args),
-    {
-        // START RUST
-        let protected = if fixed && args > registers {
-            args
-        } else {
-            registers
-        };
-        live.max(protected)
-        // END RUST
-    }
-
     // After arbitrary hook edits, a transfer can read only actual values,
     // never protected spare registers or the hook-table temporary. The
     // caller's suffix (including varargs) keeps its original identities.
@@ -211,23 +151,6 @@ verus! {
 }
 
 verus! {
-    fn hook_cell(stack: usize, level: usize, depth: usize, live: usize, index: usize) -> (cell: Option<usize>)
-        ensures
-            cell.is_some() == (level+depth==stack && live<=index),
-            match cell {
-                Some(i) => live+i==index,
-                None => true,
-            },
-    {
-        // START RUST
-        if stack.checked_sub(level) == Some(depth) {
-            index.checked_sub(live)
-        } else {
-            None
-        }
-        // END RUST
-    }
-
     // Additional calls move the relative level only. A different
     // activation, even with the same slot number, is never selected.
     proof fn nested(stack:nat,level:nat,depth:nat,extra:nat,other:nat)
@@ -262,25 +185,10 @@ verus! {
 
 verus! {
     // Names and values are opaque identities. Some(nil) is a real write.
-    type Value = u64;
+    // Other is an opaque token for nil, numbers and identities.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Value { Bool(bool), Other(u64) }
     type Values = Vec<Value>;
-
-    fn edit_local(name: Value, slot: &mut Value, replacement: Option<Value>) -> (out: Values)
-        ensures
-            match replacement {
-                Some(v) => *final(slot)==v && out@==seq![name],
-                None => *final(slot)==*old(slot) && out@==seq![name,*old(slot)],
-            },
-    {
-        // START RUST
-        if let Some(v) = replacement {
-            *slot = v;
-            vec![name]
-        } else {
-            vec![name, slot.clone()]
-        }
-        // END RUST
-    }
 
     // The selected frame after C int narrowing. Each address is a cell
     // identity, so a captured binding and its aliases observe one write.
@@ -354,30 +262,7 @@ verus! {
 
 // A mutable vararg table may be edited or replaced by its call hook.
 // Both executors must consume that same identity, at most once.
-mod named_hook {
-use vstd::prelude::*;
 verus! {
-    type Value=u64;
-
-    fn take_named(pending: &mut Option<(usize, Value)>, depth: usize) -> (out: Option<Value>)
-        ensures
-            match *old(pending) {
-                Some((owner,value)) if owner==depth =>
-                    out==Some(value) && final(pending).is_none(),
-                _ => out.is_none() && *final(pending)==*old(pending),
-            },
-    {
-        // START RUST
-        match pending.take() {
-            Some((owner, value)) if owner == depth => Some(value),
-            other => {
-                *pending = other;
-                None
-            }
-        }
-        // END RUST
-    }
-
     fn handoff(owner:usize,value:Value,others:&[usize]) -> (result:Option<Value>)
         requires forall |i:int| 0<=i<others.len() ==> #[trigger] others@[i]!=owner,
         ensures result==Some(value),
@@ -400,31 +285,10 @@ verus! {
         result
     }
 }
-}
 
 // Status edits are independent of the actual success/failure decision.
 // Value::Other is an opaque token including nil, numbers and identities.
-mod status_transfer {
-use vstd::prelude::*;
 verus! {
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Value { Bool(bool), Other(u64) }
-
-    fn transfer_status(status: &mut Value, success: Value) -> (out: Option<Value>)
-        ensures
-            *old(status) == Value::Bool(false) ==> *final(status) == Value::Bool(false) && out == Some(success),
-            *old(status) != Value::Bool(false) ==> *final(status) == success && out.is_none(),
-    {
-        // START RUST
-        if matches!(status, Value::Bool(false)) {
-            Some(success)
-        } else {
-            *status = success;
-            None
-        }
-        // END RUST
-    }
-
     // Start with the protected call's actual status and an arbitrary
     // debugger replacement. Failures append the saved status and error
     // below a fresh false/error transfer. Success uses the edited slot.
@@ -455,5 +319,4 @@ verus! {
         slots.push(payload);
         (slots, base)
     }
-}
 }

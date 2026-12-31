@@ -1,48 +1,28 @@
 //! LP64 guest costs. Inputs describe guest slots, not Rust arena bytes.
+#![feature(proc_macro_hygiene)]
 #[path = "host_stack.rs"]
 mod host_stack;
 use self::host_stack::{StackSnapshot,stack_ok,stack_cost,charge_stacks};
 use std::collections::BTreeSet;
 use vstd::laws_cmp::{obeys_cmp, obeys_cmp_concrete_eq};
 use vstd::prelude::*;
+
+#[path = "../src/kernels/guest_layout.rs"]
+mod kernels;
+pub(crate) use kernels::*;
 use vstd::std_specs::btree::{borrowed_key_ordering_matches, btree_set_inv};
 
 verus! {
-spec fn closure_cost(c:bool, n:usize) -> int {
+pub open spec fn closure_cost(c:bool, n:usize) -> int {
     if c && n == 0 { 0 }
     else if c { 16 * (n + 2) }
     else { 8 * (n + 4) }
 }
 
-spec fn string_cost(n:usize) -> int {
+pub open spec fn string_cost(n:usize) -> int {
     let header = if n <= 40 { 24int } else { 32int };
     header + n + 1
 }
-
-    fn closure_bytes(c_function: bool, slots: usize) -> (out: u128)
-        requires slots <= u64::MAX,
-        ensures out == closure_cost(c_function,slots),
-    {
-        // START RUST
-        if c_function && slots == 0 {
-            return 0;
-        }
-        32 + slots as u128 * if c_function { 16 } else { 8 }
-        // END RUST
-    }
-
-    fn string_bytes(len: usize, fresh: bool) -> (out: u128)
-        requires len <= u64::MAX,
-        ensures out == if fresh { string_cost(len) } else { 0int },
-    {
-        // START RUST
-        if !fresh {
-            return 0;
-        }
-        let offset = if len <= 40 { 24 } else { 32 };
-        offset + len as u128 + 1
-        // END RUST
-    }
 
 fn string_growth(len:usize) -> (delta:u128)
     requires 0 < len <= u64::MAX,
@@ -336,23 +316,6 @@ pub(crate) fn charge_strings(c:&mut StringCensus,src:&[Occurrence],Ghost(h):Ghos
 
 }
 
-mod header {
-use vstd::prelude::*;
-
-verus! {
-    pub(super) fn external_bytes(owned: bool) -> (out: u128)
-        ensures out==if owned { 48int } else { 32int },
-    {
-        // START RUST
-        if owned { 48 } else { 32 }
-        // END RUST
-    }
-
-}
-}
-
-use header::external_bytes;
-
 verus! {
 // No external pointers have been installed while the copy cache is
 // enumerated. If a weak long-string owner is gone only its length remains.
@@ -540,36 +503,12 @@ fn install_owners(c:&mut StringCensus,src:&[(u64,bool)],Ghost(h):Ghost<Seq<Strin
     total
 }
 
-spec fn proto_bytes(v:[usize;7],fixed:bool) -> int {
+pub open spec fn proto_bytes(v:[usize;7],fixed:bool) -> int {
     let base=128+8*v@[0]+16*(v@[1]+v@[2]+v@[3]);
     if fixed {base} else {base+4*v@[4]+v@[5]+8*v@[6]}
 }
 
-spec fn per_item_bound() -> int {128+69*(u64::MAX as int)}
-
-    fn prototype_bytes(counts: [usize; 7], fixed: bool) -> (out: u128)
-        requires usize::MAX<=u64::MAX,
-        ensures
-            out==proto_bytes(counts,fixed),128<=out<=per_item_bound(),
-            fixed ==> out==128+8*counts@[0]+16*(counts@[1]+counts@[2]+counts@[3]),
-    {
-        // START RUST
-        let children = counts[0];
-        let constants = counts[1];
-        let locals = counts[2];
-        let upvalues = counts[3];
-        let code = counts[4];
-        let lines = counts[5];
-        let absolute = counts[6];
-        let base =
-            128 + 8 * children as u128 + 16 * (constants as u128 + locals as u128 + upvalues as u128);
-        if fixed {
-            base
-        } else {
-            base + 4 * code as u128 + lines as u128 + 8 * absolute as u128
-        }
-        // END RUST
-    }
+pub open spec fn per_item_bound() -> int {128+69*(u64::MAX as int)}
 
 // A head starts one prototype's constant and debug-name records. The
 // next head ends that interval. Aliases cannot charge their body twice.
@@ -1209,14 +1148,6 @@ fn account(history:&mut Vec<u64>, slots:&[u64]) -> (size:u128)
     assert(slots@.take(i as int) =~= slots@);
     bytes
 }
-
-    fn cell_cost(fresh: bool) -> (out: u128)
-        ensures out == if fresh { 40int } else { 0int },
-    {
-        // START RUST
-        if fresh { 40 } else { 0 }
-        // END RUST
-    }
 
 // The production census uses the boolean returned by ordered-set
 // insertion. Relate that result to the same history as the linear scan.

@@ -1,18 +1,14 @@
 //! Sparse table.unpack over a finite, stable, table-only __index chain.
 //! Map absence denotes nil. Every present value, including false, has
 //! an opaque integer identity. Slots in the output map are zero-based.
+#![feature(proc_macro_hygiene)]
 use vstd::prelude::*;
 
-verus! {
-    fn unpack_offset(start: i64, index: i64) -> (result: usize)
-        requires start <= index, index - start < 999999,
-        ensures result == index - start,
-    {
-        // START RUST
-        start.abs_diff(index) as usize
-        // END RUST
-    }
+#[path = "../src/kernels/unpack.rs"]
+mod kernels;
+pub(crate) use kernels::*;
 
+verus! {
     // Project interrupt_pending to the successive poll outcomes. Each
     // successful poll contributes one nil slot. A failed poll contributes
     // no slot and leaves all subsequent outcomes unobserved.

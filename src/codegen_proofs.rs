@@ -45,9 +45,9 @@ fn call_check_can_use_a_conservative_local_count() {
     let live: usize = kani::any();
     let bound: usize = kani::any();
     kani::assume(live <= bound);
-    let fits = crate::compiler::registers_fit(limit, hidden, slots, live);
+    let fits = crate::kernels::prototype::registers_fit(limit, hidden, slots, live);
     assert!(fits == (hidden as u128 + slots as u128 + live as u128 <= limit as u128));
-    if crate::compiler::registers_fit(limit, hidden, slots, bound) {
+    if crate::kernels::prototype::registers_fit(limit, hidden, slots, bound) {
         assert!(fits);
     }
 }
@@ -58,7 +58,7 @@ fn negating_fast_immediates_preserves_the_original_operand() {
     let negate: bool = kani::any();
     let input = i128::from(original);
     let fast = if negate { -input } else { input };
-    let pair = immediate_pair(original, negate);
+    let pair = crate::kernels::lowering::immediate_pair(original, negate);
     assert!(pair.is_some() == (-127 <= input && input <= 128 && -127 <= fast && fast <= 128));
     if let Some((c, b)) = pair {
         assert!(c <= 255 && b <= 255);

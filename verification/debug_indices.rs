@@ -1,5 +1,10 @@
 //! Lua 5.5 debug-library arguments cross the signed 32-bit C int boundary.
+#![feature(proc_macro_hygiene)]
 use vstd::prelude::*;
+
+#[path = "../src/kernels/debug_indices.rs"]
+mod kernels;
+pub(crate) use kernels::*;
 
 mod indices {
 use super::*;
@@ -286,17 +291,6 @@ fn select(locals:&[Local],pc:u32,regs:&[Slot],limit:usize,extra:&[Slot],raw:i64)
 }
 
 verus! {
-    fn temporary(index: usize, argc: usize, write: bool, thread: bool) -> (visible: bool)
-        ensures
-            visible ==> index<argc,
-            !write ==> (visible==(index<argc)),
-            write ==> (visible==(index<argc && index+1<=3+if thread {1int} else {0int})),
-    {
-        // START RUST
-        index < argc && (!write || index < if thread { 4 } else { 3 })
-        // END RUST
-    }
-
 // A write first shrinks the argument area to thread?, level, slot,
 // replacement. The local belongs to the debug call itself and expires
 // when that call returns. Only the success flag remains observable.
@@ -451,16 +445,6 @@ fn validate(write:bool,thread:bool,function:bool,level:Option<i64>,position:Opti
 }
 
 verus! {
-    fn upvalue_replacement(argc: usize) -> (out: Option<usize>)
-        ensures
-            out.is_none()==(argc<3),
-            out.is_some() ==> 2<=out.unwrap()<argc && out.unwrap()+1==argc,
-    {
-        // START RUST
-        if argc < 3 { None } else { Some(argc - 1) }
-        // END RUST
-    }
-
 #[derive(PartialEq,Eq,Structural)]
 enum Set {
     Missing,
@@ -507,22 +491,6 @@ fn setup(args:&[u64],raw:Option<i64>,slots:Option<&[Slot]>,heap:&mut [u64]) -> (
 mod debug_join;
 
 verus! {
-    fn hidden_offset(index: usize, live: usize, fixed: u8) -> (out: Option<(bool, usize)>)
-        ensures
-            out.is_none() == (index < live),
-            (live <= index <= live + fixed) ==> out == Some((true, (index-live) as usize)),
-            index > live + fixed ==> out == Some((false, (index-live-fixed-1) as usize)),
-    {
-        // START RUST
-        let offset = index.checked_sub(live)?;
-        if offset <= fixed as usize {
-            Some((true, offset))
-        } else {
-            Some((false, offset - fixed as usize - 1))
-        }
-        // END RUST
-    }
-
     // The caller's visible registers end before the callee's old function.
     // Each following position up to the relocated function is addressable.
     fn relocated_slot(index: usize, live: usize, fixed: u8,

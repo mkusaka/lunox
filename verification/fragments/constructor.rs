@@ -5,6 +5,10 @@ use super::{Address,Entry,Layout,State,raw,last_write};
 use crate::{Instruction,Value,tag,a_of,delta};
 use vstd::prelude::*;
 
+#[path = "../../src/kernels/constructor.rs"]
+mod kernels;
+pub(crate) use kernels::*;
+
 verus! {
 pub(super) open spec fn supported(w:u32) -> bool {
     tag(w) == 19 || tag(w) == 78
@@ -55,15 +59,6 @@ proof fn empty(log:Seq<Entry>,id:usize,key:Value)
         empty(log.drop_last(),id,key);
     }
 }
-
-    fn list_key(base: i64, i: usize) -> (out: i64)
-        requires 0 <= base <= u32::MAX, i < 63,
-        ensures out == base + i + 1,
-    {
-        // START RUST
-        base + i as i64 + 1
-        // END RUST
-    }
 
 spec fn stores(log:Seq<Entry>,cells:Seq<Value>,a:int,base:int,n:nat) -> Seq<Entry>
     decreases n,

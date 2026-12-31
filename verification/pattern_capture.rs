@@ -1,26 +1,12 @@
 //! Lua capture selection and the prefix visible before a failed read.
+#![feature(proc_macro_hygiene)]
 use vstd::prelude::*;
 
+#[path = "../src/kernels/pattern_capture.rs"]
+mod kernels;
+pub(crate) use kernels::*;
+
 verus! {
-    #[derive(Clone, Copy)]
-    enum Capture {
-        Open(usize),
-        Position(usize),
-        Span(usize, usize),
-    }
-
-    struct Hit {
-        start: usize,
-        end: usize,
-        captures: Vec<Capture>,
-    }
-
-    enum Backref {
-        Invalid,
-        Retry,
-        Compare(usize, usize),
-    }
-
     spec fn selected(hit:&Hit,index:int) -> Option<Capture> {
         if index==0 || (index==1 && hit.captures.len()==0) {
             Some(Capture::Span(hit.start,hit.end))
@@ -29,63 +15,8 @@ verus! {
         } else { None }
     }
 
-    fn capture_at(hit: &Hit, index: usize) -> (out: Option<Capture>)
-        ensures out==selected(hit,index as int),
-    {
-        // START RUST
-        if index == 0 || (index == 1 && hit.captures.is_empty()) {
-            Some(Capture::Span(hit.start, hit.end))
-        } else if index <= hit.captures.len() {
-            Some(hit.captures[index - 1])
-        } else {
-            None
-        }
-        // END RUST
-    }
-
-    fn unchanged_subject_slot(discarded: Option<usize>) -> (slot: Option<usize>)
-        ensures slot.is_some() == discarded.is_some(),
-            slot.is_some() ==> slot.unwrap() == 0,
-    {
-        // START RUST
-        if discarded.is_some() { Some(0) } else { None }
-        // END RUST
-    }
-
     spec fn requested(n:int,find:bool,first:bool) -> int {
         if first { 1 } else if n==0 && !find { 1 } else { n }
-    }
-
-    fn capture_count(len: usize, find: bool, first_only: bool) -> (count: usize)
-        ensures count==requested(len as int,find,first_only),
-    {
-        // START RUST
-        if first_only || (len == 0 && !find) {
-            1
-        } else {
-            len
-        }
-        // END RUST
-    }
-
-    fn pattern_position(at: usize) -> (position: i64)
-        requires at<i64::MAX,
-        ensures position==at+1,
-    {
-        // START RUST
-        at as i64 + 1
-        // END RUST
-    }
-
-    fn capture_remaining(remaining: usize, start: usize, end: usize) -> (out: Option<usize>)
-        requires start<=end,
-        ensures
-            out.is_some()==(end-start<=remaining),
-            out.is_some() ==> out.unwrap()==remaining-(end-start),
-    {
-        // START RUST
-        remaining.checked_sub(end - start)
-        // END RUST
     }
 
     spec fn valid(c:Capture,size:int) -> bool {
@@ -94,18 +25,6 @@ verus! {
             Capture::Position(at) => at<=size,
             Capture::Span(a,b) => a<=b<=size,
         }
-    }
-
-    // Active match depth includes the current call. A failed optional
-    // branch has one alternative and returns to its parent; the other
-    // quantifiers try the suffix again at the same depth.
-    fn retry_level(depth: usize, optional: bool) -> (next: usize)
-        requires 2 <= depth <= 201,
-        ensures next == if optional { depth-1 } else { depth as int },
-    {
-        // START RUST
-        if optional { depth - 1 } else { depth }
-        // END RUST
     }
 
     // Each saved pair stores (retry depth, optional flag). The first
@@ -175,21 +94,6 @@ verus! {
                 Capture::Position(_) => Backref::Retry,
             }
         } else { Backref::Invalid }
-    }
-
-    fn backreference(captures: &[Capture], number: usize) -> (out: Backref)
-        ensures out == reference(captures@, number as int),
-    {
-        // START RUST
-        if number == 0 || number > captures.len() {
-            return Backref::Invalid;
-        }
-        match captures[number - 1] {
-            Capture::Open(_) => Backref::Invalid,
-            Capture::Position(_) => Backref::Retry,
-            Capture::Span(a, b) => Backref::Compare(a, b),
-        }
-        // END RUST
     }
 
     proof fn comparison_range(captures: Seq<Capture>, n: int, size: nat, a: usize, b: usize)

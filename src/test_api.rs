@@ -171,7 +171,7 @@ struct ParkedPeerPrefix {
     previous: super::locals::Bindings,
 }
 
-pub(super) struct ApiContinuation {
+pub(crate) struct ApiContinuation {
     resume_with: fn(Self, &mut Lua, Values) -> Result<Values>,
     #[cfg(feature = "c-host")]
     peer: Option<i64>,

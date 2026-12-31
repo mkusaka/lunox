@@ -1,6 +1,13 @@
 //! Structural checks for Lua 5.5 prototypes. This pass does not infer register
 //! types, prove termination or replace the VM's runtime bounds checks.
-use crate::chunk::{Constant, Proto, Upvalue};
+use crate::chunk::{Constant, Proto};
+pub(crate) use crate::kernels::flow::advance_top;
+use crate::kernels::flow::{instruction_width, needs_successor, verify_edges};
+pub(crate) use crate::kernels::loop_match::loop_matches;
+pub(crate) use crate::kernels::operands::branch_target;
+use crate::kernels::operands::register_span;
+pub(crate) use crate::kernels::prototype::vararg_adjustment;
+use crate::kernels::prototype::{valid_captures, valid_descriptor, vararg_register};
 use crate::opcode::{Instruction, Opcode};
 
 type Result<T> = std::result::Result<T, String>;
@@ -9,71 +16,6 @@ type Result<T> = std::result::Result<T, String>;
 /// The outermost prototype can have externally supplied upvalues.
 pub fn validate(proto: &Proto) -> Result<()> {
     check_proto(proto, 0)
-}
-
-const HIDDEN_ARGS: u8 = 1;
-const TABLE_ARGS: u8 = 2;
-
-fn valid_descriptor(
-    params: u8,
-    stack: u8,
-    flags: u8,
-    upvalues: usize,
-    words: usize,
-) -> std::result::Result<(), &'static str> {
-    if words == 0 || stack < params || upvalues > 255 {
-        return Err("invalid prototype descriptor");
-    }
-    if flags != 0 && (!matches!(flags, HIDDEN_ARGS | TABLE_ARGS) || stack <= params) {
-        return Err("invalid variadic frame");
-    }
-    Ok(())
-}
-
-pub(crate) fn vararg_adjustment(flags: u8, params: u8) -> usize {
-    if flags == HIDDEN_ARGS {
-        usize::from(params) + 1
-    } else {
-        0
-    }
-}
-
-// VARARG carries a table bit. Hidden bulk reads ignore B. GETVARG
-// has no such bit and must name the hidden parameter slot in B.
-fn vararg_register(
-    flags: u8,
-    params: u8,
-    b: usize,
-    table: Option<bool>,
-) -> std::result::Result<(), &'static str> {
-    if let Some(k) = table {
-        if flags == 0 || k != (flags == TABLE_ARGS) {
-            return Err("wrong vararg storage kind");
-        }
-        if k && b != usize::from(params) {
-            return Err("wrong vararg table register");
-        }
-    } else if flags != HIDDEN_ARGS || b != usize::from(params) {
-        return Err("invalid hidden vararg register");
-    }
-    Ok(())
-}
-
-fn valid_captures(items: &[Upvalue], registers: u8, inherited: usize) -> bool {
-    let mut i = 0;
-    while i < items.len() {
-        let up = &items[i];
-        let limit = if up.in_stack {
-            usize::from(registers)
-        } else {
-            inherited
-        };
-        if usize::from(up.index) >= limit {
-            return false;
-        }
-        i += 1;
-    }
-    true
 }
 
 fn check_proto(p: &Proto, depth: usize) -> Result<()> {
@@ -155,81 +97,6 @@ fn require(p: &Proto, pc: usize, kind: Opcode) -> Checked<Instruction> {
     Ok(instruction)
 }
 
-// In Lua's register convention a variable-length list is passed straight
-// to the next instruction. Its length may be zero. Even in that case the
-// consumer must have a valid range, including any preceding fixed values.
-// (first open input, first open output). A CALL may consume and
-// produce an open list at the same instruction. SETLIST uses vB, not B.
-fn top_flow(word: Instruction) -> Result<(Option<usize>, Option<usize>)> {
-    let op = word.opcode()?;
-    let input = match op {
-        Opcode::Return if word.b() == 0 => Some(word.a()),
-        Opcode::Call | Opcode::Tailcall => (word.b() == 0).then_some(word.a() + 1),
-        Opcode::Setlist if word.vb() == 0 => Some(word.a() + 1),
-        _ => None,
-    };
-    let output = match op {
-        Opcode::Call | Opcode::Vararg => (word.c() == 0).then_some(word.a()),
-        // Upstream emits a fallback RETURN after a tail call.
-        Opcode::Tailcall => Some(word.a()),
-        _ => None,
-    };
-    Ok((input, output))
-}
-
-pub(crate) fn advance_top(
-    previous: Option<usize>,
-    word: Instruction,
-) -> std::result::Result<Option<usize>, &'static str> {
-    let (input, output) = top_flow(word).map_err(|_| "invalid opcode")?;
-    match (previous, input) {
-        (None, None) => Ok(output),
-        (Some(base), Some(start)) if base >= start => Ok(output),
-        (Some(_), None) => Err("unused open results"),
-        _ => Err("missing open results"),
-    }
-}
-
-// Empty fixed result lists may start at the frame boundary. Neither
-// arithmetic overflow nor an out-of-frame empty range should be accepted.
-fn register_span(base: usize, len: usize, top: usize) -> bool {
-    base <= top && len <= top - base
-}
-
-// next is the PC after fetching the branch. Use unsigned magnitude for
-// backwards jumps, including the most negative representable offset.
-pub(crate) fn branch_target(next: usize, offset: i64, code_len: usize) -> Option<usize> {
-    let distance = usize::try_from(offset.abs_diff(0)).ok()?;
-    let pc = if offset < 0 {
-        next.checked_sub(distance)?
-    } else {
-        next.checked_add(distance)?
-    };
-    (pc < code_len).then_some(pc)
-}
-
-fn target(code: &[u32], next: usize, offset: i64) -> std::result::Result<(), &'static str> {
-    let pc = branch_target(next, offset, code.len()).ok_or("invalid branch target")?;
-    check_entry(Instruction(code[pc]))
-}
-
-pub(crate) fn check_entry(dest: Instruction) -> std::result::Result<(), &'static str> {
-    if top_flow(dest).map_err(|_| "invalid opcode")?.0.is_some() {
-        return Err("branch skips open result producer");
-    }
-    match dest.opcode().map_err(|_| "invalid opcode")? {
-        Opcode::Extraarg | Opcode::Mmbin | Opcode::Mmbink | Opcode::Mmbini | Opcode::Tforloop => {
-            Err("branch into instruction pair")
-        }
-        Opcode::Varargprep => Err("branch into variadic prologue"),
-        _ => Ok(()),
-    }
-}
-
-pub(crate) fn loop_matches(prep: Instruction, tail: Instruction, generic: bool) -> bool {
-    prep.a() == tail.a() && prep.bx() + if generic { 2 } else { 1 } == tail.bx()
-}
-
 // Numeric loop tails jump to the first instruction after FORPREP.
 // Generic loops have an additional TFORCALL before their back edge.
 // Check both directions so a second tail cannot borrow another loop's frame.
@@ -284,53 +151,6 @@ fn check_helper(name: Opcode, ins: Instruction, helper: Instruction) -> Checked<
     };
     if helper.a() != ins.b() || helper.c() != event || !rhs_ok {
         return Err("inconsistent arithmetic fallback".into());
-    }
-    Ok(())
-}
-
-// Only a matching Lua 5.5 suffix can extend an instruction. The operand
-// checks below retain their specific diagnostics before we advance.
-fn instruction_width(code: &[u32], pc: usize) -> Option<usize> {
-    let word = *code.get(pc)?;
-    let tag = word & 127;
-    if tag >= 84 || matches!(tag, 46..=48) {
-        return None;
-    }
-    let suffix = match tag {
-        4 | 19 => 84,
-        78 if word & 32768 != 0 => 84,
-        21 | 32 | 33 => 47,
-        22..=31 => 48,
-        34..=45 => 46,
-        _ => return Some(1),
-    };
-    let next = *code.get(pc + 1)?;
-    if next & 127 == suffix { Some(2) } else { None }
-}
-
-// JMP, TAILCALL and the three return forms can end the code array.
-fn needs_successor(word: u32) -> bool {
-    !matches!(word & 127, 56 | 69..=72)
-}
-
-// Each conditional checks the skip and requires the following JMP.
-// The scanner validates that JMP at its own PC, including the target.
-fn verify_edges(code: &[u32], i: usize) -> std::result::Result<(), &'static str> {
-    let w = Instruction(code[i]);
-    let next = i + 1;
-    match w.0 & 127 {
-        6 => target(code, next, 1)?,
-        56 => target(code, next, w.sj())?,
-        57..=67 => {
-            target(code, next, 1)?;
-            if code[next] & 127 != 56 {
-                return Err("missing JMP");
-            }
-        }
-        73 | 77 => target(code, next, -(w.bx() as i64))?,
-        74 => target(code, next, w.bx() as i64 + 1)?,
-        75 => target(code, next, w.bx() as i64)?,
-        _ => {}
     }
     Ok(())
 }
@@ -581,6 +401,8 @@ mod verification;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chunk::Upvalue;
+    use crate::kernels::prototype::{HIDDEN_ARGS, TABLE_ARGS};
 
     #[test]
     fn width_matches_opcode_families_for_all_suffixes() {

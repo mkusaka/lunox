@@ -1,5 +1,10 @@
 //! Lexical scope propagation and shared upvalue cells.
+#![feature(proc_macro_hygiene)]
 use vstd::prelude::*;
+
+#[path = "../src/kernels/captures.rs"]
+mod kernels;
+pub(crate) use kernels::*;
 
 verus! {
 // Projection onto the only field inspected by the boundary search.
@@ -8,45 +13,6 @@ struct FunctionScope { base: usize }
 spec fn ordered(s: Seq<FunctionScope>) -> bool {
     forall|i:int,j:int| 0 <= i <= j < s.len() ==> s[i].base <= s[j].base
 }
-
-    fn capture_start(scopes: &[FunctionScope], index: usize) -> (start: usize)
-        requires ordered(scopes@),
-        ensures
-            start <= scopes.len(),
-            forall|i:int| 0 <= i < scopes.len() ==> (i >= start <==> index < scopes@[i].base),
-    {
-        // START RUST
-        let mut n = scopes.len();
-        while n > 0 && index < scopes[n - 1].base
-            invariant
-                n <= scopes.len(),
-                forall|i:int| n <= i < scopes.len() ==> index < scopes@[i].base,
-            decreases n,
-        {
-            n -= 1;
-        }
-        n
-        // END RUST
-    }
-
-    // The implicit environment crosses every nested scope. Numbering
-    // explicit bindings from one preserves each original strict bound.
-    fn capture_route(scopes: &[FunctionScope], binding: Option<usize>) -> (out: (usize, usize))
-        requires
-            ordered(scopes@),
-            match binding { Some(i) => i < usize::MAX, None => true },
-        ensures
-            out.0 <= scopes.len(),
-            match binding { Some(i) => out.1 == i + 1, None => out.1 == 0 },
-            forall|i:int| 0 <= i < scopes.len() ==> (i >= out.0 <==> out.1 <= scopes@[i].base),
-    {
-        // START RUST
-        match binding {
-            Some(index) => (capture_start(scopes, index), index + 1),
-            None => (0, 0),
-        }
-        // END RUST
-    }
 
 // Identity denotes a live Rc allocation, not the value stored in it.
 // The initial set can include the already charged environment slot.

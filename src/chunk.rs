@@ -1,6 +1,8 @@
 //! Binary chunk codec for Lua 5.5 with little-endian 32-bit instructions,
 //! 64-bit integers and binary64 floats. Decoding checks the container layout,
 //! not the semantics of arbitrary instructions. Do not treat it as a verifier.
+use crate::kernels::constants::{string_budget, string_field};
+use crate::kernels::varint::read_groups;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -243,17 +245,6 @@ struct Reader<'a> {
     remaining_entries: usize,
 }
 
-// Both definitions and references charge the full decoded string length.
-fn string_budget(remaining: usize, len: usize) -> Option<usize> {
-    remaining.checked_sub(len)
-}
-
-// Literal payloads include a terminator, and string indices are one-based.
-// The input is either a budgeted length or an index into allocated storage.
-fn string_field(n: usize) -> u64 {
-    n as u64 + 1
-}
-
 fn field_end(pos: usize, width: usize, len: usize) -> Option<usize> {
     if pos <= len && width <= len - pos {
         Some(pos + width)
@@ -272,41 +263,6 @@ fn name_count(exact: bool, marker: usize, captures: usize) -> usize {
     } else {
         captures
     }
-}
-
-fn extend_group(value: u64, byte: u8) -> Option<u64> {
-    if value > u64::MAX >> 7 {
-        None
-    } else {
-        Some(value * 128 + (byte & 127) as u64)
-    }
-}
-
-// Counts and string references commonly end at the first group. Read
-// it once before entering the checked accumulation loop: extending zero
-// cannot overflow. The error flag distinguishes overflow from truncation.
-fn read_groups(data: &[u8], start: usize) -> std::result::Result<(u64, usize), bool> {
-    if start >= data.len() {
-        return Err(false);
-    }
-    let first = data[start];
-    let mut pos = start + 1;
-    if first < 128 {
-        return Ok((first as u64, pos));
-    }
-    let mut value = (first % 128) as u64;
-    while pos < data.len() {
-        let byte = data[pos];
-        pos += 1;
-        match extend_group(value, byte) {
-            Some(next) => value = next,
-            None => return Err(true),
-        }
-        if byte < 128 {
-            return Ok((value, pos));
-        }
-    }
-    Err(false)
 }
 
 fn integer_code(value: i64) -> u64 {
@@ -1416,6 +1372,7 @@ mod tests {
 #[cfg(kani)]
 mod proofs {
     use super::*;
+    use crate::kernels::varint::extend_group;
 
     #[kani::proof]
     fn chunk_read_fields_and_padding() {

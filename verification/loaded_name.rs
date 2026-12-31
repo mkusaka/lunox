@@ -3,7 +3,12 @@
 //! record a live byte key and raw identity with the requested function.
 //! Modules project only their immediate entries, empty for a non-table.
 //! No assumption about unique aliases, child ordering or acyclic tables.
+#![feature(proc_macro_hygiene)]
 use vstd::prelude::*;
+
+#[path = "../src/kernels/loaded_name.rs"]
+mod kernels;
+pub(crate) use kernels::*;
 
 verus! {
     struct Entry {
@@ -114,23 +119,6 @@ verus! {
         &&& 0<=n<=bytes.len()
         &&& n<bytes.len() ==> bytes[n]==0
         &&& forall |i:int| 0<=i<n ==> #[trigger] bytes[i]!=0
-    }
-
-    fn option_length(bytes: &[u8]) -> (out: usize)
-        ensures c_length(bytes@,out as int),
-    {
-        // START RUST
-        let mut n = 0;
-        while n < bytes.len() && bytes[n] != 0
-            invariant
-                n<=bytes.len(),
-                forall |i:int| 0<=i<n ==> #[trigger] bytes@[i]!=0,
-            decreases bytes.len()-n,
-        {
-            n += 1;
-        }
-        n
-        // END RUST
     }
 
     pub(crate) fn visible_len(bytes:&[u8]) -> (n:usize)

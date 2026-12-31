@@ -3,61 +3,9 @@
 //! cookies run under a FILE lock and use the restricted storage path.
 use super::super::reader::FileCall;
 use super::*;
-
-const FILE_BLOCK: usize = 1024;
-
-// Only the first growth relocates inline bytes. A virtual reader can
-// keep its prefix on the VM side and send a zero-length reservation.
-fn promotion_request(used: usize, prior: usize, capacity: usize) -> Option<(i64, usize)> {
-    if used < FILE_BLOCK
-        || used > capacity
-        || used as u64 > i64::MAX as u64
-        || (prior != 0 && prior != used)
-    {
-        None
-    } else {
-        let inline = if used == FILE_BLOCK { prior } else { 0 };
-        Some((used as i64, inline))
-    }
-}
-
-// Negative file handles distinguish caller-owned streams. Thread zero
-// is the main stack. A thread must fit the signed LP64 wire word.
-fn read_binding(raw: i64, thread: usize) -> Option<(i64, i64)> {
-    if raw <= 0 || thread as u64 > i64::MAX as u64 {
-        None
-    } else {
-        Some((-raw, thread as i64))
-    }
-}
-
-// Exclude missing, empty and preallocated memory-error sentinels.
-// A negative handle refers to an external string.
-fn write_binding(wire: i64, len: usize) -> Option<(i64, i64)> {
-    if wire == i64::MIN
-        || matches!(wire, 0 | 1)
-        || len <= FILE_BLOCK
-        || len as u64 > i64::MAX as u64
-    {
-        None
-    } else {
-        Some((wire, len as i64))
-    }
-}
-
-// Zero identifies the end of the line. Each argument carries a length
-// and a flag indicating whether a tab should precede it.
-fn print_binding(wire: i64, len: usize, tab: bool) -> Option<(i64, i64)> {
-    if wire == 0 || len as u64 > i64::MAX as u64 {
-        None
-    } else {
-        Some((len as i64, if tab { 1 } else { 0 }))
-    }
-}
-
-fn block_fits(used: usize, capacity: usize) -> bool {
-    used <= capacity && FILE_BLOCK <= capacity - used
-}
+use crate::kernels::host_input::{
+    FILE_BLOCK, block_fits, print_binding, promotion_request, read_binding, write_binding,
+};
 
 impl Lua {
     pub(in crate::vm) fn external_file_open(raw: i64) -> Result<bool> {

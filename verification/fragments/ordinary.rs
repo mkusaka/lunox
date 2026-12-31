@@ -2,97 +2,22 @@
 use super::{Value,Failure,Report,latest};
 use vstd::prelude::*;
 
+#[path = "../../src/kernels/ordinary.rs"]
+mod kernels;
+pub(crate) use kernels::*;
+
 verus! {
 // Identity of an optional debugger cell. Handler replies are inputs.
 type Slot = u64;
 
-struct CloseHandler {
-    function: Value,
-    slot: Option<Slot>,
-    thread: usize,
-    depth: usize,
-    finalizing: bool,
-    transformed: bool,
-}
-
-enum CloseDecision {
-    Bypass,
-    Reuse,
-    Transform(Value),
-}
-
-spec fn owns(h:CloseHandler,t:usize,d:usize,f:bool) -> bool {
+pub(crate) open spec fn owns(h:CloseHandler,t:usize,d:usize,f:bool) -> bool {
     h.thread==t && h.depth==d && h.finalizing==f
 }
 
-spec fn updated(h:CloseHandler,flag:bool) -> CloseHandler {
+pub(crate) open spec fn updated(h:CloseHandler,flag:bool) -> CloseHandler {
     CloseHandler{transformed:flag,..h}
 }
 
-    fn begin_close_error(
-        active: &mut Option<CloseHandler>,
-        thread: usize,
-        depth: usize,
-        finalizing: bool,
-        exiting: bool,
-        closing: bool,
-    ) -> (out: CloseDecision)
-        ensures ({
-            let prior=*old(active);
-            if prior.is_some() && owns(prior.unwrap(),thread,depth,finalizing) && !exiting && !closing {
-                let h=prior.unwrap();
-                *final(active)==Some(updated(h,false))
-                    && out==if h.transformed { CloseDecision::Reuse } else { CloseDecision::Transform(h.function) }
-            } else {
-                *final(active)==prior && out==CloseDecision::Bypass
-            }
-        }),
-    {
-        // START RUST
-        let Some(handler) = active else {
-            return CloseDecision::Bypass;
-        };
-        if handler.thread != thread
-            || handler.depth != depth
-            || handler.finalizing != finalizing
-            || exiting
-            || closing
-        {
-            return CloseDecision::Bypass;
-        }
-        if handler.transformed {
-            handler.transformed = false;
-            CloseDecision::Reuse
-        } else {
-            CloseDecision::Transform(handler.function.clone())
-        }
-        // END RUST
-    }
-
-    fn record_close_success(active: &mut Option<CloseHandler>, transformed: bool) -> (out: ())
-        ensures *final(active)==if transformed && old(active).is_some() {
-            Some(updated(old(active).unwrap(),true))
-        } else { *old(active) },
-    {
-        // START RUST
-        if let (true, Some(handler)) = (transformed, active) {
-            handler.transformed = true;
-        }
-        // END RUST
-    }
-
-    fn finish_close_error(active: Option<CloseHandler>) -> (out: Option<Value>)
-        ensures out==if active.is_some() && !active.unwrap().transformed {
-            Some(active.unwrap().function)
-        } else { None },
-    {
-        // START RUST
-        match active {
-            Some(handler) if !handler.transformed => Some(handler.function),
-            _ => None,
-        }
-        // END RUST
-    }
 }
 
 verus! {

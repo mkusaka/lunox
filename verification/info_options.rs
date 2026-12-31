@@ -1,6 +1,11 @@
 //! Lua 5.5 debug.getinfo reads a C string. Any bytes after the first
 //! NUL are invisible, including otherwise-invalid flags.
+#![feature(proc_macro_hygiene)]
 use vstd::prelude::*;
+
+#[path = "../src/kernels/info_options.rs"]
+mod kernels;
+pub(crate) use kernels::*;
 
 verus! {
     spec fn flag(b:u8) -> bool {
@@ -12,33 +17,6 @@ verus! {
         &&& 0<=n<=options.len()
         &&& n==options.len() || options[n]==0
         &&& forall |j:int| 0<=j<n ==> flag(#[trigger] options[j])
-    }
-
-    fn info_extent(options: &[u8]) -> (out: Option<usize>)
-        ensures
-            match out {
-                Some(n)=>accepted(options@,n as int),
-                None=>forall |n:int| !accepted(options@,n),
-            },
-    {
-        // START RUST
-        let mut i = 0usize;
-        while i < options.len() && options[i] != 0
-            invariant
-                i<=options.len(),
-                forall |j:int| 0<=j<i ==> flag(#[trigger] options@[j]),
-            decreases options.len()-i,
-        {
-            if !matches!(
-                options[i],
-                b'f' | b'l' | b'n' | b'S' | b'L' | b'r' | b't' | b'u'
-            ) {
-                return None;
-            }
-            i += 1;
-        }
-        Some(i)
-        // END RUST
     }
 
     proof fn unique_prefix(options:Seq<u8>, n:int, m:int)

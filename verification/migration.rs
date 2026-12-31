@@ -1,21 +1,13 @@
 //! Table migration after a successful reservation. Integer offsets encode
 //! one-based integer keys. All remaining keys have disjoint opaque identities.
+#![feature(proc_macro_hygiene)]
 use vstd::prelude::*;
 
-verus! {
-    fn migration_slot(offset: Option<usize>, capacity: usize) -> (out: Option<usize>)
-        ensures
-            out.is_some() <==> offset.is_some() && offset.unwrap() < capacity,
-            out.is_some() ==> out == offset,
-    {
-        // START RUST
-        match offset {
-            Some(i) if i < capacity => Some(i),
-            _ => None,
-        }
-        // END RUST
-    }
+#[path = "../src/kernels/migration.rs"]
+mod kernels;
+pub(crate) use kernels::*;
 
+verus! {
 type Key = int; // nonnegative offsets, negative opaque keys
 type Entry = (Key, Option<int>);
 type Items = Seq<Entry>;
@@ -562,61 +554,6 @@ proof fn cutoff(h:Seq<usize>, i:nat, n:nat, total:usize)
     }
 }
 
-mod growth {
-    use super::*;
-    pub(super) fn sparse_remainder(
-        slots: usize,
-        added: usize,
-        filled: usize,
-        total: usize,
-    ) -> (out: Option<usize>)
-        ensures out == if added != 0 && slots <= 3 * filled && filled <= total {
-            Some((total-filled) as usize)
-        } else { None },
-    {
-        // START RUST
-        if added == 0 || slots > filled.saturating_mul(3) {
-            return None;
-        }
-        total.checked_sub(filled)
-        // END RUST
-    }
-
-    pub(super) fn select_prefix(counts: &[usize], total: usize) -> (out: (usize, usize))
-        requires histogram(counts@,total),
-        ensures out == largest(counts@,counts.len() as nat,total),
-    {
-        // START RUST
-        let mut capacity = 0;
-        let mut sparse = total;
-        let mut filled = 0;
-        let mut slots = 1usize;
-        let mut i = 0;
-        while i < counts.len() && slots <= total.saturating_mul(3)
-            invariant
-                histogram(counts@,total),
-                i <= counts.len(),
-                i < counts.len() ==> slots == width(i as nat),
-                filled == prefix(counts@,i as nat),
-                (capacity,sparse) == largest(counts@,i as nat,total),
-            decreases counts.len()-i,
-        {
-            proof { assert(prefix(counts@,i as nat+1) <= total); }
-            let added = counts[i];
-            filled += added;
-            if let Some(rest) = sparse_remainder(slots, added, filled, total) {
-                capacity = slots;
-                sparse = rest;
-            }
-            slots = slots.saturating_mul(2);
-            i += 1;
-        }
-        proof { cutoff(counts@,i as nat,counts.len() as nat,total); }
-        (capacity, sparse)
-        // END RUST
-    }
-}
-
 // The caller supplies cumulative bucket counts for live keys including
 // the pending insertion. The zero candidate covers no offsets.
 proof fn empty_window(src:Items)
@@ -783,7 +720,7 @@ proof fn empty_counts(h:Seq<usize>,limit:nat)
 }
 
 // A tombstone or out-of-window key changes no count. For an eligible
-// live key, 'chosen' is the single slot supplied by growth::bucket.
+// live key, 'chosen' is the single slot supplied by bucket.
 proof fn tally_entry(before:Seq<usize>,after:Seq<usize>,src:Items,
                      entry:Entry,chosen:Option<usize>,limit:nat)
     requires
@@ -1052,7 +989,7 @@ fn projected_selection(
         counts_in_drain_order(counts@, pending, sparse, array, limit);
         histogram_from_buckets(counts@, (array + sparse).push((pending, Some(0))), total, limit);
     }
-    let chosen = growth::select_prefix(counts, total);
+    let chosen = select_prefix(counts, total);
     proof {
         let stored = array + sparse;
         let with_pending = stored.push((pending, Some(0int)));

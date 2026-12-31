@@ -4,17 +4,21 @@
 use super::gc_graph::{Heap,reachable};
 use vstd::prelude::*;
 
+#[path = "../../src/kernels/bootstrap.rs"]
+mod kernels;
+pub(crate) use kernels::*;
+
 verus! {
     #[derive(Clone,Copy,PartialEq,Eq,Structural)]
-    enum Builtin {
+    pub(crate) enum Builtin {
         Global, Math, Debug, StringLib, Coroutine, TableLib, Utf8, StringMeta, Io,
         Stdout, Stderr, FileMeta, FileMethods, Package, Preload, Loaded,
         Searchers, Registry, Os,
     }
 
-    enum Endpoint { Global, Argument, MainThread, Arena(Builtin) }
+    pub(crate) enum Endpoint { Global, Argument, MainThread, Arena(Builtin) }
 
-    spec fn initial(owner:Builtin,target:Endpoint,command:bool) -> bool {
+    pub(crate) open spec fn initial(owner:Builtin,target:Endpoint,command:bool) -> bool {
         match owner {
             Builtin::StringMeta => target==Endpoint::Arena(Builtin::StringLib),
             Builtin::Io => target==Endpoint::Arena(Builtin::Stderr)
@@ -42,54 +46,23 @@ verus! {
         }
     }
 
-    spec fn exposed(slots:[Builtin;7],owner:Builtin) -> bool {
+    pub(crate) open spec fn exposed(slots:[Builtin;7],owner:Builtin) -> bool {
         owner==slots[0] || owner==slots[1] || owner==slots[2] || owner==slots[3] || owner==slots[4] || owner==slots[5] || owner==slots[6]
     }
 
-    spec fn covers(slots:[Builtin;7]) -> bool {
+    pub(crate) open spec fn covers(slots:[Builtin;7]) -> bool {
         forall |o:Builtin,t:Endpoint,command:bool| #[trigger] initial(o,t,command)
             ==> exposed(slots,o)
     }
 
-    fn linked_bootstrap() -> (slots: [Builtin; 7])
-        ensures covers(slots),
-    {
-        // START RUST
-        [
-            Builtin::Global,
-            Builtin::StringMeta,
-            Builtin::Io,
-            Builtin::FileMeta,
-            Builtin::Package,
-            Builtin::Loaded,
-            Builtin::Registry,
-        ]
-        // END RUST
-    }
-
     // Before the first mutation, direct stream reads agree with the
     // two-entry map materialized on demand. Object IDs are distinct.
-    spec fn streams(pair:[(usize,usize);2]) -> Map<usize,usize> {
+    pub(crate) open spec fn streams(pair:[(usize,usize);2]) -> Map<usize,usize> {
         Map::empty().insert(pair[0].0,pair[0].1).insert(pair[1].0,pair[1].1)
     }
 
-    spec fn lookup(m:Map<usize,usize>,id:usize) -> Option<usize> {
+    pub(crate) open spec fn lookup(m:Map<usize,usize>,id:usize) -> Option<usize> {
         if m.dom().contains(id) { Some(m[id]) } else { None }
-    }
-
-    fn stream_binding(id: usize, pair: [(usize, usize); 2]) -> (out: Option<usize>)
-        requires pair[0].0 != pair[1].0,
-        ensures out == lookup(streams(pair),id),
-    {
-        // START RUST
-        if id == pair[0].0 {
-            Some(pair[0].1)
-        } else if id == pair[1].0 {
-            Some(pair[1].1)
-        } else {
-            None
-        }
-        // END RUST
     }
 
     proof fn redundant_binding(m:Map<usize,usize>,id:usize,mt:usize)

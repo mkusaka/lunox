@@ -1,5 +1,6 @@
 //! VM-buffered standard output. No direct host descriptors are exposed.
 use super::{Lua, Result, Value, Values, bytes, gc, meta::NativeCallbackSlots, render};
+use crate::kernels::varint::decimal_step;
 
 pub(super) fn output_fits(limit: Option<usize>, written: usize, count: usize) -> bool {
     limit.is_none_or(|max| count <= max.saturating_sub(written))
@@ -38,11 +39,6 @@ fn direct_print_field_preserves_capacity_and_budget() {
     } else {
         assert!(used as u128 + size as u128 >= 64);
     }
-}
-
-// One base-ten quotient and the corresponding ASCII digit.
-fn decimal_step(magnitude: u64) -> (u64, u8) {
-    (magnitude / 10, b'0' + (magnitude % 10) as u8)
 }
 
 // A signed 64-bit number needs at most 19 digits and one sign. Work

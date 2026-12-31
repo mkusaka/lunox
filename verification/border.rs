@@ -1,6 +1,11 @@
 //! Model table membership by a boolean slice, with index 0 reserved.
 //! The search is valid even when the keys are not a contiguous sequence.
+#![feature(proc_macro_hygiene)]
 use vstd::prelude::*;
+
+#[path = "../src/kernels/border.rs"]
+mod kernels;
+pub(crate) use kernels::*;
 
 verus! {
     fn border(keys: &[bool], upper: usize, witness: Ghost<int>) -> (n: usize)
@@ -90,60 +95,4 @@ verus! {
         }
     }
 
-    // The search derives its own missing index. At each successful
-    // downward probe, removing the last key preserves the strict deficit.
-    fn sparse_border(table: &Table) -> (n: i64)
-        requires
-            table.live < i64::MAX,
-            table.live + 1 < table.keys.len(),
-            prefix_occupied(table.keys@, table.live + 1) <= table.live,
-        ensures
-            n == probe_border(table.keys@, 0, probe_gap(table.keys@, table.live + 1)),
-            0 <= n <= table.live,
-            n == 0 || table.keys@[n as int],
-            !table.keys@[n + 1],
-    {
-        // START RUST
-        let mut lo = 0;
-        let mut hi = table.len() as i64 + 1;
-        // A sparse table can have a value at live_count + 1. Walk down
-        // to a guaranteed hole before searching for a border.
-        while table.contains_key(&Key::Int(hi))
-            invariant
-                1 <= hi <= table.live + 1,
-                table.live < i64::MAX,
-                table.live + 1 < table.keys.len(),
-                prefix_occupied(table.keys@, hi as int) < hi,
-                probe_gap(table.keys@, hi as int) == probe_gap(table.keys@, table.live + 1),
-                lo == 0,
-            decreases hi,
-        {
-            proof {
-                assert(prefix_occupied(table.keys@, hi as int)
-                    == prefix_occupied(table.keys@, hi - 1) + 1);
-                assert(hi > 1);
-            }
-            hi -= 1;
-        }
-        while hi - lo > 1
-            invariant
-                0 <= lo < hi <= table.live + 1,
-                table.live < i64::MAX,
-                table.live + 1 < table.keys.len(),
-                lo == 0 || table.keys@[lo as int],
-                !table.keys@[hi as int],
-                probe_border(table.keys@, lo as int, hi as int)
-                    == probe_border(table.keys@, 0, probe_gap(table.keys@, table.live + 1)),
-            decreases hi - lo,
-        {
-            let mid = lo + (hi - lo) / 2;
-            if table.contains_key(&Key::Int(mid)) {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
-        }
-        lo
-        // END RUST
-    }
 }

@@ -2,6 +2,7 @@
 //! carries monotone integer IDs. Neither process addresses nor ownership
 //! of Rust allocations cross the C boundary.
 use super::super::{ByteKey, Key, Lua, TableSlot, Value};
+use crate::kernels::copies::{next_copy, owner_alive, retain_copy, shared_identity};
 use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
 
@@ -32,27 +33,6 @@ pub(super) struct Copies {
     cache: HashMap<u8, CacheRow>,
     last: i64,
     entries: HashMap<Identity, Export>,
-}
-
-fn shared_identity(length: usize) -> bool {
-    length <= 40
-}
-
-fn next_copy(last: i64) -> Option<i64> {
-    last.max(1).checked_add(1)
-}
-
-fn owner_alive(strong: usize) -> bool {
-    strong != 0
-}
-
-fn retain_copy(released: &mut Vec<i64>, id: i64, live: usize, alias: bool) -> bool {
-    if live == 0 && !alias {
-        released.push(id);
-        false
-    } else {
-        true
-    }
 }
 
 impl Copies {

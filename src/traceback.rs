@@ -3,33 +3,7 @@ use super::{
     DebugState, FailedActivation, FailedFrame, Lua, Position, Result, Value, at, error_source,
     render,
 };
-
-enum TraceRow {
-    Gap(usize),
-    Host,
-    Failed(usize),
-    Live(usize),
-}
-
-// A gap consumes its own frame, then skips all intervening levels.
-// Failed positions were recorded from the innermost frame outwards.
-fn trace_row(count: usize, n: usize, host: usize, start: usize, failed: usize) -> TraceRow {
-    if count > 22 && n == 10 {
-        return TraceRow::Gap(count - 22);
-    }
-    let index = count - 1 - n;
-    if index < host {
-        return TraceRow::Host;
-    }
-    let i = index - host;
-    if i < start {
-        TraceRow::Live(i)
-    } else if i < start + failed {
-        TraceRow::Failed(start + failed - i - 1)
-    } else {
-        TraceRow::Live(i - failed)
-    }
-}
+use crate::kernels::frame_lookup::{TraceRow, trace_row};
 
 impl Lua {
     pub(in crate::vm) fn traceback(&self, args: &[Value]) -> Result<Value> {

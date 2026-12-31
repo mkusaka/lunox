@@ -1740,16 +1740,6 @@ verus! {
 // }),
 // END worker_string_push
 
-// BEGIN string_layout
-// pub(super) fn string_bytes(len: usize, fresh: bool) -> u128 {
-//     if !fresh {
-//         return 0;
-//     }
-//     let offset = if len <= 40 { 24 } else { 32 };
-//     offset + len as u128 + 1
-// }
-// END string_layout
-
 // BEGIN published_string_identity
 // pub(super) fn published(&self, bytes: &Rc<Vec<u8>>) -> Option<i64> {
 //     let key = if shared_identity(bytes.len()) {

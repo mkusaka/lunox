@@ -1,19 +1,15 @@
 //! The C host reserves negative handles for static trampoline addresses.
 //! A closure's entry and its mutable upvalue cell are separate identities.
+#![feature(proc_macro_hygiene)]
 use vstd::prelude::*;
+
+#[path = "../src/kernels/host_entries.rs"]
+mod kernels;
+pub(crate) use kernels::*;
 #[path = "loaded_name.rs"]
 mod loaded_name;
 
 verus! {
-    // C's point2uint discards high bits before the remainder.
-    fn label_row(address: u32) -> (i: usize)
-        ensures i < 53, i == (address as int) % 53,
-    {
-        // START RUST
-        (address as usize) % 53
-        // END RUST
-    }
-
     // Store a content token and an owner identity per weak handle.
     // Liveness is sampled independently at the next access.
     type LabelSlot=Option<(u64,u64)>;
@@ -237,62 +233,6 @@ verus! {
         }),
     {}
 
-    fn short_span(source: &[u8]) -> (out: (usize, usize, bool))
-        ensures ({
-            let n=source.len();
-            let (a,b,dots)=out;
-            &&& a<=b<=n
-            &&& b-a+(if dots {3int} else {0int})+(if a==0 {11int} else {0int})<=59
-            &&& if n>0 && source@[0]==61 {
-                a==1 && b==(if n<60 {n as int} else {60int}) && !dots
-            } else if n>0 && source@[0]==64 {
-                b==n && dots==(n>60) && a==(if dots {n-56} else {1int})
-            } else {
-                &&& a==0 && b<=45 && dots==(b<n || b==45)
-                &&& b<n && b<45 ==> source@[b as int]==10
-                &&& forall |j:int| 0<=j<b ==> #[trigger] source@[j]!=10
-            }
-        }),
-    {
-        // START RUST
-        let n = source.len();
-        if !source.is_empty() && source[0] == b'=' {
-            return (1, n.min(60), false);
-        }
-        if !source.is_empty() && source[0] == b'@' {
-            if n > 60 {
-                return (n - 56, n, true);
-            }
-            return (1, n, false);
-        }
-        let mut end = 0;
-        while end < n && end < 45 && source[end] != b'\n'
-            invariant
-                n==source.len(),end<=n,end<=45,
-                forall |j:int| 0<=j<end ==> #[trigger] source@[j]!=10,
-            decreases n-end,
-        {
-            end += 1;
-        }
-        (0, end, end < n || end == 45)
-        // END RUST
-    }
-
-    fn object_reply(wire: i64, accepted: i64, ready: bool, empty: bool) -> (out: Option<bool>)
-        ensures
-            (out == Some(true)) == (ready && empty && accepted == wire && wire != 0),
-            (out == Some(false)) == (ready && empty && accepted == 0),
-            out.is_some() == (ready && empty && (accepted == 0 || accepted == wire)),
-    {
-        // START RUST
-        if !ready || !empty || (accepted != 0 && accepted != wire) {
-            None
-        } else {
-            Some(accepted != 0)
-        }
-        // END RUST
-    }
-
     // Compose both replies for a well-formed C approval or refusal.
     fn resize_exchange(wire:i64, approved:bool, reserved:bool) -> (out:Option<i64>)
         requires wire>0,
@@ -307,19 +247,6 @@ verus! {
         } else {None}
     }
 
-    fn resize_token(wire: i64, committed: bool) -> (value: i64)
-        requires wire > 0,
-        ensures
-            value == wire || value == -wire,
-            (value > 0) == committed,
-            (value < 0) == !committed,
-            value != i64::MIN,
-    {
-        // START RUST
-        if committed { wire } else { -wire }
-        // END RUST
-    }
-
     // A receiver with any different outstanding id rejects this reply.
     proof fn resize_pair(wire:i64,pending:i64,value:i64,ok:bool)
         requires wire>0,pending>0,value==wire || value== -wire,(value>0)==ok,
@@ -328,21 +255,6 @@ verus! {
             (value==pending)==(pending==wire && ok),
             (value== -pending)==(pending==wire && !ok),
     {}
-
-    fn native_handle(index: usize) -> (out: Option<i64>)
-        ensures
-            out.is_some() == (index < 256),
-            out.is_some() ==> -256 <= out.unwrap() < 0,
-            out.is_some() ==> -(out.unwrap() + 1) == index,
-    {
-        // START RUST
-        if index < 256 {
-            Some(-(index as i64 + 1))
-        } else {
-            None
-        }
-        // END RUST
-    }
 
     // The Rust dispatcher uses !handle. C pointer_index uses -(handle+1).
     proof fn decode(handle: i64, callback: i64)
@@ -486,21 +398,6 @@ verus! {
             &&& cells[i].target!=target ==> closed!=Some(cells[i].target)
         }),
     {}
-
-    fn search_thread(thread: usize) -> (out: Option<i64>)
-        ensures
-            out.is_some() == (thread <= i64::MAX),
-            out.is_some() ==> 0 <= out.unwrap() == thread,
-            out.is_some() ==> out.unwrap() as usize == thread,
-    {
-        // START RUST
-        if thread as u64 > i64::MAX as u64 {
-            None
-        } else {
-            Some(thread as i64)
-        }
-        // END RUST
-    }
 
     // Values are opaque tokens. A searcher sees four slots. The loader
     // also sees a copy of its second argument in slot five. A debug write

@@ -1,5 +1,10 @@
 //! Explicit-base conversion uses the low 64 bits of each digit prefix.
+#![feature(proc_macro_hygiene)]
 use vstd::prelude::*;
+
+#[path = "../src/kernels/radix.rs"]
+mod kernels;
+pub(crate) use kernels::*;
 
 verus! {
     spec fn digit(c:u8) -> int {
@@ -28,27 +33,6 @@ verus! {
         assert((x*b+d)%m==((x*b)%m+d)%m);
     }
 
-    fn radix_step(value: u64, base: u32, byte: u8) -> (out: Option<u64>)
-        requires 2<=base<=36,
-        ensures out==next(value,base,byte),
-            out.is_some() ==> out.unwrap() as int ==
-                (value as int * base as int + digit(byte)) % 18446744073709551616int,
-    {
-        proof { project(value,base as u64,digit(byte) as u64); }
-        // START RUST
-        let digit = match byte {
-            b'0'..=b'9' => byte - b'0',
-            b'A'..=b'Z' => byte - b'A' + 10,
-            b'a'..=b'z' => byte - b'a' + 10,
-            _ => return None,
-        };
-        if digit as u32 >= base {
-            return None;
-        }
-        Some(value.wrapping_mul(base as u64).wrapping_add(digit as u64))
-        // END RUST
-    }
-
     spec fn prefix(bytes:Seq<u8>, n:nat, base:u32) -> Option<u64>
         recommends n<=bytes.len(),
         decreases n,
@@ -70,45 +54,4 @@ verus! {
         if n<end { reject(bytes,n,(end-1) as nat,base); }
     }
 
-    fn radix_integer(bytes: &[u8], base: u32, negative: bool) -> (out: Option<i64>)
-        requires 2<=base<=36,
-        ensures ({
-            let parsed=prefix(bytes@,bytes@.len(),base);
-            &&& out.is_some()==(bytes.len()>0 && parsed.is_some())
-            &&& out.is_some() ==> out.unwrap()==(if negative {
-                0u64.wrapping_sub(parsed.unwrap())
-            } else { parsed.unwrap() }) as i64
-        }),
-    {
-        // START RUST
-        if bytes.is_empty() {
-            return None;
-        }
-        let mut value = 0u64;
-        let mut i = 0;
-        while i < bytes.len()
-            invariant
-                2<=base<=36, 0<bytes.len(), i<=bytes.len(),
-                prefix(bytes@,i as nat,base)==Some(value),
-            decreases bytes.len()-i,
-        {
-            let parsed = radix_step(value, base, bytes[i]);
-            proof {
-                let n=(i+1) as nat;
-                assert((n-1) as nat==i);
-                assert(bytes@[n-1]==bytes@[i as int]);
-                assert(prefix(bytes@,n,base)==parsed);
-                if parsed.is_none() {
-                    reject(bytes@,n,bytes@.len(),base);
-                }
-            }
-            value = parsed?;
-            i += 1;
-        }
-        if negative {
-            value = 0u64.wrapping_sub(value);
-        }
-        Some(value as i64)
-        // END RUST
-    }
 }
