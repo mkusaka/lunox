@@ -134,6 +134,7 @@ pub(crate) struct Proto {
 pub(crate) struct Generator<'a> {
     pub(crate) literals: Option<HashMap>, pub(crate) indexed_vararg: Option<String>, pub(crate) proto: Proto,
     pub(crate) top: usize, pub(crate) locals: Vec<(String, usize)>, pub(crate) inside_closing_scope: bool,
+    pub(crate) exits: Vec<usize>,
     pub(crate) captured: Vec<String>, pub(crate) outer: HashSet<String>, pub(crate) lines: Option<&'a [u32]>,
 }
 

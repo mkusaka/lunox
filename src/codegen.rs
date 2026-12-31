@@ -12,7 +12,7 @@ use crate::kernels::expression::{
 use crate::kernels::operands::short_constant;
 use crate::kernels::sequence::{captures_stack, has_closer, specialize_code};
 use crate::kernels::statement::{
-    adjust, local_declaration, parameter_slots, scope, statements, store, store_field, while_words,
+    adjust, local_declaration, parameter_slots, scope, statements, store, store_field,
 };
 use crate::kernels::upvalues::{child_upvalue, resolve_parent};
 use crate::opcode::{Instruction, Opcode as Op};
@@ -258,7 +258,7 @@ pub(crate) struct Generator<'a> {
     pub(crate) proto: Proto,
     pub(crate) top: usize,
     pub(crate) locals: Vec<(String, usize)>,
-    exits: Vec<usize>,
+    pub(crate) exits: Vec<usize>,
     pub(crate) inside_closing_scope: bool,
     pub(crate) captured: Vec<String>,
     pub(crate) outer: HashSet<String>,
@@ -655,14 +655,6 @@ impl Generator<'_> {
         self.line = line;
     }
 
-    fn finish_loop(&mut self, outer: usize) -> Result<()> {
-        for i in outer..self.exits.len() {
-            self.patch(self.exits[i])?;
-        }
-        self.exits.truncate(outer);
-        Ok(())
-    }
-
     // The statements whose lowering has no theorem yet; the rest are
     // dispatched by \`statement\` in kernels/statement.rs.
     pub(crate) fn other_statement(&mut self, stmt: &Stmt) -> Result<()> {
@@ -676,17 +668,12 @@ impl Generator<'_> {
             Stmt::Call(expr) => self.call(expr, self.top, 1),
             Stmt::Label(name) => self.mark_label(name),
             Stmt::Goto(name) => self.jump_to(name),
-            Stmt::Break => {
-                let pc = self.reserve_jump()?;
-                // lparser.c reserves an unreachable CLOSE after each jump.
-                // A forward edge can later require closing captured locals.
-                self.emit(Op::Close, 0, 1, 0)?;
-                self.exits.push(pc);
-                Ok(())
-            }
-            Stmt::Local(..) | Stmt::Assign(..) | Stmt::Do(_) | Stmt::If(..) | Stmt::While(..) => {
-                Err("statement dispatched by the kernel".into())
-            }
+            Stmt::Local(..)
+            | Stmt::Assign(..)
+            | Stmt::Do(_)
+            | Stmt::If(..)
+            | Stmt::While(..)
+            | Stmt::Break => Err("statement dispatched by the kernel".into()),
             Stmt::Repeat(body, condition) => self.repeat_loop(body, condition),
             Stmt::For(name, first, last, step, body) => {
                 self.numeric_loop(name, first, last, step, body)
@@ -796,18 +783,9 @@ impl Generator<'_> {
         Ok(())
     }
 
-    #[inline(never)]
-    pub(crate) fn while_loop(&mut self, condition: &Expr, body: &Block) -> Result<()> {
-        let base = self.top;
-        let outer = self.exits.len();
-        let (first_child, body_start) = while_words(self, condition, body)?;
-        if self.exits.len() > outer {
-            self.finish_loop(outer)?;
-            if self.captures_since(first_child) || has_closer(&self.proto.code[body_start..]) {
-                self.emit(Op::Close, base, 0, 0)?;
-            }
-        }
-        Ok(())
+    // Whether a word since `start` leaves something to close.
+    pub(crate) fn closer_since(&self, start: usize) -> bool {
+        has_closer(&self.proto.code[start..])
     }
 
     #[inline(never)]

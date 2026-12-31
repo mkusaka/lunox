@@ -2432,19 +2432,23 @@ outside these contracts.
 
 A block means the fold of its statements: `statements`, `statement` and
 `merge_nil` compose local declarations, assignments, `scope` (Do),
-`conditional` (If) and `while_words` (While) down to the theorems above,
-and fusing adjacent LOADNIL words preserves the result. Every other
-statement performs `other_step`, about which nothing is known. A block that
-declares a label, and a loop whose body breaks out of it, have no meaning
-here, so the theorems say nothing about them. `break`, `goto` and `return`
-never fall through, so for them the `other_statement` assumption can only
-hold where `other_step` is nothing: bodies with a pending `break` or `goto`
+`conditional` (If), `while_loop` (While) and `break` down to the theorems
+above, and fusing adjacent LOADNIL words preserves the result. A block
+either runs off its end or stops at a break. A break is a jump recorded in
+`exits`; the theorems hold for any code in which the pending jumps go to
+one common place behind the words. `do` and `if` pass a break on, the fold
+stops at it, and `finish_loop` points the jumps of its loop at the end, which
+ends the loop normally. Where no break is pending, `unbroken_runs` and
+`unbroken_steps` give the plain statement: the run reaches the end of the
+words. Every other statement performs `other_step`, about which nothing is
+known. A block that declares a label has no meaning here. `goto` and
+`return` never fall through, so for them the `other_statement` assumption
+can only hold where `other_step` is nothing: bodies with a pending `goto`
 are outside these theorems.
 
-Assumed about `codegen.rs`: `other_statement` performs `other_step`;
-`while_loop` adds nothing to `while_words` when the body has no break;
-`close_labels` patches only words of its own block; label declaration and
-line records leave the trace alone. A CLOSE is covered for layouts where no
+Assumed about `codegen.rs`: `other_statement` performs `other_step` and
+leaves no break pending; `close_labels` patches only words of its own block;
+label declaration and line records leave the trace alone. A CLOSE is covered for layouts where no
 closure of the function captures a register from the block on. While
 theorems cover runs that end within any number of tests. Termination of the
 recursion over statements is not proved.
