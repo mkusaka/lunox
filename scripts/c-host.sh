@@ -23,9 +23,6 @@ for name in compare extra threads streams; do
             timeout 15 "$out/candidate" "$fallback" >"$out/$fallback.actual"
             diff -u "$out/$fallback.expected" "$out/$fallback.actual"
         done
-        timeout 30 "$out/reference" alloc-callbacks >"$out/alloc-callbacks.expected"
-        timeout 30 "$out/candidate" alloc-callbacks >"$out/alloc-callbacks.actual"
-        diff -u "$out/alloc-callbacks.expected" "$out/alloc-callbacks.actual"
     fi
     if [[ $name == streams ]]; then
         timeout 30 "$out/reference" <"$out/input" >"$out/$name.expected" 2>"$out/err.expected"

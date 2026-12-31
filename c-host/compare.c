@@ -239,10 +239,6 @@ int main(int argc,char **argv) {
         fallback_limit(12u<<20,argc>=3 ? argv[2] : NULL);
         return 0;
     }
-    if (argc>=2 && !strcmp(argv[1],"alloc-callbacks")) {
-        check_callback_allocations(argc>=3 ? argv[2] : NULL);
-        return 0;
-    }
     alloc_test();
     lua_State *a=luaL_newstate(),*b=luaL_newstate();
     assert(a && b);

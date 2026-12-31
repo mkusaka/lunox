@@ -1367,7 +1367,7 @@ impl FailedCallback {
     if name == "native_call_full":
         if (verus.count("const NATIVE_LIMIT: usize = 200;") != 1
                 or rust.count("const NATIVE_LIMIT: usize = 200;") != 1
-                or rust.count("native_call_full(self.native_depth, self.sync_dispatches)") != 4
+                or rust.count("native_call_full(self.native_depth, self.sync_dispatches)") != 5
                 or rust.count("let result = if native_call_full(self.native_depth, self.sync_dispatches)") != 1):
             raise ValueError("review native admission threshold and reader boundary")
     if name == "binding_space":
@@ -7014,9 +7014,9 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
         let resolved;
         let id = match target {
             Value::Function(id) => id,
-            // luaL_tolstring invokes its metamethod through lua_call,
-            // so repeated mixed conversion consumes native depth too.
-            Value::Native("tostring" | "print" | "string.format")
+            // Library callbacks such as readers, loaders and __tostring run
+            // through lua_call, so mixed reentry consumes native depth too.
+            Value::Native(_)
                 if self.host_call_reentered() && self.native_depth < NATIVE_LIMIT =>
             {
                 return Some(NATIVE_LIMIT * 2 + 64);
@@ -7035,8 +7035,11 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
                 || self.functions.get(*id).is_some_and(Option::is_some)
         };
         let callback = matches!(self.callbacks.get(id), Some(Callback::Peer(h)) if *h > 0);
+        // Negative handles are library functions exposed to the C host.
+        let library = matches!(self.callbacks.get(id), Some(Callback::Peer(h)) if *h < 0);
         let mixed = self.host_call_reentered()
-            && (lua_closure(id)
+            && (library
+                || lua_closure(id)
                 || callback
                     && self.depth >= NATIVE_LIMIT
                     && self
