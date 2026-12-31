@@ -69,9 +69,22 @@ impl NativeCallbackSlots {
         name: Option<(&str, &'static str)>,
         args: &mut [Value],
     ) -> Result<Values> {
+        self.expose(vm, args);
+        if self.live.is_none() {
+            return vm.invoke_named_with_transfer(method, arguments, name, false);
+        }
+        let outcome = vm.invoke_named_with_transfer(method, arguments, name, true);
+        let (_, cells) = self.live.as_ref().unwrap();
+        for (value, (_, cell)) in args.iter_mut().zip(cells.iter()) {
+            *value = cell.borrow().clone();
+        }
+        outcome
+    }
+
+    pub(super) fn expose(&mut self, vm: &mut Lua, args: &[Value]) {
         if self.live.is_none() {
             let Some(frame) = vm.debug_state.locals.last() else {
-                return vm.invoke_named_with_transfer(method, arguments, name, false);
+                return;
             };
             let base = frame.bindings.len();
             if let Some(caller) = self.caller {
@@ -84,12 +97,6 @@ impl NativeCallbackSlots {
             frame.root_for_hook(&mut vm.roots);
             self.live = Some((base, frame.bindings.clone()));
         }
-        let outcome = vm.invoke_named_with_transfer(method, arguments, name, true);
-        let (_, cells) = self.live.as_ref().unwrap();
-        for (value, (_, cell)) in args.iter_mut().zip(cells.iter()) {
-            *value = cell.borrow().clone();
-        }
-        outcome
     }
 
     pub(super) fn finish(self, vm: &mut Lua) {

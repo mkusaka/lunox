@@ -4267,7 +4267,7 @@ impl Lua {
         })
     }
 
-    fn native_load(&mut self, mut args: Values) -> Result<Values> {
+    fn native_load(&mut self, mut args: Values, caller: Option<gc::Mark>) -> Result<Values> {
         // luaB_load tries a numeric source first. Mode and name checks
         // precede reader validation and the protected parser call.
         let _ = self.argument_string(&mut args, 0)?;
@@ -4285,13 +4285,19 @@ impl Lua {
         }
         match args.first() {
             Some(Value::Bytes(_)) => self.load_value(&args),
-            Some(Value::Function(_) | Value::Native(_)) if self.command_reader() => {
-                let previous = self.debug_state.failed.replace(Vec::new());
-                let outcome = self.load_value(&args);
-                self.debug_state.failed = previous;
+            Some(Value::Function(_) | Value::Native(_)) => {
+                let mut slots = meta::NativeCallbackSlots::new(caller);
+                slots.expose(self, &args);
+                let previous = self
+                    .command_reader()
+                    .then(|| self.debug_state.failed.replace(Vec::new()));
+                let outcome = self.load_input_with_slots(&args, false, Some(&slots));
+                if let Some(previous) = previous {
+                    self.debug_state.failed = previous;
+                }
+                slots.finish(self);
                 outcome
             }
-            Some(Value::Function(_) | Value::Native(_)) => self.load_value(&args),
             _ => self.base_argument("load", args, 1, Some("function")),
         }
     }
@@ -4301,6 +4307,15 @@ impl Lua {
     }
 
     fn load_input(&mut self, args: &[Value], allow_fixed: bool) -> Result<Values> {
+        self.load_input_with_slots(args, allow_fixed, None)
+    }
+
+    fn load_input_with_slots(
+        &mut self,
+        args: &[Value],
+        allow_fixed: bool,
+        slots: Option<&meta::NativeCallbackSlots>,
+    ) -> Result<Values> {
         let numeric_mode;
         let mode: &[u8] = match args.get(2) {
             None | Some(Value::Nil) => b"bt",
@@ -4334,7 +4349,7 @@ impl Lua {
             }
             let mark = self.roots.mark();
             self.roots.value(&Value::Table(anchor));
-            let result = self.parse_input(args, mode, allow_fixed);
+            let result = self.parse_input(args, mode, allow_fixed, slots);
             self.roots.restore(mark);
             let result = result?;
             if let [Value::Function(id)] = result.as_slice() {
@@ -4356,7 +4371,7 @@ impl Lua {
         if !allow_fixed && self.peer.is_some() {
             self.collector.parser_tables = self.collector.parser_tables.saturating_add(1);
         }
-        self.parse_input(args, mode, allow_fixed)
+        self.parse_input(args, mode, allow_fixed, slots)
     }
 
     // C lua_load reserves the diagnostic in its own protected
@@ -4378,6 +4393,7 @@ impl Lua {
     fn read_load_input(
         &mut self,
         reader: &Value,
+        slots: Option<&meta::NativeCallbackSlots>,
         permitted: impl Fn(bool) -> bool,
         mut decoded: Option<&mut Option<crate::chunk::Decoded>>,
     ) -> Result<std::ops::ControlFlow<Values, Vec<u8>>> {
@@ -4394,7 +4410,10 @@ impl Lua {
                 Err("C stack overflow".into())
             } else {
                 self.sync_dispatches += 1;
-                let result = self.call(reader.clone(), Vec::new());
+                let reader = slots
+                    .and_then(|slots| slots.get(0))
+                    .unwrap_or_else(|| reader.clone());
+                let result = self.call(reader, Vec::new());
                 self.sync_dispatches -= 1;
                 result
             };
@@ -4516,7 +4535,13 @@ impl Lua {
         Ok(vec![Value::Function(id)])
     }
 
-    fn parse_input(&mut self, args: &[Value], mode: &[u8], allow_fixed: bool) -> Result<Values> {
+    fn parse_input(
+        &mut self,
+        args: &[Value],
+        mode: &[u8],
+        allow_fixed: bool,
+        slots: Option<&meta::NativeCallbackSlots>,
+    ) -> Result<Values> {
         let fixed = allow_fixed && mode.contains(&b'B');
         let permitted = |binary| {
             if binary {
@@ -4536,6 +4561,7 @@ impl Lua {
             Some(reader @ (Value::Function(_) | Value::Native(_))) => {
                 buffer = match self.read_load_input(
                     reader,
+                    slots,
                     permitted,
                     (!fixed).then_some(&mut decoded),
                 )? {
@@ -4546,7 +4572,10 @@ impl Lua {
             }
             _ => return Err("load expects a string or reader function".into()),
         };
-        let env = args.get(3).cloned().unwrap_or(Value::Table(0));
+        let env = slots
+            .and_then(|slots| slots.get(3))
+            .or_else(|| args.get(3).cloned())
+            .unwrap_or(Value::Table(0));
         let binary_chunk = data.first() == Some(&0x1b);
         if !permitted(binary_chunk) {
             let kind = if binary_chunk { "binary" } else { "text" };
@@ -4668,7 +4697,7 @@ impl Lua {
             "tostring" if !args.is_empty() => self.native_tostring(args, caller.copied()),
             "warn" => self.warn(&args),
             name if name.starts_with("io.") => self.io_library(name, &args),
-            "load" => self.native_load(args),
+            "load" => self.native_load(args, caller.copied()),
             "loadfile" | "dofile" => self.load_file(name, args),
             "string.dump" => self.string_dump(args),
             "string.gsub" => self.pattern_library(name, args, caller.copied()),
