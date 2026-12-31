@@ -26,6 +26,8 @@ type CacheRow = [Option<Rc<Vec<u8>>>; 2];
 
 #[derive(Default)]
 pub(super) struct Copies {
+    // Keeps the C bootstrap strings alive. Only the Linux adapter fills it.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     fixed: Vec<Rc<Vec<u8>>>,
     cache: HashMap<u8, CacheRow>,
     last: i64,
