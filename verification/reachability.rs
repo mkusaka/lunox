@@ -415,7 +415,8 @@ spec fn partitioned<H:Graph>(before:&H,after:&H,first:Set<Object>,dead:Seq<usize
     &&& forall |x:Object| #[trigger] first.contains(x)==reachable(graph(before,roots(before))).contains(x)
     &&& dead==split(before.registered(),first,false)
     &&& after.registered()==split(before.registered(),first,true)
-    &&& after.arena()==before.arena() &&& after.weak_keys()==before.weak_keys()    &&& after.edges().subset_of(before.edges())
+    &&& after.arena()==before.arena() &&& after.weak_keys()==before.weak_keys()
+    &&& after.edges().subset_of(before.edges())
     &&& forall |u:Object,v:Object| before.edges().contains((u,v)) && !first.contains(u)
             ==> #[trigger] after.edges().contains((u,v))
 }
