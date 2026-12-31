@@ -1,14 +1,14 @@
 //! A budget disables counted-loop batching, providing a scalar reference
-//! for both the syntax tree evaluator and the serialized register VM.
+//! for both source text and the serialized chunk.
 use lunox::{Lua, Value, chunk, codegen};
 
 fn compare(source: &str, expected: &[Value]) -> Result<(), String> {
     let proto = codegen::compile_chunk(source.as_bytes(), b"=sequence")?;
     let binary = chunk::dump(&proto, false)?;
     for budget in [None, Some(2_000_000)] {
-        let mut tree = Lua::new();
-        tree.set_budget(budget);
-        assert_eq!(tree.run(source.as_bytes())?, expected, "source {budget:?}");
+        let mut text = Lua::new();
+        text.set_budget(budget);
+        assert_eq!(text.run(source.as_bytes())?, expected, "source {budget:?}");
         let mut registers = Lua::new();
         registers.set_budget(budget);
         assert_eq!(

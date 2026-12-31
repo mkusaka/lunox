@@ -1,95 +1,6 @@
-//! Resolve lexical names only when a Lua operation fails or calls a function.
-use super::{Env, Expr, Lua, NATIVE_LIMIT, Rc, Value};
+//! Format names, positions and types when a Lua operation fails.
+use super::{Lua, NATIVE_LIMIT, Value};
 use crate::stdlib::type_name;
-
-// A method expression names the method being invoked, but the value
-// it returns has no lexical name in an immediately chained call.
-pub(super) fn call_symbol<'a>(env: &Env, call: &'a Expr) -> Option<(&'a [u8], &'static str)> {
-    let Expr::Call(target, _, _) = call else {
-        return symbol(env, call);
-    };
-    let mut target = target.as_ref();
-    while let Expr::Paren(inner) = target {
-        target = inner.as_ref();
-    }
-    if matches!(target, Expr::Method(..)) {
-        return None;
-    }
-    symbol(env, target)
-}
-
-fn symbol<'a>(env: &Env, expr: &'a Expr) -> Option<(&'a [u8], &'static str)> {
-    match expr {
-        Expr::Bytes(text) => Some((text.as_slice(), "constant")),
-        Expr::Var(name) => {
-            let kind = if !env.locals.contains_key(name.as_str()) {
-                "global"
-            } else if env
-                .captured
-                .as_ref()
-                .and_then(|f| f.locals.get(name.as_str()))
-                .is_some_and(|slot| Rc::ptr_eq(slot, &env.locals[name.as_str()]))
-            {
-                "upvalue"
-            } else {
-                "local"
-            };
-            Some((name.as_bytes(), kind))
-        }
-        Expr::Index(base, key) => {
-            let mut base = base.as_ref();
-            while let Expr::Paren(inner) = base {
-                base = inner.as_ref();
-            }
-            let kind = if matches!(base, Expr::Var(name) if name == "_ENV") {
-                "global"
-            } else {
-                "field"
-            };
-            match key.as_ref() {
-                Expr::Bytes(key) => Some((key.as_slice(), kind)),
-                // GETVARG reads a register key. Unlike GETI, even a
-                // small integer key has no embedded field name.
-                Expr::Int(_) if matches!(base, Expr::Var(name) if env.hidden_argument(name)) => {
-                    Some((b"?", kind))
-                }
-                Expr::Int(i) if u8::try_from(*i).is_ok() => Some((b"integer index", "field")),
-                _ => Some((b"?", kind)),
-            }
-        }
-        Expr::Method(_, name, _, _) => {
-            // Lua lowers long keys through GETTABLE. Only SELF identifies
-            // a method for argument numbers and debug tracebacks.
-            let kind = if name.len() <= crate::chunk::MAX_SHORT_STRING {
-                "method"
-            } else {
-                "field"
-            };
-            Some((name.as_bytes(), kind))
-        }
-        Expr::Paren(inner) => symbol(env, inner),
-        _ => None,
-    }
-}
-
-// SELF encodes the method name in one byte. If it cannot fit, Lua
-// loads the key separately and reports the resulting call as a field.
-// Resolve the slot only during inspection or failure. Preserve this
-// function's own parameter and upvalue scopes when lowering its body.
-pub(super) fn uses_field(caller: Option<&super::Closure>, name: &[u8]) -> bool {
-    if name.len() > crate::chunk::MAX_SHORT_STRING {
-        return true;
-    }
-    let Some(frame) = caller.and_then(|closure| closure.compile_frame().ok()) else {
-        return false;
-    };
-    frame
-        .proto
-        .constants
-        .iter()
-        .position(|c| matches!(c,crate::chunk::Constant::Bytes(key) if key.as_slice()==name))
-        .is_some_and(|index| !crate::codegen::can_emit_self(index, name.len()))
-}
 
 // Hidden __call receivers keep their own ordinals. In a method call
 // the first argument after those receivers is self, represented by 0.
@@ -267,41 +178,6 @@ impl Lua {
         self.native_depth = initial;
         self.threads.overflow_handler = previous;
         result
-    }
-
-    pub(super) fn context(&mut self, message: String, env: &Env, expr: &Expr) -> String {
-        self.context_at(message, env, expr, None)
-    }
-
-    #[cold]
-    pub(super) fn context_at(
-        &mut self,
-        message: String,
-        env: &Env,
-        expr: &Expr,
-        line: Option<u32>,
-    ) -> String {
-        if self.test_heap.is_some() && message == "not enough memory" {
-            return message;
-        }
-        let label = symbol(env, expr).map(|(name, kind)| {
-            let kind = if kind == "method" && uses_field(env.captured.as_deref(), name) {
-                "field"
-            } else {
-                kind
-            };
-            (name, kind)
-        });
-        if self.unrecoverable()
-            && let Some(line) = line.or_else(|| super::debug::current_statement_line(env))
-        {
-            self.debug_state.source_line(line);
-        }
-        let prefix = super::debug::statement_location(env, line).or_else(|| self.error_location(0));
-        if self.native_depth == NATIVE_LIMIT - 1 && self.debug_state.overflow_site.is_none() {
-            self.debug_state.overflow_site = prefix.clone();
-        }
-        self.operand_error(prefix, message, label)
     }
 
     // A lexical label is a Lua byte string read as a C string. Keep the
@@ -513,7 +389,7 @@ impl Lua {
         }
     }
 
-    // Both engines have already published the line of the iterator call.
+    // The caller has already published the line of the iterator call.
     pub(super) fn check_iterator(&mut self, value: &Value) -> Result<(), String> {
         self.check_callable(value).map_err(|err| {
             let prefix = self.error_location(0);

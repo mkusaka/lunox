@@ -819,9 +819,7 @@ impl Frame {
     fn direct_lua_call(&self, vm: &Lua, a: usize, target: &Value) -> bool {
         let eligible = match target {
             Value::Function(id) => {
-                vm.byte_functions.contains_key(id)
-                    || vm.functions.get(*id).is_some_and(Option::is_some)
-                    || vm.threads.wrapper(*id).is_some()
+                vm.byte_functions.contains_key(id) || vm.threads.wrapper(*id).is_some()
             }
             Value::Native(
                 "pcall" | "xpcall" | "coroutine.resume" | "string.gsub" | "string.format" | "print"
@@ -1267,11 +1265,8 @@ impl Lua {
     }
 
     pub(super) fn run_register_main(&mut self, function: ByteFn, args: Values) -> Result<Values> {
-        // Bytecode frames have a function handle from entry. Debug
-        // lookups read its prototype directly. Keep root_source for a
-        // surrounding source frame whose handle is still lazy.
         let function = Rc::new(function);
-        let main = self.alloc_function(None);
+        let main = self.alloc_function();
         self.byte_functions.insert(main, function.clone());
         self.debug_state.push(Value::Function(main));
         let result = self
@@ -1994,7 +1989,7 @@ impl Lua {
                 Opcode::Closure => {
                     let proto = p.protos.get(ins.bx()).ok_or("invalid prototype")?.clone();
                     let upvalues = bind_slots(&proto.upvalues, &r.regs, self.live_upvalues(r))?;
-                    let id = self.guest_function(None)?;
+                    let id = self.guest_function()?;
                     #[cfg(all(feature = "c-host", target_os = "linux"))]
                     if self.peer.is_some() {
                         self.host_new_closure(id, upvalues.len())?;
@@ -2258,21 +2253,6 @@ assert(ok==false and line==origin and calls==2)
             );
         }
         Lua::new().run_bytecode(&dump(&proto, false)?)?;
-        Ok(())
-    }
-
-    #[test]
-    fn bytecode_entry_preserves_a_surrounding_source_label() -> Result<()> {
-        let mut vm = Lua::new();
-        vm.debug_state.root_source = Some(Rc::new(b"=outer".to_vec()));
-        vm.debug_state.push(Value::Nil);
-        let p = crate::codegen::compile_chunk(
-            b"print(debug.getinfo(1,'S').source,debug.getinfo(2,'S').source)",
-            b"=inner",
-        )?;
-        vm.run_bytecode(&dump(&p, false)?)?;
-        vm.debug_state.pop();
-        assert_eq!(vm.take_output(), b"=inner\t=outer\n");
         Ok(())
     }
 

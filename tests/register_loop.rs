@@ -71,7 +71,7 @@ fn binding_nested_calls_and_counter_aliases() -> Result<(), String> {
 }
 
 #[test]
-fn identity_stores_cross_dense_boundaries_in_both_engines() -> Result<(), String> {
+fn identity_stores_cross_dense_boundaries_in_text_and_bytecode() -> Result<(), String> {
     for range in [
         "1,9",
         "1,1024",

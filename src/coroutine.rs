@@ -1231,13 +1231,7 @@ impl Lua {
                 }
                 ByteExit::TailCall(target, mut args) => {
                     let f = if let Value::Function(id) = target {
-                        if let Some(f) = self.byte_functions.get(&id) {
-                            Some(f.clone())
-                        } else if let Some(Some(f)) = self.functions.get(id) {
-                            Some(Rc::new(f.compile_frame()?))
-                        } else {
-                            None
-                        }
+                        self.byte_functions.get(&id).cloned()
                     } else {
                         None
                     };
@@ -2181,10 +2175,7 @@ impl Lua {
     // a peer is connected. C entries do not supply a transfer mark.
     pub(super) fn transfer_resume(&mut self, id: usize, caller: super::gc::Mark) {
         let direct = match self.threads.states.get(&id) {
-            Some(State::New(Value::Function(f))) => {
-                self.byte_functions.contains_key(f)
-                    || self.functions.get(*f).is_some_and(Option::is_some)
-            }
+            Some(State::New(Value::Function(f))) => self.byte_functions.contains_key(f),
             Some(State::Suspended(stack)) => {
                 matches!(stack.last(), Some(Activation::Lua(frame)) if !frame.paused_hook())
             }
@@ -2326,7 +2317,7 @@ impl Lua {
                 self.threads.next = self.threads.next.checked_add(1).ok_or("too many threads")?;
                 let id = self.threads.next;
                 let result = if name == "coroutine.wrap" {
-                    Value::Function(self.guest_function(None)?)
+                    Value::Function(self.guest_function()?)
                 } else {
                     Value::Thread(id)
                 };

@@ -2732,7 +2732,7 @@ impl Lua {
                     .drain(base..)
                     .map(|v| Rc::new(RefCell::new(v)))
                     .collect();
-                let id = self.alloc_function(None);
+                let id = self.alloc_function();
                 self.callbacks.insert(id, Callback::Peer(a));
                 self.callback_slots.insert(id, slots);
                 s.values.push(Function(id));

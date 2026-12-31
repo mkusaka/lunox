@@ -3,7 +3,6 @@
 use super::{Key, Lua, Result, Value, Values, at, test_api::Dispatch};
 use crate::chunk::{Constant, Proto};
 use crate::opcode::{Instruction, NAMES};
-use std::rc::Rc;
 
 static INSPECTION: Dispatch = Dispatch {
     native: Lua::inspection_api,
@@ -12,8 +11,7 @@ static INSPECTION: Dispatch = Dispatch {
 
 impl Lua {
     /// Install a test-only global `T` with `listcode`, `listk`, and `limits`.
-    /// For tree closures the inspected prototype is what `string.dump` would emit.
-    /// Loaded bytecode is inspected directly, including any stripped debug data.
+    /// Prototypes are inspected directly, including any stripped debug data.
     pub fn enable_test_inspection(&mut self) -> Result<()> {
         let table = self.guest_table()?;
         for (field, name) in [
@@ -64,16 +62,11 @@ impl Lua {
         let Value::Function(id) = arg else {
             return Err("Lua function expected".into());
         };
-        let function = if let Some(f) = self.byte_functions.get(&id) {
-            f.clone()
-        } else {
-            let closure = self
-                .functions
-                .get(id)
-                .and_then(Option::as_ref)
-                .ok_or("Lua function expected")?;
-            Rc::new(closure.compile_frame()?)
-        };
+        let function = self
+            .byte_functions
+            .get(&id)
+            .cloned()
+            .ok_or("Lua function expected")?;
         let p = &function.proto;
         let table = self.guest_table()?;
         if name == "T.listcode" {

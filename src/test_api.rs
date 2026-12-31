@@ -1,8 +1,6 @@
 //! Explicitly enabled interpreter for the stack programs in Lua's ltests.c.
 //! Pointer tokens identify guest objects and never expose host addresses.
-use super::{
-    Flow, Key, Lua, Result, Value, Values, at, bytes, render, table_id, test_stack::ApiStack,
-};
+use super::{Key, Lua, Result, Value, Values, at, bytes, render, table_id, test_stack::ApiStack};
 use crate::stdlib::{as_float, integer};
 use Value::*;
 use std::{cell::RefCell, rc::Rc};
@@ -403,10 +401,7 @@ impl ApiContinuation {
 
     fn finish(self, lua: &mut Lua, result: Result<Values>) -> Result<Values> {
         let closing = self.close.into_iter().map(|(_, v)| v).collect();
-        match lua.close_scope(closing, result.map(Flow::Return))? {
-            Flow::Return(values) => Ok(values),
-            _ => Err("invalid return".into()),
-        }
+        lua.close_scope(closing, result)
     }
 
     fn into_active(self, _lua: &mut Lua) -> Self {
@@ -703,7 +698,7 @@ impl Lua {
         if upvalues.len() > 255 {
             return Err("too many upvalues".into());
         }
-        let id = self.guest_function(None)?;
+        let id = self.guest_function()?;
         self.callback_slots.insert(
             id,
             upvalues
@@ -802,10 +797,7 @@ impl Lua {
             result = Err("attempt to call a nil value (metamethod 'close')".into());
         }
         let closing = close.into_iter().map(|(_, v)| v).collect();
-        match self.close_scope(closing, result.map(Flow::Return))? {
-            Flow::Return(values) => Ok(values),
-            _ => Err("invalid return".into()),
-        }
+        self.close_scope(closing, result)
     }
     pub(super) fn is_host_callable(&self, value: &Value) -> bool {
         match value {
@@ -897,7 +889,7 @@ impl Lua {
                 }
                 while close.last().is_some_and(|(n, _)| *n > s.top()) {
                     let (_, v) = close.pop().ok_or("no closing slot")?;
-                    self.close_scope(vec![v], Ok(Flow::Return(vec![])))?;
+                    self.close_scope(vec![v], Ok(vec![]))?;
                 }
                 continue;
             }
@@ -1112,7 +1104,7 @@ impl Lua {
                     if k != n {
                         return Err("invalid closing slot".into());
                     }
-                    self.close_scope(vec![v], Ok(Flow::Return(vec![])))?;
+                    self.close_scope(vec![v], Ok(vec![]))?;
                     s.put(n, Nil)?;
                     continue;
                 }

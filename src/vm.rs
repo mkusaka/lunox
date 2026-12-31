@@ -1,5 +1,5 @@
-//! Tree execution, lexical environments and Lua's adjustment of result lists.
-use crate::compiler::{Block, Expr, Stmt};
+//! Interpreter state, native libraries and Lua's adjustment of result lists.
+use crate::compiler::Block;
 use crate::ops::{binary, render, truth, unary};
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
@@ -154,18 +154,12 @@ impl Key {
 
 type Result<T> = std::result::Result<T, String>;
 type Values = Vec<Value>;
-#[path = "integer_body.rs"]
-mod integer_body;
 #[path = "interactive.rs"]
 mod interactive;
-#[path = "scope.rs"]
-mod scope;
 #[path = "source_labels.rs"]
 mod source_labels;
 #[path = "storage.rs"]
 mod storage;
-#[path = "string_call.rs"]
-mod string_call;
 #[path = "test_memory.rs"]
 mod test_memory;
 use storage::Table;
@@ -420,117 +414,6 @@ mod host_lifetime;
 #[cfg(any(feature = "c-host", kani, test))]
 #[path = "host_number.rs"]
 mod host_number;
-#[derive(Clone, Default)]
-enum Varargs {
-    #[default]
-    None,
-    Hidden(Option<locals::Extra>),
-    Named(Slot),
-}
-
-#[derive(Clone, Default)]
-struct Env {
-    // Only compare statement identities. Resolve line numbers lazily on errors.
-    statement: usize,
-    closing: bool,
-    bindings: locals::Bindings,
-    // Compare slot identity with the declaring closure to distinguish
-    // captures from same-named locals introduced in the current frame.
-    captured: Option<Rc<Closure>>,
-    owner: Option<usize>,
-    locals: scope::Scope,
-    varargs: Varargs,
-}
-
-impl Env {
-    fn active_owner(&self, vm: &Lua) -> Option<usize> {
-        if let Some(id) = self.owner {
-            return Some(id);
-        }
-        // debug.getinfo materializes the main chunk handle lazily.
-        let Value::Function(id) = vm.debug_state.stack.first()? else {
-            return None;
-        };
-        Rc::ptr_eq(self.captured.as_ref()?, vm.debug_state.root_chunk.as_ref()?).then_some(*id)
-    }
-
-    fn rebound<'a>(&self, vm: &'a Lua) -> Option<&'a Closure> {
-        if vm.upvalue_ids.joined.is_empty() {
-            return None;
-        }
-        let current = vm.functions.get(self.active_owner(vm)?)?.as_ref()?;
-        (!Rc::ptr_eq(current, self.captured.as_ref()?)).then_some(current)
-    }
-
-    fn captured_slot(&self, name: &str, slot: &Slot) -> bool {
-        self.captured
-            .as_ref()
-            .and_then(|closure| closure.locals.get(name))
-            .is_some_and(|outer| Rc::ptr_eq(outer, slot))
-    }
-
-    fn resolve<'a>(&self, vm: &'a Lua, name: &str, slot: &'a Slot) -> &'a Slot {
-        // Local shadows and closures created before the join retain their
-        // original cell. Only the joining closure follows its new binding.
-        if let Some(current) = self.rebound(vm)
-            && self.captured_slot(name, slot)
-            && let Some(replacement) = current.locals.get(name)
-        {
-            return replacement;
-        }
-        slot
-    }
-
-    fn hidden_argument(&self, name: &str) -> bool {
-        let Some(f) = &self.captured else {
-            return false;
-        };
-        f.indexed_only
-            && f.variadic.as_deref() == Some(name)
-            && (!self.locals.contains_key(name)
-                || !self
-                    .bindings
-                    .iter()
-                    .skip(f.params.len() + 1)
-                    .any(|(local, _)| local.as_ref() == name))
-    }
-
-    fn save_field(&self, captured: bool, key: &[u8]) -> bool {
-        let wide = captured
-            && key.len() <= crate::chunk::MAX_SHORT_STRING
-            && self
-                .captured
-                .as_ref()
-                .is_some_and(|frame| frame.wide_field(key));
-        save_environment(captured, key.len(), wide)
-    }
-
-    fn globals(&self, vm: &Lua) -> Value {
-        self.resolve(vm, "_ENV", &self.locals["_ENV"])
-            .borrow()
-            .clone()
-    }
-
-    fn bind(&mut self, name: &str, value: Value) {
-        let slot = Rc::new(RefCell::new(value));
-        // Share the spelling across debug bindings, lexical scopes and
-        // captured maps. Shadowing still creates an independent cell.
-        let name: Rc<str> = Rc::from(name);
-        Rc::make_mut(&mut self.bindings).push((name.clone(), slot.clone()));
-        self.locals.insert(name, slot);
-    }
-}
-
-#[derive(Clone)]
-struct Closure {
-    identifiers: crate::compiler::Identifiers,
-    lines: crate::compiler::FunctionLines,
-    indexed_only: bool,
-    params: Vec<String>,
-    variadic: Option<String>,
-    body: Block,
-    locals: scope::Scope,
-}
 
 // The native API can hand off a concrete value. Lua locals remain
 // mutable through the debugger until each individual close is invoked.
@@ -576,83 +459,6 @@ impl CloseTarget for Slot {
             *target = Rc::new(RefCell::new(value));
         }
     }
-}
-
-enum Operand {
-    Live(Slot),
-    Captured(Rc<str>, Slot),
-    Saved(Value),
-    // Absolute index in the current assignment's operand suffix.
-    Staged(usize),
-}
-
-// Lua protects an earlier indexed operand only for the same lexical
-// location. Joined captures can share a cell without sharing an index.
-fn assignment_conflict(operand: &Operand, written: &Slot, upvalue: Option<&str>) -> bool {
-    match (operand, upvalue) {
-        (Operand::Live(slot), None) => Rc::ptr_eq(slot, written),
-        (Operand::Captured(label, _), Some(name)) => label.as_ref() == name,
-        _ => false,
-    }
-}
-
-// Pending operands are addressed by position, not a reference into the
-// vector. Nested calls may grow it, but remove only their own suffix.
-fn push_pending(slots: &mut Vec<(usize, Value)>, depth: usize, value: Value) -> usize {
-    let index = slots.len();
-    slots.push((depth, value));
-    index
-}
-
-impl Operand {
-    fn protect(&mut self, written: &Slot, upvalue: Option<&str>, index: usize) -> bool {
-        if assignment_conflict(self, written, upvalue) {
-            *self = Self::Staged(index);
-            true
-        } else {
-            false
-        }
-    }
-
-    fn read(self, vm: &Lua, env: &Env) -> Value {
-        match self {
-            Self::Captured(name, slot) => env.resolve(vm, &name, &slot).borrow().clone(),
-            Self::Live(slot) => slot.borrow().clone(),
-            Self::Saved(value) => value,
-            Self::Staged(index) => vm.debug_state.operands[index].1.clone(),
-        }
-    }
-}
-
-// SETTABUP needs a short name at an encodable constant index. Otherwise
-// Lua loads a captured receiver into a register before evaluating the
-// RHS. A local receiver already occupies a register and stays live.
-fn save_environment(captured: bool, length: usize, wide: bool) -> bool {
-    captured && (length > crate::chunk::MAX_SHORT_STRING || wide)
-}
-
-// The key can be implicit or occupy one register. A captured receiver
-// needs its own preceding register only for the latter case.
-fn global_start(end: usize, captured: bool, wide: bool) -> Option<usize> {
-    if wide {
-        end.checked_sub(if captured { 2 } else { 1 })
-    } else {
-        Some(end)
-    }
-}
-
-enum Target {
-    Local(Slot),
-    Field(Operand, Operand),
-}
-
-enum Flow {
-    Goto(String),
-    Continue,
-    Break,
-    Return(Values),
-    Returning(Box<locals::Returning>),
-    TailCall(Value, Values),
 }
 
 // Only the initial dispatch can reuse roots from the caller.
@@ -725,10 +531,6 @@ fn vararg_count(n: i64, wanted: Option<usize>) -> Option<usize> {
         Some(limit) if limit < count => Some(limit),
         _ => Some(count),
     }
-}
-
-fn vararg_width(total: usize, prefix: usize) -> usize {
-    total.saturating_sub(prefix)
 }
 
 fn vararg_space(used: usize, count: usize) -> bool {
@@ -883,7 +685,8 @@ pub struct Lua {
     initial_globals: storage::Globals,
     metatables: std::cell::LazyCell<HashMap<usize, usize>>,
     primitive_metatables: [Option<usize>; 7],
-    functions: Vec<Option<Rc<Closure>>>,
+    // Allocated function handles, including those on the free list.
+    functions: usize,
     callbacks: DeferredMap<usize, Callback>,
     api_ids: Option<Box<test_api::Identities>>,
     api_closures: DeferredMap<usize, bool>,
@@ -976,7 +779,7 @@ impl Lua {
             tables: Vec::with_capacity(32),
             metatables: std::cell::LazyCell::new(|| HashMap::from(STREAMS)),
             primitive_metatables,
-            functions: Vec::new(),
+            functions: 0,
             callbacks: DeferredMap::default(),
             api_ids: None,
             api_closures: DeferredMap::default(),
@@ -1138,20 +941,17 @@ impl Lua {
     where
         F: Fn(&[Value]) -> Result<Values> + 'static,
     {
-        let id = self.alloc_function(None);
+        let id = self.alloc_function();
         self.callbacks
             .insert(id, Callback::Rust(Box::new(callback)));
         self.set(0, Key::bytes(name.as_bytes().to_vec()), Value::Function(id));
     }
 
-    fn alloc_function(&mut self, closure: Option<Rc<Closure>>) -> usize {
-        if let Some(id) = self.free_functions.pop() {
-            self.functions[id] = closure;
-            id
-        } else {
-            self.functions.push(closure);
-            self.functions.len() - 1
-        }
+    fn alloc_function(&mut self) -> usize {
+        self.free_functions.pop().unwrap_or_else(|| {
+            self.functions += 1;
+            self.functions - 1
+        })
     }
 
     /// Set the global arg table. The script name occupies index zero.
@@ -1242,7 +1042,7 @@ impl Lua {
 
     fn run_source_values(&mut self, source: &[u8], args: Values, name: &[u8]) -> Result<Values> {
         let label = Rc::new(name.to_vec());
-        let (body, (lines, identifiers), _, _) = crate::compiler::parse_bounded(
+        let (body, (lines, identifiers), _) = crate::compiler::parse_bounded(
             source,
             Some(label.clone()),
             false,
@@ -1255,41 +1055,8 @@ impl Lua {
                 message
             }
         })?;
-        if cfg!(not(feature = "tree-source")) {
-            let main = Self::lower_source(&body, &lines, &identifiers, &label, Value::Table(0))?;
-            return self.run_register_main(main, args);
-        }
-        let mut env = Env {
-            statement: 0,
-            closing: false,
-            bindings: self.debug_state.initial_bindings(0),
-            captured: None,
-            owner: None,
-            locals: scope::Scope::environment(Value::Table(0)),
-            varargs: Varargs::Hidden(locals::shared_extra(args)),
-        };
-        let previous = self.debug_state.root_source.replace(label);
-        let chunk = Rc::new(Closure {
-            identifiers,
-            lines,
-            body,
-            params: Vec::new(),
-            indexed_only: false,
-            variadic: Some(String::new()),
-            locals: env.locals.clone(),
-        });
-        env.captured = Some(chunk.clone());
-        self.debug_state.root_chunk = Some(chunk.clone());
-        self.debug_state.push(Value::Nil);
-        let result = self
-            .execute(&mut env, &chunk.body)
-            .map_err(|err| self.command_error(err));
-        self.debug_state.pop();
-        self.debug_state.root_chunk = None;
-        self.debug_state.root_source = previous;
-        self.collect_after_chunk(result.as_deref().unwrap_or_default());
-        self.check_exit()?;
-        result
+        let main = Self::lower_source(&body, &lines, &identifiers, &label, Value::Table(0))?;
+        self.run_register_main(main, args)
     }
 
     pub fn take_output(&mut self) -> Vec<u8> {
@@ -1354,13 +1121,8 @@ impl Lua {
         Ok(id)
     }
 
-    fn guest_function(&mut self, closure: Option<Rc<Closure>>) -> Result<usize> {
-        self.test_alloc(size_of::<Closure>())?;
-        if self.free_functions.is_empty() {
-            self.functions
-                .try_reserve(1)
-                .map_err(|_| "not enough memory")?;
-        }
+    fn guest_function(&mut self) -> Result<usize> {
+        self.test_alloc(test_memory::FUNCTION_BYTES)?;
         if let Some(count) = &mut self.function_budget {
             *count = count
                 .checked_sub(1)
@@ -1374,7 +1136,7 @@ impl Lua {
         if self.peer.is_some() {
             self.collector.recent_slots.clear();
         }
-        Ok(self.alloc_function(closure))
+        Ok(self.alloc_function())
     }
 
     /// Limit remaining evaluation steps. Setting a new budget resets the counter.
@@ -1520,407 +1282,6 @@ impl Lua {
         sparse_border(table)
     }
 
-    // Locals stay in a register until the operation reads them. A direct
-    // table upvalue can also stay live until its key is evaluated. Parentheses
-    // force an upvalue into a temporary, but do not copy a local.
-    fn operand(&mut self, env: &Env, expr: &Expr, upfield: bool) -> Result<Operand> {
-        let mut inner = expr;
-        let mut parens = 0;
-        while let Expr::Paren(value) = inner {
-            inner = value;
-            parens += 1;
-        }
-        if let Expr::Var(name) = inner
-            && let Some((label, slot)) = env.locals.get_key_value(name.as_str())
-        {
-            let captured = env.captured_slot(name, slot);
-            if (upfield && parens == 0) || !captured {
-                for _ in 0..=parens {
-                    self.tick()?;
-                }
-                if self.depth + parens >= self.expression_depth_limit() {
-                    return Err("C stack overflow".into());
-                }
-                return Ok(if captured {
-                    Operand::Captured(label.clone(), slot.clone())
-                } else {
-                    Operand::Live(slot.clone())
-                });
-            }
-        }
-        if matches!(inner, Expr::Binary("and" | "or", ..) | Expr::Chain(..))
-            && let Expr::Var(name) = inner.fallthrough_operand()
-            && let Some(slot) = env.locals.get(name)
-            && !env.captured_slot(name, slot)
-        {
-            // Evaluate the original syntax for fuel, hooks and stack checks.
-            // Only the register is live, not a copy of its previous value.
-            let mark = self.roots.mark();
-            let result = self.one(env, expr);
-            self.roots.restore(mark);
-            result?;
-            return Ok(Operand::Live(slot.clone()));
-        }
-        Ok(Operand::Saved(self.one(env, expr)?))
-    }
-
-    // Even a bare global can enter guest code via _ENV.__index. Skip
-    // the editable prefix only for expressions with no implicit callback.
-    fn assignment_call(env: &Env, expr: &Expr) -> bool {
-        match expr.unparen() {
-            Expr::Nil
-            | Expr::Bool(_)
-            | Expr::Int(_)
-            | Expr::Float(_)
-            | Expr::Bytes(_)
-            | Expr::Vararg => false,
-            Expr::Var(name) => !env.locals.contains_key(name.as_str()),
-            _ => true,
-        }
-    }
-
-    fn target(&mut self, env: &Env, expr: &Expr) -> Result<Target> {
-        match expr {
-            Expr::Var(name) => {
-                if let Some(slot) = env.locals.get(name.as_str()) {
-                    return Ok(Target::Local(slot.clone()));
-                }
-                Ok(Target::Field(
-                    {
-                        let (label, slot) = env
-                            .locals
-                            .get_key_value("_ENV")
-                            .ok_or("missing environment")?;
-                        let captured = env.captured_slot("_ENV", slot);
-                        if env.save_field(captured, name.as_bytes()) {
-                            let receiver = env.globals(self);
-                            self.roots.value(&receiver);
-                            Operand::Saved(receiver)
-                        } else if captured {
-                            Operand::Captured(label.clone(), slot.clone())
-                        } else {
-                            Operand::Live(slot.clone())
-                        }
-                    },
-                    Operand::Saved(bytes(name)),
-                ))
-            }
-            Expr::Index(base, key) => {
-                let mark = self.roots.mark();
-                let mut table = self.operand(env, base, true)?;
-                let index = if let Operand::Saved(value) = &mut table
-                    && Self::assignment_call(env, key)
-                {
-                    let start = self.stage_operands(Some(value), &mut [], mark);
-                    let result = self.operand(env, key, false);
-                    if result.is_err() {
-                        self.capture_operands();
-                    }
-                    self.restore_operands(start, Some(value), &mut []);
-                    result?
-                } else {
-                    self.operand(env, key, false)?
-                };
-                // Without SETTABUP, a captured table is loaded after the key
-                // and before the RHS. A local table remains live for the store.
-                if matches!(base.as_ref(), Expr::Var(_))
-                    && matches!(table, Operand::Captured(..))
-                    && !matches!(key.fallthrough_operand(), Expr::Bytes(s) if !env.save_field(true, s))
-                {
-                    let value = table.read(self, env);
-                    self.roots.value(&value);
-                    table = Operand::Saved(value);
-                }
-                Ok(Target::Field(table, index))
-            }
-            _ => Err("assignment target expected".into()),
-        }
-    }
-
-    fn destination<'a>(&'a self, env: &Env, expr: &Expr, slot: &'a Slot) -> &'a Slot {
-        if let Expr::Var(name) = expr {
-            env.resolve(self, name, slot)
-        } else {
-            slot
-        }
-    }
-
-    // Only saved registers belong to the temporary prefix. Locals are
-    // already visible and inline integer and field keys have no slot.
-    fn field_prefix<T>(
-        env: &Env,
-        target: &Expr,
-        receiver: Option<T>,
-        index: Option<T>,
-    ) -> (Option<T>, Option<T>) {
-        let (stored, key_first) = match target {
-            Expr::Index(base, index) => {
-                let index = index.fallthrough_operand();
-                let stored = match index {
-                    Expr::Bytes(s) => env.save_field(true, s),
-                    _ => index.immediate_key().is_none(),
-                };
-                let captured =
-                    matches!(base.as_ref(), Expr::Var(n) if env.locals.contains_key(n.as_str()));
-                (stored, captured && !index.deferred_key())
-            }
-            Expr::Var(name) => (env.save_field(true, name.as_bytes()), false),
-            _ => return (None, None),
-        };
-        let index = if stored { index } else { None };
-        if key_first {
-            (index, receiver)
-        } else {
-            (receiver, index)
-        }
-    }
-
-    fn field_value(
-        &mut self,
-        env: &Env,
-        target: &Expr,
-        rhs: &Expr,
-        table: &mut Operand,
-        key: &mut Operand,
-        mark: gc::Mark,
-    ) -> Result<Value> {
-        if !Self::assignment_call(env, rhs) {
-            return self.one(env, rhs);
-        }
-        let receiver = match table {
-            Operand::Saved(v) => Some(v),
-            _ => None,
-        };
-        let index = match key {
-            Operand::Saved(v) => Some(v),
-            _ => None,
-        };
-        let (first, last) = Self::field_prefix(env, target, receiver, index);
-        let tail = match last {
-            Some(v) => std::slice::from_mut(v),
-            None => &mut [],
-        };
-        if first.is_none() && tail.is_empty() {
-            return self.one(env, rhs);
-        }
-        let values = self.nested_argument(env, rhs, first, tail, mark)?;
-        Ok(values.into_iter().next().unwrap_or(Value::Nil))
-    }
-
-    // A redirected setter receives the final table, but the caller's
-    // copied receiver is still the originally evaluated table.
-    #[cold]
-    fn setter_slots(
-        env: &Env,
-        target: &Expr,
-        rhs: &Expr,
-        receiver: Option<Value>,
-        saved_key: bool,
-        args: &[Value],
-    ) -> Values {
-        let index = saved_key.then(|| at(args, 1));
-        let (first, last) = Self::field_prefix(env, target, receiver, index);
-        let mut slots = Vec::with_capacity(3);
-        slots.extend(first);
-        slots.extend(last);
-        if Self::source_temporary(env, rhs) {
-            slots.push(at(args, 2));
-        }
-        slots
-    }
-
-    fn assignment(&mut self, env: &Env, targets: &[Expr], exprs: &[Expr]) -> Result<()> {
-        // One store has no later assignment that could invalidate its
-        // target. Evaluate the target first and adjust the RHS to one value.
-        if let ([target], [rhs]) = (targets, exprs) {
-            let mark = self.roots.mark();
-            match self.target(env, target)? {
-                Target::Local(slot) => {
-                    // The live binding is rooted by this frame or its
-                    // owner. A join in the RHS can release the old cell.
-                    let value = self.one(env, rhs)?;
-                    self.destination(env, target, &slot).replace(value);
-                }
-                Target::Field(mut base, mut key) => {
-                    let value = self.field_value(env, target, rhs, &mut base, &mut key, mark)?;
-                    let receiver = match &base {
-                        Operand::Saved(v) => Some(v.clone()),
-                        _ => None,
-                    };
-                    let saved_key = matches!(key, Operand::Saved(_));
-                    let operation = self
-                        .assign_op(base.read(self, env), key.read(self, env), value)
-                        .map_err(|err| match target {
-                            Expr::Index(base, _) => self.context(err, env, base),
-                            _ => err,
-                        })?;
-                    if let meta::Operation::Call(_, args, _) = &operation {
-                        let mut slots =
-                            Self::setter_slots(env, target, rhs, receiver, saved_key, args);
-                        let start = self.stage_operands(None, &mut slots, mark);
-                        let result = operation.finish(self);
-                        if result.is_err() {
-                            self.capture_operands();
-                        }
-                        self.restore_operands(start, None, &mut slots);
-                        result?;
-                    }
-                }
-            }
-            return Ok(());
-        }
-        // The places and their absolute slot indices are scoped to
-        // assign_many. Nested evaluations drain only their own suffix.
-        let start = self.debug_state.operands.len();
-        let result = self.assign_many(env, targets, exprs);
-        if result.is_err() {
-            self.capture_operands();
-        }
-        self.debug_state.operands.truncate(start);
-        result
-    }
-
-    fn assign_many(&mut self, env: &Env, targets: &[Expr], exprs: &[Expr]) -> Result<()> {
-        let mut places = Vec::with_capacity(targets.len());
-        let depth = self.debug_state.stack.len();
-        let mark = self.roots.mark();
-        for expr in targets {
-            let mut place = self.target(env, expr)?;
-            if let Target::Field(base, key) = &mut place {
-                let (first, last) = Self::field_prefix(env, expr, Some(base), Some(key));
-                let slots = &mut self.debug_state.operands;
-                for operand in first.into_iter().chain(last) {
-                    if let Operand::Saved(value) = operand {
-                        let index =
-                            push_pending(slots, depth, std::mem::replace(value, Value::Nil));
-                        *operand = Operand::Staged(index);
-                    }
-                }
-                self.roots.restore(mark);
-            }
-            // Stores run right to left. For t[i], i = f(), g(), capture
-            // the original i before evaluating either right-hand expression.
-            if let (Target::Local(written), Expr::Var(name)) = (&place, expr)
-                && !places.is_empty()
-            {
-                let upvalue = env.captured_slot(name, written).then_some(name.as_str());
-                let written = env.resolve(self, name, written).clone();
-                let index = self.debug_state.operands.len();
-                let mut saved = false;
-                for earlier in &mut places {
-                    if let Target::Field(base, key) = earlier {
-                        saved |= base.protect(&written, upvalue, index);
-                        saved |= key.protect(&written, upvalue, index);
-                    }
-                }
-                if saved {
-                    // One MOVE or GETUPVAL protects every alias.
-                    let position = push_pending(
-                        &mut self.debug_state.operands,
-                        depth,
-                        written.borrow().clone(),
-                    );
-                    debug_assert_eq!(position, index);
-                }
-            }
-            places.push(place);
-        }
-        let rhs = self.roots.mark();
-        let mut values = self.fixed_list(env, exprs, targets.len())?;
-        for (i, place) in places.into_iter().enumerate().rev() {
-            let value = at(&values, i);
-            match place {
-                Target::Local(slot) => {
-                    self.destination(env, &targets[i], &slot).replace(value);
-                }
-                Target::Field(base, key) => {
-                    let operation = self
-                        .assign_op(base.read(self, env), key.read(self, env), value)
-                        .map_err(|err| match &targets[i] {
-                            Expr::Index(base, _) => self.context(err, env, base),
-                            _ => err,
-                        })?;
-                    if matches!(operation, meta::Operation::Call(..)) {
-                        // The setter receives a copy of this value, but it can
-                        // still edit earlier register slots before their turn.
-                        values.resize(targets.len(), Value::Nil);
-                        let start = self.stage_operands(None, &mut values, rhs);
-                        let result = operation.finish(self);
-                        if result.is_err() {
-                            self.capture_operands();
-                        }
-                        self.restore_operands(start, None, &mut values);
-                        result?;
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn declare_globals(&mut self, env: &Env, names: &[String], exprs: &[Expr]) -> Result<()> {
-        let captured = env.captured_slot("_ENV", &env.locals["_ENV"]);
-        let depth = self.debug_state.stack.len();
-        let mut wide = false;
-        // Prepare independent destinations before evaluating the RHS.
-        // Callbacks can edit each saved receiver and key separately.
-        for name in names {
-            wide = env.save_field(true, name.as_bytes());
-            if wide {
-                if captured {
-                    let receiver = env.globals(self);
-                    push_pending(&mut self.debug_state.operands, depth, receiver);
-                }
-                push_pending(&mut self.debug_state.operands, depth, bytes(name));
-            }
-        }
-        let mark = self.roots.mark();
-        let mut values = self.fixed_list(env, exprs, names.len())?;
-        values.truncate(names.len());
-        let first = self.stage_operands(None, &mut values, mark);
-        // Each lookup starts immediately after its pending value. Only
-        // the rightmost wide check can need an extra slot above the list.
-        let limit = first + names.len() + 1 + usize::from(captured && wide);
-        self.debug_state.operands.resize(limit, (depth, Value::Nil));
-        let mut end = first;
-        for (i, name) in names.iter().enumerate().rev() {
-            let wide = env.save_field(true, name.as_bytes());
-            end = global_start(end, captured, wide).ok_or("invalid global destination")?;
-            let temp = first + i + 1;
-            let check = env.globals(self);
-            let key = bytes(name);
-            if wide {
-                if captured {
-                    self.debug_state.operands[temp].1 = check.clone();
-                }
-                self.debug_state.operands[temp + usize::from(captured)].1 = key.clone();
-            }
-            let found = self
-                .lookup_op(check, key.clone())
-                .map_err(|err| self.context(err, env, &Expr::Nil))?
-                .finish(self)?;
-            self.debug_state.operands[temp].1 = found;
-            if self.debug_state.operands[temp].1 != Value::Nil {
-                let message = format!("global '{name}' already defined");
-                return Err(self.context(message, env, &Expr::Nil));
-            }
-            let slots = &self.debug_state.operands;
-            let receiver = if captured && wide {
-                slots[end].1.clone()
-            } else {
-                env.globals(self)
-            };
-            let key = if wide {
-                slots[end + usize::from(captured)].1.clone()
-            } else {
-                key
-            };
-            let value = slots[first + i].1.clone();
-            self.assign_op(receiver, key, value)?.finish(self)?;
-        }
-        Ok(())
-    }
-
     // Select can read directly from an open list. Only a suffix entirely
     // available in the borrowed tail is eligible. Invalid indices and
     // conversions must run the ordinary native error path.
@@ -1939,230 +1300,13 @@ impl Lua {
         }
     }
 
-    fn list(&mut self, env: &Env, exprs: &[Expr]) -> Result<Values> {
-        self.argument_list(env, exprs, None, None, self.roots.mark())
-    }
-
-    // Like a fixed-width VARARG instruction, only probe as many raw
-    // entries as there are remaining destinations. Even zero validates n.
-    fn fixed_list(&mut self, env: &Env, exprs: &[Expr], count: usize) -> Result<Values> {
-        let Some((last @ Expr::Vararg, prefix)) = exprs.split_last() else {
-            return self.list(env, exprs);
-        };
-        let wanted = Some(vararg_width(count, prefix.len()));
-        if prefix.is_empty() {
-            return self.eval_width(env, last, wanted);
-        }
-        let mut out = Vec::with_capacity(count.max(prefix.len()));
-        let base = self.roots.mark();
-        for expr in prefix {
-            let value = self.scalar_argument(env, expr, None, &mut out, base)?;
-            out.push(value);
-        }
-        out.extend(self.eval_width(env, last, wanted)?);
-        Ok(out)
-    }
-
-    // A nested call can inspect or replace the target, receiver and any
-    // earlier arguments. Store them once, in register order, in the
-    // thread's reusable operand stack. Only the editable copies stay live.
-    fn stage_operands(
-        &mut self,
-        target: Option<&mut Value>,
-        values: &mut [Value],
-        base: gc::Mark,
-    ) -> usize {
-        let depth = self.debug_state.stack.len();
-        let slots = &mut self.debug_state.operands;
-        let start = slots.len();
-        for value in target.into_iter().chain(values) {
-            slots.push((depth, std::mem::replace(value, Value::Nil)));
-        }
-        self.roots.restore(base);
-        start
-    }
-
-    fn restore_operands(&mut self, start: usize, target: Option<&mut Value>, values: &mut [Value]) {
-        let saved = self.debug_state.operands.drain(start..);
-        for (slot, (_, value)) in target.into_iter().chain(values).zip(saved) {
-            self.roots.value(&value);
-            *slot = value;
-        }
-    }
-
-    #[cold]
-    fn capture_operands(&mut self) {
-        if self.unrecoverable() || (self.debug_state.failed.is_some() && self.captures_failures()) {
-            let state = &mut self.debug_state;
-            if let Some(frame) = state.locals.last_mut() {
-                frame.preserve_operands(&state.operands, state.stack.len());
-            }
-        }
-    }
-
-    fn nested_argument(
-        &mut self,
-        env: &Env,
-        expr: &Expr,
-        mut target: Option<&mut Value>,
-        earlier: &mut [Value],
-        base: gc::Mark,
-    ) -> Result<Values> {
-        let start = self.stage_operands(target.as_deref_mut(), earlier, base);
-        let event = if self.debug_state.hook_enabled
-            && let Expr::Call(_, _, line) | Expr::Method(_, _, _, line) = expr
-        {
-            self.expression_hook(*line)
-        } else {
-            Ok(())
-        };
-        let result = event.and_then(|()| self.eval(env, expr));
-        if result.is_err() {
-            self.capture_operands();
-        }
-        self.restore_operands(start, target, earlier);
-        result
-    }
-
-    // A line hook can read or rewrite every operand already evaluated.
-    // Restore the prefix even when the hook throws.
-    fn operand_line(
-        &mut self,
-        line: u32,
-        mut target: Option<&mut Value>,
-        values: &mut [Value],
-        base: gc::Mark,
-    ) -> Result<()> {
-        if !self.debug_state.operand_event(line) {
-            return Ok(());
-        }
-        let start = self.stage_operands(target.as_deref_mut(), values, base);
-        let result = self.expression_hook(line);
-        if result.is_err() {
-            self.capture_operands();
-        }
-        self.restore_operands(start, target, values);
-        result
-    }
-
-    fn argument_call(expr: &Expr) -> bool {
-        Self::may_call(expr, 4)
-    }
-
-    fn constructor_call(fields: &[(Option<Expr>, Expr)]) -> bool {
-        Self::fields_call(fields, 4)
-    }
-
-    fn fields_call(fields: &[(Option<Expr>, Expr)], depth: u8) -> bool {
-        fields.iter().any(|(key, value)| {
-            key.as_ref().is_some_and(|k| Self::may_call(k, depth)) || Self::may_call(value, depth)
-        })
-    }
-
-    // Bound repeated inspection of a deeply nested expression. Beyond
-    // the lookahead we keep the prefix visible unconditionally.
-    fn may_call(mut expr: &Expr, depth: u8) -> bool {
-        while let Expr::Paren(inner) | Expr::Unary("not", inner) = expr {
-            expr = inner;
-        }
-        let Some(next) = depth.checked_sub(1) else {
-            return true;
-        };
-        match expr {
-            Expr::Table(fields) => Self::fields_call(fields, next),
-            Expr::Binary("and" | "or", a, b, _) => {
-                Self::may_call(a, next) || Self::may_call(b, next)
-            }
-            // These operations can dispatch a metamethod even when
-            // every operand is a simple local.
-            Expr::Call(..)
-            | Expr::Method(..)
-            | Expr::Concat(..)
-            | Expr::Unary(..)
-            | Expr::Index(..)
-            | Expr::Binary(..)
-            | Expr::Chain(..) => true,
-            _ => false,
-        }
-    }
-
-    fn scalar_argument(
-        &mut self,
-        env: &Env,
-        expr: &Expr,
-        target: Option<&mut Value>,
-        earlier: &mut [Value],
-        base: gc::Mark,
-    ) -> Result<Value> {
-        if (target.is_some() || !earlier.is_empty()) && Self::argument_call(expr) {
-            let values = self.nested_argument(env, expr, target, earlier, base)?;
-            Ok(values.into_iter().next().unwrap_or(Value::Nil))
-        } else {
-            self.one(env, expr)
-        }
-    }
-
-    fn argument_list(
-        &mut self,
-        env: &Env,
-        exprs: &[Expr],
-        receiver: Option<Value>,
-        mut target: Option<&mut Value>,
-        base: gc::Mark,
-    ) -> Result<Values> {
-        // Only calls and varargs expand. Other expressions can write a
-        // single value into the argument list without a temporary Vec.
-        let open = matches!(
-            exprs.last(),
-            Some(Expr::Call(..) | Expr::Method(..) | Expr::Vararg)
-        );
-        if let (true, None, [only]) = (open, &receiver, exprs) {
-            if target.is_some() && !matches!(only, Expr::Vararg) {
-                return self.nested_argument(env, only, target, &mut [], base);
-            }
-            return self.eval(env, only);
-        }
-        let mut out = Vec::with_capacity(exprs.len() + usize::from(receiver.is_some()));
-        if let Some(value) = receiver {
-            out.push(value);
-        }
-        if let Some((last, rest)) = exprs.split_last() {
-            for expr in rest {
-                let value =
-                    self.scalar_argument(env, expr, target.as_deref_mut(), &mut out, base)?;
-                out.push(value);
-            }
-            if open && !matches!(last, Expr::Vararg) {
-                let values = self.nested_argument(env, last, target, &mut out, base)?;
-                out.extend(values);
-            } else if open {
-                out.extend(self.eval(env, last)?);
-            } else {
-                let value = self.scalar_argument(env, last, target, &mut out, base)?;
-                out.push(value);
-            }
-        }
-        Ok(out)
-    }
-
     // Lua reserves the base stack slot and each activation has a
     // function slot. Omit unknown source temporaries and native prefixes.
     fn vararg_top(&self, live: usize) -> usize {
         let depth = self.debug_state.stack.len();
         let mut used = 1 + depth + live;
-        for (function, frame) in self
-            .debug_state
-            .stack
-            .iter()
-            .zip(&self.debug_state.locals)
-            .take(depth.saturating_sub(1))
-        {
-            let source = match function {
-                Value::Nil => true,
-                Value::Function(id) => self.functions.get(*id).is_some_and(Option::is_some),
-                _ => false,
-            };
-            used += frame.caller_slots(source);
+        for frame in self.debug_state.locals.iter().take(depth.saturating_sub(1)) {
+            used += frame.caller_slots();
         }
         used
     }
@@ -2186,153 +1330,8 @@ impl Lua {
             .collect())
     }
 
-    fn one(&mut self, env: &Env, expr: &Expr) -> Result<Value> {
-        // Literal and local reads cannot call guest code. Preserve fuel,
-        // stack checks and temporary roots without allocating a result list.
-        let simple = match expr {
-            Expr::Nil => Some(Value::Nil),
-            Expr::Bool(v) => Some(Value::Bool(*v)),
-            Expr::Int(v) => Some(Value::Int(*v)),
-            Expr::Float(v) => Some(Value::Float(*v)),
-            Expr::Bytes(v) => Some(Value::Bytes(v.clone())),
-            Expr::Var(name) => {
-                self.tick()?;
-                if self.depth >= self.expression_depth_limit() {
-                    return Err("C stack overflow".into());
-                }
-                let value = if let Some(slot) = env.locals.get(name) {
-                    env.resolve(self, name, slot).borrow().clone()
-                } else {
-                    // The raw probes and redirects only read the VM. Only
-                    // a guest __index call needs its own depth and roots.
-                    match self.lookup_identifier(env.globals(self), name)? {
-                        meta::Operation::Ready(value) => value,
-                        call @ meta::Operation::Call(..) => {
-                            let mark = self.roots.mark();
-                            let result = self.guarded(|vm| call.finish(vm));
-                            self.roots.restore(mark);
-                            result?
-                        }
-                    }
-                };
-                self.roots.value(&value);
-                return Ok(value);
-            }
-            _ => None,
-        };
-        if let Some(value) = simple {
-            self.tick()?;
-            if self.depth >= self.expression_depth_limit() {
-                return Err("C stack overflow".into());
-            }
-            self.roots.value(&value);
-            return Ok(value);
-        }
-        if matches!(expr, Expr::Vararg) {
-            self.tick()?;
-            // The debugger can replace a hidden vararg while a later
-            // operand is evaluated. Keep the selected object alive even
-            // if the original list no longer references it.
-            let value = match &env.varargs {
-                Varargs::None => return Err("unexpected '...'".into()),
-                Varargs::Hidden(v) => locals::with_extra(v.as_ref(), |args| at(args, 0)),
-                Varargs::Named(slot) => at(
-                    &self
-                        .expand_varargs(slot.borrow().clone(), Some(1), env.bindings.len())
-                        .map_err(|err| self.context(err, env, expr))?,
-                    0,
-                ),
-            };
-            self.roots.value(&value);
-            return Ok(value);
-        }
-        if matches!(expr, Expr::Call(..) | Expr::Method(..)) {
-            // Every result remains rooted until the enclosing expression
-            // completes, even if this use selects only the first.
-            return Ok(self
-                .eval(env, expr)?
-                .into_iter()
-                .next()
-                .unwrap_or(Value::Nil));
-        }
-        let [value] = self.eval_scoped(expr, |vm, _| vm.eval_scalar(env, expr).map(|v| [v]))?;
-        self.roots.value(&value);
-        Ok(value)
-    }
-
-    fn eval(&mut self, env: &Env, expr: &Expr) -> Result<Values> {
-        self.eval_width(env, expr, None)
-    }
-
-    fn eval_width(&mut self, env: &Env, expr: &Expr, wanted: Option<usize>) -> Result<Values> {
-        let values = self.eval_scoped(expr, |vm, caller| match expr {
-            Expr::Call(..) | Expr::Method(..) => vm.eval_call(env, expr, caller),
-            Expr::Vararg => match &env.varargs {
-                Varargs::None => Err("unexpected '...'".into()),
-                Varargs::Hidden(v) => Ok(locals::with_extra(v.as_ref(), |args| {
-                    let count = args.len().min(wanted.unwrap_or(args.len()));
-                    args[..count].to_vec()
-                })),
-                Varargs::Named(slot) => vm
-                    .expand_varargs(slot.borrow().clone(), wanted, env.bindings.len())
-                    .map_err(|err| vm.context(err, env, expr)),
-            },
-            _ => vm.eval_scalar(env, expr).map(|v| vec![v]),
-        })?;
-        self.roots.values(&values);
-        Ok(values)
-    }
-
-    // The caller either roots the results immediately or discards them.
-    // Both uses must pay the same fuel, depth and allocation charges.
-    #[inline]
-    fn eval_scoped<T: AsRef<[Value]>>(
-        &mut self,
-        expr: &Expr,
-        evaluate: impl FnOnce(&mut Self, gc::Mark) -> Result<T>,
-    ) -> Result<T> {
-        self.tick()?;
-        let mark = self.roots.mark();
-        let limit = self.eval_dispatch_limit(&mark);
-        let result = self.guarded_to(limit, |vm| evaluate(vm, mark));
-        if let Ok(values) = &result
-            && matches!(
-                expr,
-                Expr::Concat(_) | Expr::Binary("..", ..) | Expr::Call(..) | Expr::Method(..)
-            )
-            && let Some(Value::Bytes(data)) = values.as_ref().first()
-        {
-            self.collector.charge(data.len().saturating_add(24));
-        }
-        self.roots.restore(mark);
-        result
-    }
-
     fn guarded<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         self.guarded_to(64, f)
-    }
-
-    #[inline]
-    fn eval_dispatch_limit(&self, here: &gc::Mark) -> usize {
-        let limit = self.expression_depth_limit();
-        #[cfg(all(feature = "c-host", target_os = "linux"))]
-        if self.depth >= 64
-            && limit > 64
-            && !host_api::worker_has_room(std::ptr::from_ref(here).addr())
-        {
-            return 64;
-        }
-        let _ = here;
-        limit
-    }
-
-    #[inline]
-    fn expression_depth_limit(&self) -> usize {
-        #[cfg(all(feature = "c-host", target_os = "linux"))]
-        if (self.sync_dispatches > 0 || self.library_dispatches > 0) && self.peer.is_some() {
-            return library_worker_limit(self.library_dispatches);
-        }
-        64
     }
 
     fn guarded_to<T>(&mut self, limit: usize, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
@@ -2343,497 +1342,6 @@ impl Lua {
         let result = f(self);
         self.depth -= 1;
         result
-    }
-
-    fn source_temporary(env: &Env, expr: &Expr) -> bool {
-        match expr.fallthrough_operand() {
-            Expr::Var(name) => env
-                .locals
-                .get(name)
-                .is_none_or(|cell| env.captured_slot(name, cell)),
-            expr => !expr.deferred_key(),
-        }
-    }
-
-    // The callback arguments are copies. Its caller can still edit
-    // an enclosing call's prefix or an earlier concatenation operand.
-    #[cold]
-    fn source_metamethod(
-        &mut self,
-        env: &Env,
-        op: &str,
-        operation: meta::Operation,
-        slots: &mut [Value],
-        mark: gc::Mark,
-    ) -> Result<Value> {
-        if let Some(frame) = self.debug_state.locals.last_mut() {
-            frame.source(env);
-        }
-        let start = self.stage_operands(None, slots, mark);
-        let result = self.finish_binary(op, operation);
-        if result.is_err() {
-            self.capture_operands();
-        }
-        self.restore_operands(start, None, slots);
-        result
-    }
-
-    fn eval_scalar(&mut self, env: &Env, expr: &Expr) -> Result<Value> {
-        let v = match expr {
-            Expr::Nil => Value::Nil,
-            Expr::Bool(x) => Value::Bool(*x),
-            Expr::Int(x) => Value::Int(*x),
-            Expr::Float(x) => Value::Float(*x),
-            Expr::Bytes(s) => Value::Bytes(s.clone()),
-            Expr::Var(name) => match env.locals.get(name.as_str()) {
-                Some(cell) => env.resolve(self, name, cell).borrow().clone(),
-                None => {
-                    let globals = env.globals(self);
-                    self.lookup_identifier(globals, name)?.finish(self)?
-                }
-            },
-            Expr::Vararg | Expr::Call(..) | Expr::Method(..) => unreachable!("open result"),
-            Expr::Paren(e) => self.one(env, e)?,
-            Expr::Unary(op, e) => {
-                let mark = self.roots.mark();
-                let value = self.one(env, e)?;
-                let operation = self
-                    .prepare_unary(op, value)
-                    .map_err(|err| self.context(err, env, e))?;
-                if let meta::Operation::Call(_, args, _) = &operation {
-                    let mut slots = Self::source_temporary(env, e).then(|| at(args, 0));
-                    self.source_metamethod(env, op, operation, slots.as_mut_slice(), mark)?
-                } else {
-                    operation.finish(self)?
-                }
-            }
-            Expr::Chain(first, steps) => {
-                let mut value = self.one(env, first)?;
-                for (op, rhs) in steps {
-                    match *op {
-                        "and" if !truth(&value) => continue,
-                        "or" if truth(&value) => continue,
-                        "and" | "or" => value = self.one(env, rhs)?,
-                        _ => {
-                            self.roots.value(&value);
-                            let right = self.one(env, rhs)?;
-                            value = self.binary_op(op, value, right)?;
-                        }
-                    }
-                }
-                value
-            }
-            Expr::Concat(parts) => {
-                // Evaluate left to right before invoking any __concat
-                // handlers, then combine the values right to left.
-                let base = self.roots.mark();
-                let mut values = Vec::with_capacity(parts.len());
-                for part in parts {
-                    let value = self.scalar_argument(env, part, None, &mut values, base)?;
-                    values.push(value);
-                }
-                while values.len() > 1 {
-                    if let Some((start, value)) =
-                        self.concat_run(0, values.len(), |i| Ok(values[i].clone()))?
-                    {
-                        values.truncate(start);
-                        values.push(value);
-                    } else {
-                        let right = values.pop().ok_or("empty concat")?;
-                        let left = values.pop().ok_or("empty concat")?;
-                        let operation = self.prepare_binary("..", left, right)?;
-                        let result = if let meta::Operation::Call(_, args, _) = &operation {
-                            let earlier = values.len();
-                            values.extend_from_slice(args);
-                            let result =
-                                self.source_metamethod(env, "..", operation, &mut values, base)?;
-                            values.truncate(earlier);
-                            result
-                        } else {
-                            operation.finish(self)?
-                        };
-                        values.push(result);
-                    }
-                }
-                values.pop().ok_or("empty concat")?
-            }
-            Expr::Binary(op, a, b, lines) => {
-                if let Some((op, _)) = lines {
-                    self.expression_hook(*op)?;
-                }
-                match *op {
-                    "and" | "or" => {
-                        let left = self.one(env, a)?;
-                        if truth(&left) == (*op == "or") {
-                            left
-                        } else {
-                            self.one(env, b)?
-                        }
-                    }
-                    _ => {
-                        // CONCAT first copies both operands into adjacent slots.
-                        // Arithmetic and comparisons can read a local in place.
-                        let base = self.roots.mark();
-                        let mut left = if *op == ".."
-                            || matches!(
-                                b.as_ref(),
-                                Expr::Nil
-                                    | Expr::Bool(_)
-                                    | Expr::Int(_)
-                                    | Expr::Float(_)
-                                    | Expr::Bytes(_)
-                            ) && !self.debug_state.hook_enabled
-                        {
-                            Operand::Saved(self.one(env, a)?)
-                        } else {
-                            self.operand(env, a, false)?
-                        };
-                        if let Some((_, end)) = lines {
-                            if *op == ".."
-                                && self.debug_state.hook_enabled
-                                && let Operand::Saved(value) = &mut left
-                            {
-                                self.operand_line(*end, Some(value), &mut [], base)?;
-                            } else {
-                                self.expression_hook(*end)?;
-                            }
-                        }
-                        // CONCAT always copies its left operand. Arithmetic
-                        // temporaries also precede the right-hand call.
-                        let (mut left, mut right) = if matches!(left, Operand::Saved(_))
-                            && Self::argument_call(b)
-                            && (*op == ".."
-                                || matches!(
-                                    a.as_ref(),
-                                    Expr::Binary(..)
-                                        | Expr::Unary(..)
-                                        | Expr::Call(..)
-                                        | Expr::Method(..)
-                                        | Expr::Index(..)
-                                        | Expr::Paren(..)
-                                )) {
-                            let mut first = [left.read(self, env)];
-                            let right = self.scalar_argument(env, b, None, &mut first, base)?;
-                            let [value] = first;
-                            (Operand::Saved(value), right)
-                        } else {
-                            (left, self.one(env, b)?)
-                        };
-                        if let Some((line, _)) = lines {
-                            if *op == ".."
-                                && self.debug_state.hook_enabled
-                                && let Operand::Saved(value) = &mut left
-                            {
-                                self.operand_line(
-                                    *line,
-                                    Some(value),
-                                    std::slice::from_mut(&mut right),
-                                    base,
-                                )?;
-                            } else {
-                                self.expression_hook(*line)?;
-                            }
-                        }
-                        let left = left.read(self, env);
-                        let operand = match &left {
-                            Value::Int(_) => b,
-                            Value::Float(x)
-                                if matches!(*op, "&" | "|" | "~" | "<<" | ">>")
-                                    && matches!(right, Value::Int(_) | Value::Float(_))
-                                    && crate::stdlib::exact_int(*x).is_none() =>
-                            {
-                                a
-                            }
-                            Value::Float(_) => b,
-                            Value::Bytes(_) if *op == ".." => b,
-                            _ => a,
-                        };
-                        let operation = self.prepare_binary(op, left, right).map_err(|err| {
-                            self.context_at(err, env, operand, lines.map(|pair| pair.0))
-                        })?;
-                        let mut result = if let meta::Operation::Call(_, args, _) = &operation {
-                            let mut slots = Vec::with_capacity(2);
-                            let reverse = matches!(*op, ">" | ">=");
-                            if *op == ".." || Self::source_temporary(env, a) {
-                                slots.push(at(args, usize::from(reverse)));
-                            }
-                            if *op == ".." || Self::source_temporary(env, b) {
-                                slots.push(at(args, usize::from(!reverse)));
-                            }
-                            self.source_metamethod(env, op, operation, &mut slots, base)?
-                        } else {
-                            self.finish_binary(op, operation)?
-                        };
-                        if let Some((_, end)) = lines {
-                            if *op == ".." && self.debug_state.hook_enabled {
-                                self.operand_line(*end, Some(&mut result), &mut [], base)?;
-                            } else {
-                                self.roots.value(&result);
-                                self.expression_hook(*end)?;
-                            }
-                        }
-                        result
-                    }
-                }
-            }
-            Expr::Table(fields) => self.table_expression(env, fields)?,
-            Expr::Index(base, key)
-                if let Expr::Var(name) = base.as_ref()
-                    && env.hidden_argument(name)
-                    && let Varargs::Hidden(values) = &env.varargs =>
-            {
-                let key = Key::new(self.one(env, key)?);
-                locals::extra_field(values.as_ref(), key)
-            }
-            Expr::Index(base, key) => {
-                let mark = self.roots.mark();
-                let mut table = self.operand(env, base, true)?;
-                let k = match &mut table {
-                    Operand::Saved(value) => {
-                        self.scalar_argument(env, key, Some(value), &mut [], mark)?
-                    }
-                    _ => self.one(env, key)?,
-                };
-                let receiver = table.read(self, env);
-                let operation = self
-                    .lookup_op(receiver.clone(), k)
-                    .map_err(|err| self.context(err, env, base))?;
-                if let meta::Operation::Call(_, args, _) = &operation {
-                    let upfield = matches!(base.as_ref(), Expr::Var(n) if env.locals.contains_key(n.as_str()))
-                        && matches!(key.fallthrough_operand(), Expr::Bytes(s) if !env.save_field(true, s));
-                    let saved = (!upfield && Self::source_temporary(env, base)).then_some(receiver);
-                    let local = matches!(key.fallthrough_operand(), Expr::Var(n)
-                        if env.locals.get(n).is_some_and(|cell| !env.captured_slot(n, cell)));
-                    let index = (!local).then(|| at(args, 1));
-                    let (first, last) = Self::field_prefix(env, expr, saved, index);
-                    let mut slots: Values = first.into_iter().chain(last).collect();
-                    self.source_metamethod(env, "index", operation, &mut slots, mark)?
-                } else {
-                    operation.finish(self)?
-                }
-            }
-            Expr::Function(params, variadic, body, lines) => {
-                let closure = Some(Rc::new(Closure {
-                    identifiers: env.captured.as_ref().and_then(|c| c.identifiers.clone()),
-                    lines: lines.clone(),
-                    indexed_only: variadic
-                        .as_deref()
-                        .is_some_and(|n| crate::vararg::indexed_only(n, body)),
-                    params: params.clone(),
-                    variadic: variadic.clone(),
-                    body: body.clone(),
-                    locals: lines
-                        .captures
-                        .iter()
-                        .map(|name| {
-                            let (name, slot) = env
-                                .locals
-                                .get_key_value(name.as_str())
-                                .ok_or("missing captured binding")?;
-                            Ok((name.clone(), env.resolve(self, name, slot).clone()))
-                        })
-                        .collect::<Result<_>>()?,
-                }));
-                let id = self.guest_function(closure)?;
-                #[cfg(all(feature = "c-host", target_os = "linux"))]
-                if self.peer.is_some() {
-                    let slots = self.functions[id]
-                        .as_ref()
-                        .and_then(|f| f.compile_frame().ok())
-                        .map_or(0, |frame| frame.upvalues.len());
-                    self.host_new_closure(id, slots)?;
-                }
-                Value::Function(id)
-            }
-        };
-        Ok(v)
-    }
-
-    // Record fields store immediately, even across pending list fields.
-    // A nested call sees the table, pending list registers and any computed
-    // key. An inline SETI or SETFIELD key has no separate register.
-    fn constructor_fields(
-        &mut self,
-        env: &Env,
-        fields: &[(Option<Expr>, Expr)],
-        mut table: Value,
-        base: gc::Mark,
-        open: bool,
-    ) -> Result<Value> {
-        let depth = self.debug_state.stack.len();
-        let earlier = self
-            .debug_state
-            .operands
-            .iter()
-            .filter(|(d, _)| *d == depth)
-            .count();
-        let live = env.bindings.len() + earlier;
-        let batch = crate::compiler::constructor_batch(254usize.saturating_sub(live));
-        let mut pending = Vec::new();
-        let mut stored = 0usize;
-        for (i, (field, expr)) in fields.iter().enumerate() {
-            let last = i + 1 == fields.len();
-            if let Some(k) = field {
-                let key = if Self::argument_call(k) {
-                    Operand::Saved(self.scalar_argument(
-                        env,
-                        k,
-                        Some(&mut table),
-                        &mut pending,
-                        base,
-                    )?)
-                } else {
-                    self.operand(env, k, false)?
-                };
-                let selected = k.fallthrough_operand();
-                let key = match key {
-                    Operand::Saved(value)
-                        if selected.immediate_key().is_none()
-                            && !matches!(selected, Expr::Bytes(s) if !env.save_field(true, s)) =>
-                    {
-                        pending.push(value);
-                        None
-                    }
-                    other => Some(other),
-                };
-                let value =
-                    self.scalar_argument(env, expr, Some(&mut table), &mut pending, base)?;
-                let index = match key {
-                    Some(key) => key.read(self, env),
-                    None => pending.pop().ok_or("missing constructor key")?,
-                };
-                let index = Key::writable(index).map_err(|err| self.context(err.into(), env, k))?;
-                self.checked_set(table_id(table.clone())?, index, value)?;
-            } else if last && open {
-                let values = if matches!(expr, Expr::Vararg) {
-                    self.eval(env, expr)?
-                } else {
-                    self.nested_argument(env, expr, Some(&mut table), &mut pending, base)?
-                };
-                pending.extend(values);
-            } else {
-                let value =
-                    self.scalar_argument(env, expr, Some(&mut table), &mut pending, base)?;
-                pending.push(value);
-            }
-            if !pending.is_empty() && (last || pending.len() == batch) {
-                let id = table_id(table.clone())?;
-                self.reserve_list(id, stored + pending.len())?;
-                for value in pending.drain(..) {
-                    stored += 1;
-                    self.checked_set(id, Key::Int(stored as i64), value)?;
-                }
-                self.roots.restore(base);
-                self.roots.value(&table);
-            }
-        }
-        Ok(table)
-    }
-
-    // List fields contribute one value each, except a final unparenthesized
-    // call or vararg. Keep growth approval after evaluation and before stores.
-    fn table_expression(&mut self, env: &Env, fields: &[(Option<Expr>, Expr)]) -> Result<Value> {
-        let base = self.roots.mark();
-        let id = self.guest_table()?;
-        self.roots.value(&Value::Table(id));
-        let open = matches!(
-            fields.last(),
-            Some((None, Expr::Call(..) | Expr::Method(..) | Expr::Vararg))
-        );
-        if !fields.is_empty() {
-            let array = fields.iter().filter(|(key, _)| key.is_none()).count();
-            let hash = fields.len() - array;
-            let array = array - usize::from(open);
-            self.test_alloc(array * size_of::<Value>())?;
-            self.test_alloc(hash * size_of::<(Key, Value)>())?;
-            #[cfg(all(feature = "c-host", target_os = "linux"))]
-            if self.peer.is_some() {
-                self.host_new_table(id, array, hash)?;
-            }
-            self.tables[id].reserve(array, hash)?;
-            if (hash != 0 && (array != 0 || open)) || Self::constructor_call(fields) {
-                return self.constructor_fields(env, fields, Value::Table(id), base, open);
-            }
-        }
-        #[cfg(all(feature = "c-host", target_os = "linux"))]
-        if fields.is_empty() && self.peer.is_some() {
-            self.host_new_table(id, 0, 0)?;
-        }
-        let mut seq = 1;
-        for (i, (key, e)) in fields.iter().enumerate() {
-            if let Some(k) = key {
-                let key = self.operand(env, k, false)?;
-                let v = self.one(env, e)?;
-                let k = Key::writable(key.read(self, env))
-                    .map_err(|err| self.context(err.into(), env, k))?;
-                self.checked_set(id, k, v)?;
-            } else if open && i + 1 == fields.len() {
-                let values = self.eval(env, e)?;
-                if !values.is_empty() {
-                    self.reserve_list(id, seq as usize - 1 + values.len())?;
-                }
-                for value in values {
-                    self.checked_set(id, Key::Int(seq), value)?;
-                    seq += 1;
-                }
-            } else {
-                let value = self.one(env, e)?;
-                if i + 1 == fields.len() {
-                    self.reserve_list(id, seq as usize)?;
-                }
-                self.checked_set(id, Key::Int(seq), value)?;
-                seq += 1;
-            }
-        }
-        Ok(Value::Table(id))
-    }
-
-    // eval_scoped restores the temporary roots before eval roots the
-    // returned values. Between those steps only byte debt is updated;
-    // neither guest code nor a collection checkpoint can run.
-    fn eval_call(&mut self, env: &Env, expr: &Expr, caller: gc::Mark) -> Result<Values> {
-        if let Expr::Call(target, args, line) = expr
-            && !self.debug_state.hook_enabled
-            && self.budget.is_none()
-            && self.depth < 16
-            && env.rebound(self).is_none()
-            && let Some(values) = self.simple_string_call(env, target, args)
-        {
-            self.debug_state.source_line(*line);
-            return Ok(values);
-        }
-        if let Expr::Call(target, args, line) = expr
-            && let [index, Expr::Vararg] = args.as_slice()
-            && !Self::argument_call(index)
-            && let Varargs::Hidden(extra) = &env.varargs
-        {
-            // Evaluate both expressions once, before borrowing the
-            // varargs. Either expression may change the debug hooks.
-            let f = self.one(env, target)?;
-            let index = self.one(env, index)?;
-            if matches!(f, Value::Native("select"))
-                && let Some(values) =
-                    locals::with_extra(extra.as_ref(), |v| self.select_tail(&index, v.len(), v))
-            {
-                self.tick()?; // the vararg expression
-                if let Some(l) = self.debug_state.locals.last_mut() {
-                    l.source(env)
-                }
-                self.debug_state.source_line(*line);
-                return Ok(values);
-            }
-            let mut argv = vec![index];
-            argv.extend(self.eval(env, &Expr::Vararg)?);
-            if let Some(l) = self.debug_state.locals.last_mut() {
-                l.source(env)
-            }
-            self.debug_state.source_line(*line);
-            self.check_callable(&f)
-                .map_err(|err| self.context_at(err, env, target, Some(*line)))?;
-            return self.invoke_evaluated(f, argv, call_symbol(env, expr), caller);
-        }
-        let (f, args) = self.prepare_call(env, expr)?;
-        self.invoke_evaluated(f, args, call_symbol(env, expr), caller)
     }
 
     // The expression owns its operand roots until Lua binds the live
@@ -2851,50 +1359,6 @@ impl Lua {
         let result = self.guarded_to(limit, |vm| vm.debug_call(f, args, name, false, caller));
         self.check_exit()?;
         result
-    }
-
-    // Evaluate the receiver and arguments in the caller's lexical scope
-    // before discarding the frame. Only the last argument expands results.
-    fn prepare_call(&mut self, env: &Env, expr: &Expr) -> Result<(Value, Values)> {
-        match expr {
-            Expr::Call(f, args, line) => {
-                let mark = self.roots.mark();
-                let mut target = self.one(env, f)?;
-                let mut argv = self.argument_list(env, args, None, Some(&mut target), mark)?;
-                if self.debug_state.hook_enabled {
-                    self.operand_line(*line, Some(&mut target), &mut argv, mark)?;
-                }
-                let call = (target, argv);
-                if let Some(l) = self.debug_state.locals.last_mut() {
-                    l.source(env);
-                }
-                self.debug_state.source_line(*line);
-                self.check_callable(&call.0)
-                    .map_err(|err| self.context_at(err, env, f, Some(*line)))?;
-                Ok(call)
-            }
-            Expr::Method(base, name, args, line) => {
-                let mark = self.roots.mark();
-                let recv = self.one(env, base)?;
-                let mut f = self
-                    .lookup_identifier(recv.clone(), name)
-                    .map_err(|err| self.context(err, env, base))?
-                    .finish(self)?;
-                self.roots.value(&f);
-                let mut argv = self.argument_list(env, args, Some(recv), Some(&mut f), mark)?;
-                if self.debug_state.hook_enabled {
-                    self.operand_line(*line, Some(&mut f), &mut argv, mark)?;
-                }
-                if let Some(l) = self.debug_state.locals.last_mut() {
-                    l.source(env);
-                }
-                self.debug_state.source_line(*line);
-                self.check_callable(&f)
-                    .map_err(|err| self.context_at(err, env, expr, Some(*line)))?;
-                Ok((f, argv))
-            }
-            _ => Err("call expression expected".into()),
-        }
     }
 
     fn call(&mut self, f: Value, args: Values) -> Result<Values> {
@@ -3129,10 +1593,7 @@ impl Lua {
                 id
             }
         };
-        let lua_closure = |id: &usize| {
-            self.byte_functions.contains_key(id)
-                || self.functions.get(*id).is_some_and(Option::is_some)
-        };
+        let lua_closure = |id: &usize| self.byte_functions.contains_key(id);
         let callback = matches!(self.callbacks.get(id), Some(Callback::Peer(h)) if *h > 0);
         // Negative handles are library functions exposed to the C host.
         let library = matches!(self.callbacks.get(id), Some(Callback::Peer(h)) if *h < 0);
@@ -3232,10 +1693,7 @@ impl Lua {
                     continue;
                 }
             };
-            if std::mem::take(&mut tail)
-                && (self.byte_functions.contains_key(&id)
-                    || self.functions.get(id).is_some_and(Option::is_some))
-            {
+            if std::mem::take(&mut tail) && self.byte_functions.contains_key(&id) {
                 self.debug_state.pop();
                 self.debug_state.push(f.clone());
                 if let Some(locals) = self.debug_state.locals.last_mut() {
@@ -3249,8 +1707,7 @@ impl Lua {
                 return self.resume_wrapped(thread, args);
             }
             if self.depth >= 20
-                && (self.byte_functions.contains_key(&id)
-                    || self.functions.get(id).is_some_and(Option::is_some))
+                && self.byte_functions.contains_key(&id)
                 && let Some(outer) = enter_library_heap(
                     &mut self.library_heap_active,
                     self.library_dispatches,
@@ -3260,27 +1717,7 @@ impl Lua {
                 let result = self.run_deep_call(f, args);
                 return leave_library_heap(&mut self.library_heap_active, outer, result);
             }
-            // Count hooks also charge the handler's own VM instructions.
-            // A source statement can stand for several such instructions.
-            let mut executable = self.byte_functions.get(&id).cloned();
-            if executable.is_none()
-                && self.debug_state.counting_callback()
-                && let Some(Some(closure)) = self.functions.get(id)
-            {
-                executable = Some(Rc::new(closure.compile_frame()?));
-            }
-            // A failed coroutine can expose this function's registers to
-            // the host. Select the representation before entry so effects
-            // occur only once.
-            #[cfg(feature = "c-host")]
-            if executable.is_none()
-                && self.peer.is_some()
-                && self.unrecoverable()
-                && let Some(Some(closure)) = self.functions.get(id)
-            {
-                executable = closure.compile_frame().ok().map(Rc::new);
-            }
-            if let Some(proto) = executable {
+            if let Some(proto) = self.byte_functions.get(&id).cloned() {
                 // Frame construction binds the arguments before its first
                 // checkpoint. A tail retry must also start at this prefix.
                 mark = caller;
@@ -3336,115 +1773,7 @@ impl Lua {
                 }
                 return Ok(values);
             }
-            let closure = self.functions[id].clone().ok_or("invalid closure")?;
-            if self.budget.is_none()
-                && !self.debug_state.hook_enabled
-                && !self.collector.due()
-                && let Some(value) = integer_body::leaf(&closure, &args)
-            {
-                return Ok(vec![value]);
-            }
-            let mut env = Env {
-                statement: 0,
-                closing: false,
-                bindings: self.debug_state.initial_bindings(closure.params.len()),
-                captured: Some(closure.clone()),
-                owner: Some(id),
-                locals: closure.locals.clone(),
-                varargs: Varargs::None,
-            };
-            let extra = bytevm::bind_arguments(
-                args,
-                closure.params.len(),
-                closure.variadic.is_some(),
-                |i, v| env.bind(&closure.params[i], v),
-            );
-            if let Some(name) = &closure.variadic {
-                if name.is_empty() || closure.indexed_only {
-                    let label = if name.is_empty() {
-                        "(vararg table)"
-                    } else {
-                        name
-                    };
-                    if closure.lines.first != 0 {
-                        Rc::make_mut(&mut env.bindings)
-                            .push((Rc::from(label), Rc::new(RefCell::new(Value::Nil))));
-                    }
-                    env.varargs = Varargs::Hidden(locals::shared_extra(extra));
-                } else {
-                    let value = match self.debug_state.take_hook_vararg() {
-                        Some(value) => value,
-                        None => at(&self.table_lib("table.pack", extra)?, 0),
-                    };
-                    // Expansion follows this parameter cell even after a
-                    // debugger write or a same-name lexical shadow.
-                    env.bind(name, value);
-                    let slot = env.locals.get(name).ok_or("missing vararg binding")?;
-                    env.varargs = Varargs::Named(slot.clone());
-                }
-            }
-            // The body traces the live parameter cells and hidden list.
-            // Retaining the expression's original copies as well would
-            // keep replaced parameters alive through a guest collection.
-            mark = caller;
-            self.roots.restore(mark);
-            match self.block_from(&mut env, &closure.body, 0)? {
-                Flow::Continue => {
-                    self.implicit_return_hook(&env, closure.lines.return_line)?;
-                    return Ok(Vec::new());
-                }
-                Flow::Break => return Err("break outside loop".into()),
-                Flow::Goto(label) => return Err(format!("no visible label '{label}'")),
-                Flow::Return(values) => return Ok(values),
-                Flow::Returning(view) => return Ok(view.values()),
-                Flow::TailCall(target, values) if self.tail_keeps_caller(&target) => {
-                    return self.source_native_tail(target, values);
-                }
-                Flow::TailCall(target, values) => {
-                    // Re-enter dispatch without growing the Rust call stack.
-                    // Captured bindings outlive this frame through their slots.
-                    redirects = 0;
-                    tail = true;
-                    f = target;
-                    args = values;
-                }
-            }
-        }
-    }
-
-    // A native tail call keeps the suspended Lua frame. prepare_call
-    // published its lexical bindings, including nested scopes and hidden
-    // varargs, before statements released their temporary roots.
-    fn source_native_tail(&mut self, target: Value, args: Values) -> Result<Values> {
-        let mark = self.roots.mark();
-        if let Some(locals) = self.debug_state.locals.last() {
-            locals.root_for_hook(&mut self.roots);
-        }
-        let outcome = self.invoke_transferred(target, args);
-        self.roots.restore(mark);
-        let values = outcome?;
-        self.roots.values(&values);
-        Ok(values)
-    }
-
-    fn execute(&mut self, env: &mut Env, block: &Block) -> Result<Values> {
-        match self.block_from(env, block, 0)? {
-            Flow::Continue => {
-                if self.debug_state.hook_enabled
-                    && let Some(chunk) = &env.captured
-                {
-                    self.implicit_return_hook(env, chunk.lines.return_line)?;
-                }
-                Ok(vec![])
-            }
-            Flow::Return(values) => Ok(values),
-            Flow::Returning(view) => Ok(view.values()),
-            Flow::TailCall(target, args) if self.tail_keeps_caller(&target) => {
-                self.source_native_tail(target, args)
-            }
-            Flow::TailCall(target, args) => self.call(target, args),
-            Flow::Break => Err("break outside loop".into()),
-            Flow::Goto(label) => Err(format!("no visible label '{label}'")),
+            return Err("invalid closure".into());
         }
     }
 
@@ -3475,34 +1804,12 @@ impl Lua {
         Ok(())
     }
 
-    fn close_scope(&mut self, closers: Values, outcome: Result<Flow>) -> Result<Flow> {
-        self.finish_targets(closers, outcome)
-    }
-
-    fn close_targets(&mut self, mut closers: Vec<Slot>, outcome: Result<Flow>) -> Result<Flow> {
-        if !closers.is_empty()
-            && let Ok(Flow::Returning(view)) = &outcome
-        {
-            view.publish(self, &mut closers);
-        }
-        self.finish_targets(closers, outcome)
-    }
-
-    fn finish_targets<C: CloseTarget>(
-        &mut self,
-        closers: Vec<C>,
-        mut outcome: Result<Flow>,
-    ) -> Result<Flow> {
+    fn close_scope(&mut self, closers: Values, outcome: Result<Values>) -> Result<Values> {
         if closers.is_empty() {
             return outcome;
         }
-        C::root_all(&mut self.roots, &closers);
-        // A call in a return expression must finish before any surrounding
-        // variables are closed. Preserve all results while unwinding.
-        if let Ok(Flow::TailCall(f, args)) = outcome {
-            outcome = self.call(f, args).map(Flow::Return);
-        }
-        if let Ok(Flow::Return(values)) = &outcome {
+        self.roots.values(&closers);
+        if let Ok(values) = &outcome {
             self.roots.values(values);
         }
         self.unwind(closers, outcome)
@@ -3696,468 +2003,6 @@ impl Lua {
         self.exit_request = self.exit_request.or(shutdown);
         self.roots.restore(mark);
         outcome
-    }
-
-    fn block(&mut self, env: &mut Env, block: &Block) -> Result<Flow> {
-        let base = env.bindings.len();
-        self.block_from(env, block, base)
-    }
-
-    fn block_from(&mut self, env: &mut Env, block: &Block, base: usize) -> Result<Flow> {
-        let mut closers = Vec::new();
-        let result = self.statements(env, block, &mut closers);
-        self.leave_block(env, base, closers, result)
-    }
-
-    #[inline]
-    fn leave_block(
-        &mut self,
-        env: &mut Env,
-        base: usize,
-        closers: Vec<Slot>,
-        result: Result<Flow>,
-    ) -> Result<Flow> {
-        if closers.is_empty() {
-            return result;
-        }
-        self.close_block(env, base, closers, result)
-    }
-
-    // The returning view can own a full lexical frame. Reserve it
-    // only when this block actually has a close operation.
-    #[inline(never)]
-    fn close_block(
-        &mut self,
-        env: &mut Env,
-        base: usize,
-        mut closers: Vec<Slot>,
-        result: Result<Flow>,
-    ) -> Result<Flow> {
-        if matches!(result, Ok(Flow::Continue | Flow::Break | Flow::Goto(_))) {
-            locals::detach_scope(env, base, &mut closers);
-        }
-        let returning = match &result {
-            Ok(Flow::Returning(view)) => Some(view.frame(env)),
-            _ => None,
-        };
-        let env = returning.as_ref().unwrap_or(env);
-        let owner = env.active_owner(self);
-        self.roots.env(env, owner);
-        // The frames of a failed callee stay above this one.
-        if (result.is_ok() || !self.unrecoverable())
-            && let Some(locals) = self.debug_state.locals.last_mut()
-        {
-            locals.source(env);
-        }
-        self.close_targets(closers, result)
-    }
-
-    fn for_in(
-        &mut self,
-        env: &Env,
-        stmt: &Stmt,
-        names: &[String],
-        iter: &[Value],
-        body: &Block,
-        close_slot: Option<&Slot>,
-    ) -> Result<Flow> {
-        // TFORCALL uses the iterator expression site even when hooks are off.
-        // Resolve it once, then restore it after each pass through the body.
-        let iterator_line = debug::current_statement_line(env);
-        let mut control = at(iter, 2);
-        let mark = self.roots.mark();
-        loop {
-            self.roots.restore(mark);
-            self.tick()?;
-            if let Some(line) = iterator_line {
-                self.debug_state.source_line(line);
-            }
-            let callee = at(iter, 0);
-            self.check_iterator(&callee)?;
-            let vals = self.call_named(
-                callee,
-                vec![at(iter, 1), control],
-                Some(("for iterator", "for iterator")),
-            )?;
-            control = at(&vals, 0);
-            if control == Value::Nil {
-                return Ok(Flow::Continue);
-            }
-            let mut scope = env.clone();
-            scope.closing |= close_slot.is_some();
-            for i in [0, 1, 3] {
-                let cell = match (i, close_slot) {
-                    (3, Some(slot)) => slot.clone(),
-                    _ => Rc::new(RefCell::new(at(iter, i))),
-                };
-                Rc::make_mut(&mut scope.bindings).push((Rc::from("(for state)"), cell));
-            }
-            for (i, name) in names.iter().enumerate() {
-                scope.bind(name, at(&vals, i));
-            }
-            match self.block(&mut scope, body)? {
-                Flow::Continue => self.statement_hook(env, stmt, true)?,
-                Flow::Break => return Ok(Flow::Continue),
-                flow => return Ok(flow),
-            }
-        }
-    }
-
-    fn statements(
-        &mut self,
-        env: &mut Env,
-        block: &Block,
-        closers: &mut Vec<Slot>,
-    ) -> Result<Flow> {
-        let mark = self.roots.mark();
-        let rows = self.debug_state.locals.len();
-        let result = self.statement_loop(env, block, closers);
-        self.roots.restore(mark);
-        if result.is_err()
-            && self.unrecoverable()
-            && self.debug_state.locals.len() == rows
-            && let Some(locals) = self.debug_state.locals.last_mut()
-        {
-            locals.source_failure(env);
-        }
-        result
-    }
-
-    fn statement_loop(
-        &mut self,
-        env: &mut Env,
-        block: &Block,
-        closers: &mut Vec<Slot>,
-    ) -> Result<Flow> {
-        // Save slot identities, not the values in the slots. A backward jump
-        // forgets locals declared after the label but retains earlier writes.
-        let mut bindings = Vec::new();
-        let mut seen_label = false;
-        let inherited_close = env.closing;
-        let mut pc = 0;
-        let mark = self.roots.mark();
-        while let Some(stmt) = block.get(pc) {
-            self.roots.restore(mark);
-            let owner = env.active_owner(self);
-            self.roots.env(env, owner);
-            Slot::root_all(&mut self.roots, closers);
-            self.tick()?;
-            match stmt {
-                Stmt::Label(_) => seen_label = true,
-                _ if seen_label => {
-                    let names = match stmt {
-                        Stmt::Local(names, _) | Stmt::CloseLocal(names, _, _) => names.as_slice(),
-                        Stmt::LocalFunction(name, _) => std::slice::from_ref(name),
-                        _ => &[],
-                    };
-                    for name in names {
-                        let old = env.locals.get(name.as_str()).cloned();
-                        bindings.push((pc, closers.len(), name, old));
-                    }
-                }
-                _ => {}
-            }
-            // The owner's current captures and all lexical bindings are
-            // already traced. A saved capture may point at a detached cell.
-            if owner.is_none() {
-                for (_, _, _, previous) in &bindings {
-                    if let Some(slot) = previous {
-                        self.roots.slot(slot);
-                    }
-                }
-            }
-            self.gc_checkpoint();
-            if self.debug_state.hook_enabled
-                && !matches!(stmt, Stmt::Label(_) | Stmt::Do(_) | Stmt::Repeat(..))
-            {
-                self.statement_hook(env, stmt, false)?;
-            }
-            env.statement = std::ptr::from_ref(stmt).addr();
-            let flow = if closers.is_empty() {
-                // A standalone call needs none of the declaration,
-                // assignment or return temporaries of a full statement.
-                if let Stmt::Call(expr) = stmt {
-                    self.discard_call(env, expr)?
-                } else {
-                    self.statement(env, stmt, closers)?
-                }
-            } else {
-                self.roots
-                    .park(closers, self.threads.current, self.native_depth);
-                let result = self.statement(env, stmt, closers);
-                self.roots.unpark(closers, result.is_err());
-                result?
-            };
-            match flow {
-                Flow::Continue => pc += 1,
-                Flow::Goto(label) => {
-                    let Some(target) = block
-                        .iter()
-                        .position(|s| matches!(s, Stmt::Label(name) if name == &label))
-                    else {
-                        return Ok(Flow::Goto(label));
-                    };
-                    if target < pc {
-                        let index = bindings.partition_point(|entry| entry.0 < target);
-                        if let Some(&(_, depth, _, _)) = bindings.get(index) {
-                            if depth < closers.len() {
-                                let base = env
-                                    .bindings
-                                    .len()
-                                    .checked_sub(bindings.len() - index)
-                                    .ok_or("invalid goto binding depth")?;
-                                self.leave_block(
-                                    env,
-                                    base,
-                                    closers.split_off(depth),
-                                    Ok(Flow::Continue),
-                                )?;
-                            }
-                            for (_, _, name, old) in bindings.drain(index..).rev() {
-                                Rc::make_mut(&mut env.bindings).pop();
-                                if let Some(slot) = old {
-                                    env.locals.insert(Rc::from(name.as_str()), slot);
-                                } else {
-                                    env.locals.remove(name.as_str());
-                                }
-                            }
-                            env.closing = inherited_close || !closers.is_empty();
-                        }
-                    }
-                    pc = target;
-                }
-                flow => return Ok(flow),
-            }
-        }
-        Ok(Flow::Continue)
-    }
-
-    // Keep identical evaluation charges and hooks on both sides of
-    // the close-slot parking boundary, without rooting discarded results.
-    fn discard_call(&mut self, env: &Env, expr: &Expr) -> Result<Flow> {
-        self.eval_scoped(expr, |vm, caller| vm.eval_call(env, expr, caller))?;
-        Ok(Flow::Continue)
-    }
-
-    fn statement(&mut self, env: &mut Env, stmt: &Stmt, closers: &mut Vec<Slot>) -> Result<Flow> {
-        match stmt {
-            Stmt::Label(_) => {}
-            Stmt::Goto(label) => return Ok(Flow::Goto(label.clone())),
-            Stmt::Break => return Ok(Flow::Break),
-            Stmt::Return(exprs) => {
-                if env.closing {
-                    let values = self.list(env, exprs)?;
-                    if let Some(locals) = self.debug_state.locals.last_mut() {
-                        locals.source(env);
-                    }
-                    if let Some(line) = debug::current_statement_line(env) {
-                        self.debug_state.source_line(line);
-                    }
-                    return Ok(Flow::Returning(Box::new(locals::Returning::new(
-                        env, exprs, values,
-                    ))));
-                }
-                if let [call @ (Expr::Call(..) | Expr::Method(..))] = exprs.as_slice() {
-                    self.tick()?;
-                    let (target, args) = self.prepare_call(env, call)?;
-                    if (!matches!(target, Value::Function(_)) || self.tail_keeps_caller(&target))
-                        && let Some((label, kind)) = call_symbol(env, call)
-                    {
-                        self.debug_state.native_tail_site(&target, label, kind);
-                    }
-                    return Ok(Flow::TailCall(target, args));
-                }
-                return Ok(Flow::Return(self.list(env, exprs)?));
-            }
-            Stmt::Call(expr) => return self.discard_call(env, expr),
-            Stmt::Global(names, exprs) => {
-                let start = self.debug_state.operands.len();
-                let result = self.declare_globals(env, names, exprs);
-                if result.is_err() {
-                    self.capture_operands();
-                }
-                self.debug_state.operands.truncate(start);
-                result?;
-            }
-            Stmt::Local(names, exprs) | Stmt::CloseLocal(names, exprs, _) => {
-                let values = self.fixed_list(env, exprs, names.len())?;
-                let closing = if let Stmt::CloseLocal(_, _, index) = stmt {
-                    let name = names.get(*index).ok_or("invalid close variable index")?;
-                    self.needs_close(name, &at(&values, *index))?
-                        .then_some(*index)
-                } else {
-                    None
-                };
-                for (i, name) in names.iter().enumerate() {
-                    env.bind(name, at(&values, i));
-                    if closing == Some(i) {
-                        env.closing = true;
-                        closers.push(env.locals[name.as_str()].clone());
-                    }
-                }
-            }
-            Stmt::LocalFunction(name, expr) => {
-                env.bind(name, Value::Nil);
-                let value = self.one(env, expr)?;
-                env.locals[name.as_str()].replace(value);
-            }
-            Stmt::Assign(targets, exprs) => self.assignment(env, targets, exprs)?,
-            Stmt::Do(_)
-            | Stmt::If(..)
-            | Stmt::While(..)
-            | Stmt::Repeat(..)
-            | Stmt::For(..)
-            | Stmt::ForIn(..) => return self.nested_statement(env, stmt),
-        }
-        Ok(Flow::Continue)
-    }
-
-    // Nested blocks own their lexical scope. Keep loop state, close
-    // targets and cloned bindings out of the straight-line dispatch frame.
-    #[inline(never)]
-    fn nested_statement(&mut self, env: &Env, stmt: &Stmt) -> Result<Flow> {
-        match stmt {
-            Stmt::Do(body) => return self.block(&mut env.clone(), body),
-            Stmt::If(branches, fallback) => {
-                let mut selected = fallback;
-                for (condition, body) in branches {
-                    if truth(&self.one(env, condition)?) {
-                        selected = body;
-                        break;
-                    }
-                }
-                return self.block(&mut env.clone(), selected);
-            }
-            Stmt::While(condition, body) => {
-                let mark = self.roots.mark();
-                while truth(&self.one(env, condition)?) {
-                    self.roots.restore(mark);
-                    match self.block(&mut env.clone(), body)? {
-                        Flow::Continue => self.statement_hook(env, stmt, true)?,
-                        Flow::Break => break,
-                        flow => return Ok(flow),
-                    }
-                }
-            }
-            Stmt::Repeat(body, condition) => loop {
-                let mark = self.roots.mark();
-                let mut scope = env.clone();
-                // The condition belongs to the iteration's lexical scope.
-                let mut pending = Vec::new();
-                let result = self
-                    .statements(&mut scope, body, &mut pending)
-                    .and_then(|flow| {
-                        let owner = scope.active_owner(self);
-                        self.roots.env(&scope, owner);
-                        Slot::root_all(&mut self.roots, &pending);
-                        if matches!(flow, Flow::Continue) {
-                            self.statement_hook(env, stmt, false)?;
-                        }
-                        if matches!(flow, Flow::Continue) && truth(&self.one(&scope, condition)?) {
-                            Ok(Flow::Break)
-                        } else {
-                            Ok(flow)
-                        }
-                    });
-                let flow = self.leave_block(&mut scope, env.bindings.len(), pending, result)?;
-                self.roots.restore(mark);
-                match flow {
-                    Flow::Continue => {}
-                    Flow::Break => break,
-                    flow => return Ok(flow),
-                }
-            },
-            Stmt::For(name, init, limit, step, body) => {
-                let control = crate::numeric_loop::Control::prepare(
-                    self.one(env, init)?,
-                    self.one(env, limit)?,
-                    self.one(env, step)?,
-                )
-                .map_err(|err| {
-                    let prefix =
-                        debug::statement_location(env, None).or_else(|| self.error_location(0));
-                    self.for_error(prefix, err)
-                })?;
-                self.count_hook()?;
-                self.count_hook()?;
-                let Some(mut control) = control else {
-                    return Ok(Flow::Continue);
-                };
-                if self.budget.is_none()
-                    && !self.debug_state.hook_enabled
-                    && !self.collector.due()
-                    && self.depth < 16
-                    && !self.test_limits_active()
-                    && env.rebound(self).is_none()
-                    && integer_body::execute(self, env, name, body, &mut control)?
-                {
-                    return Ok(Flow::Continue);
-                }
-                let mut scope = env.clone();
-                let base = env.bindings.len();
-                for _ in 0..2 {
-                    Rc::make_mut(&mut scope.bindings)
-                        .push((Rc::from("(for state)"), Rc::new(RefCell::new(Value::Nil))));
-                }
-                scope.bind(name, Value::Nil);
-                let transform = string_call::Transform::parse(name, body);
-                let mark = self.roots.mark();
-                loop {
-                    self.roots.restore(mark);
-                    if let Some(transform) = &transform
-                        && env.rebound(self).is_none()
-                        && transform.run(self, env, &mut control)?
-                    {
-                        break;
-                    }
-                    self.tick()?;
-                    scope.bindings[base].1.replace(control.counter.clone());
-                    scope.bindings[base + 1].1.replace(control.step.clone());
-                    scope.bindings[base + 2].1.replace(control.index.clone());
-                    match self.block(&mut scope, body)? {
-                        Flow::Continue => {}
-                        Flow::Break => break,
-                        flow => return Ok(flow),
-                    }
-                    self.roots.restore(mark);
-                    control = crate::numeric_loop::Control::from_slots([
-                        scope.bindings[base].1.borrow().clone(),
-                        scope.bindings[base + 1].1.borrow().clone(),
-                        scope.bindings[base + 2].1.borrow().clone(),
-                    ]);
-                    let active = control.advance()?;
-                    self.statement_hook(env, stmt, active)?;
-                    if !active {
-                        break;
-                    }
-                    // The index has two owners in the common case (lookup
-                    // map and debug slot). Keep escaped captures distinct.
-                    if scope.bindings.len() != base + 3
-                        || Rc::strong_count(&scope.bindings[base + 2].1) > 2
-                    {
-                        let mut fresh = env.clone();
-                        Rc::make_mut(&mut fresh.bindings)
-                            .extend_from_slice(&scope.bindings[base..base + 2]);
-                        fresh.bind(name, Value::Nil);
-                        scope = fresh;
-                    }
-                }
-            }
-            Stmt::ForIn(names, exprs, body) => {
-                let iter = self.fixed_list(env, exprs, 4)?;
-                let mut pending = Vec::new();
-                let close = at(&iter, 3);
-                if self.needs_close("(for state)", &close)? {
-                    let slot = Rc::new(RefCell::new(close));
-                    self.roots.slot(&slot);
-                    pending.push(slot);
-                }
-                let result = self.for_in(env, stmt, names, &iter, body, pending.first());
-                return self.close_targets(pending, result);
-            }
-            _ => unreachable!("nested statement"),
-        }
-        Ok(Flow::Continue)
     }
 
     fn raise_base_error(&mut self, mut value: Value, level: i32) -> Result<Values> {
@@ -4635,7 +2480,7 @@ impl Lua {
         if fixed {
             self.host_fixed_literals(literals)?;
         }
-        let id = self.guest_function(None)?;
+        let id = self.guest_function()?;
         self.byte_functions
             .insert(id, Rc::new(bytevm::ByteFn::with_names(proto, env, &names)));
         Ok(vec![Value::Function(id)])
@@ -4751,13 +2596,12 @@ impl Lua {
             let env = env();
             #[cfg(feature = "c-host")]
             if self.peer.is_some()
-                && let Ok((_, _, _, count)) = &parsed
+                && let Ok((_, _, count)) = &parsed
             {
                 self.collector.parser_tables = self.collector.parser_tables.saturating_add(*count);
             }
-            let (body, (lines, identifiers)) = match parsed {
-                Ok((body, info, deep, _)) if !deep && cfg!(feature = "tree-source") => (body, info),
-                Ok((body, (lines, identifiers), _, _)) => {
+            match parsed {
+                Ok((body, (lines, identifiers), _)) => {
                     let function =
                         match Self::lower_source(&body, &lines, &identifiers, &label, env) {
                             Ok(function) => function,
@@ -4765,9 +2609,9 @@ impl Lua {
                                 return self.load_diagnostic(allow_fixed, message.into_bytes());
                             }
                         };
-                    let id = self.guest_function(None)?;
+                    let id = self.guest_function()?;
                     self.byte_functions.insert(id, Rc::new(function));
-                    return Ok(vec![Value::Function(id)]);
+                    Ok(vec![Value::Function(id)])
                 }
                 // Overflow is raised inside the protected parser. It
                 // has no chunk prefix and is not a syntax error.
@@ -4777,25 +2621,13 @@ impl Lua {
                     }
                     let trace_len = self.debug_state.failed.as_ref().map_or(0, Vec::len);
                     self.pending_error = Some(self.generated_diagnostic(&msg));
-                    return self.reader_error(msg, trace_len);
+                    self.reader_error(msg, trace_len)
                 }
                 Err(msg) if msg == "error in error handling" => {
-                    return self.load_diagnostic(allow_fixed, msg.into_bytes());
+                    self.load_diagnostic(allow_fixed, msg.into_bytes())
                 }
-                Err(msg) => {
-                    return self.load_diagnostic(allow_fixed, Self::parse_diagnostic(&label, &msg));
-                }
-            };
-            let id = self.guest_function(Some(Rc::new(Closure {
-                identifiers,
-                lines,
-                indexed_only: false,
-                params: Vec::new(),
-                variadic: Some(String::new()),
-                body,
-                locals: scope::Scope::environment(env),
-            })))?;
-            Ok(vec![Value::Function(id)])
+                Err(msg) => self.load_diagnostic(allow_fixed, Self::parse_diagnostic(&label, &msg)),
+            }
         }
     }
 
@@ -5786,7 +3618,6 @@ mod meta;
 mod package;
 #[path = "symbols.rs"]
 mod symbols;
-use diagnostics::call_symbol;
 
 #[path = "gc.rs"]
 mod gc;
@@ -5804,7 +3635,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn source_entries_select_engine_and_keep_debug_labels() -> Result<()> {
+    fn source_entries_use_registers_and_keep_debug_labels() -> Result<()> {
         let mut lua = Lua::new_command();
         lua.set_file_loader(|path| match path {
             Some(b"file.lua" | b"module.lua") => Ok(b"return debug.getinfo(1, 'fS')".to_vec()),
@@ -5834,11 +3665,7 @@ mod tests {
                 panic!("missing frame function for {label}");
             };
             assert_eq!(pair[1], bytes(label));
-            assert_eq!(
-                lua.byte_functions.contains_key(&id),
-                cfg!(not(feature = "tree-source")),
-                "{label}"
-            );
+            assert!(lua.byte_functions.contains_key(&id), "{label}");
         }
         Ok(())
     }
@@ -6045,37 +3872,30 @@ print(temps())
     }
 
     #[test]
-    fn empty_source_bindings_split_on_the_first_write() {
-        let mut state = debug::DebugState::default();
-        state.push(Value::Nil);
-        let empty = state.initial_bindings(0);
-        assert!(Rc::ptr_eq(&empty, &state.locals[0].bindings));
-        let mut env = Env {
-            bindings: state.initial_bindings(0),
-            ..Env::default()
-        };
-        assert!(Rc::ptr_eq(&env.bindings, &empty));
-        env.bind("v", Value::Int(1));
-        assert_eq!(env.bindings.len(), 1);
-        assert!(empty.is_empty());
-        let fixed = state.initial_bindings(7);
-        assert!(fixed.capacity() >= 7);
-        assert!(!Rc::ptr_eq(&fixed, &empty));
-        assert!(state.locals[0].bindings.is_empty());
-    }
-
-    #[test]
-    fn scopes_share_identifier_text_but_shadow_independent_slots() {
-        let mut env = Env::default();
-        env.bind("captured", Value::Int(7));
-        let mut child = env.clone();
-        let (name, slot) = &env.bindings[0];
-        let (copied, cell) = child.locals.get_key_value("captured").unwrap();
-        assert!(Rc::ptr_eq(name, copied));
-        assert!(Rc::ptr_eq(slot, cell));
-        child.bind("captured", Value::Int(8));
-        assert!(!Rc::ptr_eq(slot, &child.locals["captured"]));
-        assert_eq!(*slot.borrow(), Value::Int(7));
+    fn captured_environment_survives_upvalue_join() -> Result<()> {
+        Lua::new().run(
+            br#"
+            local x = 10
+            local function read() return x end
+            local function bump() x = x + 1 end
+            local function callback(y)
+                local f = function() return x + y end
+                local x = 900
+                collectgarbage()
+                return x, f()
+            end
+            bump()
+            local local_x, total = callback(3)
+            assert(local_x == 900 and total == 14)
+            local alt = assert(load('return name', 'alt', 't', {name = 41}))
+            debug.upvaluejoin(alt, 1, read, 1)
+            assert(debug.upvalueid(alt, 1) == debug.upvalueid(read, 1))
+            debug.setupvalue(read, 1, {name = 42})
+            collectgarbage()
+            assert(alt() == 42)
+            "#,
+        )?;
+        Ok(())
     }
 
     #[test]
@@ -6208,7 +4028,7 @@ print(temps())
     }
 
     #[test]
-    fn first_command_write_overrides_unmaterialized_fields_in_both_engines() -> Result<()> {
+    fn first_command_write_overrides_unmaterialized_fields_in_text_and_bytecode() -> Result<()> {
         let source = br#"
             local before = print
             print = 42
@@ -6442,7 +4262,7 @@ print(temps())
     }
 
     #[test]
-    fn command_module_edits_follow_lazy_reads_in_both_engines() -> Result<()> {
+    fn command_module_edits_follow_lazy_reads_in_text_and_bytecode() -> Result<()> {
         let source = br#"
             assert(io.stdout ~= io.stderr)
             assert(type(io.write) == "function" and type(os.clock) == "function")
@@ -6866,30 +4686,8 @@ print(temps())
     }
 
     #[test]
-    fn scalar_lookup_matches_evaluator_limits_and_open_arguments() -> Result<()> {
+    fn scalar_lookup_preserves_open_arguments_and_errors() -> Result<()> {
         let mut vm = Lua::new();
-        let mut env = Env {
-            locals: scope::Scope::environment(Value::Table(0)),
-            ..Env::default()
-        };
-        env.bind("local_name", Value::Int(42));
-        for name in ["print", "missing", "local_name"] {
-            let expr = Expr::Var(name.into());
-            for depth in [0, 63, 64] {
-                for fuel in [0, 1] {
-                    vm.depth = depth;
-                    vm.set_budget(Some(fuel));
-                    let expected = vm.eval(&env, &expr).map(|v| at(&v, 0));
-                    let left = vm.budget;
-                    vm.set_budget(Some(fuel));
-                    assert_eq!(vm.one(&env, &expr), expected);
-                    assert_eq!(vm.budget, left);
-                    assert_eq!(vm.depth, depth);
-                }
-            }
-        }
-        vm.depth = 0;
-        vm.set_budget(None);
         vm.run(
             br#"
             local gc, setmt, check, pack = collectgarbage, setmetatable, assert, table.pack

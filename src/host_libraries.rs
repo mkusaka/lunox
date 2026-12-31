@@ -25,7 +25,7 @@ fn search_thread(thread: usize) -> Option<i64> {
 
 impl Lua {
     fn package_function(&mut self, name: &str, table: usize) -> Result<Value> {
-        let function = self.alloc_function(None);
+        let function = self.alloc_function();
         self.capture_native(function, name, Table(table))?;
         Ok(Function(function))
     }

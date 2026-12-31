@@ -30,13 +30,8 @@ impl Lua {
                     .locals
                     .iter()
                     .flat_map(|frame| frame.bindings.iter().map(|(_, slot)| slot));
-                let captures = self
-                    .functions
-                    .iter()
-                    .flatten()
-                    .flat_map(|f| f.locals.values());
                 let callbacks = self.callback_slots.values().flatten();
-                for slot in locals.chain(captures).chain(callbacks) {
+                for slot in locals.chain(callbacks) {
                     if let Value::Bytes(s) = &*slot.borrow() {
                         visit(s);
                     }

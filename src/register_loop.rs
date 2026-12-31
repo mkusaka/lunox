@@ -5,6 +5,18 @@
 use super::{ByteFn, Frame, Instruction as I, Lua, Opcode::*, Rc, Result, Slot, Value};
 use Value::Int;
 
+// A method can bypass lookup only when the current string metatable
+// delegates to a table and the method is present in that table itself.
+fn raw_string_method(vm: &Lua, receiver: &Value, name: &[u8]) -> Option<Value> {
+    if !matches!(receiver, Value::Bytes(_)) {
+        return None;
+    }
+    let Value::Table(id) = vm.metamethod(receiver, "__index")? else {
+        return None;
+    };
+    vm.lookup_field(id, name)
+}
+
 enum Update {
     AddIndex,
     Add(i64),
@@ -39,13 +51,6 @@ impl Update {
             Self::Constant(c) => c,
         }
     }
-}
-
-// Share the verified arithmetic-series reduction with the source
-// evaluator. This entry point only accepts a complete batch.
-#[inline]
-pub(in crate::vm) fn sum_1024(index: i64, step: i64) -> i64 {
-    Update::AddIndex.batch(0, index, step, 1024)
 }
 
 enum Plan {
@@ -105,7 +110,7 @@ fn string_plan(vm: &Lua, r: &Frame, a: usize, dst: usize, head: I, args: &[u32])
         let Value::Bytes(name) = r.constant(head.c()).ok()? else {
             return None;
         };
-        vm.raw_string_method(&r.read(dst).ok()?, &name)?
+        raw_string_method(vm, &r.read(dst).ok()?, &name)?
     } else {
         let (&arg, prefix) = args.split_last()?;
         let arg = I(arg);
@@ -548,7 +553,7 @@ fn owned_main_frame_batches_only_after_resuming_ordinary_dispatch() -> Result<()
     let mut vm = Lua::new();
     let function = Rc::new(ByteFn::loaded(p, Value::Table(0)));
     let mut r = Frame::new(function.clone(), vec![])?;
-    let id = vm.alloc_function(None);
+    let id = vm.alloc_function();
     vm.byte_functions.insert(id, function);
     r.owner = Some(id);
     r.pc = pc + 1;
@@ -578,5 +583,138 @@ fn owned_main_frame_batches_only_after_resuming_ordinary_dispatch() -> Result<()
     assert_eq!(r.read(0)?, Int(16));
     assert_eq!(r.read(a)?, Int(0));
     assert_eq!(r.read(a + 2)?, Int(17));
+    Ok(())
+}
+
+#[test]
+fn projection_preserves_captured_argument_snapshots_and_destination_aliases() -> Result<()> {
+    let source = br#"local n,c=0,2
+local function nextval(x) c=c+7 return x*3 end
+for i=4099,1,-2 do n=nextval(i) end
+print(n,c)
+local function capture(x) c=c+1 return x end
+for i=1,2050 do n=capture(c) end
+print(n,c)
+local function alias(x) n=n+2 return x+1 end
+for i=1,1030 do n=alias(n) end
+print(n,c)
+local function sub(x) return x-200 end
+for i=1,1024 do n=sub(i) end
+print(n)
+"#;
+    let mut vm = Lua::new();
+    vm.run(source)?;
+    assert_eq!(
+        vm.take_output(),
+        b"3\t14352\n16401\t16402\n17431\t16402\n824\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn commuted_accumulators_preserve_wrapping_and_decline_reversed_subtraction() -> Result<()> {
+    let source = br#"local n=math.maxinteger
+for i=8193,1,-2 do n=i+n end
+print(n)
+for i=1,1030 do n=i-n end
+print(n)
+local a=1
+for i=1,9 do a=a+a end
+print(a)
+local b=13
+for i=1,2049 do b=i~b end
+print(b)
+local c=7
+for i=1,1025 do c=3*c end
+print(c)
+"#;
+    let mut vm = Lua::new();
+    vm.run(source)?;
+    assert_eq!(
+        vm.take_output(),
+        b"-9223372036837990400\n-9223372036837989885\n512\n12\n-1260677205412802539\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn string_probes_leave_global_and_module_tables_lazy() -> Result<()> {
+    let source = br#"
+        local text = "abc"
+        assert(type(text) == "string")
+        assert(string.upper(text) == "ABC")
+    "#;
+    let mut vm = Lua::new_command();
+    vm.mark_final_script();
+    vm.run(source)?;
+    for id in [0, crate::vm::Builtin::StringLib.id()] {
+        assert!(crate::vm::TableSlot::get(&vm.tables[id]).is_none());
+    }
+    Lua::new().run(
+        br#"
+        local text = "abc"
+        local calls = 0
+        local function check()
+            local _ENV = setmetatable({}, {__index = function(_, key)
+                calls = calls + 1
+                if key == "convert" then return string.reverse end
+            end})
+            local result = convert(text)
+            return result
+        end
+        assert(check() == "cba" and calls == 1)
+        "#,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn method_loop_rechecks_primitive_index_and_preserves_lookup_effects() -> Result<()> {
+    let source = br#"local s='a\0bc'
+for i=1,1027 do s=s:reverse() end
+assert(s=='cb\0a')
+for i=1,1026 do s=s:reverse() end
+assert(s=='cb\0a')
+local old=getmetatable('')
+local n=0
+debug.setmetatable('', {__index=function(_,k)
+    n=n+1
+    return old.__index[k]
+end})
+for i=1,19 do s=s:reverse() end
+debug.setmetatable('',old)
+assert(n==19 and s=='a\0bc')
+print(n)
+"#;
+    let p = crate::codegen::compile_chunk(source, b"=methods")?;
+    crate::validate::validate(&p)?;
+    let mut source_vm = Lua::new();
+    source_vm.run(source)?;
+    assert_eq!(source_vm.take_output(), b"19\n");
+    let mut registers = Lua::new();
+    registers.run_bytecode(&crate::chunk::dump(&p, false)?)?;
+    assert_eq!(registers.take_output(), b"19\n");
+    Ok(())
+}
+
+#[test]
+fn joined_string_operands_follow_the_new_cell_on_direct_calls_and_loops() -> Result<()> {
+    let source = br#"
+        local x,y='old','abc'
+        local function donor() return y end
+        local function f()
+            local before=x
+            debug.upvaluejoin(f,1,donor,1)
+            local direct=string.upper(x)
+            for i=1,1025 do x=string.reverse(x) end
+            return before,direct,x
+        end
+        local a,b,c=f()
+        assert(a=='old' and b=='ABC' and c=='cba')
+        assert(x=='old' and y=='cba')
+    "#;
+    Lua::new().run(source)?;
+    let p = crate::codegen::compile_chunk(source, b"=joined-string")?;
+    Lua::new().run_bytecode(&crate::chunk::dump(&p, false)?)?;
     Ok(())
 }

@@ -1,6 +1,6 @@
 //! View lexical bindings without copying their values. Numeric levels count
 //! down from the active native debug call, just like the Lua stack API.
-use super::{Env, Key, Lua, Rc, RefCell, Result, Slot, Value, Values, Varargs, at, bytes};
+use super::{Key, Lua, Rc, RefCell, Result, Slot, Value, Values, at, bytes};
 
 pub(super) type Bindings = Rc<Vec<(Rc<str>, Slot)>>;
 pub(super) type Extra = Rc<RefCell<Values>>;
@@ -39,112 +39,6 @@ pub(super) fn extra_field(extra: Option<&Extra>, key: Option<Key>) -> Value {
     })
 }
 
-// A lexical CLOSE separates only the leaving stack suffix from captured
-// cells. Older bindings must still share edits with surrounding closures.
-// Close markers are registered in declaration order.
-pub(super) fn detach_scope(env: &mut Env, base: usize, closers: &mut [Slot]) {
-    let mut pending = closers.iter_mut().peekable();
-    for (_, cell) in Rc::make_mut(&mut env.bindings).iter_mut().skip(base) {
-        let copy = Rc::new(RefCell::new(cell.borrow().clone()));
-        if let Some(marker) = pending.next_if(|slot| Rc::ptr_eq(slot, cell)) {
-            *marker = copy.clone();
-        }
-        *cell = copy;
-    }
-}
-
-// A RETURN with active close handlers first separates the stack from
-// captured upvalues. Keep the mapping across nested block unwinds so
-// later closers and the debugger share the same editable stack slots.
-pub(super) struct Returning {
-    original: Bindings,
-    live: Bindings,
-    results: std::ops::Range<usize>,
-}
-
-impl Returning {
-    pub(super) fn new(env: &Env, exprs: &[super::Expr], values: Values) -> Self {
-        let mut live: Vec<_> = env
-            .bindings
-            .iter()
-            .map(|(name, cell)| (name.clone(), Rc::new(RefCell::new(cell.borrow().clone()))))
-            .collect();
-        // Lua can return a single local from its own slot. All other
-        // result lists occupy consecutive temporaries above the locals.
-        let local = if let [expr] = exprs {
-            let mut value = expr;
-            while let super::Expr::Paren(inner) = value {
-                value = inner;
-            }
-            if let super::Expr::Var(name) = value {
-                live.iter()
-                    .rposition(|(key, _)| key.as_ref() == name.as_str())
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        let results = if let Some(index) = local {
-            index..index + 1
-        } else {
-            let start = live.len();
-            if !values.is_empty() {
-                let label: Rc<str> = Rc::from("(temporary)");
-                live.extend(
-                    values
-                        .into_iter()
-                        .map(|value| (label.clone(), Rc::new(RefCell::new(value)))),
-                );
-            }
-            start..live.len()
-        };
-        Self {
-            original: env.bindings.clone(),
-            live: Rc::new(live),
-            results,
-        }
-    }
-
-    // At RETURN the lexical stack has become a detached debug view.
-    // Keep its live cells and the closure captures, dropping any stale
-    // lexical references to objects overwritten by a close callback.
-    pub(super) fn frame(&self, env: &Env) -> Env {
-        let mut frame = env.clone();
-        frame.bindings = self.live.clone();
-        if let Some(closure) = &env.captured {
-            frame.locals = closure.locals.clone();
-        }
-        frame
-    }
-
-    pub(super) fn publish(&self, vm: &mut Lua, closers: &mut [Slot]) {
-        for cell in closers {
-            if let Some(index) = self
-                .original
-                .iter()
-                .position(|(_, slot)| Rc::ptr_eq(slot, cell))
-            {
-                *cell = self.live[index].1.clone();
-            }
-        }
-        for (_, cell) in self.live.iter() {
-            vm.roots.slot(cell);
-        }
-        if let Some(locals) = vm.debug_state.locals.last_mut() {
-            locals.view = None;
-            locals.bindings = self.live.clone();
-        }
-    }
-
-    pub(super) fn values(&self) -> Values {
-        self.live[self.results.clone()]
-            .iter()
-            .map(|(_, cell)| cell.borrow().clone())
-            .collect()
-    }
-}
-
 // A successful write returns only the label. A read returns the label
 // and the existing value, including nil.
 fn edit_local(name: Value, slot: &mut Value, replacement: Option<Value>) -> Values {
@@ -154,10 +48,6 @@ fn edit_local(name: Value, slot: &mut Value, replacement: Option<Value>) -> Valu
     } else {
         vec![name, slot.clone()]
     }
-}
-
-fn hook_gap(registers: u8, live: usize) -> usize {
-    usize::from(registers).saturating_sub(live)
 }
 
 fn hook_cell(stack: usize, level: usize, depth: usize, live: usize, index: usize) -> Option<usize> {
@@ -172,38 +62,14 @@ fn hook_cell(stack: usize, level: usize, depth: usize, live: usize, index: usize
 // through setlocal must survive collection after that call has returned.
 pub(super) struct HookWindow {
     depth: usize,
-    source: Option<usize>,
     cells: Extra,
 }
 
 impl HookWindow {
-    pub(super) fn new(
-        depth: usize,
-        source: Option<usize>,
-        table: Value,
-        roots: &mut super::gc::Roots,
-    ) -> Self {
+    pub(super) fn new(depth: usize, table: Value, roots: &mut super::gc::Roots) -> Self {
         let cells = Rc::new(RefCell::new(vec![table]));
         roots.extra(&cells);
-        Self {
-            depth,
-            source,
-            cells,
-        }
-    }
-
-    // This is called only after normal binding lookup has missed. Source
-    // frames have no backing register file. Unknown spare cells start nil.
-    fn expand(&mut self, functions: &[Option<Rc<super::Closure>>], live: usize) {
-        if let Some(id) = self.source.take()
-            && let Some(Some(closure)) = functions.get(id)
-            && let Ok(frame) = closure.compile_frame()
-        {
-            let gap = hook_gap(frame.proto.max_stack, live);
-            let mut cells = self.cells.borrow_mut();
-            cells.resize(gap + 1, Value::Nil);
-            cells.swap(0, gap);
-        }
+        Self { depth, cells }
     }
 }
 
@@ -222,7 +88,6 @@ pub(super) struct Locals {
     pub(super) bindings: Bindings,
     extra: Option<Extra>,
     hidden_fixed: Option<u8>,
-    failed_operands: bool,
     original: Option<Box<[Value]>>,
     view: Option<RegisterView>,
 }
@@ -303,51 +168,9 @@ impl Locals {
             bindings,
             extra: None,
             hidden_fixed: None,
-            failed_operands: false,
             original: None,
             view: None,
         }
-    }
-
-    // Every nested argument unwinds separately. Only the first failure
-    // still has the complete caller prefix, including outer expressions.
-    pub(super) fn preserve_operands(&mut self, slots: &[(usize, Value)], depth: usize) {
-        if self.failed_operands {
-            return;
-        }
-        self.failed_operands = true;
-        let label: Rc<str> = Rc::from("(temporary)");
-        let bindings = Rc::make_mut(&mut self.bindings);
-        for (owner, value) in slots {
-            if *owner == depth {
-                bindings.push((label.clone(), Rc::new(RefCell::new(value.clone()))));
-            }
-        }
-    }
-
-    // An enclosing block of a failed frame has fewer live bindings. Keep
-    // the innermost view through the rest of the unwind.
-    pub(super) fn source_failure(&mut self, env: &Env) {
-        self.source(env);
-        self.failed_operands = true;
-    }
-
-    pub(super) fn source(&mut self, env: &Env) {
-        if self.failed_operands {
-            return;
-        }
-        self.view = None;
-        self.bindings = env.bindings.clone();
-        self.hidden_fixed = match env.varargs {
-            Varargs::Hidden(_) => {
-                u8::try_from(env.captured.as_ref().map_or(0, |f| f.params.len())).ok()
-            }
-            _ => None,
-        };
-        self.extra = match &env.varargs {
-            Varargs::Hidden(args) => args.clone(),
-            _ => None,
-        };
     }
 
     // Store a shared view of the slots. The common CALL path neither
@@ -433,7 +256,7 @@ impl Locals {
 
     // Lower bound for the part of this frame below its callee. For
     // ordinary register calls the saved A operand is the exact cut.
-    pub(super) fn caller_slots(&self, source: bool) -> usize {
+    pub(super) fn caller_slots(&self) -> usize {
         use crate::opcode::{Instruction, Opcode};
         let extra = self
             .extra
@@ -454,11 +277,7 @@ impl Locals {
             }
             return visible;
         }
-        if source {
-            self.bindings.len() + extra
-        } else {
-            0
-        }
+        0
     }
 
     // A return hook may edit the original register or a transfer cell.
@@ -577,19 +396,14 @@ impl Lua {
         let index = usize::try_from(n.wrapping_sub(1)).unwrap_or(usize::MAX);
         if !write {
             if let Value::Function(id) = target {
-                let label = if let Some(f) = self.byte_functions.get(&id) {
+                let label = self.byte_functions.get(&id).and_then(|f| {
                     f.proto
                         .debug
                         .active_locals(0)
                         .nth(index)
                         .and_then(|v| v.name.clone())
                         .map(Value::bytes)
-                } else {
-                    self.functions[id]
-                        .as_ref()
-                        .and_then(|f| f.params.get(index))
-                        .map(|s| bytes(s))
-                };
+                });
                 return Ok(vec![label.unwrap_or(Value::Nil)]);
             }
             if matches!(target, Value::Native(_)) {
@@ -702,22 +516,11 @@ impl Lua {
             return Ok(edit_local(bytes("(vararg)"), slot, replacement));
         }
         let Some((name, slot)) = frame.bindings.get(index) else {
-            let mut live = frame.bindings.len();
-            if n > 0 {
-                for (depth, value) in &mut state.operands {
-                    if Some(*depth) == state.stack.len().checked_sub(level) {
-                        if index == live {
-                            return Ok(edit_local(bytes("(temporary)"), value, replacement));
-                        }
-                        live += 1;
-                    }
-                }
-            }
+            let live = frame.bindings.len();
             if n > 0
                 && let Some(window) = &mut state.hook_window
                 && let Some(cell) = hook_cell(state.stack.len(), level, window.depth, live, index)
             {
-                window.expand(&self.functions, live);
                 let mut cells = window.cells.borrow_mut();
                 if let Some(slot) = cells.get_mut(cell) {
                     return Ok(edit_local(bytes("(temporary)"), slot, replacement));

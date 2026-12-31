@@ -1337,7 +1337,7 @@ impl Lua {
                 "too many arguments",
             )));
         }
-        let id = self.guest_function(None)?;
+        let id = self.guest_function()?;
         // FILE* must remain reachable through the iterator even if the
         // fourth result of io.lines is discarded by the caller.
         let slots: Vec<_> = [

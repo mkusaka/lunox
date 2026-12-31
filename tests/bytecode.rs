@@ -1,4 +1,4 @@
-//! Cross-check the tree interpreter and register VM through serialization.
+//! Cross-check source text and serialized chunks.
 use lunox::{Lua, chunk, codegen, compiler};
 
 #[test]
@@ -17,9 +17,9 @@ fn compare_execution_paths() -> Result<(), String> {
         let block = compiler::compile(source.as_bytes())?;
         let proto = codegen::generate(&block)?;
         lunox::validate::validate(&proto)?;
-        let mut tree = Lua::new();
-        let expected = tree.run(source.as_bytes())?;
-        let expected_output = tree.take_output();
+        let mut text = Lua::new();
+        let expected = text.run(source.as_bytes())?;
+        let expected_output = text.take_output();
         for strip in [false, true] {
             let mut vm = Lua::new();
             vm.set_budget(Some(10_000));
