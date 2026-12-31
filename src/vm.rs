@@ -4429,6 +4429,12 @@ impl Lua {
                 .try_reserve(next.len())
                 .map_err(|_| "reader allocation failed")?;
             buffer.extend_from_slice(next);
+            if buffer.len() == next.len()
+                && buffer[0] != 0x1b
+                && crate::lexer::rejected_reader_prefix(&buffer)
+            {
+                break;
+            }
             if buffer[0] == 0x1b && buffer.len() >= threshold {
                 threshold = match decoded.take() {
                     Some(output) => crate::chunk::probe_binary(&buffer, Some(output)),

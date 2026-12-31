@@ -186,7 +186,7 @@ pub(crate) fn parse_runtime(
 ) -> Parsed<ParsedChunk> {
     let mut lines;
     let (mut tokens, token_lines) = if let Some(shared) = short_lines(source) {
-        let tokens = crate::lexer::lex(source)?;
+        let tokens = lex_with_lines(source, |_| {})?;
         let map = &shared[shared.len() - tokens.len()..];
         (tokens, map)
     } else {
@@ -859,7 +859,15 @@ impl Parser<'_> {
     fn error_at(&self, position: usize, message: &str) -> String {
         let (token, line) =
             crate::lexer::token_at(self.input, position).unwrap_or_else(|| ("<eof>".to_owned(), 1));
-        format!("chunk:{line}: {message} near {token}")
+        Self::diagnostic(line, message, &token)
+    }
+
+    fn diagnostic(line: usize, message: &str, token: &str) -> String {
+        if token.is_empty() {
+            format!("chunk:{line}: {message}")
+        } else {
+            format!("chunk:{line}: {message} near {token}")
+        }
     }
 
     // luaK_semerror uses the end of the most recently consumed token
@@ -891,14 +899,13 @@ impl Parser<'_> {
     fn missing_symbol(&self, symbol: &str, opening: Option<(&str, u32)>) -> String {
         let (token, line) = crate::lexer::token_at(self.input, self.position)
             .unwrap_or_else(|| ("<eof>".to_owned(), 1));
+        let mut message = format!("'{symbol}' expected");
         if let Some((opener, first)) = opening
             && line != first as usize
         {
-            return format!(
-                "chunk:{line}: '{symbol}' expected (to close '{opener}' at line {first}) near {token}"
-            );
+            message.push_str(&format!(" (to close '{opener}' at line {first})"));
         }
-        format!("chunk:{line}: '{symbol}' expected near {token}")
+        Self::diagnostic(line, &message, &token)
     }
 
     fn name(&mut self) -> Parsed<String> {

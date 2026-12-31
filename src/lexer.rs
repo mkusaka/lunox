@@ -184,10 +184,17 @@ fn token_hints_are_bounded_and_allow_dense_input_to_grow() -> Result<(), String>
 }
 
 pub fn lex(source: &[u8]) -> Result<Vec<Token>, String> {
-    lex_with_lines(source, |_| {})
+    scan::<false>(source, |_| {})
 }
 
 pub(crate) fn lex_with_lines(
+    source: &[u8],
+    record: impl FnMut(usize),
+) -> Result<Vec<Token>, String> {
+    scan::<true>(source, record)
+}
+
+fn scan<const PARSER: bool>(
     source: &[u8],
     mut record: impl FnMut(usize),
 ) -> Result<Vec<Token>, String> {
@@ -200,14 +207,41 @@ pub(crate) fn lex_with_lines(
     let mut tokens = Vec::with_capacity(token_capacity(source));
     loop {
         let token = scanner
-            .next_token()
+            .next_token::<PARSER>()
             .map_err(|message| scanner.diagnostic(message))?;
         record(scanner.token_line);
+        if PARSER && token == Token::Sym("\0") {
+            // No production accepts a raw byte. A later malformed literal
+            // must not replace the grammar diagnostic at or before it.
+            tokens.push(token);
+            record(scanner.line);
+            tokens.push(Token::Eof);
+            return Ok(tokens);
+        }
         if token == Token::Eof {
             tokens.push(token);
             return Ok(tokens);
         }
         tokens.push(token);
+    }
+}
+
+// Inspect the first reader piece only once, without rescanning a growing
+// prefix on every refill. The scanner has to see the byte after a raw
+// token before Lua can reject it. Incomplete strings may still continue.
+pub(crate) fn rejected_reader_prefix(source: &[u8]) -> bool {
+    let mut scanner = Scanner {
+        rest: source,
+        token: source,
+        line: 1,
+        token_line: 1,
+    };
+    loop {
+        match scanner.next_token::<true>() {
+            Ok(Token::Sym("\0")) => return !scanner.rest.is_empty(),
+            Ok(Token::Eof) | Err(_) => return false,
+            _ => {}
+        }
     }
 }
 
@@ -222,15 +256,20 @@ pub(crate) fn token_at(source: &[u8], index: usize) -> Option<(String, usize)> {
         token_line: 1,
     };
     for _ in 0..index {
-        scanner.next_token().ok()?;
+        scanner.next_token::<true>().ok()?;
     }
-    let token = scanner.next_token().ok()?;
+    let token = scanner.next_token::<true>().ok()?;
     let raw = &scanner.token[..scanner.token.len() - scanner.rest.len()];
     // Lua quotes the scanner buffer, including delimiters but with
     // escapes and physical newlines already decoded. Its %s stops at NUL.
     let decoded;
     let text = match token {
         Token::Eof => return Some(("<eof>".to_owned(), scanner.line)),
+        // Lua omits the entire near clause for token number zero.
+        Token::Sym("\0") if raw[0] == 0 => return Some((String::new(), scanner.line)),
+        Token::Sym("\0") if !raw[0].is_ascii_graphic() => {
+            return Some((format!("'<\\{}>'", raw[0]), scanner.line));
+        }
         Token::Bytes(bytes) => {
             let width = if let [b'[', rest @ ..] = raw {
                 rest.iter().position(|&c| c == b'[')? + 2
@@ -386,7 +425,7 @@ impl Scanner<'_> {
         }
     }
 
-    fn next_token(&mut self) -> Result<Token, &'static str> {
+    fn next_token<const PARSER: bool>(&mut self) -> Result<Token, &'static str> {
         loop {
             self.skip_space();
             self.token = self.rest;
@@ -433,7 +472,14 @@ impl Scanner<'_> {
             return Ok(Token::Sym(token));
         }
         self.pop();
-        Err("unexpected symbol")
+        if PARSER {
+            // Lua forwards unrecognized bytes to the grammar. None can
+            // match a valid symbol, so use one internal marker and recover
+            // the original byte in token_at only on a diagnostic.
+            Ok(Token::Sym("\0"))
+        } else {
+            Err("unexpected symbol")
+        }
     }
 
     fn long_string(&mut self, comment: bool) -> Result<Option<Vec<u8>>, &'static str> {

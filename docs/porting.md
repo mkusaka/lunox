@@ -64,6 +64,14 @@ Lunox buffers the input before parsing and permits 196 on both calls.
 Matching these boundaries requires accounting for the active parser
 frames when the lexer requests another byte.
 
+The first text piece is checked for an unrecognized byte outside strings
+and comments. Given `return @ ` with a trailing space, the compiler
+reports the syntax error without invoking the reader again. Given
+`return @` at the very end of the piece, Lua requests the lookahead
+byte first. Early errors in later pieces and grammar errors without an
+unrecognized byte still need parser-driven refill. The standalone Rust
+`lexer::lex` API continues to reject unrecognized bytes directly.
+
 ## Reproduction and triage
 
 Run from the repository root with Ohm, Python 3 and a C toolchain.
