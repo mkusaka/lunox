@@ -75,7 +75,8 @@ struct lua_State {
     unsigned char reading, yieldable_hook, hook_yielded, callback_growth;
     HookSlot updates[HOOK_SLOTS];
     atomic_int latest, pending_hooks;
-    int64_t yield_count, resume_count;
+    int64_t yield_count;
+    int32_t resume_count, levels;
     int64_t continuation;
     jmp_buf *handler;
     struct { void *data; uint32_t bytes, base_limit; } stack;
@@ -469,19 +470,20 @@ static void reserve_finalizers(lua_State *L,size_t top,int c_collection) {
     if (!transfer(L->fd,reply,sizeof(reply),1)) abort();
 }
 
-static CallFrame *enter_frame(lua_State *L,int64_t handle) {
+/* Lua and library activations also occupy a CallInfo. The callback uses
+ * the first idle record once the list covers every level. */
+static CallFrame *enter_frame(lua_State *L,int64_t handle,size_t levels) {
     CallFrame **slot=&L->frames;
-    size_t depth=1;
-    while (*slot && frame_busy(*slot)) {
-        slot=&(*slot)->next;
-        depth++;
-    }
-    if (!*slot) {
+    while (*slot && frame_busy(*slot)) slot=&(*slot)->next;
+    CallFrame **end;
+    size_t total=count_frames(L,&end);
+    while (total<levels || !*slot) {
         CallFrame *fresh=retry_resize(L,NULL,0,sizeof(*fresh));
         if (!fresh) client_oom(L);
         *fresh=(CallFrame){0};
-        *slot=fresh;
-        request(L,"framebytes",depth*sizeof(*fresh),0,NULL,0);
+        *end=fresh;
+        end=&fresh->next;
+        request(L,"framebytes",++total*sizeof(*fresh),0,NULL,0);
     }
     CallFrame *frame=*slot;
     frame->handler=L->handler;
@@ -489,7 +491,7 @@ static CallFrame *enter_frame(lua_State *L,int64_t handle) {
     return frame;
 }
 
-static void invoke(lua_State *L, int64_t handle, int resuming) {
+static void invoke(lua_State *L, int64_t handle, int resuming, const int64_t *levels) {
     if (!resuming && (handle <= 0 || (uint64_t)handle > shared(L)->count)) abort();
     jmp_buf scope;
     jmp_buf *previous = L->handler;
@@ -498,11 +500,13 @@ static void invoke(lua_State *L, int64_t handle, int resuming) {
     int previous_hook = L->yieldable_hook;
     int previous_yield = L->hook_yielded;
     L->yieldable_hook = L->hook_yielded = 0;
+    int32_t previous_levels = L->levels;
+    if (levels) L->levels=(int32_t)levels[0];
     CallFrame *volatile frame=NULL;
     volatile int result = -1;
     switch (setjmp(scope)) {
         case 0:
-            if (!resuming) frame=enter_frame(L,handle);
+            if (!resuming) frame=enter_frame(L,handle,levels ? (size_t)levels[1] : 0);
             if (resuming==-2) result=foreign_close(L,handle);
             else if (resuming<0) result=dispatch_hook(L,handle);
             else if (resuming) {
@@ -520,6 +524,7 @@ static void invoke(lua_State *L, int64_t handle, int resuming) {
     }
     if (frame) frame->handler=NULL;
     L->handler = previous;
+    L->levels = previous_levels;
     if (result == 0 && L->hook_yielded) {
         result = -2;
         L->yield_count = 0;
@@ -896,10 +901,48 @@ static int64_t copy_result(lua_State *L,Buffer *buf,int collect,int64_t index,in
     return id;
 }
 
+typedef struct { lua_Reader read; void *ud; } TextReader;
+
+/* The worker's parser needs its next text block. The reader can call
+ * back into Lua, so finish its nested requests before replying. An error
+ * object stays on the stack for the worker to raise from the parser. */
+static void read_text(lua_State *L,const TextReader *reader) {
+    if (!reader) abort();
+    jmp_buf scope,*previous=L->handler;
+    const char *volatile chunk=NULL;
+    volatile size_t size=0;
+    volatile int64_t status=0;
+    L->handler=&scope;
+    switch (setjmp(scope)) {
+    case 0: {
+        size_t len=0;
+        const char *next=reader->read(L,reader->ud,&len);
+        if (next && len) {
+            chunk=next;
+            size=len;
+        }
+        break;
+    }
+    case 4: status=LUA_ERRMEM; break;
+    default: status=LUA_ERRRUN; break;
+    }
+    L->handler=previous;
+    if (size>LUNOX_PAYLOAD_LIMIT) {
+        size=0;
+        status=LUA_ERRMEM;
+    }
+    send_context(L,0);
+    unsigned char reply[40]="readtext";
+    int64_t words[]={status,0,(int64_t)size};
+    memcpy(reply+16,words,sizeof(words));
+    if (!transfer(L->fd,reply,sizeof(reply),1) ||
+        !transfer(L->fd,(void *)chunk,size,1)) abort();
+}
+
 static int64_t exchange_scope(lua_State *L, const char *op, int64_t a, int64_t b,
                              const char *data, size_t len, const char *name, const char *mode,
                              const FixedInput *fixed_input, const TextTarget *target,
-                             luaL_Buffer *search) {
+                             luaL_Buffer *search, const TextReader *reader) {
     PendingResize pending={0};
     int64_t format_ids[FORMAT_DEPTH];
     size_t format_depth=0;
@@ -967,12 +1010,15 @@ retry_request:
         }
         if (status == LX_CALL || (status==LX_RESUME_YIELD || status==LX_RESUME_ERROR ||
             status==LX_RESUME_HANDLER || status==LX_HOOK) || status == LX_RESUME_MEMORY) {
-            int64_t tid;
-            if(n!=8 || !transfer(L->fd,&tid,8,0) || tid<0) abort();
+            /* Calls add the active and the highest activation count. */
+            int64_t tid, levels[2];
+            if (!transfer(L->fd,&tid,8,0) || tid<0) abort();
+            if (n!=(status==LX_CALL ? 24 : 8) ||
+                (status==LX_CALL && !transfer(L->fd,levels,16,0))) abort();
             int code=status==LX_RESUME_YIELD ? LUA_YIELD : status==LX_RESUME_ERROR ? LUA_ERRRUN :
                      status==LX_RESUME_HANDLER ? LUA_ERRERR : status==LX_HOOK ? -1 :
                      status==LX_RESUME_MEMORY ? LUA_ERRMEM : 0;
-            invoke(thread_state(L,tid),value,code); continue;
+            invoke(thread_state(L,tid),value,code,status==LX_CALL ? levels : NULL); continue;
         }
         L->length = n;
         L->data = "";
@@ -993,7 +1039,9 @@ retry_request:
             return value;
         }
         if (status == LX_DONE && !strcmp(op,"resume")) {
-            if (n!=8 || !transfer(L->fd,&L->resume_count,8,0)) abort();
+            int64_t count;
+            if (n!=8 || !transfer(L->fd,&count,8,0) || count<-1 || count>INT_MAX) abort();
+            L->resume_count=(int32_t)count;
             return value;
         }
         if (status == LX_DONE && target) {
@@ -1010,7 +1058,7 @@ retry_request:
         if (status==LX_CLOSE_FILE) {
             int64_t tid;
             if (n!=8 || !transfer(L->fd,&tid,8,0) || tid<0) abort();
-            invoke(thread_state(L,tid),value,-2);
+            invoke(thread_state(L,tid),value,-2,NULL);
             continue;
         }
         if (status==LX_FILE_STATE && !n) {
@@ -1174,6 +1222,16 @@ retry_request:
             if (!transfer(L->fd,reply,sizeof(reply),1)) abort();
             continue;
         }
+        if (status == LX_RESERVE_FRAMES) {
+            int64_t tid;
+            if (n!=8 || !transfer(L->fd,&tid,8,0) || tid<0) abort();
+            lua_State *t=try_thread_state(L,tid);
+            unsigned char reply[40]="framecount";
+            int64_t total=t ? (int64_t)extend_frames(t,(size_t)value) : -1;
+            memcpy(reply+16,&total,8);
+            if (!transfer(L->fd,reply,sizeof(reply),1)) abort();
+            continue;
+        }
         if (status == LX_RETAIN_FRAME || status == LX_RELEASE_FRAME) {
             lua_State *t=try_thread_state(L,value);
             if (!t) abort();
@@ -1198,6 +1256,10 @@ retry_request:
             int64_t actual=t->stack.bytes;
             memcpy(reply+16,&actual,8);
             if (!transfer(L->fd,reply,sizeof(reply),1)) abort();
+            continue;
+        }
+        if (status == LX_READ_TEXT) {
+            read_text(L,reader);
             continue;
         }
         if (status == LX_SEARCH_PATH) {
@@ -1365,7 +1427,12 @@ retry_request:
         if (status == LX_RESERVE_FINALIZERS) {
             /* A negative request comes from Lua collectgarbage, with
              * no enclosing lua_gc to consume the sweep flag. */
+            int64_t levels;
+            if (n!=8 || !transfer(L->fd,&levels,8,0)) abort();
+            int32_t previous=L->levels;
+            L->levels=(int32_t)levels;
             reserve_finalizers(L,(size_t)(value<0 ? -value : value),value>0);
+            L->levels=previous;
             continue;
         }
         if (status == LX_NEW_THREAD && !n) {
@@ -1432,7 +1499,11 @@ retry_request:
             size_t size = ordinary ? string_allocation((size_t)n) : sizeof(Buffer)+(size_t)n+1;
             if (!size) abort();
             if (ordinary) reserve_copy(owner(L),(size_t)n);
-            Buffer *buf = client_resize(L,NULL,ordinary ? LUA_TSTRING : 0,size);
+            /* The serialized chunk is transport storage. Lua streams it
+             * to the writer without a guest allocation. */
+            int private = status == LX_DONE && !strcmp(op,"dump");
+            Buffer *buf = private ? malloc(size)
+                : client_resize(L,NULL,ordinary ? LUA_TSTRING : 0,size);
             if (!buf) {
                 drain_payload(L,(size_t)n,status==LX_OUTPUT ? stdout : NULL);
                 if (status == LX_OUTPUT) continue;
@@ -1458,7 +1529,7 @@ retry_request:
                 client_resize(L,buf,size,0);
                 continue;
             }
-            if (status == LX_DONE && !strcmp(op,"dump")) {
+            if (private) {
                 buf->len = n;
                 shared(L)->dump = buf;
                 return value;
@@ -1503,13 +1574,13 @@ static void search_scope(lua_State *L,int64_t tid) {
     msg.size=sizeof(msg.init.b);
     msg.n=2;
     memcpy(msg.b,"\n\t",2);
-    exchange_scope(active,"findloader",token,0,NULL,0,NULL,NULL,NULL,NULL,&msg);
+    exchange_scope(active,"findloader",token,0,NULL,0,NULL,NULL,NULL,NULL,&msg,NULL);
 }
 
 static int64_t exchange_into(lua_State *L, const char *op, int64_t a, int64_t b,
                              const char *data, size_t len, const char *name, const char *mode,
                              const FixedInput *fixed_input, const TextTarget *target) {
-    return exchange_scope(L,op,a,b,data,len,name,mode,fixed_input,target,NULL);
+    return exchange_scope(L,op,a,b,data,len,name,mode,fixed_input,target,NULL,NULL);
 }
 
 static int64_t exchange(lua_State *L, const char *op, int64_t a, int64_t b,
@@ -1894,14 +1965,15 @@ static int visit_dump(lua_State *L,lua_Writer write,void *ud,const Buffer *block
     lua_newtable(L);
     int anchor=lua_gettop(L);
     lua_Integer saved=0;
+    int status=0;
     for (size_t i=0;i<count;i++) {
         uint32_t word;
         memcpy(&word,block->bytes+size+i*4,4);
         int literal=(int)(word>>31);
         size_t end=word & UINT32_C(0x7fffffff);
         if (!dump_range(size,start,end,literal)) abort();
-        int status=write(L,block->bytes+start,end-start,ud);
-        if (status) return status;
+        /* A stopped dump still records the remaining strings. */
+        if (!status) status=write(L,block->bytes+start,end-start,ud);
         if (literal) {
             if (block->bytes[end-1]) abort();
             request(L,"push",LUA_TSTRING,0,block->bytes+start,end-start-1);
@@ -1911,7 +1983,7 @@ static int visit_dump(lua_State *L,lua_Writer write,void *ud,const Buffer *block
         start=end;
     }
     if (start!=size) abort();
-    return write(L,NULL,0,ud);
+    return status ? status : write(L,NULL,0,ud);
 }
 
 /* A writer can call the API, dump a second function or raise to the
@@ -1933,7 +2005,7 @@ static int write_dump(lua_State *L, lua_Writer write, void *ud, Buffer *block) {
     default: abort();
     }
     L->handler = previous;
-    client_resize(L,block,sizeof(*block)+block->len+1,0);
+    free(block);
     if (raised) longjmp(*previous,raised);
     return rc;
 }
@@ -2261,7 +2333,7 @@ static int protected_load(lua_State *L,lua_Reader read_fn,void *ud,
     case 0: {
         size_t size=0;
         size_t threshold=1;
-        int fixed=0;
+        int fixed=0, text=0;
         /* Lua publishes a parser anchor before entering the first reader.
          * Its table allocation can fail even for a contiguous input. */
         identity(L,R("parseranchor",0,0),LUA_TTABLE);
@@ -2280,6 +2352,13 @@ static int protected_load(lua_State *L,lua_Reader read_fn,void *ud,
                     size=1;
                     break;
                 }
+            }
+            if (!size && chunk[0]!=LUA_SIGNATURE[0]) {
+                /* The parser requests the remaining blocks itself. */
+                text=1;
+                source=chunk;
+                size=len;
+                break;
             }
             size_t target=reader_capacity(size,len,capacity,LUNOX_PAYLOAD_LIMIT);
             if (!target) client_oom(L);
@@ -2313,7 +2392,7 @@ static int protected_load(lua_State *L,lua_Reader read_fn,void *ud,
         /* A name length of -1 reuses the
          * source (luaL_loadstring). A mode length of -1 denotes NULL. */
         size_t len=read_fn ? size : input_len;
-        if (!read_fn || !len) pending=parser_closure(L,source,len,mode);
+        if (!pending) pending=parser_closure(L,source,len,mode);
         const char *label=name ? name : "?";
         int64_t namesize=(int64_t)strlen(label);
         int64_t modesize=mode ? (int64_t)strlen(mode) : -1;
@@ -2322,8 +2401,10 @@ static int protected_load(lua_State *L,lua_Reader read_fn,void *ud,
             label=NULL;
         }
         FixedInput contiguous={NULL,source,0,len};
-        int64_t result=exchange(L,"loadbuffer",namesize,modesize,source,len,label,mode,
-                                read_fn ? parts : &contiguous);
+        TextReader reader={read_fn,ud};
+        int64_t result=exchange_scope(L,text ? "loadreader" : "loadbuffer",namesize,modesize,
+                                      source,len,label,mode,read_fn ? parts : &contiguous,
+                                      NULL,NULL,text ? &reader : NULL);
         if (result<0 && result!=INT64_MIN) {
             if (pending) {
                 publish_function(L,-result,pending,pending->bytes,NULL);
@@ -2350,7 +2431,7 @@ static int protected_load(lua_State *L,lua_Reader read_fn,void *ud,
     client_resize(L,bytes,capacity,0);
     if (status==LUA_ERRRUN && R("isloadmem",-1,0)) status=LUA_ERRMEM;
     /* Keep only the new function or error above the caller's prefix. */
-    if (lua_gettop(L)>base+1) {
+    if (R("loadend",0,0)>base+1) {
         lua_replace(L,base+1);
         lua_settop(L,base+1);
     }

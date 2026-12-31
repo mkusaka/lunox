@@ -71,6 +71,7 @@ static inline int reply_frame_fits(int64_t status, int64_t value, int64_t n,
     case LX_LINE_STACK: return value>=21 && value<=1000000 && n==8;
     case LX_SEARCH: case LX_SEARCH_PATH: case LX_RESET_STACK: case LX_RESET_FRAMES:
     case LX_RETAIN_FRAME: case LX_RELEASE_FRAME: return value>=0 && !n;
+    case LX_READ_TEXT: return !value && !n;
     case LX_SEARCH_STEP: return (value==0 || value==1) && !n;
     case LX_PRINT: return value ? n==16 : n==0;
     case LX_WRITE_STRING: return value<0 && value!=INT64_MIN && n==16;
@@ -79,7 +80,8 @@ static inline int reply_frame_fits(int64_t status, int64_t value, int64_t n,
         return value > 0 || (value < 0 && value != INT64_MIN && n <= LUNOX_FILE_BLOCK);
     case LX_CANCEL_FRAME: return value>0 && n==8;
     case LX_NUMBER_STRING: return value>=0 && value<=3 && n==8;
-    case LX_CALL: case LX_HOOK: case LX_CLOSE_FILE:
+    case LX_CALL: return n == 24;
+    case LX_HOOK: case LX_CLOSE_FILE:
     case LX_RESUME_YIELD: case LX_RESUME_ERROR:
     case LX_RESUME_HANDLER: case LX_RESUME_MEMORY:
         return n == 8;
@@ -94,7 +96,8 @@ static inline int reply_frame_fits(int64_t status, int64_t value, int64_t n,
     case LX_BEGIN_READ: case LX_FILE_STATE:
         return n == 0;
     case LX_GROW_READ: return !n || (n==LUNOX_FILE_BLOCK && value==n);
-    case LX_RESERVE_FINALIZERS: return !n && value && value >= -1000000 && value <= 1000000;
+    case LX_RESERVE_FRAMES: return n==8 && value>0 && value<=1000000;
+    case LX_RESERVE_FINALIZERS: return n==8 && value && value >= -1000000 && value <= 1000000;
     case LX_WARNING: return value == 0 || value == 1;
     case LX_NEW_THREAD: return n == 0 && value > 0;
     case LX_STRING_COPY: return 1;  /* includes the first empty string */

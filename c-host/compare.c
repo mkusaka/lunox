@@ -202,6 +202,81 @@ static void run(lua_State *L) {
     assert(lua_tointeger(L,1)==42 && lua_isnil(L,2));
     printf("ok %d %d %lld\n",count,lua_gettop(L),(long long)lua_tointeger(L,1));
 }
+/* Report each reader call, the caller's stack height and the native depth
+ * that the waiting parser leaves for it. A failing call raises an error
+ * or runs a complete load of its own first. */
+typedef struct {
+    const char *text;
+    size_t step, used;
+    int calls, raise_at, nest_at;
+} PieceReader;
+
+static const char *piece_reader(lua_State *L,void *ud,size_t *len) {
+    PieceReader *r=ud;
+    ++r->calls;
+    assert(!lua_isyieldable(L));
+    int top=lua_gettop(L);
+    lua_getglobal(L,"probe");
+    lua_call(L,0,1);
+    printf(" %d/%lld",top,(long long)lua_tointeger(L,-1));
+    lua_pop(L,1);
+    if (r->calls==r->raise_at) {
+        lua_pushliteral(L,"temporary");
+        lua_pushliteral(L,"reader failed");
+        lua_error(L);
+    }
+    if (r->calls==r->nest_at) {
+        PieceReader inner={"return {(8",3,0,0,0,0};
+        printf(" [");
+        int status=lua_load(L,piece_reader,&inner,"=inner","t");
+        printf(" ] %d %s",status,lua_tostring(L,-1));
+        lua_pop(L,1);
+    }
+    size_t left=strlen(r->text)-r->used;
+    *len=left<r->step ? left : r->step;
+    const char *p=r->text+r->used;
+    r->used+=*len;
+    return *len ? p : NULL;
+}
+
+static int streamed_loads(lua_State *L) {
+    static const char *const sources[]={
+        "return 40 + (1 .. '') * 2 ", "local t = {f = function() return [[a]] end} return t.f()",
+        "", "return @ 1", "return ) 1 2 3", "x = = 1 2 3", "return 'a\\q' 1 2", "return 1.. 2 3",
+        "--[[ open", "return ((1", "local x <const> = 1; x = 2; y = 3",
+    };
+    static const size_t steps[]={1,4,100};
+    for (size_t i=0;i<sizeof(sources)/sizeof(*sources);i++)
+        for (size_t j=0;j<3;j++)
+            for (int mode=0;mode<3;mode++) {
+                PieceReader r={sources[i],steps[j],0,0,mode==1 ? 2 : 0,mode==2 ? 2 : 0};
+                lua_pushinteger(L,17);
+                printf("load %zu %zu %d:",i,steps[j],mode);
+                int status=lua_load(L,piece_reader,&r,"=pieces","t");
+                printf(" status %d calls %d top %d",status,r.calls,lua_gettop(L));
+                if (!status) status=lua_pcall(L,0,1,0);
+                printf(" %s\n",lua_isnil(L,-1) ? "nil" : lua_tostring(L,-1));
+                assert(lua_tointeger(L,-2)==17);
+                lua_pop(L,2);
+            }
+    return 0;
+}
+
+static void check_streamed_loads(void) {
+    lua_State *L=luaL_newstate();
+    assert(L);
+    luaL_openlibs(L);
+    assert(!luaL_dostring(L,"function probe() local ok,n=pcall(probe) return ok and n+1 or 0 end"));
+    streamed_loads(L);
+    lua_pushcfunction(L,streamed_loads);
+    assert(!lua_pcall(L,0,0,0));
+    lua_State *t=lua_newthread(L);
+    lua_pushcfunction(t,streamed_loads);
+    int n;
+    assert(lua_resume(t,L,0,&n)==LUA_OK && !n);
+    lua_close(L);
+}
+
 /* Run in a fresh process before pthread stack caching. Bound address
  * space only during creation to force one of the fallback sizes. Restore
  * the original limit before exercising callbacks and continuations. */
@@ -239,7 +314,12 @@ int main(int argc,char **argv) {
         fallback_limit(12u<<20,argc>=3 ? argv[2] : NULL);
         return 0;
     }
+    if (argc>=2 && !strcmp(argv[1],"alloc-callbacks")) {
+        check_callback_allocations(argc>=3 ? argv[2] : NULL);
+        return 0;
+    }
     alloc_test();
+    check_streamed_loads();
     lua_State *a=luaL_newstate(),*b=luaL_newstate();
     assert(a && b);
     selected();

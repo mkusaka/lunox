@@ -54,6 +54,9 @@ impl HookSlots {
     }
 }
 
+// Indexed by the LUA_HOOK* constants.
+const HOOK_EVENTS: [&str; 5] = ["call", "return", "line", "count", "tail call"];
+
 fn depth(vm: &Lua, thread: usize) -> usize {
     if thread == vm.threads.current {
         vm.debug_state.stack.len()
@@ -102,7 +105,14 @@ impl Lua {
 
     // A native hook runs in the interrupted frame, with no call/return
     // events or debug-visible trampoline between it and the interrupted code.
-    pub(in super::super) fn host_hook(&mut self, handle: i64, args: Values) -> Result<Values> {
+    pub(in super::super) fn host_hook(
+        &mut self,
+        handle: i64,
+        event: &str,
+        line: Value,
+    ) -> Result<Values> {
+        #[cfg(target_os = "linux")]
+        self.host_enter_frames()?;
         // The hook sees the interrupted frame rather than an extra
         // two-argument C call. The client consumes the event suffix.
         let mut values = vec![];
@@ -110,7 +120,13 @@ impl Lua {
             frame.materialize();
             values.extend(frame.bindings.iter().map(|(_, slot)| slot.borrow().clone()));
         }
-        values.extend(args);
+        // A C hook receives a number. The event name is a Lua string only
+        // for hooks installed by debug.sethook.
+        let event = HOOK_EVENTS
+            .iter()
+            .position(|name| *name == event)
+            .ok_or("invalid hook event")?;
+        values.extend([Int(event as i64), line]);
         let mut s = ApiStack::new(&[], values)?;
         s.status = "HOOK".into();
         s.registry = Table(self.registry);
@@ -158,9 +174,7 @@ pub(super) fn step(
     let out = vec![];
     let n = match op {
         "dbinvokehook" => {
-            let event = ["call", "return", "line", "count", "tail call"]
-                .get(a as usize)
-                .ok_or("invalid hook event")?;
+            let event = HOOK_EVENTS.get(a as usize).ok_or("invalid hook event")?;
             if let hook @ (Function(_) | Native(_)) = vm.hook_function(vm.threads.current) {
                 vm.call(hook, vec![bytes(event), if b < 0 { Nil } else { Int(b) }])?;
             }
