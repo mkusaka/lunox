@@ -1647,7 +1647,8 @@ unit. This assumes in-range
 snapshots and accurate membership of the marked iterator. It does not
 establish the initial free-list invariants.
 
-`sweep_slice` carries that worklist partition through any nonnegative
+The model `sweep_slice` in `verification/bitmap.rs`, which predates the
+runtime kernel of the same name, carries that worklist partition through any nonnegative
 budget using the guest table lengths for the additional saturating charge.
 Each pop transfers one unmarked identity to the correct free list. Given
 valid, duplicate-free lists disjoint from the live set, both lists retain
@@ -1757,7 +1758,7 @@ arena cost that fits the budget, and no intervening finalizer mutations.
 The source checker pins the ordering of the full mark and sweep calls.
 
 `allocate_id` models the shared last-in, first-out rule of the table and
-function allocators. `reuse_during_sweep` proves that a successful pop
+function allocators. In the same model, `reuse_during_sweep` proves that a successful pop
 or growth cannot select an unswept or live identity. Adding the new
 identity to the protected set leaves the pending worklist unchanged
 and preserves the partition and both free lists. `bounded_marks` derives
@@ -5205,9 +5206,14 @@ splits the registration list against the first mark, keeping the order of
 both halves. `clear_weak_values` leaves only marked values in every
 weak-valued table that was listed when the second pass starts, and
 `collect` asserts that there, before anything is resurrected.
-`admit_rows` admits every row its iterator yields.
+`admit_rows` admits every row its iterator yields. `admit_function` admits
+the wrapped thread of a function and every object its cell iterator yields.
+`Threads::trace` goes through `scan_thread`, which reads every
+`ThreadPart`; the reader of each part matches the enum without a wildcard.
 
-The assumptions are the contracts of `Collectable` and `Rows`: `lane`
+The assumptions are the contracts of `Collectable`, `Rows`, `Cells` and
+`ThreadParts`: `next_cell` yields each cell of one function once, `part`
+reports every value of one source of a thread, `lane`
 reports all roots of its lane, `scan` all edges of one object, `tenure`
 replaces the old set only by marks, `take_registrations` hands out the
 whole list unless every entry is marked, `restore_registrations` stores
@@ -5216,8 +5222,8 @@ and `next_row` yields each stored entry once. The theorem also requires
 `lawful()`, the order laws of `Object`, and that every root, edge and
 registration is allocated. Nothing discharges these for `src/gc.rs`. Its
 derived equality is outside the proof. `Trace::scan` is not verified as a
-whole: the metatable edge, the loops over a function's cells and the walk
-over a thread's frames stay assumed. The frame, continuation and
+whole: the metatable edge, the wrapper lookup, the choice of a function's cell
+lists and the walk inside each part of a thread stay assumed. The frame, continuation and
 substitution traces list every field, so a new one stops the build.
 
 With the C host, scanning a thread can clear the registers of a failed
@@ -5227,12 +5233,41 @@ clearing remain, which only retains more.
 `Trace` builds the sweep list with `sweep_list_dense` when more than 512
 slots are free and with `sweep_list_sparse` otherwise. Both append to the
 work list exactly the slots that are neither marked nor free, in slot
-order. `victims_exact` shows that each appears once. That a slot handed
-out again between two slices is not freed follows from this and from the
-model of slicing and allocation in `verification/bitmap.rs`
-(`sweep_slice`, `reuse_during_sweep`), not from the runtime loop.
-Assumed: the work list is empty when a mark starts, the free lists and the
-marks lie inside the arenas and `next_mark` yields each mark.
+order. `victims_exact` shows that each appears once and `listed_apart` that
+no listed slot is also free.
+
+The runtime releases that list in slices through `sweep_slice`, which
+releases exactly a suffix of it, last entry first, and makes progress on a
+positive budget. Allocations take free slots through `take_slot`.
+`sweep_apart` shows that a slice keeps the waiting and free slots apart.
+`taken_not_released` combines the two kernel contracts: a slot taken from
+a free list is neither released by a slice nor left waiting.
+`grown_not_listed` shows that the next index of an arena is not on the list
+that a mark built. Growth itself is a std push outside the kernels.
+Assumed: the work list is empty when a mark starts, the free
+lists and the marks lie inside the arenas, `next_mark` yields each mark,
+`next_victim` pops the work list and `release` moves its object to the free
+list of its kind without touching the work list. The C host also moves a
+dead suffix to the end of the list before the first slice. That reordering
+and the drain before a mode switch are not proved.
+
+Every write of the old set goes through `age`, from `tenure` and from a mode
+switch: it leaves the marks or nothing. `old_not_swept` shows that a list
+built from a superset of those marks holds no old object, so no slice
+releases one. `minor_keeps_old` shows that a minor mark keeps the whole old
+set. Assumed: `Lane::Tenured` reports the old set only in a minor cycle, a
+mode switch drains the sweep and forces the next mark to be full, and
+nothing else writes the set. The age counters that choose between minor and
+major cycles are not proved.
+
+A refused allocation must leave the rows the mark reads unchanged. By
+reading `Table::prepare_with`, every approval and fallible reservation
+precedes the first move of an entry. This is not proved. The Kani harness
+`refused_list_growth_keeps_every_row` checks this for the production
+`ensure_array_size` on a one-element array. Refused insert growth is covered
+by the storage tests only: Kani 0.69.0 fails to compile the `HashMap`
+construction that path reaches. A failed `try_reserve` and the emergency
+collection in `checked_set` are outside the harness too.
 
 `finalize` calls its batch through `run_batch`. The registrations run
 from the back of the batch, which is reverse registration order, once

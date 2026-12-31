@@ -699,7 +699,7 @@ verus! {
 // END heap_boundary_parked_queue
 
 // BEGIN heap_boundary_failed_thread
-// let stack = match self.states.get(&id) {
+// let stack = match threads.states.get(&id) {
 //     Some(State::New(f)) => return visit(f),
 //     Some(State::Failed(stack, e, _)) => {
 //         visit(e);
@@ -709,7 +709,7 @@ verus! {
 //     _ => return,
 // };
 // for activation in stack {
-//     activation.trace(&mut visit);
+//     activation.trace(visit);
 // }
 // END heap_boundary_failed_thread
 

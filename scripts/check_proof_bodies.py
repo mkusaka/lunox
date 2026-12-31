@@ -694,11 +694,12 @@ def check(module, model, name):
                         .collect(),
                 );
                 let frame = &mut lua.debug_state.locals[index];
-                let previous = std::mem::replace(&mut frame.bindings, cells.clone());
+                let shown = frame.bindings.len();
+                frame.bindings = cells.clone();
                 next.prefix = Some(ParkedPeerPrefix {
                     index,
                     cells,
-                    previous,
+                    shown,
                 });
                 if let Some(results) = &mut next.returning {
                     results.fill(Nil);
@@ -1803,7 +1804,7 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
     ) -> Result<Values> {
         if handle < 0 {"""
         threads = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
-        if (threads.count("if let Some(values) = self.test_slots.get(&id) {\n            values.iter().for_each(&mut visit);") != 1
+        if (threads.count("if let Some(values) = threads.test_slots.get(&id) {\n                    values.iter().for_each(visit);") != 1
                 or gc.count(".trace(id, |v| queue.extend(Object::from_value(v)));") != 1):
             raise ValueError("review parked caller row collection roots")
         resolve_receiver = """                    let target = self.call_redirect(&f, &mut redirects)?;
@@ -2158,9 +2159,7 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
             let ParkedPeerPrefix {
                 index: _,
                 cells,
-                // Not traced. into_active puts these bindings back into the
-                // debug frame, and no other root of them is known.
-                previous: _,
+                shown: _,
             } = prefix;
             for (_, cell) in cells.iter() {
                 visit(&cell.borrow());
@@ -2183,14 +2182,15 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
     ) -> Self {
         let prefix = prefix.and_then(|(index, cells)| {
             let frame = lua.debug_state.locals.get_mut(index)?;
-            let previous = std::mem::replace(&mut frame.bindings, cells.clone());
+            let shown = frame.bindings.len();
+            frame.bindings = cells.clone();
             // The cells own the values while parked. Retain only the
             // slot positions needed to rebuild the continuation stack.
             slots.values.fill(Nil);
             Some(ParkedPeerPrefix {
                 index,
                 cells,
-                previous,
+                shown,
             })
         });
         Self {
@@ -2242,7 +2242,20 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
                 if let Some(debug) = _lua.debug_state.locals.get_mut(prefix.index)
                     && Rc::ptr_eq(&debug.bindings, &prefix.cells)
                 {
-                    debug.bindings = prefix.previous;
+                    // The frame shows its current stack, not the values
+                    // from before the suspension. The collector no longer
+                    // saw those, and a setlocal may have replaced them.
+                    debug.bindings = Rc::new(
+                        prefix
+                            .cells
+                            .iter()
+                            .zip(&frame.slots.values)
+                            .take(prefix.shown)
+                            .map(|((name, _), value)| {
+                                (name.clone(), Rc::new(RefCell::new(value.clone())))
+                            })
+                            .collect(),
+                    );
                 }
             }
             for (index, value) in &mut frame.close {
@@ -3087,19 +3100,10 @@ impl HostStrings {
                     .trace(id, |v| queue.extend(Object::from_value(v)));
             }
             Object::Function(id) => {
-                if let Some(thread) = lua.threads.wrapper(id) {
-                    queue.push(Object::Thread(thread));
-                }
-                if let Some(slots) = lua.callback_slots.get(&id) {
-                    for slot in slots {
-                        queue.extend(Object::from_value(&slot.borrow()));
-                    }
-                }
-                if let Some(f) = lua.byte_functions.get(&id) {
-                    for slot in &f.upvalues {
-                        queue.extend(Object::from_value(&slot.borrow()));
-                    }
-                }
+                let captures = lua.callback_slots.get(&id).into_iter().flatten();
+                let upvalues = lua.byte_functions.get(&id).into_iter();
+                let cells = captures.chain(upvalues.flat_map(|f| &f.upvalues));
+                admit_function(lua.threads.wrapper(id), &mut FunctionCells(cells), queue);
             }
         }
     }"""
@@ -3110,11 +3114,8 @@ impl HostStrings {
         let lua = &mut *self.lua;
         lua.collector
             .finish_mark(self.full, self.minor, marked.len());
-        if !self.full && lua.collector.mode == Mode::Generational {
-            lua.collector.old.clone_from(marked);
-        } else {
-            lua.collector.old.clear();
-        }
+        let kept = !self.full && lua.collector.mode == Mode::Generational;
+        age(&mut lua.collector.old, kept.then_some(marked));
     }""", """    fn take_registrations(&mut self, marked: &BTreeSet<Object>) -> Option<Vec<usize>> {
         let order = &mut self.lua.finalizers.order;
         let unchanged = matches!(
@@ -3177,53 +3178,60 @@ impl HostStrings {
         self.sweep_objects(remaining, true);
     }
 
-    fn sweep_objects(&mut self, mut remaining: usize, charge_fields: bool) {
-        while remaining != 0 {
-            let Some(obj) = self.collector.work.pop() else {
-                break;
-            };
-            remaining -= 1;
-            #[cfg(feature = "c-host")]
-            if let Some(peer) = &mut self.peer {
-                peer.forget_identity(obj);
-            }
-            match obj {
-                Object::Table(id) => {
-                    if charge_fields {
-                        remaining = remaining.saturating_sub(self.tables[id].len());
-                    }
-                    self.tables[id].clear();
-                    self.metatables.remove(&id);
-                    if let Some(test) = &mut self.test_heap {
-                        test.forget(id);
-                    }
-                    #[cfg(feature = "c-host")]
-                    if let Some(peer) = &mut self.peer
-                        && let Some((handle, _, _)) = peer.objects.remove(&id)
-                    {
-                        peer.disposed
-                            .push(handle.wire(super::host_lifetime::Kind::Userdata));
-                    }
-                    self.readers.remove(id);
-                    self.free_tables.push(id);
-                }
-                Object::Function(id) => {
-                    self.callbacks.remove(&id);
-                    self.callback_slots.remove(&id);
-                    self.api_closures.remove(&id);
-                    self.threads.forget_wrapper(id);
-                    self.byte_functions.remove(&id);
-                    self.upvalue_ids.joined.remove(&id);
-                    self.free_functions.push(id);
-                }
-                Object::Thread(_) => {} // detached atomically during marking
-            }
-        }
+    fn sweep_objects(&mut self, remaining: usize, charge_fields: bool) {
+        sweep_slice(self, remaining, charge_fields);
         #[cfg(feature = "c-host")]
         if let Some(peer) = &mut self.peer {
             peer.swept = true;
         }
-    }"""
+    }
+}
+
+impl Sweeping for Lua {
+    #[inline]
+    fn next_victim(&mut self) -> Option<Object> {
+        self.collector.work.pop()
+    }
+
+    #[inline]
+    fn release(&mut self, obj: Object) -> usize {
+        #[cfg(feature = "c-host")]
+        if let Some(peer) = &mut self.peer {
+            peer.forget_identity(obj);
+        }
+        match obj {
+            Object::Table(id) => {
+                let fields = self.tables[id].len();
+                self.tables[id].clear();
+                self.metatables.remove(&id);
+                if let Some(test) = &mut self.test_heap {
+                    test.forget(id);
+                }
+                #[cfg(feature = "c-host")]
+                if let Some(peer) = &mut self.peer
+                    && let Some((handle, _, _)) = peer.objects.remove(&id)
+                {
+                    peer.disposed
+                        .push(handle.wire(super::host_lifetime::Kind::Userdata));
+                }
+                self.readers.remove(id);
+                self.free_tables.push(id);
+                fields
+            }
+            Object::Function(id) => {
+                self.callbacks.remove(&id);
+                self.callback_slots.remove(&id);
+                self.api_closures.remove(&id);
+                self.threads.forget_wrapper(id);
+                self.byte_functions.remove(&id);
+                self.upvalue_ids.joined.remove(&id);
+                self.free_functions.push(id);
+                0
+            }
+            Object::Thread(_) => 0, // detached atomically during marking
+        }
+    }
+}"""
         collect = """        self.sweep(usize::MAX);
         self.collector.debt = 0;
         self.mark_live(true);
@@ -3248,7 +3256,7 @@ impl HostStrings {
             raise ValueError("review sweep length and empty table projection")
         vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
         table_alloc = """    fn alloc(&mut self) -> usize {
-        if let Some(id) = self.free_tables.pop() {
+        if let Some(id) = take_slot(&mut self.free_tables) {
             if id <= Builtin::Os.id() {
                 self.original_libraries = false;
             }
@@ -3259,7 +3267,7 @@ impl HostStrings {
         id
     }"""
         function_alloc = """    fn alloc_function(&mut self) -> usize {
-        self.free_functions.pop().unwrap_or_else(|| {
+        take_slot(&mut self.free_functions).unwrap_or_else(|| {
             self.functions += 1;
             self.functions - 1
         })
@@ -3267,36 +3275,63 @@ impl HostStrings {
         if vm.count(table_alloc) != 1 or vm.count(function_alloc) != 1:
             raise ValueError("table or function arena reuse changed")
         coroutine = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
-        trace = """    pub(super) fn trace(&self, id: usize, mut visit: impl FnMut(&Value)) {
-        #[cfg(feature = "c-host")]
-        if let Some(values) = self.peer_prefix.get(&id) {
-            values.iter().for_each(&mut visit);
-        }
-        if id == self.current {
-            for entry in &self.unwound {
-                entry.trace(&mut visit);
-            }
-        }
-        if let Some(values) = self.test_slots.get(&id) {
-            values.iter().for_each(&mut visit);
-        }
-        if let Some(debug) = self.debug.get(&id) {
-            debug.trace(&mut visit);
-        }
-        let stack = match self.states.get(&id) {
-            Some(State::New(f)) => return visit(f),
-            Some(State::Failed(stack, e, _)) => {
-                visit(e);
-                stack
-            }
-            Some(State::Suspended(stack)) => stack,
-            _ => return,
-        };
-        for activation in stack {
-            activation.trace(&mut visit);
-        }
+        # kernels/reachability.rs proves that every part is read. The reader
+        # of each part is checked as text.
+        trace = """    pub(super) fn trace(&self, id: usize, visit: impl FnMut(&Value)) {
+        scan_thread(&mut Parts {
+            threads: self,
+            id,
+            visit,
+        });
     }"""
-        if re.sub(r"(?m)^ *//[^\n]*\n", "", coroutine).count(trace) != 1:
+        parts = """impl<F: FnMut(&Value)> ThreadParts for Parts<'_, F> {
+    #[inline]
+    fn part(&mut self, part: ThreadPart) {
+        let (threads, id, visit) = (self.threads, self.id, &mut self.visit);
+        match part {
+            ThreadPart::Prefix =>
+            {
+                #[cfg(feature = "c-host")]
+                if let Some(values) = threads.peer_prefix.get(&id) {
+                    values.iter().for_each(visit);
+                }
+            }
+            ThreadPart::Unwound => {
+                if id == threads.current {
+                    for entry in &threads.unwound {
+                        entry.trace(visit);
+                    }
+                }
+            }
+            ThreadPart::Slots => {
+                if let Some(values) = threads.test_slots.get(&id) {
+                    values.iter().for_each(visit);
+                }
+            }
+            ThreadPart::Debug => {
+                if let Some(debug) = threads.debug.get(&id) {
+                    debug.trace(visit);
+                }
+            }
+            ThreadPart::State => {
+                let stack = match threads.states.get(&id) {
+                    Some(State::New(f)) => return visit(f),
+                    Some(State::Failed(stack, e, _)) => {
+                        visit(e);
+                        stack
+                    }
+                    Some(State::Suspended(stack)) => stack,
+                    _ => return,
+                };
+                for activation in stack {
+                    activation.trace(visit);
+                }
+            }
+        }
+    }
+}"""
+        code = re.sub(r"(?m)^ *//[^\n]*\n", "", coroutine)
+        if code.count(trace) != 1 or code.count(parts) != 1:
             raise ValueError("thread slot or activation trace changed")
         thread_filter = """    pub(super) fn retain(&mut self, mut live: impl FnMut(usize) -> bool) {
         self.states.retain(|id, _| live(*id));
@@ -6056,7 +6091,7 @@ let method = method?;
                 or definition.count("directory: native_directory(FIELDS, $module.len() + 1),") != 1
                 or vm.count("original_libraries: true,") != 1
                 or vm.count("table.install_natives(LIBRARY.name.len() + 1, LIBRARY.fields);") != 1
-                or vm.count("self.free_tables.pop()") != 1):
+                or vm.count("take_slot(&mut self.free_tables)") != 1):
             raise ValueError("review deferred module initialization and slot reuse")
         for slot, group in modules:
             _, *fields = re.findall(r'"([^"]+)"', group)
@@ -6883,7 +6918,7 @@ fn publish_integer(cell: &Slot, value: i64) {
             raise ValueError("review table string occurrences and count conversion")
         if gc.count(header) != 1 or gc.count(replace_header) != 1 or storage.count(capacity) != 1:
             raise ValueError("review template and userdata table header deductions")
-        sweep = gc.split("    fn sweep_objects(&mut self,", 1)[1].split("\n    }", 1)[0]
+        sweep = gc.split("    fn release(&mut self, obj: Object)", 1)[1].split("\n    }", 1)[0]
         detach = verus.split("    fn detach(&mut self,obj:Object)", 1)[1].split("\n    }", 1)[0]
         pattern = (r"(?m)^ *(Object::(?:Table|Function)\(id\) => \{|"
                    r"self\.(?:metatables|callbacks|callback_slots|api_closures|byte_functions|joined|threads|readers)"

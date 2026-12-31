@@ -90,6 +90,9 @@ after `return ` stops after 25 loads, where Lua permits 99. More active
 parser levels lower this limit, since they share the same Rust stack.
 A return hook that observes the `debug.sethook` call installing it sees
 one temporary table there, where Lua shows the arguments and two tables.
+In the C host, a C function called from Lua code keeps its arguments
+reachable through the caller's registers until it returns, even after it
+removes them from its stack. Lua can collect them during the call.
 A traceback also omits Lua's `(...tail calls...)` line when a function
 is entered by a tail call, such as `return error(message)`.
 The plain Cargo binary reports a write to a closed pipe and exits with

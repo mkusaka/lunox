@@ -2,6 +2,7 @@
 use super::bytevm::{ByteExit, Frame, Step};
 use super::gmatch::{SubstitutionFrame, SubstitutionStep};
 use super::{DeferredMap, Lua, Rc, Result, Slot, Value, Values, bytes, locals::Bindings};
+use crate::collectable::ThreadParts;
 #[cfg(feature = "c-host")]
 use crate::kernels::host_threads::resume_count;
 pub(super) use crate::kernels::protected::forward_protected_overflow;
@@ -9,6 +10,7 @@ use crate::kernels::protected::{
     charged_boundary, charged_depth, normal_close_depth, protected_boundary, repay_native,
     resume_closer, suspend_closer,
 };
+use crate::kernels::reachability::{ThreadPart, scan_thread};
 use crate::kernels::transitions::{
     Failure, State, Unwound, begin_close, begin_resume, leave_boundary, protected_count,
     rejoin_unwound, unwind_step,
@@ -131,6 +133,59 @@ const FRAME_LIMIT: usize = 4096;
 const ERROR_RESERVE: usize = 200;
 
 pub(super) const STACK_OVERFLOW: &str = "coroutine stack overflow";
+
+struct Parts<'a, F> {
+    threads: &'a Threads,
+    id: usize,
+    visit: F,
+}
+
+impl<F: FnMut(&Value)> ThreadParts for Parts<'_, F> {
+    #[inline]
+    fn part(&mut self, part: ThreadPart) {
+        let (threads, id, visit) = (self.threads, self.id, &mut self.visit);
+        match part {
+            ThreadPart::Prefix =>
+            {
+                #[cfg(feature = "c-host")]
+                if let Some(values) = threads.peer_prefix.get(&id) {
+                    values.iter().for_each(visit);
+                }
+            }
+            ThreadPart::Unwound => {
+                if id == threads.current {
+                    for entry in &threads.unwound {
+                        entry.trace(visit);
+                    }
+                }
+            }
+            ThreadPart::Slots => {
+                if let Some(values) = threads.test_slots.get(&id) {
+                    values.iter().for_each(visit);
+                }
+            }
+            ThreadPart::Debug => {
+                if let Some(debug) = threads.debug.get(&id) {
+                    debug.trace(visit);
+                }
+            }
+            ThreadPart::State => {
+                let stack = match threads.states.get(&id) {
+                    Some(State::New(f)) => return visit(f),
+                    Some(State::Failed(stack, e, _)) => {
+                        visit(e);
+                        stack
+                    }
+                    Some(State::Suspended(stack)) => stack,
+                    _ => return,
+                };
+                for activation in stack {
+                    activation.trace(visit);
+                }
+            }
+        }
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Threads {
@@ -466,34 +521,12 @@ impl Threads {
         (prefix.len(), active, row.len())
     }
 
-    pub(super) fn trace(&self, id: usize, mut visit: impl FnMut(&Value)) {
-        #[cfg(feature = "c-host")]
-        if let Some(values) = self.peer_prefix.get(&id) {
-            values.iter().for_each(&mut visit);
-        }
-        if id == self.current {
-            for entry in &self.unwound {
-                entry.trace(&mut visit);
-            }
-        }
-        if let Some(values) = self.test_slots.get(&id) {
-            values.iter().for_each(&mut visit);
-        }
-        if let Some(debug) = self.debug.get(&id) {
-            debug.trace(&mut visit);
-        }
-        let stack = match self.states.get(&id) {
-            Some(State::New(f)) => return visit(f),
-            Some(State::Failed(stack, e, _)) => {
-                visit(e);
-                stack
-            }
-            Some(State::Suspended(stack)) => stack,
-            _ => return,
-        };
-        for activation in stack {
-            activation.trace(&mut visit);
-        }
+    pub(super) fn trace(&self, id: usize, visit: impl FnMut(&Value)) {
+        scan_thread(&mut Parts {
+            threads: self,
+            id,
+            visit,
+        });
     }
 
     pub(super) fn retain(&mut self, mut live: impl FnMut(usize) -> bool) {

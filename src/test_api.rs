@@ -168,7 +168,8 @@ static DISPATCH: Dispatch = Dispatch {
 struct ParkedPeerPrefix {
     index: usize,
     cells: super::locals::Bindings,
-    previous: super::locals::Bindings,
+    // How many of the lowest slots the debug frame showed before parking.
+    shown: usize,
 }
 
 pub(crate) struct ApiContinuation {
@@ -200,9 +201,7 @@ impl ApiContinuation {
             let ParkedPeerPrefix {
                 index: _,
                 cells,
-                // Not traced. into_active puts these bindings back into the
-                // debug frame, and no other root of them is known.
-                previous: _,
+                shown: _,
             } = prefix;
             for (_, cell) in cells.iter() {
                 visit(&cell.borrow());
@@ -311,11 +310,12 @@ impl ApiContinuation {
                         .collect(),
                 );
                 let frame = &mut lua.debug_state.locals[index];
-                let previous = std::mem::replace(&mut frame.bindings, cells.clone());
+                let shown = frame.bindings.len();
+                frame.bindings = cells.clone();
                 next.prefix = Some(ParkedPeerPrefix {
                     index,
                     cells,
-                    previous,
+                    shown,
                 });
                 if let Some(results) = &mut next.returning {
                     results.fill(Nil);
@@ -342,14 +342,15 @@ impl ApiContinuation {
     ) -> Self {
         let prefix = prefix.and_then(|(index, cells)| {
             let frame = lua.debug_state.locals.get_mut(index)?;
-            let previous = std::mem::replace(&mut frame.bindings, cells.clone());
+            let shown = frame.bindings.len();
+            frame.bindings = cells.clone();
             // The cells own the values while parked. Retain only the
             // slot positions needed to rebuild the continuation stack.
             slots.values.fill(Nil);
             Some(ParkedPeerPrefix {
                 index,
                 cells,
-                previous,
+                shown,
             })
         });
         Self {
@@ -448,7 +449,20 @@ impl ApiContinuation {
                 if let Some(debug) = _lua.debug_state.locals.get_mut(prefix.index)
                     && Rc::ptr_eq(&debug.bindings, &prefix.cells)
                 {
-                    debug.bindings = prefix.previous;
+                    // The frame shows its current stack, not the values
+                    // from before the suspension. The collector no longer
+                    // saw those, and a setlocal may have replaced them.
+                    debug.bindings = Rc::new(
+                        prefix
+                            .cells
+                            .iter()
+                            .zip(&frame.slots.values)
+                            .take(prefix.shown)
+                            .map(|((name, _), value)| {
+                                (name.clone(), Rc::new(RefCell::new(value.clone())))
+                            })
+                            .collect(),
+                    );
                 }
             }
             for (index, value) in &mut frame.close {

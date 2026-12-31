@@ -1,11 +1,29 @@
 //! The boundary between the collector and the marking kernels.
 use crate::kernels::edges::Object;
-use crate::kernels::reachability::Lane;
+use crate::kernels::reachability::{Lane, ThreadPart};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The stored entries of one table, as the objects they refer to.
 pub(crate) trait Rows {
     fn next_row(&mut self) -> Option<(Option<Object>, Option<Object>)>;
+}
+
+/// The captured cells of one function, as the objects they hold.
+pub(crate) trait Cells {
+    fn next_cell(&mut self) -> Option<Option<Object>>;
+}
+
+/// One thread as the collector reads it, one source of values at a time.
+pub(crate) trait ThreadParts {
+    fn part(&mut self, part: ThreadPart);
+}
+
+/// The sweep list and the free lists as one slice of the sweep uses them.
+pub(crate) trait Sweeping {
+    fn next_victim(&mut self) -> Option<Object>;
+    /// Drops what one object owns and makes its slot reusable. Returns the
+    /// number of fields it had.
+    fn release(&mut self, object: Object) -> usize;
 }
 
 /// The marked objects, in whatever order the set yields them.

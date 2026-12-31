@@ -2,7 +2,7 @@
 #[cfg(verus_keep_ghost)]
 use super::*;
 #[cfg(not(verus_keep_ghost))]
-use crate::collectable::{Collectable, Finalizing, Marks, Rows};
+use crate::collectable::{Cells, Collectable, Finalizing, Marks, Rows, Sweeping, ThreadParts};
 #[cfg(not(verus_keep_ghost))]
 use crate::kernels::edges::{Object, Target, endpoint_live, entry_edges};
 #[cfg(not(verus_keep_ghost))]
@@ -127,6 +127,112 @@ pub(crate) fn admit_rows<R: Rows>(
     }
     #[cfg(verus_keep_ghost)]
     proof! { assert(all.take(n) =~= all); }
+}
+
+/// Admits the wrapped thread of a function and every object its cells hold.
+#[inline]
+#[allow(clippy::while_let_loop)]
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    ensures
+        final(cells).rest().len()==0,
+        forall |x:Object| #[trigger] final(queue)@.contains(x) ==
+            (old(queue)@.contains(x) || wraps(wrapper,x) || old(cells).rest().contains(Some(x))),
+))]
+pub(crate) fn admit_function<C: Cells>(
+    wrapper: Option<usize>,
+    cells: &mut C,
+    queue: &mut Vec<Object>,
+) {
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        let ghost all = cells.rest();
+        let ghost mut n: int = 0;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! { pushed(); assert(all.skip(0) =~= all); }
+    if let Some(thread) = wrapper {
+        queue.push(Object::Thread(thread));
+    }
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            0<=n<=all.len(), cells.rest()==all.skip(n),
+            forall |x:Object| #[trigger] queue@.contains(x) ==
+                (old(queue)@.contains(x) || wraps(wrapper,x) || all.take(n).contains(Some(x))),
+        ensures cells.rest().len()==0, n==all.len(),
+        decreases all.len()-n,
+    ))]
+    loop {
+        let Some(cell) = cells.next_cell() else {
+            break;
+        };
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            pushed();
+            taken_cells(all,n);
+            assert(all.skip(n).skip(1) =~= all.skip(n+1));
+            n = n + 1;
+        }
+        if let Some(object) = cell {
+            queue.push(object);
+        }
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(all.take(n) =~= all); }
+}
+
+/// Every source of values of a thread. The reader matches on this without a
+/// wildcard and the proof of `scan_thread` fails if one is not visited.
+#[derive(Clone, Copy)]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub(crate) enum ThreadPart {
+    /// Slots below a resumed function.
+    Prefix,
+    /// Frames that failed with no recovery point.
+    Unwound,
+    /// The host's stack.
+    Slots,
+    Debug,
+    /// The entry function, or the parked and failed frames.
+    State,
+}
+
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    ensures forall |x:Object| #[trigger] final(thread).visited().contains(x) ==
+        (old(thread).visited().contains(x)
+            || exists |part:ThreadPart| #[trigger] old(thread).holds(part).contains(x)),
+))]
+pub(crate) fn scan_thread<T: ThreadParts>(thread: &mut T) {
+    thread.part(ThreadPart::Prefix);
+    thread.part(ThreadPart::Unwound);
+    thread.part(ThreadPart::Slots);
+    thread.part(ThreadPart::Debug);
+    thread.part(ThreadPart::State);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        let before = *old(thread);
+        assert forall |x:Object| #[trigger] thread.visited().contains(x) ==
+            (before.visited().contains(x)
+                || exists |part:ThreadPart| #[trigger] before.holds(part).contains(x)) by {
+            let held = before.holds(ThreadPart::Prefix).contains(x)
+                || before.holds(ThreadPart::Unwound).contains(x)
+                || before.holds(ThreadPart::Slots).contains(x)
+                || before.holds(ThreadPart::Debug).contains(x)
+                || before.holds(ThreadPart::State).contains(x);
+            assert(thread.visited().contains(x) == (before.visited().contains(x) || held));
+            if exists |part:ThreadPart| #[trigger] before.holds(part).contains(x) {
+                let part=choose |part:ThreadPart| #[trigger] before.holds(part).contains(x);
+                match part {
+                    ThreadPart::Prefix => {}
+                    ThreadPart::Unwound => {}
+                    ThreadPart::Slots => {}
+                    ThreadPart::Debug => {}
+                    ThreadPart::State => {}
+                }
+                assert(held);
+            }
+        }
+    }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(
@@ -479,6 +585,87 @@ pub(crate) fn sweep_list_dense<M: Marks>(
         }
         i += 1;
     }
+}
+
+/// The only write of the old set: a mark ages its marks, and a full cycle or
+/// a mode switch empties it.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    ensures
+        marked is Some ==> final(old_set)@==marked->0@,
+        marked is None ==> final(old_set)@==Set::<Object>::empty(),
+))]
+pub(crate) fn age(old_set: &mut BTreeSet<Object>, marked: Option<&BTreeSet<Object>>) {
+    #[cfg(verus_keep_ghost)]
+    proof! { broadcast use vstd::std_specs::btree::group_btree_axioms; }
+    match marked {
+        Some(marked) => *old_set = marked.clone(),
+        None => old_set.clear(),
+    }
+}
+
+/// Releases objects from the back of the sweep list while budget remains.
+#[inline]
+#[allow(clippy::while_let_loop)]
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    ensures
+        final(heap).waiting().len()<=old(heap).waiting().len(),
+        final(heap).waiting()==old(heap).waiting().take(final(heap).waiting().len() as int),
+        released(old(heap),final(heap),final(heap).waiting().len() as int),
+        budget>0 && old(heap).waiting().len()>0
+            ==> final(heap).waiting().len()<old(heap).waiting().len(),
+))]
+pub(crate) fn sweep_slice<H: Sweeping>(heap: &mut H, budget: usize, charge_fields: bool) {
+    let mut remaining = budget;
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        let ghost start = heap.waiting();
+        let ghost before = *heap;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(start.take(start.len() as int) =~= start);
+        nothing_released(heap, start.len() as int);
+    }
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            start==before.waiting(),
+            heap.waiting().len()<=start.len(),
+            heap.waiting()==start.take(heap.waiting().len() as int),
+            released(&before,heap,heap.waiting().len() as int),
+            heap.waiting().len()==start.len() ==> remaining==budget,
+        ensures remaining==0 || heap.waiting().len()==0,
+        decreases heap.waiting().len(),
+    ))]
+    while remaining != 0 {
+        #[cfg(verus_keep_ghost)]
+        proof_decl! { let ghost prior = *heap; }
+        let Some(object) = heap.next_victim() else {
+            break;
+        };
+        remaining -= 1;
+        let fields = heap.release(object);
+        if charge_fields {
+            remaining = remaining.saturating_sub(fields);
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let n = heap.waiting().len() as int;
+            assert(heap.waiting() =~= start.take(n));
+            one_released(&before, &prior, heap, object);
+        }
+    }
+}
+
+/// The slot an allocation reuses.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures
+        old(free)@.len()==0 ==> out is None && final(free)@==old(free)@,
+        old(free)@.len()>0 ==> out==Some(old(free)@.last()) && final(free)@==old(free)@.drop_last(),
+))]
+pub(crate) fn take_slot(free: &mut Vec<usize>) -> Option<usize> {
+    free.pop()
 }
 
 /// The sweep list otherwise: the free slots join the marks.
