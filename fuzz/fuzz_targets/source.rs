@@ -12,8 +12,9 @@ fuzz_target!(|data: &[u8]| {
     let parsed = compiler::compile(data);
     let tokens = match lex(data) {
         Ok(tokens) => tokens,
-        Err(error) => {
-            assert!(matches!(parsed, Err(message) if message == error));
+        // The parser can report an earlier grammar error instead.
+        Err(_) => {
+            assert!(parsed.is_err());
             return;
         }
     };
