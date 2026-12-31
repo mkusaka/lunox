@@ -99,7 +99,6 @@ pub(crate) fn immediate(event: usize, flip: bool, value: i64) -> Option<Immediat
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    requires old(code).len() <= usize::MAX-2,
     ensures final(code)@ == emitted(old(code)@,i,dest,reg),
 ))]
 pub(crate) fn emit_immediate(code: &mut Vec<u32>, i: Immediate, dest: u8, reg: u8) {
@@ -154,7 +153,6 @@ pub(crate) fn local_slot(locals: &[(String, usize)], name: &str) -> Option<usize
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok =>
-    requires old(code).len() <= usize::MAX - 2,
     ensures
         ok == (6 <= event <= 17),
         !ok ==> final(code)@ == old(code)@,

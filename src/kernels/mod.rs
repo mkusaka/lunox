@@ -16,6 +16,7 @@ pub(crate) mod copies;
 pub(crate) mod countdown;
 pub(crate) mod debug_indices;
 pub(crate) mod deferred;
+pub(crate) mod emitter;
 pub(crate) mod environment;
 pub(crate) mod expression;
 pub(crate) mod fallback;

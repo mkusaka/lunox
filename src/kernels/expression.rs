@@ -6,11 +6,12 @@ use super::*;
 #[cfg(not(verus_keep_ghost))]
 use crate::{
     chunk::{Constant, MAX_SHORT_STRING},
-    codegen::{Generator, Result, byte, failure, folded_number, small_load, small_number},
+    codegen::{Generator, Result, failure, folded_number},
     compiler::Expr,
     kernels::{
         assignment::{Place, integer_key, key_falls_through},
         branch::{compare_pool, compare_small, comparison_order, relation},
+        emitter::{byte, small_load, small_number},
         lowering::{immediate, indexed_event, indexed_pair},
         operands::short_constant,
     },

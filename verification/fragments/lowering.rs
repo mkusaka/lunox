@@ -466,4 +466,4 @@ fn compile_indexed(r:&mut Frame,event:usize,flip:bool,dest:u8,reg:u8,index:u8) -
 }
 
 #[path = "fixed.rs"]
-mod fixed;
+pub(crate) mod fixed;

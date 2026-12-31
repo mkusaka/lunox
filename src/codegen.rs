@@ -4,15 +4,15 @@ use crate::chunk::{Constant, MAX_SHORT_STRING, Proto, Upvalue};
 use crate::compiler::{Block, Expr, FunctionLines, Stmt};
 use crate::kernels::assignment::Place;
 pub(crate) use crate::kernels::constants::can_emit_self;
-use crate::kernels::constants::constant_words;
+use crate::kernels::emitter::{bx, byte, jump};
 use crate::kernels::environment::child_environment;
 use crate::kernels::expression::{
     expression, fallthrough_operand, global, immediate_key, literal_truth, operand, read, unparen,
 };
-use crate::kernels::operands::{frame_size, short_constant};
+use crate::kernels::operands::short_constant;
 use crate::kernels::sequence::{captures_stack, has_closer, specialize_code};
 use crate::kernels::statement::{self, adjust, assign, local_declaration, store, store_field};
-use crate::kernels::upvalues::{child_upvalue, resolve_parent, upvalue_slot};
+use crate::kernels::upvalues::{child_upvalue, resolve_parent};
 use crate::opcode::{Instruction, Opcode as Op};
 use std::collections::HashSet;
 
@@ -25,47 +25,20 @@ const PF_VATAB: u8 = 2;
 
 pub(crate) type Result<T> = std::result::Result<T, String>;
 
-pub(crate) fn byte(n: usize) -> Result<u8> {
-    n.try_into().map_err(|_| "bytecode operand overflow".into())
-}
-
 #[cold]
 pub(crate) fn failure<T>(message: &str) -> Result<T> {
     Err(message.into())
+}
+
+// The integer that a float operand of an instruction encodes.
+pub(crate) fn small_float(n: f64, low: i32, high: i32) -> Option<i64> {
+    ((f64::from(low)..=f64::from(high)).contains(&n) && n.fract() == 0.0).then_some(n as i64)
 }
 
 pub(crate) fn folded_number(expr: &Expr) -> Option<Constant> {
     match expr.numeric_constant()? {
         crate::Value::Int(i) => Some(Constant::Int(i)),
         crate::Value::Float(f) => Some(Constant::Float(f)),
-        _ => None,
-    }
-}
-
-// Lua's signed Bx operand is biased by 65535. Avoid inserting
-// small numeric literals into the function's constant table.
-pub(crate) fn small_load(value: &Constant) -> Option<(Op, usize)> {
-    let (op, n) = match value {
-        Constant::Int(n) if (-65_535..=65_536).contains(n) => (Op::Loadi, *n),
-        Constant::Float(n)
-            if (-65_535.0..=65_536.0).contains(n)
-                && n.fract() == 0.0
-                && n.to_bits() != (-0.0f64).to_bits() =>
-        {
-            (Op::Loadf, *n as i64)
-        }
-        _ => return None,
-    };
-    Some((op, (n + 65_535) as usize))
-}
-
-// The immediate operand of EQI..GEI, with its subtype.
-pub(crate) fn small_number(value: &Constant) -> Option<(i64, bool)> {
-    match value {
-        Constant::Int(i) if (-127..=128).contains(i) => Some((*i, false)),
-        Constant::Float(n) if (-127.0..=128.0).contains(n) && n.fract() == 0.0 => {
-            Some((*n as i64, true))
-        }
         _ => None,
     }
 }
@@ -137,18 +110,6 @@ fn setlist_words_preserve_batch_and_offset() {
     }
 }
 
-fn bx(op: crate::opcode::Opcode, dest: usize, index: usize) -> Result<u32> {
-    if index > 131_071 {
-        return Err("bytecode index out of range".into());
-    }
-    lowering::bx_word(op as u32, byte(dest)?, index)
-        .ok_or_else(|| "bytecode index out of range".into())
-}
-
-fn jump(from: usize, to: usize) -> Result<u32> {
-    lowering::jump_word(from, to).ok_or_else(|| "jump out of range".into())
-}
-
 struct Label {
     level: usize,
     pc: usize,
@@ -158,33 +119,12 @@ struct Label {
 // Keep integer, float and string literals distinct. Float bit patterns
 // preserve the sign of zero, which arithmetic can observe.
 #[derive(PartialEq, Eq, Hash)]
-enum Literal {
+pub(crate) enum Literal {
     Nil,
     Bool(bool),
     Int(i64),
     Float(u64),
     Bytes(std::rc::Rc<Vec<u8>>),
-}
-
-impl From<&Constant> for Literal {
-    fn from(value: &Constant) -> Self {
-        match value {
-            Constant::Nil => Self::Nil,
-            Constant::Bool(v) => Self::Bool(*v),
-            Constant::Int(v) => Self::Int(*v),
-            Constant::Float(v) => Self::Float(v.to_bits()),
-            Constant::Bytes(v) => Self::Bytes(v.clone()),
-        }
-    }
-}
-
-// The small-pool scan needs no owned key. In particular it need not
-// clone a shared byte string while comparing an unrelated literal.
-fn same_literal(left: &Constant, right: &Constant) -> bool {
-    match (left, right) {
-        (Constant::Float(a), Constant::Float(b)) => a.to_bits() == b.to_bits(),
-        _ => left == right,
-    }
 }
 
 // The public Proto is a serializable value. Keep the collector's
@@ -305,21 +245,21 @@ impl Origin {
 
 pub(crate) struct Generator<'a> {
     children: Vec<Origin>,
-    literals: Option<std::collections::HashMap<Literal, usize>>,
+    pub(crate) literals: Option<std::collections::HashMap<Literal, usize>>,
     debug_slots: Vec<usize>,
-    indexed_vararg: Option<String>,
+    pub(crate) indexed_vararg: Option<String>,
     lines: Option<&'a [u32]>,
     line: u32,
     previous_line: u32,
     last_line: u32,
     labels: Vec<std::collections::HashMap<String, Label>>,
-    proto: Proto,
+    pub(crate) proto: Proto,
     pub(crate) top: usize,
     pub(crate) locals: Vec<(String, usize)>,
     exits: Vec<usize>,
     pub(crate) inside_closing_scope: bool,
-    captured: Vec<String>,
-    outer: HashSet<String>,
+    pub(crate) captured: Vec<String>,
+    pub(crate) outer: HashSet<String>,
 }
 
 impl Generator<'_> {
@@ -428,46 +368,6 @@ impl Generator<'_> {
         }
     }
 
-    pub(crate) fn emit(&mut self, op: Op, a: usize, b: usize, c: usize) -> Result<()> {
-        self.emit_k(op, a, b, c, false)
-    }
-
-    pub(crate) fn emit_k(&mut self, op: Op, a: usize, b: usize, c: usize, k: bool) -> Result<()> {
-        self.proto
-            .code
-            .push(Instruction::abc_op(op, byte(a)?, byte(b)?, byte(c)?, k).0);
-        Ok(())
-    }
-
-    pub(crate) fn position(&self) -> usize {
-        self.proto.code.len()
-    }
-
-    pub(crate) fn push(&mut self, word: u32) {
-        self.proto.code.push(word);
-    }
-
-    pub(crate) fn emit_bx(&mut self, op: Op, dest: usize, index: usize) -> Result<()> {
-        self.push(bx(op, dest, index)?);
-        Ok(())
-    }
-
-    // Materialize the preceding comparison.
-    pub(crate) fn emit_boolean(&mut self, dest: usize) -> Result<()> {
-        self.proto.code.extend(lowering::boolean_words(byte(dest)?));
-        Ok(())
-    }
-
-    pub(crate) fn emit_immediate(
-        &mut self,
-        immediate: lowering::Immediate,
-        dest: usize,
-        reg: usize,
-    ) -> Result<()> {
-        lowering::emit_immediate(&mut self.proto.code, immediate, byte(dest)?, byte(reg)?);
-        Ok(())
-    }
-
     // Index the hidden vararg table with the key in dest.
     pub(crate) fn emit_vararg_lookup(&mut self, dest: usize) -> Result<()> {
         self.emit(Op::Getvarg, dest, usize::from(self.proto.num_params), dest)
@@ -476,34 +376,6 @@ impl Generator<'_> {
     pub(crate) fn move_to_line(&mut self, line: u32) {
         self.flush_lines();
         self.line = line;
-    }
-
-    pub(crate) fn reserve_jump(&mut self) -> Result<usize> {
-        let pc = self.proto.code.len();
-        self.emit(Op::Jmp, 0, 0, 0)?;
-        Ok(pc)
-    }
-
-    pub(crate) fn patch(&mut self, pc: usize) -> Result<()> {
-        self.proto.code[pc] = jump(pc, self.proto.code.len())?;
-        Ok(())
-    }
-
-    pub(crate) fn local(&self, name: &str) -> Option<usize> {
-        lowering::local_slot(&self.locals, name)
-    }
-
-    // The parser rejects every use of the hidden vararg table but an index.
-    pub(crate) fn hidden_table(&self, table: &Expr) -> bool {
-        let Expr::Var(name) = table else {
-            return false;
-        };
-        self.indexed_vararg.as_ref() == Some(name)
-            && self.local(name) == Some(usize::from(self.proto.num_params))
-    }
-
-    pub(crate) fn upvalue(&mut self, name: &str) -> Option<usize> {
-        upvalue_slot(&mut self.captured, &self.outer, name)
     }
 
     fn return_adjustment(&self) -> usize {
@@ -1231,82 +1103,6 @@ impl Generator<'_> {
         Ok(if n == 0 { 0 } else { n + offset - 1 })
     }
 
-    pub(crate) fn register(&mut self, dest: usize) -> Result<()> {
-        self.proto.max_stack =
-            frame_size(self.proto.max_stack, dest).ok_or("bytecode operand overflow")?;
-        Ok(())
-    }
-
-    pub(crate) fn name_constant(&mut self, name: &str) -> usize {
-        if self.literals.is_none()
-            && let Some(index) = self.proto.constants.iter().position(
-                |v| matches!(v, Constant::Bytes(bytes) if bytes.as_slice() == name.as_bytes()),
-            )
-        {
-            return index;
-        }
-        self.intern(Constant::Bytes(name.as_bytes().to_vec().into()))
-    }
-
-    pub(crate) fn constant(&mut self, value: Constant) -> usize {
-        if self.literals.is_none()
-            && let Some(index) = self
-                .proto
-                .constants
-                .iter()
-                .position(|v| same_literal(v, &value))
-        {
-            return index;
-        }
-        self.intern(value)
-    }
-
-    // Both callers have checked for duplicates before a small-pool
-    // insertion. The indexed pool checks for duplicates at entry().
-    fn intern(&mut self, value: Constant) -> usize {
-        const SMALL: usize = 8;
-        let pool = &mut self.proto.constants;
-        let index = pool.len();
-        if index < SMALL {
-            pool.push(value);
-            return index;
-        }
-        self.intern_indexed(value)
-    }
-
-    // The constant pool never shrinks. Build a hash index once, when
-    // a distinct constant first exceeds the small linear search.
-    #[inline(never)]
-    fn intern_indexed(&mut self, value: Constant) -> usize {
-        let pool = &mut self.proto.constants;
-        let literals = self.literals.get_or_insert_with(|| {
-            let mut index = std::collections::HashMap::with_capacity(pool.len() + 1);
-            for (i, v) in pool.iter().enumerate() {
-                index.insert(Literal::from(v), i);
-            }
-            index
-        });
-        let key = Literal::from(&value);
-        *literals.entry(key).or_insert_with(|| {
-            let index = pool.len();
-            pool.push(value);
-            index
-        })
-    }
-
-    pub(crate) fn load_index(&mut self, dest: usize, index: usize) -> Result<()> {
-        let (load, extra) = constant_words(dest, index).ok_or(if dest >= 255 {
-            "bytecode operand overflow"
-        } else {
-            "too many constants"
-        })?;
-        self.proto.code.push(load.0);
-        if let Some(extra) = extra {
-            self.proto.code.push(extra.0);
-        }
-        Ok(())
-    }
-
     // Lua 5.5 uses a 6-bit vB and a 10-bit vC for table sizes and
     // SETLIST offsets. NEWTABLE always consumes the following EXTRAARG.
     fn table_instruction(
@@ -1395,25 +1191,6 @@ impl Generator<'_> {
         }
         Ok(())
     }
-
-    pub(crate) fn register_math(
-        &mut self,
-        event: usize,
-        dest: usize,
-        lhs: usize,
-        rhs: usize,
-    ) -> Result<()> {
-        if !lowering::emit_register(
-            &mut self.proto.code,
-            event,
-            byte(dest)?,
-            byte(lhs)?,
-            byte(rhs)?,
-        ) {
-            return Err("unknown arithmetic event".into());
-        }
-        Ok(())
-    }
 }
 
 /// Emit the main prototype with an external _ENV upvalue and hidden varargs.
@@ -1495,7 +1272,9 @@ mod verification;
 mod tests {
     use super::*;
     use crate::compiler::compile;
+    use crate::kernels::constants::constant_words;
     use crate::kernels::lowering::immediate_pair;
+    use crate::kernels::operands::frame_size;
     use crate::kernels::sequence::specialize_return;
 
     #[test]

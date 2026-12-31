@@ -52,8 +52,7 @@ pub(crate) fn bind_slots(
 
 // Preserve first-use order, including transitive captures from children.
 #[cfg_attr(verus_keep_ghost, verus_spec(slot =>
-    requires hash_set_inv(outer), old(captured).len()<usize::MAX,
-    ensures interned(old(captured)@,final(captured)@,outer,name@,slot),
+    requires hash_set_inv(outer), ensures interned(old(captured)@,final(captured)@,outer,name@,slot),
 ))]
 pub(crate) fn upvalue_slot(
     captured: &mut Vec<String>,

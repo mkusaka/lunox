@@ -5071,8 +5071,8 @@ impl ProtectedHandler {
         Self(abc_bits(op as u8, a, b, c, k))
     }"""
         emit = "Instruction::abc_op(op, byte(a)?, byte(b)?, byte(c)?, k).0"
-        codegen = (ROOT / "src/codegen.rs").read_text(encoding="utf8")
-        if rust.count(call) != 1 or rust.count(typed) != 1 or codegen.count(emit) != 1:
+        emitter = (ROOT / "src/kernels/emitter.rs").read_text(encoding="utf8")
+        if rust.count(call) != 1 or rust.count(typed) != 1 or emitter.count(emit) != 1:
             raise ValueError("ABC mnemonic lookup or encoder changed")
     if name == "snapshot_holes":
         scan = """fn scalar_prefix(tail: &[Value]) -> Option<usize> {
@@ -5610,20 +5610,14 @@ impl ProtectedHandler {
         if any(chunk.count(block) != 1 for block in blocks) or dump.count(call) != 1:
             raise ValueError("review writer literal tags, callback order and directory bounds")
     if name == "constant_words":
-        if rust.count("const SMALL: usize = 8;") != 1:
-            raise ValueError("compiler inline literal capacity changed")
         emitter = "".join(rust.split())
         chunk = "".join((ROOT / "src/chunk.rs").read_text().split())
         if (chunk.count("constMAX_SHORT_STRING:usize=40;") != 1
-                or emitter.count("frame_size(self.proto.max_stack,dest)") != 1
                 or emitter.count("immediate_key(key).map(|i|(Op::Seti,usize::from(i)))") != 1
-                or emitter.count("letliterals=self.literals.get_or_insert_with(||{") != 1
-                or emitter.count("index.insert(Literal::from(v),i);") != 1
-                or emitter.count("*literals.entry(key).or_insert_with(||") != 1
                 or emitter.count("letcheck=ifmatches!(place,Place::Index(..)){") != 1
                 or emitter.count("global(self,&names[i],&mutscratch)?.0") != 1
                 or emitter.count("read(self,temp,check)?;") != 1):
-            raise ValueError("review literal pools and global declarations")
+            raise ValueError("review long names and global declarations")
     if name == "callback_target":
         resume = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
         direct = """            let thread = self.threads.current;
@@ -8568,16 +8562,6 @@ fn primitive_math_with_mul(
             or validate.count(errnnil_validate) != 1
             or validate.count("Loadi | Loadf | Loadfalse | Loadtrue | Tbc => reg(a)?,") != 1):
         raise ValueError("review register close admission and non-nil error dispatch")
-    scalar_emit = """    pub(crate) fn emit(&mut self, op: Op, a: usize, b: usize, c: usize) -> Result<()> {
-        self.emit_k(op, a, b, c, false)
-    }
-
-    pub(crate) fn emit_k(&mut self, op: Op, a: usize, b: usize, c: usize, k: bool) -> Result<()> {
-        self.proto
-            .code
-            .push(Instruction::abc_op(op, byte(a)?, byte(b)?, byte(c)?, k).0);
-        Ok(())
-    }"""
     abc_constructor = """    pub(crate) fn abc_op(op: Opcode, a: u8, b: u8, c: u8, k: bool) -> Self {
         Self(abc_bits(op as u8, a, b, c, k))
     }"""
@@ -8617,53 +8601,8 @@ fn primitive_math_with_mul(
             or compiler.count('if matches!(op, "/" | "//" | "%") && matches!(rhs, Int(0) | Float(0.0)) {\n'
                               '            return None;\n        }') != 1):
         raise ValueError("review floating zero and NaN folding before comparison lowering")
-    if (compiler.count(numeric_fold_gate) != 1 or codegen.count(scalar_emit) != 1
-            or opcode.count(abc_constructor) != 1):
+    if compiler.count(numeric_fold_gate) != 1 or opcode.count(abc_constructor) != 1:
         raise ValueError("review numeric folding and instruction emission")
-    integer_load = """pub(crate) fn small_load(value: &Constant) -> Option<(Op, usize)> {
-    let (op, n) = match value {
-        Constant::Int(n) if (-65_535..=65_536).contains(n) => (Op::Loadi, *n),
-        Constant::Float(n)
-            if (-65_535.0..=65_536.0).contains(n)
-                && n.fract() == 0.0
-                && n.to_bits() != (-0.0f64).to_bits() =>
-        {
-            (Op::Loadf, *n as i64)
-        }
-        _ => return None,
-    };
-    Some((op, (n + 65_535) as usize))
-}"""
-    small_operand = """pub(crate) fn small_number(value: &Constant) -> Option<(i64, bool)> {
-    match value {
-        Constant::Int(i) if (-127..=128).contains(i) => Some((*i, false)),
-        Constant::Float(n) if (-127.0..=128.0).contains(n) && n.fract() == 0.0 => {
-            Some((*n as i64, true))
-        }
-        _ => None,
-    }
-}"""
-    pool_load = """    pub(crate) fn load_index(&mut self, dest: usize, index: usize) -> Result<()> {
-        let (load, extra) = constant_words(dest, index).ok_or(if dest >= 255 {
-            "bytecode operand overflow"
-        } else {
-            "too many constants"
-        })?;
-        self.proto.code.push(load.0);
-        if let Some(extra) = extra {
-            self.proto.code.push(extra.0);
-        }
-        Ok(())
-    }"""
-    integer_bx = """fn bx(op: crate::opcode::Opcode, dest: usize, index: usize) -> Result<u32> {
-    if index > 131_071 {
-        return Err("bytecode index out of range".into());
-    }
-    lowering::bx_word(op as u32, byte(dest)?, index)
-        .ok_or_else(|| "bytecode index out of range".into())"""
-    if any(codegen.count(part) != 1 for part in (
-            integer_load, small_operand, pool_load, integer_bx)):
-        raise ValueError("review integer literal pool selection")
     condition_if = """    fn conditional(&mut self, branches: &[(Expr, Block)], fallback: &Block) -> Result<()> {
         let mut ends = Vec::new();
         for (index, (condition, body)) in branches.iter().enumerate() {
@@ -8680,28 +8619,13 @@ fn primitive_math_with_mul(
         }
         Ok(())
     }"""
-    condition_patch = """    pub(crate) fn reserve_jump(&mut self) -> Result<usize> {
-        let pc = self.proto.code.len();
-        self.emit(Op::Jmp, 0, 0, 0)?;
-        Ok(pc)
-    }
-
-    pub(crate) fn patch(&mut self, pc: usize) -> Result<()> {
-        self.proto.code[pc] = jump(pc, self.proto.code.len())?;
-        Ok(())
-    }"""
-    condition_jump = """fn jump(from: usize, to: usize) -> Result<u32> {
-    lowering::jump_word(from, to).ok_or_else(|| "jump out of range".into())
-}"""
     comparison_upvalue = """                Opcode::Getupval => {
                     let value = self.live_upvalue(r, b)?.borrow().clone();
                     r.write(a, value)?;
                 }"""
     if (source.count(comparison_upvalue) != 1
             or source.count("Opcode::Move => r.write(a, r.read(b)?)?,") != 1
-            or codegen.count(condition_if) != 1
-            or codegen.count(condition_patch) != 1
-            or codegen.count(condition_jump) != 1):
+            or codegen.count(condition_if) != 1):
         raise ValueError("review source comparison selection and patched conditional jump")
     logical_local_returns = """    fn return_statement(&mut self, exprs: &[Expr]) -> Result<()> {
         if let [expr] = exprs

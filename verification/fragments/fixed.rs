@@ -265,4 +265,4 @@ fn pair(token:u64,x:Value,y:Value,first:u8,second:u8,l:u8,r:u8) -> (out:Result<(
 }
 
 #[path = "sequence.rs"]
-mod sequence;
+pub(crate) mod sequence;
