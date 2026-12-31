@@ -114,7 +114,7 @@ enum Origin<'a> {
     Operation(usize, Instruction),
 }
 
-fn upvalue(p: &Proto, index: usize) -> &[u8] {
+pub(super) fn upvalue(p: &Proto, index: usize) -> &[u8] {
     // Stripping the debug table removes the spelling, not the upvalue
     // origin. Lua still prefers this over registry names.
     p.debug
@@ -233,6 +233,25 @@ fn call_names_survive_serialization() -> Result<(), String> {
     Lua::new().run(src)?;
     let proto = codegen::compile_chunk(src, b"@symbols.lua")?;
     Lua::new().run_bytecode(&chunk::dump(&proto, false)?)?;
+    Ok(())
+}
+
+#[test]
+fn bytecode_index_errors_blame_the_captured_base() -> Result<(), String> {
+    for (source, base) in [
+        ("local x; return (function() return x.y end)()", "x"),
+        ("local x; return (function() x.y = 1 end)()", "x"),
+        ("local _ENV; return (function() return y end)()", "_ENV"),
+    ] {
+        let proto = crate::codegen::compile_chunk(source.as_bytes(), b"=fields")?;
+        let error = crate::Lua::new()
+            .run_bytecode(&crate::chunk::dump(&proto, false)?)
+            .unwrap_err();
+        assert_eq!(
+            error,
+            format!("fields:1: attempt to index a nil value (upvalue '{base}')")
+        );
+    }
     Ok(())
 }
 

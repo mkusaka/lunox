@@ -1472,6 +1472,13 @@ impl Lua {
     }
 
     #[cold]
+    fn upvalue_error(&mut self, r: &Frame, index: usize, err: String) -> String {
+        let prefix = self.instruction_prefix(r);
+        let name = super::symbols::upvalue(&r.function.proto, index);
+        self.operand_error(prefix, err, Some((name, "upvalue")))
+    }
+
+    #[cold]
     fn arithmetic_error(&mut self, r: &Frame, helper: Instruction, err: String) -> String {
         let conversion = err == "number has no integer representation";
         if !(conversion || err.starts_with("attempt to perform ") && err.ends_with(" value")) {
@@ -1719,7 +1726,7 @@ impl Lua {
                     }
                     .map_err(|err| {
                         if name == Opcode::Gettabup {
-                            err
+                            self.upvalue_error(r, b, err)
                         } else {
                             self.register_error(r, b, err)
                         }
@@ -1751,8 +1758,10 @@ impl Lua {
                         // A table resize can fail before any metamethod runs.
                         // Adding a source location here changes the protected
                         // call status from a memory error to a runtime error.
-                        if name == Opcode::Settabup || err == "not enough memory" {
+                        if err == "not enough memory" {
                             err
+                        } else if name == Opcode::Settabup {
+                            self.upvalue_error(r, a, err)
                         } else {
                             self.register_error(r, a, err)
                         }
