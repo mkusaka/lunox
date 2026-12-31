@@ -1216,7 +1216,8 @@ source operand order, the inequality polarity bit, and the patched
 JMP displacement. The generated pair jumps over the body when the
 source comparison is false and falls through when it is true, with no
 register writes. The shared expression kernel selects the comparison.
-The checker follows the conditional body and patching paths. A resolved local, legal jump
+The statement lowering theorem below covers the conditional body and
+patching paths. A resolved local, legal jump
 target and matching interned index are inputs. Scratch-register
 fallbacks, float operands, and metamethod comparisons are outside
 this optimized slice.

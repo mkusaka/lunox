@@ -1189,6 +1189,11 @@ pub(crate) closed spec fn entered(a: Gen, b: Gen) -> bool {
     &&& a.scope.vararg == b.scope.vararg && a.scope.fixed == b.scope.fixed
 }
 
+// Only the local bindings differ.
+pub(crate) closed spec fn renamed(a: Gen, b: Gen, locals: Seq<(String, usize)>) -> bool {
+    b == (Gen { scope: Scope { locals: locals, ..a.scope }, ..a })
+}
+
 impl Block {
     pub(crate) fn is_empty(&self) -> (out: bool)
         ensures out == empty_block(*self),
@@ -1201,8 +1206,16 @@ impl Generator<'_> {
     // Line records do not change the trace.
     pub(crate) fn enter_last_line(&mut self) -> (line: u32) ensures final(self)@ == old(self)@ { 0 }
     pub(crate) fn leave_line(&mut self, line: u32) ensures final(self)@ == old(self)@ {}
+    // Debug records take the names of the ending bindings, so only the
+    // bindings below top keep theirs.
     pub(crate) fn end_locals(&mut self, top: usize)
-        ensures final(self)@ == old(self)@, final(self).locals == old(self).locals,
+        ensures
+            renamed(old(self)@, final(self)@, final(self).locals@),
+            final(self).locals@.len() == old(self).locals@.len(),
+            forall |i: int| 0 <= i < old(self).locals@.len() ==> {
+                &&& #[trigger] final(self).locals@[i].1 == old(self).locals@[i].1
+                &&& old(self).locals@[i].1 < top ==> final(self).locals@[i] == old(self).locals@[i]
+            },
     {}
 
     // The hypothesis about lowering statements, not a theorem: nothing here
@@ -1259,17 +1272,11 @@ proof fn left_block(a: Gen, inner: Gen, closed: Gen, b: Gen, body: Block)
         sane(a), entered(a, inner),
         runs(a, Gen { top: a.top, ..inner }, block_meaning(body, a.scope)),
         closed == inner || emitted(inner, closed, 54, a.top, 0, 0, false),
-        b == (Gen { scope: Scope { locals: closed.scope.locals.take(a.scope.locals.len() as int), ..closed.scope },
-            top: a.top, ..closed }),
+        b.scope.locals == a.scope.locals,
+        b == (Gen { scope: Scope { locals: b.scope.locals, ..closed.scope }, top: a.top, ..closed }),
     ensures grows(a, b), runs(a, b, block_meaning(body, a.scope)),
 {
     let act = block_meaning(body, a.scope);
-    assert(b.scope.locals =~= a.scope.locals) by {
-        assert forall |i: int| 0 <= i < a.scope.locals.len() implies
-            #[trigger] closed.scope.locals[i] == a.scope.locals[i] by {
-            assert(inner.scope.locals[i] == a.scope.locals[i]);
-        }
-    }
     assert(b.scope == a.scope);
     assert(sane(b));
     assert(prefix(inner.code, closed.code));
@@ -1309,7 +1316,6 @@ proof fn left_block(a: Gen, inner: Gen, closed: Gen, b: Gen, body: Block)
 // captures its enclosing functions have.
 pub(crate) closed spec fn made(g: Gen, locals: Seq<(String, usize)>, count: int) -> bool {
     &&& g.scope.locals == locals && g.top == count && locals.len() == count && g.stack <= 255 && g.hashed
-    &&& forall |j: int| 0 <= j < count ==> #[trigger] locals[j].1 == j
     &&& g.constants.len() == 0 && g.index is None
     &&& forall |i: int| 0 <= i < g.captured.len() ==> visible(g.outer, #[trigger] g.captured[i]@)
 }

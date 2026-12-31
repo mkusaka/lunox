@@ -584,12 +584,23 @@ pub(crate) fn scope(g: &mut Generator<'_>, body: &Block) -> Result<()> {
     proof_decl! { let ghost closed = g@; }
     g.inside_closing_scope = previous;
     g.end_locals(top);
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost named = g.locals@; }
     g.locals.truncate(locals);
     g.top = top;
     #[cfg(verus_keep_ghost)]
     proof! {
+        assert forall |i: int| 0 <= i < start.scope.locals.len() implies
+            #[trigger] g@.scope.locals[i] == start.scope.locals[i] by {
+            assert(start.scope.locals[i].1 < start.top);
+            assert(inner.scope.locals[i] == start.scope.locals[i]);
+            assert(closed.scope.locals[i] == inner.scope.locals[i]);
+            assert(named[i].1 == closed.scope.locals[i].1);
+            assert(named[i] == closed.scope.locals[i]);
+            assert(g@.scope.locals[i] == named[i]);
+        }
+        assert(g@.scope.locals =~= start.scope.locals);
         left_block(start, inner, closed, g@, *body);
-        if empty_block(*body) { assert(g@.scope.locals =~= start.scope.locals); }
     }
     Ok(())
 }
@@ -598,7 +609,9 @@ pub(crate) fn scope(g: &mut Generator<'_>, body: &Block) -> Result<()> {
 // With the empty pool and visible captures that codegen.rs starts from,
 // such a state satisfies the invariant every operation assumes.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    ensures forall |g: Gen| made(g, out@, params@.len() as int) ==> #[trigger] sane(g),
+    ensures out@.len() == params@.len(),
+        forall |j: int| 0 <= j < out@.len() ==> #[trigger] out@[j].1 == j,
+        forall |g: Gen| made(g, out@, params@.len() as int) ==> #[trigger] sane(g),
 ))]
 pub(crate) fn parameter_slots(params: &[String]) -> Vec<(String, usize)> {
     let mut locals = Vec::with_capacity(params.len());
@@ -666,6 +679,7 @@ pub(crate) fn while_words(
     ensures out.is_ok() ==> grows(old(g)@, final(g)@)
         && runs(old(g)@, final(g)@, choice(branches@, *fallback, old(g)@.scope)),
 ))]
+#[inline(never)]
 pub(crate) fn conditional(
     g: &mut Generator<'_>,
     branches: &[(Expr, Block)],
