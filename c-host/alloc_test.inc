@@ -552,6 +552,28 @@ static int save_constructor(lua_State *L,const void *p,size_t n,void *context) {
     return 0;
 }
 
+/* A binary chunk owns its source string from load on. Debug queries
+ * borrow it as they do for source text. */
+static void bytecode_source_quota(void) {
+    Ledger state={0};
+    lua_State *L=lua_newstate(tracked_alloc,&state,1);
+    assert(L);
+    char label[512];
+    memset(label,'b',sizeof(label)-1);
+    label[0]='@';
+    label[sizeof(label)-1]=0;
+    ConstructorChunk chunk={0};
+    assert(!luaL_loadbufferx(L,"return 11",9,label,"t"));
+    assert(!lua_dump(L,save_constructor,&chunk,0));
+    lua_settop(L,0);
+    lua_pushcfunction(L,inspect_source);
+    assert(!luaL_loadbufferx(L,chunk.bytes,chunk.used,"=binary","b"));
+    lua_pushlightuserdata(L,label);
+    assert(lua_pcall(L,2,0,0)==LUA_OK);
+    lua_close(L);
+    assert(!state.live);
+}
+
 /* Changing the allocator can be a callback's final operation. There
  * need not be another C request before the next guest string result. */
 static void *reject_new_text(void *ud,void *p,size_t old,size_t size) {
@@ -10772,6 +10794,7 @@ static void alloc_test(void) {
     upvalue_conversion_quota();
     upvalue_conversion_gc();
     source_quota();
+    bytecode_source_quota();
     fresh_library_quotas();
     alternate_callers();
     base_rawset_quota();
