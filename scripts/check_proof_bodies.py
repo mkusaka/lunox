@@ -656,6 +656,10 @@ def check(module, model, name):
         dispatch = """        self.exit_request = None;
         let pending = std::mem::take(&mut self.finalizers.order);
         self.finalize(pending.into_owned());
+        // Closing drains the queue even after an emergency collection.
+        while std::mem::take(&mut self.finalizers.interrupted) {
+            self.finalize(Vec::new());
+        }
         (self.take_output(), self.take_exit_request())"""
         if (gc.count(registration) != 1
                 or gc.count("self.finalizers.order.to_mut().push(id);") != 1
@@ -3762,7 +3766,9 @@ impl HostStrings {
         let busy = begin_finalization(&mut self.finalizers.busy, &mut self.debug_state.busy);
         let mut exit = None;
         let mark = self.roots.mark();
-        for id in pending.into_iter().rev() {
+        self.finalizers.interrupted = false;
+        let mut pending = pending;
+        while let Some(id) = pending.pop() {
             self.finalizers.set_registered(id, false);"""
         restored = """        self.finalizers.busy = false;
         self.pending_error = original;

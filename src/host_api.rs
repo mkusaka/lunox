@@ -1743,7 +1743,9 @@ impl Lua {
                 // stacks rooted, skip hooks and defer guest finalizers.
                 // The normal release queue below runs before the retry.
                 "emergency" => {
-                    if !self.finalizing() {
+                    if self.finalizing() {
+                        self.interrupt_finalizers();
+                    } else {
                         self.emergency_collection();
                     }
                     Ok((0, vec![]))
