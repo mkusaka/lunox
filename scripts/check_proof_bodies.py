@@ -10846,10 +10846,7 @@ fn primitive_math_with_mul(
                         r.read(a + 2)?,
                     )
                     .map_err(|err| {
-                        let mut prefix = self.instruction_prefix(r);
-                        if prefix.is_none() && r.function.proto.source.is_none() {
-                            prefix = Some(b"?:?: ".to_vec());
-                        }
+                        let prefix = self.stripped_prefix(r);
                         self.for_error(prefix, err)
                     })? {
                         r.write(a, control.counter)?;
@@ -10974,7 +10971,7 @@ fn primitive_math_with_mul(
                     )?;
                 }"""
     errnnil_dispatch = """                Opcode::Errnnil if r.read(a)? != Value::Nil => {
-                    return Err("global already defined".into());
+                    return Err(self.global_error(r, ins.bx()));
                 }
                 Opcode::Errnnil => {}"""
     errnnil_validate = """        Errnnil => {
@@ -11318,7 +11315,7 @@ fn primitive_math_with_mul(
             let skip = self.condition(condition)?;
             self.scope(body)?;
             if index + 1 < branches.len() || !fallback.is_empty() {
-                ends.push(self.reserve_jump()?);
+                ends.push(self.on_last_line(Self::reserve_jump)?);
             }
             self.patch(skip)?;
         }

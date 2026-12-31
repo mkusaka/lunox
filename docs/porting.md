@@ -204,7 +204,9 @@ Compiler output need not be identical. For example, Lunox uses registers
 where Lua can use immediate or constant operands. A successful primitive
 skips its arithmetic helper. If conversion fails, the helper can trigger
 a separate count or line hook. A hook can change the operands before
-metamethod lookup, including when both values become integers. The differential corpus under
+metamethod lookup, including when both values become integers. Neither
+engine keeps a line for every token, so line hooks can miss a line inside
+a multiline expression, constructor or `elseif` condition. The differential corpus under
 `tests/lua` also checks weak references across suspension, error objects
 held until close, resurrection, and yielding close handlers.
 

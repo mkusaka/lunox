@@ -1220,8 +1220,7 @@ impl Lua {
         label: &[u8],
         env: Value,
     ) -> Result<bytevm::ByteFn> {
-        let lowered =
-            crate::codegen::lower_main(body, Some(&lines.statements), Some(label.to_vec()))?;
+        let lowered = crate::codegen::lower_main(body, Some(lines), Some(label.to_vec()))?;
         crate::validate::validate(&lowered.proto)?;
         let (proto, origin) = lowered.into_source(lines, identifiers);
         Ok(bytevm::ByteFn::with_origin(proto, env, origin))
@@ -1888,7 +1887,8 @@ impl Lua {
                 .finish(self)?;
             self.debug_state.operands[temp].1 = found;
             if self.debug_state.operands[temp].1 != Value::Nil {
-                return Err(format!("global '{name}' already defined"));
+                let message = format!("global '{name}' already defined");
+                return Err(self.context(message, env, &Expr::Nil));
             }
             let slots = &self.debug_state.operands;
             let receiver = if captured && wide {
