@@ -23,7 +23,7 @@ REQUIRED = [
 OPEN = {
     "in-process-abi": [
         "Unwritten registers of the innermost Lua frame after an unprotected loader failure",
-        "Allocation refusal in the parser, C call hooks on Lua functions and plain Lua recursion",
+        "Allocation refusal in the parser and C call hooks on Lua functions",
     ],
     "vm-refinement": [
         "Refine compiler lowering to Lua 5.5.1 semantics",

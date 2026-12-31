@@ -1149,7 +1149,12 @@ verus! {
 // BEGIN heap_hook_lua_entry
 // if let Some(f) = f {
 //     if self.trace_heap_entry(stack, traced) {
-//         self.debug_state.push(target.clone());
+//         if let Err(error) = self.enter_function(target.clone()) {
+//             if traced.last() == Some(&stack.len()) {
+//                 traced.pop();
+//             }
+//             return Err(error);
+//         }
 //         self.debug_state.set_call_name(name.take());
 //         if let Some(locals) = self.debug_state.locals.last_mut() {
 //             locals.redirects = redirects;
@@ -1298,11 +1303,16 @@ verus! {
 
 // BEGIN heap_hook_row_push
 // pub(super) fn push(&mut self, f: Value) {
-//     self.stack.push(f);
 //     #[cfg(feature = "c-host")]
 //     {
-//         self.call_peak = self.call_peak.max(self.stack.len());
+//         self.call_peak = self.call_peak.max(self.stack.len() + 1);
 //     }
+//     self.push_entered(f);
+// }
+//
+// // The caller has already raised the recorded peak.
+// fn push_entered(&mut self, f: Value) {
+//     self.stack.push(f);
 //     self.sites.push(CallSite::default());
 //     let bindings = self.empty_bindings.get_or_insert_default().clone();
 //     self.locals.push(super::locals::Locals::empty(bindings));
