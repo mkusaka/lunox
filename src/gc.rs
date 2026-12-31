@@ -1129,6 +1129,9 @@ pub(super) struct Finalizers {
     low: u64,
     high: BTreeSet<usize>,
     busy: bool,
+    // Lua ends the finalizer phase when an emergency collection inside a
+    // callback completes the cycle. The rest wait for the next collection.
+    interrupted: bool,
 }
 
 fn low_registration(low: u64, id: usize, active: bool) -> Option<(u64, bool)> {
@@ -1262,7 +1265,10 @@ impl Lua {
         let busy = begin_finalization(&mut self.finalizers.busy, &mut self.debug_state.busy);
         let mut exit = None;
         let mark = self.roots.mark();
-        for id in pending.into_iter().rev() {
+        self.debug_state.add_guards(1);
+        self.finalizers.interrupted = false;
+        let mut pending = pending;
+        while let Some(id) = pending.pop() {
             self.finalizers.set_registered(id, false);
             let object = if id == self.stdout_id
                 || self.readers.is_userdata(id)
@@ -1289,10 +1295,15 @@ impl Lua {
                 self.pending_error = None;
                 self.roots.restore(mark);
                 if exit.is_some_and(|request| !request.close) {
+                    self.finalizers.interrupted = false;
                     break;
                 }
             }
+            if self.finalizers.interrupted {
+                self.finalizers.deferred.append(&mut pending);
+            }
         }
+        self.debug_state.drop_guard();
         self.exit_request = exit.or(self.exit_request);
         self.debug_state.busy = busy;
         self.finalizers.busy = false;
@@ -1346,6 +1357,10 @@ impl Lua {
         self.exit_request = None;
         let pending = std::mem::take(&mut self.finalizers.order);
         self.finalize(pending.into_owned());
+        // Closing drains the queue even after an emergency collection.
+        while std::mem::take(&mut self.finalizers.interrupted) {
+            self.finalize(Vec::new());
+        }
         (self.take_output(), self.take_exit_request())
     }
 
@@ -1592,6 +1607,12 @@ impl Lua {
         c.debt = 0;
         c.finish_mark(false, !c.major, c.old.len());
         true
+    }
+
+    #[cfg(feature = "c-host")]
+    pub(super) fn interrupt_finalizers(&mut self) {
+        // The generational collector drains the whole queue regardless.
+        self.finalizers.interrupted = self.collector.mode == Mode::Incremental;
     }
 
     // Emergency allocation retries must not run arbitrary guest code.
@@ -2047,6 +2068,11 @@ impl Lua {
         queue.extend(self.debug_state.stack.iter().filter_map(Object::from_value));
         self.debug_state
             .trace_protected(|value| queue.extend(Object::from_value(value)));
+        if self.threads.unwinding() {
+            for frame in &self.debug_state.locals {
+                frame.trace_caller(&mut |value| queue.extend(Object::from_value(value)));
+            }
+        }
         queue.push(Object::Table(0));
         queue.extend(
             self.primitive_metatables

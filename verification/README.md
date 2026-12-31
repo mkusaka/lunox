@@ -566,7 +566,8 @@ each committed stack size is at most (MAX + 5) × 16 bytes and native
 record charges fit a nonnegative signed wire value. The projection
 keeps the stack and record charges separate across stack replacement.
 [host_frames.c](host_frames.c) checks the actual shrink routine with
-up to six records, including every possible active prefix. It checks
+up to six records, including every possible active prefix and any
+number of further records held by Lua and library activations. It checks
 which records survive, the reported size and single releases. The
 production recovery helper keeps the entire list on success or yield,
 then runs this sweep on a protected error. The source guard anchors
@@ -4046,59 +4047,12 @@ places all children of a failed handler above that handler and preserves
 the earlier failure block below it. Mixed traces containing
 a rendered-only position and the emergency stack-overflow route stay
 unchanged. The guard checks the runtime transfer against its model
-excerpt. For unprotected `require`, `math.min` and `math.max` calls the model checks the decision
-to restore a nested `error` or `assert` trace, a direct Lua register
-failure or the parents of a failed native callback. A direct peer
-keeps the single require row. A nested peer drops only the C callee
-already represented by the separate failure chain and retains every
-remaining Lua and require row. The peer entry proof requires a require
-row at the base and accepts require or Lua closure rows above it. This
-includes ordinary Lua helpers. It also checks thread ownership and retry state. Its exit
-restores the unprotected depth and records the peer when both deferred
-slots and failed C calls exist. The checker compares the host callback,
-closer capture and failure publication paths with their excerpts.
-For a synchronous C `lua_call` into a Lua closure inside a loader,
-`capture_require_bridge` retains the inner failure trace when the
-synthetic continuation can be reserved. It records the inner trace
-length and close prefix. `publish_loader` keeps the full Lua/C/require
-trace and omits the duplicate C caller from the separate failed-call
-chain. `restored_bridge` establishes the debugger order of both
-remaining sequences. `bridge_parent_level` rejects access to C parent
-slots from inside the captured Lua trace and translates later levels
-past the synthetic continuation. `bridge_closer_order` proves that the
-inner close prefix is consumed in capture order before the later
-boundary walk. The source checker pins bridge dispatch, capture,
-publication, parent-slot translation and close order. The projection
-takes the captured frames, their ownership, the duplicate C caller
-position and successful continuation reservation as inputs.
-The implicit failure model pairs each retained Lua frame with its
-debug trace entry at the same native depth. The frames transfer in
-reverse capture order to the reconstructed stack above the C caller.
+excerpt.
 A failed call to a non-callable value materializes any extra arguments
-and truncates the register row to the actual argument end. The
-diagnostic removed from the C caller follows this row and an optional
-operand label. The reset walk visits Lua frames from innermost to
-outermost before it reaches the C peer and the surrounding loaders.
-The proof assumes valid argument bounds, register contents and
-continuation snapshots. It does not execute the close callbacks.
+and truncates the register row to the actual argument end.
+The proof assumes valid argument bounds and register contents. It does
+not execute the close callbacks.
 
-`protected_peer_failure` composes the protected opcode boundary with
-the nested-loader gate and callback return. Under its depth and
-frame-classification premises, a protected failure leaves the outer
-peer record, failed call list and deferred stack unpublished. The
-model excludes self-reset, which deliberately bypasses protection.
-The checker pins the opcode allowlist, the loader capture guard
-and the host failure publication conditions. Local cleanup, side
-effects of closers and the completeness of the depth snapshot are
-outside this proof.
-The model proves that every level
-between the throwing frame and the original callers maps to the captured
-row at that level, and exactly those rows are in the additional range
-visited by `Threads::trace`. For promoted buffers the proof also models
-reversing the captured slot list before unwinding and checks that a
-changed slot supplies the value observed on close. The decision assumes
-the failure, thread ownership, throw and reset flags reflect the
-active invocation.
 The model also verifies that a finalizer batch starts with
 an empty failure trace, insertion point and overflow site, then restores
 all three for arbitrary callback writes. The guard checks the corresponding
@@ -5064,7 +5018,7 @@ checks assume binary64 multiplication with round-to-nearest, ties-to-even.
 The integer rounding oracle and Lua comparisons cover numerical results
 separately. Signaling NaN behavior depends on the host platform.
 
-On a normal Lua return inside a nested C loader, `restore_bridge_window`
+On a normal Lua return below an unprotected C call, `restore_bridge_window`
 models the register window before result placement. A fixed-argument
 callee contributes its live registers. A hidden-vararg callee
 contributes nil for each old fixed argument, the current extra values,
@@ -5078,19 +5032,6 @@ returned frame. For a successful return hook, `bridge_hook_edit` checks
 that a replacement is visible at the relocated offset, leaves distinct
 cells intact and excludes the dispatcher suffix. It assumes the exposed
 cell limit. Hook dispatch, failure and tail-call reuse remain open.
-
-For deep nested loader failures, the heap parking model moves frames
-into the saved list from innermost to outermost. It consumes each
-active root mark and exposes the first frame only when the saved list
-was empty. The root model is per component and assumes marks stay at
-or above the surrounding caller's root boundary. For explicit base
-throws, the saved synthetic error row and the Lua close cells have
-separate owners. The model drains eligible heap frame close cells in
-innermost-first frame order and reverse registration order. The reset
-walk consumes that captured prefix in the same order before ordinary
-close processing. The source checks cover the eligibility branches,
-root restoration, transfer, and existing reset path. The model takes
-frame eligibility and the root boundary as inputs.
 
 The heap-frame root model in `frame.rs` derives a fresh mark from the
 current lengths of the slot, vararg, object and host-stack root lanes.
@@ -5146,20 +5087,7 @@ separate coroutine or host-base cleanup does not remove tracked
 synchronous rows already handled by the ledger. It tracks row
 identity rather than values a hook may edit.
 
-A bridged heap dispatch can temporarily align the retry depth for a
-native `error` or `assert`. The protected-stack model counts exactly
-the marked Lua frames and admits a change only when that count equals
-the positive native-depth difference. Every non-Lua frame blocks the
-change, including a protected activation whose native charge is
-already parked. The saved retry depth is restored after the native
-invocation returns either result, before failed-frame processing.
-The checker pins the scoped call and the consumers of the adjusted
-depth. The model projects the current heap stack and assumes its
-active markers represent the corresponding live native charges.
-It assumes the native call returns normally to its Rust caller,
-including when it returns an error value.
-
-The protected-stack marker proof connects that comparison to concrete
+The protected-stack marker proof follows named-call charges on concrete
 Lua activations. A fresh or ready frame has a clear marker. Admitting
 a named call sets its marker and adds one native charge. Accepting
 results clears the marker before the frame runs again. A live marker
@@ -5167,9 +5095,7 @@ repays one charge, while replay of an already parked marker leaves
 the native floor intact. A ready frame can leave without changing the
 count. Synchronous recovery clears and repays only the failed suffix.
 Coroutine recovery resets the live depth and leaves the old marker
-bits parked. These transitions establish the named-call depth
-difference at Lua-only synchronous bridge retry points when the
-retry depth is the surrounding floor. The model assumes unrelated
+bits parked. The model assumes unrelated
 native calls balance their own charges, and any outstanding
 protection or close charge is accounted for separately. Parked
 activations precede newly charged activations.

@@ -13,7 +13,7 @@ bash scripts/build-host.sh
 cc "${flags[@]}" -pthread c-host/rejection.c -o "$out/rejection"
 timeout 15 "$out/rejection"
 printf '! 25 0x1.8p+2%%tail\n%02048d\nvia lines\n%01026da\0b' 0 1 >"$out/input"
-for name in compare extra threads streams; do
+for name in compare extra threads streams loader_matrix; do
     cc "${flags[@]}" -c "c-host/$name.c" -o "$out/$name.o"
     cc "${flags[@]}" "$out/$name.o" "$src/liblua.a" -lm -ldl -o "$out/reference"
     cc "${flags[@]}" "$out/$name.o" -L"$out" -llunox-host -Wl,-rpath,'$ORIGIN' -o "$out/candidate"
@@ -23,6 +23,21 @@ for name in compare extra threads streams; do
             timeout 15 "$out/candidate" "$fallback" >"$out/$fallback.actual"
             diff -u "$out/$fallback.expected" "$out/$fallback.actual"
         done
+        # Refuse each allocation during every callback site in turn. The
+        # parser's own requests differ, so compare the distinct outcomes of
+        # the two reader rows. Drop the two registers a C hook sees in the
+        # interrupted function. Lua leaves stale values in them.
+        for exe in reference candidate; do
+            timeout 60 "$out/$exe" alloc-callbacks >"$out/alloc-callbacks.$exe"
+            readers='^(load|api)-reader '
+            {
+                grep -Ev "$readers" "$out/alloc-callbacks.$exe" |
+                    sed -E '/^api-hook /s/(enter|leave)\[(table,table|nil,nil),?/\1[/g'
+                grep -E "$readers" "$out/alloc-callbacks.$exe" |
+                    sed -E 's/ #[0-9]+:/:/; s/requests=.* slots=/slots=/' | sort -u
+            } >"$out/alloc-outcomes.$exe"
+        done
+        diff -u "$out/alloc-outcomes.reference" "$out/alloc-outcomes.candidate"
     fi
     if [[ $name == streams ]]; then
         timeout 30 "$out/reference" <"$out/input" >"$out/$name.expected" 2>"$out/err.expected"
@@ -34,7 +49,11 @@ for name in compare extra threads streams; do
         timeout 30 "$out/candidate" >"$out/$name.actual"
     fi
     diff -u "$out/$name.expected" "$out/$name.actual"
-    cat "$out/$name.actual"
+    if [[ $name == loader_matrix ]]; then
+        tail -n 1 "$out/$name.actual"
+    else
+        cat "$out/$name.actual"
+    fi
     if [[ $name == extra ]]; then
         for exe in reference candidate; do
             env -u LUA_CPATH_5_5 LUA_PATH=ignored LUA_PATH_5_5=';;versioned;;later' \

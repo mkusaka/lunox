@@ -4,6 +4,7 @@ use crate::ops::{binary, render, truth, unary};
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};
+use std::ops::ControlFlow;
 use std::rc::Rc;
 
 // Empty VM metadata maps need no entropy until they actually hash a key.
@@ -20,6 +21,10 @@ impl BuildHasher for DeferredSeed {
 }
 
 type DeferredMap<K, V> = HashMap<K, V, DeferredSeed>;
+
+// A reader's next piece, empty at the end of input, or load's results.
+type LoadPiece = ControlFlow<Values, Rc<Vec<u8>>>;
+type LoadRefill<'a> = &'a mut dyn FnMut(&mut Lua, usize) -> Result<LoadPiece>;
 
 // Lua 5.5 LUAI_MAXCCALLS. Protected calls and handler retries consume
 // native frames even when the register VM stores them on the heap.
@@ -532,6 +537,7 @@ struct Closure {
 trait CloseTarget: Sized {
     fn root_all(roots: &mut gc::Roots, targets: &[Self]);
     fn current(self) -> Value;
+    fn into_slot(self) -> Slot;
     fn detach(_targets: &mut [Self]) {}
 }
 
@@ -542,6 +548,10 @@ impl CloseTarget for Value {
 
     fn current(self) -> Value {
         self
+    }
+
+    fn into_slot(self) -> Slot {
+        Rc::new(RefCell::new(self))
     }
 }
 
@@ -554,6 +564,10 @@ impl CloseTarget for Slot {
 
     fn current(self) -> Value {
         self.borrow().clone()
+    }
+
+    fn into_slot(self) -> Slot {
+        self
     }
 
     fn detach(targets: &mut [Self]) {
@@ -1961,7 +1975,7 @@ impl Lua {
 
     #[cold]
     fn capture_operands(&mut self) {
-        if self.debug_state.failed.is_some() && self.captures_failures() {
+        if self.unrecoverable() || (self.debug_state.failed.is_some() && self.captures_failures()) {
             let state = &mut self.debug_state;
             if let Some(frame) = state.locals.last_mut() {
                 frame.preserve_operands(&state.operands, state.stack.len());
@@ -2876,7 +2890,6 @@ impl Lua {
         Ok(values)
     }
 
-    #[cfg(not(feature = "c-host"))]
     fn native_subcall_transfer(
         &mut self,
         target: Value,
@@ -2884,54 +2897,6 @@ impl Lua {
         transfer: bool,
     ) -> Result<Values> {
         self.invoke_named_with_transfer(target, args, None, transfer)
-    }
-
-    #[cfg(feature = "c-host")]
-    fn native_subcall_transfer(
-        &mut self,
-        target: Value,
-        args: Values,
-        transfer: bool,
-    ) -> Result<Values> {
-        // Both require and the ordering primitives call guest code without
-        // a protection boundary. Only a directly failing C callback can
-        // expose its stack above the original unprotected native.
-        let outer = if let Value::Function(id) = &target
-            && matches!(self.callbacks.get(id), Some(Callback::Peer(h)) if *h > 0)
-            && let Some(base) = self.debug_state.require_base
-            && self.debug_state.stack.len().checked_sub(1) == Some(base)
-            && self.debug_state.retry_depth == Some(self.native_depth)
-            && self.debug_state.failed.as_ref().is_some_and(Vec::is_empty)
-            && let Some(failure) = &mut self.threads.peer_failure
-            && failure.id == self.threads.current
-            && failure.deferred.is_empty()
-        {
-            Some(std::mem::replace(
-                &mut failure.unprotected,
-                self.debug_state.stack.len(),
-            ))
-        } else {
-            None
-        };
-        let result = self.invoke_named_with_transfer(target, args, None, transfer);
-        if let Some(depth) = outer
-            && let Some(failure) = &mut self.threads.peer_failure
-        {
-            failure.unprotected = depth;
-            if result.is_err()
-                && !failure.failed_calls.is_empty()
-                && !failure.deferred.is_empty()
-                && let Some(trace) = &mut self.debug_state.failed
-            {
-                // resume_target restores those C frames from failed_calls.
-                // Keep only the caller itself in the handler's capture.
-                if self.debug_state.require_bridge.is_none() {
-                    trace.clear();
-                }
-                failure.require_peer = true;
-            }
-        }
-        result
     }
 
     // A C library function enters its callback through lua_call.
@@ -3287,12 +3252,13 @@ impl Lua {
             {
                 executable = Some(Rc::new(closure.compile_frame()?));
             }
-            // A resumed require can expose the loader's registers even
-            // when the source closure did not start as bytecode. Select
-            // the representation before entry so effects occur only once.
+            // A failed coroutine can expose this function's registers to
+            // the host. Select the representation before entry so effects
+            // occur only once.
             #[cfg(feature = "c-host")]
             if executable.is_none()
-                && (self.direct_loader_frame() || self.bridge_entry())
+                && self.peer.is_some()
+                && self.unrecoverable()
                 && let Some(Some(closure)) = self.functions.get(id)
             {
                 executable = closure.compile_frame().ok().map(Rc::new);
@@ -3496,45 +3462,11 @@ impl Lua {
         self.finish_targets(closers, outcome)
     }
 
-    // A loader may call another loader before returning to require.
-    // The native call stack disappears now, but the failed coroutine
-    // still owns each closeable cell until reset. Preserve cell identity
-    // for debug.setlocal and append in actual close order.
-    #[cfg(all(feature = "c-host", target_os = "linux"))]
-    fn retain_loader_closers(&mut self, slots: &mut Vec<Slot>) {
-        if !slots.is_empty()
-            && self.debug_state.require_base.is_some()
-            && self.debug_state.retry_depth == Some(self.native_depth)
-            && self.debug_state.failed.is_some()
-            && (self.pending_error.is_none()
-                || self.debug_state.sole_base_throw()
-                || self.debug_state.nested_base_throw()
-                || self
-                    .threads
-                    .peer_failure
-                    .as_ref()
-                    .is_some_and(|f| f.require_peer))
-            && !self.threads.closing_self()
-            && self.threads.peer_failure.as_ref().is_some_and(|failure| {
-                failure.id == self.threads.current
-                    && (failure.deferred.is_empty() || failure.require_peer)
-            })
-        {
-            self.debug_state
-                .require_closers
-                .extend(slots.drain(..).rev());
-        }
-    }
-
     fn close_targets(&mut self, mut closers: Vec<Slot>, outcome: Result<Flow>) -> Result<Flow> {
         if !closers.is_empty()
             && let Ok(Flow::Returning(view)) = &outcome
         {
             view.publish(self, &mut closers);
-        }
-        #[cfg(all(feature = "c-host", target_os = "linux"))]
-        if outcome.is_err() {
-            self.retain_loader_closers(&mut closers);
         }
         self.finish_targets(closers, outcome)
     }
@@ -3660,18 +3592,14 @@ impl Lua {
         #[cfg(feature = "c-host")]
         if !closers.is_empty()
             && self.threads.closing_self()
-            && let Some(failure) = &mut self.threads.peer_failure
-            && failure.id == self.threads.current
+            && self.peer.is_some()
+            && self.debug_state.guards.is_some()
         {
             // A Lua frame nested inside a C call can leave the native
             // stack before reset reaches the outer callback. Preserve its
-            // close order alongside the deferred C frames.
-            let slots =
-                test_stack::ApiStack::new(&[], closers.into_iter().map(C::current).collect())?;
-            let closing = (1..=slots.values.len()).collect();
-            failure
-                .deferred
-                .push(test_api::ApiContinuation::peer(slots, closing, None));
+            // close order alongside the retained C frames.
+            let slots = closers.into_iter().map(C::into_slot).collect();
+            self.threads.retain_closers(slots);
             return outcome;
         }
         let mark = self.roots.mark();
@@ -3680,7 +3608,18 @@ impl Lua {
         let mut clean_exit = false;
         let mut remaining = closers.into_iter();
         let mut detached = false;
-        while let Some(target) = remaining.next_back() {
+        loop {
+            if outcome.is_err() && self.unrecoverable() {
+                // The thread owns these until coroutine.close resets it.
+                let slots: Vec<_> = remaining.map(C::into_slot).collect();
+                if !slots.is_empty() {
+                    self.threads.retain_closers(slots);
+                }
+                break;
+            }
+            let Some(target) = remaining.next_back() else {
+                break;
+            };
             // Closing the state unwinds the main thread as a normal return.
             // Suspend the exit guard only while running the cleanup methods.
             if let Some(request) = self.exit_request {
@@ -3787,7 +3726,10 @@ impl Lua {
         let env = returning.as_ref().unwrap_or(env);
         let owner = env.active_owner(self);
         self.roots.env(env, owner);
-        if let Some(locals) = self.debug_state.locals.last_mut() {
+        // The frames of a failed callee stay above this one.
+        if (result.is_ok() || !self.unrecoverable())
+            && let Some(locals) = self.debug_state.locals.last_mut()
+        {
             locals.source(env);
         }
         self.close_targets(closers, result)
@@ -3851,8 +3793,16 @@ impl Lua {
         closers: &mut Vec<Slot>,
     ) -> Result<Flow> {
         let mark = self.roots.mark();
+        let rows = self.debug_state.locals.len();
         let result = self.statement_loop(env, block, closers);
         self.roots.restore(mark);
+        if result.is_err()
+            && self.unrecoverable()
+            && self.debug_state.locals.len() == rows
+            && let Some(locals) = self.debug_state.locals.last_mut()
+        {
+            locals.source_failure(env);
+        }
         result
     }
 
@@ -3982,6 +3932,9 @@ impl Lua {
                     let values = self.list(env, exprs)?;
                     if let Some(locals) = self.debug_state.locals.last_mut() {
                         locals.source(env);
+                    }
+                    if let Some(line) = debug::current_statement_line(env) {
+                        self.debug_state.source_line(line);
                     }
                     return Ok(Flow::Returning(Box::new(locals::Returning::new(
                         env, exprs, values,
@@ -4191,14 +4144,8 @@ impl Lua {
     }
 
     fn raise_base_error(&mut self, mut value: Value, level: i32) -> Result<Values> {
-        #[cfg(feature = "c-host")]
-        if self.debug_state.require_base.is_some()
-            && self.debug_state.retry_depth == Some(self.native_depth)
-            && self.debug_state.failed.is_some()
-        {
-            self.debug_state.require_prefix =
-                (level > 0 && matches!(value, Value::Bytes(_))).then(|| value.clone());
-        }
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        let original = (level > 0 && matches!(value, Value::Bytes(_))).then(|| value.clone());
         if let Value::Bytes(message) = &value
             && level > 0
         {
@@ -4224,6 +4171,15 @@ impl Lua {
         }
         #[cfg(feature = "c-host")]
         if self.peer.is_some() {
+            // luaB_error leaves the thrown object above the original on
+            // its own stack before lua_resume appends another copy.
+            #[cfg(target_os = "linux")]
+            self.host_error_frame(|| {
+                original
+                    .into_iter()
+                    .chain([Self::protected_error(value.clone())])
+                    .collect()
+            })?;
             self.host_thrown_value(&value);
         }
         self.raise(value)
@@ -4408,7 +4364,7 @@ impl Lua {
             }
             let mark = self.roots.mark();
             self.roots.value(&Value::Table(anchor));
-            let result = self.parse_input(args, mode, allow_fixed, slots);
+            let result = self.parse_input(args, mode, allow_fixed, slots, None);
             self.roots.restore(mark);
             let result = result?;
             if let [Value::Function(id)] = result.as_slice() {
@@ -4430,7 +4386,7 @@ impl Lua {
         if !allow_fixed && self.peer.is_some() {
             self.collector.parser_tables = self.collector.parser_tables.saturating_add(1);
         }
-        self.parse_input(args, mode, allow_fixed, slots)
+        self.parse_input(args, mode, allow_fixed, slots, None)
     }
 
     // C lua_load reserves the diagnostic in its own protected
@@ -4446,60 +4402,59 @@ impl Lua {
         Ok(vec![Value::Nil, value])
     }
 
-    // Reader callbacks can fail or supply a complete
-    // binary chunk before EOF. Contiguous input needs no reader loop.
+    // Run the reader once below the active parser frames. Lua's
+    // generic_reader enters it via lua_call. Charge that call and the
+    // parser levels only here, and restore the depth on every exit.
     #[inline(never)]
-    fn read_load_input(
+    fn read_load_piece(
         &mut self,
         reader: &Value,
         slots: Option<&meta::NativeCallbackSlots>,
-        permitted: impl Fn(bool) -> bool,
-        mut decoded: Option<&mut Option<crate::chunk::Decoded>>,
-    ) -> Result<std::ops::ControlFlow<Values, Vec<u8>>> {
-        use std::ops::ControlFlow;
-        let mut buffer = Vec::new();
+        parser_levels: usize,
+    ) -> Result<LoadPiece> {
+        self.tick()?;
         let trace_len = self.debug_state.failed.as_ref().map_or(0, Vec::len);
-        let mut threshold = 1;
-        loop {
-            self.tick()?;
-            // Lua's generic_reader enters the callback via lua_call. Charge
-            // that call only while the reader runs, including nested pcall,
-            // and restore the parser's depth before handling any error.
-            let result = if native_call_full(self.native_depth, self.sync_dispatches) {
-                Err("C stack overflow".into())
-            } else {
-                self.sync_dispatches += 1;
-                let reader = slots
-                    .and_then(|slots| slots.get(0))
-                    .unwrap_or_else(|| reader.clone());
-                let result = self.call(reader, Vec::new());
-                self.sync_dispatches -= 1;
-                result
-            };
-            let values = match result {
-                Ok(values) => values,
-                Err(message) => {
-                    return self
-                        .reader_error(message, trace_len)
-                        .map(ControlFlow::Break);
-                }
-            };
-            let number;
-            let next = match values.first() {
-                None | Some(Value::Nil) => break,
-                Some(Value::Bytes(chunk)) if chunk.is_empty() => break,
-                Some(Value::Bytes(chunk)) => chunk.as_slice(),
+        // Two suspended parser levels use about as much Rust stack as one
+        // evaluator level, so nested readers share the evaluator's limit.
+        let evaluator_levels = parser_levels / 2;
+        self.depth += evaluator_levels;
+        self.sync_dispatches += parser_levels;
+        let mut calls = parser_levels;
+        let result = if native_call_full(self.native_depth, self.sync_dispatches) {
+            Err("C stack overflow".into())
+        } else {
+            self.sync_dispatches += 1;
+            calls += 1;
+            let reader = slots
+                .and_then(|slots| slots.get(0))
+                .unwrap_or_else(|| reader.clone());
+            self.debug_state.add_guards(1);
+            let result = self.call(reader, Vec::new());
+            self.debug_state.drop_guard();
+            result
+        };
+        // A raised error reaches the message handler inside the call.
+        if result.is_ok() {
+            self.sync_dispatches -= 1;
+            calls -= 1;
+        }
+        let piece = match result {
+            Ok(values) => match values.into_iter().next() {
+                None | Some(Value::Nil) => Ok(Rc::default()),
+                Some(Value::Bytes(chunk)) => Ok(chunk),
                 Some(n @ (Value::Int(_) | Value::Float(_))) => {
                     // generic_reader converts its first return value
                     // inside the parser's protected call. A failed
                     // conversion is load's second result, and the
                     // reader must not be invoked again.
-                    number = Rc::new(render(n));
+                    let number = Rc::new(render(&n));
                     #[cfg(all(feature = "c-host", target_os = "linux"))]
-                    if let Err(error) = self.host_string_result(&Value::Bytes(number.clone())) {
-                        return self.reader_error(error, trace_len).map(ControlFlow::Break);
-                    }
-                    number.as_slice()
+                    let number = self
+                        .host_string_result(&Value::Bytes(number.clone()))
+                        .map(|()| number);
+                    #[cfg(not(all(feature = "c-host", target_os = "linux")))]
+                    let number = Ok(number);
+                    number
                 }
                 _ => {
                     let mut message = "reader function must return a string".into();
@@ -4508,32 +4463,49 @@ impl Lua {
                     if !self.command_reader() {
                         message = self.caller_location(message);
                     }
-                    return self
-                        .reader_error(message, trace_len)
-                        .map(ControlFlow::Break);
+                    Err(message)
                 }
-            };
-            if buffer.is_empty() && !permitted(next[0] == 0x1b) {
-                buffer.push(next[0]);
-                break;
+            },
+            Err(message) => Err(message),
+        };
+        let piece = match piece {
+            Ok(piece) => Ok(ControlFlow::Continue(piece)),
+            Err(message) => self
+                .reader_error(message, trace_len)
+                .map(ControlFlow::Break),
+        };
+        self.sync_dispatches -= calls;
+        self.depth -= evaluator_levels;
+        piece
+    }
+
+    fn extend_load_buffer(&self, buffer: &mut Vec<u8>, next: &[u8]) -> Result<Option<Values>> {
+        if !self.input_fits(buffer.len().saturating_add(next.len())) {
+            return Ok(Some(vec![Value::Nil, bytes("reader data limit exceeded")]));
+        }
+        buffer
+            .try_reserve(next.len())
+            .map_err(|_| "reader allocation failed")?;
+        buffer.extend_from_slice(next);
+        Ok(None)
+    }
+
+    // A binary chunk can be complete before the reader reports EOF.
+    #[inline(never)]
+    fn read_binary_input(
+        &mut self,
+        reader: &Value,
+        slots: Option<&meta::NativeCallbackSlots>,
+        mut next: Rc<Vec<u8>>,
+        mut decoded: Option<&mut Option<crate::chunk::Decoded>>,
+    ) -> Result<ControlFlow<Values, Vec<u8>>> {
+        let mut buffer = Vec::new();
+        let mut threshold = 1;
+        while !next.is_empty() {
+            if let Some(error) = self.extend_load_buffer(&mut buffer, &next)? {
+                return Ok(ControlFlow::Break(error));
             }
-            if !self.input_fits(buffer.len().saturating_add(next.len())) {
-                return Ok(ControlFlow::Break(vec![
-                    Value::Nil,
-                    bytes("reader data limit exceeded"),
-                ]));
-            }
-            buffer
-                .try_reserve(next.len())
-                .map_err(|_| "reader allocation failed")?;
-            buffer.extend_from_slice(next);
-            if buffer.len() == next.len()
-                && buffer[0] != 0x1b
-                && crate::lexer::rejected_reader_prefix(&buffer)
-            {
-                break;
-            }
-            if buffer[0] == 0x1b && buffer.len() >= threshold {
+            if buffer.len() >= threshold {
                 threshold = match decoded.take() {
                     Some(output) => crate::chunk::probe_binary(&buffer, Some(output)),
                     None => crate::chunk::binary_threshold(&buffer),
@@ -4542,8 +4514,59 @@ impl Lua {
                     break;
                 }
             }
+            next = match self.read_load_piece(reader, slots, 0)? {
+                ControlFlow::Break(values) => return Ok(ControlFlow::Break(values)),
+                ControlFlow::Continue(piece) => piece,
+            };
         }
         Ok(ControlFlow::Continue(buffer))
+    }
+
+    // Parse while reading. Each refill runs at the depth of the parser
+    // frames that requested it. A failed refill ends the input, and its
+    // result replaces whatever the parser makes of the truncated text.
+    fn parse_text_reader(
+        &mut self,
+        first: Rc<Vec<u8>>,
+        label: Rc<Vec<u8>>,
+        refill: LoadRefill,
+    ) -> Result<ControlFlow<Values, crate::compiler::Parsed<crate::compiler::ParsedChunk>>> {
+        let depth = self.native_depth + self.sync_dispatches;
+        let allow_deep = self.depth < 10;
+        let reserve_global = self.test_heap.is_some();
+        let mut source = Vec::new();
+        if let Some(error) = self.extend_load_buffer(&mut source, &first)? {
+            return Ok(ControlFlow::Break(error));
+        }
+        let mut failure = None;
+        let mut fill = |source: &mut Vec<u8>, level: usize| {
+            let piece = refill(self, level - depth).and_then(|piece| match piece {
+                ControlFlow::Continue(piece) => {
+                    self.test_alloc(piece.len())?;
+                    let rejected = self.extend_load_buffer(source, &piece)?;
+                    Ok(rejected.map_or(ControlFlow::Continue(piece), ControlFlow::Break))
+                }
+                stopped => Ok(stopped),
+            });
+            match piece {
+                Ok(ControlFlow::Continue(piece)) => return !piece.is_empty(),
+                Ok(ControlFlow::Break(values)) => failure = Some(Ok(values)),
+                Err(error) => failure = Some(Err(error)),
+            }
+            false
+        };
+        let parsed = crate::compiler::parse_reader(
+            source,
+            label,
+            allow_deep,
+            reserve_global,
+            depth,
+            &mut fill,
+        );
+        match failure {
+            Some(failure) => failure.map(ControlFlow::Break),
+            None => Ok(ControlFlow::Continue(parsed)),
+        }
     }
 
     #[inline(never)]
@@ -4607,6 +4630,7 @@ impl Lua {
         mode: &[u8],
         allow_fixed: bool,
         slots: Option<&meta::NativeCallbackSlots>,
+        refill: Option<LoadRefill>,
     ) -> Result<Values> {
         let fixed = allow_fixed && mode.contains(&b'B');
         let permitted = |binary| {
@@ -4618,30 +4642,55 @@ impl Lua {
         };
         let buffer;
         let mut decoded = None;
+        let mut read_piece;
+        let mut streamed: Option<(Rc<Vec<u8>>, LoadRefill)> = None;
         let data = match args.first() {
-            Some(Value::Bytes(data)) => data.as_slice(),
+            Some(Value::Bytes(data)) => {
+                // A C reader has already supplied this first piece.
+                if let Some(refill) = refill {
+                    streamed = Some((data.clone(), refill));
+                }
+                data.as_slice()
+            }
             Some(n @ (Value::Int(_) | Value::Float(_))) => {
                 buffer = render(n);
                 &buffer
             }
             Some(reader @ (Value::Function(_) | Value::Native(_))) => {
-                buffer = match self.read_load_input(
-                    reader,
-                    slots,
-                    permitted,
-                    (!fixed).then_some(&mut decoded),
-                )? {
-                    std::ops::ControlFlow::Break(values) => return Ok(values),
-                    std::ops::ControlFlow::Continue(input) => input,
+                let first = match self.read_load_piece(reader, slots, 0)? {
+                    ControlFlow::Break(values) => return Ok(values),
+                    ControlFlow::Continue(piece) => piece,
+                };
+                buffer = if first.first() == Some(&0x1b) && permitted(true) {
+                    match self.read_binary_input(
+                        reader,
+                        slots,
+                        first,
+                        (!fixed).then_some(&mut decoded),
+                    )? {
+                        ControlFlow::Break(values) => return Ok(values),
+                        ControlFlow::Continue(input) => input,
+                    }
+                } else {
+                    // The first byte settles the mode check below.
+                    let start = first.iter().copied().take(1).collect();
+                    read_piece =
+                        |vm: &mut Self, levels: usize| vm.read_load_piece(reader, slots, levels);
+                    streamed = Some((first, &mut read_piece));
+                    start
                 };
                 &buffer
             }
             _ => return Err("load expects a string or reader function".into()),
         };
-        let env = slots
-            .and_then(|slots| slots.get(3))
-            .or_else(|| args.get(3).cloned())
-            .unwrap_or(Value::Table(0));
+        // load installs the environment after parsing, so any reader
+        // call can still replace the argument.
+        let env = || {
+            slots
+                .and_then(|slots| slots.get(3))
+                .or_else(|| args.get(3).cloned())
+                .unwrap_or(Value::Table(0))
+        };
         let binary_chunk = data.first() == Some(&0x1b);
         if !permitted(binary_chunk) {
             let kind = if binary_chunk { "binary" } else { "text" };
@@ -4650,9 +4699,13 @@ impl Lua {
             message.extend_from_slice(b"')");
             return self.load_diagnostic(allow_fixed, message);
         }
-        self.test_alloc(data.len())?;
+        self.test_alloc(
+            streamed
+                .as_ref()
+                .map_or(data.len(), |(first, _)| first.len()),
+        )?;
         if binary_chunk {
-            self.load_binary_input(args, data, env, fixed, allow_fixed, decoded)
+            self.load_binary_input(args, data, env(), fixed, allow_fixed, decoded)
         } else {
             let label = match args.get(1) {
                 Some(Value::Bytes(s)) => self.source_labels.intern(s),
@@ -4664,13 +4717,21 @@ impl Lua {
             // The parser shares the callback's C stack budget. A
             // protected entry has already folded its outer charges
             // into native_depth and cleared sync_dispatches.
-            let parsed = crate::compiler::parse_runtime(
-                data,
-                Some(label.clone()),
-                self.depth < 10,
-                self.test_heap.is_some(),
-                Some(self.native_depth + self.sync_dispatches),
-            );
+            let parsed = if let Some((first, refill)) = streamed {
+                match self.parse_text_reader(first, label.clone(), refill)? {
+                    ControlFlow::Break(values) => return Ok(values),
+                    ControlFlow::Continue(parsed) => parsed,
+                }
+            } else {
+                crate::compiler::parse_runtime(
+                    data,
+                    Some(label.clone()),
+                    self.depth < 10,
+                    self.test_heap.is_some(),
+                    Some(self.native_depth + self.sync_dispatches),
+                )
+            };
+            let env = env();
             #[cfg(feature = "c-host")]
             if self.peer.is_some()
                 && let Ok((_, _, _, count)) = &parsed
@@ -4738,6 +4799,11 @@ impl Lua {
 
     #[inline]
     fn native_at(&mut self, name: &str, args: Values, caller: Option<&gc::Mark>) -> Result<Values> {
+        // Library functions acquire a call record before any effect.
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if self.peer.as_ref().is_some_and(|peer| peer.custom_allocator) {
+            self.host_enter_frames()?;
+        }
         let results = self.native_inner(name, args, caller)?;
         #[cfg(all(feature = "c-host", target_os = "linux"))]
         self.host_native_result(name, &results)?;
@@ -5265,14 +5331,9 @@ impl Lua {
         let previous_trace = self.debug_state.failed.take();
         self.debug_state.failed = handler.as_ref().map(|_| Vec::new());
         self.native_depth += 1;
-        #[cfg(all(feature = "c-host", target_os = "linux"))]
-        let previous_bridge = self.debug_state.bridge_entry;
-        #[cfg(all(feature = "c-host", target_os = "linux"))]
-        if name == "call" {
-            self.debug_state.failed = Some(Vec::new());
-            self.debug_state.retry_depth = Some(self.native_depth);
-            self.debug_state.bridge_entry = Some(self.debug_state.stack.len());
-        }
+        // lua_call from C has no recovery point of its own.
+        let guards = self.debug_state.guards;
+        self.debug_state.add_guards(usize::from(name != "call"));
         let active = handler.map(|function| {
             let mut active = self.active_handler(function, caller.is_some());
             if let Some(slot) = handler_slot {
@@ -5327,41 +5388,7 @@ impl Lua {
             }
         };
         self.native_depth -= 1;
-        #[cfg(all(feature = "c-host", target_os = "linux"))]
-        if name == "call" {
-            self.debug_state.retry_depth = Some(self.native_depth);
-            self.debug_state.bridge_entry = previous_bridge;
-            if self.debug_state.require_bridge.is_some()
-                && matches!(&result, Ok(values) if matches!(values.first(), Some(Value::Bool(false))))
-            {
-                return result;
-            }
-            if let Some(failure) = &self.threads.peer_failure
-                && !failure.bridge_frames.is_empty()
-            {
-                // The saved register frames own their guards and locals.
-                self.debug_state.require_bridge = Some((failure.bridge_frames.len(), 0));
-                return result;
-            }
-            if let Ok(values) = &result
-                && let [Value::Bool(false), error] = values.as_slice()
-                && self.debug_state.nested_base_throw()
-                && let Some(trace) = &self.debug_state.failed
-                && let Some(failure) = &mut self.threads.peer_failure
-                && failure.deferred.is_empty()
-            {
-                let mut slots: Values =
-                    self.debug_state.require_prefix.take().into_iter().collect();
-                slots.push(error.clone());
-                let api = test_stack::ApiStack::new(&[], slots)?;
-                failure
-                    .deferred
-                    .push(test_api::ApiContinuation::peer(api, vec![], None));
-                self.debug_state.require_bridge =
-                    Some((trace.len(), self.debug_state.require_closers.len()));
-                return result;
-            }
-        }
+        self.debug_state.guards = guards;
         self.debug_state.failed = previous_trace;
         result
     }
@@ -7182,6 +7209,34 @@ local ok,g,why = pcall(load, function() error(tag,0) end)
 assert(ok and g == nil and why == tag)"#;
     Lua::new().run(source)?;
     let proto = crate::codegen::compile_chunk(source, b"=load-reader")?;
+    Lua::new().run_bytecode(&crate::chunk::dump(&proto, false)?)?;
+    Ok(())
+}
+
+// Readers run below live parser frames. Both executions must reach Lua's
+// limit before the smallest supported Rust stack is exhausted.
+#[test]
+fn nested_readers_overflow_inside_active_parser_frames() -> Result<()> {
+    let source = br#"
+for _, prefix in ipairs{"return ", "return (", "return ((((", ("("):rep(40),
+        "return " .. ("{"):rep(45), ("do "):rep(45), ("return function() "):rep(20),
+        "return 1" .. (" .. 1"):rep(60) .. " .. "} do
+  local function descend()
+    local first = true
+    local chunk, message = load(function()
+      if first then first = false return prefix end
+      error(select(2, descend()) or "end", 0)
+    end, "=nested")
+    assert(not chunk)
+    return chunk, message
+  end
+  local _, message = descend()
+  assert(message:find("C stack overflow", 1, true), message)
+  _, message = coroutine.wrap(descend)()
+  assert(message:find("C stack overflow", 1, true), message)
+end"#;
+    Lua::new().run(source)?;
+    let proto = crate::codegen::compile_chunk(source, b"=nested-readers")?;
     Lua::new().run_bytecode(&crate::chunk::dump(&proto, false)?)?;
     Ok(())
 }

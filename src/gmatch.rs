@@ -615,7 +615,10 @@ impl Lua {
             drop(cells);
             let keep =
                 self.debug_state.return_slots() && matches!(&outcome, Ok((_, Some(0..=1024))));
-            if !keep && let Some(frame) = self.debug_state.locals.last_mut() {
+            if !keep
+                && !(outcome.is_err() && self.unrecoverable())
+                && let Some(frame) = self.debug_state.locals.last_mut()
+            {
                 std::rc::Rc::make_mut(&mut frame.bindings).truncate(base);
             }
         }
