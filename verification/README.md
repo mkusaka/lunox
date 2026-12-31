@@ -2161,7 +2161,7 @@ It does not establish metatable guards or concrete storage correctness.
 Run `verus --crate-type lib verification/string_batch.rs`. The runtime
 counterpart is the string plan in [register_loop.rs](../src/register_loop.rs).
 
-- `repeat_overflow` in [stdlib.rs](../src/stdlib.rs) distinguishes a
+- `repeat_overflow` in [string_batch.rs](../src/kernels/string_batch.rs) distinguishes a
   period product above the signed size limit from a result that exactly
   fills that limit after removing the trailing separator. The first case
   fails before starting a buffer. Only the second needs a buffer marker

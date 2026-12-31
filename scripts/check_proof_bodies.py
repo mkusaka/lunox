@@ -7288,6 +7288,10 @@ fn publish_integer(cell: &Slot, value: i64) {
         if rust.count(host) != 1 or rust.count(anchor) != 1 or api.count(direct) != 1:
             raise ValueError("review failed sequence write anchors and retained operands")
         rust = rust.replace(host, "")
+    if name == "slot_prefix":
+        kernel = (ROOT / "src/kernels/frame.rs").read_text(encoding="utf8")
+        if kernel.count("use std::rc::Rc;") != 1:
+            raise ValueError("root cell identity must use std::rc::Rc")
     if shared:
         print(f"{name} call sites match")
         return
