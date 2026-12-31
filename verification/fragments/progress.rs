@@ -448,9 +448,10 @@ spec fn renewed(i:nat) -> Moment {
 
 proof fn endless_self_closes()
     ensures
-        forall |i:nat| (#[trigger] renewed(i+1)).m==advance(renewed(i).m,renewed(i).e),
-        forall |i:nat| enabled(#[trigger] renewed(i)) && !dead(renewed(i)),
+        history(|i:nat| renewed(i)),scheduled(|i:nat| renewed(i)),
+        forall |i:nat| !dead(#[trigger] renewed(i)),
 {
+    let t=|i:nat| renewed(i);
     assert forall |i:nat| (#[trigger] renewed(i+1)).m==advance(renewed(i).m,renewed(i).e) by {
         let m=renewed(i).m;
         let next=renewed(i+1).m;
@@ -462,6 +463,19 @@ proof fn endless_self_closes()
     }
     assert forall |i:nat| enabled(#[trigger] renewed(i)) && !dead(renewed(i)) by {
         assert(renewed(i).m.stack.last()==Act::Frame(seq![i]));
+    }
+    let first=renewed(0).m;
+    ids_push(Seq::empty(),Act::Frame(seq![0nat]));
+    assert(first.stack=~=Seq::empty().push(Act::Frame(seq![0nat])));
+    assert(ids(first.stack)=~=seq![0nat]);
+    assert(sound(t(0).m));
+    assert forall |i:nat| (#[trigger] t(i+1)).m==advance(t(i).m,t(i).e) by {
+        assert(renewed(i+1).m==advance(renewed(i).m,renewed(i).e));
+    }
+    let taken=is_enabled();
+    assert forall |i:nat| #[trigger] eventually(t,i,taken) by {
+        assert(enabled(renewed(i)));
+        assert(taken(t(i)));
     }
 }
 }

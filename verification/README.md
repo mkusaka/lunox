@@ -3098,8 +3098,8 @@ debt of nested frames is a separate model, see
 
 [temporal.rs](fragments/temporal.rs) defines behaviors, always, eventually,
 leads-to and weak fairness. The TLA library for Verus used by Anvil,
-[verus-tla](https://github.com/anvil-verifier/verus-tla), supports the
-pinned release, but it is a Cargo dependency of several thousand lines
+[verus-tla](https://github.com/anvil-verifier/verus-tla), (MIT) declares
+support for the pinned release, but it is a Cargo dependency of several thousand lines
 that takes `vstd` from the Verus main branch. The units here are single
 files without Cargo. The `state_machines` macro that Verus ships proves
 safety only.
