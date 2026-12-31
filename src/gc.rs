@@ -180,7 +180,6 @@ fn gc_count_round_trips_both_replies() {
 struct StringCensus {
     short: BTreeSet<super::ByteKey>,
     long: BTreeSet<*const u8>,
-    #[cfg(feature = "c-host")]
     external: BTreeSet<*const Vec<u8>>,
 }
 
@@ -229,7 +228,6 @@ fn guest_string_layout() {
 
 impl StringCensus {
     fn charge(&mut self, key: super::ByteKey) -> u128 {
-        #[cfg(feature = "c-host")]
         if let super::ByteKey::Shared(bytes) = &key
             && self.external.contains(&Rc::as_ptr(bytes))
         {
@@ -1401,6 +1399,13 @@ impl Lua {
                     for (ptr, owned) in peer.external_layout() {
                         strings.external.insert(ptr);
                         bytes += super::host_lifetime::external_bytes(owned);
+                    }
+                }
+                if let Some(memory) = &self.test_heap {
+                    for text in &memory.fixed_strings {
+                        if text.strong_count() != 0 && strings.external.insert(text.as_ptr()) {
+                            bytes += 32; // Borrowed TString header, not the fixed payload.
+                        }
                     }
                 }
                 bytes += self.guest_prototype_bytes(&mut strings);

@@ -7359,6 +7359,13 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
                         bytes += super::host_lifetime::external_bytes(owned);
                     }
                 }
+                if let Some(memory) = &self.test_heap {
+                    for text in &memory.fixed_strings {
+                        if text.strong_count() != 0 && strings.external.insert(text.as_ptr()) {
+                            bytes += 32; // Borrowed TString header, not the fixed payload.
+                        }
+                    }
+                }
                 bytes += self.guest_prototype_bytes(&mut strings);"""
         if gc.count(exports) != 1:
             raise ValueError("review export and external string census order")
@@ -7390,7 +7397,6 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
         rust = rust.replace("pub(super) fn string_bytes(", "fn string_bytes(")
         charge = """impl StringCensus {
     fn charge(&mut self, key: super::ByteKey) -> u128 {
-        #[cfg(feature = "c-host")]
         if let super::ByteKey::Shared(bytes) = &key
             && self.external.contains(&Rc::as_ptr(bytes))
         {
