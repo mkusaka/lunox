@@ -129,9 +129,64 @@ pub(crate) fn admit_rows<R: Rows>(
     proof! { assert(all.take(n) =~= all); }
 }
 
-/// Admits the wrapped thread of a function and every object its cells hold.
+/// Admits one object a root lane or a thread refers to.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    ensures forall |x:Object| #[trigger] final(queue)@.contains(x) ==
+        (old(queue)@.contains(x) || object == Some(x)),
+))]
+pub(crate) fn queue_object(object: Option<Object>, queue: &mut Vec<Object>) {
+    #[cfg(verus_keep_ghost)]
+    proof! { pushed(); }
+    if let Some(object) = object {
+        queue.push(object);
+    }
+}
+
+/// Admits every object that `cells` yields: a root container or the captured
+/// cells of a function.
 #[inline]
 #[allow(clippy::while_let_loop)]
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    ensures
+        final(cells).rest().len()==0,
+        forall |x:Object| #[trigger] final(queue)@.contains(x) ==
+            (old(queue)@.contains(x) || old(cells).rest().contains(Some(x))),
+))]
+pub(crate) fn admit_cells<C: Cells>(cells: &mut C, queue: &mut Vec<Object>) {
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        let ghost all = cells.rest();
+        let ghost mut n: int = 0;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(all.skip(0) =~= all); }
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            0<=n<=all.len(), cells.rest()==all.skip(n),
+            forall |x:Object| #[trigger] queue@.contains(x) ==
+                (old(queue)@.contains(x) || all.take(n).contains(Some(x))),
+        ensures cells.rest().len()==0, n==all.len(),
+        decreases all.len()-n,
+    ))]
+    loop {
+        let Some(cell) = cells.next_cell() else {
+            break;
+        };
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            taken_cells(all,n);
+            assert(all.skip(n).skip(1) =~= all.skip(n+1));
+            n = n + 1;
+        }
+        queue_object(cell, queue);
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(all.take(n) =~= all); }
+}
+
+/// Admits the wrapped thread of a function and every object its cells hold.
+#[inline]
 #[cfg_attr(verus_keep_ghost, verus_spec(
     ensures
         final(cells).rest().len()==0,
@@ -144,40 +199,43 @@ pub(crate) fn admit_function<C: Cells>(
     queue: &mut Vec<Object>,
 ) {
     #[cfg(verus_keep_ghost)]
-    proof_decl! {
-        let ghost all = cells.rest();
-        let ghost mut n: int = 0;
-    }
-    #[cfg(verus_keep_ghost)]
-    proof! { pushed(); assert(all.skip(0) =~= all); }
+    proof! { pushed(); }
     if let Some(thread) = wrapper {
         queue.push(Object::Thread(thread));
     }
-    #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant
-            0<=n<=all.len(), cells.rest()==all.skip(n),
-            forall |x:Object| #[trigger] queue@.contains(x) ==
-                (old(queue)@.contains(x) || wraps(wrapper,x) || all.take(n).contains(Some(x))),
-        ensures cells.rest().len()==0, n==all.len(),
-        decreases all.len()-n,
-    ))]
-    loop {
-        let Some(cell) = cells.next_cell() else {
-            break;
-        };
-        #[cfg(verus_keep_ghost)]
-        proof! {
-            pushed();
-            taken_cells(all,n);
-            assert(all.skip(n).skip(1) =~= all.skip(n+1));
-            n = n + 1;
-        }
-        if let Some(object) = cell {
-            queue.push(object);
-        }
-    }
+    admit_cells(cells, queue);
+}
+
+/// Admits the metatable of one table and the rows of its storage. A table
+/// whose storage was never opened has no rows.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    requires lawful(), btree_set_inv(marked), btree_map_inv(old(pending)),
+    ensures
+        btree_map_inv(final(pending)),
+        forall |x:Object| #[trigger] final(queue)@.contains(x) ==
+            (old(queue)@.contains(x) || wraps_table(metatable,x)
+                || rows is Some && rows_ready(weak,rows->0.rest(),marked@,x)),
+        forall |k:Object,v:Object| #[trigger] waiting(final(pending)@,k,v) ==
+            (waiting(old(pending)@,k,v)
+                || rows is Some && rows_ephemeron(weak,rows->0.rest(),k,v) && !marked@.contains(k)),
+))]
+pub(crate) fn scan_table<R: Rows>(
+    metatable: Option<usize>,
+    weak: (bool, bool),
+    rows: Option<R>,
+    marked: &BTreeSet<Object>,
+    queue: &mut Vec<Object>,
+    pending: &mut BTreeMap<Object, Vec<Object>>,
+) {
     #[cfg(verus_keep_ghost)]
-    proof! { assert(all.take(n) =~= all); }
+    proof! { pushed(); }
+    if let Some(metatable) = metatable {
+        queue.push(Object::Table(metatable));
+    }
+    if let Some(mut rows) = rows {
+        admit_rows(weak, &mut rows, marked, queue, pending);
+    }
 }
 
 /// Every source of values of a thread. The reader matches on this without a
@@ -602,6 +660,23 @@ pub(crate) fn age(old_set: &mut BTreeSet<Object>, marked: Option<&BTreeSet<Objec
         Some(marked) => *old_set = marked.clone(),
         None => old_set.clear(),
     }
+}
+
+/// Ages one mark. Only a generational cycle that is not full keeps it.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    ensures
+        !full && generational ==> final(old_set)@==marked@,
+        !(!full && generational) ==> final(old_set)@==Set::<Object>::empty(),
+))]
+pub(crate) fn age_marks(
+    old_set: &mut BTreeSet<Object>,
+    marked: &BTreeSet<Object>,
+    full: bool,
+    generational: bool,
+) {
+    let kept = !full && generational;
+    age(old_set, if kept { Some(marked) } else { None });
 }
 
 /// Releases objects from the back of the sweep list while budget remains.

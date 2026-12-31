@@ -1385,7 +1385,11 @@ verus! {
 // END finalize_refusal
 
 // BEGIN deferred_root
-// queue.extend(lua.finalizers.deferred.iter().copied().map(Object::Table))
+// let deferred = lua.finalizers.deferred.iter();
+// admit_cells(
+//     &mut Items(deferred.map(|&id| Some(Object::Table(id)))),
+//     queue,
+// );
 // END deferred_root
 
 // BEGIN userdata_retire

@@ -5206,13 +5206,17 @@ splits the registration list against the first mark, keeping the order of
 both halves. `clear_weak_values` leaves only marked values in every
 weak-valued table that was listed when the second pass starts, and
 `collect` asserts that there, before anything is resurrected.
-`admit_rows` admits every row its iterator yields. `admit_function` admits
-the wrapped thread of a function and every object its cell iterator yields.
-`Threads::trace` goes through `scan_thread`, which reads every
+`admit_rows` admits every row its iterator yields. `admit_cells` admits
+every object its iterator yields and each root lane that is a container
+goes through it; single roots and the two visitor closures use
+`queue_object`. `scan_table` admits the metatable of a table and its rows.
+`admit_function` admits the wrapped thread of a function and its cells.
+`age_marks` keeps a mark as the old set only in a generational cycle that is
+not full. `Threads::trace` goes through `scan_thread`, which reads every
 `ThreadPart`; the reader of each part matches the enum without a wildcard.
 
 The assumptions are the contracts of `Collectable`, `Rows`, `Cells` and
-`ThreadParts`: `next_cell` yields each cell of one function once, `part`
+`ThreadParts`: `next_cell` yields what its iterator yields, `part`
 reports every value of one source of a thread, `lane`
 reports all roots of its lane, `scan` all edges of one object, `tenure`
 replaces the old set only by marks, `take_registrations` hands out the

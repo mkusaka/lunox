@@ -665,24 +665,24 @@ verus! {
 // END heap_boundary_thread_seed
 
 // BEGIN heap_boundary_active_queue
-// Lane::Values => queue.extend(lua.roots.objects.iter().copied()),
+// Lane::Values => admit_cells(
+//     &mut Items(lua.roots.objects.iter().copied().map(Some)),
+//     queue,
+// ),
 // Lane::HostStacks =>
 // {
 //     #[cfg(feature = "c-host")]
 //     for stack in &lua.roots.host_stacks {
-//         queue.extend(stack.objects.iter().copied());
+//         admit_cells(&mut Items(stack.objects.iter().copied().map(Some)), queue);
 //     }
 // }
 // Lane::Varargs => {
 //     for extra in &lua.roots.extras {
-//         queue.extend(extra.borrow().iter().filter_map(Object::from_value));
+//         let extra = extra.borrow();
+//         admit_cells(&mut Items(extra.iter().map(Object::from_value)), queue);
 //     }
 // }
-// Lane::Cells => {
-//     for slot in &lua.roots.slots {
-//         queue.extend(Object::from_value(&slot.borrow()));
-//     }
-// }
+// Lane::Cells => admit_cells(&mut Items(lua.roots.slots.iter().map(held)), queue),
 // END heap_boundary_active_queue
 
 // BEGIN heap_boundary_parked_queue
@@ -694,7 +694,7 @@ verus! {
 //         frame.clear_error_tail();
 //     }
 //     lua.threads
-//         .trace(id, |v| queue.extend(Object::from_value(v)));
+//         .trace(id, |v| queue_object(Object::from_value(v), queue));
 // }
 // END heap_boundary_parked_queue
 

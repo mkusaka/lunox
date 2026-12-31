@@ -88,6 +88,10 @@ trait Rows {
         };
 }
 
+spec fn wraps_table(metatable:Option<usize>,x:Object) -> bool {
+    metatable is Some && x==Object::Table(metatable->0)
+}
+
 spec fn wraps(wrapper:Option<usize>,x:Object) -> bool {
     wrapper is Some && x==Object::Thread(wrapper->0)
 }
