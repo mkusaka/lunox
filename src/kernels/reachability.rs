@@ -2,9 +2,11 @@
 #[cfg(verus_keep_ghost)]
 use super::*;
 #[cfg(not(verus_keep_ghost))]
-use crate::collectable::Collectable;
+use crate::collectable::{Collectable, Finalizing, Marks, Rows};
 #[cfg(not(verus_keep_ghost))]
 use crate::kernels::edges::{Object, Target, endpoint_live, entry_edges};
+#[cfg(not(verus_keep_ghost))]
+use crate::kernels::finalization::pend_finalizer;
 #[cfg(not(verus_keep_ghost))]
 use crate::kernels::queue::{defer_value, pop_mark};
 #[cfg(not(verus_keep_ghost))]
@@ -70,6 +72,61 @@ pub(crate) fn admit_entry(
         Target::Ready(v) => queue.push(v),
         Target::Wait(k, v) => defer_value(pending, k, v),
     }
+}
+
+/// Admits every row that `rows` yields.
+#[inline]
+#[allow(clippy::while_let_loop)]
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    requires lawful(), btree_set_inv(marked), btree_map_inv(old(pending)),
+    ensures
+        btree_map_inv(final(pending)), final(rows).rest().len()==0,
+        forall |x:Object| #[trigger] final(queue)@.contains(x) ==
+            (old(queue)@.contains(x) || rows_ready(weak,old(rows).rest(),marked@,x)),
+        forall |k:Object,v:Object| #[trigger] waiting(final(pending)@,k,v) ==
+            (waiting(old(pending)@,k,v)
+                || rows_ephemeron(weak,old(rows).rest(),k,v) && !marked@.contains(k)),
+))]
+pub(crate) fn admit_rows<R: Rows>(
+    weak: (bool, bool),
+    rows: &mut R,
+    marked: &BTreeSet<Object>,
+    queue: &mut Vec<Object>,
+    pending: &mut BTreeMap<Object, Vec<Object>>,
+) {
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        let ghost all = rows.rest();
+        let ghost mut n: int = 0;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(all.skip(0) =~= all); }
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            lawful(), btree_set_inv(marked), btree_map_inv(pending),
+            0<=n<=all.len(), rows.rest()==all.skip(n),
+            forall |x:Object| #[trigger] queue@.contains(x) ==
+                (old(queue)@.contains(x) || rows_ready(weak,all.take(n),marked@,x)),
+            forall |k:Object,v:Object| #[trigger] waiting(pending@,k,v) ==
+                (waiting(old(pending)@,k,v)
+                    || rows_ephemeron(weak,all.take(n),k,v) && !marked@.contains(k)),
+        ensures rows.rest().len()==0, n==all.len(),
+        decreases all.len()-n,
+    ))]
+    loop {
+        let Some((key, value)) = rows.next_row() else {
+            break;
+        };
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            rows_step(weak,all,marked@,n);
+            assert(all.skip(n).skip(1) =~= all.skip(n+1));
+            n = n + 1;
+        }
+        admit_entry(weak, key, value, marked, queue, pending);
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(all.take(n) =~= all); }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(
@@ -168,6 +225,426 @@ pub(crate) fn propagate<H: Collectable>(
     proof! { finished(graph,heap,marked@,queue@,pending@); }
 }
 
+/// Keeps the marked registrations in order and appends the others to
+/// `dead` in the same order. Uses the first mark only.
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    requires lawful(), btree_set_inv(marked), old(dead).len()==0,
+    ensures
+        final(ids)@==split(old(ids)@,marked@,true),
+        final(dead)@==split(old(ids)@,marked@,false),
+))]
+pub(crate) fn partition(ids: &mut Vec<usize>, marked: &BTreeSet<Object>, dead: &mut Vec<usize>) {
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        let ghost all = ids@;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! { split_start(all,marked@); }
+    let count = ids.len();
+    let mut kept = 0;
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            lawful(), btree_set_inv(marked),
+            count==all.len(), ids.len()==count, kept<=i<=count, dead.len()<=i,
+            ids@.take(kept as int)==split(all.take(i as int),marked@,true),
+            dead@==split(all.take(i as int),marked@,false),
+            forall |j:int| i<=j<count ==> #[trigger] ids@[j]==all[j],
+        decreases count-i,
+    ))]
+    while i < count {
+        let id = ids[i];
+        #[cfg(verus_keep_ghost)]
+        proof_decl! {
+            let ghost before = ids@;
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! { split_step(all,marked@,i as int); }
+        if pend_finalizer(id, marked.contains(&Object::Table(id)), dead) {
+            ids[kept] = id;
+            #[cfg(verus_keep_ghost)]
+            proof! { assert(ids@.take(kept+1) =~= before.take(kept as int).push(id)); }
+            kept += 1;
+        }
+        i += 1;
+    }
+    ids.truncate(kept);
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(all.take(count as int) =~= all); }
+}
+
+/// Partitions the registrations against the first mark.
+#[cfg_attr(verus_keep_ghost, verus_spec(dead =>
+    requires lawful(), btree_set_inv(marked), bounded(old(heap)),
+    ensures
+        old(heap).edges()==final(heap).edges(), old(heap).weak_keys()==final(heap).weak_keys(),
+        old(heap).arena()==final(heap).arena(),
+        old(heap).value_rows()==final(heap).value_rows(),
+        old(heap).weak_list()==final(heap).weak_list(),
+        forall |x:Object| #[trigger] roots(final(heap)).contains(x)
+            ==> roots(old(heap)).contains(x) || marked@.contains(x),
+        final(heap).registered()==split(old(heap).registered(),marked@,true),
+        dead@==split(old(heap).registered(),marked@,false),
+))]
+pub(crate) fn separate<H: Collectable>(heap: &mut H, marked: &BTreeSet<Object>) -> Vec<usize> {
+    heap.tenure(marked);
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        let ghost tenured = heap.registered();
+    }
+    let mut dead = Vec::new();
+    if let Some(mut ids) = heap.take_registrations(marked) {
+        partition(&mut ids, marked, &mut dead);
+        heap.restore_registrations(ids);
+    } else {
+        #[cfg(verus_keep_ghost)]
+        proof! { split_marked(tenured,marked@); }
+    }
+    dead
+}
+
+/// Drops the dead values of the weak-valued tables that have been read.
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    requires lawful(), btree_set_inv(marked), bounded(old(heap)),
+    ensures
+        cleared_values(old(heap),final(heap),marked@,old(heap).weak_list().len() as int),
+))]
+pub(crate) fn clear_weak_values<H: Collectable>(heap: &mut H, marked: &BTreeSet<Object>) {
+    let count = heap.weak_count();
+    let mut i = 0;
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        let ghost first = *heap;
+    }
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            lawful(), btree_set_inv(marked), bounded(&first), bounded(heap),
+            i<=count, count==first.weak_list().len(),
+            cleared_values(&first,heap,marked@,i as int),
+        decreases count-i,
+    ))]
+    while i < count {
+        let (table, weak_values) = heap.weak_table(i);
+        if weak_values {
+            #[cfg(verus_keep_ghost)]
+            proof_decl! {
+                let ghost before = *heap;
+            }
+            heap.drop_dead_values(table, marked);
+            #[cfg(verus_keep_ghost)]
+            proof! { dropped(&first,&before,heap,marked@,i as int,table); }
+        } else {
+            #[cfg(verus_keep_ghost)]
+            proof! { skipped(&first,heap,marked@,i as int); }
+        }
+        i += 1;
+    }
+}
+
+/// The sweep list of a large free set: one byte per slot instead of
+/// inserting the free slots into the ordered mark set.
+#[allow(clippy::while_let_loop)]
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    requires
+        tables+functions<=usize::MAX,
+        in_bounds(tables,free_tables@), in_bounds(functions,free_functions@),
+        forall |i:int| 0<=i<old(marks).rest().len()
+            ==> in_arena(tables,functions,#[trigger] old(marks).rest()[i]),
+    ensures
+        final(work)@==old(work)@+victims(
+            tables,excluded(free_tables@,free_functions@,old(marks).rest()),tables+functions),
+))]
+pub(crate) fn sweep_list_dense<M: Marks>(
+    tables: usize,
+    functions: usize,
+    free_tables: &[usize],
+    free_functions: &[usize],
+    marks: &mut M,
+    work: &mut Vec<Object>,
+) {
+    let count = tables + functions;
+    let mut candidates = vec![true; count];
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        let ghost all = marks.rest();
+        let ghost mut seen: int = 0;
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            count==tables+functions, candidates.len()==count, marks.rest()==all,
+            in_bounds(tables,free_tables@), i<=free_tables.len(),
+            forall |j:int| 0<=j<count ==> #[trigger] candidates@[j]
+                == !free_tables@.take(i as int).contains(j as usize),
+        decreases free_tables.len()-i,
+    ))]
+    while i < free_tables.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! { taken(free_tables@,i as int); }
+        candidates[free_tables[i]] = false;
+        i += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(free_tables@.take(free_tables.len() as int) =~= free_tables@);
+        assert(free_functions@.take(0) =~= Seq::<usize>::empty());
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            count==tables+functions, candidates.len()==count, marks.rest()==all,
+            in_bounds(functions,free_functions@), i<=free_functions.len(),
+            forall |j:int| 0<=j<count ==> #[trigger] candidates@[j]
+                == (!free_tables@.contains(j as usize)
+                    && !(j>=tables && free_functions@.take(i as int).contains((j-tables) as usize))),
+        decreases free_functions.len()-i,
+    ))]
+    while i < free_functions.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! { taken(free_functions@,i as int); }
+        candidates[tables + free_functions[i]] = false;
+        i += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(all.take(0) =~= Seq::<Object>::empty());
+        assert(free_functions@.take(free_functions.len() as int) =~= free_functions@);
+        assert(free_tables@.take(free_tables.len() as int) =~= free_tables@);
+        marked_slots(tables,functions,free_tables@,free_functions@);
+    }
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            count==tables+functions, candidates.len()==count,
+            0<=seen<=all.len(), marks.rest()==all.skip(seen),
+            forall |j:int| 0<=j<all.len() ==> in_arena(tables,functions,#[trigger] all[j]),
+            forall |j:int| 0<=j<count ==> #[trigger] candidates@[j]
+                == !excluded(free_tables@,free_functions@,all.take(seen))
+                    .contains(decode(tables,j)),
+        ensures seen==all.len(),
+        decreases all.len()-seen,
+    ))]
+    loop {
+        let Some(object) = marks.next_mark() else {
+            break;
+        };
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            marked_step(tables,functions,free_tables@,free_functions@,all,seen);
+            assert(all.skip(seen).skip(1) =~= all.skip(seen+1));
+            seen = seen + 1;
+        }
+        match object {
+            Object::Table(id) => candidates[id] = false,
+            Object::Function(id) => candidates[tables + id] = false,
+            Object::Thread(_) => {}
+        }
+    }
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        let ghost dead = excluded(free_tables@,free_functions@,all);
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(all.take(seen) =~= all); }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            candidates.len()==tables+functions,
+            forall |j:int| 0<=j<tables+functions ==> #[trigger] candidates@[j]==!dead.contains(decode(tables,j)),
+            tables+functions<=usize::MAX, i<=tables,
+            work@==old(work)@+victims(tables,dead,i as int),
+        decreases tables-i,
+    ))]
+    while i < tables {
+        #[cfg(verus_keep_ghost)]
+        proof! { victim_step(tables,dead,i as int,old(work)@); }
+        if candidates[i] {
+            work.push(Object::Table(i));
+        }
+        i += 1;
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            candidates.len()==tables+functions,
+            forall |j:int| 0<=j<tables+functions ==> #[trigger] candidates@[j]==!dead.contains(decode(tables,j)),
+            tables+functions<=usize::MAX, i<=functions,
+            work@==old(work)@+victims(tables,dead,tables+i as int),
+        decreases functions-i,
+    ))]
+    while i < functions {
+        #[cfg(verus_keep_ghost)]
+        proof! { victim_step(tables,dead,tables+i as int,old(work)@); }
+        if candidates[tables + i] {
+            work.push(Object::Function(i));
+        }
+        i += 1;
+    }
+}
+
+/// The sweep list otherwise: the free slots join the marks.
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    requires lawful(), btree_set_inv(&marked), tables+functions<=usize::MAX,
+    ensures
+        final(work)@==old(work)@+victims(tables,
+            excluded(free_tables@,free_functions@,Seq::empty()).union(marked@),
+            tables+functions),
+))]
+pub(crate) fn sweep_list_sparse(
+    tables: usize,
+    functions: usize,
+    free_tables: &[usize],
+    free_functions: &[usize],
+    mut marked: BTreeSet<Object>,
+    work: &mut Vec<Object>,
+) {
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        let ghost first = marked@;
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            lawful(), btree_set_inv(&marked), i<=free_tables.len(),
+            forall |x:Object| #[trigger] marked@.contains(x) == (first.contains(x)
+                || table_of(free_tables@.take(i as int),x)),
+        decreases free_tables.len()-i,
+    ))]
+    while i < free_tables.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! { taken(free_tables@,i as int); }
+        marked.insert(Object::Table(free_tables[i]));
+        i += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(free_tables@.take(free_tables.len() as int) =~= free_tables@);
+        assert(free_functions@.take(0) =~= Seq::<usize>::empty());
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            lawful(), btree_set_inv(&marked), i<=free_functions.len(),
+            forall |x:Object| #[trigger] marked@.contains(x) == (first.contains(x)
+                || table_of(free_tables@,x) || function_of(free_functions@.take(i as int),x)),
+        decreases free_functions.len()-i,
+    ))]
+    while i < free_functions.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            taken(free_functions@,i as int);
+            assert(free_tables@.take(free_tables.len() as int) =~= free_tables@);
+        }
+        marked.insert(Object::Function(free_functions[i]));
+        i += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        let ghost dead = excluded(free_tables@,free_functions@,Seq::empty()).union(first);
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(free_functions@.take(free_functions.len() as int) =~= free_functions@);
+        assert(free_tables@.take(free_tables.len() as int) =~= free_tables@);
+        assert forall |x:Object| #[trigger] dead.contains(x)==marked@.contains(x) by {
+            excluded_member(free_tables@,free_functions@,Seq::empty(),x);
+        }
+        assert(marked@ =~= dead);
+        assert(old(work)@+victims(tables,dead,0) =~= old(work)@);
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            lawful(), btree_set_inv(&marked), marked@==dead,
+            tables+functions<=usize::MAX, i<=tables,
+            work@==old(work)@+victims(tables,dead,i as int),
+        decreases tables-i,
+    ))]
+    while i < tables {
+        #[cfg(verus_keep_ghost)]
+        proof! { victim_step(tables,dead,i as int,old(work)@); }
+        if !marked.contains(&Object::Table(i)) {
+            work.push(Object::Table(i));
+        }
+        i += 1;
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            lawful(), btree_set_inv(&marked), marked@==dead,
+            tables+functions<=usize::MAX, i<=functions,
+            work@==old(work)@+victims(tables,dead,tables+i as int),
+        decreases functions-i,
+    ))]
+    while i < functions {
+        #[cfg(verus_keep_ghost)]
+        proof! { victim_step(tables,dead,tables+i as int,old(work)@); }
+        if !marked.contains(&Object::Function(i)) {
+            work.push(Object::Function(i));
+        }
+        i += 1;
+    }
+}
+
+/// Runs one batch from the back, which is reverse registration order. An
+/// interrupted batch leaves its rest deferred. The rest is returned only
+/// when an exit request drops it.
+#[allow(clippy::while_let_loop)]
+#[cfg_attr(verus_keep_ghost, verus_spec(rest =>
+    ensures
+        rest@.len()>0 ==> final(vm).exiting(),
+        exists |n:int,added:Seq<usize>|
+            #[trigger] batch_ran(old(vm),final(vm),pending@,rest@,n,added),
+))]
+pub(crate) fn run_batch<F: Finalizing>(vm: &mut F, mut pending: Vec<usize>) -> Vec<usize> {
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        let ghost all = pending@;
+        let ghost first = *vm;
+        let ghost mut n: int = all.len() as int;
+        let ghost mut added = Seq::<usize>::empty();
+        let ghost mut deferred = false;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! { batch_start(&first,all); }
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            0<=n<=all.len(), vm.calls()==first.calls()+all.skip(n).reverse(),
+            !deferred ==> pending@==all.take(n) && vm.waiting()==added+first.waiting(),
+            deferred ==> pending@.len()==0 && vm.waiting()==added+first.waiting()+all.take(n),
+        ensures pending@.len()>0 ==> vm.exiting() && !deferred,
+        decreases pending.len(),
+    ))]
+    loop {
+        let Some(id) = pending.pop() else {
+            break;
+        };
+        #[cfg(verus_keep_ghost)]
+        proof_decl! {
+            let ghost before = *vm;
+        }
+        let stop = vm.run_finalizer(id);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            batch_step(&first,&before,vm,all,n,id);
+            let nested = choose |a:Seq<usize>| vm.waiting()==a+before.waiting();
+            assert(nested+(added+first.waiting()) =~= (nested+added)+first.waiting());
+            added = nested+added;
+            n = n-1;
+        }
+        if stop {
+            break;
+        }
+        if vm.interrupted() {
+            vm.defer_batch(&mut pending);
+            #[cfg(verus_keep_ghost)]
+            proof! { deferred = true; }
+        }
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(batch_ran(&first,vm,all,pending@,n,added)); }
+    pending
+}
+
 /// Whether an entry of a weak table stays.
 #[inline]
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
@@ -213,14 +690,23 @@ pub(crate) fn collect<H: Collectable>(heap: &mut H) -> (BTreeSet<Object>, Vec<us
     proof_decl! {
         let ghost traced = *heap;
     }
-    let dead = heap.separate(&marked);
+    let dead = separate(heap, &marked);
     #[cfg(verus_keep_ghost)]
     proof! {
         shrunk(&traced,heap,first);
         separated(old(heap),heap,first,dead@);
     }
     if !dead.is_empty() {
-        heap.clear_values(&marked);
+        clear_weak_values(heap, &marked);
+        // Weak values are gone before anything is resurrected.
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert forall |t:usize,v:Object| #[trigger] heap.value_rows().contains((t,v))
+                && heap.weak_list().contains((t,true)) implies first.contains(v) by {
+                let j=heap.weak_list().index_of((t,true));
+                assert(heap.weak_list()[j]==(t,true));
+            }
+        }
         let mut i = 0;
         #[cfg_attr(verus_keep_ghost, verus_spec(
             invariant

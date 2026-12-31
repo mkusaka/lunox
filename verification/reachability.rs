@@ -66,6 +66,64 @@ spec fn present(object:Option<Object>,marked:Set<Object>) -> bool {
     object.is_some() ==> marked.contains(object.unwrap())
 }
 
+type Row = (Option<Object>,Option<Object>);
+
+// One of the rows puts x on the work stack, or waits for its key.
+spec fn rows_ready(weak:(bool,bool),rows:Seq<Row>,marked:Set<Object>,x:Object) -> bool {
+    exists |i:int| 0<=i<rows.len() && entry_ready(weak,(#[trigger] rows[i]).0,rows[i].1,marked,x)
+}
+
+spec fn rows_ephemeron(weak:(bool,bool),rows:Seq<Row>,k:Object,v:Object) -> bool {
+    exists |i:int| 0<=i<rows.len() && entry_ephemeron(weak,(#[trigger] rows[i]).0,rows[i].1,k,v)
+}
+
+trait Rows {
+    // The entries not yet yielded.
+    spec fn rest(&self) -> Seq<Row>;
+    fn next_row(&mut self) -> (out:Option<Row>)
+        ensures match out {
+            Some(row) => old(self).rest().len()>0 && row==old(self).rest()[0]
+                && final(self).rest()==old(self).rest().skip(1),
+            None => old(self).rest().len()==0 && final(self).rest()==old(self).rest(),
+        };
+}
+
+proof fn rows_step(weak:(bool,bool),rows:Seq<Row>,marked:Set<Object>,n:int)
+    requires 0<=n<rows.len(),
+    ensures
+        forall |x:Object| #[trigger] rows_ready(weak,rows.take(n+1),marked,x)
+            == (rows_ready(weak,rows.take(n),marked,x)
+                || entry_ready(weak,rows[n].0,rows[n].1,marked,x)),
+        forall |k:Object,v:Object| #[trigger] rows_ephemeron(weak,rows.take(n+1),k,v)
+            == (rows_ephemeron(weak,rows.take(n),k,v) || entry_ephemeron(weak,rows[n].0,rows[n].1,k,v)),
+{
+    let prior=rows.take(n);
+    let next=rows.take(n+1);
+    assert(next[n]==rows[n]);
+    assert forall |x:Object| #[trigger] rows_ready(weak,next,marked,x)
+        == (rows_ready(weak,prior,marked,x) || entry_ready(weak,rows[n].0,rows[n].1,marked,x)) by {
+        if rows_ready(weak,prior,marked,x) {
+            let i=choose |i:int| 0<=i<prior.len() && entry_ready(weak,(#[trigger] prior[i]).0,prior[i].1,marked,x);
+            assert(next[i]==prior[i]);
+        }
+        if rows_ready(weak,next,marked,x) {
+            let i=choose |i:int| 0<=i<next.len() && entry_ready(weak,(#[trigger] next[i]).0,next[i].1,marked,x);
+            if i<n { assert(prior[i]==next[i]); }
+        }
+    }
+    assert forall |k:Object,v:Object| #[trigger] rows_ephemeron(weak,next,k,v)
+        == (rows_ephemeron(weak,prior,k,v) || entry_ephemeron(weak,rows[n].0,rows[n].1,k,v)) by {
+        if rows_ephemeron(weak,prior,k,v) {
+            let i=choose |i:int| 0<=i<prior.len() && entry_ephemeron(weak,(#[trigger] prior[i]).0,prior[i].1,k,v);
+            assert(next[i]==prior[i]);
+        }
+        if rows_ephemeron(weak,next,k,v) {
+            let i=choose |i:int| 0<=i<next.len() && entry_ephemeron(weak,(#[trigger] next[i]).0,next[i].1,k,v);
+            if i<n { assert(prior[i]==next[i]); }
+        }
+    }
+}
+
 // What the collector must read, as specification only.
 trait Graph: Sized {
     spec fn lane_roots(&self,lane:Lane) -> ISet<Object>;
@@ -76,6 +134,10 @@ trait Graph: Sized {
     spec fn arena(&self) -> Set<Object>;
     // Objects with a pending finalizer, in registration order.
     spec fn registered(&self) -> Seq<usize>;
+    // Tables read so far with a weak mode, and whether their values are weak.
+    spec fn weak_list(&self) -> Seq<(usize,bool)>;
+    // Table and value of every stored entry whose value is an object.
+    spec fn value_rows(&self) -> ISet<(usize,Object)>;
 }
 
 trait Collectable: Graph {
@@ -98,28 +160,376 @@ trait Collectable: Graph {
                 (waiting(old(pending)@,k,v)
                  || old(self).weak_keys().contains((object,k,v)) && !marked@.contains(k));
 
-    fn separate(&mut self,marked:&BTreeSet<Object>) -> (dead:Vec<usize>)
+    // Ages the marks. A minor cycle replaces the old set with what this
+    // mark found.
+    fn tenure(&mut self,marked:&BTreeSet<Object>)
         requires lawful(), btree_set_inv(marked), bounded(old(self)),
         ensures
             old(self).edges()==final(self).edges(), old(self).weak_keys()==final(self).weak_keys(),
-            old(self).arena()==final(self).arena(),
-            // A minor cycle replaces the old set with what this mark found.
+            old(self).arena()==final(self).arena(), old(self).registered()==final(self).registered(),
+            old(self).value_rows()==final(self).value_rows(),
+            old(self).weak_list()==final(self).weak_list(),
             forall |x:Object| #[trigger] roots(final(self)).contains(x)
-                ==> roots(old(self)).contains(x) || marked@.contains(x),
-            final(self).registered()==split(old(self).registered(),marked@,true),
-            dead@==split(old(self).registered(),marked@,false);
+                ==> roots(old(self)).contains(x) || marked@.contains(x);
 
-    // Weak values that the first pass did not reach go before anything is
-    // resurrected. Only rows of tables that were already read can change.
-    fn clear_values(&mut self,marked:&BTreeSet<Object>)
+    // None only when every registration is marked.
+    fn take_registrations(&mut self,marked:&BTreeSet<Object>) -> (out:Option<Vec<usize>>)
+        requires lawful(), btree_set_inv(marked),
+        ensures
+            same_heap(old(self),final(self)),
+            old(self).weak_list()==final(self).weak_list(),
+            match out {
+                Some(ids) => ids@==old(self).registered(),
+                None => old(self).registered()==final(self).registered()
+                    && forall |i:int| 0<=i<old(self).registered().len()
+                        ==> marked@.contains(Object::Table(#[trigger] old(self).registered()[i])),
+            };
+
+    fn restore_registrations(&mut self,ids:Vec<usize>)
+        ensures
+            same_heap(old(self),final(self)),
+            old(self).weak_list()==final(self).weak_list(),
+            final(self).registered()==ids@;
+
+    fn weak_count(&self) -> (out:usize)
+        ensures out==self.weak_list().len();
+
+    fn weak_table(&self,index:usize) -> (out:(usize,bool))
+        requires index<self.weak_list().len(),
+        ensures out==self.weak_list()[index as int];
+
+    // Only rows of one table that was already read can change.
+    fn drop_dead_values(&mut self,table:usize,marked:&BTreeSet<Object>)
         requires lawful(), btree_set_inv(marked), bounded(old(self)),
         ensures
+            forall |t:usize,v:Object| #[trigger] final(self).value_rows().contains((t,v))
+                == (old(self).value_rows().contains((t,v)) && (t!=table || marked@.contains(v))),
             final(self).edges().subset_of(old(self).edges()),
             forall |u:Object,v:Object| old(self).edges().contains((u,v)) && !marked@.contains(u)
                 ==> #[trigger] final(self).edges().contains((u,v)),
             old(self).weak_keys()==final(self).weak_keys(),
             old(self).arena()==final(self).arena(), roots(old(self))==roots(final(self)),
-            old(self).registered()==final(self).registered();
+            old(self).registered()==final(self).registered(),
+            old(self).weak_list()==final(self).weak_list();
+}
+
+// Everything but the registrations.
+spec fn same_heap<H:Graph>(a:&H,b:&H) -> bool {
+    &&& roots(a)==roots(b)
+    &&& a.edges()==b.edges() &&& a.weak_keys()==b.weak_keys()
+    &&& a.arena()==b.arena() &&& a.value_rows()==b.value_rows()
+}
+
+// The rows of the first n listed weak-valued tables hold marked values
+// only, and nothing else changed that marking reads.
+spec fn cleared_values<H:Graph>(before:&H,after:&H,marked:Set<Object>,n:int) -> bool {
+    &&& forall |t:usize,v:Object| #[trigger] after.value_rows().contains((t,v))
+            == (before.value_rows().contains((t,v)) && (marked.contains(v)
+                || !exists |j:int| 0<=j<n && #[trigger] before.weak_list()[j]==(t,true)))
+    &&& after.edges().subset_of(before.edges())
+    &&& forall |u:Object,v:Object| before.edges().contains((u,v)) && !marked.contains(u)
+            ==> #[trigger] after.edges().contains((u,v))
+    &&& before.weak_keys()==after.weak_keys()
+    &&& before.arena()==after.arena() &&& roots(before)==roots(after)
+    &&& before.registered()==after.registered()
+    &&& before.weak_list()==after.weak_list()
+}
+
+proof fn dropped<H:Graph>(first:&H,before:&H,after:&H,marked:Set<Object>,i:int,table:usize)
+    requires
+        cleared_values(first,before,marked,i), 0<=i<first.weak_list().len(),
+        first.weak_list()[i]==(table,true),
+        forall |t:usize,v:Object| #[trigger] after.value_rows().contains((t,v))
+            == (before.value_rows().contains((t,v)) && (t!=table || marked.contains(v))),
+        after.edges().subset_of(before.edges()),
+        forall |u:Object,v:Object| before.edges().contains((u,v)) && !marked.contains(u)
+            ==> #[trigger] after.edges().contains((u,v)),
+        before.weak_keys()==after.weak_keys(), before.arena()==after.arena(),
+        roots(before)==roots(after), before.registered()==after.registered(),
+        before.weak_list()==after.weak_list(),
+    ensures cleared_values(first,after,marked,i+1),
+{
+    assert forall |t:usize,v:Object| #[trigger] after.value_rows().contains((t,v))
+        == (first.value_rows().contains((t,v)) && (marked.contains(v)
+            || !exists |j:int| 0<=j<i+1 && #[trigger] first.weak_list()[j]==(t,true))) by {
+        assert(before.value_rows().contains((t,v)) == (first.value_rows().contains((t,v))
+            && (marked.contains(v) || !exists |j:int| 0<=j<i && #[trigger] first.weak_list()[j]==(t,true))));
+    }
+}
+
+proof fn skipped<H:Graph>(first:&H,after:&H,marked:Set<Object>,i:int)
+    requires
+        cleared_values(first,after,marked,i), 0<=i<first.weak_list().len(),
+        !first.weak_list()[i].1,
+    ensures cleared_values(first,after,marked,i+1),
+{
+    assert forall |t:usize,v:Object| #[trigger] after.value_rows().contains((t,v))
+        == (first.value_rows().contains((t,v)) && (marked.contains(v)
+            || !exists |j:int| 0<=j<i+1 && #[trigger] first.weak_list()[j]==(t,true))) by {
+        if first.weak_list()[i]==(t,true) { assert(false); }
+    }
+}
+
+// Slots are listed tables first, then functions.
+spec fn decode(tables:usize,slot:int) -> Object {
+    if slot<tables { Object::Table(slot as usize) } else { Object::Function((slot-tables) as usize) }
+}
+
+spec fn victims(tables:usize,excluded:Set<Object>,n:int) -> Seq<Object>
+    decreases n,
+{
+    if n<=0 { Seq::empty() }
+    else if excluded.contains(decode(tables,n-1)) { victims(tables,excluded,n-1) }
+    else { victims(tables,excluded,n-1).push(decode(tables,n-1)) }
+}
+
+spec fn table_of(free:Seq<usize>,x:Object) -> bool {
+    match x { Object::Table(id) => free.contains(id), _ => false }
+}
+
+spec fn function_of(free:Seq<usize>,x:Object) -> bool {
+    match x { Object::Function(id) => free.contains(id), _ => false }
+}
+
+// What the sweep list leaves out.
+spec fn excluded(free_tables:Seq<usize>,free_functions:Seq<usize>,marks:Seq<Object>) -> Set<Object> {
+    free_tables.to_set().map(|id:usize| Object::Table(id))
+        .union(free_functions.to_set().map(|id:usize| Object::Function(id)))
+        .union(marks.to_set())
+}
+
+spec fn in_bounds(limit:usize,ids:Seq<usize>) -> bool {
+    forall |i:int| 0<=i<ids.len() ==> #[trigger] ids[i]<limit
+}
+
+spec fn in_arena(tables:usize,functions:usize,x:Object) -> bool {
+    match x {
+        Object::Table(id) => id<tables,
+        Object::Function(id) => id<functions,
+        Object::Thread(_) => true,
+    }
+}
+
+trait Marks {
+    spec fn rest(&self) -> Seq<Object>;
+    fn next_mark(&mut self) -> (out:Option<Object>)
+        ensures match out {
+            Some(x) => old(self).rest().len()>0 && x==old(self).rest()[0]
+                && final(self).rest()==old(self).rest().skip(1),
+            None => old(self).rest().len()==0 && final(self).rest()==old(self).rest(),
+        };
+}
+
+proof fn taken(ids:Seq<usize>,i:int)
+    requires 0<=i<ids.len(),
+    ensures forall |x:usize| #[trigger] ids.take(i+1).contains(x)
+        == (ids.take(i).contains(x) || x==ids[i]),
+{
+    assert(ids.take(i+1) =~= ids.take(i).push(ids[i]));
+    assert forall |x:usize| #[trigger] ids.take(i).push(ids[i]).contains(x)
+        == (ids.take(i).contains(x) || x==ids[i]) by {
+        let p=ids.take(i);
+        let q=p.push(ids[i]);
+        if p.contains(x) {
+            let j=p.index_of(x);
+            assert(q[j]==x);
+        }
+        assert(q[i]==ids[i]);
+        if q.contains(x) && x!=ids[i] {
+            let j=q.index_of(x);
+            assert(p[j]==x);
+        }
+    }
+}
+
+proof fn excluded_member(a:Seq<usize>,b:Seq<usize>,marks:Seq<Object>,x:Object)
+    ensures excluded(a,b,marks).contains(x)
+        == (table_of(a,x) || function_of(b,x) || marks.contains(x)),
+{
+    let t=a.to_set().map(|id:usize| Object::Table(id));
+    let f=b.to_set().map(|id:usize| Object::Function(id));
+    assert(t.contains(x)==table_of(a,x)) by {
+        if let Object::Table(id)=x { if a.contains(id) { assert(a.to_set().contains(id)); } }
+    }
+    assert(f.contains(x)==function_of(b,x)) by {
+        if let Object::Function(id)=x { if b.contains(id) { assert(b.to_set().contains(id)); } }
+    }
+}
+
+proof fn marked_slots(tables:usize,functions:usize,a:Seq<usize>,b:Seq<usize>)
+    requires tables+functions<=usize::MAX, in_bounds(tables,a), in_bounds(functions,b),
+    ensures forall |j:int| 0<=j<tables+functions ==>
+        #[trigger] excluded(a,b,Seq::empty()).contains(decode(tables,j))
+            == (a.contains(j as usize) || (j>=tables && b.contains((j-tables) as usize))),
+{
+    assert forall |j:int| 0<=j<tables+functions implies
+        #[trigger] excluded(a,b,Seq::empty()).contains(decode(tables,j))
+            == (a.contains(j as usize) || (j>=tables && b.contains((j-tables) as usize))) by {
+        excluded_member(a,b,Seq::empty(),decode(tables,j));
+        if a.contains(j as usize) {
+            let i=a.index_of(j as usize);
+            assert(a[i]<tables);
+        }
+    }
+}
+
+proof fn marked_step(tables:usize,functions:usize,a:Seq<usize>,b:Seq<usize>,all:Seq<Object>,n:int)
+    requires tables+functions<=usize::MAX, 0<=n<all.len(),
+    ensures forall |x:Object| #[trigger] excluded(a,b,all.take(n+1)).contains(x)
+        == (excluded(a,b,all.take(n)).contains(x) || x==all[n]),
+{
+    assert forall |x:Object| #[trigger] excluded(a,b,all.take(n+1)).contains(x)
+        == (excluded(a,b,all.take(n)).contains(x) || x==all[n]) by {
+        excluded_member(a,b,all.take(n+1),x);
+        excluded_member(a,b,all.take(n),x);
+        let p=all.take(n);
+        let q=all.take(n+1);
+        assert(q =~= p.push(all[n]));
+        assert(q[n]==all[n]);
+        if p.contains(x) { let j=p.index_of(x); assert(q[j]==x); }
+        if q.contains(x) && x!=all[n] { let j=q.index_of(x); assert(p[j]==x); }
+    }
+}
+
+proof fn victim_step(tables:usize,excluded:Set<Object>,i:int,prior:Seq<Object>)
+    requires 0<=i,
+    ensures
+        excluded.contains(decode(tables,i))
+            ==> prior+victims(tables,excluded,i+1)==prior+victims(tables,excluded,i),
+        !excluded.contains(decode(tables,i))
+            ==> prior+victims(tables,excluded,i+1)
+                ==(prior+victims(tables,excluded,i)).push(decode(tables,i)),
+{
+    assert((prior+victims(tables,excluded,i)).push(decode(tables,i))
+        =~= prior+victims(tables,excluded,i).push(decode(tables,i)));
+}
+
+// The list holds exactly the slots that are neither marked nor free, once
+// each. A slot handed out again between two slices was free or has been
+// swept, so it is not on the rest of the list.
+proof fn victims_exact(tables:usize,excluded:Set<Object>,n:int)
+    requires 0<=n, n<=usize::MAX,
+    ensures
+        victims(tables,excluded,n).no_duplicates(),
+        forall |x:Object| #[trigger] victims(tables,excluded,n).contains(x)
+            == (!excluded.contains(x) && exists |j:int| 0<=j<n && #[trigger] decode(tables,j)==x),
+    decreases n,
+{
+    if n>0 {
+        victims_exact(tables,excluded,n-1);
+        let prior=victims(tables,excluded,n-1);
+        let item=decode(tables,n-1);
+        assert(!prior.contains(item)) by {
+            if prior.contains(item) {
+                let j=choose |j:int| 0<=j<n-1 && #[trigger] decode(tables,j)==item;
+                assert(j==n-1);
+            }
+        }
+        assert forall |x:Object| #[trigger] victims(tables,excluded,n).contains(x)
+            == (!excluded.contains(x) && exists |j:int| 0<=j<n && #[trigger] decode(tables,j)==x) by {
+            if !excluded.contains(item) {
+                let next=prior.push(item);
+                if prior.contains(x) { let k=prior.index_of(x); assert(next[k]==x); }
+                assert(next[prior.len() as int]==item);
+                if next.contains(x) && x!=item { let k=next.index_of(x); assert(prior[k]==x); }
+            }
+            if exists |j:int| 0<=j<n && #[trigger] decode(tables,j)==x {
+                let j=choose |j:int| 0<=j<n && #[trigger] decode(tables,j)==x;
+                if j<n-1 { assert(prior.contains(x)==!excluded.contains(x)); }
+            }
+        }
+    }
+}
+
+trait Finalizing {
+    // Registrations whose finalizer was started, oldest first.
+    spec fn calls(&self) -> Seq<usize>;
+    // The deferred batches. The next batch is taken from the back.
+    spec fn waiting(&self) -> Seq<usize>;
+    spec fn exiting(&self) -> bool;
+    // A collection inside the handler can only add newer batches in front.
+    fn run_finalizer(&mut self,id:usize) -> (stop:bool)
+        ensures
+            final(self).calls()==old(self).calls().push(id),
+            exists |added:Seq<usize>| final(self).waiting()==added+old(self).waiting(),
+            stop ==> final(self).exiting();
+    fn interrupted(&self) -> bool;
+    fn defer_batch(&mut self,rest:&mut Vec<usize>)
+        ensures
+            final(self).calls()==old(self).calls(),
+            final(self).waiting()==old(self).waiting()+old(rest)@,
+            final(rest)@.len()==0;
+}
+
+// pending[n..] ran once each, from the back. pending[..n] is returned or
+// sits at the back of the deferred batches, where it runs next.
+spec fn batch_ran<F:Finalizing>(before:&F,after:&F,pending:Seq<usize>,rest:Seq<usize>,
+                                n:int,added:Seq<usize>) -> bool {
+    &&& 0<=n<=pending.len()
+    &&& after.calls()==before.calls()+pending.skip(n).reverse()
+    &&& (rest==pending.take(n) && after.waiting()==added+before.waiting())
+        || (rest.len()==0 && after.waiting()==added+before.waiting()+pending.take(n))
+}
+
+proof fn batch_start<F:Finalizing>(first:&F,all:Seq<usize>)
+    ensures
+        first.calls()+all.skip(all.len() as int).reverse()==first.calls(),
+        all.take(all.len() as int)==all,
+        Seq::<usize>::empty()+first.waiting()==first.waiting(),
+{
+    assert(all.skip(all.len() as int).reverse() =~= Seq::<usize>::empty());
+    assert(first.calls()+Seq::<usize>::empty() =~= first.calls());
+    assert(all.take(all.len() as int) =~= all);
+    assert(Seq::<usize>::empty()+first.waiting() =~= first.waiting());
+}
+
+proof fn batch_step<F:Finalizing>(first:&F,before:&F,after:&F,all:Seq<usize>,n:int,id:usize)
+    requires
+        0<n<=all.len(), id==all[n-1],
+        before.calls()==first.calls()+all.skip(n).reverse(),
+        after.calls()==before.calls().push(id),
+    ensures
+        after.calls()==first.calls()+all.skip(n-1).reverse(),
+        all.take(n).drop_last()==all.take(n-1),
+{
+    assert(all.skip(n-1).reverse() =~= all.skip(n).reverse().push(id));
+    assert((first.calls()+all.skip(n).reverse()).push(id)
+        =~= first.calls()+all.skip(n).reverse().push(id));
+    assert(all.take(n).drop_last() =~= all.take(n-1));
+}
+
+proof fn split_start(ids:Seq<usize>,marked:Set<Object>)
+    ensures
+        split(ids.take(0),marked,true)==Seq::<usize>::empty(),
+        split(ids.take(0),marked,false)==Seq::<usize>::empty(),
+{
+    reveal(Seq::filter);
+    assert(ids.take(0) =~= Seq::<usize>::empty());
+}
+
+proof fn split_step(ids:Seq<usize>,marked:Set<Object>,i:int)
+    requires 0<=i<ids.len(),
+    ensures
+        forall |keep:bool| #[trigger] split(ids.take(i+1),marked,keep)
+            == if marked.contains(Object::Table(ids[i]))==keep {
+                split(ids.take(i),marked,keep).push(ids[i])
+            } else { split(ids.take(i),marked,keep) },
+{
+    reveal(Seq::filter);
+    assert(ids.take(i+1).drop_last() =~= ids.take(i));
+}
+
+proof fn split_marked(ids:Seq<usize>,marked:Set<Object>)
+    requires forall |i:int| 0<=i<ids.len() ==> marked.contains(Object::Table(#[trigger] ids[i])),
+    ensures split(ids,marked,true)==ids, split(ids,marked,false)==Seq::<usize>::empty(),
+    decreases ids.len(),
+{
+    reveal(Seq::filter);
+    if ids.len()>0 {
+        let prior=ids.drop_last();
+        split_marked(prior,marked);
+        assert(prior.push(ids.last()) =~= ids);
+    }
 }
 
 // No root, edge or registration leaves the arena.
@@ -140,6 +550,7 @@ spec fn same_graph<H:Graph>(a:&H,b:&H) -> bool {
     &&& roots(a)==roots(b)
     &&& a.edges()==b.edges() &&& a.weak_keys()==b.weak_keys()
     &&& a.arena()==b.arena() &&& a.registered()==b.registered()
+    &&& a.value_rows()==b.value_rows()
 }
 
 spec fn graph<H:Graph>(h:&H,from:ISet<Object>) -> Heap<Object> {

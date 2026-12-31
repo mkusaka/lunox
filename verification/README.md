@@ -1428,7 +1428,9 @@ The graph and comparison assumptions
 still require a faithful projection of runtime objects.
 
 Run `verus --crate-type lib verification/bitmap.rs` to verify the executable
-`entry_edges`, `endpoint_live`, `slot` and `object` helpers. The first checks key retention
+`entry_edges`, `endpoint_live`, `slot` and `object` helpers. The runtime no
+longer calls `slot` or `object`; only the sweep models and their Kani
+harness do. The first checks key retention
 and value admission for each object variant against the weak flags and
 the supplied marked-set lookup contract. It leaves correctness of the
 lookup and subsequent queue processing to separate checks. The second
@@ -1606,7 +1608,9 @@ separate table and function free lists and a marked-set snapshot. It
 selects the dense path for more than 512 free slots. Given the
 `gc_graph::marked_exact` from either pass, its candidates
 are precisely the non-free table and function IDs outside the live set.
-The checker pins both production branches. This assumes in-range
+These two are models of the previous runtime construction. The runtime now
+calls `sweep_list_dense` and `sweep_list_sparse`, proved in the atomic mark
+unit. This assumes in-range
 snapshots and accurate membership of the marked iterator. It does not
 establish the initial free-list invariants.
 
@@ -5139,22 +5143,50 @@ old set of a minor cycle only adds survivors. `deferred_survive` shows
 that a batch whose finalizers were refused memory stays marked through the
 deferred lane.
 
-The assumptions are the four contracts of `Collectable`: `lane` reports
-all roots of its lane, `scan` all edges of one object, `separate`
-partitions the registrations and replaces the old set only by marks, and
-`clear_values` removes only edges of rows that were already read. The
-theorem also requires `lawful()`, the order laws of `Object`, and that
-every root, edge and registration is allocated. Nothing discharges these
-for `src/gc.rs`. Its derived equality is outside the proof.
+The mark also calls `separate`, `partition` and `clear_weak_values`, and
+`Trace::scan` calls `admit_rows` for the rows of a table. `partition`
+splits the registration list against the first mark, keeping the order of
+both halves. `clear_weak_values` leaves only marked values in every
+weak-valued table that was listed when the second pass starts, and
+`collect` asserts that there, before anything is resurrected.
+`admit_rows` admits every row its iterator yields.
 
-Two contracts are weaker than the runtime. With the C host, scanning a
-thread can clear the registers of a failed frame, so `scan` does not keep
-the graph exactly. Marks made before the clearing remain, which only
-retains more. `clear_values` bounds what may be removed, so that weak
-values are cleared before resurrection is pinned by the source checker
-and not proved.
+The assumptions are the contracts of `Collectable` and `Rows`: `lane`
+reports all roots of its lane, `scan` all edges of one object, `tenure`
+replaces the old set only by marks, `take_registrations` hands out the
+whole list unless every entry is marked, `restore_registrations` stores
+it, `drop_dead_values` removes exactly the unmarked values of one table
+and `next_row` yields each stored entry once. The theorem also requires
+`lawful()`, the order laws of `Object`, and that every root, edge and
+registration is allocated. Nothing discharges these for `src/gc.rs`. Its
+derived equality is outside the proof. `Trace::scan` is not verified as a
+whole: the metatable edge, the loops over a function's cells and the walk
+over a thread's frames stay assumed. The frame, continuation and
+substitution traces list every field, so a new one stops the build.
 
-The theorem does not cover edge enumeration inside tables, threads or
-closures, construction of the sweep list, the order in which `finalize`
-calls a batch, maintenance of the generational age sets or allocation
-refusal during table growth.
+With the C host, scanning a thread can clear the registers of a failed
+frame, so `scan` does not keep the graph exactly. Marks made before the
+clearing remain, which only retains more.
+
+`Trace` builds the sweep list with `sweep_list_dense` when more than 512
+slots are free and with `sweep_list_sparse` otherwise. Both append to the
+work list exactly the slots that are neither marked nor free, in slot
+order. `victims_exact` shows that each appears once. That a slot handed
+out again between two slices is not freed follows from this and from the
+model of slicing and allocation in `verification/bitmap.rs`
+(`sweep_slice`, `reuse_during_sweep`), not from the runtime loop.
+Assumed: the work list is empty when a mark starts, the free lists and the
+marks lie inside the arenas and `next_mark` yields each mark.
+
+`finalize` calls its batch through `run_batch`. The registrations run
+from the back of the batch, which is reverse registration order, once
+each. A handler's error does not reach the kernel, so it can neither repeat
+nor drop an entry. An interrupted batch puts the entries it did not start
+at the back of the deferred batches, where they run next, and only an exit
+request returns them unrun. A batch refused before it starts is stored whole
+by `finalize`, after `combine_finalizers`; that assignment is pinned, not
+proved. Assumed of `Finalizing`: a collection inside a handler only adds
+batches in front of the deferred ones.
+
+The theorem does not cover maintenance of the generational age sets or
+allocation refusal during table growth.

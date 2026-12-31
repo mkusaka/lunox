@@ -1,6 +1,6 @@
 //! Atomic graph tracing and incremental sweep from live VM roots.
 use super::{Key, Lua, Slot, TableSlot, Value};
-use crate::collectable::Collectable;
+use crate::collectable::{Collectable, Finalizing, Marks, Rows};
 #[cfg(any(feature = "c-host", test))]
 use crate::kernels::bitmap::all_sweeps;
 #[cfg(any(feature = "c-host", kani))]
@@ -12,7 +12,7 @@ use crate::kernels::bitmap::{
 };
 use crate::kernels::bootstrap::linked_bootstrap;
 pub(super) use crate::kernels::edges::Object;
-use crate::kernels::finalization::{begin_finalization, combine_finalizers, pend_finalizer};
+use crate::kernels::finalization::{begin_finalization, combine_finalizers};
 use crate::kernels::frame::{parked_suffix, root_slots};
 pub(super) use crate::kernels::guest_layout::string_bytes;
 use crate::kernels::guest_layout::{cell_cost, closure_bytes, prototype_bytes};
@@ -22,11 +22,83 @@ use crate::kernels::host_budget::list_sweeps;
 use crate::kernels::host_budget::{callback_starts, sweep_batches, sweep_pause};
 #[cfg(test)]
 use crate::kernels::queue::pop_mark;
-use crate::kernels::reachability::{Lane, admit_entry, collect, propagate, seed, survives};
+use crate::kernels::reachability::{
+    Lane, admit_rows, collect, propagate, run_batch, seed, survives, sweep_list_dense,
+    sweep_list_sparse,
+};
 use crate::kernels::string_batch::{charge_count, percent_ceiling, step_quota};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
+
+struct Batch<'a> {
+    lua: &'a mut Lua,
+    mark: Mark,
+    exit: Option<super::ExitRequest>,
+}
+
+impl Finalizing for Batch<'_> {
+    fn run_finalizer(&mut self, id: usize) -> bool {
+        let lua = &mut *self.lua;
+        lua.finalizers.set_registered(id, false);
+        let object = if id == lua.stdout_id
+            || lua.readers.is_userdata(id)
+            || lua.test_userdata_len(id).is_some()
+        {
+            Value::Userdata(id)
+        } else {
+            Value::Table(id)
+        };
+        let Some(handler) = lua.metamethod(&object, "__gc") else {
+            return false;
+        };
+        // A failed finalizer does not abort the next one or replace
+        // an exception already in flight.
+        if let Err(error) = lua.call_named(handler, vec![object], Some(("__gc", "metamethod"))) {
+            if let Some(request) = lua.take_exit_request() {
+                // Finish the current snapshot, never recursively close
+                // the VM or run new finalizers registered during close.
+                self.exit = Some(request);
+            } else {
+                lua.warn_finalizer(&error);
+            }
+        }
+        lua.pending_error = None;
+        lua.roots.restore(self.mark);
+        let stop = self.exit.is_some_and(|request| !request.close);
+        if stop {
+            lua.finalizers.interrupted = false;
+        }
+        stop
+    }
+
+    fn interrupted(&self) -> bool {
+        self.lua.finalizers.interrupted
+    }
+
+    fn defer_batch(&mut self, rest: &mut Vec<usize>) {
+        self.lua.finalizers.deferred.append(rest);
+    }
+}
+
+struct SetMarks(std::collections::btree_set::IntoIter<Object>);
+
+impl Marks for SetMarks {
+    #[inline]
+    fn next_mark(&mut self) -> Option<Object> {
+        self.0.next()
+    }
+}
+
+struct TableRows<I>(I);
+
+impl<'a, I: Iterator<Item = (Key, &'a Value)>> Rows for TableRows<I> {
+    #[inline]
+    fn next_row(&mut self) -> Option<(Option<Object>, Option<Object>)> {
+        let (key, value) = self.0.next()?;
+        Some((Object::from_key(&key), Object::from_value(value)))
+    }
+}
 
 // The collector's view of the heap. verification/reachability.rs states
 // what each method must report and proves the marking that calls them.
@@ -129,16 +201,8 @@ impl Collectable for Trace<'_> {
                 // only when the key is marked through some other path.
                 // Waiting on the key lets chains converge without
                 // repeatedly scanning the heap.
-                for (key, value) in table.stored_entries() {
-                    admit_entry(
-                        weak,
-                        Object::from_key(&key),
-                        Object::from_value(value),
-                        marked,
-                        queue,
-                        pending,
-                    );
-                }
+                let mut rows = TableRows(table.stored_entries());
+                admit_rows(weak, &mut rows, marked, queue, pending);
             }
             Object::Thread(id) => {
                 #[cfg(feature = "c-host")]
@@ -169,7 +233,7 @@ impl Collectable for Trace<'_> {
     }
 
     // Runs once, after the first mark and before anything is resurrected.
-    fn separate(&mut self, marked: &BTreeSet<Object>) -> Vec<usize> {
+    fn tenure(&mut self, marked: &BTreeSet<Object>) {
         let lua = &mut *self.lua;
         // Tenure only ordinary live objects, never temporary resurrection roots.
         lua.collector
@@ -179,31 +243,36 @@ impl Collectable for Trace<'_> {
         } else {
             lua.collector.old.clear();
         }
-        // Queue all unreachable finalizable objects together. A strong
-        // link from one pending object to another cannot postpone it.
-        let mut finalizing = Vec::new();
+    }
+
+    // Queue all unreachable finalizable objects together. A strong link
+    // from one pending object to another cannot postpone it.
+    fn take_registrations(&mut self, marked: &BTreeSet<Object>) -> Option<Vec<usize>> {
+        let order = &mut self.lua.finalizers.order;
         let unchanged = matches!(
-            &lua.finalizers.order,
+            order,
             Cow::Borrowed(ids) if ids.iter().all(|&id| marked.contains(&Object::Table(id)))
         );
-        if !unchanged {
-            lua.finalizers.order.to_mut().retain(|&id| {
-                pend_finalizer(id, marked.contains(&Object::Table(id)), &mut finalizing)
-            });
-        }
-        finalizing
+        (!unchanged).then(|| std::mem::take(order.to_mut()))
+    }
+
+    fn restore_registrations(&mut self, ids: Vec<usize>) {
+        self.lua.finalizers.order = Cow::Owned(ids);
+    }
+
+    fn weak_count(&self) -> usize {
+        self.weak_tables.len()
+    }
+
+    fn weak_table(&self, index: usize) -> (usize, bool) {
+        self.weak_tables[index]
     }
 
     // Lua clears weak values before resurrection. Weak keys survive
     // until the next cycle so the finalizer can consult side data.
-    fn clear_values(&mut self, marked: &BTreeSet<Object>) {
-        for &(id, weak_values) in &self.weak_tables {
-            if weak_values {
-                self.lua.tables[id].retain(|_, v| {
-                    edges::endpoint_live(Object::from_value(v), |o| marked.contains(&o))
-                });
-            }
-        }
+    fn drop_dead_values(&mut self, table: usize, marked: &BTreeSet<Object>) {
+        self.lua.tables[table]
+            .retain(|_, v| edges::endpoint_live(Object::from_value(v), |o| marked.contains(&o)));
     }
 }
 
@@ -1239,46 +1308,16 @@ impl Lua {
         let failed_at = self.debug_state.failed_at.take();
         let overflow_site = self.debug_state.overflow_site.take();
         let busy = begin_finalization(&mut self.finalizers.busy, &mut self.debug_state.busy);
-        let mut exit = None;
         let mark = self.roots.mark();
         self.debug_state.add_guards(1);
         self.finalizers.interrupted = false;
-        let mut pending = pending;
-        while let Some(id) = pending.pop() {
-            self.finalizers.set_registered(id, false);
-            let object = if id == self.stdout_id
-                || self.readers.is_userdata(id)
-                || self.test_userdata_len(id).is_some()
-            {
-                Value::Userdata(id)
-            } else {
-                Value::Table(id)
-            };
-            if let Some(handler) = self.metamethod(&object, "__gc") {
-                // A failed finalizer does not abort the next one or replace
-                // an exception already in flight.
-                if let Err(error) =
-                    self.call_named(handler, vec![object], Some(("__gc", "metamethod")))
-                {
-                    if let Some(request) = self.take_exit_request() {
-                        // Finish the current snapshot, never recursively close
-                        // the VM or run new finalizers registered during close.
-                        exit = Some(request);
-                    } else {
-                        self.warn_finalizer(&error);
-                    }
-                }
-                self.pending_error = None;
-                self.roots.restore(mark);
-                if exit.is_some_and(|request| !request.close) {
-                    self.finalizers.interrupted = false;
-                    break;
-                }
-            }
-            if self.finalizers.interrupted {
-                self.finalizers.deferred.append(&mut pending);
-            }
-        }
+        let mut batch = Batch {
+            lua: self,
+            mark,
+            exit: None,
+        };
+        run_batch(&mut batch, pending);
+        let exit = batch.exit;
         self.debug_state.drop_guard();
         self.exit_request = exit.or(self.exit_request);
         self.debug_state.busy = busy;
@@ -2018,7 +2057,7 @@ impl Lua {
             }
             return;
         }
-        let (mut marked, finalizing) = collect(&mut heap);
+        let (marked, finalizing) = collect(&mut heap);
         let weak_tables = heap.weak_tables;
         if let Some(obs) = &mut self.collector.observations {
             obs.finish(&marked, full, self.collector.mode == Mode::Generational)
@@ -2045,35 +2084,20 @@ impl Lua {
         // O(free * log(free)). Use one byte per slot for the complement.
         let tables = self.tables.len();
         let functions = self.functions;
-        if self.free_tables.len() + self.free_functions.len() > 512 {
-            let mut candidates = vec![true; tables + functions];
-            for &id in &self.free_tables {
-                candidates[id] = false
-            }
-            for &id in &self.free_functions {
-                candidates[tables + id] = false
-            }
-            for obj in marked {
-                if let Some(slot) = edges::slot(tables, obj) {
-                    candidates[slot] = false;
-                }
-            }
-            self.collector.work.extend(
-                candidates
-                    .into_iter()
-                    .enumerate()
-                    .filter(|(_, dead)| *dead)
-                    .map(|(i, _)| edges::object(tables, i)),
+        let (free_tables, free_functions) = (&self.free_tables, &self.free_functions);
+        let work = &mut self.collector.work;
+        if free_tables.len() + free_functions.len() > 512 {
+            let mut marks = SetMarks(marked.into_iter());
+            sweep_list_dense(
+                tables,
+                functions,
+                free_tables,
+                free_functions,
+                &mut marks,
+                work,
             );
         } else {
-            marked.extend(self.free_tables.iter().copied().map(Object::Table));
-            marked.extend(self.free_functions.iter().copied().map(Object::Function));
-            self.collector.work.extend(
-                (0..tables)
-                    .map(Object::Table)
-                    .chain((0..functions).map(Object::Function))
-                    .filter(|obj| !marked.contains(obj)),
-            );
+            sweep_list_sparse(tables, functions, free_tables, free_functions, marked, work);
         }
         #[cfg(feature = "c-host")]
         if self.collector.cycle.defer_callbacks {
