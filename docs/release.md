@@ -287,3 +287,21 @@ When closing an item, link the implementation and verification evidence
 in the corresponding ABI or verification notes and update the ledger
 in the same change. Timing regressions are computed from the candidate's
 individual observations on each run.
+
+Each entry closes only on the evidence listed here, at one revision with
+completed CI and Extended runs. Split an entry before starting on it if the
+work found is larger than its row.
+
+| OPEN entry | Known remaining work | Closing evidence |
+| --- | --- | --- |
+| Nested loader failure frames | Register contents and close timing for nested Lua and C loaders beyond the current fixtures | A generated matrix of loader kind, depth, failure kind, protection and slot edit that matches the reference in `c-host.sh` |
+| Allocator accounting across callbacks | Differences listed in [c-host.md](c-host.md#operating-limits) | `alloc_test.inc` refuses each allocation in turn for every callback family and matches status, slots and finalizer order |
+| Callback depth on fallback workers | Physical stack use for combinations of library callbacks, metamethods and hooks | Fallback-stack cases for every synchronous callback entry reach Lua's limit without aborting |
+| Source and compiler refinement | Two execution paths, each needing its own semantics | One stated theorem per lowering rule, or removal of the duplicate path |
+| Register dispatch composition | Metamethod calls, effects and errors after a primitive fails | The register simulation covers all 85 tags including the calling cases |
+| Suspension, protection and reentry | Derivation of model inputs from concrete frames | Transition proofs whose inputs come from shared kernels |
+| Heap reachability | Root enumeration, allocation failure and finalizer transitions | A reachability theorem over the enumerated root lanes, with each lane tied to a shared kernel |
+
+Startup is the only matched dynamic case below parity in the last completed
+run ([6deb1e8](https://github.com/mkusaka/lunox/actions/runs/52844352277)),
+at about 0.93 for source and 0.91 for registers. The other four exceed 1.1.
