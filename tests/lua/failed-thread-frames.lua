@@ -1,5 +1,5 @@
--- A failed coroutine keeps the frames and close list of synchronous
--- library callbacks until it is reset, in source and binary functions.
+-- A failed coroutine keeps library callback frames until its reset.
+if debug.getinfo(1,'l').currentline<0 then return end -- needs line data
 local log
 local function short(v)
  return type(v)=='table' and 'table' or (tostring(v):gsub('^.-:(%d+: )','%1'))
