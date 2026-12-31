@@ -5686,6 +5686,178 @@ static void check_callback_depths(lua_State *L,const char *only) {
     lua_gc(L,LUA_GCRESTART);
 }
 
+typedef struct {
+    Ledger ledger;
+    const char *name;
+    size_t attempts, fail, denied, old, size;
+    uintptr_t address;
+    int active, retry;
+    int calls, finalizers[32], finalized;
+} CallbackAlloc;
+
+static void *callback_alloc(void *ud,void *ptr,size_t old,size_t size) {
+    CallbackAlloc *a=ud;
+    if (a->active && size) {
+        if (++a->attempts==a->fail) {
+            a->address=(uintptr_t)ptr;
+            a->old=old;
+            a->size=size;
+            a->retry=1;
+            ++a->denied;
+            return NULL;
+        }
+        /* The emergency collection can free other blocks before retry. */
+        if (a->retry) {
+            a->retry=0;
+            if (a->address==(uintptr_t)ptr && a->old==old && a->size==size) {
+                ++a->denied;
+                return NULL;
+            }
+        }
+    }
+    return tracked_alloc(&a->ledger,ptr,old,size);
+}
+
+static CallbackAlloc *callback_alloc_state(lua_State *L) {
+    void *ud;
+    assert(lua_getallocf(L,&ud)==callback_alloc);
+    return ud;
+}
+
+static int callback_alloc_finalize(lua_State *L) {
+    CallbackAlloc *a=callback_alloc_state(L);
+    assert(a->finalized<(int)(sizeof(a->finalizers)/sizeof(a->finalizers[0])));
+    a->finalizers[a->finalized++]=*(int *)lua_touserdata(L,1);
+    return 0;
+}
+
+static void callback_alloc_object(lua_State *L,int id) {
+    int *slot=lua_newuserdatauv(L,sizeof(*slot),0);
+    *slot=id;
+    luaL_setmetatable(L,"callback-alloc-finalizer");
+}
+
+static void print_callback_slots(lua_State *L) {
+    putchar('[');
+    for (int i=1;i<=lua_gettop(L);++i) {
+        if (i>1) putchar(',');
+        int type=lua_type(L,i);
+        if (lua_isinteger(L,i)) printf("%lld",(long long)lua_tointeger(L,i));
+        else if (type==LUA_TBOOLEAN) printf("%s",lua_toboolean(L,i) ? "true" : "false");
+        else if (type==LUA_TSTRING) printf("'%s'",lua_tostring(L,i));
+        else printf("%s",lua_typename(L,type));
+    }
+    putchar(']');
+}
+
+static void print_callback_finalizers(const CallbackAlloc *a) {
+    putchar('[');
+    for (int i=0;i<a->finalized;++i) printf("%s%d",i ? "," : "",a->finalizers[i]);
+    putchar(']');
+}
+
+static int allocate_in_callback(lua_State *L) {
+    CallbackAlloc *a=callback_alloc_state(L);
+    printf(" enter");
+    print_callback_slots(L);
+    ++a->calls;
+    callback_alloc_object(L,10+a->calls);
+    lua_pushliteral(L,"callback allocation requiring a fresh long string");
+    lua_createtable(L,2,1);
+    lua_gc(L,LUA_GCCOLLECT);
+    printf(" leave");
+    print_callback_slots(L);
+    print_callback_finalizers(a);
+    if (!strcmp(a->name,"load-reader")) {
+        if (a->calls==1) lua_pushliteral(L,"return 2");
+        else lua_pushnil(L);
+    } else if (!strcmp(a->name,"for-iterator") && a->calls>1) lua_pushnil(L);
+    else if (!strcmp(a->name,"tostring") || !strcmp(a->name,"print") ||
+        !strcmp(a->name,"format") || !strcmp(a->name,"sequence-concat")) lua_pushliteral(L,"ok");
+    else lua_pushinteger(L,2);
+    return 1;
+}
+
+static size_t run_callback_alloc_case(size_t row,size_t fail) {
+    CallbackAlloc a={.name=callback_depth_cases[row].name,.fail=fail};
+    lua_State *L=lua_newstate(callback_alloc,&a,42);
+    assert(L);
+    setup_callback_probes(L,allocate_in_callback,allocate_in_callback);
+    assert(luaL_newmetatable(L,"callback-alloc-finalizer"));
+    lua_pushcfunction(L,callback_alloc_finalize);
+    lua_setfield(L,-2,"__gc");
+    lua_pop(L,1);
+    lua_pushinteger(L,101);
+    callback_alloc_object(L,1);
+    callback_alloc_object(L,2);
+    callback_alloc_object(L,3);
+    lua_pop(L,2);
+    push_callback_probe(L,row);
+    printf("%s #%zu:",a.name,fail);
+    a.active=1;
+    int status=lua_pcall(L,0,LUA_MULTRET,0);
+    a.active=0;
+    lua_sethook(L,NULL,0,0);
+    assert(lua_tointeger(L,1)==101 && lua_isuserdata(L,2));
+    printf(" status=%d requests=%zu denied=%zu (%zu,%zu) slots=",status,a.attempts,a.denied,a.old,a.size);
+    print_callback_slots(L);
+    print_callback_finalizers(&a);
+    lua_settop(L,2);
+    lua_gc(L,LUA_GCCOLLECT);
+    print_callback_finalizers(&a);
+    lua_settop(L,0);
+    lua_gc(L,LUA_GCCOLLECT);
+    print_callback_finalizers(&a);
+    lua_gc(L,LUA_GCCOLLECT);
+    print_callback_finalizers(&a);
+    lua_close(L);
+    print_callback_finalizers(&a);
+    putchar('\n');
+    assert(!a.ledger.live && (!fail || a.denied));
+    return a.attempts;
+}
+
+static int refuse_in_finalizer(lua_State *L) {
+    CallbackAlloc *a=callback_alloc_state(L);
+    ++a->finalized;
+    a->fail=a->attempts+1;
+    lua_newuserdatauv(L,1,0);
+    return 0;
+}
+
+/* An emergency collection in one finalizer postpones the others to the
+ * next collection. Closing the state still runs all of them. */
+static void check_interrupted_finalizers(int closing) {
+    CallbackAlloc a={0};
+    lua_State *L=lua_newstate(callback_alloc,&a,42);
+    assert(L && luaL_newmetatable(L,"interrupted"));
+    lua_pushcfunction(L,refuse_in_finalizer);
+    lua_setfield(L,-2,"__gc");
+    for (int i=0;i<3;++i) {
+        lua_newuserdatauv(L,1,0);
+        luaL_setmetatable(L,"interrupted");
+    }
+    lua_settop(L,0);
+    a.active=1;
+    for (int i=1;!closing && i<=3;++i) {
+        lua_gc(L,LUA_GCCOLLECT);
+        assert(a.finalized==i);
+    }
+    lua_close(L);
+    assert(a.finalized==3 && !a.ledger.live);
+}
+
+static void check_callback_allocations(const char *only) {
+    check_interrupted_finalizers(0);
+    check_interrupted_finalizers(1);
+    for (size_t row=0;row<sizeof(callback_depth_cases)/sizeof(callback_depth_cases[0]);++row) {
+        if (only && strcmp(only,callback_depth_cases[row].name)) continue;
+        size_t requests=run_callback_alloc_case(row,0);
+        assert(requests>0 && requests<256);
+        for (size_t fail=1;fail<=requests;++fail) run_callback_alloc_case(row,fail);
+    }
+}
+
 static void native_depth_limits(void) {
     for (int protect=0;protect<2;++protect) {
         lua_State *L=luaL_newstate();
