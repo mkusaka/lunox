@@ -2,6 +2,8 @@
 #[cfg(verus_keep_ghost)]
 use super::*;
 #[cfg(not(verus_keep_ghost))]
+use crate::kernels::detach::detach_from;
+#[cfg(not(verus_keep_ghost))]
 use crate::kernels::metamethod_site::{concat_pair, metamethod_site};
 #[cfg(not(verus_keep_ghost))]
 use crate::numeric_loop::Control;
@@ -15,7 +17,7 @@ use crate::vm::bytevm::{
     primitive_math, register_loop::accelerate, whole_float,
 };
 #[cfg(not(verus_keep_ghost))]
-use crate::vm::{Lua, Value};
+use crate::vm::{Lua, Value, Values};
 #[cfg(not(verus_keep_ghost))]
 type Result<T> = std::result::Result<T, String>;
 
@@ -305,23 +307,18 @@ pub(crate) fn concat_step(
     }
 }
 
-// CLOSE gives every register from A up a new cell with the same value, so
-// closures keep the old one.
-#[cfg_attr(verus_keep_ghost, verus_spec(    ensures *final(r) == (Frame { detached: final(r).detached, ..*old(r) }),
-        forall |i: int| from <= i < old(r).regs.len() ==> #[trigger] final(r).detached@.contains(i),
+// A __close call discards its results. Delivering them resumes the same
+// CLOSE or RETURN.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures final(r).suspension.waiting == Some(Destination::Discard),
+        out == Step::Call(handler, args, Some(("close", "metamethod"))),
+        *final(r) == (Frame { suspension: final(r).suspension, ..*old(r) }),
+        final(r).suspension.paused_hook == old(r).suspension.paused_hook,
 ))]
-pub(crate) fn detach_registers(r: &mut Frame, from: usize) {
-    let mut i = from;
-    #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant from <= i,
-            *r == (Frame { detached: r.detached, ..*old(r) }),
-            forall |j: int| from <= j < i && j < old(r).regs.len() ==> #[trigger] r.detached@.contains(j),
-        decreases r.regs.len() - i,
-    ))]
-    while i < r.width() {
-        r.detach(i);
-        i += 1;
-    }
+#[inline(always)]
+pub(crate) fn close_call(r: &mut Frame, handler: Value, args: Values) -> Step {
+    r.suspension.waiting = Some(Destination::Discard);
+    Step::Call(handler, args, Some(("close", "metamethod")))
 }
 
 // Lua sets top to the end of the arguments before resolving __call.
@@ -417,7 +414,7 @@ pub(crate) fn execute(
             r.save_concat(a, a + b)?;
         }
         Opcode::Close => {
-            detach_registers(r, a);
+            detach_from(r, a);
             // Debugger writes now address the new register cells, as do
             // later closes.
             vm.start_close(r, a)?;

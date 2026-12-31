@@ -145,3 +145,18 @@ pub(crate) fn hook_flags(mask: &[u8]) -> u8 {
     }
     (call as u8) + 2 * (ret as u8) + 4 * (line as u8)
 }
+
+// A hook callback ends, by return or error. Delivery starts only when no hook
+// is running, so this restores the state before it. A failed callback leaves
+// no yield behind.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    ensures !*final(busy), !*final(yieldable), *final(yielding) == (*old(yielding) && !failed),
+))]
+pub(crate) fn end_hook(busy: &mut bool, yieldable: &mut bool, yielding: &mut bool, failed: bool) {
+    *yieldable = false;
+    if failed {
+        *yielding = false;
+    }
+    *busy = false;
+}

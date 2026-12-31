@@ -1052,16 +1052,24 @@ assumed method. Each either follows the contract of the kernel it calls or
 returns an arbitrary answer from the initial state. `primitive_math` and the
 two numeric loop steps are arbitrary functions of their arguments.
 
-The theorem therefore assumes that the runtime methods behave like those
+The register window of the model frame is joined to the transfer kernels of
+the next section. The unit compiles the same
+[fragments/stack_unit.rs](fragments/stack_unit.rs) with its own Value, and
+`transfer_refines` shows that `range`, `transfer_range`, the spill clip,
+dead slot clearing and both result stores, over any `Cells`, leave a window
+that the model methods' contracts allow. It assumes regs + extent + stored
+values fits in usize and that each runtime `Frame` method is that kernel call.
+
+The theorem therefore assumes that the other runtime methods behave like those
 models, including lookup, the metamethod choice inside a `prepare_*` call,
 error text, hooks and GC, and that the shared cells of a frame behave like
-its vector of registers. Closer calls, GC polls, the native select and
-resumption beyond the next paragraph are arbitrary answers or outside this
-unit.
+its vector of registers. GC polls, the native select, the choice of the
+next closer and resumption beyond the next paragraph are arbitrary answers or
+outside this unit.
 
 Composition is two functions of the unit that call the kernels. `trace` runs
 any sequence of validated steps of one frame, including the delivery of a
-returned value, and shows that the constants, code length and frame size do
+returned value, a CONCAT reduction and the call of a __close method, and shows that the constants, code length and frame size do
 not change, the registers never shrink below the frame size, the pc stays in
 the code and every step that leaves for a call or a hook has a destination to
 resume with. It stops at the first error. `call_then_resume` shows that a
@@ -1093,7 +1101,23 @@ The registers are behind the `Cells` trait. Its five contracts are assumed of
 [src/cells.rs](../src/cells.rs): one value per index, and a write changes
 only that index. Who else holds a cell (an open upvalue, a parked root) is
 outside them. The unit does not cover `Spill::select`, the detachment of
-captured cells or the callers that compute the bounds.
+captured cells (next section but one) or the callers that compute the bounds.
+
+## Register cells and upvalues
+
+Run `verus --crate-type lib verification/aliasing.rs`. A closure holds the
+cells of the registers it captured, so a live register and the upvalue are one
+value and no second register shares it (`alias`). The unit verifies
+[src/kernels/detach.rs](../src/kernels/detach.rs), CLOSE, and
+[src/kernels/detach_listed.rs](../src/kernels/detach_listed.rs), RETURN with
+pending closers. Both give the chosen registers new cells with their old
+values and change no existing cell, so no register holds a cell an earlier
+closure took from a released position and writes on either side are not seen
+by the other (`close`, `returning`, `separated`). The runtime releases one
+child prototype after another, which `composed` adds up. Assumed: the
+`Detach` contract of [src/cells.rs](../src/cells.rs), distinct register
+cells at frame entry, and that a closure's cells are the ones `bind_slots`
+returns. RETURN without closers releases nothing: the frame is dropped.
 
 ## Dispatch coverage and limits
 
@@ -3254,13 +3278,42 @@ these steps. The functions `resume`, `reset`, `recover`,
 `closer_returned` and `reset_step` compose them in the runtime's order
 and refine one machine step each. The order of the calls in
 `resume_with_depth`, `resume_traced` and `finish_close` is not proved. The
-remaining events (enter, register, normal close, yield, raise,
+run's end goes through `publish`: a yield parks the very frames, so a resume
+gives back the same stack with its protected calls and handlers
+(`yield_and_resume`), and an error leaves them for the reset. A hook callback
+ends through `end_hook` in [hook_count.rs](../src/kernels/hook_count.rs), which
+lets hooks run again after a return or an error. The message handler of a
+synchronous protected call is swapped out and back in straight-line code that
+no theorem covers. The remaining events (enter, register, normal close, raise,
 self-close and drop) are inputs of the machine without a refinement.
 Frames project to their registrations and native charge. The machine has
 no hook or handler state. `repay_native` never takes the native depth
 below its floor. The runtime restores the entry value by assignment. The
 debt of nested frames is a separate model, see
 [Error recovery](protected-errors.md).
+
+The levels that frames hold move through
+[accounting.rs](../src/kernels/accounting.rs): a metamethod call charges its
+caller, the callee's return and a protected call's exit repay, and
+`repay_region` repays everything above a catching boundary. `balanced` says
+the depth is at least the level a run entered at and at most that level plus
+the charges its frames hold. The unit shows that a call and return restore
+the depth and the stack, that a returning or catching protected call keeps
+`balanced` for what remains, that a resume which charges only protected calls
+starts balanced, and that an empty stack is back at its floor. The upper
+bound is not an equality because a yield leaves stale charges on frames.
+`boundary_catches` truncates where the runtime pops one frame at a time
+through `unwind_step`. `depth_trace` runs any sequence of frame entry, metamethod call and return,
+protected call, its return and a caught error on one stack, keeping
+`balanced`, so the depth is the floor whenever no frame remains. It does not
+show that a catch returns to the depth the protected call started at, only the
+bound. It leaves out `pairs`, synchronous substitution, yields and close
+methods, and `boundary_catches` is the branch without `coroutine_resume`,
+which assigns the floor.
+
+The push sites of protected and `pairs` calls, the `depth += 1` beside them
+and, for the runtime, `floor <= depth`, the substitution count and the
+absence of overflow that the kernels require are assumed.
 
 ### Progress
 

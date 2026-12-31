@@ -17,6 +17,10 @@ use arguments::close_arguments;
 mod protection;
 use protection::*;
 
+#[path = "../src/kernels/accounting.rs"]
+mod accounting;
+use accounting::*;
+
 #[path = "fragments/machine.rs"]
 mod machine;
 use machine::*;
@@ -68,8 +72,9 @@ impl Frame {
     }
 }
 
-struct Pairs(bool);
-struct Substitution(bool);
+// Bindings, then whether the frame holds a native level.
+struct Pairs((), bool);
+struct Substitution { charged: bool }
 struct ApiContinuation { close:Vec<Slot> }
 enum ProtectedHandler { Value(Value), Slot(Slot) }
 
@@ -268,6 +273,23 @@ fn reset(state:&mut State,shutdown:bool,Ghost(m):Ghost<Machine>) -> (out:Option<
     out
 }
 
+// A yield parked and resumed gives back the very stack, so every protected
+// call keeps its boundary and handler. The machine takes the same two steps.
+fn yield_and_resume(stack: Stack, values: Values, args: Values, Ghost(m): Ghost<Machine>)
+    -> (out: (Stack, ByteExit))
+    requires m.phase is Running, m.stack == acts(stack@),
+    ensures out.0 == stack, out.1 == ByteExit::Return(args),
+        step(m, Event::Yield).is_some(),
+        step(step(m, Event::Yield).unwrap(), Event::Resume).is_some(),
+        step(step(m, Event::Yield).unwrap(), Event::Resume).unwrap().stack == acts(out.0@),
+{
+    let ghost parked = stack;
+    let (mut state, _) = publish(stack, Ok((values, true)));
+    proof { assert(parked_as(state, step(m, Event::Yield).unwrap())); }
+    let out = begin_resume(&mut state, args);
+    out.unwrap()
+}
+
 enum Recovery { Failed, Call(ByteExit), Next, Caught, Api(ApiContinuation) }
 
 fn recover(stack:&mut Stack,method:Option<Value>,error:Value,message:String,Ghost(m):Ghost<Machine>)
@@ -359,4 +381,372 @@ fn reset_step(stack:&mut Stack,Ghost(m):Ghost<Machine>) -> (out:Option<Unwound>)
     proof {if out.is_some() && out.unwrap() is Frame {assert(acts(stack@)=~=m.stack.drop_last());}}
     out
 }
+
+// ---- Native depth ----
+
+// The level one activation holds. A protected call above a host boundary
+// keeps none.
+spec fn held(a: Activation, i: int) -> nat {
+    match a {
+        Activation::Lua(f) => if f.native_dispatch { 1 } else { 0 },
+        Activation::Pairs(row) => if row.1 { 1 } else { 0 },
+        Activation::Protected(_, base) => if i == 0 || base.is_none() { 1 } else { 0 },
+        _ => 0,
+    }
 }
+spec fn total(s: Seq<Activation>) -> nat
+    decreases s.len(),
+{
+    if s.len() == 0 { 0 } else { total(s.drop_last()) + held(s.last(), s.len() - 1) }
+}
+// The depth a run keeps: never below the level it entered at and never more
+// than its frames hold above it. A thread that yielded keeps stale charges on
+// its frames, so the upper bound is not an equality.
+spec fn balanced(depth: int, floor: int, s: Seq<Activation>) -> bool {
+    floor <= depth <= floor + total(s)
+}
+spec fn repaid(depth: int, floor: int, charged: bool) -> int {
+    if charged && depth > floor { depth - 1 } else { depth }
+}
+spec fn lowered(depth: int, floor: int, n: int) -> int {
+    if depth - n >= floor { depth - n } else { floor }
+}
+spec fn levels(s: Seq<Activation>) -> nat
+    decreases s.len(),
+{
+    if s.len() == 0 { 0 } else {
+        levels(s.drop_last()) + match s.last() {
+            Activation::Lua(f) => if f.native_dispatch { 1nat } else { 0 },
+            Activation::Pairs(row) => if row.1 { 1nat } else { 0 },
+            _ => 0,
+        }
+    }
+}
+spec fn substitutions(s: Seq<Activation>) -> nat
+    decreases s.len(),
+{
+    if s.len() == 0 { 0 } else {
+        substitutions(s.drop_last()) + if s.last() is Substitution && s.last()->Substitution_0.charged { 1nat } else { 0 }
+    }
+}
+// Only the charge flags change.
+spec fn cleared(a: Activation, b: Activation) -> bool {
+    match a {
+        Activation::Lua(f) => b is Lua && b->Lua_0.closers == f.closers && b->Lua_0.closing == f.closing
+            && !b->Lua_0.native_dispatch,
+        Activation::Pairs(_) => b is Pairs && !b->Pairs_0.1,
+        Activation::Substitution(_) => b is Substitution && !b->Substitution_0.charged,
+        _ => b == a,
+    }
+}
+proof fn substitutions_prefix(s: Seq<Activation>, i: int)
+    requires 0 <= i <= s.len(),
+    ensures substitutions(s.take(i)) <= substitutions(s), levels(s.take(i)) <= levels(s),
+    decreases s.len() - i,
+{
+    if i < s.len() {
+        substitutions_prefix(s, i + 1);
+        assert(s.take(i + 1).drop_last() =~= s.take(i));
+    } else {
+        assert(s.take(i) =~= s);
+    }
+}
+proof fn region_step(s: Seq<Activation>, i: int)
+    requires 0 <= i < s.len(),
+    ensures
+        substitutions(s.take(i + 1)) == substitutions(s.take(i))
+            + if s[i] is Substitution && s[i]->Substitution_0.charged { 1nat } else { 0 },
+        levels(s.take(i + 1)) == levels(s.take(i)) + match s[i] {
+            Activation::Lua(f) => if f.native_dispatch { 1nat } else { 0 },
+            Activation::Pairs(row) => if row.1 { 1nat } else { 0 },
+            _ => 0,
+        },
+        substitutions(s.take(i + 1)) <= substitutions(s),
+{
+    assert(s.take(i + 1).drop_last() =~= s.take(i));
+    substitutions_prefix(s, i + 1);
+}
+
+proof fn total_split(s: Seq<Activation>)
+    requires s.len() > 0,
+    ensures total(s) == total(s.drop_last()) + held(s.last(), s.len() - 1),
+{
+}
+// Frames that hold nothing leave the total at that of the prefix below them.
+proof fn total_uncharged(s: Seq<Activation>, n: int)
+    requires 0 <= n <= s.len(), forall |j: int| n <= j < s.len() ==> held(#[trigger] s[j], j) == 0,
+    ensures total(s) == total(s.take(n)),
+    decreases s.len(),
+{
+    if s.len() == n {
+        assert(s.take(n) =~= s);
+    } else {
+        total_uncharged(s.drop_last(), n);
+        assert(s.drop_last().take(n) =~= s.take(n));
+    }
+}
+
+// A metamethod call on the frame on top takes one native level, and the
+// callee's return gives it back.
+fn frame_calls(stack: &mut Stack, depth: &mut usize, floor: usize)
+    requires old(stack)@.len() > 0, old(stack)@.last() is Lua, !old(stack)@.last()->Lua_0.native_dispatch,
+        balanced(*old(depth) as int, floor as int, old(stack)@), *old(depth) < usize::MAX,
+    ensures final(stack)@.len() == old(stack)@.len(), final(stack)@.drop_last() == old(stack)@.drop_last(),
+        final(stack)@.last() is Lua, final(stack)@.last()->Lua_0.native_dispatch,
+        final(stack)@.last()->Lua_0.closers == old(stack)@.last()->Lua_0.closers,
+        final(stack)@.last()->Lua_0.closing == old(stack)@.last()->Lua_0.closing,
+        *final(depth) == *old(depth) + 1,
+        balanced(*final(depth) as int, floor as int, final(stack)@),
+{
+    let ghost whole = stack@;
+    let Some(Activation::Lua(mut frame)) = stack.pop() else { return; };
+    charge_call(depth, &mut frame.native_dispatch);
+    stack.push(Activation::Lua(frame));
+    proof {
+        total_split(whole);
+        total_split(stack@);
+        assert(stack@.drop_last() =~= whole.drop_last());
+    }
+}
+
+fn frame_returns(stack: &mut Stack, depth: &mut usize, floor: usize)
+    requires old(stack)@.len() > 0, old(stack)@.last() is Lua,
+        balanced(*old(depth) as int, floor as int, old(stack)@),
+    ensures final(stack)@.len() == old(stack)@.len(), final(stack)@.drop_last() == old(stack)@.drop_last(),
+        final(stack)@.last() is Lua, !final(stack)@.last()->Lua_0.native_dispatch,
+        final(stack)@.last()->Lua_0.closers == old(stack)@.last()->Lua_0.closers,
+        final(stack)@.last()->Lua_0.closing == old(stack)@.last()->Lua_0.closing,
+        *final(depth) == repaid(*old(depth) as int, floor as int, old(stack)@.last()->Lua_0.native_dispatch),
+        balanced(*final(depth) as int, floor as int, final(stack)@),
+{
+    let ghost whole = stack@;
+    let Some(Activation::Lua(mut frame)) = stack.pop() else { return; };
+    repay_call(depth, floor, &mut frame.native_dispatch);
+    stack.push(Activation::Lua(frame));
+    proof {
+        total_split(whole);
+        total_split(stack@);
+        assert(stack@.drop_last() =~= whole.drop_last());
+    }
+}
+
+// One call and its return restore the depth and the stack's shape.
+fn call_and_return(stack: &mut Stack, depth: &mut usize, floor: usize)
+    requires old(stack)@.len() > 0, old(stack)@.last() is Lua, !old(stack)@.last()->Lua_0.native_dispatch,
+        balanced(*old(depth) as int, floor as int, old(stack)@), *old(depth) < usize::MAX,
+    ensures final(stack)@.len() == old(stack)@.len(), final(stack)@.drop_last() == old(stack)@.drop_last(),
+        *final(depth) == *old(depth),
+{
+    frame_calls(stack, depth, floor);
+    frame_returns(stack, depth, floor);
+}
+
+// ---- Any sequence of charging steps ----
+
+#[derive(Clone,Copy)]
+enum Move { Enter, Call, Return, Protect, Leave, Catch }
+
+// The synchronous substitution count is left out.
+spec fn unsubstituted(s: Seq<Activation>) -> bool {
+    forall |i: int| 0 <= i < s.len() && #[trigger] s[i] is Substitution ==> !s[i]->Substitution_0.charged
+}
+proof fn no_substitutions(s: Seq<Activation>)
+    requires unsubstituted(s),
+    ensures substitutions(s) == 0,
+    decreases s.len(),
+{
+    if s.len() > 0 {
+        assert(unsubstituted(s.drop_last()));
+        no_substitutions(s.drop_last());
+        assert(s.last() == s[s.len() - 1]);
+    }
+}
+
+// Frame entry, metamethod call and return, protected call, its return and a
+// caught error, in any order. Steps that do not apply are skipped. The depth
+// stays balanced, so it is the floor again whenever no frame remains.
+fn depth_trace(stack: &mut Stack, depth: &mut usize, floor: usize, moves: &Vec<Move>)
+    requires balanced(*old(depth) as int, floor as int, old(stack)@), unsubstituted(old(stack)@),
+    ensures balanced(*final(depth) as int, floor as int, final(stack)@),
+        final(stack)@.len() == 0 ==> *final(depth) == floor,
+{
+    let mut i = 0;
+    let mut sync = 0;
+    while i < moves.len()
+        invariant i <= moves.len(), balanced(*depth as int, floor as int, stack@), unsubstituted(stack@),
+        decreases moves.len() - i,
+    {
+        let ghost before = stack@;
+        let len = stack.len();
+        match moves[i] {
+            Move::Enter => {
+                stack.push(Activation::Lua(Frame { closers: Vec::new(), native_dispatch: false, closing: false }));
+                proof { total_split(stack@); assert(stack@.drop_last() =~= before); }
+            }
+            Move::Call => {
+                if len > 0 && *depth < usize::MAX {
+                    if matches!(&stack[len - 1], Activation::Lua(f) if !f.native_dispatch) {
+                        frame_calls(stack, depth, floor);
+                        proof { assert forall |j: int| 0 <= j < stack@.len() && #[trigger] stack@[j] is Substitution
+                            implies !stack@[j]->Substitution_0.charged by {
+                            assert(stack@.drop_last()[j] == before.drop_last()[j]);
+                        } }
+                    }
+                }
+            }
+            Move::Return => {
+                if len > 0 && matches!(&stack[len - 1], Activation::Lua(_)) {
+                    frame_returns(stack, depth, floor);
+                    proof { assert forall |j: int| 0 <= j < stack@.len() && #[trigger] stack@[j] is Substitution
+                        implies !stack@[j]->Substitution_0.charged by {
+                        assert(stack@.drop_last()[j] == before.drop_last()[j]);
+                    } }
+                }
+            }
+            Move::Protect => {
+                if *depth < usize::MAX {
+                    *depth += 1;
+                    stack.push(Activation::Protected(None, None));
+                    proof { total_split(stack@); assert(stack@.drop_last() =~= before); }
+                }
+            }
+            Move::Leave => {
+                if len > 0 && matches!(&stack[len - 1], Activation::Protected(_, _)) {
+                    boundary_returns(stack, depth, floor);
+                }
+            }
+            Move::Catch => {
+                if let Some((index, _)) = protected_boundary(stack) {
+                    proof {
+                        boundary_is_innermost(before, before.len());
+                        assert(unsubstituted(before.skip(index + 1))) by {
+                            assert forall |j: int| 0 <= j < before.skip(index + 1).len()
+                                && #[trigger] before.skip(index + 1)[j] is Substitution
+                                implies !before.skip(index + 1)[j]->Substitution_0.charged by {
+                                assert(before.skip(index + 1)[j] == before[index + 1 + j]);
+                            }
+                        }
+                        no_substitutions(before.skip(index + 1));
+                    }
+                    boundary_catches(stack, index, depth, floor, &mut sync);
+                }
+            }
+        }
+        i += 1;
+    }
+}
+proof fn boundary_is_innermost(s: Seq<Activation>, n: nat)
+    requires n <= s.len(), s.len() <= usize::MAX,
+    ensures boundary(s, n) is Some ==> {
+        let found = boundary(s, n)->0;
+        let index = found.0 as int;
+        &&& index < n && s[index] is Protected
+        &&& forall |j: int| index < j < n ==> !(#[trigger] s[j] is Protected)
+    },
+    decreases n,
+{
+    if n > 0 {
+        boundary_is_innermost(s, (n - 1) as nat);
+        assert(((n - 1) as usize) as int == n - 1);
+    }
+}
+
+// A protected call that returns leaves once and gives its level back.
+fn boundary_returns(stack: &mut Stack, depth: &mut usize, floor: usize)
+    requires old(stack)@.len() > 0, old(stack)@.last() is Protected,
+        balanced(*old(depth) as int, floor as int, old(stack)@),
+    ensures final(stack)@ == old(stack)@.drop_last(),
+        balanced(*final(depth) as int, floor as int, final(stack)@),
+{
+    proof { total_split(stack@); }
+    let Some(Activation::Protected(_, base)) = stack.pop() else { return; };
+    repay_boundary(depth, floor, stack.len(), base);
+}
+
+// An error caught at the protected call at index: every frame above it
+// leaves, it leaves, and the depth is balanced for what remains below. A
+// Lua caller resumes through the Forward a host boundary leaves behind.
+fn boundary_catches(stack: &mut Stack, index: usize, depth: &mut usize, floor: usize,
+    sync: &mut usize)
+    requires index < old(stack)@.len(), old(stack)@[index as int] is Protected,
+        forall |j: int| index < j < old(stack)@.len() ==> !(#[trigger] old(stack)@[j] is Protected),
+        balanced(*old(depth) as int, floor as int, old(stack)@),
+        substitutions(old(stack)@.skip(index + 1)) <= *old(sync),
+    ensures
+        balanced(*final(depth) as int, floor as int, final(stack)@),
+        final(stack)@ == if old(stack)@[index as int]->Protected_1.is_some() {
+            old(stack)@.take(index as int)
+        } else {
+            old(stack)@.take(index as int).push(Activation::Forward)
+        },
+        *final(sync) == *old(sync) - substitutions(old(stack)@.skip(index + 1)),
+{
+    let ghost whole = stack@;
+    let ghost below = whole.take(index + 1);
+    let base = match &stack[index] { Activation::Protected(_, base) => *base, _ => None };
+    let len = stack.len();
+    assert(index < len);
+    repay_region(stack, index + 1, depth, floor, sync);
+    // unwind_step takes the frames above, one at a time.
+    proof { assert(stack@.take(index as int) =~= whole.take(index as int));
+        assert(stack@[index as int] == whole[index as int]); }
+    stack.truncate(index + 1);
+    proof {
+        region_total(whole, index as int);
+        total_split(below);
+        assert(below.drop_last() =~= whole.take(index as int));
+    }
+    proof { assert(stack@ =~= below); }
+    leave_boundary(stack, base);
+    repay_boundary(depth, floor, index, base);
+    proof {
+        let kept = whole.take(index as int);
+        assert(below.drop_last() =~= kept);
+        if base.is_none() {
+            assert(stack@.drop_last() =~= kept);
+            total_split(stack@);
+        } else {
+            assert(stack@ =~= kept);
+        }
+    }
+}
+// The charges above a protected call are exactly the flags repay_region takes.
+proof fn region_total(s: Seq<Activation>, index: int)
+    requires 0 <= index < s.len(),
+        forall |j: int| index < j < s.len() ==> !(#[trigger] s[j] is Protected),
+    ensures total(s) == total(s.take(index + 1)) + levels(s.skip(index + 1)),
+    decreases s.len(),
+{
+    if s.len() == index + 1 {
+        assert(s.take(index + 1) =~= s);
+        assert(s.skip(index + 1) =~= Seq::<Activation>::empty());
+    } else {
+        region_total(s.drop_last(), index);
+        assert(s.drop_last().take(index + 1) =~= s.take(index + 1));
+        assert(s.drop_last().skip(index + 1) =~= s.skip(index + 1).drop_last());
+    }
+}
+
+// The resume that restores a parked stack charges only its protected calls,
+// and a run whose frames are all gone is back at its floor.
+proof fn resumed_and_finished(s: Seq<Activation>, depth: int, floor: int)
+    requires depth == floor + charges(s, s.len()),
+    ensures balanced(depth, floor, s),
+        forall |d: int| balanced(d, floor, Seq::<Activation>::empty()) ==> d == floor,
+{
+    charges_total(s, s.len());
+    assert(s.take(s.len() as int) =~= s);
+}
+proof fn charges_total(s: Seq<Activation>, n: nat)
+    requires n <= s.len(),
+    ensures charges(s, n) <= total(s.take(n as int)),
+    decreases n,
+{
+    if n > 0 {
+        charges_total(s, (n - 1) as nat);
+        assert(s.take(n as int).drop_last() =~= s.take(n - 1));
+    }
+}
+}
+
+fn main() {}

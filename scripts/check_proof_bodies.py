@@ -4099,32 +4099,20 @@ impl Sweeping for Lua {
         Ok(())
     }"""
         dispatch = (ROOT / "src/kernels/dispatch.rs").read_text(encoding="utf8")
-        cells = """    pub(crate) fn detach(&mut self, n: usize) {
-        let cell = &mut Rc::make_mut(&mut self.regs)[n];
+        cells = """    fn detach(&mut self, n: usize) {
+        let cell = &mut Rc::make_mut(self)[n];
         let value = cell.borrow().clone();
-        *cell = slot(value);
+        *cell = Rc::new(RefCell::new(value));
     }"""
-        walk = """pub(crate) fn detach_registers(r: &mut Frame, from: usize) {
-    let mut i = from;
-    #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant from <= i,
-            *r == (Frame { detached: r.detached, ..*old(r) }),
-            forall |j: int| from <= j < i && j < old(r).regs.len() ==> #[trigger] r.detached@.contains(j),
-        decreases r.regs.len() - i,
-    ))]
-    while i < r.width() {
-        r.detach(i);
-        i += 1;
-    }
-}"""
         arm = """        Opcode::Close => {
-            detach_registers(r, a);
+            detach_from(r, a);
             // Debugger writes now address the new register cells, as do
             // later closes.
             vm.start_close(r, a)?;
         }"""
-        if (rust.count(allocate) != 1 or rust.count(detach) != 1 or rust.count(cells) != 1
-                or dispatch.count(walk) != 1 or dispatch.count(arm) != 1):
+        cells_rs = (ROOT / "src/cells.rs").read_text(encoding="utf8")
+        if (rust.count(allocate) != 1 or rust.count(detach) != 1 or cells_rs.count(cells) != 1
+                or dispatch.count(arm) != 1):
             raise ValueError("review fresh CLOSE slot allocation and rebind ordering")
         for call in ("rebind_closers(&r.closers.registers, &mut r.closers.values, &r.regs, a)",
                      "self.closers.pop_from(0).map(|cell| cell.borrow().clone())",
@@ -4419,10 +4407,11 @@ impl Sweeping for Lua {
                 or not rust.index(handler) < rust.index(recover) < rust.index(closer)):
             raise ValueError("review message handler and coroutine recovery depth")
         exit_states = (
-            "let (state, result) = match outcome {",
-            "(State::Suspended(stack), Ok(values))",
-            "(State::Dead, Ok(values))",
-            "(State::Failed(stack, error.clone(), kind), Err(error))",
+            "let outcome = match outcome {",
+            "Ok((values, true))",
+            "Ok((values, false))",
+            "Err((error, kind))",
+            "let (state, result) = publish(stack, outcome);",
         )
         restore = "self.native_depth = outer_depth;"
         if (any(rust.count(piece) != 1 for piece in (*exit_states, restore))
@@ -4565,8 +4554,7 @@ impl Sweeping for Lua {
                     }"""
         caught_protect = """            leave_boundary(stack, base);
             self.debug_state.drop_guard();
-            let charged = charged_boundary(index, base);
-            repay_native(&mut self.native_depth, native_floor, charged);"""
+            repay_boundary(&mut self.native_depth, native_floor, index, base);"""
         admission_steps = (
             protect_admission, charge_protect, full_protect, protect, handler, recover, caught_protect,
         )
@@ -4692,29 +4680,25 @@ impl ProtectedHandler {
                             }
                             return Err(self.operand_error(site, "C stack overflow".into(), None));
                         }
-                        self.native_depth += 1;
-                        frame.native_dispatch = true;
+                        charge_call(&mut self.native_depth, &mut frame.native_dispatch);
                     }
                     name = call_name;"""
-        leave_dispatch = """                        let charged = std::mem::take(&mut frame.native_dispatch);
-                        repay_native(&mut self.native_depth, native_floor, charged);
+        leave_dispatch = """                        repay_call(
+                            &mut self.native_depth,
+                            native_floor,
+                            &mut frame.native_dispatch,
+                        );
                         self.collector.charge_result(&values);
                         frame.accept(values)?;"""
         bytevm = (ROOT / "src/bytevm.rs").read_text(encoding="utf8")
         vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
-        sync_unwind = """                for entry in &mut stack[index + 1..] {
-                    if let Activation::Substitution(frame) = entry
-                        && std::mem::take(&mut frame.charged)
-                    {
-                        self.sync_dispatches -= 1;
-                    }
-                    let charged = match entry {
-                        Activation::Lua(frame) => std::mem::take(&mut frame.native_dispatch),
-                        Activation::Pairs(row) => std::mem::take(&mut row.1),
-                        _ => false,
-                    };
-                    repay_native(&mut self.native_depth, native_floor, charged);
-                }
+        sync_unwind = """                repay_region(
+                    stack,
+                    index + 1,
+                    &mut self.native_depth,
+                    native_floor,
+                    &mut self.sync_dispatches,
+                );
             }"""
         error_close = """        let dispatches = error.map(|_| std::mem::take(&mut self.sync_dispatches));
         let result = self.call_named(method, args, name);
@@ -4820,15 +4804,14 @@ impl ProtectedHandler {
                 or vm.count("const NATIVE_LIMIT: usize = 200;") != 1
                 or bytevm.count("native_dispatch: false,") != 1
                 or (bytevm + (ROOT / "src/kernels/dispatch.rs").read_text(encoding="utf8")).count('Step::Call(f, args, Some((event, "metamethod")))') != 1
-                or bytevm.count('Some(("close", "metamethod")),') != 1
+                or (bytevm + (ROOT / "src/kernels/dispatch.rs").read_text(encoding="utf8")).count('\n    Step::Call(handler, args, Some(("close", "metamethod")))\n') != 1
                 or (bytevm + (ROOT / "src/kernels/dispatch.rs").read_text(encoding="utf8")).count('Some(("for iterator", "for iterator"));') != 1
                 or (bytevm + (ROOT / "src/kernels/dispatch.rs").read_text(encoding="utf8")).count("Step::Call(callee, argv, None)") != 2):
             raise ValueError("review named native dispatch entry and repayment")
-        if (rust.count("charged_boundary(") != 2
-                or rust.count("let charged = charged_boundary(stack.len(), base);\n"
-                              "                                repay_native(&mut self.native_depth, native_floor, charged);") != 1
-                or rust.count("let charged = charged_boundary(index, base);\n"
-                              "            repay_native(&mut self.native_depth, native_floor, charged);") != 1
+        if (rust.count("repay_boundary(") != 2
+                or rust.count("                                    stack.len(),\n"
+                              "                                    base,\n") != 1
+                or rust.count("repay_boundary(&mut self.native_depth, native_floor, index, base);") != 1
                 or rust.count(run_stack) != 1):
             raise ValueError("review active versus suspended protection charges")
         for call in ("protected_boundary(stack) else {",
@@ -5252,19 +5235,13 @@ impl ProtectedHandler {
                     }
                 }
             } else {
-                for entry in &mut stack[index + 1..] {
-                    if let Activation::Substitution(frame) = entry
-                        && std::mem::take(&mut frame.charged)
-                    {
-                        self.sync_dispatches -= 1;
-                    }
-                    let charged = match entry {
-                        Activation::Lua(frame) => std::mem::take(&mut frame.native_dispatch),
-                        Activation::Pairs(row) => std::mem::take(&mut row.1),
-                        _ => false,
-                    };
-                    repay_native(&mut self.native_depth, native_floor, charged);
-                }
+                repay_region(
+                    stack,
+                    index + 1,
+                    &mut self.native_depth,
+                    native_floor,
+                    &mut self.sync_dispatches,
+                );
             }"""
         heap_pairs_park = """        self.native_depth = outer_depth;
         for entry in &mut stack {
@@ -5306,7 +5283,7 @@ impl ProtectedHandler {
                 slots.finish(self);
                 (args.pop().unwrap(), at(&results?, 0))
             }"""
-        if (coroutine.count("struct PairsSlots(Bindings, bool);") != 1
+        if (coroutine.count("struct PairsSlots(Bindings, pub(crate) bool);") != 1
                 or coroutine.count(heap_pairs_enter) != 1
                 or coroutine.count(heap_pairs_return) != 1
                 or coroutine.count(heap_pairs_recover) != 1
