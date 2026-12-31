@@ -112,8 +112,26 @@ pub(crate) closed spec fn unary(op: Seq<char>, a: Value) -> Option<Value> {
 
 pub(crate) closed spec fn logical(op: Seq<char>) -> bool { op == "and"@ || op == "or"@ }
 
-// The same variants as the parser, with opaque statements in functions.
-pub(crate) struct Block { statements: usize }
+// The same variants as the parser.
+pub(crate) type Block = Vec<Stmt>;
+pub(crate) enum Stmt {
+    Local(Vec<String>, Vec<Expr>),
+    CloseLocal(Vec<String>, Vec<Expr>, usize),
+    Global(Vec<String>, Vec<Expr>),
+    LocalFunction(String, Expr),
+    Assign(Vec<Expr>, Vec<Expr>),
+    Call(Expr),
+    Return(Vec<Expr>),
+    Break,
+    Label(String),
+    Goto(String),
+    Do(Block),
+    If(Vec<(Expr, Block)>, Block),
+    While(Expr, Block),
+    Repeat(Block, Expr),
+    For(String, Expr, Expr, Box<Expr>, Block),
+    ForIn(Vec<String>, Vec<Expr>, Block),
+}
 pub(crate) struct FunctionLines { first: u32 }
 pub(crate) enum Expr {
     Nil,

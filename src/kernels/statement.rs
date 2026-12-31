@@ -7,7 +7,7 @@ use super::*;
 use crate::{
     chunk::Constant,
     codegen::{Generator, Result, failure, folded_number},
-    compiler::{Block, Expr},
+    compiler::{Block, Expr, Stmt},
     kernels::{
         assignment::{Place, adjusted_arity, rewrite_conflict},
         emitter::jump,
@@ -509,6 +509,7 @@ fn assign_places(
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires sane(old(g)@), old(g)@.top <= old(g)@.stack,
     ensures out.is_ok() && close.is_none() ==> scoped(old(g)@, final(g)@, names@)
+        && entered(old(g)@, final(g)@) && housed(old(g)@, final(g)@)
         && performs(old(g)@, final(g)@, declaration(names@, exprs@, old(g)@.scope)),
 ))]
 pub(crate) fn local_declaration(
@@ -556,6 +557,187 @@ pub(crate) fn local_declaration(
     Ok(())
 }
 
+// Fuse two adjacent LOADNIL words whose registers touch. Both come from
+// straight-line declarations or assignments, so no jump lands between
+// them, and no flushed instruction is removed.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires 0 < pc, old(g)@.code.len() == pc + 1,
+    ensures out.is_ok() ==> if touching(old(g)@.code[pc - 1], old(g)@.code[pc as int]) {
+        exists |w: u32| covers(w, old(g)@.code[pc - 1], old(g)@.code[pc as int])
+            && final(g)@ == (Gen { code: #[trigger] old(g)@.code.take(pc - 1).push(w), ..old(g)@ })
+    } else { final(g)@ == old(g)@ },
+))]
+pub(crate) fn merge_nil(g: &mut Generator<'_>, pc: usize) -> Result<()> {
+    let prev = g.proto.code[pc - 1];
+    let curr = g.proto.code[pc];
+    let (a, b) = ((prev >> 7) & 255, (prev >> 16) & 255);
+    let (c, d) = ((curr >> 7) & 255, (curr >> 16) & 255);
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost start = g@; }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert((prev >> 7) & 255 <= 255 && (prev >> 16) & 255 <= 255) by (bit_vector);
+        assert((curr >> 7) & 255 <= 255 && (curr >> 16) & 255 <= 255) by (bit_vector);
+    }
+    if a + b + 1 < c || c + d + 1 < a {
+        return Ok(());
+    }
+    let first = if a < c { a } else { c };
+    let last = if a + b > c + d { a + b } else { c + d };
+    if last - first > 255 {
+        return failure("bytecode operand overflow");
+    }
+    g.proto.code.pop();
+    g.proto.code.pop();
+    let count = last - first;
+    g.proto.code.push(8 | (first << 7) | (count << 16));
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        let w = 8u32 | (first << 7) | (count << 16);
+        assert(first <= 255 && count <= 255 ==> (8u32 | (first << 7) | (count << 16)) & 127 == 8
+            && ((8u32 | (first << 7) | (count << 16)) >> 7) & 255 == first
+            && ((8u32 | (first << 7) | (count << 16)) >> 16) & 255 == count) by (bit_vector);
+        assert(covers(w, prev, curr));
+        assert(g@.code =~= start.code.take(pc - 1).push(w));
+    }
+    g.fused_word(pc);
+    Ok(())
+}
+
+// One statement. Those without a theorem are lowered by other_statement.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires sane(old(g)@),
+    ensures out.is_ok() ==> entered(old(g)@, final(g)@) && housed(old(g)@, final(g)@)
+        && steps(old(g)@, final(g)@, one(*stmt, old(g)@.scope)),
+))]
+#[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)]
+pub(crate) fn statement(g: &mut Generator<'_>, stmt: &Stmt) -> Result<()> {
+    // Every local has a register in the frame, so no function fails here.
+    if g.top > g.proto.max_stack as usize {
+        return failure("local without a register");
+    }
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost start = g@; }
+    match stmt {
+        Stmt::Local(names, exprs) => {
+            local_declaration(g, names, exprs, None)?;
+            #[cfg(verus_keep_ghost)]
+            proof! { declared_step(start, g@, *stmt, *names, *exprs); }
+            Ok(())
+        }
+        Stmt::Assign(targets, values) => {
+            assign(g, targets, values)?;
+            #[cfg(verus_keep_ghost)]
+            proof! { assigned_step(start, g@, *stmt, *targets, *values); }
+            Ok(())
+        }
+        Stmt::Do(body) => {
+            scope(g, body)?;
+            #[cfg(verus_keep_ghost)]
+            proof! { do_step(start, g@, *stmt, *body); }
+            Ok(())
+        }
+        Stmt::If(branches, fallback) => {
+            conditional(g, branches, fallback)?;
+            #[cfg(verus_keep_ghost)]
+            proof! { if_step(start, g@, *stmt, *branches, *fallback); }
+            Ok(())
+        }
+        Stmt::While(condition, body) => {
+            g.while_loop(condition, body)?;
+            #[cfg(verus_keep_ghost)]
+            proof! { while_step(start, g@, *stmt, *condition, *body); }
+            Ok(())
+        }
+        _ => g.other_statement(stmt),
+    }
+}
+
+// The statements of a block, whose locals stay declared.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires sane(old(g)@),
+    ensures out.is_ok() ==> entered(old(g)@, final(g)@) && housed(old(g)@, final(g)@)
+        && runs(old(g)@, Gen { top: old(g)@.top, ..final(g)@ }, block_meaning(*body, old(g)@.scope))
+        && (empty_block(*body) ==> final(g)@ == old(g)@),
+))]
+#[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)]
+pub(crate) fn statements(g: &mut Generator<'_>, body: &Block, repeat: bool) -> Result<()> {
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost first = g@; }
+    let declared = g.declare_labels(body, repeat)?;
+    let start = g.position();
+    let outer_line = g.current_line();
+    let mut previous_nil = false;
+    let mut i = 0;
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        let ghost mut m = first;
+        let ghost mut before = upto(body@, first.scope, 0);
+        let ghost mut last: spec_fn(Scope) -> Steps = |h: Scope| one(body@[0], h);
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! { no_statements(first, body@); }
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= body.len(), sane(first), entered(first, g@), housed(first, g@),
+            steps(first, g@, upto(body@, first.scope, i as int)),
+            i == 0 ==> g@ == first && !previous_nil,
+            previous_nil ==> open_nil(first, m, g@, before, last, upto(body@, first.scope, i as int)),
+        decreases body.len() - i,
+    ))]
+    while i < body.len() {
+        g.statement_line()?;
+        let pc = g.position();
+        #[cfg(verus_keep_ghost)]
+        proof_decl! { let ghost old_gen = g@; }
+        statement(g, &body[i])?;
+        #[cfg(verus_keep_ghost)]
+        proof_decl! { let ghost new_gen = g@; }
+        #[cfg(verus_keep_ghost)]
+        proof! { one_more(first, old_gen, new_gen, body@, i as int); }
+        let current_nil = matches!(body[i], Stmt::Assign(..) | Stmt::Local(..))
+            && g.proto.code.len() - pc == 1
+            && g.proto.code[pc] & 127 == 8;
+        let fuse = previous_nil && current_nil;
+        if fuse {
+            merge_nil(g, pc)?;
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            if current_nil {
+                let next: spec_fn(Scope) -> Steps = |h: Scope| one(body@[i as int], h);
+                assert(new_gen.code =~= old_gen.code.push(new_gen.code.last()));
+                if fuse && g@ != new_gen {
+                    let all = chain(last(m.scope), next);
+                    let joined: spec_fn(Scope) -> Steps = |h: Scope| chain(last(h), next);
+                    fused_step(first, m, old_gen, new_gen, g@, before, last, next, body@, i as int);
+                    last = joined;
+                } else {
+                    m = old_gen;
+                    before = upto(body@, first.scope, i as int);
+                    last = next;
+                    step_splits(body@, first.scope, i as int);
+                }
+            }
+        }
+        previous_nil = current_nil;
+        i += 1;
+    }
+    g.end_statement_lines(outer_line);
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost ran = g@; }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(body@.take(body@.len() as int) =~= body@);
+        finished(first, ran, *body);
+    }
+    if declared {
+        g.close_labels(start)?;
+        #[cfg(verus_keep_ghost)]
+        proof! { relabelled(first, ran, g@, *body); }
+    }
+    Ok(())
+}
+
 // A block. Its locals leave scope again and captured slots are closed.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires sane(old(g)@),
@@ -563,6 +745,7 @@ pub(crate) fn local_declaration(
         && runs(old(g)@, final(g)@, block_meaning(*body, old(g)@.scope))
         && (empty_block(*body) ==> final(g)@ == old(g)@),
 ))]
+#[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)]
 pub(crate) fn scope(g: &mut Generator<'_>, body: &Block) -> Result<()> {
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost start = g@; }
@@ -571,7 +754,7 @@ pub(crate) fn scope(g: &mut Generator<'_>, body: &Block) -> Result<()> {
     let locals = g.locals.len();
     let top = g.top;
     let previous = g.inside_closing_scope;
-    g.statements(body, false)?;
+    statements(g, body, false)?;
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost inner = g@; }
     if g.top > top && (g.inside_closing_scope || g.captures_since(first_child)) {
@@ -635,6 +818,7 @@ pub(crate) fn parameter_slots(params: &[String]) -> Vec<(String, usize)> {
     ensures out.is_ok() ==> grows(old(g)@, final(g)@)
         && forall |n: nat| runs(old(g)@, final(g)@, #[trigger] looped(*test, *body, old(g)@.scope, n)),
 ))]
+#[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)]
 pub(crate) fn while_words(
     g: &mut Generator<'_>,
     test: &Expr,
@@ -680,6 +864,7 @@ pub(crate) fn while_words(
         && runs(old(g)@, final(g)@, choice(branches@, *fallback, old(g)@.scope)),
 ))]
 #[inline(never)]
+#[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)]
 pub(crate) fn conditional(
     g: &mut Generator<'_>,
     branches: &[(Expr, Block)],

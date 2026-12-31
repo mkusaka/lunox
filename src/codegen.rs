@@ -12,8 +12,7 @@ use crate::kernels::expression::{
 use crate::kernels::operands::short_constant;
 use crate::kernels::sequence::{captures_stack, has_closer, specialize_code};
 use crate::kernels::statement::{
-    adjust, assign, conditional, local_declaration, parameter_slots, scope, store, store_field,
-    while_words,
+    adjust, local_declaration, parameter_slots, scope, statements, store, store_field, while_words,
 };
 use crate::kernels::upvalues::{child_upvalue, resolve_parent};
 use crate::opcode::{Instruction, Opcode as Op};
@@ -512,7 +511,7 @@ impl Generator<'_> {
         // The terminal RETURN belongs to the function scope. Leave
         // local debug ranges open through that instruction. A pending
         // to-be-closed slot prevents shortening this return.
-        child.statements(body, false)?;
+        statements(&mut child, body, false)?;
         child.line = info.return_line;
         // A also bounds the visible temporary registers in a stripped
         // return hook, even though B=1 transfers no values.
@@ -568,70 +567,53 @@ impl Generator<'_> {
         Ok(())
     }
 
-    // Fuse only adjacent, straight-line nil declarations and assignments.
-    // Labels, conditionals and block boundaries always start a fresh run.
-    // Never remove an already flushed instruction or change a branch target.
-    fn merge_nil(&mut self, pc: usize) -> Result<()> {
-        let prev = Instruction(self.proto.code[pc - 1]);
-        let curr = Instruction(self.proto.code[pc]);
-        if prev.a() + prev.b() + 1 < curr.a() || curr.a() + curr.b() + 1 < prev.a() {
-            return Ok(());
+    // Labels of a block are declared only when it has some, which keeps the
+    // label stack unallocated in most functions.
+    pub(crate) fn declare_labels(&mut self, body: &Block, repeat: bool) -> Result<bool> {
+        // Empty label scopes never shadow an outer target.
+        let declared = body.iter().any(|s| matches!(s, Stmt::Label(_)));
+        if declared {
+            self.open_labels(body, repeat)?;
         }
-        let first = prev.a().min(curr.a());
-        let last = (prev.a() + prev.b()).max(curr.a() + curr.b());
-        self.proto.code[pc - 1] =
-            Instruction::abc_op(Op::Loadnil, byte(first)?, byte(last - first)?, 0, false).0;
-        self.proto.code.pop();
+        Ok(declared)
+    }
+
+    pub(crate) fn current_line(&self) -> u32 {
+        self.line
+    }
+
+    pub(crate) fn statement_line(&mut self) -> Result<()> {
+        if let Some(lines) = self.lines {
+            self.flush_lines();
+            let (&line, remaining) = lines.split_first().ok_or("missing statement line")?;
+            self.lines = Some(remaining);
+            self.line = line;
+            if self.proto.line_defined != 0 {
+                self.proto.last_line_defined = self.proto.last_line_defined.max(self.line);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn end_statement_lines(&mut self, outer_line: u32) {
+        self.flush_lines();
+        // A trailing label emits nothing but still advances the line.
+        self.last_line = self.previous_line.max(self.line);
+        self.line = outer_line;
+    }
+
+    // Locals that began after a fused LOADNIL now begin at it.
+    pub(crate) fn fused_word(&mut self, pc: usize) {
         for local in self.proto.debug.locals.iter_mut().rev() {
             if local.start_pc as usize <= pc {
                 break;
             }
             local.start_pc = pc as u32;
         }
-        Ok(())
-    }
-
-    pub(crate) fn statements(&mut self, body: &Block, repeat: bool) -> Result<()> {
-        // Empty label scopes never shadow an outer target. Keep the
-        // label stack unallocated in functions without declarations.
-        let declared = body.iter().any(|s| matches!(s, Stmt::Label(_)));
-        if declared {
-            self.open_labels(body, repeat)?;
-        }
-        let outer_line = self.line;
-        let mut previous_nil = false;
-        for stmt in body {
-            if let Some(lines) = self.lines {
-                self.flush_lines();
-                let (&line, remaining) = lines.split_first().ok_or("missing statement line")?;
-                self.lines = Some(remaining);
-                self.line = line;
-                if self.proto.line_defined != 0 {
-                    self.proto.last_line_defined = self.proto.last_line_defined.max(self.line);
-                }
-            }
-            let pc = self.proto.code.len();
-            self.statement(stmt)?;
-            let current_nil = matches!(stmt, Stmt::Assign(..) | Stmt::Local(..))
-                && self.proto.code.len() == pc + 1
-                && Instruction(self.proto.code[pc]).opcode()? == Op::Loadnil;
-            if previous_nil && current_nil {
-                self.merge_nil(pc)?;
-            }
-            previous_nil = current_nil;
-        }
-        self.flush_lines();
-        // A trailing label emits nothing but still advances the line.
-        self.last_line = self.previous_line.max(self.line);
-        self.line = outer_line;
-        if declared {
-            self.close_labels()?;
-        }
-        Ok(())
     }
 
     #[cold]
-    fn close_labels(&mut self) -> Result<()> {
+    pub(crate) fn close_labels(&mut self, start: usize) -> Result<()> {
         for label in self
             .labels
             .pop()
@@ -639,6 +621,8 @@ impl Generator<'_> {
             .into_values()
         {
             for pc in label.jumps {
+                // Only words of the closing block are patched.
+                debug_assert!(pc >= start);
                 self.proto.code[pc] = jump(pc, label.pc)?;
             }
         }
@@ -679,19 +663,17 @@ impl Generator<'_> {
         Ok(())
     }
 
-    fn statement(&mut self, stmt: &Stmt) -> Result<()> {
+    // The statements whose lowering has no theorem yet; the rest are
+    // dispatched by \`statement\` in kernels/statement.rs.
+    pub(crate) fn other_statement(&mut self, stmt: &Stmt) -> Result<()> {
         match stmt {
             Stmt::Global(names, exprs) => self.global_declaration(names, exprs),
-            Stmt::Local(names, exprs) => local_declaration(self, names, exprs, None),
             Stmt::CloseLocal(names, exprs, index) => {
                 local_declaration(self, names, exprs, Some(*index))
             }
             Stmt::LocalFunction(name, expr) => self.local_function(name, expr),
-            Stmt::Assign(targets, values) => assign(self, targets, values),
             Stmt::Return(exprs) => self.return_statement(exprs),
             Stmt::Call(expr) => self.call(expr, self.top, 1),
-            Stmt::Do(body) => scope(self, body),
-            Stmt::If(branches, fallback) => conditional(self, branches, fallback),
             Stmt::Label(name) => self.mark_label(name),
             Stmt::Goto(name) => self.jump_to(name),
             Stmt::Break => {
@@ -702,7 +684,9 @@ impl Generator<'_> {
                 self.exits.push(pc);
                 Ok(())
             }
-            Stmt::While(condition, body) => self.while_loop(condition, body),
+            Stmt::Local(..) | Stmt::Assign(..) | Stmt::Do(_) | Stmt::If(..) | Stmt::While(..) => {
+                Err("statement dispatched by the kernel".into())
+            }
             Stmt::Repeat(body, condition) => self.repeat_loop(body, condition),
             Stmt::For(name, first, last, step, body) => {
                 self.numeric_loop(name, first, last, step, body)
@@ -813,7 +797,7 @@ impl Generator<'_> {
     }
 
     #[inline(never)]
-    fn while_loop(&mut self, condition: &Expr, body: &Block) -> Result<()> {
+    pub(crate) fn while_loop(&mut self, condition: &Expr, body: &Block) -> Result<()> {
         let base = self.top;
         let outer = self.exits.len();
         let (first_child, body_start) = while_words(self, condition, body)?;
@@ -834,7 +818,7 @@ impl Generator<'_> {
         let locals = self.locals.len();
         let previous = self.inside_closing_scope;
         let first_child = self.proto.protos.len();
-        self.statements(body, true)?;
+        statements(self, body, true)?;
         let test = literal_truth(condition) != Some(true);
         if test {
             let top = self.top;
@@ -1188,7 +1172,7 @@ pub(crate) fn lower_main(
     generator.reserve_body();
     generator.emit(Op::Varargprep, 0, 0, 0)?;
     // As for nested functions, the implicit return still sees locals.
-    generator.statements(block, false)?;
+    statements(&mut generator, block, false)?;
     if !generator.exits.is_empty() {
         return Err("break outside loop".into());
     }
@@ -2467,7 +2451,7 @@ print(obj:sum(1),get():sum(2),obj:abcdefghijklmnopqrstuvwxyz0123456789abcdef(3),
     fn unlabeled_blocks_keep_the_label_stack_unallocated() -> Result<()> {
         let block = compile(b"do local x=1 if x then print(x) end end")?;
         let mut generator = main_generator(None, None);
-        generator.statements(&block, false)?;
+        statements(&mut generator, &block, false)?;
         assert_eq!(generator.labels.capacity(), 0);
         Ok(())
     }

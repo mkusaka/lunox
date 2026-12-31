@@ -77,6 +77,16 @@ pub(super) closed spec fn detached(l:&Layout,base:int) -> bool {
         ==> !(base<=#[trigger] address(l,l.descriptors@[p]@[i])<l.regs.len())
 }
 
+pub(super) proof fn detached_above(l:&Layout,base:int,from:int)
+    requires detached(l,base), base<=from,
+    ensures detached(l,from),
+{
+    assert forall |p:int,i:int| 0<=p<l.descriptors.len() && 0<=i<l.descriptors@[p].len()
+        implies !(from<=#[trigger] address(l,l.descriptors@[p]@[i])<l.regs.len()) by {
+        assert(!(base<=address(l,l.descriptors@[p]@[i])<l.regs.len()));
+    }
+}
+
 pub(super) closed spec fn admitted(l:&Layout,cells:Seq<Value>,log:Seq<super::Entry>,id:usize,w:u32) -> bool {
     let p=crate::bx_of(w);
     &&& crate::tag(w)==79 && crate::a_of(w)<l.regs.len()<=cells.len()<=usize::MAX
