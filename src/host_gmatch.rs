@@ -37,7 +37,7 @@ impl Lua {
         let peer = self.peer.as_mut().ok_or("no host")?;
         peer.objects.insert(state, (handle, SIZE, 0));
         let handle = self.native_id(NAME)?;
-        let id = self.guest_function(None)?;
+        let id = self.guest_function()?;
         if let Err(message) =
             self.host_register_object(super::super::gc::Object::Function(id), [3, 1])
         {

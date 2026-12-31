@@ -94,8 +94,6 @@ pub(super) struct DebugState {
     // Levels already reached when the client installed its allocator.
     #[cfg(feature = "c-host")]
     pub(super) call_base: usize,
-    pub(super) root_chunk: Option<std::rc::Rc<super::Closure>>,
-    pub(super) root_source: Option<std::rc::Rc<Vec<u8>>>,
     pub(super) hook_enabled: bool,
     // Positive handles refer to C hooks interned by the client. The Lua
     // debug library has a single distinct hook (-1) and owns _HOOKKEY.
@@ -112,7 +110,6 @@ pub(super) struct DebugState {
     pub(super) hook_yield: bool,
     pub(super) native_yield: bool,
     pub(super) stack: Values,
-    pub(super) operands: Vec<(usize, Value)>,
     sites: Vec<CallSite>,
     pub(super) locals: Vec<super::locals::Locals>,
     empty_bindings: Option<super::locals::Bindings>,
@@ -130,16 +127,6 @@ pub(super) struct DebugState {
     // A present empty prefix denotes a native throw.
     pub(super) overflow_site: Option<Vec<u8>>,
     argument_bytes: std::cell::Cell<Option<Box<[u8]>>>,
-}
-
-// Keep the common native spelling in the same space as the byte
-// position. Only an alias needs storage for its distinct label.
-enum NativeKind {
-    Global,
-    Local,
-    Upvalue,
-    Field,
-    Method,
 }
 
 // A call's position and lexical name always share a lifetime, including
@@ -167,36 +154,20 @@ impl CallSite {
 // Defer line-table decoding to inspection. Most calls never ask for it.
 enum Position {
     Line(i64),
-    NativeTail(i64, NativeKind),
-    AliasedTail(i64, Box<CallName>),
     Byte(std::rc::Rc<super::bytevm::ByteFn>, usize),
 }
 
 impl Position {
-    fn called_name(&self, target: &Value) -> Option<(&[u8], &'static str)> {
+    fn called_name(&self) -> Option<(&[u8], &'static str)> {
         match self {
             Self::Line(_) => None,
             Self::Byte(f, pc) => super::symbols::call_site(&f.proto, *pc),
-            Self::AliasedTail(_, site) => Some((site.0.as_ref(), site.1)),
-            Self::NativeTail(_, kind) => {
-                let Value::Native(native) = *target else {
-                    return None;
-                };
-                let class = match kind {
-                    NativeKind::Global => "global",
-                    NativeKind::Local => "local",
-                    NativeKind::Upvalue => "upvalue",
-                    NativeKind::Field => "field",
-                    NativeKind::Method => "method",
-                };
-                Some((native.rsplit('.').next()?.as_bytes(), class))
-            }
         }
     }
 
     fn line(&self) -> i64 {
         match self {
-            Self::Line(n) | Self::NativeTail(n, _) | Self::AliasedTail(n, _) => *n,
+            Self::Line(n) => *n,
             Self::Byte(f, pc) => {
                 let p = &f.proto;
                 let debug = &p.debug;
@@ -288,33 +259,6 @@ impl DebugState {
         self.locals.extend(frames.locals);
     }
 
-    // A native tail call keeps the Lua caller alive. Keep its source
-    // position without changing the transfer path or the Flow payload.
-    // The usual module.field spelling needs no additional allocation.
-    pub(super) fn native_tail_site(&mut self, target: &Value, label: &[u8], kind: &'static str) {
-        let Some(CallSite { position: pos, .. }) = self.sites.last_mut() else {
-            return;
-        };
-        let line = pos.line();
-        *pos = if let Value::Native(native) = target
-            && native.rsplit('.').next().map(str::as_bytes) == Some(label)
-        {
-            Position::NativeTail(
-                line,
-                match kind {
-                    "global" => NativeKind::Global,
-                    "local" => NativeKind::Local,
-                    "upvalue" => NativeKind::Upvalue,
-                    "method" => NativeKind::Method,
-                    _ => NativeKind::Field,
-                },
-            )
-        } else {
-            let site = (frame_name(Some(target), label), kind);
-            Position::AliasedTail(line, Box::new(site))
-        };
-    }
-
     // Rust error propagation carries a String. Preserve the original Lua
     // bytes only for a non-UTF-8 diagnostic and restore them before unwind.
     #[cold]
@@ -350,16 +294,6 @@ impl DebugState {
         self.argument_text(prefix)
     }
 
-    // A root chunk or parameterless closure can borrow the same empty
-    // binding list as its debugger frame. Env::bind splits it on a write.
-    pub(super) fn initial_bindings(&mut self, fixed: usize) -> super::locals::Bindings {
-        if fixed == 0 {
-            self.empty_bindings.get_or_insert_default().clone()
-        } else {
-            std::rc::Rc::new(Vec::with_capacity(fixed.max(4).next_power_of_two()))
-        }
-    }
-
     pub(super) fn push(&mut self, f: Value) {
         self.stack.push(f);
         #[cfg(feature = "c-host")]
@@ -367,7 +301,7 @@ impl DebugState {
             self.call_peak = self.call_peak.max(self.stack.len());
         }
         self.sites.push(CallSite::default());
-        let bindings = self.initial_bindings(0);
+        let bindings = self.empty_bindings.get_or_insert_default().clone();
         self.locals.push(super::locals::Locals::empty(bindings));
     }
 
@@ -459,49 +393,11 @@ impl DebugState {
         proto.debug.locals.get(offset)?.name.as_deref()
     }
 
-    pub(super) fn source_line(&mut self, line: u32) {
-        if let Some(top) = self.sites.last_mut() {
-            top.position = Position::Line(i64::from(line));
-        }
-    }
-
     pub(super) fn byte_line(&mut self, f: std::rc::Rc<super::bytevm::ByteFn>, pc: usize) {
         if let Some(top) = self.sites.last_mut() {
             top.position = Position::Byte(f, pc);
         }
     }
-}
-
-// FunctionLines stores statements in lexical preorder, independent of
-// control flow. Only walk this metadata when source line hooks are active.
-fn statement_line(
-    body: &super::Block,
-    target: usize,
-    lines: &mut std::slice::Iter<'_, u32>,
-) -> Option<u32> {
-    use super::Stmt;
-    for stmt in body {
-        let line = *lines.next()?;
-        if std::ptr::from_ref(stmt).addr() == target {
-            return Some(line);
-        }
-        let nested = match stmt {
-            Stmt::Do(body)
-            | Stmt::While(_, body)
-            | Stmt::Repeat(body, _)
-            | Stmt::For(_, _, _, _, body)
-            | Stmt::ForIn(_, _, body) => statement_line(body, target, lines),
-            Stmt::If(branches, otherwise) => branches
-                .iter()
-                .find_map(|(_, branch)| statement_line(branch, target, lines))
-                .or_else(|| statement_line(otherwise, target, lines)),
-            _ => None,
-        };
-        if nested.is_some() {
-            return nested;
-        }
-    }
-    None
 }
 
 // Lua's level zero denotes the most recent frame. The C host stores
@@ -626,9 +522,6 @@ impl DebugState {
         if let Some((_, value)) = &self.hook_vararg {
             visit(value);
         }
-        for (_, value) in &self.operands {
-            visit(value);
-        }
         for (function, frame) in self.stack.iter().zip(&self.locals) {
             frame.trace_original(&mut visit);
             if matches!(function, Value::Native("pcall" | "xpcall")) {
@@ -660,17 +553,6 @@ impl DebugState {
             let count = if len < 2 { args.len() } else { 2 };
             self.retain_native((0..count).map(|i| at(args, i)));
         }
-    }
-
-    pub(super) fn operand_event(&self, line: u32) -> bool {
-        self.hook_enabled
-            && !self.busy
-            && self.mask.contains(&b'l')
-            && self.sites.last().map_or(-1, CallSite::line) != i64::from(line)
-    }
-
-    pub(super) fn counting_callback(&self) -> bool {
-        self.busy && self.count != 0
     }
 }
 
@@ -732,30 +614,19 @@ impl Lua {
             };
             self.debug_state.yieldable_hook = matches!(event, "line" | "count");
             // Register transfers already include the hook table. For
-            // instruction events and source calls, keep the suffix apart
-            // so ordinary hooks need no source lowering or slot expansion.
-            let source = match self.debug_state.stack.last() {
-                Some(Value::Function(id))
-                    if self.functions.get(*id).is_some_and(Option::is_some)
-                        && !self.byte_functions.contains_key(id) =>
-                {
-                    Some(*id)
-                }
-                _ => None,
-            };
+            // instruction events, keep the suffix apart.
             let instruction = matches!(event, "line" | "count")
                 && matches!(
                     self.debug_state.sites.last().map(|s| &s.position),
                     Some(Position::Byte(..))
                 );
             let extra = if !external
-                && (instruction || source.is_some())
+                && instruction
                 && let table @ Value::Table(_) = self.get_literal(self.registry, b"_HOOKKEY")
             {
                 let mark = self.roots.mark();
                 self.debug_state.hook_window = Some(super::locals::HookWindow::new(
                     self.debug_state.stack.len(),
-                    if instruction { None } else { source },
                     table,
                     &mut self.roots,
                 ));
@@ -794,103 +665,6 @@ impl Lua {
         let state = &mut self.debug_state;
         if count_event(&mut state.remaining, state.count, state.busy) {
             self.hook("count")?;
-        }
-        Ok(())
-    }
-
-    pub(super) fn expression_hook(&mut self, line: u32) -> Result<()> {
-        if self.debug_state.busy || !self.debug_state.mask.contains(&b'l') {
-            return Ok(());
-        }
-        let previous = self.debug_state.sites.last().map_or(-1, CallSite::line);
-        self.debug_state.source_line(line);
-        if previous != i64::from(line) {
-            self.hook("line")?;
-        }
-        Ok(())
-    }
-
-    pub(super) fn implicit_return_hook(&mut self, env: &super::Env, line: u32) -> Result<()> {
-        if self.debug_state.busy || !self.debug_state.hook_enabled {
-            return Ok(());
-        }
-        // The final statement can introduce new locals. Its pre-execution
-        // snapshot is stale by the time the implicit return runs.
-        if let Some(frame) = self.debug_state.locals.last_mut() {
-            frame.source(env);
-        }
-        let previous = self.debug_state.sites.last().map_or(-1, CallSite::line);
-        self.debug_state.source_line(line);
-        // The block's statement roots have already been released. A
-        // count or line hook can collect before the return transfer.
-        let mark = self.roots.mark();
-        let owner = env.active_owner(self);
-        self.roots.env(env, owner);
-        let result = self.count_hook().and_then(|()| {
-            if previous != i64::from(line) {
-                self.hook("line")?;
-            }
-            Ok(())
-        });
-        self.roots.restore(mark);
-        result
-    }
-
-    pub(super) fn statement_hook(
-        &mut self,
-        env: &super::Env,
-        stmt: &super::Stmt,
-        back: bool,
-    ) -> Result<()> {
-        if self.debug_state.busy || !self.debug_state.hook_enabled {
-            return Ok(());
-        }
-        if let Some(locals) = self.debug_state.locals.last_mut() {
-            locals.source(env);
-        }
-        if self.debug_state.remaining != 1
-            && !self.debug_state.mask.contains(&b'l')
-            && !self.debug_state.mask.contains(&b'r')
-        {
-            return self.count_hook();
-        }
-        let Some(closure) = &env.captured else {
-            return self.count_hook();
-        };
-        if let Some(line) = statement_line(
-            &closure.body,
-            std::ptr::from_ref(stmt).addr(),
-            &mut closure.lines.statements.iter(),
-        ) {
-            let previous = self.debug_state.sites.last().map_or(-1, CallSite::line);
-            self.debug_state.source_line(line);
-            // A count hook can replace the mask. A newly enabled line
-            // hook starts on the next instruction, as for register code.
-            let line_enabled = self.debug_state.mask.contains(&b'l');
-            self.count_hook()?;
-            if line_enabled && (back || previous != i64::from(line)) {
-                // A declaration's initializers run before its names are visible.
-                if let super::Stmt::Local(names, _) = stmt
-                    && let Some(locals) = self.debug_state.locals.last_mut()
-                {
-                    use std::{cell::RefCell, rc::Rc};
-                    let bindings = Rc::make_mut(&mut locals.bindings);
-                    for _ in names {
-                        bindings.push((Rc::from("(temporary)"), Rc::new(RefCell::new(Value::Nil))));
-                    }
-                }
-                self.hook("line")?;
-                // Those spare slots belonged only to this instruction.
-                // During evaluation the actual initializer operands start
-                // immediately after the pre-declaration bindings.
-                if matches!(stmt, super::Stmt::Local(..))
-                    && let Some(locals) = self.debug_state.locals.last_mut()
-                {
-                    locals.source(env);
-                }
-            }
-        } else {
-            self.count_hook()?;
         }
         Ok(())
     }
@@ -941,14 +715,7 @@ impl Lua {
             return None;
         }
         let source: &[u8] = match self.debug_state.stack.get(index)? {
-            Value::Nil => self.debug_state.root_source.as_ref()?,
-            Value::Function(id) => {
-                if let Some(func) = self.byte_functions.get(id) {
-                    func.proto.source.as_deref()?
-                } else {
-                    self.functions.get(*id)?.as_ref()?.lines.source.as_ref()?
-                }
-            }
+            Value::Function(id) => self.byte_functions.get(id)?.proto.source.as_deref()?,
             _ => return None,
         };
         if source == b"=?" {
@@ -994,57 +761,35 @@ impl Lua {
         let mut hidden_arguments = false;
         let mut entry_line = None;
         let mut names = Vec::<Rc<str>>::new();
-        if let Some(Value::Function(id)) = self.debug_state.stack.last() {
-            if let Some(f) = self.byte_functions.get(id) {
-                lua = true;
-                fixed_arguments = !returning && f.proto.flags & 3 == 0;
-                hidden_arguments = !returning && f.proto.flags & 1 != 0;
-                register_top = Some(usize::from(f.proto.max_stack));
-                if !returning {
-                    let pc = usize::from(f.proto.flags & 3 != 0);
-                    entry_line = Some(Position::Byte(f.clone(), pc).line());
-                    if pc != 0 && f.proto.line_defined != 0 {
-                        let name = f
-                            .proto
-                            .debug
-                            .locals
-                            .get(usize::from(f.proto.num_params))
-                            .and_then(|v| v.name.as_deref())
-                            .unwrap_or(b"(temporary)");
-                        vararg_name = Some(Rc::<str>::from(String::from_utf8_lossy(name).as_ref()));
-                    }
-                    for i in 0..usize::from(f.proto.num_params) {
-                        let name = f
-                            .proto
-                            .debug
-                            .locals
-                            .get(i)
-                            .and_then(|v| v.name.as_deref())
-                            .unwrap_or(b"(temporary)");
-                        names.push(Rc::from(String::from_utf8_lossy(name).as_ref()));
-                    }
+        if let Some(Value::Function(id)) = self.debug_state.stack.last()
+            && let Some(f) = self.byte_functions.get(id)
+        {
+            lua = true;
+            fixed_arguments = !returning && f.proto.flags & 3 == 0;
+            hidden_arguments = !returning && f.proto.flags & 1 != 0;
+            register_top = Some(usize::from(f.proto.max_stack));
+            if !returning {
+                let pc = usize::from(f.proto.flags & 3 != 0);
+                entry_line = Some(Position::Byte(f.clone(), pc).line());
+                if pc != 0 && f.proto.line_defined != 0 {
+                    let name = f
+                        .proto
+                        .debug
+                        .locals
+                        .get(usize::from(f.proto.num_params))
+                        .and_then(|v| v.name.as_deref())
+                        .unwrap_or(b"(temporary)");
+                    vararg_name = Some(Rc::<str>::from(String::from_utf8_lossy(name).as_ref()));
                 }
-            } else if let Some(Some(f)) = self.functions.get(*id) {
-                lua = true;
-                fixed_arguments = !returning && f.variadic.is_none();
-                hidden_arguments = !returning
-                    && f.variadic
-                        .as_ref()
-                        .is_some_and(|name| name.is_empty() || f.indexed_only);
-                if !returning {
-                    entry_line = Some(i64::from(
-                        *f.lines.statements.first().unwrap_or(&f.lines.return_line),
-                    ));
-                    names.extend(f.params.iter().map(|name| Rc::from(name.as_str())));
-                    if f.lines.first != 0
-                        && let Some(name) = &f.variadic
-                    {
-                        vararg_name = Some(Rc::from(if name.is_empty() {
-                            "(vararg table)"
-                        } else {
-                            name.as_str()
-                        }));
-                    }
+                for i in 0..usize::from(f.proto.num_params) {
+                    let name = f
+                        .proto
+                        .debug
+                        .locals
+                        .get(i)
+                        .and_then(|v| v.name.as_deref())
+                        .unwrap_or(b"(temporary)");
+                    names.push(Rc::from(String::from_utf8_lossy(name).as_ref()));
                 }
             }
         }
@@ -1456,24 +1201,11 @@ impl Lua {
         if let Some(slots) = self.callback_slots.get(&id) {
             return Some((Value::bytes(vec![]), slots.get(index)?.clone()));
         }
-        let f = self.functions.get(id)?.as_ref()?;
-        if f.lines.first == 0 && index == 0 {
-            return Some((bytes("_ENV"), f.locals.get("_ENV")?.clone()));
-        }
-        let frame = f.compile_frame().ok()?;
-        let name = frame.proto.debug.upvalue_names.get(index)?.as_ref()?;
-        Some((
-            Value::bytes(name.clone()),
-            frame.upvalues.get(index)?.clone(),
-        ))
+        None
     }
 
     fn active_lines(&mut self, index: usize) -> Result<Value> {
-        let func = if let Some(f) = self.byte_functions.get(&index) {
-            f.clone()
-        } else if let Some(f) = self.functions[index].as_ref() {
-            std::rc::Rc::new(f.compile_frame()?)
-        } else {
+        let Some(func) = self.byte_functions.get(&index).cloned() else {
             return Ok(Value::Nil);
         };
         let table = self.guest_table()?;
@@ -1500,33 +1232,6 @@ impl Lua {
         Ok(Value::Table(table))
     }
 
-    fn wide_method(&self, state: &DebugState, index: usize, key: &[u8]) -> bool {
-        let Some(parent) = index.checked_sub(1) else {
-            return false;
-        };
-        // Register calls resolve SELF vs GETTABLE from their instruction.
-        // A forwarded tail can also occupy the current frame itself.
-        if matches!(
-            state.sites.get(parent).map(|s| &s.position),
-            Some(Position::Byte(..))
-        ) || matches!(
-            state.sites.get(index).map(|s| &s.position),
-            Some(Position::Byte(..) | Position::AliasedTail(..))
-        ) && state
-            .locals
-            .get(index)
-            .is_some_and(|frame| frame.redirects != 0)
-        {
-            return false;
-        }
-        let caller = match state.stack.get(parent) {
-            Some(Value::Function(id)) => self.functions.get(*id).and_then(Option::as_deref),
-            Some(Value::Nil) => state.root_chunk.as_deref(),
-            _ => None,
-        };
-        super::diagnostics::uses_field(caller, key)
-    }
-
     fn inspected_name<'a>(
         &self,
         state: &'a DebugState,
@@ -1543,13 +1248,8 @@ impl Lua {
                     .sites
                     .get(index.checked_sub(1)?)?
                     .position
-                    .called_name(state.stack.get(index)?)
+                    .called_name()
             })?;
-        let kind = if kind == "method" && self.wide_method(state, index, name) {
-            "field"
-        } else {
-            kind
-        };
         // lua_Debug.name is a C string even for binary table keys.
         Some((crate::stdlib::option_name(name), kind))
     }
@@ -1583,7 +1283,6 @@ impl Lua {
         let mut name = Value::Nil;
         let mut name_owner = None;
         let mut namewhat = "";
-        let mut root_source = None;
         let f = match args.get(offset) {
             Some(target @ (Value::Native(_) | Value::Function(_))) => target.clone(),
             target => {
@@ -1600,11 +1299,6 @@ impl Lua {
                     return Ok(Value::Nil);
                 };
                 let f = &state.stack[index];
-                // The nil placeholder belongs to the selected thread.
-                // It may not have materialized a guest function yet.
-                if *f == Value::Nil {
-                    root_source = state.root_source.clone();
-                }
                 if opts.contains(&b'n')
                     && let Some((label, kind)) = self.inspected_name(state, index)
                 {
@@ -1614,8 +1308,7 @@ impl Lua {
                         && let Some(parent) = index.checked_sub(1)
                     {
                         let field = matches!(kind, "global" | "method" | "field");
-                        name_owner =
-                            self.frame_identifier(state, &state.stack[parent], &text, field);
+                        name_owner = self.frame_identifier(&state.stack[parent], &text, field);
                     }
                     name = Value::Bytes(text);
                     namewhat = kind;
@@ -1637,31 +1330,6 @@ impl Lua {
         if extent.is_none() {
             return Err(self.argument_error(function, offset + 2, "invalid option"));
         }
-        // Create a guest handle only when inspection requests the main
-        // function. Subsequent inspections reuse the rooted stack entry.
-        let f = if f == Value::Nil && (opts.contains(&b'f') || opts.contains(&b'L')) {
-            let state = if let Some(id) = thread {
-                self.threads.debug_for(id, &mut self.debug_state)
-            } else {
-                &mut self.debug_state
-            };
-            if let Some(chunk) = state.root_chunk.clone() {
-                let handle = Value::Function(self.guest_function(Some(chunk))?);
-                let state = if let Some(id) = thread {
-                    self.threads.debug_for(id, &mut self.debug_state)
-                } else {
-                    &mut self.debug_state
-                };
-                if let Some(root) = state.stack.first_mut() {
-                    *root = handle.clone();
-                }
-                handle
-            } else {
-                f
-            }
-        } else {
-            f
-        };
         let id = self.guest_table()?;
         let mut what = "C";
         let mut source = bytes("=[C]");
@@ -1676,14 +1344,7 @@ impl Lua {
             }
         };
         let (mut first, mut last, mut nups, mut params, mut vararg) = (-1, -1, 0, 0, true);
-        if f == Value::Nil {
-            // Top-level executions have no guest function handle.
-            what = "main";
-            source = root_source.map(source_field).unwrap_or_else(|| bytes("=?"));
-            first = 0;
-            last = 0;
-            nups = 1;
-        } else if let Value::Function(index) = f {
+        if let Value::Function(index) = f {
             if let Some(func) = self.byte_functions.get(&index) {
                 let p = &func.proto;
                 first = i64::from(p.line_defined);
@@ -1698,25 +1359,6 @@ impl Lua {
                 vararg = p.flags & 3 != 0;
             } else if let Some(slots) = self.callback_slots.get(&index) {
                 nups = slots.len();
-            } else if let Some(func) = self.functions[index].as_ref() {
-                first = i64::from(func.lines.first);
-                last = i64::from(func.lines.last);
-                what = if first == 0 { "main" } else { "Lua" };
-                source = func
-                    .lines
-                    .source
-                    .clone()
-                    .map(source_field)
-                    .unwrap_or_else(|| bytes("=?"));
-                if opts.contains(&b'u') {
-                    nups = if first == 0 {
-                        1
-                    } else {
-                        func.compile_frame()?.upvalues.len()
-                    };
-                }
-                params = func.params.len();
-                vararg = func.variadic.is_some();
             }
         }
         if opts.contains(&b'L')
@@ -1824,44 +1466,36 @@ impl Lua {
                 state.stack.get(index)?
             }
         };
-        self.frame_identifier(state, target, label, false)
+        self.frame_identifier(target, label, false)
     }
 
     fn frame_identifier(
         &self,
-        state: &DebugState,
         target: &Value,
         label: &std::rc::Rc<Vec<u8>>,
         field: bool,
     ) -> Option<std::rc::Rc<Vec<u8>>> {
-        let closure = match target {
-            Value::Function(id) => {
-                if let Some(f) = self.byte_functions.get(id) {
-                    if field {
-                        return f.proto.constants.iter().find_map(|c| match c {
-                            crate::chunk::Constant::Bytes(key) if key == label => Some(key.clone()),
-                            _ => None,
-                        });
-                    }
-                    let source = f
-                        .proto
-                        .source
-                        .as_ref()
-                        .is_some_and(|s| s.len() > crate::chunk::MAX_SHORT_STRING);
-                    return f
-                        .origin
-                        .names
-                        .iter()
-                        .skip(usize::from(source))
-                        .find(|s| *s == label)
-                        .cloned();
-                }
-                self.functions.get(*id)?.as_ref()?
-            }
-            Value::Nil => state.root_chunk.as_ref()?,
-            _ => return None,
+        let Value::Function(id) = target else {
+            return None;
         };
-        closure.identifiers.as_ref()?.get(label).cloned()
+        let f = self.byte_functions.get(id)?;
+        if field {
+            return f.proto.constants.iter().find_map(|c| match c {
+                crate::chunk::Constant::Bytes(key) if key == label => Some(key.clone()),
+                _ => None,
+            });
+        }
+        let source = f
+            .proto
+            .source
+            .as_ref()
+            .is_some_and(|s| s.len() > crate::chunk::MAX_SHORT_STRING);
+        f.origin
+            .names
+            .iter()
+            .skip(usize::from(source))
+            .find(|s| *s == label)
+            .cloned()
     }
 
     pub(super) fn debug_query(
@@ -1941,25 +1575,12 @@ impl Lua {
                         return Err(self.argument_error(name, position, "Lua function expected"));
                     }
                 }
-                let slots = if let Some(f) = self.byte_functions.get_mut(&dest.function) {
-                    std::rc::Rc::make_mut(f).upvalues[dest.index] = src.slot;
-                    f.upvalues.clone()
-                } else {
-                    let f = self.functions[dest.function]
-                        .as_mut()
-                        .ok_or("Lua function expected")?;
-                    let Value::Bytes(key) = dest.label else {
-                        return Err("missing upvalue name".into());
-                    };
-                    let key = std::str::from_utf8(&key).map_err(|_| "invalid upvalue name")?;
-                    let mut slots = f.compile_frame()?.upvalues;
-                    let Some(cell) = slots.get_mut(dest.index) else {
-                        return Err("invalid upvalue index".into());
-                    };
-                    *cell = src.slot.clone();
-                    std::rc::Rc::make_mut(f).locals.insert(key.into(), src.slot);
-                    slots
-                };
+                let f = self
+                    .byte_functions
+                    .get_mut(&dest.function)
+                    .ok_or("Lua function expected")?;
+                std::rc::Rc::make_mut(f).upvalues[dest.index] = src.slot;
+                let slots = f.upvalues.clone();
                 self.upvalue_ids.joined.insert(dest.function, slots);
                 return Ok(vec![]);
             }
@@ -2202,27 +1823,6 @@ pub(super) fn error_source(source: &[u8]) -> Vec<u8> {
     }
 }
 
-pub(super) fn current_statement_line(env: &super::Env) -> Option<u32> {
-    let closure = env.captured.as_ref()?;
-    statement_line(
-        &closure.body,
-        env.statement,
-        &mut closure.lines.statements.iter(),
-    )
-}
-
-pub(super) fn statement_location(env: &super::Env, line: Option<u32>) -> Option<Vec<u8>> {
-    let closure = env.captured.as_ref()?;
-    let source = closure.lines.source.as_ref()?;
-    if source.as_slice() == b"=?" {
-        return None;
-    }
-    let line = line.or_else(|| current_statement_line(env))?;
-    let mut prefix = error_source(source);
-    prefix.extend_from_slice(format!(":{line}: ").as_bytes());
-    Some(prefix)
-}
-
 fn short_span(source: &[u8]) -> (usize, usize, bool) {
     let n = source.len();
     if !source.is_empty() && source[0] == b'=' {
@@ -2366,7 +1966,7 @@ fn hooks_count_progress_and_disable_without_recursion() -> Result<()> {
 
 #[cfg(test)]
 #[test]
-fn multiline_operators_use_their_source_positions_in_both_engines() -> Result<()> {
+fn multiline_operators_use_their_source_positions_in_text_and_bytecode() -> Result<()> {
     let mut vm = Lua::new();
     vm.run(br#"
         local source='local b={1}\na=b[1]'..string.rep('\n',130)..'+'..string.rep('\n',300)..'b[1]\nb=4'
@@ -2530,18 +2130,18 @@ fn register_hooks_count_paired_branches_as_one_instruction() -> Result<()> {
 fn suspended_call_sites_keep_names_with_positions() {
     let mut state = DebugState::default();
     state.push(Value::Native("xpcall"));
-    state.source_line(12);
+    state.sites.last_mut().unwrap().position = Position::Line(12);
     state.set_call_name(Some(("xpcall", "global")));
     for i in 0..10 {
         state.push(Value::Native("print"));
-        state.source_line(90 + i);
+        state.sites.last_mut().unwrap().position = Position::Line(90 + i);
         state.set_call_name(Some((&format!("alias{i}"), "local")));
     }
     let saved = state.suspend_failed().unwrap();
     assert_eq!(state.sites.len(), 1);
     assert_eq!(state.sites[0].line(), 12);
     state.push(Value::Native("warn"));
-    state.source_line(42);
+    state.sites.last_mut().unwrap().position = Position::Line(42);
     state.set_call_name(Some(("handler", "method")));
     state.pop();
     state.restore_failed(saved);

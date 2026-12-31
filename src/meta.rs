@@ -133,7 +133,7 @@ fn callback_key(slot: &Slot, number: Option<f64>) -> Value {
 }
 
 /// The register VM can suspend at a metamethod and continue the original
-/// instruction with its results. Tree evaluation resolves it immediately.
+/// instruction with its results. Library callers resolve it immediately.
 pub(super) enum Operation {
     Ready(Value),
     Call(Value, Vec<Value>, &'static str),

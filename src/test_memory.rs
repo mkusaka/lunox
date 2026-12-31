@@ -22,6 +22,7 @@ const HUGE: &str = "block too big";
 // Charge sizeof(Table) on LP64. gc.lua leaves room for a few of those,
 // not for a few Rust slots.
 pub(super) const TABLE_BYTES: usize = 56;
+pub(super) const FUNCTION_BYTES: usize = 184;
 const MAX_TEST_BLOCK: usize = 64 * 1024 * 1024;
 
 #[derive(Default)]
@@ -349,8 +350,8 @@ impl Lua {
 
     fn test_usage(&self) -> (usize, usize, usize) {
         let ntables = self.tables.len() - self.free_tables.len();
-        let nfunc = self.functions.len() - self.free_functions.len();
-        let mut total = ntables * TABLE_BYTES + nfunc * size_of::<super::Closure>();
+        let nfunc = self.functions - self.free_functions.len();
+        let mut total = ntables * TABLE_BYTES + nfunc * FUNCTION_BYTES;
         let mut objects = ntables + nfunc;
         let mut strings = std::collections::HashSet::new();
         for table in &self.tables {
@@ -401,7 +402,7 @@ impl Lua {
                             - memory.states.len()
                     }
                     b"userdata" => memory.userdata.len(),
-                    b"function" => self.functions.len() - self.free_functions.len(),
+                    b"function" => self.functions - self.free_functions.len(),
                     b"thread" => self.threads.test_count(),
                     b"string" => strings,
                     _ => return Err("unknown type".into()),

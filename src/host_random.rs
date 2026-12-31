@@ -38,7 +38,7 @@ impl Lua {
             },
         );
         for name in ["math.random", "math.randomseed"] {
-            let id = self.alloc_function(None);
+            let id = self.alloc_function();
             self.capture_native(id, name, Userdata(state))?;
             self.checked_set(table, Key::literal(&name.as_bytes()[5..]), Function(id))?;
         }

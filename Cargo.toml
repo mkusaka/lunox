@@ -20,9 +20,6 @@ codegen-units = 1
 c-host = []
 default = ["signals"]
 signals = ["dep:signal-hook"]
-# Interpret the syntax tree of source text instead of lowering it to registers.
-# Kept only until the tree evaluator is removed.
-tree-source = []
 
 [target.'cfg(unix)'.dependencies]
 signal-hook = { version = "0.4.7", default-features = false, optional = true }

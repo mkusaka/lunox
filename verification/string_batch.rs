@@ -66,48 +66,6 @@ verus! {
         // END RUST
     }
 
-    spec fn modulus() -> int { 18446744073709551616 }
-
-    proof fn signed_roundtrip(n:u64)
-        ensures (n as i64) as u64 == n,
-    {
-        assert((n as i64) as u64 == n) by(bit_vector);
-    }
-
-    proof fn projection(x:i64, delta:i64, extra:i64)
-        ensures x.wrapping_add(delta.wrapping_mul(extra)) as int % modulus()
-            == (x as int + delta as int * extra as int) % modulus(),
-    {
-        let product = delta.wrapping_mul(extra);
-        assert(product as int % modulus() == (delta * extra) % modulus());
-        assert(x.wrapping_add(product) as int % modulus() == (x + product) % modulus());
-        assert((x + product) % modulus() == (x + product as int % modulus()) % modulus());
-        assert((x + delta * extra) % modulus() == (x + (delta * extra) % modulus()) % modulus());
-    }
-
-    fn transform_batch(left: i64, x: i64, delta: i64, cap: usize) -> (out: (i64, i64, usize))
-        requires 1 <= cap <= 1024,
-        ensures
-            1 <= out.2 <= cap,
-            out.2 == cap || out.0 == 0,
-            out.0 as u64 as int + out.2 == left as u64 as int + 1,
-            out.1 as int % modulus() == (x + delta * (out.2 - 1)) % modulus(),
-    {
-        proof {
-            let extra = if (left as u64) < cap {
-                left as u64
-            } else { (cap - 1) as u64 };
-            signed_roundtrip((left as u64 - extra) as u64);
-            projection(x,delta,extra as i64);
-        }
-        // START RUST
-        let extra = (left as u64).min(cap as u64 - 1);
-        let remaining = (left as u64 - extra) as i64;
-        let last = x.wrapping_add(delta.wrapping_mul(extra as i64));
-        (remaining, last, 1 + extra as usize)
-        // END RUST
-    }
-
     enum Mode { Reverse, Upper, Lower }
 
     spec fn ascii(m:Mode, b:u8) -> u8 {
@@ -151,23 +109,6 @@ verus! {
             collapse(m,s,(n-1) as nat);
             twice(m,s);
         }
-    }
-
-    fn transform_needed(reverse: bool, steps: usize) -> (out: bool)
-        requires steps > 0,
-        ensures forall |m:Mode,s:Seq<u8>| (m is Reverse) == reverse ==>
-            #[trigger] repeat(m,s,steps as nat) == if out { apply(m,s) } else { s },
-    {
-        proof {
-            assert forall |m:Mode,s:Seq<u8>| (m is Reverse) == reverse implies
-                #[trigger] repeat(m,s,steps as nat) ==
-                    if !reverse || steps%2==1 { apply(m,s) } else { s } by {
-                collapse(m,s,steps as nat);
-            }
-        }
-        // START RUST
-        !reverse || steps % 2 == 1
-        // END RUST
     }
 
     // Model Collector::charge as saturation after each ordinary visit.
@@ -244,34 +185,33 @@ verus! {
 }
 
 verus! {
-    // Compose the production cap and control update with the debt model.
-    // An already-due collector can only delay the check for the current visit.
-    fn checked_batch(threshold:usize, debt:usize, cost:usize, left:i64, x:i64, delta:i64)
-        -> (out:(i64,i64,usize))
-        requires cost>0,
+    // Compose the production cap with the debt model. An already-due
+    // collector can only delay the check for the current visit.
+    fn checked_batch(threshold:usize, debt:usize, cost:usize, left:usize) -> (steps:usize)
+        requires cost>0, left>0,
         ensures
-            1<=out.2<=1024,
-            debt>=threshold ==> out.2==1,
-            forall |n:nat| 0<n<out.2 ==> debts(debt as int,cost as int,n)<threshold,
-            out.0!=0 && out.2<1024 ==> debts(debt as int,cost as int,out.2 as nat)>=threshold,
+            1<=steps<=1024, steps<=left,
+            debt>=threshold ==> steps==1,
+            forall |n:nat| 0<n<steps ==> debts(debt as int,cost as int,n)<threshold,
+            steps<left && steps<1024 ==> debts(debt as int,cost as int,steps as nat)>=threshold,
     {
         let count=charge_count(threshold,debt,cost);
         let cap=count.min(1024);
-        let out=transform_batch(left,x,delta,cap);
-        assert forall |n:nat| 0<n<out.2 implies debts(debt as int,cost as int,n)<threshold by {
-            no_early_checkpoint(debt as int,cost as int,threshold as int,cap as int,out.2 as int,n);
+        let steps=left.min(cap);
+        assert forall |n:nat| 0<n<steps implies debts(debt as int,cost as int,n)<threshold by {
+            no_early_checkpoint(debt as int,cost as int,threshold as int,cap as int,steps as int,n);
         }
-        if out.0!=0 && out.2<1024 {
-            assert(out.2==count);
+        if steps<left && steps<1024 {
+            assert(steps==count);
             proof {
-                sum_charges(debt as int,cost as int,out.2 as nat);
+                sum_charges(debt as int,cost as int,steps as nat);
                 let d=threshold as int - debt as int;
                 let c=cost as int;
                 assert(d<=c*count) by(nonlinear_arith)
                     requires c>0,count>=1,d>0 ==> count==(d-1)/c+1;
             }
         }
-        out
+        steps
     }
 }
 

@@ -72,8 +72,8 @@ constructor tests. Lunox does not link the Lua C runtime.
 
 ## Current boundaries
 
-The source interpreter normally evaluates a parsed tree. Lua’s `load` can
-lower deeply nested source to register instructions. Tables and closures live
+Source text and `load` are lowered to register instructions before
+execution. Tables and closures live
 in a VM-owned heap. Allocation-triggered collection and explicit GC steps do not
 provide a hard memory limit. An evaluation budget does not bound native callbacks, allocations
 or all parsing work. Use only trusted inputs.

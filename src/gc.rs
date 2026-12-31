@@ -1,5 +1,5 @@
 //! Atomic graph tracing and incremental sweep from live VM roots.
-use super::{Builtin, Env, Key, Lua, Slot, TableSlot, Value, Varargs};
+use super::{Builtin, Key, Lua, Slot, TableSlot, Value};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
@@ -56,11 +56,6 @@ impl Lua {
                 visit(&slot.borrow());
             }
         }
-        for closure in self.functions.iter().flatten() {
-            for slot in closure.locals.values() {
-                visit(&slot.borrow());
-            }
-        }
         for slot in self.callback_slots.values().flatten() {
             visit(&slot.borrow());
         }
@@ -72,20 +67,7 @@ impl Lua {
     fn guest_prototype_bytes(&self, strings: &mut StringCensus) -> u128 {
         let mut seen = BTreeSet::<ProtoKey>::new();
         let mut bytes = 0;
-        // Keep lowered literal owners alive throughout the census. A
-        // temporary address must never be reused as a long string ID.
-        let mut lowered = Vec::new();
-        let mut sources = BTreeSet::new();
-        let root = self.debug_state.root_chunk.iter().map(Rc::as_ref);
-        for closure in root.chain(self.functions.iter().flatten().map(Rc::as_ref)) {
-            if sources.insert(Rc::as_ptr(&closure.lines.statements))
-                && let Ok(frame) = closure.compile_frame()
-            {
-                lowered.push(frame);
-            }
-        }
-        let decoded = self.byte_functions.values().map(|f| f.as_ref());
-        for function in decoded.chain(&lowered) {
+        for function in self.byte_functions.values() {
             let mut pending = vec![(&function.proto, &function.origin)];
             while let Some((proto, origin)) = pending.pop() {
                 if !seen.insert(Rc::as_ptr(&origin.key)) {
@@ -493,23 +475,6 @@ impl Roots {
             roots
                 .objects
                 .extend(stack.values.iter().filter_map(Object::from_value));
-        }
-    }
-
-    pub(super) fn env(&mut self, env: &Env, owner: Option<usize>) {
-        // An owned activation can outlive a join of its captured cells.
-        // The canonical closure traces the current captures. Lexical
-        // bindings remain independent roots, including shadowed locals.
-        if let Some(owner) = owner {
-            self.objects.push(Object::Function(owner));
-        } else {
-            self.slots.extend(env.locals.values().cloned());
-        }
-        self.slots
-            .extend(env.bindings.iter().map(|(_, s)| s.clone()));
-        // Named varargs share the live parameter slot rooted above.
-        if let Varargs::Hidden(Some(args)) = &env.varargs {
-            self.extra(args);
         }
     }
 }
@@ -1378,22 +1343,9 @@ impl Lua {
             // independent load, even without a C host.
             b"count" => {
                 let mut bytes = (self.tables.len() - self.free_tables.len()) as u128 * 48;
-                // UpVals are shared by every closure over the same
-                // binding. The active chunk already owns its environment.
+                // UpVals are shared by every closure over the same binding.
                 let mut seen = BTreeSet::new();
-                let root = self
-                    .debug_state
-                    .root_chunk
-                    .as_ref()
-                    .and_then(|chunk| chunk.locals.get("_ENV"));
-                if let Some(slot) = root {
-                    seen.insert(super::Rc::as_ptr(slot));
-                }
                 let mut charge = |slot: &Slot| cell_cost(seen.insert(Rc::as_ptr(slot)));
-                for closure in self.functions.iter().flatten() {
-                    bytes += closure_bytes(false, closure.locals.len());
-                    bytes += closure.locals.values().map(&mut charge).sum::<u128>();
-                }
                 for function in self.byte_functions.values() {
                     bytes += closure_bytes(false, function.upvalues.len());
                     bytes += function.upvalues.iter().map(&mut charge).sum::<u128>();
@@ -1713,12 +1665,6 @@ impl Lua {
                     active += 1;
                 });
             }
-            for (depth, value) in &self.debug_state.operands {
-                if *depth == i + 1 {
-                    remember(cycle, value);
-                    active += 1;
-                }
-            }
         }
         for (_, _, value) in callers {
             remember(cycle, value);
@@ -1759,8 +1705,7 @@ impl Lua {
                     // Light C functions have no separately swept object.
                     Object::Function(id)
                         if self.callback_slots.get(&id).is_none_or(Vec::is_empty)
-                            && !self.byte_functions.contains_key(&id)
-                            && self.functions.get(id).is_none_or(Option::is_none) =>
+                            && !self.byte_functions.contains_key(&id) =>
                     {
                         return;
                     }
@@ -1810,19 +1755,10 @@ impl Lua {
             let id = match object {
                 Object::Table(id) => id,
                 Object::Function(id) => {
-                    let lowered;
                     let captures = if let Some(captures) = self.callback_slots.get(&id) {
                         captures
                     } else {
-                        let function = if let Some(byte) = self.byte_functions.get(&id) {
-                            byte.as_ref()
-                        } else if let Some(Some(source)) = self.functions.get(id) {
-                            let Ok(frame) = source.compile_frame() else {
-                                continue;
-                            };
-                            lowered = frame;
-                            &lowered
-                        } else {
+                        let Some(function) = self.byte_functions.get(&id) else {
                             continue;
                         };
                         queue_prototype(function, cycle);
@@ -2161,11 +2097,6 @@ impl Lua {
                                 queue.extend(Object::from_value(&slot.borrow()));
                             }
                         }
-                        if let Some(closure) = &self.functions[id] {
-                            for slot in closure.locals.values() {
-                                queue.extend(Object::from_value(&slot.borrow()));
-                            }
-                        }
                     }
                 }
             }
@@ -2235,7 +2166,7 @@ impl Lua {
         // them into the ordered mark set on every later cycle costs
         // O(free * log(free)). Use one byte per slot for the complement.
         let tables = self.tables.len();
-        let functions = self.functions.len();
+        let functions = self.functions;
         if self.free_tables.len() + self.free_functions.len() > 512 {
             let mut candidates = vec![true; tables + functions];
             for &id in &self.free_tables {
@@ -2310,7 +2241,6 @@ impl Lua {
                     self.free_tables.push(id);
                 }
                 Object::Function(id) => {
-                    self.functions[id] = None;
                     self.callbacks.remove(&id);
                     self.callback_slots.remove(&id);
                     self.api_closures.remove(&id);
@@ -2343,8 +2273,7 @@ impl Lua {
                             || self.metatables.contains_key(&t)
                     })
                     || functions.iter().any(|&f| {
-                        f >= self.functions.len()
-                            || self.functions[f].is_some()
+                        f >= self.functions
                             || self.callback_slots.contains_key(&f)
                             || self.byte_functions.contains_key(&f)
                     })
@@ -2477,12 +2406,7 @@ mod tests {
                 let Value::Function(id) = value else {
                     return Err("expected function".into());
                 };
-                if let Some(function) = vm.byte_functions.get(id) {
-                    queue_prototype(function, &mut cycle);
-                } else {
-                    let source = vm.functions[*id].as_ref().unwrap();
-                    queue_prototype(&source.compile_frame()?, &mut cycle);
-                }
+                queue_prototype(&vm.byte_functions[id], &mut cycle);
                 // Both child closures are offered twice before their parent
                 // is scanned. A distinct load of identical code is still fresh.
                 assert_eq!(cycle.prototypes.len(), if index < 5 { 3 } else { 6 });
@@ -2537,7 +2461,7 @@ mod tests {
                 let mut vm = Lua::new();
                 vm.collect_live();
                 let live = vm.alloc();
-                let kept = vm.alloc_function(None);
+                let kept = vm.alloc_function();
                 vm.set(live, Key::Int(1), Value::Function(kept));
                 vm.roots.objects.push(Object::Table(live));
                 let base = vm.roots.mark();
@@ -2545,7 +2469,7 @@ mod tests {
                 let mut pair = [vm.alloc(), vm.alloc()];
                 pair.sort_unstable();
                 let [a, b] = pair;
-                let f = vm.alloc_function(None);
+                let f = vm.alloc_function();
                 vm.set(a, Key::Int(1), Value::Int(1));
                 for i in 1..=3 {
                     vm.set(b, Key::Int(i), Value::Int(i));
@@ -2556,7 +2480,7 @@ mod tests {
 
                 // Build both free lists through an ordinary full collection.
                 for _ in 0..256 {
-                    vm.alloc_function(None);
+                    vm.alloc_function();
                 }
                 for _ in 256..prior {
                     vm.alloc();
@@ -2588,7 +2512,7 @@ mod tests {
                 assert!(vm.collector.work.is_empty());
                 assert_eq!(vm.alloc(), a);
                 assert_eq!(vm.alloc(), b);
-                assert_eq!(vm.alloc_function(None), f);
+                assert_eq!(vm.alloc_function(), f);
                 assert_eq!(vm.tables[a].len(), 0);
                 assert_eq!(vm.tables[b].len(), 0);
             }
@@ -2605,17 +2529,17 @@ mod tests {
             vm.roots.objects.push(Object::Table(id));
         }
         while !vm.free_functions.is_empty() {
-            let id = vm.alloc_function(None);
+            let id = vm.alloc_function();
             vm.roots.objects.push(Object::Function(id));
         }
         let pending = vm.alloc();
         let table = vm.alloc();
-        let function = vm.alloc_function(None);
+        let function = vm.alloc_function();
         vm.mark_live(true);
 
         vm.sweep(1);
-        let reused_fn = vm.alloc_function(None);
-        let grown_fn = vm.alloc_function(None);
+        let reused_fn = vm.alloc_function();
+        let grown_fn = vm.alloc_function();
         assert_eq!(reused_fn, function);
         assert_eq!(grown_fn, function + 1);
 
@@ -2885,9 +2809,7 @@ mod tests {
     fn large_free_lists_keep_only_unreachable_slots_and_preserve_reuse_order() {
         let mut lua = Lua::new();
         let tables = (0..1024).map(|_| lua.alloc()).collect::<Vec<_>>();
-        let functions = (0..1024)
-            .map(|_| lua.alloc_function(None))
-            .collect::<Vec<_>>();
+        let functions = (0..1024).map(|_| lua.alloc_function()).collect::<Vec<_>>();
         lua.set(0, Key::Int(1), Value::Table(tables[511]));
         lua.set(tables[511], Key::Int(1), Value::Function(functions[27]));
         lua.collect_live();
@@ -2901,11 +2823,11 @@ mod tests {
         lua.set(0, Key::Int(1), Value::Nil);
         lua.collect_live();
         assert_eq!(lua.alloc(), tables[511]);
-        assert_eq!(lua.alloc_function(None), functions[27]);
+        assert_eq!(lua.alloc_function(), functions[27]);
     }
 
     // The register VM gives the main chunk a function handle of its own.
-    const MAIN: usize = cfg!(not(feature = "tree-source")) as usize;
+    const MAIN: usize = 1;
 
     #[test]
     fn collect_cycles_and_trace_keys_and_closed_upvalues() -> super::super::Result<()> {
@@ -3220,7 +3142,7 @@ mod tests {
         "#,
         )?;
         assert!(vm.tables.len() <= base + 1);
-        assert!(vm.functions.len() <= 1 + MAIN);
+        assert!(vm.functions <= 1 + MAIN);
         Ok(())
     }
 

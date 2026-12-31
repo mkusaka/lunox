@@ -92,42 +92,19 @@ pub struct FunctionLines {
 // Long identifiers share the scanner's literal owners, including those
 // used later by nested function prototypes. Most loads need no side table.
 pub(crate) type Identifiers = Option<Rc<IdentifierSet>>;
-pub(crate) type FieldPool = std::cell::OnceCell<Option<HashSet<Vec<u8>>>>;
 
 #[derive(Clone, Default)]
 pub(crate) struct IdentifierSet {
     pub(crate) names: HashSet<Rc<Vec<u8>>>,
-    fields: HashMap<*const Vec<u32>, FieldPool>,
 }
 
 impl IdentifierSet {
     fn insert(&mut self, owner: Rc<Vec<u8>>) {
         self.names.insert(owner);
     }
-
-    pub(crate) fn get(&self, label: &Rc<Vec<u8>>) -> Option<&Rc<Vec<u8>>> {
-        self.names.get(label)
-    }
-
-    pub(crate) fn fields(&self, info: &FunctionLines) -> Option<&FieldPool> {
-        self.fields.get(&Rc::as_ptr(&info.statements))
-    }
 }
 
-// Every distinct literal or name needs at least one token. The bound
-// intentionally includes nested bodies; the emitter later decides the
-// exact set for each function. Its immutable statement vector already
-// identifies the prototype across closures, even for same-line siblings.
-fn statement_lines(ids: &mut Identifiers, lines: Vec<u32>, tokens: usize) -> Rc<Vec<u32>> {
-    let statements = Rc::new(lines);
-    if tokens > 256 {
-        Rc::make_mut(ids.get_or_insert_with(Rc::default))
-            .fields
-            .insert(Rc::as_ptr(&statements), FieldPool::new());
-    }
-    statements
-}
-pub(crate) type ParsedChunk = (Block, (FunctionLines, Identifiers), bool, usize);
+pub(crate) type ParsedChunk = (Block, (FunctionLines, Identifiers), usize);
 
 pub(crate) fn parse(source: &[u8]) -> Parsed<(Block, FunctionLines)> {
     parse_named(source, None, false)
@@ -138,7 +115,7 @@ pub(crate) fn parse_named(
     name: Option<Rc<Vec<u8>>>,
     reserve_global: bool,
 ) -> Parsed<(Block, FunctionLines)> {
-    parse_bounded(source, name, false, reserve_global).map(|(body, (lines, _), _, _)| (body, lines))
+    parse_bounded(source, name, false, reserve_global).map(|(body, (lines, _), _)| (body, lines))
 }
 
 // Each non-EOF token consumes at least one byte. On a short source with
@@ -163,8 +140,7 @@ fn short_lines(source: &[u8]) -> Option<&'static [u32]> {
     Some(&LINES[..129 + usize::from(line.len() != source.len())])
 }
 
-// A shallow load can use a larger parser budget. Report whether it was
-// needed so the VM can use register execution instead of walking the tree.
+// A shallow load can use a larger parser budget.
 pub(crate) fn parse_bounded(
     source: &[u8],
     name: Option<Rc<Vec<u8>>>,
@@ -287,7 +263,6 @@ fn parse_tokens<'a, const STREAM: bool>(
         functions: 1,
         input: source,
         limit: if allow_deep { 104 } else { 48 },
-        deep: false,
         main_scope: FunctionScope::default(),
         scopes: FunctionScopes::default(),
         source: name.clone(),
@@ -334,14 +309,13 @@ fn parse_tokens<'a, const STREAM: bool>(
             FunctionLines {
                 source: name,
                 return_line,
-                statements: statement_lines(&mut parser.identifiers, parser.lines, parser.position),
+                statements: Rc::new(parser.lines),
                 first: 0,
                 last: 0,
                 captures: parser.empty_names.unwrap_or_default(),
             },
             parser.identifiers,
         ),
-        parser.deep,
         #[cfg(feature = "c-host")]
         parser.functions,
         #[cfg(not(feature = "c-host"))]
@@ -828,7 +802,6 @@ struct Parser<'a, const STREAM: bool> {
     #[cfg(feature = "c-host")]
     functions: usize,
     limit: usize,
-    deep: bool,
     main_scope: FunctionScope,
     scopes: FunctionScopes,
     input: &'a [u8],
@@ -1093,7 +1066,6 @@ impl<const STREAM: bool> Parser<'_, STREAM> {
             return Err(self.error("syntax nesting limit overflow"));
         }
         self.nesting += 1;
-        self.deep |= self.nesting > 48;
         Ok(())
     }
 
@@ -1897,15 +1869,10 @@ impl<const STREAM: bool> Parser<'_, STREAM> {
         let labels = self.labels.take();
         let pending = std::mem::take(&mut self.pending);
         let outer = std::mem::take(&mut self.lines);
-        let start = self.position;
         let (body, violation) = self.statements()?;
         self.close("end", "function", first)?;
         self.check_scope(violation)?;
-        let statements = statement_lines(
-            &mut self.identifiers,
-            std::mem::replace(&mut self.lines, outer),
-            self.position - start,
-        );
+        let statements = Rc::new(std::mem::replace(&mut self.lines, outer));
         self.check_jumps()?;
         let scope = self.scopes.pop().expect("function scope");
         let captures = self.capture_names(scope.captured);

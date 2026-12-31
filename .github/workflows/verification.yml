@@ -43,7 +43,7 @@ jobs:
           ./verus-x86-linux/z3 -smt2 verification/calendar.smt2 > "$RUNNER_TEMP/calendar"
           diff -u <(printf 'unsat\n%.0s' {1..20}) "$RUNNER_TEMP/calendar"
           ./verus-x86-linux/z3 -smt2 verification/loop_visits.smt2 > "$RUNNER_TEMP/visits"
-          diff -u <(printf 'unsat\n%.0s' {1..6}) "$RUNNER_TEMP/visits"
+          diff -u <(printf 'unsat\n%.0s' {1..2}) "$RUNNER_TEMP/visits"
           ./verus-x86-linux/z3 -smt2 verification/mixed_order.smt2 > "$RUNNER_TEMP/mixed_order"
           diff -u <(printf 'unsat\n%.0s' {1..17}) "$RUNNER_TEMP/mixed_order"
           ./verus-x86-linux/z3 -smt2 verification/mixed_bits.smt2 > "$RUNNER_TEMP/mixed_bits"

@@ -256,26 +256,6 @@ fn short_constant(index: usize) -> bool {
     u8::try_from(index).is_ok()
 }
 
-// The pool is already deduplicated by the emitter. Retain only short
-// names at encodable indices, bounded independently of program length.
-pub(crate) fn inline_fields(proto: &Proto) -> Option<HashSet<Vec<u8>>> {
-    if proto.constants.len() <= 256 {
-        return None;
-    }
-    let mut names = HashSet::new();
-    for (index, value) in proto.constants.iter().enumerate() {
-        if !short_constant(index) {
-            break;
-        }
-        if let Constant::Bytes(name) = value
-            && name.len() <= MAX_SHORT_STRING
-        {
-            names.insert(name.as_ref().clone());
-        }
-    }
-    Some(names)
-}
-
 pub(crate) fn can_emit_self(index: usize, len: usize) -> bool {
     len <= MAX_SHORT_STRING && short_constant(index)
 }
@@ -2303,43 +2283,6 @@ fn main_generator(lines: Option<&[u32]>, source: Option<Vec<u8>>) -> Generator<'
     }
 }
 
-fn capture_position(names: &[&str], name: &str) -> Option<(bool, usize)> {
-    if name == "_ENV" {
-        return Some((false, 0));
-    }
-    let mut n = names.len();
-    while n != 0 {
-        n -= 1;
-        if names[n] == name {
-            return Some((true, n));
-        }
-    }
-    None
-}
-
-// A standalone closure sees the sorted lexical bindings as synthetic
-// parent registers and _ENV as parent upvalue zero. No parent bytecode,
-// debug slots, or live upvalues are needed to serialize its prototype.
-pub(crate) fn lower_closure(
-    names: &[&str],
-    params: &[String],
-    variadic: Option<&str>,
-    body: &Block,
-    info: &FunctionLines,
-) -> Result<Lowered> {
-    // Preserve the old synthetic CLOSURE destination check.
-    frame_size(2, names.len()).ok_or("bytecode operand overflow")?;
-    Generator::child_proto(
-        params,
-        variadic,
-        body,
-        info,
-        None,
-        names.iter().map(|name| (*name).to_owned()).collect(),
-        |name| capture_position(names, name).ok_or_else(|| "missing captured local".into()),
-    )
-}
-
 pub(crate) fn lower(
     block: &Block,
     info: Option<&FunctionLines>,
@@ -2387,7 +2330,7 @@ mod tests {
                 format!("local {name} = '{name}' return function() return {name}, '{name}' end");
             let mut prior = None;
             for _ in 0..2 {
-                let (body, (lines, ids), _, _) = crate::compiler::parse_bounded(
+                let (body, (lines, ids), _) = crate::compiler::parse_bounded(
                     text.as_bytes(),
                     Some(label.clone()),
                     false,
@@ -2482,45 +2425,6 @@ mod tests {
             let baseline = generate(&compile(source)?)?;
             assert_eq!(actual.code, baseline.code);
             assert_eq!(actual.debug.line_deltas.len(), actual.code.len());
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn borrowed_closure_matches_synthetic_parent() -> Result<()> {
-        let sources = [
-            "return function() return 42 end",
-            "return function(x, ...) return n+x, base, ... end",
-            "return function(y) return function(x) return n+x+y, other end end",
-            "return function(_ENV) return function() return n, other end end",
-            "return function() local _ENV = {} return function() return n, other end end",
-            "return function() return function() return function() return base+n, other end end end",
-        ];
-        for source in sources {
-            let (block, _) = crate::compiler::parse(source.as_bytes())?;
-            let [Stmt::Return(exprs)] = block.as_slice() else {
-                return Err("expected return".into());
-            };
-            let [Expr::Function(params, variadic, body, info)] = exprs.as_slice() else {
-                return Err("expected closure".into());
-            };
-            for names in [vec![], vec!["base", "n"]] {
-                let actual = lower_closure(&names, params, variadic.as_deref(), body, info)?.proto;
-                let mut parent = Vec::new();
-                if !names.is_empty() {
-                    parent.push(Stmt::Local(
-                        names.into_iter().map(str::to_owned).collect(),
-                        vec![],
-                    ));
-                }
-                parent.extend_from_slice(&block);
-                let expected = generate(&parent)?.protos.remove(0);
-                assert_eq!(actual, expected);
-                for strip in [true, false] {
-                    let encoded = crate::chunk::dump(&actual, strip)?;
-                    assert_eq!(encoded, crate::chunk::dump(&expected, strip)?);
-                }
-            }
         }
         Ok(())
     }
@@ -3750,7 +3654,7 @@ print(obj:sum(1),get():sum(2),obj:abcdefghijklmnopqrstuvwxyz0123456789abcdef(3),
     }
 
     #[test]
-    fn field_cache_matches_emitted_pool() -> Result<()> {
+    fn emitted_pool_reuses_field_constants() -> Result<()> {
         for n in [255usize, 256, 260] {
             for reused in [false, true] {
                 let fields = (0..n)
@@ -3775,9 +3679,6 @@ print(obj:sum(1),get():sum(2),obj:abcdefghijklmnopqrstuvwxyz0123456789abcdef(3),
                     .collect::<Vec<_>>();
                 let expected = if reused { 0 } else { n };
                 assert_eq!(indices, [expected]);
-                let wide =
-                    inline_fields(&proto).is_some_and(|names| !names.contains(b"value".as_slice()));
-                assert_eq!(wide, expected >= 256);
             }
         }
         crate::Lua::new().run(include_bytes!("../tests/lua/assignment-pool.lua"))?;

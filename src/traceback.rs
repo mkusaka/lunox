@@ -218,19 +218,10 @@ impl Lua {
     }
 
     fn describe_frame(&self, debug: &DebugState, index: usize, out: &mut Vec<u8>) {
-        let caller = &debug.stack[index];
         let position = &debug.sites[index].position;
         let location = match position {
             Position::Byte(f, _) => Some((f.proto.source.as_deref(), f.proto.line_defined)),
-            _ => match caller {
-                Value::Function(id) => self
-                    .functions
-                    .get(*id)
-                    .and_then(Option::as_ref)
-                    .map(|f| (f.lines.source.as_deref().map(Vec::as_slice), f.lines.first)),
-                Value::Nil => Some((debug.root_source.as_deref().map(Vec::as_slice), 0)),
-                _ => None,
-            },
+            _ => None,
         };
         let resolved = self.display_name(debug, index, matches!(location, Some((_, 0))));
         let name = resolved

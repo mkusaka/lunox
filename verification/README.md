@@ -47,12 +47,10 @@ and numbers, field offsets and widths, signed biases and word size against
 the pinned Lua headers. Kani checks the Rust accessors for arbitrary words.
 Neither comparison verifies the behavior of the C handlers.
 
-The dense-write harnesses in [storage.rs](../src/storage.rs) and
-[integer_body.rs](../src/integer_body.rs) cover arbitrary initial indexes
-and counts. The first assumes a representable vector with length at most
-capacity and verifies slot bounds, run endpoints and the fallback condition.
-The second checks modular index advance and that no scalar poll boundary is
-skipped. Allocation, table mutation and actual signal delivery are tested
+The dense-write harness in [storage.rs](../src/storage.rs) covers
+arbitrary initial indexes and counts. It assumes a representable vector
+with length at most capacity and verifies slot bounds, run endpoints and
+the fallback condition. Allocation, table mutation and actual signal delivery are tested
 separately.
 
 | Kani source | Inputs and assertions | Outside the check |
@@ -107,18 +105,17 @@ SETLIST thresholds and `list_field` checks one pending item. The
 the sum of flushed and pending items, with room for another item after
 each flush. It abstracts record-field assignments as preserving this
 prefix and excludes nested field evaluation. `constructor_commit`
-models the source evaluator's flush for an arbitrary positive integer
+models a flush for an arbitrary positive integer
 key. A record assignment remains visible until its key is overwritten
 by a pending list field. A complete batch commits immediately, while
 a final open list can span more than one batch. The model assumes
 successful reserve and stores and the supplied live register count.
 The evaluated-call fixture compares delayed writes at 49, 50 and 51
-entries in a fresh main chunk and checks edits to an unflushed slot.
+entries in a fresh main chunk.
 The source-linked
 `register_overflow` check uses a projected scope with at most 200 live
 slots and checks the 55-slot shortcut against exact occupancy.
-Source checks pin the live prefix passed to nested calls and its reset
-on entering a new function. Agreement with Lua's temporary allocation
+Agreement with Lua's temporary allocation
 for arbitrary expression trees remains outside this proof.
 
 [prototype.rs](prototype.rs) checks the Rust descriptor and child
@@ -239,8 +236,8 @@ every finite sequence of owner-count vectors and matching short-string
 alias flags, the model queues exactly one notification at the first
 sweep with neither live owners nor an alias, and none before or after.
 Alias discovery considers ordinary table keys and values, the active
-C stack, suspended threads, register roots, captured cells, source trees
-and bytecode prototypes. Completeness of that traversal, hash map
+C stack, suspended threads, register roots, captured cells and
+bytecode prototypes. Completeness of that traversal, hash map
 iteration, reference counts, empty-string ID 1, transport and C
 deallocation are outside this model.
 
@@ -253,11 +250,6 @@ not verify C compilation or refinement, signal delivery or fairness.
 [host_hooks.c](host_hooks.c) checks the actual C publication and
 consumption helpers sequentially with CBMC. It does not cover concurrent
 interleavings.
-
-[host_resume.rs](host_resume.rs) proves by induction that the production
-`resume_index` kernel reconstructs the next signed wrapping loop index
-at interruption for every u64 residual distance. It does not establish
-when a host interrupt is delivered.
 
 [host_entries.rs](host_entries.rs) verifies that `native_handle` accepts
 exactly the 256 C trampoline indices, disjoint from positive callbacks,
@@ -1244,22 +1236,14 @@ writes and preservation by the compiler remain outside this harness.
 
 The `visit` lemma considers every offset from zero through the initial
 remaining count. The mathematical index fits in the signed interval and
-the residual count is exact. The `exact_resume` lemma uses that interval
-to recover equality from the wrapping result of `resume_index`.
+the residual count is exact. A wrapping index congruent to that visit
+is therefore unique.
 [loop_visits.smt2](loop_visits.smt2) checks both mathematical implications
 independently, including offsets greater than the maximum signed integer.
-The body checker pins the poll that publishes the restored index and
-remaining count. This requires the selected batch to supply the actual
-residual count, and assumes no debug edits before the poll.
-
-The last four queries check the number of visits and residual count
-for both batch policies. For the fixed policy, every nonterminal batch
-advances 1024 times. For the aligned policy, a first partial batch
-ends at the nearest smaller multiple of 1024, then the polls visit each
-remaining multiple down to zero exactly once. The final isolated visit
-performs no additional poll. The Rust body guard checks both schedules,
-and Kani tests the arithmetic of the production helpers. This does not
-establish the timing of hook installation by a separate host thread.
+The register loop publishes the index and residual count after each
+batch of at most 1,024 back edges and leaves before the next batch when
+a hook is active. Its regression tests exercise this schedule. No proof
+covers it or the timing of hook installation by a separate host thread.
 
 Run `verus --crate-type lib verification/mark.rs` for the abstract marking
 model. Rounds propagate strong edges from marked objects and ephemeron
@@ -1797,9 +1781,8 @@ fixed parameters, readable extras and function copy before the current
 parameters. Debugger edits override only the corresponding original
 cells. The projection takes these edits as input and assumes a complete
 prefix of one plus the fixed count whenever the prefix is materialized.
-For an active source frame the snapshot appends its per-depth operand
-sequence after the frame's visible slots. The snapshot takes the
-filtered sequence as input.
+The snapshot also accepts an operand sequence after the frame's visible
+slots. The runtime keeps operands in registers, so it is always empty.
 A packed vararg table already occupies an ordinary binding.
 
 `caller_slots` counts direct same-thread C calls, removes at most that
@@ -1886,9 +1869,9 @@ covers `prototype_charge` and its use by `queue_prototype`.
 `offer_prototype` proves taking a saved row from an optional slot is
 equivalent to first discovery on the replay stack. Further offers from
 other closures or the parent leave the stack unchanged, whether the
-first charge is pending or already paid. Source clones share a lexical
-statement vector. Each decoded tree starts fresh and a child closure
-inherits its indexed origin. Weak owner handles reserve those addresses
+first charge is pending or already paid. Closures of one
+prototype share its origin key, and a child closure inherits its indexed
+origin. Weak owner handles reserve those addresses
 until the cycle ends. The source check covers these links, discovery
 and the snapshot walk. The proof assumes that shared prototype IDs
 supply the same row, all prototype tokens are disjoint from arena and
@@ -2129,8 +2112,8 @@ The loop model also proves deferred write-back equivalent to repeated
 writes to the same slot for every finite sequence of indices and total
 binary operation. It assumes a pre-resolved destination, no intervening
 observers and the same index sequence in both evaluations. It does not
-prove that the AST classifier rules out every observer. The source VM
-checks for a step budget, active hooks, a due GC step, call depth and
+prove that the bytecode classifier rules out every observer. The register
+VM checks for a step budget, active hooks, a due GC step, call depth and
 allocation fault injection before attempting this optimization. It can
 resolve certain local leaf calls and indexed stores. An indexed store
 can grow a table and fail. [Integer loop tests](../tests/integer_body.rs)
@@ -2138,7 +2121,7 @@ and [store tests](../tests/loop_stores.rs) compare selected cases with
 ordinary evaluation. The projection lemmas require one copy with no
 intermediate observers, reading either the index, an invariant input or
 the destination itself. The last case is idempotent. No lemma establishes
-that every AST selected by the optimizer meets these assumptions.
+that every loop selected by the optimizer meets these assumptions.
 Kani checks six operations against widened integer
 arithmetic followed by conversion to signed 64-bit values.
 
@@ -2154,23 +2137,10 @@ at a polling boundary preserves the result when execution resumes unchanged.
 The model assumes resolved addresses and values and no intermediate observers.
 It does not establish metatable guards or concrete storage correctness.
 
-Three further Kani harnesses in `src/integer_body.rs` check iteration
-conservation across the full unsigned residual range, one step of
-`run_batch` and a nine-term sum. The one-step check compares the result
-with `Source::eval` and verifies the next operand and termination. For
-commutative operators it also checks evaluation with swapped arguments.
-For multiplication, Kani checks both evaluation orders against their
-respective wrapping products. Verus proves in [host_resume.rs](host_resume.rs)
-that the checked `batch_products` predicate implies equality of those
-results for all signed 64-bit operands. The source checker compares the
-predicate and checks the call site. The harness does not execute the
-destination write. The checks leave AST selection
-and the effects of asynchronous process signals open.
-
 ## String transform batches
 
-Run `verus --crate-type lib verification/string_batch.rs`. The checker
-compares two executable helpers with [string_call.rs](../src/string_call.rs).
+Run `verus --crate-type lib verification/string_batch.rs`. The runtime
+counterpart is the string plan in [register_loop.rs](../src/register_loop.rs).
 
 - `repeat_overflow` in [stdlib.rs](../src/stdlib.rs) distinguishes a
   period product above the signed size limit from a result that exactly
@@ -2180,15 +2150,8 @@ compares two executable helpers with [string_call.rs](../src/string_call.rs).
   operations with the mathematical product, including nonpositive counts.
   The checker also pins the error call site. Allocation and the separate
   interpreter result-size cap are outside this check.
-- `transform_batch` takes a signed bit pattern for the number of remaining
-  visits after the current one. For every cap from 1 through 1,024 the
-  batch is nonempty and consumes the cap or leaves no further visits.
-  The sum of its length and its unsigned residual equals the original
-  residual plus one, even for a loop of 2^64 visits. The last index agrees
-  with the arithmetic progression modulo 2^64. The caller still performs
-  the final control advance.
-- `transform_needed` selects at most one transformation per nonempty
-  batch. The sequence model proves equivalence to repeated byte reversal
+- `collapse` shows that at most one transformation is needed per nonempty
+  batch. It proves equivalence to repeated byte reversal
   or repeated ASCII upper or lower conversion. Reversing twice restores
   every byte. Applying either case conversion twice has the same effect
   as applying it once.
@@ -2209,7 +2172,9 @@ charging after each visit. Given a positive cost, debt below a fixed
 threshold and a cap no greater than the first threshold-crossing visit,
 every proper prefix remains below the threshold. The source checker
 also compares the collector's `charge_count`. The composed `checked_batch`
-uses that count, the 1,024 limit and the actual control update. If the
+uses that count, the 1,024 limit and the remaining visits. The choice
+of transformation and the control update in the runtime are not compared
+with a kernel. The register loop tests exercise them. If the
 collector was already due, exactly one visit is admitted. If a batch
 stops short of 1,024 with visits remaining, the threshold has been met.
 The proof does not cover binding resolution,
@@ -2269,16 +2234,6 @@ proof finds the newest matching declaration or reports absence for any
 active binding stack. Construction of that stack, parsing, operator
 selection, float results, metamethod execution and refinement of the
 surrounding production dispatch remain open.
-
-
-For standalone closure serialization, the source-checked
-`capture_position` resolves the environment to parent upvalue zero.
-For every other identifier it agrees with the same lexical lookup
-on a synthetic parent whose non-environment names occupy successive
-registers. This assumes the same binding order and excludes cloning,
-sorting and hash table construction. Codegen regression tests compare
-serialized child prototypes byte for byte with those generated inside
-a real parent, including nested closures and shadowing of `_ENV`.
 
 `compile_indexed` proves that lowering an integer operation with a
 short constant index agrees with register-register source semantics.
@@ -2580,7 +2535,7 @@ enters the tail. The [register tests](../tests/register_loop.rs) compare
 budgeted and unbudgeted execution of stripped and unstripped chunks.
 Cases include open calls, varargs, constructors and debug hook access.
 
-The source and register evaluators can use `select_tail` for a native
+The register evaluator can use `select_tail` for a native
 `select` count or a suffix available in the borrowed tail.
 [selection.rs](selection.rs) checks the actual `select_offset` helper
 for every signed integer index. Given a tail equal to a suffix of the
@@ -2591,24 +2546,20 @@ out-of-range negative indices and unavailable prefixes require fallback.
 For hidden varargs, `extra_index` accepts exactly the normalized integer
 keys in 1 through the current argument count. `read_extra` proves the
 resulting slice access and selected element. `extra_count_key` recognizes
-only the single byte 0x6e. The guards link both lookup paths to these
+only the single byte 0x6e. The guards link the lookup path to these
 helpers after expression evaluation and key normalization. Float
 conversion and byte-storage identity are separate obligations.
 For named varargs, `vararg_count` checks the Lua 5.5 integer range
 before truncating the raw reads to the requested width. Every one-based
-index is within the declared count. `vararg_width` computes the number
-of destinations left after the fixed prefix, including zero. Even a
-discarded tail validates the raw count after evaluating that prefix.
+index is within the declared count.
 For open lists, `vararg_space` proves the one-million-slot limit for any
 given stack projection without a wrapping sum. The projection includes
 the reserved slot, each active function, saved register call offsets,
-hidden register argument prefixes and current registers or source
-bindings. Unrepresented native prefixes and source temporaries may
-reduce the true remaining space. The correspondence of these projected
+hidden register argument prefixes and current registers. Unrepresented
+native prefixes may reduce the true remaining space. The correspondence of these projected
 depths to the complete reference stack remains open.
-Source checks tie both evaluators
-to the live parameter slot and raw table lookup, including the lexical
-binding root. These checks do not prove `Rc` identity, GC scheduling,
+Source checks tie the register evaluator
+to the raw table lookup. These checks do not prove `Rc` identity, GC scheduling,
 the table implementation or allocation success.
 On the full native frame, `selector_prefix` includes the selector itself
 in the retained slot count. For every signed index and frame length it
@@ -3006,8 +2957,8 @@ then adjusts truncation towards zero for signed fractional values.
 The harness for frame transport preserves every unsigned count through
 signed slot storage and one advance with arbitrary step, including a
 zero installed after preparation by a debugger. The float harness compares
-all three binary64 slots after one such edit and advance. Both interpreters
-reload the three current slots before advancing. The source checker guards
+all three binary64 slots after one such edit and advance. The interpreter
+reloads the three current slots before advancing. The source checker guards
 the order and the bytecode writeback. The checks assume all three edited
 slots have the same numeric type and do not model callback execution. These
 checks use Kani's floating-point and cast semantics.
@@ -3058,7 +3009,7 @@ that the current arithmetic checks and abstract models can miss.
    conversion policies to the loop proofs. Account for arbitrary hook
    mutations of the live frame before advancing a numeric loop.
 
-End-to-end equivalence between source execution and generated bytecode
+End-to-end equivalence between source semantics and generated bytecode
 remains open, including side effects, error objects, yielded calls and
 multiple return values. Host callbacks and system libraries are outside
 these models.
@@ -3114,84 +3065,18 @@ The same file proves `evaluated_call` for any number of operands.
 If each collectable operand already occurs among the evaluation roots,
 scanning them again leaves membership unchanged. Restoring the expression
 mark removes arbitrary call temporaries in either implementation. The
-checker pins the source call entry, method and vararg rooting sites.
+checker pins the evaluated and debug call entries and their roots.
 The lemma assumes the operand coverage established by expression
 evaluation. Hook substitutions and retries still use the dispatch scan.
 `tests/lua/evaluated-call.lua` exercises a fresh receiver, a method
 returned by a metamethod, and a sparse open list under collection.
 It also checks replacing an outer target, receiver or return prefix
-from a nested call. This includes calls beneath parentheses or unary
-operators and calls before a fixed-width vararg expansion. During these
-calls the source path moves earlier operands to a reusable thread stack. The
-collector visits those slots instead of retaining stale copies. After
-the call the source path restores the edited operands and roots them.
-`nested_call_roots` proves membership while these cells are staged
-and after the successful call. Results are rooted before draining the
-edited prefix, while dispatch receives the prefix first. The proof
-derives the coverage condition of `evaluated_call` for this permutation
-and shows that restoring the expression mark recovers the caller roots.
-It models projected object identities, allowing aliases and duplicates.
-`operand_order` proves that pushing a prefix appends its cells in order
-only at the owning depth. Other depths retain their prior projections.
-`nested_operand_order` composes the outer call prefix with the evaluated
-left operands of a concatenation. The second suffix starts immediately
-after the first and pops independently. The concat-run fixture checks
-that nested writes change both a literal left operand and a run of
-earlier operands inside a call.
-`indexed_call_order` adds the temporary table used by a computed
-index after a constructor's pending fields and the enclosing call's
-prefix. Only copied operands require this extra slot. Direct local
-tables remain live in their own bindings. The source evaluator scans
-up to four levels for explicit calls before conservatively retaining
-the prefix. `explicit_call_visible` proves that a path to an explicit
-call in the projected expression graph cannot be missed, including paths
-longer than the lookahead. Parentheses and logical NOT wrappers
-are collapsed. Arithmetic, comparisons, indexing, other unary operations
-and concatenation also retain the prefix because they can invoke
-metamethods. This assumes the supplied child edges and prefix selection.
+from a nested call. Registers hold these operands, so the debugger edits
+the same cells that the pending instruction reads.
 `callback_reduction` proves that an edit below a pending CONCAT pair
 survives the reduction. Edits to either consumed operand cannot overwrite
 the returned result. This models one successful callback with separate
 argument copies and assumes the projected temporary layout.
-For one indexed store, `edited_field` proves that edits to the projected
-prefix return to the correct saved receiver and key, even when their
-values alias. Live lexical slots and immediate keys occupy no additional
-slots. A computed call key can precede the load of a captured table,
-while a wide literal key follows it. The source checker pins the selection
-and staging branches. The theorem assumes the register classification
-and excludes multiple destinations. `setter_copy` models a single
-store invoking a setter. It keeps a saved receiver, key and RHS in
-order, while the setter sees a separate copy with the final redirected
-receiver. Editing any of the three caller slots leaves those arguments
-intact. This assumes the supplied register and argument classification
-and excludes unused scratch cells and constant pool overflow.
-Multiple assignments retain copied destinations across later keys,
-the RHS and each setter. Conflicts protecting the same lexical slot
-share an index. `assignment_suffix` proves that a nested suffix can
-be discarded without losing an edit to a saved destination, and that
-discarding the whole assignment restores the prior prefix. A failed
-transfer snapshots the edited row before cleanup. This models one edit
-at a time and assumes the index and alias selection. The setter fixture
-covers nested assignments, shared conflict slots and a protected error.
-`argument_position` filters these slots by frame depth in order.
-`preserve_operands` appends the current depth's operands to the
-binding row at the first failed protected transfer. `nested_failure`
-proves that unwinding a second argument scope cannot duplicate the
-remaining prefix or replace the snapshot with a shorter one. The
-model projects binding contents and assumes the handler captures
-the activation. The evaluated-call fixture exercises restoration,
-writes and collection from an xpcall handler.
-`line_position` places them after ordinary bindings and before the
-hook window. The suffix belongs only to the activation that triggered
-the hook. Source line callbacks can edit a copied left operand, both
-inputs to a pairwise concatenation and the result before return. The
-fixture checks these three events on separate lines. This assumes
-the parser's supplied line boundaries. Uninitialized spare slots use
-nil and do not reproduce incidental stale values on a C stack.
-`source_temporary` composes their visibility with the adjacent hidden
-vararg suffix. The source guards pin movement and tracing. This does
-not prove which other source expressions require temporary registers.
-
 `bound_parameters` proves that restoring the caller prefix before tracing
 the current parameters keeps exactly their combined object membership.
 `retired_register` proves that a cleared argument is in the copied fixed
@@ -3717,7 +3602,7 @@ agree with every presence flag. Dead overrides are ignored. Live ones
 replace exactly one default stack with the reported stack and frame bytes.
 The model assumes accurate identity tokens and separate domains for short
 and long strings. It does not verify pointer provenance, set internals,
-source closure slot enumeration or the total returned to Lua by GC.
+closure slot enumeration or the total returned to Lua by GC.
 
 For resolved Lua closures, `account` models the collector's additional
 40 bytes per newly encountered upvalue. Every pointer slot contributes
@@ -4307,7 +4192,7 @@ The publication proof relates the concrete hash map insertion and
 removal to the model's override updates. Given checked indices, the
 source identity at the destination and preservation of the remaining
 cells, the proof connects the new row to the canonical heap and all
-existing frames. The checker guards the two backend writes and their
+existing frames. The checker guards the backend write and its
 publication order. Resolving names, compiling lexical frames and
 copy-on-write allocation still supply the row premises.
 
@@ -4403,55 +4288,27 @@ collection, the error return, and updates to a parent's captured cell.
 
 ## Indexed assignment conflicts
 
-For fixed result lists, `fixed_value` compares the source-linked
-`vararg_width` and `adjusted_arity` kernels. Up to 254 destinations,
+For fixed result lists, `fixed_value` uses the source-linked
+`adjusted_arity` kernel. Up to 254 destinations,
 the one-based count fits the CALL or VARARG operand, including a
 discarded suffix. `commit_suffix` checks arbitrary aliases and a possible
 interrupted reverse store loop. For any selected destination the first
 matching index in the completed suffix wins, or its original value
 survives. The model assumes evaluated scalar prefixes, tail results
 and resolved targets. It treats nil as zero and excludes callback
-writes to other locations. Source guards check the assignment loops
+writes to other locations. Source guards check the emitted store loops
 and nil fill. The regression fixture covers mutable earlier results,
 weak collection, parenthesized calls and failing setters.
 
 `edited_store` projects one setter edit onto any adjusted RHS slot.
 The copied argument of the current setter is unaffected. Only an earlier
-index can still observe the change. Guards check operand staging across
-the callback and the register view for SET instructions. This model
-assumes a resolved slot number. `staged_alias` uses the production
-`push_pending` body and checks that conflicting operands referring to one
-temporary see the same update after an arbitrary nested suffix is removed.
-Both the active depth and the earlier prefix are preserved. Guards cover
-call-owned key positions and relocatable simple keys. Arbitrary debugger
-layouts and the ordering of complex expression temporaries are outside
-the proof.
-
-The declaration projection in [assignment.rs](assignment.rs) distinguishes
-the receiver before initialization, the one checked after the RHS and
-the one selected after a successful lookup. These identities may
-differ due to callbacks. The source-linked `save_environment` decision
-keeps the initial receiver for captured keys longer than 40 bytes
-or outside the first 256 constants. `cached_receiver` projects each
-literal to its identity and checks that subsequent aliases cannot shift
-the first matching index across the SETTABUP threshold. Local receivers
-remain live at every index. Source checks guard pool construction, lookup,
-fresh indexed reads and subsequent stores. The projection assumes a
-successfully lowered body, a token count bounding its distinct constants,
-and correct equality for byte keys. The model treats each callback result
-as an input. Same-line siblings and repeated closure creation exercise the
-statement-vector identity used by the source cache.
-
-`global_start` checks reverse selection of a declaration destination
-from its saved prefix. `declaration_slots` proves the fresh lookup uses
-scratch space above all still-pending values, including a captured wide
-key with two scratch slots. It assumes the computed widths and sufficient
-room for the register list, and does not model spare stack contents.
-Regression cases edit a saved receiver and key in the initializer and
-a pending value from both lookup and setter callbacks.
+index can still observe the change. Guards check the register view for SET
+instructions. This model assumes a resolved slot number. Arbitrary
+debugger layouts and the ordering of complex expression temporaries are
+outside the proof.
 
 `integer_key` checks the exact signed range and index used by SETI and
-GETI. Guards check the source register projection and constructor lowering.
+GETI. Guards check constant selection and store lowering.
 The proof takes the already-folded integer as input. A regression retains
 a separate temporary for a numerically equal floating-point key.
 
@@ -4459,28 +4316,16 @@ a separate temporary for a numerically equal floating-point key.
 its final register exactly when every preceding known predicate selects
 its right operand. Unknown predicates conservatively stop the optimization.
 The proof assumes the truth classification of each pure prefix. Guards
-link the key classifier to both interpreters. Regression cases inspect
+link the key classifier to the compiler. Regression cases inspect
 the emitted stores and check that changing a live key can release its
 old value before a collection.
 
-[The assignment model](assignment.rs) verifies the production
-`assignment_conflict` decision. It projects local cell identity to
-address equality and captured names to their text. For distinct local
-registers and a capture table with unique names, the source decision
-agrees with the compiler's same-register or same-upvalue test. This
-still holds when different upvalues alias one cell. In
-`x.field, y = value, table`, if x and y are different joined captures,
-the field store reaches the newly assigned table. For the same capture
-the compiler saves the original table. The checker guards both operand
-positions and the four compiler cases. This result assumes lexical
-resolution and excludes metamethod effects.
-
-The verified compiler helper `rewrite_conflict` separately redirects
+[The assignment model](assignment.rs) verifies the compiler helper
+`rewrite_conflict` for the four overlapping register and upvalue cases.
+Different upvalues that alias one cell do not conflict. The helper redirects
 the table register, key register or both and leaves constant operands
 untouched. An upvalue conflict redirects the table to a saved register
-while preserving its string key. The `indexed` proof compares both
-executable decisions given the resolved locations, including frozen
-temporaries beyond the local register range. A loop model derives that
+while preserving its string key. A loop model derives that
 all affected earlier targets share one temporary and request a copy
 exactly when some operand conflicts. The checker guards the compiler
 iteration and emission sites.
@@ -4636,42 +4481,6 @@ preserves old entries on successful moves and the original allocation
 on refusal. This harness checks handle stability and publication
 under those assumptions. The separate allocator tests use the full
 40-entry inline array and the actual Lua allocator interface.
-
-### Lexical close markers
-
-The [thread model](host_threads.rs) checks the cursor used when
-`detach_scope` walks the leaving suffix of a lexical scope. Given distinct
-binding cells and a strictly ordered subsequence of close positions, the
-cursor starts at zero, consumes a marker exactly at its position and
-ends with none left. The separate heap lemma models a fresh cell per
-copied binding. Debugger writes and writes through the original capture
-then affect different cells. The source guard checks binding creation, registration,
-the saved depth, the backward jump and the detachment loop. Given a
-fresh slot, a successful bind with or without a marker preserves distinct
-identities and strictly increasing marker positions. Further declarations
-preserve a saved cursor. At a backward jump the split at that cursor gives
-valid marker ranges for the retained prefix and leaving suffix. See
-[backward-close.lua](../tests/lua/backward-close.lua) for shadowing across
-repeated jumps. The ordered-PC model assumes one checkpoint per binding after
-the first label and the standard partition contract for the target PC.
-It checks uniqueness of the split, the suffix length used to rewind,
-and preservation of earlier declaration checkpoints. Appending
-a PC at least as large as its predecessor preserves the ordering. Deriving
-those input invariants from arbitrary control flow, allocation failure
-and dynamic borrow checks remain open.
-
-Multiple names in a declaration share the same PC and saved depth.
-Only group starts can be chosen by the lower-bound search. A later name
-in the declaration can follow a close marker even though both names
-saved the pre-declaration depth. The [regression](../tests/lua/backward-group.lua)
-puts a close marker before two names with the same spelling.
-
-The [shadowing model](shadow.rs) projects an arbitrary name to its
-optional slot identity. All snapshots for a declaration see the original
-map. It models reverse removal for any number of repeated names and
-the two map updates for a present or absent outer slot. It assumes
-successful binding and storage, and leaves the contents of the cells
-to the separate heap model.
 
 ### Gregorian calendar arithmetic
 

@@ -702,7 +702,7 @@ impl Lua {
         {
             return Ok(values);
         }
-        let id = self.guest_function(None)?;
+        let id = self.guest_function()?;
         // As in Lua, keep both strings alive through the iterator closure.
         self.callback_slots.insert(
             id,

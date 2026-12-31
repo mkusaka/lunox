@@ -144,7 +144,7 @@ to handle the replacement.
 all eight combinations of ordinary or coroutine execution, normal
 return or failure, and callable or non-callable nil. It checks the
 handler count and the error observed by the outer resource through
-source execution and serialized bytecode. The same script passes
+text and serialized bytecode. The same script passes
 Lua 5.5.1.
 
 ## Comparing ordinary and resumable xpcall
@@ -340,8 +340,7 @@ VM constructs those snapshots or that guest execution terminates.
 
 ### Close argument count
 
-The production `close_arguments` helper is shared by source execution,
-bytecode dispatch and suspended error recovery. It distinguishes an
+The production `close_arguments` helper is shared by bytecode dispatch and suspended error recovery. It distinguishes an
 absent second argument from an explicit nil. The Verus pending traces
 pass exactly one value on ordinary close. The protected trace passes
 the resource and current error. The runtime regression checks the vararg
@@ -407,16 +406,7 @@ reversed suffix of close slots. The equal-level jump selects none.
 The model starts at an empty local close stack. It may log bindings
 before the first label, which lie below every possible target and never
 enter the selected suffix. The body checker guards the compiler's level
-count, CLOSE emission and the evaluator's logging and restoration sites.
+count and CLOSE emission. The binding log states the source semantics.
 The proof uses the lower-bound contract of partition_point and models
 the flattened block. It excludes parsing, statement side effects and
 execution of callback bodies.
-
-[Binding restoration](fragments/shadow.rs) composes that same cut and
-close order with pointwise lookup of an arbitrary name after successful
-unwind. It models the environment as cell identities. Multiple names in
-one declaration see the same pre-statement map, even when a name is
-repeated. Reverse replay of the removed suffix restores exactly the last
-binding before the target or the ambient binding if none exists. The
-argument allows aliases and mutations to cell contents. A failed unwind
-leaves the block before replay and is outside this postcondition.
