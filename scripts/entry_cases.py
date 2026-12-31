@@ -51,7 +51,8 @@ CASES = [
         cat out"""),
     ("full-stdout", PLAIN, """"$1" -e 'print(1)' >/dev/full"""),
     # eprintln panics here. The unwind has to stop before the C caller.
-    ("panic", PLAIN, """"$1" -e 'error(1)' 2>/dev/full"""),
+    ("panic", PLAIN, """"$1" -e 'error(1)' 2>/dev/full; [ $? = 101 ]
+        echo "caught $?" """),
     ("broken-pipe", LUA, """"$1" -e 'for i = 1, 1e5 do print(i) end' | head -n 1
         echo "${PIPESTATUS[0]}" """),
     ("native-host-exit", PLAIN,
