@@ -621,4 +621,14 @@ proof fn more_roots(small:Heap<Object>,big:Heap<Object>)
     reachable_least(small);
     assert(closed(small,reachable(big)));
 }
+
+// A refused finalizer attempt returns its batch to the deferred lane. Every
+// later mark keeps those objects until an attempt succeeds.
+proof fn deferred_survive<H:Graph>(before:&H,after:&H,marked:Set<Object>,dead:Seq<usize>,x:Object)
+    requires collected(before,after,marked,dead), before.lane_roots(Lane::Deferred).contains(x),
+    ensures marked.contains(x),
+{
+    assert(roots(before).contains(x));
+    reachable_least(graph(before,roots(before)));
+}
 }

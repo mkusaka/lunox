@@ -5032,7 +5032,9 @@ finalization loses its registration and survives that cycle.
 `stays_dead` is a statement about a model of the mutator: if code running
 between sweep slices links only what it could reach or has allocated, no
 unreachable object becomes reachable again. `more_roots` shows that the
-old set of a minor cycle only adds survivors.
+old set of a minor cycle only adds survivors. `deferred_survive` shows
+that a batch whose finalizers were refused memory stays marked through the
+deferred lane.
 
 The assumptions are the four contracts of `Collectable`: `lane` reports
 all roots of its lane, `scan` all edges of one object, `separate`
