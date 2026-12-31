@@ -824,6 +824,17 @@ fn native_call_full(depth: usize, pending: usize) -> bool {
     depth >= NATIVE_LIMIT - 1 || pending >= NATIVE_LIMIT - 1 - depth
 }
 
+// A message handler entered after an overflow can still make protected
+// calls until the error-handling reserve is exhausted.
+#[inline]
+fn protected_native_error(depth: usize, pending: usize) -> Option<&'static str> {
+    match depth.saturating_add(pending).saturating_add(1) {
+        NATIVE_LIMIT => Some("C stack overflow"),
+        depth if depth >= NATIVE_LIMIT / 10 * 11 => Some("error in error handling"),
+        _ => None,
+    }
+}
+
 #[cfg(all(feature = "c-host", target_os = "linux"))]
 fn library_worker_limit(libraries: usize) -> usize {
     let live = libraries.min(NATIVE_LIMIT);
@@ -2927,6 +2938,22 @@ impl Lua {
             self.failed_normal_close(message);
         }
         result
+    }
+
+    fn library_metamethod(
+        &mut self,
+        target: Value,
+        args: Values,
+        event: &'static str,
+        transfer: bool,
+    ) -> Result<Value> {
+        // Named dispatch charges the native call. Track the live library
+        // frame separately so it can use the mixed worker stack budget.
+        self.library_dispatches += 1;
+        let result =
+            self.invoke_named_with_transfer(target, args, Some((event, "metamethod")), transfer);
+        self.library_dispatches -= 1;
+        Ok(result?.into_iter().next().unwrap_or(Value::Nil))
     }
 
     fn call_named(
@@ -5193,8 +5220,8 @@ impl Lua {
         } else {
             None
         };
-        if self.native_depth + 1 >= NATIVE_LIMIT {
-            return Ok(vec![Value::Bool(false), bytes("C stack overflow")]);
+        if let Some(error) = protected_native_error(self.native_depth, 0) {
+            return Ok(vec![Value::Bool(false), bytes(error)]);
         }
         let previous_trace = self.debug_state.failed.take();
         self.debug_state.failed = handler.as_ref().map(|_| Vec::new());

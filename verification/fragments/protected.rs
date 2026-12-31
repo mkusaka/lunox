@@ -455,9 +455,9 @@ enum DeepDispatchHandler {
     Projected(usize),
 }
 
-// Named calls still marked in the failed heap stack were removed from
-// the live base depth by run_protected_stack. Reintroduce them just for
-// the handler, then give the unwinding closers the original counter.
+// Named calls and charged pairs records still marked in the failed
+// heap stack were removed by run_protected_stack. Restore just those
+// charges for the handler, then unwind with the original counter.
 fn deep_dispatch_handler(
     direct: &mut usize, markers: &[bool], frame_overflow: bool,
     pending_error: bool, close_handler: bool,

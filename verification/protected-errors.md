@@ -198,7 +198,9 @@ for every machine-sized starting depth. Lua's native entry at depth 200
 raises overflow before executing the handler. Depth 201 receives that
 error and depth 220 ends recovery. Starting from depth 3 therefore
 allows 196 regular calls and 19 reserve calls. The reserve also covers
-a handler that fails on overflow itself.
+a handler that fails on overflow itself. The protected-call admission
+check uses the same levels, including any pending native dispatch
+charges. Its arithmetic proof covers every machine-sized input.
 
 Before the first attempt, `guarded_retry` consumes the pending object,
 including an explicit nil. Only an absent object needs a diagnostic.

@@ -323,16 +323,17 @@ verus! {
         begin_guarded(vm_depth, limit)
     }
 
-    // A protected native call owns the separate charge. At 199 it
-    // refuses entry even if the current VM depth has room.
+    // A protected native call owns the separate charge. An attempt
+    // to enter level 200 throws; levels 201 through 219 are reserved.
     fn begin_protected_native(native_depth: usize) -> (entered: Option<usize>)
         requires native_depth < usize::MAX,
         ensures
-            entered.is_some() == (native_depth + 1 < NATIVE_LIMIT),
+            entered.is_some() == (native_depth + 1 != NATIVE_LIMIT && native_depth + 1 < 220),
             entered.is_some() ==> entered.unwrap() == native_depth + 1
-                && entered.unwrap() < NATIVE_LIMIT,
+                && entered.unwrap() < 220,
     {
-        if native_depth + 1 >= NATIVE_LIMIT { None } else { Some(native_depth + 1) }
+        let next = native_depth + 1;
+        if next == NATIVE_LIMIT || next >= NATIVE_LIMIT / 10 * 11 { None } else { Some(next) }
     }
 
     fn stack_target(top: usize, n: usize, capacity: usize) -> (result: Option<usize>)

@@ -53,6 +53,7 @@ KERNELS = [
     ("vm", "fragments/bootstrap", "stream_binding"),
     ("storage", "deferred", "fast_placement"),
     ("diagnostics", "fragments/retry", "next_handler_depth"),
+    ("vm", "fragments/retry", "protected_native_error"),
     ("bytevm", "fragments/live_close", "rebind_closers"),
     ("symbols", "writer", "writes_register"),
     ("symbols", "writer", "writer_step"),
@@ -5921,13 +5922,31 @@ impl HostStrings {
                         handler.map(ProtectedHandler::Value),
                         None,
                     ));
+                    if let Some(error) = overflow {
+                        // A yieldable protection boundary catches the stack
+                        // overflow through lua_resume, which restores the
+                        // resumer's depth before continuing the coroutine.
+                        return Err(error.into());
+                    }
                     action = ByteExit::TailCall(target, args.collect());"""
+        protect_admission = """                    let overflow =
+                        super::protected_native_error(self.native_depth, self.sync_dispatches);
+                    if let Some(error) = overflow
+                        && (self.threads.yield_depth != Some(self.depth + 1)
+                            || stack.len() == limit)
+                    {
+                        stack.push(Activation::Forward);
+                        action = ByteExit::Return(vec![Value::Bool(false), bytes(error)]);
+                        continue;
+                    }"""
         charge_protect = """                    self.native_depth += 1;
                     if let Some(f) = &handler {
                         self.roots.value(f);
                     }"""
-        if (rust.count(charge_protect) != 1 or rust.count(protect) != 1
-                or not rust.index(charge_protect) < rust.index(protect) < rust.index(recover)):
+        if (rust.count(protect_admission) != 1
+                or rust.count(charge_protect) != 1 or rust.count(protect) != 1
+                or not rust.index(protect_admission) < rust.index(charge_protect)
+                    < rust.index(protect) < rust.index(recover)):
             raise ValueError("review Lua protection as a native depth owner")
         if (any(rust.count(piece) != 1 for piece in (park, nested_yield, close_return))
                 or rust.count("self.threads.peer_callee = ") != 1
@@ -6127,7 +6146,11 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
         let dispatches = self.sync_dispatches;
         self.sync_dispatches += stack
             .iter()
-            .filter(|entry| matches!(entry, Activation::Lua(frame) if frame.native_dispatch))
+            .filter(|entry| match entry {
+                Activation::Lua(frame) => frame.native_dispatch,
+                Activation::Pairs(row) => row.1,
+                _ => false,
+            })
             .count();
         if let Err(message) = &result
             && message == STACK_OVERFLOW
@@ -6158,7 +6181,7 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
         if (any(vm.count(piece) != 1 for piece in (direct_dispatch, folded_dispatch, error_close))
                 or rust.count(sync_unwind) != 1 or rust.count(deep_dispatch) != 1
                 or rust.count("self.with_dispatch_depth(|vm| vm.resume_with_depth(id, args, remote_main))") != 1
-                or rust.count("if super::native_call_full(self.native_depth, self.sync_dispatches) {") != 3):
+                or rust.count("super::native_call_full(self.native_depth, self.sync_dispatches)") != 2):
             raise ValueError("review synchronous dispatch admission, transfer and failure cleanup")
         if (any(rust.count(piece) != 1 for piece in (enter_dispatch, leave_dispatch))
                 or vm.count("const NATIVE_LIMIT: usize = 200;") != 1
@@ -6729,13 +6752,32 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
         }
         result
     }"""
+        library_metamethod = """    fn library_metamethod(
+        &mut self,
+        target: Value,
+        args: Values,
+        event: &'static str,
+        transfer: bool,
+    ) -> Result<Value> {
+        // Named dispatch charges the native call. Track the live library
+        // frame separately so it can use the mixed worker stack budget.
+        self.library_dispatches += 1;
+        let result =
+            self.invoke_named_with_transfer(target, args, Some((event, "metamethod")), transfer);
+        self.library_dispatches -= 1;
+        Ok(result?.into_iter().next().unwrap_or(Value::Nil))
+    }"""
         gmatch = (ROOT / "src/gmatch.rs").read_text(encoding="utf8")
         table = (ROOT / "src/table.rs").read_text(encoding="utf8")
         if (vm.count(library_transfer) != 1
+                or vm.count(library_metamethod) != 1
                 or vm.count("self.native_library_transfer(target, operands, live.is_some())") != 1
                 or gmatch.count("vm.native_library_transfer(target, captures, true)?") != 1
+                or gmatch.count("vm.library_metamethod(function, args, event, true)") != 1
                 or table.count("self.native_library_transfer(cmp.clone(), vec![a.clone(), b.clone()], true)?") != 1
-                or table.count("self.native_library_transfer(cmp, vec![left, right], true)") != 1):
+                or table.count("self.native_library_transfer(cmp, vec![left, right], true)") != 1
+                or table.count("self.library_metamethod(function, args, event, true)") != 1
+                or table.count("self.library_metamethod(function, arguments, event, false)") != 1):
             raise ValueError("review native library callback charge and repayment")
         pairs = """    fn native_pairs(&mut self, mut args: Values, caller: Option<gc::Mark>) -> Result<Values> {
         let first = args[0].clone();
@@ -6973,8 +7015,8 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
             low=(uintptr_t)base;
             high=low+size;
         }"""
-        native_cutoff = """        if self.native_depth + 1 >= NATIVE_LIMIT {
-            return Ok(vec![Value::Bool(false), bytes("C stack overflow")]);
+        native_cutoff = """        if let Some(error) = protected_native_error(self.native_depth, 0) {
+            return Ok(vec![Value::Bool(false), bytes(error)]);
         }
         let previous_trace = self.debug_state.failed.take();
         self.debug_state.failed = handler.as_ref().map(|_| Vec::new());
@@ -9629,7 +9671,12 @@ let library = matches!(
             | "math.min"
             | "math.max"
             | "tostring"
+            | "table.concat"
+            | "table.insert"
+            | "table.move"
+            | "table.remove"
             | "table.sort"
+            | "table.unpack"
             | "string.gsub"
     )
 );

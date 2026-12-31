@@ -860,7 +860,11 @@ impl Lua {
         let dispatches = self.sync_dispatches;
         self.sync_dispatches += stack
             .iter()
-            .filter(|entry| matches!(entry, Activation::Lua(frame) if frame.native_dispatch))
+            .filter(|entry| match entry {
+                Activation::Lua(frame) => frame.native_dispatch,
+                Activation::Pairs(row) => row.1,
+                _ => false,
+            })
             .count();
         if let Err(message) = &result
             && message == STACK_OVERFLOW
@@ -1170,10 +1174,14 @@ impl Lua {
                     let mut args = args.into_iter();
                     let target = args.next().ok_or("function expected")?;
                     let handler = if name == "xpcall" { args.next() } else { None };
-                    if super::native_call_full(self.native_depth, self.sync_dispatches) {
+                    let overflow =
+                        super::protected_native_error(self.native_depth, self.sync_dispatches);
+                    if let Some(error) = overflow
+                        && (self.threads.yield_depth != Some(self.depth + 1)
+                            || stack.len() == limit)
+                    {
                         stack.push(Activation::Forward);
-                        action =
-                            ByteExit::Return(vec![Value::Bool(false), bytes("C stack overflow")]);
+                        action = ByteExit::Return(vec![Value::Bool(false), bytes(error)]);
                         continue;
                     }
                     self.native_depth += 1;
@@ -1212,6 +1220,12 @@ impl Lua {
                         handler.map(ProtectedHandler::Value),
                         None,
                     ));
+                    if let Some(error) = overflow {
+                        // A yieldable protection boundary catches the stack
+                        // overflow through lua_resume, which restores the
+                        // resumer's depth before continuing the coroutine.
+                        return Err(error.into());
+                    }
                     action = ByteExit::TailCall(target, args.collect());
                     continue;
                 }
@@ -1304,7 +1318,12 @@ impl Lua {
                                     | "math.min"
                                     | "math.max"
                                     | "tostring"
+                                    | "table.concat"
+                                    | "table.insert"
+                                    | "table.move"
+                                    | "table.remove"
                                     | "table.sort"
+                                    | "table.unpack"
                                     | "string.gsub"
                             )
                         );

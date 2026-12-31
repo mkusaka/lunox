@@ -647,10 +647,9 @@ impl Lua {
         };
         row.expose(self);
         let mark = self.roots.mark();
-        let result =
-            self.invoke_named_with_transfer(function, args, Some((event, "metamethod")), true);
+        let result = self.library_metamethod(function, args, event, true);
         self.roots.restore(mark);
-        Ok(at(&result?, 0))
+        result
     }
 
     fn sequence_row_length(&mut self, row: &mut SequenceRow) -> Result<i64> {
@@ -876,9 +875,10 @@ impl Lua {
         operation: super::meta::Operation,
         buffer: bool,
     ) -> Result<Value> {
-        if let super::meta::Operation::Ready(value) = operation {
-            return Ok(value);
-        }
+        let (function, arguments, event) = match operation {
+            super::meta::Operation::Ready(value) => return Ok(value),
+            super::meta::Operation::Call(function, args, event) => (function, args, event),
+        };
         if slots.args.is_none()
             && let Some(frame) = self.debug_state.locals.last()
         {
@@ -898,7 +898,7 @@ impl Lua {
             slots.buffer = true;
         }
         let mark = self.roots.mark();
-        let result = operation.finish(self);
+        let result = self.library_metamethod(function, arguments, event, false);
         if let Some(cells) = &slots.args {
             for (value, (_, cell)) in args.iter_mut().zip(cells.iter()) {
                 *value = cell.borrow().clone();

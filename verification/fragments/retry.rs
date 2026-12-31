@@ -6,6 +6,19 @@ use vstd::prelude::*;
 verus! {
 const NATIVE_LIMIT: usize = 200;
 
+    fn protected_native_error(depth: usize, pending: usize) -> (out: Option<&'static str>)
+        ensures
+            out.is_some() == (depth + pending + 1 == 200 || depth + pending + 1 >= 220),
+    {
+        // START RUST
+        match depth.saturating_add(pending).saturating_add(1) {
+            NATIVE_LIMIT => Some("C stack overflow"),
+            depth if depth >= NATIVE_LIMIT / 10 * 11 => Some("error in error handling"),
+            _ => None,
+        }
+        // END RUST
+    }
+
 spec fn capacity(d:int) -> int {
     if d<200 {218-d} else if d<219 {219-d} else {0}
 }

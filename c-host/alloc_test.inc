@@ -5455,8 +5455,18 @@ static void check_mixed_peer_limit(lua_State *L) {
 
     const char *closure_libraries[] = {
         "string.gsub('a','.',mixed_closure)",
+        "string.gsub('a','.',indexed)",
         "table.sort({2,1},mixed_closure)",
+        "table.sort({ordered,ordered})",
+        "table.sort(sized)",
+        "table.concat(indexed,'',1,1)",
+        "table.insert(sized,1)",
+        "table.move(indexed,1,1,1,{})",
+        "table.move({1},1,1,1,assignable)",
+        "table.remove(sized)",
+        "table.unpack(indexed,1,1)",
         "math.min(ordered,ordered)",
+        "math.max(ordered,ordered)",
         "step(indexed,0)",
         "pairs(paired)",
     };
@@ -5469,9 +5479,11 @@ static void check_mixed_peer_limit(lua_State *L) {
         "function mixed_closure()"
         " mixed_entries=mixed_entries+1; mixed_live=mixed_live+1;"
         " local guard <close> = setmetatable({id=mixed_entries},close_mt);"
-        " mixed_peer() end;"
+        " mixed_peer(); return 0 end;"
         "local ordered=setmetatable({},{__lt=mixed_closure});"
         "local indexed=setmetatable({},{__index=mixed_closure});"
+        "local sized=setmetatable({},{__len=mixed_closure});"
+        "local assignable=setmetatable({},{__newindex=mixed_closure});"
         "local step=ipairs(indexed);"
         "local paired=setmetatable({},{__pairs=mixed_closure});";
     for (int protected=0;protected<2;++protected) {

@@ -50,10 +50,27 @@ The differential corpus exercises direct recursion in sort and math
 comparisons, protected recursion inside library callbacks, and a blocked
 yield caught by the innermost protection boundary. The iterator and library
 error cases edit native slots, collect during the handler, and check that
-weak references clear after recovery. The admission model in
+weak references clear after recovery. For table sequence metamethods,
+the resumed `xpcall` handler observes the failing native call depth
+while the table function's frame is still visible. The admission model in
 `verification/handler_frames.rs` checks the saved runner flag and result
 propagation. Physical worker stack usage and arbitrary combinations of
 nested callbacks remain open.
+
+In a resumed coroutine, recovery from recursive `pcall` overflow within
+`__pairs` restores the resumer's native depth. If the method then throws,
+the outer `xpcall` handler can enter 195 recursive protected calls, or
+193 when the method throws before an inner recovery. When recursive
+`__pairs` calls themselves overflow, the handler can enter 18 more
+`pcall` calls before receiving `error in error handling`. This holds in
+both the main thread and a coroutine.
+
+The standalone VM still reaches its interpreter recursion limit early
+when a synchronous callback calls the same library again. For example,
+with a replacement function `replace` that increments a counter and
+calls `string.gsub("a", ".", replace)`, the outer call
+`pcall(string.gsub, "a", ".", replace)` reports `C stack overflow` after
+20 replacements in Lunox and 196 in Lua 5.5.1.
 
 For `load(reader)`, the first callback consumes one native level in both
 text and binary mode. Later text refills still differ. Count successful

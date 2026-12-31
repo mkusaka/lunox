@@ -4071,7 +4071,11 @@ trace. Charge-eligible records are ordered by the activation stack.
 Parked records form a prefix and each remaining record owns one native
 level. Returning through the top paid record repays that record alone.
 Coroutine recovery parks all existing records before starting a recovery
-close or discarding a failed suffix. Synchronous recovery clears each
+close or discarding a failed suffix. The checker also pins the
+interpreter's admission failure path. A yieldable Lua protection
+boundary installs its record before returning a native stack overflow
+to coroutine recovery, provided there is room for that record.
+Synchronous recovery clears each
 charged Lua dispatch above the catching protection and preserves the
 earlier owners. The handler's normal-close supplement counts only closes
 whose frames lack a dispatch charge. Yield and unhandled failure restore
@@ -4089,7 +4093,9 @@ accounting.
 
 When a deep synchronous call fails after returning from the protected
 heap runner, the handler sees the caller's direct counter plus the
-remaining named Lua dispatches. The overflow reserve still handles its
+remaining named Lua dispatches and charged `pairs` activations.
+Protected calls made by the handler can use the native overflow reserve.
+The heap overflow reserve still handles its
 original eligible case. Other failures enter the projected handler path
 only when a heap marker contributed a level. The caller's original
 direct counter is restored before the close fold starts. Marker validity

@@ -385,13 +385,7 @@ impl Lua {
                         match vm.lookup_op(target, key)? {
                             Operation::Ready(value) => Ok(value),
                             Operation::Call(function, args, event) => {
-                                let values = vm.invoke_named_with_transfer(
-                                    function,
-                                    args,
-                                    Some((event, "metamethod")),
-                                    true,
-                                )?;
-                                Ok(values.into_iter().next().unwrap_or(Value::Nil))
+                                vm.library_metamethod(function, args, event, true)
                             }
                         }
                     } else {
