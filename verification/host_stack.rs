@@ -88,7 +88,8 @@ verus! {
     }
 
     // The predicates over dispatch tables and live frames project the
-    // function classifications in host_worker_call_limit.
+    // function classifications in host_worker_call_limit. Library functions
+    // exposed through negative handles count as lua_closure here.
     fn host_worker_call_limit(
         vm_depth: usize, native_depth: usize, is_function: bool, peer_enabled: bool,
         callback: bool, lua_closure: bool, frames: &[bool],

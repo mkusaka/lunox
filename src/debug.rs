@@ -776,10 +776,10 @@ impl Lua {
             let result = if external {
                 self.host_hook(self.debug_state.hook_token, args)
             } else {
-                self.call_named(f, args, Some(("?", "hook")))
+                self.with_native_call(|vm| vm.call_named(f, args, Some(("?", "hook"))))
             };
             #[cfg(not(feature = "c-host"))]
-            let result = self.call_named(f, args, Some(("?", "hook")));
+            let result = self.with_native_call(|vm| vm.call_named(f, args, Some(("?", "hook"))));
             if let Some(mark) = extra {
                 self.debug_state.hook_window = None;
                 self.roots.restore(mark);
@@ -2292,6 +2292,35 @@ fn hooks_trace_control_flow_and_preserve_active_frames() -> Result<()> {
 }
 
 #[cfg(test)]
+#[test]
+fn lua_hooks_consume_one_native_level() -> Result<()> {
+    let source = br#"
+local function count(run)
+    local n=0
+    local function rec() n=n+1; string.gsub('a','.',rec) end
+    local ok,e=pcall(run,rec)
+    assert(not ok and tostring(e):find('C stack overflow'))
+    return n
+end
+assert(count(function(rec) rec() end)==197)
+assert(count(function(rec)
+    local err
+    debug.sethook(function()
+        debug.sethook()
+        local _
+        _,err=pcall(rec)
+    end,'l')
+    local x=1
+    debug.sethook()
+    error(err,0)
+end)==195)
+"#;
+    Lua::new_command().run(source)?;
+    let proto = crate::codegen::compile_chunk(source, b"=hook-depth")?;
+    Lua::new_command().run_bytecode(&crate::chunk::dump(&proto, false)?)?;
+    Ok(())
+}
+
 #[test]
 fn hooks_count_progress_and_disable_without_recursion() -> Result<()> {
     let source = br#"
