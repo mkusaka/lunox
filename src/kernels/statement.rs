@@ -612,8 +612,8 @@ pub(crate) fn merge_nil(g: &mut Generator<'_>, pc: usize) -> Result<()> {
     ensures out.is_ok() ==> entered(old(g)@, final(g)@) && housed(old(g)@, final(g)@)
         && steps(old(g)@, final(g)@, one(*stmt, old(g)@.scope))
         && (*stmt is Local || *stmt is Assign ==> final(g)@.exits == old(g)@.exits),
+    decreases stmt, 5int,
 ))]
-#[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)]
 pub(crate) fn statement(g: &mut Generator<'_>, stmt: &Stmt) -> Result<()> {
     // Not proved unreachable: lowering outside the kernels moves `top`. Every
     // generated and upstream source compiles without reaching it.
@@ -681,8 +681,8 @@ pub(crate) fn statement(g: &mut Generator<'_>, stmt: &Stmt) -> Result<()> {
         && (empty_block(*body) ==> final(g)@ == old(g)@)
         && (!declares_label(body@) ==>
             steps(old(g)@, final(g)@, upto(body@, old(g)@.scope, body@.len() as int))),
+    decreases body, 1int,
 ))]
-#[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)]
 pub(crate) fn statements(g: &mut Generator<'_>, body: &Block, repeat: bool) -> Result<()> {
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost first = g@; }
@@ -766,8 +766,8 @@ pub(crate) fn statements(g: &mut Generator<'_>, body: &Block, repeat: bool) -> R
     ensures out.is_ok() ==> widened(old(g)@, final(g)@)
         && runs(old(g)@, final(g)@, block_meaning(*body, old(g)@.scope))
         && (empty_block(*body) ==> final(g)@ == old(g)@),
+    decreases body, 2int,
 ))]
-#[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)]
 pub(crate) fn scope(g: &mut Generator<'_>, body: &Block) -> Result<()> {
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost start = g@; }
@@ -839,9 +839,9 @@ pub(crate) fn parameter_slots(params: &[String]) -> Vec<(String, usize)> {
     requires sane(old(g)@),
     ensures out.is_ok() ==> grows(old(g)@, final(g)@)
         && forall |n: nat| runs(old(g)@, final(g)@, #[trigger] left_loop(*test, *body, old(g)@.scope, n)),
+    decreases body, 4int,
 ))]
 #[inline(never)]
-#[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)]
 pub(crate) fn while_loop(g: &mut Generator<'_>, test: &Expr, body: &Block) -> Result<()> {
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost start = g@; }
@@ -918,8 +918,8 @@ impl Generator<'_> {
     requires sane(old(g)@),
     ensures out.is_ok() ==> widened(old(g)@, final(g)@)
         && forall |n: nat| runs(old(g)@, final(g)@, #[trigger] looped(*test, *body, old(g)@.scope, n)),
+    decreases body, 3int,
 ))]
-#[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)]
 pub(crate) fn while_words(
     g: &mut Generator<'_>,
     test: &Expr,
@@ -963,9 +963,9 @@ pub(crate) fn while_words(
     requires sane(old(g)@),
     ensures out.is_ok() ==> widened(old(g)@, final(g)@) && final(g)@.exits == old(g)@.exits
         && forall |n: nat| runs(old(g)@, final(g)@, #[trigger] left(turned(*body, *until, old(g)@.scope, n))),
+    decreases body, 3int,
 ))]
 #[inline(never)]
-#[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)]
 pub(crate) fn repeat_loop(g: &mut Generator<'_>, body: &Block, until: &Expr) -> Result<()> {
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost start = g@; }
@@ -1076,7 +1076,6 @@ pub(crate) fn repeat_loop(g: &mut Generator<'_>, body: &Block, until: &Expr) -> 
     ensures out.is_ok() ==> widened(old(g)@, final(g)@) && final(g)@.exits == old(g)@.exits,
 ))]
 #[inline(never)]
-#[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)]
 pub(crate) fn numeric_loop(
     g: &mut Generator<'_>,
     name: &str,
@@ -1142,7 +1141,6 @@ pub(crate) fn numeric_loop(
     ensures out.is_ok() ==> widened(old(g)@, final(g)@) && final(g)@.exits == old(g)@.exits,
 ))]
 #[inline(never)]
-#[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)]
 pub(crate) fn generic_loop(
     g: &mut Generator<'_>,
     names: &[String],
@@ -1223,12 +1221,13 @@ pub(crate) fn generic_loop(
     requires sane(old(g)@),
     ensures out.is_ok() ==> widened(old(g)@, final(g)@)
         && runs(old(g)@, final(g)@, choice(branches@, *fallback, old(g)@.scope)),
+    decreases Stmt::If(*branches, *fallback), 4int,
 ))]
 #[inline(never)]
-#[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)]
+#[allow(clippy::ptr_arg)] // Verus measures the recursion by the vector.
 pub(crate) fn conditional(
     g: &mut Generator<'_>,
-    branches: &[(Expr, Block)],
+    branches: &Vec<(Expr, Block)>,
     fallback: &Block,
 ) -> Result<()> {
     #[cfg(verus_keep_ghost)]
@@ -1253,6 +1252,14 @@ pub(crate) fn conditional(
         let skip = condition(g, test)?;
         #[cfg(verus_keep_ghost)]
         proof_decl! { let ghost g1 = g@; }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let whole = Stmt::If(*branches, *fallback);
+            assert(decreases_to!(whole => whole->If_0));
+            assert(decreases_to!(*branches => branches@));
+            assert(decreases_to!(branches@ => branches@[i as int]));
+            assert(decreases_to!(branches@[i as int] => branches@[i as int].1));
+        }
         scope(g, body)?;
         #[cfg(verus_keep_ghost)]
         proof_decl! { let ghost g2 = g@; }
@@ -1271,6 +1278,11 @@ pub(crate) fn conditional(
     }
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost tested = g@; }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        let whole = Stmt::If(*branches, *fallback);
+        assert(decreases_to!(whole => whole->If_1));
+    }
     scope(g, fallback)?;
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost last = g@; }
