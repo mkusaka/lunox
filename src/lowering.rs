@@ -1,18 +1,17 @@
 //! Lua arithmetic events 6..=17 map in order to ADD..=SHR (34..=45).
 //! Each register instruction is followed by its MMBIN (46) fallback.
 //! The verifier checks the two words and the unchanged code prefix.
-pub(super) use crate::kernels::branch::{
-    boolean_words, compare_pool, compare_small, comparison_order, jump_word, relation,
-};
+pub(super) use crate::kernels::branch::{boolean_words, jump_word};
 pub(super) use crate::kernels::loop_words::{bx_word, loop_words};
 pub(super) use crate::kernels::lowering::{
-    emit_immediate, emit_register, ending_binding, immediate, indexed_event, indexed_pair,
-    local_slot,
+    Immediate, emit_immediate, emit_register, ending_binding, local_slot,
 };
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kernels::branch::{compare_pool, compare_small, comparison_order, relation};
+    use crate::kernels::lowering::{immediate, indexed_event, indexed_pair};
     use crate::opcode::Instruction;
 
     #[test]

@@ -1,0 +1,1248 @@
+//! Kernels proved by verification/fragments/expression.rs.
+// Verus reads kernels as edition 2021, which has no let chains.
+#![allow(clippy::collapsible_if)]
+#[cfg(verus_keep_ghost)]
+use super::*;
+#[cfg(not(verus_keep_ghost))]
+use crate::{
+    chunk::{Constant, MAX_SHORT_STRING},
+    codegen::{Generator, Result, byte, failure, folded_number, small_load, small_number},
+    compiler::Expr,
+    kernels::{
+        assignment::{Place, integer_key, key_falls_through},
+        branch::{compare_pool, compare_small, comparison_order, relation},
+        lowering::{immediate, indexed_event, indexed_pair},
+        operands::short_constant,
+    },
+    opcode::Opcode as Op,
+};
+
+// Where a table with a constant string key can be read from.
+#[derive(Clone, Copy)]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub(crate) enum TableSource {
+    Register(usize),
+    Upvalue(usize),
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures *out == bare(*expr), within(*out, *expr),
+    decreases expr,
+))]
+pub(crate) fn unparen(expr: &Expr) -> &Expr {
+    match expr {
+        Expr::Paren(inner) => unparen(inner),
+        _ => expr,
+    }
+}
+
+// A literal left operand can let the parser reach the right one
+// without any jump. Only then is the latter still a literal key or
+// a reusable local. A short circuit to the left needs a register.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures stands_for(*out, *expr), within(*out, *expr),
+        !(bare(*expr) is Binary || bare(*expr) is Chain) ==> *out == bare(*expr),
+    decreases expr, 1int,
+))]
+pub(crate) fn fallthrough_operand(expr: &Expr) -> &Expr {
+    let key = unparen(expr);
+    #[cfg(verus_keep_ghost)]
+    proof! { stands_bare(*expr); }
+    match key {
+        Expr::Binary(op, lhs, rhs, _) if *op == "and" || *op == "or" => {
+            if key_falls_through(*op == "and", key_truth(lhs)) {
+                let out = fallthrough_operand(rhs);
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    stands_right(*key, op@ == "and"@);
+                    stands_trans(*out, **rhs, *key);
+                    stands_trans(*out, *key, *expr);
+                }
+                return out;
+            }
+            key
+        }
+        Expr::Chain(first, steps) if !steps.is_empty() => {
+            let mut lhs: &Expr = first;
+            let mut i = 0;
+            #[cfg(verus_keep_ghost)]
+            proof! { reach_first(*key); }
+            #[cfg_attr(verus_keep_ghost, verus_spec(
+                invariant
+                    i <= steps.len(), *key is Chain, **first == *key->Chain_0, *steps == key->Chain_1,
+                    reached(*key, **first, steps@.take(i as int), *lhs),
+                    decreases_to!(*key => *lhs), within(*key, *expr), *key == bare(*expr),
+                    stands_for(*key, *expr),
+                decreases steps.len() - i,
+            ))]
+            while i < steps.len() {
+                let (op, rhs) = &steps[i];
+                if !(*op == "and" || *op == "or")
+                    || !key_falls_through(*op == "and", key_truth(lhs))
+                {
+                    return key;
+                }
+                #[cfg(verus_keep_ghost)]
+                proof! { reach_next(*key, i as int, *lhs, op@ == "and"@); }
+                lhs = rhs;
+                i += 1;
+            }
+            let out = fallthrough_operand(lhs);
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                reach_end(*key, *lhs);
+                stands_trans(*out, *lhs, *key);
+                stands_trans(*out, *key, *expr);
+            }
+            out
+        }
+        _ => key,
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out.is_some() ==> known_truth(*expr, out.unwrap()),
+    decreases expr, 2int,
+))]
+pub(crate) fn key_truth(expr: &Expr) -> Option<bool> {
+    let key = fallthrough_operand(expr);
+    let truth = match key {
+        Expr::Nil => Some(false),
+        Expr::Bool(value) => Some(*value),
+        Expr::Bytes(_) => Some(true),
+        Expr::Unary(op, inner) if *op == "not" => {
+            let value = key_truth(inner)?;
+            #[cfg(verus_keep_ghost)]
+            proof! { truth_of_not(*key, value); }
+            Some(!value)
+        }
+        _ if folded_number(key).is_some() => Some(true),
+        _ => None,
+    };
+    #[cfg(verus_keep_ghost)]
+    proof! { if truth.is_some() { truth_of_bare(*expr, *key, truth.unwrap()); } }
+    truth
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out == truth(*expr),
+    decreases expr,
+))]
+pub(crate) fn literal_truth(expr: &Expr) -> Option<bool> {
+    match expr {
+        Expr::Nil => Some(false),
+        Expr::Bool(b) => Some(*b),
+        Expr::Int(_) | Expr::Float(_) | Expr::Bytes(_) => Some(true),
+        Expr::Paren(inner) => literal_truth(inner),
+        Expr::Unary(op, inner) if *op == "not" => Some(!literal_truth(inner)?),
+        _ => None,
+    }
+}
+
+// The numbers are the metamethod events of ltm.h.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out == event(op@),
+))]
+pub(crate) fn arithmetic(op: &str) -> Option<usize> {
+    if op == "+" {
+        Some(6)
+    } else if op == "-" {
+        Some(7)
+    } else if op == "*" {
+        Some(8)
+    } else if op == "%" {
+        Some(9)
+    } else if op == "^" {
+        Some(10)
+    } else if op == "/" {
+        Some(11)
+    } else if op == "//" {
+        Some(12)
+    } else if op == "&" {
+        Some(13)
+    } else if op == "|" {
+        Some(14)
+    } else if op == "~" {
+        Some(15)
+    } else if op == "<<" {
+        Some(16)
+    } else if op == ">>" {
+        Some(17)
+    } else {
+        None
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out == known(op@),
+))]
+pub(crate) fn relational(op: &str) -> bool {
+    op == "==" || op == "~=" || op == "<" || op == "<=" || op == ">" || op == ">="
+}
+
+// Small numbers travel in the instruction, not in the constant table.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires sane(old(g)@), dest < 255, dest < old(g)@.stack,
+    ensures out.is_ok() ==> grows(old(g)@, final(g)@)
+        && (value is Float || yields(old(g)@.code.len() as int, final(g)@, constant(value), dest as int, 255, true)),
+))]
+pub(crate) fn load(g: &mut Generator<'_>, dest: usize, value: Constant) -> Result<()> {
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost start = g@; }
+    if let Some((op, biased)) = small_load(&value) {
+        g.emit_bx(op, dest, biased)?;
+        #[cfg(verus_keep_ghost)]
+        proof! { small_loaded(start, g@, value, dest as int); }
+        return Ok(());
+    }
+    let index = g.constant(value);
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost pooled = g@; }
+    g.load_index(dest, index)?;
+    #[cfg(verus_keep_ghost)]
+    proof! { pool_loaded(start, pooled, g@, value, index as int, dest as int); }
+    Ok(())
+}
+
+// A bare local stays in its own register until a later assignment
+// conflicts with it. Other operands are evaluated once, left to right.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires sane(old(g)@), old(g)@.top <= *old(next) || reads_local(*expr, old(g)@.scope),
+    ensures out.is_ok() ==> grows(old(g)@, final(g)@)
+        && placed(old(g)@, final(g)@, *expr, out.unwrap() as int, *old(next) as int, *final(next) as int),
+    decreases expr, 4int,
+))]
+pub(crate) fn operand(g: &mut Generator<'_>, expr: &Expr, next: &mut usize) -> Result<usize> {
+    let source = fallthrough_operand(expr);
+    if let Expr::Var(name) = source {
+        if let Some(reg) = g.local(name) {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(stands_for(*source, *expr));
+                same(g@);
+                bare_local(g@, *expr, name@, reg as int, *next as int);
+            }
+            return Ok(reg);
+        }
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! { if reads_local(*expr, g@.scope) { local_found(*expr, *source, g@); } }
+    let reg = *next;
+    expression(g, expr, reg)?;
+    *next += 1;
+    Ok(reg)
+}
+
+// Both operands produce booleans under NOT, so De Morgan preserves
+// the selected value as well as short-circuiting and evaluation order.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires sane(old(g)@), dest < old(g)@.stack, old(g)@.top <= dest || reads_local(*expr, old(g)@.scope),
+    ensures out.is_ok() ==> ({
+        let m = negation(meaning(*expr, old(g)@.scope));
+        &&& grows(old(g)@, final(g)@)
+        &&& old(g)@.top <= dest ==> yields(old(g)@.code.len() as int, final(g)@, m, dest as int, dest as int, false)
+        &&& reads_local(*expr, old(g)@.scope) ==> yields(old(g)@.code.len() as int, final(g)@, m, dest as int, 255, true)
+    }),
+    decreases expr, 5int,
+))]
+pub(crate) fn logical_not(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Result<()> {
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost start = g@; }
+    if let Some(b) = literal_truth(expr) {
+        g.emit(if b { Op::Loadfalse } else { Op::Loadtrue }, dest, 0, 0)?;
+        #[cfg(verus_keep_ghost)]
+        proof! { negated_literal(start, g@, *expr, b, dest as int); }
+        return Ok(());
+    }
+    match unparen(expr) {
+        Expr::Binary(op, left, right, None) if *op == "and" || *op == "or" => {
+            logical_not(g, left, dest)?;
+            #[cfg(verus_keep_ghost)]
+            proof_decl! { let ghost first = g@; }
+            g.emit_k(Op::Test, dest, 0, 0, *op == "and")?;
+            #[cfg(verus_keep_ghost)]
+            proof_decl! { let ghost half = g@; }
+            let skip = g.reserve_jump()?;
+            #[cfg(verus_keep_ghost)]
+            proof_decl! { let ghost test = g@; }
+            #[cfg(verus_keep_ghost)]
+            proof! { test_pushed(first, half, test, dest as int, dest as int, op@ == "and"@); }
+            logical_not(g, right, dest)?;
+            #[cfg(verus_keep_ghost)]
+            proof_decl! { let ghost second = g@; }
+            g.patch(skip)?;
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                negated_logical(start, first, test, second, g@, *expr, op@, **left, **right, dest as int);
+            }
+            Ok(())
+        }
+        Expr::Unary(op, inner) if *op == "not" && is_comparison(unparen(inner)) => {
+            expression(g, inner, dest)?;
+            #[cfg(verus_keep_ghost)]
+            proof! { double_negation(start, g@, *expr, **inner, dest as int); }
+            Ok(())
+        }
+        _ => {
+            let mut next = dest;
+            let source = operand(g, expr, &mut next)?;
+            #[cfg(verus_keep_ghost)]
+            proof_decl! { let ghost read = g@; }
+            g.emit(Op::Not, dest, source, 0)?;
+            #[cfg(verus_keep_ghost)]
+            proof! { negated_operand(start, read, g@, *expr, source as int, dest as int, next as int); }
+            Ok(())
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out == (*expr is Binary && known(expr->Binary_0@)),
+))]
+fn is_comparison(expr: &Expr) -> bool {
+    match expr {
+        Expr::Binary(op, ..) => relational(op),
+        _ => false,
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires sane(g@),
+    ensures match out {
+        Some(r) => bare(*expr) is Var && slot(bare(*expr)->Var_0@, g@.scope) == Some(r),
+        None => true,
+    },
+))]
+fn local_operand(g: &Generator<'_>, expr: &Expr) -> Option<usize> {
+    match unparen(expr) {
+        Expr::Var(name) => g.local(name),
+        _ => None,
+    }
+}
+
+// Use an immediate or short constant index only when the fallback
+// can encode the original event, sign and operand order exactly.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires sane(old(g)@), dest < old(g)@.stack, *expr is Binary, event(expr->Binary_0@) == Some(op),
+        old(g)@.top <= dest || reads_local(*expr->Binary_1, old(g)@.scope)
+            || reads_local(*expr->Binary_2, old(g)@.scope),
+    ensures out.is_ok() ==> grows(old(g)@, final(g)@) && if out.unwrap() {
+        &&& old(g)@.top <= dest ==> emits(old(g)@, final(g)@, *expr, dest as int, dest as int, false)
+        &&& reads_local(*expr->Binary_1, old(g)@.scope) || reads_local(*expr->Binary_2, old(g)@.scope) ==>
+            emits(old(g)@, final(g)@, *expr, dest as int, 255, true)
+    } else { final(g)@.code == old(g)@.code },
+    decreases expr, 0int,
+))]
+fn constant_math(g: &mut Generator<'_>, expr: &Expr, op: usize, dest: usize) -> Result<bool> {
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost start = g@; }
+    let Expr::Binary(_, left, right, _) = expr else {
+        return failure("binary operator expected");
+    };
+    let (input, value, flip): (&Expr, Constant, bool) = if let Some(n) = folded_number(right) {
+        (&**left, n, false)
+    } else if op == 6 || op == 8 || (13..=16).contains(&op) {
+        match folded_number(left) {
+            Some(n) => (&**right, n, true),
+            None => return Ok(false),
+        }
+    } else {
+        return Ok(false);
+    };
+    if let Constant::Int(i) = value {
+        if let Some(encoded) = immediate(op, flip, i) {
+            let mut next = dest;
+            let reg = operand(g, input, &mut next)?;
+            #[cfg(verus_keep_ghost)]
+            proof_decl! { let ghost read = g@; }
+            g.emit_immediate(encoded, dest, reg)?;
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                immediate_math(start, read, g@, *expr, op, flip, i, encoded, reg as int, dest as int, next as int);
+            }
+            return Ok(true);
+        }
+    }
+    let Some(event) = indexed_event(op, flip, matches!(value, Constant::Int(_))) else {
+        return Ok(false);
+    };
+    let index = g.constant(value);
+    if !short_constant(index) {
+        return Ok(false);
+    }
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost pooled = g@; }
+    let mut next = dest;
+    let reg = operand(g, input, &mut next)?;
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost read = g@; }
+    let (word, helper) = indexed_pair(event, flip, byte(dest)?, byte(reg)?, byte(index)?);
+    g.push(word);
+    g.push(helper);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        indexed_math(start, pooled, read, g@, *expr, op, flip, value, index as int, reg as int, dest as int,
+            next as int, word, helper);
+    }
+    Ok(true)
+}
+
+// Read lexical registers directly when neither operand has observable
+// evaluation. A single store may alias either operand. The slow path
+// still receives the original operands and metamethod event.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires sane(old(g)@), dest < old(g)@.stack,
+    ensures out.is_ok() ==> grows(old(g)@, final(g)@) && if out.unwrap() {
+        emits(old(g)@, final(g)@, *expr, dest as int, 255, true)
+    } else { final(g)@.code == old(g)@.code },
+    decreases expr, 1int,
+))]
+pub(crate) fn local_math(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Result<bool> {
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost start = g@; }
+    let Expr::Binary(op, left, right, None) = expr else {
+        return Ok(false);
+    };
+    let Some(op) = arithmetic(op) else {
+        return Ok(false);
+    };
+    match (local_operand(g, left), local_operand(g, right)) {
+        (Some(lhs), Some(rhs)) => {
+            g.register_math(op, dest, lhs, rhs)?;
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                words();
+                math_operated(start, g@, expr->Binary_0@, op, dest as int, lhs as int, rhs as int);
+                local_pair(start, g@, *expr, lhs as int, rhs as int, dest as int);
+            }
+            Ok(true)
+        }
+        // constant_math emits only when the other operand folds to
+        // a number. The remaining input is already a local, so no
+        // temporary can overwrite the destination before MMBIN*.
+        (Some(_), None) | (None, Some(_)) => constant_math(g, expr, op, dest),
+        (None, None) => Ok(false),
+    }
+}
+
+// Compare a variable with a literal without loading either twice. On
+// success the final word is the comparison. The caller appends its jump.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires sane(old(g)@), old(g)@.top <= scratch,
+    ensures out.is_ok() ==> grows(old(g)@, final(g)@) && if out.unwrap() {
+        final(g)@.code.len() > old(g)@.code.len()
+        && tests(old(g)@.code.len() as int, final(g)@, meaning(*expr, old(g)@.scope), scratch as int, jump_on_true)
+    } else { final(g)@.code == old(g)@.code },
+    decreases expr, 1int,
+))]
+pub(crate) fn compare(
+    g: &mut Generator<'_>,
+    expr: &Expr,
+    jump_on_true: bool,
+    scratch: usize,
+) -> Result<bool> {
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost start = g@; }
+    let Expr::Binary(source, left, right, None) = expr else {
+        return Ok(false);
+    };
+    if !relational(source) {
+        return Ok(false);
+    }
+    let (left, right) = (&**left, &**right);
+    let (name, literal, swap) = match (left, right) {
+        (Expr::Var(x), lit) if g.local(x).is_some() => (x, lit, false),
+        (lit, Expr::Var(y)) if g.local(y).is_some() => (y, lit, true),
+        (Expr::Var(x), lit) => (x, lit, false),
+        (lit, Expr::Var(y)) => (y, lit, true),
+        _ => return Ok(false),
+    };
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost var = if swap { *right } else { *left }; }
+    let local = g.local(name);
+    let op = comparison_order(source, swap);
+    let constant = match literal {
+        Expr::Bytes(s) => Constant::Bytes(s.clone()),
+        Expr::Nil => Constant::Nil,
+        Expr::Bool(b) => Constant::Bool(*b),
+        _ => match folded_number(literal) {
+            Some(k) => k,
+            None => return Ok(false),
+        },
+    };
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost value = constant; }
+    #[cfg(verus_keep_ghost)]
+    proof! { literal_constant(*literal, value); same(start); }
+    let small = small_number(&constant);
+    let captured = if local.is_none() {
+        let index = g.upvalue(name);
+        if index.is_none() {
+            return Ok(false);
+        }
+        index
+    } else {
+        None
+    };
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost bound = g@; }
+    #[cfg(verus_keep_ghost)]
+    proof! { same(bound); }
+    let mut pooled = None;
+    if small.is_none() && (op == "==" || op == "~=") {
+        let index = g.constant(constant);
+        if short_constant(index) {
+            pooled = Some(index);
+        }
+    }
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost ready = g@; }
+    #[cfg(verus_keep_ghost)]
+    proof! { grown(start, bound, ready); same(ready); }
+    let a = match local {
+        Some(reg) => reg,
+        None => scratch,
+    };
+    let word = if let Some((n, float)) = small {
+        compare_small(op, byte(a)?, n, float, jump_on_true)
+    } else if let Some(index) = pooled {
+        compare_pool(op, byte(a)?, byte(index)?, jump_on_true)
+    } else if local.is_some() {
+        expression(g, literal, scratch)?;
+        relation(op, byte(a)?, byte(scratch)?, jump_on_true)
+    } else {
+        return Ok(false);
+    };
+    let Some(word) = word else {
+        return failure("invalid comparison");
+    };
+    if let Some(index) = captured {
+        g.register(scratch)?;
+        #[cfg(verus_keep_ghost)]
+        proof_decl! { let ghost framed = g@; }
+        g.emit(Op::Getupval, scratch, index, 0)?;
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            grown(start, ready, framed);
+            grown(bound, ready, framed);
+            captures_later(bound, framed, name@, index as int);
+            upvalue_read(start, framed, g@, var, index as int, scratch as int);
+            grown(ready, framed, g@);
+        }
+    }
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost read = g@; }
+    g.push(word);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        comparison(start, ready, read, g@, *expr, op@, var, *literal, swap, value, local, a as int, scratch as int,
+            jump_on_true, word, small.is_some() || pooled.is_some());
+    }
+    Ok(true)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires sane(old(g)@), dest < old(g)@.stack,
+    ensures out.is_ok() ==> operated(old(g)@, final(g)@, op@, dest as int, lhs as int, rhs as int),
+))]
+pub(crate) fn binary(
+    g: &mut Generator<'_>,
+    op: &str,
+    dest: usize,
+    lhs: usize,
+    rhs: usize,
+) -> Result<()> {
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost start = g@; }
+    if op == ".." {
+        g.emit(Op::Concat, dest, 2, 0)?;
+        #[cfg(verus_keep_ghost)]
+        proof! { concatenated(start, g@, op@, dest as int, lhs as int, rhs as int); }
+        return Ok(());
+    }
+    if let Some(event) = arithmetic(op) {
+        g.register_math(event, dest, lhs, rhs)?;
+        #[cfg(verus_keep_ghost)]
+        proof! { math_operated(start, g@, op@, event, dest as int, lhs as int, rhs as int); }
+        return Ok(());
+    }
+    let Some(word) = relation(op, byte(lhs)?, byte(rhs)?, true) else {
+        return failure("unknown binary operator");
+    };
+    g.push(word);
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost test = g@; }
+    g.emit_boolean(dest)?;
+    #[cfg(verus_keep_ghost)]
+    proof! { relation_operated(start, test, g@, op@, dest as int, lhs as int, rhs as int, word); }
+    Ok(())
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires sane(old(g)@), old(g)@.top <= dest < old(g)@.stack,
+    ensures out.is_ok() ==> grows(old(g)@, final(g)@)
+        && emits(old(g)@, final(g)@, *expr, dest as int, dest as int, false),
+    decreases expr, 1int,
+))]
+fn chain(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Result<()> {
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost start = g@; }
+    let Expr::Chain(first, steps) = expr else {
+        return failure("operator chain expected");
+    };
+    expression(g, first, dest)?;
+    #[cfg(verus_keep_ghost)]
+    proof! { chain_start(start, g@, **first, steps@, dest as int); }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            i <= steps.len(), start == old(g)@, start.top <= dest < g@.stack, dest < 255, sane(g@),
+            grows(start, g@), *expr is Chain, **first == *expr->Chain_0, *steps == expr->Chain_1,
+            yields(start.code.len() as int, g@, folded(**first, steps@.take(i as int), start.scope),
+                dest as int, dest as int, false),
+        decreases steps.len() - i,
+    ))]
+    while i < steps.len() {
+        let (op, rhs) = &steps[i];
+        #[cfg(verus_keep_ghost)]
+        proof_decl! { let ghost left = g@; }
+        #[cfg(verus_keep_ghost)]
+        proof! { step_smaller(*expr, i as int); words(); }
+        if *op == "and" || *op == "or" {
+            g.emit_k(Op::Test, dest, 0, 0, *op == "or")?;
+            #[cfg(verus_keep_ghost)]
+            proof_decl! { let ghost half = g@; }
+            let skip = g.reserve_jump()?;
+            #[cfg(verus_keep_ghost)]
+            proof_decl! { let ghost test = g@; }
+            #[cfg(verus_keep_ghost)]
+            proof! { test_pushed(left, half, test, dest as int, dest as int, op@ == "or"@); }
+            expression(g, rhs, dest)?;
+            #[cfg(verus_keep_ghost)]
+            proof_decl! { let ghost right = g@; }
+            g.patch(skip)?;
+            #[cfg(verus_keep_ghost)]
+            proof! { chain_logical(start, left, test, right, g@, **first, steps@, i as int, dest as int); }
+        } else {
+            expression(g, rhs, dest + 1)?;
+            #[cfg(verus_keep_ghost)]
+            proof_decl! { let ghost right = g@; }
+            binary(g, op, dest, dest, dest + 1)?;
+            #[cfg(verus_keep_ghost)]
+            proof! { chain_binary(start, left, right, g@, **first, steps@, i as int, dest as int); }
+        }
+        i += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! { chain_end(start, g@, *expr, dest as int); }
+    Ok(())
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires sane(old(g)@), old(g)@.top <= dest < old(g)@.stack,
+    ensures out.is_ok() ==> grows(old(g)@, final(g)@)
+        && emits(old(g)@, final(g)@, *expr, dest as int, dest as int, false),
+    decreases expr, 1int,
+))]
+fn general_binary(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Result<()> {
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost start = g@; }
+    let Expr::Binary(op, left, right, span) = expr else {
+        return failure("binary operator expected");
+    };
+    if let Some((line, _)) = span {
+        g.move_to_line(*line);
+    }
+    let mut next = dest;
+    let lhs = if *op == ".." {
+        expression(g, left, dest)?;
+        next += 1;
+        dest
+    } else {
+        operand(g, left, &mut next)?
+    };
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost first = g@; }
+    if *op == "and" || *op == "or" {
+        if lhs == dest {
+            g.emit_k(Op::Test, dest, 0, 0, *op == "or")?;
+        } else {
+            g.emit_k(Op::Testset, dest, lhs, 0, *op == "or")?;
+        }
+        #[cfg(verus_keep_ghost)]
+        proof_decl! { let ghost half = g@; }
+        let skip = g.reserve_jump()?;
+        #[cfg(verus_keep_ghost)]
+        proof_decl! { let ghost test = g@; }
+        #[cfg(verus_keep_ghost)]
+        proof! { test_pushed(first, half, test, lhs as int, dest as int, op@ == "or"@); }
+        expression(g, right, dest)?;
+        #[cfg(verus_keep_ghost)]
+        proof_decl! { let ghost second = g@; }
+        g.patch(skip)?;
+        #[cfg(verus_keep_ghost)]
+        proof! { logical_binary(start, first, test, second, g@, *expr, lhs as int, dest as int, next as int); }
+        return Ok(());
+    }
+    if let Some((_, line)) = span {
+        g.move_to_line(*line);
+    }
+    expression(g, right, next)?;
+    if let Some((line, _)) = span {
+        g.move_to_line(*line);
+    }
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost second = g@; }
+    binary(g, op, dest, lhs, next)?;
+    if let Some((_, line)) = span {
+        g.move_to_line(*line);
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! { pair_binary(start, first, second, g@, *expr, lhs as int, next as int, dest as int); }
+    Ok(())
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires sane(old(g)@), old(g)@.top <= dest < old(g)@.stack, *expr is Binary,
+    ensures out.is_ok() ==> grows(old(g)@, final(g)@)
+        && emits(old(g)@, final(g)@, *expr, dest as int, dest as int, false),
+    decreases expr, 2int,
+))]
+fn binary_expression(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Result<()> {
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost start = g@; }
+    let Expr::Binary(op, left, right, span) = expr else {
+        return failure("binary operator expected");
+    };
+    if compare(g, expr, true, dest)? {
+        #[cfg(verus_keep_ghost)]
+        proof_decl! { let ghost test = g@; }
+        g.emit_boolean(dest)?;
+        #[cfg(verus_keep_ghost)]
+        proof! { materialized(start, test, g@, *expr, dest as int); }
+        return Ok(());
+    }
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost untested = g@; }
+    if local_math(g, expr, dest)? {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            grown(start, untested, g@);
+            settle(start, g@, *expr, dest as int, 255, true);
+        }
+        return Ok(());
+    }
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost unread = g@; }
+    #[cfg(verus_keep_ghost)]
+    proof! { grown(start, untested, unread); words(); }
+    if span.is_none() {
+        if let Some(event) = arithmetic(op) {
+            if constant_math(g, expr, event, dest)? {
+                #[cfg(verus_keep_ghost)]
+                proof! { grown(start, unread, g@); }
+                return Ok(());
+            }
+            #[cfg(verus_keep_ghost)]
+            proof_decl! { let ghost begin = g@; }
+            #[cfg(verus_keep_ghost)]
+            proof! { grown(start, unread, begin); }
+            let mut next = dest;
+            let lhs = operand(g, left, &mut next)?;
+            #[cfg(verus_keep_ghost)]
+            proof_decl! { let ghost first = g@; let ghost low = next; }
+            let rhs = operand(g, right, &mut next)?;
+            #[cfg(verus_keep_ghost)]
+            proof_decl! { let ghost second = g@; }
+            g.register_math(event, dest, lhs, rhs)?;
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                math_operated(second, g@, op@, event, dest as int, lhs as int, rhs as int);
+                operand_pair(start, begin, first, second, g@, *expr, lhs as int, rhs as int, dest as int, low as int, next as int);
+            }
+            return Ok(());
+        }
+    }
+    general_binary(g, expr, dest)?;
+    #[cfg(verus_keep_ghost)]
+    proof! { grown(start, unread, g@); }
+    Ok(())
+}
+
+// Return the register or captured slot that a lookup reads its table from.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires sane(old(g)@),
+    ensures grows(old(g)@, final(g)@), final(g)@.code == old(g)@.code,
+        match out {
+            Some(id) => *table is Var && slot(table->Var_0@, old(g)@.scope).is_none()
+                && captures(final(g)@, table->Var_0@, id as int),
+            None => *table is Var && slot(table->Var_0@, old(g)@.scope).is_none()
+                ==> !visible(old(g)@.outer, table->Var_0@),
+        },
+))]
+fn captured_table(g: &mut Generator<'_>, table: &Expr) -> Option<usize> {
+    match table {
+        Expr::Var(name) if g.local(name).is_none() => g.upvalue(name),
+        _ => None,
+    }
+}
+
+// Direct field opcodes require a short string constant whose index
+// fits in the C or B operand.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires sane(old(g)@), old(g)@.top <= *old(next), k < old(g)@.constants.len(),
+        old(g)@.constants[k as int] is Bytes,
+    ensures out.is_ok() ==> grows(old(g)@, final(g)@) && *old(next) <= *final(next) && !(out.unwrap() is Local)
+        && field_place(old(g)@, final(g)@, source, k as int, out.unwrap(), *old(next) as int),
+))]
+fn string_field(
+    g: &mut Generator<'_>,
+    source: TableSource,
+    k: usize,
+    len: usize,
+    next: &mut usize,
+) -> Result<Place> {
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost start = g@; let ghost lo = *next as int; }
+    if len <= MAX_SHORT_STRING && short_constant(k) {
+        let place = match source {
+            TableSource::Register(reg) => Place::Field(reg, k),
+            TableSource::Upvalue(id) => Place::Upfield(id, k),
+        };
+        #[cfg(verus_keep_ghost)]
+        proof! { direct_field(start, source, k as int, place, lo); }
+        return Ok(place);
+    }
+    let table = match source {
+        TableSource::Register(reg) => reg,
+        TableSource::Upvalue(id) => {
+            let reg = *next;
+            g.register(reg)?;
+            #[cfg(verus_keep_ghost)]
+            proof_decl! { let ghost framed = g@; }
+            g.emit(Op::Getupval, reg, id, 0)?;
+            #[cfg(verus_keep_ghost)]
+            proof! { assert(extended(start, framed) && emitted(framed, g@, 9, lo, id as int, 0, false)); }
+            *next += 1;
+            reg
+        }
+    };
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost loaded = g@; }
+    let key = *next;
+    g.register(key)?;
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost ready = g@; }
+    g.load_index(key, k)?;
+    *next += 1;
+    #[cfg(verus_keep_ghost)]
+    proof! { indirect_field(start, loaded, ready, g@, source, k as int, table as int, key as int, lo); }
+    Ok(Place::Index(table, key))
+}
+
+// Resolve the lexical _ENV for each global access.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires sane(old(g)@), old(g)@.top <= *old(next),
+    ensures out.is_ok() ==> grows(old(g)@, final(g)@) && *old(next) <= *final(next)
+        && locates(old(g)@.code.len() as int, final(g)@, named(name@, old(g)@.scope), out.unwrap().0,
+            *old(next) as int),
+))]
+pub(crate) fn global(
+    g: &mut Generator<'_>,
+    name: &str,
+    next: &mut usize,
+) -> Result<(Place, usize)> {
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost start = g@; let ghost lo = *next as int; }
+    let source = if let Some(reg) = g.local("_ENV") {
+        TableSource::Register(reg)
+    } else if let Some(id) = g.upvalue("_ENV") {
+        TableSource::Upvalue(id)
+    } else {
+        return failure("missing environment");
+    };
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost bound = g@; }
+    #[cfg(verus_keep_ghost)]
+    proof! { if source is Register { same(start); } }
+    let k = g.name_constant(name);
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost ready = g@; }
+    let place = string_field(g, source, k, name.len(), next)?;
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        grown(start, bound, ready);
+        grown(bound, ready, g@);
+        if let TableSource::Upvalue(id) = source { captures_later(bound, g@, "_ENV"@, id as int); }
+        global_field(start, ready, g@, source, name@, k as int, place, lo);
+    }
+    Ok((place, k))
+}
+
+// Resolve an assignment target or a lookup. Its registers stay live
+// below *next until the caller loads from it or stores to it.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires sane(old(g)@), old(g)@.top <= *old(next),
+    ensures out.is_ok() ==> grows(old(g)@, final(g)@) && *old(next) <= *final(next)
+        && locates(old(g)@.code.len() as int, final(g)@, target(*expr, old(g)@.scope), out.unwrap(),
+            *old(next) as int),
+    decreases expr, 0int,
+))]
+pub(crate) fn place(g: &mut Generator<'_>, expr: &Expr, next: &mut usize) -> Result<Place> {
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost start = g@; let ghost lo = *next as int; }
+    match expr {
+        Expr::Var(name) => {
+            if let Some(reg) = g.local(name) {
+                #[cfg(verus_keep_ghost)]
+                proof! { local_place(start, *expr, reg as int, lo); }
+                return Ok(Place::Local(reg));
+            }
+            if let Some(id) = g.upvalue(name) {
+                #[cfg(verus_keep_ghost)]
+                proof! { upvalue_place(start, g@, *expr, id as int, lo); }
+                return Ok(Place::Upvalue(id));
+            }
+            #[cfg(verus_keep_ghost)]
+            proof_decl! { let ghost free = g@; }
+            let (place, _) = global(g, name, next)?;
+            #[cfg(verus_keep_ghost)]
+            proof! { global_place(start, free, g@, *expr, place, lo); }
+            Ok(place)
+        }
+        Expr::Index(table, source) => {
+            let key = fallthrough_operand(source);
+            let captured = captured_table(g, table);
+            #[cfg(verus_keep_ghost)]
+            proof_decl! { let ghost begin = g@; }
+            if let Expr::Bytes(bytes) = key {
+                // Lower the receiver before interning the key. At the
+                // 255/256 boundary this determines which access fits.
+                let from = match captured {
+                    Some(id) => TableSource::Upvalue(id),
+                    None => TableSource::Register(operand(g, table, next)?),
+                };
+                #[cfg(verus_keep_ghost)]
+                proof_decl! { let ghost read = g@; let ghost low = *next as int; }
+                #[cfg(verus_keep_ghost)]
+                proof! { same(begin); }
+                let k = g.constant(Constant::Bytes(bytes.clone()));
+                #[cfg(verus_keep_ghost)]
+                proof_decl! { let ghost pool = g@; }
+                let place = string_field(g, from, k, bytes.len(), next)?;
+                #[cfg(verus_keep_ghost)]
+                proof! { string_place(start, begin, read, pool, g@, *expr, *key, from, k as int, place, lo, low); }
+                return Ok(place);
+            }
+            if let Some(index) = immediate_key(key) {
+                let reg = operand(g, table, next)?;
+                #[cfg(verus_keep_ghost)]
+                proof! { integer_place(start, begin, g@, *expr, *key, reg as int, index as int, lo, *next as int); }
+                return Ok(Place::Integer(reg, index as usize));
+            }
+            let Some(id) = captured else {
+                let reg = operand(g, table, next)?;
+                #[cfg(verus_keep_ghost)]
+                proof_decl! { let ghost read = g@; let ghost low = *next as int; }
+                let k = operand(g, key, next)?;
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    index_place(start, begin, read, g@, *expr, *key, reg as int, k as int, lo, low, *next as int);
+                }
+                return Ok(Place::Index(reg, k));
+            };
+            if deferred_key(key) {
+                let reg = *next;
+                g.register(reg)?;
+                *next += 1;
+                #[cfg(verus_keep_ghost)]
+                proof_decl! { let ghost framed = g@; }
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    grown(start, begin, framed);
+                    captures_later(begin, framed, (**table)->Var_0@, id as int);
+                }
+                // Discharge variables before loading the table, but
+                // place a relocatable result in the following slot.
+                if let Expr::Var(_) = key {
+                    let k = operand(g, key, next)?;
+                    #[cfg(verus_keep_ghost)]
+                    proof_decl! { let ghost read = g@; }
+                    #[cfg(verus_keep_ghost)]
+                    proof! { same(read); }
+                    g.emit(Op::Getupval, reg, id, 0)?;
+                    #[cfg(verus_keep_ghost)]
+                    proof! {
+                        captured_last(start, framed, read, read, g@, *expr, *key, id as int, reg as int, k as int, lo,
+                            lo + 1, *next as int);
+                    }
+                    return Ok(Place::Index(reg, k));
+                }
+                g.emit(Op::Getupval, reg, id, 0)?;
+                #[cfg(verus_keep_ghost)]
+                proof_decl! { let ghost read = g@; }
+                let k = operand(g, key, next)?;
+                #[cfg(verus_keep_ghost)]
+                proof! { captured_first(start, framed, read, g@, *expr, *key, id as int, k as int, lo, *next as int); }
+                return Ok(Place::Index(reg, k));
+            }
+            let from = g.position();
+            let first = *next;
+            let value = operand(g, key, next)?;
+            #[cfg(verus_keep_ghost)]
+            proof_decl! { let ghost read = g@; let ghost low = *next as int; }
+            let second = *next;
+            g.register(second)?;
+            *next += 1;
+            #[cfg(verus_keep_ghost)]
+            proof_decl! { let ghost ready = g@; }
+            // luaK_indexed places the table before a pending result.
+            // Keep the operands and move only the destination.
+            if relocatable(key) {
+                g.retarget(from, first, second)?;
+                #[cfg(verus_keep_ghost)]
+                proof_decl! { let ghost edited = g@; }
+                g.emit(Op::Getupval, first, id, 0)?;
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    grown(begin, read, ready);
+                    moved_result(begin, ready, edited);
+                    grown(begin, edited, g@);
+                    still_unplaced(**source, *key);
+                    pending_place(start, begin, g@, *expr, Place::Index(first, second), id as int, lo);
+                }
+                return Ok(Place::Index(first, second));
+            }
+            g.emit(Op::Getupval, second, id, 0)?;
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                captured_last(start, begin, read, ready, g@, *expr, *key, id as int, second as int, value as int, lo, lo,
+                    low);
+            }
+            Ok(Place::Index(second, value))
+        }
+        _ => failure("expected an assignment target"),
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out.is_some() ==> folds_to(*expr, Constant::Int(out.unwrap() as i64)),
+))]
+pub(crate) fn immediate_key(expr: &Expr) -> Option<u8> {
+    match folded_number(expr) {
+        Some(Constant::Int(i)) => integer_key(i),
+        _ => None,
+    }
+}
+
+// These keys can be loaded after a captured receiver. An evaluated
+// call result instead occupies its register before GETUPVAL.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures *expr is Var ==> out,
+))]
+fn deferred_key(expr: &Expr) -> bool {
+    match expr {
+        Expr::Nil
+        | Expr::Bool(_)
+        | Expr::Int(_)
+        | Expr::Float(_)
+        | Expr::Bytes(_)
+        | Expr::Var(_) => true,
+        Expr::Unary(op, value) if *op == "not" && key_truth(value).is_some() => true,
+        _ => folded_number(expr).is_some(),
+    }
+}
+
+// Expressions that lcode.c leaves in VRELOC: the last instruction has
+// no fixed destination yet and no jump lands after it.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out ==> unplaced(*expr),
+))]
+fn relocatable(expr: &Expr) -> bool {
+    match fallthrough_operand(expr) {
+        Expr::Index(..) | Expr::Vararg => true,
+        Expr::Unary(op, value) => *op != "not" || !jumps(value),
+        Expr::Binary(op, ..) => arithmetic(op).is_some(),
+        Expr::Chain(_, steps) => {
+            !steps.is_empty() && arithmetic(steps[steps.len() - 1].0).is_some()
+        }
+        _ => false,
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    decreases expr,
+))]
+fn jumps(expr: &Expr) -> bool {
+    let op = match fallthrough_operand(expr) {
+        Expr::Unary(op, value) if *op == "not" => return jumps(value),
+        Expr::Binary(op, ..) => *op,
+        Expr::Chain(_, steps) if !steps.is_empty() => steps[steps.len() - 1].0,
+        _ => return false,
+    };
+    op != ".." && arithmetic(op).is_none()
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires sane(old(g)@), dest < old(g)@.stack,
+    ensures out.is_ok() ==> pushed(old(g)@, final(g)@, final(g)@.code.last())
+        && loads(final(g)@.code.last(), place, dest as int),
+))]
+pub(crate) fn read(g: &mut Generator<'_>, dest: usize, place: Place) -> Result<()> {
+    match place {
+        Place::Local(reg) => g.emit(Op::Move, dest, reg, 0),
+        Place::Upvalue(id) => g.emit(Op::Getupval, dest, id, 0),
+        Place::Integer(t, k) => g.emit(Op::Geti, dest, t, k),
+        Place::Index(t, k) => g.emit(Op::Gettable, dest, t, k),
+        Place::Field(t, k) => g.emit(Op::Getfield, dest, t, k),
+        Place::Upfield(t, k) => g.emit(Op::Gettabup, dest, t, k),
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires sane(old(g)@), old(g)@.top <= dest || direct(*expr, old(g)@.scope),
+    ensures out.is_ok() ==> ({
+        &&& grows(old(g)@, final(g)@) && dest < 255 && dest < final(g)@.stack
+        &&& old(g)@.top <= dest ==> emits(old(g)@, final(g)@, *expr, dest as int, dest as int, false)
+        &&& direct(*expr, old(g)@.scope) ==> emits(old(g)@, final(g)@, *expr, dest as int, 255, true)
+    }),
+    decreases expr, 3int,
+))]
+pub(crate) fn expression(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Result<()> {
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost start = g@; }
+    g.register(dest)?;
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost begin = g@; }
+    if matches!(expr, Expr::Unary(..) | Expr::Binary(..) | Expr::Chain(..)) {
+        if let Some(n) = folded_number(expr) {
+            #[cfg(verus_keep_ghost)]
+            proof_decl! { let ghost literal = n; }
+            load(g, dest, n)?;
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                literal_constant(*expr, literal);
+                folded_load(start, begin, g@, *expr, literal, dest as int);
+            }
+            return Ok(());
+        }
+    }
+    match expr {
+        Expr::Nil | Expr::Bool(_) => {
+            let op = match expr {
+                Expr::Nil => Op::Loadnil,
+                Expr::Bool(true) => Op::Loadtrue,
+                _ => Op::Loadfalse,
+            };
+            g.emit(op, dest, 0, 0)?;
+            #[cfg(verus_keep_ghost)]
+            proof! { simple_load(start, begin, g@, *expr, dest as int); }
+            Ok(())
+        }
+        Expr::Int(_) | Expr::Float(_) | Expr::Bytes(_) => {
+            let value = match expr {
+                Expr::Int(i) => Constant::Int(*i),
+                Expr::Float(f) => Constant::Float(*f),
+                Expr::Bytes(s) => Constant::Bytes(s.clone()),
+                _ => Constant::Nil,
+            };
+            #[cfg(verus_keep_ghost)]
+            proof_decl! { let ghost literal = value; }
+            load(g, dest, value)?;
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                literal_constant(*expr, literal);
+                folded_load(start, begin, g@, *expr, literal, dest as int);
+            }
+            Ok(())
+        }
+        Expr::Vararg => {
+            g.varargs(dest, 2)?;
+            #[cfg(verus_keep_ghost)]
+            proof! { no_value(start, begin, g@, *expr, dest as int); }
+            Ok(())
+        }
+        Expr::Paren(inner) => {
+            expression(g, inner, dest)?;
+            #[cfg(verus_keep_ghost)]
+            proof! { parenthesized(start, begin, g@, *expr, dest as int); }
+            Ok(())
+        }
+        Expr::Table(fields) => {
+            g.constructor(fields, dest)?;
+            #[cfg(verus_keep_ghost)]
+            proof! { no_value(start, begin, g@, *expr, dest as int); }
+            Ok(())
+        }
+        Expr::Index(table, key) if g.hidden_table(table) => {
+            expression(g, key, dest)?;
+            #[cfg(verus_keep_ghost)]
+            proof_decl! { let ghost read = g@; }
+            g.emit_vararg_lookup(dest)?;
+            #[cfg(verus_keep_ghost)]
+            proof! { grown(begin, read, g@); no_value(start, begin, g@, *expr, dest as int); }
+            Ok(())
+        }
+        Expr::Var(_) | Expr::Index(..) => {
+            let mut next = dest;
+            let from = place(g, expr, &mut next)?;
+            #[cfg(verus_keep_ghost)]
+            proof_decl! { let ghost located = g@; }
+            read(g, dest, from)?;
+            #[cfg(verus_keep_ghost)]
+            proof! { loaded_place(start, begin, located, g@, *expr, from, dest as int); }
+            Ok(())
+        }
+        Expr::Unary(op, value) => {
+            if *op == "not" {
+                logical_not(g, value, dest)?;
+                #[cfg(verus_keep_ghost)]
+                proof! { not_operand(start, begin, g@, *expr, dest as int); }
+                return Ok(());
+            }
+            let op = if *op == "-" {
+                Op::Unm
+            } else if *op == "~" {
+                Op::Bnot
+            } else if *op == "#" {
+                Op::Len
+            } else {
+                return failure("unknown unary operator");
+            };
+            // Unary instructions read B before writing A. A bare
+            // local already occupies a valid source register.
+            let mut next = dest;
+            let source = operand(g, value, &mut next)?;
+            #[cfg(verus_keep_ghost)]
+            proof_decl! { let ghost first = g@; }
+            g.emit(op, dest, source, 0)?;
+            #[cfg(verus_keep_ghost)]
+            proof! { unary_operand(start, begin, first, g@, *expr, source as int, dest as int, next as int); }
+            Ok(())
+        }
+        Expr::Chain(..) => {
+            chain(g, expr, dest)?;
+            #[cfg(verus_keep_ghost)]
+            proof! { grown(start, begin, g@); }
+            Ok(())
+        }
+        Expr::Binary(..) => {
+            binary_expression(g, expr, dest)?;
+            #[cfg(verus_keep_ghost)]
+            proof! { grown(start, begin, g@); }
+            Ok(())
+        }
+        Expr::Concat(..) | Expr::Call(..) | Expr::Method(..) | Expr::Function(..) => {
+            match expr {
+                Expr::Concat(parts) => g.concat(parts, dest)?,
+                Expr::Function(params, vararg, body, info) => {
+                    g.closure(params, vararg, body, info, dest)?
+                }
+                _ => g.call(expr, dest, 2)?,
+            }
+            #[cfg(verus_keep_ghost)]
+            proof! { no_value(start, begin, g@, *expr, dest as int); }
+            Ok(())
+        }
+    }
+}

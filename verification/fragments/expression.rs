@@ -1,0 +1,3101 @@
+//! Source expressions, their values over an abstract store and the code
+//! that the shared lowering functions emit for them. The machine is the
+//! mixed trace. A source value of None lies outside its domain.
+use super::super::{raw, readable, supported_key, Address, Entry, Layout};
+use super::*;
+use crate::branch::{compare_pool, compare_small, comparison_order, known, relation};
+use crate::constants::MAX_SHORT_STRING;
+use crate::lowering::{immediate, indexed_event, indexed_pair, lookup};
+use crate::places::{integer_key, key_falls_through, Place};
+use crate::{a_of, abc, b_of, branch, bx_of, c_of, cleared, delta, live, lowering, short_constant, tag, Instruction, Result, Value};
+use std::rc::Rc;
+use vstd::prelude::*;
+
+verus! {
+pub(crate) type M = spec_fn(Ctx, Store) -> Option<(Value, Store)>;
+
+// A finished prototype: its layout and the names of its upvalues.
+pub(crate) struct Ctx { l: Layout, cap: Seq<String> }
+
+// Locals are visible by slot. Every other binding lives outside the frame.
+pub(crate) struct Store { locals: Seq<Value>, outside: Seq<Value>, log: Seq<Entry>, id: usize }
+
+pub(crate) enum Ref { Slot(int), Outside(int), Field(Address) }
+
+pub(crate) closed spec fn deref(r: Ref, s: Store) -> Value {
+    match r {
+        Ref::Slot(i) => s.locals[i],
+        Ref::Outside(i) => s.outside[i],
+        Ref::Field(at) => raw(s.log, at),
+    }
+}
+
+pub(crate) closed spec fn find(cap: Seq<String>, name: Seq<char>) -> Option<int>
+    decreases cap.len(),
+{
+    if cap.len() == 0 { None } else {
+        match find(cap.drop_last(), name) {
+            Some(i) => Some(i),
+            None => if cap.last()@ == name { Some(cap.len() - 1) } else { None },
+        }
+    }
+}
+
+pub(crate) closed spec fn text(l: Layout, bytes: Seq<u8>) -> Value {
+    Value::Text(super::strings::name(&l, bytes).unwrap() as u64, bytes.len() as usize)
+}
+
+pub(crate) closed spec fn field(table: Value, key: Value) -> Option<Ref> {
+    if table is Table && supported_key(key) {
+        Some(Ref::Field(Address { table: table->Table_0, key }))
+    } else { None }
+}
+
+pub(crate) closed spec fn binding(name: Seq<char>, locals: Seq<(String, usize)>, x: Ctx, s: Store) -> Option<Ref> {
+    match lookup(locals, name, locals.len()) {
+        Some(r) => if r < s.locals.len() { Some(Ref::Slot(r as int)) } else { None },
+        None => match find(x.cap, name) {
+            Some(i) => {
+                let at = x.l.up@[i] - x.l.regs.len();
+                if 0 <= at < s.outside.len() { Some(Ref::Outside(at)) } else { None }
+            },
+            None => None,
+        },
+    }
+}
+
+// A free name is a field of whichever _ENV is in scope.
+pub(crate) closed spec fn variable(name: Seq<char>, locals: Seq<(String, usize)>, x: Ctx, s: Store) -> Option<Ref> {
+    match binding(name, locals, x, s) {
+        Some(r) => Some(r),
+        None => if lookup(locals, name, locals.len()).is_some() || find(x.cap, name).is_some() { None }
+            else {
+                match binding("_ENV"@, locals, x, s) {
+                    Some(env) => field(deref(env, s), text(x.l, vstd::utf8::encode_utf8(name))),
+                    None => None,
+                }
+            },
+    }
+}
+
+pub(crate) closed spec fn event(op: Seq<char>) -> Option<usize> {
+    if op == "+"@ { Some(6) } else if op == "-"@ { Some(7) } else if op == "*"@ { Some(8) }
+    else if op == "%"@ { Some(9) } else if op == "^"@ { Some(10) } else if op == "/"@ { Some(11) }
+    else if op == "//"@ { Some(12) } else if op == "&"@ { Some(13) } else if op == "|"@ { Some(14) }
+    else if op == "~"@ { Some(15) } else if op == "<<"@ { Some(16) } else if op == ">>"@ { Some(17) }
+    else { None }
+}
+
+// Integers only. A zero divisor, a float result and any metamethod leave
+// the domain of the machine.
+pub(crate) closed spec fn operate(op: Seq<char>, a: Value, b: Value) -> Option<Value> {
+    if !(a is Int && b is Int) { None } else {
+        match event(op) {
+            Some(e) => if e == 10 || e == 11 || ((e == 9 || e == 12) && b->Int_0 == 0) { None }
+                else { Some(lowering::binary(e, a, b)) },
+            None => if branch::known(op) { Some(Value::Bool(branch::holds(op, a->Int_0, b->Int_0))) }
+                else { None },
+        }
+    }
+}
+
+pub(crate) closed spec fn unary(op: Seq<char>, a: Value) -> Option<Value> {
+    if op == "not"@ { Some(Value::Bool(!live(a))) }
+    else if op == "-"@ { if a is Int { Some(Value::Int(0i64.wrapping_sub(a->Int_0))) } else { None } }
+    else if op == "~"@ { if a is Int { Some(Value::Int(!a->Int_0)) } else { None } }
+    else if op == "#"@ {
+        if a is Text && a->Text_1 <= i64::MAX { Some(Value::Int(a->Text_1 as i64)) } else { None }
+    } else { None }
+}
+
+pub(crate) closed spec fn logical(op: Seq<char>) -> bool { op == "and"@ || op == "or"@ }
+
+// The same variants as the parser, with opaque statements in functions.
+pub(crate) struct Block { statements: usize }
+pub(crate) struct FunctionLines { first: u32 }
+pub(crate) enum Expr {
+    Nil,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Bytes(Rc<Vec<u8>>),
+    Var(String),
+    Vararg,
+    Paren(Box<Expr>),
+    Table(Vec<(Option<Expr>, Expr)>),
+    Index(Box<Expr>, Box<Expr>),
+    Unary(&'static str, Box<Expr>),
+    Binary(&'static str, Box<Expr>, Box<Expr>, Option<(u32, u32)>),
+    Chain(Box<Expr>, Vec<(&'static str, Expr)>),
+    Concat(Vec<Expr>),
+    Function(Vec<String>, Option<String>, Block, FunctionLines),
+    Call(Box<Expr>, Vec<Expr>, u32),
+    Method(Box<Expr>, String, Vec<Expr>, u32),
+}
+
+pub(crate) closed spec fn eval(e: Expr, g: Scope, x: Ctx, s: Store) -> Option<(Value, Store)>
+    decreases e, 1int,
+{
+    match e {
+        Expr::Nil => Some((Value::Nil, s)),
+        Expr::Bool(b) => Some((Value::Bool(b), s)),
+        Expr::Int(i) => Some((Value::Int(i), s)),
+        Expr::Bytes(b) => Some((text(x.l, b@), s)),
+        Expr::Paren(inner) => eval(*inner, g, x, s),
+        Expr::Var(_) | Expr::Index(..) => match place_of(e, g, x, s) {
+            Some((r, t)) => Some((deref(r, t), t)),
+            None => None,
+        },
+        Expr::Unary(op, inner) => match eval(*inner, g, x, s) {
+            Some((v, t)) => match unary(op@, v) { Some(r) => Some((r, t)), None => None },
+            None => None,
+        },
+        Expr::Binary(op, left, right, _) => match eval(*left, g, x, s) {
+            Some((v, t)) => combine(op@, v, *right, g, x, t),
+            None => None,
+        },
+        Expr::Chain(first, steps) => match eval(*first, g, x, s) {
+            Some((v, t)) => apply(steps@, v, g, x, t),
+            None => None,
+        },
+        _ => None,
+    }
+}
+
+pub(crate) closed spec fn combine(op: Seq<char>, v: Value, right: Expr, g: Scope, x: Ctx, s: Store) -> Option<(Value, Store)>
+    decreases right, 2int,
+{
+    if logical(op) && live(v) == (op == "or"@) { Some((v, s)) } else {
+        match eval(right, g, x, s) {
+            Some((w, t)) => if logical(op) { Some((w, t)) } else {
+                match operate(op, v, w) { Some(r) => Some((r, t)), None => None }
+            },
+            None => None,
+        }
+    }
+}
+
+pub(crate) closed spec fn apply(steps: Seq<(&'static str, Expr)>, v: Value, g: Scope, x: Ctx, s: Store) -> Option<(Value, Store)>
+    decreases steps, 3int,
+{
+    if steps.len() == 0 { Some((v, s)) } else {
+        match apply(steps.drop_last(), v, g, x, s) {
+            Some((w, t)) => combine(steps.last().0@, w, steps.last().1, g, x, t),
+            None => None,
+        }
+    }
+}
+
+pub(crate) closed spec fn place_of(e: Expr, g: Scope, x: Ctx, s: Store) -> Option<(Ref, Store)>
+    decreases e, 0int,
+{
+    match e {
+        Expr::Var(name) => match variable(name@, g.locals, x, s) { Some(r) => Some((r, s)), None => None },
+        Expr::Index(table, key) => if hidden(*table, g) || pending(*table, *key, g, x) { None } else {
+            match eval(*table, g, x, s) {
+                Some((t, u)) => match eval(*key, g, x, u) {
+                    Some((k, w)) => match field(t, k) { Some(r) => Some((r, w)), None => None },
+                    None => None,
+                },
+                None => None,
+            }
+        },
+        _ => None,
+    }
+}
+
+// The scope seen by an expression. The parser rejects every use of the
+// hidden vararg table other than an index, which has its own opcode.
+pub(crate) struct Scope { locals: Seq<(String, usize)>, vararg: Option<Seq<char>>, fixed: int }
+
+// Emission of these keys ends by moving the pending result to another
+// register, as luaK_indexed does. That edit has no theorem yet.
+pub(crate) closed spec fn pending(table: Expr, key: Expr, g: Scope, x: Ctx) -> bool {
+    unplaced(key) && match table {
+        Expr::Var(name) => slot(name@, g).is_none() && find(x.cap, name@).is_some(),
+        _ => false,
+    }
+}
+
+pub(crate) closed spec fn unplaced(key: Expr) -> bool {
+    let e = bare(key);
+    e is Index || e is Vararg || e is Unary || e is Binary || e is Chain
+}
+
+pub(crate) closed spec fn hidden(table: Expr, g: Scope) -> bool {
+    match table { Expr::Var(name) => hidden_name(name@, g), _ => false }
+}
+
+pub(crate) closed spec fn hidden_name(name: Seq<char>, g: Scope) -> bool {
+    g.vararg == Some(name) && lookup(g.locals, name, g.locals.len()) == Some(g.fixed as usize)
+}
+
+pub(crate) closed spec fn meaning(e: Expr, g: Scope) -> M { |x: Ctx, s: Store| eval(e, g, x, s) }
+
+// Reachability in the mixed trace, with the number of dispatches hidden.
+pub(crate) closed spec fn reaches(l: Layout, code: Seq<u32>, a: Snapshot, b: Snapshot) -> bool {
+    exists |n: nat| #[trigger] trace(&l, a.0, a.1, a.2, a.3, code, n) == Some(b)
+}
+
+proof fn split(l: Layout, code: Seq<u32>, a: Snapshot, n: nat, m: nat)
+    requires trace(&l, a.0, a.1, a.2, a.3, code, n).is_some(),
+    ensures ({
+        let b = trace(&l, a.0, a.1, a.2, a.3, code, n).unwrap();
+        trace(&l, a.0, a.1, a.2, a.3, code, n + m) == trace(&l, b.0, b.1, b.2, b.3, code, m)
+    }),
+    decreases n,
+{
+    if n > 0 {
+        let b = transition(&l, a.0, a.1, a.2, a.3, code);
+        split(l, code, b, (n - 1) as nat, m);
+    }
+}
+
+proof fn join(l: Layout, code: Seq<u32>, a: Snapshot, b: Snapshot, c: Snapshot)
+    requires reaches(l, code, a, b), reaches(l, code, b, c),
+    ensures reaches(l, code, a, c),
+{
+    let n = choose |n: nat| #[trigger] trace(&l, a.0, a.1, a.2, a.3, code, n) == Some(b);
+    let m = choose |m: nat| #[trigger] trace(&l, b.0, b.1, b.2, b.3, code, m) == Some(c);
+    split(l, code, a, n, m);
+    assert(trace(&l, a.0, a.1, a.2, a.3, code, n + m) == Some(c));
+}
+
+proof fn stay(l: Layout, code: Seq<u32>, a: Snapshot)
+    ensures reaches(l, code, a, a),
+{
+    assert(trace(&l, a.0, a.1, a.2, a.3, code, 0) == Some(a));
+}
+
+proof fn once(l: Layout, code: Seq<u32>, a: Snapshot)
+    requires valid(&l, a.0, a.1, a.2, a.3, code),
+    ensures reaches(l, code, a, transition(&l, a.0, a.1, a.2, a.3, code)),
+{
+    let b = transition(&l, a.0, a.1, a.2, a.3, code);
+    assert(trace(&l, b.0, b.1, b.2, b.3, code, 0) == Some(b));
+    assert(trace(&l, a.0, a.1, a.2, a.3, code, 1) == Some(b));
+}
+
+pub(crate) closed spec fn scalar(w: u32) -> bool {
+    match tag(w) {
+        9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 26 | 27 | 38 | 39 | 53 | 54 | 68 | 76
+        | 78 | 79 | 80 | 81 | 83 => false,
+        _ => true,
+    }
+}
+
+// One register instruction that writes at most A.
+proof fn scalar_step(l: Layout, code: Seq<u32>, a: Snapshot, regs: Seq<Value>, pc: int)
+    requires
+        0 <= a.3 < code.len(), scalar(code[a.3]), l.regs.len() <= a.0.len(),
+        crate::valid(code[a.3], a.0.take(l.regs.len() as int), l.constants@, a.3, code),
+        crate::update(code[a.3], a.0.take(l.regs.len() as int), l.constants@, code, a.3) == regs,
+        crate::next_pc(code[a.3], a.3, a.0.take(l.regs.len() as int), l.constants@, code) == pc,
+    ensures reaches(l, code, a, (regs + a.0.skip(l.regs.len() as int), a.1, a.2, pc)),
+{
+    assert(!super::super::numeric::supported(code[a.3])) by {
+        reveal(super::super::numeric::supported);
+    }
+    once(l, code, a);
+}
+
+// What the emitter knows about one word.
+pub(crate) open spec fn word(w: u32, op: u32, a: int, b: int, c: int, k: bool) -> bool {
+    tag(w) == op && a_of(w) == a && b_of(w) == b && c_of(w) == c && (w & 32768u32 != 0) == k
+}
+
+// The state of the emitter that the theorems observe.
+pub(crate) struct Gen {
+    pub(crate) code: Seq<u32>, pub(crate) constants: Seq<Constant>, pub(crate) captured: Seq<String>,
+    pub(crate) outer: Seq<String>, pub(crate) scope: Scope, pub(crate) top: int, pub(crate) stack: int,
+}
+
+pub(crate) enum Constant { Nil, Bool(bool), Int(i64), Float(f64), Bytes(Rc<Vec<u8>>) }
+
+pub(crate) closed spec fn constant_value(k: Constant, l: Layout) -> Value {
+    match k {
+        Constant::Nil | Constant::Float(_) => Value::Nil,
+        Constant::Bool(b) => Value::Bool(b),
+        Constant::Int(i) => Value::Int(i),
+        Constant::Bytes(b) => text(l, b@),
+    }
+}
+
+pub(crate) closed spec fn visible(outer: Seq<String>, name: Seq<char>) -> bool {
+    name == "_ENV"@ || exists |i: int| 0 <= i < outer.len() && #[trigger] outer[i]@ == name
+}
+
+pub(crate) closed spec fn sane(g: Gen) -> bool {
+    &&& forall |i: int| 0 <= i < g.scope.locals.len() ==> #[trigger] g.scope.locals[i].1 < g.top
+    &&& forall |i: int| 0 <= i < g.captured.len() ==> visible(g.outer, #[trigger] g.captured[i]@)
+    &&& 0 <= g.top && g.stack <= 255
+}
+
+pub(crate) closed spec fn prefix<T>(a: Seq<T>, b: Seq<T>) -> bool {
+    a.len() <= b.len() && forall |i: int| 0 <= i < a.len() ==> #[trigger] b[i] == a[i]
+}
+
+// The finished prototype serves this emitter state.
+pub(crate) closed spec fn serves(x: Ctx, g: Gen) -> bool {
+    &&& prefix(g.captured, x.cap) && x.cap.len() == x.l.up.len()
+    &&& forall |i: int| 0 <= i < x.cap.len() ==> visible(g.outer, #[trigger] x.cap[i]@)
+    &&& g.constants.len() <= x.l.constants.len()
+    &&& forall |i: int| 0 <= i < g.constants.len() ==>
+        #[trigger] g.constants[i] is Float || x.l.constants@[i] == constant_value(g.constants[i], x.l)
+    &&& g.stack <= x.l.regs.len() <= 255
+    &&& forall |i: int| 0 <= i < x.l.regs.len() ==> #[trigger] x.l.regs@[i] == i
+}
+
+// Any machine state about to run the words emitted since start. Later
+// passes may only change words outside that range.
+pub(crate) closed spec fn starts(start: int, g: Gen, x: Ctx, code: Seq<u32>, c: Snapshot) -> bool {
+    &&& serves(x, g)
+    &&& g.code.len() < code.len()
+    &&& forall |i: int| start <= i < g.code.len() ==> #[trigger] code[i] == g.code[i]
+    &&& c.3 == start
+    &&& g.top <= x.l.regs.len() <= c.0.len()
+    &&& forall |i: int| 0 <= i < x.l.up.len() ==> x.l.regs.len() <= #[trigger] x.l.up@[i] < c.0.len()
+}
+
+pub(crate) closed spec fn store(g: Gen, x: Ctx, c: Snapshot) -> Store {
+    Store { locals: c.0.take(g.top), outside: c.0.skip(x.l.regs.len() as int), log: c.1, id: c.2 }
+}
+
+// Only registers from lo up, and the named result, may differ.
+pub(crate) closed spec fn frame(x: Ctx, a: Seq<Value>, b: Seq<Value>, lo: int, r: int, direct: bool) -> bool {
+    a.len() == b.len() && forall |i: int| 0 <= i < a.len() && (i < lo || x.l.regs.len() <= i)
+        && !(direct && i == r) ==> #[trigger] b[i] == a[i]
+}
+
+pub(crate) closed spec fn lands(g: Gen, x: Ctx, code: Seq<u32>, c: Snapshot, out: (Value, Store), d: Snapshot,
+              r: int, lo: int, direct: bool) -> bool {
+    let (v, s) = out;
+    &&& reaches(x.l, code, c, d) && d.3 == g.code.len()
+    &&& frame(x, c.0, d.0, lo, r, direct) && 0 <= r < x.l.regs.len() && d.0[r] == v
+    &&& d.1 == s.log && d.2 == s.id
+    &&& s.locals == c.0.take(g.top) && s.outside == c.0.skip(x.l.regs.len() as int)
+}
+
+// The simulation theorem for one emitted range. If the source gives a
+// value and a store, the words reach the end with that value in r and
+// that store, leaving every register below lo alone. When direct is set
+// r itself may be below lo.
+pub(crate) closed spec fn yields(start: int, g: Gen, m: M, r: int, lo: int, direct: bool) -> bool {
+    forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(start, g, x, code, c) ==>
+        match m(x, store(g, x, c)) {
+            None => true,
+            Some(out) => exists |d: Snapshot| #[trigger] lands(g, x, code, c, out, d, r, lo, direct),
+        }
+}
+
+// Emission appends code. It may add constants and captures and widen the
+// frame, but never changes the lexical scope. Words before start may
+// have been patched.
+pub(crate) closed spec fn later(start: int, a: Gen, b: Gen) -> bool {
+    &&& sane(b) && a.code.len() <= b.code.len()
+    &&& forall |i: int| start <= i < a.code.len() ==> #[trigger] b.code[i] == a.code[i]
+    &&& prefix(a.constants, b.constants) && prefix(a.captured, b.captured)
+    &&& a.outer == b.outer && a.scope == b.scope && a.top == b.top && a.stack <= b.stack
+}
+
+pub(crate) closed spec fn grows(a: Gen, b: Gen) -> bool { later(0, a, b) }
+
+proof fn earlier(start: int, a: Gen, b: Gen, x: Ctx, code: Seq<u32>, c: Snapshot)
+    requires later(start, a, b), starts(start, b, x, code, c),
+    ensures starts(start, a, x, code, c), store(a, x, c) == store(b, x, c),
+{
+    assert forall |i: int| 0 <= i < a.constants.len() implies
+        #[trigger] a.constants[i] is Float || x.l.constants@[i] == constant_value(a.constants[i], x.l) by {
+        assert(b.constants[i] == a.constants[i]);
+    }
+    assert forall |i: int| 0 <= i < a.captured.len() implies #[trigger] x.cap[i] == a.captured[i] by {
+        assert(b.captured[i] == a.captured[i]);
+    }
+}
+
+proof fn resume(start: int, a: Gen, b: Gen, x: Ctx, code: Seq<u32>, c: Snapshot, out: (Value, Store),
+                d: Snapshot, r: int, lo: int)
+    requires
+        0 <= start <= a.code.len(), later(start, a, b), starts(start, b, x, code, c),
+        lands(a, x, code, c, out, d, r, lo, false), a.top <= lo,
+    ensures starts(a.code.len() as int, b, x, code, d), store(b, x, d) == out.1,
+{
+    assert(d.0.take(b.top) =~= c.0.take(b.top));
+    assert(d.0.skip(x.l.regs.len() as int) =~= c.0.skip(x.l.regs.len() as int));
+}
+
+proof fn run(start: int, g: Gen, m: M, r: int, lo: int, direct: bool, x: Ctx, code: Seq<u32>, c: Snapshot)
+    -> (d: Snapshot)
+    requires yields(start, g, m, r, lo, direct), starts(start, g, x, code, c), m(x, store(g, x, c)).is_some(),
+    ensures lands(g, x, code, c, m(x, store(g, x, c)).unwrap(), d, r, lo, direct),
+{
+    choose |d: Snapshot| #[trigger] lands(g, x, code, c, m(x, store(g, x, c)).unwrap(), d, r, lo, direct)
+}
+
+// The emitted code may compute more than the source asks for.
+pub(crate) closed spec fn refines(source: M, m: M) -> bool {
+    forall |x: Ctx, s: Store| (#[trigger] source(x, s)).is_some() ==> m(x, s) == source(x, s)
+}
+
+proof fn weaken(start: int, g: Gen, m: M, source: M, r: int, lo: int, direct: bool)
+    requires yields(start, g, m, r, lo, direct), refines(source, m),
+    ensures yields(start, g, source, r, lo, direct),
+{
+    assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(start, g, x, code, c)
+        && source(x, store(g, x, c)).is_some() implies
+        exists |d: Snapshot| #[trigger] lands(g, x, code, c, source(x, store(g, x, c)).unwrap(), d, r, lo, direct) by {
+        let d = run(start, g, m, r, lo, direct, x, code, c);
+    }
+}
+
+// Lower the bound, or stop calling out a result that is above it.
+proof fn relax(start: int, g: Gen, m: M, r: int, lo: int, direct: bool, low: int)
+    requires yields(start, g, m, r, lo, direct), low <= lo || lo == 255, direct ==> low <= r,
+    ensures yields(start, g, m, r, low, false),
+{
+    assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(start, g, x, code, c)
+        && m(x, store(g, x, c)).is_some() implies
+        exists |d: Snapshot| #[trigger] lands(g, x, code, c, m(x, store(g, x, c)).unwrap(), d, r, low, false) by {
+        let d = run(start, g, m, r, lo, direct, x, code, c);
+        assert(lands(g, x, code, c, m(x, store(g, x, c)).unwrap(), d, r, low, false));
+    }
+}
+
+// Append one word that turns the value in src into f of it in dest.
+pub(crate) closed spec fn mapped(m: M, f: spec_fn(Ctx, Value) -> Option<Value>) -> M {
+    |x: Ctx, s: Store| match m(x, s) {
+        Some((v, t)) => match f(x, v) { Some(w) => Some((w, t)), None => None },
+        None => None,
+    }
+}
+
+pub(crate) closed spec fn pushed(a: Gen, b: Gen, w: u32) -> bool {
+    a.code.push(w) == b.code && later(0, a, b)
+}
+
+proof fn write_value(x: Ctx, code: Seq<u32>, d: Snapshot, dest: int, v: Value, pc: int)
+    requires
+        0 <= d.3 < code.len(), scalar(code[d.3]), 0 <= dest < x.l.regs.len() <= d.0.len(),
+        crate::valid(code[d.3], d.0.take(x.l.regs.len() as int), x.l.constants@, d.3, code),
+        crate::update(code[d.3], d.0.take(x.l.regs.len() as int), x.l.constants@, code, d.3)
+            == d.0.take(x.l.regs.len() as int).update(dest, v),
+        crate::next_pc(code[d.3], d.3, d.0.take(x.l.regs.len() as int), x.l.constants@, code) == pc,
+    ensures reaches(x.l, code, d, (d.0.update(dest, v), d.1, d.2, pc)),
+{
+    let n = x.l.regs.len() as int;
+    scalar_step(x.l, code, d, d.0.take(n).update(dest, v), pc);
+    assert(d.0.take(n).update(dest, v) + d.0.skip(n) =~= d.0.update(dest, v));
+}
+
+proof fn land(a: Gen, b: Gen, x: Ctx, code: Seq<u32>, c: Snapshot, out: (Value, Store), d: Snapshot,
+              src: int, lo: int, dest: int, v: Value) -> (e: Snapshot)
+    requires
+        lands(a, x, code, c, out, d, src, lo, false), later(0, a, b), 0 <= dest < x.l.regs.len() <= c.0.len(),
+        reaches(x.l, code, d, (d.0.update(dest, v), d.1, d.2, b.code.len() as int)),
+    ensures lands(b, x, code, c, (v, out.1), e, dest, lo, true),
+{
+    let e: Snapshot = (d.0.update(dest, v), d.1, d.2, b.code.len() as int);
+    join(x.l, code, c, d, e);
+    e
+}
+
+pub(crate) closed spec fn unary_code(op: Seq<char>) -> u32 {
+    if op == "not"@ { 51 } else if op == "-"@ { 49 } else if op == "~"@ { 50 } else { 52 }
+}
+
+pub(crate) closed spec fn unary_meaning(op: Seq<char>, m: M) -> M { mapped(m, |x: Ctx, v: Value| unary(op, v)) }
+
+proof fn unary_word(start: int, a: Gen, b: Gen, m: M, op: Seq<char>, src: int, lo: int, dest: int, w: u32)
+    requires
+        0 <= start <= a.code.len(), yields(start, a, m, src, lo, false), pushed(a, b, w),
+        word(w, unary_code(op), dest, src, 0, false), dest < b.stack, a.top <= lo,
+    ensures yields(start, b, unary_meaning(op, m), dest, lo, true),
+{
+    let f = unary_meaning(op, m);
+    assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(start, b, x, code, c)
+        && f(x, store(b, x, c)).is_some() implies
+        exists |d: Snapshot| #[trigger] lands(b, x, code, c, f(x, store(b, x, c)).unwrap(), d, dest, lo, true) by {
+        earlier(start, a, b, x, code, c);
+        let d = run(start, a, m, src, lo, false, x, code, c);
+        let out = m(x, store(a, x, c)).unwrap();
+        let v = unary(op, out.0).unwrap();
+        assert(code[d.3] == b.code[d.3]);
+        write_value(x, code, d, dest, v, d.3 + 1);
+        let e = land(a, b, x, code, c, out, d, src, lo, dest, v);
+        assert(lands(b, x, code, c, f(x, store(b, x, c)).unwrap(), e, dest, lo, true));
+    }
+}
+
+// Syntax
+
+pub(crate) closed spec fn bare(e: Expr) -> Expr
+    decreases e,
+{
+    match e { Expr::Paren(inner) => bare(*inner), _ => e }
+}
+
+pub(crate) closed spec fn within(out: Expr, e: Expr) -> bool { out == e || decreases_to!(e => out) }
+
+pub(crate) closed spec fn slot(name: Seq<char>, g: Scope) -> Option<usize> { lookup(g.locals, name, g.locals.len()) }
+
+pub(crate) closed spec fn reads_local(e: Expr, g: Scope) -> bool {
+    bare(e) is Var && slot(bare(e)->Var_0@, g).is_some()
+}
+
+pub(crate) closed spec fn direct(e: Expr, g: Scope) -> bool {
+    match e {
+        Expr::Nil | Expr::Bool(_) | Expr::Int(_) | Expr::Float(_) | Expr::Bytes(_) => true,
+        Expr::Unary(_, v) => reads_local(*v, g),
+        _ => false,
+    }
+}
+
+pub(crate) closed spec fn truth(e: Expr) -> Option<bool>
+    decreases e,
+{
+    match e {
+        Expr::Nil => Some(false),
+        Expr::Bool(b) => Some(b),
+        Expr::Int(_) | Expr::Float(_) | Expr::Bytes(_) => Some(true),
+        Expr::Paren(inner) => truth(*inner),
+        Expr::Unary(op, inner) => if op@ == "not"@ {
+            match truth(*inner) { Some(b) => Some(!b), None => None }
+        } else { None },
+        _ => None,
+    }
+}
+
+pub(crate) closed spec fn stands_for(out: Expr, e: Expr) -> bool {
+    forall |g: Scope, x: Ctx, s: Store| (#[trigger] eval(e, g, x, s)).is_some() ==> eval(out, g, x, s) == eval(e, g, x, s)
+}
+
+pub(crate) closed spec fn known_truth(e: Expr, b: bool) -> bool {
+    forall |g: Scope, x: Ctx, s: Store| (#[trigger] eval(e, g, x, s)).is_some()
+        ==> live(eval(e, g, x, s).unwrap().0) == b && eval(e, g, x, s).unwrap().1 == s
+}
+
+// A folded number is the value of the whole expression. Floats are
+// outside the domain, so an expression that folds to one has no value.
+pub(crate) closed spec fn folds_to(e: Expr, k: Constant) -> bool {
+    match k {
+        Constant::Int(i) => forall |g: Scope, x: Ctx, s: Store| (#[trigger] eval(e, g, x, s)).is_some()
+            ==> eval(e, g, x, s) == Some((Value::Int(i), s)),
+        Constant::Float(_) => forall |g: Scope, x: Ctx, s: Store| (#[trigger] eval(e, g, x, s)).is_none(),
+        _ => false,
+    }
+}
+
+proof fn bare_value(e: Expr)
+    ensures forall |g: Scope, x: Ctx, s: Store| #[trigger] eval(e, g, x, s) == eval(bare(e), g, x, s),
+    decreases e,
+{
+    if let Expr::Paren(inner) = e {
+        bare_value(*inner);
+        assert forall |g: Scope, x: Ctx, s: Store| #[trigger] eval(e, g, x, s) == eval(bare(e), g, x, s) by {
+            assert(eval(e, g, x, s) == eval(*inner, g, x, s));
+        }
+    }
+}
+
+proof fn truth_value(e: Expr)
+    ensures truth(e).is_some() ==> known_truth(e, truth(e).unwrap()),
+    decreases e,
+{
+    if truth(e).is_some() {
+        match e {
+            Expr::Paren(inner) => truth_value(*inner),
+            Expr::Unary(_, inner) => truth_value(*inner),
+            _ => {},
+        }
+        assert forall |g: Scope, x: Ctx, s: Store| (#[trigger] eval(e, g, x, s)).is_some() implies
+            live(eval(e, g, x, s).unwrap().0) == truth(e).unwrap() && eval(e, g, x, s).unwrap().1 == s by {
+            match e {
+                Expr::Paren(inner) => { assert(eval(*inner, g, x, s).is_some()); },
+                Expr::Unary(_, inner) => { assert(eval(*inner, g, x, s).is_some()); },
+                _ => {},
+            }
+        }
+    }
+}
+}
+
+verus! {
+pub(crate) closed spec fn chained(first: Expr, steps: Seq<(&'static str, Expr)>, g: Scope, x: Ctx, s: Store) -> Option<(Value, Store)> {
+    match eval(first, g, x, s) { Some((v, t)) => apply(steps, v, g, x, t), None => None }
+}
+
+proof fn apply_prefix(steps: Seq<(&'static str, Expr)>, n: int, v: Value, g: Scope, x: Ctx, s: Store)
+    requires 0 <= n <= steps.len(), apply(steps, v, g, x, s).is_some(),
+    ensures apply(steps.take(n), v, g, x, s).is_some(),
+    decreases steps.len(),
+{
+    if n < steps.len() {
+        apply_prefix(steps.drop_last(), n, v, g, x, s);
+        assert(steps.drop_last().take(n) =~= steps.take(n));
+    } else { assert(steps.take(n) =~= steps); }
+}
+
+pub(crate) closed spec fn reached(e: Expr, first: Expr, steps: Seq<(&'static str, Expr)>, lhs: Expr) -> bool {
+    forall |g: Scope, x: Ctx, s: Store| (#[trigger] eval(e, g, x, s)).is_some()
+        ==> chained(first, steps, g, x, s) == eval(lhs, g, x, s)
+}
+
+proof fn reach_first(e: Expr)
+    requires e is Chain,
+    ensures reached(e, *e->Chain_0, e->Chain_1@.take(0), *e->Chain_0), decreases_to!(e => *e->Chain_0),
+{
+    let steps = e->Chain_1@.take(0);
+    assert forall |g: Scope, x: Ctx, s: Store| (#[trigger] eval(e, g, x, s)).is_some() implies
+        chained(*e->Chain_0, steps, g, x, s) == eval(*e->Chain_0, g, x, s) by {}
+}
+
+proof fn reach_next(e: Expr, i: int, lhs: Expr, conjunction: bool)
+    requires
+        e is Chain, 0 <= i < e->Chain_1.len(), reached(e, *e->Chain_0, e->Chain_1@.take(i), lhs),
+        known_truth(lhs, conjunction),
+        e->Chain_1@[i].0@ == (if conjunction { "and"@ } else { "or"@ }),
+    ensures
+        reached(e, *e->Chain_0, e->Chain_1@.take(i + 1), e->Chain_1@[i].1),
+        decreases_to!(e => e->Chain_1@[i].1),
+{
+    broadcast use vstd::std_specs::vec::group_vec_axioms;
+    let steps = e->Chain_1@;
+    words();
+    assert(steps.take(i + 1).drop_last() =~= steps.take(i));
+    assert forall |g: Scope, x: Ctx, s: Store| (#[trigger] eval(e, g, x, s)).is_some() implies
+        chained(*e->Chain_0, steps.take(i + 1), g, x, s) == eval(steps[i].1, g, x, s) by {
+        let (v, t) = eval(*e->Chain_0, g, x, s).unwrap();
+        apply_prefix(steps, i, v, g, x, t);
+        let (w, u) = eval(lhs, g, x, s).unwrap();
+        assert(apply(steps.take(i), v, g, x, t) == Some((w, u)));
+        assert(steps.take(i + 1).last() == steps[i]);
+        assert(apply(steps.take(i + 1), v, g, x, t) == combine(steps[i].0@, w, steps[i].1, g, x, u));
+        assert(eval(steps[i].1, g, x, u) == combine(steps[i].0@, w, steps[i].1, g, x, u));
+    }
+    let step = e->Chain_1[i];
+    assert(decreases_to!(e->Chain_1 => step));
+}
+
+proof fn reach_end(e: Expr, lhs: Expr)
+    requires e is Chain, reached(e, *e->Chain_0, e->Chain_1@.take(e->Chain_1.len() as int), lhs),
+    ensures stands_for(lhs, e),
+{
+    let steps = e->Chain_1@;
+    assert(steps.take(steps.len() as int) =~= steps);
+    assert forall |g: Scope, x: Ctx, s: Store| (#[trigger] eval(e, g, x, s)).is_some() implies
+        eval(lhs, g, x, s) == eval(e, g, x, s) by {
+        assert(chained(*e->Chain_0, steps, g, x, s) == eval(e, g, x, s));
+    }
+}
+
+proof fn truth_of_bare(e: Expr, inner: Expr, b: bool)
+    requires stands_for(inner, e), known_truth(inner, b),
+    ensures known_truth(e, b),
+{
+    assert forall |g: Scope, x: Ctx, s: Store| (#[trigger] eval(e, g, x, s)).is_some() implies
+        live(eval(e, g, x, s).unwrap().0) == b && eval(e, g, x, s).unwrap().1 == s by {
+        assert(eval(inner, g, x, s).is_some());
+    }
+}
+
+proof fn truth_of_not(e: Expr, b: bool)
+    requires e is Unary, e->Unary_0@ == "not"@, known_truth(*e->Unary_1, b),
+    ensures known_truth(e, !b),
+{
+    assert forall |g: Scope, x: Ctx, s: Store| (#[trigger] eval(e, g, x, s)).is_some() implies
+        live(eval(e, g, x, s).unwrap().0) == !b && eval(e, g, x, s).unwrap().1 == s by {
+        assert(eval(*e->Unary_1, g, x, s).is_some());
+    }
+}
+
+proof fn stands_trans(c: Expr, b: Expr, a: Expr)
+    requires stands_for(c, b), stands_for(b, a),
+    ensures stands_for(c, a),
+{
+    assert forall |g: Scope, x: Ctx, s: Store| (#[trigger] eval(a, g, x, s)).is_some() implies
+        eval(c, g, x, s) == eval(a, g, x, s) by { assert(eval(b, g, x, s).is_some()); }
+}
+
+proof fn stands_bare(e: Expr)
+    ensures stands_for(bare(e), e),
+{
+    bare_value(e);
+}
+
+// Skipping a literal left operand keeps the value of the right one.
+proof fn stands_right(e: Expr, conjunction: bool)
+    requires
+        e is Binary, known_truth(*e->Binary_1, conjunction),
+        e->Binary_0@ == (if conjunction { "and"@ } else { "or"@ }),
+    ensures stands_for(*e->Binary_2, e),
+{
+    words();
+    assert forall |g: Scope, x: Ctx, s: Store| (#[trigger] eval(e, g, x, s)).is_some() implies
+        eval(*e->Binary_2, g, x, s) == eval(e, g, x, s) by {
+        assert(eval(*e->Binary_1, g, x, s).is_some());
+        let (v, t) = eval(*e->Binary_1, g, x, s).unwrap();
+        assert(eval(e, g, x, s) == combine(e->Binary_0@, v, *e->Binary_2, g, x, t));
+        assert(eval(*e->Binary_2, g, x, t) == combine(e->Binary_0@, v, *e->Binary_2, g, x, t));
+    }
+}
+
+// Distinct operator spellings.
+proof fn words()
+    ensures
+        "and"@ != "or"@, "=="@ != "~="@, "not"@ != "-"@, "not"@ != "~"@, "not"@ != "#"@, "-"@ != "~"@, "-"@ != "#"@, "~"@ != "#"@,
+        event("and"@).is_none(), event("or"@).is_none(), event(".."@).is_none(),
+        !known("and"@), !known("or"@), !known(".."@), !logical(".."@),
+        forall |op: Seq<char>| known(op) ==> #[trigger] event(op).is_none() && !logical(op),
+{
+    reveal_strlit("and"); reveal_strlit("or"); reveal_strlit("not"); reveal_strlit("#"); reveal_strlit("..");
+    reveal_strlit("+"); reveal_strlit("-"); reveal_strlit("*"); reveal_strlit("%"); reveal_strlit("^");
+    reveal_strlit("/"); reveal_strlit("//"); reveal_strlit("&"); reveal_strlit("|"); reveal_strlit("~");
+    reveal_strlit("<<"); reveal_strlit(">>"); reveal_strlit("=="); reveal_strlit("~="); reveal_strlit("<");
+    reveal_strlit("<="); reveal_strlit(">"); reveal_strlit(">=");
+    assert("-"@[0] == '-' && "~"@[0] == '~' && "#"@[0] == '#' && "+"@[0] == '+' && "*"@[0] == '*');
+    assert("%"@[0] == '%' && "^"@[0] == '^' && "/"@[0] == '/' && "&"@[0] == '&' && "|"@[0] == '|');
+    assert("//"@[0] == '/' && "<<"@[0] == '<' && ">>"@[0] == '>' && ".."@[0] == '.' && "or"@[0] == 'o');
+    assert("=="@[0] != "~="@[0]);
+    assert("=="@[0] == '=' && "~="@[0] == '~' && "<="@[0] == '<' && ">="@[0] == '>' && "<"@[0] == '<');
+    assert(">"@[0] == '>' && "<<"@[1] == '<' && ">>"@[1] == '>' && "<="@[1] == '=' && ">="@[1] == '=');
+}
+}
+
+verus! {
+// Composition
+
+proof fn grown(a: Gen, b: Gen, c: Gen)
+    requires grows(a, b), grows(b, c),
+    ensures grows(a, c),
+{
+    assert forall |i: int| 0 <= i < a.code.len() implies #[trigger] c.code[i] == a.code[i] by { assert(b.code[i] == a.code[i]); }
+    assert forall |i: int| 0 <= i < a.constants.len() implies #[trigger] c.constants[i] == a.constants[i] by {
+        assert(b.constants[i] == a.constants[i]);
+    }
+    assert forall |i: int| 0 <= i < a.captured.len() implies #[trigger] c.captured[i] == a.captured[i] by {
+        assert(b.captured[i] == a.captured[i]);
+    }
+}
+
+proof fn kept(a: Gen, b: Gen)
+    requires
+        sane(a), prefix(a.code, b.code), prefix(a.constants, b.constants), a.captured == b.captured, a.outer == b.outer,
+        a.scope == b.scope, a.top == b.top, a.stack <= b.stack <= 255,
+    ensures grows(a, b),
+{
+}
+
+proof fn same(a: Gen)
+    requires sane(a),
+    ensures grows(a, a),
+{
+}
+
+pub(crate) closed spec fn emits(a: Gen, b: Gen, e: Expr, r: int, lo: int, direct: bool) -> bool {
+    yields(a.code.len() as int, b, meaning(e, a.scope), r, lo, direct)
+}
+
+pub(crate) closed spec fn constant(k: Constant) -> M { |x: Ctx, s: Store| Some((constant_value(k, x.l), s)) }
+
+pub(crate) closed spec fn negation(m: M) -> M { unary_meaning("not"@, m) }
+
+// Where an operand ended up. A local stays where it is, so nothing
+// below the frontier was written. Any other value is in the slot at lo.
+pub(crate) closed spec fn placed(a: Gen, b: Gen, e: Expr, r: int, lo: int, next: int) -> bool {
+    &&& yields(a.code.len() as int, b, meaning(e, a.scope), r, if next == lo { 255 } else { lo }, false)
+    &&& if next == lo { 0 <= r < a.top } else { next == lo + 1 && r == lo && a.top <= lo && r < b.stack }
+    &&& reads_local(e, a.scope) ==> next == lo
+}
+
+// Both result forms of a rule that reads one operand.
+pub(crate) closed spec fn finished(a: Gen, b: Gen, m: M, dest: int, local: bool) -> bool {
+    &&& a.top <= dest ==> yields(a.code.len() as int, b, m, dest, dest, false)
+    &&& local ==> yields(a.code.len() as int, b, m, dest, 255, true)
+}
+
+proof fn settle(a: Gen, b: Gen, e: Expr, dest: int, lo: int, direct: bool)
+    requires emits(a, b, e, dest, lo, direct), dest <= lo,
+    ensures emits(a, b, e, dest, dest, false),
+{
+    relax(a.code.len() as int, b, meaning(e, a.scope), dest, lo, direct, dest);
+}
+
+// A register write straight from the start of the range.
+proof fn landed(b: Gen, x: Ctx, code: Seq<u32>, c: Snapshot, start: int, dest: int, v: Value)
+    requires
+        starts(start, b, x, code, c), 0 <= dest < b.stack,
+        reaches(x.l, code, c, (c.0.update(dest, v), c.1, c.2, b.code.len() as int)),
+    ensures lands(b, x, code, c, (v, store(b, x, c)), (c.0.update(dest, v), c.1, c.2, b.code.len() as int), dest, 255, true),
+{
+}
+
+pub(crate) closed spec fn stands_constant(e: Expr, k: Constant) -> bool {
+    forall |g: Scope, x: Ctx, s: Store| (#[trigger] eval(e, g, x, s)).is_some()
+        ==> !(k is Float) && eval(e, g, x, s) == Some((constant_value(k, x.l), s))
+}
+
+proof fn small_loaded(a: Gen, b: Gen, value: Constant, dest: int)
+    requires
+        pushed(a, b, b.code.last()), 0 <= dest < a.stack, a_of(b.code.last()) == dest,
+        value is Int ==> tag(b.code.last()) == 1 && bx_of(b.code.last()) == value->Int_0 + 65535,
+        value is Int || value is Float,
+    ensures value is Float || yields(a.code.len() as int, b, constant(value), dest, 255, true),
+{
+    if value is Int {
+        let start = a.code.len() as int;
+        assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(start, b, x, code, c) implies
+            exists |d: Snapshot| #[trigger] lands(b, x, code, c, constant(value)(x, store(b, x, c)).unwrap(), d, dest, 255, true) by {
+            assert(code[c.3] == b.code[c.3]);
+            let v = constant_value(value, x.l);
+            write_value(x, code, c, dest, v, c.3 + 1);
+            landed(b, x, code, c, start, dest, v);
+            assert(lands(b, x, code, c, constant(value)(x, store(b, x, c)).unwrap(),
+                (c.0.update(dest, v), c.1, c.2, b.code.len() as int), dest, 255, true));
+        }
+    }
+}
+
+proof fn pool_loaded(a: Gen, mid: Gen, b: Gen, value: Constant, index: int, dest: int)
+    requires
+        sane(a), extended(a, mid), 0 <= index < mid.constants.len(), same_constant(mid.constants[index], value),
+        index_load(mid, b, dest, index), dest < a.stack,
+    ensures grows(a, b), value is Float || yields(a.code.len() as int, b, constant(value), dest, 255, true),
+{
+    grown(a, mid, b);
+    if !(value is Float) {
+        let start = a.code.len() as int;
+        assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(start, b, x, code, c) implies
+            exists |d: Snapshot| #[trigger] lands(b, x, code, c, constant(value)(x, store(b, x, c)).unwrap(), d, dest, 255, true) by {
+            assert(code[c.3] == b.code[c.3]);
+            if b.code.len() == start + 2 { assert(code[c.3 + 1] == b.code[c.3 + 1]); }
+            let v = constant_value(value, x.l);
+            assert(b.constants[index] == mid.constants[index]);
+            assert(x.l.constants@[index] == v);
+            write_value(x, code, c, dest, v, b.code.len() as int);
+            landed(b, x, code, c, start, dest, v);
+            assert(lands(b, x, code, c, constant(value)(x, store(b, x, c)).unwrap(),
+                (c.0.update(dest, v), c.1, c.2, b.code.len() as int), dest, 255, true));
+        }
+    }
+}
+
+proof fn folded_load(a: Gen, begin: Gen, b: Gen, e: Expr, k: Constant, dest: int)
+    requires
+        grows(a, begin), a.code == begin.code, grows(begin, b), stands_constant(e, k) || folds_to(e, k), dest < 255,
+        k is Float || yields(begin.code.len() as int, b, constant(k), dest, 255, true),
+    ensures grows(a, b), emits(a, b, e, dest, 255, true), emits(a, b, e, dest, dest, false),
+{
+    grown(a, begin, b);
+    let m = meaning(e, a.scope);
+    if k is Float {
+        assert forall |x: Ctx, s: Store| (#[trigger] m(x, s)).is_none() by { assert(eval(e, a.scope, x, s).is_none()); }
+    } else {
+        assert forall |x: Ctx, s: Store| (#[trigger] m(x, s)).is_some() implies constant(k)(x, s) == m(x, s) by {
+            assert(eval(e, a.scope, x, s).is_some());
+        }
+        weaken(a.code.len() as int, b, constant(k), m, dest, 255, true);
+    }
+    settle(a, b, e, dest, 255, true);
+}
+
+proof fn simple_load(a: Gen, begin: Gen, b: Gen, e: Expr, dest: int)
+    requires
+        grows(a, begin), a.code == begin.code, dest < begin.stack,
+        emitted(begin, b, if e is Nil { 8 } else if e == Expr::Bool(true) { 7 } else { 5 }, dest, 0, 0, false),
+        e is Nil || e is Bool,
+    ensures grows(a, b), emits(a, b, e, dest, 255, true), emits(a, b, e, dest, dest, false),
+{
+    grown(a, begin, b);
+    let start = a.code.len() as int;
+    let m = meaning(e, a.scope);
+    assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(start, b, x, code, c)
+        && m(x, store(b, x, c)).is_some() implies
+        exists |d: Snapshot| #[trigger] lands(b, x, code, c, m(x, store(b, x, c)).unwrap(), d, dest, 255, true) by {
+        assert(code[c.3] == b.code[c.3]);
+        let v = m(x, store(b, x, c)).unwrap().0;
+        let regs = c.0.take(x.l.regs.len() as int);
+        reveal_with_fuel(cleared, 2);
+        assert(e is Nil ==> cleared(regs, dest, 1) =~= regs.update(dest, Value::Nil));
+        write_value(x, code, c, dest, v, c.3 + 1);
+        landed(b, x, code, c, start, dest, v);
+        assert(lands(b, x, code, c, m(x, store(b, x, c)).unwrap(),
+            (c.0.update(dest, v), c.1, c.2, b.code.len() as int), dest, 255, true));
+    }
+    settle(a, b, e, dest, 255, true);
+}
+
+proof fn parenthesized(a: Gen, begin: Gen, b: Gen, e: Expr, dest: int)
+    requires
+        grows(a, begin), a.code == begin.code, grows(begin, b), e is Paren,
+        a.top <= dest ==> emits(begin, b, *e->Paren_0, dest, dest, false),
+    ensures grows(a, b), a.top <= dest ==> emits(a, b, e, dest, dest, false),
+{
+    grown(a, begin, b);
+    if a.top <= dest {
+        let m = meaning(*e->Paren_0, a.scope);
+        assert forall |x: Ctx, s: Store| (#[trigger] meaning(e, a.scope)(x, s)).is_some() implies
+            m(x, s) == meaning(e, a.scope)(x, s) by {}
+        weaken(a.code.len() as int, b, m, meaning(e, a.scope), dest, dest, false);
+    }
+}
+
+// Locals
+
+proof fn slot_below(g: Gen, name: Seq<char>)
+    requires sane(g), slot(name, g.scope).is_some(),
+    ensures slot(name, g.scope).unwrap() < g.top,
+{
+    lowering::newest(g.scope.locals, name, g.scope.locals.len());
+}
+
+proof fn bare_local(g: Gen, e: Expr, name: Seq<char>, reg: int, lo: int)
+    requires
+        sane(g), slot(name, g.scope) == Some(reg as usize), 0 <= reg <= usize::MAX,
+        exists |v: Expr| v is Var && v->Var_0@ == name && #[trigger] stands_for(v, e),
+    ensures placed(g, g, e, reg, lo, lo),
+{
+    let v = choose |v: Expr| v is Var && v->Var_0@ == name && #[trigger] stands_for(v, e);
+    slot_below(g, name);
+    let m = meaning(e, g.scope);
+    let start = g.code.len() as int;
+    assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(start, g, x, code, c)
+        && m(x, store(g, x, c)).is_some() implies
+        exists |d: Snapshot| #[trigger] lands(g, x, code, c, m(x, store(g, x, c)).unwrap(), d, reg, 255, false) by {
+        let s = store(g, x, c);
+        assert(eval(e, g.scope, x, s).is_some());
+        assert(eval(v, g.scope, x, s) == eval(e, g.scope, x, s));
+        assert(binding(name, g.scope.locals, x, s) == Some(Ref::Slot(reg)));
+        assert(place_of(v, g.scope, x, s) == Some((Ref::Slot(reg), s)));
+        assert(eval(v, g.scope, x, s) == Some((s.locals[reg], s)));
+        stay(x.l, code, c);
+        assert(lands(g, x, code, c, m(x, s).unwrap(), c, reg, 255, false));
+    }
+}
+
+proof fn local_found(e: Expr, out: Expr, g: Gen)
+    requires !(bare(e) is Binary || bare(e) is Chain) ==> out == bare(e), reads_local(e, g.scope),
+    ensures out == bare(e), out is Var, slot(out->Var_0@, g.scope).is_some(),
+{
+}
+
+// One more operand after the first
+
+proof fn resumed(start: int, a: Gen, b: Gen, x: Ctx, code: Seq<u32>, c: Snapshot, out: (Value, Store),
+                 d: Snapshot, r: int, lo: int)
+    requires
+        0 <= start <= a.code.len(), later(start, a, b), starts(start, b, x, code, c),
+        lands(a, x, code, c, out, d, r, lo, false), a.top <= lo || lo == 255,
+    ensures starts(a.code.len() as int, b, x, code, d), store(b, x, d) == out.1,
+{
+    assert(d.0.take(b.top) =~= c.0.take(b.top));
+    assert(d.0.skip(x.l.regs.len() as int) =~= c.0.skip(x.l.regs.len() as int));
+}
+
+pub(crate) closed spec fn paired(start: int, g: Gen, m1: M, m2: M, r1: int, r2: int, lo: int) -> bool {
+    forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(start, g, x, code, c) ==>
+        match m1(x, store(g, x, c)) {
+            None => true,
+            Some((v, s)) => match m2(x, s) {
+                None => true,
+                Some(out) => exists |d: Snapshot| #[trigger] lands(g, x, code, c, out, d, r2, lo, false)
+                    && 0 <= r1 < x.l.regs.len() && d.0[r1] == v,
+            },
+        }
+}
+
+proof fn pair(start: int, a: Gen, b: Gen, m1: M, m2: M, r1: int, r2: int, lo1: int, lo2: int, lo: int)
+    requires
+        0 <= start <= a.code.len(), yields(start, a, m1, r1, lo1, false), grows(a, b),
+        yields(a.code.len() as int, b, m2, r2, lo2, false), a.top <= lo1 || lo1 == 255, lo <= lo1 || lo1 == 255, lo <= lo2 || lo2 == 255,
+        r1 < lo2 || (r1 < a.top && lo2 == 255),
+    ensures paired(start, b, m1, m2, r1, r2, lo),
+{
+    assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(start, b, x, code, c)
+        && m1(x, store(b, x, c)).is_some() && m2(x, m1(x, store(b, x, c)).unwrap().1).is_some() implies
+        exists |d: Snapshot| #[trigger] lands(b, x, code, c, m2(x, m1(x, store(b, x, c)).unwrap().1).unwrap(), d, r2, lo, false)
+            && 0 <= r1 < x.l.regs.len() && d.0[r1] == m1(x, store(b, x, c)).unwrap().0 by {
+        earlier(start, a, b, x, code, c);
+        let one = m1(x, store(b, x, c)).unwrap();
+        let d = run(start, a, m1, r1, lo1, false, x, code, c);
+        resumed(start, a, b, x, code, c, one, d, r1, lo1);
+        let e = run(a.code.len() as int, b, m2, r2, lo2, false, x, code, d);
+        join(x.l, code, c, d, e);
+        assert(d.0.take(b.top) =~= c.0.take(b.top));
+        assert(d.0.skip(x.l.regs.len() as int) =~= c.0.skip(x.l.regs.len() as int));
+        assert forall |i: int| 0 <= i < c.0.len() && (i < lo || x.l.regs.len() <= i) implies #[trigger] e.0[i] == c.0[i] by {
+            assert(d.0[i] == c.0[i]);
+        }
+        assert(e.0[r1] == d.0[r1]);
+        assert(lands(b, x, code, c, m2(x, one.1).unwrap(), e, r2, lo, false));
+    }
+}
+
+// The appended words compute op on two registers in one step or more.
+pub(crate) closed spec fn operated(a: Gen, b: Gen, op: Seq<char>, dest: int, l: int, r: int) -> bool {
+    grows(a, b) && forall |x: Ctx, code: Seq<u32>, d: Snapshot| #[trigger] starts(a.code.len() as int, b, x, code, d)
+        && l < x.l.regs.len() && r < x.l.regs.len() && operate(op, d.0[l], d.0[r]).is_some()
+        ==> reaches(x.l, code, d, (d.0.update(dest, operate(op, d.0[l], d.0[r]).unwrap()), d.1, d.2, b.code.len() as int))
+}
+
+pub(crate) closed spec fn applied(op: Seq<char>, m1: M, m2: M) -> M {
+    |x: Ctx, s: Store| match m1(x, s) {
+        Some((v, t)) => match m2(x, t) {
+            Some((w, u)) => match operate(op, v, w) { Some(r) => Some((r, u)), None => None },
+            None => None,
+        },
+        None => None,
+    }
+}
+
+proof fn operate_pair(start: int, a: Gen, b: Gen, op: Seq<char>, m1: M, m2: M, r1: int, r2: int, lo: int, dest: int)
+    requires
+        0 <= start <= a.code.len(), paired(start, a, m1, m2, r1, r2, lo), operated(a, b, op, dest, r1, r2),
+        a.top <= lo || lo == 255, 0 <= dest < b.stack,
+    ensures yields(start, b, applied(op, m1, m2), dest, lo, true),
+{
+    let f = applied(op, m1, m2);
+    assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(start, b, x, code, c)
+        && f(x, store(b, x, c)).is_some() implies
+        exists |d: Snapshot| #[trigger] lands(b, x, code, c, f(x, store(b, x, c)).unwrap(), d, dest, lo, true) by {
+        earlier(start, a, b, x, code, c);
+        let one = m1(x, store(b, x, c)).unwrap();
+        let two = m2(x, one.1).unwrap();
+        let d = choose |d: Snapshot| #[trigger] lands(a, x, code, c, two, d, r2, lo, false)
+            && 0 <= r1 < x.l.regs.len() && d.0[r1] == one.0;
+        resumed(start, a, b, x, code, c, two, d, r2, lo);
+        let v = operate(op, one.0, two.0).unwrap();
+        let e = land(a, b, x, code, c, two, d, r2, lo, dest, v);
+        assert(lands(b, x, code, c, f(x, store(b, x, c)).unwrap(), e, dest, lo, true));
+    }
+}
+
+// The same with one register and an operand held by the instruction.
+pub(crate) closed spec fn stepped(a: Gen, b: Gen, f: spec_fn(Ctx, Value) -> Option<Value>, dest: int, r: int) -> bool {
+    grows(a, b) && forall |x: Ctx, code: Seq<u32>, d: Snapshot| #[trigger] starts(a.code.len() as int, b, x, code, d)
+        && r < x.l.regs.len() && f(x, d.0[r]).is_some()
+        ==> reaches(x.l, code, d, (d.0.update(dest, f(x, d.0[r]).unwrap()), d.1, d.2, b.code.len() as int))
+}
+
+proof fn step_one(start: int, a: Gen, b: Gen, m: M, f: spec_fn(Ctx, Value) -> Option<Value>, src: int, lo: int, dest: int)
+    requires
+        0 <= start <= a.code.len(), yields(start, a, m, src, lo, false), stepped(a, b, f, dest, src),
+        a.top <= lo || lo == 255, 0 <= dest < b.stack,
+    ensures yields(start, b, mapped(m, f), dest, lo, true),
+{
+    let q = mapped(m, f);
+    assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(start, b, x, code, c)
+        && q(x, store(b, x, c)).is_some() implies
+        exists |d: Snapshot| #[trigger] lands(b, x, code, c, q(x, store(b, x, c)).unwrap(), d, dest, lo, true) by {
+        earlier(start, a, b, x, code, c);
+        let out = m(x, store(b, x, c)).unwrap();
+        let d = run(start, a, m, src, lo, false, x, code, c);
+        resumed(start, a, b, x, code, c, out, d, src, lo);
+        let e = land(a, b, x, code, c, out, d, src, lo, dest, f(x, out.0).unwrap());
+        assert(lands(b, x, code, c, q(x, store(b, x, c)).unwrap(), e, dest, lo, true));
+    }
+}
+
+// An operand followed by one step, in both result forms.
+proof fn operand_step(a: Gen, read: Gen, b: Gen, e: Expr, f: spec_fn(Ctx, Value) -> Option<Value>, src: int, dest: int, next: int)
+    requires grows(a, read), placed(a, read, e, src, dest, next), stepped(read, b, f, dest, src), 0 <= dest < b.stack,
+    ensures grows(a, b), finished(a, b, mapped(meaning(e, a.scope), f), dest, next == dest),
+{
+    grown(a, read, b);
+    let start = a.code.len() as int;
+    let lo = if next == dest { 255 } else { dest };
+    let m = mapped(meaning(e, a.scope), f);
+    step_one(start, read, b, meaning(e, a.scope), f, src, lo, dest);
+    relax(start, b, m, dest, lo, true, dest);
+}
+
+proof fn unary_step(a: Gen, b: Gen, op: Seq<char>, dest: int, src: int)
+    requires emitted(a, b, unary_code(op), dest, src, 0, false), 0 <= dest < b.stack,
+    ensures stepped(a, b, |x: Ctx, v: Value| unary(op, v), dest, src),
+{
+    let f = |x: Ctx, v: Value| unary(op, v);
+    words();
+    assert forall |x: Ctx, code: Seq<u32>, d: Snapshot| #[trigger] starts(a.code.len() as int, b, x, code, d)
+        && src < x.l.regs.len() && f(x, d.0[src]).is_some() implies
+        reaches(x.l, code, d, (d.0.update(dest, f(x, d.0[src]).unwrap()), d.1, d.2, b.code.len() as int)) by {
+        assert(code[d.3] == b.code[d.3]);
+        write_value(x, code, d, dest, f(x, d.0[src]).unwrap(), d.3 + 1);
+    }
+}
+
+proof fn negated_operand(a: Gen, read: Gen, b: Gen, e: Expr, src: int, dest: int, next: int)
+    requires grows(a, read), placed(a, read, e, src, dest, next), emitted(read, b, 51, dest, src, 0, false), 0 <= dest < b.stack,
+    ensures grows(a, b), finished(a, b, negation(meaning(e, a.scope)), dest, next == dest),
+{
+    unary_step(read, b, "not"@, dest, src);
+    operand_step(a, read, b, e, |x: Ctx, v: Value| unary("not"@, v), src, dest, next);
+}
+
+proof fn unary_operand(a: Gen, begin: Gen, read: Gen, b: Gen, e: Expr, src: int, dest: int, next: int)
+    requires
+        grows(a, begin), a.code == begin.code, e is Unary, e->Unary_0@ == "-"@ || e->Unary_0@ == "~"@ || e->Unary_0@ == "#"@,
+        grows(begin, read), placed(begin, read, *e->Unary_1, src, dest, next), 0 <= dest < b.stack,
+        emitted(read, b, unary_code(e->Unary_0@), dest, src, 0, false),
+    ensures
+        grows(a, b), a.top <= dest ==> emits(a, b, e, dest, dest, false),
+        direct(e, a.scope) ==> emits(a, b, e, dest, 255, true),
+{
+    let op = e->Unary_0@;
+    unary_step(read, b, op, dest, src);
+    let f = |x: Ctx, v: Value| unary(op, v);
+    operand_step(begin, read, b, *e->Unary_1, f, src, dest, next);
+    grown(a, begin, b);
+    unary_forms(a, b, e, dest);
+}
+
+proof fn unary_forms(a: Gen, b: Gen, e: Expr, dest: int)
+    requires
+        e is Unary,
+        a.top <= dest ==> yields(a.code.len() as int, b, unary_meaning(e->Unary_0@, meaning(*e->Unary_1, a.scope)), dest, dest, false),
+        direct(e, a.scope) ==> yields(a.code.len() as int, b, unary_meaning(e->Unary_0@, meaning(*e->Unary_1, a.scope)), dest, 255, true),
+    ensures
+        a.top <= dest ==> emits(a, b, e, dest, dest, false),
+        direct(e, a.scope) ==> emits(a, b, e, dest, 255, true),
+{
+    let m = unary_meaning(e->Unary_0@, meaning(*e->Unary_1, a.scope));
+    assert forall |x: Ctx, s: Store| (#[trigger] meaning(e, a.scope)(x, s)).is_some() implies
+        m(x, s) == meaning(e, a.scope)(x, s) by {}
+    if a.top <= dest { weaken(a.code.len() as int, b, m, meaning(e, a.scope), dest, dest, false); }
+    if direct(e, a.scope) { weaken(a.code.len() as int, b, m, meaning(e, a.scope), dest, 255, true); }
+}
+
+proof fn not_operand(a: Gen, begin: Gen, b: Gen, e: Expr, dest: int)
+    requires
+        grows(a, begin), a.code == begin.code, e is Unary, e->Unary_0@ == "not"@, grows(begin, b),
+        a.top <= dest ==> yields(begin.code.len() as int, b, negation(meaning(*e->Unary_1, a.scope)), dest, dest, false),
+        direct(e, a.scope) ==> yields(begin.code.len() as int, b, negation(meaning(*e->Unary_1, a.scope)), dest, 255, true),
+    ensures
+        grows(a, b), a.top <= dest ==> emits(a, b, e, dest, dest, false),
+        direct(e, a.scope) ==> emits(a, b, e, dest, 255, true),
+{
+    grown(a, begin, b);
+    unary_forms(a, b, e, dest);
+}
+
+proof fn negated_literal(a: Gen, b: Gen, e: Expr, truth_value: bool, dest: int)
+    requires truth(e) == Some(truth_value), emitted(a, b, if truth_value { 5 } else { 7 }, dest, 0, 0, false), 0 <= dest < b.stack,
+    ensures
+        yields(a.code.len() as int, b, negation(meaning(e, a.scope)), dest, 255, true),
+        a.top <= dest ==> yields(a.code.len() as int, b, negation(meaning(e, a.scope)), dest, dest, false),
+{
+    let start = a.code.len() as int;
+    let m = negation(meaning(e, a.scope));
+    truth_value_known(e);
+    assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(start, b, x, code, c)
+        && m(x, store(b, x, c)).is_some() implies
+        exists |d: Snapshot| #[trigger] lands(b, x, code, c, m(x, store(b, x, c)).unwrap(), d, dest, 255, true) by {
+        assert(code[c.3] == b.code[c.3]);
+        assert(eval(e, a.scope, x, store(b, x, c)).is_some());
+        let v = Value::Bool(!truth_value);
+        write_value(x, code, c, dest, v, c.3 + 1);
+        landed(b, x, code, c, start, dest, v);
+        assert(lands(b, x, code, c, m(x, store(b, x, c)).unwrap(),
+            (c.0.update(dest, v), c.1, c.2, b.code.len() as int), dest, 255, true));
+    }
+    relax(start, b, m, dest, 255, true, dest);
+}
+
+proof fn truth_value_known(e: Expr)
+    ensures truth(e).is_some() ==> known_truth(e, truth(e).unwrap()),
+{
+    truth_value(e);
+}
+
+// Short circuits
+
+pub(crate) closed spec fn shortcut(m1: M, m2: M, keep: bool) -> M {
+    |x: Ctx, s: Store| match m1(x, s) {
+        Some((v, t)) => if live(v) == keep { Some((v, t)) } else { m2(x, t) },
+        None => None,
+    }
+}
+
+// The test keeps the first value and jumps over the second one.
+pub(crate) closed spec fn tested(a: Gen, t: Gen, src: int, dest: int, keep: bool) -> bool {
+    let n = a.code.len() as int;
+    &&& grows(a, t) && t.code.len() == n + 2 && (t.code[n] & 32768u32 != 0) == keep && a_of(t.code[n]) == dest
+    &&& if src == dest { tag(t.code[n]) == 66 } else { tag(t.code[n]) == 67 && b_of(t.code[n]) == src }
+}
+
+proof fn skipped(start: int, a: Gen, t: Gen, b: Gen, e: Gen, m1: M, m2: M, keep: bool, src: int, lo: int, dest: int)
+    requires
+        0 <= start <= a.code.len(), yields(start, a, m1, src, lo, false), tested(a, t, src, dest, keep), grows(t, b),
+        yields(t.code.len() as int, b, m2, dest, dest, false), patched(b, e, a.code.len() as int + 1),
+        a.top <= dest <= lo, dest < a.stack,
+    ensures yields(start, e, shortcut(m1, m2, keep), dest, dest, false),
+{
+    let m = shortcut(m1, m2, keep);
+    let n = a.code.len() as int;
+    grown(a, t, b);
+    assert(b.code[n] == t.code[n]);
+    assert(later(start, a, e));
+    assert((1u32 << 15) == 32768u32) by(bit_vector);
+    assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(start, e, x, code, c)
+        && m(x, store(e, x, c)).is_some() implies
+        exists |d: Snapshot| #[trigger] lands(e, x, code, c, m(x, store(e, x, c)).unwrap(), d, dest, dest, false) by {
+        earlier(start, a, e, x, code, c);
+        let out = m1(x, store(e, x, c)).unwrap();
+        let d = run(start, a, m1, src, lo, false, x, code, c);
+        let k = x.l.regs.len() as int;
+        let regs = d.0.take(k);
+        assert(code[n] == e.code[n] && code[n + 1] == e.code[n + 1]);
+        if live(out.0) == keep {
+            let r = regs.update(dest, out.0);
+            assert(src == dest ==> r =~= regs);
+            write_value_or_keep(x, code, d, dest, src, out.0, e.code.len() as int);
+            let f: Snapshot = (d.0.update(dest, out.0), d.1, d.2, e.code.len() as int);
+            join(x.l, code, c, d, f);
+            assert(lands(e, x, code, c, m(x, store(e, x, c)).unwrap(), f, dest, dest, false));
+        } else {
+            scalar_step(x.l, code, d, regs, n + 2);
+            assert(regs + d.0.skip(k) =~= d.0);
+            let f: Snapshot = (d.0, d.1, d.2, n + 2);
+            join(x.l, code, c, d, f);
+            assert(d.0.take(e.top) =~= c.0.take(e.top));
+            assert(d.0.skip(k) =~= c.0.skip(k));
+            assert(starts(t.code.len() as int, b, x, code, f));
+            assert(store(b, x, f) == out.1);
+            let h = run(t.code.len() as int, b, m2, dest, dest, false, x, code, f);
+            join(x.l, code, c, f, h);
+            assert forall |i: int| 0 <= i < c.0.len() && (i < dest || k <= i) implies #[trigger] h.0[i] == c.0[i] by {
+                assert(d.0[i] == c.0[i]);
+            }
+            assert(lands(e, x, code, c, m(x, store(e, x, c)).unwrap(), h, dest, dest, false));
+        }
+    }
+}
+
+proof fn write_value_or_keep(x: Ctx, code: Seq<u32>, d: Snapshot, dest: int, src: int, v: Value, pc: int)
+    requires
+        0 <= d.3, d.3 + 2 < code.len(), 0 <= dest < x.l.regs.len() <= d.0.len(), 0 <= src < x.l.regs.len(), d.0[src] == v,
+        a_of(code[d.3]) == dest, if src == dest { tag(code[d.3]) == 66 } else { tag(code[d.3]) == 67 && b_of(code[d.3]) == src },
+        live(v) == (code[d.3] & (1u32 << 15) != 0), tag(code[d.3 + 1]) == 56, pc == d.3 + 2 + delta(code[d.3 + 1]),
+        0 <= pc < code.len(),
+    ensures reaches(x.l, code, d, (d.0.update(dest, v), d.1, d.2, pc)),
+{
+    let regs = d.0.take(x.l.regs.len() as int);
+    assert(src == dest ==> regs.update(dest, v) =~= regs);
+    write_value(x, code, d, dest, v, pc);
+}
+
+proof fn logical_binary(a: Gen, first: Gen, t: Gen, second: Gen, b: Gen, e: Expr, src: int, dest: int, next: int)
+    requires
+        e is Binary, logical(e->Binary_0@), grows(a, first), placed(a, first, *e->Binary_1, src, dest, next),
+        tested(first, t, src, dest, e->Binary_0@ == "or"@), grows(t, second), emits(t, second, *e->Binary_2, dest, dest, false),
+        patched(second, b, first.code.len() as int + 1), a.top <= dest < a.stack,
+    ensures grows(a, b), emits(a, b, e, dest, dest, false),
+{
+    let keep = e->Binary_0@ == "or"@;
+    let (m1, m2) = (meaning(*e->Binary_1, a.scope), meaning(*e->Binary_2, a.scope));
+    let start = a.code.len() as int;
+    skipped(start, first, t, second, b, m1, m2, keep, src, if next == dest { 255 } else { dest }, dest);
+    assert forall |x: Ctx, s: Store| (#[trigger] meaning(e, a.scope)(x, s)).is_some() implies
+        shortcut(m1, m2, keep)(x, s) == meaning(e, a.scope)(x, s) by {
+        let (v, u) = eval(*e->Binary_1, a.scope, x, s).unwrap();
+        assert(eval(e, a.scope, x, s) == combine(e->Binary_0@, v, *e->Binary_2, a.scope, x, u));
+    }
+    weaken(start, b, shortcut(m1, m2, keep), meaning(e, a.scope), dest, dest, false);
+    patch_grows(a, first, t, second, b);
+}
+
+proof fn patch_grows(a: Gen, first: Gen, t: Gen, second: Gen, b: Gen)
+    requires grows(a, first), grows(first, t), t.code.len() == first.code.len() + 2, grows(t, second),
+        patched(second, b, first.code.len() as int + 1),
+    ensures grows(a, b),
+{
+    grown(a, first, t);
+    grown(a, t, second);
+}
+
+proof fn negated_logical(a: Gen, first: Gen, t: Gen, second: Gen, b: Gen, e: Expr, op: Seq<char>, l: Expr, r: Expr, dest: int)
+    requires
+        bare(e) is Binary, bare(e)->Binary_0@ == op, *bare(e)->Binary_1 == l, *bare(e)->Binary_2 == r, logical(op),
+        grows(a, first), yields(a.code.len() as int, first, negation(meaning(l, a.scope)), dest, dest, false),
+        tested(first, t, dest, dest, op == "and"@), grows(t, second),
+        yields(t.code.len() as int, second, negation(meaning(r, a.scope)), dest, dest, false),
+        patched(second, b, first.code.len() as int + 1), a.top <= dest < a.stack,
+    ensures grows(a, b), yields(a.code.len() as int, b, negation(meaning(e, a.scope)), dest, dest, false),
+{
+    let keep = op == "and"@;
+    let (m1, m2) = (negation(meaning(l, a.scope)), negation(meaning(r, a.scope)));
+    let start = a.code.len() as int;
+    words();
+    skipped(start, first, t, second, b, m1, m2, keep, dest, dest, dest);
+    let m = negation(meaning(e, a.scope));
+    assert forall |x: Ctx, s: Store| (#[trigger] m(x, s)).is_some() implies shortcut(m1, m2, keep)(x, s) == m(x, s) by {
+        bare_value(e);
+        assert(eval(e, a.scope, x, s) == eval(bare(e), a.scope, x, s));
+        let (v, u) = eval(l, a.scope, x, s).unwrap();
+        assert(eval(bare(e), a.scope, x, s) == combine(op, v, r, a.scope, x, u));
+    }
+    weaken(start, b, shortcut(m1, m2, keep), m, dest, dest, false);
+    patch_grows(a, first, t, second, b);
+}
+
+proof fn double_negation(a: Gen, b: Gen, e: Expr, inner: Expr, dest: int)
+    requires
+        bare(e) is Unary, bare(e)->Unary_0@ == "not"@, *bare(e)->Unary_1 == inner, bare(inner) is Binary,
+        known(bare(inner)->Binary_0@), emits(a, b, inner, dest, dest, false),
+    ensures yields(a.code.len() as int, b, negation(meaning(e, a.scope)), dest, dest, false),
+{
+    let m = negation(meaning(e, a.scope));
+    words();
+    assert forall |x: Ctx, s: Store| (#[trigger] m(x, s)).is_some() implies meaning(inner, a.scope)(x, s) == m(x, s) by {
+        bare_value(e);
+        bare_value(inner);
+        assert(eval(e, a.scope, x, s) == eval(bare(e), a.scope, x, s));
+        assert(eval(inner, a.scope, x, s) == eval(bare(inner), a.scope, x, s));
+        let op = bare(inner)->Binary_0@;
+        let (v, u) = eval(*bare(inner)->Binary_1, a.scope, x, s).unwrap();
+        assert(eval(bare(inner), a.scope, x, s) == combine(op, v, *bare(inner)->Binary_2, a.scope, x, u));
+        assert(event(op).is_none() && !logical(op));
+    }
+    weaken(a.code.len() as int, b, meaning(inner, a.scope), m, dest, dest, false);
+}
+
+// Expressions without a value in this model.
+proof fn outside(a: Gen, b: Gen, e: Expr, dest: int)
+    requires forall |g: Scope, x: Ctx, s: Store| (#[trigger] eval(e, g, x, s)).is_none() || g != a.scope, dest <= 255,
+    ensures emits(a, b, e, dest, dest, false),
+{
+    let m = meaning(e, a.scope);
+    assert forall |x: Ctx, s: Store| (#[trigger] m(x, s)).is_none() by { assert(eval(e, a.scope, x, s).is_none()); }
+}
+}
+
+verus! {
+// Arithmetic
+
+proof fn math_operated(a: Gen, b: Gen, op: Seq<char>, e: usize, dest: int, l: int, r: int)
+    requires
+        event(op) == Some(e), grows(a, b), 0 <= dest <= 255, 0 <= l <= 255, 0 <= r <= 255, dest < b.stack,
+        b.code == a.code.push(lowering::packed((e + 28) as u32, dest as u8, l as u8, r as u8))
+            .push(lowering::packed(46, l as u8, r as u8, e as u8)),
+    ensures operated(a, b, op, dest, l, r),
+{
+    assert forall |x: Ctx, code: Seq<u32>, d: Snapshot| #[trigger] starts(a.code.len() as int, b, x, code, d)
+        && l < x.l.regs.len() && r < x.l.regs.len() && operate(op, d.0[l], d.0[r]).is_some() implies
+        reaches(x.l, code, d, (d.0.update(dest, operate(op, d.0[l], d.0[r]).unwrap()), d.1, d.2, b.code.len() as int)) by {
+        assert(code[d.3] == b.code[d.3] && code[d.3 + 1] == b.code[d.3 + 1]);
+        let regs = d.0.take(x.l.regs.len() as int);
+        lowering::register_math(e, dest as u8, l as u8, r as u8, regs, x.l.constants@, code, d.3);
+        write_value(x, code, d, dest, operate(op, d.0[l], d.0[r]).unwrap(), d.3 + 2);
+    }
+}
+
+proof fn concatenated(a: Gen, b: Gen, op: Seq<char>, dest: int, l: int, r: int)
+    requires op == ".."@, grows(a, b),
+    ensures operated(a, b, op, dest, l, r),
+{
+    words();
+}
+
+// A comparison word whose operands are integers.
+pub(crate) closed spec fn ready(w: u32, regs: Seq<Value>, constants: Seq<Value>) -> bool {
+    &&& 57 <= tag(w) <= 65 && a_of(w) < regs.len() && regs[a_of(w)] is Int
+    &&& match tag(w) {
+        57 | 58 | 59 => b_of(w) < regs.len() && regs[b_of(w)] is Int,
+        60 => b_of(w) < constants.len() && constants[b_of(w)] is Int,
+        _ => c_of(w) <= 1,
+    }
+}
+
+// Whether the comparison follows its jump.
+pub(crate) closed spec fn follows(w: u32, regs: Seq<Value>, constants: Seq<Value>) -> bool {
+    crate::compare(w, regs, constants) == (w & (1u32 << 15) != 0)
+}
+
+proof fn materialize(t: Gen, b: Gen, x: Ctx, code: Seq<u32>, d: Snapshot, dest: int)
+    requires
+        0 <= d.3, t.code.len() == d.3 + 1, boolean_tail(t, b, dest), b.code.len() < code.len(),
+        forall |i: int| d.3 <= i < b.code.len() ==> #[trigger] code[i] == b.code[i],
+        ready(code[d.3], d.0.take(x.l.regs.len() as int), x.l.constants@), 0 <= dest < x.l.regs.len() <= d.0.len(),
+    ensures reaches(x.l, code, d, (d.0.update(dest,
+        Value::Bool(follows(code[d.3], d.0.take(x.l.regs.len() as int), x.l.constants@))), d.1, d.2, b.code.len() as int)),
+{
+    let n = d.3;
+    let k = x.l.regs.len() as int;
+    let regs = d.0.take(k);
+    let on = follows(code[n], regs, x.l.constants@);
+    assert(code[n + 1] == b.code[n + 1] && code[n + 2] == b.code[n + 2] && code[n + 3] == b.code[n + 3]);
+    let pc = if on { n + 3 } else { n + 2 };
+    scalar_step(x.l, code, d, regs, pc);
+    assert(regs + d.0.skip(k) =~= d.0);
+    let e: Snapshot = (d.0, d.1, d.2, pc);
+    write_value(x, code, e, dest, Value::Bool(on), n + 4);
+    join(x.l, code, d, e, (d.0.update(dest, Value::Bool(on)), d.1, d.2, n + 4));
+}
+
+proof fn relation_operated(a: Gen, t: Gen, b: Gen, op: Seq<char>, dest: int, l: int, r: int, w: u32)
+    requires
+        known(op), 0 <= l <= 255, 0 <= r <= 255, w == branch::relation_word(op, l as u8, r as u8, true),
+        pushed(a, t, w), boolean_tail(t, b, dest), 0 <= dest < b.stack,
+    ensures operated(a, b, op, dest, l, r),
+{
+    grown(a, t, b);
+    words();
+    branch::relation_word_fields(op, l as u8, r as u8, true);
+    assert(b.code[a.code.len() as int] == t.code[a.code.len() as int]);
+    assert forall |x: Ctx, code: Seq<u32>, d: Snapshot| #[trigger] starts(a.code.len() as int, b, x, code, d)
+        && l < x.l.regs.len() && r < x.l.regs.len() && operate(op, d.0[l], d.0[r]).is_some() implies
+        reaches(x.l, code, d, (d.0.update(dest, operate(op, d.0[l], d.0[r]).unwrap()), d.1, d.2, b.code.len() as int)) by {
+        let regs = d.0.take(x.l.regs.len() as int);
+        assert(code[d.3] == w);
+        assert(follows(w, regs, x.l.constants@) == branch::holds(op, regs[l]->Int_0, regs[r]->Int_0));
+        materialize(t, b, x, code, d, dest);
+    }
+}
+
+proof fn applied_meaning(e: Expr, g: Scope)
+    requires e is Binary, !logical(e->Binary_0@),
+    ensures refines(meaning(e, g), applied(e->Binary_0@, meaning(*e->Binary_1, g), meaning(*e->Binary_2, g))),
+{
+    let m = applied(e->Binary_0@, meaning(*e->Binary_1, g), meaning(*e->Binary_2, g));
+    assert forall |x: Ctx, s: Store| (#[trigger] meaning(e, g)(x, s)).is_some() implies m(x, s) == meaning(e, g)(x, s) by {
+        let (v, u) = eval(*e->Binary_1, g, x, s).unwrap();
+        assert(eval(e, g, x, s) == combine(e->Binary_0@, v, *e->Binary_2, g, x, u));
+    }
+}
+
+proof fn local_pair(a: Gen, b: Gen, e: Expr, l: int, r: int, dest: int)
+    requires
+        sane(a), e is Binary, !logical(e->Binary_0@), operated(a, b, e->Binary_0@, dest, l, r), 0 <= dest < b.stack,
+        0 <= l <= usize::MAX, 0 <= r <= usize::MAX,
+        bare(*e->Binary_1) is Var, slot(bare(*e->Binary_1)->Var_0@, a.scope) == Some(l as usize),
+        bare(*e->Binary_2) is Var, slot(bare(*e->Binary_2)->Var_0@, a.scope) == Some(r as usize),
+    ensures grows(a, b), emits(a, b, e, dest, 255, true),
+{
+    let (m1, m2) = (meaning(*e->Binary_1, a.scope), meaning(*e->Binary_2, a.scope));
+    let start = a.code.len() as int;
+    stands_bare(*e->Binary_1);
+    stands_bare(*e->Binary_2);
+    bare_local(a, *e->Binary_1, bare(*e->Binary_1)->Var_0@, l, 0);
+    bare_local(a, *e->Binary_2, bare(*e->Binary_2)->Var_0@, r, 0);
+    same(a);
+    pair(start, a, a, m1, m2, l, r, 255, 255, 255);
+    operate_pair(start, a, b, e->Binary_0@, m1, m2, l, r, 255, dest);
+    applied_meaning(e, a.scope);
+    weaken(start, b, applied(e->Binary_0@, m1, m2), meaning(e, a.scope), dest, 255, true);
+}
+
+proof fn operand_pair(a: Gen, begin: Gen, first: Gen, second: Gen, b: Gen, e: Expr, l: int, r: int, dest: int, n1: int, n2: int)
+    requires
+        grows(a, begin), a.code == begin.code, e is Binary, !logical(e->Binary_0@), grows(begin, first), grows(first, second),
+        placed(begin, first, *e->Binary_1, l, dest, n1), placed(first, second, *e->Binary_2, r, n1, n2),
+        operated(second, b, e->Binary_0@, dest, l, r), a.top <= dest < b.stack,
+    ensures grows(a, b), emits(a, b, e, dest, dest, false),
+{
+    let (m1, m2) = (meaning(*e->Binary_1, a.scope), meaning(*e->Binary_2, a.scope));
+    let start = a.code.len() as int;
+    grown(a, begin, first);
+    grown(a, first, second);
+    grown(a, second, b);
+    pair(start, first, second, m1, m2, l, r, if n1 == dest { 255 } else { dest }, if n2 == n1 { 255 } else { n1 }, dest);
+    operate_pair(start, second, b, e->Binary_0@, m1, m2, l, r, dest, dest);
+    applied_meaning(e, a.scope);
+    weaken(start, b, applied(e->Binary_0@, m1, m2), meaning(e, a.scope), dest, dest, true);
+    settle(a, b, e, dest, dest, true);
+}
+
+proof fn pair_binary(a: Gen, first: Gen, second: Gen, b: Gen, e: Expr, l: int, next: int, dest: int)
+    requires
+        e is Binary, !logical(e->Binary_0@), grows(a, first), grows(first, second),
+        e->Binary_0@ == ".."@ || placed(a, first, *e->Binary_1, l, dest, next),
+        emits(first, second, *e->Binary_2, next, next, false), dest <= next,
+        operated(second, b, e->Binary_0@, dest, l, next), a.top <= dest < b.stack,
+    ensures grows(a, b), emits(a, b, e, dest, dest, false),
+{
+    let (m1, m2) = (meaning(*e->Binary_1, a.scope), meaning(*e->Binary_2, a.scope));
+    let start = a.code.len() as int;
+    grown(a, first, second);
+    grown(a, second, b);
+    applied_meaning(e, a.scope);
+    if e->Binary_0@ == ".."@ {
+        words();
+        let m = meaning(e, a.scope);
+        assert forall |x: Ctx, s: Store| (#[trigger] m(x, s)).is_none() by {
+            if m(x, s).is_some() { assert(applied(e->Binary_0@, m1, m2)(x, s) == m(x, s)); }
+        }
+    } else {
+        pair(start, first, second, m1, m2, l, next, if next == dest { 255 } else { dest }, next, dest);
+        operate_pair(start, second, b, e->Binary_0@, m1, m2, l, next, dest, dest);
+        weaken(start, b, applied(e->Binary_0@, m1, m2), meaning(e, a.scope), dest, dest, true);
+        settle(a, b, e, dest, dest, true);
+    }
+}
+
+// A literal operand travels in the instruction or in the pool.
+
+pub(crate) closed spec fn against(op: Seq<char>, flip: bool, i: i64) -> spec_fn(Ctx, Value) -> Option<Value> {
+    |x: Ctx, v: Value| if flip { operate(op, Value::Int(i), v) } else { operate(op, v, Value::Int(i)) }
+}
+
+proof fn against_meaning(e: Expr, g: Scope, flip: bool, i: i64)
+    requires
+        e is Binary, !logical(e->Binary_0@),
+        folds_to(if flip { *e->Binary_1 } else { *e->Binary_2 }, Constant::Int(i)),
+    ensures refines(meaning(e, g),
+        mapped(meaning(if flip { *e->Binary_2 } else { *e->Binary_1 }, g), against(e->Binary_0@, flip, i))),
+{
+    let input = if flip { *e->Binary_2 } else { *e->Binary_1 };
+    let m = mapped(meaning(input, g), against(e->Binary_0@, flip, i));
+    assert forall |x: Ctx, s: Store| (#[trigger] meaning(e, g)(x, s)).is_some() implies m(x, s) == meaning(e, g)(x, s) by {
+        let (v, u) = eval(*e->Binary_1, g, x, s).unwrap();
+        assert(eval(e, g, x, s) == combine(e->Binary_0@, v, *e->Binary_2, g, x, u));
+        assert(eval(*e->Binary_2, g, x, u).is_some());
+    }
+}
+
+// The result forms shared by both literal encodings.
+pub(crate) closed spec fn math_done(a: Gen, b: Gen, e: Expr, dest: int) -> bool {
+    &&& grows(a, b)
+    &&& a.top <= dest ==> emits(a, b, e, dest, dest, false)
+    &&& reads_local(*e->Binary_1, a.scope) || reads_local(*e->Binary_2, a.scope) ==> emits(a, b, e, dest, 255, true)
+}
+
+proof fn literal_math(a: Gen, begin: Gen, read: Gen, b: Gen, e: Expr, flip: bool, i: i64, reg: int, dest: int, next: int)
+    requires
+        grows(a, begin), a.code == begin.code, grows(begin, read), e is Binary, !logical(e->Binary_0@),
+        folds_to(if flip { *e->Binary_1 } else { *e->Binary_2 }, Constant::Int(i)),
+        !(bare(if flip { *e->Binary_1 } else { *e->Binary_2 }) is Var),
+        placed(begin, read, if flip { *e->Binary_2 } else { *e->Binary_1 }, reg, dest, next),
+        stepped(read, b, against(e->Binary_0@, flip, i), dest, reg), 0 <= dest < b.stack,
+    ensures math_done(a, b, e, dest),
+{
+    let input = if flip { *e->Binary_2 } else { *e->Binary_1 };
+    let f = against(e->Binary_0@, flip, i);
+    let start = a.code.len() as int;
+    grown(a, begin, read);
+    operand_step(begin, read, b, input, f, reg, dest, next);
+    grown(a, begin, b);
+    against_meaning(e, a.scope, flip, i);
+    let m = mapped(meaning(input, a.scope), f);
+    if a.top <= dest { weaken(start, b, m, meaning(e, a.scope), dest, dest, false); }
+    if next == dest { weaken(start, b, m, meaning(e, a.scope), dest, 255, true); }
+}
+
+proof fn immediate_math(a: Gen, read: Gen, b: Gen, e: Expr, event_id: usize, flip: bool, i: i64, w: lowering::Immediate,
+                        reg: int, dest: int, next: int)
+    requires
+        sane(a), grows(a, read), e is Binary, event(e->Binary_0@) == Some(event_id),
+        folds_to(if flip { *e->Binary_1 } else { *e->Binary_2 }, Constant::Int(i)),
+        !(bare(if flip { *e->Binary_1 } else { *e->Binary_2 }) is Var),
+        placed(a, read, if flip { *e->Binary_2 } else { *e->Binary_1 }, reg, dest, next),
+        lowering::encodable(event_id, flip, i), lowering::correct(w, event_id, flip, i), grows(read, b),
+        0 <= dest <= 255, 0 <= reg <= 255, dest < b.stack, b.code == lowering::emitted(read.code, w, dest as u8, reg as u8),
+    ensures math_done(a, b, e, dest),
+{
+    let op = e->Binary_0@;
+    let f = against(op, flip, i);
+    words();
+    lowering::emitted_words(read.code, w, dest as u8, reg as u8);
+    assert forall |x: Ctx, code: Seq<u32>, d: Snapshot| #[trigger] starts(read.code.len() as int, b, x, code, d)
+        && reg < x.l.regs.len() && f(x, d.0[reg]).is_some() implies
+        reaches(x.l, code, d, (d.0.update(dest, f(x, d.0[reg]).unwrap()), d.1, d.2, b.code.len() as int)) by {
+        assert(code[d.3] == b.code[d.3] && code[d.3 + 1] == b.code[d.3 + 1]);
+        let regs = d.0.take(x.l.regs.len() as int);
+        lowering::immediate_math(w, event_id, flip, i, dest as u8, reg as u8, read.code, regs, x.l.constants@, code, d.3);
+        write_value(x, code, d, dest, f(x, d.0[reg]).unwrap(), d.3 + 2);
+    }
+    same(a);
+    literal_math(a, a, read, b, e, flip, i, reg, dest, next);
+}
+
+proof fn indexed_math(a: Gen, pooled: Gen, read: Gen, b: Gen, e: Expr, event_id: usize, flip: bool, value: Constant,
+                      index: int, reg: int, dest: int, next: int, w: u32, helper: u32)
+    requires
+        extended(a, pooled), grows(pooled, read), e is Binary, event(e->Binary_0@) == Some(event_id),
+        folds_to(if flip { *e->Binary_1 } else { *e->Binary_2 }, value),
+        !(bare(if flip { *e->Binary_1 } else { *e->Binary_2 }) is Var),
+        placed(pooled, read, if flip { *e->Binary_2 } else { *e->Binary_1 }, reg, dest, next),
+        lowering::allowed(event_id, flip, value is Int), grows(read, b), 0 <= dest <= 255, 0 <= reg <= 255, dest < b.stack,
+        0 <= index <= 255, index < pooled.constants.len(), same_constant(pooled.constants[index], value),
+        b.code == read.code.push(w).push(helper), tag(w) == event_id + 16, a_of(w) == dest, b_of(w) == reg, c_of(w) == index,
+        tag(helper) == 48,
+    ensures math_done(a, b, e, dest),
+{
+    let op = e->Binary_0@;
+    words();
+    if let Constant::Int(i) = value {
+        let f = against(op, flip, i);
+        assert forall |x: Ctx, code: Seq<u32>, d: Snapshot| #[trigger] starts(read.code.len() as int, b, x, code, d)
+            && reg < x.l.regs.len() && f(x, d.0[reg]).is_some() implies
+            reaches(x.l, code, d, (d.0.update(dest, f(x, d.0[reg]).unwrap()), d.1, d.2, b.code.len() as int)) by {
+            assert(code[d.3] == b.code[d.3] && code[d.3 + 1] == b.code[d.3 + 1]);
+            let regs = d.0.take(x.l.regs.len() as int);
+            assert(read.constants[index] == pooled.constants[index]);
+            assert(b.constants[index] == pooled.constants[index]);
+            assert(x.l.constants@[index] == Value::Int(i));
+            lowering::indexed_math(event_id, flip, dest as u8, reg as u8, index as u8, w, helper, regs, x.l.constants@,
+                code, d.3);
+            write_value(x, code, d, dest, f(x, d.0[reg]).unwrap(), d.3 + 2);
+        }
+        literal_math(a, pooled, read, b, e, flip, i, reg, dest, next);
+    } else {
+        grown(a, pooled, read);
+        grown(a, read, b);
+        let m = meaning(e, a.scope);
+        assert forall |x: Ctx, s: Store| (#[trigger] m(x, s)).is_none() by {
+            if eval(*e->Binary_1, a.scope, x, s).is_some() {
+                let (v, u) = eval(*e->Binary_1, a.scope, x, s).unwrap();
+                assert(eval(e, a.scope, x, s) == combine(op, v, *e->Binary_2, a.scope, x, u));
+                assert(!flip ==> eval(*e->Binary_2, a.scope, x, u).is_none());
+            }
+        }
+    }
+}
+
+// Chains
+
+pub(crate) closed spec fn folded(first: Expr, steps: Seq<(&'static str, Expr)>, g: Scope) -> M {
+    |x: Ctx, s: Store| chained(first, steps, g, x, s)
+}
+
+proof fn step_smaller(e: Expr, i: int)
+    requires e is Chain, 0 <= i < e->Chain_1.len(),
+    ensures decreases_to!(e => e->Chain_1@[i].1),
+{
+    broadcast use vstd::std_specs::vec::group_vec_axioms;
+    let step = e->Chain_1[i];
+    assert(decreases_to!(e->Chain_1 => step));
+}
+
+proof fn chain_start(a: Gen, b: Gen, first: Expr, steps: Seq<(&'static str, Expr)>, dest: int)
+    requires emits(a, b, first, dest, dest, false),
+    ensures yields(a.code.len() as int, b, folded(first, steps.take(0), a.scope), dest, dest, false),
+{
+    let m = folded(first, steps.take(0), a.scope);
+    assert forall |x: Ctx, s: Store| (#[trigger] m(x, s)).is_some() implies meaning(first, a.scope)(x, s) == m(x, s) by {}
+    weaken(a.code.len() as int, b, meaning(first, a.scope), m, dest, dest, false);
+}
+
+proof fn chain_step(first: Expr, steps: Seq<(&'static str, Expr)>, i: int, g: Scope, x: Ctx, s: Store)
+    requires 0 <= i < steps.len(), folded(first, steps.take(i + 1), g)(x, s).is_some(),
+    ensures
+        folded(first, steps.take(i), g)(x, s).is_some(),
+        ({
+            let (w, u) = folded(first, steps.take(i), g)(x, s).unwrap();
+            folded(first, steps.take(i + 1), g)(x, s) == combine(steps[i].0@, w, steps[i].1, g, x, u)
+        }),
+{
+    assert(steps.take(i + 1).drop_last() =~= steps.take(i));
+    assert(steps.take(i + 1).last() == steps[i]);
+}
+
+proof fn chain_logical(a: Gen, left: Gen, t: Gen, right: Gen, b: Gen, first: Expr, steps: Seq<(&'static str, Expr)>, i: int, dest: int)
+    requires
+        0 <= i < steps.len(), logical(steps[i].0@), grows(a, left),
+        yields(a.code.len() as int, left, folded(first, steps.take(i), a.scope), dest, dest, false),
+        tested(left, t, dest, dest, steps[i].0@ == "or"@), grows(t, right), emits(t, right, steps[i].1, dest, dest, false),
+        patched(right, b, left.code.len() as int + 1), a.top <= dest < left.stack,
+    ensures grows(a, b), yields(a.code.len() as int, b, folded(first, steps.take(i + 1), a.scope), dest, dest, false),
+{
+    let keep = steps[i].0@ == "or"@;
+    let (m1, m2) = (folded(first, steps.take(i), a.scope), meaning(steps[i].1, a.scope));
+    let m = folded(first, steps.take(i + 1), a.scope);
+    let start = a.code.len() as int;
+    skipped(start, left, t, right, b, m1, m2, keep, dest, dest, dest);
+    assert forall |x: Ctx, s: Store| (#[trigger] m(x, s)).is_some() implies shortcut(m1, m2, keep)(x, s) == m(x, s) by {
+        chain_step(first, steps, i, a.scope, x, s);
+    }
+    weaken(start, b, shortcut(m1, m2, keep), m, dest, dest, false);
+    patch_grows(a, left, t, right, b);
+}
+
+proof fn chain_binary(a: Gen, left: Gen, right: Gen, b: Gen, first: Expr, steps: Seq<(&'static str, Expr)>, i: int, dest: int)
+    requires
+        0 <= i < steps.len(), !logical(steps[i].0@), grows(a, left),
+        yields(a.code.len() as int, left, folded(first, steps.take(i), a.scope), dest, dest, false),
+        grows(left, right), emits(left, right, steps[i].1, dest + 1, dest + 1, false),
+        operated(right, b, steps[i].0@, dest, dest, dest + 1), a.top <= dest < b.stack,
+    ensures grows(a, b), yields(a.code.len() as int, b, folded(first, steps.take(i + 1), a.scope), dest, dest, false),
+{
+    let op = steps[i].0@;
+    let (m1, m2) = (folded(first, steps.take(i), a.scope), meaning(steps[i].1, a.scope));
+    let m = folded(first, steps.take(i + 1), a.scope);
+    let start = a.code.len() as int;
+    grown(a, left, right);
+    grown(a, right, b);
+    pair(start, left, right, m1, m2, dest, dest + 1, dest, dest + 1, dest);
+    operate_pair(start, right, b, op, m1, m2, dest, dest + 1, dest, dest);
+    assert forall |x: Ctx, s: Store| (#[trigger] m(x, s)).is_some() implies applied(op, m1, m2)(x, s) == m(x, s) by {
+        chain_step(first, steps, i, a.scope, x, s);
+    }
+    weaken(start, b, applied(op, m1, m2), m, dest, dest, true);
+    relax(start, b, m, dest, dest, true, dest);
+}
+
+proof fn chain_end(a: Gen, b: Gen, e: Expr, dest: int)
+    requires e is Chain,
+        yields(a.code.len() as int, b, folded(*e->Chain_0, e->Chain_1@.take(e->Chain_1.len() as int), a.scope), dest, dest, false),
+    ensures emits(a, b, e, dest, dest, false),
+{
+    let steps = e->Chain_1@;
+    assert(steps.take(steps.len() as int) =~= steps);
+    let m = folded(*e->Chain_0, steps, a.scope);
+    assert forall |x: Ctx, s: Store| (#[trigger] meaning(e, a.scope)(x, s)).is_some() implies m(x, s) == meaning(e, a.scope)(x, s) by {}
+    weaken(a.code.len() as int, b, m, meaning(e, a.scope), dest, dest, false);
+}
+}
+
+verus! {
+// Captured names
+
+proof fn find_first(cap: Seq<String>, name: Seq<char>, i: int)
+    requires 0 <= i < cap.len(), cap[i]@ == name, forall |j: int| 0 <= j < i ==> #[trigger] cap[j]@ != name,
+    ensures find(cap, name) == Some(i),
+    decreases cap.len(),
+{
+    let front = cap.drop_last();
+    if i < front.len() {
+        assert forall |j: int| 0 <= j < i implies #[trigger] front[j]@ != name by { assert(cap[j]@ != name); }
+        find_first(front, name, i);
+    } else {
+        assert forall |j: int| 0 <= j < front.len() implies #[trigger] front[j]@ != name by { assert(cap[j]@ != name); }
+        find_none(front, name);
+    }
+}
+
+proof fn find_none(cap: Seq<String>, name: Seq<char>)
+    requires forall |j: int| 0 <= j < cap.len() ==> #[trigger] cap[j]@ != name,
+    ensures find(cap, name).is_none(),
+    decreases cap.len(),
+{
+    if cap.len() > 0 {
+        let front = cap.drop_last();
+        assert forall |j: int| 0 <= j < front.len() implies #[trigger] front[j]@ != name by { assert(cap[j]@ != name); }
+        assert(cap[cap.len() - 1]@ != name);
+        find_none(front, name);
+    }
+}
+
+proof fn served(x: Ctx, g: Gen, name: Seq<char>, id: int)
+    requires serves(x, g), captures(g, name, id),
+    ensures find(x.cap, name) == Some(id), 0 <= id < x.l.up.len(),
+{
+    assert forall |j: int| 0 <= j < id implies #[trigger] x.cap[j]@ != name by { assert(g.captured[j]@ != name); }
+    assert(x.cap[id] == g.captured[id]);
+    find_first(x.cap, name, id);
+}
+
+proof fn unserved(x: Ctx, g: Gen, name: Seq<char>)
+    requires serves(x, g), !visible(g.outer, name),
+    ensures find(x.cap, name).is_none(),
+{
+    assert forall |j: int| 0 <= j < x.cap.len() implies #[trigger] x.cap[j]@ != name by { assert(visible(g.outer, x.cap[j]@)); }
+    find_none(x.cap, name);
+}
+
+proof fn captures_later(a: Gen, b: Gen, name: Seq<char>, id: int)
+    requires captures(a, name, id), grows(a, b),
+    ensures captures(b, name, id),
+{
+    assert forall |j: int| 0 <= j < id implies #[trigger] b.captured[j]@ != name by { assert(a.captured[j]@ != name); }
+    assert(b.captured[id] == a.captured[id]);
+}
+
+// One instruction on cells and the table log.
+proof fn bind_step(x: Ctx, code: Seq<u32>, d: Snapshot, dest: int, v: Value)
+    requires
+        0 <= d.3 < code.len(), 9 <= tag(code[d.3]) <= 14, tag(code[d.3]) != 10, x.l.regs.len() <= d.0.len(),
+        bind::valid(&x.l, d.0, bind::decode_spec(code[d.3])),
+        bind::writes(&x.l, d.0, d.1, bind::decode_spec(code[d.3])) == d.0.update(dest, v),
+        bind::stores(&x.l, d.0, d.1, bind::decode_spec(code[d.3])) == d.1,
+    ensures reaches(x.l, code, d, (d.0.update(dest, v), d.1, d.2, d.3 + 1)),
+{
+    assert(!super::super::numeric::supported(code[d.3])) by { reveal(super::super::numeric::supported); }
+    once(x.l, code, d);
+}
+
+proof fn upvalue_step(g: Gen, x: Ctx, code: Seq<u32>, d: Snapshot, dest: int, id: int)
+    requires
+        serves(x, g), 0 <= d.3 < code.len(), word(code[d.3], 9, dest, id, 0, false), 0 <= dest < x.l.regs.len() <= d.0.len(),
+        0 <= id < x.l.up.len(), x.l.up@[id] < d.0.len(),
+    ensures reaches(x.l, code, d, (d.0.update(dest, d.0[x.l.up@[id] as int]), d.1, d.2, d.3 + 1)),
+{
+    let w = code[d.3];
+    assert(((w >> 7) & 255u32) as usize == dest && ((w >> 16) & 255u32) as usize == id);
+    assert(x.l.regs@[dest] == dest);
+    bind_step(x, code, d, dest, d.0[x.l.up@[id] as int]);
+}
+
+proof fn upvalue_read(a: Gen, mid: Gen, b: Gen, e: Expr, id: int, dest: int)
+    requires
+        grows(a, mid), a.code == mid.code, e is Var, slot(e->Var_0@, a.scope).is_none(), captures(mid, e->Var_0@, id),
+        emitted(mid, b, 9, dest, id, 0, false), 0 <= dest < b.stack,
+    ensures grows(a, b), emits(a, b, e, dest, 255, true), emits(a, b, e, dest, dest, false),
+{
+    grown(a, mid, b);
+    captures_later(mid, b, e->Var_0@, id);
+    let start = a.code.len() as int;
+    let m = meaning(e, a.scope);
+    assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(start, b, x, code, c)
+        && m(x, store(b, x, c)).is_some() implies
+        exists |d: Snapshot| #[trigger] lands(b, x, code, c, m(x, store(b, x, c)).unwrap(), d, dest, 255, true) by {
+        let s = store(b, x, c);
+        assert(code[c.3] == b.code[c.3]);
+        served(x, b, e->Var_0@, id);
+        let at = x.l.up@[id] - x.l.regs.len();
+        assert(place_of(e, a.scope, x, s) == Some((Ref::Outside(at), s)));
+        let v = c.0[x.l.up@[id] as int];
+        assert(s.outside[at] == v);
+        assert(eval(e, a.scope, x, s) == Some((v, s)));
+        upvalue_step(b, x, code, c, dest, id);
+        landed(b, x, code, c, start, dest, v);
+        assert(lands(b, x, code, c, m(x, s).unwrap(), (c.0.update(dest, v), c.1, c.2, b.code.len() as int), dest, 255, true));
+    }
+    settle(a, b, e, dest, 255, true);
+}
+
+// Comparisons
+
+pub(crate) closed spec fn decides(g: Gen, x: Ctx, code: Seq<u32>, c: Snapshot, out: (Value, Store), d: Snapshot, lo: int,
+                                  jump: bool) -> bool {
+    let regs = d.0.take(x.l.regs.len() as int);
+    let w = g.code.last();
+    &&& reaches(x.l, code, c, d) && d.3 == g.code.len() - 1 && frame(x, c.0, d.0, lo, 0, false)
+    &&& d.1 == out.1.log && d.2 == out.1.id
+    &&& out.1.locals == c.0.take(g.top) && out.1.outside == c.0.skip(x.l.regs.len() as int)
+    &&& ready(w, regs, x.l.constants@) && out.0 == Value::Bool(follows(w, regs, x.l.constants@) == jump)
+}
+
+// The last word tests the condition. Its jump is taken when the
+// value equals the requested outcome.
+pub(crate) closed spec fn tests(start: int, g: Gen, m: M, lo: int, jump: bool) -> bool {
+    forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(start, g, x, code, c) ==>
+        match m(x, store(g, x, c)) {
+            None => true,
+            Some(out) => exists |d: Snapshot| #[trigger] decides(g, x, code, c, out, d, lo, jump),
+        }
+}
+
+pub(crate) closed spec fn swapped(e: Expr, var: Expr, literal: Expr, swap: bool) -> bool {
+    e is Binary && if swap { *e->Binary_1 == literal && *e->Binary_2 == var } else {
+        *e->Binary_1 == var && *e->Binary_2 == literal
+    }
+}
+
+pub(crate) closed spec fn reorders(source: Seq<char>, op: Seq<char>, swap: bool) -> bool {
+    known(source) && known(op) && forall |x: i64, y: i64| #[trigger] branch::holds(op, x, y) ==
+        if swap { branch::holds(source, y, x) } else { branch::holds(source, x, y) }
+}
+
+pub(crate) closed spec fn compared_with(op: Seq<char>, i: i64) -> spec_fn(Ctx, Value) -> Option<Value> {
+    |x: Ctx, v: Value| operate(op, v, Value::Int(i))
+}
+
+proof fn ordered_meaning(e: Expr, g: Scope, op: Seq<char>, var: Expr, literal: Expr, swap: bool, k: Constant)
+    requires swapped(e, var, literal, swap), reorders(e->Binary_0@, op, swap), stands_constant(literal, k), var is Var,
+    ensures
+        k is Int ==> refines(meaning(e, g), mapped(meaning(var, g), compared_with(op, k->Int_0))),
+        !(k is Int) ==> forall |x: Ctx, s: Store| (#[trigger] meaning(e, g)(x, s)).is_none(),
+{
+    let source = e->Binary_0@;
+    words();
+    assert(event(source).is_none() && !logical(source));
+    assert(event(op).is_none());
+    assert forall |x: Ctx, s: Store| (#[trigger] meaning(e, g)(x, s)).is_some() implies
+        k is Int && mapped(meaning(var, g), compared_with(op, k->Int_0))(x, s) == meaning(e, g)(x, s) by {
+        let (v, u) = eval(*e->Binary_1, g, x, s).unwrap();
+        assert(eval(e, g, x, s) == combine(source, v, *e->Binary_2, g, x, u));
+        assert(eval(*e->Binary_2, g, x, u).is_some());
+        if k is Int {
+            let i = k->Int_0;
+            let y = eval(var, g, x, s).unwrap().0;
+            assert(branch::holds(op, y->Int_0, i) == if swap { branch::holds(source, i, y->Int_0) } else { branch::holds(source, y->Int_0, i) });
+        }
+    }
+}
+
+proof fn no_test(start: int, g: Gen, m: M, lo: int, jump: bool)
+    requires forall |x: Ctx, s: Store| (#[trigger] m(x, s)).is_none(),
+    ensures tests(start, g, m, lo, jump),
+{
+}
+
+// The word compares register a with an integer that it holds or names.
+pub(crate) closed spec fn against_literal(w: u32, g: Gen, op: Seq<char>, a: int, i: i64, jump: bool) -> bool {
+    &&& a_of(w) == a && (w & (1u32 << 15) != 0) == ((op == "~="@) != jump)
+    &&& if tag(w) == 60 {
+        (op == "=="@ || op == "~="@) && 0 <= b_of(w) < g.constants.len()
+            && g.constants[b_of(w)] == Constant::Int(i)
+    } else { tag(w) == branch::small_tag(op) && b_of(w) - 127 == i && c_of(w) == 0 }
+}
+
+proof fn literal_test(a: Gen, read: Gen, b: Gen, e: Expr, op: Seq<char>, var: Expr, literal: Expr, swap: bool, k: Constant,
+                      reg: int, scratch: int, jump: bool, w: u32)
+    requires
+        swapped(e, var, literal, swap), reorders(e->Binary_0@, op, swap), stands_constant(literal, k), var is Var,
+        grows(a, read), pushed(read, b, w), k is Int ==> against_literal(w, read, op, reg, k->Int_0, jump),
+        yields(a.code.len() as int, read, meaning(var, a.scope), reg, scratch, false)
+            || yields(a.code.len() as int, read, meaning(var, a.scope), reg, 255, false),
+    ensures grows(a, b), tests(a.code.len() as int, b, meaning(e, a.scope), scratch, jump),
+{
+    grown(a, read, b);
+    let start = a.code.len() as int;
+    let (m, mv) = (meaning(e, a.scope), meaning(var, a.scope));
+    ordered_meaning(e, a.scope, op, var, literal, swap, k);
+    words();
+    if yields(start, read, mv, reg, 255, false) { relax(start, read, mv, reg, 255, false, scratch); }
+    if k is Int {
+        let i = k->Int_0;
+        assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(start, b, x, code, c)
+            && m(x, store(b, x, c)).is_some() implies
+            exists |d: Snapshot| #[trigger] decides(b, x, code, c, m(x, store(b, x, c)).unwrap(), d, scratch, jump) by {
+            earlier(start, read, b, x, code, c);
+            let out = mv(x, store(b, x, c)).unwrap();
+            assert(m(x, store(b, x, c)) == mapped(mv, compared_with(op, i))(x, store(b, x, c)));
+            let d = run(start, read, mv, reg, scratch, false, x, code, c);
+            let regs = d.0.take(x.l.regs.len() as int);
+            assert(b.code.last() == w);
+            if tag(w) == 60 {
+                assert(x.l.constants@[b_of(w)] == Value::Int(i));
+            } else {
+                branch::small_word_compares(op, w, i, jump);
+                branch::small_tags(op);
+            }
+            assert(follows(w, regs, x.l.constants@) == (branch::holds(op, regs[reg]->Int_0, i) == jump));
+            assert(decides(b, x, code, c, m(x, store(b, x, c)).unwrap(), d, scratch, jump));
+        }
+    } else { no_test(start, b, m, scratch, jump); }
+}
+
+proof fn register_test(a: Gen, mid: Gen, read: Gen, b: Gen, e: Expr, op: Seq<char>, var: Expr, literal: Expr, swap: bool,
+                       k: Constant, reg: int, scratch: int, jump: bool, w: u32)
+    requires
+        swapped(e, var, literal, swap), reorders(e->Binary_0@, op, swap), stands_constant(literal, k), var is Var,
+        sane(a), extended(a, mid), grows(mid, read), pushed(read, b, w), 0 <= reg <= 255, 0 <= scratch <= 255,
+        slot(var->Var_0@, a.scope) == Some(reg as usize), emits(mid, read, literal, scratch, scratch, false),
+        w == branch::relation_word(op, reg as u8, scratch as u8, jump), a.top <= scratch,
+    ensures grows(a, b), tests(a.code.len() as int, b, meaning(e, a.scope), scratch, jump),
+{
+    grown(a, mid, read);
+    grown(a, read, b);
+    let start = a.code.len() as int;
+    let (m, mv, ml) = (meaning(e, a.scope), meaning(var, a.scope), meaning(literal, a.scope));
+    ordered_meaning(e, a.scope, op, var, literal, swap, k);
+    words();
+    if k is Int {
+        let i = k->Int_0;
+        slot_below(a, var->Var_0@);
+        stands_bare(var);
+        bare_local(a, var, var->Var_0@, reg, 0);
+        assert(read.code.len() >= mid.code.len());
+        pair(start, a, read, mv, ml, reg, scratch, 255, scratch, scratch);
+        branch::relation_word_fields(op, reg as u8, scratch as u8, jump);
+        assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(start, b, x, code, c)
+            && m(x, store(b, x, c)).is_some() implies
+            exists |d: Snapshot| #[trigger] decides(b, x, code, c, m(x, store(b, x, c)).unwrap(), d, scratch, jump) by {
+            earlier(start, read, b, x, code, c);
+            let s = store(b, x, c);
+            assert(m(x, s) == mapped(mv, compared_with(op, i))(x, s));
+            let (v, t) = mv(x, s).unwrap();
+            pure(var, a.scope, x, s);
+            literal_some(e, a.scope, var, literal, swap, k, x, s);
+            let d = choose |d: Snapshot| #[trigger] lands(read, x, code, c, ml(x, t).unwrap(), d, scratch, scratch, false)
+                && 0 <= reg < x.l.regs.len() && d.0[reg] == v;
+            let regs = d.0.take(x.l.regs.len() as int);
+            assert(b.code.last() == w);
+            assert(regs[scratch] == Value::Int(i));
+            assert(follows(w, regs, x.l.constants@) == (branch::holds(op, regs[reg]->Int_0, regs[scratch]->Int_0) == jump));
+            assert(decides(b, x, code, c, m(x, s).unwrap(), d, scratch, jump));
+        }
+    } else { no_test(start, b, m, scratch, jump); }
+}
+
+proof fn literal_some(e: Expr, g: Scope, var: Expr, literal: Expr, swap: bool, k: Constant, x: Ctx, s: Store)
+    requires swapped(e, var, literal, swap), meaning(e, g)(x, s).is_some(), stands_constant(literal, k), known(e->Binary_0@),
+    ensures eval(literal, g, x, s) == Some((constant_value(k, x.l), s)),
+{
+    words();
+    pure(var, g, x, s);
+    let (v, u) = eval(*e->Binary_1, g, x, s).unwrap();
+    assert(eval(e, g, x, s) == combine(e->Binary_0@, v, *e->Binary_2, g, x, u));
+}
+
+proof fn materialized(a: Gen, t: Gen, b: Gen, e: Expr, dest: int)
+    requires
+        grows(a, t), t.code.len() > a.code.len(), tests(a.code.len() as int, t, meaning(e, a.scope), dest, true),
+        boolean_tail(t, b, dest), 0 <= dest < b.stack,
+    ensures grows(a, b), emits(a, b, e, dest, dest, false),
+{
+    grown(a, t, b);
+    let start = a.code.len() as int;
+    let m = meaning(e, a.scope);
+    assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(start, b, x, code, c)
+        && m(x, store(b, x, c)).is_some() implies
+        exists |d: Snapshot| #[trigger] lands(b, x, code, c, m(x, store(b, x, c)).unwrap(), d, dest, dest, false) by {
+        earlier(start, t, b, x, code, c);
+        let out = m(x, store(b, x, c)).unwrap();
+        let d = choose |d: Snapshot| #[trigger] decides(t, x, code, c, out, d, dest, true);
+        assert(code[d.3] == b.code[d.3] && b.code[d.3] == t.code[d.3]);
+        materialize(t, b, x, code, d, dest);
+        let f: Snapshot = (d.0.update(dest, out.0), d.1, d.2, b.code.len() as int);
+        join(x.l, code, c, d, f);
+        assert(lands(b, x, code, c, out, f, dest, dest, false));
+    }
+}
+
+// Nothing in the domain has side effects yet.
+proof fn pure(e: Expr, g: Scope, x: Ctx, s: Store)
+    ensures eval(e, g, x, s).is_some() ==> eval(e, g, x, s).unwrap().1 == s,
+    decreases e, 1int,
+{
+    match e {
+        Expr::Paren(inner) => pure(*inner, g, x, s),
+        Expr::Unary(_, inner) => pure(*inner, g, x, s),
+        Expr::Index(table, key) => {
+            pure(*table, g, x, s);
+            pure(*key, g, x, s);
+            assert(place_of(e, g, x, s).is_some() ==> place_of(e, g, x, s).unwrap().1 == s);
+        },
+        Expr::Var(_) => { assert(place_of(e, g, x, s).is_some() ==> place_of(e, g, x, s).unwrap().1 == s); },
+        Expr::Binary(op, left, right, _) => {
+            pure(*left, g, x, s);
+            pure(*right, g, x, s);
+            if let Some((v, _)) = eval(*left, g, x, s) {
+                assert(eval(e, g, x, s) == combine(op@, v, *right, g, x, s));
+            }
+        },
+        Expr::Chain(first, steps) => {
+            pure(*first, g, x, s);
+            if let Some((v, _)) = eval(*first, g, x, s) {
+                pure_steps(steps@, v, g, x, s);
+                assert(eval(e, g, x, s) == apply(steps@, v, g, x, s));
+            }
+        },
+        _ => {},
+    }
+}
+
+proof fn pure_steps(steps: Seq<(&'static str, Expr)>, v: Value, g: Scope, x: Ctx, s: Store)
+    ensures apply(steps, v, g, x, s).is_some() ==> apply(steps, v, g, x, s).unwrap().1 == s,
+    decreases steps, 3int,
+{
+    if steps.len() > 0 {
+        pure_steps(steps.drop_last(), v, g, x, s);
+        pure(steps.last().1, g, x, s);
+        if let Some((w, _)) = apply(steps.drop_last(), v, g, x, s) {
+            assert(apply(steps, v, g, x, s) == combine(steps.last().0@, w, steps.last().1, g, x, s));
+        }
+    }
+}
+}
+
+verus! {
+// Places
+
+pub(crate) type N = spec_fn(Ctx, Store) -> Option<(Ref, Store)>;
+
+pub(crate) closed spec fn target(e: Expr, g: Scope) -> N { |x: Ctx, s: Store| place_of(e, g, x, s) }
+
+pub(crate) closed spec fn named(name: Seq<char>, g: Scope) -> N {
+    |x: Ctx, s: Store| match binding("_ENV"@, g.locals, x, s) {
+        Some(env) => match field(deref(env, s), text(x.l, vstd::utf8::encode_utf8(name))) {
+            Some(r) => Some((r, s)),
+            None => None,
+        },
+        None => None,
+    }
+}
+
+// The binding that a place names, given the registers.
+pub(crate) closed spec fn denotes(x: Ctx, cells: Seq<Value>, p: Place, r: Ref) -> bool {
+    let n = x.l.regs.len();
+    match p {
+        Place::Local(reg) => r == Ref::Slot(reg as int),
+        Place::Upvalue(id) => id < x.l.up.len() && r == Ref::Outside(x.l.up@[id as int] - n),
+        Place::Index(t, k) => t < n && k < n && field(cells[t as int], cells[k as int]) == Some(r),
+        Place::Integer(t, k) => t < n && k <= 255 && field(cells[t as int], Value::Int(k as i64)) == Some(r),
+        Place::Field(t, k) => t < n && k < x.l.constants.len() && field(cells[t as int], x.l.constants@[k as int]) == Some(r),
+        Place::Upfield(id, k) => id < x.l.up.len() && k < x.l.constants.len()
+            && field(cells[x.l.up@[id as int] as int], x.l.constants@[k as int]) == Some(r),
+    }
+}
+
+pub(crate) closed spec fn moved(x: Ctx, code: Seq<u32>, c: Snapshot, d: Snapshot, pc: int, lo: int) -> bool {
+    reaches(x.l, code, c, d) && d.3 == pc && frame(x, c.0, d.0, lo, 0, false) && d.1 == c.1 && d.2 == c.2
+}
+
+// The words find the place without storing or loading through it. The
+// register of a local is not compared with the frontier here.
+pub(crate) closed spec fn locates(start: int, g: Gen, n: N, p: Place, lo: int) -> bool {
+    forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(start, g, x, code, c) ==>
+        match n(x, store(g, x, c)) {
+            None => true,
+            Some((r, s)) => s == store(g, x, c) && (match p { Place::Local(reg) => reg < g.top, _ => true })
+                && exists |d: Snapshot| #[trigger] moved(x, code, c, d, g.code.len() as int, lo) && denotes(x, d.0, p, r),
+        }
+}
+
+pub(crate) closed spec fn source_ok(source: TableSource, x: Ctx, lo: int) -> bool {
+    match source {
+        TableSource::Register(r) => r < lo && r < x.l.regs.len(),
+        TableSource::Upvalue(id) => id < x.l.up.len(),
+    }
+}
+
+pub(crate) closed spec fn source_value(source: TableSource, x: Ctx, cells: Seq<Value>) -> Value {
+    match source {
+        TableSource::Register(r) => cells[r as int],
+        TableSource::Upvalue(id) => cells[x.l.up@[id as int] as int],
+    }
+}
+
+// A constant string key of a table that is already at hand.
+pub(crate) closed spec fn field_place(a: Gen, b: Gen, source: TableSource, k: int, p: Place, lo: int) -> bool {
+    forall |x: Ctx, code: Seq<u32>, d: Snapshot| #[trigger] starts(a.code.len() as int, b, x, code, d) && source_ok(source, x, lo)
+        && field(source_value(source, x, d.0), constant_value(a.constants[k], x.l)).is_some()
+        ==> exists |e: Snapshot| #[trigger] moved(x, code, d, e, b.code.len() as int, lo)
+            && denotes(x, e.0, p, field(source_value(source, x, d.0), constant_value(a.constants[k], x.l)).unwrap())
+}
+
+proof fn stayed(x: Ctx, code: Seq<u32>, c: Snapshot, lo: int)
+    ensures moved(x, code, c, c, c.3, lo),
+{
+    stay(x.l, code, c);
+}
+
+proof fn direct_field(a: Gen, source: TableSource, k: int, p: Place, lo: int)
+    requires
+        sane(a), 0 <= k < a.constants.len(), a.constants[k] is Bytes,
+        p == (match source {
+            TableSource::Register(r) => Place::Field(r, k as usize),
+            TableSource::Upvalue(id) => Place::Upfield(id, k as usize),
+        }), k <= usize::MAX,
+    ensures grows(a, a), field_place(a, a, source, k, p, lo), !(p is Local),
+{
+    same(a);
+    assert forall |x: Ctx, code: Seq<u32>, d: Snapshot| #[trigger] starts(a.code.len() as int, a, x, code, d) && source_ok(source, x, lo)
+        && field(source_value(source, x, d.0), constant_value(a.constants[k], x.l)).is_some() implies
+        exists |e: Snapshot| #[trigger] moved(x, code, d, e, a.code.len() as int, lo)
+            && denotes(x, e.0, p, field(source_value(source, x, d.0), constant_value(a.constants[k], x.l)).unwrap()) by {
+        stayed(x, code, d, lo);
+        assert(x.l.constants@[k] == constant_value(a.constants[k], x.l));
+    }
+}
+
+proof fn load_step(a: Gen, b: Gen, x: Ctx, code: Seq<u32>, d: Snapshot, dest: int, k: int)
+    requires
+        index_load(a, b, dest, k), starts(a.code.len() as int, b, x, code, d), 0 <= dest < b.stack,
+        0 <= k < a.constants.len(), a.constants[k] is Bytes,
+    ensures reaches(x.l, code, d, (d.0.update(dest, constant_value(a.constants[k], x.l)), d.1, d.2, b.code.len() as int)),
+{
+    assert(code[d.3] == b.code[d.3]);
+    if b.code.len() == a.code.len() + 2 { assert(code[d.3 + 1] == b.code[d.3 + 1]); }
+    assert(x.l.constants@[k] == constant_value(b.constants[k], x.l));
+    write_value(x, code, d, dest, constant_value(a.constants[k], x.l), b.code.len() as int);
+}
+
+proof fn indirect_field(a: Gen, load: Gen, mid: Gen, b: Gen, source: TableSource, k: int, table: int, key: int, lo: int)
+    requires
+        sane(a), 0 <= k < a.constants.len(), a.constants[k] is Bytes, extended(load, mid), index_load(mid, b, key, k),
+        key < mid.stack, 0 <= table <= usize::MAX, 0 <= lo,
+        match source {
+            TableSource::Register(r) => load == a && table == r && key == lo,
+            TableSource::Upvalue(id) => table == lo && key == lo + 1 && 0 <= lo < load.stack && exists |r: Gen|
+                extended(a, r) && #[trigger] emitted(r, load, 9, lo, id as int, 0, false),
+        },
+    ensures grows(a, b), field_place(a, b, source, k, Place::Index(table as usize, key as usize), lo),
+{
+    if let TableSource::Upvalue(id) = source {
+        let r = choose |r: Gen| extended(a, r) && #[trigger] emitted(r, load, 9, lo, id as int, 0, false);
+        grown(a, r, load);
+    } else { same(a); }
+    grown(a, load, mid);
+    grown(a, mid, b);
+    let p = Place::Index(table as usize, key as usize);
+    assert(mid.constants[k] == a.constants[k]);
+    assert forall |x: Ctx, code: Seq<u32>, d: Snapshot| #[trigger] starts(a.code.len() as int, b, x, code, d) && source_ok(source, x, lo)
+        && field(source_value(source, x, d.0), constant_value(a.constants[k], x.l)).is_some() implies
+        exists |e: Snapshot| #[trigger] moved(x, code, d, e, b.code.len() as int, lo)
+            && denotes(x, e.0, p, field(source_value(source, x, d.0), constant_value(a.constants[k], x.l)).unwrap()) by {
+        let v = constant_value(a.constants[k], x.l);
+        let tv = source_value(source, x, d.0);
+        if let TableSource::Upvalue(id) = source {
+            assert(b.code[d.3] == mid.code[d.3] && mid.code[d.3] == load.code[d.3]);
+            assert(code[d.3] == b.code[d.3]);
+            upvalue_step(b, x, code, d, lo, id as int);
+            let f: Snapshot = (d.0.update(lo, tv), d.1, d.2, d.3 + 1);
+            assert(starts(mid.code.len() as int, b, x, code, f));
+            load_step(mid, b, x, code, f, key, k);
+            let e: Snapshot = (f.0.update(key, v), d.1, d.2, b.code.len() as int);
+            join(x.l, code, d, f, e);
+            assert(moved(x, code, d, e, b.code.len() as int, lo));
+        } else {
+            load_step(mid, b, x, code, d, key, k);
+            let e: Snapshot = (d.0.update(key, v), d.1, d.2, b.code.len() as int);
+            assert(moved(x, code, d, e, b.code.len() as int, lo));
+        }
+    }
+}
+
+proof fn local_place(g: Gen, e: Expr, reg: int, lo: int)
+    requires sane(g), e is Var, slot(e->Var_0@, g.scope) == Some(reg as usize), 0 <= reg <= usize::MAX,
+    ensures grows(g, g), locates(g.code.len() as int, g, target(e, g.scope), Place::Local(reg as usize), lo),
+{
+    same(g);
+    slot_below(g, e->Var_0@);
+    assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(g.code.len() as int, g, x, code, c) implies
+        exists |d: Snapshot| #[trigger] moved(x, code, c, d, g.code.len() as int, lo) && denotes(x, d.0, Place::Local(reg as usize), Ref::Slot(reg)) by {
+        stayed(x, code, c, lo);
+    }
+}
+
+proof fn upvalue_place(a: Gen, b: Gen, e: Expr, id: int, lo: int)
+    requires extended(a, b), e is Var, slot(e->Var_0@, a.scope).is_none(), captures(b, e->Var_0@, id), id <= usize::MAX,
+    ensures locates(a.code.len() as int, b, target(e, a.scope), Place::Upvalue(id as usize), lo),
+{
+    assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(a.code.len() as int, b, x, code, c)
+        && target(e, a.scope)(x, store(b, x, c)).is_some() implies
+        target(e, a.scope)(x, store(b, x, c)).unwrap().1 == store(b, x, c)
+        && exists |d: Snapshot| #[trigger] moved(x, code, c, d, b.code.len() as int, lo)
+            && denotes(x, d.0, Place::Upvalue(id as usize), target(e, a.scope)(x, store(b, x, c)).unwrap().0) by {
+        served(x, b, e->Var_0@, id);
+        stayed(x, code, c, lo);
+    }
+}
+
+// The environment is a table source like any other.
+proof fn global_field(a: Gen, mid: Gen, b: Gen, source: TableSource, name: Seq<char>, k: int, p: Place, lo: int)
+    requires
+        sane(a), extended(a, mid), grows(mid, b), a.top <= lo, 0 <= k < mid.constants.len(), mid.constants[k] is Bytes,
+        mid.constants[k]->Bytes_0@ == vstd::utf8::encode_utf8(name), field_place(mid, b, source, k, p, lo), !(p is Local),
+        match source {
+            TableSource::Register(r) => slot("_ENV"@, a.scope) == Some(r),
+            TableSource::Upvalue(id) => slot("_ENV"@, a.scope).is_none() && captures(b, "_ENV"@, id as int),
+        },
+    ensures grows(a, b), locates(a.code.len() as int, b, named(name, a.scope), p, lo),
+{
+    grown(a, mid, b);
+    if source is Register { slot_below(a, "_ENV"@); }
+    assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(a.code.len() as int, b, x, code, c)
+        && named(name, a.scope)(x, store(b, x, c)).is_some() implies
+        named(name, a.scope)(x, store(b, x, c)).unwrap().1 == store(b, x, c)
+        && exists |d: Snapshot| #[trigger] moved(x, code, c, d, b.code.len() as int, lo)
+            && denotes(x, d.0, p, named(name, a.scope)(x, store(b, x, c)).unwrap().0) by {
+        let s = store(b, x, c);
+        if let TableSource::Upvalue(id) = source {
+            served(x, b, "_ENV"@, id as int);
+            assert(s.outside[x.l.up@[id as int] - x.l.regs.len()] == c.0[x.l.up@[id as int] as int]);
+        }
+        let env = binding("_ENV"@, a.scope.locals, x, s).unwrap();
+        assert(deref(env, s) == source_value(source, x, c.0));
+        assert(starts(mid.code.len() as int, b, x, code, c));
+    }
+}
+
+proof fn global_place(a: Gen, mid: Gen, b: Gen, e: Expr, p: Place, lo: int)
+    requires
+        extended(a, mid), e is Var, slot(e->Var_0@, a.scope).is_none(), !visible(a.outer, e->Var_0@), grows(mid, b),
+        locates(mid.code.len() as int, b, named(e->Var_0@, a.scope), p, lo),
+    ensures grows(a, b), locates(a.code.len() as int, b, target(e, a.scope), p, lo),
+{
+    grown(a, mid, b);
+    let name = e->Var_0@;
+    assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(a.code.len() as int, b, x, code, c) implies
+        target(e, a.scope)(x, store(b, x, c)) == named(name, a.scope)(x, store(b, x, c)) by {
+        unserved(x, b, name);
+        assert(binding(name, a.scope.locals, x, store(b, x, c)).is_none());
+    }
+}
+
+// The word loads what the place denotes.
+pub(crate) closed spec fn loads(w: u32, p: Place, dest: int) -> bool {
+    match p {
+        Place::Local(r) => word(w, 0, dest, r as int, 0, false),
+        Place::Upvalue(id) => word(w, 9, dest, id as int, 0, false),
+        Place::Index(t, k) => word(w, 12, dest, t as int, k as int, false),
+        Place::Integer(t, k) => word(w, 13, dest, t as int, k as int, false),
+        Place::Field(t, k) => word(w, 14, dest, t as int, k as int, false),
+        Place::Upfield(id, k) => word(w, 11, dest, id as int, k as int, false),
+    }
+}
+
+proof fn load_place(g: Gen, x: Ctx, code: Seq<u32>, d: Snapshot, p: Place, r: Ref, dest: int)
+    requires
+        serves(x, g), 0 <= d.3 < code.len(), x.l.regs.len() <= d.0.len(), 0 <= dest < x.l.regs.len(),
+        forall |i: int| 0 <= i < x.l.up.len() ==> x.l.regs.len() <= #[trigger] x.l.up@[i] < d.0.len(),
+        loads(code[d.3], p, dest), denotes(x, d.0, p, r), match p { Place::Local(reg) => reg < x.l.regs.len(), _ => true },
+    ensures reaches(x.l, code, d, (d.0.update(dest, match r {
+        Ref::Slot(i) => d.0[i],
+        Ref::Outside(i) => d.0[x.l.regs.len() + i],
+        Ref::Field(at) => raw(d.1, at),
+    }), d.1, d.2, d.3 + 1)),
+{
+    let w = code[d.3];
+    let v = match r {
+        Ref::Slot(i) => d.0[i],
+        Ref::Outside(i) => d.0[x.l.regs.len() + i],
+        Ref::Field(at) => raw(d.1, at),
+    };
+    if let Place::Local(reg) = p {
+        write_value(x, code, d, dest, v, d.3 + 1);
+    } else {
+        assert(((w >> 7) & 255u32) as usize == dest && ((w >> 16) & 255u32) as usize == b_of(w)
+            && ((w >> 24) & 255u32) as usize == c_of(w));
+        assert(x.l.regs@[dest] == dest);
+        match p {
+            Place::Index(t, k) => { assert(x.l.regs@[t as int] == t && x.l.regs@[k as int] == k); },
+            Place::Integer(t, _) | Place::Field(t, _) => { assert(x.l.regs@[t as int] == t); },
+            _ => {},
+        }
+        bind_step(x, code, d, dest, v);
+    }
+}
+
+proof fn loaded_place(a: Gen, begin: Gen, located: Gen, b: Gen, e: Expr, p: Place, dest: int)
+    requires
+        grows(a, begin), a.code == begin.code, grows(begin, located), e is Var || e is Index,
+        locates(begin.code.len() as int, located, target(e, a.scope), p, dest),
+        pushed(located, b, b.code.last()), loads(b.code.last(), p, dest), 0 <= dest < b.stack, a.top <= dest,
+    ensures grows(a, b), emits(a, b, e, dest, dest, false),
+{
+    grown(a, begin, located);
+    grown(a, located, b);
+    let start = a.code.len() as int;
+    let m = meaning(e, a.scope);
+    assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(start, b, x, code, c)
+        && m(x, store(b, x, c)).is_some() implies
+        exists |d: Snapshot| #[trigger] lands(b, x, code, c, m(x, store(b, x, c)).unwrap(), d, dest, dest, false) by {
+        earlier(start, located, b, x, code, c);
+        let s = store(b, x, c);
+        let r = target(e, a.scope)(x, s).unwrap().0;
+        assert(eval(e, a.scope, x, s) == Some((deref(r, s), s)));
+        let d = choose |d: Snapshot| #[trigger] moved(x, code, c, d, located.code.len() as int, dest) && denotes(x, d.0, p, r);
+        assert(code[d.3] == b.code[d.3]);
+        load_place(b, x, code, d, p, r, dest);
+        let v = deref(r, s);
+        let f: Snapshot = (d.0.update(dest, v), d.1, d.2, d.3 + 1);
+        join(x.l, code, c, d, f);
+        assert(lands(b, x, code, c, m(x, s).unwrap(), f, dest, dest, false));
+    }
+}
+}
+
+verus! {
+proof fn moved_on(x: Ctx, code: Seq<u32>, c: Snapshot, d: Snapshot, e: Snapshot, at: int, pc: int, lo1: int, lo2: int, lo: int)
+    requires moved(x, code, c, d, at, lo1), moved(x, code, d, e, pc, lo2), lo <= lo1, lo <= lo2,
+    ensures moved(x, code, c, e, pc, lo),
+{
+    join(x.l, code, c, d, e);
+    assert forall |i: int| 0 <= i < c.0.len() && (i < lo || x.l.regs.len() <= i) implies #[trigger] e.0[i] == c.0[i] by {
+        assert(d.0[i] == c.0[i]);
+    }
+}
+
+// Table and key are both values before the lookup. Neither evaluation
+// can change what the other one reads in this domain.
+proof fn index_target(e: Expr, key: Expr, g: Scope, x: Ctx, s: Store)
+    requires e is Index, stands_for(key, *e->Index_1), target(e, g)(x, s).is_some(),
+    ensures
+        !pending(*e->Index_0, *e->Index_1, g, x), eval(*e->Index_0, g, x, s).is_some(), eval(key, g, x, s).is_some(),
+        eval(*e->Index_0, g, x, s).unwrap().1 == s, eval(key, g, x, s).unwrap().1 == s,
+        target(e, g)(x, s).unwrap() ==
+            (field(eval(*e->Index_0, g, x, s).unwrap().0, eval(key, g, x, s).unwrap().0).unwrap(), s),
+        field(eval(*e->Index_0, g, x, s).unwrap().0, eval(key, g, x, s).unwrap().0).is_some(),
+{
+    pure(*e->Index_0, g, x, s);
+    pure(*e->Index_1, g, x, s);
+    assert(place_of(e, g, x, s).is_some());
+    assert(eval(*e->Index_1, g, x, s).is_some());
+}
+
+proof fn captured_value(g: Gen, table: Expr, id: int, x: Ctx, c: Snapshot, start: int, code: Seq<u32>)
+    requires
+        starts(start, g, x, code, c), table is Var, slot(table->Var_0@, g.scope).is_none(), captures(g, table->Var_0@, id),
+        eval(table, g.scope, x, store(g, x, c)).is_some(),
+    ensures
+        0 <= id < x.l.up.len(), eval(table, g.scope, x, store(g, x, c)).unwrap().0 == c.0[x.l.up@[id] as int],
+{
+    served(x, g, table->Var_0@, id);
+    let s = store(g, x, c);
+    let at = x.l.up@[id] - x.l.regs.len();
+    assert(place_of(table, g.scope, x, s) == Some((Ref::Outside(at), s)));
+    assert(s.outside[at] == c.0[x.l.up@[id] as int]);
+}
+
+proof fn string_place(a: Gen, begin: Gen, read: Gen, pool: Gen, b: Gen, e: Expr, key: Expr, from: TableSource, k: int, p: Place, lo: int, low: int)
+    requires
+        extended(a, begin), grows(begin, read), extended(read, pool), grows(pool, b), e is Index, stands_for(key, *e->Index_1),
+        key is Bytes, 0 <= k < pool.constants.len(), same_constant(pool.constants[k], Constant::Bytes(key->Bytes_0)),
+        field_place(pool, b, from, k, p, low), !(p is Local), a.top <= lo,
+        match from {
+            TableSource::Register(reg) => placed(begin, read, *e->Index_0, reg as int, lo, low),
+            TableSource::Upvalue(id) => low == lo && read == begin && *e->Index_0 is Var
+                && slot((*e->Index_0)->Var_0@, a.scope).is_none() && captures(begin, (*e->Index_0)->Var_0@, id as int),
+        },
+    ensures grows(a, b), locates(a.code.len() as int, b, target(e, a.scope), p, lo),
+{
+    grown(a, begin, read);
+    grown(a, read, pool);
+    grown(a, pool, b);
+    grown(read, pool, b);
+    grown(begin, read, b);
+    let start = a.code.len() as int;
+    let table = *e->Index_0;
+    let n = target(e, a.scope);
+    assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(start, b, x, code, c)
+        && n(x, store(b, x, c)).is_some() implies
+        n(x, store(b, x, c)).unwrap().1 == store(b, x, c)
+        && exists |d: Snapshot| #[trigger] moved(x, code, c, d, b.code.len() as int, lo)
+            && denotes(x, d.0, p, n(x, store(b, x, c)).unwrap().0) by {
+        let s = store(b, x, c);
+        index_target(e, key, a.scope, x, s);
+        let v = eval(table, a.scope, x, s).unwrap().0;
+        let kv = constant_value(pool.constants[k], x.l);
+        assert(eval(key, a.scope, x, s) == Some((kv, s)));
+        match from {
+            TableSource::Register(reg) => {
+                earlier(start, read, b, x, code, c);
+                let bound = if low == lo { 255 } else { lo };
+                let d = run(start, read, meaning(table, a.scope), reg as int, bound, false, x, code, c);
+                resumed(start, read, b, x, code, c, (v, s), d, reg as int, bound);
+                assert(starts(pool.code.len() as int, b, x, code, d));
+                assert(source_ok(from, x, low));
+                let f = choose |f: Snapshot| #[trigger] moved(x, code, d, f, b.code.len() as int, low)
+                    && denotes(x, f.0, p, field(v, kv).unwrap());
+                assert(moved(x, code, c, d, read.code.len() as int, bound));
+                moved_down(x, code, c, d, read.code.len() as int, bound, lo);
+                moved_on(x, code, c, d, f, read.code.len() as int, b.code.len() as int, lo, low, lo);
+            },
+            TableSource::Upvalue(id) => {
+                captures_later(begin, b, table->Var_0@, id as int);
+                captured_value(b, table, id as int, x, c, start, code);
+                assert(starts(pool.code.len() as int, b, x, code, c));
+                assert(source_ok(from, x, low));
+            },
+        }
+    }
+}
+
+proof fn integer_place(a: Gen, begin: Gen, b: Gen, e: Expr, key: Expr, reg: int, index: int, lo: int, next: int)
+    requires
+        extended(a, begin), grows(begin, b), e is Index, stands_for(key, *e->Index_1), 0 <= index <= 255,
+        folds_to(key, Constant::Int(index as i64)), placed(begin, b, *e->Index_0, reg, lo, next), a.top <= lo, reg <= usize::MAX,
+    ensures grows(a, b), locates(a.code.len() as int, b, target(e, a.scope), Place::Integer(reg as usize, index as usize), lo),
+{
+    grown(a, begin, b);
+    let start = a.code.len() as int;
+    let table = *e->Index_0;
+    let n = target(e, a.scope);
+    let p = Place::Integer(reg as usize, index as usize);
+    assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(start, b, x, code, c)
+        && n(x, store(b, x, c)).is_some() implies
+        n(x, store(b, x, c)).unwrap().1 == store(b, x, c)
+        && exists |d: Snapshot| #[trigger] moved(x, code, c, d, b.code.len() as int, lo)
+            && denotes(x, d.0, p, n(x, store(b, x, c)).unwrap().0) by {
+        let s = store(b, x, c);
+        index_target(e, key, a.scope, x, s);
+        let d = run(start, b, meaning(table, a.scope), reg, if next == lo { 255 } else { lo }, false, x, code, c);
+        moved_down(x, code, c, d, b.code.len() as int, if next == lo { 255 } else { lo }, lo);
+    }
+}
+
+proof fn moved_down(x: Ctx, code: Seq<u32>, c: Snapshot, d: Snapshot, pc: int, hi: int, lo: int)
+    requires moved(x, code, c, d, pc, hi), lo <= hi || x.l.regs.len() <= hi,
+    ensures moved(x, code, c, d, pc, lo),
+{
+}
+
+proof fn register_place(a: Gen, b: Gen, e: Expr, key: Expr, t: int, k: int, lo: int)
+    requires
+        e is Index, stands_for(key, *e->Index_1), 0 <= t <= usize::MAX, 0 <= k <= usize::MAX,
+        paired(a.code.len() as int, b, meaning(*e->Index_0, a.scope), meaning(key, a.scope), t, k, lo),
+    ensures locates(a.code.len() as int, b, target(e, a.scope), Place::Index(t as usize, k as usize), lo),
+{
+    let start = a.code.len() as int;
+    let n = target(e, a.scope);
+    let p = Place::Index(t as usize, k as usize);
+    let (m1, m2) = (meaning(*e->Index_0, a.scope), meaning(key, a.scope));
+    assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(start, b, x, code, c)
+        && n(x, store(b, x, c)).is_some() implies
+        n(x, store(b, x, c)).unwrap().1 == store(b, x, c)
+        && exists |d: Snapshot| #[trigger] moved(x, code, c, d, b.code.len() as int, lo)
+            && denotes(x, d.0, p, n(x, store(b, x, c)).unwrap().0) by {
+        let s = store(b, x, c);
+        index_target(e, key, a.scope, x, s);
+        let v = m1(x, s).unwrap().0;
+        assert(m1(x, s) == Some((v, s)));
+        let d = choose |d: Snapshot| #[trigger] lands(b, x, code, c, m2(x, s).unwrap(), d, k, lo, false)
+            && 0 <= t < x.l.regs.len() && d.0[t] == v;
+        assert(moved(x, code, c, d, b.code.len() as int, lo));
+        assert(denotes(x, d.0, p, n(x, s).unwrap().0));
+    }
+}
+
+proof fn index_place(a: Gen, begin: Gen, read: Gen, b: Gen, e: Expr, key: Expr, t: int, k: int, lo: int, low: int, next: int)
+    requires
+        extended(a, begin), grows(begin, read), grows(read, b), e is Index, stands_for(key, *e->Index_1),
+        placed(begin, read, *e->Index_0, t, lo, low), placed(read, b, key, k, low, next), a.top <= lo,
+        t <= usize::MAX, k <= usize::MAX,
+    ensures grows(a, b), locates(a.code.len() as int, b, target(e, a.scope), Place::Index(t as usize, k as usize), lo),
+{
+    grown(a, begin, read);
+    grown(a, read, b);
+    pair(a.code.len() as int, read, b, meaning(*e->Index_0, a.scope), meaning(key, a.scope), t, k,
+        if low == lo { 255 } else { lo }, if next == low { 255 } else { low }, lo);
+    register_place(a, b, e, key, t, k, lo);
+}
+
+proof fn captured_first(a: Gen, mid: Gen, read: Gen, b: Gen, e: Expr, key: Expr, id: int, k: int, lo: int, next: int)
+    requires
+        extended(a, mid), e is Index, stands_for(key, *e->Index_1), *e->Index_0 is Var, grows(read, b),
+        slot((*e->Index_0)->Var_0@, a.scope).is_none(), captures(mid, (*e->Index_0)->Var_0@, id),
+        emitted(mid, read, 9, lo, id, 0, false), placed(read, b, key, k, lo + 1, next), a.top <= lo < read.stack, lo < 255,
+        k <= usize::MAX,
+    ensures grows(a, b), locates(a.code.len() as int, b, target(e, a.scope), Place::Index(lo as usize, k as usize), lo),
+{
+    upvalue_read(a, mid, read, *e->Index_0, id, lo);
+    grown(a, read, b);
+    pair(a.code.len() as int, read, b, meaning(*e->Index_0, a.scope), meaning(key, a.scope), lo, k,
+        lo, if next == lo + 1 { 255 } else { lo + 1 }, lo);
+    register_place(a, b, e, key, lo, k, lo);
+}
+
+proof fn captured_last(a: Gen, mid: Gen, read: Gen, ready: Gen, b: Gen, e: Expr, key: Expr, id: int, t: int, k: int, lo: int, klo: int, next: int)
+    requires
+        extended(a, mid), grows(mid, read), extended(read, ready), e is Index, stands_for(key, *e->Index_1), *e->Index_0 is Var,
+        slot((*e->Index_0)->Var_0@, a.scope).is_none(), captures(mid, (*e->Index_0)->Var_0@, id),
+        placed(mid, read, key, k, klo, next), emitted(ready, b, 9, t, id, 0, false), a.top <= lo <= klo <= 255, lo <= t < b.stack,
+        t != k, k <= usize::MAX,
+    ensures grows(a, b), locates(a.code.len() as int, b, target(e, a.scope), Place::Index(t as usize, k as usize), lo),
+{
+    grown(a, mid, read);
+    grown(read, ready, b);
+    grown(a, read, b);
+    grown(mid, read, b);
+    captures_later(mid, b, (*e->Index_0)->Var_0@, id);
+    let start = a.code.len() as int;
+    let table = *e->Index_0;
+    let n = target(e, a.scope);
+    let p = Place::Index(t as usize, k as usize);
+    let hi = if next == klo { 255 } else { klo };
+    assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(start, b, x, code, c)
+        && n(x, store(b, x, c)).is_some() implies
+        n(x, store(b, x, c)).unwrap().1 == store(b, x, c)
+        && exists |d: Snapshot| #[trigger] moved(x, code, c, d, b.code.len() as int, lo)
+            && denotes(x, d.0, p, n(x, store(b, x, c)).unwrap().0) by {
+        let s = store(b, x, c);
+        index_target(e, key, a.scope, x, s);
+        captured_value(b, table, id, x, c, start, code);
+        earlier(start, read, b, x, code, c);
+        let d = run(start, read, meaning(key, a.scope), k, hi, false, x, code, c);
+        assert(code[d.3] == b.code[d.3]);
+        upvalue_step(b, x, code, d, t, id);
+        let v = c.0[x.l.up@[id] as int];
+        assert(d.0[x.l.up@[id] as int] == v);
+        let f: Snapshot = (d.0.update(t, v), d.1, d.2, d.3 + 1);
+        join(x.l, code, c, d, f);
+        assert(moved(x, code, c, f, b.code.len() as int, lo));
+        assert(denotes(x, f.0, p, n(x, s).unwrap().0));
+    }
+}
+
+proof fn pending_place(a: Gen, mid: Gen, b: Gen, e: Expr, p: Place, id: int, lo: int)
+    requires
+        e is Index, unplaced(*e->Index_1), *e->Index_0 is Var, slot((*e->Index_0)->Var_0@, a.scope).is_none(),
+        captures(mid, (*e->Index_0)->Var_0@, id), extended(a, mid), grows(mid, b),
+    ensures grows(a, b), locates(a.code.len() as int, b, target(e, a.scope), p, lo),
+{
+    grown(a, mid, b);
+    let name = (*e->Index_0)->Var_0@;
+    captures_later(mid, b, name, id);
+    assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(a.code.len() as int, b, x, code, c) implies
+        target(e, a.scope)(x, store(b, x, c)).is_none() by {
+        served(x, b, name, id);
+        assert(place_of(e, a.scope, x, store(b, x, c)).is_none());
+    }
+}
+}
+
+verus! {
+proof fn test_pushed(a: Gen, m: Gen, t: Gen, src: int, dest: int, keep: bool)
+    requires
+        emitted(a, m, if src == dest { 66 } else { 67 }, dest, if src == dest { 0 } else { src }, 0, keep),
+        pushed(m, t, t.code.last()), tag(t.code.last()) == 56,
+    ensures tested(a, t, src, dest, keep),
+{
+    grown(a, m, t);
+    assert(t.code[a.code.len() as int] == m.code[a.code.len() as int]);
+}
+
+proof fn literal_constant(e: Expr, k: Constant)
+    requires
+        folds_to(e, k) || match e {
+            Expr::Nil => k is Nil,
+            Expr::Bool(b) => k == Constant::Bool(b),
+            Expr::Int(i) => k == Constant::Int(i),
+            Expr::Float(_) => k is Float,
+            Expr::Bytes(s) => k is Bytes && k->Bytes_0@ == s@,
+            _ => false,
+        },
+    ensures stands_constant(e, k),
+{
+}
+
+proof fn no_value(a: Gen, begin: Gen, b: Gen, e: Expr, dest: int)
+    requires
+        grows(a, begin), a.code == begin.code, grows(begin, b), dest <= 255, match e {
+            Expr::Vararg | Expr::Table(_) | Expr::Concat(_) | Expr::Call(..) | Expr::Method(..) | Expr::Function(..) => true,
+            Expr::Index(table, _) => hidden(*table, a.scope),
+            _ => false,
+        },
+    ensures grows(a, b), emits(a, b, e, dest, dest, false),
+{
+    grown(a, begin, b);
+    assert forall |g: Scope, x: Ctx, s: Store| (#[trigger] eval(e, g, x, s)).is_none() || g != a.scope by {
+        if e is Index && g == a.scope { assert(place_of(e, g, x, s).is_none()); }
+    }
+    outside(a, b, e, dest);
+}
+
+proof fn comparison(a: Gen, ready: Gen, read: Gen, b: Gen, e: Expr, op: Seq<char>, var: Expr, literal: Expr, swap: bool,
+                    k: Constant, local: Option<usize>, reg: int, scratch: int, jump: bool, w: u32, carried: bool)
+    requires
+        sane(a), a.top <= scratch, carried || scratch <= 255, swapped(e, var, literal, swap), reorders(e->Binary_0@, op, swap),
+        stands_constant(literal, k), var is Var, extended(a, ready), grows(ready, read), pushed(read, b, w),
+        0 <= reg <= 255, slot(var->Var_0@, a.scope) == local,
+        match local {
+            Some(r) => r == reg && (carried ==> read == ready),
+            None => carried && reg == scratch && emits(a, read, var, scratch, scratch, false),
+        },
+        if carried { k is Int ==> against_literal(w, read, op, reg, k->Int_0, jump) } else {
+            emits(ready, read, literal, scratch, scratch, false)
+                && w == branch::relation_word(op, reg as u8, scratch as u8, jump)
+        },
+    ensures grows(a, b), tests(a.code.len() as int, b, meaning(e, a.scope), scratch, jump), b.code.len() > a.code.len(),
+{
+    grown(a, ready, read);
+    if carried {
+        if local is Some {
+            stands_bare(var);
+            bare_local(read, var, var->Var_0@, reg, 0);
+        }
+        literal_test(a, read, b, e, op, var, literal, swap, k, reg, scratch, jump, w);
+    } else {
+        register_test(a, ready, read, b, e, op, var, literal, swap, k, reg, scratch, jump, w);
+    }
+}
+}
+
+verus! {
+proof fn still_unplaced(source: Expr, key: Expr)
+    requires unplaced(key), !(bare(source) is Binary || bare(source) is Chain) ==> key == bare(source),
+    ensures unplaced(source),
+{
+    bare_twice(source);
+}
+
+proof fn bare_twice(e: Expr)
+    ensures bare(bare(e)) == bare(e), !(bare(e) is Paren),
+    decreases e,
+{
+    if let Expr::Paren(inner) = e { bare_twice(*inner); }
+}
+
+// Moving the pending result keeps everything before it.
+proof fn moved_result(a: Gen, b: Gen, c: Gen)
+    requires grows(a, b), later(0, Gen { code: b.code.take(a.code.len() as int), ..b }, c),
+    ensures grows(a, c),
+{
+    let cut = Gen { code: b.code.take(a.code.len() as int), ..b };
+    assert(grows(a, cut));
+    grown(a, cut, c);
+}
+}
+
+// Interface of the parser and the emitter. Each body below only has to
+// satisfy its contract. The production functions are not checked here.
+verus! {
+// A fold covers any arithmetic on literals in production.
+fn folded_number(expr: &Expr) -> (out: Option<Constant>)
+    ensures out.is_some() ==> folds_to(*expr, out.unwrap()) && !(bare(*expr) is Var),
+    decreases expr,
+{
+    match expr {
+        Expr::Int(i) => Some(Constant::Int(*i)),
+        Expr::Float(f) => Some(Constant::Float(*f)),
+        Expr::Paren(inner) => {
+            let out = folded_number(inner);
+            assert forall |g: Scope, x: Ctx, s: Store| #[trigger] eval(*expr, g, x, s) == eval(**inner, g, x, s) by {};
+            out
+        }
+        _ => None,
+    }
+}
+}
+
+verus! {
+// The emitter as the shared functions see it.
+pub(crate) enum Op {
+    Move, Loadi, Loadf, Loadnil, Loadtrue, Loadfalse, Getupval, Gettabup, Gettable, Geti, Getfield,
+    Unm, Bnot, Not, Len, Concat, Test, Testset,
+}
+
+impl Op {
+    pub(crate) closed spec fn number(self) -> u32 {
+        match self {
+            Op::Move => 0, Op::Loadi => 1, Op::Loadf => 2, Op::Loadfalse => 5, Op::Loadtrue => 7, Op::Loadnil => 8,
+            Op::Getupval => 9, Op::Gettabup => 11, Op::Gettable => 12, Op::Geti => 13, Op::Getfield => 14,
+            Op::Unm => 49, Op::Bnot => 50, Op::Not => 51, Op::Len => 52, Op::Concat => 53,
+            Op::Test => 66, Op::Testset => 67,
+        }
+    }
+
+    fn code(self) -> (n: u8)
+        ensures n == self.number(), n < 128,
+    {
+        match self {
+            Op::Move => 0, Op::Loadi => 1, Op::Loadf => 2, Op::Loadfalse => 5, Op::Loadtrue => 7, Op::Loadnil => 8,
+            Op::Getupval => 9, Op::Gettabup => 11, Op::Gettable => 12, Op::Geti => 13, Op::Getfield => 14,
+            Op::Unm => 49, Op::Bnot => 50, Op::Not => 51, Op::Len => 52, Op::Concat => 53,
+            Op::Test => 66, Op::Testset => 67,
+        }
+    }
+}
+
+pub(crate) struct Generator<'a> {
+    code: Vec<u32>, constants: Vec<Constant>, captured: Vec<String>, outer: Vec<String>,
+    locals: Vec<(String, usize)>, vararg: Option<String>, fixed: usize, top: usize, stack: u8, line: &'a u32,
+}
+
+impl View for Generator<'_> {
+    type V = Gen;
+
+    closed spec fn view(&self) -> Gen {
+        Gen {
+            code: self.code@, constants: self.constants@, captured: self.captured@, outer: self.outer@,
+            scope: Scope {
+                locals: self.locals@,
+                vararg: match self.vararg { Some(name) => Some(name@), None => None },
+                fixed: self.fixed as int,
+            },
+            top: self.top as int, stack: self.stack as int,
+        }
+    }
+}
+
+pub(crate) closed spec fn emitted(a: Gen, b: Gen, op: u32, x: int, y: int, z: int, k: bool) -> bool {
+    pushed(a, b, b.code.last()) && word(b.code.last(), op, x, y, z, k)
+}
+
+pub(crate) closed spec fn same_constant(k: Constant, v: Constant) -> bool {
+    match (k, v) {
+        (Constant::Nil, Constant::Nil) => true,
+        (Constant::Bool(a), Constant::Bool(b)) => a == b,
+        (Constant::Int(a), Constant::Int(b)) => a == b,
+        (Constant::Float(_), Constant::Float(_)) => true,
+        (Constant::Bytes(a), Constant::Bytes(b)) => a@ == b@,
+        _ => false,
+    }
+}
+
+// The first entry with this name.
+pub(crate) closed spec fn captures(g: Gen, name: Seq<char>, id: int) -> bool {
+    0 <= id < g.captured.len() && g.captured[id]@ == name
+        && forall |j: int| 0 <= j < id ==> #[trigger] g.captured[j]@ != name
+}
+
+pub(crate) closed spec fn extended(a: Gen, b: Gen) -> bool { later(0, a, b) && a.code == b.code }
+
+pub(crate) closed spec fn patched(a: Gen, b: Gen, pc: int) -> bool {
+    &&& 0 <= pc < a.code.len() && sane(b)
+    &&& b == Gen { code: a.code.update(pc, b.code[pc]), ..a }
+    &&& tag(b.code[pc]) == 56 && pc + 1 + delta(b.code[pc]) == a.code.len()
+}
+
+pub(crate) closed spec fn boolean_tail(a: Gen, b: Gen, dest: int) -> bool {
+    let n = a.code.len() as int;
+    &&& later(0, a, b) && b.code.len() == n + 3
+    &&& tag(b.code[n]) == 56 && delta(b.code[n]) == 1
+    &&& tag(b.code[n + 1]) == 6 && a_of(b.code[n + 1]) == dest
+    &&& tag(b.code[n + 2]) == 7 && a_of(b.code[n + 2]) == dest
+}
+
+pub(crate) closed spec fn index_load(a: Gen, b: Gen, dest: int, index: int) -> bool {
+    let n = a.code.len() as int;
+    &&& later(0, a, b) && a.constants == b.constants && 0 <= dest < 255 && a_of(b.code[n]) == dest
+    &&& if b.code.len() == n + 1 { tag(b.code[n]) == 3 && bx_of(b.code[n]) == index } else {
+        b.code.len() == n + 2 && tag(b.code[n]) == 4 && tag(b.code[n + 1]) == 84
+            && delta(b.code[n + 1]) + 16777215 == index
+    }
+}
+
+impl Generator<'_> {
+    fn position(&self) -> (n: usize) ensures n == self@.code.len() { self.code.len() }
+
+    fn push(&mut self, w: u32)
+        requires sane(old(self)@),
+        ensures pushed(old(self)@, final(self)@, w), final(self)@ == (Gen { code: old(self)@.code.push(w), ..old(self)@ }),
+    { self.code.push(w); }
+
+    fn emit_k(&mut self, op: Op, a: usize, b: usize, c: usize, k: bool) -> (out: Result<()>)
+        requires sane(old(self)@),
+        ensures
+            out.is_ok() ==> emitted(old(self)@, final(self)@, op.number(), a as int, b as int, c as int, k),
+            final(self)@.constants == old(self)@.constants,
+    {
+        let (a, b, c) = (byte(a)?, byte(b)?, byte(c)?);
+        let w = crate::abc::encode(op.code(), a, b, c, k);
+        self.push(w);
+        Ok(())
+    }
+
+    fn emit(&mut self, op: Op, a: usize, b: usize, c: usize) -> (out: Result<()>)
+        requires sane(old(self)@),
+        ensures
+            out.is_ok() ==> emitted(old(self)@, final(self)@, op.number(), a as int, b as int, c as int, false),
+            final(self)@.constants == old(self)@.constants,
+    { self.emit_k(op, a, b, c, false) }
+
+    fn emit_bx(&mut self, op: Op, dest: usize, index: usize) -> (out: Result<()>)
+        requires sane(old(self)@),
+        ensures out.is_ok() ==> ({
+            let w = final(self)@.code.last();
+            pushed(old(self)@, final(self)@, w) && tag(w) == op.number() && a_of(w) == dest && bx_of(w) == index
+        }),
+    {
+        match crate::loop_words::bx_word(op.code() as u32, byte(dest)?, index) {
+            Some(w) => { self.push(w); Ok(()) }
+            None => Err(()),
+        }
+    }
+
+    fn emit_boolean(&mut self, dest: usize) -> (out: Result<()>)
+        requires sane(old(self)@),
+        ensures out.is_ok() ==> boolean_tail(old(self)@, final(self)@, dest as int),
+    {
+        let words = crate::branch::boolean_words(byte(dest)?);
+        self.push(words[0]);
+        self.push(words[1]);
+        self.push(words[2]);
+        Ok(())
+    }
+
+    fn reserve_jump(&mut self) -> (out: Result<usize>)
+        requires sane(old(self)@),
+        ensures out.is_ok() ==> out.unwrap() == old(self)@.code.len()
+            && pushed(old(self)@, final(self)@, final(self)@.code.last()) && tag(final(self)@.code.last()) == 56,
+    {
+        let pc = self.code.len();
+        let w = crate::abc::encode(56, 0, 0, 0, false);
+        self.push(w);
+        Ok(pc)
+    }
+
+    fn patch(&mut self, pc: usize) -> (out: Result<()>)
+        requires sane(old(self)@), pc < old(self)@.code.len(),
+        ensures out.is_ok() ==> patched(old(self)@, final(self)@, pc as int),
+    {
+        match crate::branch::jump_word(pc, self.code.len()) {
+            Some(w) => { self.code[pc] = w; Ok(()) }
+            None => Err(()),
+        }
+    }
+
+    fn local(&self, name: &str) -> (out: Option<usize>)
+        ensures out == slot(name@, self@.scope),
+    { lowering::local_slot(&self.locals, name) }
+
+    fn hidden_table(&self, table: &Expr) -> (out: bool)
+        ensures out == hidden(*table, self@.scope),
+    {
+        match (table, &self.vararg) {
+            (Expr::Var(name), Some(vararg)) => name.as_str() == vararg.as_str() && match self.local(name.as_str()) {
+                Some(reg) => reg == self.fixed,
+                None => false,
+            },
+            _ => false,
+        }
+    }
+
+    fn upvalue(&mut self, name: &str) -> (out: Option<usize>)
+        requires sane(old(self)@),
+        ensures extended(old(self)@, final(self)@), match out {
+            Some(id) => captures(final(self)@, name@, id as int),
+            None => !visible(old(self)@.outer, name@),
+        },
+    {
+        let mut i = 0;
+        while i < self.captured.len()
+            invariant i <= self.captured.len(), self@ == old(self)@, sane(self@),
+                forall |j: int| 0 <= j < i ==> #[trigger] self.captured[j]@ != name@,
+            decreases self.captured.len() - i,
+        {
+            if self.captured[i].as_str() == name {
+                proof { same(self@); }
+                return Some(i);
+            }
+            i += 1;
+        }
+        let mut found = name == "_ENV";
+        let mut j = 0;
+        while !found && j < self.outer.len()
+            invariant j <= self.outer.len(), self@ == old(self)@, sane(self@), i == self.captured.len(),
+                forall |j: int| 0 <= j < i ==> #[trigger] self.captured[j]@ != name@,
+                found ==> visible(self@.outer, name@),
+                !found ==> name@ != "_ENV"@ && forall |k: int| 0 <= k < j ==> #[trigger] self.outer[k]@ != name@,
+            decreases self.outer.len() - j, if found { 0int } else { 1int },
+        {
+            if self.outer[j].as_str() == name {
+                found = true;
+                assert(self@.outer[j as int]@ == name@);
+            } else { j += 1; }
+        }
+        if !found { return None; }
+        self.captured.push(name.to_owned());
+        Some(i)
+    }
+
+    fn constant(&mut self, value: Constant) -> (index: usize)
+        requires sane(old(self)@),
+        ensures extended(old(self)@, final(self)@), index < final(self)@.constants.len(),
+            same_constant(final(self)@.constants[index as int], value),
+    {
+        let index = self.constants.len();
+        self.constants.push(value);
+        proof { kept(old(self)@, self@); }
+        index
+    }
+
+    fn name_constant(&mut self, name: &str) -> (index: usize)
+        requires sane(old(self)@),
+        ensures extended(old(self)@, final(self)@), index < final(self)@.constants.len(),
+            final(self)@.constants[index as int] is Bytes,
+            final(self)@.constants[index as int]->Bytes_0@ == vstd::utf8::encode_utf8(name@),
+    {
+        let bytes = name.as_bytes();
+        let mut copy = Vec::new();
+        let mut i = 0;
+        while i < bytes.len()
+            invariant i <= bytes.len(), copy@ == bytes@.take(i as int),
+            decreases bytes.len() - i,
+        {
+            copy.push(bytes[i]);
+            i += 1;
+            assert(bytes@.take(i as int) =~= bytes@.take(i - 1).push(bytes@[i - 1]));
+        }
+        assert(copy@ =~= bytes@);
+        self.constant(Constant::Bytes(Rc::new(copy)))
+    }
+
+    fn register(&mut self, dest: usize) -> (out: Result<()>)
+        requires sane(old(self)@),
+        ensures out.is_ok() ==> extended(old(self)@, final(self)@) && dest < 255 && dest < final(self)@.stack
+            && final(self)@.constants == old(self)@.constants && final(self)@.captured == old(self)@.captured,
+    {
+        match crate::frame_size(self.stack, dest) {
+            Some(n) => { self.stack = n; Ok(()) }
+            None => Err(()),
+        }
+    }
+
+    fn load_index(&mut self, dest: usize, index: usize) -> (out: Result<()>)
+        requires sane(old(self)@),
+        ensures out.is_ok() ==> index_load(old(self)@, final(self)@, dest as int, index as int),
+    {
+        match crate::constants::constant_words(dest, index) {
+            Some((load, extra)) => {
+                self.push(load.0);
+                if let Some(extra) = extra { self.push(extra.0); }
+                Ok(())
+            }
+            None => Err(()),
+        }
+    }
+
+    fn register_math(&mut self, event: usize, dest: usize, lhs: usize, rhs: usize) -> (out: Result<()>)
+        requires sane(old(self)@),
+        ensures out.is_ok() ==> 6 <= event <= 17 && dest <= 255 && lhs <= 255 && rhs <= 255
+            && later(0, old(self)@, final(self)@)
+            && final(self)@.code == old(self)@.code
+                .push(lowering::packed((event + 28) as u32, dest as u8, lhs as u8, rhs as u8))
+                .push(lowering::packed(46, lhs as u8, rhs as u8, event as u8)),
+    {
+        if self.code.len() > usize::MAX - 2 { return Err(()); }
+        let (dest, lhs, rhs) = (byte(dest)?, byte(lhs)?, byte(rhs)?);
+        if !lowering::emit_register(&mut self.code, event, dest, lhs, rhs) { return Err(()); }
+        proof { kept(old(self)@, self@); }
+        Ok(())
+    }
+
+    fn emit_immediate(&mut self, i: lowering::Immediate, dest: usize, reg: usize) -> (out: Result<()>)
+        requires sane(old(self)@),
+        ensures out.is_ok() ==> dest <= 255 && reg <= 255 && later(0, old(self)@, final(self)@)
+            && final(self)@.code == lowering::emitted(old(self)@.code, i, dest as u8, reg as u8),
+    {
+        if self.code.len() > usize::MAX - 2 { return Err(()); }
+        let (dest, reg) = (byte(dest)?, byte(reg)?);
+        proof { lowering::emitted_words(self.code@, i, dest, reg); }
+        lowering::emit_immediate(&mut self.code, i, dest, reg);
+        proof { kept(old(self)@, self@); }
+        Ok(())
+    }
+
+    // Only the field A of the pending result changes, after from.
+    fn retarget(&mut self, from: usize, first: usize, second: usize) -> (out: Result<()>)
+        requires sane(old(self)@),
+        ensures out.is_ok() ==> later(0, Gen { code: old(self)@.code.take(from as int), ..old(self)@ }, final(self)@)
+            && from <= old(self)@.code.len(),
+    { Err(()) }
+
+    // Line records do not change the trace.
+    fn move_to_line(&mut self, line: u32) ensures final(self)@ == old(self)@ {}
+
+    // Not modeled: these only promise to append code in the same scope.
+    fn varargs(&mut self, dest: usize, count: usize) -> (out: Result<()>)
+        requires sane(old(self)@), ensures out.is_ok() ==> grows(old(self)@, final(self)@), { Ok(()) }
+    fn emit_vararg_lookup(&mut self, dest: usize) -> (out: Result<()>)
+        requires sane(old(self)@), ensures out.is_ok() ==> grows(old(self)@, final(self)@), { Ok(()) }
+    fn constructor(&mut self, fields: &Vec<(Option<Expr>, Expr)>, dest: usize) -> (out: Result<()>)
+        requires sane(old(self)@), ensures out.is_ok() ==> grows(old(self)@, final(self)@), { Ok(()) }
+    fn concat(&mut self, parts: &Vec<Expr>, dest: usize) -> (out: Result<()>)
+        requires sane(old(self)@), ensures out.is_ok() ==> grows(old(self)@, final(self)@), { Ok(()) }
+    fn call(&mut self, expr: &Expr, base: usize, count: usize) -> (out: Result<()>)
+        requires sane(old(self)@), ensures out.is_ok() ==> grows(old(self)@, final(self)@), { Ok(()) }
+    fn closure(&mut self, params: &Vec<String>, vararg: &Option<String>, body: &Block, info: &FunctionLines, dest: usize)
+        -> (out: Result<()>)
+        requires sane(old(self)@), ensures out.is_ok() ==> grows(old(self)@, final(self)@), { Ok(()) }
+}
+
+fn byte(n: usize) -> (out: Result<u8>)
+    ensures out.is_ok() ==> out.unwrap() == n,
+{ if n <= 255 { Ok(n as u8) } else { Err(()) } }
+
+fn failure<T>(message: &str) -> (out: Result<T>) ensures out.is_err() { Err(()) }
+
+fn small_load(value: &Constant) -> (out: Option<(Op, usize)>)
+    ensures match (*value, out) {
+        (Constant::Int(n), Some((op, biased))) => op is Loadi && biased == n + 65535,
+        (Constant::Float(_), _) | (_, None) => true,
+        _ => false,
+    },
+{
+    match value {
+        Constant::Int(n) => if -65535 <= *n && *n <= 65536 { Some((Op::Loadi, (*n + 65535) as usize)) } else { None },
+        _ => None,
+    }
+}
+
+fn small_number(value: &Constant) -> (out: Option<(i64, bool)>)
+    ensures match (*value, out) {
+        (Constant::Int(i), Some((n, float))) => n == i && !float && -127 <= n <= 128,
+        (Constant::Float(_), _) | (_, None) => true,
+        _ => false,
+    },
+{
+    match value {
+        Constant::Int(n) => if -127 <= *n && *n <= 128 { Some((*n, false)) } else { None },
+        _ => None,
+    }
+}
+}
+
+#[path = "../../src/kernels/expression.rs"]
+mod kernels;
+pub(crate) use kernels::*;

@@ -42,7 +42,7 @@ spec fn locate(l:&Layout,bytes:Seq<u8>,n:nat) -> Option<usize>
     else { locate(l,bytes,(n-1) as nat) }
 }
 
-spec fn name(l:&Layout,bytes:Seq<u8>) -> Option<usize> {
+pub(super) closed spec fn name(l:&Layout,bytes:Seq<u8>) -> Option<usize> {
     locate(l,bytes,l.strings@.len())
 }
 

@@ -170,7 +170,7 @@ pub(crate) open spec fn lookup(bindings:Seq<(String,usize)>,name:Seq<char>, n:na
 
 // Resolve an identifier to the newest matching active declaration, even
 // when an older declaration of the same name stores a different register.
-proof fn newest(env:Seq<(String,usize)>,name:Seq<char>,n:nat)
+pub(super) proof fn newest(env:Seq<(String,usize)>,name:Seq<char>,n:nat)
     requires n <= env.len(),
     ensures
         lookup(env,name,n).is_none() == (forall |j:int| 0 <= j < n ==> env[j].0@ != name),
@@ -352,8 +352,77 @@ pub(super) open spec fn allowed(event:usize,flip:bool,integer:bool) -> bool {
         && (!flip || event == 6 || event == 8 || 13 <= event)
 }
 
-spec fn binary(event:usize,x:Value,y:Value) -> Value {
+pub(super) closed spec fn binary(event:usize,x:Value,y:Value) -> Value {
     assign(Assignment{event,dest:0,lhs:0,rhs:1},seq![x,y])[0]
+}
+
+pub(super) proof fn emitted_words(code:Seq<u32>,i:Immediate,dest:u8,reg:u8)
+    ensures emitted(code,i,dest,reg).len() == code.len()+2,
+        forall |j:int| 0 <= j < code.len() ==> #[trigger] emitted(code,i,dest,reg)[j] == code[j],
+{
+}
+
+// One dispatch of an emitted arithmetic pair, for any surrounding code.
+pub(super) open spec fn computes(event:usize,regs:Seq<Value>,constants:Seq<Value>,code:Seq<u32>,pc:int,
+                                 dest:u8,x:Value,y:Value) -> bool {
+    &&& valid(code[pc],regs,constants,pc,code)
+    &&& update(code[pc],regs,constants,code,pc) == regs.update(dest as int,binary(event,x,y))
+    &&& next_pc(code[pc],pc,regs,constants,code) == pc+2
+    &&& 21 <= tag(code[pc]) <= 45 && !(tag(code[pc]) == 26 || tag(code[pc]) == 27)
+    &&& tag(code[pc]) != 38 && tag(code[pc]) != 39
+}
+
+pub(super) open spec fn integral(event:usize,x:Value,y:Value) -> bool {
+    6 <= event <= 17 && event != 10 && event != 11 && x is Int && y is Int
+        && ((event == 9 || event == 12) ==> y->Int_0 != 0)
+}
+
+pub(super) proof fn register_math(event:usize,dest:u8,lhs:u8,rhs:u8,regs:Seq<Value>,constants:Seq<Value>,
+                                  code:Seq<u32>,pc:int)
+    requires
+        0 <= pc, pc+1 < code.len(), dest < regs.len(), lhs < regs.len(), rhs < regs.len(),
+        integral(event,regs[lhs as int],regs[rhs as int]),
+        code[pc] == packed((event+28) as u32,dest,lhs,rhs), code[pc+1] == packed(46,lhs,rhs,event as u8),
+    ensures computes(event,regs,constants,code,pc,dest,regs[lhs as int],regs[rhs as int]),
+{
+    let s = Assignment{event,dest,lhs,rhs};
+    single(s,regs,constants,code,pc);
+    fields((event+28) as u32,dest,lhs,rhs);
+}
+
+pub(super) proof fn immediate_math(i:Immediate,event:usize,flip:bool,v:i64,dest:u8,reg:u8,prior:Seq<u32>,
+                                   regs:Seq<Value>,constants:Seq<Value>,code:Seq<u32>,pc:int)
+    requires
+        0 <= pc, pc+1 < code.len(), dest < regs.len(), reg < regs.len(), regs[reg as int] is Int,
+        encodable(event,flip,v), correct(i,event,flip,v), pc == prior.len(),
+        code[pc] == emitted(prior,i,dest,reg)[pc], code[pc+1] == emitted(prior,i,dest,reg)[pc+1],
+    ensures computes(event,regs,constants,code,pc,dest,
+        if flip { Value::Int(v) } else { regs[reg as int] }, if flip { regs[reg as int] } else { Value::Int(v) }),
+{
+    fields(i.op,dest,reg,i.fast);
+    fallback_fields(reg,i.original,i.event,i.flip);
+    let x = regs[reg as int]->Int_0;
+    if event == 7 || (event == 16 && !flip) { negate(x,v); }
+    if event == 6 { commute(6,x,v); }
+    assert(arithmetic_value(code[pc],regs,constants) == literal(event,flip,x,v));
+}
+
+pub(super) proof fn indexed_math(event:usize,flip:bool,dest:u8,reg:u8,index:u8,word:u32,helper:u32,
+                                 regs:Seq<Value>,constants:Seq<Value>,code:Seq<u32>,pc:int)
+    requires
+        0 <= pc, pc+1 < code.len(), dest < regs.len(), reg < regs.len(), index < constants.len(),
+        allowed(event,flip,true), code[pc] == word, code[pc+1] == helper,
+        tag(word) == event+16, a_of(word) == dest, b_of(word) == reg, c_of(word) == index, tag(helper) == 48,
+        integral(event,if flip { constants[index as int] } else { regs[reg as int] },
+            if flip { regs[reg as int] } else { constants[index as int] }),
+    ensures computes(event,regs,constants,code,pc,dest,
+        if flip { constants[index as int] } else { regs[reg as int] },
+        if flip { regs[reg as int] } else { constants[index as int] }),
+{
+    let x = regs[reg as int];
+    let y = constants[index as int];
+    if flip { commute(event,x->Int_0,y->Int_0); }
+    assert(arithmetic_value(word,regs,constants) == binary(event,x,y));
 }
 
 proof fn commute(event:usize,x:i64,y:i64)

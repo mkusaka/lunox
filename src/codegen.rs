@@ -6,6 +6,10 @@ use crate::kernels::assignment::{Place, adjusted_arity, rewrite_conflict};
 pub(crate) use crate::kernels::constants::can_emit_self;
 use crate::kernels::constants::constant_words;
 use crate::kernels::environment::child_environment;
+use crate::kernels::expression::{
+    compare, expression, fallthrough_operand, global, immediate_key, literal_truth, load,
+    local_math, operand, place, read, unparen,
+};
 use crate::kernels::operands::{frame_size, short_constant};
 use crate::kernels::sequence::{captures_stack, has_closer, specialize_code};
 use crate::kernels::upvalues::{child_upvalue, resolve_parent, upvalue_slot};
@@ -19,10 +23,51 @@ mod lowering;
 const PF_VAHID: u8 = 1;
 const PF_VATAB: u8 = 2;
 
-type Result<T> = std::result::Result<T, String>;
+pub(crate) type Result<T> = std::result::Result<T, String>;
 
-fn byte(n: usize) -> Result<u8> {
+pub(crate) fn byte(n: usize) -> Result<u8> {
     n.try_into().map_err(|_| "bytecode operand overflow".into())
+}
+
+#[cold]
+pub(crate) fn failure<T>(message: &str) -> Result<T> {
+    Err(message.into())
+}
+
+pub(crate) fn folded_number(expr: &Expr) -> Option<Constant> {
+    match expr.numeric_constant()? {
+        crate::Value::Int(i) => Some(Constant::Int(i)),
+        crate::Value::Float(f) => Some(Constant::Float(f)),
+        _ => None,
+    }
+}
+
+// Lua's signed Bx operand is biased by 65535. Avoid inserting
+// small numeric literals into the function's constant table.
+pub(crate) fn small_load(value: &Constant) -> Option<(Op, usize)> {
+    let (op, n) = match value {
+        Constant::Int(n) if (-65_535..=65_536).contains(n) => (Op::Loadi, *n),
+        Constant::Float(n)
+            if (-65_535.0..=65_536.0).contains(n)
+                && n.fract() == 0.0
+                && n.to_bits() != (-0.0f64).to_bits() =>
+        {
+            (Op::Loadf, *n as i64)
+        }
+        _ => return None,
+    };
+    Some((op, (n + 65_535) as usize))
+}
+
+// The immediate operand of EQI..GEI, with its subtype.
+pub(crate) fn small_number(value: &Constant) -> Option<(i64, bool)> {
+    match value {
+        Constant::Int(i) if (-127..=128).contains(i) => Some((*i, false)),
+        Constant::Float(n) if (-127.0..=128.0).contains(n) && n.fract() == 0.0 => {
+            Some((*n as i64, true))
+        }
+        _ => None,
+    }
 }
 
 fn constructor_hints(hash: usize, array: usize, open: bool) -> Option<(usize, usize)> {
@@ -102,11 +147,6 @@ fn bx(op: crate::opcode::Opcode, dest: usize, index: usize) -> Result<u32> {
 
 fn jump(from: usize, to: usize) -> Result<u32> {
     lowering::jump_word(from, to).ok_or_else(|| "jump out of range".into())
-}
-
-enum TableSource {
-    Register(usize),
-    Upvalue(usize),
 }
 
 struct Label {
@@ -263,7 +303,7 @@ impl Origin {
     }
 }
 
-struct Generator<'a> {
+pub(crate) struct Generator<'a> {
     children: Vec<Origin>,
     literals: Option<std::collections::HashMap<Literal, usize>>,
     debug_slots: Vec<usize>,
@@ -388,38 +428,81 @@ impl Generator<'_> {
         }
     }
 
-    fn emit(&mut self, op: Op, a: usize, b: usize, c: usize) -> Result<()> {
+    pub(crate) fn emit(&mut self, op: Op, a: usize, b: usize, c: usize) -> Result<()> {
         self.emit_k(op, a, b, c, false)
     }
 
-    fn emit_k(&mut self, op: Op, a: usize, b: usize, c: usize, k: bool) -> Result<()> {
+    pub(crate) fn emit_k(&mut self, op: Op, a: usize, b: usize, c: usize, k: bool) -> Result<()> {
         self.proto
             .code
             .push(Instruction::abc_op(op, byte(a)?, byte(b)?, byte(c)?, k).0);
         Ok(())
     }
 
-    fn reserve_jump(&mut self) -> Result<usize> {
+    pub(crate) fn position(&self) -> usize {
+        self.proto.code.len()
+    }
+
+    pub(crate) fn push(&mut self, word: u32) {
+        self.proto.code.push(word);
+    }
+
+    pub(crate) fn emit_bx(&mut self, op: Op, dest: usize, index: usize) -> Result<()> {
+        self.push(bx(op, dest, index)?);
+        Ok(())
+    }
+
+    // Materialize the preceding comparison.
+    pub(crate) fn emit_boolean(&mut self, dest: usize) -> Result<()> {
+        self.proto.code.extend(lowering::boolean_words(byte(dest)?));
+        Ok(())
+    }
+
+    pub(crate) fn emit_immediate(
+        &mut self,
+        immediate: lowering::Immediate,
+        dest: usize,
+        reg: usize,
+    ) -> Result<()> {
+        lowering::emit_immediate(&mut self.proto.code, immediate, byte(dest)?, byte(reg)?);
+        Ok(())
+    }
+
+    // Index the hidden vararg table with the key in dest.
+    pub(crate) fn emit_vararg_lookup(&mut self, dest: usize) -> Result<()> {
+        self.emit(Op::Getvarg, dest, usize::from(self.proto.num_params), dest)
+    }
+
+    pub(crate) fn move_to_line(&mut self, line: u32) {
+        self.flush_lines();
+        self.line = line;
+    }
+
+    pub(crate) fn reserve_jump(&mut self) -> Result<usize> {
         let pc = self.proto.code.len();
         self.emit(Op::Jmp, 0, 0, 0)?;
         Ok(pc)
     }
 
-    fn patch(&mut self, pc: usize) -> Result<()> {
+    pub(crate) fn patch(&mut self, pc: usize) -> Result<()> {
         self.proto.code[pc] = jump(pc, self.proto.code.len())?;
         Ok(())
     }
 
-    fn local(&self, name: &str) -> Option<usize> {
+    pub(crate) fn local(&self, name: &str) -> Option<usize> {
         lowering::local_slot(&self.locals, name)
     }
 
-    fn hidden_argument(&self, name: &str) -> bool {
-        self.indexed_vararg.as_deref() == Some(name)
+    // The parser rejects every use of the hidden vararg table but an index.
+    pub(crate) fn hidden_table(&self, table: &Expr) -> bool {
+        let Expr::Var(name) = table else {
+            return false;
+        };
+        self.indexed_vararg.as_ref() == Some(name)
             && self.local(name) == Some(usize::from(self.proto.num_params))
     }
 
-    fn upvalue(&mut self, name: &str) -> Option<usize> {
+    pub(crate) fn upvalue(&mut self, name: &str) -> Option<usize> {
         upvalue_slot(&mut self.captured, &self.outer, name)
     }
 
@@ -462,10 +545,10 @@ impl Generator<'_> {
         Ok(())
     }
 
-    fn closure(
+    pub(crate) fn closure(
         &mut self,
         params: &[String],
-        variadic: Option<&str>,
+        variadic: &Option<String>,
         body: &Block,
         info: &FunctionLines,
         dest: usize,
@@ -473,7 +556,7 @@ impl Generator<'_> {
         let outer = child_environment(&self.outer, &self.captured, &self.locals);
         let lowered = Self::child_proto(
             params,
-            variadic,
+            variadic.as_deref(),
             body,
             info,
             self.proto.source.clone(),
@@ -578,83 +661,12 @@ impl Generator<'_> {
         Ok(child.finish())
     }
 
-    fn comparison(
-        &mut self,
-        op: &str,
-        left: &Expr,
-        right: &Expr,
-        jump_on_true: bool,
-        scratch: usize,
-    ) -> Result<bool> {
-        if !matches!(op, "==" | "~=" | "<" | ">" | "<=" | ">=") {
-            return Ok(false);
-        }
-        let (name, literal, swap) = match (left, right) {
-            (Expr::Var(x), lit) if self.local(x).is_some() => (x, lit, false),
-            (lit, Expr::Var(y)) if self.local(y).is_some() => (y, lit, true),
-            (Expr::Var(x), lit) => (x, lit, false),
-            (lit, Expr::Var(y)) => (y, lit, true),
-            _ => return Ok(false),
-        };
-        let local = self.local(name);
-        let op = lowering::comparison_order(op, swap);
-        let constant = match literal {
-            Expr::Bytes(s) => Constant::Bytes(s.clone()),
-            Expr::Nil => Constant::Nil,
-            Expr::Bool(b) => Constant::Bool(*b),
-            _ => match Self::folded_number(literal) {
-                Some(k) => k,
-                None => return Ok(false),
-            },
-        };
-        let immediate = match constant {
-            Constant::Int(i) if (-127..=128).contains(&i) => Some((i, false)),
-            Constant::Float(n) if (-127.0..=128.0).contains(&n) && n.fract() == 0.0 => {
-                Some((n as i64, true))
-            }
-            _ => None,
-        };
-        let captured = if local.is_none() {
-            let Some(index) = self.upvalue(name) else {
-                return Ok(false);
-            };
-            Some(index)
-        } else {
-            None
-        };
-        let a = local.unwrap_or(scratch);
-        let word = if let Some((n, float)) = immediate {
-            lowering::compare_small(op, byte(a)?, n, float, jump_on_true)
-                .ok_or("invalid immediate comparison")?
-        } else if matches!(op, "==" | "~=")
-            && let index = self.constant(constant)
-            && short_constant(index)
-        {
-            lowering::compare_pool(op, byte(a)?, byte(index)?, jump_on_true)
-                .ok_or("invalid constant comparison")?
-        } else if local.is_some() {
-            self.expr(literal, scratch)?;
-            lowering::relation(op, byte(a)?, byte(scratch)?, jump_on_true)
-                .ok_or("unknown comparison operator")?
-        } else {
-            return Ok(false);
-        };
-        if let Some(index) = captured {
-            self.register(scratch)?;
-            self.emit(Op::Getupval, scratch, index, 0)?;
-        }
-        self.proto.code.push(word);
-        Ok(true)
-    }
-
     fn condition(&mut self, expr: &Expr) -> Result<usize> {
-        if let Expr::Binary(op, lhs, rhs, None) = expr
-            && self.comparison(op, lhs, rhs, false, self.top)?
-        {
+        let mut next = self.top;
+        if compare(self, expr, false, next)? {
             return self.reserve_jump();
         }
-        let mut next = self.top;
-        let reg = self.operand(expr, &mut next)?;
+        let reg = operand(self, expr, &mut next)?;
         self.emit(Op::Test, reg, 0, 0)?;
         self.reserve_jump()
     }
@@ -818,124 +830,11 @@ impl Generator<'_> {
         Ok(())
     }
 
-    // A bare local stays in its own register until a later assignment
-    // conflicts with it. Other operands are evaluated once, left to right.
-    fn operand(&mut self, expr: &Expr, next: &mut usize) -> Result<usize> {
-        if let Expr::Var(name) = expr.fallthrough_operand()
-            && let Some(reg) = self.local(name)
-        {
-            return Ok(reg);
-        }
-        let reg = *next;
-        self.expr(expr, reg)?;
-        *next += 1;
-        Ok(reg)
-    }
-
-    fn place(&mut self, expr: &Expr, next: &mut usize) -> Result<Place> {
-        match expr {
-            Expr::Var(name) => {
-                if let Some(reg) = self.local(name) {
-                    Ok(Place::Local(reg))
-                } else if let Some(id) = self.upvalue(name) {
-                    Ok(Place::Upvalue(id))
-                } else {
-                    Ok(self.global(name, next)?.0)
-                }
-            }
-            Expr::Index(table, key) => {
-                let key = key.fallthrough_operand();
-                if let Expr::Bytes(bytes) = key {
-                    // Lower the receiver before interning the key. At the
-                    // 255/256 boundary this determines which access fits.
-                    let source = if let Expr::Var(name) = table.as_ref()
-                        && self.local(name).is_none()
-                        && let Some(id) = self.upvalue(name)
-                    {
-                        TableSource::Upvalue(id)
-                    } else {
-                        TableSource::Register(self.operand(table, next)?)
-                    };
-                    let k = self.constant(Constant::Bytes(bytes.clone()));
-                    return self.string_field(source, k, bytes.len(), next);
-                }
-                if let Some(index) = key.immediate_key() {
-                    return Ok(Place::Integer(self.operand(table, next)?, index.into()));
-                }
-                if let Expr::Var(name) = table.as_ref()
-                    && self.local(name).is_none()
-                    && let Some(id) = self.upvalue(name)
-                {
-                    if key.deferred_key() {
-                        let reg = *next;
-                        self.register(reg)?;
-                        *next += 1;
-                        // Discharge variables before loading the table, but
-                        // place a relocatable result in the following slot.
-                        if matches!(key, Expr::Var(_)) {
-                            let key = self.operand(key, next)?;
-                            self.emit(Op::Getupval, reg, id, 0)?;
-                            return Ok(Place::Index(reg, key));
-                        }
-                        self.emit(Op::Getupval, reg, id, 0)?;
-                        return Ok(Place::Index(reg, self.operand(key, next)?));
-                    }
-                    let first = *next;
-                    let value = self.operand(key, next)?;
-                    let second = *next;
-                    self.register(second)?;
-                    *next += 1;
-                    // luaK_indexed places the table before a pending result.
-                    // Keep the operands and move only the destination.
-                    if Self::relocatable(key) {
-                        self.retarget(first, second)?;
-                        self.emit(Op::Getupval, first, id, 0)?;
-                        return Ok(Place::Index(first, second));
-                    }
-                    self.emit(Op::Getupval, second, id, 0)?;
-                    return Ok(Place::Index(second, value));
-                }
-                let reg = self.operand(table, next)?;
-                Ok(Place::Index(reg, self.operand(key, next)?))
-            }
-            _ => Err("expected an assignment target".into()),
-        }
-    }
-
-    // Expressions that lcode.c leaves in VRELOC: the last instruction has
-    // no fixed destination yet and no jump lands after it.
-    fn relocatable(expr: &Expr) -> bool {
-        match expr.fallthrough_operand() {
-            Expr::Index(..) | Expr::Vararg => true,
-            Expr::Unary("not", value) => !Self::jumps(value),
-            Expr::Unary(..) => true,
-            Expr::Binary(op, ..) => Self::arithmetic(op).is_some(),
-            Expr::Chain(_, steps) => steps
-                .last()
-                .is_some_and(|(op, _)| Self::arithmetic(op).is_some()),
-            _ => false,
-        }
-    }
-
-    fn jumps(expr: &Expr) -> bool {
-        let op = match expr.fallthrough_operand() {
-            Expr::Unary("not", value) => return Self::jumps(value),
-            Expr::Binary(op, ..) => op,
-            Expr::Chain(_, steps) => match steps.last() {
-                Some((op, _)) => op,
-                None => return false,
-            },
-            _ => return false,
-        };
-        *op != ".." && Self::arithmetic(op).is_none()
-    }
-
     // An arithmetic instruction is followed by its metamethod fallback,
     // which finds the destination in the instruction before it.
-    fn retarget(&mut self, from: usize, to: usize) -> Result<()> {
-        let word = self
-            .proto
-            .code
+    // It was emitted after the position start.
+    pub(crate) fn retarget(&mut self, start: usize, from: usize, to: usize) -> Result<()> {
+        let word = self.proto.code[start..]
             .iter_mut()
             .rev()
             .find(|word| {
@@ -984,42 +883,41 @@ impl Generator<'_> {
                 expr,
                 Expr::Nil | Expr::Bool(_) | Expr::Int(_) | Expr::Float(_) | Expr::Bytes(_)
             ) {
-                return self.expr(expr, dest);
+                return expression(self, expr, dest);
             }
             // Unary and lookup instructions consume all inputs before
             // publishing the result. Keep any key/base temporaries above
             // the locals, so a callback can still see the old target.
             if let Expr::Unary(_, value) = expr
-                && let Expr::Var(name) = value.unparen()
+                && let Expr::Var(name) = unparen(value)
                 && self.local(name).is_some()
             {
-                return self.expr(expr, dest);
+                return expression(self, expr, dest);
             }
-            let vararg_lookup = matches!(expr, Expr::Index(table, _)
-                if matches!(table.as_ref(), Expr::Var(v) if self.hidden_argument(v)));
+            let vararg_lookup = matches!(expr, Expr::Index(table, _) if self.hidden_table(table));
             if matches!(expr, Expr::Var(_) | Expr::Index(..)) && !vararg_lookup {
-                let source = self.place(expr, &mut next)?;
+                let source = place(self, expr, &mut next)?;
                 if matches!(source, Place::Local(reg) if reg == dest) {
                     return Ok(());
                 }
-                return self.read(dest, source);
+                return read(self, dest, source);
             }
-            if let Some(n) = Self::folded_number(expr) {
-                return self.load(dest, n);
+            if let Some(n) = folded_number(expr) {
+                return load(self, dest, n);
             }
-            if self.local_math(expr, dest)? {
+            if local_math(self, expr, dest)? {
                 return Ok(());
             }
         }
         // With one destination no earlier operand needs protection.
         // Use the same RHS adjustment and store order for both paths.
         if let [expr] = targets {
-            let place = self.place(expr, &mut next)?;
+            let place = place(self, expr, &mut next)?;
             return self.assign_places(&[place], values, next);
         }
         let mut places = Vec::with_capacity(targets.len());
         for expr in targets {
-            let place = self.place(expr, &mut next)?;
+            let place = place(self, expr, &mut next)?;
             self.protect(&mut places, place, &mut next)?;
             places.push(place);
         }
@@ -1074,60 +972,6 @@ impl Generator<'_> {
         }
     }
 
-    fn read(&mut self, dest: usize, place: Place) -> Result<()> {
-        match place {
-            Place::Local(reg) => self.emit(Op::Move, dest, reg, 0),
-            Place::Upvalue(id) => self.emit(Op::Getupval, dest, id, 0),
-            Place::Integer(t, k) => self.emit(Op::Geti, dest, t, k),
-            Place::Index(t, k) => self.emit(Op::Gettable, dest, t, k),
-            Place::Field(t, k) => self.emit(Op::Getfield, dest, t, k),
-            Place::Upfield(t, k) => self.emit(Op::Gettabup, dest, t, k),
-        }
-    }
-
-    // Resolve the lexical _ENV for each global access. Direct field opcodes
-    // require a short string constant whose index fits in the C or B operand.
-    fn global(&mut self, name: &str, next: &mut usize) -> Result<(Place, usize)> {
-        let source = if let Some(reg) = self.local("_ENV") {
-            TableSource::Register(reg)
-        } else {
-            TableSource::Upvalue(self.upvalue("_ENV").ok_or("missing environment")?)
-        };
-        let k = self.name_constant(name);
-        Ok((self.string_field(source, k, name.len(), next)?, k))
-    }
-
-    fn string_field(
-        &mut self,
-        source: TableSource,
-        k: usize,
-        len: usize,
-        next: &mut usize,
-    ) -> Result<Place> {
-        if len <= crate::chunk::MAX_SHORT_STRING && short_constant(k) {
-            let place = match source {
-                TableSource::Register(reg) => Place::Field(reg, k),
-                TableSource::Upvalue(id) => Place::Upfield(id, k),
-            };
-            return Ok(place);
-        }
-        let table = match source {
-            TableSource::Register(reg) => reg,
-            TableSource::Upvalue(id) => {
-                let reg = *next;
-                self.register(reg)?;
-                self.emit(Op::Getupval, reg, id, 0)?;
-                *next += 1;
-                reg
-            }
-        };
-        let key = *next;
-        self.register(key)?;
-        self.load_index(key, k)?;
-        *next += 1;
-        Ok(Place::Index(table, key))
-    }
-
     fn statement(&mut self, stmt: &Stmt) -> Result<()> {
         match stmt {
             Stmt::Global(names, exprs) => self.global_declaration(names, exprs),
@@ -1166,7 +1010,7 @@ impl Generator<'_> {
         let mut next = base;
         let mut globals = Vec::with_capacity(names.len());
         for name in names {
-            globals.push(self.global(name, &mut next)?);
+            globals.push(global(self, name, &mut next)?);
         }
         self.adjust(exprs, next, names.len())?;
         for (i, (place, key)) in globals.into_iter().enumerate().rev() {
@@ -1176,11 +1020,11 @@ impl Generator<'_> {
             self.register(temp)?;
             let check = if matches!(place, Place::Index(..)) {
                 let mut scratch = temp;
-                self.global(&names[i], &mut scratch)?.0
+                global(self, &names[i], &mut scratch)?.0
             } else {
                 place
             };
-            self.read(temp, check)?;
+            read(self, temp, check)?;
             // Zero means the name does not fit the Bx operand.
             let name_index = if key < 131_071 { key + 1 } else { 0 };
             self.proto
@@ -1218,14 +1062,14 @@ impl Generator<'_> {
         let base = self.top;
         self.locals.push((name.to_owned(), base));
         self.top += 1;
-        self.expr(expr, base)?;
+        expression(self, expr, base)?;
         self.begin_locals();
         Ok(())
     }
 
     fn return_statement(&mut self, exprs: &[Expr]) -> Result<()> {
         if let [expr] = exprs
-            && let Expr::Var(name) = expr.unparen()
+            && let Expr::Var(name) = unparen(expr)
             && let Some(reg) = self.local(name)
         {
             return self.return_values(reg, 2);
@@ -1302,23 +1146,12 @@ impl Generator<'_> {
         Ok(())
     }
 
-    fn literal_truth(expr: &Expr) -> Option<bool> {
-        match expr {
-            Expr::Nil => Some(false),
-            Expr::Bool(b) => Some(*b),
-            Expr::Int(_) | Expr::Float(_) | Expr::Bytes(_) => Some(true),
-            Expr::Paren(inner) => Self::literal_truth(inner),
-            Expr::Unary("not", inner) => Some(!Self::literal_truth(inner)?),
-            _ => None,
-        }
-    }
-
     #[inline(never)]
     fn while_loop(&mut self, condition: &Expr, body: &Block) -> Result<()> {
         let base = self.top;
         let outer = self.exits.len();
         let start = self.proto.code.len();
-        let skip = if Self::literal_truth(condition) == Some(true) {
+        let skip = if literal_truth(condition) == Some(true) {
             None
         } else {
             Some(self.condition(condition)?)
@@ -1351,9 +1184,10 @@ impl Generator<'_> {
         let previous = self.inside_closing_scope;
         let first_child = self.proto.protos.len();
         self.statements(body, true)?;
-        let test = Self::literal_truth(condition) != Some(true);
+        let test = literal_truth(condition) != Some(true);
         if test {
-            self.expr(condition, self.top)?;
+            let top = self.top;
+            expression(self, condition, top)?;
         }
         // The condition is inside the iteration's lexical scope and can
         // itself create the first closure over a loop-local register.
@@ -1391,9 +1225,9 @@ impl Generator<'_> {
     ) -> Result<()> {
         let base = self.top;
         let outer = self.exits.len();
-        self.expr(first, base)?;
-        self.expr(last, base + 1)?;
-        self.expr(step, base + 2)?;
+        expression(self, first, base)?;
+        expression(self, last, base + 1)?;
+        expression(self, step, base + 2)?;
         self.top += 3;
         self.locals.push((name.to_owned(), base + 2));
         let pc = self.reserve_jump()?;
@@ -1460,7 +1294,7 @@ impl Generator<'_> {
             if i + 1 == exprs.len() && self.multiple(expr, base + i, 0)? {
                 return Ok(0);
             }
-            self.expr(expr, base + i)?;
+            expression(self, expr, base + i)?;
         }
         Ok(exprs.len() + 1)
     }
@@ -1476,7 +1310,7 @@ impl Generator<'_> {
                     return Ok(());
                 }
             }
-            self.expr(expr, base + i)?;
+            expression(self, expr, base + i)?;
         }
         if exprs.len() < count {
             self.emit(Op::Loadnil, base + exprs.len(), count - exprs.len() - 1, 0)?;
@@ -1484,7 +1318,17 @@ impl Generator<'_> {
         Ok(())
     }
 
-    fn varargs(&mut self, dest: usize, count: usize) -> Result<()> {
+    pub(crate) fn concat(&mut self, parts: &[Expr], dest: usize) -> Result<()> {
+        if parts.len() < 2 {
+            return Err("invalid concatenation".into());
+        }
+        for (i, part) in parts.iter().enumerate() {
+            expression(self, part, dest + i)?;
+        }
+        self.emit(Op::Concat, dest, parts.len(), 0)
+    }
+
+    pub(crate) fn varargs(&mut self, dest: usize, count: usize) -> Result<()> {
         let table = self.proto.flags == PF_VATAB;
         let reg = usize::from(self.proto.num_params);
         self.emit_k(Op::Vararg, dest, reg, count, table)
@@ -1502,7 +1346,7 @@ impl Generator<'_> {
         Ok(true)
     }
 
-    fn call(&mut self, expr: &Expr, base: usize, count: usize) -> Result<()> {
+    pub(crate) fn call(&mut self, expr: &Expr, base: usize, count: usize) -> Result<()> {
         let b = self.call_operands(expr, base)?;
         self.emit_call(expr, base, b, count, false)
     }
@@ -1537,12 +1381,12 @@ impl Generator<'_> {
     fn call_operands(&mut self, expr: &Expr, base: usize) -> Result<usize> {
         let (args, offset) = match expr {
             Expr::Call(func, args, _) => {
-                self.expr(func, base)?;
+                expression(self, func, base)?;
                 (args, 1)
             }
             Expr::Method(obj, key, args, _) => {
                 let mut next = base;
-                let receiver = self.operand(obj, &mut next)?;
+                let receiver = operand(self, obj, &mut next)?;
                 self.register(base + 1)?;
                 let k = self.name_constant(key);
                 if can_emit_self(k, key.len()) {
@@ -1562,13 +1406,13 @@ impl Generator<'_> {
         Ok(if n == 0 { 0 } else { n + offset - 1 })
     }
 
-    fn register(&mut self, dest: usize) -> Result<()> {
+    pub(crate) fn register(&mut self, dest: usize) -> Result<()> {
         self.proto.max_stack =
             frame_size(self.proto.max_stack, dest).ok_or("bytecode operand overflow")?;
         Ok(())
     }
 
-    fn name_constant(&mut self, name: &str) -> usize {
+    pub(crate) fn name_constant(&mut self, name: &str) -> usize {
         if self.literals.is_none()
             && let Some(index) = self.proto.constants.iter().position(
                 |v| matches!(v, Constant::Bytes(bytes) if bytes.as_slice() == name.as_bytes()),
@@ -1579,7 +1423,7 @@ impl Generator<'_> {
         self.intern(Constant::Bytes(name.as_bytes().to_vec().into()))
     }
 
-    fn constant(&mut self, value: Constant) -> usize {
+    pub(crate) fn constant(&mut self, value: Constant) -> usize {
         if self.literals.is_none()
             && let Some(index) = self
                 .proto
@@ -1625,31 +1469,7 @@ impl Generator<'_> {
         })
     }
 
-    fn load(&mut self, dest: usize, value: Constant) -> Result<()> {
-        // Lua's signed Bx operand is biased by 65535. Avoid inserting
-        // small numeric literals into the function's constant table.
-        let immediate = match &value {
-            Constant::Int(n) if (-65_535..=65_536).contains(n) => {
-                Some((crate::opcode::Opcode::Loadi, *n))
-            }
-            Constant::Float(n)
-                if (-65_535.0..=65_536.0).contains(n)
-                    && n.fract() == 0.0
-                    && n.to_bits() != (-0.0f64).to_bits() =>
-            {
-                Some((crate::opcode::Opcode::Loadf, *n as i64))
-            }
-            _ => None,
-        };
-        if let Some((name, n)) = immediate {
-            self.proto.code.push(bx(name, dest, (n + 65_535) as usize)?);
-            return Ok(());
-        }
-        let index = self.constant(value);
-        self.load_index(dest, index)
-    }
-
-    fn load_index(&mut self, dest: usize, index: usize) -> Result<()> {
+    pub(crate) fn load_index(&mut self, dest: usize, index: usize) -> Result<()> {
         let (load, extra) = constant_words(dest, index).ok_or(if dest >= 255 {
             "bytecode operand overflow"
         } else {
@@ -1684,22 +1504,14 @@ impl Generator<'_> {
     // A literal key can travel in the opcode itself. All other keys must
     // still be evaluated once before the value expression.
     fn key_operand(&mut self, key: &Expr) -> Option<(Op, usize)> {
-        let key = key.fallthrough_operand();
+        let key = fallthrough_operand(key);
         if let Expr::Bytes(s) = key
             && s.len() <= crate::chunk::MAX_SHORT_STRING
         {
             let index = self.constant(Constant::Bytes(s.clone()));
             return short_constant(index).then_some((Op::Setfield, index));
         }
-        key.immediate_key().map(|i| (Op::Seti, usize::from(i)))
-    }
-
-    fn folded_number(expr: &Expr) -> Option<Constant> {
-        match expr.numeric_constant()? {
-            crate::Value::Int(i) => Some(Constant::Int(i)),
-            crate::Value::Float(f) => Some(Constant::Float(f)),
-            _ => None,
-        }
+        immediate_key(key).map(|i| (Op::Seti, usize::from(i)))
     }
 
     // SET* can embed an 8-bit constant index. The key has already been
@@ -1716,7 +1528,7 @@ impl Generator<'_> {
             Expr::Bytes(s) => Some(Constant::Bytes(s.clone())),
             Expr::Bool(b) => Some(Constant::Bool(*b)),
             Expr::Nil => Some(Constant::Nil),
-            _ => Self::folded_number(value),
+            _ => folded_number(value),
         };
         if let Some(literal) = literal {
             let k = self.constant(literal);
@@ -1725,11 +1537,15 @@ impl Generator<'_> {
             }
         }
         let mut next = next;
-        let reg = self.operand(value, &mut next)?;
+        let reg = operand(self, value, &mut next)?;
         self.emit(op, table, key, reg)
     }
 
-    fn constructor(&mut self, fields: &[(Option<Expr>, Expr)], dest: usize) -> Result<()> {
+    pub(crate) fn constructor(
+        &mut self,
+        fields: &[(Option<Expr>, Expr)],
+        dest: usize,
+    ) -> Result<()> {
         let array = fields.iter().filter(|(key, _)| key.is_none()).count();
         let hash = fields.len() - array;
         let open = matches!(
@@ -1750,7 +1566,7 @@ impl Generator<'_> {
                     self.store_field(store, dest, index, value, next)?;
                 } else {
                     let mut next = next;
-                    let index = self.operand(key, &mut next)?;
+                    let index = operand(self, key, &mut next)?;
                     self.store_field(Op::Settable, dest, index, value, next)?;
                 }
             } else if i + 1 == fields.len() && self.multiple(value, next, 0)? {
@@ -1767,7 +1583,7 @@ impl Generator<'_> {
                 }
                 pending = 0;
             } else {
-                self.expr(value, next)?;
+                expression(self, value, next)?;
                 pending += 1;
                 if pending == batch {
                     self.table_instruction(false, dest, pending, stored)?;
@@ -1782,216 +1598,13 @@ impl Generator<'_> {
         Ok(())
     }
 
-    fn chain(&mut self, first: &Expr, steps: &[(&'static str, Expr)], dest: usize) -> Result<()> {
-        self.expr(first, dest)?;
-        for (op, rhs) in steps {
-            if matches!(*op, "and" | "or") {
-                self.emit_k(Op::Test, dest, 0, 0, *op == "or")?;
-                let skip = self.reserve_jump()?;
-                self.expr(rhs, dest)?;
-                self.patch(skip)?;
-            } else {
-                self.expr(rhs, dest + 1)?;
-                self.binary(op, dest, dest, dest + 1)?;
-            }
-        }
-        Ok(())
-    }
-
-    // Both operands produce booleans under NOT, so De Morgan preserves
-    // the selected value as well as short-circuiting and evaluation order.
-    fn logical_not(&mut self, expr: &Expr, dest: usize) -> Result<()> {
-        if let Some(b) = Self::literal_truth(expr) {
-            return self.emit(if b { Op::Loadfalse } else { Op::Loadtrue }, dest, 0, 0);
-        }
-        match expr.unparen() {
-            Expr::Binary(op @ ("and" | "or"), left, right, None) => {
-                self.logical_not(left, dest)?;
-                self.emit_k(Op::Test, dest, 0, 0, *op == "and")?;
-                let skip = self.reserve_jump()?;
-                self.logical_not(right, dest)?;
-                self.patch(skip)
-            }
-            Expr::Unary("not", inner)
-                if matches!(
-                    inner.unparen(),
-                    Expr::Binary("==" | "~=" | "<" | "<=" | ">" | ">=", ..)
-                ) =>
-            {
-                self.expr(inner, dest)
-            }
-            _ => {
-                let mut next = dest;
-                let source = self.operand(expr, &mut next)?;
-                self.emit(Op::Not, dest, source, 0)
-            }
-        }
-    }
-
-    fn expr(&mut self, expr: &Expr, dest: usize) -> Result<()> {
-        self.register(dest)?;
-        if matches!(expr, Expr::Unary(..) | Expr::Binary(..) | Expr::Chain(..))
-            && let Some(n) = Self::folded_number(expr)
-        {
-            return self.load(dest, n);
-        }
-        match expr {
-            Expr::Nil => self.emit(Op::Loadnil, dest, 0, 0),
-            Expr::Bool(b) => self.emit(if *b { Op::Loadtrue } else { Op::Loadfalse }, dest, 0, 0),
-            Expr::Int(i) => self.load(dest, Constant::Int(*i)),
-            Expr::Float(f) => self.load(dest, Constant::Float(*f)),
-            Expr::Bytes(s) => self.load(dest, Constant::Bytes(s.clone())),
-            Expr::Var(_) => {
-                let mut next = dest;
-                let place = self.place(expr, &mut next)?;
-                self.read(dest, place)
-            }
-            Expr::Vararg => self.varargs(dest, 2),
-            Expr::Paren(inner) => self.expr(inner, dest),
-            Expr::Table(fields) => self.constructor(fields, dest),
-            Expr::Index(table, key) if matches!(table.as_ref(), Expr::Var(v) if self.hidden_argument(v)) =>
-            {
-                self.expr(key, dest)?;
-                self.emit(Op::Getvarg, dest, usize::from(self.proto.num_params), dest)
-            }
-            Expr::Index(..) => {
-                let mut next = dest;
-                let place = self.place(expr, &mut next)?;
-                self.read(dest, place)
-            }
-            Expr::Unary("not", value) => self.logical_not(value, dest),
-            Expr::Unary(op, value) => {
-                // Unary instructions read B before writing A. A bare
-                // local already occupies a valid source register.
-                let mut next = dest;
-                let source = self.operand(value, &mut next)?;
-                let name = match *op {
-                    "-" => Op::Unm,
-                    "~" => Op::Bnot,
-                    "#" => Op::Len,
-                    _ => return Err("unknown unary operator".into()),
-                };
-                self.emit(name, dest, source, 0)
-            }
-            Expr::Chain(first, steps) => self.chain(first, steps, dest),
-            Expr::Concat(parts) => {
-                if parts.len() < 2 {
-                    return Err("invalid concatenation".into());
-                }
-                for (i, part) in parts.iter().enumerate() {
-                    self.expr(part, dest + i)?;
-                }
-                self.emit(Op::Concat, dest, parts.len(), 0)
-            }
-            Expr::Binary(op, left, right, span) => {
-                if span.is_none() && self.comparison(op, left, right, true, dest)? {
-                    self.proto.code.extend(lowering::boolean_words(byte(dest)?));
-                    return Ok(());
-                }
-                if self.local_math(expr, dest)? {
-                    return Ok(());
-                }
-                if span.is_none()
-                    && let Some(event) = Self::arithmetic(op)
-                {
-                    if self.constant_math(op, event, left, right, dest)? {
-                        return Ok(());
-                    }
-                    let mut next = dest;
-                    let lhs = self.operand(left, &mut next)?;
-                    let rhs = self.operand(right, &mut next)?;
-                    return self.register_math(event, dest, lhs, rhs);
-                }
-                if let Some((line, _)) = span {
-                    self.flush_lines();
-                    self.line = *line;
-                }
-                let mut next = dest;
-                let lhs = if *op == ".." {
-                    self.expr(left, dest)?;
-                    next += 1;
-                    dest
-                } else {
-                    self.operand(left, &mut next)?
-                };
-                if matches!(*op, "and" | "or") {
-                    if lhs == dest {
-                        self.emit_k(Op::Test, dest, 0, 0, *op == "or")?;
-                    } else {
-                        self.emit_k(Op::Testset, dest, lhs, 0, *op == "or")?;
-                    }
-                    let skip = self.reserve_jump()?;
-                    self.expr(right, dest)?;
-                    return self.patch(skip);
-                }
-                if let Some((_, line)) = span {
-                    self.flush_lines();
-                    self.line = *line;
-                }
-                self.expr(right, next)?;
-                if let Some((line, _)) = span {
-                    self.flush_lines();
-                    self.line = *line;
-                }
-                self.binary(op, dest, lhs, next)?;
-                if let Some((_, line)) = span {
-                    self.flush_lines();
-                    self.line = *line;
-                }
-                Ok(())
-            }
-            Expr::Call(..) | Expr::Method(..) => self.call(expr, dest, 2),
-            Expr::Function(params, vararg, body, info) => {
-                self.closure(params, vararg.as_deref(), body, info, dest)
-            }
-        }
-    }
-
-    // Use an immediate or short constant index only when the fallback
-    // can encode the original event, sign and operand order exactly.
-    fn constant_math(
+    pub(crate) fn register_math(
         &mut self,
-        op: &str,
         event: usize,
-        left: &Expr,
-        right: &Expr,
         dest: usize,
-    ) -> Result<bool> {
-        let (operand, value, flip) = if let Some(n) = Self::folded_number(right) {
-            (left, n, false)
-        } else if matches!(op, "+" | "*" | "&" | "|" | "~" | "<<")
-            && let Some(n) = Self::folded_number(left)
-        {
-            (right, n, true)
-        } else {
-            return Ok(false);
-        };
-        if let Constant::Int(i) = value
-            && let Some(encoded) = lowering::immediate(event, flip, i)
-        {
-            let mut next = dest;
-            let reg = self.operand(operand, &mut next)?;
-            lowering::emit_immediate(&mut self.proto.code, encoded, byte(dest)?, byte(reg)?);
-            return Ok(true);
-        }
-        let Some(event) = lowering::indexed_event(event, flip, matches!(value, Constant::Int(_)))
-        else {
-            return Ok(false);
-        };
-        let index = self.constant(value);
-        if !short_constant(index) {
-            return Ok(false);
-        }
-        let mut next = dest;
-        let reg = self.operand(operand, &mut next)?;
-        let (word, helper) =
-            lowering::indexed_pair(event, flip, byte(dest)?, byte(reg)?, byte(index)?);
-        self.proto.code.push(word);
-        self.proto.code.push(helper);
-        Ok(true)
-    }
-
-    fn register_math(&mut self, event: usize, dest: usize, lhs: usize, rhs: usize) -> Result<()> {
+        lhs: usize,
+        rhs: usize,
+    ) -> Result<()> {
         if !lowering::emit_register(
             &mut self.proto.code,
             event,
@@ -2002,65 +1615,6 @@ impl Generator<'_> {
             return Err("unknown arithmetic event".into());
         }
         Ok(())
-    }
-
-    fn arithmetic(op: &str) -> Option<usize> {
-        Some(match op {
-            "+" => 6,
-            "-" => 7,
-            "*" => 8,
-            "%" => 9,
-            "^" => 10,
-            "/" => 11,
-            "//" => 12,
-            "&" => 13,
-            "|" => 14,
-            "~" => 15,
-            "<<" => 16,
-            ">>" => 17,
-            _ => return None,
-        })
-    }
-
-    // Read lexical registers directly when neither operand has observable
-    // evaluation. A single store may alias either operand. The slow path
-    // still receives the original operands and metamethod event.
-    fn local_math(&mut self, expr: &Expr, dest: usize) -> Result<bool> {
-        let Expr::Binary(op, left, right, None) = expr else {
-            return Ok(false);
-        };
-        let Some(event) = Self::arithmetic(op) else {
-            return Ok(false);
-        };
-        let local = |value: &Expr| match value.unparen() {
-            Expr::Var(name) => self.local(name),
-            _ => None,
-        };
-        match (local(left), local(right)) {
-            (Some(lhs), Some(rhs)) => {
-                self.register_math(event, dest, lhs, rhs)?;
-                Ok(true)
-            }
-            // constant_math emits only when the other operand folds to
-            // a number. The remaining input is already a local, so no
-            // temporary can overwrite the destination before MMBIN*.
-            (Some(_), None) | (None, Some(_)) => self.constant_math(op, event, left, right, dest),
-            (None, None) => Ok(false),
-        }
-    }
-
-    fn binary(&mut self, op: &str, reg: usize, lhs: usize, rhs: usize) -> Result<()> {
-        if op == ".." {
-            return self.emit(Op::Concat, reg, 2, 0);
-        }
-        let Some(event) = Self::arithmetic(op) else {
-            let word = lowering::relation(op, byte(lhs)?, byte(rhs)?, true)
-                .ok_or("unknown binary operator")?;
-            self.proto.code.push(word);
-            self.proto.code.extend(lowering::boolean_words(byte(reg)?));
-            return Ok(());
-        };
-        self.register_math(event, reg, lhs, rhs)
     }
 }
 
