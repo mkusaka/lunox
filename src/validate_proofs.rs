@@ -57,7 +57,7 @@ fn open_result_flow_matches_wire_layout() {
     let a = (word / 128 % 256) as usize;
     let b = word / 65536 % 256;
     let c = word / 16777216;
-    let result = top_flow(Instruction(word));
+    let result = crate::kernels::flow::top_flow(Instruction(word));
     assert_eq!(result.is_ok(), tag < 85);
     if let Ok((input, output)) = result {
         let consumes = (matches!(tag, 68..=70) && b == 0) || (tag == 78 && b % 64 == 0);
@@ -77,7 +77,7 @@ fn every_branch_entry_checks_the_wire_obligations() {
     let needs_top = (matches!(tag, 68..=70) && count == 0) || (tag == 78 && count & 63 == 0);
     let forbidden = matches!(tag, 46..=48 | 77 | 83 | 84);
     assert_eq!(
-        check_entry(Instruction(word)).is_ok(),
+        crate::kernels::flow::check_entry(Instruction(word)).is_ok(),
         tag < 85 && !needs_top && !forbidden
     );
 }
@@ -87,7 +87,7 @@ fn open_adjacency_handles_all_pending_bases() {
     let previous = kani::any::<bool>().then_some(kani::any::<usize>());
     let word = Instruction(kani::any());
     let result = advance_top(previous, word);
-    let Ok((input, output)) = top_flow(word) else {
+    let Ok((input, output)) = crate::kernels::flow::top_flow(word) else {
         assert!(result.is_err());
         return;
     };

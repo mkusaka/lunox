@@ -5,18 +5,11 @@ use vstd::prelude::*;
 #[path = "../src/kernels/operands.rs"]
 mod kernels;
 pub(crate) use kernels::*;
+#[path = "../src/kernels/assignment.rs"]
+mod assignment_kernel;
+pub(crate) use assignment_kernel::*;
 
 verus! {
-#[derive(Clone,Copy,PartialEq,Eq,Structural)]
-enum Place {
-    Local(usize),
-    Upvalue(usize),
-    Index(usize, usize),
-    Integer(usize, usize),
-    Field(usize, usize),
-    Upfield(usize, usize),
-}
-
 #[derive(Clone,Copy,PartialEq,Eq,Structural)]
 enum Source { Reg(usize), Up(usize), Literal(usize), Text(usize), Absent }
 
@@ -54,34 +47,6 @@ spec fn rewritten(before:Place,after:Place,target:Place,next:usize) -> bool {
     &&& key(after)==redirect(key(before),target,next)
     &&& !overwritten(table(before),target) && !overwritten(key(before),target) ==> before==after
 }
-
-    fn rewrite_conflict(earlier: &mut Place, target: Place, next: usize) -> (out: bool)
-        ensures
-            out==(overwritten(table(*old(earlier)),target)||overwritten(key(*old(earlier)),target)),
-            rewritten(*old(earlier),*final(earlier),target,next),
-    {
-        // START RUST
-        match (target, *earlier) {
-            (Place::Local(r), Place::Index(table, key)) if r == table || r == key => {
-                *earlier = Place::Index(
-                    if r == table { next } else { table },
-                    if r == key { next } else { key },
-                );
-            }
-            (Place::Local(r), Place::Integer(table, key)) if r == table => {
-                *earlier = Place::Integer(next, key);
-            }
-            (Place::Local(r), Place::Field(table, key)) if r == table => {
-                *earlier = Place::Field(next, key);
-            }
-            (Place::Upvalue(i), Place::Upfield(table, key)) if i == table => {
-                *earlier = Place::Field(next, key);
-            }
-            _ => return false,
-        }
-        true
-        // END RUST
-    }
 
 }
 
@@ -232,32 +197,6 @@ mod chunk {
     pub(crate) const MAX_SHORT_STRING: usize = 40;
 }
 
-    fn integer_key(value: i64) -> (index: Option<u8>)
-        ensures match index {
-            Some(i) => i as int == value as int,
-            None => value < 0 || value > 255,
-        },
-    {
-        // START RUST
-        u8::try_from(value).ok()
-        // END RUST
-    }
-
-    fn key_falls_through(conjunction: bool, truth: Option<bool>) -> (direct: bool)
-        ensures
-            direct == (match truth {
-                Some(left) => if conjunction { left } else { !left },
-                None => false,
-            }),
-    {
-        // START RUST
-        match truth {
-            Some(value) => value == conjunction,
-            None => false,
-        }
-        // END RUST
-    }
-
 // A dynamic predicate might select the left operand. Every known
 // predicate in the prefix must fall through to reuse the final register.
 fn direct_suffix(steps:&[(bool,Option<bool>)]) -> (direct:bool)
@@ -286,18 +225,6 @@ fn direct_suffix(steps:&[(bool,Option<bool>)]) -> (direct:bool)
 }
 
 verus! {
-    fn adjusted_arity(total: usize, prefix: usize) -> (arity: Option<usize>)
-        ensures
-            match arity {
-                Some(c) => c == (if prefix < total {total-prefix+1} else {1}) && c > 0,
-                None => total == usize::MAX && prefix == 0,
-            },
-    {
-        // START RUST
-        total.saturating_sub(prefix).checked_add(1)
-        // END RUST
-    }
-
 // Zero represents nil. Earlier expressions have each already been
 // adjusted to one value; tail contains all results of the last expression.
 spec fn adjusted(prefix:Seq<u64>, tail:Seq<u64>, i:int) -> u64 {

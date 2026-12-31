@@ -7,6 +7,9 @@ use vstd::prelude::*;
 #[path = "../src/kernels/operands.rs"]
 mod kernels;
 pub(crate) use kernels::*;
+#[path = "../src/kernels/register.rs"]
+mod register_kernel;
+pub(crate) use register_kernel::*;
 #[path = "../src/kernels/countdown.rs"]
 mod countdown_kernel;
 pub(crate) use countdown_kernel::*;
@@ -234,34 +237,6 @@ impl Instruction {
 // The primitive takes the integer fast path only. Each signed result
 // has the same residue as the mathematical operation.
 spec fn modulus() -> int { 18446744073709551616 }
-
-    fn primitive_integer(op: Opcode, x: i64, y: i64) -> (out: Option<i64>)
-        ensures
-            out == match op {
-                Opcode::Add | Opcode::Addi | Opcode::Addk => Some(x.wrapping_add(y)),
-                Opcode::Sub | Opcode::Subk => Some(x.wrapping_sub(y)),
-                Opcode::Mul | Opcode::Mulk => Some(x.wrapping_mul(y)),
-                _ => None,
-            },
-            match op {
-                Opcode::Add | Opcode::Addi | Opcode::Addk =>
-                    out.unwrap() as int % modulus() == (x+y)%modulus(),
-                Opcode::Sub | Opcode::Subk =>
-                    out.unwrap() as int % modulus() == (x-y)%modulus(),
-                Opcode::Mul | Opcode::Mulk =>
-                    out.unwrap() as int % modulus() == (x*y)%modulus(),
-                _ => out.is_none(),
-            },
-    {
-        // START RUST
-        match op {
-            Opcode::Add | Opcode::Addi | Opcode::Addk => Some(x.wrapping_add(y)),
-            Opcode::Sub | Opcode::Subk => Some(x.wrapping_sub(y)),
-            Opcode::Mul | Opcode::Mulk => Some(x.wrapping_mul(y)),
-            _ => None,
-        }
-        // END RUST
-    }
 
 struct Frame { regs: Vec<Value>, constants: Vec<Value>, code: Vec<u32>, pc:usize }
 

@@ -1,5 +1,8 @@
 //! Lua source parser. Expressions use the binding powers from Lua's lparser.c.
+use crate::kernels::assignment::{integer_key, key_falls_through};
 use crate::kernels::captures::capture_route;
+pub(crate) use crate::kernels::prototype::constructor_batch;
+use crate::kernels::prototype::{binding_space, constructor_room, list_field, parser_advance};
 use crate::lexer::{Token, lex_with_lines};
 
 use std::collections::{HashMap, HashSet};
@@ -332,7 +335,7 @@ enum Attribute {
 }
 
 #[derive(Clone, PartialEq, Eq)]
-enum LocalKind {
+pub(crate) enum LocalKind {
     Mutable,
     ReadOnly,
     Vararg,
@@ -343,17 +346,6 @@ enum LocalKind {
     Bool(bool),
     Nil,
     Text(Rc<Vec<u8>>),
-}
-
-fn integer_key(value: i64) -> Option<u8> {
-    u8::try_from(value).ok()
-}
-
-fn key_falls_through(conjunction: bool, truth: Option<bool>) -> bool {
-    match truth {
-        Some(value) => value == conjunction,
-        None => false,
-    }
 }
 
 impl Expr {
@@ -483,76 +475,10 @@ impl Expr {
     }
 }
 
-enum Binding {
+pub(crate) enum Binding {
     Local(String, LocalKind),
     Global(String, bool),
     Wildcard(bool),
-}
-
-// This is a necessary frame bound for a direct call. Nested expressions
-// may require more temporary registers during lowering.
-pub(crate) fn registers_fit(limit: usize, hidden: usize, slots: usize, locals: usize) -> bool {
-    let Some(free) = limit.checked_sub(hidden) else {
-        return false;
-    };
-    let Some(remaining) = free.checked_sub(slots) else {
-        return false;
-    };
-    locals <= remaining
-}
-
-fn live_registers(live: &[Binding]) -> usize {
-    let mut used = 0usize;
-    let mut i = 0usize;
-    while i < live.len() {
-        if matches!(
-            &live[i],
-            Binding::Local(
-                _,
-                LocalKind::Mutable | LocalKind::ReadOnly | LocalKind::Vararg
-            )
-        ) {
-            used += 1;
-        }
-        i += 1;
-    }
-    used
-}
-
-fn binding_space(limit: usize, hidden: usize, slots: usize, live: &[Binding]) -> bool {
-    if registers_fit(limit, hidden, slots, live.len()) {
-        return true;
-    }
-    registers_fit(limit, hidden, slots, live_registers(live))
-}
-
-fn constructor_room(base: usize, hidden: usize, live: &[Binding]) -> Option<usize> {
-    let free = 255usize.checked_sub(base)?;
-    let available = free.checked_sub(hidden)?;
-    available.checked_sub(live_registers(live))
-}
-
-// Lua 5.5 maxtostore chooses a SETLIST batch using the registers
-// remaining after allocating the constructor itself.
-pub(crate) fn constructor_batch(free: usize) -> usize {
-    if free >= 160 {
-        free / 5
-    } else if free >= 80 {
-        10
-    } else {
-        1
-    }
-}
-
-fn list_field(free: usize, batch: usize, pending: usize) -> Option<usize> {
-    if pending >= free {
-        return None;
-    }
-    if pending + 1 == batch {
-        Some(0)
-    } else {
-        Some(pending + 1)
-    }
 }
 
 // The implicit environment and low lexical slots need no allocation.
@@ -827,14 +753,6 @@ fn binding_power(op: &str) -> Option<(u8, u8)> {
         "^" => (14, 13),
         _ => return None,
     })
-}
-
-// Each increment would check luaE_incCstack. An iterative batch must
-// stop at the first threshold, even if it would cross both thresholds.
-fn parser_advance(depth: usize, extra: usize) -> Option<usize> {
-    let limit = if depth < 200 { 200 } else { 220 };
-    let next = depth.checked_add(extra)?;
-    if next < limit { Some(next) } else { None }
 }
 
 impl<const STREAM: bool> Parser<'_, STREAM> {

@@ -6,9 +6,15 @@ use super::locals::{extra_field, shared_extra, with_extra};
 use super::meta::Operation;
 use super::{Key, Lua, Rc, RefCell, Result, Slot, Value, Values, at, table_id, truth};
 use crate::chunk::{Constant, Proto, Upvalue};
+use crate::kernels::concat::concat_window;
 use crate::kernels::constructor::list_key;
+use crate::kernels::fetch::fetch_word;
+use crate::kernels::flow::{
+    fetch_arithmetic, fetch_extra, jump_pc, native_tail_return, open_top, paired_jump,
+};
 use crate::kernels::metamethod_site::{concat_pair, metamethod_site};
 use crate::kernels::operands::{result_end, split_range};
+use crate::kernels::register::primitive_integer;
 use crate::kernels::writer::blame_register;
 use crate::opcode::{Instruction, Opcode};
 
@@ -424,25 +430,6 @@ fn return_len(range: (usize, usize), registers: usize, spill: (usize, usize)) ->
     }
 }
 
-// These transitions are shared with the control-flow harnesses. A jump's
-// offset is relative to the next word, including the JMP in a test pair.
-fn fetch_word(code: &[u32], pc: &mut usize) -> Option<Instruction> {
-    let word = *code.get(*pc)?;
-    *pc += 1;
-    Some(Instruction(word))
-}
-
-fn fetch_arithmetic(code: &[u32], pc: &mut usize) -> Result<Instruction> {
-    let helper = fetch_word(code, pc).ok_or("missing instruction")?;
-    if !matches!(
-        helper.opcode()?,
-        Opcode::Mmbin | Opcode::Mmbini | Opcode::Mmbink
-    ) {
-        return Err("arithmetic opcode missing metamethod instruction".into());
-    }
-    Ok(helper)
-}
-
 fn arithmetic_operands(r: &Frame, helper: Instruction) -> Result<(Value, Value)> {
     let x = r.read(helper.a())?;
     let opcode = helper.opcode()?;
@@ -456,39 +443,6 @@ fn arithmetic_operands(r: &Frame, helper: Instruction) -> Result<(Value, Value)>
     } else {
         Ok((x, y))
     }
-}
-
-fn fetch_extra(code: &[u32], pc: &mut usize) -> Result<usize> {
-    let word = fetch_word(code, pc).ok_or("missing instruction")?;
-    if word.opcode()? != Opcode::Extraarg {
-        return Err("expected EXTRAARG".into());
-    }
-    Ok(word.ax())
-}
-
-fn jump_pc(pc: &mut usize, len: usize, offset: i64) -> Result<()> {
-    *pc = crate::validate::branch_target(*pc, offset, len).ok_or("invalid jump target")?;
-    Ok(())
-}
-
-fn native_tail_return(code: &[u32], pc: usize, base: usize) -> Result<bool> {
-    let Some(&word) = code.get(pc) else {
-        return Ok(false);
-    };
-    let ret = Instruction(word);
-    Ok(ret.opcode()? == Opcode::Return && ret.a() == base && ret.b() == 0)
-}
-
-fn paired_jump(code: &[u32], pc: &mut usize) -> Result<()> {
-    let branch = fetch_word(code, pc).ok_or("missing instruction")?;
-    if branch.opcode()? != Opcode::Jmp {
-        return Err("expected conditional jump".into());
-    }
-    jump_pc(pc, code.len(), branch.sj())
-}
-
-fn open_top(start: usize, results: usize) -> Option<usize> {
-    start.checked_add(results)
 }
 
 #[cfg(kani)]
@@ -1131,25 +1085,6 @@ impl Frame {
             self.write(start + i, at(vals, i))?;
         }
         Ok(())
-    }
-}
-
-// Both operands are byte-sized. Even before checking maxstacksize
-// the initial end is at most 510. Every continuation shrinks the window.
-fn concat_window(start: usize, end: usize) -> Option<(u16, u16)> {
-    if start < end && end - start >= 2 && end <= u16::MAX as usize {
-        Some((start as u16, end as u16))
-    } else {
-        None
-    }
-}
-
-fn primitive_integer(op: Opcode, x: i64, y: i64) -> Option<i64> {
-    match op {
-        Opcode::Add | Opcode::Addi | Opcode::Addk => Some(x.wrapping_add(y)),
-        Opcode::Sub | Opcode::Subk => Some(x.wrapping_sub(y)),
-        Opcode::Mul | Opcode::Mulk => Some(x.wrapping_mul(y)),
-        _ => None,
     }
 }
 

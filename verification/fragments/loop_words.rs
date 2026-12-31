@@ -1,6 +1,10 @@
 //! Bx encodings and compiler-generated loop edges.
 use super::*;
 
+#[path = "../../src/kernels/loop_match.rs"]
+mod kernels;
+pub(crate) use kernels::*;
+
 verus! {
 proof fn decode(op:u32,base:u8,index:u32)
     requires op <= 127, index <= 131071,
@@ -51,19 +55,6 @@ proof fn decode(op:u32,base:u8,index:u32)
             bx_word(prep, base, body)?,
             bx_word(tail, base, body.checked_add(extra)?)?,
         ))
-        // END RUST
-    }
-
-    pub(crate) fn loop_matches(prep: Instruction, tail: Instruction, generic: bool) -> (out: bool)
-        ensures out == (a_of(prep.0) == a_of(tail.0)
-            && bx_of(prep.0)+(if generic {2int} else {1int}) == bx_of(tail.0)),
-    {
-        proof {
-            let w = prep.0;
-            assert(((w>>15)&131071u32)<=131071u32) by(bit_vector);
-        }
-        // START RUST
-        prep.a() == tail.a() && prep.bx() + if generic { 2 } else { 1 } == tail.bx()
         // END RUST
     }
 

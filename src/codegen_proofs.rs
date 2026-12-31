@@ -45,9 +45,9 @@ fn call_check_can_use_a_conservative_local_count() {
     let live: usize = kani::any();
     let bound: usize = kani::any();
     kani::assume(live <= bound);
-    let fits = crate::compiler::registers_fit(limit, hidden, slots, live);
+    let fits = crate::kernels::prototype::registers_fit(limit, hidden, slots, live);
     assert!(fits == (hidden as u128 + slots as u128 + live as u128 <= limit as u128));
-    if crate::compiler::registers_fit(limit, hidden, slots, bound) {
+    if crate::kernels::prototype::registers_fit(limit, hidden, slots, bound) {
         assert!(fits);
     }
 }

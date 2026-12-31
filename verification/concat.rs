@@ -6,25 +6,17 @@ use vstd::prelude::*;
 #[path = "../src/kernels/operands.rs"]
 mod kernels;
 pub(crate) use kernels::*;
+#[path = "../src/kernels/concat.rs"]
+mod concat_kernel;
+pub(crate) use concat_kernel::*;
+#[path = "../src/kernels/fetch.rs"]
+mod fetch_kernel;
+pub(crate) use fetch_kernel::*;
 #[path = "fragments/metamethod_site.rs"]
 mod metamethod_site;
 use metamethod_site::{concat_pair, metamethod_site};
 
 verus! {
-    fn concat_window(start: usize, end: usize) -> (out: Option<(u16, u16)>)
-        ensures
-            out.is_some() == (start + 2 <= end <= u16::MAX),
-            out.is_some() ==> out.unwrap().0 == start && out.unwrap().1 == end,
-    {
-        // START RUST
-        if start < end && end - start >= 2 && end <= u16::MAX as usize {
-            Some((start as u16, end as u16))
-        } else {
-            None
-        }
-        // END RUST
-    }
-
     // A primitive run leaves one result at first. Its next window, or
     // that of a pair reduction, is a strict subrange of the current one.
     fn resume_concat(a: u8, b: u8, end: usize, first: usize)
@@ -515,20 +507,6 @@ impl Instruction {
         ((self.0 >> 16) & 255) as usize
     }
 }
-
-    fn fetch_word(code: &[u32], pc: &mut usize) -> (out: Option<Instruction>)
-        ensures
-            out.is_some()==(*old(pc)<code.len()),
-            out.is_some() ==> out.unwrap().0==code@[*old(pc) as int],
-            *final(pc)==*old(pc)+(if *old(pc)<code.len() {1int} else {0int}),
-    {
-        assert(code.len()<=usize::MAX);
-        // START RUST
-        let word = *code.get(*pc)?;
-        *pc += 1;
-        Some(Instruction(word))
-        // END RUST
-    }
 
 spec fn admitted_word(word:u32,top:int) -> bool {
     (word&127u32)==53 && b_of(word)>=2 && a_of(word)+b_of(word)<=top

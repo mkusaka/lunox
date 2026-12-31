@@ -2,6 +2,7 @@
 //! Each expression owns its destination register and all higher temporaries.
 use crate::chunk::{Constant, MAX_SHORT_STRING, Proto, Upvalue};
 use crate::compiler::{Block, Expr, FunctionLines, Stmt};
+use crate::kernels::assignment::{Place, adjusted_arity, rewrite_conflict};
 use crate::kernels::operands::{frame_size, short_constant};
 use crate::opcode::{Instruction, Opcode as Op};
 use std::collections::HashSet;
@@ -239,12 +240,6 @@ fn setlist_words_preserve_batch_and_offset() {
     }
 }
 
-// Fixed CALL and VARARG counts are one-based. Even a discarded tail
-// must execute, with C=1 rather than the open-results sentinel C=0.
-fn adjusted_arity(total: usize, prefix: usize) -> Option<usize> {
-    total.saturating_sub(prefix).checked_add(1)
-}
-
 pub(crate) fn can_emit_self(index: usize, len: usize) -> bool {
     len <= MAX_SHORT_STRING && short_constant(index)
 }
@@ -289,40 +284,6 @@ fn bx(op: crate::opcode::Opcode, dest: usize, index: usize) -> Result<u32> {
 
 fn jump(from: usize, to: usize) -> Result<u32> {
     lowering::jump_word(from, to).ok_or_else(|| "jump out of range".into())
-}
-
-#[derive(Clone, Copy)]
-enum Place {
-    Local(usize),
-    Upvalue(usize),
-    Index(usize, usize),
-    Integer(usize, usize),
-    Field(usize, usize),
-    Upfield(usize, usize),
-}
-
-// Rewrite both sides of an indexed target before the right-hand side
-// runs. All conflicts with one later assignment share its temporary.
-fn rewrite_conflict(earlier: &mut Place, target: Place, next: usize) -> bool {
-    match (target, *earlier) {
-        (Place::Local(r), Place::Index(table, key)) if r == table || r == key => {
-            *earlier = Place::Index(
-                if r == table { next } else { table },
-                if r == key { next } else { key },
-            );
-        }
-        (Place::Local(r), Place::Integer(table, key)) if r == table => {
-            *earlier = Place::Integer(next, key);
-        }
-        (Place::Local(r), Place::Field(table, key)) if r == table => {
-            *earlier = Place::Field(next, key);
-        }
-        (Place::Upvalue(i), Place::Upfield(table, key)) if i == table => {
-            *earlier = Place::Field(next, key);
-        }
-        _ => return false,
-    }
-    true
 }
 
 enum TableSource {

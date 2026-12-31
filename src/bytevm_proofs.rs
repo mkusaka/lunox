@@ -360,7 +360,7 @@ fn conditional_successors_never_dispatch_an_extraarg() {
     let Some(dest) = branch_target(2, offset, code.len()) else {
         return;
     };
-    let accepted = crate::validate::check_entry(Instruction(code[dest])).is_ok();
+    let accepted = crate::kernels::flow::check_entry(Instruction(code[dest])).is_ok();
     assert_eq!(accepted, dest != 3);
     if !accepted {
         return;
@@ -381,7 +381,7 @@ fn conditional_successors_never_dispatch_an_extraarg() {
         assert_eq!(fetch_extra(&code, &mut pc).unwrap(), (extra >> 7) as usize);
         assert_eq!(pc, 4);
     }
-    assert!(crate::validate::check_entry(Instruction(code[pc])).is_ok());
+    assert!(crate::kernels::flow::check_entry(Instruction(code[pc])).is_ok());
 }
 
 // A VARARG producer, a CALL consuming and producing an open list, and

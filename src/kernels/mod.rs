@@ -1,13 +1,18 @@
 //! Functions compiled by the runtime and verified in place by Verus.
 //! See "Shared kernels" in verification/README.md.
+pub(crate) mod assignment;
 pub(crate) mod bitmap;
+pub(crate) mod border;
 pub(crate) mod captures;
+pub(crate) mod concat;
 pub(crate) mod constructor;
 pub(crate) mod copies;
 pub(crate) mod countdown;
 pub(crate) mod debug_indices;
 pub(crate) mod deferred;
+pub(crate) mod fetch;
 pub(crate) mod finalization;
+pub(crate) mod flow;
 pub(crate) mod frame_lookup;
 pub(crate) mod guest_layout;
 pub(crate) mod hexadecimal;
@@ -24,13 +29,16 @@ pub(crate) mod info_options;
 pub(crate) mod lexer;
 pub(crate) mod line_fields;
 pub(crate) mod loaded_name;
+pub(crate) mod loop_match;
 pub(crate) mod loops;
 pub(crate) mod metamethod_site;
 pub(crate) mod migration;
 pub(crate) mod operands;
 pub(crate) mod pattern_capture;
+pub(crate) mod prototype;
 pub(crate) mod radix;
 pub(crate) mod redirect;
+pub(crate) mod register;
 pub(crate) mod selection;
 pub(crate) mod string_batch;
 pub(crate) mod table_move;

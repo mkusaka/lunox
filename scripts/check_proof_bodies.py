@@ -14,7 +14,6 @@ KERNELS = [
     ("vm", "handler_frames", "native_call_full"),
     ("vm", "handler_frames", "enter_library_heap"),
     ("vm", "handler_frames", "leave_library_heap"),
-    ("vm", "border", "sparse_border"),
     ("debug", "debug_indices", "debug_integer"),
     ("bytevm", "fragments/debug_join", "direct_captures"),
     ("bytevm", "joined", "live_upvalues"),
@@ -80,7 +79,6 @@ KERNELS = [
     ("bytevm", "fragments/continuation", "evaluate"),
     ("lowering", "fragments/loop_words", "bx_word"),
     ("lowering", "fragments/loop_words", "loop_words"),
-    ("validate", "fragments/loop_words", "loop_matches"),
     ("lowering", "fragments/branch", "comparison_order"),
     ("lowering", "fragments/branch", "compare_small"),
     ("lowering", "fragments/branch", "compare_pool"),
@@ -104,44 +102,12 @@ KERNELS = [
     ("lowering", "fragments/lowering", "ending_binding"),
     ("lowering", "fragments/lowering", "local_slot"),
     ("lowering", "fragments/lowering", "emit_register"),
-    ("bytevm", "concat", "concat_window"),
-    ("bytevm", "concat", "fetch_word"),
     ("gc", "concat", "charge"),
-    ("compiler", "assignment", "integer_key"),
-    ("compiler", "assignment", "key_falls_through"),
-    ("codegen", "assignment", "adjusted_arity"),
-    ("codegen", "assignment", "rewrite_conflict"),
     ("bytevm", "open_results", "adopt_prefix"),
     ("bytevm", "open_results", "return_len"),
     ("bytevm", "open_results", "split_holes"),
     ("bytevm", "open_results", "truncate"),
-    ("compiler", "prototype", "registers_fit"),
-    ("compiler", "prototype", "live_registers"),
-    ("compiler", "prototype", "constructor_room"),
-    ("compiler", "prototype", "constructor_batch"),
-    ("compiler", "prototype", "list_field"),
-    ("compiler", "prototype", "binding_space"),
     ("compiler", "prototype", "register_overflow"),
-    ("compiler", "prototype", "parser_advance"),
-    ("validate", "prototype", "vararg_adjustment"),
-    ("validate", "prototype", "vararg_register"),
-    ("validate", "prototype", "valid_descriptor"),
-    ("validate", "prototype", "valid_captures"),
-    ("validate", "flow", "instruction_width"),
-    ("validate", "flow", "needs_successor"),
-    ("validate", "flow", "verify_edges"),
-    ("validate", "flow", "top_flow"),
-    ("validate", "flow", "advance_top"),
-    ("validate", "flow", "check_entry"),
-    ("bytevm", "flow", "open_top"),
-    ("validate", "flow", "target"),
-    ("validate", "flow", "loop_matches"),
-    ("bytevm", "flow", "fetch_word"),
-    ("bytevm", "flow", "fetch_extra"),
-    ("bytevm", "flow", "fetch_arithmetic"),
-    ("bytevm", "flow", "jump_pc"),
-    ("bytevm", "flow", "paired_jump"),
-    ("bytevm", "flow", "native_tail_return"),
     ("gc", "frame", "parked_suffix"),
     ("gc", "frame", "slot_prefix"),
     ("gc", "frame", "root_slots"),
@@ -153,9 +119,7 @@ KERNELS = [
     ("gc", "frame", "mark"),
     ("gc", "frame", "frame"),
     ("gc", "frame", "restore"),
-    ("bytevm", "register", "primitive_integer"),
     ("bytevm", "fragments/fallback", "arithmetic_operands"),
-    ("ops", "register", "shift"),
     ("gc", "fragments/table_roots", "value"),
     ("table", "fragments/table_roots", "sequence_read"),
     ("table", "fragments/table_roots", "sequence_write"),
@@ -164,7 +128,6 @@ KERNELS = [
     ("table", "fragments/table_scans", "sort_swap"),
     ("table", "fragments/table_scans", "partition"),
     ("table", "fragments/table_scans", "sort_range"),
-    ("ops", "floor", "floor_pair"),
     ("gc", "finalization", "combine_finalizers"),
     ("reader", "finalization", "standard_stream"),
     ("reader", "finalization", "plain_stream"),
@@ -174,6 +137,19 @@ KERNELS = [
 
 # Verus reads these from src/kernels. Only their call sites are pinned.
 SHARED = [
+    ("bytevm", "concat", "concat_window"),
+    ("compiler", "assignment", "integer_key"),
+    ("codegen", "assignment", "adjusted_arity"),
+    ("codegen", "assignment", "rewrite_conflict"),
+    ("compiler", "prototype", "list_field"),
+    ("compiler", "prototype", "binding_space"),
+    ("compiler", "prototype", "parser_advance"),
+    ("validate", "prototype", "vararg_adjustment"),
+    ("validate", "prototype", "vararg_register"),
+    ("validate", "prototype", "valid_captures"),
+    ("vm", "border", "sparse_border"),
+    ("validate", "flow", "instruction_width"),
+    ("validate", "flow", "target"),
     ("lexer", "hexadecimal", "exponent_digits"),
     ("lexer", "loops", "decimal_integer"),
     ("stdlib", "radix", "radix_integer"),
@@ -903,17 +879,6 @@ def check(module, model, name):
             raise ValueError("review register writer opcode list")
         if rust.count("let writes = writes_register(op, ins.a(), ins.b(), reg);") != 1:
             raise ValueError("review register writer operands")
-    if name == "live_registers":
-        loop = """        while i < live.len()
-            invariant
-                i <= live.len(),
-                used <= i,
-                used == occupied(live@, i as nat),
-            decreases live.len()-i,
-        {"""
-        if verus.count(loop) != 1:
-            raise ValueError("review lexical register scan invariant")
-        verus = verus.replace(loop, "        while i < live.len() {")
     if name == "list_field":
         compact = "".join(rust.split())
         for site in (
@@ -1002,20 +967,8 @@ def check(module, model, name):
             reg(c)?;
             vararg_register(p.flags, p.num_params, b, None)?;
         }"""
-        if (rust.count(uses) != 1 or rust.count("const HIDDEN_ARGS: u8 = 1;") != 1
-                or rust.count("const TABLE_ARGS: u8 = 2;") != 1):
+        if (rust.count(uses) != 1):
             raise ValueError("review vararg descriptor flags and operand validation order")
-    if name == "valid_captures":
-        annotated = """        while i < items.len()
-            invariant
-                i<=items.len(),
-                forall |j:int| 0<=j<i ==> fits(#[trigger] items@[j],registers,inherited),
-            decreases items.len()-i,
-        {
-"""
-        if verus.count(annotated) != 1:
-            raise ValueError("capture iteration changed")
-        verus = verus.replace(annotated, "        while i < items.len() {\n")
     if name == "instruction_width":
         scan = """    let mut pc = 0;
     let mut open = None;
@@ -2205,34 +2158,6 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
         for spec in ("prefix_occupied", "probe_gap", "probe_border"):
             if prefix_model("border", spec) != prefix_model("deferred", spec):
                 raise ValueError(f"table trace and search disagree on {spec}")
-        # Remove exactly the two checked annotations, including the
-        # cardinality descent. Do not rewrite either membership query.
-        for annotation in ("""            invariant
-                1 <= hi <= table.live + 1,
-                table.live < i64::MAX,
-                table.live + 1 < table.keys.len(),
-                prefix_occupied(table.keys@, hi as int) < hi,
-                probe_gap(table.keys@, hi as int) == probe_gap(table.keys@, table.live + 1),
-                lo == 0,
-            decreases hi,
-        {
-            proof {
-                assert(prefix_occupied(table.keys@, hi as int)
-                    == prefix_occupied(table.keys@, hi - 1) + 1);
-                assert(hi > 1);
-            }""", """            invariant
-                0 <= lo < hi <= table.live + 1,
-                table.live < i64::MAX,
-                table.live + 1 < table.keys.len(),
-                lo == 0 || table.keys@[lo as int],
-                !table.keys@[hi as int],
-                probe_border(table.keys@, lo as int, hi as int)
-                    == probe_border(table.keys@, 0, probe_gap(table.keys@, table.live + 1)),
-            decreases hi - lo,
-        {"""):
-            if verus.count(annotation) != 1:
-                raise ValueError("review sparse table invariants")
-            verus = verus.replace("\n" + annotation, " {")
         dispatch = """    fn len(&self, id: usize) -> i64 {
         let table: &Table = &self.tables[id];
         if let Some(n) = table.contiguous_len() {
@@ -3430,14 +3355,14 @@ impl HostStrings {
         reset = """    pub(super) fn clear(&mut self) {
         *self = Self::new();
     }
-    pub(super) fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.live
     }"""
         empty = """    pub(super) fn new() -> Self {
         Self::default()
     }"""
         if (storage.count(reset) != 1 or storage.count(empty) != 1
-                or "#[derive(Default)]\npub(super) struct Table {" not in storage
+                or "#[derive(Default)]\npub(crate) struct Table {" not in storage
                 or "    live: usize," not in storage):
             raise ValueError("review sweep length and empty table projection")
         vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
@@ -4194,11 +4119,7 @@ impl HostStrings {
             || self.numeric_constant().is_some()
     }"""
         parser = (ROOT / "src/compiler.rs").read_text(encoding="utf8")
-        if (rust.count(deferred) != 1 or parser.count(literal) != 1
-                or rust.count("(Place::Local(r), Place::Index(table, key)) if r == table || r == key") != 1
-                or rust.count("(Place::Local(r), Place::Integer(table, key)) if r == table") != 1
-                or rust.count("(Place::Local(r), Place::Field(table, key)) if r == table") != 1
-                or rust.count("(Place::Upvalue(i), Place::Upfield(table, key)) if i == table") != 1):
+        if (rust.count(deferred) != 1 or parser.count(literal) != 1):
             raise ValueError("review indexed assignment conflict handling")
     if name == "upvalue_replacement":
         access = """            "debug.getupvalue" | "debug.setupvalue" => {
@@ -6591,7 +6512,7 @@ let method = method?;
                 raise ValueError(f"duplicate native field in {slot}")
         if "type Key = KeyRef<'static>;" not in vm:
             raise ValueError("stored table keys must own or borrow static bytes")
-        actual = re.findall(r"^enum KeyRef<'a> \{(.*?)^\}", vm, re.M | re.S)
+        actual = re.findall(r"^pub\(crate\) enum KeyRef<'a> \{(.*?)^\}", vm, re.M | re.S)
         model = re.findall(r"^    enum Key \{(.*?)^    \}", verus, re.M | re.S)
         if len(actual) != 1 or len(model) != 1:
             raise ValueError("expected one runtime and one modeled key enum")
@@ -6767,7 +6688,7 @@ let method = method?;
         stdlib = (ROOT / "src/stdlib.rs").read_text(encoding="utf8")
         byte_key = (ROOT / "src/byte_key.rs").read_text(encoding="utf8")
         actual_keys = re.findall(
-            r"^#\[derive\(Clone, Eq, PartialEq, Ord, PartialOrd, Hash\)\]\nenum KeyRef<'a> \{(.*?)^\}",
+            r"^#\[derive\(Clone, Eq, PartialEq, Ord, PartialOrd, Hash\)\]\npub\(crate\) enum KeyRef<'a> \{(.*?)^\}",
             vm, re.M | re.S,
         )
         projected_keys = re.findall(r"^enum NormalizedKey \{(.*?)^\}", verus, re.M | re.S)
@@ -6980,7 +6901,7 @@ let method = method?;
         growth::array_offset(*n)
     }
 
-    pub(super) fn contains_key(&self, key: &Key) -> bool {
+    pub(crate) fn contains_key(&self, key: &Key) -> bool {
         if self.live == 0 {
             return false;
         }
@@ -7016,7 +6937,7 @@ let method = method?;
         objects = (ROOT / "src/gc.rs").read_text(encoding="utf8")
         vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
         for kind in ("Key", "Value"):
-            variant = rf"^(?:pub )?enum {kind} \{{\n(.*?)^\}}$"
+            variant = rf"^(?:pub(?:\(crate\))? )?enum {kind} \{{\n(.*?)^\}}$"
             concrete = variant
             if kind == "Key":
                 # Lookups may borrow a shorter-lived key. The map and GC
@@ -8614,16 +8535,6 @@ fn primitive_math_with_mul(
         _ => return None,
     }))
 }"""
-    arithmetic_helper = """fn fetch_arithmetic(code: &[u32], pc: &mut usize) -> Result<Instruction> {
-    let helper = fetch_word(code, pc).ok_or("missing instruction")?;
-    if !matches!(
-        helper.opcode()?,
-        Opcode::Mmbin | Opcode::Mmbini | Opcode::Mmbink
-    ) {
-        return Err("arithmetic opcode missing metamethod instruction".into());
-    }
-    Ok(helper)
-}"""
     arithmetic_numeric = """pub(super) fn numeric_primitive(op: &str, a: &Value, b: &Value) -> bool {
     if matches!(op, "&" | "|" | "~" | "<<" | ">>") {
         integer_operand(a) && integer_operand(b)
@@ -8697,7 +8608,6 @@ fn primitive_math_with_mul(
     if (source.count(arithmetic_dispatch) != 1
             or source.count(arithmetic_names) != 1
             or source.count(arithmetic_fast_path) != 1
-            or source.count(arithmetic_helper) != 1
             or meta.count(arithmetic_numeric) != 1
             or ops.count(arithmetic_bitwise) != 1
             or ops.count(arithmetic_integer) != 1
@@ -8749,13 +8659,6 @@ fn primitive_math_with_mul(
                 }"""
     conditional_destination = """            Destination::Test(expected) if truth(&value) != expected => self.jump(1),
             Destination::Test(_) => self.next_jump(),"""
-    conditional_jump = """fn paired_jump(code: &[u32], pc: &mut usize) -> Result<()> {
-    let branch = fetch_word(code, pc).ok_or("missing instruction")?;
-    if branch.opcode()? != Opcode::Jmp {
-        return Err("expected conditional jump".into());
-    }
-    jump_pc(pc, code.len(), branch.sj())
-}"""
     conditional_frame = """    fn next_jump(&mut self) -> Result<()> {
         paired_jump(&self.function.proto.code, &mut self.pc)
     }
@@ -8804,7 +8707,6 @@ fn primitive_math_with_mul(
     stdlib = (ROOT / "src/stdlib.rs").read_text(encoding="utf8")
     if (source.count(conditional_dispatch) != 1
             or source.count(conditional_destination) != 1
-            or source.count(conditional_jump) != 1
             or source.count(conditional_frame) != 1
             or validate.count(conditional_validation) != 1
             or ops.count(conditional_equality) != 1
@@ -8832,13 +8734,6 @@ fn primitive_math_with_mul(
                         r.write(i, Value::Nil)?;
                     }
                 }"""
-    load_extra = """fn fetch_extra(code: &[u32], pc: &mut usize) -> Result<usize> {
-    let word = fetch_word(code, pc).ok_or("missing instruction")?;
-    if word.opcode()? != Opcode::Extraarg {
-        return Err("expected EXTRAARG".into());
-    }
-    Ok(word.ax())
-}"""
     load_frame_extra = """    fn extra(&mut self) -> Result<usize> {
         fetch_extra(&self.function.proto.code, &mut self.pc)
     }"""
@@ -8876,7 +8771,6 @@ fn primitive_math_with_mul(
             }
         }"""
     if (source.count(load_dispatch) != 1
-            or source.count(load_extra) != 1
             or source.count(load_frame_extra) != 1
             or source.count(load_pool) != 1
             or validate.count(load_validation) != 1):

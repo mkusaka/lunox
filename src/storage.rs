@@ -23,7 +23,7 @@ pub(super) enum Growth<'a> {
 }
 
 #[derive(Default)]
-pub(super) struct Table {
+pub(crate) struct Table {
     // Positive integer keys are implicit in the slot index.
     array: Vec<Value>,
     sparse: Vec<Entry>,
@@ -834,7 +834,7 @@ impl Table {
     pub(super) fn clear(&mut self) {
         *self = Self::new();
     }
-    pub(super) fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.live
     }
 
@@ -942,7 +942,7 @@ impl Table {
         growth::array_offset(*n)
     }
 
-    pub(super) fn contains_key(&self, key: &Key) -> bool {
+    pub(crate) fn contains_key(&self, key: &Key) -> bool {
         if self.live == 0 {
             return false;
         }

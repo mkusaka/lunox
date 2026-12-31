@@ -1,5 +1,6 @@
 //! Interpreter state, native libraries and Lua's adjustment of result lists.
 use crate::compiler::Block;
+use crate::kernels::border::sparse_border;
 #[cfg(all(feature = "c-host", target_os = "linux"))]
 use crate::kernels::host_stack::library_worker_limit;
 use crate::kernels::selection::{select_offset, selector_prefix, vararg_count, vararg_space};
@@ -63,10 +64,10 @@ mod byte_key;
 // Stored keys own their bytes or refer to static names. A read-only
 // lookup can reborrow the key type for the lifetime of an AST identifier.
 type ByteKey = byte_key::ByteKey<'static>;
-type Key = KeyRef<'static>;
+pub(crate) type Key = KeyRef<'static>;
 
 #[derive(Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
-enum KeyRef<'a> {
+pub(crate) enum KeyRef<'a> {
     Bool(bool),
     Int(i64),
     Float(u64),
@@ -162,7 +163,7 @@ mod interactive;
 #[path = "source_labels.rs"]
 mod source_labels;
 #[path = "storage.rs"]
-mod storage;
+pub(crate) mod storage;
 #[path = "test_memory.rs"]
 mod test_memory;
 use storage::Table;
@@ -495,25 +496,6 @@ fn dispatch_preserves_root_membership_across_transfers_and_retries() {
         caller || (!bound && before) || retry
     );
     assert!(!reuse);
-}
-
-fn sparse_border(table: &Table) -> i64 {
-    let mut lo = 0;
-    let mut hi = table.len() as i64 + 1;
-    // A sparse table can have a value at live_count + 1. Walk down
-    // to a guaranteed hole before searching for a border.
-    while table.contains_key(&Key::Int(hi)) {
-        hi -= 1;
-    }
-    while hi - lo > 1 {
-        let mid = lo + (hi - lo) / 2;
-        if table.contains_key(&Key::Int(mid)) {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-    }
-    lo
 }
 
 fn at(values: &[Value], i: usize) -> Value {
