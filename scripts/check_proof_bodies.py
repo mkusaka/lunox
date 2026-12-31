@@ -4349,11 +4349,20 @@ impl HostStrings {
                         self.emit(Op::Getupval, reg, id, 0)?;
                         return Ok(Place::Index(reg, self.operand(key, next)?));
                     }
-                    let key = self.operand(key, next)?;
-                    let reg = *next;
-                    self.register(reg)?;
-                    self.emit(Op::Getupval, reg, id, 0)?;
-                    *next += 1;"""
+                    let first = *next;
+                    let value = self.operand(key, next)?;
+                    let second = *next;
+                    self.register(second)?;
+                    *next += 1;
+                    // luaK_indexed places the table before a pending result.
+                    // Keep the operands and move only the destination.
+                    if Self::relocatable(key) {
+                        self.retarget(first, second)?;
+                        self.emit(Op::Getupval, first, id, 0)?;
+                        return Ok(Place::Index(first, second));
+                    }
+                    self.emit(Op::Getupval, second, id, 0)?;
+                    return Ok(Place::Index(second, value));"""
         literal = """    pub(crate) fn deferred_key(&self) -> bool {
         matches!(
             self,
@@ -4363,7 +4372,8 @@ impl HostStrings {
                 | Self::Float(_)
                 | Self::Bytes(_)
                 | Self::Var(_)
-        ) || self.numeric_constant().is_some()
+        ) || matches!(self, Self::Unary("not", value) if value.key_truth().is_some())
+            || self.numeric_constant().is_some()
     }"""
         parser = (ROOT / "src/compiler.rs").read_text(encoding="utf8")
         if (rust.count(deferred) != 1 or parser.count(literal) != 1

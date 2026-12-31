@@ -1112,18 +1112,74 @@ impl Generator<'_> {
                         self.emit(Op::Getupval, reg, id, 0)?;
                         return Ok(Place::Index(reg, self.operand(key, next)?));
                     }
-                    let key = self.operand(key, next)?;
-                    let reg = *next;
-                    self.register(reg)?;
-                    self.emit(Op::Getupval, reg, id, 0)?;
+                    let first = *next;
+                    let value = self.operand(key, next)?;
+                    let second = *next;
+                    self.register(second)?;
                     *next += 1;
-                    return Ok(Place::Index(reg, key));
+                    // luaK_indexed places the table before a pending result.
+                    // Keep the operands and move only the destination.
+                    if Self::relocatable(key) {
+                        self.retarget(first, second)?;
+                        self.emit(Op::Getupval, first, id, 0)?;
+                        return Ok(Place::Index(first, second));
+                    }
+                    self.emit(Op::Getupval, second, id, 0)?;
+                    return Ok(Place::Index(second, value));
                 }
                 let reg = self.operand(table, next)?;
                 Ok(Place::Index(reg, self.operand(key, next)?))
             }
             _ => Err("expected an assignment target".into()),
         }
+    }
+
+    // Expressions that lcode.c leaves in VRELOC: the last instruction has
+    // no fixed destination yet and no jump lands after it.
+    fn relocatable(expr: &Expr) -> bool {
+        match expr.fallthrough_operand() {
+            Expr::Index(..) | Expr::Vararg => true,
+            Expr::Unary("not", value) => !Self::jumps(value),
+            Expr::Unary(..) => true,
+            Expr::Binary(op, ..) => Self::arithmetic(op).is_some(),
+            Expr::Chain(_, steps) => steps
+                .last()
+                .is_some_and(|(op, _)| Self::arithmetic(op).is_some()),
+            _ => false,
+        }
+    }
+
+    fn jumps(expr: &Expr) -> bool {
+        let op = match expr.fallthrough_operand() {
+            Expr::Unary("not", value) => return Self::jumps(value),
+            Expr::Binary(op, ..) => op,
+            Expr::Chain(_, steps) => match steps.last() {
+                Some((op, _)) => op,
+                None => return false,
+            },
+            _ => return false,
+        };
+        *op != ".." && Self::arithmetic(op).is_none()
+    }
+
+    // An arithmetic instruction is followed by its metamethod fallback,
+    // which finds the destination in the instruction before it.
+    fn retarget(&mut self, from: usize, to: usize) -> Result<()> {
+        let word = self
+            .proto
+            .code
+            .iter_mut()
+            .rev()
+            .find(|word| {
+                !matches!(
+                    Instruction(**word).opcode(),
+                    Ok(Op::Mmbin | Op::Mmbini | Op::Mmbink)
+                )
+            })
+            .filter(|word| Instruction(**word).a() == from)
+            .ok_or("missing pending result")?;
+        *word = Instruction(*word).with_a(byte(to)?).0;
+        Ok(())
     }
 
     // Match lparser.c's check_conflict. Stores happen in reverse order, so
@@ -3762,6 +3818,83 @@ print(obj:sum(1),get():sum(2),obj:abcdefghijklmnopqrstuvwxyz0123456789abcdef(3),
         assert_eq!(
             accesses,
             ["SETI", "SETTABLE", "SETI", "SETTABLE", "GETI", "GETTABLE"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn captured_table_precedes_a_pending_key() -> Result<()> {
+        // Tail of each function body, as listed by luac 5.5.1. The fixed
+        // parameter is register 0 and the first temporary is register 1.
+        let pending = [
+            ("#t", vec![("GETUPVAL", 1), ("LEN", 2)]),
+            (
+                "#t+1",
+                vec![("GETUPVAL", 1), ("LEN", 1), ("ADDI", 2), ("MMBINI", 1)],
+            ),
+            ("p*3.5", vec![("MULK", 2), ("MMBINK", 0)]),
+            ("p+p", vec![("ADD", 2), ("MMBIN", 0)]),
+            (
+                "p+1-p",
+                vec![("ADDI", 1), ("MMBINI", 0), ("SUB", 2), ("MMBIN", 1)],
+            ),
+            ("(-p)", vec![("UNM", 2)]),
+            ("not p", vec![("NOT", 2)]),
+            ("p.x", vec![("GETFIELD", 2)]),
+            ("p[p]", vec![("GETTABLE", 2)]),
+            ("nil or -p", vec![("UNM", 2)]),
+        ];
+        let settled = [
+            ("p()", vec![("MOVE", 1), ("CALL", 1)]),
+            ("(p())", vec![("MOVE", 1), ("CALL", 1)]),
+            ("p..p", vec![("MOVE", 1), ("MOVE", 2), ("CONCAT", 1)]),
+            ("p and -p", vec![("TESTSET", 1), ("JMP", 0), ("UNM", 1)]),
+        ];
+        for (keys, table) in [(&pending[..], 1), (&settled[..], 2)] {
+            for (key, words) in keys {
+                for (body, access) in [
+                    (format!("t[{key}]=p"), vec![("SETTABLE", table)]),
+                    (format!("local x=t[{key}]"), vec![("GETTABLE", 1)]),
+                    (
+                        format!("t[{key}](p)"),
+                        vec![("GETTABLE", 1), ("MOVE", 2), ("CALL", 1)],
+                    ),
+                    (
+                        format!("t[{key}]:m()"),
+                        vec![("GETTABLE", 1), ("SELF", 1), ("CALL", 1)],
+                    ),
+                ] {
+                    let source = format!("local t; return function(p) {body} end");
+                    let proto = compile_chunk(source.as_bytes(), b"=pending")?;
+                    crate::validate::validate(&proto)?;
+                    let code = &proto.protos[0].code;
+                    let actual = code[..code.len() - 1]
+                        .iter()
+                        .map(|&w| Ok((Instruction(w).name()?, Instruction(w).a())))
+                        .collect::<Result<Vec<_>>>()?;
+                    let mut expected = words.clone();
+                    expected.push(("GETUPVAL", table));
+                    expected.extend(access);
+                    assert_eq!(actual, expected, "{source}");
+                    let access = Instruction(code[words.len() + 1]);
+                    let operands = if access.name()? == "SETTABLE" {
+                        (access.a(), access.b())
+                    } else {
+                        (access.b(), access.c())
+                    };
+                    assert_eq!(operands, (table, 3 - table), "{source}");
+                }
+            }
+        }
+        // The hidden vararg parameter occupies register 0.
+        let proto = compile_chunk(b"local t; return function(...) t[...]=1 end", b"=vararg")?;
+        assert_eq!(
+            proto.protos[0].code[1..4],
+            [
+                Instruction::abc("VARARG", 2, 0, 2, false)?.0,
+                Instruction::abc("GETUPVAL", 1, 0, 0, false)?.0,
+                Instruction::abc("SETTABLE", 1, 2, 0, true)?.0,
+            ]
         );
         Ok(())
     }

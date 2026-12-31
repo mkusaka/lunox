@@ -416,7 +416,8 @@ impl Expr {
                 | Self::Float(_)
                 | Self::Bytes(_)
                 | Self::Var(_)
-        ) || self.numeric_constant().is_some()
+        ) || matches!(self, Self::Unary("not", value) if value.key_truth().is_some())
+            || self.numeric_constant().is_some()
     }
 
     fn key_truth(&self) -> Option<bool> {
