@@ -1,10 +1,9 @@
 //! Snapshots from an explicit FileLoader. Writes require a separate callback.
 //! Lua handles are opaque userdata. The bytes and cursor stay private to this VM.
-use super::{Key, Lua, Rc, RefCell, Result, Value, Values, bytes, render};
+use super::{DeferredMap, Key, Lua, Rc, RefCell, Result, Value, Values, bytes, render};
 use crate::stdlib::{integer, numeric};
 use crate::writer::{FileChange, MAX_SIZE, Writer, failure};
 use std::cell::Cell;
-use std::collections::HashMap;
 
 /// A virtual command operation requested by the guest. Command bytes are
 /// untrusted. Hosts should match allowed commands explicitly.
@@ -220,13 +219,13 @@ pub(super) struct Readers {
     pub(super) file_metatable: Option<usize>,
     // Public luaL_Stream handles refer to the existing VM channels.
     #[cfg(feature = "c-host")]
-    pub(super) host_streams: HashMap<usize, usize>,
+    pub(super) host_streams: DeferredMap<usize, usize>,
     #[cfg(all(feature = "c-host", target_os = "linux"))]
-    pub(super) c_files: HashMap<usize, i64>,
+    pub(super) c_files: DeferredMap<usize, i64>,
     // Plain scripts need neither the shared cursor counters nor the
     // separately shared writer byte limit until quotas or files are used.
     usage: std::cell::OnceCell<Rc<Usage>>,
-    handles: HashMap<usize, Handle>,
+    handles: DeferredMap<usize, Handle>,
     stdin: Option<Handle>,
     pub(super) stdin_id: Option<usize>,
     pub(super) stderr_id: Option<usize>,
@@ -238,7 +237,7 @@ pub(super) struct Readers {
     commands: Option<Commands>,
     open_pipe: Option<OpenPipe>,
     virtual_sinks: bool,
-    environment: HashMap<Vec<u8>, Vec<u8>>,
+    environment: DeferredMap<Vec<u8>, Vec<u8>>,
     sequence: u64,
 }
 

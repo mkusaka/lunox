@@ -1,10 +1,25 @@
 //! Tree execution, lexical environments and Lua's adjustment of result lists.
 use crate::compiler::{Block, Expr, Stmt};
 use crate::ops::{binary, render, truth, unary};
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
-
+use std::hash::{BuildHasher, RandomState};
 use std::rc::Rc;
+
+// Empty VM metadata maps need no entropy until they actually hash a key.
+#[derive(Clone, Default)]
+struct DeferredSeed(OnceCell<RandomState>);
+
+impl BuildHasher for DeferredSeed {
+    type Hasher = <RandomState as BuildHasher>::Hasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        self.0.get_or_init(RandomState::new).build_hasher()
+    }
+}
+
+type DeferredMap<K, V> = HashMap<K, V, DeferredSeed>;
 
 // Lua 5.5 LUAI_MAXCCALLS. Protected calls and handler retries consume
 // native frames even when the register VM stores them on the heap.
@@ -855,15 +870,15 @@ pub struct Lua {
     metatables: std::cell::LazyCell<HashMap<usize, usize>>,
     primitive_metatables: [Option<usize>; 7],
     functions: Vec<Option<Rc<Closure>>>,
-    callbacks: HashMap<usize, Callback>,
+    callbacks: DeferredMap<usize, Callback>,
     api_ids: Option<Box<test_api::Identities>>,
-    api_closures: HashMap<usize, bool>,
+    api_closures: DeferredMap<usize, bool>,
     test_dispatch: Option<&'static test_api::Dispatch>,
-    callback_slots: HashMap<usize, Vec<Slot>>,
+    callback_slots: DeferredMap<usize, Vec<Slot>>,
     // The C host owns distinct exposed streams. The ordinary VM only
     // needs its simulation stream when a random function first runs.
     random: Option<crate::random::Random>,
-    byte_functions: HashMap<usize, Rc<bytevm::ByteFn>>,
+    byte_functions: DeferredMap<usize, Rc<bytevm::ByteFn>>,
     exported: std::collections::BTreeSet<gc::Object>,
     free_tables: Vec<usize>,
     free_functions: Vec<usize>,
@@ -948,13 +963,13 @@ impl Lua {
             metatables: std::cell::LazyCell::new(|| HashMap::from(STREAMS)),
             primitive_metatables,
             functions: Vec::new(),
-            callbacks: HashMap::new(),
+            callbacks: DeferredMap::default(),
             api_ids: None,
-            api_closures: HashMap::new(),
+            api_closures: DeferredMap::default(),
             test_dispatch: None,
-            callback_slots: HashMap::new(),
+            callback_slots: DeferredMap::default(),
             random: None,
-            byte_functions: HashMap::new(),
+            byte_functions: DeferredMap::default(),
             exported: Default::default(),
             free_tables: Vec::new(),
             free_functions: Vec::new(),
@@ -6134,6 +6149,16 @@ print(temps())
                 assert_eq!(TableSlot::force(slot).len() == 0, empty, "slot {id}");
             }
         }
+    }
+
+    #[test]
+    fn metadata_map_seeds_only_when_it_hashes() {
+        let mut metadata = DeferredMap::default();
+        assert!(!metadata.contains_key(&10));
+        assert!(metadata.hasher().0.get().is_none());
+        metadata.insert(10, "entry");
+        assert!(metadata.hasher().0.get().is_some());
+        assert_eq!(metadata.clone().remove(&10), Some("entry"));
     }
 
     #[test]
