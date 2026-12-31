@@ -196,7 +196,8 @@ pub(crate) open spec fn step(m:Machine,e:Event) -> Option<Machine> {
                     Report::ClosedSelf(k) => restart(next,k),
                 })
             } else {None},
-        Event::CloseSelf => if m.phase is Running {
+        // A message handler runs while the error is still being raised.
+        Event::CloseSelf => if m.phase is Running || m.phase is Raising {
             Some(Machine{phase:Phase::Resetting(None),..m})
         } else {None},
         Event::Reset(shutdown) => if !parked(m.phase) {None} else {

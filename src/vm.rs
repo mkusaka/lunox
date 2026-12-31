@@ -1775,6 +1775,13 @@ impl Lua {
                 && outcome
                     .as_ref()
                     .is_err_and(|message| self.prepare_close_error(message));
+            if self.leaves_closers() {
+                // The message handler closed the coroutine before this
+                // target could run.
+                let slots = remaining.map(C::into_slot).chain([target.into_slot()]);
+                self.threads.retain_closers(slots.collect());
+                break;
+            }
             // xpcall can still edit the failing frame. After that handler
             // returns, separate the remaining stack slots from upvalues
             // before the first error closer can change any captures.
@@ -1936,6 +1943,9 @@ impl Lua {
             return Ok(vec![Value::Nil, self.command_reader_error(message)?]);
         }
         self.prepare_close_error(&message);
+        if self.threads.closing_self() {
+            return Err(message);
+        }
         let error = self.take_protected_error(&message);
         if let Some(trace) = &mut self.debug_state.failed {
             trace.truncate(trace_len);
@@ -3035,7 +3045,11 @@ impl Lua {
                 } else {
                     self.take_protected_error(&msg)
                 };
-                Ok(vec![Value::Bool(false), handled])
+                if self.threads.closing_self() {
+                    Err(msg)
+                } else {
+                    Ok(vec![Value::Bool(false), handled])
+                }
             }
             Ok(mut values) => {
                 let success = if caller.is_some() && !self.debug_state.hook_enabled {

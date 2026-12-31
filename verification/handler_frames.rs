@@ -1222,6 +1222,9 @@ verus! {
 //         self.retry_handler(handler, slot, &message)
 //     });
 //     self.native_depth = outer;
+//     if self.threads.closing_self() {
+//         return Err(message);
+//     }
 // }
 // // lua_resume catches the throw outside the native calls. The
 // // message handler saw the failing depth, while recovery runs

@@ -5971,6 +5971,8 @@ impl ProtectedHandler {
                     result = Self::protected_error(super::at(&results, 0));
                     break;
                 }
+                // The callers go on to the reset. Nobody handles this error.
+                Err(_) if self.threads.closing_self() => break,
                 Err(msg) => {
                     // Root the live cells, not the original argument. The
                     // handler may have overwritten its parameter before failing.
