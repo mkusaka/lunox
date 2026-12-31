@@ -369,7 +369,7 @@ fn transformed_strings_match_ordinary_storage_accounting() -> Result<(), String>
 #[test]
 fn string_transforms_keep_weak_reachability_and_collection_schedule() -> Result<(), String> {
     for count in [1050, 1079, 2115, 4095] {
-        compare(&format!(
+        let source = format!(
             r#"
             local s = 'Abc'
             local alias = s
@@ -389,6 +389,10 @@ fn string_transforms_keep_weak_reachability_and_collection_schedule() -> Result<
             assert(weak[1]==nil)
             return s,n
         "#
+        );
+        compare(&source)?;
+        compare(&format!(
+            "return load(string.dump(function() {source} end))()"
         ))?;
     }
     Ok(())

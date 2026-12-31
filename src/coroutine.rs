@@ -1551,6 +1551,8 @@ impl Lua {
                                         | "print"
                                         | "tostring"
                                         | "ipairsaux"
+                                        | "math.min"
+                                        | "math.max"
                                 ) | Value::Function(_)
                             )
                             && let Some(Activation::Lua(caller)) = stack.last()
@@ -1661,6 +1663,7 @@ impl Lua {
                         {
                             self.native_depth -= 1;
                         }
+                        self.collector.charge_result(&values);
                         frame.accept(values)?;
                     }
                     Some(Activation::Substitution(frame)) => {
