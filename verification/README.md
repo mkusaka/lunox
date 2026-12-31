@@ -5172,6 +5172,23 @@ native calls balance their own charges, and any outstanding
 protection or close charge is accounted for separately. Parked
 activations precede newly charged activations.
 
+## Collector transitions
+
+`collector_safe` in `verification/reachability.rs` composes the mark, sweep
+slices, allocation, stores, registration, the finalizer batch (offer, call,
+defer, drop) and mode switches. Over any run from a safe state, a sweep slice
+releases nothing that the program or a running batch can reach, and no
+registration is called twice. This is a model: `System` and each step
+predicate are stated in Verus, not executed. `collected_is_mark` derives the
+mark step from what `collect` ensures; the sweep, allocation and registration
+steps restate `sweep_slice`, `take_slot`, `offer` and `run_batch` without a
+lemma that derives them. It assumes that no mark runs while the sweep list or
+a batch is nonempty (the `finalizers.busy` guards and the drain in
+`gc_step`, `collect_live` and `control_gc`), and that running code can root
+and link only what it can reach, what a batch hands it or what it allocated.
+The host's stepped sweep (`host_gc_step`) reorders the list and is covered
+only as far as its reordering keeps the same entries.
+
 ## Refused allocations
 
 `verus --crate-type lib verification/refusal.rs` proves `staged` and `offer`

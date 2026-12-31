@@ -4,6 +4,7 @@
 #![feature(proc_macro_hygiene)]
 use std::collections::{BTreeMap, BTreeSet};
 use vstd::laws_cmp::{obeys_cmp, obeys_cmp_concrete_eq};
+use vstd::multiset::Multiset;
 use vstd::prelude::*;
 use vstd::std_specs::btree::{borrowed_key_ordering_matches, btree_map_inv, btree_set_inv};
 
@@ -1410,4 +1411,565 @@ proof fn deferred_survive<H:Graph>(before:&H,after:&H,marked:Set<Object>,dead:Se
     assert(roots(before).contains(x));
     reachable_least(graph(before,roots(before)));
 }
+
+// The collector over a sequence of its transitions. This is a model: each
+// step states what the named kernels ensure and what the runtime around them
+// is assumed to do. collected_is_mark ties the mark step to collect.
+
+// An object and the number of one registration of it.
+type Registration = (usize,nat);
+
+struct System {
+    // The roots are those the running program has: every lane but the old set.
+    heap: Heap<Object>,
+    old_set: Set<Object>,
+    // The sweep list and the free lists.
+    work: Seq<Object>,
+    free_tables: Seq<usize>,
+    free_functions: Seq<usize>,
+    // Sizes of the two arenas.
+    tables: usize,
+    functions: usize,
+    // Registrations: live, on the deferred lane, in a running batch, run.
+    registered: Seq<Registration>,
+    deferred: Seq<Registration>,
+    batch: Seq<Registration>,
+    called: Seq<Registration>,
+    next: nat,
+}
+
+spec fn objects(regs:Seq<Registration>) -> ISet<Object> {
+    ISet::new(|x:Object| exists |i:int| 0<=i<regs.len() && x==Object::Table((#[trigger] regs[i]).0))
+}
+
+// What nothing may free: the program's roots and a running batch.
+spec fn held(s:System) -> Heap<Object> {
+    Heap { roots: s.heap.roots.union(objects(s.batch)), edges: s.heap.edges,
+           weak_keys: s.heap.weak_keys }
+}
+
+spec fn registrations(s:System) -> Multiset<Registration> {
+    s.registered.to_multiset().add(s.deferred.to_multiset())
+        .add(s.batch.to_multiset()).add(s.called.to_multiset())
+}
+
+spec fn safe(s:System) -> bool {
+    &&& forall |x:Object| #[trigger] s.work.contains(x)
+            ==> !reachable(held(s)).contains(x) && in_arena(s.tables,s.functions,x) && !(x is Thread)
+    &&& forall |x:Object| #[trigger] objects(s.deferred).contains(x) ==> s.heap.roots.contains(x)
+    &&& apart(s.work,s.free_tables,s.free_functions)
+    &&& forall |r:Registration| #[trigger] registrations(s).count(r)<=1
+            && (r.1>=s.next ==> registrations(s).count(r)==0)
+}
+
+spec fn same_lists(a:System,b:System) -> bool {
+    &&& b.registered==a.registered &&& b.deferred==a.deferred &&& b.batch==a.batch
+    &&& b.called==a.called &&& b.next==a.next
+}
+
+spec fn same_slots(a:System,b:System) -> bool {
+    &&& b.work==a.work &&& b.free_tables==a.free_tables &&& b.free_functions==a.free_functions
+    &&& b.tables==a.tables &&& b.functions==a.functions
+}
+
+// A step that only removes roots and edges.
+spec fn shrinks(a:Heap<Object>,b:Heap<Object>) -> bool {
+    &&& b.roots.subset_of(a.roots) &&& b.edges.subset_of(a.edges)
+    &&& b.weak_keys.subset_of(a.weak_keys)
+}
+
+spec fn lanes(s:System,minor:bool) -> Heap<Object> {
+    Heap { roots: if minor { s.heap.roots.union(ISet::new(|x:Object| s.old_set.contains(x))) }
+                  else { s.heap.roots },
+           edges: s.heap.edges, weak_keys: s.heap.weak_keys }
+}
+
+spec fn reached(s:System,minor:bool) -> spec_fn(Registration) -> bool {
+    |r:Registration| reachable(lanes(s,minor)).contains(Object::Table(r.0))
+}
+
+spec fn unreached(s:System,minor:bool) -> spec_fn(Registration) -> bool {
+    |r:Registration| !reachable(lanes(s,minor)).contains(Object::Table(r.0))
+}
+
+// The marks of the whole atomic mark, resurrection included.
+spec fn resurrecting(s:System,minor:bool,dead:Seq<Registration>) -> Heap<Object> {
+    let h=lanes(s,minor);
+    Heap { roots: h.roots.union(objects(dead)), edges: h.edges, weak_keys: h.weak_keys }
+}
+
+// One atomic mark, as collect ensures it, followed by the sweep list.
+spec fn marking(a:System,b:System,minor:bool,full:bool,generational:bool,marks:Set<Object>) -> bool {
+    let dead=a.registered.filter(unreached(a,minor));
+    &&& a.work.len()==0
+    &&& a.batch.len()==0
+    &&& forall |x:Object| #[trigger] marks.contains(x)
+            == reachable(resurrecting(a,minor,dead)).contains(x)
+    &&& b.work==victims(a.tables,
+            excluded(a.free_tables,a.free_functions,Seq::empty()).union(marks),
+            (a.tables+a.functions) as int)
+    &&& a.tables+a.functions<=usize::MAX
+    &&& b.free_tables==a.free_tables && b.free_functions==a.free_functions
+    &&& b.tables==a.tables && b.functions==a.functions
+    &&& b.registered==a.registered.filter(reached(a,minor))
+    &&& b.deferred==dead+a.deferred
+    &&& b.batch==a.batch && b.called==a.called && b.next==a.next
+    &&& b.heap.roots==a.heap.roots.union(objects(dead))
+    &&& b.heap.edges.subset_of(a.heap.edges) && b.heap.weak_keys.subset_of(a.heap.weak_keys)
+    // age_marks, on the first mark.
+    &&& if !full && generational {
+            forall |x:Object| #[trigger] b.old_set.contains(x)
+                == reachable(lanes(a,minor)).contains(x)
+        } else {
+            b.old_set==Set::<Object>::empty()
+        }
+}
+
+// sweep_slice: the entries from left on are released, last first.
+spec fn sweeping(a:System,b:System,left:int) -> bool {
+    &&& 0<=left<=a.work.len()
+    &&& b.work==a.work.take(left)
+    &&& b.free_tables==tables_after(a.free_tables,a.work,left)
+    &&& b.free_functions==functions_after(a.free_functions,a.work,left)
+    &&& b.tables==a.tables && b.functions==a.functions
+    &&& shrinks(a.heap,b.heap) && b.heap.roots==a.heap.roots
+    &&& b.old_set==a.old_set
+    &&& same_lists(a,b)
+}
+
+// A free-list slot, as take_slot returns it, or a new one of a grown arena.
+spec fn allocated(a:System,b:System,x:Object) -> bool {
+    match x {
+        Object::Table(id) => a.free_tables.len()>0 && id==a.free_tables.last()
+                && b.free_tables==a.free_tables.drop_last() && b.free_functions==a.free_functions
+                && b.tables==a.tables && b.functions==a.functions
+            || id>=a.tables && b.tables>id && b.functions==a.functions
+                && b.free_tables==a.free_tables && b.free_functions==a.free_functions,
+        Object::Function(id) => a.free_functions.len()>0 && id==a.free_functions.last()
+                && b.free_functions==a.free_functions.drop_last() && b.free_tables==a.free_tables
+                && b.tables==a.tables && b.functions==a.functions
+            || id>=a.functions && b.functions>id && b.tables==a.tables
+                && b.free_tables==a.free_tables && b.free_functions==a.free_functions,
+        Object::Thread(_) => b.tables==a.tables && b.functions==a.functions
+                && b.free_tables==a.free_tables && b.free_functions==a.free_functions,
+    }
+}
+
+// The running program, a finalizer included. It can root and link only what
+// it could reach, what a running batch hands it, or what it has allocated.
+spec fn linking(a:System,b:System,fresh:ISet<Object>) -> bool {
+    let known=reachable(held(a)).union(fresh);
+    &&& forall |x:Object| #[trigger] held(b).roots.contains(x) ==> known.contains(x)
+    &&& forall |u:Object,v:Object| #[trigger] b.heap.edges.contains((u,v)) && known.contains(u)
+            ==> known.contains(v)
+    &&& forall |u:Object,k:Object,v:Object| #[trigger] b.heap.weak_keys.contains((u,k,v))
+            && known.contains(u) && known.contains(k) ==> known.contains(v)
+    // A store cannot drop a registered batch from the deferred lane.
+    &&& forall |x:Object| #[trigger] objects(a.deferred).contains(x) ==> b.heap.roots.contains(x)
+    &&& b.work==a.work && b.old_set==a.old_set
+    &&& same_lists(a,b)
+}
+
+spec fn mutating(a:System,b:System) -> bool {
+    &&& linking(a,b,ISet::empty())
+    &&& same_slots(a,b)
+}
+
+spec fn allocating(a:System,b:System,x:Object) -> bool {
+    &&& linking(a,b,ISet::empty().insert(x))
+    &&& allocated(a,b,x)
+}
+
+// setmetatable with __gc.
+spec fn registering(a:System,b:System,id:usize) -> bool {
+    &&& b.registered==a.registered.push((id,a.next)) && b.next==a.next+1
+    &&& b.deferred==a.deferred && b.batch==a.batch && b.called==a.called
+    &&& b.heap==a.heap && b.old_set==a.old_set && same_slots(a,b)
+}
+
+// offer accepted: the batch leaves the deferred lane. A refusal changes
+// nothing, which is the mutate step that changes nothing.
+spec fn offering(a:System,b:System) -> bool {
+    &&& a.batch.len()==0
+    &&& b.batch==a.deferred && b.deferred.len()==0
+    &&& b.registered==a.registered && b.called==a.called && b.next==a.next
+    &&& shrinks(a.heap,b.heap) && b.old_set==a.old_set && same_slots(a,b)
+}
+
+// run_batch pops one registration and passes its object to __gc.
+spec fn calling(a:System,b:System) -> bool {
+    &&& a.batch.len()>0
+    &&& b.batch==a.batch.drop_last() && b.called==a.called.push(a.batch.last())
+    &&& b.registered==a.registered && b.deferred==a.deferred && b.next==a.next
+    &&& b.heap.roots==a.heap.roots.insert(Object::Table(a.batch.last().0))
+    &&& b.heap.edges==a.heap.edges && b.heap.weak_keys==a.heap.weak_keys
+    &&& b.old_set==a.old_set && same_slots(a,b)
+}
+
+// An interrupted batch is deferred again.
+spec fn deferring(a:System,b:System) -> bool {
+    &&& b.deferred==a.deferred+a.batch && b.batch.len()==0
+    &&& b.registered==a.registered && b.called==a.called && b.next==a.next
+    &&& b.heap.roots==a.heap.roots.union(objects(a.batch))
+    &&& b.heap.edges==a.heap.edges && b.heap.weak_keys==a.heap.weak_keys
+    &&& b.old_set==a.old_set && same_slots(a,b)
+}
+
+// An exit request drops the rest of a batch.
+spec fn dropping(a:System,b:System) -> bool {
+    &&& b.batch.len()==0
+    &&& b.registered==a.registered && b.deferred==a.deferred && b.called==a.called && b.next==a.next
+    &&& shrinks(a.heap,b.heap) && b.old_set==a.old_set && same_slots(a,b)
+    // The deferred lane stays.
+    &&& forall |x:Object| #[trigger] objects(a.deferred).contains(x) ==> b.heap.roots.contains(x)
+}
+
+// A mode switch drains the sweep first and empties the old set.
+spec fn switching(a:System,b:System) -> bool {
+    &&& a.work.len()==0
+    &&& b.old_set==Set::<Object>::empty()
+    &&& b.heap==a.heap && same_slots(a,b) && same_lists(a,b)
+}
+
+enum Transition {
+    Mark { minor:bool, full:bool, generational:bool, marks:Set<Object> },
+    Sweep { left:int },
+    Mutate,
+    Allocate { object:Object },
+    Register { id:usize },
+    Offer,
+    Call,
+    Defer,
+    Drop,
+    Switch,
+}
+
+spec fn transition(a:System,b:System,t:Transition) -> bool {
+    match t {
+        Transition::Mark { minor,full,generational,marks } => marking(a,b,minor,full,generational,marks),
+        Transition::Sweep { left } => sweeping(a,b,left),
+        Transition::Mutate => mutating(a,b),
+        Transition::Allocate { object } => allocating(a,b,object),
+        Transition::Register { id } => registering(a,b,id),
+        Transition::Offer => offering(a,b),
+        Transition::Call => calling(a,b),
+        Transition::Defer => deferring(a,b),
+        Transition::Drop => dropping(a,b),
+        Transition::Switch => switching(a,b),
+    }
+}
+
+// Fewer roots and edges reach no more.
+proof fn reaches_less(a:Heap<Object>,b:Heap<Object>)
+    requires b.roots.subset_of(reachable(a)), b.edges.subset_of(a.edges),
+        b.weak_keys.subset_of(a.weak_keys),
+    ensures reachable(b).subset_of(reachable(a)),
+{
+    reachable_least(a);
+    reachable_least(b);
+    assert(closed(b,reachable(a)));
+}
+
+proof fn roots_reached(h:Heap<Object>)
+    ensures h.roots.subset_of(reachable(h)),
+{
+    reachable_least(h);
+}
+
+proof fn split_count(s:Seq<Registration>,keep:spec_fn(Registration)->bool,gone:spec_fn(Registration)->bool,
+                     r:Registration)
+    requires forall |x:Registration| #[trigger] gone(x)==!keep(x),
+    ensures s.filter(keep).to_multiset().count(r)+s.filter(gone).to_multiset().count(r)
+        ==s.to_multiset().count(r),
+    decreases s.len(),
+{
+    broadcast use vstd::seq_lib::group_to_multiset_ensures;
+    reveal(Seq::filter);
+    if s.len()>0 {
+        split_count(s.drop_last(),keep,gone,r);
+        assert(s =~= s.drop_last().push(s.last()));
+        assert(gone(s.last())==!keep(s.last()));
+    }
+}
+
+proof fn joined_objects(a:Seq<Registration>,b:Seq<Registration>,x:Object)
+    ensures objects(a+b).contains(x)==(objects(a).contains(x) || objects(b).contains(x)),
+{
+    let c=a+b;
+    if objects(a).contains(x) {
+        let i=choose |i:int| 0<=i<a.len() && x==Object::Table((#[trigger] a[i]).0);
+        assert(c[i]==a[i]);
+    }
+    if objects(b).contains(x) {
+        let i=choose |i:int| 0<=i<b.len() && x==Object::Table((#[trigger] b[i]).0);
+        assert(c[a.len()+i]==b[i]);
+    }
+    if objects(c).contains(x) {
+        let i=choose |i:int| 0<=i<c.len() && x==Object::Table((#[trigger] c[i]).0);
+        if i<a.len() { assert(c[i]==a[i]); } else { assert(c[i]==b[i-a.len()]); }
+    }
+}
+
+proof fn counted(a:System,b:System)
+    requires safe(a), a.next<=b.next,
+        forall |r:Registration| #[trigger] registrations(b).count(r)<=registrations(a).count(r),
+    ensures forall |r:Registration| #[trigger] registrations(b).count(r)<=1
+        && (r.1>=b.next ==> registrations(b).count(r)==0),
+{
+    assert forall |r:Registration| #[trigger] registrations(b).count(r)<=1
+        && (r.1>=b.next ==> registrations(b).count(r)==0) by {
+        assert(registrations(a).count(r)<=1);
+    }
+}
+
+// Releasing what a sweep slice releases touches nothing held.
+proof fn step_safe(a:System,b:System,t:Transition)
+    requires safe(a), transition(a,b,t),
+    ensures safe(b),
+        t matches Transition::Sweep { left } ==> forall |x:Object|
+            #[trigger] a.work.skip(left).contains(x) ==> !reachable(held(a)).contains(x),
+{
+    broadcast use vstd::seq_lib::group_to_multiset_ensures;
+    match t {
+        Transition::Mark { minor,full,generational,marks } => {
+            let dead=a.registered.filter(unreached(a,minor));
+            let all=resurrecting(a,minor,dead);
+            let out=excluded(a.free_tables,a.free_functions,Seq::empty()).union(marks);
+            let arena=a.tables+a.functions;
+            victims_exact(a.tables,out,arena as int);
+            listed_apart(a.tables,arena as usize,a.free_tables,a.free_functions,marks);
+            assert(objects(a.batch) =~= ISet::<Object>::empty());
+            assert(held(b).roots.subset_of(all.roots));
+            roots_reached(all);
+            reaches_less(all,held(b));
+            assert forall |x:Object| #[trigger] b.work.contains(x)
+                implies !reachable(held(b)).contains(x) && in_arena(b.tables,b.functions,x) && !(x is Thread) by {
+                assert(!out.contains(x));
+                assert(!marks.contains(x));
+            }
+            assert forall |x:Object| #[trigger] objects(b.deferred).contains(x)
+                implies b.heap.roots.contains(x) by {
+                joined_objects(dead,a.deferred,x);
+            }
+            assert forall |r:Registration| #[trigger] registrations(b).count(r)
+                <=registrations(a).count(r) by {
+                split_count(a.registered,reached(a,minor),unreached(a,minor),r);
+                vstd::seq_lib::lemma_multiset_commutative(dead,a.deferred);
+            }
+            counted(a,b);
+        }
+        Transition::Sweep { left } => {
+            sweep_apart(a.work,a.free_tables,a.free_functions,left);
+            assert(held(b).roots =~= held(a).roots);
+            roots_reached(held(a));
+            reaches_less(held(a),held(b));
+            assert forall |x:Object| #[trigger] b.work.contains(x)
+                implies !reachable(held(b)).contains(x) && in_arena(b.tables,b.functions,x) && !(x is Thread) by {
+                let j=b.work.index_of(x);
+                assert(a.work[j]==x);
+                assert(a.work.contains(x));
+            }
+            assert forall |x:Object| #[trigger] a.work.skip(left).contains(x)
+                implies !reachable(held(a)).contains(x) by {
+                let j=a.work.skip(left).index_of(x);
+                assert(a.work[left+j]==x);
+                assert(a.work.contains(x));
+            }
+            assert(registrations(b)==registrations(a));
+        }
+        Transition::Mutate => { linking_safe(a,b,ISet::empty()); }
+        Transition::Allocate { object } => {
+            let fresh=ISet::<Object>::empty().insert(object);
+            reused_kept(a.work,a.free_tables,a.free_functions);
+            assert(!a.work.contains(object)) by {
+                if a.work.contains(object) { assert(in_arena(a.tables,a.functions,object)); }
+            }
+            assert forall |x:Object| #[trigger] fresh.contains(x) implies !a.work.contains(x) by {
+                assert(x==object);
+            }
+            linking_safe(a,b,fresh);
+        }
+        Transition::Register { id } => {
+            assert forall |r:Registration| #[trigger] registrations(b).count(r)<=1
+                && (r.1>=b.next ==> registrations(b).count(r)==0) by {
+                assert(registrations(a).count(r)<=1);
+                if r==(id,a.next) { assert(r.1>=a.next); }
+            }
+        }
+        Transition::Offer => {
+            assert(objects(a.batch) =~= ISet::<Object>::empty());
+            assert(held(b).roots.subset_of(held(a).roots));
+            shrunk_safe(a,b);
+            assert(objects(b.deferred) =~= ISet::<Object>::empty());
+            assert(a.batch.to_multiset() =~= Multiset::empty());
+            assert(b.deferred.to_multiset() =~= Multiset::empty());
+            counted(a,b);
+        }
+        Transition::Call => {
+            let last=a.batch.last();
+            let x=Object::Table(last.0);
+            assert(a.batch[a.batch.len()-1]==last);
+            assert(objects(a.batch).contains(x));
+            assert forall |y:Object| #[trigger] held(b).roots.contains(y)
+                implies held(a).roots.contains(y) by {
+                if objects(b.batch).contains(y) {
+                    let i=choose |i:int| 0<=i<b.batch.len() && y==Object::Table((#[trigger] b.batch[i]).0);
+                    assert(a.batch[i]==b.batch[i]);
+                }
+            }
+            shrunk_safe(a,b);
+            assert(a.batch =~= b.batch.push(last));
+            counted(a,b);
+        }
+        Transition::Defer => {
+            assert(held(b).roots.subset_of(held(a).roots));
+            shrunk_safe(a,b);
+            assert forall |y:Object| #[trigger] objects(b.deferred).contains(y)
+                implies b.heap.roots.contains(y) by {
+                joined_objects(a.deferred,a.batch,y);
+            }
+            vstd::seq_lib::lemma_multiset_commutative(a.deferred,a.batch);
+            assert(b.batch.to_multiset() =~= Multiset::empty());
+            assert(registrations(b) =~= registrations(a));
+        }
+        Transition::Drop => {
+            assert(objects(b.batch) =~= ISet::<Object>::empty());
+            assert(held(b).roots.subset_of(held(a).roots));
+            shrunk_safe(a,b);
+            assert(b.batch.to_multiset() =~= Multiset::empty());
+            counted(a,b);
+        }
+        Transition::Switch => { assert(registrations(b)==registrations(a)); }
+    }
+}
+
+// The heap half of safety for a step that reaches no new root or edge.
+proof fn shrunk_safe(a:System,b:System)
+    requires safe(a), same_slots(a,b), held(b).roots.subset_of(held(a).roots),
+        b.heap.edges.subset_of(a.heap.edges), b.heap.weak_keys.subset_of(a.heap.weak_keys),
+    ensures
+        forall |x:Object| #[trigger] b.work.contains(x)
+            ==> !reachable(held(b)).contains(x) && in_arena(b.tables,b.functions,x)
+                && !(x is Thread),
+        apart(b.work,b.free_tables,b.free_functions),
+{
+    roots_reached(held(a));
+    reaches_less(held(a),held(b));
+}
+
+proof fn linking_safe(a:System,b:System,fresh:ISet<Object>)
+    requires safe(a), linking(a,b,fresh),
+        forall |x:Object| #[trigger] fresh.contains(x) ==> !a.work.contains(x),
+        b.tables>=a.tables, b.functions>=a.functions,
+        apart(a.work,b.free_tables,b.free_functions),
+    ensures safe(b),
+{
+    let known=reachable(held(a)).union(fresh);
+    reachable_least(held(b));
+    reachable_least(held(a));
+    assert(closed(held(b),known));
+    assert(reachable(held(b)).subset_of(known));
+    assert(registrations(b)==registrations(a));
+}
+
+proof fn run_safe(run:Seq<System>,steps:Seq<Transition>,i:int)
+    requires
+        run.len()==steps.len()+1, safe(run[0]), 0<=i<=steps.len(),
+        forall |j:int| 0<=j<steps.len() ==> transition(run[j],run[j+1],#[trigger] steps[j]),
+    ensures safe(run[i]),
+    decreases i,
+{
+    if i>0 {
+        run_safe(run,steps,i-1);
+        assert(transition(run[i-1],run[i],steps[i-1]));
+        step_safe(run[i-1],run[i],steps[i-1]);
+    }
+}
+
+// Every state of a run from a safe one is safe: no sweep slice releases an
+// object the program or a running batch can reach, and no registration is
+// called twice.
+proof fn collector_safe(run:Seq<System>,steps:Seq<Transition>,i:int)
+    requires
+        run.len()==steps.len()+1, safe(run[0]), 0<=i<=steps.len(),
+        forall |j:int| 0<=j<steps.len() ==> transition(run[j],run[j+1],#[trigger] steps[j]),
+    ensures
+        safe(run[i]),
+        run[i].called.no_duplicates(),
+        i<steps.len() ==> (steps[i] matches Transition::Sweep { left } ==> forall |x:Object|
+            #[trigger] run[i].work.skip(left).contains(x) ==> !reachable(held(run[i])).contains(x)),
+{
+    broadcast use vstd::seq_lib::group_to_multiset_ensures;
+    run_safe(run,steps,i);
+    if i<steps.len() {
+        step_safe(run[i],run[i+1],steps[i]);
+    }
+    assert forall |r:Registration| #[trigger] run[i].called.to_multiset().contains(r)
+        implies run[i].called.to_multiset().count(r)==1 by {
+        assert(registrations(run[i]).count(r)<=1);
+    }
+    run[i].called.lemma_multiset_has_no_duplicates_conv();
+}
+
+// The mark step is what collect ensures, for a heap whose lanes are those of
+// a, with the old set as the last of them in a minor cycle.
+proof fn collected_is_mark<H:Graph>(before:&H,after:&H,marked:Set<Object>,dead:Seq<usize>,
+                                   s:System,minor:bool,regs:Seq<Registration>)
+    requires
+        collected(before,after,marked,dead),
+        graph(before,roots(before))==lanes(s,minor),
+        regs==s.registered,
+        before.registered()==regs.map_values(|r:Registration| r.0),
+    ensures
+        dead==regs.filter(unreached(s,minor)).map_values(|r:Registration| r.0),
+        after.registered()==regs.filter(reached(s,minor)).map_values(|r:Registration| r.0),
+        forall |x:Object| #[trigger] marked.contains(x)
+            == reachable(resurrecting(s,minor,regs.filter(unreached(s,minor)))).contains(x),
+{
+    let id=|r:Registration| r.0;
+    let gone=unreached(s,minor);
+    let live=reachable(graph(before,roots(before)));
+    map_filter(regs,id,gone,|id:usize| !live.contains(Object::Table(id)));
+    map_filter(regs,id,reached(s,minor),|id:usize| live.contains(Object::Table(id)));
+    let kept=ISet::new(|x:Object| roots(before).contains(x)
+        || exists |id:usize| #[trigger] dead.contains(id) && x==Object::Table(id));
+    let moved=regs.filter(gone);
+    assert forall |x:Object| kept.contains(x)
+        == #[trigger] resurrecting(s,minor,moved).roots.contains(x) by {
+        assert(roots(before)==lanes(s,minor).roots);
+        if exists |id:usize| #[trigger] dead.contains(id) && x==Object::Table(id) {
+            let id=choose |id:usize| #[trigger] dead.contains(id) && x==Object::Table(id);
+            let i=dead.index_of(id);
+            assert(dead[i]==moved[i].0);
+        }
+        if objects(moved).contains(x) {
+            let i=choose |i:int| 0<=i<moved.len() && x==Object::Table((#[trigger] moved[i]).0);
+            assert(dead[i]==moved[i].0);
+            assert(dead.contains(dead[i]));
+        }
+    }
+    assert(graph(before,kept).roots =~= resurrecting(s,minor,moved).roots);
+    assert(graph(before,kept)==resurrecting(s,minor,moved));
+}
+
+proof fn map_filter(s:Seq<Registration>,f:spec_fn(Registration)->usize,
+                    p:spec_fn(Registration)->bool,q:spec_fn(usize)->bool)
+    requires forall |r:Registration| #[trigger] p(r)==q(f(r)),
+    ensures s.map_values(f).filter(q)==s.filter(p).map_values(f),
+    decreases s.len(),
+{
+    reveal(Seq::filter);
+    if s.len()>0 {
+        map_filter(s.drop_last(),f,p,q);
+        assert(s.map_values(f).drop_last() =~= s.drop_last().map_values(f));
+        assert(s.map_values(f).last()==f(s.last()));
+        assert(p(s.last())==q(f(s.last())));
+        assert(s.filter(p).map_values(f) =~= if p(s.last()) {
+            s.drop_last().filter(p).map_values(f).push(f(s.last()))
+        } else { s.drop_last().filter(p).map_values(f) });
+    } else {
+        assert(s.map_values(f).filter(q) =~= s.filter(p).map_values(f));
+    }
+}
+
 }
