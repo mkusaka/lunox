@@ -3271,6 +3271,20 @@ below its floor. The runtime restores the entry value by assignment. The
 debt of nested frames is a separate model, see
 [Error recovery](protected-errors.md).
 
+The levels that frames hold move through
+[accounting.rs](../src/kernels/accounting.rs): a metamethod call charges its
+caller, the callee's return and a protected call's exit repay, and
+`repay_region` repays everything above a catching boundary. `balanced` says
+the depth is at least the level a run entered at and at most that level plus
+the charges its frames hold. The unit shows that a call and return restore
+the depth and the stack, that a returning or catching protected call keeps
+`balanced` for what remains, that a resume which charges only protected calls
+starts balanced, and that an empty stack is back at its floor. The upper
+bound is not an equality because a yield leaves stale charges on frames.
+`boundary_catches` truncates where the runtime pops one frame at a time
+through `unwind_step`. The push sites of protected and `pairs` calls and the
+`depth += 1` beside them are assumed.
+
 ### Progress
 
 [temporal.rs](fragments/temporal.rs) defines behaviors, always, eventually,

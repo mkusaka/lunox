@@ -1,5 +1,6 @@
 //! Functions compiled by the runtime and verified in place by Verus.
 //! See "Shared kernels" in verification/README.md.
+pub(crate) mod accounting;
 pub(crate) mod arguments;
 pub(crate) mod assignment;
 pub(crate) mod at;
