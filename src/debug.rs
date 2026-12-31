@@ -739,7 +739,6 @@ impl Lua {
                 Value::Nil
             };
             self.debug_state.yieldable_hook = matches!(event, "line" | "count");
-            let args = vec![bytes(event), line];
             // Register transfers already include the hook table. For
             // instruction events and source calls, keep the suffix apart
             // so ordinary hooks need no source lowering or slot expansion.
@@ -774,12 +773,17 @@ impl Lua {
             };
             #[cfg(feature = "c-host")]
             let result = if external {
-                self.host_hook(self.debug_state.hook_token, args)
+                self.host_hook(self.debug_state.hook_token, event, line)
             } else {
-                self.with_native_call(|vm| vm.call_named(f, args, Some(("?", "hook"))))
+                self.library_name(event.as_bytes()).and_then(|()| {
+                    let args = vec![bytes(event), line];
+                    self.with_native_call(|vm| vm.call_named(f, args, Some(("?", "hook"))))
+                })
             };
             #[cfg(not(feature = "c-host"))]
-            let result = self.with_native_call(|vm| vm.call_named(f, args, Some(("?", "hook"))));
+            let result = self.with_native_call(|vm| {
+                vm.call_named(f, vec![bytes(event), line], Some(("?", "hook")))
+            });
             if let Some(mark) = extra {
                 self.debug_state.hook_window = None;
                 self.roots.restore(mark);
@@ -2040,14 +2044,27 @@ impl Lua {
                 let hooks = match self.get(self.registry, bytes("_HOOKKEY")) {
                     Value::Table(t) => t,
                     _ => {
+                        #[cfg(feature = "c-host")]
+                        let t = {
+                            self.library_name(b"_HOOKKEY")?;
+                            let t = self.library_table(0)?;
+                            self.roots.value(&Value::Table(t));
+                            self.library_name(b"k")?;
+                            t
+                        };
+                        #[cfg(not(feature = "c-host"))]
                         let t = self.guest_table()?;
-                        self.set(t, Key::literal(b"__mode"), bytes("k"));
+                        self.checked_set(t, Key::literal(b"__mode"), bytes("k"))?;
                         self.install_metatable(t, t);
-                        self.set(self.registry, Key::literal(b"_HOOKKEY"), Value::Table(t));
+                        self.checked_set(
+                            self.registry,
+                            Key::literal(b"_HOOKKEY"),
+                            Value::Table(t),
+                        )?;
                         t
                     }
                 };
-                self.set(hooks, Key::Thread(id), f);
+                self.checked_set(hooks, Key::Thread(id), f)?;
                 let state = self.threads.debug_for(id, &mut self.debug_state);
                 state.set_host_hook(if mask == 0 { 0 } else { -1 }, mask, count);
                 return Ok(vec![]);

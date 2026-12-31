@@ -138,14 +138,8 @@ static int dispatch_hook(lua_State *L, int64_t handle) {
     if (handle<=0 || (uint64_t)handle>shared(L)->nhooks) abort();
     lua_Hook hook=shared(L)->hooks[handle-1];
     lua_Debug ar;
-    const char *event=lua_tostring(L,-2);
-    if (!event || !lua_getstack(L,0,&ar)) return 0;
-    if (!strcmp(event,"call")) ar.event=LUA_HOOKCALL;
-    else if (!strcmp(event,"return")) ar.event=LUA_HOOKRET;
-    else if (!strcmp(event,"tail call")) ar.event=LUA_HOOKTAILCALL;
-    else if (!strcmp(event,"line")) ar.event=LUA_HOOKLINE;
-    else if (!strcmp(event,"count")) ar.event=LUA_HOOKCOUNT;
-    else return 0;
+    if (!lua_getstack(L,0,&ar)) return 0;
+    ar.event=(int)lua_tointeger(L,-2);
     ar.currentline=ar.event==LUA_HOOKLINE ? (int)lua_tointeger(L,-1) : -1;
     lua_pop(L,2);
     L->yieldable_hook = ar.event == LUA_HOOKLINE || ar.event == LUA_HOOKCOUNT;

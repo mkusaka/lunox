@@ -147,7 +147,7 @@ impl Lua {
         self.unwind(closing, result)
     }
 
-    fn library_table(&mut self, fields: usize) -> Result<usize> {
+    pub(in crate::vm) fn library_table(&mut self, fields: usize) -> Result<usize> {
         let id = self.guest_table()?;
         #[cfg(target_os = "linux")]
         self.host_new_table(id, 0, fields)?;
@@ -157,7 +157,7 @@ impl Lua {
 
     // Private templates are not guest allocations. Register short names
     // as each library publishes them, so later pushes can reuse the copy.
-    fn library_name(&mut self, _name: &[u8]) -> Result<()> {
+    pub(in crate::vm) fn library_name(&mut self, _name: &[u8]) -> Result<()> {
         #[cfg(target_os = "linux")]
         if self.peer.as_ref().is_some_and(|peer| peer.custom_allocator) {
             self.host_copy_string(_name, None)?;
