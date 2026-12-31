@@ -12,8 +12,7 @@ use crate::kernels::expression::{
 use crate::kernels::operands::short_constant;
 use crate::kernels::sequence::{captures_stack, has_closer, specialize_code};
 use crate::kernels::statement::{
-    adjust, generic_loop, local_declaration, numeric_loop, parameter_slots, statements, store,
-    store_field,
+    adjust, generic_loop, local_declaration, parameter_slots, statements, store, store_field,
 };
 use crate::kernels::upvalues::{child_upvalue, resolve_parent};
 use crate::opcode::{Instruction, Opcode as Op};
@@ -685,10 +684,8 @@ impl Generator<'_> {
             | Stmt::If(..)
             | Stmt::While(..)
             | Stmt::Repeat(..)
+            | Stmt::For(..)
             | Stmt::Break => Err("statement dispatched by the kernel".into()),
-            Stmt::For(name, first, last, step, body) => {
-                numeric_loop(self, name, first, last, step, body)
-            }
             Stmt::ForIn(names, values, body) => generic_loop(self, names, values, body),
         }
     }

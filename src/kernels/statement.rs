@@ -653,6 +653,12 @@ pub(crate) fn statement(g: &mut Generator<'_>, stmt: &Stmt) -> Result<()> {
             proof! { repeat_step(start, g@, *stmt, *body, *until); }
             Ok(())
         }
+        Stmt::For(name, first, last, step, body) => {
+            numeric_loop(g, name, first, last, step, body)?;
+            #[cfg(verus_keep_ghost)]
+            proof! { counted_step(start, g@, *stmt, *name, *first, *last, *step, *body); }
+            Ok(())
+        }
         Stmt::While(condition, body) => {
             while_loop(g, condition, body)?;
             #[cfg(verus_keep_ghost)]
@@ -1073,12 +1079,15 @@ pub(crate) fn repeat_loop(g: &mut Generator<'_>, body: &Block, until: &Expr) -> 
 // last of which is the loop variable. The breaks land behind FORLOOP.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires sane(old(g)@), old(g)@.top <= 255,
-    ensures out.is_ok() ==> widened(old(g)@, final(g)@) && final(g)@.exits == old(g)@.exits,
+    ensures out.is_ok() ==> widened(old(g)@, final(g)@) && final(g)@.exits == old(g)@.exits
+        && runs(old(g)@, final(g)@, left(counted(*name, *first, *last, *step, *body, old(g)@.scope))),
+    decreases body, 3int,
 ))]
 #[inline(never)]
+#[allow(clippy::ptr_arg)] // The theorem binds this very string.
 pub(crate) fn numeric_loop(
     g: &mut Generator<'_>,
-    name: &str,
+    name: &String,
     first: &Expr,
     last: &Expr,
     step: &Expr,
@@ -1089,15 +1098,23 @@ pub(crate) fn numeric_loop(
     let base = g.top;
     let outer = g.exits.len();
     expression(g, first, base)?;
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost v1 = g@; }
     expression(g, last, base + 1)?;
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost v2 = g@; }
     expression(g, step, base + 2)?;
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost v3 = g@; }
     g.top += 3;
-    g.locals.push((name.to_string(), base + 2));
+    g.locals.push((name.clone(), base + 2));
     let pc = g.reserve_jump()?;
     let first_child = g.child_count();
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost prepared = g@; }
     scope(g, body)?;
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost ran = g@; }
     if g.captures_register(first_child, base + 2) {
         g.emit(Op::Close, base + 2, 0, 0)?;
     }
@@ -1105,8 +1122,12 @@ pub(crate) fn numeric_loop(
         Some(words) => words,
         None => return failure("bytecode index out of range"),
     };
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost closed = g@; }
     g.proto.code[pc] = header;
     g.proto.code.push(back);
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost looped = g@; }
     g.top = base;
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost ended = g@; }
@@ -1119,17 +1140,46 @@ pub(crate) fn numeric_loop(
     #[cfg(verus_keep_ghost)]
     proof! {
         assert forall |j: int| outer <= j < words.exits.len() implies
-            #[trigger] words.exits[j] < words.code.len() by {}
+            #[trigger] words.exits[j] < words.code.len() && v3.code.len() < words.exits[j] by {
+            assert(words.exits[j] == ran.exits[j]);
+        }
+        assert(prepared.code.len() == v3.code.len() + 1);
+        assert(widened(start, outside(start, looped))) by {
+            assert forall |i: int| 0 <= i < start.code.len() implies #[trigger] looped.code[i] == start.code[i] by {
+                assert(v3.code[i] == start.code[i]);
+                assert(ran.code[i] == prepared.code[i]);
+                assert(closed.code[i] == ran.code[i]);
+            }
+        }
+        assert(counted_parts(start, v1, v2, v3, prepared, ran, looped, *first, *last, *step, *body));
+        counted_runs(start, v1, v2, v3, prepared, ran, looped, *name, *first, *last, *step, *body);
+        assert(looped.exits == words.exits);
     }
     if g.exits.len() > outer {
         g.finish_loop(outer)?;
+        #[cfg(verus_keep_ghost)]
+        proof_decl! { let ghost patched = g@; }
         g.emit(Op::Close, base, 0, 0)?;
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(words.exits.take(outer as int) =~= start.exits);
+            counted_left(start, outside(start, looped), outside(start, patched), outside(start, g@),
+                *name, *first, *last, *step, *body);
+        }
+    } else {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(words.exits =~= start.exits);
+            counted_left(start, outside(start, looped), outside(start, looped), outside(start, looped),
+                *name, *first, *last, *step, *body);
+        }
     }
     #[cfg(verus_keep_ghost)]
     proof! {
         assert(g@.exits =~= start.exits);
         same_prefix(start.scope.locals, ended.scope.locals, named, base as int);
         assert(g@.scope.locals =~= start.scope.locals);
+        assert(g@.scope == start.scope);
     }
     Ok(())
 }
