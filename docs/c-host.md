@@ -86,7 +86,8 @@ Three differences remain, and the script normalizes only those.
   `load-reader` and `api-reader` rows compare the distinct outcomes
   instead of request positions.
 * `lua_gettop` in a C call hook on a Lua function counts its registers in
-  Lua, including stale values. Lunox shows nil there. The `api-hook` row drops these two slots.
+  Lua, including stale values. Lunox does not reproduce those values. The
+  `api-hook` row drops these two slots.
 * Nested Lua functions without a library call, callback or guest allocation
   acquire their call records when the enclosing API request ends. A refusal
   at that point is ignored, where Lua raises a memory error on entry. For
