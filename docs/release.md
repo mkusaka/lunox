@@ -326,5 +326,8 @@ table in `alloc_test.inc` matches the reference on both stack sizes in its
 [CI run](https://github.com/mkusaka/lunox/actions/runs/52967998719), and its
 [Extended run](https://github.com/mkusaka/lunox/actions/runs/52967998887) passed.
 
-Startup is the only matched dynamic case below parity in that Extended run,
-at 0.936 for source and 0.887 for registers. The other four exceed 1.07.
+All five matched dynamic cases exceed parity in both modes on `9f84b56`,
+with completed CI and [Extended](https://github.com/mkusaka/lunox/actions/runs/53016793300)
+runs. This measures the binary from `scripts/linux-dynamic.sh`. Startup has
+the smallest margin, at 1.043 for source and 1.014 for registers. The other
+cases are at least 1.236.
