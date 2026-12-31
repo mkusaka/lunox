@@ -1,6 +1,6 @@
 //! Atomic graph tracing and incremental sweep from live VM roots.
 use super::{Key, Lua, Slot, TableSlot, Value};
-use crate::collectable::{Cells, Collectable, Finalizing, Marks, Rows, Sweeping};
+use crate::collectable::{Cells, Collectable, Finalizing, Marks, Reserving, Rows, Sweeping};
 #[cfg(any(feature = "c-host", test))]
 use crate::kernels::bitmap::all_sweeps;
 #[cfg(any(feature = "c-host", kani))]
@@ -26,6 +26,7 @@ use crate::kernels::reachability::{
     Lane, admit_cells, admit_function, age, age_marks, collect, propagate, queue_object, run_batch,
     scan_table, seed, survives, sweep_list_dense, sweep_list_sparse, sweep_slice,
 };
+use crate::kernels::refusal::offer;
 use crate::kernels::string_batch::{charge_count, percent_ceiling, step_quota};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -78,6 +79,28 @@ impl Finalizing for Batch<'_> {
 
     fn defer_batch(&mut self, rest: &mut Vec<usize>) {
         self.lua.finalizers.deferred.append(rest);
+    }
+}
+
+impl Reserving for Lua {
+    #[inline]
+    fn running(&self) -> bool {
+        self.finalizers.busy
+    }
+
+    fn reserve_frames(&mut self) -> bool {
+        self.test_heap.is_none() || self.reserve_finalizer().is_ok()
+    }
+
+    fn reserve_host(&mut self) -> bool {
+        #[cfg(feature = "c-host")]
+        return self.reserve_host_finalizers().unwrap_or(false);
+        #[cfg(not(feature = "c-host"))]
+        true
+    }
+
+    fn defer(&mut self, pending: Vec<usize>) {
+        self.finalizers.deferred = pending;
     }
 }
 
@@ -1308,15 +1331,9 @@ impl Lua {
         if pending.is_empty() {
             return;
         }
-        if self.finalizers.busy || (self.test_heap.is_some() && self.reserve_finalizer().is_err()) {
-            self.finalizers.deferred = pending;
+        let Some(pending) = offer(self, pending) else {
             return;
-        }
-        #[cfg(feature = "c-host")]
-        if !self.reserve_host_finalizers().unwrap_or(false) {
-            self.finalizers.deferred = pending;
-            return;
-        }
+        };
         let original = self.pending_error.take();
         // Finalizer errors are warnings. Keep them out of any enclosing
         // message handler, including its overflow traceback position.

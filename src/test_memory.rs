@@ -4,6 +4,8 @@
 use super::storage::Growth;
 use super::{HashMap, Key, Lua, Rc, RefCell, Result, TableSlot, Value, Values, at, bytes};
 
+use crate::collectable::Staged;
+use crate::kernels::refusal::staged;
 use crate::stdlib::integer;
 pub(super) const LIBRARIES: &[&[u8]] = &[
     b"_G",
@@ -60,25 +62,65 @@ impl TestMemory {
     }
 }
 
-impl Lua {
-    pub(super) fn checked_set(&mut self, id: usize, key: Key, value: Value) -> Result<()> {
-        if self.test_heap.is_some() && value != Value::Nil {
-            let growth = self.tables[id].growth_bytes(&key);
+// A raw store: the limit may refuse it, then the storage growth.
+struct Store<'a> {
+    lua: &'a mut Lua,
+    id: usize,
+    key: Option<Key>,
+    value: Value,
+}
+
+impl Staged for Store<'_> {
+    type Error = String;
+
+    #[inline]
+    fn approve(&mut self) -> Result<()> {
+        let (lua, id) = (&mut *self.lua, self.id);
+        if lua.test_heap.is_some()
+            && self.value != Value::Nil
+            && let Some(key) = &self.key
+        {
+            let growth = lua.tables[id].growth_bytes(key);
             if growth != 0 {
-                let mark = self.roots.mark();
-                self.roots.value(&Value::Table(id));
-                self.roots.value(&key.value());
-                self.roots.value(&value);
-                let result = self.test_table_alloc(growth);
-                self.roots.restore(mark);
+                let mark = lua.roots.mark();
+                lua.roots.value(&Value::Table(id));
+                lua.roots.value(&key.value());
+                lua.roots.value(&self.value);
+                let result = lua.test_table_alloc(growth);
+                lua.roots.restore(mark);
                 result?;
             }
         }
-        if value != Value::Nil {
-            self.prepare_growth(id, Growth::Insert(&key))?;
-        }
-        self.set(id, key, value);
         Ok(())
+    }
+
+    #[inline]
+    fn reserve(&mut self) -> Result<()> {
+        if self.value != Value::Nil
+            && let Some(key) = &self.key
+        {
+            self.lua.prepare_growth(self.id, Growth::Insert(key))?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn commit(&mut self) {
+        if let Some(key) = self.key.take() {
+            let value = std::mem::replace(&mut self.value, Value::Nil);
+            self.lua.set(self.id, key, value);
+        }
+    }
+}
+
+impl Lua {
+    pub(super) fn checked_set(&mut self, id: usize, key: Key, value: Value) -> Result<()> {
+        staged(&mut Store {
+            lua: self,
+            id,
+            key: Some(key),
+            value,
+        })
     }
 
     // A final call or vararg can extend the constructor beyond its

@@ -2939,15 +2939,9 @@ impl HostStrings {
         if pending.is_empty() {
             return;
         }
-        if self.finalizers.busy || (self.test_heap.is_some() && self.reserve_finalizer().is_err()) {
-            self.finalizers.deferred = pending;
+        let Some(pending) = offer(self, pending) else {
             return;
-        }
-        #[cfg(feature = "c-host")]
-        if !self.reserve_host_finalizers().unwrap_or(false) {
-            self.finalizers.deferred = pending;
-            return;
-        }
+        };
         let original = self.pending_error.take();
         // Finalizer errors are warnings. Keep them out of any enclosing
         // message handler, including its overflow traceback position.
@@ -6374,24 +6368,18 @@ let method = method?;
         if rust.count(histogram) != 1:
             raise ValueError("review sparse, pending and array histogram inputs")
         migrate_route = """        sparse = growth::round_slots(sparse, self.holes != 0).ok_or("table overflow")?;
-        approve(capacity, sparse)?;
-        if capacity == self.array.capacity() && self.holes == 0 && sparse >= self.sparse.len() {
-            let additional = sparse - self.sparse.len();
-            self.index_mut()
-                .try_reserve(additional)
-                .map_err(|_| "not enough memory")?;
-            self.sparse
-                .try_reserve_exact(sparse - self.sparse.len())
-                .map_err(|_| "not enough memory")?;
-            self.reset_length_hint();
-            return Ok(());
-        }
-        self.migrate(capacity, sparse, Self::reserve)"""
+        let plan = if capacity == self.array.capacity()
+            && self.holes == 0
+            && sparse >= self.sparse.len()
+        {
+            Plan::Index
+        } else {
+            Plan::Migrate(Self::reserve)
+        };
+        self.change(plan, capacity, sparse, approve)"""
         if rust.count(migrate_route) != 1:
             raise ValueError("review rounded growth hints and the physical migration route")
-        reservation = """        let mut fresh = Self::new();
-        reserve(&mut fresh, capacity, sparse)?;
-        fresh.newindex_unknown = self.newindex_unknown;
+        reservation = """        fresh.newindex_unknown = self.newindex_unknown;
         let index = fresh.index.get_mut().expect("reserved index");
         debug_assert!(fresh.array.capacity() >= capacity);
         debug_assert!(fresh.sparse.capacity() >= sparse);
@@ -6526,7 +6514,7 @@ let method = method?;
             raise ValueError("record_bucket mismatch between storage and migration")
         marker = r"^// BEGIN MIGRATION\n(.*?)^// END MIGRATION$"
         blocks = re.findall(marker, verus, re.M | re.S)
-        methods = re.findall(r"^    fn migrate\(.*?^    \}", rust, re.M | re.S)
+        methods = re.findall(r"^    fn adopt\(.*?^    \}", rust, re.M | re.S)
         if len(blocks) != 1 or len(methods) != 1:
             raise ValueError("expected one migration loop and one model excerpt")
         excerpt = "".join(line.removeprefix("// ") for line in blocks[0].splitlines(True))
@@ -6534,7 +6522,7 @@ let method = method?;
             raise ValueError("review table layout model against migration loop")
         publication = """        debug_assert_eq!(fresh.live, self.live);
         *self = fresh;
-        Ok(())"""
+    }"""
         if methods[0].count(publication) != 1:
             raise ValueError("review publication of migrated table")
     if name == "weak_mode":

@@ -5172,6 +5172,24 @@ native calls balance their own charges, and any outstanding
 protection or close charge is accounted for separately. Parked
 activations precede newly charged activations.
 
+## Refused allocations
+
+`verus --crate-type lib verification/refusal.rs` proves `staged` and `offer`
+in `src/kernels/refusal.rs`, which the runtime calls. `staged` orders one
+change as approval, reservation and write: a refusal leaves the table's
+entries as they were and a success leaves what the write intended. Raw
+stores (`checked_set`), list growth and every path of the hash growth go
+through it. `offer` hands a finalizer batch back to run only when both
+reservations succeed; otherwise the batch is on the deferred list, which is
+a root lane, and no registration changed.
+
+Assumed: `approve` and `reserve` change no entry and `commit` makes the
+intended one without allocating (std containers within reserved capacity).
+The limit's emergency collection is an ordinary collection and can clear
+weak entries as Lua's does. Free lists and the sweep list are out of reach
+of a storage change. Marking allocates with the Rust allocator, which
+aborts, so it has no refusal to handle.
+
 ## Atomic mark from the root lanes
 
 `verus --crate-type lib verification/reachability.rs` proves
