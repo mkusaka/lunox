@@ -357,7 +357,7 @@ impl Lua {
     // invokes guest code. The dispatcher still roots and passes each
     // receiver when it builds the actual argument sequence.
     #[inline]
-    pub(super) fn check_callable(&self, value: &Value) -> Result<(), String> {
+    pub(crate) fn check_callable(&self, value: &Value) -> Result<(), String> {
         match value {
             Value::Function(_) | Value::Native(_) => Ok(()),
             _ => self.check_call_chain(value).map(drop),
@@ -365,7 +365,7 @@ impl Lua {
     }
 
     // The caller has already published the line of the iterator call.
-    pub(super) fn check_iterator(&mut self, value: &Value) -> Result<(), String> {
+    pub(crate) fn check_iterator(&mut self, value: &Value) -> Result<(), String> {
         self.check_callable(value).map_err(|err| {
             let prefix = self.error_location(0);
             self.operand_error(prefix, err, Some((b"for iterator", "for iterator")))

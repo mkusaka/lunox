@@ -32,8 +32,7 @@ KERNELS = [
     ("bytevm", "fragments/continuation", "pause_hook"),
     ("bytevm", "fragments/continuation", "take_destination"),
     ("bytevm", "fragments/continuation", "accept"),
-    ("bytevm", "fragments/continuation", "complete"),
-    ("bytevm", "fragments/continuation", "evaluate"),
+    ("kernels/dispatch", "fragments/continuation", "complete"),
     ("host_api", "queue", "identity"),
     ("coroutine", "host_stack", "resumed_prefix"),
     ("host_api", "host_stack", "reserve_stack"),
@@ -959,10 +958,11 @@ def check(module, model, name):
         if rust.count(parts) != 1:
             raise ValueError("review loadbuffer mode, name and source ownership")
     if name == "extra_index":
-        regs = "".join((ROOT / "src/bytevm.rs").read_text().split())
+        regs = "".join(((ROOT / "src/bytevm.rs").read_text() + (ROOT / "src/kernels/dispatch.rs").read_text(encoding="utf8")).split())
         compact = "".join(rust.split())
         for code, expression in (
-            (regs, "letvalue=extra_field(extra,Key::new(r.read(c)?));r.write(a,value)?;"),
+            (regs, "Ok(extra_field(r.varargs.as_ref(),Key::new(r.read(c)?)))"),
+            (regs, "Opcode::Getvarg=>r.write(a,vm.hidden_argument(r,c)?)?,"),
             (compact, "extra_index(i,values.len()).map_or(Value::Nil,|offset|values[offset].clone())"),
             (compact, "Some(Key::Bytes(name))ifextra_count_key(name.as_slice())=>"),
         ):
@@ -1064,42 +1064,37 @@ def check(module, model, name):
                 any(bytevm.count(s) != 1 for s in (view, expand, overwrite, spill, dispatch))):
             raise ValueError("review open select guards, projection and expanded retry")
     if name == "concat_window":
-        save = """    fn save_concat(&mut self, start: usize, end: usize) -> Result<()> {
+        save = """    pub(crate) fn save_concat(&mut self, start: usize, end: usize) -> Result<()> {
         self.concat = Some(concat_window(start, end).ok_or("invalid concat window")?);
         Ok(())
     }"""
         if rust.count(save) != 1 or rust.count("concat: Option<(u16, u16)>,") != 1:
             raise ValueError("review pending concat bounds and storage")
     if name == "metamethod_site":
-        evaluate = """    fn evaluate_visible(
-        &mut self,
-        op: Operation,
-        dest: Destination,
-        debug: &mut super::debug::DebugState,
-    ) -> Result<Option<Step>> {
-        if let Operation::Call(_, _, event) = &op {
-            // Metamethods run above the caller frame, except CONCAT
-            // which uses the current right edge of its shrinking run.
-            let pair = match (&dest, *event) {
-                (Destination::Register(left), "concat") => Some(*left),
-                _ => None,
-            };
-            let (pc, limit) =
-                metamethod_site(self.pc, usize::from(self.function.proto.max_stack), pair);
-            if let Some(locals) = debug.locals.last_mut() {
-                locals.registers(&self.function, pc, &self.regs, self.varargs.as_ref(), limit);
-            }
-            debug.byte_line(self.function.clone(), pc);
+        evaluate = """pub(crate) fn finish(
+    vm: &mut Lua,
+    r: &mut Frame,
+    operation: Operation,
+    dest: Destination,
+    pair: Option<usize>,
+) -> Result<Option<Step>> {
+    match operation {
+        Operation::Ready(value) => {
+            complete(r, dest, value)?;
+            Ok(None)
         }
-        self.evaluate(op, dest)
-    }"""
+        Operation::Call(f, args, event) => {
+            let (pc, limit) = metamethod_site(r.pc, r.size(), pair);
+            vm.expose(r, pc, limit);
+            r.suspension.waiting = Some(dest);
+            Ok(Some(Step::Call(f, args, Some((event, "metamethod")))))
+        }
+    }
+}"""
         registers = "".join(rust.split())
-        if (rust.count(evaluate) != 1
-                or registers.count("r.evaluate_visible(") != 7
-                or registers.count("r.evaluate_visible(operation,Destination::Register(a),&mutself.debug_state,)?") != 2
-                or registers.count("r.evaluate_visible(op,Destination::Register(target),&mutself.debug_state)?") != 1
-                or registers.count("r.evaluate_visible(value,Destination::Register(a),&mutself.debug_state)?") != 1
-                or registers.count("r.evaluate_visible(operation,Destination::Test(ins.k()),&mutself.debug_state,)?") != 1):
+        dispatch = (ROOT / "src/kernels/dispatch.rs").read_text(encoding="utf8")
+        if (dispatch.count(evaluate) != 1
+                or "".join(dispatch.split()).count("finish(vm,r,") != 7):
             raise ValueError("review register visibility before a metamethod call")
     if name == "concat_pair":
         meta = (ROOT / "src/meta.rs").read_text(encoding="utf8")
@@ -1162,54 +1157,46 @@ def check(module, model, name):
         self.host_concat_result(&value)?;
         Ok(Some((start, value)))
     }"""
-        registers = """            if let Some((start, end)) = r.concat.take() {
-                let (start, end) = (usize::from(start), usize::from(end));
-                if end - start > 2
-                    && let Some((first, value)) = self.concat_run(start, end, |i| r.read(i))?
-                {
-                    if let Value::Bytes(data) = &value {
-                        self.collector.charge(data.len().saturating_add(24));
-                    }
-                    r.write(first, value)?;
-                    if first > start {
-                        r.save_concat(start, first + 1)?;
-                    }
-                    continue;
-                }
-                let (left, right, more) = concat_pair(start, end);
-                if more {
-                    r.save_concat(start, right)?;
-                }
-                let lhs = r.read(left)?;
-                let bad = match lhs {
-                    Value::Int(_) | Value::Float(_) | Value::Bytes(_) => right,
-                    _ => left,
-                };
-                let operation = self
-                    .prepare_binary("..", lhs, r.read(right)?)
-                    .map_err(|err| {
-                        // Allocation failures carry the original error object.
-                        // Only operand errors need a register name and location.
-                        if err.starts_with("attempt to concatenate ") {
-                            self.register_error(r, bad, err)
-                        } else {
-                            err
-                        }
-                    })?;
-                // Temporary strings must advance incremental GC even if
-                // this loop creates no tables or closures.
-                if let Operation::Ready(Value::Bytes(data)) = &operation {
-                    self.collector.charge(data.len().saturating_add(24));
-                }
-                if let Some(step) = r.evaluate_visible(
-                    operation,
-                    Destination::Register(left),
-                    &mut self.debug_state,
-                )? {
-                    return Ok(step);
-                }
-                continue;
-            }"""
+        registers = """pub(crate) fn concat_step(
+    vm: &mut Lua,
+    r: &mut Frame,
+    start: usize,
+    end: usize,
+) -> Result<Option<Step>> {
+    let run = if end - start > 2 {
+        vm.concat_registers(r, start, end)?
+    } else {
+        None
+    };
+    if let Some((first, value)) = run {
+        vm.charge_text(&value);
+        r.write(first, value)?;
+        if first > start {
+            r.save_concat(start, first + 1)?;
+        }
+        return Ok(None);
+    }
+    let (left, right, more) = concat_pair(start, end);
+    if more {
+        r.save_concat(start, right)?;
+    }
+    let lhs = r.read(left)?;
+    let bad = match lhs {
+        Value::Int(_) | Value::Float(_) | Value::Bytes(_) => right,
+        _ => left,
+    };
+    match vm.prepare_binary("..", lhs, r.read(right)?) {
+        Ok(operation) => {
+            // Temporary strings must advance incremental GC even if
+            // this loop creates no tables or closures.
+            if let Operation::Ready(value) = &operation {
+                vm.charge_text(value);
+            }
+            finish(vm, r, operation, Destination::Register(left), Some(left))
+        }
+        Err(err) => Err(vm.concat_error(r, bad, err)),
+    }
+}"""
         opcode = (ROOT / "src/opcode.rs").read_text(encoding="utf8")
         validate = (ROOT / "src/validate.rs").read_text(encoding="utf8")
         table = (ROOT / "src/table.rs").read_text(encoding="utf8")
@@ -1228,12 +1215,12 @@ def check(module, model, name):
             }
             span(a, b)?;
         }"""
-        install = """                Opcode::Concat => {
-                    if b < 2 {
-                        return Err("missing concat operands".into());
-                    }
-                    r.save_concat(a, a + b)?;
-                }"""
+        install = """        Opcode::Concat => {
+            if b < 2 {
+                return Err(vm.unsupported(name));
+            }
+            r.save_concat(a, a + b)?;
+        }"""
         read_write = """    fn reg(&self, n: usize) -> Result<&Slot> {
         self.regs.get(n).ok_or_else(|| "invalid register".into())
     }
@@ -1242,11 +1229,11 @@ def check(module, model, name):
         Ok(self.reg(n)?.borrow().clone())
     }
 
-    fn write(&self, n: usize, v: Value) -> Result<()> {
+    pub(crate) fn write(&self, n: usize, v: Value) -> Result<()> {
         self.reg(n)?.replace(v);
         Ok(())
     }"""
-        pair = """    pub(super) fn prepare_binary(&mut self, op: &str, a: Value, b: Value) -> Result<Operation> {
+        pair = """    pub(crate) fn prepare_binary(&mut self, op: &str, a: Value, b: Value) -> Result<Operation> {
         let number = |v: &Value| matches!(v, Value::Int(_) | Value::Float(_));
         let stringlike = |v: &Value| number(v) || matches!(v, Value::Bytes(_));
         if op == ".." && stringlike(&a) && stringlike(&b) {
@@ -1292,14 +1279,18 @@ def check(module, model, name):
         fetch = """            let ins = r.fetch()?;
             let name = ins.opcode()?;
             let (a, b, c) = (ins.a(), ins.b(), ins.c());"""
-        ready = """            Operation::Ready(v) => {
-                self.complete(dest, v)?;
-                Ok(None)
-            }"""
+        ready = """        Operation::Ready(value) => {
+            complete(r, dest, value)?;
+            Ok(None)
+        }"""
+        dispatch = (ROOT / "src/kernels/dispatch.rs").read_text(encoding="utf8")
         if (validate.count(admit) != 1 or "if !register_span(base, len, top) {" not in validate
-                or any(block not in rust for block in (install, read_write, fetch, ready,
+                or dispatch.count(registers) != 1
+                or any(block not in rust for block in (read_write, fetch,
                     "fetch_word(&self.function.proto.code, &mut self.pc)",
-                    "Destination::Register(reg) => self.write(reg, value),"))
+                    ))
+                or install not in dispatch or ready not in dispatch
+                or "Destination::Register(reg) => r.write(reg, value)," not in dispatch
                 or meta.count(pair) != 1
                 or "Value::Bytes(bytes) => Ok(std::borrow::Cow::Borrowed(bytes))," not in table):
             raise ValueError("review CONCAT validation, fetch and ready register write")
@@ -1860,7 +1851,7 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
                 or host.count(direct_entry) != 1
                 or host.index(direct_entry) >= host.index(direct_setup)):
             raise ValueError("review direct callback request root handoff")
-        if meta.count(scan) != 1 or rust.count(registers) != 1:
+        if meta.count(scan) != 1 or (ROOT / "src/kernels/dispatch.rs").read_text(encoding="utf8").count(registers) != 1:
             raise ValueError("review grouped concatenation selection, publication and continuation")
     if name == "step_quota":
         gc_step = """    fn gc_step(&mut self, size: i64) -> bool {
@@ -2096,7 +2087,8 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
             (codegen, "let mut origin = Origin::source(info, self.children);"),
             (codegen, "origin.bind_identifiers(&mut self.proto, &ids.names);"),
             (bytevm, "let origin = crate::codegen::Origin::decoded(&proto, names);"),
-            (bytevm, "origin: f.origin.children()[ins.bx()].clone(),"),
+            (bytevm, "origin: f.origin.children()[index].clone(),"),
+            (bytevm + (ROOT / "src/kernels/dispatch.rs").read_text(encoding="utf8"), "Opcode::Closure => r.write(a, vm.new_closure(r, ins.bx())?)?,"),
         ):
             if source.count(edge) != 1:
                 raise ValueError("review lexical and decoded prototype identities")
@@ -3775,13 +3767,15 @@ impl HostStrings {
                 or [join.index(line) for line in updates] != sorted(join.index(line) for line in updates)):
             raise ValueError("review joined row publication")
         accesses = (
-            "let value = self.live_upvalue(r, b)?.borrow().clone();",
-            "self.live_upvalue(r, b)?.replace(r.read(a)?);",
-            "if name == Opcode::Gettabup {\n                        self.live_upvalue(r, b)?.borrow().clone()",
-            "if name == Opcode::Settabup {\n                        self.live_upvalue(r, a)?.borrow().clone()",
+            "Ok(self.live_upvalue(r, index)?.borrow().clone())",
+            "self.live_upvalue(r, index)?.replace(value);",
+            "Opcode::Getupval => r.write(a, vm.upvalue(r, b)?)?,",
+            "Opcode::Setupval => vm.set_upvalue(r, b, r.read(a)?)?,",
+            "if name == Opcode::Gettabup {\n        vm.upvalue(r, b)?",
+            "if name == Opcode::Settabup {\n        vm.upvalue(r, a)?",
             'self.live_upvalues(frame)\n            .get(index)\n            .ok_or_else(|| "invalid upvalue".into())',
         )
-        if any(rust.count(site) != 1 for site in accesses):
+        if any((rust + (ROOT / "src/kernels/dispatch.rs").read_text(encoding="utf8")).count(site) != 1 for site in accesses):
             raise ValueError("review joined closure access paths")
         methods = re.findall(r"^    fn live_upvalues<'a>\(.*?^    \}$", rust, re.M | re.S)
         if len(methods) != 1:
@@ -3895,17 +3889,17 @@ impl HostStrings {
         if let Some(id) = self.owner {
             vm.roots.value(&Value::Function(id));
         }"""
-        if rust.count(refresh) != 1 or rust.count("self.live_upvalue(r, ") != 4:
+        if rust.count(refresh) != 1 or rust.count("self.live_upvalue(r, ") != 2:
             raise ValueError("review capture binding identity or owner roots")
         methods = re.findall(r"^    fn direct_captures\(.*?^    \}$", rust, re.M | re.S)
         if len(methods) != 1:
             raise ValueError("expected a single direct captures method")
         rust = dedent(methods[0])
     if name == "metamethod_site":
-        registers = "".join((ROOT / "src/bytevm.rs").read_text().split())
-        if (registers.count("r.evaluate_visible(operation,Destination::Register(a),&mutself.debug_state,)?") != 2
-                or registers.count("let(pc,limit)=metamethod_site(self.pc,usize::from(self.function.proto.max_stack),pair);") != 1
-                or registers.count("r.evaluate_visible(operation,Destination::Discard,&mutself.debug_state)?") != 1):
+        registers = "".join((ROOT / "src/kernels/dispatch.rs").read_text(encoding="utf8").split())
+        if (registers.count("finish(vm,r,operation,Destination::Register(") != 5
+                or registers.count("let(pc,limit)=metamethod_site(r.pc,r.size(),pair);") != 1
+                or registers.count("finish(vm,r,operation,Destination::Discard,None)") != 1):
             raise ValueError("review register metamethod destinations")
     if name == "upvalue_replacement":
         access = """            "debug.getupvalue" | "debug.setupvalue" => {
@@ -4139,22 +4133,40 @@ impl HostStrings {
         allocate = """fn slot(v: Value) -> Slot {
     Rc::new(RefCell::new(v))
 }"""
-        detach = """                Opcode::Close => {
-                    for cell in Rc::make_mut(&mut r.regs)
-                        .get_mut(a..)
-                        .ok_or("invalid close register")?
-                    {
-                        let v = cell.borrow().clone();
-                        *cell = slot(v);
-                    }
-                    // CLOSE detached the captured cells. Debugger writes
-                    // now address the new register cells, as do later closes.
-                    rebind_closers(&r.closers.registers, &mut r.closers.values, &r.regs, a)
-                        .ok_or("invalid close register")?;
-                    r.closing = Some((a, None));
-                    r.refresh(self);
-                }"""
-        if rust.count(allocate) != 1 or rust.count(detach) != 1:
+        detach = """    pub(crate) fn start_close(&mut self, r: &mut Frame, a: usize) -> Result<()> {
+        rebind_closers(&r.closers.registers, &mut r.closers.values, &r.regs, a)
+            .ok_or("invalid close register")?;
+        r.closing = Some((a, None));
+        r.refresh(self);
+        Ok(())
+    }"""
+        dispatch = (ROOT / "src/kernels/dispatch.rs").read_text(encoding="utf8")
+        cells = """    pub(crate) fn detach(&mut self, n: usize) {
+        let cell = &mut Rc::make_mut(&mut self.regs)[n];
+        let value = cell.borrow().clone();
+        *cell = slot(value);
+    }"""
+        walk = """pub(crate) fn detach_registers(r: &mut Frame, from: usize) {
+    let mut i = from;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant from <= i,
+            *r == (Frame { detached: r.detached, ..*old(r) }),
+            forall |j: int| from <= j < i && j < old(r).regs.len() ==> #[trigger] r.detached@.contains(j),
+        decreases r.regs.len() - i,
+    ))]
+    while i < r.width() {
+        r.detach(i);
+        i += 1;
+    }
+}"""
+        arm = """        Opcode::Close => {
+            detach_registers(r, a);
+            // Debugger writes now address the new register cells, as do
+            // later closes.
+            vm.start_close(r, a)?;
+        }"""
+        if (rust.count(allocate) != 1 or rust.count(detach) != 1 or rust.count(cells) != 1
+                or dispatch.count(walk) != 1 or dispatch.count(arm) != 1):
             raise ValueError("review fresh CLOSE slot allocation and rebind ordering")
         for call in ("rebind_closers(&r.closers.registers, &mut r.closers.values, &r.regs, a)",
                      "self.closers.pop_from(0).map(|cell| cell.borrow().clone())",
@@ -4849,9 +4861,9 @@ impl ProtectedHandler {
         if (any(rust.count(piece) != 1 for piece in (enter_dispatch, leave_dispatch))
                 or vm.count("const NATIVE_LIMIT: usize = 200;") != 1
                 or bytevm.count("native_dispatch: false,") != 1
-                or bytevm.count('Step::Call(f, args, Some((event, "metamethod")))') != 1
+                or (bytevm + (ROOT / "src/kernels/dispatch.rs").read_text(encoding="utf8")).count('Step::Call(f, args, Some((event, "metamethod")))') != 1
                 or bytevm.count('Some(("close", "metamethod")),') != 1
-                or bytevm.count('Some(("for iterator", "for iterator")),') != 1
+                or (bytevm + (ROOT / "src/kernels/dispatch.rs").read_text(encoding="utf8")).count('Some(("for iterator", "for iterator"));') != 1
                 or bytevm.count("Step::Call(callee, argv, None)") != 2):
             raise ValueError("review named native dispatch entry and repayment")
         if (rust.count("charged_boundary(") != 2
@@ -6166,15 +6178,17 @@ let method = method?;
             ("BYTE VIEW", byte_key, r"^    (?:pub\(super\) )?fn as_slice\(.*?^    \}"),
             ("BYTE EQUALITY", byte_key, r"^    (?:pub\(super\) )?fn eq\(.*?^    \}"),
             ("BYTE HASH", byte_key, r"^    (?:pub\(super\) )?fn hash<H: Hasher>\(.*?^    \}"),
-            ("RETAIN", rust, r"^    (?:pub\(super\) )?fn retain\(.*?^    \}"),
-            ("LOOKUP", meta, r"^    (?:pub\(super\) )?fn lookup_op\(.*?^    \}"),
-            ("LOOKUP TEXT", meta, r"^    (?:pub\(super\) )?fn lookup_text\(.*?^    \}"),
-            ("REGISTER FIELD", (ROOT / "src/bytevm.rs").read_text(),
-             r"^                Opcode::Gettabup\n.*?^                \}"),
-            ("LOOKUP CHAIN", meta, r"^    (?:pub\(super\) )?fn lookup_chain\(.*?^    \}"),
-            ("ASSIGN", meta, r"^    (?:pub\(super\) )?fn assign_op\(.*?^    \}"),
+            ("RETAIN", rust, r"^    (?:pub\((?:super|crate)\) )?fn retain\(.*?^    \}"),
+            ("LOOKUP", meta, r"^    (?:pub\((?:super|crate)\) )?fn lookup_op\(.*?^    \}"),
+            ("LOOKUP TEXT", meta, r"^    (?:pub\((?:super|crate)\) )?fn lookup_text\(.*?^    \}"),
+            ("REGISTER FIELD", (ROOT / "src/kernels/dispatch.rs").read_text(),
+             r"^fn read_index\(.*?^\}"),
+            ("FIELD CONSTANT", (ROOT / "src/bytevm.rs").read_text(),
+             r"^    pub\(crate\) fn lookup_constant\(.*?^    \}"),
+            ("LOOKUP CHAIN", meta, r"^    (?:pub\((?:super|crate)\) )?fn lookup_chain\(.*?^    \}"),
+            ("ASSIGN", meta, r"^    (?:pub\((?:super|crate)\) )?fn assign_op\(.*?^    \}"),
             ("RAW SET", meta, r"^    pub\(super\) fn raw_set\(.*?^    \}"),
-            ("ASSIGN SLOT", meta, r"^    (?:pub\(super\) )?fn assign_slot\(.*?^    \}"),
+            ("ASSIGN SLOT", meta, r"^    (?:pub\((?:super|crate)\) )?fn assign_slot\(.*?^    \}"),
             ("GLOBAL READ", rust, r"^    pub\(super\) fn lookup\(self, target:.*?^    \}"),
             ("GLOBAL VALUE", rust, r"^    fn value\(name: .*?^    \}"),
             ("GLOBAL ARGS", vm, r"^    pub fn set_arg_strings\(.*?^    \}"),
@@ -6187,8 +6201,8 @@ let method = method?;
             ("NATIVE READ", vm, r"^    fn lookup_field\(.*?^    \}"),
             ("RAW READ", vm, r"^    fn get\(&self, id: usize, key: Value\).*?^    \}"),
             ("RECYCLE", vm, r"^    fn alloc\(.*?^    \}"),
-            ("IDENTIFIER", vm, r"^    (?:pub\(super\) )?fn lookup_identifier\(.*?^    \}"),
-            ("FAST VACANCY", rust, r"^    (?:pub\(super\) )?fn fast_vacancy\(.*?^    \}"),
+            ("IDENTIFIER", vm, r"^    (?:pub\((?:super|crate)\) )?fn lookup_identifier\(.*?^    \}"),
+            ("FAST VACANCY", rust, r"^    (?:pub\((?:super|crate)\) )?fn fast_vacancy\(.*?^    \}"),
             ("CONTIGUOUS", rust, r"^    pub\(super\) fn contiguous_len\(.*?^    \}"),
             ("SPARSE SLOT", rust, r"^    fn sparse_slot<'a>\(.*?^    \}"),
             ("BORDER", vm, r"^    fn len\(&self, id: usize\).*?^    \}"),
@@ -6644,7 +6658,8 @@ fn publish_integer(cell: &Slot, value: i64) {
                        "enum ByteExit", "enum Operation"):
             source = meta if record == "enum Operation" else rust
             pattern = rf"^(?:pub\((?:super|crate)\) )?({record} \{{\n.*?^\}})$"
-            definitions = re.findall(pattern, source, re.M | re.S)
+            definitions = [found.replace("    pub(crate) ", "    ")
+                           for found in re.findall(pattern, source, re.M | re.S)]
             if len(definitions) != 1 or definitions != re.findall(pattern, verus, re.M | re.S):
                 raise ValueError(f"continuation {record} mismatch")
     if name == "set_host_hook":
@@ -7186,6 +7201,16 @@ fn publish_integer(cell: &Slot, value: i64) {
         kernel = (ROOT / "src/kernels/frame.rs").read_text(encoding="utf8")
         if kernel.count("use std::rc::Rc;") != 1:
             raise ValueError("root cell identity must use std::rc::Rc")
+    if name == "accept":
+        rust = rust.replace("complete(self, dest, ", "self.complete(dest, ")
+    if name == "complete":
+        # The kernel is a free function. The continuation model keeps it as a method.
+        free = "pub(crate) fn complete(r: &mut Frame, dest: Destination, value: Value) -> Result<()> {"
+        found = re.findall(rf"^{re.escape(free)}\n.*?^\}}$", rust, re.M | re.S)
+        if len(found) != 1:
+            raise ValueError("expected one complete kernel")
+        method = found[0].replace(free, "fn complete(&mut self, dest: Destination, value: Value) -> Result<()> {")
+        rust = indent(re.sub(r"\br\.", "self.", method), "    ") + "\n"
     if shared:
         print(f"{name} call sites match")
         return
@@ -7193,7 +7218,7 @@ fn publish_integer(cell: &Slot, value: i64) {
                 "host_lua_status", "test_count", "has_thread", "resumed_prefix", "is_yieldable", "enter", "leave", "switch",
                 "value", "sequence_read", "sequence_write", "copy_index",
                 "close_metamethod", "protected_error", "set_host_hook", "frame", "mark", "restore", "finish_mark", "batch", "pop_from", "pause_hook", "take_destination",
-                "threshold", "due", "register_overflow", "charges_until_due", "forget_wrapper", "truncate", "accept", "complete", "evaluate"):
+                "threshold", "due", "register_overflow", "charges_until_due", "forget_wrapper", "truncate", "accept", "complete"):
         methods = re.findall(rf"^    (?:pub\((?:super|crate)\) )?fn {name}\(.*?^    \}}$", rust, re.M | re.S)
         if len(methods) != 1:
             raise ValueError(f"expected exactly one {name} method")
@@ -7674,7 +7699,8 @@ def check_handler_frames():
         ("gc", "gc_exposed_atomic_entry"),
         ("gc", "gc_exposed_atomic_probe"),
         ("coroutine", "heap_boundary_failed_thread"),
-        ("bytevm", "failed_callable_arguments"),
+        ("kernels/dispatch", "failed_callable_arguments"),
+        ("bytevm", "failed_call_uncallable"),
         ("bytevm", "failed_call_end"),
         ("bytevm", "failed_call_register_label"),
         ("diagnostics", "failed_call_operand_error"),
@@ -7720,7 +7746,8 @@ def check_loaded_name():
 
 
 def check_register_fragment():
-    source = (ROOT / "src/bytevm.rs").read_text(encoding="utf8")
+    dispatch = (ROOT / "src/kernels/dispatch.rs").read_text(encoding="utf8")
+    source = (ROOT / "src/bytevm.rs").read_text(encoding="utf8") + dispatch
     opcode = (ROOT / "src/opcode.rs").read_text(encoding="utf8")
     model = (ROOT / "verification/register.rs").read_text(encoding="utf8")
     bridge_return = """        let result = self.run_frame(&mut frame);
@@ -7838,18 +7865,14 @@ def check_register_fragment():
         raise ValueError("review loader call register window restoration")
     # The interpreter must fetch the current slots, including hook edits.
     advance = """Opcode::Forloop => {
-                    let mut control = crate::numeric_loop::Control::from_slots([
-                        r.read(a)?,
-                        r.read(a + 1)?,
-                        r.read(a + 2)?,
-                    ]);
-                    if control.advance()? {
-                        r.write(a, control.counter)?;
-                        r.write(a + 2, control.index)?;
-                        r.jump(-(ins.bx() as i64))?;
-                    }
-                }"""
-    if source.count(advance) != 1:
+            let mut control = Control::from_slots([r.read(a)?, r.read(a + 1)?, r.read(a + 2)?]);
+            if control.advance()? {
+                r.write(a, control.counter)?;
+                r.write(a + 2, control.index)?;
+                r.jump(-(ins.bx() as i64))?;
+            }
+        }"""
+    if dispatch.count(advance) != 1:
         raise ValueError("review live numeric loop slot order and writeback")
     # The model uses only a subset of the opcode enum and omits const
     # evaluation. Compare the discriminants and operand method bodies.
@@ -7946,27 +7969,21 @@ def check_register_fragment():
                 raise ValueError(f"expected one {name} dispatch arm")
             return dedent(matches[0])
 
-        if arm(source, 16) != arm(model, 8):
+        if arm(dispatch, 8) != arm(model, 8):
             raise ValueError(f"register proof: {name} dispatch mismatch")
-    unary_arm = """                Opcode::Unm | Opcode::Bnot | Opcode::Not | Opcode::Len => {
-                    let op = match name {
-                        Opcode::Unm => "-",
-                        Opcode::Bnot => "~",
-                        Opcode::Not => "not",
-                        _ => "#",
-                    };
-                    let operation = self
-                        .prepare_unary(op, r.read(b)?)
-                        .map_err(|err| self.register_error(r, b, err))?;
-                    if let Some(step) = r.evaluate_visible(
-                        operation,
-                        Destination::Register(a),
-                        &mut self.debug_state,
-                    )? {
-                        return Ok(step);
-                    }
-                }"""
-    prepare_unary = """    pub(super) fn prepare_unary(&self, op: &str, value: Value) -> Result<Operation> {
+    unary_arm = """fn unary(vm: &mut Lua, r: &mut Frame, name: Opcode, ins: Instruction) -> Result<Option<Step>> {
+    let op = match name {
+        Opcode::Unm => "-",
+        Opcode::Bnot => "~",
+        Opcode::Not => "not",
+        _ => "#",
+    };
+    match vm.prepare_unary(op, r.read(ins.b())?) {
+        Ok(operation) => finish(vm, r, operation, Destination::Register(ins.a()), None),
+        Err(err) => Err(vm.register_error(r, ins.b(), err)),
+    }
+}"""
+    prepare_unary = """    pub(crate) fn prepare_unary(&self, op: &str, value: Value) -> Result<Operation> {
         if matches!(
             (op, &value),
             ("#", Value::Bytes(_)) | ("-", Value::Int(_) | Value::Float(_))
@@ -8000,47 +8017,32 @@ def check_register_fragment():
         }
         .map(Operation::Ready)
     }"""
-    ready_path = """    fn evaluate_visible(
-        &mut self,
-        op: Operation,
-        dest: Destination,
-        debug: &mut super::debug::DebugState,
-    ) -> Result<Option<Step>> {
-        if let Operation::Call(_, _, event) = &op {
-            // Metamethods run above the caller frame, except CONCAT
-            // which uses the current right edge of its shrinking run.
-            let pair = match (&dest, *event) {
-                (Destination::Register(left), "concat") => Some(*left),
-                _ => None,
-            };
-            let (pc, limit) =
-                metamethod_site(self.pc, usize::from(self.function.proto.max_stack), pair);
-            if let Some(locals) = debug.locals.last_mut() {
-                locals.registers(&self.function, pc, &self.regs, self.varargs.as_ref(), limit);
-            }
-            debug.byte_line(self.function.clone(), pc);
+    ready_path = """pub(crate) fn finish(
+    vm: &mut Lua,
+    r: &mut Frame,
+    operation: Operation,
+    dest: Destination,
+    pair: Option<usize>,
+) -> Result<Option<Step>> {
+    match operation {
+        Operation::Ready(value) => {
+            complete(r, dest, value)?;
+            Ok(None)
         }
-        self.evaluate(op, dest)
+        Operation::Call(f, args, event) => {
+            let (pc, limit) = metamethod_site(r.pc, r.size(), pair);
+            vm.expose(r, pc, limit);
+            r.suspension.waiting = Some(dest);
+            Ok(Some(Step::Call(f, args, Some((event, "metamethod")))))
+        }
     }
-
-    fn evaluate(&mut self, op: Operation, dest: Destination) -> Result<Option<Step>> {
-        match op {
-            Operation::Ready(v) => {
-                self.complete(dest, v)?;
-                Ok(None)
-            }
-            Operation::Call(f, args, event) => {
-                self.suspension.waiting = Some(dest);
-                Ok(Some(Step::Call(f, args, Some((event, "metamethod")))))
-            }
-        }
-    }"""
+}"""
     meta = (ROOT / "src/meta.rs").read_text(encoding="utf8")
     ops = (ROOT / "src/ops.rs").read_text(encoding="utf8")
     validate = (ROOT / "src/validate.rs").read_text(encoding="utf8")
     if (source.count(unary_arm) != 1 or source.count(ready_path) != 1
             or meta.count(prepare_unary) != 1
-            or source.count("Destination::Register(reg) => self.write(reg, value),") != 1
+            or source.count("Destination::Register(reg) => r.write(reg, value),") != 1
             or source.count("self.reg(n)?.replace(v);") != 1
             or source.count("Ok(self.reg(n)?.borrow().clone())") != 1
             or source.count("let ins = r.fetch()?;") != 1
@@ -8058,65 +8060,55 @@ def check_register_fragment():
             or stdlib.count("Int(_) | Float(_) => Some(value.clone()),") != 1
             or stdlib.count("pub(crate) fn integer(value: &Value) -> Result<i64, String> {\n    match numeric(value) {\n        Some(Int(n)) => Ok(n),") != 1):
         raise ValueError("review primitive register UNM, BNOT and LEN")
-    arithmetic_dispatch = """                    let op =
-                        arithmetic(name).ok_or_else(|| format!("unsupported opcode {name:?}"))?;
-                    let lhs = r.read(b)?;
-                    let rhs = if matches!(
-                        name,
-                        Opcode::Addk
-                            | Opcode::Subk
-                            | Opcode::Mulk
-                            | Opcode::Modk
-                            | Opcode::Powk
-                            | Opcode::Divk
-                            | Opcode::Idivk
-                            | Opcode::Bandk
-                            | Opcode::Bork
-                            | Opcode::Bxork
-                    ) {
-                        r.constant(c)?
-                    } else if matches!(name, Opcode::Addi | Opcode::Shli | Opcode::Shri) {
-                        Value::Int(ins.sc())
-                    } else {
-                        r.read(c)?
-                    };
-                    let helper = fetch_arithmetic(&p.code, &mut r.pc)?;
-                    if let Some(value) = primitive_math(name, &lhs, &rhs) {
-                        r.write(a, value)?;
-                        continue;
-                    }
-                    // Lua skips MMBIN only if the primitive opcode succeeded.
-                    // A count hook can change the operands before the helper,
-                    // so read them from its register fields again afterwards.
-                    let primitive = super::meta::numeric_primitive(op, &lhs, &rhs);
-                    let helper_hook = self.debug_state.hook_enabled && !primitive;
-                    if helper_hook {
-                        if let Some(locals) = self.debug_state.locals.last_mut() {
-                            locals.registers(&f, r.pc - 1, &r.regs, extra, r.regs.len());
-                        }
-                        self.line_hook(&f, r.pc - 1)?;
-                        if std::mem::take(&mut self.debug_state.hook_yield) {
-                            return Ok(r.suspension.pause_hook(Pause::Arithmetic(helper, a)));
-                        }
-                    }
-                    let value = if !primitive
-                        && (helper_hook
-                            || self.raw_metatable(&lhs).is_some()
-                            || self.raw_metatable(&rhs).is_some())
-                    {
-                        self.arithmetic_helper(r, helper)?
-                    } else if name == Opcode::Shli {
-                        self.prepare_binary(op, rhs, lhs)
-                            .map_err(|err| self.arithmetic_error(r, helper, err))?
-                    } else {
-                        self.prepare_binary(op, lhs, rhs)
-                            .map_err(|err| self.arithmetic_error(r, helper, err))?
-                    };
-                    if let Some(step) =
-                        r.evaluate_visible(value, Destination::Register(a), &mut self.debug_state)?
-                    {
-                        return Ok(step);
-                    }"""
+    arithmetic_dispatch = """fn calculate(vm: &mut Lua, r: &mut Frame, name: Opcode, ins: Instruction) -> Result<Option<Step>> {
+    let Some(op) = arithmetic(name) else {
+        return Err(vm.unsupported(name));
+    };
+    let lhs = r.read(ins.b())?;
+    let rhs = match name {
+        Opcode::Addk
+        | Opcode::Subk
+        | Opcode::Mulk
+        | Opcode::Modk
+        | Opcode::Powk
+        | Opcode::Divk
+        | Opcode::Idivk
+        | Opcode::Bandk
+        | Opcode::Bork
+        | Opcode::Bxork => r.constant(ins.c())?,
+        Opcode::Addi | Opcode::Shli | Opcode::Shri => Value::Int(ins.sc()),
+        _ => r.read(ins.c())?,
+    };
+    let helper = r.helper()?;
+    if let Some(value) = primitive_math(name, &lhs, &rhs) {
+        r.write(ins.a(), value)?;
+        return Ok(None);
+    }
+    // Lua skips MMBIN only if the primitive opcode succeeded.
+    // A count hook can change the operands before the helper,
+    // so read them from its register fields again afterwards.
+    let primitive = numeric_primitive(op, &lhs, &rhs);
+    let hooked = vm.hooked() && !primitive;
+    if hooked && vm.helper_hook(r)? {
+        return Ok(Some(
+            r.suspension.pause_hook(Pause::Arithmetic(helper, ins.a())),
+        ));
+    }
+    if !primitive && (hooked || vm.has_metatable(&lhs) || vm.has_metatable(&rhs)) {
+        #[cfg(verus_keep_ghost)]
+        proof! { assert(framed(moved(*old(r), old(r).pc + 1), *r)); }
+        return retry_arithmetic(vm, r, helper, ins.a());
+    }
+    let (x, y) = if name == Opcode::Shli {
+        (rhs, lhs)
+    } else {
+        (lhs, rhs)
+    };
+    match vm.prepare_binary(op, x, y) {
+        Ok(operation) => finish(vm, r, operation, Destination::Register(ins.a()), None),
+        Err(err) => Err(vm.arithmetic_error(r, helper, err)),
+    }
+}"""
     arithmetic_names = """fn arithmetic(op: Opcode) -> Option<&'static str> {
     Some(match op {
         Opcode::Add | Opcode::Addi | Opcode::Addk => "+",
@@ -8163,7 +8155,7 @@ fn primitive_math_with_mul(
         _ => return None,
     }))
 }"""
-    arithmetic_numeric = """pub(super) fn numeric_primitive(op: &str, a: &Value, b: &Value) -> bool {
+    arithmetic_numeric = """pub(crate) fn numeric_primitive(op: &str, a: &Value, b: &Value) -> bool {
     if matches!(op, "&" | "|" | "~" | "<<" | ">>") {
         integer_operand(a) && integer_operand(b)
     } else {
@@ -8243,55 +8235,30 @@ fn primitive_math_with_mul(
             or meta.count(arithmetic_ready) != 1 or validate.count(arithmetic_validation) != 1
             or opcode.count("pub const fn sc(self) -> i64 {\n        self.c() as i64 - 127") != 1):
         raise ValueError("review integer binary register selection, helper consumption and result")
-    conditional_dispatch = """                Opcode::Test | Opcode::Testset => {
-                    let value = r.read(if name == Opcode::Test { a } else { b })?;
-                    if truth(&value) != ins.k() {
-                        r.jump(1)?;
-                    } else {
-                        if name == Opcode::Testset {
-                            r.write(a, value)?;
-                        }
-                        r.next_jump()?;
-                    }
-                }
-                Opcode::Eq
-                | Opcode::Lt
-                | Opcode::Le
-                | Opcode::Eqk
-                | Opcode::Eqi
-                | Opcode::Lti
-                | Opcode::Lei
-                | Opcode::Gti
-                | Opcode::Gei => {
-                    let op = match name {
-                        Opcode::Lt | Opcode::Lti => "<",
-                        Opcode::Le | Opcode::Lei => "<=",
-                        Opcode::Gti => ">",
-                        Opcode::Gei => ">=",
-                        _ => "==",
-                    };
-                    let rhs = match name {
-                        Opcode::Eqk => r.constant(b)?,
-                        Opcode::Eq | Opcode::Lt | Opcode::Le => r.read(b)?,
-                        _ if c != 0 => Value::Float(ins.sb() as f64),
-                        _ => Value::Int(ins.sb()),
-                    };
-                    let operation = self.prepare_binary(op, r.read(a)?, rhs)?;
-                    if let Some(step) = r.evaluate_visible(
-                        operation,
-                        Destination::Test(ins.k()),
-                        &mut self.debug_state,
-                    )? {
-                        return Ok(step);
-                    }
-                }"""
-    conditional_destination = """            Destination::Test(expected) if truth(&value) != expected => self.jump(1),
-            Destination::Test(_) => self.next_jump(),"""
-    conditional_frame = """    fn next_jump(&mut self) -> Result<()> {
+    conditional_dispatch = """fn compare(vm: &mut Lua, r: &mut Frame, name: Opcode, ins: Instruction) -> Result<Option<Step>> {
+    let op = match name {
+        Opcode::Lt | Opcode::Lti => "<",
+        Opcode::Le | Opcode::Lei => "<=",
+        Opcode::Gti => ">",
+        Opcode::Gei => ">=",
+        _ => "==",
+    };
+    let rhs = match name {
+        Opcode::Eqk => r.constant(ins.b())?,
+        Opcode::Eq | Opcode::Lt | Opcode::Le => r.read(ins.b())?,
+        _ if ins.c() != 0 => whole_float(ins.sb()),
+        _ => Value::Int(ins.sb()),
+    };
+    let operation = vm.prepare_binary(op, r.read(ins.a())?, rhs)?;
+    finish(vm, r, operation, Destination::Test(ins.k()), None)
+}"""
+    conditional_destination = """        Destination::Test(expected) if truth(&value) != expected => r.jump(1),
+        Destination::Test(_) => r.next_jump(),"""
+    conditional_frame = """    pub(crate) fn next_jump(&mut self) -> Result<()> {
         paired_jump(&self.function.proto.code, &mut self.pc)
     }
 
-    fn jump(&mut self, offset: i64) -> Result<()> {
+    pub(crate) fn jump(&mut self, offset: i64) -> Result<()> {
         jump_pc(&mut self.pc, self.function.proto.code.len(), offset)
     }"""
     conditional_validation = """        Eq | Lt | Le | Eqk | Eqi | Lti | Lei | Gti | Gei | Test | Testset => {
@@ -8333,7 +8300,19 @@ fn primitive_math_with_mul(
             return binary(op, a, b).map(Operation::Ready);
         }"""
     stdlib = (ROOT / "src/stdlib.rs").read_text(encoding="utf8")
+    conditional_test = """        Opcode::Test | Opcode::Testset => {
+            let value = r.read(if name == Opcode::Test { a } else { b })?;
+            if truth(&value) != ins.k() {
+                r.jump(1)?;
+            } else {
+                if name == Opcode::Testset {
+                    r.write(a, value)?;
+                }
+                r.next_jump()?;
+            }
+        }"""
     if (source.count(conditional_dispatch) != 1
+            or source.count(conditional_test) != 1
             or source.count(conditional_destination) != 1
             or source.count(conditional_frame) != 1
             or validate.count(conditional_validation) != 1
@@ -8344,25 +8323,36 @@ fn primitive_math_with_mul(
             or arith_condition_ready.count("return binary(op, a, b).map(Operation::Ready);") != 1
             or opcode.count("pub const fn sb(self) -> i64 {\n        self.b() as i64 - 127") != 1):
         raise ValueError("review register comparisons and conditional JMP")
-    load_dispatch = """                Opcode::Loadi => r.write(a, Value::Int(ins.sbx()))?,
-                Opcode::Loadf => r.write(a, Value::Float(ins.sbx() as f64))?,
-                Opcode::Loadk => r.write(a, r.constant(ins.bx())?)?,
-                Opcode::Loadkx => {
-                    let idx = r.extra()?;
-                    r.write(a, r.constant(idx)?)?;
-                }
-                Opcode::Loadfalse | Opcode::Loadtrue | Opcode::Lfalseskip => {
-                    r.write(a, Value::Bool(name == Opcode::Loadtrue))?;
-                    if name == Opcode::Lfalseskip {
-                        r.jump(1)?;
-                    }
-                }
-                Opcode::Loadnil => {
-                    for i in a..=a + b {
-                        r.write(i, Value::Nil)?;
-                    }
-                }"""
-    load_frame_extra = """    fn extra(&mut self) -> Result<usize> {
+    load_dispatch = """        Opcode::Loadi => r.write(a, Value::Int(ins.sbx()))?,
+        Opcode::Loadf => r.write(a, whole_float(ins.sbx()))?,
+        Opcode::Loadk => r.write(a, r.constant(ins.bx())?)?,
+        Opcode::Loadkx => {
+            let idx = r.extra()?;
+            r.write(a, r.constant(idx)?)?;
+        }
+        Opcode::Loadfalse | Opcode::Loadtrue | Opcode::Lfalseskip => {
+            r.write(a, Value::Bool(name == Opcode::Loadtrue))?;
+            if name == Opcode::Lfalseskip {
+                r.jump(1)?;
+            }
+        }
+        Opcode::Loadnil => {
+            let mut i = 0;
+            #[cfg_attr(verus_keep_ghost, verus_spec(
+                invariant ins_ok(ins), a == ins.ra, b == ins.rb, i <= b + 1,
+                    name == Opcode::Loadnil, *vm == *old(vm),
+                    framed(*old(r), *r), r.regs.len() == old(r).regs.len(),
+                    i > 0 ==> a + i <= r.regs.len(),
+                    forall |j: int| 0 <= j < r.regs.len() ==> #[trigger] r.regs@[j]
+                        == if a <= j < a + i { Value::Nil } else { old(r).regs@[j] },
+                decreases b + 1 - i,
+            ))]
+            while i <= b {
+                r.write(a + i, Value::Nil)?;
+                i += 1;
+            }
+        }"""
+    load_frame_extra = """    pub(crate) fn extra(&mut self) -> Result<usize> {
         fetch_extra(&self.function.proto.code, &mut self.pc)
     }"""
     load_pool = """    pub(crate) fn constant(&self, n: usize) -> Result<Value> {
@@ -8405,24 +8395,16 @@ fn primitive_math_with_mul(
         raise ValueError("review register loads, pool conversion and literal PC advancement")
     numeric_loop = (ROOT / "src/numeric_loop.rs").read_text(encoding="utf8")
     register_loop = (ROOT / "src/register_loop.rs").read_text(encoding="utf8")
-    for_prepare = """                Opcode::Forprep => {
-                    if let Some(control) = crate::numeric_loop::Control::prepare(
-                        r.read(a)?,
-                        r.read(a + 1)?,
-                        r.read(a + 2)?,
-                    )
-                    .map_err(|err| {
-                        let prefix = self.stripped_prefix(r);
-                        self.for_error(prefix, err)
-                    })? {
-                        r.write(a, control.counter)?;
-                        r.write(a + 1, control.step)?;
-                        r.write(a + 2, control.index)?;
-                        register_loop::accelerate(self, r, a, ins.bx())?;
-                    } else {
-                        r.jump(ins.bx() as i64 + 1)?;
-                    }
-                }"""
+    for_prepare = """        Opcode::Forprep => match Control::prepare(r.read(a)?, r.read(a + 1)?, r.read(a + 2)?) {
+            Ok(Some(control)) => {
+                r.write(a, control.counter)?;
+                r.write(a + 1, control.step)?;
+                r.write(a + 2, control.index)?;
+                accelerate(vm, r, a, ins.bx())?;
+            }
+            Ok(None) => r.jump(ins.bx() as i64 + 1)?,
+            Err(err) => return Err(vm.loop_error(r, err)),
+        },"""
     for_control = """    pub fn from_slots([counter, step, index]: [Value; 3]) -> Self {
         Self {
             counter,
@@ -8496,7 +8478,7 @@ fn primitive_math_with_mul(
     for_tail_validate = """        Forloop | Tforloop => {
             span(a, if name == Forloop { 3 } else { 4 })?;
             loop_header(p, pc, ins, name == Tforloop)?;"""
-    for_acceleration_guard = """pub(super) fn accelerate(vm: &mut Lua, r: &Frame, a: usize, len: usize) -> Result<()> {
+    for_acceleration_guard = """pub(crate) fn accelerate(vm: &mut Lua, r: &Frame, a: usize, len: usize) -> Result<()> {
     if vm.budget.is_some()
         || vm.debug_state.hook_enabled
         || vm.collector.due()
@@ -8519,27 +8501,29 @@ fn primitive_math_with_mul(
             or validate.count(for_tail_validate) != 1
             or register_loop.count(for_acceleration_guard) != 1):
         raise ValueError("review scalar numeric FORPREP and FORLOOP dispatch")
-    tbc_dispatch = """                Opcode::Tbc => {
-                    let pc = (r.pc - 1) as u32;
-                    let name = p
-                        .debug
-                        .active_locals(pc)
-                        .nth(a)
-                        .and_then(|v| v.name.as_deref())
-                        .unwrap_or(b"?");
-                    let cell = r.regs.get(a).ok_or("invalid register")?;
-                    r.closers.add(
-                        self,
-                        a,
-                        cell,
-                        &cell.borrow(),
-                        &String::from_utf8_lossy(name),
-                    )?;
-                }"""
-    errnnil_dispatch = """                Opcode::Errnnil if r.read(a)? != Value::Nil => {
-                    return Err(self.global_error(r, ins.bx()));
-                }
-                Opcode::Errnnil => {}"""
+    tbc_dispatch = """    pub(crate) fn track_local(&self, r: &mut Frame, a: usize) -> Result<()> {
+        let pc = (r.pc - 1) as u32;
+        let name = r
+            .function
+            .proto
+            .debug
+            .active_locals(pc)
+            .nth(a)
+            .and_then(|v| v.name.as_deref())
+            .unwrap_or(b"?");
+        let cell = r.regs.get(a).ok_or("invalid register")?;
+        r.closers.add(
+            self,
+            a,
+            cell,
+            &cell.borrow(),
+            &String::from_utf8_lossy(name),
+        )
+    }"""
+    errnnil_dispatch = """        Opcode::Errnnil if r.read(a)? != Value::Nil => {
+            return Err(vm.global_error(r, ins.bx()));
+        }
+        Opcode::Errnnil => {}"""
     errnnil_validate = """        Errnnil => {
             reg(a)?;
             if ins.bx() != 0 {
@@ -8607,12 +8591,9 @@ fn primitive_math_with_mul(
         }
         Ok(())
     }"""
-    comparison_upvalue = """                Opcode::Getupval => {
-                    let value = self.live_upvalue(r, b)?.borrow().clone();
-                    r.write(a, value)?;
-                }"""
-    if (source.count(comparison_upvalue) != 1
-            or source.count("Opcode::Move => r.write(a, r.read(b)?)?,") != 1
+    comparison_upvalue = "Opcode::Getupval => r.write(a, vm.upvalue(r, b)?)?,"
+    if (dispatch.count(comparison_upvalue) != 1
+            or dispatch.count("Opcode::Move => r.write(a, r.read(b)?)?,") != 1
             or codegen.count(condition_if) != 1):
         raise ValueError("review source comparison selection and patched conditional jump")
     logical_local_returns = """    fn return_statement(&mut self, exprs: &[Expr]) -> Result<()> {
@@ -8638,11 +8619,14 @@ fn primitive_math_with_mul(
     truth_body = """pub fn truth(v: &Value) -> bool {
     !matches!(v, Nil | Bool(false))
 }"""
-    fixed_return = "Opcode::Return1 => return Ok(Step::End(ByteExit::Return(vec![r.read(a)?]))),"
+    fixed_return = """Opcode::Return1 => {
+            let value = r.read(a)?;
+            return Ok(Some(Step::End(ByteExit::Return(vec![value]))));
+        }"""
     if (any(codegen.count(part) != 1 for part in (
                 logical_local_returns, logical_return_emit,
                 logical_result_list))
-            or ops.count(truth_body) != 1 or source.count(fixed_return) != 1):
+            or ops.count(truth_body) != 1 or dispatch.count(fixed_return) != 1):
         raise ValueError("review logical source selection and single-result return")
     if ops.count('("not", v) => Ok(Bool(!truth(&v)))') != 1:
         raise ValueError("review NOT evaluation")

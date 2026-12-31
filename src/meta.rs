@@ -134,7 +134,7 @@ fn callback_key(slot: &Slot, number: Option<f64>) -> Value {
 
 /// The register VM can suspend at a metamethod and continue the original
 /// instruction with its results. Library callers resolve it immediately.
-pub(super) enum Operation {
+pub(crate) enum Operation {
     Ready(Value),
     Call(Value, Vec<Value>, &'static str),
 }
@@ -160,7 +160,7 @@ fn integer_operand(v: &Value) -> bool {
     }
 }
 
-pub(super) fn numeric_primitive(op: &str, a: &Value, b: &Value) -> bool {
+pub(crate) fn numeric_primitive(op: &str, a: &Value, b: &Value) -> bool {
     if matches!(op, "&" | "|" | "~" | "<<" | ">>") {
         integer_operand(a) && integer_operand(b)
     } else {
@@ -469,7 +469,7 @@ impl Lua {
         self.lookup_op(base, key)?.finish(self)
     }
 
-    pub(super) fn lookup_op(&self, base: Value, key: Value) -> Result<Operation> {
+    pub(crate) fn lookup_op(&self, base: Value, key: Value) -> Result<Operation> {
         if let Value::Bytes(text) = &key {
             return self.lookup_text(base, text);
         }
@@ -552,7 +552,7 @@ impl Lua {
 
     // Lua normalizes integral numbers only for storage. A missing key
     // reaches __newindex unchanged, even for nil, NaN and signed zero.
-    pub(super) fn assign_op(&mut self, base: Value, key: Value, value: Value) -> Result<Operation> {
+    pub(crate) fn assign_op(&mut self, base: Value, key: Value, value: Value) -> Result<Operation> {
         let (slot, number) = assignment_key(key);
         self.assign_slot(base, slot, number, value)
     }
@@ -635,7 +635,7 @@ impl Lua {
         self.prepare_unary(op, value)?.finish(self)
     }
 
-    pub(super) fn prepare_unary(&self, op: &str, value: Value) -> Result<Operation> {
+    pub(crate) fn prepare_unary(&self, op: &str, value: Value) -> Result<Operation> {
         if matches!(
             (op, &value),
             ("#", Value::Bytes(_)) | ("-", Value::Int(_) | Value::Float(_))
@@ -750,7 +750,7 @@ impl Lua {
         Ok(Some((start, value)))
     }
 
-    pub(super) fn prepare_binary(&mut self, op: &str, a: Value, b: Value) -> Result<Operation> {
+    pub(crate) fn prepare_binary(&mut self, op: &str, a: Value, b: Value) -> Result<Operation> {
         let number = |v: &Value| matches!(v, Value::Int(_) | Value::Float(_));
         let stringlike = |v: &Value| number(v) || matches!(v, Value::Bytes(_));
         if op == ".." && stringlike(&a) && stringlike(&b) {
