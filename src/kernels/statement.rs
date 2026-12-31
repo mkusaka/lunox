@@ -594,6 +594,27 @@ pub(crate) fn scope(g: &mut Generator<'_>, body: &Block) -> Result<()> {
     Ok(())
 }
 
+// The locals of a new function's generator: parameter i in register i.
+// With the empty pool and visible captures that codegen.rs starts from,
+// such a state satisfies the invariant every operation assumes.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures forall |g: Gen| made(g, out@, params@.len() as int) ==> #[trigger] sane(g),
+))]
+pub(crate) fn parameter_slots(params: &[String]) -> Vec<(String, usize)> {
+    let mut locals = Vec::with_capacity(params.len());
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= params.len(), locals@.len() == i,
+            forall |j: int| 0 <= j < i ==> #[trigger] locals@[j].1 == j,
+        decreases params.len() - i,
+    ))]
+    while i < params.len() {
+        locals.push((params[i].clone(), i));
+        i += 1;
+    }
+    locals
+}
+
 // The words of a while loop up to the exits of its breaks, which the
 // caller patches. Returns what the caller needs to decide on their CLOSE.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>

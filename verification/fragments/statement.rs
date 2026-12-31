@@ -1305,6 +1305,15 @@ proof fn left_block(a: Gen, inner: Gen, closed: Gen, b: Gen, body: Block)
     }
 }
 
+// A generator that has emitted nothing: these parameters, no literal, and
+// captures its enclosing functions have.
+pub(crate) closed spec fn made(g: Gen, locals: Seq<(String, usize)>, count: int) -> bool {
+    &&& g.scope.locals == locals && g.top == count && locals.len() == count && g.stack <= 255 && g.hashed
+    &&& forall |j: int| 0 <= j < count ==> #[trigger] locals[j].1 == j
+    &&& g.constants.len() == 0 && g.index is None
+    &&& forall |i: int| 0 <= i < g.captured.len() ==> visible(g.outer, #[trigger] g.captured[i]@)
+}
+
 // What a while loop does when it ends within n tests.
 pub(crate) closed spec fn iterated(test: Expr, body: Block, g: Scope, n: nat, x: Ctx, s: Store) -> Option<Store>
     decreases n,

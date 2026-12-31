@@ -12,7 +12,8 @@ use crate::kernels::expression::{
 use crate::kernels::operands::short_constant;
 use crate::kernels::sequence::{captures_stack, has_closer, specialize_code};
 use crate::kernels::statement::{
-    adjust, assign, conditional, local_declaration, scope, store, store_field, while_words,
+    adjust, assign, conditional, local_declaration, parameter_slots, scope, store, store_field,
+    while_words,
 };
 use crate::kernels::upvalues::{child_upvalue, resolve_parent};
 use crate::opcode::{Instruction, Opcode as Op};
@@ -484,12 +485,7 @@ impl Generator<'_> {
                 ..Proto::default()
             },
             top: params.len(),
-            locals: params
-                .iter()
-                .cloned()
-                .enumerate()
-                .map(|(i, n)| (n, i))
-                .collect(),
+            locals: parameter_slots(params),
             exits: Vec::new(),
             inside_closing_scope: false,
             // First-use order is still determined by upvalue_slot. Only
