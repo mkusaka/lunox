@@ -2436,7 +2436,10 @@ A block means the fold of its statements: `statements`, `statement` and
 and fusing adjacent LOADNIL words preserves the result. Every other
 statement performs `other_step`, about which nothing is known. A block that
 declares a label, and a loop whose body breaks out of it, have no meaning
-here, so the theorems say nothing about them.
+here, so the theorems say nothing about them. `break`, `goto` and `return`
+never fall through, so for them the `other_statement` assumption can only
+hold where `other_step` is nothing: bodies with a pending `break` or `goto`
+are outside these theorems.
 
 Assumed about `codegen.rs`: `other_statement` performs `other_step`;
 `while_loop` adds nothing to `while_words` when the body has no break;
