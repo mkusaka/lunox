@@ -1255,7 +1255,7 @@ impl Lua {
                 message
             }
         })?;
-        if cfg!(feature = "unify-source") {
+        if cfg!(not(feature = "tree-source")) {
             let main = Self::lower_source(&body, &lines, &identifiers, &label, Value::Table(0))?;
             return self.run_register_main(main, args);
         }
@@ -4756,9 +4756,7 @@ impl Lua {
                 self.collector.parser_tables = self.collector.parser_tables.saturating_add(*count);
             }
             let (body, (lines, identifiers)) = match parsed {
-                Ok((body, info, deep, _)) if !deep && !cfg!(feature = "unify-source") => {
-                    (body, info)
-                }
+                Ok((body, info, deep, _)) if !deep && cfg!(feature = "tree-source") => (body, info),
                 Ok((body, (lines, identifiers), _, _)) => {
                     let function =
                         match Self::lower_source(&body, &lines, &identifiers, &label, env) {
@@ -5838,7 +5836,7 @@ mod tests {
             assert_eq!(pair[1], bytes(label));
             assert_eq!(
                 lua.byte_functions.contains_key(&id),
-                cfg!(feature = "unify-source"),
+                cfg!(not(feature = "tree-source")),
                 "{label}"
             );
         }

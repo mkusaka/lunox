@@ -11,9 +11,10 @@
 
 ## Orientation
 
-- Source text runs in the tree evaluator (`src/vm.rs`). `load` of deeply
-  nested text and binary chunks run in the register VM (`src/bytevm.rs`)
-  through `src/codegen.rs`. Every semantic change needs both paths.
+- Source text and binary chunks run in the register VM (`src/bytevm.rs`).
+  `src/codegen.rs` lowers source first. The old tree evaluator (`src/vm.rs`)
+  only runs with the `tree-source` feature and is about to be removed.
+  Do not extend it.
 - Native Lua frames that would recurse in Rust are parked on heap frames
   (`src/coroutine.rs`). Depth accounting must match Lua's C call limit.
 - The C ABI is `c-host/` (C facade) plus `src/host_*.rs` (VM thread).

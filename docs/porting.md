@@ -4,12 +4,12 @@ Use trusted inputs only. This map tracks responsibilities
 in the [upstream sources](https://github.com/lua/lua/tree/v5.5.1) and the Rust
 implementation. A mapped file does not imply behavioral equivalence. The table below lists evidence and remaining differences for M1–M6.
 
-Text chunks flow through `lexer`, `compiler` and the tree evaluator in `vm`.
-When the call stack is shallow, Lua’s `load` also accepts some more deeply
-nested text chunks by lowering them to register instructions for `bytevm`.
-The separate `lunoxc` path lowers the same tree with `codegen` and serializes
-it with `chunk`. Binary chunks run in `bytevm`. Both evaluators share Lua
-values, tables, metamethods and library functions. Test each path separately.
+Text chunks flow through `lexer`, `compiler` and `codegen`, which lowers the
+syntax tree to register instructions for `bytevm`. The separate `lunoxc` path
+serializes the same lowered form with `chunk`. Binary chunks also run in
+`bytevm`. Test text and binary chunks separately, since their debug metadata
+and ownership differ. The `tree-source` feature selects the former tree
+evaluator in `vm` until it is removed.
 
 ## Source map
 

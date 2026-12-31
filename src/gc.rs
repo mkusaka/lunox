@@ -2905,7 +2905,7 @@ mod tests {
     }
 
     // The register VM gives the main chunk a function handle of its own.
-    const MAIN: usize = cfg!(feature = "unify-source") as usize;
+    const MAIN: usize = cfg!(not(feature = "tree-source")) as usize;
 
     #[test]
     fn collect_cycles_and_trace_keys_and_closed_upvalues() -> super::super::Result<()> {
