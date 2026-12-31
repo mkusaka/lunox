@@ -1,32 +1,13 @@
 //! Lua table.move uses inclusive signed integer endpoints. The valid
 //! interval can contain holes and can overlap its own destination.
+#![feature(proc_macro_hygiene)]
 use vstd::prelude::*;
 
-verus! {
-    fn move_count(first: i64, last: i64, target: i64) -> (out: std::result::Result<i64, u8>)
-        ensures out==if last<first {
-            Ok(0)
-        } else if last-first+1>i64::MAX {
-            Err(3)
-        } else if target as int+(last-first)>i64::MAX {
-            Err(4)
-        } else { Ok((last-first+1) as i64) },
-    {
-        // START RUST
-        if last < first {
-            return Ok(0);
-        }
-        if first <= 0 && last >= i64::MAX + first {
-            return Err(3);
-        }
-        let count = last - first + 1;
-        if target > i64::MAX - count + 1 {
-            return Err(4);
-        }
-        Ok(count)
-        // END RUST
-    }
+#[path = "../src/kernels/table_move.rs"]
+mod kernels;
+pub(crate) use kernels::*;
 
+verus! {
     spec fn unsigned(x:int) -> int { if x<0 { x+0x1_0000_0000_0000_0000 } else { x } }
 
     proof fn casts(value:i64)
@@ -36,24 +17,6 @@ verus! {
             assert((value as u64)==u64::MAX - ((-1i64-value) as u64)) by(bit_vector)
                 requires value<0;
         }
-    }
-
-    fn sequence_position(pos: i64, end: i64, insert: bool) -> (out: bool)
-        ensures
-            out==if insert { unsigned(pos-1)<unsigned(end as int) }
-                else { pos==end || unsigned(pos-1)<=unsigned(end as int) },
-            end>=0 && insert ==> (out==(1<=pos<=end)),
-            end>=0 && !insert ==> (out==(pos==end || 1<=pos<=end+1 || (end==i64::MAX && pos==i64::MIN))),
-    {
-        proof { casts(pos); casts(end); }
-        // START RUST
-        let offset = (pos as u64).wrapping_sub(1);
-        if insert {
-            offset < end as u64
-        } else {
-            pos == end || offset <= end as u64
-        }
-        // END RUST
     }
 
     spec fn index(n:int,i:int,backward:bool) -> int {
@@ -130,23 +93,6 @@ verus! {
         ensures after(a,first,target,n as int,n)(q)==sparse(a,first,target,n as int,q),
     {
         prefix(a,first,target,n as int,n,q);
-    }
-
-    fn gap_edges(start: i64, end: i64) -> (out: [Option<i64>; 2])
-        requires 0<=start<=end,
-        ensures
-            out[0]==if start<end { Some(start) } else { None },
-            out[1]==if start+1<end { Some((end-1) as i64) } else { None },
-    {
-        // START RUST
-        if start == end {
-            [None, None]
-        } else if start + 1 == end {
-            [Some(start), None]
-        } else {
-            [Some(start), Some(end - 1)]
-        }
-        // END RUST
     }
 
     // During an absent-to-absent run the array capacity is constant.

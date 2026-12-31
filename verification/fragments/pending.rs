@@ -3,68 +3,20 @@ use super::{CloseStack,Value};
 use crate::{sorted,drained,Slot};
 use vstd::prelude::*;
 
+#[path = "../../src/kernels/pending.rs"]
+mod kernels;
+pub(crate) use kernels::*;
+
 verus! {
 type Values = Vec<Value>;
 type PendingClose = Option<(usize, Option<usize>)>;
 
-enum CloseAction {
-    Continue,
-    Call(Slot),
-    Return(usize),
-}
-
-spec fn done(values:Option<usize>) -> CloseAction {
+pub(crate) open spec fn done(values:Option<usize>) -> CloseAction {
     match values {
         Some(list) => CloseAction::Return(list),
         None => CloseAction::Continue,
     }
 }
-
-    fn pending_count(begin: usize, end: usize, regs: usize, spill: usize) -> (out: Option<usize>)
-        ensures
-            out.is_some() == (begin<=regs && begin<=end && end<=regs+spill),
-            out.is_some() ==> begin+out.unwrap()==end,
-    {
-        // START RUST
-        if begin > regs || end < begin || (end > regs && end - regs > spill) {
-            return None;
-        }
-        Some(end - begin)
-        // END RUST
-    }
-
-    fn advance_close(closers: &mut CloseStack, pending: &mut PendingClose) -> (out: CloseAction)
-        requires old(closers).registers.len()==old(closers).values.len(),
-        ensures ({
-            let regs=old(closers).registers@;
-            let vals=old(closers).values@;
-            let p=*old(pending);
-            if p.is_some() && regs.len()>0 && regs.last()>=p.unwrap().0 {
-                &&& out==CloseAction::Call(vals.last())
-                &&& final(closers).registers@==regs.drop_last()
-                &&& final(closers).values@==vals.drop_last()
-                &&& *final(pending)==p
-            } else {
-                &&& out==if p.is_some() {done(p.unwrap().1)} else {CloseAction::Continue}
-                &&& final(closers).registers@==regs
-                &&& final(closers).values@==vals
-                &&& final(pending).is_none()
-            }
-        }),
-    {
-        // START RUST
-        let Some((level, _)) = pending.as_ref() else {
-            return CloseAction::Continue;
-        };
-        if let Some(value) = closers.pop_from(*level) {
-            return CloseAction::Call(value);
-        }
-        match pending.take() {
-            Some((_, Some(values))) => CloseAction::Return(values),
-            _ => CloseAction::Continue,
-        }
-        // END RUST
-    }
 
 // A successful method returns control to this state unchanged, regardless
 // of its result list or any mutation of the source registers. The frame
@@ -213,34 +165,6 @@ fn live_result(cell:&Slot) -> (value:Value)
 {
     *cell
 }
-
-    fn commit_return(start: usize, regs: &[Slot], values: &mut [Value]) -> (out: Option<()>)
-        ensures
-            out.is_some() == (start+old(values).len()<=regs.len()),
-            final(values).len()==old(values).len(),
-            out.is_none() ==> final(values)@==old(values)@,
-            out.is_some() ==> forall |j:int| 0<=j<old(values).len() ==>
-                #[trigger] final(values)@[j]==regs@[start+j],
-    {
-        // START RUST
-        let end = start.checked_add(values.len())?;
-        if end > regs.len() {
-            return None;
-        }
-        let mut i = 0;
-        while i < values.len()
-            invariant
-                i<=values.len()==old(values).len(),
-                start+values.len()==end<=regs.len(),
-                forall |j:int| 0<=j<i ==> #[trigger] values@[j]==regs@[start+j],
-            decreases values.len()-i,
-        {
-            values[i] = live_result(&regs[start + i]);
-            i += 1;
-        }
-        Some(())
-        // END RUST
-    }
 
 // The output buffer is arbitrary scratch of the validated length.
 // The returned arity comes from that sequence, but each position is

@@ -4,11 +4,15 @@ use super::{Address, Entry, last_write, lookup, raw};
 use crate::{Frame,Instruction,Opcode,Value,Result,a_of,b_of,c_of,tag};
 use vstd::prelude::*;
 
+#[path = "../../src/kernels/fallback.rs"]
+mod kernels;
+pub(crate) use kernels::*;
+
 verus! {
 pub(super) type Plan = (usize,Value,Value);
 
 // Position in the runtime's ordered binary-event list, plus operands.
-spec fn plan(w:u32, regs:Seq<Value>, constants:Seq<Value>) -> Result<Plan> {
+pub(crate) open spec fn plan(w:u32, regs:Seq<Value>, constants:Seq<Value>) -> Result<Plan> {
     let a = a_of(w);
     let b = b_of(w);
     let c = c_of(w);
@@ -31,29 +35,6 @@ spec fn plan(w:u32, regs:Seq<Value>, constants:Seq<Value>) -> Result<Plan> {
         }
     }
 }
-
-    fn arithmetic_operands(r: &Frame, helper: Instruction) -> (out: Result<(Value, Value)>)
-        requires 46 <= tag(helper.0) <= 48, 6 <= c_of(helper.0) <= 17,
-        ensures plan(helper.0,r.regs@,r.constants@) == match out {
-            Ok((x,y)) => Ok(((c_of(helper.0)-6) as usize,x,y)),
-            Err(_) => Err(()),
-        },
-    {
-        // START RUST
-        let x = r.read(helper.a())?;
-        let opcode = helper.opcode()?;
-        let y = match opcode {
-            Opcode::Mmbini => Value::Int(helper.sb()),
-            Opcode::Mmbink => r.constant(helper.b())?,
-            _ => r.read(helper.b())?,
-        };
-        if helper.k() && opcode != Opcode::Mmbin {
-            Ok((y, x))
-        } else {
-            Ok((x, y))
-        }
-        // END RUST
-    }
 
 fn prepare(r:&Frame, helper:Instruction) -> (out:Result<Plan>)
     requires 46 <= tag(helper.0) <= 48,

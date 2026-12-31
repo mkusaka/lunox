@@ -1,6 +1,7 @@
 //! The client keeps lua_Debug records. A frame token is its one-based
 //! position in the VM stack, never a pointer into either process.
 use super::*;
+use crate::kernels::frame_lookup::{exposed_local, frame_level};
 
 fn named(values: Values, s: &mut ApiStack, push: bool) -> Result<(i64, Vec<u8>)> {
     let mut values = values.into_iter();
@@ -64,24 +65,6 @@ fn depth(vm: &Lua, thread: usize) -> usize {
         vm.threads
             .saved_debug(thread)
             .map_or(0, |state| state.stack.len())
-    }
-}
-
-fn frame_level(depth: usize, token: usize) -> Option<usize> {
-    if token == 0 || token > depth {
-        None
-    } else {
-        Some(depth - token)
-    }
-}
-
-// Exposed temporaries use positive ordinals. Relative indices and
-// registry pseudo-indices have no meaning in lua_getlocal.
-fn exposed_local(top: usize, ordinal: i64) -> Option<usize> {
-    if ordinal <= 0 || ordinal as u64 > top as u64 {
-        None
-    } else {
-        Some(ordinal as usize - 1)
     }
 }
 

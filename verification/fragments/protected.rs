@@ -1,7 +1,15 @@
 //! Protected coroutine unwinding. Error values and handler identities are
 //! opaque. Unrelated frames neither catch errors nor own a close message.
+use crate::close_arguments;
 use super::{CloseStack,Value};
 use vstd::prelude::*;
+
+#[path = "../../src/kernels/at.rs"]
+mod kernels;
+pub(crate) use kernels::*;
+#[path = "../../src/kernels/protected.rs"]
+mod protected_kernel;
+pub(crate) use protected_kernel::*;
 
 verus! {
 // Token 0 projects the literal used for a missing protected object.
@@ -13,17 +21,9 @@ fn bytes(text:&str) -> (out:Value)
     Value::Token(0)
 }
 
-    fn at(values: &[Value], i: usize) -> (out: Value)
-        ensures out==if i<values.len() {values@[i as int]} else {Value::Nil},
-    {
-        // START RUST
-        values.get(i).cloned().unwrap_or(Value::Nil)
-        // END RUST
-    }
-
-struct Frame {
-    closing:Option<usize>,
-    native_dispatch:bool,
+pub(crate) struct Frame {
+    pub(crate) closing:Option<usize>,
+    pub(crate) native_dispatch:bool,
 }
 impl Frame {
     fn normal_close(&self) -> (out:bool)
@@ -33,16 +33,16 @@ impl Frame {
     }
 }
 
-enum Activation {
+pub(crate) enum Activation {
     Lua(Frame),
     Other,
     Protected(Option<Value>,Option<usize>),
     Closing(Value,String),
 }
 type Stack=Vec<Activation>;
-enum ByteExit { TailCall(Value,Vec<Value>) }
+pub(crate) enum ByteExit { TailCall(Value,Vec<Value>) }
 
-spec fn boundary(stack:Seq<Activation>,n:nat) -> Option<(usize,Option<usize>)>
+pub(crate) open spec fn boundary(stack:Seq<Activation>,n:nat) -> Option<(usize,Option<usize>)>
     decreases n,
 {
     if n==0 || n>stack.len() { None }
@@ -51,15 +51,7 @@ spec fn boundary(stack:Seq<Activation>,n:nat) -> Option<(usize,Option<usize>)>
     } else { boundary(stack,(n-1) as nat) }
 }
 
-    fn charged_boundary(index: usize, base: Option<usize>) -> (out: bool)
-        ensures out==(index==0 || base.is_none()),
-    {
-        // START RUST
-        index == 0 || base.is_none()
-        // END RUST
-    }
-
-spec fn charges(stack:Seq<Activation>,n:nat) -> nat
+pub(crate) open spec fn charges(stack:Seq<Activation>,n:nat) -> nat
     decreases n,
 {
     if n==0 || n>stack.len() {0}
@@ -70,30 +62,6 @@ spec fn charges(stack:Seq<Activation>,n:nat) -> nat
         } else {prev}
     }
 }
-
-    fn charged_depth(stack: &[Activation]) -> (out: usize)
-        ensures out==charges(stack@,stack@.len()), out<=stack.len(),
-    {
-        // START RUST
-        let mut i = stack.len();
-        let mut count = 0;
-        while i != 0
-            invariant
-                count+i<=stack.len(),
-                count+charges(stack@,i as nat)==charges(stack@,stack@.len()),
-            decreases i,
-        {
-            i -= 1;
-            let Activation::Protected(_, base) = &stack[i] else {
-                continue;
-            };
-            if charged_boundary(i, *base) {
-                count += 1;
-            }
-        }
-        count
-        // END RUST
-    }
 
 // The nearest protected activation is the only one removed when an
 // error unwinds a suffix. Its saved C base still catches after a yield,
@@ -115,26 +83,6 @@ proof fn discharge(stack:Seq<Activation>,n:nat)
         }
     }
 }
-
-    fn protected_boundary(stack: &[Activation]) -> (out: Option<(usize, Option<usize>)>)
-        ensures out==boundary(stack@,stack@.len()),
-    {
-        // START RUST
-        let mut i = stack.len();
-        while i != 0
-            invariant
-                i<=stack.len(),
-                boundary(stack@,i as nat)==boundary(stack@,stack@.len()),
-            decreases i,
-        {
-            i -= 1;
-            if let Activation::Protected(_, base) = &stack[i] {
-                return Some((i, *base));
-            }
-        }
-        None
-        // END RUST
-    }
 
 // Suspended handlers still catch but cost no native call on resume.
 // Only a native call opened above the current floor can discharge a
@@ -193,14 +141,6 @@ fn complete_direct_protection(
     *native_depth -= 1;
     (route, Some(live))
 }
-
-    pub(super) fn forward_protected_overflow(full: bool, handler: bool, yieldable: bool) -> (out: bool)
-        ensures out == (full || (!handler && !yieldable)),
-    {
-        // START RUST
-        full || (!handler && !yieldable)
-        // END RUST
-    }
 
 #[derive(PartialEq, Eq, Structural)]
 enum HeapProtection {
@@ -1036,7 +976,7 @@ proof fn resumed_native_budget(outer: nat, parked: Seq<Activation>, extra: nat)
 
 // Count the suffix of active normal closes. A protected failure
 // cancels the earlier native charge before any recovery callbacks.
-spec fn depth(stack:Seq<Activation>,n:nat) -> nat
+pub(crate) open spec fn depth(stack:Seq<Activation>,n:nat) -> nat
     decreases n,
 {
     if n==0 || n>stack.len() {0}
@@ -1049,29 +989,6 @@ spec fn depth(stack:Seq<Activation>,n:nat) -> nat
         }
     }
 }
-
-    fn normal_close_depth(stack: &[Activation]) -> (out: usize)
-        ensures out==depth(stack@,stack@.len()), out<=stack.len(),
-    {
-        // START RUST
-        let mut i = stack.len();
-        let mut count = 0;
-        while i != 0
-            invariant
-                count+i<=stack.len(),
-                count+depth(stack@,i as nat)==depth(stack@,stack@.len()),
-            decreases i,
-        {
-            i -= 1;
-            match &stack[i] {
-                Activation::Closing(..) | Activation::Protected(..) => return count,
-                Activation::Lua(frame) if frame.normal_close() && !frame.native_dispatch => count += 1,
-                _ => {}
-            }
-        }
-        count
-        // END RUST
-    }
 
     fn recovery_handler(frame: &Activation, resumed: bool) -> (out: Option<Value>)
         ensures out == match *frame {
@@ -1090,61 +1007,10 @@ spec fn depth(stack:Seq<Activation>,n:nat) -> nat
         // END RUST
     }
 
-spec fn target(method:Option<Value>) -> Value {
+pub(crate) open spec fn target(method:Option<Value>) -> Value {
     match method {Some(f)=>f,None=>Value::Nil}
 }
 
-    fn suspend_closer(
-        stack: &mut Stack,
-        method: Option<Value>,
-        value: Value,
-        error: Value,
-        message: String,
-    ) -> (out: ByteExit)
-        requires old(stack).len()<usize::MAX,
-        ensures
-            final(stack)@==old(stack)@.push(Activation::Closing(error,message)),
-            out->TailCall_0==target(method), out->TailCall_1@==seq![value,error],
-    {
-        // START RUST
-        stack.push(Activation::Closing(error.clone(), message));
-        ByteExit::TailCall(
-            method.unwrap_or(Value::Nil),
-            super::close_arguments(value, Some(error)),
-        )
-        // END RUST
-    }
-
-    fn resume_closer(
-        stack: &mut Stack,
-        pending: &mut Option<Value>,
-        resumed: &mut bool,
-    ) -> (out: Option<String>)
-        ensures ({
-            let s=old(stack)@;
-            if s.len()>0 && s.last() is Closing {
-                &&& out==Some(s.last()->Closing_1)
-                &&& final(stack)@==s.drop_last()
-                &&& *final(pending)==Some(s.last()->Closing_0)
-                &&& *final(resumed)
-            } else {
-                &&& out.is_none() && final(stack)@==s
-                &&& *final(pending)==*old(pending) && *final(resumed)==*old(resumed)
-            }
-        }),
-    {
-        // START RUST
-        if !matches!(stack.last(), Some(Activation::Closing(..))) {
-            return None;
-        }
-        let Activation::Closing(error, message) = stack.pop()? else {
-            return None;
-        };
-        *resumed = true;
-        *pending = Some(error);
-        Some(message)
-        // END RUST
-    }
 }
 
 verus! {

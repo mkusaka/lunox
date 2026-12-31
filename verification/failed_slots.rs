@@ -2,6 +2,7 @@
 //! Values are representation identities (float bits and byte owners
 //! included). Zero denotes nil. Registers denote distinct storage cells.
 //! The callee can change any of the live register values through aliases.
+#![feature(proc_macro_hygiene)]
 use vstd::prelude::*;
 #[path = "frame_lookup.rs"]
 mod frame_lookup;

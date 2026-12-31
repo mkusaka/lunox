@@ -1,20 +1,24 @@
 //! Resolve a child's upvalue against its parent, preserving capture order.
 use super::Upvalue;
-use crate::lowering;
+use crate::lowering::{self, local_slot};
 use std::collections::HashSet;
 use vstd::prelude::*;
+
+#[path = "../../src/kernels/upvalues.rs"]
+mod kernels;
+pub(crate) use kernels::*;
 use vstd::std_specs::hash::hash_set_inv;
 
 verus! {
-spec fn absent(slots:Seq<String>,name:Seq<char>) -> bool {
+pub(crate) open spec fn absent(slots:Seq<String>,name:Seq<char>) -> bool {
     forall |j:int| 0<=j<slots.len() ==> slots[j]@!=name
 }
 
-spec fn visible(outer:&HashSet<String>,name:Seq<char>) -> bool {
+pub(crate) open spec fn visible(outer:&HashSet<String>,name:Seq<char>) -> bool {
     name=="_ENV"@ || (exists |s:String| #[trigger] outer@.contains(s) && s@==name)
 }
 
-spec fn interned(before:Seq<String>,after:Seq<String>,outer:&HashSet<String>,
+pub(crate) open spec fn interned(before:Seq<String>,after:Seq<String>,outer:&HashSet<String>,
                 name:Seq<char>,slot:Option<usize>) -> bool {
     if absent(before,name) {
         if visible(outer,name) {
@@ -28,33 +32,7 @@ spec fn interned(before:Seq<String>,after:Seq<String>,outer:&HashSet<String>,
     }
 }
 
-    fn upvalue_slot(captured: &mut Vec<String>, outer: &HashSet<String>, name: &str) -> (slot: Option<usize>)
-        requires hash_set_inv(outer), old(captured).len()<usize::MAX,
-        ensures interned(old(captured)@,final(captured)@,outer,name@,slot),
-    {
-        // START RUST
-        let mut i = 0;
-        while i < captured.len()
-            invariant
-                captured@ == old(captured)@,
-                i <= captured.len(),
-                forall |j:int| 0<=j<i ==> captured@[j]@!=name@,
-            decreases captured.len()-i,
-        {
-            if captured[i].as_str() == name {
-                return Some(i);
-            }
-            i += 1;
-        }
-        if name != "_ENV" && !outer.contains(name) {
-            return None;
-        }
-        captured.push(name.to_owned());
-        Some(i)
-        // END RUST
-    }
-
-spec fn resolved(locals:Seq<(String,usize)>,before:Seq<String>,after:Seq<String>,
+pub(crate) open spec fn resolved(locals:Seq<(String,usize)>,before:Seq<String>,after:Seq<String>,
                  outer:&HashSet<String>,name:Seq<char>,out:Option<(bool,usize)>) -> bool {
     match lowering::lookup(locals,name,locals.len()) {
         Some(reg) => before==after && out==Some((true,reg)),
@@ -64,37 +42,6 @@ spec fn resolved(locals:Seq<(String,usize)>,before:Seq<String>,after:Seq<String>
         }
     }
 }
-
-    fn resolve_parent(
-        locals: &[(String, usize)],
-        captured: &mut Vec<String>,
-        outer: &HashSet<String>,
-        name: &str,
-    ) -> (out: Option<(bool, usize)>)
-        requires hash_set_inv(outer), old(captured).len()<usize::MAX,
-        ensures resolved(locals@,old(captured)@,final(captured)@,outer,name@,out),
-    {
-        // START RUST
-        if let Some(reg) = lowering::local_slot(locals, name) {
-            return Some((true, reg));
-        }
-        Some((false, upvalue_slot(captured, outer, name)?))
-        // END RUST
-    }
-
-    fn child_upvalue(in_stack: bool, index: usize) -> (out: Option<Upvalue>)
-        ensures out.is_some() == (index<=255),
-            out.is_some() ==> out.unwrap().in_stack==in_stack
-                && out.unwrap().index==index && out.unwrap().kind==0,
-    {
-        // START RUST
-        Some(Upvalue {
-            in_stack,
-            index: u8::try_from(index).ok()?,
-            kind: 0,
-        })
-        // END RUST
-    }
 
 spec fn extends(before:Seq<String>,after:Seq<String>) -> bool {
     before.len()<=after.len() && (forall |j:int| 0<=j<before.len() ==> after[j]==before[j])
@@ -197,53 +144,13 @@ fn child_closes(locals:&[(String,usize)],captured:&mut Vec<String>,outer:&HashSe
 // preserves the identity, irrespective of the value inside its cell.
 type Slot = usize;
 
-spec fn valid(d:Upvalue,regs:Seq<Slot>,up:Seq<Slot>) -> bool {
+pub(crate) open spec fn valid(d:Upvalue,regs:Seq<Slot>,up:Seq<Slot>) -> bool {
     d.index < if d.in_stack { regs.len() } else { up.len() }
 }
 
-spec fn bound(d:Upvalue,regs:Seq<Slot>,up:Seq<Slot>) -> Slot {
+pub(crate) open spec fn bound(d:Upvalue,regs:Seq<Slot>,up:Seq<Slot>) -> Slot {
     if d.in_stack { regs[d.index as int] } else { up[d.index as int] }
 }
-
-    fn bind_slots(
-        items: &[Upvalue],
-        registers: &[Slot],
-        inherited: &[Slot],
-    ) -> (out: std::result::Result<Vec<Slot>, &'static str>)
-        ensures
-            out.is_ok() == (forall |j:int| 0<=j<items.len() ==>
-                valid(#[trigger] items@[j],registers@,inherited@)),
-            out.is_ok() ==> out.unwrap().len()==items.len(),
-            out.is_ok() ==> forall |j:int| 0<=j<items.len() ==>
-                #[trigger] out.unwrap()@[j]==bound(items@[j],registers@,inherited@),
-            out.is_err() ==> exists |j:int| 0<=j<items.len()
-                && !valid(#[trigger] items@[j],registers@,inherited@)
-                && (forall |k:int| 0<=k<j ==> valid(#[trigger] items@[k],registers@,inherited@))
-                && out.unwrap_err()@ == if items@[j].in_stack {
-                    "invalid register"@
-                } else { "invalid upvalue"@ },
-    {
-        // START RUST
-        let mut slots = Vec::with_capacity(items.len());
-        while slots.len() < items.len()
-            invariant
-                slots.len()<=items.len(),
-                forall |j:int| 0<=j<slots.len() ==> valid(#[trigger] items@[j],registers@,inherited@),
-                forall |j:int| 0<=j<slots.len() ==> #[trigger] slots@[j]==bound(items@[j],registers@,inherited@),
-            decreases items.len()-slots.len(),
-        {
-            let item = &items[slots.len()];
-            let i = usize::from(item.index);
-            let slot = if item.in_stack {
-                registers.get(i).ok_or("invalid register")?
-            } else {
-                inherited.get(i).ok_or("invalid upvalue")?
-            };
-            slots.push(slot.clone());
-        }
-        Ok(slots)
-        // END RUST
-    }
 
 // The chosen cell is determined by the newest visible local or the first
 // capture in the parent's completed namespace, independently of payloads.

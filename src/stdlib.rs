@@ -4,6 +4,12 @@ pub(crate) mod format;
 #[path = "pack.rs"]
 pub(crate) mod pack;
 
+use crate::kernels::loaded_name::option_length;
+use crate::kernels::loops::{ldexp_step, numeric_span};
+use crate::kernels::radix::radix_integer;
+#[cfg(test)]
+use crate::kernels::radix::radix_step;
+pub(crate) use crate::kernels::string_batch::repeat_overflow;
 use crate::lexer::{Token, hex_number};
 use crate::vm::Value::{self, *};
 use std::cmp::Ordering;
@@ -14,65 +20,8 @@ pub(crate) fn option_name(bytes: &[u8]) -> &[u8] {
     &bytes[..option_length(bytes)]
 }
 
-fn option_length(bytes: &[u8]) -> usize {
-    let mut n = 0;
-    while n < bytes.len() && bytes[n] != 0 {
-        n += 1;
-    }
-    n
-}
-
 fn text(s: &str) -> Value {
     Value::bytes(s.as_bytes().to_vec())
-}
-
-fn number_space(byte: u8) -> bool {
-    byte == b' ' || matches!(byte, 9..=13)
-}
-
-fn numeric_span(bytes: &[u8]) -> (usize, usize, bool) {
-    let mut lo = 0;
-    let mut hi = bytes.len();
-    while lo < bytes.len() && number_space(bytes[lo]) {
-        lo += 1;
-    }
-    while lo < hi && number_space(bytes[hi - 1]) {
-        hi -= 1;
-    }
-    let negative = lo < hi && bytes[lo] == b'-';
-    if negative || (lo < hi && bytes[lo] == b'+') {
-        lo += 1;
-    }
-    (lo, hi, negative)
-}
-
-fn radix_step(value: u64, base: u32, byte: u8) -> Option<u64> {
-    let digit = match byte {
-        b'0'..=b'9' => byte - b'0',
-        b'A'..=b'Z' => byte - b'A' + 10,
-        b'a'..=b'z' => byte - b'a' + 10,
-        _ => return None,
-    };
-    if digit as u32 >= base {
-        return None;
-    }
-    Some(value.wrapping_mul(base as u64).wrapping_add(digit as u64))
-}
-
-fn radix_integer(bytes: &[u8], base: u32, negative: bool) -> Option<i64> {
-    if bytes.is_empty() {
-        return None;
-    }
-    let mut value = 0u64;
-    let mut i = 0;
-    while i < bytes.len() {
-        value = radix_step(value, base, bytes[i])?;
-        i += 1;
-    }
-    if negative {
-        value = 0u64.wrapping_sub(value);
-    }
-    Some(value as i64)
 }
 
 fn numeric_string(bytes: &[u8], base: Option<u32>) -> Option<Value> {
@@ -265,19 +214,6 @@ fn decomposition_nan(x: f64) -> Option<f64> {
         Some(f64::from_bits(x.to_bits() | (1 << 51)))
     } else {
         None
-    }
-}
-
-// Leave at least 54 downward steps for the last multiplication. A
-// preliminary product that rounds to at most the least normal value
-// then finishes at signed zero, even if it rounded upward.
-fn ldexp_step(remaining: i32) -> i32 {
-    if remaining < -1022 {
-        -969
-    } else if remaining > 1023 {
-        1023
-    } else {
-        remaining
     }
 }
 
@@ -702,23 +638,6 @@ pub(crate) fn string_buffer(
     out.try_reserve_exact(size)
         .map_err(|_| "not enough memory")?;
     Ok(out)
-}
-
-// str_rep bounds the full period product first, before removing the
-// trailing separator. A maximum-length payload then fails separately
-// when the auxiliary buffer reserves its terminator. Only that second
-// failure has a buffer placeholder on the Lua stack.
-pub(crate) fn repeat_overflow(len: usize, separator: usize, count: i64) -> Option<bool> {
-    if count <= 0 {
-        return None;
-    }
-    let limit = (usize::MAX as u64).min(i64::MAX as u64);
-    let period = (len as u64).saturating_add(separator as u64);
-    let full = period.saturating_mul(count as u64);
-    if full > limit {
-        return Some(false);
-    }
-    (full == limit && separator == 0).then_some(true)
 }
 
 pub(crate) fn repeat(

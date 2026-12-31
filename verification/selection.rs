@@ -1,69 +1,22 @@
 //! Selecting an entire suffix out of the borrowed tail of an argument list.
+#![feature(proc_macro_hygiene)]
 use vstd::prelude::*;
+
+#[path = "../src/kernels/selection.rs"]
+mod kernels;
+pub(crate) use kernels::*;
 
 #[path = "open_results.rs"]
 mod open_results;
 use open_results::{Slot,expanded,visible};
 
 verus! {
-// Both GETVARG paths receive an already-normalized key.
-    fn extra_index(key: i64, len: usize) -> (out: Option<usize>)
-        ensures
-            out.is_some() <==> 1 <= key <= len,
-            out.is_some() ==> out.unwrap() < len && out.unwrap() + 1 == key,
-    {
-        // START RUST
-        let offset = usize::try_from(key).ok()?.checked_sub(1)?;
-        (offset < len).then_some(offset)
-        // END RUST
-    }
-
-    fn extra_count_key(key: &[u8]) -> (out: bool)
-        ensures out == (key@.len() == 1 && key@[0] == 110),
-    {
-        // START RUST
-        key.len() == 1 && key[0] == b'n'
-        // END RUST
-    }
-
 fn read_extra<T:Copy>(values:&[T],key:i64) -> (out:Option<T>)
     ensures out == if 1 <= key <= values@.len() {Some(values@[key-1])} else {None},
 {
     let offset = extra_index(key, values.len())?;
     Some(values[offset])
 }
-
-// Lua 5.5 getnumargs validates the raw integer independently of wanted.
-    fn vararg_count(n: i64, wanted: Option<usize>) -> (out: Option<usize>)
-        ensures
-            out.is_some() <==> 0 <= n <= 1073741823,
-            out.is_some() ==> out.unwrap() <= n,
-            out.is_some() ==> out.unwrap() == match wanted {
-                Some(limit) if limit < n => limit as int,
-                _ => n as int,
-            },
-    {
-        // START RUST
-        let count = usize::try_from(n).ok()?;
-        if count > i32::MAX as usize / 2 {
-            return None;
-        }
-        match wanted {
-            Some(limit) if limit < count => Some(limit),
-            _ => Some(count),
-        }
-        // END RUST
-    }
-
-    fn vararg_space(used: usize, count: usize) -> (fits: bool)
-        ensures
-            fits <==> used + count <= 1000000,
-            !fits ==> used + count > 1000000,
-    {
-        // START RUST
-        used <= 1_000_000 && count <= 1_000_000 - used
-        // END RUST
-    }
 
 // Every raw integer probe is representable and within the declared count.
 proof fn vararg_index(n:i64, count:usize, i:usize)
@@ -77,39 +30,6 @@ spec fn requested(index:i64,len:nat) -> int {
     else if index > len { 0 }
     else { len+1-index }
 }
-
-    fn select_offset(index: i64, len: usize, available: usize) -> (out: Option<usize>)
-        requires available <= len,
-        ensures
-            out.is_some() <==> index != 0 && requested(index,len as nat) <= available,
-            out.is_some() ==> out.unwrap() + requested(index,len as nat) == available,
-    {
-        // START RUST
-        let count = match index {
-            ..=-1 => usize::try_from(index.abs_diff(0)).ok()?,
-            0 => return None,
-            1.. => len.saturating_sub(usize::try_from(index - 1).unwrap_or(usize::MAX)),
-        };
-        available.checked_sub(count)
-        // END RUST
-    }
-
-// A full call includes the selector itself. The prefix survives the
-// split and is visible below the results through a native return hook.
-    fn selector_prefix(index: i64, argc: usize) -> (out: Option<usize>)
-        ensures
-            out.is_some() <==> argc > 0 && index != 0 && index > -(argc as int),
-            out.is_some() ==> 1 <= out.unwrap() <= argc,
-            out.is_some() ==> out.unwrap() + requested(index, (argc-1) as nat) == argc,
-            out.is_some() ==> out.unwrap() == if index < 0 {argc+index}
-                else if index < argc {index as int} else {argc as int},
-    {
-        // START RUST
-        let len = argc.checked_sub(1)?;
-        let start = select_offset(index, len, len)?;
-        Some(start + 1)
-        // END RUST
-    }
 
 // Relate the actual machine offset to the values exposed by the
 // complete argument list, including an empty selection beyond the end.

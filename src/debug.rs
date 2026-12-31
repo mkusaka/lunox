@@ -1,5 +1,12 @@
 //! Call/return hooks and inspection of active Lua functions.
 use super::{Key, Lua, Result, Slot, Value, Values, at, bytes, render};
+use crate::kernels::debug_indices::upvalue_replacement;
+pub(super) use crate::kernels::frame_lookup::frame_index;
+use crate::kernels::hook_count::{count_event, hook_flags, hook_top, take_named, transfer_status};
+use crate::kernels::host_entries::short_span;
+use crate::kernels::host_upvalues::next_upvalue;
+use crate::kernels::info_options::info_extent;
+use crate::kernels::retry::overflow_site;
 use crate::stdlib::integer;
 use std::borrow::Cow;
 
@@ -10,12 +17,6 @@ mod traceback;
 // before distinguishing local slots from negative vararg positions.
 pub(super) fn debug_integer(n: i64) -> i64 {
     n as i32 as i64
-}
-
-// lua_setupvalue pops the topmost argument after checking that the
-// third argument exists. Additional arguments are therefore observable.
-fn upvalue_replacement(argc: usize) -> Option<usize> {
-    if argc < 3 { None } else { Some(argc - 1) }
 }
 
 struct DebugUpvalue {
@@ -34,16 +35,6 @@ pub(super) struct UpvalueIds {
     next: u64,
 }
 
-// The C client represents ordinary light userdata by negative signed
-// handles. Keep generated upvalue identities in the positive half.
-fn next_upvalue(current: u64) -> Option<u64> {
-    if current < i64::MAX as u64 {
-        Some(current + 1)
-    } else {
-        None
-    }
-}
-
 impl UpvalueIds {
     // Never return a host address. Weak handles do not keep captured values
     // alive and expired identities are not recycled.
@@ -60,16 +51,6 @@ impl UpvalueIds {
 }
 
 type CallName = (Cow<'static, [u8]>, &'static str);
-
-fn overflow_site(previous: Option<Vec<u8>>, success: bool, location: Vec<u8>) -> Option<Vec<u8>> {
-    if success {
-        None
-    } else if previous.is_some() {
-        previous
-    } else {
-        Some(location)
-    }
-}
 
 fn frame_name(function: Option<&Value>, name: &[u8]) -> Cow<'static, [u8]> {
     if let Some(&Value::Native(full)) = function {
@@ -403,92 +384,6 @@ impl DebugState {
             top.position = Position::Byte(f, pc);
         }
     }
-}
-
-// Lua's level zero denotes the most recent frame. The C host stores
-// an index plus one so nested calls preserve existing frame tokens.
-pub(super) fn frame_index(depth: usize, level: i64) -> Option<usize> {
-    if level < 0 || level as u64 >= depth as u64 {
-        None
-    } else {
-        Some(depth - 1 - level as usize)
-    }
-}
-
-// Return the validated prefix before the C string terminator.
-fn info_extent(options: &[u8]) -> Option<usize> {
-    let mut i = 0usize;
-    while i < options.len() && options[i] != 0 {
-        if !matches!(
-            options[i],
-            b'f' | b'l' | b'n' | b'S' | b'L' | b'r' | b't' | b'u'
-        ) {
-            return None;
-        }
-        i += 1;
-    }
-    Some(i)
-}
-
-fn hook_flags(mask: &[u8]) -> u8 {
-    let mut call = false;
-    let mut ret = false;
-    let mut line = false;
-    let mut i = 0usize;
-    while i < mask.len() && mask[i] != 0 {
-        match mask[i] {
-            b'c' => call = true,
-            b'r' => ret = true,
-            b'l' => line = true,
-            _ => {}
-        }
-        i += 1;
-    }
-    (call as u8) + 2 * (ret as u8) + 4 * (line as u8)
-}
-
-// A debugger can write false into a successful status cell. Consult
-// the original outcome before exposing the edited value to a hook.
-fn transfer_status(status: &mut Value, success: Value) -> Option<Value> {
-    if matches!(status, Value::Bool(false)) {
-        Some(success)
-    } else {
-        *status = success;
-        None
-    }
-}
-
-fn take_named(pending: &mut Option<(usize, Value)>, depth: usize) -> Option<Value> {
-    match pending.take() {
-        Some((owner, value)) if owner == depth => Some(value),
-        other => {
-            *pending = other;
-            None
-        }
-    }
-}
-
-fn hook_top(live: usize, registers: usize, args: usize, fixed: bool) -> usize {
-    let protected = if fixed && args > registers {
-        args
-    } else {
-        registers
-    };
-    live.max(protected)
-}
-
-// Hook callbacks suppress recursive delivery, but their own instructions
-// still advance the counter and reload it when a period elapses.
-fn count_event(remaining: &mut u32, period: u32, busy: bool) -> bool {
-    if *remaining == 0 {
-        return false;
-    }
-    *remaining -= 1;
-    if *remaining != 0 {
-        return false;
-    }
-    *remaining = period;
-    !busy
 }
 
 impl DebugState {
@@ -1856,24 +1751,6 @@ pub(super) fn error_source(source: &[u8]) -> Vec<u8> {
         }
         _ => short_source(source),
     }
-}
-
-fn short_span(source: &[u8]) -> (usize, usize, bool) {
-    let n = source.len();
-    if !source.is_empty() && source[0] == b'=' {
-        return (1, n.min(60), false);
-    }
-    if !source.is_empty() && source[0] == b'@' {
-        if n > 60 {
-            return (n - 56, n, true);
-        }
-        return (1, n, false);
-    }
-    let mut end = 0;
-    while end < n && end < 45 && source[end] != b'\n' {
-        end += 1;
-    }
-    (0, end, end < n || end == 45)
 }
 
 pub(super) fn short_source(source: &[u8]) -> Vec<u8> {

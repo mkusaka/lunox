@@ -1,49 +1,29 @@
 //! Atomic graph tracing and incremental sweep from live VM roots.
-use super::{Builtin, Key, Lua, Slot, TableSlot, Value};
+use super::{Key, Lua, Slot, TableSlot, Value};
+pub(super) use crate::kernels::bitmap::Object;
+#[cfg(any(feature = "c-host", test))]
+use crate::kernels::bitmap::all_sweeps;
+#[cfg(any(feature = "c-host", kani))]
+use crate::kernels::bitmap::step_credit;
+use crate::kernels::bitmap::userdata_bytes;
+#[cfg(feature = "c-host")]
+use crate::kernels::bitmap::{
+    advance_work, host_thread_charge, prototype_charge, start_host_cycle,
+};
+use crate::kernels::bootstrap::linked_bootstrap;
+use crate::kernels::finalization::{begin_finalization, combine_finalizers, pend_finalizer};
+use crate::kernels::frame::{parked_suffix, root_slots};
+pub(super) use crate::kernels::guest_layout::string_bytes;
+use crate::kernels::guest_layout::{cell_cost, closure_bytes, prototype_bytes};
+#[cfg(test)]
+use crate::kernels::host_budget::list_sweeps;
+#[cfg(any(feature = "c-host", test))]
+use crate::kernels::host_budget::{callback_starts, sweep_batches, sweep_pause};
+use crate::kernels::queue::{defer_value, pop_mark};
+use crate::kernels::string_batch::{charge_count, percent_ceiling, step_quota};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
-
-fn linked_bootstrap() -> [Builtin; 7] {
-    [
-        Builtin::Global,
-        Builtin::StringMeta,
-        Builtin::Io,
-        Builtin::FileMeta,
-        Builtin::Package,
-        Builtin::Loaded,
-        Builtin::Registry,
-    ]
-}
-
-// Lua 5.5.1 default 64-bit layout. A light C function is a value,
-// while a C closure embeds TValue slots and a Lua closure stores pointers.
-fn closure_bytes(c_function: bool, slots: usize) -> u128 {
-    if c_function && slots == 0 {
-        return 0;
-    }
-    32 + slots as u128 * if c_function { 16 } else { 8 }
-}
-
-// Lua 5.5.1 LP64 luaF_protosize. The caller owns three vector payloads
-// for fixed binary chunks. Debug locals and upvalue descriptors still
-// belong to the VM, as do the child pointers and constants.
-fn prototype_bytes(counts: [usize; 7], fixed: bool) -> u128 {
-    let children = counts[0];
-    let constants = counts[1];
-    let locals = counts[2];
-    let upvalues = counts[3];
-    let code = counts[4];
-    let lines = counts[5];
-    let absolute = counts[6];
-    let base =
-        128 + 8 * children as u128 + 16 * (constants as u128 + locals as u128 + upvalues as u128);
-    if fixed {
-        base
-    } else {
-        base + 4 * code as u128 + lines as u128 + 8 * absolute as u128
-    }
-}
 
 impl Lua {
     // Both the C string lifetime pass and the guest census need
@@ -111,10 +91,6 @@ impl Lua {
     }
 }
 
-fn cell_cost(fresh: bool) -> u128 {
-    if fresh { 40 } else { 0 }
-}
-
 #[cfg(kani)]
 #[kani::proof]
 fn guest_closure_layout() {
@@ -165,17 +141,6 @@ struct StringCensus {
     external: BTreeSet<*const Vec<u8>>,
 }
 
-// Default LP64 Lua build with 16-byte LUAI_MAXALIGN. User values
-// are inline, even if our backing table has never stored a value.
-fn userdata_bytes(payload: usize, slots: usize) -> u128 {
-    let prefix = if slots == 0 {
-        32
-    } else {
-        48 + 16 * slots as u128
-    };
-    prefix + payload as u128
-}
-
 #[cfg(kani)]
 #[kani::proof]
 fn guest_userdata_layout() {
@@ -185,14 +150,6 @@ fn guest_userdata_layout() {
     assert_eq!(offset % 16, 0);
     let units = if slots == 0 { 2 } else { slots + 3 };
     assert_eq!(offset / 16, units as u128);
-}
-
-pub(super) fn string_bytes(len: usize, fresh: bool) -> u128 {
-    if !fresh {
-        return 0;
-    }
-    let offset = if len <= 40 { 24 } else { 32 };
-    offset + len as u128 + 1
 }
 
 #[cfg(kani)]
@@ -223,13 +180,6 @@ impl StringCensus {
         };
         string_bytes(len, fresh)
     }
-}
-
-#[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
-pub(super) enum Object {
-    Table(usize),
-    Function(usize),
-    Thread(usize),
 }
 
 impl Object {
@@ -273,25 +223,11 @@ struct HostStackRoots {
 // A synchronous caller can retain live to-be-closed variables while
 // an inner block or function is running. Its existing root interval
 // survives nested root marks, including collections inside a closer.
-struct Parked {
+pub(crate) struct Parked {
     slots: std::ops::Range<usize>,
-    thread: usize,
-    depth: usize,
-    detached: bool,
-}
-
-// Error unwinding can detach only the active suffix of this thread
-// and protection depth. A previous unwind may have detached it already.
-fn parked_suffix(frames: &[Parked], thread: usize, depth: usize) -> usize {
-    let mut n = frames.len();
-    while n != 0 {
-        let frame = &frames[n - 1];
-        if frame.thread != thread || frame.depth != depth || frame.detached {
-            return n;
-        }
-        n -= 1;
-    }
-    n
+    pub(crate) thread: usize,
+    pub(crate) depth: usize,
+    pub(crate) detached: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -301,30 +237,6 @@ pub(super) struct Mark {
     objects: usize,
     #[cfg(feature = "c-host")]
     host_stacks: usize,
-}
-
-// A nested call can replace the value inside a register without
-// changing its slot. CLOSE, on the other hand, can detach a captured
-// register while preserving its current value. Compare identity only.
-fn slot_prefix(old: &[Slot], want: &[Slot]) -> usize {
-    let mut n = 0;
-    while n < old.len() && n < want.len() && Rc::ptr_eq(&old[n], &want[n]) {
-        n += 1;
-    }
-    n
-}
-
-fn root_slots(slots: &mut Vec<Slot>, base: usize, regs: &[Slot], captures: &[Slot]) {
-    let old = &slots[base..];
-    let fixed = slot_prefix(old, regs);
-    let shared = if fixed == regs.len() {
-        slot_prefix(&old[fixed..], captures)
-    } else {
-        0
-    };
-    slots.truncate(base + fixed + shared);
-    slots.extend_from_slice(&regs[fixed..]);
-    slots.extend_from_slice(&captures[shared..]);
 }
 
 impl Roots {
@@ -479,36 +391,10 @@ impl Roots {
     }
 }
 
-#[inline]
-fn defer_value<K: Copy + Ord>(pending: &mut BTreeMap<K, Vec<K>>, key: K, value: K) {
-    if let Some(values) = pending.get_mut(&key) {
-        values.push(value);
-    } else {
-        pending.insert(key, vec![value]);
-    }
-}
-
-// Only a first visit wakes the values waiting on this key.
-#[inline]
-fn pop_mark<K: Copy + Ord>(
-    queue: &mut Vec<K>,
-    marked: &mut BTreeSet<K>,
-    pending: &mut BTreeMap<K, Vec<K>>,
-) -> Option<(K, bool)> {
-    let obj = queue.pop()?;
-    if !marked.insert(obj) {
-        return Some((obj, false));
-    }
-    if let Some(mut values) = pending.remove(&obj) {
-        queue.append(&mut values);
-    }
-    Some((obj, true))
-}
-
 #[path = "gc_edges.rs"]
 mod edges;
 #[path = "gc_observation.rs"]
-mod observation;
+pub(crate) mod observation;
 
 // Lua 5.5 stores GC ratios as an excess-7 float with four fraction bits.
 pub(super) fn encode(value: u32) -> u8 {
@@ -646,20 +532,6 @@ impl HostCycle {
     }
 }
 
-#[cfg(feature = "c-host")]
-fn host_thread_charge(prefix: usize, resume: usize, active: usize, args: usize) -> usize {
-    prefix
-        .max(resume)
-        .saturating_add(active)
-        .saturating_add(args)
-        .saturating_add(2)
-}
-
-#[cfg(feature = "c-host")]
-fn prototype_charge(constants: usize, upvalues: usize, children: usize, locals: usize) -> usize {
-    1 + constants + upvalues + children + locals
-}
-
 // Snapshot the reachable tree without borrowing the parent across host
 // calls. Queue only its root now. Captured functions can discover a child
 // earlier, so each gray pop offers its own children in declaration order.
@@ -761,20 +633,6 @@ impl HostStrings {
     }
 }
 
-#[cfg(feature = "c-host")]
-fn start_host_cycle(incremental: bool, credit: bool, sweeping: bool, planned: bool) -> bool {
-    incremental && !credit && !sweeping && !planned
-}
-
-#[cfg(feature = "c-host")]
-fn advance_work(costs: &[usize], mut cursor: usize, mut budget: usize) -> (usize, usize) {
-    while cursor < costs.len() && budget != 0 {
-        budget = budget.saturating_sub(costs[cursor]);
-        cursor += 1;
-    }
-    (cursor, budget)
-}
-
 pub(super) struct Collector {
     observations: Option<Box<observation::Observations>>,
     mode: Mode,
@@ -806,55 +664,6 @@ pub(super) struct Collector {
     minormul: usize,
     majorminor: usize,
     minormajor: usize,
-}
-
-// An empty sweep list still costs one step. Subtract before rounding
-// up so even the largest saturating counter remains representable.
-#[cfg(any(feature = "c-host", test))]
-fn list_sweeps(n: usize) -> usize {
-    if n == 0 { 1 } else { (n - 1) / 20 + 1 }
-}
-
-#[cfg(any(feature = "c-host", test))]
-fn all_sweeps(
-    objects: usize,
-    separate: usize,
-    candidates: usize,
-    registered: usize,
-    pending: usize,
-) -> usize {
-    let ordinary = objects.saturating_sub(separate).saturating_add(candidates);
-    let a = list_sweeps(ordinary);
-    let b = list_sweeps(registered);
-    let c = list_sweeps(pending);
-    a + b + c + 4
-}
-
-// Sweep whole batches. Only work left after the last sweep can
-// start a finalizer, even if the last batch was partially occupied.
-#[cfg(any(feature = "c-host", test))]
-fn sweep_batches(quota: usize, remaining: usize) -> (usize, usize, usize) {
-    if quota == 0 {
-        return (remaining, 0, 0);
-    }
-    let batches = list_sweeps(quota);
-    let next = remaining.saturating_sub(batches);
-    let available = quota.saturating_sub(remaining.saturating_mul(20));
-    (next, available, batches.saturating_mul(20))
-}
-
-#[cfg(any(feature = "c-host", test))]
-fn callback_starts(available: usize, pending: usize) -> usize {
-    if available == 0 {
-        return 0;
-    }
-    let starts = (available - 1) / 10 + 1;
-    starts.min(pending)
-}
-
-#[cfg(any(feature = "c-host", test))]
-fn sweep_pause(available: usize, charged: usize) -> bool {
-    available > charged.saturating_mul(10)
 }
 
 #[test]
@@ -905,15 +714,6 @@ fn sweep_charges_saturate_before_rounding() {
     assert_eq!(all_sweeps(max, 1, max, max, max), 3 * max.div_ceil(20) + 4);
 }
 
-#[cfg(any(feature = "c-host", kani))]
-fn step_credit(remaining: u64, charged: u64, size: i64) -> u64 {
-    if size <= 0 {
-        return 0;
-    }
-    let credit = remaining.saturating_sub(charged);
-    credit.saturating_sub(size as u64)
-}
-
 #[cfg(kani)]
 #[kani::proof]
 fn signed_step_request() {
@@ -957,34 +757,11 @@ impl Default for Collector {
     }
 }
 
-// Divide after saturating the product. Avoid an overflowing +99.
-fn percent_ceiling(value: usize) -> usize {
-    if value == 0 {
-        return 0;
-    }
-    (value - 1) / 100 + 1
-}
-
 #[cfg(kani)]
 #[kani::proof]
 fn percentage_matches_standard_ceiling() {
     let value = kani::any::<usize>();
     assert_eq!(percent_ceiling(value), value.div_ceil(100));
-}
-
-fn step_quota(size: i64, stepsize: usize, stepmul: usize) -> usize {
-    let units = if size > 0 {
-        size as usize
-    } else {
-        stepsize / 64
-    };
-    percent_ceiling(units.saturating_mul(stepmul)).max(1)
-}
-
-// Number of positive charges up to and including the first checkpoint.
-// Subtract before dividing to avoid overflow even at usize::MAX.
-fn charge_count(threshold: usize, debt: usize, bytes: usize) -> usize {
-    threshold.saturating_sub(debt).saturating_sub(1) / bytes + 1
 }
 
 impl Collector {
@@ -1153,33 +930,6 @@ fn finalizer_membership_changes_only_the_requested_id() {
     kani::assume(i < 64);
     let expected = if i == id { active } else { (low >> i) & 1 != 0 };
     assert_eq!((next >> i) & 1 != 0, expected);
-}
-
-// Pop earlier batches first, in reverse registration order within each batch.
-fn combine_finalizers(mut fresh: Vec<usize>, deferred: &mut Vec<usize>) -> Vec<usize> {
-    if fresh.is_empty() {
-        std::mem::swap(&mut fresh, deferred);
-    } else {
-        fresh.append(deferred);
-    }
-    fresh
-}
-
-// Partition against the first mark, before any temporary roots are added.
-fn pend_finalizer(id: usize, live: bool, pending: &mut Vec<usize>) -> bool {
-    if !live {
-        pending.push(id);
-    }
-    live
-}
-
-// A collection can itself begin in a hook. Save the old flag before
-// any finalizer runs and restore it when the batch is complete.
-fn begin_finalization(active: &mut bool, hooks: &mut bool) -> bool {
-    *active = true;
-    let prior = *hooks;
-    *hooks = true;
-    prior
 }
 
 impl Lua {

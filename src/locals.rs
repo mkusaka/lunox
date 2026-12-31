@@ -1,6 +1,9 @@
 //! View lexical bindings without copying their values. Numeric levels count
 //! down from the active native debug call, just like the Lua stack API.
 use super::{Key, Lua, Rc, RefCell, Result, Slot, Value, Values, at, bytes};
+use crate::kernels::debug_indices::{hidden_offset, temporary};
+use crate::kernels::hook_count::{edit_local, hook_cell};
+use crate::kernels::selection::{extra_count_key, extra_index};
 
 pub(super) type Bindings = Rc<Vec<(Rc<str>, Slot)>>;
 pub(super) type Extra = Rc<RefCell<Values>>;
@@ -18,15 +21,6 @@ pub(super) fn with_extra<T>(extra: Option<&Extra>, read: impl FnOnce(&[Value]) -
     }
 }
 
-fn extra_index(key: i64, len: usize) -> Option<usize> {
-    let offset = usize::try_from(key).ok()?.checked_sub(1)?;
-    (offset < len).then_some(offset)
-}
-
-fn extra_count_key(key: &[u8]) -> bool {
-    key.len() == 1 && key[0] == b'n'
-}
-
 pub(super) fn extra_field(extra: Option<&Extra>, key: Option<Key>) -> Value {
     with_extra(extra, |values| match key {
         Some(Key::Int(i)) => {
@@ -37,25 +31,6 @@ pub(super) fn extra_field(extra: Option<&Extra>, key: Option<Key>) -> Value {
         }
         _ => Value::Nil,
     })
-}
-
-// A successful write returns only the label. A read returns the label
-// and the existing value, including nil.
-fn edit_local(name: Value, slot: &mut Value, replacement: Option<Value>) -> Values {
-    if let Some(v) = replacement {
-        *slot = v;
-        vec![name]
-    } else {
-        vec![name, slot.clone()]
-    }
-}
-
-fn hook_cell(stack: usize, level: usize, depth: usize, live: usize, index: usize) -> Option<usize> {
-    if stack.checked_sub(level) == Some(depth) {
-        index.checked_sub(live)
-    } else {
-        None
-    }
 }
 
 // Keep the suffix in the active hook's root scope. A replacement made
@@ -90,18 +65,6 @@ pub(super) struct Locals {
     hidden_fixed: Option<u8>,
     original: Option<Box<[Value]>>,
     view: Option<RegisterView>,
-}
-
-// VARARGPREP moves the function past its arguments. The old function
-// and cleared parameters are distinct from the live copies. The extras
-// still alias the callee's negative positions.
-fn hidden_offset(index: usize, live: usize, fixed: u8) -> Option<(bool, usize)> {
-    let offset = index.checked_sub(live)?;
-    if offset <= fixed as usize {
-        Some((true, offset))
-    } else {
-        Some((false, offset - fixed as usize - 1))
-    }
 }
 
 impl Locals {
@@ -362,12 +325,6 @@ impl Locals {
             );
         }
     }
-}
-
-// getlocal sees all arguments. setlocal truncates its stack to the
-// optional thread, level, position and replacement before lookup.
-fn temporary(index: usize, argc: usize, write: bool, thread: bool) -> bool {
-    index < argc && (!write || index < if thread { 4 } else { 3 })
 }
 
 impl Lua {

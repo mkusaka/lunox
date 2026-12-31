@@ -1,6 +1,12 @@
 //! Snapshots from an explicit FileLoader. Writes require a separate callback.
 //! Lua handles are opaque userdata. The bytes and cursor stay private to this VM.
 use super::{DeferredMap, Key, Lua, Rc, RefCell, Result, Value, Values, bytes, render};
+use crate::kernels::finalization::{plain_stream, standard_stream};
+#[cfg(all(feature = "c-host", target_os = "linux"))]
+use crate::kernels::host_input::{callback_values, host_buffer_size, standard_operation};
+use crate::kernels::host_input::{file_mode, line_tail, number_span, write_end};
+#[cfg(feature = "c-host")]
+pub(crate) use crate::kernels::host_input::{stream_pair, write_progress};
 use crate::stdlib::{integer, numeric};
 use crate::writer::{FileChange, MAX_SIZE, Writer, failure};
 use std::cell::Cell;
@@ -112,25 +118,6 @@ pub(super) enum FileCall {
     Lines(Value, Vec<super::Slot>),
 }
 
-#[cfg(all(feature = "c-host", target_os = "linux"))]
-fn callback_values(
-    file: &Value,
-    fields: &[Value],
-    control: Option<&Value>,
-    default: bool,
-    write: bool,
-) -> Values {
-    let mut frame = Vec::with_capacity(fields.len() + if write && !default { 2 } else { 1 });
-    if !default {
-        frame.push(control.unwrap_or(file).clone());
-    }
-    frame.extend_from_slice(fields);
-    if default || write {
-        frame.push(file.clone());
-    }
-    frame
-}
-
 impl FileCall {
     fn first_field(&self) -> usize {
         if matches!(self, Self::Default) { 1 } else { 2 }
@@ -239,24 +226,6 @@ pub(super) struct Readers {
     virtual_sinks: bool,
     environment: DeferredMap<Vec<u8>, Vec<u8>>,
     sequence: u64,
-}
-
-fn standard_stream(
-    id: usize,
-    stdout: usize,
-    stdin: Option<usize>,
-    stderr: Option<usize>,
-) -> (bool, bool) {
-    (stdin == Some(id), stdout == id || stderr == Some(id))
-}
-
-fn plain_stream(
-    direction: (bool, bool),
-    include_input: bool,
-    expected: usize,
-    actual: Option<usize>,
-) -> bool {
-    (direction.1 || include_input && direction.0) && actual == Some(expected)
 }
 
 // A standard reader.finish returns before any loader, pipe, cursor or
@@ -682,109 +651,6 @@ impl Cursor {
     }
 }
 
-// Lua 5.5 reads the longest candidate numeral, even if conversion will
-// fail (for example an unfinished exponent). Only the lookahead stays
-// in the stream. The 200-byte limit excludes initial whitespace.
-#[derive(Clone, Copy)]
-enum Numeral {
-    Start,
-    Signed,
-    Zero,
-    HexPrefix,
-    Integer,
-    HexInteger,
-    Point,
-    HexPoint,
-    Fraction,
-    HexFraction,
-    Exponent,
-    Scale,
-}
-
-enum NumberStep {
-    Space,
-    Take(Numeral),
-    End,
-    TooLong,
-}
-
-#[allow(clippy::manual_is_ascii_check)] // Explicit C-locale ranges shared with Verus.
-fn number_step(state: Numeral, used: usize, byte: u8) -> NumberStep {
-    if matches!(state, Numeral::Start) && matches!(byte, 9..=13 | 32) {
-        return NumberStep::Space;
-    }
-    let sign = matches!(byte, b'+' | b'-');
-    let decimal = matches!(byte, b'0'..=b'9');
-    let next = match state {
-        Numeral::Start if sign => Numeral::Signed,
-        s if matches!(s, Numeral::Start | Numeral::Signed) && byte == b'0' => Numeral::Zero,
-        Numeral::Zero if matches!(byte, b'x' | b'X') => Numeral::HexPrefix,
-        Numeral::Exponent if sign => Numeral::Scale,
-        s if matches!(s, Numeral::Exponent | Numeral::Scale) && decimal => Numeral::Scale,
-        Numeral::Exponent | Numeral::Scale => return NumberStep::End,
-        _ => {
-            let hex = matches!(
-                state,
-                Numeral::HexPrefix | Numeral::HexInteger | Numeral::HexPoint | Numeral::HexFraction
-            );
-            let point = matches!(
-                state,
-                Numeral::Point | Numeral::HexPoint | Numeral::Fraction | Numeral::HexFraction
-            );
-            let digits = matches!(
-                state,
-                Numeral::Zero
-                    | Numeral::Integer
-                    | Numeral::HexInteger
-                    | Numeral::Fraction
-                    | Numeral::HexFraction
-            );
-            if decimal || (hex && matches!(byte, b'a'..=b'f' | b'A'..=b'F')) {
-                match (hex, point) {
-                    (false, false) => Numeral::Integer,
-                    (true, false) => Numeral::HexInteger,
-                    (false, true) => Numeral::Fraction,
-                    (true, true) => Numeral::HexFraction,
-                }
-            } else if !point && byte == b'.' {
-                match (hex, digits) {
-                    (false, false) => Numeral::Point,
-                    (true, false) => Numeral::HexPoint,
-                    (false, true) => Numeral::Fraction,
-                    (true, true) => Numeral::HexFraction,
-                }
-            } else if digits
-                && ((!hex && matches!(byte, b'e' | b'E')) || (hex && matches!(byte, b'p' | b'P')))
-            {
-                Numeral::Exponent
-            } else {
-                return NumberStep::End;
-            }
-        }
-    };
-    if used < 200 {
-        NumberStep::Take(next)
-    } else {
-        NumberStep::TooLong
-    }
-}
-
-fn number_span(data: &[u8]) -> (usize, usize, bool) {
-    let mut state = Numeral::Start;
-    let mut start = 0;
-    let mut end = 0;
-    while end < data.len() {
-        match number_step(state, end - start, data[end]) {
-            NumberStep::Space => start += 1,
-            NumberStep::Take(next) => state = next,
-            NumberStep::End => return (start, end, true),
-            NumberStep::TooLong => return (start, end, false),
-        }
-        end += 1;
-    }
-    (start, end, true)
-}
-
 impl Cursor {
     fn seek_request(args: &[Value]) -> Result<(i64, i64)> {
         let base = match args.first() {
@@ -823,77 +689,10 @@ impl Cursor {
     }
 }
 
-fn write_end(start: usize, pending: usize, len: usize, limit: usize) -> Option<usize> {
-    if start > limit || pending > limit - start || len > limit - start - pending {
-        None
-    } else {
-        Some(start + pending + len)
-    }
-}
-
-// A newline comes from rposition on the pending write.
-fn line_tail(length: usize, newline: Option<usize>, capacity: usize) -> usize {
-    match newline {
-        Some(i) if capacity > 0 => {
-            let suffix = length - i - 1;
-            if suffix < capacity {
-                suffix
-            } else {
-                suffix % capacity
-            }
-        }
-        _ => 0,
-    }
-}
-
-#[cfg(feature = "c-host")]
-pub(crate) fn write_progress(
-    before: i64,
-    requested: usize,
-    written: i64,
-    success: bool,
-) -> Option<i64> {
-    if before < 0
-        || written < 0
-        || written as u64 > requested as u64
-        || (success && written as u64 != requested as u64)
-        || before > i64::MAX - written
-    {
-        None
-    } else {
-        Some(before + written)
-    }
-}
-
-// Write and buffering commands put the stream in the low digit. Seek
-// commands put the origin there instead. Each digit has three choices.
-#[cfg(feature = "c-host")]
-pub(crate) fn stream_pair(low: i64, high: i64) -> Option<i64> {
-    if matches!(low, 0..=2) && matches!(high, 0..=2) {
-        Some(low + 3 * high)
-    } else {
-        None
-    }
-}
-
-#[cfg(all(feature = "c-host", target_os = "linux"))]
-fn standard_operation(role: i64, action: i64) -> Option<i64> {
-    if role == 0 && action == 3 {
-        Some(9)
-    } else {
-        stream_pair(action, role)
-    }
-}
-
 #[cfg(all(feature = "c-host", target_os = "linux"))]
 fn temporary_error(code: i64) -> Values {
     let error = std::io::Error::from_raw_os_error(super::host_api::stream_errno(-code));
     io_failure(error)
-}
-
-#[cfg(all(feature = "c-host", target_os = "linux"))]
-fn host_buffer_size(size: Option<i64>) -> i64 {
-    size.unwrap_or(1024)
 }
 
 #[cfg(all(feature = "c-host", target_os = "linux"))]
@@ -921,30 +720,6 @@ fn buffer_mode(args: &[Value]) -> Result<(usize, bool)> {
     let (mode, size) = buffer_options(args)?;
     let size = usize::try_from(size.unwrap_or(8192)).map_err(|_| "invalid buffer size")?;
     Ok((if mode == 0 { 0 } else { size }, mode == 2))
-}
-
-// Lua 5.5 accepts [rwa], an optional plus and zero or more binary
-// extensions. Return the access mode prefix before extensions.
-fn file_mode(mode: &[u8]) -> Option<usize> {
-    if mode.is_empty() || !matches!(mode[0], b'r' | b'w' | b'a') {
-        return None;
-    }
-    let core = if mode.len() > 1 && mode[1] == b'+' {
-        2
-    } else {
-        1
-    };
-    let mut i = core;
-    while i < mode.len() {
-        if mode[i] == 0 {
-            return Some(core);
-        }
-        if mode[i] != b'b' {
-            return None;
-        }
-        i += 1;
-    }
-    Some(core)
 }
 
 fn filename(arg: Option<&Value>) -> Result<Vec<u8>> {

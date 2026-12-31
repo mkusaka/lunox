@@ -1,4 +1,8 @@
 //! Lua byte patterns. Backtracking uses a bounded explicit stack, never Rust recursion.
+use crate::kernels::pattern_capture::{
+    Backref, Capture, Hit, backreference, capture_at, capture_count, capture_remaining,
+    pattern_position, retry_level,
+};
 use crate::vm::Value::{self, Bytes, Int, Nil};
 use std::rc::Rc;
 
@@ -7,25 +11,6 @@ pub(crate) const MAX_WORK: usize = 8_000_000;
 const MAX_OUTPUT: usize = 64 * 1024 * 1024;
 const MAX_MATCH_DEPTH: usize = 200;
 const MAX_CAPTURES: usize = 32;
-
-#[derive(Clone, Copy)]
-enum Capture {
-    Open(usize),
-    Position(usize),
-    Span(usize, usize),
-}
-
-struct Hit {
-    start: usize,
-    end: usize,
-    captures: Vec<Capture>,
-}
-
-enum Backref {
-    Invalid,
-    Retry,
-    Compare(usize, usize),
-}
 
 enum Retry {
     Shorter { min: usize },
@@ -335,47 +320,6 @@ fn extend(out: &mut Vec<u8>, value: &[u8]) -> Result<()> {
     }
     out.extend_from_slice(value);
     Ok(())
-}
-
-fn retry_level(depth: usize, optional: bool) -> usize {
-    if optional { depth - 1 } else { depth }
-}
-
-fn backreference(captures: &[Capture], number: usize) -> Backref {
-    if number == 0 || number > captures.len() {
-        return Backref::Invalid;
-    }
-    match captures[number - 1] {
-        Capture::Open(_) => Backref::Invalid,
-        Capture::Position(_) => Backref::Retry,
-        Capture::Span(a, b) => Backref::Compare(a, b),
-    }
-}
-
-fn capture_at(hit: &Hit, index: usize) -> Option<Capture> {
-    if index == 0 || (index == 1 && hit.captures.is_empty()) {
-        Some(Capture::Span(hit.start, hit.end))
-    } else if index <= hit.captures.len() {
-        Some(hit.captures[index - 1])
-    } else {
-        None
-    }
-}
-
-fn capture_count(len: usize, find: bool, first_only: bool) -> usize {
-    if first_only || (len == 0 && !find) {
-        1
-    } else {
-        len
-    }
-}
-
-fn pattern_position(at: usize) -> i64 {
-    at as i64 + 1
-}
-
-fn capture_remaining(remaining: usize, start: usize, end: usize) -> Option<usize> {
-    remaining.checked_sub(end - start)
 }
 
 impl Hit {

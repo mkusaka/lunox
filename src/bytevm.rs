@@ -5,85 +5,42 @@ pub(super) mod register_loop;
 use super::locals::{extra_field, shared_extra, with_extra};
 use super::meta::Operation;
 use super::{Key, Lua, Rc, RefCell, Result, Slot, Value, Values, at, table_id, truth};
-use crate::chunk::{Constant, Proto, Upvalue};
+use crate::chunk::{Constant, Proto};
+use crate::kernels::arguments::{argument_gap, hole_prefix, snapshot_holes};
+use crate::kernels::concat::concat_window;
+use crate::kernels::constructor::list_key;
+use crate::kernels::continuation::error_argument;
+use crate::kernels::fallback::arithmetic_operands;
+use crate::kernels::fetch::fetch_word;
+use crate::kernels::flow::{
+    fetch_arithmetic, fetch_extra, jump_pc, native_tail_return, open_top, paired_jump,
+};
+use crate::kernels::live_close::rebind_closers;
+use crate::kernels::metamethod_site::{concat_pair, metamethod_site};
+use crate::kernels::open_results::{adopt_prefix, return_len, split_holes};
+use crate::kernels::operands::{result_end, split_range};
+pub(crate) use crate::kernels::pending::CloseAction;
+use crate::kernels::pending::{advance_close, commit_return, pending_count};
+use crate::kernels::register::primitive_integer;
+use crate::kernels::upvalues::bind_slots;
+use crate::kernels::writer::blame_register;
 use crate::opcode::{Instruction, Opcode};
 
-pub(super) enum ByteExit {
+pub(crate) enum ByteExit {
     Return(Values),
     TailCall(Value, Values),
 }
 
 #[derive(Default)]
-struct CloseStack {
+pub(crate) struct CloseStack {
     registers: Vec<usize>,
     values: Vec<Slot>,
 }
 
-type PendingClose = Option<(usize, Option<usize>)>;
+pub(crate) type PendingClose = Option<(usize, Option<usize>)>;
 
-enum CloseAction {
-    Continue,
-    Call(Slot),
-    Return(usize),
-}
-
-// The live registers hold the results throughout closing. Store only
-// their count, so debugger writes can release overwritten objects.
-#[inline]
-fn advance_close(closers: &mut CloseStack, pending: &mut PendingClose) -> CloseAction {
-    let Some((level, _)) = pending.as_ref() else {
-        return CloseAction::Continue;
-    };
-    if let Some(value) = closers.pop_from(*level) {
-        return CloseAction::Call(value);
-    }
-    match pending.take() {
-        Some((_, Some(values))) => CloseAction::Return(values),
-        _ => CloseAction::Continue,
-    }
-}
-
-fn pending_count(begin: usize, end: usize, regs: usize, spill: usize) -> Option<usize> {
-    if begin > regs || end < begin || (end > regs && end - regs > spill) {
-        return None;
-    }
-    Some(end - begin)
-}
-
-fn live_result(cell: &Slot) -> Value {
+pub(crate) fn live_result(cell: &Slot) -> Value {
     cell.borrow().clone()
-}
-
-// Validate the entire saved interval before replacing any pending value.
-fn commit_return(start: usize, regs: &[Slot], values: &mut [Value]) -> Option<()> {
-    let end = start.checked_add(values.len())?;
-    if end > regs.len() {
-        return None;
-    }
-    let mut i = 0;
-    while i < values.len() {
-        values[i] = live_result(&regs[start + i]);
-        i += 1;
-    }
-    Some(())
-}
-
-fn rebind_closers(
-    registers: &[usize],
-    cells: &mut [Slot],
-    current: &[Slot],
-    base: usize,
-) -> Option<()> {
-    let mut i = registers.len();
-    while i != 0 {
-        i -= 1;
-        let reg = registers[i];
-        if reg < base {
-            return Some(());
-        }
-        *cells.get_mut(i)? = current.get(reg)?.clone();
-    }
-    Some(())
 }
 
 impl CloseStack {
@@ -98,7 +55,7 @@ impl CloseStack {
         Ok(())
     }
 
-    fn pop_from(&mut self, reg: usize) -> Option<Slot> {
+    pub(crate) fn pop_from(&mut self, reg: usize) -> Option<Slot> {
         if *self.registers.last()? < reg {
             return None;
         }
@@ -112,25 +69,6 @@ pub(super) struct ByteFn {
     pub(super) origin: crate::codegen::Origin,
     pub(super) proto: Proto,
     pub(super) upvalues: Vec<Slot>,
-}
-
-fn bind_slots(
-    items: &[Upvalue],
-    registers: &[Slot],
-    inherited: &[Slot],
-) -> std::result::Result<Vec<Slot>, &'static str> {
-    let mut slots = Vec::with_capacity(items.len());
-    while slots.len() < items.len() {
-        let item = &items[slots.len()];
-        let i = usize::from(item.index);
-        let slot = if item.in_stack {
-            registers.get(i).ok_or("invalid register")?
-        } else {
-            inherited.get(i).ok_or("invalid upvalue")?
-        };
-        slots.push(slot.clone());
-    }
-    Ok(slots)
 }
 
 impl ByteFn {
@@ -172,27 +110,11 @@ fn slot(v: Value) -> Slot {
     Rc::new(RefCell::new(v))
 }
 
-enum Destination {
+pub(crate) enum Destination {
     Results(usize, usize),
     Register(usize),
     Test(bool),
     Discard,
-}
-
-fn error_argument(
-    waiting: &Option<Destination>,
-    callee: usize,
-    operands: usize,
-    len: usize,
-) -> Option<usize> {
-    let Some(Destination::Results(start, _)) = waiting else {
-        return None;
-    };
-    if *start != callee || operands == 1 {
-        return None;
-    }
-    let arg = start.checked_add(1)?;
-    if arg < len { Some(arg) } else { None }
 }
 
 pub(super) enum Step {
@@ -232,7 +154,7 @@ impl Suspension {
 
 /// A frame owns every value needed to continue after a CALL, including
 /// open results, captured registers and pending scope-exit handlers.
-pub(super) struct Frame {
+pub(crate) struct Frame {
     function: Rc<ByteFn>,
     pub(super) owner: Option<usize>,
     #[cfg(feature = "c-host")]
@@ -240,7 +162,7 @@ pub(super) struct Frame {
     pub(super) exposed_error: Option<std::cell::Cell<usize>>,
     varargs: Option<super::locals::Extra>,
     suspension: Suspension,
-    pub(super) native_dispatch: bool,
+    pub(crate) native_dispatch: bool,
     concat: Option<(u16, u16)>,
     closers: CloseStack,
     // A yielding __close may suspend either CLOSE or RETURN. The latter
@@ -274,39 +196,9 @@ struct Spill {
     known_nils: usize,
 }
 
-fn split_holes(len: usize, holes: usize) -> (usize, usize) {
-    (len.min(holes), len.saturating_sub(holes))
-}
-
-fn hole_prefix(tail: &[Value]) -> usize {
-    if tail.len() < 256 {
-        return 0;
-    }
-    let mut n = 0;
-    while n < tail.len() && matches!(tail[n], Value::Nil) {
-        n += 1;
-    }
-    n
-}
-
-fn snapshot_holes(tail: &[Value], known: usize) -> usize {
-    if known == 0 {
-        hole_prefix(tail)
-    } else if tail.len() < 256 {
-        0
-    } else {
-        known.min(tail.len())
-    }
-}
-
 fn scalar_prefix(tail: &[Value]) -> Option<usize> {
     let holes = hole_prefix(tail);
     tail[holes..].iter().all(scalar).then_some(holes)
-}
-
-// Both lengths partition one existing argument slice.
-fn argument_gap(fixed: usize, holes: usize) -> std::ops::Range<usize> {
-    holes..holes + fixed
 }
 
 // Binding fixed parameters consumes a prefix of the argument vector.
@@ -399,118 +291,6 @@ fn scalar(v: &Value) -> bool {
         v,
         Value::Nil | Value::Bool(_) | Value::Int(_) | Value::Float(_)
     )
-}
-
-// Reuse the incoming allocation only when it overwrites every live spill
-// value. Otherwise the untouched suffix must remain observable to hooks.
-fn adopt_prefix(start: usize, count: usize, registers: usize, old: usize) -> Option<usize> {
-    let fixed = registers.checked_sub(start)?;
-    let tail = count.checked_sub(fixed)?;
-    (tail != 0 && tail >= old).then_some(fixed)
-}
-
-fn return_len(range: (usize, usize), registers: usize, spill: (usize, usize)) -> Option<usize> {
-    let (begin, end) = range;
-    let (prefix, tail) = spill;
-    let aligned = registers.checked_sub(begin) == Some(prefix);
-    if aligned && end > registers && end - registers <= tail {
-        Some(end - begin)
-    } else {
-        None
-    }
-}
-
-// Fixed results encode their arity plus one. Only an open consumer
-// consumes the top established by the preceding producer.
-fn result_end(top: &mut Option<usize>, start: usize, count: usize) -> Option<usize> {
-    if count == 0 {
-        top.take()
-    } else {
-        start.checked_add(count - 1)
-    }
-}
-
-fn split_range(end: usize, registers: usize) -> (usize, usize) {
-    (end.min(registers), end.saturating_sub(registers))
-}
-
-// These transitions are shared with the control-flow harnesses. A jump's
-// offset is relative to the next word, including the JMP in a test pair.
-fn fetch_word(code: &[u32], pc: &mut usize) -> Option<Instruction> {
-    let word = *code.get(*pc)?;
-    *pc += 1;
-    Some(Instruction(word))
-}
-
-fn fetch_arithmetic(code: &[u32], pc: &mut usize) -> Result<Instruction> {
-    let helper = fetch_word(code, pc).ok_or("missing instruction")?;
-    if !matches!(
-        helper.opcode()?,
-        Opcode::Mmbin | Opcode::Mmbini | Opcode::Mmbink
-    ) {
-        return Err("arithmetic opcode missing metamethod instruction".into());
-    }
-    Ok(helper)
-}
-
-fn arithmetic_operands(r: &Frame, helper: Instruction) -> Result<(Value, Value)> {
-    let x = r.read(helper.a())?;
-    let opcode = helper.opcode()?;
-    let y = match opcode {
-        Opcode::Mmbini => Value::Int(helper.sb()),
-        Opcode::Mmbink => r.constant(helper.b())?,
-        _ => r.read(helper.b())?,
-    };
-    if helper.k() && opcode != Opcode::Mmbin {
-        Ok((y, x))
-    } else {
-        Ok((x, y))
-    }
-}
-
-// MMBIN has two registers and ignores k. For MMBINI/K the flip
-// exchanges the sole register with an unnameable immediate or constant.
-fn blame_register(a: usize, b: usize, registers: bool, flip: bool, second: bool) -> Option<usize> {
-    if registers {
-        Some(if second { b } else { a })
-    } else if flip == second {
-        Some(a)
-    } else {
-        None
-    }
-}
-
-fn fetch_extra(code: &[u32], pc: &mut usize) -> Result<usize> {
-    let word = fetch_word(code, pc).ok_or("missing instruction")?;
-    if word.opcode()? != Opcode::Extraarg {
-        return Err("expected EXTRAARG".into());
-    }
-    Ok(word.ax())
-}
-
-fn jump_pc(pc: &mut usize, len: usize, offset: i64) -> Result<()> {
-    *pc = crate::validate::branch_target(*pc, offset, len).ok_or("invalid jump target")?;
-    Ok(())
-}
-
-fn native_tail_return(code: &[u32], pc: usize, base: usize) -> Result<bool> {
-    let Some(&word) = code.get(pc) else {
-        return Ok(false);
-    };
-    let ret = Instruction(word);
-    Ok(ret.opcode()? == Opcode::Return && ret.a() == base && ret.b() == 0)
-}
-
-fn paired_jump(code: &[u32], pc: &mut usize) -> Result<()> {
-    let branch = fetch_word(code, pc).ok_or("missing instruction")?;
-    if branch.opcode()? != Opcode::Jmp {
-        return Err("expected conditional jump".into());
-    }
-    jump_pc(pc, code.len(), branch.sj())
-}
-
-fn open_top(start: usize, results: usize) -> Option<usize> {
-    start.checked_add(results)
 }
 
 #[cfg(kani)]
@@ -876,7 +656,7 @@ impl Frame {
         }
     }
 
-    pub(super) fn normal_close(&self) -> bool {
+    pub(crate) fn normal_close(&self) -> bool {
         self.closing.is_some()
     }
 
@@ -991,7 +771,7 @@ impl Frame {
         self.regs.get(n).ok_or_else(|| "invalid register".into())
     }
 
-    fn read(&self, n: usize) -> Result<Value> {
+    pub(crate) fn read(&self, n: usize) -> Result<Value> {
         Ok(self.reg(n)?.borrow().clone())
     }
 
@@ -1000,7 +780,7 @@ impl Frame {
         Ok(())
     }
 
-    fn constant(&self, n: usize) -> Result<Value> {
+    pub(crate) fn constant(&self, n: usize) -> Result<Value> {
         Ok(
             match self
                 .function
@@ -1153,44 +933,6 @@ impl Frame {
             self.write(start + i, at(vals, i))?;
         }
         Ok(())
-    }
-}
-
-// Both operands are byte-sized. Even before checking maxstacksize
-// the initial end is at most 510. Every continuation shrinks the window.
-fn concat_window(start: usize, end: usize) -> Option<(u16, u16)> {
-    if start < end && end - start >= 2 && end <= u16::MAX as usize {
-        Some((start as u16, end as u16))
-    } else {
-        None
-    }
-}
-
-// Reduce the rightmost remaining pair. Its left slot becomes the
-// right operand on the next visit, including after a yielding __concat.
-fn concat_pair(start: usize, end: usize) -> (usize, usize, bool) {
-    (end - 2, end - 1, end > start + 2)
-}
-
-fn metamethod_site(pc: usize, frame: usize, pair: Option<usize>) -> (usize, usize) {
-    let limit = match pair {
-        Some(left) => left.saturating_add(2).min(frame),
-        None => frame,
-    };
-    (pc.saturating_sub(1), limit)
-}
-
-// SETLIST always writes from the first slot after its encoded base.
-fn list_key(base: i64, i: usize) -> i64 {
-    base + i as i64 + 1
-}
-
-fn primitive_integer(op: Opcode, x: i64, y: i64) -> Option<i64> {
-    match op {
-        Opcode::Add | Opcode::Addi | Opcode::Addk => Some(x.wrapping_add(y)),
-        Opcode::Sub | Opcode::Subk => Some(x.wrapping_sub(y)),
-        Opcode::Mul | Opcode::Mulk => Some(x.wrapping_mul(y)),
-        _ => None,
     }
 }
 
@@ -2161,7 +1903,7 @@ impl Lua {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chunk::dump;
+    use crate::chunk::{Upvalue, dump};
 
     #[test]
     fn metamethod_yields_commit_only_on_return_and_keep_the_error_site() -> Result<()> {

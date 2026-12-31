@@ -1,15 +1,12 @@
 //! String iterators and replacements that need access to the Lua VM.
 use super::{Lua, Result, Value, Values, gc, meta::Operation};
+use crate::kernels::pattern_capture::unchanged_subject_slot;
 
 fn shared_arg(arg: Option<Value>) -> Result<std::rc::Rc<Vec<u8>>> {
     match arg {
         Some(Value::Bytes(s)) => Ok(s),
         _ => Err("string expected".into()),
     }
-}
-
-fn unchanged_subject_slot(discarded: Option<usize>) -> Option<usize> {
-    if discarded.is_some() { Some(0) } else { None }
 }
 
 fn substitution_limit(length: usize, value: Option<&Value>) -> Result<usize> {
@@ -21,7 +18,7 @@ fn substitution_limit(length: usize, value: Option<&Value>) -> Result<usize> {
     }
 }
 
-pub(super) struct SubstitutionFrame {
+pub(crate) struct SubstitutionFrame {
     source: super::Rc<Vec<u8>>,
     pattern: super::Rc<Vec<u8>>,
     buffer: crate::pattern::Substitution,

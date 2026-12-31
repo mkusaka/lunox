@@ -1,5 +1,6 @@
 //! Recover a call name only on demand. Register numbers for locals follow
 //! the order of the debug records active at the instruction in question.
+use crate::kernels::writer::{writer_step, writes_register};
 use crate::{
     chunk::{Constant, Proto},
     opcode::{Instruction, Opcode},
@@ -20,71 +21,6 @@ pub(super) fn call_site(p: &Proto, pc: usize) -> Option<(&[u8], &'static str)> {
         _ => return None,
     }
     register(p, pc, call.a())
-}
-
-// Lua only trusts an assignment if no earlier jump can skip it
-// and still reach the use. A branch in a later argument therefore
-// cannot erase a previously resolved function name.
-fn writer_step(
-    state: (usize, Option<usize>),
-    pos: usize,
-    stop: usize,
-    jump: Option<usize>,
-    writes: bool,
-) -> (usize, Option<usize>) {
-    let (mut barrier, mut writer) = state;
-    if let Some(target) = jump {
-        if target <= stop {
-            barrier = barrier.max(target);
-        }
-    } else if writes {
-        writer = (pos >= barrier).then_some(pos);
-    }
-    (barrier, writer)
-}
-
-fn writes_register(op: Opcode, a: usize, b: usize, reg: usize) -> bool {
-    // EXTRAARG after a table constructor often encodes a zero
-    // payload. It does not write R0, nor do stores or test opcodes
-    // with a coincidentally matching A field.
-    if reg < a {
-        return false;
-    }
-    match op {
-        Opcode::Loadnil => reg - a <= b,
-        Opcode::Tforcall => reg - a >= 2,
-        Opcode::Call | Opcode::Tailcall => true,
-        Opcode::Jmp
-        | Opcode::Setupval
-        | Opcode::Settabup
-        | Opcode::Settable
-        | Opcode::Seti
-        | Opcode::Setfield
-        | Opcode::Mmbin
-        | Opcode::Mmbini
-        | Opcode::Mmbink
-        | Opcode::Close
-        | Opcode::Tbc
-        | Opcode::Eq
-        | Opcode::Lt
-        | Opcode::Le
-        | Opcode::Eqk
-        | Opcode::Eqi
-        | Opcode::Lti
-        | Opcode::Lei
-        | Opcode::Gti
-        | Opcode::Gei
-        | Opcode::Test
-        | Opcode::Return
-        | Opcode::Return0
-        | Opcode::Return1
-        | Opcode::Tforprep
-        | Opcode::Setlist
-        | Opcode::Errnnil
-        | Opcode::Varargprep
-        | Opcode::Extraarg => false,
-        _ => a == reg,
-    }
 }
 
 fn definition(p: &Proto, mut stop: usize, reg: usize) -> Option<usize> {

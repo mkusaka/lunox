@@ -2,43 +2,17 @@
 //! None is nil. A Some payload stands for any Lua value by identity.
 //! This unit assumes materialized, disjoint register slots and that
 //! the scalar eligibility and capacity checks have succeeded.
+#![feature(proc_macro_hygiene)]
 use vstd::prelude::*;
+
+#[path = "../src/kernels/open_results.rs"]
+mod kernels;
+pub(crate) use kernels::*;
 
 verus! {
 pub open spec fn eligible(start:usize,count:usize,registers:usize,old_len:usize) -> bool {
     start<=registers && start+count>registers && start+count>=registers+old_len
 }
-
-    fn adopt_prefix(start: usize, count: usize, registers: usize, old: usize) -> (out: Option<usize>)
-        ensures
-            out.is_some()==eligible(start,count,registers,old),
-            out.is_some() ==> start+out.unwrap()==registers
-                && out.unwrap()<count && count-out.unwrap()>=old,
-    {
-        // START RUST
-        let fixed = registers.checked_sub(start)?;
-        let tail = count.checked_sub(fixed)?;
-        (tail != 0 && tail >= old).then_some(fixed)
-        // END RUST
-    }
-
-    fn return_len(range: (usize, usize), registers: usize, spill: (usize, usize)) -> (out: Option<usize>)
-        ensures
-            out.is_some()==(range.0+spill.0==registers && registers<range.1<=registers+spill.1),
-            out.is_some() ==> range.0+out.unwrap()==range.1
-                && spill.0<out.unwrap()<=spill.0+spill.1,
-    {
-        // START RUST
-        let (begin, end) = range;
-        let (prefix, tail) = spill;
-        let aligned = registers.checked_sub(begin) == Some(prefix);
-        if aligned && end > registers && end - registers <= tail {
-            Some(end - begin)
-        } else {
-            None
-        }
-        // END RUST
-    }
 
 pub type Slot = Option<u64>;
 
@@ -129,17 +103,6 @@ pub fn roundtrip(regs:&mut Vec<Slot>,start:usize,buf:&mut Vec<Slot>,previous:usi
     recover(regs,start,end,buf,fixed);
     assert(buf@ =~= old(buf)@);
 }
-
-    fn split_holes(len: usize, holes: usize) -> (out: (usize, usize))
-        ensures
-            out.0<=holes, out.0+out.1==len,
-            len<=holes ==> out.0==len && out.1==0,
-            len>holes ==> out.0==holes && out.1==len-holes,
-    {
-        // START RUST
-        (len.min(holes), len.saturating_sub(holes))
-        // END RUST
-    }
 
 pub open spec fn expanded(holes:nat,tail:Seq<Slot>) -> Seq<Slot> {
     Seq::new(holes,|i:int| None::<u64>)+tail

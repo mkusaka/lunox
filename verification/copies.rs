@@ -1,52 +1,14 @@
 //! Nonempty ordinary strings copied through the in-process C adapter.
 //! Each observation lists the strong counts of the distinct weak owners
 //! of one export. New owners may appear before the first empty sweep.
+#![feature(proc_macro_hygiene)]
 use vstd::prelude::*;
 
+#[path = "../src/kernels/copies.rs"]
+mod kernels;
+pub(crate) use kernels::*;
+
 verus! {
-    fn shared_identity(length: usize) -> (shared: bool)
-        ensures shared == (length<=40),
-    {
-        // START RUST
-        length <= 40
-        // END RUST
-    }
-
-    fn next_copy(last: i64) -> (out: Option<i64>)
-        ensures
-            out.is_none()==(last==i64::MAX),
-            out.is_some() ==> out.unwrap()>last && out.unwrap()>=2
-                && out.unwrap()==if last<1 { 2int } else { last+1 },
-    {
-        // START RUST
-        last.max(1).checked_add(1)
-        // END RUST
-    }
-
-    fn owner_alive(strong: usize) -> (live: bool)
-        ensures live==(strong>0),
-    {
-        // START RUST
-        strong != 0
-        // END RUST
-    }
-
-    fn retain_copy(released: &mut Vec<i64>, id: i64, live: usize, alias: bool) -> (keep: bool)
-        requires old(released).len()<usize::MAX,
-        ensures
-            keep==(live!=0 || alias),
-            final(released)@==if live==0 && !alias { old(released)@.push(id) } else { old(released)@ },
-    {
-        // START RUST
-        if live == 0 && !alias {
-            released.push(id);
-            false
-        } else {
-            true
-        }
-        // END RUST
-    }
-
 // A fresh export after a failed copy must not alias the forgotten ID,
 // even if some intermediate allocations also consumed IDs.
 fn retry(previous:i64,last:i64) -> (id:Option<i64>)

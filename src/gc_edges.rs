@@ -1,81 +1,12 @@
 //! Queue admission for one table entry and index translation for the sweep bitmap.
-use super::Object;
-
-pub(super) enum Target {
-    Skip,
-    Ready(Object),
-    Wait(Object, Object),
-}
-
-// Lua reads __mode as a C string, including when it contains embedded NULs.
-pub(super) fn weak_mode(mode: &[u8]) -> (bool, bool) {
-    let mut keys = false;
-    let mut values = false;
-    let mut i = 0usize;
-    while i < mode.len() && mode[i] != 0 {
-        if mode[i] == b'k' {
-            keys = true;
-        }
-        if mode[i] == b'v' {
-            values = true;
-        }
-        i += 1;
-    }
-    (keys, values)
-}
-
-// A missing endpoint is an inline primitive and cannot be collected.
-#[inline]
-pub(super) fn endpoint_live(object: Option<Object>, marked: impl FnOnce(Object) -> bool) -> bool {
-    match object {
-        Some(id) => marked(id),
-        None => true,
-    }
-}
-
-// Call the marked-set lookup only for a real weak key with a live value
-// edge. Primitive keys cannot be collected and never delay a value.
-#[inline]
-pub(super) fn entry_edges(
-    weak_keys: bool,
-    weak_values: bool,
-    key: Option<Object>,
-    value: Option<Object>,
-    marked: impl FnOnce(Object) -> bool,
-) -> (Option<Object>, Target) {
-    let strong_key = if weak_keys { None } else { key };
-    let target = match value {
-        None => Target::Skip,
-        Some(_) if weak_values => Target::Skip,
-        Some(v) => match key {
-            Some(k) if weak_keys && !marked(k) => Target::Wait(k, v),
-            _ => Target::Ready(v),
-        },
-    };
-    (strong_key, target)
-}
-
-#[inline]
-pub(super) fn slot(tables: usize, obj: Object) -> Option<usize> {
-    match obj {
-        Object::Table(i) => Some(i),
-        Object::Function(i) => Some(tables + i),
-        Object::Thread(_) => None,
-    }
-}
-
-#[inline]
-pub(super) fn object(tables: usize, slot: usize) -> Object {
-    if slot < tables {
-        Object::Table(slot)
-    } else {
-        Object::Function(slot - tables)
-    }
-}
+pub(super) use crate::kernels::bitmap::{
+    Target, endpoint_live, entry_edges, object, slot, weak_mode,
+};
 
 #[cfg(kani)]
 mod proofs {
     use super::*;
+    use crate::kernels::bitmap::Object;
 
     #[kani::proof]
     fn edge_admission_respects_key_liveness_and_both_weak_modes() {

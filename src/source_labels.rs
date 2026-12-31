@@ -1,6 +1,7 @@
 //! The default LP64 Lua build uses 53 pairs of weakly held C strings.
 //! The source pointer selects a pair. A hit compares the visible bytes,
 //! including their length, and leaves the replacement order unchanged.
+use crate::kernels::host_entries::label_row;
 use std::rc::{Rc, Weak};
 
 const ROWS: usize = 53;
@@ -8,10 +9,6 @@ type Row = [Weak<Vec<u8>>; 2];
 
 #[derive(Default)]
 pub(super) struct Labels(Option<Box<[Row; ROWS]>>);
-
-fn label_row(address: u32) -> usize {
-    (address as usize) % 53
-}
 
 impl Labels {
     pub(super) fn intern(&mut self, name: &Rc<Vec<u8>>) -> Rc<Vec<u8>> {

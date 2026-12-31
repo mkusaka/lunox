@@ -1,6 +1,10 @@
 //! Jump patching, register comparisons and Boolean materialization.
 use super::*;
 
+#[path = "../../src/kernels/branch.rs"]
+mod kernels;
+pub(crate) use kernels::*;
+
 verus! {
 proof fn displacement(b:u32)
     requires b <= 33554431,
@@ -10,24 +14,6 @@ proof fn displacement(b:u32)
         && ((56u32 | (b << 7)) >> 7) & 33554431u32 == b) by(bit_vector)
         requires b <= 33554431u32;
 }
-
-    pub(super) fn jump_word(from: usize, to: usize) -> (out: Option<u32>)
-        ensures
-            out.is_some() == (-16777215 <= to-from-1 <= 16777216),
-            out.is_some() ==> tag(out.unwrap()) == 56 && from+1+delta(out.unwrap()) == to,
-    {
-        proof {
-            let b = to as int - from as int - 1 + 16777215;
-            if 0 <= b <= 33554431 { displacement(b as u32); }
-        }
-        // START RUST
-        let biased = to as i128 - from as i128 - 1 + 16_777_215;
-        match biased {
-            0..=33_554_431 => Some(56 | ((biased as u32) << 7)),
-            _ => None,
-        }
-        // END RUST
-    }
 
 // Also cover encodable offsets outside the stream. The validator must
 // reject those even when the emitter can represent the displacement.
@@ -79,50 +65,6 @@ pub(super) closed spec fn relation_word(op:Seq<char>,a:u8,b:u8,jump:bool) -> u32
     else if op==">"@ { form(58,b,a,k) }
     else { form(59,b,a,k) }
 }
-
-    pub(super) fn relation(op: &str, a: u8, b: u8, jump_on_true: bool) -> (out: Option<u32>)
-        ensures out.is_some() == known(op@),
-            out.is_some() ==> out.unwrap() == relation_word(op@,a,b,jump_on_true),
-    {
-        // START RUST
-        let (tag, x, y) = if op == "==" || op == "~=" {
-            (57, a, b)
-        } else if op == "<" {
-            (58, a, b)
-        } else if op == "<=" {
-            (59, a, b)
-        } else if op == ">" {
-            (58, b, a)
-        } else if op == ">=" {
-            (59, b, a)
-        } else {
-            return None;
-        };
-        let k = (op == "~=") ^ jump_on_true;
-        Some(tag | ((x as u32) << 7) | ((k as u32) << 15) | ((y as u32) << 16))
-        // END RUST
-    }
-
-    pub(super) fn boolean_words(dest: u8) -> (out: [u32; 3])
-        ensures tag(out[0]) == 56, delta(out[0]) == 1,
-            tag(out[1]) == 6, a_of(out[1]) == dest,
-            tag(out[2]) == 7, a_of(out[2]) == dest,
-    {
-        proof {
-            assert(56u32 | (1u32 << 31) == 56u32 | (16777216u32 << 7)) by(bit_vector);
-            displacement(16777216);
-            let f = 6u32 | ((dest as u32) << 7);
-            let t = 7u32 | ((dest as u32) << 7);
-            assert(f & 127u32 == 6u32 && t & 127u32 == 7u32 &&
-                (f >> 7) & 255u32 == dest as u32 && (t >> 7) & 255u32 == dest as u32)
-                by(bit_vector)
-                requires f == 6u32 | ((dest as u32) << 7), t == 7u32 | ((dest as u32) << 7);
-        }
-        // START RUST
-        let a = (dest as u32) << 7;
-        [56 | (1 << 31), 6 | a, 7 | a]
-        // END RUST
-    }
 
 proof fn form_fields(t:u32,x:u8,y:u8,k:bool)
     requires t < 128,
@@ -274,39 +216,6 @@ proof fn ordered(op:Seq<char>,out:Seq<char>,swap:bool,x:i64,y:i64)
     assert("<"@[0] != ">"@[0]);
 }
 
-    pub(super) fn comparison_order(op: &str, swap: bool) -> (out: &str)
-        requires known(op@),
-        ensures known(out@), out@ == ordered_op(op@, swap),
-            (op@=="=="@ || op@=="~="@) ==> out@ == op@,
-            forall |x:i64,y:i64| #[trigger] holds(out@,x,y) ==
-                if swap { holds(op@,y,x) } else { holds(op@,x,y) },
-    {
-        proof {
-            let result = if !swap { op@ } else if op@=="<"@ { ">"@ } else if op@=="<="@ { ">="@ }
-                else if op@==">"@ { "<"@ } else if op@==">="@ { "<="@ } else { op@ };
-            assert forall |x:i64,y:i64| #[trigger] holds(result,x,y) ==
-                if swap { holds(op@,y,x) } else { holds(op@,x,y) } by {
-                ordered(op@,result,swap,x,y);
-            }
-            ordered(op@,result,swap,0,0);
-        }
-        // START RUST
-        if !swap {
-            op
-        } else if op == "<" {
-            ">"
-        } else if op == "<=" {
-            ">="
-        } else if op == ">" {
-            "<"
-        } else if op == ">=" {
-            "<="
-        } else {
-            op
-        }
-        // END RUST
-    }
-
 pub(super) open spec fn small_tag(op:Seq<char>) -> u32 {
     if op=="=="@ || op=="~="@ { 61 }
     else if op=="<"@ { 62 }
@@ -334,63 +243,6 @@ proof fn decoded(t:u32,a:u8,b:u32,k:bool,f:bool)
         requires t < 128u32, b <= 255u32,
             w == t | ((a as u32) << 7) | ((k as u32) << 15) | (b << 16) | ((f as u32) << 24);
 }
-
-    pub(super) fn compare_small(op: &str, reg: u8, n: i64, float: bool, jump: bool) -> (out: Option<u32>)
-        ensures out.is_some() == (known(op@) && -127 <= n <= 128),
-            out.is_some() ==> ({
-                let w = out.unwrap();
-                tag(w)==small_tag(op@) && a_of(w)==reg && b_of(w)-127==n && c_of(w)==float as int
-                && (w & (1u32 << 15) != 0) == ((op@=="~="@) != jump)
-            }),
-    {
-        proof {
-            if -127 <= n <= 128 {
-                decoded(small_tag(op@),reg,(n+127) as u32,(op@=="~="@) != jump,float);
-            }
-        }
-        // START RUST
-        let tag = if op == "==" || op == "~=" {
-            61
-        } else if op == "<" {
-            62
-        } else if op == "<=" {
-            63
-        } else if op == ">" {
-            64
-        } else if op == ">=" {
-            65
-        } else {
-            return None;
-        };
-        let b = match n {
-            -127..=128 => (n + 127) as u32,
-            _ => return None,
-        };
-        let k = (op == "~=") ^ jump;
-        let base = tag | ((reg as u32) << 7) | ((k as u32) << 15);
-        Some(base | (b << 16) | ((float as u32) << 24))
-        // END RUST
-    }
-
-    pub(super) fn compare_pool(op: &str, reg: u8, index: u8, jump: bool) -> (out: Option<u32>)
-        ensures out.is_some() == (op@=="=="@ || op@=="~="@),
-            out.is_some() ==> ({
-                let w = out.unwrap();
-                tag(w)==60 && a_of(w)==reg && b_of(w)==index && c_of(w)==0
-                && (w & (1u32 << 15) != 0) == ((op@=="~="@) != jump)
-            }),
-    {
-        proof {
-            form_fields(60,reg,index,(op@=="~="@) != jump);
-        }
-        // START RUST
-        if op != "==" && op != "~=" {
-            return None;
-        }
-        let k = (op == "~=") ^ jump;
-        Some(60 | ((reg as u32) << 7) | ((k as u32) << 15) | ((index as u32) << 16))
-        // END RUST
-    }
 
 // Execute either an immediate test or a constant equality against a
 // patched forward or backward target. Fallthrough remains in bounds.

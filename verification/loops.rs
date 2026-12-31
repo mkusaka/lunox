@@ -1,6 +1,14 @@
 //! Signed mathematical loop bounds once FORPREP has rounded the limit.
 //! Distance and magnitude are nonnegative, even for a minimum i64 step.
+#![feature(proc_macro_hygiene)]
 use vstd::prelude::*;
+
+#[path = "../src/kernels/loops.rs"]
+mod kernels;
+pub(crate) use kernels::*;
+#[path = "../src/kernels/countdown.rs"]
+mod countdown_kernel;
+pub(crate) use countdown_kernel::*;
 
 verus! {
     proof fn increasing(start:int, end:int, step:int)
@@ -80,6 +88,11 @@ verus! {
         }
     }
 
+    spec fn countdown(x:i64, limit:i64, d:i64) -> Option<u64> {
+        if (d > 0 && x > limit) || (d < 0 && x < limit) { None }
+        else { Some((x.abs_diff(limit) as int / d.abs_diff(0) as int) as u64) }
+    }
+
     proof fn initial(x:int, end:int, d:int)
         requires x <= end, d > 0,
         ensures live(x,end,d,(end-x)/d),
@@ -93,7 +106,7 @@ verus! {
         assert((n+1)*(-d) == -((n+1)*d)) by(nonlinear_arith);
     }
 
-    fn integer_remaining(start: i64, end: i64, delta: i64) -> (result: Option<u64>)
+    fn counted(start: i64, end: i64, delta: i64) -> (result: Option<u64>)
         requires delta != 0,
         ensures
             result.is_none() <==> (delta > 0 && start > end || delta < 0 && start < end),
@@ -109,12 +122,7 @@ verus! {
                 initial(-start,-end,-delta);
             }
         }
-        // START RUST
-        if (delta > 0 && start > end) || (delta < 0 && start < end) {
-            return None;
-        }
-        Some(start.abs_diff(end) / delta.abs_diff(0))
-        // END RUST
+        integer_remaining(start, end, delta)
     }
 
     proof fn progress(x:int, end:int, d:int, n:int)
@@ -170,23 +178,6 @@ verus! {
             assert(if d>0 { y+d>end } else { y+d<end });
         }
         assert(k==n <==> (if d>0 { y+d>end } else { y+d<end }));
-    }
-
-    fn integer_next(count: u64, x: i64, delta: i64) -> (result: Option<(u64, i64)>)
-        ensures
-            result.is_none() <==> count == 0,
-            match result {
-                Some((n,y)) => n+1 == count &&
-                    (i64::MIN <= x+delta <= i64::MAX ==> y == x+delta),
-                None => true,
-            },
-    {
-        // START RUST
-        if count == 0 {
-            return None;
-        }
-        Some((count - 1, x.wrapping_add(delta)))
-        // END RUST
     }
 
     fn checked_transition(count:u64, x:i64, end:i64, delta:i64) -> (p:Option<(u64,i64)>)
@@ -310,76 +301,6 @@ verus! {
         }
     }
 
-    fn signed_digit(value: i64, byte: u8, negative: bool) -> (out: Option<i64>)
-        requires if negative { value <= 0 } else { value >= 0 },
-        ensures ({
-            let d = byte as int - 48;
-            let x = value * 10 + if negative { -d } else { d };
-            &&& out.is_some() <==> (0 <= d <= 9 && i64::MIN <= x <= i64::MAX)
-            &&& out.is_some() ==> out.unwrap() == x
-            &&& out.is_some() ==> (if negative { out.unwrap() <= 0 } else { out.unwrap() >= 0 })
-        }),
-    {
-        // START RUST
-        if byte < b'0' {
-            return None;
-        }
-        let digit = (byte - b'0') as i64;
-        if digit > 9 {
-            return None;
-        }
-        if negative {
-            if value < -922337203685477580 || (value == -922337203685477580 && digit > 8) {
-                return None;
-            }
-            Some(value * 10 - digit)
-        } else {
-            if value > 922337203685477580 || (value == 922337203685477580 && digit > 7) {
-                return None;
-            }
-            Some(value * 10 + digit)
-        }
-        // END RUST
-    }
-
-    pub(crate) fn decimal_integer(digits: &[u8], negative: bool) -> (out: Option<i64>)
-        ensures
-            out.is_some() == (digits.len() > 0 && signed_prefix(digits@,digits@.len(),negative).is_some()),
-            out.is_some() ==> out.unwrap() == signed_prefix(digits@,digits@.len(),negative).unwrap(),
-    {
-        // START RUST
-        if digits.is_empty() {
-            return None;
-        }
-        let mut value = 0;
-        let mut i = 0;
-        while i < digits.len()
-            invariant
-                digits.len()>0, i<=digits.len(),
-                signed_prefix(digits@,i as nat,negative)==Some(value as int),
-                if negative { value<=0 } else { value>=0 },
-            decreases digits.len()-i,
-        {
-            let parsed = signed_digit(value, digits[i], negative);
-            proof {
-                let n=(i+1) as nat;
-                assert((n-1) as nat==i);
-                assert(digits@[n-1]==digits@[i as int]);
-                if parsed.is_none() {
-                    assert(signed_prefix(digits@,n,negative).is_none());
-                    invalid_stays_invalid(digits@,n,digits@.len(),negative);
-                } else {
-                    assert(signed_prefix(digits@,n,negative)==Some(parsed.unwrap() as int));
-                }
-            }
-            let next = parsed?;
-            value = next;
-            i += 1;
-        }
-        Some(value)
-        // END RUST
-    }
-
     fn decimal_limit(start:i64, digits:&[u8], neg:bool, step:i64) -> (count:Option<u64>)
         requires step != 0, digits.len()>0, signed_prefix(digits@,digits@.len(),neg).is_some(),
         ensures ({
@@ -389,19 +310,11 @@ verus! {
         }),
     {
         let bound = decimal_integer(digits,neg).unwrap();
-        integer_remaining(start,bound,step)
+        counted(start,bound,step)
     }
 
     spec fn space(b:u8) -> bool {
         b==32 || 9<=b<=13
-    }
-
-    fn number_space(byte: u8) -> (out: bool)
-        ensures out==space(byte),
-    {
-        // START RUST
-        byte == b' ' || matches!(byte, 9..=13)
-        // END RUST
     }
 
     spec fn trimmed_at(s:Seq<u8>, start:int, lo:int, hi:int, neg:bool) -> bool {
@@ -441,41 +354,6 @@ verus! {
         }
     }
 
-    fn numeric_span(bytes: &[u8]) -> (out: (usize, usize, bool))
-        ensures out.0<=out.1<=bytes.len(),
-            trimmed(bytes@,out.0 as int,out.1 as int,out.2),
-    {
-        // START RUST
-        let mut lo = 0;
-        let mut hi = bytes.len();
-        while lo < bytes.len() && number_space(bytes[lo])
-            invariant
-                lo<=bytes.len(),
-                forall |i:int| 0<=i<lo ==> space(#[trigger] bytes@[i]),
-            decreases bytes.len()-lo,
-        {
-            lo += 1;
-        }
-        while lo < hi && number_space(bytes[hi - 1])
-            invariant
-                lo<=hi<=bytes.len(),
-                lo<bytes.len() ==> !space(bytes@[lo as int]),
-                forall |i:int| 0<=i<lo ==> space(#[trigger] bytes@[i]),
-                forall |i:int| hi<=i<bytes.len() ==> space(#[trigger] bytes@[i]),
-            decreases hi-lo,
-        {
-            hi -= 1;
-        }
-        let ghost start = lo;
-        let negative = lo < hi && bytes[lo] == b'-';
-        if negative || (lo < hi && bytes[lo] == b'+') {
-            lo += 1;
-        }
-        proof { assert(trimmed_at(bytes@,start as int,lo as int,hi as int,negative)); }
-        (lo, hi, negative)
-        // END RUST
-    }
-
     // Outer None selects the nondecimal or floating fallback.
     // Some(None) is a well-formed decimal whose loop must be skipped.
     fn text_limit(start:i64, raw:&[u8], step:i64) -> (out:(usize,usize,bool,Option<Option<u64>>))
@@ -502,25 +380,6 @@ verus! {
             return (lo,hi,neg,None);
         }
         (lo,hi,neg,Some(decimal_limit(start,digits,neg,step)))
-    }
-
-    fn ldexp_step(remaining: i32) -> (step: i32)
-        ensures
-            -1022 <= step <= 1023,
-            0 < remaining ==> 0 < step <= remaining,
-            remaining < 0 ==> remaining <= step < 0,
-            remaining < 0 && remaining != step ==> remaining-step <= -54,
-            step != remaining ==> step == -969 || step == 1023,
-    {
-        // START RUST
-        if remaining < -1022 {
-            -969
-        } else if remaining > 1023 {
-            1023
-        } else {
-            remaining
-        }
-        // END RUST
     }
 
     // Sum the exponents consumed by the Rust loop. If a product

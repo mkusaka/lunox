@@ -1,50 +1,13 @@
 //! Refinement of a compressed, hole-free array storing t[i] = i.
 //! Capacity is the number of reserved slots and stays fixed for one run.
+#![feature(proc_macro_hygiene)]
 use vstd::prelude::*;
 
+#[path = "../src/kernels/identity.rs"]
+mod kernels;
+pub(crate) use kernels::*;
+
 verus! {
-mod growth {
-    use vstd::prelude::*;
-
-    pub(super) fn slot_key(i: usize) -> (key: i64)
-        requires i < i64::MAX,
-        ensures key == i+1,
-    {
-        // START RUST
-        i as i64 + 1
-        // END RUST
-    }
-
-    pub(super) fn array_offset(key: i64) -> (out: Option<usize>)
-        ensures
-            out.is_some() <==> 1 <= key <= usize::MAX,
-            out.is_some() ==> out.unwrap()+1 == key,
-    {
-        // START RUST
-        usize::try_from(key).ok()?.checked_sub(1)
-        // END RUST
-    }
-}
-
-    fn dense_run(index: i64, count: usize, len: usize, capacity: usize) -> (out: Option<(usize, i64)>)
-        requires len <= capacity < i64::MAX,
-        ensures
-            out.is_some() <==> index == len+1 && count > 0 && len < capacity,
-            match out {
-                None => true,
-                Some((n,end)) => 0 < n <= count && n+len <= capacity
-                    && (n == count || n+len == capacity) && end == index+n,
-            },
-    {
-        // START RUST
-        let n = count.min(capacity - len);
-        if n > 0 && growth::array_offset(index) == Some(len) {
-            Some((n, index + n as i64))
-        } else {
-            None
-        }
-        // END RUST
-    }
 
 spec fn expanded(n:nat) -> Seq<i64> {
     Seq::new(n, |i:int| (i+1) as i64)
@@ -89,7 +52,7 @@ fn materialize(n:usize) -> (slots:Vec<i64>)
             forall |i:int| 0 <= i < slots.len() ==> #[trigger] slots@[i] == i+1,
         decreases n-slots.len(),
     {
-        slots.push(growth::slot_key(slots.len()));
+        slots.push(slot_key(slots.len()));
     }
     assert(slots@ =~= expanded(n as nat));
     slots
@@ -101,7 +64,7 @@ fn contains(len:usize,key:i64) -> (yes:bool)
     requires len < i64::MAX,
     ensures yes <==> 1 <= key <= expanded(len as nat).len(),
 {
-    match growth::array_offset(key) { Some(i) => i < len, None => false }
+    match array_offset(key) { Some(i) => i < len, None => false }
 }
 
 fn get(len:usize,key:i64) -> (v:Option<i64>)
@@ -127,13 +90,13 @@ fn next(len:usize, key:Option<i64>) -> (out:Result<Option<(i64,i64)>,()>)
     let i = match key {
         None => 0,
         Some(k) => {
-            let Some(offset) = growth::array_offset(k) else { return Err(()); };
+            let Some(offset) = array_offset(k) else { return Err(()); };
             if offset >= len { return Err(()); }
             offset + 1
         },
     };
     if i < len {
-        let k = growth::slot_key(i);
+        let k = slot_key(i);
         Ok(Some((k,k)))
     } else { Ok(None) }
 }
@@ -157,7 +120,7 @@ fn store(len:&mut usize, count:usize, capacities:&Vec<usize>) -> (used:usize)
             &&& used == capacities.len() || capacities@[used as int] <= *final(len)
         },
 {
-    let mut index = growth::slot_key(*len);
+    let mut index = slot_key(*len);
     let mut left = count;
     let mut i = 0;
     while left != 0 && i < capacities.len() && capacities[i] > *len

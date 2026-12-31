@@ -3,6 +3,7 @@
 pub const LUA_VERSION: &str = "Lua 5.5";
 
 pub mod compiler;
+mod kernels;
 pub mod lexer;
 mod ops;
 mod pattern;

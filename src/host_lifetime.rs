@@ -1,5 +1,7 @@
 //! Only integer handles cross the C channel. Positive IDs identify
 //! userdata, negative IDs external strings, zero is never a release.
+pub(super) use crate::kernels::guest_layout::external_bytes;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Handle(i64);
 
@@ -11,10 +13,6 @@ pub(super) enum Kind {
 
 pub(super) fn internalize_key(length: usize) -> bool {
     length <= 40
-}
-
-pub(super) fn external_bytes(owned: bool) -> u128 {
-    if owned { 48 } else { 32 }
 }
 
 impl Handle {

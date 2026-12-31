@@ -1,20 +1,9 @@
 //! Read the embedding process's input stream via bounded C requests.
 //! One byte of lookahead suffices for read(0) and the number scanner.
 use super::super::host_api::read_stream;
-use super::{Format, NumberStep, Numeral, Result, Value, number_step};
+use super::{Format, Result, Value};
+use crate::kernels::host_input::{NumberStep, Numeral, input_count, number_step, pushback};
 use std::io;
-
-fn input_count(goal: usize, done: usize) -> Option<i64> {
-    if done > goal {
-        None
-    } else {
-        Some((goal - done).min(1024) as i64)
-    }
-}
-
-fn pushback(byte: u8) -> i64 {
-    -2 - byte as i64
-}
 
 fn number(mut read: impl FnMut(i64) -> io::Result<Vec<u8>>) -> io::Result<Value> {
     let mut token = Vec::new();

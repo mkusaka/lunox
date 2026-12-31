@@ -1,38 +1,13 @@
 //! Lua 5.5 stores the __call redirect count in a four-bit field.
 //! Prove handler precedence, receiver ordering and the exact boundary.
+#![feature(proc_macro_hygiene)]
 use vstd::prelude::*;
 
+#[path = "../src/kernels/redirect.rs"]
+mod kernels;
+pub(crate) use kernels::*;
+
 verus! {
-    fn argument_position(index: usize, extra: usize, method: bool) -> (out: Option<usize>)
-        ensures
-            out.is_none() == (index<=extra),
-            (out==Some(0)) == (method && index==extra+1),
-            match out {
-                None=>true,
-                Some(n)=>n+extra+(if method { 1int } else { 0int })==index,
-            },
-    {
-        // START RUST
-        if index <= extra {
-            None
-        } else if method {
-            Some(index - extra - 1)
-        } else {
-            Some(index - extra)
-        }
-        // END RUST
-    }
-
-    fn next_redirect(count: u8) -> (out: Option<u8>)
-        ensures
-            count>=15 ==> out.is_none(),
-            count<15 ==> out==Some((count+1) as u8) && out.unwrap()<=15,
-    {
-        // START RUST
-        if count >= 15 { None } else { Some(count + 1) }
-        // END RUST
-    }
-
     // BEGIN REDIRECT
     // pub(super) fn call_redirect(&self, value: &Value, redirects: &mut u8) -> Result<Value, String> {
     //     let next = self
