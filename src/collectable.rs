@@ -3,6 +3,11 @@ use crate::kernels::edges::Object;
 use crate::kernels::reachability::Lane;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// The stored entries of one table, as the objects they refer to.
+pub(crate) trait Rows {
+    fn next_row(&mut self) -> Option<(Option<Object>, Option<Object>)>;
+}
+
 /// The heap as the collector reads it. verification/reachability.rs gives
 /// each method a contract over one graph and assumes it of src/gc.rs.
 pub(crate) trait Collectable {
@@ -14,6 +19,10 @@ pub(crate) trait Collectable {
         queue: &mut Vec<Object>,
         pending: &mut BTreeMap<Object, Vec<Object>>,
     );
-    fn separate(&mut self, marked: &BTreeSet<Object>) -> Vec<usize>;
-    fn clear_values(&mut self, marked: &BTreeSet<Object>);
+    fn tenure(&mut self, marked: &BTreeSet<Object>);
+    fn take_registrations(&mut self, marked: &BTreeSet<Object>) -> Option<Vec<usize>>;
+    fn restore_registrations(&mut self, ids: Vec<usize>);
+    fn weak_count(&self) -> usize;
+    fn weak_table(&self, index: usize) -> (usize, bool);
+    fn drop_dead_values(&mut self, table: usize, marked: &BTreeSet<Object>);
 }

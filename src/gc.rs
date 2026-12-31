@@ -1,6 +1,6 @@
 //! Atomic graph tracing and incremental sweep from live VM roots.
 use super::{Key, Lua, Slot, TableSlot, Value};
-use crate::collectable::Collectable;
+use crate::collectable::{Collectable, Rows};
 #[cfg(any(feature = "c-host", test))]
 use crate::kernels::bitmap::all_sweeps;
 #[cfg(any(feature = "c-host", kani))]
@@ -12,7 +12,7 @@ use crate::kernels::bitmap::{
 };
 use crate::kernels::bootstrap::linked_bootstrap;
 pub(super) use crate::kernels::edges::Object;
-use crate::kernels::finalization::{begin_finalization, combine_finalizers, pend_finalizer};
+use crate::kernels::finalization::{begin_finalization, combine_finalizers};
 use crate::kernels::frame::{parked_suffix, root_slots};
 pub(super) use crate::kernels::guest_layout::string_bytes;
 use crate::kernels::guest_layout::{cell_cost, closure_bytes, prototype_bytes};
@@ -22,11 +22,21 @@ use crate::kernels::host_budget::list_sweeps;
 use crate::kernels::host_budget::{callback_starts, sweep_batches, sweep_pause};
 #[cfg(test)]
 use crate::kernels::queue::pop_mark;
-use crate::kernels::reachability::{Lane, admit_entry, collect, propagate, seed, survives};
+use crate::kernels::reachability::{Lane, admit_rows, collect, propagate, seed, survives};
 use crate::kernels::string_batch::{charge_count, percent_ceiling, step_quota};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
+
+struct TableRows<I>(I);
+
+impl<'a, I: Iterator<Item = (Key, &'a Value)>> Rows for TableRows<I> {
+    #[inline]
+    fn next_row(&mut self) -> Option<(Option<Object>, Option<Object>)> {
+        let (key, value) = self.0.next()?;
+        Some((Object::from_key(&key), Object::from_value(value)))
+    }
+}
 
 // The collector's view of the heap. verification/reachability.rs states
 // what each method must report and proves the marking that calls them.
@@ -129,16 +139,8 @@ impl Collectable for Trace<'_> {
                 // only when the key is marked through some other path.
                 // Waiting on the key lets chains converge without
                 // repeatedly scanning the heap.
-                for (key, value) in table.stored_entries() {
-                    admit_entry(
-                        weak,
-                        Object::from_key(&key),
-                        Object::from_value(value),
-                        marked,
-                        queue,
-                        pending,
-                    );
-                }
+                let mut rows = TableRows(table.stored_entries());
+                admit_rows(weak, &mut rows, marked, queue, pending);
             }
             Object::Thread(id) => {
                 #[cfg(feature = "c-host")]
@@ -169,7 +171,7 @@ impl Collectable for Trace<'_> {
     }
 
     // Runs once, after the first mark and before anything is resurrected.
-    fn separate(&mut self, marked: &BTreeSet<Object>) -> Vec<usize> {
+    fn tenure(&mut self, marked: &BTreeSet<Object>) {
         let lua = &mut *self.lua;
         // Tenure only ordinary live objects, never temporary resurrection roots.
         lua.collector
@@ -179,31 +181,36 @@ impl Collectable for Trace<'_> {
         } else {
             lua.collector.old.clear();
         }
-        // Queue all unreachable finalizable objects together. A strong
-        // link from one pending object to another cannot postpone it.
-        let mut finalizing = Vec::new();
+    }
+
+    // Queue all unreachable finalizable objects together. A strong link
+    // from one pending object to another cannot postpone it.
+    fn take_registrations(&mut self, marked: &BTreeSet<Object>) -> Option<Vec<usize>> {
+        let order = &mut self.lua.finalizers.order;
         let unchanged = matches!(
-            &lua.finalizers.order,
+            order,
             Cow::Borrowed(ids) if ids.iter().all(|&id| marked.contains(&Object::Table(id)))
         );
-        if !unchanged {
-            lua.finalizers.order.to_mut().retain(|&id| {
-                pend_finalizer(id, marked.contains(&Object::Table(id)), &mut finalizing)
-            });
-        }
-        finalizing
+        (!unchanged).then(|| std::mem::take(order.to_mut()))
+    }
+
+    fn restore_registrations(&mut self, ids: Vec<usize>) {
+        self.lua.finalizers.order = Cow::Owned(ids);
+    }
+
+    fn weak_count(&self) -> usize {
+        self.weak_tables.len()
+    }
+
+    fn weak_table(&self, index: usize) -> (usize, bool) {
+        self.weak_tables[index]
     }
 
     // Lua clears weak values before resurrection. Weak keys survive
     // until the next cycle so the finalizer can consult side data.
-    fn clear_values(&mut self, marked: &BTreeSet<Object>) {
-        for &(id, weak_values) in &self.weak_tables {
-            if weak_values {
-                self.lua.tables[id].retain(|_, v| {
-                    edges::endpoint_live(Object::from_value(v), |o| marked.contains(&o))
-                });
-            }
-        }
+    fn drop_dead_values(&mut self, table: usize, marked: &BTreeSet<Object>) {
+        self.lua.tables[table]
+            .retain(|_, v| edges::endpoint_live(Object::from_value(v), |o| marked.contains(&o)));
     }
 }
 

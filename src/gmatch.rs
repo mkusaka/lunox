@@ -40,7 +40,20 @@ impl SubstitutionFrame {
         self.mark
     }
 
+    // A new field must be classified before this pattern compiles again.
     pub(super) fn trace(&self, visit: &mut impl FnMut(&Value)) {
+        let Self {
+            // Bytes and match positions hold no arena object.
+            source: _,
+            pattern: _,
+            buffer: _,
+            table: _,
+            args: _,
+            live: _,
+            mark: _,
+            matched: _,
+            charged: _,
+        } = self;
         if let Some(slots) = &self.live {
             for (_, cell) in slots.iter() {
                 visit(&cell.borrow());

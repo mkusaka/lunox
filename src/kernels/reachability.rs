@@ -2,9 +2,11 @@
 #[cfg(verus_keep_ghost)]
 use super::*;
 #[cfg(not(verus_keep_ghost))]
-use crate::collectable::Collectable;
+use crate::collectable::{Collectable, Rows};
 #[cfg(not(verus_keep_ghost))]
 use crate::kernels::edges::{Object, Target, endpoint_live, entry_edges};
+#[cfg(not(verus_keep_ghost))]
+use crate::kernels::finalization::pend_finalizer;
 #[cfg(not(verus_keep_ghost))]
 use crate::kernels::queue::{defer_value, pop_mark};
 #[cfg(not(verus_keep_ghost))]
@@ -70,6 +72,61 @@ pub(crate) fn admit_entry(
         Target::Ready(v) => queue.push(v),
         Target::Wait(k, v) => defer_value(pending, k, v),
     }
+}
+
+/// Admits every row that `rows` yields.
+#[inline]
+#[allow(clippy::while_let_loop)]
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    requires lawful(), btree_set_inv(marked), btree_map_inv(old(pending)),
+    ensures
+        btree_map_inv(final(pending)), final(rows).rest().len()==0,
+        forall |x:Object| #[trigger] final(queue)@.contains(x) ==
+            (old(queue)@.contains(x) || rows_ready(weak,old(rows).rest(),marked@,x)),
+        forall |k:Object,v:Object| #[trigger] waiting(final(pending)@,k,v) ==
+            (waiting(old(pending)@,k,v)
+                || rows_ephemeron(weak,old(rows).rest(),k,v) && !marked@.contains(k)),
+))]
+pub(crate) fn admit_rows<R: Rows>(
+    weak: (bool, bool),
+    rows: &mut R,
+    marked: &BTreeSet<Object>,
+    queue: &mut Vec<Object>,
+    pending: &mut BTreeMap<Object, Vec<Object>>,
+) {
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        let ghost all = rows.rest();
+        let ghost mut n: int = 0;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(all.skip(0) =~= all); }
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            lawful(), btree_set_inv(marked), btree_map_inv(pending),
+            0<=n<=all.len(), rows.rest()==all.skip(n),
+            forall |x:Object| #[trigger] queue@.contains(x) ==
+                (old(queue)@.contains(x) || rows_ready(weak,all.take(n),marked@,x)),
+            forall |k:Object,v:Object| #[trigger] waiting(pending@,k,v) ==
+                (waiting(old(pending)@,k,v)
+                    || rows_ephemeron(weak,all.take(n),k,v) && !marked@.contains(k)),
+        ensures rows.rest().len()==0, n==all.len(),
+        decreases all.len()-n,
+    ))]
+    loop {
+        let Some((key, value)) = rows.next_row() else {
+            break;
+        };
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            rows_step(weak,all,marked@,n);
+            assert(all.skip(n).skip(1) =~= all.skip(n+1));
+            n = n + 1;
+        }
+        admit_entry(weak, key, value, marked, queue, pending);
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(all.take(n) =~= all); }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(
@@ -168,6 +225,122 @@ pub(crate) fn propagate<H: Collectable>(
     proof! { finished(graph,heap,marked@,queue@,pending@); }
 }
 
+/// Keeps the marked registrations in order and appends the others to
+/// `dead` in the same order. Uses the first mark only.
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    requires lawful(), btree_set_inv(marked), old(dead).len()==0,
+    ensures
+        final(ids)@==split(old(ids)@,marked@,true),
+        final(dead)@==split(old(ids)@,marked@,false),
+))]
+pub(crate) fn partition(ids: &mut Vec<usize>, marked: &BTreeSet<Object>, dead: &mut Vec<usize>) {
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        let ghost all = ids@;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! { split_start(all,marked@); }
+    let count = ids.len();
+    let mut kept = 0;
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            lawful(), btree_set_inv(marked),
+            count==all.len(), ids.len()==count, kept<=i<=count, dead.len()<=i,
+            ids@.take(kept as int)==split(all.take(i as int),marked@,true),
+            dead@==split(all.take(i as int),marked@,false),
+            forall |j:int| i<=j<count ==> #[trigger] ids@[j]==all[j],
+        decreases count-i,
+    ))]
+    while i < count {
+        let id = ids[i];
+        #[cfg(verus_keep_ghost)]
+        proof_decl! {
+            let ghost before = ids@;
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! { split_step(all,marked@,i as int); }
+        if pend_finalizer(id, marked.contains(&Object::Table(id)), dead) {
+            ids[kept] = id;
+            #[cfg(verus_keep_ghost)]
+            proof! { assert(ids@.take(kept+1) =~= before.take(kept as int).push(id)); }
+            kept += 1;
+        }
+        i += 1;
+    }
+    ids.truncate(kept);
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(all.take(count as int) =~= all); }
+}
+
+/// Partitions the registrations against the first mark.
+#[cfg_attr(verus_keep_ghost, verus_spec(dead =>
+    requires lawful(), btree_set_inv(marked), bounded(old(heap)),
+    ensures
+        old(heap).edges()==final(heap).edges(), old(heap).weak_keys()==final(heap).weak_keys(),
+        old(heap).arena()==final(heap).arena(),
+        old(heap).value_rows()==final(heap).value_rows(),
+        old(heap).weak_list()==final(heap).weak_list(),
+        forall |x:Object| #[trigger] roots(final(heap)).contains(x)
+            ==> roots(old(heap)).contains(x) || marked@.contains(x),
+        final(heap).registered()==split(old(heap).registered(),marked@,true),
+        dead@==split(old(heap).registered(),marked@,false),
+))]
+pub(crate) fn separate<H: Collectable>(heap: &mut H, marked: &BTreeSet<Object>) -> Vec<usize> {
+    heap.tenure(marked);
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        let ghost tenured = heap.registered();
+    }
+    let mut dead = Vec::new();
+    if let Some(mut ids) = heap.take_registrations(marked) {
+        partition(&mut ids, marked, &mut dead);
+        heap.restore_registrations(ids);
+    } else {
+        #[cfg(verus_keep_ghost)]
+        proof! { split_marked(tenured,marked@); }
+    }
+    dead
+}
+
+/// Drops the dead values of the weak-valued tables that have been read.
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    requires lawful(), btree_set_inv(marked), bounded(old(heap)),
+    ensures
+        cleared_values(old(heap),final(heap),marked@,old(heap).weak_list().len() as int),
+))]
+pub(crate) fn clear_weak_values<H: Collectable>(heap: &mut H, marked: &BTreeSet<Object>) {
+    let count = heap.weak_count();
+    let mut i = 0;
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        let ghost first = *heap;
+    }
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            lawful(), btree_set_inv(marked), bounded(&first), bounded(heap),
+            i<=count, count==first.weak_list().len(),
+            cleared_values(&first,heap,marked@,i as int),
+        decreases count-i,
+    ))]
+    while i < count {
+        let (table, weak_values) = heap.weak_table(i);
+        if weak_values {
+            #[cfg(verus_keep_ghost)]
+            proof_decl! {
+                let ghost before = *heap;
+            }
+            heap.drop_dead_values(table, marked);
+            #[cfg(verus_keep_ghost)]
+            proof! { dropped(&first,&before,heap,marked@,i as int,table); }
+        } else {
+            #[cfg(verus_keep_ghost)]
+            proof! { skipped(&first,heap,marked@,i as int); }
+        }
+        i += 1;
+    }
+}
+
 /// Whether an entry of a weak table stays.
 #[inline]
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
@@ -213,14 +386,23 @@ pub(crate) fn collect<H: Collectable>(heap: &mut H) -> (BTreeSet<Object>, Vec<us
     proof_decl! {
         let ghost traced = *heap;
     }
-    let dead = heap.separate(&marked);
+    let dead = separate(heap, &marked);
     #[cfg(verus_keep_ghost)]
     proof! {
         shrunk(&traced,heap,first);
         separated(old(heap),heap,first,dead@);
     }
     if !dead.is_empty() {
-        heap.clear_values(&marked);
+        clear_weak_values(heap, &marked);
+        // Weak values are gone before anything is resurrected.
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert forall |t:usize,v:Object| #[trigger] heap.value_rows().contains((t,v))
+                && heap.weak_list().contains((t,true)) implies first.contains(v) by {
+                let j=heap.weak_list().index_of((t,true));
+                assert(heap.weak_list()[j]==(t,true));
+            }
+        }
         let mut i = 0;
         #[cfg_attr(verus_keep_ghost, verus_spec(
             invariant

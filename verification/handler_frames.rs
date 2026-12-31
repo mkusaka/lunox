@@ -591,6 +591,33 @@ verus! {
 // }
 //
 // pub(super) fn trace(&self, visit: &mut impl FnMut(&Value)) {
+//     // A new field must be classified before this pattern compiles again.
+//     let Self {
+//         // Upvalues are read by direct_captures or by the owner's scan.
+//         // Constants hold no arena object.
+//         function: _,
+//         owner: _,
+//         #[cfg(feature = "c-host")]
+//             exposed_error: _,
+//         varargs: _,
+//         // Register indices and pause points only.
+//         suspension: _,
+//         native_dispatch: _,
+//         concat: _,
+//         closers:
+//             CloseStack {
+//                 registers: _,
+//                 values: _,
+//             },
+//         closing: _,
+//         mark: _,
+//         regs: _,
+//         pc: _,
+//         top: _,
+//         // Scalars only.
+//         spill: _,
+//         spill_extent: _,
+//     } = self;
 //     if let Some(id) = self.owner {
 //         visit(&Value::Function(id));
 //     }

@@ -354,7 +354,29 @@ impl ApiContinuation {
         }
     }
 
+    // A new field must be classified before this pattern compiles again.
     pub(super) fn trace(&self, mut visit: impl FnMut(&Value)) {
+        let Self {
+            resume_with: _,
+            #[cfg(feature = "c-host")]
+                peer: _,
+            #[cfg(feature = "c-host")]
+                held: _,
+            // The parked cells are read by visit_peer_values.
+            #[cfg(feature = "c-host")]
+                prefix: _,
+            // slots, close and returning are read below.
+            slots: _,
+            close: _,
+            returning: _,
+            context: _,
+            protected: _,
+            count: _,
+            suspended: _,
+            direct: _,
+            #[cfg(feature = "c-host")]
+                debug_index: _,
+        } = self;
         #[cfg(feature = "c-host")]
         self.visit_peer_values(&mut visit);
         #[cfg(not(feature = "c-host"))]

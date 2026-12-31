@@ -3110,16 +3110,8 @@ impl HostStrings {
                 if weak.0 || weak.1 {
                     self.weak_tables.push((id, weak.1));
                 }
-                for (key, value) in table.stored_entries() {
-                    admit_entry(
-                        weak,
-                        Object::from_key(&key),
-                        Object::from_value(value),
-                        marked,
-                        queue,
-                        pending,
-                    );
-                }
+                let mut rows = TableRows(table.stored_entries());
+                admit_rows(weak, &mut rows, marked, queue, pending);
             }
             Object::Thread(id) => {
                 #[cfg(feature = "c-host")]
@@ -3151,38 +3143,6 @@ impl HostStrings {
         code = re.sub(r"(?m)^ *//[^\n]*\n", "", rust)
         if code.count(wiring) != 1:
             raise ValueError("collector root, pop or object edge dispatch changed")
-        atomic = """    fn separate(&mut self, marked: &BTreeSet<Object>) -> Vec<usize> {
-        let lua = &mut *self.lua;
-        lua.collector
-            .finish_mark(self.full, self.minor, marked.len());
-        if !self.full && lua.collector.mode == Mode::Generational {
-            lua.collector.old.clone_from(marked);
-        } else {
-            lua.collector.old.clear();
-        }
-        let mut finalizing = Vec::new();
-        let unchanged = matches!(
-            &lua.finalizers.order,
-            Cow::Borrowed(ids) if ids.iter().all(|&id| marked.contains(&Object::Table(id)))
-        );
-        if !unchanged {
-            lua.finalizers.order.to_mut().retain(|&id| {
-                pend_finalizer(id, marked.contains(&Object::Table(id)), &mut finalizing)
-            });
-        }
-        finalizing
-    }
-
-    fn clear_values(&mut self, marked: &BTreeSet<Object>) {
-        for &(id, weak_values) in &self.weak_tables {
-            if weak_values {
-                self.lua.tables[id].retain(|_, v| {
-                    edges::endpoint_live(Object::from_value(v), |o| marked.contains(&o))
-                });
-            }
-        }
-    }
-}"""
         entry = """    fn trace_live(&mut self, full: bool, stop_before_atomic: bool) {
         for slot in linked_bootstrap() {
             TableSlot::force(&self.tables[slot.id()]);
@@ -3210,8 +3170,6 @@ impl HostStrings {
         let weak_tables = heap.weak_tables;"""
         if code.count(entry) != 1:
             raise ValueError("collector entry to the marking kernels changed")
-        if code.count(atomic) != 1:
-            raise ValueError("finalizer batch, weak clearing or mark restart changed")
         complement = """        for (id, _) in weak_tables {
             if self.tables[id].is_range() {
                 continue;
@@ -3399,7 +3357,7 @@ impl HostStrings {
                 or coroutine.count("self.threads.next =") != 2
                 or coroutine.count("let id = self.threads.next;") != 2):
             raise ValueError("thread map retention, wrapper resolution or monotonic IDs changed")
-        frame = (ROOT / "src/bytevm.rs").read_text(encoding="utf8")
+        frame = without_fields((ROOT / "src/bytevm.rs").read_text(encoding="utf8"))
         if frame.count("""    pub(super) fn trace(&self, visit: &mut impl FnMut(&Value)) {
         if let Some(id) = self.owner {
             visit(&Value::Function(id));
@@ -3415,7 +3373,7 @@ impl HostStrings {
         }
     }""") != 1:
             raise ValueError("review bytevm roots against trace_frame")
-        frame = (ROOT / "src/test_api.rs").read_text(encoding="utf8")
+        frame = without_fields((ROOT / "src/test_api.rs").read_text(encoding="utf8"))
         if frame.count("""    pub(super) fn trace(&self, mut visit: impl FnMut(&Value)) {
         #[cfg(feature = "c-host")]
         self.visit_peer_values(&mut visit);
@@ -7620,6 +7578,12 @@ if std::mem::take(&mut self.debug_state.native_yield) {"""
     if len(dispatcher) != 1 or dispatcher[0].count(indent(boundary, " " * 24)) != 1:
         raise ValueError("review nearest protected handler selection and restoration for load(reader)")
     print("load(reader) protected handler selection and restoration match")
+
+
+def without_fields(rust):
+    # The compiler checks these exhaustive field lists. Drop them before
+    # comparing the bodies that read the fields.
+    return re.sub(r"(?ms)(^ *//[^\n]*\n)?^ *let Self \{$.*?\} = self;\n", "", rust)
 
 
 def check_handler_frames():
