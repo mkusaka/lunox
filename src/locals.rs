@@ -72,9 +72,29 @@ impl Locals {
         self.hidden_fixed = u8::try_from(count).ok();
     }
 
-    pub(super) fn trace_original(&self, visit: &mut impl FnMut(&Value)) {
-        if let Some(slots) = &self.original {
-            slots.iter().for_each(visit);
+    // Everything debug.getlocal can read from a frame and that no other
+    // lane owns. A native frame keeps its arguments only here. A new
+    // field must be classified before this pattern compiles again.
+    pub(super) fn trace(&self, visit: &mut impl FnMut(&Value)) {
+        let Self {
+            redirects: _,
+            tail_call: _,
+            transfer: _,
+            bindings,
+            extra,
+            hidden_fixed: _,
+            original,
+            // These cells belong to the register frame, which roots them.
+            view: _,
+        } = self;
+        if let Some(slots) = original {
+            slots.iter().for_each(&mut *visit);
+        }
+        for (_, slot) in bindings.iter() {
+            visit(&slot.borrow());
+        }
+        if let Some(extra) = extra {
+            extra.borrow().iter().for_each(visit);
         }
     }
 
@@ -165,15 +185,6 @@ impl Locals {
         }
         if let Some(values) = &self.extra {
             roots.extra(values);
-        }
-    }
-
-    pub(super) fn trace_caller(&self, visit: &mut impl FnMut(&Value)) {
-        for (_, slot) in self.bindings.iter() {
-            visit(&slot.borrow());
-        }
-        if let Some(extra) = &self.extra {
-            extra.borrow().iter().for_each(visit);
         }
     }
 

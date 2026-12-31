@@ -3014,7 +3014,7 @@ impl Lua {
         // An inner pcall must mask an outer xpcall as well.
         let previous = std::mem::replace(&mut self.close_handler, active);
         // A protected Lua call consumes its arguments. xpcall's
-        // retained slots are traced independently by trace_protected.
+        // retained slots are traced by DebugState::trace.
         // Direct host calls have no such native frame.
         let arguments = arguments.collect();
         let outcome = if let Some(error) = overflow {

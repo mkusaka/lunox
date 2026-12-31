@@ -88,6 +88,8 @@ Readers that recursively enter `load` can still reach the interpreter
 recursion limit first. In standalone Lunox, a recursion from the refill
 after `return ` stops after 25 loads, where Lua permits 99. More active
 parser levels lower this limit, since they share the same Rust stack.
+A return hook that observes the `debug.sethook` call installing it sees
+one temporary table there, where Lua shows the arguments and two tables.
 A traceback also omits Lua's `(...tail calls...)` line when a function
 is entered by a tail call, such as `return error(message)`.
 The plain Cargo binary reports a write to a closed pipe and exits with
