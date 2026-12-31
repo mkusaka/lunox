@@ -67,12 +67,13 @@ both the main thread and a coroutine.
 An `xpcall` that reaches the native depth limit runs its message handler
 before returning the overflow, even though its target never started.
 
-The standalone VM still reaches its interpreter recursion limit early
-when a synchronous callback calls the same library again. For example,
-with a replacement function `replace` that increments a counter and
-calls `string.gsub("a", ".", replace)`, the outer call
-`pcall(string.gsub, "a", ".", replace)` reports `C stack overflow` after
-20 replacements in Lunox and 196 in Lua 5.5.1.
+Standalone `string.gsub` keeps pending function and table replacements
+in the register dispatch loop. In the recursive replacement test,
+`pcall` catches `C stack overflow` after 196 replacements on the main
+thread and after 195 in a coroutine, matching Lua 5.5.1. The test also
+checks editable substitution slots and closing order after a failure 96
+callbacks deep. Other synchronous library callbacks can still reach
+the interpreter recursion limit before consuming their Lua native budget.
 
 For `load(reader)`, the first callback consumes one native level in both
 text and binary mode. Later text refills still differ. Count successful

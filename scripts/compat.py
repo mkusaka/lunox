@@ -220,7 +220,7 @@ for script in sorted((ROOT / "tests" / "lua").glob("*.lua")):
     # Repeat stack-depth and numeric regressions through the register VM
     # without local names or source locations.
     if script.stem in {
-        "ipairs-edit-error", "library-direct-descent", "library-edit-error",
+        "gsub-recursive-depth", "ipairs-edit-error", "library-direct-descent", "library-edit-error",
         "library-first-callback-depth", "load-reader-depth",
         "math-boundary", "math-callable", "math-handler", "math-protected-depth", "math-reentrant",
         "pairs-overflow-recovery-depth", "parser-callback-depth", "parser-raw-token",

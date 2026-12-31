@@ -4160,6 +4160,7 @@ impl HostStrings {
             match activation {
                 Activation::Lua(f) => f.trace(&mut visit),
                 Activation::Api(f) => f.trace(&mut visit),
+                Activation::Substitution(f) => f.trace(&mut visit),
                 Activation::Closing(handler, _) => visit(handler),
                 Activation::Protected(Some(handler), _) => handler.trace(&mut visit),
                 Activation::Pairs(row) => {
@@ -5825,7 +5826,11 @@ impl HostStrings {
                 if !coroutine_resume {
                     self.native_depth += normal_close_depth(stack);
                 }
-                self.pending_error = Some(self.retry_handler(handler, slot, &message));
+                self.pending_error = Some(if synchronous_library {
+                    self.with_dispatch_depth(|vm| vm.retry_handler(handler, slot, &message))
+                } else {
+                    self.retry_handler(handler, slot, &message)
+                });
                 self.native_depth = outer;"""
         recover = """            if coroutine_resume {
                 self.native_depth = native_floor;
@@ -6032,7 +6037,9 @@ impl ProtectedHandler {
 }"""
         handler_recovery = """                let (handler, slot) = handler.resolve();
                 let slot = slot.or_else(|| {
-                    if base.is_none() && self.threads.yield_depth == Some(self.depth + 1) {
+                    if base.is_none()
+                        && (synchronous_library || self.threads.yield_depth == Some(self.depth + 1))
+                    {
                         self.debug_state.handler_slot()
                     } else {
                         None
@@ -6086,8 +6093,14 @@ impl ProtectedHandler {
 fn charged_boundary(index: usize, base: Option<usize>) -> bool {
     index == 0 || base.is_none()
 }"""
-        run_stack = """            let mut message =
-                match self.run_stack(stack, action, &mut resumed_error, native_floor, traced) {"""
+        run_stack = """            let mut message = match self.run_stack(
+                stack,
+                action,
+                &mut resumed_error,
+                native_floor,
+                traced,
+                synchronous_library,
+            ) {"""
         enter_dispatch = """                    if call_name.is_some() {
                         if super::native_call_full(self.native_depth, self.sync_dispatches) {
                             if let Some((f, pc)) = frame.last_instruction() {
@@ -6116,6 +6129,11 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
         bytevm = (ROOT / "src/bytevm.rs").read_text(encoding="utf8")
         vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
         sync_unwind = """                for entry in &mut stack[index + 1..] {
+                    if let Activation::Substitution(frame) = entry
+                        && std::mem::take(&mut frame.charged)
+                    {
+                        self.sync_dispatches -= 1;
+                    }
                     let charged = match entry {
                         Activation::Lua(frame) => std::mem::take(&mut frame.native_dispatch),
                         Activation::Pairs(row) => std::mem::take(&mut row.1),
@@ -6221,7 +6239,7 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
         if (any(vm.count(piece) != 1 for piece in (direct_dispatch, folded_dispatch, error_close))
                 or rust.count(sync_unwind) != 1 or rust.count(deep_dispatch) != 1
                 or rust.count("self.with_dispatch_depth(|vm| vm.resume_with_depth(id, args, remote_main))") != 1
-                or rust.count("super::native_call_full(self.native_depth, self.sync_dispatches)") != 2):
+                or rust.count("super::native_call_full(self.native_depth, self.sync_dispatches)") != 3):
             raise ValueError("review synchronous dispatch admission, transfer and failure cleanup")
         if (any(rust.count(piece) != 1 for piece in (enter_dispatch, leave_dispatch))
                 or vm.count("const NATIVE_LIMIT: usize = 200;") != 1
@@ -6845,7 +6863,7 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
         heap_pairs_enter = """                ByteExit::TailCall(target @ Value::Native("pairs"), mut args)
                     if !args.is_empty() =>
                 {
-                    let visible = self.trace_heap_entry(stack, traced);
+                    let visible = self.trace_heap_entry(stack, traced, synchronous_library);
                     if visible {
                         self.debug_state.push(target.clone());
                         self.transfer_hook("call", &mut args)?;
@@ -6903,6 +6921,11 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
                 }
             } else {
                 for entry in &mut stack[index + 1..] {
+                    if let Activation::Substitution(frame) = entry
+                        && std::mem::take(&mut frame.charged)
+                    {
+                        self.sync_dispatches -= 1;
+                    }
                     let charged = match entry {
                         Activation::Lua(frame) => std::mem::take(&mut frame.native_dispatch),
                         Activation::Pairs(row) => std::mem::take(&mut row.1),
@@ -8850,7 +8873,7 @@ fn publish_integer(cell: &Slot, value: i64) {
                 or bytevm.count("native_tail_return(&self.function.proto.code, self.pc, a)") != 1
                 or bytevm.count("self.invoke_transferred(callee, args)") != 1
                 or coroutine.count("caller.release_arguments(self, &Value::Native(name), &args);") != 1
-                or coroutine.count("caller.release_arguments(self, &target, &args);") != 2
+                or coroutine.count("caller.release_arguments(self, &target, &args);") != 3
                 or coroutine.count("&& caller.release_arguments(self, &target, &args)") != 1
                 or coroutine.count("self.invoke_transferred(target.clone(), args)") != 1
                 or coroutine.count("self.roots.restore(caller);\n            self.roots.value(&Value::Thread(id));") != 1):
@@ -9749,7 +9772,8 @@ let saved = if reader || library {
             return None;
         };
         let lua = base.is_none()
-            && self.threads.yield_depth == Some(self.depth + 1);
+            && (synchronous_library
+                || self.threads.yield_depth == Some(self.depth + 1));
         let active = handler.as_ref().map(|handler| {
             let (value, slot) = handler.resolve();
             let mut active = self.active_handler(value, lua);
@@ -10050,7 +10074,8 @@ def check_handler_frames():
         if (ROOT / f"src/{module}.rs").read_text().count(branch) != 1:
             raise ValueError("review nested loader ownership on error")
     coroutine = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
-    if coroutine.count("self.trace_heap_entry(stack, traced)") != 4:
+    if (coroutine.count("self.trace_heap_entry(stack, traced, synchronous_library)") != 4
+            or coroutine.count("self.trace_heap_entry(stack, traced, true)") != 1):
         raise ValueError("review synchronous heap hook entry and debug slot ownership")
     print("handler activation transfer matches")
 

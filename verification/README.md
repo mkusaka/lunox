@@ -4859,7 +4859,12 @@ zero exactly when the substitution discards its buffer. The source
 guard checks that this branch loads the current argument slot after
 the last callback. Matching still uses the retained subject bytes and
 the original replacement kind. The model takes the discard state as
-input and does not prove callback execution or the GC roots.
+input and does not prove callback execution or the GC roots. The
+standalone dispatch resumes a pending match with its saved span, cursor
+and work budget. The source checks identify its participation in the
+debug row ledger and native-depth recovery. End-to-end differential
+tests exercise nested replacements and rooting of editable slots. A
+refinement proof for the full substitution activation remains open.
 
 The source-name cache uses the low 32 address bits as its key.
 `host_entries::label_row` checks the remainder and bounds of the row

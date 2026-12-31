@@ -12,27 +12,171 @@ fn unchanged_subject_slot(discarded: Option<usize>) -> Option<usize> {
     if discarded.is_some() { Some(0) } else { None }
 }
 
+fn substitution_limit(length: usize, value: Option<&Value>) -> Result<usize> {
+    match value {
+        None | Some(Value::Nil) => Ok(length + 1),
+        Some(value) => {
+            Ok(usize::try_from(crate::stdlib::integer(value)?.max(0)).unwrap_or(usize::MAX))
+        }
+    }
+}
+
+pub(super) struct SubstitutionFrame {
+    source: super::Rc<Vec<u8>>,
+    pattern: super::Rc<Vec<u8>>,
+    buffer: crate::pattern::Substitution,
+    table: bool,
+    args: Values,
+    live: Option<super::locals::Bindings>,
+    mark: gc::Mark,
+    matched: std::ops::Range<usize>,
+    pub charged: bool,
+}
+
+pub(super) enum SubstitutionStep {
+    Call(Value, Values, Option<&'static str>),
+    Return(Values),
+}
+
+impl SubstitutionFrame {
+    pub(super) fn mark(&self) -> gc::Mark {
+        self.mark
+    }
+
+    pub(super) fn trace(&self, visit: &mut impl FnMut(&Value)) {
+        if let Some(slots) = &self.live {
+            for (_, cell) in slots.iter() {
+                visit(&cell.borrow());
+            }
+        } else {
+            self.args.iter().for_each(visit);
+        }
+    }
+
+    pub(super) fn activate(&self, roots: &mut gc::Roots) {
+        if let Some(slots) = &self.live {
+            for (_, cell) in slots.iter() {
+                roots.slot(cell);
+            }
+        } else {
+            roots.values(&self.args);
+        }
+    }
+
+    pub(super) fn accept(&mut self, vm: &Lua, value: Value) -> Result<()> {
+        self.buffer
+            .replace_callback(&self.source[self.matched.clone()], value)
+            .map_err(|message| vm.caller_location(message))
+    }
+
+    pub(super) fn advance(&mut self, vm: &mut Lua) -> Result<SubstitutionStep> {
+        loop {
+            let next = self
+                .buffer
+                .next_callback(&self.source, &self.pattern, self.table, &mut None)
+                .map_err(|message| vm.caller_location(message))?;
+            let Some((matched, captures)) = next else {
+                let (mut values, discarded) = self
+                    .buffer
+                    .finish(&self.source)
+                    .map_err(|message| vm.caller_location(message))?;
+                if let Some(slots) = &self.live {
+                    if discarded.is_some() {
+                        values[0] = slots[0].1.borrow().clone();
+                    }
+                    if !vm.debug_state.return_slots() || !matches!(discarded, Some(0..=1024)) {
+                        vm.debug_state.locals.last_mut().unwrap().bindings = Default::default();
+                        if vm.debug_state.return_slots() {
+                            vm.debug_state.retain_native(
+                                slots[..slots.len() - 1]
+                                    .iter()
+                                    .map(|(_, cell)| cell.borrow().clone()),
+                            );
+                        }
+                    }
+                } else if vm.debug_state.return_slots() {
+                    let marker = if discarded.is_some() {
+                        Some(vm.host_buffer_marker()?)
+                    } else {
+                        None
+                    };
+                    vm.debug_state
+                        .retain_native(self.args.drain(..).chain(marker));
+                }
+                return Ok(SubstitutionStep::Return(values));
+            };
+            vm.tick()?;
+            self.matched = matched;
+            if self.live.is_none() {
+                let marker = vm.host_buffer_marker()?;
+                vm.roots.restore(self.mark);
+                vm.debug_state
+                    .retain_native(self.args.drain(..).chain([marker]));
+                let frame = vm.debug_state.locals.last().unwrap();
+                frame.root_for_hook(&mut vm.roots);
+                self.live = Some(frame.bindings.clone());
+            }
+            let target = self.live.as_ref().unwrap()[2].1.borrow().clone();
+            if !self.table {
+                return Ok(SubstitutionStep::Call(target, captures, None));
+            }
+            let key = captures.into_iter().next().ok_or("missing match")?;
+            match vm.lookup_op(target, key)? {
+                Operation::Ready(value) => self.accept(vm, value)?,
+                Operation::Call(function, args, event) => {
+                    return Ok(SubstitutionStep::Call(function, args, Some(event)));
+                }
+            }
+        }
+    }
+}
+
 impl Lua {
+    pub(super) fn standalone_substitution(&self, args: &[Value]) -> bool {
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if self.peer.is_some() {
+            return false;
+        }
+        matches!(
+            args.get(2),
+            Some(Value::Table(_) | Value::Function(_) | Value::Native(_))
+        )
+    }
+
+    pub(super) fn substitution_frame(
+        &mut self,
+        args: Values,
+        caller: Option<gc::Mark>,
+    ) -> Result<Box<SubstitutionFrame>> {
+        let mut input = args.iter().cloned();
+        let source = shared_arg(input.next())?;
+        let pattern = shared_arg(input.next())?;
+        let limit = substitution_limit(source.len(), args.get(3))?;
+        let table = matches!(args.get(2), Some(Value::Table(_)));
+        let mark = caller.unwrap_or_else(|| self.roots.mark());
+        if caller.is_none() {
+            self.roots.values(&args);
+        }
+        Ok(Box::new(SubstitutionFrame {
+            source,
+            pattern,
+            buffer: crate::pattern::Substitution::new(limit, self.pattern_work),
+            table,
+            args,
+            live: None,
+            mark,
+            matched: 0..0,
+            charged: false,
+        }))
+    }
+
     pub(super) fn pattern_library(
         &mut self,
         name: &str,
         mut args: Values,
         caller: Option<gc::Mark>,
     ) -> Result<Values> {
-        // Both subject and pattern use luaL_checklstring before the
-        // optional start index or replacement limit is inspected.
-        for index in 0..2 {
-            if self.argument_string(&mut args, index)?.is_none() {
-                return self.base_argument(name, args, index + 1, Some("string"));
-            }
-        }
-        let index = if name == "string.gsub" { 3 } else { 2 };
-        if let Some(value) = args.get(index)
-            && !matches!(value, Value::Nil)
-            && let Err(reason) = crate::stdlib::integer(value)
-        {
-            return self.base_integer_error(name, args, index + 1, &reason);
-        }
+        self.pattern_arguments(name, &mut args)?;
         if name == "string.gmatch" {
             return self.gmatch(args);
         }
@@ -42,6 +186,40 @@ impl Lua {
                 crate::stdlib::string_with_prefix(name, &args, self.pattern_work, &mut prefix);
             return self.capture_result(&args, result, prefix);
         }
+        if self.standalone_substitution(&args) {
+            let frame = self.substitution_frame(args, caller)?;
+            return self.run_substitution(frame);
+        }
+        self.substitute_inline(args, caller)
+    }
+
+    pub(super) fn pattern_arguments(&mut self, name: &str, args: &mut Values) -> Result<()> {
+        // Both subject and pattern use luaL_checklstring before the
+        // optional start index or replacement limit is inspected.
+        for index in 0..2 {
+            if self.argument_string(args, index)?.is_none() {
+                return self
+                    .base_argument(name, std::mem::take(args), index + 1, Some("string"))
+                    .map(drop);
+            }
+        }
+        let index = if name == "string.gsub" { 3 } else { 2 };
+        if let Some(value) = args.get(index)
+            && !matches!(value, Value::Nil)
+            && let Err(reason) = crate::stdlib::integer(value)
+        {
+            return self
+                .base_integer_error(name, std::mem::take(args), index + 1, &reason)
+                .map(drop);
+        }
+        Ok(())
+    }
+
+    pub(super) fn substitute_inline(
+        &mut self,
+        mut args: Values,
+        caller: Option<gc::Mark>,
+    ) -> Result<Values> {
         // Validate the replacement after the count. Keep a numeric
         // replacement unchanged until a match actually uses it.
         let mut promoting = None;
@@ -57,11 +235,13 @@ impl Lua {
             Some(Value::Bytes(_)) if self.peer.is_some() => {
                 self.gsub(&mut args, &mut promoting, caller)?
             }
-            Some(Value::Bytes(_)) => match crate::stdlib::string(name, &args, self.pattern_work) {
-                Ok(values) => values,
-                Err(message) => return self.pattern_error(&args, true, None, message),
-            },
-            _ => return self.base_argument(name, args, 3, Some("string/function/table")),
+            Some(Value::Bytes(_)) => {
+                match crate::stdlib::string("string.gsub", &args, self.pattern_work) {
+                    Ok(values) => values,
+                    Err(message) => return self.pattern_error(&args, true, None, message),
+                }
+            }
+            _ => return self.base_argument("string.gsub", args, 3, Some("string/function/table")),
         };
         if self.debug_state.return_slots()
             && self
@@ -273,13 +453,8 @@ impl Lua {
         let source = shared_arg(args.next())?;
         let pattern = shared_arg(args.next())?;
         let replacement = args.next().ok_or("missing replacement value")?;
-        let limit = match args.next() {
-            None | Some(Value::Nil) => source.len() + 1,
-            Some(value) => {
-                usize::try_from(crate::stdlib::integer(&value)?.max(0)).unwrap_or(usize::MAX)
-            }
-        };
-        let mut buffer = crate::pattern::Substitution::new(limit);
+        let limit = substitution_limit(source.len(), args.next().as_ref())?;
+        let mut buffer = crate::pattern::Substitution::new(limit, self.pattern_work);
         #[cfg(all(feature = "c-host", target_os = "linux"))]
         if let Value::Bytes(template) = &replacement {
             let mut refused = false;
@@ -288,7 +463,6 @@ impl Lua {
                 &pattern,
                 template,
                 &mut buffer,
-                self.pattern_work,
                 || Ok(()),
                 |offset, position, bytes| {
                     // A position capture is pushed as an integer, then
@@ -322,7 +496,6 @@ impl Lua {
                 &pattern,
                 &template,
                 &mut buffer,
-                self.pattern_work,
                 || {
                     matched = true;
                     let text = Value::Bytes(template.clone());
@@ -356,7 +529,6 @@ impl Lua {
             source,
             &pattern,
             &mut buffer,
-            self.pattern_work,
             table,
             &mut failed,
             |captures, _offset| {

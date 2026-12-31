@@ -2407,6 +2407,7 @@ verus! {
 //     match activation {
 //         Activation::Lua(f) => f.trace(&mut visit),
 //         Activation::Api(f) => f.trace(&mut visit),
+//         Activation::Substitution(f) => f.trace(&mut visit),
 //         Activation::Closing(handler, _) => visit(handler),
 //         Activation::Protected(Some(handler), _) => handler.trace(&mut visit),
 //         Activation::Pairs(row) => {
@@ -2790,8 +2791,17 @@ verus! {
 }
 
 // BEGIN heap_hook_entry_guard
-// fn trace_heap_entry(&self, stack: &[Activation], traced: &mut Vec<usize>) -> bool {
+// fn trace_heap_entry(
+//     &self,
+//     stack: &[Activation],
+//     traced: &mut Vec<usize>,
+//     synchronous_library: bool,
+// ) -> bool {
 //     if self.threads.yield_depth == Some(self.depth + 1) {
+//         return true;
+//     }
+//     if synchronous_library {
+//         traced.push(stack.len());
 //         return true;
 //     }
 //     if !self.debug_state.hook_enabled
@@ -2815,7 +2825,7 @@ verus! {
 
 // BEGIN heap_hook_dofile_entry
 // ByteExit::TailCall(Value::Native("dofile"), mut args) => {
-//     if self.trace_heap_entry(stack, traced) {
+//     if self.trace_heap_entry(stack, traced, synchronous_library) {
 //         self.debug_state.push(Value::Native("dofile"));
 //         self.transfer_hook("call", &mut args)?;
 //     }
@@ -2846,7 +2856,7 @@ verus! {
 // ByteExit::TailCall(target @ Value::Native("pairs"), mut args)
 //     if !args.is_empty() =>
 // {
-//     let visible = self.trace_heap_entry(stack, traced);
+//     let visible = self.trace_heap_entry(stack, traced, synchronous_library);
 //     if visible {
 //         self.debug_state.push(target.clone());
 //         self.transfer_hook("call", &mut args)?;
@@ -2890,7 +2900,7 @@ verus! {
 // END heap_hook_pairs_entry
 
 // BEGIN heap_hook_protected_entry
-// if self.trace_heap_entry(stack, traced) {
+// if self.trace_heap_entry(stack, traced, synchronous_library) {
 //     self.debug_state.push(Value::Native(name));
 //     self.transfer_hook("call", &mut args)?;
 //     if name == "xpcall" {
@@ -2935,7 +2945,7 @@ verus! {
 
 // BEGIN heap_hook_lua_entry
 // if let Some(f) = f {
-//     if self.trace_heap_entry(stack, traced) {
+//     if self.trace_heap_entry(stack, traced, synchronous_library) {
 //         self.debug_state.push(target.clone());
 //         self.debug_state.set_call_name(name.take());
 //         if let Some(locals) = self.debug_state.locals.last_mut() {
@@ -3055,7 +3065,14 @@ verus! {
 //     // Preserve traced callers across inner pcall recovery. Unwind
 //     // only the slots owned by this synchronous dispatch at exit.
 //     let mut traced = Vec::new();
-//     let result = self.resume_traced(stack, action, native_floor, coroutine_resume, &mut traced);
+//     let result = self.resume_traced(
+//         stack,
+//         action,
+//         native_floor,
+//         coroutine_resume,
+//         &mut traced,
+//         false,
+//     );
 //     for _ in traced {
 //         self.debug_state.pop();
 //     }
@@ -3079,7 +3096,9 @@ verus! {
 //     // API protection has no Lua xpcall frame of its own.
 //     let (handler, slot) = handler.resolve();
 //     let slot = slot.or_else(|| {
-//         if base.is_none() && self.threads.yield_depth == Some(self.depth + 1) {
+//         if base.is_none()
+//             && (synchronous_library || self.threads.yield_depth == Some(self.depth + 1))
+//         {
 //             self.debug_state.handler_slot()
 //         } else {
 //             None
@@ -3089,7 +3108,11 @@ verus! {
 //     if !coroutine_resume {
 //         self.native_depth += normal_close_depth(stack);
 //     }
-//     self.pending_error = Some(self.retry_handler(handler, slot, &message));
+//     self.pending_error = Some(if synchronous_library {
+//         self.with_dispatch_depth(|vm| vm.retry_handler(handler, slot, &message))
+//     } else {
+//         self.retry_handler(handler, slot, &message)
+//     });
 //     self.native_depth = outer;
 // }
 // // lua_resume catches the throw outside the native calls. The
@@ -3104,6 +3127,11 @@ verus! {
 //     }
 // } else {
 //     for entry in &mut stack[index + 1..] {
+//         if let Activation::Substitution(frame) = entry
+//             && std::mem::take(&mut frame.charged)
+//         {
+//             self.sync_dispatches -= 1;
+//         }
 //         let charged = match entry {
 //             Activation::Lua(frame) => std::mem::take(&mut frame.native_dispatch),
 //             Activation::Pairs(row) => std::mem::take(&mut row.1),
@@ -3317,6 +3345,11 @@ verus! {
 //     }
 // } else {
 //     for entry in &mut stack[index + 1..] {
+//         if let Activation::Substitution(frame) = entry
+//             && std::mem::take(&mut frame.charged)
+//         {
+//             self.sync_dispatches -= 1;
+//         }
 //         let charged = match entry {
 //             Activation::Lua(frame) => std::mem::take(&mut frame.native_dispatch),
 //             Activation::Pairs(row) => std::mem::take(&mut row.1),

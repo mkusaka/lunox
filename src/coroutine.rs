@@ -1,9 +1,11 @@
 //! Cooperative suspension of register frames. No replay or host threads.
 use super::bytevm::{ByteExit, Frame, Step};
+use super::gmatch::{SubstitutionFrame, SubstitutionStep};
 use super::{HashMap, Lua, Rc, Result, Slot, Value, Values, bytes, locals::Bindings};
 
 enum Activation {
     Pairs(PairsSlots),
+    Substitution(Box<SubstitutionFrame>),
     Forward,
     Lua(Box<Frame>),
     Api(Box<super::test_api::ApiContinuation>),
@@ -649,6 +651,7 @@ impl Threads {
             match activation {
                 Activation::Lua(f) => f.trace(&mut visit),
                 Activation::Api(f) => f.trace(&mut visit),
+                Activation::Substitution(f) => f.trace(&mut visit),
                 Activation::Closing(handler, _) => visit(handler),
                 Activation::Protected(Some(handler), _) => handler.trace(&mut visit),
                 Activation::Pairs(row) => {
@@ -899,11 +902,60 @@ impl Lua {
                 Activation::Api(_) => outcome,
                 #[cfg(feature = "c-host")]
                 Activation::Call(_) => outcome,
-                Activation::Pairs(_)
+                Activation::Substitution(_)
+                | Activation::Pairs(_)
                 | Activation::Forward
                 | Activation::Protected(_, _)
                 | Activation::Closing(..) => outcome,
             })
+    }
+
+    // The outer native call already has a debug frame. Nested substitutions
+    // and their Lua callbacks own separate slots in the same execution loop.
+    pub(super) fn run_substitution(&mut self, frame: Box<SubstitutionFrame>) -> Result<Values> {
+        let floor = self.native_depth;
+        let dispatches = self.sync_dispatches;
+        let mut stack = vec![Activation::Substitution(frame)];
+        let mut traced = Vec::new();
+        self.library_dispatches += 1;
+        let result = self.resume_traced(
+            &mut stack,
+            ByteExit::Return(Vec::new()),
+            floor,
+            false,
+            &mut traced,
+            true,
+        );
+        self.library_dispatches -= 1;
+        // The enclosing synchronous xpcall sees the stopped frames and the
+        // actual depth at the point that the callback failed.
+        if let Err(message) = &result {
+            self.sync_dispatches += self.native_depth - floor;
+            self.native_depth = floor;
+            let transformed = self.prepare_close_error(message);
+            super::record_close_success(&mut self.close_handler, transformed);
+        }
+        self.native_depth = floor;
+        self.sync_dispatches = dispatches;
+        for _ in traced {
+            self.debug_state.pop();
+        }
+        match result {
+            Ok(Stop::Return(values)) => Ok(values),
+            Ok(Stop::Yield(_)) => Err("attempt to yield across a C-call boundary".into()),
+            Err(message) => {
+                self.detach_failed_region(&mut stack, 0);
+                let mut outcome = Err(message);
+                for activation in stack.into_iter().rev() {
+                    match activation {
+                        Activation::Lua(frame) => outcome = frame.close(self, outcome),
+                        Activation::Substitution(frame) => self.roots.restore(frame.mark()),
+                        _ => {}
+                    }
+                }
+                outcome
+            }
+        }
     }
 
     fn detach_failed_region(&mut self, stack: &mut Stack, base: usize) {
@@ -923,6 +975,7 @@ impl Lua {
             match activation {
                 Activation::Lua(frame) => frame.activate(self),
                 Activation::Api(frame) => frame.activate(&mut self.roots),
+                Activation::Substitution(frame) => frame.activate(&mut self.roots),
                 Activation::Closing(handler, _) => self.roots.value(handler),
                 Activation::Protected(Some(handler), _) => handler.activate(&mut self.roots),
                 Activation::Pairs(row) => {
@@ -1009,8 +1062,17 @@ impl Lua {
     // The initial synchronous function already owns a debug slot.
     // Remember later slots through return or recovery even if the hook
     // uninstalls itself, without charging debug slots to suspended calls.
-    fn trace_heap_entry(&self, stack: &[Activation], traced: &mut Vec<usize>) -> bool {
+    fn trace_heap_entry(
+        &self,
+        stack: &[Activation],
+        traced: &mut Vec<usize>,
+        synchronous_library: bool,
+    ) -> bool {
         if self.threads.yield_depth == Some(self.depth + 1) {
+            return true;
+        }
+        if synchronous_library {
+            traced.push(stack.len());
             return true;
         }
         if !self.debug_state.hook_enabled
@@ -1038,6 +1100,7 @@ impl Lua {
         resumed_error: &mut bool,
         native_floor: usize,
         traced: &mut Vec<usize>,
+        synchronous_library: bool,
     ) -> Result<Stop> {
         let mut redirects = 0;
         let mut tail = false;
@@ -1071,7 +1134,7 @@ impl Lua {
             }
             match action {
                 ByteExit::TailCall(Value::Native("dofile"), mut args) => {
-                    if self.trace_heap_entry(stack, traced) {
+                    if self.trace_heap_entry(stack, traced, synchronous_library) {
                         self.debug_state.push(Value::Native("dofile"));
                         self.transfer_hook("call", &mut args)?;
                     }
@@ -1099,7 +1162,7 @@ impl Lua {
                 ByteExit::TailCall(target @ Value::Native("pairs"), mut args)
                     if !args.is_empty() =>
                 {
-                    let visible = self.trace_heap_entry(stack, traced);
+                    let visible = self.trace_heap_entry(stack, traced, synchronous_library);
                     if visible {
                         self.debug_state.push(target.clone());
                         self.transfer_hook("call", &mut args)?;
@@ -1154,7 +1217,7 @@ impl Lua {
                 ByteExit::TailCall(Value::Native(name @ ("pcall" | "xpcall")), mut args)
                     if Self::valid_protection(name, &args) =>
                 {
-                    if self.trace_heap_entry(stack, traced) {
+                    if self.trace_heap_entry(stack, traced, synchronous_library) {
                         self.debug_state.push(Value::Native(name));
                         self.transfer_hook("call", &mut args)?;
                         if name == "xpcall" {
@@ -1236,11 +1299,47 @@ impl Lua {
                     action = ByteExit::TailCall(target, args.collect());
                     continue;
                 }
+                ByteExit::TailCall(target @ Value::Native("string.gsub"), mut args)
+                    if synchronous_library =>
+                {
+                    let mark = self.roots.mark();
+                    self.roots.values(&args);
+                    self.trace_heap_entry(stack, traced, true);
+                    self.debug_state.push(target.clone());
+                    self.debug_state.set_call_name(name.take());
+                    self.transfer_hook("call", &mut args)?;
+                    if !tail
+                        && redirects == 0
+                        && let Some(Activation::Lua(caller)) = stack.last()
+                    {
+                        caller.release_arguments(self, &target, &args);
+                    }
+                    self.pattern_arguments("string.gsub", &mut args)?;
+                    if self.standalone_substitution(&args) {
+                        stack.push(Activation::Substitution(
+                            self.substitution_frame(args, Some(mark))?,
+                        ));
+                        action = ByteExit::Return(Vec::new());
+                    } else {
+                        let mut values = self.substitute_inline(args, Some(mark))?;
+                        self.transfer_hook("return", &mut values)?;
+                        self.debug_state.pop();
+                        traced.pop();
+                        self.roots.restore(mark);
+                        self.roots.values(&values);
+                        action = ByteExit::Return(values);
+                    }
+                    continue;
+                }
                 ByteExit::TailCall(target, mut args)
                     if !matches!(target, Value::Native(_) | Value::Function(_))
                         // Let ordinary dispatch count every implicit receiver
                         // in the callback's own frame for lua_getinfo.
-                        && !self.forwarded_native(&target, true) =>
+                        && (synchronous_library
+                            && self.check_call_chain(&target).is_ok_and(|resolved| {
+                                resolved == Value::Native("string.gsub")
+                            })
+                            || !self.forwarded_native(&target, true)) =>
                 {
                     let method = self.call_redirect(&target, &mut redirects);
                     #[cfg(feature = "c-host")]
@@ -1290,7 +1389,7 @@ impl Lua {
                         None
                     };
                     if let Some(f) = f {
-                        if self.trace_heap_entry(stack, traced) {
+                        if self.trace_heap_entry(stack, traced, synchronous_library) {
                             self.debug_state.push(target.clone());
                             self.debug_state.set_call_name(name.take());
                             if let Some(locals) = self.debug_state.locals.last_mut() {
@@ -1340,7 +1439,8 @@ impl Lua {
                                     return None;
                                 };
                                 let lua = base.is_none()
-                                    && self.threads.yield_depth == Some(self.depth + 1);
+                                    && (synchronous_library
+                                        || self.threads.yield_depth == Some(self.depth + 1));
                                 let active = handler.as_ref().map(|handler| {
                                     let (value, slot) = handler.resolve();
                                     let mut active = self.active_handler(value, lua);
@@ -1563,6 +1663,39 @@ impl Lua {
                         }
                         frame.accept(values)?;
                     }
+                    Some(Activation::Substitution(frame)) => {
+                        if std::mem::take(&mut frame.charged) {
+                            self.sync_dispatches -= 1;
+                            frame.accept(self, super::at(&values, 0))?;
+                        }
+                        action = match frame.advance(self)? {
+                            SubstitutionStep::Call(target, args, event) => {
+                                if super::native_call_full(self.native_depth, self.sync_dispatches)
+                                {
+                                    return Err("C stack overflow".into());
+                                }
+                                self.sync_dispatches += 1;
+                                frame.charged = true;
+                                name = event.map(|event| (event, "metamethod"));
+                                redirects = 0;
+                                tail = false;
+                                ByteExit::TailCall(target, args)
+                            }
+                            SubstitutionStep::Return(mut values) => {
+                                let mark = frame.mark();
+                                if traced.last() == Some(&(stack.len() - 1)) {
+                                    self.transfer_hook("return", &mut values)?;
+                                    self.debug_state.pop();
+                                    traced.pop();
+                                }
+                                stack.pop();
+                                self.roots.restore(mark);
+                                self.roots.values(&values);
+                                ByteExit::Return(values)
+                            }
+                        };
+                        continue;
+                    }
                     Some(Activation::Api(_)) => {
                         let Some(Activation::Api(continuation)) = stack.pop() else {
                             return Err("missing API frame".into());
@@ -1748,7 +1881,14 @@ impl Lua {
         // Preserve traced callers across inner pcall recovery. Unwind
         // only the slots owned by this synchronous dispatch at exit.
         let mut traced = Vec::new();
-        let result = self.resume_traced(stack, action, native_floor, coroutine_resume, &mut traced);
+        let result = self.resume_traced(
+            stack,
+            action,
+            native_floor,
+            coroutine_resume,
+            &mut traced,
+            false,
+        );
         for _ in traced {
             self.debug_state.pop();
         }
@@ -1762,14 +1902,21 @@ impl Lua {
         native_floor: usize,
         coroutine_resume: bool,
         traced: &mut Vec<usize>,
+        synchronous_library: bool,
     ) -> Result<Stop> {
         'resume: loop {
             let mut resumed_error = false;
-            let mut message =
-                match self.run_stack(stack, action, &mut resumed_error, native_floor, traced) {
-                    Ok(stop) => return Ok(stop),
-                    Err(msg) => msg,
-                };
+            let mut message = match self.run_stack(
+                stack,
+                action,
+                &mut resumed_error,
+                native_floor,
+                traced,
+                synchronous_library,
+            ) {
+                Ok(stop) => return Ok(stop),
+                Err(msg) => msg,
+            };
             // Closing the running thread bypasses pcall recovery points.
             if self.threads.closing_self() {
                 return Err(message);
@@ -1789,7 +1936,9 @@ impl Lua {
                 // API protection has no Lua xpcall frame of its own.
                 let (handler, slot) = handler.resolve();
                 let slot = slot.or_else(|| {
-                    if base.is_none() && self.threads.yield_depth == Some(self.depth + 1) {
+                    if base.is_none()
+                        && (synchronous_library || self.threads.yield_depth == Some(self.depth + 1))
+                    {
                         self.debug_state.handler_slot()
                     } else {
                         None
@@ -1799,7 +1948,11 @@ impl Lua {
                 if !coroutine_resume {
                     self.native_depth += normal_close_depth(stack);
                 }
-                self.pending_error = Some(self.retry_handler(handler, slot, &message));
+                self.pending_error = Some(if synchronous_library {
+                    self.with_dispatch_depth(|vm| vm.retry_handler(handler, slot, &message))
+                } else {
+                    self.retry_handler(handler, slot, &message)
+                });
                 self.native_depth = outer;
             }
             // lua_resume catches the throw outside the native calls. The
@@ -1814,6 +1967,11 @@ impl Lua {
                 }
             } else {
                 for entry in &mut stack[index + 1..] {
+                    if let Activation::Substitution(frame) = entry
+                        && std::mem::take(&mut frame.charged)
+                    {
+                        self.sync_dispatches -= 1;
+                    }
                     let charged = match entry {
                         Activation::Lua(frame) => std::mem::take(&mut frame.native_dispatch),
                         Activation::Pairs(row) => std::mem::take(&mut row.1),
@@ -1862,11 +2020,15 @@ impl Lua {
                     }
                     continue;
                 }
-                if let Some(Activation::Lua(frame)) = stack.pop() {
-                    message = frame
-                        .close::<()>(self, Err(message))
-                        .err()
-                        .ok_or("missing coroutine error")?;
+                match stack.pop() {
+                    Some(Activation::Lua(frame)) => {
+                        message = frame
+                            .close::<()>(self, Err(message))
+                            .err()
+                            .ok_or("missing coroutine error")?;
+                    }
+                    Some(Activation::Substitution(frame)) => self.roots.restore(frame.mark()),
+                    _ => {}
                 }
             }
             let error = self.take_protected_error(&message);

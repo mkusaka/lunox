@@ -570,27 +570,107 @@ pub(crate) fn gsub_shared(
         s,
         p,
         replacement,
-        &mut Substitution::new(limit),
-        work,
+        &mut Substitution::new(limit, work),
         || Ok(()),
         |_, _, _| Ok(()),
     )
     .map(|(values, _)| values)
 }
 
-// Keep bytes already appended available to the host on failure.
-// A successful changed result moves the vector into the Lua string.
+// Keep the matcher position and output between replacement calls.
 pub(crate) struct Substitution {
     limit: usize,
     pub prefix: Vec<u8>,
+    pos: usize,
+    previous: Option<usize>,
+    count: usize,
+    changed: bool,
+    work: usize,
 }
 
 impl Substitution {
-    pub fn new(limit: usize) -> Self {
+    pub fn new(limit: usize, work: usize) -> Self {
         Self {
             limit,
             prefix: Vec::new(),
+            pos: 0,
+            previous: None,
+            count: 0,
+            changed: false,
+            work,
         }
+    }
+
+    fn next(&mut self, s: &[u8], p: &[u8], template_cost: usize) -> Result<Option<Hit>> {
+        let anchored = p.starts_with(b"^");
+        let mut matcher = Matcher {
+            source: s,
+            pattern: &p[usize::from(anchored)..],
+            work: self.work,
+        };
+        while self.count < self.limit && (!anchored || self.count == 0 && self.pos == 0) {
+            if let Some(hit) = matcher
+                .attempt(self.pos)?
+                .filter(|hit| Some(hit.end) != self.previous)
+            {
+                matcher.spend(template_cost)?;
+                self.work = matcher.work;
+                self.count += 1;
+                self.pos = hit.end;
+                self.previous = Some(self.pos);
+                return Ok(Some(hit));
+            }
+            if let Some(byte) = s.get(self.pos) {
+                extend(&mut self.prefix, &[*byte])?;
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn next_callback(
+        &mut self,
+        s: &[u8],
+        p: &[u8],
+        first_only: bool,
+        failed: &mut Option<Vec<Value>>,
+    ) -> Result<Option<(std::ops::Range<usize>, Vec<Value>)>> {
+        let Some(hit) = self.next(s, p, 0)? else {
+            return Ok(None);
+        };
+        let mut prefix = Vec::new();
+        let captures = hit
+            .results_with_prefix(s, false, &mut prefix, first_only)
+            .inspect_err(|_| *failed = Some(prefix))?;
+        Ok(Some((hit.start..hit.end, captures)))
+    }
+
+    // Callback results are literal and never undergo '%' expansion.
+    pub fn replace_callback(&mut self, matched: &[u8], result: Value) -> Result<()> {
+        match result {
+            Nil | Value::Bool(false) => return extend(&mut self.prefix, matched),
+            Bytes(bytes) => extend(&mut self.prefix, &bytes),
+            Int(_) | Value::Float(_) => extend(&mut self.prefix, &crate::ops::render(&result)),
+            other => Err(format!(
+                "invalid replacement value (a {})",
+                crate::stdlib::type_name(&other)
+            )),
+        }?;
+        self.changed = true;
+        Ok(())
+    }
+
+    pub fn finish(&mut self, s: &Rc<Vec<u8>>) -> Result<(Vec<Value>, Option<usize>)> {
+        // Some(0) discards an empty buffer, distinct from a changed empty result.
+        let (value, discarded) = if self.changed {
+            extend(&mut self.prefix, &s[self.pos..])?;
+            (Value::bytes(std::mem::take(&mut self.prefix)), None)
+        } else {
+            (Bytes(s.clone()), Some(self.prefix.len()))
+        };
+        Ok((vec![value, Int(self.count as i64)], discarded))
     }
 }
 
@@ -601,102 +681,33 @@ pub(crate) fn gsub_template(
     p: &[u8],
     replacement: &[u8],
     buffer: &mut Substitution,
-    work: usize,
     on_first: impl FnOnce() -> Result<()>,
     mut position: impl FnMut(usize, usize, &[u8]) -> Result<()>,
 ) -> Result<(Vec<Value>, Option<usize>)> {
     let mut first = Some(on_first);
-    substitute(&s, p, buffer, replacement.len(), work, |hit, output| {
+    while let Some(hit) = buffer.next(&s, p, replacement.len())? {
         if let Some(publish) = first.take() {
             publish()?;
         }
-        hit.replace(output, &s, replacement, &mut position)?;
-        Ok(true)
-    })
+        hit.replace(&mut buffer.prefix, &s, replacement, &mut position)?;
+        buffer.changed = true;
+    }
+    buffer.finish(&s)
 }
 
-/// Callbacks receive captures or, if there are none, the entire match.
-/// Returned byte strings are literal and never undergo '%' expansion.
 pub(crate) fn gsub_shared_with(
     s: Rc<Vec<u8>>,
     p: &[u8],
     buffer: &mut Substitution,
-    work: usize,
     first_only: bool,
     failed: &mut Option<Vec<Value>>,
     mut replace: impl FnMut(Vec<Value>, usize) -> Result<Value>,
 ) -> Result<(Vec<Value>, Option<usize>)> {
-    substitute(&s, p, buffer, 0, work, |hit, output| {
-        let mut prefix = Vec::new();
-        let captures = hit
-            .results_with_prefix(&s, false, &mut prefix, first_only)
-            .inspect_err(|_| *failed = Some(prefix))?;
-        let result = replace(captures, output.len())?;
-        match result {
-            Nil | Value::Bool(false) => {
-                extend(output, &s[hit.start..hit.end])?;
-                return Ok(false);
-            }
-            Bytes(bytes) => extend(output, &bytes),
-            Int(_) | Value::Float(_) => extend(output, &crate::ops::render(&result)),
-            other => Err(format!(
-                "invalid replacement value (a {})",
-                crate::stdlib::type_name(&other)
-            )),
-        }?;
-        Ok(true)
-    })
-}
-
-fn substitute(
-    s: &Rc<Vec<u8>>,
-    p: &[u8],
-    buffer: &mut Substitution,
-    template_cost: usize,
-    work: usize,
-    mut write_match: impl FnMut(&Hit, &mut Vec<u8>) -> Result<bool>,
-) -> Result<(Vec<Value>, Option<usize>)> {
-    let anchored = p.starts_with(b"^");
-    let mut matcher = Matcher {
-        source: s,
-        pattern: &p[usize::from(anchored)..],
-        work,
-    };
-    let output = &mut buffer.prefix;
-    let mut pos = 0;
-    let mut previous = None;
-    let mut count = 0;
-    let mut changed = false;
-    while count < buffer.limit {
-        if let Some(hit) = matcher
-            .attempt(pos)?
-            .filter(|hit| Some(hit.end) != previous)
-        {
-            matcher.spend(template_cost)?;
-            changed |= write_match(&hit, output)?;
-            count += 1;
-            pos = hit.end;
-            previous = Some(pos);
-        } else if let Some(byte) = s.get(pos) {
-            extend(output, &[*byte])?;
-            pos += 1;
-        } else {
-            break;
-        }
-        if anchored {
-            break;
-        }
+    while let Some((matched, captures)) = buffer.next_callback(&s, p, first_only, failed)? {
+        let result = replace(captures, buffer.prefix.len())?;
+        buffer.replace_callback(&s[matched], result)?;
     }
-    // Some(0) discards an empty buffer, distinct from a changed empty result.
-    // An unchanged subject returns by identity. Only bytes scanned
-    // before the limit or anchor stopped us occupied the scratch buffer.
-    let (value, discarded) = if changed {
-        extend(output, &s[pos..])?;
-        (Value::bytes(std::mem::take(output)), None)
-    } else {
-        (Bytes(s.clone()), Some(output.len()))
-    };
-    Ok((vec![value, Int(count as i64)], discarded))
+    buffer.finish(&s)
 }
 
 #[cfg(test)]
