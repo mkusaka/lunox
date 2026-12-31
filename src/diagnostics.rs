@@ -292,6 +292,11 @@ impl Lua {
             };
             (name, kind)
         });
+        if self.unrecoverable()
+            && let Some(line) = line.or_else(|| super::debug::current_statement_line(env))
+        {
+            self.debug_state.source_line(line);
+        }
         let prefix = super::debug::statement_location(env, line).or_else(|| self.error_location(0));
         if self.native_depth == NATIVE_LIMIT - 1 && self.debug_state.overflow_site.is_none() {
             self.debug_state.overflow_site = prefix.clone();
@@ -513,10 +518,7 @@ impl Lua {
     // produce the diagnostic, including arbitrary bytes in __name.
     #[cfg(all(feature = "c-host", target_os = "linux"))]
     pub(super) fn rejected_searcher(&self, target: &Value) -> Option<super::Values> {
-        let base = self.debug_state.require_base?;
-        if matches!(target, Value::Function(_) | Value::Native(_))
-            || base != self.debug_state.stack.len().checked_sub(1)?
-        {
+        if !self.unrecoverable() || matches!(target, Value::Function(_) | Value::Native(_)) {
             return None;
         }
         let mut chain = vec![target.clone()];

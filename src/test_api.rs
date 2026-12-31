@@ -190,6 +190,9 @@ pub(super) struct ApiContinuation {
     count: i64,
     pub(super) suspended: bool,
     pub(super) direct: bool,
+    // The debug slot of a frame that failed with its whole thread.
+    #[cfg(feature = "c-host")]
+    pub(super) debug_index: Option<usize>,
 }
 
 impl ApiContinuation {
@@ -253,6 +256,7 @@ impl ApiContinuation {
             count: -1,
             suspended: false,
             direct: true,
+            debug_index: None,
         }
     }
 
@@ -788,6 +792,8 @@ impl Lua {
                     count: 0,
                     suspended: false,
                     direct: false,
+                    #[cfg(feature = "c-host")]
+                    debug_index: None,
                 };
                 self.threads.api_request = Some((Some(method), Box::new(next)));
                 self.debug_state.native_yield = true;
@@ -972,6 +978,8 @@ impl Lua {
                             count,
                             suspended: false,
                             direct,
+                            #[cfg(feature = "c-host")]
+                            debug_index: None,
                         }),
                     ));
                     return Ok(values);

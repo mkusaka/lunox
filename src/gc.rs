@@ -1257,6 +1257,7 @@ impl Lua {
         let busy = begin_finalization(&mut self.finalizers.busy, &mut self.debug_state.busy);
         let mut exit = None;
         let mark = self.roots.mark();
+        self.debug_state.add_guards(1);
         self.finalizers.interrupted = false;
         let mut pending = pending;
         while let Some(id) = pending.pop() {
@@ -1294,6 +1295,7 @@ impl Lua {
                 self.finalizers.deferred.append(&mut pending);
             }
         }
+        self.debug_state.drop_guard();
         self.exit_request = exit.or(self.exit_request);
         self.debug_state.busy = busy;
         self.finalizers.busy = false;
@@ -2058,6 +2060,11 @@ impl Lua {
         queue.extend(self.debug_state.stack.iter().filter_map(Object::from_value));
         self.debug_state
             .trace_protected(|value| queue.extend(Object::from_value(value)));
+        if self.threads.unwinding() {
+            for frame in &self.debug_state.locals {
+                frame.trace_caller(&mut |value| queue.extend(Object::from_value(value)));
+            }
+        }
         queue.push(Object::Table(0));
         queue.extend(
             self.primitive_metatables

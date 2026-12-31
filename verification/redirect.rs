@@ -279,10 +279,7 @@ verus! {
 
     // BEGIN SEARCHER
     // pub(super) fn rejected_searcher(&self, target: &Value) -> Option<super::Values> {
-    //     let base = self.debug_state.require_base?;
-    //     if matches!(target, Value::Function(_) | Value::Native(_))
-    //         || base != self.debug_state.stack.len().checked_sub(1)?
-    //     {
+    //     if !self.unrecoverable() || matches!(target, Value::Function(_) | Value::Native(_)) {
     //         return None;
     //     }
     //     let mut chain = vec![target.clone()];

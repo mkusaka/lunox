@@ -207,7 +207,11 @@ impl Lua {
             };
             let message = part.split(|&b| b == 0).next().unwrap_or_default();
             send(Reply::Warning, i64::from(i + 1 < count), message)?;
-            self.host_session(&mut stack)?;
+            // The client catches an error in its warning function.
+            self.debug_state.add_guards(1);
+            let result = self.host_session(&mut stack);
+            self.debug_state.drop_guard();
+            result?;
         }
         Ok(())
     }

@@ -325,6 +325,13 @@ impl Locals {
         }
     }
 
+    // An enclosing block of a failed frame has fewer live bindings. Keep
+    // the innermost view through the rest of the unwind.
+    pub(super) fn source_failure(&mut self, env: &Env) {
+        self.source(env);
+        self.failed_operands = true;
+    }
+
     pub(super) fn source(&mut self, env: &Env) {
         if self.failed_operands {
             return;
@@ -375,7 +382,6 @@ impl Locals {
         }
     }
 
-    #[cfg(feature = "c-host")]
     pub(super) fn trace_caller(&self, visit: &mut impl FnMut(&Value)) {
         for (_, slot) in self.bindings.iter() {
             visit(&slot.borrow());

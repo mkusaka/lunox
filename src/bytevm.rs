@@ -529,18 +529,6 @@ impl Frame {
         });
     }
 
-    #[cfg(all(feature = "c-host", target_os = "linux"))]
-    pub(super) fn bridge_error_slots(&self, error: Option<&Value>) -> Values {
-        let mut slots: Values = self.regs.iter().map(|slot| slot.borrow().clone()).collect();
-        if let Some(Value::Bytes(message)) = error
-            && let Some(label) = self.operand_label()
-            && message.ends_with(label.as_bytes())
-        {
-            slots.push(super::bytes(&label));
-        }
-        slots
-    }
-
     #[cfg(feature = "c-host")]
     fn operand_label(&self) -> Option<String> {
         let pc = self.pc.checked_sub(1)?;
@@ -678,6 +666,11 @@ impl Frame {
     // Reconstruct the same register view as CALL for a failed caller.
     pub(super) fn failed_locals(&self, pc: usize) -> super::locals::Locals {
         let mut locals = super::locals::Locals::default();
+        self.publish_locals(pc, &mut locals);
+        locals
+    }
+
+    pub(super) fn publish_locals(&self, pc: usize, locals: &mut super::locals::Locals) {
         let limit = self
             .function
             .proto
@@ -688,7 +681,6 @@ impl Frame {
             .filter(|ins| matches!(ins.opcode(), Ok(Opcode::Call | Opcode::Tailcall)))
             .map_or(self.regs.len(), Instruction::a);
         locals.registers(&self.function, pc, &self.regs, self.varargs.as_ref(), limit);
-        locals
     }
 
     pub(super) fn last_instruction(&self) -> Option<(Rc<ByteFn>, usize)> {
@@ -875,21 +867,6 @@ impl Frame {
         {
             self.regs[arg].replace(Value::Nil);
         }
-    }
-
-    #[cfg(all(feature = "c-host", target_os = "linux"))]
-    pub(super) fn park_bridge(&mut self, roots: &mut super::gc::Roots, leaf: bool) {
-        if let Some(mark) = self.mark.take() {
-            roots.restore(mark);
-        }
-        if leaf {
-            self.exposed_error = Some(std::cell::Cell::new(self.regs.len()));
-        }
-    }
-
-    #[cfg(all(feature = "c-host", target_os = "linux"))]
-    pub(super) fn retain_throw_closers(&mut self, vm: &mut Lua) {
-        vm.retain_loader_closers(&mut self.closers.values);
     }
 
     pub(super) fn normal_close(&self) -> bool {
@@ -1304,75 +1281,35 @@ impl Lua {
     ) -> Result<ByteExit> {
         let mut frame = Frame::new(f, args)?;
         frame.owner = owner;
+        let rows = self.debug_state.stack.len();
         let result = self.run_frame(&mut frame);
         #[cfg(all(feature = "c-host", target_os = "linux"))]
         if matches!(result, Ok(ByteExit::Return(_)))
-            && self.bridge_entry()
+            && self.shares_call_window()
             && let Some(owner) = owner
             && let [.., caller, _] = self.debug_state.locals.as_slice()
         {
             frame.restore_caller(owner, caller);
         }
-        #[cfg(all(feature = "c-host", target_os = "linux"))]
-        if result.is_err()
-            && self.bridge_entry()
-            && self.pending_error.is_none()
-            && owner.is_some()
-            && !frame.normal_close()
-            && !self.threads.closing_self()
-            && let Some(failure) = &mut self.threads.peer_failure
-            && failure.id == self.threads.current
-            && failure.deferred.is_empty()
-        {
-            frame.park_bridge(&mut self.roots, failure.bridge_frames.is_empty());
-            failure.bridge_frames.push(frame);
-            return result;
-        }
-        #[cfg(feature = "c-host")]
-        if result.is_err()
-            && self.direct_loader_frame()
-            && owner.is_some()
-            && ((self.pending_error.is_none()
-                && self.debug_state.failed.as_ref().is_some_and(Vec::is_empty))
-                || (self.pending_error.is_some()
-                    && !frame.closers.values.is_empty()
-                    && self.debug_state.sole_base_throw()))
-            && !frame.normal_close()
-            && !self.threads.closing_self()
-            && let Some(failure) = &mut self.threads.peer_failure
-            && failure.id == self.threads.current
-            && failure.deferred.is_empty()
-        {
-            // The error belongs to this Lua frame. Transfer the registers
-            // without carrying a root mark into another activation.
+        if result.is_err() && self.unrecoverable() {
+            if self.debug_state.stack.len() == rows {
+                // A previous CALL may have published just the argument
+                // prefix. Show the live cells of the failing instruction.
+                self.debug_state.publish_frame(rows - 1, &frame);
+            }
             if self.pending_error.is_some() {
                 frame.release_error_argument();
             }
             if let Some(mark) = frame.mark.take() {
                 self.roots.restore(mark);
             }
-            failure.require_frame = Some(Box::new(frame));
+            self.retain_frame(frame);
             return result;
         }
         if let Err(message) = &result
             && frame.normal_close()
         {
             self.failed_normal_close(message);
-        }
-        #[cfg(all(feature = "c-host", target_os = "linux"))]
-        if result.is_err() && !frame.normal_close() {
-            // A previous CALL may have published just the argument prefix.
-            // Capture the failing instruction's live cells before unwinding.
-            if self.debug_state.require_base.is_some()
-                && self.debug_state.retry_depth == Some(self.native_depth)
-                && self.debug_state.failed.is_some()
-                && let Some((function, pc)) = frame.last_instruction()
-                && let Some(locals) = self.debug_state.locals.last_mut()
-            {
-                *locals = frame.failed_locals(pc);
-                self.debug_state.byte_line(function, pc);
-            }
-            self.retain_loader_closers(&mut frame.closers.values);
         }
         frame.close(self, result)
     }
@@ -1876,7 +1813,7 @@ impl Lua {
                             // resolving __call. An error appends the operand
                             // description and diagnostic at that exact top.
                             #[cfg(feature = "c-host")]
-                            if self.bridge_entry() || self.direct_loader_frame() {
+                            if self.peer.is_some() && self.unrecoverable() {
                                 r.materialize_spill();
                                 Rc::make_mut(&mut r.regs).truncate(end);
                             }
