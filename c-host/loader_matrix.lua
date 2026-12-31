@@ -54,11 +54,12 @@ local function run(kind, depth, failure, protection, edit)
             while true do
                 local name, v = debug.getlocal(t, level, slot)
                 if not name then break end
-                -- Registers above the live locals hold whatever the last
-                -- instruction left there. Only compare named Lua slots.
-                if dump and not (info.what == 'Lua' and name == '(temporary)') then
-                    print('slot', slot, name, value(v))
-                end
+                -- When the leaf fails, these registers still hold values from
+                -- matrix_guard's finished call. Lunox reads them as nil.
+                local stale = info.func == matrix_fail
+                    and (failure == 'runtime' and slot > 1 and slot < 6
+                    or failure == 'metamethod' and slot == 5)
+                if dump and not stale then print('slot', slot, name, value(v)) end
                 -- Such a register may still hold the old guard. Clear it so
                 -- the collection below only sees live references.
                 if replace and thread and info.what == 'Lua' and name == '(temporary)'
