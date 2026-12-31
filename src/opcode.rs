@@ -132,7 +132,7 @@ impl Instruction {
     }
 
     pub(crate) const fn with_a(self, a: u8) -> Self {
-        Self(self.0 & !(255 << 7) | ((a as u32) << 7))
+        Self(self.0 ^ ((self.a() as u32 ^ a as u32) << 7))
     }
 
     pub const fn b(self) -> usize {
@@ -352,4 +352,15 @@ fn instruction_fields_match_independent_bit_slices() {
         assert_eq!(i.sj(), i64::from(word / 128) - 16777215);
     }
     assert!(Instruction::abc("invalid", 0, 0, 0, false).is_err());
+}
+
+#[test]
+fn replacing_a_keeps_every_other_bit() {
+    for word in [0, 0x5555_5555, u32::MAX] {
+        for a in [0, 1, 0x55, 255] {
+            let changed = Instruction(word).with_a(a).0;
+            assert_eq!(changed & !(255 << 7), word & !(255 << 7));
+            assert_eq!((changed >> 7) & 255, u32::from(a));
+        }
+    }
 }
