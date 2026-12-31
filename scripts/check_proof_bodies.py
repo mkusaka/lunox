@@ -59,6 +59,8 @@ KERNELS = [
     ("bytevm", "finalization", "pop_from"),
     ("register_loop", "batch", "batch"),
     ("coroutine", "fragments/protected", "recovery_handler"),
+    ("ops", "register", "shift"),
+    ("ops", "floor", "floor_pair"),
 ]
 
 # Verus reads these from src/kernels. Only their call sites are pinned.

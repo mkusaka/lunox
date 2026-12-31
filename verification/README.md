@@ -10,12 +10,13 @@ with its assigned names and requires success. Shard zero also checks the
 C harnesses. Release evidence requires all three jobs in one attempt.
 Each top-level Rust file in this
 directory is a Verus unit. The register unit includes the modules in
-`fragments/`. Before running Verus, use
-`python3 scripts/check_proof_bodies.py` to compare the executable kernels
-with the runtime after stripping common leading indentation. This checks
-the named Rust signatures and complete bodies against the marked portions
-of their Verus counterparts. It is a source consistency check. It does
-not prove the extraction script, the compiler, or the surrounding dispatch.
+`fragments/`. Most kernels are one file that both the runtime and Verus
+read, see [Shared kernels](#shared-kernels). Before running Verus, use
+`python3 scripts/check_proof_bodies.py` to check the link for the rest.
+It compares their Rust signatures and complete bodies with the marked
+portions of the Verus copies and pins selected call sites. It is a source
+consistency check. It does not prove the script, the compiler, or the
+surrounding dispatch.
 Run an individual unit with a command such as
 `verus --crate-type lib verification/instruction.rs`. Check the verifier
 logs for the exact revision before reporting a property as verified.
@@ -207,8 +208,7 @@ assumes representable stores, complete resumptions and the stated edge
 discipline. It does not prove that every dispatch path respects this
 discipline or that register contents match.
 
-The source checker also compares `register_span` in [frame.rs](frame.rs)
-against the validator.
+The validator and [frame.rs](frame.rs) share `register_span`.
 
 The same file checks `slot_prefix`, `root_slots` and the collector's
 `mark`, `frame` and `restore` methods. A mark snapshots all three lengths.
@@ -220,8 +220,7 @@ the precise caller prefix, then each register and each capture in order,
 including aliases. It models `Rc::ptr_eq` as equality of immutable cell
 identities, assumes a valid caller boundary and sufficient capacity to
 allocate, and does not model payload mutation or reachability. The
-checker removes the exact loop clauses and one extensional equality
-assertion. A Rust regression covers detached cells holding equal values,
+collector methods are compared as text. A Rust regression covers detached cells holding equal values,
 aliased captures, mutations and removal of temporary roots.
 
 For parked close targets, `restore_parked` calls the checked
@@ -708,9 +707,9 @@ as unsigned on the back edge. A separate lemma checks this round trip
 for every `u64`. The LOADNIL lemma checks every cell inside and outside
 the destination interval.
 
-The source checker compares the complete `branch_target`, `primitive_integer`,
-`integer_remaining`, `integer_next` and `shift` bodies. It also checks
-wire numbers, twelve operand method bodies,
+`branch_target`, `primitive_integer`, `integer_remaining` and
+`integer_next` are shared with the runtime. The source checker compares
+the complete `shift` body. It also checks wire numbers, twelve operand method bodies,
 the truth expression and eight dispatch arm groups in [bytevm.rs](../src/bytevm.rs)
 starting at Move, Loadi, Loadk, Loadkx, Loadfalse, Jmp, Test and Tforloop.
 These checks cover the selected text. The model supplies its own frame
@@ -731,8 +730,9 @@ regardless of K. MMBINI and MMBINK reverse operands when K is set.
 The proof also checks restoration of the original signed operand when
 ADDI encodes subtraction or SHRI encodes left shift, assuming the
 pairing and negation conditions checked in
-[validate.rs](../src/validate.rs). The source checker compares the complete
-`arithmetic_operands` kernel, the event list order and offset with [bytevm.rs](../src/bytevm.rs), plus the
+[validate.rs](../src/validate.rs). The runtime
+shares the `arithmetic_operands` kernel. The source checker compares
+the event list order and offset with [bytevm.rs](../src/bytevm.rs), plus the
 operator-to-method mapping and operand priority in [meta.rs](../src/meta.rs).
 
 [issued.rs](fragments/issued.rs) runs the register, immediate and indexed
@@ -757,8 +757,9 @@ separate. No primitive arithmetic is retried by this model.
 
 [continuation.rs](fragments/continuation.rs) runs under `flow.rs`.
 The source checker compares the destination, pause, suspension,
-operation and step types, plus `at`, `pause_hook`, `take_destination`,
-`evaluate`, `complete` and `accept`. The projection uses independent
+operation and step types, plus `pause_hook`, `take_destination`,
+`evaluate`, `complete` and `accept`. `at` and `error_argument` are
+shared with the runtime. The projection uses independent
 register cells, tokens for all values other than nil and booleans, and
 static error strings.
 
@@ -836,9 +837,8 @@ argument suffix beyond the formal parameters. The compiler regression
 `hidden_vararg_forwarding_matches_proof_words` checks the private
 vararg position and the emitted CALL, TAILCALL and RETURN fields for
 four concrete callers. The separate binding theorem checks nil padding, unused register initialization and
-the optimized drain after moving arguments. The checker compares
-`hole_prefix` and `argument_gap`, excluding only the specific loop proof
-clauses. The model requires both result windows to fit without spills.
+the optimized drain after moving arguments. `hole_prefix` and
+`argument_gap` are shared with the runtime. The model requires both result windows to fit without spills.
 It abstracts the physical drain, function lookup, argument callbacks,
 debug visibility, heap effects and closure identity.
 
@@ -864,8 +864,7 @@ Extra results are discarded, missing results are padded with nil, and dead
 slots above the arguments stay cleared unless overwritten by results.
 The caller resumes at the next instruction. Since the callee cannot
 observe caller slots, the model combines clearing and result placement
-into one pass. The source checker compares `result_end` and `split_range`
-with the runtime. The proof excludes dynamic function resolution,
+into one pass. The runtime shares `result_end` and `split_range`. The proof excludes dynamic function resolution,
 nested calls, upvalue sharing, yields, hooks, GC and open result lists.
 
 ## Shared cells and raw table access
@@ -939,8 +938,7 @@ K is set. The proof checks that a loop of writes at successive integer
 keys agrees with the reference log. A separate readback lemma checks
 every address. The destination interval reads A+1 onward, including nil
 for deleted entries. Other keys and other tables retain their values.
-The source checker compares `vb`, `vc` and the complete `list_key`
-helper with Rust.
+The source checker compares `vb` and `vc` with Rust. `list_key` is shared.
 
 This model assumes valid extension words, successful reservations,
 representable sizes and no observable callbacks. It omits the allocator,
@@ -1228,8 +1226,8 @@ number of occupied positive keys through `live + 1` is at most the live
 count. Each successful downward probe preserves a strict deficit of
 occupied keys, so the search stops above zero. The second loop narrows
 a present-or-zero lower bound and a missing upper bound until adjacent.
-The body checker compares the signed search with the Rust helper and
-checks its fallback call after the contiguous-array shortcut and
+The runtime shares the signed search. The body checker
+pins its fallback call after the contiguous-array shortcut and
 the guarded hint. It assumes faithful
 membership snapshots, a correct live count and room for the upper bound
 in an i64. The shortcut and concrete hash storage are separate obligations.
@@ -1405,8 +1403,8 @@ resurrected weak key from a weak value cleared by the first mark.
 For representable arena sizes and valid IDs,
 the helpers preserve each slot and non-thread object on a round trip.
 Tables precede functions, distinct objects never share a slot, and threads
-are excluded. The checker compares the Object and Target variants and all five
-kernel bodies with the runtime. The fifth kernel, `weak_mode`, searches
+are excluded. The Object and Target types and all five kernels are
+shared with the runtime. The fifth kernel, `weak_mode`, searches
 for key and value flags only before the first NUL byte. `enumerate`
 composes this parser and `entry_edges` over each finite sequence of
 entries, preserving the ready order and the ordered stream of deferred
@@ -2058,9 +2056,8 @@ and deferred lists. `all_sweeps` deducts that count before adding
 ordinary mark candidates. It rounds each of the three post-atomic lists
 up to groups of twenty with at least one group apiece, then adds four
 transition batches. This sum fits even for three maximal lengths.
-The body checker compares both `list_sweeps` and `all_sweeps` with the
-production functions and pins the argument order at the atomic step.
-It removes only the two checked arithmetic assertions from these bodies.
+The runtime shares `list_sweeps` and `all_sweeps`. The checker pins the
+argument order at the atomic step.
 The counts supplied by the trace still depend on the snapshot assumptions.
 
 Three source-checked helpers drive the post-atomic step. `sweep_batches`
@@ -2192,8 +2189,8 @@ with the standard library's `div_ceil(100)`.
 The debt model checks that one saturating charge for the batch equals
 charging after each visit. Given a positive cost, debt below a fixed
 threshold and a cap no greater than the first threshold-crossing visit,
-every proper prefix remains below the threshold. The source checker
-also compares the collector's `charge_count`. The composed `checked_batch`
+every proper prefix remains below the threshold. The collector
+shares `charge_count`. The composed `checked_batch`
 uses that count, the 1,024 limit and the remaining visits. The choice
 of transformation and the control update in the runtime are not compared
 with a kernel. The register loop tests exercise them. If the
@@ -2251,8 +2248,7 @@ dependencies across statements. The proof requires valid indices,
 integer operands, nonzero divisors and representable code length. It
 starts with resolved assignments. For one named assignment, `named` also
 uses the production `local_slot` loop to resolve all three identifiers.
-The checker removes its exact invariant and termination clauses. The
-proof finds the newest matching declaration or reports absence for any
+The proof finds the newest matching declaration or reports absence for any
 active binding stack. Construction of that stack, parsing, operator
 selection, float results, metamethod execution and refinement of the
 surrounding production dispatch remain open.
@@ -2260,8 +2256,8 @@ surrounding production dispatch remain open.
 `compile_indexed` proves that lowering an integer operation with a
 short constant index agrees with register-register source semantics.
 For a constant on the left the proof establishes commutativity of the
-admitted operations under wrapping or bitwise arithmetic. The checker
-compares the production selection and word encoding for every indexed
+admitted operations under wrapping or bitwise arithmetic. The
+production selection and word encoding are shared for every indexed
 event, including cases with floating-point results for which only
 encoding and fallback selection are covered.
 
@@ -2395,9 +2391,8 @@ for checks that exercise actual reservations.
 ## Compact identity arrays
 
 [identity.rs](identity.rs) compares the count representing a dense
-`t[i] = i` array with an explicit sequence of integers. The source
-checker compares the complete `dense_run`, `slot_key` and `array_offset`
-functions. The run stops at the requested count or the first capacity
+`t[i] = i` array with an explicit sequence of integers. The runtime
+shares `dense_run`, `slot_key` and `array_offset`. The run stops at the requested count or the first capacity
 boundary. For any finite schedule of capacities below `i64::MAX`, the
 model commits exactly a prefix of the scalar writes. If it falls short,
 the schedule ended or the next reservation did not supply a free slot.
@@ -2695,7 +2690,7 @@ For the same traces, `trace_prefix_bound` establishes the cardinality
 precondition of the executable sparse search by removing each observed
 integer key once. For non-unique borders, `trace_sparse_result`
 relates the exact descending search and midpoint choices to `raw_len`.
-The source check compares the count and both search definitions.
+The count and both searches are shared with the runtime.
 This link assumes the membership observations agree with the mixed
 representation. It does not verify the underlying hash table.
 
@@ -2764,8 +2759,8 @@ The [call redirect proof](redirect.rs) checks the four-bit redirect
 counter and the ordering of all receivers before the original arguments.
 A path can include cycles. A function after fifteen redirects is callable,
 a non-function without a handler raises a type error, and a sixteenth
-redirect exceeds the limit. The checker compares the counter body
-verbatim and pins handler lookup and receiver insertion in both dispatch
+redirect exceeds the limit. The counter is
+shared with the runtime. The checker pins handler lookup and receiver insertion in both dispatch
 paths. The path proof assumes stable raw handlers before invocation.
 When a direct resume fails before entering a frame, `failed_resume`
 checks the target and the positions of all earlier receivers, original
@@ -2948,8 +2943,8 @@ keeps the value nonpositive for a negative input, including the final
 digit of the minimum signed integer. `decimal_limit` feeds a successful
 bound to the integer loop counter, assuming an integer initial value
 and nonzero integer step. Kani compares a single transition against a
-wider signed sum. The source checker covers the two production bodies
-and routing sites.
+wider signed sum. The two production bodies are shared. The source checker
+covers the routing sites.
 
 `decimal_range` compares the checked recurrence with a separate
 unbounded decimal magnitude and a single final signed range test.
@@ -3205,8 +3200,8 @@ harness also checks the encoding for arbitrary machine-size offsets.
 [concat.rs](concat.rs) verifies the right-to-left register reduction for
 CONCAT on two or more byte strings. For any valid starting window the
 result in each destination slot equals the concatenation of the original
-suffix beginning there. Other slots are unchanged. The checker compares
-the runtime `concat_pair` body used to choose the operands, destination
+suffix beginning there. Other slots are unchanged. The runtime
+shares the `concat_pair` body that chooses the operands, destination
 and continuation on the pairwise path. `metamethod_site` computes the
 caller PC and bounds the debug view by the frame size.
 `concat_callback` proves that both pair operands are visible, then
@@ -3458,8 +3453,8 @@ This does not establish equivalence of complete prototype trees.
 Verus checks the production `read_groups` loop against a recursive
 mathematical parser over arbitrary finite byte slices and valid starting
 positions. This includes termination, cursor bounds, first overflow,
-truncation and the end of the first complete field. The body checker
-compares the step and loop after removing only the proof annotations.
+truncation and the end of the first complete field. The step
+and the loop are shared with the runtime.
 
 ### Physical migration model
 
@@ -3933,13 +3928,13 @@ The [native call guard](handler_frames.rs) proves the admission test for
 every pair of machine-sized counters. It rejects precisely when the
 mathematical sum of native depth, pending dispatches and one new call
 is at least 200. Short-circuit subtraction avoids overflowing the sum.
-The source checker compares the executable guard and its uses in the
+The executable guard is shared. The source checker pins its uses in the
 interpreter, register dispatcher and native conversions. Which calls
 must be charged is a separate refinement obligation.
 
 The [library heap entry and exit kernels](handler_frames.rs) share
 their executable bodies with `enter_library_heap` and `leave_library_heap`
-in the VM. The checker compares both bodies and the dispatch site, including
+in the VM. The checker pins the dispatch site, including
 the restore on a failed call. Verus checks that an active runner admits
 nested entry only at a matching protected depth, that rejection leaves
 the marker unchanged, and that exit restores the saved marker and returns
@@ -4070,7 +4065,7 @@ replacement while leaving every other surviving slot unchanged.
 For frame tokens, `exposed_request` combines the level lookup and the
 slot operation. Only the current top token can take this branch, outside
 hooks and with a current, visible or applicable failed Lua frame. The
-checker compares the index helper and pins the dispatch through the
+index helper is shared. The checker pins the dispatch through the
 direct reply. The proof assumes the supplied frame flags and capacity
 to push. It stops before delegated lookups and function-name queries.
 
@@ -4085,8 +4080,8 @@ does not prove alias freedom or ownership of external strings.
 
 The [debug option validator](info_options.rs) accepts exactly the
 Lua 5.5 `debug.getinfo` flags through the first NUL and proves the
-accepted extent is unique. The checker compares its executable loop
-with Rust and guards validation order. The options type and a leading
+accepted extent is unique. The runtime shares its executable
+loop. The checker guards validation order. The options type and a leading
 `>` are checked before frame lookup. An unknown flag is rejected only
 for a live frame or function. `tests/lua/debug-options.lua` compares
 error argument positions, invalid bytes and index narrowing against C.
