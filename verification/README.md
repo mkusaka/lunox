@@ -1052,16 +1052,24 @@ assumed method. Each either follows the contract of the kernel it calls or
 returns an arbitrary answer from the initial state. `primitive_math` and the
 two numeric loop steps are arbitrary functions of their arguments.
 
-The theorem therefore assumes that the runtime methods behave like those
+The register window of the model frame is joined to the transfer kernels of
+the next section. The unit compiles the same
+[fragments/stack_unit.rs](fragments/stack_unit.rs) with its own Value, and
+`transfer_refines` shows that `range`, `transfer_range`, the spill clip,
+dead slot clearing and both result stores, over any `Cells`, leave a window
+that the model methods' contracts allow. It assumes regs + extent + stored
+values fits in usize and that each runtime `Frame` method is that kernel call.
+
+The theorem therefore assumes that the other runtime methods behave like those
 models, including lookup, the metamethod choice inside a `prepare_*` call,
 error text, hooks and GC, and that the shared cells of a frame behave like
-its vector of registers. Closer calls, GC polls, the native select and
-resumption beyond the next paragraph are arbitrary answers or outside this
-unit.
+its vector of registers. GC polls, the native select, the choice of the
+next closer and resumption beyond the next paragraph are arbitrary answers or
+outside this unit.
 
 Composition is two functions of the unit that call the kernels. `trace` runs
 any sequence of validated steps of one frame, including the delivery of a
-returned value, and shows that the constants, code length and frame size do
+returned value, a CONCAT reduction and the call of a __close method, and shows that the constants, code length and frame size do
 not change, the registers never shrink below the frame size, the pc stays in
 the code and every step that leaves for a call or a hook has a destination to
 resume with. It stops at the first error. `call_then_resume` shows that a

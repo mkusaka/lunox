@@ -11,8 +11,8 @@ use crate::kernels::concat::concat_window;
 use crate::kernels::constructor::list_key;
 use crate::kernels::continuation::error_argument;
 use crate::kernels::dispatch::{
-    call, complete, concat_step, execute, retry_arithmetic, return_values, set_list, vararg,
-    vararg_prep,
+    call, close_call, complete, concat_step, execute, retry_arithmetic, return_values, set_list,
+    vararg, vararg_prep,
 };
 use crate::kernels::fallback::arithmetic_operands;
 use crate::kernels::fetch::fetch_word;
@@ -1492,12 +1492,7 @@ impl Lua {
                         r.closing = None;
                         return Err("attempt to call a nil value (metamethod 'close')".into());
                     };
-                    r.suspension.waiting = Some(Destination::Discard);
-                    return Ok(Step::Call(
-                        handler,
-                        super::close_arguments(value, None),
-                        Some(("close", "metamethod")),
-                    ));
+                    return Ok(close_call(r, handler, super::close_arguments(value, None)));
                 }
                 CloseAction::Return(count) => {
                     let mut values = vec![Value::Nil; count];

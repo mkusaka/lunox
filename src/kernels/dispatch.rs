@@ -15,7 +15,7 @@ use crate::vm::bytevm::{
     primitive_math, register_loop::accelerate, whole_float,
 };
 #[cfg(not(verus_keep_ghost))]
-use crate::vm::{Lua, Value};
+use crate::vm::{Lua, Value, Values};
 #[cfg(not(verus_keep_ghost))]
 type Result<T> = std::result::Result<T, String>;
 
@@ -303,6 +303,20 @@ pub(crate) fn concat_step(
         }
         Err(err) => Err(vm.concat_error(r, bad, err)),
     }
+}
+
+// A __close call discards its results. Delivering them resumes the same
+// CLOSE or RETURN.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures final(r).suspension.waiting == Some(Destination::Discard),
+        out == Step::Call(handler, args, Some(("close", "metamethod"))),
+        *final(r) == (Frame { suspension: final(r).suspension, ..*old(r) }),
+        final(r).suspension.paused_hook == old(r).suspension.paused_hook,
+))]
+#[inline(always)]
+pub(crate) fn close_call(r: &mut Frame, handler: Value, args: Values) -> Step {
+    r.suspension.waiting = Some(Destination::Discard);
+    Step::Call(handler, args, Some(("close", "metamethod")))
 }
 
 // CLOSE gives every register from A up a new cell with the same value, so

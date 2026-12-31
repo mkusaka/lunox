@@ -4785,7 +4785,7 @@ impl ProtectedHandler {
                 or vm.count("const NATIVE_LIMIT: usize = 200;") != 1
                 or bytevm.count("native_dispatch: false,") != 1
                 or (bytevm + (ROOT / "src/kernels/dispatch.rs").read_text(encoding="utf8")).count('Step::Call(f, args, Some((event, "metamethod")))') != 1
-                or bytevm.count('Some(("close", "metamethod")),') != 1
+                or (bytevm + (ROOT / "src/kernels/dispatch.rs").read_text(encoding="utf8")).count('\n    Step::Call(handler, args, Some(("close", "metamethod")))\n') != 1
                 or (bytevm + (ROOT / "src/kernels/dispatch.rs").read_text(encoding="utf8")).count('Some(("for iterator", "for iterator"));') != 1
                 or (bytevm + (ROOT / "src/kernels/dispatch.rs").read_text(encoding="utf8")).count("Step::Call(callee, argv, None)") != 2):
             raise ValueError("review named native dispatch entry and repayment")

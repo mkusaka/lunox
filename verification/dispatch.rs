@@ -13,6 +13,13 @@
 //! Registers are a vector, so no two indexes share a cell and nothing else
 //! writes them. store_results is arbitrary in registers, top and spill.
 //!
+//! range, transfer_range, clip_spill, clear_dead, store_owned and
+//! store_results are not assumed of the kernels: transfer_refines shows that
+//! the kernels, over any Cells, leave a window their contracts allow, given
+//! regs + extent + stored values <= usize::MAX. What remains assumed there
+//! is Cells (src/cells.rs) and that each runtime Frame method is the call
+//! transfer_refines makes.
+//!
 //! VM, arbitrary answers that leave the frame's registers, pc, top and
 //! spill alone: upvalue, set_upvalue (an upvalue open on this frame's own
 //! register is not modelled), lookup_op, lookup_constant, assign_op,
@@ -32,6 +39,8 @@
 #![feature(proc_macro_hygiene)]
 use vstd::prelude::*;
 
+#[path = "fragments/stack_unit.rs"]
+mod stacks;
 #[path = "../src/kernels/metamethod_site.rs"]
 mod site_kernel;
 pub(crate) use site_kernel::*;
@@ -43,11 +52,11 @@ verus! {
 type Result<T> = core::result::Result<T, Error>;
 
 #[derive(Clone,Copy,PartialEq,Eq,Structural)]
-struct Number { bits: i64, exact: bool }
+pub struct Number { pub bits: i64, pub exact: bool }
 // Float carries an abstract payload and whether it has an exact integer
 // value, which is all numeric_primitive reads of it.
 #[derive(Clone,Copy,PartialEq,Eq,Structural)]
-enum Value { Nil, Bool(bool), Int(i64), Float(Number), Bytes(u64), Table(u64), Native(u64), Function(u64) }
+pub enum Value { Nil, Bool(bool), Int(i64), Float(Number), Bytes(u64), Table(u64), Native(u64), Function(u64) }
 
 #[derive(Clone,Copy,PartialEq,Eq,Structural)]
 enum Opcode { Move, Loadi, Loadf, Loadk, Loadkx, Loadfalse, Lfalseskip, Loadtrue, Loadnil,
@@ -62,6 +71,9 @@ enum Opcode { Move, Loadi, Loadf, Loadk, Loadkx, Loadfalse, Lfalseskip, Loadtrue
 #[derive(Clone,Copy,PartialEq,Eq,Structural)]
 struct Instruction { ra: usize, rb: usize, rc: usize, flag: bool, ubx: usize, ssbx: i64, ssj: i64, ssb: i64, ssc: i64,
     uvb: usize, offset: Option<usize> }
+
+// The values the spill may hold.
+pub open spec fn scalar_value(v: Value) -> bool { v is Nil || v is Bool || v is Int || v is Float }
 
 spec fn ins_ok(i: Instruction) -> bool {
     i.ra <= 255 && i.rb <= 255 && i.rc <= 255 && i.ubx < 131072 && i.uvb < 64
@@ -197,12 +209,34 @@ spec fn written(r0: Frame, r1: Frame, n: int, v: Value, ok: bool) -> bool {
     &&& r1.regs@ == if ok { r0.regs@.update(n, v) } else { r0.regs@ }
 }
 
+// What the model methods of the register window promise. transfer_refines
+// shows that the kernels over Cells stay inside these.
+spec fn range_allowed(r: Frame, begin: usize, end: usize, ok: bool, values: Seq<Value>) -> bool {
+    ok == in_stack(r, begin as int, end as int)
+        && (ok ==> values == stack(r).subrange(begin as int, end as int))
+}
+spec fn transfer_allowed(r0: Frame, r1: Frame, begin: usize, end: usize, returning: bool,
+                         ok: bool, values: Seq<Value>) -> bool {
+    &&& range_allowed(r0, begin, end, ok, values)
+    &&& r1 == Frame { spill: r1.spill, ..r0 }
+    &&& !returning && ok ==> cut(r1.spill@, end - r0.regs@.len()) == cut(r0.spill@, end - r0.regs@.len())
+}
+spec fn clip_allowed(r0: Frame, r1: Frame, end: usize) -> bool {
+    r1.spill@ == cut(r0.spill@, end - r0.regs@.len()) && r1 == Frame { spill: r1.spill, ..r0 }
+}
+spec fn clear_allowed(r0: Frame, r1: Frame, from: usize) -> bool {
+    r1.regs@ == cleared(r0.regs@, from as int) && framed(r0, r1)
+}
+spec fn store_allowed(r0: Frame, r1: Frame, start: usize, count: usize, vals: Seq<Value>, ok: bool) -> bool {
+    &&& ok == r0.store_ok
+    &&& r1.stored@ == Some((start, count, vals))
+    &&& r1.regs@.len() >= r0.regs@.len()
+    &&& stored_frame(r0, r1)
+}
+
 impl Frame {
-    // range and transfer_range are what verification/stack.rs proves of the
-    // kernels the runtime methods call.
     fn range(&self, begin: usize, end: usize) -> (out: Result<Vec<Value>>)
-        ensures (out is Ok) == in_stack(*self, begin as int, end as int),
-            out is Ok ==> out->Ok_0@ == stack(*self).subrange(begin as int, end as int),
+        ensures range_allowed(*self, begin, end, out is Ok, out->Ok_0@),
             out is Err ==> out->Err_0 == raw(),
     {
         let width = self.regs.len();
@@ -223,27 +257,21 @@ impl Frame {
         Ok(values)
     }
     fn transfer_range(&mut self, begin: usize, end: usize, returning: bool) -> (out: Result<Vec<Value>>)
-        ensures (out is Ok) == in_stack(*old(self), begin as int, end as int),
-            out is Ok ==> out->Ok_0@ == stack(*old(self)).subrange(begin as int, end as int),
-            *final(self) == (Frame { spill: final(self).spill, ..*old(self) }),
-            !returning && out is Ok ==> cut(final(self).spill@, end - old(self).regs@.len())
-                == cut(old(self).spill@, end - old(self).regs@.len()),
+        ensures transfer_allowed(*old(self), *final(self), begin, end, returning, out is Ok, out->Ok_0@),
     {
         let values = self.range(begin, end);
         if returning { self.spill.clear(); }
         values
     }
     fn clip_spill(&mut self, end: usize)
-        ensures final(self).spill@ == cut(old(self).spill@, end - old(self).regs@.len()),
-            *final(self) == (Frame { spill: final(self).spill, ..*old(self) }),
+        ensures clip_allowed(*old(self), *final(self), end),
     {
         let keep = if end > self.regs.len() { end - self.regs.len() } else { 0 };
         self.spill.truncate(keep);
         assert(self.spill@ =~= cut(old(self).spill@, end - old(self).regs@.len()));
     }
     fn clear_dead(&mut self, from: usize)
-        ensures final(self).regs@ == cleared(old(self).regs@, from as int),
-            framed(*old(self), *final(self)),
+        ensures clear_allowed(*old(self), *final(self), from),
     {
         let mut i = if from < self.regs.len() { from } else { self.regs.len() };
         while i < self.regs.len()
@@ -306,9 +334,8 @@ impl Frame {
     // What these two store is verification/stack.rs's theorem. Here only
     // the request is recorded.
     fn store_owned(&mut self, start: usize, count: usize, vals: Vec<Value>) -> (out: Result<()>)
-        ensures (out is Ok) == old(self).store_ok, stored_as(*final(self), start, count, vals@),
-            final(self).regs@.len() >= old(self).regs@.len(),
-            stored_frame(*old(self), *final(self)),
+        ensures store_allowed(*old(self), *final(self), start, count, vals@, out is Ok),
+            stored_as(*final(self), start, count, vals@),
     {
         self.store_results(start, count, vals.as_slice())
     }
@@ -389,12 +416,7 @@ impl Frame {
         match self.top.take() { Some(t) => Ok(t), None => fail() }
     }
     fn store_results(&mut self, start: usize, count: usize, vals: &[Value]) -> (out: Result<()>)
-        ensures (out is Ok) == old(self).store_ok,
-            final(self).stored@ == Some((start, count, vals@)),
-            final(self).regs@.len() >= old(self).regs@.len(),
-            *final(self) == (Frame { stored: final(self).stored, regs: final(self).regs,
-                top: final(self).top, spill: final(self).spill, stored_regs: final(self).stored_regs,
-                stored_top: final(self).stored_top, ..*old(self) }),
+        ensures store_allowed(*old(self), *final(self), start, count, vals@, out is Ok),
     {
         // Result adjustment is not modelled here: any registers, top and
         // spill may follow.
@@ -420,6 +442,145 @@ impl Frame {
         self.spill.clear();
         if self.store_ok { Ok(()) } else { fail() }
     }
+}
+
+// ---- The register window is refined by Cells and the transfer kernels ----
+
+// A runtime frame's registers, spill, extent and top as this model sees them.
+spec fn refines<C: stacks::Cells>(c: C, s: stacks::Spill, extent: usize, top: Option<usize>, r: Frame) -> bool {
+    &&& r.regs@ == c.view()
+    &&& r.spill@ == stacks::over(s)
+    &&& r.top == top
+    &&& stacks::wf(s)
+    &&& stacks::over(s).len() <= extent
+}
+
+// The operations the runtime's Frame methods forward to a kernel.
+enum Transfer {
+    Range(usize, usize), Arguments(usize, usize, bool), Clip(usize), Clear(usize),
+    Store(usize, usize, Vec<Value>), Owned(usize, usize, Vec<Value>),
+}
+spec fn stored_len(op: Transfer) -> int {
+    match op { Transfer::Store(_, _, v) | Transfer::Owned(_, _, v) => v@.len() as int, _ => 0 }
+}
+spec fn allowed(r0: Frame, r1: Frame, op: Transfer, ok: bool, values: Seq<Value>) -> bool {
+    match op {
+        Transfer::Range(b, e) => r1 == r0 && range_allowed(r0, b, e, ok, values),
+        Transfer::Arguments(b, e, returning) => transfer_allowed(r0, r1, b, e, returning, ok, values),
+        Transfer::Clip(e) => ok && clip_allowed(r0, r1, e),
+        Transfer::Clear(from) => ok && clear_allowed(r0, r1, from),
+        Transfer::Store(start, count, v) | Transfer::Owned(start, count, v) =>
+            store_allowed(Frame { store_ok: ok, ..r0 }, r1, start, count, v@, ok),
+    }
+}
+
+// The two parts of the abstraction of a concrete window, as model vectors.
+fn cells_view<C: stacks::Cells>(c: &C) -> (out: Vec<Value>)
+    ensures out@ == c.view(),
+{
+    let mut regs = Vec::new();
+    let width = c.width();
+    let mut i = 0;
+    while i < width
+        invariant i <= width, width == c.view().len(), regs@ == c.view().take(i as int),
+        decreases width - i,
+    {
+        regs.push(c.get(i));
+        i += 1;
+        assert(regs@ =~= c.view().take(i as int));
+    }
+    assert(regs@ =~= c.view());
+    regs
+}
+fn spill_view(s: &stacks::Spill) -> (out: Vec<Value>)
+    requires stacks::wf(*s),
+    ensures out@ == stacks::over(*s),
+{
+    let mut spill = Vec::new();
+    let mut j = 0;
+    while j < s.holes
+        invariant j <= s.holes, spill@ == stacks::nils(j as int),
+        decreases s.holes - j,
+    {
+        spill.push(Value::Nil);
+        j += 1;
+        assert(spill@ =~= stacks::nils(j as int));
+    }
+    let tail = s.tail();
+    let mut k = 0;
+    while k < tail.len()
+        invariant k <= tail@.len(), spill@ == stacks::nils(s.holes as int) + tail@.take(k as int),
+        decreases tail@.len() - k,
+    {
+        spill.push(tail[k]);
+        k += 1;
+        assert(spill@ =~= stacks::nils(s.holes as int) + tail@.take(k as int));
+    }
+    assert(spill@ =~= stacks::over(*s));
+    spill
+}
+
+// Every transfer the kernels make over any Cells, from any window the model
+// frame abstracts, ends in a window the model's contract allows. The store
+// oracle is the real outcome. A store also has the effect stored states.
+fn transfer_refines<C: stacks::Cells>(c: &mut C, s: &mut stacks::Spill, extent: &mut usize,
+    top: &mut Option<usize>, r: &mut Frame, op: Transfer) -> (out: (bool, Vec<Value>))
+    requires refines(*old(c), *old(s), *old(extent), *old(top), *old(r)),
+        old(c).view().len() + *old(extent) + stored_len(op) <= usize::MAX,
+    ensures refines(*final(c), *final(s), *final(extent), *final(top), *final(r)),
+        allowed(*old(r), *final(r), op, out.0, out.1@),
+        match op {
+            Transfer::Store(start, count, v) | Transfer::Owned(start, count, v) =>
+                stacks::stored(old(c).view(), *old(s), final(c).view(), *final(s), *final(top),
+                    start as int, count as int, v@, out.0),
+            _ => true,
+        },
+{
+    let mut ok = true;
+    let mut values = Vec::new();
+    match op {
+        Transfer::Range(begin, end) => match stacks::range(c, s, begin, end) {
+            Ok(v) => values = v,
+            Err(_) => ok = false,
+        },
+        Transfer::Arguments(begin, end, returning) =>
+            {
+                match stacks::transfer_range(c, s, extent, begin, end, returning) {
+                    Ok(v) => values = v,
+                    Err(_) => ok = false,
+                }
+                r.spill = spill_view(s);
+            }
+        // Frame::clip_spill and Frame::clear_dead.
+        Transfer::Clip(end) => {
+            let keep = stacks::operands::split_range(end, c.width()).1;
+            s.truncate(keep);
+            r.spill = spill_view(s);
+            assert(r.spill@ =~= cut(old(r).spill@, end - old(r).regs@.len()));
+        }
+        Transfer::Clear(from) => {
+            stacks::clear_from(c, from);
+            r.regs = cells_view(c);
+            assert(r.regs@ =~= cleared(old(r).regs@, from as int));
+        }
+        Transfer::Store(start, count, vals) => {
+            r.stored = Ghost(Some((start, count, vals@)));
+            ok = stacks::store_results(c, s, extent, top, start, count, vals.as_slice()).is_ok();
+            r.store_ok = ok;
+            r.regs = cells_view(c);
+            r.spill = spill_view(s);
+            r.top = *top;
+        }
+        Transfer::Owned(start, count, vals) => {
+            r.stored = Ghost(Some((start, count, vals@)));
+            ok = stacks::store_owned(c, s, extent, top, start, count, vals).is_ok();
+            r.store_ok = ok;
+            r.regs = cells_view(c);
+            r.spill = spill_view(s);
+            r.top = *top;
+        }
+    }
+    (ok, values)
 }
 
 enum Ev {
@@ -1338,6 +1499,9 @@ spec fn parked(out: Result<Option<Step>>, r: Frame) -> bool {
 enum Action {
     Execute(Opcode, Instruction), SetList(Instruction), Call(Opcode, usize, usize, usize),
     Return(usize, usize), Vararg(Instruction), Prep, Resume(Value), Retry(Instruction, usize),
+    // One pass over a CONCAT window, with the primitive run the VM answers
+    // for it, and the call of a __close method. Neither fetches a word.
+    Concat(usize, usize, Result<Option<(usize,Value)>>), CloseCall(Value, Values),
 }
 
 // What validation gives an instruction before it reaches a kernel.
@@ -1348,6 +1512,8 @@ spec fn validated(x: Action) -> bool {
         Action::Call(name, a, b, c) => (name == Opcode::Call || name == Opcode::Tailcall)
             && a <= 255 && b <= 255 && c <= 255,
         Action::Return(a, b) => a <= 255 && b <= 255,
+        Action::Concat(start, end, run) => start + 2 <= end <= 511
+            && (run is Ok && run->Ok_0 is Some ==> start <= (run->Ok_0->0).0 < end - 1),
         _ => true,
     }
 }
@@ -1365,7 +1531,8 @@ fn trace(vm: &mut Lua, r: &mut Frame, steps: &Vec<Action>) -> (ok: bool)
         decreases steps.len() - i,
     {
         let ghost before = *r;
-        let fetches = !matches!(&steps[i], Action::Resume(_) | Action::Retry(_, _));
+        let fetches = !matches!(&steps[i],
+            Action::Resume(_) | Action::Retry(_, _) | Action::Concat(_, _, _) | Action::CloseCall(_, _));
         // Fetch the instruction word.
         if fetches {
             if r.pc >= r.codelen { return false; }
@@ -1406,6 +1573,18 @@ fn trace(vm: &mut Lua, r: &mut Frame, steps: &Vec<Action>) -> (ok: bool)
                 r.suspension.waiting = None;
                 if complete(r, dest, *value).is_err() { return false; }
                 assert(kept(before, *r));
+            }
+            Action::Concat(start, end, run) => {
+                vm.run = *run;
+                let out = concat_step(vm, r, *start, *end);
+                if out.is_err() { return false; }
+                assert(kept(before, *r));
+                assert(parked(out, *r));
+            }
+            Action::CloseCall(handler, args) => {
+                let step = close_call(r, *handler, copy(args));
+                assert(kept(before, *r));
+                assert(parked(Ok(Some(step)), *r));
             }
             Action::Retry(helper, target) => {
                 let out = retry_arithmetic(vm, r, *helper, *target);
