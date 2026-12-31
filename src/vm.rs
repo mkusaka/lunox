@@ -4556,6 +4556,13 @@ impl Lua {
                 return self.load_diagnostic(allow_fixed, message);
             }
         };
+        if let Some(memory) = &mut self.test_heap {
+            // A literal can outlive the prototype that loaded it.
+            memory.fixed_strings.retain(|s| s.strong_count() != 0);
+            memory
+                .fixed_strings
+                .extend(literals.iter().map(|(_, text)| Rc::downgrade(text)));
+        }
         #[cfg(all(feature = "c-host", target_os = "linux"))]
         if fixed {
             self.host_fixed_literals(literals)?;
