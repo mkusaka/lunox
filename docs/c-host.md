@@ -95,6 +95,9 @@ Three differences remain, and the script normalizes only those.
   install an allocator that refuses new 64-byte blocks and call `f(9)`
   through `lua_pcall`. Lua returns `LUA_ERRMEM` and Lunox `LUA_OK`.
 
+With the default allocator, `collectgarbage("count")` also leaves out the
+call records of Lua and library functions.
+
 Recursion through a `require` searcher or loader still differs. Lua stops
 after 99 C entries and Lunox after 153, because the searcher and loader
 calls are not charged as native levels. The retained frames of a failed
