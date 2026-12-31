@@ -1116,18 +1116,16 @@ impl Lua {
                     let r = if cmd == "loadstring" {
                         let name = Value::bytes(s.token_bytes()?);
                         let mode = s.token_bytes()?;
-                        self.call(
-                            Native("load"),
-                            vec![
-                                s.get(i),
-                                name,
-                                if mode == b"B" {
-                                    bytes("b")
-                                } else {
-                                    Value::bytes(mode)
-                                },
-                            ],
-                        )?
+                        let fixed = crate::stdlib::option_name(&mode).contains(&b'B');
+                        let args = [s.get(i), name, Value::bytes(mode)];
+                        if fixed {
+                            if !matches!(args[0], Bytes(_) | Int(_) | Float(_)) {
+                                return Err(format!("bad argument #{i} (string expected)"));
+                            }
+                            self.load_input(&args, true)?
+                        } else {
+                            self.call(Native("load"), args.into())?
+                        }
                     } else {
                         let name = s.get(i);
                         let mut out =
@@ -1367,6 +1365,39 @@ mod tests {
             assert(trace=="sethook|done|?|testC|done|close|f",trace)
         "#,
         )?;
+        Ok(())
+    }
+
+    #[test]
+    fn api_fixed_binary_counts_only_guest_owned_storage() -> Result<()> {
+        let source = br#"
+            local dump = string.dump(assert(load('local n=0;'
+                .. string.rep('n=n+1;', 256)
+                .. 'return n,"' .. string.rep('x', 1024) .. '"')), true)
+            local function memory()
+                collectgarbage(); collectgarbage()
+                return collectgarbage('count') * 1024
+            end
+            local before = memory()
+            local code = T.testC('loadstring 2 name B; return 1', dump)
+            local growth = memory() - before
+            assert(growth > 0 and growth < 400, growth)
+            local n, literal = code()
+            assert(n == 256 and #literal == 1024)
+            code = nil
+            local header = memory() - before
+            assert(header == 32, header)
+            assert(literal:sub(-1) == 'x')
+            literal = nil
+            assert(memory() == before)
+        "#;
+        let mut vm = Lua::new();
+        vm.enable_test_api()?;
+        vm.run(source)?;
+        let proto = crate::codegen::compile_chunk(source, b"=fixed-binary")?;
+        let mut vm = Lua::new();
+        vm.enable_test_api()?;
+        vm.run_bytecode(&crate::chunk::dump(&proto, true)?)?;
         Ok(())
     }
 

@@ -733,9 +733,10 @@ share a slot and opaque tokens here stand for functions. The first
 non-nil field wins, even false. Deleting the left field reveals the
 right method unless the metatable is shared, in which case both are
 absent. This assumes an accurate metatable snapshot and interned event
-keys in runtime order after any hook writes. Physical lookup, helper
-selection, hook execution, callability, diagnostics and invocation
-remain open. No primitive arithmetic is retried by this model.
+keys in runtime order after any hook writes. The composed dispatch below
+uses this selection on the helper path. Physical lookup, entering the
+helper after the primitive attempt or hook, and callability remain
+separate. No primitive arithmetic is retried by this model.
 
 ## Continuation delivery
 
@@ -1015,15 +1016,61 @@ numeric conversions, yielding or user-defined concatenation.
 ## Dispatch coverage and limits
 
 Of the 85 [wire tags](../src/opcode.rs), 77 can start a continuing
-mixed-model step and four can end it under the restrictions above.
-Four suffix words can only occur as part of another operation. The count describes the model. Only
-the selected runtime bodies and dispatch arms listed above are compared
-directly with [bytevm.rs](../src/bytevm.rs).
+mixed-model step and four can end it. Four suffix tags only execute as
+part of another operation. Coverage below is conditional, not a
+whole-VM refinement.
 
-| Wire numbers | Tags | Boundary |
+[metamethod_dispatch.rs](fragments/metamethod_dispatch.rs) uses the same
+register window, shared cells, table log and allocation state as the
+ordinary mixed trace. The arithmetic entry uses the helper's raw lookup
+and the preceding instruction's A. Other entries start at a selected
+call. The saved PC is after the primary and its helper, at the paired
+JMP for a comparison, or after the single initiating word for index and
+concat. SELF copies the original receiver to A+1 *before* the call.
+
+The driver supplies arbitrary values, error objects and current store
+contents; the layout and code are fixed and the register window still
+exists. Yield returns the same pending continuation and its values,
+without a result write or branch. Delivery commits only the first
+returned value (nil if empty), or discards a setter's returns. A matching
+test consumes its paired JMP, otherwise it skips that JMP. CONCAT writes
+at the left of the rightmost pair and keeps the smaller pending window
+when needed; no new instruction is fetched to continue that window.
+`return_then_step` feeds the resulting store and PC into ordinary mixed
+dispatch. An error instead preserves the reported effects and exits
+without completing the destination. The modeled caller error site is the
+last consumed word and the prototype's fixed register limit, except that
+a pairwise CONCAT publishes the current window end. This is the caller
+site, not a replacement location on the error object. This uses the
+runtime's source-checked pair and visibility kernels and complements the
+source-checked delivery path in `flow.rs`. The actual scheduler,
+protected unwinding, debug snapshot identity and GC are not proved by
+this composition.
+
+For every row, the common missing implementation lemma is that the
+validated register frame refines the modeled cell layout at entry and
+after hooks, GC polls and call or coroutine transfer (including tick,
+hook and admission errors). The last column gives the remaining
+opcode-specific lemmas; listing an excluded outcome is not a proof of it.
+
+| Wire numbers | Tags | Composed outcomes and missing lemmas |
 | --- | --- | --- |
-| 46–48 | MMBIN, MMBINI, MMBINK | Arithmetic suffixes consumed on success. Operand reconstruction and raw method selection are checked separately. Calls remain open |
-| 84 | EXTRAARG | Suffix consumed by LOADKX, NEWTABLE and extended SETLIST |
+| 0–10 | MOVE through SETUPVAL | Ready copies and loads, including LOADKX consuming EXTRAARG. Missing runtime cell/capture lookup and constant materialization refinement; validation must establish each checked operand and suffix bound. |
+| 11–18, 20 | GETTABUP, GETTABLE, GETI, GETFIELD, SETTABUP, SETTABLE, SETI, SETFIELD, SELF | Raw ready path for supported table keys; return, error and yield after a selected method. Missing key normalization, actual raw hits, redirect chains and terminal probes, absent handlers, invalid assignment keys, allocation failure and index diagnostic refinement. |
+| 19, 78 | NEWTABLE, SETLIST | Ready allocation and fixed-list writes. Missing reused table identity, checked capacity/allocation failure and open SETLIST consuming the live top. |
+| 21–45 | ADDI through SHR | Ready integer or exact-number slices and helper continuations below. Missing primitive float rounding, numeric exceptions (including zero divisors), and primitive failure/hook selection of the helper with live operands. |
+| 46–48 | MMBIN, MMBINI, MMBINK | Helper operands and raw selection, post-call return/error/yield at the saved A and PC. Missing hook-to-helper transfer in the mixed store, callable resolution and exact no-method/malformed-operand diagnostic refinement. |
+| 49–52 | UNM, BNOT, NOT, LEN | Ready NOT, integer UNM/BNOT and string LEN. Missing other primitive numeric/table-length domains, unary method selection/admission and connection to scalar call completion, and pre-call errors. |
+| 53 | CONCAT | Ready byte strings and a selected pair's return/error/yield. Missing conversion and allocation failures, primitive-run grouping interleaved with method selection, and actual callable/error refinement. |
+| 54–55, 75 | CLOSE, TBC, TFORPREP | Empty close stack/no-op registration slice (including false and nil); loop preparation. Missing composition with close registration rejection, cell detachment with external aliases, callback yields and replacement errors through unwinding. |
+| 56, 66–67 | JMP, TEST, TESTSET | Ready branch and conditional copy. Missing validator-to-branch-target/paired-word refinement for all runtime frames. |
+| 57–65 | EQ, LT, LE, EQK, EQI, LTI, LEI, GTI, GEI | Ready integer slice plus return/error/yield after a selected comparison method. Missing general numeric/string equality and ordering, immediate typing and swapped argument routing, and ready/error/method selection before delivery. EQK and EQI cannot select `__eq` with a scalar operand. |
+| 68–72, 76 | CALL, TAILCALL, RETURN, RETURN0, RETURN1, TFORCALL | Fixed pure Lua calls and four normal exits. Missing integration of open lists/spill and native or recursively effectful calls, tail redirects, failed call/unwind and resume, and return with pending close work. |
+| 73–74, 77 | FORLOOP, FORPREP, TFORLOOP | Ready integer/nil-guarded loops. Missing float and convertible bounds, bad-step/bad-bound diagnostics, and bulk-loop acceleration with the same effects as successive steps. |
+| 79 | CLOSURE | Ready capture/allocation. Missing runtime cell identity across escaping/reattached closures and allocation/GC failure. |
+| 80–81, 83 | VARARG, GETVARG, VARARGPREP | Ready fixed hidden variadics. Missing open VARARG lists, packed table allocation/errors and GETVARG float-key conversion. |
+| 82 | ERRNNIL | Ready nil and modeled non-nil rejection; missing error object/location and propagation through protected unwind. |
+| 84 | EXTRAARG | Consumed by LOADKX, NEWTABLE and extended SETLIST; not independently dispatchable. Missing validator-to-dispatch lemma ruling out all direct entries and malformed suffixes. |
 
 The `execute_not` specialization connects the validated NOT wire word
 to one register update and one PC advance. It reads the source before
@@ -3251,8 +3298,8 @@ CONCAT on two or more byte strings. For any valid starting window the
 result in each destination slot equals the concatenation of the original
 suffix beginning there. Other slots are unchanged. The checker compares
 the runtime `concat_pair` body used to choose the operands, destination
-and continuation on the pairwise path. `metamethod_limit` bounds the
-debug view by the frame size for all seven register evaluation sites.
+and continuation on the pairwise path. `metamethod_site` computes the
+caller PC and bounds the debug view by the frame size.
 `concat_callback` proves that both pair operands are visible, then
 the next callback sees one fewer slot while retaining the result cell.
 Other metamethods expose the full register frame. These statements concern

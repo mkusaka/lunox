@@ -19,8 +19,9 @@ for name in compare extra threads streams; do
     cc "${flags[@]}" "$out/$name.o" -L"$out" -llunox-host -Wl,-rpath,'$ORIGIN' -o "$out/candidate"
     if [[ $name == compare ]]; then
         for fallback in fallback-limit fallback-limit-small; do
-            timeout 15 "$out/reference" "$fallback"
-            timeout 15 "$out/candidate" "$fallback"
+            timeout 15 "$out/reference" "$fallback" >"$out/$fallback.expected"
+            timeout 15 "$out/candidate" "$fallback" >"$out/$fallback.actual"
+            diff -u "$out/$fallback.expected" "$out/$fallback.actual"
         done
     fi
     if [[ $name == streams ]]; then
