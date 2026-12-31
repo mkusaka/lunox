@@ -1743,19 +1743,6 @@ impl Lua {
     }
 
     fn unwind<T, C: CloseTarget>(&mut self, closers: Vec<C>, mut outcome: Result<T>) -> Result<T> {
-        #[cfg(feature = "c-host")]
-        if !closers.is_empty()
-            && self.threads.closing_self()
-            && self.peer.is_some()
-            && self.debug_state.guards.is_some()
-        {
-            // A Lua frame nested inside a C call can leave the native
-            // stack before reset reaches the outer callback. Preserve its
-            // close order alongside the retained C frames.
-            let slots = closers.into_iter().map(C::into_slot).collect();
-            self.threads.retain_closers(slots);
-            return outcome;
-        }
         let mark = self.roots.mark();
         C::root_all(&mut self.roots, &closers);
         let mut shutdown = None;
@@ -1763,8 +1750,9 @@ impl Lua {
         let mut remaining = closers.into_iter();
         let mut detached = false;
         loop {
-            if outcome.is_err() && self.unrecoverable() {
-                // The thread owns these until coroutine.close resets it.
+            if (outcome.is_err() && self.unrecoverable()) || self.leaves_closers() {
+                // The thread owns these until a reset closes them, in order
+                // with the frames of the calls around this one.
                 let slots: Vec<_> = remaining.map(C::into_slot).collect();
                 if !slots.is_empty() {
                     self.threads.retain_closers(slots);

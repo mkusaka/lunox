@@ -138,6 +138,8 @@ pub(super) struct Threads {
     pub(super) overflow_handler: Option<usize>,
     debug: DeferredMap<usize, super::debug::DebugState>,
     self_close: Option<usize>,
+    // The thread whose frames finish_close is closing.
+    resetting: Option<usize>,
     pub(super) yield_depth: Option<usize>,
     next: usize,
     states: DeferredMap<usize, State>,
@@ -1763,8 +1765,10 @@ impl Lua {
         if closing_self {
             self.pending_error = None;
             self.threads.yield_depth = None;
+            // The close call that got here had no error to interrupt.
             outcome = self
-                .finish_close(std::mem::take(&mut stack), Ok(()))
+                .finish_close(std::mem::take(&mut stack), Ok(()), Some(false))
+                .and_then(|(outcome, _)| outcome)
                 .map(|()| Stop::Return(Vec::new()));
             // The initiating C callback has already unwound. Shrink
             // its backing stack here even if a closer raised an error.
@@ -1817,7 +1821,15 @@ impl Lua {
         result
     }
 
-    fn finish_close(&mut self, mut stack: Stack, mut outcome: Result<()>) -> Result<()> {
+    // A close method can close its own thread again. Lua then starts over
+    // without an error, and the interrupted close still reports whether it
+    // had one. Return that as the flag, since the object itself is gone.
+    fn finish_close(
+        &mut self,
+        mut stack: Stack,
+        mut outcome: Result<()>,
+        mut interrupted: Option<bool>,
+    ) -> Result<(Result<()>, bool)> {
         self.detach_failed_region(&mut stack, 0);
         self.threads.self_close = None;
         // Release interrupted call records before any close method
@@ -1831,24 +1843,41 @@ impl Lua {
         while !self.debug_state.stack.is_empty() {
             self.debug_state.pop();
         }
-        while let Some(activation) = stack.pop() {
-            outcome = match activation {
-                Activation::Api(frame) => frame.close(self, outcome),
-                Activation::Lua(frame) => frame.close(self, outcome),
-                Activation::Closers(slots) => self.unwind(slots, outcome),
-                _ => continue,
+        #[cfg(feature = "c-host")]
+        if !base.is_empty() {
+            let slots = base.into_iter().map(|value| Slot::new(value.into()));
+            stack.insert(0, Activation::Closers(slots.collect()));
+        }
+        let outer = self.threads.resetting.replace(self.threads.current);
+        while let Some(step) = unwind_step(&mut stack, 0) {
+            let failed = outcome.is_err();
+            outcome = match step {
+                Unwound::Closer(value) => self.unwind(vec![value], outcome),
+                Unwound::Frame(Activation::Api(frame)) => frame.close(self, outcome),
+                Unwound::Frame(Activation::Lua(frame)) => frame.close(self, outcome),
+                Unwound::Frame(_) => continue,
             };
             if self.threads.closing_self() {
                 self.threads.self_close = None;
                 self.pending_error = None;
+                interrupted.get_or_insert(failed);
                 outcome = Ok(());
+                let mut frames = std::mem::take(&mut self.threads.unwound);
+                self.activate_stack(&mut frames);
+                self.detach_failed_region(&mut frames, 0);
+                rejoin_unwound(&mut stack, frames);
             }
         }
-        #[cfg(feature = "c-host")]
-        if !base.is_empty() {
-            outcome = self.unwind(base, outcome);
-        }
-        outcome
+        self.threads.resetting = outer;
+        Ok((outcome, interrupted == Some(true)))
+    }
+
+    // A self-close leaves every remaining close method to the reset that
+    // follows. Outside one, nobody would collect them.
+    pub(super) fn leaves_closers(&self) -> bool {
+        self.threads.closing_self()
+            && (self.debug_state.guards.is_some()
+                || self.threads.resetting == Some(self.threads.current))
     }
 
     fn close_thread(&mut self, id: usize) -> Result<Option<Value>> {
@@ -1915,7 +1944,7 @@ impl Lua {
         self.roots.value(&Value::Thread(id));
         self.activate_stack(&mut stack);
         let depth = self.threads.yield_depth.take();
-        let outcome = self.finish_close(stack, outcome);
+        let closed = self.finish_close(stack, outcome, None);
         self.threads.yield_depth = depth;
         self.roots.restore(mark);
         self.threads.leave(caller, &mut self.debug_state);
@@ -1924,7 +1953,12 @@ impl Lua {
         if self.threads.peer_prefix.remove(&id).is_some() {
             self.threads.test_slots.remove(&id);
         }
-        Ok(outcome.err().map(|msg| self.take_protected_error(&msg)))
+        let (outcome, interrupted) = match closed {
+            Ok(closed) => closed,
+            Err(message) => (Err(message), false),
+        };
+        let error = outcome.err().map(|msg| self.take_protected_error(&msg));
+        Ok(error.or(interrupted.then_some(Value::Nil)))
     }
 
     pub(super) fn api_thread(
