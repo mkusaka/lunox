@@ -66,7 +66,6 @@
 <lunox::codegen::Generator>::specialize_returns
 <lunox::codegen::Generator>::statements
 <lunox::codegen::Generator>::thread_jumps
-<lunox::codegen::Origin as core::clone::Clone>::clone
 <lunox::codegen::Origin>::decoded
 <lunox::codegen::Origin>::source
 <lunox::compiler::FunctionScopes>::push
@@ -111,6 +110,7 @@
 <lunox::vm::Lua>::lower_source
 <lunox::vm::Lua>::metamethod
 <lunox::vm::Lua>::native_inner
+<lunox::vm::Lua>::new_closure
 <lunox::vm::Lua>::parse_input::{closure#2}
 <lunox::vm::Lua>::plain_stream_finalizers
 <lunox::vm::Lua>::plain_text
@@ -123,11 +123,10 @@
 <lunox::vm::Lua>::run_source_values
 <lunox::vm::Lua>::step_frame_inner
 <lunox::vm::Lua>::tick
+<lunox::vm::Lua>::upvalue
 <lunox::vm::bytevm::ByteFn>::with_origin
 <lunox::vm::bytevm::Frame>::accept
 <lunox::vm::bytevm::Frame>::close::<lunox::vm::bytevm::ByteExit>
-<lunox::vm::bytevm::Frame>::complete
-<lunox::vm::bytevm::Frame>::evaluate_visible
 <lunox::vm::bytevm::Frame>::new
 <lunox::vm::bytevm::Frame>::range
 <lunox::vm::bytevm::Frame>::read
@@ -137,7 +136,6 @@
 <lunox::vm::bytevm::Frame>::store_results
 <lunox::vm::bytevm::Frame>::transfer_range
 <lunox::vm::bytevm::Frame>::write
-<lunox::vm::bytevm::Spill>::truncate
 <lunox::vm::debug::DebugState>::pop
 <lunox::vm::debug::DebugState>::push_entered
 <lunox::vm::debug::DebugState>::set_lexical_name
@@ -215,6 +213,7 @@ lunox::codegen::byte
 lunox::compiler::binding_power
 lunox::compiler::parse_runtime
 lunox::compiler::script_body
+lunox::kernels::dispatch::complete
 lunox::kernels::environment::add_name
 lunox::kernels::expression::expression
 lunox::kernels::expression::fallthrough_operand
