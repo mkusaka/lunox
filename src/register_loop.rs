@@ -342,7 +342,7 @@ fn resolve(vm: &Lua, r: &Frame, a: usize, len: usize) -> Option<Plan> {
     call(vm, r, a, body)
 }
 
-pub(super) fn accelerate(vm: &mut Lua, r: &Frame, a: usize, len: usize) -> Result<()> {
+pub(crate) fn accelerate(vm: &mut Lua, r: &Frame, a: usize, len: usize) -> Result<()> {
     if vm.budget.is_some()
         || vm.debug_state.hook_enabled
         || vm.collector.due()
