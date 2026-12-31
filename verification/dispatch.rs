@@ -21,8 +21,8 @@
 //! transfer_refines makes.
 //!
 //! VM, arbitrary answers that leave the frame's registers, pc, top and
-//! spill alone: upvalue, set_upvalue (an upvalue open on this frame's own
-//! register is not modelled), lookup_op, lookup_constant, assign_op,
+//! spill alone except where said: upvalue, set_upvalue (which may write the value to one
+//! register, the case of a cell shared with this frame), lookup_op, lookup_constant, assign_op,
 //! prepare_unary, prepare_binary, arithmetic_helper, new_table,
 //! new_closure, hidden_argument, start_close, track_local, track_iterator,
 //! expose, hooked, has_metatable, concat_registers (a run it returns
@@ -44,6 +44,9 @@ mod stacks;
 #[path = "../src/kernels/metamethod_site.rs"]
 mod site_kernel;
 pub(crate) use site_kernel::*;
+#[path = "../src/kernels/detach.rs"]
+mod detach_kernel;
+pub(crate) use detach_kernel::*;
 #[path = "../src/kernels/dispatch.rs"]
 mod dispatch_kernel;
 pub(crate) use dispatch_kernel::*;
@@ -394,12 +397,6 @@ impl Frame {
     }
     fn size(&self) -> (n: usize) ensures n == self.max_stack { self.max_stack }
     fn width(&self) -> (n: usize) ensures n == self.regs.len() { self.regs.len() }
-    fn detach(&mut self, n: usize)
-        ensures *final(self) == (Frame { detached: final(self).detached, ..*old(self) }),
-            final(self).detached@ == old(self).detached@.insert(n as int),
-    {
-        self.detached = Ghost(self.detached@.insert(n as int));
-    }
     fn save_concat(&mut self, start: usize, end: usize) -> (out: Result<()>)
         ensures (out is Ok) == (start + 2 <= end <= u16::MAX),
             *final(self) == if out is Ok { Frame { concat: Some((start,end)), ..*old(self) } } else { *old(self) },
@@ -583,6 +580,37 @@ fn transfer_refines<C: stacks::Cells>(c: &mut C, s: &mut stacks::Spill, extent: 
     (ok, values)
 }
 
+// What detach_from asks of a frame. Here only the request is recorded. What
+// a new cell means is aliasing.rs.
+trait Detach: Sized {
+    spec fn view(&self) -> Frame;
+    fn width(&self) -> (n: usize)
+        ensures n == self.view().regs@.len();
+    fn detach(&mut self, n: usize)
+        ensures final(self).view() == (Frame { detached: final(self).view().detached, ..old(self).view() }),
+            final(self).view().detached@ == old(self).view().detached@.insert(n as int);
+}
+spec fn valid<R: Detach>(r: R) -> bool { true }
+spec fn width_of<R: Detach>(r: R) -> int { r.view().regs@.len() as int }
+spec fn released<R: Detach>(r0: R, r1: R, lo: int, hi: int) -> bool {
+    &&& r1.view() == (Frame { detached: r1.view().detached, ..r0.view() })
+    &&& forall |i: int| lo <= i < hi && i < r0.view().regs@.len()
+            ==> #[trigger] r1.view().detached@.contains(i)
+}
+proof fn lemma_released<R: Detach>(r0: R, a: R, b: R, from: int, i: int)
+    requires released(r0, a, from, i), b.view() == (Frame { detached: b.view().detached, ..a.view() }),
+        b.view().detached@ == a.view().detached@.insert(i),
+    ensures released(r0, b, from, i + 1),
+{
+}
+impl Detach for Frame {
+    spec fn view(&self) -> Frame { *self }
+    fn width(&self) -> (n: usize) { self.regs.len() }
+    fn detach(&mut self, n: usize) {
+        self.detached = Ghost(self.detached@.insert(n as int));
+    }
+}
+
 enum Ev {
     ReadUp(usize), WriteUp(usize,Value), Lookup(Value,Value), LookupConstant(Value,usize),
     Assign(Value,Value,Value), Unary(&'static str,Value), Binary(&'static str,Value,Value),
@@ -594,6 +622,8 @@ enum Ev {
 }
 
 struct Lua {
+    // The register set_upvalue's cell is, if it is one of this frame.
+    alias: Option<usize>,
     log: Ghost<Seq<Ev>>,
     // Answers, arbitrary in the initial state.
     up: Result<Value>, unit: Result<()>, made: Result<Value>, answer: Option<Result<Operation>>,
@@ -610,6 +640,10 @@ struct Lua {
 }
 
 spec fn logged(v0: Lua, v1: Lua, e: Ev) -> bool { v1.log@ == v0.log@.push(e) }
+// r1 is r0 except that one register may now hold v.
+spec fn shared(r0: Frame, r1: Frame, v: Value) -> bool {
+    r1 == r0 || framed(r0, r1) && exists |k: int| 0 <= k < r0.regs@.len() && r1.regs@ == #[trigger] r0.regs@.update(k, v)
+}
 spec fn answer(v: Lua) -> Result<Operation> {
     match v.answer { Some(a) => a, None => Err(raw()) }
 }
@@ -631,9 +665,18 @@ impl Lua {
         ensures out == old(self).up, logged(*old(self), *final(self), Ev::ReadUp(index)),
             *final(self) == (Lua { log: final(self).log, ..*old(self) }),
     { self.record(Ghost(Ev::ReadUp(index))); self.up }
-    fn set_upvalue(&mut self, r: &Frame, index: usize, value: Value) -> (out: Result<()>)
+    // The upvalue may be open on a register of this frame (aliasing.rs), so
+    // the write can reach one register.
+    fn set_upvalue(&mut self, r: &mut Frame, index: usize, value: Value) -> (out: Result<()>)
         ensures out == old(self).unit, logged(*old(self), *final(self), Ev::WriteUp(index, value)),
-    { self.record(Ghost(Ev::WriteUp(index, value))); self.unit }
+            shared(*old(r), *final(r), value),
+    {
+        if let Some(k) = self.alias {
+            if k < r.regs.len() { r.regs.set(k, value); }
+        }
+        self.record(Ghost(Ev::WriteUp(index, value)));
+        self.unit
+    }
     fn lookup_op(&mut self, base: Value, key: Value) -> (out: Result<Operation>)
         ensures out == answer(*old(self)), logged(*old(self), *final(self), Ev::Lookup(base, key)),
     { self.take(Ghost(Ev::Lookup(base, key))) }
@@ -1650,8 +1693,11 @@ spec fn step_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, name: Opcode, ins: Ins
             && (forall |i: int| 0 <= i < r0.regs.len() ==> #[trigger] r1.regs@[i]
                     == if a <= i <= a + b { Value::Nil } else { r0.regs@[i] }),
         Opcode::Getupval => logged(v0, v1, Ev::ReadUp(ins.rb)) && load(v0.up),
-        Opcode::Setupval => done && r1 == r0 && (a < r0.regs.len() ==>
-            logged(v0, v1, Ev::WriteUp(ins.rb, r0.regs@[a]))),
+        Opcode::Setupval => done && if a < r0.regs.len() {
+            logged(v0, v1, Ev::WriteUp(ins.rb, r0.regs@[a])) && shared(r0, r1, r0.regs@[a])
+        } else {
+            out is Err && r1 == r0
+        },
         Opcode::Gettabup | Opcode::Gettable | Opcode::Geti | Opcode::Getfield | Opcode::SelfOp =>
             read_post(v0, v1, r0, r1, name, ins, out),
         Opcode::Settabup | Opcode::Settable | Opcode::Seti | Opcode::Setfield =>

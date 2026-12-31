@@ -16,6 +16,8 @@ pub(crate) mod copies;
 pub(crate) mod countdown;
 pub(crate) mod debug_indices;
 pub(crate) mod deferred;
+pub(crate) mod detach;
+pub(crate) mod detach_listed;
 pub(crate) mod dispatch;
 pub(crate) mod edges;
 pub(crate) mod emitter;

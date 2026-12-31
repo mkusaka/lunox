@@ -1101,7 +1101,23 @@ The registers are behind the `Cells` trait. Its five contracts are assumed of
 [src/cells.rs](../src/cells.rs): one value per index, and a write changes
 only that index. Who else holds a cell (an open upvalue, a parked root) is
 outside them. The unit does not cover `Spill::select`, the detachment of
-captured cells or the callers that compute the bounds.
+captured cells (next section but one) or the callers that compute the bounds.
+
+## Register cells and upvalues
+
+Run `verus --crate-type lib verification/aliasing.rs`. A closure holds the
+cells of the registers it captured, so a live register and the upvalue are one
+value and no second register shares it (`alias`). The unit verifies
+[src/kernels/detach.rs](../src/kernels/detach.rs), CLOSE, and
+[src/kernels/detach_listed.rs](../src/kernels/detach_listed.rs), RETURN with
+pending closers. Both give the chosen registers new cells with their old
+values and change no existing cell, so no register holds a cell an earlier
+closure took from a released position and writes on either side are not seen
+by the other (`close`, `returning`, `separated`). The runtime releases one
+child prototype after another, which `composed` adds up. Assumed: the
+`Detach` contract of [src/cells.rs](../src/cells.rs), distinct register
+cells at frame entry, and that a closure's cells are the ones `bind_slots`
+returns. RETURN without closers releases nothing: the frame is dropped.
 
 ## Dispatch coverage and limits
 

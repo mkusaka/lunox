@@ -18,6 +18,28 @@ pub(crate) trait Cells {
     fn resize(&mut self, len: usize);
 }
 
+/// Registers that can take a new cell. verification/aliasing.rs gives both
+/// methods a contract and assumes it of this implementation.
+pub(crate) trait Detach {
+    fn width(&self) -> usize;
+    /// Give one register a new cell with the same value.
+    fn detach(&mut self, n: usize);
+}
+
+impl Detach for Rc<Vec<Slot>> {
+    #[inline]
+    fn width(&self) -> usize {
+        self.len()
+    }
+
+    #[inline]
+    fn detach(&mut self, n: usize) {
+        let cell = &mut Rc::make_mut(self)[n];
+        let value = cell.borrow().clone();
+        *cell = Rc::new(RefCell::new(value));
+    }
+}
+
 impl Cells for Rc<Vec<Slot>> {
     #[inline]
     fn width(&self) -> usize {

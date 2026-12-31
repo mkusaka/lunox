@@ -4064,32 +4064,20 @@ impl HostStrings {
         Ok(())
     }"""
         dispatch = (ROOT / "src/kernels/dispatch.rs").read_text(encoding="utf8")
-        cells = """    pub(crate) fn detach(&mut self, n: usize) {
-        let cell = &mut Rc::make_mut(&mut self.regs)[n];
+        cells = """    fn detach(&mut self, n: usize) {
+        let cell = &mut Rc::make_mut(self)[n];
         let value = cell.borrow().clone();
-        *cell = slot(value);
+        *cell = Rc::new(RefCell::new(value));
     }"""
-        walk = """pub(crate) fn detach_registers(r: &mut Frame, from: usize) {
-    let mut i = from;
-    #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant from <= i,
-            *r == (Frame { detached: r.detached, ..*old(r) }),
-            forall |j: int| from <= j < i && j < old(r).regs.len() ==> #[trigger] r.detached@.contains(j),
-        decreases r.regs.len() - i,
-    ))]
-    while i < r.width() {
-        r.detach(i);
-        i += 1;
-    }
-}"""
         arm = """        Opcode::Close => {
-            detach_registers(r, a);
+            detach_from(r, a);
             // Debugger writes now address the new register cells, as do
             // later closes.
             vm.start_close(r, a)?;
         }"""
-        if (rust.count(allocate) != 1 or rust.count(detach) != 1 or rust.count(cells) != 1
-                or dispatch.count(walk) != 1 or dispatch.count(arm) != 1):
+        cells_rs = (ROOT / "src/cells.rs").read_text(encoding="utf8")
+        if (rust.count(allocate) != 1 or rust.count(detach) != 1 or cells_rs.count(cells) != 1
+                or dispatch.count(arm) != 1):
             raise ValueError("review fresh CLOSE slot allocation and rebind ordering")
         for call in ("rebind_closers(&r.closers.registers, &mut r.closers.values, &r.regs, a)",
                      "self.closers.pop_from(0).map(|cell| cell.borrow().clone())",

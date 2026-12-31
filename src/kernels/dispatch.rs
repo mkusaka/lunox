@@ -2,6 +2,8 @@
 #[cfg(verus_keep_ghost)]
 use super::*;
 #[cfg(not(verus_keep_ghost))]
+use crate::kernels::detach::detach_from;
+#[cfg(not(verus_keep_ghost))]
 use crate::kernels::metamethod_site::{concat_pair, metamethod_site};
 #[cfg(not(verus_keep_ghost))]
 use crate::numeric_loop::Control;
@@ -319,25 +321,6 @@ pub(crate) fn close_call(r: &mut Frame, handler: Value, args: Values) -> Step {
     Step::Call(handler, args, Some(("close", "metamethod")))
 }
 
-// CLOSE gives every register from A up a new cell with the same value, so
-// closures keep the old one.
-#[cfg_attr(verus_keep_ghost, verus_spec(    ensures *final(r) == (Frame { detached: final(r).detached, ..*old(r) }),
-        forall |i: int| from <= i < old(r).regs.len() ==> #[trigger] final(r).detached@.contains(i),
-))]
-pub(crate) fn detach_registers(r: &mut Frame, from: usize) {
-    let mut i = from;
-    #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant from <= i,
-            *r == (Frame { detached: r.detached, ..*old(r) }),
-            forall |j: int| from <= j < i && j < old(r).regs.len() ==> #[trigger] r.detached@.contains(j),
-        decreases r.regs.len() - i,
-    ))]
-    while i < r.width() {
-        r.detach(i);
-        i += 1;
-    }
-}
-
 // Lua sets top to the end of the arguments before resolving __call.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires 0 < old(r).pc, a <= 255, b <= 255,
@@ -431,7 +414,7 @@ pub(crate) fn execute(
             r.save_concat(a, a + b)?;
         }
         Opcode::Close => {
-            detach_registers(r, a);
+            detach_from(r, a);
             // Debugger writes now address the new register cells, as do
             // later closes.
             vm.start_close(r, a)?;
