@@ -23,6 +23,21 @@ for name in compare extra threads streams; do
             timeout 15 "$out/candidate" "$fallback" >"$out/$fallback.actual"
             diff -u "$out/$fallback.expected" "$out/$fallback.actual"
         done
+        # Refuse each allocation during every callback site in turn. The
+        # parser's own requests differ, so compare the distinct outcomes of
+        # the two reader rows. Drop the two registers a C hook sees in the
+        # interrupted function. Lua leaves stale values in them.
+        for exe in reference candidate; do
+            timeout 60 "$out/$exe" alloc-callbacks >"$out/alloc-callbacks.$exe"
+            readers='^(load|api)-reader '
+            {
+                grep -Ev "$readers" "$out/alloc-callbacks.$exe" |
+                    sed -E '/^api-hook /s/(enter|leave)\[(table,table|nil,nil),?/\1[/g'
+                grep -E "$readers" "$out/alloc-callbacks.$exe" |
+                    sed -E 's/ #[0-9]+:/:/; s/requests=.* slots=/slots=/' | sort -u
+            } >"$out/alloc-outcomes.$exe"
+        done
+        diff -u "$out/alloc-outcomes.reference" "$out/alloc-outcomes.candidate"
     fi
     if [[ $name == streams ]]; then
         timeout 30 "$out/reference" <"$out/input" >"$out/$name.expected" 2>"$out/err.expected"

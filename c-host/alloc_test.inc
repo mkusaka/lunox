@@ -5656,12 +5656,18 @@ static void setup_callback_probes(lua_State *L,lua_CFunction callback,lua_CFunct
     lua_gc(L,LUA_GCSTOP);
 }
 
-static void push_callback_probe(lua_State *L,size_t row) {
+static void push_callback_probe(lua_State *L,size_t row,int binary) {
     char chunk[512];
     int n=snprintf(chunk,sizeof(chunk),"%s function mixed_lua() %s end",
         callback_depth_cases[row].setup,callback_depth_cases[row].body);
     assert(n>0 && (size_t)n<sizeof(chunk));
     assert(luaL_loadbuffer(L,chunk,(size_t)n,"=callback-depth")==LUA_OK);
+    if (binary) {
+        ConstructorChunk code={0};
+        assert(!lua_dump(L,save_constructor,&code,0));
+        lua_pop(L,1);
+        assert(!luaL_loadbufferx(L,code.bytes,code.used,"=callback-depth","b"));
+    }
     lua_call(L,0,0);
     lua_getglobal(L,"mixed_lua");
 }
@@ -5672,7 +5678,7 @@ static void check_callback_depths(lua_State *L,const char *only) {
     for (size_t i=0;i<sizeof(callback_depth_cases)/sizeof(callback_depth_cases[0]);++i) {
         const char *name=callback_depth_cases[i].name;
         if (only && strcmp(only,name)) continue;
-        push_callback_probe(L,i);
+        push_callback_probe(L,i,0);
         peer_steps=0;
         fprintf(stderr,"callback depth: %s\n",name);
         int status=lua_pcall(L,0,0,0);
@@ -5778,7 +5784,7 @@ static int allocate_in_callback(lua_State *L) {
     return 1;
 }
 
-static size_t run_callback_alloc_case(size_t row,size_t fail) {
+static size_t run_callback_alloc_case(size_t row,int binary,size_t fail) {
     CallbackAlloc a={.name=callback_depth_cases[row].name,.fail=fail};
     lua_State *L=lua_newstate(callback_alloc,&a,42);
     assert(L);
@@ -5792,8 +5798,8 @@ static size_t run_callback_alloc_case(size_t row,size_t fail) {
     callback_alloc_object(L,2);
     callback_alloc_object(L,3);
     lua_pop(L,2);
-    push_callback_probe(L,row);
-    printf("%s #%zu:",a.name,fail);
+    push_callback_probe(L,row,binary);
+    printf("%s %s #%zu:",a.name,binary ? "binary" : "source",fail);
     a.active=1;
     int status=lua_pcall(L,0,LUA_MULTRET,0);
     a.active=0;
@@ -5847,14 +5853,53 @@ static void check_interrupted_finalizers(int closing) {
     assert(a.finalized==3 && !a.ledger.live);
 }
 
+static void *refuse_records(void *ud,void *ptr,size_t old,size_t size) {
+    if (!ptr && size==64) return NULL;
+    return luaL_alloc(ud,ptr,old,size);
+}
+
+static int install_refusal(lua_State *L) {
+    lua_setallocf(L,refuse_records,NULL);
+    return 0;
+}
+
+/* Calls below the deepest earlier one reuse its records, even if the
+ * client replaced the allocator after they were acquired. */
+static void check_replaced_allocator(void) {
+    lua_State *L=luaL_newstate();
+    assert(L);
+    luaL_openlibs(L);
+    lua_gc(L,LUA_GCSTOP);
+    lua_register(L,"install",install_refusal);
+    assert(!luaL_loadstring(L,"local function f(n) if n>0 then return (f(n-1)) end "
+        "install(); return math.abs(-7) end return (f(5))"));
+    assert(lua_pcall(L,0,1,0)==LUA_OK && lua_tointeger(L,-1)==7);
+    lua_close(L);
+}
+
+/* A pure Lua recursion has no fallible request to interrupt. */
+static void print_lua_recursion(void) {
+    lua_State *L=luaL_newstate();
+    assert(L && !luaL_dostring(L,"function f(n) if n>0 then return (f(n-1)) end end"));
+    lua_getglobal(L,"f");
+    lua_pushinteger(L,9);
+    lua_setallocf(L,refuse_records,NULL);
+    fprintf(stderr,"lua recursion under refusal: %d\n",lua_pcall(L,1,0,0));
+    lua_close(L);
+}
+
 static void check_callback_allocations(const char *only) {
     check_interrupted_finalizers(0);
     check_interrupted_finalizers(1);
+    check_replaced_allocator();
+    print_lua_recursion();
     for (size_t row=0;row<sizeof(callback_depth_cases)/sizeof(callback_depth_cases[0]);++row) {
         if (only && strcmp(only,callback_depth_cases[row].name)) continue;
-        size_t requests=run_callback_alloc_case(row,0);
-        assert(requests>0 && requests<256);
-        for (size_t fail=1;fail<=requests;++fail) run_callback_alloc_case(row,fail);
+        for (int binary=0;binary<2;++binary) {
+            size_t requests=run_callback_alloc_case(row,binary,0);
+            assert(requests>0 && requests<256);
+            for (size_t fail=1;fail<=requests;++fail) run_callback_alloc_case(row,binary,fail);
+        }
     }
 }
 
