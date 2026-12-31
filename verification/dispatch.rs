@@ -1,10 +1,34 @@
 //! One register instruction against a logged interpreter interface.
 //! The kernel is the code the runtime calls. Frame and VM methods below
-//! are MODELS of the runtime methods: they record each effect in a log
-//! and return an arbitrary answer held in the initial state, so the
-//! theorems hold for every answer. They do not prove that the runtime
-//! methods (lookup, arithmetic, hooks, GC, error text) do what the
-//! model says, or that the frame refines these vectors.
+//! are MODELS of the runtime methods: they record each effect and return
+//! an arbitrary answer held in the initial state, or follow a stated
+//! contract, so the theorems hold for every answer. Nothing here proves
+//! the runtime methods against these models. The assumed ones are:
+//!
+//! Frame, by contract: read, write, constant, jump (flow::jump_pc),
+//! next_jump (flow::paired_jump), extra and helper (flow::fetch_extra and
+//! fetch_arithmetic: a wrong word is still consumed), size, width, detach
+//! (same value in a new cell), save_concat (concat::concat_window), end
+//! (operands::result_end: an open list consumes top) and pause_hook.
+//! Registers are a vector, so no two indexes share a cell and nothing else
+//! writes them. store_results is arbitrary in registers, top and spill.
+//!
+//! VM, arbitrary answers that leave the frame's registers, pc, top and
+//! spill alone: upvalue, set_upvalue (an upvalue open on this frame's own
+//! register is not modelled), lookup_op, lookup_constant, assign_op,
+//! prepare_unary, prepare_binary, arithmetic_helper, new_table,
+//! new_closure, hidden_argument, start_close, track_local, track_iterator,
+//! expose, hooked, has_metatable, concat_registers (a run it returns
+//! starts inside the window, an assumption of concat_step), charge_text,
+//! check_iterator, check_callable and the error decorators (the error is
+//! tagged with the decorator that received it; no text). helper_hook may
+//! rewrite every register. uncallable cuts the registers at the argument
+//! end when the c-host state cannot recover. accelerate rewrites any
+//! register and may fail. numeric_primitive is exact except that a float's
+//! integrality is a free flag.
+//!
+//! primitive_math, Control::prepare and Control::advance are arbitrary
+//! functions of their arguments.
 #![feature(proc_macro_hygiene)]
 use vstd::prelude::*;
 
@@ -19,7 +43,11 @@ verus! {
 type Result<T> = core::result::Result<T, Error>;
 
 #[derive(Clone,Copy,PartialEq,Eq,Structural)]
-enum Value { Nil, Bool(bool), Int(i64), Float(u64), Bytes(u64), Table(u64), Native(u64), Function(u64) }
+struct Number { bits: i64, exact: bool }
+// Float carries an abstract payload and whether it has an exact integer
+// value, which is all numeric_primitive reads of it.
+#[derive(Clone,Copy,PartialEq,Eq,Structural)]
+enum Value { Nil, Bool(bool), Int(i64), Float(Number), Bytes(u64), Table(u64), Native(u64), Function(u64) }
 
 #[derive(Clone,Copy,PartialEq,Eq,Structural)]
 enum Opcode { Move, Loadi, Loadf, Loadk, Loadkx, Loadfalse, Lfalseskip, Loadtrue, Loadnil,
@@ -88,9 +116,14 @@ impl Suspension {
 
 struct Frame {
     regs: Vec<Value>, consts: Vec<Value>, pc: usize, codelen: usize, max_stack: usize,
-    top: usize, suspension: Suspension, concat: Option<(usize,usize)>,
-    paired: Option<usize>, extra_word: Option<usize>, helper_word: Option<Instruction>,
-    stored: Option<(usize,usize,Value)>, detached: Ghost<Set<int>>,
+    top: Option<usize>, suspension: Suspension, concat: Option<(usize,usize)>,
+    // The words at pc: the offset if it is a JMP, the argument if it is an
+    // EXTRAARG and the word itself if it is an MMBIN.
+    pair_jmp: Option<i64>, extra_word: Option<usize>, helper_word: Option<Instruction>,
+    stored: Ghost<Option<(usize,usize,Seq<Value>)>>, store_ok: bool, detached: Ghost<Set<int>>,
+    // Open results past the registers that are not yet cells, and what a
+    // result store may leave behind.
+    spill: Vec<Value>, stored_regs: Vec<Value>, stored_top: Option<usize>,
 }
 
 spec fn got(s: Seq<Value>, n: int) -> Result<Value> {
@@ -98,6 +131,18 @@ spec fn got(s: Seq<Value>, n: int) -> Result<Value> {
 }
 spec fn target(r: Frame, off: int) -> bool { 0 <= r.pc + off < r.codelen }
 spec fn moved(r: Frame, pc: int) -> Frame { Frame { pc: pc as usize, ..r } }
+// A fetched word is consumed even when it has the wrong opcode.
+spec fn fetched(r: Frame) -> Frame { if r.pc < r.codelen { moved(r, r.pc + 1) } else { r } }
+spec fn pairs(r: Frame) -> bool {
+    r.pc < r.codelen && r.pair_jmp is Some && 0 <= r.pc + 1 + r.pair_jmp->0 < r.codelen
+}
+// The JMP paired with a test, as paired_jump leaves it.
+spec fn paired(r: Frame) -> Frame {
+    if pairs(r) { moved(r, r.pc + 1 + r.pair_jmp->0) } else { fetched(r) }
+}
+spec fn consumed(r: Frame, count: usize) -> Frame {
+    if count == 0 { Frame { top: None, ..r } } else { r }
+}
 // The register window is the only difference.
 spec fn framed(r0: Frame, r1: Frame) -> bool { r1 == Frame { regs: r1.regs, ..r0 } }
 spec fn written(r0: Frame, r1: Frame, n: int, v: Value, ok: bool) -> bool {
@@ -127,28 +172,31 @@ impl Frame {
         if 0 <= next && next < self.codelen as i128 { self.pc = next as usize; Ok(()) } else { fail() }
     }
     fn next_jump(&mut self) -> (out: Result<()>)
-        ensures (out is Ok) == old(self).paired is Some,
-            *final(self) == if out is Ok { moved(*old(self), old(self).paired->0 as int) } else { *old(self) },
+        ensures (out is Ok) == pairs(*old(self)), *final(self) == paired(*old(self)),
     {
-        match self.paired { Some(t) => { self.pc = t; Ok(()) }, None => fail() }
+        if self.pc >= self.codelen { return fail(); }
+        self.pc = self.pc + 1;
+        match self.pair_jmp { Some(d) => self.jump(d), None => fail() }
     }
     fn extra(&mut self) -> (out: Result<usize>)
-        requires old(self).pc < usize::MAX,
-        ensures match old(self).extra_word {
-            Some(w) => out == Ok::<usize,Error>(w) && *final(self) == moved(*old(self), old(self).pc + 1),
-            None => out == Err::<usize,Error>(raw()) && *final(self) == *old(self),
-        },
+        ensures *final(self) == fetched(*old(self)),
+            out == if old(self).pc < old(self).codelen && old(self).extra_word is Some {
+                Ok::<usize,Error>(old(self).extra_word->0)
+            } else { Err::<usize,Error>(raw()) },
     {
-        match self.extra_word { Some(w) => { self.pc = self.pc + 1; Ok(w) }, None => fail() }
+        if self.pc >= self.codelen { return fail(); }
+        self.pc = self.pc + 1;
+        match self.extra_word { Some(w) => Ok(w), None => fail() }
     }
     fn helper(&mut self) -> (out: Result<Instruction>)
-        requires old(self).pc < usize::MAX,
-        ensures match old(self).helper_word {
-            Some(w) => out == Ok::<Instruction,Error>(w) && *final(self) == moved(*old(self), old(self).pc + 1),
-            None => out == Err::<Instruction,Error>(raw()) && *final(self) == *old(self),
-        },
+        ensures *final(self) == fetched(*old(self)),
+            out == if old(self).pc < old(self).codelen && old(self).helper_word is Some {
+                Ok::<Instruction,Error>(old(self).helper_word->0)
+            } else { Err::<Instruction,Error>(raw()) },
     {
-        match self.helper_word { Some(w) => { self.pc = self.pc + 1; Ok(w) }, None => fail() }
+        if self.pc >= self.codelen { return fail(); }
+        self.pc = self.pc + 1;
+        match self.helper_word { Some(w) => Ok(w), None => fail() }
     }
     fn size(&self) -> (n: usize) ensures n == self.max_stack { self.max_stack }
     fn width(&self) -> (n: usize) ensures n == self.regs.len() { self.regs.len() }
@@ -159,26 +207,34 @@ impl Frame {
         self.detached = Ghost(self.detached@.insert(n as int));
     }
     fn save_concat(&mut self, start: usize, end: usize) -> (out: Result<()>)
-        ensures (out is Ok) == (start <= end),
-            *final(self) == if start <= end { Frame { concat: Some((start,end)), ..*old(self) } } else { *old(self) },
+        ensures (out is Ok) == (start + 2 <= end <= u16::MAX),
+            *final(self) == if out is Ok { Frame { concat: Some((start,end)), ..*old(self) } } else { *old(self) },
     {
-        if start <= end { self.concat = Some((start,end)); Ok(()) } else { fail() }
+        if start < end && end - start >= 2 && end <= u16::MAX as usize { self.concat = Some((start,end)); Ok(()) } else { fail() }
     }
     fn end(&mut self, start: usize, count: usize) -> (out: Result<usize>)
         requires start + count <= usize::MAX,
-        ensures *final(self) == *old(self),
-            out == Ok::<usize,Error>(if count == 0 { old(self).top } else { (start + count - 1) as usize }),
+        ensures *final(self) == consumed(*old(self), count),
+            out == if count != 0 { Ok::<usize,Error>((start + count - 1) as usize) }
+                else if old(self).top is Some { Ok(old(self).top->0) } else { Err(raw()) },
     {
-        Ok(if count == 0 { self.top } else { start + count - 1 })
+        if count != 0 { return Ok(start + count - 1); }
+        match self.top.take() { Some(t) => Ok(t), None => fail() }
     }
     fn store_results(&mut self, start: usize, count: usize, vals: &[Value]) -> (out: Result<()>)
-        ensures (out is Ok) == (vals.len() == 1 && start < old(self).regs.len()),
-            *final(self) == if out is Ok { Frame { stored: Some((start,count,vals@[0])), ..*old(self) } } else { *old(self) },
+        ensures (out is Ok) == old(self).store_ok,
+            final(self).stored@ == Some((start, count, vals@)),
+            *final(self) == (Frame { stored: final(self).stored, regs: final(self).regs,
+                top: final(self).top, spill: final(self).spill, stored_regs: final(self).stored_regs,
+                stored_top: final(self).stored_top, ..*old(self) }),
     {
-        if vals.len() == 1 && start < self.regs.len() {
-            self.stored = Some((start,count,vals[0]));
-            Ok(())
-        } else { fail() }
+        // Result adjustment is not modelled here: any registers, top and
+        // spill may follow.
+        self.stored = Ghost(Some((start, count, vals@)));
+        std::mem::swap(&mut self.regs, &mut self.stored_regs);
+        self.top = self.stored_top;
+        self.spill.clear();
+        if self.store_ok { Ok(()) } else { fail() }
     }
 }
 
@@ -195,13 +251,17 @@ struct Lua {
     // Answers, arbitrary in the initial state.
     up: Result<Value>, unit: Result<()>, made: Result<Value>, answer: Option<Result<Operation>>,
     run: Result<Option<(usize,Value)>>, hook_on: bool, yielded: Result<bool>, edited: Vec<Value>,
+    // The values that have a metatable, and whether this is a c-host
+    // state that can no longer recover (false without the feature).
+    meta: Vec<Value>, unrecoverable: bool,
+    // What the loop accelerator leaves in the registers and returns.
+    accelerated: Vec<Value>, accelerate_result: Result<()>,
 }
 
 spec fn logged(v0: Lua, v1: Lua, e: Ev) -> bool { v1.log@ == v0.log@.push(e) }
 spec fn answer(v: Lua) -> Result<Operation> {
     match v.answer { Some(a) => a, None => Err(raw()) }
 }
-spec fn has_meta(v: Value) -> bool { match v { Value::Table(id) => id % 2 == 1, _ => false } }
 spec fn blamed(b: Blame, e: Error, pc: usize) -> Error { Error { blame: b, cause: e.cause, pc } }
 
 impl Lua {
@@ -258,8 +318,19 @@ impl Lua {
     { Error { blame: Blame::Arithmetic(helper), cause: err.cause, pc: r.pc } }
     fn uncallable(&mut self, r: &mut Frame, a: usize, end: usize, err: Error) -> (out: Error)
         ensures out == blamed(Blame::Uncallable(a), err, old(r).pc), *final(self) == *old(self),
-            *final(r) == *old(r),
-    { Error { blame: Blame::Uncallable(a), cause: err.cause, pc: r.pc } }
+            !old(self).unrecoverable ==> *final(r) == *old(r),
+            old(self).unrecoverable ==> truncated(*old(r), *final(r), end),
+    {
+        if self.unrecoverable {
+            r.regs.append(&mut r.spill);
+            r.regs.truncate(end);
+            proof {
+                let all = old(r).regs@ + old(r).spill@;
+                assert(r.regs@ =~= if end < all.len() { all.take(end as int) } else { all });
+            }
+        }
+        Error { blame: Blame::Uncallable(a), cause: err.cause, pc: r.pc }
+    }
     fn global_error(&mut self, r: &Frame, index: usize) -> (out: Error)
         ensures out == blamed(Blame::Global(index), raw(), r.pc), *final(self) == *old(self),
     { Error { blame: Blame::Global(index), cause: 0, pc: r.pc } }
@@ -292,8 +363,16 @@ impl Lua {
             *final(self) == (Lua { log: final(self).log, ..*old(self) }),
     { self.record(Ghost(Ev::Expose(pc, limit))) }
     fn hooked(&self) -> (out: bool) ensures out == self.hook_on { self.hook_on }
-    fn has_metatable(&self, v: &Value) -> (out: bool) ensures out == has_meta(*v) {
-        match v { Value::Table(id) => *id % 2 == 1, _ => false }
+    fn has_metatable(&self, v: &Value) -> (out: bool) ensures out == self.meta@.contains(*v) {
+        let mut i = 0;
+        while i < self.meta.len()
+            invariant i <= self.meta.len(), forall |j: int| 0 <= j < i ==> self.meta@[j] != *v,
+            decreases self.meta.len() - i,
+        {
+            if self.meta[i] == *v { return true; }
+            i += 1;
+        }
+        false
     }
     // A hook may edit registers, which the helper must then observe.
     fn helper_hook(&mut self, r: &mut Frame) -> (out: Result<bool>)
@@ -319,41 +398,57 @@ impl Lua {
     fn check_callable(&self, callee: &Value) -> (out: Result<()>) ensures out == self.unit { self.unit }
 }
 
-fn accelerate(vm: &mut Lua, r: &Frame, a: usize, len: usize) -> (out: Result<()>)
-    ensures out is Ok, logged(*old(vm), *final(vm), Ev::Accelerate(a, len)),
-{
-    vm.record(Ghost(Ev::Accelerate(a, len)));
-    Ok(())
+// The c-host failure path materializes the spill and cuts the registers at
+// the end of the arguments.
+spec fn truncated(r0: Frame, r1: Frame, end: usize) -> bool {
+    let all = r0.regs@ + r0.spill@;
+    &&& r1.regs@ == if end < all.len() { all.take(end as int) } else { all }
+    &&& r1 == Frame { regs: r1.regs, spill: r1.spill, ..r0 }
 }
 
-// Primitive arithmetic is proved in the numeric kernels. Here only its
-// success or fallback matters.
+fn accelerate(vm: &mut Lua, r: &mut Frame, a: usize, len: usize) -> (out: Result<()>)
+    ensures out == old(vm).accelerate_result, logged(*old(vm), *final(vm), Ev::Accelerate(a, len)),
+        final(r).regs@ == old(vm).accelerated@, framed(*old(r), *final(r)),
+{
+    vm.record(Ghost(Ev::Accelerate(a, len)));
+    std::mem::swap(&mut r.regs, &mut vm.accelerated);
+    vm.accelerate_result
+}
+
+// The numeric functions are proved on their own (loops.rs, the numeric
+// kernels). Here each is an arbitrary function of its arguments: the only
+// unverified bodies in this file, and they claim nothing else.
 struct Control { counter: Value, step: Value, index: Value }
+uninterp spec fn prepared(a: Value, b: Value, c: Value) -> Result<Option<(Value,Value,Value)>>;
+uninterp spec fn advanced(counter: Value, step: Value, index: Value) -> Result<(bool,Value,Value)>;
 impl Control {
     fn from_slots(s: [Value; 3]) -> (c: Control) ensures c.counter == s[0], c.step == s[1], c.index == s[2] {
         Control { counter: s[0], step: s[1], index: s[2] }
     }
+    #[verifier::external_body]
     fn advance(&mut self) -> (out: Result<bool>)
-        ensures final(self).step == old(self).step, final(self).index == old(self).index,
-    {
-        match self.counter {
-            Value::Int(n) => if n > 0 { self.counter = Value::Int(n - 1); Ok(true) } else { Ok(false) },
-            _ => fail(),
-        }
-    }
-    fn prepare(a: Value, b: Value, c: Value) -> (out: Result<Option<Control>>) {
-        match a {
-            Value::Nil => fail(),
-            Value::Bool(_) => Ok(None),
-            _ => Ok(Some(Control { counter: b, step: c, index: a })),
-        }
-    }
+        ensures final(self).step == old(self).step,
+            match advanced(old(self).counter, old(self).step, old(self).index) {
+                Ok((more, counter, index)) => out == Ok::<bool,Error>(more)
+                    && final(self).counter == counter && final(self).index == index,
+                Err(e) => out == Err::<bool,Error>(e),
+            },
+    { unimplemented!() }
+    #[verifier::external_body]
+    fn prepare(a: Value, b: Value, c: Value) -> (out: Result<Option<Control>>)
+        ensures match prepared(a, b, c) {
+            Ok(Some(x)) => out is Ok && out->Ok_0 is Some && out->Ok_0->0.counter == x.0
+                && out->Ok_0->0.step == x.1 && out->Ok_0->0.index == x.2,
+            Ok(None) => out is Ok && out->Ok_0 is None,
+            Err(e) => out is Err && out->Err_0 == e,
+        },
+    { unimplemented!() }
 }
 
 spec fn truthy(v: Value) -> bool { v != Value::Nil && v != Value::Bool(false) }
 fn truth(v: &Value) -> (b: bool) ensures b == truthy(*v) { !matches!(v, Value::Nil | Value::Bool(false)) }
-spec fn float(n: i64) -> Value { Value::Float(if n < 0 { 0 } else { n as u64 }) }
-fn whole_float(n: i64) -> (v: Value) ensures v == float(n) { Value::Float(if n < 0 { 0 } else { n as u64 }) }
+spec fn float(n: i64) -> Value { Value::Float(Number { bits: n, exact: true }) }
+fn whole_float(n: i64) -> (v: Value) ensures v == float(n) { Value::Float(Number { bits: n, exact: true }) }
 
 spec fn arith_name(n: Opcode) -> Option<&'static str> {
     match n {
@@ -389,23 +484,56 @@ fn arithmetic(n: Opcode) -> (out: Option<&'static str>) ensures out == arith_nam
         _ => None,
     }
 }
-spec fn prim(n: Opcode, l: Value, r: Value) -> Option<Value> {
-    match (l, r) {
-        (Value::Int(x), Value::Int(y)) if n == Opcode::Add => Some(Value::Int(vstd::wrapping::i64_specs::wrapping_add(x, y))),
-        _ => None,
-    }
-}
+uninterp spec fn prim(n: Opcode, l: Value, r: Value) -> Option<Value>;
+#[verifier::external_body]
 fn primitive_math(n: Opcode, l: &Value, r: &Value) -> (out: Option<Value>) ensures out == prim(n, *l, *r) {
-    match (*l, *r) {
-        (Value::Int(x), Value::Int(y)) if n == Opcode::Add => Some(Value::Int(x.wrapping_add(y))),
-        _ => None,
+    unimplemented!()
+}
+// meta::numeric_primitive: bitwise operators need integer operands, the
+// others numbers. No coercion from strings.
+spec fn numeric(v: Value) -> bool { v is Int || v is Float }
+spec fn integral(v: Value) -> bool { match v { Value::Int(_) => true, Value::Float(f) => f.exact, _ => false } }
+spec fn bitwise(op: &'static str) -> bool {
+    op@ == "&"@ || op@ == "|"@ || op@ == "~"@ || op@ == "<<"@ || op@ == ">>"@
+}
+spec fn primitive_ok(op: &'static str, l: Value, r: Value) -> bool {
+    if bitwise(op) { integral(l) && integral(r) } else { numeric(l) && numeric(r) }
+}
+fn is_bitwise(op: &'static str) -> (out: bool) ensures out == bitwise(op) {
+    proof {
+        reveal_strlit("&"); reveal_strlit("|"); reveal_strlit("~"); reveal_strlit("<<"); reveal_strlit(">>");
+    }
+    let n = op.unicode_len();
+    if n == 1 {
+        let c = op.get_char(0);
+        proof {
+            assert(c == '&' ==> op@ =~= "&"@);
+            assert(c == '|' ==> op@ =~= "|"@);
+            assert(c == '~' ==> op@ =~= "~"@);
+        }
+        c == '&' || c == '|' || c == '~'
+    } else if n == 2 {
+        let c = op.get_char(0);
+        let d = op.get_char(1);
+        proof {
+            assert(c == '<' && d == '<' ==> op@ =~= "<<"@);
+            assert(c == '>' && d == '>' ==> op@ =~= ">>"@);
+        }
+        (c == '<' && d == '<') || (c == '>' && d == '>')
+    } else {
+        false
     }
 }
-spec fn numeric(v: Value) -> bool { v is Int || v is Float }
 fn numeric_primitive(op: &'static str, l: &Value, r: &Value) -> (out: bool)
-    ensures out == (numeric(*l) && numeric(*r)),
+    ensures out == primitive_ok(op, *l, *r),
 {
-    matches!(l, Value::Int(_) | Value::Float(_)) && matches!(r, Value::Int(_) | Value::Float(_))
+    if is_bitwise(op) {
+        let x = match *l { Value::Int(_) => true, Value::Float(f) => f.exact, _ => false };
+        let y = match *r { Value::Int(_) => true, Value::Float(f) => f.exact, _ => false };
+        x && y
+    } else {
+        matches!(l, Value::Int(_) | Value::Float(_)) && matches!(r, Value::Int(_) | Value::Float(_))
+    }
 }
 
 // ---- Theorem statements ----
@@ -417,11 +545,14 @@ spec fn completed(r0: Frame, r1: Frame, dest: Destination, v: Value, ok: bool) -
         Destination::Test(expected) => if truthy(v) != expected {
             ok == target(r0, 1) && r1 == if ok { moved(r0, r0.pc + 1) } else { r0 }
         } else {
-            ok == r0.paired is Some && r1 == if ok { moved(r0, r0.paired->0 as int) } else { r0 }
+            ok == pairs(r0) && r1 == paired(r0)
         },
         Destination::Discard => ok && r1 == r0,
-        Destination::Results(start, count) => ok == (start < r0.regs.len())
-            && r1 == if ok { Frame { stored: Some((start, count, v)), ..r0 } } else { r0 },
+        // Which values reach which registers is store_results' claim.
+        Destination::Results(start, count) => ok == r0.store_ok
+            && r1.stored@ is Some && (r1.stored@->0).0 == start && (r1.stored@->0).1 == count
+            && (r1.stored@->0).2 =~= seq![v] && r1.pc == r0.pc
+            && r1.suspension == r0.suspension && r1.concat == r0.concat,
     }
 }
 
@@ -593,20 +724,22 @@ spec fn math_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, name: Opcode, ins: Ins
     let op = arith_name(name);
     let lhs = got(r0.regs@, ins.rb as int);
     let rhs = math_rhs(r0, name, ins);
-    if op is None || lhs is Err || rhs is Err || r0.helper_word is None {
+    if op is None || lhs is Err || rhs is Err {
         upfront(r0, r1, v1, out) && v1.log@ == v0.log@
+    } else if r0.pc >= r0.codelen || r0.helper_word is None {
+        out is Err && r1 == fetched(r0) && v1.log@ == v0.log@
     } else {
         let h = r0.helper_word->0;
         let rh = moved(r0, r0.pc + 1);
         let l = lhs->Ok_0;
         let x = rhs->Ok_0;
         let dest = Destination::Register(ins.ra);
-        let log = if v0.hook_on && !(numeric(l) && numeric(x)) { v0.log@.push(Ev::Hook) } else { v0.log@ };
+        let log = if v0.hook_on && !primitive_ok(op->0, l, x) { v0.log@.push(Ev::Hook) } else { v0.log@ };
         match prim(name, l, x) {
             Some(v) => v1.log@ == v0.log@ && completed(rh, r1, dest, v, out is Ok)
                 && (out is Ok ==> out->Ok_0 is None),
             None => {
-                let primitive = numeric(l) && numeric(x);
+                let primitive = primitive_ok(op->0, l, x);
                 let hooked = v0.hook_on && !primitive;
                 let after = Frame { regs: r1.regs, ..rh };
                 if hooked && v0.yielded is Err {
@@ -616,7 +749,7 @@ spec fn math_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, name: Opcode, ins: Ins
                     out == Ok::<Option<Step>,Error>(Some(Step::HookYield)) && v1.log@ == v0.log@.push(Ev::Hook)
                         && r1.regs@ == v0.edited@ && r1.pc == rh.pc
                         && r1.suspension.paused_hook == Some(Pause::Arithmetic(h, ins.ra))
-                } else if !primitive && (hooked || has_meta(l) || has_meta(x)) {
+                } else if !primitive && (hooked || v0.meta@.contains(l) || v0.meta@.contains(x)) {
                     // The helper reads the registers as the hook left them.
                     exists |rm: Frame| #![trigger framed(rh, rm)] framed(rh, rm)
                         && rm.regs@ == (if hooked { v0.edited@ } else { r0.regs@ })
@@ -682,6 +815,74 @@ spec fn iterates(out: Result<Option<Step>>, callee: Value, values: Seq<Value>) -
     }
 }
 
+spec fn loop_reads(r: Frame, ins: Instruction) -> bool { ins.ra + 2 < r.regs.len() }
+
+// FORLOOP writes the counter and index, then jumps back. A bad target
+// fails after both writes.
+spec fn forloop_post(r0: Frame, r1: Frame, ins: Instruction, out: Result<Option<Step>>) -> bool {
+    let a = ins.ra as int;
+    if !loop_reads(r0, ins) {
+        out is Err && r1 == r0
+    } else {
+        match advanced(r0.regs@[a], r0.regs@[a + 1], r0.regs@[a + 2]) {
+            Err(e) => out == Err::<Option<Step>,Error>(e) && r1 == r0,
+            Ok((false, _, _)) => out is Ok && r1 == r0,
+            Ok((true, counter, index)) => {
+                let back = -(ins.ubx as int);
+                &&& r1.regs@ == r0.regs@.update(a, counter).update(a + 2, index)
+                &&& (out is Ok) == target(r0, back)
+                &&& r1 == Frame { regs: r1.regs, pc: (if out is Ok { r0.pc + back } else { r0.pc as int }) as usize, ..r0 }
+            },
+        }
+    }
+}
+
+// FORPREP fails undecorated only on a bad skip target. A rejected control
+// is blamed on the loop before any write.
+spec fn forprep_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, ins: Instruction,
+                     out: Result<Option<Step>>) -> bool {
+    let a = ins.ra as int;
+    let silent = v1.log@ == v0.log@;
+    if !loop_reads(r0, ins) {
+        out is Err && r1 == r0 && silent
+    } else {
+        match prepared(r0.regs@[a], r0.regs@[a + 1], r0.regs@[a + 2]) {
+            Err(e) => out == Err::<Option<Step>,Error>(blamed(Blame::Loop, e, r0.pc)) && r1 == r0 && silent,
+            Ok(None) => silent && (out is Ok) == target(r0, ins.ubx + 1)
+                && r1 == if out is Ok { moved(r0, r0.pc + ins.ubx + 1) } else { r0 },
+            Ok(Some((counter, step, index))) => {
+                &&& logged(v0, v1, Ev::Accelerate(ins.ra, ins.ubx))
+                &&& (out is Ok) == (v0.accelerate_result is Ok)
+                &&& r1.regs@ == v0.accelerated@
+                &&& framed(r0, r1)
+            },
+        }
+    }
+}
+
+// CALL and TAILCALL up to the callee check. An open argument list consumes
+// top, even if the call then fails. An uncallable value leaves the frame
+// alone, except in a c-host state that cannot recover.
+spec fn call_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, a: usize, b: usize,
+                  out: Result<(Value,usize)>) -> bool {
+    let rt = consumed(r0, b);
+    let end = if b == 0 { r0.top->0 } else { (a + b) as usize };
+    &&& v1.log@ == v0.log@.push(Ev::Expose((r0.pc - 1) as usize, a))
+    &&& if b == 0 && r0.top is None {
+            out is Err && r1 == r0
+        } else {
+            match got(r0.regs@, a as int) {
+                Err(e) => out == Err::<(Value,usize),Error>(e) && r1 == rt,
+                Ok(c) => if !(c is Native) && !(c is Function) && v0.unit is Err {
+                    &&& out == Err::<(Value,usize),Error>(blamed(Blame::Uncallable(a), v0.unit->Err_0, r0.pc))
+                    &&& if v0.unrecoverable { truncated(rt, r1, end) } else { r1 == rt }
+                } else {
+                    out == Ok::<(Value,usize),Error>((c, end)) && r1 == rt
+                },
+            }
+        }
+}
+
 // Every tag of the kernel: CALL, TAILCALL, RETURN, SETLIST and the two
 // variadic setups stay in the dispatcher.
 spec fn step_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, name: Opcode, ins: Instruction,
@@ -697,16 +898,23 @@ spec fn step_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, name: Opcode, ins: Ins
         Opcode::Loadi => silent && put(Value::Int(ins.ssbx)),
         Opcode::Loadf => silent && put(float(ins.ssbx)),
         Opcode::Loadk => silent && load(got(r0.consts@, ins.ubx as int)),
-        Opcode::Loadkx => silent && done && match r0.extra_word {
-            None => out is Err && r1 == r0,
-            Some(i) => match got(r0.consts@, i as int) {
-                Ok(v) => written(moved(r0, r0.pc + 1), r1, a, v, out is Ok),
-                Err(_) => out is Err && r1.regs == r0.regs,
-            },
+        Opcode::Loadkx => silent && done && if r0.pc >= r0.codelen || r0.extra_word is None {
+            out is Err && r1 == fetched(r0)
+        } else {
+            match got(r0.consts@, r0.extra_word->0 as int) {
+                Ok(v) => written(fetched(r0), r1, a, v, out is Ok),
+                Err(_) => out is Err && r1 == fetched(r0),
+            }
         },
         Opcode::Loadfalse | Opcode::Loadtrue => silent && put(Value::Bool(name == Opcode::Loadtrue)),
-        Opcode::Lfalseskip => silent && done && (out is Ok ==>
-            r1.regs@ == r0.regs@.update(a, Value::Bool(false)) && r1.pc == r0.pc + 1),
+        // A bad skip target fails after the write.
+        Opcode::Lfalseskip => silent && done && if a < r0.regs.len() {
+            &&& r1.regs@ == r0.regs@.update(a, Value::Bool(false))
+            &&& (out is Ok) == target(r0, 1)
+            &&& r1 == Frame { regs: r1.regs, pc: (if target(r0, 1) { r0.pc + 1 } else { r0.pc as int }) as usize, ..r0 }
+        } else {
+            out is Err && r1 == r0
+        },
         Opcode::Loadnil => silent && done && framed(r0, r1) && r1.regs.len() == r0.regs.len()
             && ((out is Ok) == (a + b < r0.regs.len()))
             && (forall |i: int| 0 <= i < r0.regs.len() ==> #[trigger] r1.regs@[i]
@@ -732,10 +940,16 @@ spec fn step_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, name: Opcode, ins: Ins
         Opcode::Test | Opcode::Testset => silent && done && match got(r0.regs@, if name == Opcode::Test { a } else { b }) {
             Err(_) => out is Err && r1 == r0,
             Ok(v) => if truthy(v) != ins.flag {
-                r1.regs == r0.regs && (out is Ok ==> r1.pc == r0.pc + 1)
+                &&& (out is Ok) == target(r0, 1)
+                &&& r1 == if out is Ok { moved(r0, r0.pc + 1) } else { r0 }
+            } else if name == Opcode::Testset && !(a < r0.regs.len()) {
+                out is Err && r1 == r0
             } else {
-                (out is Ok ==> r1.pc == r0.paired->0
-                    && r1.regs@ == if name == Opcode::Testset { r0.regs@.update(a, v) } else { r0.regs@ })
+                // TESTSET copies before the paired jump, which may fail.
+                let rw = Frame { regs: r1.regs, ..r0 };
+                &&& (out is Ok) == pairs(r0)
+                &&& r1.regs@ == if name == Opcode::Testset { r0.regs@.update(a, v) } else { r0.regs@ }
+                &&& r1 == paired(rw)
             },
         },
         Opcode::Eq | Opcode::Lt | Opcode::Le | Opcode::Eqk | Opcode::Eqi | Opcode::Lti | Opcode::Lei
@@ -743,12 +957,22 @@ spec fn step_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, name: Opcode, ins: Ins
         Opcode::Return0 => silent && r1 == r0 && out is Ok && returns(out, Seq::<Value>::empty()),
         Opcode::Return1 => silent && r1 == r0 && (out is Ok) == (a < r0.regs.len())
             && (out is Ok ==> returns(out, seq![r0.regs@[a]])),
-        Opcode::Forloop => silent && done && r1.regs.len() == r0.regs.len(),
-        Opcode::Forprep => done && r1.regs.len() == r0.regs.len(),
-        Opcode::Tforprep => done && (out is Ok ==> a + 3 < r0.regs.len()
-            && logged(v0, v1, Ev::Iterator((a + 2) as usize, r0.regs@[a + 3]))
-            && r1.regs@ == r0.regs@.update(a + 3, r0.regs@[a + 2]).update(a + 2, r0.regs@[a + 3])
-            && r1.pc == r0.pc + ins.ubx),
+        Opcode::Forloop => done && silent && forloop_post(r0, r1, ins, out),
+        Opcode::Forprep => done && forprep_post(v0, v1, r0, r1, ins, out),
+        // The closer is tracked before the swap, and a bad jump target fails
+        // after it.
+        Opcode::Tforprep => done && if a + 3 < r0.regs.len() {
+            &&& logged(v0, v1, Ev::Iterator((a + 2) as usize, r0.regs@[a + 3]))
+            &&& if v0.unit is Err {
+                    out is Err && r1 == r0
+                } else {
+                    &&& r1.regs@ == r0.regs@.update(a + 3, r0.regs@[a + 2]).update(a + 2, r0.regs@[a + 3])
+                    &&& (out is Ok) == target(r0, ins.ubx as int)
+                    &&& r1 == Frame { regs: r1.regs, pc: (if out is Ok { r0.pc + ins.ubx } else { r0.pc as int }) as usize, ..r0 }
+                }
+        } else {
+            out is Err && r1 == r0 && silent
+        },
         // A generic for call publishes the call site and parks C results at
         // A+3 without writing any register.
         Opcode::Tforcall => r1.regs == r0.regs && r1.pc == r0.pc && (out is Ok ==>

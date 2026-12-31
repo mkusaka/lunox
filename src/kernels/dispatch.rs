@@ -311,17 +311,7 @@ pub(crate) fn detach_registers(r: &mut Frame, from: usize) {
 // Lua sets top to the end of the arguments before resolving __call.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires 0 < old(r).pc, a <= 255, b <= 255,
-    ensures
-        final(vm).log@ == old(vm).log@.push(Ev::Expose((old(r).pc - 1) as usize, a)),
-        *final(r) == *old(r),
-        match got(old(r).regs@, a as int) {
-            Err(e) => out == Err::<(Value,usize),Error>(e),
-            Ok(c) => if !(c is Native) && !(c is Function) && old(vm).unit is Err {
-                out == Err::<(Value,usize),Error>(blamed(Blame::Uncallable(a), old(vm).unit->Err_0, old(r).pc))
-            } else {
-                out == Ok::<(Value,usize),Error>((c, if b == 0 { old(r).top } else { (a + b) as usize }))
-            },
-        },
+    ensures call_post(*old(vm), *final(vm), *old(r), *final(r), a, b, out),
 ))]
 #[inline(always)]
 pub(crate) fn begin_call(
