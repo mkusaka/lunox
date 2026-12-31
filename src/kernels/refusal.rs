@@ -6,7 +6,7 @@ use super::*;
 use crate::collectable::{Reserving, Staged};
 
 /// One refusable change: ask, reserve, then write.
-#[inline]
+#[inline(always)]
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     ensures
         out is Err ==> final(change).contents() == old(change).contents(),

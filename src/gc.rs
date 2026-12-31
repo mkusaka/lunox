@@ -214,6 +214,8 @@ impl Collectable for Trace<'_> {
             }
             Lane::Tenured => {
                 if self.minor {
+                    // The one large lane: grow the queue once.
+                    queue.reserve(lua.collector.old.len());
                     admit_cells(
                         &mut Items(lua.collector.old.iter().copied().map(Some)),
                         queue,

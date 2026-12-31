@@ -66,20 +66,18 @@ impl TestMemory {
 struct Store<'a> {
     lua: &'a mut Lua,
     id: usize,
-    key: Option<Key>,
+    key: Key,
     value: Value,
 }
 
 impl Staged for Store<'_> {
     type Error = String;
 
-    #[inline]
+    #[inline(always)]
     fn approve(&mut self) -> Result<()> {
         let (lua, id) = (&mut *self.lua, self.id);
-        if lua.test_heap.is_some()
-            && self.value != Value::Nil
-            && let Some(key) = &self.key
-        {
+        if lua.test_heap.is_some() && self.value != Value::Nil {
+            let key = &self.key;
             let growth = lua.tables[id].growth_bytes(key);
             if growth != 0 {
                 let mark = lua.roots.mark();
@@ -94,22 +92,20 @@ impl Staged for Store<'_> {
         Ok(())
     }
 
-    #[inline]
+    #[inline(always)]
     fn reserve(&mut self) -> Result<()> {
-        if self.value != Value::Nil
-            && let Some(key) = &self.key
-        {
-            self.lua.prepare_growth(self.id, Growth::Insert(key))?;
+        if self.value != Value::Nil {
+            self.lua
+                .prepare_growth(self.id, Growth::Insert(&self.key))?;
         }
         Ok(())
     }
 
-    #[inline]
+    #[inline(always)]
     fn commit(&mut self) {
-        if let Some(key) = self.key.take() {
-            let value = std::mem::replace(&mut self.value, Value::Nil);
-            self.lua.set(self.id, key, value);
-        }
+        let key = std::mem::replace(&mut self.key, Key::Int(0));
+        let value = std::mem::replace(&mut self.value, Value::Nil);
+        self.lua.set(self.id, key, value);
     }
 }
 
@@ -118,7 +114,7 @@ impl Lua {
         staged(&mut Store {
             lua: self,
             id,
-            key: Some(key),
+            key,
             value,
         })
     }

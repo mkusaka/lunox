@@ -63,7 +63,6 @@
 <lunox::codegen::Generator>::name_constant
 <lunox::codegen::Generator>::reserve_body
 <lunox::codegen::Generator>::specialize_returns
-<lunox::codegen::Generator>::statements
 <lunox::codegen::Generator>::thread_jumps
 <lunox::codegen::Origin>::decoded
 <lunox::codegen::Origin>::source
@@ -221,6 +220,7 @@ lunox::kernels::expression::string_field
 lunox::kernels::flow::top_flow
 lunox::kernels::stack::range::<alloc::rcs::rc::Rc<alloc::vec::Vec<alloc::rcs::rc::Rc<core::cell::RefCell<lunox::vm::Value>>>>>
 lunox::kernels::stack::store_results::<alloc::rcs::rc::Rc<alloc::vec::Vec<alloc::rcs::rc::Rc<core::cell::RefCell<lunox::vm::Value>>>>>
+lunox::kernels::statement::statements
 lunox::kernels::upvalues::upvalue_slot
 lunox::lexer::keyword
 lunox::lexer::symbol

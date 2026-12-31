@@ -3062,6 +3062,7 @@ impl HostStrings {
             }
             Lane::Tenured => {
                 if self.minor {
+                    queue.reserve(lua.collector.old.len());
                     admit_cells(
                         &mut Items(lua.collector.old.iter().copied().map(Some)),
                         queue,
