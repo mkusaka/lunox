@@ -294,7 +294,7 @@ work found is larger than its row.
 
 | OPEN entry | Known remaining work | Closing evidence |
 | --- | --- | --- |
-| Unwritten registers of a failed frame | In 96 of the 480 `loader_matrix.lua` cases, Lua shows values of the previous finished call where Lunox reads nil. Table and key registers of an indexed upvalue are also swapped | The 480 cases match without the `stale` exclusion |
+| Unwritten registers of a failed frame | In 96 of the 480 `loader_matrix.lua` cases, Lua shows values of the previous finished call where Lunox reads nil. Carrying them over in a prototype matched all 480 cases but added 30% instructions to Lua calls made from C inside a coroutine | The 480 cases match without the `stale` exclusion |
 | Allocation refusal | The three differences listed in [c-host.md](c-host.md#operating-limits) | The `alloc_test.inc` table matches without normalizing the parser, hook and recursion rows |
 | Compiler refinement | Source has one execution path, the register VM. Most lowering rules have tests or partial models only | One stated theorem per lowering rule |
 | Register dispatch composition | Metamethod calls, effects and errors after a primitive fails | The register simulation covers all 85 tags including the calling cases |
