@@ -184,15 +184,35 @@ pub(crate) fn parse_runtime(
     reserve_global: bool,
     parser_depth: Option<usize>,
 ) -> Parsed<ParsedChunk> {
-    let mut lines;
-    let (mut tokens, token_lines) = if let Some(shared) = short_lines(source) {
-        let tokens = lex_with_lines(source, |_| {})?;
-        let map = &shared[shared.len() - tokens.len()..];
-        (tokens, map)
+    let mut lines = Vec::new();
+    let shared = short_lines(source);
+    let lexed = if shared.is_some() {
+        lex_with_lines(source, |_| {})
     } else {
-        lines = Vec::with_capacity(crate::lexer::token_capacity(source));
-        let tokens = lex_with_lines(source, |line| lines.push(line as u32))?;
-        (tokens, lines.as_slice())
+        lines.reserve(crate::lexer::token_capacity(source));
+        lex_with_lines(source, |line| lines.push(line as u32))
+    };
+    let mut tokens = match lexed {
+        Ok(tokens) => tokens,
+        // Lua reports a grammar error found before the bad token instead.
+        Err(error) => {
+            let mut end = |_: &mut Vec<u8>, _: usize| false;
+            return match parse_pieces(
+                source.to_vec(),
+                name,
+                allow_deep,
+                reserve_global,
+                parser_depth,
+                &mut end,
+            ) {
+                Ok(_) => Err(error),
+                failed => failed,
+            };
+        }
+    };
+    let token_lines = match shared {
+        Some(shared) => &shared[shared.len() - tokens.len()..],
+        None => lines.as_slice(),
     };
     // The Lua test library is built with LUA_COMPAT_GLOBAL=0. Restrict
     // this extra pass to diagnostic states, including their nested loads.
@@ -224,6 +244,24 @@ pub(crate) fn parse_reader<'a>(
     depth: usize,
     refill: &'a mut crate::lexer::Refill<'a>,
 ) -> Parsed<ParsedChunk> {
+    parse_pieces(
+        first,
+        Some(name),
+        allow_deep,
+        reserve_global,
+        Some(depth),
+        refill,
+    )
+}
+
+fn parse_pieces<'a>(
+    first: Vec<u8>,
+    name: Option<Rc<Vec<u8>>>,
+    allow_deep: bool,
+    reserve_global: bool,
+    depth: Option<usize>,
+    refill: &'a mut crate::lexer::Refill<'a>,
+) -> Parsed<ParsedChunk> {
     let reader = ReaderTokens {
         scanner: crate::lexer::Scanner::stream(first, refill),
         current: Token::Eof,
@@ -232,15 +270,7 @@ pub(crate) fn parse_reader<'a>(
         error: None,
         reserve_global,
     };
-    parse_tokens::<true>(
-        &[],
-        Some(name),
-        allow_deep,
-        Some(depth),
-        Vec::new(),
-        &[],
-        Some(reader),
-    )
+    parse_tokens::<true>(&[], name, allow_deep, depth, Vec::new(), &[], Some(reader))
 }
 
 fn parse_tokens<'a, const STREAM: bool>(
