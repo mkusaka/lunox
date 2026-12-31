@@ -12,6 +12,8 @@ import time
 import bench
 import launch
 
+BUILD = ("bash", "scripts/linux-dynamic.sh")
+
 
 def dependencies(path):
     info = subprocess.check_output(["readelf", "-Wd", path], text=True,
@@ -44,7 +46,10 @@ def train(tool, env, candidate, directory):
     subprocess.run([profdata, "--version"], check=True)
     flags = "-C link-arg=-fuse-ld=mold"
     generate = dict(env, RUSTFLAGS=f"{flags} -C profile-generate={directory}")
-    subprocess.run([tool, "linux-dynamic"], env=generate, check=True)
+    # rustc links the profiler runtime into executables but not static libraries.
+    sysroot = subprocess.check_output(["rustc", "--print", "sysroot"], text=True).strip()
+    runtime = next(Path(sysroot).glob("lib/rustlib/*/lib/libprofiler_builtins-*.rlib"))
+    subprocess.run([*BUILD, tool, runtime, "-u__llvm_profile_runtime"], env=generate, check=True)
     # Only the compatibility corpus contributes to training. Exclude
     # profiles of dependency build scripts and previous invocations.
     run = dict(env, LLVM_PROFILE_FILE=str(directory / "guest-%m.profraw"))
@@ -55,7 +60,7 @@ def train(tool, env, candidate, directory):
     merged = directory / "guest.profdata"
     subprocess.run([profdata, "merge", "-o", merged, *inputs], check=True)
     use = dict(env, RUSTFLAGS=f"{flags} -C profile-use={merged} -C llvm-args=-split-machine-functions")
-    subprocess.run([tool, "linux-dynamic"], env=use, check=True)
+    subprocess.run([*BUILD, tool], env=use, check=True)
 
 
 def launch_sample(path, option, source):
@@ -113,7 +118,7 @@ def profile(tool, name, settings, extra=(), *, pgo=False):
         with tempfile.TemporaryDirectory(dir=root.resolve()) as tmp:
             train(tool, env, candidate, Path(tmp))
     else:
-        subprocess.run([tool, "linux-dynamic", *extra], env=env, check=True)
+        subprocess.run([*BUILD, tool, *extra], env=env, check=True)
     reference = Path("target/reference/lua-5.5.1/src/lua")
     image = verify(candidate, dependencies(reference))
     subprocess.run([sys.executable, "scripts/compat.py", "--lunox", candidate], check=True)
@@ -145,13 +150,13 @@ if __name__ == "__main__":
     # mold releases do not advertise this flag, so omit only this probe.
     help_text = subprocess.check_output(["mold", "--help"], text=True)
     if "keep-text-section-prefix" in help_text:
-        profile(tool, "split-text", {}, ("-C", "link-arg=-Wl,-z,keep-text-section-prefix"))
+        profile(tool, "split-text", {}, ("-Wl,-z,keep-text-section-prefix",))
     else:
         print("Diagnostic split-text unavailable on this mold version")
     profile(tool, "full-lto", {"LTO": "fat"})
     profile(tool, "compact", {"OPT_LEVEL": "s", "LTO": "fat"})
     profile(tool, "compact-icf", {"OPT_LEVEL": "s", "LTO": "fat"},
-            ("-C", "link-arg=-Wl,--icf=safe"))
+            ("-Wl,--icf=safe",))
     # This comparison is confined to the standalone executable. The C
     # host relies on catch_unwind and must retain unwinding. Compare to
     # compact above to isolate the cost of unwind landing pads on launch.

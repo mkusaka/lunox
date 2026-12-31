@@ -219,7 +219,22 @@ signatures, infer semantic equivalence or authorize publishing.
 
 ### Matched Linux dynamic builds
 
-On x86-64 GNU/Linux with glibc 2.36 or newer, run `ohm linux-dynamic`.
+On x86-64 GNU/Linux with glibc 2.36 or newer, run
+`bash scripts/linux-dynamic.sh ohm`. It writes `target/release/lunox`.
+The script builds the ordinary CLI as a static library and links it behind
+the C main in `c-host/cli.c`. That skips the Rust runtime entry, which reads
+the process's memory map at every start. The matched benchmark measures this
+binary, not the output of `cargo build`. A plain Cargo build has no C code of
+ours and stays supported. The two differ as follows:
+
+- Writing to a closed pipe ends the process with SIGPIPE, as in `lua.c`.
+  The plain binary reports the error and exits with status 1. With
+  `--native-host` both report it.
+- A native stack overflow ends with SIGSEGV at the guard page, as in C Lua.
+  The plain binary prints a message and aborts.
+
+`python3 scripts/entry_cases.py --plain PATH` compares both with C Lua.
+
 The executable uses PIE, packed relative relocations and GCC's compiler
 support archives for unwinding and numeric conversions. It still loads
 libc and libm dynamically. Inspect the interpreter with `readelf -lW`

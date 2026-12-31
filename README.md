@@ -18,7 +18,8 @@ ohm test
 ```
 
 For a standalone x86-64 GNU/Linux executable, `ohm linux-cli` builds
-a static PIE with mold. See the [release guide](docs/release.md) for
+a static PIE with mold. `bash scripts/linux-dynamic.sh ohm` builds
+a dynamically linked one that starts from a small C main. See the [release guide](docs/release.md) for
 the two linking profiles and benchmark controls. The
 [C adapter](docs/c-host.md) uses its own optimized profile.
 

@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Build the release CLI with a C main and the dynamic dependencies of C Lua.
+# GNU/Linux with glibc 2.36 or later. Usage: linux-dynamic.sh [cargo|ohm] [cc flags]
+set -euo pipefail
+cd "$(dirname "$0")/.."
+tool=${1:-cargo}
+shift || true
+out=${CARGO_TARGET_DIR:-target}/release
+"$tool" rustc --locked --release --example cli_entry -- -C symbol-mangling-version=v0
+archive=$out/libcli_entry.a
+cp "$out/examples/libcli_entry.a" "$archive"
+# ThinLTO makes the entry local. Read its actual v0 name and fail on
+# ambiguous input, as in build-host.sh.
+entry=$(nm --defined-only "$archive" 2>/dev/null |
+    awk 'tolower($2) == "t" && $3 ~ /^_R.*15lunox_cli_entry$/ { print $3 }')
+[[ $entry =~ ^_R[a-zA-Z_0-9]+$ ]] || {
+    echo 'Expected one lunox_cli_entry in the static library' >&2
+    exit 1
+}
+objcopy --globalize-symbol="$entry" "$archive"
+# Cargo hard links its own executable to this path.
+rm -f "$out/lunox"
+cc -std=c11 -O2 -Wall -Wextra -Werror -D_GNU_SOURCE "-DLUNOX_ENTRY=\"$entry\"" \
+    -fPIE -pie c-host/cli.c "$archive" -fuse-ld=mold -static-libgcc \
+    -Wl,--as-needed,--gc-sections,--strip-debug,-O1 \
+    -Wl,-z,relro,-z,now,-z,noexecstack,-z,pack-relative-relocs,-z,separate-code \
+    "$@" -lm -o "$out/lunox"
+rm "$archive"

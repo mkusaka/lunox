@@ -154,7 +154,7 @@ def symbol_group(name):
     module = re.search(r"\blunox::(?:vm::)?([a-z_][a-z0-9_]*)::", name)
     if module:
         return module[0].removesuffix("::")
-    for prefix in ("lunox", "std", "core", "alloc", "signal_hook", "signal_hook_registry"):
+    for prefix in ("lunox", "std", "core", "alloc", "signal_hook", "signal_hook_registry", "cli_entry"):
         if name.startswith(prefix + "::"):
             return prefix
     return "other"

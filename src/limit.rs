@@ -1,10 +1,9 @@
 //! The OS limits apply before the child reads source, decodes bytecode,
 //! or initializes the VM. The parent never runs the guest.
 use std::ffi::OsString;
-use std::process::ExitCode;
 
 #[cold]
-pub fn supervise(spec: &str, args: &[OsString]) -> Result<ExitCode, String> {
+pub fn supervise(spec: &str, args: &[OsString]) -> Result<u8, String> {
     let invalid = "expected --limits=MiB,milliseconds with positive integer limits";
     let (memory, wall) = spec.split_once(',').ok_or(invalid)?;
     let bytes = memory
@@ -28,12 +27,12 @@ pub fn supervise(spec: &str, args: &[OsString]) -> Result<ExitCode, String> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn launch(_: u64, _: u32, _: &[OsString]) -> Result<ExitCode, String> {
+fn launch(_: u64, _: u32, _: &[OsString]) -> Result<u8, String> {
     Err("process limits require Linux and util-linux prlimit".into())
 }
 
 #[cfg(target_os = "linux")]
-fn launch(bytes: u64, millis: u32, args: &[OsString]) -> Result<ExitCode, String> {
+fn launch(bytes: u64, millis: u32, args: &[OsString]) -> Result<u8, String> {
     use std::os::unix::process::ExitStatusExt;
     use std::process::Command;
     use std::time::{Duration, Instant};
@@ -53,11 +52,11 @@ fn launch(bytes: u64, millis: u32, args: &[OsString]) -> Result<ExitCode, String
         match child.try_wait() {
             Ok(Some(status)) => {
                 if let Some(code) = status.code() {
-                    return Ok(ExitCode::from(code as u8));
+                    return Ok(code as u8);
                 }
                 let signal = status.signal().unwrap_or(0);
                 eprintln!("lunox: limited worker stopped by signal {signal}");
-                return Ok(ExitCode::from((128 + signal) as u8));
+                return Ok((128 + signal) as u8);
             }
             Ok(None) if start.elapsed() < wall => {
                 let left = wall.saturating_sub(start.elapsed());
@@ -71,7 +70,7 @@ fn launch(bytes: u64, millis: u32, args: &[OsString]) -> Result<ExitCode, String
                     return Err("cannot monitor limited worker".into());
                 }
                 eprintln!("lunox: wall-clock limit exceeded");
-                return Ok(ExitCode::from(124));
+                return Ok(124);
             }
         }
     }

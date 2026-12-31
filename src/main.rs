@@ -192,6 +192,15 @@ fn configure_files(
         lua.enable_cli_writes();
     }
     if let Some(host) = native_host {
+        // Report a lost host as a Lua error. A C main leaves the default
+        // action of SIGPIPE in place, while Rust's own entry ignores it.
+        #[cfg(all(unix, feature = "signals"))]
+        {
+            static BROKEN_PIPE: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            signal_hook::flag::register(signal_hook::consts::SIGPIPE, &BROKEN_PIPE)
+                .map_err(io_error)?;
+        }
         lua.enable_native_host(host)?;
     }
     Ok(())
@@ -267,7 +276,7 @@ struct Options<'a> {
 // A filename or a lone dash terminates option processing immediately.
 // Keep flag parsing, validation and early exits off that launch path.
 #[inline(never)]
-fn parse_options(argv: &[OsString]) -> Result<ControlFlow<ExitCode, Options<'_>>, String> {
+fn parse_options(argv: &[OsString]) -> Result<ControlFlow<u8, Options<'_>>, String> {
     if let Some(spec) = argv
         .get(1)
         .and_then(|arg| arg.to_str())
@@ -333,7 +342,7 @@ fn parse_options(argv: &[OsString]) -> Result<ControlFlow<ExitCode, Options<'_>>
             b"-v" => version = true,
             b"--help" => {
                 println!("{USAGE}");
-                return Ok(ControlFlow::Break(ExitCode::SUCCESS));
+                return Ok(ControlFlow::Break(0));
             }
             b"-E" => ignore_env = true,
             b"-W" => commands.push(Command::Warnings),
@@ -462,7 +471,7 @@ fn run_commands(
     Ok(())
 }
 
-fn run() -> Result<ExitCode, String> {
+fn run() -> Result<u8, String> {
     // Only option processing needs random access to argv. A script
     // or lone dash can consume the OS iterator directly, without a
     // second vector of handles for the rest of the command line.
@@ -522,7 +531,7 @@ fn run() -> Result<ExitCode, String> {
         && commands.iter().all(|cmd| matches!(cmd, Command::Warnings))
     {
         io::stdout().flush().map_err(io_error)?;
-        return Ok(ExitCode::SUCCESS);
+        return Ok(0);
     }
     let mut lua = Lua::new_command();
     if let Some(work) = pattern_work {
@@ -624,10 +633,10 @@ fn run() -> Result<ExitCode, String> {
     let mut stdout = io::stdout().lock();
     let flush = stdout.write_all(&trailing).and_then(|()| stdout.flush());
     if let Some(request) = final_exit.or(exit) {
-        return Ok(ExitCode::from(request.status as u8));
+        return Ok(request.status as u8);
     }
     status.and(flush.map_err(io_error))?;
-    Ok(ExitCode::SUCCESS)
+    Ok(0)
 }
 
 #[cold]
@@ -637,7 +646,7 @@ fn io_error(error: io::Error) -> String {
 }
 
 #[cold]
-fn report_error(message: &str) -> ExitCode {
+fn report_error(message: &str) -> u8 {
     let executable = std::env::args_os().next().unwrap_or_default();
     let program = std::path::Path::new(&executable);
     let program = if program.parent() == Some(std::path::Path::new(".")) {
@@ -646,14 +655,19 @@ fn report_error(message: &str) -> ExitCode {
         "lunox".into()
     };
     eprintln!("{program}: {message}");
-    ExitCode::FAILURE
+    1
 }
 
-fn main() -> ExitCode {
+// examples/cli_entry.rs calls this from a C main.
+pub fn status() -> u8 {
     match run() {
         Ok(status) => status,
         Err(message) => report_error(&message),
     }
+}
+
+pub fn main() -> ExitCode {
+    ExitCode::from(status())
 }
 
 #[cfg(test)]

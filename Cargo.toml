@@ -31,6 +31,11 @@ rustix = { version = "1.1.7", features = ["fs", "pipe", "process"] }
 name = "c_host"
 required-features = ["c-host"]
 
+# The CLI entered from a C main. See scripts/linux-dynamic.sh.
+[[example]]
+name = "cli_entry"
+crate-type = ["staticlib"]
+
 # The C linker selects the Rust VM entry after rustc produces the archive.
 # ThinLTO would discard it before the C consumer participates in the link.
 [profile.c-host]
