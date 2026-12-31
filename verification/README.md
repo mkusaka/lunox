@@ -5204,6 +5204,14 @@ mode switch drains the sweep and forces the next mark to be full, and
 nothing else writes the set. The age counters that choose between minor and
 major cycles are not proved.
 
+A refused allocation must leave the rows the mark reads unchanged. Every
+approval in `Table::prepare_with` and every fallible reservation after it
+precedes the first move of an entry. The Kani harness
+`refused_list_growth_keeps_every_row` checks this for the production
+`ensure_array_size` on a one-element array. Refused insert growth is covered
+by the storage tests only: Kani 0.69.0 fails to compile the `HashMap`
+construction that path reaches.
+
 `finalize` calls its batch through `run_batch`. The registrations run
 from the back of the batch, which is reverse registration order, once
 each. A handler's error does not reach the kernel, so it can neither repeat

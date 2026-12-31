@@ -100,6 +100,24 @@ fn dense_run_stops_at_capacity_or_count() {
     }
 }
 
+// A refusal happens before the list is extended, so the rows the collector
+// traces are the ones it traced before.
+#[cfg(kani)]
+#[kani::proof]
+#[kani::unwind(3)]
+fn refused_list_growth_keeps_every_row() {
+    let row: i64 = kani::any();
+    let mut table = Table::new();
+    table.array.reserve_exact(1);
+    table.array.push(Value::Int(row));
+    table.live = 1;
+    let result = table.ensure_array_size(2, |_, _| Err("denied".into()));
+    assert!(result.is_err());
+    assert!(table.live == 1 && table.sparse.is_empty());
+    assert!(matches!(table.array.as_slice(), [Value::Int(v)] if *v == row));
+    std::mem::forget((table, result));
+}
+
 #[inline]
 fn record_bucket(counts: &mut [usize], slot: usize) {
     let next = counts[slot] + 1;
