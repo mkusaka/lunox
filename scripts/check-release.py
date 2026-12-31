@@ -26,7 +26,7 @@ OPEN = {
         "Allocation refusal in the parser, C call hooks on Lua functions and plain Lua recursion",
     ],
     "vm-refinement": [
-        "Refine source evaluation and compiler output to Lua 5.5.1 semantics",
+        "Refine compiler lowering to Lua 5.5.1 semantics",
         "Compose register dispatch, metamethod calls, effects and errors",
         "Relate suspension, protected calls and native reentry to concrete frames",
         "Prove heap reachability, allocation failure and finalization across transitions",

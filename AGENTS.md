@@ -4,7 +4,7 @@
   Docs write `ohm <command>`. If Ohm is only linked as a rustup toolchain, run `cargo +ohm <command>`.
 - Run the Python scripts with 3.10 or newer. The macOS system Python is too old.
 - Forbid unsafe Rust throughout first-party code. Keep upstream C in the reference test build only.
-- Keep source and register execution consistent. Add regression tests and compare deterministic behavior with Lua 5.5.1. Track divergences and upstream bugs in docs/porting.md.
+- Keep source text and binary chunks consistent. Add regression tests and compare deterministic behavior with Lua 5.5.1. Track divergences and upstream bugs in docs/porting.md.
 - Preserve evidence boundaries between executable tests, bounded checks, model proofs and proofs of the implementation. Re-run relevant checks after optimization.
 - Keep workflow actions pinned to full commit IDs. Run pinact run -u after editing workflows and review the diff.
 - Keep private data, machine-specific paths, generated binaries and local build directories out of commits.
@@ -12,9 +12,8 @@
 ## Orientation
 
 - Source text and binary chunks run in the register VM (`src/bytevm.rs`).
-  `src/codegen.rs` lowers source first. The old tree evaluator (`src/vm.rs`)
-  only runs with the `tree-source` feature and is about to be removed.
-  Do not extend it.
+  `src/codegen.rs` lowers source first. `src/vm.rs` holds the VM state,
+  library dispatch and loading.
 - Native Lua frames that would recurse in Rust are parked on heap frames
   (`src/coroutine.rs`). Depth accounting must match Lua's C call limit.
 - The C ABI is `c-host/` (C facade) plus `src/host_*.rs` (VM thread).

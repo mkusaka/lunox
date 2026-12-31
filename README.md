@@ -90,7 +90,7 @@ See the [proof scope](verification/README.md). Whole-interpreter correctness rem
 The separate `lunoxc` binary emits Lua 5.5 bytecode for supported source
 constructs. The register VM accepts compatible binary chunks. See the
 [porting map](docs/porting.md) and [verification notes](verification/README.md)
-for limitations and open obligations. Qualify both paths on the deployment revision.
+for limitations and open obligations. Qualify text and binary chunks on the deployment revision.
 
 For trusted scripts, the CLI option `--allow-files` enables unrestricted
 file reads through `loadfile`, `dofile` and the Lua module searcher.
