@@ -93,8 +93,6 @@ SHARED = [
     ("gc", "queue", "pop_mark"),
     ("gc", "queue", "defer_value"),
     ("bytevm", "concat", "concat_window"),
-    ("codegen", "assignment", "adjusted_arity"),
-    ("codegen", "assignment", "rewrite_conflict"),
     ("compiler", "prototype", "list_field"),
     ("compiler", "prototype", "binding_space"),
     ("compiler", "prototype", "parser_advance"),
@@ -3916,57 +3914,12 @@ impl HostStrings {
         if len(methods) != 1:
             raise ValueError("expected a single direct captures method")
         rust = dedent(methods[0])
-    if name == "rewrite_conflict":
-        dispatch = """        let (opcode, src) = match target {
-            Place::Local(reg) => (Op::Move, reg),
-            Place::Upvalue(id) => (Op::Getupval, id),
-            _ => return Ok(()),
-        };
-        let mut save = false;
-        for earlier in places {
-            save |= rewrite_conflict(earlier, target, *next);
-        }
-        if save {
-            self.register(*next)?;
-            self.emit(opcode, *next, src, 0)?;
-            *next += 1;
-        }"""
-        bytevm = (ROOT / "src/bytevm.rs").read_text(encoding="utf8")
-        capture = """                Opcode::Getupval => {
-                    let value = self.live_upvalue(r, b)?.borrow().clone();
-                    r.write(a, value)?;
-                }"""
-        if (rust.count(dispatch) != 1
-                or rust.count("self.emit_k(op, a, b, c, false)") != 1
-                or rust.count("frame_size(self.proto.max_stack, dest)") != 1
-                or bytevm.count(capture) != 1
-                or bytevm.count("Opcode::Move => r.write(a, r.read(b)?)?,") != 1):
-            raise ValueError("review shared assignment temporary emission and dispatch")
-    if name == "adjusted_arity":
-        emitter = "".join(rust.split())
+    if name == "metamethod_site":
         registers = "".join((ROOT / "src/bytevm.rs").read_text().split())
         if (registers.count("r.evaluate_visible(operation,Destination::Register(a),&mutself.debug_state,)?") != 2
                 or registers.count("let(pc,limit)=metamethod_site(self.pc,usize::from(self.function.proto.max_stack),pair);") != 1
-                or registers.count("r.evaluate_visible(operation,Destination::Discard,&mutself.debug_state)?") != 1
-                or emitter.count("letarity=adjusted_arity(count,i).ok_or(") != 1
-                or emitter.count("ifself.multiple(expr,base+i,arity)?{returnOk(());}") != 1
-                or emitter.count("self.adjust(values,next,places.len())?;") != 1
-                or emitter.count("for(i,&place)inplaces.iter().enumerate().rev(){") != 2
-                or emitter.count("letvalue=next+i;self.store(place,value)?;") != 1
-                or emitter.count("self.emit(Op::Loadnil,base+exprs.len(),count-exprs.len()-1,0)?;") != 1):
-            raise ValueError("review fixed arity, nil fill or reverse assignment stores")
-    if name == "rewrite_conflict":
-        emitter = "".join(rust.split())
-        chunk = "".join((ROOT / "src/chunk.rs").read_text().split())
-        if (chunk.count("constMAX_SHORT_STRING:usize=40;") != 1
-                or emitter.count("immediate_key(key).map(|i|(Op::Seti,usize::from(i)))") != 1
-                or emitter.count("letliterals=self.literals.get_or_insert_with(||{") != 1
-                or emitter.count("index.insert(Literal::from(v),i);") != 1
-                or emitter.count("*literals.entry(key).or_insert_with(||") != 1
-                or emitter.count("letcheck=ifmatches!(place,Place::Index(..)){") != 1
-                or emitter.count("global(self,&names[i],&mutscratch)?.0") != 1
-                or emitter.count("read(self,temp,check)?;") != 1):
-            raise ValueError("review immediate keys, literal pools and global receiver temporaries")
+                or registers.count("r.evaluate_visible(operation,Destination::Discard,&mutself.debug_state)?") != 1):
+            raise ValueError("review register metamethod destinations")
     if name == "upvalue_replacement":
         access = """            "debug.getupvalue" | "debug.setupvalue" => {
                 let replacement = if name == "debug.setupvalue" {
@@ -5659,6 +5612,18 @@ impl ProtectedHandler {
     if name == "constant_words":
         if rust.count("const SMALL: usize = 8;") != 1:
             raise ValueError("compiler inline literal capacity changed")
+        emitter = "".join(rust.split())
+        chunk = "".join((ROOT / "src/chunk.rs").read_text().split())
+        if (chunk.count("constMAX_SHORT_STRING:usize=40;") != 1
+                or emitter.count("frame_size(self.proto.max_stack,dest)") != 1
+                or emitter.count("immediate_key(key).map(|i|(Op::Seti,usize::from(i)))") != 1
+                or emitter.count("letliterals=self.literals.get_or_insert_with(||{") != 1
+                or emitter.count("index.insert(Literal::from(v),i);") != 1
+                or emitter.count("*literals.entry(key).or_insert_with(||") != 1
+                or emitter.count("letcheck=ifmatches!(place,Place::Index(..)){") != 1
+                or emitter.count("global(self,&names[i],&mutscratch)?.0") != 1
+                or emitter.count("read(self,temp,check)?;") != 1):
+            raise ValueError("review literal pools and global declarations")
     if name == "callback_target":
         resume = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
         direct = """            let thread = self.threads.current;
@@ -8697,19 +8662,10 @@ fn primitive_math_with_mul(
     if any(codegen.count(part) != 1 for part in (
             integer_load, small_operand, pool_load, integer_bx)):
         raise ValueError("review integer literal pool selection")
-    condition_lowering = """    fn condition(&mut self, expr: &Expr) -> Result<usize> {
-        let mut next = self.top;
-        if compare(self, expr, false, next)? {
-            return self.reserve_jump();
-        }
-        let reg = operand(self, expr, &mut next)?;
-        self.emit(Op::Test, reg, 0, 0)?;
-        self.reserve_jump()
-    }"""
     condition_if = """    fn conditional(&mut self, branches: &[(Expr, Block)], fallback: &Block) -> Result<()> {
         let mut ends = Vec::new();
         for (index, (condition, body)) in branches.iter().enumerate() {
-            let skip = self.condition(condition)?;
+            let skip = statement::condition(self, condition)?;
             self.scope(body)?;
             if index + 1 < branches.len() || !fallback.is_empty() {
                 ends.push(self.on_last_line(Self::reserve_jump)?);
@@ -8739,7 +8695,8 @@ fn primitive_math_with_mul(
                     let value = self.live_upvalue(r, b)?.borrow().clone();
                     r.write(a, value)?;
                 }"""
-    if (codegen.count(condition_lowering) != 1 or source.count(comparison_upvalue) != 1
+    if (source.count(comparison_upvalue) != 1
+            or source.count("Opcode::Move => r.write(a, r.read(b)?)?,") != 1
             or codegen.count(condition_if) != 1
             or codegen.count(condition_patch) != 1
             or codegen.count(condition_jump) != 1):

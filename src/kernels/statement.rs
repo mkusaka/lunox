@@ -1,0 +1,553 @@
+//! Kernels proved by verification/fragments/statement.rs.
+// Verus reads kernels as edition 2021, which has no let chains.
+#![allow(clippy::collapsible_if)]
+#[cfg(verus_keep_ghost)]
+use super::*;
+#[cfg(not(verus_keep_ghost))]
+use crate::{
+    chunk::Constant,
+    codegen::{Generator, Result, failure, folded_number},
+    compiler::Expr,
+    kernels::{
+        assignment::{Place, adjusted_arity, rewrite_conflict},
+        expression::{compare, expression, load, local_math, operand, place, read, unparen},
+        operands::short_constant,
+    },
+    opcode::Opcode as Op,
+};
+
+// Emit a test that jumps when the condition is false and return the
+// position of the unpatched jump.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires sane(old(g)@),
+    ensures out.is_ok() ==> grows(old(g)@, final(g)@) && out.unwrap() == final(g)@.code.len() - 1
+        && chooses(old(g)@, final(g)@, meaning(*expr, old(g)@.scope)),
+))]
+pub(crate) fn condition(g: &mut Generator<'_>, expr: &Expr) -> Result<usize> {
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost start = g@; }
+    let mut next = g.top;
+    if compare(g, expr, false, next)? {
+        #[cfg(verus_keep_ghost)]
+        proof_decl! { let ghost test = g@; }
+        let skip = g.reserve_jump()?;
+        #[cfg(verus_keep_ghost)]
+        proof! { compared_choice(start, test, g@, *expr); }
+        return Ok(skip);
+    }
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost begin = g@; }
+    let reg = operand(g, expr, &mut next)?;
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost read = g@; }
+    g.emit(Op::Test, reg, 0, 0)?;
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost test = g@; }
+    let skip = g.reserve_jump()?;
+    #[cfg(verus_keep_ghost)]
+    proof! { tested_choice(start, begin, read, test, g@, *expr, reg as int, next as int); }
+    Ok(skip)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires sane(old(g)@),
+    ensures out.is_ok() ==> stored(old(g)@, final(g)@, place, value as int),
+))]
+pub(crate) fn store(g: &mut Generator<'_>, place: Place, value: usize) -> Result<()> {
+    #[cfg(verus_keep_ghost)]
+    proof! { same(g@); }
+    match place {
+        Place::Local(reg) if reg == value => Ok(()),
+        Place::Local(reg) => g.emit(Op::Move, reg, value, 0),
+        Place::Integer(t, k) => g.emit(Op::Seti, t, k, value),
+        Place::Upvalue(id) => g.emit(Op::Setupval, value, id, 0),
+        Place::Index(t, k) => g.emit(Op::Settable, t, k, value),
+        Place::Field(t, k) => g.emit(Op::Setfield, t, k, value),
+        Place::Upfield(t, k) => g.emit(Op::Settabup, t, k, value),
+    }
+}
+
+// SET* can embed an 8-bit constant index. The key has already been
+// evaluated, so no key temporary is overwritten when C needs a register.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires sane(old(g)@), old(g)@.top <= next,
+    ensures out.is_ok() ==> grows(old(g)@, final(g)@) && forall |p: Place|
+        #[trigger] field_of(op, table, key) == Some(p) && settled(p, next as int)
+            ==> field_stored(old(g)@, final(g)@, p, *value),
+))]
+pub(crate) fn store_field(
+    g: &mut Generator<'_>,
+    op: Op,
+    table: usize,
+    key: usize,
+    value: &Expr,
+    next: usize,
+) -> Result<()> {
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost start = g@; }
+    let literal = match value {
+        Expr::Bytes(s) => Some(Constant::Bytes(s.clone())),
+        Expr::Bool(b) => Some(Constant::Bool(*b)),
+        Expr::Nil => Some(Constant::Nil),
+        _ => folded_number(value),
+    };
+    #[cfg(verus_keep_ghost)]
+    proof! { same(start); }
+    if let Some(literal) = literal {
+        #[cfg(verus_keep_ghost)]
+        proof_decl! { let ghost constant = literal; }
+        #[cfg(verus_keep_ghost)]
+        proof! { literal_constant(*value, constant); }
+        let k = g.constant(literal);
+        #[cfg(verus_keep_ghost)]
+        proof_decl! { let ghost pooled = g@; }
+        if short_constant(k) {
+            g.emit_k(op, table, key, k, true)?;
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                constant_field(start, pooled, g@, op, table, key, *value, constant, k as int);
+            }
+            return Ok(());
+        }
+    }
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost begin = g@; }
+    let mut next = next;
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost low = next as int; }
+    let reg = operand(g, value, &mut next)?;
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost read = g@; }
+    g.emit(op, table, key, reg)?;
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        register_field(start, begin, read, g@, op, table, key, *value, reg as int, low, next as int);
+    }
+    Ok(())
+}
+
+// Evaluate a value list into count registers from base. Extra values
+// are computed and dropped, missing ones are nil.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires sane(old(g)@), old(g)@.top <= base <= 255,
+    ensures out.is_ok() ==> grows(old(g)@, final(g)@)
+        && (count > 0 ==> base + count <= final(g)@.stack)
+        && adjusted(old(g)@, final(g)@, exprs@, base as int, count as int),
+))]
+pub(crate) fn adjust(
+    g: &mut Generator<'_>,
+    exprs: &[Expr],
+    base: usize,
+    count: usize,
+) -> Result<()> {
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost start = g@; }
+    #[cfg(verus_keep_ghost)]
+    proof! { same(start); }
+    if count != 0 {
+        let Some(last) = base.checked_add(count - 1) else {
+            return failure("bytecode operand overflow");
+        };
+        g.register(last)?;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! { no_values(start, g@, exprs@, base as int); }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            i <= exprs.len(), start == old(g)@, sane(start), start.top <= base <= 255,
+            i > 0 ==> base + i <= 255,
+            grows(start, g@), count > 0 ==> base + count <= g@.stack,
+            computed(start, g@, exprs@.take(i as int), base as int),
+        decreases exprs.len() - i,
+    ))]
+    while i < exprs.len() {
+        #[cfg(verus_keep_ghost)]
+        proof_decl! { let ghost before = g@; }
+        if i + 1 == exprs.len() {
+            let Some(arity) = adjusted_arity(count, i) else {
+                return failure("bytecode operand overflow");
+            };
+            if g.multiple(&exprs[i], base + i, arity)? {
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    grown(start, before, g@);
+                    open_values(start, g@, exprs@, base as int, count as int);
+                }
+                return Ok(());
+            }
+        }
+        #[cfg(verus_keep_ghost)]
+        proof_decl! { let ghost begin = g@; }
+        expression(g, &exprs[i], base + i)?;
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            grown(before, begin, g@);
+            grown(start, before, g@);
+            next_value(start, before, begin, g@, exprs@, i as int, base as int);
+        }
+        i += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost listed = g@; }
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(exprs@.take(i as int) =~= exprs@); }
+    if exprs.len() < count {
+        g.emit(Op::Loadnil, base + exprs.len(), count - exprs.len() - 1, 0)?;
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            grown(start, listed, g@);
+            filled(start, listed, g@, exprs@, base as int, count as int);
+        }
+    } else {
+        #[cfg(verus_keep_ghost)]
+        proof! { enough(start, g@, exprs@, base as int, count as int); }
+    }
+    Ok(())
+}
+
+// Match lparser.c's check_conflict. Stores happen in reverse order, so
+// t[i], i = x, y must save i before evaluating the right-hand side.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires sane(old(g)@), old(g)@.top <= *old(next),
+    ensures out.is_ok() ==> *old(next) <= *final(next)
+        && (*final(next) <= 255 || *final(next) == *old(next))
+        && protected(old(g)@, final(g)@, old(places)@, final(places)@, target, *old(next), *final(next)),
+))]
+fn protect(
+    g: &mut Generator<'_>,
+    places: &mut [Place],
+    target: Place,
+    next: &mut usize,
+) -> Result<()> {
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost start = g@; let ghost before = places@; let ghost temp = *next; }
+    #[cfg(verus_keep_ghost)]
+    proof! { same(start); }
+    let (opcode, src) = match target {
+        Place::Local(reg) => (Op::Move, reg),
+        Place::Upvalue(id) => (Op::Getupval, id),
+        _ => return Ok(()),
+    };
+    let mut save = false;
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            i <= places.len(), places.len() == before.len(), *next == temp,
+            forall |j: int| 0 <= j < i ==> rewritten(before[j], #[trigger] places@[j], target, temp),
+            forall |j: int| i <= j < before.len() ==> #[trigger] places@[j] == before[j],
+            save == exists |j: int| 0 <= j < i && #[trigger] conflicts(before[j], target),
+        decreases places.len() - i,
+    ))]
+    while i < places.len() {
+        let conflict = rewrite_conflict(&mut places[i], target, *next);
+        #[cfg(verus_keep_ghost)]
+        proof! { assert(conflict == conflicts(before[i as int], target)); }
+        save |= conflict;
+        i += 1;
+    }
+    if save {
+        g.register(*next)?;
+        #[cfg(verus_keep_ghost)]
+        proof_decl! { let ghost framed = g@; }
+        g.emit(opcode, *next, src, 0)?;
+        #[cfg(verus_keep_ghost)]
+        proof! { grown(start, framed, g@); }
+        *next += 1;
+    } else {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert forall |j: int| 0 <= j < before.len() implies places@[j] == before[j] by {
+                assert(!conflicts(before[j], target));
+            }
+            assert(places@ =~= before);
+        }
+    }
+    Ok(())
+}
+
+// Assign directly to a local when no input can observe the old value.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires sane(old(g)@), dest < old(g)@.top, old(g)@.top <= old(g)@.stack,
+    ensures out.is_ok() ==> grows(old(g)@, final(g)@) && if out.unwrap() {
+        emits(old(g)@, final(g)@, *expr, dest as int, old(g)@.top, true)
+    } else { final(g)@.code == old(g)@.code },
+))]
+fn assign_local(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Result<bool> {
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost start = g@; }
+    #[cfg(verus_keep_ghost)]
+    proof! { same(start); }
+    // A literal cannot observe the old destination or invoke a
+    // metamethod. Load it directly so count hooks see one instruction.
+    // Unary instructions consume a local input before publishing.
+    let direct = match expr {
+        Expr::Nil | Expr::Bool(_) | Expr::Int(_) | Expr::Float(_) | Expr::Bytes(_) => true,
+        Expr::Unary(_, value) => match unparen(value) {
+            Expr::Var(name) => g.local(name).is_some(),
+            _ => false,
+        },
+        _ => false,
+    };
+    if direct {
+        expression(g, expr, dest)?;
+        #[cfg(verus_keep_ghost)]
+        proof! { lowered(start, g@, *expr, dest as int); }
+        return Ok(true);
+    }
+    // Keep any key and base temporaries above the locals, so a
+    // callback can still see the old target.
+    let lookup = match expr {
+        Expr::Var(_) => true,
+        Expr::Index(table, _) => !g.hidden_table(table),
+        _ => false,
+    };
+    if lookup {
+        let mut next = g.top;
+        let source = place(g, expr, &mut next)?;
+        #[cfg(verus_keep_ghost)]
+        proof_decl! { let ghost located = g@; }
+        if let Place::Local(reg) = source {
+            if reg == dest {
+                #[cfg(verus_keep_ghost)]
+                proof! { kept_local(start, g@, *expr, dest as int); }
+                return Ok(true);
+            }
+        }
+        read(g, dest, source)?;
+        #[cfg(verus_keep_ghost)]
+        proof! { loaded_local(start, located, g@, *expr, source, dest as int); }
+        return Ok(true);
+    }
+    if let Some(n) = folded_number(expr) {
+        #[cfg(verus_keep_ghost)]
+        proof_decl! { let ghost literal = n; }
+        load(g, dest, n)?;
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            folded_load(start, start, g@, *expr, literal, dest as int);
+            lowered(start, g@, *expr, dest as int);
+        }
+        return Ok(true);
+    }
+    let done = local_math(g, expr, dest)?;
+    #[cfg(verus_keep_ghost)]
+    proof! { if done { lowered(start, g@, *expr, dest as int); } }
+    Ok(done)
+}
+
+// Resolve every target from the left, then evaluate the values, then
+// store from the right.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires sane(old(g)@), old(g)@.top <= old(g)@.stack,
+    ensures out.is_ok() ==> grows(old(g)@, final(g)@)
+        && performs(old(g)@, final(g)@, assignment(targets@, values@, old(g)@.scope)),
+))]
+pub(crate) fn assign(g: &mut Generator<'_>, targets: &[Expr], values: &[Expr]) -> Result<()> {
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost start = g@; }
+    #[cfg(verus_keep_ghost)]
+    proof! { same(start); }
+    if targets.len() == 1 && values.len() == 1 {
+        if let Expr::Var(name) = &targets[0] {
+            if let Some(dest) = g.local(name) {
+                #[cfg(verus_keep_ghost)]
+                proof! { slot_below(start, name@); }
+                if assign_local(g, &values[0], dest)? {
+                    #[cfg(verus_keep_ghost)]
+                    proof! { local_assigned(start, g@, targets@, values@, dest as int); }
+                    return Ok(());
+                }
+            }
+        }
+    }
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost begin = g@; }
+    let mut next = g.top;
+    let mut places: Vec<Place> = Vec::with_capacity(targets.len());
+    #[cfg(verus_keep_ghost)]
+    proof! { no_targets(start, begin, targets@); }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            i <= targets.len(), start == old(g)@, sane(start), start.top <= next <= 255,
+            grows(start, g@),
+            located(start, g@, targets@.take(i as int), places@, next as int),
+        decreases targets.len() - i,
+    ))]
+    while i < targets.len() {
+        #[cfg(verus_keep_ghost)]
+        proof_decl! {
+            let ghost before = g@;
+            let ghost earlier = places@;
+            let ghost low = next as int;
+        }
+        let target = place(g, &targets[i], &mut next)?;
+        #[cfg(verus_keep_ghost)]
+        proof_decl! { let ghost found = g@; let ghost temp = next; }
+        protect(g, &mut places, target, &mut next)?;
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            next_target(start, before, found, g@, targets@, i as int, earlier, places@, target, low, temp, next);
+        }
+        places.push(target);
+        i += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost found = g@; }
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(targets@.take(i as int) =~= targets@); }
+    assign_places(g, &places, values, next)?;
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        grown(start, found, g@);
+        all_assigned(start, found, g@, targets@, values@, places@, next as int);
+    }
+    Ok(())
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires sane(old(g)@), old(g)@.top <= next <= 255, apart(places@, old(g)@.top),
+        forall |j: int| 0 <= j < places@.len() ==> settled(#[trigger] places@[j], next as int),
+    ensures out.is_ok() ==> grows(old(g)@, final(g)@)
+        && fills(old(g)@, final(g)@, places@, values@),
+))]
+fn assign_places(
+    g: &mut Generator<'_>,
+    places: &[Place],
+    values: &[Expr],
+    next: usize,
+) -> Result<()> {
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost start = g@; }
+    let count = places.len();
+    // The final local value is read before the first store, even when
+    // another target aliases that register. Earlier values need copies.
+    let mut direct = None;
+    if count > 0 && values.len() == count {
+        if let Expr::Var(name) = &values[count - 1] {
+            direct = g.local(name);
+        }
+    }
+    if direct.is_none() && count == 1 && values.len() == 1 {
+        let table = match places[0] {
+            Place::Index(t, key) => Some((Op::Settable, t, key)),
+            Place::Integer(t, key) => Some((Op::Seti, t, key)),
+            Place::Field(t, key) => Some((Op::Setfield, t, key)),
+            Place::Upfield(t, key) => Some((Op::Settabup, t, key)),
+            _ => None,
+        };
+        if let Some((op, t, key)) = table {
+            store_field(g, op, t, key, &values[0], next)?;
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(field_of(op, t, key) == Some(places@[0]));
+                one_field(start, g@, places@, values@);
+            }
+            return Ok(());
+        }
+    }
+    let mut i = count;
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        let ghost srcs = sources(next as int, count as int, direct);
+        let ghost mut ready = start;
+    }
+    if let Some(reg) = direct {
+        adjust(g, &values[..count - 1], next, count - 1)?;
+        #[cfg(verus_keep_ghost)]
+        proof! { ready = g@; slot_below(start, values@[count - 1]->Var_0@); }
+        i -= 1;
+        store(g, places[i], reg)?;
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            last_local(start, ready, values@, next as int, count as int, reg);
+            first_store(ready, g@, places@, srcs);
+            grown(start, ready, g@);
+        }
+    } else {
+        // Keep every table and key temporary below the value list.
+        adjust(g, values, next, count)?;
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            ready = g@;
+            listed(start, g@, values@, next as int, count as int);
+            no_stores(g@, places@, srcs);
+            same(g@);
+        }
+    }
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            i <= count, count == places.len(), start == old(g)@, sane(g@), sane(start), start.top <= next <= 255, grows(start, g@),
+            i > 0 ==> next + i <= 255, srcs == sources(next as int, count as int, direct), direct.is_some() ==> i < count,
+            apart(places@, start.top), valued(start, ready, values@, srcs, next as int), grows(start, ready), grows(ready, g@),
+            stores_down(ready, g@, places@, srcs, i as int),
+        decreases i,
+    ))]
+    while i > 0 {
+        i -= 1;
+        #[cfg(verus_keep_ghost)]
+        proof_decl! { let ghost before = g@; }
+        store(g, places[i], next + i)?;
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            next_store(ready, before, g@, places@, srcs, i as int);
+            grown(ready, before, g@);
+            grown(start, before, g@);
+        }
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! { stored_all(start, ready, g@, places@, values@, srcs, next as int); }
+    Ok(())
+}
+
+// Evaluate the values before any of the new names is in scope.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires sane(old(g)@), old(g)@.top <= old(g)@.stack,
+    ensures out.is_ok() && close.is_none() ==> scoped(old(g)@, final(g)@, names@)
+        && performs(old(g)@, final(g)@, declaration(names@, exprs@, old(g)@.scope)),
+))]
+pub(crate) fn local_declaration(
+    g: &mut Generator<'_>,
+    names: &[String],
+    exprs: &[Expr],
+    close: Option<usize>,
+) -> Result<()> {
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost start = g@; }
+    let base = g.top;
+    adjust(g, exprs, base, names.len())?;
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost ready = g@; }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            i <= names.len(), names.len() > 0 ==> base + names.len() <= ready.stack,
+            sane(ready), grows(start, ready), start.top == base,
+            declared(ready, g@, names@.take(i as int)), g.top == base + i,
+        decreases names.len() - i,
+    ))]
+    while i < names.len() {
+        #[cfg(verus_keep_ghost)]
+        proof_decl! { let ghost before = g@; }
+        g.locals.push((names[i].clone(), g.top));
+        g.top += 1;
+        #[cfg(verus_keep_ghost)]
+        proof! { next_name(ready, before, g@, names@, i as int); }
+        i += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(names@.take(i as int) =~= names@);
+        all_declared(start, ready, g@, names@, exprs@);
+    }
+    g.begin_locals();
+    if let Some(index) = close {
+        if index >= names.len() {
+            return failure("invalid to-be-closed local index");
+        }
+        g.inside_closing_scope = true;
+        g.emit(Op::Tbc, base + index, 0, 0)?;
+    }
+    Ok(())
+}

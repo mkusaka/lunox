@@ -792,7 +792,9 @@ fn captured_table(g: &mut Generator<'_>, table: &Expr) -> Option<usize> {
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires sane(old(g)@), old(g)@.top <= *old(next), k < old(g)@.constants.len(),
         old(g)@.constants[k as int] is Bytes,
+        match source { TableSource::Register(reg) => reg < *old(next), _ => true },
     ensures out.is_ok() ==> grows(old(g)@, final(g)@) && *old(next) <= *final(next) && !(out.unwrap() is Local)
+        && settled(out.unwrap(), *final(next) as int) && (*final(next) <= 255 || *final(next) == *old(next))
         && field_place(old(g)@, final(g)@, source, k as int, out.unwrap(), *old(next) as int),
 ))]
 fn string_field(
@@ -844,6 +846,8 @@ fn string_field(
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires sane(old(g)@), old(g)@.top <= *old(next),
     ensures out.is_ok() ==> grows(old(g)@, final(g)@) && *old(next) <= *final(next)
+        && settled(out.unwrap().0, *final(next) as int) && !(out.unwrap().0 is Local)
+        && (*final(next) <= 255 || *final(next) == *old(next))
         && locates(old(g)@.code.len() as int, final(g)@, named(name@, old(g)@.scope), out.unwrap().0,
             *old(next) as int),
 ))]
@@ -864,7 +868,7 @@ pub(crate) fn global(
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost bound = g@; }
     #[cfg(verus_keep_ghost)]
-    proof! { if source is Register { same(start); } }
+    proof! { if source is Register { same(start); slot_below(start, "_ENV"@); } }
     let k = g.name_constant(name);
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost ready = g@; }
@@ -884,6 +888,8 @@ pub(crate) fn global(
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires sane(old(g)@), old(g)@.top <= *old(next),
     ensures out.is_ok() ==> grows(old(g)@, final(g)@) && *old(next) <= *final(next)
+        && settled(out.unwrap(), *final(next) as int) && homed(out.unwrap(), old(g)@.top)
+        && (*final(next) <= 255 || *final(next) == *old(next))
         && locates(old(g)@.code.len() as int, final(g)@, target(*expr, old(g)@.scope), out.unwrap(),
             *old(next) as int),
     decreases expr, 0int,
@@ -895,7 +901,7 @@ pub(crate) fn place(g: &mut Generator<'_>, expr: &Expr, next: &mut usize) -> Res
         Expr::Var(name) => {
             if let Some(reg) = g.local(name) {
                 #[cfg(verus_keep_ghost)]
-                proof! { local_place(start, *expr, reg as int, lo); }
+                proof! { local_place(start, *expr, reg as int, lo); slot_below(start, name@); }
                 return Ok(Place::Local(reg));
             }
             if let Some(id) = g.upvalue(name) {

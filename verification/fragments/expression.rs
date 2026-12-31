@@ -2117,6 +2117,18 @@ pub(crate) closed spec fn denotes(x: Ctx, cells: Seq<Value>, p: Place, r: Ref) -
     }
 }
 
+// The registers of a place stay below the next free one, and a named
+// local is active.
+pub(crate) closed spec fn settled(p: Place, next: int) -> bool {
+    match p {
+        Place::Index(t, k) => t < next && k < next,
+        Place::Integer(t, _) | Place::Field(t, _) => t < next,
+        _ => true,
+    }
+}
+
+pub(crate) closed spec fn homed(p: Place, top: int) -> bool { match p { Place::Local(r) => r < top, _ => true } }
+
 pub(crate) closed spec fn moved(x: Ctx, code: Seq<u32>, c: Snapshot, d: Snapshot, pc: int, lo: int) -> bool {
     reaches(x.l, code, c, d) && d.3 == pc && frame(x, c.0, d.0, lo, 0, false) && d.1 == c.1 && d.2 == c.2
 }
@@ -2734,7 +2746,7 @@ verus! {
 // The emitter as the shared functions see it.
 pub(crate) enum Op {
     Move, Loadi, Loadf, Loadnil, Loadtrue, Loadfalse, Getupval, Gettabup, Gettable, Geti, Getfield,
-    Unm, Bnot, Not, Len, Concat, Test, Testset,
+    Unm, Bnot, Not, Len, Concat, Test, Testset, Setupval, Settabup, Settable, Seti, Setfield, Tbc,
 }
 
 impl Op {
@@ -2744,6 +2756,7 @@ impl Op {
             Op::Getupval => 9, Op::Gettabup => 11, Op::Gettable => 12, Op::Geti => 13, Op::Getfield => 14,
             Op::Unm => 49, Op::Bnot => 50, Op::Not => 51, Op::Len => 52, Op::Concat => 53,
             Op::Test => 66, Op::Testset => 67,
+            Op::Setupval => 10, Op::Settabup => 15, Op::Settable => 16, Op::Seti => 17, Op::Setfield => 18, Op::Tbc => 55,
         }
     }
 
@@ -2755,6 +2768,7 @@ impl Op {
             Op::Getupval => 9, Op::Gettabup => 11, Op::Gettable => 12, Op::Geti => 13, Op::Getfield => 14,
             Op::Unm => 49, Op::Bnot => 50, Op::Not => 51, Op::Len => 52, Op::Concat => 53,
             Op::Test => 66, Op::Testset => 67,
+            Op::Setupval => 10, Op::Settabup => 15, Op::Settable => 16, Op::Seti => 17, Op::Setfield => 18, Op::Tbc => 55,
         }
     }
 }
@@ -2762,6 +2776,7 @@ impl Op {
 pub(crate) struct Generator<'a> {
     code: Vec<u32>, constants: Vec<Constant>, captured: Vec<String>, outer: Vec<String>,
     locals: Vec<(String, usize)>, vararg: Option<String>, fixed: usize, top: usize, stack: u8, line: &'a u32,
+    inside_closing_scope: bool,
 }
 
 impl View for Generator<'_> {
@@ -3044,12 +3059,33 @@ impl Generator<'_> {
             && from <= old(self)@.code.len(),
     { Err(()) }
 
+    // Debug slots do not change the trace.
+    fn begin_locals(&mut self) ensures final(self)@ == old(self)@ {}
+
     // Line records do not change the trace.
     fn move_to_line(&mut self, line: u32) ensures final(self)@ == old(self)@ {}
 
     // Not modeled: these only promise to append code in the same scope.
     fn varargs(&mut self, dest: usize, count: usize) -> (out: Result<()>)
         requires sane(old(self)@), ensures out.is_ok() ==> grows(old(self)@, final(self)@), { Ok(()) }
+    fn multiple(&mut self, expr: &Expr, base: usize, count: usize) -> (out: Result<bool>)
+        requires sane(old(self)@),
+        ensures out.is_ok() ==> if out.unwrap() {
+            grows(old(self)@, final(self)@) && (*expr is Call || *expr is Method || *expr is Vararg)
+        } else { final(self)@ == old(self)@ },
+    {
+        match expr {
+            Expr::Call(..) | Expr::Method(..) => self.call(expr, base, count)?,
+            Expr::Vararg => {
+                self.register(base)?;
+                let ghost framed = self@;
+                self.varargs(base, count)?;
+                proof { grown(old(self)@, framed, self@); }
+            }
+            _ => { return Ok(false); }
+        }
+        Ok(true)
+    }
     fn emit_vararg_lookup(&mut self, dest: usize) -> (out: Result<()>)
         requires sane(old(self)@), ensures out.is_ok() ==> grows(old(self)@, final(self)@), { Ok(()) }
     fn constructor(&mut self, fields: &Vec<(Option<Expr>, Expr)>, dest: usize) -> (out: Result<()>)
@@ -3099,3 +3135,6 @@ fn small_number(value: &Constant) -> (out: Option<(i64, bool)>)
 #[path = "../../src/kernels/expression.rs"]
 mod kernels;
 pub(crate) use kernels::*;
+
+#[path = "statement.rs"]
+mod statement;

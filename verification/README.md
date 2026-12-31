@@ -2355,6 +2355,28 @@ on the methods in `codegen.rs`. They are not checked against them. The
 checker pins the text of instruction emission, jump patching, constant
 loads and folding. The others rest on tests.
 
+### Statement lowering
+
+[statement.rs](../src/kernels/statement.rs) holds conditions, stores, value
+lists, assignments and local declarations.
+[Its contracts](fragments/statement.rs) extend the expression theorem from
+a value to a new store.
+
+- `condition` continues after its reserved jump when the expression is
+  true and goes where that jump is finally patched to when it is false.
+- `adjust` leaves the first values in consecutive registers, fills with
+  nil and still evaluates values without a target.
+- `assign` resolves every target from the left, evaluates the values and
+  stores from the right. `protect` copies a local or upvalue that an
+  earlier target reads, so later stores do not move that target. A last
+  value that is a local is read in place before the first store.
+- `local_declaration` brings the names into scope after their values.
+
+The theorem assumes that distinct captures of one function name distinct
+cells, which only `debug.upvaluejoin` can break. A trailing call or vararg
+has no value in the source semantics. Bodies of conditionals and loops,
+to-be-closed locals and returns are outside these contracts.
+
 ## Diagnostic stack
 
 Three Kani harnesses in `src/test_stack.rs` call the implementation used
@@ -4342,8 +4364,8 @@ interrupted reverse store loop. For any selected destination the first
 matching index in the completed suffix wins, or its original value
 survives. The model assumes evaluated scalar prefixes, tail results
 and resolved targets. It treats nil as zero and excludes callback
-writes to other locations. Source guards check the emitted store loops
-and nil fill. The regression fixture covers mutable earlier results,
+writes to other locations. The [statement kernel](#statement-lowering)
+emits the store loops and nil fill. The regression fixture covers mutable earlier results,
 weak collection, parenthesized calls and failing setters.
 
 `edited_store` projects one setter edit onto any adjusted RHS slot.
@@ -4354,7 +4376,7 @@ debugger layouts and the ordering of complex expression temporaries are
 outside the proof.
 
 `integer_key` checks the exact signed range and index used by SETI and
-GETI. A guard checks store lowering.
+GETI. A guard checks the key selection of constructors.
 The proof takes the already-folded integer as input. A regression retains
 a separate temporary for a numerically equal floating-point key.
 
@@ -4373,8 +4395,8 @@ the table register, key register or both and leaves constant operands
 untouched. An upvalue conflict redirects the table to a saved register
 while preserving its string key. A loop model derives that
 all affected earlier targets share one temporary and request a copy
-exactly when some operand conflicts. The checker guards the compiler
-iteration and emission sites.
+exactly when some operand conflicts. The [statement
+kernel](#statement-lowering) proves the compiler iteration and emission.
 
 The `issue` model uses the checked `frame_size` helper and ABC encoder.
 It handles no-copy, register or operand overflow, and a single emitted

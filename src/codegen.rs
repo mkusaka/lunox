@@ -2,16 +2,16 @@
 //! Each expression owns its destination register and all higher temporaries.
 use crate::chunk::{Constant, MAX_SHORT_STRING, Proto, Upvalue};
 use crate::compiler::{Block, Expr, FunctionLines, Stmt};
-use crate::kernels::assignment::{Place, adjusted_arity, rewrite_conflict};
+use crate::kernels::assignment::Place;
 pub(crate) use crate::kernels::constants::can_emit_self;
 use crate::kernels::constants::constant_words;
 use crate::kernels::environment::child_environment;
 use crate::kernels::expression::{
-    compare, expression, fallthrough_operand, global, immediate_key, literal_truth, load,
-    local_math, operand, place, read, unparen,
+    expression, fallthrough_operand, global, immediate_key, literal_truth, operand, read, unparen,
 };
 use crate::kernels::operands::{frame_size, short_constant};
 use crate::kernels::sequence::{captures_stack, has_closer, specialize_code};
+use crate::kernels::statement::{self, adjust, assign, local_declaration, store, store_field};
 use crate::kernels::upvalues::{child_upvalue, resolve_parent, upvalue_slot};
 use crate::opcode::{Instruction, Opcode as Op};
 use std::collections::HashSet;
@@ -314,10 +314,10 @@ pub(crate) struct Generator<'a> {
     last_line: u32,
     labels: Vec<std::collections::HashMap<String, Label>>,
     proto: Proto,
-    top: usize,
-    locals: Vec<(String, usize)>,
+    pub(crate) top: usize,
+    pub(crate) locals: Vec<(String, usize)>,
     exits: Vec<usize>,
-    inside_closing_scope: bool,
+    pub(crate) inside_closing_scope: bool,
     captured: Vec<String>,
     outer: HashSet<String>,
 }
@@ -373,7 +373,7 @@ impl Generator<'_> {
         self.previous_line = self.line;
     }
 
-    fn begin_locals(&mut self) {
+    pub(crate) fn begin_locals(&mut self) {
         if self.lines.is_none() {
             return;
         }
@@ -661,16 +661,6 @@ impl Generator<'_> {
         Ok(child.finish())
     }
 
-    fn condition(&mut self, expr: &Expr) -> Result<usize> {
-        let mut next = self.top;
-        if compare(self, expr, false, next)? {
-            return self.reserve_jump();
-        }
-        let reg = operand(self, expr, &mut next)?;
-        self.emit(Op::Test, reg, 0, 0)?;
-        self.reserve_jump()
-    }
-
     #[cold]
     fn open_labels(&mut self, body: &Block, repeat: bool) -> Result<()> {
         // Labels at the end of a block are outside its locals, except
@@ -849,138 +839,15 @@ impl Generator<'_> {
         Ok(())
     }
 
-    // Match lparser.c's check_conflict. Stores happen in reverse order, so
-    // t[i], i = x, y must save i before evaluating the right-hand side.
-    fn protect(&mut self, places: &mut [Place], target: Place, next: &mut usize) -> Result<()> {
-        let (opcode, src) = match target {
-            Place::Local(reg) => (Op::Move, reg),
-            Place::Upvalue(id) => (Op::Getupval, id),
-            _ => return Ok(()),
-        };
-        let mut save = false;
-        for earlier in places {
-            save |= rewrite_conflict(earlier, target, *next);
-        }
-        if save {
-            self.register(*next)?;
-            self.emit(opcode, *next, src, 0)?;
-            *next += 1;
-        }
-        Ok(())
-    }
-
-    // Keep target resolution and conflict handling outside the dispatch
-    // loop shared by all statements, including call-only function bodies.
-    #[inline(never)]
-    fn assign(&mut self, targets: &[Expr], values: &[Expr]) -> Result<()> {
-        let mut next = self.top;
-        if let ([Expr::Var(name)], [expr]) = (targets, values)
-            && let Some(dest) = self.local(name)
-        {
-            // A literal cannot observe the old destination or invoke a
-            // metamethod. Load it directly so count hooks see one instruction.
-            if matches!(
-                expr,
-                Expr::Nil | Expr::Bool(_) | Expr::Int(_) | Expr::Float(_) | Expr::Bytes(_)
-            ) {
-                return expression(self, expr, dest);
-            }
-            // Unary and lookup instructions consume all inputs before
-            // publishing the result. Keep any key/base temporaries above
-            // the locals, so a callback can still see the old target.
-            if let Expr::Unary(_, value) = expr
-                && let Expr::Var(name) = unparen(value)
-                && self.local(name).is_some()
-            {
-                return expression(self, expr, dest);
-            }
-            let vararg_lookup = matches!(expr, Expr::Index(table, _) if self.hidden_table(table));
-            if matches!(expr, Expr::Var(_) | Expr::Index(..)) && !vararg_lookup {
-                let source = place(self, expr, &mut next)?;
-                if matches!(source, Place::Local(reg) if reg == dest) {
-                    return Ok(());
-                }
-                return read(self, dest, source);
-            }
-            if let Some(n) = folded_number(expr) {
-                return load(self, dest, n);
-            }
-            if local_math(self, expr, dest)? {
-                return Ok(());
-            }
-        }
-        // With one destination no earlier operand needs protection.
-        // Use the same RHS adjustment and store order for both paths.
-        if let [expr] = targets {
-            let place = place(self, expr, &mut next)?;
-            return self.assign_places(&[place], values, next);
-        }
-        let mut places = Vec::with_capacity(targets.len());
-        for expr in targets {
-            let place = place(self, expr, &mut next)?;
-            self.protect(&mut places, place, &mut next)?;
-            places.push(place);
-        }
-        self.assign_places(&places, values, next)
-    }
-
-    fn assign_places(&mut self, places: &[Place], values: &[Expr], next: usize) -> Result<()> {
-        // The final local RHS is read before the first store, even when
-        // another LHS aliases that register. Earlier values need snapshots.
-        if values.len() == places.len()
-            && let Some((Expr::Var(name), earlier)) = values.split_last()
-            && let Some(reg) = self.local(name)
-        {
-            let (&place, places) = places.split_last().ok_or("missing assignment target")?;
-            self.adjust(earlier, next, earlier.len())?;
-            self.store(place, reg)?;
-            for (i, &place) in places.iter().enumerate().rev() {
-                self.store(place, next + i)?;
-            }
-            return Ok(());
-        }
-        if let ([place], [expr]) = (places, values) {
-            let table = match *place {
-                Place::Index(t, key) => Some((Op::Settable, t, key)),
-                Place::Integer(t, key) => Some((Op::Seti, t, key)),
-                Place::Field(t, key) => Some((Op::Setfield, t, key)),
-                Place::Upfield(t, key) => Some((Op::Settabup, t, key)),
-                _ => None,
-            };
-            if let Some((op, t, key)) = table {
-                return self.store_field(op, t, key, expr, next);
-            }
-        }
-        // Keep every table/key temporary below the entire RHS result list.
-        self.adjust(values, next, places.len())?;
-        for (i, &place) in places.iter().enumerate().rev() {
-            let value = next + i;
-            self.store(place, value)?;
-        }
-        Ok(())
-    }
-
-    fn store(&mut self, place: Place, value: usize) -> Result<()> {
-        match place {
-            Place::Local(reg) if reg == value => Ok(()),
-            Place::Local(reg) => self.emit(Op::Move, reg, value, 0),
-            Place::Integer(t, k) => self.emit(Op::Seti, t, k, value),
-            Place::Upvalue(id) => self.emit(Op::Setupval, value, id, 0),
-            Place::Index(t, k) => self.emit(Op::Settable, t, k, value),
-            Place::Field(t, k) => self.emit(Op::Setfield, t, k, value),
-            Place::Upfield(t, k) => self.emit(Op::Settabup, t, k, value),
-        }
-    }
-
     fn statement(&mut self, stmt: &Stmt) -> Result<()> {
         match stmt {
             Stmt::Global(names, exprs) => self.global_declaration(names, exprs),
-            Stmt::Local(names, exprs) => self.local_declaration(names, exprs, None),
+            Stmt::Local(names, exprs) => local_declaration(self, names, exprs, None),
             Stmt::CloseLocal(names, exprs, index) => {
-                self.local_declaration(names, exprs, Some(*index))
+                local_declaration(self, names, exprs, Some(*index))
             }
             Stmt::LocalFunction(name, expr) => self.local_function(name, expr),
-            Stmt::Assign(targets, values) => self.assign(targets, values),
+            Stmt::Assign(targets, values) => assign(self, targets, values),
             Stmt::Return(exprs) => self.return_statement(exprs),
             Stmt::Call(expr) => self.call(expr, self.top, 1),
             Stmt::Do(body) => self.scope(body),
@@ -1012,7 +879,7 @@ impl Generator<'_> {
         for name in names {
             globals.push(global(self, name, &mut next)?);
         }
-        self.adjust(exprs, next, names.len())?;
+        adjust(self, exprs, next, names.len())?;
         for (i, (place, key)) in globals.into_iter().enumerate().rev() {
             // checkglobal builds a fresh access after the RHS. A long
             // captured key has separate GETUPVALs for its check and store.
@@ -1030,30 +897,7 @@ impl Generator<'_> {
             self.proto
                 .code
                 .push(bx(crate::opcode::Opcode::Errnnil, temp, name_index)?);
-            self.store(place, next + i)?;
-        }
-        Ok(())
-    }
-
-    fn local_declaration(
-        &mut self,
-        names: &[String],
-        exprs: &[Expr],
-        close: Option<usize>,
-    ) -> Result<()> {
-        let base = self.top;
-        self.adjust(exprs, base, names.len())?;
-        for name in names {
-            self.locals.push((name.clone(), self.top));
-            self.top += 1;
-        }
-        self.begin_locals();
-        if let Some(index) = close {
-            if index >= names.len() {
-                return Err("invalid to-be-closed local index".into());
-            }
-            self.inside_closing_scope = true;
-            self.emit(Op::Tbc, base + index, 0, 0)?;
+            store(self, place, next + i)?;
         }
         Ok(())
     }
@@ -1095,7 +939,7 @@ impl Generator<'_> {
     fn conditional(&mut self, branches: &[(Expr, Block)], fallback: &Block) -> Result<()> {
         let mut ends = Vec::new();
         for (index, (condition, body)) in branches.iter().enumerate() {
-            let skip = self.condition(condition)?;
+            let skip = statement::condition(self, condition)?;
             self.scope(body)?;
             if index + 1 < branches.len() || !fallback.is_empty() {
                 ends.push(self.on_last_line(Self::reserve_jump)?);
@@ -1154,7 +998,7 @@ impl Generator<'_> {
         let skip = if literal_truth(condition) == Some(true) {
             None
         } else {
-            Some(self.condition(condition)?)
+            Some(statement::condition(self, condition)?)
         };
         let first_child = self.proto.protos.len();
         let body_start = self.proto.code.len();
@@ -1260,7 +1104,7 @@ impl Generator<'_> {
         let base = self.top;
         let outer = self.exits.len();
         let nlocals = self.locals.len();
-        self.adjust(values, base, 4)?;
+        adjust(self, values, base, 4)?;
         self.register(base + 2 + names.len().max(3))?;
         self.top = base + 3 + names.len();
         for (i, name) in names.iter().enumerate() {
@@ -1299,25 +1143,6 @@ impl Generator<'_> {
         Ok(exprs.len() + 1)
     }
 
-    fn adjust(&mut self, exprs: &[Expr], base: usize, count: usize) -> Result<()> {
-        if count != 0 {
-            self.register(base + count - 1)?;
-        }
-        for (i, expr) in exprs.iter().enumerate() {
-            if i + 1 == exprs.len() {
-                let arity = adjusted_arity(count, i).ok_or("bytecode operand overflow")?;
-                if self.multiple(expr, base + i, arity)? {
-                    return Ok(());
-                }
-            }
-            expression(self, expr, base + i)?;
-        }
-        if exprs.len() < count {
-            self.emit(Op::Loadnil, base + exprs.len(), count - exprs.len() - 1, 0)?;
-        }
-        Ok(())
-    }
-
     pub(crate) fn concat(&mut self, parts: &[Expr], dest: usize) -> Result<()> {
         if parts.len() < 2 {
             return Err("invalid concatenation".into());
@@ -1334,7 +1159,7 @@ impl Generator<'_> {
         self.emit_k(Op::Vararg, dest, reg, count, table)
     }
 
-    fn multiple(&mut self, expr: &Expr, base: usize, count: usize) -> Result<bool> {
+    pub(crate) fn multiple(&mut self, expr: &Expr, base: usize, count: usize) -> Result<bool> {
         match expr {
             Expr::Call(..) | Expr::Method(..) => self.call(expr, base, count)?,
             Expr::Vararg => {
@@ -1514,33 +1339,6 @@ impl Generator<'_> {
         immediate_key(key).map(|i| (Op::Seti, usize::from(i)))
     }
 
-    // SET* can embed an 8-bit constant index. The key has already been
-    // evaluated, so no key temporary is overwritten when C needs a register.
-    fn store_field(
-        &mut self,
-        op: Op,
-        table: usize,
-        key: usize,
-        value: &Expr,
-        next: usize,
-    ) -> Result<()> {
-        let literal = match value {
-            Expr::Bytes(s) => Some(Constant::Bytes(s.clone())),
-            Expr::Bool(b) => Some(Constant::Bool(*b)),
-            Expr::Nil => Some(Constant::Nil),
-            _ => folded_number(value),
-        };
-        if let Some(literal) = literal {
-            let k = self.constant(literal);
-            if short_constant(k) {
-                return self.emit_k(op, table, key, k, true);
-            }
-        }
-        let mut next = next;
-        let reg = operand(self, value, &mut next)?;
-        self.emit(op, table, key, reg)
-    }
-
     pub(crate) fn constructor(
         &mut self,
         fields: &[(Option<Expr>, Expr)],
@@ -1563,11 +1361,11 @@ impl Generator<'_> {
             let next = dest + 1 + pending;
             if let Some(key) = key {
                 if let Some((store, index)) = self.key_operand(key) {
-                    self.store_field(store, dest, index, value, next)?;
+                    store_field(self, store, dest, index, value, next)?;
                 } else {
                     let mut next = next;
                     let index = operand(self, key, &mut next)?;
-                    self.store_field(Op::Settable, dest, index, value, next)?;
+                    store_field(self, Op::Settable, dest, index, value, next)?;
                 }
             } else if i + 1 == fields.len() && self.multiple(value, next, 0)? {
                 // Publishing open results continues on the final call
@@ -3074,7 +2872,10 @@ print(obj:sum(1),get():sum(2),obj:abcdefghijklmnopqrstuvwxyz0123456789abcdef(3),
             (usize::MAX, usize::MAX, Some(1)),
             (usize::MAX, 0, None),
         ] {
-            assert_eq!(adjusted_arity(total, prefix), encoded);
+            assert_eq!(
+                crate::kernels::assignment::adjusted_arity(total, prefix),
+                encoded
+            );
         }
         let source = include_bytes!("../tests/lua/assignment-order.lua");
         crate::Lua::new().run(source)?;

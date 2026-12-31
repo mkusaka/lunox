@@ -61,6 +61,7 @@ pub(crate) mod register;
 pub(crate) mod retry;
 pub(crate) mod selection;
 pub(crate) mod sequence;
+pub(crate) mod statement;
 pub(crate) mod string_batch;
 pub(crate) mod table_move;
 pub(crate) mod table_sort;
