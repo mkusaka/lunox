@@ -416,19 +416,51 @@ impl DebugState {
         None
     }
 
-    pub(super) fn trace_protected(&self, mut visit: impl FnMut(&Value)) {
+    // The single visitor for running and parked threads. debug.setlocal
+    // can put an object in any native slot, so no frame is exempt.
+    pub(super) fn trace(&self, mut visit: impl FnMut(&Value)) {
+        let Self {
+            #[cfg(feature = "c-host")]
+                call_peak: _,
+            #[cfg(feature = "c-host")]
+                call_base: _,
+            hook_enabled: _,
+            hook_token: _,
+            hook_mask: _,
+            hook_count: _,
+            mask: _,
+            count: _,
+            remaining: _,
+            busy: _,
+            yieldable_hook: _,
+            parked_nonyieldable: _,
+            hook_yield: _,
+            native_yield: _,
+            stack,
+            // Prototypes and names only.
+            sites: _,
+            locals,
+            // One shared empty list.
+            empty_bindings: _,
+            // Restored to rooted frames before a handler can run.
+            failed: _,
+            failed_at: _,
+            retry_depth: _,
+            guards: _,
+            // Its cells are in the root scope of the hook.
+            hook_window: _,
+            hook_vararg,
+            overflow_site: _,
+            argument_bytes: _,
+        } = self;
         // Between the call hook and parameter binding the handoff owns
         // this value. Afterwards only the live slot should keep it alive.
-        if let Some((_, value)) = &self.hook_vararg {
+        if let Some((_, value)) = hook_vararg {
             visit(value);
         }
-        for (function, frame) in self.stack.iter().zip(&self.locals) {
-            frame.trace_original(&mut visit);
-            if matches!(function, Value::Native("pcall" | "xpcall")) {
-                for (_, slot) in frame.bindings.iter() {
-                    visit(&slot.borrow());
-                }
-            }
+        stack.iter().for_each(&mut visit);
+        for frame in locals {
+            frame.trace(&mut visit);
         }
     }
 

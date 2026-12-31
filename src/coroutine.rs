@@ -341,6 +341,7 @@ impl Threads {
         }
     }
 
+    #[cfg(feature = "c-host")]
     pub(super) fn unwinding(&self) -> bool {
         !self.unwound.is_empty()
     }
@@ -479,20 +480,7 @@ impl Threads {
             values.iter().for_each(&mut visit);
         }
         if let Some(debug) = self.debug.get(&id) {
-            // A suspended native test closure exposes its argument slots
-            // through debug.getlocal and debug.setlocal.
-            // Every frame of a failed thread stays inspectable.
-            let first = match self.states.get(&id) {
-                Some(State::Failed(..)) => 0,
-                _ => debug.locals.len().saturating_sub(1),
-            };
-            for frame in &debug.locals[first..] {
-                frame.trace_caller(&mut visit);
-            }
-            debug.trace_protected(&mut visit);
-            for value in &debug.stack {
-                visit(value);
-            }
+            debug.trace(&mut visit);
         }
         let stack = match self.states.get(&id) {
             Some(State::New(f)) => return visit(f),

@@ -2191,24 +2191,6 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
             }
         }
     }"""
-        debug_groups = """    pub(super) fn trace_protected(&self, mut visit: impl FnMut(&Value)) {
-        // Between the call hook and parameter binding the handoff owns
-        // this value. Afterwards only the live slot should keep it alive.
-        if let Some((_, value)) = &self.hook_vararg {
-            visit(value);
-        }
-        for (function, frame) in self.stack.iter().zip(&self.locals) {
-            frame.trace_original(&mut visit);
-            if matches!(function, Value::Native("pcall" | "xpcall")) {
-                for (_, slot) in frame.bindings.iter() {
-                    visit(&slot.borrow());
-                }
-            }
-        }
-    }"""
-        debugger = (ROOT / "src/debug.rs").read_text(encoding="utf8")
-        if debugger.count(debug_groups) != 1:
-            raise ValueError("review debugger roots and protected call snapshots")
         register_hidden = """        self.hidden_fixed = (function.proto.flags & 1 != 0).then_some(function.proto.num_params);
         self.extra = extra.filter(|_| function.proto.flags & 1 != 0).cloned();"""
         if any(locals_source.count(part) != 1 for part in (host_slots, register_hidden)):
@@ -3068,14 +3050,8 @@ impl HostStrings {
             queue.extend(Object::from_value(&slot.borrow()));
         }
         queue.extend(self.pending_error.as_ref().and_then(Object::from_value));
-        queue.extend(self.debug_state.stack.iter().filter_map(Object::from_value));
         self.debug_state
-            .trace_protected(|value| queue.extend(Object::from_value(value)));
-        if self.threads.unwinding() {
-            for frame in &self.debug_state.locals {
-                frame.trace_caller(&mut |value| queue.extend(Object::from_value(value)));
-            }
-        }
+            .trace(|value| queue.extend(Object::from_value(value)));
         queue.push(Object::Table(0));
         queue.extend(
             self.primitive_metatables
@@ -3354,17 +3330,7 @@ impl HostStrings {
             values.iter().for_each(&mut visit);
         }
         if let Some(debug) = self.debug.get(&id) {
-            let first = match self.states.get(&id) {
-                Some(State::Failed(..)) => 0,
-                _ => debug.locals.len().saturating_sub(1),
-            };
-            for frame in &debug.locals[first..] {
-                frame.trace_caller(&mut visit);
-            }
-            debug.trace_protected(&mut visit);
-            for value in &debug.stack {
-                visit(value);
-            }
+            debug.trace(&mut visit);
         }
         let stack = match self.states.get(&id) {
             Some(State::New(f)) => return visit(f),
@@ -3381,16 +3347,6 @@ impl HostStrings {
     }"""
         if re.sub(r"(?m)^ *//[^\n]*\n", "", coroutine).count(trace) != 1:
             raise ValueError("thread slot or activation trace changed")
-        caller_trace = """    pub(super) fn trace_caller(&self, visit: &mut impl FnMut(&Value)) {
-        for (_, slot) in self.bindings.iter() {
-            visit(&slot.borrow());
-        }
-        if let Some(extra) = &self.extra {
-            extra.borrow().iter().for_each(visit);
-        }
-    }"""
-        if (ROOT / "src/locals.rs").read_text(encoding="utf8").count(caller_trace) != 1:
-            raise ValueError("restored native caller slot or vararg trace changed")
         thread_filter = """    pub(super) fn retain(&mut self, mut live: impl FnMut(usize) -> bool) {
         self.states.retain(|id, _| live(*id));
         self.debug.retain(|id, _| live(*id));
@@ -3474,17 +3430,10 @@ impl HostStrings {
         if rust.count(call) != 1:
             raise ValueError("closure binding inputs changed")
     if name == "hidden_offset":
-        original = """    pub(super) fn enter_hidden(&mut self, count: usize) {
+        hidden = """    pub(super) fn enter_hidden(&mut self, count: usize) {
         self.hidden_fixed = u8::try_from(count).ok();
-    }
-
-    pub(super) fn trace_original(&self, visit: &mut impl FnMut(&Value)) {
-        if let Some(slots) = &self.original {
-            slots.iter().for_each(visit);
-        }
-    }
-
-    #[cfg(feature = "c-host")]
+    }"""
+        original = """    #[cfg(feature = "c-host")]
     pub(super) fn original_function<'a>(&'a self, function: &'a Value) -> &'a Value {
         self.original.as_ref().map_or(function, |slots| &slots[0])
     }
@@ -3529,8 +3478,7 @@ impl HostStrings {
         ))
     }"""
         debugger = (ROOT / "src/debug.rs").read_text(encoding="utf8")
-        if (rust.count(original) != 1
-                or debugger.count("for (function, frame) in self.stack.iter().zip(&self.locals) {\n            frame.trace_original(&mut visit);") != 1
+        if (rust.count(hidden) != 1 or rust.count(original) != 1
                 or debugger.count("let saved_extra = hidden_arguments.then(|| {\n            frame.enter_hidden(count);") != 1):
             raise ValueError("review relocated vararg slot aliases and roots")
     if name == "temporary":
@@ -5095,7 +5043,7 @@ impl ProtectedHandler {
         code = (ROOT / "src/bytevm.rs").read_text()
         if code.count("match self.debug_state.take_hook_vararg()") != 1:
             raise ValueError("review named vararg handoff to execution")
-        pending = """        if let Some((_, value)) = &self.hook_vararg {
+        pending = """        if let Some((_, value)) = hook_vararg {
             visit(value);
         }"""
         publish = """            let value = slot.borrow().clone();

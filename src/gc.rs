@@ -1751,14 +1751,8 @@ impl Lua {
             queue.extend(Object::from_value(&slot.borrow()));
         }
         queue.extend(self.pending_error.as_ref().and_then(Object::from_value));
-        queue.extend(self.debug_state.stack.iter().filter_map(Object::from_value));
         self.debug_state
-            .trace_protected(|value| queue.extend(Object::from_value(value)));
-        if self.threads.unwinding() {
-            for frame in &self.debug_state.locals {
-                frame.trace_caller(&mut |value| queue.extend(Object::from_value(value)));
-            }
-        }
+            .trace(|value| queue.extend(Object::from_value(value)));
         queue.push(Object::Table(0));
         queue.extend(
             self.primitive_metatables
