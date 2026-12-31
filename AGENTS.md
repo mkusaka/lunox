@@ -69,8 +69,11 @@ address space. Run that file natively.
 
 - Prefer Kani on the production function, or a pure kernel shared by the
   runtime and Verus. Both check code that runs.
-- `check_proof_bodies.py` compares text. A pinned call site proves nothing
-  about behavior and breaks on every refactor. Do not add one where a
+- Put new pure kernels in `src/kernels/`. The runtime and Verus compile the
+  same file there, with contracts the normal build erases. See the top of
+  `verification/README.md`.
+- `check_proof_bodies.py` still compares text for the kernels that could not
+  move. A pinned call site proves nothing about behavior and breaks on every refactor. Do not add one where a
   kernel or an executable test can cover the property.
 - State what a new theorem adds to an `OPEN` entry. Skip models that
   do not bring one closer to closing.
