@@ -23,7 +23,7 @@ use crate::kernels::host_budget::{callback_starts, sweep_batches, sweep_pause};
 #[cfg(test)]
 use crate::kernels::queue::pop_mark;
 use crate::kernels::reachability::{
-    Lane, admit_function, admit_rows, collect, propagate, run_batch, seed, survives,
+    Lane, admit_function, admit_rows, age, collect, propagate, run_batch, seed, survives,
     sweep_list_dense, sweep_list_sparse, sweep_slice,
 };
 use crate::kernels::string_batch::{charge_count, percent_ceiling, step_quota};
@@ -238,11 +238,8 @@ impl Collectable for Trace<'_> {
         // Tenure only ordinary live objects, never temporary resurrection roots.
         lua.collector
             .finish_mark(self.full, self.minor, marked.len());
-        if !self.full && lua.collector.mode == Mode::Generational {
-            lua.collector.old.clone_from(marked);
-        } else {
-            lua.collector.old.clear();
-        }
+        let kept = !self.full && lua.collector.mode == Mode::Generational;
+        age(&mut lua.collector.old, kept.then_some(marked));
     }
 
     // Queue all unreachable finalizable objects together. A strong link
@@ -1506,7 +1503,7 @@ impl Lua {
                 };
                 if previous != mode {
                     self.sweep(usize::MAX);
-                    self.collector.old.clear();
+                    age(&mut self.collector.old, None);
                     self.collector.major = true;
                     self.collector.mode = mode;
                     #[cfg(feature = "c-host")]

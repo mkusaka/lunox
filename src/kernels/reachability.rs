@@ -587,6 +587,23 @@ pub(crate) fn sweep_list_dense<M: Marks>(
     }
 }
 
+/// The only write of the old set: a mark ages its marks, and a full cycle or
+/// a mode switch empties it.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    ensures
+        marked is Some ==> final(old_set)@==marked->0@,
+        marked is None ==> final(old_set)@==Set::<Object>::empty(),
+))]
+pub(crate) fn age(old_set: &mut BTreeSet<Object>, marked: Option<&BTreeSet<Object>>) {
+    #[cfg(verus_keep_ghost)]
+    proof! { broadcast use vstd::std_specs::btree::group_btree_axioms; }
+    match marked {
+        Some(marked) => *old_set = marked.clone(),
+        None => old_set.clear(),
+    }
+}
+
 /// Releases objects from the back of the sweep list while budget remains.
 #[inline]
 #[allow(clippy::while_let_loop)]

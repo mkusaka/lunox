@@ -363,6 +363,56 @@ proof fn grown_not_listed(tables:usize,functions:usize,excluded:Set<Object>)
     victims_exact(tables,excluded,tables+functions);
 }
 
+// What `age` leaves in the old set lies in the marks. The list built from a
+// superset of them holds none of it, and no slice of that list releases it.
+proof fn old_not_swept(tables:usize,arena:usize,free_tables:Seq<usize>,free_functions:Seq<usize>,
+                       first:Set<Object>,marks:Set<Object>,old_set:Set<Object>,left:int)
+    requires
+        tables<=arena,
+        old_set==first || old_set==Set::<Object>::empty(),
+        first.subset_of(marks),
+    ensures ({
+        let work=victims(tables,excluded(free_tables,free_functions,Seq::empty()).union(marks),
+                         arena as int);
+        0<=left<=work.len() ==> forall |x:Object| #[trigger] old_set.contains(x)
+            ==> !work.contains(x) && !work.take(left).contains(x) && !work.skip(left).contains(x)
+    }),
+{
+    let out=excluded(free_tables,free_functions,Seq::empty()).union(marks);
+    let work=victims(tables,out,arena as int);
+    victims_exact(tables,out,arena as int);
+    if 0<=left<=work.len() {
+        assert forall |x:Object| #[trigger] old_set.contains(x)
+            implies !work.contains(x) && !work.take(left).contains(x) && !work.skip(left).contains(x) by {
+            assert(first.contains(x));
+            assert(marks.contains(x));
+            assert(out.contains(x));
+            assert(!work.contains(x));
+            if work.take(left).contains(x) {
+                let j=work.take(left).index_of(x);
+                assert(work[j]==x);
+            }
+            if work.skip(left).contains(x) {
+                let j=work.skip(left).index_of(x);
+                assert(work[left+j]==x);
+            }
+        }
+    }
+}
+
+// A minor mark keeps everything the old set held, so consecutive minor
+// cycles only grow it.
+proof fn minor_keeps_old<H:Graph>(h:&H,first:Set<Object>)
+    requires forall |x:Object| #[trigger] first.contains(x)==reachable(graph(h,roots(h))).contains(x),
+    ensures h.lane_roots(Lane::Tenured).subset_of(ISet::new(|x:Object| first.contains(x))),
+{
+    reachable_least(graph(h,roots(h)));
+    assert forall |x:Object| #[trigger] h.lane_roots(Lane::Tenured).contains(x)
+        implies first.contains(x) by {
+        assert(roots(h).contains(x));
+    }
+}
+
 // The list that either builder makes on an empty one is apart from the
 // free lists.
 proof fn listed_apart(tables:usize,arena:usize,free_tables:Seq<usize>,free_functions:Seq<usize>,

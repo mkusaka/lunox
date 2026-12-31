@@ -3147,11 +3147,8 @@ impl HostStrings {
         let lua = &mut *self.lua;
         lua.collector
             .finish_mark(self.full, self.minor, marked.len());
-        if !self.full && lua.collector.mode == Mode::Generational {
-            lua.collector.old.clone_from(marked);
-        } else {
-            lua.collector.old.clear();
-        }
+        let kept = !self.full && lua.collector.mode == Mode::Generational;
+        age(&mut lua.collector.old, kept.then_some(marked));
     }""", """    fn take_registrations(&mut self, marked: &BTreeSet<Object>) -> Option<Vec<usize>> {
         let order = &mut self.lua.finalizers.order;
         let unchanged = matches!(

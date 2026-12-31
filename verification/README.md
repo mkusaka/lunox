@@ -5195,6 +5195,15 @@ list of its kind without touching the work list. The C host also moves a
 dead suffix to the end of the list before the first slice. That reordering
 and the drain before a mode switch are not proved.
 
+Every write of the old set goes through `age`, from `tenure` and from a mode
+switch: it leaves the marks or nothing. `old_not_swept` shows that a list
+built from a superset of those marks holds no old object, so no slice
+releases one. `minor_keeps_old` shows that a minor mark keeps the whole old
+set. Assumed: `Lane::Tenured` reports the old set only in a minor cycle, a
+mode switch drains the sweep and forces the next mark to be full, and
+nothing else writes the set. The age counters that choose between minor and
+major cycles are not proved.
+
 `finalize` calls its batch through `run_batch`. The registrations run
 from the back of the batch, which is reverse registration order, once
 each. A handler's error does not reach the kernel, so it can neither repeat
