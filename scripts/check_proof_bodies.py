@@ -5215,7 +5215,7 @@ impl HostStrings {
             raise ValueError("review declaration start cutoff and inactive local rank")
         register_name = """    pub(super) fn register_name<'a>(
         &'a self,
-        functions: &'a super::HashMap<usize, super::Rc<super::bytevm::ByteFn>>,
+        functions: &'a super::DeferredMap<usize, super::Rc<super::bytevm::ByteFn>>,
         level: usize,
         index: usize,
     ) -> Option<&'a [u8]> {
@@ -8664,10 +8664,10 @@ fn publish_integer(cell: &Slot, value: i64) {
         rust = rust.replace("fn forget_wrapper(&mut self, id: usize) {",
                             "fn forget_wrapper(&mut self, id: usize) -> () {")
         vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
-        fields = ("metatables: std::cell::LazyCell<HashMap<usize, usize>>,", "callbacks: HashMap<usize, Callback>,",
-                  "callback_slots: HashMap<usize, Vec<Slot>>,", "api_closures: HashMap<usize, bool>,",
-                  "byte_functions: HashMap<usize, Rc<bytevm::ByteFn>>,")
-        if ("wrappers: HashMap<usize, usize>," not in rust
+        fields = ("metatables: std::cell::LazyCell<HashMap<usize, usize>>,", "callbacks: DeferredMap<usize, Callback>,",
+                  "callback_slots: DeferredMap<usize, Vec<Slot>>,", "api_closures: DeferredMap<usize, bool>,",
+                  "byte_functions: DeferredMap<usize, Rc<bytevm::ByteFn>>,")
+        if ("wrappers: DeferredMap<usize, usize>," not in rust
                 or any(vm.count(field) != 1 for field in fields)):
             raise ValueError("review sweep metadata projection")
         gc = (ROOT / "src/gc.rs").read_text(encoding="utf8")
