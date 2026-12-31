@@ -1,6 +1,7 @@
 //! Lua arithmetic events 6..=17 map in order to ADD..=SHR (34..=45).
 //! Each register instruction is followed by its MMBIN (46) fallback.
 //! The verifier checks the two words and the unchanged code prefix.
+#[cfg(test)]
 pub(super) use crate::kernels::loop_words::loop_words;
 pub(super) use crate::kernels::lowering::ending_binding;
 #[cfg(test)]

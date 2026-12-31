@@ -1,6 +1,8 @@
 //! Statements over the expression semantics: conditions, stores, value
 //! lists, assignments with their conflicts and local declarations.
 use super::*;
+use crate::loop_words::loop_words;
+use super::byte;
 use crate::places::{adjusted_arity, key, overwritten, rewrite_conflict, rewritten, table};
 
 verus! {
@@ -2028,34 +2030,29 @@ pub(crate) closed spec fn renamed(a: Gen, b: Gen, locals: Seq<(String, usize)>) 
     b == (Gen { scope: Scope { locals: locals, ..a.scope }, ..a })
 }
 
-// The locals a loop declared end with it.
-proof fn dropped_locals(a: Gen, inner: Gen, closed: Gen, named: Seq<(String, usize)>, b: Gen)
+// Ending the locals from top on keeps the bindings the statement found.
+proof fn same_prefix(outer: Seq<(String, usize)>, before: Seq<(String, usize)>, named: Seq<(String, usize)>, top: int)
     requires
-        sane(a), entered(a, inner), closed.scope == inner.scope, sane(closed), a.stack <= closed.stack,
-        a.outer == closed.outer, a.code.len() <= closed.code.len(), closed.exits == a.exits,
-        forall |i: int| 0 <= i < a.code.len() ==> #[trigger] closed.code[i] == a.code[i],
-        prefix(a.constants, closed.constants), prefix(a.captured, closed.captured),
-        named.len() == closed.scope.locals.len(),
+        prefix(outer, before), before.len() == named.len(),
+        forall |i: int| 0 <= i < outer.len() ==> #[trigger] outer[i].1 < top,
         forall |i: int| 0 <= i < named.len() ==> {
-            &&& #[trigger] named[i].1 == closed.scope.locals[i].1
-            &&& closed.scope.locals[i].1 < a.top ==> named[i] == closed.scope.locals[i]
+            &&& #[trigger] named[i].1 == before[i].1
+            &&& before[i].1 < top ==> named[i] == before[i]
         },
-        b == (Gen { top: a.top, scope: Scope { locals: named.take(a.scope.locals.len() as int), ..closed.scope }, ..closed }),
-    ensures widened(a, b),
+    ensures named.take(outer.len() as int) =~= outer,
 {
-    assert forall |i: int| 0 <= i < a.scope.locals.len() implies
-        #[trigger] b.scope.locals[i] == a.scope.locals[i] by {
-        assert(a.scope.locals[i].1 < a.top);
-        assert(inner.scope.locals[i] == a.scope.locals[i]);
-        assert(named[i].1 == closed.scope.locals[i].1);
+    assert forall |i: int| 0 <= i < outer.len() implies #[trigger] named[i] == outer[i] by {
+        assert(before[i] == outer[i]);
+        assert(outer[i].1 < top);
+        assert(named[i].1 == before[i].1);
     }
-    assert(b.scope.locals =~= a.scope.locals);
 }
 
 impl Generator<'_> {
     pub(crate) fn child_count(&self) -> usize { 0 }
     pub(crate) fn closer_since(&self, start: usize) -> bool { false }
     pub(crate) fn captures_since(&self, first: usize) -> bool { false }
+    pub(crate) fn captures_register(&self, first: usize, reg: usize) -> bool { false }
     // Line records do not change the trace.
     pub(crate) fn enter_last_line(&mut self) -> (line: u32) ensures final(self)@ == old(self)@ { 0 }
     pub(crate) fn leave_line(&mut self, line: u32) ensures final(self)@ == old(self)@ {}

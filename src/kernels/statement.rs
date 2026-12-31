@@ -10,10 +10,11 @@ use crate::{
     compiler::{Block, Expr, Stmt},
     kernels::{
         assignment::{Place, adjusted_arity, rewrite_conflict},
-        emitter::jump,
+        emitter::{byte, jump},
         expression::{
             compare, expression, literal_truth, load, local_math, operand, place, read, unparen,
         },
+        loop_words::loop_words,
         operands::short_constant,
     },
     opcode::Opcode as Op,
@@ -1043,18 +1044,175 @@ pub(crate) fn repeat_loop(g: &mut Generator<'_>, body: &Block, until: &Expr) -> 
     }
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost closed = g@; }
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(closed.scope.locals == g.locals@); }
     g.end_locals(base);
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost named = g.locals@; }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(named.len() == closed.scope.locals.len());
+        assert forall |i: int| 0 <= i < named.len() implies
+            #[trigger] named[i].1 == closed.scope.locals[i].1 by {}
+        assert forall |i: int| 0 <= i < named.len() && closed.scope.locals[i].1 < base implies
+            #[trigger] named[i] == closed.scope.locals[i] by { assert(named[i].1 == closed.scope.locals[i].1); }
+    }
     g.locals.truncate(locals);
     g.top = base;
     g.inside_closing_scope = previous;
     #[cfg(verus_keep_ghost)]
     proof! {
-        assert(closed.exits =~= start.exits);
-        dropped_locals(start, inner, closed, named, g@);
-        assert(g@.scope == start.scope);
+        same_prefix(start.scope.locals, closed.scope.locals, named, base as int);
+        assert(g@.scope.locals =~= start.scope.locals);
         assert(g@ == outside(start, closed));
+    }
+    Ok(())
+}
+
+// A numeric for: init, limit and step in the three registers from base, the
+// last of which is the loop variable. The breaks land behind FORLOOP.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires sane(old(g)@), old(g)@.top <= 255,
+    ensures out.is_ok() ==> widened(old(g)@, final(g)@) && final(g)@.exits == old(g)@.exits,
+))]
+#[inline(never)]
+#[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)]
+pub(crate) fn numeric_loop(
+    g: &mut Generator<'_>,
+    name: &str,
+    first: &Expr,
+    last: &Expr,
+    step: &Expr,
+    body: &Block,
+) -> Result<()> {
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost start = g@; }
+    let base = g.top;
+    let outer = g.exits.len();
+    expression(g, first, base)?;
+    expression(g, last, base + 1)?;
+    expression(g, step, base + 2)?;
+    g.top += 3;
+    g.locals.push((name.to_string(), base + 2));
+    let pc = g.reserve_jump()?;
+    let first_child = g.child_count();
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost prepared = g@; }
+    scope(g, body)?;
+    if g.captures_register(first_child, base + 2) {
+        g.emit(Op::Close, base + 2, 0, 0)?;
+    }
+    let (header, back) = match loop_words(byte(base)?, pc, g.position(), false) {
+        Some(words) => words,
+        None => return failure("bytecode index out of range"),
+    };
+    g.proto.code[pc] = header;
+    g.proto.code.push(back);
+    g.top = base;
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost ended = g@; }
+    g.end_locals(base);
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost named = g.locals@; }
+    g.locals.pop();
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost words = g@; }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert forall |j: int| outer <= j < words.exits.len() implies
+            #[trigger] words.exits[j] < words.code.len() by {}
+    }
+    if g.exits.len() > outer {
+        g.finish_loop(outer)?;
+        g.emit(Op::Close, base, 0, 0)?;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(g@.exits =~= start.exits);
+        same_prefix(start.scope.locals, ended.scope.locals, named, base as int);
+        assert(g@.scope.locals =~= start.scope.locals);
+    }
+    Ok(())
+}
+
+// A generic for: iterator, state, control and closing value in the four
+// registers from base, the loop variables above them.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires sane(old(g)@), old(g)@.top <= 255,
+    ensures out.is_ok() ==> widened(old(g)@, final(g)@) && final(g)@.exits == old(g)@.exits,
+))]
+#[inline(never)]
+#[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)]
+pub(crate) fn generic_loop(
+    g: &mut Generator<'_>,
+    names: &[String],
+    values: &[Expr],
+    body: &Block,
+) -> Result<()> {
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost start = g@; }
+    let base = g.top;
+    let outer = g.exits.len();
+    let locals = g.locals.len();
+    adjust(g, values, base, 4)?;
+    g.register(base.saturating_add(2).saturating_add(if names.len() > 3 {
+        names.len()
+    } else {
+        3
+    }))?;
+    g.top = base + 3 + names.len();
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            i <= names.len(), base + 3 + names.len() <= 260, g.top == base + 3 + names.len(), locals == start.scope.locals.len(),
+            g@ == (Gen { scope: g@.scope, ..g@ }), g.locals@.len() == locals + i,
+            sane(g@), grows(Gen { top: g@.top, scope: g@.scope, ..start }, g@),
+            prefix(start.scope.locals, g@.scope.locals),
+        decreases names.len() - i,
+    ))]
+    while i < names.len() {
+        g.locals.push((names[i].clone(), base + 3 + i));
+        i += 1;
+    }
+    let prep = g.reserve_jump()?;
+    let previous = g.inside_closing_scope;
+    g.inside_closing_scope = true;
+    let first_child = g.child_count();
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost prepared = g@; }
+    scope(g, body)?;
+    g.inside_closing_scope = previous;
+    if g.captures_since(first_child) {
+        g.emit(Op::Close, base + 3, 0, 0)?;
+    }
+    let (header, back) = match loop_words(byte(base)?, prep, g.position(), true) {
+        Some(words) => words,
+        None => return failure("bytecode index out of range"),
+    };
+    g.proto.code[prep] = header;
+    g.emit(Op::Tforcall, base, 0, names.len())?;
+    g.proto.code.push(back);
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost words = g@; }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert forall |j: int| outer <= j < words.exits.len() implies
+            #[trigger] words.exits[j] < words.code.len() by {}
+    }
+    g.finish_loop(outer)?;
+    g.emit(Op::Close, base, 0, 0)?;
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost ended = g@; }
+    g.end_locals(base);
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost named = g.locals@; }
+    g.locals.truncate(locals);
+    g.top = base;
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(g@.exits =~= start.exits);
+        same_prefix(start.scope.locals, ended.scope.locals, named, base as int);
+        assert(g@.scope.locals =~= start.scope.locals);
     }
     Ok(())
 }
