@@ -1297,7 +1297,7 @@ impl Lua {
     }
 
     fn guest_table(&mut self) -> Result<usize> {
-        self.test_table_alloc(size_of::<TableSlot>())?;
+        self.test_table_alloc(test_memory::TABLE_BYTES)?;
         self.allocate_guest_slot()
     }
 
