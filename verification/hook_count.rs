@@ -211,18 +211,6 @@ verus! {
 }
 
 verus! {
-    // A source hook lazily creates spare cells only on the first miss.
-    // The caller appends the saved registry table after that padding.
-    fn hook_gap(registers: u8, live: usize) -> (gap: usize)
-        ensures
-            gap <= u8::MAX, gap<usize::MAX,
-            live+gap==if registers>live { registers as int } else { live as int },
-    {
-        // START RUST
-        usize::from(registers).saturating_sub(live)
-        // END RUST
-    }
-
     fn hook_cell(stack: usize, level: usize, depth: usize, live: usize, index: usize) -> (cell: Option<usize>)
         ensures
             cell.is_some() == (level+depth==stack && live<=index),

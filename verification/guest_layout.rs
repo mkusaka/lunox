@@ -1267,8 +1267,7 @@ spec fn closures(src:Seq<Vec<u64>>,h:Seq<u64>,n:nat) -> (Seq<u64>,int)
     }
 }
 
-// Run first on resolved closure locals and again on bytecode captures.
-// A shared ordered set carries the charged environment and earlier rows.
+// Run on bytecode captures. A shared ordered set carries the charged environment and earlier rows.
 fn charge_closures(seen:&mut BTreeSet<u64>,rows:&[Vec<u64>],Ghost(h):Ghost<Seq<u64>>) -> (out:u128)
     requires
         usize::MAX<=u64::MAX,rows.len()<=288230376151711744int,

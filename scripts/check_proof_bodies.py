@@ -87,7 +87,6 @@ KERNELS = [
     ("debug", "hook_count", "take_named"),
     ("debug", "hook_count", "transfer_status"),
     ("locals", "hook_count", "edit_local"),
-    ("locals", "hook_count", "hook_gap"),
     ("locals", "hook_count", "hook_cell"),
     ("debug", "hook_count", "hook_flags"),
     ("storage", "deferred", "compact_sparse"),
@@ -179,11 +178,8 @@ KERNELS = [
     ("chunk", "varint", "extend_group"),
     ("chunk", "varint", "read_groups"),
     ("io", "varint", "decimal_step"),
-    ("integer_body", "host_resume", "batch_products"),
-    ("integer_body", "host_resume", "resume_index"),
     ("lowering", "fragments/lowering", "ending_binding"),
     ("lowering", "fragments/lowering", "local_slot"),
-    ("codegen", "fragments/lowering", "capture_position"),
     ("lowering", "fragments/lowering", "emit_register"),
     ("storage", "migration", "migration_slot"),
     ("table_growth", "migration", "sparse_remainder"),
@@ -204,17 +200,11 @@ KERNELS = [
     ("locals", "selection", "extra_index"),
     ("locals", "selection", "extra_count_key"),
     ("vm", "selection", "vararg_space"),
-    ("vm", "selection", "vararg_width"),
     ("vm", "selection", "vararg_count"),
     ("vm", "selection", "selector_prefix"),
-    ("vm", "assignment", "assignment_conflict"),
-    ("vm", "assignment", "push_pending"),
     ("compiler", "assignment", "integer_key"),
     ("compiler", "assignment", "key_falls_through"),
-    ("vm", "assignment", "save_environment"),
-    ("vm", "assignment", "global_start"),
     ("codegen", "assignment", "short_constant"),
-    ("vm", "assignment", "vararg_width"),
     ("codegen", "assignment", "adjusted_arity"),
     ("codegen", "assignment", "rewrite_conflict"),
     ("codegen", "assignment", "frame_size"),
@@ -289,8 +279,6 @@ KERNELS = [
     ("bytevm", "fragments/fallback", "arithmetic_operands"),
     ("ops", "register", "shift"),
     ("stdlib", "string_batch", "repeat_overflow"),
-    ("string_call", "string_batch", "transform_batch"),
-    ("string_call", "string_batch", "transform_needed"),
     ("table", "unpack", "unpack_offset"),
     ("table", "table_move", "move_count"),
     ("table", "table_move", "sequence_position"),
@@ -505,43 +493,6 @@ def check(module, model, name):
         end = rust.index("enum Retry {", start)
         if dedent(verus[verus.index("    #[derive(Clone, Copy)]"):verus.index("    spec fn selected(")]) != rust[start:end]:
             raise ValueError("review pattern capture representation")
-    if name == "resume_index":
-        identity = """fn identity_batch(index: i64, remaining: u64) -> Option<(usize, i64, u64)> {
-    let n = remaining.checked_sub(1)? % 1024 + 1;
-    Some((n as usize, index.wrapping_add(n as i64), remaining - n))
-}"""
-        fixed = """fn batch_bounds(remaining: u64) -> (u64, Option<u64>) {
-    const BATCH: u64 = 1024;
-    (remaining.min(BATCH - 1) + 1, remaining.checked_sub(BATCH))
-}"""
-        if rust.count(identity) != 1 or rust.count(fixed) != 1:
-            raise ValueError("review the fixed batch and residual polling schedules in loop_visits.smt2")
-        poll = """fn poll(vm: &mut Lua, _control: &mut Control, _left: u64) -> super::Result<bool> {
-    vm.tick()?;
-    #[cfg(feature = "c-host")]
-    if vm.debug_state.hook_enabled {
-        let (Value::Int(x), Value::Int(step), Value::Int(count)) =
-            (&mut _control.index, &_control.step, &mut _control.counter)
-        else {
-            unreachable!("integer loop checked before first store")
-        };
-        *x = resume_index(*x, *step, *count as u64, _left);
-        *count = _left as i64;
-        return Ok(true);
-    }
-    Ok(false)
-}"""
-        if rust.count(poll) != 1 or rust.count("poll(vm, control, remaining)?") != 5:
-            raise ValueError("review residual counts and hook reconstruction across integer batches")
-    if name == "batch_products":
-        branch = """    if matches!(op, Op::Mul) {
-        assert!(op.commutative());
-        assert!(batch_products(acc, operand, value, op.eval(operand, acc)));
-    } else if op.commutative() {
-        assert_eq!(value, op.eval(operand, acc));
-    }"""
-        if rust.count(branch) != 1:
-            raise ValueError("review both multiplication orders in the one-step Kani proof")
     if name in ("identifier_len", "literal_run"):
         # Strip only the exact loop annotations. All executed bytes, including
         # both early returns, must still match the implementation.
@@ -1048,76 +999,6 @@ def check(module, model, name):
 """
         if host.count(publish) != 1 or host.count(restore) != 1 or host.index(publish) >= host.index(restore):
             raise ValueError("direct thread handoff changed")
-        detachment = """pub(super) fn detach_scope(env: &mut Env, base: usize, closers: &mut [Slot]) {
-    let mut pending = closers.iter_mut().peekable();
-    for (_, cell) in Rc::make_mut(&mut env.bindings).iter_mut().skip(base) {
-        let copy = Rc::new(RefCell::new(cell.borrow().clone()));
-        if let Some(marker) = pending.next_if(|slot| Rc::ptr_eq(slot, cell)) {
-            *marker = copy.clone();
-        }
-        *cell = copy;
-    }
-}"""
-        if (ROOT / "src/locals.rs").read_text(encoding="utf8").count(detachment) != 1:
-            raise ValueError("review detached binding and close marker order")
-        vm_source = (ROOT / "src/vm.rs").read_text(encoding="utf8")
-        registration = (
-            """    fn bind(&mut self, name: &str, value: Value) {
-        let slot = Rc::new(RefCell::new(value));
-        // Share the spelling across debug bindings, lexical scopes and
-        // captured maps. Shadowing still creates an independent cell.
-        let name: Rc<str> = Rc::from(name);
-        Rc::make_mut(&mut self.bindings).push((name.clone(), slot.clone()));
-        self.locals.insert(name, slot);
-    }""",
-            """                for (i, name) in names.iter().enumerate() {
-                    env.bind(name, at(&values, i));
-                    if closing == Some(i) {
-                        env.closing = true;
-                        closers.push(env.locals[name.as_str()].clone());
-                    }
-                }""",
-            """                Stmt::Label(_) => seen_label = true,
-                _ if seen_label => {
-                    let names = match stmt {
-                        Stmt::Local(names, _) | Stmt::CloseLocal(names, _, _) => names.as_slice(),
-                        Stmt::LocalFunction(name, _) => std::slice::from_ref(name),
-                        _ => &[],
-                    };
-                    for name in names {
-                        let old = env.locals.get(name.as_str()).cloned();
-                        bindings.push((pc, closers.len(), name, old));
-                    }
-                }
-                _ => {}
-            }""",
-            """                        let index = bindings.partition_point(|entry| entry.0 < target);
-                        if let Some(&(_, depth, _, _)) = bindings.get(index) {
-                            if depth < closers.len() {
-                                let base = env
-                                    .bindings
-                                    .len()
-                                    .checked_sub(bindings.len() - index)
-                                    .ok_or("invalid goto binding depth")?;
-                                self.leave_block(
-                                    env,
-                                    base,
-                                    closers.split_off(depth),
-                                    Ok(Flow::Continue),
-                                )?;
-                            }
-                            for (_, _, name, old) in bindings.drain(index..).rev() {
-                                Rc::make_mut(&mut env.bindings).pop();
-                                if let Some(slot) = old {
-                                    env.locals.insert(Rc::from(name.as_str()), slot);
-                                } else {
-                                    env.locals.remove(name.as_str());
-                                }
-                            }
-                            env.closing = inherited_close || !closers.is_empty();""",
-        )
-        if any(vm_source.count(fragment) != 1 for fragment in registration):
-            raise ValueError("review close marker registration and goto split")
     if name == "writes_register":
         opcode = (ROOT / "src/opcode.rs").read_text(encoding="utf8")
         names = re.findall(r'^    (\w+) => "[A-Z0-9]+",$', opcode, re.M)
@@ -1316,11 +1197,9 @@ def check(module, model, name):
         if rust.count(parts) != 1:
             raise ValueError("review loadbuffer mode, name and source ownership")
     if name == "extra_index":
-        vm = "".join((ROOT / "src/vm.rs").read_text().split())
         regs = "".join((ROOT / "src/bytevm.rs").read_text().split())
         compact = "".join(rust.split())
         for code, expression in (
-            (vm, "letkey=Key::new(self.one(env,key)?);locals::extra_field(values.as_ref(),key)"),
             (regs, "letvalue=extra_field(extra,Key::new(r.read(c)?));r.write(a,value)?;"),
             (compact, "extra_index(i,values.len()).map_or(Value::Nil,|offset|values[offset].clone())"),
             (compact, "Some(Key::Bytes(name))ifextra_count_key(name.as_slice())=>"),
@@ -1330,37 +1209,19 @@ def check(module, model, name):
     if name == "vararg_space":
         compact = "".join(rust.split())
         if (compact.count("ifwanted.is_none()&&!vararg_space(self.vararg_top(live),count){") != 1
-                or compact.count("used+=frame.caller_slots(source);") != 1):
+                or compact.count("used+=frame.caller_slots();") != 1):
             raise ValueError("review open vararg capacity and stack projection")
-    if name == "vararg_width":
-        compact = "".join(rust.split())
-        if any(compact.count(edge) != count for edge, count in (
-            ("self.fixed_list(env,exprs,targets.len())?", 1),
-            ("self.fixed_list(env,exprs,names.len())?", 2),
-            ("self.fixed_list(env,exprs,4)?", 1),
-            ("letSome((last@Expr::Vararg,prefix))=exprs.split_last()else{", 1),
-            ("letwanted=Some(vararg_width(count,prefix.len()));", 1),
-            ("self.eval_width(env,last,wanted)", 2),
-            ("self.eval_width(env,expr,None)", 1),
-        )):
-            raise ValueError("review fixed-width and open vararg consumers")
     if name == "vararg_count":
         compact = "".join(rust.split())
         uses = (
-            'env.bind(name,value);letslot=env.locals.get(name).ok_or("missingvarargbinding")?;'
-            'env.varargs=Varargs::Named(slot.clone());',
-            'Varargs::Named(slot)=>at(&self.expand_varargs(slot.borrow().clone(),Some(1),env.bindings.len())',
-            'Varargs::Named(slot)=>vm.expand_varargs(slot.borrow().clone(),wanted,env.bindings.len())',
             'letid=table_id(value)?;letcount=matchself.get_literal(id,b"n"){'
             'Value::Int(n)=>vararg_count(n,wanted),_=>None,}',
             'Ok((1..=count).map(|i|self.get(id,Value::Int(iasi64))).collect())',
         )
-        gc = "".join((ROOT / "src/gc.rs").read_text().split())
         regs = "".join((ROOT / "src/bytevm.rs").read_text().split())
         if (any(compact.count(edge) != 1 for edge in uses)
-                or gc.count("self.slots.extend(env.bindings.iter().map(|(_,s)|s.clone()));") != 1
                 or regs.count("self.expand_varargs(r.read(b)?,c.checked_sub(1),usize::from(p.max_stack))") != 1):
-            raise ValueError("review live named vararg slots, roots and raw reads")
+            raise ValueError("review live named vararg count and raw reads")
     if name == "selector_prefix":
         split = """                let Some(start) = selector_prefix(i, args.len()) else {
                     return self.base_failure(name, args, 1, None, "index out of range");
@@ -2238,160 +2099,7 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
                 or host.count(direct_entry) != 1
                 or host.index(direct_entry) >= host.index(direct_setup)):
             raise ValueError("review direct callback request root handoff")
-        tree = """            Expr::Concat(parts) => {
-                // Evaluate left to right before invoking any __concat
-                // handlers, then combine the values right to left.
-                let base = self.roots.mark();
-                let mut values = Vec::with_capacity(parts.len());
-                for part in parts {
-                    let value = self.scalar_argument(env, part, None, &mut values, base)?;
-                    values.push(value);
-                }
-                while values.len() > 1 {
-                    if let Some((start, value)) =
-                        self.concat_run(0, values.len(), |i| Ok(values[i].clone()))?
-                    {
-                        values.truncate(start);
-                        values.push(value);
-                    } else {
-                        let right = values.pop().ok_or("empty concat")?;
-                        let left = values.pop().ok_or("empty concat")?;
-                        let operation = self.prepare_binary("..", left, right)?;
-                        let result = if let meta::Operation::Call(_, args, _) = &operation {
-                            let earlier = values.len();
-                            values.extend_from_slice(args);
-                            let result =
-                                self.source_metamethod(env, "..", operation, &mut values, base)?;
-                            values.truncate(earlier);
-                            result
-                        } else {
-                            operation.finish(self)?
-                        };
-                        values.push(result);
-                    }
-                }
-                values.pop().ok_or("empty concat")?
-            }
-            Expr::Binary(op, a, b, lines) => {
-                if let Some((op, _)) = lines {
-                    self.expression_hook(*op)?;
-                }
-                match *op {
-                    "and" | "or" => {
-                        let left = self.one(env, a)?;
-                        if truth(&left) == (*op == "or") {
-                            left
-                        } else {
-                            self.one(env, b)?
-                        }
-                    }
-                    _ => {
-                        // CONCAT first copies both operands into adjacent slots.
-                        // Arithmetic and comparisons can read a local in place.
-                        let base = self.roots.mark();
-                        let mut left = if *op == ".."
-                            || matches!(
-                                b.as_ref(),
-                                Expr::Nil
-                                    | Expr::Bool(_)
-                                    | Expr::Int(_)
-                                    | Expr::Float(_)
-                                    | Expr::Bytes(_)
-                            ) && !self.debug_state.hook_enabled
-                        {
-                            Operand::Saved(self.one(env, a)?)
-                        } else {
-                            self.operand(env, a, false)?
-                        };
-                        if let Some((_, end)) = lines {
-                            if *op == ".."
-                                && self.debug_state.hook_enabled
-                                && let Operand::Saved(value) = &mut left
-                            {
-                                self.operand_line(*end, Some(value), &mut [], base)?;
-                            } else {
-                                self.expression_hook(*end)?;
-                            }
-                        }
-                        // CONCAT always copies its left operand. Arithmetic
-                        // temporaries also precede the right-hand call.
-                        let (mut left, mut right) = if matches!(left, Operand::Saved(_))
-                            && Self::argument_call(b)
-                            && (*op == ".."
-                                || matches!(
-                                    a.as_ref(),
-                                    Expr::Binary(..)
-                                        | Expr::Unary(..)
-                                        | Expr::Call(..)
-                                        | Expr::Method(..)
-                                        | Expr::Index(..)
-                                        | Expr::Paren(..)
-                                )) {
-                            let mut first = [left.read(self, env)];
-                            let right = self.scalar_argument(env, b, None, &mut first, base)?;
-                            let [value] = first;
-                            (Operand::Saved(value), right)
-                        } else {
-                            (left, self.one(env, b)?)
-                        };
-                        if let Some((line, _)) = lines {
-                            if *op == ".."
-                                && self.debug_state.hook_enabled
-                                && let Operand::Saved(value) = &mut left
-                            {
-                                self.operand_line(
-                                    *line,
-                                    Some(value),
-                                    std::slice::from_mut(&mut right),
-                                    base,
-                                )?;
-                            } else {
-                                self.expression_hook(*line)?;
-                            }
-                        }
-                        let left = left.read(self, env);
-                        let operand = match &left {
-                            Value::Int(_) => b,
-                            Value::Float(x)
-                                if matches!(*op, "&" | "|" | "~" | "<<" | ">>")
-                                    && matches!(right, Value::Int(_) | Value::Float(_))
-                                    && crate::stdlib::exact_int(*x).is_none() =>
-                            {
-                                a
-                            }
-                            Value::Float(_) => b,
-                            Value::Bytes(_) if *op == ".." => b,
-                            _ => a,
-                        };
-                        let operation = self.prepare_binary(op, left, right).map_err(|err| {
-                            self.context_at(err, env, operand, lines.map(|pair| pair.0))
-                        })?;
-                        let mut result = if let meta::Operation::Call(_, args, _) = &operation {
-                            let mut slots = Vec::with_capacity(2);
-                            let reverse = matches!(*op, ">" | ">=");
-                            if *op == ".." || Self::source_temporary(env, a) {
-                                slots.push(at(args, usize::from(reverse)));
-                            }
-                            if *op == ".." || Self::source_temporary(env, b) {
-                                slots.push(at(args, usize::from(!reverse)));
-                            }
-                            self.source_metamethod(env, op, operation, &mut slots, base)?
-                        } else {
-                            self.finish_binary(op, operation)?
-                        };
-                        if let Some((_, end)) = lines {
-                            if *op == ".." && self.debug_state.hook_enabled {
-                                self.operand_line(*end, Some(&mut result), &mut [], base)?;
-                            } else {
-                                self.roots.value(&result);
-                                self.expression_hook(*end)?;
-                            }
-                        }
-                        result
-                    }
-                }
-            }"""
-        if meta.count(scan) != 1 or rust.count(registers) != 1 or vm.count(tree) != 1:
+        if meta.count(scan) != 1 or rust.count(registers) != 1:
             raise ValueError("review grouped concatenation selection, publication and continuation")
     if name == "step_quota":
         gc_step = """    fn gc_step(&mut self, size: i64) -> bool {
@@ -2469,13 +2177,13 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
         {
             self.functions += 1;
         }"""),
-            (compiler, 'parser.deep,\n        #[cfg(feature = "c-host")]\n        parser.functions,'),
+            (compiler, 'parser.identifiers,\n        ),\n        #[cfg(feature = "c-host")]\n        parser.functions,'),
             (vm, """        if !allow_fixed && self.peer.is_some() {
             self.collector.parser_tables = self.collector.parser_tables.saturating_add(1);
         }
         self.parse_input(args, mode, allow_fixed, slots, None)"""),
             (vm, """            if self.peer.is_some()
-                && let Ok((_, _, _, count)) = &parsed
+                && let Ok((_, _, count)) = &parsed
             {
                 self.collector.parser_tables = self.collector.parser_tables.saturating_add(*count);
             }"""),
@@ -2535,7 +2243,6 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
         if rust.count(queue) != 1 or rust.count(discover) != 1:
             raise ValueError("review shared prototype discovery, charges and marked names")
         codegen = (ROOT / "src/codegen.rs").read_text(encoding="utf8")
-        dump = (ROOT / "src/dump.rs").read_text(encoding="utf8")
         bytevm = (ROOT / "src/bytevm.rs").read_text(encoding="utf8")
         for source, edge in (
             (codegen, "key: info.statements.clone(),"),
@@ -2558,7 +2265,6 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
                     .collect()
             },"""),
             (codegen, ".filter(|s| s.len() > crate::chunk::MAX_SHORT_STRING)"),
-            (dump, "lowered.into_source(&self.lines, &self.identifiers);"),
             (compiler, """    fn name(&mut self) -> Parsed<String> {
         if !matches!(self.peek(), Token::Name(_)) {
             return Err(self.error("<name> expected"));
@@ -2574,7 +2280,6 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
             _ => unreachable!("name token"),
         }
     }"""),
-            (vm, "identifiers: env.captured.as_ref().and_then(|c| c.identifiers.clone()),"),
             (vm, "let (proto, origin) = lowered.into_source(lines, identifiers);"),
             (vm, "Ok(bytevm::ByteFn::with_origin(proto, env, origin))"),
             (codegen, """    fn bind_identifiers(&mut self, proto: &mut Proto, ids: &HashSet<std::rc::Rc<Vec<u8>>>) {
@@ -2756,9 +2461,6 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
         if let Some((_, value)) = &self.hook_vararg {
             visit(value);
         }
-        for (_, value) in &self.operands {
-            visit(value);
-        }
         for (function, frame) in self.stack.iter().zip(&self.locals) {
             frame.trace_original(&mut visit);
             if matches!(function, Value::Native("pcall" | "xpcall")) {
@@ -2771,19 +2473,9 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
         debugger = (ROOT / "src/debug.rs").read_text(encoding="utf8")
         if debugger.count(debug_groups) != 1:
             raise ValueError("review debugger roots and protected call snapshots")
-        source_hidden = """        self.hidden_fixed = match env.varargs {
-            Varargs::Hidden(_) => {
-                u8::try_from(env.captured.as_ref().map_or(0, |f| f.params.len())).ok()
-            }
-            _ => None,
-        };
-        self.extra = match &env.varargs {
-            Varargs::Hidden(args) => args.clone(),
-            _ => None,
-        };"""
         register_hidden = """        self.hidden_fixed = (function.proto.flags & 1 != 0).then_some(function.proto.num_params);
         self.extra = extra.filter(|_| function.proto.flags & 1 != 0).cloned();"""
-        if any(locals_source.count(part) != 1 for part in (host_slots, source_hidden, register_hidden)):
+        if any(locals_source.count(part) != 1 for part in (host_slots, register_hidden)):
             raise ValueError("review active register limits and readable lexical bindings")
         coroutine = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
         saved_values = """    #[cfg(feature = "c-host")]
@@ -3255,12 +2947,6 @@ impl HostStrings {
                     active += 1;
                 });
             }
-            for (depth, value) in &self.debug_state.operands {
-                if *depth == i + 1 {
-                    remember(cycle, value);
-                    active += 1;
-                }
-            }
         }
         for (_, _, value) in callers {
             remember(cycle, value);
@@ -3301,8 +2987,7 @@ impl HostStrings {
                     // Light C functions have no separately swept object.
                     Object::Function(id)
                         if self.callback_slots.get(&id).is_none_or(Vec::is_empty)
-                            && !self.byte_functions.contains_key(&id)
-                            && self.functions.get(id).is_none_or(Option::is_none) =>
+                            && !self.byte_functions.contains_key(&id) =>
                     {
                         return;
                     }
@@ -3352,19 +3037,10 @@ impl HostStrings {
             let id = match object {
                 Object::Table(id) => id,
                 Object::Function(id) => {
-                    let lowered;
                     let captures = if let Some(captures) = self.callback_slots.get(&id) {
                         captures
                     } else {
-                        let function = if let Some(byte) = self.byte_functions.get(&id) {
-                            byte.as_ref()
-                        } else if let Some(Some(source)) = self.functions.get(id) {
-                            let Ok(frame) = source.compile_frame() else {
-                                continue;
-                            };
-                            lowered = frame;
-                            &lowered
-                        } else {
+                        let Some(function) = self.byte_functions.get(&id) else {
                             continue;
                         };
                         queue_prototype(function, cycle);
@@ -3778,11 +3454,6 @@ impl HostStrings {
                                 queue.extend(Object::from_value(&slot.borrow()));
                             }
                         }
-                        if let Some(closure) = &self.functions[id] {
-                            for slot in closure.locals.values() {
-                                queue.extend(Object::from_value(&slot.borrow()));
-                            }
-                        }
                     }"""
         code = re.sub(r"(?m)^ *//[^\n]*\n", "", rust)
         if code.count(wiring) != 1:
@@ -3838,7 +3509,7 @@ impl HostStrings {
         self.threads
             .retain(|id| marked.contains(&Object::Thread(id)));
         let tables = self.tables.len();
-        let functions = self.functions.len();
+        let functions = self.functions;
         if self.free_tables.len() + self.free_functions.len() > 512 {
             let mut candidates = vec![true; tables + functions];
             for &id in &self.free_tables {
@@ -3906,7 +3577,6 @@ impl HostStrings {
                     self.free_tables.push(id);
                 }
                 Object::Function(id) => {
-                    self.functions[id] = None;
                     self.callbacks.remove(&id);
                     self.callback_slots.remove(&id);
                     self.api_closures.remove(&id);
@@ -3957,14 +3627,11 @@ impl HostStrings {
         self.tables.push(TableSlot::default());
         id
     }"""
-        function_alloc = """    fn alloc_function(&mut self, closure: Option<Rc<Closure>>) -> usize {
-        if let Some(id) = self.free_functions.pop() {
-            self.functions[id] = closure;
-            id
-        } else {
-            self.functions.push(closure);
-            self.functions.len() - 1
-        }
+        function_alloc = """    fn alloc_function(&mut self) -> usize {
+        self.free_functions.pop().unwrap_or_else(|| {
+            self.functions += 1;
+            self.functions - 1
+        })
     }"""
         if vm.count(table_alloc) != 1 or vm.count(function_alloc) != 1:
             raise ValueError("table or function arena reuse changed")
@@ -4291,7 +3958,7 @@ impl HostStrings {
                 Value::Bytes(label)
             }
         };""") != 1
-                or debug.count(".map(source_field)") != 2
+                or debug.count("Some(label) => source_field(label.clone()),") != 1
                 or debug.count("""            let text = short_source(label);
             let short = if publish {
                 Value::Bytes(self.source_labels.short_src(text))
@@ -4307,39 +3974,31 @@ impl HostStrings {
             raise ValueError("review full source publication and temporary C debug fields")
         owner = """    fn frame_identifier(
         &self,
-        state: &DebugState,
         target: &Value,
         label: &std::rc::Rc<Vec<u8>>,
         field: bool,
     ) -> Option<std::rc::Rc<Vec<u8>>> {
-        let closure = match target {
-            Value::Function(id) => {
-                if let Some(f) = self.byte_functions.get(id) {
-                    if field {
-                        return f.proto.constants.iter().find_map(|c| match c {
-                            crate::chunk::Constant::Bytes(key) if key == label => Some(key.clone()),
-                            _ => None,
-                        });
-                    }
-                    let source = f
-                        .proto
-                        .source
-                        .as_ref()
-                        .is_some_and(|s| s.len() > crate::chunk::MAX_SHORT_STRING);
-                    return f
-                        .origin
-                        .names
-                        .iter()
-                        .skip(usize::from(source))
-                        .find(|s| *s == label)
-                        .cloned();
-                }
-                self.functions.get(*id)?.as_ref()?
-            }
-            Value::Nil => state.root_chunk.as_ref()?,
-            _ => return None,
+        let Value::Function(id) = target else {
+            return None;
         };
-        closure.identifiers.as_ref()?.get(label).cloned()
+        let f = self.byte_functions.get(id)?;
+        if field {
+            return f.proto.constants.iter().find_map(|c| match c {
+                crate::chunk::Constant::Bytes(key) if key == label => Some(key.clone()),
+                _ => None,
+            });
+        }
+        let source = f
+            .proto
+            .source
+            .as_ref()
+            .is_some_and(|s| s.len() > crate::chunk::MAX_SHORT_STRING);
+        f.origin
+            .names
+            .iter()
+            .skip(usize::from(source))
+            .find(|s| *s == label)
+            .cloned()
     }"""
         parent = """                    let text = std::rc::Rc::new(label.to_vec());
                     if publish
@@ -4347,8 +4006,7 @@ impl HostStrings {
                         && let Some(parent) = index.checked_sub(1)
                     {
                         let field = matches!(kind, "global" | "method" | "field");
-                        name_owner =
-                            self.frame_identifier(state, &state.stack[parent], &text, field);
+                        name_owner = self.frame_identifier(&state.stack[parent], &text, field);
                     }
                     name = Value::Bytes(text);"""
         publish = """        if let Some(owner) = name_owner {
@@ -4481,11 +4139,7 @@ impl HostStrings {
         publish = "self.upvalue_ids.joined.insert(dest.function, slots);"
         updates = (
             "std::rc::Rc::make_mut(f).upvalues[dest.index] = src.slot;",
-            "f.upvalues.clone()",
-            "let mut slots = f.compile_frame()?.upvalues;",
-            "let Some(cell) = slots.get_mut(dest.index) else {",
-            "*cell = src.slot.clone();",
-            "std::rc::Rc::make_mut(f).locals.insert(key.into(), src.slot);",
+            "let slots = f.upvalues.clone();",
             publish,
         )
         join = debug.split('"debug.upvaluejoin" => {', 1)[-1].split("return Ok(vec![]);", 1)[0]
@@ -4607,15 +4261,6 @@ impl HostStrings {
                 or host.count(expose) != 1 or host.count(restore) != 1
                 or host.index(expose) > host.index(restore)):
             raise ValueError("review failed register stack and open cell reconciliation")
-        source = (ROOT / "src/vm.rs").read_text(encoding="utf8")
-        collector = (ROOT / "src/gc.rs").read_text(encoding="utf8")
-        resolve = """        if let Some(current) = self.rebound(vm)
-            && self.captured_slot(name, slot)
-            && let Some(replacement) = current.locals.get(name)
-        {
-            return replacement;
-        }
-        slot"""
         refresh = """        self.mark = Some(
             vm.roots
                 .frame(self.mark, &self.regs, self.direct_captures()),
@@ -4623,23 +4268,7 @@ impl HostStrings {
         if let Some(id) = self.owner {
             vm.roots.value(&Value::Function(id));
         }"""
-        roots = """        if let Some(owner) = owner {
-            self.objects.push(Object::Function(owner));
-        } else {
-            self.slots.extend(env.locals.values().cloned());
-        }
-        self.slots
-            .extend(env.bindings.iter().map(|(_, s)| s.clone()));"""
-        if (source.count(resolve) != 1 or collector.count(roots) != 1
-                or rust.count(refresh) != 1 or rust.count("self.live_upvalue(r, ") != 4
-                or source.count("env.resolve(self, name, slot)") < 3
-                or source.count("env.rebound(self).is_none()") != 3
-                or source.count("env.rebound(self).is_none()\n"
-                                "                    && integer_body::execute(self, env,") != 1
-                or source.count("env.rebound(self).is_none()\n"
-                                "            && let Some(values) = self.simple_string_call(env,") != 1
-                or source.count("env.rebound(self).is_none()\n"
-                                "                        && transform.run(self, env,") != 1):
+        if rust.count(refresh) != 1 or rust.count("self.live_upvalue(r, ") != 4:
             raise ValueError("review capture binding identity or owner roots")
         methods = re.findall(r"^    fn direct_captures\(.*?^    \}$", rust, re.M | re.S)
         if len(methods) != 1:
@@ -4672,18 +4301,11 @@ impl HostStrings {
                 or bytevm.count("Opcode::Move => r.write(a, r.read(b)?)?,") != 1):
             raise ValueError("review shared assignment temporary emission and dispatch")
     if name == "adjusted_arity":
-        vm = "".join((ROOT / "src/vm.rs").read_text().split())
         emitter = "".join(rust.split())
         registers = "".join((ROOT / "src/bytevm.rs").read_text().split())
-        if (vm.count("letrhs=self.roots.mark();letmutvalues=self.fixed_list(env,exprs,targets.len())?;") != 1
-                or vm.count("values.resize(targets.len(),Value::Nil);letstart=self.stage_operands(None,&mutvalues,rhs);") != 1
-                or vm.count("letresult=operation.finish(self);ifresult.is_err(){self.capture_operands();}self.restore_operands(start,None,&mutvalues);result?;") != 1
-                or vm.count("Expr::Var(name)=>!env.locals.contains_key(name.as_str()),") != 1
-                or registers.count("r.evaluate_visible(operation,Destination::Register(a),&mutself.debug_state,)?") != 2
+        if (registers.count("r.evaluate_visible(operation,Destination::Register(a),&mutself.debug_state,)?") != 2
                 or registers.count("let(pc,limit)=metamethod_site(self.pc,usize::from(self.function.proto.max_stack),pair);") != 1
                 or registers.count("r.evaluate_visible(operation,Destination::Discard,&mutself.debug_state)?") != 1
-                or vm.count("for(i,place)inplaces.into_iter().enumerate().rev(){letvalue=at(&values,i);") != 1
-                or vm.count("self.scalar_argument(env,expr,None,&mutout,base)?") != 1
                 or emitter.count("letarity=adjusted_arity(count,i).ok_or(") != 1
                 or emitter.count("ifself.multiple(expr,base+i,arity)?{returnOk(());}") != 1
                 or emitter.count("self.adjust(values,next,places.len())?;") != 1
@@ -4691,210 +4313,28 @@ impl HostStrings {
                 or emitter.count("letvalue=next+i;self.store(place,value)?;") != 1
                 or emitter.count("self.emit(Op::Loadnil,base+exprs.len(),count-exprs.len()-1,0)?;") != 1):
             raise ValueError("review fixed arity, nil fill or reverse assignment stores")
-    if name == "save_environment":
-        compact = "".join(rust.split())
+    if name == "integer_key":
         emitter = "".join((ROOT / "src/codegen.rs").read_text().split())
         chunk = "".join((ROOT / "src/chunk.rs").read_text().split())
-        parser = "".join((ROOT / "src/compiler.rs").read_text().split())
-        dump = "".join((ROOT / "src/dump.rs").read_text().split())
+        parser = "".join(rust.split())
         if (chunk.count("constMAX_SHORT_STRING:usize=40;") != 1
-                or parser.count("iftokens>256{") != 1
                 or parser.count("matchself.numeric_constant()?{crate::Value::Int(i)=>integer_key(i),_=>None,}") != 1
-                or compact.count("selected.immediate_key().is_none()") != 1
-                or compact.count("_=>index.immediate_key().is_none(),") != 1
                 or emitter.count("ifletSome(index)=key.immediate_key(){") != 1
                 or emitter.count("key.immediate_key().map(|i|(Op::Seti,usize::from(i)))") != 1
-                or parser.count(".fields.get(&Rc::as_ptr(&info.statements))") != 1
-                or parser.count(".insert(Rc::as_ptr(&statements),FieldPool::new());") != 1
-                or dump.count("pool.get_or_init(||crate::codegen::inline_fields(&result.0.proto));") != 1
-                or dump.count("matches!(pool.get(),Some(Some(names))if!names.contains(key))") != 1
-                or emitter.count("ifproto.constants.len()<=256{returnNone;}") != 1
-                or emitter.count("for(index,value)inproto.constants.iter().enumerate(){if!short_constant(index){break;}") != 1
-                or emitter.count("names.insert(name.as_ref().clone());") != 1
                 or emitter.count("letliterals=self.literals.get_or_insert_with(||{") != 1
                 or emitter.count("index.insert(Literal::from(v),i);") != 1
                 or emitter.count("*literals.entry(key).or_insert_with(||") != 1
                 or emitter.count("iflen<=crate::chunk::MAX_SHORT_STRING&&short_constant(k){") != 1
-                or compact.count("save_environment(captured,key.len(),wide)") != 1
-                or compact.count("env.save_field(captured,name.as_bytes())") != 1
-                or compact.count("letExpr::Var(name)=inner.fallthrough_operand()") != 1
-                or compact.count("!matches!(key.fallthrough_operand(),Expr::Bytes(s)if!env.save_field(true,s))") != 1
-                or compact.count("(stored,captured&&!index.deferred_key())") != 1
-                or compact.count("letresult=self.assign_many(env,targets,exprs);") != 1
-                or compact.count("Self::Staged(index)=>vm.debug_state.operands[index].1.clone(),") != 1
                 or emitter.count("ifkey.deferred_key(){") != 1
-                or compact.count("letresult=self.one(env,expr);self.roots.restore(mark);result?;returnOk(Operand::Live(slot.clone()));") != 1
                 or emitter.count("ifletExpr::Var(name)=expr.fallthrough_operand()") != 1
                 or emitter.count("letkey=key.fallthrough_operand();ifletExpr::Bytes(bytes)=key{") != 1
                 or parser.count('key_falls_through(*op=="and",lhs.key_truth())') != 2
                 or parser.count("whileletSelf::Paren(inner)=expr{expr=inner;}") != 1
-                or compact.count(".lookup_op(check,key.clone())") != 1
-                or compact.count("self.assign_op(receiver,key,value)?.finish(self)?;") != 1
                 or emitter.count("letcheck=ifmatches!(place,Place::Index(..)){") != 1
                 or emitter.count("self.global(&names[i],&mutscratch)?.0") != 1
                 or emitter.count("self.read(temp,check)?;") != 1):
-            raise ValueError("review global declaration receiver selection and key width")
-    if name == "global_start":
-        compact = "".join(rust.split())
-        if (compact.count("wide=env.save_field(true,name.as_bytes());") != 2
-                or compact.count("push_pending(&mutself.debug_state.operands,depth,receiver);") != 1
-                or compact.count("push_pending(&mutself.debug_state.operands,depth,bytes(name));") != 1
-                or compact.count("letfirst=self.stage_operands(None,&mutvalues,mark);") != 1
-                or compact.count("letlimit=first+names.len()+1+usize::from(captured&&wide);") != 1
-                or compact.count("end=global_start(end,captured,wide).ok_or(") != 1
-                or compact.count("lettemp=first+i+1;letcheck=env.globals(self);") != 1
-                or compact.count("self.debug_state.operands[temp].1=found;") != 1
-                or compact.count("letvalue=slots[first+i].1.clone();") != 1
-                or compact.count("self.debug_state.operands.truncate(start);result?;") != 1):
-            raise ValueError("review global destination slots and check temporaries")
-    if name == "push_pending":
-        compact = "".join(rust.split())
-        if (compact.replace(",);", ");").count("push_pending(slots,depth,std::mem::replace(value,Value::Nil));") != 1
-                or compact.replace(",);", ");").count("push_pending(&mutself.debug_state.operands,depth,written.borrow().clone());") != 1
-                or compact.count("debug_assert_eq!(position,index);") != 1
-                or compact.count("*self=Self::Staged(index);") != 1
-                or compact.count("*operand=Operand::Staged(index);") != 1
-                or compact.count("self.debug_state.operands.truncate(start);result}") != 1):
-            raise ValueError("review pending assignments and nested operand cleanup")
-    if name == "assignment_conflict":
-        compiler = (ROOT / "src/codegen.rs").read_text(encoding="utf8")
-        key_prefix = """                let mark = self.roots.mark();
-                let mut table = self.operand(env, base, true)?;
-                let index = if let Operand::Saved(value) = &mut table
-                    && Self::assignment_call(env, key)
-                {
-                    let start = self.stage_operands(Some(value), &mut [], mark);
-                    let result = self.operand(env, key, false);
-                    if result.is_err() {
-                        self.capture_operands();
-                    }
-                    self.restore_operands(start, Some(value), &mut []);
-                    result?
-                } else {
-                    self.operand(env, key, false)?
-                };"""
-        field_value = """    fn field_prefix<T>(
-        env: &Env,
-        target: &Expr,
-        receiver: Option<T>,
-        index: Option<T>,
-    ) -> (Option<T>, Option<T>) {
-        let (stored, key_first) = match target {
-            Expr::Index(base, index) => {
-                let index = index.fallthrough_operand();
-                let stored = match index {
-                    Expr::Bytes(s) => env.save_field(true, s),
-                    _ => index.immediate_key().is_none(),
-                };
-                let captured =
-                    matches!(base.as_ref(), Expr::Var(n) if env.locals.contains_key(n.as_str()));
-                (stored, captured && !index.deferred_key())
-            }
-            Expr::Var(name) => (env.save_field(true, name.as_bytes()), false),
-            _ => return (None, None),
-        };
-        let index = if stored { index } else { None };
-        if key_first {
-            (index, receiver)
-        } else {
-            (receiver, index)
-        }
-    }
-
-    fn field_value(
-        &mut self,
-        env: &Env,
-        target: &Expr,
-        rhs: &Expr,
-        table: &mut Operand,
-        key: &mut Operand,
-        mark: gc::Mark,
-    ) -> Result<Value> {
-        if !Self::assignment_call(env, rhs) {
-            return self.one(env, rhs);
-        }
-        let receiver = match table {
-            Operand::Saved(v) => Some(v),
-            _ => None,
-        };
-        let index = match key {
-            Operand::Saved(v) => Some(v),
-            _ => None,
-        };
-        let (first, last) = Self::field_prefix(env, target, receiver, index);
-        let tail = match last {
-            Some(v) => std::slice::from_mut(v),
-            None => &mut [],
-        };
-        if first.is_none() && tail.is_empty() {
-            return self.one(env, rhs);
-        }
-        let values = self.nested_argument(env, rhs, first, tail, mark)?;
-        Ok(values.into_iter().next().unwrap_or(Value::Nil))
-    }
-
-    // A redirected setter receives the final table, but the caller's
-    // copied receiver is still the originally evaluated table.
-    #[cold]
-    fn setter_slots(
-        env: &Env,
-        target: &Expr,
-        rhs: &Expr,
-        receiver: Option<Value>,
-        saved_key: bool,
-        args: &[Value],
-    ) -> Values {
-        let index = saved_key.then(|| at(args, 1));
-        let (first, last) = Self::field_prefix(env, target, receiver, index);
-        let mut slots = Vec::with_capacity(3);
-        slots.extend(first);
-        slots.extend(last);
-        if Self::source_temporary(env, rhs) {
-            slots.push(at(args, 2));
-        }
-        slots
-    }
-
-    fn assignment(&mut self, env: &Env, targets: &[Expr], exprs: &[Expr]) -> Result<()> {
-        // One store has no later assignment that could invalidate its
-        // target. Evaluate the target first and adjust the RHS to one value.
-        if let ([target], [rhs]) = (targets, exprs) {
-            let mark = self.roots.mark();
-            match self.target(env, target)? {
-                Target::Local(slot) => {
-                    // The live binding is rooted by this frame or its
-                    // owner. A join in the RHS can release the old cell.
-                    let value = self.one(env, rhs)?;
-                    self.destination(env, target, &slot).replace(value);
-                }
-                Target::Field(mut base, mut key) => {
-                    let value = self.field_value(env, target, rhs, &mut base, &mut key, mark)?;
-                    let receiver = match &base {
-                        Operand::Saved(v) => Some(v.clone()),
-                        _ => None,
-                    };
-                    let saved_key = matches!(key, Operand::Saved(_));
-                    let operation = self
-                        .assign_op(base.read(self, env), key.read(self, env), value)
-                        .map_err(|err| match target {
-                            Expr::Index(base, _) => self.context(err, env, base),
-                            _ => err,
-                        })?;
-                    if let meta::Operation::Call(_, args, _) = &operation {
-                        let mut slots =
-                            Self::setter_slots(env, target, rhs, receiver, saved_key, args);
-                        let start = self.stage_operands(None, &mut slots, mark);
-                        let result = operation.finish(self);
-                        if result.is_err() {
-                            self.capture_operands();
-                        }
-                        self.restore_operands(start, None, &mut slots);
-                        result?;
-                    }
-                }
-            }
-            return Ok(());
-        }"""
+            raise ValueError("review immediate keys, literal pools and global receiver temporaries")
+    if name == "rewrite_conflict":
         deferred = """                    if key.deferred_key() {
                         let reg = *next;
                         self.register(reg)?;
@@ -4926,89 +4366,11 @@ impl HostStrings {
         ) || self.numeric_constant().is_some()
     }"""
         parser = (ROOT / "src/compiler.rs").read_text(encoding="utf8")
-        if (rust.count(key_prefix) != 1 or rust.count(field_value) != 1
-                or compiler.count(deferred) != 1 or parser.count(literal) != 1
-                or rust.count("self.field_value(env, target, rhs, &mut base, &mut key, mark)?;") != 1):
-            raise ValueError("review assignment operand order during key and value evaluation")
-        protect = """    fn protect(&mut self, written: &Slot, upvalue: Option<&str>, index: usize) -> bool {
-        if assignment_conflict(self, written, upvalue) {
-            *self = Self::Staged(index);
-            true
-        } else {
-            false
-        }
-    }
-
-    fn read(self, vm: &Lua, env: &Env) -> Value {
-        match self {
-            Self::Captured(name, slot) => env.resolve(vm, &name, &slot).borrow().clone(),
-            Self::Live(slot) => slot.borrow().clone(),
-            Self::Saved(value) => value,
-            Self::Staged(index) => vm.debug_state.operands[index].1.clone(),
-        }
-    }"""
-        places = """        // The places and their absolute slot indices are scoped to
-        // assign_many. Nested evaluations drain only their own suffix.
-        let start = self.debug_state.operands.len();
-        let result = self.assign_many(env, targets, exprs);
-        if result.is_err() {
-            self.capture_operands();
-        }
-        self.debug_state.operands.truncate(start);
-        result
-    }
-
-    fn assign_many(&mut self, env: &Env, targets: &[Expr], exprs: &[Expr]) -> Result<()> {
-        let mut places = Vec::with_capacity(targets.len());
-        let depth = self.debug_state.stack.len();
-        let mark = self.roots.mark();
-        for expr in targets {
-            let mut place = self.target(env, expr)?;
-            if let Target::Field(base, key) = &mut place {
-                let (first, last) = Self::field_prefix(env, expr, Some(base), Some(key));
-                let slots = &mut self.debug_state.operands;
-                for operand in first.into_iter().chain(last) {
-                    if let Operand::Saved(value) = operand {
-                        let index =
-                            push_pending(slots, depth, std::mem::replace(value, Value::Nil));
-                        *operand = Operand::Staged(index);
-                    }
-                }
-                self.roots.restore(mark);
-            }
-            // Stores run right to left. For t[i], i = f(), g(), capture
-            // the original i before evaluating either right-hand expression.
-            if let (Target::Local(written), Expr::Var(name)) = (&place, expr)
-                && !places.is_empty()
-            {
-                let upvalue = env.captured_slot(name, written).then_some(name.as_str());
-                let written = env.resolve(self, name, written).clone();
-                let index = self.debug_state.operands.len();
-                let mut saved = false;
-                for earlier in &mut places {
-                    if let Target::Field(base, key) = earlier {
-                        saved |= base.protect(&written, upvalue, index);
-                        saved |= key.protect(&written, upvalue, index);
-                    }
-                }
-                if saved {
-                    // One MOVE or GETUPVAL protects every alias.
-                    let position = push_pending(
-                        &mut self.debug_state.operands,
-                        depth,
-                        written.borrow().clone(),
-                    );
-                    debug_assert_eq!(position, index);
-                }
-            }
-            places.push(place);
-        }"""
-        if (rust.count(protect) != 1 or rust.count(places) != 1
-                or rust.count("if assignment_conflict(self, written, upvalue) {") != 1
-                or compiler.count("(Place::Local(r), Place::Index(table, key)) if r == table || r == key") != 1
-                or compiler.count("(Place::Local(r), Place::Integer(table, key)) if r == table") != 1
-                or compiler.count("(Place::Local(r), Place::Field(table, key)) if r == table") != 1
-                or compiler.count("(Place::Upvalue(i), Place::Upfield(table, key)) if i == table") != 1):
+        if (rust.count(deferred) != 1 or parser.count(literal) != 1
+                or rust.count("(Place::Local(r), Place::Index(table, key)) if r == table || r == key") != 1
+                or rust.count("(Place::Local(r), Place::Integer(table, key)) if r == table") != 1
+                or rust.count("(Place::Local(r), Place::Field(table, key)) if r == table") != 1
+                or rust.count("(Place::Upvalue(i), Place::Upfield(table, key)) if i == table") != 1):
             raise ValueError("review indexed assignment conflict handling")
     if name == "upvalue_replacement":
         access = """            "debug.getupvalue" | "debug.setupvalue" => {
@@ -5125,22 +4487,11 @@ impl HostStrings {
             return Ok(edit_local(bytes("(vararg)"), slot, replacement));
         }
         let Some((name, slot)) = frame.bindings.get(index) else {
-            let mut live = frame.bindings.len();
-            if n > 0 {
-                for (depth, value) in &mut state.operands {
-                    if Some(*depth) == state.stack.len().checked_sub(level) {
-                        if index == live {
-                            return Ok(edit_local(bytes("(temporary)"), value, replacement));
-                        }
-                        live += 1;
-                    }
-                }
-            }
+            let live = frame.bindings.len();
             if n > 0
                 && let Some(window) = &mut state.hook_window
                 && let Some(cell) = hook_cell(state.stack.len(), level, window.depth, live, index)
             {
-                window.expand(&self.functions, live);
                 let mut cells = window.cells.borrow_mut();
                 if let Some(slot) = cells.get_mut(cell) {
                     return Ok(edit_local(bytes("(temporary)"), slot, replacement));
@@ -5338,40 +4689,7 @@ impl HostStrings {
         signature = "fn record_close_success(active: &mut Option<CloseHandler>, transformed: bool)"
         rust = rust.replace(signature + " {", signature + " -> () {")
     if model == "fragments/registration" and name == "add":
-        vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
         compiler = (ROOT / "src/codegen.rs").read_text(encoding="utf8")
-        logging = """Stmt::Label(_) => seen_label = true,
-                _ if seen_label => {
-                    let names = match stmt {
-                        Stmt::Local(names, _) | Stmt::CloseLocal(names, _, _) => names.as_slice(),
-                        Stmt::LocalFunction(name, _) => std::slice::from_ref(name),
-                        _ => &[],
-                    };
-                    for name in names {
-                        let old = env.locals.get(name.as_str()).cloned();
-                        bindings.push((pc, closers.len(), name, old));"""
-        restore = """if target < pc {
-                        let index = bindings.partition_point(|entry| entry.0 < target);
-                        if let Some(&(_, depth, _, _)) = bindings.get(index) {
-                            if depth < closers.len() {
-                                let base = env
-                                    .bindings
-                                    .len()
-                                    .checked_sub(bindings.len() - index)
-                                    .ok_or("invalid goto binding depth")?;
-                                self.leave_block(
-                                    env,
-                                    base,
-                                    closers.split_off(depth),
-                                    Ok(Flow::Continue),
-                                )?;
-                            }
-                            for (_, _, name, old) in bindings.drain(index..).rev() {
-                                Rc::make_mut(&mut env.bindings).pop();
-                                if let Some(slot) = old {
-                                    env.locals.insert(Rc::from(name.as_str()), slot);
-                                } else {
-                                    env.locals.remove(name.as_str());"""
         levels = """Stmt::Local(names, _) | Stmt::CloseLocal(names, _, _) => level += names.len(),
                 Stmt::LocalFunction(_, _) => level += 1,
                 Stmt::Label(name) => {
@@ -5383,25 +4701,6 @@ impl HostStrings {
         }
         if level < self.top {
             self.emit(Op::Close, level, 0, 0)?;"""
-        lexical_close = """        if matches!(result, Ok(Flow::Continue | Flow::Break | Flow::Goto(_))) {
-            locals::detach_scope(env, base, &mut closers);
-        }
-        let returning = match &result {
-            Ok(Flow::Returning(view)) => Some(view.frame(env)),
-            _ => None,
-        };
-        let env = returning.as_ref().unwrap_or(env);
-        let owner = env.active_owner(self);
-        self.roots.env(env, owner);
-        // The frames of a failed callee stay above this one.
-        if (result.is_ok() || !self.unrecoverable())
-            && let Some(locals) = self.debug_state.locals.last_mut()
-        {
-            locals.source(env);
-        }
-        self.close_targets(closers, result)"""
-        if vm.count(logging) != 1 or vm.count(restore) != 1 or vm.count(lexical_close) != 1:
-            raise ValueError("review backward goto binding log and close depth")
         if compiler.count(levels) != 1 or compiler.count(jump) != 1:
             raise ValueError("review nonterminal label level and CLOSE emission")
     if model == "fragments/registration":
@@ -6253,18 +5552,6 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
         body = rust[rust.index("    fn info(&mut self,"):rust.index("    pub(super) fn debug_library(")]
         if any(body.count(x) != 1 for x in order) or sorted(order, key=body.index) != order:
             raise ValueError("review debug option and stack-level validation order")
-    if name == "hook_gap":
-        expansion = """        if let Some(id) = self.source.take()
-            && let Some(Some(closure)) = functions.get(id)
-            && let Ok(frame) = closure.compile_frame()
-        {
-            let gap = hook_gap(frame.proto.max_stack, live);
-            let mut cells = self.cells.borrow_mut();
-            cells.resize(gap + 1, Value::Nil);
-            cells.swap(0, gap);
-        }"""
-        if rust.count(expansion) != 1 or rust.count("window.expand(") != 1:
-            raise ValueError("review on-demand source register projection")
     if name == "transfer_status":
         order = (
             "let success = self.debug_state.pop_success(name);",
@@ -6282,10 +5569,9 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
         store = "self.debug_state.hook_vararg = Some((self.debug_state.stack.len(), value));"
         if rust.count(consume) != 1 or rust.count(store) != 1:
             raise ValueError("review hook vararg table ownership")
-        for caller in ("vm", "bytevm"):
-            code = (ROOT / f"src/{caller}.rs").read_text()
-            if code.count("match self.debug_state.take_hook_vararg()") != 1:
-                raise ValueError("review named vararg handoff to execution")
+        code = (ROOT / "src/bytevm.rs").read_text()
+        if code.count("match self.debug_state.take_hook_vararg()") != 1:
+            raise ValueError("review named vararg handoff to execution")
         pending = """        if let Some((_, value)) = &self.hook_vararg {
             visit(value);
         }"""
@@ -6423,18 +5709,6 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
         if verus.count(assertion) != 1:
             raise ValueError("root_slots extensional equality lemma changed")
         verus = verus.replace(assertion, "")
-    if name == "capture_position":
-        clauses = """        while n != 0
-            invariant
-                n <= names.len(),
-                name@!="_ENV"@,
-                forall |env:Seq<(String,usize)>| #[trigger] projected(names@,env)
-                    ==> lookup(env,name@,n as nat)==lookup(env,name@,names@.len()),
-            decreases n,
-        {"""
-        if verus.count(clauses) != 1:
-            raise ValueError("capture_position loop annotations changed")
-        verus = verus.replace(clauses, "        while n != 0 {")
     if name == "abc_bits":
         call = """        let op = mnemonic(name).ok_or("unknown opcode")?;
         Ok(Self::abc_op(op, a, b, c, k))"""
@@ -6568,25 +5842,6 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
         let _ = (target, here);
         64
     }"""
-        eval_dispatch_limit = """    fn eval_dispatch_limit(&self, here: &gc::Mark) -> usize {
-        let limit = self.expression_depth_limit();
-        #[cfg(all(feature = "c-host", target_os = "linux"))]
-        if self.depth >= 64
-            && limit > 64
-            && !host_api::worker_has_room(std::ptr::from_ref(here).addr())
-        {
-            return 64;
-        }
-        let _ = here;
-        limit
-    }"""
-        expression_limit = """    fn expression_depth_limit(&self) -> usize {
-        #[cfg(all(feature = "c-host", target_os = "linux"))]
-        if (self.sync_dispatches > 0 || self.library_dispatches > 0) && self.peer.is_some() {
-            return library_worker_limit(self.library_dispatches);
-        }
-        64
-    }"""
         conversion = """        let charged = vm.debug_state.locals.last().is_some();
         if charged && super::native_call_full(vm.native_depth, vm.sync_dispatches) {
             return Err("C stack overflow".into());
@@ -6594,8 +5849,7 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
         vm.native_depth += usize::from(charged);
         let outcome = self.call(vm, method, vec![value], None, args);
         vm.native_depth -= usize::from(charged);"""
-        if (vm.count(dispatch_limit) != 1 or vm.count(eval_dispatch_limit) != 1 or
-                vm.count(expression_limit) != 1 or
+        if (vm.count(dispatch_limit) != 1 or
                 (ROOT / "src/meta.rs").read_text(encoding="utf8").count(conversion) != 1):
             raise ValueError("review mixed worker guard and conversion charge")
         library_transfer = """    fn native_library_transfer(
@@ -6756,8 +6010,7 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
             }
         }"""
         library_heap_route = """            if self.depth >= 20
-                && (self.byte_functions.contains_key(&id)
-                    || self.functions.get(id).is_some_and(Option::is_some))
+                && self.byte_functions.contains_key(&id)
                 && let Some(outer) = enter_library_heap(
                     &mut self.library_heap_active,
                     self.library_dispatches,
@@ -6837,10 +6090,7 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
                 id
             }
         };
-        let lua_closure = |id: &usize| {
-            self.byte_functions.contains_key(id)
-                || self.functions.get(*id).is_some_and(Option::is_some)
-        };
+        let lua_closure = |id: &usize| self.byte_functions.contains_key(id);
         let callback = matches!(self.callbacks.get(id), Some(Callback::Peer(h)) if *h > 0);
         // Negative handles are library functions exposed to the C host.
         let library = matches!(self.callbacks.get(id), Some(Callback::Peer(h)) if *h < 0);
@@ -7038,7 +6288,7 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
         constants = (ROOT / "verification/fragments/constants.rs").read_text(encoding="utf8")
         if constants.count("fn reserved_literal_write(") != 1 or constants.count("proof fn literal_end_payload(") != 1:
             raise ValueError("review literal reservation byte and end projection")
-        call = """        let encoded = crate::chunk::dump_indexed(proto, strip, |literal, index| {
+        call = """        let encoded = crate::chunk::dump_indexed(&function.proto, strip, |literal, index| {
             self.checked_set(
                 table,
                 super::Key::bytes(literal.to_vec()),
@@ -7092,20 +6342,7 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
         walk = """    fn guest_prototype_bytes(&self, strings: &mut StringCensus) -> u128 {
         let mut seen = BTreeSet::<ProtoKey>::new();
         let mut bytes = 0;
-        // Keep lowered literal owners alive throughout the census. A
-        // temporary address must never be reused as a long string ID.
-        let mut lowered = Vec::new();
-        let mut sources = BTreeSet::new();
-        let root = self.debug_state.root_chunk.iter().map(Rc::as_ref);
-        for closure in root.chain(self.functions.iter().flatten().map(Rc::as_ref)) {
-            if sources.insert(Rc::as_ptr(&closure.lines.statements))
-                && let Ok(frame) = closure.compile_frame()
-            {
-                lowered.push(frame);
-            }
-        }
-        let decoded = self.byte_functions.values().map(|f| f.as_ref());
-        for function in decoded.chain(&lowered) {
+        for function in self.byte_functions.values() {
             let mut pending = vec![(&function.proto, &function.origin)];
             while let Some((proto, origin)) = pending.pop() {
                 if !seen.insert(Rc::as_ptr(&origin.key)) {
@@ -7178,19 +6415,7 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
             raise ValueError("review export and external string census order")
     if name == "cell_cost":
         closures = """                let mut seen = BTreeSet::new();
-                let root = self
-                    .debug_state
-                    .root_chunk
-                    .as_ref()
-                    .and_then(|chunk| chunk.locals.get("_ENV"));
-                if let Some(slot) = root {
-                    seen.insert(super::Rc::as_ptr(slot));
-                }
                 let mut charge = |slot: &Slot| cell_cost(seen.insert(Rc::as_ptr(slot)));
-                for closure in self.functions.iter().flatten() {
-                    bytes += closure_bytes(false, closure.locals.len());
-                    bytes += closure.locals.values().map(&mut charge).sum::<u128>();
-                }
                 for function in self.byte_functions.values() {
                     bytes += closure_bytes(false, function.upvalues.len());
                     bytes += function.upvalues.iter().map(&mut charge).sum::<u128>();
@@ -7416,8 +6641,7 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
         if constant not in (ROOT / "src/chunk.rs").read_text() or constant not in verus:
             raise ValueError("review SELF key length limit")
         choice = 'if can_emit_self(k, key.len()) {\n                    self.emit(Op::SelfOp, base, receiver, k)?;'
-        diagnosis = "!crate::codegen::can_emit_self(index, name.len())"
-        if choice not in rust or diagnosis not in (ROOT / "src/diagnostics.rs").read_text():
+        if choice not in rust:
             raise ValueError("review SELF lowering and method classification")
     if name == "transfer_prefix":
         wire = (ROOT / "c-host/threads.inc").read_text(encoding="utf8")
@@ -7505,7 +6729,7 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
         if any(debug.count(step) != 1 for step in order) or sorted(order, key=debug.index) != list(order):
             raise ValueError("review callback resolution before transfer hooks")
         vm = (ROOT / "src/vm.rs").read_text()
-        for dispatch, invoke in (("Flow", "source_native_tail"), ("bytevm::ByteExit", "call")):
+        for dispatch, invoke in (("bytevm::ByteExit", "call"),):
             if not re.search(
                 rf"{dispatch}::TailCall\(target, values\)\s+if self\.tail_keeps_caller\(&target\) =>\s*"
                 r"\{\s*return self\." + invoke + r"\(target, values\);\s*\}",
@@ -8294,10 +7518,9 @@ fn publish_integer(cell: &Slot, value: i64) {
         true
         // END RUST"""
         code = re.sub(r"(?m)^ *//[^\n]*\n", "", rust)
-        caller = (ROOT / "src/string_call.rs").read_text(encoding="utf8")
-        decision = """            drop(value);
-            if !vm.string_loop_checkpoint(stable) {
-                return Ok(false);
+        caller = (ROOT / "src/register_loop.rs").read_text(encoding="utf8")
+        decision = """            if !vm.string_loop_checkpoint(stable) {
+                break;
             }
             stable = true;"""
         if (code.count(stable) != 1 or verus.count(body) != 1 or caller.count(decision) != 1
@@ -8526,11 +7749,6 @@ fn publish_integer(cell: &Slot, value: i64) {
                 visit(&slot.borrow());
             }
         }
-        for closure in self.functions.iter().flatten() {
-            for slot in closure.locals.values() {
-                visit(&slot.borrow());
-            }
-        }
         for slot in self.callback_slots.values().flatten() {
             visit(&slot.borrow());
         }
@@ -8691,7 +7909,6 @@ fn publish_integer(cell: &Slot, value: i64) {
                 or coroutine.count("self.invoke_transferred(target.clone(), args)") != 1
                 or coroutine.count("self.roots.restore(caller);\n            self.roots.value(&Value::Thread(id));") != 1):
             raise ValueError("review direct callee argument handoff and private register ownership")
-        # The source expression boundary retains the original operands.
         # Host calls and protected handlers still need invoke_scoped.
         vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
         protected_library_scope = """        let outcome = if let Some(error) = overflow {
@@ -8714,503 +7931,14 @@ fn publish_integer(cell: &Slot, value: i64) {
                 or vm.count("            library_heap_active: false,") != 1
                 or vm.count(protected_library_scope) != 1
                 or vm.count("self.debug_state.retain_native(args.iter().take(2).cloned());") != 1
-                or vm.count("self.source_native_tail(") != 2
-                or vm.count("locals.root_for_hook(&mut self.roots);\n        }\n        let outcome = self.invoke_transferred(target, args);") != 1
                 or vm.count("self.transfer_resume(") != 2
                 or vm.count("self.native_at(name, args, Some(&caller))") != 1):
             raise ValueError("review protected argument handoff and xpcall slots")
-        staged = """    fn fixed_list(&mut self, env: &Env, exprs: &[Expr], count: usize) -> Result<Values> {
-        let Some((last @ Expr::Vararg, prefix)) = exprs.split_last() else {
-            return self.list(env, exprs);
-        };
-        let wanted = Some(vararg_width(count, prefix.len()));
-        if prefix.is_empty() {
-            return self.eval_width(env, last, wanted);
-        }
-        let mut out = Vec::with_capacity(count.max(prefix.len()));
-        let base = self.roots.mark();
-        for expr in prefix {
-            let value = self.scalar_argument(env, expr, None, &mut out, base)?;
-            out.push(value);
-        }
-        out.extend(self.eval_width(env, last, wanted)?);
-        Ok(out)
-    }
-
-    // A nested call can inspect or replace the target, receiver and any
-    // earlier arguments. Store them once, in register order, in the
-    // thread's reusable operand stack. Only the editable copies stay live.
-    fn stage_operands(
-        &mut self,
-        target: Option<&mut Value>,
-        values: &mut [Value],
-        base: gc::Mark,
-    ) -> usize {
-        let depth = self.debug_state.stack.len();
-        let slots = &mut self.debug_state.operands;
-        let start = slots.len();
-        for value in target.into_iter().chain(values) {
-            slots.push((depth, std::mem::replace(value, Value::Nil)));
-        }
-        self.roots.restore(base);
-        start
-    }
-
-    fn restore_operands(&mut self, start: usize, target: Option<&mut Value>, values: &mut [Value]) {
-        let saved = self.debug_state.operands.drain(start..);
-        for (slot, (_, value)) in target.into_iter().chain(values).zip(saved) {
-            self.roots.value(&value);
-            *slot = value;
-        }
-    }
-
-    #[cold]
-    fn capture_operands(&mut self) {
-        if self.unrecoverable() || (self.debug_state.failed.is_some() && self.captures_failures()) {
-            let state = &mut self.debug_state;
-            if let Some(frame) = state.locals.last_mut() {
-                frame.preserve_operands(&state.operands, state.stack.len());
-            }
-        }
-    }
-
-    fn nested_argument(
-        &mut self,
-        env: &Env,
-        expr: &Expr,
-        mut target: Option<&mut Value>,
-        earlier: &mut [Value],
-        base: gc::Mark,
-    ) -> Result<Values> {
-        let start = self.stage_operands(target.as_deref_mut(), earlier, base);
-        let event = if self.debug_state.hook_enabled
-            && let Expr::Call(_, _, line) | Expr::Method(_, _, _, line) = expr
-        {
-            self.expression_hook(*line)
-        } else {
-            Ok(())
-        };
-        let result = event.and_then(|()| self.eval(env, expr));
-        if result.is_err() {
-            self.capture_operands();
-        }
-        self.restore_operands(start, target, earlier);
-        result
-    }
-
-    // A line hook can read or rewrite every operand already evaluated.
-    // Restore the prefix even when the hook throws.
-    fn operand_line(
-        &mut self,
-        line: u32,
-        mut target: Option<&mut Value>,
-        values: &mut [Value],
-        base: gc::Mark,
-    ) -> Result<()> {
-        if !self.debug_state.operand_event(line) {
-            return Ok(());
-        }
-        let start = self.stage_operands(target.as_deref_mut(), values, base);
-        let result = self.expression_hook(line);
-        if result.is_err() {
-            self.capture_operands();
-        }
-        self.restore_operands(start, target, values);
-        result
-    }
-
-    fn argument_call(expr: &Expr) -> bool {
-        Self::may_call(expr, 4)
-    }
-
-    fn constructor_call(fields: &[(Option<Expr>, Expr)]) -> bool {
-        Self::fields_call(fields, 4)
-    }
-
-    fn fields_call(fields: &[(Option<Expr>, Expr)], depth: u8) -> bool {
-        fields.iter().any(|(key, value)| {
-            key.as_ref().is_some_and(|k| Self::may_call(k, depth)) || Self::may_call(value, depth)
-        })
-    }
-
-    // Bound repeated inspection of a deeply nested expression. Beyond
-    // the lookahead we keep the prefix visible unconditionally.
-    fn may_call(mut expr: &Expr, depth: u8) -> bool {
-        while let Expr::Paren(inner) | Expr::Unary("not", inner) = expr {
-            expr = inner;
-        }
-        let Some(next) = depth.checked_sub(1) else {
-            return true;
-        };
-        match expr {
-            Expr::Table(fields) => Self::fields_call(fields, next),
-            Expr::Binary("and" | "or", a, b, _) => {
-                Self::may_call(a, next) || Self::may_call(b, next)
-            }
-            // These operations can dispatch a metamethod even when
-            // every operand is a simple local.
-            Expr::Call(..)
-            | Expr::Method(..)
-            | Expr::Concat(..)
-            | Expr::Unary(..)
-            | Expr::Index(..)
-            | Expr::Binary(..)
-            | Expr::Chain(..) => true,
-            _ => false,
-        }
-    }
-
-    fn scalar_argument(
-        &mut self,
-        env: &Env,
-        expr: &Expr,
-        target: Option<&mut Value>,
-        earlier: &mut [Value],
-        base: gc::Mark,
-    ) -> Result<Value> {
-        if (target.is_some() || !earlier.is_empty()) && Self::argument_call(expr) {
-            let values = self.nested_argument(env, expr, target, earlier, base)?;
-            Ok(values.into_iter().next().unwrap_or(Value::Nil))
-        } else {
-            self.one(env, expr)
-        }
-    }
-
-    fn argument_list(
-        &mut self,
-        env: &Env,
-        exprs: &[Expr],
-        receiver: Option<Value>,
-        mut target: Option<&mut Value>,
-        base: gc::Mark,
-    ) -> Result<Values> {
-        // Only calls and varargs expand. Other expressions can write a
-        // single value into the argument list without a temporary Vec.
-        let open = matches!(
-            exprs.last(),
-            Some(Expr::Call(..) | Expr::Method(..) | Expr::Vararg)
-        );
-        if let (true, None, [only]) = (open, &receiver, exprs) {
-            if target.is_some() && !matches!(only, Expr::Vararg) {
-                return self.nested_argument(env, only, target, &mut [], base);
-            }
-            return self.eval(env, only);
-        }
-        let mut out = Vec::with_capacity(exprs.len() + usize::from(receiver.is_some()));
-        if let Some(value) = receiver {
-            out.push(value);
-        }
-        if let Some((last, rest)) = exprs.split_last() {
-            for expr in rest {
-                let value =
-                    self.scalar_argument(env, expr, target.as_deref_mut(), &mut out, base)?;
-                out.push(value);
-            }
-            if open && !matches!(last, Expr::Vararg) {
-                let values = self.nested_argument(env, last, target, &mut out, base)?;
-                out.extend(values);
-            } else if open {
-                out.extend(self.eval(env, last)?);
-            } else {
-                let value = self.scalar_argument(env, last, target, &mut out, base)?;
-                out.push(value);
-            }
-        }
-        Ok(out)
-    }"""
-        constructor = """    fn constructor_fields(
-        &mut self,
-        env: &Env,
-        fields: &[(Option<Expr>, Expr)],
-        mut table: Value,
-        base: gc::Mark,
-        open: bool,
-    ) -> Result<Value> {
-        let depth = self.debug_state.stack.len();
-        let earlier = self
-            .debug_state
-            .operands
-            .iter()
-            .filter(|(d, _)| *d == depth)
-            .count();
-        let live = env.bindings.len() + earlier;
-        let batch = crate::compiler::constructor_batch(254usize.saturating_sub(live));
-        let mut pending = Vec::new();
-        let mut stored = 0usize;
-        for (i, (field, expr)) in fields.iter().enumerate() {
-            let last = i + 1 == fields.len();
-            if let Some(k) = field {
-                let key = if Self::argument_call(k) {
-                    Operand::Saved(self.scalar_argument(
-                        env,
-                        k,
-                        Some(&mut table),
-                        &mut pending,
-                        base,
-                    )?)
-                } else {
-                    self.operand(env, k, false)?
-                };
-                let selected = k.fallthrough_operand();
-                let key = match key {
-                    Operand::Saved(value)
-                        if selected.immediate_key().is_none()
-                            && !matches!(selected, Expr::Bytes(s) if !env.save_field(true, s)) =>
-                    {
-                        pending.push(value);
-                        None
-                    }
-                    other => Some(other),
-                };
-                let value =
-                    self.scalar_argument(env, expr, Some(&mut table), &mut pending, base)?;
-                let index = match key {
-                    Some(key) => key.read(self, env),
-                    None => pending.pop().ok_or("missing constructor key")?,
-                };
-                let index = Key::writable(index).map_err(|err| self.context(err.into(), env, k))?;
-                self.checked_set(table_id(table.clone())?, index, value)?;
-            } else if last && open {
-                let values = if matches!(expr, Expr::Vararg) {
-                    self.eval(env, expr)?
-                } else {
-                    self.nested_argument(env, expr, Some(&mut table), &mut pending, base)?
-                };
-                pending.extend(values);
-            } else {
-                let value =
-                    self.scalar_argument(env, expr, Some(&mut table), &mut pending, base)?;
-                pending.push(value);
-            }
-            if !pending.is_empty() && (last || pending.len() == batch) {
-                let id = table_id(table.clone())?;
-                self.reserve_list(id, stored + pending.len())?;
-                for value in pending.drain(..) {
-                    stored += 1;
-                    self.checked_set(id, Key::Int(stored as i64), value)?;
-                }
-                self.roots.restore(base);
-                self.roots.value(&table);
-            }
-        }
-        Ok(table)
-    }"""
-        indexed_operand = """            Expr::Index(base, key) => {
-                let mark = self.roots.mark();
-                let mut table = self.operand(env, base, true)?;
-                let k = match &mut table {
-                    Operand::Saved(value) => {
-                        self.scalar_argument(env, key, Some(value), &mut [], mark)?
-                    }
-                    _ => self.one(env, key)?,
-                };
-                let receiver = table.read(self, env);
-                let operation = self
-                    .lookup_op(receiver.clone(), k)
-                    .map_err(|err| self.context(err, env, base))?;
-                if let meta::Operation::Call(_, args, _) = &operation {
-                    let upfield = matches!(base.as_ref(), Expr::Var(n) if env.locals.contains_key(n.as_str()))
-                        && matches!(key.fallthrough_operand(), Expr::Bytes(s) if !env.save_field(true, s));
-                    let saved = (!upfield && Self::source_temporary(env, base)).then_some(receiver);
-                    let local = matches!(key.fallthrough_operand(), Expr::Var(n)
-                        if env.locals.get(n).is_some_and(|cell| !env.captured_slot(n, cell)));
-                    let index = (!local).then(|| at(args, 1));
-                    let (first, last) = Self::field_prefix(env, expr, saved, index);
-                    let mut slots: Values = first.into_iter().chain(last).collect();
-                    self.source_metamethod(env, "index", operation, &mut slots, mark)?
-                } else {
-                    operation.finish(self)?
-                }
-            }"""
-        source_dispatch = """    fn source_temporary(env: &Env, expr: &Expr) -> bool {
-        match expr.fallthrough_operand() {
-            Expr::Var(name) => env
-                .locals
-                .get(name)
-                .is_none_or(|cell| env.captured_slot(name, cell)),
-            expr => !expr.deferred_key(),
-        }
-    }
-
-    // The callback arguments are copies. Its caller can still edit
-    // an enclosing call's prefix or an earlier concatenation operand.
-    #[cold]
-    fn source_metamethod(
-        &mut self,
-        env: &Env,
-        op: &str,
-        operation: meta::Operation,
-        slots: &mut [Value],
-        mark: gc::Mark,
-    ) -> Result<Value> {
-        if let Some(frame) = self.debug_state.locals.last_mut() {
-            frame.source(env);
-        }
-        let start = self.stage_operands(None, slots, mark);
-        let result = self.finish_binary(op, operation);
-        if result.is_err() {
-            self.capture_operands();
-        }
-        self.restore_operands(start, None, slots);
-        result
-    }
-
-    fn eval_scalar(&mut self, env: &Env, expr: &Expr) -> Result<Value> {
-        let v = match expr {
-            Expr::Nil => Value::Nil,
-            Expr::Bool(x) => Value::Bool(*x),
-            Expr::Int(x) => Value::Int(*x),
-            Expr::Float(x) => Value::Float(*x),
-            Expr::Bytes(s) => Value::Bytes(s.clone()),
-            Expr::Var(name) => match env.locals.get(name.as_str()) {
-                Some(cell) => env.resolve(self, name, cell).borrow().clone(),
-                None => {
-                    let globals = env.globals(self);
-                    self.lookup_identifier(globals, name)?.finish(self)?
-                }
-            },
-            Expr::Vararg | Expr::Call(..) | Expr::Method(..) => unreachable!("open result"),
-            Expr::Paren(e) => self.one(env, e)?,
-            Expr::Unary(op, e) => {
-                let mark = self.roots.mark();
-                let value = self.one(env, e)?;
-                let operation = self
-                    .prepare_unary(op, value)
-                    .map_err(|err| self.context(err, env, e))?;
-                if let meta::Operation::Call(_, args, _) = &operation {
-                    let mut slots = Self::source_temporary(env, e).then(|| at(args, 0));
-                    self.source_metamethod(env, op, operation, slots.as_mut_slice(), mark)?
-                } else {
-                    operation.finish(self)?
-                }
-            }"""
-        if vm.count(source_dispatch) != 1:
-            raise ValueError("review source dispatch operand staging and restoration")
-        if vm.count(indexed_operand) != 1:
-            raise ValueError("review saved operand across computed table key")
-        if (vm.count(constructor) != 1
-                or vm.count("if (hash != 0 && (array != 0 || open)) || Self::constructor_call(fields) {") != 1
-                or vm.count("return self.constructor_fields(env, fields, Value::Table(id), base, open);") != 1):
-            raise ValueError("review constructor staging, records and SETLIST publication")
-        debug = (ROOT / "src/debug.rs").read_text(encoding="utf8")
-        pending_line = """    pub(super) fn operand_event(&self, line: u32) -> bool {
-        self.hook_enabled
-            && !self.busy
-            && self.mask.contains(&b'l')
-            && self.sites.last().map_or(-1, CallSite::line) != i64::from(line)
-    }"""
-        prepare = """    fn prepare_call(&mut self, env: &Env, expr: &Expr) -> Result<(Value, Values)> {
-        match expr {
-            Expr::Call(f, args, line) => {
-                let mark = self.roots.mark();
-                let mut target = self.one(env, f)?;
-                let mut argv = self.argument_list(env, args, None, Some(&mut target), mark)?;
-                if self.debug_state.hook_enabled {
-                    self.operand_line(*line, Some(&mut target), &mut argv, mark)?;
-                }
-                let call = (target, argv);
-                if let Some(l) = self.debug_state.locals.last_mut() {
-                    l.source(env);
-                }
-                self.debug_state.source_line(*line);
-                self.check_callable(&call.0)
-                    .map_err(|err| self.context_at(err, env, f, Some(*line)))?;
-                Ok(call)
-            }
-            Expr::Method(base, name, args, line) => {
-                let mark = self.roots.mark();
-                let recv = self.one(env, base)?;
-                let mut f = self
-                    .lookup_identifier(recv.clone(), name)
-                    .map_err(|err| self.context(err, env, base))?
-                    .finish(self)?;
-                self.roots.value(&f);
-                let mut argv = self.argument_list(env, args, Some(recv), Some(&mut f), mark)?;
-                if self.debug_state.hook_enabled {
-                    self.operand_line(*line, Some(&mut f), &mut argv, mark)?;
-                }
-                if let Some(l) = self.debug_state.locals.last_mut() {
-                    l.source(env);
-                }
-                self.debug_state.source_line(*line);
-                self.check_callable(&f)
-                    .map_err(|err| self.context_at(err, env, expr, Some(*line)))?;
-                Ok((f, argv))
-            }
-            _ => Err("call expression expected".into()),
-        }
-    }"""
-        if debug.count(pending_line) != 1 or vm.count(prepare) != 1:
-            raise ValueError("review source line event and editable call positions")
-        preserve = """    pub(super) fn preserve_operands(&mut self, slots: &[(usize, Value)], depth: usize) {
-        if self.failed_operands {
-            return;
-        }
-        self.failed_operands = true;
-        let label: Rc<str> = Rc::from("(temporary)");
-        let bindings = Rc::make_mut(&mut self.bindings);
-        for (owner, value) in slots {
-            if *owner == depth {
-                bindings.push((label.clone(), Rc::new(RefCell::new(value.clone()))));
-            }
-        }
-    }
-
-    // An enclosing block of a failed frame has fewer live bindings. Keep
-    // the innermost view through the rest of the unwind.
-    pub(super) fn source_failure(&mut self, env: &Env) {
-        self.source(env);
-        self.failed_operands = true;
-    }
-
-    pub(super) fn source(&mut self, env: &Env) {
-        if self.failed_operands {
-            return;
-        }
-        self.view = None;
-        self.bindings = env.bindings.clone();"""
-        bindings = (ROOT / "src/locals.rs").read_text(encoding="utf8")
-        if bindings.count(preserve) != 1 or bindings.count("failed_operands: false,") != 1:
-            raise ValueError("review protected source frame operand snapshot")
-        if (vm.count(staged) != 1
-                or vm.count("self.argument_list(env, exprs, None, None, self.roots.mark())") != 1
-                or vm.count("&& !Self::argument_call(index)") != 1
-                or debug.count("for (_, value) in &self.operands {\n            visit(value);\n        }") != 1):
-            raise ValueError("review nested call prefix visibility and root replacement")
-        entry = vm[vm.index("    fn eval_call("):vm.index("    fn call(")]
-        one = vm[vm.index("    fn one("):vm.index("    fn eval(")]
-        evaluation = vm[vm.index("    fn eval("):vm.index("    fn eval_scoped")]
-        selected = """            let value = match &env.varargs {
-                Varargs::None => return Err("unexpected '...'".into()),
-                Varargs::Hidden(v) => locals::with_extra(v.as_ref(), |args| at(args, 0)),
-                Varargs::Named(slot) => at(
-                    &self
-                        .expand_varargs(slot.borrow().clone(), Some(1), env.bindings.len())
-                        .map_err(|err| self.context(err, env, expr))?,
-                    0,
-                ),
-            };
-            self.roots.value(&value);
-            return Ok(value);"""
-        if (vm.count(".invoke_evaluated(") != 2 or vm.count(".eval_call(") != 2
-                or selected not in one or "self.roots.restore(" in entry
-                or vm.count("vm.eval_call(env, expr, caller)") != 2
-                or vm.count("let limit = self.eval_dispatch_limit(&mark);\n"
-                            "        let result = self.guarded_to(limit, |vm| evaluate(vm, mark));") != 1
-                or vm.count("mark = caller;") != 2
-                or vm.count("self.roots.restore(mark);\n            match self.block_from(&mut env, &closure.body, 0)?") != 1
+        if (vm.count("mark = caller;") != 1
                 or vm.count("self.roots.restore(mark);\n                let stripped") != 1
-                or "self.roots.values(&values);\n        Ok(values)" not in evaluation
-                or any(fragment not in entry for fragment in (
-                    "let f = self.one(env, target)?;",
-                    "let index = self.one(env, index)?;",
-                    "argv.extend(self.eval(env, &Expr::Vararg)?);",
-                    "self.invoke_evaluated(f, argv, call_symbol(env, expr), caller)",
-                    "self.invoke_evaluated(f, args, call_symbol(env, expr), caller)",
-                    "let limit = self.dispatch_limit(&f, &caller);",
-                    "self.guarded_to(limit, |vm| vm.debug_call(f, args, name, false, caller))",
-                ))):
-            raise ValueError("review source call operand root coverage")
+                or vm.count("let limit = self.dispatch_limit(&f, &caller);") != 1
+                or vm.count("self.guarded_to(limit, |vm| vm.debug_call(f, args, name, false, caller))") != 1):
+            raise ValueError("review evaluated call operand root coverage")
         rust = rust.replace("fn value(&mut self, value: &Value) {",
                             "fn value(&mut self, value: &Value) -> () {")
     if name in ("partition", "sort_range"):
@@ -9901,14 +8629,7 @@ def check_register_fragment():
             or locals_source.count(bridge_window) != 1
             or locals_source.count(bridge_extra) != 1):
         raise ValueError("review loader call register window restoration")
-    # Both interpreters must fetch the current slots, including hook edits.
-    ast = (ROOT / "src/vm.rs").read_text(encoding="utf8")
-    slots = """control = crate::numeric_loop::Control::from_slots([
-                        scope.bindings[base].1.borrow().clone(),
-                        scope.bindings[base + 1].1.borrow().clone(),
-                        scope.bindings[base + 2].1.borrow().clone(),
-                    ]);
-                    let active = control.advance()?;"""
+    # The interpreter must fetch the current slots, including hook edits.
     advance = """Opcode::Forloop => {
                     let mut control = crate::numeric_loop::Control::from_slots([
                         r.read(a)?,
@@ -9921,7 +8642,7 @@ def check_register_fragment():
                         r.jump(-(ins.bx() as i64))?;
                     }
                 }"""
-    if ast.count(slots) != 1 or source.count(advance) != 1:
+    if source.count(advance) != 1:
         raise ValueError("review live numeric loop slot order and writeback")
     # The model uses only a subset of the opcode enum and omits const
     # evaluation. Compare the discriminants and operand method bodies.

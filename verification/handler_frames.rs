@@ -697,10 +697,7 @@ verus! {
 // BEGIN resume_transfer_root
 // pub(super) fn transfer_resume(&mut self, id: usize, caller: super::gc::Mark) {
 //     let direct = match self.threads.states.get(&id) {
-//         Some(State::New(Value::Function(f))) => {
-//             self.byte_functions.contains_key(f)
-//                 || self.functions.get(*f).is_some_and(Option::is_some)
-//         }
+//         Some(State::New(Value::Function(f))) => self.byte_functions.contains_key(f),
 //         Some(State::Suspended(stack)) => {
 //             matches!(stack.last(), Some(Activation::Lua(frame)) if !frame.paused_hook())
 //         }
@@ -1307,7 +1304,7 @@ verus! {
 //         self.call_peak = self.call_peak.max(self.stack.len());
 //     }
 //     self.sites.push(CallSite::default());
-//     let bindings = self.initial_bindings(0);
+//     let bindings = self.empty_bindings.get_or_insert_default().clone();
 //     self.locals.push(super::locals::Locals::empty(bindings));
 // }
 // END heap_hook_row_push

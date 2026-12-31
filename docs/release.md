@@ -72,10 +72,10 @@ interpreter. Speedup uses the ratio of reference to Lunox wall medians.
 
 The separate `--paths` group keeps the original five-case mean comparable.
 The integer loops run 100,000 iterations each. Identity, literal,
-duplicate-parameter and increment returns exercise the source loop
+duplicate-parameter and increment returns exercise the loop
 optimization. The nested case composes two pure calls. The counter
 case updates one captured integer before returning its argument. Both
-can run through guarded source loops. An active hook, execution budget,
+can run through guarded loops. An active hook, execution budget,
 or an unrecognized side effect keeps ordinary evaluation. The string
 case retains copy-on-write semantics. Repeated transforms can reuse
 a completed major mark only while the traced graph remains unchanged.

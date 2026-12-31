@@ -8,8 +8,7 @@ Text chunks flow through `lexer`, `compiler` and `codegen`, which lowers the
 syntax tree to register instructions for `bytevm`. The separate `lunoxc` path
 serializes the same lowered form with `chunk`. Binary chunks also run in
 `bytevm`. Test text and binary chunks separately, since their debug metadata
-and ownership differ. The `tree-source` feature selects the former tree
-evaluator in `vm` until it is removed.
+and ownership differ.
 
 ## Source map
 
@@ -257,7 +256,7 @@ It cannot certify a complete upstream pass on standard builds.
 The driver uses `tracegc.lua` and `bwcoercion.lua` as helpers.
 The separate `python3 scripts/heavy.py` audit runs the unmodified active
 table-growth case in `heavy.lua` under a 48 MiB Linux address space limit.
-Both VMs must catch the allocation failure, report a nonempty table and
+Both implementations must catch the allocation failure, report a nonempty table and
 finish with `OK` for source and both compilers' chunks. Table capacities
 can differ. The commented-out exhaustion experiments remain disabled. A timeout, missing marker or failure shared by both
 engines never counts as a successful comparison.
@@ -410,11 +409,9 @@ per Lua closure upvalue pointer and sixteen bytes per embedded
 C closure slot. A light C function has no separate allocation. The
 reference build checks both offsets and slot widths. The differential
 case allocates 32 distinct capture-free functions in a preallocated table.
-Both engines charge a 40-byte UpVal once per distinct captured slot.
+The census charges a 40-byte UpVal once per distinct captured slot.
 The active chunk’s environment is already allocated. The parser propagates each resolved outer binding through the intervening
-functions. Source closures retain only those cells at evaluation time.
-A query can count the live cells without compiling the function. This
-also lets weak tables release objects referenced only by unused locals. A probe creates three closures with four references to two cells
+functions. Closures retain only those cells. This lets weak tables release objects referenced only by unused locals. A probe creates three closures with four references to two cells
 (208 bytes) and then adds another reference in a fourth closure (40 bytes).
 Both standalone and hosted counts include each distinct loaded prototype
 using the LP64 Lua 5.5.1 layout. A 128-byte header precedes the charges
@@ -432,7 +429,7 @@ ordinary long strings once per backing allocation. The reference probe
 checks a repeated 40-byte value and two distinct 41-byte strings, one
 of which has a second reference. The increase is 213 bytes. This table census
 does not include string-table resizing or strings reachable only from
-frames. Both paths visit prototype names and constants. Long source labels retain the parser's shared owner.
+frames. The census visits prototype names and constants. Long source labels retain the parser's shared owner.
 For executable chunks each long debug string retains the wire definition
 it references, including backreferences to constants. Standalone debug
 vectors in the public Proto remain owned copies. Source-local names with

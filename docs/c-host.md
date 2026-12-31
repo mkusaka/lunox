@@ -86,8 +86,7 @@ Three differences remain, and the script normalizes only those.
   `load-reader` and `api-reader` rows compare the distinct outcomes
   instead of request positions.
 * `lua_gettop` in a C call hook on a Lua function counts its registers in
-  Lua, including stale values. Lunox has no registers for source functions
-  and shows nil in binary ones. The `api-hook` row drops these two slots.
+  Lua, including stale values. Lunox shows nil there. The `api-hook` row drops these two slots.
 * Nested Lua functions without a library call, callback or guest allocation
   acquire their call records when the enclosing API request ends. A refusal
   at that point is ignored, where Lua raises a memory error on entry. For
@@ -546,7 +545,7 @@ and control flow through callbacks.
   original keys and address intact. This path retries locally without
   collecting. The checks also cover library registration, rawset, table.move
   and reference slots. A final call or vararg in a table constructor can exceed the
-  original array hint. Both interpreters request the final list size before
+  original array hint. The VM requests the final list size before
   storing those results. Counted loops split dense writes at the next
   allocation boundary so a refused resize preserves completed writes.
   Internal library objects and tables without host identities can still

@@ -55,17 +55,6 @@ fn read_extra<T:Copy>(values:&[T],key:i64) -> (out:Option<T>)
         // END RUST
     }
 
-    fn vararg_width(total: usize, prefix: usize) -> (out: usize)
-        ensures
-            out == if prefix < total {total-prefix} else {0},
-            out > 0 ==> prefix+out == total,
-            out == 0 <==> total <= prefix,
-    {
-        // START RUST
-        total.saturating_sub(prefix)
-        // END RUST
-    }
-
     fn vararg_space(used: usize, count: usize) -> (fits: bool)
         ensures
             fits <==> used + count <= 1000000,

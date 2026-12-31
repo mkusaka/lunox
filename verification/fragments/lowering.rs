@@ -444,43 +444,6 @@ pub(super) fn compile_literal(r:&mut Frame,event:usize,flip:bool,v:i64,dest:u8,r
     }
     step(r)
 }
-// Project a serialized closure's synthetic parent. It has one upvalue
-// (_ENV), and each non-environment name occupies its ordinal register.
-spec fn projected(names:Seq<&str>, bindings:Seq<(String,usize)>) -> bool {
-    &&& names.len()==bindings.len()
-    &&& forall |i:int| 0<=i<names.len() ==> #[trigger] bindings[i].0@ == names[i]@
-        && bindings[i].1==i && names[i]@!="_ENV"@
-}
-
-    fn capture_position(names: &[&str], name: &str) -> (slot: Option<(bool, usize)>)
-        ensures
-            name@=="_ENV"@ ==> slot==Some((false,0usize)),
-            name@!="_ENV"@ ==> forall |env:Seq<(String,usize)>| #[trigger] projected(names@,env)
-                ==> slot==match lookup(env,name@,names@.len()) {
-                    Some(reg)=>Some((true,reg)), None=>None,
-                },
-    {
-        // START RUST
-        if name == "_ENV" {
-            return Some((false, 0));
-        }
-        let mut n = names.len();
-        while n != 0
-            invariant
-                n <= names.len(),
-                name@!="_ENV"@,
-                forall |env:Seq<(String,usize)>| #[trigger] projected(names@,env)
-                    ==> lookup(env,name@,n as nat)==lookup(env,name@,names@.len()),
-            decreases n,
-        {
-            n -= 1;
-            if names[n] == name {
-                return Some((true, n));
-            }
-        }
-        None
-        // END RUST
-    }
 }
 
 // Expose only the decoded helper fields to the fallback proof. The

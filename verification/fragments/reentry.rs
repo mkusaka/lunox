@@ -285,6 +285,3 @@ fn compiled(ds:&[Declaration],pcs:&[usize],target:usize,offset:usize)
     (level,stack,calls)
 }
 }
-
-#[path = "shadow.rs"]
-mod shadow;
