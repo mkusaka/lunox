@@ -205,7 +205,7 @@ static void run(lua_State *L) {
 /* Run in a fresh process before pthread stack caching. Bound address
  * space only during creation to force one of the fallback sizes. Restore
  * the original limit before exercising callbacks and continuations. */
-static void fallback_limit(unsigned long headroom) {
+static void fallback_limit(unsigned long headroom,const char *only) {
     struct rlimit saved;
     assert(!getrlimit(RLIMIT_AS,&saved));
     FILE *statm=fopen("/proc/self/statm","r");
@@ -220,20 +220,23 @@ static void fallback_limit(unsigned long headroom) {
     lua_State *L=luaL_newstate();
     assert(!setrlimit(RLIMIT_AS,&saved));
     assert(L);
-    check_peer_limit(L,199);
-    assert(lua_gettop(L)==0);
-    check_mixed_peer_limit(L);
-    check_peer_continuations(L,1);
+    if (!only) {
+        check_peer_limit(L,199);
+        assert(lua_gettop(L)==0);
+        check_mixed_peer_limit(L);
+    }
+    check_callback_depths(L,only);
+    if (!only) check_peer_continuations(L,1);
     lua_close(L);
 }
 
 int main(int argc,char **argv) {
-    if (argc==2 && !strcmp(argv[1],"fallback-limit")) {
-        fallback_limit(24u<<20);
+    if (argc>=2 && !strcmp(argv[1],"fallback-limit")) {
+        fallback_limit(24u<<20,argc>=3 ? argv[2] : NULL);
         return 0;
     }
-    if (argc==2 && !strcmp(argv[1],"fallback-limit-small")) {
-        fallback_limit(12u<<20);
+    if (argc>=2 && !strcmp(argv[1],"fallback-limit-small")) {
+        fallback_limit(12u<<20,argc>=3 ? argv[2] : NULL);
         return 0;
     }
     alloc_test();

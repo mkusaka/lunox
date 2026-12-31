@@ -2933,6 +2933,17 @@ impl Lua {
         result
     }
 
+    // A C library function enters its callback through lua_call.
+    fn with_native_call<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        if native_call_full(self.native_depth, self.sync_dispatches) {
+            return Err("C stack overflow".into());
+        }
+        self.sync_dispatches += 1;
+        let result = f(self);
+        self.sync_dispatches -= 1;
+        result
+    }
+
     fn native_library_transfer(
         &mut self,
         target: Value,
@@ -3121,11 +3132,9 @@ impl Lua {
         let resolved;
         let id = match target {
             Value::Function(id) => id,
-            // luaL_tolstring invokes its metamethod through lua_call,
-            // so repeated mixed conversion consumes native depth too.
-            Value::Native("tostring" | "print" | "string.format")
-                if self.host_call_reentered() && self.native_depth < NATIVE_LIMIT =>
-            {
+            // Library callbacks such as readers, loaders and __tostring run
+            // through lua_call, so mixed reentry consumes native depth too.
+            Value::Native(_) if self.host_call_reentered() && self.native_depth < NATIVE_LIMIT => {
                 return Some(NATIVE_LIMIT * 2 + 64);
             }
             Value::Native(_) => return None,
@@ -3142,8 +3151,11 @@ impl Lua {
                 || self.functions.get(*id).is_some_and(Option::is_some)
         };
         let callback = matches!(self.callbacks.get(id), Some(Callback::Peer(h)) if *h > 0);
+        // Negative handles are library functions exposed to the C host.
+        let library = matches!(self.callbacks.get(id), Some(Callback::Peer(h)) if *h < 0);
         let mixed = self.host_call_reentered()
-            && (lua_closure(id)
+            && (library
+                || lua_closure(id)
                 || callback
                     && self.depth >= NATIVE_LIMIT
                     && self
