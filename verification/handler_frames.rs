@@ -453,29 +453,42 @@ verus! {
 // BEGIN failed_callable_arguments
 // let end = r.end(a + 1, b)?;
 // let callee = r.read(a)?;
-// if !matches!(callee, Value::Native(_) | Value::Function(_)) {
-//     self.check_callable(&callee).map_err(|err| {
-//         // Lua sets top to the end of the arguments before
-//         // resolving __call. An error appends the operand
-//         // description and diagnostic at that exact top.
-//         #[cfg(feature = "c-host")]
-//         if self.peer.is_some() && self.unrecoverable() {
-//             r.materialize_spill();
-//             Rc::make_mut(&mut r.regs).truncate(end);
-//         }
-//         self.register_error(r, a, err)
-//     })?;
+// let checked = if matches!(callee, Value::Native(_) | Value::Function(_)) {
+//     Ok(())
+// } else {
+//     vm.check_callable(&callee)
+// };
+// if let Err(err) = checked {
+//     return Err(vm.uncallable(r, a, end, err));
 // }
+// Ok((callee, end))
 // END failed_callable_arguments
 
+// BEGIN failed_call_uncallable
+// pub(crate) fn uncallable(
+//     &mut self,
+//     r: &mut Frame,
+//     a: usize,
+//     _end: usize,
+//     err: String,
+// ) -> String {
+//     #[cfg(feature = "c-host")]
+//     if self.peer.is_some() && self.unrecoverable() {
+//         r.materialize_spill();
+//         Rc::make_mut(&mut r.regs).truncate(_end);
+//     }
+//     self.register_error(r, a, err)
+// }
+// END failed_call_uncallable
+
 // BEGIN failed_call_end
-// fn end(&mut self, start: usize, count: usize) -> Result<usize> {
+// pub(crate) fn end(&mut self, start: usize, count: usize) -> Result<usize> {
 //     result_end(&mut self.top, start, count).ok_or_else(|| "missing open result list".into())
 // }
 // END failed_call_end
 
 // BEGIN failed_call_register_label
-// fn register_error(&mut self, r: &Frame, reg: usize, err: String) -> String {
+// pub(crate) fn register_error(&mut self, r: &Frame, reg: usize, err: String) -> String {
 //     let prefix = self.instruction_prefix(r);
 //     let label = super::symbols::register(&r.function.proto, r.pc - 1, reg);
 //     self.operand_error(prefix, err, label)

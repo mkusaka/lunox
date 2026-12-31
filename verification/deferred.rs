@@ -1621,7 +1621,7 @@ verus! {
         deferred_read(t.sparse,Key::Bytes(name));
     }
     // BEGIN LOOKUP
-    // pub(super) fn lookup_op(&self, base: Value, key: Value) -> Result<Operation> {
+    // pub(crate) fn lookup_op(&self, base: Value, key: Value) -> Result<Operation> {
     //     if let Value::Bytes(text) = &key {
     //         return self.lookup_text(base, text);
     //     }
@@ -1646,45 +1646,51 @@ verus! {
     // }
     // END LOOKUP TEXT
 
+    // BEGIN FIELD CONSTANT
+    // pub(crate) fn lookup_constant(&self, r: &Frame, base: Value, n: usize) -> Result<Operation> {
+    //     match r.function.proto.constants.get(n) {
+    //         Some(Constant::Bytes(key)) => self.lookup_text(base, key),
+    //         _ => Err("expected short string field name".into()),
+    //     }
+    // }
+    // END FIELD CONSTANT
     // BEGIN REGISTER FIELD
-    // Opcode::Gettabup
-    // | Opcode::Gettable
-    // | Opcode::Geti
-    // | Opcode::Getfield
-    // | Opcode::SelfOp => {
+    // fn read_index(vm: &mut Lua, r: &mut Frame, name: Opcode, ins: Instruction) -> Result<Option<Step>> {
+    //     let (a, b, c) = (ins.a(), ins.b(), ins.c());
     //     let base = if name == Opcode::Gettabup {
-    //         self.live_upvalue(r, b)?.borrow().clone()
+    //         vm.upvalue(r, b)?
     //     } else {
     //         r.read(b)?
     //     };
-    //     let operation = match name {
-    //         Opcode::Gettable => self.lookup_op(base, r.read(c)?),
-    //         Opcode::Geti => self.lookup_op(base, Value::Int(c as i64)),
+    //     let found = match name {
+    //         Opcode::Gettable => vm.lookup_op(base, r.read(c)?),
+    //         Opcode::Geti => vm.lookup_op(base, Value::Int(c as i64)),
     //         _ => {
-    //             let Some(Constant::Bytes(key)) = r.function.proto.constants.get(c)
-    //             else {
-    //                 return Err("expected short string field name".into());
-    //             };
     //             if name == Opcode::SelfOp {
     //                 r.write(a + 1, base.clone())?;
     //             }
-    //             self.lookup_text(base, key)
+    //             vm.lookup_constant(r, base, c)
     //         }
-    //     }
-    //     .map_err(|err| {
-    //         if name == Opcode::Gettabup {
-    //             self.upvalue_error(r, b, err)
+    //     };
+    //     #[cfg(verus_keep_ghost)]
+    //     proof_decl! { let ghost mid = *r; }
+    //     let out = match found {
+    //         Ok(operation) => finish(vm, r, operation, Destination::Register(a), None),
+    //         Err(err) => Err(if name == Opcode::Gettabup {
+    //             vm.upvalue_error(r, b, err)
     //         } else {
-    //             self.register_error(r, b, err)
+    //             vm.register_error(r, b, err)
+    //         }),
+    //     };
+    //     #[cfg(verus_keep_ghost)]
+    //     proof! {
+    //         if name == Opcode::SelfOp {
+    //             assert(witness(mid));
+    //             assert(self_call(*old(vm), *vm, *old(r), mid, *r, ins,
+    //                 got(old(r).regs@, b as int)->Ok_0, out));
     //         }
-    //     })?;
-    //     if let Some(step) = r.evaluate_visible(
-    //         operation,
-    //         Destination::Register(a),
-    //         &mut self.debug_state,
-    //     )? {
-    //         return Ok(step);
     //     }
+    //     out
     // }
     // END REGISTER FIELD
 
@@ -1722,7 +1728,7 @@ verus! {
     // END LOOKUP CHAIN
 
     // BEGIN ASSIGN
-    // pub(super) fn assign_op(&mut self, base: Value, key: Value, value: Value) -> Result<Operation> {
+    // pub(crate) fn assign_op(&mut self, base: Value, key: Value, value: Value) -> Result<Operation> {
     //     let (slot, number) = assignment_key(key);
     //     self.assign_slot(base, slot, number, value)
     // }

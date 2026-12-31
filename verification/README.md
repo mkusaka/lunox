@@ -1026,6 +1026,28 @@ identity, use unique tokens for equal contents throughout the trace.
 This does not model interning by the runtime, allocation failures,
 numeric conversions, yielding or user-defined concatenation.
 
+## Frame dispatch kernel
+
+Run `verus --crate-type lib verification/dispatch.rs`. The unit verifies
+[src/kernels/dispatch.rs](../src/kernels/dispatch.rs), which the runtime
+calls for every tag except SETLIST, CALL, TAILCALL, RETURN, VARARGPREP and
+VARARG, and also for the call preparation of CALL and TAILCALL, pending
+CONCAT reductions and a hook's arithmetic continuation. `step_post` is one
+step theorem over those tags. It states which operation is selected and in
+what operand order, that a metamethod call publishes the caller site, parks
+the destination and writes no register, that a failure writes no
+destination and keeps the effects before it (the SELF receiver copy, the
+shrunk CONCAT window, hook edits), and which register or helper is blamed
+at which pc.
+
+The kernel is the running code. The `Frame` and `Lua` it is checked
+against are models: each VM method logs one event and returns an arbitrary
+answer from the initial state. The theorem therefore assumes that the
+runtime methods behave like those models, including lookup, metamethod
+choice inside a `prepare_*` call, error text, hooks and GC, and that the
+shared cells of a frame behave like its vector of registers. CALL, RETURN
+and the variadic tags are outside this unit.
+
 ## Dispatch coverage and limits
 
 Of the 85 [wire tags](../src/opcode.rs), 77 can start a continuing

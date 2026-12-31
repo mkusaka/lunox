@@ -19,6 +19,9 @@ use crate::vm::{Lua, Value};
 #[cfg(not(verus_keep_ghost))]
 type Result<T> = std::result::Result<T, String>;
 
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures completed(*old(r), *final(r), dest, value, out is Ok),
+))]
 pub(crate) fn complete(r: &mut Frame, dest: Destination, value: Value) -> Result<()> {
     match dest {
         Destination::Register(reg) => r.write(reg, value),
@@ -31,6 +34,9 @@ pub(crate) fn complete(r: &mut Frame, dest: Destination, value: Value) -> Result
 
 // Metamethods run above the caller frame, except CONCAT, whose pair is the
 // current right edge of its shrinking run.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures finished(old(vm).log@, *final(vm), *old(r), *final(r), operation, dest, pair, out),
+))]
 #[inline(always)]
 pub(crate) fn finish(
     vm: &mut Lua,
@@ -53,6 +59,10 @@ pub(crate) fn finish(
     }
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires lookups(name), ins_ok(ins),
+    ensures read_post(*old(vm), *final(vm), *old(r), *final(r), name, ins, out),
+))]
 #[inline(always)]
 fn read_index(vm: &mut Lua, r: &mut Frame, name: Opcode, ins: Instruction) -> Result<Option<Step>> {
     let (a, b, c) = (ins.a(), ins.b(), ins.c());
@@ -71,16 +81,30 @@ fn read_index(vm: &mut Lua, r: &mut Frame, name: Opcode, ins: Instruction) -> Re
             vm.lookup_constant(r, base, c)
         }
     };
-    match found {
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost mid = *r; }
+    let out = match found {
         Ok(operation) => finish(vm, r, operation, Destination::Register(a), None),
         Err(err) => Err(if name == Opcode::Gettabup {
             vm.upvalue_error(r, b, err)
         } else {
             vm.register_error(r, b, err)
         }),
+    };
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        if name == Opcode::SelfOp {
+            assert(witness(mid));
+            assert(self_call(*old(vm), *vm, *old(r), mid, *r, ins,
+                got(old(r).regs@, b as int)->Ok_0, out));
+        }
     }
+    out
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures write_post(*old(vm), *final(vm), *old(r), *final(r), name, ins, out),
+))]
 #[inline(always)]
 fn write_index(
     vm: &mut Lua,
@@ -106,6 +130,9 @@ fn write_index(
     }
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures unary_post(*old(vm), *final(vm), *old(r), *final(r), name, ins, out),
+))]
 #[inline(always)]
 fn unary(vm: &mut Lua, r: &mut Frame, name: Opcode, ins: Instruction) -> Result<Option<Step>> {
     let op = match name {
@@ -120,6 +147,9 @@ fn unary(vm: &mut Lua, r: &mut Frame, name: Opcode, ins: Instruction) -> Result<
     }
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures compare_post(*old(vm), *final(vm), *old(r), *final(r), name, ins, out),
+))]
 #[inline(always)]
 fn compare(vm: &mut Lua, r: &mut Frame, name: Opcode, ins: Instruction) -> Result<Option<Step>> {
     let op = match name {
@@ -139,6 +169,10 @@ fn compare(vm: &mut Lua, r: &mut Frame, name: Opcode, ins: Instruction) -> Resul
     finish(vm, r, operation, Destination::Test(ins.k()), None)
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires old(r).pc < usize::MAX,
+    ensures math_post(*old(vm), *final(vm), *old(r), *final(r), name, ins, out),
+))]
 #[inline(always)]
 fn calculate(vm: &mut Lua, r: &mut Frame, name: Opcode, ins: Instruction) -> Result<Option<Step>> {
     let Some(op) = arithmetic(name) else {
@@ -175,6 +209,8 @@ fn calculate(vm: &mut Lua, r: &mut Frame, name: Opcode, ins: Instruction) -> Res
         ));
     }
     if !primitive && (hooked || vm.has_metatable(&lhs) || vm.has_metatable(&rhs)) {
+        #[cfg(verus_keep_ghost)]
+        proof! { assert(framed(moved(*old(r), old(r).pc + 1), *r)); }
         return retry_arithmetic(vm, r, helper, ins.a());
     }
     let (x, y) = if name == Opcode::Shli {
@@ -190,6 +226,10 @@ fn calculate(vm: &mut Lua, r: &mut Frame, name: Opcode, ins: Instruction) -> Res
 
 // Also the continuation of a hook that yielded between an arithmetic
 // instruction and its helper. The operands come from the live registers.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures selected(old(vm).log@.push(Ev::Helper(helper, old(r).regs@)), answer(*old(vm)), *final(vm),
+        *old(r), *final(r), Destination::Register(target), None, None, out),
+))]
 #[inline]
 pub(crate) fn retry_arithmetic(
     vm: &mut Lua,
@@ -203,6 +243,10 @@ pub(crate) fn retry_arithmetic(
 
 // One reduction of the pending window [start, end). A longer primitive run
 // goes first, then the rightmost pair.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires start + 2 <= end <= 511, run_ok(*old(vm), start, end),
+    ensures concat_post(*old(vm), *final(vm), *old(r), *final(r), start, end, out),
+))]
 #[inline(always)]
 pub(crate) fn concat_step(
     vm: &mut Lua,
@@ -210,9 +254,12 @@ pub(crate) fn concat_step(
     start: usize,
     end: usize,
 ) -> Result<Option<Step>> {
-    if end - start > 2
-        && let Some((first, value)) = vm.concat_registers(r, start, end)?
-    {
+    let run = if end - start > 2 {
+        vm.concat_registers(r, start, end)?
+    } else {
+        None
+    };
+    if let Some((first, value)) = run {
         vm.charge_text(&value);
         r.write(first, value)?;
         if first > start {
@@ -244,8 +291,17 @@ pub(crate) fn concat_step(
 
 // CLOSE gives every register from A up a new cell with the same value, so
 // closures keep the old one.
+#[cfg_attr(verus_keep_ghost, verus_spec(    ensures *final(r) == (Frame { detached: final(r).detached, ..*old(r) }),
+        forall |i: int| from <= i < old(r).regs.len() ==> #[trigger] final(r).detached@.contains(i),
+))]
 pub(crate) fn detach_registers(r: &mut Frame, from: usize) {
     let mut i = from;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant from <= i,
+            *r == (Frame { detached: r.detached, ..*old(r) }),
+            forall |j: int| from <= j < i && j < old(r).regs.len() ==> #[trigger] r.detached@.contains(j),
+        decreases r.regs.len() - i,
+    ))]
     while i < r.width() {
         r.detach(i);
         i += 1;
@@ -253,6 +309,20 @@ pub(crate) fn detach_registers(r: &mut Frame, from: usize) {
 }
 
 // Lua sets top to the end of the arguments before resolving __call.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires 0 < old(r).pc, a <= 255, b <= 255,
+    ensures
+        final(vm).log@ == old(vm).log@.push(Ev::Expose((old(r).pc - 1) as usize, a)),
+        *final(r) == *old(r),
+        match got(old(r).regs@, a as int) {
+            Err(e) => out == Err::<(Value,usize),Error>(e),
+            Ok(c) => if !(c is Native) && !(c is Function) && old(vm).unit is Err {
+                out == Err::<(Value,usize),Error>(blamed(Blame::Uncallable(a), old(vm).unit->Err_0, old(r).pc))
+            } else {
+                out == Ok::<(Value,usize),Error>((c, if b == 0 { old(r).top } else { (a + b) as usize }))
+            },
+        },
+))]
 #[inline(always)]
 pub(crate) fn begin_call(
     vm: &mut Lua,
@@ -263,15 +333,22 @@ pub(crate) fn begin_call(
     vm.expose(r, r.pc - 1, a);
     let end = r.end(a + 1, b)?;
     let callee = r.read(a)?;
-    if !matches!(callee, Value::Native(_) | Value::Function(_))
-        && let Err(err) = vm.check_callable(&callee)
-    {
+    let checked = if matches!(callee, Value::Native(_) | Value::Function(_)) {
+        Ok(())
+    } else {
+        vm.check_callable(&callee)
+    };
+    if let Err(err) = checked {
         return Err(vm.uncallable(r, a, end, err));
     }
     Ok((callee, end))
 }
 
 // Every tag except SETLIST, CALL, TAILCALL, RETURN, VARARGPREP and VARARG.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires ins_ok(ins), 0 < old(r).pc < 1_000_000_000,
+    ensures step_post(*old(vm), *final(vm), *old(r), *final(r), name, ins, out),
+))]
 #[inline(always)]
 pub(crate) fn execute(
     vm: &mut Lua,
@@ -297,6 +374,15 @@ pub(crate) fn execute(
         }
         Opcode::Loadnil => {
             let mut i = 0;
+            #[cfg_attr(verus_keep_ghost, verus_spec(
+                invariant ins_ok(ins), a == ins.ra, b == ins.rb, i <= b + 1,
+                    name == Opcode::Loadnil, *vm == *old(vm),
+                    framed(*old(r), *r), r.regs.len() == old(r).regs.len(),
+                    i > 0 ==> a + i <= r.regs.len(),
+                    forall |j: int| 0 <= j < r.regs.len() ==> #[trigger] r.regs@[j]
+                        == if a <= j < a + i { Value::Nil } else { old(r).regs@[j] },
+                decreases b + 1 - i,
+            ))]
             while i <= b {
                 r.write(a + i, Value::Nil)?;
                 i += 1;
@@ -388,18 +474,14 @@ pub(crate) fn execute(
             let label = Some(("for iterator", "for iterator"));
             return Ok(Some(Step::Call(callee, args, label)));
         }
-        Opcode::Tforloop => {
-            if !matches!(r.read(a + 3)?, Value::Nil) {
-                r.jump(-(ins.bx() as i64))?;
-            }
-        }
+        Opcode::Tforloop if r.read(a + 3)? != Value::Nil => r.jump(-(ins.bx() as i64))?,
+        Opcode::Tforloop => {}
         Opcode::Closure => r.write(a, vm.new_closure(r, ins.bx())?)?,
         Opcode::Getvarg => r.write(a, vm.hidden_argument(r, c)?)?,
-        Opcode::Errnnil => {
-            if !matches!(r.read(a)?, Value::Nil) {
-                return Err(vm.global_error(r, ins.bx()));
-            }
+        Opcode::Errnnil if r.read(a)? != Value::Nil => {
+            return Err(vm.global_error(r, ins.bx()));
         }
+        Opcode::Errnnil => {}
         _ => return calculate(vm, r, name, ins),
     }
     Ok(None)

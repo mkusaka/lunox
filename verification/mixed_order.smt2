@@ -253,7 +253,7 @@
 ; The primitive dispatch and strict comparison branches preserve operand
 ; order. The equality branches use the same exact conversion for <=, >=.
 ; BEGIN meta::numeric_primitive
-; pub(super) fn numeric_primitive(op: &str, a: &Value, b: &Value) -> bool {
+; pub(crate) fn numeric_primitive(op: &str, a: &Value, b: &Value) -> bool {
 ;     if matches!(op, "&" | "|" | "~" | "<<" | ">>") {
 ;         integer_operand(a) && integer_operand(b)
 ;     } else {
