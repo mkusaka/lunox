@@ -1331,6 +1331,12 @@ verus! {
 
 // BEGIN reservation_protocol
 // pub(in crate::vm) fn reserve_host_finalizers(&mut self) -> Result<bool> {
+//     if self.peer.as_ref().is_none_or(|peer| peer.gc_top.is_none()) {
+//         return Ok(true);
+//     }
+//     #[cfg(target_os = "linux")]
+//     self.host_reserve_frames()?;
+//     let [levels, _] = self.host_call_levels();
 //     let Some(peer) = &mut self.peer else {
 //         return Ok(true);
 //     };
@@ -1344,7 +1350,7 @@ verus! {
 //     send(
 //         Reply::ReserveFinalizers,
 //         if c_collection { top } else { -top },
-//         &[],
+//         &(levels as i64).to_le_bytes(),
 //     )?;
 //     let (op, stack, frames, data) = super::receive().map_err(|e| e.to_string())?;
 //     if !matches!(op.as_str(), "reserved" | "deferred")
@@ -1544,7 +1550,12 @@ verus! {
 // if (status == LX_RESERVE_FINALIZERS) {
 //     /* A negative request comes from Lua collectgarbage, with
 //      * no enclosing lua_gc to consume the sweep flag. */
+//     int64_t levels;
+//     if (n!=8 || !transfer(L->fd,&levels,8,0)) abort();
+//     int32_t previous=L->levels;
+//     L->levels=(int32_t)levels;
 //     reserve_finalizers(L,(size_t)(value<0 ? -value : value),value>0);
+//     L->levels=previous;
 //     continue;
 // }
 // END allocation_reservation_reply
@@ -1615,7 +1626,11 @@ verus! {
 //     size_t size = ordinary ? string_allocation((size_t)n) : sizeof(Buffer)+(size_t)n+1;
 //     if (!size) abort();
 //     if (ordinary) reserve_copy(owner(L),(size_t)n);
-//     Buffer *buf = client_resize(L,NULL,ordinary ? LUA_TSTRING : 0,size);
+//     /* The serialized chunk is transport storage. Lua streams it
+//      * to the writer without a guest allocation. */
+//     int private = status == LX_DONE && !strcmp(op,"dump");
+//     Buffer *buf = private ? malloc(size)
+//         : client_resize(L,NULL,ordinary ? LUA_TSTRING : 0,size);
 //     if (!buf) {
 //         drain_payload(L,(size_t)n,status==LX_OUTPUT ? stdout : NULL);
 //         if (status == LX_OUTPUT) continue;
@@ -1641,7 +1656,7 @@ verus! {
 //         client_resize(L,buf,size,0);
 //         continue;
 //     }
-//     if (status == LX_DONE && !strcmp(op,"dump")) {
+//     if (private) {
 //         buf->len = n;
 //         shared(L)->dump = buf;
 //         return value;

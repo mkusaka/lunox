@@ -3,9 +3,101 @@ use super::{ApiStack, Lua, Reply, Result, Value, Values, bytes, send};
 use Value::{Bool, Bytes, Float, Int};
 
 impl Lua {
+    // Lua acquires one CallInfo per nested activation, before anything the
+    // callee allocates. The worker enters Lua and library functions alone,
+    // so catch up before the next request the client allocator can observe.
+    #[cfg(target_os = "linux")]
+    pub(in crate::vm) fn host_reserve_frames(&mut self) -> Result<bool> {
+        let id = self.threads.current;
+        let [_, peak] = self.host_call_levels();
+        let Some(peer) = &mut self.peer else {
+            return Ok(true);
+        };
+        let sizes = peer.stack_bytes.entry(id).or_insert((720, 0));
+        if peak * 64 <= sizes.1 {
+            return Ok(true);
+        }
+        let tid = i64::try_from(id).map_err(|_| "invalid call thread")?;
+        // Retry once, like the other reservations made by the worker.
+        for _ in 0..2 {
+            send(Reply::ReserveFrames, peak as i64, &tid.to_le_bytes())?;
+            let (op, total, _, data) = super::receive().map_err(|e| e.to_string())?;
+            if op != "framecount" || !data.is_empty() || total < -1 {
+                return Err("invalid call record reply".into());
+            }
+            let Ok(total) = usize::try_from(total) else {
+                return Ok(true);
+            };
+            sizes.1 = total * 64;
+            if total >= peak {
+                return Ok(true);
+            }
+        }
+        self.host_forget_frames();
+        Ok(false)
+    }
+
+    // A refused entry leaves its activation without a record. Do not
+    // request one after the error has already unwound it.
+    #[cfg(target_os = "linux")]
+    pub(super) fn host_forget_frames(&mut self) {
+        let frames = self.host_frames(self.threads.current);
+        let state = &mut self.debug_state;
+        state.call_peak = state.call_peak.min(state.call_base + frames);
+    }
+
+    fn host_frames(&self, id: usize) -> usize {
+        self.peer
+            .as_ref()
+            .and_then(|peer| peer.stack_bytes.get(&id))
+            .map_or(0, |sizes| sizes.1 / 64)
+    }
+
+    // Records for Lua and library calls are not requested from the default
+    // allocator. A client that replaces it must not be asked for them late.
+    pub(super) fn host_replace_allocator(&mut self, custom: bool) {
+        let peer = self.peer.as_mut().unwrap();
+        if !std::mem::replace(&mut peer.custom_allocator, custom) && custom {
+            let threads: Vec<usize> = peer.thread_handles.iter().copied().chain([0]).collect();
+            for id in threads {
+                let frames = self.host_frames(id);
+                let state = self.threads.debug_for(id, &mut self.debug_state);
+                state.call_base = state.call_peak.saturating_sub(frames);
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(in crate::vm) fn host_enter_frames(&mut self) -> Result<()> {
+        if self.host_reserve_frames()? {
+            Ok(())
+        } else {
+            self.host_quota_error()?;
+            Err("not enough memory".into())
+        }
+    }
+
+    // The active and the highest activation count for a client callback,
+    // whose own record is acquired on entry.
+    pub(super) fn host_call_levels(&mut self) -> [usize; 2] {
+        if !self.peer.as_ref().is_some_and(|peer| peer.custom_allocator) {
+            return [0, 0];
+        }
+        let state = &mut self.debug_state;
+        let levels = state.stack.len();
+        let peak = std::mem::replace(&mut state.call_peak, levels);
+        [levels, peak].map(|count| count.saturating_sub(state.call_base))
+    }
+
     // No recursive API request while the client holds a partial reservation.
     // A failed second allocation still leaves the first spare available.
     pub(in crate::vm) fn reserve_host_finalizers(&mut self) -> Result<bool> {
+        if self.peer.as_ref().is_none_or(|peer| peer.gc_top.is_none()) {
+            return Ok(true);
+        }
+        #[cfg(target_os = "linux")]
+        self.host_reserve_frames()?;
+        let [levels, _] = self.host_call_levels();
         let Some(peer) = &mut self.peer else {
             return Ok(true);
         };
@@ -19,7 +111,7 @@ impl Lua {
         send(
             Reply::ReserveFinalizers,
             if c_collection { top } else { -top },
-            &[],
+            &(levels as i64).to_le_bytes(),
         )?;
         let (op, stack, frames, data) = super::receive().map_err(|e| e.to_string())?;
         if !matches!(op.as_str(), "reserved" | "deferred")

@@ -656,6 +656,10 @@ def check(module, model, name):
         dispatch = """        self.exit_request = None;
         let pending = std::mem::take(&mut self.finalizers.order);
         self.finalize(pending.into_owned());
+        // Closing drains the queue even after an emergency collection.
+        while std::mem::take(&mut self.finalizers.interrupted) {
+            self.finalize(Vec::new());
+        }
         (self.take_output(), self.take_exit_request())"""
         if (gc.count(registration) != 1
                 or gc.count("self.finalizers.order.to_mut().push(id);") != 1
@@ -2347,11 +2351,18 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
         direct_setup = """        s.values = args;
         s.registry = Table(self.registry);
         s.upvalues = self.callback_slots[&id].clone();
-        send(
-            Reply::Call,
-            handle,
-            &(self.threads.current as i64).to_le_bytes(),
-        )?;"""
+        let [levels, peak] = self.host_call_levels();
+        let mut entry = [0; 24];
+        for (field, value) in
+            entry
+                .as_chunks_mut::<8>()
+                .0
+                .iter_mut()
+                .zip([self.threads.current, levels, peak])
+        {
+            field.copy_from_slice(&(value as i64).to_le_bytes());
+        }
+        send(Reply::Call, handle, &entry)?;"""
         direct_handoff = """        // Each request now traces the current row, including any edits.
         self.roots.restore(caller);
         self.roots.value(&Function(id));
@@ -3762,7 +3773,9 @@ impl HostStrings {
         let busy = begin_finalization(&mut self.finalizers.busy, &mut self.debug_state.busy);
         let mut exit = None;
         let mark = self.roots.mark();
-        for id in pending.into_iter().rev() {
+        self.finalizers.interrupted = false;
+        let mut pending = pending;
+        while let Some(id) = pending.pop() {
             self.finalizers.set_registered(id, false);"""
         restored = """        self.finalizers.busy = false;
         self.pending_error = original;
@@ -7254,6 +7267,7 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
         direct = """            let thread = self.threads.current;
             let prefix = thread_prefix(&self.peer.as_ref().unwrap().call_bases, thread);
             if prefix != 0 && !self.callback_space(thread, prefix, args.len())? {
+                self.host_forget_frames();
                 self.host_quota_error()?;
             }"""
         fresh = """        if needs_body

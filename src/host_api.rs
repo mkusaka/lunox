@@ -774,17 +774,25 @@ impl Lua {
             let thread = self.threads.current;
             let prefix = thread_prefix(&self.peer.as_ref().unwrap().call_bases, thread);
             if prefix != 0 && !self.callback_space(thread, prefix, args.len())? {
+                self.host_forget_frames();
                 self.host_quota_error()?;
             }
         }
         s.values = args;
         s.registry = Table(self.registry);
         s.upvalues = self.callback_slots[&id].clone();
-        send(
-            Reply::Call,
-            handle,
-            &(self.threads.current as i64).to_le_bytes(),
-        )?;
+        let [levels, peak] = self.host_call_levels();
+        let mut entry = [0; 24];
+        for (field, value) in
+            entry
+                .as_chunks_mut::<8>()
+                .0
+                .iter_mut()
+                .zip([self.threads.current, levels, peak])
+        {
+            field.copy_from_slice(&(value as i64).to_le_bytes());
+        }
+        send(Reply::Call, handle, &entry)?;
         // An unprotected lua_call starts a fresh Lua segment. Only
         // inspect helpers above that C caller; a pcall changes retry depth.
         let depth = self.debug_state.stack.len().saturating_sub(1);
@@ -881,6 +889,11 @@ impl Lua {
         closing: Vec<usize>,
         has_record: bool,
     ) -> Result<Values> {
+        // The client can refuse the callback's own record on entry.
+        #[cfg(target_os = "linux")]
+        if results == -5 {
+            self.host_forget_frames();
+        }
         // Lua 5.5.1 lua_error treats its interned memory message specially.
         // External strings are never interned, even for the same bytes.
         // A failed diagnostic reservation uses one temporary transport
@@ -1175,6 +1188,7 @@ impl Lua {
         if !CHANNEL.with(|ch| ch.get().is_some()) {
             return Ok(());
         }
+        self.host_enter_frames()?;
         let status = match object {
             super::gc::Object::Table(_) => Reply::NewTable,
             super::gc::Object::Function(_) => Reply::NewClosure,
@@ -1306,6 +1320,9 @@ impl Lua {
         bytes: &[u8],
         owner: Option<&Rc<Vec<u8>>>,
     ) -> Result<Option<i64>> {
+        if !self.host_reserve_frames()? {
+            return Ok(None);
+        }
         let peer = self.peer.as_mut().ok_or("no host")?;
         let (wire, payload, fresh) = peer.copies.expose_bytes(bytes, owner)?;
         if fresh && !Self::host_reserve(Reply::StringCopy, wire, payload)? {
@@ -1336,6 +1353,9 @@ impl Lua {
         id: usize,
         change: super::storage::Growth<'_>,
     ) -> Result<()> {
+        if self.peer.as_ref().is_some_and(|peer| peer.custom_allocator) {
+            self.host_enter_frames()?;
+        }
         let peer = self.peer.as_ref().ok_or("no host")?;
         let mut approved = None;
         let result = self.tables[id].prepare_with(change, |array, slots| {
@@ -1589,8 +1609,8 @@ impl Lua {
             let mut id = 0;
             if op == "context" {
                 let peer = self.peer.as_mut().ok_or("no host")?;
-                peer.custom_allocator = b & 1 != 0;
                 peer.extra_string_kib = u32::try_from(b >> 1).map_err(|_| "bad string table")?;
+                self.host_replace_allocator(b & 1 != 0);
                 id = usize::try_from(a).map_err(|_| "bad thread")?;
                 (op, a, b, data) = receive().map_err(|e| e.to_string())?;
             }
@@ -1743,7 +1763,9 @@ impl Lua {
                 // stacks rooted, skip hooks and defer guest finalizers.
                 // The normal release queue below runs before the retry.
                 "emergency" => {
-                    if !self.finalizing() {
+                    if self.finalizing() {
+                        self.interrupt_finalizers();
+                    } else {
                         self.emergency_collection();
                     }
                     Ok((0, vec![]))
@@ -1921,6 +1943,12 @@ impl Lua {
             }
             self.roots.restore(mark);
             self.host_flush_releases(s)?;
+            // The request may have nested deeper without any allocation.
+            // It has finished, so a refusal here has nothing to interrupt.
+            #[cfg(target_os = "linux")]
+            if self.debug_state.call_peak > self.debug_state.stack.len() {
+                self.host_reserve_frames()?;
+            }
             // Unwind nested callback sessions to the root before closing.
             // Only the C caller can terminate the embedding process.
             if self.exit_request.is_some() {

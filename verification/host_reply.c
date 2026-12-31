@@ -9,7 +9,9 @@ static int shape(int64_t tag, int64_t value, int64_t length, uint64_t limit) {
     if (tag == 0 || tag == 101) return 1;
     if (tag == 207)
         return value != INT64_MIN && value != 0 && (length <= 1024 || value > 0);
-    if (tag == 100 || (tag >= 104 && tag <= 107) || tag == 111 || tag == 209)
+    if (tag == 100) return length == 24;
+    if (tag == 232) return value >= 1 && value <= 1000000 && length == 8;
+    if ((tag >= 104 && tag <= 107) || tag == 111 || tag == 209)
         return length == 8;
     if ((tag >= 108 && tag <= 110) || (tag >= 112 && tag <= 115) ||
         tag == 122 || tag == 128 || tag == 203 || tag == 208)
@@ -43,7 +45,7 @@ static int shape(int64_t tag, int64_t value, int64_t length, uint64_t limit) {
     if (tag == 213) return value > INT64_MIN && value <= -1 && length == 16;
     if (tag == 212) {
         __int128 magnitude = value < 0 ? -(__int128)value : value;
-        return !length && magnitude >= 1 && magnitude <= 1000000;
+        return length == 8 && magnitude >= 1 && magnitude <= 1000000;
     }
     if (tag == 211) return length == 16 && value >= -1 && value <= 1024 && value != 0;
     if (tag == 206) return value >= 0 && length == 8;

@@ -75,6 +75,26 @@ callbacks, `lua_load` readers, `lua_dump` writers, warnings,
 hooks, finalizers and operations called through the C API. Both fallback
 stack sizes must match the reference. An `xpcall` whose handler recurses
 into itself is left out because the reference does not finish either.
+The same table then runs with a client allocator that refuses each request
+during the callback in turn, along with its immediate retry. The source
+and binary forms of every row must match the reference in status, visible
+slots, finalizer order, the refused request and three later collections.
+Three differences remain, and the script normalizes only those.
+
+* The parser holds its prototype, instruction and scanner storage in Rust.
+  `load(function() return nil end)` makes 12 more requests in Lua. The
+  `load-reader` and `api-reader` rows compare the distinct outcomes
+  instead of request positions.
+* `lua_gettop` in a C call hook on a Lua function counts its registers in
+  Lua, including stale values. Lunox has no registers for source functions
+  and shows nil in binary ones. The `api-hook` row drops these two slots.
+* Nested Lua functions without a library call, callback or guest allocation
+  acquire their call records when the enclosing API request ends. A refusal
+  at that point is ignored, where Lua raises a memory error on entry. For
+  example, define `function f(n) if n>0 then return (f(n-1)) end end`,
+  install an allocator that refuses new 64-byte blocks and call `f(9)`
+  through `lua_pcall`. Lua returns `LUA_ERRMEM` and Lunox `LUA_OK`.
+
 Recursion through a `require` searcher or loader still differs. Lua stops
 after 99 C entries and Lunox after 153, because the searcher and loader
 calls are not charged as native levels. The retained frames of a failed
@@ -435,7 +455,10 @@ and control flow through callbacks.
   ordinary and external string, object identity and table capacity
   allocations between requests are retried once after emergency collection.
   This can free unreachable objects while ordinary GC is stopped.
-  It defers guest finalizers and skips collection during a finalizer. An ordinary
+  It defers guest finalizers and skips collection during a finalizer.
+  A C request for such a collection inside a finalizer postpones the
+  remaining finalizers to the next incremental cycle, as in Lua. Closing
+  the state still runs all of them. An ordinary
   string export first drains its reply and discards the failed copy ID.
   Direct `lua_newthread` retries the child wrapper and its initial stack
   after emergency collection through the parent. The child stays rooted
@@ -694,6 +717,9 @@ and control flow through callbacks.
   and reset update this count only after successful allocation.
   Direct calls account for the caller prefix and function position.
   Ordinary native callbacks reuse 64-byte call records per thread.
+  With a custom allocator, Lua and library functions acquire a record
+  too. The worker requests missing records before a library function
+  runs and before the next guest allocation or callback.
   A suspended C continuation keeps its record until resumption or
   cancellation. The record stores the continuation in the space used
   for the return header on ordinary calls. A callback can therefore
