@@ -5878,8 +5878,10 @@ static void check_interrupted_finalizers(int closing) {
     assert(a.finalized==3 && !a.ledger.live);
 }
 
+/* The client data holds the number of records still granted. */
 static void *refuse_records(void *ud,void *ptr,size_t old,size_t size) {
-    if (!ptr && size==64) return NULL;
+    int *granted=ud;
+    if (!ptr && size==64 && (!granted || (*granted)--<=0)) return NULL;
     return luaL_alloc(ud,ptr,old,size);
 }
 
@@ -5902,15 +5904,60 @@ static void check_replaced_allocator(void) {
     lua_close(L);
 }
 
-/* A pure Lua recursion has no fallible request to interrupt. */
+/* Each Lua function acquires its record on entry, even if nothing else
+ * in the recursion makes a request. A state that always used this
+ * allocator also repeats the call with the records left after the error.
+ * A guest pcall does not trim them yet, so its row stays at one call. */
 static void print_lua_recursion(void) {
-    lua_State *L=luaL_newstate();
-    assert(L && !luaL_dostring(L,"function f(n) if n>0 then return (f(n-1)) end end"));
-    lua_getglobal(L,"f");
-    lua_pushinteger(L,9);
-    lua_setallocf(L,refuse_records,NULL);
-    fprintf(stderr,"lua recursion under refusal: %d\n",lua_pcall(L,1,0,0));
-    lua_close(L);
+    static const struct { const char *name, *chunk; } cases[]={
+        {"plain","function f(n) depth=n if n>0 then return (f(n-1)) end end"},
+        {"tail","function f(n) depth=n if n>0 then return f(n-1) end end"},
+        {"metamethod","local t; t=setmetatable({},{__index=function(_,n)"
+            " depth=n if n>0 then return t[n-1] end end}); function f(n) return t[n] end"},
+        {"coroutine","local function g(n) depth=n if n>0 then return (g(n-1)) end end;"
+            "local resume,co=coroutine.resume,coroutine.create(g);"
+            "function f(n) local ok,e=resume(co,n) if not ok then error(e,0) end end"},
+        {"protected","local pcall,error=pcall,error; function f(n) depth=n if n>0 then"
+            " local ok,e=pcall(f,n-1) if not ok then"
+            " if caught<0 then caught=n end error(e,0) end end end"},
+        {"wrapped","local wraps={}; for i=1,9 do wraps[i]=coroutine.wrap(function(n) f(n) end) end;"
+            "function f(n) depth=n if n>0 then wraps[n](n-1) end end"},
+        {"substitution","local gsub=string.gsub; function f(n) depth=n if n>0 then"
+            " gsub('a','a',function() f(n-1) end) end end"},
+        {"paired","local m={}; local t=setmetatable({},m); local pairs=pairs;"
+            "local k; m.__pairs=function() f(k-1) end;"
+            "function f(n) depth=n k=n if n>0 then pairs(t) end end"},
+    };
+    for (size_t i=0;i<sizeof(cases)/sizeof(cases[0]);++i)
+    for (int replaced=0;replaced<2;++replaced)
+    for (int records=0;records<=11;++records) {
+        int granted=1000;
+        lua_State *L=replaced ? luaL_newstate() : lua_newstate(refuse_records,&granted,42);
+        assert(L);
+        luaL_openlibs(L);
+        lua_gc(L,LUA_GCSTOP);
+        lua_pushinteger(L,-1);
+        lua_setglobal(L,"depth");
+        lua_pushinteger(L,-1);
+        lua_setglobal(L,"caught");
+        assert(!luaL_dostring(L,cases[i].chunk));
+        granted=records;
+        if (replaced) lua_setallocf(L,refuse_records,&granted);
+        printf("%s recursion %d with %d records:",cases[i].name,replaced,records);
+        for (int call=0;call<2-(replaced || !strcmp(cases[i].name,"protected"));++call) {
+            lua_settop(L,0);
+            lua_getglobal(L,"f");
+            lua_pushinteger(L,9);
+            int status=lua_pcall(L,1,0,0);
+            printf(" status=%d %s",status,status ? lua_tostring(L,-1) : "");
+            lua_getglobal(L,"depth");
+            printf(" depth=%lld",(long long)lua_tointeger(L,-1));
+            lua_getglobal(L,"caught");
+            printf(" caught=%lld",(long long)lua_tointeger(L,-1));
+        }
+        putchar('\n');
+        lua_close(L);
+    }
 }
 
 static void check_callback_allocations(const char *only) {

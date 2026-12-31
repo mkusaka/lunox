@@ -705,6 +705,11 @@ impl Lua {
         caller: super::gc::Mark,
     ) -> Result<Values> {
         if handle < 0 {
+            // Bound library functions never enter the client callback path.
+            #[cfg(target_os = "linux")]
+            if self.peer.as_ref().is_some_and(|peer| peer.custom_allocator) {
+                self.host_enter_frames()?;
+            }
             let name = *self
                 .peer
                 .as_ref()

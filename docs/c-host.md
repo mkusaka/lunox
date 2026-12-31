@@ -79,21 +79,31 @@ The same table then runs with a client allocator that refuses each request
 during the callback in turn, along with its immediate retry. The source
 and binary forms of every row must match the reference in status, visible
 slots, finalizer order, the refused request and three later collections.
-Three differences remain, and the script normalizes only those.
+Two differences remain, and the script normalizes only those.
 
 * The parser holds its prototype, instruction and scanner storage in Rust.
   `load(function() return nil end)` makes 12 more requests in Lua. The
   `load-reader` and `api-reader` rows compare the distinct outcomes
   instead of request positions.
 * `lua_gettop` in a C call hook on a Lua function counts its registers in
-  Lua, including stale values. Lunox does not reproduce those values. The
-  `api-hook` row drops these two slots.
-* Nested Lua functions without a library call, callback or guest allocation
-  acquire their call records when the enclosing API request ends. A refusal
-  at that point is ignored, where Lua raises a memory error on entry. For
-  example, define `function f(n) if n>0 then return (f(n-1)) end end`,
-  install an allocator that refuses new 64-byte blocks and call `f(9)`
-  through `lua_pcall`. Lua returns `LUA_ERRMEM` and Lunox `LUA_OK`.
+  Lua, including stale values. In the `api-hook` row these are two tables
+  left on the stack by `luaL_openlibs`. A full collection clears them in
+  Lua. Lunox always shows nil. The `api-hook` row drops these two slots.
+
+The run also refuses new call records at every depth of a recursion through
+plain calls, tail calls, metamethods, coroutines, `pcall`, `string.gsub`
+and `pairs`. Each function acquires its record on entry, and a refusal
+raises the memory error in the caller. Status and depth match the reference.
+Three related cases differ and are not part of the comparison.
+
+* Lua also trims unused records when a guest `pcall` catches an error.
+  Lunox trims them only in `lua_pcall` and collections. A later call can
+  therefore reach one or two levels deeper before a refusal.
+* Records from before a client replaced the default allocator are assumed to
+  be available. Lua trims some of them after an error.
+* A Lua function that outgrows the stack raises a memory error in Lua when
+  the allocator refuses the larger stack. Lunox requests stack space only
+  for C callbacks and finalizers, so the same call succeeds.
 
 With the default allocator, `collectgarbage("count")` also leaves out the
 call records of Lua and library functions.

@@ -295,11 +295,16 @@ impl DebugState {
     }
 
     pub(super) fn push(&mut self, f: Value) {
-        self.stack.push(f);
         #[cfg(feature = "c-host")]
         {
-            self.call_peak = self.call_peak.max(self.stack.len());
+            self.call_peak = self.call_peak.max(self.stack.len() + 1);
         }
+        self.push_entered(f);
+    }
+
+    // The caller has already raised the recorded peak.
+    fn push_entered(&mut self, f: Value) {
+        self.stack.push(f);
         self.sites.push(CallSite::default());
         let bindings = self.empty_bindings.get_or_insert_default().clone();
         self.locals.push(super::locals::Locals::empty(bindings));
@@ -1066,6 +1071,36 @@ impl Lua {
         self.dispatch(f, args, !exposed, redirects, caller)
     }
 
+    // Push the row of a called function.
+    #[inline]
+    pub(super) fn enter_function(&mut self, f: Value) -> Result<()> {
+        #[cfg(feature = "c-host")]
+        if self.debug_state.stack.len() >= self.debug_state.call_peak {
+            self.enter_deeper(&f)?;
+        }
+        self.debug_state.push_entered(f);
+        Ok(())
+    }
+
+    // Lua raises the error in the caller when it cannot acquire a record.
+    // Library functions and callbacks request theirs in their own entry.
+    #[cfg(feature = "c-host")]
+    #[cold]
+    fn enter_deeper(&mut self, f: &Value) -> Result<()> {
+        let levels = self.debug_state.stack.len() + 1;
+        self.debug_state.call_peak = levels;
+        #[cfg(target_os = "linux")]
+        if self.peer.as_ref().is_some_and(|peer| peer.custom_allocator)
+            && matches!(f, Value::Function(id) if self.byte_functions.contains_key(id))
+        {
+            self.host_enter_frames()?;
+            // The reservation resets the peak to the active rows.
+            self.debug_state.call_peak = levels;
+        }
+        let _ = f;
+        Ok(())
+    }
+
     pub(super) fn debug_call(
         &mut self,
         f: Value,
@@ -1080,7 +1115,7 @@ impl Lua {
         {
             self.test_alloc(self.debug_state.stack.capacity().max(4) * size_of::<Value>())?;
         }
-        self.debug_state.push(f.clone());
+        self.enter_function(f.clone())?;
         self.debug_state.set_lexical_name(name);
         let entry = if self.debug_state.hook_enabled {
             self.hooked_entry(f, args, caller)

@@ -1237,7 +1237,12 @@ impl Lua {
                     };
                     if let Some(f) = f {
                         if self.trace_heap_entry(stack, traced) {
-                            self.debug_state.push(target.clone());
+                            if let Err(error) = self.enter_function(target.clone()) {
+                                if traced.last() == Some(&stack.len()) {
+                                    traced.pop();
+                                }
+                                return Err(error);
+                            }
                             self.debug_state.set_call_name(name.take());
                             if let Some(locals) = self.debug_state.locals.last_mut() {
                                 locals.redirects = redirects;
