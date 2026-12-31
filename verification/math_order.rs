@@ -319,6 +319,11 @@ verus! {
 //                 // A native caller has no LT instruction to name __lt.
 //                 let values = self.native_library_transfer(target, operands, live.is_some());
 //                 self.roots.restore(mark);
+//                 if let Err(message) = &values {
+//                     // Let the handler inspect the edited argument slots
+//                     // before the native comparison frame unwinds.
+//                     self.failed_normal_close(message);
+//                 }
 //                 values?.first().is_some_and(truth)
 //             }
 //         };

@@ -220,7 +220,8 @@ for script in sorted((ROOT / "tests" / "lua").glob("*.lua")):
     # Repeat stack-depth and numeric regressions through the register VM
     # without local names or source locations.
     if script.stem in {
-        "load-reader-depth", "math-boundary", "math-callable", "math-handler", "math-reentrant",
+        "ipairs-edit-error", "library-edit-error", "load-reader-depth",
+        "math-boundary", "math-callable", "math-handler", "math-reentrant",
     }:
         CASES[f"script-{script.stem}-stripped"] = (
             f"assert(load(string.dump(function()\n{source}\nend, true)))()"

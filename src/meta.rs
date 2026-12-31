@@ -54,6 +54,10 @@ impl NativeCallbackSlots {
         vm.native_depth += usize::from(charged);
         let outcome = self.call(vm, method, vec![value], None, args);
         vm.native_depth -= usize::from(charged);
+        if let Err(message) = &outcome {
+            // Run the handler while the conversion still owns its edited slots.
+            vm.failed_normal_close(message);
+        }
         vm.tostring_metamethod_result(outcome?.into_iter().next(), Some(args))
     }
 

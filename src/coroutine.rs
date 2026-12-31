@@ -1289,12 +1289,16 @@ impl Lua {
                         }
                         stack.push(Activation::Lua(Box::new(frame)));
                     } else {
-                        // load catches its reader's errors before they reach
-                        // the resumable dispatcher. Expose the nearest protected
-                        // frame only for the duration of a reader call.
+                        // A reader catches errors locally. Synchronous library
+                        // callbacks must also expose edited native slots to
+                        // the nearest handler before the callback unwinds.
                         let reader = matches!(target, Value::Native("load"))
                             && matches!(args.first(), Some(Value::Function(_) | Value::Native(_)));
-                        let saved = if reader {
+                        let library = matches!(
+                            target,
+                            Value::Native("ipairsaux" | "math.min" | "math.max" | "tostring")
+                        );
+                        let saved = if reader || library {
                             stack.iter().rev().find_map(|activation| {
                                 let Activation::Protected(handler, base) = activation else {
                                     return None;
@@ -1314,6 +1318,13 @@ impl Lua {
                         } else {
                             None
                         };
+                        let trace_library = library
+                            && saved.is_some()
+                            && self.close_handler.is_some()
+                            && self.debug_state.failed.is_none();
+                        if trace_library {
+                            self.debug_state.failed = Some(Vec::new());
+                        }
                         // Coroutine frames already have debug slots. The first
                         // non-yieldable activation also occupies a caller slot.
                         let previous_usage = if let Some(memory) = &mut self.test_heap
@@ -1446,7 +1457,14 @@ impl Lua {
                         if let Some(usage) = previous_usage {
                             self.test_heap_mut().frames.active = usage;
                         }
+                        if trace_library {
+                            self.debug_state.failed = None;
+                        }
                         if let Some(previous) = saved {
+                            if library && result.is_err() {
+                                *resumed_error =
+                                    self.close_handler.as_ref().is_some_and(|h| h.transformed);
+                            }
                             self.close_handler = previous;
                         }
                         if std::mem::take(&mut self.debug_state.native_yield) {
