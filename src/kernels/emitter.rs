@@ -49,6 +49,7 @@ const _: () = assert!(
         && Op::Not as u8 == 51
         && Op::Len as u8 == 52
         && Op::Concat as u8 == 53
+        && Op::Close as u8 == 54
         && Op::Tbc as u8 == 55
         && Op::Jmp as u8 == 56
         && Op::Test as u8 == 66

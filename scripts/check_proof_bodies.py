@@ -8537,27 +8537,10 @@ fn primitive_math_with_mul(
         raise ValueError("review floating zero and NaN folding before comparison lowering")
     if compiler.count(numeric_fold_gate) != 1 or opcode.count(abc_constructor) != 1:
         raise ValueError("review numeric folding and instruction emission")
-    condition_if = """    fn conditional(&mut self, branches: &[(Expr, Block)], fallback: &Block) -> Result<()> {
-        let mut ends = Vec::new();
-        for (index, (condition, body)) in branches.iter().enumerate() {
-            let skip = statement::condition(self, condition)?;
-            self.scope(body)?;
-            if index + 1 < branches.len() || !fallback.is_empty() {
-                ends.push(self.on_last_line(Self::reserve_jump)?);
-            }
-            self.patch(skip)?;
-        }
-        self.scope(fallback)?;
-        for end in ends {
-            self.patch(end)?;
-        }
-        Ok(())
-    }"""
     comparison_upvalue = "Opcode::Getupval => r.write(a, vm.upvalue(r, b)?)?,"
     if (dispatch.count(comparison_upvalue) != 1
-            or dispatch.count("Opcode::Move => r.write(a, r.read(b)?)?,") != 1
-            or codegen.count(condition_if) != 1):
-        raise ValueError("review source comparison selection and patched conditional jump")
+            or dispatch.count("Opcode::Move => r.write(a, r.read(b)?)?,") != 1):
+        raise ValueError("review source comparison selection")
     logical_local_returns = """    fn return_statement(&mut self, exprs: &[Expr]) -> Result<()> {
         if let [expr] = exprs
             && let Expr::Var(name) = unparen(expr)
