@@ -692,25 +692,6 @@ impl Generator<'_> {
         Ok(())
     }
 
-    // An arithmetic instruction is followed by its metamethod fallback,
-    // which finds the destination in the instruction before it.
-    // It was emitted after the position start.
-    pub(crate) fn retarget(&mut self, start: usize, from: usize, to: usize) -> Result<()> {
-        let word = self.proto.code[start..]
-            .iter_mut()
-            .rev()
-            .find(|word| {
-                !matches!(
-                    Instruction(**word).opcode(),
-                    Ok(Op::Mmbin | Op::Mmbini | Op::Mmbink)
-                )
-            })
-            .filter(|word| Instruction(**word).a() == from)
-            .ok_or("missing pending result")?;
-        *word = Instruction(*word).with_a(byte(to)?).0;
-        Ok(())
-    }
-
     fn statement(&mut self, stmt: &Stmt) -> Result<()> {
         match stmt {
             Stmt::Global(names, exprs) => self.global_declaration(names, exprs),

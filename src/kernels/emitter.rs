@@ -264,6 +264,47 @@ impl Generator<'_> {
         Ok(())
     }
 
+    // An arithmetic instruction is followed by its metamethod fallback,
+    // which finds the destination in the instruction before it.
+    // It was emitted after the position start.
+    #[cfg_attr(verus_keep_ghost, verus_spec(out =>
+        requires sane(old(self)@),
+        ensures out.is_ok() ==> start < old(self)@.code.len()
+            && later(0, Gen { code: old(self)@.code.take(start as int), ..old(self)@ }, final(self)@)
+            && retargeted(old(self)@, final(self)@, start as int, from as int, to as int),
+    ))]
+    pub(crate) fn retarget(&mut self, start: usize, from: usize, to: usize) -> Result<()> {
+        let mut pc = self.proto.code.len();
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant self@ == old(self)@, sane(self@), pc <= self@.code.len(),
+                forall |i: int| pc <= i < self@.code.len() ==> fallback_word(#[trigger] self@.code[i]),
+            decreases pc,
+        ))]
+        while pc > start {
+            pc -= 1;
+            let word = self.proto.code[pc];
+            // MMBIN, MMBINI and MMBINK.
+            if 46 <= (word & 127) && (word & 127) <= 48 {
+                #[cfg(verus_keep_ghost)]
+                proof! { assert(fallback_word(self@.code[pc as int])); }
+                continue;
+            }
+            if ((word >> 7) & 255) as usize != from {
+                return failure("missing pending result");
+            }
+            let moved = Instruction(word).with_a(byte(to)?).0;
+            self.proto.code[pc] = moved;
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                moved_field(word, to as u8);
+                replaced(old(self)@, self@, pc as int, moved);
+                kept_below(old(self)@, self@, start as int);
+            }
+            return Ok(());
+        }
+        failure("missing pending result")
+    }
+
     #[cfg_attr(verus_keep_ghost, verus_spec(out =>
         ensures out == slot(name@, self@.scope),
     ))]

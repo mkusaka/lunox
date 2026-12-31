@@ -50,6 +50,13 @@ impl Instruction {
     fn abc_op(op: Op, a: u8, b: u8, c: u8, k: bool) -> (out: Instruction)
         ensures word(out.0, op.number(), a as int, b as int, c as int, k),
     { Instruction(crate::abc::encode(op.code(), a, b, c, k)) }
+
+    fn with_a(self, a: u8) -> (out: Instruction)
+        ensures out.0 == with_a(self.0, a),
+    {
+        let old = (self.0 >> 7) & 255;
+        Instruction(self.0 ^ ((old ^ a as u32) << 7))
+    }
 }
 
 pub(crate) enum Literal { Nil, Bool(bool), Int(i64), Float(u64), Bytes(Rc<Vec<u8>>) }
@@ -250,6 +257,51 @@ pub(crate) proof fn told_apart(a: Seq<u8>, b: Seq<u8>)
     if a.len() == b.len() && forall |i: int| 0 <= i < a.len() ==> a[i] == b[i] { assert(a =~= b); }
 }
 
+pub(crate) open spec fn with_a(w: u32, a: u8) -> u32 {
+    w ^ (((((w >> 7u32) & 255u32)) ^ (a as u32)) << 7u32)
+}
+
+pub(crate) open spec fn fallback_word(w: u32) -> bool { 46 <= (w & 127u32) <= 48 }
+
+// Field A of the last instruction after start that is no fallback moves
+// from one register to another. Every other bit of the code stays.
+pub(crate) closed spec fn retargeted(a: Gen, b: Gen, start: int, from: int, to: int) -> bool {
+    exists |pc: int| #![trigger a.code[pc]] {
+        &&& start <= pc < a.code.len() && !fallback_word(a.code[pc])
+        &&& forall |i: int| pc < i < a.code.len() ==> fallback_word(#[trigger] a.code[i])
+        &&& ((a.code[pc] >> 7u32) & 255u32) == from
+        &&& b == (Gen { code: a.code.update(pc, b.code[pc]), ..a })
+        &&& tag(b.code[pc]) == tag(a.code[pc]) && a_of(b.code[pc]) == to && b_of(b.code[pc]) == b_of(a.code[pc])
+            && c_of(b.code[pc]) == c_of(a.code[pc]) && bx_of(b.code[pc]) == bx_of(a.code[pc])
+    } && sane(b) && 0 <= to <= 255
+}
+
+pub(crate) proof fn moved_field(w: u32, a: u8)
+    ensures tag(with_a(w, a)) == tag(w), a_of(with_a(w, a)) == a, b_of(with_a(w, a)) == b_of(w),
+        c_of(with_a(w, a)) == c_of(w), bx_of(with_a(w, a)) == bx_of(w),
+{
+    let v = with_a(w, a);
+    assert(v & 127u32 == w & 127u32 && (v >> 7u32) & 255u32 == a as u32 && (v >> 16u32) & 255u32 == (w >> 16u32) & 255u32
+        && (v >> 24u32) & 255u32 == (w >> 24u32) & 255u32 && (v >> 15u32) & 131071u32 == (w >> 15u32) & 131071u32) by (bit_vector)
+        requires v == w ^ (((((w >> 7u32) & 255u32)) ^ (a as u32)) << 7u32);
+}
+
+pub(crate) proof fn replaced(a: Gen, b: Gen, pc: int, word: u32)
+    requires sane(a), 0 <= pc < a.code.len(), b == (Gen { code: a.code.update(pc, word), ..a }),
+    ensures sane(b), b.code[pc] == word,
+{
+}
+
+pub(crate) proof fn kept_below(a: Gen, b: Gen, start: int)
+    requires sane(b), 0 <= start < a.code.len(), b.code.len() == a.code.len(),
+        forall |i: int| 0 <= i < start ==> #[trigger] b.code[i] == a.code[i],
+        b == (Gen { code: b.code, ..a }),
+    ensures later(0, Gen { code: a.code.take(start), ..a }, b),
+{
+    assert(prefix(a.constants, b.constants));
+    assert(prefix(a.captured, b.captured));
+}
+
 pub(crate) fn failure<T>(message: &str) -> (out: Result<T>) ensures out.is_err() { Err(()) }
 
 // Whether a float is a whole number in range. Floats have no value here.
@@ -258,13 +310,6 @@ fn small_float(n: f64, low: i32, high: i32) -> (out: Option<i64>)
 { None }
 
 impl Generator<'_> {
-    // Only the field A of the pending result changes, after from.
-    pub(crate) fn retarget(&mut self, from: usize, first: usize, second: usize) -> (out: Result<()>)
-        requires sane(old(self)@),
-        ensures out.is_ok() ==> later(0, Gen { code: old(self)@.code.take(from as int), ..old(self)@ }, final(self)@)
-            && from <= old(self)@.code.len(),
-    { Err(()) }
-
     // Debug slots do not change the trace.
     pub(crate) fn begin_locals(&mut self) ensures final(self)@ == old(self)@ {}
 
