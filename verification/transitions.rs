@@ -21,6 +21,12 @@ use protection::*;
 mod machine;
 use machine::*;
 
+#[path = "fragments/temporal.rs"]
+mod temporal;
+
+#[path = "fragments/progress.rs"]
+mod progress;
+
 verus! {
 #[derive(Clone,Copy,PartialEq,Eq,Structural)]
 enum Value { Nil, Token(u64) }

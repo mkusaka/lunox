@@ -3094,6 +3094,35 @@ below its floor. The runtime restores the entry value by assignment. The
 debt of nested frames is a separate model, see
 [Error recovery](protected-errors.md).
 
+### Progress
+
+[temporal.rs](fragments/temporal.rs) defines behaviors, always, eventually,
+leads-to and weak fairness. The TLA library for Verus used by Anvil,
+[verus-tla](https://github.com/anvil-verifier/verus-tla), supports the
+pinned release, but it is a Cargo dependency of several thousand lines
+that takes `vstd` from the Verus main branch. The units here are single
+files without Cargo. The `state_machines` macro that Verus ships proves
+safety only.
+
+[progress.rs](fragments/progress.rs) proves two results about the machine.
+
+- `reset_terminates`: every closing or resetting coroutine becomes dead.
+  It assumes weak fairness of the VM, that every close method called in
+  the reset ends, which the machine takes as one step, and that from some
+  point on no close method closes its own thread with new registrations
+  pending. The ranking is twice the number of registrations plus the
+  number of frames.
+- `close_list_empties`: an error with a protection to go to eventually has
+  every registration above it closed, unless the thread goes to a reset or
+  is dropped. It assumes that each close method returns, errors or yields,
+  that it yields finitely often, and weak fairness of the VM and of the
+  host that resumes a suspended coroutine. The same ranking applies.
+
+`endless_yields_block` and `endless_self_closes` are behaviors that satisfy
+the other assumptions and never finish. An error without a protection
+leaves its registrations with the failed thread until something resets it.
+Machine steps stand for the runtime loops through the refinement above.
+
 ## Sequence bounds and overlap
 
 The [sequence proof](table_move.rs) checks the runtime's signed inclusive
