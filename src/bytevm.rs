@@ -2134,9 +2134,11 @@ impl Lua {
                         l.registers(&f, r.pc - 1, &r.regs, extra, a);
                     }
                     self.debug_state.byte_line(f.clone(), r.pc - 1);
+                    let callee = r.read(a)?;
+                    self.check_iterator(&callee)?;
                     r.suspension.waiting = Some(Destination::Results(a + 3, c + 1));
                     return Ok(Step::Call(
-                        r.read(a)?,
+                        callee,
                         vec![r.read(a + 1)?, r.read(a + 3)?],
                         Some(("for iterator", "for iterator")),
                     ));

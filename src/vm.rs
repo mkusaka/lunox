@@ -3813,8 +3813,10 @@ impl Lua {
             if let Some(line) = iterator_line {
                 self.debug_state.source_line(line);
             }
+            let callee = at(iter, 0);
+            self.check_iterator(&callee)?;
             let vals = self.call_named(
-                at(iter, 0),
+                callee,
                 vec![at(iter, 1), control],
                 Some(("for iterator", "for iterator")),
             )?;
@@ -4173,8 +4175,6 @@ impl Lua {
             }
             Stmt::ForIn(names, exprs, body) => {
                 let iter = self.fixed_list(env, exprs, 4)?;
-                self.check_callable(&at(&iter, 0))
-                    .map_err(|err| self.context(err, env, &Expr::Nil))?;
                 let mut pending = Vec::new();
                 let close = at(&iter, 3);
                 if self.needs_close("(for state)", &close)? {
