@@ -195,8 +195,8 @@ KERNELS = [
     ("host_copies", "copies", "retain_copy"),
     ("bytevm", "fragments/constructor", "list_key"),
     ("bytevm", "concat", "concat_window"),
-    ("bytevm", "concat", "concat_pair"),
-    ("bytevm", "concat", "metamethod_limit"),
+    ("bytevm", "fragments/metamethod_site", "concat_pair"),
+    ("bytevm", "fragments/metamethod_site", "metamethod_site"),
     ("bytevm", "concat", "fetch_word"),
     ("gc", "concat", "charge"),
     ("validate", "concat", "register_span"),
@@ -1601,7 +1601,7 @@ impl FailedCallback {
     }"""
         if rust.count(save) != 1 or rust.count("concat: Option<(u16, u16)>,") != 1:
             raise ValueError("review pending concat bounds and storage")
-    if name == "metamethod_limit":
+    if name == "metamethod_site":
         evaluate = """    fn evaluate_visible(
         &mut self,
         op: Operation,
@@ -1615,8 +1615,8 @@ impl FailedCallback {
                 (Destination::Register(left), "concat") => Some(*left),
                 _ => None,
             };
-            let pc = self.pc.saturating_sub(1);
-            let limit = metamethod_limit(usize::from(self.function.proto.max_stack), pair);
+            let (pc, limit) =
+                metamethod_site(self.pc, usize::from(self.function.proto.max_stack), pair);
             if let Some(locals) = debug.locals.last_mut() {
                 locals.registers(&self.function, pc, &self.regs, self.varargs.as_ref(), limit);
             }
@@ -1748,10 +1748,11 @@ impl FailedCallback {
         names = re.findall(r'^    (\w+) => "[A-Z0-9]+",$', opcode, re.M)
         if len(names) != 85 or names[53] != "Concat":
             raise ValueError("review CONCAT wire tag")
+        concat = (ROOT / "verification/concat.rs").read_text(encoding="utf8")
         for field, shift in (("a", 7), ("b", 16)):
             expression = f"((self.0 >> {shift}) & 255) as usize"
             if (f"pub const fn {field}(self) -> usize {{\n        {expression}\n    }}" not in opcode
-                    or verus.count(expression) != 1):
+                    or concat.count(expression) != 1):
                 raise ValueError("review CONCAT operand decoding")
         admit = """        Concat => {
             if b < 2 {
@@ -4846,7 +4847,7 @@ impl HostStrings {
                 or vm.count("letresult=operation.finish(self);ifresult.is_err(){self.capture_operands();}self.restore_operands(start,None,&mutvalues);result?;") != 1
                 or vm.count("Expr::Var(name)=>!env.locals.contains_key(name.as_str()),") != 1
                 or registers.count("r.evaluate_visible(operation,Destination::Register(a),&mutself.debug_state,)?") != 2
-                or registers.count("letlimit=metamethod_limit(usize::from(self.function.proto.max_stack),pair);") != 1
+                or registers.count("let(pc,limit)=metamethod_site(self.pc,usize::from(self.function.proto.max_stack),pair);") != 1
                 or registers.count("r.evaluate_visible(operation,Destination::Discard,&mutself.debug_state)?") != 1
                 or vm.count("for(i,place)inplaces.into_iter().enumerate().rev(){letvalue=at(&values,i);") != 1
                 or vm.count("self.scalar_argument(env,expr,None,&mutout,base)?") != 1
@@ -9478,6 +9479,8 @@ fn publish_integer(cell: &Slot, value: i64) {
     if len(signatures) != 1:
         raise ValueError(f"{name} expected exactly one Rust function")
     head, ty, body = signatures[0]
+    if model == "fragments/metamethod_site":
+        head = "pub(crate) " + head
     head = indent(head, "    ")
     pattern = (
         rf"^{re.escape(head)}\(\w+: {re.escape(ty)}\)\n"
@@ -10413,8 +10416,8 @@ def check_register_fragment():
                 (Destination::Register(left), "concat") => Some(*left),
                 _ => None,
             };
-            let pc = self.pc.saturating_sub(1);
-            let limit = metamethod_limit(usize::from(self.function.proto.max_stack), pair);
+            let (pc, limit) =
+                metamethod_site(self.pc, usize::from(self.function.proto.max_stack), pair);
             if let Some(locals) = debug.locals.last_mut() {
                 locals.registers(&self.function, pc, &self.regs, self.varargs.as_ref(), limit);
             }

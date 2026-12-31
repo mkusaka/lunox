@@ -1413,6 +1413,9 @@ fn invoke_fixed(caller:&mut Frame, body:&mut Frame, fuel:usize) -> (out:Result<(
 }
 }
 
+#[path = "fragments/metamethod_site.rs"]
+mod metamethod_site;
+
 #[path = "fragments/bindings.rs"]
 mod bindings;
 
