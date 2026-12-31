@@ -236,7 +236,7 @@ ours and stays supported. The two differ as follows:
 The script also groups the functions in `scripts/startup-functions.txt`,
 so that starting a VM maps fewer code pages. `scripts/startup-functions.sh`
 regenerates that list with valgrind from a one-line script and its reloaded
-chunk. An outdated list costs startup time only.
+chunk, read from a file and from stdin. An outdated list costs startup time only.
 
 `python3 scripts/entry_cases.py --plain PATH` compares both with C Lua.
 

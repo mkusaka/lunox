@@ -23,9 +23,13 @@ paste <(nm -p --defined-only "$archive" 2>/dev/null) \
     <(nm -pC --defined-only "$archive" 2>/dev/null) |
     awk -F '\t' 'FILENAME != "-" { startup[$0]; next }
         { split($1, symbol, " "); sub(/^[0-9a-f]+ . /, "", $2) }
-        $2 in startup { print "--rename-section .text." symbol[3] "=.text.hot." symbol[3] }
+        $2 in startup {
+            hot = "=.text.hot." symbol[3]
+            print "--rename-section .text." symbol[3] hot
+            print "--rename-section .text.unlikely." symbol[3] hot
+        }
     ' scripts/startup-functions.txt - >"$archive.sections"
-echo "Grouping $(wc -l <"$archive.sections") startup functions"
+echo "Grouping $(($(wc -l <"$archive.sections") / 2)) startup functions"
 objcopy --globalize-symbol="$entry" "@$archive.sections" "$archive"
 # Cargo hard links its own executable to this path.
 rm -f "$out/lunox"

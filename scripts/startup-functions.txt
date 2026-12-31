@@ -158,6 +158,9 @@
 <std::io::stdio::Stdout>::lock
 <std::io::stdio::StdoutLock as core::io::write::Write>::flush
 <std::io::stdio::StdoutLock as core::io::write::Write>::write_all
+<std::path::Components as core::iter::traits::double_ended::DoubleEndedIterator>::next_back
+<std::path::Components>::parse_next_component_back
+<std::path::Path>::file_name
 <std::sync::once::Once>::call_once::<<signal_hook_registry::GlobalData>::ensure::{closure#0}>::{closure#0}
 <std::sync::once::Once>::call_once::<std::rt::cleanup::{closure#0}>::{closure#0}
 <std::sync::once::Once>::call_once_force::<<std::sync::once_lock::OnceLock<core::result::Result<(), alloc::string::String>>>::initialize<<std::sync::once_lock::OnceLock<core::result::Result<(), alloc::string::String>>>::get_or_init<lunox::install_interrupt_handler::{closure#0}>::{closure#0}, !>::{closure#0}>::{closure#0}
@@ -166,9 +169,11 @@
 <std::sync::once_lock::OnceLock<core::result::Result<(), alloc::string::String>>>::initialize::<<std::sync::once_lock::OnceLock<core::result::Result<(), alloc::string::String>>>::get_or_init<lunox::install_interrupt_handler::{closure#0}>::{closure#0}, !>
 <std::sync::once_lock::OnceLock<std::sync::poison::mutex::Mutex<alloc::io::buffered::bufreader::BufReader<std::io::stdio::StdinRaw>>>>::initialize::<<std::sync::once_lock::OnceLock<std::sync::poison::mutex::Mutex<alloc::io::buffered::bufreader::BufReader<std::io::stdio::StdinRaw>>>>::get_or_init<std::io::stdio::stdin::{closure#0}>::{closure#0}, !>
 <std::sync::once_lock::OnceLock<std::sync::reentrant_lock::ReentrantLock<core::cell::RefCell<alloc::io::buffered::linewriter::LineWriter<std::io::stdio::StdoutRaw>>>>>::initialize::<<std::sync::once_lock::OnceLock<std::sync::reentrant_lock::ReentrantLock<core::cell::RefCell<alloc::io::buffered::linewriter::LineWriter<std::io::stdio::StdoutRaw>>>>>::get_or_init<std::io::stdio::stdout::{closure#0}>::{closure#0}, !>
+<std::sys::fs::unix::File>::open_c
 <std::sys::sync::once::futex::Once>::call
 __rustc::__rust_alloc
 alloc::boxed::box_new_uninit
+alloc::io::read::default_read_to_end::small_probe_read::<std::fs::File>
 btree_destroy
 cli_entry::cli::execute
 cli_entry::lunox_cli_entry
@@ -228,10 +233,12 @@ main
 release_registered_frames
 signal_hook_registry::register_unchecked_impl
 std::env::args_os
+std::fs::read::inner
 std::process::exit
 std::rt::cleanup
 std::sys::args::unix::imp::ARGV_INIT_ARRAY::init_wrapper
 std::sys::exit::exit
 std::sys::exit::unique_thread_exit
+std::sys::fs::unix::try_statx
 std::sys::random::linux::getrandom
 std::sys::random::linux::hashmap_random_keys
