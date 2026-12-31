@@ -6810,12 +6810,23 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
             }
         }"""
         library_heap_route = """            if self.depth >= 20
-                && self.library_dispatches == 0
+                && self.library_dispatches == self.protected_library_depth
                 && (self.byte_functions.contains_key(&id)
                     || self.functions.get(id).is_some_and(Option::is_some))
             {
                 return self.run_deep_call(f, args);
             }"""
+        library_yield_guard = """                ByteExit::TailCall(Value::Native("coroutine.yield"), mut args)
+                    if self.library_dispatches == 0
+                        || self.threads.yield_depth == Some(self.depth + 1) =>
+                {
+                    if self.threads.yield_depth == Some(self.depth + 1) {
+                        self.roots.values(&args);
+                        self.debug_state.push(Value::Native("coroutine.yield"));
+                        self.transfer_hook("call", &mut args)?;
+                    }
+                    return Ok(Stop::Yield(args));
+                }"""
         ipairs_scope = """            Ok(meta::Operation::Call(method, arguments, event)) => {
                 args.push(index);
                 let mut slots = meta::NativeCallbackSlots::new(caller);
@@ -6837,8 +6848,11 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
                 or coroutine.count(heap_pairs_recover) != 1
                 or coroutine.count(heap_pairs_park) != 1):
             raise ValueError("review heap pairs charge, return, recovery and parking")
-        if vm.count(library_heap_route) != 1 or vm.count(ipairs_scope) != 1:
-            raise ValueError("review library callback scope and heap dispatch routing")
+        if (vm.count(library_heap_route) != 1
+                or vm.count("            protected_library_depth: 0,") != 1
+                or vm.count(ipairs_scope) != 1
+                or coroutine.count(library_yield_guard) != 1):
+            raise ValueError("review library callback scope, heap dispatch routing and yield guard")
         deeper = """        let limit = self.dispatch_limit(&f, &mark);
         let result = self.guarded_to(limit, |vm| {
             vm.debug_call(f, args, name, retain_failure, retained)
@@ -8703,11 +8717,22 @@ fn publish_integer(cell: &Slot, value: i64) {
         # The source expression boundary retains the original operands.
         # Host calls and protected handlers still need invoke_scoped.
         vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
-        if (vm.count('"pcall" | "xpcall" => self.native_protected(name, args, caller, None),') != 1
-                or vm.count("""self.roots.restore(*caller);
+        protected_library_scope = """        let outcome = if let Some(caller) = caller {
+            self.roots.restore(*caller);
             // No guest code runs on success until the return hook
             // installs editable result cells.
-            self.invoke_transferred(first, arguments)""") != 1
+            // A Lua protection boundary can move deeper guest calls onto
+            // the heap. A new library callback must still stay synchronous.
+            let outer = self.protected_library_depth;
+            self.protected_library_depth = self.library_dispatches;
+            let result = self.invoke_transferred(first, arguments);
+            self.protected_library_depth = outer;
+            result
+        } else {
+            self.call(first, arguments)
+        };"""
+        if (vm.count('"pcall" | "xpcall" => self.native_protected(name, args, caller, None),') != 1
+                or vm.count(protected_library_scope) != 1
                 or vm.count("self.debug_state.retain_native(args.iter().take(2).cloned());") != 1
                 or vm.count("self.source_native_tail(") != 2
                 or vm.count("locals.root_for_hook(&mut self.roots);\n        }\n        let outcome = self.invoke_transferred(target, args);") != 1

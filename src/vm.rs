@@ -833,6 +833,7 @@ pub struct Lua {
     sync_dispatches: usize,
     // Library callbacks keep the ordinary interpreter stack until return.
     library_dispatches: usize,
+    protected_library_depth: usize,
     budget: Option<u64>,
     clock_origin: Option<std::time::Instant>,
     stdout_id: usize,
@@ -919,6 +920,7 @@ impl Lua {
             native_depth: BASE_NATIVE_DEPTH,
             sync_dispatches: 0,
             library_dispatches: 0,
+            protected_library_depth: 0,
             budget: None,
             clock_origin: None,
             stdout_id: Builtin::Stdout.id(),
@@ -3165,7 +3167,7 @@ impl Lua {
                 return self.resume_wrapped(thread, args);
             }
             if self.depth >= 20
-                && self.library_dispatches == 0
+                && self.library_dispatches == self.protected_library_depth
                 && (self.byte_functions.contains_key(&id)
                     || self.functions.get(id).is_some_and(Option::is_some))
             {
@@ -5143,7 +5145,13 @@ impl Lua {
             self.roots.restore(*caller);
             // No guest code runs on success until the return hook
             // installs editable result cells.
-            self.invoke_transferred(first, arguments)
+            // A Lua protection boundary can move deeper guest calls onto
+            // the heap. A new library callback must still stay synchronous.
+            let outer = self.protected_library_depth;
+            self.protected_library_depth = self.library_dispatches;
+            let result = self.invoke_transferred(first, arguments);
+            self.protected_library_depth = outer;
+            result
         } else {
             self.call(first, arguments)
         };

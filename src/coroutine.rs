@@ -1132,7 +1132,10 @@ impl Lua {
                     };
                     continue;
                 }
-                ByteExit::TailCall(Value::Native("coroutine.yield"), mut args) => {
+                ByteExit::TailCall(Value::Native("coroutine.yield"), mut args)
+                    if self.library_dispatches == 0
+                        || self.threads.yield_depth == Some(self.depth + 1) =>
+                {
                     if self.threads.yield_depth == Some(self.depth + 1) {
                         self.roots.values(&args);
                         self.debug_state.push(Value::Native("coroutine.yield"));
