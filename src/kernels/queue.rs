@@ -16,6 +16,8 @@ use std::collections::BTreeSet;
         btree_set_inv(old(marked)),
         btree_map_inv(old(pending)),
     ensures
+        btree_set_inv(final(marked)),
+        btree_map_inv(final(pending)),
         queue_step::popped(old(queue)@,old(marked)@,old(pending)@,
                            out,final(queue)@,final(marked)@,final(pending)@),
 ))]
@@ -42,6 +44,7 @@ pub(crate) fn pop_mark<K: Copy + Ord>(
         borrowed_key_ordering_matches::<K, K>(),
         btree_map_inv(old(pending)),
     ensures
+        btree_map_inv(final(pending)),
         final(pending)@.contains_key(key),
         final(pending)@[key]@ ==
             (if old(pending)@.contains_key(key) {old(pending)@[key]@}

@@ -3033,146 +3033,186 @@ impl HostStrings {
             raise ValueError("review optional reader roots and flattening order")
         # Scan order, before/after marking and the pending-map update
         # are part of the bridge to the runtime trace in mark.rs.
-        wiring = """    fn trace_live(&mut self, full: bool, stop_before_atomic: bool) {
-        for slot in linked_bootstrap() {
-            TableSlot::force(&self.tables[slot.id()]);
-        }
-        let mut queue: Vec<_> = self.exported.iter().copied().collect();
-        queue.extend(self.roots.objects.iter().copied());
-        #[cfg(feature = "c-host")]
-        for stack in &self.roots.host_stacks {
-            queue.extend(stack.objects.iter().copied());
-        }
-        for extra in &self.roots.extras {
-            queue.extend(extra.borrow().iter().filter_map(Object::from_value));
-        }
-        for slot in &self.roots.slots {
-            queue.extend(Object::from_value(&slot.borrow()));
-        }
-        queue.extend(self.pending_error.as_ref().and_then(Object::from_value));
-        self.debug_state
-            .trace(|value| queue.extend(Object::from_value(value)));
-        queue.push(Object::Table(0));
-        queue.extend(
-            self.primitive_metatables
-                .iter()
-                .flatten()
-                .copied()
-                .map(Object::Table),
-        );
-        queue.push(Object::Thread(0));
-        queue.push(Object::Table(self.stdout_id));
-        queue.extend(self.readers.roots().map(Object::Table));
-        queue.push(Object::Table(self.registry));
-        queue.extend(self.modules.map(Object::Table));
-        queue.extend(self.finalizers.deferred.iter().copied().map(Object::Table));
-        let minor = !full && self.collector.mode == Mode::Generational && !self.collector.major;
-        if minor {
-            queue.extend(self.collector.old.iter().copied());
-        }
-        let mut marked = BTreeSet::new();
-        let mut weak_tables = Vec::new();
-        let mode_key = Key::literal(b"__mode");
-        let mut pending: BTreeMap<Object, Vec<Object>> = BTreeMap::new();
-        let mut finalizing = Vec::new();
-        loop {
-            while let Some((obj, fresh)) = pop_mark(&mut queue, &mut marked, &mut pending) {
-                if !fresh {
-                    continue;
+        wiring = """impl Collectable for Trace<'_> {
+    #[inline]
+    fn lane(&self, lane: Lane, queue: &mut Vec<Object>) {
+        let lua = &*self.lua;
+        match lane {
+            Lane::Exported => queue.extend(lua.exported.iter().copied()),
+            Lane::Values => queue.extend(lua.roots.objects.iter().copied()),
+            Lane::HostStacks =>
+            {
+                #[cfg(feature = "c-host")]
+                for stack in &lua.roots.host_stacks {
+                    queue.extend(stack.objects.iter().copied());
                 }
-                match obj {
-                    Object::Table(id) => {
-                        let mut weak_keys = false;
-                        let mut weak_values = false;
-                        if let Some(&mt) = self.metatables.get(&id) {
-                            queue.push(Object::Table(mt));
-                            if let Some(Value::Bytes(mode)) = self.tables[mt].get(&mode_key) {
-                                (weak_keys, weak_values) = edges::weak_mode(&mode);
-                            }
-                        }
-                        let Some(table) = TableSlot::get(&self.tables[id]) else {
-                            continue;
-                        };
-                        if weak_keys || weak_values {
-                            weak_tables.push((id, weak_values));
-                        }
-                        for (key, value) in table.stored_entries() {
-                            let (strong, target) = edges::entry_edges(
-                                weak_keys,
-                                weak_values,
-                                Object::from_key(&key),
-                                Object::from_value(value),
-                                |k| marked.contains(&k),
-                            );
-                            queue.extend(strong);
-                            match target {
-                                edges::Target::Skip => {}
-                                edges::Target::Ready(v) => queue.push(v),
-                                edges::Target::Wait(k, v) => defer_value(&mut pending, k, v),
-                            }
-                        }
+            }
+            Lane::Varargs => {
+                for extra in &lua.roots.extras {
+                    queue.extend(extra.borrow().iter().filter_map(Object::from_value));
+                }
+            }
+            Lane::Cells => {
+                for slot in &lua.roots.slots {
+                    queue.extend(Object::from_value(&slot.borrow()));
+                }
+            }
+            Lane::PendingError => {
+                queue.extend(lua.pending_error.as_ref().and_then(Object::from_value))
+            }
+            Lane::Debug => lua
+                .debug_state
+                .trace(|value| queue.extend(Object::from_value(value))),
+            Lane::Globals => queue.push(Object::Table(0)),
+            Lane::Primitives => queue.extend(
+                lua.primitive_metatables
+                    .iter()
+                    .flatten()
+                    .copied()
+                    .map(Object::Table),
+            ),
+            Lane::MainThread => queue.push(Object::Thread(0)),
+            Lane::Streams => {
+                queue.push(Object::Table(lua.stdout_id));
+                queue.extend(lua.readers.roots().map(Object::Table));
+            }
+            Lane::Registry => queue.push(Object::Table(lua.registry)),
+            Lane::Modules => queue.extend(lua.modules.map(Object::Table)),
+            Lane::Deferred => {
+                queue.extend(lua.finalizers.deferred.iter().copied().map(Object::Table))
+            }
+            Lane::Tenured => {
+                if self.minor {
+                    queue.extend(lua.collector.old.iter().copied());
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn scan(
+        &mut self,
+        object: Object,
+        marked: &BTreeSet<Object>,
+        queue: &mut Vec<Object>,
+        pending: &mut BTreeMap<Object, Vec<Object>>,
+    ) {
+        let lua = &mut *self.lua;
+        match object {
+            Object::Table(id) => {
+                let mut weak = (false, false);
+                if let Some(&mt) = lua.metatables.get(&id) {
+                    queue.push(Object::Table(mt));
+                    if let Some(Value::Bytes(mode)) = lua.tables[mt].get(&self.mode_key) {
+                        weak = edges::weak_mode(&mode);
                     }
-                    Object::Thread(id) => {
-                        #[cfg(feature = "c-host")]
-                        if !stop_before_atomic && let Some(frame) = self.threads.failed_lua(id) {
-                            frame.clear_error_tail();
-                        }
-                        self.threads
-                            .trace(id, |v| queue.extend(Object::from_value(v)));
+                }
+                let Some(table) = TableSlot::get(&lua.tables[id]) else {
+                    return;
+                };
+                if weak.0 || weak.1 {
+                    self.weak_tables.push((id, weak.1));
+                }
+                for (key, value) in table.stored_entries() {
+                    admit_entry(
+                        weak,
+                        Object::from_key(&key),
+                        Object::from_value(value),
+                        marked,
+                        queue,
+                        pending,
+                    );
+                }
+            }
+            Object::Thread(id) => {
+                #[cfg(feature = "c-host")]
+                if !self.stop_before_atomic
+                    && let Some(frame) = lua.threads.failed_lua(id)
+                {
+                    frame.clear_error_tail();
+                }
+                lua.threads
+                    .trace(id, |v| queue.extend(Object::from_value(v)));
+            }
+            Object::Function(id) => {
+                if let Some(thread) = lua.threads.wrapper(id) {
+                    queue.push(Object::Thread(thread));
+                }
+                if let Some(slots) = lua.callback_slots.get(&id) {
+                    for slot in slots {
+                        queue.extend(Object::from_value(&slot.borrow()));
                     }
-                    Object::Function(id) => {
-                        if let Some(thread) = self.threads.wrapper(id) {
-                            queue.push(Object::Thread(thread));
-                        }
-                        if let Some(slots) = self.callback_slots.get(&id) {
-                            for slot in slots {
-                                queue.extend(Object::from_value(&slot.borrow()));
-                            }
-                        }
-                        if let Some(f) = self.byte_functions.get(&id) {
-                            for slot in &f.upvalues {
-                                queue.extend(Object::from_value(&slot.borrow()));
-                            }
-                        }
-                    }"""
+                }
+                if let Some(f) = lua.byte_functions.get(&id) {
+                    for slot in &f.upvalues {
+                        queue.extend(Object::from_value(&slot.borrow()));
+                    }
+                }
+            }
+        }
+    }"""
         code = re.sub(r"(?m)^ *//[^\n]*\n", "", rust)
         if code.count(wiring) != 1:
             raise ValueError("collector root, pop or object edge dispatch changed")
-        atomic = """            if stop_before_atomic {
-                if let Some(obs) = &mut self.collector.observations {
-                    obs.pause_before_atomic(marked)
-                }
-                return;
-            }
-            if !finalizing.is_empty() {
-                break;
-            }
-            self.collector.finish_mark(full, minor, marked.len());
-            if !full && self.collector.mode == Mode::Generational {
-                self.collector.old.clone_from(&marked);
-            } else {
-                self.collector.old.clear();
-            }
-            let unchanged = matches!(
-                &self.finalizers.order,
-                Cow::Borrowed(ids) if ids.iter().all(|&id| marked.contains(&Object::Table(id)))
-            );
-            if !unchanged {
-                self.finalizers.order.to_mut().retain(|&id| {
-                    pend_finalizer(id, marked.contains(&Object::Table(id)), &mut finalizing)
+        atomic = """    fn separate(&mut self, marked: &BTreeSet<Object>) -> Vec<usize> {
+        let lua = &mut *self.lua;
+        lua.collector
+            .finish_mark(self.full, self.minor, marked.len());
+        if !self.full && lua.collector.mode == Mode::Generational {
+            lua.collector.old.clone_from(marked);
+        } else {
+            lua.collector.old.clear();
+        }
+        let mut finalizing = Vec::new();
+        let unchanged = matches!(
+            &lua.finalizers.order,
+            Cow::Borrowed(ids) if ids.iter().all(|&id| marked.contains(&Object::Table(id)))
+        );
+        if !unchanged {
+            lua.finalizers.order.to_mut().retain(|&id| {
+                pend_finalizer(id, marked.contains(&Object::Table(id)), &mut finalizing)
+            });
+        }
+        finalizing
+    }
+
+    fn clear_values(&mut self, marked: &BTreeSet<Object>) {
+        for &(id, weak_values) in &self.weak_tables {
+            if weak_values {
+                self.lua.tables[id].retain(|_, v| {
+                    edges::endpoint_live(Object::from_value(v), |o| marked.contains(&o))
                 });
             }
-            if finalizing.is_empty() {
-                break;
+        }
+    }
+}"""
+        entry = """    fn trace_live(&mut self, full: bool, stop_before_atomic: bool) {
+        for slot in linked_bootstrap() {
+            TableSlot::force(&self.tables[slot.id()]);
+        }
+        let minor = !full && self.collector.mode == Mode::Generational && !self.collector.major;
+        let mut heap = Trace {
+            lua: self,
+            full,
+            minor,
+            stop_before_atomic,
+            weak_tables: Vec::new(),
+            mode_key: Key::literal(b"__mode"),
+        };
+        if stop_before_atomic {
+            let mut queue = Vec::new();
+            let mut marked = BTreeSet::new();
+            seed(&heap, &mut queue);
+            propagate(&mut heap, &mut queue, &mut marked, &mut BTreeMap::new());
+            if let Some(obs) = &mut self.collector.observations {
+                obs.pause_before_atomic(marked)
             }
-            for &(id, weak_values) in &weak_tables {
-                if weak_values {
-                    self.tables[id].retain(|_, v| {
-                        edges::endpoint_live(Object::from_value(v), |o| marked.contains(&o))
-                    });
-                }
-            }
-            queue.extend(finalizing.iter().copied().map(Object::Table));"""
+            return;
+        }
+        let (mut marked, finalizing) = collect(&mut heap);
+        let weak_tables = heap.weak_tables;"""
+        if code.count(entry) != 1:
+            raise ValueError("collector entry to the marking kernels changed")
         if code.count(atomic) != 1:
             raise ValueError("finalizer batch, weak clearing or mark restart changed")
         complement = """        for (id, _) in weak_tables {
@@ -7285,7 +7325,8 @@ def check_kernels():
         if path.name != "mod.rs" and f'src/kernels/{path.name}"]' not in units:
             raise ValueError(f"no Verus unit includes {path.name}")
         # Verus ignores a function that lacks the attribute.
-        contracts = text.count("#[cfg_attr(verus_keep_ghost, verus_spec(")
+        # A closure's contract names a typed result and belongs to no fn.
+        contracts = len(re.findall(r"#\[cfg_attr\(verus_keep_ghost, verus_spec\((?!\w+: )", text))
         loops = len(re.findall(r"^ +(?:'\w+: )?(?:while|loop|for)\b", text, re.M))
         functions = len(re.findall(r"^ *(?:pub(?:\(\w+\))? )?(?:const )?fn ", text, re.M))
         if contracts != functions + loops:

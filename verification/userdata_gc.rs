@@ -1385,7 +1385,7 @@ verus! {
 // END finalize_refusal
 
 // BEGIN deferred_root
-// queue.extend(self.finalizers.deferred.iter().copied().map(Object::Table));
+// queue.extend(lua.finalizers.deferred.iter().copied().map(Object::Table))
 // END deferred_root
 
 // BEGIN userdata_retire

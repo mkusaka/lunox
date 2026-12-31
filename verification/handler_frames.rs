@@ -625,26 +625,35 @@ verus! {
 // END heap_boundary_thread_seed
 
 // BEGIN heap_boundary_active_queue
-// queue.extend(self.roots.objects.iter().copied());
-// #[cfg(feature = "c-host")]
-// for stack in &self.roots.host_stacks {
-//     queue.extend(stack.objects.iter().copied());
+// Lane::Values => queue.extend(lua.roots.objects.iter().copied()),
+// Lane::HostStacks =>
+// {
+//     #[cfg(feature = "c-host")]
+//     for stack in &lua.roots.host_stacks {
+//         queue.extend(stack.objects.iter().copied());
+//     }
 // }
-// for extra in &self.roots.extras {
-//     queue.extend(extra.borrow().iter().filter_map(Object::from_value));
+// Lane::Varargs => {
+//     for extra in &lua.roots.extras {
+//         queue.extend(extra.borrow().iter().filter_map(Object::from_value));
+//     }
 // }
-// for slot in &self.roots.slots {
-//     queue.extend(Object::from_value(&slot.borrow()));
+// Lane::Cells => {
+//     for slot in &lua.roots.slots {
+//         queue.extend(Object::from_value(&slot.borrow()));
+//     }
 // }
 // END heap_boundary_active_queue
 
 // BEGIN heap_boundary_parked_queue
 // Object::Thread(id) => {
 //     #[cfg(feature = "c-host")]
-//     if !stop_before_atomic && let Some(frame) = self.threads.failed_lua(id) {
+//     if !self.stop_before_atomic
+//         && let Some(frame) = lua.threads.failed_lua(id)
+//     {
 //         frame.clear_error_tail();
 //     }
-//     self.threads
+//     lua.threads
 //         .trace(id, |v| queue.extend(Object::from_value(v)));
 // }
 // END heap_boundary_parked_queue

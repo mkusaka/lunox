@@ -1,0 +1,529 @@
+//! One atomic mark of the collector, on the functions the runtime calls.
+//! Collectable is the boundary: its contracts say that the implementation
+//! in src/gc.rs reads every root lane and every edge of one graph.
+#![feature(proc_macro_hygiene)]
+use std::collections::{BTreeMap, BTreeSet};
+use vstd::laws_cmp::{obeys_cmp, obeys_cmp_concrete_eq};
+use vstd::prelude::*;
+use vstd::std_specs::btree::{borrowed_key_ordering_matches, btree_map_inv, btree_set_inv};
+
+#[path = "../src/kernels/edges.rs"]
+mod edges;
+#[path = "../src/kernels/queue.rs"]
+mod queue;
+#[path = "../src/kernels/reachability.rs"]
+mod kernels;
+#[path = "../src/kernels/finalization.rs"]
+mod finalization;
+pub(crate) use edges::*;
+pub(crate) use queue::*;
+use finalization::pend_finalizer;
+use kernels::*;
+
+#[path = "fragments/gc_graph.rs"]
+mod gc_graph;
+#[path = "fragments/queue_step.rs"]
+mod queue_step;
+use gc_graph::{reachable, round, Heap};
+
+verus! {
+// Only finalizer indices matter to this unit.
+#[derive(Clone,Copy)]
+struct Value;
+type Values = Vec<Value>;
+
+type Pending = Map<Object,Vec<Object>>;
+
+// The derived order of Object is the one BTreeSet and BTreeMap use.
+spec fn lawful() -> bool {
+    &&& obeys_cmp::<Object>()
+    &&& obeys_cmp_concrete_eq::<Object>()
+    &&& borrowed_key_ordering_matches::<Object,Object>()
+}
+
+spec fn waiting(p:Pending,k:Object,v:Object) -> bool {
+    p.contains_key(k) && p[k]@.contains(v)
+}
+
+spec fn entry_ephemeron(weak:(bool,bool),key:Option<Object>,value:Option<Object>,
+                        k:Object,v:Object) -> bool {
+    weak.0 && !weak.1 && key==Some(k) && value==Some(v)
+}
+
+spec fn entry_strong(weak:(bool,bool),key:Option<Object>,value:Option<Object>,x:Object) -> bool {
+    ||| !weak.0 && key==Some(x)
+    ||| !weak.1 && value==Some(x) && (!weak.0 || key.is_none())
+}
+
+spec fn entry_ready(weak:(bool,bool),key:Option<Object>,value:Option<Object>,
+                    marked:Set<Object>,x:Object) -> bool {
+    ||| entry_strong(weak,key,value,x)
+    ||| key.is_some() && marked.contains(key.unwrap())
+        && entry_ephemeron(weak,key,value,key.unwrap(),x)
+}
+
+// What the collector must read, as specification only.
+trait Graph: Sized {
+    spec fn lane_roots(&self,lane:Lane) -> ISet<Object>;
+    spec fn edges(&self) -> ISet<(Object,Object)>;
+    // Owner, key and value of an entry whose table has weak keys only.
+    spec fn weak_keys(&self) -> ISet<(Object,Object,Object)>;
+    // Every allocated object.
+    spec fn arena(&self) -> Set<Object>;
+    // Objects with a pending finalizer, in registration order.
+    spec fn registered(&self) -> Seq<usize>;
+}
+
+trait Collectable: Graph {
+    fn lane(&self,lane:Lane,queue:&mut Vec<Object>)
+        ensures forall |x:Object| #[trigger] final(queue)@.contains(x) ==
+            (old(queue)@.contains(x) || self.lane_roots(lane).contains(x));
+
+    fn scan(&mut self,object:Object,marked:&BTreeSet<Object>,queue:&mut Vec<Object>,
+            pending:&mut BTreeMap<Object,Vec<Object>>)
+        requires
+            lawful(), btree_set_inv(marked), btree_map_inv(old(pending)),
+            marked@.contains(object), old(self).arena().contains(object),
+        ensures
+            same_graph(old(self),final(self)), btree_map_inv(final(pending)),
+            forall |x:Object| #[trigger] final(queue)@.contains(x) ==
+                (old(queue)@.contains(x) || old(self).edges().contains((object,x))
+                 || exists |k:Object| #[trigger] old(self).weak_keys().contains((object,k,x))
+                        && marked@.contains(k)),
+            forall |k:Object,v:Object| #[trigger] waiting(final(pending)@,k,v) ==
+                (waiting(old(pending)@,k,v)
+                 || old(self).weak_keys().contains((object,k,v)) && !marked@.contains(k));
+
+    fn separate(&mut self,marked:&BTreeSet<Object>) -> (dead:Vec<usize>)
+        requires lawful(), btree_set_inv(marked), bounded(old(self)),
+        ensures
+            old(self).edges()==final(self).edges(), old(self).weak_keys()==final(self).weak_keys(),
+            old(self).arena()==final(self).arena(), roots(old(self))==roots(final(self)),
+            final(self).registered()==split(old(self).registered(),marked@,true),
+            dead@==split(old(self).registered(),marked@,false);
+
+    // Weak values that the first pass did not reach go before anything is
+    // resurrected. Only rows of tables that were already read can change.
+    fn clear_values(&mut self,marked:&BTreeSet<Object>)
+        requires lawful(), btree_set_inv(marked), bounded(old(self)),
+        ensures
+            final(self).edges().subset_of(old(self).edges()),
+            forall |u:Object,v:Object| old(self).edges().contains((u,v)) && !marked@.contains(u)
+                ==> #[trigger] final(self).edges().contains((u,v)),
+            old(self).weak_keys()==final(self).weak_keys(),
+            old(self).arena()==final(self).arena(), roots(old(self))==roots(final(self)),
+            old(self).registered()==final(self).registered();
+}
+
+// No root, edge or registration leaves the arena.
+spec fn bounded<H:Graph>(h:&H) -> bool {
+    &&& forall |x:Object| #[trigger] roots(h).contains(x) ==> h.arena().contains(x)
+    &&& forall |u:Object,v:Object| #[trigger] h.edges().contains((u,v)) ==> h.arena().contains(v)
+    &&& forall |u:Object,k:Object,v:Object| #[trigger] h.weak_keys().contains((u,k,v))
+            ==> h.arena().contains(v)
+    &&& forall |i:int| 0<=i<h.registered().len()
+            ==> h.arena().contains(Object::Table(#[trigger] h.registered()[i]))
+}
+
+spec fn roots<H:Graph>(h:&H) -> ISet<Object> {
+    ISet::new(|x:Object| exists |lane:Lane| #[trigger] h.lane_roots(lane).contains(x))
+}
+
+spec fn same_graph<H:Graph>(a:&H,b:&H) -> bool {
+    &&& roots(a)==roots(b)
+    &&& a.edges()==b.edges() &&& a.weak_keys()==b.weak_keys()
+    &&& a.arena()==b.arena() &&& a.registered()==b.registered()
+}
+
+spec fn graph<H:Graph>(h:&H,from:ISet<Object>) -> Heap<Object> {
+    Heap{roots:from,edges:h.edges(),weak_keys:h.weak_keys()}
+}
+
+spec fn started<H:Graph>(h:&H,marked:Set<Object>,queue:Seq<Object>) -> Heap<Object> {
+    graph(h,ISet::new(|x:Object| marked.contains(x) || queue.contains(x)))
+}
+
+spec fn marked_as(marked:Set<Object>,keep:bool) -> spec_fn(usize) -> bool {
+    |id:usize| marked.contains(Object::Table(id))==keep
+}
+
+spec fn split(ids:Seq<usize>,marked:Set<Object>,keep:bool) -> Seq<usize> {
+    ids.filter(marked_as(marked,keep))
+}
+
+proof fn split_member(ids:Seq<usize>,marked:Set<Object>,keep:bool,id:usize)
+    ensures split(ids,marked,keep).contains(id)
+        ==(ids.contains(id) && marked.contains(Object::Table(id))==keep),
+{
+    let p=marked_as(marked,keep);
+    let out=split(ids,marked,keep);
+    if out.contains(id) {
+        ids.lemma_filter_contains_rev(p,id);
+        let i=out.lemma_contains_to_index(id);
+        ids.lemma_filter_pred(p,i);
+    }
+    if ids.contains(id) && p(id) {
+        let j=ids.lemma_contains_to_index(id);
+        ids.lemma_filter_contains(p,j);
+    }
+}
+
+spec fn closed(h:Heap<Object>,m:ISet<Object>) -> bool {
+    &&& forall |x:Object| #[trigger] h.roots.contains(x) ==> m.contains(x)
+    &&& forall |u:Object,v:Object| #[trigger] h.edges.contains((u,v)) && m.contains(u) ==> m.contains(v)
+    &&& forall |u:Object,k:Object,v:Object| #[trigger] h.weak_keys.contains((u,k,v))
+        && m.contains(u) && m.contains(k) ==> m.contains(v)
+}
+
+proof fn closed_round(h:Heap<Object>,m:ISet<Object>)
+    ensures closed(h,m)==(h.roots.subset_of(m) && round(h,m)==m),
+{
+    if closed(h,m) { assert(round(h,m) =~= m); }
+    if h.roots.subset_of(m) && round(h,m)==m {
+        assert forall |u:Object,v:Object| #[trigger] h.edges.contains((u,v)) && m.contains(u)
+            implies m.contains(v) by { assert(round(h,m).contains(v)); }
+        assert forall |u:Object,k:Object,v:Object| #[trigger] h.weak_keys.contains((u,k,v))
+            && m.contains(u) && m.contains(k) implies m.contains(v) by { assert(round(h,m).contains(v)); }
+    }
+}
+
+// The definition in gc_graph.rs is the least closed set.
+proof fn reachable_least(h:Heap<Object>)
+    ensures
+        closed(h,reachable(h)),
+        forall |c:ISet<Object>| #[trigger] closed(h,c) ==> reachable(h).subset_of(c),
+{
+    assert forall |c:ISet<Object>| #[trigger] closed(h,c) implies reachable(h).subset_of(c) by {
+        closed_round(h,c);
+    }
+    let r=reachable(h);
+    assert forall |u:Object,v:Object| #[trigger] h.edges.contains((u,v)) && r.contains(u)
+        implies r.contains(v) by {
+        assert forall |c:ISet<Object>| h.roots.subset_of(c) && #[trigger] round(h,c)==c
+            implies c.contains(v) by { closed_round(h,c); assert(c.contains(u)); }
+    }
+    assert forall |u:Object,k:Object,v:Object| #[trigger] h.weak_keys.contains((u,k,v))
+        && r.contains(u) && r.contains(k) implies r.contains(v) by {
+        assert forall |c:ISet<Object>| h.roots.subset_of(c) && #[trigger] round(h,c)==c
+            implies c.contains(v) by { closed_round(h,c); assert(c.contains(u) && c.contains(k)); }
+    }
+}
+
+// Everything a marked object leads to is marked, queued or waits for
+// exactly the key that would make it reachable.
+spec fn settled<H:Graph>(h:&H,m:Set<Object>,q:Seq<Object>,p:Pending) -> bool {
+    &&& forall |u:Object,v:Object| #[trigger] h.edges().contains((u,v)) && m.contains(u)
+            ==> m.contains(v) || q.contains(v)
+    &&& forall |u:Object,k:Object,v:Object| #[trigger] h.weak_keys().contains((u,k,v)) && m.contains(u)
+            ==> if m.contains(k) { m.contains(v) || q.contains(v) } else { waiting(p,k,v) }
+    &&& forall |k:Object,v:Object| #[trigger] waiting(p,k,v)
+            ==> exists |t:Object| m.contains(t) && #[trigger] h.weak_keys().contains((t,k,v))
+}
+
+proof fn start<H:Graph>(h:&H,m:Set<Object>,q:Seq<Object>)
+    requires bounded(h),
+        forall |x:Object| #[trigger] m.contains(x) ==> h.arena().contains(x),
+        forall |x:Object| #[trigger] q.contains(x) ==> h.arena().contains(x),
+    ensures ({
+        let g=started(h,m,q);
+        &&& forall |x:Object| #[trigger] reachable(g).contains(x) ==> h.arena().contains(x)
+        &&& forall |x:Object| #[trigger] m.contains(x) ==> reachable(g).contains(x)
+        &&& forall |x:Object| #[trigger] q.contains(x) ==> reachable(g).contains(x)
+    }),
+{
+    let g=started(h,m,q);
+    reachable_least(g);
+    let all=ISet::new(|x:Object| h.arena().contains(x));
+    assert(closed(g,all));
+    assert forall |x:Object| m.contains(x) || q.contains(x) implies reachable(g).contains(x) by {
+        assert(g.roots.contains(x));
+    }
+}
+
+proof fn pushed()
+    ensures forall |s:Seq<Object>,x:Object,y:Object|
+        #[trigger] s.push(x).contains(y) == (s.contains(y) || x==y),
+{
+    broadcast use vstd::seq_lib::group_seq_properties;
+}
+
+// One pop, and the scan of a first visit, keep every invariant of the loop.
+proof fn step<H:Graph>(g:Heap<Object>,h:&H,m:Set<Object>,q:Seq<Object>,p:Pending,
+    object:Object,fresh:bool,q1:Seq<Object>,m1:Set<Object>,p1:Pending,q2:Seq<Object>,p2:Pending)
+    requires
+        settled(h,m,q,p), g.edges==h.edges(), g.weak_keys==h.weak_keys(),
+        forall |x:Object| #[trigger] reachable(g).contains(x) ==> h.arena().contains(x),
+        forall |x:Object| g.roots.contains(x) ==> #[trigger] m.contains(x) || q.contains(x),
+        forall |x:Object| #[trigger] m.contains(x) ==> reachable(g).contains(x),
+        forall |x:Object| #[trigger] q.contains(x) ==> reachable(g).contains(x),
+        q.len()>0,
+        queue_step::popped(q,m,p,Some((object,fresh)),q1,m1,p1),
+        !fresh ==> q2==q1 && p2==p1,
+        fresh ==> (forall |x:Object| #[trigger] q2.contains(x) ==
+            (q1.contains(x) || h.edges().contains((object,x))
+             || exists |k:Object| #[trigger] h.weak_keys().contains((object,k,x)) && m1.contains(k))),
+        fresh ==> (forall |k:Object,v:Object| #[trigger] waiting(p2,k,v) ==
+            (waiting(p1,k,v) || h.weak_keys().contains((object,k,v)) && !m1.contains(k))),
+    ensures
+        h.arena().contains(object),
+        m1==m.insert(object),
+        settled(h,m1,q2,p2),
+        forall |x:Object| g.roots.contains(x) ==> #[trigger] m1.contains(x) || q2.contains(x),
+        forall |x:Object| #[trigger] m1.contains(x) ==> reachable(g).contains(x),
+        forall |x:Object| #[trigger] q2.contains(x) ==> reachable(g).contains(x),
+        fresh ==> h.arena().difference(m1).len()<h.arena().difference(m).len(),
+        !fresh ==> m1==m && q2.len()<q.len(),
+{
+    broadcast use vstd::seq_lib::group_seq_properties;
+    reachable_least(g);
+    let rest=q.drop_last();
+    assert(q =~= rest.push(object));
+    assert forall |x:Object| q.contains(x) == (rest.contains(x) || x==object) by {
+        if rest.contains(x) { let i=rest.lemma_contains_to_index(x); assert(q[i]==x); }
+    }
+    assert(q.contains(object));
+    assert(m1==m.insert(object));
+    assert forall |x:Object| #[trigger] rest.contains(x) implies q1.contains(x) by {
+        if fresh && p.contains_key(object) {
+            let i=rest.lemma_contains_to_index(x);
+            assert(q1[i]==x);
+        }
+    }
+    // Values woken by this first visit.
+    assert forall |x:Object| #[trigger] q1.contains(x)
+        == (rest.contains(x) || fresh && waiting(p,object,x)) by {}
+    assert forall |x:Object| #[trigger] q1.contains(x) implies reachable(g).contains(x) by {
+        if !rest.contains(x) {
+            let t=choose |t:Object| m.contains(t) && #[trigger] h.weak_keys().contains((t,object,x));
+            assert(g.weak_keys.contains((t,object,x)));
+        }
+    }
+    if !fresh {
+        assert(m1 =~= m);
+        assert(q1 =~= rest);
+    } else {
+        assert(h.arena().difference(m1) =~= h.arena().difference(m).remove(object));
+        assert forall |x:Object| #[trigger] q2.contains(x) implies reachable(g).contains(x) by {
+            if !q1.contains(x) {
+                if h.edges().contains((object,x)) {
+                    assert(g.edges.contains((object,x)));
+                } else {
+                    let k=choose |k:Object| #[trigger] h.weak_keys().contains((object,k,x)) && m1.contains(k);
+                    assert(g.weak_keys.contains((object,k,x)));
+                }
+            }
+        }
+    }
+    assert forall |u:Object,v:Object| #[trigger] h.edges().contains((u,v)) && m1.contains(u)
+        implies m1.contains(v) || q2.contains(v) by {
+        if m.contains(u) { if !m.contains(v) { assert(q.contains(v)); } }
+    }
+    assert forall |u:Object,k:Object,v:Object| #[trigger] h.weak_keys().contains((u,k,v)) && m1.contains(u)
+        implies (if m1.contains(k) { m1.contains(v) || q2.contains(v) } else { waiting(p2,k,v) }) by {
+        if m.contains(u) {
+            if m.contains(k) {
+                if !m.contains(v) { assert(q.contains(v)); }
+            } else {
+                assert(waiting(p,k,v));
+                if k!=object { assert(waiting(p1,k,v)); }
+            }
+        }
+    }
+    assert forall |k:Object,v:Object| #[trigger] waiting(p2,k,v)
+        implies exists |t:Object| m1.contains(t) && #[trigger] h.weak_keys().contains((t,k,v)) by {
+        if waiting(p1,k,v) {
+            assert(waiting(p,k,v));
+            let t=choose |t:Object| m.contains(t) && #[trigger] h.weak_keys().contains((t,k,v));
+            assert(m1.contains(t));
+        } else {
+            assert(m1.contains(object));
+        }
+    }
+}
+
+proof fn finished<H:Graph>(g:Heap<Object>,h:&H,m:Set<Object>,q:Seq<Object>,p:Pending)
+    requires
+        q.len()==0, settled(h,m,q,p), g.edges==h.edges(), g.weak_keys==h.weak_keys(),
+        forall |x:Object| g.roots.contains(x) ==> #[trigger] m.contains(x) || q.contains(x),
+        forall |x:Object| #[trigger] m.contains(x) ==> reachable(g).contains(x),
+    ensures forall |x:Object| #[trigger] m.contains(x)==reachable(g).contains(x),
+{
+    reachable_least(g);
+    let c=ISet::new(|x:Object| m.contains(x));
+    assert(closed(g,c));
+    assert(reachable(g).subset_of(c));
+}
+
+// What one atomic mark establishes. The first reachable set decides which
+// objects are finalized. The second also covers what they reach.
+spec fn collected<H:Graph>(before:&H,after:&H,marked:Set<Object>,dead:Seq<usize>) -> bool {
+    let live=reachable(graph(before,roots(before)));
+    let kept=ISet::new(|x:Object| roots(before).contains(x)
+        || exists |id:usize| dead.contains(id) && x==Object::Table(id));
+    &&& dead==before.registered().filter(|id:usize| !live.contains(Object::Table(id)))
+    &&& after.registered()==before.registered().filter(|id:usize| live.contains(Object::Table(id)))
+    &&& forall |x:Object| #[trigger] marked.contains(x) == reachable(graph(before,kept)).contains(x)
+    &&& forall |x:Object| #[trigger] live.contains(x) ==> marked.contains(x)
+    &&& after.arena()==before.arena()
+    // No surviving edge leads to an object the sweep may free.
+    &&& forall |u:Object,v:Object| #[trigger] after.edges().contains((u,v)) && marked.contains(u)
+            ==> marked.contains(v)
+}
+
+proof fn seeded<H:Graph>(h:&H,q:Seq<Object>)
+    requires bounded(h), forall |x:Object| #[trigger] q.contains(x)==roots(h).contains(x),
+    ensures
+        started(h,Set::empty(),q)==graph(h,roots(h)),
+        forall |x:Object| #[trigger] q.contains(x) ==> h.arena().contains(x),
+{
+    assert(ISet::new(|x:Object| Set::<Object>::empty().contains(x) || q.contains(x)) =~= roots(h));
+}
+
+// Dropping registrations keeps every root, edge and registration allocated.
+proof fn shrunk<H:Graph>(before:&H,after:&H,first:Set<Object>)
+    requires
+        bounded(before), roots(after)==roots(before), after.edges()==before.edges(),
+        after.weak_keys()==before.weak_keys(), after.arena()==before.arena(),
+        after.registered()==split(before.registered(),first,true),
+    ensures bounded(after),
+{
+    assert forall |i:int| 0<=i<after.registered().len()
+        implies after.arena().contains(Object::Table(#[trigger] after.registered()[i])) by {
+        let id=after.registered()[i];
+        assert(after.registered().contains(id));
+        split_member(before.registered(),first,true,id);
+        let j=before.registered().lemma_contains_to_index(id);
+        assert(before.arena().contains(Object::Table(before.registered()[j])));
+    }
+}
+
+// The state right after the first pass and the partition.
+spec fn partitioned<H:Graph>(before:&H,after:&H,first:Set<Object>,dead:Seq<usize>) -> bool {
+    &&& bounded(before)
+    &&& forall |x:Object| #[trigger] first.contains(x)==reachable(graph(before,roots(before))).contains(x)
+    &&& dead==split(before.registered(),first,false)
+    &&& after.registered()==split(before.registered(),first,true)
+    &&& after.arena()==before.arena() &&& after.weak_keys()==before.weak_keys()
+    &&& roots(after)==roots(before)
+    &&& after.edges().subset_of(before.edges())
+    &&& forall |u:Object,v:Object| before.edges().contains((u,v)) && !first.contains(u)
+            ==> #[trigger] after.edges().contains((u,v))
+}
+
+proof fn separated<H:Graph>(before:&H,after:&H,first:Set<Object>,dead:Seq<usize>)
+    requires partitioned(before,after,first,dead),
+    ensures
+        dead.len()==0 ==> collected(before,after,first,dead),
+        ({
+            let live=reachable(graph(before,roots(before)));
+            &&& dead==before.registered().filter(|id:usize| !live.contains(Object::Table(id)))
+            &&& after.registered()==before.registered().filter(|id:usize| live.contains(Object::Table(id)))
+        }),
+{
+    let g=graph(before,roots(before));
+    let live=reachable(g);
+    reachable_least(g);
+    assert(before.registered().filter(|id:usize| !live.contains(Object::Table(id)))
+        =~= split(before.registered(),first,false)) by {
+        assert((|id:usize| !live.contains(Object::Table(id)))
+            =~= (|id:usize| first.contains(Object::Table(id))==false));
+    }
+    assert((|id:usize| live.contains(Object::Table(id)))
+        =~= (|id:usize| first.contains(Object::Table(id))==true));
+    if dead.len()==0 {
+        let kept=ISet::new(|x:Object| roots(before).contains(x)
+            || exists |id:usize| dead.contains(id) && x==Object::Table(id));
+        assert(kept =~= roots(before));
+    }
+}
+
+proof fn confined<H:Graph>(h:&H,from:ISet<Object>)
+    requires bounded(h), forall |x:Object| #[trigger] from.contains(x) ==> h.arena().contains(x),
+    ensures forall |x:Object| #[trigger] reachable(graph(h,from)).contains(x) ==> h.arena().contains(x),
+{
+    reachable_least(graph(h,from));
+    let all=ISet::new(|x:Object| h.arena().contains(x));
+    assert(closed(graph(h,from),all));
+}
+
+proof fn dead_registered<H:Graph>(h:&H,first:Set<Object>,dead:Seq<usize>,id:usize)
+    requires bounded(h), dead==split(h.registered(),first,false), dead.contains(id),
+    ensures h.arena().contains(Object::Table(id)), !first.contains(Object::Table(id)),
+{
+    split_member(h.registered(),first,false,id);
+    let i=choose |i:int| 0<=i<h.registered().len() && h.registered()[i]==id;
+    assert(h.arena().contains(Object::Table(h.registered()[i])));
+}
+
+proof fn restartable<H:Graph>(before:&H,after:&H,first:Set<Object>,dead:Seq<usize>,
+                              stack:Seq<Object>,p:Pending)
+    requires
+        partitioned(before,after,first,dead), settled(before,first,Seq::empty(),p),
+        stack.len()==dead.len(),
+        forall |j:int| 0<=j<dead.len() ==> stack[j]==Object::Table(#[trigger] dead[j]),
+    ensures
+        settled(after,first,stack,p),
+        forall |x:Object| #[trigger] stack.contains(x) ==> before.arena().contains(x),
+        forall |x:Object| #[trigger] first.contains(x) ==> before.arena().contains(x),
+{
+    confined(before,roots(before));
+    assert forall |x:Object| #[trigger] stack.contains(x) implies before.arena().contains(x) by {
+        let j=choose |j:int| 0<=j<stack.len() && stack[j]==x;
+        dead_registered(before,first,dead,dead[j]);
+    }
+}
+
+// Clearing removed only edges of rows that the first pass had read, whose
+// targets are marked. The second pass therefore reaches the same objects
+// as a fresh mark of the original graph with the dead objects as roots.
+proof fn resurrected<H:Graph>(before:&H,after:&H,first:Set<Object>,dead:Seq<usize>,
+                              stack:Seq<Object>,marked:Set<Object>)
+    requires
+        partitioned(before,after,first,dead), stack.len()==dead.len(),
+        forall |j:int| 0<=j<dead.len() ==> stack[j]==Object::Table(#[trigger] dead[j]),
+        forall |x:Object| #[trigger] marked.contains(x)
+            ==reachable(started(after,first,stack)).contains(x),
+    ensures collected(before,after,marked,dead),
+{
+    let live=reachable(graph(before,roots(before)));
+    let kept=ISet::new(|x:Object| roots(before).contains(x)
+        || exists |id:usize| dead.contains(id) && x==Object::Table(id));
+    let full=graph(before,kept);
+    let rest=started(after,first,stack);
+    separated(before,after,first,dead);
+    reachable_least(graph(before,roots(before)));
+    reachable_least(full);
+    reachable_least(rest);
+    assert(closed(graph(before,roots(before)),reachable(full)));
+    assert forall |x:Object| #[trigger] rest.roots.contains(x) implies reachable(full).contains(x) by {
+        if !first.contains(x) {
+            let j=choose |j:int| 0<=j<stack.len() && stack[j]==x;
+            assert(dead.contains(dead[j]));
+            assert(full.roots.contains(x));
+        }
+    }
+    assert(closed(rest,reachable(full)));
+    assert forall |x:Object| #[trigger] full.roots.contains(x) implies reachable(rest).contains(x) by {
+        if roots(before).contains(x) {
+            assert(live.contains(x));
+            assert(rest.roots.contains(x));
+        } else {
+            let id=choose |id:usize| dead.contains(id) && x==Object::Table(id);
+            let j=choose |j:int| 0<=j<dead.len() && dead[j]==id;
+            assert(stack[j]==x);
+            assert(rest.roots.contains(x));
+        }
+    }
+    assert forall |u:Object,v:Object| #[trigger] full.edges.contains((u,v)) && reachable(rest).contains(u)
+        implies reachable(rest).contains(v) by {
+        if first.contains(u) {
+            assert(live.contains(v));
+            assert(rest.roots.contains(v));
+        } else {
+            assert(after.edges().contains((u,v)));
+        }
+    }
+    assert(closed(full,reachable(rest)));
+    assert(reachable(full) =~= reachable(rest));
+}
+}

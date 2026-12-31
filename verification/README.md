@@ -5007,3 +5007,28 @@ bits parked. The model assumes unrelated
 native calls balance their own charges, and any outstanding
 protection or close charge is accounted for separately. Parked
 activations precede newly charged activations.
+
+## Atomic mark from the root lanes
+
+`verus --crate-type lib verification/reachability.rs` proves
+`seed`, `admit_entry`, `propagate` and `collect` in
+`src/kernels/reachability.rs`, which the runtime calls for every mark.
+`Lane` enumerates the root sources. `src/gc.rs` matches on it without a
+wildcard, `seed` visits every variant and `root_fields` stops the build
+when the VM gains a field that nobody classified.
+
+For one graph of strong and ephemeron edges, `collect` marks exactly the
+objects reachable from the lanes and from the objects separated for
+finalization, and every object reachable from the lanes alone is among
+them. The separated list is the unmarked part of the registration list in
+order, the rest stays registered and no surviving edge leads from a marked
+object to an unmarked one. `propagate` terminates: the unmarked part of
+the arena or the work stack shrinks at every step.
+
+The assumptions are the four contracts of `Collectable`: `lane` reports
+all roots of its lane, `scan` all edges of one object, `separate`
+partitions the registrations and `clear_values` removes only edges of rows
+that were already read. The source checker pins the implementations. The
+theorem does not cover edge enumeration inside tables, threads or
+closures, the final weak clearing, the sweep list, generational age sets
+or allocation refusal.
