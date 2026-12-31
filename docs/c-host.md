@@ -290,10 +290,14 @@ and control flow through callbacks.
   and 16, five kinds of failure, protection at the inner loader, at the
   outer call, by a reset or not at all, and kept or replaced close slots.
   All 480 transcripts of frames, slots, close order, errors and released
-  guards match. Unnamed register slots of Lua frames are not compared.
-  Lua leaves the values of finished calls there, while Lunox reads some of
-  them as nil. Such a stale register can keep a replaced guard alive until
-  the coroutine is dropped, so the fixture clears it before collecting.
+  guards match, including unnamed register slots of Lua frames, with one
+  exception. When the innermost function fails by a runtime error or in a
+  metamethod, outside a protected call, Lua still shows the registers of the
+  previous finished call in the slots it has not written. Lunox starts each
+  frame with nil registers. The fixture skips those slots in 96 cases:
+  slots 2 to 5 after the runtime error and slot 5 after the metamethod.
+  A stale register can also keep a replaced guard alive until the coroutine
+  is dropped, so the fixture clears it before collecting.
   C package openers take default paths from the client's Lua headers.
   Versioned `LUA_PATH` and `LUA_CPATH` variables take precedence over the
   corresponding unversioned variables. A truthy registry `LUA_NOENV`
