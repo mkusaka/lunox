@@ -40,6 +40,70 @@ verus! {
         *overflow=overflow_site;
     }
 
+    // Dispatch depth and a Lua target are separate admission conditions.
+    spec fn library_heap_admitted(library: usize, protected: usize, active: bool) -> bool {
+        library == protected || !active
+    }
+
+    fn enter_library_heap(active: &mut bool, library: usize, protected: usize)
+        -> (saved: Option<bool>)
+        ensures
+            saved.is_some() == library_heap_admitted(library, protected, *old(active)),
+            saved.is_some() ==> saved == Some(*old(active))
+                && *final(active) == (*old(active) || library != 0),
+            saved.is_none() ==> *final(active) == *old(active),
+    {
+        let outer = *active;
+        if library == protected || !outer {
+            *active = outer || library != 0;
+            Some(outer)
+        } else {
+            None
+        }
+    }
+
+    fn leave_library_heap<T, E>(active: &mut bool, saved: bool, outcome: Result<T, E>)
+        -> (returned: Result<T, E>)
+        ensures *final(active) == saved, returned == outcome,
+    {
+        *active = saved;
+        outcome
+    }
+
+    // Successful and failed executions both pass through the same
+    // restoration. An active library runner closes the direct entry
+    // exception, while a matching protected depth still admits nesting.
+    fn nested_library_heap<T, E>(
+        active: &mut bool, library: usize, protected: usize,
+        nested_library: usize, nested_protected: usize,
+        outcome: Result<T, E>, nested_outcome: Result<T, E>,
+    ) -> (returned: Option<(Result<T, E>, Option<Result<T, E>>)>)
+        ensures
+            *final(active) == *old(active),
+            returned == if library_heap_admitted(library, protected, *old(active)) {
+                let inside = *old(active) || library != 0;
+                let nested = if library_heap_admitted(nested_library, nested_protected, inside) {
+                    Some(nested_outcome)
+                } else {
+                    None
+                };
+                Some((outcome, nested))
+            } else {
+                None
+            },
+    {
+        let Some(outer) = enter_library_heap(active, library, protected) else {
+            return None;
+        };
+        let inside = *active;
+        let nested = match enter_library_heap(active, nested_library, nested_protected) {
+            Some(saved) => Some(leave_library_heap(active, saved, nested_outcome)),
+            None => None,
+        };
+        assert(*active == inside);
+        Some((leave_library_heap(active, outer, outcome), nested))
+    }
+
     fn expose(live:&mut Vec<Frame>,trace:&mut Vec<Option<Frame>>,overflow:bool)
         -> (ok:bool)
         requires old(live).len()+old(trace).len()<=usize::MAX,

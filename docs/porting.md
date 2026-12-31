@@ -44,6 +44,26 @@ values, tables, metamethods and library functions. Test each path separately.
 | M5-01 | `scripts/cli_cases.py` exercises standalone options, startup variables, errors and interactive behavior. Diagnostic wording, locales and signals remain platform dependent. An optional subprocess hosts native modules. The [C client](c-host.md) exposes all public symbols in-process with a dedicated VM thread and documented behavioral limits. | Inventory base, package, I/O, OS, debug and coroutine APIs. Test script arguments, diagnostics and CLI exit codes. Track C-specific cases separately. |
 | M6-01 | The curated differential corpus and binary round trips cover selected cases. No complete upstream pass is claimed. | Record results for every basic, complete and internal upstream test. Identify required C helpers, Rust equivalents and justified exclusions. |
 
+### Callback depth and protected errors
+
+The differential corpus exercises direct recursion in sort and math
+comparisons, protected recursion inside library callbacks, and a blocked
+yield caught by the innermost protection boundary. The iterator and library
+error cases edit native slots, collect during the handler, and check that
+weak references clear after recovery. The admission model in
+`verification/handler_frames.rs` checks the saved runner flag and result
+propagation. Physical worker stack usage and arbitrary combinations of
+nested callbacks remain open.
+
+For `load(reader)`, the first callback consumes one native level in both
+text and binary mode. Later text refills still differ. Count successful
+recursive `pcall` entries in a reader that supplies one prefix and then
+returns nil. Lua 5.5.1 permits 196 on the first call and 195 on the second
+after `return 42`, or 194 after `return 42 ` with a trailing space.
+Lunox buffers the input before parsing and permits 196 on both calls.
+Matching these boundaries requires accounting for the active parser
+frames when the lexer requests another byte.
+
 ## Reproduction and triage
 
 Run from the repository root with Ohm, Python 3 and a C toolchain.

@@ -834,6 +834,7 @@ pub struct Lua {
     // Library callbacks keep the ordinary interpreter stack until return.
     library_dispatches: usize,
     protected_library_depth: usize,
+    library_heap_active: bool,
     budget: Option<u64>,
     clock_origin: Option<std::time::Instant>,
     stdout_id: usize,
@@ -921,6 +922,7 @@ impl Lua {
             sync_dispatches: 0,
             library_dispatches: 0,
             protected_library_depth: 0,
+            library_heap_active: false,
             budget: None,
             clock_origin: None,
             stdout_id: Builtin::Stdout.id(),
@@ -3167,11 +3169,19 @@ impl Lua {
                 return self.resume_wrapped(thread, args);
             }
             if self.depth >= 20
-                && self.library_dispatches == self.protected_library_depth
+                && (self.library_dispatches == self.protected_library_depth
+                    || !self.library_heap_active)
                 && (self.byte_functions.contains_key(&id)
                     || self.functions.get(id).is_some_and(Option::is_some))
             {
-                return self.run_deep_call(f, args);
+                // Share one extra heap runner across direct library calls.
+                // A nested callback needs its own protection boundary to
+                // enter another runner while this Rust frame is live.
+                let outer = self.library_heap_active;
+                self.library_heap_active = outer || self.library_dispatches != 0;
+                let result = self.run_deep_call(f, args);
+                self.library_heap_active = outer;
+                return result;
             }
             // Count hooks also charge the handler's own VM instructions.
             // A source statement can stand for several such instructions.

@@ -6810,11 +6810,19 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
             }
         }"""
         library_heap_route = """            if self.depth >= 20
-                && self.library_dispatches == self.protected_library_depth
+                && (self.library_dispatches == self.protected_library_depth
+                    || !self.library_heap_active)
                 && (self.byte_functions.contains_key(&id)
                     || self.functions.get(id).is_some_and(Option::is_some))
             {
-                return self.run_deep_call(f, args);
+                // Share one extra heap runner across direct library calls.
+                // A nested callback needs its own protection boundary to
+                // enter another runner while this Rust frame is live.
+                let outer = self.library_heap_active;
+                self.library_heap_active = outer || self.library_dispatches != 0;
+                let result = self.run_deep_call(f, args);
+                self.library_heap_active = outer;
+                return result;
             }"""
         library_yield_guard = """                ByteExit::TailCall(Value::Native("coroutine.yield"), mut args)
                     if self.library_dispatches == 0
@@ -8732,6 +8740,7 @@ fn publish_integer(cell: &Slot, value: i64) {
             self.call(first, arguments)
         };"""
         if (vm.count('"pcall" | "xpcall" => self.native_protected(name, args, caller, None),') != 1
+                or vm.count("            library_heap_active: false,") != 1
                 or vm.count(protected_library_scope) != 1
                 or vm.count("self.debug_state.retain_native(args.iter().take(2).cloned());") != 1
                 or vm.count("self.source_native_tail(") != 2
