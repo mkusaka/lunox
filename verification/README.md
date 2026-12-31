@@ -5186,8 +5186,7 @@ lemma that derives them. It assumes that no mark runs while the sweep list or
 a batch is nonempty (the `finalizers.busy` guards and the drain in
 `gc_step`, `collect_live` and `control_gc`), and that running code can root
 and link only what it can reach, what a batch hands it or what it allocated.
-The host's stepped sweep (`host_gc_step`) reorders the list and is covered
-only as far as its reordering keeps the same entries.
+The reordering in `host_gc_step` is a step that keeps the same entries.
 
 ## Refused allocations
 

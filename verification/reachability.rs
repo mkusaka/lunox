@@ -1537,6 +1537,14 @@ spec fn sweeping(a:System,b:System,left:int) -> bool {
     &&& same_lists(a,b)
 }
 
+// The host's stepped sweep moves a dead suffix to the end of the list.
+spec fn reordering(a:System,b:System) -> bool {
+    &&& b.work.to_multiset()==a.work.to_multiset()
+    &&& b.free_tables==a.free_tables && b.free_functions==a.free_functions
+    &&& b.tables==a.tables && b.functions==a.functions
+    &&& b.heap==a.heap && b.old_set==a.old_set && same_lists(a,b)
+}
+
 // A free-list slot, as take_slot returns it, or a new one of a grown arena.
 spec fn allocated(a:System,b:System,x:Object) -> bool {
     match x {
@@ -1634,6 +1642,7 @@ spec fn switching(a:System,b:System) -> bool {
 enum Transition {
     Mark { minor:bool, full:bool, generational:bool, marks:Set<Object> },
     Sweep { left:int },
+    Reorder,
     Mutate,
     Allocate { object:Object },
     Register { id:usize },
@@ -1648,6 +1657,7 @@ spec fn transition(a:System,b:System,t:Transition) -> bool {
     match t {
         Transition::Mark { minor,full,generational,marks } => marking(a,b,minor,full,generational,marks),
         Transition::Sweep { left } => sweeping(a,b,left),
+        Transition::Reorder => reordering(a,b),
         Transition::Mutate => mutating(a,b),
         Transition::Allocate { object } => allocating(a,b,object),
         Transition::Register { id } => registering(a,b,id),
@@ -1776,6 +1786,35 @@ proof fn step_safe(a:System,b:System,t:Transition)
                 assert(a.work.contains(x));
             }
             assert(registrations(b)==registrations(a));
+        }
+        Transition::Reorder => {
+            broadcast use vstd::seq_lib::group_to_multiset_ensures;
+            assert forall |x:Object| b.work.contains(x)==#[trigger] a.work.contains(x) by {
+                assert(b.work.to_multiset().count(x)==a.work.to_multiset().count(x));
+            }
+            assert forall |x:Object| #[trigger] b.work.contains(x)
+                implies !reachable(held(b)).contains(x) && in_arena(b.tables,b.functions,x)
+                    && !(x is Thread) by {
+                assert(a.work.contains(x));
+                assert(held(b)==held(a));
+            }
+            a.work.lemma_multiset_has_no_duplicates();
+            assert forall |x:Object| #[trigger] b.work.to_multiset().contains(x)
+                implies b.work.to_multiset().count(x)==1 by {
+                assert(a.work.to_multiset().count(x)==1);
+            }
+            b.work.lemma_multiset_has_no_duplicates_conv();
+            assert forall |i:int| 0<=i<b.work.len() implies match #[trigger] b.work[i] {
+                Object::Table(id) => !b.free_tables.contains(id),
+                Object::Function(id) => !b.free_functions.contains(id),
+                _ => true,
+            } by {
+                assert(a.work.contains(b.work[i]));
+                let j=a.work.index_of(b.work[i]);
+                assert(a.work[j]==b.work[i]);
+            }
+            assert(registrations(b)==registrations(a));
+            assert(held(b)==held(a));
         }
         Transition::Mutate => { linking_safe(a,b,ISet::empty()); }
         Transition::Allocate { object } => {
