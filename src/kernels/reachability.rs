@@ -2,7 +2,7 @@
 #[cfg(verus_keep_ghost)]
 use super::*;
 #[cfg(not(verus_keep_ghost))]
-use crate::collectable::{Collectable, Finalizing, Marks, Rows};
+use crate::collectable::{Cells, Collectable, Finalizing, Marks, Rows, ThreadParts};
 #[cfg(not(verus_keep_ghost))]
 use crate::kernels::edges::{Object, Target, endpoint_live, entry_edges};
 #[cfg(not(verus_keep_ghost))]
@@ -127,6 +127,112 @@ pub(crate) fn admit_rows<R: Rows>(
     }
     #[cfg(verus_keep_ghost)]
     proof! { assert(all.take(n) =~= all); }
+}
+
+/// Admits the wrapped thread of a function and every object its cells hold.
+#[inline]
+#[allow(clippy::while_let_loop)]
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    ensures
+        final(cells).rest().len()==0,
+        forall |x:Object| #[trigger] final(queue)@.contains(x) ==
+            (old(queue)@.contains(x) || wraps(wrapper,x) || old(cells).rest().contains(Some(x))),
+))]
+pub(crate) fn admit_function<C: Cells>(
+    wrapper: Option<usize>,
+    cells: &mut C,
+    queue: &mut Vec<Object>,
+) {
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        let ghost all = cells.rest();
+        let ghost mut n: int = 0;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! { pushed(); assert(all.skip(0) =~= all); }
+    if let Some(thread) = wrapper {
+        queue.push(Object::Thread(thread));
+    }
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            0<=n<=all.len(), cells.rest()==all.skip(n),
+            forall |x:Object| #[trigger] queue@.contains(x) ==
+                (old(queue)@.contains(x) || wraps(wrapper,x) || all.take(n).contains(Some(x))),
+        ensures cells.rest().len()==0, n==all.len(),
+        decreases all.len()-n,
+    ))]
+    loop {
+        let Some(cell) = cells.next_cell() else {
+            break;
+        };
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            pushed();
+            taken_cells(all,n);
+            assert(all.skip(n).skip(1) =~= all.skip(n+1));
+            n = n + 1;
+        }
+        if let Some(object) = cell {
+            queue.push(object);
+        }
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(all.take(n) =~= all); }
+}
+
+/// Every source of values of a thread. The reader matches on this without a
+/// wildcard and the proof of `scan_thread` fails if one is not visited.
+#[derive(Clone, Copy)]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub(crate) enum ThreadPart {
+    /// Slots below a resumed function.
+    Prefix,
+    /// Frames that failed with no recovery point.
+    Unwound,
+    /// The host's stack.
+    Slots,
+    Debug,
+    /// The entry function, or the parked and failed frames.
+    State,
+}
+
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    ensures forall |x:Object| #[trigger] final(thread).visited().contains(x) ==
+        (old(thread).visited().contains(x)
+            || exists |part:ThreadPart| #[trigger] old(thread).holds(part).contains(x)),
+))]
+pub(crate) fn scan_thread<T: ThreadParts>(thread: &mut T) {
+    thread.part(ThreadPart::Prefix);
+    thread.part(ThreadPart::Unwound);
+    thread.part(ThreadPart::Slots);
+    thread.part(ThreadPart::Debug);
+    thread.part(ThreadPart::State);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        let before = *old(thread);
+        assert forall |x:Object| #[trigger] thread.visited().contains(x) ==
+            (before.visited().contains(x)
+                || exists |part:ThreadPart| #[trigger] before.holds(part).contains(x)) by {
+            let held = before.holds(ThreadPart::Prefix).contains(x)
+                || before.holds(ThreadPart::Unwound).contains(x)
+                || before.holds(ThreadPart::Slots).contains(x)
+                || before.holds(ThreadPart::Debug).contains(x)
+                || before.holds(ThreadPart::State).contains(x);
+            assert(thread.visited().contains(x) == (before.visited().contains(x) || held));
+            if exists |part:ThreadPart| #[trigger] before.holds(part).contains(x) {
+                let part=choose |part:ThreadPart| #[trigger] before.holds(part).contains(x);
+                match part {
+                    ThreadPart::Prefix => {}
+                    ThreadPart::Unwound => {}
+                    ThreadPart::Slots => {}
+                    ThreadPart::Debug => {}
+                    ThreadPart::State => {}
+                }
+                assert(held);
+            }
+        }
+    }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(

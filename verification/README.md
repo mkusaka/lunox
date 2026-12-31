@@ -5149,9 +5149,14 @@ splits the registration list against the first mark, keeping the order of
 both halves. `clear_weak_values` leaves only marked values in every
 weak-valued table that was listed when the second pass starts, and
 `collect` asserts that there, before anything is resurrected.
-`admit_rows` admits every row its iterator yields.
+`admit_rows` admits every row its iterator yields. `admit_function` admits
+the wrapped thread of a function and every object its cell iterator yields.
+`Threads::trace` goes through `scan_thread`, which reads every
+`ThreadPart`; the reader of each part matches the enum without a wildcard.
 
-The assumptions are the contracts of `Collectable` and `Rows`: `lane`
+The assumptions are the contracts of `Collectable`, `Rows`, `Cells` and
+`ThreadParts`: `next_cell` yields each cell of one function once, `part`
+reports every value of one source of a thread, `lane`
 reports all roots of its lane, `scan` all edges of one object, `tenure`
 replaces the old set only by marks, `take_registrations` hands out the
 whole list unless every entry is marked, `restore_registrations` stores
@@ -5160,8 +5165,8 @@ and `next_row` yields each stored entry once. The theorem also requires
 `lawful()`, the order laws of `Object`, and that every root, edge and
 registration is allocated. Nothing discharges these for `src/gc.rs`. Its
 derived equality is outside the proof. `Trace::scan` is not verified as a
-whole: the metatable edge, the loops over a function's cells and the walk
-over a thread's frames stay assumed. The frame, continuation and
+whole: the metatable and wrapper edges, the choice of a function's cell
+lists and the walk inside each part of a thread stay assumed. The frame, continuation and
 substitution traces list every field, so a new one stops the build.
 
 With the C host, scanning a thread can clear the registers of a failed

@@ -1837,7 +1837,7 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
     ) -> Result<Values> {
         if handle < 0 {"""
         threads = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
-        if (threads.count("if let Some(values) = self.test_slots.get(&id) {\n            values.iter().for_each(&mut visit);") != 1
+        if (threads.count("if let Some(values) = threads.test_slots.get(&id) {\n                    values.iter().for_each(visit);") != 1
                 or gc.count(".trace(id, |v| queue.extend(Object::from_value(v)));") != 1):
             raise ValueError("review parked caller row collection roots")
         resolve_receiver = """                    let target = self.call_redirect(&f, &mut redirects)?;
@@ -3133,19 +3133,10 @@ impl HostStrings {
                     .trace(id, |v| queue.extend(Object::from_value(v)));
             }
             Object::Function(id) => {
-                if let Some(thread) = lua.threads.wrapper(id) {
-                    queue.push(Object::Thread(thread));
-                }
-                if let Some(slots) = lua.callback_slots.get(&id) {
-                    for slot in slots {
-                        queue.extend(Object::from_value(&slot.borrow()));
-                    }
-                }
-                if let Some(f) = lua.byte_functions.get(&id) {
-                    for slot in &f.upvalues {
-                        queue.extend(Object::from_value(&slot.borrow()));
-                    }
-                }
+                let captures = lua.callback_slots.get(&id).into_iter().flatten();
+                let upvalues = lua.byte_functions.get(&id).into_iter();
+                let cells = captures.chain(upvalues.flat_map(|f| &f.upvalues));
+                admit_function(lua.threads.wrapper(id), &mut FunctionCells(cells), queue);
             }
         }
     }"""
@@ -3313,36 +3304,63 @@ impl HostStrings {
         if vm.count(table_alloc) != 1 or vm.count(function_alloc) != 1:
             raise ValueError("table or function arena reuse changed")
         coroutine = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
-        trace = """    pub(super) fn trace(&self, id: usize, mut visit: impl FnMut(&Value)) {
-        #[cfg(feature = "c-host")]
-        if let Some(values) = self.peer_prefix.get(&id) {
-            values.iter().for_each(&mut visit);
-        }
-        if id == self.current {
-            for entry in &self.unwound {
-                entry.trace(&mut visit);
-            }
-        }
-        if let Some(values) = self.test_slots.get(&id) {
-            values.iter().for_each(&mut visit);
-        }
-        if let Some(debug) = self.debug.get(&id) {
-            debug.trace(&mut visit);
-        }
-        let stack = match self.states.get(&id) {
-            Some(State::New(f)) => return visit(f),
-            Some(State::Failed(stack, e, _)) => {
-                visit(e);
-                stack
-            }
-            Some(State::Suspended(stack)) => stack,
-            _ => return,
-        };
-        for activation in stack {
-            activation.trace(&mut visit);
-        }
+        # kernels/reachability.rs proves that every part is read. The reader
+        # of each part is checked as text.
+        trace = """    pub(super) fn trace(&self, id: usize, visit: impl FnMut(&Value)) {
+        scan_thread(&mut Parts {
+            threads: self,
+            id,
+            visit,
+        });
     }"""
-        if re.sub(r"(?m)^ *//[^\n]*\n", "", coroutine).count(trace) != 1:
+        parts = """impl<F: FnMut(&Value)> ThreadParts for Parts<'_, F> {
+    #[inline]
+    fn part(&mut self, part: ThreadPart) {
+        let (threads, id, visit) = (self.threads, self.id, &mut self.visit);
+        match part {
+            ThreadPart::Prefix =>
+            {
+                #[cfg(feature = "c-host")]
+                if let Some(values) = threads.peer_prefix.get(&id) {
+                    values.iter().for_each(visit);
+                }
+            }
+            ThreadPart::Unwound => {
+                if id == threads.current {
+                    for entry in &threads.unwound {
+                        entry.trace(visit);
+                    }
+                }
+            }
+            ThreadPart::Slots => {
+                if let Some(values) = threads.test_slots.get(&id) {
+                    values.iter().for_each(visit);
+                }
+            }
+            ThreadPart::Debug => {
+                if let Some(debug) = threads.debug.get(&id) {
+                    debug.trace(visit);
+                }
+            }
+            ThreadPart::State => {
+                let stack = match threads.states.get(&id) {
+                    Some(State::New(f)) => return visit(f),
+                    Some(State::Failed(stack, e, _)) => {
+                        visit(e);
+                        stack
+                    }
+                    Some(State::Suspended(stack)) => stack,
+                    _ => return,
+                };
+                for activation in stack {
+                    activation.trace(visit);
+                }
+            }
+        }
+    }
+}"""
+        code = re.sub(r"(?m)^ *//[^\n]*\n", "", coroutine)
+        if code.count(trace) != 1 or code.count(parts) != 1:
             raise ValueError("thread slot or activation trace changed")
         thread_filter = """    pub(super) fn retain(&mut self, mut live: impl FnMut(usize) -> bool) {
         self.states.retain(|id, _| live(*id));

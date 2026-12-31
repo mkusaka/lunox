@@ -1,6 +1,6 @@
 //! Atomic graph tracing and incremental sweep from live VM roots.
 use super::{Key, Lua, Slot, TableSlot, Value};
-use crate::collectable::{Collectable, Finalizing, Marks, Rows};
+use crate::collectable::{Cells, Collectable, Finalizing, Marks, Rows};
 #[cfg(any(feature = "c-host", test))]
 use crate::kernels::bitmap::all_sweeps;
 #[cfg(any(feature = "c-host", kani))]
@@ -23,8 +23,8 @@ use crate::kernels::host_budget::{callback_starts, sweep_batches, sweep_pause};
 #[cfg(test)]
 use crate::kernels::queue::pop_mark;
 use crate::kernels::reachability::{
-    Lane, admit_rows, collect, propagate, run_batch, seed, survives, sweep_list_dense,
-    sweep_list_sparse,
+    Lane, admit_function, admit_rows, collect, propagate, run_batch, seed, survives,
+    sweep_list_dense, sweep_list_sparse,
 };
 use crate::kernels::string_batch::{charge_count, percent_ceiling, step_quota};
 use std::borrow::Cow;
@@ -97,6 +97,15 @@ impl<'a, I: Iterator<Item = (Key, &'a Value)>> Rows for TableRows<I> {
     fn next_row(&mut self) -> Option<(Option<Object>, Option<Object>)> {
         let (key, value) = self.0.next()?;
         Some((Object::from_key(&key), Object::from_value(value)))
+    }
+}
+
+struct FunctionCells<I>(I);
+
+impl<'a, I: Iterator<Item = &'a super::Slot>> Cells for FunctionCells<I> {
+    #[inline]
+    fn next_cell(&mut self) -> Option<Option<Object>> {
+        Some(Object::from_value(&self.0.next()?.borrow()))
     }
 }
 
@@ -215,19 +224,10 @@ impl Collectable for Trace<'_> {
                     .trace(id, |v| queue.extend(Object::from_value(v)));
             }
             Object::Function(id) => {
-                if let Some(thread) = lua.threads.wrapper(id) {
-                    queue.push(Object::Thread(thread));
-                }
-                if let Some(slots) = lua.callback_slots.get(&id) {
-                    for slot in slots {
-                        queue.extend(Object::from_value(&slot.borrow()));
-                    }
-                }
-                if let Some(f) = lua.byte_functions.get(&id) {
-                    for slot in &f.upvalues {
-                        queue.extend(Object::from_value(&slot.borrow()));
-                    }
-                }
+                let captures = lua.callback_slots.get(&id).into_iter().flatten();
+                let upvalues = lua.byte_functions.get(&id).into_iter();
+                let cells = captures.chain(upvalues.flat_map(|f| &f.upvalues));
+                admit_function(lua.threads.wrapper(id), &mut FunctionCells(cells), queue);
             }
         }
     }

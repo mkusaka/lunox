@@ -88,6 +88,55 @@ trait Rows {
         };
 }
 
+spec fn wraps(wrapper:Option<usize>,x:Object) -> bool {
+    wrapper is Some && x==Object::Thread(wrapper->0)
+}
+
+trait Cells {
+    // The cells not yet yielded.
+    spec fn rest(&self) -> Seq<Option<Object>>;
+    fn next_cell(&mut self) -> (out:Option<Option<Object>>)
+        ensures match out {
+            Some(cell) => old(self).rest().len()>0 && cell==old(self).rest()[0]
+                && final(self).rest()==old(self).rest().skip(1),
+            None => old(self).rest().len()==0 && final(self).rest()==old(self).rest(),
+        };
+}
+
+proof fn taken_cells(cells:Seq<Option<Object>>,n:int)
+    requires 0<=n<cells.len(),
+    ensures forall |c:Option<Object>| #[trigger] cells.take(n+1).contains(c)
+        == (cells.take(n).contains(c) || c==cells[n]),
+{
+    let prior=cells.take(n);
+    let next=cells.take(n+1);
+    assert(next =~= prior.push(cells[n]));
+    assert forall |c:Option<Object>| #[trigger] prior.push(cells[n]).contains(c)
+        == (prior.contains(c) || c==cells[n]) by {
+        let q=prior.push(cells[n]);
+        if prior.contains(c) {
+            let j=prior.index_of(c);
+            assert(q[j]==c);
+        }
+        assert(q[n]==cells[n]);
+        if q.contains(c) && c!=cells[n] {
+            let j=q.index_of(c);
+            assert(prior[j]==c);
+        }
+    }
+}
+
+trait ThreadParts {
+    // Objects reported so far, and those one part of the thread holds.
+    spec fn visited(&self) -> ISet<Object>;
+    spec fn holds(&self,part:ThreadPart) -> ISet<Object>;
+    fn part(&mut self,part:ThreadPart)
+        ensures
+            forall |p:ThreadPart| final(self).holds(p)==#[trigger] old(self).holds(p),
+            forall |x:Object| #[trigger] final(self).visited().contains(x)
+                == (old(self).visited().contains(x) || old(self).holds(part).contains(x));
+}
+
 proof fn rows_step(weak:(bool,bool),rows:Seq<Row>,marked:Set<Object>,n:int)
     requires 0<=n<rows.len(),
     ensures
