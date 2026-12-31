@@ -6,7 +6,7 @@ use super::locals::{extra_field, shared_extra, with_extra};
 pub(crate) use super::meta::{Operation, numeric_primitive};
 use super::{Key, Lua, Rc, RefCell, Result, Slot, Value, Values, at, table_id};
 use crate::chunk::{Constant, Proto};
-use crate::kernels::arguments::{argument_gap, hole_prefix, snapshot_holes};
+use crate::kernels::arguments::{argument_gap, hole_prefix};
 use crate::kernels::concat::concat_window;
 use crate::kernels::constructor::list_key;
 use crate::kernels::continuation::error_argument;
@@ -14,14 +14,15 @@ use crate::kernels::dispatch::{begin_call, complete, concat_step, execute, retry
 use crate::kernels::fallback::arithmetic_operands;
 use crate::kernels::fetch::fetch_word;
 use crate::kernels::flow::{
-    fetch_arithmetic, fetch_extra, jump_pc, native_tail_return, open_top, paired_jump,
+    fetch_arithmetic, fetch_extra, jump_pc, native_tail_return, paired_jump,
 };
 use crate::kernels::live_close::rebind_closers;
-use crate::kernels::open_results::{adopt_prefix, return_len, split_holes};
+use crate::kernels::open_results::split_holes;
 use crate::kernels::operands::{result_end, split_range};
 pub(crate) use crate::kernels::pending::CloseAction;
 use crate::kernels::pending::{advance_close, commit_return, pending_count};
 use crate::kernels::register::primitive_integer;
+use crate::kernels::stack::{self, Spill, clear_from};
 use crate::kernels::upvalues::bind_slots;
 use crate::kernels::writer::blame_register;
 use crate::opcode::{Instruction, Opcode};
@@ -181,26 +182,6 @@ pub(crate) struct Frame {
     spill_extent: usize,
 }
 
-// Owned results can stay in their original allocation. The prefix is
-// moved into ordinary register cells and its vacant slots hold only nil.
-// The remaining values are always scalars with no GC edges.
-#[derive(Default)]
-struct Spill {
-    buffer: Values,
-    prefix: usize,
-    // A borrowed vararg list or a caller's temporary snapshot may have
-    // a long run of nil slots before its first actual value.
-    holes: usize,
-    // Unlike holes, these nils are physically present in an adopted
-    // tail. Truncation can shorten the known run. Any overwrite drops it.
-    known_nils: usize,
-}
-
-fn scalar_prefix(tail: &[Value]) -> Option<usize> {
-    let holes = hole_prefix(tail);
-    tail[holes..].iter().all(scalar).then_some(holes)
-}
-
 // Binding fixed parameters consumes a prefix of the argument vector.
 // Where the varargs start with nils, keep them in the vacated slots and
 // shift only the suffix after the run. No register or debug view aliases
@@ -234,44 +215,6 @@ pub(super) fn bind_arguments(
 }
 
 impl Spill {
-    fn tail(&self) -> &[Value] {
-        &self.buffer[self.prefix..]
-    }
-
-    fn len(&self) -> usize {
-        self.holes + self.tail().len()
-    }
-
-    fn truncate(&mut self, len: usize) {
-        let (holes, keep) = split_holes(len, self.holes);
-        self.holes = holes;
-        if keep < self.tail().len() {
-            self.buffer.truncate(self.prefix + keep);
-        }
-    }
-
-    fn expand(&mut self) {
-        if self.holes != 0 {
-            let len = self.len();
-            self.buffer.resize(len, Value::Nil);
-            self.buffer.rotate_right(self.holes);
-            self.holes = 0;
-        }
-    }
-
-    fn overwrite(&mut self, tail: &[Value], holes: usize) {
-        self.known_nils = 0;
-        if self.len() > tail.len() {
-            self.expand();
-            self.buffer[self.prefix..][..tail.len()].clone_from_slice(tail);
-        } else {
-            self.prefix = 0;
-            self.holes = holes;
-            self.buffer.clear();
-            self.buffer.extend_from_slice(&tail[holes..]);
-        }
-    }
-
     // Try the visible suffix first. A selection starting in the nil run
     // needs all its holes, even when the result list consists solely of nil.
     fn select(&mut self, vm: &Lua, index: &Value, len: usize, used: usize) -> Option<Values> {
@@ -284,13 +227,6 @@ impl Spill {
         self.expand();
         vm.select_tail(index, len, self.tail().get(..used)?)
     }
-}
-
-fn scalar(v: &Value) -> bool {
-    matches!(
-        v,
-        Value::Nil | Value::Bool(_) | Value::Int(_) | Value::Float(_)
-    )
 }
 
 #[cfg(kani)]
@@ -771,71 +707,20 @@ impl Frame {
     }
 
     fn range(&self, begin: usize, end: usize) -> Result<Values> {
-        let (fixed_end, spill_end) = split_range(end, self.regs.len());
-        let fixed = self
-            .regs
-            .get(begin..fixed_end)
-            .ok_or("invalid register range")?;
-        let (holes, keep) = split_holes(spill_end, self.spill.holes);
-        let tail = self
-            .spill
-            .tail()
-            .get(..keep)
-            .ok_or("invalid open result range")?;
-        let mut values = Vec::with_capacity(fixed.len() + spill_end);
-        values.extend(fixed.iter().map(|v| v.borrow().clone()));
-        values.resize(values.len() + holes, Value::Nil);
-        values.extend_from_slice(tail);
-        Ok(values)
+        Ok(stack::range(&self.regs, &self.spill, begin, end)?)
     }
 
-    // For RETURN the frame is leaving without any pending close method.
-    // For CALL the caller stays live. Keep a compact independent snapshot
-    // of a sparse tail for later hooks and pass the original allocation
-    // to the callee. In both cases re-read the shared fixed cells.
     fn transfer_range(&mut self, begin: usize, end: usize, returning: bool) -> Result<Values> {
-        let layout = (self.spill.prefix, self.spill.tail().len());
-        if self.spill.holes == 0
-            && let Some(len) = return_len((begin, end), self.regs.len(), layout)
-        {
-            let saved = if returning {
-                self.spill_extent = 0;
-                Spill::default()
-            } else {
-                let tail = &self.spill.tail()[..end - self.regs.len()];
-                let holes = snapshot_holes(tail, self.spill.known_nils);
-                if holes <= tail.len() / 2 {
-                    return self.range(begin, end);
-                }
-                Spill {
-                    buffer: tail[holes..].to_vec(),
-                    prefix: 0,
-                    holes,
-                    known_nils: 0,
-                }
-            };
-            let mut values = std::mem::replace(&mut self.spill, saved).buffer;
-            values.truncate(len);
-            for (dst, cell) in values.iter_mut().zip(&self.regs[begin..]) {
-                *dst = cell.borrow().clone();
-            }
-            return Ok(values);
-        }
-        self.range(begin, end)
+        let (regs, spill, extent) = (&self.regs, &mut self.spill, &mut self.spill_extent);
+        Ok(stack::transfer_range(
+            regs, spill, extent, begin, end, returning,
+        )?)
     }
 
     // Debug hooks can read and replace even temporary values. Materialize
     // before exposing the frame, or if a later open list needs GC roots.
     fn materialize_spill(&mut self) {
-        if self.spill_extent != 0 {
-            let regs = Rc::make_mut(&mut self.regs);
-            let end = regs.len() + self.spill_extent;
-            let spill = std::mem::take(&mut self.spill);
-            regs.resize_with(regs.len() + spill.holes, || slot(Value::Nil));
-            regs.extend(spill.buffer.into_iter().skip(spill.prefix).map(slot));
-            regs.resize_with(end, || slot(Value::Nil));
-            self.spill_extent = 0;
-        }
+        stack::materialize(&mut self.regs, &mut self.spill, &mut self.spill_extent);
     }
 
     pub(crate) fn save_concat(&mut self, start: usize, end: usize) -> Result<()> {
@@ -847,27 +732,16 @@ impl Frame {
         result_end(&mut self.top, start, count).ok_or_else(|| "missing open result list".into())
     }
 
-    fn store_owned(&mut self, start: usize, count: usize, mut vals: Values) -> Result<()> {
-        let old = self.spill.len();
-        if count == 0
-            && let Some(fixed) = adopt_prefix(start, vals.len(), self.regs.len(), old)
-            && let Some(known_nils) = scalar_prefix(&vals[fixed..])
-        {
-            let end = open_top(start, vals.len()).ok_or("open result overflow")?;
-            for (cell, value) in self.regs[start..].iter().zip(&mut vals) {
-                cell.replace(std::mem::replace(value, Value::Nil));
-            }
-            self.top = Some(end);
-            self.spill_extent = self.spill_extent.max(vals.len() - fixed);
-            self.spill = Spill {
-                buffer: vals,
-                prefix: fixed,
-                holes: 0,
-                known_nils,
-            };
-            return Ok(());
-        }
-        self.store_results(start, count, &vals)
+    fn store_owned(&mut self, start: usize, count: usize, vals: Values) -> Result<()> {
+        Ok(stack::store_owned(
+            &mut self.regs,
+            &mut self.spill,
+            &mut self.spill_extent,
+            &mut self.top,
+            start,
+            count,
+            vals,
+        )?)
     }
 
     pub(crate) fn store_results(
@@ -876,40 +750,15 @@ impl Frame {
         count: usize,
         vals: &[Value],
     ) -> Result<()> {
-        let n = if count == 0 {
-            if start > self.regs.len() {
-                return Err("invalid result register".into());
-            }
-            let end = open_top(start, vals.len()).ok_or("open result overflow")?;
-            self.top = Some(end);
-            if end > self.regs.len() {
-                let fixed = self.regs.len() - start;
-                let tail = &vals[fixed..];
-                let holes = hole_prefix(tail);
-                if tail[holes..].iter().all(scalar) {
-                    // Keep any slots above the new top until CALL clears
-                    // them. A shorter result list does not write those slots.
-                    self.spill_extent = self.spill_extent.max(tail.len());
-                    self.spill.overwrite(tail, holes);
-                    fixed
-                } else {
-                    self.materialize_spill();
-                    if end > self.regs.len() {
-                        Rc::make_mut(&mut self.regs).resize_with(end, || slot(Value::Nil));
-                    }
-                    vals.len()
-                }
-            } else {
-                vals.len()
-            }
-        } else {
-            self.top = None;
-            count - 1
-        };
-        for i in 0..n {
-            self.write(start + i, at(vals, i))?;
-        }
-        Ok(())
+        Ok(stack::store_results(
+            &mut self.regs,
+            &mut self.spill,
+            &mut self.spill_extent,
+            &mut self.top,
+            start,
+            count,
+            vals,
+        )?)
     }
 }
 
@@ -1577,9 +1426,7 @@ impl Lua {
                         && matches!(argv.as_slice(), [Value::Table(id), Value::Table(_) | Value::Nil]
                             if self.table_metatable(*id).is_none());
                     if !untouched {
-                        for dead in &r.regs[end.min(r.regs.len())..] {
-                            dead.replace(Value::Nil);
-                        }
+                        clear_from(&mut r.regs, end);
                     }
                     if name == Opcode::Tailcall {
                         if !r.closers.values.is_empty() {
@@ -1997,7 +1844,7 @@ assert(ok==false and line==origin and calls==2)
 
         let mut rooted = vec![Value::Nil; 1024];
         rooted[1023] = Value::Table(8);
-        assert_eq!(scalar_prefix(&rooted), None);
+        assert_eq!(crate::kernels::stack::scalar_prefix(&rooted), None);
         Ok(())
     }
 

@@ -1039,21 +1039,15 @@ and in what operand order, that a metamethod call publishes the caller site,
 parks the destination and writes no register, and that a failed selection
 keeps only the effects before it (the SELF receiver copy, the shrunk CONCAT
 window, hook edits) and which register or helper is blamed at which pc.
-ERRNNIL and the call preparation have the same error statement. The clauses
-for LFALSESKIP, TESTSET, TFORPREP, FORPREP and FORLOOP say nothing about a
-failing exit, and a LOADNIL range that runs past the frame is written up to
-its end before failing.
+ERRNNIL and the call preparation have the same error statement. The branch
+and loop tags state every exit, including the writes that precede a bad
+jump target.
 
 The kernel is the running code. The `Frame` and `Lua` it is checked
-against are models. Each VM method logs one event and returns an answer from
-the initial state, and some models are fixed simplifications:
-
-- `uncallable` leaves the frame unchanged. Under the C host the runtime
-  truncates the registers.
-- `end` leaves the frame unchanged. The runtime consumes an open top.
-- `numeric_primitive` ignores the operator, `has_metatable` is true only
-  for odd table ids and `whole_float` clamps negative values.
-- The callability checks and the tracking calls share one unit answer.
+against are models. The header of [dispatch.rs](dispatch.rs) lists every
+assumed method. Each either follows the contract of the kernel it calls or
+returns an arbitrary answer from the initial state. `primitive_math` and the
+two numeric loop steps are arbitrary functions of their arguments.
 
 The theorem therefore assumes that the runtime methods behave like those
 models, including lookup, the metamethod choice inside a `prepare_*` call,
@@ -1062,6 +1056,26 @@ its vector of registers. CALL and TAILCALL transfer, RETURN, SETLIST, the
 variadic tags, closer calls, GC polls and resumption are outside this unit.
 The table in the next section describes the mixed model and does not count
 this unit.
+
+## Register transfer kernel
+
+Run `verus --crate-type lib verification/stack.rs`. The unit verifies
+[src/kernels/stack.rs](../src/kernels/stack.rs), which holds the runtime's
+spill and the bodies of `Frame`'s range, transfer, result store, spill
+materialization and dead slot clearing. The stack it speaks about is the
+registers followed by the spill's logical values. `range` returns the
+requested slice. `transfer_range`, which passes CALL arguments and RETURN
+results, returns the same slice and leaves a live caller's slots below the
+end unchanged. `store_results` and `store_owned` either make the whole list
+readable from its start and set top after it, or fill a fixed count with nil
+padding, and keep everything below the start. Materializing the spill does
+not change the stack.
+
+The registers are behind the `Cells` trait. Its five contracts are assumed of
+[src/cells.rs](../src/cells.rs): one value per index, and a write changes
+only that index. Who else holds a cell (an open upvalue, a parked root) is
+outside them. The unit does not cover `Spill::select`, the detachment of
+captured cells or the callers that compute the bounds.
 
 ## Dispatch coverage and limits
 

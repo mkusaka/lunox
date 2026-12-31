@@ -153,15 +153,6 @@ pub(crate) fn check_entry(dest: Instruction) -> std::result::Result<(), &'static
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    ensures
-        out.is_some()==(start+results<=usize::MAX),
-        out.is_some() ==> out.unwrap()==start+results,
-))]
-pub(crate) fn open_top(start: usize, results: usize) -> Option<usize> {
-    start.checked_add(results)
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(out =>
     ensures out.is_ok()==(0<=next+offset<code.len() && entry(code@[next+offset])),
 ))]
 pub(crate) fn target(

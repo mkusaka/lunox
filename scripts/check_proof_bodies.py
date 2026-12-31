@@ -37,7 +37,7 @@ KERNELS = [
     ("coroutine", "host_stack", "resumed_prefix"),
     ("host_api", "host_stack", "reserve_stack"),
     ("gc", "concat", "charge"),
-    ("bytevm", "open_results", "truncate"),
+    ("kernels/stack", "open_results", "truncate"),
     ("compiler", "prototype", "register_overflow"),
     ("coroutine", "bitmap", "forget_wrapper"),
     ("gc", "generations", "finish_mark"),
@@ -1008,33 +1008,6 @@ def check(module, model, name):
             _ => None,
         }
     }"""
-        view = """    fn tail(&self) -> &[Value] {
-        &self.buffer[self.prefix..]
-    }
-
-    fn len(&self) -> usize {
-        self.holes + self.tail().len()
-    }"""
-        expand = """    fn expand(&mut self) {
-        if self.holes != 0 {
-            let len = self.len();
-            self.buffer.resize(len, Value::Nil);
-            self.buffer.rotate_right(self.holes);
-            self.holes = 0;
-        }
-    }"""
-        overwrite = """    fn overwrite(&mut self, tail: &[Value], holes: usize) {
-        self.known_nils = 0;
-        if self.len() > tail.len() {
-            self.expand();
-            self.buffer[self.prefix..][..tail.len()].clone_from_slice(tail);
-        } else {
-            self.prefix = 0;
-            self.holes = holes;
-            self.buffer.clear();
-            self.buffer.extend_from_slice(&tail[holes..]);
-        }
-    }"""
         spill = """    fn select(&mut self, vm: &Lua, index: &Value, len: usize, used: usize) -> Option<Values> {
         let (_, keep) = split_holes(used, self.holes);
         let tail = self.tail().get(..keep)?;
@@ -1061,7 +1034,7 @@ def check(module, model, name):
                         continue;
                     }"""
         if (rust.count(tail) != 1 or
-                any(bytevm.count(s) != 1 for s in (view, expand, overwrite, spill, dispatch))):
+                any(bytevm.count(s) != 1 for s in (spill, dispatch))):
             raise ValueError("review open select guards, projection and expanded retry")
     if name == "concat_window":
         save = """    pub(crate) fn save_concat(&mut self, start: usize, end: usize) -> Result<()> {
@@ -5073,16 +5046,6 @@ impl ProtectedHandler {
         emitter = (ROOT / "src/kernels/emitter.rs").read_text(encoding="utf8")
         if rust.count(call) != 1 or rust.count(typed) != 1 or emitter.count(emit) != 1:
             raise ValueError("ABC mnemonic lookup or encoder changed")
-    if name == "snapshot_holes":
-        scan = """fn scalar_prefix(tail: &[Value]) -> Option<usize> {
-    let holes = hole_prefix(tail);
-    tail[holes..].iter().all(scalar).then_some(holes)
-}"""
-        if (rust.count(scan) != 1
-                or rust.count("&& let Some(known_nils) = scalar_prefix(&vals[fixed..])") != 1
-                or rust.count("let holes = snapshot_holes(tail, self.spill.known_nils);") != 1
-                or rust.partition("mod tests {")[0].count("known_nils") != 6):
-            raise ValueError("review cached nil run adoption, clipping and invalidation")
     if name == "caller_slots":
         method = """    pub(super) fn gc_prefix(&self, thread: usize, frames: usize) -> usize {
         let prefix = thread_prefix(&self.call_bases, thread);
@@ -7050,19 +7013,8 @@ fn publish_integer(cell: &Slot, value: i64) {
             raise ValueError("review saved caller identity and flag destructuring")
         rust = rust.replace(signature, lowered)
     if name == "truncate":
-        restore_slots = """    fn materialize_spill(&mut self) {
-        if self.spill_extent != 0 {
-            let regs = Rc::make_mut(&mut self.regs);
-            let end = regs.len() + self.spill_extent;
-            let spill = std::mem::take(&mut self.spill);
-            regs.resize_with(regs.len() + spill.holes, || slot(Value::Nil));
-            regs.extend(spill.buffer.into_iter().skip(spill.prefix).map(slot));
-            regs.resize_with(end, || slot(Value::Nil));
-            self.spill_extent = 0;
-        }
-    }"""
-        if rust.count(restore_slots) != 1:
-            raise ValueError("review spill extent and hook visibility after CALL")
+        # The kernel's own one-line proof hints are not part of the body.
+        rust = re.sub(r"\n +#\[cfg\(verus_keep_ghost\)\]\n +proof! \{ assert\([^\n]*\); \}", "", rust)
         rust = rust.replace("fn truncate(&mut self, len: usize) {",
                             "fn truncate(&mut self, len: usize) -> () {")
     if model == "frame" and name in ("mark", "frame", "restore"):
