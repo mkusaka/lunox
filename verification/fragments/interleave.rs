@@ -6,6 +6,9 @@ use super::{strings,numeric,capture,calls,constructor,variadic};
 use super::{Action, Entry, Layout, State};
 use vstd::prelude::*;
 
+#[path = "metamethod_dispatch.rs"]
+mod metamethod_dispatch;
+
 verus! {
 spec fn coherent(l:&Layout, r:&Frame, s:&State) -> bool {
     &&& l.constants@ == r.constants@

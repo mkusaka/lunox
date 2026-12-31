@@ -1,6 +1,9 @@
 //! Right-associative CONCAT on a nonempty window of byte strings.
 //! The callback proof models visibility at entry, not callback execution.
 use vstd::prelude::*;
+#[path = "fragments/metamethod_site.rs"]
+mod metamethod_site;
+use metamethod_site::{concat_pair, metamethod_site};
 
 verus! {
     fn concat_window(start: usize, end: usize) -> (out: Option<(u16, u16)>)
@@ -37,48 +40,22 @@ verus! {
         }
     }
 
-    fn concat_pair(start: usize, end: usize) -> (out: (usize, usize, bool))
-        requires start + 2 <= end,
-        ensures out.0 + 2 == end, out.1 + 1 == end, start <= out.0,
-                out.2 == (start < out.0),
-    {
-        // START RUST
-        (end - 2, end - 1, end > start + 2)
-        // END RUST
-    }
-
-    fn metamethod_limit(frame: usize, pair: Option<usize>) -> (out: usize)
-        ensures
-            out<=frame,
-            out==match pair {
-                None => frame as int,
-                Some(left) => if left+2<=frame {left+2} else {frame as int},
-            },
-    {
-        // START RUST
-        match pair {
-            Some(left) => left.saturating_add(2).min(frame),
-            None => frame,
-        }
-        // END RUST
-    }
-
     // The next pair always exposes exactly one fewer slot. The left
     // slot remains live so the callback result replaces that argument.
-    fn concat_callback(frame:usize,start:usize,end:usize)
+    fn concat_callback(pc:usize,frame:usize,start:usize,end:usize)
         requires start+2<=end<=frame,
     {
         let (left,right,more)=concat_pair(start,end);
-        let limit=metamethod_limit(frame,Some(left));
+        let (site,limit)=metamethod_site(pc,frame,Some(left));
         assert(limit==end);
         assert(start<=left<right<limit);
         if more {
             let (next,_,_)=concat_pair(start,right);
-            let after=metamethod_limit(frame,Some(next));
-            assert(after+1==limit);
+            let (resumed,after)=metamethod_site(pc,frame,Some(next));
+            assert(resumed==site && after+1==limit);
             assert(next<left<after);
         }
-        let restored=metamethod_limit(frame,None);
+        let (_,restored)=metamethod_site(pc,frame,None);
         assert(restored==frame);
     }
 
