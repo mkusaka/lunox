@@ -3041,6 +3041,21 @@ duplicate delivery and slot reclamation after joining the writers.
 It models one coroutine and a final drain. It does not run C, establish
 signal safety on every platform or model concurrent access to the VM.
 
+### VM thread startup
+
+[startup.rs](loom/src/startup.rs) in the same crate models `start_vm`,
+`publish_fd` and `vm_entry` in [alloc.inc](../c-host/alloc.inc) together
+with the publication order of `lunox_host_entry`. Loom explores every
+schedule of the creator and one worker. The creator always wakes, reads
+the published descriptor, joins the worker only after a published failure
+and does not wait when no thread was created. The worker does not use the
+mutex or condition variable after their destruction. An early signal
+stands in for a spurious wakeup, which loom does not generate. Two changed
+protocols, a single check in place of the loop and a signal after the
+unlock, each reach the bad result they are meant to show. This is a
+model, not the C code. It takes unlocking to touch the mutex last at its
+release and does not cover the descriptor's later use or the stack retries.
+
 ## Sequence bounds and overlap
 
 The [sequence proof](table_move.rs) checks the runtime's signed inclusive
