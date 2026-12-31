@@ -1,5 +1,6 @@
 //! Atomic graph tracing and incremental sweep from live VM roots.
 use super::{Builtin, Key, Lua, Slot, TableSlot, Value};
+use crate::kernels::finalization::{begin_finalization, pend_finalizer};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
@@ -1163,23 +1164,6 @@ fn combine_finalizers(mut fresh: Vec<usize>, deferred: &mut Vec<usize>) -> Vec<u
         fresh.append(deferred);
     }
     fresh
-}
-
-// Partition against the first mark, before any temporary roots are added.
-fn pend_finalizer(id: usize, live: bool, pending: &mut Vec<usize>) -> bool {
-    if !live {
-        pending.push(id);
-    }
-    live
-}
-
-// A collection can itself begin in a hook. Save the old flag before
-// any finalizer runs and restore it when the batch is complete.
-fn begin_finalization(active: &mut bool, hooks: &mut bool) -> bool {
-    *active = true;
-    let prior = *hooks;
-    *hooks = true;
-    prior
 }
 
 impl Lua {

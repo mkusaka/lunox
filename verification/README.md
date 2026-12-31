@@ -21,6 +21,28 @@ Run an individual unit with a command such as
 logs for the exact revision before reporting a property as verified.
 Adding a harness or passing a Rust test alone provides no verifier result.
 
+## Shared kernels
+
+Files in [src/kernels](../src/kernels) are compiled by the runtime and read
+by Verus. There is no second copy. A unit includes its kernel with
+`#[path = "../src/kernels/<name>.rs"] mod kernels;` and holds the spec
+functions and lemmas that the contracts name. The contracts sit on the
+Rust functions as `#[cfg_attr(verus_keep_ghost, verus_spec(...))]`, on
+loops as the same attribute with `invariant` and `decreases`, and proof
+steps as `#[cfg(verus_keep_ghost)] proof! { ... }`. Only Verus sets
+`verus_keep_ghost`. An ordinary build drops all three before name
+resolution, so it stays on stable Rust, needs no Verus crate and compiles
+the plain function. Attributes on a loop must be in statement position.
+
+A kernel takes the types it names from `super` under Verus. When a unit
+declares a smaller projection of a runtime type, the body is shared but
+the theorem is about the projection. `check_proof_bodies.py` requires a
+contract on every kernel function and loop, a unit that includes every
+file and no `external`, `assume` or `admit`. Verus silently ignores a
+function that lacks the attribute. For the shared functions the script
+otherwise pins call sites only. It still compares the bodies of the rest,
+which are mostly methods on VM types.
+
 ## Source punctuation
 
 The [lexer](../src/lexer.rs) harness

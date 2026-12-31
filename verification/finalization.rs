@@ -1,7 +1,12 @@
 //! Scheduling and hook discipline during a finalizer snapshot. A report
 //! from a handler can request immediate termination, warn or complete.
 //! Callback effects other than those reports are not modeled here.
+#![feature(proc_macro_hygiene)]
 use vstd::prelude::*;
+
+#[path = "../src/kernels/finalization.rs"]
+mod kernels;
+use kernels::*;
 
 #[path = "fragments/finalizer_batch.rs"]
 mod finalizer_batch;
@@ -24,31 +29,6 @@ verus! {
             fresh.append(deferred);
         }
         fresh
-        // END RUST
-    }
-
-    fn pend_finalizer(id: usize, live: bool, pending: &mut Vec<usize>) -> (keep: bool)
-        requires old(pending).len()<usize::MAX,
-        ensures
-            keep==live,
-            final(pending)@==if live { old(pending)@ } else { old(pending)@.push(id) },
-    {
-        // START RUST
-        if !live {
-            pending.push(id);
-        }
-        live
-        // END RUST
-    }
-
-    fn begin_finalization(active: &mut bool, hooks: &mut bool) -> (prior: bool)
-        ensures *final(active), *final(hooks), prior==*old(hooks),
-    {
-        // START RUST
-        *active = true;
-        let prior = *hooks;
-        *hooks = true;
-        prior
         // END RUST
     }
 

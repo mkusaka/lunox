@@ -1,4 +1,6 @@
 //! Lua 5.5 source lexer. Input and string literals are byte sequences.
+use crate::kernels::lexer::{identifier_len, literal_run};
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Token {
     Name(String),
@@ -329,35 +331,6 @@ fn space(byte: u8) -> bool {
 
 fn digit(byte: u8) -> Option<u32> {
     char::from(byte).to_digit(16)
-}
-
-// A literal run ends at a delimiter, an escape or a physical newline.
-// Long brackets have no escapes, so both stop bytes are ']'.
-#[inline]
-fn literal_run(bytes: &[u8], delimiter: u8, escape: u8) -> usize {
-    let mut n = 0;
-    while n < bytes.len() {
-        let b = bytes[n];
-        if b == delimiter || b == escape || matches!(b, b'\r' | b'\n') {
-            return n;
-        }
-        n += 1;
-    }
-    n
-}
-
-#[inline]
-fn identifier_len(bytes: &[u8]) -> usize {
-    let mut n = 0;
-    while n < bytes.len() {
-        match bytes[n] {
-            b'a'..=b'z' | b'A'..=b'Z' | b'_' => {}
-            b'0'..=b'9' if n != 0 => {}
-            _ => return n,
-        }
-        n += 1;
-    }
-    n
 }
 
 #[test]

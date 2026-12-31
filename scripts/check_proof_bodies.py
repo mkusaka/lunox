@@ -175,9 +175,6 @@ KERNELS = [
     ("codegen", "fragments/lowering", "immediate_pair"),
     ("lowering", "fragments/lowering", "immediate"),
     ("lowering", "fragments/lowering", "emit_immediate"),
-    ("chunk", "varint", "extend_group"),
-    ("chunk", "varint", "read_groups"),
-    ("io", "varint", "decimal_step"),
     ("lowering", "fragments/lowering", "ending_binding"),
     ("lowering", "fragments/lowering", "local_slot"),
     ("lowering", "fragments/lowering", "emit_register"),
@@ -299,11 +296,9 @@ KERNELS = [
     ("gc", "guest_layout", "string_bytes"),
     ("host_lifetime", "guest_layout", "external_bytes"),
     ("gc", "bitmap", "userdata_bytes"),
-    ("gc", "finalization", "pend_finalizer"),
     ("gc", "finalization", "combine_finalizers"),
     ("reader", "finalization", "standard_stream"),
     ("reader", "finalization", "plain_stream"),
-    ("gc", "finalization", "begin_finalization"),
     ("bytevm", "finalization", "pop_from"),
     ("gc_edges", "bitmap", "weak_mode"),
     ("gc_edges", "bitmap", "entry_edges"),
@@ -311,8 +306,6 @@ KERNELS = [
     ("gc_edges", "bitmap", "slot"),
     ("gc_edges", "bitmap", "object"),
     ("register_loop", "batch", "batch"),
-    ("lexer", "lexer", "identifier_len"),
-    ("lexer", "lexer", "literal_run"),
     ("stdlib", "loaded_name", "option_length"),
     ("stdlib", "radix", "radix_step"),
     ("stdlib", "radix", "radix_integer"),
@@ -331,6 +324,12 @@ KERNELS = [
     ("pattern", "pattern_capture", "pattern_position"),
     ("pattern", "pattern_capture", "capture_remaining"),
     ("gmatch", "pattern_capture", "unchanged_subject_slot"),
+]
+
+# Verus reads these from src/kernels. Only their call sites are pinned.
+SHARED = [
+    ("lexer", "lexer", "identifier_len"),
+    ("lexer", "lexer", "literal_run"),
 ]
 
 
@@ -494,19 +493,6 @@ def check(module, model, name):
         if dedent(verus[verus.index("    #[derive(Clone, Copy)]"):verus.index("    spec fn selected(")]) != rust[start:end]:
             raise ValueError("review pattern capture representation")
     if name in ("identifier_len", "literal_run"):
-        # Strip only the exact loop annotations. All executed bytes, including
-        # both early returns, must still match the implementation.
-        invariant = """            invariant
-                n<=bytes.len(),
-                forall |i:int| 0<=i<n ==> name_byte(#[trigger] bytes@[i],i),
-                forall |i:int| 0<=i<n ==> #[trigger] bytes@[i]<128,
-            decreases bytes.len()-n,
-        {""" if name == "identifier_len" else """            invariant
-                n<=bytes.len(),
-                forall |i:int| 0<=i<n ==> !control(#[trigger] bytes@[i],delimiter,escape),
-            decreases bytes.len()-n,
-        {"""
-        verus = verus.replace("while n < bytes.len()\n" + invariant, "while n < bytes.len() {")
         scan = """        let n = identifier_len(self.rest());
         if n != 0 {
             self.advance(n);
@@ -5643,16 +5629,6 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
         if verus.count(clauses) != 1:
             raise ValueError("weak_mode loop annotations changed")
         verus = verus.replace(clauses, "        while i < mode.len() && mode[i] != 0 {")
-    if name == "read_groups":
-        clauses = """        while pos < data.len()
-            invariant
-                start <= pos <= data.len(),
-                parse(data@, start as int, 0) == parse(data@, pos as int, value as int),
-            decreases data.len() - pos,
-        {"""
-        if verus.count(clauses) != 1:
-            raise ValueError("read_groups loop annotations changed")
-        verus = verus.replace(clauses, "        while pos < data.len() {")
     if name == "emit_immediate":
         # Rust elides the unit return type. Verus names the result.
         rust = re.sub(r"^(pub\(super\) fn emit_immediate\(.*\)) \{$",
@@ -8010,6 +7986,9 @@ fn publish_integer(cell: &Slot, value: i64) {
         if rust.count(host) != 1 or rust.count(anchor) != 1 or api.count(direct) != 1:
             raise ValueError("review failed sequence write anchors and retained operands")
         rust = rust.replace(host, "")
+    if (module, model, name) in SHARED:
+        print(f"{name} call sites match")
+        return
     if name in ("sort_get", "sort_swap", "partition", "sort_range", "identity",
                 "host_lua_status", "test_count", "has_thread", "resumed_prefix", "is_yieldable", "enter", "leave", "switch",
                 "value", "sequence_read", "sequence_write", "copy_index",
@@ -8042,6 +8021,24 @@ fn publish_integer(cell: &Slot, value: i64) {
     if len(matches) != 1 or dedent(matches[0]) != dedent(body):
         raise ValueError(f"{name} mismatch between src/{module}.rs and verification/{model}.rs")
     print(f"{name} matches")
+
+
+def check_kernels():
+    """Require every shared kernel to be reached and checked by a Verus unit."""
+    units = "".join(p.read_text(encoding="utf8") for p in (ROOT / "verification").rglob("*.rs"))
+    for path in sorted((ROOT / "src/kernels").glob("*.rs")):
+        text = path.read_text(encoding="utf8")
+        if path.name != "mod.rs" and f'src/kernels/{path.name}"]' not in units:
+            raise ValueError(f"no Verus unit includes {path.name}")
+        # Verus ignores a function that lacks the attribute.
+        contracts = text.count("#[cfg_attr(verus_keep_ghost, verus_spec(")
+        loops = len(re.findall(r"^ +(?:'\w+: )?(?:while|loop|for)\b", text, re.M))
+        functions = len(re.findall(r"^ *(?:pub(?:\(\w+\))? )?(?:const )?fn ", text, re.M))
+        if contracts != functions + loops:
+            raise ValueError(f"{path.name} has a function or loop without a contract")
+        if re.search(r"\b(?:external\w*|assume\w*|admit)\b", text):
+            raise ValueError(f"{path.name} contains an unchecked assumption")
+    print("shared kernels carry contracts")
 
 
 def check_calendar():
@@ -9911,5 +9908,6 @@ if __name__ == "__main__":
     check_load_reader_boundary()
     check_userdata_gc()
     check_register_fragment()
-    for entry in KERNELS:
+    check_kernels()
+    for entry in KERNELS + SHARED:
         check(*entry)
