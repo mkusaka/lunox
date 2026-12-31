@@ -195,8 +195,8 @@ KERNELS = [
     ("host_copies", "copies", "retain_copy"),
     ("bytevm", "fragments/constructor", "list_key"),
     ("bytevm", "concat", "concat_window"),
-    ("bytevm", "concat", "concat_pair"),
-    ("bytevm", "concat", "metamethod_limit"),
+    ("bytevm", "fragments/metamethod_site", "concat_pair"),
+    ("bytevm", "fragments/metamethod_site", "metamethod_site"),
     ("bytevm", "concat", "fetch_word"),
     ("gc", "concat", "charge"),
     ("validate", "concat", "register_span"),
@@ -1367,7 +1367,7 @@ impl FailedCallback {
     if name == "native_call_full":
         if (verus.count("const NATIVE_LIMIT: usize = 200;") != 1
                 or rust.count("const NATIVE_LIMIT: usize = 200;") != 1
-                or rust.count("native_call_full(self.native_depth, self.sync_dispatches)") != 4
+                or rust.count("native_call_full(self.native_depth, self.sync_dispatches)") != 5
                 or rust.count("let result = if native_call_full(self.native_depth, self.sync_dispatches)") != 1):
             raise ValueError("review native admission threshold and reader boundary")
     if name == "binding_space":
@@ -1601,7 +1601,7 @@ impl FailedCallback {
     }"""
         if rust.count(save) != 1 or rust.count("concat: Option<(u16, u16)>,") != 1:
             raise ValueError("review pending concat bounds and storage")
-    if name == "metamethod_limit":
+    if name == "metamethod_site":
         evaluate = """    fn evaluate_visible(
         &mut self,
         op: Operation,
@@ -1615,8 +1615,8 @@ impl FailedCallback {
                 (Destination::Register(left), "concat") => Some(*left),
                 _ => None,
             };
-            let pc = self.pc.saturating_sub(1);
-            let limit = metamethod_limit(usize::from(self.function.proto.max_stack), pair);
+            let (pc, limit) =
+                metamethod_site(self.pc, usize::from(self.function.proto.max_stack), pair);
             if let Some(locals) = debug.locals.last_mut() {
                 locals.registers(&self.function, pc, &self.regs, self.varargs.as_ref(), limit);
             }
@@ -1748,10 +1748,11 @@ impl FailedCallback {
         names = re.findall(r'^    (\w+) => "[A-Z0-9]+",$', opcode, re.M)
         if len(names) != 85 or names[53] != "Concat":
             raise ValueError("review CONCAT wire tag")
+        concat = (ROOT / "verification/concat.rs").read_text(encoding="utf8")
         for field, shift in (("a", 7), ("b", 16)):
             expression = f"((self.0 >> {shift}) & 255) as usize"
             if (f"pub const fn {field}(self) -> usize {{\n        {expression}\n    }}" not in opcode
-                    or verus.count(expression) != 1):
+                    or concat.count(expression) != 1):
                 raise ValueError("review CONCAT operand decoding")
         admit = """        Concat => {
             if b < 2 {
@@ -1965,16 +1966,19 @@ impl FailedCallback {
             .into_iter()
             .map(|i| (i - 1, s.get(i as i64)))
             .collect();
-        self.with_host_slot_view(s, |vm, slots| {
-            if let Some(slots) = slots {
-                let cells = targets
-                    .into_iter()
-                    .map(|(i, _)| slots[i].1.clone())
-                    .collect();
-                vm.unwind(cells, Ok(()))
-            } else {
-                vm.unwind(targets.into_iter().map(|(_, v)| v).collect(), Ok(()))
-            }
+        // luaF_close runs each method through one more native call.
+        self.with_native_call(|vm| {
+            vm.with_host_slot_view(s, |vm, slots| {
+                if let Some(slots) = slots {
+                    let cells = targets
+                        .into_iter()
+                        .map(|(i, _)| slots[i].1.clone())
+                        .collect();
+                    vm.unwind(cells, Ok(()))
+                } else {
+                    vm.unwind(targets.into_iter().map(|(_, v)| v).collect(), Ok(()))
+                }
+            })
         })
     }"""
         host_stack = """    fn host_concat(&mut self, s: &mut ApiStack, count: usize) -> Result<()> {
@@ -4846,7 +4850,7 @@ impl HostStrings {
                 or vm.count("letresult=operation.finish(self);ifresult.is_err(){self.capture_operands();}self.restore_operands(start,None,&mutvalues);result?;") != 1
                 or vm.count("Expr::Var(name)=>!env.locals.contains_key(name.as_str()),") != 1
                 or registers.count("r.evaluate_visible(operation,Destination::Register(a),&mutself.debug_state,)?") != 2
-                or registers.count("letlimit=metamethod_limit(usize::from(self.function.proto.max_stack),pair);") != 1
+                or registers.count("let(pc,limit)=metamethod_site(self.pc,usize::from(self.function.proto.max_stack),pair);") != 1
                 or registers.count("r.evaluate_visible(operation,Destination::Discard,&mutself.debug_state)?") != 1
                 or vm.count("for(i,place)inplaces.into_iter().enumerate().rev(){letvalue=at(&values,i);") != 1
                 or vm.count("self.scalar_argument(env,expr,None,&mutout,base)?") != 1
@@ -5215,7 +5219,7 @@ impl HostStrings {
             raise ValueError("review declaration start cutoff and inactive local rank")
         register_name = """    pub(super) fn register_name<'a>(
         &'a self,
-        functions: &'a super::HashMap<usize, super::Rc<super::bytevm::ByteFn>>,
+        functions: &'a super::DeferredMap<usize, super::Rc<super::bytevm::ByteFn>>,
         level: usize,
         index: usize,
     ) -> Option<&'a [u8]> {
@@ -7013,11 +7017,9 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
         let resolved;
         let id = match target {
             Value::Function(id) => id,
-            // luaL_tolstring invokes its metamethod through lua_call,
-            // so repeated mixed conversion consumes native depth too.
-            Value::Native("tostring" | "print" | "string.format")
-                if self.host_call_reentered() && self.native_depth < NATIVE_LIMIT =>
-            {
+            // Library callbacks such as readers, loaders and __tostring run
+            // through lua_call, so mixed reentry consumes native depth too.
+            Value::Native(_) if self.host_call_reentered() && self.native_depth < NATIVE_LIMIT => {
                 return Some(NATIVE_LIMIT * 2 + 64);
             }
             Value::Native(_) => return None,
@@ -7034,8 +7036,11 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
                 || self.functions.get(*id).is_some_and(Option::is_some)
         };
         let callback = matches!(self.callbacks.get(id), Some(Callback::Peer(h)) if *h > 0);
+        // Negative handles are library functions exposed to the C host.
+        let library = matches!(self.callbacks.get(id), Some(Callback::Peer(h)) if *h < 0);
         let mixed = self.host_call_reentered()
-            && (lua_closure(id)
+            && (library
+                || lua_closure(id)
                 || callback
                     && self.depth >= NATIVE_LIMIT
                     && self
@@ -7359,6 +7364,13 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
                         bytes += super::host_lifetime::external_bytes(owned);
                     }
                 }
+                if let Some(memory) = &self.test_heap {
+                    for text in &memory.fixed_strings {
+                        if text.strong_count() != 0 && strings.external.insert(text.as_ptr()) {
+                            bytes += 32; // Borrowed TString header, not the fixed payload.
+                        }
+                    }
+                }
                 bytes += self.guest_prototype_bytes(&mut strings);"""
         if gc.count(exports) != 1:
             raise ValueError("review export and external string census order")
@@ -7390,7 +7402,6 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
         rust = rust.replace("pub(super) fn string_bytes(", "fn string_bytes(")
         charge = """impl StringCensus {
     fn charge(&mut self, key: super::ByteKey) -> u128 {
-        #[cfg(feature = "c-host")]
         if let super::ByteKey::Shared(bytes) = &key
             && self.external.contains(&Rc::as_ptr(bytes))
         {
@@ -8664,10 +8675,10 @@ fn publish_integer(cell: &Slot, value: i64) {
         rust = rust.replace("fn forget_wrapper(&mut self, id: usize) {",
                             "fn forget_wrapper(&mut self, id: usize) -> () {")
         vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
-        fields = ("metatables: std::cell::LazyCell<HashMap<usize, usize>>,", "callbacks: HashMap<usize, Callback>,",
-                  "callback_slots: HashMap<usize, Vec<Slot>>,", "api_closures: HashMap<usize, bool>,",
-                  "byte_functions: HashMap<usize, Rc<bytevm::ByteFn>>,")
-        if ("wrappers: HashMap<usize, usize>," not in rust
+        fields = ("metatables: std::cell::LazyCell<HashMap<usize, usize>>,", "callbacks: DeferredMap<usize, Callback>,",
+                  "callback_slots: DeferredMap<usize, Vec<Slot>>,", "api_closures: DeferredMap<usize, bool>,",
+                  "byte_functions: DeferredMap<usize, Rc<bytevm::ByteFn>>,")
+        if ("wrappers: DeferredMap<usize, usize>," not in rust
                 or any(vm.count(field) != 1 for field in fields)):
             raise ValueError("review sweep metadata projection")
         gc = (ROOT / "src/gc.rs").read_text(encoding="utf8")
@@ -9472,6 +9483,8 @@ fn publish_integer(cell: &Slot, value: i64) {
     if len(signatures) != 1:
         raise ValueError(f"{name} expected exactly one Rust function")
     head, ty, body = signatures[0]
+    if model == "fragments/metamethod_site":
+        head = "pub(crate) " + head
     head = indent(head, "    ")
     pattern = (
         rf"^{re.escape(head)}\(\w+: {re.escape(ty)}\)\n"
@@ -10407,8 +10420,8 @@ def check_register_fragment():
                 (Destination::Register(left), "concat") => Some(*left),
                 _ => None,
             };
-            let pc = self.pc.saturating_sub(1);
-            let limit = metamethod_limit(usize::from(self.function.proto.max_stack), pair);
+            let (pc, limit) =
+                metamethod_site(self.pc, usize::from(self.function.proto.max_stack), pair);
             if let Some(locals) = debug.locals.last_mut() {
                 locals.registers(&self.function, pc, &self.regs, self.varargs.as_ref(), limit);
             }

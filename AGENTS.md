@@ -49,6 +49,10 @@
 
 A Linux container covers every row on other hosts. Keep its `target`
 separate from the host's. Rerun a timeout alone before calling it a failure.
+Compare with the reference on x86-64, in the Ubuntu release CI uses. On arm64
+the reference itself fails `c-host.sh` and the `script-missing-type` case.
+Under Rosetta `tests/limits.rs` fails because the translator runs out of
+address space. Run that file natively.
 
 ## Landing changes
 

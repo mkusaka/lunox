@@ -69,6 +69,16 @@ innermost catch sees all 66 guards still live, and they close normally
 in reverse order. The interpreter counts the additional library and
 Lua frames separately and checks the available worker stack before
 exceeding the ordinary depth limit.
+A table of 46 callback sites in `c-host/alloc_test.inc` records the status,
+message and number of C entries at overflow. It covers metamethods, library
+callbacks, `lua_load` readers, `lua_dump` writers, warnings,
+hooks, finalizers and operations called through the C API. Both fallback
+stack sizes must match the reference. An `xpcall` whose handler recurses
+into itself is left out because the reference does not finish either.
+Recursion through a `require` searcher or loader still differs. Lua stops
+after 99 C entries and Lunox after 153, because the searcher and loader
+calls are not charged as native levels. The retained frames of a failed
+loader depend on that depth, so both need to change together.
 The client supplies its own callback
 stack, so recursive C code still needs sufficient space on that thread.
 

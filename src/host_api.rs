@@ -791,7 +791,7 @@ impl Lua {
         #[cfg(target_os = "linux")]
         let entry = self.debug_state.bridge_entry;
         #[cfg(not(target_os = "linux"))]
-        let entry = None::<usize>;
+        let entry = self.debug_state.require_base;
         let saved = if !self.debug_state.stack.is_empty()
             && let Some(base) = self.debug_state.require_base
             && depth > base + 1
@@ -2194,16 +2194,19 @@ impl Lua {
             .into_iter()
             .map(|i| (i - 1, s.get(i as i64)))
             .collect();
-        self.with_host_slot_view(s, |vm, slots| {
-            if let Some(slots) = slots {
-                let cells = targets
-                    .into_iter()
-                    .map(|(i, _)| slots[i].1.clone())
-                    .collect();
-                vm.unwind(cells, Ok(()))
-            } else {
-                vm.unwind(targets.into_iter().map(|(_, v)| v).collect(), Ok(()))
-            }
+        // luaF_close runs each method through one more native call.
+        self.with_native_call(|vm| {
+            vm.with_host_slot_view(s, |vm, slots| {
+                if let Some(slots) = slots {
+                    let cells = targets
+                        .into_iter()
+                        .map(|(i, _)| slots[i].1.clone())
+                        .collect();
+                    vm.unwind(cells, Ok(()))
+                } else {
+                    vm.unwind(targets.into_iter().map(|(_, v)| v).collect(), Ok(()))
+                }
+            })
         })
     }
 

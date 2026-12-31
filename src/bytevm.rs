@@ -930,8 +930,8 @@ impl Frame {
                 (Destination::Register(left), "concat") => Some(*left),
                 _ => None,
             };
-            let pc = self.pc.saturating_sub(1);
-            let limit = metamethod_limit(usize::from(self.function.proto.max_stack), pair);
+            let (pc, limit) =
+                metamethod_site(self.pc, usize::from(self.function.proto.max_stack), pair);
             if let Some(locals) = debug.locals.last_mut() {
                 locals.registers(&self.function, pc, &self.regs, self.varargs.as_ref(), limit);
             }
@@ -1188,11 +1188,12 @@ fn concat_pair(start: usize, end: usize) -> (usize, usize, bool) {
     (end - 2, end - 1, end > start + 2)
 }
 
-fn metamethod_limit(frame: usize, pair: Option<usize>) -> usize {
-    match pair {
+fn metamethod_site(pc: usize, frame: usize, pair: Option<usize>) -> (usize, usize) {
+    let limit = match pair {
         Some(left) => left.saturating_add(2).min(frame),
         None => frame,
-    }
+    };
+    (pc.saturating_sub(1), limit)
 }
 
 // SETLIST always writes from the first slot after its encoded base.
@@ -2195,6 +2196,99 @@ impl Lua {
 mod tests {
     use super::*;
     use crate::chunk::dump;
+
+    #[test]
+    fn metamethod_yields_commit_only_on_return_and_keep_the_error_site() -> Result<()> {
+        let source = br#"
+local log, calls = {}, 0
+local err = 'attempt to concatenate sentinel'
+local t, origin
+local mt = {
+    __add = function(a,b)
+        coroutine.yield('arith', a==t, b==t)
+        return 7, 99
+    end,
+    __mul = function(a,b)
+        coroutine.yield('mul', a==t, b)
+        return 8
+    end,
+    __index = function(_,k)
+        coroutine.yield(k)
+    end,
+    __newindex = function(_,k,v)
+        coroutine.yield(k)
+        log[k] = v
+        return 99
+    end,
+    __lt = function()
+        coroutine.yield('lt')
+        return 0, false
+    end,
+    __concat = function(a,b)
+        assert(debug.getinfo(2,'l').currentline==origin)
+        calls = calls+1
+        coroutine.yield('concat', a==t, b==t)
+        if a==t then
+            coroutine.yield('again')
+            return t, 99
+        end
+        assert(a=='prefix')
+        error(err,0)
+    end,
+}
+t = setmetatable({}, mt)
+local function body(u)
+    local a, b, c = t+u, t+3, t*4
+    assert(a==7 and b==7 and c==8)
+    t.key = 42
+    assert(log.key==42 and t.missing==nil)
+    if u<t then
+        origin = debug.getinfo(1,'l').currentline+1
+        return 'prefix'..t..u
+    end
+    error('comparison chose the wrong edge')
+end
+local function handler(e)
+    assert(e==err)
+    return debug.getinfo(4,'l').currentline
+end
+local co = coroutine.wrap(function() return xpcall(body, handler, t) end)
+local function check(event, a, b)
+    local label, x, y = co(123)
+    assert(label==event and x==a and y==b)
+end
+check('arith', true, true)
+check('arith', true, false)
+check('mul', true, 4)
+check('key')
+check('missing')
+check('lt')
+check('concat', true, true)
+check('again')
+check('concat', false, true)
+local ok, line = co(123)
+assert(ok==false and line==origin and calls==2)
+"#;
+        let proto = crate::codegen::compile_chunk(source, b"=metamethod-dispatch")?;
+        let body = proto
+            .protos
+            .iter()
+            .find(|p| {
+                p.code
+                    .iter()
+                    .any(|&w| Instruction(w).opcode() == Ok(Opcode::Mmbink))
+            })
+            .expect("body must exercise the constant helper");
+        for tag in [Opcode::Mmbin, Opcode::Mmbini, Opcode::Mmbink] {
+            assert!(
+                body.code
+                    .iter()
+                    .any(|&w| Instruction(w).opcode() == Ok(tag))
+            );
+        }
+        Lua::new().run_bytecode(&dump(&proto, false)?)?;
+        Ok(())
+    }
 
     #[test]
     fn bytecode_entry_preserves_a_surrounding_source_label() -> Result<()> {

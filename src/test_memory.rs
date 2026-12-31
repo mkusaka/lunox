@@ -33,6 +33,7 @@ struct Limits {
 pub(super) struct TestMemory {
     pub(super) frames: super::coroutine::TestFrames,
     pub(super) strings: std::collections::HashSet<Rc<Vec<u8>>>,
+    pub(super) fixed_strings: Vec<std::rc::Weak<Vec<u8>>>,
     limits: Rc<RefCell<Limits>>,
     libraries: Option<usize>,
     userdata: HashMap<usize, (Vec<u8>, usize)>,
