@@ -1262,10 +1262,15 @@ impl Lua {
     pub(super) fn run_bytecode_values(&mut self, data: &[u8], args: Values) -> Result<Values> {
         let (proto, names) = crate::chunk::executable(data, None)?;
         crate::validate::validate(&proto)?;
+        let function = ByteFn::with_names(proto, Value::Table(0), &names);
+        self.run_register_main(function, args)
+    }
+
+    pub(super) fn run_register_main(&mut self, function: ByteFn, args: Values) -> Result<Values> {
         // Bytecode frames have a function handle from entry. Debug
         // lookups read its prototype directly. Keep root_source for a
         // surrounding source frame whose handle is still lazy.
-        let function = Rc::new(ByteFn::with_names(proto, Value::Table(0), &names));
+        let function = Rc::new(function);
         let main = self.alloc_function(None);
         self.byte_functions.insert(main, function.clone());
         self.debug_state.push(Value::Function(main));

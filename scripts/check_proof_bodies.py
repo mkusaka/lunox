@@ -2575,8 +2575,8 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
         }
     }"""),
             (vm, "identifiers: env.captured.as_ref().and_then(|c| c.identifiers.clone()),"),
-            (vm, "let (proto, origin) = lowered.into_source(&lines, &identifiers);"),
-            (vm, "let function = bytevm::ByteFn::with_origin(proto, env, origin);"),
+            (vm, "let (proto, origin) = lowered.into_source(lines, identifiers);"),
+            (vm, "Ok(bytevm::ByteFn::with_origin(proto, env, origin))"),
             (codegen, """    fn bind_identifiers(&mut self, proto: &mut Proto, ids: &HashSet<std::rc::Rc<Vec<u8>>>) {
         for item in &mut proto.constants {
             if let Constant::Bytes(bytes) = item

@@ -1227,6 +1227,19 @@ impl Lua {
         source
     }
 
+    fn lower_source(
+        body: &Block,
+        lines: &crate::compiler::FunctionLines,
+        identifiers: &crate::compiler::Identifiers,
+        label: &[u8],
+        env: Value,
+    ) -> Result<bytevm::ByteFn> {
+        let lowered = crate::codegen::lower_main(body, Some(lines), Some(label.to_vec()))?;
+        crate::validate::validate(&lowered.proto)?;
+        let (proto, origin) = lowered.into_source(lines, identifiers);
+        Ok(bytevm::ByteFn::with_origin(proto, env, origin))
+    }
+
     fn run_source_values(&mut self, source: &[u8], args: Values, name: &[u8]) -> Result<Values> {
         let label = Rc::new(name.to_vec());
         let (body, (lines, identifiers), _, _) = crate::compiler::parse_bounded(
@@ -1242,6 +1255,10 @@ impl Lua {
                 message
             }
         })?;
+        if cfg!(feature = "unify-source") {
+            let main = Self::lower_source(&body, &lines, &identifiers, &label, Value::Table(0))?;
+            return self.run_register_main(main, args);
+        }
         let mut env = Env {
             statement: 0,
             closing: false,
@@ -4739,23 +4756,18 @@ impl Lua {
                 self.collector.parser_tables = self.collector.parser_tables.saturating_add(*count);
             }
             let (body, (lines, identifiers)) = match parsed {
-                Ok((body, info, false, _)) => (body, info),
-                Ok((body, (lines, identifiers), true, _)) => {
-                    let lowered =
-                        crate::codegen::lower_main(&body, Some(&lines), Some((*label).clone()))
-                            .and_then(|p| {
-                                crate::validate::validate(&p.proto)?;
-                                Ok(p)
-                            });
-                    let lowered = match lowered {
-                        Ok(lowered) => lowered,
-                        Err(message) => {
-                            return self.load_diagnostic(allow_fixed, message.into_bytes());
-                        }
-                    };
+                Ok((body, info, deep, _)) if !deep && !cfg!(feature = "unify-source") => {
+                    (body, info)
+                }
+                Ok((body, (lines, identifiers), _, _)) => {
+                    let function =
+                        match Self::lower_source(&body, &lines, &identifiers, &label, env) {
+                            Ok(function) => function,
+                            Err(message) => {
+                                return self.load_diagnostic(allow_fixed, message.into_bytes());
+                            }
+                        };
                     let id = self.guest_function(None)?;
-                    let (proto, origin) = lowered.into_source(&lines, &identifiers);
-                    let function = bytevm::ByteFn::with_origin(proto, env, origin);
                     self.byte_functions.insert(id, Rc::new(function));
                     return Ok(vec![Value::Function(id)]);
                 }
@@ -5792,6 +5804,46 @@ mod warnings;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_entries_select_engine_and_keep_debug_labels() -> Result<()> {
+        let mut lua = Lua::new_command();
+        lua.set_file_loader(|path| match path {
+            Some(b"file.lua" | b"module.lua") => Ok(b"return debug.getinfo(1, 'fS')".to_vec()),
+            _ => Err("missing file".into()),
+        });
+        lua.run_interactive_chunk(b"repl_info = debug.getinfo(1, 'fS')")?;
+        let values = lua.run_script_named(
+            br#"package.path = '?.lua'
+                local main = debug.getinfo(1, 'fS')
+                local loaded = assert(load("return debug.getinfo(1, 'fS')", '=loaded'))()
+                local file = dofile('file.lua')
+                local module = require('module')
+                return main.func, main.source, loaded.func, loaded.source,
+                    file.func, file.source, module.func, module.source, repl_info.func, repl_info.source"#,
+            &[],
+            b"=main",
+        )?;
+        assert_eq!(values.len(), 10);
+        for (pair, label) in values.as_chunks::<2>().0.iter().zip([
+            "=main",
+            "=loaded",
+            "@file.lua",
+            "@module.lua",
+            "=stdin",
+        ]) {
+            let Value::Function(id) = pair[0] else {
+                panic!("missing frame function for {label}");
+            };
+            assert_eq!(pair[1], bytes(label));
+            assert_eq!(
+                lua.byte_functions.contains_key(&id),
+                cfg!(feature = "unify-source"),
+                "{label}"
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn native_entry_counts_pending_calls_without_wrapping() {
