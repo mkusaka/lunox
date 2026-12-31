@@ -328,6 +328,8 @@ pub(crate) open spec fn word(w: u32, op: u32, a: int, b: int, c: int, k: bool) -
 pub(crate) struct Gen {
     pub(crate) code: Seq<u32>, pub(crate) constants: Seq<Constant>, pub(crate) captured: Seq<String>,
     pub(crate) outer: Set<String>, pub(crate) index: Option<Pool>, pub(crate) hashed: bool, pub(crate) scope: Scope, pub(crate) top: int, pub(crate) stack: int,
+    // Jumps of breaks that the enclosing loop still has to patch.
+    pub(crate) exits: Seq<usize>,
 }
 
 pub(crate) enum Constant { Nil, Bool(bool), Int(i64), Float(f64), Bytes(Rc<Vec<u8>>) }
@@ -417,7 +419,7 @@ pub(crate) closed spec fn later(start: int, a: Gen, b: Gen) -> bool {
     &&& sane(b) && a.code.len() <= b.code.len()
     &&& forall |i: int| start <= i < a.code.len() ==> #[trigger] b.code[i] == a.code[i]
     &&& prefix(a.constants, b.constants) && prefix(a.captured, b.captured)
-    &&& a.outer == b.outer && a.scope == b.scope && a.top == b.top && a.stack <= b.stack
+    &&& a.outer == b.outer && a.scope == b.scope && a.top == b.top && a.stack <= b.stack && a.exits == b.exits
 }
 
 pub(crate) closed spec fn grows(a: Gen, b: Gen) -> bool { later(0, a, b) }
@@ -803,7 +805,7 @@ proof fn kept(a: Gen, b: Gen)
     requires
         sane(a), prefix(a.code, b.code), a.constants == b.constants, a.index == b.index, a.hashed == b.hashed,
         a.captured == b.captured, a.outer == b.outer,
-        a.scope == b.scope, a.top == b.top, a.stack <= b.stack <= 255,
+        a.scope == b.scope, a.top == b.top, a.stack <= b.stack <= 255, a.exits == b.exits,
     ensures grows(a, b),
 {
 }
@@ -2847,7 +2849,7 @@ impl View for Generator<'_> {
                 vararg: match self.indexed_vararg { Some(name) => Some(name@), None => None },
                 fixed: self.proto.num_params as int,
             },
-            top: self.top as int, stack: self.proto.max_stack as int,
+            top: self.top as int, stack: self.proto.max_stack as int, exits: self.exits@,
         }
     }
 }
