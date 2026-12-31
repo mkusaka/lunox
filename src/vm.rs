@@ -1311,7 +1311,7 @@ impl Lua {
     }
 
     fn guest_table(&mut self) -> Result<usize> {
-        self.test_table_alloc(size_of::<TableSlot>())?;
+        self.test_table_alloc(test_memory::TABLE_BYTES)?;
         self.allocate_guest_slot()
     }
 
@@ -1884,7 +1884,8 @@ impl Lua {
                 .finish(self)?;
             self.debug_state.operands[temp].1 = found;
             if self.debug_state.operands[temp].1 != Value::Nil {
-                return Err(format!("global '{name}' already defined"));
+                let message = format!("global '{name}' already defined");
+                return Err(self.context(message, env, &Expr::Nil));
             }
             let slots = &self.debug_state.operands;
             let receiver = if captured && wide {
@@ -3754,8 +3755,10 @@ impl Lua {
             if let Some(line) = iterator_line {
                 self.debug_state.source_line(line);
             }
+            let callee = at(iter, 0);
+            self.check_iterator(&callee)?;
             let vals = self.call_named(
-                at(iter, 0),
+                callee,
                 vec![at(iter, 1), control],
                 Some(("for iterator", "for iterator")),
             )?;
@@ -4125,8 +4128,6 @@ impl Lua {
             }
             Stmt::ForIn(names, exprs, body) => {
                 let iter = self.fixed_list(env, exprs, 4)?;
-                self.check_callable(&at(&iter, 0))
-                    .map_err(|err| self.context(err, env, &Expr::Nil))?;
                 let mut pending = Vec::new();
                 let close = at(&iter, 3);
                 if self.needs_close("(for state)", &close)? {
@@ -4740,15 +4741,12 @@ impl Lua {
             let (body, (lines, identifiers)) = match parsed {
                 Ok((body, info, false, _)) => (body, info),
                 Ok((body, (lines, identifiers), true, _)) => {
-                    let lowered = crate::codegen::lower_main(
-                        &body,
-                        Some(&lines.statements),
-                        Some((*label).clone()),
-                    )
-                    .and_then(|p| {
-                        crate::validate::validate(&p.proto)?;
-                        Ok(p)
-                    });
+                    let lowered =
+                        crate::codegen::lower_main(&body, Some(&lines), Some((*label).clone()))
+                            .and_then(|p| {
+                                crate::validate::validate(&p.proto)?;
+                                Ok(p)
+                            });
                     let lowered = match lowered {
                         Ok(lowered) => lowered,
                         Err(message) => {

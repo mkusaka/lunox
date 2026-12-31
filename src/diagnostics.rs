@@ -513,6 +513,14 @@ impl Lua {
         }
     }
 
+    // Both engines have already published the line of the iterator call.
+    pub(super) fn check_iterator(&mut self, value: &Value) -> Result<(), String> {
+        self.check_callable(value).map_err(|err| {
+            let prefix = self.error_location(0);
+            self.operand_error(prefix, err, Some((b"for iterator", "for iterator")))
+        })
+    }
+
     // Keep the attempted receiver slots only for a rejected searcher.
     // Raw __call lookup is side-effect free. Let the normal dispatcher
     // produce the diagnostic, including arbitrary bytes in __name.

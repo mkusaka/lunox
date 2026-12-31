@@ -134,6 +134,14 @@ fn bind_slots(
 }
 
 impl ByteFn {
+    // A label above the short limit is the first saved name. Every
+    // reader of the prototype must share that one string.
+    pub(super) fn long_source(&self) -> Option<&Rc<Vec<u8>>> {
+        let source = self.proto.source.as_ref()?;
+        let owner = self.origin.names.first()?;
+        (source.len() > crate::chunk::MAX_SHORT_STRING && owner.as_ref() == source).then_some(owner)
+    }
+
     pub(super) fn dump(&self, strip: bool) -> Result<Vec<u8>> {
         crate::chunk::dump_live(&self.proto, strip)
     }
@@ -775,7 +783,8 @@ impl Frame {
         match target {
             Value::Function(_)
             | Value::Native(
-                "string.gsub" | "string.format" | "print" | "tostring" | "pairs" | "ipairsaux",
+                "string.gsub" | "string.format" | "print" | "tostring" | "pairs" | "ipairsaux"
+                | "math.min" | "math.max",
             ) => {}
             Value::Native(name @ ("pcall" | "xpcall")) if Lua::valid_protection(name, args) => {}
             Value::Native("coroutine.resume") if matches!(args.first(), Some(Value::Thread(_))) => {
@@ -816,7 +825,7 @@ impl Frame {
             }
             Value::Native(
                 "pcall" | "xpcall" | "coroutine.resume" | "string.gsub" | "string.format" | "print"
-                | "tostring" | "pairs" | "ipairsaux",
+                | "tostring" | "pairs" | "ipairsaux" | "math.min" | "math.max",
             ) => true,
             _ => false,
         };
@@ -1362,6 +1371,7 @@ impl Lua {
                             .unpark(&mut frame.closers.values, result.is_err());
                         result?
                     };
+                    self.collector.charge_result(&values);
                     frame.accept(values)?
                 }
                 Step::HookYield => return Err("attempt to yield across a C-call boundary".into()),
@@ -1395,6 +1405,31 @@ impl Lua {
         self.error_location(0)
     }
 
+    // Lua still marks a runtime error when the prototype has no source.
+    #[cold]
+    fn stripped_prefix(&mut self, r: &Frame) -> Option<Vec<u8>> {
+        let prefix = self.instruction_prefix(r);
+        if prefix.is_none() && r.function.proto.source.is_none() {
+            return Some(b"?:?: ".to_vec());
+        }
+        prefix
+    }
+
+    // Zero means the name does not fit Bx. The name is a constant, so it
+    // survives stripping.
+    #[cold]
+    fn global_error(&mut self, r: &Frame, index: usize) -> String {
+        let prefix = self.stripped_prefix(r);
+        let name = match index
+            .checked_sub(1)
+            .map(|k| r.function.proto.constants.get(k))
+        {
+            Some(Some(Constant::Bytes(name))) => String::from_utf8_lossy(name),
+            _ => "?".into(),
+        };
+        self.operand_error(prefix, format!("global '{name}' already defined"), None)
+    }
+
     #[cold]
     fn instruction_error(&mut self, r: &Frame, err: String) -> String {
         let prefix = self.instruction_prefix(r);
@@ -1406,6 +1441,13 @@ impl Lua {
         let prefix = self.instruction_prefix(r);
         let label = super::symbols::register(&r.function.proto, r.pc - 1, reg);
         self.operand_error(prefix, err, label)
+    }
+
+    #[cold]
+    fn upvalue_error(&mut self, r: &Frame, index: usize, err: String) -> String {
+        let prefix = self.instruction_prefix(r);
+        let name = super::symbols::upvalue(&r.function.proto, index);
+        self.operand_error(prefix, err, Some((name, "upvalue")))
     }
 
     #[cold]
@@ -1656,7 +1698,7 @@ impl Lua {
                     }
                     .map_err(|err| {
                         if name == Opcode::Gettabup {
-                            err
+                            self.upvalue_error(r, b, err)
                         } else {
                             self.register_error(r, b, err)
                         }
@@ -1688,8 +1730,10 @@ impl Lua {
                         // A table resize can fail before any metamethod runs.
                         // Adding a source location here changes the protected
                         // call status from a memory error to a runtime error.
-                        if name == Opcode::Settabup || err == "not enough memory" {
+                        if err == "not enough memory" {
                             err
+                        } else if name == Opcode::Settabup {
+                            self.upvalue_error(r, a, err)
                         } else {
                             self.register_error(r, a, err)
                         }
@@ -1991,7 +2035,7 @@ impl Lua {
                     r.refresh(self);
                 }
                 Opcode::Errnnil if r.read(a)? != Value::Nil => {
-                    return Err("global already defined".into());
+                    return Err(self.global_error(r, ins.bx()));
                 }
                 Opcode::Errnnil => {}
                 Opcode::Forprep => {
@@ -2001,10 +2045,7 @@ impl Lua {
                         r.read(a + 2)?,
                     )
                     .map_err(|err| {
-                        let mut prefix = self.instruction_prefix(r);
-                        if prefix.is_none() && r.function.proto.source.is_none() {
-                            prefix = Some(b"?:?: ".to_vec());
-                        }
+                        let prefix = self.stripped_prefix(r);
                         self.for_error(prefix, err)
                     })? {
                         r.write(a, control.counter)?;
@@ -2040,9 +2081,11 @@ impl Lua {
                         l.registers(&f, r.pc - 1, &r.regs, extra, a);
                     }
                     self.debug_state.byte_line(f.clone(), r.pc - 1);
+                    let callee = r.read(a)?;
+                    self.check_iterator(&callee)?;
                     r.suspension.waiting = Some(Destination::Results(a + 3, c + 1));
                     return Ok(Step::Call(
-                        r.read(a)?,
+                        callee,
                         vec![r.read(a + 1)?, r.read(a + 3)?],
                         Some(("for iterator", "for iterator")),
                     ));

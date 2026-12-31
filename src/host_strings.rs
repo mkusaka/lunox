@@ -150,6 +150,9 @@ impl Lua {
         };
         if let Some(f) = compiled {
             prototype(&f.proto, &mut charge);
+            if let Some(label) = f.long_source() {
+                charge(label, Some(label));
+            }
         } else if let Some(f) = closure {
             if let Some(label) = &f.lines.source {
                 charge(label, Some(label));

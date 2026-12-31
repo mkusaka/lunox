@@ -1183,6 +1183,7 @@ model uses an integer capture and the exact value of the encoded
 operand. Both optimized paths write only the capture scratch slot.
 A pool index above 255 selects register lowering when no immediate
 applies. The checker follows compiler selection and patched jumps.
+The later pass that shortens chains of jumps is outside this slice.
 Pool interning, equality of text content tokens and resolved upvalues
 are inputs to the refinement. Signed zero produced by unary minus
 and NaN-producing division keep ordinary expression evaluation.

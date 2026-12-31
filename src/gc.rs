@@ -1057,6 +1057,14 @@ impl Collector {
         self.debt = self.debt.saturating_add(bytes);
     }
 
+    // A string returned by a call counts as an allocation, so a loop of
+    // library calls that build strings reaches the collector.
+    pub(super) fn charge_result(&mut self, values: &[super::Value]) {
+        if let Some(super::Value::Bytes(data)) = values.first() {
+            self.charge(data.len().saturating_add(24));
+        }
+    }
+
     fn threshold(&self) -> usize {
         if !self.work.is_empty() {
             return self.stepsize.max(1);

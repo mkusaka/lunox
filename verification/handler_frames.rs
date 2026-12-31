@@ -1337,6 +1337,7 @@ verus! {
 //     {
 //         self.native_depth -= 1;
 //     }
+//     self.collector.charge_result(&values);
 //     frame.accept(values)?;
 // }
 // END heap_marker_accept

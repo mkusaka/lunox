@@ -1707,7 +1707,7 @@ verus! {
     //     }
     //     .map_err(|err| {
     //         if name == Opcode::Gettabup {
-    //             err
+    //             self.upvalue_error(r, b, err)
     //         } else {
     //             self.register_error(r, b, err)
     //         }
