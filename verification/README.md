@@ -3965,6 +3965,14 @@ from 2^52 onward is at least one. Integer magnitudes through 2^53 are
 exactly representable. Larger magnitudes still round to at least 2^53
 without changing sign and therefore cannot cross or tie that fraction.
 
+The [native call guard](handler_frames.rs) proves the admission test for
+every pair of machine-sized counters. It rejects precisely when the
+mathematical sum of native depth, pending dispatches and one new call
+is at least 200. Short-circuit subtraction avoids overflowing the sum.
+The source checker compares the executable guard and its uses in the
+interpreter, register dispatcher and native conversions. Which calls
+must be charged is a separate refinement obligation.
+
 The [library heap entry and exit kernels](handler_frames.rs) share
 their executable bodies with `enter_library_heap` and `leave_library_heap`
 in the VM. The checker compares both bodies and the dispatch site, including

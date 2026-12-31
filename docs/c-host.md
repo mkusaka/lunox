@@ -53,7 +53,13 @@ through one or two callable tables. The same comparison runs on both
 fallback stack sizes. An extra protected Lua call in each iteration
 reduces that count to 99. A round trip through a C `__tostring`
 method also reaches 99, including tail calls and `print`. Adding
-`pcall` around the conversion reduces it to 66. The client supplies its own callback
+`pcall` around the conversion reduces it to 66. The same 66-entry limit
+holds when a protected call goes through a replacement function in
+`string.gsub`, a `table.sort` comparator, the `math.min` ordering method,
+an `ipairs` index method or a `pairs` method. The comparison checks that
+only one protection boundary catches the overflow and that the outer C
+call succeeds with the original stack height on all three worker sizes.
+The client supplies its own callback
 stack, so recursive C code still needs sufficient space on that thread.
 
 Both `coroutine.create` and `coroutine.wrap` allocate the C thread handle

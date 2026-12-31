@@ -5,6 +5,16 @@
 use vstd::prelude::*;
 
 verus! {
+    const NATIVE_LIMIT: usize = 200;
+
+    fn native_call_full(depth: usize, pending: usize) -> (full: bool)
+        ensures full == (depth as int + pending as int + 1 >= 200),
+    {
+        // START RUST
+        depth >= NATIVE_LIMIT - 1 || pending >= NATIVE_LIMIT - 1 - depth
+        // END RUST
+    }
+
     type CallSite=(u64,u64); // position and lexical name
     type Frame=(u64,CallSite,u64);
 
@@ -2864,7 +2874,7 @@ verus! {
 //     }
 //     let charged = method.is_some();
 //     if charged {
-//         if self.native_depth + self.sync_dispatches + 1 >= super::NATIVE_LIMIT {
+//         if super::native_call_full(self.native_depth, self.sync_dispatches) {
 //             return Err("C stack overflow".into());
 //         }
 //         self.native_depth += 1;
@@ -3271,7 +3281,7 @@ verus! {
 //         // luaD_call. Ordinary CALL (including __call redirects)
 //         // continues in the interpreter without that native level.
 //         if call_name.is_some() {
-//             if self.native_depth + self.sync_dispatches + 1 >= super::NATIVE_LIMIT {
+//             if super::native_call_full(self.native_depth, self.sync_dispatches) {
 //                 if let Some((f, pc)) = frame.last_instruction() {
 //                     self.debug_state.byte_line(f, pc);
 //                 }

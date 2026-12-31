@@ -1119,7 +1119,7 @@ impl Lua {
                     }
                     let charged = method.is_some();
                     if charged {
-                        if self.native_depth + self.sync_dispatches + 1 >= super::NATIVE_LIMIT {
+                        if super::native_call_full(self.native_depth, self.sync_dispatches) {
                             return Err("C stack overflow".into());
                         }
                         self.native_depth += 1;
@@ -1170,7 +1170,7 @@ impl Lua {
                     let mut args = args.into_iter();
                     let target = args.next().ok_or("function expected")?;
                     let handler = if name == "xpcall" { args.next() } else { None };
-                    if self.native_depth + self.sync_dispatches + 1 >= super::NATIVE_LIMIT {
+                    if super::native_call_full(self.native_depth, self.sync_dispatches) {
                         stack.push(Activation::Forward);
                         action =
                             ByteExit::Return(vec![Value::Bool(false), bytes("C stack overflow")]);
@@ -1637,7 +1637,7 @@ impl Lua {
                     // luaD_call. Ordinary CALL (including __call redirects)
                     // continues in the interpreter without that native level.
                     if call_name.is_some() {
-                        if self.native_depth + self.sync_dispatches + 1 >= super::NATIVE_LIMIT {
+                        if super::native_call_full(self.native_depth, self.sync_dispatches) {
                             if let Some((f, pc)) = frame.last_instruction() {
                                 self.debug_state.byte_line(f, pc);
                             }

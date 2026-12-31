@@ -5423,6 +5423,35 @@ static void check_mixed_peer_limit(lua_State *L) {
         assert(!strcmp(lua_tostring(L,-1),"C stack overflow"));
         lua_pop(L,1);
     }
+
+    /* Each reentry crosses the C callback, the library and Lua pcall.
+       Only the innermost protection catches the resulting overflow. */
+    const char *protected_library_calls[] = {
+        "function mixed_lua() check_mixed_result(pcall(string.gsub,'a','.',mixed_peer)) end",
+        "function mixed_lua() check_mixed_result(pcall(table.sort,{2,1},mixed_peer)) end",
+        "local t=setmetatable({},{__lt=mixed_peer});"
+        "function mixed_lua() check_mixed_result(pcall(math.min,t,t)) end",
+        "local t=setmetatable({},{__index=mixed_peer});"
+        "local step=ipairs(t); function mixed_lua() check_mixed_result(pcall(step,t,0)) end",
+        "local t=setmetatable({},{__pairs=mixed_peer});"
+        "function mixed_lua() check_mixed_result(pcall(pairs,t)) end",
+    };
+    assert(luaL_dostring(L,
+        "function check_mixed_result(ok,err) "
+        "if not ok then assert(err=='C stack overflow',err); mixed_errors=mixed_errors+1 end end"
+    )==LUA_OK);
+    for (size_t i=0;i<sizeof(protected_library_calls)/sizeof(protected_library_calls[0]);++i) {
+        assert(luaL_dostring(L,protected_library_calls[i])==LUA_OK);
+        lua_pushinteger(L,0);
+        lua_setglobal(L,"mixed_errors");
+        peer_steps=0;
+        lua_getglobal(L,"mixed_lua");
+        assert(lua_pcall(L,0,0,0)==LUA_OK);
+        assert(peer_steps==66 && lua_gettop(L)==top);
+        lua_getglobal(L,"mixed_errors");
+        assert(lua_tointeger(L,-1)==1);
+        lua_pop(L,1);
+    }
 }
 
 static void native_depth_limits(void) {

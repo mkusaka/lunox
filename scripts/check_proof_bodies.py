@@ -11,6 +11,7 @@ from textwrap import dedent, indent
 
 ROOT = Path(__file__).resolve().parents[1]
 KERNELS = [
+    ("vm", "handler_frames", "native_call_full"),
     ("vm", "handler_frames", "enter_library_heap"),
     ("vm", "handler_frames", "leave_library_heap"),
     ("debug", "host_entries", "short_span"),
@@ -1359,6 +1360,12 @@ impl FailedCallback {
                          "self.depth<10,self.test_heap.is_some(),"
                          "Some(self.native_depth+self.sync_dispatches),)") != 1):
             raise ValueError("review protected parser native entry depth")
+    if name == "native_call_full":
+        if (verus.count("const NATIVE_LIMIT: usize = 200;") != 1
+                or rust.count("const NATIVE_LIMIT: usize = 200;") != 1
+                or rust.count("native_call_full(self.native_depth, self.sync_dispatches)") != 4
+                or rust.count("let result = if native_call_full(self.native_depth, self.sync_dispatches)") != 1):
+            raise ValueError("review native admission threshold and reader boundary")
     if name == "binding_space":
         compact = "".join(rust.split())
         if compact.count("self.register_exprs(0,None)?") != 5:
@@ -6022,7 +6029,7 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
         run_stack = """            let mut message =
                 match self.run_stack(stack, action, &mut resumed_error, native_floor, traced) {"""
         enter_dispatch = """                    if call_name.is_some() {
-                        if self.native_depth + self.sync_dispatches + 1 >= super::NATIVE_LIMIT {
+                        if super::native_call_full(self.native_depth, self.sync_dispatches) {
                             if let Some((f, pc)) = frame.last_instruction() {
                                 self.debug_state.byte_line(f, pc);
                             }
@@ -6092,7 +6099,7 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
                 transfer,
             );
         };
-        if self.native_depth + self.sync_dispatches + 1 >= NATIVE_LIMIT {
+        if native_call_full(self.native_depth, self.sync_dispatches) {
             let site = self.error_location(0);
             return Err(self.operand_error(site, "C stack overflow".into(), None));
         }
@@ -6150,7 +6157,7 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
         if (any(vm.count(piece) != 1 for piece in (direct_dispatch, folded_dispatch, error_close))
                 or rust.count(sync_unwind) != 1 or rust.count(deep_dispatch) != 1
                 or rust.count("self.with_dispatch_depth(|vm| vm.resume_with_depth(id, args, remote_main))") != 1
-                or rust.count("if self.native_depth + self.sync_dispatches + 1 >= super::NATIVE_LIMIT {") != 3):
+                or rust.count("if super::native_call_full(self.native_depth, self.sync_dispatches) {") != 3):
             raise ValueError("review synchronous dispatch admission, transfer and failure cleanup")
         if (any(rust.count(piece) != 1 for piece in (enter_dispatch, leave_dispatch))
                 or vm.count("const NATIVE_LIMIT: usize = 200;") != 1
@@ -6676,7 +6683,7 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
         limit
     }"""
         conversion = """        let charged = vm.debug_state.locals.last().is_some();
-        if charged && vm.native_depth + vm.sync_dispatches + 1 >= super::NATIVE_LIMIT {
+        if charged && super::native_call_full(vm.native_depth, vm.sync_dispatches) {
             return Err("C stack overflow".into());
         }
         vm.native_depth += usize::from(charged);
@@ -6691,7 +6698,7 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
         args: Values,
         transfer: bool,
     ) -> Result<Values> {
-        if self.native_depth + self.sync_dispatches + 1 >= NATIVE_LIMIT {
+        if native_call_full(self.native_depth, self.sync_dispatches) {
             return Err("C stack overflow".into());
         }
         self.library_dispatches += 1;
@@ -6723,7 +6730,7 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
         let Some(method) = self.metamethod(&first, "__pairs") else {
             return Ok(vec![Value::Native("next"), first, Value::Nil, Value::Nil]);
         };
-        if self.native_depth + self.sync_dispatches + 1 >= NATIVE_LIMIT {
+        if native_call_full(self.native_depth, self.sync_dispatches) {
             return Err("C stack overflow".into());
         }
         let mut slots = meta::NativeCallbackSlots::new(caller);
@@ -6772,7 +6779,7 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
                     }
                     let charged = method.is_some();
                     if charged {
-                        if self.native_depth + self.sync_dispatches + 1 >= super::NATIVE_LIMIT {
+                        if super::native_call_full(self.native_depth, self.sync_dispatches) {
                             return Err("C stack overflow".into());
                         }
                         self.native_depth += 1;

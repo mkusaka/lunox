@@ -817,6 +817,13 @@ fn leave_library_heap<T>(active: &mut bool, saved: bool, outcome: T) -> T {
     outcome
 }
 
+// Keep the admission check total even if an outer error handler has
+// already exhausted the ordinary native budget.
+#[inline]
+fn native_call_full(depth: usize, pending: usize) -> bool {
+    depth >= NATIVE_LIMIT - 1 || pending >= NATIVE_LIMIT - 1 - depth
+}
+
 pub struct Lua {
     modules: [usize; 3],
     registry: usize,
@@ -2889,7 +2896,7 @@ impl Lua {
         args: Values,
         transfer: bool,
     ) -> Result<Values> {
-        if self.native_depth + self.sync_dispatches + 1 >= NATIVE_LIMIT {
+        if native_call_full(self.native_depth, self.sync_dispatches) {
             return Err("C stack overflow".into());
         }
         self.library_dispatches += 1;
@@ -2947,7 +2954,7 @@ impl Lua {
                 transfer,
             );
         };
-        if self.native_depth + self.sync_dispatches + 1 >= NATIVE_LIMIT {
+        if native_call_full(self.native_depth, self.sync_dispatches) {
             let site = self.error_location(0);
             return Err(self.operand_error(site, "C stack overflow".into(), None));
         }
@@ -4375,7 +4382,7 @@ impl Lua {
             // Lua's generic_reader enters the callback via lua_call. Charge
             // that call only while the reader runs, including nested pcall,
             // and restore the parser's depth before handling any error.
-            let result = if self.native_depth + self.sync_dispatches + 1 >= NATIVE_LIMIT {
+            let result = if native_call_full(self.native_depth, self.sync_dispatches) {
                 Err("C stack overflow".into())
             } else {
                 self.sync_dispatches += 1;
@@ -5259,7 +5266,7 @@ impl Lua {
         let Some(method) = self.metamethod(&first, "__pairs") else {
             return Ok(vec![Value::Native("next"), first, Value::Nil, Value::Nil]);
         };
-        if self.native_depth + self.sync_dispatches + 1 >= NATIVE_LIMIT {
+        if native_call_full(self.native_depth, self.sync_dispatches) {
             return Err("C stack overflow".into());
         }
         let mut slots = meta::NativeCallbackSlots::new(caller);
@@ -5653,6 +5660,20 @@ mod warnings;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_entry_counts_pending_calls_without_wrapping() {
+        for depth in 0..NATIVE_LIMIT {
+            let rejected = NATIVE_LIMIT - 1 - depth;
+            if rejected > 0 {
+                assert!(!native_call_full(depth, rejected - 1));
+            }
+            assert!(native_call_full(depth, rejected));
+            assert!(native_call_full(depth, usize::MAX));
+        }
+        assert!(native_call_full(usize::MAX, 0));
+        assert!(native_call_full(usize::MAX, usize::MAX));
+    }
 
     #[test]
     fn source_closers_edit_detached_local_and_temporary_returns() -> Result<()> {
