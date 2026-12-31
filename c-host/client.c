@@ -896,10 +896,48 @@ static int64_t copy_result(lua_State *L,Buffer *buf,int collect,int64_t index,in
     return id;
 }
 
+typedef struct { lua_Reader read; void *ud; } TextReader;
+
+/* The worker's parser needs its next text block. The reader can call
+ * back into Lua, so finish its nested requests before replying. An error
+ * object stays on the stack for the worker to raise from the parser. */
+static void read_text(lua_State *L,const TextReader *reader) {
+    if (!reader) abort();
+    jmp_buf scope,*previous=L->handler;
+    const char *volatile chunk=NULL;
+    volatile size_t size=0;
+    volatile int64_t status=0;
+    L->handler=&scope;
+    switch (setjmp(scope)) {
+    case 0: {
+        size_t len=0;
+        const char *next=reader->read(L,reader->ud,&len);
+        if (next && len) {
+            chunk=next;
+            size=len;
+        }
+        break;
+    }
+    case 4: status=LUA_ERRMEM; break;
+    default: status=LUA_ERRRUN; break;
+    }
+    L->handler=previous;
+    if (size>LUNOX_PAYLOAD_LIMIT) {
+        size=0;
+        status=LUA_ERRMEM;
+    }
+    send_context(L,0);
+    unsigned char reply[40]="readtext";
+    int64_t words[]={status,0,(int64_t)size};
+    memcpy(reply+16,words,sizeof(words));
+    if (!transfer(L->fd,reply,sizeof(reply),1) ||
+        !transfer(L->fd,(void *)chunk,size,1)) abort();
+}
+
 static int64_t exchange_scope(lua_State *L, const char *op, int64_t a, int64_t b,
                              const char *data, size_t len, const char *name, const char *mode,
                              const FixedInput *fixed_input, const TextTarget *target,
-                             luaL_Buffer *search) {
+                             luaL_Buffer *search, const TextReader *reader) {
     PendingResize pending={0};
     int64_t format_ids[FORMAT_DEPTH];
     size_t format_depth=0;
@@ -1198,6 +1236,10 @@ retry_request:
             int64_t actual=t->stack.bytes;
             memcpy(reply+16,&actual,8);
             if (!transfer(L->fd,reply,sizeof(reply),1)) abort();
+            continue;
+        }
+        if (status == LX_READ_TEXT) {
+            read_text(L,reader);
             continue;
         }
         if (status == LX_SEARCH_PATH) {
@@ -1503,13 +1545,13 @@ static void search_scope(lua_State *L,int64_t tid) {
     msg.size=sizeof(msg.init.b);
     msg.n=2;
     memcpy(msg.b,"\n\t",2);
-    exchange_scope(active,"findloader",token,0,NULL,0,NULL,NULL,NULL,NULL,&msg);
+    exchange_scope(active,"findloader",token,0,NULL,0,NULL,NULL,NULL,NULL,&msg,NULL);
 }
 
 static int64_t exchange_into(lua_State *L, const char *op, int64_t a, int64_t b,
                              const char *data, size_t len, const char *name, const char *mode,
                              const FixedInput *fixed_input, const TextTarget *target) {
-    return exchange_scope(L,op,a,b,data,len,name,mode,fixed_input,target,NULL);
+    return exchange_scope(L,op,a,b,data,len,name,mode,fixed_input,target,NULL,NULL);
 }
 
 static int64_t exchange(lua_State *L, const char *op, int64_t a, int64_t b,
@@ -2261,7 +2303,7 @@ static int protected_load(lua_State *L,lua_Reader read_fn,void *ud,
     case 0: {
         size_t size=0;
         size_t threshold=1;
-        int fixed=0;
+        int fixed=0, text=0;
         /* Lua publishes a parser anchor before entering the first reader.
          * Its table allocation can fail even for a contiguous input. */
         identity(L,R("parseranchor",0,0),LUA_TTABLE);
@@ -2280,6 +2322,13 @@ static int protected_load(lua_State *L,lua_Reader read_fn,void *ud,
                     size=1;
                     break;
                 }
+            }
+            if (!size && chunk[0]!=LUA_SIGNATURE[0]) {
+                /* The parser requests the remaining blocks itself. */
+                text=1;
+                source=chunk;
+                size=len;
+                break;
             }
             size_t target=reader_capacity(size,len,capacity,LUNOX_PAYLOAD_LIMIT);
             if (!target) client_oom(L);
@@ -2313,7 +2362,7 @@ static int protected_load(lua_State *L,lua_Reader read_fn,void *ud,
         /* A name length of -1 reuses the
          * source (luaL_loadstring). A mode length of -1 denotes NULL. */
         size_t len=read_fn ? size : input_len;
-        if (!read_fn || !len) pending=parser_closure(L,source,len,mode);
+        if (!pending) pending=parser_closure(L,source,len,mode);
         const char *label=name ? name : "?";
         int64_t namesize=(int64_t)strlen(label);
         int64_t modesize=mode ? (int64_t)strlen(mode) : -1;
@@ -2322,8 +2371,10 @@ static int protected_load(lua_State *L,lua_Reader read_fn,void *ud,
             label=NULL;
         }
         FixedInput contiguous={NULL,source,0,len};
-        int64_t result=exchange(L,"loadbuffer",namesize,modesize,source,len,label,mode,
-                                read_fn ? parts : &contiguous);
+        TextReader reader={read_fn,ud};
+        int64_t result=exchange_scope(L,text ? "loadreader" : "loadbuffer",namesize,modesize,
+                                      source,len,label,mode,read_fn ? parts : &contiguous,
+                                      NULL,NULL,text ? &reader : NULL);
         if (result<0 && result!=INT64_MIN) {
             if (pending) {
                 publish_function(L,-result,pending,pending->bytes,NULL);

@@ -84,22 +84,16 @@ in both source and register execution. The inner frames are missing from the
 traceback and their closers run early. The closing order and error values
 match. Frames outside the library call are kept.
 
-For `load(reader)`, the first callback consumes one native level in both
-text and binary mode. Later text refills still differ. Count successful
-recursive `pcall` entries in a reader that supplies one prefix and then
-returns nil. Lua 5.5.1 permits 196 on the first call and 195 on the second
-after `return 42`, or 194 after `return 42 ` with a trailing space.
-Lunox buffers the input before parsing and permits 196 on both calls.
-Matching these boundaries requires accounting for the active parser
-frames when the lexer requests another byte.
-
-The first text piece is checked for an unrecognized byte outside strings
-and comments. Given `return @ ` with a trailing space, the compiler
-reports the syntax error without invoking the reader again. Given
-`return @` at the very end of the piece, Lua requests the lookahead
-byte first. Early errors in later pieces and grammar errors without an
-unrecognized byte still need parser-driven refill. The standalone Rust
-`lexer::lex` API continues to reject unrecognized bytes directly.
+Text readers for `load` and `lua_load` run when the parser needs their next
+byte, at the native depth of its active frames. `load-reader-order.lua` and
+`compare.c` compare reader calls, errors and that depth with Lua 5.5.1.
+Readers that recursively enter `load` can still reach the interpreter
+recursion limit first. In standalone Lunox, a recursion from the refill
+after `return ` stops after 25 loads, where Lua permits 99. More active
+parser levels lower this limit, since they share the same Rust stack.
+A traceback also omits Lua's `(...tail calls...)` line when a function
+is entered by a tail call, such as `return error(message)`.
+The standalone Rust `lexer::lex` API rejects unrecognized bytes directly.
 
 ## Reproduction and triage
 

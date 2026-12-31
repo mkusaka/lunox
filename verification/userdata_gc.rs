@@ -2061,7 +2061,7 @@ verus! {
 //     case 0: {
 //         size_t size=0;
 //         size_t threshold=1;
-//         int fixed=0;
+//         int fixed=0, text=0;
 //         /* Lua publishes a parser anchor before entering the first reader.
 //          * Its table allocation can fail even for a contiguous input. */
 //         identity(L,R("parseranchor",0,0),LUA_TTABLE);

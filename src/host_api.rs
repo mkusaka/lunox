@@ -4,8 +4,8 @@
 mod host_reply;
 use super::host_lifetime::{Handle, Kind};
 use super::{
-    Callback, Key, Lua, Result, Value, Values, at, bytes, render, table_id, test_stack::ApiStack,
-    truth,
+    Callback, Key, LoadPiece, Lua, Result, Value, Values, at, bytes, render, table_id,
+    test_stack::ApiStack, truth,
 };
 use crate::stdlib::{as_float, integer};
 use Value::*;
@@ -13,6 +13,7 @@ pub(super) use host_reply::Reply;
 use std::{
     cell::RefCell,
     io::{Read, Write},
+    ops::ControlFlow,
     rc::Rc,
 };
 
@@ -1575,17 +1576,6 @@ impl Lua {
                 s.values.push(UpvalueId(a as u64));
                 continue;
             }
-            if let Some(waiting) = file.as_deref_mut()
-                && op == waiting.name
-            {
-                waiting.received = Some((a, b, data));
-                // A failed path expansion can leave a registered UBox.
-                // Close it with the original error before pcall returns.
-                if op == "pathready" && a != 0 {
-                    return Ok(closing.into_iter().map(|slot| s.get(slot as i64)).collect());
-                }
-                return Ok(vec![]);
-            }
             let mut id = 0;
             if op == "context" {
                 let peer = self.peer.as_mut().ok_or("no host")?;
@@ -1593,6 +1583,17 @@ impl Lua {
                 peer.extra_string_kib = u32::try_from(b >> 1).map_err(|_| "bad string table")?;
                 id = usize::try_from(a).map_err(|_| "bad thread")?;
                 (op, a, b, data) = receive().map_err(|e| e.to_string())?;
+            }
+            if let Some(waiting) = file.as_deref_mut()
+                && op == waiting.name
+            {
+                waiting.received = Some((a, b, data));
+                // A failed path expansion can leave a registered UBox.
+                // Close it with the original error before pcall returns.
+                if matches!(op.as_str(), "pathready" | "readtext") && a != 0 {
+                    return Ok(closing.into_iter().map(|slot| s.get(slot as i64)).collect());
+                }
+                return Ok(vec![]);
             }
             // stdio callbacks run under a FILE lock. No guest callbacks,
             // GC, hook delivery, or Lua errors may cross this boundary.
@@ -1951,6 +1952,35 @@ impl Lua {
             }
         }
     }
+    // Run a C reader on the stack that lua_load exposes, with the native
+    // levels of the parser frames that wait for its next block.
+    fn host_read_text(&mut self, s: &mut ApiStack, parser_levels: usize) -> Result<LoadPiece> {
+        let mut response = FileReply {
+            #[cfg(target_os = "linux")]
+            marker: false,
+            name: "readtext",
+            received: None,
+        };
+        self.roots.update_host_stack(s);
+        self.sync_dispatches += parser_levels;
+        self.depth += parser_levels / 2;
+        let outcome = send(Reply::ReadText, 0, &[])
+            .and_then(|()| self.host_run(s, vec![], Some(&mut response)));
+        self.depth -= parser_levels / 2;
+        self.sync_dispatches -= parser_levels;
+        self.roots.update_host_stack(s);
+        let closing = outcome?;
+        let result = match response.received {
+            Some((0, 0, data)) => return Ok(ControlFlow::Continue(Rc::new(data))),
+            #[cfg(target_os = "linux")]
+            Some((4, 0, data)) if data.is_empty() => self.host_quota_error(),
+            Some((2, 0, data)) if data.is_empty() => self.raise(s.get(-1)).map(|_| ()),
+            _ => Err("invalid reader reply".into()),
+        };
+        self.unwind(closing, result)
+            .map(|()| ControlFlow::Continue(Rc::default()))
+    }
+
     // An active call never needs the finish or reclamation temporaries
     // until after nested requests have returned.
     #[inline(never)]
@@ -2799,7 +2829,7 @@ impl Lua {
             }
             "binarymore" => n = crate::chunk::binary_threshold(&data) as i64,
             "fixedmore" => n = i64::from(crate::chunk::fixed_needs_more(&data)),
-            "load" | "loadbuffer" => {
+            "load" | "loadbuffer" | "loadreader" => {
                 let (source, name, mode) = if op == "load" {
                     let mode = s.pop()?;
                     (Value::bytes(data), s.pop()?, mode)
@@ -2816,13 +2846,23 @@ impl Lua {
                     let name = name.unwrap_or_else(|| source.clone());
                     (source, name, mode)
                 };
-                let r = self.load_input(&[source, name, mode, self.host_globals()], true)?;
+                let args = [source, name, mode, self.host_globals()];
+                let r = if op == "loadreader" {
+                    let flags = match &args[2] {
+                        Bytes(mode) => crate::stdlib::option_name(mode),
+                        _ => b"bt",
+                    };
+                    let mut refill = |vm: &mut Self, levels| vm.host_read_text(s, levels);
+                    self.parse_input(&args, flags, true, None, Some(&mut refill))?
+                } else {
+                    self.load_input(&args, true)?
+                };
                 if at(&r, 0) == Nil {
                     n = 3;
                     s.values.push(at(&r, 1))
                 } else {
                     let function = at(&r, 0);
-                    if op == "loadbuffer" {
+                    if op != "load" {
                         let Function(id) = function else {
                             return Err("missing loaded function".into());
                         };

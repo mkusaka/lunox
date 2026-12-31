@@ -24,6 +24,7 @@ type DeferredMap<K, V> = HashMap<K, V, DeferredSeed>;
 
 // A reader's next piece, empty at the end of input, or load's results.
 type LoadPiece = ControlFlow<Values, Rc<Vec<u8>>>;
+type LoadRefill<'a> = &'a mut dyn FnMut(&mut Lua, usize) -> Result<LoadPiece>;
 
 // Lua 5.5 LUAI_MAXCCALLS. Protected calls and handler retries consume
 // native frames even when the register VM stores them on the heap.
@@ -4411,7 +4412,7 @@ impl Lua {
             }
             let mark = self.roots.mark();
             self.roots.value(&Value::Table(anchor));
-            let result = self.parse_input(args, mode, allow_fixed, slots);
+            let result = self.parse_input(args, mode, allow_fixed, slots, None);
             self.roots.restore(mark);
             let result = result?;
             if let [Value::Function(id)] = result.as_slice() {
@@ -4433,7 +4434,7 @@ impl Lua {
         if !allow_fixed && self.peer.is_some() {
             self.collector.parser_tables = self.collector.parser_tables.saturating_add(1);
         }
-        self.parse_input(args, mode, allow_fixed, slots)
+        self.parse_input(args, mode, allow_fixed, slots, None)
     }
 
     // C lua_load reserves the diagnostic in its own protected
@@ -4573,7 +4574,7 @@ impl Lua {
         &mut self,
         first: Rc<Vec<u8>>,
         label: Rc<Vec<u8>>,
-        mut refill: impl FnMut(&mut Self, usize) -> Result<LoadPiece>,
+        refill: LoadRefill,
     ) -> Result<ControlFlow<Values, crate::compiler::Parsed<crate::compiler::ParsedChunk>>> {
         let depth = self.native_depth + self.sync_dispatches;
         let allow_deep = self.depth < 10;
@@ -4674,6 +4675,7 @@ impl Lua {
         mode: &[u8],
         allow_fixed: bool,
         slots: Option<&meta::NativeCallbackSlots>,
+        refill: Option<LoadRefill>,
     ) -> Result<Values> {
         let fixed = allow_fixed && mode.contains(&b'B');
         let permitted = |binary| {
@@ -4685,9 +4687,16 @@ impl Lua {
         };
         let buffer;
         let mut decoded = None;
-        let mut streamed = None;
+        let mut read_piece;
+        let mut streamed: Option<(Rc<Vec<u8>>, LoadRefill)> = None;
         let data = match args.first() {
-            Some(Value::Bytes(data)) => data.as_slice(),
+            Some(Value::Bytes(data)) => {
+                // A C reader has already supplied this first piece.
+                if let Some(refill) = refill {
+                    streamed = Some((data.clone(), refill));
+                }
+                data.as_slice()
+            }
             Some(n @ (Value::Int(_) | Value::Float(_))) => {
                 buffer = render(n);
                 &buffer
@@ -4710,7 +4719,9 @@ impl Lua {
                 } else {
                     // The first byte settles the mode check below.
                     let start = first.iter().copied().take(1).collect();
-                    streamed = Some((reader, first));
+                    read_piece =
+                        |vm: &mut Self, levels: usize| vm.read_load_piece(reader, slots, levels);
+                    streamed = Some((first, &mut read_piece));
                     start
                 };
                 &buffer
@@ -4736,7 +4747,7 @@ impl Lua {
         self.test_alloc(
             streamed
                 .as_ref()
-                .map_or(data.len(), |(_, first)| first.len()),
+                .map_or(data.len(), |(first, _)| first.len()),
         )?;
         if binary_chunk {
             self.load_binary_input(args, data, env(), fixed, allow_fixed, decoded)
@@ -4751,10 +4762,8 @@ impl Lua {
             // The parser shares the callback's C stack budget. A
             // protected entry has already folded its outer charges
             // into native_depth and cleared sync_dispatches.
-            let parsed = if let Some((reader, first)) = streamed {
-                match self.parse_text_reader(first, label.clone(), |vm, levels| {
-                    vm.read_load_piece(reader, slots, levels)
-                })? {
+            let parsed = if let Some((first, refill)) = streamed {
+                match self.parse_text_reader(first, label.clone(), refill)? {
                     ControlFlow::Break(values) => return Ok(values),
                     ControlFlow::Continue(parsed) => parsed,
                 }
