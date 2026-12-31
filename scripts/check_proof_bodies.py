@@ -7016,9 +7016,7 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
             Value::Function(id) => id,
             // Library callbacks such as readers, loaders and __tostring run
             // through lua_call, so mixed reentry consumes native depth too.
-            Value::Native(_)
-                if self.host_call_reentered() && self.native_depth < NATIVE_LIMIT =>
-            {
+            Value::Native(_) if self.host_call_reentered() && self.native_depth < NATIVE_LIMIT => {
                 return Some(NATIVE_LIMIT * 2 + 64);
             }
             Value::Native(_) => return None,
