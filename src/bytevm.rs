@@ -736,7 +736,7 @@ impl Frame {
         changed
     }
 
-    pub(super) fn next_closer(&mut self) -> Option<Value> {
+    pub(crate) fn next_closer(&mut self) -> Option<Value> {
         self.closers.pop_from(0).map(|cell| cell.borrow().clone())
     }
 

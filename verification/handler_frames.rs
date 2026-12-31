@@ -1147,19 +1147,14 @@ verus! {
 // ) => {
 //     let _pairs = match stack.pop() {
 //         Some(Activation::Pairs(row)) => {
-//             if row.1 && self.native_depth > native_floor {
-//                 self.native_depth -= 1;
-//             }
+//             repay_native(&mut self.native_depth, native_floor, row.1);
 //             values.resize(4, Value::Nil);
 //             Some(row)
 //         }
 //         Some(Activation::Protected(_, base)) => {
 //             self.debug_state.drop_guard();
-//             if self.native_depth > native_floor
-//                 && charged_boundary(stack.len(), base)
-//             {
-//                 self.native_depth -= 1;
-//             }
+//             let charged = charged_boundary(stack.len(), base);
+//             repay_native(&mut self.native_depth, native_floor, charged);
 //             values.insert(0, Value::Bool(true));
 //             if base.is_some() {
 //                 action = ByteExit::Return(values);
@@ -1227,6 +1222,9 @@ verus! {
 //         self.retry_handler(handler, slot, &message)
 //     });
 //     self.native_depth = outer;
+//     if self.threads.closing_self() {
+//         return Err(message);
+//     }
 // }
 // // lua_resume catches the throw outside the native calls. The
 // // message handler saw the failing depth, while recovery runs
@@ -1250,9 +1248,7 @@ verus! {
 //             Activation::Pairs(row) => std::mem::take(&mut row.1),
 //             _ => false,
 //         };
-//         if charged && self.native_depth > native_floor {
-//             self.native_depth -= 1;
-//         }
+//         repay_native(&mut self.native_depth, native_floor, charged);
 //     }
 // }
 // // Keep the register frames for pending closers, but remove
@@ -1309,11 +1305,8 @@ verus! {
 
 // BEGIN heap_marker_accept
 // Some(Activation::Lua(frame)) => {
-//     if std::mem::take(&mut frame.native_dispatch)
-//         && self.native_depth > native_floor
-//     {
-//         self.native_depth -= 1;
-//     }
+//     let charged = std::mem::take(&mut frame.native_dispatch);
+//     repay_native(&mut self.native_depth, native_floor, charged);
 //     self.collector.charge_result(&values);
 //     frame.accept(values)?;
 // }
@@ -1381,9 +1374,7 @@ verus! {
 //             Activation::Pairs(row) => std::mem::take(&mut row.1),
 //             _ => false,
 //         };
-//         if charged && self.native_depth > native_floor {
-//             self.native_depth -= 1;
-//         }
+//         repay_native(&mut self.native_depth, native_floor, charged);
 //     }
 // }
 // END heap_marker_repay_recovery

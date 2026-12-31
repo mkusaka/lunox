@@ -146,3 +146,15 @@ pub(crate) fn resume_closer(
     *pending = Some(error);
     Some(message)
 }
+
+// A resumed frame can carry a charge from before its thread yielded.
+// Only calls above the floor have a native level to give back.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    ensures *final(depth)==if charged && *old(depth)>floor {*old(depth)-1} else {*old(depth) as int},
+))]
+pub(crate) fn repay_native(depth: &mut usize, floor: usize, charged: bool) {
+    if charged && *depth > floor {
+        *depth -= 1;
+    }
+}

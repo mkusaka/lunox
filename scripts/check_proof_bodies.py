@@ -4365,7 +4365,12 @@ impl HostStrings {
         }
         base
     }"""
-        finish_close = """    fn finish_close(&mut self, mut stack: Stack, mut outcome: Result<()>) -> Result<()> {
+        finish_close = """    fn finish_close(
+        &mut self,
+        mut stack: Stack,
+        mut outcome: Result<()>,
+        mut interrupted: Option<bool>,
+    ) -> Result<(Result<()>, bool)> {
         self.detach_failed_region(&mut stack, 0);
         self.threads.self_close = None;
         // Release interrupted call records before any close method
@@ -4379,24 +4384,33 @@ impl HostStrings {
         while !self.debug_state.stack.is_empty() {
             self.debug_state.pop();
         }
-        while let Some(activation) = stack.pop() {
-            outcome = match activation {
-                Activation::Api(frame) => frame.close(self, outcome),
-                Activation::Lua(frame) => frame.close(self, outcome),
-                Activation::Closers(slots) => self.unwind(slots, outcome),
-                _ => continue,
+        #[cfg(feature = "c-host")]
+        if !base.is_empty() {
+            let slots = base.into_iter().map(|value| Slot::new(value.into()));
+            stack.insert(0, Activation::Closers(slots.collect()));
+        }
+        let outer = self.threads.resetting.replace(self.threads.current);
+        while let Some(step) = unwind_step(&mut stack, 0) {
+            let failed = outcome.is_err();
+            outcome = match step {
+                Unwound::Closer(value) => self.unwind(vec![value], outcome),
+                Unwound::Frame(Activation::Api(frame)) => frame.close(self, outcome),
+                Unwound::Frame(Activation::Lua(frame)) => frame.close(self, outcome),
+                Unwound::Frame(_) => continue,
             };
             if self.threads.closing_self() {
                 self.threads.self_close = None;
                 self.pending_error = None;
+                interrupted.get_or_insert(failed);
                 outcome = Ok(());
+                let mut frames = std::mem::take(&mut self.threads.unwound);
+                self.activate_stack(&mut frames);
+                self.detach_failed_region(&mut frames, 0);
+                rejoin_unwound(&mut stack, frames);
             }
         }
-        #[cfg(feature = "c-host")]
-        if !base.is_empty() {
-            outcome = self.unwind(base, outcome);
-        }
-        outcome
+        self.threads.resetting = outer;
+        Ok((outcome, interrupted == Some(true)))
     }"""
         require_box = """            if frame.promoted {
                 return self.unwind(vec![frame.marker], result);
@@ -4406,9 +4420,8 @@ impl HostStrings {
         if coroutine.count(select_base) != 1 or coroutine.count(finish_close) != 1:
             raise ValueError("review base marker selection and activation close order")
         bytevm = (ROOT / "src/bytevm.rs").read_text(encoding="utf8")
-        suspended = """        let (mut stack, outcome) = match self.threads.states.insert(id, State::Active) {
-            Some(State::Suspended(stack)) => (stack, Ok(())),"""
-        reset = "let outcome = self.finish_close(stack, outcome);"
+        suspended = "let Some((mut stack, error)) = begin_close(state, shutdown) else {"
+        reset = "let closed = self.finish_close(stack, outcome, None);"
         frame_close = "let result = vm.unwind(self.closers.values, outcome);"
         if (coroutine.count(suspended) != 1 or coroutine.count(reset) != 1
                 or coroutine.index(suspended) >= coroutine.index(reset) or bytevm.count(frame_close) != 1):
@@ -4440,8 +4453,9 @@ impl HostStrings {
         reverse = """        let mut remaining = closers.into_iter();
         let mut detached = false;
         loop {
-            if outcome.is_err() && self.unrecoverable() {
-                // The thread owns these until coroutine.close resets it.
+            if (outcome.is_err() && self.unrecoverable()) || self.leaves_closers() {
+                // The thread owns these until a reset closes them, in order
+                // with the frames of the calls around this one.
                 let slots: Vec<_> = remaining.map(C::into_slot).collect();
                 if !slots.is_empty() {
                     self.threads.retain_closers(slots);
@@ -4541,10 +4555,10 @@ impl HostStrings {
                     }
                 }
             }"""
-        closer = """                    if coroutine_resume {
-                        self.native_depth += 1;
-                    }
-                    action = suspend_closer(stack, method, value, error, message);"""
+        closer = """                        if coroutine_resume {
+                            self.native_depth += 1;
+                        }
+                        action = suspend_closer(stack, method, value, error, message);"""
         if (any(rust.count(piece) != 1 for piece in (handler, recover, closer))
                 or not rust.index(handler) < rust.index(recover) < rust.index(closer)):
             raise ValueError("review message handler and coroutine recovery depth")
@@ -4693,14 +4707,10 @@ impl HostStrings {
                         action = ByteExit::Return(values);
                         continue;
                     }"""
-        caught_protect = """            if base.is_some() {
-                stack.pop();
-            } else {
-                stack[index] = Activation::Forward;
-            }
+        caught_protect = """            leave_boundary(stack, base);
             self.debug_state.drop_guard();
-            if self.native_depth > native_floor && charged_boundary(index, base) {
-                self.native_depth -= 1;"""
+            let charged = charged_boundary(index, base);
+            repay_native(&mut self.native_depth, native_floor, charged);"""
         admission_steps = (
             protect_admission, charge_protect, full_protect, protect, handler, recover, caught_protect,
         )
@@ -4830,11 +4840,8 @@ impl ProtectedHandler {
                         frame.native_dispatch = true;
                     }
                     name = call_name;"""
-        leave_dispatch = """                        if std::mem::take(&mut frame.native_dispatch)
-                            && self.native_depth > native_floor
-                        {
-                            self.native_depth -= 1;
-                        }
+        leave_dispatch = """                        let charged = std::mem::take(&mut frame.native_dispatch);
+                        repay_native(&mut self.native_depth, native_floor, charged);
                         self.collector.charge_result(&values);
                         frame.accept(values)?;"""
         bytevm = (ROOT / "src/bytevm.rs").read_text(encoding="utf8")
@@ -4850,9 +4857,7 @@ impl ProtectedHandler {
                         Activation::Pairs(row) => std::mem::take(&mut row.1),
                         _ => false,
                     };
-                    if charged && self.native_depth > native_floor {
-                        self.native_depth -= 1;
-                    }
+                    repay_native(&mut self.native_depth, native_floor, charged);
                 }
             }"""
         error_close = """        let dispatches = error.map(|_| std::mem::take(&mut self.sync_dispatches));
@@ -4964,11 +4969,10 @@ impl ProtectedHandler {
                 or bytevm.count("Step::Call(callee, argv, None)") != 2):
             raise ValueError("review named native dispatch entry and repayment")
         if (rust.count("charged_boundary(") != 2
-                or rust.count("if self.native_depth > native_floor\n"
-                              "                                    && charged_boundary(stack.len(), base)\n"
-                              "                                {\n                                    self.native_depth -= 1;") != 1
-                or rust.count("if self.native_depth > native_floor && charged_boundary(index, base) {\n"
-                              "                self.native_depth -= 1;") != 1
+                or rust.count("let charged = charged_boundary(stack.len(), base);\n"
+                              "                                repay_native(&mut self.native_depth, native_floor, charged);") != 1
+                or rust.count("let charged = charged_boundary(index, base);\n"
+                              "            repay_native(&mut self.native_depth, native_floor, charged);") != 1
                 or rust.count(run_stack) != 1):
             raise ValueError("review active versus suspended protection charges")
         for call in ("protected_boundary(stack) else {",
@@ -5389,9 +5393,7 @@ impl ProtectedHandler {
                 }"""
         heap_pairs_return = """                        let _pairs = match stack.pop() {
                             Some(Activation::Pairs(row)) => {
-                                if row.1 && self.native_depth > native_floor {
-                                    self.native_depth -= 1;
-                                }
+                                repay_native(&mut self.native_depth, native_floor, row.1);
                                 values.resize(4, Value::Nil);
                                 Some(row)
                             }"""
@@ -5414,9 +5416,7 @@ impl ProtectedHandler {
                         Activation::Pairs(row) => std::mem::take(&mut row.1),
                         _ => false,
                     };
-                    if charged && self.native_depth > native_floor {
-                        self.native_depth -= 1;
-                    }
+                    repay_native(&mut self.native_depth, native_floor, charged);
                 }
             }"""
         heap_pairs_park = """        self.native_depth = outer_depth;
@@ -5971,6 +5971,8 @@ impl ProtectedHandler {
                     result = Self::protected_error(super::at(&results, 0));
                     break;
                 }
+                // The callers go on to the reset. Nobody handles this error.
+                Err(_) if self.threads.closing_self() => break,
                 Err(msg) => {
                     // Root the live cells, not the original argument. The
                     // handler may have overwritten its parameter before failing.

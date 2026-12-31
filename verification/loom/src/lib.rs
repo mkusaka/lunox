@@ -1,8 +1,11 @@
 #![forbid(unsafe_code)]
 
-//! Schedule model of c-host/debug.inc and the pending flag in alloc.inc.
+//! Schedule models of the C host. This file covers c-host/debug.inc and the
+//! pending flag in alloc.inc. startup.rs covers the VM thread start.
 //! The slot data intentionally uses non-atomic cells. Loom rejects a
 //! conflicting read or write even when the final observed value agrees.
+#[cfg(test)]
+mod startup;
 #[cfg(test)]
 mod tests {
     use loom::cell::Cell;

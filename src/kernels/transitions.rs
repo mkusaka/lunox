@@ -1,0 +1,177 @@
+//! Kernels proved by verification/transitions.rs.
+#[cfg(verus_keep_ghost)]
+use super::*;
+#[cfg(not(verus_keep_ghost))]
+use crate::vm::Value;
+#[cfg(not(verus_keep_ghost))]
+use crate::vm::Values;
+#[cfg(not(verus_keep_ghost))]
+use crate::vm::bytevm::ByteExit;
+#[cfg(not(verus_keep_ghost))]
+use crate::vm::bytevm::live_result;
+#[cfg(not(verus_keep_ghost))]
+use crate::vm::coroutine::Activation;
+#[cfg(not(verus_keep_ghost))]
+use crate::vm::coroutine::Stack;
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub(crate) enum Failure {
+    Runtime,
+    Memory,
+    // After lua_resume the API stack owns the ordinary error object.
+    // The host can pop it or supply a replacement before either close.
+    #[cfg(any(verus_keep_ghost, feature = "c-host"))]
+    Exposed,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub(crate) enum State {
+    New(Value),
+    Active,
+    Suspended(Stack),
+    Failed(Stack, Value, Failure),
+    Dead,
+}
+
+// Take the parked frames of a thread that can run. A refusal must leave
+// the state alone, since a failed thread still owns its close list.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures match *old(state) {
+        State::New(target) => *final(state) is Active && out.is_some()
+            && out.unwrap().0@.len()==0 && out.unwrap().1==ByteExit::TailCall(target,args),
+        State::Suspended(stack) => *final(state) is Active && out.is_some()
+            && out.unwrap().0==stack && out.unwrap().1==ByteExit::Return(args),
+        _ => out.is_none() && *final(state)==*old(state),
+    },
+))]
+pub(crate) fn begin_resume(state: &mut State, args: Values) -> Option<(Stack, ByteExit)> {
+    if !matches!(state, State::New(_) | State::Suspended(_)) {
+        return None;
+    }
+    let mut parked = State::Active;
+    std::mem::swap(state, &mut parked);
+    match parked {
+        State::New(target) => Some((Vec::new(), ByteExit::TailCall(target, args))),
+        State::Suspended(stack) => Some((stack, ByteExit::Return(args))),
+        _ => None,
+    }
+}
+
+// Take the frames of a thread to reset, with the error they failed with.
+// lua_close starts with LUA_OK even for an errored main thread.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures
+        *final(state) is Active,
+        out.is_none()==(*old(state) is Active),
+        match *old(state) {
+            State::Suspended(stack) => out==Some((stack,None::<Value>)),
+            State::Failed(stack,error,_) =>
+                out==Some((stack,if shutdown {None} else {Some(error)})),
+            State::Active => true,
+            _ => out.unwrap().0@.len()==0 && out.unwrap().1.is_none(),
+        },
+))]
+pub(crate) fn begin_close(state: &mut State, shutdown: bool) -> Option<(Stack, Option<Value>)> {
+    if matches!(state, State::Active) {
+        return None;
+    }
+    let mut parked = State::Active;
+    std::mem::swap(state, &mut parked);
+    Some(match parked {
+        State::Suspended(stack) => (stack, None),
+        State::Failed(stack, error, _) => (stack, if shutdown { None } else { Some(error) }),
+        _ => (Vec::new(), None),
+    })
+}
+
+// Frames that left the native stack are recorded innermost first.
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    ensures final(stack)@==old(stack)@+frames@.reverse(),
+))]
+pub(crate) fn rejoin_unwound(stack: &mut Stack, mut frames: Stack) {
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost whole=stack@+frames@.reverse(); }
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant stack@+frames@.reverse()=~=whole,
+        ensures frames@.len()==0,
+        decreases frames.len(),
+    ))]
+    while let Some(frame) = frames.pop() {
+        stack.push(frame);
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(stack@=~=whole); }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub(crate) enum Unwound {
+    Closer(Value),
+    Frame(Activation),
+}
+
+// Consume one close registration or one frame above the floor. A frame
+// leaves only after its last registration.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures
+        out.is_none()==(old(stack).len()<=floor),
+        out.is_none() ==> final(stack)@==old(stack)@,
+        out.is_some() ==> unwound(old(stack)@,final(stack)@,out.unwrap()),
+))]
+pub(crate) fn unwind_step(stack: &mut Stack, floor: usize) -> Option<Unwound> {
+    if stack.len() <= floor {
+        return None;
+    }
+    let closer = match stack.last_mut() {
+        Some(Activation::Lua(frame)) => frame.next_closer(),
+        Some(Activation::Closers(slots)) => slots.pop().as_ref().map(live_result),
+        _ => None,
+    };
+    if let Some(value) = closer {
+        #[cfg(verus_keep_ghost)]
+        proof! { consumed(old(stack)@,stack@,value); }
+        return Some(Unwound::Closer(value));
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! { kept(old(stack)@,stack@); }
+    Some(Unwound::Frame(stack.pop()?))
+}
+
+// The caught error returns through pcall's own frame. A host boundary
+// has no such frame.
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    requires old(stack).len()>0,
+    ensures final(stack)@==if base.is_some() {
+        old(stack)@.drop_last()
+    } else {
+        old(stack)@.drop_last().push(Activation::Forward)
+    },
+))]
+pub(crate) fn leave_boundary(stack: &mut Stack, base: Option<usize>) {
+    stack.pop();
+    if base.is_none() {
+        stack.push(Activation::Forward);
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out==guards(acts(stack@)), out<=stack.len(),
+))]
+pub(crate) fn protected_count(stack: &[Activation]) -> usize {
+    let mut i = 0;
+    let mut count = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant count<=i<=stack.len(), count==guards(acts(stack@.take(i as int))),
+        decreases stack.len()-i,
+    ))]
+    while i < stack.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! { guards_step(stack@,i as int); }
+        if matches!(stack[i], Activation::Protected(..)) {
+            count += 1;
+        }
+        i += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(stack@.take(i as int)=~=stack@); }
+    count
+}
