@@ -146,13 +146,6 @@ if __name__ == "__main__":
         profile(tool, "pgo-unwind", {"PANIC": "unwind", "LTO": "fat"}, pgo=True)
         sys.exit(0)
     profile(tool, "control", {})
-    # Change only the linker grouping of LLVM's function sections. Older
-    # mold releases do not advertise this flag, so omit only this probe.
-    help_text = subprocess.check_output(["mold", "--help"], text=True)
-    if "keep-text-section-prefix" in help_text:
-        profile(tool, "split-text", {}, ("-Wl,-z,keep-text-section-prefix",))
-    else:
-        print("Diagnostic split-text unavailable on this mold version")
     profile(tool, "full-lto", {"LTO": "fat"})
     profile(tool, "compact", {"OPT_LEVEL": "s", "LTO": "fat"})
     profile(tool, "compact-icf", {"OPT_LEVEL": "s", "LTO": "fat"},

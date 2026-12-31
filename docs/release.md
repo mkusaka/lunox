@@ -233,6 +233,11 @@ ours and stays supported. The two differ as follows:
 - A native stack overflow ends with SIGSEGV at the guard page, as in C Lua.
   The plain binary prints a message and aborts.
 
+The script also groups the functions in `scripts/startup-functions.txt`,
+so that starting a VM maps fewer code pages. `scripts/startup-functions.sh`
+regenerates that list with valgrind from a one-line script and its reloaded
+chunk. An outdated list costs startup time only.
+
 `python3 scripts/entry_cases.py --plain PATH` compares both with C Lua.
 
 The executable uses PIE, packed relative relocations and GCC's compiler
