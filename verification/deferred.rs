@@ -1992,7 +1992,7 @@ verus! {
 
     // BEGIN RECYCLE
     // fn alloc(&mut self) -> usize {
-    //     if let Some(id) = self.free_tables.pop() {
+    //     if let Some(id) = take_slot(&mut self.free_tables) {
     //         if id <= Builtin::Os.id() {
     //             self.original_libraries = false;
     //         }

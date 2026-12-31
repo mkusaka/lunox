@@ -2,7 +2,7 @@
 #[cfg(verus_keep_ghost)]
 use super::*;
 #[cfg(not(verus_keep_ghost))]
-use crate::collectable::{Cells, Collectable, Finalizing, Marks, Rows, ThreadParts};
+use crate::collectable::{Cells, Collectable, Finalizing, Marks, Rows, Sweeping, ThreadParts};
 #[cfg(not(verus_keep_ghost))]
 use crate::kernels::edges::{Object, Target, endpoint_live, entry_edges};
 #[cfg(not(verus_keep_ghost))]
@@ -585,6 +585,70 @@ pub(crate) fn sweep_list_dense<M: Marks>(
         }
         i += 1;
     }
+}
+
+/// Releases objects from the back of the sweep list while budget remains.
+#[inline]
+#[allow(clippy::while_let_loop)]
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    ensures
+        final(heap).waiting().len()<=old(heap).waiting().len(),
+        final(heap).waiting()==old(heap).waiting().take(final(heap).waiting().len() as int),
+        released(old(heap),final(heap),final(heap).waiting().len() as int),
+        budget>0 && old(heap).waiting().len()>0
+            ==> final(heap).waiting().len()<old(heap).waiting().len(),
+))]
+pub(crate) fn sweep_slice<H: Sweeping>(heap: &mut H, budget: usize, charge_fields: bool) {
+    let mut remaining = budget;
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        let ghost start = heap.waiting();
+        let ghost before = *heap;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(start.take(start.len() as int) =~= start);
+        nothing_released(heap, start.len() as int);
+    }
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            start==before.waiting(),
+            heap.waiting().len()<=start.len(),
+            heap.waiting()==start.take(heap.waiting().len() as int),
+            released(&before,heap,heap.waiting().len() as int),
+            heap.waiting().len()==start.len() ==> remaining==budget,
+        ensures remaining==0 || heap.waiting().len()==0,
+        decreases heap.waiting().len(),
+    ))]
+    while remaining != 0 {
+        #[cfg(verus_keep_ghost)]
+        proof_decl! { let ghost prior = *heap; }
+        let Some(object) = heap.next_victim() else {
+            break;
+        };
+        remaining -= 1;
+        let fields = heap.release(object);
+        if charge_fields {
+            remaining = remaining.saturating_sub(fields);
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let n = heap.waiting().len() as int;
+            assert(heap.waiting() =~= start.take(n));
+            one_released(&before, &prior, heap, object);
+        }
+    }
+}
+
+/// The slot an allocation reuses.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures
+        old(free)@.len()==0 ==> out is None && final(free)@==old(free)@,
+        old(free)@.len()>0 ==> out==Some(old(free)@.last()) && final(free)@==old(free)@.drop_last(),
+))]
+pub(crate) fn take_slot(free: &mut Vec<usize>) -> Option<usize> {
+    free.pop()
 }
 
 /// The sweep list otherwise: the free slots join the marks.

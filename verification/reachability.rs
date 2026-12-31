@@ -137,6 +137,225 @@ trait ThreadParts {
                 == (old(self).visited().contains(x) || old(self).holds(part).contains(x));
 }
 
+trait Sweeping: Sized {
+    // The sweep list and the two free lists.
+    spec fn waiting(&self) -> Seq<Object>;
+    spec fn free_tables(&self) -> Seq<usize>;
+    spec fn free_functions(&self) -> Seq<usize>;
+    fn next_victim(&mut self) -> (out:Option<Object>)
+        ensures
+            final(self).free_tables()==old(self).free_tables(),
+            final(self).free_functions()==old(self).free_functions(),
+            match out {
+                Some(x) => old(self).waiting().len()>0 && x==old(self).waiting().last()
+                    && final(self).waiting()==old(self).waiting().drop_last(),
+                None => old(self).waiting().len()==0 && final(self).waiting()==old(self).waiting(),
+            };
+    fn release(&mut self,object:Object) -> (fields:usize)
+        ensures
+            final(self).waiting()==old(self).waiting(),
+            final(self).free_tables()==match object {
+                Object::Table(id) => old(self).free_tables().push(id),
+                _ => old(self).free_tables(),
+            },
+            final(self).free_functions()==match object {
+                Object::Function(id) => old(self).free_functions().push(id),
+                _ => old(self).free_functions(),
+            };
+}
+
+// The free lists after the entries from `from` on left the sweep list.
+spec fn tables_after(free:Seq<usize>,work:Seq<Object>,from:int) -> Seq<usize>
+    decreases work.len()-from,
+{
+    if from<0 || from>=work.len() { free }
+    else {
+        let prior=tables_after(free,work,from+1);
+        match work[from] { Object::Table(id) => prior.push(id), _ => prior }
+    }
+}
+
+spec fn functions_after(free:Seq<usize>,work:Seq<Object>,from:int) -> Seq<usize>
+    decreases work.len()-from,
+{
+    if from<0 || from>=work.len() { free }
+    else {
+        let prior=functions_after(free,work,from+1);
+        match work[from] { Object::Function(id) => prior.push(id), _ => prior }
+    }
+}
+
+// Exactly the entries from `left` on were released, last first.
+spec fn released<H:Sweeping>(before:&H,after:&H,left:int) -> bool {
+    &&& after.free_tables()==tables_after(before.free_tables(),before.waiting(),left)
+    &&& after.free_functions()==functions_after(before.free_functions(),before.waiting(),left)
+}
+
+proof fn nothing_released<H:Sweeping>(h:&H,n:int)
+    requires n==h.waiting().len(),
+    ensures released(h,h,n),
+{
+}
+
+proof fn one_released<H:Sweeping>(before:&H,prior:&H,after:&H,object:Object)
+    requires
+        prior.waiting().len()>0, prior.waiting().len()<=before.waiting().len(),
+        prior.waiting()==before.waiting().take(prior.waiting().len() as int),
+        released(before,prior,prior.waiting().len() as int),
+        object==prior.waiting().last(),
+        after.waiting()==prior.waiting().drop_last(),
+        after.free_tables()==match object {
+            Object::Table(id) => prior.free_tables().push(id),
+            _ => prior.free_tables(),
+        },
+        after.free_functions()==match object {
+            Object::Function(id) => prior.free_functions().push(id),
+            _ => prior.free_functions(),
+        },
+    ensures released(before,after,after.waiting().len() as int),
+{
+    let n=after.waiting().len() as int;
+    assert(before.waiting()[n]==object);
+}
+
+// No slot is both waiting and free, and none waits twice.
+spec fn apart(work:Seq<Object>,tables:Seq<usize>,functions:Seq<usize>) -> bool {
+    &&& work.no_duplicates()
+    &&& forall |i:int| 0<=i<work.len() ==> match #[trigger] work[i] {
+            Object::Table(id) => !tables.contains(id),
+            Object::Function(id) => !functions.contains(id),
+            _ => true,
+        }
+}
+
+proof fn pushed_member(s:Seq<usize>,id:usize)
+    ensures forall |x:usize| #[trigger] s.push(id).contains(x) == (s.contains(x) || x==id),
+{
+    assert forall |x:usize| #[trigger] s.push(id).contains(x) == (s.contains(x) || x==id) by {
+        let q=s.push(id);
+        if s.contains(x) {
+            let j=s.index_of(x);
+            assert(q[j]==x);
+        }
+        assert(q[s.len() as int]==id);
+        if q.contains(x) && x!=id {
+            let j=q.index_of(x);
+            assert(s[j]==x);
+        }
+    }
+}
+
+// A slice keeps the two lists apart and releases only what waited.
+proof fn sweep_apart(work:Seq<Object>,tables:Seq<usize>,functions:Seq<usize>,left:int)
+    requires apart(work,tables,functions), 0<=left<=work.len(),
+    ensures
+        apart(work.take(left),tables_after(tables,work,left),functions_after(functions,work,left)),
+        forall |id:usize| #[trigger] tables_after(tables,work,left).contains(id)
+            ==> tables.contains(id) || work.skip(left).contains(Object::Table(id)),
+        forall |id:usize| #[trigger] functions_after(functions,work,left).contains(id)
+            ==> functions.contains(id) || work.skip(left).contains(Object::Function(id)),
+    decreases work.len()-left,
+{
+    if left==work.len() {
+        assert(work.take(left) =~= work);
+        return;
+    }
+    sweep_apart(work,tables,functions,left+1);
+    let next=tables_after(tables,work,left+1);
+    let other=functions_after(functions,work,left+1);
+    let tail=work.skip(left+1);
+    assert(tail =~= work.skip(left).skip(1));
+    assert forall |x:Object| #[trigger] tail.contains(x) implies work.skip(left).contains(x) by {
+        let j=tail.index_of(x);
+        assert(work.skip(left)[j+1]==x);
+    }
+    assert(work.skip(left)[0]==work[left]);
+    match work[left] {
+        Object::Table(id) => { pushed_member(next,id); }
+        Object::Function(id) => { pushed_member(other,id); }
+        _ => {}
+    }
+    let kept=work.take(left);
+    assert forall |i:int| 0<=i<kept.len() implies match #[trigger] kept[i] {
+        Object::Table(id) => !tables_after(tables,work,left).contains(id),
+        Object::Function(id) => !functions_after(functions,work,left).contains(id),
+        _ => true,
+    } by {
+        assert(work.take(left+1)[i]==kept[i]);
+        assert(work[i]!=work[left]);
+    }
+    assert forall |i:int,j:int| 0<=i<kept.len() && 0<=j<kept.len() && i!=j
+        implies kept[i]!=kept[j] by { assert(work[i]!=work[j]); }
+}
+
+// The slot an allocation takes between two slices, from a free list or by
+// growing an arena, does not wait to be swept, and the lists stay apart.
+proof fn reused_kept(work:Seq<Object>,tables:Seq<usize>,functions:Seq<usize>)
+    requires apart(work,tables,functions),
+    ensures
+        tables.len()>0 ==> !work.contains(Object::Table(tables.last()))
+            && apart(work,tables.drop_last(),functions),
+        functions.len()>0 ==> !work.contains(Object::Function(functions.last()))
+            && apart(work,tables,functions.drop_last()),
+{
+    if tables.len()>0 {
+        let id=tables.last();
+        assert(tables[tables.len()-1]==id);
+        if work.contains(Object::Table(id)) {
+            let i=work.index_of(Object::Table(id));
+            assert(work[i]==Object::Table(id));
+        }
+        assert forall |x:usize| tables.drop_last().contains(x) implies #[trigger] tables.contains(x) by {
+            let j=tables.drop_last().index_of(x);
+            assert(tables[j]==x);
+        }
+    }
+    if functions.len()>0 {
+        let id=functions.last();
+        assert(functions[functions.len()-1]==id);
+        if work.contains(Object::Function(id)) {
+            let i=work.index_of(Object::Function(id));
+            assert(work[i]==Object::Function(id));
+        }
+        assert forall |x:usize| functions.drop_last().contains(x) implies #[trigger] functions.contains(x) by {
+            let j=functions.drop_last().index_of(x);
+            assert(functions[j]==x);
+        }
+    }
+}
+
+// The list that either builder makes on an empty one is apart from the
+// free lists.
+proof fn listed_apart(tables:usize,arena:usize,free_tables:Seq<usize>,free_functions:Seq<usize>,
+                      marks:Set<Object>)
+    requires tables<=arena,
+    ensures apart(victims(tables,excluded(free_tables,free_functions,Seq::empty()).union(marks),
+                          arena as int),
+                  free_tables,free_functions),
+{
+    let out=excluded(free_tables,free_functions,Seq::empty()).union(marks);
+    let work=victims(tables,out,arena as int);
+    victims_exact(tables,out,arena as int);
+    assert forall |i:int| 0<=i<work.len() implies match #[trigger] work[i] {
+        Object::Table(id) => !free_tables.contains(id),
+        Object::Function(id) => !free_functions.contains(id),
+        _ => true,
+    } by {
+        assert(work.contains(work[i]));
+        match work[i] {
+            Object::Table(id) => if free_tables.contains(id) {
+                assert(free_tables.to_set().contains(id));
+                assert(out.contains(work[i]));
+            }
+            Object::Function(id) => if free_functions.contains(id) {
+                assert(free_functions.to_set().contains(id));
+                assert(out.contains(work[i]));
+            }
+            _ => {}
+        }
+    }
+}
+
 proof fn rows_step(weak:(bool,bool),rows:Seq<Row>,marked:Set<Object>,n:int)
     requires 0<=n<rows.len(),
     ensures

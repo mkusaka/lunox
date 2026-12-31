@@ -1,6 +1,6 @@
 //! Atomic graph tracing and incremental sweep from live VM roots.
 use super::{Key, Lua, Slot, TableSlot, Value};
-use crate::collectable::{Cells, Collectable, Finalizing, Marks, Rows};
+use crate::collectable::{Cells, Collectable, Finalizing, Marks, Rows, Sweeping};
 #[cfg(any(feature = "c-host", test))]
 use crate::kernels::bitmap::all_sweeps;
 #[cfg(any(feature = "c-host", kani))]
@@ -24,7 +24,7 @@ use crate::kernels::host_budget::{callback_starts, sweep_batches, sweep_pause};
 use crate::kernels::queue::pop_mark;
 use crate::kernels::reachability::{
     Lane, admit_function, admit_rows, collect, propagate, run_batch, seed, survives,
-    sweep_list_dense, sweep_list_sparse,
+    sweep_list_dense, sweep_list_sparse, sweep_slice,
 };
 use crate::kernels::string_batch::{charge_count, percent_ceiling, step_quota};
 use std::borrow::Cow;
@@ -2112,51 +2112,56 @@ impl Lua {
         self.sweep_objects(remaining, true);
     }
 
-    fn sweep_objects(&mut self, mut remaining: usize, charge_fields: bool) {
-        while remaining != 0 {
-            let Some(obj) = self.collector.work.pop() else {
-                break;
-            };
-            remaining -= 1;
-            #[cfg(feature = "c-host")]
-            if let Some(peer) = &mut self.peer {
-                peer.forget_identity(obj);
-            }
-            match obj {
-                Object::Table(id) => {
-                    if charge_fields {
-                        remaining = remaining.saturating_sub(self.tables[id].len());
-                    }
-                    self.tables[id].clear();
-                    self.metatables.remove(&id);
-                    if let Some(test) = &mut self.test_heap {
-                        test.forget(id);
-                    }
-                    #[cfg(feature = "c-host")]
-                    if let Some(peer) = &mut self.peer
-                        && let Some((handle, _, _)) = peer.objects.remove(&id)
-                    {
-                        peer.disposed
-                            .push(handle.wire(super::host_lifetime::Kind::Userdata));
-                    }
-                    self.readers.remove(id);
-                    self.free_tables.push(id);
-                }
-                Object::Function(id) => {
-                    self.callbacks.remove(&id);
-                    self.callback_slots.remove(&id);
-                    self.api_closures.remove(&id);
-                    self.threads.forget_wrapper(id);
-                    self.byte_functions.remove(&id);
-                    self.upvalue_ids.joined.remove(&id);
-                    self.free_functions.push(id);
-                }
-                Object::Thread(_) => {} // detached atomically during marking
-            }
-        }
+    fn sweep_objects(&mut self, remaining: usize, charge_fields: bool) {
+        sweep_slice(self, remaining, charge_fields);
         #[cfg(feature = "c-host")]
         if let Some(peer) = &mut self.peer {
             peer.swept = true;
+        }
+    }
+}
+
+impl Sweeping for Lua {
+    #[inline]
+    fn next_victim(&mut self) -> Option<Object> {
+        self.collector.work.pop()
+    }
+
+    fn release(&mut self, obj: Object) -> usize {
+        #[cfg(feature = "c-host")]
+        if let Some(peer) = &mut self.peer {
+            peer.forget_identity(obj);
+        }
+        match obj {
+            Object::Table(id) => {
+                let fields = self.tables[id].len();
+                self.tables[id].clear();
+                self.metatables.remove(&id);
+                if let Some(test) = &mut self.test_heap {
+                    test.forget(id);
+                }
+                #[cfg(feature = "c-host")]
+                if let Some(peer) = &mut self.peer
+                    && let Some((handle, _, _)) = peer.objects.remove(&id)
+                {
+                    peer.disposed
+                        .push(handle.wire(super::host_lifetime::Kind::Userdata));
+                }
+                self.readers.remove(id);
+                self.free_tables.push(id);
+                fields
+            }
+            Object::Function(id) => {
+                self.callbacks.remove(&id);
+                self.callback_slots.remove(&id);
+                self.api_closures.remove(&id);
+                self.threads.forget_wrapper(id);
+                self.byte_functions.remove(&id);
+                self.upvalue_ids.joined.remove(&id);
+                self.free_functions.push(id);
+                0
+            }
+            Object::Thread(_) => 0, // detached atomically during marking
         }
     }
 }

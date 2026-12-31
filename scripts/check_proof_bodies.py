@@ -3214,53 +3214,59 @@ impl HostStrings {
         self.sweep_objects(remaining, true);
     }
 
-    fn sweep_objects(&mut self, mut remaining: usize, charge_fields: bool) {
-        while remaining != 0 {
-            let Some(obj) = self.collector.work.pop() else {
-                break;
-            };
-            remaining -= 1;
-            #[cfg(feature = "c-host")]
-            if let Some(peer) = &mut self.peer {
-                peer.forget_identity(obj);
-            }
-            match obj {
-                Object::Table(id) => {
-                    if charge_fields {
-                        remaining = remaining.saturating_sub(self.tables[id].len());
-                    }
-                    self.tables[id].clear();
-                    self.metatables.remove(&id);
-                    if let Some(test) = &mut self.test_heap {
-                        test.forget(id);
-                    }
-                    #[cfg(feature = "c-host")]
-                    if let Some(peer) = &mut self.peer
-                        && let Some((handle, _, _)) = peer.objects.remove(&id)
-                    {
-                        peer.disposed
-                            .push(handle.wire(super::host_lifetime::Kind::Userdata));
-                    }
-                    self.readers.remove(id);
-                    self.free_tables.push(id);
-                }
-                Object::Function(id) => {
-                    self.callbacks.remove(&id);
-                    self.callback_slots.remove(&id);
-                    self.api_closures.remove(&id);
-                    self.threads.forget_wrapper(id);
-                    self.byte_functions.remove(&id);
-                    self.upvalue_ids.joined.remove(&id);
-                    self.free_functions.push(id);
-                }
-                Object::Thread(_) => {} // detached atomically during marking
-            }
-        }
+    fn sweep_objects(&mut self, remaining: usize, charge_fields: bool) {
+        sweep_slice(self, remaining, charge_fields);
         #[cfg(feature = "c-host")]
         if let Some(peer) = &mut self.peer {
             peer.swept = true;
         }
-    }"""
+    }
+}
+
+impl Sweeping for Lua {
+    #[inline]
+    fn next_victim(&mut self) -> Option<Object> {
+        self.collector.work.pop()
+    }
+
+    fn release(&mut self, obj: Object) -> usize {
+        #[cfg(feature = "c-host")]
+        if let Some(peer) = &mut self.peer {
+            peer.forget_identity(obj);
+        }
+        match obj {
+            Object::Table(id) => {
+                let fields = self.tables[id].len();
+                self.tables[id].clear();
+                self.metatables.remove(&id);
+                if let Some(test) = &mut self.test_heap {
+                    test.forget(id);
+                }
+                #[cfg(feature = "c-host")]
+                if let Some(peer) = &mut self.peer
+                    && let Some((handle, _, _)) = peer.objects.remove(&id)
+                {
+                    peer.disposed
+                        .push(handle.wire(super::host_lifetime::Kind::Userdata));
+                }
+                self.readers.remove(id);
+                self.free_tables.push(id);
+                fields
+            }
+            Object::Function(id) => {
+                self.callbacks.remove(&id);
+                self.callback_slots.remove(&id);
+                self.api_closures.remove(&id);
+                self.threads.forget_wrapper(id);
+                self.byte_functions.remove(&id);
+                self.upvalue_ids.joined.remove(&id);
+                self.free_functions.push(id);
+                0
+            }
+            Object::Thread(_) => 0, // detached atomically during marking
+        }
+    }
+}"""
         collect = """        self.sweep(usize::MAX);
         self.collector.debt = 0;
         self.mark_live(true);
@@ -3285,7 +3291,7 @@ impl HostStrings {
             raise ValueError("review sweep length and empty table projection")
         vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
         table_alloc = """    fn alloc(&mut self) -> usize {
-        if let Some(id) = self.free_tables.pop() {
+        if let Some(id) = take_slot(&mut self.free_tables) {
             if id <= Builtin::Os.id() {
                 self.original_libraries = false;
             }
@@ -3296,7 +3302,7 @@ impl HostStrings {
         id
     }"""
         function_alloc = """    fn alloc_function(&mut self) -> usize {
-        self.free_functions.pop().unwrap_or_else(|| {
+        take_slot(&mut self.free_functions).unwrap_or_else(|| {
             self.functions += 1;
             self.functions - 1
         })
@@ -6129,7 +6135,7 @@ let method = method?;
                 or definition.count("directory: native_directory(FIELDS, $module.len() + 1),") != 1
                 or vm.count("original_libraries: true,") != 1
                 or vm.count("table.install_natives(LIBRARY.name.len() + 1, LIBRARY.fields);") != 1
-                or vm.count("self.free_tables.pop()") != 1):
+                or vm.count("take_slot(&mut self.free_tables)") != 1):
             raise ValueError("review deferred module initialization and slot reuse")
         for slot, group in modules:
             _, *fields = re.findall(r'"([^"]+)"', group)
@@ -6956,7 +6962,7 @@ fn publish_integer(cell: &Slot, value: i64) {
             raise ValueError("review table string occurrences and count conversion")
         if gc.count(header) != 1 or gc.count(replace_header) != 1 or storage.count(capacity) != 1:
             raise ValueError("review template and userdata table header deductions")
-        sweep = gc.split("    fn sweep_objects(&mut self,", 1)[1].split("\n    }", 1)[0]
+        sweep = gc.split("    fn release(&mut self, obj: Object)", 1)[1].split("\n    }", 1)[0]
         detach = verus.split("    fn detach(&mut self,obj:Object)", 1)[1].split("\n    }", 1)[0]
         pattern = (r"(?m)^ *(Object::(?:Table|Function)\(id\) => \{|"
                    r"self\.(?:metatables|callbacks|callback_slots|api_closures|byte_functions|joined|threads|readers)"

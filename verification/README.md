@@ -5176,12 +5176,21 @@ clearing remain, which only retains more.
 `Trace` builds the sweep list with `sweep_list_dense` when more than 512
 slots are free and with `sweep_list_sparse` otherwise. Both append to the
 work list exactly the slots that are neither marked nor free, in slot
-order. `victims_exact` shows that each appears once. That a slot handed
-out again between two slices is not freed follows from this and from the
-model of slicing and allocation in `verification/bitmap.rs`
-(`sweep_slice`, `reuse_during_sweep`), not from the runtime loop.
-Assumed: the work list is empty when a mark starts, the free lists and the
-marks lie inside the arenas and `next_mark` yields each mark.
+order. `victims_exact` shows that each appears once and `listed_apart` that
+no listed slot is also free.
+
+The runtime releases that list in slices through `sweep_slice`, which
+releases exactly a suffix of it, last entry first, and makes progress on a
+positive budget. Allocations take free slots through `take_slot`.
+`sweep_apart` shows that a slice keeps the waiting and free slots apart and
+`reused_kept` that a slot taken from a free list is not waiting, so no
+later slice frees it. A slot made by growing an arena lies past every
+listed one. Assumed: the work list is empty when a mark starts, the free
+lists and the marks lie inside the arenas, `next_mark` yields each mark,
+`next_victim` pops the work list and `release` moves its object to the free
+list of its kind without touching the work list. The C host also moves a
+dead suffix to the end of the list before the first slice. That reordering
+and the drain before a mode switch are not proved.
 
 `finalize` calls its batch through `run_batch`. The registrations run
 from the back of the batch, which is reverse registration order, once

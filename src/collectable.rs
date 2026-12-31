@@ -18,6 +18,14 @@ pub(crate) trait ThreadParts {
     fn part(&mut self, part: ThreadPart);
 }
 
+/// The sweep list and the free lists as one slice of the sweep uses them.
+pub(crate) trait Sweeping {
+    fn next_victim(&mut self) -> Option<Object>;
+    /// Drops what one object owns and makes its slot reusable. Returns the
+    /// number of fields it had.
+    fn release(&mut self, object: Object) -> usize;
+}
+
 /// The marked objects, in whatever order the set yields them.
 pub(crate) trait Marks {
     fn next_mark(&mut self) -> Option<Object>;
