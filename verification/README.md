@@ -2348,12 +2348,25 @@ floats, metamethods, errors, varargs, constructors, concatenation, calls,
 closures and the hidden vararg table. It is also undefined for a key whose
 result `retarget` moves after a captured table was loaded.
 
-The unit declares its own `Generator`. The contracts of its helper methods
-(code append, jump patching, constant interning, name lookup, numeric
-folding, line records, calls, constructors and closures) are obligations
-on the methods in `codegen.rs`. They are not checked against them. The
-checker pins the text of instruction emission, jump patching, constant
-loads and folding. The others rest on tests.
+The helper methods of `Generator` that append words, patch jumps, grow the
+frame, intern literals, resolve names and move a pending result are the
+kernel [emitter.rs](../src/kernels/emitter.rs), checked by
+[its contracts](fragments/emitter.rs). The proof of `retarget` covers the
+edit of the word, not the simulation of the moved result.
+
+These stay trusted:
+
+- the std contracts given to `f64::to_bits` and `<[T]>::to_vec`;
+- a stand-in `HashMap`, so the derived equality and hash of `Literal` are
+  taken to compare contents;
+- the proof's `Op` and `abc_op`. A constant assertion ties the opcode
+  numbers to the production table, and the checker pins `abc_op`;
+- `folded_number`, and `small_float`, which holds the range, fraction and
+  negative zero tests of float operands and rests on tests alone;
+- `begin_locals` and `move_to_line`, which write debug records outside the
+  observed state;
+- the calls, constructors, concatenations, closures and varargs, which only
+  promise to append code in the same scope.
 
 ### Statement lowering
 
