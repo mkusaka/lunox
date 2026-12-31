@@ -93,9 +93,6 @@ SHARED = [
     ("gc", "queue", "pop_mark"),
     ("gc", "queue", "defer_value"),
     ("bytevm", "concat", "concat_window"),
-    ("compiler", "assignment", "integer_key"),
-    ("codegen", "assignment", "adjusted_arity"),
-    ("codegen", "assignment", "rewrite_conflict"),
     ("compiler", "prototype", "list_field"),
     ("compiler", "prototype", "binding_space"),
     ("compiler", "prototype", "parser_advance"),
@@ -3917,110 +3914,12 @@ impl HostStrings {
         if len(methods) != 1:
             raise ValueError("expected a single direct captures method")
         rust = dedent(methods[0])
-    if name == "rewrite_conflict":
-        dispatch = """        let (opcode, src) = match target {
-            Place::Local(reg) => (Op::Move, reg),
-            Place::Upvalue(id) => (Op::Getupval, id),
-            _ => return Ok(()),
-        };
-        let mut save = false;
-        for earlier in places {
-            save |= rewrite_conflict(earlier, target, *next);
-        }
-        if save {
-            self.register(*next)?;
-            self.emit(opcode, *next, src, 0)?;
-            *next += 1;
-        }"""
-        bytevm = (ROOT / "src/bytevm.rs").read_text(encoding="utf8")
-        capture = """                Opcode::Getupval => {
-                    let value = self.live_upvalue(r, b)?.borrow().clone();
-                    r.write(a, value)?;
-                }"""
-        if (rust.count(dispatch) != 1
-                or rust.count("self.emit_k(op, a, b, c, false)") != 1
-                or rust.count("frame_size(self.proto.max_stack, dest)") != 1
-                or bytevm.count(capture) != 1
-                or bytevm.count("Opcode::Move => r.write(a, r.read(b)?)?,") != 1):
-            raise ValueError("review shared assignment temporary emission and dispatch")
-    if name == "adjusted_arity":
-        emitter = "".join(rust.split())
+    if name == "metamethod_site":
         registers = "".join((ROOT / "src/bytevm.rs").read_text().split())
         if (registers.count("r.evaluate_visible(operation,Destination::Register(a),&mutself.debug_state,)?") != 2
                 or registers.count("let(pc,limit)=metamethod_site(self.pc,usize::from(self.function.proto.max_stack),pair);") != 1
-                or registers.count("r.evaluate_visible(operation,Destination::Discard,&mutself.debug_state)?") != 1
-                or emitter.count("letarity=adjusted_arity(count,i).ok_or(") != 1
-                or emitter.count("ifself.multiple(expr,base+i,arity)?{returnOk(());}") != 1
-                or emitter.count("self.adjust(values,next,places.len())?;") != 1
-                or emitter.count("for(i,&place)inplaces.iter().enumerate().rev(){") != 2
-                or emitter.count("letvalue=next+i;self.store(place,value)?;") != 1
-                or emitter.count("self.emit(Op::Loadnil,base+exprs.len(),count-exprs.len()-1,0)?;") != 1):
-            raise ValueError("review fixed arity, nil fill or reverse assignment stores")
-    if name == "integer_key":
-        emitter = "".join((ROOT / "src/codegen.rs").read_text().split())
-        chunk = "".join((ROOT / "src/chunk.rs").read_text().split())
-        parser = "".join(rust.split())
-        if (chunk.count("constMAX_SHORT_STRING:usize=40;") != 1
-                or parser.count("matchself.numeric_constant()?{crate::Value::Int(i)=>integer_key(i),_=>None,}") != 1
-                or emitter.count("ifletSome(index)=key.immediate_key(){") != 1
-                or emitter.count("key.immediate_key().map(|i|(Op::Seti,usize::from(i)))") != 1
-                or emitter.count("letliterals=self.literals.get_or_insert_with(||{") != 1
-                or emitter.count("index.insert(Literal::from(v),i);") != 1
-                or emitter.count("*literals.entry(key).or_insert_with(||") != 1
-                or emitter.count("iflen<=crate::chunk::MAX_SHORT_STRING&&short_constant(k){") != 1
-                or emitter.count("ifkey.deferred_key(){") != 1
-                or emitter.count("ifletExpr::Var(name)=expr.fallthrough_operand()") != 1
-                or emitter.count("letkey=key.fallthrough_operand();ifletExpr::Bytes(bytes)=key{") != 1
-                or parser.count('key_falls_through(*op=="and",lhs.key_truth())') != 2
-                or parser.count("whileletSelf::Paren(inner)=expr{expr=inner;}") != 1
-                or emitter.count("letcheck=ifmatches!(place,Place::Index(..)){") != 1
-                or emitter.count("self.global(&names[i],&mutscratch)?.0") != 1
-                or emitter.count("self.read(temp,check)?;") != 1):
-            raise ValueError("review immediate keys, literal pools and global receiver temporaries")
-    if name == "rewrite_conflict":
-        deferred = """                    if key.deferred_key() {
-                        let reg = *next;
-                        self.register(reg)?;
-                        *next += 1;
-                        // Discharge variables before loading the table, but
-                        // place a relocatable result in the following slot.
-                        if matches!(key, Expr::Var(_)) {
-                            let key = self.operand(key, next)?;
-                            self.emit(Op::Getupval, reg, id, 0)?;
-                            return Ok(Place::Index(reg, key));
-                        }
-                        self.emit(Op::Getupval, reg, id, 0)?;
-                        return Ok(Place::Index(reg, self.operand(key, next)?));
-                    }
-                    let first = *next;
-                    let value = self.operand(key, next)?;
-                    let second = *next;
-                    self.register(second)?;
-                    *next += 1;
-                    // luaK_indexed places the table before a pending result.
-                    // Keep the operands and move only the destination.
-                    if Self::relocatable(key) {
-                        self.retarget(first, second)?;
-                        self.emit(Op::Getupval, first, id, 0)?;
-                        return Ok(Place::Index(first, second));
-                    }
-                    self.emit(Op::Getupval, second, id, 0)?;
-                    return Ok(Place::Index(second, value));"""
-        literal = """    pub(crate) fn deferred_key(&self) -> bool {
-        matches!(
-            self,
-            Self::Nil
-                | Self::Bool(_)
-                | Self::Int(_)
-                | Self::Float(_)
-                | Self::Bytes(_)
-                | Self::Var(_)
-        ) || matches!(self, Self::Unary("not", value) if value.key_truth().is_some())
-            || self.numeric_constant().is_some()
-    }"""
-        parser = (ROOT / "src/compiler.rs").read_text(encoding="utf8")
-        if (rust.count(deferred) != 1 or parser.count(literal) != 1):
-            raise ValueError("review indexed assignment conflict handling")
+                or registers.count("r.evaluate_visible(operation,Destination::Discard,&mutself.debug_state)?") != 1):
+            raise ValueError("review register metamethod destinations")
     if name == "upvalue_replacement":
         access = """            "debug.getupvalue" | "debug.setupvalue" => {
                 let replacement = if name == "debug.setupvalue" {
@@ -5713,6 +5612,18 @@ impl ProtectedHandler {
     if name == "constant_words":
         if rust.count("const SMALL: usize = 8;") != 1:
             raise ValueError("compiler inline literal capacity changed")
+        emitter = "".join(rust.split())
+        chunk = "".join((ROOT / "src/chunk.rs").read_text().split())
+        if (chunk.count("constMAX_SHORT_STRING:usize=40;") != 1
+                or emitter.count("frame_size(self.proto.max_stack,dest)") != 1
+                or emitter.count("immediate_key(key).map(|i|(Op::Seti,usize::from(i)))") != 1
+                or emitter.count("letliterals=self.literals.get_or_insert_with(||{") != 1
+                or emitter.count("index.insert(Literal::from(v),i);") != 1
+                or emitter.count("*literals.entry(key).or_insert_with(||") != 1
+                or emitter.count("letcheck=ifmatches!(place,Place::Index(..)){") != 1
+                or emitter.count("global(self,&names[i],&mutscratch)?.0") != 1
+                or emitter.count("read(self,temp,check)?;") != 1):
+            raise ValueError("review literal pools and global declarations")
     if name == "callback_target":
         resume = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
         direct = """            let thread = self.threads.current;
@@ -7996,11 +7907,8 @@ def check_register_fragment():
     order = re.findall(r"let original = \[(.*?)\];", helpers[0], re.S)
     events = ["+", "-", "*", "%", "^", "/", "//", "&", "|", "~", "<<", ">>"]
     codegen = (ROOT / "src/codegen.rs").read_text(encoding="utf8")
-    mapping = re.findall(r"^    fn arithmetic\(.*?^    \}", codegen, re.M | re.S)
-    expected = [f'            "{op}" => {event},' for event, op in enumerate(events, 6)]
-    if (len(mapping) != 1 or mapping[0].splitlines()[2:-3] != expected
-            or names[34:46] != ["Add", "Sub", "Mul", "Mod", "Pow", "Div",
-                                "Idiv", "Band", "Bor", "Bxor", "Shl", "Shr"]):
+    if names[34:46] != ["Add", "Sub", "Mul", "Mod", "Pow", "Div",
+                        "Idiv", "Band", "Bor", "Bxor", "Shl", "Shr"]:
         raise ValueError("compiler arithmetic event order changed")
     if (len(order) != 1 or re.findall(r'"([^"]+)"', order[0]) != events
             or helpers[0].count(".checked_sub(6)") != 1):
@@ -8660,73 +8568,16 @@ fn primitive_math_with_mul(
             or validate.count(errnnil_validate) != 1
             or validate.count("Loadi | Loadf | Loadfalse | Loadtrue | Tbc => reg(a)?,") != 1):
         raise ValueError("review register close admission and non-nil error dispatch")
-    scalar_emit = """    fn emit(&mut self, op: Op, a: usize, b: usize, c: usize) -> Result<()> {
+    scalar_emit = """    pub(crate) fn emit(&mut self, op: Op, a: usize, b: usize, c: usize) -> Result<()> {
         self.emit_k(op, a, b, c, false)
     }
 
-    fn emit_k(&mut self, op: Op, a: usize, b: usize, c: usize, k: bool) -> Result<()> {
+    pub(crate) fn emit_k(&mut self, op: Op, a: usize, b: usize, c: usize, k: bool) -> Result<()> {
         self.proto
             .code
             .push(Instruction::abc_op(op, byte(a)?, byte(b)?, byte(c)?, k).0);
         Ok(())
     }"""
-    scalar_operand = """    fn operand(&mut self, expr: &Expr, next: &mut usize) -> Result<usize> {
-        if let Expr::Var(name) = expr.fallthrough_operand()
-            && let Some(reg) = self.local(name)
-        {
-            return Ok(reg);
-        }
-        let reg = *next;
-        self.expr(expr, reg)?;
-        *next += 1;
-        Ok(reg)
-    }"""
-    scalar_truth = """    fn literal_truth(expr: &Expr) -> Option<bool> {
-        match expr {
-            Expr::Nil => Some(false),
-            Expr::Bool(b) => Some(*b),
-            Expr::Int(_) | Expr::Float(_) | Expr::Bytes(_) => Some(true),
-            Expr::Paren(inner) => Self::literal_truth(inner),
-            Expr::Unary("not", inner) => Some(!Self::literal_truth(inner)?),
-            _ => None,
-        }
-    }"""
-    scalar_not = """    fn logical_not(&mut self, expr: &Expr, dest: usize) -> Result<()> {
-        if let Some(b) = Self::literal_truth(expr) {
-            return self.emit(if b { Op::Loadfalse } else { Op::Loadtrue }, dest, 0, 0);
-        }
-        match expr.unparen() {
-            Expr::Binary(op @ ("and" | "or"), left, right, None) => {
-                self.logical_not(left, dest)?;
-                self.emit_k(Op::Test, dest, 0, 0, *op == "and")?;
-                let skip = self.reserve_jump()?;
-                self.logical_not(right, dest)?;
-                self.patch(skip)
-            }
-            Expr::Unary("not", inner)
-                if matches!(
-                    inner.unparen(),
-                    Expr::Binary("==" | "~=" | "<" | "<=" | ">" | ">=", ..)
-                ) =>
-            {
-                self.expr(inner, dest)
-            }
-            _ => {
-                let mut next = dest;
-                let source = self.operand(expr, &mut next)?;
-                self.emit(Op::Not, dest, source, 0)
-            }
-        }
-    }"""
-    scalar_literals = """        self.register(dest)?;
-        if matches!(expr, Expr::Unary(..) | Expr::Binary(..) | Expr::Chain(..))
-            && let Some(n) = Self::folded_number(expr)
-        {
-            return self.load(dest, n);
-        }
-        match expr {
-            Expr::Nil => self.emit(Op::Loadnil, dest, 0, 0),
-            Expr::Bool(b) => self.emit(if *b { Op::Loadtrue } else { Op::Loadfalse }, dest, 0, 0),"""
     abc_constructor = """    pub(crate) fn abc_op(op: Opcode, a: u8, b: u8, c: u8, k: bool) -> Self {
         Self(abc_bits(op as u8, a, b, c, k))
     }"""
@@ -8767,38 +8618,32 @@ fn primitive_math_with_mul(
                               '            return None;\n        }') != 1):
         raise ValueError("review floating zero and NaN folding before comparison lowering")
     if (compiler.count(numeric_fold_gate) != 1 or codegen.count(scalar_emit) != 1
-            or codegen.count(scalar_operand) != 1
-            or codegen.count(scalar_truth) != 1
-            or codegen.count(scalar_not) != 1
-            or codegen.count(scalar_literals) != 1
-            or opcode.count(abc_constructor) != 1
-            or codegen.count('Expr::Unary("not", value) => self.logical_not(value, dest),') != 1):
-        raise ValueError("review source literal and resolved-local NOT lowering")
-    integer_load = """    fn load(&mut self, dest: usize, value: Constant) -> Result<()> {
-        // Lua's signed Bx operand is biased by 65535. Avoid inserting
-        // small numeric literals into the function's constant table.
-        let immediate = match &value {
-            Constant::Int(n) if (-65_535..=65_536).contains(n) => {
-                Some((crate::opcode::Opcode::Loadi, *n))
-            }
-            Constant::Float(n)
-                if (-65_535.0..=65_536.0).contains(n)
-                    && n.fract() == 0.0
-                    && n.to_bits() != (-0.0f64).to_bits() =>
-            {
-                Some((crate::opcode::Opcode::Loadf, *n as i64))
-            }
-            _ => None,
-        };
-        if let Some((name, n)) = immediate {
-            self.proto.code.push(bx(name, dest, (n + 65_535) as usize)?);
-            return Ok(());
+            or opcode.count(abc_constructor) != 1):
+        raise ValueError("review numeric folding and instruction emission")
+    integer_load = """pub(crate) fn small_load(value: &Constant) -> Option<(Op, usize)> {
+    let (op, n) = match value {
+        Constant::Int(n) if (-65_535..=65_536).contains(n) => (Op::Loadi, *n),
+        Constant::Float(n)
+            if (-65_535.0..=65_536.0).contains(n)
+                && n.fract() == 0.0
+                && n.to_bits() != (-0.0f64).to_bits() =>
+        {
+            (Op::Loadf, *n as i64)
         }
-        let index = self.constant(value);
-        self.load_index(dest, index)
+        _ => return None,
+    };
+    Some((op, (n + 65_535) as usize))
+}"""
+    small_operand = """pub(crate) fn small_number(value: &Constant) -> Option<(i64, bool)> {
+    match value {
+        Constant::Int(i) if (-127..=128).contains(i) => Some((*i, false)),
+        Constant::Float(n) if (-127.0..=128.0).contains(n) && n.fract() == 0.0 => {
+            Some((*n as i64, true))
+        }
+        _ => None,
     }
-
-    fn load_index(&mut self, dest: usize, index: usize) -> Result<()> {
+}"""
+    pool_load = """    pub(crate) fn load_index(&mut self, dest: usize, index: usize) -> Result<()> {
         let (load, extra) = constant_words(dest, index).ok_or(if dest >= 255 {
             "bytecode operand overflow"
         } else {
@@ -8816,179 +8661,13 @@ fn primitive_math_with_mul(
     }
     lowering::bx_word(op as u32, byte(dest)?, index)
         .ok_or_else(|| "bytecode index out of range".into())"""
-    integer_constant_math = """    fn constant_math(
-        &mut self,
-        op: &str,
-        event: usize,
-        left: &Expr,
-        right: &Expr,
-        dest: usize,
-    ) -> Result<bool> {
-        let (operand, value, flip) = if let Some(n) = Self::folded_number(right) {
-            (left, n, false)
-        } else if matches!(op, "+" | "*" | "&" | "|" | "~" | "<<")
-            && let Some(n) = Self::folded_number(left)
-        {
-            (right, n, true)
-        } else {
-            return Ok(false);
-        };
-        if let Constant::Int(i) = value
-            && let Some(encoded) = lowering::immediate(event, flip, i)
-        {
-            let mut next = dest;
-            let reg = self.operand(operand, &mut next)?;
-            lowering::emit_immediate(&mut self.proto.code, encoded, byte(dest)?, byte(reg)?);
-            return Ok(true);
-        }
-        let Some(event) = lowering::indexed_event(event, flip, matches!(value, Constant::Int(_)))
-        else {
-            return Ok(false);
-        };
-        let index = self.constant(value);
-        if !short_constant(index) {
-            return Ok(false);
-        }
-        let mut next = dest;
-        let reg = self.operand(operand, &mut next)?;
-        let (word, helper) =
-            lowering::indexed_pair(event, flip, byte(dest)?, byte(reg)?, byte(index)?);
-        self.proto.code.push(word);
-        self.proto.code.push(helper);
-        Ok(true)
-    }"""
-    integer_local_math = """    fn local_math(&mut self, expr: &Expr, dest: usize) -> Result<bool> {
-        let Expr::Binary(op, left, right, None) = expr else {
-            return Ok(false);
-        };
-        let Some(event) = Self::arithmetic(op) else {
-            return Ok(false);
-        };
-        let local = |value: &Expr| match value.unparen() {
-            Expr::Var(name) => self.local(name),
-            _ => None,
-        };
-        match (local(left), local(right)) {
-            (Some(lhs), Some(rhs)) => {
-                self.register_math(event, dest, lhs, rhs)?;
-                Ok(true)
-            }
-            // constant_math emits only when the other operand folds to
-            // a number. The remaining input is already a local, so no
-            // temporary can overwrite the destination before MMBIN*.
-            (Some(_), None) | (None, Some(_)) => self.constant_math(op, event, left, right, dest),
-            (None, None) => Ok(false),
-        }
-    }"""
-    integer_binary_choice = """            Expr::Binary(op, left, right, span) => {
-                if span.is_none() && self.comparison(op, left, right, true, dest)? {
-                    self.proto.code.extend(lowering::boolean_words(byte(dest)?));
-                    return Ok(());
-                }
-                if self.local_math(expr, dest)? {
-                    return Ok(());
-                }
-                if span.is_none()
-                    && let Some(event) = Self::arithmetic(op)
-                {
-                    if self.constant_math(op, event, left, right, dest)? {
-                        return Ok(());
-                    }
-                    let mut next = dest;
-                    let lhs = self.operand(left, &mut next)?;
-                    let rhs = self.operand(right, &mut next)?;
-                    return self.register_math(event, dest, lhs, rhs);
-                }"""
-    if (codegen.count(integer_load) != 1
-            or codegen.count(integer_bx) != 1
-            or codegen.count(integer_constant_math) != 1
-            or codegen.count(integer_local_math) != 1
-            or codegen.count(integer_binary_choice) != 1):
-        raise ValueError("review integer literal pool selection and local immediate arithmetic lowering")
-    condition_lowering = """    fn comparison(
-        &mut self,
-        op: &str,
-        left: &Expr,
-        right: &Expr,
-        jump_on_true: bool,
-        scratch: usize,
-    ) -> Result<bool> {
-        if !matches!(op, "==" | "~=" | "<" | ">" | "<=" | ">=") {
-            return Ok(false);
-        }
-        let (name, literal, swap) = match (left, right) {
-            (Expr::Var(x), lit) if self.local(x).is_some() => (x, lit, false),
-            (lit, Expr::Var(y)) if self.local(y).is_some() => (y, lit, true),
-            (Expr::Var(x), lit) => (x, lit, false),
-            (lit, Expr::Var(y)) => (y, lit, true),
-            _ => return Ok(false),
-        };
-        let local = self.local(name);
-        let op = lowering::comparison_order(op, swap);
-        let constant = match literal {
-            Expr::Bytes(s) => Constant::Bytes(s.clone()),
-            Expr::Nil => Constant::Nil,
-            Expr::Bool(b) => Constant::Bool(*b),
-            _ => match Self::folded_number(literal) {
-                Some(k) => k,
-                None => return Ok(false),
-            },
-        };
-        let immediate = match constant {
-            Constant::Int(i) if (-127..=128).contains(&i) => Some((i, false)),
-            Constant::Float(n) if (-127.0..=128.0).contains(&n) && n.fract() == 0.0 => {
-                Some((n as i64, true))
-            }
-            _ => None,
-        };
-        let captured = if local.is_none() {
-            let Some(index) = self.upvalue(name) else {
-                return Ok(false);
-            };
-            Some(index)
-        } else {
-            None
-        };
-        let a = local.unwrap_or(scratch);
-        let word = if let Some((n, float)) = immediate {
-            lowering::compare_small(op, byte(a)?, n, float, jump_on_true)
-                .ok_or("invalid immediate comparison")?
-        } else if matches!(op, "==" | "~=")
-            && let index = self.constant(constant)
-            && short_constant(index)
-        {
-            lowering::compare_pool(op, byte(a)?, byte(index)?, jump_on_true)
-                .ok_or("invalid constant comparison")?
-        } else if local.is_some() {
-            self.expr(literal, scratch)?;
-            lowering::relation(op, byte(a)?, byte(scratch)?, jump_on_true)
-                .ok_or("unknown comparison operator")?
-        } else {
-            return Ok(false);
-        };
-        if let Some(index) = captured {
-            self.register(scratch)?;
-            self.emit(Op::Getupval, scratch, index, 0)?;
-        }
-        self.proto.code.push(word);
-        Ok(true)
-    }
-
-    fn condition(&mut self, expr: &Expr) -> Result<usize> {
-        if let Expr::Binary(op, lhs, rhs, None) = expr
-            && self.comparison(op, lhs, rhs, false, self.top)?
-        {
-            return self.reserve_jump();
-        }
-        let mut next = self.top;
-        let reg = self.operand(expr, &mut next)?;
-        self.emit(Op::Test, reg, 0, 0)?;
-        self.reserve_jump()
-    }"""
+    if any(codegen.count(part) != 1 for part in (
+            integer_load, small_operand, pool_load, integer_bx)):
+        raise ValueError("review integer literal pool selection")
     condition_if = """    fn conditional(&mut self, branches: &[(Expr, Block)], fallback: &Block) -> Result<()> {
         let mut ends = Vec::new();
         for (index, (condition, body)) in branches.iter().enumerate() {
-            let skip = self.condition(condition)?;
+            let skip = statement::condition(self, condition)?;
             self.scope(body)?;
             if index + 1 < branches.len() || !fallback.is_empty() {
                 ends.push(self.on_last_line(Self::reserve_jump)?);
@@ -9001,13 +8680,13 @@ fn primitive_math_with_mul(
         }
         Ok(())
     }"""
-    condition_patch = """    fn reserve_jump(&mut self) -> Result<usize> {
+    condition_patch = """    pub(crate) fn reserve_jump(&mut self) -> Result<usize> {
         let pc = self.proto.code.len();
         self.emit(Op::Jmp, 0, 0, 0)?;
         Ok(pc)
     }
 
-    fn patch(&mut self, pc: usize) -> Result<()> {
+    pub(crate) fn patch(&mut self, pc: usize) -> Result<()> {
         self.proto.code[pc] = jump(pc, self.proto.code.len())?;
         Ok(())
     }"""
@@ -9018,24 +8697,15 @@ fn primitive_math_with_mul(
                     let value = self.live_upvalue(r, b)?.borrow().clone();
                     r.write(a, value)?;
                 }"""
-    if (codegen.count(condition_lowering) != 1 or source.count(comparison_upvalue) != 1
+    if (source.count(comparison_upvalue) != 1
+            or source.count("Opcode::Move => r.write(a, r.read(b)?)?,") != 1
             or codegen.count(condition_if) != 1
             or codegen.count(condition_patch) != 1
             or codegen.count(condition_jump) != 1):
         raise ValueError("review source comparison selection and patched conditional jump")
-    logical_values = """                if matches!(*op, "and" | "or") {
-                    if lhs == dest {
-                        self.emit_k(Op::Test, dest, 0, 0, *op == "or")?;
-                    } else {
-                        self.emit_k(Op::Testset, dest, lhs, 0, *op == "or")?;
-                    }
-                    let skip = self.reserve_jump()?;
-                    self.expr(right, dest)?;
-                    return self.patch(skip);
-                }"""
     logical_local_returns = """    fn return_statement(&mut self, exprs: &[Expr]) -> Result<()> {
         if let [expr] = exprs
-            && let Expr::Var(name) = expr.unparen()
+            && let Expr::Var(name) = unparen(expr)
             && let Some(reg) = self.local(name)
         {
             return self.return_values(reg, 2);
@@ -9048,7 +8718,7 @@ fn primitive_math_with_mul(
             if i + 1 == exprs.len() && self.multiple(expr, base + i, 0)? {
                 return Ok(0);
             }
-            self.expr(expr, base + i)?;
+            expression(self, expr, base + i)?;
         }
         Ok(exprs.len() + 1)
     }"""
@@ -9057,43 +8727,13 @@ fn primitive_math_with_mul(
     !matches!(v, Nil | Bool(false))
 }"""
     fixed_return = "Opcode::Return1 => return Ok(Step::End(ByteExit::Return(vec![r.read(a)?]))),"
-    local_copy = "Place::Local(reg) => self.emit(Op::Move, dest, reg, 0),"
     if (any(codegen.count(part) != 1 for part in (
-                logical_values, logical_local_returns, logical_return_emit,
-                logical_result_list, local_copy))
+                logical_local_returns, logical_return_emit,
+                logical_result_list))
             or ops.count(truth_body) != 1 or source.count(fixed_return) != 1):
         raise ValueError("review logical source selection and single-result return")
-    comparison_value = """    fn binary(&mut self, op: &str, reg: usize, lhs: usize, rhs: usize) -> Result<()> {
-        if op == ".." {
-            return self.emit(Op::Concat, reg, 2, 0);
-        }
-        let Some(event) = Self::arithmetic(op) else {
-            let word = lowering::relation(op, byte(lhs)?, byte(rhs)?, true)
-                .ok_or("unknown binary operator")?;
-            self.proto.code.push(word);
-            self.proto.code.extend(lowering::boolean_words(byte(reg)?));
-            return Ok(());
-        };
-        self.register_math(event, reg, lhs, rhs)
-    }"""
-    comparison_left = """                let mut next = dest;
-                let lhs = if *op == ".." {
-                    self.expr(left, dest)?;
-                    next += 1;
-                    dest
-                } else {
-                    self.operand(left, &mut next)?
-                };"""
-    comparison_right = """                self.expr(right, next)?;
-                if let Some((line, _)) = span {
-                    self.flush_lines();
-                    self.line = *line;
-                }
-                self.binary(op, dest, lhs, next)?;"""
-    if (any(codegen.count(part) != 1 for part in (
-                comparison_value, comparison_left, comparison_right))
-            or ops.count('("not", v) => Ok(Bool(!truth(&v)))') != 1):
-        raise ValueError("review comparison value materialization and NOT evaluation")
+    if ops.count('("not", v) => Ok(Bool(!truth(&v)))') != 1:
+        raise ValueError("review NOT evaluation")
     print("register wire tags, operand methods and selected dispatch arms match")
 
 

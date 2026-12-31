@@ -1,5 +1,4 @@
 //! Lua source parser. Expressions use the binding powers from Lua's lparser.c.
-use crate::kernels::assignment::{integer_key, key_falls_through};
 use crate::kernels::captures::capture_route;
 pub(crate) use crate::kernels::prototype::constructor_batch;
 use crate::kernels::prototype::{binding_space, constructor_room, list_field, parser_advance};
@@ -349,80 +348,6 @@ pub(crate) enum LocalKind {
 }
 
 impl Expr {
-    // Parentheses preserve a literal's constant identity. Callers that
-    // require a bare upvalue or a multiple-result expression must still
-    // inspect the original receiver or expression.
-    pub(crate) fn unparen(&self) -> &Self {
-        let mut expr = self;
-        while let Self::Paren(inner) = expr {
-            expr = inner;
-        }
-        expr
-    }
-
-    // A literal left operand can let the parser reach the right one
-    // without any jump. Only then is the latter still a literal key or
-    // a reusable local. A short circuit to the left needs a register.
-    pub(crate) fn fallthrough_operand(&self) -> &Self {
-        let mut key = self.unparen();
-        loop {
-            match key {
-                Self::Binary(op @ ("and" | "or"), lhs, rhs, _)
-                    if key_falls_through(*op == "and", lhs.key_truth()) =>
-                {
-                    key = rhs.unparen();
-                }
-                Self::Chain(first, steps) if !steps.is_empty() => {
-                    let mut lhs = first.as_ref();
-                    for (op, rhs) in steps {
-                        if !matches!(*op, "and" | "or")
-                            || !key_falls_through(*op == "and", lhs.key_truth())
-                        {
-                            return key;
-                        }
-                        lhs = rhs;
-                    }
-                    key = lhs.unparen();
-                }
-                _ => return key,
-            }
-        }
-    }
-
-    // Lua uses an immediate integer key after constant folding. Float
-    // constants keep their own slot even if their value is integral.
-    pub(crate) fn immediate_key(&self) -> Option<u8> {
-        match self.numeric_constant()? {
-            crate::Value::Int(i) => integer_key(i),
-            _ => None,
-        }
-    }
-
-    // These keys can be loaded after a captured receiver. An evaluated
-    // call result instead occupies its register before GETUPVAL.
-    pub(crate) fn deferred_key(&self) -> bool {
-        matches!(
-            self,
-            Self::Nil
-                | Self::Bool(_)
-                | Self::Int(_)
-                | Self::Float(_)
-                | Self::Bytes(_)
-                | Self::Var(_)
-        ) || matches!(self, Self::Unary("not", value) if value.key_truth().is_some())
-            || self.numeric_constant().is_some()
-    }
-
-    fn key_truth(&self) -> Option<bool> {
-        match self.fallthrough_operand() {
-            Self::Nil => Some(false),
-            Self::Bool(value) => Some(*value),
-            Self::Bytes(_) => Some(true),
-            Self::Unary("not", inner) => Some(!inner.key_truth()?),
-            expr => expr.numeric_constant().map(|_| true),
-        }
-    }
-
     // lcode.c constfolding: use the VM's integer wrapping and float rules,
     // but leave exceptional operations, zero divisors, NaN and signed floating
     // zero for the VM. Never evaluate a string coercion or a metamethod here.
@@ -1841,7 +1766,7 @@ impl<const STREAM: bool> Parser<'_, STREAM> {
     // A global, upvalue, indexed read or call result instead occupies a
     // temporary. Leave literals and foldable expressions to the emitter.
     fn operand_temporary(&self, value: &Expr) -> bool {
-        match value.unparen() {
+        match crate::kernels::expression::unparen(value) {
             Expr::Var(name) => {
                 let scope = self.scopes.last().unwrap_or(&self.main_scope);
                 !self.bindings[scope.base..]

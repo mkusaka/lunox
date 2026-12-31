@@ -1153,12 +1153,11 @@ single word for nil, boolean literals, NOT of a scalar literal, or NOT
 of an already-resolved local. It checks the ABC fields and then feeds
 that word to the same modeled register dispatch. The result equals
 the source expression's value, even when the local and destination
-are the same register. The checker pins literal truth folding, local
-operand selection, instruction emission and the ABC constructor.
-The projection starts from the compiler's expression classification
-and a valid one-byte register assignment. Parser and name resolution,
-NOT of arbitrary expressions, short-circuit De Morgan lowering, and
-double-NOT comparison rewriting remain separate obligations.
+are the same register. The checker pins instruction emission and the
+ABC constructor. The projection starts from the compiler's expression
+classification and a valid one-byte register assignment.
+[Expression lowering](#expression-lowering) covers the classification,
+NOT of the other expressions, De Morgan lowering and double NOT.
 
 The integer initialization and immediate addition refinement first
 lowers an integer literal to LOADI in its biased signed range, or to
@@ -1166,8 +1165,8 @@ LOADK or LOADKX using a supplied interned index outside that range.
 It then lowers addition of a signed-byte literal to a resolved
 integer local as ADDI with its MMBINI suffix, including the original
 operand-order flag. The model executes both fragments, checks
-wrapping addition and proves the combined PC advance. The checker
-follows the compiler's load, local and immediate selection branches.
+wrapping addition and proves the combined PC advance. The shared
+expression kernel selects the load, local and immediate branches.
 The projection assumes the expression still has a resolved local
 at lowering time and that the interned index names the right
 constant. Constant propagation, large-immediate arithmetic
@@ -1179,8 +1178,8 @@ a short pool operand for equality or inequality. It checks swapped
 source operand order, the inequality polarity bit, and the patched
 JMP displacement. The generated pair jumps over the body when the
 source comparison is false and falls through when it is true, with no
-register writes. The checker follows the compiler's comparison,
-conditional body and patching paths. A resolved local, legal jump
+register writes. The shared expression kernel selects the comparison.
+The checker follows the conditional body and patching paths. A resolved local, legal jump
 target and matching interned index are inputs. Scratch-register
 fallbacks, float operands, and metamethod comparisons are outside
 this optimized slice.
@@ -1194,7 +1193,8 @@ float type bit and swapped operand order. The immediate execution
 model uses an integer capture and the exact value of the encoded
 operand. Both optimized paths write only the capture scratch slot.
 A pool index above 255 selects register lowering when no immediate
-applies. The checker follows compiler selection and patched jumps.
+applies. The shared expression kernel makes the selection and the checker
+follows the patched jumps.
 The later pass that shortens chains of jumps is outside this slice.
 Pool interning, equality of text content tokens and resolved upvalues
 are inputs to the refinement. Signed zero produced by unary minus
@@ -2233,8 +2233,8 @@ floating-point comparisons.
 [Lowering](fragments/lowering.rs) compiles an arbitrary finite sequence
 of resolved local assignments before calling the register model's
 `execute`. The production [emitter](../src/lowering.rs) is checked
-verbatim. The checker also compares the operator-to-event table in
-`codegen.rs` with the arithmetic helper order and opcode numbers.
+verbatim. The checker also compares the arithmetic helper order with the
+opcode numbers.
 For every pair of byte-sized register operands the proof recovers the
 fields, including the original MMBIN arguments, event and clear k bit.
 Invalid events leave the code vector unchanged.
@@ -2325,6 +2325,57 @@ The Kani encoding checks assume a supplied constant index. They do not prove int
 pool membership, the classification of locals, register lifetimes across
 instructions, or equivalence of the chosen arithmetic and metamethod
 operations. The Rust boundary tests run separately from the verifier.
+
+### Expression lowering
+
+The recursive functions that choose registers and emit code for
+expressions are shared kernels in
+[expression.rs](../src/kernels/expression.rs).
+[Their contracts](fragments/expression.rs) state one simulation theorem.
+If the source expression has a value in a store and the frame holds the
+active locals and captures, running the emitted words ends after them with
+that value in the promised register. The store, the log of global and
+table accesses and every register below the allocation frontier agree
+with the source. The proof is by induction over the expression. It has a
+lemma for each rule: literals and folded numbers, locals, upvalues,
+globals, indexed reads, NOT with De Morgan and double negation, unary and
+binary arithmetic with register, immediate and constant operands,
+comparisons, `and`, `or` and flattened operator chains.
+
+A source evaluation that is undefined proves nothing about the emitted
+code beyond an unchanged prefix. The source semantics is undefined for
+floats, metamethods, errors, varargs, constructors, concatenation, calls,
+closures and the hidden vararg table. It is also undefined for a key whose
+result `retarget` moves after a captured table was loaded.
+
+The unit declares its own `Generator`. The contracts of its helper methods
+(code append, jump patching, constant interning, name lookup, numeric
+folding, line records, calls, constructors and closures) are obligations
+on the methods in `codegen.rs`. They are not checked against them. The
+checker pins the text of instruction emission, jump patching, constant
+loads and folding. The others rest on tests.
+
+### Statement lowering
+
+[statement.rs](../src/kernels/statement.rs) holds conditions, stores, value
+lists, assignments and local declarations.
+[Its contracts](fragments/statement.rs) extend the expression theorem from
+a value to a new store.
+
+- `condition` continues after its reserved jump when the expression is
+  true and goes where that jump is finally patched to when it is false.
+- `adjust` leaves the first values in consecutive registers, fills with
+  nil and still evaluates values without a target.
+- `assign` resolves every target from the left, evaluates the values and
+  stores from the right. `protect` copies a local or upvalue that an
+  earlier target reads, so later stores do not move that target. A last
+  value that is a local is read in place before the first store.
+- `local_declaration` brings the names into scope after their values.
+
+The theorem assumes that distinct captures of one function name distinct
+cells, which only `debug.upvaluejoin` can break. A trailing call or vararg
+has no value in the source semantics. Bodies of conditionals and loops,
+to-be-closed locals and returns are outside these contracts.
 
 ## Diagnostic stack
 
@@ -3850,8 +3901,8 @@ when either or both operands alias the destination.
 `branch::logical_condition_return` composes that value with a condition's
 TEST and either fixed single-result return. Only nil and false are falsy.
 The result has the truth of source `and` or `or` and retains the exact
-selected operand. The checker ties the model to resolved local operands,
-conditional lowering, the return register and runtime truth. The proof
+selected operand. The checker ties the model to the return register and
+runtime truth. The proof
 covers one connective with resolved local operands and short returns.
 Bytecode tests also exercise literals, nested expressions, skipped calls
 and the single-value behavior of a call used as a logical operand.
@@ -3861,8 +3912,8 @@ Boolean materialization and in-place NOT for all six relations on ready
 integer operands. With two NOTs, the comparison's Boolean is used
 directly. The destination can alias the right operand. If it aliases
 the left operand, both inputs must share that register. All other
-registers are preserved. Source checks tie the composition to the
-compiler's operand order, Boolean materialization and NOT lowering.
+registers are preserved. The expression kernel fixes the operand order,
+Boolean materialization and NOT lowering.
 Bytecode tests additionally cover comparison metamethods, exceptions
 before the right operand, and skipped operands under negated connectives.
 
@@ -4395,8 +4446,8 @@ interrupted reverse store loop. For any selected destination the first
 matching index in the completed suffix wins, or its original value
 survives. The model assumes evaluated scalar prefixes, tail results
 and resolved targets. It treats nil as zero and excludes callback
-writes to other locations. Source guards check the emitted store loops
-and nil fill. The regression fixture covers mutable earlier results,
+writes to other locations. The [statement kernel](#statement-lowering)
+emits the store loops and nil fill. The regression fixture covers mutable earlier results,
 weak collection, parenthesized calls and failing setters.
 
 `edited_store` projects one setter edit onto any adjusted RHS slot.
@@ -4407,15 +4458,15 @@ debugger layouts and the ordering of complex expression temporaries are
 outside the proof.
 
 `integer_key` checks the exact signed range and index used by SETI and
-GETI. Guards check constant selection and store lowering.
+GETI. A guard checks the key selection of constructors.
 The proof takes the already-folded integer as input. A regression retains
 a separate temporary for a numerically equal floating-point key.
 
 `direct_suffix` checks that a chain of logical key operands can reuse
 its final register exactly when every preceding known predicate selects
 its right operand. Unknown predicates conservatively stop the optimization.
-The proof assumes the truth classification of each pure prefix. Guards
-link the key classifier to the compiler. Regression cases inspect
+The proof assumes the truth classification of each pure prefix. The
+expression kernel uses the classifier. Regression cases inspect
 the emitted stores and check that changing a live key can release its
 old value before a collection.
 
@@ -4426,8 +4477,8 @@ the table register, key register or both and leaves constant operands
 untouched. An upvalue conflict redirects the table to a saved register
 while preserving its string key. A loop model derives that
 all affected earlier targets share one temporary and request a copy
-exactly when some operand conflicts. The checker guards the compiler
-iteration and emission sites.
+exactly when some operand conflicts. The [statement
+kernel](#statement-lowering) proves the compiler iteration and emission.
 
 The `issue` model uses the checked `frame_size` helper and ABC encoder.
 It handles no-copy, register or operand overflow, and a single emitted

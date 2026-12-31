@@ -9,6 +9,9 @@ use vstd::prelude::*;
 #[path = "metamethod_dispatch.rs"]
 mod metamethod_dispatch;
 
+#[path = "expression.rs"]
+mod expression;
+
 verus! {
 spec fn coherent(l:&Layout, r:&Frame, s:&State) -> bool {
     &&& l.constants@ == r.constants@

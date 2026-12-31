@@ -9,7 +9,7 @@ verus! {
 #[repr(u8)]
 pub(crate) enum Wire { Loadk = 3, Loadkx = 4, Tbc = 55, Tailcall = 69, Return = 70, Return0 = 71, Return1 = 72, Tforprep = 75, Extraarg = 84 }
 
-    const MAX_SHORT_STRING: usize = 40;
+    pub(crate) const MAX_SHORT_STRING: usize = 40;
 
 proof fn decode(dest:u32,index:u32)
     requires dest < 255, index < 33554432,

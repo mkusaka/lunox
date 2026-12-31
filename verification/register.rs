@@ -1335,6 +1335,9 @@ mod floor;
 #[path = "fragments/lowering.rs"]
 mod lowering;
 
+#[path = "fragments/places.rs"]
+mod places;
+
 #[path = "fragments/constants.rs"]
 mod constants;
 

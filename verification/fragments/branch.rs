@@ -104,6 +104,49 @@ proof fn conditional(op:Seq<char>,a:u8,b:u8,on:bool,
     form_fields(59,b,a,k);
 }
 
+pub(super) proof fn relation_word_fields(op:Seq<char>,a:u8,b:u8,jump:bool)
+    requires known(op),
+    ensures ({
+        let w = relation_word(op,a,b,jump);
+        let swapped = op==">"@ || op==">="@;
+        &&& 57 <= tag(w) <= 59
+        &&& a_of(w) == if swapped { b } else { a }
+        &&& b_of(w) == if swapped { a } else { b }
+        &&& forall |regs:Seq<Value>,constants:Seq<Value>|
+            (#[trigger] compare(w,regs,constants) == (w & (1u32 << 15) != 0))
+                == (holds(op,regs[a as int]->Int_0,regs[b as int]->Int_0) == jump)
+    }),
+{
+    ordered(op,op,false,0,0);
+    reveal_strlit("==");
+    reveal_strlit("~=");
+    reveal_strlit("<");
+    reveal_strlit(">");
+    reveal_strlit("<=");
+    reveal_strlit(">=");
+    assert("=="@[0] != "~="@[0] && "<"@[0] != ">"@[0] && "<="@[0] != ">="@[0]);
+    assert("=="@[0] != "<="@[0] && "=="@[0] != ">="@[0] && "~="@[0] != "<="@[0] && "~="@[0] != ">="@[0]);
+    let k = (op == "~="@) != jump;
+    form_fields(57,a,b,k);
+    form_fields(58,a,b,k);
+    form_fields(59,a,b,k);
+    form_fields(58,b,a,k);
+    form_fields(59,b,a,k);
+}
+
+pub(super) proof fn small_word_compares(op:Seq<char>,w:u32,n:i64,jump:bool)
+    requires known(op), tag(w) == small_tag(op), b_of(w)-127 == n,
+        (w & (1u32 << 15) != 0) == ((op=="~="@) != jump),
+    ensures forall |regs:Seq<Value>,constants:Seq<Value>|
+        (#[trigger] compare(w,regs,constants) == (w & (1u32 << 15) != 0))
+            == (holds(op,regs[a_of(w)]->Int_0,n) == jump),
+{
+    ordered(op,op,false,0,0);
+    reveal_strlit("==");
+    reveal_strlit("~=");
+    assert("=="@[0] != "~="@[0]);
+}
+
 // Run the generated condition through both dispatches. The destination
 // may alias either source. No branch decision is supplied by the caller.
 fn boolean_expression(r:&mut Frame,op:&str,a:u8,b:u8,dest:u8,continuation:u32) -> (out:Result<()>)
@@ -214,6 +257,11 @@ proof fn ordered(op:Seq<char>,out:Seq<char>,swap:bool,x:i64,y:i64)
     assert("~="@[0] != ">="@[0]);
     assert("<="@[0] != ">="@[0]);
     assert("<"@[0] != ">"@[0]);
+}
+
+pub(super) proof fn small_tags(op:Seq<char>)
+    ensures 61 <= small_tag(op) <= 65,
+{
 }
 
 pub(super) open spec fn small_tag(op:Seq<char>) -> u32 {
