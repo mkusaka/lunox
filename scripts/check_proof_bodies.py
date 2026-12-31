@@ -8420,7 +8420,7 @@ fn publish_integer(cell: &Slot, value: i64) {
         count -= n as u64;
         publish_integer(counter, count as i64);
         publish_integer(index, x);
-    }"""
+        if matches!(plan, Plan::Text(..)) && !vm.gc_paused && vm.collector.due() {"""
         bytevm = (ROOT / "src/bytevm.rs").read_text(encoding="utf8")
         if (any(rust.count(block) != 1 for block in
                 (update_slot, read_controls, updates, publish_controls))

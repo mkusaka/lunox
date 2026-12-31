@@ -19,6 +19,9 @@ pub(super) const LIBRARIES: &[&[u8]] = &[
 ];
 const OOM: &str = "not enough memory";
 const HUGE: &str = "block too big";
+// Charge sizeof(Table) on LP64. gc.lua leaves room for a few of those,
+// not for a few Rust slots.
+pub(super) const TABLE_BYTES: usize = 56;
 const MAX_TEST_BLOCK: usize = 64 * 1024 * 1024;
 
 #[derive(Default)]
@@ -193,14 +196,14 @@ impl Lua {
 
     pub(super) fn test_userdata(&mut self, size: usize, nuv: usize) -> Result<Value> {
         if nuv > u16::MAX as usize
-            || size > isize::MAX as usize - size_of::<TableSlot>() - nuv * size_of::<Value>()
+            || size > isize::MAX as usize - TABLE_BYTES - nuv * size_of::<Value>()
         {
             return Err(HUGE.into());
         }
         if size > MAX_TEST_BLOCK {
             return Err(OOM.into());
         }
-        let total = size + size_of::<TableSlot>() + nuv * size_of::<Value>();
+        let total = size + TABLE_BYTES + nuv * size_of::<Value>();
         self.test_alloc(total)?;
         let mut data = Vec::new();
         data.try_reserve_exact(size).map_err(|_| OOM)?;
@@ -347,7 +350,7 @@ impl Lua {
     fn test_usage(&self) -> (usize, usize, usize) {
         let ntables = self.tables.len() - self.free_tables.len();
         let nfunc = self.functions.len() - self.free_functions.len();
-        let mut total = ntables * size_of::<TableSlot>() + nfunc * size_of::<super::Closure>();
+        let mut total = ntables * TABLE_BYTES + nfunc * size_of::<super::Closure>();
         let mut objects = ntables + nfunc;
         let mut strings = std::collections::HashSet::new();
         for table in &self.tables {
@@ -625,6 +628,12 @@ mod tests {
             T.totalmem(T.totalmem()+200)
             for i=1,100 do local transient={} end
             T.totalmem(0)
+            -- A register keeps the previous table until the next write.
+            load(string.dump(load[[
+                T.totalmem(T.totalmem()+200)
+                for i=1,100 do local transient={} end
+                T.totalmem(0)
+            ]]))()
             local parent={}
             T.allocfailnext()
             parent[1]=42

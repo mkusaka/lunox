@@ -1661,7 +1661,7 @@ impl Lua {
         let mut source = bytes("=[C]");
         // lua_getinfo borrows the function's source. The Lua library
         // pushes it with lua_pushlstring, giving long labels a new owner
-        // for every table. A bytecode label below already gets copied.
+        // for every table.
         let source_field = |label: std::rc::Rc<Vec<u8>>| {
             if publish && label.len() > crate::chunk::MAX_SHORT_STRING && opts.contains(&b'S') {
                 Value::bytes((*label).clone())
@@ -1683,11 +1683,10 @@ impl Lua {
                 first = i64::from(p.line_defined);
                 last = i64::from(p.last_line_defined);
                 what = if first == 0 { "main" } else { "Lua" };
-                source = p
-                    .source
-                    .clone()
-                    .map(Value::bytes)
-                    .unwrap_or_else(|| bytes("=?"));
+                source = match func.long_source() {
+                    Some(label) => source_field(label.clone()),
+                    None => p.source.clone().map_or_else(|| bytes("=?"), Value::bytes),
+                };
                 nups = p.upvalues.len();
                 params = usize::from(p.num_params);
                 vararg = p.flags & 3 != 0;

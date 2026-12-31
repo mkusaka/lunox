@@ -134,6 +134,14 @@ fn bind_slots(
 }
 
 impl ByteFn {
+    // A label above the short limit is the first saved name. Every
+    // reader of the prototype must share that one string.
+    pub(super) fn long_source(&self) -> Option<&Rc<Vec<u8>>> {
+        let source = self.proto.source.as_ref()?;
+        let owner = self.origin.names.first()?;
+        (source.len() > crate::chunk::MAX_SHORT_STRING && owner.as_ref() == source).then_some(owner)
+    }
+
     pub(super) fn dump(&self, strip: bool) -> Result<Vec<u8>> {
         crate::chunk::dump_live(&self.proto, strip)
     }
@@ -2139,9 +2147,11 @@ impl Lua {
                         l.registers(&f, r.pc - 1, &r.regs, extra, a);
                     }
                     self.debug_state.byte_line(f.clone(), r.pc - 1);
+                    let callee = r.read(a)?;
+                    self.check_iterator(&callee)?;
                     r.suspension.waiting = Some(Destination::Results(a + 3, c + 1));
                     return Ok(Step::Call(
-                        r.read(a)?,
+                        callee,
                         vec![r.read(a + 1)?, r.read(a + 3)?],
                         Some(("for iterator", "for iterator")),
                     ));

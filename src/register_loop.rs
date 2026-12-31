@@ -51,8 +51,7 @@ pub(in crate::vm) fn sum_1024(index: i64, step: i64) -> i64 {
 enum Plan {
     Write(usize, Update, Option<(Slot, i64)>),
     Store(usize, Update),
-    Reverse,
-    Case(usize, &'static str),
+    Text(usize, &'static str),
 }
 
 fn integer(slot: &Slot) -> Option<i64> {
@@ -142,8 +141,9 @@ fn string_plan(vm: &Lua, r: &Frame, a: usize, dst: usize, head: I, args: &[u32])
         }
     };
     match callee {
-        Value::Native("string.reverse") => Some(Plan::Reverse),
-        Value::Native(name @ ("string.lower" | "string.upper")) => Some(Plan::Case(dst, name)),
+        Value::Native(name @ ("string.reverse" | "string.lower" | "string.upper")) => {
+            Some(Plan::Text(dst, name))
+        }
         _ => None,
     }
 }
@@ -366,6 +366,7 @@ pub(super) fn accelerate(vm: &mut Lua, r: &Frame, a: usize, len: usize) -> Resul
     let Some(plan) = resolve(vm, r, a, len) else {
         return Ok(());
     };
+    let mut stable = false;
     while count != 0 {
         vm.tick()?;
         #[cfg(feature = "c-host")]
@@ -392,18 +393,29 @@ pub(super) fn accelerate(vm: &mut Lua, r: &Frame, a: usize, len: usize) -> Resul
                     vm.loop_store(*id, index, source.batch(0, index, 0, 1))?;
                 }
             }
-            Plan::Case(dst, name) => {
-                // Case conversion is idempotent. Execute the real native
-                // before the next poll and leave the input aliases alone.
-                if count == rem as u64 {
-                    let values = crate::stdlib::call(name, vec![r.read(*dst)?])?;
-                    r.write(*dst, super::at(&values, 0))?;
+            Plan::Text(dst, name) => {
+                let value = r.read(*dst)?;
+                let Value::Bytes(data) = &value else {
+                    return Err("invalid loop string".into());
+                };
+                // Every skipped call still allocates its result. Stop at
+                // the collection that the ordinary loop would reach.
+                let cost = data.len().saturating_add(24);
+                if !vm.gc_paused {
+                    n = n.min(vm.collector.charges_until_due(cost).min(1024) as i64);
                 }
-            }
-            Plan::Reverse => {
-                n &= !1;
-                if n == 0 {
-                    break;
+                vm.collector.charge(cost.saturating_mul(n as usize));
+                // Case conversion is idempotent and two reversals cancel.
+                // Execute the real native at most once per batch and leave
+                // the input aliases alone.
+                let needed = if *name == "string.reverse" {
+                    n % 2 == 1
+                } else {
+                    count == rem as u64
+                };
+                if needed {
+                    let values = crate::stdlib::call(name, vec![value])?;
+                    r.write(*dst, super::at(&values, 0))?;
                 }
             }
         }
@@ -411,6 +423,19 @@ pub(super) fn accelerate(vm: &mut Lua, r: &Frame, a: usize, len: usize) -> Resul
         count -= n as u64;
         publish_integer(counter, count as i64);
         publish_integer(index, x);
+        if matches!(plan, Plan::Text(..)) && !vm.gc_paused && vm.collector.due() {
+            // The skipped CALL overwrites its operands and kills every
+            // register above them, so none may keep an object alive.
+            if !stable {
+                for dead in r.regs.iter().skip(a + 3) {
+                    dead.replace(Value::Nil);
+                }
+            }
+            if !vm.string_loop_checkpoint(stable) {
+                break;
+            }
+            stable = true;
+        }
     }
     Ok(())
 }
