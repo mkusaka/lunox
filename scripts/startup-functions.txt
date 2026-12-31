@@ -58,24 +58,17 @@
 <lunox::codegen::Generator>::emit_call
 <lunox::codegen::Generator>::emit_k
 <lunox::codegen::Generator>::end_locals
-<lunox::codegen::Generator>::expr
 <lunox::codegen::Generator>::finish
 <lunox::codegen::Generator>::flush_lines
-<lunox::codegen::Generator>::global
-<lunox::codegen::Generator>::load
 <lunox::codegen::Generator>::multiple
 <lunox::codegen::Generator>::name_constant
-<lunox::codegen::Generator>::place
-<lunox::codegen::Generator>::read
 <lunox::codegen::Generator>::reserve_body
 <lunox::codegen::Generator>::specialize_returns
 <lunox::codegen::Generator>::statements
-<lunox::codegen::Generator>::string_field
 <lunox::codegen::Generator>::thread_jumps
 <lunox::codegen::Origin as core::clone::Clone>::clone
 <lunox::codegen::Origin>::decoded
 <lunox::codegen::Origin>::source
-<lunox::compiler::Expr>::fallthrough_operand
 <lunox::compiler::FunctionScopes>::push
 <lunox::compiler::LiteralPool>::intern
 <lunox::compiler::Parser<false>>::arguments
@@ -210,8 +203,8 @@ core::ptr::drop_glue::<lunox::vm::gc::Roots>
 core::ptr::drop_glue::<lunox::vm::locals::Locals>
 core::ptr::drop_glue::<lunox::vm::reader::Readers>
 core::ptr::drop_glue::<std::collections::hash::map::HashMap<alloc::vec::Vec<u8>, alloc::vec::Vec<u8>, lunox::vm::DeferredSeed>>
+core::ptr::drop_glue::<std::collections::hash::map::HashMap<usize, lunox::kernels::transitions::State, lunox::vm::DeferredSeed>>
 core::ptr::drop_glue::<std::collections::hash::map::HashMap<usize, lunox::vm::Callback, lunox::vm::DeferredSeed>>
-core::ptr::drop_glue::<std::collections::hash::map::HashMap<usize, lunox::vm::coroutine::State, lunox::vm::DeferredSeed>>
 core::slice::memchr::memrchr_aligned
 core::str::converts::from_utf8
 lunox::chunk::decode
@@ -223,6 +216,13 @@ lunox::compiler::binding_power
 lunox::compiler::parse_runtime
 lunox::compiler::script_body
 lunox::kernels::environment::add_name
+lunox::kernels::expression::expression
+lunox::kernels::expression::fallthrough_operand
+lunox::kernels::expression::global
+lunox::kernels::expression::load
+lunox::kernels::expression::place
+lunox::kernels::expression::read
+lunox::kernels::expression::string_field
 lunox::kernels::flow::top_flow
 lunox::kernels::upvalues::upvalue_slot
 lunox::lexer::keyword
