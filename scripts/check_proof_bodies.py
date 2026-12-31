@@ -37,7 +37,7 @@ KERNELS = [
     ("coroutine", "host_stack", "resumed_prefix"),
     ("host_api", "host_stack", "reserve_stack"),
     ("gc", "concat", "charge"),
-    ("bytevm", "open_results", "truncate"),
+    ("kernels/stack", "open_results", "truncate"),
     ("compiler", "prototype", "register_overflow"),
     ("coroutine", "bitmap", "forget_wrapper"),
     ("gc", "generations", "finish_mark"),
@@ -694,11 +694,12 @@ def check(module, model, name):
                         .collect(),
                 );
                 let frame = &mut lua.debug_state.locals[index];
-                let previous = std::mem::replace(&mut frame.bindings, cells.clone());
+                let shown = frame.bindings.len();
+                frame.bindings = cells.clone();
                 next.prefix = Some(ParkedPeerPrefix {
                     index,
                     cells,
-                    previous,
+                    shown,
                 });
                 if let Some(results) = &mut next.returning {
                     results.fill(Nil);
@@ -980,9 +981,9 @@ def check(module, model, name):
             'Value::Int(n)=>vararg_count(n,wanted),_=>None,}',
             'Ok((1..=count).map(|i|self.get(id,Value::Int(iasi64))).collect())',
         )
-        regs = "".join((ROOT / "src/bytevm.rs").read_text().split())
+        regs = "".join((ROOT / "src/kernels/dispatch.rs").read_text(encoding="utf8").split())
         if (any(compact.count(edge) != 1 for edge in uses)
-                or regs.count("self.expand_varargs(r.read(b)?,c.checked_sub(1),usize::from(p.max_stack))") != 1):
+                or regs.count("vm.expand_varargs(table,c.checked_sub(1),r.size())") != 1):
             raise ValueError("review live named vararg count and raw reads")
     if name == "selector_prefix":
         split = """                let Some(start) = selector_prefix(i, args.len()) else {
@@ -1008,33 +1009,6 @@ def check(module, model, name):
             _ => None,
         }
     }"""
-        view = """    fn tail(&self) -> &[Value] {
-        &self.buffer[self.prefix..]
-    }
-
-    fn len(&self) -> usize {
-        self.holes + self.tail().len()
-    }"""
-        expand = """    fn expand(&mut self) {
-        if self.holes != 0 {
-            let len = self.len();
-            self.buffer.resize(len, Value::Nil);
-            self.buffer.rotate_right(self.holes);
-            self.holes = 0;
-        }
-    }"""
-        overwrite = """    fn overwrite(&mut self, tail: &[Value], holes: usize) {
-        self.known_nils = 0;
-        if self.len() > tail.len() {
-            self.expand();
-            self.buffer[self.prefix..][..tail.len()].clone_from_slice(tail);
-        } else {
-            self.prefix = 0;
-            self.holes = holes;
-            self.buffer.clear();
-            self.buffer.extend_from_slice(&tail[holes..]);
-        }
-    }"""
         spill = """    fn select(&mut self, vm: &Lua, index: &Value, len: usize, used: usize) -> Option<Values> {
         let (_, keep) = split_holes(used, self.holes);
         let tail = self.tail().get(..keep)?;
@@ -1046,22 +1020,16 @@ def check(module, model, name):
         vm.select_tail(index, len, self.tail().get(..used)?)
     }
 }"""
-        dispatch = """                    if name == Opcode::Call
-                        && b == 0
-                        && matches!(callee, Value::Native("select"))
-                        && a + 1 < r.regs.len()
-                        && end > r.regs.len()
-                        && let Some(values) =
-                            r.spill
-                                .select(self, &r.read(a + 1)?, end - a - 2, end - r.regs.len())
-                    {
-                        r.spill.truncate(end - r.regs.len());
-                        r.store_owned(a, c, values)?;
-                        r.refresh(self);
-                        continue;
-                    }"""
-        if (rust.count(tail) != 1 or
-                any(bytevm.count(s) != 1 for s in (view, expand, overwrite, spill, dispatch))):
+        dispatch = """    if name == Opcode::Call && b == 0 && vm.is_select(&callee) {
+        if let Some(values) = r.select_open(vm, a, end)? {
+            r.clip_spill(end);
+            r.store_owned(a, c, values)?;
+            r.refresh(vm);
+            return Ok(None);
+        }
+    }"""
+        kernel = (ROOT / "src/kernels/dispatch.rs").read_text(encoding="utf8")
+        if (rust.count(tail) != 1 or bytevm.count(spill) != 1 or kernel.count(dispatch) != 1):
             raise ValueError("review open select guards, projection and expanded retry")
     if name == "concat_window":
         save = """    pub(crate) fn save_concat(&mut self, start: usize, end: usize) -> Result<()> {
@@ -1836,7 +1804,7 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
     ) -> Result<Values> {
         if handle < 0 {"""
         threads = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
-        if (threads.count("if let Some(values) = self.test_slots.get(&id) {\n            values.iter().for_each(&mut visit);") != 1
+        if (threads.count("if let Some(values) = threads.test_slots.get(&id) {\n                    values.iter().for_each(visit);") != 1
                 or gc.count(".trace(id, |v| queue.extend(Object::from_value(v)));") != 1):
             raise ValueError("review parked caller row collection roots")
         resolve_receiver = """                    let target = self.call_redirect(&f, &mut redirects)?;
@@ -2188,10 +2156,15 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
         saved_values = """    #[cfg(feature = "c-host")]
     pub(super) fn visit_peer_values(&self, mut visit: impl FnMut(&Value)) -> usize {
         if let Some(prefix) = &self.prefix {
-            for (_, cell) in prefix.cells.iter() {
+            let ParkedPeerPrefix {
+                index: _,
+                cells,
+                shown: _,
+            } = prefix;
+            for (_, cell) in cells.iter() {
                 visit(&cell.borrow());
             }
-            prefix.cells.len()
+            cells.len()
         } else {
             self.slots.values.iter().for_each(visit);
             self.slots.values.len()
@@ -2209,14 +2182,15 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
     ) -> Self {
         let prefix = prefix.and_then(|(index, cells)| {
             let frame = lua.debug_state.locals.get_mut(index)?;
-            let previous = std::mem::replace(&mut frame.bindings, cells.clone());
+            let shown = frame.bindings.len();
+            frame.bindings = cells.clone();
             // The cells own the values while parked. Retain only the
             // slot positions needed to rebuild the continuation stack.
             slots.values.fill(Nil);
             Some(ParkedPeerPrefix {
                 index,
                 cells,
-                previous,
+                shown,
             })
         });
         Self {
@@ -2268,7 +2242,20 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
                 if let Some(debug) = _lua.debug_state.locals.get_mut(prefix.index)
                     && Rc::ptr_eq(&debug.bindings, &prefix.cells)
                 {
-                    debug.bindings = prefix.previous;
+                    // The frame shows its current stack, not the values
+                    // from before the suspension. The collector no longer
+                    // saw those, and a setlocal may have replaced them.
+                    debug.bindings = Rc::new(
+                        prefix
+                            .cells
+                            .iter()
+                            .zip(&frame.slots.values)
+                            .take(prefix.shown)
+                            .map(|((name, _), value)| {
+                                (name.clone(), Rc::new(RefCell::new(value.clone())))
+                            })
+                            .collect(),
+                    );
                 }
             }
             for (index, value) in &mut frame.close {
@@ -2968,13 +2955,10 @@ impl HostStrings {
         let failed_at = self.debug_state.failed_at.take();
         let overflow_site = self.debug_state.overflow_site.take();
         let busy = begin_finalization(&mut self.finalizers.busy, &mut self.debug_state.busy);
-        let mut exit = None;
         let mark = self.roots.mark();
         self.debug_state.add_guards(1);
         self.finalizers.interrupted = false;
-        let mut pending = pending;
-        while let Some(id) = pending.pop() {
-            self.finalizers.set_registered(id, false);"""
+        let mut batch = Batch {"""
         restored = """        self.finalizers.busy = false;
         self.pending_error = original;
         self.debug_state.failed = failed;
@@ -3102,16 +3086,8 @@ impl HostStrings {
                 if weak.0 || weak.1 {
                     self.weak_tables.push((id, weak.1));
                 }
-                for (key, value) in table.stored_entries() {
-                    admit_entry(
-                        weak,
-                        Object::from_key(&key),
-                        Object::from_value(value),
-                        marked,
-                        queue,
-                        pending,
-                    );
-                }
+                let mut rows = TableRows(table.stored_entries());
+                admit_rows(weak, &mut rows, marked, queue, pending);
             }
             Object::Thread(id) => {
                 #[cfg(feature = "c-host")]
@@ -3124,57 +3100,39 @@ impl HostStrings {
                     .trace(id, |v| queue.extend(Object::from_value(v)));
             }
             Object::Function(id) => {
-                if let Some(thread) = lua.threads.wrapper(id) {
-                    queue.push(Object::Thread(thread));
-                }
-                if let Some(slots) = lua.callback_slots.get(&id) {
-                    for slot in slots {
-                        queue.extend(Object::from_value(&slot.borrow()));
-                    }
-                }
-                if let Some(f) = lua.byte_functions.get(&id) {
-                    for slot in &f.upvalues {
-                        queue.extend(Object::from_value(&slot.borrow()));
-                    }
-                }
+                let captures = lua.callback_slots.get(&id).into_iter().flatten();
+                let upvalues = lua.byte_functions.get(&id).into_iter();
+                let cells = captures.chain(upvalues.flat_map(|f| &f.upvalues));
+                admit_function(lua.threads.wrapper(id), &mut FunctionCells(cells), queue);
             }
         }
     }"""
         code = re.sub(r"(?m)^ *//[^\n]*\n", "", rust)
         if code.count(wiring) != 1:
             raise ValueError("collector root, pop or object edge dispatch changed")
-        atomic = """    fn separate(&mut self, marked: &BTreeSet<Object>) -> Vec<usize> {
+        adapters = ("""    fn tenure(&mut self, marked: &BTreeSet<Object>) {
         let lua = &mut *self.lua;
         lua.collector
             .finish_mark(self.full, self.minor, marked.len());
-        if !self.full && lua.collector.mode == Mode::Generational {
-            lua.collector.old.clone_from(marked);
-        } else {
-            lua.collector.old.clear();
-        }
-        let mut finalizing = Vec::new();
+        let kept = !self.full && lua.collector.mode == Mode::Generational;
+        age(&mut lua.collector.old, kept.then_some(marked));
+    }""", """    fn take_registrations(&mut self, marked: &BTreeSet<Object>) -> Option<Vec<usize>> {
+        let order = &mut self.lua.finalizers.order;
         let unchanged = matches!(
-            &lua.finalizers.order,
+            order,
             Cow::Borrowed(ids) if ids.iter().all(|&id| marked.contains(&Object::Table(id)))
         );
-        if !unchanged {
-            lua.finalizers.order.to_mut().retain(|&id| {
-                pend_finalizer(id, marked.contains(&Object::Table(id)), &mut finalizing)
-            });
-        }
-        finalizing
+        (!unchanged).then(|| std::mem::take(order.to_mut()))
     }
 
-    fn clear_values(&mut self, marked: &BTreeSet<Object>) {
-        for &(id, weak_values) in &self.weak_tables {
-            if weak_values {
-                self.lua.tables[id].retain(|_, v| {
-                    edges::endpoint_live(Object::from_value(v), |o| marked.contains(&o))
-                });
-            }
-        }
-    }
-}"""
+    fn restore_registrations(&mut self, ids: Vec<usize>) {
+        self.lua.finalizers.order = Cow::Owned(ids);
+    }""", """    fn drop_dead_values(&mut self, table: usize, marked: &BTreeSet<Object>) {
+        self.lua.tables[table]
+            .retain(|_, v| edges::endpoint_live(Object::from_value(v), |o| marked.contains(&o)));
+    }""")
+        if any(code.count(body) != 1 for body in adapters):
+            raise ValueError("tenure, registration handover or weak value drop changed")
         entry = """    fn trace_live(&mut self, full: bool, stop_before_atomic: bool) {
         for slot in linked_bootstrap() {
             TableSlot::force(&self.tables[slot.id()]);
@@ -3198,12 +3156,10 @@ impl HostStrings {
             }
             return;
         }
-        let (mut marked, finalizing) = collect(&mut heap);
+        let (marked, finalizing) = collect(&mut heap);
         let weak_tables = heap.weak_tables;"""
         if code.count(entry) != 1:
             raise ValueError("collector entry to the marking kernels changed")
-        if code.count(atomic) != 1:
-            raise ValueError("finalizer batch, weak clearing or mark restart changed")
         complement = """        for (id, _) in weak_tables {
             if self.tables[id].is_range() {
                 continue;
@@ -3215,92 +3171,67 @@ impl HostStrings {
         #[cfg(feature = "c-host")]
         self.collector.recent_slots.clear();
         self.threads
-            .retain(|id| marked.contains(&Object::Thread(id)));
-        let tables = self.tables.len();
-        let functions = self.functions;
-        if self.free_tables.len() + self.free_functions.len() > 512 {
-            let mut candidates = vec![true; tables + functions];
-            for &id in &self.free_tables {
-                candidates[id] = false
-            }
-            for &id in &self.free_functions {
-                candidates[tables + id] = false
-            }
-            for obj in marked {
-                if let Some(slot) = edges::slot(tables, obj) {
-                    candidates[slot] = false;
-                }
-            }
-            self.collector.work.extend(
-                candidates
-                    .into_iter()
-                    .enumerate()
-                    .filter(|(_, dead)| *dead)
-                    .map(|(i, _)| edges::object(tables, i)),
-            );
-        } else {
-            marked.extend(self.free_tables.iter().copied().map(Object::Table));
-            marked.extend(self.free_functions.iter().copied().map(Object::Function));
-            self.collector.work.extend(
-                (0..tables)
-                    .map(Object::Table)
-                    .chain((0..functions).map(Object::Function))
-                    .filter(|obj| !marked.contains(obj)),
-            );
-        }"""
+            .retain(|id| marked.contains(&Object::Thread(id)));"""
         if code.count(complement) != 1:
-            raise ValueError("weak endpoint retention, thread filtering or sweep exclusions changed")
+            raise ValueError("weak endpoint retention, thread filtering changed")
         sweep = """    fn sweep(&mut self, remaining: usize) {
         self.sweep_objects(remaining, true);
     }
 
-    fn sweep_objects(&mut self, mut remaining: usize, charge_fields: bool) {
-        while remaining != 0 {
-            let Some(obj) = self.collector.work.pop() else {
-                break;
-            };
-            remaining -= 1;
-            #[cfg(feature = "c-host")]
-            if let Some(peer) = &mut self.peer {
-                peer.forget_identity(obj);
-            }
-            match obj {
-                Object::Table(id) => {
-                    if charge_fields {
-                        remaining = remaining.saturating_sub(self.tables[id].len());
-                    }
-                    self.tables[id].clear();
-                    self.metatables.remove(&id);
-                    if let Some(test) = &mut self.test_heap {
-                        test.forget(id);
-                    }
-                    #[cfg(feature = "c-host")]
-                    if let Some(peer) = &mut self.peer
-                        && let Some((handle, _, _)) = peer.objects.remove(&id)
-                    {
-                        peer.disposed
-                            .push(handle.wire(super::host_lifetime::Kind::Userdata));
-                    }
-                    self.readers.remove(id);
-                    self.free_tables.push(id);
-                }
-                Object::Function(id) => {
-                    self.callbacks.remove(&id);
-                    self.callback_slots.remove(&id);
-                    self.api_closures.remove(&id);
-                    self.threads.forget_wrapper(id);
-                    self.byte_functions.remove(&id);
-                    self.upvalue_ids.joined.remove(&id);
-                    self.free_functions.push(id);
-                }
-                Object::Thread(_) => {} // detached atomically during marking
-            }
-        }
+    fn sweep_objects(&mut self, remaining: usize, charge_fields: bool) {
+        sweep_slice(self, remaining, charge_fields);
         #[cfg(feature = "c-host")]
         if let Some(peer) = &mut self.peer {
             peer.swept = true;
         }
-    }"""
+    }
+}
+
+impl Sweeping for Lua {
+    #[inline]
+    fn next_victim(&mut self) -> Option<Object> {
+        self.collector.work.pop()
+    }
+
+    #[inline]
+    fn release(&mut self, obj: Object) -> usize {
+        #[cfg(feature = "c-host")]
+        if let Some(peer) = &mut self.peer {
+            peer.forget_identity(obj);
+        }
+        match obj {
+            Object::Table(id) => {
+                let fields = self.tables[id].len();
+                self.tables[id].clear();
+                self.metatables.remove(&id);
+                if let Some(test) = &mut self.test_heap {
+                    test.forget(id);
+                }
+                #[cfg(feature = "c-host")]
+                if let Some(peer) = &mut self.peer
+                    && let Some((handle, _, _)) = peer.objects.remove(&id)
+                {
+                    peer.disposed
+                        .push(handle.wire(super::host_lifetime::Kind::Userdata));
+                }
+                self.readers.remove(id);
+                self.free_tables.push(id);
+                fields
+            }
+            Object::Function(id) => {
+                self.callbacks.remove(&id);
+                self.callback_slots.remove(&id);
+                self.api_closures.remove(&id);
+                self.threads.forget_wrapper(id);
+                self.byte_functions.remove(&id);
+                self.upvalue_ids.joined.remove(&id);
+                self.free_functions.push(id);
+                0
+            }
+            Object::Thread(_) => 0, // detached atomically during marking
+        }
+    }
+}"""
         collect = """        self.sweep(usize::MAX);
         self.collector.debt = 0;
         self.mark_live(true);
@@ -3325,7 +3256,7 @@ impl HostStrings {
             raise ValueError("review sweep length and empty table projection")
         vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
         table_alloc = """    fn alloc(&mut self) -> usize {
-        if let Some(id) = self.free_tables.pop() {
+        if let Some(id) = take_slot(&mut self.free_tables) {
             if id <= Builtin::Os.id() {
                 self.original_libraries = false;
             }
@@ -3336,7 +3267,7 @@ impl HostStrings {
         id
     }"""
         function_alloc = """    fn alloc_function(&mut self) -> usize {
-        self.free_functions.pop().unwrap_or_else(|| {
+        take_slot(&mut self.free_functions).unwrap_or_else(|| {
             self.functions += 1;
             self.functions - 1
         })
@@ -3344,36 +3275,63 @@ impl HostStrings {
         if vm.count(table_alloc) != 1 or vm.count(function_alloc) != 1:
             raise ValueError("table or function arena reuse changed")
         coroutine = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
-        trace = """    pub(super) fn trace(&self, id: usize, mut visit: impl FnMut(&Value)) {
-        #[cfg(feature = "c-host")]
-        if let Some(values) = self.peer_prefix.get(&id) {
-            values.iter().for_each(&mut visit);
-        }
-        if id == self.current {
-            for entry in &self.unwound {
-                entry.trace(&mut visit);
-            }
-        }
-        if let Some(values) = self.test_slots.get(&id) {
-            values.iter().for_each(&mut visit);
-        }
-        if let Some(debug) = self.debug.get(&id) {
-            debug.trace(&mut visit);
-        }
-        let stack = match self.states.get(&id) {
-            Some(State::New(f)) => return visit(f),
-            Some(State::Failed(stack, e, _)) => {
-                visit(e);
-                stack
-            }
-            Some(State::Suspended(stack)) => stack,
-            _ => return,
-        };
-        for activation in stack {
-            activation.trace(&mut visit);
-        }
+        # kernels/reachability.rs proves that every part is read. The reader
+        # of each part is checked as text.
+        trace = """    pub(super) fn trace(&self, id: usize, visit: impl FnMut(&Value)) {
+        scan_thread(&mut Parts {
+            threads: self,
+            id,
+            visit,
+        });
     }"""
-        if re.sub(r"(?m)^ *//[^\n]*\n", "", coroutine).count(trace) != 1:
+        parts = """impl<F: FnMut(&Value)> ThreadParts for Parts<'_, F> {
+    #[inline]
+    fn part(&mut self, part: ThreadPart) {
+        let (threads, id, visit) = (self.threads, self.id, &mut self.visit);
+        match part {
+            ThreadPart::Prefix =>
+            {
+                #[cfg(feature = "c-host")]
+                if let Some(values) = threads.peer_prefix.get(&id) {
+                    values.iter().for_each(visit);
+                }
+            }
+            ThreadPart::Unwound => {
+                if id == threads.current {
+                    for entry in &threads.unwound {
+                        entry.trace(visit);
+                    }
+                }
+            }
+            ThreadPart::Slots => {
+                if let Some(values) = threads.test_slots.get(&id) {
+                    values.iter().for_each(visit);
+                }
+            }
+            ThreadPart::Debug => {
+                if let Some(debug) = threads.debug.get(&id) {
+                    debug.trace(visit);
+                }
+            }
+            ThreadPart::State => {
+                let stack = match threads.states.get(&id) {
+                    Some(State::New(f)) => return visit(f),
+                    Some(State::Failed(stack, e, _)) => {
+                        visit(e);
+                        stack
+                    }
+                    Some(State::Suspended(stack)) => stack,
+                    _ => return,
+                };
+                for activation in stack {
+                    activation.trace(visit);
+                }
+            }
+        }
+    }
+}"""
+        code = re.sub(r"(?m)^ *//[^\n]*\n", "", coroutine)
+        if code.count(trace) != 1 or code.count(parts) != 1:
             raise ValueError("thread slot or activation trace changed")
         thread_filter = """    pub(super) fn retain(&mut self, mut live: impl FnMut(usize) -> bool) {
         self.states.retain(|id, _| live(*id));
@@ -3391,7 +3349,7 @@ impl HostStrings {
                 or coroutine.count("self.threads.next =") != 2
                 or coroutine.count("let id = self.threads.next;") != 2):
             raise ValueError("thread map retention, wrapper resolution or monotonic IDs changed")
-        frame = (ROOT / "src/bytevm.rs").read_text(encoding="utf8")
+        frame = without_fields((ROOT / "src/bytevm.rs").read_text(encoding="utf8"))
         if frame.count("""    pub(super) fn trace(&self, visit: &mut impl FnMut(&Value)) {
         if let Some(id) = self.owner {
             visit(&Value::Function(id));
@@ -3407,7 +3365,7 @@ impl HostStrings {
         }
     }""") != 1:
             raise ValueError("review bytevm roots against trace_frame")
-        frame = (ROOT / "src/test_api.rs").read_text(encoding="utf8")
+        frame = without_fields((ROOT / "src/test_api.rs").read_text(encoding="utf8"))
         if frame.count("""    pub(super) fn trace(&self, mut visit: impl FnMut(&Value)) {
         #[cfg(feature = "c-host")]
         self.visit_peer_values(&mut visit);
@@ -4186,7 +4144,7 @@ impl HostStrings {
     if name == "advance_close":
         for call in ("match advance_close(&mut r.closers, &mut r.closing)",
                      "type PendingClose = Option<(usize, Option<usize>)>;",
-                     "let count = pending_count(a, end, r.regs.len(), r.spill.len())",
+                     "pending_count(begin, end, self.regs.len(), self.spill.len())",
                      "r.closing = Some((0, Some(count)));",
                      "let mut values = vec![Value::Nil; count];",
                      ".frame(self.mark, &self.regs, self.direct_captures()),",
@@ -4864,7 +4822,7 @@ impl ProtectedHandler {
                 or (bytevm + (ROOT / "src/kernels/dispatch.rs").read_text(encoding="utf8")).count('Step::Call(f, args, Some((event, "metamethod")))') != 1
                 or bytevm.count('Some(("close", "metamethod")),') != 1
                 or (bytevm + (ROOT / "src/kernels/dispatch.rs").read_text(encoding="utf8")).count('Some(("for iterator", "for iterator"));') != 1
-                or bytevm.count("Step::Call(callee, argv, None)") != 2):
+                or (bytevm + (ROOT / "src/kernels/dispatch.rs").read_text(encoding="utf8")).count("Step::Call(callee, argv, None)") != 2):
             raise ValueError("review named native dispatch entry and repayment")
         if (rust.count("charged_boundary(") != 2
                 or rust.count("let charged = charged_boundary(stack.len(), base);\n"
@@ -4991,7 +4949,7 @@ impl ProtectedHandler {
         if rust.count(consume) != 1 or rust.count(store) != 1:
             raise ValueError("review hook vararg table ownership")
         code = (ROOT / "src/bytevm.rs").read_text()
-        if code.count("match self.debug_state.take_hook_vararg()") != 1:
+        if code.count("self.debug_state.take_hook_vararg()") != 1:
             raise ValueError("review named vararg handoff to execution")
         pending = """        if let Some((_, value)) = hook_vararg {
             visit(value);
@@ -4999,13 +4957,14 @@ impl ProtectedHandler {
         publish = """            let value = slot.borrow().clone();
             self.debug_state.hook_vararg = Some((self.debug_state.stack.len(), value));"""
         bytevm = (ROOT / "src/bytevm.rs").read_text()
-        retirement = """                        if let Some(args) = r.varargs.take() {
-                            *args.borrow_mut() = Vec::new();
-                        }"""
-        dispatch = bytevm.split("Opcode::Varargprep => {", 1)[1].split("Opcode::Getvarg =>", 1)[0]
+        retirement = """        if let Some(args) = self.varargs.take() {
+            *args.borrow_mut() = Vec::new();
+        }"""
+        kernel = (ROOT / "src/kernels/dispatch.rs").read_text(encoding="utf8")
+        dispatch = kernel.split("fn vararg_prep(", 1)[1]
         if (rust.count(pending) != 1 or rust.count(publish) != 1
-                or dispatch.count(retirement) != 1 or dispatch.count("r.write(fixed, value)?;") != 1
-                or dispatch.index(retirement) < dispatch.index("r.write(fixed, value)?;")):
+                or bytevm.count(retirement) != 1 or dispatch.count("r.write(r.fixed(), value)?;") != 1
+                or dispatch.index("r.drop_varargs();") < dispatch.index("r.write(r.fixed(), value)?;")):
             raise ValueError("review pending table root and named argument retirement")
     if name == "hook_top":
         order = (
@@ -5073,16 +5032,6 @@ impl ProtectedHandler {
         emitter = (ROOT / "src/kernels/emitter.rs").read_text(encoding="utf8")
         if rust.count(call) != 1 or rust.count(typed) != 1 or emitter.count(emit) != 1:
             raise ValueError("ABC mnemonic lookup or encoder changed")
-    if name == "snapshot_holes":
-        scan = """fn scalar_prefix(tail: &[Value]) -> Option<usize> {
-    let holes = hole_prefix(tail);
-    tail[holes..].iter().all(scalar).then_some(holes)
-}"""
-        if (rust.count(scan) != 1
-                or rust.count("&& let Some(known_nils) = scalar_prefix(&vals[fixed..])") != 1
-                or rust.count("let holes = snapshot_holes(tail, self.spill.known_nils);") != 1
-                or rust.partition("mod tests {")[0].count("known_nils") != 6):
-            raise ValueError("review cached nil run adoption, clipping and invalidation")
     if name == "caller_slots":
         method = """    pub(super) fn gc_prefix(&self, thread: usize, frames: usize) -> usize {
         let prefix = thread_prefix(&self.call_bases, thread);
@@ -6142,7 +6091,7 @@ let method = method?;
                 or definition.count("directory: native_directory(FIELDS, $module.len() + 1),") != 1
                 or vm.count("original_libraries: true,") != 1
                 or vm.count("table.install_natives(LIBRARY.name.len() + 1, LIBRARY.fields);") != 1
-                or vm.count("self.free_tables.pop()") != 1):
+                or vm.count("take_slot(&mut self.free_tables)") != 1):
             raise ValueError("review deferred module initialization and slot reuse")
         for slot, group in modules:
             _, *fields = re.findall(r'"([^"]+)"', group)
@@ -6969,7 +6918,7 @@ fn publish_integer(cell: &Slot, value: i64) {
             raise ValueError("review table string occurrences and count conversion")
         if gc.count(header) != 1 or gc.count(replace_header) != 1 or storage.count(capacity) != 1:
             raise ValueError("review template and userdata table header deductions")
-        sweep = gc.split("    fn sweep_objects(&mut self,", 1)[1].split("\n    }", 1)[0]
+        sweep = gc.split("    fn release(&mut self, obj: Object)", 1)[1].split("\n    }", 1)[0]
         detach = verus.split("    fn detach(&mut self,obj:Object)", 1)[1].split("\n    }", 1)[0]
         pattern = (r"(?m)^ *(Object::(?:Table|Function)\(id\) => \{|"
                    r"self\.(?:metatables|callbacks|callback_slots|api_closures|byte_functions|joined|threads|readers)"
@@ -7050,19 +6999,8 @@ fn publish_integer(cell: &Slot, value: i64) {
             raise ValueError("review saved caller identity and flag destructuring")
         rust = rust.replace(signature, lowered)
     if name == "truncate":
-        restore_slots = """    fn materialize_spill(&mut self) {
-        if self.spill_extent != 0 {
-            let regs = Rc::make_mut(&mut self.regs);
-            let end = regs.len() + self.spill_extent;
-            let spill = std::mem::take(&mut self.spill);
-            regs.resize_with(regs.len() + spill.holes, || slot(Value::Nil));
-            regs.extend(spill.buffer.into_iter().skip(spill.prefix).map(slot));
-            regs.resize_with(end, || slot(Value::Nil));
-            self.spill_extent = 0;
-        }
-    }"""
-        if rust.count(restore_slots) != 1:
-            raise ValueError("review spill extent and hook visibility after CALL")
+        # The kernel's own one-line proof hints are not part of the body.
+        rust = re.sub(r"\n +#\[cfg\(verus_keep_ghost\)\]\n +proof! \{ assert\([^\n]*\); \}", "", rust)
         rust = rust.replace("fn truncate(&mut self, len: usize) {",
                             "fn truncate(&mut self, len: usize) -> () {")
     if model == "frame" and name in ("mark", "frame", "restore"):
@@ -7098,7 +7036,7 @@ fn publish_integer(cell: &Slot, value: i64) {
                 or bytevm.count("|| !vm.roots.temporary(mark, i, cell)\n            {\n                continue;") != 1
                 or bytevm.count("if !moved && !self.direct_lua_call(vm, *a, target) {\n                return false;\n            }\n            cell.replace(Value::Nil);") != 1
                 or bytevm.count("if name.is_some() || !frame.release_arguments(self, &callee, &args)") != 1
-                or bytevm.count("native_tail_return(&self.function.proto.code, self.pc, a)") != 1
+                or bytevm.count("native_tail_return(&self.function.proto.code, self.pc, a)") != 2
                 or bytevm.count("self.invoke_transferred(callee, args)") != 1
                 or coroutine.count("caller.release_arguments(self, &Value::Native(name), &args);") != 1
                 or coroutine.count("caller.release_arguments(self, &target, &args);") != 3
@@ -7639,6 +7577,12 @@ if std::mem::take(&mut self.debug_state.native_yield) {"""
     if len(dispatcher) != 1 or dispatcher[0].count(indent(boundary, " " * 24)) != 1:
         raise ValueError("review nearest protected handler selection and restoration for load(reader)")
     print("load(reader) protected handler selection and restoration match")
+
+
+def without_fields(rust):
+    # The compiler checks these exhaustive field lists. Drop them before
+    # comparing the bodies that read the fields.
+    return re.sub(r"(?ms)(^ *//[^\n]*\n)?^ *let Self \{$.*?\} = self;\n", "", rust)
 
 
 def check_handler_frames():

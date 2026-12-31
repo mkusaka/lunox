@@ -63,7 +63,6 @@
 <lunox::codegen::Generator>::name_constant
 <lunox::codegen::Generator>::reserve_body
 <lunox::codegen::Generator>::specialize_returns
-<lunox::codegen::Generator>::statements
 <lunox::codegen::Generator>::thread_jumps
 <lunox::codegen::Origin>::decoded
 <lunox::codegen::Origin>::source
@@ -127,12 +126,10 @@
 <lunox::vm::bytevm::Frame>::accept
 <lunox::vm::bytevm::Frame>::close::<lunox::vm::bytevm::ByteExit>
 <lunox::vm::bytevm::Frame>::new
-<lunox::vm::bytevm::Frame>::range
 <lunox::vm::bytevm::Frame>::read
 <lunox::vm::bytevm::Frame>::refresh
 <lunox::vm::bytevm::Frame>::release_arguments
 <lunox::vm::bytevm::Frame>::store_owned
-<lunox::vm::bytevm::Frame>::store_results
 <lunox::vm::bytevm::Frame>::transfer_range
 <lunox::vm::bytevm::Frame>::write
 <lunox::vm::debug::DebugState>::pop
@@ -221,6 +218,9 @@ lunox::kernels::expression::place
 lunox::kernels::expression::read
 lunox::kernels::expression::string_field
 lunox::kernels::flow::top_flow
+lunox::kernels::stack::range::<alloc::rcs::rc::Rc<alloc::vec::Vec<alloc::rcs::rc::Rc<core::cell::RefCell<lunox::vm::Value>>>>>
+lunox::kernels::stack::store_results::<alloc::rcs::rc::Rc<alloc::vec::Vec<alloc::rcs::rc::Rc<core::cell::RefCell<lunox::vm::Value>>>>>
+lunox::kernels::statement::statements
 lunox::kernels::upvalues::upvalue_slot
 lunox::lexer::keyword
 lunox::lexer::symbol

@@ -6,22 +6,28 @@ use super::locals::{extra_field, shared_extra, with_extra};
 pub(crate) use super::meta::{Operation, numeric_primitive};
 use super::{Key, Lua, Rc, RefCell, Result, Slot, Value, Values, at, table_id};
 use crate::chunk::{Constant, Proto};
-use crate::kernels::arguments::{argument_gap, hole_prefix, snapshot_holes};
+use crate::kernels::arguments::{argument_gap, hole_prefix};
 use crate::kernels::concat::concat_window;
 use crate::kernels::constructor::list_key;
 use crate::kernels::continuation::error_argument;
-use crate::kernels::dispatch::{begin_call, complete, concat_step, execute, retry_arithmetic};
+use crate::kernels::dispatch::{
+    call, complete, concat_step, execute, retry_arithmetic, return_values, set_list, vararg,
+    vararg_prep,
+};
 use crate::kernels::fallback::arithmetic_operands;
 use crate::kernels::fetch::fetch_word;
 use crate::kernels::flow::{
-    fetch_arithmetic, fetch_extra, jump_pc, native_tail_return, open_top, paired_jump,
+    fetch_arithmetic, fetch_extra, jump_pc, native_tail_return, paired_jump,
 };
 use crate::kernels::live_close::rebind_closers;
-use crate::kernels::open_results::{adopt_prefix, return_len, split_holes};
+use crate::kernels::open_results::split_holes;
+#[cfg(kani)]
+use crate::kernels::open_results::{adopt_prefix, return_len};
 use crate::kernels::operands::{result_end, split_range};
 pub(crate) use crate::kernels::pending::CloseAction;
 use crate::kernels::pending::{advance_close, commit_return, pending_count};
 use crate::kernels::register::primitive_integer;
+use crate::kernels::stack::{self, Spill, clear_from};
 use crate::kernels::upvalues::bind_slots;
 use crate::kernels::writer::blame_register;
 use crate::opcode::{Instruction, Opcode};
@@ -181,26 +187,6 @@ pub(crate) struct Frame {
     spill_extent: usize,
 }
 
-// Owned results can stay in their original allocation. The prefix is
-// moved into ordinary register cells and its vacant slots hold only nil.
-// The remaining values are always scalars with no GC edges.
-#[derive(Default)]
-struct Spill {
-    buffer: Values,
-    prefix: usize,
-    // A borrowed vararg list or a caller's temporary snapshot may have
-    // a long run of nil slots before its first actual value.
-    holes: usize,
-    // Unlike holes, these nils are physically present in an adopted
-    // tail. Truncation can shorten the known run. Any overwrite drops it.
-    known_nils: usize,
-}
-
-fn scalar_prefix(tail: &[Value]) -> Option<usize> {
-    let holes = hole_prefix(tail);
-    tail[holes..].iter().all(scalar).then_some(holes)
-}
-
 // Binding fixed parameters consumes a prefix of the argument vector.
 // Where the varargs start with nils, keep them in the vacated slots and
 // shift only the suffix after the run. No register or debug view aliases
@@ -234,44 +220,6 @@ pub(super) fn bind_arguments(
 }
 
 impl Spill {
-    fn tail(&self) -> &[Value] {
-        &self.buffer[self.prefix..]
-    }
-
-    fn len(&self) -> usize {
-        self.holes + self.tail().len()
-    }
-
-    fn truncate(&mut self, len: usize) {
-        let (holes, keep) = split_holes(len, self.holes);
-        self.holes = holes;
-        if keep < self.tail().len() {
-            self.buffer.truncate(self.prefix + keep);
-        }
-    }
-
-    fn expand(&mut self) {
-        if self.holes != 0 {
-            let len = self.len();
-            self.buffer.resize(len, Value::Nil);
-            self.buffer.rotate_right(self.holes);
-            self.holes = 0;
-        }
-    }
-
-    fn overwrite(&mut self, tail: &[Value], holes: usize) {
-        self.known_nils = 0;
-        if self.len() > tail.len() {
-            self.expand();
-            self.buffer[self.prefix..][..tail.len()].clone_from_slice(tail);
-        } else {
-            self.prefix = 0;
-            self.holes = holes;
-            self.buffer.clear();
-            self.buffer.extend_from_slice(&tail[holes..]);
-        }
-    }
-
     // Try the visible suffix first. A selection starting in the nil run
     // needs all its holes, even when the result list consists solely of nil.
     fn select(&mut self, vm: &Lua, index: &Value, len: usize, used: usize) -> Option<Values> {
@@ -284,13 +232,6 @@ impl Spill {
         self.expand();
         vm.select_tail(index, len, self.tail().get(..used)?)
     }
-}
-
-fn scalar(v: &Value) -> bool {
-    matches!(
-        v,
-        Value::Nil | Value::Bool(_) | Value::Int(_) | Value::Float(_)
-    )
 }
 
 #[cfg(kani)]
@@ -525,7 +466,7 @@ impl Frame {
         }
     }
 
-    fn refresh(&mut self, vm: &mut Lua) {
+    pub(crate) fn refresh(&mut self, vm: &mut Lua) {
         self.mark = Some(
             vm.roots
                 .frame(self.mark, &self.regs, self.direct_captures()),
@@ -542,6 +483,33 @@ impl Frame {
     }
 
     pub(super) fn trace(&self, visit: &mut impl FnMut(&Value)) {
+        // A new field must be classified before this pattern compiles again.
+        let Self {
+            // Upvalues are read by direct_captures or by the owner's scan.
+            // Constants hold no arena object.
+            function: _,
+            owner: _,
+            #[cfg(feature = "c-host")]
+                exposed_error: _,
+            varargs: _,
+            // Register indices and pause points only.
+            suspension: _,
+            native_dispatch: _,
+            concat: _,
+            closers:
+                CloseStack {
+                    registers: _,
+                    values: _,
+                },
+            closing: _,
+            mark: _,
+            regs: _,
+            pc: _,
+            top: _,
+            // Scalars only.
+            spill: _,
+            spill_extent: _,
+        } = self;
         if let Some(id) = self.owner {
             visit(&Value::Function(id));
         }
@@ -770,72 +738,98 @@ impl Frame {
         )
     }
 
-    fn range(&self, begin: usize, end: usize) -> Result<Values> {
-        let (fixed_end, spill_end) = split_range(end, self.regs.len());
-        let fixed = self
-            .regs
-            .get(begin..fixed_end)
-            .ok_or("invalid register range")?;
-        let (holes, keep) = split_holes(spill_end, self.spill.holes);
-        let tail = self
-            .spill
-            .tail()
-            .get(..keep)
-            .ok_or("invalid open result range")?;
-        let mut values = Vec::with_capacity(fixed.len() + spill_end);
-        values.extend(fixed.iter().map(|v| v.borrow().clone()));
-        values.resize(values.len() + holes, Value::Nil);
-        values.extend_from_slice(tail);
-        Ok(values)
+    pub(crate) fn range(&self, begin: usize, end: usize) -> Result<Values> {
+        Ok(stack::range(&self.regs, &self.spill, begin, end)?)
     }
 
-    // For RETURN the frame is leaving without any pending close method.
-    // For CALL the caller stays live. Keep a compact independent snapshot
-    // of a sparse tail for later hooks and pass the original allocation
-    // to the callee. In both cases re-read the shared fixed cells.
-    fn transfer_range(&mut self, begin: usize, end: usize, returning: bool) -> Result<Values> {
-        let layout = (self.spill.prefix, self.spill.tail().len());
-        if self.spill.holes == 0
-            && let Some(len) = return_len((begin, end), self.regs.len(), layout)
-        {
-            let saved = if returning {
-                self.spill_extent = 0;
-                Spill::default()
-            } else {
-                let tail = &self.spill.tail()[..end - self.regs.len()];
-                let holes = snapshot_holes(tail, self.spill.known_nils);
-                if holes <= tail.len() / 2 {
-                    return self.range(begin, end);
-                }
-                Spill {
-                    buffer: tail[holes..].to_vec(),
-                    prefix: 0,
-                    holes,
-                    known_nils: 0,
-                }
-            };
-            let mut values = std::mem::replace(&mut self.spill, saved).buffer;
-            values.truncate(len);
-            for (dst, cell) in values.iter_mut().zip(&self.regs[begin..]) {
-                *dst = cell.borrow().clone();
-            }
-            return Ok(values);
-        }
-        self.range(begin, end)
+    pub(crate) fn transfer_range(
+        &mut self,
+        begin: usize,
+        end: usize,
+        returning: bool,
+    ) -> Result<Values> {
+        let (regs, spill, extent) = (&self.regs, &mut self.spill, &mut self.spill_extent);
+        Ok(stack::transfer_range(
+            regs, spill, extent, begin, end, returning,
+        )?)
     }
 
     // Debug hooks can read and replace even temporary values. Materialize
     // before exposing the frame, or if a later open list needs GC roots.
     fn materialize_spill(&mut self) {
-        if self.spill_extent != 0 {
-            let regs = Rc::make_mut(&mut self.regs);
-            let end = regs.len() + self.spill_extent;
-            let spill = std::mem::take(&mut self.spill);
-            regs.resize_with(regs.len() + spill.holes, || slot(Value::Nil));
-            regs.extend(spill.buffer.into_iter().skip(spill.prefix).map(slot));
-            regs.resize_with(end, || slot(Value::Nil));
-            self.spill_extent = 0;
+        stack::materialize(&mut self.regs, &mut self.spill, &mut self.spill_extent);
+    }
+
+    pub(crate) fn clip_spill(&mut self, end: usize) {
+        self.spill.truncate(split_range(end, self.regs.len()).1);
+    }
+
+    pub(crate) fn clear_dead(&mut self, from: usize) {
+        clear_from(&mut self.regs, from);
+    }
+
+    // The count or suffix of an open scalar spill, for a select that needs
+    // no argument list.
+    pub(crate) fn select_open(&mut self, vm: &Lua, a: usize, end: usize) -> Result<Option<Values>> {
+        let width = self.regs.len();
+        if a + 1 >= width || end <= width {
+            return Ok(None);
         }
+        let index = self.read(a + 1)?;
+        Ok(self.spill.select(vm, &index, end - a - 2, end - width))
+    }
+
+    pub(crate) fn closers_empty(&self) -> bool {
+        self.closers.values.is_empty()
+    }
+
+    pub(crate) fn pending(&self, begin: usize, end: usize) -> Result<usize> {
+        pending_count(begin, end, self.regs.len(), self.spill.len())
+            .ok_or_else(|| "invalid return registers".into())
+    }
+
+    // Only registers captured by direct children need a new cell. Aliases
+    // in the closures keep the old one.
+    pub(crate) fn detach_captured(&mut self) -> Result<()> {
+        for child in &self.function.proto.protos {
+            for upvalue in child.upvalues.iter().filter(|u| u.in_stack) {
+                let cell = Rc::make_mut(&mut self.regs)
+                    .get_mut(usize::from(upvalue.index))
+                    .ok_or("invalid captured register")?;
+                let value = cell.borrow().clone();
+                *cell = slot(value);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn tail_returns(&self, a: usize) -> Result<bool> {
+        native_tail_return(&self.function.proto.code, self.pc, a)
+    }
+
+    pub(crate) fn variadic(&self) -> bool {
+        self.function.proto.flags & 1 != 0
+    }
+
+    pub(crate) fn vatab(&self) -> bool {
+        const PF_VATAB: u8 = 2;
+        self.function.proto.flags & PF_VATAB != 0
+    }
+
+    pub(crate) fn fixed(&self) -> usize {
+        usize::from(self.function.proto.num_params)
+    }
+
+    pub(crate) fn drop_varargs(&mut self) {
+        // Clearing the list also drops it from the active root snapshot.
+        if let Some(args) = self.varargs.take() {
+            *args.borrow_mut() = Vec::new();
+        }
+    }
+
+    pub(crate) fn store_varargs(&mut self, a: usize, c: usize) -> Result<()> {
+        let extra = self.varargs.clone();
+        with_extra(extra.as_ref(), |args| self.store_results(a, c, args))
     }
 
     pub(crate) fn save_concat(&mut self, start: usize, end: usize) -> Result<()> {
@@ -847,27 +841,16 @@ impl Frame {
         result_end(&mut self.top, start, count).ok_or_else(|| "missing open result list".into())
     }
 
-    fn store_owned(&mut self, start: usize, count: usize, mut vals: Values) -> Result<()> {
-        let old = self.spill.len();
-        if count == 0
-            && let Some(fixed) = adopt_prefix(start, vals.len(), self.regs.len(), old)
-            && let Some(known_nils) = scalar_prefix(&vals[fixed..])
-        {
-            let end = open_top(start, vals.len()).ok_or("open result overflow")?;
-            for (cell, value) in self.regs[start..].iter().zip(&mut vals) {
-                cell.replace(std::mem::replace(value, Value::Nil));
-            }
-            self.top = Some(end);
-            self.spill_extent = self.spill_extent.max(vals.len() - fixed);
-            self.spill = Spill {
-                buffer: vals,
-                prefix: fixed,
-                holes: 0,
-                known_nils,
-            };
-            return Ok(());
-        }
-        self.store_results(start, count, &vals)
+    pub(crate) fn store_owned(&mut self, start: usize, count: usize, vals: Values) -> Result<()> {
+        Ok(stack::store_owned(
+            &mut self.regs,
+            &mut self.spill,
+            &mut self.spill_extent,
+            &mut self.top,
+            start,
+            count,
+            vals,
+        )?)
     }
 
     pub(crate) fn store_results(
@@ -876,40 +859,15 @@ impl Frame {
         count: usize,
         vals: &[Value],
     ) -> Result<()> {
-        let n = if count == 0 {
-            if start > self.regs.len() {
-                return Err("invalid result register".into());
-            }
-            let end = open_top(start, vals.len()).ok_or("open result overflow")?;
-            self.top = Some(end);
-            if end > self.regs.len() {
-                let fixed = self.regs.len() - start;
-                let tail = &vals[fixed..];
-                let holes = hole_prefix(tail);
-                if tail[holes..].iter().all(scalar) {
-                    // Keep any slots above the new top until CALL clears
-                    // them. A shorter result list does not write those slots.
-                    self.spill_extent = self.spill_extent.max(tail.len());
-                    self.spill.overwrite(tail, holes);
-                    fixed
-                } else {
-                    self.materialize_spill();
-                    if end > self.regs.len() {
-                        Rc::make_mut(&mut self.regs).resize_with(end, || slot(Value::Nil));
-                    }
-                    vals.len()
-                }
-            } else {
-                vals.len()
-            }
-        } else {
-            self.top = None;
-            count - 1
-        };
-        for i in 0..n {
-            self.write(start + i, at(vals, i))?;
-        }
-        Ok(())
+        Ok(stack::store_results(
+            &mut self.regs,
+            &mut self.spill,
+            &mut self.spill_extent,
+            &mut self.top,
+            start,
+            count,
+            vals,
+        )?)
     }
 }
 
@@ -1154,7 +1112,7 @@ impl Lua {
     }
 
     #[cold]
-    fn instruction_error(&mut self, r: &Frame, err: String) -> String {
+    pub(crate) fn instruction_error(&mut self, r: &Frame, err: String) -> String {
         let prefix = self.instruction_prefix(r);
         self.operand_error(prefix, err, None)
     }
@@ -1239,6 +1197,66 @@ impl Lua {
         self.live_upvalues(frame)
             .get(index)
             .ok_or_else(|| "invalid upvalue".into())
+    }
+
+    pub(crate) fn list_target(&self, value: Value) -> Result<usize> {
+        table_id(value)
+    }
+
+    #[cold]
+    pub(crate) fn table_overflow(&self) -> String {
+        "table overflow".into()
+    }
+
+    pub(crate) fn list_set(
+        &mut self,
+        id: usize,
+        base: usize,
+        i: usize,
+        value: Value,
+    ) -> Result<()> {
+        self.checked_set(id, Key::Int(list_key(base as i64, i)), value)
+    }
+
+    pub(crate) fn is_select(&self, callee: &Value) -> bool {
+        matches!(callee, Value::Native("select"))
+    }
+
+    // A direct setmetatable on a plain table neither reenters Lua nor uses
+    // stack slots beyond its two arguments. On return the caller's full
+    // register window is live again.
+    pub(crate) fn untouched(&self, callee: &Value, argv: &[Value]) -> bool {
+        matches!(callee, Value::Native("setmetatable"))
+            && !self.debug_state.hook_enabled
+            && matches!(argv, [Value::Table(id), Value::Table(_) | Value::Nil]
+                if self.table_metatable(*id).is_none())
+    }
+
+    #[cold]
+    pub(crate) fn pending_tail_close(&self) -> String {
+        "tail call with a pending close".into()
+    }
+
+    pub(crate) fn start_return(&mut self, r: &mut Frame, count: usize) -> Result<()> {
+        rebind_closers(&r.closers.registers, &mut r.closers.values, &r.regs, 0)
+            .ok_or("invalid close register")?;
+        r.closing = Some((0, Some(count)));
+        r.refresh(self);
+        Ok(())
+    }
+
+    #[cold]
+    pub(crate) fn missing_varargs(&self) -> String {
+        "missing varargs".into()
+    }
+
+    pub(crate) fn hook_vararg(&mut self) -> Option<Value> {
+        self.debug_state.take_hook_vararg()
+    }
+
+    pub(crate) fn pack_varargs(&mut self, r: &Frame) -> Result<Value> {
+        let args = with_extra(r.varargs.as_ref(), <[Value]>::to_vec);
+        Ok(at(&self.table_lib("table.pack", args)?, 0))
     }
 
     pub(crate) fn upvalue(&self, r: &Frame, index: usize) -> Result<Value> {
@@ -1438,7 +1456,6 @@ impl Lua {
         r.refresh(self);
         let f = r.function.clone();
         let p = &f.proto;
-        let fixed = usize::from(p.num_params);
         let varargs = r.varargs.clone();
         let extra = varargs.as_ref();
         let mut skip_hook = match r.suspension.paused_hook.take() {
@@ -1527,140 +1544,19 @@ impl Lua {
                 locals.registers(&f, r.pc - 1, &r.regs, extra, a);
             }
             match name {
-                Opcode::Setlist => {
-                    let id = table_id(r.read(a)?)?;
-                    let extra = if ins.k() { r.extra()? } else { 0 };
-                    let base = ins.table_offset(extra).ok_or("table overflow")? as i64;
-                    let end = if ins.vb() == 0 {
-                        r.end(a + 1, 0)?
-                    } else {
-                        a + 1 + ins.vb()
-                    };
-                    let values = r.range(a + 1, end)?;
-                    if !values.is_empty() {
-                        let size = usize::try_from(base + values.len() as i64)
-                            .map_err(|_| "table overflow")?;
-                        self.reserve_list(id, size)?;
-                    }
-                    for (i, v) in values.into_iter().enumerate() {
-                        self.checked_set(id, Key::Int(list_key(base, i)), v)?;
-                    }
-                }
+                Opcode::Setlist => set_list(self, r, ins)?,
                 Opcode::Call | Opcode::Tailcall => {
-                    let (callee, end) = begin_call(self, r, a, b)?;
-                    // An open scalar spill lies above every fixed register.
-                    // A pure select needs only its count or a borrowed suffix;
-                    // leave the registers and remaining spill visible to hooks.
-                    if name == Opcode::Call
-                        && b == 0
-                        && matches!(callee, Value::Native("select"))
-                        && a + 1 < r.regs.len()
-                        && end > r.regs.len()
-                        && let Some(values) =
-                            r.spill
-                                .select(self, &r.read(a + 1)?, end - a - 2, end - r.regs.len())
-                    {
-                        r.spill.truncate(end - r.regs.len());
-                        r.store_owned(a, c, values)?;
-                        r.refresh(self);
-                        continue;
+                    if let Some(step) = call(self, r, name, a, b, c)? {
+                        return Ok(step);
                     }
-                    let argv = r.transfer_range(a + 1, end, false)?;
-                    // CALL sets the stack top. Dead temporaries above it must
-                    // not retain weak keys through a collection in the callee.
-                    r.spill.truncate(split_range(end, r.regs.len()).1);
-                    // A direct setmetatable on a plain table neither reenters
-                    // Lua nor uses stack slots beyond its two arguments. On
-                    // return the caller's full register window is live again.
-                    let untouched = matches!(callee, Value::Native("setmetatable"))
-                        && !self.debug_state.hook_enabled
-                        && matches!(argv.as_slice(), [Value::Table(id), Value::Table(_) | Value::Nil]
-                            if self.table_metatable(*id).is_none());
-                    if !untouched {
-                        for dead in &r.regs[end.min(r.regs.len())..] {
-                            dead.replace(Value::Nil);
-                        }
-                    }
-                    if name == Opcode::Tailcall {
-                        if !r.closers.values.is_empty() {
-                            return Err("tail call with a pending close".into());
-                        }
-                        // A native tail callee returns through the trailing
-                        // open RETURN. Its caller stays inspectable across
-                        // a yield and receives a normal return hook.
-                        if self.tail_keeps_caller(&callee) && native_tail_return(&p.code, r.pc, a)?
-                        {
-                            r.suspension.waiting = Some(Destination::Results(a, 0));
-                            return Ok(Step::Call(callee, argv, None));
-                        }
-                        // Drop this frame before the shared dispatcher enters
-                        // its successor. Captured registers retain their slots.
-                        return Ok(Step::End(ByteExit::TailCall(callee, argv)));
-                    }
-                    r.suspension.waiting = Some(Destination::Results(a, c));
-                    return Ok(Step::Call(callee, argv, None));
                 }
                 Opcode::Return => {
-                    let end = r.end(a, b)?;
-                    if r.closers.values.is_empty() {
-                        return Ok(Step::End(ByteExit::Return(r.transfer_range(a, end, true)?)));
-                    }
-                    let count = pending_count(a, end, r.regs.len(), r.spill.len())
-                        .ok_or("invalid return registers")?;
-                    // luaF_close closes upvalues before running the first
-                    // handler. Only registers captured by direct children
-                    // need a new cell. Aliases in the closures keep the old one.
-                    for child in &p.protos {
-                        for upvalue in child.upvalues.iter().filter(|u| u.in_stack) {
-                            let cell = Rc::make_mut(&mut r.regs)
-                                .get_mut(usize::from(upvalue.index))
-                                .ok_or("invalid captured register")?;
-                            let value = cell.borrow().clone();
-                            *cell = slot(value);
-                        }
-                    }
-                    rebind_closers(&r.closers.registers, &mut r.closers.values, &r.regs, 0)
-                        .ok_or("invalid close register")?;
-                    r.closing = Some((0, Some(count)));
-                    r.refresh(self);
-                }
-                Opcode::Varargprep => {
-                    const PF_VATAB: u8 = 2;
-                    if p.flags & PF_VATAB != 0 {
-                        let value = match self.debug_state.take_hook_vararg() {
-                            Some(value) => value,
-                            None => {
-                                let args = with_extra(extra, <[Value]>::to_vec);
-                                at(&self.table_lib("table.pack", args)?, 0)
-                            }
-                        };
-                        r.write(fixed, value)?;
-                        // The named table now owns these arguments. Drop
-                        // the original list only after packing succeeds,
-                        // including references in the active root snapshot.
-                        if let Some(args) = r.varargs.take() {
-                            *args.borrow_mut() = Vec::new();
-                        }
+                    if let Some(step) = return_values(self, r, a, b)? {
+                        return Ok(step);
                     }
                 }
-                Opcode::Vararg if !ins.k() => {
-                    if p.flags & 1 == 0 {
-                        return Err("missing varargs".into());
-                    }
-                    with_extra(extra, |args| r.store_results(a, c, args))?;
-                    if c == 0 {
-                        r.refresh(self);
-                    }
-                }
-                Opcode::Vararg => {
-                    let vals = self
-                        .expand_varargs(r.read(b)?, c.checked_sub(1), usize::from(p.max_stack))
-                        .map_err(|err| self.instruction_error(r, err))?;
-                    r.store_owned(a, c, vals)?;
-                    if c == 0 {
-                        r.refresh(self);
-                    }
-                }
+                Opcode::Varargprep => vararg_prep(self, r)?,
+                Opcode::Vararg => vararg(self, r, ins)?,
                 _ => {
                     if let Some(step) = execute(self, r, name, ins)? {
                         return Ok(step);
@@ -1997,7 +1893,7 @@ assert(ok==false and line==origin and calls==2)
 
         let mut rooted = vec![Value::Nil; 1024];
         rooted[1023] = Value::Table(8);
-        assert_eq!(scalar_prefix(&rooted), None);
+        assert_eq!(crate::kernels::stack::scalar_prefix(&rooted), None);
         Ok(())
     }
 

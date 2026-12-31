@@ -1030,38 +1030,70 @@ numeric conversions, yielding or user-defined concatenation.
 
 Run `verus --crate-type lib verification/dispatch.rs`. The unit verifies
 [src/kernels/dispatch.rs](../src/kernels/dispatch.rs), which the runtime
-calls for every tag except SETLIST, CALL, TAILCALL, RETURN, VARARGPREP and
-VARARG, and also for the call preparation of CALL and TAILCALL, pending
-CONCAT reductions and a hook's arithmetic continuation. `step_post` is one
-step theorem over those tags. For the index, assignment, unary, comparison,
+calls for every tag, and also for pending CONCAT reductions and a hook's
+arithmetic continuation. `step_post` is one step theorem over the tags of
+`execute`; SETLIST, CALL with TAILCALL, RETURN, VARARG and VARARGPREP have
+`list_post`, `transfer_post`, `return_post`, `vararg_post` and `prep_post`.
+They state which stack slots become the arguments, results and list items,
+what is cleared, parked or recorded, and every error exit. The values a
+store leaves behind are the theorem of the next section. For the index, assignment, unary, comparison,
 arithmetic and concatenation families it states which operation is selected
 and in what operand order, that a metamethod call publishes the caller site,
 parks the destination and writes no register, and that a failed selection
 keeps only the effects before it (the SELF receiver copy, the shrunk CONCAT
 window, hook edits) and which register or helper is blamed at which pc.
-ERRNNIL and the call preparation have the same error statement. The clauses
-for LFALSESKIP, TESTSET, TFORPREP, FORPREP and FORLOOP say nothing about a
-failing exit, and a LOADNIL range that runs past the frame is written up to
-its end before failing.
+ERRNNIL and the call preparation have the same error statement. The branch
+and loop tags state every exit, including the writes that precede a bad
+jump target.
 
 The kernel is the running code. The `Frame` and `Lua` it is checked
-against are models. Each VM method logs one event and returns an answer from
-the initial state, and some models are fixed simplifications:
-
-- `uncallable` leaves the frame unchanged. Under the C host the runtime
-  truncates the registers.
-- `end` leaves the frame unchanged. The runtime consumes an open top.
-- `numeric_primitive` ignores the operator, `has_metatable` is true only
-  for odd table ids and `whole_float` clamps negative values.
-- The callability checks and the tracking calls share one unit answer.
+against are models. The header of [dispatch.rs](dispatch.rs) lists every
+assumed method. Each either follows the contract of the kernel it calls or
+returns an arbitrary answer from the initial state. `primitive_math` and the
+two numeric loop steps are arbitrary functions of their arguments.
 
 The theorem therefore assumes that the runtime methods behave like those
 models, including lookup, the metamethod choice inside a `prepare_*` call,
 error text, hooks and GC, and that the shared cells of a frame behave like
-its vector of registers. CALL and TAILCALL transfer, RETURN, SETLIST, the
-variadic tags, closer calls, GC polls and resumption are outside this unit.
+its vector of registers. Closer calls, GC polls, the native select and
+resumption beyond the next paragraph are arbitrary answers or outside this
+unit.
+
+Composition is two functions of the unit that call the kernels. `trace` runs
+any sequence of validated steps of one frame, including the delivery of a
+returned value, and shows that the constants, code length and frame size do
+not change, the registers never shrink below the frame size, the pc stays in
+the code and every step that leaves for a call or a hook has a destination to
+resume with. It stops at the first error. `call_then_resume` shows that a
+metamethod call followed by its result leaves the frame as an immediate value
+would.
+
+The register reads and order checks of CONCAT, SELF, CLOSE and TFORCALL may
+differ from a plain reading of the opcode only on code that `validate`
+rejects; `rejects_the_shapes_the_dispatch_kernel_assumes_away` in
+src/validate.rs holds that assumption.
 The table in the next section describes the mixed model and does not count
 this unit.
+
+## Register transfer kernel
+
+Run `verus --crate-type lib verification/stack.rs`. The unit verifies
+[src/kernels/stack.rs](../src/kernels/stack.rs), which holds the runtime's
+spill and the bodies of `Frame`'s range, transfer, result store, spill
+materialization and dead slot clearing. The stack it speaks about is the
+registers followed by the spill's logical values. `range` returns the
+requested slice. `transfer_range`, which passes CALL arguments and RETURN
+results, returns the same slice and leaves a live caller's slots below the
+end unchanged. `store_results` and `store_owned` either make the whole list
+readable from its start and set top after it, or fill a fixed count with nil
+padding, and keep everything below the start. Materializing the spill does
+not change the stack.
+
+The registers are behind the `Cells` trait. Its five contracts are assumed of
+[src/cells.rs](../src/cells.rs): one value per index, and a write changes
+only that index. Who else holds a cell (an open upvalue, a parked root) is
+outside them. The unit does not cover `Spill::select`, the detachment of
+captured cells or the callers that compute the bounds.
 
 ## Dispatch coverage and limits
 
@@ -1429,7 +1461,9 @@ The graph and comparison assumptions
 still require a faithful projection of runtime objects.
 
 Run `verus --crate-type lib verification/bitmap.rs` to verify the executable
-`entry_edges`, `endpoint_live`, `slot` and `object` helpers. The first checks key retention
+`entry_edges`, `endpoint_live`, `slot` and `object` helpers. The runtime no
+longer calls `slot` or `object`; only the sweep models and their Kani
+harness do. The first checks key retention
 and value admission for each object variant against the weak flags and
 the supplied marked-set lookup contract. It leaves correctness of the
 lookup and subsequent queue processing to separate checks. The second
@@ -1607,11 +1641,14 @@ separate table and function free lists and a marked-set snapshot. It
 selects the dense path for more than 512 free slots. Given the
 `gc_graph::marked_exact` from either pass, its candidates
 are precisely the non-free table and function IDs outside the live set.
-The checker pins both production branches. This assumes in-range
+These two are models of the previous runtime construction. The runtime now
+calls `sweep_list_dense` and `sweep_list_sparse`, proved in the atomic mark
+unit. This assumes in-range
 snapshots and accurate membership of the marked iterator. It does not
 establish the initial free-list invariants.
 
-`sweep_slice` carries that worklist partition through any nonnegative
+The model `sweep_slice` in `verification/bitmap.rs`, which predates the
+runtime kernel of the same name, carries that worklist partition through any nonnegative
 budget using the guest table lengths for the additional saturating charge.
 Each pop transfers one unmarked identity to the correct free list. Given
 valid, duplicate-free lists disjoint from the live set, both lists retain
@@ -1721,7 +1758,7 @@ arena cost that fits the budget, and no intervening finalizer mutations.
 The source checker pins the ordering of the full mark and sweep calls.
 
 `allocate_id` models the shared last-in, first-out rule of the table and
-function allocators. `reuse_during_sweep` proves that a successful pop
+function allocators. In the same model, `reuse_during_sweep` proves that a successful pop
 or growth cannot select an unswept or live identity. Adding the new
 identity to the protected set leaves the pending worklist unchanged
 and preserves the partition and both free lists. `bounded_marks` derives
@@ -5167,22 +5204,84 @@ old set of a minor cycle only adds survivors. `deferred_survive` shows
 that a batch whose finalizers were refused memory stays marked through the
 deferred lane.
 
-The assumptions are the four contracts of `Collectable`: `lane` reports
-all roots of its lane, `scan` all edges of one object, `separate`
-partitions the registrations and replaces the old set only by marks, and
-`clear_values` removes only edges of rows that were already read. The
-theorem also requires `lawful()`, the order laws of `Object`, and that
-every root, edge and registration is allocated. Nothing discharges these
-for `src/gc.rs`. Its derived equality is outside the proof.
+The mark also calls `separate`, `partition` and `clear_weak_values`, and
+`Trace::scan` calls `admit_rows` for the rows of a table. `partition`
+splits the registration list against the first mark, keeping the order of
+both halves. `clear_weak_values` leaves only marked values in every
+weak-valued table that was listed when the second pass starts, and
+`collect` asserts that there, before anything is resurrected.
+`admit_rows` admits every row its iterator yields. `admit_function` admits
+the wrapped thread of a function and every object its cell iterator yields.
+`Threads::trace` goes through `scan_thread`, which reads every
+`ThreadPart`; the reader of each part matches the enum without a wildcard.
 
-Two contracts are weaker than the runtime. With the C host, scanning a
-thread can clear the registers of a failed frame, so `scan` does not keep
-the graph exactly. Marks made before the clearing remain, which only
-retains more. `clear_values` bounds what may be removed, so that weak
-values are cleared before resurrection is pinned by the source checker
-and not proved.
+The assumptions are the contracts of `Collectable`, `Rows`, `Cells` and
+`ThreadParts`: `next_cell` yields each cell of one function once, `part`
+reports every value of one source of a thread, `lane`
+reports all roots of its lane, `scan` all edges of one object, `tenure`
+replaces the old set only by marks, `take_registrations` hands out the
+whole list unless every entry is marked, `restore_registrations` stores
+it, `drop_dead_values` removes exactly the unmarked values of one table
+and `next_row` yields each stored entry once. The theorem also requires
+`lawful()`, the order laws of `Object`, and that every root, edge and
+registration is allocated. Nothing discharges these for `src/gc.rs`. Its
+derived equality is outside the proof. `Trace::scan` is not verified as a
+whole: the metatable edge, the wrapper lookup, the choice of a function's cell
+lists and the walk inside each part of a thread stay assumed. The frame, continuation and
+substitution traces list every field, so a new one stops the build.
 
-The theorem does not cover edge enumeration inside tables, threads or
-closures, construction of the sweep list, the order in which `finalize`
-calls a batch, maintenance of the generational age sets or allocation
-refusal during table growth.
+With the C host, scanning a thread can clear the registers of a failed
+frame, so `scan` does not keep the graph exactly. Marks made before the
+clearing remain, which only retains more.
+
+`Trace` builds the sweep list with `sweep_list_dense` when more than 512
+slots are free and with `sweep_list_sparse` otherwise. Both append to the
+work list exactly the slots that are neither marked nor free, in slot
+order. `victims_exact` shows that each appears once and `listed_apart` that
+no listed slot is also free.
+
+The runtime releases that list in slices through `sweep_slice`, which
+releases exactly a suffix of it, last entry first, and makes progress on a
+positive budget. Allocations take free slots through `take_slot`.
+`sweep_apart` shows that a slice keeps the waiting and free slots apart.
+`taken_not_released` combines the two kernel contracts: a slot taken from
+a free list is neither released by a slice nor left waiting.
+`grown_not_listed` shows that the next index of an arena is not on the list
+that a mark built. Growth itself is a std push outside the kernels.
+Assumed: the work list is empty when a mark starts, the free
+lists and the marks lie inside the arenas, `next_mark` yields each mark,
+`next_victim` pops the work list and `release` moves its object to the free
+list of its kind without touching the work list. The C host also moves a
+dead suffix to the end of the list before the first slice. That reordering
+and the drain before a mode switch are not proved.
+
+Every write of the old set goes through `age`, from `tenure` and from a mode
+switch: it leaves the marks or nothing. `old_not_swept` shows that a list
+built from a superset of those marks holds no old object, so no slice
+releases one. `minor_keeps_old` shows that a minor mark keeps the whole old
+set. Assumed: `Lane::Tenured` reports the old set only in a minor cycle, a
+mode switch drains the sweep and forces the next mark to be full, and
+nothing else writes the set. The age counters that choose between minor and
+major cycles are not proved.
+
+A refused allocation must leave the rows the mark reads unchanged. By
+reading `Table::prepare_with`, every approval and fallible reservation
+precedes the first move of an entry. This is not proved. The Kani harness
+`refused_list_growth_keeps_every_row` checks this for the production
+`ensure_array_size` on a one-element array. Refused insert growth is covered
+by the storage tests only: Kani 0.69.0 fails to compile the `HashMap`
+construction that path reaches. A failed `try_reserve` and the emergency
+collection in `checked_set` are outside the harness too.
+
+`finalize` calls its batch through `run_batch`. The registrations run
+from the back of the batch, which is reverse registration order, once
+each. A handler's error does not reach the kernel, so it can neither repeat
+nor drop an entry. An interrupted batch puts the entries it did not start
+at the back of the deferred batches, where they run next, and only an exit
+request returns them unrun. A batch refused before it starts is stored whole
+by `finalize`, after `combine_finalizers`; that assignment is pinned, not
+proved. Assumed of `Finalizing`: a collection inside a handler only adds
+batches in front of the deferred ones.
+
+The theorem does not cover maintenance of the generational age sets or
+allocation refusal during table growth.

@@ -9,6 +9,7 @@ use crate::kernels::handler_frames::{enter_library_heap, leave_library_heap, nat
 use crate::kernels::host_stack::library_worker_limit;
 pub(crate) use crate::kernels::ordinary::{CloseDecision, CloseHandler};
 use crate::kernels::ordinary::{begin_close_error, finish_close_error, record_close_success};
+use crate::kernels::reachability::take_slot;
 pub(super) use crate::kernels::retry::{protected_native_error, reject_protected_overflow};
 use crate::kernels::selection::{select_offset, selector_prefix, vararg_count, vararg_space};
 use crate::ops::{binary, render, truth, unary};
@@ -778,7 +779,7 @@ impl Lua {
     }
 
     fn alloc_function(&mut self) -> usize {
-        self.free_functions.pop().unwrap_or_else(|| {
+        take_slot(&mut self.free_functions).unwrap_or_else(|| {
             self.functions += 1;
             self.functions - 1
         })
@@ -990,7 +991,7 @@ impl Lua {
     }
 
     fn alloc(&mut self) -> usize {
-        if let Some(id) = self.free_tables.pop() {
+        if let Some(id) = take_slot(&mut self.free_tables) {
             if id <= Builtin::Os.id() {
                 self.original_libraries = false;
             }
@@ -1143,7 +1144,12 @@ impl Lua {
 
     // Named varargs are mutable tables. Expansion uses raw integer lookup
     // and the current n field, independent of shadowing and metamethods.
-    fn expand_varargs(&self, value: Value, wanted: Option<usize>, live: usize) -> Result<Values> {
+    pub(crate) fn expand_varargs(
+        &self,
+        value: Value,
+        wanted: Option<usize>,
+        live: usize,
+    ) -> Result<Values> {
         let id = table_id(value)?;
         let count = match self.get_literal(id, b"n") {
             Value::Int(n) => vararg_count(n, wanted),
@@ -1462,7 +1468,7 @@ impl Lua {
     }
 
     #[inline]
-    fn tail_keeps_caller(&self, target: &Value) -> bool {
+    pub(crate) fn tail_keeps_caller(&self, target: &Value) -> bool {
         match target {
             Value::Native(_) | Value::Function(_) => self.native_target(target),
             _ => self.forwarded_native(target, false),

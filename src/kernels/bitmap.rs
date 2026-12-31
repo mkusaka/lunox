@@ -2,6 +2,7 @@
 #[cfg(verus_keep_ghost)]
 use super::*;
 #[cfg(not(verus_keep_ghost))]
+#[cfg(any(kani, verus_keep_ghost))]
 use crate::kernels::edges::Object;
 #[cfg(all(not(verus_keep_ghost), any(feature = "c-host", test)))]
 use crate::kernels::host_budget::list_sweeps;
@@ -222,6 +223,8 @@ pub(crate) fn weak_mode(mode: &[u8]) -> (bool, bool) {
     (keys, values)
 }
 
+// The old sweep list indices. Only the sweep model and its harness use them.
+#[cfg(any(kani, verus_keep_ghost))]
 #[inline]
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
     requires match obj {
@@ -238,6 +241,8 @@ pub(crate) fn slot(tables: usize, obj: Object) -> Option<usize> {
     }
 }
 
+// The old sweep list indices. Only the sweep model and its harness use them.
+#[cfg(any(kani, verus_keep_ghost))]
 #[inline]
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
     ensures result == decode(tables,slot),

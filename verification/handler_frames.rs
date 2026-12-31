@@ -587,7 +587,7 @@ verus! {
 //     }
 // }
 //
-// fn refresh(&mut self, vm: &mut Lua) {
+// pub(crate) fn refresh(&mut self, vm: &mut Lua) {
 //     self.mark = Some(
 //         vm.roots
 //             .frame(self.mark, &self.regs, self.direct_captures()),
@@ -604,6 +604,33 @@ verus! {
 // }
 //
 // pub(super) fn trace(&self, visit: &mut impl FnMut(&Value)) {
+//     // A new field must be classified before this pattern compiles again.
+//     let Self {
+//         // Upvalues are read by direct_captures or by the owner's scan.
+//         // Constants hold no arena object.
+//         function: _,
+//         owner: _,
+//         #[cfg(feature = "c-host")]
+//             exposed_error: _,
+//         varargs: _,
+//         // Register indices and pause points only.
+//         suspension: _,
+//         native_dispatch: _,
+//         concat: _,
+//         closers:
+//             CloseStack {
+//                 registers: _,
+//                 values: _,
+//             },
+//         closing: _,
+//         mark: _,
+//         regs: _,
+//         pc: _,
+//         top: _,
+//         // Scalars only.
+//         spill: _,
+//         spill_extent: _,
+//     } = self;
 //     if let Some(id) = self.owner {
 //         visit(&Value::Function(id));
 //     }
@@ -672,7 +699,7 @@ verus! {
 // END heap_boundary_parked_queue
 
 // BEGIN heap_boundary_failed_thread
-// let stack = match self.states.get(&id) {
+// let stack = match threads.states.get(&id) {
 //     Some(State::New(f)) => return visit(f),
 //     Some(State::Failed(stack, e, _)) => {
 //         visit(e);
@@ -682,7 +709,7 @@ verus! {
 //     _ => return,
 // };
 // for activation in stack {
-//     activation.trace(&mut visit);
+//     activation.trace(visit);
 // }
 // END heap_boundary_failed_thread
 

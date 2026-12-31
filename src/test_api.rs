@@ -168,7 +168,8 @@ static DISPATCH: Dispatch = Dispatch {
 struct ParkedPeerPrefix {
     index: usize,
     cells: super::locals::Bindings,
-    previous: super::locals::Bindings,
+    // How many of the lowest slots the debug frame showed before parking.
+    shown: usize,
 }
 
 pub(crate) struct ApiContinuation {
@@ -197,10 +198,15 @@ impl ApiContinuation {
     #[cfg(feature = "c-host")]
     pub(super) fn visit_peer_values(&self, mut visit: impl FnMut(&Value)) -> usize {
         if let Some(prefix) = &self.prefix {
-            for (_, cell) in prefix.cells.iter() {
+            let ParkedPeerPrefix {
+                index: _,
+                cells,
+                shown: _,
+            } = prefix;
+            for (_, cell) in cells.iter() {
                 visit(&cell.borrow());
             }
-            prefix.cells.len()
+            cells.len()
         } else {
             self.slots.values.iter().for_each(visit);
             self.slots.values.len()
@@ -304,11 +310,12 @@ impl ApiContinuation {
                         .collect(),
                 );
                 let frame = &mut lua.debug_state.locals[index];
-                let previous = std::mem::replace(&mut frame.bindings, cells.clone());
+                let shown = frame.bindings.len();
+                frame.bindings = cells.clone();
                 next.prefix = Some(ParkedPeerPrefix {
                     index,
                     cells,
-                    previous,
+                    shown,
                 });
                 if let Some(results) = &mut next.returning {
                     results.fill(Nil);
@@ -335,14 +342,15 @@ impl ApiContinuation {
     ) -> Self {
         let prefix = prefix.and_then(|(index, cells)| {
             let frame = lua.debug_state.locals.get_mut(index)?;
-            let previous = std::mem::replace(&mut frame.bindings, cells.clone());
+            let shown = frame.bindings.len();
+            frame.bindings = cells.clone();
             // The cells own the values while parked. Retain only the
             // slot positions needed to rebuild the continuation stack.
             slots.values.fill(Nil);
             Some(ParkedPeerPrefix {
                 index,
                 cells,
-                previous,
+                shown,
             })
         });
         Self {
@@ -354,7 +362,29 @@ impl ApiContinuation {
         }
     }
 
+    // A new field must be classified before this pattern compiles again.
     pub(super) fn trace(&self, mut visit: impl FnMut(&Value)) {
+        let Self {
+            resume_with: _,
+            #[cfg(feature = "c-host")]
+                peer: _,
+            #[cfg(feature = "c-host")]
+                held: _,
+            // visit_peer_values classifies the fields of the parked prefix.
+            #[cfg(feature = "c-host")]
+                prefix: _,
+            // slots, close and returning are read below.
+            slots: _,
+            close: _,
+            returning: _,
+            context: _,
+            protected: _,
+            count: _,
+            suspended: _,
+            direct: _,
+            #[cfg(feature = "c-host")]
+                debug_index: _,
+        } = self;
         #[cfg(feature = "c-host")]
         self.visit_peer_values(&mut visit);
         #[cfg(not(feature = "c-host"))]
@@ -419,7 +449,20 @@ impl ApiContinuation {
                 if let Some(debug) = _lua.debug_state.locals.get_mut(prefix.index)
                     && Rc::ptr_eq(&debug.bindings, &prefix.cells)
                 {
-                    debug.bindings = prefix.previous;
+                    // The frame shows its current stack, not the values
+                    // from before the suspension. The collector no longer
+                    // saw those, and a setlocal may have replaced them.
+                    debug.bindings = Rc::new(
+                        prefix
+                            .cells
+                            .iter()
+                            .zip(&frame.slots.values)
+                            .take(prefix.shown)
+                            .map(|((name, _), value)| {
+                                (name.clone(), Rc::new(RefCell::new(value.clone())))
+                            })
+                            .collect(),
+                    );
                 }
             }
             for (index, value) in &mut frame.close {
