@@ -492,21 +492,6 @@ impl Lua {
         if hosted {
             Self::host_search_end()?;
             if frame.promoted {
-                // A failed unprotected search retains the promoted box in
-                // its live C slot. A later debug.setlocal redirects __close.
-                if result.is_err()
-                    && self.debug_state.require_base.is_some()
-                    && self.debug_state.retry_depth == Some(self.native_depth)
-                    && self.debug_state.failed.is_some()
-                    && !self.threads.closing_self()
-                    && self.threads.peer_failure.as_ref().is_some_and(|failure| {
-                        failure.id == self.threads.current
-                            && (failure.deferred.is_empty() || failure.require_peer)
-                    })
-                {
-                    self.debug_state.require_closers.push(frame.marker);
-                    return result;
-                }
                 return self.unwind(vec![frame.marker], result);
             }
         }
@@ -529,7 +514,8 @@ impl Lua {
             }
             #[cfg(all(feature = "c-host", target_os = "linux"))]
             let rejected = self.rejected_searcher(&searcher);
-            let found = self.native_subcall(searcher, vec![name.clone()]);
+            let args = vec![name.clone()];
+            let found = self.with_native_call(|vm| vm.native_subcall(searcher, args));
             #[cfg(all(feature = "c-host", target_os = "linux"))]
             if let Err(message) = &found
                 && let Some(chain) = rejected
@@ -563,7 +549,7 @@ impl Lua {
                     // Drop the cell borrows before callbacks. The loader may
                     // change its caller's slots independently of its arguments.
                     let args = vec![frame.argument.borrow().clone(), data.borrow().clone()];
-                    let result = self.native_subcall(func, args)?;
+                    let result = self.with_native_call(|vm| vm.native_subcall(func, args))?;
                     let value = at(&result, 0);
                     let loaded = || frame.loaded.borrow().clone();
                     if value != Value::Nil {

@@ -2350,7 +2350,7 @@ static int protected_load(lua_State *L,lua_Reader read_fn,void *ud,
     client_resize(L,bytes,capacity,0);
     if (status==LUA_ERRRUN && R("isloadmem",-1,0)) status=LUA_ERRMEM;
     /* Keep only the new function or error above the caller's prefix. */
-    if (lua_gettop(L)>base+1) {
+    if (R("loadend",0,0)>base+1) {
         lua_replace(L,base+1);
         lua_settop(L,base+1);
     }

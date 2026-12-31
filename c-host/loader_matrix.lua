@@ -54,7 +54,17 @@ local function run(kind, depth, failure, protection, edit)
             while true do
                 local name, v = debug.getlocal(t, level, slot)
                 if not name then break end
-                if dump then print('slot', slot, name, value(v)) end
+                -- Registers above the live locals hold whatever the last
+                -- instruction left there. Only compare named Lua slots.
+                if dump and not (info.what == 'Lua' and name == '(temporary)') then
+                    print('slot', slot, name, value(v))
+                end
+                -- Such a register may still hold the old guard. Clear it so
+                -- the collection below only sees live references.
+                if replace and thread and info.what == 'Lua' and name == '(temporary)'
+                    and getmetatable(v) == mt then
+                    assert(debug.setlocal(t, level, slot, nil) == name)
+                end
                 if replace and (name == 'guard' or name == 'meta_guard'
                     or info.func == matrix_c_loader and slot == 3) then
                     local newer = matrix_guard(v.name.."'")

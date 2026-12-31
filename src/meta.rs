@@ -7,7 +7,8 @@ use super::{
 // guest callback, editable debug cells take over the live values.
 pub(super) struct NativeCallbackSlots {
     caller: Option<gc::Mark>,
-    live: Option<(usize, Bindings)>,
+    // The native's debug slot, its prior cells and the live row.
+    live: Option<(usize, usize, Bindings)>,
 }
 
 impl NativeCallbackSlots {
@@ -16,13 +17,13 @@ impl NativeCallbackSlots {
     }
 
     pub(super) fn get(&self, index: usize) -> Option<Value> {
-        let (_, cells) = self.live.as_ref()?;
+        let (_, _, cells) = self.live.as_ref()?;
         cells.get(index).map(|(_, cell)| cell.borrow().clone())
     }
 
     #[cfg(all(feature = "c-host", target_os = "linux"))]
     pub(super) fn replace(&self, index: usize, value: &Value) {
-        if let Some((_, cells)) = &self.live {
+        if let Some((_, _, cells)) = &self.live {
             cells[index].1.borrow_mut().clone_from(value);
         }
     }
@@ -74,7 +75,7 @@ impl NativeCallbackSlots {
             return vm.invoke_named_with_transfer(method, arguments, name, false);
         }
         let outcome = vm.invoke_named_with_transfer(method, arguments, name, true);
-        let (_, cells) = self.live.as_ref().unwrap();
+        let (_, _, cells) = self.live.as_ref().unwrap();
         for (value, (_, cell)) in args.iter_mut().zip(cells.iter()) {
             *value = cell.borrow().clone();
         }
@@ -95,14 +96,19 @@ impl NativeCallbackSlots {
                 .retain_native(args.iter().skip(base).cloned());
             let frame = vm.debug_state.locals.last().unwrap();
             frame.root_for_hook(&mut vm.roots);
-            self.live = Some((base, frame.bindings.clone()));
+            let owner = vm.debug_state.locals.len() - 1;
+            self.live = Some((owner, base, frame.bindings.clone()));
         }
     }
 
     pub(super) fn finish(self, vm: &mut Lua) {
-        if let Some((base, cells)) = self.live {
+        if let Some((owner, base, cells)) = self.live {
             drop(cells);
-            if let Some(frame) = vm.debug_state.locals.last_mut() {
+            // A failed callee still sits above a native that ended its
+            // thread. Its caller's row then stays visible as well.
+            if vm.debug_state.locals.len() == owner + 1
+                && let Some(frame) = vm.debug_state.locals.last_mut()
+            {
                 std::rc::Rc::make_mut(&mut frame.bindings).truncate(base);
             }
         }

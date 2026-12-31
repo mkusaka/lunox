@@ -85,13 +85,6 @@ fn frame_name(function: Option<&Value>, name: &[u8]) -> Cow<'static, [u8]> {
     Cow::Owned(name.to_owned())
 }
 
-#[cfg(all(feature = "c-host", target_os = "linux"))]
-pub(super) struct LoaderCaller {
-    pub(super) debug_index: usize,
-    pub(super) api_index: usize,
-    pub(super) close_prefix: usize,
-}
-
 #[derive(Default)]
 pub(super) struct DebugState {
     pub(super) root_chunk: Option<std::rc::Rc<super::Closure>>,
@@ -119,24 +112,10 @@ pub(super) struct DebugState {
     pub(super) failed: Option<Vec<FailedFrame>>,
     pub(super) failed_at: Option<usize>,
     pub(super) retry_depth: Option<usize>,
-    // On a failed unprotected require, its C slots and the Lua frames
-    // above them remain inspectable until the thread is reset.
-    #[cfg(feature = "c-host")]
-    pub(super) require_base: Option<usize>,
-    #[cfg(feature = "c-host")]
-    pub(super) require_prefix: Option<Value>,
-    #[cfg(all(feature = "c-host", target_os = "linux"))]
-    pub(super) require_closers: Vec<super::Slot>,
-    #[cfg(all(feature = "c-host", target_os = "linux"))]
-    pub(super) require_close_depth: Option<usize>,
-    // A synchronous lua_call inside a loader callback has no guest
-    // protection boundary. Keep its Lua depth and inner close prefix.
-    #[cfg(feature = "c-host")]
-    pub(super) require_bridge: Option<(usize, usize)>,
-    #[cfg(all(feature = "c-host", target_os = "linux"))]
-    pub(super) bridge_entry: Option<usize>,
-    #[cfg(all(feature = "c-host", target_os = "linux"))]
-    pub(super) loader_callers: Vec<LoaderCaller>,
+    // Set while lua_resume runs this thread. Counts the protected calls
+    // that can still recover an error. At zero, an error ends the thread
+    // and every frame above the resume stays inspectable until reset.
+    pub(super) guards: Option<usize>,
     pub(super) hook_window: Option<super::locals::HookWindow>,
     // A mutable named vararg table is prepared before its entry hook.
     // Carry its identity into binding, even if the hook disables itself.
@@ -381,6 +360,34 @@ impl DebugState {
         self.locals.push(super::locals::Locals::empty(bindings));
     }
 
+    pub(super) fn shrink_slots(&mut self) {
+        self.stack.shrink_to_fit();
+        self.sites.shrink_to_fit();
+        self.locals.shrink_to_fit();
+    }
+
+    pub(super) fn add_guards(&mut self, count: usize) {
+        if let Some(guards) = &mut self.guards {
+            *guards += count;
+        }
+    }
+
+    pub(super) fn drop_guard(&mut self) {
+        if let Some(guards) = &mut self.guards {
+            *guards = guards.saturating_sub(1);
+        }
+    }
+
+    // Publish the registers and position of a frame that stopped running.
+    pub(super) fn publish_frame(&mut self, index: usize, frame: &super::bytevm::Frame) {
+        if let Some((function, pc)) = frame.last_instruction()
+            && let Some(locals) = self.locals.get_mut(index)
+        {
+            frame.publish_locals(pc, locals);
+            self.sites[index].position = Position::Byte(function, pc);
+        }
+    }
+
     pub(super) fn set_call_name(&mut self, name: Option<(&str, &'static str)>) {
         self.set_lexical_name(name.map(|(n, k)| (n.as_bytes(), k)));
     }
@@ -389,28 +396,6 @@ impl DebugState {
         if let Some(site) = self.sites.last_mut() {
             site.name = name.map(|(n, k)| (frame_name(self.stack.last(), n), k));
         }
-    }
-
-    #[cfg(feature = "c-host")]
-    pub(super) fn sole_base_throw(&self) -> bool {
-        self.failed.as_ref().is_some_and(|trace| {
-            trace.len() == 1
-                && matches!(
-                    trace[0].activation.as_deref().map(|frame| &frame.function),
-                    Some(Value::Native("error" | "assert"))
-                )
-        })
-    }
-
-    #[cfg(feature = "c-host")]
-    pub(super) fn nested_base_throw(&self) -> bool {
-        self.failed.as_ref().is_some_and(|trace| {
-            trace.len() > 1
-                && matches!(
-                    trace[0].activation.as_deref().map(|frame| &frame.function),
-                    Some(Value::Native("error" | "assert"))
-                )
-        })
     }
 
     pub(super) fn take_hook_vararg(&mut self) -> Option<Value> {
@@ -423,10 +408,6 @@ impl DebugState {
             let _ = self.take_hook_vararg();
         }
         self.stack.pop();
-        #[cfg(feature = "c-host")]
-        if self.require_base == Some(self.stack.len()) {
-            self.require_base = None;
-        }
         self.sites.pop();
         self.locals.pop();
     }
@@ -1069,6 +1050,8 @@ impl Lua {
         } else {
             None
         };
+        // A failed hook can leave its own frame above this one.
+        let owner = self.debug_state.locals.len().wrapping_sub(1);
         let Some(frame) = self.debug_state.locals.last_mut() else {
             return Ok(false);
         };
@@ -1150,14 +1133,14 @@ impl Lua {
                 .map(|p| std::mem::replace(&mut p.position, Position::Line(line)))
         });
         let result = self.hook(event);
-        if let (Some(old), Some(p)) = (previous, self.debug_state.sites.last_mut()) {
+        if let (Some(old), Some(p)) = (previous, self.debug_state.sites.get_mut(owner)) {
             p.position = old;
         }
         #[cfg(all(feature = "c-host", target_os = "linux"))]
         if returning
             && lua
             && result.is_ok()
-            && self.bridge_entry()
+            && self.shares_call_window()
             && let Some(regs) = registers
             && let Some(Value::Function(owner)) = self.debug_state.stack.last()
             && let [.., caller, frame] = self.debug_state.locals.as_slice()
@@ -1166,7 +1149,7 @@ impl Lua {
             caller.restore_hook_window(*owner, frame, limit);
         }
         self.roots.restore(mark);
-        if let Some(frame) = self.debug_state.locals.last_mut() {
+        if let Some(frame) = self.debug_state.locals.get_mut(owner) {
             if values.len() < count {
                 values.resize(count, Value::Nil);
             }
@@ -1382,7 +1365,15 @@ impl Lua {
         }
         // A recursive message handler runs before the failed handler's
         // frame is discarded. Its caller owns cleanup of these frames.
-        if result.is_err() && retain_failure {
+        // A rejected call never entered a frame of its own.
+        if result.is_err()
+            && (retain_failure
+                || self.unrecoverable()
+                    && matches!(
+                        self.debug_state.stack.last(),
+                        Some(Value::Function(_) | Value::Native(_))
+                    ))
+        {
             return result;
         }
         if result.is_err() && self.debug_state.failed.is_some() {

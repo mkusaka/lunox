@@ -50,9 +50,9 @@ impl Lua {
             "T.stacklevel" => {
                 // Logical frames and allocated slots, not the native process
                 // stack. Return the byte offset of the top instead of an address.
-                let (extra, reserved) = self.test_heap_mut().frames.usage();
+                let reserved = self.test_heap_mut().frames.capacity();
                 let stack = &self.debug_state.stack;
-                let top = stack.len() + extra;
+                let top = stack.len();
                 vec![
                     top,
                     stack.capacity() + reserved,
