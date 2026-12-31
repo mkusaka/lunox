@@ -63,6 +63,7 @@ pub(crate) mod sequence;
 pub(crate) mod string_batch;
 pub(crate) mod table_move;
 pub(crate) mod table_sort;
+pub(crate) mod transitions;
 pub(crate) mod unpack;
 pub(crate) mod upvalues;
 pub(crate) mod varint;

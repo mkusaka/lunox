@@ -4406,8 +4406,7 @@ impl HostStrings {
         if coroutine.count(select_base) != 1 or coroutine.count(finish_close) != 1:
             raise ValueError("review base marker selection and activation close order")
         bytevm = (ROOT / "src/bytevm.rs").read_text(encoding="utf8")
-        suspended = """        let (mut stack, outcome) = match self.threads.states.insert(id, State::Active) {
-            Some(State::Suspended(stack)) => (stack, Ok(())),"""
+        suspended = "let Some((mut stack, error)) = begin_close(state, shutdown) else {"
         reset = "let outcome = self.finish_close(stack, outcome);"
         frame_close = "let result = vm.unwind(self.closers.values, outcome);"
         if (coroutine.count(suspended) != 1 or coroutine.count(reset) != 1
@@ -4541,10 +4540,10 @@ impl HostStrings {
                     }
                 }
             }"""
-        closer = """                    if coroutine_resume {
-                        self.native_depth += 1;
-                    }
-                    action = suspend_closer(stack, method, value, error, message);"""
+        closer = """                        if coroutine_resume {
+                            self.native_depth += 1;
+                        }
+                        action = suspend_closer(stack, method, value, error, message);"""
         if (any(rust.count(piece) != 1 for piece in (handler, recover, closer))
                 or not rust.index(handler) < rust.index(recover) < rust.index(closer)):
             raise ValueError("review message handler and coroutine recovery depth")
@@ -4693,14 +4692,10 @@ impl HostStrings {
                         action = ByteExit::Return(values);
                         continue;
                     }"""
-        caught_protect = """            if base.is_some() {
-                stack.pop();
-            } else {
-                stack[index] = Activation::Forward;
-            }
+        caught_protect = """            leave_boundary(stack, base);
             self.debug_state.drop_guard();
-            if self.native_depth > native_floor && charged_boundary(index, base) {
-                self.native_depth -= 1;"""
+            let charged = charged_boundary(index, base);
+            repay_native(&mut self.native_depth, native_floor, charged);"""
         admission_steps = (
             protect_admission, charge_protect, full_protect, protect, handler, recover, caught_protect,
         )
@@ -4830,11 +4825,8 @@ impl ProtectedHandler {
                         frame.native_dispatch = true;
                     }
                     name = call_name;"""
-        leave_dispatch = """                        if std::mem::take(&mut frame.native_dispatch)
-                            && self.native_depth > native_floor
-                        {
-                            self.native_depth -= 1;
-                        }
+        leave_dispatch = """                        let charged = std::mem::take(&mut frame.native_dispatch);
+                        repay_native(&mut self.native_depth, native_floor, charged);
                         self.collector.charge_result(&values);
                         frame.accept(values)?;"""
         bytevm = (ROOT / "src/bytevm.rs").read_text(encoding="utf8")
@@ -4850,9 +4842,7 @@ impl ProtectedHandler {
                         Activation::Pairs(row) => std::mem::take(&mut row.1),
                         _ => false,
                     };
-                    if charged && self.native_depth > native_floor {
-                        self.native_depth -= 1;
-                    }
+                    repay_native(&mut self.native_depth, native_floor, charged);
                 }
             }"""
         error_close = """        let dispatches = error.map(|_| std::mem::take(&mut self.sync_dispatches));
@@ -4964,11 +4954,10 @@ impl ProtectedHandler {
                 or bytevm.count("Step::Call(callee, argv, None)") != 2):
             raise ValueError("review named native dispatch entry and repayment")
         if (rust.count("charged_boundary(") != 2
-                or rust.count("if self.native_depth > native_floor\n"
-                              "                                    && charged_boundary(stack.len(), base)\n"
-                              "                                {\n                                    self.native_depth -= 1;") != 1
-                or rust.count("if self.native_depth > native_floor && charged_boundary(index, base) {\n"
-                              "                self.native_depth -= 1;") != 1
+                or rust.count("let charged = charged_boundary(stack.len(), base);\n"
+                              "                                repay_native(&mut self.native_depth, native_floor, charged);") != 1
+                or rust.count("let charged = charged_boundary(index, base);\n"
+                              "            repay_native(&mut self.native_depth, native_floor, charged);") != 1
                 or rust.count(run_stack) != 1):
             raise ValueError("review active versus suspended protection charges")
         for call in ("protected_boundary(stack) else {",
@@ -5389,9 +5378,7 @@ impl ProtectedHandler {
                 }"""
         heap_pairs_return = """                        let _pairs = match stack.pop() {
                             Some(Activation::Pairs(row)) => {
-                                if row.1 && self.native_depth > native_floor {
-                                    self.native_depth -= 1;
-                                }
+                                repay_native(&mut self.native_depth, native_floor, row.1);
                                 values.resize(4, Value::Nil);
                                 Some(row)
                             }"""
@@ -5414,9 +5401,7 @@ impl ProtectedHandler {
                         Activation::Pairs(row) => std::mem::take(&mut row.1),
                         _ => false,
                     };
-                    if charged && self.native_depth > native_floor {
-                        self.native_depth -= 1;
-                    }
+                    repay_native(&mut self.native_depth, native_floor, charged);
                 }
             }"""
         heap_pairs_park = """        self.native_depth = outer_depth;

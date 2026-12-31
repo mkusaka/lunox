@@ -99,9 +99,7 @@ fn leave_native_boundary(
             *old(native_depth) as int
         },
 {
-    if *native_depth > floor && charged_boundary(index, base) {
-        *native_depth -= 1;
-    }
+    repay_native(native_depth, floor, charged_boundary(index, base));
 }
 
 #[derive(PartialEq, Eq, Structural)]
@@ -313,9 +311,7 @@ fn end_native_dispatch(native_depth: &mut usize, marker: &mut bool, floor: usize
 {
     let pending = *marker;
     *marker = false;
-    if pending && *native_depth > floor {
-        *native_depth -= 1;
-    }
+    repay_native(native_depth, floor, pending);
 }
 
 // A normal return to this same frame balances the dispatch charge

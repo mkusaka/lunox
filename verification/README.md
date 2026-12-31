@@ -3056,6 +3056,44 @@ unlock, each reach the bad result they are meant to show. This is a
 model, not the C code. It takes unlocking to touch the mutex last at its
 release and does not cover the descriptor's later use or the stack retries.
 
+## Coroutine state machine
+
+[transitions.rs](transitions.rs) treats a coroutine and its frame stack as
+one state machine. [machine.rs](fragments/machine.rs) has the state (new,
+running, raising, resetting, suspended, failed, dead or dropped with the
+VM), a stack that covers every `Activation` variant, the numbered close
+registrations and a log of the close calls with the error each received.
+The events are resume, enter, register, close, return, yield, raise,
+unwind one step, a synchronous close, a self-close, reset and drop.
+Theorems over every event sequence:
+
+- Registrations that ran and registrations still on the stack are
+  disjoint, have no duplicates and stay in creation order. When the
+  thread is dead, each has run exactly once (`finished`).
+- Every yield is ended exactly once, by a resume, a reset or a drop. A
+  dead coroutine has no further transition except a reset without effect
+  or the drop of the VM.
+- An error goes to the innermost protection. The frames below it do not
+  change while the frames above it run or unwind, and the caught result
+  arrives there (`undisturbed`, `caught`). The error at the boundary is
+  the one raised last (`error_survives`).
+- Within a frame a newer registration closes first. A close method gets
+  the error current at its call, or none after a clean exit or a
+  self-close.
+
+The runtime shares [the kernels](../src/kernels/transitions.rs) that take
+these steps. The functions `resume`, `reset`, `recover`,
+`closer_returned` and `reset_step` compose them in the runtime's order
+and refine one machine step each. The order of the calls in
+`resume_with_depth`, `resume_traced` and `finish_close` is not proved. The
+remaining events (enter, register, normal close, yield, raise,
+self-close and drop) are inputs of the machine without a refinement.
+Frames project to their registrations and native charge. The machine has
+no hook or handler state. `repay_native` never takes the native depth
+below its floor. The runtime restores the entry value by assignment. The
+debt of nested frames is a separate model, see
+[Error recovery](protected-errors.md).
+
 ## Sequence bounds and overlap
 
 The [sequence proof](table_move.rs) checks the runtime's signed inclusive

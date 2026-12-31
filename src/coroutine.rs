@@ -6,8 +6,12 @@ use super::{DeferredMap, Lua, Rc, Result, Slot, Value, Values, bytes, locals::Bi
 use crate::kernels::host_threads::resume_count;
 pub(super) use crate::kernels::protected::forward_protected_overflow;
 use crate::kernels::protected::{
-    charged_boundary, charged_depth, normal_close_depth, protected_boundary, resume_closer,
-    suspend_closer,
+    charged_boundary, charged_depth, normal_close_depth, protected_boundary, repay_native,
+    resume_closer, suspend_closer,
+};
+use crate::kernels::transitions::{
+    Failure, State, Unwound, begin_close, begin_resume, leave_boundary, protected_count,
+    rejoin_unwound, unwind_step,
 };
 
 pub(crate) enum Activation {
@@ -99,13 +103,6 @@ impl ProtectedHandler {
     }
 }
 
-fn protected_count(stack: &[Activation]) -> usize {
-    stack
-        .iter()
-        .filter(|entry| matches!(entry, Activation::Protected(..)))
-        .count()
-}
-
 fn recovery_handler(frame: &Activation, resumed: bool) -> Option<&ProtectedHandler> {
     if resumed {
         return None;
@@ -134,23 +131,6 @@ const FRAME_LIMIT: usize = 4096;
 const ERROR_RESERVE: usize = 200;
 
 pub(super) const STACK_OVERFLOW: &str = "coroutine stack overflow";
-
-enum Failure {
-    Runtime,
-    Memory,
-    // After lua_resume the API stack owns the ordinary error object.
-    // The host can pop it or supply a replacement before either close.
-    #[cfg(feature = "c-host")]
-    Exposed,
-}
-
-enum State {
-    New(Value),
-    Active,
-    Suspended(Stack),
-    Failed(Stack, Value, Failure),
-    Dead,
-}
 
 #[derive(Default)]
 pub(super) struct Threads {
@@ -1332,11 +1312,8 @@ impl Lua {
                 }
                 ByteExit::Return(mut values) => match stack.last_mut() {
                     Some(Activation::Lua(frame)) => {
-                        if std::mem::take(&mut frame.native_dispatch)
-                            && self.native_depth > native_floor
-                        {
-                            self.native_depth -= 1;
-                        }
+                        let charged = std::mem::take(&mut frame.native_dispatch);
+                        repay_native(&mut self.native_depth, native_floor, charged);
                         self.collector.charge_result(&values);
                         frame.accept(values)?;
                     }
@@ -1406,19 +1383,14 @@ impl Lua {
                     ) => {
                         let _pairs = match stack.pop() {
                             Some(Activation::Pairs(row)) => {
-                                if row.1 && self.native_depth > native_floor {
-                                    self.native_depth -= 1;
-                                }
+                                repay_native(&mut self.native_depth, native_floor, row.1);
                                 values.resize(4, Value::Nil);
                                 Some(row)
                             }
                             Some(Activation::Protected(_, base)) => {
                                 self.debug_state.drop_guard();
-                                if self.native_depth > native_floor
-                                    && charged_boundary(stack.len(), base)
-                                {
-                                    self.native_depth -= 1;
-                                }
+                                let charged = charged_boundary(stack.len(), base);
+                                repay_native(&mut self.native_depth, native_floor, charged);
                                 values.insert(0, Value::Bool(true));
                                 if base.is_some() {
                                     action = ByteExit::Return(values);
@@ -1628,9 +1600,7 @@ impl Lua {
                         Activation::Pairs(row) => std::mem::take(&mut row.1),
                         _ => false,
                     };
-                    if charged && self.native_depth > native_floor {
-                        self.native_depth -= 1;
-                    }
+                    repay_native(&mut self.native_depth, native_floor, charged);
                 }
             }
             // Keep the register frames for pending closers, but remove
@@ -1647,53 +1617,45 @@ impl Lua {
                 drop(self.debug_state.suspend_failed());
             }
             self.detach_failed_region(stack, index + 1);
-            while stack.len() > index + 1 {
-                if let Some(Activation::Lua(frame)) = stack.last_mut()
-                    && let Some(value) = frame.next_closer()
-                {
-                    // A deleted method still attempts a call. Dispatch
-                    // nil through __call or raise a fresh protected error.
-                    let method = self.metamethod(&value, "__close");
-                    let error = self.take_protected_error(&message);
-                    self.roots.value(&error);
-                    if coroutine_resume {
-                        self.native_depth += 1;
+            while let Some(step) = unwind_step(stack, index + 1) {
+                match step {
+                    Unwound::Closer(value) => {
+                        // A deleted method still attempts a call. Dispatch
+                        // nil through __call or raise a fresh protected error.
+                        let method = self.metamethod(&value, "__close");
+                        let error = self.take_protected_error(&message);
+                        self.roots.value(&error);
+                        if coroutine_resume {
+                            self.native_depth += 1;
+                        }
+                        action = suspend_closer(stack, method, value, error, message);
+                        continue 'resume;
                     }
-                    action = suspend_closer(stack, method, value, error, message);
-                    continue 'resume;
-                }
-                if matches!(stack.last(), Some(Activation::Api(_))) {
-                    if let Some(Activation::Api(frame)) = stack.pop() {
+                    Unwound::Frame(Activation::Api(frame)) => {
                         message = frame
                             .unwind(self, Err(message))
                             .err()
                             .ok_or("missing coroutine error")?;
                     }
-                    continue;
-                }
-                match stack.pop() {
-                    Some(Activation::Lua(frame)) => {
+                    Unwound::Frame(Activation::Lua(frame)) => {
                         message = frame
                             .close::<()>(self, Err(message))
                             .err()
                             .ok_or("missing coroutine error")?;
                     }
-                    Some(Activation::Substitution(frame)) => self.roots.restore(frame.mark()),
-                    _ => {}
+                    Unwound::Frame(Activation::Substitution(frame)) => {
+                        self.roots.restore(frame.mark());
+                    }
+                    Unwound::Frame(_) => {}
                 }
             }
             let error = self.take_protected_error(&message);
             // The protected region has ended, but pcall's return hook is
             // still observable. An error there belongs to the outer caller.
-            if base.is_some() {
-                stack.pop();
-            } else {
-                stack[index] = Activation::Forward;
-            }
+            leave_boundary(stack, base);
             self.debug_state.drop_guard();
-            if self.native_depth > native_floor && charged_boundary(index, base) {
-                self.native_depth -= 1;
-            }
+            let charged = charged_boundary(index, base);
+            repay_native(&mut self.native_depth, native_floor, charged);
             action = ByteExit::Return(vec![Value::Bool(false), error]);
         }
     }
@@ -1732,10 +1694,10 @@ impl Lua {
         if !remote_main && self.threads.status(id) != "suspended" {
             return Err(bytes("cannot resume dead coroutine"));
         }
-        let (mut stack, mut action) = match self.threads.states.insert(id, State::Active) {
-            Some(State::New(target)) => (Vec::new(), ByteExit::TailCall(target, args)),
-            Some(State::Suspended(stack)) => (stack, ByteExit::Return(args)),
-            _ => return Err(bytes("invalid coroutine state")),
+        let state = self.threads.states.get_mut(&id);
+        let Some((mut stack, mut action)) = state.and_then(|state| begin_resume(state, args))
+        else {
+            return Err(bytes("cannot resume dead coroutine"));
         };
         let caller = self.threads.enter(id, self.depth, &mut self.debug_state);
         let mark = self.roots.mark();
@@ -1786,12 +1748,10 @@ impl Lua {
             }
         }
         if !self.threads.unwound.is_empty() {
-            // Frames left innermost first. The reset closes them from the
-            // top of the restored stack.
-            let mut frames: Stack = std::mem::take(&mut self.threads.unwound);
-            frames.reverse();
+            // The reset closes them from the top of the restored stack.
+            let mut frames = std::mem::take(&mut self.threads.unwound);
             self.activate_stack(&mut frames);
-            stack.append(&mut frames);
+            rejoin_unwound(&mut stack, frames);
         }
         #[cfg(feature = "c-host")]
         if self.peer.is_some()
@@ -1937,21 +1897,18 @@ impl Lua {
         if !remote_main && id == 0 {
             return Err("cannot close a normal coroutine".into());
         }
-        if matches!(self.threads.states.get(&id), Some(State::Active)) {
+        let state = self.threads.states.entry(id).or_insert(State::Dead);
+        let Some((mut stack, error)) = begin_close(state, shutdown) else {
             return Err(format!(
                 "cannot close a {} coroutine",
                 self.threads.status(id)
             ));
-        }
-        let (mut stack, outcome) = match self.threads.states.insert(id, State::Active) {
-            Some(State::Suspended(stack)) => (stack, Ok(())),
-            // lua_close starts with LUA_OK even for an errored main thread.
-            Some(State::Failed(stack, _, _)) if shutdown => (stack, Ok(())),
-            Some(State::Failed(stack, error, _)) => {
-                self.pending_error = Some(error);
-                (stack, Err("coroutine failed".to_owned()))
-            }
-            _ => (Vec::new(), Ok(())),
+        };
+        let outcome = if error.is_some() {
+            self.pending_error = error;
+            Err("coroutine failed".to_owned())
+        } else {
+            Ok(())
         };
         let caller = self.threads.enter(id, self.depth, &mut self.debug_state);
         let mark = self.roots.mark();
@@ -2587,6 +2544,28 @@ mod tests {
         ] {
             Lua::new().run_script(script, &[source.to_vec()])?;
         }
+        Ok(())
+    }
+
+    // The three replies match the reference build of ltests.c.
+    #[test]
+    fn a_failed_main_thread_stays_failed_when_resumed_again() -> Result<()> {
+        let mut vm = Lua::new();
+        vm.enable_test_api()?;
+        let out = vm.run(
+            br#"
+            local state=T.newstate()
+            T.loadlib(state,1|2,0)
+            T.doremote(state,"F=function() error('boom',0) end")
+            local first=T.testC(state,"rawgeti R !M; getglobal F; resume 1 0; return 1")
+            local again="settop 0; rawgeti R !M; resume 1 0; return 1"
+            local second,third=T.testC(state,again),T.testC(state,again)
+            T.closestate(state)
+            return first,second,third
+        "#,
+        )?;
+        let dead = bytes("cannot resume dead coroutine");
+        assert_eq!(out, [bytes("boom"), dead.clone(), dead]);
         Ok(())
     }
 
