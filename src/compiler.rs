@@ -54,7 +54,7 @@ pub enum Expr {
     Method(Box<Expr>, String, Vec<Expr>, u32),
 }
 
-type Parsed<T> = Result<T, String>;
+pub(crate) type Parsed<T> = Result<T, String>;
 
 /// Parse a text chunk, including its top-level vararg scope.
 pub fn compile(source: &[u8]) -> Result<Block, String> {
@@ -127,7 +127,7 @@ fn statement_lines(ids: &mut Identifiers, lines: Vec<u32>, tokens: usize) -> Rc<
     }
     statements
 }
-type ParsedChunk = (Block, (FunctionLines, Identifiers), bool, usize);
+pub(crate) type ParsedChunk = (Block, (FunctionLines, Identifiers), bool, usize);
 
 pub(crate) fn parse(source: &[u8]) -> Parsed<(Block, FunctionLines)> {
     parse_named(source, None, false)
@@ -203,11 +203,21 @@ pub(crate) fn parse_runtime(
             }
         }
     }
-    parse_tokens::<false>(source, name, allow_deep, parser_depth, tokens, token_lines, None)
+    parse_tokens::<false>(
+        source,
+        name,
+        allow_deep,
+        parser_depth,
+        tokens,
+        token_lines,
+        None,
+    )
 }
 
+// Read tokens only as the parser needs them. Lua's reader observes the
+// parser depth at each refill and is never called past an error.
 pub(crate) fn parse_reader<'a>(
-    first: &[u8],
+    first: Vec<u8>,
     name: Rc<Vec<u8>>,
     allow_deep: bool,
     reserve_global: bool,
@@ -222,7 +232,15 @@ pub(crate) fn parse_reader<'a>(
         error: None,
         reserve_global,
     };
-    parse_tokens::<true>(&[], Some(name), allow_deep, Some(depth), Vec::new(), &[], Some(reader))
+    parse_tokens::<true>(
+        &[],
+        Some(name),
+        allow_deep,
+        Some(depth),
+        Vec::new(),
+        &[],
+        Some(reader),
+    )
 }
 
 fn parse_tokens<'a, const STREAM: bool>(
@@ -275,7 +293,11 @@ fn parse_tokens<'a, const STREAM: bool>(
         return Err(error);
     }
     let block = parsed?;
-    let return_line = parser.token_lines().get(parser.position.saturating_sub(1)).copied().unwrap_or(1);
+    let return_line = parser
+        .token_lines()
+        .get(parser.position.saturating_sub(1))
+        .copied()
+        .unwrap_or(1);
     Ok((
         block,
         (
@@ -900,11 +922,19 @@ impl<const STREAM: bool> Parser<'_, STREAM> {
     }
 
     fn token_lines(&self) -> &[u32] {
-        if STREAM { &self.reader.as_ref().unwrap().lines } else { self.token_lines }
+        if STREAM {
+            &self.reader.as_ref().unwrap().lines
+        } else {
+            self.token_lines
+        }
     }
 
     fn input(&self) -> &[u8] {
-        if STREAM { self.reader.as_ref().unwrap().scanner.source() } else { self.input }
+        if STREAM {
+            self.reader.as_ref().unwrap().scanner.source()
+        } else {
+            self.input
+        }
     }
 
     fn peek(&self) -> &Token {
@@ -929,7 +959,10 @@ impl<const STREAM: bool> Parser<'_, STREAM> {
 
     fn advance_reader(&mut self) -> Token {
         let reader = self.reader.as_mut().unwrap();
-        let next = reader.lookahead.take().unwrap_or_else(|| reader.read(self.parser_depth.unwrap_or(0)));
+        let next = reader
+            .lookahead
+            .take()
+            .unwrap_or_else(|| reader.read(self.parser_depth.unwrap_or(0)));
         std::mem::replace(&mut reader.current, next)
     }
 
@@ -957,8 +990,8 @@ impl<const STREAM: bool> Parser<'_, STREAM> {
 
     #[cold]
     fn error_at(&self, position: usize, message: &str) -> String {
-        let (token, line) =
-            crate::lexer::token_at(self.input(), position).unwrap_or_else(|| ("<eof>".to_owned(), 1));
+        let (token, line) = crate::lexer::token_at(self.input(), position)
+            .unwrap_or_else(|| ("<eof>".to_owned(), 1));
         Self::diagnostic(line, message, &token)
     }
 
@@ -1177,16 +1210,23 @@ impl<const STREAM: bool> Parser<'_, STREAM> {
     #[cold]
     fn label_run(&mut self, body: &mut Block, line_index: usize) -> Parsed<()> {
         let start = body.len();
+        let depth = self.parser_depth;
         loop {
             let name = self.name()?;
             self.expect("::")?;
             body.push(Stmt::Label(name));
+            if !matches!(self.peek(), Token::Sym(";" | "::")) {
+                break;
+            }
+            // Lua parses these no-ops in statements nested in the label.
+            self.parser_enter(1)?;
             while self.eat(";") {}
             if !self.eat("::") {
                 break;
             }
             self.lines.push(self.token_lines()[self.position - 1]);
         }
+        self.parser_depth = depth;
         // Lua installs consecutive labels in reverse order after
         // consuming the whole run of no-op statements.
         for (offset, statement) in body[start..].iter().enumerate().rev() {
@@ -1498,7 +1538,10 @@ impl<const STREAM: bool> Parser<'_, STREAM> {
                 self.global()
             }
             Token::Name(name) if name == "global" => {
-                if matches!(self.lookahead(), Token::Name(_) | Token::Sym("<" | "*" | "function")) {
+                if matches!(
+                    self.lookahead(),
+                    Token::Name(_) | Token::Sym("<" | "*" | "function")
+                ) {
                     self.take();
                     self.global()
                 } else {
@@ -1862,8 +1905,11 @@ impl<const STREAM: bool> Parser<'_, STREAM> {
             Token::Sym("...") if !self.vararg => {
                 return Err(self.error("cannot use '...' outside a vararg function"));
             }
-            Token::Int(_) | Token::Float(_) | Token::Bytes(_) | Token::Sym(
-                "nil" | "true" | "false" | "..." | "function" | "{" | "not" | "#" | "-" | "~"
+            Token::Int(_)
+            | Token::Float(_)
+            | Token::Bytes(_)
+            | Token::Sym(
+                "nil" | "true" | "false" | "..." | "function" | "{" | "not" | "#" | "-" | "~",
             ) => match self.take() {
                 Token::Int(i) => Expr::Int(i),
                 Token::Float(f) => Expr::Float(f),
@@ -1920,11 +1966,7 @@ impl<const STREAM: bool> Parser<'_, STREAM> {
         if self.register_overflow(live) {
             return Err(self.limit_error(self.position, "registers", 255));
         }
-        // The preceding links of Lua's right-associative subexpr
-        // calls are still active. expr itself charges the current link.
-        let depth = self.parser_enter(preceding - 1)?;
         let value = self.with_expression_slots(live, |p| p.expr(precedence))?;
-        self.parser_depth = depth;
         if self.register_overflow(live + 1) && self.peek() != &Token::Sym("..") {
             return Err(self.limit_error(self.position, "registers", 255));
         }
@@ -1968,17 +2010,20 @@ impl<const STREAM: bool> Parser<'_, STREAM> {
                 }
             };
             self.enter()?;
-            if concat && self.eat("..") {
+            if concat && self.peek() == &Token::Sym("..") {
                 let mut parts = vec![lhs, next];
-                loop {
+                // Lua's right-associative subexpr call for each link is
+                // still active when it consumes the following operator.
+                let depth = self.parser_depth;
+                while self.peek() == &Token::Sym("..") {
+                    self.parser_enter(1)?;
+                    self.take();
                     if parts.len() >= 199 {
                         return Err(self.error("too many concatenation operands"));
                     }
                     parts.push(self.concat_operand(left, parts.len())?);
-                    if !self.eat("..") {
-                        break;
-                    }
                 }
+                self.parser_depth = depth;
                 lhs = Expr::Concat(parts);
                 continue;
             }
@@ -2162,8 +2207,7 @@ impl<const STREAM: bool> Parser<'_, STREAM> {
                 self.expect("]")?;
                 self.expect("=")?;
                 Some(key)
-            } else if matches!(self.peek(), Token::Name(_))
-                && self.lookahead() == &Token::Sym("=")
+            } else if matches!(self.peek(), Token::Name(_)) && self.lookahead() == &Token::Sym("=")
             {
                 let name = self.name()?;
                 let key = self.literal(name.into_bytes());

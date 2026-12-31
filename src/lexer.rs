@@ -255,7 +255,8 @@ pub(crate) fn token_at(source: &[u8], index: usize) -> Option<(String, usize)> {
     Some((format!("'{}'", String::from_utf8_lossy(text)), scanner.line))
 }
 
-trait Input: AsRef<[u8]> {
+// Complete sources scan a borrowed slice. A load reader appends pieces.
+pub(crate) trait Input: AsRef<[u8]> {
     const STREAMING: bool;
     fn fill(&mut self);
 }
@@ -265,7 +266,9 @@ impl Input for &[u8] {
     fn fill(&mut self) {}
 }
 
-pub(crate) type Refill<'a> = dyn FnMut(usize) -> Option<std::rc::Rc<Vec<u8>>> + 'a;
+// Append the next piece for a parser at the given native depth. The
+// result is false at the end of the input.
+pub(crate) type Refill<'a> = dyn FnMut(&mut Vec<u8>, usize) -> bool + 'a;
 
 pub(crate) struct Stream<'a> {
     source: Vec<u8>,
@@ -282,12 +285,10 @@ impl AsRef<[u8]> for Stream<'_> {
 impl Input for Stream<'_> {
     const STREAMING: bool = true;
     fn fill(&mut self) {
-        if let Some(refill) = self.refill.as_mut() {
-            if let Some(piece) = refill(self.depth).filter(|piece| !piece.is_empty()) {
-                self.source.extend_from_slice(&piece);
-            } else {
-                self.refill = None;
-            }
+        if let Some(refill) = &mut self.refill
+            && !refill(&mut self.source, self.depth)
+        {
+            self.refill = None;
         }
     }
 }
@@ -301,10 +302,10 @@ pub(crate) struct Scanner<I> {
 }
 
 impl<'a> Scanner<Stream<'a>> {
-    pub(crate) fn stream(first: &[u8], refill: &'a mut Refill<'a>) -> Self {
+    pub(crate) fn stream(first: Vec<u8>, refill: &'a mut Refill<'a>) -> Self {
         Self::new(Stream {
-            source: first.to_vec(),
             refill: (!first.is_empty()).then_some(refill),
+            source: first,
             depth: 0,
         })
     }
@@ -401,7 +402,13 @@ fn literal_run_stops_at_the_first_control_byte() {
 
 impl<I: Input> Scanner<I> {
     fn new(input: I) -> Self {
-        Self { input, pos: 0, token: 0, line: 1, token_line: 1 }
+        Self {
+            input,
+            pos: 0,
+            token: 0,
+            line: 1,
+            token_line: 1,
+        }
     }
 
     fn rest(&self) -> &[u8] {
@@ -425,8 +432,14 @@ impl<I: Input> Scanner<I> {
             "unfinished string" if self.rest().is_empty() => "<eof>".into(),
             _ => format!("'{}'", String::from_utf8_lossy(text)),
         };
-        if I::STREAMING && matches!(message, "unfinished long string" | "unfinished long comment") {
-            format!("line {}: {message} (starting at line {}) near {near}", self.line, self.token_line)
+        if matches!(
+            message,
+            "unfinished long string" | "unfinished long comment"
+        ) {
+            format!(
+                "line {}: {message} (starting at line {}) near {near}",
+                self.line, self.token_line
+            )
         } else {
             format!("line {}: {message} near {near}", self.line)
         }
@@ -529,7 +542,10 @@ impl<I: Input> Scanner<I> {
         if n != 0 {
             self.advance(n);
             if I::STREAMING {
-                while self.peek().is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                while self
+                    .peek()
+                    .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_')
+                {
                     self.advance(1);
                 }
             }
@@ -539,15 +555,21 @@ impl<I: Input> Scanner<I> {
                 None => Token::Name(word.to_owned()),
             });
         }
-        if first.is_ascii_digit() || (first == b'.' && self.look(1).is_some_and(|b| b.is_ascii_digit())) {
+        if first.is_ascii_digit()
+            || (first == b'.' && self.look(1).is_some_and(|b| b.is_ascii_digit()))
+        {
             return self.number(first);
         }
         if I::STREAMING {
             // Only these symbols inspect the successor before deciding
             // how many bytes to consume. A third byte can extend '..'.
             match first {
-                b'.' if self.look(1) == Some(b'.') => { self.look(2); }
-                b'=' | b'<' | b'>' | b'/' | b'~' | b':' => { self.look(1); }
+                b'.' if self.look(1) == Some(b'.') => {
+                    self.look(2);
+                }
+                b'=' | b'<' | b'>' | b'/' | b'~' | b':' => {
+                    self.look(1);
+                }
                 _ => {}
             }
         }
@@ -578,7 +600,9 @@ impl<I: Input> Scanner<I> {
             let n = literal_run(rest, delimiter, escape);
             let boundary = I::STREAMING && n != 0 && n == rest.len();
             self.advance(n);
-            if !boundary { break; }
+            if !boundary {
+                break;
+            }
         }
     }
 
@@ -600,9 +624,15 @@ impl<I: Input> Scanner<I> {
                     bytes.extend_from_slice(&self.input.as_ref()[start..self.pos]);
                 }
             } else if self.newline() {
-                if !comment { bytes.push(b'\n'); }
+                if !comment {
+                    bytes.push(b'\n');
+                }
             } else {
-                return Err(if comment { "unfinished long comment" } else { "unfinished long string" });
+                return Err(if comment {
+                    "unfinished long comment"
+                } else {
+                    "unfinished long string"
+                });
             }
         }
     }
