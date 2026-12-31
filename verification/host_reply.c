@@ -10,6 +10,7 @@ static int shape(int64_t tag, int64_t value, int64_t length, uint64_t limit) {
     if (tag == 207)
         return value != INT64_MIN && value != 0 && (length <= 1024 || value > 0);
     if (tag == 100) return length == 24;
+    if (tag == 233) return !value && !length;
     if (tag == 232) return value >= 1 && value <= 1000000 && length == 8;
     if ((tag >= 104 && tag <= 107) || tag == 111 || tag == 209)
         return length == 8;

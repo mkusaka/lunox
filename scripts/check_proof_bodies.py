@@ -556,11 +556,18 @@ def check(module, model, name):
             decreases bytes.len()-n,
         {"""
         verus = verus.replace("while n < bytes.len()\n" + invariant, "while n < bytes.len() {")
-        scan = """        let n = identifier_len(self.rest);
+        scan = """        let n = identifier_len(self.rest());
         if n != 0 {
-            let (name, tail) = self.rest.split_at(n);
-            self.rest = tail;
-            let word = str::from_utf8(name).map_err(|_| "invalid identifier")?;"""
+            self.advance(n);
+            if I::STREAMING {
+                while self
+                    .peek()
+                    .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_')
+                {
+                    self.advance(1);
+                }
+            }
+            let word = str::from_utf8(self.spelling()).map_err(|_| "invalid identifier")?;"""
         if rust.count(scan) != 1:
             raise ValueError("review the identifier prefix and suffix")
     if name == "unpack_offset":
@@ -1352,7 +1359,8 @@ impl FailedCallback {
         compact = "".join(rust.split())
         for site in (
             "letSome(next)=parser_advance(depth,extra)else{",
-            "letdepth=self.parser_enter(preceding-1)?;",
+            "letdepth=self.parser_depth;whileself.peek()==&Token::Sym(\"..\"){self.parser_enter(1)?;self.take();",
+            "self.parser_enter(1)?;whileself.eat(\";\"){}",
             "letdepth=self.parser_enter(names.len())?;",
             "next=self.prefix(true)?;let_=self.parser_enter(1)?;",
             "letdepth=self.parser_enter(1)?;letfirst=self.position;",
@@ -1360,7 +1368,7 @@ impl FailedCallback {
         ):
             if compact.count(site) != 1:
                 raise ValueError("review projected Lua parser call depth")
-        if compact.count("self.parser_depth=depth;") != 5:
+        if compact.count("self.parser_depth=depth;") != 6:
             raise ValueError("review parser call-depth restoration")
         vm = "".join((ROOT / "src/vm.rs").read_text().split())
         if (vm.count("constNATIVE_LIMIT:usize=200;") != 1 or
@@ -2633,7 +2641,7 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
         compiler = (ROOT / "src/compiler.rs").read_text(encoding="utf8")
         vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
         for source, step in (
-            (compiler, 'let mut parser = Parser {\n        #[cfg(feature = "c-host")]\n        functions: 1,'),
+            (compiler, 'let mut parser = Parser::<STREAM> {\n        #[cfg(feature = "c-host")]\n        functions: 1,'),
             (compiler, """    fn function(&mut self, method: bool, first: u32) -> Parsed<Expr> {
         #[cfg(feature = "c-host")]
         {
@@ -2643,7 +2651,7 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
             (vm, """        if !allow_fixed && self.peer.is_some() {
             self.collector.parser_tables = self.collector.parser_tables.saturating_add(1);
         }
-        self.parse_input(args, mode, allow_fixed, slots)"""),
+        self.parse_input(args, mode, allow_fixed, slots, None)"""),
             (vm, """            if self.peer.is_some()
                 && let Ok((_, _, _, count)) = &parsed
             {
@@ -2730,6 +2738,9 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
             (codegen, ".filter(|s| s.len() > crate::chunk::MAX_SHORT_STRING)"),
             (dump, "lowered.into_source(&self.lines, &self.identifiers);"),
             (compiler, """    fn name(&mut self) -> Parsed<String> {
+        if !matches!(self.peek(), Token::Name(_)) {
+            return Err(self.error("<name> expected"));
+        }
         match self.take() {
             Token::Name(s) => {
                 if s.len() > crate::chunk::MAX_SHORT_STRING {
@@ -2738,7 +2749,7 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
                 }
                 Ok(s)
             }
-            _ => Err(self.previous_error("<name> expected")),
+            _ => unreachable!("name token"),
         }
     }"""),
             (vm, "identifiers: env.captured.as_ref().and_then(|c| c.identifiers.clone()),"),
@@ -8089,7 +8100,7 @@ let method = method?;
         verus = verus.replace(step, """        while i < digits.len() {
             let next = signed_digit(value, digits[i], negative)?;""")
         numeric = (ROOT / "src/stdlib.rs").read_text(encoding="utf8")
-        route = """        let raw = &source[..source.len() - self.rest.len()];
+        route = """        let raw = self.spelling();
         // The integer parser already validates every byte as ASCII.
         if !hex && let Some(n) = decimal_integer(raw, false) {
             return Ok(Token::Int(n));

@@ -4,6 +4,7 @@ use crate::ops::{binary, render, truth, unary};
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};
+use std::ops::ControlFlow;
 use std::rc::Rc;
 
 // Empty VM metadata maps need no entropy until they actually hash a key.
@@ -20,6 +21,10 @@ impl BuildHasher for DeferredSeed {
 }
 
 type DeferredMap<K, V> = HashMap<K, V, DeferredSeed>;
+
+// A reader's next piece, empty at the end of input, or load's results.
+type LoadPiece = ControlFlow<Values, Rc<Vec<u8>>>;
+type LoadRefill<'a> = &'a mut dyn FnMut(&mut Lua, usize) -> Result<LoadPiece>;
 
 // Lua 5.5 LUAI_MAXCCALLS. Protected calls and handler retries consume
 // native frames even when the register VM stores them on the heap.
@@ -4407,7 +4412,7 @@ impl Lua {
             }
             let mark = self.roots.mark();
             self.roots.value(&Value::Table(anchor));
-            let result = self.parse_input(args, mode, allow_fixed, slots);
+            let result = self.parse_input(args, mode, allow_fixed, slots, None);
             self.roots.restore(mark);
             let result = result?;
             if let [Value::Function(id)] = result.as_slice() {
@@ -4429,7 +4434,7 @@ impl Lua {
         if !allow_fixed && self.peer.is_some() {
             self.collector.parser_tables = self.collector.parser_tables.saturating_add(1);
         }
-        self.parse_input(args, mode, allow_fixed, slots)
+        self.parse_input(args, mode, allow_fixed, slots, None)
     }
 
     // C lua_load reserves the diagnostic in its own protected
@@ -4445,60 +4450,56 @@ impl Lua {
         Ok(vec![Value::Nil, value])
     }
 
-    // Reader callbacks can fail or supply a complete
-    // binary chunk before EOF. Contiguous input needs no reader loop.
+    // Run the reader once below the active parser frames. Lua's
+    // generic_reader enters it via lua_call. Charge that call and the
+    // parser levels only here, and restore the depth on every exit.
     #[inline(never)]
-    fn read_load_input(
+    fn read_load_piece(
         &mut self,
         reader: &Value,
         slots: Option<&meta::NativeCallbackSlots>,
-        permitted: impl Fn(bool) -> bool,
-        mut decoded: Option<&mut Option<crate::chunk::Decoded>>,
-    ) -> Result<std::ops::ControlFlow<Values, Vec<u8>>> {
-        use std::ops::ControlFlow;
-        let mut buffer = Vec::new();
+        parser_levels: usize,
+    ) -> Result<LoadPiece> {
+        self.tick()?;
         let trace_len = self.debug_state.failed.as_ref().map_or(0, Vec::len);
-        let mut threshold = 1;
-        loop {
-            self.tick()?;
-            // Lua's generic_reader enters the callback via lua_call. Charge
-            // that call only while the reader runs, including nested pcall,
-            // and restore the parser's depth before handling any error.
-            let result = if native_call_full(self.native_depth, self.sync_dispatches) {
-                Err("C stack overflow".into())
-            } else {
-                self.sync_dispatches += 1;
-                let reader = slots
-                    .and_then(|slots| slots.get(0))
-                    .unwrap_or_else(|| reader.clone());
-                let result = self.call(reader, Vec::new());
-                self.sync_dispatches -= 1;
-                result
-            };
-            let values = match result {
-                Ok(values) => values,
-                Err(message) => {
-                    return self
-                        .reader_error(message, trace_len)
-                        .map(ControlFlow::Break);
-                }
-            };
-            let number;
-            let next = match values.first() {
-                None | Some(Value::Nil) => break,
-                Some(Value::Bytes(chunk)) if chunk.is_empty() => break,
-                Some(Value::Bytes(chunk)) => chunk.as_slice(),
+        // Two suspended parser levels use about as much Rust stack as one
+        // evaluator level, so nested readers share the evaluator's limit.
+        let evaluator_levels = parser_levels / 2;
+        self.depth += evaluator_levels;
+        self.sync_dispatches += parser_levels;
+        let mut calls = parser_levels;
+        let result = if native_call_full(self.native_depth, self.sync_dispatches) {
+            Err("C stack overflow".into())
+        } else {
+            self.sync_dispatches += 1;
+            calls += 1;
+            let reader = slots
+                .and_then(|slots| slots.get(0))
+                .unwrap_or_else(|| reader.clone());
+            self.call(reader, Vec::new())
+        };
+        // A raised error reaches the message handler inside the call.
+        if result.is_ok() {
+            self.sync_dispatches -= 1;
+            calls -= 1;
+        }
+        let piece = match result {
+            Ok(values) => match values.into_iter().next() {
+                None | Some(Value::Nil) => Ok(Rc::default()),
+                Some(Value::Bytes(chunk)) => Ok(chunk),
                 Some(n @ (Value::Int(_) | Value::Float(_))) => {
                     // generic_reader converts its first return value
                     // inside the parser's protected call. A failed
                     // conversion is load's second result, and the
                     // reader must not be invoked again.
-                    number = Rc::new(render(n));
+                    let number = Rc::new(render(&n));
                     #[cfg(all(feature = "c-host", target_os = "linux"))]
-                    if let Err(error) = self.host_string_result(&Value::Bytes(number.clone())) {
-                        return self.reader_error(error, trace_len).map(ControlFlow::Break);
-                    }
-                    number.as_slice()
+                    let number = self
+                        .host_string_result(&Value::Bytes(number.clone()))
+                        .map(|()| number);
+                    #[cfg(not(all(feature = "c-host", target_os = "linux")))]
+                    let number = Ok(number);
+                    number
                 }
                 _ => {
                     let mut message = "reader function must return a string".into();
@@ -4507,32 +4508,49 @@ impl Lua {
                     if !self.command_reader() {
                         message = self.caller_location(message);
                     }
-                    return self
-                        .reader_error(message, trace_len)
-                        .map(ControlFlow::Break);
+                    Err(message)
                 }
-            };
-            if buffer.is_empty() && !permitted(next[0] == 0x1b) {
-                buffer.push(next[0]);
-                break;
+            },
+            Err(message) => Err(message),
+        };
+        let piece = match piece {
+            Ok(piece) => Ok(ControlFlow::Continue(piece)),
+            Err(message) => self
+                .reader_error(message, trace_len)
+                .map(ControlFlow::Break),
+        };
+        self.sync_dispatches -= calls;
+        self.depth -= evaluator_levels;
+        piece
+    }
+
+    fn extend_load_buffer(&self, buffer: &mut Vec<u8>, next: &[u8]) -> Result<Option<Values>> {
+        if !self.input_fits(buffer.len().saturating_add(next.len())) {
+            return Ok(Some(vec![Value::Nil, bytes("reader data limit exceeded")]));
+        }
+        buffer
+            .try_reserve(next.len())
+            .map_err(|_| "reader allocation failed")?;
+        buffer.extend_from_slice(next);
+        Ok(None)
+    }
+
+    // A binary chunk can be complete before the reader reports EOF.
+    #[inline(never)]
+    fn read_binary_input(
+        &mut self,
+        reader: &Value,
+        slots: Option<&meta::NativeCallbackSlots>,
+        mut next: Rc<Vec<u8>>,
+        mut decoded: Option<&mut Option<crate::chunk::Decoded>>,
+    ) -> Result<ControlFlow<Values, Vec<u8>>> {
+        let mut buffer = Vec::new();
+        let mut threshold = 1;
+        while !next.is_empty() {
+            if let Some(error) = self.extend_load_buffer(&mut buffer, &next)? {
+                return Ok(ControlFlow::Break(error));
             }
-            if !self.input_fits(buffer.len().saturating_add(next.len())) {
-                return Ok(ControlFlow::Break(vec![
-                    Value::Nil,
-                    bytes("reader data limit exceeded"),
-                ]));
-            }
-            buffer
-                .try_reserve(next.len())
-                .map_err(|_| "reader allocation failed")?;
-            buffer.extend_from_slice(next);
-            if buffer.len() == next.len()
-                && buffer[0] != 0x1b
-                && crate::lexer::rejected_reader_prefix(&buffer)
-            {
-                break;
-            }
-            if buffer[0] == 0x1b && buffer.len() >= threshold {
+            if buffer.len() >= threshold {
                 threshold = match decoded.take() {
                     Some(output) => crate::chunk::probe_binary(&buffer, Some(output)),
                     None => crate::chunk::binary_threshold(&buffer),
@@ -4541,8 +4559,59 @@ impl Lua {
                     break;
                 }
             }
+            next = match self.read_load_piece(reader, slots, 0)? {
+                ControlFlow::Break(values) => return Ok(ControlFlow::Break(values)),
+                ControlFlow::Continue(piece) => piece,
+            };
         }
         Ok(ControlFlow::Continue(buffer))
+    }
+
+    // Parse while reading. Each refill runs at the depth of the parser
+    // frames that requested it. A failed refill ends the input, and its
+    // result replaces whatever the parser makes of the truncated text.
+    fn parse_text_reader(
+        &mut self,
+        first: Rc<Vec<u8>>,
+        label: Rc<Vec<u8>>,
+        refill: LoadRefill,
+    ) -> Result<ControlFlow<Values, crate::compiler::Parsed<crate::compiler::ParsedChunk>>> {
+        let depth = self.native_depth + self.sync_dispatches;
+        let allow_deep = self.depth < 10;
+        let reserve_global = self.test_heap.is_some();
+        let mut source = Vec::new();
+        if let Some(error) = self.extend_load_buffer(&mut source, &first)? {
+            return Ok(ControlFlow::Break(error));
+        }
+        let mut failure = None;
+        let mut fill = |source: &mut Vec<u8>, level: usize| {
+            let piece = refill(self, level - depth).and_then(|piece| match piece {
+                ControlFlow::Continue(piece) => {
+                    self.test_alloc(piece.len())?;
+                    let rejected = self.extend_load_buffer(source, &piece)?;
+                    Ok(rejected.map_or(ControlFlow::Continue(piece), ControlFlow::Break))
+                }
+                stopped => Ok(stopped),
+            });
+            match piece {
+                Ok(ControlFlow::Continue(piece)) => return !piece.is_empty(),
+                Ok(ControlFlow::Break(values)) => failure = Some(Ok(values)),
+                Err(error) => failure = Some(Err(error)),
+            }
+            false
+        };
+        let parsed = crate::compiler::parse_reader(
+            source,
+            label,
+            allow_deep,
+            reserve_global,
+            depth,
+            &mut fill,
+        );
+        match failure {
+            Some(failure) => failure.map(ControlFlow::Break),
+            None => Ok(ControlFlow::Continue(parsed)),
+        }
     }
 
     #[inline(never)]
@@ -4606,6 +4675,7 @@ impl Lua {
         mode: &[u8],
         allow_fixed: bool,
         slots: Option<&meta::NativeCallbackSlots>,
+        refill: Option<LoadRefill>,
     ) -> Result<Values> {
         let fixed = allow_fixed && mode.contains(&b'B');
         let permitted = |binary| {
@@ -4617,30 +4687,55 @@ impl Lua {
         };
         let buffer;
         let mut decoded = None;
+        let mut read_piece;
+        let mut streamed: Option<(Rc<Vec<u8>>, LoadRefill)> = None;
         let data = match args.first() {
-            Some(Value::Bytes(data)) => data.as_slice(),
+            Some(Value::Bytes(data)) => {
+                // A C reader has already supplied this first piece.
+                if let Some(refill) = refill {
+                    streamed = Some((data.clone(), refill));
+                }
+                data.as_slice()
+            }
             Some(n @ (Value::Int(_) | Value::Float(_))) => {
                 buffer = render(n);
                 &buffer
             }
             Some(reader @ (Value::Function(_) | Value::Native(_))) => {
-                buffer = match self.read_load_input(
-                    reader,
-                    slots,
-                    permitted,
-                    (!fixed).then_some(&mut decoded),
-                )? {
-                    std::ops::ControlFlow::Break(values) => return Ok(values),
-                    std::ops::ControlFlow::Continue(input) => input,
+                let first = match self.read_load_piece(reader, slots, 0)? {
+                    ControlFlow::Break(values) => return Ok(values),
+                    ControlFlow::Continue(piece) => piece,
+                };
+                buffer = if first.first() == Some(&0x1b) && permitted(true) {
+                    match self.read_binary_input(
+                        reader,
+                        slots,
+                        first,
+                        (!fixed).then_some(&mut decoded),
+                    )? {
+                        ControlFlow::Break(values) => return Ok(values),
+                        ControlFlow::Continue(input) => input,
+                    }
+                } else {
+                    // The first byte settles the mode check below.
+                    let start = first.iter().copied().take(1).collect();
+                    read_piece =
+                        |vm: &mut Self, levels: usize| vm.read_load_piece(reader, slots, levels);
+                    streamed = Some((first, &mut read_piece));
+                    start
                 };
                 &buffer
             }
             _ => return Err("load expects a string or reader function".into()),
         };
-        let env = slots
-            .and_then(|slots| slots.get(3))
-            .or_else(|| args.get(3).cloned())
-            .unwrap_or(Value::Table(0));
+        // load installs the environment after parsing, so any reader
+        // call can still replace the argument.
+        let env = || {
+            slots
+                .and_then(|slots| slots.get(3))
+                .or_else(|| args.get(3).cloned())
+                .unwrap_or(Value::Table(0))
+        };
         let binary_chunk = data.first() == Some(&0x1b);
         if !permitted(binary_chunk) {
             let kind = if binary_chunk { "binary" } else { "text" };
@@ -4649,9 +4744,13 @@ impl Lua {
             message.extend_from_slice(b"')");
             return self.load_diagnostic(allow_fixed, message);
         }
-        self.test_alloc(data.len())?;
+        self.test_alloc(
+            streamed
+                .as_ref()
+                .map_or(data.len(), |(first, _)| first.len()),
+        )?;
         if binary_chunk {
-            self.load_binary_input(args, data, env, fixed, allow_fixed, decoded)
+            self.load_binary_input(args, data, env(), fixed, allow_fixed, decoded)
         } else {
             let label = match args.get(1) {
                 Some(Value::Bytes(s)) => self.source_labels.intern(s),
@@ -4663,13 +4762,21 @@ impl Lua {
             // The parser shares the callback's C stack budget. A
             // protected entry has already folded its outer charges
             // into native_depth and cleared sync_dispatches.
-            let parsed = crate::compiler::parse_runtime(
-                data,
-                Some(label.clone()),
-                self.depth < 10,
-                self.test_heap.is_some(),
-                Some(self.native_depth + self.sync_dispatches),
-            );
+            let parsed = if let Some((first, refill)) = streamed {
+                match self.parse_text_reader(first, label.clone(), refill)? {
+                    ControlFlow::Break(values) => return Ok(values),
+                    ControlFlow::Continue(parsed) => parsed,
+                }
+            } else {
+                crate::compiler::parse_runtime(
+                    data,
+                    Some(label.clone()),
+                    self.depth < 10,
+                    self.test_heap.is_some(),
+                    Some(self.native_depth + self.sync_dispatches),
+                )
+            };
+            let env = env();
             #[cfg(feature = "c-host")]
             if self.peer.is_some()
                 && let Ok((_, _, _, count)) = &parsed
@@ -7189,6 +7296,34 @@ local ok,g,why = pcall(load, function() error(tag,0) end)
 assert(ok and g == nil and why == tag)"#;
     Lua::new().run(source)?;
     let proto = crate::codegen::compile_chunk(source, b"=load-reader")?;
+    Lua::new().run_bytecode(&crate::chunk::dump(&proto, false)?)?;
+    Ok(())
+}
+
+// Readers run below live parser frames. Both executions must reach Lua's
+// limit before the smallest supported Rust stack is exhausted.
+#[test]
+fn nested_readers_overflow_inside_active_parser_frames() -> Result<()> {
+    let source = br#"
+for _, prefix in ipairs{"return ", "return (", "return ((((", ("("):rep(40),
+        "return " .. ("{"):rep(45), ("do "):rep(45), ("return function() "):rep(20),
+        "return 1" .. (" .. 1"):rep(60) .. " .. "} do
+  local function descend()
+    local first = true
+    local chunk, message = load(function()
+      if first then first = false return prefix end
+      error(select(2, descend()) or "end", 0)
+    end, "=nested")
+    assert(not chunk)
+    return chunk, message
+  end
+  local _, message = descend()
+  assert(message:find("C stack overflow", 1, true), message)
+  _, message = coroutine.wrap(descend)()
+  assert(message:find("C stack overflow", 1, true), message)
+end"#;
+    Lua::new().run(source)?;
+    let proto = crate::codegen::compile_chunk(source, b"=nested-readers")?;
     Lua::new().run_bytecode(&crate::chunk::dump(&proto, false)?)?;
     Ok(())
 }

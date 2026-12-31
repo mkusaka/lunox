@@ -198,12 +198,7 @@ fn scan<const PARSER: bool>(
     source: &[u8],
     mut record: impl FnMut(usize),
 ) -> Result<Vec<Token>, String> {
-    let mut scanner = Scanner {
-        rest: source,
-        token: source,
-        line: 1,
-        token_line: 1,
-    };
+    let mut scanner = Scanner::new(source);
     let mut tokens = Vec::with_capacity(token_capacity(source));
     loop {
         let token = scanner
@@ -226,40 +221,16 @@ fn scan<const PARSER: bool>(
     }
 }
 
-// Inspect the first reader piece only once, without rescanning a growing
-// prefix on every refill. The scanner has to see the byte after a raw
-// token before Lua can reject it. Incomplete strings may still continue.
-pub(crate) fn rejected_reader_prefix(source: &[u8]) -> bool {
-    let mut scanner = Scanner {
-        rest: source,
-        token: source,
-        line: 1,
-        token_line: 1,
-    };
-    loop {
-        match scanner.next_token::<true>() {
-            Ok(Token::Sym("\0")) => return !scanner.rest.is_empty(),
-            Ok(Token::Eof) | Err(_) => return false,
-            _ => {}
-        }
-    }
-}
-
 // Recover the spelling and final line only on a parse error. Keeping a second
 // copy of each literal would penalize all successful compilations.
 #[cold]
 pub(crate) fn token_at(source: &[u8], index: usize) -> Option<(String, usize)> {
-    let mut scanner = Scanner {
-        rest: source,
-        token: source,
-        line: 1,
-        token_line: 1,
-    };
+    let mut scanner = Scanner::new(source);
     for _ in 0..index {
         scanner.next_token::<true>().ok()?;
     }
     let token = scanner.next_token::<true>().ok()?;
-    let raw = &scanner.token[..scanner.token.len() - scanner.rest.len()];
+    let raw = scanner.spelling();
     // Lua quotes the scanner buffer, including delimiters but with
     // escapes and physical newlines already decoded. Its %s stops at NUL.
     let decoded;
@@ -284,11 +255,72 @@ pub(crate) fn token_at(source: &[u8], index: usize) -> Option<(String, usize)> {
     Some((format!("'{}'", String::from_utf8_lossy(text)), scanner.line))
 }
 
-struct Scanner<'a> {
-    rest: &'a [u8],
-    token: &'a [u8],
+// Complete sources scan a borrowed slice. A load reader appends pieces.
+pub(crate) trait Input: AsRef<[u8]> {
+    const STREAMING: bool;
+    fn fill(&mut self);
+}
+
+impl Input for &[u8] {
+    const STREAMING: bool = false;
+    fn fill(&mut self) {}
+}
+
+// Append the next piece for a parser at the given native depth. The
+// result is false at the end of the input.
+pub(crate) type Refill<'a> = dyn FnMut(&mut Vec<u8>, usize) -> bool + 'a;
+
+pub(crate) struct Stream<'a> {
+    source: Vec<u8>,
+    refill: Option<&'a mut Refill<'a>>,
+    depth: usize,
+}
+
+impl AsRef<[u8]> for Stream<'_> {
+    fn as_ref(&self) -> &[u8] {
+        &self.source
+    }
+}
+
+impl Input for Stream<'_> {
+    const STREAMING: bool = true;
+    fn fill(&mut self) {
+        if let Some(refill) = &mut self.refill
+            && !refill(&mut self.source, self.depth)
+        {
+            self.refill = None;
+        }
+    }
+}
+
+pub(crate) struct Scanner<I> {
+    input: I,
+    pos: usize,
+    token: usize,
     line: usize,
     token_line: usize,
+}
+
+impl<'a> Scanner<Stream<'a>> {
+    pub(crate) fn stream(first: Vec<u8>, refill: &'a mut Refill<'a>) -> Self {
+        Self::new(Stream {
+            refill: (!first.is_empty()).then_some(refill),
+            source: first,
+            depth: 0,
+        })
+    }
+
+    pub(crate) fn source(&self) -> &[u8] {
+        self.input.as_ref()
+    }
+
+    pub(crate) fn read(&mut self, depth: usize) -> Result<(Token, u32), String> {
+        self.input.depth = depth;
+        match self.next_token::<true>() {
+            Ok(token) => Ok((token, self.token_line as u32)),
+            Err(message) => Err(self.diagnostic(message)),
+        }
+    }
 }
 
 fn space(byte: u8) -> bool {
@@ -368,11 +400,28 @@ fn literal_run_stops_at_the_first_control_byte() {
     }
 }
 
-impl Scanner<'_> {
+impl<I: Input> Scanner<I> {
+    fn new(input: I) -> Self {
+        Self {
+            input,
+            pos: 0,
+            token: 0,
+            line: 1,
+            token_line: 1,
+        }
+    }
+
+    fn rest(&self) -> &[u8] {
+        &self.input.as_ref()[self.pos..]
+    }
+
+    fn spelling(&self) -> &[u8] {
+        &self.input.as_ref()[self.token..self.pos]
+    }
+
     #[cold]
     fn diagnostic(&self, message: &str) -> String {
-        let len = self.token.len() - self.rest.len();
-        let text = &self.token[..len];
+        let text = self.spelling();
         let near = match message {
             "unexpected symbol" if text.len() == 1 && !text[0].is_ascii_graphic() => {
                 format!("'<\\{}>'", text[0])
@@ -380,25 +429,51 @@ impl Scanner<'_> {
             "unfinished long string" | "unfinished long comment" | "unfinished escape" => {
                 "<eof>".into()
             }
-            "unfinished string" if self.rest.is_empty() => "<eof>".into(),
+            "unfinished string" if self.rest().is_empty() => "<eof>".into(),
             _ => format!("'{}'", String::from_utf8_lossy(text)),
         };
-        format!("line {}: {message} near {near}", self.line)
+        if matches!(
+            message,
+            "unfinished long string" | "unfinished long comment"
+        ) {
+            format!(
+                "line {}: {message} (starting at line {}) near {near}",
+                self.line, self.token_line
+            )
+        } else {
+            format!("line {}: {message} near {near}", self.line)
+        }
     }
 
     fn peek(&self) -> Option<u8> {
-        self.rest.first().copied()
+        self.input.as_ref().get(self.pos).copied()
+    }
+
+    // Lua keeps one current byte: consuming the last byte in a piece
+    // immediately requests its successor, even before returning a token.
+    fn advance(&mut self, n: usize) {
+        self.pos += n;
+        if I::STREAMING && self.pos == self.input.as_ref().len() {
+            self.input.fill();
+        }
+    }
+
+    fn look(&mut self, n: usize) -> Option<u8> {
+        if I::STREAMING && self.pos + n == self.input.as_ref().len() {
+            self.input.fill();
+        }
+        self.input.as_ref().get(self.pos + n).copied()
     }
 
     fn pop(&mut self) -> Option<u8> {
-        let (head, tail) = self.rest.split_first()?;
-        self.rest = tail;
-        Some(*head)
+        let head = self.peek()?;
+        self.advance(1);
+        Some(head)
     }
 
     fn take(&mut self, expected: u8) -> bool {
         if self.peek() == Some(expected) {
-            self.rest = &self.rest[1..];
+            self.advance(1);
             true
         } else {
             false
@@ -426,49 +501,80 @@ impl Scanner<'_> {
     }
 
     fn next_token<const PARSER: bool>(&mut self) -> Result<Token, &'static str> {
-        loop {
+        let first = loop {
             self.skip_space();
-            self.token = self.rest;
-            if !self.rest.starts_with(b"--") {
-                break;
+            self.token = self.pos;
+            self.token_line = self.line;
+            let Some(first) = self.peek() else {
+                return Ok(Token::Eof);
+            };
+            if first != b'-' || self.look(1) != Some(b'-') {
+                break first;
             }
-            self.rest = &self.rest[2..];
-            if self.long_string(true)?.is_none() {
-                while !matches!(self.peek(), None | Some(b'\r' | b'\n')) {
-                    self.pop();
+            self.advance(2);
+            if self.take(b'[') {
+                let equals = self.equals();
+                if self.take(b'[') {
+                    self.long_string(equals, true)?;
+                    continue;
                 }
             }
-        }
-        self.token_line = self.line;
-        let Some(first) = self.peek() else {
-            return Ok(Token::Eof);
+            while !matches!(self.peek(), None | Some(b'\r' | b'\n')) {
+                self.pop();
+            }
         };
-        if first == b'['
-            && let Some(bytes) = self.long_string(false)?
-        {
-            return Ok(Token::Bytes(bytes));
+        if first == b'[' {
+            self.advance(1);
+            let equals = self.equals();
+            return if self.take(b'[') {
+                self.long_string(equals, false).map(Token::Bytes)
+            } else if equals == 0 {
+                Ok(Token::Sym("["))
+            } else {
+                Err("invalid long string delimiter")
+            };
         }
         if matches!(first, b'\'' | b'"') {
             self.pop();
             return self.quoted(first).map(Token::Bytes);
         }
-        let n = identifier_len(self.rest);
+        let n = identifier_len(self.rest());
         if n != 0 {
-            let (name, tail) = self.rest.split_at(n);
-            self.rest = tail;
-            let word = str::from_utf8(name).map_err(|_| "invalid identifier")?;
+            self.advance(n);
+            if I::STREAMING {
+                while self
+                    .peek()
+                    .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_')
+                {
+                    self.advance(1);
+                }
+            }
+            let word = str::from_utf8(self.spelling()).map_err(|_| "invalid identifier")?;
             return Ok(match keyword(word) {
                 Some(keyword) => Token::Sym(keyword),
                 None => Token::Name(word.to_owned()),
             });
         }
         if first.is_ascii_digit()
-            || (first == b'.' && self.rest.get(1).is_some_and(u8::is_ascii_digit))
+            || (first == b'.' && self.look(1).is_some_and(|b| b.is_ascii_digit()))
         {
-            return self.number();
+            return self.number(first);
         }
-        if let Some(token) = symbol(self.rest) {
-            self.rest = &self.rest[token.len()..];
+        if I::STREAMING {
+            // Only these symbols inspect the successor before deciding
+            // how many bytes to consume. A third byte can extend '..'.
+            match first {
+                b'.' if self.look(1) == Some(b'.') => {
+                    self.look(2);
+                }
+                b'=' | b'<' | b'>' | b'/' | b'~' | b':' => {
+                    self.look(1);
+                }
+                _ => {}
+            }
+        }
+        if let Some(token) = symbol(self.rest()) {
+            self.advance(token.len());
             return Ok(Token::Sym(token));
         }
         self.pop();
@@ -482,46 +588,51 @@ impl Scanner<'_> {
         }
     }
 
-    fn long_string(&mut self, comment: bool) -> Result<Option<Vec<u8>>, &'static str> {
-        let Some(rest) = self.rest.strip_prefix(b"[") else {
-            return Ok(None);
-        };
-        let equals = rest.iter().take_while(|&&b| b == b'=').count();
-        if rest.get(equals) != Some(&b'[') {
-            return if equals == 0 || comment {
-                Ok(None)
-            } else {
-                self.rest = &rest[equals..];
-                Err("invalid long string delimiter")
-            };
+    fn equals(&mut self) -> usize {
+        let start = self.pos;
+        while self.take(b'=') {}
+        self.pos - start
+    }
+
+    fn plain(&mut self, delimiter: u8, escape: u8) {
+        loop {
+            let rest = self.rest();
+            let n = literal_run(rest, delimiter, escape);
+            let boundary = I::STREAMING && n != 0 && n == rest.len();
+            self.advance(n);
+            if !boundary {
+                break;
+            }
         }
-        self.rest = &rest[equals + 1..];
+    }
+
+    fn long_string(&mut self, equals: usize, comment: bool) -> Result<Vec<u8>, &'static str> {
         self.newline();
         let mut bytes = Vec::new();
         loop {
-            let n = literal_run(self.rest, b']', b']');
+            let start = self.pos;
+            self.plain(b']', b']');
             if !comment {
-                bytes.extend_from_slice(&self.rest[..n]);
+                bytes.extend_from_slice(&self.input.as_ref()[start..self.pos]);
             }
-            self.rest = &self.rest[n..];
-            if self.rest.starts_with(b"]")
-                && self.rest[1..].starts_with(&rest[..equals])
-                && self.rest.get(equals + 1) == Some(&b']')
-            {
-                self.rest = &self.rest[equals + 2..];
-                return Ok(Some(bytes));
-            }
-            let byte = if self.newline() {
-                b'\n'
+            let start = self.pos;
+            if self.take(b']') {
+                if self.equals() == equals && self.take(b']') {
+                    return Ok(bytes);
+                }
+                if !comment {
+                    bytes.extend_from_slice(&self.input.as_ref()[start..self.pos]);
+                }
+            } else if self.newline() {
+                if !comment {
+                    bytes.push(b'\n');
+                }
             } else {
-                self.pop().ok_or(if comment {
+                return Err(if comment {
                     "unfinished long comment"
                 } else {
                     "unfinished long string"
-                })?
-            };
-            if !comment {
-                bytes.push(byte);
+                });
             }
         }
     }
@@ -529,20 +640,20 @@ impl Scanner<'_> {
     fn quoted(&mut self, quote: u8) -> Result<Vec<u8>, &'static str> {
         let mut bytes = Vec::new();
         loop {
-            let n = literal_run(self.rest, quote, b'\\');
-            let (plain, rest) = self.rest.split_at(n);
-            self.rest = rest;
+            let start = self.pos;
+            self.plain(quote, b'\\');
+            let end = self.pos;
             if self.take(quote) {
                 if bytes.is_empty() {
-                    return Ok(plain.to_vec());
+                    return Ok(self.input.as_ref()[start..end].to_vec());
                 }
-                bytes.extend_from_slice(plain);
+                bytes.extend_from_slice(&self.input.as_ref()[start..end]);
                 return Ok(bytes);
             }
             if !self.take(b'\\') {
                 return Err("unfinished string");
             }
-            bytes.extend_from_slice(plain);
+            bytes.extend_from_slice(&self.input.as_ref()[start..end]);
             if self.newline() {
                 bytes.push(b'\n');
             } else {
@@ -632,13 +743,10 @@ impl Scanner<'_> {
         Ok(())
     }
 
-    fn number(&mut self) -> Result<Token, &'static str> {
-        let source = self.rest;
-        let hex = source.starts_with(b"0x") || source.starts_with(b"0X");
+    fn number(&mut self, first: u8) -> Result<Token, &'static str> {
+        self.advance(1);
+        let hex = first == b'0' && (self.take(b'x') || self.take(b'X'));
         let exp = if hex { b'p' } else { b'e' };
-        if hex {
-            self.rest = &source[2..];
-        }
         while let Some(b) = self.peek() {
             if b.eq_ignore_ascii_case(&exp) {
                 self.pop();
@@ -659,7 +767,7 @@ impl Scanner<'_> {
         {
             self.pop();
         }
-        let raw = &source[..source.len() - self.rest.len()];
+        let raw = self.spelling();
         // The integer parser already validates every byte as ASCII.
         if !hex && let Some(n) = decimal_integer(raw, false) {
             return Ok(Token::Int(n));
