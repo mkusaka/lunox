@@ -1872,6 +1872,7 @@ impl Generator<'_> {
     // other_step, whatever that is.
     pub(crate) fn other_statement(&mut self, stmt: &Stmt) -> (out: Result<()>)
         requires sane(old(self)@),
+            !(*stmt is Local || *stmt is Assign || *stmt is Do || *stmt is If || *stmt is While),
         ensures out.is_ok() ==> entered(old(self)@, final(self)@) && housed(old(self)@, final(self)@)
             && steps(old(self)@, final(self)@, one(*stmt, old(self)@.scope)),
     { failure("not modeled") }

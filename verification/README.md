@@ -2430,14 +2430,21 @@ cells, which only `debug.upvaluejoin` can break. A trailing call or vararg
 has no value in the source semantics. To-be-closed locals and returns are
 outside these contracts.
 
-`scope` (Do), `conditional` (If) and `while_words` (While) are proved
-relative to a hypothesis about `statements`: it appends words that perform
-the meaning of the block, which is not defined further, and leaves them
-unpatched. The hypothesis is not proved of `codegen.rs`, and bodies with a
-pending `break` or `goto` are outside it. A CLOSE is covered for layouts
-where no closure of the function captures a register from the block on.
-`while_words` stops before the exits of breaks, and its theorem covers runs
-that end within any number of tests.
+A block means the fold of its statements: `statements`, `statement` and
+`merge_nil` compose local declarations, assignments, `scope` (Do),
+`conditional` (If) and `while_words` (While) down to the theorems above,
+and fusing adjacent LOADNIL words preserves the result. Every other
+statement performs `other_step`, about which nothing is known. A block that
+declares a label, and a loop whose body breaks out of it, have no meaning
+here, so the theorems say nothing about them.
+
+Assumed about `codegen.rs`: `other_statement` performs `other_step`;
+`while_loop` adds nothing to `while_words` when the body has no break;
+`close_labels` patches only words of its own block; label declaration and
+line records leave the trace alone. A CLOSE is covered for layouts where no
+closure of the function captures a register from the block on. While
+theorems cover runs that end within any number of tests. Termination of the
+recursion over statements is not proved.
 
 `parameter_slots` shows that parameter locals, an empty pool and visible
 captures satisfy the emitter invariant. That the generator constructors in
