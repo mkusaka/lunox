@@ -1,6 +1,6 @@
 //! Atomic graph tracing and incremental sweep from live VM roots.
 use super::{Key, Lua, Slot, TableSlot, Value};
-use crate::collectable::{Collectable, Rows};
+use crate::collectable::{Collectable, Marks, Rows};
 #[cfg(any(feature = "c-host", test))]
 use crate::kernels::bitmap::all_sweeps;
 #[cfg(any(feature = "c-host", kani))]
@@ -22,11 +22,22 @@ use crate::kernels::host_budget::list_sweeps;
 use crate::kernels::host_budget::{callback_starts, sweep_batches, sweep_pause};
 #[cfg(test)]
 use crate::kernels::queue::pop_mark;
-use crate::kernels::reachability::{Lane, admit_rows, collect, propagate, seed, survives};
+use crate::kernels::reachability::{
+    Lane, admit_rows, collect, propagate, seed, survives, sweep_list_dense, sweep_list_sparse,
+};
 use crate::kernels::string_batch::{charge_count, percent_ceiling, step_quota};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
+
+struct SetMarks(std::collections::btree_set::IntoIter<Object>);
+
+impl Marks for SetMarks {
+    #[inline]
+    fn next_mark(&mut self) -> Option<Object> {
+        self.0.next()
+    }
+}
 
 struct TableRows<I>(I);
 
@@ -2025,7 +2036,7 @@ impl Lua {
             }
             return;
         }
-        let (mut marked, finalizing) = collect(&mut heap);
+        let (marked, finalizing) = collect(&mut heap);
         let weak_tables = heap.weak_tables;
         if let Some(obs) = &mut self.collector.observations {
             obs.finish(&marked, full, self.collector.mode == Mode::Generational)
@@ -2052,35 +2063,20 @@ impl Lua {
         // O(free * log(free)). Use one byte per slot for the complement.
         let tables = self.tables.len();
         let functions = self.functions;
-        if self.free_tables.len() + self.free_functions.len() > 512 {
-            let mut candidates = vec![true; tables + functions];
-            for &id in &self.free_tables {
-                candidates[id] = false
-            }
-            for &id in &self.free_functions {
-                candidates[tables + id] = false
-            }
-            for obj in marked {
-                if let Some(slot) = edges::slot(tables, obj) {
-                    candidates[slot] = false;
-                }
-            }
-            self.collector.work.extend(
-                candidates
-                    .into_iter()
-                    .enumerate()
-                    .filter(|(_, dead)| *dead)
-                    .map(|(i, _)| edges::object(tables, i)),
+        let (free_tables, free_functions) = (&self.free_tables, &self.free_functions);
+        let work = &mut self.collector.work;
+        if free_tables.len() + free_functions.len() > 512 {
+            let mut marks = SetMarks(marked.into_iter());
+            sweep_list_dense(
+                tables,
+                functions,
+                free_tables,
+                free_functions,
+                &mut marks,
+                work,
             );
         } else {
-            marked.extend(self.free_tables.iter().copied().map(Object::Table));
-            marked.extend(self.free_functions.iter().copied().map(Object::Function));
-            self.collector.work.extend(
-                (0..tables)
-                    .map(Object::Table)
-                    .chain((0..functions).map(Object::Function))
-                    .filter(|obj| !marked.contains(obj)),
-            );
+            sweep_list_sparse(tables, functions, free_tables, free_functions, marked, work);
         }
         #[cfg(feature = "c-host")]
         if self.collector.cycle.defer_callbacks {

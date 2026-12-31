@@ -2,7 +2,7 @@
 #[cfg(verus_keep_ghost)]
 use super::*;
 #[cfg(not(verus_keep_ghost))]
-use crate::collectable::{Collectable, Rows};
+use crate::collectable::{Collectable, Marks, Rows};
 #[cfg(not(verus_keep_ghost))]
 use crate::kernels::edges::{Object, Target, endpoint_live, entry_edges};
 #[cfg(not(verus_keep_ghost))]
@@ -336,6 +336,250 @@ pub(crate) fn clear_weak_values<H: Collectable>(heap: &mut H, marked: &BTreeSet<
         } else {
             #[cfg(verus_keep_ghost)]
             proof! { skipped(&first,heap,marked@,i as int); }
+        }
+        i += 1;
+    }
+}
+
+/// The sweep list of a large free set: one byte per slot instead of
+/// inserting the free slots into the ordered mark set.
+#[allow(clippy::while_let_loop)]
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    requires
+        tables+functions<=usize::MAX,
+        in_bounds(tables,free_tables@), in_bounds(functions,free_functions@),
+        forall |i:int| 0<=i<old(marks).rest().len()
+            ==> in_arena(tables,functions,#[trigger] old(marks).rest()[i]),
+    ensures
+        final(work)@==old(work)@+victims(
+            tables,excluded(free_tables@,free_functions@,old(marks).rest()),tables+functions),
+))]
+pub(crate) fn sweep_list_dense<M: Marks>(
+    tables: usize,
+    functions: usize,
+    free_tables: &[usize],
+    free_functions: &[usize],
+    marks: &mut M,
+    work: &mut Vec<Object>,
+) {
+    let count = tables + functions;
+    let mut candidates = vec![true; count];
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        let ghost all = marks.rest();
+        let ghost mut seen: int = 0;
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            count==tables+functions, candidates.len()==count, marks.rest()==all,
+            in_bounds(tables,free_tables@), i<=free_tables.len(),
+            forall |j:int| 0<=j<count ==> #[trigger] candidates@[j]
+                == !free_tables@.take(i as int).contains(j as usize),
+        decreases free_tables.len()-i,
+    ))]
+    while i < free_tables.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! { taken(free_tables@,i as int); }
+        candidates[free_tables[i]] = false;
+        i += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(free_tables@.take(free_tables.len() as int) =~= free_tables@);
+        assert(free_functions@.take(0) =~= Seq::<usize>::empty());
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            count==tables+functions, candidates.len()==count, marks.rest()==all,
+            in_bounds(functions,free_functions@), i<=free_functions.len(),
+            forall |j:int| 0<=j<count ==> #[trigger] candidates@[j]
+                == (!free_tables@.contains(j as usize)
+                    && !(j>=tables && free_functions@.take(i as int).contains((j-tables) as usize))),
+        decreases free_functions.len()-i,
+    ))]
+    while i < free_functions.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! { taken(free_functions@,i as int); }
+        candidates[tables + free_functions[i]] = false;
+        i += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(all.take(0) =~= Seq::<Object>::empty());
+        assert(free_functions@.take(free_functions.len() as int) =~= free_functions@);
+        assert(free_tables@.take(free_tables.len() as int) =~= free_tables@);
+        marked_slots(tables,functions,free_tables@,free_functions@);
+    }
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            count==tables+functions, candidates.len()==count,
+            0<=seen<=all.len(), marks.rest()==all.skip(seen),
+            forall |j:int| 0<=j<all.len() ==> in_arena(tables,functions,#[trigger] all[j]),
+            forall |j:int| 0<=j<count ==> #[trigger] candidates@[j]
+                == !excluded(free_tables@,free_functions@,all.take(seen))
+                    .contains(decode(tables,j)),
+        ensures seen==all.len(),
+        decreases all.len()-seen,
+    ))]
+    loop {
+        let Some(object) = marks.next_mark() else {
+            break;
+        };
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            marked_step(tables,functions,free_tables@,free_functions@,all,seen);
+            assert(all.skip(seen).skip(1) =~= all.skip(seen+1));
+            seen = seen + 1;
+        }
+        match object {
+            Object::Table(id) => candidates[id] = false,
+            Object::Function(id) => candidates[tables + id] = false,
+            Object::Thread(_) => {}
+        }
+    }
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        let ghost dead = excluded(free_tables@,free_functions@,all);
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(all.take(seen) =~= all); }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            candidates.len()==tables+functions,
+            forall |j:int| 0<=j<tables+functions ==> #[trigger] candidates@[j]==!dead.contains(decode(tables,j)),
+            tables+functions<=usize::MAX, i<=tables,
+            work@==old(work)@+victims(tables,dead,i as int),
+        decreases tables-i,
+    ))]
+    while i < tables {
+        #[cfg(verus_keep_ghost)]
+        proof! { victim_step(tables,dead,i as int,old(work)@); }
+        if candidates[i] {
+            work.push(Object::Table(i));
+        }
+        i += 1;
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            candidates.len()==tables+functions,
+            forall |j:int| 0<=j<tables+functions ==> #[trigger] candidates@[j]==!dead.contains(decode(tables,j)),
+            tables+functions<=usize::MAX, i<=functions,
+            work@==old(work)@+victims(tables,dead,tables+i as int),
+        decreases functions-i,
+    ))]
+    while i < functions {
+        #[cfg(verus_keep_ghost)]
+        proof! { victim_step(tables,dead,tables+i as int,old(work)@); }
+        if candidates[tables + i] {
+            work.push(Object::Function(i));
+        }
+        i += 1;
+    }
+}
+
+/// The sweep list otherwise: the free slots join the marks.
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    requires lawful(), btree_set_inv(&marked), tables+functions<=usize::MAX,
+    ensures
+        final(work)@==old(work)@+victims(tables,
+            excluded(free_tables@,free_functions@,Seq::empty()).union(marked@),
+            tables+functions),
+))]
+pub(crate) fn sweep_list_sparse(
+    tables: usize,
+    functions: usize,
+    free_tables: &[usize],
+    free_functions: &[usize],
+    mut marked: BTreeSet<Object>,
+    work: &mut Vec<Object>,
+) {
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        let ghost first = marked@;
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            lawful(), btree_set_inv(&marked), i<=free_tables.len(),
+            forall |x:Object| #[trigger] marked@.contains(x) == (first.contains(x)
+                || table_of(free_tables@.take(i as int),x)),
+        decreases free_tables.len()-i,
+    ))]
+    while i < free_tables.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! { taken(free_tables@,i as int); }
+        marked.insert(Object::Table(free_tables[i]));
+        i += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(free_tables@.take(free_tables.len() as int) =~= free_tables@);
+        assert(free_functions@.take(0) =~= Seq::<usize>::empty());
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            lawful(), btree_set_inv(&marked), i<=free_functions.len(),
+            forall |x:Object| #[trigger] marked@.contains(x) == (first.contains(x)
+                || table_of(free_tables@,x) || function_of(free_functions@.take(i as int),x)),
+        decreases free_functions.len()-i,
+    ))]
+    while i < free_functions.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            taken(free_functions@,i as int);
+            assert(free_tables@.take(free_tables.len() as int) =~= free_tables@);
+        }
+        marked.insert(Object::Function(free_functions[i]));
+        i += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        let ghost dead = excluded(free_tables@,free_functions@,Seq::empty()).union(first);
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(free_functions@.take(free_functions.len() as int) =~= free_functions@);
+        assert(free_tables@.take(free_tables.len() as int) =~= free_tables@);
+        assert forall |x:Object| #[trigger] dead.contains(x)==marked@.contains(x) by {
+            excluded_member(free_tables@,free_functions@,Seq::empty(),x);
+        }
+        assert(marked@ =~= dead);
+        assert(old(work)@+victims(tables,dead,0) =~= old(work)@);
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            lawful(), btree_set_inv(&marked), marked@==dead,
+            tables+functions<=usize::MAX, i<=tables,
+            work@==old(work)@+victims(tables,dead,i as int),
+        decreases tables-i,
+    ))]
+    while i < tables {
+        #[cfg(verus_keep_ghost)]
+        proof! { victim_step(tables,dead,i as int,old(work)@); }
+        if !marked.contains(&Object::Table(i)) {
+            work.push(Object::Table(i));
+        }
+        i += 1;
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            lawful(), btree_set_inv(&marked), marked@==dead,
+            tables+functions<=usize::MAX, i<=functions,
+            work@==old(work)@+victims(tables,dead,tables+i as int),
+        decreases functions-i,
+    ))]
+    while i < functions {
+        #[cfg(verus_keep_ghost)]
+        proof! { victim_step(tables,dead,tables+i as int,old(work)@); }
+        if !marked.contains(&Object::Function(i)) {
+            work.push(Object::Function(i));
         }
         i += 1;
     }

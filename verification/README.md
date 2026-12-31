@@ -5112,6 +5112,15 @@ With the C host, scanning a thread can clear the registers of a failed
 frame, so `scan` does not keep the graph exactly. Marks made before the
 clearing remain, which only retains more.
 
-The theorem does not cover construction of the sweep list, the order in
-which `finalize` calls a batch, maintenance of the generational age sets or
+`Trace` builds the sweep list with `sweep_list_dense` when more than 512
+slots are free and with `sweep_list_sparse` otherwise. Both append to the
+work list exactly the slots that are neither marked nor free, in slot
+order. `victims_exact` shows that each appears once. That a slot handed
+out again between two slices is not freed follows from this and from the
+model of slicing and allocation in `verification/bitmap.rs`
+(`sweep_slice`, `reuse_during_sweep`), not from the runtime loop.
+Assumed: the work list is empty when a mark starts, the free lists and the
+marks lie inside the arenas and `next_mark` yields each mark.
+
+The theorem does not cover the order in which `finalize` calls a batch, maintenance of the generational age sets or
 allocation refusal during table growth.

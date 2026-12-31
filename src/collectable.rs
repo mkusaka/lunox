@@ -8,6 +8,11 @@ pub(crate) trait Rows {
     fn next_row(&mut self) -> Option<(Option<Object>, Option<Object>)>;
 }
 
+/// The marked objects, in whatever order the set yields them.
+pub(crate) trait Marks {
+    fn next_mark(&mut self) -> Option<Object>;
+}
+
 /// The heap as the collector reads it. verification/reachability.rs gives
 /// each method a contract over one graph and assumes it of src/gc.rs.
 pub(crate) trait Collectable {

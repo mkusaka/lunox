@@ -3166,7 +3166,7 @@ impl HostStrings {
             }
             return;
         }
-        let (mut marked, finalizing) = collect(&mut heap);
+        let (marked, finalizing) = collect(&mut heap);
         let weak_tables = heap.weak_tables;"""
         if code.count(entry) != 1:
             raise ValueError("collector entry to the marking kernels changed")
@@ -3181,41 +3181,9 @@ impl HostStrings {
         #[cfg(feature = "c-host")]
         self.collector.recent_slots.clear();
         self.threads
-            .retain(|id| marked.contains(&Object::Thread(id)));
-        let tables = self.tables.len();
-        let functions = self.functions;
-        if self.free_tables.len() + self.free_functions.len() > 512 {
-            let mut candidates = vec![true; tables + functions];
-            for &id in &self.free_tables {
-                candidates[id] = false
-            }
-            for &id in &self.free_functions {
-                candidates[tables + id] = false
-            }
-            for obj in marked {
-                if let Some(slot) = edges::slot(tables, obj) {
-                    candidates[slot] = false;
-                }
-            }
-            self.collector.work.extend(
-                candidates
-                    .into_iter()
-                    .enumerate()
-                    .filter(|(_, dead)| *dead)
-                    .map(|(i, _)| edges::object(tables, i)),
-            );
-        } else {
-            marked.extend(self.free_tables.iter().copied().map(Object::Table));
-            marked.extend(self.free_functions.iter().copied().map(Object::Function));
-            self.collector.work.extend(
-                (0..tables)
-                    .map(Object::Table)
-                    .chain((0..functions).map(Object::Function))
-                    .filter(|obj| !marked.contains(obj)),
-            );
-        }"""
+            .retain(|id| marked.contains(&Object::Thread(id)));"""
         if code.count(complement) != 1:
-            raise ValueError("weak endpoint retention, thread filtering or sweep exclusions changed")
+            raise ValueError("weak endpoint retention, thread filtering changed")
         sweep = """    fn sweep(&mut self, remaining: usize) {
         self.sweep_objects(remaining, true);
     }

@@ -270,6 +270,177 @@ proof fn skipped<H:Graph>(first:&H,after:&H,marked:Set<Object>,i:int)
     }
 }
 
+// Slots are listed tables first, then functions.
+spec fn decode(tables:usize,slot:int) -> Object {
+    if slot<tables { Object::Table(slot as usize) } else { Object::Function((slot-tables) as usize) }
+}
+
+spec fn victims(tables:usize,excluded:Set<Object>,n:int) -> Seq<Object>
+    decreases n,
+{
+    if n<=0 { Seq::empty() }
+    else if excluded.contains(decode(tables,n-1)) { victims(tables,excluded,n-1) }
+    else { victims(tables,excluded,n-1).push(decode(tables,n-1)) }
+}
+
+spec fn table_of(free:Seq<usize>,x:Object) -> bool {
+    match x { Object::Table(id) => free.contains(id), _ => false }
+}
+
+spec fn function_of(free:Seq<usize>,x:Object) -> bool {
+    match x { Object::Function(id) => free.contains(id), _ => false }
+}
+
+// What the sweep list leaves out.
+spec fn excluded(free_tables:Seq<usize>,free_functions:Seq<usize>,marks:Seq<Object>) -> Set<Object> {
+    free_tables.to_set().map(|id:usize| Object::Table(id))
+        .union(free_functions.to_set().map(|id:usize| Object::Function(id)))
+        .union(marks.to_set())
+}
+
+spec fn in_bounds(limit:usize,ids:Seq<usize>) -> bool {
+    forall |i:int| 0<=i<ids.len() ==> #[trigger] ids[i]<limit
+}
+
+spec fn in_arena(tables:usize,functions:usize,x:Object) -> bool {
+    match x {
+        Object::Table(id) => id<tables,
+        Object::Function(id) => id<functions,
+        Object::Thread(_) => true,
+    }
+}
+
+trait Marks {
+    spec fn rest(&self) -> Seq<Object>;
+    fn next_mark(&mut self) -> (out:Option<Object>)
+        ensures match out {
+            Some(x) => old(self).rest().len()>0 && x==old(self).rest()[0]
+                && final(self).rest()==old(self).rest().skip(1),
+            None => old(self).rest().len()==0 && final(self).rest()==old(self).rest(),
+        };
+}
+
+proof fn taken(ids:Seq<usize>,i:int)
+    requires 0<=i<ids.len(),
+    ensures forall |x:usize| #[trigger] ids.take(i+1).contains(x)
+        == (ids.take(i).contains(x) || x==ids[i]),
+{
+    assert(ids.take(i+1) =~= ids.take(i).push(ids[i]));
+    assert forall |x:usize| #[trigger] ids.take(i).push(ids[i]).contains(x)
+        == (ids.take(i).contains(x) || x==ids[i]) by {
+        let p=ids.take(i);
+        let q=p.push(ids[i]);
+        if p.contains(x) {
+            let j=p.index_of(x);
+            assert(q[j]==x);
+        }
+        assert(q[i]==ids[i]);
+        if q.contains(x) && x!=ids[i] {
+            let j=q.index_of(x);
+            assert(p[j]==x);
+        }
+    }
+}
+
+proof fn excluded_member(a:Seq<usize>,b:Seq<usize>,marks:Seq<Object>,x:Object)
+    ensures excluded(a,b,marks).contains(x)
+        == (table_of(a,x) || function_of(b,x) || marks.contains(x)),
+{
+    let t=a.to_set().map(|id:usize| Object::Table(id));
+    let f=b.to_set().map(|id:usize| Object::Function(id));
+    assert(t.contains(x)==table_of(a,x)) by {
+        if let Object::Table(id)=x { if a.contains(id) { assert(a.to_set().contains(id)); } }
+    }
+    assert(f.contains(x)==function_of(b,x)) by {
+        if let Object::Function(id)=x { if b.contains(id) { assert(b.to_set().contains(id)); } }
+    }
+}
+
+proof fn marked_slots(tables:usize,functions:usize,a:Seq<usize>,b:Seq<usize>)
+    requires tables+functions<=usize::MAX, in_bounds(tables,a), in_bounds(functions,b),
+    ensures forall |j:int| 0<=j<tables+functions ==>
+        #[trigger] excluded(a,b,Seq::empty()).contains(decode(tables,j))
+            == (a.contains(j as usize) || (j>=tables && b.contains((j-tables) as usize))),
+{
+    assert forall |j:int| 0<=j<tables+functions implies
+        #[trigger] excluded(a,b,Seq::empty()).contains(decode(tables,j))
+            == (a.contains(j as usize) || (j>=tables && b.contains((j-tables) as usize))) by {
+        excluded_member(a,b,Seq::empty(),decode(tables,j));
+        if a.contains(j as usize) {
+            let i=a.index_of(j as usize);
+            assert(a[i]<tables);
+        }
+    }
+}
+
+proof fn marked_step(tables:usize,functions:usize,a:Seq<usize>,b:Seq<usize>,all:Seq<Object>,n:int)
+    requires tables+functions<=usize::MAX, 0<=n<all.len(),
+    ensures forall |x:Object| #[trigger] excluded(a,b,all.take(n+1)).contains(x)
+        == (excluded(a,b,all.take(n)).contains(x) || x==all[n]),
+{
+    assert forall |x:Object| #[trigger] excluded(a,b,all.take(n+1)).contains(x)
+        == (excluded(a,b,all.take(n)).contains(x) || x==all[n]) by {
+        excluded_member(a,b,all.take(n+1),x);
+        excluded_member(a,b,all.take(n),x);
+        let p=all.take(n);
+        let q=all.take(n+1);
+        assert(q =~= p.push(all[n]));
+        assert(q[n]==all[n]);
+        if p.contains(x) { let j=p.index_of(x); assert(q[j]==x); }
+        if q.contains(x) && x!=all[n] { let j=q.index_of(x); assert(p[j]==x); }
+    }
+}
+
+proof fn victim_step(tables:usize,excluded:Set<Object>,i:int,prior:Seq<Object>)
+    requires 0<=i,
+    ensures
+        excluded.contains(decode(tables,i))
+            ==> prior+victims(tables,excluded,i+1)==prior+victims(tables,excluded,i),
+        !excluded.contains(decode(tables,i))
+            ==> prior+victims(tables,excluded,i+1)
+                ==(prior+victims(tables,excluded,i)).push(decode(tables,i)),
+{
+    assert((prior+victims(tables,excluded,i)).push(decode(tables,i))
+        =~= prior+victims(tables,excluded,i).push(decode(tables,i)));
+}
+
+// The list holds exactly the slots that are neither marked nor free, once
+// each. A slot handed out again between two slices was free or has been
+// swept, so it is not on the rest of the list.
+proof fn victims_exact(tables:usize,excluded:Set<Object>,n:int)
+    requires 0<=n, n<=usize::MAX,
+    ensures
+        victims(tables,excluded,n).no_duplicates(),
+        forall |x:Object| #[trigger] victims(tables,excluded,n).contains(x)
+            == (!excluded.contains(x) && exists |j:int| 0<=j<n && #[trigger] decode(tables,j)==x),
+    decreases n,
+{
+    if n>0 {
+        victims_exact(tables,excluded,n-1);
+        let prior=victims(tables,excluded,n-1);
+        let item=decode(tables,n-1);
+        assert(!prior.contains(item)) by {
+            if prior.contains(item) {
+                let j=choose |j:int| 0<=j<n-1 && #[trigger] decode(tables,j)==item;
+                assert(j==n-1);
+            }
+        }
+        assert forall |x:Object| #[trigger] victims(tables,excluded,n).contains(x)
+            == (!excluded.contains(x) && exists |j:int| 0<=j<n && #[trigger] decode(tables,j)==x) by {
+            if !excluded.contains(item) {
+                let next=prior.push(item);
+                if prior.contains(x) { let k=prior.index_of(x); assert(next[k]==x); }
+                assert(next[prior.len() as int]==item);
+                if next.contains(x) && x!=item { let k=next.index_of(x); assert(prior[k]==x); }
+            }
+            if exists |j:int| 0<=j<n && #[trigger] decode(tables,j)==x {
+                let j=choose |j:int| 0<=j<n && #[trigger] decode(tables,j)==x;
+                if j<n-1 { assert(prior.contains(x)==!excluded.contains(x)); }
+            }
+        }
+    }
+}
+
 proof fn split_start(ids:Seq<usize>,marked:Set<Object>)
     ensures
         split(ids.take(0),marked,true)==Seq::<usize>::empty(),
