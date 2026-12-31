@@ -612,7 +612,8 @@ pub(crate) fn merge_nil(g: &mut Generator<'_>, pc: usize) -> Result<()> {
 ))]
 #[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)]
 pub(crate) fn statement(g: &mut Generator<'_>, stmt: &Stmt) -> Result<()> {
-    // Every local has a register in the frame, so no function fails here.
+    // Not proved unreachable: lowering outside the kernels moves `top`. Every
+    // generated and upstream source compiles without reaching it.
     if g.top > g.proto.max_stack as usize {
         return failure("local without a register");
     }
