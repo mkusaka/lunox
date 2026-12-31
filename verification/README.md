@@ -3965,6 +3965,16 @@ from 2^52 onward is at least one. Integer magnitudes through 2^53 are
 exactly representable. Larger magnitudes still round to at least 2^53
 without changing sign and therefore cannot cross or tie that fraction.
 
+The [library heap entry and exit kernels](handler_frames.rs) share
+their executable bodies with `enter_library_heap` and `leave_library_heap`
+in the VM. The checker compares both bodies and the dispatch site, including
+the restore on a failed call. Verus checks that an active runner admits
+nested entry only at a matching protected depth, that rejection leaves
+the marker unchanged, and that exit restores the saved marker and returns
+the original outcome. The nested proof treats the guest result as arbitrary.
+It assumes the interpreter depth and closure checks have already passed
+and does not bound physical stack use or prove guest execution.
+
 The [protected activation model](handler_frames.rs) checks the order
 of frame identities restored for an error handler and recovery of the
 protected caller prefix after nested attempts. The retry composition

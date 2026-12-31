@@ -798,6 +798,25 @@ fn finish_close_error(active: Option<CloseHandler>) -> Option<Value> {
     }
 }
 
+// Admit one direct library runner. Nested synchronous callbacks need
+// their own protected boundary while the first runner is still live.
+#[inline]
+fn enter_library_heap(active: &mut bool, library: usize, protected: usize) -> Option<bool> {
+    let outer = *active;
+    if library == protected || !outer {
+        *active = outer || library != 0;
+        Some(outer)
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn leave_library_heap<T>(active: &mut bool, saved: bool, outcome: T) -> T {
+    *active = saved;
+    outcome
+}
+
 pub struct Lua {
     modules: [usize; 3],
     registry: usize,
@@ -3169,19 +3188,16 @@ impl Lua {
                 return self.resume_wrapped(thread, args);
             }
             if self.depth >= 20
-                && (self.library_dispatches == self.protected_library_depth
-                    || !self.library_heap_active)
                 && (self.byte_functions.contains_key(&id)
                     || self.functions.get(id).is_some_and(Option::is_some))
+                && let Some(outer) = enter_library_heap(
+                    &mut self.library_heap_active,
+                    self.library_dispatches,
+                    self.protected_library_depth,
+                )
             {
-                // Share one extra heap runner across direct library calls.
-                // A nested callback needs its own protection boundary to
-                // enter another runner while this Rust frame is live.
-                let outer = self.library_heap_active;
-                self.library_heap_active = outer || self.library_dispatches != 0;
                 let result = self.run_deep_call(f, args);
-                self.library_heap_active = outer;
-                return result;
+                return leave_library_heap(&mut self.library_heap_active, outer, result);
             }
             // Count hooks also charge the handler's own VM instructions.
             // A source statement can stand for several such instructions.

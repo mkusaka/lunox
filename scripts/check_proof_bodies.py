@@ -11,6 +11,8 @@ from textwrap import dedent, indent
 
 ROOT = Path(__file__).resolve().parents[1]
 KERNELS = [
+    ("vm", "handler_frames", "enter_library_heap"),
+    ("vm", "handler_frames", "leave_library_heap"),
     ("debug", "host_entries", "short_span"),
     ("source_labels", "host_entries", "label_row"),
     ("vm", "border", "sparse_border"),
@@ -6810,19 +6812,16 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
             }
         }"""
         library_heap_route = """            if self.depth >= 20
-                && (self.library_dispatches == self.protected_library_depth
-                    || !self.library_heap_active)
                 && (self.byte_functions.contains_key(&id)
                     || self.functions.get(id).is_some_and(Option::is_some))
+                && let Some(outer) = enter_library_heap(
+                    &mut self.library_heap_active,
+                    self.library_dispatches,
+                    self.protected_library_depth,
+                )
             {
-                // Share one extra heap runner across direct library calls.
-                // A nested callback needs its own protection boundary to
-                // enter another runner while this Rust frame is live.
-                let outer = self.library_heap_active;
-                self.library_heap_active = outer || self.library_dispatches != 0;
                 let result = self.run_deep_call(f, args);
-                self.library_heap_active = outer;
-                return result;
+                return leave_library_heap(&mut self.library_heap_active, outer, result);
             }"""
         library_yield_guard = """                ByteExit::TailCall(Value::Native("coroutine.yield"), mut args)
                     if self.library_dispatches == 0
@@ -9306,6 +9305,8 @@ fn publish_integer(cell: &Slot, value: i64) {
     # The last return arrow on the signature line belongs to the kernel.
     # A callback parameter such as FnOnce(Object) -> bool also has one.
     signature_name = re.escape(name + ("<K: Copy + Ord>" if name in ("pop_mark", "defer_value") else ""))
+    if name == "leave_library_heap":
+        signature_name += "<T>"
     if name == "live_upvalues":
         signature_name += "<'a>"
     signatures = re.findall(rf"^((?:pub\((?:super|crate)\) )?fn {signature_name}\(.*?\) -> )((?:(?!\) -> )[^\n])+?) \{{\n(.*?)^\}}$", rust, re.M | re.S)

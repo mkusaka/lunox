@@ -45,14 +45,14 @@ verus! {
         library == protected || !active
     }
 
-    fn enter_library_heap(active: &mut bool, library: usize, protected: usize)
-        -> (saved: Option<bool>)
+    fn enter_library_heap(active: &mut bool, library: usize, protected: usize) -> (saved: Option<bool>)
         ensures
             saved.is_some() == library_heap_admitted(library, protected, *old(active)),
             saved.is_some() ==> saved == Some(*old(active))
                 && *final(active) == (*old(active) || library != 0),
             saved.is_none() ==> *final(active) == *old(active),
     {
+        // START RUST
         let outer = *active;
         if library == protected || !outer {
             *active = outer || library != 0;
@@ -60,14 +60,16 @@ verus! {
         } else {
             None
         }
+        // END RUST
     }
 
-    fn leave_library_heap<T, E>(active: &mut bool, saved: bool, outcome: Result<T, E>)
-        -> (returned: Result<T, E>)
+    fn leave_library_heap<T>(active: &mut bool, saved: bool, outcome: T) -> (returned: T)
         ensures *final(active) == saved, returned == outcome,
     {
+        // START RUST
         *active = saved;
         outcome
+        // END RUST
     }
 
     // Successful and failed executions both pass through the same
