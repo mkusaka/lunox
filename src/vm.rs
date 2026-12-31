@@ -4680,15 +4680,12 @@ impl Lua {
             let (body, (lines, identifiers)) = match parsed {
                 Ok((body, info, false, _)) => (body, info),
                 Ok((body, (lines, identifiers), true, _)) => {
-                    let lowered = crate::codegen::lower_main(
-                        &body,
-                        Some(&lines.statements),
-                        Some((*label).clone()),
-                    )
-                    .and_then(|p| {
-                        crate::validate::validate(&p.proto)?;
-                        Ok(p)
-                    });
+                    let lowered =
+                        crate::codegen::lower_main(&body, Some(&lines), Some((*label).clone()))
+                            .and_then(|p| {
+                                crate::validate::validate(&p.proto)?;
+                                Ok(p)
+                            });
                     let lowered = match lowered {
                         Ok(lowered) => lowered,
                         Err(message) => {

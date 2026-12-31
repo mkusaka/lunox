@@ -127,7 +127,7 @@ impl Closure {
         if self.lines.first == 0 {
             let lowered = crate::codegen::lower_main(
                 &self.body,
-                Some(&self.lines.statements),
+                Some(&self.lines),
                 self.lines.source.as_deref().cloned(),
             )?;
             if !self.locals.contains_key("_ENV") {

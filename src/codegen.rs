@@ -523,6 +523,7 @@ struct Generator<'a> {
     lines: Option<&'a [u32]>,
     line: u32,
     previous_line: u32,
+    last_line: u32,
     labels: Vec<std::collections::HashMap<String, Label>>,
     proto: Proto,
     top: usize,
@@ -740,6 +741,7 @@ impl Generator<'_> {
             lines: Some(&info.statements),
             line: info.first,
             previous_line: info.first,
+            last_line: info.first,
             labels: Vec::new(),
             proto: Proto {
                 source: source.or_else(|| info.source.as_deref().cloned()),
@@ -977,6 +979,8 @@ impl Generator<'_> {
             previous_nil = current_nil;
         }
         self.flush_lines();
+        // A trailing label emits nothing but still advances the line.
+        self.last_line = self.previous_line.max(self.line);
         self.line = outer_line;
         if declared {
             self.close_labels()?;
@@ -1014,13 +1018,26 @@ impl Generator<'_> {
         let previous = self.inside_closing_scope;
         self.statements(body, false)?;
         if self.top > start.1 && (self.inside_closing_scope || self.captures_since(first_child)) {
-            self.emit(Op::Close, start.1, 0, 0)?;
+            self.on_last_line(|g| g.emit(Op::Close, start.1, 0, 0))?;
         }
         self.inside_closing_scope = previous;
         self.end_locals(start.1);
         self.locals.truncate(start.0);
         self.top = start.1;
         Ok(())
+    }
+
+    // Lua closes a block and jumps out of it before consuming 'end' or
+    // 'else', so these instructions stay on the line of the body.
+    // ponytail: the last emitted line, not the last token of the body.
+    // They differ only when the final statement spans several lines.
+    fn on_last_line<T>(&mut self, emit: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        self.flush_lines();
+        let line = std::mem::replace(&mut self.line, self.last_line);
+        let result = emit(self);
+        self.flush_lines();
+        self.line = line;
+        result
     }
 
     fn finish_loop(&mut self, outer: usize) -> Result<()> {
@@ -1411,7 +1428,7 @@ impl Generator<'_> {
             let skip = self.condition(condition)?;
             self.scope(body)?;
             if index + 1 < branches.len() || !fallback.is_empty() {
-                ends.push(self.reserve_jump()?);
+                ends.push(self.on_last_line(Self::reserve_jump)?);
             }
             self.patch(skip)?;
         }
@@ -1483,7 +1500,10 @@ impl Generator<'_> {
         let first_child = self.proto.protos.len();
         let body_start = self.proto.code.len();
         self.scope(body)?;
-        self.proto.code.push(jump(self.proto.code.len(), start)?);
+        self.on_last_line(|g| {
+            g.proto.code.push(jump(g.proto.code.len(), start)?);
+            Ok(())
+        })?;
         if let Some(skip) = skip {
             self.patch(skip)?;
         }
@@ -2227,7 +2247,7 @@ pub fn generate(block: &Block) -> Result<Proto> {
 /// The caller supplies the Lua chunk name, including its '@' or '=' prefix.
 pub fn compile_chunk(source: &[u8], name: &[u8]) -> Result<Proto> {
     let (block, lines) = crate::compiler::parse(source)?;
-    lower(&block, Some(&lines.statements), Some(name.to_vec()))
+    lower(&block, Some(&lines), Some(name.to_vec()))
 }
 
 fn main_generator(lines: Option<&[u32]>, source: Option<Vec<u8>>) -> Generator<'_> {
@@ -2239,6 +2259,7 @@ fn main_generator(lines: Option<&[u32]>, source: Option<Vec<u8>>) -> Generator<'
         lines,
         line: u32::from(lines.is_some()),
         previous_line: 0,
+        last_line: 0,
         labels: Vec::new(),
         proto: Proto {
             source,
@@ -2299,18 +2320,18 @@ pub(crate) fn lower_closure(
 
 pub(crate) fn lower(
     block: &Block,
-    lines: Option<&[u32]>,
+    info: Option<&FunctionLines>,
     source: Option<Vec<u8>>,
 ) -> Result<Proto> {
-    Ok(lower_main(block, lines, source)?.proto)
+    Ok(lower_main(block, info, source)?.proto)
 }
 
 pub(crate) fn lower_main(
     block: &Block,
-    lines: Option<&[u32]>,
+    info: Option<&FunctionLines>,
     source: Option<Vec<u8>>,
 ) -> Result<Lowered> {
-    let mut generator = main_generator(lines, source);
+    let mut generator = main_generator(info.map(|info| info.statements.as_slice()), source);
     generator.reserve_body();
     generator.emit(Op::Varargprep, 0, 0, 0)?;
     // As for nested functions, the implicit return still sees locals.
@@ -2318,7 +2339,7 @@ pub(crate) fn lower_main(
     if !generator.exits.is_empty() {
         return Err("break outside loop".into());
     }
-    generator.line = generator.previous_line;
+    generator.line = info.map_or(0, |info| info.return_line);
     generator.return_values(generator.top, 1)?;
     generator.specialize_returns()?;
     Ok(generator.finish())
@@ -2349,7 +2370,7 @@ mod tests {
                     false,
                     false,
                 )?;
-                let lowered = lower_main(&body, Some(&lines.statements), Some((*label).clone()))?;
+                let lowered = lower_main(&body, Some(&lines), Some((*label).clone()))?;
                 let (proto, root) = lowered.into_source(&lines, &ids);
                 let child = &root.children()[0];
                 if n == 40 {

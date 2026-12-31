@@ -11315,7 +11315,7 @@ fn primitive_math_with_mul(
             let skip = self.condition(condition)?;
             self.scope(body)?;
             if index + 1 < branches.len() || !fallback.is_empty() {
-                ends.push(self.reserve_jump()?);
+                ends.push(self.on_last_line(Self::reserve_jump)?);
             }
             self.patch(skip)?;
         }
