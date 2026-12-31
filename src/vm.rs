@@ -1870,7 +1870,8 @@ impl Lua {
                 .finish(self)?;
             self.debug_state.operands[temp].1 = found;
             if self.debug_state.operands[temp].1 != Value::Nil {
-                return Err(format!("global '{name}' already defined"));
+                let message = format!("global '{name}' already defined");
+                return Err(self.context(message, env, &Expr::Nil));
             }
             let slots = &self.debug_state.operands;
             let receiver = if captured && wide {

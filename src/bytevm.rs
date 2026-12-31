@@ -1458,6 +1458,31 @@ impl Lua {
         self.error_location(0)
     }
 
+    // Lua still marks a runtime error when the prototype has no source.
+    #[cold]
+    fn stripped_prefix(&mut self, r: &Frame) -> Option<Vec<u8>> {
+        let prefix = self.instruction_prefix(r);
+        if prefix.is_none() && r.function.proto.source.is_none() {
+            return Some(b"?:?: ".to_vec());
+        }
+        prefix
+    }
+
+    // Zero means the name does not fit Bx. The name is a constant, so it
+    // survives stripping.
+    #[cold]
+    fn global_error(&mut self, r: &Frame, index: usize) -> String {
+        let prefix = self.stripped_prefix(r);
+        let name = match index
+            .checked_sub(1)
+            .map(|k| r.function.proto.constants.get(k))
+        {
+            Some(Some(Constant::Bytes(name))) => String::from_utf8_lossy(name),
+            _ => "?".into(),
+        };
+        self.operand_error(prefix, format!("global '{name}' already defined"), None)
+    }
+
     #[cold]
     fn instruction_error(&mut self, r: &Frame, err: String) -> String {
         let prefix = self.instruction_prefix(r);
@@ -2063,7 +2088,7 @@ impl Lua {
                     r.refresh(self);
                 }
                 Opcode::Errnnil if r.read(a)? != Value::Nil => {
-                    return Err("global already defined".into());
+                    return Err(self.global_error(r, ins.bx()));
                 }
                 Opcode::Errnnil => {}
                 Opcode::Forprep => {
@@ -2073,10 +2098,7 @@ impl Lua {
                         r.read(a + 2)?,
                     )
                     .map_err(|err| {
-                        let mut prefix = self.instruction_prefix(r);
-                        if prefix.is_none() && r.function.proto.source.is_none() {
-                            prefix = Some(b"?:?: ".to_vec());
-                        }
+                        let prefix = self.stripped_prefix(r);
                         self.for_error(prefix, err)
                     })? {
                         r.write(a, control.counter)?;
