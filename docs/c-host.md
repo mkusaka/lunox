@@ -75,10 +75,6 @@ callbacks, `lua_load` readers, `lua_dump` writers, warnings,
 hooks, finalizers and operations called through the C API. Both fallback
 stack sizes must match the reference. An `xpcall` whose handler recurses
 into itself is left out because the reference does not finish either.
-Recursion through a `require` searcher or loader still differs. Lua stops
-after 99 C entries and Lunox after 153, because the searcher and loader
-calls are not charged as native levels. The retained frames of a failed
-loader depend on that depth, so both need to change together.
 The client supplies its own callback
 stack, so recursive C code still needs sufficient space on that thread.
 
@@ -254,7 +250,7 @@ and control flow through callbacks.
   a length method called by the index method.
   For a non-callable local, the diagnostic
   follows the actual arguments, including an open result list.
-  On Linux the loader bridge restores the overlap between
+  On Linux an unprotected call restores the overlap between
   a returning Lua frame and the direct caller before
   transferring results, including calls between heap frames. The fixture
   checks the identity of two temporary
@@ -266,8 +262,15 @@ and control flow through callbacks.
   including deep protected and unprotected calls. The
   caller sees that edit in the overlapping slot while a distinct copy
   of the old value in the next register remains unchanged.
-  Exact register contents and close timing across arbitrary nested
-  Lua and C loader failures remain open.
+  `c-host/loader_matrix.lua` runs the same client on both libraries for
+  every combination of Lua, C and alternating loaders at depths 1, 2, 3
+  and 16, five kinds of failure, protection at the inner loader, at the
+  outer call, by a reset or not at all, and kept or replaced close slots.
+  All 480 transcripts of frames, slots, close order, errors and released
+  guards match. Unnamed register slots of Lua frames are not compared.
+  Lua leaves the values of finished calls there, while Lunox reads some of
+  them as nil. Such a stale register can keep a replaced guard alive until
+  the coroutine is dropped, so the fixture clears it before collecting.
   C package openers take default paths from the client's Lua headers.
   Versioned `LUA_PATH` and `LUA_CPATH` variables take precedence over the
   corresponding unversioned variables. A truthy registry `LUA_NOENV`

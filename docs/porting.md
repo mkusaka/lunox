@@ -75,14 +75,12 @@ checks editable substitution slots and closing order after a failure 96
 callbacks deep. Other synchronous library callbacks can still reach
 the interpreter recursion limit before consuming their Lua native budget.
 
-A coroutine can also fail inside a synchronous library callback, such as a
-`require` loader, a `table.sort` comparator, a `string.gsub` function or
-`__tostring`. Lua keeps the callback's frames on the dead coroutine.
+A coroutine that fails without a recovery point keeps its frames, including
+those inside a synchronous library callback such as a `require` loader, a
+`table.sort` comparator, a `string.gsub` function or `__tostring`.
 `debug.traceback(co)` lists them, and their `<close>` variables run only at
-`coroutine.close`. Lunox unwinds those inner frames before `resume` returns
-in both source and register execution. The inner frames are missing from the
-traceback and their closers run early. The closing order and error values
-match. Frames outside the library call are kept.
+`coroutine.close`, in both source and register execution. Unnamed register
+slots can read as nil where Lua still holds the value of a finished call.
 
 For `load(reader)`, the first callback consumes one native level in both
 text and binary mode. Later text refills still differ. Count successful
