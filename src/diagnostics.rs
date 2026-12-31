@@ -1,20 +1,8 @@
 //! Format names, positions and types when a Lua operation fails.
 use super::{Lua, NATIVE_LIMIT, Value};
 use crate::kernels::redirect::{argument_position, next_redirect};
+use crate::kernels::retry::next_handler_depth;
 use crate::stdlib::type_name;
-
-// At the limit Lua raises a new error before entering guest code. Its
-// handler runs one level deeper, in the emergency reserve. Exhausting
-// that reserve bypasses all further attempts (Lua 5.5 luaE_checkcstack).
-fn next_handler_depth(depth: usize) -> Option<(usize, bool)> {
-    if depth >= NATIVE_LIMIT / 10 * 11 - 1 {
-        None
-    } else if depth + 1 == NATIVE_LIMIT {
-        Some((depth + 2, true))
-    } else {
-        Some((depth + 1, false))
-    }
-}
 
 impl Lua {
     // Lua passes the original object (even nil) into the message handler.

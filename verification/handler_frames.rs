@@ -2,18 +2,15 @@
 //! protection boundary. A frame projects the function, source position,
 //! mutable binding identities and lexical name. None denotes a rendered
 //! heap position without an inspectable activation.
+#![feature(proc_macro_hygiene)]
 use vstd::prelude::*;
+
+#[path = "../src/kernels/handler_frames.rs"]
+mod kernels;
+pub(crate) use kernels::*;
 
 verus! {
     const NATIVE_LIMIT: usize = 200;
-
-    fn native_call_full(depth: usize, pending: usize) -> (full: bool)
-        ensures full == (depth as int + pending as int + 1 >= 200),
-    {
-        // START RUST
-        depth >= NATIVE_LIMIT - 1 || pending >= NATIVE_LIMIT - 1 - depth
-        // END RUST
-    }
 
     type CallSite=(u64,u64); // position and lexical name
     type Frame=(u64,CallSite,u64);
@@ -53,33 +50,6 @@ verus! {
     // Dispatch depth and a Lua target are separate admission conditions.
     spec fn library_heap_admitted(library: usize, protected: usize, active: bool) -> bool {
         library == protected || !active
-    }
-
-    fn enter_library_heap(active: &mut bool, library: usize, protected: usize) -> (saved: Option<bool>)
-        ensures
-            saved.is_some() == library_heap_admitted(library, protected, *old(active)),
-            saved.is_some() ==> saved == Some(*old(active))
-                && *final(active) == (*old(active) || library != 0),
-            saved.is_none() ==> *final(active) == *old(active),
-    {
-        // START RUST
-        let outer = *active;
-        if library == protected || !outer {
-            *active = outer || library != 0;
-            Some(outer)
-        } else {
-            None
-        }
-        // END RUST
-    }
-
-    fn leave_library_heap<T>(active: &mut bool, saved: bool, outcome: T) -> (returned: T)
-        ensures *final(active) == saved, returned == outcome,
-    {
-        // START RUST
-        *active = saved;
-        outcome
-        // END RUST
     }
 
     // Successful and failed executions both pass through the same

@@ -1,5 +1,5 @@
 //! Atomic graph tracing and incremental sweep from live VM roots.
-use super::{Builtin, Key, Lua, Slot, TableSlot, Value};
+use super::{Key, Lua, Slot, TableSlot, Value};
 pub(super) use crate::kernels::bitmap::Object;
 #[cfg(any(feature = "c-host", test))]
 use crate::kernels::bitmap::all_sweeps;
@@ -10,7 +10,8 @@ use crate::kernels::bitmap::userdata_bytes;
 use crate::kernels::bitmap::{
     advance_work, host_thread_charge, prototype_charge, start_host_cycle,
 };
-use crate::kernels::finalization::{begin_finalization, pend_finalizer};
+use crate::kernels::bootstrap::linked_bootstrap;
+use crate::kernels::finalization::{begin_finalization, combine_finalizers, pend_finalizer};
 use crate::kernels::frame::{parked_suffix, root_slots};
 pub(super) use crate::kernels::guest_layout::string_bytes;
 use crate::kernels::guest_layout::{cell_cost, closure_bytes, prototype_bytes};
@@ -23,18 +24,6 @@ use crate::kernels::string_batch::{charge_count, percent_ceiling, step_quota};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
-
-fn linked_bootstrap() -> [Builtin; 7] {
-    [
-        Builtin::Global,
-        Builtin::StringMeta,
-        Builtin::Io,
-        Builtin::FileMeta,
-        Builtin::Package,
-        Builtin::Loaded,
-        Builtin::Registry,
-    ]
-}
 
 impl Lua {
     // Both the C string lifetime pass and the guest census need
@@ -941,16 +930,6 @@ fn finalizer_membership_changes_only_the_requested_id() {
     kani::assume(i < 64);
     let expected = if i == id { active } else { (low >> i) & 1 != 0 };
     assert_eq!((next >> i) & 1 != 0, expected);
-}
-
-// Pop earlier batches first, in reverse registration order within each batch.
-fn combine_finalizers(mut fresh: Vec<usize>, deferred: &mut Vec<usize>) -> Vec<usize> {
-    if fresh.is_empty() {
-        std::mem::swap(&mut fresh, deferred);
-    } else {
-        fresh.append(deferred);
-    }
-    fresh
 }
 
 impl Lua {

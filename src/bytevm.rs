@@ -9,95 +9,38 @@ use crate::chunk::{Constant, Proto};
 use crate::kernels::arguments::{argument_gap, hole_prefix, snapshot_holes};
 use crate::kernels::concat::concat_window;
 use crate::kernels::constructor::list_key;
+use crate::kernels::continuation::error_argument;
 use crate::kernels::fallback::arithmetic_operands;
 use crate::kernels::fetch::fetch_word;
 use crate::kernels::flow::{
     fetch_arithmetic, fetch_extra, jump_pc, native_tail_return, open_top, paired_jump,
 };
+use crate::kernels::live_close::rebind_closers;
 use crate::kernels::metamethod_site::{concat_pair, metamethod_site};
 use crate::kernels::open_results::{adopt_prefix, return_len, split_holes};
 use crate::kernels::operands::{result_end, split_range};
+pub(crate) use crate::kernels::pending::CloseAction;
+use crate::kernels::pending::{advance_close, commit_return, pending_count};
 use crate::kernels::register::primitive_integer;
 use crate::kernels::upvalues::bind_slots;
 use crate::kernels::writer::blame_register;
 use crate::opcode::{Instruction, Opcode};
 
-pub(super) enum ByteExit {
+pub(crate) enum ByteExit {
     Return(Values),
     TailCall(Value, Values),
 }
 
 #[derive(Default)]
-struct CloseStack {
+pub(crate) struct CloseStack {
     registers: Vec<usize>,
     values: Vec<Slot>,
 }
 
-type PendingClose = Option<(usize, Option<usize>)>;
+pub(crate) type PendingClose = Option<(usize, Option<usize>)>;
 
-enum CloseAction {
-    Continue,
-    Call(Slot),
-    Return(usize),
-}
-
-// The live registers hold the results throughout closing. Store only
-// their count, so debugger writes can release overwritten objects.
-#[inline]
-fn advance_close(closers: &mut CloseStack, pending: &mut PendingClose) -> CloseAction {
-    let Some((level, _)) = pending.as_ref() else {
-        return CloseAction::Continue;
-    };
-    if let Some(value) = closers.pop_from(*level) {
-        return CloseAction::Call(value);
-    }
-    match pending.take() {
-        Some((_, Some(values))) => CloseAction::Return(values),
-        _ => CloseAction::Continue,
-    }
-}
-
-fn pending_count(begin: usize, end: usize, regs: usize, spill: usize) -> Option<usize> {
-    if begin > regs || end < begin || (end > regs && end - regs > spill) {
-        return None;
-    }
-    Some(end - begin)
-}
-
-fn live_result(cell: &Slot) -> Value {
+pub(crate) fn live_result(cell: &Slot) -> Value {
     cell.borrow().clone()
-}
-
-// Validate the entire saved interval before replacing any pending value.
-fn commit_return(start: usize, regs: &[Slot], values: &mut [Value]) -> Option<()> {
-    let end = start.checked_add(values.len())?;
-    if end > regs.len() {
-        return None;
-    }
-    let mut i = 0;
-    while i < values.len() {
-        values[i] = live_result(&regs[start + i]);
-        i += 1;
-    }
-    Some(())
-}
-
-fn rebind_closers(
-    registers: &[usize],
-    cells: &mut [Slot],
-    current: &[Slot],
-    base: usize,
-) -> Option<()> {
-    let mut i = registers.len();
-    while i != 0 {
-        i -= 1;
-        let reg = registers[i];
-        if reg < base {
-            return Some(());
-        }
-        *cells.get_mut(i)? = current.get(reg)?.clone();
-    }
-    Some(())
 }
 
 impl CloseStack {
@@ -112,7 +55,7 @@ impl CloseStack {
         Ok(())
     }
 
-    fn pop_from(&mut self, reg: usize) -> Option<Slot> {
+    pub(crate) fn pop_from(&mut self, reg: usize) -> Option<Slot> {
         if *self.registers.last()? < reg {
             return None;
         }
@@ -167,27 +110,11 @@ fn slot(v: Value) -> Slot {
     Rc::new(RefCell::new(v))
 }
 
-enum Destination {
+pub(crate) enum Destination {
     Results(usize, usize),
     Register(usize),
     Test(bool),
     Discard,
-}
-
-fn error_argument(
-    waiting: &Option<Destination>,
-    callee: usize,
-    operands: usize,
-    len: usize,
-) -> Option<usize> {
-    let Some(Destination::Results(start, _)) = waiting else {
-        return None;
-    };
-    if *start != callee || operands == 1 {
-        return None;
-    }
-    let arg = start.checked_add(1)?;
-    if arg < len { Some(arg) } else { None }
 }
 
 pub(super) enum Step {
@@ -235,7 +162,7 @@ pub(crate) struct Frame {
     pub(super) exposed_error: Option<std::cell::Cell<usize>>,
     varargs: Option<super::locals::Extra>,
     suspension: Suspension,
-    pub(super) native_dispatch: bool,
+    pub(crate) native_dispatch: bool,
     concat: Option<(u16, u16)>,
     closers: CloseStack,
     // A yielding __close may suspend either CLOSE or RETURN. The latter
@@ -729,7 +656,7 @@ impl Frame {
         }
     }
 
-    pub(super) fn normal_close(&self) -> bool {
+    pub(crate) fn normal_close(&self) -> bool {
         self.closing.is_some()
     }
 

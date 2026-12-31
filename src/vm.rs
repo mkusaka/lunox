@@ -1,8 +1,15 @@
 //! Interpreter state, native libraries and Lua's adjustment of result lists.
 use crate::compiler::Block;
+use crate::kernels::at::at;
+use crate::kernels::bootstrap::stream_binding;
 use crate::kernels::border::sparse_border;
+use crate::kernels::finalization::close_arguments;
+use crate::kernels::handler_frames::{enter_library_heap, leave_library_heap, native_call_full};
 #[cfg(all(feature = "c-host", target_os = "linux"))]
 use crate::kernels::host_stack::library_worker_limit;
+pub(crate) use crate::kernels::ordinary::{CloseDecision, CloseHandler};
+use crate::kernels::ordinary::{begin_close_error, finish_close_error, record_close_success};
+pub(super) use crate::kernels::retry::{protected_native_error, reject_protected_overflow};
 use crate::kernels::selection::{select_offset, selector_prefix, vararg_count, vararg_space};
 use crate::ops::{binary, render, truth, unary};
 use std::cell::{OnceCell, RefCell};
@@ -177,7 +184,7 @@ type TableFactories = [fn() -> Table; Builtin::Os.id() + 1];
 // After collection a slot is an ordinary reusable table ID.
 #[derive(Clone, Copy)]
 #[repr(usize)]
-enum Builtin {
+pub(crate) enum Builtin {
     Global,
     Math,
     Debug,
@@ -389,16 +396,6 @@ const STREAMS: [(usize, usize); 2] = [
     (Builtin::Stderr.id(), Builtin::FileMeta.id()),
 ];
 
-fn stream_binding(id: usize, pair: [(usize, usize); 2]) -> Option<usize> {
-    if id == pair[0].0 {
-        Some(pair[0].1)
-    } else if id == pair[1].0 {
-        Some(pair[1].1)
-    } else {
-        None
-    }
-}
-
 // A closure captures bindings at declaration, sharing the cells of those
 // bindings. Objects only contain numeric references into the owning VM.
 pub(crate) type Slot = Rc<RefCell<Value>>;
@@ -498,10 +495,6 @@ fn dispatch_preserves_root_membership_across_transfers_and_retries() {
     assert!(!reuse);
 }
 
-fn at(values: &[Value], i: usize) -> Value {
-    values.get(i).cloned().unwrap_or(Value::Nil)
-}
-
 fn bytes(s: &str) -> Value {
     Value::bytes(s.as_bytes().to_vec())
 }
@@ -511,113 +504,6 @@ fn table_id(value: Value) -> Result<usize> {
         Value::Table(id) => Ok(id),
         _ => Err("table expected".into()),
     }
-}
-
-// The innermost ordinary xpcall owns its handler until every protected
-// scope has closed. Resumable frames use their own activation stack.
-struct CloseHandler {
-    function: Value,
-    slot: Option<Slot>,
-    thread: usize,
-    depth: usize,
-    finalizing: bool,
-    transformed: bool,
-}
-
-enum CloseDecision {
-    Bypass,
-    Reuse,
-    Transform(Value),
-}
-
-// Lua 5.5 omits the second argument on ordinary scope exit. Closing
-// with an explicit nil error object is a different call.
-fn close_arguments(value: Value, error: Option<Value>) -> Values {
-    match error {
-        Some(error) => vec![value, error],
-        None => vec![value],
-    }
-}
-
-fn begin_close_error(
-    active: &mut Option<CloseHandler>,
-    thread: usize,
-    depth: usize,
-    finalizing: bool,
-    exiting: bool,
-    closing: bool,
-) -> CloseDecision {
-    let Some(handler) = active else {
-        return CloseDecision::Bypass;
-    };
-    if handler.thread != thread
-        || handler.depth != depth
-        || handler.finalizing != finalizing
-        || exiting
-        || closing
-    {
-        return CloseDecision::Bypass;
-    }
-    if handler.transformed {
-        handler.transformed = false;
-        CloseDecision::Reuse
-    } else {
-        CloseDecision::Transform(handler.function.clone())
-    }
-}
-
-fn record_close_success(active: &mut Option<CloseHandler>, transformed: bool) {
-    if let (true, Some(handler)) = (transformed, active) {
-        handler.transformed = true;
-    }
-}
-
-fn finish_close_error(active: Option<CloseHandler>) -> Option<Value> {
-    match active {
-        Some(handler) if !handler.transformed => Some(handler.function),
-        _ => None,
-    }
-}
-
-// Admit one direct library runner. Nested synchronous callbacks need
-// their own protected boundary while the first runner is still live.
-#[inline]
-fn enter_library_heap(active: &mut bool, library: usize, protected: usize) -> Option<bool> {
-    let outer = *active;
-    if library == protected || !outer {
-        *active = outer || library != 0;
-        Some(outer)
-    } else {
-        None
-    }
-}
-
-#[inline]
-fn leave_library_heap<T>(active: &mut bool, saved: bool, outcome: T) -> T {
-    *active = saved;
-    outcome
-}
-
-// Keep the admission check total even if an outer error handler has
-// already exhausted the ordinary native budget.
-#[inline]
-fn native_call_full(depth: usize, pending: usize) -> bool {
-    depth >= NATIVE_LIMIT - 1 || pending >= NATIVE_LIMIT - 1 - depth
-}
-
-// A message handler entered after an overflow can still make protected
-// calls until the error-handling reserve is exhausted.
-#[inline]
-pub(super) fn protected_native_error(depth: usize, pending: usize) -> Option<&'static str> {
-    match depth.saturating_add(pending).saturating_add(1) {
-        NATIVE_LIMIT => Some("C stack overflow"),
-        depth if depth >= NATIVE_LIMIT / 10 * 11 => Some("error in error handling"),
-        _ => None,
-    }
-}
-
-pub(super) fn reject_protected_overflow(depth: usize, handler: bool) -> bool {
-    !handler || depth >= NATIVE_LIMIT
 }
 
 pub struct Lua {

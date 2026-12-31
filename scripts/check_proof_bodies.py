@@ -11,9 +11,6 @@ from textwrap import dedent, indent
 
 ROOT = Path(__file__).resolve().parents[1]
 KERNELS = [
-    ("vm", "handler_frames", "native_call_full"),
-    ("vm", "handler_frames", "enter_library_heap"),
-    ("vm", "handler_frames", "leave_library_heap"),
     ("debug", "debug_indices", "debug_integer"),
     ("bytevm", "fragments/debug_join", "direct_captures"),
     ("bytevm", "joined", "live_upvalues"),
@@ -27,36 +24,11 @@ KERNELS = [
     ("ops", "fragments/registration", "truth"),
     ("vm", "fragments/registration", "needs_close"),
     ("bytevm", "fragments/registration", "add"),
-    ("vm", "finalization", "close_arguments"),
     ("vm", "fragments/lookup", "close_metamethod"),
     ("diagnostics", "fragments/retry", "protected_error"),
-    ("vm", "fragments/protected", "at"),
-    ("bytevm", "fragments/continuation", "error_argument"),
-    ("debug", "fragments/retry", "overflow_site"),
-    ("coroutine", "fragments/protected", "normal_close_depth"),
     ("gc", "fragments/handler_roots", "slot"),
-    ("gc", "fragments/bootstrap", "linked_bootstrap"),
-    ("vm", "fragments/bootstrap", "stream_binding"),
-    ("diagnostics", "fragments/retry", "next_handler_depth"),
-    ("vm", "fragments/retry", "protected_native_error"),
-    ("vm", "fragments/retry", "reject_protected_overflow"),
-    ("bytevm", "fragments/live_close", "rebind_closers"),
-    ("vm", "fragments/ordinary", "begin_close_error"),
-    ("vm", "fragments/ordinary", "record_close_success"),
-    ("vm", "fragments/ordinary", "finish_close_error"),
-    ("bytevm", "fragments/pending", "advance_close"),
-    ("bytevm", "fragments/pending", "pending_count"),
-    ("bytevm", "fragments/pending", "commit_return"),
-    ("coroutine", "fragments/protected", "charged_boundary"),
-    ("coroutine", "fragments/protected", "forward_protected_overflow"),
-    ("coroutine", "fragments/protected", "charged_depth"),
-    ("coroutine", "fragments/protected", "protected_boundary"),
-    ("coroutine", "fragments/protected", "recovery_handler"),
-    ("coroutine", "fragments/protected", "suspend_closer"),
-    ("coroutine", "fragments/protected", "resume_closer"),
     ("debug", "hook_count", "set_host_hook"),
     ("opcode", "fragments/abc", "abc_bits"),
-    ("vm", "fragments/continuation", "at"),
     ("bytevm", "fragments/continuation", "pause_hook"),
     ("bytevm", "fragments/continuation", "take_destination"),
     ("bytevm", "fragments/continuation", "accept"),
@@ -84,17 +56,30 @@ KERNELS = [
     ("table", "fragments/table_scans", "sort_swap"),
     ("table", "fragments/table_scans", "partition"),
     ("table", "fragments/table_scans", "sort_range"),
-    ("gc", "finalization", "combine_finalizers"),
-    ("reader", "finalization", "standard_stream"),
-    ("reader", "finalization", "plain_stream"),
     ("bytevm", "finalization", "pop_from"),
     ("register_loop", "batch", "batch"),
+    ("coroutine", "fragments/protected", "recovery_handler"),
 ]
 
 # Verus reads these from src/kernels. Only their call sites are pinned.
 SHARED = [
-    ("codegen", "fragments/environment", "add_name"),
-    ("lowering", "fragments/lowering", "emit_immediate"),
+    ("coroutine", "fragments/protected", "normal_close_depth"),
+    ("coroutine", "fragments/protected", "charged_depth"),
+    ("coroutine", "fragments/protected", "protected_boundary"),
+    ("debug", "fragments/retry", "overflow_site"),
+    ("diagnostics", "fragments/retry", "next_handler_depth"),
+    ("vm", "handler_frames", "native_call_full"),
+    ("vm", "handler_frames", "leave_library_heap"),
+    ("bytevm", "fragments/live_close", "rebind_closers"),
+    ("vm", "fragments/ordinary", "begin_close_error"),
+    ("vm", "fragments/ordinary", "record_close_success"),
+    ("bytevm", "fragments/pending", "advance_close"),
+    ("bytevm", "fragments/pending", "commit_return"),
+    ("gc", "fragments/bootstrap", "linked_bootstrap"),
+    ("vm", "fragments/bootstrap", "stream_binding"),
+    ("bytevm", "fragments/continuation", "error_argument"),
+    ("vm", "finalization", "close_arguments"),
+    ("gc", "finalization", "combine_finalizers"),
     ("chunk", "fragments/constants", "string_field"),
     ("codegen", "fragments/constants", "constant_words"),
     ("codegen", "fragments/constants", "can_emit_self"),
@@ -474,7 +459,7 @@ def check(module, model, name):
             raise ValueError("review initial metatable projection and first mutation")
     if name == "linked_bootstrap":
         vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
-        layout, = re.findall(r"^enum Builtin \{(.*?)^\}", vm, re.M | re.S)
+        layout, = re.findall(r"^pub\(crate\) enum Builtin \{(.*?)^\}", vm, re.M | re.S)
         model_slots, = re.findall(r"enum Builtin \{([^}]+)\}", verus)
         if ("=" in layout or not layout.strip().startswith("Global,")
                 or re.findall(r"\w+", layout) != re.findall(r"\w+", model_slots)
@@ -4263,19 +4248,6 @@ impl HostStrings {
                 or rust.count(".debug_position(name, position, arg)") != 1):
             raise ValueError("review debug-library index conversions")
     if name == "rebind_closers":
-        clauses = """        while i != 0
-            invariant
-                i<=registers.len()==cells.len()==old(cells).len(),
-                sorted(registers@),
-                forall |j:int| 0<=j<registers.len() ==> #[trigger] registers@[j]<current.len(),
-                forall |j:int| 0<=j<i ==> #[trigger] cells@[j]==old(cells)@[j],
-                forall |j:int| i<=j<registers.len() ==> #[trigger] cells@[j]==current@[registers@[j] as int]
-                    && registers@[j]>=base,
-            decreases i,
-        {"""
-        if verus.count(clauses) != 1:
-            raise ValueError("rebind_closers loop annotations changed")
-        verus = verus.replace(clauses, "        while i != 0 {")
         allocate = """fn slot(v: Value) -> Slot {
     Rc::new(RefCell::new(v))
 }"""
@@ -4303,22 +4275,14 @@ impl HostStrings {
             if rust.count(call) != 1:
                 raise ValueError("close cell selection or roots changed")
     if name == "commit_return":
-        clauses = """        while i < values.len()
-            invariant
-                i<=values.len()==old(values).len(),
-                start+values.len()==end<=regs.len(),
-                forall |j:int| 0<=j<i ==> #[trigger] values@[j]==regs@[start+j],
-            decreases values.len()-i,
-        {"""
-        read = """fn live_result(cell: &Slot) -> Value {
+        read = """pub(crate) fn live_result(cell: &Slot) -> Value {
     cell.borrow().clone()
 }"""
-        if verus.count(clauses) != 1 or rust.count(read) != 1:
-            raise ValueError("review live return loop annotations and slot read")
+        if rust.count(read) != 1:
+            raise ValueError("review live return slot read")
         if (rust.count("let start = Instruction(p.code[r.pc - 1]).a();") != 1 or
                 rust.count("commit_return(start, &r.regs, &mut values)") != 1):
             raise ValueError("review final return start or live register bank")
-        verus = verus.replace(clauses, "        while i < values.len() {")
     if name == "advance_close":
         for call in ("match advance_close(&mut r.closers, &mut r.closing)",
                      "type PendingClose = Option<(usize, Option<usize>)>;",
@@ -4332,11 +4296,6 @@ impl HostStrings {
         if "r.closing.take()" in rust:
             raise ValueError("pending return moved outside verified close transition")
     if name == "begin_close_error":
-        for kind in ("struct CloseHandler", "enum CloseDecision"):
-            pattern = rf"^{kind} \{{\n.*?^\}}$"
-            actual = re.findall(pattern, rust, re.M | re.S)
-            if len(actual) != 1 or actual != re.findall(pattern, verus, re.M | re.S):
-                raise ValueError(f"close context changed for {kind}")
         context = """match begin_close_error(
             &mut self.close_handler,
             self.threads.current,
@@ -4527,15 +4486,6 @@ impl HostStrings {
         if rust.count(direct) != 1 or coroutine.count(raised) != 1:
             raise ValueError("review failed error argument transfer")
     if name == "normal_close_depth":
-        clauses = """        while i != 0
-            invariant
-                count+i<=stack.len(),
-                count+depth(stack@,i as nat)==depth(stack@,stack@.len()),
-            decreases i,
-        {"""
-        if verus.count(clauses) != 1:
-            raise ValueError("normal_close_depth loop annotations changed")
-        verus = verus.replace(clauses, "        while i != 0 {")
         bytevm = (ROOT / "src/bytevm.rs").read_text(encoding="utf8")
         vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
         for source, text in (
@@ -4551,12 +4501,6 @@ impl HostStrings {
             if source.count(text) != 1:
                 raise ValueError("review native close depth or transformation timing")
     if name == "charged_depth":
-        clauses = """        while i != 0
-            invariant
-                count+i<=stack.len(),
-                count+charges(stack@,i as nat)==charges(stack@,stack@.len()),
-            decreases i,
-        {"""
         bracket = """        let outer = self.native_depth;
         let guards = self.debug_state.guards;
         self.native_depth += charged_depth(stack);
@@ -4612,7 +4556,7 @@ impl HostStrings {
         if (any(rust.count(piece) != 1 for piece in (*exit_states, restore))
                 or not all(rust.index(restore) < rust.index(piece) for piece in exit_states)):
             raise ValueError("review resume restoration before dispatch state publication")
-        if (verus.count(clauses) != 1 or rust.count(bracket) != 1
+        if (rust.count(bracket) != 1
                 or rust.count(replay) != 1 or rust.count(resume_frame) != 1
                 or rust.count("self.native_depth = outer_depth;") != 1
                 or rust.index(resume_frame) >= rust.index(replay)
@@ -4772,8 +4716,7 @@ impl HostStrings {
                 or test_api.count("self.threads.api_request = Some((Some(method), Box::new(next)));") != 1
                 or test_api.count("self.threads.api_request = Some((\n                        target,") != 1):
             raise ValueError("review dispatch charge parking and continuation ownership")
-        verus = verus.replace(clauses, "        while i != 0 {")
-        handler_storage = """enum ProtectedHandler {
+        handler_storage = """pub(crate) enum ProtectedHandler {
     Value(Value),
     #[cfg(feature = "c-host")]
     Slot(super::Slot),
@@ -4858,11 +4801,6 @@ impl ProtectedHandler {
         rust = rust.replace("Activation::Protected(handler, _) => handler.as_ref(),",
                             "Activation::Protected(handler, _) => handler.clone(),")
     if name == "protected_boundary":
-        charged = """// A fresh host request starts at index zero. Once parked behind an
-// API record it has left the native stack, even when it still catches.
-fn charged_boundary(index: usize, base: Option<usize>) -> bool {
-    index == 0 || base.is_none()
-}"""
         run_stack = """            let mut message = match self.run_stack(
                 stack,
                 action,
@@ -5023,24 +4961,14 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
                 or bytevm.count('Some(("for iterator", "for iterator")),') != 1
                 or bytevm.count("Step::Call(callee, argv, None)") != 2):
             raise ValueError("review named native dispatch entry and repayment")
-        if (rust.count(charged) != 1 or rust.count("charged_boundary(") != 4
+        if (rust.count("charged_boundary(") != 2
                 or rust.count("if self.native_depth > native_floor\n"
                               "                                    && charged_boundary(stack.len(), base)\n"
                               "                                {\n                                    self.native_depth -= 1;") != 1
                 or rust.count("if self.native_depth > native_floor && charged_boundary(index, base) {\n"
                               "                self.native_depth -= 1;") != 1
-                or rust.count(run_stack) != 1
-                or rust.count("if charged_boundary(i, *base)") != 1):
+                or rust.count(run_stack) != 1):
             raise ValueError("review active versus suspended protection charges")
-        clauses = """        while i != 0
-            invariant
-                i<=stack.len(),
-                boundary(stack@,i as nat)==boundary(stack@,stack@.len()),
-            decreases i,
-        {"""
-        if verus.count(clauses) != 1:
-            raise ValueError("protected boundary annotations changed")
-        verus = verus.replace(clauses, "        while i != 0 {")
         for call in ("protected_boundary(stack) else {",
                      "recovery_handler(&stack[index], resumed_error)",
                      "suspend_closer(stack, method, value, error, message)",
@@ -6819,7 +6747,7 @@ fn publish_integer(cell: &Slot, value: i64) {
         for record in ("enum Destination", "enum Pause", "struct Suspension", "enum Step",
                        "enum ByteExit", "enum Operation"):
             source = meta if record == "enum Operation" else rust
-            pattern = rf"^(?:pub\(super\) )?{record} \{{\n.*?^\}}$"
+            pattern = rf"^(?:pub\((?:super|crate)\) )?({record} \{{\n.*?^\}})$"
             definitions = re.findall(pattern, source, re.M | re.S)
             if len(definitions) != 1 or definitions != re.findall(pattern, verus, re.M | re.S):
                 raise ValueError(f"continuation {record} mismatch")
@@ -7366,7 +7294,7 @@ fn publish_integer(cell: &Slot, value: i64) {
                 "value", "sequence_read", "sequence_write", "copy_index",
                 "close_metamethod", "protected_error", "set_host_hook", "frame", "mark", "restore", "finish_mark", "batch", "pop_from", "pause_hook", "take_destination",
                 "threshold", "due", "register_overflow", "charges_until_due", "forget_wrapper", "truncate", "accept", "complete", "evaluate"):
-        methods = re.findall(rf"^    (?:pub\(super\) )?fn {name}\(.*?^    \}}$", rust, re.M | re.S)
+        methods = re.findall(rf"^    (?:pub\((?:super|crate)\) )?fn {name}\(.*?^    \}}$", rust, re.M | re.S)
         if len(methods) != 1:
             raise ValueError(f"expected exactly one {name} method")
         rust = dedent(methods[0])
@@ -7381,9 +7309,9 @@ fn publish_integer(cell: &Slot, value: i64) {
     if len(signatures) != 1:
         raise ValueError(f"{name} expected exactly one Rust function")
     head, ty, body = signatures[0]
-    head = indent(head, "    ")
+    head = indent(re.sub(r"^pub\(\w+\) ", "", head), "    ")[4:]
     pattern = (
-        rf"^{re.escape(head)}\(\w+: {re.escape(ty)}\)\n"
+        rf"^    (?:pub\(\w+\) )?{re.escape(head)}\(\w+: {re.escape(ty)}\)\n"
         r"(?:(?!^    \}).)*?^        // START RUST\n"
         r"(.*?)^        // END RUST\n    \}$"
     )

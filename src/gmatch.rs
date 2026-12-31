@@ -18,7 +18,7 @@ fn substitution_limit(length: usize, value: Option<&Value>) -> Result<usize> {
     }
 }
 
-pub(super) struct SubstitutionFrame {
+pub(crate) struct SubstitutionFrame {
     source: super::Rc<Vec<u8>>,
     pattern: super::Rc<Vec<u8>>,
     buffer: crate::pattern::Substitution,

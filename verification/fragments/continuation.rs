@@ -1,6 +1,13 @@
 //! Call and hook continuation delivery in a register window.
 use super::*;
 
+#[path = "../../src/kernels/continuation.rs"]
+mod kernels;
+pub(crate) use kernels::*;
+#[path = "../../src/kernels/at.rs"]
+mod at_kernel;
+pub(crate) use at_kernel::*;
+
 verus! {
 #[derive(Clone,Copy,PartialEq,Eq,Structural)]
 pub(super) enum Value { Nil, Bool(bool), Token(u64) }
@@ -10,7 +17,7 @@ pub(super) enum ByteExit {
     TailCall(Value, Values),
 }
 #[derive(Clone,Copy)]
-enum Destination {
+pub(crate) enum Destination {
     Results(usize, usize),
     Register(usize),
     Test(bool),
@@ -67,17 +74,9 @@ pub(super) enum Operation {
     Call(Value, Vec<Value>, &'static str),
 }
 
-spec fn item(v:Seq<Value>,i:int) -> Value {
+pub(crate) open spec fn item(v:Seq<Value>,i:int) -> Value {
     if 0 <= i < v.len() { v[i] } else { Value::Nil }
 }
-
-    fn at(values: &[Value], i: usize) -> (out: Value)
-        ensures out == item(values@,i as int),
-    {
-        // START RUST
-        values.get(i).cloned().unwrap_or(Value::Nil)
-        // END RUST
-    }
 
 spec fn live(v:Value) -> bool { v != Value::Nil && v != Value::Bool(false) }
 fn truth(v:&Value) -> (out:bool)
@@ -367,34 +366,12 @@ fn instruction_hook(r:&mut Frame,values:Values) -> (word:Instruction)
 mod arguments;
 
 verus! {
-spec fn direct_error(waiting:Option<Destination>,callee:usize,operands:usize,len:usize) -> bool {
+pub(crate) open spec fn direct_error(waiting:Option<Destination>,callee:usize,operands:usize,len:usize) -> bool {
     match waiting {
         Some(Destination::Results(start,_))=>start==callee && operands!=1 && start+1<len,
         _=>false,
     }
 }
-
-    fn error_argument(
-        waiting: &Option<Destination>,
-        callee: usize,
-        operands: usize,
-        len: usize,
-    ) -> (out: Option<usize>)
-        ensures
-            out.is_some()==direct_error(*waiting,callee,operands,len),
-            out.is_some() ==> out.unwrap()==callee+1 && 0<out.unwrap()<len,
-    {
-        // START RUST
-        let Some(Destination::Results(start, _)) = waiting else {
-            return None;
-        };
-        if *start != callee || operands == 1 {
-            return None;
-        }
-        let arg = start.checked_add(1)?;
-        if arg < len { Some(arg) } else { None }
-        // END RUST
-    }
 
 // The pending object lives independently after a native error. Clear
 // just the hidden argument copy in a direct suspended CALL or TAILCALL.

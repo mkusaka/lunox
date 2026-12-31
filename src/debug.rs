@@ -6,6 +6,7 @@ use crate::kernels::hook_count::{count_event, hook_flags, hook_top, take_named, 
 use crate::kernels::host_entries::short_span;
 use crate::kernels::host_upvalues::next_upvalue;
 use crate::kernels::info_options::info_extent;
+use crate::kernels::retry::overflow_site;
 use crate::stdlib::integer;
 use std::borrow::Cow;
 
@@ -50,16 +51,6 @@ impl UpvalueIds {
 }
 
 type CallName = (Cow<'static, [u8]>, &'static str);
-
-fn overflow_site(previous: Option<Vec<u8>>, success: bool, location: Vec<u8>) -> Option<Vec<u8>> {
-    if success {
-        None
-    } else if previous.is_some() {
-        previous
-    } else {
-        Some(location)
-    }
-}
 
 fn frame_name(function: Option<&Value>, name: &[u8]) -> Cow<'static, [u8]> {
     if let Some(&Value::Native(full)) = function {

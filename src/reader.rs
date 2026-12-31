@@ -1,6 +1,7 @@
 //! Snapshots from an explicit FileLoader. Writes require a separate callback.
 //! Lua handles are opaque userdata. The bytes and cursor stay private to this VM.
 use super::{DeferredMap, Key, Lua, Rc, RefCell, Result, Value, Values, bytes, render};
+use crate::kernels::finalization::{plain_stream, standard_stream};
 #[cfg(all(feature = "c-host", target_os = "linux"))]
 use crate::kernels::host_input::{callback_values, host_buffer_size, standard_operation};
 use crate::kernels::host_input::{file_mode, line_tail, number_span, write_end};
@@ -225,24 +226,6 @@ pub(super) struct Readers {
     virtual_sinks: bool,
     environment: DeferredMap<Vec<u8>, Vec<u8>>,
     sequence: u64,
-}
-
-fn standard_stream(
-    id: usize,
-    stdout: usize,
-    stdin: Option<usize>,
-    stderr: Option<usize>,
-) -> (bool, bool) {
-    (stdin == Some(id), stdout == id || stderr == Some(id))
-}
-
-fn plain_stream(
-    direction: (bool, bool),
-    include_input: bool,
-    expected: usize,
-    actual: Option<usize>,
-) -> bool {
-    (direction.1 || include_input && direction.0) && actual == Some(expected)
 }
 
 // A standard reader.finish returns before any loader, pipe, cursor or

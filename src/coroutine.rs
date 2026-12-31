@@ -4,8 +4,13 @@ use super::gmatch::{SubstitutionFrame, SubstitutionStep};
 use super::{DeferredMap, Lua, Rc, Result, Slot, Value, Values, bytes, locals::Bindings};
 #[cfg(feature = "c-host")]
 use crate::kernels::host_threads::resume_count;
+pub(super) use crate::kernels::protected::forward_protected_overflow;
+use crate::kernels::protected::{
+    charged_boundary, charged_depth, normal_close_depth, protected_boundary, resume_closer,
+    suspend_closer,
+};
 
-enum Activation {
+pub(crate) enum Activation {
     Pairs(PairsSlots),
     Substitution(Box<SubstitutionFrame>),
     Forward,
@@ -50,7 +55,7 @@ impl Activation {
     }
 }
 
-struct PairsSlots(Bindings, bool);
+pub(crate) struct PairsSlots(Bindings, bool);
 
 impl Drop for PairsSlots {
     fn drop(&mut self) {
@@ -60,9 +65,9 @@ impl Drop for PairsSlots {
     }
 }
 
-type Stack = Vec<Activation>;
+pub(crate) type Stack = Vec<Activation>;
 
-enum ProtectedHandler {
+pub(crate) enum ProtectedHandler {
     Value(Value),
     #[cfg(feature = "c-host")]
     Slot(super::Slot),
@@ -94,63 +99,11 @@ impl ProtectedHandler {
     }
 }
 
-// A fresh host request starts at index zero. Once parked behind an
-// API record it has left the native stack, even when it still catches.
-fn charged_boundary(index: usize, base: Option<usize>) -> bool {
-    index == 0 || base.is_none()
-}
-
-pub(super) fn forward_protected_overflow(full: bool, handler: bool, yieldable: bool) -> bool {
-    full || (!handler && !yieldable)
-}
-
-fn charged_depth(stack: &[Activation]) -> usize {
-    let mut i = stack.len();
-    let mut count = 0;
-    while i != 0 {
-        i -= 1;
-        let Activation::Protected(_, base) = &stack[i] else {
-            continue;
-        };
-        if charged_boundary(i, *base) {
-            count += 1;
-        }
-    }
-    count
-}
-
 fn protected_count(stack: &[Activation]) -> usize {
     stack
         .iter()
         .filter(|entry| matches!(entry, Activation::Protected(..)))
         .count()
-}
-
-fn protected_boundary(stack: &[Activation]) -> Option<(usize, Option<usize>)> {
-    let mut i = stack.len();
-    while i != 0 {
-        i -= 1;
-        if let Activation::Protected(_, base) = &stack[i] {
-            return Some((i, *base));
-        }
-    }
-    None
-}
-
-// The failed guest call may be inside a normal CLOSE or RETURN.
-// A protected unwind has already left that native invocation.
-fn normal_close_depth(stack: &[Activation]) -> usize {
-    let mut i = stack.len();
-    let mut count = 0;
-    while i != 0 {
-        i -= 1;
-        match &stack[i] {
-            Activation::Closing(..) | Activation::Protected(..) => return count,
-            Activation::Lua(frame) if frame.normal_close() && !frame.native_dispatch => count += 1,
-            _ => {}
-        }
-    }
-    count
 }
 
 fn recovery_handler(frame: &Activation, resumed: bool) -> Option<&ProtectedHandler> {
@@ -161,36 +114,6 @@ fn recovery_handler(frame: &Activation, resumed: bool) -> Option<&ProtectedHandl
         Activation::Protected(handler, _) => handler.as_ref(),
         _ => None,
     }
-}
-
-fn suspend_closer(
-    stack: &mut Stack,
-    method: Option<Value>,
-    value: Value,
-    error: Value,
-    message: String,
-) -> ByteExit {
-    stack.push(Activation::Closing(error.clone(), message));
-    ByteExit::TailCall(
-        method.unwrap_or(Value::Nil),
-        super::close_arguments(value, Some(error)),
-    )
-}
-
-fn resume_closer(
-    stack: &mut Stack,
-    pending: &mut Option<Value>,
-    resumed: &mut bool,
-) -> Option<String> {
-    if !matches!(stack.last(), Some(Activation::Closing(..))) {
-        return None;
-    }
-    let Activation::Closing(error, message) = stack.pop()? else {
-        return None;
-    };
-    *resumed = true;
-    *pending = Some(error);
-    Some(message)
 }
 
 /// Diagnostics keep an empty allocation for subsequent deep calls. Never

@@ -3,63 +3,24 @@
 use super::{Failure,Value};
 use vstd::prelude::*;
 
+#[path = "../../src/kernels/retry.rs"]
+mod kernels;
+pub(crate) use kernels::*;
+
 verus! {
 const NATIVE_LIMIT: usize = 200;
 
-    pub(super) open spec fn native_protection_fails(attempt: int) -> bool {
+    pub(crate) open spec fn native_protection_fails(attempt: int) -> bool {
         attempt == 200 || attempt >= 220
     }
 
-    pub(super) fn protected_native_error(depth: usize, pending: usize) -> (out: Option<&'static str>)
-        ensures
-            out.is_some() == native_protection_fails(depth + pending + 1),
-    {
-        // START RUST
-        match depth.saturating_add(pending).saturating_add(1) {
-            NATIVE_LIMIT => Some("C stack overflow"),
-            depth if depth >= NATIVE_LIMIT / 10 * 11 => Some("error in error handling"),
-            _ => None,
-        }
-        // END RUST
-    }
-
-    pub(super) fn reject_protected_overflow(depth: usize, handler: bool) -> (out: bool)
-        ensures out == (!handler || depth >= 200),
-    {
-        // START RUST
-        !handler || depth >= NATIVE_LIMIT
-        // END RUST
-    }
-
-spec fn capacity(d:int) -> int {
+pub(crate) open spec fn capacity(d:int) -> int {
     if d<200 {218-d} else if d<219 {219-d} else {0}
 }
 
-spec fn level(d:int,n:int) -> int {
+pub(crate) open spec fn level(d:int,n:int) -> int {
     if d<200 && d+n>=200 {d+n+1} else {d+n}
 }
-
-    fn next_handler_depth(depth: usize) -> (out: Option<(usize, bool)>)
-        ensures
-            out.is_none()==(capacity(depth as int)==0),
-            out.is_some() ==> ({
-                let (next,overflow)=out.unwrap();
-                &&& next==level(depth as int,1)
-                &&& depth<next<220 && next!=200
-                &&& overflow==(depth==199)
-                &&& capacity(next as int)+1==capacity(depth as int)
-            }),
-    {
-        // START RUST
-        if depth >= NATIVE_LIMIT / 10 * 11 - 1 {
-            None
-        } else if depth + 1 == NATIVE_LIMIT {
-            Some((depth + 2, true))
-        } else {
-            Some((depth + 1, false))
-        }
-        // END RUST
-    }
 
 struct Lua;
 impl Lua {
@@ -431,20 +392,6 @@ fn recover_live(stack:&mut super::CloseStack,current:&[crate::Slot],heaps:&[Vec<
 }
 
 verus! {
-    fn overflow_site(previous: Option<Vec<u8>>, success: bool, location: Vec<u8>) -> (out: Option<Vec<u8>>)
-        ensures out==if success {None} else if previous.is_some() {previous} else {Some(location)},
-    {
-        // START RUST
-        if success {
-            None
-        } else if previous.is_some() {
-            previous
-        } else {
-            Some(location)
-        }
-        // END RUST
-    }
-
 // Frames are ordered from outermost to innermost. None denotes success,
 // which absorbs failures below it. Some(empty) is a native throw.
 spec fn origin(frames:Seq<Option<Vec<u8>>>,i:int) -> Option<Vec<u8>>
