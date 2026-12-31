@@ -1982,6 +1982,10 @@ verus! {
 //     if op == "loadtop" && self.host_allocation_due(0) {
 //         self.host_allocation_step(s)?;
 //     }
+//     if op == "loadtop" {
+//         // lua_load catches every error up to "loadend".
+//         self.debug_state.add_guards(1);
+//     }
 //     n = s.top();
 // }
 // END load_preallocation
@@ -2068,13 +2072,13 @@ verus! {
 // END client_load_enter
 
 // BEGIN client_load_finish
-//     /* Keep only the new function or error above the caller's prefix. */
-//     if (lua_gettop(L)>base+1) {
-//         lua_replace(L,base+1);
-//         lua_settop(L,base+1);
-//     }
-//     return status;
+// if (status==LUA_ERRRUN && R("isloadmem",-1,0)) status=LUA_ERRMEM;
+// /* Keep only the new function or error above the caller's prefix. */
+// if (R("loadend",0,0)>base+1) {
+//     lua_replace(L,base+1);
+//     lua_settop(L,base+1);
 // }
+// return status;
 // END client_load_finish
 
 // BEGIN worker_closure_checkpoint

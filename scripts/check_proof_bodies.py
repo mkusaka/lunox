@@ -925,93 +925,6 @@ def check(module, model, name):
         } else {
             lua.host_release_frame()?;
         }"""
-        swap_prefix = """#[cfg(feature = "c-host")]
-impl FailedCallback {
-    fn replace_prefix(&mut self, next: (usize, usize)) -> (usize, usize) {
-        let saved = (self.unprotected, self.resume_prefix);
-        self.unprotected = next.0;
-        self.resume_prefix = next.1;
-        saved
-    }
-}"""
-        direct_capture = """                        let capture = matches!(target, Value::Native(_) | Value::Function(_))
-                            && self.threads.peer_failure.is_some()
-                            && self.debug_state.require_base.is_none()
-                            && protected_boundary(stack).is_none();"""
-        direct_prefix = """                        // An unprotected native entry has not pushed its
-                        // own function yet. A continuation below already has.
-                        #[cfg(feature = "c-host")]
-                        let saved_prefix = if capture
-                            && let Value::Function(id) = &target
-                            && matches!(self.callbacks.get(id), Some(super::Callback::Peer(h)) if *h > 0)
-                            && let Some(failure) = &mut self.threads.peer_failure
-                        {
-                            let prefix = self.debug_state.stack.len();
-                            Some(failure.replace_prefix((prefix, prefix)))
-                        } else {
-                            None
-                        };
-                        let result = if !tail
-                            && redirects == 0
-                            && name.is_none()
-                            && matches!(
-                                target,
-                                Value::Native(
-                                    "coroutine.resume"
-                                        | "string.gsub"
-                                        | "string.format"
-                                        | "print"
-                                        | "tostring"
-                                        | "ipairsaux"
-                                ) | Value::Function(_)
-                            )
-                            && let Some(Activation::Lua(caller)) = stack.last()
-                            && caller.release_arguments(self, &target, &args)
-                        {
-                            let outcome = self.invoke_transferred(target.clone(), args);
-                            if let Ok(values) = &outcome {
-                                self.roots.values(values);
-                            }
-                            outcome
-                        } else {
-                            let label = name
-                                .take()
-                                .map(|(n, k): (&str, &'static str)| (n.as_bytes(), k));
-                            let outcome = self.invoke_scoped(target.clone(), args, label, false);
-                            if let Ok(values) = &outcome {
-                                self.roots.values(values);
-                            }
-                            outcome
-                        };
-                        #[cfg(feature = "c-host")]
-                        if let Some(saved) = saved_prefix
-                            && let Some(failure) = &mut self.threads.peer_failure
-                        {
-                            failure.replace_prefix(saved);
-                        }"""
-        if (rust.count(swap_prefix) != 1 or rust.count(direct_capture) != 1
-                or rust.count(direct_prefix) != 1 or rust.index(direct_capture) >= rust.index(direct_prefix)):
-            raise ValueError("review unprotected C entry depth before pushing the function")
-        capture_prefix = """                        #[cfg(feature = "c-host")]
-                        let saved_prefix = if let Some(failure) = &mut self.threads.peer_failure
-                            && protected_boundary(stack).is_none()
-                        {
-                            let prefix = self.debug_state.stack.len().saturating_sub(1);
-                            Some(failure.replace_prefix((prefix, prefix)))
-                        } else {
-                            None
-                        };
-                        let out = self.guarded(|vm| {
-                            continuation.prepare_resume(&mut vm.roots, &values);
-                            continuation.resume(vm, values)
-                        });
-                        #[cfg(feature = "c-host")]
-                        if let Some(saved) = saved_prefix
-                            && let Some(failure) = &mut self.threads.peer_failure
-                        {
-                            failure.replace_prefix(saved);
-                        }
-                        let mut out = out?;"""
         hold_return = """        let returning = has_record && results >= 0;
         if returning {
             send(Reply::RetainFrame, self.threads.current as i64, &[])?;
@@ -1044,7 +957,7 @@ impl FailedCallback {
         if api.count(abandon) != 1 or api.index(abandon) >= api.index("let held = self.held;"):
             raise ValueError("review cancellation before unwinding an interrupted call")
         if (client.count("int64_t value = result==-2 && frame ? -6 : result;") != 1
-                or rust.count(capture_prefix) != 1 or host.count(hold_return) != 1
+                or host.count(hold_return) != 1
                 or host.count(finish_return) != 1 or host.index(hold_return) >= host.index(finish_return)
                 or api.count("Self::finish_held(lua)?;") != 1
                 or host.count(bare) != 1 or api.count(resume) != 1
@@ -1062,86 +975,7 @@ impl FailedCallback {
                 or client.count("recover_frames(") != 2
                 or client.count("if(status==LUA_YIELD) longjmp(*L->handler,3);") != 1):
             raise ValueError("review protected recovery shrink order")
-        classify = """        let allocation_failed = results == -5;
-        let outcome = if results < 0 {
-            let error = s.get(-1);
-            self.host_thrown_value(&error);
-            self.raise(error)"""
-        defer = """        let resetting = self.threads.closing_self();
-        if results < 0
-            && (resetting || !self.finalizing())
-            && let Some(failure) = &mut self.threads.peer_failure
-            && failure.id == self.threads.current
-            && (resetting || self.debug_state.stack.len() == failure.unprotected + 1)
-        {
-            // lua_resume exposes the innermost failed frame. Keep its
-            // stack even when it has no pending close method. A self-close
-            // bypasses every protection boundary and discards that stack.
-            let expose = !resetting && failure.deferred.is_empty();
-            if !resetting {
-                if has_record {
-                    // Commit only unprotected errors. A pcall can recover and
-                    // immediately reuse the record of its failed callee.
-                    send(Reply::RetainFrame, failure.id as i64, &[])?;
-                }
-                if !expose || allocation_failed {
-                    // The forwarded callee error and client_oom's own
-                    // slot are not caller temporaries.
-                    s.values.pop();
-                }
-                if failure.unprotected != failure.resume_prefix
-                    && let Some(function) = self.debug_state.stack.last()
-                {
-                    failure.failed_calls.push(function.clone());
-                }
-            }
-            if !resetting || !closing.is_empty() {
-                let stack = std::mem::replace(s, ApiStack::new(&[], vec![])?);
-                failure
-                    .deferred
-                    .push(super::test_api::ApiContinuation::peer(stack, closing, None));
-                // Publish only after this callback committed its own row.
-                // A transport error can bypass this finish entirely.
-                #[cfg(target_os = "linux")]
-                if !resetting
-                    && failure.unprotected != failure.resume_prefix
-                    && self.debug_state.require_bridge.is_some()
-                {
-                    self.debug_state
-                        .loader_callers
-                        .push(super::debug::LoaderCaller {
-                            debug_index: failure.unprotected,
-                            api_index: failure.deferred.len() - 1,
-                            close_prefix: self.debug_state.require_closers.len(),
-                        });
-                }
-            }
-            return outcome;
-        }"""
-        expose = """                if !self.threads.closing_self()
-                    && frame.bridge_frames.is_empty()
-                    && let Some(inner) = frame.deferred.first_mut()
-                {
-                    inner.swap_peer_slots(&mut slots);"""
         exchange = "std::mem::swap(&mut self.slots.values, slots);"
-        if (host.count(classify) != 1 or host.count(defer) != 1 or host.index(classify) >= host.index(defer)
-                or rust.count(expose) != 1 or api.count(exchange) != 1):
-            raise ValueError("review callback failure classification, deferred frames and exposure")
-        nested_begin = """                && failure.id == id
-                && self.debug_state.stack.len() == failure.unprotected + 1
-            {
-                failure.unprotected += 1;
-                true"""
-        nested_end = """            if unprotected {
-                self.threads.peer_failure.as_mut().unwrap().unprotected -= 1;
-            }"""
-        restore_failed = """                    for function in frame.failed_calls.into_iter().rev() {
-                        self.debug_state.push(function);
-                    }"""
-        if (host.count(nested_begin) != 1 or host.count(nested_end) != 1
-                or host.index(nested_begin) >= host.index(nested_end)
-                or rust.count(restore_failed) != 1 or rust.index(expose) >= rust.index(restore_failed)):
-            raise ValueError("review resumed native depth and failed callback order")
         publish = """            let mut markers = vec![];
             let mut borrowed = false;
             let mut saved_close = None;
@@ -2221,7 +2055,7 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
             }"""
         close_vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
         if (host.count(close_commands) != 1
-                or close_vm.count("while let Some(target) = remaining.next_back() {") != 1
+                or close_vm.count("let Some(target) = remaining.next_back() else {") != 1
                 or close_vm.count("let value = target.current();") != 1
                 or close_vm.count("fn current(self) -> Value {\n        self.borrow().clone()") != 1
                 or close_vm.count("C::detach(remaining.as_mut_slice());") != 1):
@@ -2250,26 +2084,14 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
             "xpcall"
         };
         let outer = std::mem::take(&mut self.handler_exhausted);
-        #[cfg(target_os = "linux")]
-        let bridge = op == "call"
-            && f == "pcall"
-            && self.debug_state.require_base.is_some()
-            && self.debug_state.retry_depth == Some(self.native_depth)
-            && self.debug_state.failed.as_ref().is_some_and(Vec::is_empty)
-            && self.threads.peer_failure.as_ref().is_some_and(|frame| {
-                frame.id == self.threads.current
-                    && frame.unprotected == self.debug_state.stack.len()
-                    && frame.deferred.is_empty()
-            })
-            && matches!(args.first(), Some(Function(id)) if self.byte_functions.contains_key(id)
-                || self.functions.get(*id).is_some_and(Option::is_some));
-        #[cfg(not(target_os = "linux"))]
-        let bridge = false;
+        // lua_call adds no recovery point. A failure ends the coroutine
+        // with the callee's frames in place.
+        let open = op == "call" && self.unrecoverable();
         // The prefix is the caller's only visible part of this request.
         // Select the handler by its absolute slot, even if two slots
         // initially hold the same function.
         let call = |vm: &mut Self, slots: Option<&super::locals::Bindings>| {
-            if bridge {
+            if open {
                 return vm.native_protected("call", args, None, None);
             }
             let slot = handler_index.and_then(|i| slots?.get(i).map(|(_, slot)| slot.clone()));
@@ -2355,7 +2177,7 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
         direct_handoff = """        // Each request now traces the current row, including any edits.
         self.roots.restore(caller);
         self.roots.value(&Function(id));
-        let result = self.host_callback_session(&mut s, vec![]);"""
+        self.host_callback_session(&mut s, vec![])"""
         request_root = """            let mark = self.roots.mark();
             // Hold the request target across reentrant calls and GC.
             // Between calls the client must root the thread in Lua.
@@ -3077,6 +2899,8 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
                     count: 0,
                     suspended: false,
                     direct: false,
+                    #[cfg(feature = "c-host")]
+                    debug_index: None,
                 };"""
         resume_transfer = """        // Keep the prefix with the thread across yields and collections.
         // A self-close can discard it before returning to this request.
@@ -3136,9 +2960,19 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
             Some(cell) => Some(ProtectedHandler::Slot(cell)),
             None => handler.map(ProtectedHandler::Value),
         };
-        let mut frames = vec![Activation::Protected(handler, Some(original))];
+        // Without a recovery point lua_callk has no boundary to return to.
+        // Its callee stays on the failed thread.
+        let open = !protected && self.unrecoverable();
+        let mut frames = vec![if open {
+            Activation::Call(original)
+        } else {
+            Activation::Protected(handler, Some(original))
+        }];
         let depth = self.threads.yield_depth.replace(self.depth + 1);
-        let result = self.run_protected_stack(&mut frames, ByteExit::TailCall(target, args));
+        self.native_depth += usize::from(open);
+        let action = ByteExit::TailCall(target, args);
+        let result = self.run_protected_stack(&mut frames, action);
+        self.native_depth -= usize::from(open);
         self.threads.yield_depth = depth;
         match result {
             Ok(Stop::Yield(values)) => {
@@ -3156,6 +2990,7 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
         if !self.threads.peer_callee.is_empty() {
             let mut callee = std::mem::take(&mut self.threads.peer_callee);
             self.activate_stack(&mut callee);
+            self.debug_state.add_guards(protected_count(&callee));
             stack.append(&mut callee);
         }"""
         parent_slots = """        let args = s.values.split_off(base + 1);
@@ -3762,6 +3597,7 @@ impl HostStrings {
         let busy = begin_finalization(&mut self.finalizers.busy, &mut self.debug_state.busy);
         let mut exit = None;
         let mark = self.roots.mark();
+        self.debug_state.add_guards(1);
         for id in pending.into_iter().rev() {
             self.finalizers.set_registered(id, false);"""
         restored = """        self.finalizers.busy = false;
@@ -3831,6 +3667,11 @@ impl HostStrings {
         queue.extend(self.debug_state.stack.iter().filter_map(Object::from_value));
         self.debug_state
             .trace_protected(|value| queue.extend(Object::from_value(value)));
+        if self.threads.unwinding() {
+            for frame in &self.debug_state.locals {
+                frame.trace_caller(&mut |value| queue.extend(Object::from_value(value)));
+            }
+        }
         queue.push(Object::Table(0));
         queue.extend(
             self.primitive_metatables
@@ -4109,42 +3950,21 @@ impl HostStrings {
         if let Some(values) = self.peer_prefix.get(&id) {
             values.iter().for_each(&mut visit);
         }
-        #[cfg(feature = "c-host")]
-        if let Some(failure) = &self.peer_failure
-            && failure.id == id
-        {
-            failure.failed_calls.iter().for_each(&mut visit);
-            if let Some(frame) = &failure.require_frame {
-                frame.trace(&mut visit);
-            }
-            #[cfg(target_os = "linux")]
-            for frame in &failure.bridge_frames {
-                frame.trace(&mut visit);
-            }
-            for frame in &failure.deferred {
-                frame.trace(&mut visit);
+        if id == self.current {
+            for entry in &self.unwound {
+                entry.trace(&mut visit);
             }
         }
         if let Some(values) = self.test_slots.get(&id) {
             values.iter().for_each(&mut visit);
         }
         if let Some(debug) = self.debug.get(&id) {
-            if let Some(frame) = debug.locals.last() {
-                for (_, slot) in frame.bindings.iter() {
-                    visit(&slot.borrow());
-                }
-            }
-            #[cfg(all(feature = "c-host", target_os = "linux"))]
-            for marker in &debug.require_closers {
-                visit(&marker.borrow());
-            }
-            #[cfg(feature = "c-host")]
-            if let Some(base) = debug.require_base
-                && let Some(callers) = debug.locals.get(base..debug.locals.len().saturating_sub(1))
-            {
-                for frame in callers {
-                    frame.trace_caller(&mut visit);
-                }
+            let first = match self.states.get(&id) {
+                Some(State::Failed(..)) => 0,
+                _ => debug.locals.len().saturating_sub(1),
+            };
+            for frame in &debug.locals[first..] {
+                frame.trace_caller(&mut visit);
             }
             debug.trace_protected(&mut visit);
             for value in &debug.stack {
@@ -4161,21 +3981,7 @@ impl HostStrings {
             _ => return,
         };
         for activation in stack {
-            match activation {
-                Activation::Lua(f) => f.trace(&mut visit),
-                Activation::Api(f) => f.trace(&mut visit),
-                Activation::Substitution(f) => f.trace(&mut visit),
-                Activation::Closing(handler, _) => visit(handler),
-                Activation::Protected(Some(handler), _) => handler.trace(&mut visit),
-                Activation::Pairs(row) => {
-                    for (_, slot) in row.0.iter() {
-                        visit(&slot.borrow());
-                    }
-                }
-                Activation::Forward | Activation::Protected(None, _) => {}
-                #[cfg(feature = "c-host")]
-                Activation::Call(_) => {}
-            }
+            activation.trace(&mut visit);
         }
     }"""
         if re.sub(r"(?m)^ *//[^\n]*\n", "", coroutine).count(trace) != 1:
@@ -4717,7 +4523,7 @@ impl HostStrings {
             }
         }"""
         if (rust.count(trim) != 1 or rust.count("top.set(slots.len());") != 1
-                or rust.count("self.exposed_error = Some(std::cell::Cell::new(self.regs.len()));") != 2):
+                or rust.count("self.exposed_error = Some(std::cell::Cell::new(self.regs.len()));") != 1):
             raise ValueError("review dead API register suffix during atomic marking")
         threads = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
         handoff = """                frame.push(err);
@@ -5563,7 +5369,10 @@ impl HostStrings {
         let env = returning.as_ref().unwrap_or(env);
         let owner = env.active_owner(self);
         self.roots.env(env, owner);
-        if let Some(locals) = self.debug_state.locals.last_mut() {
+        // The frames of a failed callee stay above this one.
+        if (result.is_ok() || !self.unrecoverable())
+            && let Some(locals) = self.debug_state.locals.last_mut()
+        {
             locals.source(env);
         }
         self.close_targets(closers, result)"""
@@ -5624,66 +5433,17 @@ impl HostStrings {
         while !self.debug_state.stack.is_empty() {
             self.debug_state.pop();
         }
-        #[cfg(all(feature = "c-host", target_os = "linux"))]
-        let mut markers = std::mem::take(&mut self.debug_state.require_closers);
-        #[cfg(all(feature = "c-host", target_os = "linux"))]
-        let boundary = self
-            .debug_state
-            .require_close_depth
-            .take()
-            .unwrap_or(stack.len());
-        #[cfg(all(feature = "c-host", target_os = "linux"))]
-        for marker in &markers {
-            self.roots.slot(marker);
-        }
-        #[cfg(all(feature = "c-host", target_os = "linux"))]
-        let initial_prefix = markers.len();
-        #[cfg(all(feature = "c-host", target_os = "linux"))]
-        if let Some((_, count)) = self.debug_state.require_bridge.take() {
-            // The nested Lua scope sits above the C caller's own slots.
-            let inner = markers.drain(..count).rev().collect();
-            outcome = self.unwind(inner, outcome);
-        }
-        #[cfg(all(feature = "c-host", target_os = "linux"))]
-        let mut callers = std::mem::take(&mut self.debug_state.loader_callers)
-            .into_iter()
-            .peekable();
-        #[cfg(all(feature = "c-host", target_os = "linux"))]
-        let mut api_index = 0;
-        // Visit every boundary, including zero after the last pop.
-        // A pending require buffer may need closing on an empty stack.
-        for _ in 0..=stack.len() {
-            #[cfg(all(feature = "c-host", target_os = "linux"))]
-            if !markers.is_empty() && stack.len() == boundary {
-                // Capture encounters nested buffers innermost first,
-                // while unwind consumes its input from the opposite end.
-                markers.reverse();
-                outcome = self.unwind(std::mem::take(&mut markers), outcome);
-            }
-            let Some(activation) = stack.pop() else {
-                break;
+        while let Some(activation) = stack.pop() {
+            outcome = match activation {
+                Activation::Api(frame) => frame.close(self, outcome),
+                Activation::Lua(frame) => frame.close(self, outcome),
+                Activation::Closers(slots) => self.unwind(slots, outcome),
+                _ => continue,
             };
-            if let Activation::Api(frame) = activation {
-                #[cfg(all(feature = "c-host", target_os = "linux"))]
-                if frame.direct {
-                    if callers.peek().is_some_and(|row| row.api_index == api_index) {
-                        let prefix = callers.next().unwrap().close_prefix;
-                        let already_closed = initial_prefix - markers.len();
-                        let count = prefix.saturating_sub(already_closed).min(markers.len());
-                        if count > 0 {
-                            outcome = self.unwind(markers.drain(..count).rev().collect(), outcome);
-                        }
-                    }
-                    api_index += 1;
-                }
-                outcome = frame.close(self, outcome);
-            } else if let Activation::Lua(frame) = activation {
-                outcome = frame.close(self, outcome);
-                if self.threads.closing_self() {
-                    self.threads.self_close = None;
-                    self.pending_error = None;
-                    outcome = Ok(());
-                }
+            if self.threads.closing_self() {
+                self.threads.self_close = None;
+                self.pending_error = None;
+                outcome = Ok(());
             }
         }
         #[cfg(feature = "c-host")]
@@ -5693,21 +5453,6 @@ impl HostStrings {
         outcome
     }"""
         require_box = """            if frame.promoted {
-                // A failed unprotected search retains the promoted box in
-                // its live C slot. A later debug.setlocal redirects __close.
-                if result.is_err()
-                    && self.debug_state.require_base.is_some()
-                    && self.debug_state.retry_depth == Some(self.native_depth)
-                    && self.debug_state.failed.is_some()
-                    && !self.threads.closing_self()
-                    && self.threads.peer_failure.as_ref().is_some_and(|failure| {
-                        failure.id == self.threads.current
-                            && (failure.deferred.is_empty() || failure.require_peer)
-                    })
-                {
-                    self.debug_state.require_closers.push(frame.marker);
-                    return result;
-                }
                 return self.unwind(vec![frame.marker], result);
             }"""
         if (ROOT / "src/package.rs").read_text(encoding="utf8").count(require_box) != 1:
@@ -5748,7 +5493,18 @@ impl HostStrings {
                     outcome = Err(msg);"""
         reverse = """        let mut remaining = closers.into_iter();
         let mut detached = false;
-        while let Some(target) = remaining.next_back() {"""
+        loop {
+            if outcome.is_err() && self.unrecoverable() {
+                // The thread owns these until coroutine.close resets it.
+                let slots: Vec<_> = remaining.map(C::into_slot).collect();
+                if !slots.is_empty() {
+                    self.threads.retain_closers(slots);
+                }
+                break;
+            }
+            let Some(target) = remaining.next_back() else {
+                break;
+            };"""
         carry = """                Ok(_) => {
                     self.pending_error = pending;
                     record_close_success(&mut self.close_handler, transformed);
@@ -5817,13 +5573,23 @@ impl HostStrings {
             decreases i,
         {"""
         bracket = """        let outer = self.native_depth;
+        let guards = self.debug_state.guards;
         self.native_depth += charged_depth(stack);
-        let result = self.resume_protected(stack, action, outer, false);
+        self.debug_state.add_guards(protected_count(stack));
+        let mut traced = Vec::new();
+        let result = self.resume_traced(stack, action, outer, false, &mut traced, false);
+        self.debug_state.guards = guards;
         self.native_depth = outer;
+        if result.is_ok() || !self.unrecoverable() {
+            for _ in traced {
+                self.debug_state.pop();
+            }
+        }
         result"""
-        replay = """        let native_floor = self.native_depth;
-        let mut outcome =
-            start.and_then(|()| self.resume_protected(&mut stack, action, native_floor, true));"""
+        replay = """        let mut outcome = start.and_then(|()| {
+            let traced = &mut Vec::new();
+            self.resume_traced(&mut stack, action, native_floor, true, traced, false)
+        });"""
         resume_frame = """        let outer_depth = self.native_depth;
         self.native_depth += 1;"""
         handler = """                let outer = self.native_depth;
@@ -5881,6 +5647,7 @@ impl HostStrings {
         if !self.threads.peer_callee.is_empty() {
             let mut callee = std::mem::take(&mut self.threads.peer_callee);
             self.activate_stack(&mut callee);
+            self.debug_state.add_guards(protected_count(&callee));
             stack.append(&mut callee);
         }
         Ok(match callee {
@@ -5892,9 +5659,19 @@ impl HostStrings {
             Some(cell) => Some(ProtectedHandler::Slot(cell)),
             None => handler.map(ProtectedHandler::Value),
         };
-        let mut frames = vec![Activation::Protected(handler, Some(original))];
+        // Without a recovery point lua_callk has no boundary to return to.
+        // Its callee stays on the failed thread.
+        let open = !protected && self.unrecoverable();
+        let mut frames = vec![if open {
+            Activation::Call(original)
+        } else {
+            Activation::Protected(handler, Some(original))
+        }];
         let depth = self.threads.yield_depth.replace(self.depth + 1);
-        let result = self.run_protected_stack(&mut frames, ByteExit::TailCall(target, args));
+        self.native_depth += usize::from(open);
+        let action = ByteExit::TailCall(target, args);
+        let result = self.run_protected_stack(&mut frames, action);
+        self.native_depth -= usize::from(open);
         self.threads.yield_depth = depth;
         match result {
             Ok(Stop::Yield(values)) => {
@@ -5933,6 +5710,7 @@ impl HostStrings {
                         handler.map(ProtectedHandler::Value),
                         None,
                     ));
+                    self.debug_state.add_guards(1);
                     if let Some(error) = overflow {
                         // Recovery runs the installed handler. When the
                         // call is yieldable it also restores the resumer's
@@ -5963,12 +5741,14 @@ impl HostStrings {
                         } else {
                             STACK_OVERFLOW
                         };
+                        self.debug_state.add_guards(1);
                         let error = match handler {
                             Some(handler) => self.with_overflow_stack(stack, |vm| {
                                 vm.apply_handler(handler, message)
                             }),
                             None => bytes(message),
                         };
+                        self.debug_state.drop_guard();
                         self.native_depth -= 1;
                         let mut values = vec![Value::Bool(false), error];
                         let traced_return = traced.last() == Some(&stack.len());
@@ -5987,9 +5767,9 @@ impl HostStrings {
             } else {
                 stack[index] = Activation::Forward;
             }
+            self.debug_state.drop_guard();
             if self.native_depth > native_floor && charged_boundary(index, base) {
-                self.native_depth -= 1;
-            }"""
+                self.native_depth -= 1;"""
         admission_steps = (
             protect_admission, charge_protect, full_protect, protect, handler, recover, caught_protect,
         )
@@ -6079,7 +5859,8 @@ impl ProtectedHandler {
     int status=(int)request(L,op,nargs,results,(const char *)boundary,
                             errslot ? sizeof(boundary) : sizeof(handle));"""
         handler_fallback = """                    let handler = data.get(8..).unwrap_or_default().to_vec();
-                    self.on_host_thread(id, |vm| vm.host_step(stack, "pcall", a, b, handler, close))
+                    let op = op.trim_end_matches('k');
+                    self.on_host_thread(id, |vm| vm.host_step(stack, op, a, b, handler, close))
                 }"""
         if (any(rust.count(piece) != 1 for piece in
                 (handler_storage, handler_recovery, handler_direct, handler_activate))
@@ -6235,6 +6016,9 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
             super::record_close_success(&mut self.close_handler, transformed);
         }
         self.sync_dispatches = dispatches;
+        if result.as_ref().is_err_and(|e| e == STACK_OVERFLOW) {
+            self.debug_state.shrink_slots();
+        }
         stack
             .into_iter()
             .rev()
@@ -6867,7 +6651,7 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
         heap_pairs_enter = """                ByteExit::TailCall(target @ Value::Native("pairs"), mut args)
                     if !args.is_empty() =>
                 {
-                    let visible = self.trace_heap_entry(stack, traced, synchronous_library);
+                    let visible = self.trace_heap_entry(stack, traced);
                     if visible {
                         self.debug_state.push(target.clone());
                         self.transfer_hook("call", &mut args)?;
@@ -6959,14 +6743,11 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
                 return leave_library_heap(&mut self.library_heap_active, outer, result);
             }"""
         library_yield_guard = """                ByteExit::TailCall(Value::Native("coroutine.yield"), mut args)
-                    if self.library_dispatches == 0
-                        || self.threads.yield_depth == Some(self.depth + 1) =>
+                    if self.threads.yield_depth == Some(self.depth + 1) =>
                 {
-                    if self.threads.yield_depth == Some(self.depth + 1) {
-                        self.roots.values(&args);
-                        self.debug_state.push(Value::Native("coroutine.yield"));
-                        self.transfer_hook("call", &mut args)?;
-                    }
+                    self.roots.values(&args);
+                    self.debug_state.push(Value::Native("coroutine.yield"));
+                    self.transfer_hook("call", &mut args)?;
                     return Ok(Stop::Yield(args));
                 }"""
         ipairs_scope = """            Ok(meta::Operation::Call(method, arguments, event)) => {
@@ -7102,9 +6883,6 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
                 } else {
                     self.take_protected_error(&msg)
                 };""",
-            """        self.native_depth -= 1;
-        #[cfg(all(feature = "c-host", target_os = "linux"))]
-        if name == "call" {""",
         )
         if (any(vm.count(step) != 1 for step in direct_steps)
                 or [vm.index(step) for step in direct_steps]
@@ -7145,9 +6923,7 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
             raise ValueError("review worker stack interval and deep callback admission")
     if model == "host_stack" and name == "resumed_prefix":
         host = (ROOT / "src/host_api.rs").read_text(encoding="utf8")
-        scope = """        if !matches!(&self.threads.peer_failure, Some(f) if f.id == id)
-            || thread_prefix(&peer.call_bases, id) != 0
-        {
+        scope = """        if !resumed || thread_prefix(&peer.call_bases, id) != 0 {
             return self.host_run(s, closing, None);
         }
         peer.call_bases.push((id, self.threads.resumed_prefix(id)));
@@ -7589,7 +7365,7 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
         if rust.count(entry + loop) != 1:
             raise ValueError("review retry, roots, first result and depth restoration")
         debug = (ROOT / "src/debug.rs").read_text(encoding="utf8")
-        if debug.count("if result.is_err() && retain_failure {\n            return result;") != 1:
+        if debug.count("if result.is_err()\n            && (retain_failure") != 1:
             raise ValueError("review failed handler retention")
         if vm.count("vm.debug_call(f, args, name, retain_failure, retained)") != 1:
             raise ValueError("review handler call forwarding")
@@ -7722,12 +7498,12 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
 if let Err(message) = &method
     && stack.is_empty()
     && self.debug_state.stack.is_empty()
-    && let Some(failure) = &self.threads.peer_failure
-    && failure.id == self.threads.current
+    && self.peer.is_some()
+    && self.debug_state.guards.is_some()
 {
     // No call frame was entered. Keep the entire base,
     // including receivers inserted by earlier redirects.
-    let id = failure.id;
+    let id = self.threads.current;
     let mut slots = self.threads.peer_prefix.remove(&id).unwrap_or_default();
     // A missing handler inserts nothing. An overlong
     // chain already inserted the final raw handler.
@@ -7749,11 +7525,11 @@ if let Err(message) = &method
 }
 let method = method?;
 """
-                restore = """                let mut slots = if stack.is_empty() {
-                    self.threads.test_slots.remove(&id).unwrap_or_default()
-                } else {
-                    Vec::new()
-                };"""
+                restore = """        let mut slots = if stack.is_empty() {
+            self.threads.test_slots.remove(&id).unwrap_or_default()
+        } else {
+            Vec::new()
+        };"""
                 if path.count(restore) != 1:
                     raise ValueError("review direct resume failure slot restoration")
             transfer = lookup + f"args.insert(0, {receiver});\n{dispatch}\ncontinue;"
@@ -8964,7 +8740,7 @@ fn publish_integer(cell: &Slot, value: i64) {
 
     #[cold]
     fn capture_operands(&mut self) {
-        if self.debug_state.failed.is_some() && self.captures_failures() {
+        if self.unrecoverable() || (self.debug_state.failed.is_some() && self.captures_failures()) {
             let state = &mut self.debug_state;
             if let Some(frame) = state.locals.last_mut() {
                 frame.preserve_operands(&state.operands, state.stack.len());
@@ -9352,6 +9128,13 @@ fn publish_integer(cell: &Slot, value: i64) {
                 bindings.push((label.clone(), Rc::new(RefCell::new(value.clone()))));
             }
         }
+    }
+
+    // An enclosing block of a failed frame has fewer live bindings. Keep
+    // the innermost view through the rest of the unwind.
+    pub(super) fn source_failure(&mut self, env: &Env) {
+        self.source(env);
+        self.failed_operands = true;
     }
 
     pub(super) fn source(&mut self, env: &Env) {
@@ -9807,84 +9590,18 @@ let trace_library = library
 if trace_library {
     self.debug_state.failed = Some(Vec::new());
 }
-// Coroutine frames already have debug slots. The first
-// non-yieldable activation also occupies a caller slot.
+// Every frame has a debug slot. Count the storage of the
+// activations themselves.
 let previous_usage = if let Some(memory) = &mut self.test_heap
     && self.threads.yield_depth != Some(self.depth + 1)
 {
-    let (depth, capacity) = memory.frames.active;
-    memory.frames.active = (
-        depth + stack.len().saturating_sub(1),
-        capacity + stack.capacity(),
-    );
-    Some((depth, capacity))
+    let active = memory.frames.active;
+    memory.frames.active += stack.capacity();
+    Some(active)
 } else {
     None
 };
-#[cfg(feature = "c-host")]
-let original = if self.peer.is_some() {
-    base_error_prefix(&target, &args)
-} else {
-    None
-};
-#[cfg(feature = "c-host")]
-// API-style native errors may leave a partial stack.
-// Only the unprotected activation publishes it.
-let capture = matches!(target, Value::Native(_) | Value::Function(_))
-    && self.threads.peer_failure.is_some()
-    && self.debug_state.require_base.is_none()
-    && protected_boundary(stack).is_none();
-#[cfg(feature = "c-host")]
-if capture {
-    self.threads.peer_failure.as_mut().unwrap().base_error_depth =
-        Some(self.depth + 1);
-}
-#[cfg(feature = "c-host")]
-let trace_nested = capture
-    && self.threads.yield_depth == Some(self.depth + 1)
-    && self.debug_state.failed.is_none()
-    && self.debug_state.retry_depth.is_none()
-    && (self.host_require_target(&target)
-        || matches!(target, Value::Native("math.min" | "math.max")));
-#[cfg(feature = "c-host")]
-if trace_nested {
-    // A loader or an ordering metamethod can throw from
-    // a nested Lua activation. Retain the innermost error
-    // or assert frame, respecting inner protected calls.
-    self.debug_state.require_base = Some(self.debug_state.stack.len());
-    self.debug_state.failed = Some(Vec::new());
-    self.debug_state.retry_depth = Some(self.native_depth);
-}
-// Named Lua calls on the heap charge native depth even
-// though they introduce no protection boundary. Keep
-// the base throw inspectable across just those calls.
-#[cfg(all(feature = "c-host", target_os = "linux"))]
-let bridge_depth = if matches!(target, Value::Native("error" | "assert"))
-    && self.debug_state.bridge_entry.is_some()
-    && let Some(depth) = self.debug_state.retry_depth
-    && depth < self.native_depth
-    && stack.iter().all(|entry| matches!(entry, Activation::Lua(_)))
-    && stack.iter().filter(|entry| {
-        matches!(entry, Activation::Lua(f) if f.native_dispatch)
-    }).count() == self.native_depth - depth
-{
-    self.debug_state.retry_depth.replace(self.native_depth)
-} else {
-    None
-};
-// An unprotected native entry has not pushed its
-// own function yet. A continuation below already has.
-#[cfg(feature = "c-host")]
-let saved_prefix = if capture
-    && let Value::Function(id) = &target
-    && matches!(self.callbacks.get(id), Some(super::Callback::Peer(h)) if *h > 0)
-    && let Some(failure) = &mut self.threads.peer_failure
-{
-    let prefix = self.debug_state.stack.len();
-    Some(failure.replace_prefix((prefix, prefix)))
-} else {
-    None
-};
+let rows = self.debug_state.stack.len();
 let result = if !tail
     && redirects == 0
     && name.is_none()
@@ -9917,25 +9634,6 @@ let result = if !tail
     }
     outcome
 };
-#[cfg(feature = "c-host")]
-if let Some(saved) = saved_prefix
-    && let Some(failure) = &mut self.threads.peer_failure
-{
-    failure.replace_prefix(saved);
-}
-#[cfg(all(feature = "c-host", target_os = "linux"))]
-if let Some(depth) = bridge_depth {
-    self.debug_state.retry_depth = Some(depth);
-}
-#[cfg(feature = "c-host")]
-let restored =
-    trace_nested && self.finish_require_trace(result.is_err(), stack);
-#[cfg(not(feature = "c-host"))]
-let restored = false;
-#[cfg(feature = "c-host")]
-if capture {
-    self.threads.peer_failure.as_mut().unwrap().base_error_depth = None;
-}
 if let Some(usage) = previous_usage {
     self.test_heap_mut().frames.active = usage;
 }
@@ -9959,15 +9657,7 @@ def check_handler_frames():
     model = (ROOT / "verification/handler_frames.rs").read_text(encoding="utf8")
     for module, signature in (
         ("traceback", "pub(in crate::vm) fn restore_handler_frames"),
-        ("coroutine", "fn finish_require_trace"),
-        ("coroutine", "pub(super) fn bridge_entry"),
-        ("bytevm", "pub(super) fn bridge_error_slots"),
         ("bytevm", "fn operand_label"),
-        ("host_api", "pub(super) fn host_callback"),
-        ("debug", "pub(super) fn nested_base_throw"),
-        ("debug", "pub(super) fn sole_base_throw"),
-        ("vm", "fn retain_loader_closers"),
-        ("vm", "fn native_subcall_transfer"),
     ):
         rust = (ROOT / f"src/{module}.rs").read_text(encoding="utf8")
         name = signature.split()[-1]
@@ -9984,23 +9674,11 @@ def check_handler_frames():
         if dedent(code[0]) != excerpt:
             raise ValueError(f"review handler frame ordering, slot roots and cleanup in {name}")
     for module, name in (
-        ("host_api", "host_finish_failure"),
-        ("host_api", "host_protection_step"),
-        ("coroutine", "protected_loader_capture"),
-        ("host_api", "require_bridge_dispatch"),
-        ("vm", "require_bridge_capture"),
-        ("vm", "require_bridge_entry"),
-        ("bytevm", "require_bridge_park"),
-        ("coroutine", "require_bridge_heap_guard"),
-        ("coroutine", "require_bridge_heap_save"),
-        ("coroutine", "require_bridge_retry_scope"),
         ("coroutine", "heap_marker_fresh_spare"),
         ("coroutine", "heap_marker_accept"),
         ("coroutine", "heap_marker_named_step"),
         ("coroutine", "heap_marker_repay_recovery"),
         ("coroutine", "heap_marker_sync_floor"),
-        ("traceback", "require_bridge_retry_capture"),
-        ("vm", "require_bridge_retry_error_prefix"),
         ("coroutine", "heap_hook_entry_guard"),
         ("coroutine", "heap_hook_dofile_entry"),
         ("coroutine", "heap_hook_pairs_entry"),
@@ -10009,8 +9687,6 @@ def check_handler_frames():
         ("coroutine", "heap_hook_lua_entry"),
         ("coroutine", "heap_hook_native_return"),
         ("coroutine", "heap_hook_lua_return"),
-        ("coroutine", "heap_hook_fallback_return"),
-        ("coroutine", "heap_hook_finish"),
         ("coroutine", "heap_hook_protected_recovery"),
         ("debug", "heap_hook_row_push"),
         ("debug", "heap_hook_row_pop"),
@@ -10023,7 +9699,6 @@ def check_handler_frames():
         ("bytevm", "heap_boundary_close_restore"),
         ("coroutine", "heap_boundary_thread_seed"),
         ("coroutine", "resume_transfer_root"),
-        ("coroutine", "resume_active_peer_failure"),
         ("coroutine", "resume_state_publication"),
         ("gc", "thread_object_from_value"),
         ("gc", "thread_object_registrar"),
@@ -10036,17 +9711,6 @@ def check_handler_frames():
         ("gc", "gc_exposed_atomic_entry"),
         ("gc", "gc_exposed_atomic_probe"),
         ("coroutine", "heap_boundary_failed_thread"),
-        ("coroutine", "require_bridge_explicit_heap"),
-        ("bytevm", "require_bridge_explicit_helper"),
-        ("vm", "require_bridge_retain_closers"),
-        ("debug", "require_bridge_base_throw"),
-        ("gc", "require_bridge_root_restore"),
-        ("bytevm", "require_bridge_leaf"),
-        ("coroutine", "require_bridge_resume_slots"),
-        ("coroutine", "require_bridge_resume_stack"),
-        ("coroutine", "require_bridge_roots"),
-        ("coroutine", "require_bridge_close"),
-        ("coroutine", "require_bridge_level"),
         ("bytevm", "failed_callable_arguments"),
         ("bytevm", "failed_call_end"),
         ("bytevm", "failed_call_register_label"),
@@ -10063,32 +9727,8 @@ def check_handler_frames():
             rust.count(indent(excerpt, " " * width)) == 1 for width in (4, 8, 12, 16, 20, 24)
         ):
             raise ValueError(f"review protected peer boundary in {name}")
-    for module, branch in (
-        ("vm", """        if outcome.is_err() {
-            self.retain_loader_closers(&mut closers);
-        }
-        self.finish_targets(closers, outcome)"""),
-        ("bytevm", """        if result.is_err() && !frame.normal_close() {
-            // A previous CALL may have published just the argument prefix.
-            // Capture the failing instruction's live cells before unwinding.
-            if self.debug_state.require_base.is_some()
-                && self.debug_state.retry_depth == Some(self.native_depth)
-                && self.debug_state.failed.is_some()
-                && let Some((function, pc)) = frame.last_instruction()
-                && let Some(locals) = self.debug_state.locals.last_mut()
-            {
-                *locals = frame.failed_locals(pc);
-                self.debug_state.byte_line(function, pc);
-            }
-            self.retain_loader_closers(&mut frame.closers.values);
-        }
-        frame.close(self, result)"""),
-    ):
-        if (ROOT / f"src/{module}.rs").read_text().count(branch) != 1:
-            raise ValueError("review nested loader ownership on error")
     coroutine = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
-    if (coroutine.count("self.trace_heap_entry(stack, traced, synchronous_library)") != 4
-            or coroutine.count("self.trace_heap_entry(stack, traced, true)") != 1):
+    if coroutine.count("self.trace_heap_entry(stack, traced)") != 5:
         raise ValueError("review synchronous heap hook entry and debug slot ownership")
     print("handler activation transfer matches")
 
@@ -10123,7 +9763,7 @@ def check_register_fragment():
     bridge_return = """        let result = self.run_frame(&mut frame);
         #[cfg(all(feature = "c-host", target_os = "linux"))]
         if matches!(result, Ok(ByteExit::Return(_)))
-            && self.bridge_entry()
+            && self.shares_call_window()
             && let Some(owner) = owner
             && let [.., caller, _] = self.debug_state.locals.as_slice()
         {
@@ -10149,7 +9789,7 @@ def check_register_fragment():
     }"""
     heap_return = """                    #[cfg(all(feature = "c-host", target_os = "linux"))]
                     if matches!(exit, ByteExit::Return(_))
-                        && self.bridge_entry()
+                        && self.shares_call_window()
                         && let Some(owner) = frame.owner
                     {
                         if let Some(Activation::Lua(parent)) = stack.last()
@@ -10182,14 +9822,14 @@ def check_register_fragment():
         });
     }"""
     hook_transfer = """        let result = self.hook(event);
-        if let (Some(old), Some(p)) = (previous, self.debug_state.sites.last_mut()) {
+        if let (Some(old), Some(p)) = (previous, self.debug_state.sites.get_mut(owner)) {
             p.position = old;
         }
         #[cfg(all(feature = "c-host", target_os = "linux"))]
         if returning
             && lua
             && result.is_ok()
-            && self.bridge_entry()
+            && self.shares_call_window()
             && let Some(regs) = registers
             && let Some(Value::Function(owner)) = self.debug_state.stack.last()
             && let [.., caller, frame] = self.debug_state.locals.as_slice()
