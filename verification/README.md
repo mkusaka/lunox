@@ -566,7 +566,8 @@ each committed stack size is at most (MAX + 5) × 16 bytes and native
 record charges fit a nonnegative signed wire value. The projection
 keeps the stack and record charges separate across stack replacement.
 [host_frames.c](host_frames.c) checks the actual shrink routine with
-up to six records, including every possible active prefix. It checks
+up to six records, including every possible active prefix and any
+number of further records held by Lua and library activations. It checks
 which records survive, the reported size and single releases. The
 production recovery helper keeps the entire list on success or yield,
 then runs this sweep on a protected error. The source guard anchors

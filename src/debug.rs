@@ -94,6 +94,13 @@ pub(super) struct LoaderCaller {
 
 #[derive(Default)]
 pub(super) struct DebugState {
+    // Highest activation count since the client last trimmed its cached
+    // call records. Lua keeps one CallInfo for each of these levels.
+    #[cfg(feature = "c-host")]
+    pub(super) call_peak: usize,
+    // Levels already reached when the client installed its allocator.
+    #[cfg(feature = "c-host")]
+    pub(super) call_base: usize,
     pub(super) root_chunk: Option<std::rc::Rc<super::Closure>>,
     pub(super) root_source: Option<std::rc::Rc<Vec<u8>>>,
     pub(super) hook_enabled: bool,
@@ -376,6 +383,10 @@ impl DebugState {
 
     pub(super) fn push(&mut self, f: Value) {
         self.stack.push(f);
+        #[cfg(feature = "c-host")]
+        {
+            self.call_peak = self.call_peak.max(self.stack.len());
+        }
         self.sites.push(CallSite::default());
         let bindings = self.initial_bindings(0);
         self.locals.push(super::locals::Locals::empty(bindings));

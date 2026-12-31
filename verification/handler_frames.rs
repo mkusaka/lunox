@@ -1595,17 +1595,25 @@ verus! {
 //         let thread = self.threads.current;
 //         let prefix = thread_prefix(&self.peer.as_ref().unwrap().call_bases, thread);
 //         if prefix != 0 && !self.callback_space(thread, prefix, args.len())? {
+//             self.host_forget_frames();
 //             self.host_quota_error()?;
 //         }
 //     }
 //     s.values = args;
 //     s.registry = Table(self.registry);
 //     s.upvalues = self.callback_slots[&id].clone();
-//     send(
-//         Reply::Call,
-//         handle,
-//         &(self.threads.current as i64).to_le_bytes(),
-//     )?;
+//     let [levels, peak] = self.host_call_levels();
+//     let mut entry = [0; 24];
+//     for (field, value) in
+//         entry
+//             .as_chunks_mut::<8>()
+//             .0
+//             .iter_mut()
+//             .zip([self.threads.current, levels, peak])
+//     {
+//         field.copy_from_slice(&(value as i64).to_le_bytes());
+//     }
+//     send(Reply::Call, handle, &entry)?;
 //     // An unprotected lua_call starts a fresh Lua segment. Only
 //     // inspect helpers above that C caller; a pcall changes retry depth.
 //     let depth = self.debug_state.stack.len().saturating_sub(1);
@@ -3161,6 +3169,10 @@ verus! {
 // BEGIN heap_hook_row_push
 // pub(super) fn push(&mut self, f: Value) {
 //     self.stack.push(f);
+//     #[cfg(feature = "c-host")]
+//     {
+//         self.call_peak = self.call_peak.max(self.stack.len());
+//     }
 //     self.sites.push(CallSite::default());
 //     let bindings = self.initial_bindings(0);
 //     self.locals.push(super::locals::Locals::empty(bindings));

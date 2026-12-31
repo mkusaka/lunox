@@ -75,7 +75,8 @@ struct lua_State {
     unsigned char reading, yieldable_hook, hook_yielded, callback_growth;
     HookSlot updates[HOOK_SLOTS];
     atomic_int latest, pending_hooks;
-    int64_t yield_count, resume_count;
+    int64_t yield_count;
+    int32_t resume_count, levels;
     int64_t continuation;
     jmp_buf *handler;
     struct { void *data; uint32_t bytes, base_limit; } stack;
@@ -469,19 +470,20 @@ static void reserve_finalizers(lua_State *L,size_t top,int c_collection) {
     if (!transfer(L->fd,reply,sizeof(reply),1)) abort();
 }
 
-static CallFrame *enter_frame(lua_State *L,int64_t handle) {
+/* Lua and library activations also occupy a CallInfo. The callback uses
+ * the first idle record once the list covers every level. */
+static CallFrame *enter_frame(lua_State *L,int64_t handle,size_t levels) {
     CallFrame **slot=&L->frames;
-    size_t depth=1;
-    while (*slot && frame_busy(*slot)) {
-        slot=&(*slot)->next;
-        depth++;
-    }
-    if (!*slot) {
+    while (*slot && frame_busy(*slot)) slot=&(*slot)->next;
+    CallFrame **end;
+    size_t total=count_frames(L,&end);
+    while (total<levels || !*slot) {
         CallFrame *fresh=retry_resize(L,NULL,0,sizeof(*fresh));
         if (!fresh) client_oom(L);
         *fresh=(CallFrame){0};
-        *slot=fresh;
-        request(L,"framebytes",depth*sizeof(*fresh),0,NULL,0);
+        *end=fresh;
+        end=&fresh->next;
+        request(L,"framebytes",++total*sizeof(*fresh),0,NULL,0);
     }
     CallFrame *frame=*slot;
     frame->handler=L->handler;
@@ -489,7 +491,7 @@ static CallFrame *enter_frame(lua_State *L,int64_t handle) {
     return frame;
 }
 
-static void invoke(lua_State *L, int64_t handle, int resuming) {
+static void invoke(lua_State *L, int64_t handle, int resuming, const int64_t *levels) {
     if (!resuming && (handle <= 0 || (uint64_t)handle > shared(L)->count)) abort();
     jmp_buf scope;
     jmp_buf *previous = L->handler;
@@ -498,11 +500,13 @@ static void invoke(lua_State *L, int64_t handle, int resuming) {
     int previous_hook = L->yieldable_hook;
     int previous_yield = L->hook_yielded;
     L->yieldable_hook = L->hook_yielded = 0;
+    int32_t previous_levels = L->levels;
+    if (levels) L->levels=(int32_t)levels[0];
     CallFrame *volatile frame=NULL;
     volatile int result = -1;
     switch (setjmp(scope)) {
         case 0:
-            if (!resuming) frame=enter_frame(L,handle);
+            if (!resuming) frame=enter_frame(L,handle,levels ? (size_t)levels[1] : 0);
             if (resuming==-2) result=foreign_close(L,handle);
             else if (resuming<0) result=dispatch_hook(L,handle);
             else if (resuming) {
@@ -520,6 +524,7 @@ static void invoke(lua_State *L, int64_t handle, int resuming) {
     }
     if (frame) frame->handler=NULL;
     L->handler = previous;
+    L->levels = previous_levels;
     if (result == 0 && L->hook_yielded) {
         result = -2;
         L->yield_count = 0;
@@ -967,12 +972,15 @@ retry_request:
         }
         if (status == LX_CALL || (status==LX_RESUME_YIELD || status==LX_RESUME_ERROR ||
             status==LX_RESUME_HANDLER || status==LX_HOOK) || status == LX_RESUME_MEMORY) {
-            int64_t tid;
-            if(n!=8 || !transfer(L->fd,&tid,8,0) || tid<0) abort();
+            /* Calls add the active and the highest activation count. */
+            int64_t tid, levels[2];
+            if (!transfer(L->fd,&tid,8,0) || tid<0) abort();
+            if (n!=(status==LX_CALL ? 24 : 8) ||
+                (status==LX_CALL && !transfer(L->fd,levels,16,0))) abort();
             int code=status==LX_RESUME_YIELD ? LUA_YIELD : status==LX_RESUME_ERROR ? LUA_ERRRUN :
                      status==LX_RESUME_HANDLER ? LUA_ERRERR : status==LX_HOOK ? -1 :
                      status==LX_RESUME_MEMORY ? LUA_ERRMEM : 0;
-            invoke(thread_state(L,tid),value,code); continue;
+            invoke(thread_state(L,tid),value,code,status==LX_CALL ? levels : NULL); continue;
         }
         L->length = n;
         L->data = "";
@@ -993,7 +1001,9 @@ retry_request:
             return value;
         }
         if (status == LX_DONE && !strcmp(op,"resume")) {
-            if (n!=8 || !transfer(L->fd,&L->resume_count,8,0)) abort();
+            int64_t count;
+            if (n!=8 || !transfer(L->fd,&count,8,0) || count<-1 || count>INT_MAX) abort();
+            L->resume_count=(int32_t)count;
             return value;
         }
         if (status == LX_DONE && target) {
@@ -1010,7 +1020,7 @@ retry_request:
         if (status==LX_CLOSE_FILE) {
             int64_t tid;
             if (n!=8 || !transfer(L->fd,&tid,8,0) || tid<0) abort();
-            invoke(thread_state(L,tid),value,-2);
+            invoke(thread_state(L,tid),value,-2,NULL);
             continue;
         }
         if (status==LX_FILE_STATE && !n) {
@@ -1171,6 +1181,16 @@ retry_request:
             unsigned char reply[40]="linestack";
             int64_t actual=t ? t->stack.bytes : 0;
             memcpy(reply+16,&actual,8);
+            if (!transfer(L->fd,reply,sizeof(reply),1)) abort();
+            continue;
+        }
+        if (status == LX_RESERVE_FRAMES) {
+            int64_t tid;
+            if (n!=8 || !transfer(L->fd,&tid,8,0) || tid<0) abort();
+            lua_State *t=try_thread_state(L,tid);
+            unsigned char reply[40]="framecount";
+            int64_t total=t ? (int64_t)extend_frames(t,(size_t)value) : -1;
+            memcpy(reply+16,&total,8);
             if (!transfer(L->fd,reply,sizeof(reply),1)) abort();
             continue;
         }
@@ -1365,7 +1385,12 @@ retry_request:
         if (status == LX_RESERVE_FINALIZERS) {
             /* A negative request comes from Lua collectgarbage, with
              * no enclosing lua_gc to consume the sweep flag. */
+            int64_t levels;
+            if (n!=8 || !transfer(L->fd,&levels,8,0)) abort();
+            int32_t previous=L->levels;
+            L->levels=(int32_t)levels;
             reserve_finalizers(L,(size_t)(value<0 ? -value : value),value>0);
+            L->levels=previous;
             continue;
         }
         if (status == LX_NEW_THREAD && !n) {

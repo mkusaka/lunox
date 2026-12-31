@@ -100,4 +100,6 @@ pub(crate) enum Reply {
     CancelFrame = 230,
     #[cfg(target_os = "linux")]
     NumberString = 231,
+    #[cfg(target_os = "linux")]
+    ReserveFrames = 232,
 }

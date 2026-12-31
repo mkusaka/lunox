@@ -4740,6 +4740,11 @@ impl Lua {
 
     #[inline]
     fn native_at(&mut self, name: &str, args: Values, caller: Option<&gc::Mark>) -> Result<Values> {
+        // Library functions acquire a call record before any effect.
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if self.peer.as_ref().is_some_and(|peer| peer.custom_allocator) {
+            self.host_enter_frames()?;
+        }
         let results = self.native_inner(name, args, caller)?;
         #[cfg(all(feature = "c-host", target_os = "linux"))]
         self.host_native_result(name, &results)?;

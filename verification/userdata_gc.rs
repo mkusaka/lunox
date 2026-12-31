@@ -1331,6 +1331,12 @@ verus! {
 
 // BEGIN reservation_protocol
 // pub(in crate::vm) fn reserve_host_finalizers(&mut self) -> Result<bool> {
+//     if self.peer.as_ref().is_none_or(|peer| peer.gc_top.is_none()) {
+//         return Ok(true);
+//     }
+//     #[cfg(target_os = "linux")]
+//     self.host_reserve_frames()?;
+//     let [levels, _] = self.host_call_levels();
 //     let Some(peer) = &mut self.peer else {
 //         return Ok(true);
 //     };
@@ -1344,7 +1350,7 @@ verus! {
 //     send(
 //         Reply::ReserveFinalizers,
 //         if c_collection { top } else { -top },
-//         &[],
+//         &(levels as i64).to_le_bytes(),
 //     )?;
 //     let (op, stack, frames, data) = super::receive().map_err(|e| e.to_string())?;
 //     if !matches!(op.as_str(), "reserved" | "deferred")
@@ -1544,7 +1550,12 @@ verus! {
 // if (status == LX_RESERVE_FINALIZERS) {
 //     /* A negative request comes from Lua collectgarbage, with
 //      * no enclosing lua_gc to consume the sweep flag. */
+//     int64_t levels;
+//     if (n!=8 || !transfer(L->fd,&levels,8,0)) abort();
+//     int32_t previous=L->levels;
+//     L->levels=(int32_t)levels;
 //     reserve_finalizers(L,(size_t)(value<0 ? -value : value),value>0);
+//     L->levels=previous;
 //     continue;
 // }
 // END allocation_reservation_reply

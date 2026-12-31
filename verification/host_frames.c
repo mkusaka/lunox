@@ -7,7 +7,7 @@ typedef struct lua_State lua_State;
 typedef intptr_t lua_KContext;
 typedef int (*lua_KFunction)(lua_State *,int,lua_KContext);
 #include "../c-host/call_frame.h"
-struct lua_State { CallFrame *frames; };
+struct lua_State { CallFrame *frames; int32_t levels; };
 static CallFrame pool[6], fresh[2];
 static unsigned attempts, fail_at;
 static int freed[6];
@@ -36,9 +36,11 @@ static void request(lua_State *L, const char *op, int64_t bytes, int64_t b,
 }
 enum { LUA_YIELD=1 };
 #include "../c-host/shrink_frames.inc"
-static void check(unsigned n, unsigned active, unsigned parked, unsigned held) {
+static void check(unsigned n, unsigned active, unsigned levels, unsigned parked, unsigned held) {
     jmp_buf handler;
-    lua_State state={n ? pool : NULL};
+    lua_State state={n ? pool : NULL,(int32_t)levels};
+    /* Lua and library activations keep idle records in use. */
+    unsigned used=levels<active ? active : levels<n ? levels : n;
     attempts=0;
     reported=0;
     for (unsigned i=0;i<n;i++) {
@@ -56,19 +58,19 @@ static void check(unsigned n, unsigned active, unsigned parked, unsigned held) {
     recover_frames(&state,LUA_YIELD);
     assert(!reported && state.frames==(n ? pool : NULL));
     recover_frames(&state,2);
-    unsigned retained=active+(n-active+1)/2;
+    unsigned retained=used+(n-used+1)/2;
     assert(reported==(retained==n ? 0 : retained*64));
     size_t total;
     int ok=reserve_frames(&state,&total);
-    unsigned missing=retained<active+2 ? active+2-retained : 0;
+    unsigned missing=retained<used+2 ? used+2-retained : 0;
     int rejected=fail_at!=0 && fail_at<=missing;
     unsigned added=rejected ? fail_at-1 : missing;
     assert(ok==!rejected && attempts==added+(unsigned)rejected);
     assert(total==retained+added);
-    assert((total>=active+2)==ok);
+    assert((total>=used+2)==ok);
     CallFrame *next=state.frames;
     for (unsigned i=0;i<n;i++) {
-        int drop=i>=active && (i-active)%2==1;
+        int drop=i>=used && (i-used)%2==1;
         assert(freed[i]==drop);
         if (!drop) {
             assert(next==&pool[i]);
@@ -199,10 +201,12 @@ int main(void) {
     _Static_assert(FRAME_COUNT <= 6 && ACTIVE_COUNT <= FRAME_COUNT, "invalid prefix");
     __CPROVER_havoc_object(&fail_at);
     __CPROVER_assume(fail_at<=2);
-    unsigned parked,held;
+    unsigned levels,parked,held;
+    __CPROVER_havoc_object(&levels);
+    __CPROVER_assume(levels<=FRAME_COUNT+1);
     __CPROVER_havoc_object(&parked);
     __CPROVER_havoc_object(&held);
-    check(FRAME_COUNT, ACTIVE_COUNT, parked, held);
+    check(FRAME_COUNT, ACTIVE_COUNT, levels, parked, held);
 #if FRAME_COUNT==0
     int linked;
     int64_t handle;
@@ -220,11 +224,12 @@ int main(void) {
     for (fail_at=0;fail_at<=2;fail_at++)
         for (unsigned n=0;n<=6;n++)
             for (unsigned active=0;active<=n;active++)
-                for (unsigned parked=0;parked<(1u<<active);parked++)
-                    for (unsigned held=parked;;held=(held-1)&parked) {
-                        check(n,active,parked,held);
-                        if (!held) break;
-                    }
+                for (unsigned levels=0;levels<=n+1;levels++)
+                    for (unsigned parked=0;parked<(1u<<active);parked++)
+                        for (unsigned held=parked;;held=(held-1)&parked) {
+                            check(n,active,levels,parked,held);
+                            if (!held) break;
+                        }
     check_owner(1,0);
     check_owner(INT64_MAX,1);
     check_nested(1,INT64_MAX);

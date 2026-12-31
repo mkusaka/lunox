@@ -111,6 +111,8 @@ impl Lua {
         event: &str,
         line: Value,
     ) -> Result<Values> {
+        #[cfg(target_os = "linux")]
+        self.host_enter_frames()?;
         // The hook sees the interrupted frame rather than an extra
         // two-argument C call. The client consumes the event suffix.
         let mut values = vec![];
