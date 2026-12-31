@@ -9,6 +9,8 @@ use crate::lowering::{immediate, indexed_event, indexed_pair, lookup};
 use crate::places::{integer_key, key_falls_through, Place};
 use crate::{a_of, abc, b_of, branch, bx_of, c_of, cleared, delta, live, lowering, short_constant, tag, Instruction, Result, Value};
 use std::rc::Rc;
+use vstd::std_specs::hash::hash_set_inv;
+use vstd::float::FloatBitsProperties;
 use vstd::prelude::*;
 
 verus! {
@@ -307,7 +309,7 @@ pub(crate) open spec fn word(w: u32, op: u32, a: int, b: int, c: int, k: bool) -
 // The state of the emitter that the theorems observe.
 pub(crate) struct Gen {
     pub(crate) code: Seq<u32>, pub(crate) constants: Seq<Constant>, pub(crate) captured: Seq<String>,
-    pub(crate) outer: Seq<String>, pub(crate) scope: Scope, pub(crate) top: int, pub(crate) stack: int,
+    pub(crate) outer: Set<String>, pub(crate) index: Option<Pool>, pub(crate) hashed: bool, pub(crate) scope: Scope, pub(crate) top: int, pub(crate) stack: int,
 }
 
 pub(crate) enum Constant { Nil, Bool(bool), Int(i64), Float(f64), Bytes(Rc<Vec<u8>>) }
@@ -321,14 +323,16 @@ pub(crate) closed spec fn constant_value(k: Constant, l: Layout) -> Value {
     }
 }
 
-pub(crate) closed spec fn visible(outer: Seq<String>, name: Seq<char>) -> bool {
-    name == "_ENV"@ || exists |i: int| 0 <= i < outer.len() && #[trigger] outer[i]@ == name
+pub(crate) closed spec fn visible(outer: Set<String>, name: Seq<char>) -> bool {
+    name == "_ENV"@ || exists |s: String| #[trigger] outer.contains(s) && s@ == name
 }
 
 pub(crate) closed spec fn sane(g: Gen) -> bool {
     &&& forall |i: int| 0 <= i < g.scope.locals.len() ==> #[trigger] g.scope.locals[i].1 < g.top
     &&& forall |i: int| 0 <= i < g.captured.len() ==> visible(g.outer, #[trigger] g.captured[i]@)
     &&& 0 <= g.top && g.stack <= 255
+    &&& g.hashed && distinct(g.constants)
+    &&& match g.index { Some(m) => g.constants.len() >= 8 && indexes(m, g.constants), None => true }
 }
 
 pub(crate) closed spec fn prefix<T>(a: Seq<T>, b: Seq<T>) -> bool {
@@ -779,7 +783,8 @@ proof fn grown(a: Gen, b: Gen, c: Gen)
 
 proof fn kept(a: Gen, b: Gen)
     requires
-        sane(a), prefix(a.code, b.code), prefix(a.constants, b.constants), a.captured == b.captured, a.outer == b.outer,
+        sane(a), prefix(a.code, b.code), a.constants == b.constants, a.index == b.index, a.hashed == b.hashed,
+        a.captured == b.captured, a.outer == b.outer,
         a.scope == b.scope, a.top == b.top, a.stack <= b.stack <= 255,
     ensures grows(a, b),
 {
@@ -2743,71 +2748,41 @@ fn folded_number(expr: &Expr) -> (out: Option<Constant>)
 }
 
 verus! {
-// The emitter as the shared functions see it.
-pub(crate) enum Op {
-    Move, Loadi, Loadf, Loadnil, Loadtrue, Loadfalse, Getupval, Gettabup, Gettable, Geti, Getfield,
-    Unm, Bnot, Not, Len, Concat, Test, Testset, Setupval, Settabup, Settable, Seti, Setfield, Tbc,
-}
-
-impl Op {
-    pub(crate) closed spec fn number(self) -> u32 {
-        match self {
-            Op::Move => 0, Op::Loadi => 1, Op::Loadf => 2, Op::Loadfalse => 5, Op::Loadtrue => 7, Op::Loadnil => 8,
-            Op::Getupval => 9, Op::Gettabup => 11, Op::Gettable => 12, Op::Geti => 13, Op::Getfield => 14,
-            Op::Unm => 49, Op::Bnot => 50, Op::Not => 51, Op::Len => 52, Op::Concat => 53,
-            Op::Test => 66, Op::Testset => 67,
-            Op::Setupval => 10, Op::Settabup => 15, Op::Settable => 16, Op::Seti => 17, Op::Setfield => 18, Op::Tbc => 55,
-        }
-    }
-
-    fn code(self) -> (n: u8)
-        ensures n == self.number(), n < 128,
-    {
-        match self {
-            Op::Move => 0, Op::Loadi => 1, Op::Loadf => 2, Op::Loadfalse => 5, Op::Loadtrue => 7, Op::Loadnil => 8,
-            Op::Getupval => 9, Op::Gettabup => 11, Op::Gettable => 12, Op::Geti => 13, Op::Getfield => 14,
-            Op::Unm => 49, Op::Bnot => 50, Op::Not => 51, Op::Len => 52, Op::Concat => 53,
-            Op::Test => 66, Op::Testset => 67,
-            Op::Setupval => 10, Op::Settabup => 15, Op::Settable => 16, Op::Seti => 17, Op::Setfield => 18, Op::Tbc => 55,
-        }
-    }
-}
-
-pub(crate) struct Generator<'a> {
-    code: Vec<u32>, constants: Vec<Constant>, captured: Vec<String>, outer: Vec<String>,
-    locals: Vec<(String, usize)>, vararg: Option<String>, fixed: usize, top: usize, stack: u8, line: &'a u32,
-    inside_closing_scope: bool,
-}
-
-impl View for Generator<'_> {
-    type V = Gen;
-
-    closed spec fn view(&self) -> Gen {
-        Gen {
-            code: self.code@, constants: self.constants@, captured: self.captured@, outer: self.outer@,
-            scope: Scope {
-                locals: self.locals@,
-                vararg: match self.vararg { Some(name) => Some(name@), None => None },
-                fixed: self.fixed as int,
-            },
-            top: self.top as int, stack: self.stack as int,
-        }
-    }
-}
-
 pub(crate) closed spec fn emitted(a: Gen, b: Gen, op: u32, x: int, y: int, z: int, k: bool) -> bool {
     pushed(a, b, b.code.last()) && word(b.code.last(), op, x, y, z, k)
 }
 
-pub(crate) closed spec fn same_constant(k: Constant, v: Constant) -> bool {
-    match (k, v) {
-        (Constant::Nil, Constant::Nil) => true,
-        (Constant::Bool(a), Constant::Bool(b)) => a == b,
-        (Constant::Int(a), Constant::Int(b)) => a == b,
-        (Constant::Float(_), Constant::Float(_)) => true,
-        (Constant::Bytes(a), Constant::Bytes(b)) => a@ == b@,
-        _ => false,
+// Literals are equal when these are. Floats compare by their bits.
+pub(crate) enum Key { Nil, Bool(bool), Int(i64), Float(u64), Bytes(Seq<u8>) }
+
+pub(crate) type Pool = spec_fn(Key) -> Option<usize>;
+
+pub(crate) closed spec fn constant_key(k: Constant) -> Key {
+    match k {
+        Constant::Nil => Key::Nil,
+        Constant::Bool(b) => Key::Bool(b),
+        Constant::Int(i) => Key::Int(i),
+        Constant::Float(n) => Key::Float(n.to_bits_spec()),
+        Constant::Bytes(b) => Key::Bytes(b@),
     }
+}
+
+pub(crate) closed spec fn same_constant(k: Constant, v: Constant) -> bool { constant_key(k) == constant_key(v) }
+
+pub(crate) closed spec fn fresh(pool: Seq<Constant>, k: Key) -> bool {
+    forall |i: int| 0 <= i < pool.len() ==> constant_key(#[trigger] pool[i]) != k
+}
+
+// One index per literal.
+pub(crate) closed spec fn distinct(pool: Seq<Constant>) -> bool {
+    forall |i: int, j: int| 0 <= i < j < pool.len() ==>
+        constant_key(#[trigger] pool[i]) != constant_key(#[trigger] pool[j])
+}
+
+pub(crate) closed spec fn indexes(m: Pool, pool: Seq<Constant>) -> bool {
+    &&& forall |i: int| 0 <= i < pool.len() ==> m(constant_key(#[trigger] pool[i])) == Some(i as usize)
+    &&& forall |k: Key| (#[trigger] m(k)).is_some() ==>
+        m(k).unwrap() < pool.len() && constant_key(pool[m(k).unwrap() as int]) == k
 }
 
 // The first entry with this name.
@@ -2841,296 +2816,29 @@ pub(crate) closed spec fn index_load(a: Gen, b: Gen, dest: int, index: int) -> b
     }
 }
 
-impl Generator<'_> {
-    fn position(&self) -> (n: usize) ensures n == self@.code.len() { self.code.len() }
+impl View for Generator<'_> {
+    type V = Gen;
 
-    fn push(&mut self, w: u32)
-        requires sane(old(self)@),
-        ensures pushed(old(self)@, final(self)@, w), final(self)@ == (Gen { code: old(self)@.code.push(w), ..old(self)@ }),
-    { self.code.push(w); }
-
-    fn emit_k(&mut self, op: Op, a: usize, b: usize, c: usize, k: bool) -> (out: Result<()>)
-        requires sane(old(self)@),
-        ensures
-            out.is_ok() ==> emitted(old(self)@, final(self)@, op.number(), a as int, b as int, c as int, k),
-            final(self)@.constants == old(self)@.constants,
-    {
-        let (a, b, c) = (byte(a)?, byte(b)?, byte(c)?);
-        let w = crate::abc::encode(op.code(), a, b, c, k);
-        self.push(w);
-        Ok(())
-    }
-
-    fn emit(&mut self, op: Op, a: usize, b: usize, c: usize) -> (out: Result<()>)
-        requires sane(old(self)@),
-        ensures
-            out.is_ok() ==> emitted(old(self)@, final(self)@, op.number(), a as int, b as int, c as int, false),
-            final(self)@.constants == old(self)@.constants,
-    { self.emit_k(op, a, b, c, false) }
-
-    fn emit_bx(&mut self, op: Op, dest: usize, index: usize) -> (out: Result<()>)
-        requires sane(old(self)@),
-        ensures out.is_ok() ==> ({
-            let w = final(self)@.code.last();
-            pushed(old(self)@, final(self)@, w) && tag(w) == op.number() && a_of(w) == dest && bx_of(w) == index
-        }),
-    {
-        match crate::loop_words::bx_word(op.code() as u32, byte(dest)?, index) {
-            Some(w) => { self.push(w); Ok(()) }
-            None => Err(()),
-        }
-    }
-
-    fn emit_boolean(&mut self, dest: usize) -> (out: Result<()>)
-        requires sane(old(self)@),
-        ensures out.is_ok() ==> boolean_tail(old(self)@, final(self)@, dest as int),
-    {
-        let words = crate::branch::boolean_words(byte(dest)?);
-        self.push(words[0]);
-        self.push(words[1]);
-        self.push(words[2]);
-        Ok(())
-    }
-
-    fn reserve_jump(&mut self) -> (out: Result<usize>)
-        requires sane(old(self)@),
-        ensures out.is_ok() ==> out.unwrap() == old(self)@.code.len()
-            && pushed(old(self)@, final(self)@, final(self)@.code.last()) && tag(final(self)@.code.last()) == 56,
-    {
-        let pc = self.code.len();
-        let w = crate::abc::encode(56, 0, 0, 0, false);
-        self.push(w);
-        Ok(pc)
-    }
-
-    fn patch(&mut self, pc: usize) -> (out: Result<()>)
-        requires sane(old(self)@), pc < old(self)@.code.len(),
-        ensures out.is_ok() ==> patched(old(self)@, final(self)@, pc as int),
-    {
-        match crate::branch::jump_word(pc, self.code.len()) {
-            Some(w) => { self.code[pc] = w; Ok(()) }
-            None => Err(()),
-        }
-    }
-
-    fn local(&self, name: &str) -> (out: Option<usize>)
-        ensures out == slot(name@, self@.scope),
-    { lowering::local_slot(&self.locals, name) }
-
-    fn hidden_table(&self, table: &Expr) -> (out: bool)
-        ensures out == hidden(*table, self@.scope),
-    {
-        match (table, &self.vararg) {
-            (Expr::Var(name), Some(vararg)) => name.as_str() == vararg.as_str() && match self.local(name.as_str()) {
-                Some(reg) => reg == self.fixed,
-                None => false,
+    closed spec fn view(&self) -> Gen {
+        Gen {
+            code: self.proto.code@, constants: self.proto.constants@, captured: self.captured@, outer: self.outer@,
+            index: match self.literals { Some(m) => Some(m@), None => None },
+            hashed: hash_set_inv(&self.outer),
+            scope: Scope {
+                locals: self.locals@,
+                vararg: match self.indexed_vararg { Some(name) => Some(name@), None => None },
+                fixed: self.proto.num_params as int,
             },
-            _ => false,
+            top: self.top as int, stack: self.proto.max_stack as int,
         }
-    }
-
-    fn upvalue(&mut self, name: &str) -> (out: Option<usize>)
-        requires sane(old(self)@),
-        ensures extended(old(self)@, final(self)@), match out {
-            Some(id) => captures(final(self)@, name@, id as int),
-            None => !visible(old(self)@.outer, name@),
-        },
-    {
-        let mut i = 0;
-        while i < self.captured.len()
-            invariant i <= self.captured.len(), self@ == old(self)@, sane(self@),
-                forall |j: int| 0 <= j < i ==> #[trigger] self.captured[j]@ != name@,
-            decreases self.captured.len() - i,
-        {
-            if self.captured[i].as_str() == name {
-                proof { same(self@); }
-                return Some(i);
-            }
-            i += 1;
-        }
-        let mut found = name == "_ENV";
-        let mut j = 0;
-        while !found && j < self.outer.len()
-            invariant j <= self.outer.len(), self@ == old(self)@, sane(self@), i == self.captured.len(),
-                forall |j: int| 0 <= j < i ==> #[trigger] self.captured[j]@ != name@,
-                found ==> visible(self@.outer, name@),
-                !found ==> name@ != "_ENV"@ && forall |k: int| 0 <= k < j ==> #[trigger] self.outer[k]@ != name@,
-            decreases self.outer.len() - j, if found { 0int } else { 1int },
-        {
-            if self.outer[j].as_str() == name {
-                found = true;
-                assert(self@.outer[j as int]@ == name@);
-            } else { j += 1; }
-        }
-        if !found { return None; }
-        self.captured.push(name.to_owned());
-        Some(i)
-    }
-
-    fn constant(&mut self, value: Constant) -> (index: usize)
-        requires sane(old(self)@),
-        ensures extended(old(self)@, final(self)@), index < final(self)@.constants.len(),
-            same_constant(final(self)@.constants[index as int], value),
-    {
-        let index = self.constants.len();
-        self.constants.push(value);
-        proof { kept(old(self)@, self@); }
-        index
-    }
-
-    fn name_constant(&mut self, name: &str) -> (index: usize)
-        requires sane(old(self)@),
-        ensures extended(old(self)@, final(self)@), index < final(self)@.constants.len(),
-            final(self)@.constants[index as int] is Bytes,
-            final(self)@.constants[index as int]->Bytes_0@ == vstd::utf8::encode_utf8(name@),
-    {
-        let bytes = name.as_bytes();
-        let mut copy = Vec::new();
-        let mut i = 0;
-        while i < bytes.len()
-            invariant i <= bytes.len(), copy@ == bytes@.take(i as int),
-            decreases bytes.len() - i,
-        {
-            copy.push(bytes[i]);
-            i += 1;
-            assert(bytes@.take(i as int) =~= bytes@.take(i - 1).push(bytes@[i - 1]));
-        }
-        assert(copy@ =~= bytes@);
-        self.constant(Constant::Bytes(Rc::new(copy)))
-    }
-
-    fn register(&mut self, dest: usize) -> (out: Result<()>)
-        requires sane(old(self)@),
-        ensures out.is_ok() ==> extended(old(self)@, final(self)@) && dest < 255 && dest < final(self)@.stack
-            && final(self)@.constants == old(self)@.constants && final(self)@.captured == old(self)@.captured,
-    {
-        match crate::frame_size(self.stack, dest) {
-            Some(n) => { self.stack = n; Ok(()) }
-            None => Err(()),
-        }
-    }
-
-    fn load_index(&mut self, dest: usize, index: usize) -> (out: Result<()>)
-        requires sane(old(self)@),
-        ensures out.is_ok() ==> index_load(old(self)@, final(self)@, dest as int, index as int),
-    {
-        match crate::constants::constant_words(dest, index) {
-            Some((load, extra)) => {
-                self.push(load.0);
-                if let Some(extra) = extra { self.push(extra.0); }
-                Ok(())
-            }
-            None => Err(()),
-        }
-    }
-
-    fn register_math(&mut self, event: usize, dest: usize, lhs: usize, rhs: usize) -> (out: Result<()>)
-        requires sane(old(self)@),
-        ensures out.is_ok() ==> 6 <= event <= 17 && dest <= 255 && lhs <= 255 && rhs <= 255
-            && later(0, old(self)@, final(self)@)
-            && final(self)@.code == old(self)@.code
-                .push(lowering::packed((event + 28) as u32, dest as u8, lhs as u8, rhs as u8))
-                .push(lowering::packed(46, lhs as u8, rhs as u8, event as u8)),
-    {
-        if self.code.len() > usize::MAX - 2 { return Err(()); }
-        let (dest, lhs, rhs) = (byte(dest)?, byte(lhs)?, byte(rhs)?);
-        if !lowering::emit_register(&mut self.code, event, dest, lhs, rhs) { return Err(()); }
-        proof { kept(old(self)@, self@); }
-        Ok(())
-    }
-
-    fn emit_immediate(&mut self, i: lowering::Immediate, dest: usize, reg: usize) -> (out: Result<()>)
-        requires sane(old(self)@),
-        ensures out.is_ok() ==> dest <= 255 && reg <= 255 && later(0, old(self)@, final(self)@)
-            && final(self)@.code == lowering::emitted(old(self)@.code, i, dest as u8, reg as u8),
-    {
-        if self.code.len() > usize::MAX - 2 { return Err(()); }
-        let (dest, reg) = (byte(dest)?, byte(reg)?);
-        proof { lowering::emitted_words(self.code@, i, dest, reg); }
-        lowering::emit_immediate(&mut self.code, i, dest, reg);
-        proof { kept(old(self)@, self@); }
-        Ok(())
-    }
-
-    // Only the field A of the pending result changes, after from.
-    fn retarget(&mut self, from: usize, first: usize, second: usize) -> (out: Result<()>)
-        requires sane(old(self)@),
-        ensures out.is_ok() ==> later(0, Gen { code: old(self)@.code.take(from as int), ..old(self)@ }, final(self)@)
-            && from <= old(self)@.code.len(),
-    { Err(()) }
-
-    // Debug slots do not change the trace.
-    fn begin_locals(&mut self) ensures final(self)@ == old(self)@ {}
-
-    // Line records do not change the trace.
-    fn move_to_line(&mut self, line: u32) ensures final(self)@ == old(self)@ {}
-
-    // Not modeled: these only promise to append code in the same scope.
-    fn varargs(&mut self, dest: usize, count: usize) -> (out: Result<()>)
-        requires sane(old(self)@), ensures out.is_ok() ==> grows(old(self)@, final(self)@), { Ok(()) }
-    fn multiple(&mut self, expr: &Expr, base: usize, count: usize) -> (out: Result<bool>)
-        requires sane(old(self)@),
-        ensures out.is_ok() ==> if out.unwrap() {
-            grows(old(self)@, final(self)@) && (*expr is Call || *expr is Method || *expr is Vararg)
-        } else { final(self)@ == old(self)@ },
-    {
-        match expr {
-            Expr::Call(..) | Expr::Method(..) => self.call(expr, base, count)?,
-            Expr::Vararg => {
-                self.register(base)?;
-                let ghost framed = self@;
-                self.varargs(base, count)?;
-                proof { grown(old(self)@, framed, self@); }
-            }
-            _ => { return Ok(false); }
-        }
-        Ok(true)
-    }
-    fn emit_vararg_lookup(&mut self, dest: usize) -> (out: Result<()>)
-        requires sane(old(self)@), ensures out.is_ok() ==> grows(old(self)@, final(self)@), { Ok(()) }
-    fn constructor(&mut self, fields: &Vec<(Option<Expr>, Expr)>, dest: usize) -> (out: Result<()>)
-        requires sane(old(self)@), ensures out.is_ok() ==> grows(old(self)@, final(self)@), { Ok(()) }
-    fn concat(&mut self, parts: &Vec<Expr>, dest: usize) -> (out: Result<()>)
-        requires sane(old(self)@), ensures out.is_ok() ==> grows(old(self)@, final(self)@), { Ok(()) }
-    fn call(&mut self, expr: &Expr, base: usize, count: usize) -> (out: Result<()>)
-        requires sane(old(self)@), ensures out.is_ok() ==> grows(old(self)@, final(self)@), { Ok(()) }
-    fn closure(&mut self, params: &Vec<String>, vararg: &Option<String>, body: &Block, info: &FunctionLines, dest: usize)
-        -> (out: Result<()>)
-        requires sane(old(self)@), ensures out.is_ok() ==> grows(old(self)@, final(self)@), { Ok(()) }
-}
-
-fn byte(n: usize) -> (out: Result<u8>)
-    ensures out.is_ok() ==> out.unwrap() == n,
-{ if n <= 255 { Ok(n as u8) } else { Err(()) } }
-
-fn failure<T>(message: &str) -> (out: Result<T>) ensures out.is_err() { Err(()) }
-
-fn small_load(value: &Constant) -> (out: Option<(Op, usize)>)
-    ensures match (*value, out) {
-        (Constant::Int(n), Some((op, biased))) => op is Loadi && biased == n + 65535,
-        (Constant::Float(_), _) | (_, None) => true,
-        _ => false,
-    },
-{
-    match value {
-        Constant::Int(n) => if -65535 <= *n && *n <= 65536 { Some((Op::Loadi, (*n + 65535) as usize)) } else { None },
-        _ => None,
     }
 }
 
-fn small_number(value: &Constant) -> (out: Option<(i64, bool)>)
-    ensures match (*value, out) {
-        (Constant::Int(i), Some((n, float))) => n == i && !float && -127 <= n <= 128,
-        (Constant::Float(_), _) | (_, None) => true,
-        _ => false,
-    },
-{
-    match value {
-        Constant::Int(n) => if -127 <= *n && *n <= 128 { Some((*n, false)) } else { None },
-        _ => None,
-    }
 }
-}
+
+#[path = "emitter.rs"]
+mod emitter;
+pub(crate) use emitter::*;
 
 #[path = "../../src/kernels/expression.rs"]
 mod kernels;

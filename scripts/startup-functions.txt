@@ -211,10 +211,10 @@ lunox::chunk::decode
 lunox::chunk::encode::<false>
 lunox::chunk::executable
 lunox::chunk::validate
-lunox::codegen::byte
 lunox::compiler::binding_power
 lunox::compiler::parse_runtime
 lunox::compiler::script_body
+lunox::kernels::emitter::byte
 lunox::kernels::environment::add_name
 lunox::kernels::expression::expression
 lunox::kernels::expression::fallthrough_operand

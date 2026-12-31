@@ -159,4 +159,4 @@ fn call(regs:Vec<Value>,a:u8,b:u8,c:u8,slots:Vec<Value>,
 }
 
 #[path = "upvalues.rs"]
-mod upvalues;
+pub(crate) mod upvalues;

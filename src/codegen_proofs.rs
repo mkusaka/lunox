@@ -1,6 +1,9 @@
 //! Production encoding and frame arithmetic, independent of Vec allocation,
 //! constant interning, and the semantics of the source being compiled.
 use super::*;
+use crate::kernels::constants::constant_words;
+use crate::kernels::emitter::{literal, same_literal};
+use crate::kernels::operands::frame_size;
 
 #[kani::proof]
 fn constants_use_exactly_the_available_operand_bits() {
@@ -82,16 +85,16 @@ fn scalar_literal_keys_preserve_type_and_payload() {
     );
     assert!(!same_literal(&f, &Constant::Int(integer)));
     assert!(matches!(
-        Literal::from(&Constant::Float(f64::from_bits(bits))),
+        literal(&Constant::Float(f64::from_bits(bits))),
         Literal::Float(value) if value == bits
     ));
     assert!(matches!(
-        Literal::from(&Constant::Int(integer)),
+        literal(&Constant::Int(integer)),
         Literal::Int(value) if value == integer
     ));
     assert!(matches!(
-        Literal::from(&Constant::Bool(boolean)),
+        literal(&Constant::Bool(boolean)),
         Literal::Bool(value) if value == boolean
     ));
-    assert!(matches!(Literal::from(&Constant::Nil), Literal::Nil));
+    assert!(matches!(literal(&Constant::Nil), Literal::Nil));
 }
