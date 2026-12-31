@@ -1,7 +1,7 @@
 //! Cooperative suspension of register frames. No replay or host threads.
 use super::bytevm::{ByteExit, Frame, Step};
 use super::gmatch::{SubstitutionFrame, SubstitutionStep};
-use super::{HashMap, Lua, Rc, Result, Slot, Value, Values, bytes, locals::Bindings};
+use super::{DeferredMap, Lua, Rc, Result, Slot, Value, Values, bytes, locals::Bindings};
 
 enum Activation {
     Pairs(PairsSlots),
@@ -246,15 +246,15 @@ impl FailedCallback {
 pub(super) struct Threads {
     pub(super) current: usize,
     pub(super) overflow_handler: Option<usize>,
-    debug: HashMap<usize, super::debug::DebugState>,
+    debug: DeferredMap<usize, super::debug::DebugState>,
     self_close: Option<usize>,
     pub(super) yield_depth: Option<usize>,
     next: usize,
-    states: HashMap<usize, State>,
-    wrappers: HashMap<usize, usize>,
+    states: DeferredMap<usize, State>,
+    wrappers: DeferredMap<usize, usize>,
     // Host API slots are separate from the private register frames. xmove
     // and resume transfer only the explicitly exposed suffix.
-    test_slots: HashMap<usize, Values>,
+    test_slots: DeferredMap<usize, Values>,
     // Reentrant lua_callk runs until return, error, or its first yield.
     // At a yield, splice the suspended callee above the C continuation.
     #[cfg(feature = "c-host")]
@@ -270,7 +270,7 @@ pub(super) struct Threads {
     // Slots below a resumed function are hidden while its activation
     // is suspended. They still belong to the coroutine and are GC roots.
     #[cfg(feature = "c-host")]
-    peer_prefix: HashMap<usize, Values>,
+    peer_prefix: DeferredMap<usize, Values>,
     pub(super) api_request: Option<(Option<Value>, Box<super::test_api::ApiContinuation>)>,
 }
 
