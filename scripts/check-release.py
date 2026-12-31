@@ -22,7 +22,7 @@ REQUIRED = [
 # Retire an entry with its implementation and verification evidence.
 OPEN = {
     "in-process-abi": [
-        "Unnamed temporaries of Lua frames retained by a failed loader",
+        "Unwritten registers of the innermost Lua frame after an unprotected loader failure",
         "Allocation refusal in the parser, C call hooks on Lua functions and plain Lua recursion",
     ],
     "vm-refinement": [

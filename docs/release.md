@@ -294,7 +294,7 @@ work found is larger than its row.
 
 | OPEN entry | Known remaining work | Closing evidence |
 | --- | --- | --- |
-| Temporaries of retained Lua frames | `loader_matrix.lua` skips unnamed `(temporary)` slots of Lua frames, which Lunox can report as nil | The 480 cases match with those slots included |
+| Unwritten registers of a failed frame | In 96 of the 480 `loader_matrix.lua` cases, Lua shows values of the previous finished call where Lunox reads nil. Table and key registers of an indexed upvalue are also swapped | The 480 cases match without the `stale` exclusion |
 | Allocation refusal | The three differences listed in [c-host.md](c-host.md#operating-limits) | The `alloc_test.inc` table matches without normalizing the parser, hook and recursion rows |
 | Source and compiler refinement | Two execution paths, each needing its own semantics | One stated theorem per lowering rule, or removal of the duplicate path |
 | Register dispatch composition | Metamethod calls, effects and errors after a primitive fails | The register simulation covers all 85 tags including the calling cases |
