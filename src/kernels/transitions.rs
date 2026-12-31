@@ -76,9 +76,7 @@ pub(crate) fn publish(
     match outcome {
         Ok((values, true)) => (State::Suspended(stack), Ok(values)),
         Ok((values, false)) => (State::Dead, Ok(values)),
-        Err((error, kind)) => {
-            (State::Failed(stack, error.clone(), kind), Err(error))
-        }
+        Err((error, kind)) => (State::Failed(stack, error.clone(), kind), Err(error)),
     }
 }
 

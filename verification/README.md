@@ -3288,8 +3288,17 @@ the depth and the stack, that a returning or catching protected call keeps
 starts balanced, and that an empty stack is back at its floor. The upper
 bound is not an equality because a yield leaves stale charges on frames.
 `boundary_catches` truncates where the runtime pops one frame at a time
-through `unwind_step`. The push sites of protected and `pairs` calls and the
-`depth += 1` beside them are assumed.
+through `unwind_step`. `depth_trace` runs any sequence of frame entry, metamethod call and return,
+protected call, its return and a caught error on one stack, keeping
+`balanced`, so the depth is the floor whenever no frame remains. It does not
+show that a catch returns to the depth the protected call started at, only the
+bound. It leaves out `pairs`, synchronous substitution, yields and close
+methods, and `boundary_catches` is the branch without `coroutine_resume`,
+which assigns the floor.
+
+The push sites of protected and `pairs` calls, the `depth += 1` beside them
+and, for the runtime, `floor <= depth`, the substitution count and the
+absence of overflow that the kernels require are assumed.
 
 ### Progress
 

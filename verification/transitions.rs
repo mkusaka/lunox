@@ -486,12 +486,17 @@ proof fn total_uncharged(s: Seq<Activation>, n: int)
     }
 }
 
-// Enter and leave of one native level by a metamethod call on the frame on
-// top, then the callee's return.
-fn call_and_return(stack: &mut Stack, depth: &mut usize, floor: usize)
+// A metamethod call on the frame on top takes one native level, and the
+// callee's return gives it back.
+fn frame_calls(stack: &mut Stack, depth: &mut usize, floor: usize)
     requires old(stack)@.len() > 0, old(stack)@.last() is Lua, !old(stack)@.last()->Lua_0.native_dispatch,
         balanced(*old(depth) as int, floor as int, old(stack)@), *old(depth) < usize::MAX,
-    ensures final(stack)@ == old(stack)@, *final(depth) == *old(depth),
+    ensures final(stack)@.len() == old(stack)@.len(), final(stack)@.drop_last() == old(stack)@.drop_last(),
+        final(stack)@.last() is Lua, final(stack)@.last()->Lua_0.native_dispatch,
+        final(stack)@.last()->Lua_0.closers == old(stack)@.last()->Lua_0.closers,
+        final(stack)@.last()->Lua_0.closing == old(stack)@.last()->Lua_0.closing,
+        *final(depth) == *old(depth) + 1,
+        balanced(*final(depth) as int, floor as int, final(stack)@),
 {
     let ghost whole = stack@;
     let Some(Activation::Lua(mut frame)) = stack.pop() else { return; };
@@ -501,12 +506,149 @@ fn call_and_return(stack: &mut Stack, depth: &mut usize, floor: usize)
         total_split(whole);
         total_split(stack@);
         assert(stack@.drop_last() =~= whole.drop_last());
-        assert(balanced(*depth as int, floor as int, stack@));
     }
+}
+
+fn frame_returns(stack: &mut Stack, depth: &mut usize, floor: usize)
+    requires old(stack)@.len() > 0, old(stack)@.last() is Lua,
+        balanced(*old(depth) as int, floor as int, old(stack)@),
+    ensures final(stack)@.len() == old(stack)@.len(), final(stack)@.drop_last() == old(stack)@.drop_last(),
+        final(stack)@.last() is Lua, !final(stack)@.last()->Lua_0.native_dispatch,
+        final(stack)@.last()->Lua_0.closers == old(stack)@.last()->Lua_0.closers,
+        final(stack)@.last()->Lua_0.closing == old(stack)@.last()->Lua_0.closing,
+        *final(depth) == repaid(*old(depth) as int, floor as int, old(stack)@.last()->Lua_0.native_dispatch),
+        balanced(*final(depth) as int, floor as int, final(stack)@),
+{
+    let ghost whole = stack@;
     let Some(Activation::Lua(mut frame)) = stack.pop() else { return; };
     repay_call(depth, floor, &mut frame.native_dispatch);
     stack.push(Activation::Lua(frame));
-    assert(stack@ =~= whole);
+    proof {
+        total_split(whole);
+        total_split(stack@);
+        assert(stack@.drop_last() =~= whole.drop_last());
+    }
+}
+
+// One call and its return restore the depth and the stack's shape.
+fn call_and_return(stack: &mut Stack, depth: &mut usize, floor: usize)
+    requires old(stack)@.len() > 0, old(stack)@.last() is Lua, !old(stack)@.last()->Lua_0.native_dispatch,
+        balanced(*old(depth) as int, floor as int, old(stack)@), *old(depth) < usize::MAX,
+    ensures final(stack)@.len() == old(stack)@.len(), final(stack)@.drop_last() == old(stack)@.drop_last(),
+        *final(depth) == *old(depth),
+{
+    frame_calls(stack, depth, floor);
+    frame_returns(stack, depth, floor);
+}
+
+// ---- Any sequence of charging steps ----
+
+#[derive(Clone,Copy)]
+enum Move { Enter, Call, Return, Protect, Leave, Catch }
+
+// The synchronous substitution count is left out.
+spec fn unsubstituted(s: Seq<Activation>) -> bool {
+    forall |i: int| 0 <= i < s.len() && #[trigger] s[i] is Substitution ==> !s[i]->Substitution_0.charged
+}
+proof fn no_substitutions(s: Seq<Activation>)
+    requires unsubstituted(s),
+    ensures substitutions(s) == 0,
+    decreases s.len(),
+{
+    if s.len() > 0 {
+        assert(unsubstituted(s.drop_last()));
+        no_substitutions(s.drop_last());
+        assert(s.last() == s[s.len() - 1]);
+    }
+}
+
+// Frame entry, metamethod call and return, protected call, its return and a
+// caught error, in any order. Steps that do not apply are skipped. The depth
+// stays balanced, so it is the floor again whenever no frame remains.
+fn depth_trace(stack: &mut Stack, depth: &mut usize, floor: usize, moves: &Vec<Move>)
+    requires balanced(*old(depth) as int, floor as int, old(stack)@), unsubstituted(old(stack)@),
+    ensures balanced(*final(depth) as int, floor as int, final(stack)@),
+        final(stack)@.len() == 0 ==> *final(depth) == floor,
+{
+    let mut i = 0;
+    let mut sync = 0;
+    while i < moves.len()
+        invariant i <= moves.len(), balanced(*depth as int, floor as int, stack@), unsubstituted(stack@),
+        decreases moves.len() - i,
+    {
+        let ghost before = stack@;
+        let len = stack.len();
+        match moves[i] {
+            Move::Enter => {
+                stack.push(Activation::Lua(Frame { closers: Vec::new(), native_dispatch: false, closing: false }));
+                proof { total_split(stack@); assert(stack@.drop_last() =~= before); }
+            }
+            Move::Call => {
+                if len > 0 && *depth < usize::MAX {
+                    if matches!(&stack[len - 1], Activation::Lua(f) if !f.native_dispatch) {
+                        frame_calls(stack, depth, floor);
+                        proof { assert forall |j: int| 0 <= j < stack@.len() && #[trigger] stack@[j] is Substitution
+                            implies !stack@[j]->Substitution_0.charged by {
+                            assert(stack@.drop_last()[j] == before.drop_last()[j]);
+                        } }
+                    }
+                }
+            }
+            Move::Return => {
+                if len > 0 && matches!(&stack[len - 1], Activation::Lua(_)) {
+                    frame_returns(stack, depth, floor);
+                    proof { assert forall |j: int| 0 <= j < stack@.len() && #[trigger] stack@[j] is Substitution
+                        implies !stack@[j]->Substitution_0.charged by {
+                        assert(stack@.drop_last()[j] == before.drop_last()[j]);
+                    } }
+                }
+            }
+            Move::Protect => {
+                if *depth < usize::MAX {
+                    *depth += 1;
+                    stack.push(Activation::Protected(None, None));
+                    proof { total_split(stack@); assert(stack@.drop_last() =~= before); }
+                }
+            }
+            Move::Leave => {
+                if len > 0 && matches!(&stack[len - 1], Activation::Protected(_, _)) {
+                    boundary_returns(stack, depth, floor);
+                }
+            }
+            Move::Catch => {
+                if let Some((index, _)) = protected_boundary(stack) {
+                    proof {
+                        boundary_is_innermost(before, before.len());
+                        assert(unsubstituted(before.skip(index + 1))) by {
+                            assert forall |j: int| 0 <= j < before.skip(index + 1).len()
+                                && #[trigger] before.skip(index + 1)[j] is Substitution
+                                implies !before.skip(index + 1)[j]->Substitution_0.charged by {
+                                assert(before.skip(index + 1)[j] == before[index + 1 + j]);
+                            }
+                        }
+                        no_substitutions(before.skip(index + 1));
+                    }
+                    boundary_catches(stack, index, depth, floor, &mut sync);
+                }
+            }
+        }
+        i += 1;
+    }
+}
+proof fn boundary_is_innermost(s: Seq<Activation>, n: nat)
+    requires n <= s.len(), s.len() <= usize::MAX,
+    ensures boundary(s, n) is Some ==> {
+        let found = boundary(s, n)->0;
+        let index = found.0 as int;
+        &&& index < n && s[index] is Protected
+        &&& forall |j: int| index < j < n ==> !(#[trigger] s[j] is Protected)
+    },
+    decreases n,
+{
+    if n > 0 {
+        boundary_is_innermost(s, (n - 1) as nat);
+        assert(((n - 1) as usize) as int == n - 1);
+    }
 }
 
 // A protected call that returns leaves once and gives its level back.
