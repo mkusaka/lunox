@@ -1305,6 +1305,149 @@ proof fn left_block(a: Gen, inner: Gen, closed: Gen, b: Gen, body: Block)
     }
 }
 
+// What a while loop does when it ends within n tests.
+pub(crate) closed spec fn iterated(test: Expr, body: Block, g: Scope, n: nat, x: Ctx, s: Store) -> Option<Store>
+    decreases n,
+{
+    if n == 0 { None } else {
+        match meaning(test, g)(x, s) {
+            None => None,
+            Some(out) => if !live(out.0) { Some(s) } else {
+                match block_meaning(body, g)(x, s) {
+                    Some(t) => iterated(test, body, g, (n - 1) as nat, x, t),
+                    None => None,
+                }
+            },
+        }
+    }
+}
+
+pub(crate) closed spec fn looped(test: Expr, body: Block, g: Scope, n: nat) -> Act {
+    |x: Ctx, s: Store| iterated(test, body, g, n, x, s)
+}
+
+// The parts of the finished loop: the test, unless literally true, the
+// body and the jump back.
+pub(crate) closed spec fn loop_parts(a: Gen, t: Gen, h: Gen, f: Gen, test: Expr, body: Block) -> bool {
+    let n = h.code.len() as int;
+    &&& grows(a, t) && grows(t, h) && runs(t, h, block_meaning(body, a.scope)) && grows(a, f)
+    &&& f.constants == h.constants && f.captured == h.captured && f.outer == h.outer && f.stack == h.stack
+    &&& f.code.len() == n + 1 && tag(f.code[n]) == 56 && n + 1 + delta(f.code[n]) == a.code.len()
+    &&& forall |k: int| t.code.len() <= k < n ==> #[trigger] f.code[k] == h.code[k]
+    &&& {
+        ||| t == a && known_truth(test, true)
+        ||| chooses(a, t, meaning(test, a.scope)) && a.code.len() < t.code.len()
+            && (forall |k: int| a.code.len() <= k < t.code.len() - 1 ==> #[trigger] f.code[k] == t.code[k])
+            && tag(f.code[t.code.len() - 1]) == 56 && t.code.len() + delta(f.code[t.code.len() - 1]) == n + 1
+    }
+}
+
+proof fn iterations(a: Gen, t: Gen, h: Gen, f: Gen, test: Expr, body: Block, n: nat, x: Ctx, code: Seq<u32>,
+                    c: Snapshot, out: Store)
+    requires
+        loop_parts(a, t, h, f, test, body), begins(a.code.len() as int, f, x, code, c),
+        super::super::capture::detached(&x.l, a.top),
+        iterated(test, body, a.scope, n, x, store(a, x, c)) == Some(out),
+    ensures exists |d: Snapshot| #[trigger] ended(f, x, code, c, d, out),
+    decreases n,
+{
+    let start = a.code.len() as int;
+    let last = h.code.len() as int;
+    let s = store(a, x, c);
+    let m = meaning(test, a.scope);
+    let got = m(x, s).unwrap();
+    pure(test, a.scope, x, s);
+    served(x, t, f);
+    served(x, h, f);
+    let d: Snapshot = if t == a && known_truth(test, true) {
+        stay(x.l, code, c);
+        assert(live(got.0));
+        c
+    } else {
+        served(x, open(t), f);
+        assert forall |k: int| start <= k < open(t).code.len() implies #[trigger] code[k] == open(t).code[k] by {
+            assert(code[k] == f.code[k]);
+        }
+        assert(code[t.code.len() - 1] == f.code[t.code.len() - 1]);
+        assert(starts(start, open(t), x, code, c));
+        assert(jumps(t, code));
+        assert(store(t, x, c) == s);
+        let d = choose |d: Snapshot| #[trigger] forked(t, x, code, c, got.0, d, a.top);
+        assert(d.0.take(a.top) =~= c.0.take(a.top));
+        assert(d.0.skip(x.l.regs.len() as int) =~= c.0.skip(x.l.regs.len() as int));
+        d
+    };
+    assert(store(a, x, d) == s);
+    if !live(got.0) {
+        assert(ended(f, x, code, c, d, out));
+    } else {
+        let next = block_meaning(body, a.scope)(x, s).unwrap();
+        assert forall |k: int| t.code.len() <= k < last implies #[trigger] code[k] == h.code[k] by {
+            assert(code[k] == f.code[k]);
+        }
+        assert(d.3 == t.code.len());
+        assert(begins(t.code.len() as int, h, x, code, d));
+        assert(store(t, x, d) == s);
+        let e = choose |e: Snapshot| #[trigger] ended(h, x, code, d, e, next);
+        join(x.l, code, c, d, e);
+        assert(code[last] == f.code[last]);
+        jump_step(x.l, code, e, start);
+        let again: Snapshot = (e.0, e.1, e.2, start);
+        join(x.l, code, c, e, again);
+        assert(begins(start, f, x, code, again));
+        assert(store(a, x, again) == next);
+        iterations(a, t, h, f, test, body, (n - 1) as nat, x, code, again, out);
+        let z = choose |z: Snapshot| #[trigger] ended(f, x, code, again, z, out);
+        join(x.l, code, c, again, z);
+        assert(ended(f, x, code, c, z, out));
+    }
+}
+
+proof fn loop_runs(a: Gen, t: Gen, h: Gen, g3: Gen, f: Gen, test: Expr, body: Block)
+    requires
+        sane(a), grows(a, t),
+        (t == a && truth(test) == Some(true))
+            || (chooses(a, t, meaning(test, a.scope)) && t.code.len() > a.code.len()),
+        grows(t, h), runs(t, h, block_meaning(body, t.scope)),
+        g3 == (Gen { code: h.code.push(g3.code.last()), ..h }), tag(g3.code.last()) == 56,
+        h.code.len() + 1 + delta(g3.code.last()) == a.code.len(),
+        if t == a { f == g3 } else { patched(g3, f, t.code.len() - 1) },
+    ensures grows(a, f), forall |n: nat| runs(a, f, #[trigger] looped(test, body, a.scope, n)),
+{
+    truth_value(test);
+    let start = a.code.len() as int;
+    let last = h.code.len() as int;
+    assert(sane(g3));
+    grown(a, t, h);
+    assert(later(0, h, g3));
+    grown(a, h, g3);
+    assert(later(0, a, f)) by {
+        assert forall |k: int| 0 <= k < a.code.len() implies #[trigger] f.code[k] == a.code[k] by {
+            assert(g3.code[k] == a.code[k]);
+        }
+    }
+    assert(f.code[last] == g3.code[last]);
+    assert forall |k: int| t.code.len() <= k < last implies #[trigger] f.code[k] == h.code[k] by {
+        assert(g3.code[k] == h.code[k]);
+    }
+    if t != a {
+        assert forall |k: int| a.code.len() <= k < t.code.len() - 1 implies #[trigger] f.code[k] == t.code[k] by {
+            assert(h.code[k] == t.code[k]);
+            assert(g3.code[k] == h.code[k]);
+        }
+    }
+    assert(loop_parts(a, t, h, f, test, body));
+    assert forall |n: nat| runs(a, f, #[trigger] looped(test, body, a.scope, n)) by {
+        let act = looped(test, body, a.scope, n);
+        assert forall |x: Ctx, code: Seq<u32>, c: Snapshot|
+            #[trigger] begins(start, f, x, code, c) && super::super::capture::detached(&x.l, a.top)
+                && act(x, store(a, x, c)).is_some() implies
+            exists |d: Snapshot| #[trigger] ended(f, x, code, c, d, act(x, store(a, x, c)).unwrap()) by {
+            iterations(a, t, h, f, test, body, n, x, code, c, act(x, store(a, x, c)).unwrap());
+        }
+    }
+}
+
 // The first branch whose test is true runs, else the fallback.
 pub(crate) closed spec fn chosen(bs: Seq<(Expr, Block)>, fallback: Block, g: Scope, x: Ctx, s: Store) -> Option<Store>
     decreases bs.len(),

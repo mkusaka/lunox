@@ -12,7 +12,7 @@ use crate::kernels::expression::{
 use crate::kernels::operands::short_constant;
 use crate::kernels::sequence::{captures_stack, has_closer, specialize_code};
 use crate::kernels::statement::{
-    self, adjust, assign, conditional, local_declaration, scope, store, store_field,
+    adjust, assign, conditional, local_declaration, scope, store, store_field, while_words,
 };
 use crate::kernels::upvalues::{child_upvalue, resolve_parent};
 use crate::opcode::{Instruction, Opcode as Op};
@@ -665,13 +665,6 @@ impl Generator<'_> {
     // 'else', so these instructions stay on the line of the body.
     // ponytail: the last emitted line, not the last token of the body.
     // They differ only when the final statement spans several lines.
-    fn on_last_line<T>(&mut self, emit: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
-        let line = self.enter_last_line();
-        let result = emit(self);
-        self.leave_line(line);
-        result
-    }
-
     pub(crate) fn enter_last_line(&mut self) -> u32 {
         self.flush_lines();
         std::mem::replace(&mut self.line, self.last_line)
@@ -827,22 +820,7 @@ impl Generator<'_> {
     fn while_loop(&mut self, condition: &Expr, body: &Block) -> Result<()> {
         let base = self.top;
         let outer = self.exits.len();
-        let start = self.proto.code.len();
-        let skip = if literal_truth(condition) == Some(true) {
-            None
-        } else {
-            Some(statement::condition(self, condition)?)
-        };
-        let first_child = self.proto.protos.len();
-        let body_start = self.proto.code.len();
-        scope(self, body)?;
-        self.on_last_line(|g| {
-            g.proto.code.push(jump(g.proto.code.len(), start)?);
-            Ok(())
-        })?;
-        if let Some(skip) = skip {
-            self.patch(skip)?;
-        }
+        let (first_child, body_start) = while_words(self, condition, body)?;
         if self.exits.len() > outer {
             self.finish_loop(outer)?;
             if self.captures_since(first_child) || has_closer(&self.proto.code[body_start..]) {

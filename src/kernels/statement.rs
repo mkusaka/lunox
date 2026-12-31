@@ -10,7 +10,10 @@ use crate::{
     compiler::{Block, Expr},
     kernels::{
         assignment::{Place, adjusted_arity, rewrite_conflict},
-        expression::{compare, expression, load, local_math, operand, place, read, unparen},
+        emitter::jump,
+        expression::{
+            compare, expression, literal_truth, load, local_math, operand, place, read, unparen,
+        },
         operands::short_constant,
     },
     opcode::Opcode as Op,
@@ -589,6 +592,50 @@ pub(crate) fn scope(g: &mut Generator<'_>, body: &Block) -> Result<()> {
         if empty_block(*body) { assert(g@.scope.locals =~= start.scope.locals); }
     }
     Ok(())
+}
+
+// The words of a while loop up to the exits of its breaks, which the
+// caller patches. Returns what the caller needs to decide on their CLOSE.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires sane(old(g)@),
+    ensures out.is_ok() ==> grows(old(g)@, final(g)@)
+        && forall |n: nat| runs(old(g)@, final(g)@, #[trigger] looped(*test, *body, old(g)@.scope, n)),
+))]
+pub(crate) fn while_words(
+    g: &mut Generator<'_>,
+    test: &Expr,
+    body: &Block,
+) -> Result<(usize, usize)> {
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost start = g@; }
+    let begin = g.position();
+    let skip = if literal_truth(test) == Some(true) {
+        None
+    } else {
+        Some(condition(g, test)?)
+    };
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost tested = g@; }
+    let first_child = g.child_count();
+    let body_start = g.position();
+    scope(g, body)?;
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost ran = g@; }
+    let line = g.enter_last_line();
+    let back = jump(g.position(), begin);
+    if let Ok(word) = &back {
+        g.proto.code.push(*word);
+    }
+    g.leave_line(line);
+    back?;
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost closed = g@; }
+    if let Some(skip) = skip {
+        g.patch(skip)?;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! { loop_runs(start, tested, ran, closed, g@, *test, *body); }
+    Ok((first_child, body_start))
 }
 
 // If, its elseif branches and else. Each test jumps to the next one and
