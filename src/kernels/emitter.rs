@@ -112,7 +112,7 @@ pub(crate) fn literal(value: &Constant) -> Literal {
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     ensures out == same_constant(*left, *right),
 ))]
-fn same_literal(left: &Constant, right: &Constant) -> bool {
+pub(crate) fn same_literal(left: &Constant, right: &Constant) -> bool {
     match (left, right) {
         (Constant::Nil, Constant::Nil) => true,
         (Constant::Bool(a), Constant::Bool(b)) => *a == *b,

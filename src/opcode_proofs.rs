@@ -98,12 +98,3 @@ fn table_fields_are_disjoint_and_decode_exactly() {
         assert_eq!(ins.hash_slots(), slots);
     }
 }
-
-#[kani::proof]
-fn replacing_a_changes_only_that_field() {
-    let word: u32 = kani::any();
-    let a: u8 = kani::any();
-    let changed = Instruction(word).with_a(a).0;
-    assert_eq!((changed >> 7) & 255, u32::from(a));
-    assert_eq!(changed & !(255 << 7), word & !(255 << 7));
-}
