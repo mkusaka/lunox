@@ -9546,6 +9546,177 @@ def check_math_order():
     print("ordering primitive matches")
 
 
+def check_load_reader_boundary():
+    source = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
+    dispatcher = re.findall(r"^    fn run_stack\(.*?^    \}$", source, re.M | re.S)
+    # Keep the entire interval through restoration so an early result
+    # propagation or a conditional restore also invalidates the check.
+    boundary = """// load catches its reader's errors before they reach
+// the resumable dispatcher. Expose the nearest protected
+// frame only for the duration of a reader call.
+let reader = matches!(target, Value::Native("load"))
+    && matches!(args.first(), Some(Value::Function(_) | Value::Native(_)));
+let saved = if reader {
+    stack.iter().rev().find_map(|activation| {
+        let Activation::Protected(handler, base) = activation else {
+            return None;
+        };
+        let lua = base.is_none()
+            && self.threads.yield_depth == Some(self.depth + 1);
+        let active = handler.as_ref().map(|handler| {
+            let (value, slot) = handler.resolve();
+            let mut active = self.active_handler(value, lua);
+            if slot.is_some() {
+                active.slot = slot;
+            }
+            active
+        });
+        Some(std::mem::replace(&mut self.close_handler, active))
+    })
+} else {
+    None
+};
+// Coroutine frames already have debug slots. The first
+// non-yieldable activation also occupies a caller slot.
+let previous_usage = if let Some(memory) = &mut self.test_heap
+    && self.threads.yield_depth != Some(self.depth + 1)
+{
+    let (depth, capacity) = memory.frames.active;
+    memory.frames.active = (
+        depth + stack.len().saturating_sub(1),
+        capacity + stack.capacity(),
+    );
+    Some((depth, capacity))
+} else {
+    None
+};
+#[cfg(feature = "c-host")]
+let original = if self.peer.is_some() {
+    base_error_prefix(&target, &args)
+} else {
+    None
+};
+#[cfg(feature = "c-host")]
+// API-style native errors may leave a partial stack.
+// Only the unprotected activation publishes it.
+let capture = matches!(target, Value::Native(_) | Value::Function(_))
+    && self.threads.peer_failure.is_some()
+    && self.debug_state.require_base.is_none()
+    && protected_boundary(stack).is_none();
+#[cfg(feature = "c-host")]
+if capture {
+    self.threads.peer_failure.as_mut().unwrap().base_error_depth =
+        Some(self.depth + 1);
+}
+#[cfg(feature = "c-host")]
+let trace_nested = capture
+    && self.threads.yield_depth == Some(self.depth + 1)
+    && self.debug_state.failed.is_none()
+    && self.debug_state.retry_depth.is_none()
+    && (self.host_require_target(&target)
+        || matches!(target, Value::Native("math.min" | "math.max")));
+#[cfg(feature = "c-host")]
+if trace_nested {
+    // A loader or an ordering metamethod can throw from
+    // a nested Lua activation. Retain the innermost error
+    // or assert frame, respecting inner protected calls.
+    self.debug_state.require_base = Some(self.debug_state.stack.len());
+    self.debug_state.failed = Some(Vec::new());
+    self.debug_state.retry_depth = Some(self.native_depth);
+}
+// Named Lua calls on the heap charge native depth even
+// though they introduce no protection boundary. Keep
+// the base throw inspectable across just those calls.
+#[cfg(all(feature = "c-host", target_os = "linux"))]
+let bridge_depth = if matches!(target, Value::Native("error" | "assert"))
+    && self.debug_state.bridge_entry.is_some()
+    && let Some(depth) = self.debug_state.retry_depth
+    && depth < self.native_depth
+    && stack.iter().all(|entry| matches!(entry, Activation::Lua(_)))
+    && stack.iter().filter(|entry| {
+        matches!(entry, Activation::Lua(f) if f.native_dispatch)
+    }).count() == self.native_depth - depth
+{
+    self.debug_state.retry_depth.replace(self.native_depth)
+} else {
+    None
+};
+// An unprotected native entry has not pushed its
+// own function yet. A continuation below already has.
+#[cfg(feature = "c-host")]
+let saved_prefix = if capture
+    && let Value::Function(id) = &target
+    && matches!(self.callbacks.get(id), Some(super::Callback::Peer(h)) if *h > 0)
+    && let Some(failure) = &mut self.threads.peer_failure
+{
+    let prefix = self.debug_state.stack.len();
+    Some(failure.replace_prefix((prefix, prefix)))
+} else {
+    None
+};
+let result = if !tail
+    && redirects == 0
+    && name.is_none()
+    && matches!(
+        target,
+        Value::Native(
+            "coroutine.resume"
+                | "string.gsub"
+                | "string.format"
+                | "print"
+                | "tostring"
+                | "ipairsaux"
+        ) | Value::Function(_)
+    )
+    && let Some(Activation::Lua(caller)) = stack.last()
+    && caller.release_arguments(self, &target, &args)
+{
+    let outcome = self.invoke_transferred(target.clone(), args);
+    if let Ok(values) = &outcome {
+        self.roots.values(values);
+    }
+    outcome
+} else {
+    let label = name
+        .take()
+        .map(|(n, k): (&str, &'static str)| (n.as_bytes(), k));
+    let outcome = self.invoke_scoped(target.clone(), args, label, false);
+    if let Ok(values) = &outcome {
+        self.roots.values(values);
+    }
+    outcome
+};
+#[cfg(feature = "c-host")]
+if let Some(saved) = saved_prefix
+    && let Some(failure) = &mut self.threads.peer_failure
+{
+    failure.replace_prefix(saved);
+}
+#[cfg(all(feature = "c-host", target_os = "linux"))]
+if let Some(depth) = bridge_depth {
+    self.debug_state.retry_depth = Some(depth);
+}
+#[cfg(feature = "c-host")]
+let restored =
+    trace_nested && self.finish_require_trace(result.is_err(), stack);
+#[cfg(not(feature = "c-host"))]
+let restored = false;
+#[cfg(feature = "c-host")]
+if capture {
+    self.threads.peer_failure.as_mut().unwrap().base_error_depth = None;
+}
+if let Some(usage) = previous_usage {
+    self.test_heap_mut().frames.active = usage;
+}
+if let Some(previous) = saved {
+    self.close_handler = previous;
+}
+if std::mem::take(&mut self.debug_state.native_yield) {"""
+    if len(dispatcher) != 1 or dispatcher[0].count(indent(boundary, " " * 24)) != 1:
+        raise ValueError("review nearest protected handler selection and restoration for load(reader)")
+    print("load(reader) protected handler selection and restoration match")
+
+
 def check_handler_frames():
     model = (ROOT / "verification/handler_frames.rs").read_text(encoding="utf8")
     for module, signature in (
@@ -11102,6 +11273,7 @@ if __name__ == "__main__":
     check_hex_format()
     check_math_order()
     check_handler_frames()
+    check_load_reader_boundary()
     check_userdata_gc()
     check_register_fragment()
     for entry in KERNELS:

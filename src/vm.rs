@@ -4339,7 +4339,18 @@ impl Lua {
         let mut threshold = 1;
         loop {
             self.tick()?;
-            let values = match self.call(reader.clone(), Vec::new()) {
+            // Lua's generic_reader enters the callback via lua_call. Charge
+            // that call only while the reader runs, including nested pcall,
+            // and restore the parser's depth before handling any error.
+            let result = if self.native_depth + self.sync_dispatches + 1 >= NATIVE_LIMIT {
+                Err("C stack overflow".into())
+            } else {
+                self.sync_dispatches += 1;
+                let result = self.call(reader.clone(), Vec::new());
+                self.sync_dispatches -= 1;
+                result
+            };
+            let values = match result {
                 Ok(values) => values,
                 Err(message) => {
                     return self
