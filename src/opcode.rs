@@ -131,10 +131,6 @@ impl Instruction {
         ((self.0 >> 7) & 255) as usize
     }
 
-    pub(crate) const fn with_a(self, a: u8) -> Self {
-        Self(self.0 ^ ((self.a() as u32 ^ a as u32) << 7))
-    }
-
     pub const fn b(self) -> usize {
         ((self.0 >> 16) & 255) as usize
     }

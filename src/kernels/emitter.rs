@@ -22,6 +22,39 @@ use crate::{
 #[cfg(not(verus_keep_ghost))]
 use std::{collections::HashMap, rc::Rc};
 
+// The opcode numbers of the proof. MMBIN to MMBINK are its fallback words.
+#[cfg(not(verus_keep_ghost))]
+const _: () = assert!(
+    Op::Move as u8 == 0
+        && Op::Loadi as u8 == 1
+        && Op::Loadf as u8 == 2
+        && Op::Loadfalse as u8 == 5
+        && Op::Loadtrue as u8 == 7
+        && Op::Loadnil as u8 == 8
+        && Op::Getupval as u8 == 9
+        && Op::Setupval as u8 == 10
+        && Op::Gettabup as u8 == 11
+        && Op::Gettable as u8 == 12
+        && Op::Geti as u8 == 13
+        && Op::Getfield as u8 == 14
+        && Op::Settabup as u8 == 15
+        && Op::Settable as u8 == 16
+        && Op::Seti as u8 == 17
+        && Op::Setfield as u8 == 18
+        && Op::Mmbin as u8 == 46
+        && Op::Mmbini as u8 == 47
+        && Op::Mmbink as u8 == 48
+        && Op::Unm as u8 == 49
+        && Op::Bnot as u8 == 50
+        && Op::Not as u8 == 51
+        && Op::Len as u8 == 52
+        && Op::Concat as u8 == 53
+        && Op::Tbc as u8 == 55
+        && Op::Jmp as u8 == 56
+        && Op::Test as u8 == 66
+        && Op::Testset as u8 == 67
+);
+
 // Pools up to this size are searched, larger ones use a hash index.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 const SMALL_POOL: usize = 8;
@@ -292,7 +325,8 @@ impl Generator<'_> {
             if ((word >> 7) & 255) as usize != from {
                 return failure("missing pending result");
             }
-            let moved = Instruction(word).with_a(byte(to)?).0;
+            // Field A is bits 7 to 14.
+            let moved = word ^ ((((word >> 7) & 255) ^ (byte(to)? as u32)) << 7);
             self.proto.code[pc] = moved;
             #[cfg(verus_keep_ghost)]
             proof! {

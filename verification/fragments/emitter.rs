@@ -50,13 +50,6 @@ impl Instruction {
     fn abc_op(op: Op, a: u8, b: u8, c: u8, k: bool) -> (out: Instruction)
         ensures word(out.0, op.number(), a as int, b as int, c as int, k),
     { Instruction(crate::abc::encode(op.code(), a, b, c, k)) }
-
-    fn with_a(self, a: u8) -> (out: Instruction)
-        ensures out.0 == with_a(self.0, a),
-    {
-        let old = (self.0 >> 7) & 255;
-        Instruction(self.0 ^ ((old ^ a as u32) << 7))
-    }
 }
 
 pub(crate) enum Literal { Nil, Bool(bool), Int(i64), Float(u64), Bytes(Rc<Vec<u8>>) }
