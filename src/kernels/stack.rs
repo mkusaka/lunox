@@ -290,6 +290,7 @@ pub(crate) fn transfer_range<C: Cells>(
     requires wf(*old(spill)), over(*old(spill)).len() <= *old(extent),
         old(regs).view().len() + *old(extent) <= usize::MAX,
     ensures wf(*final(spill)), *final(extent) == 0, over(*final(spill)).len() == 0,
+        final(regs).view().len() >= old(regs).view().len(),
         *old(extent) == 0 ==> final(regs).view() == old(regs).view(),
         *old(extent) != 0 ==> final(regs).view()
             == padded(stack(old(regs).view(), *old(spill)), old(regs).view().len() + *old(extent)),
@@ -335,6 +336,7 @@ pub(crate) fn materialize<C: Cells>(regs: &mut C, spill: &mut Spill, extent: &mu
     ensures wf(*final(spill)), over(*final(spill)).len() <= *final(extent),
         stored(old(regs).view(), *old(spill), final(regs).view(), *final(spill), *final(top),
             start as int, count as int, vals@, out is Ok),
+        final(regs).view().len() >= old(regs).view().len(),
 ))]
 pub(crate) fn store_results<C: Cells>(
     regs: &mut C,
@@ -404,7 +406,7 @@ pub(crate) fn store_results<C: Cells>(
     let mut i = 0;
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant i <= n, regs.view().len() == mid.len(),
-            wf(*spill), over(*spill).len() <= *extent,
+            wf(*spill), over(*spill).len() <= *extent, mid.len() >= old(regs).view().len(),
             count == 0 ==> n == 0 || start + n <= mid.len(),
             count != 0 ==> n == count - 1 && mid == old(regs).view() && *spill == *old(spill),
             i > 0 ==> start + i <= mid.len(),
@@ -435,6 +437,7 @@ pub(crate) fn store_results<C: Cells>(
     ensures wf(*final(spill)), over(*final(spill)).len() <= *final(extent),
         stored(old(regs).view(), *old(spill), final(regs).view(), *final(spill), *final(top),
             start as int, count as int, vals@, out is Ok),
+        final(regs).view().len() >= old(regs).view().len(),
 ))]
 // The kernels verify under edition 2021, which has no let chains.
 #[allow(clippy::collapsible_if)]

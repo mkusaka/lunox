@@ -21,6 +21,8 @@ use crate::kernels::flow::{
 };
 use crate::kernels::live_close::rebind_closers;
 use crate::kernels::open_results::split_holes;
+#[cfg(kani)]
+use crate::kernels::open_results::{adopt_prefix, return_len};
 use crate::kernels::operands::{result_end, split_range};
 pub(crate) use crate::kernels::pending::CloseAction;
 use crate::kernels::pending::{advance_close, commit_return, pending_count};

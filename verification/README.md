@@ -1056,7 +1056,22 @@ The theorem therefore assumes that the runtime methods behave like those
 models, including lookup, the metamethod choice inside a `prepare_*` call,
 error text, hooks and GC, and that the shared cells of a frame behave like
 its vector of registers. Closer calls, GC polls, the native select and
-resumption are arbitrary answers or outside this unit.
+resumption beyond the next paragraph are arbitrary answers or outside this
+unit.
+
+Composition is two functions of the unit that call the kernels. `trace` runs
+any sequence of validated steps of one frame, including the delivery of a
+returned value, and shows that the constants, code length and frame size do
+not change, the registers never shrink below the frame size, the pc stays in
+the code and every step that leaves for a call or a hook has a destination to
+resume with. It stops at the first error. `call_then_resume` shows that a
+metamethod call followed by its result leaves the frame as an immediate value
+would.
+
+The register reads and order checks of CONCAT, SELF, CLOSE and TFORCALL may
+differ from a plain reading of the opcode only on code that `validate`
+rejects; `rejects_the_shapes_the_dispatch_kernel_assumes_away` in
+src/validate.rs holds that assumption.
 The table in the next section describes the mixed model and does not count
 this unit.
 

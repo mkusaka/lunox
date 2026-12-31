@@ -307,6 +307,7 @@ impl Frame {
     // the request is recorded.
     fn store_owned(&mut self, start: usize, count: usize, vals: Vec<Value>) -> (out: Result<()>)
         ensures (out is Ok) == old(self).store_ok, stored_as(*final(self), start, count, vals@),
+            final(self).regs@.len() >= old(self).regs@.len(),
             stored_frame(*old(self), *final(self)),
     {
         self.store_results(start, count, vals.as_slice())
@@ -390,6 +391,7 @@ impl Frame {
     fn store_results(&mut self, start: usize, count: usize, vals: &[Value]) -> (out: Result<()>)
         ensures (out is Ok) == old(self).store_ok,
             final(self).stored@ == Some((start, count, vals@)),
+            final(self).regs@.len() >= old(self).regs@.len(),
             *final(self) == (Frame { stored: final(self).stored, regs: final(self).regs,
                 top: final(self).top, spill: final(self).spill, stored_regs: final(self).stored_regs,
                 stored_top: final(self).stored_top, ..*old(self) }),
@@ -397,7 +399,23 @@ impl Frame {
         // Result adjustment is not modelled here: any registers, top and
         // spill may follow.
         self.stored = Ghost(Some((start, count, vals@)));
+        let width = self.regs.len();
         std::mem::swap(&mut self.regs, &mut self.stored_regs);
+        while self.regs.len() < width
+            invariant self.consts == old(self).consts, self.pc == old(self).pc, self.codelen == old(self).codelen,
+                self.max_stack == old(self).max_stack, self.suspension == old(self).suspension,
+                self.concat == old(self).concat, self.pair_jmp == old(self).pair_jmp,
+                self.extra_word == old(self).extra_word, self.helper_word == old(self).helper_word,
+                self.store_ok == old(self).store_ok, self.detached == old(self).detached,
+                self.stored@ == Some((start, count, vals@)), self.is_variadic == old(self).is_variadic,
+                self.is_vatab == old(self).is_vatab, self.params == old(self).params,
+                self.no_closers == old(self).no_closers, self.captured == old(self).captured,
+                self.tail_return == old(self).tail_return, self.dropped == old(self).dropped,
+                self.varargs_stored == old(self).varargs_stored,
+            decreases width - self.regs.len(),
+        {
+            self.regs.push(Value::Nil);
+        }
         self.top = self.stored_top;
         self.spill.clear();
         if self.store_ok { Ok(()) } else { fail() }
@@ -549,11 +567,11 @@ impl Lua {
     // A hook may edit registers, which the helper must then observe.
     fn helper_hook(&mut self, r: &mut Frame) -> (out: Result<bool>)
         ensures out == old(self).yielded, logged(*old(self), *final(self), Ev::Hook),
-            final(r).regs@ == old(self).edited@, framed(*old(r), *final(r)),
+            final(r).regs@ == overlay(old(r).regs@, old(self).edited@), framed(*old(r), *final(r)),
             final(self).answer == old(self).answer,
     {
         self.record(Ghost(Ev::Hook));
-        std::mem::swap(&mut r.regs, &mut self.edited);
+        write_over(&mut r.regs, &self.edited);
         self.yielded
     }
     fn concat_registers(&mut self, r: &Frame, start: usize, end: usize) -> (out: Result<Option<(usize,Value)>>)
@@ -578,6 +596,25 @@ spec fn truncated(r0: Frame, r1: Frame, end: usize) -> bool {
     &&& r1 == Frame { regs: r1.regs, spill: r1.spill, ..r0 }
 }
 
+// Hooks and the accelerator write cells; they cannot add or remove one.
+spec fn overlay(s: Seq<Value>, e: Seq<Value>) -> Seq<Value> {
+    Seq::new(s.len(), |i: int| if i < e.len() { e[i] } else { s[i] })
+}
+fn write_over(regs: &mut Vec<Value>, edited: &Vec<Value>)
+    ensures final(regs)@ == overlay(old(regs)@, edited@),
+{
+    let mut i = 0;
+    while i < regs.len()
+        invariant i <= regs.len(), regs.len() == old(regs).len(),
+            forall |j: int| 0 <= j < regs.len() ==> #[trigger] regs@[j]
+                == if j < i && j < edited@.len() { edited@[j] } else { old(regs)@[j] },
+        decreases regs.len() - i,
+    {
+        if i < edited.len() { regs.set(i, edited[i]); }
+        i += 1;
+    }
+    assert(regs@ =~= overlay(old(regs)@, edited@));
+}
 spec fn stops(v: Lua, i: int) -> bool { v.list_stop is Some && v.list_stop->0 == i }
 spec fn stores(start: Seq<Ev>, id: usize, base: usize, values: Seq<Value>, n: int) -> Seq<Ev>
     decreases n,
@@ -631,10 +668,10 @@ impl Lua {
 
 fn accelerate(vm: &mut Lua, r: &mut Frame, a: usize, len: usize) -> (out: Result<()>)
     ensures out == old(vm).accelerate_result, logged(*old(vm), *final(vm), Ev::Accelerate(a, len)),
-        final(r).regs@ == old(vm).accelerated@, framed(*old(r), *final(r)),
+        final(r).regs@ == overlay(old(r).regs@, old(vm).accelerated@), framed(*old(r), *final(r)),
 {
     vm.record(Ghost(Ev::Accelerate(a, len)));
-    std::mem::swap(&mut r.regs, &mut vm.accelerated);
+    write_over(&mut r.regs, &vm.accelerated);
     vm.accelerate_result
 }
 
@@ -967,15 +1004,15 @@ spec fn math_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, name: Opcode, ins: Ins
                 let after = Frame { regs: r1.regs, ..rh };
                 if hooked && v0.yielded is Err {
                     out == Err::<Option<Step>,Error>(v0.yielded->Err_0) && v1.log@ == v0.log@.push(Ev::Hook)
-                        && r1.regs@ == v0.edited@ && r1.pc == rh.pc
+                        && r1.regs@ == overlay(rh.regs@, v0.edited@) && r1.pc == rh.pc
                 } else if hooked && v0.yielded->Ok_0 {
                     out == Ok::<Option<Step>,Error>(Some(Step::HookYield)) && v1.log@ == v0.log@.push(Ev::Hook)
-                        && r1.regs@ == v0.edited@ && r1.pc == rh.pc
+                        && r1.regs@ == overlay(rh.regs@, v0.edited@) && r1.pc == rh.pc
                         && r1.suspension.paused_hook == Some(Pause::Arithmetic(h, ins.ra))
                 } else if !primitive && (hooked || v0.meta@.contains(l) || v0.meta@.contains(x)) {
                     // The helper reads the registers as the hook left them.
                     exists |rm: Frame| #![trigger framed(rh, rm)] framed(rh, rm)
-                        && rm.regs@ == (if hooked { v0.edited@ } else { r0.regs@ })
+                        && rm.regs@ == (if hooked { overlay(r0.regs@, v0.edited@) } else { r0.regs@ })
                         && selected(log.push(Ev::Helper(h, rm.regs@)), answer(v0), v1, rm, r1, dest, None, None, out)
                 } else {
                     let (p, q) = if name == Opcode::Shli { (x, l) } else { (l, x) };
@@ -1076,7 +1113,7 @@ spec fn forprep_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, ins: Instruction,
             Ok(Some((counter, step, index))) => {
                 &&& logged(v0, v1, Ev::Accelerate(ins.ra, ins.ubx))
                 &&& (out is Ok) == (v0.accelerate_result is Ok)
-                &&& r1.regs@ == v0.accelerated@
+                &&& r1.regs@ == overlay(r0.regs@.update(a, counter).update(a + 1, step).update(a + 2, index), v0.accelerated@)
                 &&& framed(r0, r1)
             },
         }
@@ -1277,6 +1314,124 @@ spec fn prep_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, out: Result<()>) -> bo
                 },
             }
     }
+}
+
+// ---- Traces ----
+
+// What no step of a frame changes, and what only grows.
+spec fn inv(r: Frame) -> bool {
+    r.codelen < 1_000_000_000 && r.pc <= r.codelen && r.max_stack <= r.regs@.len()
+}
+spec fn kept(r0: Frame, r1: Frame) -> bool {
+    r0.pc <= r0.codelen ==> {
+    &&& r1.consts == r0.consts && r1.codelen == r0.codelen && r1.max_stack == r0.max_stack
+    &&& r1.regs@.len() >= r0.regs@.len()
+    &&& r1.pc <= r1.codelen
+    }
+}
+// A step that leaves the frame for a call or a hook leaves a destination.
+spec fn parked(out: Result<Option<Step>>, r: Frame) -> bool {
+    (out matches Ok(Some(Step::Call(_, _, _))) || out matches Ok(Some(Step::HookYield)))
+        ==> r.suspension.waiting is Some
+}
+
+enum Action {
+    Execute(Opcode, Instruction), SetList(Instruction), Call(Opcode, usize, usize, usize),
+    Return(usize, usize), Vararg(Instruction), Prep, Resume(Value), Retry(Instruction, usize),
+}
+
+// What validation gives an instruction before it reaches a kernel.
+spec fn validated(x: Action) -> bool {
+    match x {
+        Action::Execute(_, ins) => ins_ok(ins),
+        Action::SetList(ins) | Action::Vararg(ins) => ins_ok(ins),
+        Action::Call(name, a, b, c) => (name == Opcode::Call || name == Opcode::Tailcall)
+            && a <= 255 && b <= 255 && c <= 255,
+        Action::Return(a, b) => a <= 255 && b <= 255,
+        _ => true,
+    }
+}
+
+// Any sequence of validated steps of one frame, including the delivery of a
+// returned value after a call. It stops at the first error.
+fn trace(vm: &mut Lua, r: &mut Frame, steps: &Vec<Action>) -> (ok: bool)
+    requires inv(*old(r)), forall |i: int| 0 <= i < steps.len() ==> validated(#[trigger] steps@[i]),
+    ensures ok ==> inv(*final(r)) && kept(*old(r), *final(r)),
+{
+    let mut i = 0;
+    while i < steps.len()
+        invariant i <= steps.len(), inv(*r), kept(*old(r), *r),
+            forall |j: int| 0 <= j < steps.len() ==> validated(#[trigger] steps@[j]),
+        decreases steps.len() - i,
+    {
+        let ghost before = *r;
+        let fetches = !matches!(&steps[i], Action::Resume(_) | Action::Retry(_, _));
+        // Fetch the instruction word.
+        if fetches {
+            if r.pc >= r.codelen { return false; }
+            r.pc = r.pc + 1;
+        }
+        match &steps[i] {
+            Action::Execute(name, ins) => {
+                let out = execute(vm, r, *name, *ins);
+                if out.is_err() { return false; }
+                assert(kept(before, *r));
+                assert(parked(out, *r));
+            }
+            Action::SetList(ins) => {
+                if set_list(vm, r, *ins).is_err() { return false; }
+                assert(kept(before, *r));
+            }
+            Action::Call(name, a, b, c) => {
+                let out = call(vm, r, *name, *a, *b, *c);
+                if out.is_err() { return false; }
+                assert(kept(before, *r));
+                assert(parked(out, *r));
+            }
+            Action::Return(a, b) => {
+                if return_values(vm, r, *a, *b).is_err() { return false; }
+                assert(kept(before, *r));
+            }
+            Action::Vararg(ins) => {
+                if vararg(vm, r, *ins).is_err() { return false; }
+                assert(kept(before, *r));
+            }
+            Action::Prep => {
+                if vararg_prep(vm, r).is_err() { return false; }
+                assert(kept(before, *r));
+            }
+            // A callee or metamethod returned, possibly after yielding.
+            Action::Resume(value) => {
+                let Some(dest) = r.suspension.waiting else { return false; };
+                r.suspension.waiting = None;
+                if complete(r, dest, *value).is_err() { return false; }
+                assert(kept(before, *r));
+            }
+            Action::Retry(helper, target) => {
+                let out = retry_arithmetic(vm, r, *helper, *target);
+                if out.is_err() { return false; }
+                assert(kept(before, *r));
+                assert(parked(out, *r));
+            }
+        }
+        i += 1;
+    }
+    true
+}
+
+// A metamethod call followed by its returned value leaves the frame as an
+// immediate value would have. CONCAT saves its window before the call.
+fn call_then_resume(vm: &mut Lua, r: &mut Frame, f: Value, args: Vec<Value>, event: &'static str,
+                    dest: Destination, value: Value) -> (ok: bool)
+    requires old(r).suspension.waiting is None,
+    ensures completed(*old(r), *final(r), dest, value, ok),
+{
+    let out = finish(vm, r, Operation::Call(f, args, event), dest, None);
+    assert(out is Ok);
+    let Some(parked_at) = r.suspension.waiting else { return false; };
+    r.suspension.waiting = None;
+    assert(*r == *old(r));
+    complete(r, parked_at, value).is_ok()
 }
 
 // Every tag of the kernel: CALL, TAILCALL, RETURN, SETLIST and the two

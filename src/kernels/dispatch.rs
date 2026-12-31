@@ -21,6 +21,7 @@ type Result<T> = std::result::Result<T, String>;
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     ensures completed(*old(r), *final(r), dest, value, out is Ok),
+        out is Ok ==> kept(*old(r), *final(r)),
 ))]
 pub(crate) fn complete(r: &mut Frame, dest: Destination, value: Value) -> Result<()> {
     match dest {
@@ -36,6 +37,8 @@ pub(crate) fn complete(r: &mut Frame, dest: Destination, value: Value) -> Result
 // current right edge of its shrinking run.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     ensures finished(old(vm).log@, *final(vm), *old(r), *final(r), operation, dest, pair, out),
+        parked(out, *final(r)),
+        out is Ok ==> kept(*old(r), *final(r)),
 ))]
 #[inline(always)]
 pub(crate) fn finish(
@@ -62,6 +65,8 @@ pub(crate) fn finish(
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires lookups(name), ins_ok(ins),
     ensures read_post(*old(vm), *final(vm), *old(r), *final(r), name, ins, out),
+        parked(out, *final(r)),
+        out is Ok ==> kept(*old(r), *final(r)),
 ))]
 #[inline(always)]
 fn read_index(vm: &mut Lua, r: &mut Frame, name: Opcode, ins: Instruction) -> Result<Option<Step>> {
@@ -104,6 +109,8 @@ fn read_index(vm: &mut Lua, r: &mut Frame, name: Opcode, ins: Instruction) -> Re
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     ensures write_post(*old(vm), *final(vm), *old(r), *final(r), name, ins, out),
+        parked(out, *final(r)),
+        out is Ok ==> kept(*old(r), *final(r)),
 ))]
 #[inline(always)]
 fn write_index(
@@ -132,6 +139,8 @@ fn write_index(
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     ensures unary_post(*old(vm), *final(vm), *old(r), *final(r), name, ins, out),
+        parked(out, *final(r)),
+        out is Ok ==> kept(*old(r), *final(r)),
 ))]
 #[inline(always)]
 fn unary(vm: &mut Lua, r: &mut Frame, name: Opcode, ins: Instruction) -> Result<Option<Step>> {
@@ -149,6 +158,8 @@ fn unary(vm: &mut Lua, r: &mut Frame, name: Opcode, ins: Instruction) -> Result<
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     ensures compare_post(*old(vm), *final(vm), *old(r), *final(r), name, ins, out),
+        parked(out, *final(r)),
+        out is Ok ==> kept(*old(r), *final(r)),
 ))]
 #[inline(always)]
 fn compare(vm: &mut Lua, r: &mut Frame, name: Opcode, ins: Instruction) -> Result<Option<Step>> {
@@ -172,6 +183,8 @@ fn compare(vm: &mut Lua, r: &mut Frame, name: Opcode, ins: Instruction) -> Resul
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires old(r).pc < usize::MAX,
     ensures math_post(*old(vm), *final(vm), *old(r), *final(r), name, ins, out),
+        parked(out, *final(r)),
+        out is Ok ==> kept(*old(r), *final(r)),
 ))]
 #[inline(always)]
 fn calculate(vm: &mut Lua, r: &mut Frame, name: Opcode, ins: Instruction) -> Result<Option<Step>> {
@@ -229,6 +242,8 @@ fn calculate(vm: &mut Lua, r: &mut Frame, name: Opcode, ins: Instruction) -> Res
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     ensures selected(old(vm).log@.push(Ev::Helper(helper, old(r).regs@)), answer(*old(vm)), *final(vm),
         *old(r), *final(r), Destination::Register(target), None, None, out),
+        parked(out, *final(r)),
+        out is Ok ==> kept(*old(r), *final(r)),
 ))]
 #[inline]
 pub(crate) fn retry_arithmetic(
@@ -246,6 +261,7 @@ pub(crate) fn retry_arithmetic(
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires start + 2 <= end <= 511, run_ok(*old(vm), start, end),
     ensures concat_post(*old(vm), *final(vm), *old(r), *final(r), start, end, out),
+        out is Ok ==> kept(*old(r), *final(r)), parked(out, *final(r)),
 ))]
 #[inline(always)]
 pub(crate) fn concat_step(
@@ -338,6 +354,8 @@ pub(crate) fn begin_call(
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires ins_ok(ins), 0 < old(r).pc < 1_000_000_000,
     ensures step_post(*old(vm), *final(vm), *old(r), *final(r), name, ins, out),
+        parked(out, *final(r)),
+        out is Ok ==> kept(*old(r), *final(r)),
 ))]
 #[cfg_attr(verus_keep_ghost, verifier::rlimit(60))]
 #[inline(always)]
@@ -482,6 +500,7 @@ pub(crate) fn execute(
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires ins_ok(ins), 0 < old(r).pc < 1_000_000_000,
     ensures list_post(*old(vm), *final(vm), *old(r), *final(r), ins, out),
+        out is Ok ==> kept(*old(r), *final(r)),
 ))]
 #[cfg_attr(verus_keep_ghost, verifier::loop_isolation(false))]
 #[cfg_attr(verus_keep_ghost, verifier::rlimit(100))]
@@ -533,6 +552,7 @@ pub(crate) fn set_list(vm: &mut Lua, r: &mut Frame, ins: Instruction) -> Result<
     requires 0 < old(r).pc < 1_000_000_000, a <= 255, b <= 255, c <= 255,
         name == Opcode::Call || name == Opcode::Tailcall,
     ensures transfer_post(*old(vm), *final(vm), *old(r), *final(r), name, a, b, c, out),
+        out is Ok ==> kept(*old(r), *final(r)),
 ))]
 // The kernels verify under edition 2021, which has no let chains.
 #[allow(clippy::collapsible_if)]
@@ -587,6 +607,7 @@ pub(crate) fn call(
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires a <= 255, b <= 255,
     ensures return_post(*old(vm), *final(vm), *old(r), *final(r), a, b, out),
+        out is Ok ==> kept(*old(r), *final(r)),
 ))]
 #[inline(always)]
 pub(crate) fn return_values(
@@ -610,6 +631,7 @@ pub(crate) fn return_values(
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires ins_ok(ins),
     ensures vararg_post(*old(vm), *final(vm), *old(r), *final(r), ins, out),
+        out is Ok ==> kept(*old(r), *final(r)),
 ))]
 #[inline(always)]
 pub(crate) fn vararg(vm: &mut Lua, r: &mut Frame, ins: Instruction) -> Result<()> {
@@ -636,6 +658,7 @@ pub(crate) fn vararg(vm: &mut Lua, r: &mut Frame, ins: Instruction) -> Result<()
 // A named vararg table takes over the extra arguments.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     ensures prep_post(*old(vm), *final(vm), *old(r), *final(r), out),
+        out is Ok ==> kept(*old(r), *final(r)),
 ))]
 #[inline(always)]
 pub(crate) fn vararg_prep(vm: &mut Lua, r: &mut Frame) -> Result<()> {
