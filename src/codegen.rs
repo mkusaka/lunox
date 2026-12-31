@@ -693,6 +693,27 @@ impl Generator<'_> {
         }
     }
 
+    // Follow at most 100 jumps, as luaK_finish does. The bound also stops
+    // at a cycle such as an empty endless loop.
+    fn thread_jumps(&mut self) -> Result<()> {
+        let code = &mut self.proto.code;
+        for pc in 0..code.len() {
+            let mut target = pc;
+            for _ in 0..100 {
+                let word = Instruction(code[target]);
+                if word.opcode()? != Op::Jmp {
+                    break;
+                }
+                target = crate::validate::branch_target(target + 1, word.sj(), code.len())
+                    .ok_or("jump out of range")?;
+            }
+            if target != pc {
+                code[pc] = jump(pc, target)?;
+            }
+        }
+        Ok(())
+    }
+
     fn closure(
         &mut self,
         params: &[String],
@@ -796,6 +817,7 @@ impl Generator<'_> {
         // return hook, even though B=1 transfers no values.
         child.return_values(child.top, 1)?;
         child.specialize_returns()?;
+        child.thread_jumps()?;
         byte(child.captured.len())?;
         child.proto.upvalues.reserve_exact(child.captured.len());
         for name in &child.captured {
@@ -2342,6 +2364,7 @@ pub(crate) fn lower_main(
     generator.line = info.map_or(0, |info| info.return_line);
     generator.return_values(generator.top, 1)?;
     generator.specialize_returns()?;
+    generator.thread_jumps()?;
     Ok(generator.finish())
 }
 
