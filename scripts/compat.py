@@ -224,6 +224,7 @@ for script in sorted((ROOT / "tests" / "lua").glob("*.lua")):
         "library-first-callback-depth", "load-reader-depth",
         "math-boundary", "math-callable", "math-handler", "math-protected-depth", "math-reentrant",
         "parser-callback-depth", "parser-raw-token", "reader-raw-token",
+        "sort-gsub-nested-edit-error",
     }:
         CASES[f"script-{script.stem}-stripped"] = (
             f"assert(load(string.dump(function()\n{source}\nend, true)))()"

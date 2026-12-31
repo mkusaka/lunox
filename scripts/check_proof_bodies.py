@@ -6703,6 +6703,11 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
         };
         self.sync_dispatches -= 1;
         self.library_dispatches -= 1;
+        // Run the handler before the library drops the callback's
+        // editable slots. Nested transfers reuse a transformed error.
+        if let Err(message) = &result {
+            self.failed_normal_close(message);
+        }
         result
     }"""
         gmatch = (ROOT / "src/gmatch.rs").read_text(encoding="utf8")
@@ -9595,7 +9600,14 @@ let reader = matches!(target, Value::Native("load"))
     && matches!(args.first(), Some(Value::Function(_) | Value::Native(_)));
 let library = matches!(
     target,
-    Value::Native("ipairsaux" | "math.min" | "math.max" | "tostring")
+    Value::Native(
+        "ipairsaux"
+            | "math.min"
+            | "math.max"
+            | "tostring"
+            | "table.sort"
+            | "string.gsub"
+    )
 );
 let saved = if reader || library {
     stack.iter().rev().find_map(|activation| {

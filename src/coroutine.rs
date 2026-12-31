@@ -1299,7 +1299,14 @@ impl Lua {
                             && matches!(args.first(), Some(Value::Function(_) | Value::Native(_)));
                         let library = matches!(
                             target,
-                            Value::Native("ipairsaux" | "math.min" | "math.max" | "tostring")
+                            Value::Native(
+                                "ipairsaux"
+                                    | "math.min"
+                                    | "math.max"
+                                    | "tostring"
+                                    | "table.sort"
+                                    | "string.gsub"
+                            )
                         );
                         let saved = if reader || library {
                             stack.iter().rev().find_map(|activation| {
