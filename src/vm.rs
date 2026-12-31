@@ -408,7 +408,7 @@ enum Callback {
 }
 #[cfg(feature = "c-host")]
 #[path = "host_api.rs"]
-mod host_api;
+pub(crate) mod host_api;
 #[cfg(any(feature = "c-host", kani, test))]
 #[path = "host_lifetime.rs"]
 mod host_lifetime;

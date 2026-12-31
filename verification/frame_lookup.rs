@@ -1,61 +1,15 @@
 //! Lua stack levels count from the newest frame. The host stores
 //! one-based tokens from the opposite end so nested calls preserve them.
+#![feature(proc_macro_hygiene)]
 use vstd::prelude::*;
+
+#[path = "../src/kernels/frame_lookup.rs"]
+mod kernels;
+pub(crate) use kernels::*;
 
 pub(crate) mod lookup {
 use super::*;
 verus! {
-    pub(super) fn frame_index(depth: usize, level: i64) -> (out: Option<usize>)
-        ensures
-            out.is_some() == (0<=level<depth),
-            match out {
-                Some(i)=>i<depth && i+level+1==depth,
-                None=>true,
-            },
-    {
-        // START RUST
-        if level < 0 || level as u64 >= depth as u64 {
-            None
-        } else {
-            Some(depth - 1 - level as usize)
-        }
-        // END RUST
-    }
-
-    fn frame_level(depth: usize, token: usize) -> (out: Option<usize>)
-        ensures
-            out.is_some() == (0<token<=depth),
-            match out {
-                Some(n)=>n<depth && token+n==depth,
-                None=>true,
-            },
-    {
-        // START RUST
-        if token == 0 || token > depth {
-            None
-        } else {
-            Some(depth - token)
-        }
-        // END RUST
-    }
-
-    fn exposed_local(top: usize, ordinal: i64) -> (out: Option<usize>)
-        ensures
-            out.is_some() == (0<ordinal<=top),
-            match out {
-                Some(i)=>i<top && i+1==ordinal,
-                None=>true,
-            },
-    {
-        // START RUST
-        if ordinal <= 0 || ordinal as u64 > top as u64 {
-            None
-        } else {
-            Some(ordinal as usize - 1)
-        }
-        // END RUST
-    }
-
     // Representation identities include nil. Reads copy the selected
     // slot; a successful write pops its replacement even when the
     // selected slot was the replacement itself.
@@ -135,50 +89,15 @@ verus! {
 }
 
 verus! {
-    enum TraceRow {
-        Gap(usize),
-        Host,
-        Failed(usize),
-        Live(usize),
-    }
-
     // host? ++ live[..start] ++ reverse(failed) ++ live[start..]
     // is the bottom-up sequence before the caller drops leading levels.
-    spec fn denotes(row:TraceRow,index:int,host:usize,start:usize,failed:usize) -> bool {
+    pub open spec fn denotes(row:TraceRow,index:int,host:usize,start:usize,failed:usize) -> bool {
         match row {
             TraceRow::Host=>index<host,
             TraceRow::Failed(i)=>i<failed && index+i+1==host+start+failed,
             TraceRow::Live(i)=>index==host+i+(if i<start {0int} else {failed as int}),
             TraceRow::Gap(_)=>false,
         }
-    }
-
-    fn trace_row(count: usize, n: usize, host: usize, start: usize, failed: usize) -> (out: TraceRow)
-        requires n<count, start+failed<=usize::MAX,
-        ensures
-            match out {
-                TraceRow::Gap(skip)=> count>22 && n==10 && skip>0
-                    && n+1+skip==count-11,
-                _=> !(count>22 && n==10) && denotes(out,count-1-n,host,start,failed),
-            },
-    {
-        // START RUST
-        if count > 22 && n == 10 {
-            return TraceRow::Gap(count - 22);
-        }
-        let index = count - 1 - n;
-        if index < host {
-            return TraceRow::Host;
-        }
-        let i = index - host;
-        if i < start {
-            TraceRow::Live(i)
-        } else if i < start + failed {
-            TraceRow::Failed(start + failed - i - 1)
-        } else {
-            TraceRow::Live(i - failed)
-        }
-        // END RUST
     }
 
     // For every iteration, the result is an in-range row or precisely

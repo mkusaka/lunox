@@ -18,11 +18,6 @@ KERNELS = [
     ("source_labels", "host_entries", "label_row"),
     ("vm", "border", "sparse_border"),
     ("debug", "debug_indices", "debug_integer"),
-    ("debug", "info_options", "info_extent"),
-    ("debug", "frame_lookup", "frame_index"),
-    ("host_debug", "frame_lookup", "frame_level"),
-    ("host_debug", "frame_lookup", "exposed_local"),
-    ("traceback", "frame_lookup", "trace_row"),
     ("debug", "debug_indices", "upvalue_replacement"),
     ("bytevm", "fragments/debug_join", "direct_captures"),
     ("bytevm", "joined", "live_upvalues"),
@@ -33,7 +28,6 @@ KERNELS = [
     ("coroutine", "host_switch", "enter"),
     ("coroutine", "host_switch", "leave"),
     ("coroutine", "host_switch", "switch"),
-    ("host_lines", "line_fields", "line_fields"),
     ("locals", "debug_indices", "temporary"),
     ("locals", "debug_indices", "hidden_offset"),
     ("ops", "fragments/registration", "truth"),
@@ -110,8 +104,6 @@ KERNELS = [
     ("lowering", "fragments/branch", "comparison_order"),
     ("lowering", "fragments/branch", "compare_small"),
     ("lowering", "fragments/branch", "compare_pool"),
-    ("compiler", "captures", "capture_start"),
-    ("compiler", "captures", "capture_route"),
     ("gc", "queue", "pop_mark"),
     ("host_api", "queue", "identity"),
     ("gc", "queue", "defer_value"),
@@ -162,7 +154,6 @@ KERNELS = [
     ("host_api", "host_entries", "resize_token"),
     ("host_api", "host_entries", "native_handle"),
     ("host_libraries", "host_entries", "search_thread"),
-    ("debug", "host_upvalues", "next_upvalue"),
     ("codegen", "fragments/constants", "constant_words"),
     ("codegen", "fragments/constants", "short_constant"),
     ("codegen", "fragments/constants", "can_emit_self"),
@@ -173,14 +164,7 @@ KERNELS = [
     ("lowering", "fragments/lowering", "ending_binding"),
     ("lowering", "fragments/lowering", "local_slot"),
     ("lowering", "fragments/lowering", "emit_register"),
-    ("storage", "migration", "migration_slot"),
-    ("table_growth", "migration", "sparse_remainder"),
-    ("table_growth", "migration", "select_prefix"),
     ("storage", "bitmap", "guest_storage"),
-    ("host_copies", "copies", "shared_identity"),
-    ("host_copies", "copies", "next_copy"),
-    ("host_copies", "copies", "owner_alive"),
-    ("host_copies", "copies", "retain_copy"),
     ("bytevm", "concat", "concat_window"),
     ("bytevm", "concat", "fetch_word"),
     ("gc", "concat", "charge"),
@@ -242,9 +226,6 @@ KERNELS = [
     ("gc", "bitmap", "all_sweeps"),
     ("coroutine", "bitmap", "forget_wrapper"),
     ("gc", "generations", "finish_mark"),
-    ("gc", "string_batch", "charge_count"),
-    ("gc", "string_batch", "percent_ceiling"),
-    ("gc", "string_batch", "step_quota"),
     ("gc", "string_batch", "threshold"),
     ("gc", "string_batch", "due"),
     ("gc", "string_batch", "charges_until_due"),
@@ -254,7 +235,6 @@ KERNELS = [
     ("bytevm", "register", "primitive_integer"),
     ("bytevm", "fragments/fallback", "arithmetic_operands"),
     ("ops", "register", "shift"),
-    ("stdlib", "string_batch", "repeat_overflow"),
     ("gc", "fragments/table_roots", "value"),
     ("table", "fragments/table_roots", "sequence_read"),
     ("table", "fragments/table_roots", "sequence_write"),
@@ -279,7 +259,6 @@ KERNELS = [
     ("gc_edges", "bitmap", "slot"),
     ("gc_edges", "bitmap", "object"),
     ("register_loop", "batch", "batch"),
-    ("stdlib", "loaded_name", "option_length"),
     ("stdlib", "radix", "radix_step"),
     ("stdlib", "radix", "radix_integer"),
     ("stdlib", "loops", "number_space"),
@@ -290,17 +269,24 @@ KERNELS = [
     ("lexer", "loops", "decimal_integer"),
     ("numeric_loop", "loops", "integer_remaining"),
     ("numeric_loop", "loops", "integer_next"),
-    ("pattern", "pattern_capture", "retry_level"),
-    ("pattern", "pattern_capture", "backreference"),
-    ("pattern", "pattern_capture", "capture_at"),
-    ("pattern", "pattern_capture", "capture_count"),
-    ("pattern", "pattern_capture", "pattern_position"),
-    ("pattern", "pattern_capture", "capture_remaining"),
-    ("gmatch", "pattern_capture", "unchanged_subject_slot"),
 ]
 
 # Verus reads these from src/kernels. Only their call sites are pinned.
 SHARED = [
+    ("gc", "string_batch", "step_quota"),
+    ("stdlib", "string_batch", "repeat_overflow"),
+    ("storage", "migration", "migration_slot"),
+    ("debug", "frame_lookup", "frame_index"),
+    ("host_debug", "frame_lookup", "frame_level"),
+    ("host_debug", "frame_lookup", "exposed_local"),
+    ("traceback", "frame_lookup", "trace_row"),
+    ("debug", "info_options", "info_extent"),
+    ("host_lines", "line_fields", "line_fields"),
+    ("debug", "host_upvalues", "next_upvalue"),
+    ("pattern", "pattern_capture", "retry_level"),
+    ("pattern", "pattern_capture", "backreference"),
+    ("pattern", "pattern_capture", "capture_at"),
+    ("gmatch", "pattern_capture", "unchanged_subject_slot"),
     ("vm", "selection", "select_offset"),
     ("locals", "selection", "extra_index"),
     ("vm", "selection", "vararg_space"),
@@ -472,10 +458,6 @@ def check(module, model, name):
 """
         if rust.count(projection) != 1:
             raise ValueError("review pattern capture publication order and prefix errors")
-        start = rust.index("#[derive(Clone, Copy)]\nenum Capture {")
-        end = rust.index("enum Retry {", start)
-        if dedent(verus[verus.index("    #[derive(Clone, Copy)]"):verus.index("    spec fn selected(")]) != rust[start:end]:
-            raise ValueError("review pattern capture representation")
     if name in ("identifier_len", "literal_run"):
         scan = """        let n = identifier_len(self.rest());
         if n != 0 {
@@ -5414,16 +5396,6 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
         if verus.count(clauses) != 1:
             raise ValueError("has_closer annotations changed")
         verus = verus.replace(clauses, "        while i < code.len() {")
-    if name == "capture_start":
-        clauses = """        while n > 0 && index < scopes[n - 1].base
-            invariant
-                n <= scopes.len(),
-                forall|i:int| n <= i < scopes.len() ==> index < scopes@[i].base,
-            decreases n,
-        {"""
-        if verus.count(clauses) != 1:
-            raise ValueError("capture_start annotations changed")
-        verus = verus.replace(clauses, "        while n > 0 && index < scopes[n - 1].base {")
     if name == "frame_index":
         if (rust.count("let Some(index) = frame_index(state.stack.len(), level) else {") != 1
                 or rust.count("let f = &state.stack[index];") != 1):
@@ -5504,15 +5476,6 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
         if rust.count(steps) != 1:
             raise ValueError("review traceback projection and skip count")
     if name == "info_extent":
-        clauses = """        while i < options.len() && options[i] != 0
-            invariant
-                i<=options.len(),
-                forall |j:int| 0<=j<i ==> flag(#[trigger] options@[j]),
-            decreases options.len()-i,
-        {"""
-        if verus.count(clauses) != 1:
-            raise ValueError("debug option prefix annotations changed")
-        verus = verus.replace(clauses, "        while i < options.len() && options[i] != 0 {")
         order = [
             "match args.get(offset + 1) {",
             "if options.first() == Some(&b'>') {",
@@ -6409,24 +6372,6 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
     if name == "string_field":
         if rust.count("small: [&'a [u8]; 12],") != 1:
             raise ValueError("chunk inline string capacity changed")
-    if name == "select_prefix":
-        clauses = """        while i < counts.len() && slots <= total.saturating_mul(3)
-            invariant
-                histogram(counts@,total),
-                i <= counts.len(),
-                i < counts.len() ==> slots == width(i as nat),
-                filled == prefix(counts@,i as nat),
-                (capacity,sparse) == largest(counts@,i as nat,total),
-            decreases counts.len()-i,
-        {"""
-        if verus.count(clauses) != 1:
-            raise ValueError("select_prefix loop annotations changed")
-        verus = verus.replace(clauses, "        while i < counts.len() && slots <= total.saturating_mul(3) {")
-        for stmt in ("            proof { assert(prefix(counts@,i as nat+1) <= total); }",
-                     "        proof { cutoff(counts@,i as nat,counts.len() as nat,total); }"):
-            if verus.count(stmt) != 1:
-                raise ValueError("select_prefix proof statement changed")
-            verus = verus.replace(stmt + "\n", "")
     if name == "overflow_site":
         transition = """        if self.native_depth == super::NATIVE_LIMIT - 1 {
             let previous = self.debug_state.overflow_site.take();
@@ -6886,16 +6831,6 @@ let method = method?;
         excerpt = "".join(line.removeprefix("    // ") for line in blocks[0].splitlines(True))
         if not methods[0].endswith(indent(excerpt, " " * 8) + "    }"):
             raise ValueError("review sparse compaction, insertion and revival against the model")
-    if name == "option_length":
-        step = """        while n < bytes.len() && bytes[n] != 0
-            invariant
-                n<=bytes.len(),
-                forall |i:int| 0<=i<n ==> #[trigger] bytes@[i]!=0,
-            decreases bytes.len()-n,
-        {"""
-        if verus.count(step) != 1:
-            raise ValueError("review C string termination and slice boundaries")
-        verus = verus.replace(step, "        while n < bytes.len() && bytes[n] != 0 {")
     if name == "radix_integer":
         step = """        while i < bytes.len()
             invariant

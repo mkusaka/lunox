@@ -2,6 +2,7 @@
 //! consults the current C closure slots, including replacements via the
 //! debug API and closures rebuilt with lua_pushcclosure.
 use super::*;
+use crate::kernels::line_fields::line_fields;
 
 pub(super) const NAME: &str = "io.lines iterator";
 
@@ -145,19 +146,5 @@ impl Lua {
             self.read_io("reader.close", &[file])?;
         }
         Ok(vec![])
-    }
-}
-
-// The generator has its control argument and n formats. g_read checks
-// room for n results and LUA_MINSTACK before consuming any input.
-fn line_fields(raw: i32) -> Option<usize> {
-    if raw <= 0 {
-        return Some(0);
-    }
-    let n = raw as usize;
-    if n > (MAX - 2 - 20) / 2 {
-        None
-    } else {
-        Some(n)
     }
 }

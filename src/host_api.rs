@@ -221,7 +221,7 @@ mod host_lines;
 mod host_random;
 #[path = "host_strings.rs"]
 mod host_strings;
-const MAX: usize = 1_000_000;
+pub(crate) const MAX: usize = 1_000_000;
 
 fn continuation_boundary(status: i64, protected: bool, recovered: bool) -> bool {
     status == 1 || if status == 0 { recovered } else { protected }

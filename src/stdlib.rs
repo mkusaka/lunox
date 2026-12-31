@@ -4,6 +4,8 @@ pub(crate) mod format;
 #[path = "pack.rs"]
 pub(crate) mod pack;
 
+use crate::kernels::loaded_name::option_length;
+pub(crate) use crate::kernels::string_batch::repeat_overflow;
 use crate::lexer::{Token, hex_number};
 use crate::vm::Value::{self, *};
 use std::cmp::Ordering;
@@ -12,14 +14,6 @@ use std::cmp::Ordering;
 // paths passed to a host loader must keep their original length.
 pub(crate) fn option_name(bytes: &[u8]) -> &[u8] {
     &bytes[..option_length(bytes)]
-}
-
-fn option_length(bytes: &[u8]) -> usize {
-    let mut n = 0;
-    while n < bytes.len() && bytes[n] != 0 {
-        n += 1;
-    }
-    n
 }
 
 fn text(s: &str) -> Value {
@@ -702,23 +696,6 @@ pub(crate) fn string_buffer(
     out.try_reserve_exact(size)
         .map_err(|_| "not enough memory")?;
     Ok(out)
-}
-
-// str_rep bounds the full period product first, before removing the
-// trailing separator. A maximum-length payload then fails separately
-// when the auxiliary buffer reserves its terminator. Only that second
-// failure has a buffer placeholder on the Lua stack.
-pub(crate) fn repeat_overflow(len: usize, separator: usize, count: i64) -> Option<bool> {
-    if count <= 0 {
-        return None;
-    }
-    let limit = (usize::MAX as u64).min(i64::MAX as u64);
-    let period = (len as u64).saturating_add(separator as u64);
-    let full = period.saturating_mul(count as u64);
-    if full > limit {
-        return Some(false);
-    }
-    (full == limit && separator == 0).then_some(true)
 }
 
 pub(crate) fn repeat(

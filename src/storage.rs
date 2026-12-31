@@ -3,6 +3,7 @@
 //! so clearing the current field during next/pairs remains well-defined.
 use super::{HashMap, Key, KeyRef, Result, Value};
 use crate::kernels::identity::dense_run;
+use crate::kernels::migration::migration_slot;
 use std::cell::{Cell, OnceCell};
 
 #[path = "table_growth.rs"]
@@ -97,15 +98,6 @@ fn dense_run_stops_at_capacity_or_count() {
 fn record_bucket(counts: &mut [usize], slot: usize) {
     let next = counts[slot] + 1;
     counts[slot] = next;
-}
-
-// Route live entries only after the destination reservation succeeds.
-#[inline]
-fn migration_slot(offset: Option<usize>, capacity: usize) -> Option<usize> {
-    match offset {
-        Some(i) if i < capacity => Some(i),
-        _ => None,
-    }
 }
 
 // Lua 5.5.1 LP64 luaH_size, concretesize and sizehash. The array

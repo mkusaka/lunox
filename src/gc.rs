@@ -3,6 +3,7 @@ use super::{Builtin, Key, Lua, Slot, TableSlot, Value};
 use crate::kernels::finalization::{begin_finalization, pend_finalizer};
 #[cfg(any(feature = "c-host", test))]
 use crate::kernels::host_budget::{callback_starts, list_sweeps, sweep_batches, sweep_pause};
+use crate::kernels::string_batch::{charge_count, percent_ceiling, step_quota};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
@@ -926,34 +927,11 @@ impl Default for Collector {
     }
 }
 
-// Divide after saturating the product. Avoid an overflowing +99.
-fn percent_ceiling(value: usize) -> usize {
-    if value == 0 {
-        return 0;
-    }
-    (value - 1) / 100 + 1
-}
-
 #[cfg(kani)]
 #[kani::proof]
 fn percentage_matches_standard_ceiling() {
     let value = kani::any::<usize>();
     assert_eq!(percent_ceiling(value), value.div_ceil(100));
-}
-
-fn step_quota(size: i64, stepsize: usize, stepmul: usize) -> usize {
-    let units = if size > 0 {
-        size as usize
-    } else {
-        stepsize / 64
-    };
-    percent_ceiling(units.saturating_mul(stepmul)).max(1)
-}
-
-// Number of positive charges up to and including the first checkpoint.
-// Subtract before dividing to avoid overflow even at usize::MAX.
-fn charge_count(threshold: usize, debt: usize, bytes: usize) -> usize {
-    threshold.saturating_sub(debt).saturating_sub(1) / bytes + 1
 }
 
 impl Collector {

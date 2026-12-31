@@ -1,5 +1,8 @@
 //! Call/return hooks and inspection of active Lua functions.
 use super::{Key, Lua, Result, Slot, Value, Values, at, bytes, render};
+pub(super) use crate::kernels::frame_lookup::frame_index;
+use crate::kernels::host_upvalues::next_upvalue;
+use crate::kernels::info_options::info_extent;
 use crate::stdlib::integer;
 use std::borrow::Cow;
 
@@ -32,16 +35,6 @@ pub(super) struct UpvalueIds {
     pub(super) joined: super::DeferredMap<usize, Vec<Slot>>,
     entries: Vec<(std::rc::Weak<std::cell::RefCell<Value>>, u64)>,
     next: u64,
-}
-
-// The C client represents ordinary light userdata by negative signed
-// handles. Keep generated upvalue identities in the positive half.
-fn next_upvalue(current: u64) -> Option<u64> {
-    if current < i64::MAX as u64 {
-        Some(current + 1)
-    } else {
-        None
-    }
 }
 
 impl UpvalueIds {
@@ -398,31 +391,6 @@ impl DebugState {
             top.position = Position::Byte(f, pc);
         }
     }
-}
-
-// Lua's level zero denotes the most recent frame. The C host stores
-// an index plus one so nested calls preserve existing frame tokens.
-pub(super) fn frame_index(depth: usize, level: i64) -> Option<usize> {
-    if level < 0 || level as u64 >= depth as u64 {
-        None
-    } else {
-        Some(depth - 1 - level as usize)
-    }
-}
-
-// Return the validated prefix before the C string terminator.
-fn info_extent(options: &[u8]) -> Option<usize> {
-    let mut i = 0usize;
-    while i < options.len() && options[i] != 0 {
-        if !matches!(
-            options[i],
-            b'f' | b'l' | b'n' | b'S' | b'L' | b'r' | b't' | b'u'
-        ) {
-            return None;
-        }
-        i += 1;
-    }
-    Some(i)
 }
 
 fn hook_flags(mask: &[u8]) -> u8 {

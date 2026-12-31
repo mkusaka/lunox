@@ -1,4 +1,5 @@
 //! Lua source parser. Expressions use the binding powers from Lua's lparser.c.
+use crate::kernels::captures::capture_route;
 use crate::lexer::{Token, lex_with_lines};
 
 use std::collections::{HashMap, HashSet};
@@ -632,28 +633,13 @@ fn inline_capture_changes_one_bit_and_pops_the_lowest() {
 }
 
 #[derive(Default)]
-struct FunctionScope {
-    base: usize,
+pub(crate) struct FunctionScope {
+    pub(crate) base: usize,
     hidden_registers: usize,
     first: u32,
     // The main _ENV is implicit and has capture number zero. Explicit
     // bindings use one-based numbers so shadowing retains slot identity.
     captured: Captures,
-}
-
-fn capture_start(scopes: &[FunctionScope], index: usize) -> usize {
-    let mut n = scopes.len();
-    while n > 0 && index < scopes[n - 1].base {
-        n -= 1;
-    }
-    n
-}
-
-fn capture_route(scopes: &[FunctionScope], binding: Option<usize>) -> (usize, usize) {
-    match binding {
-        Some(index) => (capture_start(scopes, index), index + 1),
-        None => (0, 0),
-    }
 }
 
 // Sibling functions reuse one scope without a heap allocation. Nested

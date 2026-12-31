@@ -1,5 +1,6 @@
 //! The C host reserves negative handles for static trampoline addresses.
 //! A closure's entry and its mutable upvalue cell are separate identities.
+#![feature(proc_macro_hygiene)]
 use vstd::prelude::*;
 #[path = "loaded_name.rs"]
 mod loaded_name;

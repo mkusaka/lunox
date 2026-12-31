@@ -1,6 +1,9 @@
 //! Scalar decisions shared by reservations and mixed-table rehashing.
 //! These functions operate on slot counts and never allocate.
 pub(super) use crate::kernels::identity::{array_offset, slot_key};
+pub(super) use crate::kernels::migration::select_prefix;
+#[cfg(any(test, kani))]
+use crate::kernels::migration::sparse_remainder;
 
 pub(super) const MAX_HINT: usize = 1 << 24;
 
@@ -23,41 +26,6 @@ pub(super) fn round_slots(needed: usize, deleted: bool) -> Option<usize> {
 /// First power-of-two prefix containing this zero-based offset.
 pub(super) fn bucket(i: usize) -> usize {
     (usize::BITS - i.leading_zeros()) as usize
-}
-
-/// A candidate prefix must add at least one key and be at least one-third
-/// full. Return the required number of entries outside the chosen prefix.
-pub(super) fn sparse_remainder(
-    slots: usize,
-    added: usize,
-    filled: usize,
-    total: usize,
-) -> Option<usize> {
-    if added == 0 || slots > filled.saturating_mul(3) {
-        return None;
-    }
-    total.checked_sub(filled)
-}
-
-/// Pick the largest eligible power-of-two prefix. Each key contributes to
-/// at most one bucket. The caller includes the pending insertion in total.
-pub(super) fn select_prefix(counts: &[usize], total: usize) -> (usize, usize) {
-    let mut capacity = 0;
-    let mut sparse = total;
-    let mut filled = 0;
-    let mut slots = 1usize;
-    let mut i = 0;
-    while i < counts.len() && slots <= total.saturating_mul(3) {
-        let added = counts[i];
-        filled += added;
-        if let Some(rest) = sparse_remainder(slots, added, filled, total) {
-            capacity = slots;
-            sparse = rest;
-        }
-        slots = slots.saturating_mul(2);
-        i += 1;
-    }
-    (capacity, sparse)
 }
 
 #[cfg(kani)]

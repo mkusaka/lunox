@@ -1,24 +1,14 @@
 //! C light userdata arrive as negative signed handles, converted to
 //! u64 by host_api. Upvalue IDs use the disjoint positive range.
 //! The C client's address catalog and its lifetime are outside the model.
+#![feature(proc_macro_hygiene)]
 use vstd::prelude::*;
 
-verus! {
-    fn next_upvalue(current: u64) -> (result: Option<u64>)
-        ensures
-            result.is_none() == (current >= i64::MAX as u64),
-            result.is_some() ==> current < result.unwrap() <= i64::MAX
-                && result.unwrap() == current + 1,
-    {
-        // START RUST
-        if current < i64::MAX as u64 {
-            Some(current + 1)
-        } else {
-            None
-        }
-        // END RUST
-    }
+#[path = "../src/kernels/host_upvalues.rs"]
+mod kernels;
+pub(crate) use kernels::*;
 
+verus! {
     proof fn disjoint(id: u64, address: i64)
         requires 1 <= id <= i64::MAX, address < 0,
         ensures
