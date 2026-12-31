@@ -2027,6 +2027,30 @@ pub(crate) closed spec fn renamed(a: Gen, b: Gen, locals: Seq<(String, usize)>) 
     b == (Gen { scope: Scope { locals: locals, ..a.scope }, ..a })
 }
 
+// The locals a loop declared end with it.
+proof fn dropped_locals(a: Gen, inner: Gen, closed: Gen, named: Seq<(String, usize)>, b: Gen)
+    requires
+        sane(a), entered(a, inner), closed.scope == inner.scope, sane(closed), a.stack <= closed.stack,
+        a.outer == closed.outer, a.code.len() <= closed.code.len(), closed.exits == a.exits,
+        forall |i: int| 0 <= i < a.code.len() ==> #[trigger] closed.code[i] == a.code[i],
+        prefix(a.constants, closed.constants), prefix(a.captured, closed.captured),
+        named.len() == closed.scope.locals.len(),
+        forall |i: int| 0 <= i < named.len() ==> {
+            &&& #[trigger] named[i].1 == closed.scope.locals[i].1
+            &&& closed.scope.locals[i].1 < a.top ==> named[i] == closed.scope.locals[i]
+        },
+        b == (Gen { top: a.top, scope: Scope { locals: named.take(a.scope.locals.len() as int), ..closed.scope }, ..closed }),
+    ensures widened(a, b),
+{
+    assert forall |i: int| 0 <= i < a.scope.locals.len() implies
+        #[trigger] b.scope.locals[i] == a.scope.locals[i] by {
+        assert(a.scope.locals[i].1 < a.top);
+        assert(inner.scope.locals[i] == a.scope.locals[i]);
+        assert(named[i].1 == closed.scope.locals[i].1);
+    }
+    assert(b.scope.locals =~= a.scope.locals);
+}
+
 impl Generator<'_> {
     pub(crate) fn child_count(&self) -> usize { 0 }
     pub(crate) fn closer_since(&self, start: usize) -> bool { false }

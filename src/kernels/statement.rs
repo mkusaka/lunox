@@ -948,6 +948,75 @@ pub(crate) fn while_words(
     Ok((first_child, body_start))
 }
 
+// A repeat loop. The condition sees the locals of the body, and what an
+// iteration may have left open is closed before the next one and on exit.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires sane(old(g)@),
+    ensures out.is_ok() ==> widened(old(g)@, final(g)@) && final(g)@.exits == old(g)@.exits,
+))]
+#[inline(never)]
+#[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)]
+pub(crate) fn repeat_loop(g: &mut Generator<'_>, body: &Block, until: &Expr) -> Result<()> {
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost start = g@; }
+    let base = g.top;
+    let outer = g.exits.len();
+    let begin = g.position();
+    let locals = g.locals.len();
+    let previous = g.inside_closing_scope;
+    let first_child = g.child_count();
+    statements(g, body, true)?;
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost inner = g@; }
+    let test = literal_truth(until) != Some(true);
+    if test {
+        let top = g.top;
+        expression(g, until, top)?;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost read = g@; }
+    // The condition is inside the iteration's lexical scope and can
+    // itself create the first closure over a loop-local register.
+    let cleanup = g.inside_closing_scope || g.captures_since(first_child);
+    if test {
+        // Test while the locals are live. A close handler may call
+        // back into Lua or mutate an upvalue used in the condition.
+        g.emit_k(Op::Test, g.top, 0, 0, true)?;
+        let done = g.reserve_jump()?;
+        if cleanup {
+            g.emit(Op::Close, base, 0, 0)?;
+        }
+        let back = jump(g.position(), begin)?;
+        g.proto.code.push(back);
+        g.patch(done)?;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost words = g@; }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert forall |j: int| outer <= j < words.exits.len() implies
+            #[trigger] words.exits[j] < words.code.len() by { assert(words.exits[j] == inner.exits[j]); }
+    }
+    if cleanup || g.exits.len() > outer {
+        g.finish_loop(outer)?;
+        g.emit(Op::Close, base, 0, 0)?;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost closed = g@; }
+    g.end_locals(base);
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost named = g.locals@; }
+    g.locals.truncate(locals);
+    g.top = base;
+    g.inside_closing_scope = previous;
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(closed.exits =~= start.exits);
+        dropped_locals(start, inner, closed, named, g@);
+    }
+    Ok(())
+}
+
 // If, its elseif branches and else. Each test jumps to the next one and
 // each taken branch jumps past the rest.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
