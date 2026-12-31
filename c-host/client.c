@@ -1432,7 +1432,11 @@ retry_request:
             size_t size = ordinary ? string_allocation((size_t)n) : sizeof(Buffer)+(size_t)n+1;
             if (!size) abort();
             if (ordinary) reserve_copy(owner(L),(size_t)n);
-            Buffer *buf = client_resize(L,NULL,ordinary ? LUA_TSTRING : 0,size);
+            /* The serialized chunk is transport storage. Lua streams it
+             * to the writer without a guest allocation. */
+            int private = status == LX_DONE && !strcmp(op,"dump");
+            Buffer *buf = private ? malloc(size)
+                : client_resize(L,NULL,ordinary ? LUA_TSTRING : 0,size);
             if (!buf) {
                 drain_payload(L,(size_t)n,status==LX_OUTPUT ? stdout : NULL);
                 if (status == LX_OUTPUT) continue;
@@ -1458,7 +1462,7 @@ retry_request:
                 client_resize(L,buf,size,0);
                 continue;
             }
-            if (status == LX_DONE && !strcmp(op,"dump")) {
+            if (private) {
                 buf->len = n;
                 shared(L)->dump = buf;
                 return value;
@@ -1894,14 +1898,15 @@ static int visit_dump(lua_State *L,lua_Writer write,void *ud,const Buffer *block
     lua_newtable(L);
     int anchor=lua_gettop(L);
     lua_Integer saved=0;
+    int status=0;
     for (size_t i=0;i<count;i++) {
         uint32_t word;
         memcpy(&word,block->bytes+size+i*4,4);
         int literal=(int)(word>>31);
         size_t end=word & UINT32_C(0x7fffffff);
         if (!dump_range(size,start,end,literal)) abort();
-        int status=write(L,block->bytes+start,end-start,ud);
-        if (status) return status;
+        /* A stopped dump still records the remaining strings. */
+        if (!status) status=write(L,block->bytes+start,end-start,ud);
         if (literal) {
             if (block->bytes[end-1]) abort();
             request(L,"push",LUA_TSTRING,0,block->bytes+start,end-start-1);
@@ -1911,7 +1916,7 @@ static int visit_dump(lua_State *L,lua_Writer write,void *ud,const Buffer *block
         start=end;
     }
     if (start!=size) abort();
-    return write(L,NULL,0,ud);
+    return status ? status : write(L,NULL,0,ud);
 }
 
 /* A writer can call the API, dump a second function or raise to the
@@ -1933,7 +1938,7 @@ static int write_dump(lua_State *L, lua_Writer write, void *ud, Buffer *block) {
     default: abort();
     }
     L->handler = previous;
-    client_resize(L,block,sizeof(*block)+block->len+1,0);
+    free(block);
     if (raised) longjmp(*previous,raised);
     return rc;
 }

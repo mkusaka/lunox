@@ -1615,7 +1615,11 @@ verus! {
 //     size_t size = ordinary ? string_allocation((size_t)n) : sizeof(Buffer)+(size_t)n+1;
 //     if (!size) abort();
 //     if (ordinary) reserve_copy(owner(L),(size_t)n);
-//     Buffer *buf = client_resize(L,NULL,ordinary ? LUA_TSTRING : 0,size);
+//     /* The serialized chunk is transport storage. Lua streams it
+//      * to the writer without a guest allocation. */
+//     int private = status == LX_DONE && !strcmp(op,"dump");
+//     Buffer *buf = private ? malloc(size)
+//         : client_resize(L,NULL,ordinary ? LUA_TSTRING : 0,size);
 //     if (!buf) {
 //         drain_payload(L,(size_t)n,status==LX_OUTPUT ? stdout : NULL);
 //         if (status == LX_OUTPUT) continue;
@@ -1641,7 +1645,7 @@ verus! {
 //         client_resize(L,buf,size,0);
 //         continue;
 //     }
-//     if (status == LX_DONE && !strcmp(op,"dump")) {
+//     if (private) {
 //         buf->len = n;
 //         shared(L)->dump = buf;
 //         return value;
