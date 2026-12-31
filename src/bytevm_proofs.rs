@@ -1,5 +1,5 @@
 //! Direct checks of the register VM's list, branch and integer operations.
-//! No allocation or interpreter loop is required by these harnesses.
+//! These harnesses do not run the interpreter loop.
 use super::{Instruction, Opcode, primitive_integer, result_end, split_range};
 use crate::validate::branch_target;
 

@@ -180,7 +180,7 @@ impl<'a> Transform<'a> {
             let bytes = Rc::make_mut(data);
             // Match the storage reported by collectgarbage("count").
             if bytes.capacity() > bytes.len() {
-                *bytes = bytes.as_slice().to_vec();
+                *bytes = bytes.to_vec();
             }
             loop {
                 vm.tick()?;

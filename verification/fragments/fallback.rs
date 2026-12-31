@@ -5,7 +5,7 @@ use crate::{Frame,Instruction,Opcode,Value,Result,a_of,b_of,c_of,tag};
 use vstd::prelude::*;
 
 verus! {
-type Plan = (usize,Value,Value);
+pub(super) type Plan = (usize,Value,Value);
 
 // Position in the runtime's ordered binary-event list, plus operands.
 spec fn plan(w:u32, regs:Seq<Value>, constants:Seq<Value>) -> Result<Plan> {
@@ -100,7 +100,7 @@ proof fn restore_immediate(primary:u32, helper:u32, regs:Seq<Value>, constants:S
 
 // Primitive slots are shared by kind. The caller maps Opaque to
 // functions only. Missing table slots mean no installed metatable.
-struct Metatables {
+pub(super) struct Metatables {
     objects:Vec<Option<usize>>,
     nil:Option<usize>,
     boolean:Option<usize>,
@@ -152,7 +152,7 @@ spec fn choose_method(log:Seq<Entry>, left:Option<usize>, right:Option<usize>, k
 
 // The first non-nil field wins, even when it is false or not callable.
 // Err denotes malformed operands. Ok(None) denotes two absent fields.
-type Selection = Result<Option<(Value,Plan)>>;
+pub(super) type Selection = Result<Option<(Value,Plan)>>;
 spec fn selected(m:&Metatables, log:Seq<Entry>, p:Result<Plan>) -> Selection {
     match p {
         Err(_) => Err(()),
@@ -167,9 +167,14 @@ spec fn selected(m:&Metatables, log:Seq<Entry>, p:Result<Plan>) -> Selection {
     }
 }
 
-fn select_method(r:&Frame, helper:Instruction, m:&Metatables, log:&Vec<Entry>) -> (out:Selection)
+pub(super) closed spec fn selected_at(m:&Metatables, log:Seq<Entry>, word:u32,
+                                    regs:Seq<Value>, constants:Seq<Value>) -> Selection {
+    selected(m,log,plan(word,regs,constants))
+}
+
+pub(super) fn select_method(r:&Frame, helper:Instruction, m:&Metatables, log:&Vec<Entry>) -> (out:Selection)
     requires 46 <= tag(helper.0) <= 48,
-    ensures out == selected(m,log@,plan(helper.0,r.regs@,r.constants@)),
+    ensures out == selected_at(m,log@,helper.0,r.regs@,r.constants@),
 {
     let (event,x,y)=prepare(r,helper)?;
     if event >= m.events.len() { return Err(()); }
