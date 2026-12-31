@@ -54,63 +54,20 @@ KERNELS = [
     ("coroutine", "fragments/protected", "recovery_handler"),
     ("coroutine", "fragments/protected", "suspend_closer"),
     ("coroutine", "fragments/protected", "resume_closer"),
-    ("codegen", "fragments/environment", "add_name"),
-    ("codegen", "fragments/environment", "copy_outer"),
-    ("codegen", "fragments/environment", "child_environment"),
-    ("bytevm", "fragments/upvalues", "bind_slots"),
-    ("codegen", "fragments/upvalues", "upvalue_slot"),
-    ("codegen", "fragments/upvalues", "resolve_parent"),
-    ("codegen", "fragments/upvalues", "child_upvalue"),
     ("debug", "hook_count", "set_host_hook"),
-    ("codegen", "fragments/sequence", "specialize_code"),
-    ("codegen", "fragments/sequence", "return_rewrite_allowed"),
-    ("codegen", "fragments/sequence", "captures_stack"),
-    ("codegen", "fragments/sequence", "has_closer"),
-    ("codegen", "fragments/sequence", "specialize_return"),
     ("opcode", "fragments/abc", "abc_bits"),
-    ("bytevm", "fragments/arguments", "hole_prefix"),
-    ("bytevm", "fragments/arguments", "snapshot_holes"),
-    ("bytevm", "fragments/arguments", "argument_gap"),
     ("vm", "fragments/continuation", "at"),
     ("bytevm", "fragments/continuation", "pause_hook"),
     ("bytevm", "fragments/continuation", "take_destination"),
     ("bytevm", "fragments/continuation", "accept"),
     ("bytevm", "fragments/continuation", "complete"),
     ("bytevm", "fragments/continuation", "evaluate"),
-    ("lowering", "fragments/loop_words", "bx_word"),
-    ("lowering", "fragments/loop_words", "loop_words"),
-    ("lowering", "fragments/branch", "comparison_order"),
-    ("lowering", "fragments/branch", "compare_small"),
-    ("lowering", "fragments/branch", "compare_pool"),
-    ("gc", "queue", "pop_mark"),
     ("host_api", "queue", "identity"),
-    ("gc", "queue", "defer_value"),
-    ("lowering", "fragments/branch", "jump_word"),
-    ("lowering", "fragments/branch", "relation"),
-    ("lowering", "fragments/branch", "boolean_words"),
-    ("lowering", "fragments/lowering", "indexed_event"),
-    ("lowering", "fragments/lowering", "indexed_pair"),
     ("coroutine", "host_stack", "resumed_prefix"),
     ("host_api", "host_stack", "reserve_stack"),
-    ("chunk", "fragments/constants", "string_budget"),
-    ("chunk", "fragments/constants", "string_field"),
-    ("codegen", "fragments/constants", "constant_words"),
-    ("codegen", "fragments/constants", "can_emit_self"),
-    ("codegen", "fragments/lowering", "immediate_pair"),
-    ("lowering", "fragments/lowering", "immediate"),
-    ("lowering", "fragments/lowering", "emit_immediate"),
-    ("lowering", "fragments/lowering", "ending_binding"),
-    ("lowering", "fragments/lowering", "local_slot"),
-    ("lowering", "fragments/lowering", "emit_register"),
     ("gc", "concat", "charge"),
-    ("bytevm", "open_results", "adopt_prefix"),
-    ("bytevm", "open_results", "return_len"),
-    ("bytevm", "open_results", "split_holes"),
     ("bytevm", "open_results", "truncate"),
     ("compiler", "prototype", "register_overflow"),
-    ("gc", "frame", "parked_suffix"),
-    ("gc", "frame", "slot_prefix"),
-    ("gc", "frame", "root_slots"),
     ("coroutine", "bitmap", "forget_wrapper"),
     ("gc", "generations", "finish_mark"),
     ("gc", "string_batch", "threshold"),
@@ -119,7 +76,6 @@ KERNELS = [
     ("gc", "frame", "mark"),
     ("gc", "frame", "frame"),
     ("gc", "frame", "restore"),
-    ("bytevm", "fragments/fallback", "arithmetic_operands"),
     ("gc", "fragments/table_roots", "value"),
     ("table", "fragments/table_roots", "sequence_read"),
     ("table", "fragments/table_roots", "sequence_write"),
@@ -137,6 +93,18 @@ KERNELS = [
 
 # Verus reads these from src/kernels. Only their call sites are pinned.
 SHARED = [
+    ("codegen", "fragments/environment", "add_name"),
+    ("lowering", "fragments/lowering", "emit_immediate"),
+    ("chunk", "fragments/constants", "string_field"),
+    ("codegen", "fragments/constants", "constant_words"),
+    ("codegen", "fragments/constants", "can_emit_self"),
+    ("bytevm", "fragments/upvalues", "bind_slots"),
+    ("bytevm", "fragments/arguments", "snapshot_holes"),
+    ("gc", "frame", "parked_suffix"),
+    ("gc", "frame", "slot_prefix"),
+    ("gc", "frame", "root_slots"),
+    ("gc", "queue", "pop_mark"),
+    ("gc", "queue", "defer_value"),
     ("bytevm", "concat", "concat_window"),
     ("compiler", "assignment", "integer_key"),
     ("codegen", "assignment", "adjusted_arity"),
@@ -146,7 +114,6 @@ SHARED = [
     ("compiler", "prototype", "parser_advance"),
     ("validate", "prototype", "vararg_adjustment"),
     ("validate", "prototype", "vararg_register"),
-    ("validate", "prototype", "valid_captures"),
     ("vm", "border", "sparse_border"),
     ("validate", "flow", "instruction_width"),
     ("validate", "flow", "target"),
@@ -1287,7 +1254,7 @@ def check(module, model, name):
         self.regs.get(n).ok_or_else(|| "invalid register".into())
     }
 
-    fn read(&self, n: usize) -> Result<Value> {
+    pub(crate) fn read(&self, n: usize) -> Result<Value> {
         Ok(self.reg(n)?.borrow().clone())
     }
 
@@ -3516,63 +3483,9 @@ impl HostStrings {
     }""") != 1:
             raise ValueError("review test_api roots against trace_frame")
     if name == "bind_slots":
-        clauses = """        while slots.len() < items.len()
-            invariant
-                slots.len()<=items.len(),
-                forall |j:int| 0<=j<slots.len() ==> valid(#[trigger] items@[j],registers@,inherited@),
-                forall |j:int| 0<=j<slots.len() ==> #[trigger] slots@[j]==bound(items@[j],registers@,inherited@),
-            decreases items.len()-slots.len(),
-        {"""
-        if verus.count(clauses) != 1:
-            raise ValueError("bind_slots annotations changed")
-        verus = verus.replace(clauses, "        while slots.len() < items.len() {")
         call = "let upvalues = bind_slots(&proto.upvalues, &r.regs, self.live_upvalues(r))?;"
         if rust.count(call) != 1:
             raise ValueError("closure binding inputs changed")
-    if name == "add_name":
-        rust = rust.replace("fn add_name(names: &mut HashSet<String>, name: &str) {",
-                            "fn add_name(names: &mut HashSet<String>, name: &str) -> () {")
-        verus = verus.replace("        let ghost k = key;\n", "")
-        # The proof after insertion reasons about the pre-move string.
-        verus, n = re.subn(r"^        proof \{\n(?:(?!^        \}).)*?^        \}\n",
-                           "", verus, flags=re.M | re.S)
-        if n != 1:
-            raise ValueError("add_name post-insertion proof changed")
-    if name == "copy_outer":
-        clauses = """        loop
-            invariant
-                hash_set_inv(&out),
-                !found(&out,"_ENV"@),
-                forall |n:Seq<char>| n!="_ENV"@ ==> found(names,n)==(found(&out,n)||seen(it.remaining(),n)),
-            decreases it.remaining().len(),
-        {"""
-        if verus.count(clauses) != 1:
-            raise ValueError("copy_outer annotations changed")
-        verus = verus.replace(clauses, "        loop {")
-        for stmt in ("        proof { covers(names,it.remaining()); }",
-                     "            let ghost before = it.remaining();",
-                     "                assert(before.len()==0);",
-                     "            assert(before =~= seq![name]+it.remaining());"):
-            if verus.count(stmt) != 1:
-                raise ValueError("copy_outer iterator proof changed")
-            verus = verus.replace(stmt + "\n", "")
-    if name == "child_environment":
-        loops = ("""        while i < captures.len()
-            invariant hash_set_inv(&out), i<=captures.len(),
-                forall |n:Seq<char>| found(&out,n)==(n!="_ENV"@ && (found(outer,n)
-                    || prefix_captured(captures@,i as int,n))),
-            decreases captures.len()-i,
-        {""", """        while j < locals.len()
-            invariant hash_set_inv(&out), j<=locals.len(),
-                forall |n:Seq<char>| found(&out,n)==(n!="_ENV"@ && (found(outer,n)
-                    || prefix_captured(captures@,captures.len() as int,n)
-                    || prefix_local(locals@,j as int,n))),
-            decreases locals.len()-j,
-        {""")
-        for loop in loops:
-            if verus.count(loop) != 1:
-                raise ValueError("child_environment annotations changed")
-            verus = verus.replace(loop, loop.splitlines()[0] + " {")
     if name == "hidden_offset":
         original = """    pub(super) fn enter_hidden(&mut self, count: usize) {
         self.hidden_fixed = u8::try_from(count).ok();
@@ -5135,60 +5048,6 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
                      "self.host_allocation_error(e)"):
             if call not in rust:
                 raise ValueError("protected unwind inputs changed")
-    if name == "upvalue_slot":
-        clauses = """        while i < captured.len()
-            invariant
-                captured@ == old(captured)@,
-                i <= captured.len(),
-                forall |j:int| 0<=j<i ==> captured@[j]@!=name@,
-            decreases captured.len()-i,
-        {"""
-        if verus.count(clauses) != 1:
-            raise ValueError("upvalue_slot annotations changed")
-        verus = verus.replace(clauses, "        while i < captured.len() {")
-    if name == "captures_stack":
-        clauses = """        while i < slots.len()
-            invariant
-                i <= slots.len(),
-                forall |j:int| 0<=j<i ==> !slots@[j].in_stack,
-            decreases slots.len()-i,
-        {"""
-        if verus.count(clauses) != 1:
-            raise ValueError("captures_stack annotations changed")
-        verus = verus.replace(clauses, "        while i < slots.len() {")
-    if name == "return_rewrite_allowed":
-        clauses = """        while i < children.len()
-            invariant
-                i <= children.len(),
-                forall |j:int| 0<=j<i ==> uncaptured(children@[j].upvalues@),
-            decreases children.len()-i,
-        {"""
-        if verus.count(clauses) != 1:
-            raise ValueError("return_rewrite_allowed annotations changed")
-        verus = verus.replace(clauses, "        while i < children.len() {")
-    if name == "specialize_code":
-        clauses = """        while i < code.len()
-            invariant
-                eligible(flags,children@,old(code)@),
-                i <= code.len() == old(code).len(),
-                forall |j:int| 0<=j<i ==> tag(#[trigger] old(code)@[j])<=84,
-                forall |j:int| 0<=j<i ==> rewritten(old(code)@[j],#[trigger] code@[j]),
-                forall |j:int| i<=j<code.len() ==> #[trigger] code@[j]==old(code)@[j],
-            decreases code.len()-i,
-        {"""
-        if verus.count(clauses) != 1:
-            raise ValueError("specialize_code annotations changed")
-        verus = verus.replace(clauses, "        while i < code.len() {")
-    if name == "has_closer":
-        clauses = """        while i < code.len()
-            invariant
-                i <= code.len(),
-                forall |j:int| 0<=j<i ==> !closer(#[trigger] code@[j]),
-            decreases code.len()-i,
-        {"""
-        if verus.count(clauses) != 1:
-            raise ValueError("has_closer annotations changed")
-        verus = verus.replace(clauses, "        while i < code.len() {")
     if name == "frame_index":
         if (rust.count("let Some(index) = frame_index(state.stack.len(), level) else {") != 1
                 or rust.count("let f = &state.stack[index];") != 1):
@@ -5340,21 +5199,7 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
             }"""
         if transfer.count(extra) != 1 or transfer.index(extra) < transfer.index(order[-1]):
             raise ValueError("review separate negative-index writeback")
-    if name == "emit_immediate":
-        # Rust elides the unit return type. Verus names the result.
-        rust = re.sub(r"^(pub\(super\) fn emit_immediate\(.*\)) \{$",
-                      r"\1 -> () {", rust, flags=re.M)
-        record = r"^pub\(super\) struct Immediate \{\n.*?^\}$"
-        definitions = re.findall(record, rust, re.M | re.S)
-        if len(definitions) != 1 or definitions != re.findall(record, verus, re.M | re.S):
-            raise ValueError("Immediate fields mismatch")
     if name == "parked_suffix":
-        clauses = """
-            invariant
-                n<=frames.len(),
-                forall |j:int| n<=j<frames.len() ==> #[trigger] eligible(frames@[j],thread,depth),
-            decreases n,
-        {"""
         use = """        let first = parked_suffix(&self.parked, thread, depth);
         for frame in self.parked[first..].iter_mut().rev() {
             if let Some(cells) = self.slots.get_mut(frame.slots.clone()) {
@@ -5383,29 +5228,9 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
         {
             dst.clone_from_slice(cells);
         }"""
-        if (verus.count(clauses) != 1 or rust.count(use) != 1 or rust.count(capture) != 1
+        if (rust.count(use) != 1 or rust.count(capture) != 1
                 or vm.count(detach) != 1 or rust.count(replay) != 1):
             raise ValueError("review marker boundary, active root detachment and prefix restoration")
-        verus = verus.replace(clauses, " {")
-    if name == "slot_prefix":
-        if rust.count("use std::rc::Rc;") != 1:
-            raise ValueError("root cell identity must use std::rc::Rc")
-        clauses = """
-            invariant
-                n<=old.len(), n<=want.len(),
-                forall |j:int| 0<=j<n ==> old@[j]==want@[j],
-            decreases old.len()-n,
-        {"""
-        if verus.count(clauses) != 1:
-            raise ValueError("slot_prefix loop annotations changed")
-        verus = verus.replace(clauses, " {")
-    if name == "root_slots":
-        rust = re.sub(r"^(fn root_slots\(.*\)) \{$", r"\1 -> () {", rust, flags=re.M)
-        assertion = ("        assert(original.take(base+fixed+shared) =~= original.take(base as int)"
-                     "+regs@.take(fixed as int)+captures@.take(shared as int));\n")
-        if verus.count(assertion) != 1:
-            raise ValueError("root_slots extensional equality lemma changed")
-        verus = verus.replace(assertion, "")
     if name == "abc_bits":
         call = """        let op = mnemonic(name).ok_or("unknown opcode")?;
         Ok(Self::abc_op(op, a, b, c, k))"""
@@ -5426,27 +5251,6 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
                 or rust.count("let holes = snapshot_holes(tail, self.spill.known_nils);") != 1
                 or rust.partition("mod tests {")[0].count("known_nils") != 6):
             raise ValueError("review cached nil run adoption, clipping and invalidation")
-    if name == "hole_prefix":
-        clauses = """        while n < tail.len() && matches!(tail[n], Value::Nil)
-            invariant n <= tail.len(),
-                forall |j:int| 0 <= j < n ==> #[trigger] tail@[j] == Value::Nil,
-            decreases tail.len()-n,
-        {"""
-        if verus.count(clauses) != 1:
-            raise ValueError("hole_prefix annotations changed")
-        verus = verus.replace(clauses, "        while n < tail.len() && matches!(tail[n], Value::Nil) {")
-    if name == "local_slot":
-        # Ignore only the exact proof clauses between the condition and
-        # opening brace. Keep both loop control and loop body in the check.
-        clauses = """        while n != 0
-            invariant
-                n <= locals.len(),
-                lookup(locals@, name@, n as nat) == lookup(locals@, name@, locals@.len()),
-            decreases n,
-        {"""
-        if verus.count(clauses) != 1:
-            raise ValueError("local_slot loop annotations changed")
-        verus = verus.replace(clauses, "        while n != 0 {")
     if name == "caller_slots":
         method = """    pub(super) fn gc_prefix(&self, thread: usize, frames: usize) -> usize {
         let prefix = thread_prefix(&self.call_bases, thread);
@@ -7022,8 +6826,6 @@ fn publish_integer(cell: &Slot, value: i64) {
     if name == "set_host_hook":
         signature = "fn set_host_hook(&mut self, token: i64, mask: u8, count: i32)"
         rust = rust.replace("pub(super) " + signature + " {", signature + " -> () {")
-    if name == "defer_value":
-        rust = rust.replace("key: K, value: K) {", "key: K, value: K) -> () {")
     if name == "finish_mark":
         threads = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
         records = """    pub(super) fn has_thread_records(&self) -> bool {
@@ -8737,7 +8539,7 @@ fn primitive_math_with_mul(
     load_frame_extra = """    fn extra(&mut self) -> Result<usize> {
         fetch_extra(&self.function.proto.code, &mut self.pc)
     }"""
-    load_pool = """    fn constant(&self, n: usize) -> Result<Value> {
+    load_pool = """    pub(crate) fn constant(&self, n: usize) -> Result<Value> {
         Ok(
             match self
                 .function
@@ -9314,13 +9116,6 @@ fn primitive_math_with_mul(
         }
         Ok(exprs.len() + 1)
     }"""
-    logical_short_return = """    let short = match (word >> 16) & 255 {
-        1 => Opcode::Return0,
-        2 => Opcode::Return1,
-        _ => return Some(long),
-    };
-    Some((word & 0x00ff_7f80) | short as u32)
-}"""
     ops = (ROOT / "src/ops.rs").read_text(encoding="utf8")
     truth_body = """pub fn truth(v: &Value) -> bool {
     !matches!(v, Nil | Bool(false))
@@ -9329,7 +9124,7 @@ fn primitive_math_with_mul(
     local_copy = "Place::Local(reg) => self.emit(Op::Move, dest, reg, 0),"
     if (any(codegen.count(part) != 1 for part in (
                 logical_values, logical_local_returns, logical_return_emit,
-                logical_result_list, logical_short_return, local_copy))
+                logical_result_list, local_copy))
             or ops.count(truth_body) != 1 or source.count(fixed_return) != 1):
         raise ValueError("review logical source selection and single-result return")
     comparison_value = """    fn binary(&mut self, op: &str, reg: usize, lhs: usize, rhs: usize) -> Result<()> {

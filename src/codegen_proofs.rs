@@ -58,7 +58,7 @@ fn negating_fast_immediates_preserves_the_original_operand() {
     let negate: bool = kani::any();
     let input = i128::from(original);
     let fast = if negate { -input } else { input };
-    let pair = immediate_pair(original, negate);
+    let pair = crate::kernels::lowering::immediate_pair(original, negate);
     assert!(pair.is_some() == (-127 <= input && input <= 128 && -127 <= fast && fast <= 128));
     if let Some((c, b)) = pair {
         assert!(c <= 255 && b <= 255);

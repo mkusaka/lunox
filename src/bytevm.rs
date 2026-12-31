@@ -5,16 +5,20 @@ pub(super) mod register_loop;
 use super::locals::{extra_field, shared_extra, with_extra};
 use super::meta::Operation;
 use super::{Key, Lua, Rc, RefCell, Result, Slot, Value, Values, at, table_id, truth};
-use crate::chunk::{Constant, Proto, Upvalue};
+use crate::chunk::{Constant, Proto};
+use crate::kernels::arguments::{argument_gap, hole_prefix, snapshot_holes};
 use crate::kernels::concat::concat_window;
 use crate::kernels::constructor::list_key;
+use crate::kernels::fallback::arithmetic_operands;
 use crate::kernels::fetch::fetch_word;
 use crate::kernels::flow::{
     fetch_arithmetic, fetch_extra, jump_pc, native_tail_return, open_top, paired_jump,
 };
 use crate::kernels::metamethod_site::{concat_pair, metamethod_site};
+use crate::kernels::open_results::{adopt_prefix, return_len, split_holes};
 use crate::kernels::operands::{result_end, split_range};
 use crate::kernels::register::primitive_integer;
+use crate::kernels::upvalues::bind_slots;
 use crate::kernels::writer::blame_register;
 use crate::opcode::{Instruction, Opcode};
 
@@ -124,25 +128,6 @@ pub(super) struct ByteFn {
     pub(super) upvalues: Vec<Slot>,
 }
 
-fn bind_slots(
-    items: &[Upvalue],
-    registers: &[Slot],
-    inherited: &[Slot],
-) -> std::result::Result<Vec<Slot>, &'static str> {
-    let mut slots = Vec::with_capacity(items.len());
-    while slots.len() < items.len() {
-        let item = &items[slots.len()];
-        let i = usize::from(item.index);
-        let slot = if item.in_stack {
-            registers.get(i).ok_or("invalid register")?
-        } else {
-            inherited.get(i).ok_or("invalid upvalue")?
-        };
-        slots.push(slot.clone());
-    }
-    Ok(slots)
-}
-
 impl ByteFn {
     // A label above the short limit is the first saved name. Every
     // reader of the prototype must share that one string.
@@ -242,7 +227,7 @@ impl Suspension {
 
 /// A frame owns every value needed to continue after a CALL, including
 /// open results, captured registers and pending scope-exit handlers.
-pub(super) struct Frame {
+pub(crate) struct Frame {
     function: Rc<ByteFn>,
     pub(super) owner: Option<usize>,
     #[cfg(feature = "c-host")]
@@ -284,39 +269,9 @@ struct Spill {
     known_nils: usize,
 }
 
-fn split_holes(len: usize, holes: usize) -> (usize, usize) {
-    (len.min(holes), len.saturating_sub(holes))
-}
-
-fn hole_prefix(tail: &[Value]) -> usize {
-    if tail.len() < 256 {
-        return 0;
-    }
-    let mut n = 0;
-    while n < tail.len() && matches!(tail[n], Value::Nil) {
-        n += 1;
-    }
-    n
-}
-
-fn snapshot_holes(tail: &[Value], known: usize) -> usize {
-    if known == 0 {
-        hole_prefix(tail)
-    } else if tail.len() < 256 {
-        0
-    } else {
-        known.min(tail.len())
-    }
-}
-
 fn scalar_prefix(tail: &[Value]) -> Option<usize> {
     let holes = hole_prefix(tail);
     tail[holes..].iter().all(scalar).then_some(holes)
-}
-
-// Both lengths partition one existing argument slice.
-fn argument_gap(fixed: usize, holes: usize) -> std::ops::Range<usize> {
-    holes..holes + fixed
 }
 
 // Binding fixed parameters consumes a prefix of the argument vector.
@@ -409,40 +364,6 @@ fn scalar(v: &Value) -> bool {
         v,
         Value::Nil | Value::Bool(_) | Value::Int(_) | Value::Float(_)
     )
-}
-
-// Reuse the incoming allocation only when it overwrites every live spill
-// value. Otherwise the untouched suffix must remain observable to hooks.
-fn adopt_prefix(start: usize, count: usize, registers: usize, old: usize) -> Option<usize> {
-    let fixed = registers.checked_sub(start)?;
-    let tail = count.checked_sub(fixed)?;
-    (tail != 0 && tail >= old).then_some(fixed)
-}
-
-fn return_len(range: (usize, usize), registers: usize, spill: (usize, usize)) -> Option<usize> {
-    let (begin, end) = range;
-    let (prefix, tail) = spill;
-    let aligned = registers.checked_sub(begin) == Some(prefix);
-    if aligned && end > registers && end - registers <= tail {
-        Some(end - begin)
-    } else {
-        None
-    }
-}
-
-fn arithmetic_operands(r: &Frame, helper: Instruction) -> Result<(Value, Value)> {
-    let x = r.read(helper.a())?;
-    let opcode = helper.opcode()?;
-    let y = match opcode {
-        Opcode::Mmbini => Value::Int(helper.sb()),
-        Opcode::Mmbink => r.constant(helper.b())?,
-        _ => r.read(helper.b())?,
-    };
-    if helper.k() && opcode != Opcode::Mmbin {
-        Ok((y, x))
-    } else {
-        Ok((x, y))
-    }
 }
 
 #[cfg(kani)]
@@ -923,7 +844,7 @@ impl Frame {
         self.regs.get(n).ok_or_else(|| "invalid register".into())
     }
 
-    fn read(&self, n: usize) -> Result<Value> {
+    pub(crate) fn read(&self, n: usize) -> Result<Value> {
         Ok(self.reg(n)?.borrow().clone())
     }
 
@@ -932,7 +853,7 @@ impl Frame {
         Ok(())
     }
 
-    fn constant(&self, n: usize) -> Result<Value> {
+    pub(crate) fn constant(&self, n: usize) -> Result<Value> {
         Ok(
             match self
                 .function
@@ -2055,7 +1976,7 @@ impl Lua {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chunk::dump;
+    use crate::chunk::{Upvalue, dump};
 
     #[test]
     fn metamethod_yields_commit_only_on_return_and_keep_the_error_site() -> Result<()> {

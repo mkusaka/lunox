@@ -6,6 +6,9 @@ use vstd::prelude::*;
 #[path = "../src/kernels/operands.rs"]
 mod kernels;
 pub(crate) use kernels::*;
+#[path = "../src/kernels/frame.rs"]
+mod frame_kernel;
+pub(crate) use frame_kernel::*;
 
 verus! {
     fn range_member(base: usize, len: usize, top: usize, index: usize) -> (reg: usize)
@@ -61,72 +64,6 @@ spec fn eligible(frame:Parked,thread:usize,depth:usize) -> bool {
     frame.thread==thread && frame.depth==depth && !frame.detached
 }
 
-    fn parked_suffix(frames: &[Parked], thread: usize, depth: usize) -> (first: usize)
-        ensures
-            first<=frames.len(),
-            forall |j:int| first<=j<frames.len() ==> #[trigger] eligible(frames@[j],thread,depth),
-            first>0 ==> !eligible(frames@[first-1],thread,depth),
-    {
-        // START RUST
-        let mut n = frames.len();
-        while n != 0
-            invariant
-                n<=frames.len(),
-                forall |j:int| n<=j<frames.len() ==> #[trigger] eligible(frames@[j],thread,depth),
-            decreases n,
-        {
-            let frame = &frames[n - 1];
-            if frame.thread != thread || frame.depth != depth || frame.detached {
-                return n;
-            }
-            n -= 1;
-        }
-        n
-        // END RUST
-    }
-
-    fn slot_prefix(old: &[Slot], want: &[Slot]) -> (kept: usize)
-        ensures
-            kept<=old.len(), kept<=want.len(),
-            old@.take(kept as int)==want@.take(kept as int),
-            kept<old.len() && kept<want.len() ==> old@[kept as int]!=want@[kept as int],
-    {
-        // START RUST
-        let mut n = 0;
-        while n < old.len() && n < want.len() && Rc::ptr_eq(&old[n], &want[n])
-            invariant
-                n<=old.len(), n<=want.len(),
-                forall |j:int| 0<=j<n ==> old@[j]==want@[j],
-            decreases old.len()-n,
-        {
-            n += 1;
-        }
-        n
-        // END RUST
-    }
-
-    fn root_slots(slots: &mut Vec<Slot>, base: usize, regs: &[Slot], captures: &[Slot]) -> (out: ())
-        requires
-            base<=old(slots).len(),
-            base+regs.len()+captures.len()<=usize::MAX,
-        ensures
-            final(slots)@ =~= old(slots)@.take(base as int)+regs@+captures@,
-    {
-        let ghost original=slots@;
-        // START RUST
-        let old = &slots[base..];
-        let fixed = slot_prefix(old, regs);
-        let shared = if fixed == regs.len() {
-            slot_prefix(&old[fixed..], captures)
-        } else {
-            0
-        };
-        assert(original.take(base+fixed+shared) =~= original.take(base as int)+regs@.take(fixed as int)+captures@.take(shared as int));
-        slots.truncate(base + fixed + shared);
-        slots.extend_from_slice(&regs[fixed..]);
-        slots.extend_from_slice(&captures[shared..]);
-        // END RUST
-    }
 }
 
 mod active {

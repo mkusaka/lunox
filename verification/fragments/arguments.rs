@@ -1,66 +1,15 @@
 //! Fresh parameter registers and the owned variadic suffix.
 use super::*;
 
+#[path = "../../src/kernels/arguments.rs"]
+mod kernels;
+pub(crate) use kernels::*;
+
 #[path = "abc.rs"]
 mod encoding;
 use encoding::encode as abc_bits;
 
 verus! {
-    fn argument_gap(fixed: usize, holes: usize) -> (gap: std::ops::Range<usize>)
-        requires fixed+holes <= usize::MAX,
-        ensures gap.start == holes, gap.end == holes+fixed,
-    {
-        // START RUST
-        holes..holes + fixed
-        // END RUST
-    }
-
-    fn hole_prefix(tail: &[Value]) -> (out: usize)
-        ensures
-            out <= tail.len(),
-            tail.len() < 256 ==> out == 0,
-            forall |j:int| 0 <= j < out ==> #[trigger] tail@[j] == Value::Nil,
-            tail.len() >= 256 && out < tail.len() ==> tail@[out as int] != Value::Nil,
-    {
-        // START RUST
-        if tail.len() < 256 {
-            return 0;
-        }
-        let mut n = 0;
-        while n < tail.len() && matches!(tail[n], Value::Nil)
-            invariant n <= tail.len(),
-                forall |j:int| 0 <= j < n ==> #[trigger] tail@[j] == Value::Nil,
-            decreases tail.len()-n,
-        {
-            n += 1;
-        }
-        n
-        // END RUST
-    }
-
-    // A zero hint requests a fresh scan. A retained hint can extend
-    // beyond the clipped range, but cannot hide its first non-nil value.
-    fn snapshot_holes(tail: &[Value], known: usize) -> (out: usize)
-        requires
-            forall |j:int| 0 <= j < known && j < tail.len() ==> #[trigger] tail@[j] == Value::Nil,
-            0 < known < tail.len() ==> tail@[known as int] != Value::Nil,
-        ensures
-            out <= tail.len(),
-            tail.len() < 256 ==> out == 0,
-            forall |j:int| 0 <= j < out ==> #[trigger] tail@[j] == Value::Nil,
-            tail.len() >= 256 && out < tail.len() ==> tail@[out as int] != Value::Nil,
-    {
-        // START RUST
-        if known == 0 {
-            hole_prefix(tail)
-        } else if tail.len() < 256 {
-            0
-        } else {
-            known.min(tail.len())
-        }
-        // END RUST
-    }
-
     fn clipped_prefix(tail: &[Value], used: usize) -> (out: usize)
         requires used <= tail.len(),
         ensures

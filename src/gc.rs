@@ -11,12 +11,14 @@ use crate::kernels::bitmap::{
     advance_work, host_thread_charge, prototype_charge, start_host_cycle,
 };
 use crate::kernels::finalization::{begin_finalization, pend_finalizer};
+use crate::kernels::frame::{parked_suffix, root_slots};
 pub(super) use crate::kernels::guest_layout::string_bytes;
 use crate::kernels::guest_layout::{cell_cost, closure_bytes, prototype_bytes};
 #[cfg(test)]
 use crate::kernels::host_budget::list_sweeps;
 #[cfg(any(feature = "c-host", test))]
 use crate::kernels::host_budget::{callback_starts, sweep_batches, sweep_pause};
+use crate::kernels::queue::{defer_value, pop_mark};
 use crate::kernels::string_batch::{charge_count, percent_ceiling, step_quota};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -232,25 +234,11 @@ struct HostStackRoots {
 // A synchronous caller can retain live to-be-closed variables while
 // an inner block or function is running. Its existing root interval
 // survives nested root marks, including collections inside a closer.
-struct Parked {
+pub(crate) struct Parked {
     slots: std::ops::Range<usize>,
-    thread: usize,
-    depth: usize,
-    detached: bool,
-}
-
-// Error unwinding can detach only the active suffix of this thread
-// and protection depth. A previous unwind may have detached it already.
-fn parked_suffix(frames: &[Parked], thread: usize, depth: usize) -> usize {
-    let mut n = frames.len();
-    while n != 0 {
-        let frame = &frames[n - 1];
-        if frame.thread != thread || frame.depth != depth || frame.detached {
-            return n;
-        }
-        n -= 1;
-    }
-    n
+    pub(crate) thread: usize,
+    pub(crate) depth: usize,
+    pub(crate) detached: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -260,30 +248,6 @@ pub(super) struct Mark {
     objects: usize,
     #[cfg(feature = "c-host")]
     host_stacks: usize,
-}
-
-// A nested call can replace the value inside a register without
-// changing its slot. CLOSE, on the other hand, can detach a captured
-// register while preserving its current value. Compare identity only.
-fn slot_prefix(old: &[Slot], want: &[Slot]) -> usize {
-    let mut n = 0;
-    while n < old.len() && n < want.len() && Rc::ptr_eq(&old[n], &want[n]) {
-        n += 1;
-    }
-    n
-}
-
-fn root_slots(slots: &mut Vec<Slot>, base: usize, regs: &[Slot], captures: &[Slot]) {
-    let old = &slots[base..];
-    let fixed = slot_prefix(old, regs);
-    let shared = if fixed == regs.len() {
-        slot_prefix(&old[fixed..], captures)
-    } else {
-        0
-    };
-    slots.truncate(base + fixed + shared);
-    slots.extend_from_slice(&regs[fixed..]);
-    slots.extend_from_slice(&captures[shared..]);
 }
 
 impl Roots {
@@ -438,36 +402,10 @@ impl Roots {
     }
 }
 
-#[inline]
-fn defer_value<K: Copy + Ord>(pending: &mut BTreeMap<K, Vec<K>>, key: K, value: K) {
-    if let Some(values) = pending.get_mut(&key) {
-        values.push(value);
-    } else {
-        pending.insert(key, vec![value]);
-    }
-}
-
-// Only a first visit wakes the values waiting on this key.
-#[inline]
-fn pop_mark<K: Copy + Ord>(
-    queue: &mut Vec<K>,
-    marked: &mut BTreeSet<K>,
-    pending: &mut BTreeMap<K, Vec<K>>,
-) -> Option<(K, bool)> {
-    let obj = queue.pop()?;
-    if !marked.insert(obj) {
-        return Some((obj, false));
-    }
-    if let Some(mut values) = pending.remove(&obj) {
-        queue.append(&mut values);
-    }
-    Some((obj, true))
-}
-
 #[path = "gc_edges.rs"]
 mod edges;
 #[path = "gc_observation.rs"]
-mod observation;
+pub(crate) mod observation;
 
 // Lua 5.5 stores GC ratios as an excess-7 float with four fraction bits.
 pub(super) fn encode(value: u32) -> u8 {

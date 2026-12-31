@@ -1,21 +1,15 @@
 //! Production register growth and indexed loads through the register machine.
 use super::*;
 
+#[path = "../../src/kernels/constants.rs"]
+mod kernels;
+pub(crate) use kernels::*;
+
 verus! {
 #[repr(u8)]
 pub(crate) enum Wire { Loadk = 3, Loadkx = 4, Tbc = 55, Tailcall = 69, Return = 70, Return0 = 71, Return1 = 72, Tforprep = 75, Extraarg = 84 }
 
     const MAX_SHORT_STRING: usize = 40;
-
-    pub(crate) fn can_emit_self(index: usize, len: usize) -> (out: bool)
-        ensures
-            out == (len <= 40 && index <= 255),
-            !out == (len > 40 || index > 255),
-    {
-        // START RUST
-        len <= MAX_SHORT_STRING && short_constant(index)
-        // END RUST
-    }
 
 proof fn decode(dest:u32,index:u32)
     requires dest < 255, index < 33554432,
@@ -42,44 +36,6 @@ proof fn decode(dest:u32,index:u32)
             long == 4u32 | (dest << 7),
             extra == 84u32 | (index << 7);
 }
-
-    fn constant_words(dest: usize, index: usize) -> (out: Option<(Instruction, Option<Instruction>)>)
-        ensures
-            out.is_some() == (dest < 255 && index < 33554432),
-            out.is_some() ==> ({
-                let (w,extra) = out.unwrap();
-                a_of(w.0) == dest &&
-                if index < 131072 {
-                    tag(w.0) == 3 && bx_of(w.0) == index && extra.is_none()
-                } else {
-                    tag(w.0) == 4 && bx_of(w.0) == 0 && extra.is_some()
-                    && tag(extra.unwrap().0) == 84 && delta(extra.unwrap().0)+16777215 == index
-                }
-            }),
-    {
-        proof {
-            assert(1usize << 25 == 33554432usize) by(bit_vector);
-            assert(1usize << 17 == 131072usize) by(bit_vector);
-            if dest < 255 && index < 33554432 {
-                decode(dest as u32,index as u32);
-            }
-        }
-        // START RUST
-        use crate::opcode::Opcode;
-        if dest >= 255 || index >= (1 << 25) {
-            return None;
-        }
-        let a = (dest as u32) << 7;
-        let k = index as u32;
-        if index < (1 << 17) {
-            Some((Instruction(Opcode::Loadk as u32 | a | (k << 15)), None))
-        } else {
-            let load = Instruction(Opcode::Loadkx as u32 | a);
-            let extra = Instruction(Opcode::Extraarg as u32 | (k << 7));
-            Some((load, Some(extra)))
-        }
-        // END RUST
-    }
 
 fn load_index(r:&mut Frame,dest:usize,index:usize) -> (out:Result<()>)
     requires
@@ -552,24 +508,6 @@ proof fn checked_stream(p:Pool<Bytes>,src:Seq<Option<Bytes>>,budget:nat)
         }
     }
 }
-
-    fn string_budget(remaining: usize, len: usize) -> (left: Option<usize>)
-        ensures left.is_some() == (len <= remaining),
-            left.is_some() ==> left.unwrap() == remaining-len,
-    {
-        // START RUST
-        remaining.checked_sub(len)
-        // END RUST
-    }
-
-    fn string_field(n: usize) -> (value: u64)
-        requires n < u64::MAX,
-        ensures value == n+1, value > 0,
-    {
-        // START RUST
-        n as u64 + 1
-        // END RUST
-    }
 
 // A successful charged write uses the same length or earlier identifier
 // as send. The reader charges the decoded raw value in both branches.

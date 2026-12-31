@@ -3,7 +3,12 @@
 use crate::chunk::{Constant, MAX_SHORT_STRING, Proto, Upvalue};
 use crate::compiler::{Block, Expr, FunctionLines, Stmt};
 use crate::kernels::assignment::{Place, adjusted_arity, rewrite_conflict};
+pub(crate) use crate::kernels::constants::can_emit_self;
+use crate::kernels::constants::constant_words;
+use crate::kernels::environment::child_environment;
 use crate::kernels::operands::{frame_size, short_constant};
+use crate::kernels::sequence::{captures_stack, has_closer, specialize_code};
+use crate::kernels::upvalues::{child_upvalue, resolve_parent, upvalue_slot};
 use crate::opcode::{Instruction, Opcode as Op};
 use std::collections::HashSet;
 
@@ -18,159 +23,6 @@ type Result<T> = std::result::Result<T, String>;
 
 fn byte(n: usize) -> Result<u8> {
     n.try_into().map_err(|_| "bytecode operand overflow".into())
-}
-
-// Name membership is separate from lexical register order. In particular,
-// _ENV is always resolvable and needs no entry in the outer set.
-fn add_name(names: &mut HashSet<String>, name: &str) {
-    if name == "_ENV" {
-        return;
-    }
-    let key = name.to_owned();
-    names.insert(key);
-}
-
-fn copy_outer(names: &HashSet<String>) -> HashSet<String> {
-    let mut out = HashSet::new();
-    let mut it = names.iter();
-    loop {
-        let Some(name) = it.next() else {
-            return out;
-        };
-        add_name(&mut out, name.as_str());
-    }
-}
-
-fn child_environment(
-    outer: &HashSet<String>,
-    captures: &[String],
-    locals: &[(String, usize)],
-) -> HashSet<String> {
-    let mut out = copy_outer(outer);
-    let mut i = 0usize;
-    while i < captures.len() {
-        add_name(&mut out, captures[i].as_str());
-        i += 1;
-    }
-    let mut j = 0usize;
-    while j < locals.len() {
-        add_name(&mut out, locals[j].0.as_str());
-        j += 1;
-    }
-    out
-}
-
-// Preserve first-use order, including transitive captures from children.
-fn upvalue_slot(captured: &mut Vec<String>, outer: &HashSet<String>, name: &str) -> Option<usize> {
-    let mut i = 0;
-    while i < captured.len() {
-        if captured[i].as_str() == name {
-            return Some(i);
-        }
-        i += 1;
-    }
-    if name != "_ENV" && !outer.contains(name) {
-        return None;
-    }
-    captured.push(name.to_owned());
-    Some(i)
-}
-
-fn resolve_parent(
-    locals: &[(String, usize)],
-    captured: &mut Vec<String>,
-    outer: &HashSet<String>,
-    name: &str,
-) -> Option<(bool, usize)> {
-    if let Some(reg) = lowering::local_slot(locals, name) {
-        return Some((true, reg));
-    }
-    Some((false, upvalue_slot(captured, outer, name)?))
-}
-
-fn child_upvalue(in_stack: bool, index: usize) -> Option<Upvalue> {
-    Some(Upvalue {
-        in_stack,
-        index: u8::try_from(index).ok()?,
-        kind: 0,
-    })
-}
-
-fn captures_stack(slots: &[Upvalue]) -> bool {
-    let mut i = 0;
-    while i < slots.len() {
-        if slots[i].in_stack {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
-
-fn return_rewrite_allowed(flags: u8, children: &[Proto], code: &[u32]) -> bool {
-    if flags > 2 {
-        return false;
-    }
-    let mut i = 0;
-    while i < children.len() {
-        if captures_stack(&children[i].upvalues) {
-            return false;
-        }
-        i += 1;
-    }
-    !has_closer(code)
-}
-
-fn specialize_code(flags: u8, children: &[Proto], code: &mut [u32]) -> bool {
-    if !return_rewrite_allowed(flags, children, code) {
-        return true;
-    }
-    let mut i = 0;
-    while i < code.len() {
-        let Some(word) = specialize_return(code[i]) else {
-            return false;
-        };
-        code[i] = word;
-        i += 1;
-    }
-    true
-}
-
-fn has_closer(code: &[u32]) -> bool {
-    use crate::opcode::Opcode;
-    let mut i = 0;
-    while i < code.len() {
-        let op = code[i] & 127;
-        if op == Opcode::Tbc as u32 || op == Opcode::Tforprep as u32 {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
-
-// An uncaptured frame with no pending close needs no K bit. A nonzero
-// C still adjusts hidden varargs and prevents a short return. Tail calls
-// retain their argument count and adjustment regardless of arity.
-fn specialize_return(word: u32) -> Option<u32> {
-    use crate::opcode::Opcode;
-    let op = word & 127;
-    if op > Opcode::Extraarg as u32 {
-        return None;
-    }
-    if op != Opcode::Return as u32 && op != Opcode::Tailcall as u32 {
-        return Some(word);
-    }
-    let long = word & 0xffff_7fff;
-    if op == Opcode::Tailcall as u32 || word >> 24 != 0 {
-        return Some(long);
-    }
-    let short = match (word >> 16) & 255 {
-        1 => Opcode::Return0,
-        2 => Opcode::Return1,
-        _ => return Some(long),
-    };
-    Some((word & 0x00ff_7f80) | short as u32)
 }
 
 fn constructor_hints(hash: usize, array: usize, open: bool) -> Option<(usize, usize)> {
@@ -238,40 +90,6 @@ fn setlist_words_preserve_batch_and_offset() {
             Some(offset as usize)
         );
     }
-}
-
-pub(crate) fn can_emit_self(index: usize, len: usize) -> bool {
-    len <= MAX_SHORT_STRING && short_constant(index)
-}
-
-// Check both operands before emitting either word. LOADK has a 17-bit Bx.
-// In the extended form only the following EXTRAARG carries the index.
-fn constant_words(dest: usize, index: usize) -> Option<(Instruction, Option<Instruction>)> {
-    use crate::opcode::Opcode;
-    if dest >= 255 || index >= (1 << 25) {
-        return None;
-    }
-    let a = (dest as u32) << 7;
-    let k = index as u32;
-    if index < (1 << 17) {
-        Some((Instruction(Opcode::Loadk as u32 | a | (k << 15)), None))
-    } else {
-        let load = Instruction(Opcode::Loadkx as u32 | a);
-        let extra = Instruction(Opcode::Extraarg as u32 | (k << 7));
-        Some((load, Some(extra)))
-    }
-}
-
-// The arithmetic opcode may negate an immediate (SUB via ADDI, SHL via
-// SHRI), but MMBINI must still carry the original signed operand.
-fn immediate_pair(value: i64, negate: bool) -> Option<(usize, usize)> {
-    let original = u8::try_from(value.checked_add(127)?).ok()?;
-    let fast = if negate {
-        254u8.checked_sub(original)?
-    } else {
-        original
-    };
-    Some((fast.into(), original.into()))
 }
 
 fn bx(op: crate::opcode::Opcode, dest: usize, index: usize) -> Result<u32> {
@@ -2325,6 +2143,8 @@ mod verification;
 mod tests {
     use super::*;
     use crate::compiler::compile;
+    use crate::kernels::lowering::immediate_pair;
+    use crate::kernels::sequence::specialize_return;
 
     #[test]
     fn source_identifiers_share_one_scanner_owner() -> Result<()> {

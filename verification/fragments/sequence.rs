@@ -1,34 +1,16 @@
 //! Transfer a straight-line callee through a fixed-arity call.
 use super::*;
 
+#[path = "../../src/kernels/sequence.rs"]
+mod kernels;
+pub(crate) use kernels::*;
+
 verus! {
-spec fn closer(w:u32) -> bool {
+pub(crate) open spec fn closer(w:u32) -> bool {
     tag(w)==55 || tag(w)==75
 }
 
-    fn has_closer(code: &[u32]) -> (found: bool)
-        ensures found == (exists |j:int| 0<=j<code.len() && closer(#[trigger] code@[j])),
-    {
-        // START RUST
-        use crate::opcode::Opcode;
-        let mut i = 0;
-        while i < code.len()
-            invariant
-                i <= code.len(),
-                forall |j:int| 0<=j<i ==> !closer(#[trigger] code@[j]),
-            decreases code.len()-i,
-        {
-            let op = code[i] & 127;
-            if op == Opcode::Tbc as u32 || op == Opcode::Tforprep as u32 {
-                return true;
-            }
-            i += 1;
-        }
-        false
-        // END RUST
-    }
-
-spec fn rewritten(w:u32,v:u32) -> bool {
+pub(crate) open spec fn rewritten(w:u32,v:u32) -> bool {
     if tag(w)==70 && c_of(w)==0 && 1<=b_of(w)<=2 {
         tag(v)==70+b_of(w) && a_of(v)==a_of(w) && b_of(v)==b_of(w)
             && c_of(v)==0 && (v&32768u32)==0
@@ -53,44 +35,6 @@ proof fn short_fields(word:u32,t:u32)
         by(bit_vector) requires t<=72u32,v==(word & 0x00ff_7f80u32) | t;
 }
 
-    fn specialize_return(word: u32) -> (out: Option<u32>)
-        ensures out.is_some() == (tag(word)<=84),
-            out.is_some() ==> rewritten(word,out.unwrap()),
-    {
-        proof {
-            short_fields(word,71);
-            short_fields(word,72);
-            let v = word & 0xffff_7fffu32;
-            assert((word>>24)==((word>>24)&255u32)
-                && (v & 127u32)==(word & 127u32)
-                && ((v>>7)&255u32)==((word>>7)&255u32)
-                && ((v>>16)&255u32)==((word>>16)&255u32)
-                && ((v>>24)&255u32)==((word>>24)&255u32)
-                && (v&32768u32)==0u32)
-                by(bit_vector) requires v==(word & 0xffff_7fffu32);
-        }
-        // START RUST
-        use crate::opcode::Opcode;
-        let op = word & 127;
-        if op > Opcode::Extraarg as u32 {
-            return None;
-        }
-        if op != Opcode::Return as u32 && op != Opcode::Tailcall as u32 {
-            return Some(word);
-        }
-        let long = word & 0xffff_7fff;
-        if op == Opcode::Tailcall as u32 || word >> 24 != 0 {
-            return Some(long);
-        }
-        let short = match (word >> 16) & 255 {
-            1 => Opcode::Return0,
-            2 => Opcode::Return1,
-            _ => return Some(long),
-        };
-        Some((word & 0x00ff_7f80) | short as u32)
-        // END RUST
-    }
-
 proof fn same_results(w:u32,v:u32,regs:Seq<Value>,j:int)
     requires j>=0, rewritten(w,v), fixed_return(w,regs.len() as int),
     ensures fixed_return(v,regs.len() as int), result_at(regs,w,j)==result_at(regs,v,j),
@@ -98,95 +42,18 @@ proof fn same_results(w:u32,v:u32,regs:Seq<Value>,j:int)
 }
 
 // Only direct children and the in_stack bit affect specialization.
-struct Upvalue { in_stack:bool, index:u8, kind:u8 }
-struct Proto { upvalues:Vec<Upvalue> }
+pub(crate) struct Upvalue { pub(crate) in_stack:bool, pub(crate) index:u8, pub(crate) kind:u8 }
+pub(crate) struct Proto { pub(crate) upvalues:Vec<Upvalue> }
 
-spec fn uncaptured(slots:Seq<Upvalue>) -> bool {
+pub(crate) open spec fn uncaptured(slots:Seq<Upvalue>) -> bool {
     forall |j:int| 0<=j<slots.len() ==> !slots[j].in_stack
 }
 
-    fn captures_stack(slots: &[Upvalue]) -> (found: bool)
-        ensures found == !uncaptured(slots@),
-    {
-        // START RUST
-        let mut i = 0;
-        while i < slots.len()
-            invariant
-                i <= slots.len(),
-                forall |j:int| 0<=j<i ==> !slots@[j].in_stack,
-            decreases slots.len()-i,
-        {
-            if slots[i].in_stack {
-                return true;
-            }
-            i += 1;
-        }
-        false
-        // END RUST
-    }
-
-spec fn eligible(flags:u8,children:Seq<Proto>,code:Seq<u32>) -> bool {
+pub(crate) open spec fn eligible(flags:u8,children:Seq<Proto>,code:Seq<u32>) -> bool {
     flags <= 2
         && (forall |j:int| 0<=j<children.len() ==> uncaptured(children[j].upvalues@))
         && (forall |j:int| 0<=j<code.len() ==> !closer(#[trigger] code[j]))
 }
-
-    fn return_rewrite_allowed(flags: u8, children: &[Proto], code: &[u32]) -> (allowed: bool)
-        ensures allowed == eligible(flags,children@,code@),
-    {
-        // START RUST
-        if flags > 2 {
-            return false;
-        }
-        let mut i = 0;
-        while i < children.len()
-            invariant
-                i <= children.len(),
-                forall |j:int| 0<=j<i ==> uncaptured(children@[j].upvalues@),
-            decreases children.len()-i,
-        {
-            if captures_stack(&children[i].upvalues) {
-                return false;
-            }
-            i += 1;
-        }
-        !has_closer(code)
-        // END RUST
-    }
-
-    fn specialize_code(flags: u8, children: &[Proto], code: &mut [u32]) -> (ok: bool)
-        ensures
-            final(code).len()==old(code).len(),
-            !eligible(flags,children@,old(code)@) ==> ok && final(code)@==old(code)@,
-            eligible(flags,children@,old(code)@) ==> (
-                ok == (forall |j:int| 0<=j<old(code).len() ==> tag(#[trigger] old(code)@[j])<=84)
-                && (ok ==> forall |j:int| 0<=j<old(code).len() ==>
-                    rewritten(old(code)@[j],#[trigger] final(code)@[j]))
-            ),
-    {
-        // START RUST
-        if !return_rewrite_allowed(flags, children, code) {
-            return true;
-        }
-        let mut i = 0;
-        while i < code.len()
-            invariant
-                eligible(flags,children@,old(code)@),
-                i <= code.len() == old(code).len(),
-                forall |j:int| 0<=j<i ==> tag(#[trigger] old(code)@[j])<=84,
-                forall |j:int| 0<=j<i ==> rewritten(old(code)@[j],#[trigger] code@[j]),
-                forall |j:int| i<=j<code.len() ==> #[trigger] code@[j]==old(code)@[j],
-            decreases code.len()-i,
-        {
-            let Some(word) = specialize_return(code[i]) else {
-                return false;
-            };
-            code[i] = word;
-            i += 1;
-        }
-        true
-        // END RUST
-    }
 
 spec fn params(input:Seq<Value>,a:u8,b:u8,n:nat) -> Seq<Value> {
     Seq::new(n,|i:int| if i<b-1 { input[a+1+i] } else { Nil })

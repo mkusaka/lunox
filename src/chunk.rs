@@ -1,6 +1,7 @@
 //! Binary chunk codec for Lua 5.5 with little-endian 32-bit instructions,
 //! 64-bit integers and binary64 floats. Decoding checks the container layout,
 //! not the semantics of arbitrary instructions. Do not treat it as a verifier.
+use crate::kernels::constants::{string_budget, string_field};
 use crate::kernels::varint::read_groups;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -242,17 +243,6 @@ struct Reader<'a> {
     strings: WireStrings<'a>,
     remaining_bytes: usize,
     remaining_entries: usize,
-}
-
-// Both definitions and references charge the full decoded string length.
-fn string_budget(remaining: usize, len: usize) -> Option<usize> {
-    remaining.checked_sub(len)
-}
-
-// Literal payloads include a terminator, and string indices are one-based.
-// The input is either a budgeted length or an index into allocated storage.
-fn string_field(n: usize) -> u64 {
-    n as u64 + 1
 }
 
 fn field_end(pos: usize, width: usize, len: usize) -> Option<usize> {

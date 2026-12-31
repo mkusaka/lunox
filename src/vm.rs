@@ -401,7 +401,7 @@ fn stream_binding(id: usize, pair: [(usize, usize); 2]) -> Option<usize> {
 
 // A closure captures bindings at declaration, sharing the cells of those
 // bindings. Objects only contain numeric references into the owning VM.
-type Slot = Rc<RefCell<Value>>;
+pub(crate) type Slot = Rc<RefCell<Value>>;
 type ScalarCallback = Box<dyn Fn(&[Value]) -> Result<Values>>;
 enum Callback {
     Rust(ScalarCallback),
@@ -3518,9 +3518,9 @@ impl Lua {
 }
 
 #[path = "bytevm.rs"]
-mod bytevm;
+pub(crate) mod bytevm;
 #[path = "coroutine.rs"]
-mod coroutine;
+pub(crate) mod coroutine;
 #[path = "dump.rs"]
 mod dump;
 #[path = "inspection.rs"]
@@ -3555,7 +3555,7 @@ mod diagnostics;
 #[path = "io.rs"]
 mod io;
 #[path = "locals.rs"]
-mod locals;
+pub(crate) mod locals;
 #[path = "meta.rs"]
 mod meta;
 #[path = "package.rs"]
@@ -3564,7 +3564,7 @@ mod package;
 mod symbols;
 
 #[path = "gc.rs"]
-mod gc;
+pub(crate) mod gc;
 
 #[path = "table.rs"]
 mod table;
