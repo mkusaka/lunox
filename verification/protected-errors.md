@@ -236,6 +236,13 @@ and final cleanup restores the original three root vectors. This assumes
 representable lengths and supplied live bindings. It does not establish
 minimal liveness of all suspended registers.
 
+A handler that closes its own coroutine ends the attempts early. The
+retry model does not have this exit. The
+[state machine](README.md#coroutine-state-machine) covers it as a
+self-close while an error is raised. The fixture
+[self-close-order.lua](../tests/lua/self-close-order.lua) compares it with
+the reference.
+
 [The error argument proof](fragments/continuation.rs) covers the
 direct CALL and TAILCALL path after a native `error` has handed off
 its pending object. A matching results continuation with an argument
