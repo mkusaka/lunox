@@ -1,5 +1,7 @@
 //! Interpreter state, native libraries and Lua's adjustment of result lists.
 use crate::compiler::Block;
+#[cfg(all(feature = "c-host", target_os = "linux"))]
+use crate::kernels::host_stack::library_worker_limit;
 use crate::kernels::selection::{select_offset, selector_prefix, vararg_count, vararg_space};
 use crate::ops::{binary, render, truth, unary};
 use std::cell::{OnceCell, RefCell};
@@ -29,7 +31,7 @@ type LoadRefill<'a> = &'a mut dyn FnMut(&mut Lua, usize) -> Result<LoadPiece>;
 
 // Lua 5.5 LUAI_MAXCCALLS. Protected calls and handler retries consume
 // native frames even when the register VM stores them on the heap.
-const NATIVE_LIMIT: usize = 200;
+pub(crate) const NATIVE_LIMIT: usize = 200;
 const BASE_NATIVE_DEPTH: usize = 2;
 // Keep the numeric C selectors and Lua's option names in the same order.
 const GC_PARAMETERS: [&str; 6] = [
@@ -634,12 +636,6 @@ pub(super) fn protected_native_error(depth: usize, pending: usize) -> Option<&'s
 
 pub(super) fn reject_protected_overflow(depth: usize, handler: bool) -> bool {
     !handler || depth >= NATIVE_LIMIT
-}
-
-#[cfg(all(feature = "c-host", target_os = "linux"))]
-fn library_worker_limit(libraries: usize) -> usize {
-    let live = libraries.min(NATIVE_LIMIT);
-    NATIVE_LIMIT * 2 + 64 + live * 2
 }
 
 pub struct Lua {

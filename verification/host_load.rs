@@ -1,61 +1,17 @@
 //! Suffix splitting after decoding the C load request's optional sizes.
 //! The common source-as-name case has a zero-byte name suffix.
+#![feature(proc_macro_hygiene)]
 use vstd::prelude::*;
 
+#[path = "../src/kernels/host_load.rs"]
+mod kernels;
+pub(crate) use kernels::*;
+
 verus! {
-    fn load_boundaries(total: usize, name: usize, mode: usize) -> (result: Option<(usize, usize)>)
-        ensures
-            result.is_some() == (name + mode <= total),
-            result.is_some() ==> result.unwrap().0 <= result.unwrap().1 <= total,
-            result.is_some() ==> result.unwrap().0 + name == result.unwrap().1,
-            result.is_some() ==> result.unwrap().1 + mode == total,
-            result.is_some() ==> result.unwrap().0 + name + mode == total,
-    {
-        // START RUST
-        let mode_start = total.checked_sub(mode)?;
-        let name_start = mode_start.checked_sub(name)?;
-        Some((name_start, mode_start))
-        // END RUST
-    }
 }
 
 verus! {
 spec fn extent(n:i64) -> int { if n == -1 { 0 } else { n as int } }
-
-    fn load_length(n: i64) -> (out: std::result::Result<usize, &'static str>)
-        ensures
-            out.is_ok()==(-1<=n<=usize::MAX),
-            out.is_ok() ==> out.unwrap()==extent(n),
-    {
-        // START RUST
-        if n == -1 {
-            Ok(0)
-        } else {
-            usize::try_from(n).map_err(|_| "invalid load length")
-        }
-        // END RUST
-    }
-
-    fn load_splits(
-        total: usize,
-        name: i64,
-        mode: i64,
-    ) -> (out: std::result::Result<(usize, usize), &'static str>)
-        ensures
-            out.is_ok()==(-1<=name && -1<=mode && extent(name)+extent(mode)<=total),
-            out.is_ok() ==> {
-                let (a,b)=out.unwrap();
-                &&& a<=b<=total
-                &&& a+extent(name)==b
-                &&& b+extent(mode)==total
-                &&& name == -1 ==> a==b
-                &&& mode == -1 ==> b==total
-            },
-    {
-        // START RUST
-        load_boundaries(total, load_length(name)?, load_length(mode)?).ok_or("invalid load frame")
-        // END RUST
-    }
 
 // The C frame carries no suffix bytes for either sentinel. A missing
 // name aliases the source, while a missing mode denotes Lua nil.

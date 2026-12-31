@@ -14,8 +14,6 @@ KERNELS = [
     ("vm", "handler_frames", "native_call_full"),
     ("vm", "handler_frames", "enter_library_heap"),
     ("vm", "handler_frames", "leave_library_heap"),
-    ("debug", "host_entries", "short_span"),
-    ("source_labels", "host_entries", "label_row"),
     ("vm", "border", "sparse_border"),
     ("debug", "debug_indices", "debug_integer"),
     ("bytevm", "fragments/debug_join", "direct_captures"),
@@ -83,9 +81,6 @@ KERNELS = [
     ("lowering", "fragments/loop_words", "bx_word"),
     ("lowering", "fragments/loop_words", "loop_words"),
     ("validate", "fragments/loop_words", "loop_matches"),
-    ("host_api", "host_load", "load_boundaries"),
-    ("host_api", "host_load", "load_length"),
-    ("host_api", "host_load", "load_splits"),
     ("lowering", "fragments/branch", "comparison_order"),
     ("lowering", "fragments/branch", "compare_small"),
     ("lowering", "fragments/branch", "compare_pool"),
@@ -97,47 +92,10 @@ KERNELS = [
     ("lowering", "fragments/branch", "boolean_words"),
     ("lowering", "fragments/lowering", "indexed_event"),
     ("lowering", "fragments/lowering", "indexed_pair"),
-    ("host_api", "host_stack", "worker_room"),
-    ("vm", "host_stack", "library_worker_limit"),
-    ("host_api", "host_stack", "thread_baseline"),
-    ("host_api", "host_stack", "replace_stack"),
-    ("host_api", "host_stack", "replace_thread"),
-    ("host_api", "host_stack", "stack_target"),
-    ("host_api", "host_stack", "call_prefix"),
-    ("host_api", "host_stack", "transfer_prefix"),
-    ("host_api", "host_stack", "thread_prefix"),
-    ("host_api", "host_stack", "caller_slots"),
-    ("host_api", "host_stack", "callback_target"),
     ("coroutine", "host_stack", "resumed_prefix"),
-    ("host_api", "host_stack", "frame_target"),
     ("host_api", "host_stack", "reserve_stack"),
-    ("host_files", "host_input", "read_binding"),
-    ("host_files", "host_input", "write_binding"),
-    ("host_files", "host_input", "print_binding"),
-    ("host_files", "host_input", "block_fits"),
-    ("host_files", "host_input", "promotion_request"),
-    ("reader", "host_input", "number_step"),
-    ("reader", "host_input", "number_span"),
-    ("reader", "host_input", "file_mode"),
-    ("reader", "host_input", "callback_values"),
-    ("reader", "host_input", "write_end"),
-    ("reader", "host_input", "line_tail"),
-    ("reader", "host_input", "standard_operation"),
-    ("reader", "host_input", "stream_pair"),
-    ("reader", "host_input", "host_buffer_size"),
-    ("reader", "host_input", "write_progress"),
-    ("host_input", "host_input", "input_count"),
-    ("host_input", "host_input", "pushback"),
-    ("host_api", "host_input", "stdin_reply_fits"),
-    ("host_api", "host_input", "stream_errno"),
-    ("host_api", "host_threads", "continuation_boundary"),
-    ("coroutine", "host_threads", "resume_count"),
     ("chunk", "fragments/constants", "string_budget"),
     ("chunk", "fragments/constants", "string_field"),
-    ("host_api", "host_entries", "object_reply"),
-    ("host_api", "host_entries", "resize_token"),
-    ("host_api", "host_entries", "native_handle"),
-    ("host_libraries", "host_entries", "search_thread"),
     ("codegen", "fragments/constants", "constant_words"),
     ("codegen", "fragments/constants", "short_constant"),
     ("codegen", "fragments/constants", "can_emit_self"),
@@ -239,6 +197,27 @@ KERNELS = [
 
 # Verus reads these from src/kernels. Only their call sites are pinned.
 SHARED = [
+    ("host_api", "host_load", "load_splits"),
+    ("host_api", "host_threads", "continuation_boundary"),
+    ("coroutine", "host_threads", "resume_count"),
+    ("debug", "host_entries", "short_span"),
+    ("source_labels", "host_entries", "label_row"),
+    ("host_api", "host_entries", "object_reply"),
+    ("host_api", "host_entries", "resize_token"),
+    ("host_api", "host_entries", "native_handle"),
+    ("host_libraries", "host_entries", "search_thread"),
+    ("host_api", "host_stack", "worker_room"),
+    ("vm", "host_stack", "library_worker_limit"),
+    ("host_api", "host_stack", "thread_baseline"),
+    ("host_api", "host_stack", "replace_stack"),
+    ("host_api", "host_stack", "replace_thread"),
+    ("host_api", "host_stack", "stack_target"),
+    ("host_api", "host_stack", "call_prefix"),
+    ("host_api", "host_stack", "transfer_prefix"),
+    ("host_api", "host_stack", "thread_prefix"),
+    ("host_api", "host_stack", "caller_slots"),
+    ("host_api", "host_stack", "callback_target"),
+    ("host_api", "host_stack", "frame_target"),
     ("storage", "deferred", "argument_hint"),
     ("storage", "deferred", "fast_placement"),
     ("storage", "deferred", "compact_sparse"),
@@ -641,10 +620,6 @@ def check(module, model, name):
                     }"""
         if vm.count(marker) != 1:
             raise ValueError("review repeat overflow and auxiliary error marker")
-    if name == "block_fits":
-        constant = "const FILE_BLOCK: usize = 1024;"
-        if rust.count(constant) != 1 or verus.count(constant) != 1:
-            raise ValueError("file block size diverged from the proof")
     if name == "resume_count":
         result = """        let (status, values) = match outcome {
             Ok(out) => (self.host_status(id), out),
@@ -876,7 +851,6 @@ def check(module, model, name):
                 or client.count("recover_frames(") != 2
                 or client.count("if(status==LUA_YIELD) longjmp(*L->handler,3);") != 1):
             raise ValueError("review protected recovery shrink order")
-        exchange = "std::mem::swap(&mut self.slots.values, slots);"
         publish = """            let mut markers = vec![];
             let mut borrowed = false;
             let mut saved_close = None;
@@ -946,44 +920,6 @@ def check(module, model, name):
             raise ValueError("review register writer opcode list")
         if rust.count("let writes = writes_register(op, ins.a(), ins.b(), reg);") != 1:
             raise ValueError("review register writer operands")
-    if name == "number_step":
-        for variant in ("Numeral", "NumberStep"):
-            declaration, = re.findall(rf"^enum {variant} \{{.*?^\}}$", rust, re.S | re.M)
-            if verus.count(indent(declaration, "    ")) != 1:
-                raise ValueError(f"{variant} declaration differs from the scanner proof")
-    if name == "file_mode":
-        annotated = """        while i < mode.len()
-            invariant
-                access(mode@),
-                1<=core<=2,
-                core==access_width(mode@),
-                core<=i<=mode.len(),
-                binary_tail(mode@,core as int)==binary_tail(mode@,i as int),
-            decreases mode.len()-i,
-        {
-            assert(binary_tail(mode@,i as int)==(mode@[i as int]==0 ||
-                (mode@[i as int]==98 && binary_tail(mode@,i+1))));
-"""
-        if verus.count(annotated) != 1:
-            raise ValueError("file mode proof annotations changed")
-        verus = verus.replace(annotated, "        while i < mode.len() {\n")
-    if name == "number_span":
-        annotated = """        while end < data.len()
-            invariant
-                start<=end<=data.len(),
-                end-start<=200,
-                prefix(data@,end as int)==Some((state,start as int)),
-            decreases data.len()-end,
-        {
-            assert(prefix(data@,end+1)==match step(state,end-start,data@[end as int]) {
-                NumberStep::Space => Some((state,start+1)),
-                NumberStep::Take(next) => Some((next,start as int)),
-                _ => None,
-            });
-"""
-        if verus.count(annotated) != 1:
-            raise ValueError("number scanner loop annotations changed")
-        verus = verus.replace(annotated, "        while end < data.len() {\n")
     if name == "live_registers":
         loop = """        while i < live.len()
             invariant
@@ -3821,12 +3757,6 @@ impl HostStrings {
                 or package.count("let loaded = || frame.loaded.borrow().clone();") != 1):
             raise ValueError("review require's live slots and scoped buffer exchange")
     if name == "short_span":
-        scan = r"""        while end < n && end < 45 && source[end] != b'\n'
-            invariant
-                n==source.len(),end<=n,end<=45,
-                forall |j:int| 0<=j<end ==> #[trigger] source@[j]!=10,
-            decreases n-end,
-        {"""
         render = r"""pub(super) fn short_source(source: &[u8]) -> Vec<u8> {
     let (start, end, dots) = short_span(source);
     let text = &source[start..end];
@@ -3850,9 +3780,8 @@ impl HostStrings {
     result.truncate(crate::stdlib::option_name(&result).len());
     result
 }"""
-        if verus.count(scan) != 1 or rust.count(render) != 1:
+        if rust.count(render) != 1:
             raise ValueError("review chunk identifier scan, suffix and C truncation")
-        verus = verus.replace(scan, r"""        while end < n && end < 45 && source[end] != b'\n' {""")
     if name == "label_row":
         debug = (ROOT / "src/debug.rs").read_text()
         api = (ROOT / "src/host_debug.rs").read_text()
@@ -5615,10 +5544,6 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
             raise ValueError("local_slot loop annotations changed")
         verus = verus.replace(clauses, "        while n != 0 {")
     if name == "caller_slots":
-        clauses = """        while i < bases.len()
-            invariant i<=bases.len(),overlap<=i,overlap==direct_calls(bases@,id,i as int),
-            decreases bases.len()-i,
-        {"""
         method = """    pub(super) fn gc_prefix(&self, thread: usize, frames: usize) -> usize {
         let prefix = thread_prefix(&self.call_bases, thread);
         caller_slots(&self.call_bases, thread, prefix, frames)
@@ -5649,19 +5574,8 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
                 peer.call_bases.pop();
                 peer.call_roots.truncate(saved);
             }"""
-        if verus.count(clauses) != 1 or any(rust.count(part) != 1 for part in (method, begin, end)):
+        if any(rust.count(part) != 1 for part in (method, begin, end)):
             raise ValueError("review direct host call overlap with active frames")
-        verus = verus.replace(clauses, "        while i < bases.len() {")
-    if name == "thread_prefix":
-        clauses = """        while i > 0
-            invariant
-                i<=bases.len(),
-                forall |j:int| i<=j<bases.len() ==> (#[trigger] bases@[j]).0!=id,
-            decreases i,
-        {"""
-        if verus.count(clauses) != 1:
-            raise ValueError("thread prefix loop annotations changed")
-        verus = verus.replace(clauses, "        while i > 0 {")
     if name == "continuation_boundary":
         coroutine = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
         child = """                    let outer = std::mem::take(&mut self.threads.peer_recovered);
@@ -7871,7 +7785,8 @@ def check_kernels():
         functions = len(re.findall(r"^ *(?:pub(?:\(\w+\))? )?(?:const )?fn ", text, re.M))
         if contracts != functions + loops:
             raise ValueError(f"{path.name} has a function or loop without a contract")
-        if re.search(r"\b(?:external(?:_body|_\w+specification)?|assume\w*|admit)\b", text):
+        code = re.sub(r"//.*", "", text)
+        if re.search(r"\b(?:external(?:_body|_\w+specification)?|assume\w*|admit)\b", code):
             raise ValueError(f"{path.name} contains an unchecked assumption")
     print("shared kernels carry contracts")
 

@@ -3,6 +3,7 @@ use super::{Key, Lua, Result, Slot, Value, Values, at, bytes, render};
 use crate::kernels::debug_indices::upvalue_replacement;
 pub(super) use crate::kernels::frame_lookup::frame_index;
 use crate::kernels::hook_count::{count_event, hook_flags, hook_top, take_named, transfer_status};
+use crate::kernels::host_entries::short_span;
 use crate::kernels::host_upvalues::next_upvalue;
 use crate::kernels::info_options::info_extent;
 use crate::stdlib::integer;
@@ -1724,24 +1725,6 @@ pub(super) fn error_source(source: &[u8]) -> Vec<u8> {
         }
         _ => short_source(source),
     }
-}
-
-fn short_span(source: &[u8]) -> (usize, usize, bool) {
-    let n = source.len();
-    if !source.is_empty() && source[0] == b'=' {
-        return (1, n.min(60), false);
-    }
-    if !source.is_empty() && source[0] == b'@' {
-        if n > 60 {
-            return (n - 56, n, true);
-        }
-        return (1, n, false);
-    }
-    let mut end = 0;
-    while end < n && end < 45 && source[end] != b'\n' {
-        end += 1;
-    }
-    (0, end, end < n || end == 45)
 }
 
 pub(super) fn short_source(source: &[u8]) -> Vec<u8> {

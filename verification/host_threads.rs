@@ -1,20 +1,14 @@
 //! Result count in lua_resume. An entry refusal leaves *nresults
 //! untouched. Once entered, yields expose a suffix, all other stops
 //! count the entire visible frame.
+#![feature(proc_macro_hygiene)]
 use vstd::prelude::*;
 
-verus! {
-    fn continuation_boundary(status: i64, protected: bool, recovered: bool) -> (out: bool)
-        ensures
-            status==0 ==> out==recovered,
-            status==1 ==> out,
-            status!=0 && status!=1 ==> out==protected,
-    {
-        // START RUST
-        status == 1 || if status == 0 { recovered } else { protected }
-        // END RUST
-    }
+#[path = "../src/kernels/host_threads.rs"]
+mod kernels;
+pub(crate) use kernels::*;
 
+verus! {
     // Innermost first. A thrown error bypasses callk until a pcallk
     // catches it. If each invoked continuation returns normally, all
     // remaining parents run too, irrespective of their protection bit.
@@ -52,29 +46,6 @@ verus! {
             i+=1;
         }
         (caught,calls)
-    }
-
-    fn resume_count(entered: bool, yielded: bool, top: usize, n: usize) -> (out: Option<i64>)
-        ensures
-            !entered ==> out == Some(-1i64),
-            entered && yielded ==> (out.is_some() == (n <= top && n <= i32::MAX)),
-            entered && !yielded ==> (out.is_some() == (top <= i32::MAX)),
-            entered && out.is_some() ==> 0 <= out.unwrap() <= i32::MAX,
-            entered && out.is_some() ==> out.unwrap() <= top,
-            entered && out.is_some() && yielded ==> out.unwrap() == n,
-            entered && out.is_some() && !yielded ==> out.unwrap() == top,
-    {
-        // START RUST
-        if !entered {
-            return Some(-1);
-        }
-        let count = if yielded { n } else { top };
-        if count > i32::MAX as usize || count > top {
-            None
-        } else {
-            Some(count as i64)
-        }
-        // END RUST
     }
 
     // The generated diagnostic is already present in a failed base

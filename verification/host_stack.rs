@@ -1,37 +1,18 @@
 //! Explicit C API stack requests. Count one private function position
 //! in addition to the visible values. MAX matches the default 5.5 ABI.
+#![feature(proc_macro_hygiene)]
 use vstd::prelude::*;
 
+#[path = "../src/kernels/host_stack.rs"]
+mod kernels;
+pub(crate) use kernels::*;
+
 verus! {
-    const MAX: usize = 1_000_000;
+    pub const MAX: usize = 1_000_000;
 
-    // This arithmetic guard does not establish the true frame cost or
-    // the validity of the stack interval supplied by pthreads.
-    fn worker_room(low: usize, high: usize, here: usize) -> (ok: bool)
-        ensures
-            ok == (0 < low && low + 4_194_304 <= here < high),
-            ok ==> low + 4_194_304 < high,
-    {
-        // START RUST
-        low != 0 && low <= here && here < high && here - low >= 4_194_304
-        // END RUST
-    }
-
-    const NORMAL_DEPTH: usize = 64;
-    const NATIVE_LIMIT: usize = 200;
-    const MIXED_DEPTH: usize = NATIVE_LIMIT * 2 + NORMAL_DEPTH;
-
-    // The extra logical slots are separate from the native call budget.
-    fn library_worker_limit(libraries: usize) -> (limit: usize)
-        ensures
-            MIXED_DEPTH <= limit <= 864,
-            limit == 464 + 2 * (if libraries < 200 { libraries as int } else { 200int }),
-    {
-        // START RUST
-        let live = libraries.min(NATIVE_LIMIT);
-        NATIVE_LIMIT * 2 + 64 + live * 2
-        // END RUST
-    }
+    pub const NORMAL_DEPTH: usize = 64;
+    pub const NATIVE_LIMIT: usize = 200;
+    pub const MIXED_DEPTH: usize = NATIVE_LIMIT * 2 + NORMAL_DEPTH;
 
     fn library_worker_admission(low: usize, high: usize, here: usize,
         depth: usize, libraries: usize) -> (allowed: bool)
@@ -338,46 +319,6 @@ verus! {
         if next == NATIVE_LIMIT || next >= NATIVE_LIMIT / 10 * 11 { None } else { Some(next) }
     }
 
-    fn stack_target(top: usize, n: usize, capacity: usize) -> (result: Option<usize>)
-        ensures
-            result.is_some() == (top + n + 1 <= MAX && capacity <= MAX),
-            result.is_some() ==> top + n + 1 <= result.unwrap() <= MAX,
-            result.is_some() ==> capacity <= result.unwrap(),
-            result.is_some() && top + n + 1 < capacity ==> result.unwrap() == capacity,
-            result.is_some() && top + n + 1 >= capacity ==> result.unwrap()
-                == if capacity + capacity / 2 > MAX {
-                    MAX as int
-                } else if capacity + capacity / 2 >= top + n + 1 {
-                    capacity + capacity / 2
-                } else {
-                    top + n + 1
-                },
-            result.is_some() ==> (result.unwrap() + 5) * 16 <= u32::MAX,
-    {
-        // START RUST
-        if top >= MAX || n >= MAX - top || capacity > MAX {
-            return None;
-        }
-        let needed = top + 1 + n;
-        if needed < capacity {
-            Some(capacity)
-        } else {
-            Some((capacity + capacity / 2).min(MAX).max(needed))
-        }
-        // END RUST
-    }
-
-    fn transfer_prefix(top: usize, count: usize) -> (start: Option<usize>)
-        ensures
-            start.is_some() == (count<=top),
-            start.is_some() ==> start.unwrap()+count==top,
-            start.is_some() && top<=MAX ==> 1<=start.unwrap()+1<=i32::MAX,
-    {
-        // START RUST
-        top.checked_sub(count)
-        // END RUST
-    }
-
     // Slot numbers exposed to lua_getlocal and ftransfer are one-based.
     // Suspend with a suffix, append resumed arguments to the saved prefix,
     // and expose the final result suffix without disturbing earlier slots.
@@ -411,92 +352,10 @@ verus! {
         }
     }
 
-    fn thread_prefix(bases: &[(usize, usize)], id: usize) -> (out: usize)
-        ensures
-            (forall |j:int| 0<=j<bases.len() ==> (#[trigger] bases@[j]).0 != id) ==> out==0,
-            forall |j:int| 0<=j<bases.len() && (#[trigger] bases@[j]).0==id &&
-                (forall |k:int| j<k<bases.len() ==> (#[trigger] bases@[k]).0!=id)
-                ==> out==bases@[j].1,
-    {
-        // START RUST
-        let mut i = bases.len();
-        while i > 0
-            invariant
-                i<=bases.len(),
-                forall |j:int| i<=j<bases.len() ==> (#[trigger] bases@[j]).0!=id,
-            decreases i,
-        {
-            i -= 1;
-            if bases[i].0 == id {
-                return bases[i].1;
-            }
-        }
-        0
-        // END RUST
-    }
-
-    spec fn direct_calls(bases:Seq<(usize,usize)>,id:usize,n:int) -> int
+    pub open spec fn direct_calls(bases:Seq<(usize,usize)>,id:usize,n:int) -> int
         decreases n
     {
         if n<=0 {0} else {direct_calls(bases,id,n-1)+if bases[n-1].0==id {1int} else {0int}}
-    }
-
-    fn caller_slots(bases: &[(usize, usize)], id: usize, prefix: usize, frames: usize) -> (out: usize)
-        ensures ({
-            let calls=direct_calls(bases@,id,bases.len() as int);
-            let shared=if calls<frames {calls} else {frames as int};
-            &&& 0<=calls<=bases.len()
-            &&& out<=prefix
-            &&& out==if shared<=prefix {prefix-shared} else {0}
-        }),
-    {
-        // START RUST
-        let mut overlap = 0usize;
-        let mut i = 0usize;
-        while i < bases.len()
-            invariant i<=bases.len(),overlap<=i,overlap==direct_calls(bases@,id,i as int),
-            decreases bases.len()-i,
-        {
-            if bases[i].0 == id {
-                overlap += 1;
-            }
-            i += 1;
-        }
-        prefix.saturating_sub(overlap.min(frames))
-        // END RUST
-    }
-
-    fn call_prefix(prefix: usize, slots: usize, nargs: usize) -> (base: usize)
-        requires
-            nargs + 2 <= slots,
-            prefix + slots <= MAX,
-        ensures
-            prefix < base < prefix + slots,
-            base + nargs + 1 == prefix + slots,
-    {
-        // START RUST
-        let skip = slots.saturating_sub(nargs.saturating_add(1));
-        prefix.saturating_add(skip)
-        // END RUST
-    }
-
-    // The private base position precedes the visible prefix (which
-    // already includes the function). At exactly 20 free slots, Lua
-    // enters the growth path before installing a new CallInfo.
-    fn callback_target(prefix: usize, values: usize, capacity: usize) -> (out: Option<usize>)
-        ensures
-            out.is_some() == (prefix+values+21<=MAX && capacity<=MAX),
-            out.is_some() ==> prefix+values+21<=out.unwrap()<=MAX,
-            out.is_some() ==> capacity<=out.unwrap(),
-            out.is_some() && 21<=capacity<MAX ==>
-                (out.unwrap()>capacity)==(prefix+values+21>=capacity),
-            prefix==1 && values==0 && capacity==21 ==> out==Some(31usize),
-            prefix+values==19 && capacity==40 ==> out==Some(60usize),
-            prefix+values==18 && capacity==40 ==> out==Some(40usize),
-    {
-        // START RUST
-        stack_target(prefix.saturating_add(values), 20, capacity)
-        // END RUST
     }
 
     fn direct_entry(prefix:usize, slots:usize, nargs:usize, capacity:usize)
@@ -581,17 +440,6 @@ verus! {
         assert(before.take(i)+before.skip(i).push(message) =~= before.push(message));
     }
 
-    fn frame_target(prefix: usize, values: usize, extra: usize, capacity: usize) -> (target: Option<usize>)
-        ensures
-            target.is_some() == (prefix + values + 1 + extra <= MAX && capacity <= MAX),
-            target.is_some() ==> prefix + values + 1 + extra <= target.unwrap() <= MAX,
-            target.is_some() ==> capacity <= target.unwrap(),
-    {
-        // START RUST
-        stack_target(prefix.saturating_add(values), extra, capacity)
-        // END RUST
-    }
-
     // The trailing handler is a wire argument. The function itself
     // becomes a private slot below the callee's visible arguments.
     fn enter_and_reserve(prefix: usize, slots: usize, nargs: usize,
@@ -641,42 +489,6 @@ verus! {
             return (first,false);
         }
         (second,true)
-    }
-
-    fn thread_baseline(children: usize) -> (total: u128)
-        requires children <= u64::MAX,
-        ensures total == children * 216 + (children + 1) * ((40 + 5) * 16),
-    {
-        assert((40int + 5) * 16 == 720);
-        assert(children * 216 + (children + 1) * 720 == 720 + children * 936) by(nonlinear_arith);
-        // START RUST
-        720 + children as u128 * 936
-        // END RUST
-    }
-
-    fn replace_stack(total: u128, bytes: usize) -> (out: u128)
-        requires
-            720 <= total,
-            total <= u128::MAX - u64::MAX,
-            bytes <= u64::MAX,
-        ensures out + 720 == total + bytes,
-    {
-        // START RUST
-        total - 720 + bytes as u128
-        // END RUST
-    }
-
-    fn replace_thread(total: u128, bytes: usize, frames: usize) -> (out: u128)
-        requires
-            720 <= total,
-            total <= u128::MAX - 2 * u64::MAX,
-            bytes <= u64::MAX,
-            frames <= u64::MAX,
-        ensures out + 720 == total + bytes + frames,
-    {
-        // START RUST
-        replace_stack(total, bytes) + frames as u128
-        // END RUST
     }
 
     // One unique, live override consumes one not-yet-replaced default

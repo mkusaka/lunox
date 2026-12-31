@@ -2,6 +2,8 @@
 use super::bytevm::{ByteExit, Frame, Step};
 use super::gmatch::{SubstitutionFrame, SubstitutionStep};
 use super::{DeferredMap, Lua, Rc, Result, Slot, Value, Values, bytes, locals::Bindings};
+#[cfg(feature = "c-host")]
+use crate::kernels::host_threads::resume_count;
 
 enum Activation {
     Pairs(PairsSlots),
@@ -3031,21 +3033,6 @@ fn protected_overflow_restores_the_full_caller_stack() -> Result<()> {
         "#,
     )?;
     Ok(())
-}
-
-// Lua 5.5 leaves the output parameter untouched on a resume
-// precondition failure. Only yields count a suffix of the visible stack.
-#[cfg(feature = "c-host")]
-fn resume_count(entered: bool, yielded: bool, top: usize, n: usize) -> Option<i64> {
-    if !entered {
-        return Some(-1);
-    }
-    let count = if yielded { n } else { top };
-    if count > i32::MAX as usize || count > top {
-        None
-    } else {
-        Some(count as i64)
-    }
 }
 
 #[cfg(feature = "c-host")]

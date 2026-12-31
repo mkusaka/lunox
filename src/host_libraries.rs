@@ -2,6 +2,8 @@
 //! a template, so changes to a module never affect a subsequent opener.
 use super::super::reader::stream_pair;
 use super::*;
+#[cfg(target_os = "linux")]
+use crate::kernels::host_entries::search_thread;
 
 const SEARCHERS: [&str; 4] = [
     "package.preloader",
@@ -12,15 +14,6 @@ const SEARCHERS: [&str; 4] = [
 
 pub(super) fn package_entry(name: &str) -> bool {
     name == "require" || SEARCHERS.contains(&name)
-}
-
-#[cfg(target_os = "linux")]
-fn search_thread(thread: usize) -> Option<i64> {
-    if thread as u64 > i64::MAX as u64 {
-        None
-    } else {
-        Some(thread as i64)
-    }
 }
 
 impl Lua {

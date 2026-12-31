@@ -7,6 +7,19 @@ use super::{
     Callback, Key, LoadPiece, Lua, Result, Value, Values, at, bytes, render, table_id,
     test_stack::ApiStack, truth,
 };
+use crate::kernels::host_entries::native_handle;
+#[cfg(target_os = "linux")]
+use crate::kernels::host_entries::{object_reply, resize_token};
+use crate::kernels::host_input::stdin_reply_fits;
+pub(crate) use crate::kernels::host_input::stream_errno;
+use crate::kernels::host_load::load_splits;
+use crate::kernels::host_stack::{
+    call_prefix, caller_slots, frame_target, replace_thread, thread_baseline, thread_prefix,
+    transfer_prefix,
+};
+#[cfg(target_os = "linux")]
+use crate::kernels::host_stack::{callback_target, worker_room};
+use crate::kernels::host_threads::continuation_boundary;
 use crate::stdlib::{as_float, integer};
 use Value::*;
 pub(super) use host_reply::Reply;
@@ -23,33 +36,6 @@ use super::test_memory::LIBRARIES;
 mod host_files;
 
 const WRAP_ENTRY: &str = "coroutine.wrap closure";
-
-// The adapter echoes the requested identity on success and zero
-// on refusal. A different nonzero identity is a protocol error.
-#[cfg(target_os = "linux")]
-fn object_reply(wire: i64, accepted: i64, ready: bool, empty: bool) -> Option<bool> {
-    if !ready || !empty || (accepted != 0 && accepted != wire) {
-        None
-    } else {
-        Some(accepted != 0)
-    }
-}
-
-// An approved resize has exactly one outstanding positive identity.
-// Echo it on commit and negate it on rollback.
-#[cfg(target_os = "linux")]
-fn resize_token(wire: i64, committed: bool) -> i64 {
-    if committed { wire } else { -wire }
-}
-
-// One private C entry per native, before any closure adds its own cells.
-fn native_handle(index: usize) -> Option<i64> {
-    if index < 256 {
-        Some(-(index as i64 + 1))
-    } else {
-        None
-    }
-}
 
 // A native FILE callback may make nested API requests before returning
 // the result of the interrupted stdio operation.
@@ -100,45 +86,6 @@ pub(super) struct Peer {
     // shares the lifetime of the enclosing, suspended C request.
     parked: std::collections::HashMap<usize, (String, Vec<super::Slot>)>,
     pub(super) objects: std::collections::HashMap<usize, (Handle, usize, usize)>,
-}
-
-// A callback can address any suspended caller. Its prefix is the
-// newest outstanding call on that Lua thread, not the last call overall.
-fn thread_prefix(bases: &[(usize, usize)], id: usize) -> usize {
-    let mut i = bases.len();
-    while i > 0 {
-        i -= 1;
-        if bases[i].0 == id {
-            return bases[i].1;
-        }
-    }
-    0
-}
-
-fn thread_baseline(children: usize) -> u128 {
-    720 + children as u128 * 936
-}
-
-fn replace_stack(total: u128, bytes: usize) -> u128 {
-    total - 720 + bytes as u128
-}
-
-fn replace_thread(total: u128, bytes: usize, frames: usize) -> u128 {
-    replace_stack(total, bytes) + frames as u128
-}
-
-// Each direct same-thread call contributes one function position
-// already visible among the active frames. Keep all caller data slots.
-fn caller_slots(bases: &[(usize, usize)], id: usize, prefix: usize, frames: usize) -> usize {
-    let mut overlap = 0usize;
-    let mut i = 0usize;
-    while i < bases.len() {
-        if bases[i].0 == id {
-            overlap += 1;
-        }
-        i += 1;
-    }
-    prefix.saturating_sub(overlap.min(frames))
 }
 
 impl Peer {
@@ -223,10 +170,6 @@ mod host_random;
 mod host_strings;
 pub(crate) const MAX: usize = 1_000_000;
 
-fn continuation_boundary(status: i64, protected: bool, recovered: bool) -> bool {
-    status == 1 || if status == 0 { recovered } else { protected }
-}
-
 #[cfg(target_os = "linux")]
 thread_local! {
     static HOOK_POLL: std::cell::OnceCell<HookPoll> = const { std::cell::OnceCell::new() };
@@ -239,13 +182,6 @@ struct HookPoll {
     token: usize,
     low: usize,
     high: usize,
-}
-
-// Reserve space for propagation, hooks and cleanup below the next callback.
-// This is an admission check, not a bound on arbitrary user code.
-#[cfg(target_os = "linux")]
-fn worker_room(low: usize, high: usize, here: usize) -> bool {
-    low != 0 && low <= here && here < high && here - low >= 4_194_304
 }
 
 #[cfg(target_os = "linux")]
@@ -337,16 +273,6 @@ fn send(reply: Reply, value: i64, data: &[u8]) -> Result<()> {
     write_reply(std::io::stdout().lock(), status, value, data)
 }
 
-fn stdin_reply_fits(request: i64, count: usize) -> bool {
-    match request {
-        -257..=-2 => count == 0,
-        -1 => count <= 1024,
-        0 => count <= 1,
-        1..=1024 => count <= request as usize,
-        _ => false,
-    }
-}
-
 pub(super) fn read_stream(stream: &[u8], request: i64) -> std::io::Result<Vec<u8>> {
     send(Reply::Input, request, stream).map_err(std::io::Error::other)?;
     let (op, error, _, chunk) = receive()?;
@@ -354,17 +280,6 @@ pub(super) fn read_stream(stream: &[u8], request: i64) -> std::io::Result<Vec<u8
         return Err(std::io::Error::other("invalid input reply"));
     }
     input_result(request, error, chunk)
-}
-
-// The transport uses zero for success. A callback can fail without
-// setting errno. Negative one is the input marker reservation failure.
-pub(crate) fn stream_errno(raw: i64) -> i32 {
-    match raw {
-        -1 => -1,
-        1..=4095 => raw as i32,
-        4096 => 0,
-        _ => 5,
-    }
 }
 
 fn input_result(request: i64, error: i64, chunk: Vec<u8>) -> std::io::Result<Vec<u8>> {
@@ -401,39 +316,6 @@ fn kind(v: &Value) -> i64 {
         Thread(_) => 8,
     }
 }
-// Include the private function position. A request that exactly reaches
-// stack_last triggers growth. Lua grows by half unless more is needed.
-fn stack_target(top: usize, n: usize, capacity: usize) -> Option<usize> {
-    if top >= MAX || n >= MAX - top || capacity > MAX {
-        return None;
-    }
-    let needed = top + 1 + n;
-    if needed < capacity {
-        Some(capacity)
-    } else {
-        Some((capacity + capacity / 2).min(MAX).max(needed))
-    }
-}
-
-// The prefix includes the callback's own function slot. stack_target
-// counts the private base slot. C entries need LUA_MINSTACK spare slots.
-#[cfg(target_os = "linux")]
-fn callback_target(prefix: usize, values: usize, capacity: usize) -> Option<usize> {
-    stack_target(prefix.saturating_add(values), 20, capacity)
-}
-
-fn transfer_prefix(top: usize, count: usize) -> Option<usize> {
-    top.checked_sub(count)
-}
-
-fn call_prefix(prefix: usize, slots: usize, nargs: usize) -> usize {
-    let skip = slots.saturating_sub(nargs.saturating_add(1));
-    prefix.saturating_add(skip)
-}
-
-fn frame_target(prefix: usize, values: usize, extra: usize, capacity: usize) -> Option<usize> {
-    stack_target(prefix.saturating_add(values), extra, capacity)
-}
 
 fn reserve_stack(s: &mut ApiStack, prefix: usize, n: i64, capacity: i64) -> i64 {
     let (Ok(extra), Ok(capacity)) = (usize::try_from(n), usize::try_from(capacity)) else {
@@ -449,30 +331,6 @@ fn reserve_stack(s: &mut ApiStack, prefix: usize, n: i64, capacity: i64) -> i64 
     } else {
         1
     }
-}
-
-// Source, name and mode share one frame. Checked suffix lengths keep
-// malformed frames from indexing outside the input even on 32-bit hosts.
-fn load_boundaries(total: usize, name: usize, mode: usize) -> Option<(usize, usize)> {
-    let mode_start = total.checked_sub(mode)?;
-    let name_start = mode_start.checked_sub(name)?;
-    Some((name_start, mode_start))
-}
-
-fn load_length(n: i64) -> std::result::Result<usize, &'static str> {
-    if n == -1 {
-        Ok(0)
-    } else {
-        usize::try_from(n).map_err(|_| "invalid load length")
-    }
-}
-
-fn load_splits(
-    total: usize,
-    name: i64,
-    mode: i64,
-) -> std::result::Result<(usize, usize), &'static str> {
-    load_boundaries(total, load_length(name)?, load_length(mode)?).ok_or("invalid load frame")
 }
 
 fn count(n: i64) -> Result<usize> {
