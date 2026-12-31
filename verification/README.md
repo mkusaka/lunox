@@ -4071,11 +4071,20 @@ trace. Charge-eligible records are ordered by the activation stack.
 Parked records form a prefix and each remaining record owns one native
 level. Returning through the top paid record repays that record alone.
 Coroutine recovery parks all existing records before starting a recovery
-close or discarding a failed suffix. The checker also pins the
-interpreter's admission failure path. A Lua protection boundary with a
-message handler installs its record before reporting overflow, provided
-there is room for the record. A yieldable boundary also uses coroutine
-recovery to restore the resumer's depth.
+close or discarding a failed suffix. Protected admission uses the sum of
+native depth and pending direct dispatches. At level 200 the protected
+target is skipped. Levels 201 through 219 admit protected targets and
+level 220 exhausts the reserve. The heap interpreter may still install
+an overflow record if it has room and either a message handler or a
+yieldable boundary. That record owns one level until synchronous
+recovery catches it. Coroutine recovery parks the record at the floor
+before removing it. Forwarding consumes no charge, and the separate
+full-stack path releases its temporary charge before returning.
+The direct path allows a handler-only charge at level 200 and repays it
+after the handler path returns. The source checker links both admission
+conditions and pins their charge, target selection and recovery order.
+The model projects handler selection and depth, while the separate
+retry proof covers whether the installed handler can actually run.
 Synchronous recovery clears each
 charged Lua dispatch above the catching protection and preserves the
 earlier owners. The handler's normal-close supplement counts only closes

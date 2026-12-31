@@ -6,9 +6,13 @@ use vstd::prelude::*;
 verus! {
 const NATIVE_LIMIT: usize = 200;
 
-    fn protected_native_error(depth: usize, pending: usize) -> (out: Option<&'static str>)
+    pub(super) open spec fn native_protection_fails(attempt: int) -> bool {
+        attempt == 200 || attempt >= 220
+    }
+
+    pub(super) fn protected_native_error(depth: usize, pending: usize) -> (out: Option<&'static str>)
         ensures
-            out.is_some() == (depth + pending + 1 == 200 || depth + pending + 1 >= 220),
+            out.is_some() == native_protection_fails(depth + pending + 1),
     {
         // START RUST
         match depth.saturating_add(pending).saturating_add(1) {
@@ -16,6 +20,14 @@ const NATIVE_LIMIT: usize = 200;
             depth if depth >= NATIVE_LIMIT / 10 * 11 => Some("error in error handling"),
             _ => None,
         }
+        // END RUST
+    }
+
+    pub(super) fn reject_protected_overflow(depth: usize, handler: bool) -> (out: bool)
+        ensures out == (!handler || depth >= 200),
+    {
+        // START RUST
+        !handler || depth >= NATIVE_LIMIT
         // END RUST
     }
 

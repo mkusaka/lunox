@@ -54,6 +54,7 @@ KERNELS = [
     ("storage", "deferred", "fast_placement"),
     ("diagnostics", "fragments/retry", "next_handler_depth"),
     ("vm", "fragments/retry", "protected_native_error"),
+    ("vm", "fragments/retry", "reject_protected_overflow"),
     ("bytevm", "fragments/live_close", "rebind_closers"),
     ("symbols", "writer", "writes_register"),
     ("symbols", "writer", "writer_step"),
@@ -67,6 +68,7 @@ KERNELS = [
     ("bytevm", "fragments/pending", "pending_count"),
     ("bytevm", "fragments/pending", "commit_return"),
     ("coroutine", "fragments/protected", "charged_boundary"),
+    ("coroutine", "fragments/protected", "forward_protected_overflow"),
     ("coroutine", "fragments/protected", "charged_depth"),
     ("coroutine", "fragments/protected", "protected_boundary"),
     ("coroutine", "fragments/protected", "recovery_handler"),
@@ -5932,9 +5934,11 @@ impl HostStrings {
         protect_admission = """                    let overflow =
                         super::protected_native_error(self.native_depth, self.sync_dispatches);
                     if let Some(error) = overflow
-                        && (stack.len() == limit
-                            || (handler.is_none()
-                                && self.threads.yield_depth != Some(self.depth + 1)))
+                        && forward_protected_overflow(
+                            stack.len() == limit,
+                            handler.is_some(),
+                            self.threads.yield_depth == Some(self.depth + 1),
+                        )
                     {
                         stack.push(Activation::Forward);
                         action = ByteExit::Return(vec![Value::Bool(false), bytes(error)]);
@@ -5944,10 +5948,45 @@ impl HostStrings {
                     if let Some(f) = &handler {
                         self.roots.value(f);
                     }"""
-        if (rust.count(protect_admission) != 1
-                or rust.count(charge_protect) != 1 or rust.count(protect) != 1
-                or not rust.index(protect_admission) < rust.index(charge_protect)
-                    < rust.index(protect) < rust.index(recover)):
+        full_protect = """                    if stack.len() == limit {
+                        let message = if recovering {
+                            "error in error handling"
+                        } else {
+                            STACK_OVERFLOW
+                        };
+                        let error = match handler {
+                            Some(handler) => self.with_overflow_stack(stack, |vm| {
+                                vm.apply_handler(handler, message)
+                            }),
+                            None => bytes(message),
+                        };
+                        self.native_depth -= 1;
+                        let mut values = vec![Value::Bool(false), error];
+                        let traced_return = traced.last() == Some(&stack.len());
+                        if self.threads.yield_depth == Some(self.depth + 1) || traced_return {
+                            self.transfer_hook("return", &mut values)?;
+                            self.debug_state.pop();
+                            if traced_return {
+                                traced.pop();
+                            }
+                        }
+                        action = ByteExit::Return(values);
+                        continue;
+                    }"""
+        caught_protect = """            if base.is_some() {
+                stack.pop();
+            } else {
+                stack[index] = Activation::Forward;
+            }
+            if self.native_depth > native_floor && charged_boundary(index, base) {
+                self.native_depth -= 1;
+            }"""
+        admission_steps = (
+            protect_admission, charge_protect, full_protect, protect, handler, recover, caught_protect,
+        )
+        if (any(rust.count(step) != 1 for step in admission_steps)
+                or [rust.index(step) for step in admission_steps]
+                != sorted(rust.index(step) for step in admission_steps)):
             raise ValueError("review Lua protection as a native depth owner")
         if (any(rust.count(piece) != 1 for piece in (park, nested_yield, close_return))
                 or rust.count("self.threads.peer_callee = ") != 1
@@ -7018,13 +7057,31 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
         }"""
         native_cutoff = """        let overflow = protected_native_error(self.native_depth, 0);
         if let Some(error) = overflow
-            && (handler.is_none() || self.native_depth >= NATIVE_LIMIT)
+            && reject_protected_overflow(self.native_depth, handler.is_some())
         {
             return Ok(vec![Value::Bool(false), bytes(error)]);
         }
         let previous_trace = self.debug_state.failed.take();
         self.debug_state.failed = handler.as_ref().map(|_| Vec::new());
         self.native_depth += 1;"""
+        direct_steps = (
+            native_cutoff,
+            """        let outcome = if let Some(error) = overflow {
+            Err(error.into())
+        } else if let Some(caller) = caller {""",
+            """                let handled = if let Some(f) = finish_close_error(handler) {
+                    self.retry_handler(f, slot, &msg)
+                } else {
+                    self.take_protected_error(&msg)
+                };""",
+            """        self.native_depth -= 1;
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if name == "call" {""",
+        )
+        if (any(vm.count(step) != 1 for step in direct_steps)
+                or [vm.index(step) for step in direct_steps]
+                != sorted(vm.index(step) for step in direct_steps)):
+            raise ValueError("review direct protection charge and handler-only overflow order")
         coroutine = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
         nested_cutoff = """        if self.native_depth + 1 >= super::NATIVE_LIMIT {
             return Ok((false, vec![Value::Bool(false), bytes("C stack overflow")]));
@@ -7052,7 +7109,7 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
         if any(diagnostics.count(block) != 1 for block in (redirect_bound, raw_redirect, checked_chain)):
             raise ValueError("review bounded raw __call classification for worker admission")
         if (vm.count(deeper) != 1 or vm.count(depth_guard) != 1 or vm.count(worker_limit) != 1
-                or vm.count(native_cutoff) != 1 or coroutine.count(nested_cutoff) != 1
+                or coroutine.count(nested_cutoff) != 1
                 or vm.count("const NATIVE_LIMIT: usize = 200;") != 1 or rust.count(reentry) != 1
                 or adapter.count(bounds) != 1
                 or adapter.count("run_vm(publish_fd,(uintptr_t)arg,hooks_pending,(uintptr_t)s->state,low,high);") != 1

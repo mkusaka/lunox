@@ -93,6 +93,10 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
     index == 0 || base.is_none()
 }
 
+pub(super) fn forward_protected_overflow(full: bool, handler: bool, yieldable: bool) -> bool {
+    full || (!handler && !yieldable)
+}
+
 fn charged_depth(stack: &[Activation]) -> usize {
     let mut i = stack.len();
     let mut count = 0;
@@ -1177,9 +1181,11 @@ impl Lua {
                     let overflow =
                         super::protected_native_error(self.native_depth, self.sync_dispatches);
                     if let Some(error) = overflow
-                        && (stack.len() == limit
-                            || (handler.is_none()
-                                && self.threads.yield_depth != Some(self.depth + 1)))
+                        && forward_protected_overflow(
+                            stack.len() == limit,
+                            handler.is_some(),
+                            self.threads.yield_depth == Some(self.depth + 1),
+                        )
                     {
                         stack.push(Activation::Forward);
                         action = ByteExit::Return(vec![Value::Bool(false), bytes(error)]);

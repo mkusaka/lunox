@@ -323,8 +323,9 @@ verus! {
         begin_guarded(vm_depth, limit)
     }
 
-    // A protected native call owns the separate charge. An attempt
-    // to enter level 200 throws; levels 201 through 219 are reserved.
+    // This projects entry to the protected target. At level 200 the
+    // target is skipped. The protected frame model accounts separately
+    // for the charge held while handling that admission error.
     fn begin_protected_native(native_depth: usize) -> (entered: Option<usize>)
         requires native_depth < usize::MAX,
         ensures

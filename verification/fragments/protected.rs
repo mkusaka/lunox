@@ -156,25 +156,102 @@ fn leave_native_boundary(
     }
 }
 
-// A successful admission increments the live charge. The new boundary
-// is charged, so returning or catching at it repays exactly that increment.
-fn complete_new_protected_boundary(
-    native_depth: &mut usize, floor: usize, index: usize, base: Option<usize>,
-) -> (entered: bool)
-    requires
-        floor <= *old(native_depth) < usize::MAX,
-        index == 0 || base.is_none(),
+#[derive(PartialEq, Eq, Structural)]
+enum DirectProtection {
+    Target,
+    Reject,
+    HandlerOnly,
+}
+
+// This path has already absorbed the current direct dispatch charges.
+// The scope owns one level until its target or error handler returns.
+fn complete_direct_protection(
+    native_depth: &mut usize, handler: bool,
+) -> (out: (DirectProtection, Option<usize>))
+    requires *old(native_depth) < usize::MAX,
     ensures
-        entered == (*old(native_depth) + 1 < 200),
+        out == if *old(native_depth) + 1 == 200 && handler {
+            (DirectProtection::HandlerOnly, Some(200usize))
+        } else if retry::native_protection_fails(*old(native_depth) + 1) {
+            (DirectProtection::Reject, None)
+        } else {
+            (DirectProtection::Target, Some((*old(native_depth) + 1) as usize))
+        },
         *final(native_depth) == *old(native_depth),
 {
-    if *native_depth + 1 >= 200 {
-        false
-    } else {
-        *native_depth += 1;
-        leave_native_boundary(native_depth, floor, index, base);
-        true
+    let overflow = retry::protected_native_error(*native_depth, 0);
+    if overflow.is_some() && retry::reject_protected_overflow(*native_depth, handler) {
+        return (DirectProtection::Reject, None);
     }
+    *native_depth += 1;
+    let live = *native_depth;
+    let route = if overflow.is_some() {
+        DirectProtection::HandlerOnly
+    } else {
+        DirectProtection::Target
+    };
+    *native_depth -= 1;
+    (route, Some(live))
+}
+
+    pub(super) fn forward_protected_overflow(full: bool, handler: bool, yieldable: bool) -> (out: bool)
+        ensures out == (full || (!handler && !yieldable)),
+    {
+        // START RUST
+        full || (!handler && !yieldable)
+        // END RUST
+    }
+
+#[derive(PartialEq, Eq, Structural)]
+enum HeapProtection {
+    Target,
+    Forward,
+    Recover,
+    FullStack,
+}
+
+spec fn heap_protection(attempt: int, full: bool, handler: bool, yieldable: bool) -> HeapProtection {
+    if retry::native_protection_fails(attempt) {
+        if !full && (handler || yieldable) { HeapProtection::Recover }
+        else { HeapProtection::Forward }
+    } else if full { HeapProtection::FullStack }
+    else { HeapProtection::Target }
+}
+
+// Both marked paths own a level. Recover consumes the admission error
+// before any target dispatch. A full heap stack can hold no new marker.
+fn begin_heap_protection(
+    native_depth: &mut usize, direct: usize, full: bool, handler: bool, yieldable: bool,
+) -> (out: (HeapProtection, Option<usize>))
+    requires *old(native_depth) < usize::MAX,
+    ensures
+        out.0 == heap_protection(*old(native_depth) + direct + 1, full, handler, yieldable),
+        out.1 == if out.0 == HeapProtection::Forward {
+            None
+        } else {
+            Some((*old(native_depth) + 1) as usize)
+        },
+        *final(native_depth) == if out.0 == HeapProtection::Target || out.0 == HeapProtection::Recover {
+            *old(native_depth) + 1
+        } else {
+            *old(native_depth) as int
+        },
+{
+    let overflow = retry::protected_native_error(*native_depth, direct);
+    if overflow.is_some() && forward_protected_overflow(full, handler, yieldable) {
+        return (HeapProtection::Forward, None);
+    }
+    *native_depth += 1;
+    let live = *native_depth;
+    let route = if full {
+        *native_depth -= 1;
+        HeapProtection::FullStack
+    } else if overflow.is_some() {
+        HeapProtection::Recover
+    } else {
+        HeapProtection::Target
+    };
+    (route, Some(live))
 }
 
 // Replaying a parked stack begins at the resume frame's single native
@@ -625,6 +702,7 @@ proof fn suspended_handler_update(
 enum NativeOwner {
     Dispatch(nat),
     Protected(nat),
+    OverflowProtection(nat, bool), // The second field records whether a handler is installed.
     RecoveryClose,
 }
 
@@ -636,11 +714,21 @@ struct NativeTrace {
     running: bool,
 }
 
+struct HeapAdmission {
+    direct: nat,
+    full: bool,
+    handler: bool,
+    yieldable: bool,
+}
+
 enum NativeEvent {
     Resume(nat),
     Enter(NativeOwner, nat), // active direct dispatches affect admission only
+    EnterProtection(nat, HeapAdmission),
+    EnterOverflowProtection(nat, HeapAdmission),
     SyncUnwind(nat),
     PlainReturn(NativeOwner),
+    CatchProtection(NativeOwner),
     Recover,
     CloseReturn,
     DiscardParked(nat),
@@ -666,11 +754,23 @@ spec fn is_heap_dispatch(owner: NativeOwner) -> bool {
 spec fn native_event_allowed(s: NativeTrace, event: NativeEvent) -> bool {
     match event {
         NativeEvent::Resume(_) => !s.running,
-        NativeEvent::Enter(owner, direct) => s.running
-            && (matches!(owner, NativeOwner::RecoveryClose) || s.depth + direct + 1 < 200)
-            && (matches!(owner, NativeOwner::RecoveryClose) ==> s.depth == s.floor),
+        NativeEvent::Enter(owner, direct) => s.running && match owner {
+            NativeOwner::Dispatch(_) => s.depth + direct + 1 < 200,
+            NativeOwner::RecoveryClose => s.depth == s.floor,
+            _ => false,
+        },
+        NativeEvent::EnterProtection(_, entry) => s.running
+            && heap_protection(s.depth as int + entry.direct + 1, entry.full, entry.handler, entry.yieldable)
+                == HeapProtection::Target,
+        NativeEvent::EnterOverflowProtection(_, entry) => s.running
+            && heap_protection(s.depth as int + entry.direct + 1, entry.full, entry.handler, entry.yieldable)
+                == HeapProtection::Recover,
         NativeEvent::PlainReturn(owner) => s.running && s.owners.len() > 0
-            && s.owners.last() == owner && !matches!(owner, NativeOwner::RecoveryClose),
+            && s.owners.last() == owner
+            && matches!(owner, NativeOwner::Dispatch(_) | NativeOwner::Protected(_)),
+        NativeEvent::CatchProtection(owner) => s.running && s.owners.len() > 0
+            && s.owners.last() == owner
+            && matches!(owner, NativeOwner::Protected(_) | NativeOwner::OverflowProtection(..)),
         NativeEvent::Recover => s.running,
         NativeEvent::SyncUnwind(count) => s.running
             && count <= s.owners.len() - s.parked
@@ -693,7 +793,14 @@ spec fn next_native_trace(s: NativeTrace, event: NativeEvent) -> NativeTrace {
         NativeEvent::Enter(owner, _) => NativeTrace {
             owners: s.owners.push(owner), depth: s.depth + 1, ..s
         },
-        NativeEvent::PlainReturn(_) => NativeTrace {
+        NativeEvent::EnterProtection(id, _) => NativeTrace {
+            owners: s.owners.push(NativeOwner::Protected(id)), depth: s.depth + 1, ..s
+        },
+        NativeEvent::EnterOverflowProtection(id, entry) => NativeTrace {
+            owners: s.owners.push(NativeOwner::OverflowProtection(id, entry.handler)),
+            depth: s.depth + 1, ..s
+        },
+        NativeEvent::PlainReturn(_) | NativeEvent::CatchProtection(_) => NativeTrace {
             owners: s.owners.drop_last(),
             parked: if s.depth > s.floor { s.parked } else { (s.parked - 1) as nat },
             depth: if s.depth > s.floor { (s.depth - 1) as nat } else { s.depth },
@@ -733,7 +840,7 @@ proof fn native_trace_transition(s: NativeTrace, event: NativeEvent)
     ensures
         native_trace_valid(next_native_trace(s, event)),
         match event {
-            NativeEvent::PlainReturn(owner) => {
+            NativeEvent::PlainReturn(owner) | NativeEvent::CatchProtection(owner) => {
                 let next = next_native_trace(s, event);
                 &&& s.owners.last() == owner
                 &&& next.owners == s.owners.drop_last()
@@ -749,6 +856,10 @@ proof fn native_trace_transition(s: NativeTrace, event: NativeEvent)
             }
             NativeEvent::Enter(owner, _) =>
                 paid_native_owners(next_native_trace(s, event)) =~= paid_native_owners(s).push(owner),
+            NativeEvent::EnterProtection(id, _) => paid_native_owners(next_native_trace(s, event))
+                =~= paid_native_owners(s).push(NativeOwner::Protected(id)),
+            NativeEvent::EnterOverflowProtection(id, entry) => paid_native_owners(next_native_trace(s, event))
+                =~= paid_native_owners(s).push(NativeOwner::OverflowProtection(id, entry.handler)),
             NativeEvent::SyncUnwind(count) => {
                 let next = next_native_trace(s, event);
                 &&& next.depth + count == s.depth
@@ -770,6 +881,68 @@ proof fn native_trace_transition(s: NativeTrace, event: NativeEvent)
             _ => true,
         },
 {
+}
+
+// A marked admission error never takes the target's return path. If
+// recovery stays synchronous it repays just the new charge. If a
+// resumer catches it, restoring the floor parks all the live charges
+// and removing this marker cannot repay a level a second time.
+proof fn settle_overflow_protection(s: NativeTrace, id: nat, entry: HeapAdmission)
+    requires
+        native_trace_valid(s), s.running,
+        !entry.full && (entry.handler || entry.yieldable),
+        retry::native_protection_fails(s.depth as int + entry.direct + 1),
+    ensures ({
+        let enter = NativeEvent::EnterOverflowProtection(id, entry);
+        let opened = next_native_trace(s, enter);
+        let owner = NativeOwner::OverflowProtection(id, entry.handler);
+        let catch = NativeEvent::CatchProtection(owner);
+        let recovered = next_native_trace(opened, NativeEvent::Recover);
+        let closed = next_native_trace(recovered, catch);
+        &&& native_event_allowed(s, enter)
+        &&& !native_event_allowed(s, NativeEvent::EnterProtection(id, entry))
+        &&& opened.depth == s.depth + 1
+        &&& !native_event_allowed(opened, NativeEvent::PlainReturn(owner))
+        &&& native_event_allowed(opened, catch)
+        &&& next_native_trace(opened, catch) == s
+        &&& native_event_allowed(recovered, catch)
+        &&& closed.owners == s.owners && closed.parked == s.owners.len()
+        &&& closed.depth == s.floor && native_trace_valid(closed)
+    }),
+{
+    let enter = NativeEvent::EnterOverflowProtection(id, entry);
+    let opened = next_native_trace(s, enter);
+    let catch = NativeEvent::CatchProtection(NativeOwner::OverflowProtection(id, entry.handler));
+    native_trace_transition(s, enter);
+    native_trace_transition(opened, catch);
+    native_trace_transition(opened, NativeEvent::Recover);
+    native_trace_transition(next_native_trace(opened, NativeEvent::Recover), catch);
+    assert(opened.owners.drop_last() =~= s.owners);
+}
+
+// Within the reserve, a protected target can enter and return one
+// charge even while an ordinary named dispatch would be refused.
+proof fn protected_reserve(s: NativeTrace, id: nat, entry: HeapAdmission)
+    requires
+        native_trace_valid(s), s.running, !entry.full,
+        200 < s.depth + entry.direct + 1 < 220,
+    ensures ({
+        let enter = NativeEvent::EnterProtection(id, entry);
+        let opened = next_native_trace(s, enter);
+        let leave = NativeEvent::PlainReturn(NativeOwner::Protected(id));
+        &&& native_event_allowed(s, enter)
+        &&& !native_event_allowed(s, NativeEvent::Enter(NativeOwner::Dispatch(id), entry.direct))
+        &&& !native_event_allowed(s, NativeEvent::EnterOverflowProtection(id, entry))
+        &&& opened.depth == s.depth + 1
+        &&& native_event_allowed(opened, leave)
+        &&& next_native_trace(opened, leave) == s
+    }),
+{
+    let enter = NativeEvent::EnterProtection(id, entry);
+    let opened = next_native_trace(s, enter);
+    native_trace_transition(s, enter);
+    native_trace_transition(opened, NativeEvent::PlainReturn(NativeOwner::Protected(id)));
+    assert(opened.owners.drop_last() =~= s.owners);
 }
 
 // The floor suffices to identify the top record's payment only while

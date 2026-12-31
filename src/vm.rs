@@ -827,12 +827,16 @@ fn native_call_full(depth: usize, pending: usize) -> bool {
 // A message handler entered after an overflow can still make protected
 // calls until the error-handling reserve is exhausted.
 #[inline]
-fn protected_native_error(depth: usize, pending: usize) -> Option<&'static str> {
+pub(super) fn protected_native_error(depth: usize, pending: usize) -> Option<&'static str> {
     match depth.saturating_add(pending).saturating_add(1) {
         NATIVE_LIMIT => Some("C stack overflow"),
         depth if depth >= NATIVE_LIMIT / 10 * 11 => Some("error in error handling"),
         _ => None,
     }
+}
+
+pub(super) fn reject_protected_overflow(depth: usize, handler: bool) -> bool {
+    !handler || depth >= NATIVE_LIMIT
 }
 
 #[cfg(all(feature = "c-host", target_os = "linux"))]
@@ -5222,7 +5226,7 @@ impl Lua {
         };
         let overflow = protected_native_error(self.native_depth, 0);
         if let Some(error) = overflow
-            && (handler.is_none() || self.native_depth >= NATIVE_LIMIT)
+            && reject_protected_overflow(self.native_depth, handler.is_some())
         {
             return Ok(vec![Value::Bool(false), bytes(error)]);
         }
