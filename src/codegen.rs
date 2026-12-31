@@ -11,7 +11,9 @@ use crate::kernels::expression::{
 };
 use crate::kernels::operands::short_constant;
 use crate::kernels::sequence::{captures_stack, has_closer, specialize_code};
-use crate::kernels::statement::{self, adjust, assign, local_declaration, store, store_field};
+use crate::kernels::statement::{
+    self, adjust, assign, conditional, local_declaration, scope, store, store_field,
+};
 use crate::kernels::upvalues::{child_upvalue, resolve_parent};
 use crate::opcode::{Instruction, Opcode as Op};
 use std::collections::HashSet;
@@ -330,7 +332,7 @@ impl Generator<'_> {
         }
     }
 
-    fn end_locals(&mut self, top: usize) {
+    pub(crate) fn end_locals(&mut self, top: usize) {
         // Each caller discards the ending bindings immediately afterwards.
         // Both stacks are register-ordered. Hidden loop state has a debug
         // slot but no lexical binding, so leave the next name for its slot.
@@ -593,7 +595,7 @@ impl Generator<'_> {
         Ok(())
     }
 
-    fn statements(&mut self, body: &Block, repeat: bool) -> Result<()> {
+    pub(crate) fn statements(&mut self, body: &Block, repeat: bool) -> Result<()> {
         // Empty label scopes never shadow an outer target. Keep the
         // label stack unallocated in functions without declarations.
         let declared = body.iter().any(|s| matches!(s, Stmt::Label(_)));
@@ -647,28 +649,16 @@ impl Generator<'_> {
         Ok(())
     }
 
+    pub(crate) fn child_count(&self) -> usize {
+        self.proto.protos.len()
+    }
+
     // An earlier child cannot capture a later lexical slot. Children
     // with only inherited upvalues need no stack detachment either.
-    fn captures_since(&self, first: usize) -> bool {
+    pub(crate) fn captures_since(&self, first: usize) -> bool {
         self.proto.protos[first..]
             .iter()
             .any(|child| captures_stack(&child.upvalues))
-    }
-
-    fn scope(&mut self, body: &Block) -> Result<()> {
-        self.begin_locals();
-        let first_child = self.proto.protos.len();
-        let start = (self.locals.len(), self.top);
-        let previous = self.inside_closing_scope;
-        self.statements(body, false)?;
-        if self.top > start.1 && (self.inside_closing_scope || self.captures_since(first_child)) {
-            self.on_last_line(|g| g.emit(Op::Close, start.1, 0, 0))?;
-        }
-        self.inside_closing_scope = previous;
-        self.end_locals(start.1);
-        self.locals.truncate(start.0);
-        self.top = start.1;
-        Ok(())
     }
 
     // Lua closes a block and jumps out of it before consuming 'end' or
@@ -676,12 +666,20 @@ impl Generator<'_> {
     // ponytail: the last emitted line, not the last token of the body.
     // They differ only when the final statement spans several lines.
     fn on_last_line<T>(&mut self, emit: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
-        self.flush_lines();
-        let line = std::mem::replace(&mut self.line, self.last_line);
+        let line = self.enter_last_line();
         let result = emit(self);
+        self.leave_line(line);
+        result
+    }
+
+    pub(crate) fn enter_last_line(&mut self) -> u32 {
+        self.flush_lines();
+        std::mem::replace(&mut self.line, self.last_line)
+    }
+
+    pub(crate) fn leave_line(&mut self, line: u32) {
         self.flush_lines();
         self.line = line;
-        result
     }
 
     fn finish_loop(&mut self, outer: usize) -> Result<()> {
@@ -703,8 +701,8 @@ impl Generator<'_> {
             Stmt::Assign(targets, values) => assign(self, targets, values),
             Stmt::Return(exprs) => self.return_statement(exprs),
             Stmt::Call(expr) => self.call(expr, self.top, 1),
-            Stmt::Do(body) => self.scope(body),
-            Stmt::If(branches, fallback) => self.conditional(branches, fallback),
+            Stmt::Do(body) => scope(self, body),
+            Stmt::If(branches, fallback) => conditional(self, branches, fallback),
             Stmt::Label(name) => self.mark_label(name),
             Stmt::Goto(name) => self.jump_to(name),
             Stmt::Break => {
@@ -788,24 +786,6 @@ impl Generator<'_> {
         Ok(())
     }
 
-    #[inline(never)]
-    fn conditional(&mut self, branches: &[(Expr, Block)], fallback: &Block) -> Result<()> {
-        let mut ends = Vec::new();
-        for (index, (condition, body)) in branches.iter().enumerate() {
-            let skip = statement::condition(self, condition)?;
-            self.scope(body)?;
-            if index + 1 < branches.len() || !fallback.is_empty() {
-                ends.push(self.on_last_line(Self::reserve_jump)?);
-            }
-            self.patch(skip)?;
-        }
-        self.scope(fallback)?;
-        for end in ends {
-            self.patch(end)?;
-        }
-        Ok(())
-    }
-
     #[cold]
     fn mark_label(&mut self, name: &str) -> Result<()> {
         let label = self
@@ -855,7 +835,7 @@ impl Generator<'_> {
         };
         let first_child = self.proto.protos.len();
         let body_start = self.proto.code.len();
-        self.scope(body)?;
+        scope(self, body)?;
         self.on_last_line(|g| {
             g.proto.code.push(jump(g.proto.code.len(), start)?);
             Ok(())
@@ -929,7 +909,7 @@ impl Generator<'_> {
         self.locals.push((name.to_owned(), base + 2));
         let pc = self.reserve_jump()?;
         let first_child = self.proto.protos.len();
-        self.scope(body)?;
+        scope(self, body)?;
         if self.proto.protos[first_child..].iter().any(|child| {
             child
                 .upvalues
@@ -967,7 +947,7 @@ impl Generator<'_> {
         let previous = self.inside_closing_scope;
         self.inside_closing_scope = true;
         let first_child = self.proto.protos.len();
-        self.scope(body)?;
+        scope(self, body)?;
         self.inside_closing_scope = previous;
         if self.captures_since(first_child) {
             self.emit(Op::Close, base + 3, 0, 0)?;
