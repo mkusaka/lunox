@@ -5220,7 +5220,10 @@ impl Lua {
         } else {
             None
         };
-        if let Some(error) = protected_native_error(self.native_depth, 0) {
+        let overflow = protected_native_error(self.native_depth, 0);
+        if let Some(error) = overflow
+            && (handler.is_none() || self.native_depth >= NATIVE_LIMIT)
+        {
             return Ok(vec![Value::Bool(false), bytes(error)]);
         }
         let previous_trace = self.debug_state.failed.take();
@@ -5247,7 +5250,9 @@ impl Lua {
         // retained slots are traced independently by trace_protected.
         // Direct host calls have no such native frame.
         let arguments = arguments.collect();
-        let outcome = if let Some(caller) = caller {
+        let outcome = if let Some(error) = overflow {
+            Err(error.into())
+        } else if let Some(caller) = caller {
             self.roots.restore(*caller);
             // No guest code runs on success until the return hook
             // installs editable result cells.

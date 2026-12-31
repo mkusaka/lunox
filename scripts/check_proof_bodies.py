@@ -5923,17 +5923,18 @@ impl HostStrings {
                         None,
                     ));
                     if let Some(error) = overflow {
-                        // A yieldable protection boundary catches the stack
-                        // overflow through lua_resume, which restores the
-                        // resumer's depth before continuing the coroutine.
+                        // Recovery runs the installed handler. When the
+                        // call is yieldable it also restores the resumer's
+                        // depth before continuing the coroutine.
                         return Err(error.into());
                     }
                     action = ByteExit::TailCall(target, args.collect());"""
         protect_admission = """                    let overflow =
                         super::protected_native_error(self.native_depth, self.sync_dispatches);
                     if let Some(error) = overflow
-                        && (self.threads.yield_depth != Some(self.depth + 1)
-                            || stack.len() == limit)
+                        && (stack.len() == limit
+                            || (handler.is_none()
+                                && self.threads.yield_depth != Some(self.depth + 1)))
                     {
                         stack.push(Activation::Forward);
                         action = ByteExit::Return(vec![Value::Bool(false), bytes(error)]);
@@ -7015,7 +7016,10 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
             low=(uintptr_t)base;
             high=low+size;
         }"""
-        native_cutoff = """        if let Some(error) = protected_native_error(self.native_depth, 0) {
+        native_cutoff = """        let overflow = protected_native_error(self.native_depth, 0);
+        if let Some(error) = overflow
+            && (handler.is_none() || self.native_depth >= NATIVE_LIMIT)
+        {
             return Ok(vec![Value::Bool(false), bytes(error)]);
         }
         let previous_trace = self.debug_state.failed.take();
@@ -8797,7 +8801,9 @@ fn publish_integer(cell: &Slot, value: i64) {
         # The source expression boundary retains the original operands.
         # Host calls and protected handlers still need invoke_scoped.
         vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
-        protected_library_scope = """        let outcome = if let Some(caller) = caller {
+        protected_library_scope = """        let outcome = if let Some(error) = overflow {
+            Err(error.into())
+        } else if let Some(caller) = caller {
             self.roots.restore(*caller);
             // No guest code runs on success until the return hook
             // installs editable result cells.

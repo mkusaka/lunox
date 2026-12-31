@@ -223,7 +223,8 @@ for script in sorted((ROOT / "tests" / "lua").glob("*.lua")):
         "ipairs-edit-error", "library-direct-descent", "library-edit-error",
         "library-first-callback-depth", "load-reader-depth",
         "math-boundary", "math-callable", "math-handler", "math-protected-depth", "math-reentrant",
-        "pairs-overflow-recovery-depth", "parser-callback-depth", "parser-raw-token", "reader-raw-token",
+        "pairs-overflow-recovery-depth", "parser-callback-depth", "parser-raw-token",
+        "protected-native-admission", "reader-raw-token",
         "sequence-protected-depth", "sort-gsub-nested-edit-error",
     }:
         CASES[f"script-{script.stem}-stripped"] = (

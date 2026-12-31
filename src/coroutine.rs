@@ -1177,8 +1177,9 @@ impl Lua {
                     let overflow =
                         super::protected_native_error(self.native_depth, self.sync_dispatches);
                     if let Some(error) = overflow
-                        && (self.threads.yield_depth != Some(self.depth + 1)
-                            || stack.len() == limit)
+                        && (stack.len() == limit
+                            || (handler.is_none()
+                                && self.threads.yield_depth != Some(self.depth + 1)))
                     {
                         stack.push(Activation::Forward);
                         action = ByteExit::Return(vec![Value::Bool(false), bytes(error)]);
@@ -1221,9 +1222,9 @@ impl Lua {
                         None,
                     ));
                     if let Some(error) = overflow {
-                        // A yieldable protection boundary catches the stack
-                        // overflow through lua_resume, which restores the
-                        // resumer's depth before continuing the coroutine.
+                        // Recovery runs the installed handler. When the
+                        // call is yieldable it also restores the resumer's
+                        // depth before continuing the coroutine.
                         return Err(error.into());
                     }
                     action = ByteExit::TailCall(target, args.collect());

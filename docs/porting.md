@@ -64,6 +64,8 @@ the outer `xpcall` handler can enter 195 recursive protected calls, or
 `__pairs` calls themselves overflow, the handler can enter 18 more
 `pcall` calls before receiving `error in error handling`. This holds in
 both the main thread and a coroutine.
+An `xpcall` that reaches the native depth limit runs its message handler
+before returning the overflow, even though its target never started.
 
 The standalone VM still reaches its interpreter recursion limit early
 when a synchronous callback calls the same library again. For example,

@@ -4072,9 +4072,10 @@ Parked records form a prefix and each remaining record owns one native
 level. Returning through the top paid record repays that record alone.
 Coroutine recovery parks all existing records before starting a recovery
 close or discarding a failed suffix. The checker also pins the
-interpreter's admission failure path. A yieldable Lua protection
-boundary installs its record before returning a native stack overflow
-to coroutine recovery, provided there is room for that record.
+interpreter's admission failure path. A Lua protection boundary with a
+message handler installs its record before reporting overflow, provided
+there is room for the record. A yieldable boundary also uses coroutine
+recovery to restore the resumer's depth.
 Synchronous recovery clears each
 charged Lua dispatch above the catching protection and preserves the
 earlier owners. The handler's normal-close supplement counts only closes
