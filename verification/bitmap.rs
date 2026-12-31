@@ -1,6 +1,11 @@
 //! GC edge admission and translation to the dense candidate bitmap.
 //! The collector must supply valid arena indices and a representable size.
+#![feature(proc_macro_hygiene)]
 use vstd::prelude::*;
+
+#[path = "../src/kernels/bitmap.rs"]
+mod kernels;
+pub(crate) use kernels::*;
 
 #[path = "fragments/gc_graph.rs"]
 mod gc_graph;
@@ -10,43 +15,10 @@ mod host_budget;
 use host_budget::{callback_starts,list_batches,list_sweeps,sweep_batches,sweep_pause};
 use gc_graph::{Heap,enqueues,outgoing};
 
-mod bitmap {
-use super::*;
 use std::collections::BTreeSet;
 use vstd::laws_cmp::{obeys_cmp,obeys_cmp_concrete_eq};
 use vstd::std_specs::btree::btree_set_inv;
 verus! {
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub(super) enum Object {
-    Table(usize),
-    Function(usize),
-    Thread(usize),
-}
-
-pub(super) enum Target {
-    Skip,
-    Ready(Object),
-    Wait(Object, Object),
-}
-
-    pub(super) fn endpoint_live(object: Option<Object>, marked: impl FnOnce(Object) -> bool) -> (out: bool)
-        requires match object {
-            Some(id) => marked.requires((id,)),
-            None => true,
-        },
-        ensures match object {
-            Some(id) => marked.ensures((id,),out),
-            None => out,
-        },
-    {
-        // START RUST
-        match object {
-            Some(id) => marked(id),
-            None => true,
-        }
-        // END RUST
-    }
-
 // Weak values in a table reached before resurrection are tested against
 // the first mark. All remaining object endpoints then use the final mark.
 // A scalar endpoint is never removed by either lookup.
@@ -74,49 +46,12 @@ fn resurrection(table:Object,side_data:Object) -> (kept:(bool,bool))
      survives(None,Some(table),true,true,false,true,true))
 }
 
-// A weak-key lookup is needed only for a present strong value. Relate
-// the decision to the postcondition supplied by the marked-set lookup.
-    pub(super) fn entry_edges(
-        weak_keys: bool,
-        weak_values: bool,
-        key: Option<Object>,
-        value: Option<Object>,
-        marked: impl FnOnce(Object) -> bool,
-    ) -> (out: (Option<Object>, Target))
-        requires match key {
-            Some(k) => !weak_keys || weak_values || value.is_none() || marked.requires((k,)),
-            None => true,
-        },
-        ensures
-            out.0 == if weak_keys {None} else {key},
-            match out.1 {
-                Target::Skip => value.is_none() || weak_values,
-                Target::Ready(v) => value==Some(v) && !weak_values &&
-                    match key { Some(k) => !weak_keys || marked.ensures((k,),true), None=>true },
-                Target::Wait(k,v) => value==Some(v) && !weak_values &&
-                    key==Some(k) && weak_keys && marked.ensures((k,),false),
-            },
-    {
-        // START RUST
-        let strong_key = if weak_keys { None } else { key };
-        let target = match value {
-            None => Target::Skip,
-            Some(_) if weak_values => Target::Skip,
-            Some(v) => match key {
-                Some(k) if weak_keys && !marked(k) => Target::Wait(k, v),
-                _ => Target::Ready(v),
-            },
-        };
-        (strong_key, target)
-        // END RUST
-    }
-
-pub(super) open spec fn decode(tables:usize, i:usize) -> Object {
+spec fn decode(tables:usize, i:usize) -> Object {
     if i < tables { Object::Table(i) }
     else { Object::Function((i - tables) as usize) }
 }
 
-pub(super) open spec fn encode(tables:usize, obj:Object) -> Option<usize> {
+spec fn encode(tables:usize, obj:Object) -> Option<usize> {
     match obj {
         Object::Table(i) => Some(i),
         Object::Function(i) => Some((tables + i) as usize),
@@ -131,34 +66,6 @@ spec fn valid(tables:usize, functions:usize, obj:Object) -> bool {
         Object::Thread(_) => true,
     }
 }
-
-    pub(super) fn slot(tables: usize, obj: Object) -> (result: Option<usize>)
-        requires match obj {
-            Object::Function(i) => tables + i <= usize::MAX,
-            _ => true,
-        },
-        ensures result == encode(tables,obj),
-    {
-        // START RUST
-        match obj {
-            Object::Table(i) => Some(i),
-            Object::Function(i) => Some(tables + i),
-            Object::Thread(_) => None,
-        }
-        // END RUST
-    }
-
-    pub(super) fn object(tables: usize, slot: usize) -> (result: Object)
-        ensures result == decode(tables,slot),
-    {
-        // START RUST
-        if slot < tables {
-            Object::Table(slot)
-        } else {
-            Object::Function(slot - tables)
-        }
-        // END RUST
-    }
 
 // Calling the executable kernels in each direction discharges the
 // arithmetic precondition from the arena bounds, including empty ranges.
@@ -196,37 +103,11 @@ proof fn injective(tables:usize, functions:usize, x:Object, y:Object, i:usize)
     ensures x==y,
 {}
 
-pub(super) open spec fn appears(s:Seq<u8>, i:int, needle:u8) -> bool
+spec fn appears(s:Seq<u8>, i:int, needle:u8) -> bool
     decreases s.len()-i,
 {
     0 <= i < s.len() && s[i] != 0 && (s[i] == needle || appears(s,i+1,needle))
 }
-
-    pub(super) fn weak_mode(mode: &[u8]) -> (out: (bool, bool))
-        ensures out == (appears(mode@,0,b'k'),appears(mode@,0,b'v')),
-    {
-        // START RUST
-        let mut keys = false;
-        let mut values = false;
-        let mut i = 0usize;
-        while i < mode.len() && mode[i] != 0
-            invariant
-                i <= mode.len(),
-                (keys || appears(mode@,i as int,b'k')) == appears(mode@,0,b'k'),
-                (values || appears(mode@,i as int,b'v')) == appears(mode@,0,b'v'),
-            decreases mode.len()-i,
-        {
-            if mode[i] == b'k' {
-                keys = true;
-            }
-            if mode[i] == b'v' {
-                values = true;
-            }
-            i += 1;
-        }
-        (keys, values)
-        // END RUST
-    }
 
 // Erase scalar payloads only. The checker compares the ordered variant
 // names, retained object payloads and the production projection methods.
@@ -3064,25 +2945,6 @@ fn sweep_after_drain(
     (work,left)
 }
 
-    fn traversal_charge(array: usize, nodes: usize) -> (out: usize)
-        requires array<=usize::MAX/32, nodes<=usize::MAX/64,
-        ensures
-            out==1+array+if nodes==0 {2int} else {2*nodes},
-            out>=3,
-    {
-        // START RUST
-        1 + array + 2 * nodes.max(1)
-        // END RUST
-    }
-
-    fn start_host_cycle(incremental: bool, credit: bool, sweeping: bool, planned: bool) -> (out: bool)
-        ensures out==(incremental && !credit && !sweeping && !planned),
-    {
-        // START RUST
-        incremental && !credit && !sweeping && !planned
-        // END RUST
-    }
-
     // A C API request reaches both sites. A Lua library call reaches
     // only the second. A prepared plan contains the unit restart cost.
     fn step_entry(incremental:bool,credit:bool,sweeping:bool,planned:bool,api:bool)
@@ -3106,65 +2968,6 @@ fn sweep_after_drain(
     {
         if end<=start { 0 }
         else { work_sum(costs,start,end-1) + costs[end-1] }
-    }
-
-    fn advance_work(costs: &[usize], mut cursor: usize, mut budget: usize) -> (out: (usize, usize))
-        ensures
-            cursor <= out.0,
-            out.0 == cursor || out.0 <= costs.len(),
-            out.0 > cursor <==> cursor < costs.len() && budget != 0,
-            out.0 < costs.len() ==> out.1 == 0,
-            out.1 <= budget,
-            ({
-                let spent = work_sum(costs@,cursor as int,out.0 as int);
-                out.1 == if spent >= budget { 0int } else { budget-spent }
-            }),
-            forall |i:int| cursor <= i < out.0 ==>
-                #[trigger] work_sum(costs@,cursor as int,i) < budget,
-    {
-        let ghost start = cursor;
-        let ghost initial = budget;
-        // START RUST
-        while cursor < costs.len() && budget != 0
-            invariant
-                start <= cursor,
-                cursor == start || cursor <= costs.len(),
-                budget <= initial,
-                cursor == start ==> budget == initial,
-                cursor > start ==> initial > 0 && start < costs.len(),
-                ({
-                    let spent = work_sum(costs@,start as int,cursor as int);
-                    budget == if spent >= initial { 0int } else { initial-spent }
-                }),
-                forall |i:int| start <= i < cursor ==>
-                    #[trigger] work_sum(costs@,start as int,i) < initial,
-            decreases costs.len()-cursor,
-        {
-            assert(work_sum(costs@,start as int,cursor+1)
-                == work_sum(costs@,start as int,cursor as int) + costs@[cursor as int]);
-            budget = budget.saturating_sub(costs[cursor]);
-            cursor += 1;
-        }
-        (cursor, budget)
-        // END RUST
-    }
-
-    // Between atomic marking and sweep explicit requests consume a
-    // byte credit. Nonpositive requests force progress, including
-    // size_t inputs that become negative in the signed Lua counter.
-    fn step_credit(remaining: u64, charged: u64, size: i64) -> (left: u64)
-        ensures
-            left <= remaining,
-            left == 0 <==> size <= 0 || remaining <= charged + size,
-            left > 0 ==> left + charged + size == remaining,
-    {
-        // START RUST
-        if size <= 0 {
-            return 0;
-        }
-        let credit = remaining.saturating_sub(charged);
-        credit.saturating_sub(size as u64)
-        // END RUST
     }
 
     fn step_split(remaining: u64, charged: u64, x: i64, y: i64)
@@ -4674,15 +4477,6 @@ fn sweep_after_drain(
                 mt:Some(proto),mode:Vec::new(),range:false,entries}
     }
 
-    fn prototype_charge(constants: usize, upvalues: usize, children: usize, locals: usize) -> (out: usize)
-        requires 1+constants+upvalues+children+locals<=usize::MAX,
-        ensures out==1+constants+upvalues+children+locals, out>0,
-    {
-        // START RUST
-        1 + constants + upvalues + children + locals
-        // END RUST
-    }
-
     // One token represents each shared lexical or decoded prototype.
     // Name and constant bytes are sweep occurrences, never extra gray edges.
     fn prototype_snapshot(id:usize,constants:usize,upvalues:usize,children:&[usize],
@@ -4750,23 +4544,6 @@ fn sweep_after_drain(
             SavedThread::Yield(true)=>Some((Value::Native,0usize)),
             _=>None,
         }
-    }
-
-    fn host_thread_charge(prefix: usize, resume: usize, active: usize, args: usize) -> (out: usize)
-        ensures ({
-            let parked=if prefix>=resume {prefix as int} else {resume as int};
-            let total=parked+active+args+2;
-            &&& out>=2
-            &&& out==if total<=usize::MAX {total} else {usize::MAX as int}
-        }),
-    {
-        // START RUST
-        prefix
-            .max(resume)
-            .saturating_add(active)
-            .saturating_add(args)
-            .saturating_add(2)
-        // END RUST
     }
 
     spec fn has_suspended_parent(state:SavedThread) -> bool {
@@ -5288,29 +5065,6 @@ fn sweep_after_drain(
         if rest+candidates>usize::MAX {usize::MAX as int} else {rest+candidates}
     }
 
-    fn all_sweeps(
-        objects: usize,
-        separate: usize,
-        candidates: usize,
-        registered: usize,
-        pending: usize,
-    ) -> (batches: usize)
-        ensures
-            batches==list_batches(ordinary_items(objects as int,separate,candidates))
-                +list_batches(registered as int)+list_batches(pending as int)+4,
-            batches>=7,
-    {
-        // START RUST
-        let ordinary = objects.saturating_sub(separate).saturating_add(candidates);
-        assert(ordinary==ordinary_items(objects as int,separate,candidates));
-        let a = list_sweeps(ordinary);
-        let b = list_sweeps(registered);
-        let c = list_sweeps(pending);
-        assert(a+b+c+4<=usize::MAX);
-        a + b + c + 4
-        // END RUST
-    }
-
     fn host_plan(costs:&[usize], visits:&[usize], quota:usize, refill:u64, request:i64,
                  candidates:usize, strings:usize, immediate:usize,
                  separate:usize,registered:usize,pending:usize) -> (out:(usize,usize))
@@ -5643,7 +5397,7 @@ use crate::guest_layout::{GuestLayout,seed_ready,seed_projection,seed_strings,fu
 use crate::guest_layout::{StringCensus,StringRef,Occurrence,charge_strings,tracks,census,visited};
 use vstd::laws_cmp::{obeys_cmp,obeys_cmp_concrete_eq};
 use vstd::std_specs::btree::borrowed_key_ordering_matches;
-use super::{Object,work_partition,free_ok,release,label,sweep_cut,sweep_cost,pick,
+use super::{Object,guest_storage,userdata_bytes,work_partition,free_ok,release,label,sweep_cut,sweep_cost,pick,
             mark_ids,object_code,in_range,arena_cost,bounded_marks,narrow_free,sweep_from_mark,
             cost_lower_bound,empty_work,reclaimed,gc_graph,arena_id,
             release_step,clear_off_stack,sweep_debit,allocate_between_slices,arena_bound,picked_fresh};
@@ -6029,32 +5783,6 @@ proof fn header_prefix(flags:Seq<bool>,userdata:ISet<usize>,k:nat,n:nat)
         }
     }
 }
-
-    fn guest_storage(array: usize, nodes: usize) -> (out: u128)
-        requires array <= u64::MAX, nodes <= u64::MAX,
-        ensures out == (if array == 0 { 0int } else { 8 * array + 4 + array })
-            + 24 * nodes + (if nodes < 8 { 0int } else { 8int }),
-    {
-        // START RUST
-        let values = array as u128 * 9 + if array > 0 { 4 } else { 0 };
-        let hash = nodes as u128 * 24 + if nodes >= 8 { 8 } else { 0 };
-        values + hash
-        // END RUST
-    }
-
-    fn userdata_bytes(payload: usize, slots: usize) -> (out: u128)
-        requires payload <= u64::MAX, slots <= u64::MAX,
-        ensures out == payload + 16 * (if slots == 0 { 2int } else { slots + 3 }),
-    {
-        // START RUST
-        let prefix = if slots == 0 {
-            32
-        } else {
-            48 + 16 * slots as u128
-        };
-        prefix + payload as u128
-        // END RUST
-    }
 
 // Each row supplies its observed dense/hash capacities and the
 // nonnegative additional string charge from its stored entries.
@@ -6969,7 +6697,6 @@ fn collect_and_allocate<K,C,S,F>(
         compose_rows(old(closures)@,slots,closures@,live,true,id);
     }
     obj
-}
 }
 }
 }

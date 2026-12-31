@@ -1,6 +1,8 @@
 //! Call/return hooks and inspection of active Lua functions.
 use super::{Key, Lua, Result, Slot, Value, Values, at, bytes, render};
+use crate::kernels::debug_indices::upvalue_replacement;
 pub(super) use crate::kernels::frame_lookup::frame_index;
+use crate::kernels::hook_count::{count_event, hook_flags, hook_top, take_named, transfer_status};
 use crate::kernels::host_upvalues::next_upvalue;
 use crate::kernels::info_options::info_extent;
 use crate::stdlib::integer;
@@ -13,12 +15,6 @@ mod traceback;
 // before distinguishing local slots from negative vararg positions.
 pub(super) fn debug_integer(n: i64) -> i64 {
     n as i32 as i64
-}
-
-// lua_setupvalue pops the topmost argument after checking that the
-// third argument exists. Additional arguments are therefore observable.
-fn upvalue_replacement(argc: usize) -> Option<usize> {
-    if argc < 3 { None } else { Some(argc - 1) }
 }
 
 struct DebugUpvalue {
@@ -391,67 +387,6 @@ impl DebugState {
             top.position = Position::Byte(f, pc);
         }
     }
-}
-
-fn hook_flags(mask: &[u8]) -> u8 {
-    let mut call = false;
-    let mut ret = false;
-    let mut line = false;
-    let mut i = 0usize;
-    while i < mask.len() && mask[i] != 0 {
-        match mask[i] {
-            b'c' => call = true,
-            b'r' => ret = true,
-            b'l' => line = true,
-            _ => {}
-        }
-        i += 1;
-    }
-    (call as u8) + 2 * (ret as u8) + 4 * (line as u8)
-}
-
-// A debugger can write false into a successful status cell. Consult
-// the original outcome before exposing the edited value to a hook.
-fn transfer_status(status: &mut Value, success: Value) -> Option<Value> {
-    if matches!(status, Value::Bool(false)) {
-        Some(success)
-    } else {
-        *status = success;
-        None
-    }
-}
-
-fn take_named(pending: &mut Option<(usize, Value)>, depth: usize) -> Option<Value> {
-    match pending.take() {
-        Some((owner, value)) if owner == depth => Some(value),
-        other => {
-            *pending = other;
-            None
-        }
-    }
-}
-
-fn hook_top(live: usize, registers: usize, args: usize, fixed: bool) -> usize {
-    let protected = if fixed && args > registers {
-        args
-    } else {
-        registers
-    };
-    live.max(protected)
-}
-
-// Hook callbacks suppress recursive delivery, but their own instructions
-// still advance the counter and reload it when a period elapses.
-fn count_event(remaining: &mut u32, period: u32, busy: bool) -> bool {
-    if *remaining == 0 {
-        return false;
-    }
-    *remaining -= 1;
-    if *remaining != 0 {
-        return false;
-    }
-    *remaining = period;
-    !busy
 }
 
 impl DebugState {

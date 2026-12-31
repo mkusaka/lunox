@@ -1,10 +1,15 @@
 //! Functions compiled by the runtime and verified in place by Verus.
 //! See "Shared kernels" in verification/README.md.
+pub(crate) mod bitmap;
 pub(crate) mod captures;
 pub(crate) mod constructor;
 pub(crate) mod copies;
+pub(crate) mod debug_indices;
+pub(crate) mod deferred;
 pub(crate) mod finalization;
 pub(crate) mod frame_lookup;
+pub(crate) mod guest_layout;
+pub(crate) mod hook_count;
 pub(crate) mod host_budget;
 pub(crate) mod host_upvalues;
 pub(crate) mod identity;

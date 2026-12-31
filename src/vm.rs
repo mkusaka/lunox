@@ -154,7 +154,7 @@ impl Key {
 }
 
 type Result<T> = std::result::Result<T, String>;
-type Values = Vec<Value>;
+pub(crate) type Values = Vec<Value>;
 #[path = "interactive.rs"]
 mod interactive;
 #[path = "source_labels.rs"]

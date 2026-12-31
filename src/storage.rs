@@ -2,6 +2,12 @@
 //! index and an iteration vector. Deleted keys are retained until insertion,
 //! so clearing the current field during next/pairs remains well-defined.
 use super::{HashMap, Key, KeyRef, Result, Value};
+use crate::kernels::bitmap::guest_storage;
+#[cfg(any(feature = "c-host", kani))]
+use crate::kernels::bitmap::traversal_charge;
+use crate::kernels::deferred::{
+    argument_hint, array_resume, compact_sparse, fast_placement, field_candidate,
+};
 use crate::kernels::identity::dense_run;
 use crate::kernels::migration::migration_slot;
 use std::cell::{Cell, OnceCell};
@@ -98,15 +104,6 @@ fn dense_run_stops_at_capacity_or_count() {
 fn record_bucket(counts: &mut [usize], slot: usize) {
     let next = counts[slot] + 1;
     counts[slot] = next;
-}
-
-// Lua 5.5.1 LP64 luaH_size, concretesize and sizehash. The array
-// contains separate values and tags with one unsigned length hint.
-// A hash with eight or more nodes has a leading lastfree pointer.
-fn guest_storage(array: usize, nodes: usize) -> u128 {
-    let values = array as u128 * 9 + if array > 0 { 4 } else { 0 };
-    let hash = nodes as u128 * 24 + if nodes >= 8 { 8 } else { 0 };
-    values + hash
 }
 
 #[cfg(kani)]
@@ -357,66 +354,6 @@ static GLOBAL_HINTS: [u8; 128] = {
     }
     hints
 };
-
-#[inline]
-fn field_candidate(field: &[u8], target: &[u8]) -> bool {
-    field.len() == target.len() && field.first() == target.first()
-}
-
-// A fresh argv entry needs one more index position even if the hash
-// table has not been built yet. An observed reservation cannot grow
-// implicitly. Fall back to normal insertion when either store is full.
-fn argument_hint(n: usize, slots: usize, index: Option<usize>) -> Option<u8> {
-    let limit = match index {
-        Some(allocated) => slots.min(allocated),
-        None => slots,
-    };
-    if n < limit && n < u8::MAX as usize {
-        Some((n + 1) as u8)
-    } else {
-        None
-    }
-}
-
-#[inline]
-fn compact_sparse(holes: usize, len: usize) -> bool {
-    holes > 16 && holes >= len / 2
-}
-
-// Lua's findindex accepts every integer slot in the allocated array,
-// including an uninitialized suffix. Clamp only the subsequent scan so
-// an accepted cursor never forms a slice beyond the materialized prefix.
-#[inline]
-fn array_resume(offset: Option<usize>, capacity: usize, prefix: usize) -> Option<usize> {
-    match offset {
-        Some(i) if i < capacity => Some((i + 1).min(prefix)),
-        _ => None,
-    }
-}
-
-// Physical limits of the last raw probe. A deleted hash key remains
-// a cursor and is not a free slot. Never grow either container here.
-fn fast_placement(
-    offset: Option<usize>,
-    bytes: Option<usize>,
-    erase: bool,
-    array: usize,
-    sparse: (usize, usize, usize),
-    vacant: bool,
-) -> bool {
-    if let Some(i) = offset {
-        return i < array;
-    }
-    let (len, entries, index) = sparse;
-    matches!(bytes, Some(n) if n <= crate::chunk::MAX_SHORT_STRING)
-        && (erase || (len < entries && len < index && vacant))
-}
-
-// The dummy hash node counts as one even on an array-only table.
-#[cfg(any(feature = "c-host", kani))]
-fn traversal_charge(array: usize, nodes: usize) -> usize {
-    1 + array + 2 * nodes.max(1)
-}
 
 #[cfg(kani)]
 #[kani::proof]

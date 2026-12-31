@@ -18,7 +18,6 @@ KERNELS = [
     ("source_labels", "host_entries", "label_row"),
     ("vm", "border", "sparse_border"),
     ("debug", "debug_indices", "debug_integer"),
-    ("debug", "debug_indices", "upvalue_replacement"),
     ("bytevm", "fragments/debug_join", "direct_captures"),
     ("bytevm", "joined", "live_upvalues"),
     ("coroutine", "host_status", "host_lua_status"),
@@ -28,8 +27,6 @@ KERNELS = [
     ("coroutine", "host_switch", "enter"),
     ("coroutine", "host_switch", "leave"),
     ("coroutine", "host_switch", "switch"),
-    ("locals", "debug_indices", "temporary"),
-    ("locals", "debug_indices", "hidden_offset"),
     ("ops", "fragments/registration", "truth"),
     ("vm", "fragments/registration", "needs_close"),
     ("bytevm", "fragments/registration", "add"),
@@ -39,13 +36,10 @@ KERNELS = [
     ("vm", "fragments/protected", "at"),
     ("bytevm", "fragments/continuation", "error_argument"),
     ("debug", "fragments/retry", "overflow_site"),
-    ("storage", "deferred", "array_resume"),
-    ("storage", "deferred", "argument_hint"),
     ("coroutine", "fragments/protected", "normal_close_depth"),
     ("gc", "fragments/handler_roots", "slot"),
     ("gc", "fragments/bootstrap", "linked_bootstrap"),
     ("vm", "fragments/bootstrap", "stream_binding"),
-    ("storage", "deferred", "fast_placement"),
     ("diagnostics", "fragments/retry", "next_handler_depth"),
     ("vm", "fragments/retry", "protected_native_error"),
     ("vm", "fragments/retry", "reject_protected_overflow"),
@@ -71,15 +65,6 @@ KERNELS = [
     ("codegen", "fragments/upvalues", "resolve_parent"),
     ("codegen", "fragments/upvalues", "child_upvalue"),
     ("debug", "hook_count", "set_host_hook"),
-    ("debug", "hook_count", "count_event"),
-    ("debug", "hook_count", "hook_top"),
-    ("debug", "hook_count", "take_named"),
-    ("debug", "hook_count", "transfer_status"),
-    ("locals", "hook_count", "edit_local"),
-    ("locals", "hook_count", "hook_cell"),
-    ("debug", "hook_count", "hook_flags"),
-    ("storage", "deferred", "compact_sparse"),
-    ("storage", "deferred", "field_candidate"),
     ("codegen", "fragments/sequence", "specialize_code"),
     ("codegen", "fragments/sequence", "return_rewrite_allowed"),
     ("codegen", "fragments/sequence", "captures_stack"),
@@ -107,7 +92,6 @@ KERNELS = [
     ("gc", "queue", "pop_mark"),
     ("host_api", "queue", "identity"),
     ("gc", "queue", "defer_value"),
-    ("gc", "guest_layout", "cell_cost"),
     ("lowering", "fragments/branch", "jump_word"),
     ("lowering", "fragments/branch", "relation"),
     ("lowering", "fragments/branch", "boolean_words"),
@@ -164,7 +148,6 @@ KERNELS = [
     ("lowering", "fragments/lowering", "ending_binding"),
     ("lowering", "fragments/lowering", "local_slot"),
     ("lowering", "fragments/lowering", "emit_register"),
-    ("storage", "bitmap", "guest_storage"),
     ("bytevm", "concat", "concat_window"),
     ("bytevm", "concat", "fetch_word"),
     ("gc", "concat", "charge"),
@@ -217,13 +200,6 @@ KERNELS = [
     ("gc", "frame", "parked_suffix"),
     ("gc", "frame", "slot_prefix"),
     ("gc", "frame", "root_slots"),
-    ("storage", "bitmap", "traversal_charge"),
-    ("gc", "bitmap", "start_host_cycle"),
-    ("gc", "bitmap", "prototype_charge"),
-    ("gc", "bitmap", "host_thread_charge"),
-    ("gc", "bitmap", "advance_work"),
-    ("gc", "bitmap", "step_credit"),
-    ("gc", "bitmap", "all_sweeps"),
     ("coroutine", "bitmap", "forget_wrapper"),
     ("gc", "generations", "finish_mark"),
     ("gc", "string_batch", "threshold"),
@@ -244,20 +220,10 @@ KERNELS = [
     ("table", "fragments/table_scans", "partition"),
     ("table", "fragments/table_scans", "sort_range"),
     ("ops", "floor", "floor_pair"),
-    ("gc", "guest_layout", "closure_bytes"),
-    ("gc", "guest_layout", "prototype_bytes"),
-    ("gc", "guest_layout", "string_bytes"),
-    ("host_lifetime", "guest_layout", "external_bytes"),
-    ("gc", "bitmap", "userdata_bytes"),
     ("gc", "finalization", "combine_finalizers"),
     ("reader", "finalization", "standard_stream"),
     ("reader", "finalization", "plain_stream"),
     ("bytevm", "finalization", "pop_from"),
-    ("gc_edges", "bitmap", "weak_mode"),
-    ("gc_edges", "bitmap", "entry_edges"),
-    ("gc_edges", "bitmap", "endpoint_live"),
-    ("gc_edges", "bitmap", "slot"),
-    ("gc_edges", "bitmap", "object"),
     ("register_loop", "batch", "batch"),
     ("stdlib", "radix", "radix_step"),
     ("stdlib", "radix", "radix_integer"),
@@ -273,6 +239,27 @@ KERNELS = [
 
 # Verus reads these from src/kernels. Only their call sites are pinned.
 SHARED = [
+    ("storage", "deferred", "argument_hint"),
+    ("storage", "deferred", "fast_placement"),
+    ("storage", "deferred", "compact_sparse"),
+    ("storage", "deferred", "field_candidate"),
+    ("debug", "debug_indices", "upvalue_replacement"),
+    ("locals", "debug_indices", "temporary"),
+    ("locals", "debug_indices", "hidden_offset"),
+    ("debug", "hook_count", "hook_top"),
+    ("debug", "hook_count", "take_named"),
+    ("debug", "hook_count", "transfer_status"),
+    ("storage", "bitmap", "traversal_charge"),
+    ("gc", "bitmap", "start_host_cycle"),
+    ("gc", "bitmap", "prototype_charge"),
+    ("gc", "bitmap", "advance_work"),
+    ("gc", "bitmap", "step_credit"),
+    ("gc_edges", "bitmap", "weak_mode"),
+    ("gc_edges", "bitmap", "slot"),
+    ("gc", "guest_layout", "cell_cost"),
+    ("gc", "guest_layout", "prototype_bytes"),
+    ("gc", "guest_layout", "string_bytes"),
+    ("host_lifetime", "guest_layout", "external_bytes"),
     ("gc", "string_batch", "step_quota"),
     ("stdlib", "string_batch", "repeat_overflow"),
     ("storage", "migration", "migration_slot"),
@@ -3079,33 +3066,6 @@ impl HostStrings {
     }"""
         if rust.count(propagation) != 1:
             raise ValueError("review initial costs, table discovery and entry to atomic")
-        annotated = """        while cursor < costs.len() && budget != 0
-            invariant
-                start <= cursor,
-                cursor == start || cursor <= costs.len(),
-                budget <= initial,
-                cursor == start ==> budget == initial,
-                cursor > start ==> initial > 0 && start < costs.len(),
-                ({
-                    let spent = work_sum(costs@,start as int,cursor as int);
-                    budget == if spent >= initial { 0int } else { initial-spent }
-                }),
-                forall |i:int| start <= i < cursor ==>
-                    #[trigger] work_sum(costs@,start as int,i) < initial,
-            decreases costs.len()-cursor,
-        {
-            assert(work_sum(costs@,start as int,cursor+1)
-                == work_sum(costs@,start as int,cursor as int) + costs@[cursor as int]);
-"""
-        if verus.count(annotated) != 1:
-            raise ValueError("review work prefix annotations")
-        verus = verus.replace(annotated, "        while cursor < costs.len() && budget != 0 {\n")
-    if name == "all_sweeps":
-        for line in ("        assert(ordinary==ordinary_items(objects as int,separate,candidates));",
-                     "        assert(a+b+c+4<=usize::MAX);"):
-            if verus.count(line) != 1:
-                raise ValueError("review sweep saturation assertions")
-            verus = verus.replace(line + "\n", "")
     if name == "step_credit":
         host = """    pub(super) fn host_gc_step(&mut self, size: i64) -> bool {
         if self.collector.mode == Mode::Generational {
@@ -5547,29 +5507,6 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
             }"""
         if transfer.count(extra) != 1 or transfer.index(extra) < transfer.index(order[-1]):
             raise ValueError("review separate negative-index writeback")
-    if name == "hook_flags":
-        clauses = """        while i < mask.len() && mask[i] != 0
-            invariant
-                i<=mask.len(),
-                (call || has(mask@,i as int,b'c'))==has(mask@,0,b'c'),
-                (ret || has(mask@,i as int,b'r'))==has(mask@,0,b'r'),
-                (line || has(mask@,i as int,b'l'))==has(mask@,0,b'l'),
-            decreases mask.len()-i,
-        {"""
-        if verus.count(clauses) != 1:
-            raise ValueError("hook mask annotations changed")
-        verus = verus.replace(clauses, "        while i < mask.len() && mask[i] != 0 {")
-    if name == "weak_mode":
-        clauses = """        while i < mode.len() && mode[i] != 0
-            invariant
-                i <= mode.len(),
-                (keys || appears(mode@,i as int,b'k')) == appears(mode@,0,b'k'),
-                (values || appears(mode@,i as int,b'v')) == appears(mode@,0,b'v'),
-            decreases mode.len()-i,
-        {"""
-        if verus.count(clauses) != 1:
-            raise ValueError("weak_mode loop annotations changed")
-        verus = verus.replace(clauses, "        while i < mode.len() && mode[i] != 0 {")
     if name == "emit_immediate":
         # Rust elides the unit return type. Verus names the result.
         rust = re.sub(r"^(pub\(super\) fn emit_immediate\(.*\)) \{$",
@@ -7263,13 +7200,8 @@ let method = method?;
         Ok(())"""
         if methods[0].count(publication) != 1:
             raise ValueError("review publication of migrated table")
-    if model == "bitmap":
-        objects = (ROOT / "src/gc.rs").read_text(encoding="utf8")
-        enum = r"^pub\(super\) enum Object \{\n.*?^\}$"
-        definitions = re.findall(enum, objects, re.M | re.S)
-        if len(definitions) != 1 or definitions != re.findall(enum, verus, re.M | re.S):
-            raise ValueError("Object variants mismatch")
     if name == "weak_mode":
+        objects = (ROOT / "src/gc.rs").read_text(encoding="utf8")
         vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
         for kind in ("Key", "Value"):
             variant = rf"^(?:pub )?enum {kind} \{{\n(.*?)^\}}$"
@@ -7294,11 +7226,6 @@ let method = method?;
             bodies = re.findall(rust_fn, objects, re.M | re.S)
             if len(bodies) != 1 or bodies != re.findall(proof_fn, verus, re.M | re.S):
                 raise ValueError(f"object projection mismatch for {kind}")
-    if name == "entry_edges":
-        enum = r"^pub\(super\) enum Target \{\n.*?^\}$"
-        definitions = re.findall(enum, rust, re.M | re.S)
-        if len(definitions) != 1 or definitions != re.findall(enum, verus, re.M | re.S):
-            raise ValueError("Target variants mismatch")
     if name == "batch":
         enum = r"^enum Update \{\n.*?^\}$"
         definitions = re.findall(enum, rust, re.M | re.S)
@@ -7944,7 +7871,7 @@ def check_kernels():
         functions = len(re.findall(r"^ *(?:pub(?:\(\w+\))? )?(?:const )?fn ", text, re.M))
         if contracts != functions + loops:
             raise ValueError(f"{path.name} has a function or loop without a contract")
-        if re.search(r"\b(?:external\w*|assume\w*|admit)\b", text):
+        if re.search(r"\b(?:external(?:_body|_\w+specification)?|assume\w*|admit)\b", text):
             raise ValueError(f"{path.name} contains an unchecked assumption")
     print("shared kernels carry contracts")
 
@@ -9783,7 +9710,6 @@ def check_userdata_gc():
         ("client_format_checkpoint", "c-host/auxiliary.inc"),
         ("client_format_export", "c-host/auxiliary.inc"),
         ("collector_restart", "src/gc.rs"),
-        ("string_layout", "src/gc.rs"),
         ("published_string_identity", "src/host_copies.rs"),
         ("finalizer_reply", "c-host/client.c"),
         ("allocation_reservation_reply", "c-host/client.c"),
