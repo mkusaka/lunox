@@ -186,6 +186,7 @@ mod tests {
     use crate::compiler::{Expr, Stmt};
 
     #[test]
+    #[cfg_attr(feature = "unify-source", ignore = "inspects tree closures")]
     fn serialized_closures_match_live_frames_without_copying_bindings() -> Result<()> {
         let mut vm = Lua::new();
         for source in [

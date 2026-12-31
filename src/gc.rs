@@ -2904,6 +2904,9 @@ mod tests {
         assert_eq!(lua.alloc_function(None), functions[27]);
     }
 
+    // The register VM gives the main chunk a function handle of its own.
+    const MAIN: usize = cfg!(feature = "unify-source") as usize;
+
     #[test]
     fn collect_cycles_and_trace_keys_and_closed_upvalues() -> super::super::Result<()> {
         let mut lua = Lua::new();
@@ -2913,7 +2916,7 @@ mod tests {
             lua.run(b"local t={}; t.self=t; t.fn=function() return t end")?;
             assert_eq!(lua.tables.len(), retained + 1);
             assert_eq!(lua.free_tables.len(), 1);
-            assert_eq!(lua.free_functions.len(), 1);
+            assert_eq!(lua.free_functions.len(), 1 + MAIN);
         }
         assert_eq!(lua.run(b"return get()[1]")?, vec![Value::Int(42)]);
         Ok(())
@@ -2979,7 +2982,7 @@ mod tests {
             );
             assert_eq!(vm.tables.len(), initial + 2);
             assert_eq!(vm.free_tables.len(), 2);
-            assert_eq!(vm.free_functions.len(), 1);
+            assert_eq!(vm.free_functions.len(), 1 + MAIN);
             assert_eq!(*vm.metatables, initial_mts);
             assert!(vm.pending_error.is_none());
             vm.set_allocation_budget(Some(1), Some(0));
@@ -3217,7 +3220,7 @@ mod tests {
         "#,
         )?;
         assert!(vm.tables.len() <= base + 1);
-        assert!(vm.functions.len() <= 1);
+        assert!(vm.functions.len() <= 1 + MAIN);
         Ok(())
     }
 

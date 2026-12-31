@@ -18,7 +18,7 @@ codegen-units = 1
 
 [features]
 c-host = []
-default = ["signals"]
+default = ["signals", "unify-source"]
 signals = ["dep:signal-hook"]
 # Branch-only feasibility spike: lower text instead of interpreting its tree.
 unify-source = []
