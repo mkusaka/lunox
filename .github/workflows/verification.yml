@@ -165,8 +165,9 @@ jobs:
           check_dynamic target/release/lunox
           echo 'Both executables dynamically linked'
           bench_pair
-          echo 'Dynamic Linux CLI with packed relocations'
-          cargo linux-dynamic
+          echo 'Dynamic Linux CLI with packed relocations and a C main'
+          cp target/release/lunox target/release/lunox-plain
+          bash scripts/linux-dynamic.sh
           check_dynamic target/release/lunox
           # Require the same dynamic runtime dependencies as the C CLI.
           needed() {
@@ -174,6 +175,7 @@ jobs:
           }
           diff -u <(needed "$src/lua") <(needed target/release/lunox)
           python3 scripts/compat.py
+          python3 scripts/entry_cases.py --plain target/release/lunox-plain
           python3 scripts/matched.py
           python3 scripts/bench.py --samples 21 --paths --cpu
           python3 scripts/bench.py --samples 21 --paths --cpu --registers

@@ -90,6 +90,10 @@ after `return ` stops after 25 loads, where Lua permits 99. More active
 parser levels lower this limit, since they share the same Rust stack.
 A traceback also omits Lua's `(...tail calls...)` line when a function
 is entered by a tail call, such as `return error(message)`.
+The plain Cargo binary reports a write to a closed pipe and exits with
+status 1, where `lua.c` ends by SIGPIPE. The binary from
+`scripts/linux-dynamic.sh` follows `lua.c`. Both exit with status 1 when the
+last flush of standard output fails, which `lua.c` ignores.
 The standalone Rust `lexer::lex` API rejects unrecognized bytes directly.
 
 When a Lua comparator fails with a runtime error inside `table.sort`, the
