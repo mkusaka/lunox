@@ -646,6 +646,12 @@ pub(crate) fn statement(g: &mut Generator<'_>, stmt: &Stmt) -> Result<()> {
             proof! { if_step(start, g@, *stmt, *branches, *fallback); }
             Ok(())
         }
+        Stmt::Repeat(body, until) => {
+            repeat_loop(g, body, until)?;
+            #[cfg(verus_keep_ghost)]
+            proof! { repeat_step(start, g@, *stmt, *body, *until); }
+            Ok(())
+        }
         Stmt::While(condition, body) => {
             while_loop(g, condition, body)?;
             #[cfg(verus_keep_ghost)]
@@ -671,7 +677,9 @@ pub(crate) fn statement(g: &mut Generator<'_>, stmt: &Stmt) -> Result<()> {
     requires sane(old(g)@),
     ensures out.is_ok() ==> entered(old(g)@, final(g)@) && housed(old(g)@, final(g)@)
         && runs(old(g)@, Gen { top: old(g)@.top, ..final(g)@ }, block_meaning(*body, old(g)@.scope))
-        && (empty_block(*body) ==> final(g)@ == old(g)@),
+        && (empty_block(*body) ==> final(g)@ == old(g)@)
+        && (!declares_label(body@) ==>
+            steps(old(g)@, final(g)@, upto(body@, old(g)@.scope, body@.len() as int))),
 ))]
 #[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)]
 pub(crate) fn statements(g: &mut Generator<'_>, body: &Block, repeat: bool) -> Result<()> {
@@ -952,7 +960,8 @@ pub(crate) fn while_words(
 // iteration may have left open is closed before the next one and on exit.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires sane(old(g)@),
-    ensures out.is_ok() ==> widened(old(g)@, final(g)@) && final(g)@.exits == old(g)@.exits,
+    ensures out.is_ok() ==> widened(old(g)@, final(g)@) && final(g)@.exits == old(g)@.exits
+        && forall |n: nat| runs(old(g)@, final(g)@, #[trigger] left(turned(*body, *until, old(g)@.scope, n))),
 ))]
 #[inline(never)]
 #[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)]
@@ -974,6 +983,8 @@ pub(crate) fn repeat_loop(g: &mut Generator<'_>, body: &Block, until: &Expr) -> 
         expression(g, until, top)?;
     }
     #[cfg(verus_keep_ghost)]
+    proof! { truth_value(*until); }
+    #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost read = g@; }
     // The condition is inside the iteration's lexical scope and can
     // itself create the first closure over a loop-local register.
@@ -982,24 +993,53 @@ pub(crate) fn repeat_loop(g: &mut Generator<'_>, body: &Block, until: &Expr) -> 
         // Test while the locals are live. A close handler may call
         // back into Lua or mutate an upvalue used in the condition.
         g.emit_k(Op::Test, g.top, 0, 0, true)?;
+        #[cfg(verus_keep_ghost)]
+        proof_decl! { let ghost tested = g@; }
         let done = g.reserve_jump()?;
+        #[cfg(verus_keep_ghost)]
+        proof_decl! { let ghost jumped = g@; }
         if cleanup {
             g.emit(Op::Close, base, 0, 0)?;
         }
+        #[cfg(verus_keep_ghost)]
+        proof_decl! { let ghost kept = g@; }
         let back = jump(g.position(), begin)?;
         g.proto.code.push(back);
+        #[cfg(verus_keep_ghost)]
+        proof_decl! { let ghost backed = g@; }
         g.patch(done)?;
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(pushed(kept, backed, back));
+            retried_words(start, inner, read, tested, jumped, kept, backed, g@, *until);
+        }
     }
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost words = g@; }
     #[cfg(verus_keep_ghost)]
     proof! {
+        repeat_runs(start, inner, read, words, *until, *body);
         assert forall |j: int| outer <= j < words.exits.len() implies
             #[trigger] words.exits[j] < words.code.len() by { assert(words.exits[j] == inner.exits[j]); }
     }
     if cleanup || g.exits.len() > outer {
         g.finish_loop(outer)?;
+        #[cfg(verus_keep_ghost)]
+        proof_decl! { let ghost patched = g@; }
         g.emit(Op::Close, base, 0, 0)?;
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(words.exits.take(outer as int) =~= start.exits);
+            repeat_left(start, outside(start, words), outside(start, patched), outside(start, g@),
+                *until, *body);
+        }
+    } else {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(words.exits =~= start.exits);
+            repeat_left(start, outside(start, words), outside(start, words), outside(start, words),
+                *until, *body);
+        }
     }
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost closed = g@; }
@@ -1013,6 +1053,8 @@ pub(crate) fn repeat_loop(g: &mut Generator<'_>, body: &Block, until: &Expr) -> 
     proof! {
         assert(closed.exits =~= start.exits);
         dropped_locals(start, inner, closed, named, g@);
+        assert(g@.scope == start.scope);
+        assert(g@ == outside(start, closed));
     }
     Ok(())
 }
