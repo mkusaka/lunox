@@ -2356,6 +2356,8 @@ edit of the word, not the simulation of the moved result.
 
 These stay trusted:
 
+- the emitter invariant `sane` on entry, which no proof establishes for a
+  new `Generator` or keeps across the rest of `codegen.rs`;
 - the std contracts given to `f64::to_bits` and `<[T]>::to_vec`;
 - a stand-in `HashMap`, so the derived equality and hash of `Literal` are
   taken to compare contents;
