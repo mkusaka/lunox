@@ -2127,6 +2127,7 @@ impl Sweeping for Lua {
         self.collector.work.pop()
     }
 
+    #[inline]
     fn release(&mut self, obj: Object) -> usize {
         #[cfg(feature = "c-host")]
         if let Some(peer) = &mut self.peer {

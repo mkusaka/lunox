@@ -1614,7 +1614,8 @@ unit. This assumes in-range
 snapshots and accurate membership of the marked iterator. It does not
 establish the initial free-list invariants.
 
-`sweep_slice` carries that worklist partition through any nonnegative
+The model `sweep_slice` in `verification/bitmap.rs`, which predates the
+runtime kernel of the same name, carries that worklist partition through any nonnegative
 budget using the guest table lengths for the additional saturating charge.
 Each pop transfers one unmarked identity to the correct free list. Given
 valid, duplicate-free lists disjoint from the live set, both lists retain
@@ -1724,7 +1725,7 @@ arena cost that fits the budget, and no intervening finalizer mutations.
 The source checker pins the ordering of the full mark and sweep calls.
 
 `allocate_id` models the shared last-in, first-out rule of the table and
-function allocators. `reuse_during_sweep` proves that a successful pop
+function allocators. In the same model, `reuse_during_sweep` proves that a successful pop
 or growth cannot select an unswept or live identity. Adding the new
 identity to the protected set leaves the pending worklist unchanged
 and preserves the partition and both free lists. `bounded_marks` derives
@@ -5165,7 +5166,7 @@ and `next_row` yields each stored entry once. The theorem also requires
 `lawful()`, the order laws of `Object`, and that every root, edge and
 registration is allocated. Nothing discharges these for `src/gc.rs`. Its
 derived equality is outside the proof. `Trace::scan` is not verified as a
-whole: the metatable and wrapper edges, the choice of a function's cell
+whole: the metatable edge, the wrapper lookup, the choice of a function's cell
 lists and the walk inside each part of a thread stay assumed. The frame, continuation and
 substitution traces list every field, so a new one stops the build.
 
@@ -5182,10 +5183,12 @@ no listed slot is also free.
 The runtime releases that list in slices through `sweep_slice`, which
 releases exactly a suffix of it, last entry first, and makes progress on a
 positive budget. Allocations take free slots through `take_slot`.
-`sweep_apart` shows that a slice keeps the waiting and free slots apart and
-`reused_kept` that a slot taken from a free list is not waiting, so no
-later slice frees it. A slot made by growing an arena lies past every
-listed one. Assumed: the work list is empty when a mark starts, the free
+`sweep_apart` shows that a slice keeps the waiting and free slots apart.
+`taken_not_released` combines the two kernel contracts: a slot taken from
+a free list is neither released by a slice nor left waiting.
+`grown_not_listed` shows that the next index of an arena is not on the list
+that a mark built. Growth itself is a std push outside the kernels.
+Assumed: the work list is empty when a mark starts, the free
 lists and the marks lie inside the arenas, `next_mark` yields each mark,
 `next_victim` pops the work list and `release` moves its object to the free
 list of its kind without touching the work list. The C host also moves a

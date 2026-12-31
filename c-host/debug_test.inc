@@ -275,6 +275,7 @@ static int held_after(lua_State *L, int status, lua_KContext ctx) {
     assert(!strcmp(lua_getlocal(L, &ar, 1), "(C temporary)") && lua_tointeger(L, -1) == 7);
     lua_pop(L, 1);
     assert(!lua_getlocal(L, &ar, 2));
+    assert(!held_live(L));
     return 0;
 }
 
@@ -295,11 +296,31 @@ static int held_close(lua_State *L) {
     held_watch(L, -1);
     lua_insert(L, 1);
     lua_toclose(L, 2);
+    lua_toclose(L, 3);
     lua_pushliteral(L, "res");
     return 1;
 }
 
-static int held_edited, held_returns;
+// Where the watched local is cleared. 0 keeps it.
+enum { HELD_PARKED = 1, HELD_CLOSING };
+static int held_edit, held_returns, held_closed;
+
+// Runs after the frame was parked and resumed.
+static int held_second(lua_State *L) {
+    lua_Debug ar;
+    assert(lua_getstack(L, 1, &ar) && lua_getlocal(L, &ar, 1));
+    assert(lua_type(L, -1) == (held_edit == HELD_PARKED ? LUA_TNIL : LUA_TTABLE));
+    lua_pop(L, 1);
+    if (held_edit == HELD_CLOSING) {
+        lua_pushnil(L);
+        assert(lua_setlocal(L, &ar, 1));
+        lua_gc(L, LUA_GCCOLLECT);
+        assert(!held_live(L));
+    }
+    ++held_closed;
+    return 0;
+}
+
 static void held_return(lua_State *L, lua_Debug *ar) {
     assert(lua_getinfo(L, "f", ar));
     lua_CFunction function = lua_tocfunction(L, -1);
@@ -307,7 +328,7 @@ static void held_return(lua_State *L, lua_Debug *ar) {
     if (function != held_close) return;
     ++held_returns;
     assert(lua_getlocal(L, ar, 1));
-    assert(lua_type(L, -1) == (held_edited ? LUA_TNIL : LUA_TTABLE));
+    assert(lua_type(L, -1) == (held_edit ? LUA_TNIL : LUA_TTABLE));
     lua_pop(L, 1);
 }
 
@@ -339,14 +360,19 @@ static void held_frames(lua_State *L) {
         assert(lua_resume(t, L, 0, &n) == LUA_OK && !n);
         lua_pop(L, 1);
     }
-    for (held_edited = 0; held_edited < 2; ++held_edited) {
+    for (held_edit = 0; held_edit <= HELD_CLOSING; ++held_edit) {
         lua_State *t = lua_newthread(L);
         lua_pushcfunction(t, held_close);
+        lua_createtable(t, 0, 0);
+        lua_createtable(t, 0, 1);
+        lua_pushcfunction(t, held_second);
+        lua_setfield(t, -2, "__close");
+        lua_setmetatable(t, -2);
         assert(!luaL_dostring(t,
             "return setmetatable({}, {__close=function() coroutine.yield() end})"));
         lua_sethook(t, held_return, LUA_MASKRET, 0);
         int n = -1;
-        assert(lua_resume(t, L, 1, &n) == LUA_YIELD && !n);
+        assert(lua_resume(t, L, 2, &n) == LUA_YIELD && !n);
         lua_Debug ar;
         int level = 0;
         for (;; ++level) {
@@ -355,14 +381,15 @@ static void held_frames(lua_State *L) {
             lua_pop(t, 1);
             if (function == held_close) break;
         }
-        if (held_edited) {
+        if (held_edit == HELD_PARKED) {
             lua_pushnil(t);
             assert(lua_setlocal(t, &ar, 1));
         }
         held_allocate(L);
-        assert(held_live(L) == !held_edited);
-        held_returns = 0;
-        assert(lua_resume(t, L, 0, &n) == LUA_OK && n == 1 && held_returns == 1);
+        assert(held_live(L) == (held_edit != HELD_PARKED));
+        held_returns = held_closed = 0;
+        assert(lua_resume(t, L, 0, &n) == LUA_OK && n == 1);
+        assert(held_returns == 1 && held_closed == 1);
         assert(!strcmp(lua_tostring(t, -1), "res"));
         lua_pop(L, 1);
     }

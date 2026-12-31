@@ -324,6 +324,45 @@ proof fn reused_kept(work:Seq<Object>,tables:Seq<usize>,functions:Seq<usize>)
     }
 }
 
+// Stated on what `sweep_slice` and `take_slot` ensure: the slot taken from a
+// free list is not released by any later slice.
+proof fn taken_not_released<H:Sweeping>(before:&H,after:&H,left:int,
+                                        tables:Seq<usize>,functions:Seq<usize>)
+    requires
+        apart(before.waiting(),tables,functions),
+        0<=left<=before.waiting().len(),
+        after.waiting()==before.waiting().take(left),
+        released(before,after,left),
+    ensures
+        tables.len()>0 ==> !before.waiting().skip(left).contains(Object::Table(tables.last()))
+            && !after.waiting().contains(Object::Table(tables.last())),
+        functions.len()>0 ==>
+            !before.waiting().skip(left).contains(Object::Function(functions.last()))
+            && !after.waiting().contains(Object::Function(functions.last())),
+{
+    let work=before.waiting();
+    reused_kept(work,tables,functions);
+    assert forall |x:Object| #[trigger] work.take(left).contains(x) implies work.contains(x) by {
+        let j=work.take(left).index_of(x);
+        assert(work[j]==x);
+    }
+    assert forall |x:Object| #[trigger] work.skip(left).contains(x) implies work.contains(x) by {
+        let j=work.skip(left).index_of(x);
+        assert(work[left+j]==x);
+    }
+}
+
+// A slot made by growing an arena lies past every listed one. Growth is a
+// std push in the runtime, so this speaks about the list only.
+proof fn grown_not_listed(tables:usize,functions:usize,excluded:Set<Object>)
+    requires tables+functions<usize::MAX,
+    ensures
+        !victims(tables,excluded,tables+functions).contains(Object::Table(tables)),
+        !victims(tables,excluded,tables+functions).contains(Object::Function(functions)),
+{
+    victims_exact(tables,excluded,tables+functions);
+}
+
 // The list that either builder makes on an empty one is apart from the
 // free lists.
 proof fn listed_apart(tables:usize,arena:usize,free_tables:Seq<usize>,free_functions:Seq<usize>,
