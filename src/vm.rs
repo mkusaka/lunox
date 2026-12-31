@@ -824,6 +824,12 @@ fn native_call_full(depth: usize, pending: usize) -> bool {
     depth >= NATIVE_LIMIT - 1 || pending >= NATIVE_LIMIT - 1 - depth
 }
 
+#[cfg(all(feature = "c-host", target_os = "linux"))]
+fn library_worker_limit(libraries: usize) -> usize {
+    let live = libraries.min(NATIVE_LIMIT);
+    NATIVE_LIMIT * 2 + 64 + live * 2
+}
+
 pub struct Lua {
     modules: [usize; 3],
     registry: usize,
@@ -2247,6 +2253,13 @@ impl Lua {
     #[inline]
     fn eval_dispatch_limit(&self, here: &gc::Mark) -> usize {
         let limit = self.expression_depth_limit();
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if self.depth >= 64
+            && limit > 64
+            && !host_api::worker_has_room(std::ptr::from_ref(here).addr())
+        {
+            return 64;
+        }
         let _ = here;
         limit
     }
@@ -2255,7 +2268,7 @@ impl Lua {
     fn expression_depth_limit(&self) -> usize {
         #[cfg(all(feature = "c-host", target_os = "linux"))]
         if (self.sync_dispatches > 0 || self.library_dispatches > 0) && self.peer.is_some() {
-            return NATIVE_LIMIT * 2 + 64;
+            return library_worker_limit(self.library_dispatches);
         }
         64
     }
@@ -3035,10 +3048,6 @@ impl Lua {
     #[inline]
     fn dispatch_limit(&self, target: &Value, here: &gc::Mark) -> usize {
         #[cfg(all(feature = "c-host", target_os = "linux"))]
-        if (self.sync_dispatches > 0 || self.library_dispatches > 0) && self.peer.is_some() {
-            return NATIVE_LIMIT * 2 + 64;
-        }
-        #[cfg(all(feature = "c-host", target_os = "linux"))]
         if self.depth >= 64 {
             return self
                 .host_worker_call_limit(target, std::ptr::from_ref(here).addr())
@@ -3052,14 +3061,13 @@ impl Lua {
     #[cold]
     fn host_worker_call_limit(&self, target: &Value, here: usize) -> Option<usize> {
         self.peer.as_ref()?;
-        if self.sync_dispatches > 0 || self.library_dispatches > 0 {
-            // gsub, sort and math comparisons enter callbacks through a
-            // library lua_call. Keep the larger mixed-stack budget while
-            // the scoped dispatch charge is live.
-            return Some(NATIVE_LIMIT * 2 + 64);
-        }
         if !host_api::worker_has_room(here) {
             return None;
+        }
+        if self.sync_dispatches > 0 || self.library_dispatches > 0 {
+            // A Lua callback can hold both a library activation and an
+            // extra guest frame while reentering the C host.
+            return Some(library_worker_limit(self.library_dispatches));
         }
         // A callable receiver can redirect to the same C callback as a
         // direct call. Classify it without executing hooks or charging a

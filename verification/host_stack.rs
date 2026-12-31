@@ -21,6 +21,29 @@ verus! {
     const NATIVE_LIMIT: usize = 200;
     const MIXED_DEPTH: usize = NATIVE_LIMIT * 2 + NORMAL_DEPTH;
 
+    // The extra logical slots are separate from the native call budget.
+    fn library_worker_limit(libraries: usize) -> (limit: usize)
+        ensures
+            MIXED_DEPTH <= limit <= 864,
+            limit == 464 + 2 * (if libraries < 200 { libraries as int } else { 200int }),
+    {
+        // START RUST
+        let live = libraries.min(NATIVE_LIMIT);
+        NATIVE_LIMIT * 2 + 64 + live * 2
+        // END RUST
+    }
+
+    fn library_worker_admission(low: usize, high: usize, here: usize,
+        depth: usize, libraries: usize) -> (allowed: bool)
+        requires depth >= NORMAL_DEPTH,
+        ensures
+            allowed == (0 < low && low + 4_194_304 <= here < high
+                && depth < 464 + 2 * (if libraries < 200 { libraries as int } else { 200int })),
+            allowed ==> depth < 864,
+    {
+        worker_room(low, high, here) && depth < library_worker_limit(libraries)
+    }
+
     spec fn reentered(bases: Seq<(usize, usize)>, current: usize) -> bool {
         bases.len() > 1 && bases.last().0 == current
     }

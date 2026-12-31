@@ -5452,6 +5452,69 @@ static void check_mixed_peer_limit(lua_State *L) {
         assert(lua_tointeger(L,-1)==1);
         lua_pop(L,1);
     }
+
+    const char *closure_libraries[] = {
+        "string.gsub('a','.',mixed_closure)",
+        "table.sort({2,1},mixed_closure)",
+        "math.min(ordered,ordered)",
+        "step(indexed,0)",
+        "pairs(paired)",
+    };
+    const char *closure_setup=
+        "mixed_entries,mixed_closed,mixed_error_closes,mixed_live,mixed_order,mixed_caught=0,0,0,0,true,-1;"
+        "local close_mt={__close=function(self,err)"
+        " mixed_order=mixed_order and self.id==mixed_live;"
+        " mixed_live=mixed_live-1; mixed_closed=mixed_closed+1;"
+        " if err then mixed_error_closes=mixed_error_closes+1 end end};"
+        "function mixed_closure()"
+        " mixed_entries=mixed_entries+1; mixed_live=mixed_live+1;"
+        " local guard <close> = setmetatable({id=mixed_entries},close_mt);"
+        " mixed_peer() end;"
+        "local ordered=setmetatable({},{__lt=mixed_closure});"
+        "local indexed=setmetatable({},{__index=mixed_closure});"
+        "local step=ipairs(indexed);"
+        "local paired=setmetatable({},{__pairs=mixed_closure});";
+    for (int protected=0;protected<2;++protected) {
+        for (size_t i=0;i<sizeof(closure_libraries)/sizeof(closure_libraries[0]);++i) {
+            char chunk[2048];
+            int len=snprintf(chunk,sizeof(chunk),"%s function mixed_lua() %s%s%s end",
+                closure_setup,
+                protected ? "local ok,err=pcall(function() " : "",
+                closure_libraries[i],
+                protected ? " end); if not ok then assert(err=='C stack overflow',err);"
+                    " assert(mixed_caught==-1); mixed_caught=mixed_live end" : "");
+            assert(len>0 && (size_t)len<sizeof(chunk));
+            assert(luaL_dostring(L,chunk)==LUA_OK);
+            peer_steps=0;
+            lua_getglobal(L,"mixed_lua");
+            int expected=protected ? 66 : 99;
+            int status=lua_pcall(L,0,0,0);
+            if (protected) {
+                assert(status==LUA_OK);
+            } else {
+                assert(status==LUA_ERRRUN);
+                assert(!strcmp(lua_tostring(L,-1),"C stack overflow"));
+                lua_pop(L,1);
+            }
+            assert(peer_steps==expected);
+            const struct { const char *name; int expected; } counters[]={
+                {"mixed_entries",expected},
+                {"mixed_closed",expected},
+                {"mixed_error_closes",protected ? 0 : expected},
+                {"mixed_live",0},
+                {"mixed_caught",protected ? expected : -1},
+            };
+            for (size_t j=0;j<sizeof(counters)/sizeof(counters[0]);++j) {
+                lua_getglobal(L,counters[j].name);
+                assert(lua_isinteger(L,-1) && lua_tointeger(L,-1)==counters[j].expected);
+                lua_pop(L,1);
+            }
+            lua_getglobal(L,"mixed_order");
+            assert(lua_isboolean(L,-1) && lua_toboolean(L,-1));
+            lua_pop(L,1);
+            assert(lua_gettop(L)==top);
+        }
+    }
 }
 
 static void native_depth_limits(void) {

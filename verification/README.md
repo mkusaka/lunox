@@ -466,8 +466,16 @@ This proof excludes filesystem behavior.
 
 The `worker_room` kernel in [host_stack.rs](host_stack.rs) proves the exact
 numeric interval test, including unknown bounds, addresses outside the
-worker and machine limits. `admit_mixed_call` proves the Linux host VM
-admission rules. Calls starting below depth 64 do not require the worker
+worker and machine limits. For an active synchronous dispatch,
+`library_worker_limit` adds two interpreter slots per live library
+callback to the mixed limit of 464, capped at 200 callbacks.
+`library_worker_admission` proves that from depth 64 the extended limit
+admits a new frame only with at least 4 MiB of measured room. The
+checker compares the executable arithmetic and the runtime guards on
+both call and expression entry. Native charges are unchanged.
+
+`admit_mixed_call` covers the other Linux host VM
+entries. Calls starting below depth 64 do not require the worker
 guard. A positive C peer can use a VM limit of 200 if the guard passes.
 Worker admission classifies a non-function receiver through the bounded
 raw `__call` chain before applying the same limits as for a direct

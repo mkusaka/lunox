@@ -125,6 +125,7 @@ KERNELS = [
     ("lowering", "fragments/lowering", "indexed_event"),
     ("lowering", "fragments/lowering", "indexed_pair"),
     ("host_api", "host_stack", "worker_room"),
+    ("vm", "host_stack", "library_worker_limit"),
     ("host_api", "host_stack", "thread_baseline"),
     ("host_api", "host_stack", "replace_stack"),
     ("host_api", "host_stack", "replace_thread"),
@@ -6665,10 +6666,6 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
         dispatch_limit = """    #[inline]
     fn dispatch_limit(&self, target: &Value, here: &gc::Mark) -> usize {
         #[cfg(all(feature = "c-host", target_os = "linux"))]
-        if (self.sync_dispatches > 0 || self.library_dispatches > 0) && self.peer.is_some() {
-            return NATIVE_LIMIT * 2 + 64;
-        }
-        #[cfg(all(feature = "c-host", target_os = "linux"))]
         if self.depth >= 64 {
             return self
                 .host_worker_call_limit(target, std::ptr::from_ref(here).addr())
@@ -6679,8 +6676,22 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
     }"""
         eval_dispatch_limit = """    fn eval_dispatch_limit(&self, here: &gc::Mark) -> usize {
         let limit = self.expression_depth_limit();
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if self.depth >= 64
+            && limit > 64
+            && !host_api::worker_has_room(std::ptr::from_ref(here).addr())
+        {
+            return 64;
+        }
         let _ = here;
         limit
+    }"""
+        expression_limit = """    fn expression_depth_limit(&self) -> usize {
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if (self.sync_dispatches > 0 || self.library_dispatches > 0) && self.peer.is_some() {
+            return library_worker_limit(self.library_dispatches);
+        }
+        64
     }"""
         conversion = """        let charged = vm.debug_state.locals.last().is_some();
         if charged && super::native_call_full(vm.native_depth, vm.sync_dispatches) {
@@ -6690,6 +6701,7 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
         let outcome = self.call(vm, method, vec![value], None, args);
         vm.native_depth -= usize::from(charged);"""
         if (vm.count(dispatch_limit) != 1 or vm.count(eval_dispatch_limit) != 1 or
+                vm.count(expression_limit) != 1 or
                 (ROOT / "src/meta.rs").read_text(encoding="utf8").count(conversion) != 1):
             raise ValueError("review mixed worker guard and conversion charge")
         library_transfer = """    fn native_library_transfer(
@@ -6882,14 +6894,13 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
     #[cold]
     fn host_worker_call_limit(&self, target: &Value, here: usize) -> Option<usize> {
         self.peer.as_ref()?;
-        if self.sync_dispatches > 0 || self.library_dispatches > 0 {
-            // gsub, sort and math comparisons enter callbacks through a
-            // library lua_call. Keep the larger mixed-stack budget while
-            // the scoped dispatch charge is live.
-            return Some(NATIVE_LIMIT * 2 + 64);
-        }
         if !host_api::worker_has_room(here) {
             return None;
+        }
+        if self.sync_dispatches > 0 || self.library_dispatches > 0 {
+            // A Lua callback can hold both a library activation and an
+            // extra guest frame while reentering the C host.
+            return Some(library_worker_limit(self.library_dispatches));
         }
         // A callable receiver can redirect to the same C callback as a
         // direct call. Classify it without executing hooks or charging a
@@ -7018,7 +7029,13 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
         # This method is one scope deeper inside the stack model.
         verus = re.sub(r"^    ", "", verus, flags=re.M)
     if model == "host_stack" and name != "resumed_prefix":
-        for source in (rust, verus):
+        limits = rust
+        if name == "library_worker_limit":
+            limits = (ROOT / "src/host_api.rs").read_text(encoding="utf8")
+            for source in (rust, verus):
+                if source.count("const NATIVE_LIMIT: usize = 200;") != 1:
+                    raise ValueError("library worker native threshold changed")
+        for source in (limits, verus):
             if source.count("const MAX: usize = 1_000_000;") != 1:
                 raise ValueError("host stack maximum changed")
     if name == "load_splits":

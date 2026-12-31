@@ -59,6 +59,13 @@ holds when a protected call goes through a replacement function in
 an `ipairs` index method or a `pairs` method. The comparison checks that
 only one protection boundary catches the overflow and that the outer C
 call succeeds with the original stack height on all three worker sizes.
+When an intermediate Lua closure holds a to-be-closed guard, the same
+five libraries reach 99 C entries without inner protection and 66 with
+it. In the first case every guard receives the overflow during unwind.
+In the second case the innermost catch sees all 66 guards still live,
+and they close normally in reverse order. The interpreter counts the
+additional library and Lua frames separately and checks the available
+worker stack before exceeding the ordinary depth limit.
 The client supplies its own callback
 stack, so recursive C code still needs sufficient space on that thread.
 
