@@ -3223,6 +3223,8 @@ verus! {
 //                 | "print"
 //                 | "tostring"
 //                 | "ipairsaux"
+//                 | "math.min"
+//                 | "math.max"
 //         ) | Value::Function(_)
 //     )
 //     && let Some(Activation::Lua(caller)) = stack.last()
@@ -3294,6 +3296,7 @@ verus! {
 //     {
 //         self.native_depth -= 1;
 //     }
+//     self.collector.charge_result(&values);
 //     frame.accept(values)?;
 // }
 // END heap_marker_accept

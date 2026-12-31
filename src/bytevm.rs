@@ -791,7 +791,8 @@ impl Frame {
         match target {
             Value::Function(_)
             | Value::Native(
-                "string.gsub" | "string.format" | "print" | "tostring" | "pairs" | "ipairsaux",
+                "string.gsub" | "string.format" | "print" | "tostring" | "pairs" | "ipairsaux"
+                | "math.min" | "math.max",
             ) => {}
             Value::Native(name @ ("pcall" | "xpcall")) if Lua::valid_protection(name, args) => {}
             Value::Native("coroutine.resume") if matches!(args.first(), Some(Value::Thread(_))) => {
@@ -832,7 +833,7 @@ impl Frame {
             }
             Value::Native(
                 "pcall" | "xpcall" | "coroutine.resume" | "string.gsub" | "string.format" | "print"
-                | "tostring" | "pairs" | "ipairsaux",
+                | "tostring" | "pairs" | "ipairsaux" | "math.min" | "math.max",
             ) => true,
             _ => false,
         };
@@ -1438,6 +1439,7 @@ impl Lua {
                             .unpark(&mut frame.closers.values, result.is_err());
                         result?
                     };
+                    self.collector.charge_result(&values);
                     frame.accept(values)?
                 }
                 Step::HookYield => return Err("attempt to yield across a C-call boundary".into()),

@@ -963,6 +963,8 @@ impl FailedCallback {
                                         | "print"
                                         | "tostring"
                                         | "ipairsaux"
+                                        | "math.min"
+                                        | "math.max"
                                 ) | Value::Function(_)
                             )
                             && let Some(Activation::Lua(caller)) = stack.last()
@@ -6129,6 +6131,7 @@ fn charged_boundary(index: usize, base: Option<usize>) -> bool {
                         {
                             self.native_depth -= 1;
                         }
+                        self.collector.charge_result(&values);
                         frame.accept(values)?;"""
         bytevm = (ROOT / "src/bytevm.rs").read_text(encoding="utf8")
         vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
@@ -9897,6 +9900,8 @@ let result = if !tail
                 | "print"
                 | "tostring"
                 | "ipairsaux"
+                | "math.min"
+                | "math.max"
         ) | Value::Function(_)
     )
     && let Some(Activation::Lua(caller)) = stack.last()
