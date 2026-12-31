@@ -56,14 +56,15 @@ enum Opcode { Move, Loadi, Loadf, Loadk, Loadkx, Loadfalse, Lfalseskip, Loadtrue
     Shli, Shri, Add, Sub, Mul, Mod, Pow, Div, Idiv, Band, Bor, Bxor, Shl, Shr,
     Unm, Bnot, Not, Len, Concat, Close, Tbc, Jmp, Eq, Lt, Le, Eqk, Eqi, Lti, Lei, Gti, Gei,
     Test, Testset, Return0, Return1, Forloop, Forprep, Tforprep, Tforcall, Tforloop, Closure,
-    Getvarg, Errnnil }
+    Getvarg, Errnnil, Call, Tailcall }
 
 // Decoded operands. The decoder itself is proved in instruction.rs.
 #[derive(Clone,Copy,PartialEq,Eq,Structural)]
-struct Instruction { ra: usize, rb: usize, rc: usize, flag: bool, ubx: usize, ssbx: i64, ssj: i64, ssb: i64, ssc: i64 }
+struct Instruction { ra: usize, rb: usize, rc: usize, flag: bool, ubx: usize, ssbx: i64, ssj: i64, ssb: i64, ssc: i64,
+    uvb: usize, offset: Option<usize> }
 
 spec fn ins_ok(i: Instruction) -> bool {
-    i.ra <= 255 && i.rb <= 255 && i.rc <= 255 && i.ubx < 131072
+    i.ra <= 255 && i.rb <= 255 && i.rc <= 255 && i.ubx < 131072 && i.uvb < 64
 }
 
 impl Instruction {
@@ -76,13 +77,16 @@ impl Instruction {
     fn sj(self) -> (n: i64) ensures n == self.ssj { self.ssj }
     fn sb(self) -> (n: i64) ensures n == self.ssb { self.ssb }
     fn sc(self) -> (n: i64) ensures n == self.ssc { self.ssc }
+    fn vb(self) -> (n: usize) ensures n == self.uvb { self.uvb }
+    // Where SETLIST writes start. The decoder is not modelled.
+    fn table_offset(self, extra: usize) -> (n: Option<usize>) ensures n == self.offset { self.offset }
 }
 
 // Where a failure was blamed. cause keeps the original error object and
 // pc the position after the words the instruction consumed.
 #[derive(Clone,Copy,PartialEq,Eq,Structural)]
 enum Blame { Raw, Register(usize), Upvalue(usize), Assignment(bool,usize), Arithmetic(Instruction),
-    Uncallable(usize), Global(usize), Loop, Unsupported }
+    Uncallable(usize), Global(usize), Loop, Unsupported, Instruction }
 
 #[derive(Clone,Copy,PartialEq,Eq,Structural)]
 struct Error { blame: Blame, cause: u64, pc: usize }
@@ -98,7 +102,7 @@ enum Operation { Ready(Value), Call(Value, Vec<Value>, &'static str) }
 type Values = Vec<Value>;
 #[derive(Clone,Copy)]
 enum Pause { Instruction, Arithmetic(Instruction, usize) }
-enum ByteExit { Return(Vec<Value>) }
+enum ByteExit { Return(Vec<Value>), TailCall(Value, Vec<Value>) }
 enum Step { HookYield, Call(Value, Values, Option<(&'static str, &'static str)>), End(ByteExit) }
 
 #[derive(Clone,Copy)]
@@ -124,6 +128,48 @@ struct Frame {
     // Open results past the registers that are not yet cells, and what a
     // result store may leave behind.
     spill: Vec<Value>, stored_regs: Vec<Value>, stored_top: Option<usize>,
+    // Prototype flags, fixed parameters, pending closers and the answers
+    // about them.
+    is_variadic: bool, is_vatab: bool, params: usize, no_closers: bool,
+    captured: Result<()>, tail_return: Result<bool>, dropped: Ghost<bool>,
+    varargs_stored: Ghost<Option<(usize,usize)>>,
+}
+spec fn stored_as(r: Frame, start: usize, count: usize, vals: Seq<Value>) -> bool {
+    r.stored@ is Some && (r.stored@->0).0 == start && (r.stored@->0).1 == count && (r.stored@->0).2 =~= vals
+}
+// A result store may change registers, top and spill and nothing else.
+spec fn stored_frame(r0: Frame, r1: Frame) -> bool {
+    r1 == Frame { stored: r1.stored, regs: r1.regs, top: r1.top, spill: r1.spill,
+        stored_regs: r1.stored_regs, stored_top: r1.stored_top, ..r0 }
+}
+spec fn selects(v: Lua, r: Frame, a: usize, end: usize) -> bool {
+    a + 1 < r.regs@.len() && end > r.regs@.len() && v.selected is Some
+}
+fn copy(v: &Vec<Value>) -> (w: Vec<Value>) ensures w@ == v@ {
+    let mut w = Vec::new();
+    let mut i = 0;
+    while i < v.len()
+        invariant i <= v.len(), w@ == v@.take(i as int),
+        decreases v.len() - i,
+    {
+        w.push(v[i]);
+        i += 1;
+        assert(w@ =~= v@.take(i as int));
+    }
+    assert(w@ =~= v@);
+    w
+}
+
+// The stack the transfer kernel speaks about: registers, then open results.
+spec fn stack(r: Frame) -> Seq<Value> { r.regs@ + r.spill@ }
+spec fn in_stack(r: Frame, begin: int, end: int) -> bool {
+    begin <= r.regs@.len() && begin <= end && (end <= r.regs@.len() || end <= stack(r).len())
+}
+spec fn cut(s: Seq<Value>, n: int) -> Seq<Value> {
+    if n <= 0 { Seq::empty() } else if n < s.len() { s.take(n) } else { s }
+}
+spec fn cleared(s: Seq<Value>, from: int) -> Seq<Value> {
+    Seq::new(s.len(), |i: int| if from <= i { Value::Nil } else { s[i] })
 }
 
 spec fn got(s: Seq<Value>, n: int) -> Result<Value> {
@@ -152,6 +198,126 @@ spec fn written(r0: Frame, r1: Frame, n: int, v: Value, ok: bool) -> bool {
 }
 
 impl Frame {
+    // range and transfer_range are what verification/stack.rs proves of the
+    // kernels the runtime methods call.
+    fn range(&self, begin: usize, end: usize) -> (out: Result<Vec<Value>>)
+        ensures (out is Ok) == in_stack(*self, begin as int, end as int),
+            out is Ok ==> out->Ok_0@ == stack(*self).subrange(begin as int, end as int),
+            out is Err ==> out->Err_0 == raw(),
+    {
+        let width = self.regs.len();
+        if begin > width || begin > end || (end > width && end - width > self.spill.len()) {
+            return fail();
+        }
+        let mut values = Vec::new();
+        let mut i = begin;
+        while i < end
+            invariant begin <= i <= end, width == self.regs.len(), end <= stack(*self).len(),
+                values@ == stack(*self).subrange(begin as int, i as int),
+            decreases end - i,
+        {
+            if i < width { values.push(self.regs[i]); } else { values.push(self.spill[i - width]); }
+            i += 1;
+            assert(values@ =~= stack(*self).subrange(begin as int, i as int));
+        }
+        Ok(values)
+    }
+    fn transfer_range(&mut self, begin: usize, end: usize, returning: bool) -> (out: Result<Vec<Value>>)
+        ensures (out is Ok) == in_stack(*old(self), begin as int, end as int),
+            out is Ok ==> out->Ok_0@ == stack(*old(self)).subrange(begin as int, end as int),
+            *final(self) == (Frame { spill: final(self).spill, ..*old(self) }),
+            !returning && out is Ok ==> cut(final(self).spill@, end - old(self).regs@.len())
+                == cut(old(self).spill@, end - old(self).regs@.len()),
+    {
+        let values = self.range(begin, end);
+        if returning { self.spill.clear(); }
+        values
+    }
+    fn clip_spill(&mut self, end: usize)
+        ensures final(self).spill@ == cut(old(self).spill@, end - old(self).regs@.len()),
+            *final(self) == (Frame { spill: final(self).spill, ..*old(self) }),
+    {
+        let keep = if end > self.regs.len() { end - self.regs.len() } else { 0 };
+        self.spill.truncate(keep);
+        assert(self.spill@ =~= cut(old(self).spill@, end - old(self).regs@.len()));
+    }
+    fn clear_dead(&mut self, from: usize)
+        ensures final(self).regs@ == cleared(old(self).regs@, from as int),
+            framed(*old(self), *final(self)),
+    {
+        let mut i = if from < self.regs.len() { from } else { self.regs.len() };
+        while i < self.regs.len()
+            invariant framed(*old(self), *self), self.regs.len() == old(self).regs.len(),
+                i <= self.regs.len(), from >= self.regs.len() ==> i == self.regs.len(),
+                from < self.regs.len() ==> from <= i,
+                forall |j: int| 0 <= j < self.regs.len() ==> #[trigger] self.regs@[j]
+                    == if from <= j < i { Value::Nil } else { old(self).regs@[j] },
+            decreases self.regs.len() - i,
+        {
+            self.regs.set(i, Value::Nil);
+            i += 1;
+        }
+        assert(self.regs@ =~= cleared(old(self).regs@, from as int));
+    }
+    // The suffix of an open scalar spill that answers a select, if it does.
+    // Making its holes physical changes no value.
+    fn select_open(&mut self, vm: &Lua, a: usize, end: usize) -> (out: Result<Option<Vec<Value>>>)
+        requires a <= 255,
+        ensures *final(self) == *old(self), out is Ok,
+            match out->Ok_0 {
+                Some(v) => selects(*vm, *old(self), a, end) && v@ == vm.selected->0@,
+                None => !selects(*vm, *old(self), a, end),
+            },
+    {
+        if a + 1 >= self.regs.len() || end <= self.regs.len() { return Ok(None); }
+        match &vm.selected {
+            Some(v) => {
+                let w = copy(v);
+                Ok(Some(w))
+            },
+            None => Ok(None),
+        }
+    }
+    fn closers_empty(&self) -> (out: bool) ensures out == self.no_closers { self.no_closers }
+    fn pending(&self, begin: usize, end: usize) -> (out: Result<usize>)
+        ensures (out is Ok) == in_stack(*self, begin as int, end as int),
+            out is Ok ==> out->Ok_0 == end - begin,
+    {
+        let width = self.regs.len();
+        if begin > width || end < begin || (end > width && end - width > self.spill.len()) {
+            return fail();
+        }
+        Ok(end - begin)
+    }
+    fn detach_captured(&mut self) -> (out: Result<()>)
+        ensures out == old(self).captured, *final(self) == *old(self),
+    { self.captured }
+    fn tail_returns(&self, a: usize) -> (out: Result<bool>) ensures out == self.tail_return { self.tail_return }
+    fn variadic(&self) -> (out: bool) ensures out == self.is_variadic { self.is_variadic }
+    fn vatab(&self) -> (out: bool) ensures out == self.is_vatab { self.is_vatab }
+    fn fixed(&self) -> (out: usize) ensures out == self.params { self.params }
+    fn drop_varargs(&mut self)
+        ensures final(self).dropped@, *final(self) == (Frame { dropped: final(self).dropped, ..*old(self) }),
+    { self.dropped = Ghost(true); }
+    fn refresh(&mut self, vm: &mut Lua)
+        ensures *final(self) == *old(self), logged(*old(vm), *final(vm), Ev::Refresh),
+            *final(vm) == (Lua { log: final(vm).log, ..*old(vm) }),
+    { vm.record(Ghost(Ev::Refresh)) }
+    // What these two store is verification/stack.rs's theorem. Here only
+    // the request is recorded.
+    fn store_owned(&mut self, start: usize, count: usize, vals: Vec<Value>) -> (out: Result<()>)
+        ensures (out is Ok) == old(self).store_ok, stored_as(*final(self), start, count, vals@),
+            stored_frame(*old(self), *final(self)),
+    {
+        self.store_results(start, count, vals.as_slice())
+    }
+    fn store_varargs(&mut self, a: usize, c: usize) -> (out: Result<()>)
+        ensures (out is Ok) == old(self).store_ok,
+            *final(self) == (Frame { varargs_stored: Ghost(Some((a, c))), ..*old(self) }),
+    {
+        self.varargs_stored = Ghost(Some((a, c)));
+        if self.store_ok { Ok(()) } else { fail() }
+    }
     fn read(&self, n: usize) -> (out: Result<Value>) ensures out == got(self.regs@, n as int) {
         if n < self.regs.len() { Ok(self.regs[n]) } else { fail() }
     }
@@ -244,6 +410,8 @@ enum Ev {
     Helper(Instruction,Seq<Value>), Hook, Expose(usize,usize), Table(Instruction,usize),
     Closure(usize), Hidden(usize), Close(usize), Track(usize), Iterator(usize,Value),
     ConcatRun(usize,usize), Charge(Value), CheckIterator(Value), Accelerate(usize,usize),
+    Reserve(usize,usize), ListSet(usize,usize,int,Value), Refresh, StartReturn(usize),
+    Expand(Value,Option<usize>,usize), Pack,
 }
 
 struct Lua {
@@ -256,6 +424,10 @@ struct Lua {
     meta: Vec<Value>, unrecoverable: bool,
     // What the loop accelerator leaves in the registers and returns.
     accelerated: Vec<Value>, accelerate_result: Result<()>,
+    // SETLIST, CALL, RETURN and the variadic setups.
+    target: Result<usize>, list_stop: Option<usize>, list_error: Error,
+    select_name: bool, selected: Option<Vec<Value>>, plain: bool, keeps_caller: bool,
+    expanded: Option<Result<Vec<Value>>>, from_hook: Option<Value>,
 }
 
 spec fn logged(v0: Lua, v1: Lua, e: Ev) -> bool { v1.log@ == v0.log@.push(e) }
@@ -404,6 +576,57 @@ spec fn truncated(r0: Frame, r1: Frame, end: usize) -> bool {
     let all = r0.regs@ + r0.spill@;
     &&& r1.regs@ == if end < all.len() { all.take(end as int) } else { all }
     &&& r1 == Frame { regs: r1.regs, spill: r1.spill, ..r0 }
+}
+
+spec fn stops(v: Lua, i: int) -> bool { v.list_stop is Some && v.list_stop->0 == i }
+spec fn stores(start: Seq<Ev>, id: usize, base: usize, values: Seq<Value>, n: int) -> Seq<Ev>
+    decreases n,
+{
+    if n <= 0 { start } else {
+        stores(start, id, base, values, n - 1).push(Ev::ListSet(id, base, n - 1, values[n - 1]))
+    }
+}
+
+impl Lua {
+    fn list_target(&self, value: Value) -> (out: Result<usize>) ensures out == self.target { self.target }
+    fn table_overflow(&self) -> (out: Error) ensures out == raw() { Error { blame: Blame::Raw, cause: 0, pc: 0 } }
+    fn reserve_list(&mut self, id: usize, size: usize) -> (out: Result<()>)
+        ensures out == old(self).unit, logged(*old(self), *final(self), Ev::Reserve(id, size)),
+            *final(self) == (Lua { log: final(self).log, ..*old(self) }),
+    { self.record(Ghost(Ev::Reserve(id, size))); self.unit }
+    fn list_set(&mut self, id: usize, base: usize, i: usize, value: Value) -> (out: Result<()>)
+        ensures out == if stops(*old(self), i as int) { Err::<(),Error>(old(self).list_error) } else { Ok(()) },
+            logged(*old(self), *final(self), Ev::ListSet(id, base, i as int, value)),
+            *final(self) == (Lua { log: final(self).log, ..*old(self) }),
+    {
+        self.record(Ghost(Ev::ListSet(id, base, i as int, value)));
+        match self.list_stop { Some(j) => if i == j { Err(self.list_error) } else { Ok(()) }, None => Ok(()) }
+    }
+    fn is_select(&self, callee: &Value) -> (out: bool) ensures out == self.select_name { self.select_name }
+    fn untouched(&self, callee: &Value, argv: &[Value]) -> (out: bool) ensures out == self.plain { self.plain }
+    fn pending_tail_close(&self) -> (out: Error) ensures out == raw() { Error { blame: Blame::Raw, cause: 0, pc: 0 } }
+    fn tail_keeps_caller(&self, callee: &Value) -> (out: bool) ensures out == self.keeps_caller { self.keeps_caller }
+    fn start_return(&mut self, r: &mut Frame, count: usize) -> (out: Result<()>)
+        ensures out == old(self).unit, logged(*old(self), *final(self), Ev::StartReturn(count)),
+            *final(r) == *old(r),
+    { self.record(Ghost(Ev::StartReturn(count))); self.unit }
+    fn missing_varargs(&self) -> (out: Error) ensures out == raw() { Error { blame: Blame::Raw, cause: 0, pc: 0 } }
+    fn expand_varargs(&mut self, table: Value, wanted: Option<usize>, live: usize) -> (out: Result<Vec<Value>>)
+        ensures out == match old(self).expanded { Some(e) => e, None => Err(raw()) },
+            logged(*old(self), *final(self), Ev::Expand(table, wanted, live)),
+    {
+        self.record(Ghost(Ev::Expand(table, wanted, live)));
+        match self.expanded.take() { Some(e) => e, None => fail() }
+    }
+    fn instruction_error(&self, r: &Frame, err: Error) -> (out: Error)
+        ensures out == blamed(Blame::Instruction, err, r.pc),
+    { Error { blame: Blame::Instruction, cause: err.cause, pc: r.pc } }
+    fn hook_vararg(&mut self) -> (out: Option<Value>)
+        ensures out == old(self).from_hook, *final(self) == (Lua { from_hook: final(self).from_hook, ..*old(self) }),
+    { self.from_hook.take() }
+    fn pack_varargs(&mut self, r: &Frame) -> (out: Result<Value>)
+        ensures out == old(self).made, logged(*old(self), *final(self), Ev::Pack),
+    { self.record(Ghost(Ev::Pack)); self.made }
 }
 
 fn accelerate(vm: &mut Lua, r: &mut Frame, a: usize, len: usize) -> (out: Result<()>)
@@ -868,6 +1091,7 @@ spec fn call_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, a: usize, b: usize,
     let rt = consumed(r0, b);
     let end = if b == 0 { r0.top->0 } else { (a + b) as usize };
     &&& v1.log@ == v0.log@.push(Ev::Expose((r0.pc - 1) as usize, a))
+    &&& v1 == (Lua { log: v1.log, ..v0 })
     &&& if b == 0 && r0.top is None {
             out is Err && r1 == r0
         } else {
@@ -881,6 +1105,178 @@ spec fn call_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, a: usize, b: usize,
                 },
             }
         }
+}
+
+// SETLIST reads the stack above A before it touches the table, then stores
+// one value per index in order. It writes no register.
+spec fn list_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, ins: Instruction, out: Result<()>) -> bool {
+    let a = ins.ra as int;
+    let silent = v1.log@ == v0.log@;
+    let r2 = if ins.flag { fetched(r0) } else { r0 };
+    let extra = if ins.flag { r0.extra_word->0 } else { 0usize };
+    let rt = if ins.uvb == 0 { consumed(r2, 0) } else { r2 };
+    let end = if ins.uvb == 0 { r2.top->0 } else { (a + 1 + ins.uvb) as usize };
+    if !(a < r0.regs@.len()) || v0.target is Err {
+        out is Err && r1 == r0 && silent
+    } else if ins.flag && (r0.pc >= r0.codelen || r0.extra_word is None) {
+        out is Err && r1 == r2 && silent
+    } else if ins.offset is None || (ins.uvb == 0 && r2.top is None) {
+        out is Err && r1 == r2 && silent
+    } else {
+        &&& r1 == rt
+        &&& if !in_stack(r0, a + 1, end as int) {
+                out is Err && silent
+            } else {
+                let values = stack(r0).subrange(a + 1, end as int);
+                let id = v0.target->Ok_0;
+                let base = ins.offset->0;
+                if values.len() == 0 {
+                    out is Ok && silent
+                } else if base + values.len() > usize::MAX {
+                    out is Err && silent
+                } else {
+                    let reserved = v0.log@.push(Ev::Reserve(id, (base + values.len()) as usize));
+                    if v0.unit is Err {
+                        out == Err::<(),Error>(v0.unit->Err_0) && v1.log@ == reserved
+                    } else if v0.list_stop is Some && v0.list_stop->0 < values.len() {
+                        out == Err::<(),Error>(v0.list_error)
+                            && v1.log@ == stores(reserved, id, base, values, v0.list_stop->0 + 1)
+                    } else {
+                        out is Ok && v1.log@ == stores(reserved, id, base, values, values.len() as int)
+                    }
+                }
+            }
+    }
+}
+
+// CALL and TAILCALL. The arguments are the stack above the callee. The
+// caller's registers above them are cleared, except for a setmetatable the
+// VM reports harmless, and its results are parked for A.
+spec fn transfer_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, name: Opcode, a: usize, b: usize, c: usize,
+                      out: Result<Option<Step>>) -> bool {
+    let rt = consumed(r0, b);
+    let end = if b == 0 { r0.top->0 } else { (a + b) as usize };
+    let exposed = v0.log@.push(Ev::Expose((r0.pc - 1) as usize, a));
+    if b == 0 && r0.top is None {
+        out is Err && r1 == r0 && v1.log@ == exposed
+    } else if !(a < r0.regs@.len()) {
+        out is Err && r1 == rt && v1.log@ == exposed
+    } else {
+        let callee = r0.regs@[a as int];
+        let w = r0.regs@.len();
+        if !(callee is Native) && !(callee is Function) && v0.unit is Err {
+            &&& out == Err::<Option<Step>,Error>(blamed(Blame::Uncallable(a), v0.unit->Err_0, r0.pc))
+            &&& v1.log@ == exposed
+            &&& if v0.unrecoverable { truncated(rt, r1, end) } else { r1 == rt }
+        } else if name == Opcode::Call && b == 0 && v0.select_name && selects(v0, rt, a, end) {
+            // The answer of a select over an open list is stored directly.
+            &&& stored_as(r1, a, c, v0.selected->0@)
+            &&& stored_frame(Frame { spill: r1.spill, ..rt }, r1)
+            &&& (out is Ok) == r0.store_ok
+            &&& out is Ok ==> out->Ok_0 is None && v1.log@ == exposed.push(Ev::Refresh)
+        } else if !in_stack(r0, a + 1, end as int) {
+            out is Err && v1.log@ == exposed && r1.regs == r0.regs
+        } else {
+            let args = stack(r0).subrange(a + 1, end as int);
+            let regs = if v0.plain { r0.regs@ } else { cleared(r0.regs@, end as int) };
+            &&& v1.log@ == exposed
+            &&& r1.regs@ == regs
+            &&& r1.spill@ == cut(r0.spill@, end - w)
+            &&& r1.pc == r0.pc && r1.top == rt.top && r1.concat == r0.concat
+            &&& if name == Opcode::Tailcall && !r0.no_closers {
+                    out is Err && r1.suspension == r0.suspension
+                } else if name == Opcode::Tailcall && v0.keeps_caller && r0.tail_return is Err {
+                    out is Err && r1.suspension == r0.suspension
+                } else if name == Opcode::Tailcall && !(v0.keeps_caller && r0.tail_return->Ok_0) {
+                    &&& r1.suspension == r0.suspension
+                    &&& out matches Ok(Some(Step::End(ByteExit::TailCall(f, v)))) && f == callee && v@ == args
+                } else {
+                    &&& r1.suspension == (Suspension { waiting: Some(Destination::Results(a,
+                            if name == Opcode::Tailcall { 0 } else { c })), ..r0.suspension })
+                    &&& out matches Ok(Some(Step::Call(f, v, None))) && f == callee && v@ == args
+                }
+        }
+    }
+}
+
+// RETURN. Without closers the results are the stack from A. With them the
+// registers stay and only the count of the window is recorded.
+spec fn return_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, a: usize, b: usize,
+                    out: Result<Option<Step>>) -> bool {
+    let rt = consumed(r0, b);
+    let end = if b == 0 { r0.top->0 } else { (a + b - 1) as usize };
+    let silent = v1.log@ == v0.log@;
+    if b == 0 && r0.top is None {
+        out is Err && r1 == r0 && silent
+    } else if !in_stack(r0, a as int, end as int) {
+        out is Err && silent && r1.regs == r0.regs
+    } else if r0.no_closers {
+        &&& silent
+        &&& r1 == Frame { spill: r1.spill, ..rt }
+        &&& out matches Ok(Some(Step::End(ByteExit::Return(v)))) && v@ == stack(r0).subrange(a as int, end as int)
+    } else {
+        &&& r1 == rt
+        &&& if r0.captured is Err {
+                out is Err && silent
+            } else {
+                &&& v1.log@ == v0.log@.push(Ev::StartReturn((end - a) as usize))
+                &&& (out is Ok) == (v0.unit is Ok)
+                &&& out is Ok ==> out->Ok_0 is None
+            }
+    }
+}
+
+// VARARG with a hidden list copies it. With a named table it expands the
+// table. An open result re-roots the frame.
+spec fn vararg_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, ins: Instruction, out: Result<()>) -> bool {
+    let done = |before: Seq<Ev>| v1.log@ == if out is Ok && ins.rc == 0 { before.push(Ev::Refresh) } else { before };
+    if !ins.flag {
+        if !r0.is_variadic {
+            out is Err && r1 == r0 && v1.log@ == v0.log@
+        } else {
+            &&& r1 == Frame { varargs_stored: Ghost(Some((ins.ra, ins.rc))), ..r0 }
+            &&& (out is Ok) == r0.store_ok
+            &&& done(v0.log@)
+        }
+    } else if !(ins.rb < r0.regs@.len()) {
+        out is Err && r1 == r0 && v1.log@ == v0.log@
+    } else {
+        let wanted = if ins.rc == 0 { None } else { Some((ins.rc - 1) as usize) };
+        let asked = v0.log@.push(Ev::Expand(r0.regs@[ins.rb as int], wanted, r0.max_stack));
+        match v0.expanded {
+            Some(Ok(values)) => {
+                &&& stored_as(r1, ins.ra, ins.rc, values@) && stored_frame(r0, r1)
+                &&& (out is Ok) == r0.store_ok
+                &&& done(asked)
+            },
+            _ => {
+                &&& r1 == r0 && v1.log@ == asked
+                &&& out == Err::<(),Error>(blamed(Blame::Instruction,
+                        match v0.expanded { Some(Err(e)) => e, _ => raw() }, r0.pc))
+            },
+        }
+    }
+}
+
+// VARARGPREP with a named table. The hidden list is dropped only once the
+// table is in its register.
+spec fn prep_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, out: Result<()>) -> bool {
+    if !r0.is_vatab {
+        out is Ok && r1 == r0 && v1.log@ == v0.log@
+    } else {
+        let value = match v0.from_hook { Some(v) => Ok(v), None => v0.made };
+        let log = if v0.from_hook is Some { v0.log@ } else { v0.log@.push(Ev::Pack) };
+        &&& v1.log@ == log
+        &&& match value {
+                Err(e) => out == Err::<(),Error>(e) && r1 == r0,
+                Ok(v) => (out is Ok) == (r0.params < r0.regs@.len()) && if out is Ok {
+                    r1.regs@ == r0.regs@.update(r0.params as int, v) && r1.dropped@
+                        && r1 == Frame { regs: r1.regs, dropped: r1.dropped, ..r0 }
+                } else {
+                    r1 == r0
+                },
+            }
+    }
 }
 
 // Every tag of the kernel: CALL, TAILCALL, RETURN, SETLIST and the two

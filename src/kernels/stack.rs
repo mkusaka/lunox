@@ -436,6 +436,8 @@ pub(crate) fn store_results<C: Cells>(
         stored(old(regs).view(), *old(spill), final(regs).view(), *final(spill), *final(top),
             start as int, count as int, vals@, out is Ok),
 ))]
+// The kernels verify under edition 2021, which has no let chains.
+#[allow(clippy::collapsible_if)]
 pub(crate) fn store_owned<C: Cells>(
     regs: &mut C,
     spill: &mut Spill,

@@ -587,7 +587,7 @@ verus! {
 //     }
 // }
 //
-// fn refresh(&mut self, vm: &mut Lua) {
+// pub(crate) fn refresh(&mut self, vm: &mut Lua) {
 //     self.mark = Some(
 //         vm.roots
 //             .frame(self.mark, &self.regs, self.direct_captures()),

@@ -1143,7 +1143,12 @@ impl Lua {
 
     // Named varargs are mutable tables. Expansion uses raw integer lookup
     // and the current n field, independent of shadowing and metamethods.
-    fn expand_varargs(&self, value: Value, wanted: Option<usize>, live: usize) -> Result<Values> {
+    pub(crate) fn expand_varargs(
+        &self,
+        value: Value,
+        wanted: Option<usize>,
+        live: usize,
+    ) -> Result<Values> {
         let id = table_id(value)?;
         let count = match self.get_literal(id, b"n") {
             Value::Int(n) => vararg_count(n, wanted),
@@ -1462,7 +1467,7 @@ impl Lua {
     }
 
     #[inline]
-    fn tail_keeps_caller(&self, target: &Value) -> bool {
+    pub(crate) fn tail_keeps_caller(&self, target: &Value) -> bool {
         match target {
             Value::Native(_) | Value::Function(_) => self.native_target(target),
             _ => self.forwarded_native(target, false),

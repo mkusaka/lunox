@@ -980,9 +980,9 @@ def check(module, model, name):
             'Value::Int(n)=>vararg_count(n,wanted),_=>None,}',
             'Ok((1..=count).map(|i|self.get(id,Value::Int(iasi64))).collect())',
         )
-        regs = "".join((ROOT / "src/bytevm.rs").read_text().split())
+        regs = "".join((ROOT / "src/kernels/dispatch.rs").read_text(encoding="utf8").split())
         if (any(compact.count(edge) != 1 for edge in uses)
-                or regs.count("self.expand_varargs(r.read(b)?,c.checked_sub(1),usize::from(p.max_stack))") != 1):
+                or regs.count("vm.expand_varargs(table,c.checked_sub(1),r.size())") != 1):
             raise ValueError("review live named vararg count and raw reads")
     if name == "selector_prefix":
         split = """                let Some(start) = selector_prefix(i, args.len()) else {
@@ -1019,22 +1019,16 @@ def check(module, model, name):
         vm.select_tail(index, len, self.tail().get(..used)?)
     }
 }"""
-        dispatch = """                    if name == Opcode::Call
-                        && b == 0
-                        && matches!(callee, Value::Native("select"))
-                        && a + 1 < r.regs.len()
-                        && end > r.regs.len()
-                        && let Some(values) =
-                            r.spill
-                                .select(self, &r.read(a + 1)?, end - a - 2, end - r.regs.len())
-                    {
-                        r.spill.truncate(end - r.regs.len());
-                        r.store_owned(a, c, values)?;
-                        r.refresh(self);
-                        continue;
-                    }"""
-        if (rust.count(tail) != 1 or
-                any(bytevm.count(s) != 1 for s in (spill, dispatch))):
+        dispatch = """    if name == Opcode::Call && b == 0 && vm.is_select(&callee) {
+        if let Some(values) = r.select_open(vm, a, end)? {
+            r.clip_spill(end);
+            r.store_owned(a, c, values)?;
+            r.refresh(vm);
+            return Ok(None);
+        }
+    }"""
+        kernel = (ROOT / "src/kernels/dispatch.rs").read_text(encoding="utf8")
+        if (rust.count(tail) != 1 or bytevm.count(spill) != 1 or kernel.count(dispatch) != 1):
             raise ValueError("review open select guards, projection and expanded retry")
     if name == "concat_window":
         save = """    pub(crate) fn save_concat(&mut self, start: usize, end: usize) -> Result<()> {
@@ -4159,7 +4153,7 @@ impl HostStrings {
     if name == "advance_close":
         for call in ("match advance_close(&mut r.closers, &mut r.closing)",
                      "type PendingClose = Option<(usize, Option<usize>)>;",
-                     "let count = pending_count(a, end, r.regs.len(), r.spill.len())",
+                     "pending_count(begin, end, self.regs.len(), self.spill.len())",
                      "r.closing = Some((0, Some(count)));",
                      "let mut values = vec![Value::Nil; count];",
                      ".frame(self.mark, &self.regs, self.direct_captures()),",
@@ -4837,7 +4831,7 @@ impl ProtectedHandler {
                 or (bytevm + (ROOT / "src/kernels/dispatch.rs").read_text(encoding="utf8")).count('Step::Call(f, args, Some((event, "metamethod")))') != 1
                 or bytevm.count('Some(("close", "metamethod")),') != 1
                 or (bytevm + (ROOT / "src/kernels/dispatch.rs").read_text(encoding="utf8")).count('Some(("for iterator", "for iterator"));') != 1
-                or bytevm.count("Step::Call(callee, argv, None)") != 2):
+                or (bytevm + (ROOT / "src/kernels/dispatch.rs").read_text(encoding="utf8")).count("Step::Call(callee, argv, None)") != 2):
             raise ValueError("review named native dispatch entry and repayment")
         if (rust.count("charged_boundary(") != 2
                 or rust.count("let charged = charged_boundary(stack.len(), base);\n"
@@ -4964,7 +4958,7 @@ impl ProtectedHandler {
         if rust.count(consume) != 1 or rust.count(store) != 1:
             raise ValueError("review hook vararg table ownership")
         code = (ROOT / "src/bytevm.rs").read_text()
-        if code.count("match self.debug_state.take_hook_vararg()") != 1:
+        if code.count("self.debug_state.take_hook_vararg()") != 1:
             raise ValueError("review named vararg handoff to execution")
         pending = """        if let Some((_, value)) = hook_vararg {
             visit(value);
@@ -4972,13 +4966,14 @@ impl ProtectedHandler {
         publish = """            let value = slot.borrow().clone();
             self.debug_state.hook_vararg = Some((self.debug_state.stack.len(), value));"""
         bytevm = (ROOT / "src/bytevm.rs").read_text()
-        retirement = """                        if let Some(args) = r.varargs.take() {
-                            *args.borrow_mut() = Vec::new();
-                        }"""
-        dispatch = bytevm.split("Opcode::Varargprep => {", 1)[1].split("Opcode::Getvarg =>", 1)[0]
+        retirement = """        if let Some(args) = self.varargs.take() {
+            *args.borrow_mut() = Vec::new();
+        }"""
+        kernel = (ROOT / "src/kernels/dispatch.rs").read_text(encoding="utf8")
+        dispatch = kernel.split("fn vararg_prep(", 1)[1]
         if (rust.count(pending) != 1 or rust.count(publish) != 1
-                or dispatch.count(retirement) != 1 or dispatch.count("r.write(fixed, value)?;") != 1
-                or dispatch.index(retirement) < dispatch.index("r.write(fixed, value)?;")):
+                or bytevm.count(retirement) != 1 or dispatch.count("r.write(r.fixed(), value)?;") != 1
+                or dispatch.index("r.drop_varargs();") < dispatch.index("r.write(r.fixed(), value)?;")):
             raise ValueError("review pending table root and named argument retirement")
     if name == "hook_top":
         order = (
@@ -7050,7 +7045,7 @@ fn publish_integer(cell: &Slot, value: i64) {
                 or bytevm.count("|| !vm.roots.temporary(mark, i, cell)\n            {\n                continue;") != 1
                 or bytevm.count("if !moved && !self.direct_lua_call(vm, *a, target) {\n                return false;\n            }\n            cell.replace(Value::Nil);") != 1
                 or bytevm.count("if name.is_some() || !frame.release_arguments(self, &callee, &args)") != 1
-                or bytevm.count("native_tail_return(&self.function.proto.code, self.pc, a)") != 1
+                or bytevm.count("native_tail_return(&self.function.proto.code, self.pc, a)") != 2
                 or bytevm.count("self.invoke_transferred(callee, args)") != 1
                 or coroutine.count("caller.release_arguments(self, &Value::Native(name), &args);") != 1
                 or coroutine.count("caller.release_arguments(self, &target, &args);") != 3

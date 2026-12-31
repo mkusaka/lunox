@@ -1030,10 +1030,13 @@ numeric conversions, yielding or user-defined concatenation.
 
 Run `verus --crate-type lib verification/dispatch.rs`. The unit verifies
 [src/kernels/dispatch.rs](../src/kernels/dispatch.rs), which the runtime
-calls for every tag except SETLIST, CALL, TAILCALL, RETURN, VARARGPREP and
-VARARG, and also for the call preparation of CALL and TAILCALL, pending
-CONCAT reductions and a hook's arithmetic continuation. `step_post` is one
-step theorem over those tags. For the index, assignment, unary, comparison,
+calls for every tag, and also for pending CONCAT reductions and a hook's
+arithmetic continuation. `step_post` is one step theorem over the tags of
+`execute`; SETLIST, CALL with TAILCALL, RETURN, VARARG and VARARGPREP have
+`list_post`, `transfer_post`, `return_post`, `vararg_post` and `prep_post`.
+They state which stack slots become the arguments, results and list items,
+what is cleared, parked or recorded, and every error exit. The values a
+store leaves behind are the theorem of the next section. For the index, assignment, unary, comparison,
 arithmetic and concatenation families it states which operation is selected
 and in what operand order, that a metamethod call publishes the caller site,
 parks the destination and writes no register, and that a failed selection
@@ -1052,8 +1055,8 @@ two numeric loop steps are arbitrary functions of their arguments.
 The theorem therefore assumes that the runtime methods behave like those
 models, including lookup, the metamethod choice inside a `prepare_*` call,
 error text, hooks and GC, and that the shared cells of a frame behave like
-its vector of registers. CALL and TAILCALL transfer, RETURN, SETLIST, the
-variadic tags, closer calls, GC polls and resumption are outside this unit.
+its vector of registers. Closer calls, GC polls, the native select and
+resumption are arbitrary answers or outside this unit.
 The table in the next section describes the mixed model and does not count
 this unit.
 
