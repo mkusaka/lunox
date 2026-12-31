@@ -529,7 +529,7 @@ impl Lua {
             }
             #[cfg(all(feature = "c-host", target_os = "linux"))]
             let rejected = self.rejected_searcher(&searcher);
-            let found = self.with_native_call(|vm| vm.native_subcall(searcher, vec![name.clone()]));
+            let found = self.native_subcall(searcher, vec![name.clone()]);
             #[cfg(all(feature = "c-host", target_os = "linux"))]
             if let Err(message) = &found
                 && let Some(chain) = rejected
@@ -563,7 +563,7 @@ impl Lua {
                     // Drop the cell borrows before callbacks. The loader may
                     // change its caller's slots independently of its arguments.
                     let args = vec![frame.argument.borrow().clone(), data.borrow().clone()];
-                    let result = self.with_native_call(|vm| vm.native_subcall(func, args))?;
+                    let result = self.native_subcall(func, args)?;
                     let value = at(&result, 0);
                     let loaded = || frame.loaded.borrow().clone();
                     if value != Value::Nil {
