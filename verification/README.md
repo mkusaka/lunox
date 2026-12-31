@@ -1033,20 +1033,35 @@ Run `verus --crate-type lib verification/dispatch.rs`. The unit verifies
 calls for every tag except SETLIST, CALL, TAILCALL, RETURN, VARARGPREP and
 VARARG, and also for the call preparation of CALL and TAILCALL, pending
 CONCAT reductions and a hook's arithmetic continuation. `step_post` is one
-step theorem over those tags. It states which operation is selected and in
-what operand order, that a metamethod call publishes the caller site, parks
-the destination and writes no register, that a failure writes no
-destination and keeps the effects before it (the SELF receiver copy, the
-shrunk CONCAT window, hook edits), and which register or helper is blamed
-at which pc.
+step theorem over those tags. For the index, assignment, unary, comparison,
+arithmetic and concatenation families it states which operation is selected
+and in what operand order, that a metamethod call publishes the caller site,
+parks the destination and writes no register, and that a failed selection
+keeps only the effects before it (the SELF receiver copy, the shrunk CONCAT
+window, hook edits) and which register or helper is blamed at which pc.
+ERRNNIL and the call preparation have the same error statement. The clauses
+for LFALSESKIP, TESTSET, TFORPREP, FORPREP and FORLOOP say nothing about a
+failing exit, and a LOADNIL range that runs past the frame is written up to
+its end before failing.
 
 The kernel is the running code. The `Frame` and `Lua` it is checked
-against are models: each VM method logs one event and returns an arbitrary
-answer from the initial state. The theorem therefore assumes that the
-runtime methods behave like those models, including lookup, metamethod
-choice inside a `prepare_*` call, error text, hooks and GC, and that the
-shared cells of a frame behave like its vector of registers. CALL, RETURN
-and the variadic tags are outside this unit.
+against are models. Each VM method logs one event and returns an answer from
+the initial state, and some models are fixed simplifications:
+
+- `uncallable` leaves the frame unchanged. Under the C host the runtime
+  truncates the registers.
+- `end` leaves the frame unchanged. The runtime consumes an open top.
+- `numeric_primitive` ignores the operator, `has_metatable` is true only
+  for odd table ids and `whole_float` clamps negative values.
+- The callability checks and the tracking calls share one unit answer.
+
+The theorem therefore assumes that the runtime methods behave like those
+models, including lookup, the metamethod choice inside a `prepare_*` call,
+error text, hooks and GC, and that the shared cells of a frame behave like
+its vector of registers. CALL and TAILCALL transfer, RETURN, SETLIST, the
+variadic tags, closer calls, GC polls and resumption are outside this unit.
+The table in the next section describes the mixed model and does not count
+this unit.
 
 ## Dispatch coverage and limits
 
