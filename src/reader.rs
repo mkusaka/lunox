@@ -1,6 +1,9 @@
 //! Snapshots from an explicit FileLoader. Writes require a separate callback.
 //! Lua handles are opaque userdata. The bytes and cursor stay private to this VM.
 use super::{Key, Lua, Rc, RefCell, Result, Value, Values, bytes, render};
+use std::ops::ControlFlow;
+
+pub(super) type LoadPiece = ControlFlow<Values, Option<Rc<Vec<u8>>>>;
 use crate::stdlib::{integer, numeric};
 use crate::writer::{FileChange, MAX_SIZE, Writer, failure};
 use std::cell::Cell;
@@ -976,6 +979,92 @@ impl Lua {
             .get()
             .and_then(|usage| usage.byte_limit.get())
             .is_none_or(|limit| bytes <= limit)
+    }
+
+    pub(super) fn read_load_piece(
+        &mut self,
+        reader: &Value,
+        slots: Option<&super::meta::NativeCallbackSlots>,
+        parser_levels: usize,
+    ) -> Result<LoadPiece> {
+        self.tick()?;
+        let trace_len = self.debug_state.failed.as_ref().map_or(0, Vec::len);
+        // generic_reader uses lua_call in addition to the active parser levels.
+        self.sync_dispatches += parser_levels;
+        let result = if super::native_call_full(self.native_depth, self.sync_dispatches) {
+            Err("C stack overflow".into())
+        } else {
+            self.sync_dispatches += 1;
+            let reader = slots.and_then(|slots| slots.get(0)).unwrap_or_else(|| reader.clone());
+            let result = self.call(reader, Vec::new());
+            self.sync_dispatches -= 1;
+            result
+        };
+        self.sync_dispatches -= parser_levels;
+        let values = match result {
+            Ok(values) => values,
+            Err(message) => return self.reader_error(message, trace_len).map(ControlFlow::Break),
+        };
+        let next = match values.first() {
+            None | Some(Value::Nil) => None,
+            Some(Value::Bytes(chunk)) => (!chunk.is_empty()).then(|| chunk.clone()),
+            Some(n @ (Value::Int(_) | Value::Float(_))) => {
+                let number = Rc::new(render(n));
+                #[cfg(all(feature = "c-host", target_os = "linux"))]
+                if let Err(error) = self.host_string_result(&Value::Bytes(number.clone())) {
+                    return self.reader_error(error, trace_len).map(ControlFlow::Break);
+                }
+                Some(number)
+            }
+            _ => {
+                let mut message = "reader function must return a string".into();
+                // Command diagnostics add the location with the traceback.
+                if !self.command_reader() {
+                    message = self.caller_location(message);
+                }
+                return self.reader_error(message, trace_len).map(ControlFlow::Break);
+            }
+        };
+        Ok(ControlFlow::Continue(next))
+    }
+
+    pub(super) fn parse_text_reader(
+        &mut self,
+        first: &[u8],
+        label: Rc<Vec<u8>>,
+        mut refill: impl FnMut(&mut Self, usize) -> Result<LoadPiece>,
+    ) -> Result<ControlFlow<Values, Result<crate::compiler::ParsedChunk>>> {
+        let depth = self.native_depth + self.sync_dispatches;
+        let mut bytes_read = first.len();
+        let mut failure = None;
+        let parsed = crate::compiler::parse_reader(
+            first,
+            label,
+            self.depth < 10,
+            self.test_heap.is_some(),
+            depth,
+            &mut |level| {
+                match refill(self, level - depth) {
+                    Ok(ControlFlow::Continue(piece)) => {
+                        if let Some(piece) = &piece {
+                            bytes_read = bytes_read.saturating_add(piece.len());
+                            if !self.input_fits(bytes_read) {
+                                failure = Some(Ok(vec![Value::Nil, bytes("reader data limit exceeded")]));
+                                return None;
+                            }
+                        }
+                        piece
+                    }
+                    Ok(ControlFlow::Break(values)) => { failure = Some(Ok(values)); None }
+                    Err(error) => { failure = Some(Err(error)); None }
+                }
+            },
+        );
+        if let Some(failure) = failure {
+            return failure.map(ControlFlow::Break);
+        }
+        self.test_alloc(bytes_read)?;
+        Ok(ControlFlow::Continue(parsed))
     }
 
     /// Supply host-defined operations for os.execute and io.popen. No shell
