@@ -1355,7 +1355,9 @@ impl FailedCallback {
             raise ValueError("review parser call-depth restoration")
         vm = "".join((ROOT / "src/vm.rs").read_text().split())
         if (vm.count("constNATIVE_LIMIT:usize=200;") != 1 or
-                vm.count("self.test_heap.is_some(),Some(self.native_depth),") != 1):
+                vm.count("crate::compiler::parse_runtime(data,Some(label.clone()),"
+                         "self.depth<10,self.test_heap.is_some(),"
+                         "Some(self.native_depth+self.sync_dispatches),)") != 1):
             raise ValueError("review protected parser native entry depth")
     if name == "binding_space":
         compact = "".join(rust.split())

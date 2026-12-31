@@ -4540,12 +4540,15 @@ impl Lua {
                     _ => Rc::new(b"=(load)".to_vec()),
                 },
             };
+            // The parser shares the callback's C stack budget. A
+            // protected entry has already folded its outer charges
+            // into native_depth and cleared sync_dispatches.
             let parsed = crate::compiler::parse_runtime(
                 data,
                 Some(label.clone()),
                 self.depth < 10,
                 self.test_heap.is_some(),
-                Some(self.native_depth),
+                Some(self.native_depth + self.sync_dispatches),
             );
             #[cfg(feature = "c-host")]
             if self.peer.is_some()
