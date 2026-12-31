@@ -62,6 +62,10 @@ spec fn entry_ready(weak:(bool,bool),key:Option<Object>,value:Option<Object>,
         && entry_ephemeron(weak,key,value,key.unwrap(),x)
 }
 
+spec fn present(object:Option<Object>,marked:Set<Object>) -> bool {
+    object.is_some() ==> marked.contains(object.unwrap())
+}
+
 // What the collector must read, as specification only.
 trait Graph: Sized {
     spec fn lane_roots(&self,lane:Lane) -> ISet<Object>;
@@ -525,5 +529,96 @@ proof fn resurrected<H:Graph>(before:&H,after:&H,first:Set<Object>,dead:Seq<usiz
     }
     assert(closed(full,reachable(rest)));
     assert(reachable(full) =~= reachable(rest));
+}
+
+// Consequences of the contract of collect.
+
+// The second set of a cycle is closed. For an entry of a marked table,
+// survives() drops it exactly when a weak key or a weak value is unmarked,
+// which the set above makes the same as unreachable.
+proof fn weak_exact(g:Heap<Object>,marked:Set<Object>,table:Object,weak:(bool,bool),
+                    key:Option<Object>,value:Option<Object>)
+    requires
+        forall |x:Object| #[trigger] marked.contains(x)==reachable(g).contains(x),
+        marked.contains(table),
+        forall |x:Object| entry_strong(weak,key,value,x) ==> #[trigger] g.edges.contains((table,x)),
+        forall |k:Object,v:Object| entry_ephemeron(weak,key,value,k,v)
+            ==> #[trigger] g.weak_keys.contains((table,k,v)),
+    ensures
+        (present(key,marked) && present(value,marked))
+            == !(weak.0 && !present(key,marked) || weak.1 && !present(value,marked)),
+{
+    reachable_least(g);
+    if !weak.0 && key.is_some() {
+        assert(g.edges.contains((table,key.unwrap())));
+    }
+    if !weak.1 && value.is_some() && present(key,marked) {
+        let v=value.unwrap();
+        if weak.0 && key.is_some() {
+            assert(g.weak_keys.contains((table,key.unwrap(),v)));
+        } else {
+            assert(g.edges.contains((table,v)));
+        }
+        assert(marked.contains(v));
+    }
+}
+
+// A separated object has no registration left, so a later cycle cannot
+// separate it again, and the list keeps registration order.
+proof fn separated_once<H:Graph>(before:&H,after:&H,marked:Set<Object>,dead:Seq<usize>,id:usize)
+    requires collected(before,after,marked,dead), dead.contains(id),
+    ensures !after.registered().contains(id), before.registered().contains(id),
+        marked.contains(Object::Table(id)),
+{
+    let live=reachable(graph(before,roots(before)));
+    let gone=|id:usize| !live.contains(Object::Table(id));
+    let kept=|id:usize| live.contains(Object::Table(id));
+    before.registered().lemma_filter_contains_rev(gone,id);
+    let i=dead.lemma_contains_to_index(id);
+    before.registered().lemma_filter_pred(gone,i);
+    if after.registered().contains(id) {
+        let j=after.registered().lemma_contains_to_index(id);
+        before.registered().lemma_filter_pred(kept,j);
+    }
+    let roots_and_dead=ISet::new(|x:Object| roots(before).contains(x)
+        || exists |id:usize| dead.contains(id) && x==Object::Table(id));
+    reachable_least(graph(before,roots_and_dead));
+    assert(roots_and_dead.contains(Object::Table(id)));
+}
+
+// The sweep frees unmarked objects only, and marking is one atomic step
+// between mutator steps. While sweep slices run, the mutator can only
+// link what it could already reach or has allocated since. Under that
+// assumption about writes, nothing on the sweep list becomes reachable.
+proof fn stays_dead(before:Heap<Object>,after:Heap<Object>,fresh:ISet<Object>,x:Object)
+    requires
+        forall |r:Object| #[trigger] after.roots.contains(r)
+            ==> reachable(before).contains(r) || fresh.contains(r),
+        forall |u:Object,v:Object| #[trigger] after.edges.contains((u,v))
+            && (reachable(before).contains(u) || fresh.contains(u))
+            ==> reachable(before).contains(v) || fresh.contains(v),
+        forall |u:Object,k:Object,v:Object| #[trigger] after.weak_keys.contains((u,k,v))
+            && (reachable(before).contains(u) || fresh.contains(u))
+            && (reachable(before).contains(k) || fresh.contains(k))
+            ==> reachable(before).contains(v) || fresh.contains(v),
+        !reachable(before).contains(x), !fresh.contains(x),
+    ensures !reachable(after).contains(x),
+{
+    let old=ISet::new(|y:Object| reachable(before).contains(y) || fresh.contains(y));
+    assert(closed(after,old));
+    reachable_least(after);
+}
+
+// A minor cycle adds the old set as one more lane, so it keeps at least
+// what a full mark from the same heap keeps.
+proof fn more_roots(small:Heap<Object>,big:Heap<Object>)
+    requires
+        small.roots.subset_of(big.roots), small.edges==big.edges,
+        small.weak_keys==big.weak_keys,
+    ensures reachable(small).subset_of(reachable(big)),
+{
+    reachable_least(big);
+    reachable_least(small);
+    assert(closed(small,reachable(big)));
 }
 }

@@ -5025,10 +5025,20 @@ order, the rest stays registered and no surviving edge leads from a marked
 object to an unmarked one. `propagate` terminates: the unmarked part of
 the arena or the work stack shrinks at every step.
 
+`weak_exact` shows that `survives`, which the runtime applies to weak
+tables after marking, drops an entry exactly when a weak key or a weak
+value is unreachable. `separated_once` shows that an object handed to
+finalization loses its registration and survives that cycle.
+`stays_dead` is a statement about a model of the mutator: if code running
+between sweep slices links only what it could reach or has allocated, no
+unreachable object becomes reachable again. `more_roots` shows that the
+old set of a minor cycle only adds survivors.
+
 The assumptions are the four contracts of `Collectable`: `lane` reports
 all roots of its lane, `scan` all edges of one object, `separate`
 partitions the registrations and `clear_values` removes only edges of rows
 that were already read. The source checker pins the implementations. The
 theorem does not cover edge enumeration inside tables, threads or
-closures, the final weak clearing, the sweep list, generational age sets
+closures, construction of the sweep list, maintenance of the generational
+age sets
 or allocation refusal.

@@ -4,7 +4,7 @@ use super::*;
 #[cfg(not(verus_keep_ghost))]
 use crate::collectable::Collectable;
 #[cfg(not(verus_keep_ghost))]
-use crate::kernels::edges::{Object, Target, entry_edges};
+use crate::kernels::edges::{Object, Target, endpoint_live, entry_edges};
 #[cfg(not(verus_keep_ghost))]
 use crate::kernels::queue::{defer_value, pop_mark};
 #[cfg(not(verus_keep_ghost))]
@@ -166,6 +166,28 @@ pub(crate) fn propagate<H: Collectable>(
     }
     #[cfg(verus_keep_ghost)]
     proof! { finished(graph,heap,marked@,queue@,pending@); }
+}
+
+/// Whether an entry of a weak table stays.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires lawful(), btree_set_inv(marked),
+    ensures out == (present(key,marked@) && present(value,marked@)),
+))]
+pub(crate) fn survives(
+    key: Option<Object>,
+    value: Option<Object>,
+    marked: &BTreeSet<Object>,
+) -> bool {
+    endpoint_live(
+        key,
+        #[cfg_attr(verus_keep_ghost, verus_spec(out: bool => ensures out==marked@.contains(k)))]
+        |k: Object| marked.contains(&k),
+    ) && endpoint_live(
+        value,
+        #[cfg_attr(verus_keep_ghost, verus_spec(out: bool => ensures out==marked@.contains(v)))]
+        |v: Object| marked.contains(&v),
+    )
 }
 
 /// One atomic mark. Returns the marks and the objects to finalize, which

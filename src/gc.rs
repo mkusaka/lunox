@@ -22,7 +22,7 @@ use crate::kernels::host_budget::list_sweeps;
 use crate::kernels::host_budget::{callback_starts, sweep_batches, sweep_pause};
 #[cfg(test)]
 use crate::kernels::queue::pop_mark;
-use crate::kernels::reachability::{Lane, admit_entry, collect, propagate, seed};
+use crate::kernels::reachability::{Lane, admit_entry, collect, propagate, seed, survives};
 use crate::kernels::string_batch::{charge_count, percent_ceiling, step_quota};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -2022,8 +2022,7 @@ impl Lua {
                 continue;
             }
             self.tables[id].retain(|key, value| {
-                edges::endpoint_live(Object::from_key(key), |k| marked.contains(&k))
-                    && edges::endpoint_live(Object::from_value(value), |v| marked.contains(&v))
+                survives(Object::from_key(key), Object::from_value(value), &marked)
             });
         }
         // Free slots are already reusable. Unreachable objects discovered now

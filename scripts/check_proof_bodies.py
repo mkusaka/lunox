@@ -3220,8 +3220,7 @@ impl HostStrings {
                 continue;
             }
             self.tables[id].retain(|key, value| {
-                edges::endpoint_live(Object::from_key(key), |k| marked.contains(&k))
-                    && edges::endpoint_live(Object::from_value(value), |v| marked.contains(&v))
+                survives(Object::from_key(key), Object::from_value(value), &marked)
             });
         }
         #[cfg(feature = "c-host")]
