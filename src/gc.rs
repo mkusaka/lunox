@@ -275,6 +275,15 @@ fn root_fields(lua: &Lua) {
         command_diagnostics: _,
         final_script: _,
     } = lua;
+    // Parked frames are ranges of slots, which the Cells lane reads.
+    let Roots {
+        parked: _,
+        slots: _,
+        extras: _,
+        objects: _,
+        #[cfg(feature = "c-host")]
+            host_stacks: _,
+    } = &lua.roots;
 }
 
 impl Lua {

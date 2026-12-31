@@ -4,7 +4,10 @@ use super::*;
 
 #[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-#[cfg_attr(verus_keep_ghost, verifier::external_derive)]
+// verification/reachability.rs rejects the derived equality that
+// verification/bitmap.rs accepts. No contract depends on its result, and
+// the collector's sets use Ord, whose laws the theorem states as lawful().
+#[cfg_attr(verus_keep_ghost, verifier::external_derive(PartialEq))]
 pub(crate) enum Object {
     Table(usize),
     Function(usize),

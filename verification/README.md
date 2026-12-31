@@ -5038,9 +5038,20 @@ deferred lane.
 
 The assumptions are the four contracts of `Collectable`: `lane` reports
 all roots of its lane, `scan` all edges of one object, `separate`
-partitions the registrations and `clear_values` removes only edges of rows
-that were already read. The source checker pins the implementations. The
-theorem does not cover edge enumeration inside tables, threads or
-closures, construction of the sweep list, maintenance of the generational
-age sets
-or allocation refusal.
+partitions the registrations and replaces the old set only by marks, and
+`clear_values` removes only edges of rows that were already read. The
+theorem also requires `lawful()`, the order laws of `Object`, and that
+every root, edge and registration is allocated. Nothing discharges these
+for `src/gc.rs`. Its derived equality is outside the proof.
+
+Two contracts are weaker than the runtime. With the C host, scanning a
+thread can clear the registers of a failed frame, so `scan` does not keep
+the graph exactly. Marks made before the clearing remain, which only
+retains more. `clear_values` bounds what may be removed, so that weak
+values are cleared before resurrection is pinned by the source checker
+and not proved.
+
+The theorem does not cover edge enumeration inside tables, threads or
+closures, construction of the sweep list, the order in which `finalize`
+calls a batch, maintenance of the generational age sets or allocation
+refusal during table growth.

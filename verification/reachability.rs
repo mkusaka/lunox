@@ -102,7 +102,10 @@ trait Collectable: Graph {
         requires lawful(), btree_set_inv(marked), bounded(old(self)),
         ensures
             old(self).edges()==final(self).edges(), old(self).weak_keys()==final(self).weak_keys(),
-            old(self).arena()==final(self).arena(), roots(old(self))==roots(final(self)),
+            old(self).arena()==final(self).arena(),
+            // A minor cycle replaces the old set with what this mark found.
+            forall |x:Object| #[trigger] roots(final(self)).contains(x)
+                ==> roots(old(self)).contains(x) || marked@.contains(x),
             final(self).registered()==split(old(self).registered(),marked@,true),
             dead@==split(old(self).registered(),marked@,false);
 
@@ -386,11 +389,16 @@ proof fn seeded<H:Graph>(h:&H,q:Seq<Object>)
 // Dropping registrations keeps every root, edge and registration allocated.
 proof fn shrunk<H:Graph>(before:&H,after:&H,first:Set<Object>)
     requires
-        bounded(before), roots(after)==roots(before), after.edges()==before.edges(),
+        bounded(before), after.edges()==before.edges(),
+        forall |x:Object| #[trigger] first.contains(x)
+            ==reachable(graph(before,roots(before))).contains(x),
+        forall |x:Object| #[trigger] roots(after).contains(x)
+            ==> roots(before).contains(x) || first.contains(x),
         after.weak_keys()==before.weak_keys(), after.arena()==before.arena(),
         after.registered()==split(before.registered(),first,true),
     ensures bounded(after),
 {
+    confined(before,roots(before));
     assert forall |i:int| 0<=i<after.registered().len()
         implies after.arena().contains(Object::Table(#[trigger] after.registered()[i])) by {
         let id=after.registered()[i];
@@ -407,9 +415,7 @@ spec fn partitioned<H:Graph>(before:&H,after:&H,first:Set<Object>,dead:Seq<usize
     &&& forall |x:Object| #[trigger] first.contains(x)==reachable(graph(before,roots(before))).contains(x)
     &&& dead==split(before.registered(),first,false)
     &&& after.registered()==split(before.registered(),first,true)
-    &&& after.arena()==before.arena() &&& after.weak_keys()==before.weak_keys()
-    &&& roots(after)==roots(before)
-    &&& after.edges().subset_of(before.edges())
+    &&& after.arena()==before.arena() &&& after.weak_keys()==before.weak_keys()    &&& after.edges().subset_of(before.edges())
     &&& forall |u:Object,v:Object| before.edges().contains((u,v)) && !first.contains(u)
             ==> #[trigger] after.edges().contains((u,v))
 }
