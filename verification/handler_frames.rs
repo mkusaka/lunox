@@ -1372,8 +1372,13 @@ verus! {
 // }
 // END sole_base_throw
 
-// BEGIN native_subcall
-// fn native_subcall(&mut self, target: Value, args: Values) -> Result<Values> {
+// BEGIN native_subcall_transfer
+// fn native_subcall_transfer(
+//     &mut self,
+//     target: Value,
+//     args: Values,
+//     transfer: bool,
+// ) -> Result<Values> {
 //     // Both require and the ordering primitives call guest code without
 //     // a protection boundary. Only a directly failing C callback can
 //     // expose its stack above the original unprotected native.
@@ -1394,7 +1399,7 @@ verus! {
 //     } else {
 //         None
 //     };
-//     let result = self.call(target, args);
+//     let result = self.invoke_named_with_transfer(target, args, None, transfer);
 //     if let Some(depth) = outer
 //         && let Some(failure) = &mut self.threads.peer_failure
 //     {
@@ -1414,7 +1419,7 @@ verus! {
 //     }
 //     result
 // }
-// END native_subcall
+// END native_subcall_transfer
 
 // BEGIN retain_loader_closers
 // fn retain_loader_closers(&mut self, slots: &mut Vec<Slot>) {
@@ -2791,7 +2796,14 @@ verus! {
 //     for (_, slot) in bindings.iter() {
 //         self.roots.slot(slot);
 //     }
-//     stack.push(Activation::Pairs(PairsSlots(bindings)));
+//     let charged = method.is_some();
+//     if charged {
+//         if self.native_depth + self.sync_dispatches + 1 >= super::NATIVE_LIMIT {
+//             return Err("C stack overflow".into());
+//         }
+//         self.native_depth += 1;
+//     }
+//     stack.push(Activation::Pairs(PairsSlots(bindings, charged)));
 //     action = if let Some(method) = method {
 //         ByteExit::TailCall(method, vec![value])
 //     } else {
@@ -2864,6 +2876,9 @@ verus! {
 // ) => {
 //     let _pairs = match stack.pop() {
 //         Some(Activation::Pairs(row)) => {
+//             if row.1 && self.native_depth > native_floor {
+//                 self.native_depth -= 1;
+//             }
 //             values.resize(4, Value::Nil);
 //             Some(row)
 //         }
@@ -3006,12 +3021,19 @@ verus! {
 // // from the resumer's saved level, even without an earlier yield.
 // if coroutine_resume {
 //     self.native_depth = native_floor;
+//     for entry in stack.iter_mut() {
+//         if let Activation::Pairs(row) = entry {
+//             row.1 = false;
+//         }
+//     }
 // } else {
 //     for entry in &mut stack[index + 1..] {
-//         if let Activation::Lua(frame) = entry
-//             && std::mem::take(&mut frame.native_dispatch)
-//             && self.native_depth > native_floor
-//         {
+//         let charged = match entry {
+//             Activation::Lua(frame) => std::mem::take(&mut frame.native_dispatch),
+//             Activation::Pairs(row) => std::mem::take(&mut row.1),
+//             _ => false,
+//         };
+//         if charged && self.native_depth > native_floor {
 //             self.native_depth -= 1;
 //         }
 //     }
@@ -3212,12 +3234,19 @@ verus! {
 // BEGIN heap_marker_repay_recovery
 // if coroutine_resume {
 //     self.native_depth = native_floor;
+//     for entry in stack.iter_mut() {
+//         if let Activation::Pairs(row) = entry {
+//             row.1 = false;
+//         }
+//     }
 // } else {
 //     for entry in &mut stack[index + 1..] {
-//         if let Activation::Lua(frame) = entry
-//             && std::mem::take(&mut frame.native_dispatch)
-//             && self.native_depth > native_floor
-//         {
+//         let charged = match entry {
+//             Activation::Lua(frame) => std::mem::take(&mut frame.native_dispatch),
+//             Activation::Pairs(row) => std::mem::take(&mut row.1),
+//             _ => false,
+//         };
+//         if charged && self.native_depth > native_floor {
 //             self.native_depth -= 1;
 //         }
 //     }

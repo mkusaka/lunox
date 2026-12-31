@@ -1602,6 +1602,32 @@ static void math_comparison_slots(void) {
     lua_close(L);
 }
 
+static void math_comparison_gc(void) {
+    lua_State *L=luaL_newstate();
+    assert(L);
+    luaL_openselectedlibs(L,LUA_GLIBK | LUA_DBLIBK | LUA_MATHLIBK,0);
+    assert(!luaL_dostring(L,
+        "local function probe(extreme)\n"
+        " local freed = 0\n"
+        " local function make()\n"
+        "  return setmetatable({}, {\n"
+        "   __gc = function() freed = freed + 1 end,\n"
+        "   __lt = function(a,b)\n"
+        "    assert(debug.setlocal(2,1,'edited'))\n"
+        "    a,b = nil,nil\n"
+        "    collectgarbage('collect')\n"
+        "    assert(freed == 1, 'replaced argument is still rooted')\n"
+        "    return false\n"
+        "   end})\n"
+        " end\n"
+        " assert(extreme(make(),{}) == 'edited')\n"
+        "end\n"
+        "probe(math.min)\n"
+        "probe(math.max)\n"
+    ));
+    lua_close(L);
+}
+
 /* A native searcher and a native loader own distinct argument layouts.
  * On failure their pending slots close before the caller's buffer. */
 static void package_peer_failure(void) {
@@ -2769,6 +2795,7 @@ static void fresh_library_quotas(void) {
     comparison_boundaries();
     comparison_status();
     math_comparison_slots();
+    math_comparison_gc();
     package_peer_failure();
     package_loader_callbacks();
     package_nested_closers();

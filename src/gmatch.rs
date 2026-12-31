@@ -395,7 +395,7 @@ impl Lua {
                             }
                         }
                     } else {
-                        let values = vm.invoke_named_with_transfer(target, captures, None, true)?;
+                        let values = vm.native_library_transfer(target, captures, true)?;
                         Ok(values.into_iter().next().unwrap_or(Value::Nil))
                     }
                 };

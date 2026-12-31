@@ -18,7 +18,7 @@ enum Activation {
     Closing(Value, String),
 }
 
-struct PairsSlots(Bindings);
+struct PairsSlots(Bindings, bool);
 
 impl Drop for PairsSlots {
     fn drop(&mut self) {
@@ -1117,7 +1117,14 @@ impl Lua {
                     for (_, slot) in bindings.iter() {
                         self.roots.slot(slot);
                     }
-                    stack.push(Activation::Pairs(PairsSlots(bindings)));
+                    let charged = method.is_some();
+                    if charged {
+                        if self.native_depth + self.sync_dispatches + 1 >= super::NATIVE_LIMIT {
+                            return Err("C stack overflow".into());
+                        }
+                        self.native_depth += 1;
+                    }
+                    stack.push(Activation::Pairs(PairsSlots(bindings, charged)));
                     action = if let Some(method) = method {
                         ByteExit::TailCall(method, vec![value])
                     } else {
@@ -1550,6 +1557,9 @@ impl Lua {
                     ) => {
                         let _pairs = match stack.pop() {
                             Some(Activation::Pairs(row)) => {
+                                if row.1 && self.native_depth > native_floor {
+                                    self.native_depth -= 1;
+                                }
                                 values.resize(4, Value::Nil);
                                 Some(row)
                             }
@@ -1743,12 +1753,19 @@ impl Lua {
             // from the resumer's saved level, even without an earlier yield.
             if coroutine_resume {
                 self.native_depth = native_floor;
+                for entry in stack.iter_mut() {
+                    if let Activation::Pairs(row) = entry {
+                        row.1 = false;
+                    }
+                }
             } else {
                 for entry in &mut stack[index + 1..] {
-                    if let Activation::Lua(frame) = entry
-                        && std::mem::take(&mut frame.native_dispatch)
-                        && self.native_depth > native_floor
-                    {
+                    let charged = match entry {
+                        Activation::Lua(frame) => std::mem::take(&mut frame.native_dispatch),
+                        Activation::Pairs(row) => std::mem::take(&mut row.1),
+                        _ => false,
+                    };
+                    if charged && self.native_depth > native_floor {
                         self.native_depth -= 1;
                     }
                 }
@@ -1905,6 +1922,11 @@ impl Lua {
             (self.threads.peer_recovered, self.threads.peer_resume_depth) = parent;
         }
         self.native_depth = outer_depth;
+        for entry in &mut stack {
+            if let Activation::Pairs(row) = entry {
+                row.1 = false;
+            }
+        }
         #[cfg(feature = "c-host")]
         if let Some(saved) = saved {
             let mut frame = std::mem::replace(&mut self.threads.peer_failure, saved).unwrap();

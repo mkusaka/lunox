@@ -251,7 +251,12 @@ verus! {
 }
 
 // BEGIN math_extreme
-// fn math_extreme(&mut self, name: &str, args: Values) -> Result<Values> {
+// fn math_extreme(
+//     &mut self,
+//     name: &str,
+//     args: Values,
+//     caller: Option<gc::Mark>,
+// ) -> Result<Values> {
 //     if args.is_empty() {
 //         return self.base_argument(name, args, 1, None);
 //     }
@@ -298,6 +303,9 @@ verus! {
 //             if let Some(frame) = self.debug_state.locals.last()
 //                 && frame.bindings.len() == args.len()
 //             {
+//                 if let Some(caller) = caller {
+//                     self.roots.restore(caller);
+//                 }
 //                 frame.root_for_hook(&mut self.roots);
 //                 live = Some(frame.bindings.clone());
 //             }
@@ -309,9 +317,9 @@ verus! {
 //                 // roots before comparing the next pair.
 //                 let mark = self.roots.mark();
 //                 // A native caller has no LT instruction to name __lt.
-//                 let values = self.native_library_subcall(target, operands)?;
+//                 let values = self.native_library_transfer(target, operands, live.is_some());
 //                 self.roots.restore(mark);
-//                 values.first().is_some_and(truth)
+//                 values?.first().is_some_and(truth)
 //             }
 //         };
 //         if better {

@@ -2794,6 +2794,7 @@ verus! {
     //         Ok(meta::Operation::Call(method, arguments, event)) => {
     //             args.push(index);
     //             let mut slots = meta::NativeCallbackSlots::new(caller);
+    //             self.library_dispatches += 1;
     //             let results = slots.call(
     //                 self,
     //                 method,
@@ -2801,6 +2802,7 @@ verus! {
     //                 Some((event, "metamethod")),
     //                 &mut args,
     //             );
+    //             self.library_dispatches -= 1;
     //             slots.finish(self);
     //             (args.pop().unwrap(), at(&results?, 0))
     //         }

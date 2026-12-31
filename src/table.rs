@@ -250,7 +250,8 @@ impl Lua {
         let answer = if *cmp == Value::Nil {
             truth(&self.binary_op("<", a.clone(), b.clone())?)
         } else {
-            let result = self.call(cmp.clone(), vec![a.clone(), b.clone()])?;
+            let result =
+                self.native_library_transfer(cmp.clone(), vec![a.clone(), b.clone()], true)?;
             truth(&at(&result, 0))
         };
         self.roots.restore(mark);
@@ -425,7 +426,7 @@ impl Lua {
             return self.sequence_callback(row, operation).map(|v| truth(&v));
         }
         let mark = self.roots.mark();
-        let result = self.invoke_named_with_transfer(cmp, vec![left, right], None, true);
+        let result = self.native_library_transfer(cmp, vec![left, right], true);
         self.roots.restore(mark);
         Ok(truth(&at(&result?, 0)))
     }

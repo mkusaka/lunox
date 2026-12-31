@@ -831,6 +831,8 @@ pub struct Lua {
     // current protection boundary. An unwind leaves these calls before
     // entering the error closers, while the handler sees them all.
     sync_dispatches: usize,
+    // Library callbacks keep the ordinary interpreter stack until return.
+    library_dispatches: usize,
     budget: Option<u64>,
     clock_origin: Option<std::time::Instant>,
     stdout_id: usize,
@@ -916,6 +918,7 @@ impl Lua {
             // Account for the interpreter entry and the initial chunk.
             native_depth: BASE_NATIVE_DEPTH,
             sync_dispatches: 0,
+            library_dispatches: 0,
             budget: None,
             clock_origin: None,
             stdout_id: Builtin::Stdout.id(),
@@ -1438,7 +1441,7 @@ impl Lua {
                 for _ in 0..=parens {
                     self.tick()?;
                 }
-                if self.depth + parens >= 64 {
+                if self.depth + parens >= self.expression_depth_limit() {
                     return Err("C stack overflow".into());
                 }
                 return Ok(if captured {
@@ -2096,7 +2099,7 @@ impl Lua {
             Expr::Bytes(v) => Some(Value::Bytes(v.clone())),
             Expr::Var(name) => {
                 self.tick()?;
-                if self.depth >= 64 {
+                if self.depth >= self.expression_depth_limit() {
                     return Err("C stack overflow".into());
                 }
                 let value = if let Some(slot) = env.locals.get(name) {
@@ -2121,7 +2124,7 @@ impl Lua {
         };
         if let Some(value) = simple {
             self.tick()?;
-            if self.depth >= 64 {
+            if self.depth >= self.expression_depth_limit() {
                 return Err("C stack overflow".into());
             }
             self.roots.value(&value);
@@ -2192,7 +2195,8 @@ impl Lua {
     ) -> Result<T> {
         self.tick()?;
         let mark = self.roots.mark();
-        let result = self.guarded(|vm| evaluate(vm, mark));
+        let limit = self.eval_dispatch_limit(&mark);
+        let result = self.guarded_to(limit, |vm| evaluate(vm, mark));
         if let Ok(values) = &result
             && matches!(
                 expr,
@@ -2208,6 +2212,22 @@ impl Lua {
 
     fn guarded<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         self.guarded_to(64, f)
+    }
+
+    #[inline]
+    fn eval_dispatch_limit(&self, here: &gc::Mark) -> usize {
+        let limit = self.expression_depth_limit();
+        let _ = here;
+        limit
+    }
+
+    #[inline]
+    fn expression_depth_limit(&self) -> usize {
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if (self.sync_dispatches > 0 || self.library_dispatches > 0) && self.peer.is_some() {
+            return NATIVE_LIMIT * 2 + 64;
+        }
+        64
     }
 
     fn guarded_to<T>(&mut self, limit: usize, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
@@ -2776,13 +2796,29 @@ impl Lua {
         self.call_named(f, args, None)
     }
 
-    #[cfg(not(feature = "c-host"))]
     fn native_subcall(&mut self, target: Value, args: Values) -> Result<Values> {
-        self.call(target, args)
+        let values = self.native_subcall_transfer(target, args, false)?;
+        self.roots.values(&values);
+        Ok(values)
+    }
+
+    #[cfg(not(feature = "c-host"))]
+    fn native_subcall_transfer(
+        &mut self,
+        target: Value,
+        args: Values,
+        transfer: bool,
+    ) -> Result<Values> {
+        self.invoke_named_with_transfer(target, args, None, transfer)
     }
 
     #[cfg(feature = "c-host")]
-    fn native_subcall(&mut self, target: Value, args: Values) -> Result<Values> {
+    fn native_subcall_transfer(
+        &mut self,
+        target: Value,
+        args: Values,
+        transfer: bool,
+    ) -> Result<Values> {
         // Both require and the ordering primitives call guest code without
         // a protection boundary. Only a directly failing C callback can
         // expose its stack above the original unprotected native.
@@ -2803,7 +2839,7 @@ impl Lua {
         } else {
             None
         };
-        let result = self.call(target, args);
+        let result = self.invoke_named_with_transfer(target, args, None, transfer);
         if let Some(depth) = outer
             && let Some(failure) = &mut self.threads.peer_failure
         {
@@ -2824,16 +2860,24 @@ impl Lua {
         result
     }
 
-    // Library comparisons enter a callback through lua_call. Keep this
-    // transient charge in the dispatch counter so the active error handler
-    // remains associated with the same native frame while the callback runs.
-    fn native_library_subcall(&mut self, target: Value, args: Values) -> Result<Values> {
+    fn native_library_transfer(
+        &mut self,
+        target: Value,
+        args: Values,
+        transfer: bool,
+    ) -> Result<Values> {
         if self.native_depth + self.sync_dispatches + 1 >= NATIVE_LIMIT {
             return Err("C stack overflow".into());
         }
+        self.library_dispatches += 1;
         self.sync_dispatches += 1;
-        let result = self.native_subcall(target, args);
+        let result = if transfer {
+            self.native_subcall_transfer(target, args, true)
+        } else {
+            self.native_subcall(target, args)
+        };
         self.sync_dispatches -= 1;
+        self.library_dispatches -= 1;
         result
     }
 
@@ -2956,6 +3000,10 @@ impl Lua {
     #[inline]
     fn dispatch_limit(&self, target: &Value, here: &gc::Mark) -> usize {
         #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if (self.sync_dispatches > 0 || self.library_dispatches > 0) && self.peer.is_some() {
+            return NATIVE_LIMIT * 2 + 64;
+        }
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
         if self.depth >= 64 {
             return self
                 .host_worker_call_limit(target, std::ptr::from_ref(here).addr())
@@ -2968,7 +3016,14 @@ impl Lua {
     #[cfg(all(feature = "c-host", target_os = "linux"))]
     #[cold]
     fn host_worker_call_limit(&self, target: &Value, here: usize) -> Option<usize> {
-        if self.peer.is_none() || !host_api::worker_has_room(here) {
+        self.peer.as_ref()?;
+        if self.sync_dispatches > 0 || self.library_dispatches > 0 {
+            // gsub, sort and math comparisons enter callbacks through a
+            // library lua_call. Keep the larger mixed-stack budget while
+            // the scoped dispatch charge is live.
+            return Some(NATIVE_LIMIT * 2 + 64);
+        }
+        if !host_api::worker_has_room(here) {
             return None;
         }
         // A callable receiver can redirect to the same C callback as a
@@ -3110,6 +3165,7 @@ impl Lua {
                 return self.resume_wrapped(thread, args);
             }
             if self.depth >= 20
+                && self.library_dispatches == 0
                 && (self.byte_functions.contains_key(&id)
                     || self.functions.get(id).is_some_and(Option::is_some))
             {
@@ -4549,6 +4605,7 @@ impl Lua {
             "string.dump" => self.string_dump(args),
             "string.gsub" => self.pattern_library(name, args, caller.copied()),
             "string.format" => self.string_format(args, caller.copied()),
+            "math.min" | "math.max" => self.math_extreme(name, args, caller.copied()),
             "require" => self.require_module(&args),
             "collectgarbage" => self.native_gc(args),
             "assert" if args.first().is_some_and(truth) => Ok(args),
@@ -4648,7 +4705,12 @@ impl Lua {
 
     // lua_compare checks each candidate against the current winner, not
     // against the immediately preceding argument. Keep the first tie.
-    fn math_extreme(&mut self, name: &str, args: Values) -> Result<Values> {
+    fn math_extreme(
+        &mut self,
+        name: &str,
+        args: Values,
+        caller: Option<gc::Mark>,
+    ) -> Result<Values> {
         if args.is_empty() {
             return self.base_argument(name, args, 1, None);
         }
@@ -4695,6 +4757,9 @@ impl Lua {
                 if let Some(frame) = self.debug_state.locals.last()
                     && frame.bindings.len() == args.len()
                 {
+                    if let Some(caller) = caller {
+                        self.roots.restore(caller);
+                    }
                     frame.root_for_hook(&mut self.roots);
                     live = Some(frame.bindings.clone());
                 }
@@ -4706,9 +4771,9 @@ impl Lua {
                     // roots before comparing the next pair.
                     let mark = self.roots.mark();
                     // A native caller has no LT instruction to name __lt.
-                    let values = self.native_library_subcall(target, operands)?;
+                    let values = self.native_library_transfer(target, operands, live.is_some());
                     self.roots.restore(mark);
-                    values.first().is_some_and(truth)
+                    values?.first().is_some_and(truth)
                 }
             };
             if better {
@@ -5135,8 +5200,15 @@ impl Lua {
         let Some(method) = self.metamethod(&first, "__pairs") else {
             return Ok(vec![Value::Native("next"), first, Value::Nil, Value::Nil]);
         };
+        if self.native_depth + self.sync_dispatches + 1 >= NATIVE_LIMIT {
+            return Err("C stack overflow".into());
+        }
         let mut slots = meta::NativeCallbackSlots::new(caller);
+        self.sync_dispatches += 1;
+        self.library_dispatches += 1;
         let results = slots.call(self, method, vec![first], None, &mut args);
+        self.library_dispatches -= 1;
+        self.sync_dispatches -= 1;
         slots.finish(self);
         let mut results = results?;
         results.resize(4, Value::Nil);
@@ -5154,6 +5226,7 @@ impl Lua {
             Ok(meta::Operation::Call(method, arguments, event)) => {
                 args.push(index);
                 let mut slots = meta::NativeCallbackSlots::new(caller);
+                self.library_dispatches += 1;
                 let results = slots.call(
                     self,
                     method,
@@ -5161,6 +5234,7 @@ impl Lua {
                     Some((event, "metamethod")),
                     &mut args,
                 );
+                self.library_dispatches -= 1;
                 slots.finish(self);
                 (args.pop().unwrap(), at(&results?, 0))
             }
@@ -5438,7 +5512,6 @@ impl Lua {
             }
             name if name.starts_with("coroutine.") => return self.coroutine(name, args),
             name if name.starts_with("__") => self.string_arithmetic(name, &args)?,
-            "math.min" | "math.max" => return self.math_extreme(name, args),
             "math.random" | "math.randomseed" => {
                 let stream = self.random.get_or_insert_default();
                 let result = if name == "math.random" {
