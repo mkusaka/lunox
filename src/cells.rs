@@ -32,7 +32,8 @@ impl Detach for Rc<Vec<Slot>> {
         self.len()
     }
 
-    #[inline]
+    // CLOSE calls this once per register, so keep the loop free of calls.
+    #[inline(always)]
     fn detach(&mut self, n: usize) {
         let cell = &mut Rc::make_mut(self)[n];
         let value = cell.borrow().clone();

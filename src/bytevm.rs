@@ -246,7 +246,7 @@ impl Detach for Frame {
         self.regs.len()
     }
 
-    #[inline]
+    #[inline(always)]
     fn detach(&mut self, n: usize) {
         self.regs.detach(n);
     }
