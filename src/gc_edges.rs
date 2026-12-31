@@ -1,12 +1,13 @@
 //! Queue admission for one table entry and index translation for the sweep bitmap.
-pub(super) use crate::kernels::bitmap::{
-    Target, endpoint_live, entry_edges, object, slot, weak_mode,
-};
+pub(super) use crate::kernels::bitmap::{object, slot, weak_mode};
+pub(super) use crate::kernels::edges::endpoint_live;
+#[cfg(kani)]
+pub(super) use crate::kernels::edges::{Target, entry_edges};
 
 #[cfg(kani)]
 mod proofs {
     use super::*;
-    use crate::kernels::bitmap::Object;
+    use crate::kernels::edges::Object;
 
     #[kani::proof]
     fn edge_admission_respects_key_liveness_and_both_weak_modes() {

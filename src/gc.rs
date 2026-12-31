@@ -1,6 +1,6 @@
 //! Atomic graph tracing and incremental sweep from live VM roots.
 use super::{Key, Lua, Slot, TableSlot, Value};
-pub(super) use crate::kernels::bitmap::Object;
+use crate::collectable::Collectable;
 #[cfg(any(feature = "c-host", test))]
 use crate::kernels::bitmap::all_sweeps;
 #[cfg(any(feature = "c-host", kani))]
@@ -11,6 +11,7 @@ use crate::kernels::bitmap::{
     advance_work, host_thread_charge, prototype_charge, start_host_cycle,
 };
 use crate::kernels::bootstrap::linked_bootstrap;
+pub(super) use crate::kernels::edges::Object;
 use crate::kernels::finalization::{begin_finalization, combine_finalizers, pend_finalizer};
 use crate::kernels::frame::{parked_suffix, root_slots};
 pub(super) use crate::kernels::guest_layout::string_bytes;
@@ -19,11 +20,271 @@ use crate::kernels::guest_layout::{cell_cost, closure_bytes, prototype_bytes};
 use crate::kernels::host_budget::list_sweeps;
 #[cfg(any(feature = "c-host", test))]
 use crate::kernels::host_budget::{callback_starts, sweep_batches, sweep_pause};
-use crate::kernels::queue::{defer_value, pop_mark};
+#[cfg(test)]
+use crate::kernels::queue::pop_mark;
+use crate::kernels::reachability::{Lane, admit_entry, collect, propagate, seed, survives};
 use crate::kernels::string_batch::{charge_count, percent_ceiling, step_quota};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
+
+// The collector's view of the heap. verification/reachability.rs states
+// what each method must report and proves the marking that calls them.
+struct Trace<'a> {
+    lua: &'a mut Lua,
+    full: bool,
+    minor: bool,
+    // Only the C host clears the error tail of a failed frame while marking.
+    #[cfg_attr(not(feature = "c-host"), allow(dead_code))]
+    stop_before_atomic: bool,
+    // Scanned tables with a weak mode, and whether their values are weak.
+    weak_tables: Vec<(usize, bool)>,
+    mode_key: Key,
+}
+
+impl Collectable for Trace<'_> {
+    #[inline]
+    fn lane(&self, lane: Lane, queue: &mut Vec<Object>) {
+        let lua = &*self.lua;
+        match lane {
+            Lane::Exported => queue.extend(lua.exported.iter().copied()),
+            Lane::Values => queue.extend(lua.roots.objects.iter().copied()),
+            Lane::HostStacks =>
+            {
+                #[cfg(feature = "c-host")]
+                for stack in &lua.roots.host_stacks {
+                    queue.extend(stack.objects.iter().copied());
+                }
+            }
+            Lane::Varargs => {
+                for extra in &lua.roots.extras {
+                    queue.extend(extra.borrow().iter().filter_map(Object::from_value));
+                }
+            }
+            Lane::Cells => {
+                for slot in &lua.roots.slots {
+                    queue.extend(Object::from_value(&slot.borrow()));
+                }
+            }
+            Lane::PendingError => {
+                queue.extend(lua.pending_error.as_ref().and_then(Object::from_value))
+            }
+            Lane::Debug => lua
+                .debug_state
+                .trace(|value| queue.extend(Object::from_value(value))),
+            Lane::Globals => queue.push(Object::Table(0)),
+            Lane::Primitives => queue.extend(
+                lua.primitive_metatables
+                    .iter()
+                    .flatten()
+                    .copied()
+                    .map(Object::Table),
+            ),
+            Lane::MainThread => queue.push(Object::Thread(0)),
+            Lane::Streams => {
+                queue.push(Object::Table(lua.stdout_id));
+                queue.extend(lua.readers.roots().map(Object::Table));
+            }
+            Lane::Registry => queue.push(Object::Table(lua.registry)),
+            Lane::Modules => queue.extend(lua.modules.map(Object::Table)),
+            Lane::Deferred => {
+                queue.extend(lua.finalizers.deferred.iter().copied().map(Object::Table))
+            }
+            Lane::Tenured => {
+                if self.minor {
+                    queue.extend(lua.collector.old.iter().copied());
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn scan(
+        &mut self,
+        object: Object,
+        marked: &BTreeSet<Object>,
+        queue: &mut Vec<Object>,
+        pending: &mut BTreeMap<Object, Vec<Object>>,
+    ) {
+        let lua = &mut *self.lua;
+        match object {
+            Object::Table(id) => {
+                let mut weak = (false, false);
+                if let Some(&mt) = lua.metatables.get(&id) {
+                    queue.push(Object::Table(mt));
+                    if let Some(Value::Bytes(mode)) = lua.tables[mt].get(&self.mode_key) {
+                        weak = edges::weak_mode(&mode);
+                    }
+                }
+                // Unopened slots are empty or contain only scalar
+                // library bindings. Metatables are separate edges
+                // and must be traced even before the first write.
+                let Some(table) = TableSlot::get(&lua.tables[id]) else {
+                    return;
+                };
+                if weak.0 || weak.1 {
+                    self.weak_tables.push((id, weak.1));
+                }
+                // A weak-key table's reference to its value becomes strong
+                // only when the key is marked through some other path.
+                // Waiting on the key lets chains converge without
+                // repeatedly scanning the heap.
+                for (key, value) in table.stored_entries() {
+                    admit_entry(
+                        weak,
+                        Object::from_key(&key),
+                        Object::from_value(value),
+                        marked,
+                        queue,
+                        pending,
+                    );
+                }
+            }
+            Object::Thread(id) => {
+                #[cfg(feature = "c-host")]
+                if !self.stop_before_atomic
+                    && let Some(frame) = lua.threads.failed_lua(id)
+                {
+                    frame.clear_error_tail();
+                }
+                lua.threads
+                    .trace(id, |v| queue.extend(Object::from_value(v)));
+            }
+            Object::Function(id) => {
+                if let Some(thread) = lua.threads.wrapper(id) {
+                    queue.push(Object::Thread(thread));
+                }
+                if let Some(slots) = lua.callback_slots.get(&id) {
+                    for slot in slots {
+                        queue.extend(Object::from_value(&slot.borrow()));
+                    }
+                }
+                if let Some(f) = lua.byte_functions.get(&id) {
+                    for slot in &f.upvalues {
+                        queue.extend(Object::from_value(&slot.borrow()));
+                    }
+                }
+            }
+        }
+    }
+
+    // Runs once, after the first mark and before anything is resurrected.
+    fn separate(&mut self, marked: &BTreeSet<Object>) -> Vec<usize> {
+        let lua = &mut *self.lua;
+        // Tenure only ordinary live objects, never temporary resurrection roots.
+        lua.collector
+            .finish_mark(self.full, self.minor, marked.len());
+        if !self.full && lua.collector.mode == Mode::Generational {
+            lua.collector.old.clone_from(marked);
+        } else {
+            lua.collector.old.clear();
+        }
+        // Queue all unreachable finalizable objects together. A strong
+        // link from one pending object to another cannot postpone it.
+        let mut finalizing = Vec::new();
+        let unchanged = matches!(
+            &lua.finalizers.order,
+            Cow::Borrowed(ids) if ids.iter().all(|&id| marked.contains(&Object::Table(id)))
+        );
+        if !unchanged {
+            lua.finalizers.order.to_mut().retain(|&id| {
+                pend_finalizer(id, marked.contains(&Object::Table(id)), &mut finalizing)
+            });
+        }
+        finalizing
+    }
+
+    // Lua clears weak values before resurrection. Weak keys survive
+    // until the next cycle so the finalizer can consult side data.
+    fn clear_values(&mut self, marked: &BTreeSet<Object>) {
+        for &(id, weak_values) in &self.weak_tables {
+            if weak_values {
+                self.lua.tables[id].retain(|_, v| {
+                    edges::endpoint_live(Object::from_value(v), |o| marked.contains(&o))
+                });
+            }
+        }
+    }
+}
+
+// A new VM field fails to compile here. Give it a Lane, or add it to the
+// fields that hold no root. Values they refer to are also held by a lane:
+// close_handler by the call's arguments or an xpcall slot, the peer's
+// api_request and callee move to a frame before any checkpoint, its
+// call_roots copy host_stacks, joined upvalue cells are the closures'
+// own cells, and test_heap's trick value is deliberately weak.
+#[allow(dead_code)]
+fn root_fields(lua: &Lua) {
+    let Lua {
+        // Lanes, or heap storage that scan reads.
+        exported: _,
+        roots: _,
+        pending_error: _,
+        debug_state: _,
+        primitive_metatables: _,
+        stdout_id: _,
+        readers: _,
+        registry: _,
+        modules: _,
+        finalizers: _,
+        collector: _,
+        tables: _,
+        metatables: _,
+        threads: _,
+        callback_slots: _,
+        byte_functions: _,
+        // No roots.
+        original_libraries: _,
+        initial_globals: _,
+        functions: _,
+        callbacks: _,
+        api_ids: _,
+        api_closures: _,
+        test_dispatch: _,
+        random: _,
+        free_tables: _,
+        free_functions: _,
+        output: _,
+        print_sink: _,
+        warnings: _,
+        exit_request: _,
+        console: _,
+        depth: _,
+        native_depth: _,
+        sync_dispatches: _,
+        library_dispatches: _,
+        protected_library_depth: _,
+        library_heap_active: _,
+        budget: _,
+        clock_origin: _,
+        source_labels: _,
+        upvalue_ids: _,
+        file_loader: _,
+        output_limit: _,
+        pattern_work: _,
+        stderr: _,
+        table_budget: _,
+        function_budget: _,
+        gc_paused: _,
+        test_heap: _,
+        #[cfg(feature = "c-host")]
+            handler_exhausted: _,
+        #[cfg(feature = "c-host")]
+            peer: _,
+        close_handler: _,
+        command_diagnostics: _,
+        final_script: _,
+    } = lua;
+    // Parked frames are ranges of slots, which the Cells lane reads.
+    let Roots {
+        parked: _,
+        slots: _,
+        extras: _,
+        objects: _,
+        #[cfg(feature = "c-host")]
+            host_stacks: _,
+    } = &lua.roots;
+}
 
 impl Lua {
     // Both the C string lifetime pass and the guest census need
@@ -1738,153 +1999,27 @@ impl Lua {
         for slot in linked_bootstrap() {
             TableSlot::force(&self.tables[slot.id()]);
         }
-        let mut queue: Vec<_> = self.exported.iter().copied().collect();
-        queue.extend(self.roots.objects.iter().copied());
-        #[cfg(feature = "c-host")]
-        for stack in &self.roots.host_stacks {
-            queue.extend(stack.objects.iter().copied());
-        }
-        for extra in &self.roots.extras {
-            queue.extend(extra.borrow().iter().filter_map(Object::from_value));
-        }
-        for slot in &self.roots.slots {
-            queue.extend(Object::from_value(&slot.borrow()));
-        }
-        queue.extend(self.pending_error.as_ref().and_then(Object::from_value));
-        self.debug_state
-            .trace(|value| queue.extend(Object::from_value(value)));
-        queue.push(Object::Table(0));
-        queue.extend(
-            self.primitive_metatables
-                .iter()
-                .flatten()
-                .copied()
-                .map(Object::Table),
-        );
-        queue.push(Object::Thread(0));
-        queue.push(Object::Table(self.stdout_id));
-        queue.extend(self.readers.roots().map(Object::Table));
-        queue.push(Object::Table(self.registry));
-        queue.extend(self.modules.map(Object::Table));
-        queue.extend(self.finalizers.deferred.iter().copied().map(Object::Table));
         let minor = !full && self.collector.mode == Mode::Generational && !self.collector.major;
-        if minor {
-            queue.extend(self.collector.old.iter().copied());
+        let mut heap = Trace {
+            lua: self,
+            full,
+            minor,
+            stop_before_atomic,
+            weak_tables: Vec::new(),
+            mode_key: Key::literal(b"__mode"),
+        };
+        if stop_before_atomic {
+            let mut queue = Vec::new();
+            let mut marked = BTreeSet::new();
+            seed(&heap, &mut queue);
+            propagate(&mut heap, &mut queue, &mut marked, &mut BTreeMap::new());
+            if let Some(obs) = &mut self.collector.observations {
+                obs.pause_before_atomic(marked)
+            }
+            return;
         }
-        let mut marked = BTreeSet::new();
-        let mut weak_tables = Vec::new();
-        let mode_key = Key::literal(b"__mode");
-        // A weak-key table's reference to its value becomes strong only
-        // when the key is marked through some other path. Waiting on the
-        // key lets chains converge without repeatedly scanning the heap.
-        let mut pending: BTreeMap<Object, Vec<Object>> = BTreeMap::new();
-        let mut finalizing = Vec::new();
-        loop {
-            while let Some((obj, fresh)) = pop_mark(&mut queue, &mut marked, &mut pending) {
-                if !fresh {
-                    continue;
-                }
-                match obj {
-                    Object::Table(id) => {
-                        let mut weak_keys = false;
-                        let mut weak_values = false;
-                        if let Some(&mt) = self.metatables.get(&id) {
-                            queue.push(Object::Table(mt));
-                            if let Some(Value::Bytes(mode)) = self.tables[mt].get(&mode_key) {
-                                (weak_keys, weak_values) = edges::weak_mode(&mode);
-                            }
-                        }
-                        // Unopened slots are empty or contain only scalar
-                        // library bindings. Metatables are separate edges
-                        // and must be traced even before the first write.
-                        let Some(table) = TableSlot::get(&self.tables[id]) else {
-                            continue;
-                        };
-                        if weak_keys || weak_values {
-                            weak_tables.push((id, weak_values));
-                        }
-                        for (key, value) in table.stored_entries() {
-                            let (strong, target) = edges::entry_edges(
-                                weak_keys,
-                                weak_values,
-                                Object::from_key(&key),
-                                Object::from_value(value),
-                                |k| marked.contains(&k),
-                            );
-                            queue.extend(strong);
-                            match target {
-                                edges::Target::Skip => {}
-                                edges::Target::Ready(v) => queue.push(v),
-                                edges::Target::Wait(k, v) => defer_value(&mut pending, k, v),
-                            }
-                        }
-                    }
-                    Object::Thread(id) => {
-                        #[cfg(feature = "c-host")]
-                        if !stop_before_atomic && let Some(frame) = self.threads.failed_lua(id) {
-                            frame.clear_error_tail();
-                        }
-                        self.threads
-                            .trace(id, |v| queue.extend(Object::from_value(v)));
-                    }
-                    Object::Function(id) => {
-                        if let Some(thread) = self.threads.wrapper(id) {
-                            queue.push(Object::Thread(thread));
-                        }
-                        if let Some(slots) = self.callback_slots.get(&id) {
-                            for slot in slots {
-                                queue.extend(Object::from_value(&slot.borrow()));
-                            }
-                        }
-                        if let Some(f) = self.byte_functions.get(&id) {
-                            for slot in &f.upvalues {
-                                queue.extend(Object::from_value(&slot.borrow()));
-                            }
-                        }
-                    }
-                }
-            }
-            if stop_before_atomic {
-                if let Some(obs) = &mut self.collector.observations {
-                    obs.pause_before_atomic(marked)
-                }
-                return;
-            }
-            if !finalizing.is_empty() {
-                break;
-            }
-            // Tenure only ordinary live objects, never temporary resurrection roots.
-            self.collector.finish_mark(full, minor, marked.len());
-            if !full && self.collector.mode == Mode::Generational {
-                self.collector.old.clone_from(&marked);
-            } else {
-                self.collector.old.clear();
-            }
-            // Queue all unreachable finalizable objects together. A strong
-            // link from one pending object to another cannot postpone it.
-            let unchanged = matches!(
-                &self.finalizers.order,
-                Cow::Borrowed(ids) if ids.iter().all(|&id| marked.contains(&Object::Table(id)))
-            );
-            if !unchanged {
-                self.finalizers.order.to_mut().retain(|&id| {
-                    pend_finalizer(id, marked.contains(&Object::Table(id)), &mut finalizing)
-                });
-            }
-            if finalizing.is_empty() {
-                break;
-            }
-            // Lua clears weak values before resurrection. Weak keys survive
-            // until the next cycle so the finalizer can consult side data.
-            for &(id, weak_values) in &weak_tables {
-                if weak_values {
-                    self.tables[id].retain(|_, v| {
-                        edges::endpoint_live(Object::from_value(v), |o| marked.contains(&o))
-                    });
-                }
-            }
-            queue.extend(finalizing.iter().copied().map(Object::Table));
-        }
+        let (mut marked, finalizing) = collect(&mut heap);
+        let weak_tables = heap.weak_tables;
         if let Some(obs) = &mut self.collector.observations {
             obs.finish(&marked, full, self.collector.mode == Mode::Generational)
         }
@@ -1896,8 +2031,7 @@ impl Lua {
                 continue;
             }
             self.tables[id].retain(|key, value| {
-                edges::endpoint_live(Object::from_key(key), |k| marked.contains(&k))
-                    && edges::endpoint_live(Object::from_value(value), |v| marked.contains(&v))
+                survives(Object::from_key(key), Object::from_value(value), &marked)
             });
         }
         // Free slots are already reusable. Unreachable objects discovered now

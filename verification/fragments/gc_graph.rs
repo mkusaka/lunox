@@ -2,10 +2,13 @@
 use vstd::prelude::*;
 
 verus! {
-    pub struct Heap {
-        pub roots: ISet<int>,
-        pub edges: ISet<(int,int)>,
-        pub weak_keys: ISet<(int,int,int)>,
+    // Nodes are integers in the simulations and collector objects in
+    // reachability.rs. Both use the one definition of reachable below.
+    #[verifier::reject_recursive_types(N)]
+    pub struct Heap<N=int> {
+        pub roots: ISet<N>,
+        pub edges: ISet<(N,N)>,
+        pub weak_keys: ISet<(N,N,N)>,
     }
 
     // The supplied list is the projection of this object's entries onto
@@ -39,11 +42,11 @@ verus! {
         forall |k:K| #[trigger] seen.contains(k)==live.contains(code(k))
     }
 
-    pub open spec fn round(h:Heap, m:ISet<int>) -> ISet<int> {
-        ISet::new(|v:int|
+    pub open spec fn round<N>(h:Heap<N>, m:ISet<N>) -> ISet<N> {
+        ISet::new(|v:N|
             m.contains(v)
-            || (exists |u:int| h.edges.contains((u,v)) && m.contains(u))
-            || (exists |t:int,k:int| h.weak_keys.contains((t,k,v))
+            || (exists |u:N| h.edges.contains((u,v)) && m.contains(u))
+            || (exists |t:N,k:N| h.weak_keys.contains((t,k,v))
                 && m.contains(t) && m.contains(k)))
     }
 
@@ -57,8 +60,8 @@ verus! {
     // Reachability is membership in every closed superset of the
     // supplied roots. It is independent of discovery order and of the
     // actual marks emitted by a queue implementation.
-    pub open spec fn reachable(h:Heap) -> ISet<int> {
-        ISet::new(|x:int| forall |c:ISet<int>| h.roots.subset_of(c) && #[trigger] round(h,c)==c
+    pub open spec fn reachable<N>(h:Heap<N>) -> ISet<N> {
+        ISet::new(|x:N| forall |c:ISet<N>| h.roots.subset_of(c) && #[trigger] round(h,c)==c
             ==> c.contains(x))
     }
 

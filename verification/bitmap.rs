@@ -6,6 +6,9 @@ use vstd::prelude::*;
 #[path = "../src/kernels/bitmap.rs"]
 mod kernels;
 pub(crate) use kernels::*;
+#[path = "../src/kernels/edges.rs"]
+mod edges;
+pub(crate) use edges::*;
 
 #[path = "fragments/gc_graph.rs"]
 mod gc_graph;

@@ -5058,3 +5058,51 @@ bits parked. The model assumes unrelated
 native calls balance their own charges, and any outstanding
 protection or close charge is accounted for separately. Parked
 activations precede newly charged activations.
+
+## Atomic mark from the root lanes
+
+`verus --crate-type lib verification/reachability.rs` proves
+`seed`, `admit_entry`, `propagate` and `collect` in
+`src/kernels/reachability.rs`, which the runtime calls for every mark.
+`Lane` enumerates the root sources. `src/gc.rs` matches on it without a
+wildcard, `seed` visits every variant and `root_fields` stops the build
+when the VM gains a field that nobody classified.
+
+For one graph of strong and ephemeron edges, `collect` marks exactly the
+objects reachable from the lanes and from the objects separated for
+finalization, and every object reachable from the lanes alone is among
+them. The separated list is the unmarked part of the registration list in
+order, the rest stays registered and no surviving edge leads from a marked
+object to an unmarked one. `propagate` terminates: the unmarked part of
+the arena or the work stack shrinks at every step.
+
+`weak_exact` shows that `survives`, which the runtime applies to weak
+tables after marking, drops an entry exactly when a weak key or a weak
+value is unreachable. `separated_once` shows that an object handed to
+finalization loses its registration and survives that cycle.
+`stays_dead` is a statement about a model of the mutator: if code running
+between sweep slices links only what it could reach or has allocated, no
+unreachable object becomes reachable again. `more_roots` shows that the
+old set of a minor cycle only adds survivors. `deferred_survive` shows
+that a batch whose finalizers were refused memory stays marked through the
+deferred lane.
+
+The assumptions are the four contracts of `Collectable`: `lane` reports
+all roots of its lane, `scan` all edges of one object, `separate`
+partitions the registrations and replaces the old set only by marks, and
+`clear_values` removes only edges of rows that were already read. The
+theorem also requires `lawful()`, the order laws of `Object`, and that
+every root, edge and registration is allocated. Nothing discharges these
+for `src/gc.rs`. Its derived equality is outside the proof.
+
+Two contracts are weaker than the runtime. With the C host, scanning a
+thread can clear the registers of a failed frame, so `scan` does not keep
+the graph exactly. Marks made before the clearing remain, which only
+retains more. `clear_values` bounds what may be removed, so that weak
+values are cleared before resurrection is pinned by the source checker
+and not proved.
+
+The theorem does not cover edge enumeration inside tables, threads or
+closures, construction of the sweep list, the order in which `finalize`
+calls a batch, maintenance of the generational age sets or allocation
+refusal during table growth.

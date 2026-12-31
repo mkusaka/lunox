@@ -2,6 +2,7 @@
 //! Lunox targets the Lua 5.5 language.
 pub const LUA_VERSION: &str = "Lua 5.5";
 
+mod collectable;
 pub mod compiler;
 mod kernels;
 pub mod lexer;
