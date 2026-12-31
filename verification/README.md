@@ -2426,8 +2426,21 @@ a value to a new store.
 
 The theorem assumes that distinct captures of one function name distinct
 cells, which only `debug.upvaluejoin` can break. A trailing call or vararg
-has no value in the source semantics. Bodies of conditionals and loops,
-to-be-closed locals and returns are outside these contracts.
+has no value in the source semantics. To-be-closed locals and returns are
+outside these contracts.
+
+`scope` (Do), `conditional` (If) and `while_words` (While) are proved
+relative to a hypothesis about `statements`: it appends words that perform
+the meaning of the block, which is not defined further, and leaves them
+unpatched. The hypothesis is not proved of `codegen.rs`, and bodies with a
+pending `break` or `goto` are outside it. A CLOSE is covered for layouts
+where no closure of the function captures a register from the block on.
+`while_words` stops before the exits of breaks, and its theorem covers runs
+that end within any number of tests.
+
+`parameter_slots` shows that parameter locals, an empty pool and visible
+captures satisfy the emitter invariant. That the generator constructors in
+`codegen.rs` use exactly these values is read from the source.
 
 ## Diagnostic stack
 
