@@ -1,6 +1,8 @@
 //! Structural checks for Lua 5.5 prototypes. This pass does not infer register
 //! types, prove termination or replace the VM's runtime bounds checks.
 use crate::chunk::{Constant, Proto, Upvalue};
+pub(crate) use crate::kernels::operands::branch_target;
+use crate::kernels::operands::register_span;
 use crate::opcode::{Instruction, Opcode};
 
 type Result<T> = std::result::Result<T, String>;
@@ -188,24 +190,6 @@ pub(crate) fn advance_top(
         (Some(_), None) => Err("unused open results"),
         _ => Err("missing open results"),
     }
-}
-
-// Empty fixed result lists may start at the frame boundary. Neither
-// arithmetic overflow nor an out-of-frame empty range should be accepted.
-fn register_span(base: usize, len: usize, top: usize) -> bool {
-    base <= top && len <= top - base
-}
-
-// next is the PC after fetching the branch. Use unsigned magnitude for
-// backwards jumps, including the most negative representable offset.
-pub(crate) fn branch_target(next: usize, offset: i64, code_len: usize) -> Option<usize> {
-    let distance = usize::try_from(offset.abs_diff(0)).ok()?;
-    let pc = if offset < 0 {
-        next.checked_sub(distance)?
-    } else {
-        next.checked_add(distance)?
-    };
-    (pc < code_len).then_some(pc)
 }
 
 fn target(code: &[u32], next: usize, offset: i64) -> std::result::Result<(), &'static str> {

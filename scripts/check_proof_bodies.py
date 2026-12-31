@@ -97,9 +97,7 @@ KERNELS = [
     ("chunk", "fragments/constants", "string_budget"),
     ("chunk", "fragments/constants", "string_field"),
     ("codegen", "fragments/constants", "constant_words"),
-    ("codegen", "fragments/constants", "short_constant"),
     ("codegen", "fragments/constants", "can_emit_self"),
-    ("codegen", "fragments/constants", "frame_size"),
     ("codegen", "fragments/lowering", "immediate_pair"),
     ("lowering", "fragments/lowering", "immediate"),
     ("lowering", "fragments/lowering", "emit_immediate"),
@@ -109,22 +107,14 @@ KERNELS = [
     ("bytevm", "concat", "concat_window"),
     ("bytevm", "concat", "fetch_word"),
     ("gc", "concat", "charge"),
-    ("validate", "concat", "register_span"),
     ("compiler", "assignment", "integer_key"),
     ("compiler", "assignment", "key_falls_through"),
-    ("codegen", "assignment", "short_constant"),
     ("codegen", "assignment", "adjusted_arity"),
     ("codegen", "assignment", "rewrite_conflict"),
-    ("codegen", "assignment", "frame_size"),
-    ("numeric_loop", "register", "integer_remaining"),
-    ("numeric_loop", "register", "integer_next"),
-    ("bytevm", "register", "result_end"),
-    ("bytevm", "register", "split_range"),
     ("bytevm", "open_results", "adopt_prefix"),
     ("bytevm", "open_results", "return_len"),
     ("bytevm", "open_results", "split_holes"),
     ("bytevm", "open_results", "truncate"),
-    ("validate", "register", "branch_target"),
     ("compiler", "prototype", "registers_fit"),
     ("compiler", "prototype", "live_registers"),
     ("compiler", "prototype", "constructor_room"),
@@ -144,8 +134,6 @@ KERNELS = [
     ("validate", "flow", "advance_top"),
     ("validate", "flow", "check_entry"),
     ("bytevm", "flow", "open_top"),
-    ("bytevm", "flow", "result_end"),
-    ("validate", "flow", "branch_target"),
     ("validate", "flow", "target"),
     ("validate", "flow", "loop_matches"),
     ("bytevm", "flow", "fetch_word"),
@@ -154,7 +142,6 @@ KERNELS = [
     ("bytevm", "flow", "jump_pc"),
     ("bytevm", "flow", "paired_jump"),
     ("bytevm", "flow", "native_tail_return"),
-    ("validate", "frame", "register_span"),
     ("gc", "frame", "parked_suffix"),
     ("gc", "frame", "slot_prefix"),
     ("gc", "frame", "root_slots"),
@@ -183,20 +170,16 @@ KERNELS = [
     ("reader", "finalization", "plain_stream"),
     ("bytevm", "finalization", "pop_from"),
     ("register_loop", "batch", "batch"),
-    ("stdlib", "radix", "radix_step"),
-    ("stdlib", "radix", "radix_integer"),
-    ("stdlib", "loops", "number_space"),
-    ("stdlib", "loops", "ldexp_step"),
-    ("stdlib", "loops", "numeric_span"),
-    ("lexer", "loops", "signed_digit"),
-    ("lexer", "hexadecimal", "exponent_digits"),
-    ("lexer", "loops", "decimal_integer"),
-    ("numeric_loop", "loops", "integer_remaining"),
-    ("numeric_loop", "loops", "integer_next"),
 ]
 
 # Verus reads these from src/kernels. Only their call sites are pinned.
 SHARED = [
+    ("lexer", "hexadecimal", "exponent_digits"),
+    ("lexer", "loops", "decimal_integer"),
+    ("stdlib", "radix", "radix_integer"),
+    ("stdlib", "loops", "ldexp_step"),
+    ("stdlib", "loops", "numeric_span"),
+    ("validate", "frame", "register_span"),
     ("host_api", "host_load", "load_splits"),
     ("host_api", "host_threads", "continuation_boundary"),
     ("coroutine", "host_threads", "resume_count"),
@@ -6683,29 +6666,9 @@ let method = method?;
         if not methods[0].endswith(indent(excerpt, " " * 8) + "    }"):
             raise ValueError("review sparse compaction, insertion and revival against the model")
     if name == "radix_integer":
-        step = """        while i < bytes.len()
-            invariant
-                2<=base<=36, 0<bytes.len(), i<=bytes.len(),
-                prefix(bytes@,i as nat,base)==Some(value),
-            decreases bytes.len()-i,
-        {
-            let parsed = radix_step(value, base, bytes[i]);
-            proof {
-                let n=(i+1) as nat;
-                assert((n-1) as nat==i);
-                assert(bytes@[n-1]==bytes@[i as int]);
-                assert(prefix(bytes@,n,base)==parsed);
-                if parsed.is_none() {
-                    reject(bytes@,n,bytes@.len(),base);
-                }
-            }
-            value = parsed?;"""
-        if (verus.count(step) != 1
-                or rust.count("return radix_integer(&bytes[lo..hi], radix, negative).map(Int);") != 1
+        if (rust.count("return radix_integer(&bytes[lo..hi], radix, negative).map(Int);") != 1
                 or rust.count("if !(2..=36).contains(&radix)") != 1):
             raise ValueError("review explicit-base routing and digit recurrence")
-        verus = verus.replace(step, """        while i < bytes.len() {
-            value = radix_step(value, base, bytes[i])?;""")
     if name == "ldexp_step":
         schedule = """    let mut n = (exponent as std::ffi::c_int).clamp(-4096, 4096);
     while n != 0 {
@@ -6717,50 +6680,9 @@ let method = method?;
         if rust.count(schedule) != 1:
             raise ValueError("review the ldexp exponent schedule and scale_bits")
     if name == "numeric_span":
-        # Only annotations may differ inside the two trimming scans.
-        for annotation in (
-            """
-            invariant
-                lo<=bytes.len(),
-                forall |i:int| 0<=i<lo ==> space(#[trigger] bytes@[i]),
-            decreases bytes.len()-lo,
-        {""",
-            """
-            invariant
-                lo<=hi<=bytes.len(),
-                lo<bytes.len() ==> !space(bytes@[lo as int]),
-                forall |i:int| 0<=i<lo ==> space(#[trigger] bytes@[i]),
-                forall |i:int| hi<=i<bytes.len() ==> space(#[trigger] bytes@[i]),
-            decreases hi-lo,
-        {""",
-        ):
-            if verus.count(annotation) != 1:
-                raise ValueError("review numeric string trimming invariants")
-            verus = verus.replace(annotation, " {")
-        verus = verus.replace("        let ghost start = lo;\n", "")
-        verus = verus.replace("        proof { assert(trimmed_at(bytes@,start as int,lo as int,hi as int,negative)); }\n", "")
         if rust.count("let (lo, hi, negative) = numeric_span(bytes);") != 1 or rust.count("str::from_utf8(&bytes[lo..hi]).ok()?") != 1:
             raise ValueError("numeric string conversion must consume the verified range")
     if name == "exponent_digits":
-        loop = """        while i < digits.len()
-            invariant
-                0<digits.len(), i<=digits.len(), valid(digits@,i as nat),
-                0<=n, n==clip(decimal(digits@,i as nat)),
-            decreases digits.len()-i,
-        {"""
-        invalid = """                proof { assert(!valid(digits@,digits@.len())); }
-"""
-        advance = """            proof {
-                assert(decimal(digits@,(i+1) as nat)==10*decimal(digits@,i as nat)+digit);
-                assert forall |j:int| 0<=j<=i implies 48<=#[trigger] digits@[j]<=57 by {
-                    if j<i { assert(48<=digits@[j]<=57); }
-                }
-            }
-"""
-        if verus.count(loop) != 1 or verus.count(invalid) != 2 or verus.count(advance) != 1:
-            raise ValueError("review exponent scanner induction")
-        verus = verus.replace(loop, "        while i < digits.len() {")
-        verus = verus.replace(invalid, "").replace(advance, "")
         # Kani checks the machine operations on each side of the
         # arbitrary-length prefix and midpoint arguments.
         for part in (
@@ -6823,30 +6745,6 @@ let method = method?;
             if rust.count(part) != 1:
                 raise ValueError("review hexadecimal accumulation and rounding correspondence")
     if name == "decimal_integer":
-        step = """        while i < digits.len()
-            invariant
-                digits.len()>0, i<=digits.len(),
-                signed_prefix(digits@,i as nat,negative)==Some(value as int),
-                if negative { value<=0 } else { value>=0 },
-            decreases digits.len()-i,
-        {
-            let parsed = signed_digit(value, digits[i], negative);
-            proof {
-                let n=(i+1) as nat;
-                assert((n-1) as nat==i);
-                assert(digits@[n-1]==digits@[i as int]);
-                if parsed.is_none() {
-                    assert(signed_prefix(digits@,n,negative).is_none());
-                    invalid_stays_invalid(digits@,n,digits@.len(),negative);
-                } else {
-                    assert(signed_prefix(digits@,n,negative)==Some(parsed.unwrap() as int));
-                }
-            }
-            let next = parsed?;"""
-        if verus.count(step) != 1:
-            raise ValueError("decimal loop proof annotations or data flow changed")
-        verus = verus.replace(step, """        while i < digits.len() {
-            let next = signed_digit(value, digits[i], negative)?;""")
         numeric = (ROOT / "src/stdlib.rs").read_text(encoding="utf8")
         route = """        let raw = self.spelling();
         // The integer parser already validates every byte as ASCII.
@@ -9491,8 +9389,7 @@ fn primitive_math_with_mul(
     if (codegen.count(condition_lowering) != 1 or source.count(comparison_upvalue) != 1
             or codegen.count(condition_if) != 1
             or codegen.count(condition_patch) != 1
-            or codegen.count(condition_jump) != 1
-            or codegen.count("fn short_constant(index: usize) -> bool {\n    u8::try_from(index).is_ok()") != 1):
+            or codegen.count(condition_jump) != 1):
         raise ValueError("review source comparison selection and patched conditional jump")
     logical_values = """                if matches!(*op, "and" | "or") {
                     if lhs == dest {

@@ -1,6 +1,11 @@
 //! Right-associative CONCAT on a nonempty window of byte strings.
 //! The callback proof models visibility at entry, not callback execution.
+#![feature(proc_macro_hygiene)]
 use vstd::prelude::*;
+
+#[path = "../src/kernels/operands.rs"]
+mod kernels;
+pub(crate) use kernels::*;
 #[path = "fragments/metamethod_site.rs"]
 mod metamethod_site;
 use metamethod_site::{concat_pair, metamethod_site};
@@ -522,14 +527,6 @@ impl Instruction {
         let word = *code.get(*pc)?;
         *pc += 1;
         Some(Instruction(word))
-        // END RUST
-    }
-
-    fn register_span(base: usize, len: usize, top: usize) -> (fits: bool)
-        ensures fits == (base as int + len as int <= top as int),
-    {
-        // START RUST
-        base <= top && len <= top - base
         // END RUST
     }
 

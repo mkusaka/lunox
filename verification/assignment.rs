@@ -1,5 +1,10 @@
 //! lparser checks lexical locations before the RHS.
+#![feature(proc_macro_hygiene)]
 use vstd::prelude::*;
+
+#[path = "../src/kernels/operands.rs"]
+mod kernels;
+pub(crate) use kernels::*;
 
 verus! {
 #[derive(Clone,Copy,PartialEq,Eq,Structural)]
@@ -120,18 +125,6 @@ fn group(places:&mut [Place],target:Place,next:usize) -> (out:bool)
 mod abc;
 
 verus! {
-    fn frame_size(current: u8, dest: usize) -> (out: Option<u8>)
-        ensures
-            out.is_some() == (dest < 255),
-            out.is_some() ==> out.unwrap() >= current && out.unwrap() > dest,
-            out.is_some() ==> out.unwrap() == current || out.unwrap() == dest+1,
-    {
-        // START RUST
-        let end = u8::try_from(dest).ok()?.checked_add(1)?;
-        Some(current.max(end))
-        // END RUST
-    }
-
 spec fn source_index(target:Place) -> usize {
     match target {
         Place::Local(reg)=>reg,Place::Upvalue(id)=>id,_=>0usize,
@@ -238,14 +231,6 @@ verus! {
 mod chunk {
     pub(crate) const MAX_SHORT_STRING: usize = 40;
 }
-
-    fn short_constant(index: usize) -> (out: bool)
-        ensures out == (index <= 255),
-    {
-        // START RUST
-        u8::try_from(index).is_ok()
-        // END RUST
-    }
 
     fn integer_key(value: i64) -> (index: Option<u8>)
         ensures match index {

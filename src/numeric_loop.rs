@@ -1,27 +1,12 @@
 //! FORPREP stores the remaining count as an unsigned bit pattern for integer
 //! loops. Floating loops instead retain the comparison bound.
 use crate::Value::{self, Float, Int};
+use crate::kernels::countdown::{integer_next, integer_remaining};
 
 pub(crate) struct Control {
     pub counter: Value,
     pub step: Value,
     pub index: Value,
-}
-
-// These two kernels are checked against verification/loops.rs.
-// numeric_for rejects a zero step before converting the limit.
-fn integer_remaining(start: i64, end: i64, delta: i64) -> Option<u64> {
-    if (delta > 0 && start > end) || (delta < 0 && start < end) {
-        return None;
-    }
-    Some(start.abs_diff(end) / delta.abs_diff(0))
-}
-
-fn integer_next(count: u64, x: i64, delta: i64) -> Option<(u64, i64)> {
-    if count == 0 {
-        return None;
-    }
-    Some((count - 1, x.wrapping_add(delta)))
 }
 
 // Model luaV_forlimit after converting the operand to binary64. A

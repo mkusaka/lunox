@@ -1,5 +1,9 @@
 //! Lua 5.5 source lexer. Input and string literals are byte sequences.
+use crate::kernels::hexadecimal::exponent_digits;
 use crate::kernels::lexer::{identifier_len, literal_run};
+pub(crate) use crate::kernels::loops::decimal_integer;
+#[cfg(kani)]
+use crate::kernels::loops::signed_digit;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Token {
@@ -756,44 +760,6 @@ impl<I: Input> Scanner<I> {
     }
 }
 
-// Accumulate toward the signed endpoint. The magnitude of i64::MIN
-// cannot pass through a positive i64, even temporarily.
-#[inline]
-fn signed_digit(value: i64, byte: u8, negative: bool) -> Option<i64> {
-    if byte < b'0' {
-        return None;
-    }
-    let digit = (byte - b'0') as i64;
-    if digit > 9 {
-        return None;
-    }
-    if negative {
-        if value < -922337203685477580 || (value == -922337203685477580 && digit > 8) {
-            return None;
-        }
-        Some(value * 10 - digit)
-    } else {
-        if value > 922337203685477580 || (value == 922337203685477580 && digit > 7) {
-            return None;
-        }
-        Some(value * 10 + digit)
-    }
-}
-
-pub(crate) fn decimal_integer(digits: &[u8], negative: bool) -> Option<i64> {
-    if digits.is_empty() {
-        return None;
-    }
-    let mut value = 0;
-    let mut i = 0;
-    while i < digits.len() {
-        let next = signed_digit(value, digits[i], negative)?;
-        value = next;
-        i += 1;
-    }
-    Some(value)
-}
-
 #[cfg(kani)]
 #[kani::proof]
 fn decimal_digit_matches_wider_sum() {
@@ -814,33 +780,6 @@ fn decimal_digit_matches_wider_sum() {
 fn binary_exponent(text: &str) -> Option<i64> {
     let digits = text.strip_prefix(['-', '+']).unwrap_or(text);
     exponent_digits(digits.as_bytes(), text.starts_with('-'))
-}
-
-// An exponent can exceed the host integer range and still describe
-// a valid literal. Continue validating digits after saturation.
-fn exponent_digits(digits: &[u8], negative: bool) -> Option<i64> {
-    if digits.is_empty() {
-        return None;
-    }
-    let mut n = 0_i64;
-    let mut i = 0;
-    while i < digits.len() {
-        let byte = digits[i];
-        if byte < b'0' {
-            return None;
-        }
-        let digit = (byte - b'0') as i64;
-        if digit > 9 {
-            return None;
-        }
-        if n > i64::MAX / 10 || (n == i64::MAX / 10 && digit > i64::MAX % 10) {
-            n = i64::MAX;
-        } else {
-            n = n * 10 + digit;
-        }
-        i += 1;
-    }
-    Some(if negative { -n } else { n })
 }
 
 fn hex_integer_step(value: i64, byte: u8) -> Option<i64> {

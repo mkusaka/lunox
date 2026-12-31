@@ -5,26 +5,6 @@ verus! {
 #[repr(u8)]
 pub(crate) enum Wire { Loadk = 3, Loadkx = 4, Tbc = 55, Tailcall = 69, Return = 70, Return0 = 71, Return1 = 72, Tforprep = 75, Extraarg = 84 }
 
-    fn frame_size(current: u8, dest: usize) -> (out: Option<u8>)
-        ensures
-            out.is_some() == (dest < 255),
-            out.is_some() ==> out.unwrap() >= current && out.unwrap() > dest,
-            out.is_some() ==> out.unwrap() == current || out.unwrap() == dest+1,
-    {
-        // START RUST
-        let end = u8::try_from(dest).ok()?.checked_add(1)?;
-        Some(current.max(end))
-        // END RUST
-    }
-
-    fn short_constant(index: usize) -> (out: bool)
-        ensures out == (index <= 255),
-    {
-        // START RUST
-        u8::try_from(index).is_ok()
-        // END RUST
-    }
-
     const MAX_SHORT_STRING: usize = 40;
 
     pub(crate) fn can_emit_self(index: usize, len: usize) -> (out: bool)

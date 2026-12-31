@@ -8,6 +8,7 @@ use super::{Key, Lua, Rc, RefCell, Result, Slot, Value, Values, at, table_id, tr
 use crate::chunk::{Constant, Proto, Upvalue};
 use crate::kernels::constructor::list_key;
 use crate::kernels::metamethod_site::{concat_pair, metamethod_site};
+use crate::kernels::operands::{result_end, split_range};
 use crate::kernels::writer::blame_register;
 use crate::opcode::{Instruction, Opcode};
 
@@ -421,20 +422,6 @@ fn return_len(range: (usize, usize), registers: usize, spill: (usize, usize)) ->
     } else {
         None
     }
-}
-
-// Fixed results encode their arity plus one. Only an open consumer
-// consumes the top established by the preceding producer.
-fn result_end(top: &mut Option<usize>, start: usize, count: usize) -> Option<usize> {
-    if count == 0 {
-        top.take()
-    } else {
-        start.checked_add(count - 1)
-    }
-}
-
-fn split_range(end: usize, registers: usize) -> (usize, usize) {
-    (end.min(registers), end.saturating_sub(registers))
 }
 
 // These transitions are shared with the control-flow harnesses. A jump's

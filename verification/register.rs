@@ -1,7 +1,15 @@
 //! Forward simulation for a fragment of the Lua 5.5 register machine.
 //! The representation gives each register its own cell. Opaque values
 //! preserve identity across moves and constant loads.
+#![feature(proc_macro_hygiene)]
 use vstd::prelude::*;
+
+#[path = "../src/kernels/operands.rs"]
+mod kernels;
+pub(crate) use kernels::*;
+#[path = "../src/kernels/countdown.rs"]
+mod countdown_kernel;
+pub(crate) use countdown_kernel::*;
 
 verus! {
 type Result<T> = core::result::Result<T, ()>;
@@ -222,23 +230,6 @@ impl Instruction {
         }
     }
 }
-
-    pub(crate) fn branch_target(next: usize, offset: i64, code_len: usize) -> (out: Option<usize>)
-        ensures match out {
-            Some(pc) => pc == next + offset && pc < code_len,
-            None => next + offset < 0 || next + offset >= code_len,
-        },
-    {
-        // START RUST
-        let distance = usize::try_from(offset.abs_diff(0)).ok()?;
-        let pc = if offset < 0 {
-            next.checked_sub(distance)?
-        } else {
-            next.checked_add(distance)?
-        };
-        (pc < code_len).then_some(pc)
-        // END RUST
-    }
 
 // The primitive takes the integer fast path only. Each signed result
 // has the same residue as the mathematical operation.
@@ -479,31 +470,6 @@ spec fn countdown(x:i64, limit:i64, d:i64) -> Option<u64> {
     if (d > 0 && x > limit) || (d < 0 && x < limit) { None }
     else { Some((x.abs_diff(limit) as int / d.abs_diff(0) as int) as u64) }
 }
-
-    fn integer_remaining(start: i64, end: i64, delta: i64) -> (result: Option<u64>)
-        requires delta != 0,
-        ensures result == countdown(start,end,delta),
-    {
-        // START RUST
-        if (delta > 0 && start > end) || (delta < 0 && start < end) {
-            return None;
-        }
-        Some(start.abs_diff(end) / delta.abs_diff(0))
-        // END RUST
-    }
-
-    fn integer_next(count: u64, x: i64, delta: i64) -> (result: Option<(u64, i64)>)
-        ensures result == if count == 0 { None } else {
-            Some(((count-1) as u64,x.wrapping_add(delta)))
-        },
-    {
-        // START RUST
-        if count == 0 {
-            return None;
-        }
-        Some((count - 1, x.wrapping_add(delta)))
-        // END RUST
-    }
 
 // The residual counter in a register is a bit pattern, even when the
 // register viewed as an i64 is negative.
@@ -1140,36 +1106,6 @@ fn execute(r:&mut Frame, fuel:usize) -> (out:Result<()>)
     }
     Ok(())
 }
-
-// Fixed-result composition. The callee is already resolved and receives
-// exactly its fixed parameters. It shares no mutable state with the caller.
-    fn result_end(top: &mut Option<usize>, start: usize, count: usize) -> (out: Option<usize>)
-        ensures
-            count == 0 ==> out == *old(top) && final(top).is_none(),
-            count != 0 ==> *final(top) == *old(top) && match out {
-                Some(end) => end == start + count - 1,
-                None => start + count - 1 > usize::MAX,
-            },
-    {
-        // START RUST
-        if count == 0 {
-            top.take()
-        } else {
-            start.checked_add(count - 1)
-        }
-        // END RUST
-    }
-
-    fn split_range(end: usize, registers: usize) -> (out: (usize, usize))
-        ensures
-            out.0 <= registers, out.0 + out.1 == end,
-            end <= registers ==> out.1 == 0,
-            end > registers ==> out.0 == registers,
-    {
-        // START RUST
-        (end.min(registers), end.saturating_sub(registers))
-        // END RUST
-    }
 
 // A hidden-vararg frame relocates the callee and its live registers.
 // Its old fixed argument positions become nil, and the extras stay

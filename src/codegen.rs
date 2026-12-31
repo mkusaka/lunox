@@ -2,6 +2,7 @@
 //! Each expression owns its destination register and all higher temporaries.
 use crate::chunk::{Constant, MAX_SHORT_STRING, Proto, Upvalue};
 use crate::compiler::{Block, Expr, FunctionLines, Stmt};
+use crate::kernels::operands::{frame_size, short_constant};
 use crate::opcode::{Instruction, Opcode as Op};
 use std::collections::HashSet;
 
@@ -238,22 +239,10 @@ fn setlist_words_preserve_batch_and_offset() {
     }
 }
 
-// A register index has eight bits but 255 is reserved. The high-water
-// mark counts slots, so a frame may have size 255 and use register 254.
-fn frame_size(current: u8, dest: usize) -> Option<u8> {
-    let end = u8::try_from(dest).ok()?.checked_add(1)?;
-    Some(current.max(end))
-}
-
 // Fixed CALL and VARARG counts are one-based. Even a discarded tail
 // must execute, with C=1 rather than the open-results sentinel C=0.
 fn adjusted_arity(total: usize, prefix: usize) -> Option<usize> {
     total.saturating_sub(prefix).checked_add(1)
-}
-
-// Unlike registers, constant operands can use every eight-bit value.
-fn short_constant(index: usize) -> bool {
-    u8::try_from(index).is_ok()
 }
 
 pub(crate) fn can_emit_self(index: usize, len: usize) -> bool {

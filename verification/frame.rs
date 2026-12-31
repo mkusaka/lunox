@@ -1,18 +1,13 @@
 //! Frame arithmetic for fixed register ranges. Dynamic result lengths are
 //! checked separately by the VM. Kani covers the production Rust predicates.
+#![feature(proc_macro_hygiene)]
 use vstd::prelude::*;
 
-verus! {
-    // Mirror the short-circuit test in validate::register_span. Subtraction
-    // must be safe even when a malformed instruction supplies base > top.
-    fn register_span(base: usize, len: usize, top: usize) -> (fits: bool)
-        ensures fits == (base as int + len as int <= top as int),
-    {
-        // START RUST
-        base <= top && len <= top - base
-        // END RUST
-    }
+#[path = "../src/kernels/operands.rs"]
+mod kernels;
+pub(crate) use kernels::*;
 
+verus! {
     fn range_member(base: usize, len: usize, top: usize, index: usize) -> (reg: usize)
         requires
             base as int + len as int <= top as int,

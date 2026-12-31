@@ -1,7 +1,12 @@
 //! Open-list flow and selected control transfers. The projected decoder
 //! groups opcodes with identical behavior here into Other. Failures use
 //! static strings. No properties of string allocation are claimed.
+#![feature(proc_macro_hygiene)]
 use vstd::prelude::*;
+
+#[path = "../src/kernels/operands.rs"]
+mod kernels;
+pub(crate) use kernels::*;
 
 verus! {
 type Result<T> = core::result::Result<T, &'static str>;
@@ -430,23 +435,6 @@ proof fn consumer_range(code:Seq<u32>,i:int,n:nat)
     assert(linked(code,i));
 }
 
-    fn result_end(top: &mut Option<usize>, start: usize, count: usize) -> (out: Option<usize>)
-        ensures
-            count == 0 ==> out == *old(top) && final(top).is_none(),
-            count != 0 ==> *final(top) == *old(top) && match out {
-                Some(end) => end == start + count - 1,
-                None => start + count - 1 > usize::MAX,
-            },
-    {
-        // START RUST
-        if count == 0 {
-            top.take()
-        } else {
-            start.checked_add(count - 1)
-        }
-        // END RUST
-    }
-
     fn open_top(start: usize, results: usize) -> (out: Option<usize>)
         ensures
             out.is_some()==(start+results<=usize::MAX),
@@ -543,23 +531,6 @@ fn run_tops(code:&Vec<u32>,path:&Vec<(usize,usize)>)
 mod validate {
     pub(crate) use crate::branch_target;
 }
-
-    pub(crate) fn branch_target(next: usize, offset: i64, code_len: usize) -> (out: Option<usize>)
-        ensures match out {
-            Some(pc) => pc == next + offset && pc < code_len,
-            None => next + offset < 0 || next + offset >= code_len,
-        },
-    {
-        // START RUST
-        let distance = usize::try_from(offset.abs_diff(0)).ok()?;
-        let pc = if offset < 0 {
-            next.checked_sub(distance)?
-        } else {
-            next.checked_add(distance)?
-        };
-        (pc < code_len).then_some(pc)
-        // END RUST
-    }
 
     pub(crate) fn loop_matches(prep: Instruction, tail: Instruction, generic: bool) -> (out: bool)
         ensures
