@@ -77,11 +77,7 @@ pub(crate) fn publish(
         Ok((values, true)) => (State::Suspended(stack), Ok(values)),
         Ok((values, false)) => (State::Dead, Ok(values)),
         Err((error, kind)) => {
-            #[cfg(not(verus_keep_ghost))]
-            let kept = error.clone();
-            #[cfg(verus_keep_ghost)]
-            let kept = error;
-            (State::Failed(stack, kept, kind), Err(error))
+            (State::Failed(stack, error.clone(), kind), Err(error))
         }
     }
 }
