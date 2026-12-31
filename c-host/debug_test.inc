@@ -255,11 +255,128 @@ static void asynchronous_hooks(lua_State *L) {
     atomic_store(&interrupted, NULL);
 }
 
+static void held_watch(lua_State *L, int index) {
+    lua_getfield(L, LUA_REGISTRYINDEX, "held");
+    lua_pushvalue(L, index < 0 ? index - 1 : index);
+    lua_rawseti(L, -2, 1);
+    lua_pop(L, 1);
+}
+
+static int held_live(lua_State *L) {
+    lua_getfield(L, LUA_REGISTRYINDEX, "held");
+    int live = lua_rawgeti(L, -1, 1) != LUA_TNIL;
+    lua_pop(L, 2);
+    return live;
+}
+
+static int held_after(lua_State *L, int status, lua_KContext ctx) {
+    lua_Debug ar;
+    assert(status == LUA_YIELD && ctx == 3 && lua_getstack(L, 0, &ar));
+    assert(!strcmp(lua_getlocal(L, &ar, 1), "(C temporary)") && lua_tointeger(L, -1) == 7);
+    lua_pop(L, 1);
+    assert(!lua_getlocal(L, &ar, 2));
+    return 0;
+}
+
+// The fresh argument leaves the stack before the call suspends.
+static int held_call(lua_State *L) {
+    int protect = (int)lua_tointeger(L, lua_upvalueindex(1));
+    held_watch(L, 1);
+    lua_pushinteger(L, 7);
+    lua_replace(L, 1);
+    if (protect) lua_pcallk(L, 0, 0, 0, 3, held_after);
+    else lua_callk(L, 0, 0, 3, held_after);
+    return held_after(L, LUA_YIELD, 3);
+}
+
+// A to-be-closed slot that yields parks the frame during its return.
+static int held_close(lua_State *L) {
+    lua_createtable(L, 0, 0);
+    held_watch(L, -1);
+    lua_insert(L, 1);
+    lua_toclose(L, 2);
+    lua_pushliteral(L, "res");
+    return 1;
+}
+
+static int held_edited, held_returns;
+static void held_return(lua_State *L, lua_Debug *ar) {
+    assert(lua_getinfo(L, "f", ar));
+    lua_CFunction function = lua_tocfunction(L, -1);
+    lua_pop(L, 1);
+    if (function != held_close) return;
+    ++held_returns;
+    assert(lua_getlocal(L, ar, 1));
+    assert(lua_type(L, -1) == (held_edited ? LUA_TNIL : LUA_TTABLE));
+    lua_pop(L, 1);
+}
+
+static void held_allocate(lua_State *L) {
+    lua_gc(L, LUA_GCCOLLECT);
+    lua_gc(L, LUA_GCCOLLECT);
+    assert(!luaL_dostring(L, "local keep={} for i=1,200 do keep[i]={} end"));
+}
+
+// Values that only a parked C frame saw must not come back with it.
+static void held_frames(lua_State *L) {
+    const int top = lua_gettop(L);
+    lua_newtable(L);
+    lua_createtable(L, 0, 1);
+    lua_pushliteral(L, "v");
+    lua_setfield(L, -2, "__mode");
+    lua_setmetatable(L, -2);
+    lua_setfield(L, LUA_REGISTRYINDEX, "held");
+    for (int protect = 0; protect < 2; ++protect) {
+        lua_State *t = lua_newthread(L);
+        lua_pushinteger(t, protect);
+        lua_pushcclosure(t, held_call, 1);
+        lua_newtable(t);
+        assert(!luaL_dostring(t, "return function() coroutine.yield() end"));
+        int n = -1;
+        assert(lua_resume(t, L, 2, &n) == LUA_YIELD && !n);
+        held_allocate(L);
+        assert(!held_live(L));
+        assert(lua_resume(t, L, 0, &n) == LUA_OK && !n);
+        lua_pop(L, 1);
+    }
+    for (held_edited = 0; held_edited < 2; ++held_edited) {
+        lua_State *t = lua_newthread(L);
+        lua_pushcfunction(t, held_close);
+        assert(!luaL_dostring(t,
+            "return setmetatable({}, {__close=function() coroutine.yield() end})"));
+        lua_sethook(t, held_return, LUA_MASKRET, 0);
+        int n = -1;
+        assert(lua_resume(t, L, 1, &n) == LUA_YIELD && !n);
+        lua_Debug ar;
+        int level = 0;
+        for (;; ++level) {
+            assert(lua_getstack(t, level, &ar) && lua_getinfo(t, "f", &ar));
+            lua_CFunction function = lua_tocfunction(t, -1);
+            lua_pop(t, 1);
+            if (function == held_close) break;
+        }
+        if (held_edited) {
+            lua_pushnil(t);
+            assert(lua_setlocal(t, &ar, 1));
+        }
+        held_allocate(L);
+        assert(held_live(L) == !held_edited);
+        held_returns = 0;
+        assert(lua_resume(t, L, 0, &n) == LUA_OK && n == 1 && held_returns == 1);
+        assert(!strcmp(lua_tostring(t, -1), "res"));
+        lua_pop(L, 1);
+    }
+    lua_pushnil(L);
+    lua_setfield(L, LUA_REGISTRYINDEX, "held");
+    assert(lua_gettop(L) == top);
+}
+
 static void debug_test(lua_State *L) {
     asynchronous_hooks(L);
     hook_registers(L);
     hook_yields(L);
     suspended_debug(L);
+    held_frames(L);
     const int top=lua_gettop(L);
     lua_Debug ar;
     lua_pushcfunction(L,marked_slots);
