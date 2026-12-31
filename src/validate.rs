@@ -464,6 +464,50 @@ mod tests {
         }
     }
 
+    // The dispatch kernel reads in a different order than, or does not
+    // repeat the checks of, the arms it replaced for these four shapes.
+    // That is unobservable only while validation rejects them.
+    #[test]
+    fn rejects_the_shapes_the_dispatch_kernel_assumes_away() -> Result<()> {
+        let short = |code: u32, constants| {
+            let proto = Proto {
+                max_stack: 5,
+                code: vec![code, op("RETURN0", 0, 0, 0)?],
+                constants,
+                ..Proto::default()
+            };
+            Ok::<_, String>(validate(&proto).err())
+        };
+        for (code, constants, reason) in [
+            (
+                op("CONCAT", 0, 1, 0)?,
+                vec![],
+                "concatenation needs at least two values",
+            ),
+            (
+                op("SELF", 0, 0, 0)?,
+                vec![Constant::Int(1)],
+                "expected short string field name",
+            ),
+            (
+                op("CLOSE", 6, 0, 0)?,
+                vec![],
+                "CLOSE: register range exceeds frame",
+            ),
+            (
+                op("TFORCALL", 2, 0, 1)?,
+                vec![],
+                "TFORCALL: register range exceeds frame",
+            ),
+        ] {
+            assert_eq!(
+                short(code, constants)?.as_deref(),
+                Some(format!("instruction 0: {reason}").as_str())
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn validate_generated_functions() -> Result<()> {
         for source in [
