@@ -83,7 +83,7 @@ impl Lua {
 
     // A final call or vararg can extend the constructor beyond its
     // static array hint. SETLIST reserves the exact final size once.
-    pub(super) fn reserve_list(&mut self, id: usize, size: usize) -> Result<()> {
+    pub(crate) fn reserve_list(&mut self, id: usize, size: usize) -> Result<()> {
         self.prepare_growth(id, Growth::List(size))
     }
 

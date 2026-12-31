@@ -21,6 +21,7 @@ type Result<T> = std::result::Result<T, String>;
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     ensures completed(*old(r), *final(r), dest, value, out is Ok),
+        out is Ok ==> kept(*old(r), *final(r)),
 ))]
 pub(crate) fn complete(r: &mut Frame, dest: Destination, value: Value) -> Result<()> {
     match dest {
@@ -36,6 +37,8 @@ pub(crate) fn complete(r: &mut Frame, dest: Destination, value: Value) -> Result
 // current right edge of its shrinking run.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     ensures finished(old(vm).log@, *final(vm), *old(r), *final(r), operation, dest, pair, out),
+        parked(out, *final(r)),
+        out is Ok ==> kept(*old(r), *final(r)),
 ))]
 #[inline(always)]
 pub(crate) fn finish(
@@ -62,6 +65,8 @@ pub(crate) fn finish(
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires lookups(name), ins_ok(ins),
     ensures read_post(*old(vm), *final(vm), *old(r), *final(r), name, ins, out),
+        parked(out, *final(r)),
+        out is Ok ==> kept(*old(r), *final(r)),
 ))]
 #[inline(always)]
 fn read_index(vm: &mut Lua, r: &mut Frame, name: Opcode, ins: Instruction) -> Result<Option<Step>> {
@@ -104,6 +109,8 @@ fn read_index(vm: &mut Lua, r: &mut Frame, name: Opcode, ins: Instruction) -> Re
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     ensures write_post(*old(vm), *final(vm), *old(r), *final(r), name, ins, out),
+        parked(out, *final(r)),
+        out is Ok ==> kept(*old(r), *final(r)),
 ))]
 #[inline(always)]
 fn write_index(
@@ -132,6 +139,8 @@ fn write_index(
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     ensures unary_post(*old(vm), *final(vm), *old(r), *final(r), name, ins, out),
+        parked(out, *final(r)),
+        out is Ok ==> kept(*old(r), *final(r)),
 ))]
 #[inline(always)]
 fn unary(vm: &mut Lua, r: &mut Frame, name: Opcode, ins: Instruction) -> Result<Option<Step>> {
@@ -149,6 +158,8 @@ fn unary(vm: &mut Lua, r: &mut Frame, name: Opcode, ins: Instruction) -> Result<
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     ensures compare_post(*old(vm), *final(vm), *old(r), *final(r), name, ins, out),
+        parked(out, *final(r)),
+        out is Ok ==> kept(*old(r), *final(r)),
 ))]
 #[inline(always)]
 fn compare(vm: &mut Lua, r: &mut Frame, name: Opcode, ins: Instruction) -> Result<Option<Step>> {
@@ -172,6 +183,8 @@ fn compare(vm: &mut Lua, r: &mut Frame, name: Opcode, ins: Instruction) -> Resul
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires old(r).pc < usize::MAX,
     ensures math_post(*old(vm), *final(vm), *old(r), *final(r), name, ins, out),
+        parked(out, *final(r)),
+        out is Ok ==> kept(*old(r), *final(r)),
 ))]
 #[inline(always)]
 fn calculate(vm: &mut Lua, r: &mut Frame, name: Opcode, ins: Instruction) -> Result<Option<Step>> {
@@ -229,6 +242,8 @@ fn calculate(vm: &mut Lua, r: &mut Frame, name: Opcode, ins: Instruction) -> Res
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     ensures selected(old(vm).log@.push(Ev::Helper(helper, old(r).regs@)), answer(*old(vm)), *final(vm),
         *old(r), *final(r), Destination::Register(target), None, None, out),
+        parked(out, *final(r)),
+        out is Ok ==> kept(*old(r), *final(r)),
 ))]
 #[inline]
 pub(crate) fn retry_arithmetic(
@@ -246,6 +261,7 @@ pub(crate) fn retry_arithmetic(
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires start + 2 <= end <= 511, run_ok(*old(vm), start, end),
     ensures concat_post(*old(vm), *final(vm), *old(r), *final(r), start, end, out),
+        out is Ok ==> kept(*old(r), *final(r)), parked(out, *final(r)),
 ))]
 #[inline(always)]
 pub(crate) fn concat_step(
@@ -311,17 +327,7 @@ pub(crate) fn detach_registers(r: &mut Frame, from: usize) {
 // Lua sets top to the end of the arguments before resolving __call.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires 0 < old(r).pc, a <= 255, b <= 255,
-    ensures
-        final(vm).log@ == old(vm).log@.push(Ev::Expose((old(r).pc - 1) as usize, a)),
-        *final(r) == *old(r),
-        match got(old(r).regs@, a as int) {
-            Err(e) => out == Err::<(Value,usize),Error>(e),
-            Ok(c) => if !(c is Native) && !(c is Function) && old(vm).unit is Err {
-                out == Err::<(Value,usize),Error>(blamed(Blame::Uncallable(a), old(vm).unit->Err_0, old(r).pc))
-            } else {
-                out == Ok::<(Value,usize),Error>((c, if b == 0 { old(r).top } else { (a + b) as usize }))
-            },
-        },
+    ensures call_post(*old(vm), *final(vm), *old(r), *final(r), a, b, out),
 ))]
 #[inline(always)]
 pub(crate) fn begin_call(
@@ -348,7 +354,10 @@ pub(crate) fn begin_call(
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires ins_ok(ins), 0 < old(r).pc < 1_000_000_000,
     ensures step_post(*old(vm), *final(vm), *old(r), *final(r), name, ins, out),
+        parked(out, *final(r)),
+        out is Ok ==> kept(*old(r), *final(r)),
 ))]
+#[cfg_attr(verus_keep_ghost, verifier::rlimit(60))]
 #[inline(always)]
 pub(crate) fn execute(
     vm: &mut Lua,
@@ -485,4 +494,182 @@ pub(crate) fn execute(
         _ => return calculate(vm, r, name, ins),
     }
     Ok(None)
+}
+
+// SETLIST stores the stack values above A into the table in it, in order.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires ins_ok(ins), 0 < old(r).pc < 1_000_000_000,
+    ensures list_post(*old(vm), *final(vm), *old(r), *final(r), ins, out),
+        out is Ok ==> kept(*old(r), *final(r)),
+))]
+#[cfg_attr(verus_keep_ghost, verifier::loop_isolation(false))]
+#[cfg_attr(verus_keep_ghost, verifier::rlimit(100))]
+#[inline(always)]
+pub(crate) fn set_list(vm: &mut Lua, r: &mut Frame, ins: Instruction) -> Result<()> {
+    let a = ins.a();
+    let id = vm.list_target(r.read(a)?)?;
+    let extra = if ins.k() { r.extra()? } else { 0 };
+    let Some(base) = ins.table_offset(extra) else {
+        return Err(vm.table_overflow());
+    };
+    let end = if ins.vb() == 0 {
+        r.end(a + 1, 0)?
+    } else {
+        a + 1 + ins.vb()
+    };
+    let values = r.range(a + 1, end)?;
+    if !values.is_empty() {
+        let Some(size) = base.checked_add(values.len()) else {
+            return Err(vm.table_overflow());
+        };
+        vm.reserve_list(id, size)?;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost start = vm.log@; let ghost held = *r; }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= values.len(), vm.log@ == stores(start, id, base, values@, i as int),
+            *vm == (Lua { log: vm.log, ..*old(vm) }), *r == held,
+            forall |j: int| 0 <= j < i ==> !stops(*old(vm), j),
+        decreases values.len() - i,
+    ))]
+    while i < values.len() {
+        vm.list_set(id, base, i, values[i].clone())?;
+        i += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        if old(vm).list_stop is Some && old(vm).list_stop->0 < values.len() {
+            assert(stops(*old(vm), old(vm).list_stop->0 as int));
+        }
+    }
+    Ok(())
+}
+
+// CALL and TAILCALL: resolve the callee, hand it the arguments and park the
+// destination. Ok(None) continues in this frame.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires 0 < old(r).pc < 1_000_000_000, a <= 255, b <= 255, c <= 255,
+        name == Opcode::Call || name == Opcode::Tailcall,
+    ensures transfer_post(*old(vm), *final(vm), *old(r), *final(r), name, a, b, c, out),
+        out is Ok ==> kept(*old(r), *final(r)),
+))]
+// The kernels verify under edition 2021, which has no let chains.
+#[allow(clippy::collapsible_if)]
+#[inline(always)]
+pub(crate) fn call(
+    vm: &mut Lua,
+    r: &mut Frame,
+    name: Opcode,
+    a: usize,
+    b: usize,
+    c: usize,
+) -> Result<Option<Step>> {
+    let (callee, end) = begin_call(vm, r, a, b)?;
+    // An open scalar spill lies above every fixed register. A pure select
+    // needs only its count or a borrowed suffix; leave the registers and
+    // remaining spill visible to hooks.
+    if name == Opcode::Call && b == 0 && vm.is_select(&callee) {
+        if let Some(values) = r.select_open(vm, a, end)? {
+            r.clip_spill(end);
+            r.store_owned(a, c, values)?;
+            r.refresh(vm);
+            return Ok(None);
+        }
+    }
+    let argv = r.transfer_range(a + 1, end, false)?;
+    // CALL sets the stack top.
+    r.clip_spill(end);
+    if !vm.untouched(&callee, &argv) {
+        r.clear_dead(end);
+    }
+    if name == Opcode::Tailcall {
+        if !r.closers_empty() {
+            return Err(vm.pending_tail_close());
+        }
+        // A native tail callee returns through the trailing open RETURN.
+        // Its caller stays inspectable across a yield and receives a
+        // normal return hook.
+        if vm.tail_keeps_caller(&callee) && r.tail_returns(a)? {
+            r.suspension.waiting = Some(Destination::Results(a, 0));
+            return Ok(Some(Step::Call(callee, argv, None)));
+        }
+        // Drop this frame before the shared dispatcher enters its
+        // successor. Captured registers retain their slots.
+        return Ok(Some(Step::End(ByteExit::TailCall(callee, argv))));
+    }
+    r.suspension.waiting = Some(Destination::Results(a, c));
+    Ok(Some(Step::Call(callee, argv, None)))
+}
+
+// RETURN. With pending close methods the frame stays and only records the
+// result window; Ok(None) then runs them.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires a <= 255, b <= 255,
+    ensures return_post(*old(vm), *final(vm), *old(r), *final(r), a, b, out),
+        out is Ok ==> kept(*old(r), *final(r)),
+))]
+#[inline(always)]
+pub(crate) fn return_values(
+    vm: &mut Lua,
+    r: &mut Frame,
+    a: usize,
+    b: usize,
+) -> Result<Option<Step>> {
+    let end = r.end(a, b)?;
+    if r.closers_empty() {
+        let values = r.transfer_range(a, end, true)?;
+        return Ok(Some(Step::End(ByteExit::Return(values))));
+    }
+    let count = r.pending(a, end)?;
+    // luaF_close closes upvalues before running the first handler.
+    r.detach_captured()?;
+    vm.start_return(r, count)?;
+    Ok(None)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires ins_ok(ins),
+    ensures vararg_post(*old(vm), *final(vm), *old(r), *final(r), ins, out),
+        out is Ok ==> kept(*old(r), *final(r)),
+))]
+#[inline(always)]
+pub(crate) fn vararg(vm: &mut Lua, r: &mut Frame, ins: Instruction) -> Result<()> {
+    let (a, b, c) = (ins.a(), ins.b(), ins.c());
+    if !ins.k() {
+        if !r.variadic() {
+            return Err(vm.missing_varargs());
+        }
+        r.store_varargs(a, c)?;
+    } else {
+        let table = r.read(b)?;
+        let values = match vm.expand_varargs(table, c.checked_sub(1), r.size()) {
+            Ok(values) => values,
+            Err(err) => return Err(vm.instruction_error(r, err)),
+        };
+        r.store_owned(a, c, values)?;
+    }
+    if c == 0 {
+        r.refresh(vm);
+    }
+    Ok(())
+}
+
+// A named vararg table takes over the extra arguments.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures prep_post(*old(vm), *final(vm), *old(r), *final(r), out),
+        out is Ok ==> kept(*old(r), *final(r)),
+))]
+#[inline(always)]
+pub(crate) fn vararg_prep(vm: &mut Lua, r: &mut Frame) -> Result<()> {
+    if r.vatab() {
+        let value = match vm.hook_vararg() {
+            Some(value) => value,
+            None => vm.pack_varargs(r)?,
+        };
+        r.write(r.fixed(), value)?;
+        // Drop the original list only after packing succeeds.
+        r.drop_varargs();
+    }
+    Ok(())
 }

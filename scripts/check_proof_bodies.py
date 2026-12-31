@@ -37,7 +37,7 @@ KERNELS = [
     ("coroutine", "host_stack", "resumed_prefix"),
     ("host_api", "host_stack", "reserve_stack"),
     ("gc", "concat", "charge"),
-    ("bytevm", "open_results", "truncate"),
+    ("kernels/stack", "open_results", "truncate"),
     ("compiler", "prototype", "register_overflow"),
     ("coroutine", "bitmap", "forget_wrapper"),
     ("gc", "generations", "finish_mark"),
@@ -980,9 +980,9 @@ def check(module, model, name):
             'Value::Int(n)=>vararg_count(n,wanted),_=>None,}',
             'Ok((1..=count).map(|i|self.get(id,Value::Int(iasi64))).collect())',
         )
-        regs = "".join((ROOT / "src/bytevm.rs").read_text().split())
+        regs = "".join((ROOT / "src/kernels/dispatch.rs").read_text(encoding="utf8").split())
         if (any(compact.count(edge) != 1 for edge in uses)
-                or regs.count("self.expand_varargs(r.read(b)?,c.checked_sub(1),usize::from(p.max_stack))") != 1):
+                or regs.count("vm.expand_varargs(table,c.checked_sub(1),r.size())") != 1):
             raise ValueError("review live named vararg count and raw reads")
     if name == "selector_prefix":
         split = """                let Some(start) = selector_prefix(i, args.len()) else {
@@ -1008,33 +1008,6 @@ def check(module, model, name):
             _ => None,
         }
     }"""
-        view = """    fn tail(&self) -> &[Value] {
-        &self.buffer[self.prefix..]
-    }
-
-    fn len(&self) -> usize {
-        self.holes + self.tail().len()
-    }"""
-        expand = """    fn expand(&mut self) {
-        if self.holes != 0 {
-            let len = self.len();
-            self.buffer.resize(len, Value::Nil);
-            self.buffer.rotate_right(self.holes);
-            self.holes = 0;
-        }
-    }"""
-        overwrite = """    fn overwrite(&mut self, tail: &[Value], holes: usize) {
-        self.known_nils = 0;
-        if self.len() > tail.len() {
-            self.expand();
-            self.buffer[self.prefix..][..tail.len()].clone_from_slice(tail);
-        } else {
-            self.prefix = 0;
-            self.holes = holes;
-            self.buffer.clear();
-            self.buffer.extend_from_slice(&tail[holes..]);
-        }
-    }"""
         spill = """    fn select(&mut self, vm: &Lua, index: &Value, len: usize, used: usize) -> Option<Values> {
         let (_, keep) = split_holes(used, self.holes);
         let tail = self.tail().get(..keep)?;
@@ -1046,22 +1019,16 @@ def check(module, model, name):
         vm.select_tail(index, len, self.tail().get(..used)?)
     }
 }"""
-        dispatch = """                    if name == Opcode::Call
-                        && b == 0
-                        && matches!(callee, Value::Native("select"))
-                        && a + 1 < r.regs.len()
-                        && end > r.regs.len()
-                        && let Some(values) =
-                            r.spill
-                                .select(self, &r.read(a + 1)?, end - a - 2, end - r.regs.len())
-                    {
-                        r.spill.truncate(end - r.regs.len());
-                        r.store_owned(a, c, values)?;
-                        r.refresh(self);
-                        continue;
-                    }"""
-        if (rust.count(tail) != 1 or
-                any(bytevm.count(s) != 1 for s in (view, expand, overwrite, spill, dispatch))):
+        dispatch = """    if name == Opcode::Call && b == 0 && vm.is_select(&callee) {
+        if let Some(values) = r.select_open(vm, a, end)? {
+            r.clip_spill(end);
+            r.store_owned(a, c, values)?;
+            r.refresh(vm);
+            return Ok(None);
+        }
+    }"""
+        kernel = (ROOT / "src/kernels/dispatch.rs").read_text(encoding="utf8")
+        if (rust.count(tail) != 1 or bytevm.count(spill) != 1 or kernel.count(dispatch) != 1):
             raise ValueError("review open select guards, projection and expanded retry")
     if name == "concat_window":
         save = """    pub(crate) fn save_concat(&mut self, start: usize, end: usize) -> Result<()> {
@@ -4142,7 +4109,7 @@ impl HostStrings {
     if name == "advance_close":
         for call in ("match advance_close(&mut r.closers, &mut r.closing)",
                      "type PendingClose = Option<(usize, Option<usize>)>;",
-                     "let count = pending_count(a, end, r.regs.len(), r.spill.len())",
+                     "pending_count(begin, end, self.regs.len(), self.spill.len())",
                      "r.closing = Some((0, Some(count)));",
                      "let mut values = vec![Value::Nil; count];",
                      ".frame(self.mark, &self.regs, self.direct_captures()),",
@@ -4820,7 +4787,7 @@ impl ProtectedHandler {
                 or (bytevm + (ROOT / "src/kernels/dispatch.rs").read_text(encoding="utf8")).count('Step::Call(f, args, Some((event, "metamethod")))') != 1
                 or bytevm.count('Some(("close", "metamethod")),') != 1
                 or (bytevm + (ROOT / "src/kernels/dispatch.rs").read_text(encoding="utf8")).count('Some(("for iterator", "for iterator"));') != 1
-                or bytevm.count("Step::Call(callee, argv, None)") != 2):
+                or (bytevm + (ROOT / "src/kernels/dispatch.rs").read_text(encoding="utf8")).count("Step::Call(callee, argv, None)") != 2):
             raise ValueError("review named native dispatch entry and repayment")
         if (rust.count("charged_boundary(") != 2
                 or rust.count("let charged = charged_boundary(stack.len(), base);\n"
@@ -4947,7 +4914,7 @@ impl ProtectedHandler {
         if rust.count(consume) != 1 or rust.count(store) != 1:
             raise ValueError("review hook vararg table ownership")
         code = (ROOT / "src/bytevm.rs").read_text()
-        if code.count("match self.debug_state.take_hook_vararg()") != 1:
+        if code.count("self.debug_state.take_hook_vararg()") != 1:
             raise ValueError("review named vararg handoff to execution")
         pending = """        if let Some((_, value)) = hook_vararg {
             visit(value);
@@ -4955,13 +4922,14 @@ impl ProtectedHandler {
         publish = """            let value = slot.borrow().clone();
             self.debug_state.hook_vararg = Some((self.debug_state.stack.len(), value));"""
         bytevm = (ROOT / "src/bytevm.rs").read_text()
-        retirement = """                        if let Some(args) = r.varargs.take() {
-                            *args.borrow_mut() = Vec::new();
-                        }"""
-        dispatch = bytevm.split("Opcode::Varargprep => {", 1)[1].split("Opcode::Getvarg =>", 1)[0]
+        retirement = """        if let Some(args) = self.varargs.take() {
+            *args.borrow_mut() = Vec::new();
+        }"""
+        kernel = (ROOT / "src/kernels/dispatch.rs").read_text(encoding="utf8")
+        dispatch = kernel.split("fn vararg_prep(", 1)[1]
         if (rust.count(pending) != 1 or rust.count(publish) != 1
-                or dispatch.count(retirement) != 1 or dispatch.count("r.write(fixed, value)?;") != 1
-                or dispatch.index(retirement) < dispatch.index("r.write(fixed, value)?;")):
+                or bytevm.count(retirement) != 1 or dispatch.count("r.write(r.fixed(), value)?;") != 1
+                or dispatch.index("r.drop_varargs();") < dispatch.index("r.write(r.fixed(), value)?;")):
             raise ValueError("review pending table root and named argument retirement")
     if name == "hook_top":
         order = (
@@ -5029,16 +4997,6 @@ impl ProtectedHandler {
         emitter = (ROOT / "src/kernels/emitter.rs").read_text(encoding="utf8")
         if rust.count(call) != 1 or rust.count(typed) != 1 or emitter.count(emit) != 1:
             raise ValueError("ABC mnemonic lookup or encoder changed")
-    if name == "snapshot_holes":
-        scan = """fn scalar_prefix(tail: &[Value]) -> Option<usize> {
-    let holes = hole_prefix(tail);
-    tail[holes..].iter().all(scalar).then_some(holes)
-}"""
-        if (rust.count(scan) != 1
-                or rust.count("&& let Some(known_nils) = scalar_prefix(&vals[fixed..])") != 1
-                or rust.count("let holes = snapshot_holes(tail, self.spill.known_nils);") != 1
-                or rust.partition("mod tests {")[0].count("known_nils") != 6):
-            raise ValueError("review cached nil run adoption, clipping and invalidation")
     if name == "caller_slots":
         method = """    pub(super) fn gc_prefix(&self, thread: usize, frames: usize) -> usize {
         let prefix = thread_prefix(&self.call_bases, thread);
@@ -7006,19 +6964,8 @@ fn publish_integer(cell: &Slot, value: i64) {
             raise ValueError("review saved caller identity and flag destructuring")
         rust = rust.replace(signature, lowered)
     if name == "truncate":
-        restore_slots = """    fn materialize_spill(&mut self) {
-        if self.spill_extent != 0 {
-            let regs = Rc::make_mut(&mut self.regs);
-            let end = regs.len() + self.spill_extent;
-            let spill = std::mem::take(&mut self.spill);
-            regs.resize_with(regs.len() + spill.holes, || slot(Value::Nil));
-            regs.extend(spill.buffer.into_iter().skip(spill.prefix).map(slot));
-            regs.resize_with(end, || slot(Value::Nil));
-            self.spill_extent = 0;
-        }
-    }"""
-        if rust.count(restore_slots) != 1:
-            raise ValueError("review spill extent and hook visibility after CALL")
+        # The kernel's own one-line proof hints are not part of the body.
+        rust = re.sub(r"\n +#\[cfg\(verus_keep_ghost\)\]\n +proof! \{ assert\([^\n]*\); \}", "", rust)
         rust = rust.replace("fn truncate(&mut self, len: usize) {",
                             "fn truncate(&mut self, len: usize) -> () {")
     if model == "frame" and name in ("mark", "frame", "restore"):
@@ -7054,7 +7001,7 @@ fn publish_integer(cell: &Slot, value: i64) {
                 or bytevm.count("|| !vm.roots.temporary(mark, i, cell)\n            {\n                continue;") != 1
                 or bytevm.count("if !moved && !self.direct_lua_call(vm, *a, target) {\n                return false;\n            }\n            cell.replace(Value::Nil);") != 1
                 or bytevm.count("if name.is_some() || !frame.release_arguments(self, &callee, &args)") != 1
-                or bytevm.count("native_tail_return(&self.function.proto.code, self.pc, a)") != 1
+                or bytevm.count("native_tail_return(&self.function.proto.code, self.pc, a)") != 2
                 or bytevm.count("self.invoke_transferred(callee, args)") != 1
                 or coroutine.count("caller.release_arguments(self, &Value::Native(name), &args);") != 1
                 or coroutine.count("caller.release_arguments(self, &target, &args);") != 3

@@ -389,7 +389,8 @@ fn conditional_successors_never_dispatch_an_extraarg() {
 // Count zero is a valid runtime result and not the missing-top sentinel.
 #[kani::proof]
 fn open_call_chain_passes_each_exact_top_once() {
-    use super::{fetch_word, open_top};
+    use super::fetch_word;
+    use crate::kernels::operands::open_top;
     use crate::validate::advance_top;
     let a = kani::any::<u8>();
     let b = kani::any::<u8>();
