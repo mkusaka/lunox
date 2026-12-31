@@ -2,7 +2,7 @@
 #[cfg(verus_keep_ghost)]
 use super::*;
 #[cfg(not(verus_keep_ghost))]
-use crate::collectable::{Collectable, Marks, Rows};
+use crate::collectable::{Collectable, Finalizing, Marks, Rows};
 #[cfg(not(verus_keep_ghost))]
 use crate::kernels::edges::{Object, Target, endpoint_live, entry_edges};
 #[cfg(not(verus_keep_ghost))]
@@ -583,6 +583,66 @@ pub(crate) fn sweep_list_sparse(
         }
         i += 1;
     }
+}
+
+/// Runs one batch from the back, which is reverse registration order. An
+/// interrupted batch leaves its rest deferred. The rest is returned only
+/// when an exit request drops it.
+#[allow(clippy::while_let_loop)]
+#[cfg_attr(verus_keep_ghost, verus_spec(rest =>
+    ensures
+        rest@.len()>0 ==> final(vm).exiting(),
+        exists |n:int,added:Seq<usize>|
+            #[trigger] batch_ran(old(vm),final(vm),pending@,rest@,n,added),
+))]
+pub(crate) fn run_batch<F: Finalizing>(vm: &mut F, mut pending: Vec<usize>) -> Vec<usize> {
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        let ghost all = pending@;
+        let ghost first = *vm;
+        let ghost mut n: int = all.len() as int;
+        let ghost mut added = Seq::<usize>::empty();
+        let ghost mut deferred = false;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! { batch_start(&first,all); }
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            0<=n<=all.len(), vm.calls()==first.calls()+all.skip(n).reverse(),
+            !deferred ==> pending@==all.take(n) && vm.waiting()==added+first.waiting(),
+            deferred ==> pending@.len()==0 && vm.waiting()==added+first.waiting()+all.take(n),
+        ensures pending@.len()>0 ==> vm.exiting() && !deferred,
+        decreases pending.len(),
+    ))]
+    loop {
+        let Some(id) = pending.pop() else {
+            break;
+        };
+        #[cfg(verus_keep_ghost)]
+        proof_decl! {
+            let ghost before = *vm;
+        }
+        let stop = vm.run_finalizer(id);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            batch_step(&first,&before,vm,all,n,id);
+            let nested = choose |a:Seq<usize>| vm.waiting()==a+before.waiting();
+            assert(nested+(added+first.waiting()) =~= (nested+added)+first.waiting());
+            added = nested+added;
+            n = n-1;
+        }
+        if stop {
+            break;
+        }
+        if vm.interrupted() {
+            vm.defer_batch(&mut pending);
+            #[cfg(verus_keep_ghost)]
+            proof! { deferred = true; }
+        }
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(batch_ran(&first,vm,all,pending@,n,added)); }
+    pending
 }
 
 /// Whether an entry of a weak table stays.

@@ -2976,13 +2976,10 @@ impl HostStrings {
         let failed_at = self.debug_state.failed_at.take();
         let overflow_site = self.debug_state.overflow_site.take();
         let busy = begin_finalization(&mut self.finalizers.busy, &mut self.debug_state.busy);
-        let mut exit = None;
         let mark = self.roots.mark();
         self.debug_state.add_guards(1);
         self.finalizers.interrupted = false;
-        let mut pending = pending;
-        while let Some(id) = pending.pop() {
-            self.finalizers.set_registered(id, false);"""
+        let mut batch = Batch {"""
         restored = """        self.finalizers.busy = false;
         self.pending_error = original;
         self.debug_state.failed = failed;

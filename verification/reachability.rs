@@ -441,6 +441,63 @@ proof fn victims_exact(tables:usize,excluded:Set<Object>,n:int)
     }
 }
 
+trait Finalizing {
+    // Registrations whose finalizer was started, oldest first.
+    spec fn calls(&self) -> Seq<usize>;
+    // The deferred batches. The next batch is taken from the back.
+    spec fn waiting(&self) -> Seq<usize>;
+    spec fn exiting(&self) -> bool;
+    // A collection inside the handler can only add newer batches in front.
+    fn run_finalizer(&mut self,id:usize) -> (stop:bool)
+        ensures
+            final(self).calls()==old(self).calls().push(id),
+            exists |added:Seq<usize>| final(self).waiting()==added+old(self).waiting(),
+            stop ==> final(self).exiting();
+    fn interrupted(&self) -> bool;
+    fn defer_batch(&mut self,rest:&mut Vec<usize>)
+        ensures
+            final(self).calls()==old(self).calls(),
+            final(self).waiting()==old(self).waiting()+old(rest)@,
+            final(rest)@.len()==0;
+}
+
+// pending[n..] ran once each, from the back. pending[..n] is returned or
+// sits at the back of the deferred batches, where it runs next.
+spec fn batch_ran<F:Finalizing>(before:&F,after:&F,pending:Seq<usize>,rest:Seq<usize>,
+                                n:int,added:Seq<usize>) -> bool {
+    &&& 0<=n<=pending.len()
+    &&& after.calls()==before.calls()+pending.skip(n).reverse()
+    &&& (rest==pending.take(n) && after.waiting()==added+before.waiting())
+        || (rest.len()==0 && after.waiting()==added+before.waiting()+pending.take(n))
+}
+
+proof fn batch_start<F:Finalizing>(first:&F,all:Seq<usize>)
+    ensures
+        first.calls()+all.skip(all.len() as int).reverse()==first.calls(),
+        all.take(all.len() as int)==all,
+        Seq::<usize>::empty()+first.waiting()==first.waiting(),
+{
+    assert(all.skip(all.len() as int).reverse() =~= Seq::<usize>::empty());
+    assert(first.calls()+Seq::<usize>::empty() =~= first.calls());
+    assert(all.take(all.len() as int) =~= all);
+    assert(Seq::<usize>::empty()+first.waiting() =~= first.waiting());
+}
+
+proof fn batch_step<F:Finalizing>(first:&F,before:&F,after:&F,all:Seq<usize>,n:int,id:usize)
+    requires
+        0<n<=all.len(), id==all[n-1],
+        before.calls()==first.calls()+all.skip(n).reverse(),
+        after.calls()==before.calls().push(id),
+    ensures
+        after.calls()==first.calls()+all.skip(n-1).reverse(),
+        all.take(n).drop_last()==all.take(n-1),
+{
+    assert(all.skip(n-1).reverse() =~= all.skip(n).reverse().push(id));
+    assert((first.calls()+all.skip(n).reverse()).push(id)
+        =~= first.calls()+all.skip(n).reverse().push(id));
+    assert(all.take(n).drop_last() =~= all.take(n-1));
+}
+
 proof fn split_start(ids:Seq<usize>,marked:Set<Object>)
     ensures
         split(ids.take(0),marked,true)==Seq::<usize>::empty(),

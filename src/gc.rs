@@ -1,6 +1,6 @@
 //! Atomic graph tracing and incremental sweep from live VM roots.
 use super::{Key, Lua, Slot, TableSlot, Value};
-use crate::collectable::{Collectable, Marks, Rows};
+use crate::collectable::{Collectable, Finalizing, Marks, Rows};
 #[cfg(any(feature = "c-host", test))]
 use crate::kernels::bitmap::all_sweeps;
 #[cfg(any(feature = "c-host", kani))]
@@ -23,12 +23,63 @@ use crate::kernels::host_budget::{callback_starts, sweep_batches, sweep_pause};
 #[cfg(test)]
 use crate::kernels::queue::pop_mark;
 use crate::kernels::reachability::{
-    Lane, admit_rows, collect, propagate, seed, survives, sweep_list_dense, sweep_list_sparse,
+    Lane, admit_rows, collect, propagate, run_batch, seed, survives, sweep_list_dense,
+    sweep_list_sparse,
 };
 use crate::kernels::string_batch::{charge_count, percent_ceiling, step_quota};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
+
+struct Batch<'a> {
+    lua: &'a mut Lua,
+    mark: Mark,
+    exit: Option<super::ExitRequest>,
+}
+
+impl Finalizing for Batch<'_> {
+    fn run_finalizer(&mut self, id: usize) -> bool {
+        let lua = &mut *self.lua;
+        lua.finalizers.set_registered(id, false);
+        let object = if id == lua.stdout_id
+            || lua.readers.is_userdata(id)
+            || lua.test_userdata_len(id).is_some()
+        {
+            Value::Userdata(id)
+        } else {
+            Value::Table(id)
+        };
+        let Some(handler) = lua.metamethod(&object, "__gc") else {
+            return false;
+        };
+        // A failed finalizer does not abort the next one or replace
+        // an exception already in flight.
+        if let Err(error) = lua.call_named(handler, vec![object], Some(("__gc", "metamethod"))) {
+            if let Some(request) = lua.take_exit_request() {
+                // Finish the current snapshot, never recursively close
+                // the VM or run new finalizers registered during close.
+                self.exit = Some(request);
+            } else {
+                lua.warn_finalizer(&error);
+            }
+        }
+        lua.pending_error = None;
+        lua.roots.restore(self.mark);
+        let stop = self.exit.is_some_and(|request| !request.close);
+        if stop {
+            lua.finalizers.interrupted = false;
+        }
+        stop
+    }
+
+    fn interrupted(&self) -> bool {
+        self.lua.finalizers.interrupted
+    }
+
+    fn defer_batch(&mut self, rest: &mut Vec<usize>) {
+        self.lua.finalizers.deferred.append(rest);
+    }
+}
 
 struct SetMarks(std::collections::btree_set::IntoIter<Object>);
 
@@ -1257,46 +1308,16 @@ impl Lua {
         let failed_at = self.debug_state.failed_at.take();
         let overflow_site = self.debug_state.overflow_site.take();
         let busy = begin_finalization(&mut self.finalizers.busy, &mut self.debug_state.busy);
-        let mut exit = None;
         let mark = self.roots.mark();
         self.debug_state.add_guards(1);
         self.finalizers.interrupted = false;
-        let mut pending = pending;
-        while let Some(id) = pending.pop() {
-            self.finalizers.set_registered(id, false);
-            let object = if id == self.stdout_id
-                || self.readers.is_userdata(id)
-                || self.test_userdata_len(id).is_some()
-            {
-                Value::Userdata(id)
-            } else {
-                Value::Table(id)
-            };
-            if let Some(handler) = self.metamethod(&object, "__gc") {
-                // A failed finalizer does not abort the next one or replace
-                // an exception already in flight.
-                if let Err(error) =
-                    self.call_named(handler, vec![object], Some(("__gc", "metamethod")))
-                {
-                    if let Some(request) = self.take_exit_request() {
-                        // Finish the current snapshot, never recursively close
-                        // the VM or run new finalizers registered during close.
-                        exit = Some(request);
-                    } else {
-                        self.warn_finalizer(&error);
-                    }
-                }
-                self.pending_error = None;
-                self.roots.restore(mark);
-                if exit.is_some_and(|request| !request.close) {
-                    self.finalizers.interrupted = false;
-                    break;
-                }
-            }
-            if self.finalizers.interrupted {
-                self.finalizers.deferred.append(&mut pending);
-            }
-        }
+        let mut batch = Batch {
+            lua: self,
+            mark,
+            exit: None,
+        };
+        run_batch(&mut batch, pending);
+        let exit = batch.exit;
         self.debug_state.drop_guard();
         self.exit_request = exit.or(self.exit_request);
         self.debug_state.busy = busy;

@@ -13,6 +13,15 @@ pub(crate) trait Marks {
     fn next_mark(&mut self) -> Option<Object>;
 }
 
+/// The VM as one finalizer batch drives it.
+pub(crate) trait Finalizing {
+    /// Runs the `__gc` of one registration. True when an exit request ends
+    /// the batch here.
+    fn run_finalizer(&mut self, id: usize) -> bool;
+    fn interrupted(&self) -> bool;
+    fn defer_batch(&mut self, rest: &mut Vec<usize>);
+}
+
 /// The heap as the collector reads it. verification/reachability.rs gives
 /// each method a contract over one graph and assumes it of src/gc.rs.
 pub(crate) trait Collectable {

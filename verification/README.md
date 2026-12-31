@@ -5122,5 +5122,15 @@ model of slicing and allocation in `verification/bitmap.rs`
 Assumed: the work list is empty when a mark starts, the free lists and the
 marks lie inside the arenas and `next_mark` yields each mark.
 
-The theorem does not cover the order in which `finalize` calls a batch, maintenance of the generational age sets or
+`finalize` calls its batch through `run_batch`. The registrations run
+from the back of the batch, which is reverse registration order, once
+each. A handler's error does not reach the kernel, so it can neither repeat
+nor drop an entry. An interrupted batch puts the entries it did not start
+at the back of the deferred batches, where they run next, and only an exit
+request returns them unrun. A batch refused before it starts is stored whole
+by `finalize`, after `combine_finalizers`; that assignment is pinned, not
+proved. Assumed of `Finalizing`: a collection inside a handler only adds
+batches in front of the deferred ones.
+
+The theorem does not cover maintenance of the generational age sets or
 allocation refusal during table growth.
