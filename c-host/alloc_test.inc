@@ -5529,6 +5529,307 @@ static void check_mixed_peer_limit(lua_State *L) {
     }
 }
 
+static lua_CFunction probe_callback, probe_direct;
+
+static const char *depth_reader(lua_State *L,void *ud,size_t *len) {
+    (void)ud;
+    int top=lua_gettop(L);
+    probe_callback(L);
+    lua_settop(L,top);
+    *len=0;
+    return NULL;
+}
+
+static int depth_writer(lua_State *L,const void *p,size_t len,void *ud) {
+    (void)p;(void)len;(void)ud;
+    int top=lua_gettop(L);
+    int stop=probe_callback(L);
+    lua_settop(L,top);
+    return stop;
+}
+
+static void depth_warn(void *ud,const char *message,int more) {
+    lua_State *L=ud;
+    if (more || strcmp(message,"test")) return;
+    int top=lua_gettop(L);
+    probe_callback(L);
+    lua_settop(L,top);
+}
+
+static void depth_hook(lua_State *L,lua_Debug *ar) {
+    (void)ar;
+    int top=lua_gettop(L);
+    probe_direct(L);
+    lua_settop(L,top);
+}
+
+static int depth_host(lua_State *L) {
+    const char *op=luaL_checkstring(L,1);
+    if (!strcmp(op,"get")) lua_getfield(L,2,"x");
+    else if (!strcmp(op,"set")) {
+        lua_pushinteger(L,1);
+        lua_setfield(L,2,"x");
+    } else if (!strcmp(op,"arith")) lua_arith(L,LUA_OPADD);
+    else if (!strcmp(op,"compare")) lua_compare(L,2,2,LUA_OPLT);
+    else if (!strcmp(op,"len")) lua_len(L,2);
+    else if (!strcmp(op,"concat")) lua_concat(L,2);
+    else if (!strcmp(op,"close")) {
+        lua_toclose(L,2);
+        lua_closeslot(L,2);
+    } else if (!strcmp(op,"reader")) {
+        if (lua_load(L,depth_reader,NULL,"=depth-reader","t")!=LUA_OK) return lua_error(L);
+    } else if (!strcmp(op,"writer")) lua_dump(L,depth_writer,NULL,0);
+    else if (!strcmp(op,"hook")) {
+        lua_sethook(L,depth_hook,LUA_MASKCALL,0);
+        lua_call(L,0,0);
+    } else abort();
+    return 0;
+}
+
+/* Each repeating row calls mixed_peer, which reenters Lua through
+ * lua_call. Hooks and finalizers suppress nested dispatch of their own
+ * kind, so they enter the direct C recursion instead. */
+#define MIXED_OBJECT(event) "local t=setmetatable({},{" event "=mixed_peer}); "
+static const struct { const char *name, *setup, *body; } callback_depth_cases[] = {
+    {"call", "", "mixed_peer()"},
+    {"call-metamethod", MIXED_OBJECT("__call"), "t()"},
+    {"get-metamethod", MIXED_OBJECT("__index"), "local x=t.x"},
+    {"set-metamethod", MIXED_OBJECT("__newindex"), "t.x=1"},
+    {"arithmetic-metamethod", MIXED_OBJECT("__add"), "local x=t+t"},
+    {"unary-metamethod", MIXED_OBJECT("__unm"), "local x=-t"},
+    {"bitwise-metamethod", MIXED_OBJECT("__band"), "local x=t&t"},
+    {"length-metamethod", MIXED_OBJECT("__len"), "local x=#t"},
+    {"concat-metamethod", MIXED_OBJECT("__concat"), "local x=t..t"},
+    {"equal-metamethod", "local m={__eq=mixed_peer}; "
+        "local t,u=setmetatable({},m),setmetatable({},m); ", "local x=t==u"},
+    {"less-metamethod", MIXED_OBJECT("__lt"), "local x=t<t"},
+    {"less-equal-metamethod", MIXED_OBJECT("__le"), "local x=t<=t"},
+    {"close-metamethod", MIXED_OBJECT("__close"), "local x <close> = t"},
+    {"for-iterator", "", "for x in mixed_peer,nil,nil do end"},
+    {"pairs", MIXED_OBJECT("__pairs"), "pairs(t)"},
+    {"ipairs", MIXED_OBJECT("__index") "local step=ipairs(t); ", "step(t,0)"},
+    {"tostring", MIXED_OBJECT("__tostring"), "tostring(t)"},
+    {"print", MIXED_OBJECT("__tostring"), "print(t)"},
+    {"format", MIXED_OBJECT("__tostring"), "string.format('%s',t)"},
+    {"sort", "", "table.sort({2,1},mixed_peer)"},
+    {"sort-order", MIXED_OBJECT("__lt"), "table.sort({t,t})"},
+    {"sort-length", MIXED_OBJECT("__len"), "table.sort(t)"},
+    {"sort-read", MIXED_OBJECT("__index") "getmetatable(t).__len=function() return 2 end; ",
+        "table.sort(t)"},
+    {"sequence-length", MIXED_OBJECT("__len"), "table.insert(t,1)"},
+    {"sequence-read", MIXED_OBJECT("__index"), "table.unpack(t,1,1)"},
+    {"sequence-write", MIXED_OBJECT("__newindex"), "table.move({1},1,1,1,t)"},
+    {"sequence-concat", MIXED_OBJECT("__index"), "table.concat(t,'',1,1)"},
+    {"gsub", "", "string.gsub('a','.',mixed_peer)"},
+    {"gsub-index", MIXED_OBJECT("__index"), "string.gsub('a','.',t)"},
+    {"min", MIXED_OBJECT("__lt"), "math.min(t,t)"},
+    {"max", MIXED_OBJECT("__lt"), "math.max(t,t)"},
+    {"load-reader", "", "local f,e=load(mixed_peer); if not f then error(e,0) end"},
+    {"pcall-target", "", "local ok,e=pcall(mixed_peer); if not ok then error(e,0) end"},
+    {"xpcall-handler", "local function fail() error(false,0) end; ",
+        "local ok,e=xpcall(fail,mixed_peer); if not ok then error(e,0) end"},
+    {"require-searcher", "package.searchers={mixed_peer}; ", "require('depth-test')"},
+    {"require-loader", "package.searchers={function() return mixed_peer end}; ",
+        "require('depth-test')"},
+    {"api-get", MIXED_OBJECT("__index"), "depth_host('get',t)"},
+    {"api-set", MIXED_OBJECT("__newindex"), "depth_host('set',t)"},
+    {"api-arithmetic", MIXED_OBJECT("__add"), "depth_host('arith',t,t)"},
+    {"api-compare", MIXED_OBJECT("__lt"), "depth_host('compare',t)"},
+    {"api-length", MIXED_OBJECT("__len"), "depth_host('len',t)"},
+    {"api-concat", MIXED_OBJECT("__concat"), "depth_host('concat',t,t)"},
+    {"api-close-slot", MIXED_OBJECT("__close"), "depth_host('close',t)"},
+    {"api-reader", "", "depth_host('reader')"},
+    {"api-writer", "local function dump() end; ", "depth_host('writer',dump)"},
+    {"warning", "", "warn('test')"},
+    {"api-hook", "local function trigger() end; ", "depth_host('hook',trigger)"},
+    {"lua-hook", "local function trigger() end; ",
+        "debug.sethook(depth_direct,'c'); trigger()"},
+    {"finalizer", "local msg; local mt={__gc=function() "
+        "local ok,e=pcall(depth_direct); if not ok then msg=e end end}; ",
+        "local x=setmetatable({},mt); x=nil; collectgarbage(); if msg then error(msg,0) end"},
+};
+#undef MIXED_OBJECT
+
+static void setup_callback_probes(lua_State *L,lua_CFunction callback,lua_CFunction direct) {
+    luaL_openlibs(L);
+    probe_callback=callback;
+    probe_direct=direct;
+    lua_register(L,"mixed_peer",callback);
+    lua_register(L,"depth_direct",direct);
+    lua_register(L,"depth_host",depth_host);
+    lua_setwarnf(L,depth_warn,L);
+    lua_gc(L,LUA_GCSTOP);
+}
+
+static void push_callback_probe(lua_State *L,size_t row) {
+    char chunk[512];
+    int n=snprintf(chunk,sizeof(chunk),"%s function mixed_lua() %s end",
+        callback_depth_cases[row].setup,callback_depth_cases[row].body);
+    assert(n>0 && (size_t)n<sizeof(chunk));
+    assert(luaL_loadbuffer(L,chunk,(size_t)n,"=callback-depth")==LUA_OK);
+    lua_call(L,0,0);
+    lua_getglobal(L,"mixed_lua");
+}
+
+static void check_callback_depths(lua_State *L,const char *only) {
+    int top=lua_gettop(L);
+    setup_callback_probes(L,recurse_mixed_peer,recurse_peer);
+    for (size_t i=0;i<sizeof(callback_depth_cases)/sizeof(callback_depth_cases[0]);++i) {
+        const char *name=callback_depth_cases[i].name;
+        if (only && strcmp(only,name)) continue;
+        push_callback_probe(L,i);
+        peer_steps=0;
+        fprintf(stderr,"callback depth: %s\n",name);
+        int status=lua_pcall(L,0,0,0);
+        lua_sethook(L,NULL,0,0);
+        const char *error=status==LUA_OK ? "(none)" : lua_tostring(L,-1);
+        printf("%s: %d %d %s\n",name,status,peer_steps,error ? error : "(non-string)");
+        fflush(stdout);
+        lua_settop(L,top);
+    }
+    lua_setwarnf(L,NULL,NULL);
+    lua_gc(L,LUA_GCRESTART);
+}
+
+typedef struct {
+    Ledger ledger;
+    const char *name;
+    size_t attempts, fail, denied, old, size;
+    uintptr_t address;
+    int active, retry;
+    int calls, finalizers[32], finalized;
+} CallbackAlloc;
+
+static void *callback_alloc(void *ud,void *ptr,size_t old,size_t size) {
+    CallbackAlloc *a=ud;
+    if (a->active && size) {
+        if (++a->attempts==a->fail) {
+            a->address=(uintptr_t)ptr;
+            a->old=old;
+            a->size=size;
+            a->retry=1;
+            ++a->denied;
+            return NULL;
+        }
+        /* The emergency collection can free other blocks before retry. */
+        if (a->retry) {
+            a->retry=0;
+            if (a->address==(uintptr_t)ptr && a->old==old && a->size==size) {
+                ++a->denied;
+                return NULL;
+            }
+        }
+    }
+    return tracked_alloc(&a->ledger,ptr,old,size);
+}
+
+static CallbackAlloc *callback_alloc_state(lua_State *L) {
+    void *ud;
+    assert(lua_getallocf(L,&ud)==callback_alloc);
+    return ud;
+}
+
+static int callback_alloc_finalize(lua_State *L) {
+    CallbackAlloc *a=callback_alloc_state(L);
+    assert(a->finalized<(int)(sizeof(a->finalizers)/sizeof(a->finalizers[0])));
+    a->finalizers[a->finalized++]=*(int *)lua_touserdata(L,1);
+    return 0;
+}
+
+static void callback_alloc_object(lua_State *L,int id) {
+    int *slot=lua_newuserdatauv(L,sizeof(*slot),0);
+    *slot=id;
+    luaL_setmetatable(L,"callback-alloc-finalizer");
+}
+
+static void print_callback_slots(lua_State *L) {
+    putchar('[');
+    for (int i=1;i<=lua_gettop(L);++i) {
+        if (i>1) putchar(',');
+        int type=lua_type(L,i);
+        if (lua_isinteger(L,i)) printf("%lld",(long long)lua_tointeger(L,i));
+        else if (type==LUA_TBOOLEAN) printf("%s",lua_toboolean(L,i) ? "true" : "false");
+        else if (type==LUA_TSTRING) printf("'%s'",lua_tostring(L,i));
+        else printf("%s",lua_typename(L,type));
+    }
+    putchar(']');
+}
+
+static void print_callback_finalizers(const CallbackAlloc *a) {
+    putchar('[');
+    for (int i=0;i<a->finalized;++i) printf("%s%d",i ? "," : "",a->finalizers[i]);
+    putchar(']');
+}
+
+static int allocate_in_callback(lua_State *L) {
+    CallbackAlloc *a=callback_alloc_state(L);
+    printf(" enter");
+    print_callback_slots(L);
+    ++a->calls;
+    callback_alloc_object(L,10+a->calls);
+    lua_pushliteral(L,"callback allocation requiring a fresh long string");
+    lua_createtable(L,2,1);
+    lua_gc(L,LUA_GCCOLLECT);
+    printf(" leave");
+    print_callback_slots(L);
+    print_callback_finalizers(a);
+    if (!strcmp(a->name,"load-reader")) {
+        if (a->calls==1) lua_pushliteral(L,"return 2");
+        else lua_pushnil(L);
+    } else if (!strcmp(a->name,"tostring") || !strcmp(a->name,"print") ||
+        !strcmp(a->name,"format") || !strcmp(a->name,"sequence-concat")) lua_pushliteral(L,"ok");
+    else lua_pushinteger(L,2);
+    return 1;
+}
+
+static size_t run_callback_alloc_case(size_t row,size_t fail) {
+    CallbackAlloc a={.name=callback_depth_cases[row].name,.fail=fail};
+    lua_State *L=lua_newstate(callback_alloc,&a,42);
+    assert(L);
+    setup_callback_probes(L,allocate_in_callback,allocate_in_callback);
+    assert(luaL_newmetatable(L,"callback-alloc-finalizer"));
+    lua_pushcfunction(L,callback_alloc_finalize);
+    lua_setfield(L,-2,"__gc");
+    lua_pop(L,1);
+    lua_pushinteger(L,101);
+    callback_alloc_object(L,1);
+    callback_alloc_object(L,2);
+    callback_alloc_object(L,3);
+    lua_pop(L,2);
+    push_callback_probe(L,row);
+    printf("%s #%zu:",a.name,fail);
+    a.active=1;
+    int status=lua_pcall(L,0,LUA_MULTRET,0);
+    a.active=0;
+    lua_sethook(L,NULL,0,0);
+    assert(lua_tointeger(L,1)==101 && lua_isuserdata(L,2));
+    printf(" status=%d requests=%zu denied=%zu (%zu,%zu) slots=",status,a.attempts,a.denied,a.old,a.size);
+    print_callback_slots(L);
+    print_callback_finalizers(&a);
+    lua_settop(L,2);
+    lua_gc(L,LUA_GCCOLLECT);
+    print_callback_finalizers(&a);
+    lua_settop(L,0);
+    lua_gc(L,LUA_GCCOLLECT);
+    print_callback_finalizers(&a);
+    lua_gc(L,LUA_GCCOLLECT);
+    print_callback_finalizers(&a);
+    lua_close(L);
+    print_callback_finalizers(&a);
+    putchar('\n');
+    assert(!a.ledger.live && (!fail || a.denied));
+    return a.attempts;
+}
+
+static void check_callback_allocations(const char *only) {
+    for (size_t row=0;row<sizeof(callback_depth_cases)/sizeof(callback_depth_cases[0]);++row) {
+        if (only && strcmp(only,callback_depth_cases[row].name)) continue;
+        size_t requests=run_callback_alloc_case(row,0);
+        assert(requests>0 && requests<256);
+        for (size_t fail=1;fail<=requests;++fail) run_callback_alloc_case(row,fail);
+    }
+}
+
 static void native_depth_limits(void) {
     for (int protect=0;protect<2;++protect) {
         lua_State *L=luaL_newstate();
