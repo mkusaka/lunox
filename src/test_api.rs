@@ -197,10 +197,17 @@ impl ApiContinuation {
     #[cfg(feature = "c-host")]
     pub(super) fn visit_peer_values(&self, mut visit: impl FnMut(&Value)) -> usize {
         if let Some(prefix) = &self.prefix {
-            for (_, cell) in prefix.cells.iter() {
+            let ParkedPeerPrefix {
+                index: _,
+                cells,
+                // Not traced. into_active puts these bindings back into the
+                // debug frame, and no other root of them is known.
+                previous: _,
+            } = prefix;
+            for (_, cell) in cells.iter() {
                 visit(&cell.borrow());
             }
-            prefix.cells.len()
+            cells.len()
         } else {
             self.slots.values.iter().for_each(visit);
             self.slots.values.len()
@@ -362,7 +369,7 @@ impl ApiContinuation {
                 peer: _,
             #[cfg(feature = "c-host")]
                 held: _,
-            // The parked cells are read by visit_peer_values.
+            // visit_peer_values classifies the fields of the parked prefix.
             #[cfg(feature = "c-host")]
                 prefix: _,
             // slots, close and returning are read below.

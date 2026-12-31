@@ -2196,10 +2196,17 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
         saved_values = """    #[cfg(feature = "c-host")]
     pub(super) fn visit_peer_values(&self, mut visit: impl FnMut(&Value)) -> usize {
         if let Some(prefix) = &self.prefix {
-            for (_, cell) in prefix.cells.iter() {
+            let ParkedPeerPrefix {
+                index: _,
+                cells,
+                // Not traced. into_active puts these bindings back into the
+                // debug frame, and no other root of them is known.
+                previous: _,
+            } = prefix;
+            for (_, cell) in cells.iter() {
                 visit(&cell.borrow());
             }
-            prefix.cells.len()
+            cells.len()
         } else {
             self.slots.values.iter().for_each(visit);
             self.slots.values.len()
@@ -3140,6 +3147,32 @@ impl HostStrings {
         code = re.sub(r"(?m)^ *//[^\n]*\n", "", rust)
         if code.count(wiring) != 1:
             raise ValueError("collector root, pop or object edge dispatch changed")
+        adapters = ("""    fn tenure(&mut self, marked: &BTreeSet<Object>) {
+        let lua = &mut *self.lua;
+        lua.collector
+            .finish_mark(self.full, self.minor, marked.len());
+        if !self.full && lua.collector.mode == Mode::Generational {
+            lua.collector.old.clone_from(marked);
+        } else {
+            lua.collector.old.clear();
+        }
+    }""", """    fn take_registrations(&mut self, marked: &BTreeSet<Object>) -> Option<Vec<usize>> {
+        let order = &mut self.lua.finalizers.order;
+        let unchanged = matches!(
+            order,
+            Cow::Borrowed(ids) if ids.iter().all(|&id| marked.contains(&Object::Table(id)))
+        );
+        (!unchanged).then(|| std::mem::take(order.to_mut()))
+    }
+
+    fn restore_registrations(&mut self, ids: Vec<usize>) {
+        self.lua.finalizers.order = Cow::Owned(ids);
+    }""", """    fn drop_dead_values(&mut self, table: usize, marked: &BTreeSet<Object>) {
+        self.lua.tables[table]
+            .retain(|_, v| edges::endpoint_live(Object::from_value(v), |o| marked.contains(&o)));
+    }""")
+        if any(code.count(body) != 1 for body in adapters):
+            raise ValueError("tenure, registration handover or weak value drop changed")
         entry = """    fn trace_live(&mut self, full: bool, stop_before_atomic: bool) {
         for slot in linked_bootstrap() {
             TableSlot::force(&self.tables[slot.id()]);

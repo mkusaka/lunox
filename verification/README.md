@@ -1391,7 +1391,9 @@ The graph and comparison assumptions
 still require a faithful projection of runtime objects.
 
 Run `verus --crate-type lib verification/bitmap.rs` to verify the executable
-`entry_edges`, `endpoint_live`, `slot` and `object` helpers. The first checks key retention
+`entry_edges`, `endpoint_live`, `slot` and `object` helpers. The runtime no
+longer calls `slot` or `object`; only the sweep models and their Kani
+harness do. The first checks key retention
 and value admission for each object variant against the weak flags and
 the supplied marked-set lookup contract. It leaves correctness of the
 lookup and subsequent queue processing to separate checks. The second
@@ -1569,7 +1571,9 @@ separate table and function free lists and a marked-set snapshot. It
 selects the dense path for more than 512 free slots. Given the
 `gc_graph::marked_exact` from either pass, its candidates
 are precisely the non-free table and function IDs outside the live set.
-The checker pins both production branches. This assumes in-range
+These two are models of the previous runtime construction. The runtime now
+calls `sweep_list_dense` and `sweep_list_sparse`, proved in the atomic mark
+unit. This assumes in-range
 snapshots and accurate membership of the marked iterator. It does not
 establish the initial free-list invariants.
 
