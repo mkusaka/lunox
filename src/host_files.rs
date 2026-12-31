@@ -124,7 +124,7 @@ impl Lua {
     pub(in crate::vm) fn host_print(
         &mut self,
         args: &[Value],
-        slots: &mut super::super::meta::TostringSlots,
+        slots: &mut super::super::meta::NativeCallbackSlots,
     ) -> Result<bool> {
         if !CHANNEL.with(|ch| ch.get().is_some()) {
             return Ok(false);

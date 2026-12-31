@@ -309,7 +309,7 @@ verus! {
 //                 // roots before comparing the next pair.
 //                 let mark = self.roots.mark();
 //                 // A native caller has no LT instruction to name __lt.
-//                 let values = self.native_subcall(target, operands)?;
+//                 let values = self.native_library_subcall(target, operands)?;
 //                 self.roots.restore(mark);
 //                 values.first().is_some_and(truth)
 //             }

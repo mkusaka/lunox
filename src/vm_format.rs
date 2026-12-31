@@ -1,5 +1,5 @@
 //! String formatting that can call the VM's __tostring metamethod.
-use super::{Lua, Result, Value, Values, gc, meta::TostringSlots};
+use super::{Lua, Result, Value, Values, gc, meta::NativeCallbackSlots};
 use crate::stdlib::format::{FormatError, FormatStep, apply_converting, opaque_pointer};
 
 impl Lua {
@@ -176,7 +176,7 @@ impl Lua {
         #[cfg(all(feature = "c-host", target_os = "linux"))]
         let mut active = None;
         let mut visible: Option<Values> = None;
-        let mut live = TostringSlots::new(caller);
+        let mut live = NativeCallbackSlots::new(caller);
         let output = apply_converting(template, &args[1..top], |step| {
             let (kind, v, malformed, _room) = match step {
                 FormatStep::Argument(index, current) => {

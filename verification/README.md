@@ -1,5080 +1,14 @@
-# Evidence and open obligations
-
-[Verification CI](../.github/workflows/verification.yml) runs
-`cargo kani --lib --no-default-features` on the selected Rust target,
-omitting the optional process-wide signal handler. Three jobs read the
-pinned compiler's library proof inventory after code generation. Each
-runs every third fully qualified name in sorted order with exact filters.
-[The shard runner](../scripts/kani_shard.py) compares the actual starts
-with its assigned names and requires success. Shard zero also checks the
-C harnesses. Release evidence requires all three jobs in one attempt.
-Each top-level Rust file in this
-directory is a Verus unit. The register unit includes the modules in
-`fragments/`. Before running Verus, use
-`python3 scripts/check_proof_bodies.py` to compare the executable kernels
-with the runtime after stripping common leading indentation. This checks
-the named Rust signatures and complete bodies against the marked portions
-of their Verus counterparts. It is a source consistency check. It does
-not prove the extraction script, the compiler, or the surrounding dispatch.
-Run an individual unit with a command such as
-`verus --crate-type lib verification/instruction.rs`. Check the verifier
-logs for the exact revision before reporting a property as verified.
-Adding a harness or passing a Rust test alone provides no verifier result.
-
-## Source punctuation
-
-The [lexer](../src/lexer.rs) harness
-`punctuation_is_the_longest_matching_prefix` checks every byte prefix of
-length zero through three, the maximum Lua symbol width. It compares the
-production byte patterns with independent single, paired and triple
-punctuation rules and checks the exact spelling returned. An exhaustive
-short-input test also compares the previous ordered symbol scan.
-The [prefix scanner proofs](lexer.rs) check the executable loops on
-arbitrary byte slices. The identifier ends at the first invalid byte.
-Every consumed byte is ASCII and a digit can occur only after the first
-byte. The literal run stops before the first delimiter, escape, CR or LF,
-including when both stop bytes coincide. The source checker also anchors
-the identifier split before keyword lookup. Tests compare both loops
-with independent scans over every two-byte prefix followed by `_0`.
-Keyword classification, escape decoding and complete token sequencing
-remain outside these proofs.
-
-## Instructions and validation
-
-During reference setup, [check_wire.py](../scripts/check_wire.py) generates
-C11 static assertions from the Rust opcode list. These check all 85 names
-and numbers, field offsets and widths, signed biases and word size against
-the pinned Lua headers. Kani checks the Rust accessors for arbitrary words.
-Neither comparison verifies the behavior of the C handlers.
-
-The dense-write harnesses in [storage.rs](../src/storage.rs) and
-[integer_body.rs](../src/integer_body.rs) cover arbitrary initial indexes
-and counts. The first assumes a representable vector with length at most
-capacity and verifies slot bounds, run endpoints and the fallback condition.
-The second checks modular index advance and that no scalar poll boundary is
-skipped. Allocation, table mutation and actual signal delivery are tested
-separately.
-
-| Kani source | Inputs and assertions | Outside the check |
-| --- | --- | --- |
-| [io.rs](../src/io.rs) | For any limit and representable line length, a direct print to an empty sink accepts exactly when separate text and newline checks would both pass | Rendering, hook scheduling, writer failure and flushing |
-| [opcode_proofs.rs](../src/opcode_proofs.rs) | All 32-bit words. Reconstruct fields, check signed biases, accept tags 0â€“84 and preserve the tag in the decoded enum | Opcode implementation and mapping of each tag to its Lua name |
-| [validate_proofs.rs](../src/validate_proofs.rs) | Target-width register ranges, signed 64-bit branch offsets, encoded jump destinations, branch-entry restrictions and open-list adjacency for arbitrary pending bases | Whole-prototype reachability and initialization of every operand |
-| [ops_proofs.rs](../src/ops_proofs.rs) | All signed 64-bit values and counts for the shift helper. Division of signed 8-bit pairs widened to 64 bits, including zero divisors. Every signed 64-bit dividend with divisor âˆ’1, including the wrapping minimum | Dispatch through metamethods. The separate Verus kernel covers full-width signed division |
-
-The [instruction model](instruction.rs) covers partitioning a word and
-reconstructing register field A. A separate proof connects decoded
-operands to register transitions for the fragment below.
-
-[flow.rs](flow.rs) verifies the Rust bodies of `top_flow`, `advance_top`
-and `check_entry` for every u32 word and every pending base.
-The model groups opcodes with the same default flow and branch behavior
-and erases the diagnostic text from the underlying opcode decoder. Kani
-independently checks the real decoder. A loop over the stream of
-instruction starts accepts exactly when each open consumer is preceded
-by an open producer at or above its first input and no earlier open
-output is skipped. This covers empty lists, simultaneous consumption
-and production and a terminal tail call. The scan assumes a separate
-structural check for instruction widths, jump target arithmetic and fallthrough.
-Branch admission rejects orphan open consumers, arithmetic and EXTRAARG
-suffixes, TFORLOOP and VARARGPREP.
-
-The source-checked `fetch_word`, `fetch_extra`, `fetch_arithmetic`,
-`jump_pc` and `paired_jump` bodies cover arbitrary PCs and slice lengths,
-including failed fetches, malformed suffixes and out-of-bounds jumps.
-Errors use static strings in this model. The conditional edge proof
-composes skip or paired jump with target admission. The loop proof
-derives both post-fetch destinations from `loop_matches` for a matched
-header and tail with an in-bounds exit, including an empty body.
-
-[prototype.rs](prototype.rs) also checks the parser's lexical register
-budget. The source-linked `live_registers` loop counts ordinary mutable,
-read-only and named vararg bindings, excluding globals and folded
-constants. `binding_space` proves the length-only shortcut and fallback
-equivalent to the exact count plus hidden slots and requested temporaries.
-The model preserves binding tags and abstracts name and string contents.
-It assumes the parser supplies the intended scope slice and counts.
-The loader's `parser_advance` models charging a batch of parser calls
-without crossing Lua's native depth limit or its error-handling reserve.
-Source checks pin the active statement and expression calls, flattened
-concatenation links, assignments and global initializers. This assumes
-the caller's native depth and excludes the independent Rust syntax
-nesting guard and the timing of lexical errors in unread source.
-`constructor_room` subtracts hidden slots, live bindings and the prefix
-including the table itself. The shared `constructor_batch` selects Lua's
-SETLIST thresholds and `list_field` checks one pending item. The
-`constructor_prefix` loop tracks arbitrary list lengths, preserving
-the sum of flushed and pending items, with room for another item after
-each flush. It abstracts record-field assignments as preserving this
-prefix and excludes nested field evaluation. `constructor_commit`
-models the source evaluator's flush for an arbitrary positive integer
-key. A record assignment remains visible until its key is overwritten
-by a pending list field. A complete batch commits immediately, while
-a final open list can span more than one batch. The model assumes
-successful reserve and stores and the supplied live register count.
-The evaluated-call fixture compares delayed writes at 49, 50 and 51
-entries in a fresh main chunk and checks edits to an unflushed slot.
-The source-linked
-`register_overflow` check uses a projected scope with at most 200 live
-slots and checks the 55-slot shortcut against exact occupancy.
-Source checks pin the live prefix passed to nested calls and its reset
-on entering a new function. Agreement with Lua's temporary allocation
-for arbitrary expression trees remains outside this proof.
-
-[prototype.rs](prototype.rs) checks the Rust descriptor and child
-capture predicates. Its projected tree walk accepts exactly when every
-node through depth 100 has a nonempty body, valid argument layout,
-at most 255 upvalues, and every child capture refers to a parent slot
-or a parent upvalue in range. Root upvalues can come from the caller.
-The `vararg_register` check and `variadic_slot` theorem use the same
-descriptor predicate. They establish that table expansion and indexed
-hidden reads name the reserved slot after all fixed arguments. Bulk
-hidden reads ignore B. The guards keep register-range checks ahead of
-storage checks. The compiler and validator share `vararg_adjustment`
-for RETURN and TAILCALL. `encoded_adjustment` establishes that every
-valid descriptor yields an exact one-byte C operand, bounded by the
-frame size, including 254 fixed parameters plus a hidden slot.
-Other operands and the variadic prologue can still reject a structurally
-valid tree.
-
-Kani checks the width against symbolic opcode families for arbitrary pairs
-of 32-bit words. It also checks the arithmetic event, left operand and
-right operand against the wire numbers, including both sign-reversed
-immediate forms. This does not prove the result of a guest metamethod.
-
-The source-checked `instruction_width` accepts only valid starts,
-reports the encoded width and requires the exact extension tag for a
-two-word operation. `checked_scan` derives the local contract for
-`scan_raw` for arbitrary operand-check decisions. A zero width models
-rejection. The model materializes these decisions while the validator
-visits instruction starts only. The proof derives global suffix ownership and shows that
-skipping suffixes preserves open-list acceptance over all raw words.
-This covers extended SETLIST and NEWTABLE without assuming that any
-other instruction passes the structural validator.
-
-The projected `validate_tree` composes descriptor and body checks on
-every descendant. `nested_trace` follows any existing child index path
-and applies the top proof to that exact code slice. The path must exist
-and the trace must follow the numeric offsets encoded in the words.
-The induction over executed prefixes derives PC bounds and excludes
-auxiliary words at each step, including after a backward jump. It uses
-the source-checked `needs_successor` to exclude a final fallthrough.
-Kani checks this classification against the decoded opcode over all words.
-The scanner calls the source-checked `verify_edges` and `target` kernels.
-A comparison checks its skip and the presence of JMP. `compose_edges`
-uses validation of that adjacent JMP to cover the other outcome. The
-same proof covers loop transfers, skips and direct jumps. It derives
-the target-entry property before applying `run_tops`. These checks assume
-successful operand validation and do not prove callback control flow.
-
-The unbatched control-flow projection `dispatch_pc` computes the next
-PC from a validated body and one branch decision. It uses the
-validated extension tag to select `fetch_extra` or `fetch_arithmetic`.
-The proof derives that the shared fetch and jump kernels reach an
-instruction start or stop at a return or frame transfer. `drive` constructs a trace
-from an arbitrary finite sequence of branch decisions and result counts
-that leave space for an eight-bit base. `drive_tops` applies the top
-invariants directly to that trace. Guest decisions and result counts are
-inputs. This does not establish value semantics or loop acceleration.
-
-The same unit verifies `run_tops` for arbitrary finite traces of raw PCs.
-No visited PC can be an arithmetic or EXTRAARG suffix. Edges may fall
-through by one or two words or transfer from a skip, conditional, jump
-or loop to any target accepted by `check_entry`, including earlier PCs.
-At every open consumer the source-checked `result_end` consumes exactly
-the top from the previous dynamic producer's `open_top`. The range length
-is the fixed prefix plus the previous result count, including zero. This
-assumes representable stores, complete resumptions and the stated edge
-discipline. It does not prove that every dispatch path respects this
-discipline or that register contents match.
-
-The source checker also compares `register_span` in [frame.rs](frame.rs)
-against the validator.
-
-The same file checks `slot_prefix`, `root_slots` and the collector's
-`mark`, `frame` and `restore` methods. A mark snapshots all three lengths.
-Reusing it clips each vector independently, even if intervening calls
-already shortened the roots. Extra arguments and objects are modeled
-as opaque identities and slot aliases are preserved.
-For arbitrary register and upvalue windows, refreshing a frame leaves
-the precise caller prefix, then each register and each capture in order,
-including aliases. It models `Rc::ptr_eq` as equality of immutable cell
-identities, assumes a valid caller boundary and sufficient capacity to
-allocate, and does not model payload mutation or reachability. The
-checker removes the exact loop clauses and one extensional equality
-assertion. A Rust regression covers detached cells holding equal values,
-aliased captures, mutations and removal of temporary roots.
-
-For parked close targets, `restore_parked` calls the checked
-`parked_suffix` and applies a descending induction over the selected
-rows. Every row below the boundary keeps its previous snapshot. On
-failure an intact saved row replaces precisely the matching prefix,
-including repeated cell identities, even if the later store differs at
-every alias. A short target slice or a successful return keeps the live
-values. The checker also guards the capture, copy and replay sites.
-The model assumes intact parked intervals, independent allocation of
-each detached cell and one row per frame with snapshots for detached
-rows. It projects values at restoration and excludes subsequent writes
-to the new cells.
-
-## C ownership notifications
-
-Two Kani harnesses in [host_lifetime.rs](../src/host_lifetime.rs) check
-the signed wire encoding over every i64, and zero or one release across
-two successive sweeps with arbitrary owner counts. The assertions cover
-the actual handle constructor, encoder and retention predicate. They
-assume valid ownership counts. C allocation, Rust reference counting,
-callback behavior and the channel are outside these proofs. The C tests
-exercise equal external strings, resurrection, paused coroutines and
-nested close of an independent state.
-
-[copies.rs](copies.rs) covers ordinary strings exported by
-[host_copies.rs](../src/host_copies.rs). The four source-checked
-helpers decide the 40-byte sharing threshold, allocate monotonic IDs
-starting at 2, classify weak owners and release empty entries. Exhaustion
-at the largest i64 cannot wrap or reuse an ID. The map model compares
-nonempty short strings by bytes and long strings by allocation identity.
-It assumes a live allocation has immutable contents. For one export and
-every finite sequence of owner-count vectors and matching short-string
-alias flags, the model queues exactly one notification at the first
-sweep with neither live owners nor an alias, and none before or after.
-Alias discovery considers ordinary table keys and values, the active
-C stack, suspended threads, register roots, captured cells, source trees
-and bytecode prototypes. Completeness of that traversal, hash map
-iteration, reference counts, empty-string ID 1, transport and C
-deallocation are outside this model.
-
-[hook_mailbox.rs](hook_mailbox.rs) models one reader, a setter and an
-interrupting setter under sequential consistency. Reservation, publication,
-acquisition and release preserve exclusive ownership. A writer starting
-from idle has a free slot in the snapshot. When both notifiers are
-quiescent, an undrained update implies a pending flag. The model does
-not verify C compilation or refinement, signal delivery or fairness.
-[host_hooks.c](host_hooks.c) checks the actual C publication and
-consumption helpers sequentially with CBMC. It does not cover concurrent
-interleavings.
-
-[host_resume.rs](host_resume.rs) proves by induction that the production
-`resume_index` kernel reconstructs the next signed wrapping loop index
-at interruption for every u64 residual distance. It does not establish
-when a host interrupt is delivered.
-
-[host_entries.rs](host_entries.rs) verifies that `native_handle` accepts
-exactly the 256 C trampoline indices, disjoint from positive callbacks,
-and that the C and Rust decoding expressions invert the mapping.
-The checker guards the C array extent and registration sites.
-The executable `search_thread` proof checks that a nested module search
-uses exactly the signed LP64 thread IDs that round-trip to the VM.
-The slot model proves last-write semantics for any sequence of edits.
-Searcher changes to slots 1 and 3 select the loader argument and the
-next searcher table. The loader receives the initial data while edits
-to slots 2 and 5 select the eventual cache and returned data. No edit
-changes the original cache key. Popping a nested search after arbitrary
-edits to its own frame preserves the suspended frames. The model assumes
-independent live cells and does not prove stack introspection, allocator
-effects or the C buffer lifetime.
-A separate sequence model shows that two package openers allocate
-five distinct cells apiece with matching entry addresses and independent
-package references. Cloning then redirecting one cell leaves its alias
-and all other cells unchanged. A cache-hit projection skips the package
-lookup. A miss observes any redirection of the active closure made by
-a cache metamethod. Overwriting a unique target removes that target from
-the projected capture roots. The checker guards the two callback paths
-and the order of cache and upvalue reads. A second projection checks
-EOF cleanup on line iterators. With the post-read flag and owner,
-only an auto-closing iterator at EOF selects a file and it selects the
-current owner. This assumes fresh function identities,
-stable catalog order and successful allocation. It does not prove
-pointer equality, collection, callback execution or registry lookup.
-
-[host_upvalues.rs](host_upvalues.rs) checks that `next_upvalue` issues
-positive IDs disjoint from negative C handles. Both representations
-round trip through signed and unsigned conversion. The Rust weak-entry
-model proves stable filtering by liveness and preservation of the
-one-to-one address-to-token mapping. A known live cell keeps its ID
-even at exhaustion. New cells get a strictly increasing token or report
-exhaustion. The checker guards the weak lookup and update order. The
-model assumes a valid initial catalog, stable cell identities, a live
-target and a representable insertion. Weak pointer and C catalog
-lifetimes remain outside these results.
-
-[host_threads.rs](host_threads.rs) verifies the production `resume_count`
-helper. Refused entries return the sentinel that preserves the caller's
-count. A yield reports its result suffix and a completed call counts the
-entire visible frame. The helper rejects oversized counts and suffixes
-longer than the frame. For a failed direct entry, `direct_failure` appends
-the target and arguments to the caller prefix. An ordinary failure keeps
-the generated diagnostic on that frame. An allocation failure skips it.
-Both paths append the reported error and count the complete result.
-The model takes the allocation outcome as input.
-For callbacks, `retain_callback` distinguishes the first failed frame from
-outer frames forwarding an error. In the innermost frame, only the
-client's memory jump result (âˆ’5) removes a temporary transport slot.
-A direct throw of the same interned string keeps its real stack slot
-even if another failed thread holds that identity. The source checker
-pins the request status, client jump and callback result. A self-reset retains just frames with close work.
-`expose_callback` swaps the innermost frame with the supplied base,
-preserves the other frames and appends the error result before counting.
-`failed_callbacks` composes these two executable steps for any number of
-unprotected callers, each forwarding one error slot. It recovers every
-caller prefix in unwind order and returns one visible error above the
-inner prefix on transport failure, or two on an explicit throw of the
-same value. The `shared_memory_throw` fixture exercises two concurrent
-failed frames retaining the same interned message before either closes.
-`resumed_calls` checks arbitrary nested unprotected callbacks above a
-resumed C frame. Given one debug identity per activation and a nonempty
-installed prefix through the resumed frame, unwinding records just the
-nested calls. Replaying those identities in reverse restores the original
-stack, including repeated functions, without duplicating the prefix.
-A suspended `lua_callk` retains a return depth and no longer catches
-errors. It projects to `Other` in the protected stack model. Its marker
-preserves the parent row for collection and local access. Only a resumed
-`lua_pcallk` can intercept a propagated error. An abandoned continuation
-releases its exact handle before the caller closes. The C tests retain
-the inner error and inspect every parent through three levels, then
-exercise reset or recovery through another yield.
-A new C call uses the depth before the function push. A resumed call
-subtracts its installed function slot. The checker pins both depth
-scopes, nested increment and decrement, save and restoration order. The model assumes balanced debug push and pop.
-`callback_result` composes these steps for an innermost callback.
-A direct throw keeps the top slot even with a memory marker, whereas
-a reported memory failure contributes only the final error value.
-The model assumes the thread and protection boundary have matched,
-a handler is installed and no intervening operation edits the frame.
-A separate sequence model verifies that exposing
-the callback frame and yielded suffix keeps the caller prefix separate,
-preserves root membership and splits edited slots from new arguments on
-resume. The model assumes correct enumeration of the prefix and visible
-frame. Frame construction and the C write are tested separately against
-Lua 5.5.1.
-
-The Kani harness `host_random_state_roundtrips` in [random.rs](../src/random.rs)
-checks both conversions between four native words and 32 userdata bytes
-for arbitrary bit patterns. It checks word order separately. This covers
-serialization, leaving C pointer writes and the generator sequence to
-the differential tests.
-
-The C `closure_extent` helper is checked for all unsigned 64-bit
-slot counts and kind tags by [host_reply.c](host_reply.c). For Lua
-and C closures through 255 slots the harness checks the same costs as
-`closure_cost` in [guest_layout.rs](guest_layout.rs). A light C function
-costs zero. Larger counts or unknown kinds return zero and the worker
-constructor rejects them. Allocator retries and lifetime are tested
-separately.
-
-[host_reply.c](host_reply.c) uses CBMC to compare C frame validation
-against an independent numeric specification for arbitrary signed tags,
-lengths, values and pending resize IDs, and an unsigned size ceiling.
-A pending transaction accepts only its own commit or rollback. Module searches
-and path initialization require a nonnegative thread ID. For every path
-length and first-marker offset, `path_suffix` accepts exactly the
-two-byte spans that fit. The prefix and suffix exclude both marker
-bytes and leave room for the separators on either side of the inserted
-default. This assumes the caller found the first marker in a stable
-copy and does not prove memory allocation or environment lookup.
-A stack reset after a self-close or library close carries a nonnegative
-thread ID and an empty payload. The same CBMC harness includes the
-production [reset operation](../c-host/reset_stack.inc). It checks
-ordering of continuation cancellation and stack resize, clearing
-the callback and base limits, and the resulting capacity. With an
-existing backing block the allocator can refuse, resize in place or
-move to a new address. Refusal preserves both pointer and capacity.
-Success commits the 416-byte base allocation. The allocator and
-continuation cancellation are modeled calls.
-A begin-result request
-carries one 64-bit thread word. Its result must exceed the inline
-1024-byte block and leave room for a terminator under the payload
-ceiling. When the ceiling fits a signed 64-bit word, the initial
-auxiliary capacity is exactly the larger of 1536 and the result length
-plus one. The two buffer operations
-carry no payload and use exactly the append and finish selectors. The
-fixed-literal and file-operation requests have distinct tags and payload
-lengths. An accepted foreign write has a negatable handle and fits one
-client receive block, so no trailing payload can be mistaken for a
-nested API response. The [reply checker](../scripts/host-replies.py) regenerates the
-header from the Rust discriminants and checks for collisions, missing
-dispatch entries and stale headers. This evidence covers header routing.
-It assumes complete transport and leaves payload contents and callback
-effects to their respective checks.
-
-[host_readbox.c](host_readbox.c) checks the ownership split at publication
-for both ordinary reads and buffered results. If shrinking is refused,
-only preservation mode with a registered box may retain the old payload.
-The harness checks that its original size and pointer survive and the
-header is marked for release. Two modeled close attempts using `drop_read`
-leave the header registered with no bytes owned. Scheduling the actual
-Lua close handler is outside this check.
-
-[host_input.rs](host_input.rs) checks bounded requests, exact lookahead
-encoding and reply lengths for every wire command. Its `callback_values`
-proof checks the ordered argument frame for explicit methods, default
-streams and iterator control arguments. Each Lua value has an opaque
-token preserved by cloning. The proof assumes space for two additional
-slots and a valid caller kind. Closure sharing, libc behavior and nested
-stack operations are exercised by the C fixture. The promotion proof
-bounds the copied prefix by the source slice. Only the first complete
-1024-byte block can carry bytes when moving into a userdata box. Each
-accepted growth reply leaves room for the next block. The CBMC reply
-harness checks the corresponding C frame lengths and the non-wrapping
-addition of each received block under the stdio count contract. A
-buffered input request carries exactly two 64-bit words identifying
-the file and active coroutine. The reply harness checks that width
-and rejects a peek or pushback in this request class. The worker and
-the C guard independently check the file's negative encoding and
-nonnegative thread ID. Verus proves the encoder's inverse for all
-representable IDs. CBMC checks decoding and signed negation on LP64.
-The transport must preserve the two little-endian words in order.
-The count-read proof
-shows that a nonempty accepted chunk advances without exceeding the
-requested length. For each write reply the checked worker accepts only
-nonnegative progress within the requested size and a representable
-cumulative count. Success requires a complete write. CBMC checks the
-corresponding 1024-byte C block accumulator, including short writes.
-For a longer argument Verus checks the encoder and its inverse over
-representable string handles and LP64 lengths. CBMC checks the two-word
-request, sentinel rejection, equality with the live string's length
-and conversion of a bounded `fwrite` count. The C fixture checks single
-dispatch, external storage identity and reentrant collection.
-The C and Rust models check that Linux errno values 1 through 4095
-survive a failure reply. A zero errno maps to wire code 4096 and
-back to zero, distinct from successful transport and from the input
-allocation-failure marker. The C fixture checks silent read, seek and
-partial write failures, including a write through a published string.
-Verus checks the signed length and tab flag for converted print arguments.
-CBMC checks the matching binding and the distinct empty newline frame.
-The C fixture covers callback stack visibility, external string lifetime,
-nested collection, conversion failure and output redirection.
-The same Verus file checks encoding and recovery of standard
-stream and operation pairs for writes, buffer modes and seeks, reserving
-seek command 9 for stdin flush. The [reply harness](host_reply.c) checks
-the stream index and mode range derived from accepted headers. The
-native buffer request defaults to 1024 bytes. The LP64 bit-vector proof
-checks that converting a supplied signed size to an unsigned word
-preserves the original bit pattern, including for negative arguments. The [CBMC harness](host_bounds.c) checks C decoding, including
-rejection of every other signed command outside 0â€“9. These checks
-assume correctly framed messages. Actual C I/O, redirected descriptors
-and the number parser are covered by the shared cursor test.
-The scanner proof checks every phase and input byte against an independent
-C-locale transition table. For arbitrary finite slices it establishes the
-consumed prefix, the first unconsumed byte and the 200-byte limit excluding
-leading spaces. Buffered and host readers use the same transition.
-The proof excludes the library's numeric conversion and the host transport.
-The file-mode proof recognizes all default Linux Lua 5.5 modes through
-the first NUL and returns the exact one- or two-byte access prefix.
-The stock stream fixture covers accepted and rejected extensions.
-This proof excludes filesystem behavior.
-
-The `worker_room` kernel in [host_stack.rs](host_stack.rs) proves the exact
-numeric interval test, including unknown bounds, addresses outside the
-worker and machine limits. `admit_mixed_call` proves the Linux host VM
-admission rules. Calls starting below depth 64 do not require the worker
-guard. A positive C peer can use a VM limit of 200 if the guard passes.
-Worker admission classifies a non-function receiver through the bounded
-raw `__call` chain before applying the same limits as for a direct
-function. The projection reads at most 15 redirects and accepts only a
-resolved function identity. A native endpoint, a missing redirect, or an
-exhausted chain does not grant a worker extension. Equal resolved
-function identities give equal classifications under the same dispatch
-tables and stack snapshot. A worker extension still requires the
-physical room guard and the wider limit still requires native headroom.
-The source checker pins the raw lookups and redirect bound. The proof
-takes the lookup path and function classifications from the VM snapshot.
-
-Direct entries into `tostring`, `print` and `string.format` can use
-the mixed VM limit on a reentered worker with native headroom.
-`admit_conversion` checks that additional case separately from the
-receiver-chain model. `enter_conversion_callback` accounts for the
-non-yieldable call into the conversion method, assuming both input
-counters are bounded by the native limit. The checker pins the charge
-and repayment and the common guard used by both invocation paths.
-
-A reentrant Lua closure can use a VM limit of 464 if the native depth
-is below 200 and the worker guard passes. A C peer can use that same
-additional VM limit at VM depth 200 or deeper if it is reentrant,
-the native depth is below 200, and a Lua frame is present. Reentry
-requires more than one call-base record and the current thread owning
-the last record. The separate native protected-call guard refuses a new
-entry when incrementing native depth would reach 200, even when VM
-depth remains available. The checker pins the runtime limit selection,
-both depth guards, reentry predicate and pthread bounds handoff. The
-[CBMC harness](host_bounds.c) separately checks the C-side interval
-arithmetic and both worker sizes.
-The proof assumes the pthread bounds identify the actual worker stack,
-the marker address belongs to the active frame, and the stack grows
-toward the lower bound. The 4 MiB threshold is an admission policy.
-The proof does not bound generated frame sizes, client C stack use or
-physical headroom during later callbacks, hooks or unwinding.
-
-[host_stack.rs](host_stack.rs) checks explicit C API stack requests
-against the one-million-slot limit, including the private function
-position, 1.5Ã— growth and byte accounting for five emergency slots.
-The source-checked `reserve_stack` body attempts reservation exactly
-for valid requests. Failure returns zero. A return of one fits the
-current capacity and a larger reply covers the entire request within
-the limit. The model admits capacities down to the 21 slots left by reset and
-abstracts storage allocation as an arbitrary success or failure. It
-does not assume the C allocator can commit the proposed growth.
-`thread_prefix` scans outstanding calls backwards. The loop invariant
-excludes the requested thread from the suffix already visited. The
-returned prefix belongs to its most recent call or is zero if absent.
-This assumes a balanced sequence of successful pushes and pops. A C
-callback test reserves 4,000 positions through the parent while a second
-thread is active and compares the actual allocation at three depths.
-For a valid direct call, `enter_and_reserve` composes the caller prefix
-with the callee reservation. The trailing error handler is removed from
-the wire frame and the function slot stays below the visible arguments.
-The check assumes a well-formed caller prefix and a direct call without
-a suspended intermediate frame. The C shrink harness separately checks
-that a proposed shrink preserves the current top and reserved positions.
-The checked `callback_target` includes the function and the private
-base slot in a C callback's 20-slot minimum. Equality causes growth
-below the stack limit. In particular a reset followed by a no-argument
-entry grows from 21 to 31 slots, and 18 visible arguments grow a fresh
-40-slot stack to 60. `direct_entry` derives this boundary from the
-direct call wire layout. `rejected_entry` reconstructs the unentered
-base, arguments and memory error when a fresh resume cannot grow.
-The tests cover direct and resumed callbacks with and without a
-prefix and allocation refusal. This does not count hidden register
-frames or verify the foreign allocator.
-The checked `resumed_prefix` method counts the dormant function slot
-and pre-resume arguments below the callback. `resumed_call` pushes the
-result on the caller stack, finds it even over an older entry for the
-same thread, computes the exact nested growth boundary and restores
-the old stack. Its caller must provide a valid wire call and balanced
-nested requests.
-The same file checks the executable prefix calculation shared by C return
-and yield. The sequence proof relates a saved prefix to the resumed
-arguments and one-based result slots. The C hook test removes the
-receiver's metatable and runs collection during callback entry, then
-checks frame identities across suspension, continuation and return.
-It also inspects argument and result slots through `lua_getlocal`.
-The production census starts with one default stack per live thread and
-one LP64 state block per child. Replacing a default cost with an approved
-capacity preserves the sum and its bound, including on shrink. `census`
-proves the resulting total for any ordering of unique overrides, even
-when some thread IDs have died. Each live override replaces exactly one
-default. This assumes the live-ID snapshot and membership tests agree,
-each committed stack size is at most (MAX + 5) Ã— 16 bytes and native
-record charges fit a nonnegative signed wire value. The projection
-keeps the stack and record charges separate across stack replacement.
-[host_frames.c](host_frames.c) checks the actual shrink routine with
-up to six records, including every possible active prefix. It checks
-which records survive, the reported size and single releases. The
-production recovery helper keeps the entire list on success or yield,
-then runs this sweep on a protected error. The source guard anchors
-the synchronous return and the error continuation paths. The same
-harness passes each surviving list to the production reservation routine
-with success or refusal of either allocation. It checks list order, the
-exact charge including any partial pair, and reuse of existing spares,
-assuming a valid acyclic list and an allocator that returns normally.
-Each record in the live prefix may be executing, suspended with a
-continuation or held pending a return or failure. The list
-harness preserves the exact handler and signed handle of each survivor
-for every pair of parking and retention masks. To avoid a nested list search per symbolic
-record, `check_owner` separately proves the handoff for every positive
-handle. Parking a matching head and clearing the departing scope gives
-the negative handle and null handler used by the sweep. Unparking this
-state releases exactly that head, with or without a linked successor.
-The native matrix also unparks every suspended survivor in place,
-clears all retained markers and checks that only active handlers remain busy.
-A further check uses two ordered positive handles and distinct callback scopes.
-It verifies that resuming the child preserves its parent and cancelling
-newer continuations keeps the checkpoint alive. It checks the saved
-payload and selection of a separate reply buffer while suspended.
-The two-record check also models successive failures of a child and
-its caller. Neither failed record can be acquired as a continuation,
-even across cancellation at the initial checkpoint. Reset makes both
-records reusable. Before the first close method, `ResetFrames` discards
-interrupted continuations and clears retained markers. It preserves the
-backing stack capacity until cleanup finishes. The C regression checks
-the record charge inside the closer on a failed call and on a yield with
-or without a continuation, on both the main thread and a child. Plain yields and ordinary C returns awaiting implicit
-close methods use the same marker. A suspended return transfers its
-marker to the next closer. Completion or protected unwinding releases
-the marker. The checker pins the transfer and the saved debug prefix
-for unprotected continuation failures. The C tests check main and child
-threads with one or two returning callbacks inside a protected
-call or a direct resume. They inspect the error slots, original table
-identity and record charges after collection and reset. Releasing a
-completed return removes only the innermost marker and refuses to
-skip a still-active callback. This assumes an ordered live prefix and
-one retention notification per deferred native record.
-Control transfers and hidden Rust frames remain outside these bounds.
-The [C host checks](../docs/c-host.md)
-also cover the shared C growth and index arithmetic with CBMC in
-[host_bounds.c](host_bounds.c). The finalizer reservation check uses
-the production stack target for arbitrary top positions and capacities
-up to a million slots. It checks the exact 40-slot boundary, the cap
-and the byte conversion. The reply harness checks the request shape.
-Allocation failure, deferred execution and retry are differential tests,
-outside those arithmetic and framing checks.
-
-[host_load.rs](host_load.rs) checks the signed length fields, including
-the two -1 sentinels for source reuse and absent mode. `load_splits`
-rejects other negative values, overflow and oversized suffixes. The
-accepted boundaries reconstruct the original bytes from the source,
-name and mode slices, including empty fields. The executable `decode`
-projection calls this helper and models both vector splits by taking
-byte slices. It proves exact content for each returned field and
-distinguishes a present empty string from either omitted field. The
-source check guards the split order and alias fallback. Allocation
-and the subsequent Lua parser are outside this proof. The corresponding
-[CBMC harness](host_bounds.c) checks aggregate wire lengths on the C
-side.
-
-`writer_flag` proves that the 64 MiB writer bound keeps both marked
-and unmarked offsets intact after encoding and masking. Given ordered
-block ends with a trailing zero on each tagged block, `replay_literals`
-checks the exact slice bounds, including empty strings and embedded
-zeros. It proves one-based insertion order, no signed counter overflow
-and the successful prefix on a failing callback. Untagged zero-width
-blocks produce no insertion. The checker pins the fresh-string branch,
-end recording, output bound, directory replay and scratch write.
-Generation of a valid directory from an arbitrary prototype and
-effects inside the callback are outside this projection.
-
-## Register transition simulation
-
-Run `verus --crate-type lib verification/register.rs`. The [register
-model](register.rs) executes a word stream against a vector of independent
-registers and a constant pool. The reference semantics uses immutable
-sequences. For every initial state and finite instruction count for which
-the reference trace is defined, `execute` succeeds and returns the same
-program counter and register contents. Code and constants are unchanged.
-The proof relates each step to a functional update and uses the remaining
-trace as the loop invariant. Backward branches are allowed. The count
-measures dispatched instructions, so a consumed helper word or skipped
-instruction does not count as another dispatch.
-
-The simulation admits 53 primary opcode tags under these conditions.
-
-| Family | Admitted transitions |
-| --- | --- |
-| Transfers | MOVE, LOADI, symbolic LOADF, LOADK, LOADKX followed by EXTRAARG, LOADFALSE, LOADTRUE, LFALSESKIP and inclusive LOADNIL ranges |
-| Integer arithmetic | ADD, SUB, MUL, their constant forms, ADDI and UNM, with signed 64-bit wrapping |
-| Floor division | IDIV, IDIVK, MOD, MODK on signed integers with nonzero divisor, including the minimum divided by âˆ’1 |
-| String length | LEN on byte strings whose lengths fit in signed 64 bits |
-| Bit operations | BAND, BOR, BXOR, their constant forms, SHL, SHR, SHLI and SHRI and BNOT on integers |
-| Control | JMP, NOT, TEST, TESTSET and the nil check and backward jump of TFORLOOP |
-| Integer comparisons | EQ, LT, LE, EQK, EQI, LTI, LEI, GTI and GEI with integer operands and no floating immediate |
-| Generic loop setup | TFORPREP with no pending closers, nil or false in A+3 and a TFORCALL target |
-| Numeric loops | FORPREP and FORLOOP with integer inputs, nonzero step and batching disabled |
-| Closing | TBC on nil or false and CLOSE without pending closers or observable suffix aliases |
-| Assertions | ERRNNIL when the register is nil |
-
-The trace requires valid indices and in-bounds branch targets. Comparisons
-and tests consume a paired JMP or skip it, with both successors in bounds.
-Binary arithmetic and bit operations consume a following MMBIN, MMBINI
-or MMBINK word. For the admitted integer inputs, the runtime uses the
-primary operation and skips helper execution even with a numeric
-metatable. The proof assumes this dispatch decision. The model uses
-opaque identities for values it only copies or tests for truth.
-It models right-shift counts by wrapping subtraction from zero.
-
-LOADF stores the decoded signed immediate with a distinct float tag.
-The model does not verify conversion to IEEE 754 or numeric operations
-on these symbolic values. LEN reads a supplied byte length, with no
-proof that the token and length came from an actual string. TFORPREP
-swaps the control and closing slots and jumps to the iterator call.
-A scalar trace stops there. A mixed trace can execute TFORCALL and the following TFORLOOP.
-
-The numeric loop transitions use the same integer kernels as
-[loops.rs](loops.rs). They require both the jump target and control
-registers to be in bounds. The count is stored as signed bits, then read
-as unsigned on the back edge. A separate lemma checks this round trip
-for every `u64`. The LOADNIL lemma checks every cell inside and outside
-the destination interval.
-
-The source checker compares the complete `branch_target`, `primitive_integer`,
-`integer_remaining`, `integer_next` and `shift` bodies. It also checks
-wire numbers, twelve operand method bodies,
-the truth expression and eight dispatch arm groups in [bytevm.rs](../src/bytevm.rs)
-starting at Move, Loadi, Loadk, Loadkx, Loadfalse, Jmp, Test and Tforloop.
-These checks cover the selected text. The model supplies its own frame
-accessors and decoding for the admitted tags. It specializes arithmetic
-and comparison dispatch to integer inputs. It does not prove that the
-validator establishes the trace preconditions, that shared runtime cells
-refine the vector representation, or that every opcode dispatch, error,
-hook, collection or suspended call agrees with Lua.
-
-## Arithmetic helper operands
-
-[fallback.rs](fragments/fallback.rs) checks the operand plan for MMBIN,
-MMBINI and MMBINK separately from the primary opcode simulation. Given
-the frame at helper execution, it checks the event index, register,
-constant or signed-immediate selection and rejection of invalid events
-or out-of-bounds reads. MMBIN always reads register A then register B,
-regardless of K. MMBINI and MMBINK reverse operands when K is set.
-The proof also checks restoration of the original signed operand when
-ADDI encodes subtraction or SHRI encodes left shift, assuming the
-pairing and negation conditions checked in
-[validate.rs](../src/validate.rs). The source checker compares the complete
-`arithmetic_operands` kernel, the event list order and offset with [bytevm.rs](../src/bytevm.rs), plus the
-operator-to-method mapping and operand priority in [meta.rs](../src/meta.rs).
-
-[issued.rs](fragments/issued.rs) runs the register, immediate and indexed
-emitters and passes their second word to `select_method`. It proves
-selection for every emitted event and arbitrary current operands,
-including after hook writes. The statement covers original argument
-order and immediates even when the primary opcode uses negation.
-It assumes that execution reaches the helper.
-
-`select_method` composes those reconstructed operands with raw lookup in
-the binding write log. Table metatables use individual slots, numbers
-share a slot and opaque tokens here stand for functions. The first
-non-nil field wins, even false. Deleting the left field reveals the
-right method unless the metatable is shared, in which case both are
-absent. This assumes an accurate metatable snapshot and interned event
-keys in runtime order after any hook writes. Physical lookup, helper
-selection, hook execution, callability, diagnostics and invocation
-remain open. No primitive arithmetic is retried by this model.
-
-## Continuation delivery
-
-[continuation.rs](fragments/continuation.rs) runs under `flow.rs`.
-The source checker compares the destination, pause, suspension,
-operation and step types, plus `at`, `pause_hook`, `take_destination`,
-`evaluate`, `complete` and `accept`. The projection uses independent
-register cells, tokens for all values other than nil and booleans, and
-static error strings.
-
-The named-call theorem preserves the callee, arguments, event and
-metamethod label at suspension. A supplied result vector is consumed
-once and a second delivery fails without changing the projected state.
-Direct completion and delivery of the same single value agree for every
-destination, including comparison branches. Ordinary hooks discard
-their results before fetching the paused word. Arithmetic hook yield
-followed by a second suspension in the metamethod consumes the helper
-only once and delivers its first result, or nil, to the saved register.
-
-For a validated comparison site, `compare_after_call` derives both
-branch targets from the adjacent JMP and selects one using the first
-returned value and the K bit. Empty results count as nil. The proof
-applies the source-checked delivery path with no destination assumption.
-
-For CALL, `resume_call` derives the result destination from A and C.
-A native TAILCALL with a matching open RETURN uses a zero result count
-regardless of the encoded frame adjustment. The source-checked
-`native_tail_return` tests that condition at the post-fetch PC. This is
-the one case where the projection continues past a tail call. The proof
-preserves the fixed prefix and all received values of an open result
-list and connects the logical top to the next consumer.
-
-The result model assumes an in-window store and the correct saved
-destination. Result vectors, callee resolution, hook writes, debug stack
-visibility, physical spill storage, unwinding and GC are outside this
-theorem.
-
-For a validated open CALL or native TAILCALL followed by a matching
-open RETURN, `spilled_return` connects the selected PC, logical top
-and returned range to the storage proof in `open_results.rs`. When
-the incoming list fills the remaining registers and replaces the
-entire active spill, the round trip preserves all value identities,
-including nils and repetitions, and leaves earlier registers intact.
-This assumes disjoint slots, a representable top, reuse eligibility
-and no intervening mutation.
-
-For an open CALL or VARARG feeding CALL or TAILCALL, `spilled_call`
-uses the validated successor and the consumer's decoded A and B fields.
-It derives the lower bound on the producer base from the bytecode
-validator and consumes the logical top exactly once. Under the same
-adoption assumptions, `collect_after_store` reconstructs the full
-argument vector, including intervening fixed registers when the
-consumer starts earlier. This projects register cells to their values
-and does not require a particular allocation strategy for the result.
-
-For shorter scalar overwrites, `receive_prefix` in
-[selection.rs](selection.rs) proves that the visible range up to the
-new top is the original fixed prefix followed by exactly the received
-values. Slots above that top retain their old contents. The model
-assumes disjoint registers and a valid count of leading nils. It
-covers both compact and materialized spill buffers.
-The `truncate_visible` theorem follows the next CALL boundary. For an
-arbitrary earlier high-water mark, restoring a debug view exposes the
-retained prefix and nils throughout the discarded suffix. It includes a
-cut inside the compressed nil run and a cut beyond the stored tail.
-`call_after_write` composes both results for an open CALL following a
-scalar overwrite. The argument vector equals the intervening registers
-followed by the producer's entire list. The caller view consists of the
-untouched prefix, those arguments and nil padding to the wider extent.
-It assumes no hook mutation between the write and CALL.
-
-[arguments.rs](fragments/arguments.rs) verifies the production
-`abc_bits` encoder for every seven-bit opcode and all operand bytes,
-including both values of K. Its `emit_forward` theorem generates and
-executes both word streams with this encoder. The caller uses CALL or
-TAILCALL to enter a resolved hidden-vararg function running VARARGPREP,
-VARARG and RETURN. An ordinary caller accepts the open list and returns
-it with any preceding values. A tail caller transfers control directly.
-Both fixed and open argument ranges come from the caller's registers
-and current top. After any preceding values, the result is exactly the
-argument suffix beyond the formal parameters. The compiler regression
-`hidden_vararg_forwarding_matches_proof_words` checks the private
-vararg position and the emitted CALL, TAILCALL and RETURN fields for
-four concrete callers. The separate binding theorem checks nil padding, unused register initialization and
-the optimized drain after moving arguments. The checker compares
-`hole_prefix` and `argument_gap`, excluding only the specific loop proof
-clauses. The model requires both result windows to fit without spills.
-It abstracts the physical drain, function lookup, argument callbacks,
-debug visibility, heap effects and closure identity.
-
-## Fixed calls and returns
-
-The `invoke_fixed` theorem in [register.rs](register.rs) composes one
-CALL, a finite trace in the 53-tag fragment and one fixed RETURN, RETURN0
-or RETURN1. Both CALL counts must be nonzero. A CALL with fields B and C
-passes exactly B âˆ’ 1 arguments and requests C âˆ’ 1 results. Applying this
-model requires an already resolved callee with exactly B âˆ’ 1 fixed
-parameters, an independent, preallocated frame and no pending close
-actions. The theorem checks slot bounds. It has no prototype metadata
-from which to infer arity. Its callee is nonvariadic. A fixed RETURN
-requires B greater than zero and C equal to zero, even for zero results.
-The validator instead requires C equal to the fixed parameter count
-plus one for hidden-argument functions, outside this theorem. RETURN0
-and RETURN1 do not use C.
-
-The executable model copies arguments, initializes the remaining locals
-to nil and executes the callee from PC zero. On return, each caller slot
-is checked against the requested result list and the pre-call frame.
-Extra results are discarded, missing results are padded with nil, and dead
-slots above the arguments stay cleared unless overwritten by results.
-The caller resumes at the next instruction. Since the callee cannot
-observe caller slots, the model combines clearing and result placement
-into one pass. The source checker compares `result_end` and `split_range`
-with the runtime. The proof excludes dynamic function resolution,
-nested calls, upvalue sharing, yields, hooks, GC and open result lists.
-
-## Shared cells and raw table access
-
-[bindings.rs](fragments/bindings.rs) checks a straight-line fragment with
-GETUPVAL, SETUPVAL, GETTABUP, GETTABLE, GETI, GETFIELD, SELF, SETTABUP,
-SETTABLE, SETI and SETFIELD. Multiple register and upvalue addresses can
-refer to the same mutable cell. The decoder selects registers, upvalues,
-constants and byte immediates from instruction words. The simulation
-relates a loop over the words to recursive state updates on sequences.
-
-The raw table model accepts integer and interned text keys. A reverse
-scan of a write log implements latest-write lookup, including deletion
-by assigning nil. A store followed by a load through different bindings
-for the same table and key returns the stored value. SELF saves the base
-before writing the result, with both inputs read before either write.
-The proof assumes valid addresses, successful allocations, stable table
-identities and ordinary strong tables without metatables. It leaves the
-actual hash and array storage, key conversion, collector and hooks open.
-For validated bytecode, the key constants in GETTABUP, GETFIELD, SELF,
-SETFIELD and SETTABUP must be byte strings of at most 40 bytes, as
-required by [validate.rs](../src/validate.rs). The model identifies
-strings by tokens paired with lengths. It does not enforce that limit
-or verify interning.
-
-## Closure captures and hidden arguments
-
-[capture.rs](fragments/capture.rs) checks the cell selection loop of
-CLOSURE. Each valid descriptor selects the parent's register
-or inherited upvalue address, in descriptor order. A subsequent write
-to any cell changes the observed value at a captured position exactly
-as a read through that address would. This covers duplicate captures.
-In mixed traces, CLOSURE checks a prototype index, builds the address
-vector and allocates a fresh identity from a monotonic counter shared
-with table allocation. Existing identities in cells, arguments, constants
-and the table log precede this counter. A self-capture observes the
-new closure after the destination write. With immutable descriptors
-and address maps the model can recompute the vector from the prototype.
-CLOSE excludes suffixes aliased by any descriptor. Invocation uses the
-prototype index only for scalar bodies that never read captured slots.
-Physical registration, reference counting, GC and arbitrary callback
-lifetimes remain open.
-
-[variadic.rs](fragments/variadic.rs) handles hidden arguments only.
-VARARGPREP runs at entry without packing a table. VARARG with K clear
-and C nonzero writes C âˆ’ 1 results starting at A, padding with nil or
-discarding excess values and preserving every other cell. GETVARG
-requires B equal to the fixed parameter count. It reads an integer or
-string key from C before writing A. The integer case uses one-based
-indexing with nil for absent positions. A designated single-byte token
-represents the string `n` and reads the count. Other strings yield nil.
-The proof assumes a validated variadic frame, immutable hidden arguments
-whose count fits in a signed 64-bit integer, and consistent text tokens.
-It excludes float-key conversion, open result lists and packed tables.
-
-## Table constructors
-
-[constructor.rs](fragments/constructor.rs) extends the raw table model.
-NEWTABLE consumes EXTRAARG, writes the next table identity into A and
-advances the identity counter. At allocation, all table identities
-present in cells, constants, hidden arguments and the log must be below
-that counter. Induction over the log proves every lookup on the fresh
-table yields nil. Existing log entries are preserved. These identities
-are abstract and increase monotonically. The runtime allocator can
-reuse a free slot. Relating successive occupants of that slot to distinct
-model identities remains outside the proof.
-
-SETLIST requires a nonzero six-bit count, a table in A and sufficient
-source registers. The ten-bit low offset combines with EXTRAARG when
-K is set. The proof checks that a loop of writes at successive integer
-keys agrees with the reference log. A separate readback lemma checks
-every address. The destination interval reads A+1 onward, including nil
-for deleted entries. Other keys and other tables retain their values.
-The source checker compares `vb`, `vc` and the complete `list_key`
-helper with Rust.
-
-This model assumes valid extension words, successful reservations,
-representable sizes and no observable callbacks. It omits the allocator,
-hash and array sizing, capacity changes, failure paths, GC, weak tables
-and open SETLIST inputs.
-
-## Mixed register and binding traces
-
-[interleave.rs](fragments/interleave.rs) composes eight executable
-step functions in the same Verus unit. Any finite trace can interleave
-53 register tags, 11 binding tags, three hidden argument tags, two
-constructor tags, CLOSURE, CONCAT, four exact arithmetic tags and two continuing
-call tags, provided each executed step meets its fragment's
-preconditions. A single program counter follows
-the actual branch and skip decisions of the model. The register window
-must occupy distinct consecutive cells starting at zero. Upvalues can
-alias those cells or one another, including in the remaining cells.
-The register and binding fragments use the same constants.
-
-For TBC on nil or false, the runtime does not register a closer. Both
-TBC and CLOSE assume an empty closer stack. CLOSE additionally requires
-that no upvalue in the layout refer to a register at or above A. The
-`close_projection` lemma compares fresh copies of that suffix with the
-old register window. Every readable register or upvalue retains its
-value, and the equality relation on their cell addresses is unchanged.
-The mixed trace can therefore keep its old layout. This excludes external
-observers of cell identity and aliases hidden in other closures.
-
-The proof checks that synchronizing the window preserves all cells
-outside it and restores agreement after each step. Execution yields
-exactly the cells, table write log, next table identity and program
-counter specified by the
-recursive transition on this common store. This is a simulation between
-models. The runtime does not copy the register window this way. The
-proof leaves the representation of shared runtime cells open.
-
-### Mixed calls and exits
-
-[calls.rs](fragments/calls.rs) uses a closure prototype or opaque token as an index
-into a fixed set of resolved, nonvariadic function templates. Each
-template has a register count, arity, constants, code and a fuel witness.
-The call proof builds a fresh register window, executes the existing
-53-tag scalar interpreter and checks the return instruction reached
-after that many steps. The witness supplies no result values.
-
-CALL takes Bâˆ’1 arguments, discards excess arguments, fills missing
-parameters with nil and requests Câˆ’1 results. Its writes specify the
-value of every cell, including cleared dead temporaries in the caller
-and untouched cells outside the window. TFORCALL passes A+1 and A+3,
-keeps A+2 intact and writes C results starting at A+3. Both require
-fixed lists. A subsequent TFORLOOP uses the new control value.
-
-The `complete` theorem composes a mixed prefix with a terminal RETURN,
-RETURN0, RETURN1 or TAILCALL. It checks the final list of values and
-the accumulated table write log and allocation counter. A pure Lua
-tail target forwards the entire result list, with no continuation in
-the caller. There are no pending closers, open result lists, hooks,
-observable retired slots, native targets or suspended continuations.
-The callee cannot invoke another function or observe mutable caller
-state. Actual closure lookup and physical stack reuse remain open.
-
-### Exact arithmetic
-
-[numeric.rs](fragments/numeric.rs) covers POW, POWK, DIV and DIVK
-for integer and integral float operands in the interval [âˆ’2âµÂ³, 2âµÂ³].
-It checks register and constant routing, arithmetic suffix consumption
-and the float tag of the result. Division requires an exact integral
-quotient and excludes division by zero and negative zero results. The
-verified floor kernel supplies the zero remainder and quotient identity.
-For nonnegative exponents the model proves repeated multiplication
-equals the mathematical power with every intermediate value in range.
-The correspondence to machine conversion and libm rounding on that
-domain remains an assumption. The proof does not handle inexact or
-non-finite results.
-
-### Mixed concatenation
-
-[strings.rs](fragments/strings.rs) reduces two or more strings right
-to left. It joins actual bytes, locates the result by a verified linear
-search through an immutable byte pool and checks the bytes and length
-of every suffix in the window. All external cells and the rightmost
-operand stay untouched. Input tokens index their contents, including
-embedded zeros. The pool must contain each suffix. To model Lua string
-identity, use unique tokens for equal contents throughout the trace.
-This does not model interning by the runtime, allocation failures,
-numeric conversions, yielding or user-defined concatenation.
-
-## Dispatch coverage and limits
-
-Of the 85 [wire tags](../src/opcode.rs), 77 can start a continuing
-mixed-model step and four can end it under the restrictions above.
-Four suffix words can only occur as part of another operation. The count describes the model. Only
-the selected runtime bodies and dispatch arms listed above are compared
-directly with [bytevm.rs](../src/bytevm.rs).
-
-| Wire numbers | Tags | Boundary |
-| --- | --- | --- |
-| 46â€“48 | MMBIN, MMBINI, MMBINK | Arithmetic suffixes consumed on success. Operand reconstruction and raw method selection are checked separately. Calls remain open |
-| 84 | EXTRAARG | Suffix consumed by LOADKX, NEWTABLE and extended SETLIST |
-
-The `execute_not` specialization connects the validated NOT wire word
-to one register update and one PC advance. It reads the source before
-overwriting the destination when A and B coincide. The checker follows
-the unary dispatch into its ready result, including the nil-or-false
-truth predicate and the register write. The scalar projection assumes
-distinct register indices have distinct live cells.
-
-The `execute_primitive_unary` specialization uses the same ready
-register path for integer UNM, integer BNOT and byte-string LEN.
-It checks wrapping negation, bitwise complement, and byte length
-respectively. The length input is representable as an i64. Each operation
-reads the original B and writes only A, with a one-word PC advance.
-The checker pins primitive selection and each numeric or length
-operation. The projection uses subtraction from zero for the standard
-library's wrapping negation. Other operand domains and metamethod
-execution remain open.
-
-The `execute_integer_arithmetic` specialization links successful
-integer binary instructions to register, constant or signed immediate
-operands and skips the paired arithmetic helper. It checks the
-destination-only update and the two-word PC advance. Source checks cover
-the add/subtract/multiply fast path and ready integer bitwise, shift,
-quotient and remainder paths, including SHLI's reversed operand order.
-The projection assumes integer operands, a validated suffix, and
-nonzero divisors. Float results and metamethod dispatch remain open.
-
-The `execute_register_condition` specialization connects integer
-comparisons EQ, LT, LE, EQK and the immediate comparisons with TEST
-and TESTSET. A ready result is compared against the instruction's
-condition bit. A match takes the paired JMP without an independent
-dispatch, and a mismatch skips it. Only a matching TESTSET copies B
-into A. Source checks pin the operand forms, integer and truth
-predicates, condition completion and paired jump. Float comparisons
-and yielding metamethod comparisons remain outside this projection.
-
-The `execute_register_load` specialization distinguishes signed
-integer and float immediates, direct and extended pool operands,
-boolean loads, and the inclusive LOADNIL range. A validated LOADKX
-consumes its EXTRAARG without dispatching it. LFALSESKIP skips its
-paired LOADTRUE. All other load forms advance one word. Source checks
-pin the load arms, validated slot spans, pool access and EXTRAARG
-decoding. The scalar proof abstracts literal materialization from the
-pool and represents the exact signed input to the LOADF cast.
-
-The `execute_integer_for` specialization connects FORPREP and
-FORLOOP to the integer control kernels. FORPREP stores the count,
-step and initial index or skips an empty loop. FORLOOP reads the
-current control values, writes back only the decremented count and
-next index when active, and selects the encoded back edge. The
-checker pins conversion, slot order, validation and the guard that
-can bypass acceleration. This projection assumes an admitted
-instruction, all-integer controls, a nonzero initial step and that
-FORPREP does not accelerate, for example when a budget is set.
-
-ERRNNIL fetches one word and either continues for nil or raises the
-non-nil declaration error without changing any register. TBC reads
-the cell and value at A and passes both to close registration. The
-registration model admits only increasing close positions, skips nil
-and false, preserves the old lists on rejection, and saves the same
-cell identity on success. The checker follows runtime validation,
-dispatch, and the raw close-method gate. Diagnostics and execution
-of the eventual closer remain outside this slice.
-
-The `lower_and_execute_scalar` refinement assembles the compiler's
-single word for nil, boolean literals, NOT of a scalar literal, or NOT
-of an already-resolved local. It checks the ABC fields and then feeds
-that word to the same modeled register dispatch. The result equals
-the source expression's value, even when the local and destination
-are the same register. The checker pins literal truth folding, local
-operand selection, instruction emission and the ABC constructor.
-The projection starts from the compiler's expression classification
-and a valid one-byte register assignment. Parser and name resolution,
-NOT of arbitrary expressions, short-circuit De Morgan lowering, and
-double-NOT comparison rewriting remain separate obligations.
-
-The integer initialization and immediate addition refinement first
-lowers an integer literal to LOADI in its biased signed range, or to
-LOADK or LOADKX using a supplied interned index outside that range.
-It then lowers addition of a signed-byte literal to a resolved
-integer local as ADDI with its MMBINI suffix, including the original
-operand-order flag. The model executes both fragments, checks
-wrapping addition and proves the combined PC advance. The checker
-follows the compiler's load, local and immediate selection branches.
-The projection assumes the expression still has a resolved local
-at lowering time and that the interned index names the right
-constant. Constant propagation, large-immediate arithmetic
-fallbacks, and actual metamethod execution remain separate.
-
-The local integer condition refinement follows the source compiler's
-priority: use a signed-byte immediate when possible, otherwise use
-a short pool operand for equality or inequality. It checks swapped
-source operand order, the inequality polarity bit, and the patched
-JMP displacement. The generated pair jumps over the body when the
-source comparison is false and falls through when it is true, with no
-register writes. The checker follows the compiler's comparison,
-conditional body and patching paths. A resolved local, legal jump
-target and matching interned index are inputs. Scratch-register
-fallbacks, float operands, and metamethod comparisons are outside
-this optimized slice.
-
-Captured scalar equality can use GETUPVAL followed by EQK for a
-short pool index. The model covers nil, boolean, integer and string
-pool operands, and proves the same layout and branch rule for float
-pool operands given the ready numeric equality result. Signed-byte
-integers and integral floats use the immediate family, including the
-float type bit and swapped operand order. The immediate execution
-model uses an integer capture and the exact value of the encoded
-operand. Both optimized paths write only the capture scratch slot.
-A pool index above 255 selects register lowering when no immediate
-applies. The checker follows compiler selection and patched jumps.
-Pool interning, equality of text content tokens and resolved upvalues
-are inputs to the refinement. Signed zero produced by unary minus
-and NaN-producing division keep ordinary expression evaluation.
-Compiler tests cover their comparison results through bytecode execution.
-
-## Arithmetic and runtime models
-
-[`floor.rs`](floor.rs) verifies the signed `floor_pair` kernel from
-[`src/ops.rs`](../src/ops.rs) on every pair of `i64` values. Zero divisors
-return `None`. The minimum dividend with divisor âˆ’1 returns the minimum
-and a zero remainder. In every other case the postcondition uses mathematical
-integers to check the quotient identity, the remainder sign and the strict
-bound on its magnitude. The proof derives truncating division from Euclidean
-division and verifies the sign-mask test and that the adjustment fits.
-Kani independently checks the error wrapper on a small domain and every
-dividend with divisor âˆ’1.
-
-The register model imports this same file. For nonzero divisors the
-model projects the quotient or remainder from the verified pair. The
-floor proof runs both standalone and inside the register unit. Summing
-Verus counts across units therefore counts these checks twice.
-
-Run `verus --crate-type lib verification/border.rs` for the table length
-search model. It proves that the returned integer is zero or present, and
-its successor is absent, even with holes. The original `border` lemma takes a missing key as a witness.
-The implementation proof `sparse_border` instead requires that the
-number of occupied positive keys through `live + 1` is at most the live
-count. Each successful downward probe preserves a strict deficit of
-occupied keys, so the search stops above zero. The second loop narrows
-a present-or-zero lower bound and a missing upper bound until adjacent.
-The body checker compares the signed search with the Rust helper and
-checks its fallback call after the contiguous-array shortcut and
-the guarded hint. It assumes faithful
-membership snapshots, a correct live count and room for the upper bound
-in an i64. The shortcut and concrete hash storage are separate obligations.
-
-Run `verus --crate-type lib verification/loops.rs` for integer FORPREP.
-The increasing and decreasing lemmas prove that the last value selected by
-the quotient stays inside the bound and one more step crosses it. Their
-premises exclude empty loops and assume a rounded limit. The executable
-`integer_remaining` contract also covers empty ranges and all signed
-endpoints with any nonzero signed step. It establishes a live-loop
-invariant over the current index, signed step, rounded bound and unsigned
-remaining count. The `integer_next` transition preserves that invariant
-and strictly decreases the residual count, or terminates exactly when
-the next index would exceed the bound. The mathematical candidate past
-the last iteration need not fit in `i64`. These proofs assume successful
-numeric conversion, no external writes and intact counter bits across
-register transfers. The Kani harness in
-`src/numeric_loop.rs` calls `Control::prepare` and, for nonempty loops,
-`Control::advance` once. It checks all signed 64-bit endpoint pairs for
-steps 1, âˆ’1, 2, âˆ’2 and the minimum signed integer against widened arithmetic.
-It checks the initial count, the transition decision and the resulting
-index and counter, including a failed advance. Rust tests additionally
-exercise steps 3, âˆ’3 and the largest signed integer at selected endpoints,
-and rejection of a zero step. Arbitrary steps, floating conversion, debug
-writes and preservation by the compiler remain outside this harness.
-
-The `visit` lemma considers every offset from zero through the initial
-remaining count. The mathematical index fits in the signed interval and
-the residual count is exact. The `exact_resume` lemma uses that interval
-to recover equality from the wrapping result of `resume_index`.
-[loop_visits.smt2](loop_visits.smt2) checks both mathematical implications
-independently, including offsets greater than the maximum signed integer.
-The body checker pins the poll that publishes the restored index and
-remaining count. This requires the selected batch to supply the actual
-residual count, and assumes no debug edits before the poll.
-
-The last four queries check the number of visits and residual count
-for both batch policies. For the fixed policy, every nonterminal batch
-advances 1024 times. For the aligned policy, a first partial batch
-ends at the nearest smaller multiple of 1024, then the polls visit each
-remaining multiple down to zero exactly once. The final isolated visit
-performs no additional poll. The Rust body guard checks both schedules,
-and Kani tests the arithmetic of the production helpers. This does not
-establish the timing of hook installation by a separate host thread.
-
-Run `verus --crate-type lib verification/mark.rs` for the abstract marking
-model. Rounds propagate strong edges from marked objects and ephemeron
-values only when both table and key are live. The proofs establish
-monotonicity, root preservation, containment in every closed superset of
-the roots and leastness at convergence. For any finite enumeration covering
-a closed heap containing the roots, each changing round strictly decreases
-its unmarked position count.
-This proves convergence within the enumeration length even with duplicate
-positions.
-
-The queue proof in the same file replays any finite expansion order
-that processes only previously queued objects. Each pop discovers
-ordinary successors, values waiting on this key, and entries whose key
-was already marked when their table was expanded. This includes a table
-used as its own key. When the sets of expanded and discovered objects
-coincide, the result equals the fixed point of the round-based model.
-The extended proof uses a finite map from keys to sequences of waiting
-values. Removing a key wakes precisely its bucket. Appending all
-unresolved entries preserves the pending invariant regardless of order
-and repeated values. A duplicate pop makes no change. For every drained
-expansion trace, the second pass reuses both the marked set and pending
-map and reaches the same closure as a fresh mark seeded with all ordinary
-roots and unreachable finalizable objects together. In particular a
-resurrected key in a previously marked ephemeron table keeps its value.
-The LIFO step theorem recovers the discovered set as the union of the
-marked set and the sequence of pending stack elements. Popping the last
-element, appending its waiting bucket and then its ready successors
-implements one abstract step. An empty stack implies a drained state.
-For any finite trace of these steps starting with the root sequence
-and ending with an empty stack, the marked set equals the stabilized
-round result. The trace need not deduplicate the stack or the roots.
-The lexicographic rank counts unmarked positions in an enumeration of
-the finite heap, then stack length. A first visit decreases the former
-even when it pushes many duplicates. A duplicate decreases the latter.
-Given finite precise streams, the recursive construction supplies a
-drained trace starting from roots. It also supplies one starting from
-the finalizer batch and the old buckets. Both end at the least closed
-superset of their respective root sets without a supplied round bound.
-These results assume accurate edge enumeration for each expansion and
-a fixed graph of strong and ephemeron edges during the atomic pass.
-The model does not prove the BTreeMap implementation or enumerate roots.
-
-[finalization.rs](finalization.rs) checks six runtime bodies. The
-snapshot partition preserves registration order in each subsequence.
-`combine_finalizers` prepends a fresh batch to deferred IDs and empties
-the queue, including the swap when there is no new work. `attempt`
-puts that exact sequence back on a busy or refused dispatch without
-emitting an event. Once ready, it visits older work in reverse before
-visiting the fresh batch in reverse. `collect_batch` composes this transition
-with the live/dead partition. Its chronological history covers any number
-of refusals, including empty batches. For every event reached, the offset
-of a batch equals the number of IDs in earlier batches. Reservation outcomes
-are inputs.
-
-`post_atomic_step` applies the rounded sweep allowance and callback
-selection in one request. It models the candidate vector by length,
-as established by `release_objects`. For any positive work quota,
-a request either pauses or strictly decreases at least one of the
-remaining batch, candidate and callback counts. The strict pause
-comparison includes the original sweep work, the selected reservation
-outcome and the emptiness of the remaining candidate vector.
-
-`scheduled_dispatch` uses the [same production budget helpers](fragments/host_budget.rs)
-as the sweep proof. It composes the computed suffix length with
-`dispatch_suffix` and the strict pause comparison. A successful
-reservation with empty arena work signals pause exactly when the
-available balance exceeds ten times the original queue length.
-On refusal, any positive remaining balance suffices with empty work.
-
-`dispatch_suffix` checks the incremental host path. Only the suffix
-selected by the work quota is offered to `attempt`. On refusal the
-entire original queue is restored. Otherwise the prefix remains and
-the callback order is the reverse order of the selected IDs, including
-the report that causes any early exit. This assumes the callback does
-not enqueue additional work during the slice.
-
-The finalizer model suppresses hooks, visits the pending IDs in reverse
-order and restores the incoming busy state and pending error. Failures
-emit warning events without shortening the batch. An exit without
-closing stops the model immediately after its own event. Reports are
-inputs and the model does not execute callbacks. For a strictly ordered
-stack of paired registers and values, the verified pop operation and
-drain loop remove exactly the suffix at or above the CLOSE threshold in
-reverse order, preserving lower slots. The model represents a value
-by an opaque token and assumes each pop completes.
-
-The same model uses the production `standard_stream` and `plain_stream`
-predicates to check arbitrary shutdown snapshots. Under the assumption
-that the canonical FILE* handler is the native `reader.finish`, each
-accepted receiver follows its immediate-return branch. Dispatch of an
-all-success snapshot preserves the hook flag and pending error, with
-no warning or early exit. Kani checks the receiver guards for arbitrary
-IDs and metatable assignments. This does not model the map lookup,
-signals or host callbacks. Tests cover mixed snapshots, a copied
-handler under the wrong metatable, hooks and budgeted execution.
-
-Two Kani harnesses in [`src/gc_edges.rs`](../src/gc_edges.rs) check the
-runtime's entry classifier on symbolic table IDs, both weakness flags,
-key liveness and absent or present object endpoints, and the two-way
-index translation between a finite table/function arena and the sweep
-bitmap when its size is representable. Threads have no bitmap position.
-Tests compare the collector with a synchronous three-node reference
-closure for 2,048 combinations of roots, strong links, optional entries
-and weak modes. A suspended coroutine test checks a key retained and
-then cleared through a shared upvalue. These checks do not establish
-completeness of root discovery in arbitrary programs.
-
-Run `verus --crate-type lib verification/generations.rs` to check
-`Collector::finish_mark` on the production policy fields and a generic
-`BTreeSet`. With a lawful key order and the counter invariant, the proof
-checks the saturated growth and recovery comparisons, the mandatory major
-after eight minors and the full-collection reset. The transition models
-`clone_from` by assigning a clone under clone equality. It links the old set
-to the ordinary mark snapshot via `gc_graph::tenured`. In `mark.rs`,
-`tenure_after_atomic` shows that a minor preserves prior old roots and that
-pending finalizers cannot enter that snapshot. The checker pins the ordering
-of tenure and finalizer discovery. For the stable string loop, a fixed graph
-with every registered finalizer rooted gives the same least mark set on
-either pass. With that cardinality as the base, `stable_checkpoint` resets
-debt, preserves the old set and schedules a major exactly at count eight.
-The checker expands the two arguments read before mutably borrowing the
-collector. These results assume the fast path established stability.
-The graph and comparison assumptions
-still require a faithful projection of runtime objects.
-
-Run `verus --crate-type lib verification/bitmap.rs` to verify the executable
-`entry_edges`, `endpoint_live`, `slot` and `object` helpers. The first checks key retention
-and value admission for each object variant against the weak flags and
-the supplied marked-set lookup contract. It leaves correctness of the
-lookup and subsequent queue processing to separate checks. The second
-checks weak endpoint retention against a lookup contract. A verified
-two-phase model removes unmarked weak values in previously discovered
-tables before resurrection. Later discoveries use the final mark for
-both keys and values. This distinguishes side data retained through a
-resurrected weak key from a weak value cleared by the first mark.
-For representable arena sizes and valid IDs,
-the helpers preserve each slot and non-thread object on a round trip.
-Tables precede functions, distinct objects never share a slot, and threads
-are excluded. The checker compares the Object and Target variants and all five
-kernel bodies with the runtime. The fifth kernel, `weak_mode`, searches
-for key and value flags only before the first NUL byte. `enumerate`
-composes this parser and `entry_edges` over each finite sequence of
-entries, preserving the ready order and the ordered stream of deferred
-key/value pairs, including duplicates. The checker compares `from_key`
-and `from_value` bodies with Rust and checks both enum definitions after
-erasing inline scalar payloads. Userdata shares the table arena while
-function and thread IDs keep their tags. `table_edges` filters nil
-array and sparse slots and checks the edge order against expansion of
-the combined sequence. A compact identity range contributes no edges
-in any weak mode. `edge_membership` checks the ready and deferred
-projections separately against strong edges and ephemerons. A pair is
-deferred exactly when its key was previously unmarked and differs from
-the expanded table. `pending_projection` assigns disjoint integer
-identities to table, function and thread objects. It discharges the
-shared [pending-list predicate](fragments/gc_graph.rs) used by
-`mark.rs` for the encoded pairs, assuming the tableâ€™s weak-edge row
-matches its entries. `ready_projection` compares the ready stream with
-the outgoing predicate used by `wake`, including the unconditional
-metatable edge and immediate keys. The `enumeration` theorem proves
-the shared `precise` condition for any immutable rows describing those
-strong and weak relations. It constructs the key bits from the evolving
-mark set and the current object. The executable model `scan_table`
-takes initialized array and sparse slots, mode bytes and a slice of
-previously marked objects. It filters holes, recomputes all key bits,
-including self-keys, and checks both `outgoing` and `enqueues` for the
-result. Its shared `gc_graph::scan` postcondition is the first-visit
-premise of `pop_scan` in `mark.rs`. The encoding proofs retain the
-metatable prefix and the order and multiplicity of both object streams.
-A linear scan represents marked-set membership. This assumes
-the supplied row describes the relevant heap edges and that the slices
-match the live runtime state.
-
-The executable models `scan_function` and `scan_thread` establish the same
-`gc_graph::scan` contract without deferred edges. They project object
-references in order from supplied slots. Functions visit the wrapper
-thread, callback slots, bytecode upvalues and closure locals. Threads
-visit peer values, then the failed function identities and deferred C
-frames only for the failed callbackâ€™s own thread, then test and debug values. They visit the entry function for a new
-thread or the error and activation values for a failed one. Suspended
-threads visit activation values without an error prefix. The source
-checker pins these dispatch sites and both frame visitors. `trace_stack`
-constructs the activation sequence in order, including owner, registers,
-direct captures, varargs, closers, API slots and protected
-handlers. An owned Lua frame traces its owner and skips the frame's saved
-capture slice. An unowned frame visits the entire slice. The owner supplies
-the current captures through its function row. This assumes the supplied slices represent each borrowed
-slot at traversal time and the graph rows describe those slots.
-
-`read_debug` constructs the debug portion of both traces. Active
-functions precede the protected roots. On a parked thread the functions
-come last. The protected roots include the optional hook handoff,
-staged operands in order across all depths, original hidden argument
-prefixes and the bindings of pcall and xpcall. The frame traversal stops
-at the shorter of the function and binding rows. This uses the supplied
-classification of protected functions and snapshots of borrowed cells.
-The source guard checks the shared visitor and both calling sites.
-`active_debug_live` and `parked_debug_live` show that a collectable
-value at any staged operand, original slot or protected binding in the
-visited rows survives completed marking. The active proof uses the
-snapshot root set. The parked proof needs a marked owning thread and
-its strong edge row, and applies to each thread state.
-`replaced_operand` proves that an edit retains the new object and
-allows the old one to become unmarked. It assumes a root partition
-into the staged operands and every other seed, no remaining alias in
-either part and no incoming edge enabled by other marked objects.
-Self-edges and ephemerons requiring the removed object do not force it
-to stay live. The result concerns marking, before finalization or reuse.
-
-`seed_stack` projects exported and explicit roots, flattened extras,
-live slots, pending errors and debug values. It adds globals, primitive
-metatables, the main thread, stdout, reader roots, registry, modules and
-deferred finalizer IDs,
-then the previous generation for a minor pass only. `put_readers`
-flattens the optional file metatable, stdin, stderr, input and output
-fields in order, including duplicate IDs. Every present reader ID is
-in the graph's root set. Every deferred ID is likewise an ordinary root
-on both full and minor passes. The checker pins `Readers::roots`.
-The exact output
-sequence satisfies `gc_graph::seeded`, the initial premise in
-`drained_pass`, for a heap whose roots are the identities of these
-snapshots. The checker compares root collection order and the minor
-condition. Extracting those snapshots from the real VM remains open.
-
-The C peer uses a separate ordered map for table and closure wire IDs.
-In `queue.rs`, `identity` checks the actual lookup and checked increment
-body with a generic ordered object key and a borrowed error string.
-`retire` projects the map removal and release append in `forget_identity`.
-`reuse` composes these operations before release delivery. It preserves
-the other mappings and returns an ID above all old and queued IDs, or
-leaves the key absent on counter exhaustion. It assumes valid key order,
-a valid map and IDs between 3 and the counter, initially 4.
-`distinct_wires` establishes uniqueness and disjointness of live and
-queued IDs for the initial registry and globals. The invariant survives
-fresh issue, retirement, withdrawal without notification on constructor
-refusal and draining the queue. Given successful publication of any
-live address, `deliver` projects its client
-bucket as a sequence. It checks both signs of a wire ID, first-match
-lookup and unlinking under arbitrary collisions. No queued release
-removes the live signed ID and address pair. The checker pins the bucket
-count, lookup, unlink and delivery sites. C pointer validity, allocation
-approval, template visibility and transport are outside this proof.
-
-For a fresh `coroutine.wrap` child and closure key, `publish_wrapper`
-uses the same executable identity allocator to cover thread refusal,
-wire exhaustion, closure refusal and successful publication. Declining
-the closure consumes the new number, removes its mapping and leaves
-the release queue unchanged. With the registered handles and published
-states held fixed until a completed drain, `wrapper_handles` proves
-that a registered but unpublished child is released exactly once.
-Existing release candidates are unchanged and thread zero is retained.
-The checker pins the corresponding registration and cleanup sites.
-The model treats allocator replies as inputs and assumes transport
-completion. The `lua_thread_handles` fixture forces each refusal and
-checks that later collection returns the child count to its baseline.
-
-Run `verus --crate-type lib verification/queue.rs` for the source-checked
-`pop_mark` step in the collector. Its contract describes the exact stack,
-marked set and pending map after an empty pop, duplicate or first visit.
-A first visit removes just the matching bucket, appending its values in
-order with duplicates intact. This relies on the standard collection
-contracts, valid trees and a key order consistent with equality.
-`pop_refines` in `mark.rs` uses that same [postcondition](fragments/queue_step.rs)
-to show that a nonempty pop, followed by the two specified edge streams,
-gives the graph's `progress` step. It assumes injective object identities
-and matching marked membership and waiting buckets before the pop. It
-establishes that correspondence immediately after waking the key.
-`waiting_after_scan` extends it over an arbitrary sequence of deferred
-insertions, retaining order and duplicates in every bucket. The Rust
-`defer_value` kernel in `queue.rs` proves insertion into a new bucket
-and append into an existing one. Its postconditions imply the shared
-`deferred` relation consumed by every step of `wait_steps`.
-For a complete trace of these operations, `drained_pass` relates the
-final runtime set view to graph reachability for every object identity
-once the graph reaches a fixed point. `atomic_trace` then proves that a
-second traversal retaining the concrete visited set and waiting map
-reaches exactly the closure augmented with the batch of pending
-finalizers. `scheduled_batch` proves the stack membership condition for any
-registration order, including duplicates, given the shared partition and
-correct liveness flags. Clearing weak values can also drop a strong key
-from an already visited table. `after_clearing` proves that changes to
-visited rows are immaterial because duplicate pops do not scan them.
-`atomic_pass` combines those results. It consumes the scheduler's shared
-partition and the `finalizer_stack` projection, then uses the actual
-post-clearing scan trace. Both traversals supply `marked_exact`, and
-the second preserves the pending index and every prior mark. The source
-checker pins selection, early exit, clearing and requeue order.
-This assumes that clearing weak values preserves the graph of
-strong and ephemeron edges on unvisited rows, the initial stack
-encodes the roots and each first visit enumerates the graph's outgoing
-and deferred edges. It does not establish those hypotheses for the full
-VM or cover iterator internals,
-arena bounds, bitmap allocation or the removal of side metadata.
-
-`sweep_work` checks both ways of constructing the sweep candidates from
-valid arena snapshots. The dense path clears a bitmap at each excluded
-slot. The sparse model tests membership by a linear scan. Both produce
-the same ordered sequence, without duplicates, for any representable
-combined arena size. For a valid identity, membership means it is a table
-or function outside the exclusions. Threads have no slot. The proof
-uses the supplied exclusions. `sweep_from_mark` constructs them from
-separate table and function free lists and a marked-set snapshot. It
-selects the dense path for more than 512 free slots. Given the
-`gc_graph::marked_exact` from either pass, its candidates
-are precisely the non-free table and function IDs outside the live set.
-The checker pins both production branches. This assumes in-range
-snapshots and accurate membership of the marked iterator. It does not
-establish the initial free-list invariants.
-
-`sweep_slice` carries that worklist partition through any nonnegative
-budget using the guest table lengths for the additional saturating charge.
-Each pop transfers one unmarked identity to the correct free list. Given
-valid, duplicate-free lists disjoint from the live set, both lists retain
-those properties and their total size plus the remaining work length is
-constant. `sweep_cut` describes the exact prefix left on the stack and
-the residual credit after subtracting one plus each popped table's length
-or one per function, clamped at zero. The last pop starts with positive
-credit, even when its own cost exceeds the original budget. A positive
-budget makes progress whenever work exists. If the initial mathematical
-cost fits the supplied budget, the slice drains the worklist and returns
-the exact unspent credit. On any drain, `reclaimed` states that an
-in-range table or function is free if and only if it is unmarked.
-Threads are handled separately. The checker pins the production sweep
-dispatch. `release_payload` carries one pop through mutable table length
-and closure slot vectors. It resets the released length or clears the
-closure, preserves the other slots and transfers the same identity to a
-free list. `clear_off_stack` shows that resetting the length leaves the
-remaining sweep cost unchanged because no duplicate identity remains.
-The source checker pins the length and reset projection in storage.
-The `cleanup` module projects twelve arena maps onto standard-library
-`HashMap` values. Given well-formed maps, detaching a table removes its
-metatable, host stream, C file and reader handle entries and resets
-stdin only on an ID match. Handle values are stable identity tokens.
-The live-record projection includes the joined upvalue overrides. Detaching
-a function removes its override before publishing its ID for reuse.
-Before removing the table bindings, `forget_template` resets its C peer
-visibility flag when the ID lies inside the original bitmap. Later slots
-are always guest-visible. Live flags survive the sweep. A recycled table
-cannot retain the exemption from the guest memory count.
-`table_bytes` starts with 48 guest bytes per occupied table slot.
-The projection removes test userdata and host userdata before publishing
-a free slot. It appends the old host wire ID to the disposal queue exactly
-when that binding was present. `UserBindings::layout` checks that the
-host record takes priority over test memory for length and slot count.
-The free-list and metadata invariants now rule out userdata in free slots
-and bound every prefix of the deductions for private templates
-and userdata placeholders. The result deducts each such slot once even
-if both classifications hold. The loop calls the source-matched
-`guest_storage` and `userdata_bytes` helpers and includes the supplied
-per-row string charges. It assumes valid maps and a total of all positive
-charges that fits in u128 before deductions. The `measured_tables` composition
-obtains those deltas by calling the executable string census for each
-guest-visible row in order, then passes them to `table_bytes`. Private
-templates leave the census unchanged. Userdata still contributes strings
-from its user values. Stored string occurrences, prior non-table costs
-and the external owner set are inputs. The Verus model stops before the
-conversion to a Lua number. `guest_bytes` combines this table walk with
-the closure census and host prefix. Its integer result includes each
-visible table header, storage or userdata layout, string charge, shared
-upvalue, closure and host contribution. The proof assumes that the input
-snapshots represent the same pass, thread presence matches the inventory
-and the positive charges fit before header deductions.
-The Kani harness `gc_count_round_trips_both_replies` checks the final
-binary64 conversion and both C query results for every whole KiB count
-from zero through `INT_MAX` and all ten-bit remainders. It assumes a
-single byte count for both queries. Counts whose whole part is outside
-the nonnegative C `int` range are outside this equivalence check.
-Detaching a function removes its callback, slots, API flag, coroutine
-wrapper and bytecode, leaving the table maps unchanged even when the
-same integer names a table. The mutable release
-calls this cleanup on the object just popped, before publishing its index
-to the free list. The same transition proves the budget and metadata
-postconditions. If existing free indices have no attached entries in
-their own maps, both lists preserve that property. `clean_pick` carries
-the invariant through allocation and shows that a reused slot has no
-stale metadata in those maps. If the maps also have no entries beyond
-the arena, `detached_domain` preserves that bound and `clean_pick`
-establishes the same vacancy for freshly appended slots. `allocate_clean`
-combines these results with `allocate_between_slices`. The selected slot
-is absent from pending work and all relevant maps, and the updated
-partition and domain support another sweep step. The checker
-matches the dispatch, removal order and `forget_wrapper` implementation. The
-proof excludes cursor contents, flush effects, test-state closure and delivery of peer disposal notifications.
-
-The mutable `payload_slice` loop also accepts a pending worklist from
-an earlier pass, as at entry to `collect_live`. For any budget it
-preserves the surviving rows and metadata and leaves a prefix of the
-pending work. The returned credit is the original budget minus the
-difference between initial and remaining cost, saturated at zero.
-Every positive budget with work makes progress, and enough credit
-empties the list. The cost comparison includes the original lengths
-of tables cleared in this slice.
-
-For the final sweep in `collect_live`, `full_after_drain` builds either
-the sparse or dense complement from the completed mark snapshot, then
-repeats the mutable release under a single `usize::MAX` budget. The
-remaining mathematical cost stays within the residual credit. At exit
-the worklist is empty, the free lists represent exactly the dead slots,
-surviving table lengths and closure payloads are unchanged, and the
-map invariants required by `allocate_clean` still hold. For every live
-owner, `records` also preserves the complete key and value in all eleven
-metadata maps and the live stdin ID, including when a dead object in the other arena shares
-the same numeric index. If all initial free rows are reset, every free
-table has length zero and every free closure slot contains `None` after
-the sweep. Empty live tables remain distinguished by the free lists.
-The projected allocator `allocate_payload` reuses that table without a
-write or installs the supplied closure option in its chosen slot. Growth
-appends exactly one row. All other rows retain their contents, all
-remaining free slots stay reset and pending work stays disjoint.
-`collect_and_allocate` immediately allocates after this sweep, assuming
-space for growth in the chosen arena. It proves that the free lists now
-describe exactly the complement of the original live set plus the new
-identity. The new slot has no old metadata, even when the sweep just
-freed it. All original live rows and their records survive both calls.
-This assumes an accurate mark iterator, valid initial maps and free lists, a total
-arena cost that fits the budget, and no intervening finalizer mutations.
-The source checker pins the ordering of the full mark and sweep calls.
-
-`allocate_id` models the shared last-in, first-out rule of the table and
-function allocators. `reuse_during_sweep` proves that a successful pop
-or growth cannot select an unswept or live identity. Adding the new
-identity to the protected set leaves the pending worklist unchanged
-and preserves the partition and both free lists. `bounded_marks` derives
-the arena bounds for the protected identities and mark iterator from a
-live subset of an in-range arena snapshot. `narrow_free` carries the
-free-list invariants from that arena to the live subset. The executable
-model `allocate_between_slices` uses these bounds to show that growth
-selects an unprotected index. It returns the same invariants for another
-allocation or sweep slice. Growth assumes room for one more slot.
-The source checker compares both allocator branches. The proof covers
-identity selection and excludes payload replacement and allocation failure.
-
-`finite_atomic` combines scheduling and both traversals on a finite,
-closed arena. It derives both stabilization indices and the
-`marked_exact` premise used by `sweep_from_mark`. Rooting only those
-registrations missed in the first pass gives the same closure as rooting
-all registrations at once. In `gc_graph.rs`, `reachable` is defined
-independently as the intersection of all closed supersets of those roots.
-`finite_atomic` produces the `completed` relation consumed by
-`collect_and_allocate`, whose preservation and free-list guarantees
-therefore refer to graph reachability. The allocated identity is absent
-from roots, strong edges out of reachable objects and ephemeron targets
-with both owner and key reachable. For weak rows, `retain_endpoint`
-uses the two mark slices to check that neither endpoint of a retained
-entry can alias this identity. `weak_rows` applies the two decisions to
-each physical slot with fixed snapshots. It preserves the position and
-key of each slot, clears only values and excludes the new identity from
-every live pair. Tombstones can retain a dead sparse key for iteration.
-For threads, `thread_filter` models map retention by restricting each
-domain independently. A reachable function wrapper keeps its thread
-and every existing binding for that ID in the state, debug, slot and
-host-prefix maps. For a single-cell C wrapper, `host_wrapper_redirect`
-connects the callback slot to the same edge proof. When the active
-thread is in the explicit roots and the wrapper is reachable, changing
-its cell keeps both the running thread and the next target marked. It
-preserves map entries for both and leaves distinct cells unchanged.
-The proof assumes the projected root snapshot, the wrapper's strong
-edges and a completed trace. The source checker guards registration,
-selection and active rooting. `wrapper_roots` tests redirection during a
-running callback followed by GC and a second invocation.
-
-`thread_successor` checks overflow, and `fresh_thread`
-shows that publishing a new ID preserves surviving bindings, assuming
-the counter already bounds all existing IDs. The map restriction models
-the contract of `HashMap::retain` and assumes a correct standard library.
-The checker pins both retain passes and
-thread filtering before candidate selection. The proof takes
-drained traces as inputs and requires accurate registration and root
-snapshots. It does not prove that an arbitrary VM state supplies them.
-
-`sweep_after_drain` composes the bounded mark snapshot, candidate
-selection and budgeted transfer. It requires the original free lists to
-be valid and disjoint from the input arena. Charging one unit per arena
-slot plus the sum of all table lengths bounds the cost of every candidate
-sequence. A budget at least that large gives exact final free membership.
-For smaller budgets, the returned worklist and free lists satisfy the
-same partition required for another slice or an intervening allocation.
-
-`traversal_charge` counts one table, its array capacity and two
-units per hash node, with at least one node even for an empty table.
-Kani uses the LP64 allocation bounds of the actual `Vec<Value>` and
-`Vec<(Key, Value)>` to derive the conservative capacity limits in the
-Verus contract. Both compare the charge with untruncated arithmetic.
-The checker pins both vector element types and the capacity reads.
-
-The `step_entry` proof composes both calls to the source-matched
-`start_host_cycle`. An idle incremental cycle gets exactly one restart
-charge and registry seed. A C caller supplies its stack first. A Lua
-`collectgarbage` call in the same VM supplies its arguments at dispatch.
-Existing plans, outstanding credit and pending sweep work prevent
-reseeding. The C fixture checks that a Lua step with one unit of work
-clears a weak value before reporting the next pause.
-
-The source-matched `advance_work` consumes a consecutive prefix from
-the supplied cursor. It advances exactly when budget and entries remain,
-including over zero-cost entries. Every earlier prefix costs strictly
-less than the initial budget. The returned budget is its saturated
-remainder against the mathematical sum, even when that sum exceeds
-`usize::MAX`. An exhausted or out-of-range cursor stays unchanged.
-
-`host_to_pause` checks repeated incremental C-host requests after the
-atomic phase, with fixed parameters, positive work quota and no new
-allocation or debt. It uses the source-matched `step_credit` and the
-budgeted sweep model. The batch projection uses positive quota rounded
-up in groups of twenty. A pause requires strict excess over the remaining
-batch cost and an empty worklist. A call consumes credit, shortens
-the worklist, reduces remaining batches or reaches a pause with exact
-free-list membership. This allows any initial batch count, including an
-empty worklist with outstanding transition costs.
-The proof allows positive, zero and negative signed requests. It excludes
-the generational and zero-quota full-collection branches.
-
-The `host_frontier` invariant partitions the visited IDs between
-an ordered stack and a history of processed objects. `host_seed` starts with
-only the registry ID pending. `host_discover`
-uses `BTreeSet::insert` to push only a new ID. `host_pop` transfers the
-last entry to the history without changing membership. Thus repeated
-edges and cycles cannot requeue a paid or pending ID. At exhaustion the
-set size is the history length. These
-transitions assume representable pushes and ordered integer keys.
-
-`seed_primitives` pushes primitive metatables after the registry, in
-slot order 0, 1, 6, 2, 3, 4, 5. Missing bindings and repeated IDs
-contribute no new pending item. The registry stays at the bottom of
-the stack and at most eight initial items can be pending. This is the
-initial state of both the executable replay and the history witness.
-
-`main_snapshot` interleaves each saved function with the corresponding
-readable locals, if present, before appending the current arguments.
-`read_frame_slots` uses the bounded register prefix when a lazy view
-exists, otherwise the binding sequence. A failed borrow contributes
-nothing and a readable nil still occupies a slot. For a hidden
-vararg frame, `read_hidden` emits the original function and cleared
-fixed parameters, readable extras and function copy before the current
-parameters. Debugger edits override only the corresponding original
-cells. The projection takes these edits as input and assumes a complete
-prefix of one plus the fixed count whenever the prefix is materialized.
-For an active source frame the snapshot appends its per-depth operand
-sequence after the frame's visible slots. The snapshot takes the
-filtered sequence as input.
-A packed vararg table already occupies an ordinary binding.
-
-`caller_slots` counts direct same-thread C calls, removes at most that
-many shared function positions from the latest API prefix and caps
-the overlap at the number of active frames. Each remaining C slot
-adds one to the thread work alongside the projected root sequence
-and two base units. The checker pins `visit_host_slots` and both
-hidden frame initializers. Borrow outcomes, the correspondence of
-direct calls to frames and the projected targets are inputs.
-
-`direct_roots` uses the base equation from `call_prefix` to filter
-the data below each direct call, excluding the function, arguments
-and trailing handler. It retains all arena and byte values in order.
-`main_snapshot` inserts the resulting caller groups before their
-callee frames and any trailing group before the current API arguments.
-Only the unprojected part of the caller width is charged in addition.
-`caller_groups` filters the saved list by thread and inserts each
-value at its recorded frame depth, clamped to the last boundary.
-A shallower entry following a deeper entry stays at the current
-boundary, matching the forward-only iterator. `grouped_snapshot`
-proves the order, total count and residual caller width for those
-groups. The checker pins the recording and restoration of the saved
-list as well as the traversal of the filtered groups.
-
-After the initial graph drains, `host_stack_plan` records projected
-objects in API stack order using the existing visited set. Repeated
-references and objects already reached from the initial roots are
-skipped. For a stored entry, `host_pair` offers the projected key
-before the projected value. It skips weak keys and weak values and suppresses the value
-behind a collectable weak key, including a function, userdata or thread.
-This is the work estimator. The collector's separate mark pass handles
-ephemeron liveness.
-
-`settle_userdata` handles zero user slots separately. It inserts a fresh
-ID into the visited set and paid history without adding a propagation
-charge. Only its metatable can become pending. Discovering the same ID
-again leaves both sets and the stack unchanged. `projected_userdata`
-proves that removing slotless IDs from the visited set preserves the
-queue effect of offering just the metatable on the first encounter. It
-requires metatables to be ordinary tables. A later encounter has no
-effect, even if a different metatable is now attached. For one through 65,535
-slots, userdata enters the ordinary queue, costs one plus the slot count
-and ignores weak-mode flags on its metatable. Its stored user values
-are scanned as strong edges.
-
-`host_visit` composes one LIFO pop, the table or userdata charge,
-metatable discovery and all stored entries in iteration order. The
-metatable precedes the entries even on a range table, where no entries
-are scanned. The proof uses the checked weak-mode byte scan when a
-metatable is present. It assumes a snapshot of the popped table at that
-request and enough index space for all possible pushes. Later changes
-to that table are outside the snapshot. `stack_strings` proves the
-initial byte slot count cannot exceed the stack length. Each row adds
-one unit per byte key or byte value with saturation, including aliases
-and entries omitted from traversal by the weak flags. A compressed
-range adds no string slots.
-
-For the explicit C-host estimate, `gray_token` uses the checked
-arena encoding. Table and userdata IDs remain below the table bound,
-while captured functions occupy the disjoint interval above it.
-Non-main thread tokens start above both intervals. The main thread
-already has its own charge. Callbacks with absent or empty capture
-rows are skipped. Lua closures have a positive eligibility marker
-even with an empty capture list.
-`gray_key` preserves the original weak-key test even on a skipped
-function, and `gray_value` preserves byte occurrences. The bounds used
-for these projections must cover the entire replay.
-
-`capture_snapshot` maps a nonempty C callback row to the same strong
-slot scan used for userdata. It charges one unit plus the capture count,
-without a metatable. Each captured value supplies a projected target
-and byte flag in cell order. The inputs use the current cell contents
-and assume the queued callback registration still exists at its pop.
-The replay accepts these projected rows and tokens as inputs.
-
-`lua_snapshot` puts the root prototype below all captured targets and
-charges one plus the number of upvalues. It uses the first edge slot
-of a strong row, so the prototype cannot enable weak filtering.
-`prototype_snapshot` charges one plus the lengths of the constant,
-upvalue, child and debug local lists, including a unit charge for
-an empty prototype. String slots precede child tokens in declaration
-order. The stack then visits the last child first. The source check
-covers `prototype_charge` and its use by `queue_prototype`.
-`offer_prototype` proves taking a saved row from an optional slot is
-equivalent to first discovery on the replay stack. Further offers from
-other closures or the parent leave the stack unchanged, whether the
-first charge is pending or already paid. Source clones share a lexical
-statement vector. Each decoded tree starts fresh and a child closure
-inherits its indexed origin. Weak owner handles reserve those addresses
-until the cycle ends. The source check covers these links, discovery
-and the snapshot walk. The proof assumes that shared prototype IDs
-supply the same row, all prototype tokens are disjoint from arena and
-thread tokens, lowering succeeds, and capture reads and name and
-constant byte counts are supplied accurately.
-
-The source-checked `host_thread_charge` combines the larger of the saved
-API and pre-resume widths with active slots, arguments and two base
-units. It saturates at the machine limit for every possible input.
-The main replay, dormant thread projection and running stack split
-use this same helper and establish exact charges for representable
-totals.
-
-`thread_rows` prepends the pre-resume slots to the running stack.
-Their width overlaps the saved API prefix. If a child is running,
-the parked main row keeps its own charge and the child row waits for
-discovery. `take_running` preserves it across unrelated pops and
-consumes it on the first matching thread. `running_snapshot` proves
-the exact charge and strong edge sequence, including retained API
-values. The snapshot depends on the supplied parked main row and
-capture widths. It does not reconstruct unrelated suspended frames.
-
-`thread_snapshot` projects a child thread to an ordered strong row.
-The pre-resume prefix precedes suspended caller slots, the saved function
-and public API slots. Each caller contributes its function followed by
-its slots in stack order. A matching nested host protection boundary
-selects the parked C arguments. Other callers use `visit_host_slots`. The innermost callback contributes its
-function and the editable API row, so its arguments occur once.
-The slot holds a dormant body, the saved function of a directly yielded
-C callback, or the native `coroutine.yield` function. After a dormant body moves to the public stack, a
-nil placeholder contributes nothing. `saved_body` distinguishes an
-empty but present pre-resume prefix from an absent one and requires
-either the direct callback's saved function or a standard yield frame
-for a suspended slot. The latter adds one slot without a closure edge.
-The checker pins the visibility test. `host_thread_charge` takes the
-prefix length, caller and function width, and public API length separately.
-The combined charge is two units plus the resulting length. Both callbacks and
-threads use `strong_entries` to preserve edge and byte occurrence order.
-The checker pins the body and API lookup in `host_step_row`. This
-projection uses `suspended_callers` to flatten the saved functions below
-the callback, append hidden varargs and readable caller locals, and pair
-each slot with its supplied capture width. At a matching one-based depth
-the proof consumes one saved C row instead of the lexical bindings.
-For strictly increasing protection depths in the caller range,
-`parent_cursor` proves after every frame that the consumed rows are
-exactly those at or below that depth. All are consumed by the end.
-`saved_parent_row` proves that each matching boundary appends its
-function and exactly the saved values, even for an empty argument row.
-`park_nested` proves the ordering invariant survives appending a callee
-when the interrupted caller's depth lies strictly between older and
-deeper boundaries. The checker pins that depth, the argument prefix
-and the append order. The projection assumes complete debug and capture
-snapshots, correct relative depth bounds and representable tokens.
-The C regression checks step counts for distinct and shared tables
-parked at two or three depths, then the reverse continuation order.
-
-`host_transcript` replays a sequence of table snapshots. The next ID
-must match the top of the pending stack. The initial graph must drain
-at the stated thread boundary and the stack-rooted graph must drain
-at the end. On success the verified stream contains one capacity
-charge per distinct queued object and one thread charge at that boundary.
-Its string count incorporates the initial stack and every visited row,
-and the visited set size equals the number of rows. The snapshots are
-inputs. This does not establish that a real heap supplied a particular
-transcript.
-
-`planned_host_to_pause` starts with a unit restart cost. The next
-charges are initial propagation, one main thread charge and remaining
-stack-rooted objects. A positive refill credit can delay a slice, but
-every such request strictly reduces it. A slice advances a cursor,
-charges entry to atomic, or completes the plan. `propagate_charges`
-proves the terminal unit is charged exactly once, including when that
-consumes the last unit of a request.
-
-For the shared LP64 prototype census in both guest configurations, `prototype_bytes` proves a
-128-byte header plus 8 bytes per child pointer and 16 per constant,
-debug local and upvalue descriptor. A non-fixed prototype also owns
-4 bytes per instruction, one per line delta and 8 per absolute line.
-Even seven maximal 64-bit lengths fit the 128-bit result.
-
-`GuestLayout` holds the prototype stream independently of the optional
-C host. In standalone builds `seed_strings` starts with an empty string
-history and runs `charge_prototypes`. With a host, it installs exported
-strings and external owners first. Both paths charge the first occurrence
-of each prototype owner and suppress duplicate bodies until the next head.
-Constants and short names use the existing string census. `debug_visit`
-projects a long name with a shared owner as `ProtoVisit::Constant` with
-the fixed flag clear. `shared_debug_name` proves an external owner or
-a previously seen payload incurs no additional charge. A long name
-without a retained owner uses `ProtoVisit::Name` and is charged by length.
-`project_names` proves the position in the owner list equals the smaller
-of the preceding long-name count and the number of supplied owners.
-Short names never advance it. `source_owners` constructs this list from
-the per-parse identifier table. It skips short names, uses the supplied
-source label at position zero when present, and looks up each remaining
-long name by its content token. `source_alias` proves that a retained
-identifier sharing a literal's payload adds no charge when that payload
-has already been counted or the owner is external. The table is modeled
-as a sequence indexed by content tokens. Correct lookup tokens, fresh
-fallback owners and ownership of source labels are inputs. The source
-check pins scanner interning, nested capture inheritance, source and
-decoded name order, and owner substitution in the lowered constants.
-
-`charge_record` appends one header, its string constants and the
-projected names to a supplied visit prefix. It runs the same census over
-this stream starting from the supplied pre-prototype string history.
-`repeat_record` proves that a previously seen header suppresses the
-entire appended body, even if an unmatched long name or a constant in
-that body would have incurred a new charge. The owner set, byte total
-and string history are preserved. The active flag is cleared.
-The returned string history feeds the table census. The proof takes the owner tokens,
-traversal order, fixed-string tests and input lengths as given and
-requires the record count times the worst per-record cost to fit.
-The source check pins the array order, fixed mask, lexical identity
-selection and child walk. It does not prove compiler lowering succeeds.
-
-The model subtracts the thread charge from the visit count, then adds
-the immediate userdata count, distinct string count and actual mark
-candidates with saturation. The replay receives the zero-slot IDs and
-their projected metatable edges. `count_immediate` inserts those IDs
-into the visited set after replay, proving its total size increases
-only by the number of previously unseen IDs. This yields the exact
-visited count for the supplied discoveries without charging aliases.
-Prototype tokens contribute through the visited count. Closed upvalue
-owners are separate sweep entries. `count_closed_cells` deduplicates
-their supplied address tokens independently of all other identities.
-Their count and dead parser tables are added with saturation and do
-not add any gray charge. `parser_functions` counts a root and the
-supplied number of lexical function entries on a successful text parse.
-`cache_sweep` also takes single scanner-anchor events and reset events.
-Its saturated result is the sum since the last reset. The source checks
-pin the parser updates, the unmaterialized anchor, collection reset and
-sweep consumption. The proof assumes that the supplied event sequence
-matches these paths and that nested function entries fit below the
-machine word limit.
-The main thread offsets the first live item already paid during atomic.
-`allocate_recent` links successful table allocation to the host log.
-A failed reservation or budget check preserves both free lists and
-the log. A new or reused ID is absent from the outstanding worklist,
-so immediately after its insertion the dead suffix is empty for that
-worklist. The next atomic mark may change its membership. The checker
-pins the ordering of the allocation and host log update.
-
-`recent_cut` finds the longest suffix of table allocations whose IDs
-are in the dead worklist. `sweep_recent` removes exactly those candidates
-during atomic and preserves the relative order of the remainder.
-Repeated IDs are charged once. A live allocation stops the suffix and
-a function with the same index never qualifies. `reassemble` proves
-that any duplicate-free enumeration of the selected set gives the same
-candidate membership. This allows the runtime ordered-set iteration
-without requiring identical free-list order in the model.
-
-The host path uses `release_objects` for both atomic and ordinary work.
-For a positive quota, `host_object_budget` rounds up to whole groups of
-twenty, saturating at the machine limit. The remaining vector is the
-exact unconsumed prefix. Table field counts only affect the separate
-guest sweep model. The proof takes the recent ID log, working arena
-partition and table registration history as inputs.
-
-`count_separate` counts visited IDs in the pre-atomic registration
-and deferred lists. `all_sweeps` deducts that count before adding
-ordinary mark candidates. It rounds each of the three post-atomic lists
-up to groups of twenty with at least one group apiece, then adds four
-transition batches. This sum fits even for three maximal lengths.
-The body checker compares both `list_sweeps` and `all_sweeps` with the
-production functions and pins the argument order at the atomic step.
-It removes only the two checked arithmetic assertions from these bodies.
-The counts supplied by the trace still depend on the snapshot assumptions.
-
-Three source-checked helpers drive the post-atomic step. `sweep_batches`
-returns the outstanding batch count, remaining callback budget and
-saturating object allowance rounded up to twenty. `callback_starts`
-caps indivisible starts by the deferred list length. `sweep_pause`
-tests strict exhaustion against the amount actually charged.
-`sweep_and_invoke` composes these helpers and forwards the same
-object allowance to reclamation. Only remaining budget can start callbacks.
-Each callback costs ten units and exact exhaustion requires another
-request before pause. `host_to_pause` now decreases the outstanding
-callback count as well as work, batches and credit. A refused suffix
-does not consume callback work. Its length is unchanged and the first
-positive balance after sweeping can signal pause when the arena work
-is also empty. The single-step proof covers either reservation outcome.
-The repeated-call proof uses fixed readiness, the supplied post-atomic
-partition and list lengths, with no intervening allocation or
-re-registration. The estimate covers
-observed objects and does not establish an exact Lua heap count.
-
-In `guest_layout.rs`, `sweep_identities` counts distinct string
-identities over all observed byte slots, separately from the guest
-storage census. Each byte slot remains an occurrence in the transcript.
-At lengths up to 40, a content token present in the fixed catalog leaves
-both sweep sets unchanged. The input catalog represents the entries in
-`c-host/fixed.inc` plus the allocation failure message. The checker pins
-the runtime catalog lookup. Mapping actual bytes to exact content tokens
-is an input assumption. Other borrowed keys and shared strings of at
-most 40 bytes use content equality. Longer shared strings use the owner address.
-The two sets have disjoint tags, so equal numeric tokens cannot
-collide across them. `sweep_record` proves each insertion preserves
-membership and the combined cardinality. The checker pins the weak
-owner handles and the saturating sum. The proof takes stable identity
-tokens as input and checks the occurrence count against replayed slots.
-It assumes the tokens describe those slots and does not verify the
-lifetime semantics of Rust weak references.
-
-`sweep_names` appends the prototype debug-name occurrences to a supplied
-sweep history and runs the same identity counter. It uses the shared
-owner token from `project_names`, even if the payload was already charged
-as a constant. Unmatched names use the supplied temporary owner tokens.
-The proof assumes these tokens describe the newly allocated copies.
-The short-name fixed catalog and content deduplication still apply.
-
-`checked_host_cycle` connects the two stages. On successful replay,
-the charge stream and distinct string count feed the pause proof,
-yielding exact free-list membership and no pending work. A rejected
-transcript leaves the supplied candidate and free lists unchanged.
-The replay accepts every trace with a matching occurrence count and a
-`plan_history` witness. Each witness lists the visited set and pending
-stack before and after a step. Its conditions cover the initial registry
-and primitive bindings, both empty-stack boundaries, representable
-capacities and ordered transitions for each row and the main thread. The proof checks
-these conditions without assuming the replay succeeds. Neither the
-witness nor the rejection path is part of the runtime API.
-
-`checked_frame_cycle` derives the stack input to that replay from
-`main_snapshot`. It interleaves the caller groups, active functions,
-hidden varargs, readable slots and current arguments. `gray_stack`
-then maps each endpoint into the disjoint token ranges, preserving
-stack width and every byte position. The resulting image and residual
-caller width drive the propagation and sweep proof. The history
-witness describes the mathematical image, without an independently
-supplied executable stack. Function capture widths, normalized
-slotless userdata edges, the groups supplied by `grouped_snapshot`
-and the mark partition are inputs to this composition.
-
-## Loop optimizations and frame bounds
-
-The loop model also proves deferred write-back equivalent to repeated
-writes to the same slot for every finite sequence of indices and total
-binary operation. It assumes a pre-resolved destination, no intervening
-observers and the same index sequence in both evaluations. It does not
-prove that the AST classifier rules out every observer. The source VM
-checks for a step budget, active hooks, a due GC step, call depth and
-allocation fault injection before attempting this optimization. It can
-resolve certain local leaf calls and indexed stores. An indexed store
-can grow a table and fail. [Integer loop tests](../tests/integer_body.rs)
-and [store tests](../tests/loop_stores.rs) compare selected cases with
-ordinary evaluation. The projection lemmas require one copy with no
-intermediate observers, reading either the index, an invariant input or
-the destination itself. The last case is idempotent. No lemma establishes
-that every AST selected by the optimizer meets these assumptions.
-Kani checks six operations against widened integer
-arithmetic followed by conversion to signed 64-bit values.
-
-Run Verus separately on `verification/frame.rs` and `verification/control.rs`.
-They check arithmetic for register spans, fixed CALL and TFORCALL ranges,
-and forward and backward branches from the post-fetch instruction pointer.
-The validator applies the corresponding Rust predicates. This does not
-prove reachability or register initialization across the control-flow graph.
-
-The `verification/store.rs` model proves the last value at each table and
-integer-key pair and preservation of untouched addresses. Splitting a batch
-at a polling boundary preserves the result when execution resumes unchanged.
-The model assumes resolved addresses and values and no intermediate observers.
-It does not establish metatable guards or concrete storage correctness.
-
-Three further Kani harnesses in `src/integer_body.rs` check iteration
-conservation across the full unsigned residual range, one step of
-`run_batch` and a nine-term sum. The one-step check compares the result
-with `Source::eval` and verifies the next operand and termination. For
-commutative operators it also checks evaluation with swapped arguments.
-For multiplication, Kani checks both evaluation orders against their
-respective wrapping products. Verus proves in [host_resume.rs](host_resume.rs)
-that the checked `batch_products` predicate implies equality of those
-results for all signed 64-bit operands. The source checker compares the
-predicate and checks the call site. The harness does not execute the
-destination write. The checks leave AST selection
-and the effects of asynchronous process signals open.
-
-## String transform batches
-
-Run `verus --crate-type lib verification/string_batch.rs`. The checker
-compares two executable helpers with [string_call.rs](../src/string_call.rs).
-
-- `repeat_overflow` in [stdlib.rs](../src/stdlib.rs) distinguishes a
-  period product above the signed size limit from a result that exactly
-  fills that limit after removing the trailing separator. The first case
-  fails before starting a buffer. Only the second needs a buffer marker
-  for the missing terminator. The proof compares both saturated unsigned
-  operations with the mathematical product, including nonpositive counts.
-  The checker also pins the error call site. Allocation and the separate
-  interpreter result-size cap are outside this check.
-- `transform_batch` takes a signed bit pattern for the number of remaining
-  visits after the current one. For every cap from 1 through 1,024 the
-  batch is nonempty and consumes the cap or leaves no further visits.
-  The sum of its length and its unsigned residual equals the original
-  residual plus one, even for a loop of 2^64 visits. The last index agrees
-  with the arithmetic progression modulo 2^64. The caller still performs
-  the final control advance.
-- `transform_needed` selects at most one transformation per nonempty
-  batch. The sequence model proves equivalence to repeated byte reversal
-  or repeated ASCII upper or lower conversion. Reversing twice restores
-  every byte. Applying either case conversion twice has the same effect
-  as applying it once.
-
-The collector model checks the production `threshold`, `due` and
-`charges_until_due` methods with the pending queue represented by a vector
-of indices. A pending sweep has a minimum threshold of one. Otherwise the
-threshold is at least 1,024 and uses the selected policy ratio after both
-saturating multiplications. The ordinary `step_quota` uses the native
-`usize` cast on a positive request and a minimum of one unit. The checker
-pins its use in `gc_step`, including the zero-parameter incremental bypass.
-`percent_ceiling` computes the least integer covering the scaled amount
-without overflowing at the maximum input. Kani separately compares it
-with the standard library's `div_ceil(100)`.
-
-The debt model checks that one saturating charge for the batch equals
-charging after each visit. Given a positive cost, debt below a fixed
-threshold and a cap no greater than the first threshold-crossing visit,
-every proper prefix remains below the threshold. The source checker
-also compares the collector's `charge_count`. The composed `checked_batch`
-uses that count, the 1,024 limit and the actual control update. If the
-collector was already due, exactly one visit is admitted. If a batch
-stops short of 1,024 with visits remaining, the threshold has been met.
-The proof does not cover binding resolution,
-copy-on-write storage, standard library byte routines, the timing of
-interrupts or revalidation after a finalizer.
-
-## Compiler operands and frame sizes
-
-[Loop words](fragments/loop_words.rs) proves that the production Bx
-encoder accepts exactly the 17-bit indices and 7-bit opcodes, preserving
-all three fields. For all header and body-end positions the compiler
-rejects unrepresentable loop pairs, including the extra TFORCALL slot.
-Every generated pair passes the validator's `loop_matches`. The register
-model checks the entry and back edge separately with valid controls,
-a nonzero integer step for numeric loops and an inactive close slot
-on generic entry. The body, iterator call and hooks between those
-transitions are unconstrained. A separate LOADI result covers every
-signed immediate from âˆ’65535 through 65536.
-
-
-[Branch lowering](fragments/branch.rs) checks the actual displacement
-encoder over all pairs of usize positions. The validator accepts its
-decoded target exactly when the displacement fits and the destination
-is in the stream. Patching an in-range jump and stepping preserves the
-registers and constant pool. For the six register comparison operators
-the proof derives the branch decision from two integer operands with
-either jump polarity. It executes the comparison, JMP and Boolean
-materialization path up to the supplied continuation and checks the
-stored result even when it overwrites a source. The same unit checks
-operand reversal when a local appears on the right, the subtype bit for
-integral float immediates, and the selected PC for integer immediates and
-constant-pool integer equality with either polarity. These statements
-assume resolved operands and exclude effects of evaluating them and
-floating-point comparisons.
-
-
-[Lowering](fragments/lowering.rs) compiles an arbitrary finite sequence
-of resolved local assignments before calling the register model's
-`execute`. The production [emitter](../src/lowering.rs) is checked
-verbatim. The checker also compares the operator-to-event table in
-`codegen.rs` with the arithmetic helper order and opcode numbers.
-For every pair of byte-sized register operands the proof recovers the
-fields, including the original MMBIN arguments, event and clear k bit.
-Invalid events leave the code vector unchanged.
-
-For addition, subtraction, multiplication, modulo, floor division and
-the five binary bitwise operations, `compile_and_run` proves equality
-with sequential assignment semantics, exact PC advance, preservation of
-constants and of every previous code word. Each assignment reads the
-current register values before the store, allowing both aliasing and
-dependencies across statements. The proof requires valid indices,
-integer operands, nonzero divisors and representable code length. It
-starts with resolved assignments. For one named assignment, `named` also
-uses the production `local_slot` loop to resolve all three identifiers.
-The checker removes its exact invariant and termination clauses. The
-proof finds the newest matching declaration or reports absence for any
-active binding stack. Construction of that stack, parsing, operator
-selection, float results, metamethod execution and refinement of the
-surrounding production dispatch remain open.
-
-
-For standalone closure serialization, the source-checked
-`capture_position` resolves the environment to parent upvalue zero.
-For every other identifier it agrees with the same lexical lookup
-on a synthetic parent whose non-environment names occupy successive
-registers. This assumes the same binding order and excludes cloning,
-sorting and hash table construction. Codegen regression tests compare
-serialized child prototypes byte for byte with those generated inside
-a real parent, including nested closures and shadowing of `_ENV`.
-
-`compile_indexed` proves that lowering an integer operation with a
-short constant index agrees with register-register source semantics.
-For a constant on the left the proof establishes commutativity of the
-admitted operations under wrapping or bitwise arithmetic. The checker
-compares the production selection and word encoding for every indexed
-event, including cases with floating-point results for which only
-encoding and fallback selection are covered.
-
-The same unit proves the production immediate selection and emission
-functions for all signed integers, event numbers and operand orders.
-`compile_literal` executes the emitted ADDI, SHLI or SHRI and proves
-the source result for addition, subtraction, left shift and right shift
-when representable. For subtraction and right-hand constant left shifts,
-the fast instruction uses a negated argument. Its MMBINI retains the
-original value, event and argument order. This includes rejecting 128
-when negation is required and accepting it otherwise for supported forms.
-
-[Indexed loads](fragments/constants.rs) also checks the production
-`frame_size`, `short_constant` and `constant_words` bodies. The verifier
-proves exact acceptance bounds and minimal frame growth. It executes
-one emitted LOADK or LOADKX plus EXTRAARG against an existing constant
-pool and proves the destination receives the indexed value, all other
-registers, the previous word stream and constants are preserved, and the
-PC ends just after the encoding. A finite-map interning model proves
-that each literal retains the slot assigned at first occurrence after
-arbitrary further insertions. The inverse mapping holds for every occupied
-slot. The compiler model probes the first eight keys linearly. On
-the first miss at capacity it seeds the map with all existing zero-based
-indices before insertion. Given a runtime pool and index representing
-this map, loading an
-interned integer produces the original value. Actual HashMap operations,
-byte-string hashing and conversion of the whole runtime pool remain open.
-
-The same generic interning invariant applies to the chunk string table.
-The model migrates all 12 inline entries on the next miss and proves
-the one-based index of every prior string survives. For any finite
-stream of optional byte strings, decoding the generated tokens returns
-the original stream. This distinguishes a missing string, the empty
-string and arbitrary embedded zeroes. The verifier checks the production
-`string_field` and `string_budget` arithmetic and proves repeated
-references consume the full decoded length. The checked token model
-requires the budget below u64::MAX and the starting slot count plus
-stream length at most u64::MAX. Token boundaries, allocation, actual
-hash operations, cursor composition and malformed noncanonical inputs
-remain outside this round trip.
-
-The five Kani harnesses in `src/codegen_proofs.rs` call production helpers
-from `src/compiler.rs` and `src/codegen.rs`. They are included by
-`cargo kani --lib --no-default-features`. Each obligation quantifies over
-the full Rust input types on the selected target.
-
-- Scalar literal keys preserve the variant and payload, including signed
-  zero and arbitrary binary64 bit patterns.
-- Constant indices through 255 fit an inline operand. For a valid register
-  (0 through 254), a constant load uses LOADK through index 131071, then
-  LOADKX followed by EXTRAARG through index 33554431. The check decodes
-  the emitted words, including opcode numbers and destination, and checks
-  rejection outside both bounds.
-- One register reservation must preserve the previous frame size or extend
-  it exactly to the requested register plus one, with no wrapped size.
-- The direct call bound compares hidden slots, function and argument slots,
-  and live locals with 255 using a widened sum. If the number of bindings
-  bounds the number of live locals, a successful check with that upper
-  bound permits skipping the exact count.
-- A signed immediate and its original metamethod operand must both fit the
-  biased byte representation. The check includes negation, for which 128
-  is a valid input operand but âˆ’128 cannot be encoded.
-
-The Kani encoding checks assume a supplied constant index. They do not prove interning,
-pool membership, the classification of locals, register lifetimes across
-instructions, or equivalence of the chosen arithmetic and metamethod
-operations. The Rust boundary tests run separately from the verifier.
-
-## Diagnostic stack
-
-Three Kani harnesses in `src/test_stack.rs` call the implementation used
-by the opt-in API interpreter. They cover signed 64-bit indices and
-rotation counts with 0â€“68,000 live slots and 0â€“255 upvalues. The first
-checks resolved stack and registry-relative addresses against their
-original indices. The second checks that the rotation of a nonempty
-suffix normalizes to an in-range shift congruent to the requested count,
-and that an empty suffix or excessive count is rejected. The third checks
-that freezing a valid negative index before pushing arguments preserves
-its address, as does adjusting it by the number pushed. They leave token
-parsing, slot lifetimes, calls and GC to independent runtime checks.
-
-Two further Kani harnesses in `src/test_api.rs` exercise the resumable
-diagnostic calls. For every signed context index and combination of
-suspension and failure, the first checks whether to return directly,
-continue the same program, or select a continuation. A protected error
-takes precedence over a prior yield. The second checks result counts
-against a widened sum for the 68,000-slot limit. It covers fixed and
-multiple results and preserves the error object even when the caller
-requested zero results. These checks cover the transition helpers only.
-They leave scheduler ordering, register restoration, closer execution,
-upvalue sharing and GC reachability to separate tests and proofs.
-
-## Table capacity arithmetic
-
-Four Kani harnesses in `src/table_growth.rs` exercise the scalar helpers
-used by `src/storage.rs`. Each target needs its own verifier run.
-
-The `implicit_table_keys_round_trip` harness checks `slot_key` and
-`array_offset` in both directions. Slot indices are restricted to
-`i < isize::MAX`, which includes every allocated array slot. Keys range
-over all signed 64-bit integers. Nonpositive keys and keys that do not
-fit in `usize` have no array offset. The harness does not model sparse
-lookup, allocation, migration or GC.
-
-The other three checks compare capacity calculations with `u128`
-arithmetic over all input words for the selected target width.
-
-- The initial reservation accepts at most 16,777,216 slots in total
-  after rounding the nonzero hash hint up to a power of two. A zero
-  hash hint stays zero. The harness compares admission for the raw
-  hint and its rounded representation whenever both fit the target.
-- Growth rounds up to the smallest representable power of two, including
-  a quarter of the entry count as extra space after deletions. The helper
-  rejects requests above the largest representable power of two.
-- A candidate array prefix must add keys and have one occupied entry per
-  three slots or better. Accepted partitions preserve the total number
-  of entries, including the key being inserted.
-
-The last Kani check tests one candidate at a time. The separate
-[migration unit](migration.rs) compares the complete `select_prefix`
-loop and `sparse_remainder` with the runtime. It scans from narrow to
-wide and compares with a descending mathematical search. Once the
-width exceeds three times the total, all remaining candidates are
-ineligible. Each prefix sum must be at most the total and each bucket
-width must fit in a machine word. Histogram construction, allocation
-success and peak resident memory remain outside this argument. A randomized Rust test compares updates
-and iteration with a `BTreeMap` model. See the
-[allocation pressure tests](../docs/embedding.md#test-allocation-pressure)
-for checks that exercise actual reservations.
-
-## Compact identity arrays
-
-[identity.rs](identity.rs) compares the count representing a dense
-`t[i] = i` array with an explicit sequence of integers. The source
-checker compares the complete `dense_run`, `slot_key` and `array_offset`
-functions. The run stops at the requested count or the first capacity
-boundary. For any finite schedule of capacities below `i64::MAX`, the
-model commits exactly a prefix of the scalar writes. If it falls short,
-the schedule ended or the next reservation did not supply a free slot.
-
-The model also checks expansion, integer membership, reads and the
-key/value pair returned by `next`, including its end and invalid-key cases.
-It assumes a hole-free identity array with no sparse entries or spare hash
-capacity. The model uses a loop to expand the array. It does not verify
-the runtime iterator, allocation policy, detection of the compact form,
-fallback to ordinary storage, mutations after expansion or GC.
-
-## Register loops
-
-The integer-cell projection checks that in-place mutation has the
-same cell effect as a read followed by replacement. The second update
-reads the new accumulator when both slots refer to the same cell.
-A noninteger accumulator prevents both updates. A noninteger upvalue
-leaves the accumulator update in place and skips publication of the
-loop controls. Successful publication writes the count before the index,
-including if those positions alias. The checker pins the borrow scope,
-the two error edges and control publication order. The projection
-assumes ordinary nonoverlapping borrows and stable register identities.
-
-Run `verus --crate-type lib verification/batch.rs` to check the
-`Update::batch` kernel against a sequence of ordinary integer updates.
-The contract covers every length from 1 through 1,024, all signed 64-bit
-initial values, start indices, steps and operands, and all four update
-variants. Each visit uses the corresponding index and reduces its result
-modulo 2^64. Induction relates those visits to the closed form and checks
-the wrapping calculations in the executable method. The source checker
-compares the enum variants and method signature and body with
-`src/register_loop.rs`. Dispatch, alias checks, hook scheduling and
-preservation of side effects remain outside this proof.
-
-The [Kani register batch harness](../src/register_loop.rs) compares
-`AddIndex` and `Index(0)` with widened arithmetic modulo 2^64 for a full
-1,024-visit batch. The initial value, start and step range over all signed
-64-bit integers. A separate Rust test exercises those same two updates
-at every length on selected inputs. Neither the Kani check nor the Verus
-kernel proves loop recognition, writes to captured variables, table stores,
-cancellation of paired string reversals or the handoff to ordinary dispatch
-for the final iterations.
-
-## Register helper checks
-
-The Kani harnesses in [bytevm_proofs.rs](../src/bytevm_proofs.rs) call
-the production scalar helpers.
-
-- `result_end` consumes an open top exactly once. A fixed count preserves
-  the saved top and detects end-position overflow.
-- `split_range` partitions a valid range into fixed registers and spill
-  positions without changing the length or the position of any argument.
-- `adopt_prefix` checks coverage of every live spill slot by the owned
-  buffer. `return_len` checks register and spill positions after reusing
-  an aligned return buffer. The second harness assumes a representable
-  buffer length. Allocation and actual value moves remain outside these
-  checks.
-- `select_offset` computes a suffix for a signed integer selector when
-  the borrowed tail contains the entire suffix. The tail length is
-  assumed to be at most the full argument count.
-- Numeric and generic loop destinations use the post-fetch PC. The
-  harness checks the validator's shared `loop_matches` predicate against
-  the encoded A and Bx fields and assumes an in-bounds loop tail.
-- `fetch_arithmetic` consumes each of the three arithmetic suffix kinds
-  before a possible hook yield. The `Suspension` harness checks that hook
-  results are discarded, the paused helper and result register survive,
-  and the next call's destination is consumed once. This models the
-  sequence of calls explicitly. Hook scheduling, helper effects and
-  reentrant frame execution remain outside the proof.
-- The add and subtract forms use arbitrary signed 64-bit operands.
-  A separate multiplication harness checks MUL and MULK with an
-  arbitrary signed 64-bit accumulator and a factor from 0 through 255.
-
-- The addition and subtraction harnesses compare the actual numeric fast
-  path with Rust binary64 operators. Mixed subtraction checks integer
-  promotion in both orders. They distinguish signed zeros and permit
-  different NaN payloads. CBMC rejects a new NaN from non-NaN operands,
-  so the add and subtract proofs exclude those infinity pairs.
-- For MUL and MULK, the runtime supplies the Rust binary64 multiplication
-  operator to an inline generic helper. Kani checks that the helper invokes
-  it once with the precise operand bits in order, including mixed integer
-  promotion, and returns every possible product bit pattern unchanged.
-  This covers NaNs and signed zeros without assuming a rounding algorithm.
-  Correctness of the hardware operator and its binding in the caller are
-  trusted. The test `invalid_infinite_operations_produce_nan` exercises
-  the actual operators for all 26 invalid opcode and operand pairs.
-
-[open_results.rs](open_results.rs) verifies the same two Rust kernels
-and `split_holes` over all machine-size inputs. A separate slot model
-moves a prefix into registers, clears the vacated references, recovers
-the current register values on return and preserves the requested
-portion of the suffix. With no intervening changes, a full readback
-reconstructs the original list. The compacted nil prefix proof assumes
-that all removed values were nil and shows that reconstruction preserves
-each visible slot, including when the requested end falls inside the
-nil run. `clip` calls the source-checked `Spill::truncate` body on a
-slot projection. For any machine-sized end, it preserves the vacant
-register prefix and keeps exactly the logical prefix below the new top,
-even if no stored payload remains. An end beyond the stored range leaves
-the entire payload intact. The executable projection `expose` calls
-`clip`, then reconstructs every debug slot up to the previous extent.
-It proves that the live register prefix is unchanged and that every
-discarded slot reads as nil, for any valid extent whose sum with the
-register count fits in a machine word. A source guard tracks the bulk
-resize and append in `materialize_spill`. The projection uses a loop
-instead. Buffer ownership, slot borrowing and scalar eligibility are
-outside these proofs.
-
-[arguments.rs](fragments/arguments.rs) checks the leading nil count
-saved while accepting an owned scalar spill. A clipped range retains the
-same count up to its new length, subject to the short-list threshold.
-The checked helper falls back to a fresh scan for a zero hint. The source
-guard pins the reset on overwrite, adoption and use on transfer.
-Scalar eligibility of the suffix suffices because all skipped entries
-are nil. The proof assumes the actual scalar predicate accepts nil.
-
-A separate [validator harness](../src/validate_proofs.rs) compares the
-consumer and producer offsets returned by `top_flow` to the wire bits of
-every instruction word. This includes calls with both lists open and
-the six-bit argument count used by SETLIST. The validator itself uses
-`advance_top` and `check_entry`. Kani checks the former against open-list
-adjacency for every pending base and the latter against the wire tags for
-suffixes, the variadic prologue, TFORLOOP and open consumers.
-
-The [register harnesses](../src/bytevm_proofs.rs) connect these predicates
-to the PC and top helpers used by dispatch.
-
-- For a test or comparison, JMP, LOADKX, EXTRAARG and RETURN0, both
-  comparison outcomes and all signed jump encodings are considered.
-  An admitted target cannot enter the suffix. The skipped branch advances
-  to LOADKX. Executing that load fetches the exact 25-bit operand and
-  advances to RETURN0. Branches into the JMP itself are legal.
-- For VARARG followed by an open CALL and any open consumer (including
-  SETLIST), arbitrary register bases and result counts exercise the two
-  successive `open_top` and `result_end` transitions. Each passes the
-  exact fixed prefix and producer result count once, including zero,
-  or rejects an unrepresentable top.
-- A separate membership check in [vm.rs](../src/vm.rs) treats a transferred
-  argument list as unchanged only if no hook saw it. Each dispatch retry
-  must scan again. This assumes caller roots are retained across dispatch.
-
-The short sequences check control projections. Register and constant
-availability, effects of invoking a callee, and execution of an arbitrary
-sequence of guest hooks are outside the harnesses. Runtime tests also
-validate and execute concrete prototypes for both branch outcomes and a
-variable list with a fixed prefix, including an empty returned list.
-
-These properties concern scalar positions, arithmetic and branch
-destinations. They leave copying, aliasing and the dispatch guards open.
-
-## Open register results
-
-The fixed frame proofs leave variable-length results open. The
-[frame tests](../src/bytevm.rs) exercise range bounds, expansion of the
-scalar tail into register slots and tracing after a collectable value
-enters the tail. The [register tests](../tests/register_loop.rs) compare
-budgeted and unbudgeted execution of stripped and unstripped chunks.
-Cases include open calls, varargs, constructors and debug hook access.
-
-The source and register evaluators can use `select_tail` for a native
-`select` count or a suffix available in the borrowed tail.
-[selection.rs](selection.rs) checks the actual `select_offset` helper
-for every signed integer index. Given a tail equal to a suffix of the
-complete list, success requires a nonzero index and a requested suffix
-that fits in that tail. The returned offset exposes exactly those
-values. Positive indices beyond the end select an empty suffix. Zero,
-out-of-range negative indices and unavailable prefixes require fallback.
-For hidden varargs, `extra_index` accepts exactly the normalized integer
-keys in 1 through the current argument count. `read_extra` proves the
-resulting slice access and selected element. `extra_count_key` recognizes
-only the single byte 0x6e. The guards link both lookup paths to these
-helpers after expression evaluation and key normalization. Float
-conversion and byte-storage identity are separate obligations.
-For named varargs, `vararg_count` checks the Lua 5.5 integer range
-before truncating the raw reads to the requested width. Every one-based
-index is within the declared count. `vararg_width` computes the number
-of destinations left after the fixed prefix, including zero. Even a
-discarded tail validates the raw count after evaluating that prefix.
-For open lists, `vararg_space` proves the one-million-slot limit for any
-given stack projection without a wrapping sum. The projection includes
-the reserved slot, each active function, saved register call offsets,
-hidden register argument prefixes and current registers or source
-bindings. Unrepresented native prefixes and source temporaries may
-reduce the true remaining space. The correspondence of these projected
-depths to the complete reference stack remains open.
-Source checks tie both evaluators
-to the live parameter slot and raw table lookup, including the lexical
-binding root. These checks do not prove `Rc` identity, GC scheduling,
-the table implementation or allocation success.
-On the full native frame, `selector_prefix` includes the selector itself
-in the retained slot count. For every signed index and frame length it
-rejects zero, missing selectors and overly negative indices. Otherwise
-the preserved prefix and requested suffix partition the complete frame.
-Both the return hook and the actual result split use this offset. The
-proof assumes successful integer conversion and excludes count queries.
-For eligible integer calls, `select_spill` combines the checked `split_holes`
-and `select_offset` helpers. It first tries the stored values below the
-open top, then retries with the nil prefix restored when needed. On
-success either view exposes the same requested suffix of the complete
-list. `expand_layout` treats resize as appending nils and rotation as
-moving that suffix to the front. `write_snapshot` shows how a shorter
-open write preserves all slots above the new top, while a longer write
-can compact a leading nil run. Both preserve the condition that a
-compressed spill has no register prefix. The checker pins the call guard,
-overwrite, slicing and retry. These results assume a valid spill snapshot, a zero
-buffer prefix when holes are present and sufficient space for expansion.
-Tests also cover counts and a rebound callee. Hook visibility, GC
-reachability and equivalence to an arbitrary native call remain open.
-
-## Table layout and migration
-
-[Key normalization](../src/key_proofs.rs) checks the actual Rust conversion
-with Kani for an arbitrary binary64 bit pattern. A separate exponent and
-significand calculation determines whether an integer key is required
-and reconstructs its exact sign and magnitude, including signed zero
-and the minimum integer. NaNs yield no key. Residual floats preserve
-their bits. The same harness checks that an integral float cannot
-resume iteration from an integer slot, consistent with Lua's
-`findindex`. The Kani numeric routing harness composes `Key::new` and
-the actual table offset calculation for arbitrary binary64 bits and
-signed integers. Its oracle independently reconstructs exact positive
-integers from the sign, exponent and significand, then applies the
-target's `usize` bound. Another harness checks round trips for booleans, reference
-IDs, light userdata and two representative native names, and rejection
-of nil. Kani compares borrowed and shared byte names of independent
-lengths up to four, with arbitrary bytes. A separate harness compares
-the entire sequence of hasher writes, including lengths and payloads,
-for a borrowed lookup and the owned key with the same bounded bytes.
-Verus proves the borrowed
-query uses an in-range slot and returns the ordinary table read for
-arbitrary byte sequences, assuming the map's byte equality contract.
-The model schema is checked against the runtime key enum.
-
-The [deferred index proof](deferred.rs) compares a left-to-right
-lookup with a map populated in insertion order for any list of unique
-normalized keys. Unindexed bootstrap fields use byte strings or distinct
-integer argument positions. The executable length and first-byte filter is checked
-against [storage.rs](../src/storage.rs). It cannot reject equal names.
-Appending a fresh field preserves all previous lookups. Removing a value
-keeps its slot available to resume iteration and does not affect other
-reads. The model assumes slice equality and map operations obey their
-standard contracts. Tests check bootstrap key uniqueness, lookup and
-iteration, first updates, collection, and storage accounting.
-
-Rebuilding the sparse index after removing tombstones preserves every
-read and indexes exactly the live keys. The insertion proof covers
-replacement, revival and appending a new sparse field, including
-compaction with an arbitrary hole hint. It checks the executable
-compaction threshold and pins the sparse branch of `Table::insert` to
-the model excerpt. An induction over finite histories covers
-lookup after removal, assignment, rebuilding and denied growth. A refusal
-may build the index but leaves the key sequence and values untouched in
-this model. A runtime test checks guest and physical capacity, cursor
-resumption and a successful retry after refusal on a full deferred table.
-For a materialized dense prefix without duplicate live sparse keys,
-the model proves read-after-write and deletion for every normalized
-key and preservation of all reads when moving the next integer slot
-into the prefix. Induction extends this result to finite histories of
-writes, deletion, prefix growth, rehash and refused reservations.
-The dense path models the actual capacity separately from the sparse
-full flag, and checks that removing an old sparse slot before appending
-equals promotion followed by overwrite. The rehash model drains the
-array before the sparse vector. It proves that sparse tombstones cannot
-erase a newly installed dense value, every live key is routed to the
-new capacity, and all queries retain their values. The live count
-after any trace equals a counter driven by the last write to each key.
-Sparse deletion creates a hole only at a formerly live slot, revival
-cannot underflow the hole count, and every rehash leaves zero holes.
-The checker pins
-padding, dense insertion and removal to reviewed excerpts. These
-results concern materialized tables and abstract successful storage
-operations. They do not prove allocator internals or callback reentry.
-Tests cover growth and shrinkage.
-
-For a trace whose final live count fits below `i64::MAX`, `trace_border`
-proves a Lua border for the sparse fallback. `trace_hinted_border`
-extends this to an arbitrary candidate from the array and hash searches.
-The guard checks membership at a positive candidate and absence at its
-successor, unless the candidate is already the largest integer. A valid
-border can exceed the live count, so only the fallback has the tighter
-bound. This proves border validity independently of the hint, leaving
-the choice among valid borders to differential tests.
-
-The `hash_window` model covers every unsigned 32-bit initial offset and
-every finite sequence of subsequent probe bits followed by zeros. Starting
-at a populated first hash key, doubling with saturation reaches either a
-hole or the largest key. The same binary search then establishes a border
-above the array, including when unrelated holes occur below it. This model
-assumes stable membership and abstracts the hasher and bit extraction.
-
-Removing the end of a populated
-prefix inductively bounds its length by the live count. This guarantees
-a positive hole at or below the initial probe. Binary search maintains
-a populated lower bound (or zero) and a missing upper bound without
-assuming monotonicity. The checker pins `Lua::len` and the borrowed
-byte-key query, and requires stored keys to have static lifetime.
-A border need not be unique for tables with holes.
-For the same traces, `trace_prefix_bound` establishes the cardinality
-precondition of the executable sparse search by removing each observed
-integer key once. For non-unique borders, `trace_sparse_result`
-relates the exact descending search and midpoint choices to `raw_len`.
-The source check compares the count and both search definitions.
-This link assumes the membership observations agree with the mixed
-representation. It does not verify the underlying hash table.
-
-For every deterministic projection of normalized keys, filtering by
-hash before comparing keys preserves the reference lookup, even if
-all keys share one hash. The checker pins the byte view, equality,
-hashing, and `Table::retain`. Its model records the predicate's decisions
-by slot. Simultaneous deletion preserves every surviving value, the
-sparse cursor positions, and the soundness of cached absence. The live
-and sparse hole counts change exactly once per newly removed value.
-Runtime tests cover 256 masks before and after indexing, each applied
-twice with a pre-existing hole. This does not verify standard-library
-hash table internals.
-
-The iteration proof compares the executable `array_resume` kernel with
-Lua's allocated-array rule, including uninitialized suffixes. Dense
-positions precede sparse positions. The first live entry in either
-suffix advances a bounded rank and yields the value at its own key.
-Deleting the current key preserves the successor, weak sweeps preserve
-the cursor position, and live keys remain valid cursors after migration.
-These results assume unique sparse keys and no live sparse duplicate
-inside the materialized array prefix. A direct append can extend the
-allocation over an existing sparse key. Its sparse slot takes precedence
-over the uninitialized suffix, even after deletion. The stronger routing
-invariant for the entire allocation survives writes within a reservation
-and arbitrary sweeps. The checker pins the
-table scan and the two Lua and C entry paths. `iteration.lua` and
-`mutation_cursors` exercise integer and fractional cursors, raw deletion,
-growth, and weak collection. Lua does not specify hash iteration order
-or stable positions across new insertions.
-
-The [register name proof](writer.rs) checks how call-site lookup
-selects the last write to a register. A jump bypassing that write and
-landing before or at the call invalidates it. A branch in an argument
-after the write leaves the selected name intact. This assumes decoded
-register effects and targets and compares the runtime update with a
-recursive search over those events.
-
-The same proof checks that the diagnostic operand for MMBIN, MMBINI
-and MMBINK follows the register order in the arithmetic fallback. A
-flipped constant does not acquire a register name. This assumes the
-VM has selected the failing operand. `tests/lua/table-sites.lua` covers
-mixed numeric and nonnumeric operands, stripped upvalue names, NUL
-termination and invalid UTF-8 for calls, table accesses and arithmetic.
-
-The [loaded function name proof](loaded_name.rs) shows that the
-two-level search selects the first matching alias uniquely or finds
-none. It also checks stripping the `_G.` prefix at the first NUL for
-arbitrary bytes. The model takes raw equality, live string keys and
-sparse iteration order as inputs. The checker compares the search and
-byte handling excerpts with production code. Lua and C fixtures cover
-registry replacement, deleted aliases and non-UTF-8 names.
-
-The [argument position proof](redirect.rs) checks that hidden receivers
-retain their own argument numbers, that a method reports the next slot
-as self and that ordinary arguments are numbered without underflow.
-`tests/lua/table-sites.lua` compares lexical names in aliases, method
-calls and native tail returns with the C runtime.
-The [SELF decision](fragments/constants.rs) uses the same checked key
-length and constant index in lowering and source diagnostics. Tests
-compare nested source, dumped and stripped callers at indices 255 and
-256, including a name reused in a larger pool. Equality of the entire
-constant pool with the C compiler is outside this decision proof.
-
-The [call redirect proof](redirect.rs) checks the four-bit redirect
-counter and the ordering of all receivers before the original arguments.
-A path can include cycles. A function after fifteen redirects is callable,
-a non-function without a handler raises a type error, and a sixteenth
-redirect exceeds the limit. The checker compares the counter body
-verbatim and pins handler lookup and receiver insertion in both dispatch
-paths. The path proof assumes stable raw handlers before invocation.
-When a direct resume fails before entering a frame, `failed_resume`
-checks the target and the positions of all earlier receivers, original
-arguments and the one or two error slots above the saved base. Exhaustion
-inserts the sixteenth raw handler before reporting the error. A missing
-handler inserts nothing. The module searcher model compares the reversed
-lookup path with this layout above require's four temporary slots. The
-source checker pins the failed dispatch, restoration of its slots and
-the rejected searcher lookup. The model assumes the stored prefix
-belongs to the active thread and the raw handlers remain stable.
-For the same heap, the preflight proof shows that omitting receiver
-insertion still selects exactly the C callback reached by dispatch,
-including failed lookups and overlong chains. The checker pins the
-preflight loop, hook setup and both native tail exits. Once a callback
-is resolved, `peer_hook` permits arbitrary handler changes and argument
-replacement during entry, assuming the selected C function remains
-callable. Its identity and receiver count survive. The C fixture checks actual
-stack levels, names, extra receivers and errors for five kinds of tail
-call from source and dumped code.
-
-The same model resolves `__index` and `__newindex` against a fixed
-heap of raw handlers. It checks the first non-forwarding receiver,
-callbacks on invalid storage keys, the borrowed identifier shortcut,
-and reads after successful writes at the selected target. After 2,000
-forwards the final receiver still gets a raw probe but cannot dispatch
-another handler. Kani checks the actual assignment-key helpers for nil,
-arbitrary integers and every float bit pattern, including NaN payloads
-and negative zero. The model ends at callback dispatch. The fast placement
-kernel checks actual array capacity, the short string threshold,
-sparse and index limits and tombstones. A separate theorem proves
-that a fast write needs no larger container. A fresh metatable knows
-that `__newindex` is absent. A slow lookup can restore this knowledge
-after invalidation. Probes cover raw API differences and cached absence.
-Starting with a fresh table, `initial_cache` proves that a cached
-absence cannot hide a stored handler after arbitrary probes, writes,
-deletions, dense growth, rehashes and refused reservations. This relies
-on invalidation on each new or revived byte key. It allows extra
-invalidations but does not equate GC colors or collision-dependent
-reuse of deleted keys across both implementations. The checker pins the corresponding
-runtime paths. `chain-limit.lua` exercises source and dumped code.
-
-The allocator and container implementations remain trust boundaries.
-The tracked C allocator comparison
-deletes and revives each native library field during iteration, checking
-the next pair with allocation enabled and then refused. It compares
-cursors within each VM because Lua leaves hash iteration order unspecified.
-
-The [migration proof](migration.rs) preserves every lookup, the count
-of live entries and the filtered sparse order after any prefix of a
-resize. A hole cannot shadow an earlier live key. The executable
-routing and LP64 table storage helpers are compared with the runtime.
-The test in [storage.rs](../src/storage.rs) covers all 4,096 four-step
-histories of insertion and deletion on four keys. It injects failure
-after reserving the replacement array but before reserving the hash,
-checks the original entries and order, then performs the migration and
-compares every lookup and iteration with an independent ordered map.
-
-Kani checks the NEWTABLE hint calculation and emitted words through
-the same accessors used by the VM for arbitrary 32-bit counts, both
-fixed and open last expressions, and every destination. SETLIST checks
-six-bit batch limits, all 32-bit list offsets and EXTRAARG placement.
-These properties assume the compiler has correctly counted the fields.
-
-## Hexadecimal input and ties to even
-
-[hexadecimal.rs](hexadecimal.rs) checks the binary exponent's signed
-decimal magnitude after the optional sign. Every byte must be a digit,
-even after saturation. The result is the mathematical magnitude clamped
-at `i64::MAX` and then signed. The scanner is source-matched to
-[lexer.rs](../src/lexer.rs).
-
-On the integer path, `integer_fold` relates reduction modulo 2â¶â´ after
-each nibble to reduction of the full value. The floating-point path
-updates the scale by four for each fractional or discarded nibble.
-`scale_fold` tracks the subtract-then-add order, including saturation.
-For a mantissa of length `n` with `4*n + 1144 < i64::MAX`, the final
-scale either agrees with the mathematical one or lies in the same
-underflow or overflow region for every possible top bit.
-
-For the raw mantissa, `accepted_layout` places every successful scan in
-a layout with one optional point and no other nondigits. `scan_prefix`
-proves the converse, including the final requirement that at least one
-digit was seen. It links the retained head, scale and sticky flag with
-the separate recurrences below. A Rust test exhausts short cases drawn
-from representatives of both letter cases, digits, the point and invalid
-bytes.
-
-The mantissa model starts from decoded nibbles. For any prefix its
-exact integer equals the retained head times 16 raised to the number of
-discarded digits, plus a smaller nonnegative tail. The sticky flag is
-true exactly when this tail is nonzero. For any integral half-spacing,
-`nearest` compares exact distances and proves the same rounding decision
-as the retained remainder, sticky flag and ties-to-even rule. The tests
-exercise both sides of a midpoint and subnormal rounding after thousands
-of discarded digits.
-
-Kani compares the machine digit transitions with widened arithmetic and
-the final binary64 encoding with an independent spacing calculation.
-The source checker tracks the paths connecting these kernels. The Verus
-argument does not model arbitrary Rust string splitting or the decimal
-floating-point fallback in `str::parse`.
-
-## Seventeen-digit decimal round trips
-
-[decimal_roundtrip.smt2](decimal_roundtrip.smt2) proves the numerical
-contract of `%.16e` and `%#.17g` for finite nonzero magnitudes. The
-alternate form keeps a decimal point so whole values still use the
-floating-point parser. For biased exponent field `f`, measure values
-in units of `B = 2^(max(f, 1) - 1075)`. The input magnitude `X` becomes
-its integer significand `m = X/B`. The lower gap can shrink to half a
-unit at normal powers of two. The upper gap uses a virtual successor
-at 2Â¹â°Â²â´ to account for overflow.
-
-The four checks bound both gaps below by `m / 2^53`, place a nearest
-17-digit result strictly between the two binary rounding midpoints,
-show that 16 digits can lose the successor of 1, and check a second
-rounding on a coarser decimal grid after a carry. The decimal quantum
-in these units is `q = 10^(floor(log10(X)) - 16) / B`, chosen before
-rounding. The first decimal error is at most `q/2`.
-
-The proof assumes nearest rounding by Rust's formatting and parsing
-routines and the ordinary positional interpretation of decimal text.
-The source checker tracks the calls and precision selection. Runtime
-tests round-trip selected significands for every finite exponent field,
-including signed zero, and reproduce the 16-digit collision.
-
-## Hexadecimal floating-point output
-
-[hex_format.smt2](hex_format.smt2) checks the unsigned significand and
-power emitted by `%a` and `%A` for every finite binary64 magnitude.
-Thirteen queries cover precisions zero through twelve. A fourteenth
-covers keeping all fraction digits, including the default precision
-and padding after the thirteenth digit. The independent specification
-compares distances to adjacent values in the input exponent's precision
-grid. At a midpoint with precision zero, parity comes from the implicit
-leading bit. The model includes the largest subnormal rounding into the
-normal range and the largest exponent carrying to infinity.
-
-A fifteenth query applies the lexerâ€™s binary64 conversion to every
-canonical significand and exponent in the output domain established by
-the first fourteen queries. The canonical form uses exactly thirteen
-fraction digits, with no discarded nonzero tail. A six-step bit search
-computes the leading-zero count and verifies that it locates the highest
-bit. The parser returns the predicted bits without a second rounding.
-
-The last query supplies two induction steps for spelling the result.
-The first establishes the prefix obtained by appending each of the
-thirteen fractional nibbles after the leading digit. The second shows
-that adding a fractional zero preserves zero or the normalized bit
-pattern and exponent. When the head is full, the scale adjustments
-cancel and the sticky bit stays clear. With `i` fraction digits consumed,
-the scale stays between `-1022 - 4*i` and `1023`, so the lowest scale
-through the 99-digit precision limit is -1418. No saturation occurs.
-
-Thus the shorter spelling, padded back to thirteen nibbles, and every
-longer zero-padded spelling have the same parser result. For each finite
-input magnitude and precision 0 through 99 or default, that result is
-the nearest-even target of the first queries. This argument composes
-the queries by induction on the number of digits. The SMT solver checks
-the individual steps. It does not execute the Rust formatting library.
-
-The checker compares formatter and lexer functions with the reviewed source
-in the model. Numeric reconstruction assumes hexadecimal digits have
-their ordinary positional values, the signed exponent is preserved, and
-the scanner recognizes the emitted syntax. Text, sign, case, padding
-and parsing are exercised together by `hex_float_round_trip` in
-[format.rs](../src/format.rs).
-
-## Decimal integer input to FORPREP
-
-The lexical integer path and default-base decimal conversion share
-`decimal_integer`. Source tokens have no leading sign. Runtime strings
-have already been trimmed and split at one optional sign. Consequently
-the negative endpoint is available to string conversion while a source
-minus operates on the separately parsed positive literal.
-
-`loops.rs` models every prefix as an optional mathematical integer.
-A non-digit or overflow makes the rest invalid. The signed recurrence
-keeps the value nonpositive for a negative input, including the final
-digit of the minimum signed integer. `decimal_limit` feeds a successful
-bound to the integer loop counter, assuming an integer initial value
-and nonzero integer step. Kani compares a single transition against a
-wider signed sum. The source checker covers the two production bodies
-and routing sites.
-
-`decimal_range` compares the checked recurrence with a separate
-unbounded decimal magnitude and a single final signed range test.
-Its empty prefix denotes zero. The executable parser still requires
-at least one digit. `unique_span` specifies the maximal leading and
-trailing whitespace runs, so even an all-space input has a unique
-empty slice at the end. `text_limit` composes trimming and sign
-selection with the integer counter. The UTF-8 conversion is a library
-boundary. Lexical token boundaries, floating-point fallback and the
-dispatch of FORPREP remain separate obligations.
-
-## Binary64 loop limits
-
-For all-float FORPREP the Kani harness `binary64_entry_preserves_control_slots`
-takes three independent bit patterns. Its oracle compares sign-adjusted
-integer keys, identifying the two zero encodings and treating unordered
-bounds separately. It checks rejection of both zero steps, strict entry
-tests and preservation of all three payloads on entry. The
-[Lua fixture](../tests/lua/float-entry.lua) exercises 1,331 boundary
-triples and exits on the first iteration. This does not cover numeric
-string conversion or termination of an arbitrary loop.
-
-Kani checks every binary64 bit pattern and both directions of integer
-loops in [numeric_loop.rs](../src/numeric_loop.rs). The independent
-endpoint calculation classifies NaNs and clipping by magnitude bits,
-then adjusts truncation towards zero for signed fractional values.
-The harness for frame transport preserves every unsigned count through
-signed slot storage and one advance with arbitrary step, including a
-zero installed after preparation by a debugger. The float harness compares
-all three binary64 slots after one such edit and advance. Both interpreters
-reload the three current slots before advancing. The source checker guards
-the order and the bytecode writeback. The checks assume all three edited
-slots have the same numeric type and do not model callback execution. These
-checks use Kani's floating-point and cast semantics.
-
-A NaN operand or infinities of opposite signs would produce an unordered
-sum. The interpreter exits before the invalid addition. The harness derives
-these conditions independently from exponent, sign and mantissa bits and
-checks that the original index payload survives. For malformed triples
-a separate harness covers integer, binary64 and table slots with arbitrary
-payloads and checks that rejection leaves all three unchanged. This last
-property describes Lunox's error handling. It makes no claim about running
-the C VM with malformed loop slots.
-
-The decimal loop composition in [loops.rs](loops.rs) starts from the raw
-byte slice. It proves the bounds and whitespace and sign rules used by
-`numeric_span`, including empty inputs and sign-only strings. A valid
-decimal integer then uses the signed recurrence and the exact integer
-trip count. The outer optional result separates the fallback path from
-a valid empty loop. UTF-8 validation, nondecimal conversion and the
-floating fallback are separate obligations.
-
-[radix.rs](radix.rs) covers the separate explicit-base branch of
-`tonumber`. For bases 2 through 36, each ASCII digit advances an
-unsigned accumulator modulo 2^64. An invalid digit rejects the entire
-slice, including any suffix. The final sign uses wrapping subtraction.
-The unit test compares all 256 byte values at each base against Rust's
-digit conversion for five accumulator values. The base argument is
-assumed to have passed integer validation.
-
-## Next checks against the runtime
-
-These are open obligations. Each item identifies an observable failure
-that the current arithmetic checks and abstract models can miss.
-
-1. **Table migration.** Connect the abstract drain sequence to the
-   concrete Rust allocation and hash index implementation. Track
-   physical capacity rounding separately from logical insertion hints.
-2. **GC and close ordering.** Connect the finite pending map and both
-   verified passes to the runtime's heap enumeration, including suspended
-   upvalues. Verify callback execution, table mutation during weak-value
-   removal, hook reentry
-   and error transformation across suspended close methods.
-3. **Bytecode control flow.** Derive the trace edge discipline directly
-   from dispatch, including loop entry, metamethod continuations and
-   resumed calls. Account for register initialization and live objects
-   across the entire path.
-4. **Machine arithmetic.** Connect parsing of numeric strings and host
-   conversion policies to the loop proofs. Account for arbitrary hook
-   mutations of the live frame before advancing a numeric loop.
-
-End-to-end equivalence between source execution and generated bytecode
-remains open, including side effects, error objects, yielded calls and
-multiple return values. Host callbacks and system libraries are outside
-these models.
-
-### Asynchronous C hook publication
-
-Run `ohm test --locked --manifest-path verification/loom/Cargo.toml`.
-Loom explores one consumer and two sequential publications, then two
-competing publishers with an existing update and a bound of two
-preemptions. The model checks non-atomic payload access, coalescing,
-duplicate delivery and slot reclamation after joining the writers.
-It models one coroutine and a final drain. It does not run C, establish
-signal safety on every platform or model concurrent access to the VM.
-
-## Sequence bounds and overlap
-
-The [sequence proof](table_move.rs) checks the runtime's signed inclusive
-move count and destination endpoint before any table access, including
-the choice of error argument. The position check matches unsigned Lua
-insert and remove bounds even for negative proxy lengths. At length
-`math.maxinteger`, removal also accepts position `math.mininteger`
-because subtraction wraps in unsigned arithmetic. The overlap lemma
-checks that earlier writes cannot destroy later reads for either direction
-of a self-copy. For arbitrary sparse sequences, an induction over completed
-writes proves that the scalar loop and a snapshot which clears holes have
-identical lookups at every integer key. The gap proof shows when an
-absent-to-absent step preserves lookups and why the two endpoints suffice
-to detect writes outside the fixed array capacity. It does not establish
-allocation or callback equivalence. `tests/lua/table-move.lua` checks
-equality-handler effects and ordered writes, including the effect on
-rehashing. Its fixed-seed cases compare both values and cursor validity
-with scalar writes. The [mixed table proof](deferred.rs) shows the
-two filtered integer ranges emit every required step and no other
-step, including compressed prefixes, array holes and sparse tombstones.
-The sequence proof checks strict visitation order after adding the gap
-endpoints and shows that any such schedule returns the same lookups as
-a snapshot. This includes self-copies and distinct tables in either
-direction. The model assumes coherent storage and Rust iterator, sorting
-and deduplication semantics. The proofs do not cover physical hash layout or the timing
-of interruption during a skipped run.
-`tests/lua/table-roots.lua` probes the lifetime of temporary
-objects under collection during the next read.
-
-The [sequence roots proof](fragments/table_roots.rs) runs the source-checked
-`sequence_read` and `copy_index` bodies with the same root operations as
-the frame proof. A successful read adds only its primary collectable
-identity. A completed copy restores the exact caller roots, even if both
-callbacks produced arbitrary additional object identities. The model
-abstracts the callbacks as appending temporary objects and assumes
-allocation succeeds. It uses the ordinary `sequence_write` branch.
-
-The same file proves `evaluated_call` for any number of operands.
-If each collectable operand already occurs among the evaluation roots,
-scanning them again leaves membership unchanged. Restoring the expression
-mark removes arbitrary call temporaries in either implementation. The
-checker pins the source call entry, method and vararg rooting sites.
-The lemma assumes the operand coverage established by expression
-evaluation. Hook substitutions and retries still use the dispatch scan.
-`tests/lua/evaluated-call.lua` exercises a fresh receiver, a method
-returned by a metamethod, and a sparse open list under collection.
-It also checks replacing an outer target, receiver or return prefix
-from a nested call. This includes calls beneath parentheses or unary
-operators and calls before a fixed-width vararg expansion. During these
-calls the source path moves earlier operands to a reusable thread stack. The
-collector visits those slots instead of retaining stale copies. After
-the call the source path restores the edited operands and roots them.
-`nested_call_roots` proves membership while these cells are staged
-and after the successful call. Results are rooted before draining the
-edited prefix, while dispatch receives the prefix first. The proof
-derives the coverage condition of `evaluated_call` for this permutation
-and shows that restoring the expression mark recovers the caller roots.
-It models projected object identities, allowing aliases and duplicates.
-`operand_order` proves that pushing a prefix appends its cells in order
-only at the owning depth. Other depths retain their prior projections.
-`nested_operand_order` composes the outer call prefix with the evaluated
-left operands of a concatenation. The second suffix starts immediately
-after the first and pops independently. The concat-run fixture checks
-that nested writes change both a literal left operand and a run of
-earlier operands inside a call.
-`indexed_call_order` adds the temporary table used by a computed
-index after a constructor's pending fields and the enclosing call's
-prefix. Only copied operands require this extra slot. Direct local
-tables remain live in their own bindings. The source evaluator scans
-up to four levels for explicit calls before conservatively retaining
-the prefix. `explicit_call_visible` proves that a path to an explicit
-call in the projected expression graph cannot be missed, including paths
-longer than the lookahead. Parentheses and logical NOT wrappers
-are collapsed. Arithmetic, comparisons, indexing, other unary operations
-and concatenation also retain the prefix because they can invoke
-metamethods. This assumes the supplied child edges and prefix selection.
-`callback_reduction` proves that an edit below a pending CONCAT pair
-survives the reduction. Edits to either consumed operand cannot overwrite
-the returned result. This models one successful callback with separate
-argument copies and assumes the projected temporary layout.
-For one indexed store, `edited_field` proves that edits to the projected
-prefix return to the correct saved receiver and key, even when their
-values alias. Live lexical slots and immediate keys occupy no additional
-slots. A computed call key can precede the load of a captured table,
-while a wide literal key follows it. The source checker pins the selection
-and staging branches. The theorem assumes the register classification
-and excludes multiple destinations. `setter_copy` models a single
-store invoking a setter. It keeps a saved receiver, key and RHS in
-order, while the setter sees a separate copy with the final redirected
-receiver. Editing any of the three caller slots leaves those arguments
-intact. This assumes the supplied register and argument classification
-and excludes unused scratch cells and constant pool overflow.
-Multiple assignments retain copied destinations across later keys,
-the RHS and each setter. Conflicts protecting the same lexical slot
-share an index. `assignment_suffix` proves that a nested suffix can
-be discarded without losing an edit to a saved destination, and that
-discarding the whole assignment restores the prior prefix. A failed
-transfer snapshots the edited row before cleanup. This models one edit
-at a time and assumes the index and alias selection. The setter fixture
-covers nested assignments, shared conflict slots and a protected error.
-`argument_position` filters these slots by frame depth in order.
-`preserve_operands` appends the current depth's operands to the
-binding row at the first failed protected transfer. `nested_failure`
-proves that unwinding a second argument scope cannot duplicate the
-remaining prefix or replace the snapshot with a shorter one. The
-model projects binding contents and assumes the handler captures
-the activation. The evaluated-call fixture exercises restoration,
-writes and collection from an xpcall handler.
-`line_position` places them after ordinary bindings and before the
-hook window. The suffix belongs only to the activation that triggered
-the hook. Source line callbacks can edit a copied left operand, both
-inputs to a pairwise concatenation and the result before return. The
-fixture checks these three events on separate lines. This assumes
-the parser's supplied line boundaries. Uninitialized spare slots use
-nil and do not reproduce incidental stale values on a C stack.
-`source_temporary` composes their visibility with the adjacent hidden
-vararg suffix. The source guards pin movement and tracing. This does
-not prove which other source expressions require temporary registers.
-
-`bound_parameters` proves that restoring the caller prefix before tracing
-the current parameters keeps exactly their combined object membership.
-`retired_register` proves that a cleared argument is in the copied fixed
-interval and has no other strong owner. It assumes accurate reference
-counts and the caller's register partition before any hook edits. The
-checker pins the matching root test and direct Lua call sites. The model
-does not prove hook scheduling, frame construction, or the reference
-count implementation. `tests/lua/live-arguments.lua` observes weak
-references after fixed and variadic parameter writes, a call in a close
-scope, and a coroutine suspension.
-
-For failed writes before callback dispatch, the checker pins the Linux
-sequence branch, the nonraw C API branch and the shared anchor walk.
-`anchor_after` follows consecutive non-callable redirects. A final
-table with no handler is retained only when reached in fewer than
-2,000 redirects. A callback, a non-table endpoint or exhaustion leaves
-no anchor. `retained_write` preserves the operands, adds the read result
-only for a sequence copy, then appends the anchor. The raw lookup
-transcript and dispatch failure are inputs. Error installation and
-effects inside callbacks remain outside this projection.
-
-The mutable sequence tests in
-[`mutable-sequence-arguments.lua`](../tests/lua/mutable-sequence-arguments.lua)
-compare edits during length, equality, read, and write callbacks against
-Lua 5.5.1. They cover selection of live targets and edits to previously
-pushed results, including collection after those edits. The sparse
-unpack source guard checks selection from the live first slot after
-length returns. The scalar root and sparse models cover their
-source-checked paths, and Lua tests exercise the editable frame.
-
-## In-place sorting
-
-The [sort proof](table_sort.rs) checks the runtime pivot and partition
-range calculations for all valid array sizes and seeds. The recursive
-half contains at most half the elements and the iterative half shrinks.
-The shorter-half bound rules out more than 30 nested sort frames for
-every length accepted by the library, excluding callback reentry.
-The [executable scan proof](fragments/table_scans.rs) checks each index
-access, the interior split on success, and termination of the partition
-and recursive control flow for arbitrary comparator answers. For a
-dense array with ordinary writes and callbacks that leave its elements
-unchanged, the source-checked swaps also preserve the multiplicity of
-every payload, including on comparator errors. In the unrestricted mode
-a callback can change every element. Only the fixed logical index
-bounds and control flow are checked in that case. The model abstracts
-roots and supplies arbitrary seeds in place of platform randomness.
-Individual callbacks must return or raise errors.
-A separate induction proves partition bounds, termination, sortedness
-and preservation of every payload multiplicity for a pure model with
-a fixed integer rank per item. It permits equal ranks and arbitrary
-interior pivots. The pivot and half-range bodies are source-checked.
-The model does not establish refinement of the entire VM loop or
-correctness under mutating comparators. `tests/lua/table-sort.lua`
-compares proxy access and comparison order, partial writes on errors,
-and temporary object liveness across collection in source and dump mode.
-Equal-rank tests compare order and payload multiplicity without assuming
-stability. After severely skewed partitions, both implementations may
-randomize pivots using their own host seed. An identical callback trace
-is not guaranteed once randomization is enabled.
-
-The scalar kernel is selected for homogeneous number or string ranges
-with plain reads and writes and the default comparator. The callback
-path uses the same pivot and interval calculations and keeps argument,
-pivot, and scan operands in editable native slots. Callback arguments
-are transferred to the activated callee while the row owns its staged
-values. The Lua test
-[`mutable-sort-arguments.lua`](../tests/lua/mutable-sort-arguments.lua)
-checks target and comparator changes, edited swaps and pivots, and
-collection after the last reference to an edited operand is lost. The
-source-checked scan model covers the scalar kernel. The ordinary Lua
-differential tests cover the mutable callback path.
-
-## Sparse unpack
-
-`verification/unpack.rs` checks the offset calculation shared with
-`src/table.rs`. Its separate finite-chain model relates filling holes in
-source-first order to ordinary lookup, treating only absence as nil.
-The Kani harness in `src/unpack_proofs.rs` also checks both index-to-slot
-directions for all admitted signed intervals, including ranges spanning
-zero. These proofs assume a stable sequence of tables. The runtime
-resolves the chain after evaluating length and retains per-key lookup for
-cycles, non-table fallbacks, large scans and budgeted execution.
-`tests/unpack_proxy.rs` exercises those dispatch choices and reentrant
-callbacks. The seeded differential tests compare overlapping layers,
-false values and both extremes of the signed index range.
-
-For a nonbudgeted call without a C peer or guest callbacks, the exit
-request cannot change during buffer initialization. The checker pins
-the ordinary tick, buffer dispatch and per-slot interrupt loop.
-`poll_prefix` models any sequence of poll outcomes and establishes
-the exact nil prefix and number of polls before an interruption or
-successful completion. It assumes successful reservation and does not
-model signal delivery or the C peer.
-
-## Byte-string concatenation
-
-A pending CONCAT saves its start and exclusive end in two 16-bit
-integers. The initial operands are bytes, so their sum is at most 510.
-The checked `concat_window` helper preserves each bound exactly and
-rejects invalid or unrepresentable windows. `resume_concat` checks the
-initial window, a grouped suffix and the pairwise continuation. A Kani
-harness also checks the encoding for arbitrary machine-size offsets.
-
-[concat.rs](concat.rs) verifies the right-to-left register reduction for
-CONCAT on two or more byte strings. For any valid starting window the
-result in each destination slot equals the concatenation of the original
-suffix beginning there. Other slots are unchanged. The checker compares
-the runtime `concat_pair` body used to choose the operands, destination
-and continuation on the pairwise path. `metamethod_limit` bounds the
-debug view by the frame size for all seven register evaluation sites.
-`concat_callback` proves that both pair operands are visible, then
-the next callback sees one fewer slot while retaining the result cell.
-Other metamethods expose the full register frame. These statements concern
-callback entry and assume the validated window and event selection.
-The grouped path instead
-writes only the first slot. The `grouped` loop proves that copying a
-selected run forward into a single buffer yields the same suffix at
-that slot. On a stable snapshot of reads and external-string flags,
-with numeric operands represented by their rendered bytes,
-`select_group` proves maximal suffix selection, the rightmost-pair
-empty-string exceptions and the first overflowing length addition.
-A fallback identifies an ineligible operand among the final three or
-a window too short to group. `grouped_step` proves the exact byte length,
-unchanged neighboring slots and a strictly smaller continuation window.
-The `checked_concat` model starts at an in-range PC. It checks the wire
-tag, operand count and register span. Rejection leaves the projected
-state unchanged. On an admitted instruction, the source-checked
-`fetch_word` advances the PC once. Each `visit` joins either the selected
-group or the rightmost pair, preserving the concatenation represented by
-the shrinking window. `execute` terminates with the complete byte string
-in register A and unchanged registers outside the original window.
-The same loop tracks the exact saturating GC debt with the production
-`Collector::charge`. The `balance` recurrence charges the accumulated
-right operand plus the next string and 24 bytes on each pair, or the
-entire window plus 24 for a group. On a selected mixed run, `mixed_buffer`
-models the reverse stack of rendered numbers. Each forward copy pops
-exactly when the stored index matches and consumes the entire stack.
-`mixed_run` ties that copy to the selected range and checked byte count.
-Rendering itself and publication to a host allocator remain assumptions.
-The checker pins the opcode number, validator arm, fetch, ordinary
-byte-string conversion, pair and group dispatch, ready write and the
-C stack call site. `host_window` applies the mixed scan to a projected
-stack, truncating operands and pushing one result. For the pair fallback
-`stage_pair` leaves both operands in place when the supplied binary
-operation fails. It assumes the operation itself preserves the stack
-and models the error by its presence. On success, the loop proves
-the prefix stays intact, zero operands push an empty string, one keeps
-the original numeric tag and a longer window yields the concatenated
-bytes. An excessive count leaves the operands untouched. External
-owners, host allocation and the ABI representation remain outside this
-check.
-For C allocation refusal, `host_concat_prepare_model` tracks the
-published suffix before the primitive concatenation runs. It preserves
-each slot before the suffix, including the refused numeric operand, and
-stages every earlier successful conversion to its right in place. A
-non-stringlike left operand leaves both operands available to the
-metamethod with their original tags. Internal empty-string shortcuts
-limit conversion to the trailing pair. The model takes rendered-value
-classification and per-operand publication outcomes as inputs. It
-abstracts payload bytes, external ownership and callback effects.
-
-C concat, length and arithmetic metamethods temporarily publish the same cells as debug
-bindings and GC roots. `operator_cell_root_alias` checks index identity
-and observes a write through the root at that index. The model takes
-arbitrary final callback cell contents. `operator_writeback` copies all
-cells before propagating failure or, on success, removing the operand
-pair for concat and arithmetic. Length appends its result without
-removing slots. Unary arithmetic duplicates its operand before sharing
-the slots, leaving that duplicate visible if the operation fails.
-The checker follows binding replacement and restoration, root
-registration and truncation, and live local access. The projection
-assumes the original C frame still owns its index if present, that
-the API stack's slot ordering remains stable during the callback,
-and that the runtime collector honors the registered slot roots.
-
-C equality and ordered comparisons use the same shared operator cells.
-Invalid indices return zero. A preparation error leaves these cells
-untouched. A shared callback writes every cell back on either outcome,
-and a callback error propagates before the truth conversion. A successful
-value returns zero for nil or false and one for every other value.
-Neither return path removes comparison operands or pushes the result
-onto the C API stack. The checker pins opcode selection and the separate
-integer reply. The projection takes comparison preparation and callback
-outcomes as inputs.
-
-C indexed reads and writes use the same shared scope for metamethods.
-`index_arguments` checks the operand suffix before the callback. Integer
-keys come from the request, so integer reads consume no slots and
-integer writes consume only the value. Ordinary writes pass key then
-value, whereas the `setfield` wrapper appends its key after the value.
-After sharing, a successful read truncates the operands and appends a
-result. A successful write only truncates the operands. Callback errors
-leave all written-back slots in order. Preparation errors bypass the
-scope and retain the original operands, with the existing slow-set
-anchor appended when supplied. Raw access keeps its separate path.
-The model assumes the shared scope's cell identity and abstracts lookup,
-assignment and anchor selection.
-
-Direct C GC collection and step reuse the same caller slot scope. A
-visible native caller outside a hook is eligible when collection is not
-already finalizing. Step planning remains before this scope. The shared
-scope writes finalizer edits back on either outcome. The request restores
-the saved GC top before propagating the control result. The model takes
-control and finalizer outcomes as inputs and assumes the registered roots
-are honored during collection.
-
-Automatic C allocation checkpoints share the same scope after planning
-the rooted stack with a non-explicit GC top. On an eligible caller,
-finalizer edits are written back before the outer root prefix and GC top
-are restored. The seven checked callers cover table commitment, allocation
-followup, userdata and external strings, thread creation, load entry and
-concatenation. Thread creation follows the checkpoint and load entry
-reads the final stack top afterward. The projection takes the due gate
-and finalizer edits as inputs.
-
-Explicit C closes, resize closes and synchronous return share the
-native caller's slot view. The close traversal takes its targets from
-the tail of the pending list. Before error detachment, a shared target
-uses the cell contents at its turn rather than its initial value.
-The common scope copies edits back and restores the prior binding on
-the surviving native frame and the root mark on either outcome.
-Synchronous success then consumes the edited return suffix. Failure
-retains the edited stack without extracting that suffix. The model
-assumes a surviving frame still owns its original index and valid
-one-based close targets. Deferred self-close and the values copied
-by error detachment are outside the live-cell claim.
-
-A synchronous non-continuation C call separates the target, arguments
-and message handler from its prefix before publishing any shared cells.
-A nonempty eligible prefix uses the common caller slot scope, whose
-writeback precedes either the successful result append or the protected
-error append. A fixed result count truncates excess values and pads with
-nil, while a multireturn request appends all values. Only Lua builtin
-protection retains synthetic xpcall slots, uses a Lua handler slot or
-reads back a Lua success slot. The projection takes callback outcomes
-and callback slot edits as inputs and assumes a valid request packet.
-
-For non-continuation C protection, a supplied absolute error-handler
-ordinal binds its live prefix cell when that cell has a visible slot
-view. Equal initial function values in different slots remain distinct
-cells. Hook and absent-view paths use the copied handler. This C cell
-override does not enable the synthetic Lua builtin slots.
-
-A yieldable C continuation parks its prefix with the same shared cells
-used by its debug frame. The parked visitor reads those cells and
-reactivation roots the cells themselves, so later edits remain visible.
-Resume and unwind take the shared prefix once, write back the current
-values, and restore the saved binding only if the frame still holds
-the same binding identity. Pending close values are refreshed after
-writeback. The model assumes stable slot ordinals and represents the
-binding identity check separately from equality of cell payloads.
-
-Once the parked sharing view has been installed, the continuation
-fills its redundant stack storage with nil while preserving every slot
-position. The GC visitor and reactivation continue to use the shared
-cells, so overwriting a cell replaces the value observed through this
-prefix. Resume rebuilds the stack from current cells even though its
-backing array contained only nil. The checker follows the conditional
-fill, live-cell visits, and writeback. Other roots, including close
-records, can independently retain a value.
-
-A yielding implicit C closer keeps its caller held while another
-closer is pending. When the debug frame belongs to a registered C
-callback, the parked cells own the stack payload and the copies of
-return and close values are replaced with nil. The return width and
-close ordinals are preserved. Reactivation first writes back the
-current cells, then refreshes the saved result suffix and pending
-close values. The closer's own reply does not replace that suffix.
-The model assumes the saved return width fits the reconstructed
-stack and the close ordinals still identify their original positions.
-
-A bare native yield with a pending held closer appends its resume
-arguments after the saved prefix before the return is parked again.
-This stages the entire result width in the stack and makes its suffix
-precisely the incoming arguments. Later writes to shared cells are
-read at the same width by the existing suffix refresh. The checker
-follows the direct return branch and preservation of that return list
-by the next close continuation.
-
-An active shared C slot view removes the older object snapshots for
-the matching API stack and disables saved direct-call values only at
-the matching thread and debug depth. The collector traces the live
-cells during this scope. On return, surviving stack registrations
-are repopulated from the edited values after nested registrations
-are truncated. The model projects stack addresses as stable identity
-tokens during registrations and checks the selective replacement.
-Other roots and the actual lifetime of registered API stack addresses
-remain assumptions of the projection.
-
-A direct C callback retains its input roots through setup and the
-entry hook. After installing its API stack the worker restores the
-caller's mark and roots the callback itself. While waiting for a
-request the worker does not run guest code. Each reentrant request
-roots the current API row and its upvalues before invoking guest
-operations. The projection preserves the enclosing root prefix and
-selects the live row rather than the original argument snapshot.
-It assumes the transport wait has no guest checkpoint and other
-owners independently retain any aliased arguments.
-
-For a direct function in the scoped entry, the retained mark follows
-the initial function root. The callback handoff roots that function
-again, so both entries remain until the scope is restored. For a
-receiver resolving through `__call`, the mark precedes the receiver
-root. Handoff then leaves one root for the resolved callback, and
-each redirect prepends its receiver to the live API argument row.
-Both synchronous call forms clear the original request snapshot even
-when the prefix is empty and no shared slot view is installed.
-
-For a cross-thread request, both thread identities are rooted and
-the caller's current row becomes its parked thread row. The stale
-caller snapshot is cleared before guest operations. The collector
-traces the rooted thread's parked row alongside the other request
-row. Common cleanup swaps the edited caller row back and refreshes
-matching root registrations. This model covers dispatch that reaches
-the common cleanup, including a guest error returned through the
-request result. Fatal protocol or transport exits are outside that
-scope.
-
-A resumed C continuation clears its saved API snapshot before
-moving the frame, while the stack identity used to register it is
-still stable. The shared path moves the current cell payloads to the
-editable stack and replaces the old cell values with nil. The
-continuation appends the incoming row before sending the resume
-message, and side requests then root that current row. Runtime-only
-continuations still root the incoming values directly. This projection
-covers the resume entry, with ordinary transport and guarded dispatch.
-The alternate close or unwind entry does not perform this resume
-snapshot handoff.
-
-This slice assumes ordinary byte-string operands, disjoint register cells,
-a representable total length and no intervening hook or collection effect.
-The proof uses vectors for strings and assumes successful reads and
-allocation. Register lifetimes remain outside the model. The actual reference-counted representation, conversion of
-numbers, hooks, collection, yielding and `__concat` are outside this model.
-
-The chunk literal writer can reserve capacity before appending a
-large string. `reserved_literal_write` checks the same byte suffix and
-terminator with or without that reservation and records the same
-framed end. `literal_end_payload` checks that the marker's high bit
-identifies a literal while its lower bits retain the byte offset under
-the chunk size bound. The projection assumes successful reservation
-changes only capacity and starts after the length field. It does not
-model allocator growth or allocation failure.
-
-## Chunk integer encoding
-
-Three Kani harnesses in `src/chunk.rs` compare the production scalar
-functions to the signed mapping and MSB-first groups in Lua 5.5.1
-`ldump.c` and `lundump.c`. They check every 64-bit signed value and
-unsigned wire value in both directions, every accumulator/byte pair
-(including overflow), and canonical round trips in at most ten groups.
-The decoder can consume redundant leading zero groups until the bounded
-input ends. The step theorem applies to each group, including padding.
-`scripts/bytecode.py` tests padded line fields against reference Lua.
-This does not establish equivalence of complete prototype trees.
-
-Verus checks the production `read_groups` loop against a recursive
-mathematical parser over arbitrary finite byte slices and valid starting
-positions. This includes termination, cursor bounds, first overflow,
-truncation and the end of the first complete field. The body checker
-compares the step and loop after removing only the proof annotations.
-
-### Physical migration model
-
-`normalized_key_survives_migration` bridges the Rust key variants and
-the physical migration model. An integer with a representable array
-offset projects to its zero-based offset. Every other key, including
-out-of-range integers and residual float bits, receives a disjoint
-negative identity from a finite snapshot of the observed keys. The
-projection preserves key equality and variant tags, carries the
-concrete sparse index to the abstract one and proves that a normalized
-query reads the same value after publishing the new layout. Array
-slots receive their implicit one-based integer keys. The checker
-compares the key variants, normalization and byte equality with the
-runtime. Numeric normalization and offset round trips rely on the
-separate Kani checks. The projection assumes correct byte contents and
-object identities, a valid concrete sparse index and successful
-reservation. It does not verify the internals of Rust's hash map.
-
-
-`layout_refines` checks the array length, nil padding, pre-push sparse
-index, live count and indexed reads after any finite drain. The resulting
-read theorem follows the runtime's array-first lookup. Given distinct
-live inputs, `reverse_index` checks the other direction for every sparse
-position. Its live key maps back to the same position and still has its
-original value. Tombstones may duplicate live keys. Kani connects
-`bucket` to every candidate prefix for offsets below the hint limit.
-`reservation_covers_drain` includes the pending key and bounds every
-prefix of the migration by the selected capacities when the histogram
-counts the input live slots correctly. `selected_reservation` discharges
-its capacity premise for the actual prefix selection result, provided
-each populated histogram prefix counts the corresponding live keys
-(including the pending insertion) and rounding never shrinks the sparse
-hint. This also covers no eligible prefix. `histogram_from_buckets`
-derives the prefix precondition from individual bucket populations.
-It accounts for large sparse offsets intentionally excluded beyond
-the hint limit, assuming the limit is on a bucket boundary, each
-bucket width is representable, and individual counts are correct.
-`empty_counts` and `tally_entry` establish this last condition by induction
-over individual arrivals, including nil entries and out-of-window keys.
-The checked Rust `record_bucket` write changes one count only. The
-increment is safe when the prior live count is below the machine limit.
-The induction assumes the selected slot matches the key window. Kani
-checks that mapping separately. The projected executable
-`record_entries` carries the induction through an arbitrary finite
-slice of bucket decisions. `projected_selection` tallies the pending key
-and sparse entries first, skips the array when those counts are all zero,
-and otherwise includes the array and calls the source-checked prefix
-selector. It proves the selected capacities cover every physical drain
-prefix even though the drain visits entries in a different order. The
-projection assumes correct entry and bucket snapshots and that the
-checked total includes every live entry and the pending key. Each
-increment is bounded by that total, including when nil entries remain
-after the last increment. The source checker pins the total and the
-pending, sparse and array input loops.
-Debug assertions check the final bounds and cardinalities. The checker also
-compares the migration loop with its excerpt in the model. The drain
-proof assumes successful reservation and abstract map and vector operations.
-
-`stored_after_migration` connects the original materialized-table lookup
-to the published layout. It allows sparse tombstones to reuse array keys.
-It assumes no live sparse entry shadows any original array slot and the
-old sparse index or scan selects the unique matching live slot when one
-exists. `range_after_migration` establishes the same lookup and live count
-for a compact range materialized as one-based integer values with
-representable offsets. The source checker pins the lookup, range expansion
-and publication of the fresh table. The proof treats sparse key equality
-and container operations through their projected contracts.
-
-`reserved_indexed_migration` connects both reservation paths to the
-published lookup and reverse index. The projected source index maps
-each live sparse entry back to its own position, which establishes
-distinct live keys together with array enumeration and the absence of
-live sparse entries inside the array. For every drain prefix, the array,
-sparse vector and index fit independently in their reserved capacities.
-Before any sparse insertion, both the vector and index have a free slot,
-and the index contains exactly as many entries as the sparse vector.
-For the final layout, every key retains its value and every sparse
-position maps back to itself. The published layout satisfies the same
-indexed-source invariant for later updates or migrations. The proof assumes successful reservation,
-monotone rounding and a valid source index snapshot. The checker pins the
-growth route from rounding through the call to physical migration.
-
-For a materialized indexed table, the update lemmas preserve the same
-index invariant after an array overwrite, a sparse overwrite or
-tombstone, insertion of a fresh sparse key, compaction, and dense
-promotion over any finite padding range. Promotion clears an old sparse
-value before expanding the array. The index retains its tombstone so
-the cursor survives. Compaction derives the new index from live entries
-in order. The checker pins the sparse write and padding paths, and the
-existing insert and remove excerpts cover the array routing. These
-proofs begin with valid projected storage and abstract normalized key
-equality and container operations.
-
-`ensure_bootstrap_index` proves that enumerating an unindexed sparse list
-establishes the same index invariant when bootstrap keys are distinct
-and no live sparse key overlaps an array slot. The proof covers existing
-tombstones. `indexed_retain` leaves the index and every slot position
-unchanged, clearing only the values rejected by the supplied decisions.
-The checker pins `ensure_index` and both `retain` loops. The proof treats
-the caller's bootstrap uniqueness and the callback decisions as inputs.
-
-When the histogram is skipped, `retained_reservation` uses the old
-array capacity. An enumerated array contributes no sparse entries,
-and each live sparse entry contributes at most one. Every drain prefix
-therefore leaves room for the pending key in both the sparse vector
-and its index. This uses the hole count invariant and a rounded hint
-at least as large as the live sparse count plus one. The proof allows
-independent excess capacity in the array, vector and map. The checker
-pins the reservation and iterator order. Debug builds check the actual
-capacities before moving entries, index headroom before each insertion,
-and every resulting key-to-position mapping. Iterator semantics, key
-identity, successful allocation and the standard library implementation
-of the map are assumptions.
-
-`chunk_read_fields_and_padding` checks every machine-word cursor, field
-width and slice length against a wider sum, the minimal 4-byte alignment
-and the two upvalue name count policies. The standalone `chunk::load`
-codec requires exact framing. The VM follows Lua's stream behavior for
-trailing bytes, the nonzero debug name marker and the spare byte after
-a string. It still validates the decoded prototype before execution.
-
-## Lexical closure roots
-
-`captures.rs` checks the executable boundary search on all nondecreasing
-scope bases. For a resolved binding index, the selected suffix contains
-exactly the nested functions whose entry predates that binding's inclusion
-in their own local declarations. Each needs a reference to the outer cell.
-The model projects only the base of each scope. It assumes correct name
-resolution and excludes the main chunk, which starts with its environment.
-The shared-cell theorem charges the set difference between referenced
-identities and an initial set exactly once, even under arbitrary aliasing.
-The C header check fixes the LP64 offsets and cell size. Weak-value and
-memory-delta cases in `compat.py` exercise the integrated collector.
-
-## Guest closure and string sizes
-
-[guest_layout.rs](guest_layout.rs) checks `closure_bytes` and `string_bytes`
-directly for all guest slot counts and lengths through the 64-bit target
-limit. A light C function costs nothing. Its first captured slot adds a
-header and a value. Lua captures add one pointer each. Fresh strings cross
-a header boundary at length 41. A separate census model checks repeated
-short strings by byte identity and long strings by allocation identity.
-`charge_strings` carries two mutable ordered sets through a slice of
-occurrences and returns the exact change in that census, even with
-prior exports. Shared strings whose owner belongs to the external set
-add no bytes and leave both sets unchanged. The checker pins the runtime
-selector. The walk assumes at most 2â¶Â³âˆ’1 occurrences and a fixed external
-set for the duration of the slice. Before that walk, `charge_exports`
-inserts each available key into the census, charging an unavailable
-owner's length independently. `install_owners` populates the exclusion
-set without changing either history of charged strings. Each registration
-adds the 32- or 48-byte header from `external_bytes`, even when two owner
-tokens coincide. The checker guards export processing before this step.
-`seed_strings` starts with three empty sets and no charges. With a host,
-it includes the state block, the initial string table, the checked thread
-census, extra string storage and the out-of-memory diagnostic. It then
-processes exports and external owners in order. The diagnostic's content
-token and the host inventories are supplied by the caller.
-`charge_stacks` calls the stack census on the host's live child count
-and overrides. The supplied inventory must include the main thread and
-agree with every presence flag. Dead overrides are ignored. Live ones
-replace exactly one default stack with the reported stack and frame bytes.
-The model assumes accurate identity tokens and separate domains for short
-and long strings. It does not verify pointer provenance, set internals,
-source closure slot enumeration or the total returned to Lua by GC.
-
-For resolved Lua closures, `account` models the collector's additional
-40 bytes per newly encountered upvalue. Every pointer slot contributes
-to the closure cost, including repeated references. The history may
-already include the current chunk's environment and previous closures.
-The linear scan and `account_ordered` both compute the same charge.
-The latter calls the checked `cell_cost` with the return value of ordered
-set insertion. `charge_closures` preserves membership across rows of
-locals or bytecode captures. It bounds each call at 2âµâ¸ rows so the sum
-fits for all 64-bit slot counts. `function_census` seeds the shared set
-from the active environment, visits both groups in order and adds the
-costs of C closures. This assumes their combined cost fits in 128 bits.
-The checker guards the three loops and the
-initial environment. Set internals, lexical capture resolution and the
-guest-size constants remain assumptions.
-
-For a fixed lexical nesting chain, `exactly_required` proves that
-propagation over a finite sequence of resolved references marks a
-binding at a level if and only if some reference crosses that level.
-Sibling scopes are separate chains. The executable boundary search
-supplies the suffix to update. This does not verify identifier resolution,
-the set container or the allocation of the closure environment.
-
-## GC ratio quantization
-
-`parameter_rounding_interval` checks the production encoder and its
-application to 100 for every u32 input, including clipping above 396,800.
-It checks the unrounded scaled input lies within the adjacent grid
-interval selected by the exponent. The ordinary Rust test enumerates
-all 396,801 in-range integers with an independent grid, checks
-monotonicity and a 16/17 lower bound, and exercises the upper tail.
-Integer percentages can lose precision twice, as in 33 â†’ 32 â†’ 31.
-The separate `apply_parameter_order_and_saturation` harness compares all
-byte codes and signed 64-bit inputs with a widened specification, including
-the fallback that shifts before multiplication. For negative inputs with
-overflow or a left shift, the specification describes Rust wrapping
-behavior. It makes no claim about undefined C behavior.
-
-## Full userdata accounting
-
-The source-matched `userdata_bytes` in `bitmap.rs` and Kani's
-`guest_userdata_layout` use a 16-byte aligned LP64 guest. The zero-slot
-case omits the GC list link and user values. The C differential checks
-the reported change against the block actually requested from the client
-allocator at 0, 1, 2, 257 and 65,535 slots, including a write and sweep.
-This excludes the separate file-handle representation and does not
-establish equality of absolute VM memory counts.
-
-## Instruction-count hooks
-
-[hook_count.rs](hook_count.rs) checks the protected top of a register
-transfer, including surplus arguments of fixed-arity calls. Its writeback
-model proves that arbitrary edits above the transfer cannot overwrite
-the caller's argument suffix in the fixed-parameter pass. The separate
-negative-index pass writes only that suffix and preserves all fixed
-parameters when the extra-argument lengths agree. The guard compares the top calculation
-and checks the order of padding, hook-table insertion and bounded
-writeback. This assumes the supplied register window and transfer size
-and does not model stale bytes outside the register file or prove the
-native-library argument prefixes.
-
-The checked source-window helpers count missing cells up to the
-compiled maximum and identify the requested offset past the ordinary
-bindings. Nested calls move the relative level without changing the
-target depth. Only a binding miss in that frame can trigger source
-lowering. Unrepresented spare cells start nil. The model makes no
-claim about stale storage from earlier C activations.
-
-The local-edit proof composes the selected frame's signed index,
-ordinary slots, negative varargs and the matching hook suffix. A miss
-leaves all cells unchanged. Reads return both name and value. A write,
-including nil, returns only the label and updates exactly the selected
-identity, so all aliases see that edit. The Rust body for vararg and
-hook cells is compared directly. The model assumes in-range cell
-identities and the already selected frame and does not model borrowing
-or allocation failure.
-
-The source-matched protected status step distinguishes failure from a
-successful call whose editable success flag became false. A two-result
-assembly model checks the returned flag and payload plus the separate
-saved cells for failed calls with and without an error handler. This
-assumes that the debugger selected and preserved the correct cell.
-
-The source-matched named-vararg handoff preserves a pending value
-through any sequence of lookups at other depths. The owner receives
-the edited identity once. A second lookup finds nothing. The guard
-checks that both execution paths use this handoff. The model assumes
-the entry hook has already selected the value at the recorded depth.
-
-The same file checks the production counter transition.
-Within each segment of fixed period, delivery occurs at multiples of the
-period outside a callback. Callback instructions still decrement and reset
-the counter. A zero period disables it. This assumes one tick per traced
-instruction. The differential probe exercises periods 1 through 17 with
-line hooks enabled on both a reference chunk and source. The proof does
-not establish identical instruction selection across the two compilers.
-
-## Two-part capacity replacement
-
-`object_reply` checks the decoded tag, empty payload and echoed identity
-for any signed reply. `resize_exchange` composes this with the commit
-token. Refusal yields no completion message. Approval yields a matching
-identity with sign determined by the local reservation result.
-This composition models the decoded exchange, assuming the C sender
-and Rust receiver agree on byte order and no transport error intervenes.
-
-For a positive outstanding identity, `resize_token` in
-[host_entries.rs](host_entries.rs) verifies the Rust reply including
-the largest signed identity. `resize_pair` proves the C comparison
-accepts exactly the matching identity and the sign selects commit
-exactly on success. The checker pins both C predicates and the Rust
-call. This assumes delivery of the reply and a positive identity.
-
-`host_resize.c` includes the production `begin_resize` and `finish_resize`
-from the C adapter. It checks the two parts of a rehash, rejection at
-any allocation, VM rollback after approval, an unchanged array, and the
-default allocator dropping reservations after an allocator switch. The
-commit check requires exactly one reference to each remaining block and
-the original size at every release. An existing address must survive
-rollback. A provisional address must disappear on rollback.
-
-The harness models the catalog by one identity and allocations by distinct
-tokens. It assumes no nested requests during migration. It does not prove
-allocator behavior, the request protocol or the VM's selection of sizes.
-The CBMC check uses symbolic LP64 sizes and a loop bound of six with
-unwinding assertions. Compiling the same file as C without `VERIFY_RESIZE`
-runs 20,000 deterministic combinations.
-
-## Hook masks and short-circuit branches
-
-`hook_flags` recognizes the call, return and line bits only before the
-first NUL, independently of repeated or unrelated bytes. The signed count
-reported by the API is independent of whether count events are enabled.
-The checked `set_host_hook` method resets the countdown and reconstructs
-the visible mask letters in canonical order while preserving both the
-signed base count and the normalized callback identity. The C publication
-harness accepts every signed mask. A nonzero mask that narrows to zero
-still retains the pointer. Child threads restart from the base count.
-The guest regression covers numeric masks, embedded zeros and conversion
-at signed 32-bit boundaries.
-
-The register theorem `branch::short_circuit` executes the TEST or TESTSET
-word with a patched jump followed by a fallback MOVE. It preserves all
-other registers and selects the original left or right value, including
-when either or both operands alias the destination.
-`branch::logical_condition_return` composes that value with a condition's
-TEST and either fixed single-result return. Only nil and false are falsy.
-The result has the truth of source `and` or `or` and retains the exact
-selected operand. The checker ties the model to resolved local operands,
-conditional lowering, the return register and runtime truth. The proof
-covers one connective with resolved local operands and short returns.
-Bytecode tests also exercise literals, nested expressions, skipped calls
-and the single-value behavior of a call used as a logical operand.
-
-`branch::negated_comparison` executes the compiled register comparison,
-Boolean materialization and in-place NOT for all six relations on ready
-integer operands. With two NOTs, the comparison's Boolean is used
-directly. The destination can alias the right operand. If it aliases
-the left operand, both inputs must share that register. All other
-registers are preserved. Source checks tie the composition to the
-compiler's operand order, Boolean materialization and NOT lowering.
-Bytecode tests additionally cover comparison metamethods, exceptions
-before the right operand, and skipped operands under negated connectives.
-
-### C child publication on allocation failure
-
-[host_child.c](host_child.c) includes the production acquisition, initial
-stack and retry functions from [child_alloc.inc](../c-host/child_alloc.inc).
-It checks all refusal patterns across at most four allocation attempts,
-both between requests and during a pending acknowledgement. No failed
-construction may publish a handle or retain the wrapper. A successful
-one inherits the main state's extra bytes and preserves the sibling.
-The harness projects state onto the fields used by these functions,
-models one existing sibling and an infallible returning transport, and
-assumes the parent and sibling remain rooted throughout the exchange.
-It does not establish the Rust collector's reachability invariants.
-
-[host_copies.c](host_copies.c) checks the production C string bucket
-resize with three distinct nodes, two and four buckets and arbitrary
-collision patterns. A long string shares the index but does not trigger
-growth. Growth can fail twice and shrinkage can fail independently.
-Rehashing must preserve all addresses, IDs and lengths, with every node
-in exactly one correct bucket. This finite check assumes a returning
-allocator and does not cover arbitrary chain lengths or Rust reachability.
-
-## Debug-library integer arguments
-
-The [ordering model](math_order.rs) verifies the integer comparison loop
-for arbitrary nonempty vectors. It proves that the earliest equal minimum
-or maximum wins. Induction over a sequence of changing windows extends
-that result when each comparison reflects the current integer ranks and
-each edit preserves their relative order against the newly chosen slot
-within the scanned prefix. Unvisited slots can change arbitrarily. A
-two-slot counterexample covers a callback that creates a new tie after
-choosing the later slot. A separate transition checks both operand orders when
-callbacks may rewrite any argument. The first return value alone chooses
-the winner, whose current slot supplies the result. Primitive errors
-preserve the live arguments and callback failures retain their own slots.
-The model assumes a fixed caller arity, Lua truthiness and the supplied
-comparison outcomes. It does not impose a total order on metamethods.
-The source guard pins the complete reviewed `math_extreme` body.
-
-The Kani harnesses `mixed_small_binary64` and `mixed_large_binary64` in
-[stdlib.rs](../src/stdlib.rs) compare the integerâ€“float ordering helper
-against an independent sign, exponent and significand calculation.
-Both quantify over every signed 64-bit integer. The first covers biased
-exponents below 1075, including both zeros, subnormals and fractions.
-The second covers the remaining exponents, including the transition
-past 2^53, both signed integer bounds, infinities and every NaN payload.
-NaN is unordered, so the integer model's earliest-tie theorem does not
-apply to arbitrary floating-point sequences. The ordinary
-[reentrant comparison test](../tests/lua/math-reentrant.lua) exercises
-both operand orders and a callback that switches the remaining comparisons
-from metamethod dispatch to mixed numeric operands.
-
-[Mixed ordering](mixed_order.smt2) checks seventeen integer arithmetic
-obligations with Z3. It models binary64 conversion as rounding to the
-nearest grid point, breaking ties toward an even significand. It first
-checks the nearest-point rule and monotonicity for arbitrary signed
-quotients and nonnegative remainders. It then covers every integer
-spacing through 2^63, composing the same-spacing result across adjacent
-power-of-two boundaries. For the fractional case it admits every
-significand below 2^53 and every integer denominator of at least two.
-This includes all subnormals. It proves the two neighboring integers
-lie in the exact range and reduces both strict comparisons to those
-endpoints. Checks 12â€“16 cover the oracle's zero and
-subunit cases, ordering by quotient and remainder, sign reversal,
-unsigned shift range and overflow cutoff. These use the binary64
-significand and exponent interpretation, with right shifts and masks
-modeled by Euclidean quotient and remainder. NaNs and infinities are
-covered separately by the Kani harnesses. This is an arithmetic model of the binary64 encoding and
-rounding rule. The Kani harnesses exercise the Rust conversions.
-The source guard checks the primitive dispatch, operand directions,
-exact integer conversion, comparator and bit-level oracle against the
-reviewed excerpts. It also checks that the Kani exponent predicates
-partition all encodings at 1075 and that the model enumerates every
-integer spacing from 1 to 1024. These checks detect source drift.
-The arithmetic model assumes IEEE round-to-nearest, ties-to-even.
-
-Check 17 composes all three runtime branches for every signed 64-bit
-integer and every finite binary64 expressed as a signed rational. It
-allows any rounded integer satisfying the proved binade bound and any
-positive denominator. A nonzero remainder requires an unsigned numerator
-below 2^53, as established from the encoded fraction. Under these bounds
-the runtime result equals the sign-aware oracle and the exact rational
-comparison. Negating the result gives the exact reverse comparison.
-The same check verifies exact integer conversion for equality and
-inequality and the disjunction of strict comparison with equality
-for both non-strict operators.
-
-[Binary64 fields](mixed_bits.smt2) checks five bit-vector obligations
-for the oracle used by the mixed ordering harnesses. It compares shifts
-and masks with independent IEEE field slices, including both zeros,
-infinities and NaNs, and checks the unsigned magnitude of every signed
-integer against a widened absolute value. For each fractional shift,
-it reconstructs the significand from quotient and bounded remainder
-using 116-bit intermediates. The same widening checks that the integral
-shift discards no high bits below the overflow threshold. These facts
-supply the field and division interpretations in the integer model.
-The source guard checks the shared shift limits and exponent cutoffs.
-
-[IEEE conversions](mixed_float.smt2) checks six obligations using Z3's
-binary64 and bit-vector theories. It checks rounded signed endpoints,
-the exact upper and lower range guards and both strict comparison
-directions for infinities and NaNs against any rounded integer in
-the proved bounds. Neither special case can enter the exact integer branch. For finite values it checks that subtracting the
-truncation gives zero exactly when the bit oracle reports an integer.
-Within the signed range, truncation to a signed integer agrees with
-the independent magnitude and sign calculation. The proof uses IEEE
-round-to-zero for truncation and round-to-nearest for subtraction.
-It assumes those operations implement the corresponding Rust semantics.
-
-[Signed integer casts](mixed_cast.smt2) compares IEEE conversion of
-arbitrary signed 64-bit integers with the rounding model. It checks
-domain coverage and the exact minimum, then proves an integral result
-and exact signed round trip for magnitudes through 2^53. In larger
-binades it compares the converted value against a separately packed
-binary64. The packed form shifts the unsigned magnitude, rounds its
-quotient up above the midpoint or on an odd midpoint, propagates
-carry into the exponent and restores the sign. The binade index
-ranges over every shift from 1 through 10.
-
-The public C adapter copies the binary64 representation to and from a
-signed 64-bit word. [CBMC](host_bounds.c) checks both operations on an
-arbitrary word in the same header used by the client. A [Kani
-harness](../src/host_number.rs) checks the Rust representation in both
-directions. The source guard checks their use by the C client and Rust
-dispatcher. These checks assume unchanged delivery of the signed word.
-The public C test also checks signed zeros and quiet and signaling NaN
-payloads across an actual push and read without arithmetic.
-
-For binary64 and signed 64-bit integers, the production comparison is
-exact by cases. NaNs remain unordered. Every float at least 2^63 exceeds
-every integer, including the largest integer, which rounds to 2^63 on
-conversion. The upper guard handles that case before any cast. An
-integral float in [âˆ’2^63, 2^63) converts exactly to a signed integer,
-including either zero. For a float below âˆ’2^63 the converted integer is
-at least âˆ’2^63 by monotonicity, so the fallback comparison remains
-strict. These outer cases include the two infinities. Finally, a finite
-fractional binary64 value has magnitude below 2^52 because the spacing
-from 2^52 onward is at least one. Integer magnitudes through 2^53 are
-exactly representable. Larger magnitudes still round to at least 2^53
-without changing sign and therefore cannot cross or tie that fraction.
-
-The [protected activation model](handler_frames.rs) checks the order
-of frame identities restored for an error handler and recovery of the
-protected caller prefix after nested attempts. The retry composition
-places all children of a failed handler above that handler and preserves
-the earlier failure block below it. Mixed traces containing
-a rendered-only position and the emergency stack-overflow route stay
-unchanged. The guard checks the runtime transfer against its model
-excerpt. For unprotected `require`, `math.min` and `math.max` calls the model checks the decision
-to restore a nested `error` or `assert` trace, a direct Lua register
-failure or the parents of a failed native callback. A direct peer
-keeps the single require row. A nested peer drops only the C callee
-already represented by the separate failure chain and retains every
-remaining Lua and require row. The peer entry proof requires a require
-row at the base and accepts require or Lua closure rows above it. This
-includes ordinary Lua helpers. It also checks thread ownership and retry state. Its exit
-restores the unprotected depth and records the peer when both deferred
-slots and failed C calls exist. The checker compares the host callback,
-closer capture and failure publication paths with their excerpts.
-For a synchronous C `lua_call` into a Lua closure inside a loader,
-`capture_require_bridge` retains the inner failure trace when the
-synthetic continuation can be reserved. It records the inner trace
-length and close prefix. `publish_loader` keeps the full Lua/C/require
-trace and omits the duplicate C caller from the separate failed-call
-chain. `restored_bridge` establishes the debugger order of both
-remaining sequences. `bridge_parent_level` rejects access to C parent
-slots from inside the captured Lua trace and translates later levels
-past the synthetic continuation. `bridge_closer_order` proves that the
-inner close prefix is consumed in capture order before the later
-boundary walk. The source checker pins bridge dispatch, capture,
-publication, parent-slot translation and close order. The projection
-takes the captured frames, their ownership, the duplicate C caller
-position and successful continuation reservation as inputs.
-The implicit failure model pairs each retained Lua frame with its
-debug trace entry at the same native depth. The frames transfer in
-reverse capture order to the reconstructed stack above the C caller.
-A failed call to a non-callable value materializes any extra arguments
-and truncates the register row to the actual argument end. The
-diagnostic removed from the C caller follows this row and an optional
-operand label. The reset walk visits Lua frames from innermost to
-outermost before it reaches the C peer and the surrounding loaders.
-The proof assumes valid argument bounds, register contents and
-continuation snapshots. It does not execute the close callbacks.
-
-`protected_peer_failure` composes the protected opcode boundary with
-the nested-loader gate and callback return. Under its depth and
-frame-classification premises, a protected failure leaves the outer
-peer record, failed call list and deferred stack unpublished. The
-model excludes self-reset, which deliberately bypasses protection.
-The checker pins the opcode allowlist, the loader capture guard
-and the host failure publication conditions. Local cleanup, side
-effects of closers and the completeness of the depth snapshot are
-outside this proof.
-The model proves that every level
-between the throwing frame and the original callers maps to the captured
-row at that level, and exactly those rows are in the additional range
-visited by `Threads::trace`. For promoted buffers the proof also models
-reversing the captured slot list before unwinding and checks that a
-changed slot supplies the value observed on close. The decision assumes
-the failure, thread ownership, throw and reset flags reflect the
-active invocation.
-The model also verifies that a finalizer batch starts with
-an empty failure trace, insertion point and overflow site, then restores
-all three for arbitrary callback writes. The guard checks the corresponding
-save and restore blocks. The projection assumes a valid snapshot and
-rooted live slots.
-It does not prove capture completeness, GC reachability, or the
-availability of every failed activation during overflow.
-
-The [protected frame model](fragments/protected.rs) distinguishes
-fresh synchronous requests from parked handlers on a resumed thread.
-A resume adds one level to the caller's current native depth. Returning
-through old handlers cannot reduce that floor. On failure, a message
-handler sees the failing depth before recovery returns to the floor.
-A pending close then enters one native level. A named heap dispatch
-consumes a level in both synchronous and resumed execution.
-`native_trace_owners` composes these transitions over any admitted
-trace. Charge-eligible records are ordered by the activation stack.
-Parked records form a prefix and each remaining record owns one native
-level. Returning through the top paid record repays that record alone.
-Coroutine recovery parks all existing records before starting a recovery
-close or discarding a failed suffix. Synchronous recovery clears each
-charged Lua dispatch above the catching protection and preserves the
-earlier owners. The handler's normal-close supplement counts only closes
-whose frames lack a dispatch charge. Yield and unhandled failure restore
-the outer native depth before publishing stored frames.
-
-Direct interpreter dispatches use a separate counter. The admission
-guard for both direct and named heap dispatches uses the sum of that
-counter and the base depth. A protected call or coroutine materializes
-the direct counter into its base depth and restores both caller fields
-after completion. An error closer temporarily hides direct dispatches
-that have already unwound. The checker pins the counter wrappers, the
-heap call path that bypasses the direct charge, and the synchronous
-recovery scan. The projection assumes nested calls balance their own
-accounting.
-
-When a deep synchronous call fails after returning from the protected
-heap runner, the handler sees the caller's direct counter plus the
-remaining named Lua dispatches. The overflow reserve still handles its
-original eligible case. Other failures enter the projected handler path
-only when a heap marker contributed a level. The caller's original
-direct counter is restored before the close fold starts. Marker validity
-comes from the native-owner trace and nested handler execution is
-abstracted by the model.
-
-A C continuation can append frames from a synchronous call that has
-already discharged its native levels. Its yield carries no callback
-target, so the resume exits before any of those frames can return.
-The next resume starts with the caller's new floor and all saved
-records parked. The checker follows the worker request, C yield
-handoff, stack append and resume restoration. The trace assumes
-valid activation order and that nested invocations restore their
-projected native accounting, or take the separately checked host
-recovery path. This is a logical native-depth invariant.
-`resumed-protection.lua` compares depth limits before and after yields,
-handler and close calls, and resumers with different active depths.
-
-Yieldable C protection can carry an absolute error-handler ordinal
-alongside its continuation handle. A valid ordinal in a shared prefix
-retains the cell identity across suspension. Activation roots the cell,
-the suspended visitor reads it, and recovery reads its current value.
-A request without a usable shared cell retains the copied handler.
-This projection checks packet width and identity selection and takes
-decoded values, stable cell identities and callback execution as inputs.
-
-When ordinary Lua `xpcall` recovery starts, the runtime keeps the
-original handler slot rooted and reads it again before each attempt.
-The debug library can replace that function between attempts.
-`protected-status.lua` checks this with nested calls, suspended
-threads and forced collections. The retry proof takes callback replies
-as inputs. Selection of the live slot is covered by the tests.
-
-The [frame lookup proof](frame_lookup.rs) relates Lua's reversed levels
-to one-based C frame tokens, including a nested invocation with a changed
-stack depth. It checks the index returned by `lua_getinfo` under the C int
-depth bound while the activation remains live. Traceback lookup accounts
-for the optional bottom host frame, a reversed block of failed frames
-and the remaining live frames. Each step of the renderer is in bounds
-and advances, including the skip from the first ten to the final eleven
-frames. The full loop projection proves the count and order of all rows
-for any starting level, including one beyond the stack. The insertion
-position, source metadata and collected stack
-contents are inputs. The proof does not establish frame identity after
-a return and subsequent stack reuse. Lua fixtures exercise both sides
-of the 22-row threshold on suspended threads.
-
-For the exposed top frame, `exposed_local` converts only positive
-in-range local ordinals to zero-based positions. `access_exposed`
-proves that failed lookups preserve the whole row, reads push exactly
-the selected representation, and successful writes consume the top
-replacement while leaving every other surviving slot unchanged.
-For frame tokens, `exposed_request` combines the level lookup and the
-slot operation. Only the current top token can take this branch, outside
-hooks and with a current, visible or applicable failed Lua frame. The
-checker compares the index helper and pins the dispatch through the
-direct reply. The proof assumes the supplied frame flags and capacity
-to push. It stops before delegated lookups and function-name queries.
-
-The host hook model in the same file proves synchronization after
-an API request for independent frame slots. Changed API values take priority,
-otherwise changes through debugger locals propagate back to the API.
-The common prefix agrees, any suffix outside the shorter view stays
-unchanged and a second synchronization preserves the result. The
-checker guards the runtime capture and synchronization excerpt and
-the request boundary. Representation identities are inputs. This
-does not prove alias freedom or ownership of external strings.
-
-The [debug option validator](info_options.rs) accepts exactly the
-Lua 5.5 `debug.getinfo` flags through the first NUL and proves the
-accepted extent is unique. The checker compares its executable loop
-with Rust and guards validation order. The options type and a leading
-`>` are checked before frame lookup. An unknown flag is rejected only
-for a live frame or function. `tests/lua/debug-options.lua` compares
-error argument positions, invalid bytes and index narrowing against C.
-
-The debug declaration scan stops at the first local starting after
-the requested PC. `active_prefix` proves that cutoff and preserves
-every preceding record without assuming sorted debug metadata.
-`inactive_name` then selects the requested live name at PC zero.
-Running register frames use the same cutoff before materialization
-and slot selection. The source checker pins the shared iterator
-in the debugger, closer, symbol and suspended-frame paths.
-
-[The debug index unit](debug_indices.rs) verifies the runtime narrowing
-of any Lua integer to the signed low 32 bits before stack lookup.
-The bit-vector proof distinguishes negative vararg positions from
-positive local, upvalue and userdata indices. The checker guards these
-conversion sites and the stack levels for getinfo, getlocal and
-setlocal. This assumes Lua's 32-bit C int conversion on supported hosts.
-The conversion proof does not establish which stack frame is active.
-
-For a selected register frame the materialization model filters the
-debug entries at the current PC, pairs them in order with register
-addresses and extends them with temporary labels. It derives the
-visible count as the larger of the active count and the temporary
-limit, capped by the number of registers. Lookup after narrowing
-selects the corresponding register for a positive visible index or
-the corresponding extra slot for an in-range negative index. Zero
-and out-of-range positions select none. Varargs are supplied after
-visibility filtering. The checker guards the materialization and
-access code. String decoding and mutation of shared cells are outside
-this projection.
-
-A hidden-vararg callee moves its function and fixed arguments past
-the extras. Beyond the caller's ordinary slots, `hidden_offset` and
-`relocated_slot` prove the split into original function, cleared
-parameters and extras, including the upper cutoff. `relocated_alias`
-shows that a positive position in the extra region and the matching
-negative callee position resolve to the same slot. `caller_alias`
-computes the caller boundary from active declarations and registers
-after choosing the active or saved stack. With adjacent linked levels,
-it proves that ordinary lookup misses, while the relocated suffix
-selects exactly the negative callee address. `write_caller_extra`
-shows that a positive write changes only that address. This assumes
-the supplied register limit, fixed count and prefix identities. The Rust implementation
-materializes the discarded prefix only on a write and traces its edited
-values for active and suspended stacks. The vararg-replace fixture
-checks edits in both directions across collection and resumption.
-
-At level zero in the debug library's own thread, the argument view
-includes the explicit thread when present. The checked `temporary`
-helper and `current` model prove that reads reach all original argument
-slots while writes see at most the optional thread, level, position
-and replacement. The call's own temporary slots expire on return.
-The host API bypasses this library-specific view. Suspended host
-callbacks use their actual API stack.
-
-The `resolve` projection selects the current or saved register stack,
-checks the signed level against its depth, counts from the top, and
-filters extra slots by the prototype's hidden-vararg bit. It composes
-this with materialization and position selection. A missing frame and
-a missing local remain distinct. Under the valid-address condition,
-`replace` updates exactly the selected heap cell. Other addresses are
-unchanged and every alias sees the replacement. An integration case
-mutates a suspended coroutine's parameter and vararg, checks a closure
-that captured the parameter, and resumes the coroutine. This assumes
-the two frame sequences and their saved PCs are supplied correctly.
-
-The validation model verifies error precedence after projecting the
-integer conversions. getlocal checks the position first and accepts a
-function instead of a level. setlocal checks both integers in argument
-order and validates the stack level before rejecting a missing
-replacement. Argument numbers account for an explicit thread. String
-formatting remains covered by Lua differential cases.
-
-The checked `upvalue_replacement` helper requires a third argument
-and selects the actual top of the stack, even with additional
-arguments. The `setup` model verifies the order of the missing-value,
-integer and function checks, followed by signed index selection.
-Given valid closure addresses, the selected cell receives the last
-argument and every other address stays unchanged. Absent upvalues
-and argument errors preserve the heap. Upvalue name lookup and
-closure resolution remain outside this projection.
-
-[Active upvalue joins](fragments/debug_join.rs) resolve the source
-address before changing the destination, including a join within one
-closure. Other owner rows stay intact. An existing frame observes the
-joined cell, while a distinct lexical shadow retains its own address.
-This assumes valid owner and cell indices and a consistent initial
-override table. The checked `direct_captures` selector keeps direct
-captures for unowned frames. Owned frames trace the canonical closure
-instead. Given its current capture list, a detached address absent
-from that list contributes a root only through an independent binding.
-Source checks guard the lexical override and owner-root paths. The
-model does not establish owner assignment or heap graph traversal.
-Integration cases cover assignments whose right side joins the target,
-nested captures, suspended calls, main environments and collection
-of former values kept only in a weak table. The `join_then_setup`
-composition checks that a subsequent write via the joined destination
-updates exactly the source address, even when both indices are in one
-closure. A distinct original destination cell remains unchanged.
-
-### Repeated upvalue joins and owner reuse
-
-[joined.rs](joined.rs) compares frame snapshots with a canonical map
-from function identity to cell identities. A sparse override must
-match its owner's current row. Each active or suspended frame must
-resolve that same row. A join reads the original source cell before
-replacing the destination, including for two indices of one closure.
-The proof preserves this relation over arbitrary finite traces of
-joins, frame entry and removal, and recycling after the last frame
-has gone. Reuse clears the previous override even if the new function
-has different arity. This assumes a complete live-frame inventory and
-correct root discovery. It models identity, not the payload of a cell
-or the concrete collector.
-
-The checked `live_upvalues` body projects the Rust hash map onto this
-same resolution function. The projection maps each shared cell to its
-allocation identity. An empty map, an ownerless frame and a missing
-owner entry all retain the original sequence. A present row selects
-the current sequence even when it is empty. Source checks also pin
-the register operand used at the four indexed access sites. The
-projection assumes valid shared cell identities and hash-map invariants.
-
-The publication proof relates the concrete hash map insertion and
-removal to the model's override updates. Given checked indices, the
-source identity at the destination and preservation of the remaining
-cells, the proof connects the new row to the canonical heap and all
-existing frames. The checker guards the two backend writes and their
-publication order. Resolving names, compiling lexical frames and
-copy-on-write allocation still supply the row premises.
-
-### Line iterator capacity
-
-[line_fields.rs](line_fields.rs) checks every signed 32-bit generator
-count after C integer conversion. Nonpositive counts select a default
-line. The control argument, formats, results, private function position
-and minimum stack reserve must fit the absolute Lua stack limit. This
-absolute bound precedes two Linux host reservations. The composition
-in [host_stack.rs](host_stack.rs) includes the recorded caller prefix.
-It checks both requests under arbitrary allocator outcomes, assuming the
-client reports the requested capacity on growth and retains the old
-capacity on rejection. The check does not prove the recorded prefix
-accounts for every intervening Lua activation. The C fixture denies each
-growth separately on a fresh coroutine and checks the input position.
-A missing format becomes nil and fails only when read. The host test
-checks the consumed byte and subsequent EOF independently.
-
-### Main thread accounting
-
-[host_switch.rs](host_switch.rs) proves the checked `test_count`
-method returns the cardinality of the state keys together with thread
-zero. Removing the one main slot from that total gives the number of
-distinct child keys, including when a direct resume or reset has already
-inserted the main record. The proof assumes a valid state map with fewer
-than `usize::MAX` entries. The checked `has_thread`
-method tests membership in the same union. For any iteration order of
-stack overrides, `inventory` derives the child count and per-row
-presence flags required by the [host stack census](host_stack.rs).
-Uniqueness of override keys and byte limits remain census preconditions.
-The string loop shortcut still rejects every nonempty state map.
-
-In the LP64 C fixture `main_thread_counts`, a first empty call adds
-64 bytes of saved call information. A reset reduces the stack by
-304 bytes on either a fresh or a previously resumed thread. Repeated
-resets preserve the total. The child case also checks its own 936-byte
-initial charge.
-
-### Coroutine debug state handoff
-
-[host_switch.rs](host_switch.rs) checks the bodies of `enter`, `switch`
-and `leave`. It projects the remaining debug fields to an opaque payload
-and the default debug state to token zero with a clear parked flag.
-The checker guards the default derivation and normalizes the tuple
-destructuring and the default expression. Three `mem::replace` calls
-are checked via a generic swap returning the displaced value.
-Switching to a distinct child
-publishes the caller and its current yield barrier, loads the child's
-parked row or default and removes that row. After a child call or a
-reentrant edit of the caller, the original thread and its old flag are
-restored while the edit survives. Direct entry on the same thread keeps
-the active payload. The round trips assume a valid hash map with no
-parked row for the active caller and no edits outside the selected row.
-The checked `is_yieldable` predicate tests whether the main base has
-been initialized, whether the current frame permits yielding, and which
-barrier a non-current caller parked. `query_parent` composes that lookup
-with entry and return for any caller and child depths. The child cannot
-change the answer by changing its own depth. `query_direct` establishes
-that a direct resume consults the active depth instead of a prior parked
-flag. The incoming depth and callback yield policy remain inputs.
-The `parked_caller_yield` fixture reenters a parked caller with a plain
-C call, installs a count hook and checks both thread barriers, the hook
-identity and its period after normal and failed returns.
-
-### Host coroutine status
-
-[host_status.rs](host_status.rs) checks the body of `host_lua_status`
-against the decision order in Lua 5.5.1's `auxstatus`. The current
-thread takes precedence over yield and failure. For a healthy peer,
-a live activation takes precedence over a pending entry or nonempty
-public stack. The projection uses only the presence of these values,
-assuming the state, debug frame and public stack maps are current.
-The proof does not establish that every host operation maintains them.
-
-### Reentrant API calls between threads
-
-[host_threads.rs](host_threads.rs) models the value-stack exchanges in
-`host_run`. A direct call moves the caller's visible values into its
-thread row. A child can reenter the parent and replace these values.
-The model follows both transfers, including the saved backing row, and
-allows arbitrary result and error contents. It uses distinct thread IDs
-and projects missing rows to empty vectors. The checker pins both
-exchange sites. The model assumes normal transport and completed swaps.
-The parked-frame projection follows the status and upvalue identities
-through a nested return with either a borrowed or a fresh target. It
-assumes the active caller has no parked row. Shared cells are modeled
-by address, including aliased positions. A separate marker projection
-checks restoration of both absent and present saved rows. These models
-do not establish validity of the markers, Rust borrow lifetimes, hook
-delivery or rooting. C differential tests exercise these stack edits,
-collection, the error return, and updates to a parent's captured cell.
-
-## Indexed assignment conflicts
-
-For fixed result lists, `fixed_value` compares the source-linked
-`vararg_width` and `adjusted_arity` kernels. Up to 254 destinations,
-the one-based count fits the CALL or VARARG operand, including a
-discarded suffix. `commit_suffix` checks arbitrary aliases and a possible
-interrupted reverse store loop. For any selected destination the first
-matching index in the completed suffix wins, or its original value
-survives. The model assumes evaluated scalar prefixes, tail results
-and resolved targets. It treats nil as zero and excludes callback
-writes to other locations. Source guards check the assignment loops
-and nil fill. The regression fixture covers mutable earlier results,
-weak collection, parenthesized calls and failing setters.
-
-`edited_store` projects one setter edit onto any adjusted RHS slot.
-The copied argument of the current setter is unaffected. Only an earlier
-index can still observe the change. Guards check operand staging across
-the callback and the register view for SET instructions. This model
-assumes a resolved slot number. `staged_alias` uses the production
-`push_pending` body and checks that conflicting operands referring to one
-temporary see the same update after an arbitrary nested suffix is removed.
-Both the active depth and the earlier prefix are preserved. Guards cover
-call-owned key positions and relocatable simple keys. Arbitrary debugger
-layouts and the ordering of complex expression temporaries are outside
-the proof.
-
-The declaration projection in [assignment.rs](assignment.rs) distinguishes
-the receiver before initialization, the one checked after the RHS and
-the one selected after a successful lookup. These identities may
-differ due to callbacks. The source-linked `save_environment` decision
-keeps the initial receiver for captured keys longer than 40 bytes
-or outside the first 256 constants. `cached_receiver` projects each
-literal to its identity and checks that subsequent aliases cannot shift
-the first matching index across the SETTABUP threshold. Local receivers
-remain live at every index. Source checks guard pool construction, lookup,
-fresh indexed reads and subsequent stores. The projection assumes a
-successfully lowered body, a token count bounding its distinct constants,
-and correct equality for byte keys. The model treats each callback result
-as an input. Same-line siblings and repeated closure creation exercise the
-statement-vector identity used by the source cache.
-
-`global_start` checks reverse selection of a declaration destination
-from its saved prefix. `declaration_slots` proves the fresh lookup uses
-scratch space above all still-pending values, including a captured wide
-key with two scratch slots. It assumes the computed widths and sufficient
-room for the register list, and does not model spare stack contents.
-Regression cases edit a saved receiver and key in the initializer and
-a pending value from both lookup and setter callbacks.
-
-`integer_key` checks the exact signed range and index used by SETI and
-GETI. Guards check the source register projection and constructor lowering.
-The proof takes the already-folded integer as input. A regression retains
-a separate temporary for a numerically equal floating-point key.
-
-`direct_suffix` checks that a chain of logical key operands can reuse
-its final register exactly when every preceding known predicate selects
-its right operand. Unknown predicates conservatively stop the optimization.
-The proof assumes the truth classification of each pure prefix. Guards
-link the key classifier to both interpreters. Regression cases inspect
-the emitted stores and check that changing a live key can release its
-old value before a collection.
-
-[The assignment model](assignment.rs) verifies the production
-`assignment_conflict` decision. It projects local cell identity to
-address equality and captured names to their text. For distinct local
-registers and a capture table with unique names, the source decision
-agrees with the compiler's same-register or same-upvalue test. This
-still holds when different upvalues alias one cell. In
-`x.field, y = value, table`, if x and y are different joined captures,
-the field store reaches the newly assigned table. For the same capture
-the compiler saves the original table. The checker guards both operand
-positions and the four compiler cases. This result assumes lexical
-resolution and excludes metamethod effects.
-
-The verified compiler helper `rewrite_conflict` separately redirects
-the table register, key register or both and leaves constant operands
-untouched. An upvalue conflict redirects the table to a saved register
-while preserving its string key. The `indexed` proof compares both
-executable decisions given the resolved locations, including frozen
-temporaries beyond the local register range. A loop model derives that
-all affected earlier targets share one temporary and request a copy
-exactly when some operand conflicts. The checker guards the compiler
-iteration and emission sites.
-
-The `issue` model uses the checked `frame_size` helper and ABC encoder.
-It handles no-copy, register or operand overflow, and a single emitted
-MOVE or GETUPVAL. It derives operand positions, frame growth and the
-next temporary index. Given valid source indices and storage for the
-reserved temporary, `save` decodes that word and proves the temporary
-contains the pre-assignment value and other registers are unchanged.
-This models successful frame allocation and the capture view available
-at instruction time. Later guest code and hooks remain separate.
-
-The metadata handoff in `host_threads.rs` distinguishes absent records
-from empty ones. It models the close list and the parked pair of status
-and upvalue identities independently. On entry the active caller has
-no parked record. The child borrows its own record exactly when present.
-Assuming nested requests preserve the set of parked keys, the caller's
-record exists at return and the original key set is restored, including
-the case where a previously active ancestor is borrowed. Frame contents
-may change. Close lists follow a different rule. The child's list is
-published unconditionally and the saved caller entry is restored with
-its original presence. These are map transition properties. They do
-not establish the validity of individual markers or the effects of
-closing a resource.
-
-### Failed Lua register frames on the C API stack
-
-`failed_local` connects an in-range debugger request on the newest failed
-Lua activation to loading, synchronization and tail clearing. A subsequent
-read after collection observes the selected identity appended for a read,
-or the replacement consumed and applied to a surviving slot for a write.
-The proof assumes a stable frame, distinct register cells, no intervening
-callback and capacity to append on a read.
-
-`failed_slots.rs` proves by induction over the exposed prefix that loading
-and committing an unedited row preserves every register and the next API
-view. For an arbitrary subsequent stack length, changed or newly exposed
-slots are imported, unchanged positions observe writes through open
-upvalues, and the overlapping API storage is cleared to nil. Registers
-and error values outside the overlap are preserved. The model uses
-distinct register cells and opaque representation identities, including
-float bits and byte owners. It assumes the same failed frame when a
-previous image is available. It models the two snapshots at the API
-boundary and does not establish an ordering of intermediate writes that
-leave identical snapshots or prove allocator liveness.
-
-The executable projections `load_slots`, `commit_slots` and `clear_tail`
-implement these three row transitions on mutable vectors of identity
-tokens. The commit starts from the current registers and accepts any
-previous image, including an empty one. This permits intervening writes
-through live aliases. The source checker anchors the load and commit
-loops, comparator and request boundaries. The C fixture `captured_error_slots` checks writes
-through the exposed stack, a closure on a second thread, a protected
-call on the failed thread itself, and direct `lua_setupvalue` before GC.
-
-When GC visits a failed Lua thread at the atomic phase, it clears the
-register suffix beyond the last committed API top. This preserves the
-visible row and is idempotent. For any non-nil token, `committed_roots`
-shows that the cleared registers, API slots and saved error together
-contain the token exactly when it appears in the visible row or is a
-retained memory error. Clearing also preserves the error selected at
-close. `bitmap.rs` reasons about the resulting
-thread snapshot. A closure already scanned separately may keep a
-previous value marked for the current collection.
-
-The error ownership proofs cover successful exposure by `lua_resume`
-and ordinary stack edits before close. The first exposed top returns
-the raised object. Memory failures retain their original object.
-Ordinary failures use the current visible top, falling back to the
-failed function when available on an empty stack. Clearing the dead
-suffix after commit leaves no copy of a popped non-nil error in these
-three locations when the edited row and surviving aliases no longer
-contain it. This excludes independent references from other roots.
-`truncated_error_slots`, `replaced_failure` and `close_exposed_register`
-check weak references, GC timing and the Lua-facing close result.
-
-The C `lua_xmove` request names both threads. On a valid cross-thread
-move it appends the visible source suffix in one request. The source
-and destination refer to API rows, excluding private stack prefixes.
-The model in `host_stack.rs` uses the checked subtraction from
-`transfer_prefix`, checks no-op and refusal branches, and proves ordered
-delivery, conservation, reversibility and preservation of unrelated
-rows. The executable `move_values` projection models the suffix drain
-with a vector split and append. A new destination can still hold the
-entry function separately. An unsuccessful reservation may materialize
-that function at the bottom of its row but leaves both visible rows
-unchanged. Identity tokens stand for values and the reservation result
-is supplied by the caller. The model also proves that restoring a parked caller gives the same
-visible stacks when the caller is the source, destination or neither.
-It assumes distinct valid identities for a real move, an initial backing
-row for each thread (empty if absent), successful reservation and normal
-vector operations. The wire and Rust request bodies are source-checked.
-Transport interruption, C stack capacity and reentrant debug callbacks
-are outside this proof. The C fixtures exercise both parked callers and
-failed register frames with open upvalues.
-
-For two distinct failed register frames, `transfer_and_collect` in
-`failed_slots.rs` composes draining, appending, synchronization and
-atomic clearing. It reconstructs both visible rows and verifies the
-contents of every new destination register and every cleared source
-cell. `transfer_roots` shows that, when both failed threads remain
-reachable, the two rows together preserve exactly the same non-nil
-identities, including any retained memory errors. This assumes disjoint
-register banks with no intervening guest code.
-The `move_and_collect` projection calls the executable load, commit
-and clear loops around a vector split and append. Its four resulting
-vectors refine the two abstract states after collection.
-For a nonempty move, `close_after_move` checks the source fallback
-when all its visible slots move, and the destination's new top. A
-memory failure in either frame keeps its original object. `move_back`
-shows that transferring the suffix back restores both visible rows
-and both choices of close error even with a collection after each
-transfer. The statement permits unused registers to remain cleared.
-The executable projection `round_trip` performs both transfers, probes
-the error choice on each side before and after the inverse, and checks
-all four results against those theorems. The probes read the exposed
-register overlay or spill without executing a closer. The C fixture
-`move_back_errors` compares table and function identities when closing
-after either one or both moves, collecting at each step.
-
-### Errors during ordinary scope unwinding
-
-The `unwind_trace` model in [finalization.rs](finalization.rs) calls
-the checked argument constructor at each step. It takes live values
-in registration order and a sequence of callback reports in dispatch
-order. A successful callback preserves the pending object. A failure
-replaces it, including when the new error is nil. The `last_failure`
-lemma characterizes the carried error for every prefix and the initial
-error when every callback succeeded. The source checker tracks the
-reverse traversal and restoration of the pending value.
-
-For thread reset, `base_trace` first selects the peer prefix when present,
-even if empty, or the editable row otherwise. An absent row is modeled
-as empty. The executable projection of `take_base_closers` preserves the
-order and multiplicity of valid one-based indices and skips zero and
-out-of-range indices. Its result feeds `unwind_trace` with the error left
-after the activation frames close. The checker pins selection, root
-publication before row removal and dispatch after the activation loop.
-
-This is a projection of completed unwinds. It takes any handler effects
-as part of the supplied error reports and assumes stable error identity
-between calls. It excludes process exit, deferred frames and suspension.
-It does not establish the behavior of the handler or the GC roots.
-
-### Native callback handles
-
-[host_callbacks.c](host_callbacks.c) uses the same catalog lookup,
-publication and address resolution as the client. Its two-entry inline
-array exercises a stack relocation, parent and child views, and two
-growths. Each growth can fail once before retry. The allocator model
-preserves old entries on successful moves and the original allocation
-on refusal. This harness checks handle stability and publication
-under those assumptions. The separate allocator tests use the full
-40-entry inline array and the actual Lua allocator interface.
-
-### Lexical close markers
-
-The [thread model](host_threads.rs) checks the cursor used when
-`detach_scope` walks the leaving suffix of a lexical scope. Given distinct
-binding cells and a strictly ordered subsequence of close positions, the
-cursor starts at zero, consumes a marker exactly at its position and
-ends with none left. The separate heap lemma models a fresh cell per
-copied binding. Debugger writes and writes through the original capture
-then affect different cells. The source guard checks binding creation, registration,
-the saved depth, the backward jump and the detachment loop. Given a
-fresh slot, a successful bind with or without a marker preserves distinct
-identities and strictly increasing marker positions. Further declarations
-preserve a saved cursor. At a backward jump the split at that cursor gives
-valid marker ranges for the retained prefix and leaving suffix. See
-[backward-close.lua](../tests/lua/backward-close.lua) for shadowing across
-repeated jumps. The ordered-PC model assumes one checkpoint per binding after
-the first label and the standard partition contract for the target PC.
-It checks uniqueness of the split, the suffix length used to rewind,
-and preservation of earlier declaration checkpoints. Appending
-a PC at least as large as its predecessor preserves the ordering. Deriving
-those input invariants from arbitrary control flow, allocation failure
-and dynamic borrow checks remain open.
-
-Multiple names in a declaration share the same PC and saved depth.
-Only group starts can be chosen by the lower-bound search. A later name
-in the declaration can follow a close marker even though both names
-saved the pre-declaration depth. The [regression](../tests/lua/backward-group.lua)
-puts a close marker before two names with the same spelling.
-
-The [shadowing model](shadow.rs) projects an arbitrary name to its
-optional slot identity. All snapshots for a declaration see the original
-map. It models reverse removal for any number of repeated names and
-the two map updates for a present or absent outer slot. It assumes
-successful binding and storage, and leaves the contents of the cells
-to the separate heap model.
-
-### Gregorian calendar arithmetic
-
-The Verus job runs Z3 on [calendar.smt2](calendar.smt2). Twenty
-counterexample queries model the integer calculations in
-[os.rs](../src/os.rs). They establish the January epoch, leap rule,
-400-year shift, the year estimate and its one-step correction for signed
-64-bit timestamps. The month loop preserves a positive remaining day
-and terminates within the twelve entries. Its independent month offsets
-use a closed form with a February correction. The constructor checks
-include signed month carry, out-of-range days and clock fields, and
-intermediate arithmetic bounds for accepted input fields.
-
-The ISO query compares the Thursday rule with the Monday of the week
-containing January 4, assuming a valid ordinal in a Gregorian year.
-The additional queries check field admission after the year and month
-offsets, unique year and month selection, the signed year limits, and
-recomposition of the timestamp from the calendar and clock fields.
-They also check the first Sunday and Monday rules for week numbers,
-the 53-week ISO year criterion, the 12-hour clock, signed narrowing
-for GNU display and the two-digit year residue. The model does not cover platform formatting, callback behavior or the
-Rust compiler. The formulas are a manual projection. The source checker
-compares the reviewed year, month, timestamp and week arithmetic with
-the corresponding Rust excerpts stored as SMT comments. Unit tests
-independently exercise the Rust implementation across a 400-year
-cycle spanning year zero and at shifted month boundaries.
-
-### Finalizer reservation arithmetic
-
-The Verus job also runs Z3 on [finalizer_reservation.smt2](finalizer_reservation.smt2).
-Four counterexample queries check the spare-frame count and allocation
-outcomes, preservation of live slots and callback storage across shrink,
-the 40-slot acceptance boundary and refusal path, and recovery after one
-more sweep with successful allocations. Inputs range over LP64 frame
-counts with 64 bytes per record fitting in a signed pointer difference,
-and stacks of 21 through 1,000,000 slots. Retry assumes the same active
-prefix, top and frame limit. These arithmetic results assume an acyclic
-list with the modeled sweep count and a realloc that preserves the live
-prefix on success and the old block on failure. They do not establish
-those pointer properties or execution of the finalizers themselves.
-
-The first query includes the induction step for any finite sequence of
-reservation attempts at fixed depth, top and limit. The new counts satisfy
-the same input bounds for every choice of allocator outcomes. A nonempty
-spare list stays nonempty. While it has more than two entries it strictly
-decreases, and after a partial success at most one new frame is needed on
-the next successful attempt. This does not imply eventual allocation.
-
-### Automatic allocation checkpoints
-
-[userdata_gc.rs](userdata_gc.rs) connects the C allocation retry,
-userdata publication and automatic collector gate. The allocation
-model advances the handle only after the client obtains storage.
-The worker appends the published value before charging the bounded
-user-value layout. Stopped collection, finalization and a missing
-channel skip the automatic charge. When the collector is due,
-`automatic_checkpoint` presents the full live stack, including the
-new userdata, to the step and restores the old root prefix and GC top.
-The proof assumes those roots are honored by the collector.
-
-The automatic reservation uses the negative top to distinguish it
-from explicit C collection. A valid deferred reply retains any
-capacity already acquired and preserves the pending finalizer batch.
-An invalid reply leaves the reservation ledger unchanged and defers
-the same batch. The source checker pins insertion of deferred
-finalizers into the root queue. Allocation success and transport
-completion are required for finalizer progress.
-
-The release projection distinguishes a rejected publication, which
-unlinks the client block directly, from a completed worker sweep.
-The worker removes the live mapping before queuing its wire handle.
-At request completion the client unlinks the block and passes the
-original base and size to its allocator exactly once. This assumes
-one live record per handle, correct sweep eligibility after
-finalization and resurrection, and successful delivery of the
-release message. It does not verify allocator internals or recovery
-from an interrupted connection.
-
-The table checkpoint shares the userdata gate. The default client
-receives a negative table identity only when a step is due, installs
-the corresponding positive identity before requesting `allocationgc`,
-then rechecks the gate with a zero byte charge. With a custom
-allocator, nonempty capacity parts must be accepted and committed
-before a step. The checker compares both request routes and their
-ordering with the implementation.
-
-The ABI string path uses the same `allocationgc` followup after
-`lua_pushlstring` or a non-null `lua_pushstring` finishes exporting its
-C pointer. The charge is zero for an existing published copy or the
-permanent memory-error string. A new ordinary string is charged its
-modeled object bytes, with a 40-byte short-string cutoff and saturation
-at the machine limit. A field-key push requests no automatic check.
-A null C string pushes nil and checks existing debt without a string
-export. The copy model covers the first allocation refusal, forgetting
-that copy ID before emergency retry, and final refusal with no automatic
-followup. The followup rechecks the collector without counting string
-bytes twice. The checker pins short-vs-long publication lookup, the
-layout calculation, worker hint and client export ordering. It assumes
-the published copy remains rooted through the followup and abstracts
-pointer validity and allocator outcomes.
-
-For a C closure with upvalues, the worker charges 32 bytes plus 16 per
-upvalue and encodes the due hint in the sign of its positive identity.
-The client reserves backing storage before sending the closure request,
-so exhaustion after allocation retry leaves all upvalues available to
-the caller. A protected worker error restores the prior client handler,
-releases the still-private reservation once and propagates the error.
-A successful request transfers storage to the positive identity before
-it can request the checkpoint. Light C functions skip the reservation,
-charge and followup. The model assumes a valid positive worker identity
-and a completed client release. Worker mutations before a worker error
-and malformed wire replies fall outside this projection.
-
-C API concatenation scopes string charges to the request's current VM
-depth. Successful operand or result publication can debit fresh string
-bytes. The request restores the prior scope before propagating an error
-or checking for a step. Positive successful counts check existing debt
-even if no new bytes were charged. The model takes string classification,
-freshness and publication success from the implementation and does not
-account for arbitrary callbacks during concatenation.
-
-The formatted-string path defers the string checkpoint until the C copy
-is available and scratch storage and the temporary handler are released.
-The variadic wrapper ends its own argument traversal before checkpoint
-or OOM. If formatting fails, the protected helper restores the old stack
-top. The va-list wrapper returns null and can recheck existing debt
-before returning when failure precedes copy startup. After copy startup,
-the va-list wrapper suppresses that followup. The variadic wrapper raises
-memory error without a followup. The model assumes protected cleanup
-completes.
-
-External-string publication charges the 32-byte borrowed or 48-byte
-owned wrapper after the value is on the worker stack. The byte span
-remains owned by the caller or its disposer. The rejection model calls
-an owned disposer once with the original length plus the terminator,
-and skips both disposal of borrowed input and the automatic checkpoint.
-A host GC restart clears the pause and primes the next allocation
-checkpoint, without replacing standalone restart accounting.
-
-For `lua_tolstring` on a number, the worker sends the original
-eight-byte representation with the number kind and GC hint. The client
-checks the reply tag, saves the original across a copy retry, and
-restores the original kind and bits if both C allocation attempts
-fail. A successful copy can use the hint only after publication and
-requests the same zero-charge followup. A failed upvalue conversion
-restores the shared cell. A successful conversion with a collection
-reads the current slot again, so a finalizer can replace the string
-before the call returns. The checker pins the reply
-framing, restoration request and worker slot write, the external
-wrapper lifecycle, and restart. The proof assumes valid conversion
-targets and completed transport. It does not establish numeric
-formatting, pointer lifetime under an arbitrary callback or allocator
-progress.
-
-The `newthread` and protected load routes use a zero-charge
-checkpoint before allocating a child or opening the parser. The
-new-thread projection orders the checkpoint, worker publication,
-C wrapper and initial-stack allocation. If the initial stack is
-refused, it releases the unlinked wrapper while the worker thread
-remains rooted on the caller stack. The load records its base after
-the checkpoint and before opening its local protection boundary.
-The parser anchor makes no further automatic checkpoint, and a
-refused anchor cannot reach the first reader. On return, the cleanup
-keeps one Lua function or diagnostic at the recorded base. The
-proof takes the post-finalizer stack, allocator replies and completed
-request exchange as inputs and does not prove the parser or allocator.
-
-### Pattern capture selection
-
-[pattern_capture.rs](pattern_capture.rs) checks the production capture lookup,
-count, one-based position and budget helpers. Index zero names the entire
-match. Index one also names the match when no explicit capture exists.
-Other unavailable indices return no value. A replacement table reads just
-one key, even when a later capture is unfinished.
-
-Given a hit with valid bounds and a subject shorter than i64::MAX, the
-publication model proves the number of completed capture reads and exact
-remaining string budget. If it stops early, the next capture is unfinished
-or would exceed that budget. A position past the last byte is valid for
-an empty match and costs no string bytes. The source guard anchors the
-result loop and the two offsets published first by `find`. The model
-assumes successful value allocation. Matching, backtracking, template
-parsing, GC and host allocation failures remain separate obligations.
-
-For standalone `string.gsub`, the result-slot helper selects argument
-zero exactly when the substitution discards its buffer. The source
-guard checks that this branch loads the current argument slot after
-the last callback. Matching still uses the retained subject bytes and
-the original replacement kind. The model takes the discard state as
-input and does not prove callback execution or the GC roots.
-
-The source-name cache uses the low 32 address bits as its key.
-`host_entries::label_row` checks the remainder and bounds of the row
-for every such key. `cache_label` checks a long label against both
-slots in the selected row. It returns the first live matching owner and
-leaves the row unchanged on a hit. A miss moves the first slot into the
-second, installs the fresh owner and preserves all other rows.
-`label_eviction` proves a second-slot hit leaves the older owner next
-for eviction, and a dead first slot does not hide a live second slot.
-`probe_label` runs the verified NUL scan and selects the original
-or truncated short string without accessing the cache. For a long
-label it compares the exact visible prefix with each candidate using
-`label_equal`, then applies the same pair transition as `cache_label`.
-Each slot's comparison token describes equality for this lookup only.
-The proof takes the low address bits, sampled weak liveness, slot bytes
-and owner identities as inputs. The source checker pins the weak
-upgrades, NUL-prefix call and replacement order.
-`short_span` proves valid slice bounds for the three chunk identifier
-forms. It chooses at most 59 literal bytes, a full path or its last
-56 bytes with a leading ellipsis, or the first line up to 45 bytes.
-The wrapper and any ellipsis fit the 59-byte payload of a 60-byte
-buffer. The source check pins the rendering and subsequent NUL scan.
-Binary chunk tests include a zero before the retained path suffix.
-
-For `debug.getinfo` the full source uses a fresh long string on each
-Lua publication. The temporary table used by C `lua_getinfo` borrows
-the source of an interpreted closure instead. The `short_src` field
-uses a stack buffer and the same two-slot cache as load labels for
-lengths over 40. Addresses and collisions are implementation-dependent,
-so reuse across call depths is not guaranteed. The regression compares
-the identities of retained full source strings at lengths 40 through 257.
-Lua getters and setters for locals and upvalues use the same cache
-after resolving the function or stack frame and the retained identifier
-owner. Only the returned name is converted to a C string. C debug
-requests bypass publication. When a materialized local contains a Unicode replacement character,
-`register_name` checks the active bytecode name or call-hook parameter
-against its text projection before publishing the original bytes.
-`debug_indices::register_name` composes the active declaration
-scan with materialization, preserving the same slot and optional name
-even when earlier declarations lack names. `entry_parameter` checks
-the call hook's one-based transfer interval and optional vararg slot.
-The source guard keeps both paths and the UTF-8 projection check together.
-For a long callee name, the caller's lexical table or bytecode
-metadata supplies the owner. Fields, methods and globals in bytecode
-use constant entries. The source check pins this lookup and publication
-after `short_src`. The proof assumes the name kind was inferred correctly.
-`publish_name` models the bytecode path for a long name. It selects
-the first matching owner among constants for field-like calls or in
-the name list after the optional long source for lexical calls.
-An unresolved name leaves the cache untouched. `repeat_name` proves
-that the next lookup in the same row keeps the result identity if
-the relevant handles stay live and no intervening access changes it.
-For materialized frames the owner lookup
-uses the name bytes, so distinct entries with identical bytes in
-handcrafted chunks may select the same owner. The ownership projection
-does not prove frame materialization or arbitrary byte decoding.
-`prototype-count.lua` retains the original argument and both functions
-to distinguish the initial copy from a cache hit.
-
-The guest string census and host lifetime pass share
-`Lua::visit_frame_values`. The pass reads current root slots and extras,
-saved threads, bytecode and source upvalues, native captures and the
-pending error. It uses the same short-content and long-owner sets as
-prototype and table accounting. The source check pins that walk and
-the charge sites. The per-occurrence proofs assume the supplied
-sequence. They do not prove that every live temporary is materialized
-or that a register dies at the same point as in the C interpreter.
-`frame-string-count.lua` covers growth and last-reference release for
-one lexical string with two aliases at 40, 41, 64 and 257 bytes.
-
-`charge_frames` in `guest_layout.rs` accepts the string history after
-table accounting and an arbitrary external owner set. It filters fixed
-strings and non-string slots, preserves external owners and derives the
-difference in census costs for the whole projected frame stream.
-`frame_alias_charge` gives the exact first charge and a zero second
-charge even with a prior table alias or an external owner. The input
-still assumes the frame walk supplies the right values and fixed flags.
-`alias-string-count.lua` checks aliased varargs and the transition from
-shared table and local storage to a local reference and then no owner.
-
-The diagnostic stack interpreter records the outcome of message-handler
-retries across a protected call and restores the previous outcome on
-return. The Kani harness `api_failure_status_depends_on_own_handler`
-checks the status mapping for all combinations of installed handler,
-retry outcome and memory-message flag. Nested invocations and repeated
-allocation failures during table stores are executable tests. The mapping
-alone does not establish which handler ran or whether the guest string
-has the same identity as the reference allocator's message.
-
-
-### Virtual file storage
-
-The Kani harness `workspace_replacement_preserves_other_charges`
-checks the runtime charge calculation for arbitrary machine-word sizes
-and limits. Growth must fit both limits. A smaller replacement may
-reduce usage even after the host lowers a limit below the existing
-total. Releasing the new contents leaves exactly the other files'
-charge. This assumes the old length is charged once. Handle identity,
-the timing of the last drop after unlink or rename, and allocation
-failures are outside this arithmetic check. Rust tests exercise the
-shared counters and C-host tests compare what open handles read.
-
-### Numeric loop conversion order
-
-`for_conversion_precedence` calls the runtime's `numeric_for_with` with
-three arbitrary bytes selecting the five original input classes (table,
-integer zero and one, negative floating zero and floating one). The
-parser argument is unreachable and a call fails the proof. This lets
-Kani check the integer zero-step exception, limit, step and initial
-operand priority, and the original failing table's identity without
-unwinding the string parser. A Rust test checks the same 125 combinations
-through the production wrapper and exercises parsed bounds, fractional
-steps and the effect of a string initial value on error priority.
-Parsing arbitrary numeric strings is a separate obligation.
-
-### Pattern backreferences
-
-`backreference` selects an earlier capture by its one-based number.
-Zero, absent and unfinished references are invalid. A position capture
-requests backtracking, including when it is the only capture. A span
-selects the exact endpoints to compare. `comparison_range` bounds the
-selected slice and its work charge assuming valid capture records.
-The source check pins the three dispatch branches. Subject comparison,
-the search stack and the creation of the records remain separate.
-
-### Pattern choice stack
-
-`retry_level` computes the depth to restore. `push_choice` and
-`resume_choice` show that pending choices use fewer entries than the
-active match depth, including after any number of intervening pops.
-An optional atom retries once at the parent level and removes its frame.
-Other quantifiers may retain the frame at the deeper level. The stack
-can reach 200 entries only on entry to the rejected depth 201.
-The checker compares both pushes, the depth limit and the retry loop.
-This model assumes each optional match consumes one byte, fresh
-captures enter one level and every saved flag describes its quantifier.
-It does not prove search completeness or the work budget.
-
-### Binary scaling
-
-`scale_schedule` checks that the loop following C integer conversion
-and clamping terminates and consumes the exact requested exponent.
-Every factor is in the normal binary64 range. A nonfinal downward
-step leaves at least 54 bits of downward scaling. Even a product
-rounded up to the least normal value will end below the half-unit
-threshold for the smallest subnormal. Kani checks that the Rust factor
-has the expected biased exponent, zero sign and zero fraction. These
-checks assume binary64 multiplication with round-to-nearest, ties-to-even.
-The integer rounding oracle and Lua comparisons cover numerical results
-separately. Signaling NaN behavior depends on the host platform.
-
-On a normal Lua return inside a nested C loader, `restore_bridge_window`
-models the register window before result placement. A fixed-argument
-callee contributes its live registers. A hidden-vararg callee
-contributes nil for each old fixed argument, the current extra values,
-a copy of the callee function, and the live registers in that order.
-The copy stops when the caller cells or child values run out, preserving
-the original function slot and all cells outside the overlap. The
-checker pins the runtime eligibility checks, extra lookup, iterator
-order and copy loop. The model assumes distinct register cells and takes
-the owner and current register values from the matching CALL and the
-returned frame. For a successful return hook, `bridge_hook_edit` checks
-that a replacement is visible at the relocated offset, leaves distinct
-cells intact and excludes the dispatcher suffix. It assumes the exposed
-cell limit. Hook dispatch, failure and tail-call reuse remain open.
-
-For deep nested loader failures, the heap parking model moves frames
-into the saved list from innermost to outermost. It consumes each
-active root mark and exposes the first frame only when the saved list
-was empty. The root model is per component and assumes marks stay at
-or above the surrounding caller's root boundary. For explicit base
-throws, the saved synthetic error row and the Lua close cells have
-separate owners. The model drains eligible heap frame close cells in
-innermost-first frame order and reverse registration order. The reset
-walk consumes that captured prefix in the same order before ordinary
-close processing. The source checks cover the eligibility branches,
-root restoration, transfer, and existing reset path. The model takes
-frame eligibility and the root boundary as inputs.
-
-The heap-frame root model in `frame.rs` derives a fresh mark from the
-current lengths of the slot, vararg, object and host-stack root lanes.
-Refreshing an existing frame takes the minimum of each current length
-and its previous mark. Every install, refresh and restore preserves
-the surrounding caller prefix. A freshly installed frame can release
-its entire root suffix while the parked frame exposes the same live
-values through a thread trace. The model reads register and closer
-cells and the shared vararg list from the same current store, including
-aliases. Source checks follow frame creation, activation, refresh,
-parking and the collector's active and failed-thread traversal. The
-composition assumes the caller prefix survives intervening VM actions
-and the parked thread is reachable. It does not prove the collector's
-full transitive reachability or model allocation failure.
-
-The mark traversal model composes an ordinary strong path from a seed
-to the resumed thread with the outgoing edges supplied by that
-thread's trace. It proves that a drained mark pass visits the thread
-and every selected value in its parked row. Direct resume roots the
-thread before activation. Nested resume appends a child root and can
-drop the child suffix while retaining the older resumer root. A live
-wrapper reaches its thread through the wrapper's ordinary function
-edge. After state publication and removal of the transient resume
-root, the parked row is retained through a remaining strong path.
-The theorem uses the live trace row after any atomic trimming of the
-exposed error stack. It does not retain a parked thread whose last
-strong reference has been removed.
-
-With C-host enabled, atomic marking clears shared register cells above the API top only
-when first visiting a failed thread whose last activation is an exposed
-Lua frame. A stop-before-atomic traversal still traces the untrimmed
-row. The model in `frame.rs` follows slot IDs through the clear and the
-subsequent trace. Any upvalue alias of a cleared cell reads nil, while
-every other cell keeps its value. An object found only in cleared cells
-adds no new register edge, and an object already on the mark queue
-remains queued. An earlier scan or another strong reference can
-therefore retain the object in that cycle. Source checks cover
-selection of the exposed activation, API top updates, the shared-cell
-write and the transition from pre-atomic traversal to atomic marking.
-
-The synchronous heap hook ledger keeps a stack-depth marker for each
-additional debug row. A normal return consumes the matching marker
-and row even if a hook disabled itself. A failed return hook leaves
-the pair for protected recovery or terminal cleanup. The message
-handler still sees the failing rows, then recovery removes only
-markers above the protected boundary before entering close methods.
-Terminal cleanup preserves the caller's debug row prefix. The source
-checks cover Lua, protected-call, dofile and pairs entry, return
-dispatch, recovery order and parallel function/site/local push and
-pop. The model assumes nested tracked entries increase in heap
-depth, callbacks balance any temporary rows they own, and the
-separate coroutine or host-base cleanup does not remove tracked
-synchronous rows already handled by the ledger. It tracks row
-identity rather than values a hook may edit.
-
-A bridged heap dispatch can temporarily align the retry depth for a
-native `error` or `assert`. The protected-stack model counts exactly
-the marked Lua frames and admits a change only when that count equals
-the positive native-depth difference. Every non-Lua frame blocks the
-change, including a protected activation whose native charge is
-already parked. The saved retry depth is restored after the native
-invocation returns either result, before failed-frame processing.
-The checker pins the scoped call and the consumers of the adjusted
-depth. The model projects the current heap stack and assumes its
-active markers represent the corresponding live native charges.
-It assumes the native call returns normally to its Rust caller,
-including when it returns an error value.
-
-The protected-stack marker proof connects that comparison to concrete
-Lua activations. A fresh or ready frame has a clear marker. Admitting
-a named call sets its marker and adds one native charge. Accepting
-results clears the marker before the frame runs again. A live marker
-repays one charge, while replay of an already parked marker leaves
-the native floor intact. A ready frame can leave without changing the
-count. Synchronous recovery clears and repays only the failed suffix.
-Coroutine recovery resets the live depth and leaves the old marker
-bits parked. These transitions establish the named-call depth
-difference at Lua-only synchronous bridge retry points when the
-retry depth is the surrounding floor. The model assumes unrelated
-native calls balance their own charges, and any outstanding
-protection or close charge is accounted for separately. Parked
-activations precede newly charged activations.
+YªçŠx-®éÜj×¢ëiºÚ+Š§j[h‘éÜ¢éí×MüÓtèµ©hºÚn¶X§zÍHÈ]šY[˜ÙH[™Ü[ˆØ›YØ][ÛœÂ‚–Õ™\šYšXØ][ÛˆÒWJ‹‹Ë™Ú]X‹ÝÛÜšÙ›ÝÜËÝ™\šYšXØ][Û‹ž[[
+H[œÂ˜Ø\™ÛÈØ[šHK[XˆK[›ËYY˜][Y™X]\™\ØÛˆHÙ[XÝY\Ý\™Ù]›ÛZ][™ÈHÜ[Û˜[›ØÙ\ÜË]ÚYHÚYÛ˜[[™\‹ˆ™YH›ØœÈ™XYBœ[›™YÛÛ\[\‰ÜÈXœ˜\žH›ÛÙˆ[™[ÜžHY\ˆÛÙHÙ[™\˜][Û‹ˆXXÚœ[œÈ]™\žH\™[H]X[YšYY˜[YH[ˆÛÜYÜ™\ˆÚ]^XÝš[\œË‚–ÕHÚ\™[›™\—J‹‹ÜØÜš\ËÚØ[šWÜÚ\™œJHÛÛ\\™\ÈHXÝX[Ý\ÂÚ]]È\ÜÚYÛ™Y˜[Y\È[™™\]Z\™\ÈÝXØÙ\ÜËˆÚ\™™\›È[ÛÈÚXÚÜÈBÈ\›™\ÜÙ\Ëˆ™[X\ÙH]šY[˜ÙH™\]Z\™\È[™YH›ØœÈ[ˆÛ™H][\‚‘XXÚÜ[]™[\Ýš[H[ˆ\Â™\™XÝÜžH\ÈH™\\È[š]ˆH™YÚ\Ý\ˆ[š][˜ÛY\ÈH[Ù[\È[‚˜œ˜YÛY[ËØˆ™Y›Ü™H[›š[™È™\\Ë\ÙB˜]ÛŒÈØÜš\ËØÚXÚ×Ü›ÛÙ—Ø›ÙY\ËœXÈÛÛ\\™HH^XÝ]X›HÙ\›™[ÂÚ]H[[YHY\ˆÝš\[™ÈÛÛ[[ÛˆXY[™È[™[][Û‹ˆ\ÈÚXÚÜÂH˜[YY\ÝÚYÛ˜]\™\È[™ÛÛ\]H›ÙY\ÈYØZ[œÝHX\šÙYÜ[ÛœÂ›ÙˆZ\ˆ™\\ÈÛÝ[\œ\Ëˆ]\ÈHÛÝ\˜ÙHÛÛœÚ\Ý[˜ÞHÚXÚËˆ]Ù\Â››Ý›Ý™HH^˜XÝ[ÛˆØÜš\HÛÛ\[\‹ÜˆHÝ\œ›Ý[™[™È\Ü]Ú‚”[ˆ[ˆ[™]šYX[[š]Ú]HÛÛ[X[™ÝXÚ\Â˜™\\ÈKXÜ˜]K]\HXˆ™\šYšXØ][Û‹Ú[œÝXÝ[Û‹œœØˆÚXÚÈH™\šYšY\‚›ÙÜÈ›ÜˆH^XÝ™]š\Ú[Ûˆ™Y›Ü™H™\Ü[™ÈH›Ü\H\È™\šYšYY‚Y[™ÈH\›™\ÜÈÜˆ\ÜÚ[™ÈH\Ý\Ý[Û™H›ÝšY\È›È™\šYšY\ˆ™\Ý[‚‚ˆÈÈÛÝ\˜ÙH[˜ÝX][Û‚‚•HÛ^\—J‹‹ÜÜ˜ËÛ^\‹œœÊH\›™\ÜÂ˜[˜ÝX][Û—Ú\×ÝWÛÛ™Ù\ÝÛX]Ú[™×Ü™Yš^ÚXÚÜÈ]™\žHž]H™Yš^Ù‚›[™Ý™\›È›ÝYÚ™YKHX^[][HXHÞ[X›ÛÚYˆ]ÛÛ\\™\ÈBœ›ÙXÝ[Ûˆž]H]\›œÈÚ][™\[™[Ú[™ÛKZ\™Y[™š\Bœ[˜ÝX][Ûˆ[\È[™ÚXÚÜÈH^XÝÜ[[™È™]\›™Yˆ[ˆ^]\Ý]™BœÚÜZ[œ]\Ý[ÛÈÛÛ\\™\ÈH™]š[Ý\ÈÜ™\™YÞ[X›ÛØØ[‹‚•HÜ™Yš^ØØ[›™\ˆ›ÛÙœ×J^\‹œœÊHÚXÚÈH^XÝ]X›HÛÜÈÛ‚˜\˜š]˜\žHž]HÛXÙ\ËˆHY[YšY\ˆ[™È]Hš\œÝ[˜[Yž]K‚‘]™\žHÛÛœÝ[YYž]H\ÈTÐÒRH[™HYÚ]Ø[ˆØØÝ\ˆÛ›HY\ˆHš\œÝ˜ž]KˆH]\˜[[ˆÝÜÈ™Y›Ü™HHš\œÝ[[Z]\‹\ØØ\KÔˆÜˆ‹š[˜ÛY[™ÈÚ[ˆ›ÝÝÜž]\ÈÛÚ[˜ÚYKˆHÛÝ\˜ÙHÚXÚÙ\ˆ[ÛÈ[˜ÚÜœÂHY[YšY\ˆÜ]™Y›Ü™HÙ^]ÛÜ™ÛÚÝ\ˆ\ÝÈÛÛ\\™H›ÝÛÜÂÚ][™\[™[ØØ[œÈÝ™\ˆ]™\žHÛËXž]H™Yš^›ÛÝÙYžHÌ‚’Ù^]ÛÜ™Û\ÜÚYšXØ][Û‹\ØØ\HXÛÙ[™È[™ÛÛ\]HÚÙ[ˆÙ\]Y[˜Ú[™Âœ™[XZ[ˆÝ]ÚYH\ÙH›ÛÙœË‚‚ˆÈÈ[œÝXÝ[ÛœÈ[™˜[Y][Û‚‚‘\š[™È™Y™\™[˜ÙHÙ]\ØÚXÚ×ÝÚ\™KœWJ‹‹ÜØÜš\ËØÚXÚ×ÝÚ\™KœJHÙ[™\˜]\ÂÌLHÝ]XÈ\ÜÙ\[ÛœÈœ›ÛHH\ÝÜÛÙH\Ýˆ\ÙHÚXÚÈ[H˜[Y\Â˜[™[X™\œËšY[Ù™œÙ]È[™ÚYËÚYÛ™YšX\Ù\È[™ÛÜ™Ú^™HYØZ[œÝH[›™YXHXY\œËˆØ[šHÚXÚÜÈH\ÝXØÙ\ÜÛÜœÈ›Üˆ\˜š]˜\žHÛÜ™Ë‚“™Z]\ˆÛÛ\\š\ÛÛˆ™\šYšY\ÈH™Z]š[ÜˆÙˆHÈ[™\œË‚‚•H[œÙK]Üš]H\›™\ÜÙ\È[ˆÜÝÜ˜YÙKœœ×J‹‹ÜÜ˜ËÜÝÜ˜YÙKœœÊH[™–Ú[YÙ\—Ø›ÙKœœ×J‹‹ÜÜ˜ËÚ[YÙ\—Ø›ÙKœœÊHÛÝ™\ˆ\˜š]˜\žH[š]X[[™^\Â˜[™ÛÝ[ËˆHš\œÝ\ÜÝ[Y\ÈH™\™\Ù[X›H™XÝÜˆÚ][™Ý][ÜÝ˜Ø\XÚ]H[™™\šYšY\ÈÛÝ›Ý[™Ë[ˆ[™Ú[È[™H˜[˜XÚÈÛÛ™][Û‹‚•HÙXÛÛ™ÚXÚÜÈ[Ù[\ˆ[™^Y˜[˜ÙH[™]›ÈØØ[\ˆÛ›Ý[™\žH\ÂœÚÚ\Yˆ[ØØ][Û‹X›H]]][Ûˆ[™XÝX[ÚYÛ˜[[]™\žH\™H\ÝYœÙ\\˜][K‚‚ŸØ[šHÛÝ\˜ÙH[œ]È[™\ÜÙ\[ÛœÈÝ]ÚYHHÚXÚÈŸKKHKKHKKHŸÚ[Ëœœ×J‹‹ÜÜ˜ËÚ[ËœœÊH›Üˆ[žH[Z][™™\™\Ù[X›H[™H[™ÝH\™XÝš[È[ˆ[\HÚ[šÈXØÙ\È^XÝHÚ[ˆÙ\\˜]H^[™™]Û[™HÚXÚÜÈÛÝ[›Ý\ÜÈ™[™\š[™ËÛÚÈØÚY[[™ËÜš]\ˆ˜Z[\™H[™›\Ú[™ÈŸÛÜÛÙWÜ›ÛÙœËœœ×J‹‹ÜÜ˜ËÛÜÛÙWÜ›ÛÙœËœœÊH[Ì‹Xš]ÛÜ™Ëˆ™XÛÛœÝXÝšY[ËÚXÚÈÚYÛ™YšX\Ù\ËXØÙ\YÜÈ8 $Î[™™\Ù\™HHYÈ[ˆHXÛÙY[[HÜÛÙH[\[Y[][Ûˆ[™X\[™ÈÙˆXXÚYÈÈ]ÈXH˜[YHŸÝ˜[Y]WÜ›ÛÙœËœœ×J‹‹ÜÜ˜ËÝ˜[Y]WÜ›ÛÙœËœœÊH\™Ù]]ÚY™YÚ\Ý\ˆ˜[™Ù\ËÚYÛ™YXš]œ˜[˜ÚÙ™œÙ]Ë[˜ÛÙY[\\Ý[˜][ÛœËœ˜[˜ÚY[žH™\ÝšXÝ[ÛœÈ[™Ü[‹[\ÝY˜XÙ[˜ÞH›Üˆ\˜š]˜\žH[™[™È˜\Ù\ÈÚÛK\›ÝÝ\H™XXÚXš[]H[™[š]X[^˜][ÛˆÙˆ]™\žHÜ\˜[™ŸÛÜ×Ü›ÛÙœËœœ×J‹‹ÜÜ˜ËÛÜ×Ü›ÛÙœËœœÊH[ÚYÛ™YXš]˜[Y\È[™ÛÝ[È›ÜˆHÚY[\‹ˆ]š\Ú[ÛˆÙˆÚYÛ™YXš]Z\œÈÚY[™YÈš]Ë[˜ÛY[™È™\›È]š\ÛÜœËˆ]™\žHÚYÛ™YXš]]šY[™Ú]]š\ÛÜˆ8¢$ŒK[˜ÛY[™ÈHÜ˜\[™ÈZ[š[][H\Ü]Ú›ÝYÚY][Y]ÙËˆHÙ\\˜]H™\\ÈÙ\›™[ÛÝ™\œÈ[]ÚYÚYÛ™Y]š\Ú[Ûˆ‚•HÚ[œÝXÝ[Ûˆ[Ù[J[œÝXÝ[Û‹œœÊHÛÝ™\œÈ\][Ûš[™ÈHÛÜ™[™œ™XÛÛœÝXÝ[™È™YÚ\Ý\ˆšY[KˆHÙ\\˜]H›ÛÙˆÛÛ›™XÝÈXÛÙY›Ü\˜[™ÈÈ™YÚ\Ý\ˆ˜[œÚ][ÛœÈ›ÜˆHœ˜YÛY[™[ÝË‚‚–Ù›ÝËœœ×J›ÝËœœÊH™\šYšY\ÈH\Ý›ÙY\ÈÙˆÜÙ›ÝØY˜[˜ÙWÝÜ˜[™ÚXÚ×Ù[žX›Üˆ]™\žHLÌˆÛÜ™[™]™\žH[™[™È˜\ÙK‚•H[Ù[Ü›Ý\ÈÜÛÙ\ÈÚ]HØ[YHY˜][›ÝÈ[™œ˜[˜Ú™Z]š[Ü‚˜[™\˜\Ù\ÈHXYÛ›ÜÝXÈ^œ›ÛHH[™\›Z[™ÈÜÛÙHXÛÙ\‹ˆØ[šBš[™\[™[HÚXÚÜÈH™X[XÛÙ\‹ˆHÛÜÝ™\ˆHÝ™X[HÙ‚š[œÝXÝ[ÛˆÝ\ÈXØÙ\È^XÝHÚ[ˆXXÚÜ[ˆÛÛœÝ[Y\ˆ\È™XÙYY˜žH[ˆÜ[ˆ›ÙXÙ\ˆ]ÜˆX›Ý™H]Èš\œÝ[œ][™›ÈX\›Y\ˆÜ[‚›Ý]]\ÈÚÚ\Yˆ\ÈÛÝ™\œÈ[\H\ÝËÚ[][[™[Ý\ÈÛÛœÝ[\[Û‚˜[™›ÙXÝ[Ûˆ[™H\›Z[˜[Z[Ø[ˆHØØ[ˆ\ÜÝ[Y\ÈHÙ\\˜]BœÝXÝ\˜[ÚXÚÈ›Üˆ[œÝXÝ[ÛˆÚYË[\\™Ù]\š]Y]XÈ[™˜[›ÝYÚ‚œ˜[˜ÚYZ\ÜÚ[Ûˆ™Z™XÝÈÜœ[ˆÜ[ˆÛÛœÝ[Y\œË\š]Y]XÈ[™VPT‘ÂœÝY™š^\Ë“Ô“ÓÔ[™TT‘Ô‘T‚‚•HÛÝ\˜ÙKXÚXÚÙY™]ÚÝÛÜ™™]ÚÙ^˜X™]ÚØ\š]Y]XØ˜[\ÜØ[™Z\™YÚ[\›ÙY\ÈÛÝ™\ˆ\˜š]˜\žHÜÈ[™ÛXÙH[™ÝËš[˜ÛY[™È˜Z[Y™]Ú\ËX[›Ü›YYÝY™š^\È[™Ý][Ù‹X›Ý[™È[\Ë‚‘\œ›ÜœÈ\ÙHÝ]XÈÝš[™ÜÈ[ˆ\È[Ù[ˆHÛÛ™][Û˜[YÙH›ÛÙ‚˜ÛÛ\ÜÙ\ÈÚÚ\ÜˆZ\™Y[\Ú]\™Ù]YZ\ÜÚ[Û‹ˆHÛÜ›ÛÙ‚™\š]™\È›ÝÜÝY™]Ú\Ý[˜][ÛœÈœ›ÛHÛÜÛX]Ú\Ø›ÜˆHX]ÚYšXY\ˆ[™Z[Ú][ˆ[‹X›Ý[™È^][˜ÛY[™È[ˆ[\H›ÙK‚‚–Ü›ÝÝ\Kœœ×J›ÝÝ\KœœÊH[ÛÈÚXÚÜÈH\œÙ\‰ÜÈ^XØ[™YÚ\Ý\‚˜YÙ]ˆHÛÝ\˜ÙK[[šÙY]™WÜ™YÚ\Ý\œØÛÜÛÝ[ÈÜ™[˜\žH]]X›Kœ™XY[Û›H[™˜[YY˜\˜\™Èš[™[™ÜË^ÛY[™ÈÛØ˜[È[™›ÛY˜ÛÛœÝ[Ëˆš[™[™×ÜÜXÙX›Ý™\ÈH[™Ý[Û›HÚÜÝ][™˜[˜XÚÂ™\]Z]˜[[ÈH^XÝÛÝ[\ÈY[ˆÛÝÈ[™™\]Y\ÝY[\Ü˜\šY\Ë‚•H[Ù[™\Ù\™\Èš[™[™ÈYÜÈ[™XœÝ˜XÝÈ˜[YH[™Ýš[™ÈÛÛ[Ë‚’]\ÜÝ[Y\ÈH\œÙ\ˆÝ\Y\ÈH[[™YØÛÜHÛXÙH[™ÛÝ[Ë‚•HØY\‰ÜÈ\œÙ\—ØY˜[˜ÙX[Ù[ÈÚ\™Ú[™ÈH˜]ÚÙˆ\œÙ\ˆØ[ÂÚ]Ý]Ü›ÜÜÚ[™ÈXIÜÈ˜]]™H\[Z]Üˆ]È\œ›Ü‹Z[™[™È™\Ù\™K‚”ÛÝ\˜ÙHÚXÚÜÈ[ˆHXÝ]™HÝ][Y[[™^™\ÜÚ[ÛˆØ[Ë›][™Y˜ÛÛ˜Ø][˜][Ûˆ[šÜË\ÜÚYÛ›Y[È[™ÛØ˜[[š]X[^™\œËˆ\È\ÜÝ[Y\ÂHØ[\‰ÜÈ˜]]™H\[™^ÛY\ÈH[™\[™[\ÝÞ[^›™\Ý[™ÈÝX\™[™H[Z[™ÈÙˆ^XØ[\œ›ÜœÈ[ˆ[œ™XYÛÝ\˜ÙK‚˜ÛÛœÝXÝÜ—Ü›ÛÛXÝX˜XÝÈY[ˆÛÝË]™Hš[™[™ÜÈ[™H™Yš^š[˜ÛY[™ÈHX›H]Ù[‹ˆHÚ\™YÛÛœÝXÝÜ—Ø˜]ÚÙ[XÝÈXIÜÂ”ÑUTÕ™\ÚÛÈ[™\ÝÙšY[ÚXÚÜÈÛ™H[™[™È][KˆB˜ÛÛœÝXÝÜ—Ü™Yš^ÛÜ˜XÚÜÈ\˜š]˜\žH\Ý[™ÝË™\Ù\š[™ÂHÝ[HÙˆ›\ÚY[™[™[™È][\ËÚ]›ÛÛH›Üˆ[›Ý\ˆ][HY\‚™XXÚ›\Úˆ]XœÝ˜XÝÈ™XÛÜ™YšY[\ÜÚYÛ›Y[È\È™\Ù\š[™È\Âœ™Yš^[™^ÛY\È™\ÝYšY[]˜[X][Û‹ˆÛÛœÝXÝÜ—ØÛÛ[Z]›[Ù[ÈHÛÝ\˜ÙH]˜[X]Ü‰ÜÈ›\Ú›Üˆ[ˆ\˜š]˜\žHÜÚ]]™H[YÙ\‚šÙ^KˆH™XÛÜ™\ÜÚYÛ›Y[™[XZ[œÈš\ÚX›H[[]ÈÙ^H\ÈÝ™\Üš][‚˜žHH[™[™È\ÝšY[ˆHÛÛ\]H˜]ÚÛÛ[Z]È[[YYX][KÚ[B˜Hš[˜[Ü[ˆ\ÝØ[ˆÜ[ˆ[Ü™H[ˆÛ™H˜]ÚˆH[Ù[\ÜÝ[Y\ÂœÝXØÙ\ÜÙ[™\Ù\™H[™ÝÜ™\È[™HÝ\YY]™H™YÚ\Ý\ˆÛÝ[‚•H]˜[X]YXØ[š^\™HÛÛ\\™\È[^YYÜš]\È]KL[™LB™[šY\È[ˆHœ™\ÚXZ[ˆÚ[šÈ[™ÚXÚÜÈY]ÈÈ[ˆ[™›\ÚYÛÝ‚•HÛÝ\˜ÙK[[šÙY˜™YÚ\Ý\—ÛÝ™\™›ÝØÚXÚÈ\Ù\ÈH›Ú™XÝYØÛÜHÚ]][ÜÝŒ]™BœÛÝÈ[™ÚXÚÜÈHMK\ÛÝÚÜÝ]YØZ[œÝ^XÝØØÝ\[˜ÞK‚”ÛÝ\˜ÙHÚXÚÜÈ[ˆH]™H™Yš^\ÜÙYÈ™\ÝYØ[È[™]È™\Ù]›Ûˆ[\š[™ÈH™]È[˜Ý[Û‹ˆYÜ™Y[Y[Ú]XIÜÈ[\Ü˜\žH[ØØ][Û‚™›Üˆ\˜š]˜\žH^™\ÜÚ[Ûˆ™Y\È™[XZ[œÈÝ]ÚYH\È›ÛÙ‹‚‚–Ü›ÝÝ\Kœœ×J›ÝÝ\KœœÊHÚXÚÜÈH\Ý\ØÜš\Üˆ[™Ú[˜Ø\\™H™YXØ]\Ëˆ]È›Ú™XÝY™YHØ[ÈXØÙ\È^XÝHÚ[ˆ]™\žB››ÙH›ÝYÚ\L\ÈH›Û™[\H›ÙK˜[Y\™Ý[Y[^[Ý]˜][ÜÝMH\˜[Y\Ë[™]™\žHÚ[Ø\\™H™Y™\œÈÈH\™[ÛÝ›ÜˆH\™[\˜[YH[ˆ˜[™ÙKˆ›ÛÝ\˜[Y\ÈØ[ˆÛÛYHœ›ÛHHØ[\‹‚•H˜\˜\™×Ü™YÚ\Ý\˜ÚXÚÈ[™˜\šXYX×ÜÛÝ[Ü™[H\ÙHHØ[YB™\ØÜš\Üˆ™YXØ]Kˆ^H\ÝX›\Ú]X›H^[œÚ[Ûˆ[™[™^YšY[ˆ™XYÈ˜[YHH™\Ù\™YÛÝY\ˆ[š^Y\™Ý[Y[Ëˆ[ÂšY[ˆ™XYÈYÛ›Ü™H‹ˆHÝX\™ÈÙY\™YÚ\Ý\‹\˜[™ÙHÚXÚÜÈZXYÙ‚œÝÜ˜YÙHÚXÚÜËˆHÛÛ\[\ˆ[™˜[Y]ÜˆÚ\™H˜\˜\™×ØY\ÝY[™›Üˆ‘UT“ˆ[™RSÐSˆ[˜ÛÙYØY\ÝY[\ÝX›\Ú\È]]™\žB˜[Y\ØÜš\ÜˆZY[È[ˆ^XÝÛ™KXž]HÈÜ\˜[™›Ý[™YžHB™œ˜[YHÚ^™K[˜ÛY[™ÈMš^Y\˜[Y]\œÈ\ÈHY[ˆÛÝ‚“Ý\ˆÜ\˜[™È[™H˜\šXYXÈ›ÛÙÝYHØ[ˆÝ[™Z™XÝHÝXÝ\˜[B˜[Y™YK‚‚’Ø[šHÚXÚÜÈHÚYYØZ[œÝÞ[X›ÛXÈÜÛÙH˜[Z[Y\È›Üˆ\˜š]˜\žHZ\œÂ›ÙˆÌ‹Xš]ÛÜ™Ëˆ][ÛÈÚXÚÜÈH\š]Y]XÈ]™[YÜ\˜[™[™œšYÚÜ\˜[™YØZ[œÝHÚ\™H[X™\œË[˜ÛY[™È›ÝÚYÛ‹\™]™\œÙYš[[YYX]H›Ü›\Ëˆ\ÈÙ\È›Ý›Ý™HH™\Ý[ÙˆHÝY\ÝY][Y]Ù‚‚•HÛÝ\˜ÙKXÚXÚÙY[œÝXÝ[Û—ÝÚYXØÙ\ÈÛ›H˜[YÝ\Ëœ™\ÜÈH[˜ÛÙYÚY[™™\]Z\™\ÈH^XÝ^[œÚ[ÛˆYÈ›ÜˆBÛË]ÛÜ™Ü\˜][Û‹ˆÚXÚÙYÜØØ[˜\š]™\ÈHØØ[ÛÛ˜XÝ›Ü‚˜ØØ[—Ü˜]Ø›Üˆ\˜š]˜\žHÜ\˜[™XÚXÚÈXÚ\Ú[ÛœËˆH™\›ÈÚY[Ù[Âœ™Z™XÝ[Û‹ˆH[Ù[X]\šX[^™\È\ÙHXÚ\Ú[ÛœÈÚ[HH˜[Y]Ü‚š\Ú]È[œÝXÝ[ÛˆÝ\ÈÛ›KˆH›ÛÙˆ\š]™\ÈÛØ˜[ÝY™š^ÝÛ™\œÚ\[™ÚÝÜÈ]œÚÚ\[™ÈÝY™š^\È™\Ù\™\ÈÜ[‹[\ÝXØÙ\[˜ÙHÝ™\ˆ[˜]ÈÛÜ™Ë‚•\ÈÛÝ™\œÈ^[™YÑUTÕ[™‘UÕP“HÚ]Ý]\ÜÝ[Z[™È][žB›Ý\ˆ[œÝXÝ[Ûˆ\ÜÙ\ÈHÝXÝ\˜[˜[Y]Ü‹‚‚•H›Ú™XÝY˜[Y]WÝ™YXÛÛ\ÜÙ\È\ØÜš\Üˆ[™›ÙHÚXÚÜÈÛ‚™]™\žH\ØÙ[™[ˆ™\ÝYÝ˜XÙX›ÛÝÜÈ[žH^\Ý[™ÈÚ[[™^]˜[™\Y\ÈHÜ›ÛÙˆÈ]^XÝÛÙHÛXÙKˆH]]\Ý^\Ý˜[™H˜XÙH]\Ý›ÛÝÈH[Y\šXÈÙ™œÙ]È[˜ÛÙY[ˆHÛÜ™Ë‚•H[™XÝ[ÛˆÝ™\ˆ^XÝ]Y™Yš^\È\š]™\ÈÈ›Ý[™È[™^ÛY\Â˜]^[X\žHÛÜ™È]XXÚÝ\[˜ÛY[™ÈY\ˆH˜XÚÝØ\™[\ˆ]\Ù\ÂHÛÝ\˜ÙKXÚXÚÙY™YY×ÜÝXØÙ\ÜÛÜ˜È^ÛYHHš[˜[˜[›ÝYÚ‚’Ø[šHÚXÚÜÈ\ÈÛ\ÜÚYšXØ][ÛˆYØZ[œÝHXÛÙYÜÛÙHÝ™\ˆ[ÛÜ™Ë‚•HØØ[›™\ˆØ[ÈHÛÝ\˜ÙKXÚXÚÙY™\šYžWÙYÙ\Ø[™\™Ù]Ù\›™[Ë‚HÛÛ\\š\ÛÛˆÚXÚÜÈ]ÈÚÚ\[™H™\Ù[˜ÙHÙˆ“TˆÛÛ\ÜÙWÙYÙ\Ø\Ù\È˜[Y][ÛˆÙˆ]Y˜XÙ[“TÈÛÝ™\ˆHÝ\ˆÝ]ÛÛYKˆBœØ[YH›ÛÙˆÛÝ™\œÈÛÜ˜[œÙ™\œËÚÚ\È[™\™XÝ[\Ëˆ]\š]™\ÂH\™Ù]Y[žH›Ü\H™Y›Ü™H\Z[™È[—ÝÜØˆ\ÙHÚXÚÜÈ\ÜÝ[YBœÝXØÙ\ÜÙ[Ü\˜[™˜[Y][Ûˆ[™È›Ý›Ý™HØ[˜XÚÈÛÛ›Û›ÝË‚‚•H[˜˜]ÚYÛÛ›ÛY›ÝÈ›Ú™XÝ[Ûˆ\Ü]ÚÜØÛÛ\]\ÈH™^”Èœ›ÛHH˜[Y]Y›ÙH[™Û™Hœ˜[˜ÚXÚ\Ú[Û‹ˆ]\Ù\ÈB˜[Y]Y^[œÚ[ÛˆYÈÈÙ[XÝ™]ÚÙ^˜XÜˆ™]ÚØ\š]Y]XØ‚•H›ÛÙˆ\š]™\È]HÚ\™Y™]Ú[™[\Ù\›™[È™XXÚ[‚š[œÝXÝ[ÛˆÝ\ÜˆÝÜ]H™]\›ˆÜˆœ˜[YH˜[œÙ™\‹ˆš]™XÛÛœÝXÝÈH˜XÙB™œ›ÛH[ˆ\˜š]˜\žHš[š]HÙ\]Y[˜ÙHÙˆœ˜[˜ÚXÚ\Ú[ÛœÈ[™™\Ý[ÛÝ[Â]X]™HÜXÙH›Üˆ[ˆZYÚXš]˜\ÙKˆš]™WÝÜØ\Y\ÈHÜš[˜\šX[È\™XÝHÈ]˜XÙKˆÝY\ÝXÚ\Ú[ÛœÈ[™™\Ý[ÛÝ[È\™Bš[œ]Ëˆ\ÈÙ\È›Ý\ÝX›\Ú˜[YHÙ[X[XÜÈÜˆÛÜXØÙ[\˜][Û‹‚‚•HØ[YH[š]™\šYšY\È[—ÝÜØ›Üˆ\˜š]˜\žHš[š]H˜XÙ\ÈÙˆ˜]ÈÜË‚“›Èš\Ú]YÈØ[ˆ™H[ˆ\š]Y]XÈÜˆVPT‘ÈÝY™š^ˆYÙ\ÈX^H˜[›ÝYÚžHÛ™HÜˆÛÈÛÜ™ÈÜˆ˜[œÙ™\ˆœ›ÛHHÚÚ\ÛÛ™][Û˜[[\›ÜˆÛÜÈ[žH\™Ù]XØÙ\YžHÚXÚ×Ù[žX[˜ÛY[™ÈX\›Y\ˆÜË‚]]™\žHÜ[ˆÛÛœÝ[Y\ˆHÛÝ\˜ÙKXÚXÚÙY™\Ý[Ù[™ÛÛœÝ[Y\È^XÝBHÜœ›ÛHH™]š[Ý\È[˜[ZXÈ›ÙXÙ\‰ÜÈÜ[—ÝÜˆH˜[™ÙH[™Ýš\ÈHš^Y™Yš^\ÈH™]š[Ý\È™\Ý[ÛÝ[[˜ÛY[™È™\›Ëˆ\Â˜\ÜÝ[Y\È™\™\Ù[X›HÝÜ™\ËÛÛ\]H™\Ý[\[ÛœÈ[™HÝ]YYÙB™\ØÚ\[™Kˆ]Ù\È›Ý›Ý™H]]™\žH\Ü]Ú]™\ÜXÝÈ\Â™\ØÚ\[™HÜˆ]™YÚ\Ý\ˆÛÛ[ÈX]Ú‚‚•HÛÝ\˜ÙHÚXÚÙ\ˆ[ÛÈÛÛ\\™\È™YÚ\Ý\—ÜÜ[˜[ˆÙœ˜[YKœœ×Jœ˜[YKœœÊB˜YØZ[œÝH˜[Y]Ü‹‚‚•HØ[YHš[HÚXÚÜÈÛÝÜ™Yš^›ÛÝÜÛÝØ[™HÛÛXÝÜ‰ÜÂ˜X\šØœ˜[YX[™™\ÝÜ™XY]ÙËˆHX\šÈÛ˜\ÚÝÈ[™YH[™ÝË‚”™]\Ú[™È]Û\ÈXXÚ™XÝÜˆ[™\[™[K]™[ˆYˆ[\™[š[™ÈØ[Â˜[™XYHÚÜ[™YH›ÛÝËˆ^˜H\™Ý[Y[È[™Øš™XÝÈ\™H[Ù[Y˜\ÈÜ\]YHY[]Y\È[™ÛÝ[X\Ù\È\™H™\Ù\™Y‚‘›Üˆ\˜š]˜\žH™YÚ\Ý\ˆ[™\˜[YHÚ[™ÝÜË™Yœ™\Ú[™ÈHœ˜[YHX]™\ÂH™XÚ\ÙHØ[\ˆ™Yš^[ˆXXÚ™YÚ\Ý\ˆ[™XXÚØ\\™H[ˆÜ™\‹š[˜ÛY[™È[X\Ù\Ëˆ][Ù[È˜ÎŽœ—Ù\X\È\]X[]HÙˆ[[]]X›HÙ[šY[]Y\Ë\ÜÝ[Y\ÈH˜[YØ[\ˆ›Ý[™\žH[™ÝY™šXÚY[Ø\XÚ]HÂ˜[ØØ]K[™Ù\È›Ý[Ù[^[ØY]]][ÛˆÜˆ™XXÚXš[]KˆB˜ÚXÚÙ\ˆ™[[Ý™\ÈH^XÝÛÜÛ]\Ù\È[™Û™H^[œÚ[Û˜[\]X[]B˜\ÜÙ\[Û‹ˆH\Ý™YÜ™\ÜÚ[ÛˆÛÝ™\œÈ]XÚYÙ[ÈÛ[™È\]X[˜[Y\Ë˜[X\ÙYØ\\™\Ë]]][ÛœÈ[™™[[Ý˜[Ùˆ[\Ü˜\žH›ÛÝË‚‚‘›Üˆ\šÙYÛÜÙH\™Ù]Ë™\ÝÜ™WÜ\šÙYØ[ÈHÚXÚÙY˜\šÙYÜÝY™š^[™\Y\ÈH\ØÙ[™[™È[™XÝ[ÛˆÝ™\ˆHÙ[XÝYœ›ÝÜËˆ]™\žH›ÝÈ™[ÝÈH›Ý[™\žHÙY\È]È™]š[Ý\ÈÛ˜\ÚÝˆÛ‚™˜Z[\™H[ˆ[XÝØ]™Y›ÝÈ™\XÙ\È™XÚ\Ù[HHX]Ú[™È™Yš^š[˜ÛY[™È™\X]YÙ[Y[]Y\Ë]™[ˆYˆH]\ˆÝÜ™HY™™\œÈ]™]™\žH[X\ËˆHÚÜ\™Ù]ÛXÙHÜˆHÝXØÙ\ÜÙ[™]\›ˆÙY\ÈH]™B˜[Y\ËˆHÚXÚÙ\ˆ[ÛÈÝX\™ÈHØ\\™KÛÜH[™™\^HÚ]\Ë‚•H[Ù[\ÜÝ[Y\È[XÝ\šÙY[\˜[Ë[™\[™[[ØØ][ÛˆÙ‚™XXÚ]XÚYÙ[[™Û™H›ÝÈ\ˆœ˜[YHÚ]Û˜\ÚÝÈ›Üˆ]XÚYœ›ÝÜËˆ]›Ú™XÝÈ˜[Y\È]™\ÝÜ˜][Ûˆ[™^ÛY\ÈÝXœÙ\]Y[Üš]\ÂÈH™]ÈÙ[Ë‚‚ˆÈÈÈÝÛ™\œÚ\›ÝYšXØ][ÛœÂ‚•ÛÈØ[šH\›™\ÜÙ\È[ˆÚÜÝÛY™][YKœœ×J‹‹ÜÜ˜ËÚÜÝÛY™][YKœœÊHÚXÚÂHÚYÛ™YÚ\™H[˜ÛÙ[™ÈÝ™\ˆ]™\žHM[™™\›ÈÜˆÛ™H™[X\ÙHXÜ›ÜÜÂÛÈÝXØÙ\ÜÚ]™HÝÙY\ÈÚ]\˜š]˜\žHÝÛ™\ˆÛÝ[ËˆH\ÜÙ\[ÛœÈÛÝ™\‚HXÝX[[™HÛÛœÝXÝÜ‹[˜ÛÙ\ˆ[™™][[Ûˆ™YXØ]Kˆ^B˜\ÜÝ[YH˜[YÝÛ™\œÚ\ÛÝ[ËˆÈ[ØØ][Û‹\Ý™Y™\™[˜ÙHÛÝ[[™Ë˜Ø[˜XÚÈ™Z]š[Üˆ[™HÚ[›™[\™HÝ]ÚYH\ÙH›ÛÙœËˆHÈ\ÝÂ™^\˜Ú\ÙH\]X[^\›˜[Ýš[™ÜË™\Ý\œ™XÝ[Û‹]\ÙYÛÜ›Ý][™\È[™›™\ÝYÛÜÙHÙˆ[ˆ[™\[™[Ý]K‚‚–ØÛÜY\Ëœœ×JÛÜY\ËœœÊHÛÝ™\œÈÜ™[˜\žHÝš[™ÜÈ^ÜYžB–ÚÜÝØÛÜY\Ëœœ×J‹‹ÜÜ˜ËÚÜÝØÛÜY\ËœœÊKˆH›Ý\ˆÛÝ\˜ÙKXÚXÚÙYš[\œÈXÚYHHXž]HÚ\š[™È™\ÚÛ[ØØ]H[Û›ÝÛšXÈQÂœÝ\[™È]‹Û\ÜÚYžHÙXZÈÝÛ™\œÈ[™™[X\ÙH[\H[šY\Ëˆ^]\Ý[Û‚˜]H\™Ù\ÝMØ[››ÝÜ˜\Üˆ™]\ÙH[ˆQˆHX\[Ù[ÛÛ\\™\Â››Û™[\HÚÜÝš[™ÜÈžHž]\È[™Û™ÈÝš[™ÜÈžH[ØØ][ÛˆY[]K‚’]\ÜÝ[Y\ÈH]™H[ØØ][Ûˆ\È[[]]X›HÛÛ[Ëˆ›ÜˆÛ™H^Ü[™™]™\žHš[š]HÙ\]Y[˜ÙHÙˆÝÛ™\‹XÛÝ[™XÝÜœÈ[™X]Ú[™ÈÚÜ\Ýš[™Â˜[X\È›YÜËH[Ù[]Y]Y\È^XÝHÛ™H›ÝYšXØ][Ûˆ]Hš\œÝœÝÙY\Ú]™Z]\ˆ]™HÝÛ™\œÈ›Üˆ[ˆ[X\Ë[™›Û™H™Y›Ü™HÜˆY\‹‚[X\È\ØÛÝ™\žHÛÛœÚY\œÈÜ™[˜\žHX›HÙ^\È[™˜[Y\ËHXÝ]™BÈÝXÚËÝ\Ü[™Y™XYË™YÚ\Ý\ˆ›ÛÝËØ\\™YÙ[ËÛÝ\˜ÙH™Y\Â˜[™ž]XÛÙH›ÝÝ\\ËˆÛÛ\][™\ÜÈÙˆ]˜]™\œØ[\ÚX\š]\˜][Û‹™Y™\™[˜ÙHÛÝ[Ë[\K\Ýš[™ÈQK˜[œÜÜ[™Â™X[ØØ][Ûˆ\™HÝ]ÚYH\È[Ù[‚‚–ÚÛÚ×ÛXZ[›Þœœ×JÛÚ×ÛXZ[›ÞœœÊH[Ù[ÈÛ™H™XY\‹HÙ]\ˆ[™[‚š[\œ\[™ÈÙ]\ˆ[™\ˆÙ\]Y[X[ÛÛœÚ\Ý[˜ÞKˆ™\Ù\˜][Û‹X›XØ][Û‹˜XÜ]Z\Ú][Ûˆ[™™[X\ÙH™\Ù\™H^Û\Ú]™HÝÛ™\œÚ\ˆHÜš]\ˆÝ\[™Â™œ›ÛHYH\ÈHœ™YHÛÝ[ˆHÛ˜\ÚÝˆÚ[ˆ›Ý›ÝYšY\œÈ\™Bœ]ZY\ØÙ[[ˆ[™˜Z[™Y\]H[\Y\ÈH[™[™È›YËˆH[Ù[Ù\Â››Ý™\šYžHÈÛÛ\[][ÛˆÜˆ™Yš[™[Y[ÚYÛ˜[[]™\žHÜˆ˜Z\›™\ÜË‚–ÚÜÝÚÛÚÜË˜×JÜÝÚÛÚÜË˜ÊHÚXÚÜÈHXÝX[ÈX›XØ][Ûˆ[™˜ÛÛœÝ[\[Ûˆ[\œÈÙ\]Y[X[HÚ]Ð“PËˆ]Ù\È›ÝÛÝ™\ˆÛÛ˜Ý\œ™[š[\›X]š[™ÜË‚‚–ÚÜÝÜ™\Ý[YKœœ×JÜÝÜ™\Ý[YKœœÊH›Ý™\ÈžH[™XÝ[Ûˆ]H›ÙXÝ[Û‚˜™\Ý[YWÚ[™^Ù\›™[™XÛÛœÝXÝÈH™^ÚYÛ™YÜ˜\[™ÈÛÜ[™^˜][\œ\[Ûˆ›Üˆ]™\žHM™\ÚYX[\Ý[˜ÙKˆ]Ù\È›Ý\ÝX›\ÚÚ[ˆHÜÝ[\œ\\È[]™\™Y‚‚–ÚÜÝÙ[šY\Ëœœ×JÜÝÙ[šY\ËœœÊH™\šYšY\È]˜]]™WÚ[™XXØÙ\Â™^XÝHHMˆÈ˜[\Û[™H[™XÙ\Ë\Ú›Ú[œ›ÛHÜÚ]]™HØ[˜XÚÜË˜[™]HÈ[™\ÝXÛÙ[™È^™\ÜÚ[ÛœÈ[™\HX\[™Ë‚•HÚXÚÙ\ˆÝX\™ÈHÈ\œ˜^H^[[™™YÚ\Ý˜][ÛˆÚ]\Ë‚•H^XÝ]X›HÙX\˜ÚÝ™XY›ÛÙˆÚXÚÜÈ]H™\ÝY[Ù[HÙX\˜Ú\Ù\È^XÝHHÚYÛ™Y™XYQÈ]›Ý[™]š\ÈH“K‚•HÛÝ[Ù[›Ý™\È\Ý]Üš]HÙ[X[XÜÈ›Üˆ[žHÙ\]Y[˜ÙHÙˆY]Ë‚”ÙX\˜Ú\ˆÚ[™Ù\ÈÈÛÝÈH[™ÈÙ[XÝHØY\ˆ\™Ý[Y[[™B›™^ÙX\˜Ú\ˆX›KˆHØY\ˆ™XÙZ]™\ÈH[š]X[]HÚ[HY]ÂÈÛÝÈˆ[™HÙ[XÝH]™[X[ØXÚH[™™]\›™Y]Kˆ›ÈY]˜Ú[™Ù\ÈHÜšYÚ[˜[ØXÚHÙ^KˆÜ[™ÈH™\ÝYÙX\˜ÚY\ˆ\˜š]˜\žB™Y]ÈÈ]ÈÝÛˆœ˜[YH™\Ù\™\ÈHÝ\Ü[™Yœ˜[Y\ËˆH[Ù[\ÜÝ[Y\Âš[™\[™[]™HÙ[È[™Ù\È›Ý›Ý™HÝXÚÈ[›ÜÜXÝ[Û‹[ØØ]Ü‚™Y™™XÝÈÜˆHÈY™™\ˆY™][YK‚HÙ\\˜]HÙ\]Y[˜ÙH[Ù[ÚÝÜÈ]ÛÈXÚØYÙHÜ[™\œÈ[ØØ]B™š]™H\Ý[˜ÝÙ[È\YXÙHÚ]X]Ú[™È[žHY™\ÜÙ\È[™[™\[™[œXÚØYÙH™Y™\™[˜Ù\ËˆÛÛš[™È[ˆ™Y\™XÝ[™ÈÛ™HÙ[X]™\È]È[X\Â˜[™[Ý\ˆÙ[È[˜Ú[™ÙYˆHØXÚKZ]›Ú™XÝ[ÛˆÚÚ\ÈHXÚØYÙB›ÛÚÝ\ˆHZ\ÜÈØœÙ\™\È[žH™Y\™XÝ[ÛˆÙˆHXÝ]™HÛÜÝ\™HXYHžB˜HØXÚHY][Y]ÙˆÝ™\Üš][™ÈH[š\]YH\™Ù]™[[Ý™\È]\™Ù]œ›ÛBH›Ú™XÝYØ\\™H›ÛÝËˆHÚXÚÙ\ˆÝX\™ÈHÛÈØ[˜XÚÈ]Â˜[™HÜ™\ˆÙˆØXÚH[™\˜[YH™XYËˆHÙXÛÛ™›Ú™XÝ[ÛˆÚXÚÜÂ‘SÑˆÛX[\Ûˆ[™H]\˜]ÜœËˆÚ]HÜÝ\™XY›YÈ[™ÝÛ™\‹›Û›H[ˆ]]ËXÛÜÚ[™È]\˜]Üˆ]SÑˆÙ[XÝÈHš[H[™]Ù[XÝÈB˜Ý\œ™[ÝÛ™\‹ˆ\È\ÜÝ[Y\Èœ™\Ú[˜Ý[ÛˆY[]Y\ËœÝX›HØ][ÙÈÜ™\ˆ[™ÝXØÙ\ÜÙ[[ØØ][Û‹ˆ]Ù\È›Ý›Ý™BœÚ[\ˆ\]X[]KÛÛXÝ[Û‹Ø[˜XÚÈ^XÝ][ÛˆÜˆ™YÚ\ÝžHÛÚÝ\‚‚–ÚÜÝÝ\˜[Y\Ëœœ×JÜÝÝ\˜[Y\ËœœÊHÚXÚÜÈ]™^Ý\˜[YX\ÜÝY\ÂœÜÚ]]™HQÈ\Ú›Ú[œ›ÛH™YØ]]™HÈ[™\Ëˆ›Ý™\™\Ù[][ÛœÂœ›Ý[™š\›ÝYÚÚYÛ™Y[™[œÚYÛ™YÛÛ™\œÚ[Û‹ˆH\ÝÙXZËY[žB›[Ù[›Ý™\ÈÝX›Hš[\š[™ÈžH]™[™\ÜÈ[™™\Ù\˜][ÛˆÙˆB›Û™K]Ë[Û™HY™\ÜË]Ë]ÚÙ[ˆX\[™ËˆHÛ›ÝÛˆ]™HÙ[ÙY\È]ÈQ™]™[ˆ]^]\Ý[Û‹ˆ™]ÈÙ[ÈÙ]HÝšXÝH[˜Ü™X\Ú[™ÈÚÙ[ˆÜˆ™\Ü™^]\Ý[Û‹ˆHÚXÚÙ\ˆÝX\™ÈHÙXZÈÛÚÝ\[™\]HÜ™\‹ˆB›[Ù[\ÜÝ[Y\ÈH˜[Y[š]X[Ø][ÙËÝX›HÙ[Y[]Y\ËH]™B\™Ù][™H™\™\Ù[X›H[œÙ\[Û‹ˆÙXZÈÚ[\ˆ[™ÈØ][ÙÂ›Y™][Y\È™[XZ[ˆÝ]ÚYH\ÙH™\Ý[Ë‚‚–ÚÜÝÝ™XYËœœ×JÜÝÝ™XYËœœÊH™\šYšY\ÈH›ÙXÝ[Ûˆ™\Ý[YWØÛÝ[š[\‹ˆ™Y\ÙY[šY\È™]\›ˆHÙ[[™[]™\Ù\™\ÈHØ[\‰ÜÂ˜ÛÝ[ˆHZY[™\ÜÈ]È™\Ý[ÝY™š^[™HÛÛ\]YØ[ÛÝ[ÈB™[\™Hš\ÚX›Hœ˜[YKˆH[\ˆ™Z™XÝÈÝ™\œÚ^™YÛÝ[È[™ÝY™š^\Â›Û™Ù\ˆ[ˆHœ˜[YKˆ›ÜˆH˜Z[Y\™XÝ[žK\™XÝÙ˜Z[\™X\[™ÂH\™Ù][™\™Ý[Y[ÈÈHØ[\ˆ™Yš^ˆ[ˆÜ™[˜\žH˜Z[\™HÙY\ÂHÙ[™\˜]YXYÛ›ÜÝXÈÛˆ]œ˜[YKˆ[ˆ[ØØ][Ûˆ˜Z[\™HÚÚ\È]‚›Ý]È\[™H™\ÜY\œ›Üˆ[™ÛÝ[HÛÛ\]H™\Ý[‚•H[Ù[ZÙ\ÈH[ØØ][ÛˆÝ]ÛÛYH\È[œ]‚‘›ÜˆØ[˜XÚÜË™]Z[—ØØ[˜XÚØ\Ý[™ÝZ\Ú\ÈHš\œÝ˜Z[Yœ˜[YHœ›ÛB›Ý]\ˆœ˜[Y\È›ÜØ\™[™È[ˆ\œ›Ü‹ˆ[ˆH[›™\›[ÜÝœ˜[YKÛ›HB˜ÛY[	ÜÈY[[ÜžH[\™\Ý[
+8¢$JH™[[Ý™\ÈH[\Ü˜\žH˜[œÜÜÛÝ‚H\™XÝ›ÝÈÙˆHØ[YH[\›™YÝš[™ÈÙY\È]È™X[ÝXÚÈÛÝ™]™[ˆYˆ[›Ý\ˆ˜Z[Y™XYÛÈ]Y[]KˆHÛÝ\˜ÙHÚXÚÙ\‚œ[œÈH™\]Y\ÝÝ]\ËÛY[[\[™Ø[˜XÚÈ™\Ý[ˆHÙ[‹\™\Ù]™]Z[œÈ\Ýœ˜[Y\ÈÚ]ÛÜÙHÛÜšË‚˜^ÜÙWØØ[˜XÚØÝØ\ÈH[›™\›[ÜÝœ˜[YHÚ]HÝ\YY˜\ÙKœ™\Ù\™\ÈHÝ\ˆœ˜[Y\È[™\[™ÈH\œ›Üˆ™\Ý[™Y›Ü™HÛÝ[[™Ë‚˜˜Z[YØØ[˜XÚÜØÛÛ\ÜÙ\È\ÙHÛÈ^XÝ]X›HÝ\È›Üˆ[žH[X™\ˆÙ‚[œ›ÝXÝYØ[\œËXXÚ›ÜØ\™[™ÈÛ™H\œ›ÜˆÛÝˆ]™XÛÝ™\œÈ]™\žB˜Ø[\ˆ™Yš^[ˆ[Ú[™Ü™\ˆ[™™]\›œÈÛ™Hš\ÚX›H\œ›ÜˆX›Ý™HBš[›™\ˆ™Yš^Ûˆ˜[œÜÜ˜Z[\™KÜˆÛÈÛˆ[ˆ^XÚ]›ÝÈÙˆBœØ[YH˜[YKˆHÚ\™YÛY[[ÜžWÝ›ÝØš^\™H^\˜Ú\Ù\ÈÛÈÛÛ˜Ý\œ™[™˜Z[Yœ˜[Y\È™]Z[š[™ÈHØ[YH[\›™YY\ÜØYÙH™Y›Ü™HZ]\ˆÛÜÙ\Ë‚˜™\Ý[YYØØ[ØÚXÚÜÈ\˜š]˜\žH™\ÝY[œ›ÝXÝYØ[˜XÚÜÈX›Ý™HBœ™\Ý[YYÈœ˜[YKˆÚ]™[ˆÛ™HXYÈY[]H\ˆXÝ]˜][Ûˆ[™H›Û™[\Bš[œÝ[Y™Yš^›ÝYÚH™\Ý[YYœ˜[YK[Ú[™[™È™XÛÜ™È\ÝB›™\ÝYØ[Ëˆ™\^Z[™ÈÜÙHY[]Y\È[ˆ™]™\œÙH™\ÝÜ™\ÈHÜšYÚ[˜[œÝXÚË[˜ÛY[™È™\X]Y[˜Ý[ÛœËÚ]Ý]\XØ][™ÈH™Yš^‚HÝ\Ü[™YXWØØ[Ø™]Z[œÈH™]\›ˆ\[™›ÈÛ™Ù\ˆØ]Ú\Â™\œ›ÜœËˆ]›Ú™XÝÈÈÝ\˜[ˆH›ÝXÝYÝXÚÈ[Ù[ˆ]ÈX\šÙ\‚œ™\Ù\™\ÈH\™[›ÝÈ›ÜˆÛÛXÝ[Ûˆ[™ØØ[XØÙ\ÜËˆÛ›HH™\Ý[YY˜XWÜØ[ØØ[ˆ[\˜Ù\H›ÜYØ]Y\œ›Ü‹ˆ[ˆX˜[™Û™YÛÛ[X][Û‚œ™[X\Ù\È]È^XÝ[™H™Y›Ü™HHØ[\ˆÛÜÙ\ËˆHÈ\ÝÈ™]Z[‚H[›™\ˆ\œ›Üˆ[™[œÜXÝ]™\žH\™[›ÝYÚ™YH]™[Ë[‚™^\˜Ú\ÙH™\Ù]Üˆ™XÛÝ™\žH›ÝYÚ[›Ý\ˆZY[‚H™]ÈÈØ[\Ù\ÈH\™Y›Ü™HH[˜Ý[Ûˆ\ÚˆH™\Ý[YYØ[œÝX˜XÝÈ]È[œÝ[Y[˜Ý[ÛˆÛÝˆHÚXÚÙ\ˆ[œÈ›Ý\œØÛÜ\Ë™\ÝY[˜Ü™[Y[[™XÜ™[Y[Ø]™H[™™\ÝÜ˜][ÛˆÜ™\‹ˆH[Ù[\ÜÝ[Y\È˜[[˜ÙYXYÈ\Ú[™Ü‚˜Ø[˜XÚ×Ü™\Ý[ÛÛ\ÜÙ\È\ÙHÝ\È›Üˆ[ˆ[›™\›[ÜÝØ[˜XÚË‚H\™XÝ›ÝÈÙY\ÈHÜÛÝ]™[ˆÚ]HY[[ÜžHX\šÙ\‹Ú\™X\Â˜H™\ÜYY[[ÜžH˜Z[\™HÛÛšX]\ÈÛ›HHš[˜[\œ›Üˆ˜[YK‚•H[Ù[\ÜÝ[Y\ÈH™XY[™›ÝXÝ[Ûˆ›Ý[™\žH]™HX]ÚY˜H[™\ˆ\È[œÝ[Y[™›È[\™[š[™ÈÜ\˜][ÛˆY]ÈHœ˜[YK‚HÙ\\˜]HÙ\]Y[˜ÙH[Ù[™\šYšY\È]^ÜÚ[™ÂHØ[˜XÚÈœ˜[YH[™ZY[YÝY™š^ÙY\ÈHØ[\ˆ™Yš^Ù\\˜]Kœ™\Ù\™\È›ÛÝY[X™\œÚ\[™Ü]ÈY]YÛÝÈœ›ÛH™]È\™Ý[Y[ÈÛ‚œ™\Ý[YKˆH[Ù[\ÜÝ[Y\ÈÛÜœ™XÝ[[Y\˜][ÛˆÙˆH™Yš^[™š\ÚX›B™œ˜[YKˆœ˜[YHÛÛœÝXÝ[Ûˆ[™HÈÜš]H\™H\ÝYÙ\\˜][HYØZ[œÝ“XHKKŒK‚‚•HØ[šH\›™\ÜÈÜÝÜ˜[™ÛWÜÝ]WÜ›Ý[™š\Ø[ˆÜ˜[™ÛKœœ×J‹‹ÜÜ˜ËÜ˜[™ÛKœœÊB˜ÚXÚÜÈ›ÝÛÛ™\œÚ[ÛœÈ™]ÙY[ˆ›Ý\ˆ˜]]™HÛÜ™È[™Ìˆ\Ù\™]Hž]\Â™›Üˆ\˜š]˜\žHš]]\›œËˆ]ÚXÚÜÈÛÜ™Ü™\ˆÙ\\˜][Kˆ\ÈÛÝ™\œÂœÙ\šX[^˜][Û‹X]š[™ÈÈÚ[\ˆÜš]\È[™HÙ[™\˜]ÜˆÙ\]Y[˜ÙHÂHY™™\™[X[\ÝË‚‚•HÈÛÜÝ\™WÙ^[[\ˆ\ÈÚXÚÙY›Üˆ[[œÚYÛ™YXš]œÛÝÛÝ[È[™Ú[™YÜÈžHÚÜÝÜ™\K˜×JÜÝÜ™\K˜ÊKˆ›ÜˆXB˜[™ÈÛÜÝ\™\È›ÝYÚMHÛÝÈH\›™\ÜÈÚXÚÜÈHØ[YHÛÜÝÈ\Â˜ÛÜÝ\™WØÛÜÝ[ˆÙÝY\ÝÛ^[Ý]œœ×JÝY\ÝÛ^[Ý]œœÊKˆHYÚÈ[˜Ý[Û‚˜ÛÜÝÈ™\›Ëˆ\™Ù\ˆÛÝ[ÈÜˆ[šÛ›ÝÛˆÚ[™È™]\›ˆ™\›È[™HÛÜšÙ\‚˜ÛÛœÝXÝÜˆ™Z™XÝÈ[Kˆ[ØØ]Üˆ™]šY\È[™Y™][YH\™H\ÝYœÙ\\˜][K‚‚–ÚÜÝÜ™\K˜×JÜÝÜ™\K˜ÊH\Ù\ÈÐ“PÈÈÛÛ\\™HÈœ˜[YH˜[Y][Û‚˜YØZ[œÝ[ˆ[™\[™[[Y\šXÈÜXÚYšXØ][Ûˆ›Üˆ\˜š]˜\žHÚYÛ™YYÜË›[™ÝË˜[Y\È[™[™[™È™\Ú^™HQË[™[ˆ[œÚYÛ™YÚ^™HÙZ[[™Ë‚H[™[™È˜[œØXÝ[ÛˆXØÙ\ÈÛ›H]ÈÝÛˆÛÛ[Z]Üˆ›Û˜XÚËˆ[Ù[HÙX\˜Ú\Â˜[™][š]X[^˜][Ûˆ™\]Z\™HH›Û›™YØ]]™H™XYQˆ›Üˆ]™\žH]›[™Ý[™š\œÝ[X\šÙ\ˆÙ™œÙ]]ÜÝY™š^XØÙ\È^XÝHBÛËXž]HÜ[œÈ]š]ˆH™Yš^[™ÝY™š^^ÛYH›ÝX\šÙ\‚˜ž]\È[™X]™H›ÛÛH›ÜˆHÙ\\˜]ÜœÈÛˆZ]\ˆÚYHÙˆH[œÙ\Y™Y˜][ˆ\È\ÜÝ[Y\ÈHØ[\ˆ›Ý[™Hš\œÝX\šÙ\ˆ[ˆHÝX›B˜ÛÜH[™Ù\È›Ý›Ý™HY[[ÜžH[ØØ][ÛˆÜˆ[š\›Û›Y[ÛÚÝ\‚HÝXÚÈ™\Ù]Y\ˆHÙ[‹XÛÜÙHÜˆXœ˜\žHÛÜÙHØ\œšY\ÈH›Û›™YØ]]™B™XYQ[™[ˆ[\H^[ØYˆHØ[YHÐ“PÈ\›™\ÜÈ[˜ÛY\ÈBœ›ÙXÝ[ÛˆÜ™\Ù]Ü\˜][Û—J‹‹ØËZÜÝÜ™\Ù]ÜÝXÚËš[˜ÊKˆ]ÚXÚÜÂ›Ü™\š[™ÈÙˆÛÛ[X][ÛˆØ[˜Ù[][Ûˆ[™ÝXÚÈ™\Ú^™KÛX\š[™ÂHØ[˜XÚÈ[™˜\ÙH[Z]Ë[™H™\Ý[[™ÈØ\XÚ]KˆÚ][‚™^\Ý[™È˜XÚÚ[™È›ØÚÈH[ØØ]ÜˆØ[ˆ™Y\ÙK™\Ú^™H[ˆXÙHÜ‚›[Ý™HÈH™]ÈY™\ÜËˆ™Y\Ø[™\Ù\™\È›ÝÚ[\ˆ[™Ø\XÚ]K‚”ÝXØÙ\ÜÈÛÛ[Z]ÈHM‹Xž]H˜\ÙH[ØØ][Û‹ˆH[ØØ]Üˆ[™˜ÛÛ[X][ÛˆØ[˜Ù[][Ûˆ\™H[Ù[YØ[Ë‚H™YÚ[‹\™\Ý[™\]Y\Ý˜Ø\œšY\ÈÛ™HXš]™XYÛÜ™ˆ]È™\Ý[]\Ý^ÙYYH[›[™BŒLXž]H›ØÚÈ[™X]™H›ÛÛH›ÜˆH\›Z[˜]Üˆ[™\ˆH^[ØY˜ÙZ[[™ËˆÚ[ˆHÙZ[[™Èš]ÈHÚYÛ™YXš]ÛÜ™H[š]X[˜]^[X\žHØ\XÚ]H\È^XÝHH\™Ù\ˆÙˆMLÍˆ[™H™\Ý[[™Ýœ\ÈÛ™KˆHÛÈY™™\ˆÜ\˜][ÛœÂ˜Ø\œžH›È^[ØY[™\ÙH^XÝHH\[™[™š[š\ÚÙ[XÝÜœËˆB™š^Y[]\˜[[™š[K[Ü\˜][Ûˆ™\]Y\ÝÈ]™H\Ý[˜ÝYÜÈ[™^[ØY›[™ÝËˆ[ˆXØÙ\Y›Ü™ZYÛˆÜš]H\ÈH™YØ]X›H[™H[™š]ÈÛ™B˜ÛY[™XÙZ]™H›ØÚËÛÈ›È˜Z[[™È^[ØYØ[ˆ™HZ\ÝZÙ[ˆ›ÜˆB›™\ÝYTH™\ÜÛœÙKˆHÜ™\HÚXÚÙ\—J‹‹ÜØÜš\ËÚÜÝ\™\Y\ËœJH™YÙ[™\˜]\ÈBšXY\ˆœ›ÛHH\Ý\ØÜš[Z[˜[È[™ÚXÚÜÈ›ÜˆÛÛ\Ú[ÛœËZ\ÜÚ[™Â™\Ü]Ú[šY\È[™Ý[HXY\œËˆ\È]šY[˜ÙHÛÝ™\œÈXY\ˆ›Ý][™Ë‚’]\ÜÝ[Y\ÈÛÛ\]H˜[œÜÜ[™X]™\È^[ØYÛÛ[È[™Ø[˜XÚÂ™Y™™XÝÈÈZ\ˆ™\ÜXÝ]™HÚXÚÜË‚‚–ÚÜÝÜ™XY›Þ˜×JÜÝÜ™XY›Þ˜ÊHÚXÚÜÈHÝÛ™\œÚ\Ü]]X›XØ][Û‚™›Üˆ›ÝÜ™[˜\žH™XYÈ[™Y™™\™Y™\Ý[ËˆYˆÚš[šÚ[™È\È™Y\ÙY›Û›H™\Ù\˜][Ûˆ[ÙHÚ]H™YÚ\Ý\™Y›ÞX^H™]Z[ˆHÛ^[ØY‚•H\›™\ÜÈÚXÚÜÈ]]ÈÜšYÚ[˜[Ú^™H[™Ú[\ˆÝ\š]™H[™BšXY\ˆ\ÈX\šÙY›Üˆ™[X\ÙKˆÛÈ[Ù[YÛÜÙH][\È\Ú[™È›ÜÜ™XY›X]™HHXY\ˆ™YÚ\Ý\™YÚ]›Èž]\ÈÝÛ™YˆØÚY[[™ÈHXÝX[“XHÛÜÙH[™\ˆ\ÈÝ]ÚYH\ÈÚXÚË‚‚–ÚÜÝÚ[œ]œœ×JÜÝÚ[œ]œœÊHÚXÚÜÈ›Ý[™Y™\]Y\ÝË^XÝÛÚØZXY™[˜ÛÙ[™È[™™\H[™ÝÈ›Üˆ]™\žHÚ\™HÛÛ[X[™ˆ]ÈØ[˜XÚ×Ý˜[Y\Øœ›ÛÙˆÚXÚÜÈHÜ™\™Y\™Ý[Y[œ˜[YH›Üˆ^XÚ]Y]ÙËY˜][œÝ™X[\È[™]\˜]ÜˆÛÛ›Û\™Ý[Y[ËˆXXÚXH˜[YH\È[ˆÜ\]YBÚÙ[ˆ™\Ù\™YžHÛÛš[™ËˆH›ÛÙˆ\ÜÝ[Y\ÈÜXÙH›ÜˆÛÈY][Û˜[œÛÝÈ[™H˜[YØ[\ˆÚ[™ˆÛÜÝ\™HÚ\š[™ËX˜È™Z]š[Üˆ[™™\ÝYœÝXÚÈÜ\˜][ÛœÈ\™H^\˜Ú\ÙYžHHÈš^\™KˆH›Û[Ý[Ûˆ›ÛÙ‚˜›Ý[™ÈHÛÜYY™Yš^žHHÛÝ\˜ÙHÛXÙKˆÛ›HHš\œÝÛÛ\]BŒLXž]H›ØÚÈØ[ˆØ\œžHž]\ÈÚ[ˆ[Ýš[™È[ÈH\Ù\™]H›ÞˆXXÚ˜XØÙ\YÜ›ÝÝ™\HX]™\È›ÛÛH›ÜˆH™^›ØÚËˆHÐ“PÈ™\Bš\›™\ÜÈÚXÚÜÈHÛÜœ™\ÜÛ™[™ÈÈœ˜[YH[™ÝÈ[™H›Û‹]Ü˜\[™Â˜Y][ÛˆÙˆXXÚ™XÙZ]™Y›ØÚÈ[™\ˆHÝ[ÈÛÝ[ÛÛ˜XÝˆB˜Y™™\™Y[œ]™\]Y\ÝØ\œšY\È^XÝHÛÈXš]ÛÜ™ÈY[YžZ[™ÂHš[H[™XÝ]™HÛÜ›Ý][™KˆH™\H\›™\ÜÈÚXÚÜÈ]ÚY˜[™™Z™XÝÈHYZÈÜˆ\Ú˜XÚÈ[ˆ\È™\]Y\ÝÛ\ÜËˆHÛÜšÙ\ˆ[™HÈÝX\™[™\[™[HÚXÚÈHš[IÜÈ™YØ]]™H[˜ÛÙ[™È[™››Û›™YØ]]™H™XYQˆ™\\È›Ý™\ÈH[˜ÛÙ\‰ÜÈ[™\œÙH›Üˆ[œ™\™\Ù[X›HQËˆÐ“PÈÚXÚÜÈXÛÙ[™È[™ÚYÛ™Y™YØ][ÛˆÛˆ‚•H˜[œÜÜ]\Ý™\Ù\™HHÛÈ]KY[™X[ˆÛÜ™È[ˆÜ™\‹‚•HÛÝ[\™XY›ÛÙ‚œÚÝÜÈ]H›Û™[\HXØÙ\YÚ[šÈY˜[˜Ù\ÈÚ]Ý]^ÙYY[™ÈBœ™\]Y\ÝY[™Ýˆ›ÜˆXXÚÜš]H™\HHÚXÚÙYÛÜšÙ\ˆXØÙ\ÈÛ›B››Û›™YØ]]™H›ÙÜ™\ÜÈÚ][ˆH™\]Y\ÝYÚ^™H[™H™\™\Ù[X›B˜Ý[][]]™HÛÝ[ˆÝXØÙ\ÜÈ™\]Z\™\ÈHÛÛ\]HÜš]KˆÐ“PÈÚXÚÜÈB˜ÛÜœ™\ÜÛ™[™ÈLXž]HÈ›ØÚÈXØÝ[][]Ü‹[˜ÛY[™ÈÚÜÜš]\Ë‚‘›ÜˆHÛ™Ù\ˆ\™Ý[Y[™\\ÈÚXÚÜÈH[˜ÛÙ\ˆ[™]È[™\œÙHÝ™\‚œ™\™\Ù[X›HÝš[™È[™\È[™[™ÝËˆÐ“PÈÚXÚÜÈHÛË]ÛÜ™œ™\]Y\ÝÙ[[™[™Z™XÝ[Û‹\]X[]HÚ]H]™HÝš[™ÉÜÈ[™Ý˜[™ÛÛ™\œÚ[ÛˆÙˆH›Ý[™YÜš]XÛÝ[ˆHÈš^\™HÚXÚÜÈÚ[™ÛB™\Ü]Ú^\›˜[ÝÜ˜YÙHY[]H[™™Y[˜[ÛÛXÝ[Û‹‚•HÈ[™\Ý[Ù[ÈÚXÚÈ][^\œ››È˜[Y\ÈH›ÝYÚMBœÝ\š]™HH˜Z[\™H™\KˆH™\›È\œ››ÈX\ÈÈÚ\™HÛÙHMˆ[™˜˜XÚÈÈ™\›Ë\Ý[˜Ýœ›ÛHÝXØÙ\ÜÙ[˜[œÜÜ[™œ›ÛHH[œ]˜[ØØ][Û‹Y˜Z[\™HX\šÙ\‹ˆHÈš^\™HÚXÚÜÈÚ[[™XYÙYZÈ[™œ\X[Üš]H˜Z[\™\Ë[˜ÛY[™ÈHÜš]H›ÝYÚHX›\ÚYÝš[™Ë‚•™\\ÈÚXÚÜÈHÚYÛ™Y[™Ý[™Xˆ›YÈ›ÜˆÛÛ™\Yš[\™Ý[Y[Ë‚Ð“PÈÚXÚÜÈHX]Ú[™Èš[™[™È[™H\Ý[˜Ý[\H™]Û[™Hœ˜[YK‚•HÈš^\™HÛÝ™\œÈØ[˜XÚÈÝXÚÈš\ÚXš[]K^\›˜[Ýš[™ÈY™][YK›™\ÝYÛÛXÝ[Û‹ÛÛ™\œÚ[Ûˆ˜Z[\™H[™Ý]]™Y\™XÝ[Û‹‚•HØ[YH™\\Èš[HÚXÚÜÈ[˜ÛÙ[™È[™™XÛÝ™\žHÙˆÝ[™\™œÝ™X[H[™Ü\˜][ÛˆZ\œÈ›ÜˆÜš]\ËY™™\ˆ[Ù\È[™ÙYZÜË™\Ù\š[™ÂœÙYZÈÛÛ[X[™H›ÜˆÝ[ˆ›\ÚˆHÜ™\H\›™\Ü×JÜÝÜ™\K˜ÊHÚXÚÜÂHÝ™X[H[™^[™[ÙH˜[™ÙH\š]™Yœ›ÛHXØÙ\YXY\œËˆB›˜]]™HY™™\ˆ™\]Y\ÝY˜][ÈÈLž]\ËˆHš]]™XÝÜˆ›ÛÙ‚˜ÚXÚÜÈ]ÛÛ™\[™ÈHÝ\YYÚYÛ™YÚ^™HÈ[ˆ[œÚYÛ™YÛÜ™œ™\Ù\™\ÈHÜšYÚ[˜[š]]\›‹[˜ÛY[™È›Üˆ™YØ]]™H\™Ý[Y[ËˆHÐÐ“PÈ\›™\Ü×JÜÝØ›Ý[™Ë˜ÊHÚXÚÜÈÈXÛÙ[™Ë[˜ÛY[™Âœ™Z™XÝ[ÛˆÙˆ]™\žHÝ\ˆÚYÛ™YÛÛ[X[™Ý]ÚYH8 $ÎKˆ\ÙHÚXÚÜÂ˜\ÜÝ[YHÛÜœ™XÝHœ˜[YYY\ÜØYÙ\ËˆXÝX[ÈKÓË™Y\™XÝY\ØÜš\ÜœÂ˜[™H[X™\ˆ\œÙ\ˆ\™HÛÝ™\™YžHHÚ\™YÝ\œÛÜˆ\Ý‚•HØØ[›™\ˆ›ÛÙˆÚXÚÜÈ]™\žH\ÙH[™[œ]ž]HYØZ[œÝ[ˆ[™\[™[Ë[ØØ[H˜[œÚ][ÛˆX›Kˆ›Üˆ\˜š]˜\žHš[š]HÛXÙ\È]\ÝX›\Ú\ÈB˜ÛÛœÝ[YY™Yš^Hš\œÝ[˜ÛÛœÝ[YYž]H[™HŒXž]H[Z]^ÛY[™Â›XY[™ÈÜXÙ\ËˆY™™\™Y[™ÜÝ™XY\œÈ\ÙHHØ[YH˜[œÚ][Û‹‚•H›ÛÙˆ^ÛY\ÈHXœ˜\žIÜÈ[Y\šXÈÛÛ™\œÚ[Ûˆ[™HÜÝ˜[œÜÜ‚•Hš[K[[ÙH›ÛÙˆ™XÛÙÛš^™\È[Y˜][[^XHKH[Ù\È›ÝYÚHš\œÝ•S[™™]\›œÈH^XÝÛ™KHÜˆÛËXž]HXØÙ\ÜÈ™Yš^‚•HÝØÚÈÝ™X[Hš^\™HÛÝ™\œÈXØÙ\Y[™™Z™XÝY^[œÚ[ÛœË‚•\È›ÛÙˆ^ÛY\Èš[\Þ\Ý[H™Z]š[Ü‹‚‚•HÛÜšÙ\—Ü›ÛÛXÙ\›™[[ˆÚÜÝÜÝXÚËœœ×JÜÝÜÝXÚËœœÊH›Ý™\ÈH^XÝ›[Y\šXÈ[\˜[\Ý[˜ÛY[™È[šÛ›ÝÛˆ›Ý[™ËY™\ÜÙ\ÈÝ]ÚYHBÛÜšÙ\ˆ[™XXÚ[™H[Z]ËˆYZ]ÛZ^YØØ[›Ý™\ÈH[^ÜÝ“B˜YZ\ÜÚ[Ûˆ[\ËˆØ[ÈÝ\[™È™[ÝÈ\È›Ý™\]Z\™HHÛÜšÙ\‚™ÝX\™ˆHÜÚ]]™HÈY\ˆØ[ˆ\ÙHH“H[Z]ÙˆŒYˆHÝX\™\ÜÙ\Ë‚•ÛÜšÙ\ˆYZ\ÜÚ[ÛˆÛ\ÜÚYšY\ÈH›Û‹Y[˜Ý[Ûˆ™XÙZ]™\ˆ›ÝYÚH›Ý[™Yœ˜]È×ØØ[ÚZ[ˆ™Y›Ü™H\Z[™ÈHØ[YH[Z]È\È›ÜˆH\™XÝ™[˜Ý[Û‹ˆH›Ú™XÝ[Ûˆ™XYÈ][ÜÝMH™Y\™XÝÈ[™XØÙ\ÈÛ›HBœ™\ÛÛ™Y[˜Ý[ÛˆY[]KˆH˜]]™H[™Ú[HZ\ÜÚ[™È™Y\™XÝÜˆ[‚™^]\ÝYÚZ[ˆÙ\È›ÝÜ˜[HÛÜšÙ\ˆ^[œÚ[Û‹ˆ\]X[™\ÛÛ™Y™[˜Ý[ÛˆY[]Y\ÈÚ]™H\]X[Û\ÜÚYšXØ][ÛœÈ[™\ˆHØ[YH\Ü]ÚX›\È[™ÝXÚÈÛ˜\ÚÝˆHÛÜšÙ\ˆ^[œÚ[ÛˆÝ[™\]Z\™\ÈBœ\ÚXØ[›ÛÛHÝX\™[™HÚY\ˆ[Z]Ý[™\]Z\™\È˜]]™HXY›ÛÛK‚•HÛÝ\˜ÙHÚXÚÙ\ˆ[œÈH˜]ÈÛÚÝ\È[™™Y\™XÝ›Ý[™ˆH›ÛÙ‚ZÙ\ÈHÛÚÝ\][™[˜Ý[ÛˆÛ\ÜÚYšXØ][ÛœÈœ›ÛHH“HÛ˜\ÚÝ‚‚‘\™XÝ[šY\È[ÈÜÝš[™Øš[[™Ýš[™Ë™›Ü›X]Ø[ˆ\ÙBHZ^Y“H[Z]ÛˆH™Y[\™YÛÜšÙ\ˆÚ]˜]]™HXY›ÛÛK‚˜YZ]ØÛÛ™\œÚ[Û˜ÚXÚÜÈ]Y][Û˜[Ø\ÙHÙ\\˜][Hœ›ÛHBœ™XÙZ]™\‹XÚZ[ˆ[Ù[ˆ[\—ØÛÛ™\œÚ[Û—ØØ[˜XÚØXØÛÝ[È›ÜˆB››Û‹^ZY[X›HØ[[ÈHÛÛ™\œÚ[ÛˆY]Ù\ÜÝ[Z[™È›Ý[œ]˜ÛÝ[\œÈ\™H›Ý[™YžHH˜]]™H[Z]ˆHÚXÚÙ\ˆ[œÈHÚ\™ÙB˜[™™\^[Y[[™HÛÛ[[ÛˆÝX\™\ÙYžH›Ý[›ØØ][Ûˆ]Ë‚‚H™Y[˜[XHÛÜÝ\™HØ[ˆ\ÙHH“H[Z]ÙˆYˆH˜]]™H\š\È™[ÝÈŒ[™HÛÜšÙ\ˆÝX\™\ÜÙ\ËˆHÈY\ˆØ[ˆ\ÙH]Ø[YB˜Y][Û˜[“H[Z]]“H\ŒÜˆY\\ˆYˆ]\È™Y[˜[H˜]]™H\\È™[ÝÈŒ[™HXHœ˜[YH\È™\Ù[ˆ™Y[žBœ™\]Z\™\È[Ü™H[ˆÛ™HØ[X˜\ÙH™XÛÜ™[™HÝ\œ™[™XYÝÛš[™ÂH\Ý™XÛÜ™ˆHÙ\\˜]H˜]]™H›ÝXÝYXØ[ÝX\™™Y\Ù\ÈH™]Â™[žHÚ[ˆ[˜Ü™[Y[[™È˜]]™H\ÛÝ[™XXÚŒ]™[ˆÚ[ˆ“B™\™[XZ[œÈ]˜Z[X›KˆHÚXÚÙ\ˆ[œÈH[[YH[Z]Ù[XÝ[Û‹˜›Ý\ÝX\™Ë™Y[žH™YXØ]H[™™XY›Ý[™È[™Ù™‹ˆB–ÐÐ“PÈ\›™\Ü×JÜÝØ›Ý[™Ë˜ÊHÙ\\˜][HÚXÚÜÈHË\ÚYH[\˜[˜\š]Y]XÈ[™›ÝÛÜšÙ\ˆÚ^™\Ë‚•H›ÛÙˆ\ÜÝ[Y\ÈH™XY›Ý[™ÈY[YžHHXÝX[ÛÜšÙ\ˆÝXÚËHX\šÙ\ˆY™\ÜÈ™[Û™ÜÈÈHXÝ]™Hœ˜[YK[™HÝXÚÈÜ›ÝÜÂÝØ\™HÝÙ\ˆ›Ý[™ˆHZPˆ™\ÚÛ\È[ˆYZ\ÜÚ[ÛˆÛXÞK‚•H›ÛÙˆÙ\È›Ý›Ý[™Ù[™\˜]Yœ˜[YHÚ^™\ËÛY[ÈÝXÚÈ\ÙHÜ‚œ\ÚXØ[XY›ÛÛH\š[™È]\ˆØ[˜XÚÜËÛÚÜÈÜˆ[Ú[™[™Ë‚‚–ÚÜÝÜÝXÚËœœ×JÜÝÜÝXÚËœœÊHÚXÚÜÈ^XÚ]ÈTHÝXÚÈ™\]Y\ÝÂ˜YØZ[œÝHÛ™K[Z[[Û‹\ÛÝ[Z][˜ÛY[™ÈHš]˜]H[˜Ý[Û‚œÜÚ][Û‹KpåÈÜ›ÝÝ[™ž]HXØÛÝ[[™È›Üˆš]™H[Y\™Ù[˜ÞHÛÝË‚•HÛÝ\˜ÙKXÚXÚÙY™\Ù\™WÜÝXÚØ›ÙH][\È™\Ù\˜][Ûˆ^XÝB™›Üˆ˜[Y™\]Y\ÝËˆ˜Z[\™H™]\›œÈ™\›ËˆH™]\›ˆÙˆÛ™Hš]ÈB˜Ý\œ™[Ø\XÚ]H[™H\™Ù\ˆ™\HÛÝ™\œÈH[\™H™\]Y\ÝÚ][‚H[Z]ˆH[Ù[YZ]ÈØ\XÚ]Y\ÈÝÛˆÈHŒHÛÝÈYžH™\Ù][™˜XœÝ˜XÝÈÝÜ˜YÙH[ØØ][Ûˆ\È[ˆ\˜š]˜\žHÝXØÙ\ÜÈÜˆ˜Z[\™Kˆ]™Ù\È›Ý\ÜÝ[YHHÈ[ØØ]ÜˆØ[ˆÛÛ[Z]H›ÜÜÙYÜ›ÝÝ‚˜™XYÜ™Yš^ØØ[œÈÝ]Ý[™[™ÈØ[È˜XÚÝØ\™ËˆHÛÜ[˜\šX[™^ÛY\ÈH™\]Y\ÝY™XYœ›ÛHHÝY™š^[™XYHš\Ú]YˆBœ™]\›™Y™Yš^™[Û™ÜÈÈ]È[ÜÝ™XÙ[Ø[Üˆ\È™\›ÈYˆXœÙ[‚•\È\ÜÝ[Y\ÈH˜[[˜ÙYÙ\]Y[˜ÙHÙˆÝXØÙ\ÜÙ[\Ú\È[™ÜËˆHÂ˜Ø[˜XÚÈ\Ý™\Ù\™\ÈÜÚ][ÛœÈ›ÝYÚH\™[Ú[HHÙXÛÛ™™XY\ÈXÝ]™H[™ÛÛ\\™\ÈHXÝX[[ØØ][Ûˆ]™YH\Ë‚‘›ÜˆH˜[Y\™XÝØ[[\—Ø[™Ü™\Ù\™XÛÛ\ÜÙ\ÈHØ[\ˆ™Yš^Ú]HØ[YH™\Ù\˜][Û‹ˆH˜Z[[™È\œ›Üˆ[™\ˆ\È™[[Ý™Yœ›ÛBHÚ\™Hœ˜[YH[™H[˜Ý[ÛˆÛÝÝ^\È™[ÝÈHš\ÚX›H\™Ý[Y[Ë‚•HÚXÚÈ\ÜÝ[Y\ÈHÙ[Y›Ü›YYØ[\ˆ™Yš^[™H\™XÝØ[Ú]Ý]˜HÝ\Ü[™Y[\›YYX]Hœ˜[YKˆHÈÚš[šÈ\›™\ÜÈÙ\\˜][HÚXÚÜÂ]H›ÜÜÙYÚš[šÈ™\Ù\™\ÈHÝ\œ™[Ü[™™\Ù\™YÜÚ][ÛœË‚•HÚXÚÙYØ[˜XÚ×Ý\™Ù][˜ÛY\ÈH[˜Ý[Ûˆ[™Hš]˜]B˜˜\ÙHÛÝ[ˆHÈØ[˜XÚÉÜÈŒ\ÛÝZ[š[][Kˆ\]X[]HØ]\Ù\ÈÜ›ÝÝ˜™[ÝÈHÝXÚÈ[Z]ˆ[ˆ\XÝ[\ˆH™\Ù]›ÛÝÙYžHH›ËX\™Ý[Y[™[žHÜ›ÝÜÈœ›ÛHŒHÈÌHÛÝË[™Nš\ÚX›H\™Ý[Y[ÈÜ›ÝÈHœ™\Ú\ÛÝÝXÚÈÈŒˆ\™XÝÙ[žX\š]™\È\È›Ý[™\žHœ›ÛHB™\™XÝØ[Ú\™H^[Ý]ˆ™Z™XÝYÙ[žX™XÛÛœÝXÝÈH[™[\™Y˜˜\ÙK\™Ý[Y[È[™Y[[ÜžH\œ›ÜˆÚ[ˆHœ™\Ú™\Ý[YHØ[››ÝÜ›ÝË‚•H\ÝÈÛÝ™\ˆ\™XÝ[™™\Ý[YYØ[˜XÚÜÈÚ][™Ú]Ý]Bœ™Yš^[™[ØØ][Ûˆ™Y\Ø[ˆ\ÈÙ\È›ÝÛÝ[Y[ˆ™YÚ\Ý\‚™œ˜[Y\ÈÜˆ™\šYžHH›Ü™ZYÛˆ[ØØ]Ü‹‚•HÚXÚÙY™\Ý[YYÜ™Yš^Y]ÙÛÝ[ÈHÜ›X[[˜Ý[ÛˆÛÝ˜[™™K\™\Ý[YH\™Ý[Y[È™[ÝÈHØ[˜XÚËˆ™\Ý[YYØØ[\Ú\ÈBœ™\Ý[ÛˆHØ[\ˆÝXÚËš[™È]]™[ˆÝ™\ˆ[ˆÛ\ˆ[žH›ÜˆBœØ[YH™XYÛÛ\]\ÈH^XÝ™\ÝYÜ›ÝÝ›Ý[™\žH[™™\ÝÜ™\ÂHÛÝXÚËˆ]ÈØ[\ˆ]\Ý›ÝšYHH˜[YÚ\™HØ[[™˜[[˜ÙY›™\ÝY™\]Y\ÝË‚•HØ[YHš[HÚXÚÜÈH^XÝ]X›H™Yš^Ø[Ý[][ÛˆÚ\™YžHÈ™]\›‚˜[™ZY[ˆHÙ\]Y[˜ÙH›ÛÙˆ™[]\ÈHØ]™Y™Yš^ÈH™\Ý[YY˜\™Ý[Y[È[™Û™KX˜\ÙY™\Ý[ÛÝËˆHÈÛÚÈ\Ý™[[Ý™\ÈBœ™XÙZ]™\‰ÜÈY]]X›H[™[œÈÛÛXÝ[Ûˆ\š[™ÈØ[˜XÚÈ[žK[‚˜ÚXÚÜÈœ˜[YHY[]Y\ÈXÜ›ÜÜÈÝ\Ü[œÚ[Û‹ÛÛ[X][Ûˆ[™™]\›‹‚’][ÛÈ[œÜXÝÈ\™Ý[Y[[™™\Ý[ÛÝÈ›ÝYÚXWÙÙ]ØØ[‚•H›ÙXÝ[ÛˆÙ[œÝ\ÈÝ\ÈÚ]Û™HY˜][ÝXÚÈ\ˆ]™H™XY[™›Û™HÝ]H›ØÚÈ\ˆÚ[ˆ™\XÚ[™ÈHY˜][ÛÜÝÚ][ˆ\›Ý™Y˜Ø\XÚ]H™\Ù\™\ÈHÝ[H[™]È›Ý[™[˜ÛY[™ÈÛˆÚš[šËˆÙ[œÝ\Øœ›Ý™\ÈH™\Ý[[™ÈÝ[›Üˆ[žHÜ™\š[™ÈÙˆ[š\]YHÝ™\œšY\Ë]™[‚Ú[ˆÛÛYH™XYQÈ]™HYYˆXXÚ]™HÝ™\œšYH™\XÙ\È^XÝHÛ™B™Y˜][ˆ\È\ÜÝ[Y\ÈH]™KRQÛ˜\ÚÝ[™Y[X™\œÚ\\ÝÈYÜ™YK™XXÚÛÛ[Z]YÝXÚÈÚ^™H\È][ÜÝ
+PV
+ÈJH0åÈMˆž]\È[™˜]]™Bœ™XÛÜ™Ú\™Ù\Èš]H›Û›™YØ]]™HÚYÛ™YÚ\™H˜[YKˆH›Ú™XÝ[Û‚šÙY\ÈHÝXÚÈ[™™XÛÜ™Ú\™Ù\ÈÙ\\˜]HXÜ›ÜÜÈÝXÚÈ™\XÙ[Y[‚–ÚÜÝÙœ˜[Y\Ë˜×JÜÝÙœ˜[Y\Ë˜ÊHÚXÚÜÈHXÝX[Úš[šÈ›Ý][™HÚ]\ÈÚ^™XÛÜ™Ë[˜ÛY[™È]™\žHÜÜÚX›HXÝ]™H™Yš^ˆ]ÚXÚÜÂÚXÚ™XÛÜ™ÈÝ\š]™KH™\ÜYÚ^™H[™Ú[™ÛH™[X\Ù\ËˆBœ›ÙXÝ[Ûˆ™XÛÝ™\žH[\ˆÙY\ÈH[\™H\ÝÛˆÝXØÙ\ÜÈÜˆZY[[ˆ[œÈ\ÈÝÙY\ÛˆH›ÝXÝY\œ›Ü‹ˆHÛÝ\˜ÙHÝX\™[˜ÚÜœÂHÞ[˜Ú›Û›Ý\È™]\›ˆ[™H\œ›ÜˆÛÛ[X][Ûˆ]ËˆHØ[YBš\›™\ÜÈ\ÜÙ\ÈXXÚÝ\š]š[™È\ÝÈH›ÙXÝ[Ûˆ™\Ù\˜][Ûˆ›Ý][™BÚ]ÝXØÙ\ÜÈÜˆ™Y\Ø[ÙˆZ]\ˆ[ØØ][Û‹ˆ]ÚXÚÜÈ\ÝÜ™\‹B™^XÝÚ\™ÙH[˜ÛY[™È[žH\X[Z\‹[™™]\ÙHÙˆ^\Ý[™ÈÜ\™\Ë˜\ÜÝ[Z[™ÈH˜[YXÞXÛXÈ\Ý[™[ˆ[ØØ]Üˆ]™]\›œÈ›Ü›X[K‚‘XXÚ™XÛÜ™[ˆH]™H™Yš^X^H™H^XÝ][™ËÝ\Ü[™YÚ]B˜ÛÛ[X][ÛˆÜˆ[[™[™ÈH™]\›ˆÜˆ˜Z[\™KˆH\Ýš\›™\ÜÈ™\Ù\™\ÈH^XÝ[™\ˆ[™ÚYÛ™Y[™HÙˆXXÚÝ\š]›Ü‚™›Üˆ]™\žHZ\ˆÙˆ\šÚ[™È[™™][[ÛˆX\ÚÜËˆÈ]›ÚYH™\ÝY\ÝÙX\˜Ú\ˆÞ[X›ÛXÂœ™XÛÜ™ÚXÚ×ÛÝÛ™\˜Ù\\˜][H›Ý™\ÈH[™Ù™ˆ›Üˆ]™\žHÜÚ]]™Bš[™Kˆ\šÚ[™ÈHX]Ú[™ÈXY[™ÛX\š[™ÈH\\[™ÈØÛÜHÚ]™\ÂH™YØ]]™H[™H[™[[™\ˆ\ÙYžHHÝÙY\ˆ[œ\šÚ[™È\ÂœÝ]H™[X\Ù\È^XÝH]XYÚ]ÜˆÚ]Ý]H[šÙYÝXØÙ\ÜÛÜ‹‚•H˜]]™HX]š^[ÛÈ[œ\šÜÈ]™\žHÝ\Ü[™YÝ\š]›Üˆ[ˆXÙK˜ÛX\œÈ[™]Z[™YX\šÙ\œÈ[™ÚXÚÜÈ]Û›HXÝ]™H[™\œÈ™[XZ[ˆ\ÞK‚H\\ˆÚXÚÈ\Ù\ÈÛÈÜ™\™YÜÚ]]™H[™\È[™\Ý[˜ÝØ[˜XÚÈØÛÜ\Ë‚’]™\šYšY\È]™\Ý[Z[™ÈHÚ[™\Ù\™\È]È\™[[™Ø[˜Ù[[™Â›™]Ù\ˆÛÛ[X][ÛœÈÙY\ÈHÚXÚÜÚ[[]™Kˆ]ÚXÚÜÈHØ]™Yœ^[ØY[™Ù[XÝ[ÛˆÙˆHÙ\\˜]H™\HY™™\ˆÚ[HÝ\Ü[™Y‚•HÛË\™XÛÜ™ÚXÚÈ[ÛÈ[Ù[ÈÝXØÙ\ÜÚ]™H˜Z[\™\ÈÙˆHÚ[[™š]ÈØ[\‹ˆ™Z]\ˆ˜Z[Y™XÛÜ™Ø[ˆ™HXÜ]Z\™Y\ÈHÛÛ[X][Û‹™]™[ˆXÜ›ÜÜÈØ[˜Ù[][Ûˆ]H[š]X[ÚXÚÜÚ[ˆ™\Ù]XZÙ\È›Ýœ™XÛÜ™È™]\ØX›Kˆ™Y›Ü™HHš\œÝÛÜÙHY]Ù™\Ù]œ˜[Y\Ø\ØØ\™Âš[\œ\YÛÛ[X][ÛœÈ[™ÛX\œÈ™]Z[™YX\šÙ\œËˆ]™\Ù\™\ÈB˜˜XÚÚ[™ÈÝXÚÈØ\XÚ]H[[ÛX[\š[š\Ú\ËˆHÈ™YÜ™\ÜÚ[ÛˆÚXÚÜÂH™XÛÜ™Ú\™ÙH[œÚYHHÛÜÙ\ˆÛˆH˜Z[YØ[[™ÛˆHZY[Ú]›ÜˆÚ]Ý]HÛÛ[X][Û‹Ûˆ›ÝHXZ[ˆ™XY[™HÚ[ˆZ[ˆZY[È[™Ü™[˜\žHÈ™]\›œÈ]ØZ][™È[\XÚ]˜ÛÜÙHY]ÙÈ\ÙHHØ[YHX\šÙ\‹ˆHÝ\Ü[™Y™]\›ˆ˜[œÙ™\œÈ]Â›X\šÙ\ˆÈH™^ÛÜÙ\‹ˆÛÛ\][ÛˆÜˆ›ÝXÝY[Ú[™[™È™[X\Ù\ÂHX\šÙ\‹ˆHÚXÚÙ\ˆ[œÈH˜[œÙ™\ˆ[™HØ]™YXYÈ™Yš^™›Üˆ[œ›ÝXÝYÛÛ[X][Ûˆ˜Z[\™\ËˆHÈ\ÝÈÚXÚÈXZ[ˆ[™Ú[™XYÈÚ]Û™HÜˆÛÈ™]\›š[™ÈØ[˜XÚÜÈ[œÚYHH›ÝXÝY˜Ø[ÜˆH\™XÝ™\Ý[YKˆ^H[œÜXÝH\œ›ÜˆÛÝËÜšYÚ[˜[X›BšY[]H[™™XÛÜ™Ú\™Ù\ÈY\ˆÛÛXÝ[Ûˆ[™™\Ù]ˆ™[X\Ú[™ÈB˜ÛÛ\]Y™]\›ˆ™[[Ý™\ÈÛ›HH[›™\›[ÜÝX\šÙ\ˆ[™™Y\Ù\ÈÂœÚÚ\HÝ[XXÝ]™HØ[˜XÚËˆ\È\ÜÝ[Y\È[ˆÜ™\™Y]™H™Yš^[™›Û™H™][[Ûˆ›ÝYšXØ][Ûˆ\ˆY™\œ™Y˜]]™H™XÛÜ™‚ÛÛ›Û˜[œÙ™\œÈ[™Y[ˆ\Ýœ˜[Y\È™[XZ[ˆÝ]ÚYH\ÙH›Ý[™Ë‚•HÐÈÜÝÚXÚÜ×J‹‹ÙØÜËØËZÜÝ›Y
+B˜[ÛÈÛÝ™\ˆHÚ\™YÈÜ›ÝÝ[™[™^\š]Y]XÈÚ]Ð“PÈ[‚–ÚÜÝØ›Ý[™Ë˜×JÜÝØ›Ý[™Ë˜ÊKˆHš[˜[^™\ˆ™\Ù\˜][ÛˆÚXÚÈ\Ù\ÂH›ÙXÝ[ÛˆÝXÚÈ\™Ù]›Üˆ\˜š]˜\žHÜÜÚ][ÛœÈ[™Ø\XÚ]Y\Â\ÈHZ[[ÛˆÛÝËˆ]ÚXÚÜÈH^XÝ\ÛÝ›Ý[™\žKHØ\˜[™Hž]HÛÛ™\œÚ[Û‹ˆH™\H\›™\ÜÈÚXÚÜÈH™\]Y\ÝÚ\K‚[ØØ][Ûˆ˜Z[\™KY™\œ™Y^XÝ][Ûˆ[™™]žH\™HY™™\™[X[\ÝË›Ý]ÚYHÜÙH\š]Y]XÈ[™œ˜[Z[™ÈÚXÚÜË‚‚–ÚÜÝÛØYœœ×JÜÝÛØYœœÊHÚXÚÜÈHÚYÛ™Y[™ÝšY[Ë[˜ÛY[™ÂHÛÈLHÙ[[™[È›ÜˆÛÝ\˜ÙH™]\ÙH[™XœÙ[[ÙKˆØYÜÜ]Øœ™Z™XÝÈÝ\ˆ™YØ]]™H˜[Y\ËÝ™\™›ÝÈ[™Ý™\œÚ^™YÝY™š^\ËˆB˜XØÙ\Y›Ý[™\šY\È™XÛÛœÝXÝHÜšYÚ[˜[ž]\Èœ›ÛHHÛÝ\˜ÙK›˜[YH[™[ÙHÛXÙ\Ë[˜ÛY[™È[\HšY[ËˆH^XÝ]X›HXÛÙXœ›Ú™XÝ[ÛˆØ[È\È[\ˆ[™[Ù[È›Ý™XÝÜˆÜ]ÈžHZÚ[™Â˜ž]HÛXÙ\Ëˆ]›Ý™\È^XÝÛÛ[›ÜˆXXÚ™]\›™YšY[[™™\Ý[™ÝZ\Ú\ÈH™\Ù[[\HÝš[™Èœ›ÛHZ]\ˆÛZ]YšY[ˆBœÛÝ\˜ÙHÚXÚÈÝX\™ÈHÜ]Ü™\ˆ[™[X\È˜[˜XÚËˆ[ØØ][Û‚˜[™HÝXœÙ\]Y[XH\œÙ\ˆ\™HÝ]ÚYH\È›ÛÙ‹ˆHÛÜœ™\ÜÛ™[™Â–ÐÐ“PÈ\›™\Ü×JÜÝØ›Ý[™Ë˜ÊHÚXÚÜÈYÙÜ™YØ]HÚ\™H[™ÝÈÛˆHÂœÚYK‚‚˜Üš]\—Ù›YØ›Ý™\È]HZPˆÜš]\ˆ›Ý[™ÙY\È›ÝX\šÙY˜[™[›X\šÙYÙ™œÙ]È[XÝY\ˆ[˜ÛÙ[™È[™X\ÚÚ[™ËˆÚ]™[ˆÜ™\™Y˜›ØÚÈ[™ÈÚ]H˜Z[[™È™\›ÈÛˆXXÚYÙÙY›ØÚË™\^WÛ]\˜[Ø˜ÚXÚÜÈH^XÝÛXÙH›Ý[™Ë[˜ÛY[™È[\HÝš[™ÜÈ[™[X™YYž™\›ÜËˆ]›Ý™\ÈÛ™KX˜\ÙY[œÙ\[ÛˆÜ™\‹›ÈÚYÛ™YÛÝ[\ˆÝ™\™›ÝÂ˜[™HÝXØÙ\ÜÙ[™Yš^ÛˆH˜Z[[™ÈØ[˜XÚËˆ[YÙÙY™\›Ë]ÚY˜›ØÚÜÈ›ÙXÙH›È[œÙ\[Û‹ˆHÚXÚÙ\ˆ[œÈHœ™\Ú\Ýš[™Èœ˜[˜Ú™[™™XÛÜ™[™ËÝ]]›Ý[™\™XÝÜžH™\^H[™ØÜ˜]ÚÜš]K‚‘Ù[™\˜][ÛˆÙˆH˜[Y\™XÝÜžHœ›ÛH[ˆ\˜š]˜\žH›ÝÝ\H[™™Y™™XÝÈ[œÚYHHØ[˜XÚÈ\™HÝ]ÚYH\È›Ú™XÝ[Û‹‚‚ˆÈÈ™YÚ\Ý\ˆ˜[œÚ][ÛˆÚ[][][Û‚‚”[ˆ™\\ÈKXÜ˜]K]\HXˆ™\šYšXØ][Û‹Ü™YÚ\Ý\‹œœØˆHÜ™YÚ\Ý\‚›[Ù[J™YÚ\Ý\‹œœÊH^XÝ]\ÈHÛÜ™Ý™X[HYØZ[œÝH™XÝÜˆÙˆ[™\[™[œ™YÚ\Ý\œÈ[™HÛÛœÝ[ÛÛˆH™Y™\™[˜ÙHÙ[X[XÜÈ\Ù\È[[]]X›BœÙ\]Y[˜Ù\Ëˆ›Üˆ]™\žH[š]X[Ý]H[™š[š]H[œÝXÝ[ÛˆÛÝ[›ÜˆÚXÚH™Y™\™[˜ÙH˜XÙH\ÈYš[™Y^XÝ]XÝXØÙYYÈ[™™]\›œÈHØ[YBœ›ÙÜ˜[HÛÝ[\ˆ[™™YÚ\Ý\ˆÛÛ[ËˆÛÙH[™ÛÛœÝ[È\™H[˜Ú[™ÙY‚•H›ÛÙˆ™[]\ÈXXÚÝ\ÈH[˜Ý[Û˜[\]H[™\Ù\ÈH™[XZ[š[™Â˜XÙH\ÈHÛÜ[˜\šX[ˆ˜XÚÝØ\™œ˜[˜Ú\È\™H[ÝÙYˆHÛÝ[›YX\Ý\™\È\Ü]ÚY[œÝXÝ[ÛœËÛÈHÛÛœÝ[YY[\ˆÛÜ™ÜˆÚÚ\Yš[œÝXÝ[ÛˆÙ\È›ÝÛÝ[\È[›Ý\ˆ\Ü]Ú‚‚•HÚ[][][ÛˆYZ]ÈLÈš[X\žHÜÛÙHYÜÈ[™\ˆ\ÙHÛÛ™][ÛœË‚‚Ÿ˜[Z[HYZ]Y˜[œÚ][ÛœÈŸKKHKKHŸ˜[œÙ™\œÈSÕ‘KÐQKÞ[X›ÛXÈÐQ‹ÐQËÐQÖ›ÛÝÙYžHVPT‘ËÐQSÑKÐQ•QKSÑTÒÒT[™[˜Û\Ú]™HÐQ’S˜[™Ù\ÈŸ[YÙ\ˆ\š]Y]XÈQÕP‹USZ\ˆÛÛœÝ[›Ü›\ËQH[™S“KÚ]ÚYÛ™YXš]Ü˜\[™ÈŸ›ÛÜˆ]š\Ú[ÛˆQU‹QU’ËSÑSÑÈÛˆÚYÛ™Y[YÙ\œÈÚ]›Ûž™\›È]š\ÛÜ‹[˜ÛY[™ÈHZ[š[][H]šYYžH8¢$ŒHŸÝš[™È[™ÝSˆÛˆž]HÝš[™ÜÈÚÜÙH[™ÝÈš][ˆÚYÛ™Yš]ÈŸš]Ü\˜][ÛœÈS‘“Ô‹–Ô‹Z\ˆÛÛœÝ[›Ü›\ËÒÒ‹ÒH[™Ò’H[™““ÕÛˆ[YÙ\œÈŸÛÛ›Û“T“ÕTÕTÕÑU[™Hš[ÚXÚÈ[™˜XÚÝØ\™[\Ùˆ“Ô“ÓÔŸ[YÙ\ˆÛÛ\\š\ÛÛœÈTKKTRËTRKKRKÕH[™ÑRHÚ][YÙ\ˆÜ\˜[™È[™›È›Ø][™È[[YYX]HŸÙ[™\šXÈÛÜÙ]\“Ô”‘TÚ]›È[™[™ÈÛÜÙ\œËš[Üˆ˜[ÙH[ˆJÌÈ[™H“ÔÐS\™Ù]Ÿ[Y\šXÈÛÜÈ“Ô”‘T[™“Ô“ÓÔÚ][YÙ\ˆ[œ]Ë›Ûž™\›ÈÝ\[™˜]Ú[™È\ØX›YŸÛÜÚ[™ÈÈÛˆš[Üˆ˜[ÙH[™ÓÔÑHÚ]Ý][™[™ÈÛÜÙ\œÈÜˆØœÙ\˜X›HÝY™š^[X\Ù\ÈŸ\ÜÙ\[ÛœÈT”““’SÚ[ˆH™YÚ\Ý\ˆ\Èš[‚•H˜XÙH™\]Z\™\È˜[Y[™XÙ\È[™[‹X›Ý[™Èœ˜[˜Ú\™Ù]ËˆÛÛ\\š\ÛÛœÂ˜[™\ÝÈÛÛœÝ[YHHZ\™Y“TÜˆÚÚ\]Ú]›ÝÝXØÙ\ÜÛÜœÈ[ˆ›Ý[™Ë‚š[˜\žH\š]Y]XÈ[™š]Ü\˜][ÛœÈÛÛœÝ[YHH›ÛÝÚ[™ÈSP’S‹SP’S’B›ÜˆSP’S’ÈÛÜ™ˆ›ÜˆHYZ]Y[YÙ\ˆ[œ]ËH[[YH\Ù\ÈBœš[X\žHÜ\˜][Ûˆ[™ÚÚ\È[\ˆ^XÝ][Ûˆ]™[ˆÚ]H[Y\šXÂ›Y]]X›KˆH›ÛÙˆ\ÜÝ[Y\È\È\Ü]ÚXÚ\Ú[Û‹ˆH[Ù[\Ù\Â›Ü\]YHY[]Y\È›Üˆ˜[Y\È]Û›HÛÜY\ÈÜˆ\ÝÈ›Üˆ]‚’][Ù[ÈšYÚ\ÚYÛÝ[ÈžHÜ˜\[™ÈÝX˜XÝ[Ûˆœ›ÛH™\›Ë‚‚“ÐQˆÝÜ™\ÈHXÛÙYÚYÛ™Y[[YYX]HÚ]H\Ý[˜Ý›Ø]YË‚•H[Ù[Ù\È›Ý™\šYžHÛÛ™\œÚ[ÛˆÈQQQHÍMÜˆ[Y\šXÈÜ\˜][ÛœÂ›Ûˆ\ÙHÞ[X›ÛXÈ˜[Y\ËˆSˆ™XYÈHÝ\YYž]H[™ÝÚ]›Âœ›ÛÙˆ]HÚÙ[ˆ[™[™ÝØ[YHœ›ÛH[ˆXÝX[Ýš[™Ëˆ“Ô”‘TœÝØ\ÈHÛÛ›Û[™ÛÜÚ[™ÈÛÝÈ[™[\ÈÈH]\˜]ÜˆØ[‚HØØ[\ˆ˜XÙHÝÜÈ\™KˆHZ^Y˜XÙHØ[ˆ^XÝ]H“ÔÐS[™H›ÛÝÚ[™È“Ô“ÓÔ‚‚•H[Y\šXÈÛÜ˜[œÚ][ÛœÈ\ÙHHØ[YH[YÙ\ˆÙ\›™[È\Â–ÛÛÜËœœ×JÛÜËœœÊKˆ^H™\]Z\™H›ÝH[\\™Ù][™ÛÛ›Ûœ™YÚ\Ý\œÈÈ™H[ˆ›Ý[™ËˆHÛÝ[\ÈÝÜ™Y\ÈÚYÛ™Yš]Ë[ˆ™XY˜\È[œÚYÛ™YÛˆH˜XÚÈYÙKˆHÙ\\˜]H[[XHÚXÚÜÈ\È›Ý[™š\™›Üˆ]™\žHMˆHÐQ’S[[XHÚXÚÜÈ]™\žHÙ[[œÚYH[™Ý]ÚYBH\Ý[˜][Ûˆ[\˜[‚‚•HÛÝ\˜ÙHÚXÚÙ\ˆÛÛ\\™\ÈHÛÛ\]Hœ˜[˜ÚÝ\™Ù]š[Z]]™WÚ[YÙ\˜˜[YÙ\—Ü™[XZ[š[™Ø[YÙ\—Û™^[™ÚY›ÙY\Ëˆ][ÛÈÚXÚÜÂÚ\™H[X™\œËÙ[™HÜ\˜[™Y]Ù›ÙY\ËH]^™\ÜÚ[Ûˆ[™ZYÚ\Ü]Ú\›HÜ›Ý\È[ˆØž]]›Kœœ×J‹‹ÜÜ˜ËØž]]›KœœÊBœÝ\[™È][Ý™KØYKØYËØYÞØY˜[ÙK›\\Ý[™›Ü›ÛÜ‚•\ÙHÚXÚÜÈÛÝ™\ˆHÙ[XÝY^ˆH[Ù[Ý\Y\È]ÈÝÛˆœ˜[YB˜XØÙ\ÜÛÜœÈ[™XÛÙ[™È›ÜˆHYZ]YYÜËˆ]ÜXÚX[^™\È\š]Y]XÂ˜[™ÛÛ\\š\ÛÛˆ\Ü]ÚÈ[YÙ\ˆ[œ]Ëˆ]Ù\È›Ý›Ý™H]B˜[Y]Üˆ\ÝX›\Ú\ÈH˜XÙH™XÛÛ™][ÛœË]Ú\™Y[[YHÙ[Âœ™Yš[™HH™XÝÜˆ™\™\Ù[][Û‹Üˆ]]™\žHÜÛÙH\Ü]Ú\œ›Ü‹šÛÚËÛÛXÝ[ÛˆÜˆÝ\Ü[™YØ[YÜ™Y\ÈÚ]XK‚‚ˆÈÈ\š]Y]XÈ[\ˆÜ\˜[™Â‚–Ù˜[˜XÚËœœ×Jœ˜YÛY[ËÙ˜[˜XÚËœœÊHÚXÚÜÈHÜ\˜[™[ˆ›ÜˆSP’S‹“SP’S’H[™SP’S’ÈÙ\\˜][Hœ›ÛHHš[X\žHÜÛÙHÚ[][][Û‹ˆÚ]™[‚Hœ˜[YH][\ˆ^XÝ][Û‹]ÚXÚÜÈH]™[[™^™YÚ\Ý\‹˜ÛÛœÝ[ÜˆÚYÛ™YZ[[YYX]HÙ[XÝ[Ûˆ[™™Z™XÝ[ÛˆÙˆ[˜[Y]™[Â›ÜˆÝ][Ù‹X›Ý[™È™XYËˆSP’Sˆ[Ø^\È™XYÈ™YÚ\Ý\ˆH[ˆ™YÚ\Ý\ˆ‹œ™YØ\™\ÜÈÙˆËˆSP’S’H[™SP’S’È™]™\œÙHÜ\˜[™ÈÚ[ˆÈ\ÈÙ]‚•H›ÛÙˆ[ÛÈÚXÚÜÈ™\ÝÜ˜][ÛˆÙˆHÜšYÚ[˜[ÚYÛ™YÜ\˜[™Ú[‚QH[˜ÛÙ\ÈÝX˜XÝ[ÛˆÜˆÒ’H[˜ÛÙ\ÈYÚY\ÜÝ[Z[™ÈBœZ\š[™È[™™YØ][ÛˆÛÛ™][ÛœÈÚXÚÙY[‚–Ý˜[Y]Kœœ×J‹‹ÜÜ˜ËÝ˜[Y]KœœÊKˆHÛÝ\˜ÙHÚXÚÙ\ˆÛÛ\\™\ÈHÛÛ\]B˜\š]Y]X×ÛÜ\˜[™ØÙ\›™[H]™[\ÝÜ™\ˆ[™Ù™œÙ]Ú]Øž]]›Kœœ×J‹‹ÜÜ˜ËØž]]›KœœÊK\ÈB›Ü\˜]Ü‹]Ë[Y]ÙX\[™È[™Ü\˜[™š[Üš]H[ˆÛY]Kœœ×J‹‹ÜÜ˜ËÛY]KœœÊK‚‚–Ú\ÜÝYYœœ×Jœ˜YÛY[ËÚ\ÜÝYYœœÊH[œÈH™YÚ\Ý\‹[[YYX]H[™[™^Y™[Z]\œÈ[™\ÜÙ\ÈZ\ˆÙXÛÛ™ÛÜ™ÈÙ[XÝÛY]Ùˆ]›Ý™\ÂœÙ[XÝ[Ûˆ›Üˆ]™\žH[Z]Y]™[[™\˜š]˜\žHÝ\œ™[Ü\˜[™Ëš[˜ÛY[™ÈY\ˆÛÚÈÜš]\ËˆHÝ][Y[ÛÝ™\œÈÜšYÚ[˜[\™Ý[Y[›Ü™\ˆ[™[[YYX]\È]™[ˆÚ[ˆHš[X\žHÜÛÙH\Ù\È™YØ][Û‹‚’]\ÜÝ[Y\È]^XÝ][Ûˆ™XXÚ\ÈH[\‹‚‚˜Ù[XÝÛY]ÙÛÛ\ÜÙ\ÈÜÙH™XÛÛœÝXÝYÜ\˜[™ÈÚ]˜]ÈÛÚÝ\[‚Hš[™[™ÈÜš]HÙËˆX›HY]]X›\È\ÙH[™]šYX[ÛÝË[X™\œÂœÚ\™HHÛÝ[™Ü\]YHÚÙ[œÈ\™HÝ[™›Üˆ[˜Ý[ÛœËˆHš\œÝ››Û‹[š[šY[Ú[œË]™[ˆ˜[ÙKˆ[][™ÈHYšY[™]™X[ÈBœšYÚY]Ù[›\ÜÈHY]]X›H\ÈÚ\™Y[ˆÚXÚØ\ÙH›Ý\™B˜XœÙ[ˆ\È\ÜÝ[Y\È[ˆXØÝ\˜]HY]]X›HÛ˜\ÚÝ[™[\›™Y]™[šÙ^\È[ˆ[[YHÜ™\ˆY\ˆ[žHÛÚÈÜš]\Ëˆ\ÚXØ[ÛÚÝ\[\‚œÙ[XÝ[Û‹ÛÚÈ^XÝ][Û‹Ø[Xš[]KXYÛ›ÜÝXÜÈ[™[›ØØ][Û‚œ™[XZ[ˆÜ[‹ˆ›Èš[Z]]™H\š]Y]XÈ\È™]šYYžH\È[Ù[‚‚ˆÈÈÛÛ[X][Ûˆ[]™\žB‚–ØÛÛ[X][Û‹œœ×Jœ˜YÛY[ËØÛÛ[X][Û‹œœÊH[œÈ[™\ˆ›ÝËœœØ‚•HÛÝ\˜ÙHÚXÚÙ\ˆÛÛ\\™\ÈH\Ý[˜][Û‹]\ÙKÝ\Ü[œÚ[Û‹›Ü\˜][Ûˆ[™Ý\\\Ë\È]]\ÙWÚÛÚØZÙWÙ\Ý[˜][Û˜˜]˜[X]XÛÛ\]X[™XØÙ\ˆH›Ú™XÝ[Ûˆ\Ù\È[™\[™[œ™YÚ\Ý\ˆÙ[ËÚÙ[œÈ›Üˆ[˜[Y\ÈÝ\ˆ[ˆš[[™›ÛÛX[œË[™œÝ]XÈ\œ›ÜˆÝš[™ÜË‚‚•H˜[YYXØ[[Ü™[H™\Ù\™\ÈHØ[YK\™Ý[Y[Ë]™[[™›Y][Y]ÙX™[]Ý\Ü[œÚ[Û‹ˆHÝ\YY™\Ý[™XÝÜˆ\ÈÛÛœÝ[YY›Û˜ÙH[™HÙXÛÛ™[]™\žH˜Z[ÈÚ]Ý]Ú[™Ú[™ÈH›Ú™XÝYÝ]K‚‘\™XÝÛÛ\][Ûˆ[™[]™\žHÙˆHØ[YHÚ[™ÛH˜[YHYÜ™YH›Üˆ]™\žB™\Ý[˜][Û‹[˜ÛY[™ÈÛÛ\\š\ÛÛˆœ˜[˜Ú\ËˆÜ™[˜\žHÛÚÜÈ\ØØ\™Z\ˆ™\Ý[È™Y›Ü™H™]Ú[™ÈH]\ÙYÛÜ™ˆ\š]Y]XÈÛÚÈZY[™›ÛÝÙYžHHÙXÛÛ™Ý\Ü[œÚ[Ûˆ[ˆHY][Y]ÙÛÛœÝ[Y\ÈH[\‚›Û›HÛ˜ÙH[™[]™\œÈ]Èš\œÝ™\Ý[Üˆš[ÈHØ]™Y™YÚ\Ý\‹‚‚‘›ÜˆH˜[Y]YÛÛ\\š\ÛÛˆÚ]KÛÛ\\™WØY\—ØØ[\š]™\È›Ý˜œ˜[˜Ú\™Ù]Èœ›ÛHHY˜XÙ[“T[™Ù[XÝÈÛ™H\Ú[™ÈHš\œÝœ™]\›™Y˜[YH[™HÈš]ˆ[\H™\Ý[ÈÛÝ[\Èš[ˆH›ÛÙ‚˜\Y\ÈHÛÝ\˜ÙKXÚXÚÙY[]™\žH]Ú]›È\Ý[˜][Ûˆ\ÜÝ[\[Û‹‚‚‘›ÜˆÐS™\Ý[YWØØ[\š]™\ÈH™\Ý[\Ý[˜][Ûˆœ›ÛHH[™Ë‚H˜]]™HRSÐSÚ]HX]Ú[™ÈÜ[ˆ‘UT“ˆ\Ù\ÈH™\›È™\Ý[ÛÝ[œ™YØ\™\ÜÈÙˆH[˜ÛÙYœ˜[YHY\ÝY[ˆHÛÝ\˜ÙKXÚXÚÙY˜˜]]™WÝZ[Ü™]\›˜\ÝÈ]ÛÛ™][Ûˆ]HÜÝY™]ÚËˆ\È\ÂHÛ™HØ\ÙHÚ\™HH›Ú™XÝ[ÛˆÛÛ[Y\È\ÝHZ[Ø[ˆH›ÛÙ‚œ™\Ù\™\ÈHš^Y™Yš^[™[™XÙZ]™Y˜[Y\ÈÙˆ[ˆÜ[ˆ™\Ý[›\Ý[™ÛÛ›™XÝÈHÙÚXØ[ÜÈH™^ÛÛœÝ[Y\‹‚‚•H™\Ý[[Ù[\ÜÝ[Y\È[ˆ[‹]Ú[™ÝÈÝÜ™H[™HÛÜœ™XÝØ]™Y™\Ý[˜][Û‹ˆ™\Ý[™XÝÜœËØ[YH™\ÛÛ][Û‹ÛÚÈÜš]\ËXYÈÝXÚÂš\ÚXš[]K\ÚXØ[Ü[ÝÜ˜YÙK[Ú[™[™È[™ÐÈ\™HÝ]ÚYH\Â[Ü™[K‚‚‘›ÜˆH˜[Y]YÜ[ˆÐSÜˆ˜]]™HRSÐS›ÛÝÙYžHHX]Ú[™Â›Ü[ˆ‘UT“‹Ü[YÜ™]\›˜ÛÛ›™XÝÈHÙ[XÝYËÙÚXØ[Ü˜[™™]\›™Y˜[™ÙHÈHÝÜ˜YÙH›ÛÙˆ[ˆÜ[—Ü™\Ý[ËœœØˆÚ[‚H[˜ÛÛZ[™È\Ýš[ÈH™[XZ[š[™È™YÚ\Ý\œÈ[™™\XÙ\ÈB™[\™HXÝ]™HÜ[H›Ý[™š\™\Ù\™\È[˜[YHY[]Y\Ëš[˜ÛY[™Èš[È[™™\]][ÛœË[™X]™\ÈX\›Y\ˆ™YÚ\Ý\œÈ[XÝ‚•\È\ÜÝ[Y\È\Ú›Ú[ÛÝËH™\™\Ù[X›HÜ™]\ÙH[YÚXš[]B˜[™›È[\™[š[™È]]][Û‹‚‚‘›Üˆ[ˆÜ[ˆÐSÜˆTT‘È™YY[™ÈÐSÜˆRSÐSÜ[YØØ[\Ù\ÈH˜[Y]YÝXØÙ\ÜÛÜˆ[™HÛÛœÝ[Y\‰ÜÈXÛÙYH[™ˆšY[Ë‚’]\š]™\ÈHÝÙ\ˆ›Ý[™ÛˆH›ÙXÙ\ˆ˜\ÙHœ›ÛHHž]XÛÙB˜[Y]Üˆ[™ÛÛœÝ[Y\ÈHÙÚXØ[Ü^XÝHÛ˜ÙKˆ[™\ˆHØ[YB˜YÜ[Ûˆ\ÜÝ[\[ÛœËÛÛXÝØY\—ÜÝÜ™X™XÛÛœÝXÝÈH[˜\™Ý[Y[™XÝÜ‹[˜ÛY[™È[\™[š[™Èš^Y™YÚ\Ý\œÈÚ[ˆB˜ÛÛœÝ[Y\ˆÝ\ÈX\›Y\‹ˆ\È›Ú™XÝÈ™YÚ\Ý\ˆÙ[ÈÈZ\ˆ˜[Y\Â˜[™Ù\È›Ý™\]Z\™HH\XÝ[\ˆ[ØØ][ÛˆÝ˜]YÞH›ÜˆH™\Ý[‚‚‘›ÜˆÚÜ\ˆØØ[\ˆÝ™\Üš]\Ë™XÙZ]™WÜ™Yš^[‚–ÜÙ[XÝ[Û‹œœ×JÙ[XÝ[Û‹œœÊH›Ý™\È]Hš\ÚX›H˜[™ÙH\ÈB›™]ÈÜ\ÈHÜšYÚ[˜[š^Y™Yš^›ÛÝÙYžH^XÝHH™XÙZ]™Y˜[Y\ËˆÛÝÈX›Ý™H]Ü™]Z[ˆZ\ˆÛÛÛ[ËˆH[Ù[˜\ÜÝ[Y\È\Ú›Ú[™YÚ\Ý\œÈ[™H˜[YÛÝ[ÙˆXY[™Èš[Ëˆ]˜ÛÝ™\œÈ›ÝÛÛ\XÝ[™X]\šX[^™YÜ[Y™™\œË‚•H[˜Ø]WÝš\ÚX›X[Ü™[H›ÛÝÜÈH™^ÐS›Ý[™\žKˆ›Üˆ[‚˜\˜š]˜\žHX\›Y\ˆYÚ]Ø]\ˆX\šË™\ÝÜš[™ÈHXYÈšY]È^ÜÙ\ÈBœ™]Z[™Y™Yš^[™š[È›ÝYÚÝ]H\ØØ\™YÝY™š^ˆ][˜ÛY\ÈB˜Ý][œÚYHHÛÛ\™\ÜÙYš[[ˆ[™HÝ]™^[Û™HÝÜ™YZ[‚˜Ø[ØY\—ÝÜš]XÛÛ\ÜÙ\È›Ý™\Ý[È›Üˆ[ˆÜ[ˆÐS›ÛÝÚ[™ÈBœØØ[\ˆÝ™\Üš]KˆH\™Ý[Y[™XÝÜˆ\]X[ÈH[\™[š[™È™YÚ\Ý\œÂ™›ÛÝÙYžHH›ÙXÙ\‰ÜÈ[\™H\ÝˆHØ[\ˆšY]ÈÛÛœÚ\ÝÈÙˆB[ÝXÚY™Yš^ÜÙH\™Ý[Y[È[™š[Y[™ÈÈHÚY\ˆ^[‚’]\ÜÝ[Y\È›ÈÛÚÈ]]][Ûˆ™]ÙY[ˆHÜš]H[™ÐS‚‚–Ø\™Ý[Y[Ëœœ×Jœ˜YÛY[ËØ\™Ý[Y[ËœœÊH™\šYšY\ÈH›ÙXÝ[Û‚˜X˜×Øš]Ø[˜ÛÙ\ˆ›Üˆ]™\žHÙ]™[‹Xš]ÜÛÙH[™[Ü\˜[™ž]\Ëš[˜ÛY[™È›Ý˜[Y\ÈÙˆËˆ]È[Z]Ù›ÜØ\™[Ü™[HÙ[™\˜]\È[™™^XÝ]\È›ÝÛÜ™Ý™X[\ÈÚ]\È[˜ÛÙ\‹ˆHØ[\ˆ\Ù\ÈÐSÜ‚•RSÐSÈ[\ˆH™\ÛÛ™YY[‹]˜\˜\™È[˜Ý[Ûˆ[›š[™ÈTT‘Ô‘T•TT‘È[™‘UT“‹ˆ[ˆÜ™[˜\žHØ[\ˆXØÙ\ÈHÜ[ˆ\Ý[™™]\›œÂš]Ú][žH™XÙY[™È˜[Y\ËˆHZ[Ø[\ˆ˜[œÙ™\œÈÛÛ›Û\™XÝK‚›Ýš^Y[™Ü[ˆ\™Ý[Y[˜[™Ù\ÈÛÛYHœ›ÛHHØ[\‰ÜÈ™YÚ\Ý\œÂ˜[™Ý\œ™[ÜˆY\ˆ[žH™XÙY[™È˜[Y\ËH™\Ý[\È^XÝHB˜\™Ý[Y[ÝY™š^™^[Û™H›Ü›X[\˜[Y]\œËˆHÛÛ\[\ˆ™YÜ™\ÜÚ[Û‚˜Y[—Ý˜\˜\™×Ù›ÜØ\™[™×ÛX]Ú\×Ü›ÛÙ—ÝÛÜ™ØÚXÚÜÈHš]˜]B˜\˜\™ÈÜÚ][Ûˆ[™H[Z]YÐSRSÐS[™‘UT“ˆšY[È›Ü‚™›Ý\ˆÛÛ˜Ü™]HØ[\œËˆHÙ\\˜]Hš[™[™È[Ü™[HÚXÚÜÈš[Y[™Ë[\ÙY™YÚ\Ý\ˆ[š]X[^˜][Ûˆ[™HÜ[Z^™Y˜Z[ˆY\ˆ[Ýš[™È\™Ý[Y[ËˆHÚXÚÙ\ˆÛÛ\\™\Â˜ÛWÜ™Yš^[™\™Ý[Y[ÙØ\^ÛY[™ÈÛ›HHÜXÚYšXÈÛÜ›ÛÙ‚˜Û]\Ù\ËˆH[Ù[™\]Z\™\È›Ý™\Ý[Ú[™ÝÜÈÈš]Ú]Ý]Ü[Ë‚’]XœÝ˜XÝÈH\ÚXØ[˜Z[‹[˜Ý[ÛˆÛÚÝ\\™Ý[Y[Ø[˜XÚÜË™XYÈš\ÚXš[]KX\Y™™XÝÈ[™ÛÜÝ\™HY[]K‚‚ˆÈÈš^YØ[È[™™]\›œÂ‚•H[›ÚÙWÙš^Y[Ü™[H[ˆÜ™YÚ\Ý\‹œœ×J™YÚ\Ý\‹œœÊHÛÛ\ÜÙ\ÈÛ™BÐSHš[š]H˜XÙH[ˆHLË]YÈœ˜YÛY[[™Û™Hš^Y‘UT“‹‘UT“Œ›Üˆ‘UT“ŒKˆ›ÝÐSÛÝ[È]\Ý™H›Ûž™\›ËˆHÐSÚ]šY[Èˆ[™Âœ\ÜÙ\È^XÝHˆ8¢$ˆH\™Ý[Y[È[™™\]Y\ÝÈÈ8¢$ˆH™\Ý[Ëˆ\Z[™È\Â›[Ù[™\]Z\™\È[ˆ[™XYH™\ÛÛ™YØ[YHÚ]^XÝHˆ8¢$ˆHš^Yœ\˜[Y]\œË[ˆ[™\[™[™X[ØØ]Yœ˜[YH[™›È[™[™ÈÛÜÙB˜XÝ[ÛœËˆH[Ü™[HÚXÚÜÈÛÝ›Ý[™Ëˆ]\È›È›ÝÝ\HY]Y]B™œ›ÛHÚXÚÈ[™™\ˆ\š]Kˆ]ÈØ[YH\È›Û˜\šXYXËˆHš^Y‘UT“‚œ™\]Z\™\ÈˆÜ™X]\ˆ[ˆ™\›È[™È\]X[È™\›Ë]™[ˆ›Üˆ™\›È™\Ý[Ë‚•H˜[Y]Üˆ[œÝXY™\]Z\™\ÈÈ\]X[ÈHš^Y\˜[Y]\ˆÛÝ[œ\ÈÛ™H›ÜˆY[‹X\™Ý[Y[[˜Ý[ÛœËÝ]ÚYH\È[Ü™[Kˆ‘UT“Œ˜[™‘UT“ŒHÈ›Ý\ÙHË‚‚•H^XÝ]X›H[Ù[ÛÜY\È\™Ý[Y[Ë[š]X[^™\ÈH™[XZ[š[™ÈØØ[ÂÈš[[™^XÝ]\ÈHØ[YHœ›ÛHÈ™\›ËˆÛˆ™]\›‹XXÚØ[\ˆÛÝš\ÈÚXÚÙYYØZ[œÝH™\]Y\ÝY™\Ý[\Ý[™H™KXØ[œ˜[YK‚‘^˜H™\Ý[È\™H\ØØ\™YZ\ÜÚ[™È™\Ý[È\™HYYÚ]š[[™XYœÛÝÈX›Ý™HH\™Ý[Y[ÈÝ^HÛX\™Y[›\ÜÈÝ™\Üš][ˆžH™\Ý[Ë‚•HØ[\ˆ™\Ý[Y\È]H™^[œÝXÝ[Û‹ˆÚ[˜ÙHHØ[YHØ[››Ý›ØœÙ\™HØ[\ˆÛÝËH[Ù[ÛÛXš[™\ÈÛX\š[™È[™™\Ý[XÙ[Y[š[ÈÛ™H\ÜËˆHÛÝ\˜ÙHÚXÚÙ\ˆÛÛ\\™\È™\Ý[Ù[™[™Ü]Ü˜[™ÙXÚ]H[[YKˆH›ÛÙˆ^ÛY\È[˜[ZXÈ[˜Ý[Ûˆ™\ÛÛ][Û‹›™\ÝYØ[Ë\˜[YHÚ\š[™ËZY[ËÛÚÜËÐÈ[™Ü[ˆ™\Ý[\ÝË‚‚ˆÈÈÚ\™YÙ[È[™˜]ÈX›HXØÙ\ÜÂ‚–Øš[™[™ÜËœœ×Jœ˜YÛY[ËØš[™[™ÜËœœÊHÚXÚÜÈHÝ˜ZYÚ[[™Hœ˜YÛY[Ú]‘ÑUTSÑUTSÑUP•TÑUP“KÑUKÑU’QSÑS‹ÑUP•T”ÑUP“KÑUH[™ÑU’QSˆ][\H™YÚ\Ý\ˆ[™\˜[YHY™\ÜÙ\ÈØ[‚œ™Y™\ˆÈHØ[YH]]X›HÙ[ˆHXÛÙ\ˆÙ[XÝÈ™YÚ\Ý\œË\˜[Y\Ë˜ÛÛœÝ[È[™ž]H[[YYX]\Èœ›ÛH[œÝXÝ[ÛˆÛÜ™ËˆHÚ[][][Û‚œ™[]\ÈHÛÜÝ™\ˆHÛÜ™ÈÈ™XÝ\œÚ]™HÝ]H\]\ÈÛˆÙ\]Y[˜Ù\Ë‚‚•H˜]ÈX›H[Ù[XØÙ\È[YÙ\ˆ[™[\›™Y^Ù^\ËˆH™]™\œÙBœØØ[ˆÙˆHÜš]HÙÈ[\[Y[È]\Ý]Üš]HÛÚÝ\[˜ÛY[™È[][Û‚˜žH\ÜÚYÛš[™Èš[ˆHÝÜ™H›ÛÝÙYžHHØY›ÝYÚY™™\™[š[™[™ÜÂ™›ÜˆHØ[YHX›H[™Ù^H™]\›œÈHÝÜ™Y˜[YKˆÑSˆØ]™\ÈH˜\ÙB˜™Y›Ü™HÜš][™ÈH™\Ý[Ú]›Ý[œ]È™XY™Y›Ü™HZ]\ˆÜš]K‚•H›ÛÙˆ\ÜÝ[Y\È˜[YY™\ÜÙ\ËÝXØÙ\ÜÙ[[ØØ][ÛœËÝX›HX›BšY[]Y\È[™Ü™[˜\žHÝ›Û™ÈX›\ÈÚ]Ý]Y]]X›\Ëˆ]X]™\ÈB˜XÝX[\Ú[™\œ˜^HÝÜ˜YÙKÙ^HÛÛ™\œÚ[Û‹ÛÛXÝÜˆ[™ÛÚÜÈÜ[‹‚‘›Üˆ˜[Y]Yž]XÛÙKHÙ^HÛÛœÝ[È[ˆÑUP•TÑU’QSÑS‹”ÑU’QS[™ÑUP•T]\Ý™Hž]HÝš[™ÜÈÙˆ][ÜÝž]\Ë\Âœ™\]Z\™YžHÝ˜[Y]Kœœ×J‹‹ÜÜ˜ËÝ˜[Y]KœœÊKˆH[Ù[Y[YšY\ÂœÝš[™ÜÈžHÚÙ[œÈZ\™YÚ][™ÝËˆ]Ù\È›Ý[™›Ü˜ÙH][Z]›Üˆ™\šYžH[\›š[™Ë‚‚ˆÈÈÛÜÝ\™HØ\\™\È[™Y[ˆ\™Ý[Y[Â‚–ØØ\\™Kœœ×Jœ˜YÛY[ËØØ\\™KœœÊHÚXÚÜÈHÙ[Ù[XÝ[ÛˆÛÜÙ‚ÓÔÕT‘KˆXXÚ˜[Y\ØÜš\ÜˆÙ[XÝÈH\™[	ÜÈ™YÚ\Ý\‚›Üˆ[š\š]Y\˜[YHY™\ÜË[ˆ\ØÜš\ÜˆÜ™\‹ˆHÝXœÙ\]Y[Üš]BÈ[žHÙ[Ú[™Ù\ÈHØœÙ\™Y˜[YH]HØ\\™YÜÚ][Ûˆ^XÝB˜\ÈH™XY›ÝYÚ]Y™\ÜÈÛÝ[ˆ\ÈÛÝ™\œÈ\XØ]HØ\\™\Ë‚’[ˆZ^Y˜XÙ\ËÓÔÕT‘HÚXÚÜÈH›ÝÝ\H[™^Z[ÈHY™\ÜÂ™XÝÜˆ[™[ØØ]\ÈHœ™\ÚY[]Hœ›ÛHH[Û›ÝÛšXÈÛÝ[\ˆÚ\™YÚ]X›H[ØØ][Û‹ˆ^\Ý[™ÈY[]Y\È[ˆÙ[Ë\™Ý[Y[ËÛÛœÝ[Â˜[™HX›HÙÈ™XÙYH\ÈÛÝ[\‹ˆHÙ[‹XØ\\™HØœÙ\™\ÈB›™]ÈÛÜÝ\™HY\ˆH\Ý[˜][ÛˆÜš]KˆÚ][[]]X›H\ØÜš\ÜœÂ˜[™Y™\ÜÈX\ÈH[Ù[Ø[ˆ™XÛÛ\]HH™XÝÜˆœ›ÛHH›ÝÝ\K‚ÓÔÑH^ÛY\ÈÝY™š^\È[X\ÙYžH[žH\ØÜš\Ü‹ˆ[›ØØ][Ûˆ\Ù\ÈBœ›ÝÝ\H[™^Û›H›ÜˆØØ[\ˆ›ÙY\È]™]™\ˆ™XYØ\\™YÛÝË‚”\ÚXØ[™YÚ\Ý˜][Û‹™Y™\™[˜ÙHÛÝ[[™ËÐÈ[™\˜š]˜\žHØ[˜XÚÂ›Y™][Y\È™[XZ[ˆÜ[‹‚‚–Ý˜\šXYXËœœ×Jœ˜YÛY[ËÝ˜\šXYXËœœÊH[™\ÈY[ˆ\™Ý[Y[ÈÛ›K‚•TT‘Ô‘T[œÈ][žHÚ]Ý]XÚÚ[™ÈHX›KˆTT‘ÈÚ]ÈÛX\‚˜[™È›Ûž™\›ÈÜš]\ÈÈ8¢$ˆH™\Ý[ÈÝ\[™È]KY[™ÈÚ]š[Ü‚™\ØØ\™[™È^Ù\ÜÈ˜[Y\È[™™\Ù\š[™È]™\žHÝ\ˆÙ[ˆÑUT‘Âœ™\]Z\™\Èˆ\]X[ÈHš^Y\˜[Y]\ˆÛÝ[ˆ]™XYÈ[ˆ[YÙ\ˆÜ‚œÝš[™ÈÙ^Hœ›ÛHÈ™Y›Ü™HÜš][™ÈKˆH[YÙ\ˆØ\ÙH\Ù\ÈÛ™KX˜\ÙYš[™^[™ÈÚ]š[›ÜˆXœÙ[ÜÚ][ÛœËˆH\ÚYÛ˜]YÚ[™ÛKXž]HÚÙ[‚œ™\™\Ù[ÈHÝš[™È˜[™™XYÈHÛÝ[ˆÝ\ˆÝš[™ÜÈZY[š[‚•H›ÛÙˆ\ÜÝ[Y\ÈH˜[Y]Y˜\šXYXÈœ˜[YK[[]]X›HY[ˆ\™Ý[Y[ÂÚÜÙHÛÝ[š]È[ˆHÚYÛ™YXš][YÙ\‹[™ÛÛœÚ\Ý[^ÚÙ[œË‚’]^ÛY\È›Ø]ZÙ^HÛÛ™\œÚ[Û‹Ü[ˆ™\Ý[\ÝÈ[™XÚÙYX›\Ë‚‚ˆÈÈX›HÛÛœÝXÝÜœÂ‚–ØÛÛœÝXÝÜ‹œœ×Jœ˜YÛY[ËØÛÛœÝXÝÜ‹œœÊH^[™ÈH˜]ÈX›H[Ù[‚“‘UÕP“HÛÛœÝ[Y\ÈVPT‘ËÜš]\ÈH™^X›HY[]H[ÈH[™˜Y˜[˜Ù\ÈHY[]HÛÝ[\‹ˆ][ØØ][Û‹[X›HY[]Y\Âœ™\Ù[[ˆÙ[ËÛÛœÝ[ËY[ˆ\™Ý[Y[È[™HÙÈ]\Ý™H™[ÝÂ]ÛÝ[\‹ˆ[™XÝ[ÛˆÝ™\ˆHÙÈ›Ý™\È]™\žHÛÚÝ\ÛˆHœ™\ÚX›HZY[Èš[ˆ^\Ý[™ÈÙÈ[šY\È\™H™\Ù\™Yˆ\ÙHY[]Y\Â˜\™HXœÝ˜XÝ[™[˜Ü™X\ÙH[Û›ÝÛšXØ[KˆH[[YH[ØØ]ÜˆØ[‚œ™]\ÙHHœ™YHÛÝˆ™[][™ÈÝXØÙ\ÜÚ]™HØØÝ\[ÈÙˆ]ÛÝÈ\Ý[˜Ý›[Ù[Y[]Y\È™[XZ[œÈÝ]ÚYHH›ÛÙ‹‚‚”ÑUTÕ™\]Z\™\ÈH›Ûž™\›ÈÚ^Xš]ÛÝ[HX›H[ˆH[™ÝY™šXÚY[œÛÝ\˜ÙH™YÚ\Ý\œËˆH[‹Xš]ÝÈÙ™œÙ]ÛÛXš[™\ÈÚ]VPT‘ÈÚ[‚’È\ÈÙ]ˆH›ÛÙˆÚXÚÜÈ]HÛÜÙˆÜš]\È]ÝXØÙ\ÜÚ]™H[YÙ\‚šÙ^\ÈYÜ™Y\ÈÚ]H™Y™\™[˜ÙHÙËˆHÙ\\˜]H™XY˜XÚÈ[[XHÚXÚÜÂ™]™\žHY™\ÜËˆH\Ý[˜][Ûˆ[\˜[™XYÈJÌHÛØ\™[˜ÛY[™Èš[™›Üˆ[]Y[šY\ËˆÝ\ˆÙ^\È[™Ý\ˆX›\È™]Z[ˆZ\ˆ˜[Y\Ë‚•HÛÝ\˜ÙHÚXÚÙ\ˆÛÛ\\™\È˜˜˜Ø[™HÛÛ\]H\ÝÚÙ^Xš[\ˆÚ]\Ý‚‚•\È[Ù[\ÜÝ[Y\È˜[Y^[œÚ[ÛˆÛÜ™ËÝXØÙ\ÜÙ[™\Ù\˜][ÛœËœ™\™\Ù[X›HÚ^™\È[™›ÈØœÙ\˜X›HØ[˜XÚÜËˆ]ÛZ]ÈH[ØØ]Ü‹š\Ú[™\œ˜^HÚ^š[™ËØ\XÚ]HÚ[™Ù\Ë˜Z[\™H]ËÐËÙXZÈX›\Â˜[™Ü[ˆÑUTÕ[œ]Ë‚‚ˆÈÈZ^Y™YÚ\Ý\ˆ[™š[™[™È˜XÙ\Â‚–Ú[\›X]™Kœœ×Jœ˜YÛY[ËÚ[\›X]™KœœÊHÛÛ\ÜÙ\ÈZYÚ^XÝ]X›BœÝ\[˜Ý[ÛœÈ[ˆHØ[YH™\\È[š]ˆ[žHš[š]H˜XÙHØ[ˆ[\›X]™BLÈ™YÚ\Ý\ˆYÜËLHš[™[™ÈYÜË™YHY[ˆ\™Ý[Y[YÜËÛÂ˜ÛÛœÝXÝÜˆYÜËÓÔÕT‘KÓÓÐU›Ý\ˆ^XÝ\š]Y]XÈYÜÈ[™ÛÈÛÛ[Z[™Â˜Ø[YÜË›ÝšYYXXÚ^XÝ]YÝ\YY]È]Èœ˜YÛY[	ÜÂœ™XÛÛ™][ÛœËˆHÚ[™ÛH›ÙÜ˜[HÛÝ[\ˆ›ÛÝÜÂHXÝX[œ˜[˜Ú[™ÚÚ\XÚ\Ú[ÛœÈÙˆH[Ù[ˆH™YÚ\Ý\ˆÚ[™ÝÂ›]\ÝØØÝ\H\Ý[˜ÝÛÛœÙXÝ]]™HÙ[ÈÝ\[™È]™\›Ëˆ\˜[Y\ÈØ[‚˜[X\ÈÜÙHÙ[ÈÜˆÛ™H[›Ý\‹[˜ÛY[™È[ˆH™[XZ[š[™ÈÙ[Ë‚•H™YÚ\Ý\ˆ[™š[™[™Èœ˜YÛY[È\ÙHHØ[YHÛÛœÝ[Ë‚‚‘›ÜˆÈÛˆš[Üˆ˜[ÙKH[[YHÙ\È›Ý™YÚ\Ý\ˆHÛÜÙ\‹ˆ›Ý•È[™ÓÔÑH\ÜÝ[YH[ˆ[\HÛÜÙ\ˆÝXÚËˆÓÔÑHY][Û˜[H™\]Z\™\Â]›È\˜[YH[ˆH^[Ý]™Y™\ˆÈH™YÚ\Ý\ˆ]ÜˆX›Ý™HKˆB˜ÛÜÙWÜ›Ú™XÝ[Û˜[[XHÛÛ\\™\Èœ™\ÚÛÜY\ÈÙˆ]ÝY™š^Ú]B›Û™YÚ\Ý\ˆÚ[™ÝËˆ]™\žH™XYX›H™YÚ\Ý\ˆÜˆ\˜[YH™]Z[œÈ]Â˜[YK[™H\]X[]H™[][ÛˆÛˆZ\ˆÙ[Y™\ÜÙ\È\È[˜Ú[™ÙY‚•HZ^Y˜XÙHØ[ˆ\™Y›Ü™HÙY\]ÈÛ^[Ý]ˆ\È^ÛY\È^\›˜[›ØœÙ\™\œÈÙˆÙ[Y[]H[™[X\Ù\ÈY[ˆ[ˆÝ\ˆÛÜÝ\™\Ë‚‚•H›ÛÙˆÚXÚÜÈ]Þ[˜Ú›Ûš^š[™ÈHÚ[™ÝÈ™\Ù\™\È[Ù[Â›Ý]ÚYH][™™\ÝÜ™\ÈYÜ™Y[Y[Y\ˆXXÚÝ\ˆ^XÝ][ÛˆZY[Â™^XÝHHÙ[ËX›HÜš]HÙË™^X›HY[]H[™›ÙÜ˜[B˜ÛÝ[\ˆÜXÚYšYYžHBœ™XÝ\œÚ]™H˜[œÚ][ÛˆÛˆ\ÈÛÛ[[ÛˆÝÜ™Kˆ\È\ÈHÚ[][][Ûˆ™]ÙY[‚›[Ù[ËˆH[[YHÙ\È›ÝÛÜHH™YÚ\Ý\ˆÚ[™ÝÈ\ÈØ^KˆBœ›ÛÙˆX]™\ÈH™\™\Ù[][ÛˆÙˆÚ\™Y[[YHÙ[ÈÜ[‹‚‚ˆÈÈÈZ^YØ[È[™^]Â‚–ØØ[Ëœœ×Jœ˜YÛY[ËØØ[ËœœÊH\Ù\ÈHÛÜÝ\™H›ÝÝ\HÜˆÜ\]YHÚÙ[ˆ\È[ˆ[™^š[ÈHš^YÙ]Ùˆ™\ÛÛ™Y›Û˜\šXYXÈ[˜Ý[Ûˆ[\]\ËˆXXÚ[\]H\ÈH™YÚ\Ý\ˆÛÝ[\š]KÛÛœÝ[ËÛÙH[™HY[Ú]™\ÜË‚•HØ[›ÛÙˆZ[ÈHœ™\Ú™YÚ\Ý\ˆÚ[™ÝË^XÝ]\ÈH^\Ý[™ÂLË]YÈØØ[\ˆ[\œ™]\ˆ[™ÚXÚÜÈH™]\›ˆ[œÝXÝ[Ûˆ™XXÚY˜Y\ˆ]X[žHÝ\ËˆHÚ]™\ÜÈÝ\Y\È›È™\Ý[˜[Y\Ë‚‚ÐSZÙ\È¸¢$ŒH\™Ý[Y[Ë\ØØ\™È^Ù\ÜÈ\™Ý[Y[Ëš[ÈZ\ÜÚ[™Âœ\˜[Y]\œÈÚ]š[[™™\]Y\ÝÈø¢$ŒH™\Ý[Ëˆ]ÈÜš]\ÈÜXÚYžHB˜[YHÙˆ]™\žHÙ[[˜ÛY[™ÈÛX\™YXY[\Ü˜\šY\È[ˆHØ[\‚˜[™[ÝXÚYÙ[ÈÝ]ÚYHHÚ[™ÝËˆ“ÔÐS\ÜÙ\ÈJÌH[™JÌËšÙY\ÈJÌˆ[XÝ[™Üš]\ÈÈ™\Ý[ÈÝ\[™È]JÌËˆ›Ý™\]Z\™B™š^Y\ÝËˆHÝXœÙ\]Y[“Ô“ÓÔ\Ù\ÈH™]ÈÛÛ›Û˜[YK‚‚•HÛÛ\]X[Ü™[HÛÛ\ÜÙ\ÈHZ^Y™Yš^Ú]H\›Z[˜[‘UT“‹”‘UT“Œ‘UT“ŒHÜˆRSÐSˆ]ÚXÚÜÈHš[˜[\ÝÙˆ˜[Y\È[™HXØÝ[][]YX›HÜš]HÙÈ[™[ØØ][ÛˆÛÝ[\‹ˆH\™HXBZ[\™Ù]›ÜØ\™ÈH[\™H™\Ý[\ÝÚ]›ÈÛÛ[X][Ûˆ[‚HØ[\‹ˆ\™H\™H›È[™[™ÈÛÜÙ\œËÜ[ˆ™\Ý[\ÝËÛÚÜË›ØœÙ\˜X›H™]\™YÛÝË˜]]™H\™Ù]ÈÜˆÝ\Ü[™YÛÛ[X][ÛœË‚•HØ[YHØ[››Ý[›ÚÙH[›Ý\ˆ[˜Ý[ÛˆÜˆØœÙ\™H]]X›HØ[\‚œÝ]KˆXÝX[ÛÜÝ\™HÛÚÝ\[™\ÚXØ[ÝXÚÈ™]\ÙH™[XZ[ˆÜ[‹‚‚ˆÈÈÈ^XÝ\š]Y]XÂ‚–Û[Y\šXËœœ×Jœ˜YÛY[ËÛ[Y\šXËœœÊHÛÝ™\œÈÕËÕÒËUˆ[™U’Â™›Üˆ[YÙ\ˆ[™[YÜ˜[›Ø]Ü\˜[™È[ˆH[\˜[ø¢$Œ¸ mp¬Ë¸ mp¬×K‚’]ÚXÚÜÈ™YÚ\Ý\ˆ[™ÛÛœÝ[›Ý][™Ë\š]Y]XÈÝY™š^ÛÛœÝ[\[Û‚˜[™H›Ø]YÈÙˆH™\Ý[ˆ]š\Ú[Ûˆ™\]Z\™\È[ˆ^XÝ[YÜ˜[œ][ÝY[[™^ÛY\È]š\Ú[ÛˆžH™\›È[™™YØ]]™H™\›È™\Ý[ËˆB™\šYšYY›ÛÜˆÙ\›™[Ý\Y\ÈH™\›È™[XZ[™\ˆ[™][ÝY[Y[]K‚‘›Üˆ›Û›™YØ]]™H^Û™[ÈH[Ù[›Ý™\È™\X]Y][\XØ][Û‚™\]X[ÈHX][X]XØ[ÝÙ\ˆÚ]]™\žH[\›YYX]H˜[YH[ˆ˜[™ÙK‚•HÛÜœ™\ÜÛ™[˜ÙHÈXXÚ[™HÛÛ™\œÚ[Ûˆ[™X›H›Ý[™[™ÈÛˆ]™ÛXZ[ˆ™[XZ[œÈ[ˆ\ÜÝ[\[Û‹ˆH›ÛÙˆÙ\È›Ý[™H[™^XÝÜ‚››Û‹Yš[š]H™\Ý[Ë‚‚ˆÈÈÈZ^YÛÛ˜Ø][˜][Û‚‚–ÜÝš[™ÜËœœ×Jœ˜YÛY[ËÜÝš[™ÜËœœÊH™YXÙ\ÈÛÈÜˆ[Ü™HÝš[™ÜÈšYÚÈYˆ]›Ú[œÈXÝX[ž]\ËØØ]\ÈH™\Ý[žHH™\šYšYY[™X\‚œÙX\˜Ú›ÝYÚ[ˆ[[]]X›Hž]HÛÛ[™ÚXÚÜÈHž]\È[™[™Ý›Ùˆ]™\žHÝY™š^[ˆHÚ[™ÝËˆ[^\›˜[Ù[È[™HšYÚ[ÜÝ›Ü\˜[™Ý^H[ÝXÚYˆ[œ]ÚÙ[œÈ[™^Z\ˆÛÛ[Ë[˜ÛY[™Â™[X™YY™\›ÜËˆHÛÛ]\ÝÛÛZ[ˆXXÚÝY™š^ˆÈ[Ù[XHÝš[™ÂšY[]K\ÙH[š\]YHÚÙ[œÈ›Üˆ\]X[ÛÛ[È›ÝYÚÝ]H˜XÙK‚•\ÈÙ\È›Ý[Ù[[\›š[™ÈžHH[[YK[ØØ][Ûˆ˜Z[\™\Ë›[Y\šXÈÛÛ™\œÚ[ÛœËZY[[™ÈÜˆ\Ù\‹YYš[™YÛÛ˜Ø][˜][Û‹‚‚ˆÈÈ\Ü]ÚÛÝ™\˜YÙH[™[Z]Â‚“ÙˆHHÝÚ\™HYÜ×J‹‹ÜÜ˜ËÛÜÛÙKœœÊKÍÈØ[ˆÝ\HÛÛ[Z[™Â›Z^Y[[Ù[Ý\[™›Ý\ˆØ[ˆ[™][™\ˆH™\ÝšXÝ[ÛœÈX›Ý™K‚‘›Ý\ˆÝY™š^ÛÜ™ÈØ[ˆÛ›HØØÝ\ˆ\È\Ùˆ[›Ý\ˆÜ\˜][Û‹ˆHÛÝ[\ØÜšX™\ÈH[Ù[ˆÛ›BHÙ[XÝY[[YH›ÙY\È[™\Ü]Ú\›\È\ÝYX›Ý™H\™HÛÛ\\™Y™\™XÝHÚ]Øž]]›Kœœ×J‹‹ÜÜ˜ËØž]]›KœœÊK‚‚ŸÚ\™H[X™\œÈYÜÈ›Ý[™\žHŸKKHKKHKKHŸ¸ $ÍSP’S‹SP’S’KSP’S’È\š]Y]XÈÝY™š^\ÈÛÛœÝ[YYÛˆÝXØÙ\ÜËˆÜ\˜[™™XÛÛœÝXÝ[Ûˆ[™˜]ÈY]ÙÙ[XÝ[Ûˆ\™HÚXÚÙYÙ\\˜][KˆØ[È™[XZ[ˆÜ[ˆŸVPT‘ÈÝY™š^ÛÛœÝ[YYžHÐQÖ‘UÕP“H[™^[™YÑUTÕ‚•H^XÝ]WÛ›ÝÜXÚX[^˜][ÛˆÛÛ›™XÝÈH˜[Y]Y“ÕÚ\™HÛÜ™ÈÛ™H™YÚ\Ý\ˆ\]H[™Û™HÈY˜[˜ÙKˆ]™XYÈHÛÝ\˜ÙH™Y›Ü™B›Ý™\Üš][™ÈH\Ý[˜][ÛˆÚ[ˆH[™ˆÛÚ[˜ÚYKˆHÚXÚÙ\ˆ›ÛÝÜÂH[˜\žH\Ü]Ú[È]È™XYH™\Ý[[˜ÛY[™ÈHš[[Ü‹Y˜[ÙB]™YXØ]H[™H™YÚ\Ý\ˆÜš]KˆHØØ[\ˆ›Ú™XÝ[Ûˆ\ÜÝ[Y\Â™\Ý[˜Ý™YÚ\Ý\ˆ[™XÙ\È]™H\Ý[˜Ý]™HÙ[Ë‚‚•H^XÝ]WÜš[Z]]™WÝ[˜\žXÜXÚX[^˜][Ûˆ\Ù\ÈHØ[YH™XYBœ™YÚ\Ý\ˆ]›Üˆ[YÙ\ˆS“K[YÙ\ˆ““Õ[™ž]K\Ýš[™ÈS‹‚’]ÚXÚÜÈÜ˜\[™È™YØ][Û‹š]Ú\ÙHÛÛ\[Y[[™ž]H[™Ýœ™\ÜXÝ]™[KˆH[™Ý[œ]\È™\™\Ù[X›H\È[ˆMˆXXÚÜ\˜][Û‚œ™XYÈHÜšYÚ[˜[ˆ[™Üš]\ÈÛ›HKÚ]HÛ™K]ÛÜ™ÈY˜[˜ÙK‚•HÚXÚÙ\ˆ[œÈš[Z]]™HÙ[XÝ[Ûˆ[™XXÚ[Y\šXÈÜˆ[™Ý›Ü\˜][Û‹ˆH›Ú™XÝ[Ûˆ\Ù\ÈÝX˜XÝ[Ûˆœ›ÛH™\›È›ÜˆHÝ[™\™›Xœ˜\žIÜÈÜ˜\[™È™YØ][Û‹ˆÝ\ˆÜ\˜[™ÛXZ[œÈ[™Y][Y]Ù™^XÝ][Ûˆ™[XZ[ˆÜ[‹‚‚•H^XÝ]WÚ[YÙ\—Ø\š]Y]XØÜXÚX[^˜][Ûˆ[šÜÈÝXØÙ\ÜÙ[š[YÙ\ˆš[˜\žH[œÝXÝ[ÛœÈÈ™YÚ\Ý\‹ÛÛœÝ[ÜˆÚYÛ™Y[[YYX]B›Ü\˜[™È[™ÚÚ\ÈHZ\™Y\š]Y]XÈ[\‹ˆ]ÚXÚÜÈB™\Ý[˜][Û‹[Û›H\]H[™HÛË]ÛÜ™ÈY˜[˜ÙKˆÛÝ\˜ÙHÚXÚÜÈÛÝ™\‚HYÜÝX˜XÝÛ][\H˜\Ý][™™XYH[YÙ\ˆš]Ú\ÙKÚYœ][ÝY[[™™[XZ[™\ˆ]Ë[˜ÛY[™ÈÒIÜÈ™]™\œÙYÜ\˜[™Ü™\‹‚•H›Ú™XÝ[Ûˆ\ÜÝ[Y\È[YÙ\ˆÜ\˜[™ËH˜[Y]YÝY™š^[™››Ûž™\›È]š\ÛÜœËˆ›Ø]™\Ý[È[™Y][Y]Ù\Ü]Ú™[XZ[ˆÜ[‹‚‚•H^XÝ]WÜ™YÚ\Ý\—ØÛÛ™][Û˜ÜXÚX[^˜][ÛˆÛÛ›™XÝÈ[YÙ\‚˜ÛÛ\\š\ÛÛœÈTKKTRÈ[™H[[YYX]HÛÛ\\š\ÛÛœÈÚ]TÕ˜[™TÕÑUˆH™XYH™\Ý[\ÈÛÛ\\™YYØZ[œÝH[œÝXÝ[Û‰ÜÂ˜ÛÛ™][Ûˆš]ˆHX]ÚZÙ\ÈHZ\™Y“TÚ]Ý][ˆ[™\[™[™\Ü]Ú[™HZ\ÛX]ÚÚÚ\È]ˆÛ›HHX]Ú[™ÈTÕÑUÛÜY\È‚š[ÈKˆÛÝ\˜ÙHÚXÚÜÈ[ˆHÜ\˜[™›Ü›\Ë[YÙ\ˆ[™]œ™YXØ]\ËÛÛ™][ÛˆÛÛ\][Ûˆ[™Z\™Y[\ˆ›Ø]ÛÛ\\š\ÛÛœÂ˜[™ZY[[™ÈY][Y]ÙÛÛ\\š\ÛÛœÈ™[XZ[ˆÝ]ÚYH\È›Ú™XÝ[Û‹‚‚•H^XÝ]WÜ™YÚ\Ý\—ÛØYÜXÚX[^˜][Ûˆ\Ý[™ÝZ\Ú\ÈÚYÛ™Yš[YÙ\ˆ[™›Ø][[YYX]\Ë\™XÝ[™^[™YÛÛÜ\˜[™Ë˜›ÛÛX[ˆØYË[™H[˜Û\Ú]™HÐQ’S˜[™ÙKˆH˜[Y]YÐQÖ˜ÛÛœÝ[Y\È]ÈVPT‘ÈÚ]Ý]\Ü]Ú[™È]ˆSÑTÒÒTÚÚ\È]ÂœZ\™YÐQ•QKˆ[Ý\ˆØY›Ü›\ÈY˜[˜ÙHÛ™HÛÜ™ˆÛÝ\˜ÙHÚXÚÜÂœ[ˆHØY\›\Ë˜[Y]YÛÝÜ[œËÛÛXØÙ\ÜÈ[™VPT‘Â™XÛÙ[™ËˆHØØ[\ˆ›ÛÙˆXœÝ˜XÝÈ]\˜[X]\šX[^˜][Ûˆœ›ÛHBœÛÛ[™™\™\Ù[ÈH^XÝÚYÛ™Y[œ]ÈHÐQˆØ\Ý‚‚•H^XÝ]WÚ[YÙ\—Ù›Ü˜ÜXÚX[^˜][ÛˆÛÛ›™XÝÈ“Ô”‘T[™‘“Ô“ÓÔÈH[YÙ\ˆÛÛ›ÛÙ\›™[Ëˆ“Ô”‘TÝÜ™\ÈHÛÝ[œÝ\[™[š]X[[™^ÜˆÚÚ\È[ˆ[\HÛÜˆ“Ô“ÓÔ™XYÈB˜Ý\œ™[ÛÛ›Û˜[Y\ËÜš]\È˜XÚÈÛ›HHXÜ™[Y[YÛÝ[[™›™^[™^Ú[ˆXÝ]™K[™Ù[XÝÈH[˜ÛÙY˜XÚÈYÙKˆB˜ÚXÚÙ\ˆ[œÈÛÛ™\œÚ[Û‹ÛÝÜ™\‹˜[Y][Ûˆ[™HÝX\™]˜Ø[ˆž\\ÜÈXØÙ[\˜][Û‹ˆ\È›Ú™XÝ[Ûˆ\ÜÝ[Y\È[ˆYZ]Yš[œÝXÝ[Û‹[Z[YÙ\ˆÛÛ›ÛËH›Ûž™\›È[š]X[Ý\[™]‘“Ô”‘TÙ\È›ÝXØÙ[\˜]K›Üˆ^[\HÚ[ˆHYÙ]\ÈÙ]‚‚‘T”““’S™]Ú\ÈÛ™HÛÜ™[™Z]\ˆÛÛ[Y\È›Üˆš[Üˆ˜Z\Ù\ÈB››Û‹[š[XÛ\˜][Ûˆ\œ›ÜˆÚ]Ý]Ú[™Ú[™È[žH™YÚ\Ý\‹ˆÈ™XYÂHÙ[[™˜[YH]H[™\ÜÙ\È›ÝÈÛÜÙH™YÚ\Ý˜][Û‹ˆBœ™YÚ\Ý˜][Ûˆ[Ù[YZ]ÈÛ›H[˜Ü™X\Ú[™ÈÛÜÙHÜÚ][ÛœËÚÚ\Èš[˜[™˜[ÙK™\Ù\™\ÈHÛ\ÝÈÛˆ™Z™XÝ[Û‹[™Ø]™\ÈHØ[YB˜Ù[Y[]HÛˆÝXØÙ\ÜËˆHÚXÚÙ\ˆ›ÛÝÜÈ[[YH˜[Y][Û‹™\Ü]Ú[™H˜]ÈÛÜÙK[Y]ÙØ]KˆXYÛ›ÜÝXÜÈ[™^XÝ][Û‚›ÙˆH]™[X[ÛÜÙ\ˆ™[XZ[ˆÝ]ÚYH\ÈÛXÙK‚‚•HÝÙ\—Ø[™Ù^XÝ]WÜØØ[\˜™Yš[™[Y[\ÜÙ[X›\ÈHÛÛ\[\‰ÜÂœÚ[™ÛHÛÜ™›Üˆš[›ÛÛX[ˆ]\˜[Ë“ÕÙˆHØØ[\ˆ]\˜[Üˆ“Õ›Ùˆ[ˆ[™XYK\™\ÛÛ™YØØ[ˆ]ÚXÚÜÈHPÈšY[È[™[ˆ™YYÂ]ÛÜ™ÈHØ[YH[Ù[Y™YÚ\Ý\ˆ\Ü]ÚˆH™\Ý[\]X[ÂHÛÝ\˜ÙH^™\ÜÚ[Û‰ÜÈ˜[YK]™[ˆÚ[ˆHØØ[[™\Ý[˜][Û‚˜\™HHØ[YH™YÚ\Ý\‹ˆHÚXÚÙ\ˆ[œÈ]\˜[]›Û[™ËØØ[›Ü\˜[™Ù[XÝ[Û‹[œÝXÝ[Ûˆ[Z\ÜÚ[Ûˆ[™HPÈÛÛœÝXÝÜ‹‚•H›Ú™XÝ[ÛˆÝ\Èœ›ÛHHÛÛ\[\‰ÜÈ^™\ÜÚ[ÛˆÛ\ÜÚYšXØ][Û‚˜[™H˜[YÛ™KXž]H™YÚ\Ý\ˆ\ÜÚYÛ›Y[ˆ\œÙ\ˆ[™˜[YH™\ÛÛ][Û‹““ÕÙˆ\˜š]˜\žH^™\ÜÚ[ÛœËÚÜXÚ\˜ÝZ]H[Ü™Ø[ˆÝÙ\š[™Ë[™™ÝX›KS“ÕÛÛ\\š\ÛÛˆ™]Üš][™È™[XZ[ˆÙ\\˜]HØ›YØ][ÛœË‚‚•H[YÙ\ˆ[š]X[^˜][Ûˆ[™[[YYX]HY][Ûˆ™Yš[™[Y[š\œÝ›ÝÙ\œÈ[ˆ[YÙ\ˆ]\˜[ÈÐQH[ˆ]ÈšX\ÙYÚYÛ™Y˜[™ÙKÜˆÂ“ÐQÈÜˆÐQÖ\Ú[™ÈHÝ\YY[\›™Y[™^Ý]ÚYH]˜[™ÙK‚’][ˆÝÙ\œÈY][ÛˆÙˆHÚYÛ™YXž]H]\˜[ÈH™\ÛÛ™Yš[YÙ\ˆØØ[\ÈQHÚ]]ÈSP’S’HÝY™š^[˜ÛY[™ÈHÜšYÚ[˜[›Ü\˜[™[Ü™\ˆ›YËˆH[Ù[^XÝ]\È›Ýœ˜YÛY[ËÚXÚÜÂÜ˜\[™ÈY][Ûˆ[™›Ý™\ÈHÛÛXš[™YÈY˜[˜ÙKˆHÚXÚÙ\‚™›ÛÝÜÈHÛÛ\[\‰ÜÈØYØØ[[™[[YYX]HÙ[XÝ[Ûˆœ˜[˜Ú\Ë‚•H›Ú™XÝ[Ûˆ\ÜÝ[Y\ÈH^™\ÜÚ[ÛˆÝ[\ÈH™\ÛÛ™YØØ[˜]ÝÙ\š[™È[YH[™]H[\›™Y[™^˜[Y\ÈHšYÚ˜ÛÛœÝ[ˆÛÛœÝ[›ÜYØ][Û‹\™ÙKZ[[YYX]H\š]Y]XÂ™˜[˜XÚÜË[™XÝX[Y][Y]Ù^XÝ][Ûˆ™[XZ[ˆÙ\\˜]K‚‚•HØØ[[YÙ\ˆÛÛ™][Ûˆ™Yš[™[Y[›ÛÝÜÈHÛÝ\˜ÙHÛÛ\[\‰ÜÂœš[Üš]Nˆ\ÙHHÚYÛ™YXž]H[[YYX]HÚ[ˆÜÜÚX›KÝ\Ú\ÙH\ÙB˜HÚÜÛÛÜ\˜[™›Üˆ\]X[]HÜˆ[™\]X[]Kˆ]ÚXÚÜÈÝØ\YœÛÝ\˜ÙHÜ\˜[™Ü™\‹H[™\]X[]HÛ\š]Hš][™H]ÚY’“T\ÜXÙ[Y[ˆHÙ[™\˜]YZ\ˆ[\ÈÝ™\ˆH›ÙHÚ[ˆBœÛÝ\˜ÙHÛÛ\\š\ÛÛˆ\È˜[ÙH[™˜[È›ÝYÚÚ[ˆ]\ÈYKÚ]›Âœ™YÚ\Ý\ˆÜš]\ËˆHÚXÚÙ\ˆ›ÛÝÜÈHÛÛ\[\‰ÜÈÛÛ\\š\ÛÛ‹˜ÛÛ™][Û˜[›ÙH[™]Ú[™È]ËˆH™\ÛÛ™YØØ[YØ[[\\™Ù][™X]Ú[™È[\›™Y[™^\™H[œ]ËˆØÜ˜]Ú\™YÚ\Ý\‚™˜[˜XÚÜË›Ø]Ü\˜[™Ë[™Y][Y]ÙÛÛ\\š\ÛÛœÈ\™HÝ]ÚYB\ÈÜ[Z^™YÛXÙK‚‚Ø\\™YØØ[\ˆ\]X[]HØ[ˆ\ÙHÑUTS›ÛÝÙYžHTRÈ›ÜˆBœÚÜÛÛ[™^ˆH[Ù[ÛÝ™\œÈš[›ÛÛX[‹[YÙ\ˆ[™Ýš[™ÂœÛÛÜ\˜[™Ë[™›Ý™\ÈHØ[YH^[Ý][™œ˜[˜Ú[H›Üˆ›Ø]œÛÛÜ\˜[™ÈÚ]™[ˆH™XYH[Y\šXÈ\]X[]H™\Ý[ˆÚYÛ™YXž]Bš[YÙ\œÈ[™[YÜ˜[›Ø]È\ÙHH[[YYX]H˜[Z[K[˜ÛY[™ÈB™›Ø]\Hš][™ÝØ\YÜ\˜[™Ü™\‹ˆH[[YYX]H^XÝ][Û‚›[Ù[\Ù\È[ˆ[YÙ\ˆØ\\™H[™H^XÝ˜[YHÙˆH[˜ÛÙY›Ü\˜[™ˆ›ÝÜ[Z^™Y]ÈÜš]HÛ›HHØ\\™HØÜ˜]ÚÛÝ‚HÛÛ[™^X›Ý™HMHÙ[XÝÈ™YÚ\Ý\ˆÝÙ\š[™ÈÚ[ˆ›È[[YYX]B˜\Y\ËˆHÚXÚÙ\ˆ›ÛÝÜÈÛÛ\[\ˆÙ[XÝ[Ûˆ[™]ÚY[\Ë‚”ÛÛ[\›š[™Ë\]X[]HÙˆ^ÛÛ[ÚÙ[œÈ[™™\ÛÛ™Y\˜[Y\Â˜\™H[œ]ÈÈH™Yš[™[Y[ˆÚYÛ™Y™\›È›ÙXÙYžH[˜\žHZ[\Â˜[™˜S‹\›ÙXÚ[™È]š\Ú[ÛˆÙY\Ü™[˜\žH^™\ÜÚ[Ûˆ]˜[X][Û‹‚ÛÛ\[\ˆ\ÝÈÛÝ™\ˆZ\ˆÛÛ\\š\ÛÛˆ™\Ý[È›ÝYÚž]XÛÙH^XÝ][Û‹‚‚ˆÈÈ\š]Y]XÈ[™[[YH[Ù[Â‚–Ø›ÛÜ‹œœØJ›ÛÜ‹œœÊH™\šYšY\ÈHÚYÛ™Y›ÛÜ—ÜZ\˜Ù\›™[œ›ÛB–ØÜ˜ËÛÜËœœØJ‹‹ÜÜ˜ËÛÜËœœÊHÛˆ]™\žHZ\ˆÙˆM˜[Y\Ëˆ™\›È]š\ÛÜœÂœ™]\›ˆ›Û™XˆHZ[š[][H]šY[™Ú]]š\ÛÜˆ8¢$ŒH™]\›œÈHZ[š[][B˜[™H™\›È™[XZ[™\‹ˆ[ˆ]™\žHÝ\ˆØ\ÙHHÜÝÛÛ™][Ûˆ\Ù\ÈX][X]XØ[š[YÙ\œÈÈÚXÚÈH][ÝY[Y[]KH™[XZ[™\ˆÚYÛˆ[™HÝšXÝ˜›Ý[™Ûˆ]ÈXYÛš]YKˆH›ÛÙˆ\š]™\È[˜Ø][™È]š\Ú[Ûˆœ›ÛH]XÛYX[‚™]š\Ú[Ûˆ[™™\šYšY\ÈHÚYÛ‹[X\ÚÈ\Ý[™]HY\ÝY[š]Ë‚’Ø[šH[™\[™[HÚXÚÜÈH\œ›ÜˆÜ˜\\ˆÛˆHÛX[ÛXZ[ˆ[™]™\žB™]šY[™Ú]]š\ÛÜˆ8¢$ŒK‚‚•H™YÚ\Ý\ˆ[Ù[[\ÜÈ\ÈØ[YHš[Kˆ›Üˆ›Ûž™\›È]š\ÛÜœÈB›[Ù[›Ú™XÝÈH][ÝY[Üˆ™[XZ[™\ˆœ›ÛHH™\šYšYYZ\‹ˆB™›ÛÜˆ›ÛÙˆ[œÈ›ÝÝ[™[Û™H[™[œÚYHH™YÚ\Ý\ˆ[š]ˆÝ[[Z[™Â•™\\ÈÛÝ[ÈXÜ›ÜÜÈ[š]È\™Y›Ü™HÛÝ[È\ÙHÚXÚÜÈÚXÙK‚‚”[ˆ™\\ÈKXÜ˜]K]\HXˆ™\šYšXØ][Û‹Ø›Ü™\‹œœØ›ÜˆHX›H[™ÝœÙX\˜Ú[Ù[ˆ]›Ý™\È]H™]\›™Y[YÙ\ˆ\È™\›ÈÜˆ™\Ù[[™š]ÈÝXØÙ\ÜÛÜˆ\ÈXœÙ[]™[ˆÚ]Û\ËˆHÜšYÚ[˜[›Ü™\˜[[XHZÙ\ÈHZ\ÜÚ[™ÈÙ^H\ÈHÚ]™\ÜË‚•H[\[Y[][Ûˆ›ÛÙˆÜ\œÙWØ›Ü™\˜[œÝXY™\]Z\™\È]B›[X™\ˆÙˆØØÝ\YYÜÚ]]™HÙ^\È›ÝYÚ]™H
+ÈX\È][ÜÝH]™B˜ÛÝ[ˆXXÚÝXØÙ\ÜÙ[ÝÛØ\™›Ø™H™\Ù\™\ÈHÝšXÝYšXÚ]Ù‚›ØØÝ\YYÙ^\ËÛÈHÙX\˜ÚÝÜÈX›Ý™H™\›ËˆHÙXÛÛ™ÛÜ˜\œ›ÝÜÂ˜H™\Ù[[Ü‹^™\›ÈÝÙ\ˆ›Ý[™[™HZ\ÜÚ[™È\\ˆ›Ý[™[[Y˜XÙ[‚•H›ÙHÚXÚÙ\ˆÛÛ\\™\ÈHÚYÛ™YÙX\˜ÚÚ]H\Ý[\ˆ[™˜ÚXÚÜÈ]È˜[˜XÚÈØ[Y\ˆHÛÛYÝ[Ý\ËX\œ˜^HÚÜÝ][™HÝX\™Y[ˆ]\ÜÝ[Y\È˜Z][›Y[X™\œÚ\Û˜\ÚÝËHÛÜœ™XÝ]™HÛÝ[[™›ÛÛH›ÜˆH\\ˆ›Ý[™š[ˆ[ˆMˆHÚÜÝ][™ÛÛ˜Ü™]H\ÚÝÜ˜YÙH\™HÙ\\˜]HØ›YØ][ÛœË‚‚”[ˆ™\\ÈKXÜ˜]K]\HXˆ™\šYšXØ][Û‹ÛÛÜËœœØ›Üˆ[YÙ\ˆ“Ô”‘T‚•H[˜Ü™X\Ú[™È[™XÜ™X\Ú[™È[[X\È›Ý™H]H\Ý˜[YHÙ[XÝYžBH][ÝY[Ý^\È[œÚYHH›Ý[™[™Û™H[Ü™HÝ\Ü›ÜÜÙ\È]ˆZ\‚œ™[Z\Ù\È^ÛYH[\HÛÜÈ[™\ÜÝ[YHH›Ý[™Y[Z]ˆH^XÝ]X›B˜[YÙ\—Ü™[XZ[š[™ØÛÛ˜XÝ[ÛÈÛÝ™\œÈ[\H˜[™Ù\È[™[ÚYÛ™Y™[™Ú[ÈÚ][žH›Ûž™\›ÈÚYÛ™YÝ\ˆ]\ÝX›\Ú\ÈH]™K[ÛÜš[˜\šX[Ý™\ˆHÝ\œ™[[™^ÚYÛ™YÝ\›Ý[™Y›Ý[™[™[œÚYÛ™Yœ™[XZ[š[™ÈÛÝ[ˆH[YÙ\—Û™^˜[œÚ][Ûˆ™\Ù\™\È][˜\šX[˜[™ÝšXÝHXÜ™X\Ù\ÈH™\ÚYX[ÛÝ[Üˆ\›Z[˜]\È^XÝHÚ[‚H™^[™^ÛÝ[^ÙYYH›Ý[™ˆHX][X]XØ[Ø[™Y]H\ÝH\Ý]\˜][Ûˆ™YY›Ýš][ˆMˆ\ÙH›ÛÙœÈ\ÜÝ[YHÝXØÙ\ÜÙ[›[Y\šXÈÛÛ™\œÚ[Û‹›È^\›˜[Üš]\È[™[XÝÛÝ[\ˆš]ÈXÜ›ÜÜÂœ™YÚ\Ý\ˆ˜[œÙ™\œËˆHØ[šH\›™\ÜÈ[‚˜Ü˜ËÛ[Y\šX×ÛÛÜœœØØ[ÈÛÛ›ÛŽœ™\\™X[™›Üˆ›Û™[\HÛÜË˜ÛÛ›ÛŽ˜Y˜[˜ÙXÛ˜ÙKˆ]ÚXÚÜÈ[ÚYÛ™YXš][™Ú[Z\œÈ›Ü‚œÝ\ÈK8¢$ŒK‹8¢$Œˆ[™HZ[š[][HÚYÛ™Y[YÙ\ˆYØZ[œÝÚY[™Y\š]Y]XË‚’]ÚXÚÜÈH[š]X[ÛÝ[H˜[œÚ][ÛˆXÚ\Ú[Ûˆ[™H™\Ý[[™Âš[™^[™ÛÝ[\‹[˜ÛY[™ÈH˜Z[YY˜[˜ÙKˆ\Ý\ÝÈY][Û˜[B™^\˜Ú\ÙHÝ\ÈË8¢$ŒÈ[™H\™Ù\ÝÚYÛ™Y[YÙ\ˆ]Ù[XÝY[™Ú[Ë˜[™™Z™XÝ[ÛˆÙˆH™\›ÈÝ\ˆ\˜š]˜\žHÝ\Ë›Ø][™ÈÛÛ™\œÚ[Û‹XYÂÜš]\È[™™\Ù\˜][ÛˆžHHÛÛ\[\ˆ™[XZ[ˆÝ]ÚYH\È\›™\ÜË‚‚•Hš\Ú][[XHÛÛœÚY\œÈ]™\žHÙ™œÙ]œ›ÛH™\›È›ÝYÚH[š]X[œ™[XZ[š[™ÈÛÝ[ˆHX][X]XØ[[™^š]È[ˆHÚYÛ™Y[\˜[[™H™\ÚYX[ÛÝ[\È^XÝˆH^XÝÜ™\Ý[YX[[XH\Ù\È][\˜[È™XÛÝ™\ˆ\]X[]Hœ›ÛHHÜ˜\[™È™\Ý[Ùˆ™\Ý[YWÚ[™^‚–ÛÛÜÝš\Ú]ËœÛ]—JÛÜÝš\Ú]ËœÛ]ŠHÚXÚÜÈ›ÝX][X]XØ[[\XØ][ÛœÂš[™\[™[K[˜ÛY[™ÈÙ™œÙ]ÈÜ™X]\ˆ[ˆHX^[][HÚYÛ™Y[YÙ\‹‚•H›ÙHÚXÚÙ\ˆ[œÈHÛ]X›\Ú\ÈH™\ÝÜ™Y[™^[™œ™[XZ[š[™ÈÛÝ[ˆ\È™\]Z\™\ÈHÙ[XÝY˜]ÚÈÝ\HHXÝX[œ™\ÚYX[ÛÝ[[™\ÜÝ[Y\È›ÈXYÈY]È™Y›Ü™HHÛ‚‚•H\Ý›Ý\ˆ]Y\šY\ÈÚXÚÈH[X™\ˆÙˆš\Ú]È[™™\ÚYX[ÛÝ[™›Üˆ›Ý˜]ÚÛXÚY\Ëˆ›ÜˆHš^YÛXÞK]™\žH›Û\›Z[˜[˜]Ú˜Y˜[˜Ù\ÈL[Y\Ëˆ›ÜˆH[YÛ™YÛXÞKHš\œÝ\X[˜]Ú™[™È]H™X\™\ÝÛX[\ˆ][\HÙˆL[ˆHÛÈš\Ú]XXÚœ™[XZ[š[™È][\HÝÛˆÈ™\›È^XÝHÛ˜ÙKˆHš[˜[\ÛÛ]Yš\Ú]œ\™›Ü›\È›ÈY][Û˜[ÛˆH\Ý›ÙHÝX\™ÚXÚÜÈ›ÝØÚY[\Ë˜[™Ø[šH\ÝÈH\š]Y]XÈÙˆH›ÙXÝ[Ûˆ[\œËˆ\ÈÙ\È›Ý™\ÝX›\ÚH[Z[™ÈÙˆÛÚÈ[œÝ[][ÛˆžHHÙ\\˜]HÜÝ™XY‚‚”[ˆ™\\ÈKXÜ˜]K]\HXˆ™\šYšXØ][Û‹ÛX\šËœœØ›ÜˆHXœÝ˜XÝX\šÚ[™Â›[Ù[ˆ›Ý[™È›ÜYØ]HÝ›Û™ÈYÙ\Èœ›ÛHX\šÙYØš™XÝÈ[™\[Y\›Û‚˜[Y\ÈÛ›HÚ[ˆ›ÝX›H[™Ù^H\™H]™KˆH›ÛÙœÈ\ÝX›\Ú›[Û›ÝÛšXÚ]K›ÛÝ™\Ù\˜][Û‹ÛÛZ[›Y[[ˆ]™\žHÛÜÙYÝ\\œÙ]Ù‚H›ÛÝÈ[™X\Ý™\ÜÈ]ÛÛ™\™Ù[˜ÙKˆ›Üˆ[žHš[š]H[[Y\˜][ÛˆÛÝ™\š[™Â˜HÛÜÙYX\ÛÛZ[š[™ÈH›ÛÝËXXÚÚ[™Ú[™È›Ý[™ÝšXÝHXÜ™X\Ù\Âš]È[›X\šÙYÜÚ][ÛˆÛÝ[‚•\È›Ý™\ÈÛÛ™\™Ù[˜ÙHÚ][ˆH[[Y\˜][Ûˆ[™Ý]™[ˆÚ]\XØ]BœÜÚ][ÛœË‚‚•H]Y]YH›ÛÙˆ[ˆHØ[YHš[H™\^\È[žHš[š]H^[œÚ[ÛˆÜ™\‚]›ØÙ\ÜÙ\ÈÛ›H™]š[Ý\ÛH]Y]YYØš™XÝËˆXXÚÜ\ØÛÝ™\œÂ›Ü™[˜\žHÝXØÙ\ÜÛÜœË˜[Y\ÈØZ][™ÈÛˆ\ÈÙ^K[™[šY\ÈÚÜÙHÙ^BØ\È[™XYHX\šÙYÚ[ˆZ\ˆX›HØ\È^[™Yˆ\È[˜ÛY\ÈHX›B\ÙY\È]ÈÝÛˆÙ^KˆÚ[ˆHÙ]ÈÙˆ^[™Y[™\ØÛÝ™\™YØš™XÝÂ˜ÛÚ[˜ÚYKH™\Ý[\]X[ÈHš^YÚ[ÙˆH›Ý[™X˜\ÙY[Ù[‚•H^[™Y›ÛÙˆ\Ù\ÈHš[š]HX\œ›ÛHÙ^\ÈÈÙ\]Y[˜Ù\ÈÙˆØZ][™Â˜[Y\Ëˆ™[[Ýš[™ÈHÙ^HØZÙ\È™XÚ\Ù[H]ÈXÚÙ]ˆ\[™[™È[[œ™\ÛÛ™Y[šY\È™\Ù\™\ÈH[™[™È[˜\šX[™YØ\™\ÜÈÙˆÜ™\‚˜[™™\X]Y˜[Y\ËˆH\XØ]HÜXZÙ\È›ÈÚ[™ÙKˆ›Üˆ]™\žH˜Z[™Y™^[œÚ[Ûˆ˜XÙKHÙXÛÛ™\ÜÈ™]\Ù\È›ÝHX\šÙYÙ][™[™[™Â›X\[™™XXÚ\ÈHØ[YHÛÜÝ\™H\ÈHœ™\ÚX\šÈÙYYYÚ][Ü™[˜\žBœ›ÛÝÈ[™[œ™XXÚX›Hš[˜[^˜X›HØš™XÝÈÙÙ]\‹ˆ[ˆ\XÝ[\ˆBœ™\Ý\œ™XÝYÙ^H[ˆH™]š[Ý\ÛHX\šÙY\[Y\›ÛˆX›HÙY\È]È˜[YK‚•HQ“ÈÝ\[Ü™[H™XÛÝ™\œÈH\ØÛÝ™\™YÙ]\ÈH[š[ÛˆÙˆB›X\šÙYÙ][™HÙ\]Y[˜ÙHÙˆ[™[™ÈÝXÚÈ[[Y[ËˆÜ[™ÈH\Ý™[[Y[\[™[™È]ÈØZ][™ÈXÚÙ][™[ˆ]È™XYHÝXØÙ\ÜÛÜœÂš[\[Y[ÈÛ™HXœÝ˜XÝÝ\ˆ[ˆ[\HÝXÚÈ[\Y\ÈH˜Z[™YÝ]K‚‘›Üˆ[žHš[š]H˜XÙHÙˆ\ÙHÝ\ÈÝ\[™ÈÚ]H›ÛÝÙ\]Y[˜ÙB˜[™[™[™ÈÚ][ˆ[\HÝXÚËHX\šÙYÙ]\]X[ÈHÝXš[^™Yœ›Ý[™™\Ý[ˆH˜XÙH™YY›ÝY\XØ]HHÝXÚÈÜˆH›ÛÝË‚•H^XÛÙÜ˜\XÈ˜[šÈÛÝ[È[›X\šÙYÜÚ][ÛœÈ[ˆ[ˆ[[Y\˜][ÛˆÙ‚Hš[š]HX\[ˆÝXÚÈ[™ÝˆHš\œÝš\Ú]XÜ™X\Ù\ÈH›Ü›Y\‚™]™[ˆÚ[ˆ]\Ú\ÈX[žH\XØ]\ËˆH\XØ]HXÜ™X\Ù\ÈH]\‹‚‘Ú]™[ˆš[š]H™XÚ\ÙHÝ™X[\ËH™XÝ\œÚ]™HÛÛœÝXÝ[ÛˆÝ\Y\ÈB™˜Z[™Y˜XÙHÝ\[™Èœ›ÛH›ÛÝËˆ][ÛÈÝ\Y\ÈÛ™HÝ\[™Èœ›ÛBHš[˜[^™\ˆ˜]Ú[™HÛXÚÙ]Ëˆ›Ý[™]HX\ÝÛÜÙYœÝ\\œÙ]ÙˆZ\ˆ™\ÜXÝ]™H›ÛÝÙ]ÈÚ]Ý]HÝ\YY›Ý[™›Ý[™‚•\ÙH™\Ý[È\ÜÝ[YHXØÝ\˜]HYÙH[[Y\˜][Ûˆ›ÜˆXXÚ^[œÚ[Ûˆ[™˜Hš^YÜ˜\ÙˆÝ›Û™È[™\[Y\›ÛˆYÙ\È\š[™ÈH]ÛZXÈ\ÜË‚•H[Ù[Ù\È›Ý›Ý™HH•™YSX\[\[Y[][ÛˆÜˆ[[Y\˜]H›ÛÝË‚‚–Ùš[˜[^˜][Û‹œœ×Jš[˜[^˜][Û‹œœÊHÚXÚÜÈÚ^[[YH›ÙY\ËˆBœÛ˜\ÚÝ\][Ûˆ™\Ù\™\È™YÚ\Ý˜][ÛˆÜ™\ˆ[ˆXXÚÝXœÙ\]Y[˜ÙK‚˜ÛÛXš[™WÙš[˜[^™\œØ™\[™ÈHœ™\Ú˜]ÚÈY™\œ™YQÈ[™[\Y\ÂH]Y]YK[˜ÛY[™ÈHÝØ\Ú[ˆ\™H\È›È™]ÈÛÜšËˆ][\œ]È]^XÝÙ\]Y[˜ÙH˜XÚÈÛˆH\ÞHÜˆ™Y\ÙY\Ü]ÚÚ]Ý]™[Z][™È[ˆ]™[ˆÛ˜ÙH™XYK]š\Ú]ÈÛ\ˆÛÜšÈ[ˆ™]™\œÙH™Y›Ü™Bš\Ú][™ÈHœ™\Ú˜]Ú[ˆ™]™\œÙKˆÛÛXÝØ˜]ÚÛÛ\ÜÙ\È\È˜[œÚ][Û‚Ú]H]™KÙXY\][Û‹ˆ]ÈÚ›Û›ÛÙÚXØ[\ÝÜžHÛÝ™\œÈ[žH[X™\‚›Ùˆ™Y\Ø[Ë[˜ÛY[™È[\H˜]Ú\Ëˆ›Üˆ]™\žH]™[™XXÚYHÙ™œÙ]›ÙˆH˜]Ú\]X[ÈH[X™\ˆÙˆQÈ[ˆX\›Y\ˆ˜]Ú\Ëˆ™\Ù\˜][ÛˆÝ]ÛÛY\Â˜\™H[œ]Ë‚‚˜ÜÝØ]ÛZX×ÜÝ\\Y\ÈH›Ý[™YÝÙY\[ÝØ[˜ÙH[™Ø[˜XÚÂœÙ[XÝ[Ûˆ[ˆÛ™H™\]Y\Ýˆ][Ù[ÈHØ[™Y]H™XÝÜˆžH[™Ý˜\È\ÝX›\ÚYžH™[X\ÙWÛØš™XÝØˆ›Üˆ[žHÜÚ]]™HÛÜšÈ][ÝK˜H™\]Y\ÝZ]\ˆ]\Ù\ÈÜˆÝšXÝHXÜ™X\Ù\È]X\ÝÛ™HÙˆBœ™[XZ[š[™È˜]ÚØ[™Y]H[™Ø[˜XÚÈÛÝ[ËˆHÝšXÝ]\ÙB˜ÛÛ\\š\ÛÛˆ[˜ÛY\ÈHÜšYÚ[˜[ÝÙY\ÛÜšËHÙ[XÝY™\Ù\˜][Û‚›Ý]ÛÛYH[™H[\[™\ÜÈÙˆH™[XZ[š[™ÈØ[™Y]H™XÝÜ‹‚‚˜ØÚY[YÙ\Ü]Ú\Ù\ÈHÜØ[YH›ÙXÝ[ÛˆYÙ][\œ×Jœ˜YÛY[ËÚÜÝØYÙ]œœÊB˜\ÈHÝÙY\›ÛÙ‹ˆ]ÛÛ\ÜÙ\ÈHÛÛ\]YÝY™š^[™ÝÚ]˜\Ü]ÚÜÝY™š^[™HÝšXÝ]\ÙHÛÛ\\š\ÛÛ‹ˆHÝXØÙ\ÜÙ[œ™\Ù\˜][ÛˆÚ][\H\™[˜HÛÜšÈÚYÛ˜[È]\ÙH^XÝHÚ[ˆB˜]˜Z[X›H˜[[˜ÙH^ÙYYÈ[ˆ[Y\ÈHÜšYÚ[˜[]Y]YH[™Ý‚“Ûˆ™Y\Ø[[žHÜÚ]]™H™[XZ[š[™È˜[[˜ÙHÝY™šXÙ\ÈÚ][\HÛÜšË‚‚˜\Ü]ÚÜÝY™š^ÚXÚÜÈH[˜Ü™[Y[[ÜÝ]ˆÛ›HHÝY™š^œÙ[XÝYžHHÛÜšÈ][ÝH\ÈÙ™™\™YÈ][\ˆÛˆ™Y\Ø[B™[\™HÜšYÚ[˜[]Y]YH\È™\ÝÜ™YˆÝ\Ú\ÙHH™Yš^™[XZ[œÈ[™HØ[˜XÚÈÜ™\ˆ\ÈH™]™\œÙHÜ™\ˆÙˆHÙ[XÝYQË[˜ÛY[™ÂH™\Ü]Ø]\Ù\È[žHX\›H^]ˆ\È\ÜÝ[Y\ÈHØ[˜XÚÈÙ\Â››Ý[œ]Y]YHY][Û˜[ÛÜšÈ\š[™ÈHÛXÙK‚‚•Hš[˜[^™\ˆ[Ù[Ý\™\ÜÙ\ÈÛÚÜËš\Ú]ÈH[™[™ÈQÈ[ˆ™]™\œÙB›Ü™\ˆ[™™\ÝÜ™\ÈH[˜ÛÛZ[™È\ÞHÝ]H[™[™[™È\œ›Ü‹ˆ˜Z[\™\Â™[Z]Ø\›š[™È]™[ÈÚ]Ý]ÚÜ[š[™ÈH˜]Úˆ[ˆ^]Ú]Ý]˜ÛÜÚ[™ÈÝÜÈH[Ù[[[YYX][HY\ˆ]ÈÝÛˆ]™[ˆ™\ÜÈ\™Bš[œ]È[™H[Ù[Ù\È›Ý^XÝ]HØ[˜XÚÜËˆ›ÜˆHÝšXÝHÜ™\™YœÝXÚÈÙˆZ\™Y™YÚ\Ý\œÈ[™˜[Y\ËH™\šYšYYÜÜ\˜][Ûˆ[™™˜Z[ˆÛÜ™[[Ý™H^XÝHHÝY™š^]ÜˆX›Ý™HHÓÔÑH™\ÚÛ[‚œ™]™\œÙHÜ™\‹™\Ù\š[™ÈÝÙ\ˆÛÝËˆH[Ù[™\™\Ù[ÈH˜[YB˜žH[ˆÜ\]YHÚÙ[ˆ[™\ÜÝ[Y\ÈXXÚÜÛÛ\]\Ë‚‚•HØ[YH[Ù[\Ù\ÈH›ÙXÝ[ÛˆÝ[™\™ÜÝ™X[X[™Z[—ÜÝ™X[Xœ™YXØ]\ÈÈÚXÚÈ\˜š]˜\žHÚ]ÝÛˆÛ˜\ÚÝËˆ[™\ˆH\ÜÝ[\[Û‚]HØ[›ÛšXØ[’SJˆ[™\ˆ\ÈH˜]]™H™XY\‹™š[š\ÚXXÚ˜XØÙ\Y™XÙZ]™\ˆ›ÛÝÜÈ]È[[YYX]K\™]\›ˆœ˜[˜Úˆ\Ü]ÚÙˆ[‚˜[\ÝXØÙ\ÜÈÛ˜\ÚÝ™\Ù\™\ÈHÛÚÈ›YÈ[™[™[™È\œ›Ü‹Ú]››ÈØ\›š[™ÈÜˆX\›H^]ˆØ[šHÚXÚÜÈH™XÙZ]™\ˆÝX\™È›Üˆ\˜š]˜\žB’QÈ[™Y]]X›H\ÜÚYÛ›Y[Ëˆ\ÈÙ\È›Ý[Ù[HX\ÛÚÝ\œÚYÛ˜[ÈÜˆÜÝØ[˜XÚÜËˆ\ÝÈÛÝ™\ˆZ^YÛ˜\ÚÝËHÛÜYYš[™\ˆ[™\ˆHÜ›Û™ÈY]]X›KÛÚÜÈ[™YÙ]Y^XÝ][Û‹‚‚•ÛÈØ[šH\›™\ÜÙ\È[ˆØÜ˜ËÙØ×ÙYÙ\ËœœØJ‹‹ÜÜ˜ËÙØ×ÙYÙ\ËœœÊHÚXÚÈBœ[[YIÜÈ[žHÛ\ÜÚYšY\ˆÛˆÞ[X›ÛXÈX›HQË›ÝÙXZÛ™\ÜÈ›YÜËšÙ^H]™[™\ÜÈ[™XœÙ[Üˆ™\Ù[Øš™XÝ[™Ú[Ë[™HÛË]Ø^Bš[™^˜[œÛ][Ûˆ™]ÙY[ˆHš[š]HX›KÙ[˜Ý[Ûˆ\™[˜H[™HÝÙY\˜š]X\Ú[ˆ]ÈÚ^™H\È™\™\Ù[X›Kˆ™XYÈ]™H›Èš]X\ÜÚ][Û‹‚•\ÝÈÛÛ\\™HHÛÛXÝÜˆÚ]HÞ[˜Ú›Û›Ý\È™YK[›ÙH™Y™\™[˜ÙB˜ÛÜÝ\™H›Üˆ‹ÛÛXš[˜][ÛœÈÙˆ›ÛÝËÝ›Û™È[šÜËÜ[Û˜[[šY\Â˜[™ÙXZÈ[Ù\ËˆHÝ\Ü[™YÛÜ›Ý][™H\ÝÚXÚÜÈHÙ^H™]Z[™Y[™[ˆÛX\™Y›ÝYÚHÚ\™Y\˜[YKˆ\ÙHÚXÚÜÈÈ›Ý\ÝX›\Ú˜ÛÛ\][™\ÜÈÙˆ›ÛÝ\ØÛÝ™\žH[ˆ\˜š]˜\žH›ÙÜ˜[\Ë‚‚”[ˆ™\\ÈKXÜ˜]K]\HXˆ™\šYšXØ][Û‹ÙÙ[™\˜][ÛœËœœØÈÚXÚÂ˜ÛÛXÝÜŽŽ™š[š\ÚÛX\šØÛˆH›ÙXÝ[ÛˆÛXÞHšY[È[™HÙ[™\šXÂ˜•™YTÙ]ˆÚ]H]Ù[Ù^HÜ™\ˆ[™HÛÝ[\ˆ[˜\šX[H›ÛÙ‚˜ÚXÚÜÈHØ]\˜]YÜ›ÝÝ[™™XÛÝ™\žHÛÛ\\š\ÛÛœËHX[™]ÜžHXZ›Ü‚˜Y\ˆZYÚZ[›ÜœÈ[™H[XÛÛXÝ[Ûˆ™\Ù]ˆH˜[œÚ][Ûˆ[Ù[Â˜ÛÛ™WÙœ›ÛXžH\ÜÚYÛš[™ÈHÛÛ™H[™\ˆÛÛ™H\]X[]Kˆ][šÜÈHÛÙ]ÈHÜ™[˜\žHX\šÈÛ˜\ÚÝšXHØ×ÙÜ˜\Ž[\™Yˆ[ˆX\šËœœØ˜[\™WØY\—Ø]ÛZXØÚÝÜÈ]HZ[›Üˆ™\Ù\™\Èš[ÜˆÛ›ÛÝÈ[™]œ[™[™Èš[˜[^™\œÈØ[››Ý[\ˆ]Û˜\ÚÝˆHÚXÚÙ\ˆ[œÈHÜ™\š[™Â›Ùˆ[\™H[™š[˜[^™\ˆ\ØÛÝ™\žKˆ›ÜˆHÝX›HÝš[™ÈÛÜHš^YÜ˜\Ú]]™\žH™YÚ\Ý\™Yš[˜[^™\ˆ›ÛÝYÚ]™\ÈHØ[YHX\ÝX\šÈÙ]Û‚™Z]\ˆ\ÜËˆÚ]]Ø\™[˜[]H\ÈH˜\ÙKÝX›WØÚXÚÜÚ[™\Ù]Â™X™\Ù\™\ÈHÛÙ][™ØÚY[\ÈHXZ›Üˆ^XÝH]ÛÝ[ZYÚ‚•HÚXÚÙ\ˆ^[™ÈHÛÈ\™Ý[Y[È™XY™Y›Ü™H]]X›H›Üœ›ÝÚ[™ÈB˜ÛÛXÝÜ‹ˆ\ÙH™\Ý[È\ÜÝ[YHH˜\Ý]\ÝX›\ÚYÝXš[]K‚•HÜ˜\[™ÛÛ\\š\ÛÛˆ\ÜÝ[\[ÛœÂœÝ[™\]Z\™HH˜Z][›Ú™XÝ[ÛˆÙˆ[[YHØš™XÝË‚‚”[ˆ™\\ÈKXÜ˜]K]\HXˆ™\šYšXØ][Û‹Øš]X\œœØÈ™\šYžHH^XÝ]X›B˜[žWÙYÙ\Ø[™Ú[Û]™XÛÝ[™Øš™XÝ[\œËˆHš\œÝÚXÚÜÈÙ^H™][[Û‚˜[™˜[YHYZ\ÜÚ[Ûˆ›ÜˆXXÚØš™XÝ˜\šX[YØZ[œÝHÙXZÈ›YÜÈ[™HÝ\YYX\šÙY\Ù]ÛÚÝ\ÛÛ˜XÝˆ]X]™\ÈÛÜœ™XÝ™\ÜÈÙˆB›ÛÚÝ\[™ÝXœÙ\]Y[]Y]YH›ØÙ\ÜÚ[™ÈÈÙ\\˜]HÚXÚÜËˆHÙXÛÛ™˜ÚXÚÜÈÙXZÈ[™Ú[™][[ÛˆYØZ[œÝHÛÚÝ\ÛÛ˜XÝˆH™\šYšYYÛË\\ÙH[Ù[™[[Ý™\È[›X\šÙYÙXZÈ˜[Y\È[ˆ™]š[Ý\ÛH\ØÛÝ™\™YX›\È™Y›Ü™H™\Ý\œ™XÝ[Û‹ˆ]\ˆ\ØÛÝ™\šY\È\ÙHHš[˜[X\šÈ›Ü‚˜›ÝÙ^\È[™˜[Y\Ëˆ\È\Ý[™ÝZ\Ú\ÈÚYH]H™]Z[™Y›ÝYÚBœ™\Ý\œ™XÝYÙXZÈÙ^Hœ›ÛHHÙXZÈ˜[YHÛX\™YžHHš\œÝX\šË‚‘›Üˆ™\™\Ù[X›H\™[˜HÚ^™\È[™˜[YQËH[\œÈ™\Ù\™HXXÚÛÝ[™›Û‹]™XYØš™XÝÛˆH›Ý[™š\‚•X›\È™XÙYH[˜Ý[ÛœË\Ý[˜ÝØš™XÝÈ™]™\ˆÚ\™HHÛÝ[™™XYÂ˜\™H^ÛYYˆHÚXÚÙ\ˆÛÛ\\™\ÈHØš™XÝ[™\™Ù]˜\šX[È[™[š]™BšÙ\›™[›ÙY\ÈÚ]H[[YKˆHšYÙ\›™[ÙXZ×Û[ÙXÙX\˜Ú\Â™›ÜˆÙ^H[™˜[YH›YÜÈÛ›H™Y›Ü™HHš\œÝ•Sž]Kˆ[[Y\˜]X˜ÛÛ\ÜÙ\È\È\œÙ\ˆ[™[žWÙYÙ\ØÝ™\ˆXXÚš[š]HÙ\]Y[˜ÙHÙ‚™[šY\Ë™\Ù\š[™ÈH™XYHÜ™\ˆ[™HÜ™\™YÝ™X[HÙˆY™\œ™YšÙ^KÝ˜[YHZ\œË[˜ÛY[™È\XØ]\ËˆHÚXÚÙ\ˆÛÛ\\™\Èœ›ÛWÚÙ^X˜[™œ›ÛWÝ˜[YX›ÙY\ÈÚ]\Ý[™ÚXÚÜÈ›Ý[[HYš[š][ÛœÈY\‚™\˜\Ú[™È[›[™HØØ[\ˆ^[ØYËˆ\Ù\™]HÚ\™\ÈHX›H\™[˜HÚ[B™[˜Ý[Ûˆ[™™XYQÈÙY\Z\ˆYÜËˆX›WÙYÙ\Øš[\œÈš[˜\œ˜^H[™Ü\œÙHÛÝÈ[™ÚXÚÜÈHYÙHÜ™\ˆYØZ[œÝ^[œÚ[ÛˆÙ‚HÛÛXš[™YÙ\]Y[˜ÙKˆHÛÛ\XÝY[]H˜[™ÙHÛÛšX]\È›ÈYÙ\Âš[ˆ[žHÙXZÈ[ÙKˆYÙWÛY[X™\œÚ\ÚXÚÜÈH™XYH[™Y™\œ™Yœ›Ú™XÝ[ÛœÈÙ\\˜][HYØZ[œÝÝ›Û™ÈYÙ\È[™\[Y\›ÛœËˆHZ\ˆ\Â™Y™\œ™Y^XÝHÚ[ˆ]ÈÙ^HØ\È™]š[Ý\ÛH[›X\šÙY[™Y™™\œÈœ›ÛBH^[™YX›Kˆ[™[™×Ü›Ú™XÝ[Û˜\ÜÚYÛœÈ\Ú›Ú[[YÙ\‚šY[]Y\ÈÈX›K[˜Ý[Ûˆ[™™XYØš™XÝËˆ]\ØÚ\™Ù\ÈBœÚ\™YÜ[™[™Ë[\Ý™YXØ]WJœ˜YÛY[ËÙØ×ÙÜ˜\œœÊH\ÙYžB˜X\šËœœØ›ÜˆH[˜ÛÙYZ\œË\ÜÝ[Z[™ÈHX›x &\ÈÙXZËYYÙH›ÝÂ›X]Ú\È]È[šY\Ëˆ™XYWÜ›Ú™XÝ[Û˜ÛÛ\\™\ÈH™XYHÝ™X[HÚ]HÝ]ÛÚ[™È™YXØ]H\ÙYžHØZÙX[˜ÛY[™ÈH[˜ÛÛ™][Û˜[›Y]]X›HYÙH[™[[YYX]HÙ^\ËˆH[[Y\˜][Û˜[Ü™[H›Ý™\ÂHÚ\™Y™XÚ\ÙXÛÛ™][Ûˆ›Üˆ[žH[[]]X›H›ÝÜÈ\ØÜšXš[™ÈÜÙBœÝ›Û™È[™ÙXZÈ™[][ÛœËˆ]ÛÛœÝXÝÈHÙ^Hš]Èœ›ÛHH]›Ûš[™Â›X\šÈÙ][™HÝ\œ™[Øš™XÝˆH^XÝ]X›H[Ù[ØØ[—ÝX›XZÙ\È[š]X[^™Y\œ˜^H[™Ü\œÙHÛÝË[ÙHž]\È[™HÛXÙHÙ‚œ™]š[Ý\ÛHX\šÙYØš™XÝËˆ]š[\œÈÛ\Ë™XÛÛ\]\È[Ù^Hš]Ëš[˜ÛY[™ÈÙ[‹ZÙ^\Ë[™ÚXÚÜÈ›ÝÝ]ÛÚ[™Ø[™[œ]Y]Y\Ø›ÜˆBœ™\Ý[ˆ]ÈÚ\™YØ×ÙÜ˜\ŽœØØ[˜ÜÝÛÛ™][Ûˆ\ÈHš\œÝ]š\Ú]œ™[Z\ÙHÙˆÜÜØØ[˜[ˆX\šËœœØˆH[˜ÛÙ[™È›ÛÙœÈ™]Z[ˆB›Y]]X›H™Yš^[™HÜ™\ˆ[™][\XÚ]HÙˆ›ÝØš™XÝÝ™X[\Ë‚H[™X\ˆØØ[ˆ™\™\Ù[ÈX\šÙY\Ù]Y[X™\œÚ\ˆ\È\ÜÝ[Y\ÂHÝ\YY›ÝÈ\ØÜšX™\ÈH™[]˜[X\YÙ\È[™]HÛXÙ\Â›X]ÚH]™H[[YHÝ]K‚‚•H^XÝ]X›H[Ù[ÈØØ[—Ù[˜Ý[Û˜[™ØØ[—Ý™XY\ÝX›\ÚHØ[YB˜Ø×ÙÜ˜\ŽœØØ[˜ÛÛ˜XÝÚ]Ý]Y™\œ™YYÙ\Ëˆ^H›Ú™XÝØš™XÝœ™Y™\™[˜Ù\È[ˆÜ™\ˆœ›ÛHÝ\YYÛÝËˆ[˜Ý[ÛœÈš\Ú]HÜ˜\\‚™XYØ[˜XÚÈÛÝËž]XÛÙH\˜[Y\È[™ÛÜÝ\™HØØ[Ëˆ™XYÂš\Ú]Y\ˆ˜[Y\Ë[ˆH˜Z[Y[˜Ý[ÛˆY[]Y\È[™Y™\œ™YÂ™œ˜[Y\ÈÛ›H›ÜˆH˜Z[YØ[˜XÚø &\ÈÝÛˆ™XY[ˆ\Ý[™XYÈ˜[Y\Ëˆ^Hš\Ú]H[žH[˜Ý[Ûˆ›ÜˆH™]Â™XYÜˆH\œ›Üˆ[™XÝ]˜][Ûˆ˜[Y\È›ÜˆH˜Z[YÛ™KˆÝ\Ü[™Y™XYÈš\Ú]XÝ]˜][Ûˆ˜[Y\ÈÚ]Ý][ˆ\œ›Üˆ™Yš^ˆHÛÝ\˜ÙB˜ÚXÚÙ\ˆ[œÈ\ÙH\Ü]ÚÚ]\È[™›Ýœ˜[YHš\Ú]ÜœËˆ˜XÙWÜÝXÚØ˜ÛÛœÝXÝÈHXÝ]˜][ÛˆÙ\]Y[˜ÙH[ˆÜ™\‹[˜ÛY[™ÈÝÛ™\‹™YÚ\Ý\œË™\™XÝØ\\™\Ë˜\˜\™ÜËÛÜÙ\œËTHÛÝÈ[™›ÝXÝYš[™\œËˆ[ˆÝÛ™YXHœ˜[YH˜XÙ\È]ÈÝÛ™\ˆ[™ÚÚ\ÈHœ˜[YIÜÈØ]™Y˜Ø\\™HÛXÙKˆ[ˆ[›ÝÛ™Yœ˜[YHš\Ú]ÈH[\™HÛXÙKˆHÝÛ™\ˆÝ\Y\ÂHÝ\œ™[Ø\\™\È›ÝYÚ]È[˜Ý[Ûˆ›ÝËˆ\È\ÜÝ[Y\ÈHÝ\YYÛXÙ\È™\™\Ù[XXÚ›Üœ›ÝÙYœÛÝ]˜]™\œØ[[YH[™HÜ˜\›ÝÜÈ\ØÜšX™HÜÙHÛÝË‚‚˜™XYÙXYØÛÛœÝXÝÈHXYÈÜ[ÛˆÙˆ›Ý˜XÙ\ËˆXÝ]™B™[˜Ý[ÛœÈ™XÙYHH›ÝXÝY›ÛÝËˆÛˆH\šÙY™XYH[˜Ý[ÛœÂ˜ÛÛYH\ÝˆH›ÝXÝY›ÛÝÈ[˜ÛYHHÜ[Û˜[ÛÚÈ[™Ù™‹œÝYÙYÜ\˜[™È[ˆÜ™\ˆXÜ›ÜÜÈ[\ËÜšYÚ[˜[Y[ˆ\™Ý[Y[œ™Yš^\È[™Hš[™[™ÜÈÙˆØ[[™Ø[ˆHœ˜[YH˜]™\œØ[ÝÜÂ˜]HÚÜ\ˆÙˆH[˜Ý[Ûˆ[™š[™[™È›ÝÜËˆ\È\Ù\ÈHÝ\YY˜Û\ÜÚYšXØ][ÛˆÙˆ›ÝXÝY[˜Ý[ÛœÈ[™Û˜\ÚÝÈÙˆ›Üœ›ÝÙYÙ[Ë‚•HÛÝ\˜ÙHÝX\™ÚXÚÜÈHÚ\™Yš\Ú]Üˆ[™›ÝØ[[™ÈÚ]\Ë‚˜XÝ]™WÙXY×Û]™X[™\šÙYÙXY×Û]™XÚÝÈ]HÛÛXÝX›B˜[YH][žHÝYÙYÜ\˜[™ÜšYÚ[˜[ÛÝÜˆ›ÝXÝYš[™[™È[ˆBš\Ú]Y›ÝÜÈÝ\š]™\ÈÛÛ\]YX\šÚ[™ËˆHXÝ]™H›ÛÙˆ\Ù\ÈBœÛ˜\ÚÝ›ÛÝÙ]ˆH\šÙY›ÛÙˆ™YYÈHX\šÙYÝÛš[™È™XY[™š]ÈÝ›Û™ÈYÙH›ÝË[™\Y\ÈÈXXÚ™XYÝ]K‚˜™\XÙYÛÜ\˜[™›Ý™\È][ˆY]™]Z[œÈH™]ÈØš™XÝ[™˜[ÝÜÈHÛÛ™HÈ™XÛÛYH[›X\šÙYˆ]\ÜÝ[Y\ÈH›ÛÝ\][Û‚š[ÈHÝYÙYÜ\˜[™È[™]™\žHÝ\ˆÙYY›È™[XZ[š[™È[X\È[‚™Z]\ˆ\[™›È[˜ÛÛZ[™ÈYÙH[˜X›YžHÝ\ˆX\šÙYØš™XÝË‚”Ù[‹YYÙ\È[™\[Y\›ÛœÈ™\]Z\š[™ÈH™[[Ý™YØš™XÝÈ›Ý›Ü˜ÙH]ÈÝ^H]™KˆH™\Ý[ÛÛ˜Ù\›œÈX\šÚ[™Ë™Y›Ü™Hš[˜[^˜][ÛˆÜˆ™]\ÙK‚‚˜ÙYYÜÝXÚØ›Ú™XÝÈ^ÜY[™^XÚ]›ÛÝË›][™Y^˜\Ë›]™HÛÝË[™[™È\œ›ÜœÈ[™XYÈ˜[Y\Ëˆ]YÈÛØ˜[Ëš[Z]]™B›Y]]X›\ËHXZ[ˆ™XYÝÝ]™XY\ˆ›ÛÝË™YÚ\ÝžK[Ù[\È[™™Y™\œ™Yš[˜[^™\ˆQË[ˆH™]š[Ý\ÈÙ[™\˜][Ûˆ›ÜˆHZ[›Üˆ\ÜÈÛ›Kˆ]Ü™XY\œØ™›][œÈHÜ[Û˜[š[HY]]X›KÝ[‹Ý\œ‹[œ][™Ý]]™šY[È[ˆÜ™\‹[˜ÛY[™È\XØ]HQËˆ]™\žH™\Ù[™XY\ˆQ\Âš[ˆHÜ˜\	ÜÈ›ÛÝÙ]ˆ]™\žHY™\œ™YQ\ÈZÙ]Ú\ÙH[ˆÜ™[˜\žH›ÛÝ›Ûˆ›Ý[[™Z[›Üˆ\ÜÙ\ËˆHÚXÚÙ\ˆ[œÈ™XY\œÎŽœ›ÛÝØ‚•H^XÝÝ]]œÙ\]Y[˜ÙHØ]\ÙšY\ÈØ×ÙÜ˜\ŽœÙYYYH[š]X[™[Z\ÙH[‚˜˜Z[™YÜ\ÜØ›ÜˆHX\ÚÜÙH›ÛÝÈ\™HHY[]Y\ÈÙˆ\ÙBœÛ˜\ÚÝËˆHÚXÚÙ\ˆÛÛ\\™\È›ÛÝÛÛXÝ[ÛˆÜ™\ˆ[™HZ[›Ü‚˜ÛÛ™][Û‹ˆ^˜XÝ[™ÈÜÙHÛ˜\ÚÝÈœ›ÛHH™X[“H™[XZ[œÈÜ[‹‚‚•HÈY\ˆ\Ù\ÈHÙ\\˜]HÜ™\™YX\›ÜˆX›H[™ÛÜÝ\™HÚ\™HQË‚’[ˆ]Y]YKœœØY[]XÚXÚÜÈHXÝX[ÛÚÝ\[™ÚXÚÙY[˜Ü™[Y[˜›ÙHÚ]HÙ[™\šXÈÜ™\™YØš™XÝÙ^H[™H›Üœ›ÝÙY\œ›ÜˆÝš[™Ë‚˜™]\™X›Ú™XÝÈHX\™[[Ý˜[[™™[X\ÙH\[™[ˆ›Ü™Ù]ÚY[]X‚˜™]\ÙXÛÛ\ÜÙ\È\ÙHÜ\˜][ÛœÈ™Y›Ü™H™[X\ÙH[]™\žKˆ]™\Ù\™\ÂHÝ\ˆX\[™ÜÈ[™™]\›œÈ[ˆQX›Ý™H[Û[™]Y]YYQËÜ‚›X]™\ÈHÙ^HXœÙ[ÛˆÛÝ[\ˆ^]\Ý[Û‹ˆ]\ÜÝ[Y\È˜[YÙ^HÜ™\‹˜H˜[YX\[™QÈ™]ÙY[ˆÈ[™HÛÝ[\‹[š]X[H‚˜\Ý[˜ÝÝÚ\™\Ø\ÝX›\Ú\È[š\]Y[™\ÜÈ[™\Ú›Ú[™\ÜÈÙˆ]™H[™œ]Y]YYQÈ›ÜˆH[š]X[™YÚ\ÝžH[™ÛØ˜[ËˆH[˜\šX[Ý\š]™\Â™œ™\Ú\ÜÝYK™]\™[Y[Ú]˜]Ø[Ú]Ý]›ÝYšXØ][ÛˆÛˆÛÛœÝXÝÜ‚œ™Y\Ø[[™˜Z[š[™ÈH]Y]YKˆÚ]™[ˆÝXØÙ\ÜÙ[X›XØ][ÛˆÙˆ[žB›]™HY™\ÜË[]™\˜›Ú™XÝÈ]ÈÛY[˜XÚÙ]\ÈHÙ\]Y[˜ÙKˆ]ÚXÚÜÈ›ÝÚYÛœÈÙˆHÚ\™HQš\œÝ[X]Ú›ÛÚÝ\[™[›[šÚ[™È[™\ˆ\˜š]˜\žHÛÛ\Ú[ÛœËˆ›È]Y]YY™[X\ÙBœ™[[Ý™\ÈH]™HÚYÛ™YQ[™Y™\ÜÈZ\‹ˆHÚXÚÙ\ˆ[œÈHXÚÙ]˜ÛÝ[ÛÚÝ\[›[šÈ[™[]™\žHÚ]\ËˆÈÚ[\ˆ˜[Y]K[ØØ][Û‚˜\›Ý˜[[\]Hš\ÚXš[]H[™˜[œÜÜ\™HÝ]ÚYH\È›ÛÙ‹‚‚‘›ÜˆHœ™\ÚÛÜ›Ý][™KÜ˜\Ú[[™ÛÜÝ\™HÙ^KX›\ÚÝÜ˜\\˜\Ù\ÈHØ[YH^XÝ]X›HY[]H[ØØ]ÜˆÈÛÝ™\ˆ™XY™Y\Ø[Ú\™H^]\Ý[Û‹ÛÜÝ\™H™Y\Ø[[™ÝXØÙ\ÜÙ[X›XØ][Û‹ˆXÛ[š[™ÂHÛÜÝ\™HÛÛœÝ[Y\ÈH™]È[X™\‹™[[Ý™\È]ÈX\[™È[™X]™\ÂH™[X\ÙH]Y]YH[˜Ú[™ÙYˆÚ]H™YÚ\Ý\™Y[™\È[™X›\ÚYœÝ]\È[š^Y[[HÛÛ\]Y˜Z[‹Ü˜\\—Ú[™\Ø›Ý™\Â]H™YÚ\Ý\™Y][œX›\ÚYÚ[\È™[X\ÙY^XÝHÛ˜ÙK‚‘^\Ý[™È™[X\ÙHØ[™Y]\È\™H[˜Ú[™ÙY[™™XY™\›È\È™]Z[™Y‚•HÚXÚÙ\ˆ[œÈHÛÜœ™\ÜÛ™[™È™YÚ\Ý˜][Ûˆ[™ÛX[\Ú]\Ë‚•H[Ù[™X]È[ØØ]Üˆ™\Y\È\È[œ]È[™\ÜÝ[Y\È˜[œÜÜ˜ÛÛ\][Û‹ˆHXWÝ™XYÚ[™\Øš^\™H›Ü˜Ù\ÈXXÚ™Y\Ø[[™˜ÚXÚÜÈ]]\ˆÛÛXÝ[Ûˆ™]\›œÈHÚ[ÛÝ[È]È˜\Ù[[™K‚‚”[ˆ™\\ÈKXÜ˜]K]\HXˆ™\šYšXØ][Û‹Ü]Y]YKœœØ›ÜˆHÛÝ\˜ÙKXÚXÚÙY˜ÜÛX\šØÝ\[ˆHÛÛXÝÜ‹ˆ]ÈÛÛ˜XÝ\ØÜšX™\ÈH^XÝÝXÚË›X\šÙYÙ][™[™[™ÈX\Y\ˆ[ˆ[\HÜ\XØ]HÜˆš\œÝš\Ú]‚Hš\œÝš\Ú]™[[Ý™\È\ÝHX]Ú[™ÈXÚÙ]\[™[™È]È˜[Y\È[‚›Ü™\ˆÚ]\XØ]\È[XÝˆ\È™[Y\ÈÛˆHÝ[™\™ÛÛXÝ[Û‚˜ÛÛ˜XÝË˜[Y™Y\È[™HÙ^HÜ™\ˆÛÛœÚ\Ý[Ú]\]X[]K‚˜ÜÜ™Yš[™\Ø[ˆX\šËœœØ\Ù\È]Ø[YHÜÜÝÛÛ™][Û—Jœ˜YÛY[ËÜ]Y]YWÜÝ\œœÊBÈÚÝÈ]H›Û™[\HÜ›ÛÝÙYžHHÛÈÜXÚYšYYYÙHÝ™X[\Ë™Ú]™\ÈHÜ˜\	ÜÈ›ÙÜ™\ÜØÝ\ˆ]\ÜÝ[Y\È[š™XÝ]™HØš™XÝY[]Y\Â˜[™X]Ú[™ÈX\šÙYY[X™\œÚ\[™ØZ][™ÈXÚÙ]È™Y›Ü™HHÜˆ]™\ÝX›\Ú\È]ÛÜœ™\ÜÛ™[˜ÙH[[YYX][HY\ˆØZÚ[™ÈHÙ^K‚˜ØZ][™×ØY\—ÜØØ[˜^[™È]Ý™\ˆ[ˆ\˜š]˜\žHÙ\]Y[˜ÙHÙˆY™\œ™Yš[œÙ\[ÛœË™]Z[š[™ÈÜ™\ˆ[™\XØ]\È[ˆ]™\žHXÚÙ]ˆH\Ý˜Y™\—Ý˜[YXÙ\›™[[ˆ]Y]YKœœØ›Ý™\È[œÙ\[Ûˆ[ÈH™]ÈXÚÙ]˜[™\[™[È[ˆ^\Ý[™ÈÛ™Kˆ]ÈÜÝÛÛ™][ÛœÈ[\HHÚ\™Y˜Y™\œ™Y™[][ÛˆÛÛœÝ[YYžH]™\žHÝ\ÙˆØZ]ÜÝ\Ø‚‘›ÜˆHÛÛ\]H˜XÙHÙˆ\ÙHÜ\˜][ÛœË˜Z[™YÜ\ÜØ™[]\ÈB™š[˜[[[YHÙ]šY]ÈÈÜ˜\™XXÚXš[]H›Üˆ]™\žHØš™XÝY[]B›Û˜ÙHHÜ˜\™XXÚ\ÈHš^YÚ[ˆ]ÛZX×Ý˜XÙX[ˆ›Ý™\È]BœÙXÛÛ™˜]™\œØ[™]Z[š[™ÈHÛÛ˜Ü™]Hš\Ú]YÙ][™ØZ][™ÈX\œ™XXÚ\È^XÝHHÛÜÝ\™H]YÛY[YÚ]H˜]ÚÙˆ[™[™Â™š[˜[^™\œËˆØÚY[YØ˜]Ú›Ý™\ÈHÝXÚÈY[X™\œÚ\ÛÛ™][Ûˆ›Üˆ[žBœ™YÚ\Ý˜][ÛˆÜ™\‹[˜ÛY[™È\XØ]\ËÚ]™[ˆHÚ\™Y\][Ûˆ[™˜ÛÜœ™XÝ]™[™\ÜÈ›YÜËˆÛX\š[™ÈÙXZÈ˜[Y\ÈØ[ˆ[ÛÈ›ÜHÝ›Û™ÈÙ^B™œ›ÛH[ˆ[™XYHš\Ú]YX›KˆY\—ØÛX\š[™Ø›Ý™\È]Ú[™Ù\ÈÂš\Ú]Y›ÝÜÈ\™H[[X]\šX[™XØ]\ÙH\XØ]HÜÈÈ›ÝØØ[ˆ[K‚˜]ÛZX×Ü\ÜØÛÛXš[™\ÈÜÙH™\Ý[Ëˆ]ÛÛœÝ[Y\ÈHØÚY[\‰ÜÈÚ\™Yœ\][Ûˆ[™Hš[˜[^™\—ÜÝXÚØ›Ú™XÝ[Û‹[ˆ\Ù\ÈHXÝX[œÜÝXÛX\š[™ÈØØ[ˆ˜XÙKˆ›Ý˜]™\œØ[ÈÝ\HX\šÙYÙ^XÝ[™HÙXÛÛ™™\Ù\™\ÈH[™[™È[™^[™]™\žHš[ÜˆX\šËˆHÛÝ\˜ÙB˜ÚXÚÙ\ˆ[œÈÙ[XÝ[Û‹X\›H^]ÛX\š[™È[™™\]Y]YHÜ™\‹‚•\È\ÜÝ[Y\È]ÛX\š[™ÈÙXZÈ˜[Y\È™\Ù\™\ÈHÜ˜\Ù‚œÝ›Û™È[™\[Y\›ÛˆYÙ\ÈÛˆ[š\Ú]Y›ÝÜËH[š]X[ÝXÚÂ™[˜ÛÙ\ÈH›ÛÝÈ[™XXÚš\œÝš\Ú][[Y\˜]\ÈHÜ˜\	ÜÈÝ]ÛÚ[™Â˜[™Y™\œ™YYÙ\Ëˆ]Ù\È›Ý\ÝX›\ÚÜÙH\Ý\Ù\È›ÜˆH[•“HÜˆÛÝ™\ˆ]\˜]Üˆ[\›˜[Ë˜\™[˜H›Ý[™Ëš]X\[ØØ][ÛˆÜˆH™[[Ý˜[ÙˆÚYHY]Y]K‚‚˜ÝÙY\ÝÛÜšØÚXÚÜÈ›ÝØ^\ÈÙˆÛÛœÝXÝ[™ÈHÝÙY\Ø[™Y]\Èœ›ÛB˜[Y\™[˜HÛ˜\ÚÝËˆH[œÙH]ÛX\œÈHš]X\]XXÚ^ÛYYœÛÝˆHÜ\œÙH[Ù[\ÝÈY[X™\œÚ\žHH[™X\ˆØØ[‹ˆ›Ý›ÙXÙBHØ[YHÜ™\™YÙ\]Y[˜ÙKÚ]Ý]\XØ]\Ë›Üˆ[žH™\™\Ù[X›B˜ÛÛXš[™Y\™[˜HÚ^™Kˆ›ÜˆH˜[YY[]KY[X™\œÚ\YX[œÈ]\ÈHX›B›Üˆ[˜Ý[ÛˆÝ]ÚYHH^Û\Ú[ÛœËˆ™XYÈ]™H›ÈÛÝˆH›ÛÙ‚\Ù\ÈHÝ\YY^Û\Ú[ÛœËˆÝÙY\Ùœ›ÛWÛX\šØÛÛœÝXÝÈ[Hœ›ÛBœÙ\\˜]HX›H[™[˜Ý[Ûˆœ™YH\ÝÈ[™HX\šÙY\Ù]Û˜\ÚÝˆ]œÙ[XÝÈH[œÙH]›Üˆ[Ü™H[ˆLLˆœ™YHÛÝËˆÚ]™[ˆB˜Ø×ÙÜ˜\Ž›X\šÙYÙ^XÝœ›ÛHZ]\ˆ\ÜË]ÈØ[™Y]\Â˜\™H™XÚ\Ù[HH›Û‹Yœ™YHX›H[™[˜Ý[ÛˆQÈÝ]ÚYHH]™HÙ]‚•HÚXÚÙ\ˆ[œÈ›Ý›ÙXÝ[Ûˆœ˜[˜Ú\Ëˆ\È\ÜÝ[Y\È[‹\˜[™ÙBœÛ˜\ÚÝÈ[™XØÝ\˜]HY[X™\œÚ\ÙˆHX\šÙY]\˜]Ü‹ˆ]Ù\È›Ý™\ÝX›\ÚH[š]X[œ™YK[\Ý[˜\šX[Ë‚‚˜ÝÙY\ÜÛXÙXØ\œšY\È]ÛÜšÛ\Ý\][Ûˆ›ÝYÚ[žH›Û›™YØ]]™B˜YÙ]\Ú[™ÈHÝY\ÝX›H[™ÝÈ›ÜˆHY][Û˜[Ø]\˜][™ÈÚ\™ÙK‚‘XXÚÜ˜[œÙ™\œÈÛ™H[›X\šÙYY[]HÈHÛÜœ™XÝœ™YH\ÝˆÚ]™[‚˜[Y\XØ]KYœ™YH\ÝÈ\Ú›Ú[œ›ÛHH]™HÙ]›Ý\ÝÈ™]Z[‚ÜÙH›Ü\Y\È[™Z\ˆÝ[Ú^™H\ÈH™[XZ[š[™ÈÛÜšÈ[™Ý\Â˜ÛÛœÝ[ˆÝÙY\ØÝ]\ØÜšX™\ÈH^XÝ™Yš^YÛˆHÝXÚÈ[™H™\ÚYX[Ü™Y]Y\ˆÝX˜XÝ[™ÈÛ™H\ÈXXÚÜYX›IÜÈ[™Ý›ÜˆÛ™H\ˆ[˜Ý[Û‹Û[\Y]™\›ËˆH\ÝÜÝ\ÈÚ]ÜÚ]]™B˜Ü™Y]]™[ˆÚ[ˆ]ÈÝÛˆÛÜÝ^ÙYYÈHÜšYÚ[˜[YÙ]ˆHÜÚ]]™B˜YÙ]XZÙ\È›ÙÜ™\ÜÈÚ[™]™\ˆÛÜšÈ^\ÝËˆYˆH[š]X[X][X]XØ[˜ÛÜÝš]ÈHÝ\YYYÙ]HÛXÙH˜Z[œÈHÛÜšÛ\Ý[™™]\›œÂH^XÝ[œÜ[Ü™Y]ˆÛˆ[žH˜Z[‹™XÛZ[YYÝ]\È][‚š[‹\˜[™ÙHX›HÜˆ[˜Ý[Ûˆ\Èœ™YHYˆ[™Û›HYˆ]\È[›X\šÙY‚•™XYÈ\™H[™YÙ\\˜][KˆHÚXÚÙ\ˆ[œÈH›ÙXÝ[ÛˆÝÙY\™\Ü]Úˆ™[X\ÙWÜ^[ØYØ\œšY\ÈÛ™HÜ›ÝYÚ]]X›HX›H[™Ý˜[™ÛÜÝ\™HÛÝ™XÝÜœËˆ]™\Ù]ÈH™[X\ÙY[™ÝÜˆÛX\œÈB˜ÛÜÝ\™K™\Ù\™\ÈHÝ\ˆÛÝÈ[™˜[œÙ™\œÈHØ[YHY[]HÈB™œ™YH\ÝˆÛX\—ÛÙ™—ÜÝXÚØÚÝÜÈ]™\Ù][™ÈH[™ÝX]™\ÈBœ™[XZ[š[™ÈÝÙY\ÛÜÝ[˜Ú[™ÙY™XØ]\ÙH›È\XØ]HY[]H™[XZ[œË‚•HÛÝ\˜ÙHÚXÚÙ\ˆ[œÈH[™Ý[™™\Ù]›Ú™XÝ[Ûˆ[ˆÝÜ˜YÙK‚•HÛX[\[Ù[H›Ú™XÝÈÙ[™H\™[˜HX\ÈÛÈÝ[™\™[Xœ˜\žB˜\ÚX\˜[Y\ËˆÚ]™[ˆÙ[Y›Ü›YYX\Ë]XÚ[™ÈHX›H™[[Ý™\È]Â›Y]]X›KÜÝÝ™X[KÈš[H[™™XY\ˆ[™H[šY\È[™™\Ù]ÂœÝ[ˆÛ›HÛˆ[ˆQX]Úˆ[™H˜[Y\È\™HÝX›HY[]HÚÙ[œË‚•H]™K\™XÛÜ™›Ú™XÝ[Ûˆ[˜ÛY\ÈH›Ú[™Y\˜[YHÝ™\œšY\Ëˆ]XÚ[™Â˜H[˜Ý[Ûˆ™[[Ý™\È]ÈÝ™\œšYH™Y›Ü™HX›\Ú[™È]ÈQ›Üˆ™]\ÙK‚™Y›Ü™H™[[Ýš[™ÈHX›Hš[™[™ÜË›Ü™Ù]Ý[\]X™\Ù]È]ÈÈY\‚š\ÚXš[]H›YÈÚ[ˆHQY\È[œÚYHHÜšYÚ[˜[š]X\ˆ]\ˆÛÝÂ˜\™H[Ø^\ÈÝY\Ý]š\ÚX›Kˆ]™H›YÜÈÝ\š]™HHÝÙY\ˆH™XÞXÛYX›B˜Ø[››Ý™]Z[ˆH^[\[Ûˆœ›ÛHHÝY\ÝY[[ÜžHÛÝ[‚˜X›WØž]\ØÝ\ÈÚ]ÝY\Ýž]\È\ˆØØÝ\YYX›HÛÝ‚•H›Ú™XÝ[Ûˆ™[[Ý™\È\Ý\Ù\™]H[™ÜÝ\Ù\™]H™Y›Ü™HX›\Ú[™Â˜Hœ™YHÛÝˆ]\[™ÈHÛÜÝÚ\™HQÈH\ÜÜØ[]Y]YH^XÝBÚ[ˆ]š[™[™ÈØ\È™\Ù[ˆ\Ù\š[™[™ÜÎŽ›^[Ý]ÚXÚÜÈ]BšÜÝ™XÛÜ™ZÙ\Èš[Üš]HÝ™\ˆ\ÝY[[ÜžH›Üˆ[™Ý[™ÛÝÛÝ[‚•Hœ™YK[\Ý[™Y]Y]H[˜\šX[È›ÝÈ[HÝ]\Ù\™]H[ˆœ™YHÛÝÂ˜[™›Ý[™]™\žH™Yš^ÙˆHYXÝ[ÛœÈ›Üˆš]˜]H[\]\Â˜[™\Ù\™]HXÙZÛ\œËˆH™\Ý[YXÝÈXXÚÝXÚÛÝÛ˜ÙH]™[‚šYˆ›ÝÛ\ÜÚYšXØ][ÛœÈÛˆHÛÜØ[ÈHÛÝ\˜ÙK[X]ÚY˜ÝY\ÝÜÝÜ˜YÙX[™\Ù\™]WØž]\Ø[\œÈ[™[˜ÛY\ÈHÝ\YYœ\‹\›ÝÈÝš[™ÈÚ\™Ù\Ëˆ]\ÜÝ[Y\È˜[YX\È[™HÝ[Ùˆ[ÜÚ]]™B˜Ú\™Ù\È]š]È[ˆLLŽ™Y›Ü™HYXÝ[ÛœËˆHYX\Ý\™YÝX›\ØÛÛ\ÜÚ][Û‚›ØZ[œÈÜÙH[\ÈžHØ[[™ÈH^XÝ]X›HÝš[™ÈÙ[œÝ\È›ÜˆXXÚ™ÝY\Ý]š\ÚX›H›ÝÈ[ˆÜ™\‹[ˆ\ÜÙ\È[HÈX›WØž]\Øˆš]˜]B[\]\ÈX]™HHÙ[œÝ\È[˜Ú[™ÙYˆ\Ù\™]HÝ[ÛÛšX]\ÈÝš[™ÜÂ™œ›ÛH]È\Ù\ˆ˜[Y\ËˆÝÜ™YÝš[™ÈØØÝ\œ™[˜Ù\Ëš[Üˆ›Û‹]X›HÛÜÝÂ˜[™H^\›˜[ÝÛ™\ˆÙ]\™H[œ]ËˆH™\\È[Ù[ÝÜÈ™Y›Ü™HB˜ÛÛ™\œÚ[ÛˆÈHXH[X™\‹ˆÝY\ÝØž]\ØÛÛXš[™\È\ÈX›HØ[ÈÚ]HÛÜÝ\™HÙ[œÝ\È[™ÜÝ™Yš^ˆ]È[YÙ\ˆ™\Ý[[˜ÛY\ÈXXÚš\ÚX›HX›HXY\‹ÝÜ˜YÙHÜˆ\Ù\™]H^[Ý]Ýš[™ÈÚ\™ÙKÚ\™Y\˜[YKÛÜÝ\™H[™ÜÝÛÛšX][Û‹ˆH›ÛÙˆ\ÜÝ[Y\È]H[œ]œÛ˜\ÚÝÈ™\™\Ù[HØ[YH\ÜË™XY™\Ù[˜ÙHX]Ú\ÈH[™[ÜžB˜[™HÜÚ]]™HÚ\™Ù\Èš]™Y›Ü™HXY\ˆYXÝ[ÛœË‚•HØ[šH\›™\ÜÈØ×ØÛÝ[Ü›Ý[™Ýš\×Ø›ÝÜ™\Y\ØÚXÚÜÈHš[˜[˜š[˜\žMÛÛ™\œÚ[Ûˆ[™›ÝÈ]Y\žH™\Ý[È›Üˆ]™\žHÚÛHÚPˆÛÝ[™œ›ÛH™\›È›ÝYÚS•ÓPV[™[[‹Xš]™[XZ[™\œËˆ]\ÜÝ[Y\ÈBœÚ[™ÛHž]HÛÝ[›Üˆ›Ý]Y\šY\ËˆÛÝ[ÈÚÜÙHÚÛH\\ÈÝ]ÚYBH›Û›™YØ]]™HÈ[˜[™ÙH\™HÝ]ÚYH\È\]Z]˜[[˜ÙHÚXÚË‚‘]XÚ[™ÈH[˜Ý[Ûˆ™[[Ý™\È]ÈØ[˜XÚËÛÝËTH›YËÛÜ›Ý][™BÜ˜\\ˆ[™ž]XÛÙKX]š[™ÈHX›HX\È[˜Ú[™ÙY]™[ˆÚ[ˆBœØ[YH[YÙ\ˆ˜[Y\ÈHX›KˆH]]X›H™[X\ÙB˜Ø[È\ÈÛX[\ÛˆHØš™XÝ\ÝÜY™Y›Ü™HX›\Ú[™È]È[™^ÈHœ™YH\ÝˆHØ[YH˜[œÚ][Ûˆ›Ý™\ÈHYÙ][™Y]Y]BœÜÝÛÛ™][ÛœËˆYˆ^\Ý[™Èœ™YH[™XÙ\È]™H›È]XÚY[šY\È[‚Z\ˆÝÛˆX\Ë›Ý\ÝÈ™\Ù\™H]›Ü\KˆÛX[—ÜXÚØØ\œšY\ÂH[˜\šX[›ÝYÚ[ØØ][Ûˆ[™ÚÝÜÈ]H™]\ÙYÛÝ\È›ÂœÝ[HY]Y]H[ˆÜÙHX\ËˆYˆHX\È[ÛÈ]™H›È[šY\È™^[Û™H\™[˜K]XÚYÙÛXZ[˜™\Ù\™\È]›Ý[™[™ÛX[—ÜXÚØ™\ÝX›\Ú\ÈHØ[YH˜XØ[˜ÞH›Üˆœ™\ÚH\[™YÛÝËˆ[ØØ]WØÛX[˜˜ÛÛXš[™\È\ÙH™\Ý[ÈÚ][ØØ]WØ™]ÙY[—ÜÛXÙ\ØˆHÙ[XÝYÛÝš\ÈXœÙ[œ›ÛH[™[™ÈÛÜšÈ[™[™[]˜[X\Ë[™H\]Yœ\][Ûˆ[™ÛXZ[ˆÝ\Ü[›Ý\ˆÝÙY\Ý\ˆHÚXÚÙ\‚›X]Ú\ÈH\Ü]Ú™[[Ý˜[Ü™\ˆ[™›Ü™Ù]ÝÜ˜\\˜[\[Y[][Û‹ˆBœ›ÛÙˆ^ÛY\ÈÝ\œÛÜˆÛÛ[Ë›\ÚY™™XÝË\Ý\Ý]HÛÜÝ\™H[™[]™\žHÙˆY\ˆ\ÜÜØ[›ÝYšXØ][ÛœË‚‚•H]]X›H^[ØYÜÛXÙXÛÜ[ÛÈXØÙ\ÈH[™[™ÈÛÜšÛ\Ýœ›ÛB˜[ˆX\›Y\ˆ\ÜË\È][žHÈÛÛXÝÛ]™Xˆ›Üˆ[žHYÙ]]œ™\Ù\™\ÈHÝ\š]š[™È›ÝÜÈ[™Y]Y]H[™X]™\ÈH™Yš^ÙˆBœ[™[™ÈÛÜšËˆH™]\›™YÜ™Y]\ÈHÜšYÚ[˜[YÙ]Z[\ÈB™Y™™\™[˜ÙH™]ÙY[ˆ[š]X[[™™[XZ[š[™ÈÛÜÝØ]\˜]Y]™\›Ë‚‘]™\žHÜÚ]]™HYÙ]Ú]ÛÜšÈXZÙ\È›ÙÜ™\ÜË[™[›ÝYÚÜ™Y]™[\Y\ÈH\ÝˆHÛÜÝÛÛ\\š\ÛÛˆ[˜ÛY\ÈHÜšYÚ[˜[[™ÝÂ›ÙˆX›\ÈÛX\™Y[ˆ\ÈÛXÙK‚‚‘›ÜˆHš[˜[ÝÙY\[ˆÛÛXÝÛ]™X[ØY\—Ù˜Z[˜Z[ÈZ]\‚HÜ\œÙHÜˆ[œÙHÛÛ\[Y[œ›ÛHHÛÛ\]YX\šÈÛ˜\ÚÝ[‚œ™\X]ÈH]]X›H™[X\ÙH[™\ˆHÚ[™ÛH\Ú^™NŽ“PVYÙ]ˆBœ™[XZ[š[™ÈX][X]XØ[ÛÜÝÝ^\ÈÚ][ˆH™\ÚYX[Ü™Y]ˆ]^]HÛÜšÛ\Ý\È[\KHœ™YH\ÝÈ™\™\Ù[^XÝHHXYÛÝËœÝ\š]š[™ÈX›H[™ÝÈ[™ÛÜÝ\™H^[ØYÈ\™H[˜Ú[™ÙY[™B›X\[˜\šX[È™\]Z\™YžH[ØØ]WØÛX[˜Ý[Ûˆ›Üˆ]™\žH]™B›ÝÛ™\‹™XÛÜ™Ø[ÛÈ™\Ù\™\ÈHÛÛ\]HÙ^H[™˜[YH[ˆ[[]™[‚›Y]Y]HX\È[™H]™HÝ[ˆQ[˜ÛY[™ÈÚ[ˆHXYØš™XÝ[ˆHÝ\ˆ\™[˜HÚ\™\ÂHØ[YH[Y\šXÈ[™^ˆYˆ[[š]X[œ™YH›ÝÜÈ\™H™\Ù]]™\žHœ™YBX›H\È[™Ý™\›È[™]™\žHœ™YHÛÜÝ\™HÛÝÛÛZ[œÈ›Û™XY\‚HÝÙY\ˆ[\H]™HX›\È™[XZ[ˆ\Ý[™ÝZ\ÚYžHHœ™YH\ÝË‚•H›Ú™XÝY[ØØ]Üˆ[ØØ]WÜ^[ØY™]\Ù\È]X›HÚ]Ý]BÜš]HÜˆ[œÝ[ÈHÝ\YYÛÜÝ\™HÜ[Ûˆ[ˆ]ÈÚÜÙ[ˆÛÝˆÜ›ÝÝ˜\[™È^XÝHÛ™H›ÝËˆ[Ý\ˆ›ÝÜÈ™]Z[ˆZ\ˆÛÛ[Ë[œ™[XZ[š[™Èœ™YHÛÝÈÝ^H™\Ù][™[™[™ÈÛÜšÈÝ^\È\Ú›Ú[‚˜ÛÛXÝØ[™Ø[ØØ]X[[YYX][H[ØØ]\ÈY\ˆ\ÈÝÙY\\ÜÝ[Z[™ÂœÜXÙH›ÜˆÜ›ÝÝ[ˆHÚÜÙ[ˆ\™[˜Kˆ]›Ý™\È]Hœ™YH\ÝÈ›ÝÂ™\ØÜšX™H^XÝHHÛÛ\[Y[ÙˆHÜšYÚ[˜[]™HÙ]\ÈH™]ÂšY[]KˆH™]ÈÛÝ\È›ÈÛY]Y]K]™[ˆÚ[ˆHÝÙY\\Ý™œ™YY]ˆ[ÜšYÚ[˜[]™H›ÝÜÈ[™Z\ˆ™XÛÜ™ÈÝ\š]™H›ÝØ[Ë‚•\È\ÜÝ[Y\È[ˆXØÝ\˜]HX\šÈ]\˜]Ü‹˜[Y[š]X[X\È[™œ™YH\ÝËHÝ[˜\™[˜HÛÜÝ]š]ÈHYÙ][™›È[\™[š[™Èš[˜[^™\ˆ]]][ÛœË‚•HÛÝ\˜ÙHÚXÚÙ\ˆ[œÈHÜ™\š[™ÈÙˆH[X\šÈ[™ÝÙY\Ø[Ë‚‚˜[ØØ]WÚY[Ù[ÈHÚ\™Y\ÝZ[‹š\œÝ[Ý][HÙˆHX›H[™™[˜Ý[Ûˆ[ØØ]ÜœËˆ™]\ÙWÙ\š[™×ÜÝÙY\›Ý™\È]HÝXØÙ\ÜÙ[Ü›ÜˆÜ›ÝÝØ[››ÝÙ[XÝ[ˆ[œÝÙ\Üˆ]™HY[]KˆY[™ÈH™]ÂšY[]HÈH›ÝXÝYÙ]X]™\ÈH[™[™ÈÛÜšÛ\Ý[˜Ú[™ÙY˜[™™\Ù\™\ÈH\][Ûˆ[™›Ýœ™YH\ÝËˆ›Ý[™YÛX\šÜØ\š]™\ÂH\™[˜H›Ý[™È›ÜˆH›ÝXÝYY[]Y\È[™X\šÈ]\˜]Üˆœ›ÛHB›]™HÝXœÙ]Ùˆ[ˆ[‹\˜[™ÙH\™[˜HÛ˜\ÚÝˆ˜\œ›Ý×Ùœ™YXØ\œšY\ÈB™œ™YK[\Ý[˜\šX[Èœ›ÛH]\™[˜HÈH]™HÝXœÙ]ˆH^XÝ]X›B›[Ù[[ØØ]WØ™]ÙY[—ÜÛXÙ\Ø\Ù\È\ÙH›Ý[™ÈÈÚÝÈ]Ü›ÝÝœÙ[XÝÈ[ˆ[œ›ÝXÝY[™^ˆ]™]\›œÈHØ[YH[˜\šX[È›Üˆ[›Ý\‚˜[ØØ][ÛˆÜˆÝÙY\ÛXÙKˆÜ›ÝÝ\ÜÝ[Y\È›ÛÛH›ÜˆÛ™H[Ü™HÛÝ‚•HÛÝ\˜ÙHÚXÚÙ\ˆÛÛ\\™\È›Ý[ØØ]Üˆœ˜[˜Ú\ËˆH›ÛÙˆÛÝ™\œÂšY[]HÙ[XÝ[Ûˆ[™^ÛY\È^[ØY™\XÙ[Y[[™[ØØ][Ûˆ˜Z[\™K‚‚˜š[š]WØ]ÛZXØÛÛXš[™\ÈØÚY[[™È[™›Ý˜]™\œØ[ÈÛˆHš[š]K˜ÛÜÙY\™[˜Kˆ]\š]™\È›ÝÝXš[^˜][Ûˆ[™XÙ\È[™B˜X\šÙYÙ^XÝ™[Z\ÙH\ÙYžHÝÙY\Ùœ›ÛWÛX\šØˆ›ÛÝ[™ÈÛ›HÜÙBœ™YÚ\Ý˜][ÛœÈZ\ÜÙY[ˆHš\œÝ\ÜÈÚ]™\ÈHØ[YHÛÜÝ\™H\È›ÛÝ[™Â˜[™YÚ\Ý˜][ÛœÈ]Û˜ÙKˆ[ˆØ×ÙÜ˜\œœØ™XXÚX›X\ÈYš[™Yš[™\[™[H\ÈH[\œÙXÝ[ÛˆÙˆ[ÛÜÙYÝ\\œÙ]ÈÙˆÜÙH›ÛÝË‚˜š[š]WØ]ÛZXØ›ÙXÙ\ÈHÛÛ\]Y™[][ÛˆÛÛœÝ[YYžB˜ÛÛXÝØ[™Ø[ØØ]XÚÜÙH™\Ù\˜][Ûˆ[™œ™YK[\ÝÝX\˜[Y\Â\™Y›Ü™H™Y™\ˆÈÜ˜\™XXÚXš[]KˆH[ØØ]YY[]H\ÈXœÙ[™œ›ÛH›ÛÝËÝ›Û™ÈYÙ\ÈÝ]Ùˆ™XXÚX›HØš™XÝÈ[™\[Y\›Ûˆ\™Ù]ÂÚ]›ÝÝÛ™\ˆ[™Ù^H™XXÚX›Kˆ›ÜˆÙXZÈ›ÝÜË™]Z[—Ù[™Ú[\Ù\ÈHÛÈX\šÈÛXÙ\ÈÈÚXÚÈ]™Z]\ˆ[™Ú[ÙˆH™]Z[™Y™[žHØ[ˆ[X\È\ÈY[]KˆÙXZ×Ü›ÝÜØ\Y\ÈHÛÈXÚ\Ú[ÛœÈÂ™XXÚ\ÚXØ[ÛÝÚ]š^YÛ˜\ÚÝËˆ]™\Ù\™\ÈHÜÚ][Ûˆ[™šÙ^HÙˆXXÚÛÝÛX\œÈÛ›H˜[Y\È[™^ÛY\ÈH™]ÈY[]Hœ›ÛB™]™\žH]™HZ\‹ˆÛXœÝÛ™\ÈØ[ˆ™]Z[ˆHXYÜ\œÙHÙ^H›Üˆ]\˜][Û‹‚‘›Üˆ™XYË™XYÙš[\˜[Ù[ÈX\™][[ÛˆžH™\ÝšXÝ[™ÈXXÚ™ÛXZ[ˆ[™\[™[KˆH™XXÚX›H[˜Ý[ÛˆÜ˜\\ˆÙY\È]È™XY˜[™]™\žH^\Ý[™Èš[™[™È›Üˆ]Q[ˆHÝ]KXYËÛÝ[™šÜÝ\™Yš^X\Ëˆ›ÜˆHÚ[™ÛKXÙ[ÈÜ˜\\‹ÜÝÝÜ˜\\—Ü™Y\™XÝ˜ÛÛ›™XÝÈHØ[˜XÚÈÛÝÈHØ[YHYÙH›ÛÙ‹ˆÚ[ˆHXÝ]™B™XY\È[ˆH^XÚ]›ÛÝÈ[™HÜ˜\\ˆ\È™XXÚX›KÚ[™Ú[™Âš]ÈÙ[ÙY\È›ÝH[›š[™È™XY[™H™^\™Ù]X\šÙYˆ]œ™\Ù\™\ÈX\[šY\È›Üˆ›Ý[™X]™\È\Ý[˜ÝÙ[È[˜Ú[™ÙY‚•H›ÛÙˆ\ÜÝ[Y\ÈH›Ú™XÝY›ÛÝÛ˜\ÚÝHÜ˜\\‰ÜÈÝ›Û™Â™YÙ\È[™HÛÛ\]Y˜XÙKˆHÛÝ\˜ÙHÚXÚÙ\ˆÝX\™È™YÚ\Ý˜][Û‹œÙ[XÝ[Ûˆ[™XÝ]™H›ÛÝ[™ËˆÜ˜\\—Ü›ÛÝØ\ÝÈ™Y\™XÝ[Ûˆ\š[™ÈBœ[›š[™ÈØ[˜XÚÈ›ÛÝÙYžHÐÈ[™HÙXÛÛ™[›ØØ][Û‹‚‚˜™XYÜÝXØÙ\ÜÛÜ˜ÚXÚÜÈÝ™\™›ÝË[™œ™\ÚÝ™XYœÚÝÜÈ]X›\Ú[™ÈH™]ÈQ™\Ù\™\ÈÝ\š]š[™Èš[™[™ÜË\ÜÝ[Z[™ÂHÛÝ[\ˆ[™XYH›Ý[™È[^\Ý[™ÈQËˆHX\™\ÝšXÝ[Ûˆ[Ù[ÂHÛÛ˜XÝÙˆ\ÚX\Žœ™]Z[˜[™\ÜÝ[Y\ÈHÛÜœ™XÝÝ[™\™Xœ˜\žK‚•HÚXÚÙ\ˆ[œÈ›Ý™]Z[ˆ\ÜÙ\È[™™XYš[\š[™È™Y›Ü™HØ[™Y]HÙ[XÝ[Û‹ˆH›ÛÙˆZÙ\Â™˜Z[™Y˜XÙ\È\È[œ]È[™™\]Z\™\ÈXØÝ\˜]H™YÚ\Ý˜][Ûˆ[™›ÛÝœÛ˜\ÚÝËˆ]Ù\È›Ý›Ý™H][ˆ\˜š]˜\žH“HÝ]HÝ\Y\È[K‚‚˜ÝÙY\ØY\—Ù˜Z[˜ÛÛ\ÜÙ\ÈH›Ý[™YX\šÈÛ˜\ÚÝØ[™Y]BœÙ[XÝ[Ûˆ[™YÙ]Y˜[œÙ™\‹ˆ]™\]Z\™\ÈHÜšYÚ[˜[œ™YH\ÝÈÂ˜™H˜[Y[™\Ú›Ú[œ›ÛHH[œ]\™[˜KˆÚ\™Ú[™ÈÛ™H[š]\ˆ\™[˜BœÛÝ\ÈHÝ[HÙˆ[X›H[™ÝÈ›Ý[™ÈHÛÜÝÙˆ]™\žHØ[™Y]BœÙ\]Y[˜ÙKˆHYÙ]]X\Ý]\™ÙHÚ]™\È^XÝš[˜[œ™YHY[X™\œÚ\‚‘›ÜˆÛX[\ˆYÙ]ËH™]\›™YÛÜšÛ\Ý[™œ™YH\ÝÈØ]\ÙžHBœØ[YH\][Ûˆ™\]Z\™Y›Üˆ[›Ý\ˆÛXÙHÜˆ[ˆ[\™[š[™È[ØØ][Û‹‚‚˜˜]™\œØ[ØÚ\™ÙXÛÝ[ÈÛ™HX›K]È\œ˜^HØ\XÚ]H[™ÛÂ[š]È\ˆ\Ú›ÙKÚ]]X\ÝÛ™H›ÙH]™[ˆ›Üˆ[ˆ[\HX›K‚’Ø[šH\Ù\ÈH[ØØ][Ûˆ›Ý[™ÈÙˆHXÝX[™XÏ˜[YO˜[™˜™XÏ
+Ù^K˜[YJO˜È\š]™HHÛÛœÙ\˜]]™HØ\XÚ]H[Z]È[ˆB•™\\ÈÛÛ˜XÝˆ›ÝÛÛ\\™HHÚ\™ÙHÚ][[˜Ø]Y\š]Y]XË‚•HÚXÚÙ\ˆ[œÈ›Ý™XÝÜˆ[[Y[\\È[™HØ\XÚ]H™XYË‚‚•HÝ\Ù[žX›ÛÙˆÛÛ\ÜÙ\È›ÝØ[ÈÈHÛÝ\˜ÙK[X]ÚY˜Ý\ÚÜÝØÞXÛXˆ[ˆYH[˜Ü™[Y[[ÞXÛHÙ]È^XÝHÛ™H™\Ý\˜Ú\™ÙH[™™YÚ\ÝžHÙYYˆHÈØ[\ˆÝ\Y\È]ÈÝXÚÈš\œÝˆHXB˜ÛÛXÝØ\˜˜YÙXØ[[ˆHØ[YH“HÝ\Y\È]È\™Ý[Y[È]\Ü]Ú‚‘^\Ý[™È[œËÝ]Ý[™[™ÈÜ™Y][™[™[™ÈÝÙY\ÛÜšÈ™]™[œ™\ÙYY[™ËˆHÈš^\™HÚXÚÜÈ]HXHÝ\Ú]Û™H[š]ÙˆÛÜšÂ˜ÛX\œÈHÙXZÈ˜[YH™Y›Ü™H™\Ü[™ÈH™^]\ÙK‚‚•HÛÝ\˜ÙK[X]ÚYY˜[˜ÙWÝÛÜšØÛÛœÝ[Y\ÈHÛÛœÙXÝ]]™H™Yš^œ›ÛBHÝ\YYÝ\œÛÜ‹ˆ]Y˜[˜Ù\È^XÝHÚ[ˆYÙ][™[šY\È™[XZ[‹š[˜ÛY[™ÈÝ™\ˆ™\›ËXÛÜÝ[šY\Ëˆ]™\žHX\›Y\ˆ™Yš^ÛÜÝÈÝšXÝB›\ÜÈ[ˆH[š]X[YÙ]ˆH™]\›™YYÙ]\È]ÈØ]\˜]Yœ™[XZ[™\ˆYØZ[œÝHX][X]XØ[Ý[K]™[ˆÚ[ˆ]Ý[H^ÙYYÂ˜\Ú^™NŽ“PVˆ[ˆ^]\ÝYÜˆÝ][Ù‹\˜[™ÙHÝ\œÛÜˆÝ^\È[˜Ú[™ÙY‚‚˜ÜÝÝ×Ü]\ÙXÚXÚÜÈ™\X]Y[˜Ü™[Y[[ËZÜÝ™\]Y\ÝÈY\ˆB˜]ÛZXÈ\ÙKÚ]š^Y\˜[Y]\œËÜÚ]]™HÛÜšÈ][ÝH[™›È™]Â˜[ØØ][ÛˆÜˆXˆ]\Ù\ÈHÛÝ\˜ÙK[X]ÚYÝ\ØÜ™Y][™B˜YÙ]YÝÙY\[Ù[ˆH˜]Ú›Ú™XÝ[Ûˆ\Ù\ÈÜÚ]]™H][ÝH›Ý[™Y\[ˆÜ›Ý\ÈÙˆÙ[KˆH]\ÙH™\]Z\™\ÈÝšXÝ^Ù\ÜÈÝ™\ˆH™[XZ[š[™Â˜˜]ÚÛÜÝ[™[ˆ[\HÛÜšÛ\ÝˆHØ[ÛÛœÝ[Y\ÈÜ™Y]ÚÜ[œÂHÛÜšÛ\Ý™YXÙ\È™[XZ[š[™È˜]Ú\ÈÜˆ™XXÚ\ÈH]\ÙHÚ]^XÝ™œ™YK[\ÝY[X™\œÚ\ˆ\È[ÝÜÈ[žH[š]X[˜]ÚÛÝ[[˜ÛY[™È[‚™[\HÛÜšÛ\ÝÚ]Ý]Ý[™[™È˜[œÚ][ÛˆÛÜÝË‚•H›ÛÙˆ[ÝÜÈÜÚ]]™K™\›È[™™YØ]]™HÚYÛ™Y™\]Y\ÝËˆ]^ÛY\ÂHÙ[™\˜][Û˜[[™™\›Ë\][ÝH[XÛÛXÝ[Ûˆœ˜[˜Ú\Ë‚‚•HÜÝÙœ›ÛY\˜[˜\šX[\][ÛœÈHš\Ú]YQÈ™]ÙY[‚˜[ˆÜ™\™YÝXÚÈ[™H\ÝÜžHÙˆ›ØÙ\ÜÙYØš™XÝËˆÜÝÜÙYYÝ\ÈÚ]›Û›HH™YÚ\ÝžHQ[™[™ËˆÜÝÙ\ØÛÝ™\˜\Ù\È•™YTÙ]Žš[œÙ\È\ÚÛ›HH™]ÈQˆÜÝÜÜ˜[œÙ™\œÈB›\Ý[žHÈH\ÝÜžHÚ]Ý]Ú[™Ú[™ÈY[X™\œÚ\ˆ\È™\X]Y™YÙ\È[™ÞXÛ\ÈØ[››Ý™\]Y]YHHZYÜˆ[™[™ÈQˆ]^]\Ý[ÛˆBœÙ]Ú^™H\ÈH\ÝÜžH[™Ýˆ\ÙB˜[œÚ][ÛœÈ\ÜÝ[YH™\™\Ù[X›H\Ú\È[™Ü™\™Y[YÙ\ˆÙ^\Ë‚‚˜ÙYYÜš[Z]]™\Ø\Ú\Èš[Z]]™HY]]X›\ÈY\ˆH™YÚ\ÝžK[‚œÛÝÜ™\ˆK‹‹ËKˆZ\ÜÚ[™Èš[™[™ÜÈ[™™\X]YQÂ˜ÛÛšX]H›È™]È[™[™È][KˆH™YÚ\ÝžHÝ^\È]H›ÝÛHÙ‚HÝXÚÈ[™][ÜÝZYÚ[š]X[][\ÈØ[ˆ™H[™[™Ëˆ\È\ÈBš[š]X[Ý]HÙˆ›ÝH^XÝ]X›H™\^H[™H\ÝÜžHÚ]™\ÜË‚‚˜XZ[—ÜÛ˜\ÚÝ[\›X]™\ÈXXÚØ]™Y[˜Ý[ÛˆÚ]HÛÜœ™\ÜÛ™[™Âœ™XYX›HØØ[ËYˆ™\Ù[™Y›Ü™H\[™[™ÈHÝ\œ™[\™Ý[Y[Ë‚˜™XYÙœ˜[YWÜÛÝØ\Ù\ÈH›Ý[™Y™YÚ\Ý\ˆ™Yš^Ú[ˆH^žHšY]Â™^\ÝËÝ\Ú\ÙHHš[™[™ÈÙ\]Y[˜ÙKˆH˜Z[Y›Üœ›ÝÈÛÛšX]\Â››Ý[™È[™H™XYX›Hš[Ý[ØØÝ\Y\ÈHÛÝˆ›ÜˆHY[‚˜\˜\™Èœ˜[YK™XYÚY[˜[Z]ÈHÜšYÚ[˜[[˜Ý[Ûˆ[™ÛX\™Y™š^Y\˜[Y]\œË™XYX›H^˜\È[™[˜Ý[ÛˆÛÜH™Y›Ü™HHÝ\œ™[œ\˜[Y]\œËˆXYÙÙ\ˆY]ÈÝ™\œšYHÛ›HHÛÜœ™\ÜÛ™[™ÈÜšYÚ[˜[˜Ù[ËˆH›Ú™XÝ[ÛˆZÙ\È\ÙHY]È\È[œ][™\ÜÝ[Y\ÈHÛÛ\]Bœ™Yš^ÙˆÛ™H\ÈHš^YÛÝ[Ú[™]™\ˆH™Yš^\ÈX]\šX[^™Y‚‘›Üˆ[ˆXÝ]™HÛÝ\˜ÙHœ˜[YHHÛ˜\ÚÝ\[™È]È\‹Y\Ü\˜[™œÙ\]Y[˜ÙHY\ˆHœ˜[YIÜÈš\ÚX›HÛÝËˆHÛ˜\ÚÝZÙ\ÈB™š[\™YÙ\]Y[˜ÙH\È[œ]‚HXÚÙY˜\˜\™ÈX›H[™XYHØØÝ\Y\È[ˆÜ™[˜\žHš[™[™Ë‚‚˜Ø[\—ÜÛÝØÛÝ[È\™XÝØ[YK]™XYÈØ[Ë™[[Ý™\È][ÜÝ]›X[žHÚ\™Y[˜Ý[ÛˆÜÚ][ÛœÈœ›ÛHH]\ÝTH™Yš^[™Ø\ÂHÝ™\›\]H[X™\ˆÙˆXÝ]™Hœ˜[Y\ËˆXXÚ™[XZ[š[™ÈÈÛÝ˜YÈÛ™HÈH™XYÛÜšÈ[Û™ÜÚYHH›Ú™XÝY›ÛÝÙ\]Y[˜ÙB˜[™ÛÈ˜\ÙH[š]ËˆHÚXÚÙ\ˆ[œÈš\Ú]ÚÜÝÜÛÝØ[™›ÝšY[ˆœ˜[YH[š]X[^™\œËˆ›Üœ›ÝÈÝ]ÛÛY\ËHÛÜœ™\ÜÛ™[˜ÙHÙ‚™\™XÝØ[ÈÈœ˜[Y\È[™H›Ú™XÝY\™Ù]È\™H[œ]Ë‚‚˜\™XÝÜ›ÛÝØ\Ù\ÈH˜\ÙH\]X][Ûˆœ›ÛHØ[Ü™Yš^Èš[\‚H]H™[ÝÈXXÚ\™XÝØ[^ÛY[™ÈH[˜Ý[Û‹\™Ý[Y[Â˜[™˜Z[[™È[™\‹ˆ]™]Z[œÈ[\™[˜H[™ž]H˜[Y\È[ˆÜ™\‹‚˜XZ[—ÜÛ˜\ÚÝ[œÙ\ÈH™\Ý[[™ÈØ[\ˆÜ›Ý\È™Y›Ü™HZ\‚˜Ø[YHœ˜[Y\È[™[žH˜Z[[™ÈÜ›Ý\™Y›Ü™HHÝ\œ™[TH\™Ý[Y[Ë‚“Û›HH[œ›Ú™XÝY\ÙˆHØ[\ˆÚY\ÈÚ\™ÙY[ˆY][Û‹‚˜Ø[\—ÙÜ›Ý\Øš[\œÈHØ]™Y\ÝžH™XY[™[œÙ\ÈXXÚ˜[YH]]È™XÛÜ™Yœ˜[YH\Û[\YÈH\Ý›Ý[™\žK‚HÚ[ÝÙ\ˆ[žH›ÛÝÚ[™ÈHY\\ˆ[žHÝ^\È]HÝ\œ™[˜›Ý[™\žKX]Ú[™ÈH›ÜØ\™[Û›H]\˜]Ü‹ˆÜ›Ý\YÜÛ˜\ÚÝœ›Ý™\ÈHÜ™\‹Ý[ÛÝ[[™™\ÚYX[Ø[\ˆÚY›ÜˆÜÙB™Ü›Ý\ËˆHÚXÚÙ\ˆ[œÈH™XÛÜ™[™È[™™\ÝÜ˜][ÛˆÙˆHØ]™Y›\Ý\ÈÙ[\ÈH˜]™\œØ[ÙˆHš[\™YÜ›Ý\Ë‚‚Y\ˆH[š]X[Ü˜\˜Z[œËÜÝÜÝXÚ×Ü[˜™XÛÜ™È›Ú™XÝY›Øš™XÝÈ[ˆTHÝXÚÈÜ™\ˆ\Ú[™ÈH^\Ý[™Èš\Ú]YÙ]ˆ™\X]Yœ™Y™\™[˜Ù\È[™Øš™XÝÈ[™XYH™XXÚYœ›ÛHH[š]X[›ÛÝÈ\™BœÚÚ\Yˆ›ÜˆHÝÜ™Y[žKÜÝÜZ\˜Ù™™\œÈH›Ú™XÝYÙ^B˜™Y›Ü™HH›Ú™XÝY˜[YKˆ]ÚÚ\ÈÙXZÈÙ^\È[™ÙXZÈ˜[Y\È[™Ý\™\ÜÙ\ÈH˜[YB˜™Z[™HÛÛXÝX›HÙXZÈÙ^K[˜ÛY[™ÈH[˜Ý[Û‹\Ù\™]HÜˆ™XY‚•\È\ÈHÛÜšÈ\Ý[X]Ü‹ˆHÛÛXÝÜ‰ÜÈÙ\\˜]HX\šÈ\ÜÈ[™\Â™\[Y\›Ûˆ]™[™\ÜË‚‚˜Ù]WÝ\Ù\™]X[™\È™\›È\Ù\ˆÛÝÈÙ\\˜][Kˆ][œÙ\ÈHœ™\Ú’Q[ÈHš\Ú]YÙ][™ZY\ÝÜžHÚ]Ý]Y[™ÈH›ÜYØ][Û‚˜Ú\™ÙKˆÛ›H]ÈY]]X›HØ[ˆ™XÛÛYH[™[™Ëˆ\ØÛÝ™\š[™ÈHØ[YHQ˜YØZ[ˆX]™\È›ÝÙ]È[™HÝXÚÈ[˜Ú[™ÙYˆ›Ú™XÝYÝ\Ù\™]Xœ›Ý™\È]™[[Ýš[™ÈÛÝ\ÜÈQÈœ›ÛHHš\Ú]YÙ]™\Ù\™\ÈBœ]Y]YHY™™XÝÙˆÙ™™\š[™È\ÝHY]]X›HÛˆHš\œÝ[˜ÛÝ[\‹ˆ]œ™\]Z\™\ÈY]]X›\ÈÈ™HÜ™[˜\žHX›\ËˆH]\ˆ[˜ÛÝ[\ˆ\È›Â™Y™™XÝ]™[ˆYˆHY™™\™[Y]]X›H\È›ÝÈ]XÚYˆ›ÜˆÛ™H›ÝYÚKLÍBœÛÝË\Ù\™]H[\œÈHÜ™[˜\žH]Y]YKÛÜÝÈÛ™H\ÈHÛÝÛÝ[˜[™YÛ›Ü™\ÈÙXZË[[ÙH›YÜÈÛˆ]ÈY]]X›Kˆ]ÈÝÜ™Y\Ù\ˆ˜[Y\Â˜\™HØØ[›™Y\ÈÝ›Û™ÈYÙ\Ë‚‚˜ÜÝÝš\Ú]ÛÛ\ÜÙ\ÈÛ™HQ“ÈÜHX›HÜˆ\Ù\™]HÚ\™ÙK›Y]]X›H\ØÛÝ™\žH[™[ÝÜ™Y[šY\È[ˆ]\˜][ÛˆÜ™\‹ˆB›Y]]X›H™XÙY\ÈH[šY\È]™[ˆÛˆH˜[™ÙHX›KÚ\™H›È[šY\Â˜\™HØØ[›™YˆH›ÛÙˆ\Ù\ÈHÚXÚÙYÙXZË[[ÙHž]HØØ[ˆÚ[ˆB›Y]]X›H\È™\Ù[ˆ]\ÜÝ[Y\ÈHÛ˜\ÚÝÙˆHÜYX›H]]œ™\]Y\Ý[™[›ÝYÚ[™^ÜXÙH›Üˆ[ÜÜÚX›H\Ú\Ëˆ]\ˆÚ[™Ù\ÂÈ]X›H\™HÝ]ÚYHHÛ˜\ÚÝˆÝXÚ×ÜÝš[™ÜØ›Ý™\ÈBš[š]X[ž]HÛÝÛÝ[Ø[››Ý^ÙYYHÝXÚÈ[™ÝˆXXÚ›ÝÈYÂ›Û™H[š]\ˆž]HÙ^HÜˆž]H˜[YHÚ]Ø]\˜][Û‹[˜ÛY[™È[X\Ù\Â˜[™[šY\ÈÛZ]Yœ›ÛH˜]™\œØ[žHHÙXZÈ›YÜËˆHÛÛ\™\ÜÙYœ˜[™ÙHYÈ›ÈÝš[™ÈÛÝË‚‚‘›ÜˆH^XÚ]ËZÜÝ\Ý[X]KÜ˜^WÝÚÙ[˜\Ù\ÈHÚXÚÙY˜\™[˜H[˜ÛÙ[™ËˆX›H[™\Ù\™]HQÈ™[XZ[ˆ™[ÝÈHX›H›Ý[™Ú[HØ\\™Y[˜Ý[ÛœÈØØÝ\HH\Ú›Ú[[\˜[X›Ý™H]‚“›Û‹[XZ[ˆ™XYÚÙ[œÈÝ\X›Ý™H›Ý[\˜[ËˆHXZ[ˆ™XY˜[™XYH\È]ÈÝÛˆÚ\™ÙKˆØ[˜XÚÜÈÚ]XœÙ[Üˆ[\HØ\\™Bœ›ÝÜÈ\™HÚÚ\YˆXHÛÜÝ\™\È]™HHÜÚ]]™H[YÚXš[]HX\šÙ\‚™]™[ˆÚ][ˆ[\HØ\\™H\Ý‚˜Ü˜^WÚÙ^X™\Ù\™\ÈHÜšYÚ[˜[ÙXZËZÙ^H\Ý]™[ˆÛˆHÚÚ\Y™[˜Ý[Û‹[™Ü˜^WÝ˜[YX™\Ù\™\Èž]HØØÝ\œ™[˜Ù\ËˆH›Ý[™È\ÙY™›Üˆ\ÙH›Ú™XÝ[ÛœÈ]\ÝÛÝ™\ˆH[\™H™\^K‚‚˜Ø\\™WÜÛ˜\ÚÝX\ÈH›Û™[\HÈØ[˜XÚÈ›ÝÈÈHØ[YHÝ›Û™ÂœÛÝØØ[ˆ\ÙY›Üˆ\Ù\™]Kˆ]Ú\™Ù\ÈÛ™H[š]\ÈHØ\\™HÛÝ[Ú]Ý]HY]]X›KˆXXÚØ\\™Y˜[YHÝ\Y\ÈH›Ú™XÝY\™Ù]˜[™ž]H›YÈ[ˆÙ[Ü™\‹ˆH[œ]È\ÙHHÝ\œ™[Ù[ÛÛ[Â˜[™\ÜÝ[YHH]Y]YYØ[˜XÚÈ™YÚ\Ý˜][ÛˆÝ[^\ÝÈ]]ÈÜ‚•H™\^HXØÙ\È\ÙH›Ú™XÝY›ÝÜÈ[™ÚÙ[œÈ\È[œ]Ë‚‚˜XWÜÛ˜\ÚÝ]ÈH›ÛÝ›ÝÝ\H™[ÝÈ[Ø\\™Y\™Ù]È[™˜Ú\™Ù\ÈÛ™H\ÈH[X™\ˆÙˆ\˜[Y\Ëˆ]\Ù\ÈHš\œÝYÙHÛÝ›ÙˆHÝ›Û™È›ÝËÛÈH›ÝÝ\HØ[››Ý[˜X›HÙXZÈš[\š[™Ë‚˜›ÝÝ\WÜÛ˜\ÚÝÚ\™Ù\ÈÛ™H\ÈH[™ÝÈÙˆHÛÛœÝ[\˜[YKÚ[[™XYÈØØ[\ÝË[˜ÛY[™ÈH[š]Ú\™ÙH›Ü‚˜[ˆ[\H›ÝÝ\KˆÝš[™ÈÛÝÈ™XÙYHÚ[ÚÙ[œÈ[ˆXÛ\˜][Û‚›Ü™\‹ˆHÝXÚÈ[ˆš\Ú]ÈH\ÝÚ[š\œÝˆHÛÝ\˜ÙHÚXÚÂ˜ÛÝ™\œÈ›ÝÝ\WØÚ\™ÙX[™]È\ÙHžH]Y]YWÜ›ÝÝ\X‚˜Ù™™\—Ü›ÝÝ\X›Ý™\ÈZÚ[™ÈHØ]™Y›ÝÈœ›ÛH[ˆÜ[Û˜[ÛÝ\Â™\]Z]˜[[Èš\œÝ\ØÛÝ™\žHÛˆH™\^HÝXÚËˆ\\ˆÙ™™\œÈœ›ÛB›Ý\ˆÛÜÝ\™\ÈÜˆH\™[X]™HHÝXÚÈ[˜Ú[™ÙYÚ]\ˆB™š\œÝÚ\™ÙH\È[™[™ÈÜˆ[™XYHZYˆÛÝ\˜ÙHÛÛ™\ÈÚ\™HH^XØ[œÝ][Y[™XÝÜ‹ˆXXÚXÛÙY™YHÝ\Èœ™\Ú[™HÚ[ÛÜÝ\™Bš[š\š]È]È[™^YÜšYÚ[‹ˆÙXZÈÝÛ™\ˆ[™\È™\Ù\™HÜÙHY™\ÜÙ\Â[[HÞXÛH[™ËˆHÛÝ\˜ÙHÚXÚÈÛÝ™\œÈ\ÙH[šÜË\ØÛÝ™\žB˜[™HÛ˜\ÚÝØ[ËˆH›ÛÙˆ\ÜÝ[Y\È]Ú\™Y›ÝÝ\HQÂœÝ\HHØ[YH›ÝË[›ÝÝ\HÚÙ[œÈ\™H\Ú›Ú[œ›ÛH\™[˜H[™™XYÚÙ[œËÝÙ\š[™ÈÝXØÙYYË[™Ø\\™H™XYÈ[™˜[YH[™˜ÛÛœÝ[ž]HÛÝ[È\™HÝ\YYXØÝ\˜][K‚‚•HÛÝ\˜ÙKXÚXÚÙYÜÝÝ™XYØÚ\™ÙXÛÛXš[™\ÈH\™Ù\ˆÙˆHØ]™YTH[™™K\™\Ý[YHÚYÈÚ]XÝ]™HÛÝË\™Ý[Y[È[™ÛÈ˜\ÙB[š]Ëˆ]Ø]\˜]\È]HXXÚ[™H[Z]›Üˆ]™\žHÜÜÚX›H[œ]‚•HXZ[ˆ™\^KÜ›X[™XY›Ú™XÝ[Ûˆ[™[›š[™ÈÝXÚÈÜ]\ÙH\ÈØ[YH[\ˆ[™\ÝX›\Ú^XÝÚ\™Ù\È›Üˆ™\™\Ù[X›BÝ[Ë‚‚˜™XYÜ›ÝÜØ™\[™ÈH™K\™\Ý[YHÛÝÈÈH[›š[™ÈÝXÚË‚•Z\ˆÚYÝ™\›\ÈHØ]™YTH™Yš^ˆYˆHÚ[\È[›š[™ËH\šÙYXZ[ˆ›ÝÈÙY\È]ÈÝÛˆÚ\™ÙH[™HÚ[›ÝÈØZ]È›Ü‚™\ØÛÝ™\žKˆZÙWÜ[›š[™Ø™\Ù\™\È]XÜ›ÜÜÈ[œ™[]YÜÈ[™˜ÛÛœÝ[Y\È]ÛˆHš\œÝX]Ú[™È™XYˆ[›š[™×ÜÛ˜\ÚÝ›Ý™\ÂH^XÝÚ\™ÙH[™Ý›Û™ÈYÙHÙ\]Y[˜ÙK[˜ÛY[™È™]Z[™YTB˜[Y\ËˆHÛ˜\ÚÝ\[™ÈÛˆHÝ\YY\šÙYXZ[ˆ›ÝÈ[™˜Ø\\™HÚYËˆ]Ù\È›Ý™XÛÛœÝXÝ[œ™[]YÝ\Ü[™Yœ˜[Y\Ë‚‚˜™XYÜÛ˜\ÚÝ›Ú™XÝÈHÚ[™XYÈ[ˆÜ™\™YÝ›Û™È›ÝË‚•H™K\™\Ý[YH™Yš^™XÙY\ÈÝ\Ü[™YØ[\ˆÛÝËHØ]™Y[˜Ý[Û‚˜[™X›XÈTHÛÝËˆXXÚØ[\ˆÛÛšX]\È]È[˜Ý[Ûˆ›ÛÝÙYžBš]ÈÛÝÈ[ˆÝXÚÈÜ™\‹ˆHX]Ú[™È™\ÝYÜÝ›ÝXÝ[Ûˆ›Ý[™\žBœÙ[XÝÈH\šÙYÈ\™Ý[Y[ËˆÝ\ˆØ[\œÈ\ÙHš\Ú]ÚÜÝÜÛÝØˆH[›™\›[ÜÝØ[˜XÚÈÛÛšX]\È]Â™[˜Ý[Ûˆ[™HY]X›HTH›ÝËÛÈ]È\™Ý[Y[ÈØØÝ\ˆÛ˜ÙK‚•HÛÝÛÈHÜ›X[›ÙKHØ]™Y[˜Ý[ÛˆÙˆH\™XÝHZY[YÈØ[˜XÚËÜˆH˜]]™HÛÜ›Ý][™KžZY[[˜Ý[Û‹ˆY\ˆHÜ›X[›ÙH[Ý™\ÈÈHX›XÈÝXÚËB›š[XÙZÛ\ˆÛÛšX]\È›Ý[™ËˆØ]™YØ›ÙX\Ý[™ÝZ\Ú\È[‚™[\H]™\Ù[™K\™\Ý[YH™Yš^œ›ÛH[ˆXœÙ[Û™H[™™\]Z\™\Â™Z]\ˆH\™XÝØ[˜XÚÉÜÈØ]™Y[˜Ý[ÛˆÜˆHÝ[™\™ZY[œ˜[YB™›ÜˆHÝ\Ü[™YÛÝˆH]\ˆYÈÛ™HÛÝÚ]Ý]HÛÜÝ\™HYÙK‚•HÚXÚÙ\ˆ[œÈHš\ÚXš[]H\ÝˆÜÝÝ™XYØÚ\™ÙXZÙ\ÈBœ™Yš^[™ÝØ[\ˆ[™[˜Ý[ÛˆÚY[™X›XÈTH[™ÝÙ\\˜][K‚•HÛÛXš[™YÚ\™ÙH\ÈÛÈ[š]È\ÈH™\Ý[[™È[™Ýˆ›ÝØ[˜XÚÜÈ[™™XYÈ\ÙHÝ›Û™×Ù[šY\ØÈ™\Ù\™HYÙH[™ž]HØØÝ\œ™[˜ÙHÜ™\‹‚•HÚXÚÙ\ˆ[œÈH›ÙH[™THÛÚÝ\[ˆÜÝÜÝ\Ü›ÝØˆ\Âœ›Ú™XÝ[Ûˆ\Ù\ÈÝ\Ü[™YØØ[\œØÈ›][ˆHØ]™Y[˜Ý[ÛœÈ™[ÝÂHØ[˜XÚË\[™Y[ˆ˜\˜\™ÜÈ[™™XYX›HØ[\ˆØØ[Ë[™Z\‚™XXÚÛÝÚ]]ÈÝ\YYØ\\™HÚYˆ]HX]Ú[™ÈÛ™KX˜\ÙY\H›ÛÙˆÛÛœÝ[Y\ÈÛ™HØ]™YÈ›ÝÈ[œÝXYÙˆH^XØ[š[™[™ÜË‚‘›ÜˆÝšXÝH[˜Ü™X\Ú[™È›ÝXÝ[Ûˆ\È[ˆHØ[\ˆ˜[™ÙK˜\™[ØÝ\œÛÜ˜›Ý™\ÈY\ˆ]™\žHœ˜[YH]HÛÛœÝ[YY›ÝÜÈ\™B™^XÝHÜÙH]Üˆ™[ÝÈ]\ˆ[\™HÛÛœÝ[YYžHH[™‚˜Ø]™YÜ\™[Ü›ÝØ›Ý™\È]XXÚX]Ú[™È›Ý[™\žH\[™È]Â™[˜Ý[Ûˆ[™^XÝHHØ]™Y˜[Y\Ë]™[ˆ›Üˆ[ˆ[\H\™Ý[Y[›ÝË‚˜\š×Û™\ÝY›Ý™\ÈHÜ™\š[™È[˜\šX[Ý\š]™\È\[™[™ÈHØ[YBÚ[ˆH[\œ\YØ[\‰ÜÈ\Y\ÈÝšXÝH™]ÙY[ˆÛ\ˆ[™™Y\\ˆ›Ý[™\šY\ËˆHÚXÚÙ\ˆ[œÈ]\H\™Ý[Y[™Yš^˜[™H\[™Ü™\‹ˆH›Ú™XÝ[Ûˆ\ÜÝ[Y\ÈÛÛ\]HXYÈ[™Ø\\™BœÛ˜\ÚÝËÛÜœ™XÝ™[]]™H\›Ý[™È[™™\™\Ù[X›HÚÙ[œË‚•HÈ™YÜ™\ÜÚ[ÛˆÚXÚÜÈÝ\ÛÝ[È›Üˆ\Ý[˜Ý[™Ú\™YX›\Âœ\šÙY]ÛÈÜˆ™YH\Ë[ˆH™]™\œÙHÛÛ[X][ÛˆÜ™\‹‚‚˜ÜÝÝ˜[œØÜš\™\^\ÈHÙ\]Y[˜ÙHÙˆX›HÛ˜\ÚÝËˆH™^Q›]\ÝX]ÚHÜÙˆH[™[™ÈÝXÚËˆH[š]X[Ü˜\]\Ý˜Z[‚˜]HÝ]Y™XY›Ý[™\žH[™HÝXÚË\›ÛÝYÜ˜\]\Ý˜Z[‚˜]H[™ˆÛˆÝXØÙ\ÜÈH™\šYšYYÝ™X[HÛÛZ[œÈÛ™HØ\XÚ]B˜Ú\™ÙH\ˆ\Ý[˜Ý]Y]YYØš™XÝ[™Û™H™XYÚ\™ÙH]]›Ý[™\žK‚’]ÈÝš[™ÈÛÝ[[˜ÛÜœÜ˜]\ÈH[š]X[ÝXÚÈ[™]™\žHš\Ú]Y›ÝË˜[™Hš\Ú]YÙ]Ú^™H\]X[ÈH[X™\ˆÙˆ›ÝÜËˆHÛ˜\ÚÝÈ\™Bš[œ]Ëˆ\ÈÙ\È›Ý\ÝX›\Ú]H™X[X\Ý\YYH\XÝ[\‚˜[œØÜš\‚‚˜[›™YÚÜÝÝ×Ü]\ÙXÝ\ÈÚ]H[š]™\Ý\ÛÜÝˆH™^˜Ú\™Ù\È\™H[š]X[›ÜYØ][Û‹Û™HXZ[ˆ™XYÚ\™ÙH[™™[XZ[š[™ÂœÝXÚË\›ÛÝYØš™XÝËˆHÜÚ]]™H™Yš[Ü™Y]Ø[ˆ[^HHÛXÙK]™]™\žHÝXÚ™\]Y\ÝÝšXÝH™YXÙ\È]ˆHÛXÙHY˜[˜Ù\ÈHÝ\œÛÜ‹˜Ú\™Ù\È[žHÈ]ÛZXËÜˆÛÛ\]\ÈH[‹ˆ›ÜYØ]WØÚ\™Ù\Øœ›Ý™\ÈH\›Z[˜[[š]\ÈÚ\™ÙY^XÝHÛ˜ÙK[˜ÛY[™ÈÚ[ˆ]˜ÛÛœÝ[Y\ÈH\Ý[š]ÙˆH™\]Y\Ý‚‚‘›ÜˆHÚ\™Y›ÝÝ\HÙ[œÝ\È[ˆ›ÝÝY\ÝÛÛ™šYÝ\˜][ÛœË›ÝÝ\WØž]\Ø›Ý™\ÈBŒLŽXž]HXY\ˆ\Èž]\È\ˆÚ[Ú[\ˆ[™Mˆ\ˆÛÛœÝ[™XYÈØØ[[™\˜[YH\ØÜš\Ü‹ˆH›Û‹Yš^Y›ÝÝ\H[ÛÈÝÛœÂž]\È\ˆ[œÝXÝ[Û‹Û™H\ˆ[™H[H[™\ˆXœÛÛ]H[™K‚‘]™[ˆÙ]™[ˆX^[X[Xš][™ÝÈš]HLŽXš]™\Ý[‚‚˜ÝY\Ý^[Ý]ÛÈH›ÝÝ\HÝ™X[H[™\[™[HÙˆHÜ[Û˜[ÈÜÝˆ[ˆÝ[™[Û™HZ[ÈÙYYÜÝš[™ÜØÝ\ÈÚ][ˆ[\HÝš[™Âš\ÝÜžH[™[œÈÚ\™ÙWÜ›ÝÝ\\ØˆÚ]HÜÝ][œÝ[È^ÜYœÝš[™ÜÈ[™^\›˜[ÝÛ™\œÈš\œÝˆ›Ý]ÈÚ\™ÙHHš\œÝØØÝ\œ™[˜ÙB›ÙˆXXÚ›ÝÝ\HÝÛ™\ˆ[™Ý\™\ÜÈ\XØ]H›ÙY\È[[H™^XY‚ÛÛœÝ[È[™ÚÜ˜[Y\È\ÙHH^\Ý[™ÈÝš[™ÈÙ[œÝ\ËˆXY×Ýš\Ú]œ›Ú™XÝÈHÛ™È˜[YHÚ]HÚ\™YÝÛ™\ˆ\È›ÝÕš\Ú]ŽÛÛœÝ[Ú]Hš^Y›YÈÛX\‹ˆÚ\™YÙXY×Û˜[YX›Ý™\È[ˆ^\›˜[ÝÛ™\ˆÜ‚˜H™]š[Ý\ÛHÙY[ˆ^[ØY[˜Ý\œÈ›ÈY][Û˜[Ú\™ÙKˆHÛ™È˜[YBÚ]Ý]H™]Z[™YÝÛ™\ˆ\Ù\È›ÝÕš\Ú]Ž“˜[YX[™\ÈÚ\™ÙYžH[™Ý‚˜›Ú™XÝÛ˜[Y\Ø›Ý™\ÈHÜÚ][Ûˆ[ˆHÝÛ™\ˆ\Ý\]X[ÈHÛX[\‚›ÙˆH™XÙY[™ÈÛ™Ë[˜[YHÛÝ[[™H[X™\ˆÙˆÝ\YYÝÛ™\œË‚”ÚÜ˜[Y\È™]™\ˆY˜[˜ÙH]ˆÛÝ\˜ÙWÛÝÛ™\œØÛÛœÝXÝÈ\È\Ýœ›ÛBH\‹\\œÙHY[YšY\ˆX›Kˆ]ÚÚ\ÈÚÜ˜[Y\Ë\Ù\ÈHÝ\YYœÛÝ\˜ÙHX™[]ÜÚ][Ûˆ™\›ÈÚ[ˆ™\Ù[[™ÛÚÜÈ\XXÚ™[XZ[š[™Â›Û™È˜[YHžH]ÈÛÛ[ÚÙ[‹ˆÛÝ\˜ÙWØ[X\Ø›Ý™\È]H™]Z[™YšY[YšY\ˆÚ\š[™ÈH]\˜[	ÜÈ^[ØYYÈ›ÈÚ\™ÙHÚ[ˆ]^[ØYš\È[™XYH™Y[ˆÛÝ[YÜˆHÝÛ™\ˆ\È^\›˜[ˆHX›H\È[Ù[Y˜\ÈHÙ\]Y[˜ÙH[™^YžHÛÛ[ÚÙ[œËˆÛÜœ™XÝÛÚÝ\ÚÙ[œËœ™\Ú™˜[˜XÚÈÝÛ™\œÈ[™ÝÛ™\œÚ\ÙˆÛÝ\˜ÙHX™[È\™H[œ]ËˆHÛÝ\˜ÙB˜ÚXÚÈ[œÈØØ[›™\ˆ[\›š[™Ë™\ÝYØ\\™H[š\š][˜ÙKÛÝ\˜ÙH[™™XÛÙY˜[YHÜ™\‹[™ÝÛ™\ˆÝXœÝ]][Ûˆ[ˆHÝÙ\™YÛÛœÝ[Ë‚‚˜Ú\™ÙWÜ™XÛÜ™\[™ÈÛ™HXY\‹]ÈÝš[™ÈÛÛœÝ[È[™Bœ›Ú™XÝY˜[Y\ÈÈHÝ\YYš\Ú]™Yš^ˆ][œÈHØ[YHÙ[œÝ\ÈÝ™\‚\ÈÝ™X[HÝ\[™Èœ›ÛHHÝ\YY™K\›ÝÝ\HÝš[™È\ÝÜžK‚˜™\X]Ü™XÛÜ™›Ý™\È]H™]š[Ý\ÛHÙY[ˆXY\ˆÝ\™\ÜÙ\ÈB™[\™H\[™Y›ÙK]™[ˆYˆ[ˆ[›X]ÚYÛ™È˜[YHÜˆHÛÛœÝ[[‚]›ÙHÛÝ[]™H[˜Ý\œ™YH™]ÈÚ\™ÙKˆHÝÛ™\ˆÙ]ž]HÝ[˜[™Ýš[™È\ÝÜžH\™H™\Ù\™YˆHXÝ]™H›YÈ\ÈÛX\™Y‚•H™]\›™YÝš[™È\ÝÜžH™YYÈHX›HÙ[œÝ\ËˆH›ÛÙˆZÙ\ÈHÝÛ™\ˆÚÙ[œË˜]™\œØ[Ü™\‹š^Y\Ýš[™È\ÝÈ[™[œ][™ÝÈ\ÈÚ]™[ˆ[™œ™\]Z\™\ÈH™XÛÜ™ÛÝ[[Y\ÈHÛÜœÝ\‹\™XÛÜ™ÛÜÝÈš]‚•HÛÝ\˜ÙHÚXÚÈ[œÈH\œ˜^HÜ™\‹š^YX\ÚË^XØ[Y[]BœÙ[XÝ[Ûˆ[™Ú[Ø[Ëˆ]Ù\È›Ý›Ý™HÛÛ\[\ˆÝÙ\š[™ÈÝXØÙYYË‚‚•H[Ù[ÝX˜XÝÈH™XYÚ\™ÙHœ›ÛHHš\Ú]ÛÝ[[ˆYÂH[[YYX]H\Ù\™]HÛÝ[\Ý[˜ÝÝš[™ÈÛÝ[[™XÝX[X\šÂ˜Ø[™Y]\ÈÚ]Ø]\˜][Û‹ˆH™\^H™XÙZ]™\ÈH™\›Ë\ÛÝQÈ[™Z\ˆ›Ú™XÝYY]]X›HYÙ\ËˆÛÝ[Ú[[YYX]X[œÙ\ÈÜÙHQÂš[ÈHš\Ú]YÙ]Y\ˆ™\^K›Ýš[™È]ÈÝ[Ú^™H[˜Ü™X\Ù\Â›Û›HžHH[X™\ˆÙˆ™]š[Ý\ÛH[œÙY[ˆQËˆ\ÈZY[ÈH^XÝš\Ú]YÛÝ[›ÜˆHÝ\YY\ØÛÝ™\šY\ÈÚ]Ý]Ú\™Ú[™È[X\Ù\Ë‚”›ÝÝ\HÚÙ[œÈÛÛšX]H›ÝYÚHš\Ú]YÛÝ[ˆÛÜÙY\˜[YB›ÝÛ™\œÈ\™HÙ\\˜]HÝÙY\[šY\ËˆÛÝ[ØÛÜÙYØÙ[ØY\XØ]\ÂZ\ˆÝ\YYY™\ÜÈÚÙ[œÈ[™\[™[HÙˆ[Ý\ˆY[]Y\Ë‚•Z\ˆÛÝ[[™XY\œÙ\ˆX›\È\™HYYÚ]Ø]\˜][Ûˆ[™Â››ÝY[žHÜ˜^HÚ\™ÙKˆ\œÙ\—Ù[˜Ý[ÛœØÛÝ[ÈH›ÛÝ[™BœÝ\YY[X™\ˆÙˆ^XØ[[˜Ý[Ûˆ[šY\ÈÛˆHÝXØÙ\ÜÙ[^\œÙK‚˜ØXÚWÜÝÙY\[ÛÈZÙ\ÈÚ[™ÛHØØ[›™\‹X[˜ÚÜˆ]™[È[™™\Ù]]™[Ë‚’]ÈØ]\˜]Y™\Ý[\ÈHÝ[HÚ[˜ÙHH\Ý™\Ù]ˆHÛÝ\˜ÙHÚXÚÜÂœ[ˆH\œÙ\ˆ\]\ËH[›X]\šX[^™Y[˜ÚÜ‹ÛÛXÝ[Ûˆ™\Ù][™œÝÙY\ÛÛœÝ[\[Û‹ˆH›ÛÙˆ\ÜÝ[Y\È]HÝ\YY]™[Ù\]Y[˜ÙB›X]Ú\È\ÙH]È[™]™\ÝY[˜Ý[Ûˆ[šY\Èš]™[ÝÈB›XXÚ[™HÛÜ™[Z]‚•HXZ[ˆ™XYÙ™œÙ]ÈHš\œÝ]™H][H[™XYHZY\š[™È]ÛZXË‚˜[ØØ]WÜ™XÙ[[šÜÈÝXØÙ\ÜÙ[X›H[ØØ][ÛˆÈHÜÝÙË‚H˜Z[Y™\Ù\˜][ÛˆÜˆYÙ]ÚXÚÈ™\Ù\™\È›Ýœ™YH\ÝÈ[™HÙËˆH™]ÈÜˆ™]\ÙYQ\ÈXœÙ[œ›ÛHHÝ]Ý[™[™ÈÛÜšÛ\ÝœÛÈ[[YYX][HY\ˆ]È[œÙ\[ÛˆHXYÝY™š^\È[\H›Üˆ]ÛÜšÛ\ÝˆH™^]ÛZXÈX\šÈX^HÚ[™ÙH]ÈY[X™\œÚ\ˆHÚXÚÙ\‚œ[œÈHÜ™\š[™ÈÙˆH[ØØ][Ûˆ[™ÜÝÙÈ\]K‚‚˜™XÙ[ØÝ]š[™ÈHÛ™Ù\ÝÝY™š^ÙˆX›H[ØØ][ÛœÈÚÜÙHQÂ˜\™H[ˆHXYÛÜšÛ\ÝˆÝÙY\Ü™XÙ[™[[Ý™\È^XÝHÜÙHØ[™Y]\Â™\š[™È]ÛZXÈ[™™\Ù\™\ÈH™[]]™HÜ™\ˆÙˆH™[XZ[™\‹‚”™\X]YQÈ\™HÚ\™ÙYÛ˜ÙKˆH]™H[ØØ][ÛˆÝÜÈHÝY™š^[™˜H[˜Ý[ÛˆÚ]HØ[YH[™^™]™\ˆ]X[YšY\Ëˆ™X\ÜÙ[X›X›Ý™\Â][žH\XØ]KYœ™YH[[Y\˜][ÛˆÙˆHÙ[XÝYÙ]Ú]™\ÈHØ[YB˜Ø[™Y]HY[X™\œÚ\ˆ\È[ÝÜÈH[[YHÜ™\™Y\Ù]]\˜][Û‚Ú]Ý]™\]Z\š[™ÈY[XØ[œ™YK[\ÝÜ™\ˆ[ˆH[Ù[‚‚•HÜÝ]\Ù\È™[X\ÙWÛØš™XÝØ›Üˆ›Ý]ÛZXÈ[™Ü™[˜\žHÛÜšË‚‘›ÜˆHÜÚ]]™H][ÝKÜÝÛØš™XÝØYÙ]›Ý[™È\ÈÚÛHÜ›Ý\ÈÙ‚Ù[KØ]\˜][™È]HXXÚ[™H[Z]ˆH™[XZ[š[™È™XÝÜˆ\ÈB™^XÝ[˜ÛÛœÝ[YY™Yš^ˆX›HšY[ÛÝ[ÈÛ›HY™™XÝHÙ\\˜]B™ÝY\ÝÝÙY\[Ù[ˆH›ÛÙˆZÙ\ÈH™XÙ[QÙËÛÜšÚ[™È\™[˜Bœ\][Ûˆ[™X›H™YÚ\Ý˜][Ûˆ\ÝÜžH\È[œ]Ë‚‚˜ÛÝ[ÜÙ\\˜]XÛÝ[Èš\Ú]YQÈ[ˆH™KX]ÛZXÈ™YÚ\Ý˜][Û‚˜[™Y™\œ™Y\ÝËˆ[ÜÝÙY\ØYXÝÈ]ÛÝ[™Y›Ü™HY[™Â›Ü™[˜\žHX\šÈØ[™Y]\Ëˆ]›Ý[™ÈXXÚÙˆH™YHÜÝX]ÛZXÈ\ÝÂ\ÈÜ›Ý\ÈÙˆÙ[HÚ]]X\ÝÛ™HÜ›Ý\\YXÙK[ˆYÈ›Ý\‚˜[œÚ][Ûˆ˜]Ú\Ëˆ\ÈÝ[Hš]È]™[ˆ›Üˆ™YHX^[X[[™ÝË‚•H›ÙHÚXÚÙ\ˆÛÛ\\™\È›Ý\ÝÜÝÙY\Ø[™[ÜÝÙY\ØÚ]Bœ›ÙXÝ[Ûˆ[˜Ý[ÛœÈ[™[œÈH\™Ý[Y[Ü™\ˆ]H]ÛZXÈÝ\‚’]™[[Ý™\ÈÛ›HHÛÈÚXÚÙY\š]Y]XÈ\ÜÙ\[ÛœÈœ›ÛH\ÙH›ÙY\Ë‚•HÛÝ[ÈÝ\YYžHH˜XÙHÝ[\[™ÛˆHÛ˜\ÚÝ\ÜÝ[\[ÛœË‚‚•™YHÛÝ\˜ÙKXÚXÚÙY[\œÈš]™HHÜÝX]ÛZXÈÝ\ˆÝÙY\Ø˜]Ú\Øœ™]\›œÈHÝ]Ý[™[™È˜]ÚÛÝ[™[XZ[š[™ÈØ[˜XÚÈYÙ][™œØ]\˜][™ÈØš™XÝ[ÝØ[˜ÙH›Ý[™Y\ÈÙ[KˆØ[˜XÚ×ÜÝ\Ø˜Ø\È[™]š\ÚX›HÝ\ÈžHHY™\œ™Y\Ý[™ÝˆÝÙY\Ü]\ÙX\ÝÈÝšXÝ^]\Ý[ÛˆYØZ[œÝH[[Ý[XÝX[HÚ\™ÙY‚˜ÝÙY\Ø[™Ú[›ÚÙXÛÛ\ÜÙ\È\ÙH[\œÈ[™›ÜØ\™ÈHØ[YB›Øš™XÝ[ÝØ[˜ÙHÈ™XÛ[X][Û‹ˆÛ›H™[XZ[š[™ÈYÙ]Ø[ˆÝ\Ø[˜XÚÜË‚‘XXÚØ[˜XÚÈÛÜÝÈ[ˆ[š]È[™^XÝ^]\Ý[Ûˆ™\]Z\™\È[›Ý\‚œ™\]Y\Ý™Y›Ü™H]\ÙKˆÜÝÝ×Ü]\ÙX›ÝÈXÜ™X\Ù\ÈHÝ]Ý[™[™Â˜Ø[˜XÚÈÛÝ[\ÈÙ[\ÈÛÜšË˜]Ú\È[™Ü™Y]ˆH™Y\ÙYÝY™š^™Ù\È›ÝÛÛœÝ[YHØ[˜XÚÈÛÜšËˆ]È[™Ý\È[˜Ú[™ÙY[™Hš\œÝœÜÚ]]™H˜[[˜ÙHY\ˆÝÙY\[™ÈØ[ˆÚYÛ˜[]\ÙHÚ[ˆH\™[˜HÛÜšÂš\È[ÛÈ[\KˆHÚ[™ÛK\Ý\›ÛÙˆÛÝ™\œÈZ]\ˆ™\Ù\˜][ÛˆÝ]ÛÛYK‚•H™\X]YXØ[›ÛÙˆ\Ù\Èš^Y™XY[™\ÜËHÝ\YYÜÝX]ÛZXÂœ\][Ûˆ[™\Ý[™ÝËÚ]›È[\™[š[™È[ØØ][ÛˆÜ‚œ™K\™YÚ\Ý˜][Û‹ˆH\Ý[X]HÛÝ™\œÂ›ØœÙ\™YØš™XÝÈ[™Ù\È›Ý\ÝX›\Ú[ˆ^XÝXHX\ÛÝ[‚‚’[ˆÝY\ÝÛ^[Ý]œœØÝÙY\ÚY[]Y\ØÛÝ[È\Ý[˜ÝÝš[™ÂšY[]Y\ÈÝ™\ˆ[ØœÙ\™Yž]HÛÝËÙ\\˜][Hœ›ÛHHÝY\ÝœÝÜ˜YÙHÙ[œÝ\ËˆXXÚž]HÛÝ™[XZ[œÈ[ˆØØÝ\œ™[˜ÙH[ˆH˜[œØÜš\‚][™ÝÈ\ÈHÛÛ[ÚÙ[ˆ™\Ù[[ˆHš^YØ][ÙÈX]™\Â˜›ÝÝÙY\Ù]È[˜Ú[™ÙYˆH[œ]Ø][ÙÈ™\™\Ù[ÈH[šY\È[‚˜ËZÜÝÙš^Yš[˜Ø\ÈH[ØØ][Ûˆ˜Z[\™HY\ÜØYÙKˆHÚXÚÙ\ˆ[œÂH[[YHØ][ÙÈÛÚÝ\ˆX\[™ÈXÝX[ž]\ÈÈ^XÝÛÛ[ÚÙ[œÂš\È[ˆ[œ]\ÜÝ[\[Û‹ˆÝ\ˆ›Üœ›ÝÙYÙ^\È[™Ú\™YÝš[™ÜÈÙˆ]›[ÜÝž]\È\ÙHÛÛ[\]X[]KˆÛ™Ù\ˆÚ\™YÝš[™ÜÈ\ÙHHÝÛ™\ˆY™\ÜË‚•HÛÈÙ]È]™H\Ú›Ú[YÜËÛÈ\]X[[Y\šXÈÚÙ[œÈØ[››Ý˜ÛÛYHXÜ›ÜÜÈ[KˆÝÙY\Ü™XÛÜ™›Ý™\ÈXXÚ[œÙ\[Ûˆ™\Ù\™\Â›Y[X™\œÚ\[™HÛÛXš[™YØ\™[˜[]KˆHÚXÚÙ\ˆ[œÈHÙXZÂ›ÝÛ™\ˆ[™\È[™HØ]\˜][™ÈÝ[KˆH›ÛÙˆZÙ\ÈÝX›HY[]BÚÙ[œÈ\È[œ][™ÚXÚÜÈHØØÝ\œ™[˜ÙHÛÝ[YØZ[œÝ™\^YYÛÝË‚’]\ÜÝ[Y\ÈHÚÙ[œÈ\ØÜšX™HÜÙHÛÝÈ[™Ù\È›Ý™\šYžHB›Y™][YHÙ[X[XÜÈÙˆ\ÝÙXZÈ™Y™\™[˜Ù\Ë‚‚˜ÝÙY\Û˜[Y\Ø\[™ÈH›ÝÝ\HXYË[˜[YHØØÝ\œ™[˜Ù\ÈÈHÝ\YYœÝÙY\\ÝÜžH[™[œÈHØ[YHY[]HÛÝ[\‹ˆ]\Ù\ÈHÚ\™Y›ÝÛ™\ˆÚÙ[ˆœ›ÛH›Ú™XÝÛ˜[Y\Ø]™[ˆYˆH^[ØYØ\È[™XYHÚ\™ÙY˜\ÈHÛÛœÝ[ˆ[›X]ÚY˜[Y\È\ÙHHÝ\YY[\Ü˜\žHÝÛ™\ˆÚÙ[œË‚•H›ÛÙˆ\ÜÝ[Y\È\ÙHÚÙ[œÈ\ØÜšX™HH™]ÛH[ØØ]YÛÜY\Ë‚•HÚÜ[˜[YHš^YØ][ÙÈ[™ÛÛ[Y\XØ][ÛˆÝ[\K‚‚˜ÚXÚÙYÚÜÝØÞXÛXÛÛ›™XÝÈHÛÈÝYÙ\ËˆÛˆÝXØÙ\ÜÙ[™\^KHÚ\™ÙHÝ™X[H[™\Ý[˜ÝÝš[™ÈÛÝ[™YYH]\ÙH›ÛÙ‹žZY[[™È^XÝœ™YK[\ÝY[X™\œÚ\[™›È[™[™ÈÛÜšËˆH™Z™XÝY˜[œØÜš\X]™\ÈHÝ\YYØ[™Y]H[™œ™YH\ÝÈ[˜Ú[™ÙY‚•H™\^HXØÙ\È]™\žH˜XÙHÚ]HX]Ú[™ÈØØÝ\œ™[˜ÙHÛÝ[[™B˜[—Ú\ÝÜžXÚ]™\ÜËˆXXÚÚ]™\ÜÈ\ÝÈHš\Ú]YÙ][™[™[™ÂœÝXÚÈ™Y›Ü™H[™Y\ˆHÝ\ˆ]ÈÛÛ™][ÛœÈÛÝ™\ˆH[š]X[™YÚ\ÝžB˜[™š[Z]]™Hš[™[™ÜË›Ý[\K\ÝXÚÈ›Ý[™\šY\Ë™\™\Ù[X›B˜Ø\XÚ]Y\È[™Ü™\™Y˜[œÚ][ÛœÈ›ÜˆXXÚ›ÝÈ[™HXZ[ˆ™XYˆH›ÛÙˆÚXÚÜÂ\ÙHÛÛ™][ÛœÈÚ]Ý]\ÜÝ[Z[™ÈH™\^HÝXØÙYYËˆ™Z]\ˆBÚ]™\ÜÈ›ÜˆH™Z™XÝ[Ûˆ]\È\ÙˆH[[YHTK‚‚˜ÚXÚÙYÙœ˜[YWØÞXÛX\š]™\ÈHÝXÚÈ[œ]È]™\^Hœ›ÛB˜XZ[—ÜÛ˜\ÚÝˆ][\›X]™\ÈHØ[\ˆÜ›Ý\ËXÝ]™H[˜Ý[ÛœËšY[ˆ˜\˜\™ÜË™XYX›HÛÝÈ[™Ý\œ™[\™Ý[Y[ËˆÜ˜^WÜÝXÚØ[ˆX\ÈXXÚ[™Ú[[ÈH\Ú›Ú[ÚÙ[ˆ˜[™Ù\Ë™\Ù\š[™ÂœÝXÚÈÚY[™]™\žHž]HÜÚ][Û‹ˆH™\Ý[[™È[XYÙH[™™\ÚYX[˜Ø[\ˆÚYš]™HH›ÜYØ][Ûˆ[™ÝÙY\›ÛÙ‹ˆH\ÝÜžBÚ]™\ÜÈ\ØÜšX™\ÈHX][X]XØ[[XYÙKÚ]Ý][ˆ[™\[™[BœÝ\YY^XÝ]X›HÝXÚËˆ[˜Ý[ÛˆØ\\™HÚYË›Ü›X[^™YœÛÝ\ÜÈ\Ù\™]HYÙ\ËHÜ›Ý\ÈÝ\YYžHÜ›Ý\YÜÛ˜\ÚÝ˜[™HX\šÈ\][Ûˆ\™H[œ]ÈÈ\ÈÛÛ\ÜÚ][Û‹‚‚ˆÈÈÛÜÜ[Z^˜][ÛœÈ[™œ˜[YH›Ý[™Â‚•HÛÜ[Ù[[ÛÈ›Ý™\ÈY™\œ™YÜš]KX˜XÚÈ\]Z]˜[[È™\X]YÜš]\ÈÈHØ[YHÛÝ›Üˆ]™\žHš[š]HÙ\]Y[˜ÙHÙˆ[™XÙ\È[™Ý[˜š[˜\žHÜ\˜][Û‹ˆ]\ÜÝ[Y\ÈH™K\™\ÛÛ™Y\Ý[˜][Û‹›È[\™[š[™Â›ØœÙ\™\œÈ[™HØ[YH[™^Ù\]Y[˜ÙH[ˆ›Ý]˜[X][ÛœËˆ]Ù\È›Ýœ›Ý™H]HTÕÛ\ÜÚYšY\ˆ[\ÈÝ]]™\žHØœÙ\™\‹ˆHÛÝ\˜ÙH“B˜ÚXÚÜÈ›ÜˆHÝ\YÙ]XÝ]™HÛÚÜËHYHÐÈÝ\Ø[\[™˜[ØØ][Ûˆ˜][[š™XÝ[Ûˆ™Y›Ü™H][\[™È\ÈÜ[Z^˜][Û‹ˆ]Ø[‚œ™\ÛÛ™HÙ\Z[ˆØØ[XYˆØ[È[™[™^YÝÜ™\Ëˆ[ˆ[™^YÝÜ™B˜Ø[ˆÜ›ÝÈHX›H[™˜Z[ˆÒ[YÙ\ˆÛÜ\Ý×J‹‹Ý\ÝËÚ[YÙ\—Ø›ÙKœœÊB˜[™ÜÝÜ™H\Ý×J‹‹Ý\ÝËÛÛÜÜÝÜ™\ËœœÊHÛÛ\\™HÙ[XÝYØ\Ù\ÈÚ]›Ü™[˜\žH]˜[X][Û‹ˆH›Ú™XÝ[Ûˆ[[X\È™\]Z\™HÛ™HÛÜHÚ]›Âš[\›YYX]HØœÙ\™\œË™XY[™ÈZ]\ˆH[™^[ˆ[˜\šX[[œ]Ü‚H\Ý[˜][Ûˆ]Ù[‹ˆH\ÝØ\ÙH\ÈY[\Ý[ˆ›È[[XH\ÝX›\Ú\Â]]™\žHTÕÙ[XÝYžHHÜ[Z^™\ˆYY]È\ÙH\ÜÝ[\[ÛœË‚’Ø[šHÚXÚÜÈÚ^Ü\˜][ÛœÈYØZ[œÝÚY[™Y[YÙ\‚˜\š]Y]XÈ›ÛÝÙYžHÛÛ™\œÚ[ÛˆÈÚYÛ™YXš]˜[Y\Ë‚‚”[ˆ™\\ÈÙ\\˜][HÛˆ™\šYšXØ][Û‹Ùœ˜[YKœœØ[™™\šYšXØ][Û‹ØÛÛ›ÛœœØ‚•^HÚXÚÈ\š]Y]XÈ›Üˆ™YÚ\Ý\ˆÜ[œËš^YÐS[™“ÔÐS˜[™Ù\Ë˜[™›ÜØ\™[™˜XÚÝØ\™œ˜[˜Ú\Èœ›ÛHHÜÝY™]Ú[œÝXÝ[ÛˆÚ[\‹‚•H˜[Y]Üˆ\Y\ÈHÛÜœ™\ÜÛ™[™È\Ý™YXØ]\Ëˆ\ÈÙ\È›Ýœ›Ý™H™XXÚXš[]HÜˆ™YÚ\Ý\ˆ[š]X[^˜][ÛˆXÜ›ÜÜÈHÛÛ›ÛY›ÝÈÜ˜\‚‚•H™\šYšXØ][Û‹ÜÝÜ™KœœØ[Ù[›Ý™\ÈH\Ý˜[YH]XXÚX›H[™š[YÙ\‹ZÙ^HZ\ˆ[™™\Ù\˜][ÛˆÙˆ[ÝXÚYY™\ÜÙ\ËˆÜ][™ÈH˜]Ú˜]HÛ[™È›Ý[™\žH™\Ù\™\ÈH™\Ý[Ú[ˆ^XÝ][Ûˆ™\Ý[Y\È[˜Ú[™ÙY‚•H[Ù[\ÜÝ[Y\È™\ÛÛ™YY™\ÜÙ\È[™˜[Y\È[™›È[\›YYX]HØœÙ\™\œË‚’]Ù\È›Ý\ÝX›\ÚY]]X›HÝX\™ÈÜˆÛÛ˜Ü™]HÝÜ˜YÙHÛÜœ™XÝ™\ÜË‚‚•™YH\\ˆØ[šH\›™\ÜÙ\È[ˆÜ˜ËÚ[YÙ\—Ø›ÙKœœØÚXÚÈ]\˜][Û‚˜ÛÛœÙ\˜][ÛˆXÜ›ÜÜÈH[[œÚYÛ™Y™\ÚYX[˜[™ÙKÛ™HÝ\Ù‚˜[—Ø˜]Ú[™Hš[™K]\›HÝ[KˆHÛ™K\Ý\ÚXÚÈÛÛ\\™\ÈH™\Ý[Ú]ÛÝ\˜ÙNŽ™]˜[[™™\šYšY\ÈH™^Ü\˜[™[™\›Z[˜][Û‹ˆ›Ü‚˜ÛÛ[]]]]™HÜ\˜]ÜœÈ][ÛÈÚXÚÜÈ]˜[X][ÛˆÚ]ÝØ\Y\™Ý[Y[Ë‚‘›Üˆ][\XØ][Û‹Ø[šHÚXÚÜÈ›Ý]˜[X][ÛˆÜ™\œÈYØZ[œÝZ\‚œ™\ÜXÝ]™HÜ˜\[™È›ÙXÝËˆ™\\È›Ý™\È[ˆÚÜÝÜ™\Ý[YKœœ×JÜÝÜ™\Ý[YKœœÊB]HÚXÚÙY˜]ÚÜ›ÙXÝØ™YXØ]H[\Y\È\]X[]HÙˆÜÙBœ™\Ý[È›Üˆ[ÚYÛ™YXš]Ü\˜[™ËˆHÛÝ\˜ÙHÚXÚÙ\ˆÛÛ\\™\ÈBœ™YXØ]H[™ÚXÚÜÈHØ[Ú]KˆH\›™\ÜÈÙ\È›Ý^XÝ]HB™\Ý[˜][ÛˆÜš]KˆHÚXÚÜÈX]™HTÕÙ[XÝ[Û‚˜[™HY™™XÝÈÙˆ\Þ[˜Ú›Û›Ý\È›ØÙ\ÜÈÚYÛ˜[ÈÜ[‹‚‚ˆÈÈÝš[™È˜[œÙ›Ü›H˜]Ú\Â‚”[ˆ™\\ÈKXÜ˜]K]\HXˆ™\šYšXØ][Û‹ÜÝš[™×Ø˜]ÚœœØˆHÚXÚÙ\‚˜ÛÛ\\™\ÈÛÈ^XÝ]X›H[\œÈÚ]ÜÝš[™×ØØ[œœ×J‹‹ÜÜ˜ËÜÝš[™×ØØ[œœÊK‚‚‹H™\X]ÛÝ™\™›ÝØ[ˆÜÝX‹œœ×J‹‹ÜÜ˜ËÜÝX‹œœÊH\Ý[™ÝZ\Ú\ÈBˆ\š[Ù›ÙXÝX›Ý™HHÚYÛ™YÚ^™H[Z]œ›ÛHH™\Ý[]^XÝBˆš[È][Z]Y\ˆ™[[Ýš[™ÈH˜Z[[™ÈÙ\\˜]Ü‹ˆHš\œÝØ\ÙBˆ˜Z[È™Y›Ü™HÝ\[™ÈHY™™\‹ˆÛ›HHÙXÛÛ™™YYÈHY™™\ˆX\šÙ\‚ˆ›ÜˆHZ\ÜÚ[™È\›Z[˜]Ü‹ˆH›ÛÙˆÛÛ\\™\È›ÝØ]\˜]Y[œÚYÛ™YˆÜ\˜][ÛœÈÚ]HX][X]XØ[›ÙXÝ[˜ÛY[™È›ÛœÜÚ]]™HÛÝ[Ë‚ˆHÚXÚÙ\ˆ[ÛÈ[œÈH\œ›ÜˆØ[Ú]Kˆ[ØØ][Ûˆ[™HÙ\\˜]Bˆ[\œ™]\ˆ™\Ý[\Ú^™HØ\\™HÝ]ÚYH\ÈÚXÚË‚‹H˜[œÙ›Ü›WØ˜]ÚZÙ\ÈHÚYÛ™Yš]]\›ˆ›ÜˆH[X™\ˆÙˆ™[XZ[š[™Âˆš\Ú]ÈY\ˆHÝ\œ™[Û™Kˆ›Üˆ]™\žHØ\œ›ÛHH›ÝYÚKBˆ˜]Ú\È›Û™[\H[™ÛÛœÝ[Y\ÈHØ\ÜˆX]™\È›È\\ˆš\Ú]Ë‚ˆHÝ[HÙˆ]È[™Ý[™]È[œÚYÛ™Y™\ÚYX[\]X[ÈHÜšYÚ[˜[ˆ™\ÚYX[\ÈÛ™K]™[ˆ›ÜˆHÛÜÙˆ—š\Ú]ËˆH\Ý[™^YÜ™Y\ÂˆÚ]H\š]Y]XÈ›ÙÜ™\ÜÚ[Ûˆ[Ù[È—ˆHØ[\ˆÝ[\™›Ü›\ÂˆHš[˜[ÛÛ›ÛY˜[˜ÙK‚‹H˜[œÙ›Ü›WÛ™YYYÙ[XÝÈ][ÜÝÛ™H˜[œÙ›Ü›X][Ûˆ\ˆ›Û™[\Bˆ˜]ÚˆHÙ\]Y[˜ÙH[Ù[›Ý™\È\]Z]˜[[˜ÙHÈ™\X]Yž]H™]™\œØ[ˆÜˆ™\X]YTÐÒRH\\ˆÜˆÝÙ\ˆÛÛ™\œÚ[Û‹ˆ™]™\œÚ[™ÈÚXÙH™\ÝÜ™\Âˆ]™\žHž]Kˆ\Z[™ÈZ]\ˆØ\ÙHÛÛ™\œÚ[ÛˆÚXÙH\ÈHØ[YHY™™XÝˆ\È\Z[™È]Û˜ÙK‚‚•HÛÛXÝÜˆ[Ù[ÚXÚÜÈH›ÙXÝ[Ûˆ™\ÚÛYX[™˜Ú\™Ù\×Ý[[ÙYXY]ÙÈÚ]H[™[™È]Y]YH™\™\Ù[YžHH™XÝÜ‚›Ùˆ[™XÙ\ËˆH[™[™ÈÝÙY\\ÈHZ[š[][H™\ÚÛÙˆÛ™KˆÝ\Ú\ÙHB™\ÚÛ\È]X\ÝK[™\Ù\ÈHÙ[XÝYÛXÞH˜][ÈY\ˆ›ÝœØ]\˜][™È][\XØ][ÛœËˆHÜ™[˜\žHÝ\Ü][ÝX\Ù\ÈH˜]]™B˜\Ú^™XØ\ÝÛˆHÜÚ]]™H™\]Y\Ý[™HZ[š[][HÙˆÛ™H[š]ˆHÚXÚÙ\‚œ[œÈ]È\ÙH[ˆØ×ÜÝ\[˜ÛY[™ÈH™\›Ë\\˜[Y]\ˆ[˜Ü™[Y[[ž\\ÜË‚˜\˜Ù[ØÙZ[[™ØÛÛ\]\ÈHX\Ý[YÙ\ˆÛÝ™\š[™ÈHØØ[Y[[Ý[Ú]Ý]Ý™\™›ÝÚ[™È]HX^[][H[œ]ˆØ[šHÙ\\˜][HÛÛ\\™\È]Ú]HÝ[™\™Xœ˜\žIÜÈ]—ØÙZ[
+L
+X‚‚•HX[Ù[ÚXÚÜÈ]Û™HØ]\˜][™ÈÚ\™ÙH›ÜˆH˜]Ú\]X[Â˜Ú\™Ú[™ÈY\ˆXXÚš\Ú]ˆÚ]™[ˆHÜÚ]]™HÛÜÝX™[ÝÈHš^Y™\ÚÛ[™HØ\›ÈÜ™X]\ˆ[ˆHš\œÝ™\ÚÛXÜ›ÜÜÚ[™Èš\Ú]™]™\žH›Ü\ˆ™Yš^™[XZ[œÈ™[ÝÈH™\ÚÛˆHÛÝ\˜ÙHÚXÚÙ\‚˜[ÛÈÛÛ\\™\ÈHÛÛXÝÜ‰ÜÈÚ\™ÙWØÛÝ[ˆHÛÛ\ÜÙYÚXÚÙYØ˜]Ú\Ù\È]ÛÝ[HK[Z][™HXÝX[ÛÛ›Û\]KˆYˆB˜ÛÛXÝÜˆØ\È[™XYHYK^XÝHÛ™Hš\Ú]\ÈYZ]YˆYˆH˜]ÚœÝÜÈÚÜÙˆKÚ]š\Ú]È™[XZ[š[™ËH™\ÚÛ\È™Y[ˆY]‚•H›ÛÙˆÙ\È›ÝÛÝ™\ˆš[™[™È™\ÛÛ][Û‹˜ÛÜK[Û‹]Üš]HÝÜ˜YÙKÝ[™\™Xœ˜\žHž]H›Ý][™\ËH[Z[™ÈÙ‚š[\œ\ÈÜˆ™]˜[Y][ÛˆY\ˆHš[˜[^™\‹‚‚ˆÈÈÛÛ\[\ˆÜ\˜[™È[™œ˜[YHÚ^™\Â‚–ÓÛÜÛÜ™×Jœ˜YÛY[ËÛÛÜÝÛÜ™ËœœÊH›Ý™\È]H›ÙXÝ[Ûˆž™[˜ÛÙ\ˆXØÙ\È^XÝHHMËXš][™XÙ\È[™ËXš]ÜÛÙ\Ë™\Ù\š[™Â˜[™YHšY[Ëˆ›Üˆ[XY\ˆ[™›ÙKY[™ÜÚ][ÛœÈHÛÛ\[\‚œ™Z™XÝÈ[œ™\™\Ù[X›HÛÜZ\œË[˜ÛY[™ÈH^˜H“ÔÐSÛÝ‚‘]™\žHÙ[™\˜]YZ\ˆ\ÜÙ\ÈH˜[Y]Ü‰ÜÈÛÜÛX]Ú\ØˆH™YÚ\Ý\‚›[Ù[ÚXÚÜÈH[žH[™˜XÚÈYÙHÙ\\˜][HÚ]˜[YÛÛ›ÛË˜H›Ûž™\›È[YÙ\ˆÝ\›Üˆ[Y\šXÈÛÜÈ[™[ˆ[˜XÝ]™HÛÜÙHÛÝ›ÛˆÙ[™\šXÈ[žKˆH›ÙK]\˜]ÜˆØ[[™ÛÚÜÈ™]ÙY[ˆÜÙB˜[œÚ][ÛœÈ\™H[˜ÛÛœÝ˜Z[™YˆHÙ\\˜]HÐQH™\Ý[ÛÝ™\œÈ]™\žBœÚYÛ™Y[[YYX]Hœ›ÛH8¢$MLÍH›ÝYÚMLÍ‹‚‚‚–Ðœ˜[˜ÚÝÙ\š[™×Jœ˜YÛY[ËØœ˜[˜ÚœœÊHÚXÚÜÈHXÝX[\ÜXÙ[Y[™[˜ÛÙ\ˆÝ™\ˆ[Z\œÈÙˆ\Ú^™HÜÚ][ÛœËˆH˜[Y]ÜˆXØÙ\È]Â™XÛÙY\™Ù]^XÝHÚ[ˆH\ÜXÙ[Y[š]È[™H\Ý[˜][Û‚š\È[ˆHÝ™X[Kˆ]Ú[™È[ˆ[‹\˜[™ÙH[\[™Ý\[™È™\Ù\™\ÈBœ™YÚ\Ý\œÈ[™ÛÛœÝ[ÛÛˆ›ÜˆHÚ^™YÚ\Ý\ˆÛÛ\\š\ÛÛˆÜ\˜]ÜœÂH›ÛÙˆ\š]™\ÈHœ˜[˜ÚXÚ\Ú[Ûˆœ›ÛHÛÈ[YÙ\ˆÜ\˜[™ÈÚ]™Z]\ˆ[\Û\š]Kˆ]^XÝ]\ÈHÛÛ\\š\ÛÛ‹“T[™›ÛÛX[‚›X]\šX[^˜][Ûˆ]\ÈHÝ\YYÛÛ[X][Ûˆ[™ÚXÚÜÈBœÝÜ™Y™\Ý[]™[ˆÚ[ˆ]Ý™\Üš]\ÈHÛÝ\˜ÙKˆHØ[YH[š]ÚXÚÜÂ›Ü\˜[™™]™\œØ[Ú[ˆHØØ[\X\œÈÛˆHšYÚHÝX\Hš]›Ü‚š[YÜ˜[›Ø][[YYX]\Ë[™HÙ[XÝYÈ›Üˆ[YÙ\ˆ[[YYX]\È[™˜ÛÛœÝ[\ÛÛ[YÙ\ˆ\]X[]HÚ]Z]\ˆÛ\š]Kˆ\ÙHÝ][Y[Â˜\ÜÝ[YH™\ÛÛ™YÜ\˜[™È[™^ÛYHY™™XÝÈÙˆ]˜[X][™È[H[™™›Ø][™Ë\Ú[ÛÛ\\š\ÛÛœË‚‚‚–ÓÝÙ\š[™×Jœ˜YÛY[ËÛÝÙ\š[™ËœœÊHÛÛ\[\È[ˆ\˜š]˜\žHš[š]HÙ\]Y[˜ÙB›Ùˆ™\ÛÛ™YØØ[\ÜÚYÛ›Y[È™Y›Ü™HØ[[™ÈH™YÚ\Ý\ˆ[Ù[	ÜÂ˜^XÝ]XˆH›ÙXÝ[ÛˆÙ[Z]\—J‹‹ÜÜ˜ËÛÝÙ\š[™ËœœÊH\ÈÚXÚÙY™\˜˜][KˆHÚXÚÙ\ˆ[ÛÈÛÛ\\™\ÈHÜ\˜]Ü‹]ËY]™[X›H[‚˜ÛÙYÙ[‹œœØÚ]H\š]Y]XÈ[\ˆÜ™\ˆ[™ÜÛÙH[X™\œË‚‘›Üˆ]™\žHZ\ˆÙˆž]K\Ú^™Y™YÚ\Ý\ˆÜ\˜[™ÈH›ÛÙˆ™XÛÝ™\œÈB™šY[Ë[˜ÛY[™ÈHÜšYÚ[˜[SP’Sˆ\™Ý[Y[Ë]™[[™ÛX\ˆÈš]‚’[˜[Y]™[ÈX]™HHÛÙH™XÝÜˆ[˜Ú[™ÙY‚‚‘›ÜˆY][Û‹ÝX˜XÝ[Û‹][\XØ][Û‹[Ù[Ë›ÛÜˆ]š\Ú[Ûˆ[™Hš]™Hš[˜\žHš]Ú\ÙHÜ\˜][ÛœËÛÛ\[WØ[™Ü[˜›Ý™\È\]X[]BÚ]Ù\]Y[X[\ÜÚYÛ›Y[Ù[X[XÜË^XÝÈY˜[˜ÙK™\Ù\˜][ÛˆÙ‚˜ÛÛœÝ[È[™Ùˆ]™\žH™]š[Ý\ÈÛÙHÛÜ™ˆXXÚ\ÜÚYÛ›Y[™XYÈB˜Ý\œ™[™YÚ\Ý\ˆ˜[Y\È™Y›Ü™HHÝÜ™K[ÝÚ[™È›Ý[X\Ú[™È[™™\[™[˜ÚY\ÈXÜ›ÜÜÈÝ][Y[ËˆH›ÛÙˆ™\]Z\™\È˜[Y[™XÙ\Ëš[YÙ\ˆÜ\˜[™Ë›Ûž™\›È]š\ÛÜœÈ[™™\™\Ù[X›HÛÙH[™Ýˆ]œÝ\ÈÚ]™\ÛÛ™Y\ÜÚYÛ›Y[Ëˆ›ÜˆÛ™H˜[YY\ÜÚYÛ›Y[˜[YY[ÛÂ\Ù\ÈH›ÙXÝ[ÛˆØØ[ÜÛÝÛÜÈ™\ÛÛ™H[™YHY[YšY\œË‚•HÚXÚÙ\ˆ™[[Ý™\È]È^XÝ[˜\šX[[™\›Z[˜][ÛˆÛ]\Ù\ËˆBœ›ÛÙˆš[™ÈH™]Ù\ÝX]Ú[™ÈXÛ\˜][ÛˆÜˆ™\ÜÈXœÙ[˜ÙH›Üˆ[žB˜XÝ]™Hš[™[™ÈÝXÚËˆÛÛœÝXÝ[ÛˆÙˆ]ÝXÚË\œÚ[™ËÜ\˜]Ü‚œÙ[XÝ[Û‹›Ø]™\Ý[ËY][Y]Ù^XÝ][Ûˆ[™™Yš[™[Y[ÙˆBœÝ\œ›Ý[™[™È›ÙXÝ[Ûˆ\Ü]Ú™[XZ[ˆÜ[‹‚‚‚‘›ÜˆÝ[™[Û™HÛÜÝ\™HÙ\šX[^˜][Û‹HÛÝ\˜ÙKXÚXÚÙY˜Ø\\™WÜÜÚ][Û˜™\ÛÛ™\ÈH[š\›Û›Y[È\™[\˜[YH™\›Ë‚‘›Üˆ]™\žHÝ\ˆY[YšY\ˆ]YÜ™Y\ÈÚ]HØ[YH^XØ[ÛÚÝ\›ÛˆHÞ[]XÈ\™[ÚÜÙH›Û‹Y[š\›Û›Y[˜[Y\ÈØØÝ\HÝXØÙ\ÜÚ]™Bœ™YÚ\Ý\œËˆ\È\ÜÝ[Y\ÈHØ[YHš[™[™ÈÜ™\ˆ[™^ÛY\ÈÛÛš[™ËœÛÜ[™È[™\ÚX›HÛÛœÝXÝ[Û‹ˆÛÙYÙ[ˆ™YÜ™\ÜÚ[Ûˆ\ÝÈÛÛ\\™BœÙ\šX[^™YÚ[›ÝÝ\\Èž]H›Üˆž]HÚ]ÜÙHÙ[™\˜]Y[œÚYB˜H™X[\™[[˜ÛY[™È™\ÝYÛÜÝ\™\È[™ÚYÝÚ[™ÈÙˆÑS•˜‚‚˜ÛÛ\[WÚ[™^Y›Ý™\È]ÝÙ\š[™È[ˆ[YÙ\ˆÜ\˜][ÛˆÚ]BœÚÜÛÛœÝ[[™^YÜ™Y\ÈÚ]™YÚ\Ý\‹\™YÚ\Ý\ˆÛÝ\˜ÙHÙ[X[XÜË‚‘›ÜˆHÛÛœÝ[ÛˆHYH›ÛÙˆ\ÝX›\Ú\ÈÛÛ[]]]]š]HÙˆB˜YZ]YÜ\˜][ÛœÈ[™\ˆÜ˜\[™ÈÜˆš]Ú\ÙH\š]Y]XËˆHÚXÚÙ\‚˜ÛÛ\\™\ÈH›ÙXÝ[ÛˆÙ[XÝ[Ûˆ[™ÛÜ™[˜ÛÙ[™È›Üˆ]™\žH[™^Y™]™[[˜ÛY[™ÈØ\Ù\ÈÚ]›Ø][™Ë\Ú[™\Ý[È›ÜˆÚXÚÛ›B™[˜ÛÙ[™È[™˜[˜XÚÈÙ[XÝ[Ûˆ\™HÛÝ™\™Y‚‚•HØ[YH[š]›Ý™\ÈH›ÙXÝ[Ûˆ[[YYX]HÙ[XÝ[Ûˆ[™[Z\ÜÚ[Û‚™[˜Ý[ÛœÈ›Üˆ[ÚYÛ™Y[YÙ\œË]™[[X™\œÈ[™Ü\˜[™Ü™\œË‚˜ÛÛ\[WÛ]\˜[^XÝ]\ÈH[Z]YQKÒHÜˆÒ’H[™›Ý™\ÂHÛÝ\˜ÙH™\Ý[›ÜˆY][Û‹ÝX˜XÝ[Û‹YÚY[™šYÚÚYÚ[ˆ™\™\Ù[X›Kˆ›ÜˆÝX˜XÝ[Ûˆ[™šYÚZ[™ÛÛœÝ[YÚYËH˜\Ý[œÝXÝ[Ûˆ\Ù\ÈH™YØ]Y\™Ý[Y[ˆ]ÈSP’S’H™]Z[œÈB›ÜšYÚ[˜[˜[YK]™[[™\™Ý[Y[Ü™\‹ˆ\È[˜ÛY\È™Z™XÝ[™ÈLŽÚ[ˆ™YØ][Ûˆ\È™\]Z\™Y[™XØÙ\[™È]Ý\Ú\ÙH›ÜˆÝ\ÜY›Ü›\Ë‚‚–Ò[™^YØY×Jœ˜YÛY[ËØÛÛœÝ[ËœœÊH[ÛÈÚXÚÜÈH›ÙXÝ[Û‚˜œ˜[YWÜÚ^™XÚÜØÛÛœÝ[[™ÛÛœÝ[ÝÛÜ™Ø›ÙY\ËˆH™\šYšY\‚œ›Ý™\È^XÝXØÙ\[˜ÙH›Ý[™È[™Z[š[X[œ˜[YHÜ›ÝÝˆ]^XÝ]\Â›Û™H[Z]YÐQÈÜˆÐQÖ\ÈVPT‘ÈYØZ[œÝ[ˆ^\Ý[™ÈÛÛœÝ[œÛÛ[™›Ý™\ÈH\Ý[˜][Ûˆ™XÙZ]™\ÈH[™^Y˜[YK[Ý\‚œ™YÚ\Ý\œËH™]š[Ý\ÈÛÜ™Ý™X[H[™ÛÛœÝ[È\™H™\Ù\™Y[™B”È[™È\ÝY\ˆH[˜ÛÙ[™ËˆHš[š]K[X\[\›š[™È[Ù[›Ý™\Â]XXÚ]\˜[™]Z[œÈHÛÝ\ÜÚYÛ™Y]š\œÝØØÝ\œ™[˜ÙHY\‚˜\˜š]˜\žH\\ˆ[œÙ\[ÛœËˆH[™\œÙHX\[™ÈÛÈ›Üˆ]™\žHØØÝ\YYœÛÝˆHÛÛ\[\ˆ[Ù[›Ø™\ÈHš\œÝZYÚÙ^\È[™X\›KˆÛ‚Hš\œÝZ\ÜÈ]Ø\XÚ]H]ÙYYÈHX\Ú][^\Ý[™È™\›ËX˜\ÙYš[™XÙ\È™Y›Ü™H[œÙ\[Û‹ˆÚ]™[ˆH[[YHÛÛ[™[™^™\™\Ù[[™Â\ÈX\ØY[™È[‚š[\›™Y[YÙ\ˆ›ÙXÙ\ÈHÜšYÚ[˜[˜[YKˆXÝX[\ÚX\Ü\˜][ÛœË˜ž]K\Ýš[™È\Ú[™È[™ÛÛ™\œÚ[ÛˆÙˆHÚÛH[[YHÛÛ™[XZ[ˆÜ[‹‚‚•HØ[YHÙ[™\šXÈ[\›š[™È[˜\šX[\Y\ÈÈHÚ[šÈÝš[™ÈX›K‚•H[Ù[ZYÜ˜]\È[Lˆ[›[™H[šY\ÈÛˆH™^Z\ÜÈ[™›Ý™\ÂHÛ™KX˜\ÙY[™^Ùˆ]™\žHš[ÜˆÝš[™ÈÝ\š]™\Ëˆ›Üˆ[žHš[š]BœÝ™X[HÙˆÜ[Û˜[ž]HÝš[™ÜËXÛÙ[™ÈHÙ[™\˜]YÚÙ[œÈ™]\›œÂHÜšYÚ[˜[Ý™X[Kˆ\È\Ý[™ÝZ\Ú\ÈHZ\ÜÚ[™ÈÝš[™ËH[\BœÝš[™È[™\˜š]˜\žH[X™YY™\›Ù\ËˆH™\šYšY\ˆÚXÚÜÈH›ÙXÝ[Û‚˜Ýš[™×ÙšY[[™Ýš[™×ØYÙ]\š]Y]XÈ[™›Ý™\È™\X]Yœ™Y™\™[˜Ù\ÈÛÛœÝ[YHH[XÛÙY[™ÝˆHÚXÚÙYÚÙ[ˆ[Ù[œ™\]Z\™\ÈHYÙ]™[ÝÈMŽ“PV[™HÝ\[™ÈÛÝÛÝ[\ÂœÝ™X[H[™Ý][ÜÝMŽ“PVˆÚÙ[ˆ›Ý[™\šY\Ë[ØØ][Û‹XÝX[š\ÚÜ\˜][ÛœËÝ\œÛÜˆÛÛ\ÜÚ][Ûˆ[™X[›Ü›YY›Û˜Ø[›ÛšXØ[[œ]Âœ™[XZ[ˆÝ]ÚYH\È›Ý[™š\‚‚•Hš]™HØ[šH\›™\ÜÙ\È[ˆÜ˜ËØÛÙYÙ[—Ü›ÛÙœËœœØØ[›ÙXÝ[Ûˆ[\œÂ™œ›ÛHÜ˜ËØÛÛ\[\‹œœØ[™Ü˜ËØÛÙYÙ[‹œœØˆ^H\™H[˜ÛYYžB˜Ø\™ÛÈØ[šHK[XˆK[›ËYY˜][Y™X]\™\ØˆXXÚØ›YØ][Ûˆ]X[YšY\ÈÝ™\‚H[\Ý[œ]\\ÈÛˆHÙ[XÝY\™Ù]‚‚‹HØØ[\ˆ]\˜[Ù^\È™\Ù\™HH˜\šX[[™^[ØY[˜ÛY[™ÈÚYÛ™Yˆ™\›È[™\˜š]˜\žHš[˜\žMš]]\›œË‚‹HÛÛœÝ[[™XÙ\È›ÝYÚMHš][ˆ[›[™HÜ\˜[™ˆ›ÜˆH˜[Y™YÚ\Ý\‚ˆ
+›ÝYÚM
+KHÛÛœÝ[ØY\Ù\ÈÐQÈ›ÝYÚ[™^LÌLÌK[‚ˆÐQÖ›ÛÝÙYžHVPT‘È›ÝYÚ[™^ÌÍMMÌKˆHÚXÚÈXÛÙ\ÂˆH[Z]YÛÜ™Ë[˜ÛY[™ÈÜÛÙH[X™\œÈ[™\Ý[˜][Û‹[™ÚXÚÜÂˆ™Z™XÝ[ÛˆÝ]ÚYH›Ý›Ý[™Ë‚‹HÛ™H™YÚ\Ý\ˆ™\Ù\˜][Ûˆ]\Ý™\Ù\™HH™]š[Ý\Èœ˜[YHÚ^™HÜˆ^[™ˆ]^XÝHÈH™\]Y\ÝY™YÚ\Ý\ˆ\ÈÛ™KÚ]›ÈÜ˜\YÚ^™K‚‹HH\™XÝØ[›Ý[™ÛÛ\\™\ÈY[ˆÛÝË[˜Ý[Ûˆ[™\™Ý[Y[ÛÝËˆ[™]™HØØ[ÈÚ]MH\Ú[™ÈHÚY[™YÝ[KˆYˆH[X™\ˆÙˆš[™[™ÜÂˆ›Ý[™ÈH[X™\ˆÙˆ]™HØØ[ËHÝXØÙ\ÜÙ[ÚXÚÈÚ]]\\‚ˆ›Ý[™\›Z]ÈÚÚ\[™ÈH^XÝÛÝ[‚‹HHÚYÛ™Y[[YYX]H[™]ÈÜšYÚ[˜[Y][Y]ÙÜ\˜[™]\Ý›Ýš]BˆšX\ÙYž]H™\™\Ù[][Û‹ˆHÚXÚÈ[˜ÛY\È™YØ][Û‹›ÜˆÚXÚLŽˆ\ÈH˜[Y[œ]Ü\˜[™]8¢$ŒLŽØ[››Ý™H[˜ÛÙY‚‚•HØ[šH[˜ÛÙ[™ÈÚXÚÜÈ\ÜÝ[YHHÝ\YYÛÛœÝ[[™^ˆ^HÈ›Ý›Ý™H[\›š[™ËœÛÛY[X™\œÚ\HÛ\ÜÚYšXØ][ÛˆÙˆØØ[Ë™YÚ\Ý\ˆY™][Y\ÈXÜ›ÜÜÂš[œÝXÝ[ÛœËÜˆ\]Z]˜[[˜ÙHÙˆHÚÜÙ[ˆ\š]Y]XÈ[™Y][Y]Ù›Ü\˜][ÛœËˆH\Ý›Ý[™\žH\ÝÈ[ˆÙ\\˜][Hœ›ÛHH™\šYšY\‹‚‚ˆÈÈXYÛ›ÜÝXÈÝXÚÂ‚•™YHØ[šH\›™\ÜÙ\È[ˆÜ˜ËÝ\ÝÜÝXÚËœœØØ[H[\[Y[][Ûˆ\ÙY˜žHHÜZ[ˆTH[\œ™]\‹ˆ^HÛÝ™\ˆÚYÛ™YXš][™XÙ\È[™œ›Ý][ÛˆÛÝ[ÈÚ]8 $ÍŽ]™HÛÝÈ[™8 $ÌMH\˜[Y\ËˆHš\œÝ˜ÚXÚÜÈ™\ÛÛ™YÝXÚÈ[™™YÚ\ÝžK\™[]]™HY™\ÜÙ\ÈYØZ[œÝZ\‚›ÜšYÚ[˜[[™XÙ\ËˆHÙXÛÛ™ÚXÚÜÈ]H›Ý][ÛˆÙˆH›Û™[\BœÝY™š^›Ü›X[^™\ÈÈ[ˆ[‹\˜[™ÙHÚYÛÛ™ÜY[ÈH™\]Y\ÝYÛÝ[˜[™][ˆ[\HÝY™š^Üˆ^Ù\ÜÚ]™HÛÝ[\È™Z™XÝYˆH\™ÚXÚÜÂ]œ™Y^š[™ÈH˜[Y™YØ]]™H[™^™Y›Ü™H\Ú[™È\™Ý[Y[È™\Ù\™\Âš]ÈY™\ÜË\ÈÙ\ÈY\Ý[™È]žHH[X™\ˆ\ÚYˆ^HX]™HÚÙ[‚œ\œÚ[™ËÛÝY™][Y\ËØ[È[™ÐÈÈ[™\[™[[[YHÚXÚÜË‚‚•ÛÈ\\ˆØ[šH\›™\ÜÙ\È[ˆÜ˜ËÝ\ÝØ\KœœØ^\˜Ú\ÙHH™\Ý[XX›B™XYÛ›ÜÝXÈØ[Ëˆ›Üˆ]™\žHÚYÛ™YÛÛ^[™^[™ÛÛXš[˜][ÛˆÙ‚œÝ\Ü[œÚ[Ûˆ[™˜Z[\™KHš\œÝÚXÚÜÈÚ]\ˆÈ™]\›ˆ\™XÝK˜ÛÛ[YHHØ[YH›ÙÜ˜[KÜˆÙ[XÝHÛÛ[X][Û‹ˆH›ÝXÝY\œ›Ü‚ZÙ\È™XÙY[˜ÙHÝ™\ˆHš[ÜˆZY[ˆHÙXÛÛ™ÚXÚÜÈ™\Ý[ÛÝ[Â˜YØZ[œÝHÚY[™YÝ[H›ÜˆHŽ\ÛÝ[Z]ˆ]ÛÝ™\œÈš^Y[™›][\H™\Ý[È[™™\Ù\™\ÈH\œ›ÜˆØš™XÝ]™[ˆÚ[ˆHØ[\‚œ™\]Y\ÝY™\›È™\Ý[Ëˆ\ÙHÚXÚÜÈÛÝ™\ˆH˜[œÚ][Ûˆ[\œÈÛ›K‚•^HX]™HØÚY[\ˆÜ™\š[™Ë™YÚ\Ý\ˆ™\ÝÜ˜][Û‹ÛÜÙ\ˆ^XÝ][Û‹\˜[YHÚ\š[™È[™ÐÈ™XXÚXš[]HÈÙ\\˜]H\ÝÈ[™›ÛÙœË‚‚ˆÈÈX›HØ\XÚ]H\š]Y]XÂ‚‘›Ý\ˆØ[šH\›™\ÜÙ\È[ˆÜ˜ËÝX›WÙÜ›ÝÝœœØ^\˜Ú\ÙHHØØ[\ˆ[\œÂ\ÙYžHÜ˜ËÜÝÜ˜YÙKœœØˆXXÚ\™Ù]™YYÈ]ÈÝÛˆ™\šYšY\ˆ[‹‚‚•H[\XÚ]ÝX›WÚÙ^\×Ü›Ý[™Ýš\\›™\ÜÈÚXÚÜÈÛÝÚÙ^X[™˜\œ˜^WÛÙ™œÙ][ˆ›Ý\™XÝ[ÛœËˆÛÝ[™XÙ\È\™H™\ÝšXÝYÂ˜H\Ú^™NŽ“PVÚXÚ[˜ÛY\È]™\žH[ØØ]Y\œ˜^HÛÝˆÙ^\È˜[™ÙB›Ý™\ˆ[ÚYÛ™YXš][YÙ\œËˆ›ÛœÜÚ]]™HÙ^\È[™Ù^\È]È›Ý™š][ˆ\Ú^™X]™H›È\œ˜^HÙ™œÙ]ˆH\›™\ÜÈÙ\È›Ý[Ù[Ü\œÙB›ÛÚÝ\[ØØ][Û‹ZYÜ˜][ÛˆÜˆÐË‚‚•HÝ\ˆ™YHÚXÚÜÈÛÛ\\™HØ\XÚ]HØ[Ý[][ÛœÈÚ]LLŽ˜\š]Y]XÈÝ™\ˆ[[œ]ÛÜ™È›ÜˆHÙ[XÝY\™Ù]ÚY‚‚‹HH[š]X[™\Ù\˜][ÛˆXØÙ\È][ÜÝM‹ÍÍËŒMˆÛÝÈ[ˆÝ[ˆY\ˆ›Ý[™[™ÈH›Ûž™\›È\Ú[\ÈHÝÙ\ˆÙˆÛËˆH™\›Âˆ\Ú[Ý^\È™\›ËˆH\›™\ÜÈÛÛ\\™\ÈYZ\ÜÚ[Ûˆ›ÜˆH˜]Âˆ[[™]È›Ý[™Y™\™\Ù[][ÛˆÚ[™]™\ˆ›Ýš]H\™Ù]‚‹HÜ›ÝÝ›Ý[™È\ÈHÛX[\Ý™\™\Ù[X›HÝÙ\ˆÙˆÛË[˜ÛY[™ÂˆH]X\\ˆÙˆH[žHÛÝ[\È^˜HÜXÙHY\ˆ[][ÛœËˆH[\‚ˆ™Z™XÝÈ™\]Y\ÝÈX›Ý™HH\™Ù\Ý™\™\Ù[X›HÝÙ\ˆÙˆÛË‚‹HHØ[™Y]H\œ˜^H™Yš^]\ÝYÙ^\È[™]™HÛ™HØØÝ\YY[žH\‚ˆ™YHÛÝÈÜˆ™]\‹ˆXØÙ\Y\][ÛœÈ™\Ù\™HHÝ[[X™\‚ˆÙˆ[šY\Ë[˜ÛY[™ÈHÙ^H™Z[™È[œÙ\Y‚‚•H\ÝØ[šHÚXÚÈ\ÝÈÛ™HØ[™Y]H]H[YKˆHÙ\\˜]B–ÛZYÜ˜][Ûˆ[š]JZYÜ˜][Û‹œœÊHÛÛ\\™\ÈHÛÛ\]HÙ[XÝÜ™Yš^›ÛÜ[™Ü\œÙWÜ™[XZ[™\˜Ú]H[[YKˆ]ØØ[œÈœ›ÛH˜\œ›ÝÈÂÚYH[™ÛÛ\\™\ÈÚ]H\ØÙ[™[™ÈX][X]XØ[ÙX\˜ÚˆÛ˜ÙHBÚY^ÙYYÈ™YH[Y\ÈHÝ[[™[XZ[š[™ÈØ[™Y]\È\™Bš[™[YÚX›KˆXXÚ™Yš^Ý[H]\Ý™H][ÜÝHÝ[[™XXÚXÚÙ]ÚY]\Ýš][ˆHXXÚ[™HÛÜ™ˆ\ÝÙÜ˜[HÛÛœÝXÝ[Û‹[ØØ][Û‚œÝXØÙ\ÜÈ[™XZÈ™\ÚY[Y[[ÜžH™[XZ[ˆÝ]ÚYH\È\™Ý[Y[ˆH˜[™ÛZ^™Y\Ý\ÝÛÛ\\™\È\]\Â˜[™]\˜][ÛˆÚ]H•™YSX\[Ù[ˆÙYHB–Ø[ØØ][Ûˆ™\ÜÝ\™H\Ý×J‹‹ÙØÜËÙ[X™Y[™Ë›YÝ\ÝX[ØØ][Û‹\™\ÜÝ\™JB™›ÜˆÚXÚÜÈ]^\˜Ú\ÙHXÝX[™\Ù\˜][ÛœË‚‚ˆÈÈÛÛ\XÝY[]H\œ˜^\Â‚–ÚY[]Kœœ×JY[]KœœÊHÛÛ\\™\ÈHÛÝ[™\™\Ù[[™ÈH[œÙB˜ÚWHHX\œ˜^HÚ][ˆ^XÚ]Ù\]Y[˜ÙHÙˆ[YÙ\œËˆHÛÝ\˜ÙB˜ÚXÚÙ\ˆÛÛ\\™\ÈHÛÛ\]H[œÙWÜ[˜ÛÝÚÙ^X[™\œ˜^WÛÙ™œÙ]™[˜Ý[ÛœËˆH[ˆÝÜÈ]H™\]Y\ÝYÛÝ[ÜˆHš\œÝØ\XÚ]B˜›Ý[™\žKˆ›Üˆ[žHš[š]HØÚY[HÙˆØ\XÚ]Y\È™[ÝÈMŽ“PVB›[Ù[ÛÛ[Z]È^XÝHH™Yš^ÙˆHØØ[\ˆÜš]\ËˆYˆ]˜[ÈÚÜHØÚY[H[™YÜˆH™^™\Ù\˜][ÛˆY›ÝÝ\HHœ™YHÛÝ‚‚•H[Ù[[ÛÈÚXÚÜÈ^[œÚ[Û‹[YÙ\ˆY[X™\œÚ\™XYÈ[™BšÙ^KÝ˜[YHZ\ˆ™]\›™YžH™^[˜ÛY[™È]È[™[™[˜[YZÙ^HØ\Ù\Ë‚’]\ÜÝ[Y\ÈHÛKYœ™YHY[]H\œ˜^HÚ]›ÈÜ\œÙH[šY\ÈÜˆÜ\™H\Ú˜Ø\XÚ]KˆH[Ù[\Ù\ÈHÛÜÈ^[™H\œ˜^Kˆ]Ù\È›Ý™\šYžBH[[YH]\˜]Ü‹[ØØ][ÛˆÛXÞK]XÝ[ÛˆÙˆHÛÛ\XÝ›Ü›K™˜[˜XÚÈÈÜ™[˜\žHÝÜ˜YÙK]]][ÛœÈY\ˆ^[œÚ[ÛˆÜˆÐË‚‚ˆÈÈ™YÚ\Ý\ˆÛÜÂ‚•H[YÙ\‹XÙ[›Ú™XÝ[ÛˆÚXÚÜÈ][‹\XÙH]]][Ûˆ\ÈBœØ[YHÙ[Y™™XÝ\ÈH™XY›ÛÝÙYžH™\XÙ[Y[ˆHÙXÛÛ™\]Bœ™XYÈH™]ÈXØÝ[][]ÜˆÚ[ˆ›ÝÛÝÈ™Y™\ˆÈHØ[YHÙ[‚H›Ûš[YÙ\ˆXØÝ[][]Üˆ™]™[È›Ý\]\ËˆH›Ûš[YÙ\ˆ\˜[YB›X]™\ÈHXØÝ[][]Üˆ\]H[ˆXÙH[™ÚÚ\ÈX›XØ][ÛˆÙˆB›ÛÜÛÛ›ÛËˆÝXØÙ\ÜÙ[X›XØ][ÛˆÜš]\ÈHÛÝ[™Y›Ü™HH[™^š[˜ÛY[™ÈYˆÜÙHÜÚ][ÛœÈ[X\ËˆHÚXÚÙ\ˆ[œÈH›Üœ›ÝÈØÛÜKHÛÈ\œ›ÜˆYÙ\È[™ÛÛ›ÛX›XØ][ÛˆÜ™\‹ˆH›Ú™XÝ[Û‚˜\ÜÝ[Y\ÈÜ™[˜\žH›Û›Ý™\›\[™È›Üœ›ÝÜÈ[™ÝX›H™YÚ\Ý\ˆY[]Y\Ë‚‚”[ˆ™\\ÈKXÜ˜]K]\HXˆ™\šYšXØ][Û‹Ø˜]ÚœœØÈÚXÚÈB˜\]NŽ˜˜]ÚÙ\›™[YØZ[œÝHÙ\]Y[˜ÙHÙˆÜ™[˜\žH[YÙ\ˆ\]\Ë‚•HÛÛ˜XÝÛÝ™\œÈ]™\žH[™Ýœ›ÛHH›ÝYÚK[ÚYÛ™YXš]š[š]X[˜[Y\ËÝ\[™XÙ\ËÝ\È[™Ü\˜[™Ë[™[›Ý\ˆ\]B˜\šX[ËˆXXÚš\Ú]\Ù\ÈHÛÜœ™\ÜÛ™[™È[™^[™™YXÙ\È]È™\Ý[›[Ù[È—ˆ[™XÝ[Ûˆ™[]\ÈÜÙHš\Ú]ÈÈHÛÜÙY›Ü›H[™ÚXÚÜÂHÜ˜\[™ÈØ[Ý[][ÛœÈ[ˆH^XÝ]X›HY]ÙˆHÛÝ\˜ÙHÚXÚÙ\‚˜ÛÛ\\™\ÈH[[H˜\šX[È[™Y]ÙÚYÛ˜]\™H[™›ÙHÚ]˜Ü˜ËÜ™YÚ\Ý\—ÛÛÜœœØˆ\Ü]Ú[X\ÈÚXÚÜËÛÚÈØÚY[[™È[™œ™\Ù\˜][ÛˆÙˆÚYHY™™XÝÈ™[XZ[ˆÝ]ÚYH\È›ÛÙ‹‚‚•HÒØ[šH™YÚ\Ý\ˆ˜]Ú\›™\Ü×J‹‹ÜÜ˜ËÜ™YÚ\Ý\—ÛÛÜœœÊHÛÛ\\™\Â˜Y[™^[™[™^
+
+XÚ]ÚY[™Y\š]Y]XÈ[Ù[È—›ÜˆH[ŒK]š\Ú]˜]ÚˆH[š]X[˜[YKÝ\[™Ý\˜[™ÙHÝ™\ˆ[ÚYÛ™YXš][YÙ\œËˆHÙ\\˜]H\Ý\Ý^\˜Ú\Ù\ÈÜÙHØ[YHÛÈ\]\Â˜]]™\žH[™ÝÛˆÙ[XÝY[œ]Ëˆ™Z]\ˆHØ[šHÚXÚÈ›ÜˆH™\\ÂšÙ\›™[›Ý™\ÈÛÜ™XÛÙÛš][Û‹Üš]\ÈÈØ\\™Y˜\šXX›\ËX›HÝÜ™\Ë˜Ø[˜Ù[][ÛˆÙˆZ\™YÝš[™È™]™\œØ[ÈÜˆH[™Ù™ˆÈÜ™[˜\žH\Ü]Ú™›ÜˆHš[˜[]\˜][ÛœË‚‚ˆÈÈ™YÚ\Ý\ˆ[\ˆÚXÚÜÂ‚•HØ[šH\›™\ÜÙ\È[ˆØž]]›WÜ›ÛÙœËœœ×J‹‹ÜÜ˜ËØž]]›WÜ›ÛÙœËœœÊHØ[H›ÙXÝ[ÛˆØØ[\ˆ[\œË‚‚‹H™\Ý[Ù[™ÛÛœÝ[Y\ÈwóMí¢G§²ÚîÆ­y×&F–æ'’F&ÆR&VBf÷ ¦&&—G&'’'—FR6WVVæ6W2Â77VÖ–ærF†RÖw2'—FRWVÆ—G’6öçG&7Bà¥F†RÖöFVÂ66†VÖ—26†V6¶VBv–ç7BF†R'VçF–ÖR¶W’VçVÒà ¥F†R¶FVfW'&VB–æFW‚&ööeÒ†FVfW'&VBç'2’6ö×&W2ÆVgB×Fò×&–v‡@¦Æöö·Wv—F‚Ö÷VÆFVB–â–ç6W'F–öâ÷&FW"f÷"ç’Æ—7BöbVæ—VP¦æ÷&ÖÆ—¦VB¶W—2âVæ–æFW†VB&ö÷G7G&f–VÆG2W6R'—FR7G&–æw2÷"F—7F–æ7@¦–çFVvW"&wVÖVçB÷6—F–öç2âF†RW†V7WF&ÆRÆVæwF‚æBf—'7BÖ'—FRf–ÇFW"—26†V6¶V@¦v–ç7B·7F÷&vRç'5Ò‚ââ÷7&2÷7F÷&vRç'2’â—B6ææ÷B&V¦V7BWVÂæÖW2à¤VæF–ærg&W6‚f–VÆB&W6W'fW2ÆÂ&Wf–÷W2Æöö·W2â&VÖ÷f–ærfÇVP¦¶VW2—G26Æ÷Bf–Æ&ÆRFò&W7VÖR—FW&F–öâæBFöW2æ÷BffV7B÷F†W §&VG2âF†RÖöFVÂ77VÖW26Æ–6RWVÆ—G’æBÖ÷W&F–öç2ö&W’F†V— §7FæF&B6öçG&7G2âFW7G26†V6²&ö÷G7G&¶W’Væ—VVæW72ÂÆöö·Wæ@¦—FW&F–öâÂf—'7BWFFW2Â6öÆÆV7F–öâÂæB7F÷&vR66÷VçF–ærà ¥&V'V–ÆF–ærF†R7'6R–æFW‚gFW"&VÖ÷f–ærFöÖ'7FöæW2&W6W'fW2WfW'§&VBæB–æFW†W2W†7FÇ’F†RÆ—fR¶W—2âF†R–ç6W'F–öâ&ööb6÷fW'0§&WÆ6VÖVçBÂ&Wf—fÂæBVæF–æræWr7'6Rf–VÆBÂ–æ6ÇVF–æp¦6ö×7F–öâv—F‚â&&—G&'’†öÆR†–çBâ—B6†V6·2F†RW†V7WF&ÆP¦6ö×7F–öâF‡&W6†öÆBæB–ç2F†R7'6R'&æ6‚öbF&ÆS£¦–ç6W'FFð§F†RÖöFVÂW†6W'Bââ–æGV7F–öâ÷fW"f–æ—FR†—7F÷&–W26÷fW'0¦Æöö·WgFW"&VÖ÷fÂÂ76–væÖVçBÂ&V'V–ÆF–æræBFVæ–VBw&÷wF‚â&VgW6À¦Ö’'V–ÆBF†R–æFW‚'WBÆVfW2F†R¶W’6WVVæ6RæBfÇVW2VçF÷V6†VB–à§F†—2ÖöFVÂâ'VçF–ÖRFW7B6†V6·2wVW7BæB‡—6–6Â66—G’Â7W'6÷ §&W7V×F–öâæB7V66W76gVÂ&WG'’gFW"&VgW6ÂöâgVÆÂFVfW'&VBF&ÆRà¤f÷"ÖFW&–Æ—¦VBFVç6R&Vf—‚v—F†÷WBGWÆ–6FRÆ—fR7'6R¶W—2À§F†RÖöFVÂ&÷fW2&VBÖgFW"×w&—FRæBFVÆWF–öâf÷"WfW'’æ÷&ÖÆ—¦V@¦¶W’æB&W6W'fF–öâöbÆÂ&VG2v†VâÖ÷f–ærF†RæW‡B–çFVvW"6Æ÷@¦–çFòF†R&Vf—‚â–æGV7F–öâW‡FVæG2F†—2&W7VÇBFòf–æ—FR†—7F÷&–W2ö`§w&—FW2ÂFVÆWF–öâÂ&Vf—‚w&÷wF‚Â&V†6‚æB&VgW6VB&W6W'fF–öç2à¥F†RFVç6RF‚ÖöFVÇ2F†R7GVÂ66—G’6W&FVÇ’g&öÒF†R7'6P¦gVÆÂfÆrÂæB6†V6·2F†B&VÖ÷f–ærâöÆB7'6R6Æ÷B&Vf÷&RVæF–æp¦WVÇ2&öÖ÷F–öâföÆÆ÷vVB'’÷fW'w&—FRâF†R&V†6‚ÖöFVÂG&–ç2F†P¦'&’&Vf÷&RF†R7'6RfV7F÷"â—B&÷fW2F†B7'6RFöÖ'7FöæW26ææ÷@¦W&6RæWvÇ’–ç7FÆÆVBFVç6RfÇVRÂWfW'’Æ—fR¶W’—2&÷WFVBFòF†P¦æWr66—G’ÂæBÆÂVW&–W2&WF–âF†V—"fÇVW2âF†RÆ—fR6÷Vç@¦gFW"ç’G&6RWVÇ26÷VçFW"G&—fVâ'’F†RÆ7Bw&—FRFòV6‚¶W’à¥7'6RFVÆWF–öâ7&VFW2†öÆRöæÇ’Bf÷&ÖW&Ç’Æ—fR6Æ÷BÂ&Wf—fÀ¦6ææ÷BVæFW&fÆ÷rF†R†öÆR6÷VçBÂæBWfW'’&V†6‚ÆVfW2¦W&ò†öÆW2à¥F†R6†V6¶W"–ç0§FF–ærÂFVç6R–ç6W'F–öâæB&VÖ÷fÂFò&Wf–WvVBW†6W'G2âF†W6P§&W7VÇG26öæ6W&âÖFW&–Æ—¦VBF&ÆW2æB'7G&7B7V66W76gVÂ7F÷&vP¦÷W&F–öç2âF†W’Fòæ÷B&÷fRÆÆö6F÷"–çFW&æÇ2÷"6ÆÆ&6²&VVçG'’à¥FW7G26÷fW"w&÷wF‚æB6‡&–æ¶vRà ¤f÷"G&6Rv†÷6Rf–æÂÆ—fR6÷VçBf—G2&VÆ÷r“cC£¤Ô†ÂG&6Uö&÷&FW& §&÷fW2ÇV&÷&FW"f÷"F†R7'6RfÆÆ&6²âG&6Uö†–çFVEö&÷&FW& ¦W‡FVæG2F†—2Fòâ&&—G&'’6æF–FFRg&öÒF†R'&’æB†6‚6V&6†W2à¥F†RwV&B6†V6·2ÖVÖ&W'6†—B÷6—F—fR6æF–FFRæB'6Væ6RB—G0§7V66W76÷"ÂVæÆW72F†R6æF–FFR—2Ç&VG’F†RÆ&vW7B–çFVvW"âfÆ–@¦&÷&FW"6âW†6VVBF†RÆ—fR6÷VçBÂ6òöæÇ’F†RfÆÆ&6²†2F†RF–v‡FW ¦&÷VæBâF†—2&÷fW2&÷&FW"fÆ–F—G’–æFWVæFVçFÇ’öbF†R†–çBÂÆVf–æp§F†R6†ö–6RÖöærfÆ–B&÷&FW'2FòF–ffW&VçF–ÂFW7G2à ¥F†R†6…÷v–æF÷vÖöFVÂ6÷fW'2WfW'’Vç6–væVB3"Ö&—B–æ—F–Âöfg6WBæ@¦WfW'’f–æ—FR6WVVæ6Röb7V'6WVVçB&ö&R&—G2föÆÆ÷vVB'’¦W&÷2â7F'F–æp¦B÷VÆFVBf—'7B†6‚¶W’ÂF÷V&Æ–ærv—F‚6GW&F–öâ&V6†W2V—F†W"¦†öÆR÷"F†RÆ&vW7B¶W’âF†R6ÖR&–æ'’6V&6‚F†VâW7F&Æ—6†W2&÷&FW ¦&÷fRF†R'&’Â–æ6ÇVF–ærv†VâVç&VÆFVB†öÆW2ö67W"&VÆ÷r—BâF†—2ÖöFVÀ¦77VÖW27F&ÆRÖVÖ&W'6†—æB'7G&7G2F†R†6†W"æB&—BW‡G&7F–öâà ¥&VÖ÷f–ærF†RVæBöb÷VÆFV@§&Vf—‚–æGV7F—fVÇ’&÷VæG2—G2ÆVæwF‚'’F†RÆ—fR6÷VçBâF†—2wV&çFVW0¦÷6—F—fR†öÆRB÷"&VÆ÷rF†R–æ—F–Â&ö&Râ&–æ'’6V&6‚Ö–çF–ç0¦÷VÆFVBÆ÷vW"&÷VæB†÷"¦W&ò’æBÖ—76–ærWW"&÷VæBv—F†÷W@¦77VÖ–ærÖöæ÷Föæ–6—G’âF†R6†V6¶W"–ç2ÇV£¦ÆVææBF†R&÷'&÷vV@¦'—FRÖ¶W’VW'’ÂæB&WV—&W27F÷&VB¶W—2Fò†fR7FF–2Æ–fWF–ÖRà¤&÷&FW"æVVBæ÷B&RVæ—VRf÷"F&ÆW2v—F‚†öÆW2à¤f÷"F†R6ÖRG&6W2ÂG&6U÷&Vf—…ö&÷VæFW7F&Æ—6†W2F†R6&F–æÆ—G§&V6öæF—F–öâöbF†RW†V7WF&ÆR7'6R6V&6‚'’&VÖ÷f–ærV6‚ö'6W'fV@¦–çFVvW"¶W’öæ6Râf÷"æöâ×Væ—VR&÷&FW'2ÂG&6U÷7'6U÷&W7VÇF §&VÆFW2F†RW†7BFW66VæF–ær6V&6‚æBÖ–Gö–çB6†ö–6W2Fò&uöÆVæà¥F†R6÷W&6R6†V6²6ö×&W2F†R6÷VçBæB&÷F‚6V&6‚FVf–æ—F–öç2à¥F†—2Æ–æ²77VÖW2F†RÖVÖ&W'6†—ö'6W'fF–öç2w&VRv—F‚F†RÖ—†V@§&W&W6VçFF–öââ—BFöW2æ÷BfW&–g’F†RVæFW&Ç––ær†6‚F&ÆRà ¤f÷"WfW'’FWFW&Ö–æ—7F–2&ö¦V7F–öâöbæ÷&ÖÆ—¦VB¶W—2Âf–ÇFW&–ær'¦†6‚&Vf÷&R6ö×&–ær¶W—2&W6W'fW2F†R&VfW&Væ6RÆöö·WÂWfVâ–`¦ÆÂ¶W—26†&RöæR†6‚âF†R6†V6¶W"–ç2F†R'—FRf–WrÂWVÆ—G’À¦†6†–ærÂæBF&ÆS£§&WF–æâ—G2ÖöFVÂ&V6÷&G2F†R&VF–6FRw2FV6—6–öç0¦'’6Æ÷Bâ6–×VÇFæV÷W2FVÆWF–öâ&W6W'fW2WfW'’7W'f—f–ærfÇVRÂF†P§7'6R7W'6÷"÷6—F–öç2ÂæBF†R6÷VæFæW72öb66†VB'6Væ6RâF†RÆ—fP¦æB7'6R†öÆR6÷VçG26†ævRW†7FÇ’öæ6RW"æWvÇ’&VÖ÷fVBfÇVRà¥'VçF–ÖRFW7G26÷fW"#SbÖ6·2&Vf÷&RæBgFW"–æFW†–ærÂV6‚Æ–V@§Gv–6Rv—F‚&RÖW†—7F–ær†öÆRâF†—2FöW2æ÷BfW&–g’7FæF&BÖÆ–'&'¦†6‚F&ÆR–çFW&æÇ2à ¥F†R—FW&F–öâ&ööb6ö×&W2F†RW†V7WF&ÆR'&•÷&W7VÖV¶W&æVÂv—F€¤ÇVw2ÆÆö6FVBÖ'&’'VÆRÂ–æ6ÇVF–ærVæ–æ—F–Æ—¦VB7Vff—†W2âFVç6P§÷6—F–öç2&V6VFR7'6R÷6—F–öç2âF†Rf—'7BÆ—fRVçG'’–âV—F†W §7Vff—‚Gfæ6W2&÷VæFVB&æ²æB––VÆG2F†RfÇVRB—G2÷vâ¶W’à¤FVÆWF–ærF†R7W'&VçB¶W’&W6W'fW2F†R7V66W76÷"ÂvV²7vVW2&W6W'fP§F†R7W'6÷"÷6—F–öâÂæBÆ—fR¶W—2&VÖ–âfÆ–B7W'6÷'2gFW"Ö–w&F–öâà¥F†W6R&W7VÇG277VÖRVæ—VR7'6R¶W—2æBæòÆ—fR7'6RGWÆ–6FP¦–ç6–FRF†RÖFW&–Æ—¦VB'&’&Vf—‚âF—&V7BVæB6âW‡FVæBF†P¦ÆÆö6F–öâ÷fW"âW†—7F–ær7'6R¶W’â—G27'6R6Æ÷BF¶W2&V6VFVæ6P¦÷fW"F†RVæ–æ—F–Æ—¦VB7Vff—‚ÂWfVâgFW"FVÆWF–öââF†R7G&öævW"&÷WF–æp¦–çf&–çBf÷"F†RVçF—&RÆÆö6F–öâ7W'f—fW2w&—FW2v—F†–â&W6W'fF–öà¦æB&&—G&'’7vVW2âF†R6†V6¶W"–ç2F†P§F&ÆR66âæBF†RGvòÇVæB2VçG'’F‡2â—FW&F–öâæÇVæ@¦×WFF–öåö7W'6÷'6W†W&6—6R–çFVvW"æBg&7F–öæÂ7W'6÷'2Â&rFVÆWF–öâÀ¦w&÷wF‚ÂæBvV²6öÆÆV7F–öââÇVFöW2æ÷B7V6–g’†6‚—FW&F–öâ÷&FW ¦÷"7F&ÆR÷6—F–öç27&÷72æWr–ç6W'F–öç2à ¥F†R·&Vv—7FW"æÖR&ööeÒ‡w&—FW"ç'2’6†V6·2†÷r6ÆÂ×6—FRÆöö·W §6VÆV7G2F†RÆ7Bw&—FRFò&Vv—7FW"â§V×'—76–ærF†Bw&—FRæ@¦ÆæF–ær&Vf÷&R÷"BF†R6ÆÂ–çfÆ–FFW2—Bâ'&æ6‚–ââ&wVÖVç@¦gFW"F†Rw&—FRÆVfW2F†R6VÆV7FVBæÖR–çF7BâF†—277VÖW2FV6öFV@§&Vv—7FW"VffV7G2æBF&vWG2æB6ö×&W2F†R'VçF–ÖRWFFRv—F‚§&V7W'6—fR6V&6‚÷fW"F†÷6RWfVçG2à ¥F†R6ÖR&ööb6†V6·2F†BF†RF–væ÷7F–2÷W&æBf÷"ÔÔ$”âÂÔÔ$”ä¦æBÔÔ$”ä²föÆÆ÷w2F†R&Vv—7FW"÷&FW"–âF†R&—F†ÖWF–2fÆÆ&6²â¦fÆ—VB6öç7FçBFöW2æ÷B7V—&R&Vv—7FW"æÖRâF†—277VÖW2F†P¥dÒ†26VÆV7FVBF†Rf–Æ–ær÷W&æBâFW7G2öÇV÷F&ÆR×6—FW2æÇV6÷fW'0¦Ö—†VBçVÖW&–2æBæöæçVÖW&–2÷W&æG2Â7G&—VBWfÇVRæÖW2ÂåTÀ§FW&Ö–æF–öâæB–çfÆ–BUDbÓ‚f÷"6ÆÇ2ÂF&ÆR66W76W2æB&—F†ÖWF–2à ¥F†R¶ÆöFVBgVæ7F–öâæÖR&ööeÒ†ÆöFVEöæÖRç'2’6†÷w2F†BF†P§GvòÖÆWfVÂ6V&6‚6VÆV7G2F†Rf—'7BÖF6†–ærÆ–2Væ—VVÇ’÷"f–æG0¦æöæRâ—BÇ6ò6†V6·27G&—–ærF†Rôræ&Vf—‚BF†Rf—'7BåTÂf÷ ¦&&—G&'’'—FW2âF†RÖöFVÂF¶W2&rWVÆ—G’ÂÆ—fR7G&–ær¶W—2æ@§7'6R—FW&F–öâ÷&FW"2–çWG2âF†R6†V6¶W"6ö×&W2F†R6V&6‚æ@¦'—FR†æFÆ–ærW†6W'G2v—F‚&öGV7F–öâ6öFRâÇVæB2f—‡GW&W26÷fW §&Vv—7G'’&WÆ6VÖVçBÂFVÆWFVBÆ–6W2æBæöâÕUDbÓ‚æÖW2à ¥F†R¶&wVÖVçB÷6—F–öâ&ööeÒ‡&VF—&V7Bç'2’6†V6·2F†B†–FFVâ&V6V—fW'0§&WF–âF†V—"÷vâ&wVÖVçBçVÖ&W'2ÂF†BÖWF†öB&W÷'G2F†RæW‡B6Æ÷@¦26VÆbæBF†B÷&F–æ'’&wVÖVçG2&RçVÖ&W&VBv—F†÷WBVæFW&fÆ÷rà¦FW7G2öÇV÷F&ÆR×6—FW2æÇV6ö×&W2ÆW†–6ÂæÖW2–âÆ–6W2ÂÖWF†ö@¦6ÆÇ2æBæF—fRF–Â&WGW&ç2v—F‚F†R2'VçF–ÖRà¥F†Rµ4TÄbFV6—6–öåÒ†g&vÖVçG2ö6öç7FçG2ç'2’W6W2F†R6ÖR6†V6¶VB¶W¦ÆVæwF‚æB6öç7FçB–æFW‚–âÆ÷vW&–æræB6÷W&6RF–væ÷7F–72âFW7G0¦6ö×&RæW7FVB6÷W&6RÂGV×VBæB7G&—VB6ÆÆW'2B–æF–6W2#SRæ@£#SbÂ–æ6ÇVF–æræÖR&WW6VB–âÆ&vW"ööÂâWVÆ—G’öbF†RVçF—&P¦6öç7FçBööÂv—F‚F†R26ö×–ÆW"—2÷WG6–FRF†—2FV6—6–öâ&ööbà ¥F†R¶6ÆÂ&VF—&V7B&ööeÒ‡&VF—&V7Bç'2’6†V6·2F†Rf÷W"Ö&—B&VF—&V7@¦6÷VçFW"æBF†R÷&FW&–æröbÆÂ&V6V—fW'2&Vf÷&RF†R÷&–v–æÂ&wVÖVçG2à¤F‚6â–æ6ÇVFR7–6ÆW2âgVæ7F–öâgFW"f–gFVVâ&VF—&V7G2—26ÆÆ&ÆRÀ¦æöâÖgVæ7F–öâv—F†÷WB†æFÆW"&—6W2G—RW'&÷"ÂæB6—‡FVVçF€§&VF—&V7BW†6VVG2F†RÆ–Ö—BâF†R6†V6¶W"6ö×&W2F†R6÷VçFW"&öG§fW&&F–ÒæB–ç2†æFÆW"Æöö·WæB&V6V—fW"–ç6W'F–öâ–â&÷F‚F—7F6€§F‡2âF†RF‚&ööb77VÖW27F&ÆR&r†æFÆW'2&Vf÷&R–çfö6F–öâà¥v†VâF—&V7B&W7VÖRf–Ç2&Vf÷&RVçFW&–ærg&ÖRÂf–ÆVE÷&W7VÖV ¦6†V6·2F†RF&vWBæBF†R÷6—F–öç2öbÆÂV&Æ–W"&V6V—fW'2Â÷&–v–æÀ¦&wVÖVçG2æBF†RöæR÷"GvòW'&÷"6Æ÷G2&÷fRF†R6fVB&6RâW††W7F–öà¦–ç6W'G2F†R6—‡FVVçF‚&r†æFÆW"&Vf÷&R&W÷'F–ærF†RW'&÷"âÖ—76–æp¦†æFÆW"–ç6W'G2æ÷F†–ærâF†RÖöGVÆR6V&6†W"ÖöFVÂ6ö×&W2F†R&WfW'6V@¦Æöö·WF‚v—F‚F†—2Æ–÷WB&÷fR&WV—&Rw2f÷W"FV×÷&'’6Æ÷G2âF†P§6÷W&6R6†V6¶W"–ç2F†Rf–ÆVBF—7F6‚Â&W7F÷&F–öâöb—G26Æ÷G2æ@§F†R&V¦V7FVB6V&6†W"Æöö·WâF†RÖöFVÂ77VÖW2F†R7F÷&VB&Vf—€¦&VÆöæw2FòF†R7F—fRF‡&VBæBF†R&r†æFÆW'2&VÖ–â7F&ÆRà¤f÷"F†R6ÖR†VÂF†R&VfÆ–v‡B&ööb6†÷w2F†BöÖ—GF–ær&V6V—fW ¦–ç6W'F–öâ7F–ÆÂ6VÆV7G2W†7FÇ’F†R26ÆÆ&6²&V6†VB'’F—7F6‚À¦–æ6ÇVF–ærf–ÆVBÆöö·W2æB÷fW&Æöær6†–ç2âF†R6†V6¶W"–ç2F†P§&VfÆ–v‡BÆö÷Â†öö²6WGWæB&÷F‚æF—fRF–ÂW†—G2âöæ6R6ÆÆ&6°¦—2&W6öÇfVBÂVW%ö†öö¶W&Ö—G2&&—G&'’†æFÆW"6†ævW2æB&wVÖVç@§&WÆ6VÖVçBGW&–ærVçG'’Â77VÖ–ærF†R6VÆV7FVB2gVæ7F–öâ&VÖ–ç0¦6ÆÆ&ÆRâ—G2–FVçF—G’æB&V6V—fW"6÷VçB7W'f—fRâF†R2f—‡GW&R6†V6·27GVÀ§7F6²ÆWfVÇ2ÂæÖW2ÂW‡G&&V6V—fW'2æBW'&÷'2f÷"f—fR¶–æG2öbF–À¦6ÆÂg&öÒ6÷W&6RæBGV×VB6öFRà ¥F†R6ÖRÖöFVÂ&W6öÇfW2õö–æFW†æBõöæWv–æFW†v–ç7Bf—†V@¦†Vöb&r†æFÆW'2â—B6†V6·2F†Rf—'7BæöâÖf÷'v&F–ær&V6V—fW"À¦6ÆÆ&6·2öâ–çfÆ–B7F÷&vR¶W—2ÂF†R&÷'&÷vVB–FVçF–f–W"6†÷'F7WBÀ¦æB&VG2gFW"7V66W76gVÂw&—FW2BF†R6VÆV7FVBF&vWBâgFW""Ã ¦f÷'v&G2F†Rf–æÂ&V6V—fW"7F–ÆÂvWG2&r&ö&R'WB6ææ÷BF—7F6€¦æ÷F†W"†æFÆW"â¶æ’6†V6·2F†R7GVÂ76–væÖVçBÖ¶W’†VÇW'2f÷"æ–ÂÀ¦&&—G&'’–çFVvW'2æBWfW'’fÆöB&—BGFW&âÂ–æ6ÇVF–æræâ–ÆöG0¦æBæVvF—fR¦W&òâF†RÖöFVÂVæG2B6ÆÆ&6²F—7F6‚âF†Rf7BÆ6VÖVç@¦¶W&æVÂ6†V6·27GVÂ'&’66—G’ÂF†R6†÷'B7G&–ærF‡&W6†öÆBÀ§7'6RæB–æFW‚Æ–Ö—G2æBFöÖ'7FöæW2â6W&FRF†V÷&VÒ&÷fW0§F†Bf7Bw&—FRæVVG2æòÆ&vW"6öçF–æW"âg&W6‚ÖWFF&ÆR¶æ÷w0§F†BõöæWv–æFW†—2'6VçBâ6Æ÷rÆöö·W6â&W7F÷&RF†—2¶æ÷vÆVFvP¦gFW"–çfÆ–FF–öââ&ö&W26÷fW"&r’F–ffW&Væ6W2æB66†VB'6Væ6Rà¥7F'F–ærv—F‚g&W6‚F&ÆRÂ–æ—F–Åö66†V&÷fW2F†B66†V@¦'6Væ6R6ææ÷B†–FR7F÷&VB†æFÆW"gFW"&&—G&'’&ö&W2Âw&—FW2À¦FVÆWF–öç2ÂFVç6Rw&÷wF‚Â&V†6†W2æB&VgW6VB&W6W'fF–öç2âF†—2&VÆ–W0¦öâ–çfÆ–FF–öâöâV6‚æWr÷"&Wf—fVB'—FR¶W’â—BÆÆ÷w2W‡G&¦–çfÆ–FF–öç2'WBFöW2æ÷BWVFRt26öÆ÷'2÷"6öÆÆ—6–öâÖFWVæFVç@§&WW6RöbFVÆWFVB¶W—27&÷72&÷F‚–×ÆVÖVçFF–öç2âF†R6†V6¶W"–ç2F†R6÷'&W7öæF–æp§'VçF–ÖRF‡2â6†–âÖÆ–Ö—BæÇVW†W&6—6W26÷W&6RæBGV×VB6öFRà ¥F†RÆÆö6F÷"æB6öçF–æW"–×ÆVÖVçFF–öç2&VÖ–âG'W7B&÷VæF&–W2à¥F†RG&6¶VB2ÆÆö6F÷"6ö×&—6öà¦FVÆWFW2æB&Wf—fW2V6‚æF—fRÆ–'&'’f–VÆBGW&–ær—FW&F–öâÂ6†V6¶–æp§F†RæW‡B—"v—F‚ÆÆö6F–öâVæ&ÆVBæBF†Vâ&VgW6VBâ—B6ö×&W0¦7W'6÷'2v—F†–âV6‚dÒ&V6W6RÇVÆVfW2†6‚—FW&F–öâ÷&FW"Vç7V6–f–VBà ¥F†R¶Ö–w&F–öâ&ööeÒ†Ö–w&F–öâç'2’&W6W'fW2WfW'’Æöö·WÂF†R6÷Vç@¦öbÆ—fRVçG&–W2æBF†Rf–ÇFW&VB7'6R÷&FW"gFW"ç’&Vf—‚öb§&W6—¦Râ†öÆR6ææ÷B6†F÷râV&Æ–W"Æ—fR¶W’âF†RW†V7WF&ÆP§&÷WF–æræBÅcBF&ÆR7F÷&vR†VÇW'2&R6ö×&VBv—F‚F†R'VçF–ÖRà¥F†RFW7B–â·7F÷&vRç'5Ò‚ââ÷7&2÷7F÷&vRç'2’6÷fW'2ÆÂBÃ“bf÷W"×7FW ¦†—7F÷&–W2öb–ç6W'F–öâæBFVÆWF–öâöâf÷W"¶W—2â—B–æ¦V7G2f–ÇW&P¦gFW"&W6W'f–ærF†R&WÆ6VÖVçB'&’'WB&Vf÷&R&W6W'f–ærF†R†6‚À¦6†V6·2F†R÷&–v–æÂVçG&–W2æB÷&FW"ÂF†VâW&f÷&×2F†RÖ–w&F–öâæ@¦6ö×&W2WfW'’Æöö·WæB—FW&F–öâv—F‚â–æFWVæFVçB÷&FW&VBÖà ¤¶æ’6†V6·2F†RäUuD$ÄR†–çB6Æ7VÆF–öâæBVÖ—GFVBv÷&G2F‡&÷Vv€§F†R6ÖR66W76÷'2W6VB'’F†RdÒf÷"&&—G&'’3"Ö&—B6÷VçG2Â&÷F€¦f—†VBæB÷VâÆ7BW‡&W76–öç2ÂæBWfW'’FW7F–æF–öââ4UDÄ•5B6†V6·0§6—‚Ö&—B&F6‚Æ–Ö—G2ÂÆÂ3"Ö&—BÆ—7Böfg6WG2æBU…E$$rÆ6VÖVçBà¥F†W6R&÷W'F–W277VÖRF†R6ö×–ÆW"†26÷'&V7FÇ’6÷VçFVBF†Rf–VÆG2à ¢22†W†FV6–ÖÂ–çWBæBF–W2FòWfVà ¥¶†W†FV6–ÖÂç'5Ò††W†FV6–ÖÂç'2’6†V6·2F†R&–æ'’W‡öæVçBw26–væV@¦FV6–ÖÂÖvæ—GVFRgFW"F†R÷F–öæÂ6–vââWfW'’'—FR×W7B&RF–v—BÀ¦WfVâgFW"6GW&F–öââF†R&W7VÇB—2F†RÖF†VÖF–6ÂÖvæ—GVFR6Æ×V@¦B“cC£¤Ô†æBF†Vâ6–væVBâF†R66ææW"—26÷W&6RÖÖF6†VBFð¥¶ÆW†W"ç'5Ò‚ââ÷7&2öÆW†W"ç'2’à ¤öâF†R–çFVvW"F‚Â–çFVvW%öföÆF&VÆFW2&VGV7F–öâÖöGVÆò.(n(BgFW ¦V6‚æ–&&ÆRFò&VGV7F–öâöbF†RgVÆÂfÇVRâF†RfÆöF–ær×ö–çBF€§WFFW2F†R66ÆR'’f÷W"f÷"V6‚g&7F–öæÂ÷"F—66&FVBæ–&&ÆRà¦66ÆUöföÆFG&6·2F†R7V'G&7B×F†VâÖFB÷&FW"Â–æ6ÇVF–ær6GW&F–öâà¤f÷"ÖçF—76öbÆVæwF‚æv—F‚B¦â²CBÂ“cC£¤Ô†ÂF†Rf–æÀ§66ÆRV—F†W"w&VW2v—F‚F†RÖF†VÖF–6ÂöæR÷"Æ–W2–âF†R6ÖP§VæFW&fÆ÷r÷"÷fW&fÆ÷r&Vv–öâf÷"WfW'’÷76–&ÆRF÷&—Bà ¤f÷"F†R&rÖçF—76Â66WFVEöÆ–÷WFÆ6W2WfW'’7V66W76gVÂ66â–à¦Æ–÷WBv—F‚öæR÷F–öæÂö–çBæBæò÷F†W"æöæF–v—G2â66å÷&Vf—† §&÷fW2F†R6öçfW'6RÂ–æ6ÇVF–ærF†Rf–æÂ&WV—&VÖVçBF†BBÆV7BöæP¦F–v—Bv26VVââ—BÆ–æ·2F†R&WF–æVB†VBÂ66ÆRæB7F–6·’fÆrv—F€§F†R6W&FR&V7W'&Væ6W2&VÆ÷râ'W7BFW7BW††W7G26†÷'B66W2G&và¦g&öÒ&W&W6VçFF—fW2öb&÷F‚ÆWGFW"66W2ÂF–v—G2ÂF†Rö–çBæB–çfÆ–@¦'—FW2à ¥F†RÖçF—76ÖöFVÂ7F'G2g&öÒFV6öFVBæ–&&ÆW2âf÷"ç’&Vf—‚—G0¦W†7B–çFVvW"WVÇ2F†R&WF–æVB†VBF–ÖW2b&—6VBFòF†RçVÖ&W"ö`¦F—66&FVBF–v—G2ÂÇW26ÖÆÆW"æöææVvF—fRF–ÂâF†R7F–6·’fÆr—0§G'VRW†7FÇ’v†VâF†—2F–Â—2æöç¦W&òâf÷"ç’–çFVw&Â†Æb×76–ærÀ¦æV&W7F6ö×&W2W†7BF—7Fæ6W2æB&÷fW2F†R6ÖR&÷VæF–ærFV6—6–öà¦2F†R&WF–æVB&VÖ–æFW"Â7F–6·’fÆræBF–W2×FòÖWfVâ'VÆRâF†RFW7G0¦W†W&6—6R&÷F‚6–FW2öbÖ–Gö–çBæB7V&æ÷&ÖÂ&÷VæF–ærgFW"F†÷W6æG0¦öbF—66&FVBF–v—G2à ¤¶æ’6ö×&W2F†RÖ6†–æRF–v—BG&ç6—F–öç2v—F‚v–FVæVB&—F†ÖWF–2æ@§F†Rf–æÂ&–æ'“cBVæ6öF–ærv—F‚â–æFWVæFVçB76–ær6Æ7VÆF–öâà¥F†R6÷W&6R6†V6¶W"G&6·2F†RF‡26öææV7F–ærF†W6R¶W&æVÇ2âF†RfW'W0¦&wVÖVçBFöW2æ÷BÖöFVÂ&&—G&'’'W7B7G&–ær7Æ—GF–ær÷"F†RFV6–ÖÀ¦fÆöF–ær×ö–çBfÆÆ&6²–â7G#£§'6Và ¢226WfVçFVVâÖF–v—BFV6–ÖÂ&÷VæBG&—0 ¥¶FV6–ÖÅ÷&÷VæGG&—ç6×C%Ò†FV6–ÖÅ÷&÷VæGG&—ç6×C"’&÷fW2F†RçVÖW&–6À¦6öçG&7BöbRãfVæBR2ãvvf÷"f–æ—FRæöç¦W&òÖvæ—GVFW2âF†P¦ÇFW&æFRf÷&Ò¶VW2FV6–ÖÂö–çB6òv†öÆRfÇVW27F–ÆÂW6RF†P¦fÆöF–ær×ö–çB'6W"âf÷"&–6VBW‡öæVçBf–VÆBfÂÖV7W&RfÇVW0¦–âVæ—G2öb"Ò%â†Ö‚†bÂ’ÒsR–âF†R–çWBÖvæ—GVFR†&V6öÖW0¦—G2–çFVvW"6–væ–f–6æBÒÒ‚ô&âF†RÆ÷vW"v6â6‡&–æ²Fò†Æb§Væ—BBæ÷&ÖÂ÷vW'2öbGvòâF†RWW"vW6W2f—'GVÂ7V66W76÷ ¦B,+ž(+.(BFò66÷VçBf÷"÷fW&fÆ÷rà ¥F†Rf÷W"6†V6·2&÷VæB&÷F‚v2&VÆ÷r'’Òò%ãS6ÂÆ6RæV&W7@£rÖF–v—B&W7VÇB7G&–7FÇ’&WGvVVâF†RGvò&–æ'’&÷VæF–ærÖ–Gö–çG2À§6†÷rF†BbF–v—G26âÆ÷6RF†R7V66W76÷"öbÂæB6†V6²6V6öæ@§&÷VæF–æröâ6ö'6W"FV6–ÖÂw&–BgFW"6''’âF†RFV6–ÖÂVçGVÐ¦–âF†W6RVæ—G2—2Òâ†fÆö÷"†Æös…‚’’Òb’ò&Â6†÷6Vâ&Vf÷&P§&÷VæF–ærâF†Rf—'7BFV6–ÖÂW'&÷"—2BÖ÷7Bó&à ¥F†R&ööb77VÖW2æV&W7B&÷VæF–ær'’'W7Bw2f÷&ÖGF–æræB'6–æp§&÷WF–æW2æBF†R÷&F–æ'’÷6—F–öæÂ–çFW'&WFF–öâöbFV6–ÖÂFW‡Bà¥F†R6÷W&6R6†V6¶W"G&6·2F†R6ÆÇ2æB&V6—6–öâ6VÆV7F–öââ'VçF–ÖP§FW7G2&÷VæB×G&—6VÆV7FVB6–væ–f–6æG2f÷"WfW'’f–æ—FRW‡öæVçBf–VÆBÀ¦–æ6ÇVF–ær6–væVB¦W&òÂæB&W&öGV6RF†RbÖF–v—B6öÆÆ—6–öâà ¢22†W†FV6–ÖÂfÆöF–ær×ö–çB÷WGW@ ¥¶†W…öf÷&ÖBç6×C%Ò††W…öf÷&ÖBç6×C"’6†V6·2F†RVç6–væVB6–væ–f–6æBæ@§÷vW"VÖ—GFVB'’VæBTf÷"WfW'’f–æ—FR&–æ'“cBÖvæ—GVFRà¥F†—'FVVâVW&–W26÷fW"&V6—6–öç2¦W&òF‡&÷Vv‚GvVÇfRâf÷W'FVVçF€¦6÷fW'2¶VW–ærÆÂg&7F–öâF–v—G2Â–æ6ÇVF–ærF†RFVfVÇB&V6—6–öà¦æBFF–ærgFW"F†RF†—'FVVçF‚F–v—BâF†R–æFWVæFVçB7V6–f–6F–öà¦6ö×&W2F—7Fæ6W2FòF¦6VçBfÇVW2–âF†R–çWBW‡öæVçBw2&V6—6–öà¦w&–BâBÖ–Gö–çBv—F‚&V6—6–öâ¦W&òÂ&—G’6öÖW2g&öÒF†R–×Æ–6—@¦ÆVF–ær&—BâF†RÖöFVÂ–æ6ÇVFW2F†RÆ&vW7B7V&æ÷&ÖÂ&÷VæF–ær–çFòF†P¦æ÷&ÖÂ&ævRæBF†RÆ&vW7BW‡öæVçB6''––ærFò–æf–æ—G’à ¤f–gFVVçF‚VW'’Æ–W2F†RÆW†W.(	—2&–æ'“cB6öçfW'6–öâFòWfW'¦6æöæ–6Â6–væ–f–6æBæBW‡öæVçB–âF†R÷WGWBFöÖ–âW7F&Æ—6†VB'§F†Rf—'7Bf÷W'FVVâVW&–W2âF†R6æöæ–6Âf÷&ÒW6W2W†7FÇ’F†—'FVVà¦g&7F–öâF–v—G2Âv—F‚æòF—66&FVBæöç¦W&òF–Ââ6—‚×7FW&—B6V&6€¦6ö×WFW2F†RÆVF–ær×¦W&ò6÷VçBæBfW&–f–W2F†B—BÆö6FW2F†R†–v†W7@¦&—BâF†R'6W"&WGW&ç2F†R&VF–7FVB&—G2v—F†÷WB6V6öæB&÷VæF–ærà ¥F†RÆ7BVW'’7WÆ–W2Gvò–æGV7F–öâ7FW2f÷"7VÆÆ–ærF†R&W7VÇBà¥F†Rf—'7BW7F&Æ—6†W2F†R&Vf—‚ö'F–æVB'’VæF–ærV6‚öbF†P§F†—'FVVâg&7F–öæÂæ–&&ÆW2gFW"F†RÆVF–ærF–v—BâF†R6V6öæB6†÷w0§F†BFF–ærg&7F–öæÂ¦W&ò&W6W'fW2¦W&ò÷"F†Ræ÷&ÖÆ—¦VB&—@§GFW&âæBW‡öæVçBâv†VâF†R†VB—2gVÆÂÂF†R66ÆRF§W7FÖVçG0¦6æ6VÂæBF†R7F–6·’&—B7F—26ÆV"âv—F‚–g&7F–öâF–v—G26öç7VÖVBÀ§F†R66ÆR7F—2&WGvVVâÓ#"ÒB¦–æB#6Â6òF†RÆ÷vW7B66ÆP§F‡&÷Vv‚F†R“’ÖF–v—B&V6—6–öâÆ–Ö—B—2ÓC‚âæò6GW&F–öâö67W'2à ¥F‡W2F†R6†÷'FW"7VÆÆ–ærÂFFVB&6²FòF†—'FVVâæ–&&ÆW2ÂæBWfW'¦ÆöævW"¦W&ò×FFVB7VÆÆ–ær†fRF†R6ÖR'6W"&W7VÇBâf÷"V6‚f–æ—FP¦–çWBÖvæ—GVFRæB&V6—6–öâF‡&÷Vv‚“’÷"FVfVÇBÂF†B&W7VÇB—0§F†RæV&W7BÖWfVâF&vWBöbF†Rf—'7BVW&–W2âF†—2&wVÖVçB6ö×÷6W0§F†RVW&–W2'’–æGV7F–öâöâF†RçVÖ&W"öbF–v—G2âF†R4ÕB6öÇfW"6†V6·0§F†R–æF—f–GVÂ7FW2â—BFöW2æ÷BW†V7WFRF†R'W7Bf÷&ÖGF–ærÆ–'&'’à ¥F†R6†V6¶W"6ö×&W2f÷&ÖGFW"æBÆW†W"gVæ7F–öç2v—F‚F†R&Wf–WvVB6÷W&6P¦–âF†RÖöFVÂâçVÖW&–2&V6öç7G'V7F–öâ77VÖW2†W†FV6–ÖÂF–v—G2†fP§F†V—"÷&F–æ'’÷6—F–öæÂfÇVW2ÂF†R6–væVBW‡öæVçB—2&W6W'fVBÂæ@§F†R66ææW"&V6övæ—¦W2F†RVÖ—GFVB7–çF‚âFW‡BÂ6–vâÂ66RÂFF–æp¦æB'6–ær&RW†W&6—6VBFövWF†W"'’†W…öfÆöE÷&÷VæE÷G&—–à¥¶f÷&ÖBç'5Ò‚ââ÷7&2öf÷&ÖBç'2’à ¢22FV6–ÖÂ–çFVvW"–çWBFòdõ%$U  ¥F†RÆW†–6Â–çFVvW"F‚æBFVfVÇBÖ&6RFV6–ÖÂ6öçfW'6–öâ6†&P¦FV6–ÖÅö–çFVvW&â6÷W&6RFö¶Vç2†fRæòÆVF–ær6–vââ'VçF–ÖR7G&–æw0¦†fRÇ&VG’&VVâG&–ÖÖVBæB7Æ—BBöæR÷F–öæÂ6–vââ6öç6WVVçFÇ§F†RæVvF—fRVæGö–çB—2f–Æ&ÆRFò7G&–ær6öçfW'6–öâv†–ÆR6÷W&6P¦Ö–çW2÷W&FW2öâF†R6W&FVÇ’'6VB÷6—F—fRÆ—FW&Âà ¦Æö÷2ç'6ÖöFVÇ2WfW'’&Vf—‚2â÷F–öæÂÖF†VÖF–6Â–çFVvW"à¤æöâÖF–v—B÷"÷fW&fÆ÷rÖ¶W2F†R&W7B–çfÆ–BâF†R6–væVB&V7W'&Væ6P¦¶VW2F†RfÇVRæöç÷6—F—fRf÷"æVvF—fR–çWBÂ–æ6ÇVF–ærF†Rf–æÀ¦F–v—BöbF†RÖ–æ–×VÒ6–væVB–çFVvW"âFV6–ÖÅöÆ–Ö—FfVVG27V66W76gVÀ¦&÷VæBFòF†R–çFVvW"Æö÷6÷VçFW"Â77VÖ–ærâ–çFVvW"–æ—F–ÂfÇVP¦æBæöç¦W&ò–çFVvW"7FWâ¶æ’6ö×&W26–ævÆRG&ç6—F–öâv–ç7B§v–FW"6–væVB7VÒâF†R6÷W&6R6†V6¶W"6÷fW'2F†RGvò&öGV7F–öâ&öF–W0¦æB&÷WF–ær6—FW2à ¦FV6–ÖÅ÷&ævV6ö×&W2F†R6†V6¶VB&V7W'&Væ6Rv—F‚6W&FP§Væ&÷VæFVBFV6–ÖÂÖvæ—GVFRæB6–ævÆRf–æÂ6–væVB&ævRFW7Bà¤—G2V×G’&Vf—‚FVæ÷FW2¦W&òâF†RW†V7WF&ÆR'6W"7F–ÆÂ&WV—&W0¦BÆV7BöæRF–v—BâVæ—VU÷7æ7V6–f–W2F†RÖ†–ÖÂÆVF–æræ@§G&–Æ–ærv†—FW76R'Vç2Â6òWfVââÆÂ×76R–çWB†2Væ—VP¦V×G’6Æ–6RBF†RVæBâFW‡EöÆ–Ö—F6ö×÷6W2G&–ÖÖ–æræB6–và§6VÆV7F–öâv—F‚F†R–çFVvW"6÷VçFW"âF†RUDbÓ‚6öçfW'6–öâ—2Æ–'&'¦&÷VæF'’âÆW†–6ÂFö¶Vâ&÷VæF&–W2ÂfÆöF–ær×ö–çBfÆÆ&6²æBF†P¦F—7F6‚öbdõ%$U&VÖ–â6W&FRö&Æ–vF–öç2à ¢22&–æ'“cBÆö÷Æ–Ö—G0 ¤f÷"ÆÂÖfÆöBdõ%$UF†R¶æ’†&æW72&–æ'“cEöVçG'•÷&W6W'fW5ö6öçG&öÅ÷6Æ÷G6 §F¶W2F‡&VR–æFWVæFVçB&—BGFW&ç2â—G2÷&6ÆR6ö×&W26–vâÖF§W7FV@¦–çFVvW"¶W—2Â–FVçF–g––ærF†RGvò¦W&òVæ6öF–æw2æBG&VF–ærVæ÷&FW&V@¦&÷VæG26W&FVÇ’â—B6†V6·2&V¦V7F–öâöb&÷F‚¦W&ò7FW2Â7G&–7BVçG'§FW7G2æB&W6W'fF–öâöbÆÂF‡&VR–ÆöG2öâVçG'’âF†P¥´ÇVf—‡GW&UÒ‚ââ÷FW7G2öÇVöfÆöBÖVçG'’æÇV’W†W&6—6W2Ã33&÷VæF'§G&—ÆW2æBW†—G2öâF†Rf—'7B—FW&F–öââF†—2FöW2æ÷B6÷fW"çVÖW&–0§7G&–ær6öçfW'6–öâ÷"FW&Ö–æF–öâöbâ&&—G&'’Æö÷à ¤¶æ’6†V6·2WfW'’&–æ'“cB&—BGFW&âæB&÷F‚F—&V7F–öç2öb–çFVvW ¦Æö÷2–â¶çVÖW&–5öÆö÷ç'5Ò‚ââ÷7&2öçVÖW&–5öÆö÷ç'2’âF†R–æFWVæFVç@¦VæGö–çB6Æ7VÆF–öâ6Æ76–f–W2æç2æB6Æ—–ær'’Övæ—GVFR&—G2À§F†VâF§W7G2G'Væ6F–öâF÷v&G2¦W&òf÷"6–væVBg&7F–öæÂfÇVW2à¥F†R†&æW72f÷"g&ÖRG&ç7÷'B&W6W'fW2WfW'’Vç6–væVB6÷VçBF‡&÷Vv€§6–væVB6Æ÷B7F÷&vRæBöæRGfæ6Rv—F‚&&—G&'’7FWÂ–æ6ÇVF–ær§¦W&ò–ç7FÆÆVBgFW"&W&F–öâ'’FV'VvvW"âF†RfÆöB†&æW726ö×&W0¦ÆÂF‡&VR&–æ'“cB6Æ÷G2gFW"öæR7V6‚VF—BæBGfæ6Râ&÷F‚–çFW'&WFW'0§&VÆöBF†RF‡&VR7W'&VçB6Æ÷G2&Vf÷&RGfæ6–ærâF†R6÷W&6R6†V6¶W"wV&G0§F†R÷&FW"æBF†R'—FV6öFRw&—FV&6²âF†R6†V6·277VÖRÆÂF‡&VRVF—FV@§6Æ÷G2†fRF†R6ÖRçVÖW&–2G—RæBFòæ÷BÖöFVÂ6ÆÆ&6²W†V7WF–öââF†W6P¦6†V6·2W6R¶æ’w2fÆöF–ær×ö–çBæB67B6VÖçF–72à ¤æâ÷W&æB÷"–æf–æ—F–W2öb÷÷6—FR6–vç2v÷VÆB&öGV6RâVæ÷&FW&V@§7VÒâF†R–çFW'&WFW"W†—G2&Vf÷&RF†R–çfÆ–BFF—F–öââF†R†&æW72FW&—fW0§F†W6R6öæF—F–öç2–æFWVæFVçFÇ’g&öÒW‡öæVçBÂ6–vâæBÖçF—76&—G2æ@¦6†V6·2F†BF†R÷&–v–æÂ–æFW‚–ÆöB7W'f—fW2âf÷"ÖÆf÷&ÖVBG&—ÆW0¦6W&FR†&æW726÷fW'2–çFVvW"Â&–æ'“cBæBF&ÆR6Æ÷G2v—F‚&&—G&'§–ÆöG2æB6†V6·2F†B&V¦V7F–öâÆVfW2ÆÂF‡&VRVæ6†ævVBâF†—2Æ7@§&÷W'G’FW67&–&W2ÇVæ÷‚w2W'&÷"†æFÆ–ærâ—BÖ¶W2æò6Æ–Ò&÷WB'Vææ–æp§F†R2dÒv—F‚ÖÆf÷&ÖVBÆö÷6Æ÷G2à ¥F†RFV6–ÖÂÆö÷6ö×÷6—F–öâ–â¶Æö÷2ç'5Ò†Æö÷2ç'2’7F'G2g&öÒF†R&p¦'—FR6Æ–6Râ—B&÷fW2F†R&÷VæG2æBv†—FW76RæB6–vâ'VÆW2W6VB'¦çVÖW&–5÷7æÂ–æ6ÇVF–ærV×G’–çWG2æB6–vâÖöæÇ’7G&–æw2âfÆ–@¦FV6–ÖÂ–çFVvW"F†VâW6W2F†R6–væVB&V7W'&Væ6RæBF†RW†7B–çFVvW §G&—6÷VçBâF†R÷WFW"÷F–öæÂ&W7VÇB6W&FW2F†RfÆÆ&6²F‚g&öÐ¦fÆ–BV×G’Æö÷âUDbÓ‚fÆ–FF–öâÂæöæFV6–ÖÂ6öçfW'6–öâæBF†P¦fÆöF–ærfÆÆ&6²&R6W&FRö&Æ–vF–öç2à ¥·&F—‚ç'5Ò‡&F—‚ç'2’6÷fW'2F†R6W&FRW‡Æ–6—BÖ&6R'&æ6‚ö`¦FöçVÖ&W&âf÷"&6W2"F‡&÷Vv‚3bÂV6‚44”’F–v—BGfæ6W2à§Vç6–væVB67V×VÆF÷"ÖöGVÆò%ãcBââ–çfÆ–BF–v—B&V¦V7G2F†RVçF—&P§6Æ–6RÂ–æ6ÇVF–ærç’7Vff—‚âF†Rf–æÂ6–vâW6W2w&–ær7V'G&7F–öâà¥F†RVæ—BFW7B6ö×&W2ÆÂ#Sb'—FRfÇVW2BV6‚&6Rv–ç7B'W7Bw0¦F–v—B6öçfW'6–öâf÷"f—fR67V×VÆF÷"fÇVW2âF†R&6R&wVÖVçB—0¦77VÖVBFò†fR76VB–çFVvW"fÆ–FF–öâà ¢22æW‡B6†V6·2v–ç7BF†R'VçF–ÖP ¥F†W6R&R÷Vâö&Æ–vF–öç2âV6‚—FVÒ–FVçF–f–W2âö'6W'f&ÆRf–ÇW&P§F†BF†R7W'&VçB&—F†ÖWF–26†V6·2æB'7G&7BÖöFVÇ26âÖ—72à £â¢¥F&ÆRÖ–w&F–öââ¢¢6öææV7BF†R'7G&7BG&–â6WVVæ6RFòF†P¢6öæ7&WFR'W7BÆÆö6F–öâæB†6‚–æFW‚–×ÆVÖVçFF–öââG&6°¢‡—6–6Â66—G’&÷VæF–ær6W&FVÇ’g&öÒÆöv–6Â–ç6W'F–öâ†–çG2à£"â¢¤t2æB6Æ÷6R÷&FW&–ærâ¢¢6öææV7BF†Rf–æ—FRVæF–ærÖæB&÷F€¢fW&–f–VB76W2FòF†R'VçF–ÖRw2†VVçVÖW&F–öâÂ–æ6ÇVF–ær7W7VæFV@¢WfÇVW2âfW&–g’6ÆÆ&6²W†V7WF–öâÂF&ÆR×WFF–öâGW&–ærvV²×fÇVP¢&VÖ÷fÂÂ†öö²&VVçG'¢æBW'&÷"G&ç6f÷&ÖF–öâ7&÷727W7VæFVB6Æ÷6RÖWF†öG2à£2â¢¤'—FV6öFR6öçG&öÂfÆ÷râ¢¢FW&—fRF†RG&6RVFvRF—66—Æ–æRF—&V7FÇ¢g&öÒF—7F6‚Â–æ6ÇVF–ærÆö÷VçG'’ÂÖWFÖWF†öB6öçF–çVF–öç2æ@¢&W7VÖVB6ÆÇ2â66÷VçBf÷"&Vv—7FW"–æ—F–Æ—¦F–öâæBÆ—fRö&¦V7G0¢7&÷72F†RVçF—&RF‚à£Bâ¢¤Ö6†–æR&—F†ÖWF–2â¢¢6öææV7B'6–æröbçVÖW&–27G&–æw2æB†÷7@¢6öçfW'6–öâöÆ–6–W2FòF†RÆö÷&öög2â66÷VçBf÷"&&—G&'’†öö°¢×WFF–öç2öbF†RÆ—fRg&ÖR&Vf÷&RGfæ6–ærçVÖW&–2Æö÷à ¤VæB×FòÖVæBWV—fÆVæ6R&WGvVVâ6÷W&6RW†V7WF–öâæBvVæW&FVB'—FV6öFP§&VÖ–ç2÷VâÂ–æ6ÇVF–ær6–FRVffV7G2ÂW'&÷"ö&¦V7G2Â––VÆFVB6ÆÇ2æ@¦×VÇF—ÆR&WGW&âfÇVW2â†÷7B6ÆÆ&6·2æB7—7FVÒÆ–'&&–W2&R÷WG6–FP§F†W6RÖöFVÇ2à ¢2227–æ6‡&öæ÷W22†öö²V&Æ–6F–öà ¥'Vâö†ÒFW7BÒÖÆö6¶VBÒÖÖæ–fW7B×F‚fW&–f–6F–öâöÆööÒô6&vòçFöÖÆà¤ÆööÒW‡Æ÷&W2öæR6öç7VÖW"æBGvò6WVVçF–ÂV&Æ–6F–öç2ÂF†VâGvð¦6ö×WF–ærV&Æ—6†W'2v—F‚âW†—7F–ærWFFRæB&÷VæBöbGvð§&VV×F–öç2âF†RÖöFVÂ6†V6·2æöâÖFöÖ–2–ÆöB66W72Â6öÆW66–ærÀ¦GWÆ–6FRFVÆ—fW'’æB6Æ÷B&V6ÆÖF–öâgFW"¦ö–æ–ærF†Rw&—FW'2à¤—BÖöFVÇ2öæR6÷&÷WF–æRæBf–æÂG&–ââ—BFöW2æ÷B'Vâ2ÂW7F&Æ—6€§6–væÂ6fWG’öâWfW'’ÆFf÷&Ò÷"ÖöFVÂ6öæ7W'&VçB66W72FòF†RdÒà ¢226WVVæ6R&÷VæG2æB÷fW&Æ  ¥F†R·6WVVæ6R&ööeÒ‡F&ÆUöÖ÷fRç'2’6†V6·2F†R'VçF–ÖRw26–væVB–æ6ÇW6—fP¦Ö÷fR6÷VçBæBFW7F–æF–öâVæGö–çB&Vf÷&Rç’F&ÆR66W72Â–æ6ÇVF–æp§F†R6†ö–6RöbW'&÷"&wVÖVçBâF†R÷6—F–öâ6†V6²ÖF6†W2Vç6–væVBÇV¦–ç6W'BæB&VÖ÷fR&÷VæG2WfVâf÷"æVvF—fR&÷‡’ÆVæwF‡2âBÆVæwF€¦ÖF‚æÖ†–çFVvW&Â&VÖ÷fÂÇ6ò66WG2÷6—F–öâÖF‚æÖ–æ–çFVvW& ¦&V6W6R7V'G&7F–öâw&2–âVç6–væVB&—F†ÖWF–2âF†R÷fW&ÆÆVÖÖ¦6†V6·2F†BV&Æ–W"w&—FW26ææ÷BFW7G&÷’ÆFW"&VG2f÷"V—F†W"F—&V7F–öà¦öb6VÆbÖ6÷’âf÷"&&—G&'’7'6R6WVVæ6W2Ââ–æGV7F–öâ÷fW"6ö×ÆWFV@§w&—FW2&÷fW2F†BF†R66Æ"Æö÷æB6æ6†÷Bv†–6‚6ÆV'2†öÆW2†fP¦–FVçF–6ÂÆöö·W2BWfW'’–çFVvW"¶W’âF†Rv&ööb6†÷w2v†Vâà¦'6VçB×FòÖ'6VçB7FW&W6W'fW2Æöö·W2æBv‡’F†RGvòVæGö–çG27Vff–6P§FòFWFV7Bw&—FW2÷WG6–FRF†Rf—†VB'&’66—G’â—BFöW2æ÷BW7F&Æ—6€¦ÆÆö6F–öâ÷"6ÆÆ&6²WV—fÆVæ6RâFW7G2öÇV÷F&ÆRÖÖ÷fRæÇV6†V6·0¦WVÆ—G’Ö†æFÆW"VffV7G2æB÷&FW&VBw&—FW2Â–æ6ÇVF–ærF†RVffV7Böà§&V†6†–ærâ—G2f—†VB×6VVB66W26ö×&R&÷F‚fÇVW2æB7W'6÷"fÆ–F—G§v—F‚66Æ"w&—FW2âF†R¶Ö—†VBF&ÆR&ööeÒ†FVfW'&VBç'2’6†÷w2F†P§Gvòf–ÇFW&VB–çFVvW"&ævW2VÖ—BWfW'’&WV—&VB7FWæBæò÷F†W §7FWÂ–æ6ÇVF–ær6ö×&W76VB&Vf—†W2Â'&’†öÆW2æB7'6RFöÖ'7FöæW2à¥F†R6WVVæ6R&ööb6†V6·27G&–7Bf—6—FF–öâ÷&FW"gFW"FF–ærF†Rv ¦VæGö–çG2æB6†÷w2F†Bç’7V6‚66†VGVÆR&WGW&ç2F†R6ÖRÆöö·W20¦6æ6†÷BâF†—2–æ6ÇVFW26VÆbÖ6÷–W2æBF—7F–æ7BF&ÆW2–âV—F†W ¦F—&V7F–öââF†RÖöFVÂ77VÖW26ö†W&VçB7F÷&vRæB'W7B—FW&F÷"Â6÷'F–æp¦æBFVGWÆ–6F–öâ6VÖçF–72âF†R&öög2Fòæ÷B6÷fW"‡—6–6Â†6‚Æ–÷WB÷"F†RF–Ö–æp¦öb–çFW''WF–öâGW&–ær6¶—VB'Vâà¦FW7G2öÇV÷F&ÆR×&ö÷G2æÇV&ö&W2F†RÆ–fWF–ÖRöbFV×÷&'¦ö&¦V7G2VæFW"6öÆÆV7F–öâGW&–ærF†RæW‡B&VBà ¥F†R·6WVVæ6R&ö÷G2&ööeÒ†g&vÖVçG2÷F&ÆU÷&ö÷G2ç'2’'Vç2F†R6÷W&6RÖ6†V6¶V@¦6WVVæ6U÷&VFæB6÷•ö–æFW†&öF–W2v—F‚F†R6ÖR&ö÷B÷W&F–öç20§F†Rg&ÖR&ööbâ7V66W76gVÂ&VBFG2öæÇ’—G2&–Ö'’6öÆÆV7F&ÆP¦–FVçF—G’â6ö×ÆWFVB6÷’&W7F÷&W2F†RW†7B6ÆÆW"&ö÷G2ÂWfVâ–b&÷F€¦6ÆÆ&6·2&öGV6VB&&—G&'’FF—F–öæÂö&¦V7B–FVçF—F–W2âF†RÖöFVÀ¦'7G&7G2F†R6ÆÆ&6·22VæF–ærFV×÷&'’ö&¦V7G2æB77VÖW0¦ÆÆö6F–öâ7V66VVG2â—BW6W2F†R÷&F–æ'’6WVVæ6U÷w&—FV'&æ6‚à ¥F†R6ÖRf–ÆR&÷fW2WfÇVFVEö6ÆÆf÷"ç’çVÖ&W"öb÷W&æG2à¤–bV6‚6öÆÆV7F&ÆR÷W&æBÇ&VG’ö67W'2ÖöærF†RWfÇVF–öâ&ö÷G2À§66ææ–ærF†VÒv–âÆVfW2ÖVÖ&W'6†—Væ6†ævVBâ&W7F÷&–ærF†RW‡&W76–öà¦Ö&²&VÖ÷fW2&&—G&'’6ÆÂFV×÷&&–W2–âV—F†W"–×ÆVÖVçFF–öââF†P¦6†V6¶W"–ç2F†R6÷W&6R6ÆÂVçG'’ÂÖWF†öBæBf&&r&ö÷F–ær6—FW2à¥F†RÆVÖÖ77VÖW2F†R÷W&æB6÷fW&vRW7F&Æ—6†VB'’W‡&W76–öà¦WfÇVF–öââ†öö²7V'7F—GWF–öç2æB&WG&–W27F–ÆÂW6RF†RF—7F6‚66âà¦FW7G2öÇVöWfÇVFVBÖ6ÆÂæÇVW†W&6—6W2g&W6‚&V6V—fW"ÂÖWF†ö@§&WGW&æVB'’ÖWFÖWF†öBÂæB7'6R÷VâÆ—7BVæFW"6öÆÆV7F–öâà¤—BÇ6ò6†V6·2&WÆ6–ærâ÷WFW"F&vWBÂ&V6V—fW"÷"&WGW&â&Vf—€¦g&öÒæW7FVB6ÆÂâF†—2–æ6ÇVFW26ÆÇ2&VæVF‚&VçF†W6W2÷"Væ'¦÷W&F÷'2æB6ÆÇ2&Vf÷&Rf—†VB×v–GF‚f&&rW‡ç6–öââGW&–ærF†W6P¦6ÆÇ2F†R6÷W&6RF‚Ö÷fW2V&Æ–W"÷W&æG2Fò&WW6&ÆRF‡&VB7F6²âF†P¦6öÆÆV7F÷"f—6—G2F†÷6R6Æ÷G2–ç7FVBöb&WF–æ–ær7FÆR6÷–W2âgFW §F†R6ÆÂF†R6÷W&6RF‚&W7F÷&W2F†RVF—FVB÷W&æG2æB&ö÷G2F†VÒà¦æW7FVEö6ÆÅ÷&ö÷G6&÷fW2ÖVÖ&W'6†—v†–ÆRF†W6R6VÆÇ2&R7FvV@¦æBgFW"F†R7V66W76gVÂ6ÆÂâ&W7VÇG2&R&ö÷FVB&Vf÷&RG&–æ–ærF†P¦VF—FVB&Vf—‚Âv†–ÆRF—7F6‚&V6V—fW2F†R&Vf—‚f—'7BâF†R&öö`¦FW&—fW2F†R6÷fW&vR6öæF—F–öâöbWfÇVFVEö6ÆÆf÷"F†—2W&×WFF–öà¦æB6†÷w2F†B&W7F÷&–ærF†RW‡&W76–öâÖ&²&V6÷fW'2F†R6ÆÆW"&ö÷G2à¤—BÖöFVÇ2&ö¦V7FVBö&¦V7B–FVçF—F–W2ÂÆÆ÷v–ærÆ–6W2æBGWÆ–6FW2à¦÷W&æEö÷&FW&&÷fW2F†BW6†–ær&Vf—‚VæG2—G26VÆÇ2–â÷&FW ¦öæÇ’BF†R÷væ–ærFWF‚â÷F†W"FWF‡2&WF–âF†V—"&–÷"&ö¦V7F–öç2à¦æW7FVEö÷W&æEö÷&FW&6ö×÷6W2F†R÷WFW"6ÆÂ&Vf—‚v—F‚F†RWfÇVFV@¦ÆVgB÷W&æG2öb6öæ6FVæF–öââF†R6V6öæB7Vff—‚7F'G2–ÖÖVF–FVÇ¦gFW"F†Rf—'7BæB÷2–æFWVæFVçFÇ’âF†R6öæ6B×'Vâf—‡GW&R6†V6·0§F†BæW7FVBw&—FW26†ævR&÷F‚Æ—FW&ÂÆVgB÷W&æBæB'Vâö`¦V&Æ–W"÷W&æG2–ç6–FR6ÆÂà¦–æFW†VEö6ÆÅö÷&FW&FG2F†RFV×÷&'’F&ÆRW6VB'’6ö×WFV@¦–æFW‚gFW"6öç7G'V7F÷"w2VæF–ærf–VÆG2æBF†RVæ6Æ÷6–ær6ÆÂw0§&Vf—‚âöæÇ’6÷–VB÷W&æG2&WV—&RF†—2W‡G&6Æ÷BâF—&V7BÆö6À§F&ÆW2&VÖ–âÆ—fR–âF†V—"÷vâ&–æF–æw2âF†R6÷W&6RWfÇVF÷"66ç0§WFòf÷W"ÆWfVÇ2f÷"W‡Æ–6—B6ÆÇ2&Vf÷&R6öç6W'fF—fVÇ’&WF–æ–æp§F†R&Vf—‚âW‡Æ–6—Eö6ÆÅ÷f—6–&ÆV&÷fW2F†BF‚FòâW‡Æ–6—@¦6ÆÂ–âF†R&ö¦V7FVBW‡&W76–öâw&‚6ææ÷B&RÖ—76VBÂ–æ6ÇVF–ærF‡0¦ÆöævW"F†âF†RÆöö¶†VBâ&VçF†W6W2æBÆöv–6ÂäõBw&W'0¦&R6öÆÆ6VBâ&—F†ÖWF–2Â6ö×&—6öç2Â–æFW†–ærÂ÷F†W"Væ'’÷W&F–öç0¦æB6öæ6FVæF–öâÇ6ò&WF–âF†R&Vf—‚&V6W6RF†W’6â–çfö¶P¦ÖWFÖWF†öG2âF†—277VÖW2F†R7WÆ–VB6†–ÆBVFvW2æB&Vf—‚6VÆV7F–öâà¦6ÆÆ&6µ÷&VGV7F–öæ&÷fW2F†BâVF—B&VÆ÷rVæF–ær4ôä4B— §7W'f—fW2F†R&VGV7F–öââVF—G2FòV—F†W"6öç7VÖVB÷W&æB6ææ÷B÷fW'w&—FP§F†R&WGW&æVB&W7VÇBâF†—2ÖöFVÇ2öæR7V66W76gVÂ6ÆÆ&6²v—F‚6W&FP¦&wVÖVçB6÷–W2æB77VÖW2F†R&ö¦V7FVBFV×÷&'’Æ–÷WBà¤f÷"öæR–æFW†VB7F÷&RÂVF—FVEöf–VÆF&÷fW2F†BVF—G2FòF†R&ö¦V7FV@§&Vf—‚&WGW&âFòF†R6÷'&V7B6fVB&V6V—fW"æB¶W’ÂWfVâv†VâF†V— §fÇVW2Æ–2âÆ—fRÆW†–6Â6Æ÷G2æB–ÖÖVF–FR¶W—2ö67W’æòFF—F–öæÀ§6Æ÷G2â6ö×WFVB6ÆÂ¶W’6â&V6VFRF†RÆöBöb6GW&VBF&ÆRÀ§v†–ÆRv–FRÆ—FW&Â¶W’föÆÆ÷w2—BâF†R6÷W&6R6†V6¶W"–ç2F†R6VÆV7F–öà¦æB7Fv–ær'&æ6†W2âF†RF†V÷&VÒ77VÖW2F†R&Vv—7FW"6Æ76–f–6F–öà¦æBW†6ÇVFW2×VÇF—ÆRFW7F–æF–öç2â6WGFW%ö6÷–ÖöFVÇ26–ævÆP§7F÷&R–çfö¶–ær6WGFW"â—B¶VW26fVB&V6V—fW"Â¶W’æB$…2–à¦÷&FW"Âv†–ÆRF†R6WGFW"6VW26W&FR6÷’v—F‚F†Rf–æÂ&VF—&V7FV@§&V6V—fW"âVF—F–ærç’öbF†RF‡&VR6ÆÆW"6Æ÷G2ÆVfW2F†÷6R&wVÖVçG0¦–çF7BâF†—277VÖW2F†R7WÆ–VB&Vv—7FW"æB&wVÖVçB6Æ76–f–6F–öà¦æBW†6ÇVFW2VçW6VB67&F6‚6VÆÇ2æB6öç7FçBööÂ÷fW&fÆ÷rà¤×VÇF—ÆR76–væÖVçG2&WF–â6÷–VBFW7F–æF–öç27&÷72ÆFW"¶W—2À§F†R$…2æBV6‚6WGFW"â6öæfÆ–7G2&÷FV7F–ærF†R6ÖRÆW†–6Â6Æ÷@§6†&Râ–æFW‚â76–væÖVçE÷7Vff—†&÷fW2F†BæW7FVB7Vff—‚6à¦&RF—66&FVBv—F†÷WBÆ÷6–ærâVF—BFò6fVBFW7F–æF–öâÂæBF†@¦F—66&F–ærF†Rv†öÆR76–væÖVçB&W7F÷&W2F†R&–÷"&Vf—‚âf–ÆV@§G&ç6fW"6æ6†÷G2F†RVF—FVB&÷r&Vf÷&R6ÆVçWâF†—2ÖöFVÇ2öæRVF—@¦BF–ÖRæB77VÖW2F†R–æFW‚æBÆ–26VÆV7F–öââF†R6WGFW"f—‡GW&P¦6÷fW'2æW7FVB76–væÖVçG2Â6†&VB6öæfÆ–7B6Æ÷G2æB&÷FV7FVBW'&÷"à¦&wVÖVçE÷÷6—F–öæf–ÇFW'2F†W6R6Æ÷G2'’g&ÖRFWF‚–â÷&FW"à¦&W6W'fUö÷W&æG6VæG2F†R7W'&VçBFWF‚w2÷W&æG2FòF†P¦&–æF–ær&÷rBF†Rf—'7Bf–ÆVB&÷FV7FVBG&ç6fW"âæW7FVEöf–ÇW&V §&÷fW2F†BVçv–æF–ær6V6öæB&wVÖVçB66÷R6ææ÷BGWÆ–6FRF†P§&VÖ–æ–ær&Vf—‚÷"&WÆ6RF†R6æ6†÷Bv—F‚6†÷'FW"öæRâF†P¦ÖöFVÂ&ö¦V7G2&–æF–ær6öçFVçG2æB77VÖW2F†R†æFÆW"6GW&W0§F†R7F—fF–öââF†RWfÇVFVBÖ6ÆÂf—‡GW&RW†W&6—6W2&W7F÷&F–öâÀ§w&—FW2æB6öÆÆV7F–öâg&öÒâ‡6ÆÂ†æFÆW"à¦Æ–æU÷÷6—F–öæÆ6W2F†VÒgFW"÷&F–æ'’&–æF–æw2æB&Vf÷&RF†P¦†öö²v–æF÷râF†R7Vff—‚&VÆöæw2öæÇ’FòF†R7F—fF–öâF†BG&–vvW&V@§F†R†öö²â6÷W&6RÆ–æR6ÆÆ&6·26âVF—B6÷–VBÆVgB÷W&æBÂ&÷F€¦–çWG2Fò—'v—6R6öæ6FVæF–öâæBF†R&W7VÇB&Vf÷&R&WGW&ââF†P¦f—‡GW&R6†V6·2F†W6RF‡&VRWfVçG2öâ6W&FRÆ–æW2âF†—277VÖW0§F†R'6W"w27WÆ–VBÆ–æR&÷VæF&–W2âVæ–æ—F–Æ—¦VB7&R6Æ÷G2W6P¦æ–ÂæBFòæ÷B&W&öGV6R–æ6–FVçFÂ7FÆRfÇVW2öâ27F6²à¦6÷W&6U÷FV×÷&'–6ö×÷6W2F†V—"f—6–&–Æ—G’v—F‚F†RF¦6VçB†–FFVà§f&&r7Vff—‚âF†R6÷W&6RwV&G2–âÖ÷fVÖVçBæBG&6–ærâF†—2FöW0¦æ÷B&÷fRv†–6‚÷F†W"6÷W&6RW‡&W76–öç2&WV—&RFV×÷&'’&Vv—7FW'2à ¦&÷VæE÷&ÖWFW'6&÷fW2F†B&W7F÷&–ærF†R6ÆÆW"&Vf—‚&Vf÷&RG&6–æp§F†R7W'&VçB&ÖWFW'2¶VW2W†7FÇ’F†V—"6öÖ&–æVBö&¦V7BÖVÖ&W'6†—à¦&WF—&VE÷&Vv—7FW&&÷fW2F†B6ÆV&VB&wVÖVçB—2–âF†R6÷–VBf—†V@¦–çFW'fÂæB†2æò÷F†W"7G&öær÷væW"â—B77VÖW267W&FR&VfW&Væ6P¦6÷VçG2æBF†R6ÆÆW"w2&Vv—7FW"'F—F–öâ&Vf÷&Rç’†öö²VF—G2âF†P¦6†V6¶W"–ç2F†RÖF6†–ær&ö÷BFW7BæBF—&V7BÇV6ÆÂ6—FW2âF†RÖöFVÀ¦FöW2æ÷B&÷fR†öö²66†VGVÆ–ærÂg&ÖR6öç7G'V7F–öâÂ÷"F†R&VfW&Væ6P¦6÷VçB–×ÆVÖVçFF–öââFW7G2öÇVöÆ—fRÖ&wVÖVçG2æÇVö'6W'fW2vV°§&VfW&Væ6W2gFW"f—†VBæBf&–F–2&ÖWFW"w&—FW2Â6ÆÂ–â6Æ÷6P§66÷RÂæB6÷&÷WF–æR7W7Vç6–öâà ¤f÷"f–ÆVBw&—FW2&Vf÷&R6ÆÆ&6²F—7F6‚ÂF†R6†V6¶W"–ç2F†RÆ–çW€§6WVVæ6R'&æ6‚ÂF†Ræöç&r2’'&æ6‚æBF†R6†&VBæ6†÷"vÆ²à¦æ6†÷%ögFW&föÆÆ÷w26öç6V7WF—fRæöâÖ6ÆÆ&ÆR&VF—&V7G2âf–æÀ§F&ÆRv—F‚æò†æFÆW"—2&WF–æVBöæÇ’v†Vâ&V6†VB–âfWvW"F†à£"Ã&VF—&V7G2â6ÆÆ&6²Âæöâ×F&ÆRVæGö–çB÷"W††W7F–öâÆVfW0¦æòæ6†÷"â&WF–æVE÷w&—FV&W6W'fW2F†R÷W&æG2ÂFG2F†R&VB&W7VÇ@¦öæÇ’f÷"6WVVæ6R6÷’ÂF†VâVæG2F†Ræ6†÷"âF†R&rÆöö·W §G&ç67&—BæBF—7F6‚f–ÇW&R&R–çWG2âW'&÷"–ç7FÆÆF–öâæ@¦VffV7G2–ç6–FR6ÆÆ&6·2&VÖ–â÷WG6–FRF†—2&ö¦V7F–öâà ¥F†R×WF&ÆR6WVVæ6RFW7G2–à¥¶×WF&ÆR×6WVVæ6RÖ&wVÖVçG2æÇVÒ‚ââ÷FW7G2öÇVö×WF&ÆR×6WVVæ6RÖ&wVÖVçG2æÇV¦6ö×&RVF—G2GW&–ærÆVæwF‚ÂWVÆ—G’Â&VBÂæBw&—FR6ÆÆ&6·2v–ç7@¤ÇVRãRãâF†W’6÷fW"6VÆV7F–öâöbÆ—fRF&vWG2æBVF—G2Fò&Wf–÷W6Ç§W6†VB&W7VÇG2Â–æ6ÇVF–ær6öÆÆV7F–öâgFW"F†÷6RVF—G2âF†R7'6P§Vç6²6÷W&6RwV&B6†V6·26VÆV7F–öâg&öÒF†RÆ—fRf—'7B6Æ÷BgFW ¦ÆVæwF‚&WGW&ç2âF†R66Æ"&ö÷BæB7'6RÖöFVÇ26÷fW"F†V— §6÷W&6RÖ6†V6¶VBF‡2ÂæBÇVFW7G2W†W&6—6RF†RVF—F&ÆRg&ÖRà ¢22–â×Æ6R6÷'F–æp ¥F†R·6÷'B&ööeÒ‡F&ÆU÷6÷'Bç'2’6†V6·2F†R'VçF–ÖR—f÷BæB'F—F–öà§&ævR6Æ7VÆF–öç2f÷"ÆÂfÆ–B'&’6—¦W2æB6VVG2âF†R&V7W'6—fP¦†Æb6öçF–ç2BÖ÷7B†ÆbF†RVÆVÖVçG2æBF†R—FW&F—fR†Æb6‡&–æ·2à¥F†R6†÷'FW"Ö†Æb&÷VæB'VÆW2÷WBÖ÷&RF†â3æW7FVB6÷'Bg&ÖW2f÷ ¦WfW'’ÆVæwF‚66WFVB'’F†RÆ–'&'’ÂW†6ÇVF–ær6ÆÆ&6²&VVçG'’à¥F†R¶W†V7WF&ÆR66â&ööeÒ†g&vÖVçG2÷F&ÆU÷66ç2ç'2’6†V6·2V6‚–æFW€¦66W72ÂF†R–çFW&–÷"7Æ—Böâ7V66W72ÂæBFW&Ö–æF–öâöbF†R'F—F–öà¦æB&V7W'6—fR6öçG&öÂfÆ÷rf÷"&&—G&'’6ö×&F÷"ç7vW'2âf÷"¦FVç6R'&’v—F‚÷&F–æ'’w&—FW2æB6ÆÆ&6·2F†BÆVfR—G2VÆVÖVçG0§Væ6†ævVBÂF†R6÷W&6RÖ6†V6¶VB7v2Ç6ò&W6W'fRF†R×VÇF—Æ–6—G’ö`¦WfW'’–ÆöBÂ–æ6ÇVF–æröâ6ö×&F÷"W'&÷'2â–âF†RVç&W7G&–7FVBÖöFP¦6ÆÆ&6²6â6†ævRWfW'’VÆVÖVçBâöæÇ’F†Rf—†VBÆöv–6Â–æFW€¦&÷VæG2æB6öçG&öÂfÆ÷r&R6†V6¶VB–âF†B66RâF†RÖöFVÂ'7G&7G0§&ö÷G2æB7WÆ–W2&&—G&'’6VVG2–âÆ6RöbÆFf÷&Ò&æFöÖæW72à¤–æF—f–GVÂ6ÆÆ&6·2×W7B&WGW&â÷"&—6RW'&÷'2à¤6W&FR–æGV7F–öâ&÷fW2'F—F–öâ&÷VæG2ÂFW&Ö–æF–öâÂ6÷'FVFæW70¦æB&W6W'fF–öâöbWfW'’–ÆöB×VÇF—Æ–6—G’f÷"W&RÖöFVÂv—F€¦f—†VB–çFVvW"&æ²W"—FVÒâ—BW&Ö—G2WVÂ&æ·2æB&&—G&'¦–çFW&–÷"—f÷G2âF†R—f÷BæB†Æb×&ævR&öF–W2&R6÷W&6RÖ6†V6¶VBà¥F†RÖöFVÂFöW2æ÷BW7F&Æ—6‚&Vf–æVÖVçBöbF†RVçF—&RdÒÆö÷÷ ¦6÷'&V7FæW72VæFW"×WFF–ær6ö×&F÷'2âFW7G2öÇV÷F&ÆR×6÷'BæÇV ¦6ö×&W2&÷‡’66W72æB6ö×&—6öâ÷&FW"Â'F–Âw&—FW2öâW'&÷'2À¦æBFV×÷&'’ö&¦V7BÆ—fVæW727&÷726öÆÆV7F–öâ–â6÷W&6RæBGV×ÖöFRà¤WVÂ×&æ²FW7G26ö×&R÷&FW"æB–ÆöB×VÇF—Æ–6—G’v—F†÷WB77VÖ–æp§7F&–Æ—G’âgFW"6WfW&VÇ’6¶WvVB'F—F–öç2Â&÷F‚–×ÆVÖVçFF–öç2Ö§&æFöÖ—¦R—f÷G2W6–ærF†V—"÷vâ†÷7B6VVBââ–FVçF–6Â6ÆÆ&6²G&6P¦—2æ÷BwV&çFVVBöæ6R&æFöÖ—¦F–öâ—2Væ&ÆVBà ¥F†R66Æ"¶W&æVÂ—26VÆV7FVBf÷"†öÖövVæV÷W2çVÖ&W"÷"7G&–ær&ævW0§v—F‚Æ–â&VG2æBw&—FW2æBF†RFVfVÇB6ö×&F÷"âF†R6ÆÆ&6°§F‚W6W2F†R6ÖR—f÷BæB–çFW'fÂ6Æ7VÆF–öç2æB¶VW2&wVÖVçBÀ§—f÷BÂæB66â÷W&æG2–âVF—F&ÆRæF—fR6Æ÷G2â6ÆÆ&6²&wVÖVçG0¦&RG&ç6fW'&VBFòF†R7F—fFVB6ÆÆVRv†–ÆRF†R&÷r÷vç2—G27FvV@§fÇVW2âF†RÇVFW7@¥¶×WF&ÆR×6÷'BÖ&wVÖVçG2æÇVÒ‚ââ÷FW7G2öÇVö×WF&ÆR×6÷'BÖ&wVÖVçG2æÇV¦6†V6·2F&vWBæB6ö×&F÷"6†ævW2ÂVF—FVB7v2æB—f÷G2Âæ@¦6öÆÆV7F–öâgFW"F†RÆ7B&VfW&Væ6RFòâVF—FVB÷W&æB—2Æ÷7BâF†P§6÷W&6RÖ6†V6¶VB66âÖöFVÂ6÷fW'2F†R66Æ"¶W&æVÂâF†R÷&F–æ'’ÇV¦F–ffW&VçF–ÂFW7G26÷fW"F†R×WF&ÆR6ÆÆ&6²F‚à ¢227'6RVç6° ¦fW&–f–6F–öâ÷Vç6²ç'66†V6·2F†Röfg6WB6Æ7VÆF–öâ6†&VBv—F€¦7&2÷F&ÆRç'6â—G26W&FRf–æ—FRÖ6†–âÖöFVÂ&VÆFW2f–ÆÆ–ær†öÆW2–à§6÷W&6RÖf—'7B÷&FW"Fò÷&F–æ'’Æöö·WÂG&VF–æröæÇ’'6Væ6R2æ–Âà¥F†R¶æ’†&æW72–â7&2÷Vç6µ÷&öög2ç'6Ç6ò6†V6·2&÷F‚–æFW‚×Fò×6Æ÷@¦F—&V7F–öç2f÷"ÆÂFÖ—GFVB6–væVB–çFW'fÇ2Â–æ6ÇVF–ær&ævW27ææ–æp§¦W&òâF†W6R&öög277VÖR7F&ÆR6WVVæ6RöbF&ÆW2âF†R'VçF–ÖP§&W6öÇfW2F†R6†–âgFW"WfÇVF–ærÆVæwF‚æB&WF–ç2W"Ö¶W’Æöö·Wf÷ ¦7–6ÆW2Âæöâ×F&ÆRfÆÆ&6·2ÂÆ&vR66ç2æB'VFvWFVBW†V7WF–öâà¦FW7G2÷Vç6µ÷&÷‡’ç'6W†W&6—6W2F†÷6RF—7F6‚6†ö–6W2æB&VVçG&ç@¦6ÆÆ&6·2âF†R6VVFVBF–ffW&VçF–ÂFW7G26ö×&R÷fW&Æ–ærÆ–W'2À¦fÇ6RfÇVW2æB&÷F‚W‡G&VÖW2öbF†R6–væVB–æFW‚&ævRà ¤f÷"æöæ'VFvWFVB6ÆÂv—F†÷WB2VW"÷"wVW7B6ÆÆ&6·2ÂF†RW†—@§&WVW7B6ææ÷B6†ævRGW&–ær'VffW"–æ—F–Æ—¦F–öââF†R6†V6¶W"–ç0§F†R÷&F–æ'’F–6²Â'VffW"F—7F6‚æBW"×6Æ÷B–çFW''WBÆö÷à¦öÆÅ÷&Vf—†ÖöFVÇ2ç’6WVVæ6RöböÆÂ÷WF6öÖW2æBW7F&Æ—6†W0§F†RW†7Bæ–Â&Vf—‚æBçVÖ&W"öböÆÇ2&Vf÷&Râ–çFW''WF–öâ÷ §7V66W76gVÂ6ö×ÆWF–öââ—B77VÖW27V66W76gVÂ&W6W'fF–öâæBFöW2æ÷@¦ÖöFVÂ6–væÂFVÆ—fW'’÷"F†R2VW"à ¢22'—FR×7G&–ær6öæ6FVæF–öà ¤VæF–ær4ôä4B6fW2—G27F'BæBW†6ÇW6—fRVæB–âGvòbÖ&—@¦–çFVvW'2âF†R–æ—F–Â÷W&æG2&R'—FW2Â6òF†V—"7VÒ—2BÖ÷7BSà¥F†R6†V6¶VB6öæ6E÷v–æF÷v†VÇW"&W6W'fW2V6‚&÷VæBW†7FÇ’æ@§&V¦V7G2–çfÆ–B÷"Vç&W&W6VçF&ÆRv–æF÷w2â&W7VÖUö6öæ6F6†V6·2F†P¦–æ—F–Âv–æF÷rÂw&÷WVB7Vff—‚æBF†R—'v—6R6öçF–çVF–öââ¶æ¦†&æW72Ç6ò6†V6·2F†RVæ6öF–ærf÷"&&—G&'’Ö6†–æR×6—¦Röfg6WG2à ¥¶6öæ6Bç'5Ò†6öæ6Bç'2’fW&–f–W2F†R&–v‡B×FòÖÆVgB&Vv—7FW"&VGV7F–öâf÷ ¤4ôä4BöâGvò÷"Ö÷&R'—FR7G&–æw2âf÷"ç’fÆ–B7F'F–ærv–æF÷rF†P§&W7VÇB–âV6‚FW7F–æF–öâ6Æ÷BWVÇ2F†R6öæ6FVæF–öâöbF†R÷&–v–æÀ§7Vff—‚&Vv–ææ–ærF†W&Râ÷F†W"6Æ÷G2&RVæ6†ævVBâF†R6†V6¶W"6ö×&W0§F†R'VçF–ÖR6öæ6E÷—&&öG’W6VBFò6†ö÷6RF†R÷W&æG2ÂFW7F–æF–öà¦æB6öçF–çVF–öâöâF†R—'v—6RF‚âÖWFÖWF†öEöÆ–Ö—F&÷VæG2F†P¦FV'Vrf–Wr'’F†Rg&ÖR6—¦Rf÷"ÆÂ6WfVâ&Vv—7FW"WfÇVF–öâ6—FW2à¦6öæ6Eö6ÆÆ&6¶&÷fW2F†B&÷F‚—"÷W&æG2&Rf—6–&ÆRÂF†Và§F†RæW‡B6ÆÆ&6²6VW2öæRfWvW"6Æ÷Bv†–ÆR&WF–æ–ærF†R&W7VÇB6VÆÂà¤÷F†W"ÖWFÖWF†öG2W‡÷6RF†RgVÆÂ&Vv—7FW"g&ÖRâF†W6R7FFVÖVçG26öæ6W&à¦6ÆÆ&6²VçG'’æB77VÖRF†RfÆ–FFVBv–æF÷ræBWfVçB6VÆV7F–öâà¥F†Rw&÷WVBF‚–ç7FV@§w&—FW2öæÇ’F†Rf—'7B6Æ÷BâF†Rw&÷WVFÆö÷&÷fW2F†B6÷––ær§6VÆV7FVB'Vâf÷'v&B–çFò6–ævÆR'VffW"––VÆG2F†R6ÖR7Vff—‚@§F†B6Æ÷Bâöâ7F&ÆR6æ6†÷Böb&VG2æBW‡FW&æÂ×7G&–ærfÆw2À§v—F‚çVÖW&–2÷W&æG2&W&W6VçFVB'’F†V—"&VæFW&VB'—FW2À¦6VÆV7Eöw&÷W&÷fW2Ö†–ÖÂ7Vff—‚6VÆV7F–öâÂF†R&–v‡FÖ÷7B×— ¦V×G’×7G&–ærW†6WF–öç2æBF†Rf—'7B÷fW&fÆ÷v–ærÆVæwF‚FF—F–öâà¤fÆÆ&6²–FVçF–f–W2â–æVÆ–v–&ÆR÷W&æBÖöærF†Rf–æÂF‡&VR÷ ¦v–æF÷rFöò6†÷'BFòw&÷Wâw&÷WVE÷7FW&÷fW2F†RW†7B'—FRÆVæwF‚À§Væ6†ævVBæV–v†&÷&–ær6Æ÷G2æB7G&–7FÇ’6ÖÆÆW"6öçF–çVF–öâv–æF÷rà¥F†R6†V6¶VEö6öæ6FÖöFVÂ7F'G2Bâ–â×&ævR2â—B6†V6·2F†Rv—&P§FrÂ÷W&æB6÷VçBæB&Vv—7FW"7ââ&V¦V7F–öâÆVfW2F†R&ö¦V7FV@§7FFRVæ6†ævVBâöââFÖ—GFVB–ç7G'V7F–öâÂF†R6÷W&6RÖ6†V6¶V@¦fWF6…÷v÷&FGfæ6W2F†R2öæ6RâV6‚f—6—F¦ö–ç2V—F†W"F†R6VÆV7FV@¦w&÷W÷"F†R&–v‡FÖ÷7B—"Â&W6W'f–ærF†R6öæ6FVæF–öâ&W&W6VçFVB'§F†R6‡&–æ¶–ærv–æF÷râW†V7WFVFW&Ö–æFW2v—F‚F†R6ö×ÆWFR'—FR7G&–æp¦–â&Vv—7FW"æBVæ6†ævVB&Vv—7FW'2÷WG6–FRF†R÷&–v–æÂv–æF÷rà¥F†R6ÖRÆö÷G&6·2F†RW†7B6GW&F–ært2FV'Bv—F‚F†R&öGV7F–öà¦6öÆÆV7F÷#£¦6†&vVâF†R&Ææ6V&V7W'&Væ6R6†&vW2F†R67V×VÆFV@§&–v‡B÷W&æBÇW2F†RæW‡B7G&–æræB#B'—FW2öâV6‚—"Â÷"F†P¦VçF—&Rv–æF÷rÇW2#Bf÷"w&÷Wâöâ6VÆV7FVBÖ—†VB'VâÂÖ—†VEö'VffW& ¦ÖöFVÇ2F†R&WfW'6R7F6²öb&VæFW&VBçVÖ&W'2âV6‚f÷'v&B6÷’÷0¦W†7FÇ’v†VâF†R7F÷&VB–æFW‚ÖF6†W2æB6öç7VÖW2F†RVçF—&R7F6²à¦Ö—†VE÷'VæF–W2F†B6÷’FòF†R6VÆV7FVB&ævRæB6†V6¶VB'—FR6÷VçBà¥&VæFW&–ær—G6VÆbæBV&Æ–6F–öâFò†÷7BÆÆö6F÷"&VÖ–â77V×F–öç2à¥F†R6†V6¶W"–ç2F†R÷6öFRçVÖ&W"ÂfÆ–FF÷"&ÒÂfWF6‚Â÷&F–æ'¦'—FR×7G&–ær6öçfW'6–öâÂ—"æBw&÷WF—7F6‚Â&VG’w&—FRæBF†P¤27F6²6ÆÂ6—FRâ†÷7E÷v–æF÷vÆ–W2F†RÖ—†VB66âFò&ö¦V7FV@§7F6²ÂG'Væ6F–ær÷W&æG2æBW6†–æröæR&W7VÇBâf÷"F†R—"fÆÆ&6°¦7FvU÷—&ÆVfW2&÷F‚÷W&æG2–âÆ6Rv†VâF†R7WÆ–VB&–æ'¦÷W&F–öâf–Ç2â—B77VÖW2F†R÷W&F–öâ—G6VÆb&W6W'fW2F†R7F6°¦æBÖöFVÇ2F†RW'&÷"'’—G2&W6Væ6Râöâ7V66W72ÂF†RÆö÷&÷fW0§F†R&Vf—‚7F—2–çF7BÂ¦W&ò÷W&æG2W6‚âV×G’7G&–ærÂöæR¶VW0§F†R÷&–v–æÂçVÖW&–2FræBÆöævW"v–æF÷r––VÆG2F†R6öæ6FVæFV@¦'—FW2ââW†6W76—fR6÷VçBÆVfW2F†R÷W&æG2VçF÷V6†VBâW‡FW&æÀ¦÷væW'2Â†÷7BÆÆö6F–öâæBF†R$’&W&W6VçFF–öâ&VÖ–â÷WG6–FRF†—0¦6†V6²à¤f÷"2ÆÆö6F–öâ&VgW6ÂÂ†÷7Eö6öæ6E÷&W&UöÖöFVÆG&6·2F†P§V&Æ—6†VB7Vff—‚&Vf÷&RF†R&–Ö—F—fR6öæ6FVæF–öâ'Vç2â—B&W6W'fW0¦V6‚6Æ÷B&Vf÷&RF†R7Vff—‚Â–æ6ÇVF–ærF†R&VgW6VBçVÖW&–2÷W&æBÂæ@§7FvW2WfW'’V&Æ–W"7V66W76gVÂ6öçfW'6–öâFò—G2&–v‡B–âÆ6Râ¦æöâ×7G&–ævÆ–¶RÆVgB÷W&æBÆVfW2&÷F‚÷W&æG2f–Æ&ÆRFòF†P¦ÖWFÖWF†öBv—F‚F†V—"÷&–v–æÂFw2â–çFW&æÂV×G’×7G&–ær6†÷'F7WG0¦Æ–Ö—B6öçfW'6–öâFòF†RG&–Æ–ær—"âF†RÖöFVÂF¶W2&VæFW&VB×fÇVP¦6Æ76–f–6F–öâæBW"Ö÷W&æBV&Æ–6F–öâ÷WF6öÖW22–çWG2â—@¦'7G&7G2–ÆöB'—FW2ÂW‡FW&æÂ÷væW'6†—æB6ÆÆ&6²VffV7G2à ¤26öæ6BÂÆVæwF‚æB&—F†ÖWF–2ÖWFÖWF†öG2FV×÷&&–Ç’V&Æ—6‚F†R6ÖR6VÆÇ22FV'Vp¦&–æF–æw2æBt2&ö÷G2â÷W&F÷%ö6VÆÅ÷&ö÷EöÆ–66†V6·2–æFW‚–FVçF—G¦æBö'6W'fW2w&—FRF‡&÷Vv‚F†R&ö÷BBF†B–æFW‚âF†RÖöFVÂF¶W0¦&&—G&'’f–æÂ6ÆÆ&6²6VÆÂ6öçFVçG2â÷W&F÷%÷w&—FV&6¶6÷–W2ÆÀ¦6VÆÇ2&Vf÷&R&÷vF–ærf–ÇW&R÷"Âöâ7V66W72Â&VÖ÷f–ærF†R÷W&æ@§—"f÷"6öæ6BæB&—F†ÖWF–2âÆVæwF‚VæG2—G2&W7VÇBv—F†÷W@§&VÖ÷f–ær6Æ÷G2âVæ'’&—F†ÖWF–2GWÆ–6FW2—G2÷W&æB&Vf÷&R6†&–æp§F†R6Æ÷G2ÂÆVf–ærF†BGWÆ–6FRf—6–&ÆR–bF†R÷W&F–öâf–Ç2à¥F†R6†V6¶W"föÆÆ÷w2&–æF–ær&WÆ6VÖVçBæB&W7F÷&F–öâÂ&ö÷@§&Vv—7G&F–öâæBG'Væ6F–öâÂæBÆ—fRÆö6Â66W72âF†R&ö¦V7F–öà¦77VÖW2F†R÷&–v–æÂ2g&ÖR7F–ÆÂ÷vç2—G2–æFW‚–b&W6VçBÂF†@§F†R’7F6²w26Æ÷B÷&FW&–ær&VÖ–ç27F&ÆRGW&–ærF†R6ÆÆ&6²À¦æBF†BF†R'VçF–ÖR6öÆÆV7F÷"†öæ÷'2F†R&Vv—7FW&VB6Æ÷B&ö÷G2à ¤2WVÆ—G’æB÷&FW&VB6ö×&—6öç2W6RF†R6ÖR6†&VB÷W&F÷"6VÆÇ2à¤–çfÆ–B–æF–6W2&WGW&â¦W&òâ&W&F–öâW'&÷"ÆVfW2F†W6R6VÆÇ0§VçF÷V6†VBâ6†&VB6ÆÆ&6²w&—FW2WfW'’6VÆÂ&6²öâV—F†W"÷WF6öÖRÀ¦æB6ÆÆ&6²W'&÷"&÷vFW2&Vf÷&RF†RG'WF‚6öçfW'6–öââ7V66W76gVÀ§fÇVR&WGW&ç2¦W&òf÷"æ–Â÷"fÇ6RæBöæRf÷"WfW'’÷F†W"fÇVRà¤æV—F†W"&WGW&âF‚&VÖ÷fW26ö×&—6öâ÷W&æG2÷"W6†W2F†R&W7VÇ@¦öçFòF†R2’7F6²âF†R6†V6¶W"–ç2÷6öFR6VÆV7F–öâæBF†R6W&FP¦–çFVvW"&WÇ’âF†R&ö¦V7F–öâF¶W26ö×&—6öâ&W&F–öâæB6ÆÆ&6°¦÷WF6öÖW22–çWG2à ¤2–æFW†VB&VG2æBw&—FW2W6RF†R6ÖR6†&VB66÷Rf÷"ÖWFÖWF†öG2à¦–æFW…ö&wVÖVçG66†V6·2F†R÷W&æB7Vff—‚&Vf÷&RF†R6ÆÆ&6²â–çFVvW ¦¶W—26öÖRg&öÒF†R&WVW7BÂ6ò–çFVvW"&VG26öç7VÖRæò6Æ÷G2æ@¦–çFVvW"w&—FW26öç7VÖRöæÇ’F†RfÇVRâ÷&F–æ'’w&—FW272¶W’F†Và§fÇVRÂv†W&V2F†R6WFf–VÆFw&W"VæG2—G2¶W’gFW"F†RfÇVRà¤gFW"6†&–ærÂ7V66W76gVÂ&VBG'Væ6FW2F†R÷W&æG2æBVæG2§&W7VÇBâ7V66W76gVÂw&—FRöæÇ’G'Væ6FW2F†R÷W&æG2â6ÆÆ&6²W'&÷'0¦ÆVfRÆÂw&—GFVâÖ&6²6Æ÷G2–â÷&FW"â&W&F–öâW'&÷'2'—72F†P§66÷RæB&WF–âF†R÷&–v–æÂ÷W&æG2Âv—F‚F†RW†—7F–ær6Æ÷r×6W@¦æ6†÷"VæFVBv†Vâ7WÆ–VBâ&r66W72¶VW2—G26W&FRF‚à¥F†RÖöFVÂ77VÖW2F†R6†&VB66÷Rw26VÆÂ–FVçF—G’æB'7G&7G2Æöö·WÀ¦76–væÖVçBæBæ6†÷"6VÆV7F–öâà ¤F—&V7B2t26öÆÆV7F–öâæB7FW&WW6RF†R6ÖR6ÆÆW"6Æ÷B66÷Râ§f—6–&ÆRæF—fR6ÆÆW"÷WG6–FR†öö²—2VÆ–v–&ÆRv†Vâ6öÆÆV7F–öâ—2æ÷@¦Ç&VG’f–æÆ—¦–ærâ7FWÆææ–ær&VÖ–ç2&Vf÷&RF†—266÷RâF†R6†&V@§66÷Rw&—FW2f–æÆ—¦W"VF—G2&6²öâV—F†W"÷WF6öÖRâF†R&WVW7B&W7F÷&W0§F†R6fVBt2F÷&Vf÷&R&÷vF–ærF†R6öçG&öÂ&W7VÇBâF†RÖöFVÂF¶W0¦6öçG&öÂæBf–æÆ—¦W"÷WF6öÖW22–çWG2æB77VÖW2F†R&Vv—7FW&VB&ö÷G0¦&R†öæ÷&VBGW&–ær6öÆÆV7F–öâà ¤WFöÖF–22ÆÆö6F–öâ6†V6·ö–çG26†&RF†R6ÖR66÷RgFW"Æææ–æp§F†R&ö÷FVB7F6²v—F‚æöâÖW‡Æ–6—Bt2F÷âöââVÆ–v–&ÆR6ÆÆW"À¦f–æÆ—¦W"VF—G2&Rw&—GFVâ&6²&Vf÷&RF†R÷WFW"&ö÷B&Vf—‚æBt2F÷ ¦&R&W7F÷&VBâF†R6WfVâ6†V6¶VB6ÆÆW'26÷fW"F&ÆR6öÖÖ—FÖVçBÂÆÆö6F–öà¦föÆÆ÷wWÂW6W&FFæBW‡FW&æÂ7G&–æw2ÂF‡&VB7&VF–öâÂÆöBVçG'’æ@¦6öæ6FVæF–öââF‡&VB7&VF–öâföÆÆ÷w2F†R6†V6·ö–çBæBÆöBVçG'§&VG2F†Rf–æÂ7F6²F÷gFW'v&BâF†R&ö¦V7F–öâF¶W2F†RGVRvFP¦æBf–æÆ—¦W"VF—G22–çWG2à ¤W‡Æ–6—B26Æ÷6W2Â&W6—¦R6Æ÷6W2æB7–æ6‡&öæ÷W2&WGW&â6†&RF†P¦æF—fR6ÆÆW"w26Æ÷Bf–WrâF†R6Æ÷6RG&fW'6ÂF¶W2—G2F&vWG2g&öÐ§F†RF–ÂöbF†RVæF–ærÆ—7Bâ&Vf÷&RW'&÷"FWF6†ÖVçBÂ6†&VBF&vW@§W6W2F†R6VÆÂ6öçFVçG2B—G2GW&â&F†W"F†â—G2–æ—F–ÂfÇVRà¥F†R6öÖÖöâ66÷R6÷–W2VF—G2&6²æB&W7F÷&W2F†R&–÷"&–æF–æröà§F†R7W'f—f–æræF—fRg&ÖRæBF†R&ö÷BÖ&²öâV—F†W"÷WF6öÖRà¥7–æ6‡&öæ÷W27V66W72F†Vâ6öç7VÖW2F†RVF—FVB&WGW&â7Vff—‚âf–ÇW&P§&WF–ç2F†RVF—FVB7F6²v—F†÷WBW‡G&7F–ærF†B7Vff—‚âF†RÖöFVÀ¦77VÖW27W'f—f–ærg&ÖR7F–ÆÂ÷vç2—G2÷&–v–æÂ–æFW‚æBfÆ–@¦öæRÖ&6VB6Æ÷6RF&vWG2âFVfW'&VB6VÆbÖ6Æ÷6RæBF†RfÇVW26÷–V@¦'’W'&÷"FWF6†ÖVçB&R÷WG6–FRF†RÆ—fRÖ6VÆÂ6Æ–Òà ¤7–æ6‡&öæ÷W2æöâÖ6öçF–çVF–öâ26ÆÂ6W&FW2F†RF&vWBÂ&wVÖVçG0¦æBÖW76vR†æFÆW"g&öÒ—G2&Vf—‚&Vf÷&RV&Æ—6†–ærç’6†&VB6VÆÇ2à¤æöæV×G’VÆ–v–&ÆR&Vf—‚W6W2F†R6öÖÖöâ6ÆÆW"6Æ÷B66÷RÂv†÷6P§w&—FV&6²&V6VFW2V—F†W"F†R7V66W76gVÂ&W7VÇBVæB÷"F†R&÷FV7FV@¦W'&÷"VæBâf—†VB&W7VÇB6÷VçBG'Væ6FW2W†6W72fÇVW2æBG2v—F€¦æ–ÂÂv†–ÆR×VÇF—&WGW&â&WVW7BVæG2ÆÂfÇVW2âöæÇ’ÇV'V–ÇF–à§&÷FV7F–öâ&WF–ç27–çF†WF–2‡6ÆÂ6Æ÷G2ÂW6W2ÇV†æFÆW"6Æ÷B÷ §&VG2&6²ÇV7V66W726Æ÷BâF†R&ö¦V7F–öâF¶W26ÆÆ&6²÷WF6öÖW0¦æB6ÆÆ&6²6Æ÷BVF—G22–çWG2æB77VÖW2fÆ–B&WVW7B6¶WBà ¤f÷"æöâÖ6öçF–çVF–öâ2&÷FV7F–öâÂ7WÆ–VB'6öÇWFRW'&÷"Ö†æFÆW ¦÷&F–æÂ&–æG2—G2Æ—fR&Vf—‚6VÆÂv†VâF†B6VÆÂ†2f—6–&ÆR6Æ÷@§f–WrâWVÂ–æ—F–ÂgVæ7F–öâfÇVW2–âF–ffW&VçB6Æ÷G2&VÖ–âF—7F–æ7@¦6VÆÇ2â†öö²æB'6VçB×f–WrF‡2W6RF†R6÷–VB†æFÆW"âF†—226VÆÀ¦÷fW'&–FRFöW2æ÷BVæ&ÆRF†R7–çF†WF–2ÇV'V–ÇF–â6Æ÷G2à ¤––VÆF&ÆR26öçF–çVF–öâ&·2—G2&Vf—‚v—F‚F†R6ÖR6†&VB6VÆÇ0§W6VB'’—G2FV'Vrg&ÖRâF†R&¶VBf—6—F÷"&VG2F†÷6R6VÆÇ2æ@§&V7F—fF–öâ&ö÷G2F†R6VÆÇ2F†V×6VÇfW2Â6òÆFW"VF—G2&VÖ–âf—6–&ÆRà¥&W7VÖRæBVçv–æBF¶RF†R6†&VB&Vf—‚öæ6RÂw&—FR&6²F†R7W'&Vç@§fÇVW2ÂæB&W7F÷&RF†R6fVB&–æF–æröæÇ’–bF†Rg&ÖR7F–ÆÂ†öÆG0§F†R6ÖR&–æF–ær–FVçF—G’âVæF–ær6Æ÷6RfÇVW2&R&Vg&W6†VBgFW §w&—FV&6²âF†RÖöFVÂ77VÖW27F&ÆR6Æ÷B÷&F–æÇ2æB&W&W6VçG2F†P¦&–æF–ær–FVçF—G’6†V6²6W&FVÇ’g&öÒWVÆ—G’öb6VÆÂ–ÆöG2à ¤öæ6RF†R&¶VB6†&–ærf–Wr†2&VVâ–ç7FÆÆVBÂF†R6öçF–çVF–öà¦f–ÆÇ2—G2&VGVæFçB7F6²7F÷&vRv—F‚æ–Âv†–ÆR&W6W'f–ærWfW'’6Æ÷@§÷6—F–öââF†Rt2f—6—F÷"æB&V7F—fF–öâ6öçF–çVRFòW6RF†R6†&V@¦6VÆÇ2Â6ò÷fW'w&—F–ær6VÆÂ&WÆ6W2F†RfÇVRö'6W'fVBF‡&÷Vv‚F†—0§&Vf—‚â&W7VÖR&V'V–ÆG2F†R7F6²g&öÒ7W'&VçB6VÆÇ2WfVâF†÷Vv‚—G0¦&6¶–ær'&’6öçF–æVBöæÇ’æ–ÂâF†R6†V6¶W"föÆÆ÷w2F†R6öæF—F–öæÀ¦f–ÆÂÂÆ—fRÖ6VÆÂf—6—G2ÂæBw&—FV&6²â÷F†W"&ö÷G2Â–æ6ÇVF–ær6Æ÷6P§&V6÷&G2Â6â–æFWVæFVçFÇ’&WF–âfÇVRà ¤––VÆF–ær–×Æ–6—B26Æ÷6W"¶VW2—G26ÆÆW"†VÆBv†–ÆRæ÷F†W ¦6Æ÷6W"—2VæF–ærâv†VâF†RFV'Vrg&ÖR&VÆöæw2Fò&Vv—7FW&VB0¦6ÆÆ&6²ÂF†R&¶VB6VÆÇ2÷vâF†R7F6²–ÆöBæBF†R6÷–W2ö`§&WGW&âæB6Æ÷6RfÇVW2&R&WÆ6VBv—F‚æ–ÂâF†R&WGW&âv–GF‚æ@¦6Æ÷6R÷&F–æÇ2&R&W6W'fVBâ&V7F—fF–öâf—'7Bw&—FW2&6²F†P¦7W'&VçB6VÆÇ2ÂF†Vâ&Vg&W6†W2F†R6fVB&W7VÇB7Vff—‚æBVæF–æp¦6Æ÷6RfÇVW2âF†R6Æ÷6W"w2÷vâ&WÇ’FöW2æ÷B&WÆ6RF†B7Vff—‚à¥F†RÖöFVÂ77VÖW2F†R6fVB&WGW&âv–GF‚f—G2F†R&V6öç7G'V7FV@§7F6²æBF†R6Æ÷6R÷&F–æÇ27F–ÆÂ–FVçF–g’F†V—"÷&–v–æÂ÷6—F–öç2à ¤&&RæF—fR––VÆBv—F‚VæF–ær†VÆB6Æ÷6W"VæG2—G2&W7VÖP¦&wVÖVçG2gFW"F†R6fVB&Vf—‚&Vf÷&RF†R&WGW&â—2&¶VBv–âà¥F†—27FvW2F†RVçF—&R&W7VÇBv–GF‚–âF†R7F6²æBÖ¶W2—G27Vff—€§&V6—6VÇ’F†R–æ6öÖ–ær&wVÖVçG2âÆFW"w&—FW2Fò6†&VB6VÆÇ2&P§&VBBF†R6ÖRv–GF‚'’F†RW†—7F–ær7Vff—‚&Vg&W6‚âF†R6†V6¶W ¦föÆÆ÷w2F†RF—&V7B&WGW&â'&æ6‚æB&W6W'fF–öâöbF†B&WGW&âÆ—7@¦'’F†RæW‡B6Æ÷6R6öçF–çVF–öâà ¤â7F—fR6†&VB26Æ÷Bf–Wr&VÖ÷fW2F†RöÆFW"ö&¦V7B6æ6†÷G2f÷ §F†RÖF6†–ær’7F6²æBF—6&ÆW26fVBF—&V7BÖ6ÆÂfÇVW2öæÇ’@§F†RÖF6†–ærF‡&VBæBFV'VrFWF‚âF†R6öÆÆV7F÷"G&6W2F†RÆ—fP¦6VÆÇ2GW&–ærF†—266÷Râöâ&WGW&âÂ7W'f—f–ær7F6²&Vv—7G&F–öç0¦&R&W÷VÆFVBg&öÒF†RVF—FVBfÇVW2gFW"æW7FVB&Vv—7G&F–öç0¦&RG'Væ6FVBâF†RÖöFVÂ&ö¦V7G27F6²FG&W76W227F&ÆR–FVçF—G§Fö¶Vç2GW&–ær&Vv—7G&F–öç2æB6†V6·2F†R6VÆV7F—fR&WÆ6VÖVçBà¤÷F†W"&ö÷G2æBF†R7GVÂÆ–fWF–ÖRöb&Vv—7FW&VB’7F6²FG&W76W0§&VÖ–â77V×F–öç2öbF†R&ö¦V7F–öâà ¤F—&V7B26ÆÆ&6²&WF–ç2—G2–çWB&ö÷G2F‡&÷Vv‚6WGWæBF†P¦VçG'’†öö²âgFW"–ç7FÆÆ–ær—G2’7F6²F†Rv÷&¶W"&W7F÷&W2F†P¦6ÆÆW"w2Ö&²æB&ö÷G2F†R6ÆÆ&6²—G6VÆbâv†–ÆRv—F–ærf÷"§&WVW7BF†Rv÷&¶W"FöW2æ÷B'VâwVW7B6öFRâV6‚&VVçG&çB&WVW7@§&ö÷G2F†R7W'&VçB’&÷ræB—G2WfÇVW2&Vf÷&R–çfö¶–ærwVW7@¦÷W&F–öç2âF†R&ö¦V7F–öâ&W6W'fW2F†RVæ6Æ÷6–ær&ö÷B&Vf—‚æ@§6VÆV7G2F†RÆ—fR&÷r&F†W"F†âF†R÷&–v–æÂ&wVÖVçB6æ6†÷Bà¤—B77VÖW2F†RG&ç7÷'Bv—B†2æòwVW7B6†V6·ö–çBæB÷F†W ¦÷væW'2–æFWVæFVçFÇ’&WF–âç’Æ–6VB&wVÖVçG2à ¤f÷"F—&V7BgVæ7F–öâ–âF†R66÷VBVçG'’ÂF†R&WF–æVBÖ&²föÆÆ÷w0§F†R–æ—F–ÂgVæ7F–öâ&ö÷BâF†R6ÆÆ&6²†æFöfb&ö÷G2F†BgVæ7F–öà¦v–âÂ6ò&÷F‚VçG&–W2&VÖ–âVçF–ÂF†R66÷R—2&W7F÷&VBâf÷"§&V6V—fW"&W6öÇf–ærF‡&÷Vv‚õö6ÆÆÂF†RÖ&²&V6VFW2F†R&V6V—fW §&ö÷Bâ†æFöfbF†VâÆVfW2öæR&ö÷Bf÷"F†R&W6öÇfVB6ÆÆ&6²Âæ@¦V6‚&VF—&V7B&WVæG2—G2&V6V—fW"FòF†RÆ—fR’&wVÖVçB&÷rà¤&÷F‚7–æ6‡&öæ÷W26ÆÂf÷&×26ÆV"F†R÷&–v–æÂ&WVW7B6æ6†÷BWfVà§v†VâF†R&Vf—‚—2V×G’æBæò6†&VB6Æ÷Bf–Wr—2–ç7FÆÆVBà ¤f÷"7&÷72×F‡&VB&WVW7BÂ&÷F‚F‡&VB–FVçF—F–W2&R&ö÷FVBæ@§F†R6ÆÆW"w27W'&VçB&÷r&V6öÖW2—G2&¶VBF‡&VB&÷râF†R7FÆP¦6ÆÆW"6æ6†÷B—26ÆV&VB&Vf÷&RwVW7B÷W&F–öç2âF†R6öÆÆV7F÷ §G&6W2F†R&ö÷FVBF‡&VBw2&¶VB&÷rÆöæw6–FRF†R÷F†W"&WVW7@§&÷râ6öÖÖöâ6ÆVçW7v2F†RVF—FVB6ÆÆW"&÷r&6²æB&Vg&W6†W0¦ÖF6†–ær&ö÷B&Vv—7G&F–öç2âF†—2ÖöFVÂ6÷fW'2F—7F6‚F†B&V6†W0§F†R6öÖÖöâ6ÆVçWÂ–æ6ÇVF–ærwVW7BW'&÷"&WGW&æVBF‡&÷Vv‚F†P§&WVW7B&W7VÇBâfFÂ&÷Fö6öÂ÷"G&ç7÷'BW†—G2&R÷WG6–FRF†@§66÷Rà ¤&W7VÖVB26öçF–çVF–öâ6ÆV'2—G26fVB’6æ6†÷B&Vf÷&P¦Ö÷f–ærF†Rg&ÖRÂv†–ÆRF†R7F6²–FVçF—G’W6VBFò&Vv—7FW"—B—0§7F–ÆÂ7F&ÆRâF†R6†&VBF‚Ö÷fW2F†R7W'&VçB6VÆÂ–ÆöG2FòF†P¦VF—F&ÆR7F6²æB&WÆ6W2F†RöÆB6VÆÂfÇVW2v—F‚æ–ÂâF†P¦6öçF–çVF–öâVæG2F†R–æ6öÖ–ær&÷r&Vf÷&R6VæF–ærF†R&W7VÖP¦ÖW76vRÂæB6–FR&WVW7G2F†Vâ&ö÷BF†B7W'&VçB&÷râ'VçF–ÖRÖöæÇ¦6öçF–çVF–öç27F–ÆÂ&ö÷BF†R–æ6öÖ–ærfÇVW2F—&V7FÇ’âF†—2&ö¦V7F–öà¦6÷fW'2F†R&W7VÖRVçG'’Âv—F‚÷&F–æ'’G&ç7÷'BæBwV&FVBF—7F6‚à¥F†RÇFW&æFR6Æ÷6R÷"Vçv–æBVçG'’FöW2æ÷BW&f÷&ÒF†—2&W7VÖP§6æ6†÷B†æFöfbà ¥F†—26Æ–6R77VÖW2÷&F–æ'’'—FR×7G&–ær÷W&æG2ÂF—6¦ö–çB&Vv—7FW"6VÆÇ2À¦&W&W6VçF&ÆRF÷FÂÆVæwF‚æBæò–çFW'fVæ–ær†öö²÷"6öÆÆV7F–öâVffV7Bà¥F†R&ööbW6W2fV7F÷'2f÷"7G&–æw2æB77VÖW27V66W76gVÂ&VG2æ@¦ÆÆö6F–öââ&Vv—7FW"Æ–fWF–ÖW2&VÖ–â÷WG6–FRF†RÖöFVÂâF†R7GVÂ&VfW&Væ6RÖ6÷VçFVB&W&W6VçFF–öâÂ6öçfW'6–öâö`¦çVÖ&W'2Â†öö·2Â6öÆÆV7F–öâÂ––VÆF–æræBõö6öæ6F&R÷WG6–FRF†—2ÖöFVÂà ¥F†R6‡Væ²Æ—FW&Âw&—FW"6â&W6W'fR66—G’&Vf÷&RVæF–ær¦Æ&vR7G&–ærâ&W6W'fVEöÆ—FW&Å÷w&—FV6†V6·2F†R6ÖR'—FR7Vff—‚æ@§FW&Ö–æF÷"v—F‚÷"v—F†÷WBF†B&W6W'fF–öâæB&V6÷&G2F†R6ÖP¦g&ÖVBVæBâÆ—FW&ÅöVæE÷–ÆöF6†V6·2F†BF†RÖ&¶W"w2†–v‚&—@¦–FVçF–f–W2Æ—FW&Âv†–ÆR—G2Æ÷vW"&—G2&WF–âF†R'—FRöfg6WBVæFW §F†R6‡Væ²6—¦R&÷VæBâF†R&ö¦V7F–öâ77VÖW27V66W76gVÂ&W6W'fF–öà¦6†ævW2öæÇ’66—G’æB7F'G2gFW"F†RÆVæwF‚f–VÆBâ—BFöW2æ÷@¦ÖöFVÂÆÆö6F÷"w&÷wF‚÷"ÆÆö6F–öâf–ÇW&Rà ¢226‡Væ²–çFVvW"Væ6öF–æp ¥F‡&VR¶æ’†&æW76W2–â7&2ö6‡Væ²ç'66ö×&RF†R&öGV7F–öâ66Æ ¦gVæ7F–öç2FòF†R6–væVBÖ–æræBÕ4"Öf—'7Bw&÷W2–âÇVRãRã¦ÆGV×æ6æBÇVæGV×æ6âF†W’6†V6²WfW'’cBÖ&—B6–væVBfÇVRæ@§Vç6–væVBv—&RfÇVR–â&÷F‚F—&V7F–öç2ÂWfW'’67V×VÆF÷"ö'—FR— ¢†–æ6ÇVF–ær÷fW&fÆ÷r’ÂæB6æöæ–6Â&÷VæBG&—2–âBÖ÷7BFVâw&÷W2à¥F†RFV6öFW"6â6öç7VÖR&VGVæFçBÆVF–ær¦W&òw&÷W2VçF–ÂF†R&÷VæFV@¦–çWBVæG2âF†R7FWF†V÷&VÒÆ–W2FòV6‚w&÷WÂ–æ6ÇVF–ærFF–ærà¦67&—G2ö'—FV6öFRç–FW7G2FFVBÆ–æRf–VÆG2v–ç7B&VfW&Væ6RÇVà¥F†—2FöW2æ÷BW7F&Æ—6‚WV—fÆVæ6Röb6ö×ÆWFR&÷F÷G—RG&VW2à ¥fW'W26†V6·2F†R&öGV7F–öâ&VEöw&÷W6Æö÷v–ç7B&V7W'6—fP¦ÖF†VÖF–6Â'6W"÷fW"&&—G&'’f–æ—FR'—FR6Æ–6W2æBfÆ–B7F'F–æp§÷6—F–öç2âF†—2–æ6ÇVFW2FW&Ö–æF–öâÂ7W'6÷"&÷VæG2Âf—'7B÷fW&fÆ÷rÀ§G'Væ6F–öâæBF†RVæBöbF†Rf—'7B6ö×ÆWFRf–VÆBâF†R&öG’6†V6¶W ¦6ö×&W2F†R7FWæBÆö÷gFW"&VÖ÷f–æröæÇ’F†R&ööbææ÷FF–öç2à ¢222‡—6–6ÂÖ–w&F–öâÖöFVÀ ¦æ÷&ÖÆ—¦VEö¶W•÷7W'f—fW5öÖ–w&F–öæ'&–FvW2F†R'W7B¶W’f&–çG2æ@§F†R‡—6–6ÂÖ–w&F–öâÖöFVÂââ–çFVvW"v—F‚&W&W6VçF&ÆR'&¦öfg6WB&ö¦V7G2Fò—G2¦W&òÖ&6VBöfg6WBâWfW'’÷F†W"¶W’Â–æ6ÇVF–æp¦÷WBÖöb×&ævR–çFVvW'2æB&W6–GVÂfÆöB&—G2Â&V6V—fW2F—6¦ö–ç@¦æVvF—fR–FVçF—G’g&öÒf–æ—FR6æ6†÷BöbF†Rö'6W'fVB¶W—2âF†P§&ö¦V7F–öâ&W6W'fW2¶W’WVÆ—G’æBf&–çBFw2Â6'&–W2F†P¦6öæ7&WFR7'6R–æFW‚FòF†R'7G&7BöæRæB&÷fW2F†Bæ÷&ÖÆ—¦V@§VW'’&VG2F†R6ÖRfÇVRgFW"V&Æ—6†–ærF†RæWrÆ–÷WBâ'&§6Æ÷G2&V6V—fRF†V—"–×Æ–6—BöæRÖ&6VB–çFVvW"¶W—2âF†R6†V6¶W ¦6ö×&W2F†R¶W’f&–çG2Âæ÷&ÖÆ—¦F–öâæB'—FRWVÆ—G’v—F‚F†P§'VçF–ÖRâçVÖW&–2æ÷&ÖÆ—¦F–öâæBöfg6WB&÷VæBG&—2&VÇ’öâF†P§6W&FR¶æ’6†V6·2âF†R&ö¦V7F–öâ77VÖW26÷'&V7B'—FR6öçFVçG2æ@¦ö&¦V7B–FVçF—F–W2ÂfÆ–B6öæ7&WFR7'6R–æFW‚æB7V66W76gVÀ§&W6W'fF–öââ—BFöW2æ÷BfW&–g’F†R–çFW&æÇ2öb'W7Bw2†6‚Öà  ¦Æ–÷WE÷&Vf–æW66†V6·2F†R'&’ÆVæwF‚Âæ–ÂFF–ærÂ&R×W6‚7'6P¦–æFW‚ÂÆ—fR6÷VçBæB–æFW†VB&VG2gFW"ç’f–æ—FRG&–ââF†R&W7VÇF–æp§&VBF†V÷&VÒföÆÆ÷w2F†R'VçF–ÖRw2'&’Öf—'7BÆöö·Wâv—fVâF—7F–æ7@¦Æ—fR–çWG2Â&WfW'6Uö–æFW†6†V6·2F†R÷F†W"F—&V7F–öâf÷"WfW'’7'6P§÷6—F–öââ—G2Æ—fR¶W’Ö2&6²FòF†R6ÖR÷6—F–öâæB7F–ÆÂ†2—G0¦÷&–v–æÂfÇVRâFöÖ'7FöæW2Ö’GWÆ–6FRÆ—fR¶W—2â¶æ’6öææV7G0¦'V6¶WFFòWfW'’6æF–FFR&Vf—‚f÷"öfg6WG2&VÆ÷rF†R†–çBÆ–Ö—Bà¦&W6W'fF–öåö6÷fW'5öG&–æ–æ6ÇVFW2F†RVæF–ær¶W’æB&÷VæG2WfW'§&Vf—‚öbF†RÖ–w&F–öâ'’F†R6VÆV7FVB66—F–W2v†VâF†R†—7Föw&Ð¦6÷VçG2F†R–çWBÆ—fR6Æ÷G26÷'&V7FÇ’â6VÆV7FVE÷&W6W'fF–öæF—66†&vW0¦—G266—G’&VÖ—6Rf÷"F†R7GVÂ&Vf—‚6VÆV7F–öâ&W7VÇBÂ&÷f–FV@¦V6‚÷VÆFVB†—7Föw&Ò&Vf—‚6÷VçG2F†R6÷'&W7öæF–ærÆ—fR¶W—0¢†–æ6ÇVF–ærF†RVæF–ær–ç6W'F–öâ’æB&÷VæF–æræWfW"6‡&–æ·2F†R7'6P¦†–çBâF†—2Ç6ò6÷fW'2æòVÆ–v–&ÆR&Vf—‚â†—7Föw&Õög&öÕö'V6¶WG6 ¦FW&—fW2F†R&Vf—‚&V6öæF—F–öâg&öÒ–æF—f–GVÂ'V6¶WB÷VÆF–öç2à¤—B66÷VçG2f÷"Æ&vR7'6Röfg6WG2–çFVçF–öæÆÇ’W†6ÇVFVB&W–öæ@§F†R†–çBÆ–Ö—BÂ77VÖ–ærF†RÆ–Ö—B—2öâ'V6¶WB&÷VæF'’ÂV6€¦'V6¶WBv–GF‚—2&W&W6VçF&ÆRÂæB–æF—f–GVÂ6÷VçG2&R6÷'&V7Bà¦V×G•ö6÷VçG6æBFÆÇ•öVçG'–W7F&Æ—6‚F†—2Æ7B6öæF—F–öâ'’–æGV7F–öà¦÷fW"–æF—f–GVÂ'&—fÇ2Â–æ6ÇVF–æræ–ÂVçG&–W2æB÷WBÖöb×v–æF÷r¶W—2à¥F†R6†V6¶VB'W7B&V6÷&Eö'V6¶WFw&—FR6†ævW2öæR6÷VçBöæÇ’âF†P¦–æ7&VÖVçB—26fRv†VâF†R&–÷"Æ—fR6÷VçB—2&VÆ÷rF†RÖ6†–æRÆ–Ö—Bà¥F†R–æGV7F–öâ77VÖW2F†R6VÆV7FVB6Æ÷BÖF6†W2F†R¶W’v–æF÷râ¶æ¦6†V6·2F†BÖ–ær6W&FVÇ’âF†R&ö¦V7FVBW†V7WF&ÆP¦&V6÷&EöVçG&–W66'&–W2F†R–æGV7F–öâF‡&÷Vv‚â&&—G&'’f–æ—FP§6Æ–6Röb'V6¶WBFV6—6–öç2â&ö¦V7FVE÷6VÆV7F–öæFÆÆ–W2F†RVæF–ær¶W¦æB7'6RVçG&–W2f—'7BÂ6¶—2F†R'&’v†VâF†÷6R6÷VçG2&RÆÂ¦W&òÀ¦æB÷F†W'v—6R–æ6ÇVFW2F†R'&’æB6ÆÇ2F†R6÷W&6RÖ6†V6¶VB&Vf—€§6VÆV7F÷"â—B&÷fW2F†R6VÆV7FVB66—F–W26÷fW"WfW'’‡—6–6ÂG&–à§&Vf—‚WfVâF†÷Vv‚F†RG&–âf—6—G2VçG&–W2–âF–ffW&VçB÷&FW"âF†P§&ö¦V7F–öâ77VÖW26÷'&V7BVçG'’æB'V6¶WB6æ6†÷G2æBF†BF†P¦6†V6¶VBF÷FÂ–æ6ÇVFW2WfW'’Æ—fRVçG'’æBF†RVæF–ær¶W’âV6€¦–æ7&VÖVçB—2&÷VæFVB'’F†BF÷FÂÂ–æ6ÇVF–ærv†Vâæ–ÂVçG&–W2&VÖ–à¦gFW"F†RÆ7B–æ7&VÖVçBâF†R6÷W&6R6†V6¶W"–ç2F†RF÷FÂæBF†P§VæF–ærÂ7'6RæB'&’–çWBÆö÷2à¤FV'Vr76W'F–öç26†V6²F†Rf–æÂ&÷VæG2æB6&F–æÆ—F–W2âF†R6†V6¶W"Ç6ð¦6ö×&W2F†RÖ–w&F–öâÆö÷v—F‚—G2W†6W'B–âF†RÖöFVÂâF†RG&–à§&ööb77VÖW27V66W76gVÂ&W6W'fF–öâæB'7G&7BÖæBfV7F÷"÷W&F–öç2à ¦7F÷&VEögFW%öÖ–w&F–öæ6öææV7G2F†R÷&–v–æÂÖFW&–Æ—¦VB×F&ÆRÆöö·W §FòF†RV&Æ—6†VBÆ–÷WBâ—BÆÆ÷w27'6RFöÖ'7FöæW2Fò&WW6R'&’¶W—2à¤—B77VÖW2æòÆ—fR7'6RVçG'’6†F÷w2ç’÷&–v–æÂ'&’6Æ÷BæBF†P¦öÆB7'6R–æFW‚÷"66â6VÆV7G2F†RVæ—VRÖF6†–ærÆ—fR6Æ÷Bv†VâöæP¦W†—7G2â&ævUögFW%öÖ–w&F–öæW7F&Æ—6†W2F†R6ÖRÆöö·WæBÆ—fR6÷Vç@¦f÷"6ö×7B&ævRÖFW&–Æ—¦VB2öæRÖ&6VB–çFVvW"fÇVW2v—F€§&W&W6VçF&ÆRöfg6WG2âF†R6÷W&6R6†V6¶W"–ç2F†RÆöö·WÂ&ævRW‡ç6–öà¦æBV&Æ–6F–öâöbF†Rg&W6‚F&ÆRâF†R&ööbG&VG27'6R¶W’WVÆ—G¦æB6öçF–æW"÷W&F–öç2F‡&÷Vv‚F†V—"&ö¦V7FVB6öçG&7G2à ¦&W6W'fVEö–æFW†VEöÖ–w&F–öæ6öææV7G2&÷F‚&W6W'fF–öâF‡2FòF†P§V&Æ—6†VBÆöö·WæB&WfW'6R–æFW‚âF†R&ö¦V7FVB6÷W&6R–æFW‚Ö0¦V6‚Æ—fR7'6RVçG'’&6²Fò—G2÷vâ÷6—F–öâÂv†–6‚W7F&Æ—6†W0¦F—7F–æ7BÆ—fR¶W—2FövWF†W"v—F‚'&’VçVÖW&F–öâæBF†R'6Væ6Rö`¦Æ—fR7'6RVçG&–W2–ç6–FRF†R'&’âf÷"WfW'’G&–â&Vf—‚ÂF†R'&’À§7'6RfV7F÷"æB–æFW‚f—B–æFWVæFVçFÇ’–âF†V—"&W6W'fVB66—F–W2à¤&Vf÷&Rç’7'6R–ç6W'F–öâÂ&÷F‚F†RfV7F÷"æB–æFW‚†fRg&VR6Æ÷BÀ¦æBF†R–æFW‚6öçF–ç2W†7FÇ’2Öç’VçG&–W22F†R7'6RfV7F÷"à¤f÷"F†Rf–æÂÆ–÷WBÂWfW'’¶W’&WF–ç2—G2fÇVRæBWfW'’7'6P§÷6—F–öâÖ2&6²Fò—G6VÆbâF†RV&Æ—6†VBÆ–÷WB6F—6f–W2F†R6ÖP¦–æFW†VB×6÷W&6R–çf&–çBf÷"ÆFW"WFFW2÷"Ö–w&F–öç2âF†R&ööb77VÖW27V66W76gVÂ&W6W'fF–öâÀ¦Ööæ÷FöæR&÷VæF–æræBfÆ–B6÷W&6R–æFW‚6æ6†÷BâF†R6†V6¶W"–ç2F†P¦w&÷wF‚&÷WFRg&öÒ&÷VæF–ærF‡&÷Vv‚F†R6ÆÂFò‡—6–6ÂÖ–w&F–öâà ¤f÷"ÖFW&–Æ—¦VB–æFW†VBF&ÆRÂF†RWFFRÆVÖÖ2&W6W'fRF†R6ÖP¦–æFW‚–çf&–çBgFW"â'&’÷fW'w&—FRÂ7'6R÷fW'w&—FR÷ §FöÖ'7FöæRÂ–ç6W'F–öâöbg&W6‚7'6R¶W’Â6ö×7F–öâÂæBFVç6P§&öÖ÷F–öâ÷fW"ç’f–æ—FRFF–ær&ævRâ&öÖ÷F–öâ6ÆV'2âöÆB7'6P§fÇVR&Vf÷&RW‡æF–ærF†R'&’âF†R–æFW‚&WF–ç2—G2FöÖ'7FöæR6ð§F†R7W'6÷"7W'f—fW2â6ö×7F–öâFW&—fW2F†RæWr–æFW‚g&öÒÆ—fRVçG&–W0¦–â÷&FW"âF†R6†V6¶W"–ç2F†R7'6Rw&—FRæBFF–ærF‡2ÂæBF†P¦W†—7F–ær–ç6W'BæB&VÖ÷fRW†6W'G26÷fW"F†R'&’&÷WF–ærâF†W6P§&öög2&Vv–âv—F‚fÆ–B&ö¦V7FVB7F÷&vRæB'7G&7Bæ÷&ÖÆ—¦VB¶W¦WVÆ—G’æB6öçF–æW"÷W&F–öç2à ¦Vç7W&Uö&ö÷G7G&ö–æFW†&÷fW2F†BVçVÖW&F–ærâVæ–æFW†VB7'6RÆ—7@¦W7F&Æ—6†W2F†R6ÖR–æFW‚–çf&–çBv†Vâ&ö÷G7G&¶W—2&RF—7F–æ7@¦æBæòÆ—fR7'6R¶W’÷fW&Æ2â'&’6Æ÷BâF†R&ööb6÷fW'2W†—7F–æp§FöÖ'7FöæW2â–æFW†VE÷&WF–æÆVfW2F†R–æFW‚æBWfW'’6Æ÷B÷6—F–öà§Væ6†ævVBÂ6ÆV&–æröæÇ’F†RfÇVW2&V¦V7FVB'’F†R7WÆ–VBFV6—6–öç2à¥F†R6†V6¶W"–ç2Vç7W&Uö–æFW†æB&÷F‚&WF–æÆö÷2âF†R&ööbG&VG0§F†R6ÆÆW"w2&ö÷G7G&Væ—VVæW72æBF†R6ÆÆ&6²FV6—6–öç22–çWG2à ¥v†VâF†R†—7Föw&Ò—26¶—VBÂ&WF–æVE÷&W6W'fF–öæW6W2F†RöÆ@¦'&’66—G’ââVçVÖW&FVB'&’6öçG&–'WFW2æò7'6RVçG&–W2À¦æBV6‚Æ—fR7'6RVçG'’6öçG&–'WFW2BÖ÷7BöæRâWfW'’G&–â&Vf—€§F†W&Vf÷&RÆVfW2&ööÒf÷"F†RVæF–ær¶W’–â&÷F‚F†R7'6RfV7F÷ ¦æB—G2–æFW‚âF†—2W6W2F†R†öÆR6÷VçB–çf&–çBæB&÷VæFVB†–ç@¦BÆV7B2Æ&vR2F†RÆ—fR7'6R6÷VçBÇW2öæRâF†R&ööbÆÆ÷w0¦–æFWVæFVçBW†6W7266—G’–âF†R'&’ÂfV7F÷"æBÖâF†R6†V6¶W §–ç2F†R&W6W'fF–öâæB—FW&F÷"÷&FW"âFV'Vr'V–ÆG26†V6²F†R7GVÀ¦66—F–W2&Vf÷&RÖ÷f–ærVçG&–W2Â–æFW‚†VG&ööÒ&Vf÷&RV6‚–ç6W'F–öâÀ¦æBWfW'’&W7VÇF–ær¶W’×Fò×÷6—F–öâÖ–ærâ—FW&F÷"6VÖçF–72Â¶W¦–FVçF—G’Â7V66W76gVÂÆÆö6F–öâæBF†R7FæF&BÆ–'&'’–×ÆVÖVçFF–öà¦öbF†RÖ&R77V×F–öç2à ¦6‡Væµ÷&VEöf–VÆG5öæE÷FF–æv6†V6·2WfW'’Ö6†–æR×v÷&B7W'6÷"Âf–VÆ@§v–GF‚æB6Æ–6RÆVæwF‚v–ç7Bv–FW"7VÒÂF†RÖ–æ–ÖÂBÖ'—FRÆ–væÖVç@¦æBF†RGvòWfÇVRæÖR6÷VçBöÆ–6–W2âF†R7FæFÆöæR6‡Væ³£¦ÆöF ¦6öFV2&WV—&W2W†7Bg&Ö–ærâF†RdÒföÆÆ÷w2ÇVw27G&VÒ&V†f–÷"f÷ §G&–Æ–ær'—FW2ÂF†Ræöç¦W&òFV'VræÖRÖ&¶W"æBF†R7&R'—FRgFW ¦7G&–ærâ—B7F–ÆÂfÆ–FFW2F†RFV6öFVB&÷F÷G—R&Vf÷&RW†V7WF–öâà ¢22ÆW†–6Â6Æ÷7W&R&ö÷G0 ¦6GW&W2ç'66†V6·2F†RW†V7WF&ÆR&÷VæF'’6V&6‚öâÆÂæöæFV7&V6–æp§66÷R&6W2âf÷"&W6öÇfVB&–æF–ær–æFW‚ÂF†R6VÆV7FVB7Vff—‚6öçF–ç0¦W†7FÇ’F†RæW7FVBgVæ7F–öç2v†÷6RVçG'’&VFFW2F†B&–æF–ærw2–æ6ÇW6–öà¦–âF†V—"÷vâÆö6ÂFV6Æ&F–öç2âV6‚æVVG2&VfW&Væ6RFòF†R÷WFW"6VÆÂà¥F†RÖöFVÂ&ö¦V7G2öæÇ’F†R&6RöbV6‚66÷Râ—B77VÖW26÷'&V7BæÖP§&W6öÇWF–öâæBW†6ÇVFW2F†RÖ–â6‡Væ²Âv†–6‚7F'G2v—F‚—G2Vçf—&öæÖVçBà¥F†R6†&VBÖ6VÆÂF†V÷&VÒ6†&vW2F†R6WBF–ffW&Væ6R&WGvVVâ&VfW&Væ6V@¦–FVçF—F–W2æBâ–æ—F–Â6WBW†7FÇ’öæ6RÂWfVâVæFW"&&—G&'’Æ–6–ærà¥F†R2†VFW"6†V6²f—†W2F†RÅcBöfg6WG2æB6VÆÂ6—¦RâvV²×fÇVRæ@¦ÖVÖ÷'’ÖFVÇF66W2–â6ö×Bç–W†W&6—6RF†R–çFVw&FVB6öÆÆV7F÷"à ¢22wVW7B6Æ÷7W&RæB7G&–ær6—¦W0 ¥¶wVW7EöÆ–÷WBç'5Ò†wVW7EöÆ–÷WBç'2’6†V6·26Æ÷7W&Uö'—FW6æB7G&–æuö'—FW6 ¦F—&V7FÇ’f÷"ÆÂwVW7B6Æ÷B6÷VçG2æBÆVæwF‡2F‡&÷Vv‚F†RcBÖ&—BF&vW@¦Æ–Ö—BâÆ–v‡B2gVæ7F–öâ6÷7G2æ÷F†–ærâ—G2f—'7B6GW&VB6Æ÷BFG2¦†VFW"æBfÇVRâÇV6GW&W2FBöæRö–çFW"V6‚âg&W6‚7G&–æw27&÷70¦†VFW"&÷VæF'’BÆVæwF‚Câ6W&FR6Vç7W2ÖöFVÂ6†V6·2&WVFV@§6†÷'B7G&–æw2'’'—FR–FVçF—G’æBÆöær7G&–æw2'’ÆÆö6F–öâ–FVçF—G’à¦6†&vU÷7G&–æw66'&–W2Gvò×WF&ÆR÷&FW&VB6WG2F‡&÷Vv‚6Æ–6Rö`¦ö67W'&Væ6W2æB&WGW&ç2F†RW†7B6†ævR–âF†B6Vç7W2ÂWfVâv—F€§&–÷"W‡÷'G2â6†&VB7G&–æw2v†÷6R÷væW"&VÆöæw2FòF†RW‡FW&æÂ6W@¦FBæò'—FW2æBÆVfR&÷F‚6WG2Væ6†ævVBâF†R6†V6¶W"–ç2F†R'VçF–ÖP§6VÆV7F÷"âF†RvÆ²77VÖW2BÖ÷7B.(l+>(‰#ö67W'&Væ6W2æBf—†VBW‡FW&æÀ§6WBf÷"F†RGW&F–öâöbF†R6Æ–6Râ&Vf÷&RF†BvÆ²Â6†&vUöW‡÷'G6 ¦–ç6W'G2V6‚f–Æ&ÆR¶W’–çFòF†R6Vç7W2Â6†&v–ærâVæf–Æ&ÆP¦÷væW"w2ÆVæwF‚–æFWVæFVçFÇ’â–ç7FÆÅö÷væW'6÷VÆFW2F†RW†6ÇW6–öà§6WBv—F†÷WB6†æv–ærV—F†W"†—7F÷'’öb6†&vVB7G&–æw2âV6‚&Vv—7G&F–öà¦FG2F†R3"Ò÷"C‚Ö'—FR†VFW"g&öÒW‡FW&æÅö'—FW6ÂWfVâv†VâGvò÷væW §Fö¶Vç26ö–æ6–FRâF†R6†V6¶W"wV&G2W‡÷'B&ö6W76–ær&Vf÷&RF†—27FWà¦6VVE÷7G&–æw67F'G2v—F‚F‡&VRV×G’6WG2æBæò6†&vW2âv—F‚†÷7BÀ¦—B–æ6ÇVFW2F†R7FFR&Æö6²ÂF†R–æ—F–Â7G&–ærF&ÆRÂF†R6†V6¶VBF‡&V@¦6Vç7W2ÂW‡G&7G&–ær7F÷&vRæBF†R÷WBÖöbÖÖVÖ÷'’F–væ÷7F–2â—BF†Và§&ö6W76W2W‡÷'G2æBW‡FW&æÂ÷væW'2–â÷&FW"âF†RF–væ÷7F–2w26öçFVç@§Fö¶VâæBF†R†÷7B–çfVçF÷&–W2&R7WÆ–VB'’F†R6ÆÆW"à¦6†&vU÷7F6·66ÆÇ2F†R7F6²6Vç7W2öâF†R†÷7Bw2Æ—fR6†–ÆB6÷Vç@¦æB÷fW'&–FW2âF†R7WÆ–VB–çfVçF÷'’×W7B–æ6ÇVFRF†RÖ–âF‡&VBæ@¦w&VRv—F‚WfW'’&W6Væ6RfÆrâFVB÷fW'&–FW2&R–væ÷&VBâÆ—fRöæW0§&WÆ6RW†7FÇ’öæRFVfVÇB7F6²v—F‚F†R&W÷'FVB7F6²æBg&ÖR'—FW2à¥F†RÖöFVÂ77VÖW267W&FR–FVçF—G’Fö¶Vç2æB6W&FRFöÖ–ç2f÷"6†÷'@¦æBÆöær7G&–æw2â—BFöW2æ÷BfW&–g’ö–çFW"&÷fVææ6RÂ6WB–çFW&æÇ2À§6÷W&6R6Æ÷7W&R6Æ÷BVçVÖW&F–öâ÷"F†RF÷FÂ&WGW&æVBFòÇV'’t2à ¤f÷"&W6öÇfVBÇV6Æ÷7W&W2Â66÷VçFÖöFVÇ2F†R6öÆÆV7F÷"w2FF—F–öæÀ£C'—FW2W"æWvÇ’Væ6÷VçFW&VBWfÇVRâWfW'’ö–çFW"6Æ÷B6öçG&–'WFW0§FòF†R6Æ÷7W&R6÷7BÂ–æ6ÇVF–ær&WVFVB&VfW&Væ6W2âF†R†—7F÷'’Ö¦Ç&VG’–æ6ÇVFRF†R7W'&VçB6‡Væ²w2Vçf—&öæÖVçBæB&Wf–÷W26Æ÷7W&W2à¥F†RÆ–æV"66âæB66÷VçEö÷&FW&VF&÷F‚6ö×WFRF†R6ÖR6†&vRà¥F†RÆGFW"6ÆÇ2F†R6†V6¶VB6VÆÅö6÷7Fv—F‚F†R&WGW&âfÇVRöb÷&FW&V@§6WB–ç6W'F–öââ6†&vUö6Æ÷7W&W6&W6W'fW2ÖVÖ&W'6†—7&÷72&÷w2ö`¦Æö6Ç2÷"'—FV6öFR6GW&W2â—B&÷VæG2V6‚6ÆÂB.(^(‚&÷w26òF†R7VÐ¦f—G2f÷"ÆÂcBÖ&—B6Æ÷B6÷VçG2âgVæ7F–öåö6Vç7W66VVG2F†R6†&VB6W@¦g&öÒF†R7F—fRVçf—&öæÖVçBÂf—6—G2&÷F‚w&÷W2–â÷&FW"æBFG2F†P¦6÷7G2öb26Æ÷7W&W2âF†—277VÖW2F†V—"6öÖ&–æVB6÷7Bf—G2–â#‚&—G2à¥F†R6†V6¶W"wV&G2F†RF‡&VRÆö÷2æBF†P¦–æ—F–ÂVçf—&öæÖVçBâ6WB–çFW&æÇ2ÂÆW†–6Â6GW&R&W6öÇWF–öâæBF†P¦wVW7B×6—¦R6öç7FçG2&VÖ–â77V×F–öç2à ¤f÷"f—†VBÆW†–6ÂæW7F–ær6†–âÂW†7FÇ•÷&WV—&VF&÷fW2F†@§&÷vF–öâ÷fW"f–æ—FR6WVVæ6Röb&W6öÇfVB&VfW&Væ6W2Ö&·2¦&–æF–ærBÆWfVÂ–bæBöæÇ’–b6öÖR&VfW&Væ6R7&÷76W2F†BÆWfVÂà¥6–&Æ–ær66÷W2&R6W&FR6†–ç2âF†RW†V7WF&ÆR&÷VæF'’6V&6€§7WÆ–W2F†R7Vff—‚FòWFFRâF†—2FöW2æ÷BfW&–g’–FVçF–f–W"&W6öÇWF–öâÀ§F†R6WB6öçF–æW"÷"F†RÆÆö6F–öâöbF†R6Æ÷7W&RVçf—&öæÖVçBà ¢22t2&F–òVçF—¦F–öà ¦&ÖWFW%÷&÷VæF–æuö–çFW'fÆ6†V6·2F†R&öGV7F–öâVæ6öFW"æB—G0¦Æ–6F–öâFòf÷"WfW'’S3"–çWBÂ–æ6ÇVF–ær6Æ—–ær&÷fR3“bÃƒà¤—B6†V6·2F†RVç&÷VæFVB66ÆVB–çWBÆ–W2v—F†–âF†RF¦6VçBw&–@¦–çFW'fÂ6VÆV7FVB'’F†RW‡öæVçBâF†R÷&F–æ'’'W7BFW7BVçVÖW&FW0¦ÆÂ3“bÃƒ–â×&ævR–çFVvW'2v—F‚â–æFWVæFVçBw&–BÂ6†V6·0¦Ööæ÷Föæ–6—G’æBbórÆ÷vW"&÷VæBÂæBW†W&6—6W2F†RWW"F–Âà¤–çFVvW"W&6VçFvW26âÆ÷6R&V6—6–öâGv–6RÂ2–â32(i"3"(i"3à¥F†R6W&FRÇ•÷&ÖWFW%ö÷&FW%öæE÷6GW&F–öæ†&æW726ö×&W2ÆÀ¦'—FR6öFW2æB6–væVBcBÖ&—B–çWG2v—F‚v–FVæVB7V6–f–6F–öâÂ–æ6ÇVF–æp§F†RfÆÆ&6²F†B6†–gG2&Vf÷&R×VÇF—Æ–6F–öââf÷"æVvF—fR–çWG2v—F€¦÷fW&fÆ÷r÷"ÆVgB6†–gBÂF†R7V6–f–6F–öâFW67&–&W2'W7Bw&–æp¦&V†f–÷"â—BÖ¶W2æò6Æ–Ò&÷WBVæFVf–æVB2&V†f–÷"à ¢22gVÆÂW6W&FF66÷VçF–æp ¥F†R6÷W&6RÖÖF6†VBW6W&FFö'—FW6–â&—FÖç'6æB¶æ’w0¦wVW7E÷W6W&FFöÆ–÷WFW6RbÖ'—FRÆ–væVBÅcBwVW7BâF†R¦W&ò×6Æ÷@¦66RöÖ—G2F†Rt2Æ—7BÆ–æ²æBW6W"fÇVW2âF†R2F–ffW&VçF–Â6†V6·0§F†R&W÷'FVB6†ævRv–ç7BF†R&Æö6²7GVÆÇ’&WVW7FVBg&öÒF†R6Æ–Vç@¦ÆÆö6F÷"BÂÂ"Â#SræBcRÃS3R6Æ÷G2Â–æ6ÇVF–ærw&—FRæB7vVWà¥F†—2W†6ÇVFW2F†R6W&FRf–ÆRÖ†æFÆR&W&W6VçFF–öâæBFöW2æ÷@¦W7F&Æ—6‚WVÆ—G’öb'6öÇWFRdÒÖVÖ÷'’6÷VçG2à ¢22–ç7G'V7F–öâÖ6÷VçB†öö·0 ¥¶†ööµö6÷VçBç'5Ò††ööµö6÷VçBç'2’6†V6·2F†R&÷FV7FVBF÷öb&Vv—7FW §G&ç6fW"Â–æ6ÇVF–ær7W'ÇW2&wVÖVçG2öbf—†VBÖ&—G’6ÆÇ2â—G2w&—FV&6°¦ÖöFVÂ&÷fW2F†B&&—G&'’VF—G2&÷fRF†RG&ç6fW"6ææ÷B÷fW'w&—FP§F†R6ÆÆW"w2&wVÖVçB7Vff—‚–âF†Rf—†VB×&ÖWFW"72âF†R6W&FP¦æVvF—fRÖ–æFW‚72w&—FW2öæÇ’F†B7Vff—‚æB&W6W'fW2ÆÂf—†V@§&ÖWFW'2v†VâF†RW‡G&Ö&wVÖVçBÆVæwF‡2w&VRâF†RwV&B6ö×&W2F†RF÷6Æ7VÆF–öà¦æB6†V6·2F†R÷&FW"öbFF–ærÂ†öö²×F&ÆR–ç6W'F–öâæB&÷VæFV@§w&—FV&6²âF†—277VÖW2F†R7WÆ–VB&Vv—7FW"v–æF÷ræBG&ç6fW"6—¦P¦æBFöW2æ÷BÖöFVÂ7FÆR'—FW2÷WG6–FRF†R&Vv—7FW"f–ÆR÷"&÷fRF†P¦æF—fRÖÆ–'&'’&wVÖVçB&Vf—†W2à ¥F†R6†V6¶VB6÷W&6R×v–æF÷r†VÇW'26÷VçBÖ—76–ær6VÆÇ2WFòF†P¦6ö×–ÆVBÖ†–×VÒæB–FVçF–g’F†R&WVW7FVBöfg6WB7BF†R÷&F–æ'¦&–æF–æw2âæW7FVB6ÆÇ2Ö÷fRF†R&VÆF—fRÆWfVÂv—F†÷WB6†æv–ærF†P§F&vWBFWF‚âöæÇ’&–æF–ærÖ—72–âF†Bg&ÖR6âG&–vvW"6÷W&6P¦Æ÷vW&–ærâVç&W&W6VçFVB7&R6VÆÇ27F'Bæ–ÂâF†RÖöFVÂÖ¶W2æð¦6Æ–Ò&÷WB7FÆR7F÷&vRg&öÒV&Æ–W"27F—fF–öç2à ¥F†RÆö6ÂÖVF—B&ööb6ö×÷6W2F†R6VÆV7FVBg&ÖRw26–væVB–æFW‚À¦÷&F–æ'’6Æ÷G2ÂæVvF—fRf&&w2æBF†RÖF6†–ær†öö²7Vff—‚âÖ—70¦ÆVfW2ÆÂ6VÆÇ2Væ6†ævVBâ&VG2&WGW&â&÷F‚æÖRæBfÇVRâw&—FRÀ¦–æ6ÇVF–æræ–ÂÂ&WGW&ç2öæÇ’F†RÆ&VÂæBWFFW2W†7FÇ’F†R6VÆV7FV@¦–FVçF—G’Â6òÆÂÆ–6W26VRF†BVF—BâF†R'W7B&öG’f÷"f&&ræ@¦†öö²6VÆÇ2—26ö×&VBF—&V7FÇ’âF†RÖöFVÂ77VÖW2–â×&ævR6VÆÀ¦–FVçF—F–W2æBF†RÇ&VG’6VÆV7FVBg&ÖRæBFöW2æ÷BÖöFVÂ&÷'&÷v–æp¦÷"ÆÆö6F–öâf–ÇW&Rà ¥F†R6÷W&6RÖÖF6†VB&÷FV7FVB7FGW27FWF—7F–æwV—6†W2f–ÇW&Rg&öÒ§7V66W76gVÂ6ÆÂv†÷6RVF—F&ÆR7V66W72fÆr&V6ÖRfÇ6RâGvò×&W7VÇ@¦76VÖ&Ç’ÖöFVÂ6†V6·2F†R&WGW&æVBfÆræB–ÆöBÇW2F†R6W&FP§6fVB6VÆÇ2f÷"f–ÆVB6ÆÇ2v—F‚æBv—F†÷WBâW'&÷"†æFÆW"âF†—0¦77VÖW2F†BF†RFV'VvvW"6VÆV7FVBæB&W6W'fVBF†R6÷'&V7B6VÆÂà ¥F†R6÷W&6RÖÖF6†VBæÖVB×f&&r†æFöfb&W6W'fW2VæF–ærfÇVP§F‡&÷Vv‚ç’6WVVæ6RöbÆöö·W2B÷F†W"FWF‡2âF†R÷væW"&V6V—fW0§F†RVF—FVB–FVçF—G’öæ6Râ6V6öæBÆöö·Wf–æG2æ÷F†–ærâF†RwV&@¦6†V6·2F†B&÷F‚W†V7WF–öâF‡2W6RF†—2†æFöfbâF†RÖöFVÂ77VÖW0§F†RVçG'’†öö²†2Ç&VG’6VÆV7FVBF†RfÇVRBF†R&V6÷&FVBFWF‚à ¥F†R6ÖRf–ÆR6†V6·2F†R&öGV7F–öâ6÷VçFW"G&ç6—F–öâà¥v—F†–âV6‚6VvÖVçBöbf—†VBW&–öBÂFVÆ—fW'’ö67W'2B×VÇF—ÆW2öbF†P§W&–öB÷WG6–FR6ÆÆ&6²â6ÆÆ&6²–ç7G'V7F–öç27F–ÆÂFV7&VÖVçBæB&W6W@§F†R6÷VçFW"â¦W&òW&–öBF—6&ÆW2—BâF†—277VÖW2öæRF–6²W"G&6V@¦–ç7G'V7F–öââF†RF–ffW&VçF–Â&ö&RW†W&6—6W2W&–öG2F‡&÷Vv‚rv—F€¦Æ–æR†öö·2Væ&ÆVBöâ&÷F‚&VfW&Væ6R6‡Væ²æB6÷W&6RâF†R&ööbFöW0¦æ÷BW7F&Æ—6‚–FVçF–6Â–ç7G'V7F–öâ6VÆV7F–öâ7&÷72F†RGvò6ö×–ÆW'2à ¢22Gvò×'B66—G’&WÆ6VÖVç@ ¦ö&¦V7E÷&WÇ–6†V6·2F†RFV6öFVBFrÂV×G’–ÆöBæBV6†öVB–FVçF—G¦f÷"ç’6–væVB&WÇ’â&W6—¦UöW†6†ævV6ö×÷6W2F†—2v—F‚F†R6öÖÖ—@§Fö¶Vââ&VgW6Â––VÆG2æò6ö×ÆWF–öâÖW76vRâ&÷fÂ––VÆG2ÖF6†–æp¦–FVçF—G’v—F‚6–vâFWFW&Ö–æVB'’F†RÆö6Â&W6W'fF–öâ&W7VÇBà¥F†—26ö×÷6—F–öâÖöFVÇ2F†RFV6öFVBW†6†ævRÂ77VÖ–ærF†R26VæFW ¦æB'W7B&V6V—fW"w&VRöâ'—FR÷&FW"æBæòG&ç7÷'BW'&÷"–çFW'fVæW2à ¤f÷"÷6—F—fR÷WG7FæF–ær–FVçF—G’Â&W6—¦U÷Fö¶Væ–à¥¶†÷7EöVçG&–W2ç'5Ò††÷7EöVçG&–W2ç'2’fW&–f–W2F†R'W7B&WÇ’–æ6ÇVF–æp§F†RÆ&vW7B6–væVB–FVçF—G’â&W6—¦U÷—&&÷fW2F†R26ö×&—6öà¦66WG2W†7FÇ’F†RÖF6†–ær–FVçF—G’æBF†R6–vâ6VÆV7G26öÖÖ—@¦W†7FÇ’öâ7V66W72âF†R6†V6¶W"–ç2&÷F‚2&VF–6FW2æBF†R'W7@¦6ÆÂâF†—277VÖW2FVÆ—fW'’öbF†R&WÇ’æB÷6—F—fR–FVçF—G’à ¦†÷7E÷&W6—¦Ræ6–æ6ÇVFW2F†R&öGV7F–öâ&Vv–å÷&W6—¦VæBf–æ—6…÷&W6—¦V ¦g&öÒF†R2FFW"â—B6†V6·2F†RGvò'G2öb&V†6‚Â&V¦V7F–öâ@¦ç’ÆÆö6F–öâÂdÒ&öÆÆ&6²gFW"&÷fÂÂâVæ6†ævVB'&’ÂæBF†P¦FVfVÇBÆÆö6F÷"G&÷–ær&W6W'fF–öç2gFW"âÆÆö6F÷"7v—F6‚âF†P¦6öÖÖ—B6†V6²&WV—&W2W†7FÇ’öæR&VfW&Væ6RFòV6‚&VÖ–æ–ær&Æö6²æ@§F†R÷&–v–æÂ6—¦RBWfW'’&VÆV6RââW†—7F–ærFG&W72×W7B7W'f—fP§&öÆÆ&6²â&÷f—6–öæÂFG&W72×W7BF—6V"öâ&öÆÆ&6²à ¥F†R†&æW72ÖöFVÇ2F†R6FÆör'’öæR–FVçF—G’æBÆÆö6F–öç2'’F—7F–æ7@§Fö¶Vç2â—B77VÖW2æòæW7FVB&WVW7G2GW&–ærÖ–w&F–öââ—BFöW2æ÷B&÷fP¦ÆÆö6F÷"&V†f–÷"ÂF†R&WVW7B&÷Fö6öÂ÷"F†RdÒw26VÆV7F–öâöb6—¦W2à¥F†R4$Ô26†V6²W6W27–Ö&öÆ–2ÅcB6—¦W2æBÆö÷&÷VæBöb6—‚v—F€§Vçv–æF–ær76W'F–öç2â6ö×–Æ–ærF†R6ÖRf–ÆR22v—F†÷WBdU$”e•õ$U4•¤V §'Vç2#ÃFWFW&Ö–æ—7F–26öÖ&–æF–öç2à ¢22†öö²Ö6·2æB6†÷'BÖ6—&7V—B'&æ6†W0 ¦†ööµöfÆw6&V6övæ—¦W2F†R6ÆÂÂ&WGW&âæBÆ–æR&—G2öæÇ’&Vf÷&RF†P¦f—'7BåTÂÂ–æFWVæFVçFÇ’öb&WVFVB÷"Vç&VÆFVB'—FW2âF†R6–væVB6÷Vç@§&W÷'FVB'’F†R’—2–æFWVæFVçBöbv†WF†W"6÷VçBWfVçG2&RVæ&ÆVBà¥F†R6†V6¶VB6WEö†÷7Eö†öö¶ÖWF†öB&W6WG2F†R6÷VçFF÷vâæB&V6öç7G'V7G0§F†Rf—6–&ÆRÖ6²ÆWGFW'2–â6æöæ–6Â÷&FW"v†–ÆR&W6W'f–ær&÷F‚F†P§6–væVB&6R6÷VçBæBF†Ræ÷&ÖÆ—¦VB6ÆÆ&6²–FVçF—G’âF†R2V&Æ–6F–öà¦†&æW7266WG2WfW'’6–væVBÖ6²âæöç¦W&òÖ6²F†Bæ'&÷w2Fò¦W&ð§7F–ÆÂ&WF–ç2F†Rö–çFW"â6†–ÆBF‡&VG2&W7F'Bg&öÒF†R&6R6÷VçBà¥F†RwVW7B&Vw&W76–öâ6÷fW'2çVÖW&–2Ö6·2ÂVÖ&VFFVB¦W&÷2æB6öçfW'6–öà¦B6–væVB3"Ö&—B&÷VæF&–W2à ¥F†R&Vv—7FW"F†V÷&VÒ'&æ6ƒ£§6†÷'Eö6—&7V—FW†V7WFW2F†RDU5B÷"DU5E4U@§v÷&Bv—F‚F6†VB§V×föÆÆ÷vVB'’fÆÆ&6²ÔõdRâ—B&W6W'fW2ÆÀ¦÷F†W"&Vv—7FW'2æB6VÆV7G2F†R÷&–v–æÂÆVgB÷"&–v‡BfÇVRÂ–æ6ÇVF–æp§v†VâV—F†W"÷"&÷F‚÷W&æG2Æ–2F†RFW7F–æF–öâà¦'&æ6ƒ£¦Æöv–6Åö6öæF—F–öå÷&WGW&æ6ö×÷6W2F†BfÇVRv—F‚6öæF—F–öâw0¥DU5BæBV—F†W"f—†VB6–ævÆR×&W7VÇB&WGW&ââöæÇ’æ–ÂæBfÇ6R&RfÇ7’à¥F†R&W7VÇB†2F†RG'WF‚öb6÷W&6RæF÷"÷&æB&WF–ç2F†RW†7@§6VÆV7FVB÷W&æBâF†R6†V6¶W"F–W2F†RÖöFVÂFò&W6öÇfVBÆö6Â÷W&æG2À¦6öæF—F–öæÂÆ÷vW&–ærÂF†R&WGW&â&Vv—7FW"æB'VçF–ÖRG'WF‚âF†R&öö`¦6÷fW'2öæR6öææV7F—fRv—F‚&W6öÇfVBÆö6Â÷W&æG2æB6†÷'B&WGW&ç2à¤'—FV6öFRFW7G2Ç6òW†W&6—6RÆ—FW&Ç2ÂæW7FVBW‡&W76–öç2Â6¶—VB6ÆÇ0¦æBF†R6–ævÆR×fÇVR&V†f–÷"öb6ÆÂW6VB2Æöv–6Â÷W&æBà ¦'&æ6ƒ£¦æVvFVEö6ö×&—6öæW†V7WFW2F†R6ö×–ÆVB&Vv—7FW"6ö×&—6öâÀ¤&ööÆVâÖFW&–Æ—¦F–öâæB–â×Æ6RäõBf÷"ÆÂ6—‚&VÆF–öç2öâ&VG¦–çFVvW"÷W&æG2âv—F‚GvòäõG2ÂF†R6ö×&—6öâw2&ööÆVâ—2W6V@¦F—&V7FÇ’âF†RFW7F–æF–öâ6âÆ–2F†R&–v‡B÷W&æBâ–b—BÆ–6W0§F†RÆVgB÷W&æBÂ&÷F‚–çWG2×W7B6†&RF†B&Vv—7FW"âÆÂ÷F†W §&Vv—7FW'2&R&W6W'fVBâ6÷W&6R6†V6·2F–RF†R6ö×÷6—F–öâFòF†P¦6ö×–ÆW"w2÷W&æB÷&FW"Â&ööÆVâÖFW&–Æ—¦F–öâæBäõBÆ÷vW&–ærà¤'—FV6öFRFW7G2FF—F–öæÆÇ’6÷fW"6ö×&—6öâÖWFÖWF†öG2ÂW†6WF–öç0¦&Vf÷&RF†R&–v‡B÷W&æBÂæB6¶—VB÷W&æG2VæFW"æVvFVB6öææV7F—fW2à ¢22226†–ÆBV&Æ–6F–öâöâÆÆö6F–öâf–ÇW&P ¥¶†÷7Eö6†–ÆBæ5Ò††÷7Eö6†–ÆBæ2’–æ6ÇVFW2F†R&öGV7F–öâ7V—6—F–öâÂ–æ—F–À§7F6²æB&WG'’gVæ7F–öç2g&öÒ¶6†–ÆEöÆÆö2æ–æ5Ò‚ââö2Ö†÷7Bö6†–ÆEöÆÆö2æ–æ2’à¤—B6†V6·2ÆÂ&VgW6ÂGFW&ç27&÷72BÖ÷7Bf÷W"ÆÆö6F–öâGFV×G2À¦&÷F‚&WGvVVâ&WVW7G2æBGW&–ærVæF–ær6¶æ÷vÆVFvVÖVçBâæòf–ÆV@¦6öç7G'V7F–öâÖ’V&Æ—6‚†æFÆR÷"&WF–âF†Rw&W"â7V66W76gVÀ¦öæR–æ†W&—G2F†RÖ–â7FFRw2W‡G&'—FW2æB&W6W'fW2F†R6–&Æ–ærà¥F†R†&æW72&ö¦V7G27FFRöçFòF†Rf–VÆG2W6VB'’F†W6RgVæ7F–öç2À¦ÖöFVÇ2öæRW†—7F–ær6–&Æ–æræBâ–æfÆÆ–&ÆR&WGW&æ–ærG&ç7÷'BÂæ@¦77VÖW2F†R&VçBæB6–&Æ–ær&VÖ–â&ö÷FVBF‡&÷Vv†÷WBF†RW†6†ævRà¤—BFöW2æ÷BW7F&Æ—6‚F†R'W7B6öÆÆV7F÷"w2&V6†&–Æ—G’–çf&–çG2à ¥¶†÷7Eö6÷–W2æ5Ò††÷7Eö6÷–W2æ2’6†V6·2F†R&öGV7F–öâ27G&–ær'V6¶W@§&W6—¦Rv—F‚F‡&VRF—7F–æ7BæöFW2ÂGvòæBf÷W"'V6¶WG2æB&&—G&'¦6öÆÆ—6–öâGFW&ç2âÆöær7G&–ær6†&W2F†R–æFW‚'WBFöW2æ÷BG&–vvW ¦w&÷wF‚âw&÷wF‚6âf–ÂGv–6RæB6‡&–æ¶vR6âf–Â–æFWVæFVçFÇ’à¥&V†6†–ær×W7B&W6W'fRÆÂFG&W76W2Â”G2æBÆVæwF‡2Âv—F‚WfW'’æöFP¦–âW†7FÇ’öæR6÷'&V7B'V6¶WBâF†—2f–æ—FR6†V6²77VÖW2&WGW&æ–æp¦ÆÆö6F÷"æBFöW2æ÷B6÷fW"&&—G&'’6†–âÆVæwF‡2÷"'W7B&V6†&–Æ—G’à ¢22FV'VrÖÆ–'&'’–çFVvW"&wVÖVçG0 ¥F†R¶÷&FW&–ærÖöFVÅÒ†ÖF…ö÷&FW"ç'2’fW&–f–W2F†R–çFVvW"6ö×&—6öâÆö÷ ¦f÷"&&—G&'’æöæV×G’fV7F÷'2â—B&÷fW2F†BF†RV&Æ–W7BWVÂÖ–æ–×VÐ¦÷"Ö†–×VÒv–ç2â–æGV7F–öâ÷fW"6WVVæ6Röb6†æv–ærv–æF÷w2W‡FVæG0§F†B&W7VÇBv†VâV6‚6ö×&—6öâ&VfÆV7G2F†R7W'&VçB–çFVvW"&æ·2æ@¦V6‚VF—B&W6W'fW2F†V—"&VÆF—fR÷&FW"v–ç7BF†RæWvÇ’6†÷6Vâ6Æ÷@§v—F†–âF†R66ææVB&Vf—‚âVçf—6—FVB6Æ÷G26â6†ævR&&—G&&–Ç’â§Gvò×6Æ÷B6÷VçFW&W†×ÆR6÷fW'26ÆÆ&6²F†B7&VFW2æWrF–RgFW ¦6†ö÷6–ærF†RÆFW"6Æ÷Bâ6W&FRG&ç6—F–öâ6†V6·2&÷F‚÷W&æB÷&FW'2v†Và¦6ÆÆ&6·2Ö’&Ww&—FRç’&wVÖVçBâF†Rf—'7B&WGW&âfÇVRÆöæR6†ö÷6W0§F†Rv–ææW"Âv†÷6R7W'&VçB6Æ÷B7WÆ–W2F†R&W7VÇBâ&–Ö—F—fRW'&÷'0§&W6W'fRF†RÆ—fR&wVÖVçG2æB6ÆÆ&6²f–ÇW&W2&WF–âF†V—"÷vâ6Æ÷G2à¥F†RÖöFVÂ77VÖW2f—†VB6ÆÆW"&—G’ÂÇVG'WF†–æW72æBF†R7WÆ–V@¦6ö×&—6öâ÷WF6öÖW2â—BFöW2æ÷B–×÷6RF÷FÂ÷&FW"öâÖWFÖWF†öG2à¥F†R6÷W&6RwV&B–ç2F†R6ö×ÆWFR&Wf–WvVBÖF…öW‡G&VÖV&öG’à ¥F†R¶æ’†&æW76W2Ö—†VE÷6ÖÆÅö&–æ'“cFæBÖ—†VEöÆ&vUö&–æ'“cF–à¥·7FFÆ–"ç'5Ò‚ââ÷7&2÷7FFÆ–"ç'2’6ö×&RF†R–çFVvW.(	6fÆöB÷&FW&–ær†VÇW ¦v–ç7Bâ–æFWVæFVçB6–vâÂW‡öæVçBæB6–væ–f–6æB6Æ7VÆF–öâà¤&÷F‚VçF–g’÷fW"WfW'’6–væVBcBÖ&—B–çFVvW"âF†Rf—'7B6÷fW'2&–6V@¦W‡öæVçG2&VÆ÷rsRÂ–æ6ÇVF–ær&÷F‚¦W&÷2Â7V&æ÷&ÖÇ2æBg&7F–öç2à¥F†R6V6öæB6÷fW'2F†R&VÖ–æ–ærW‡öæVçG2Â–æ6ÇVF–ærF†RG&ç6—F–öà§7B%ãS2Â&÷F‚6–væVB–çFVvW"&÷VæG2Â–æf–æ—F–W2æBWfW'’æâ–ÆöBà¤æâ—2Væ÷&FW&VBÂ6òF†R–çFVvW"ÖöFVÂw2V&Æ–W7B×F–RF†V÷&VÒFöW2æ÷@¦Ç’Fò&&—G&'’fÆöF–ær×ö–çB6WVVæ6W2âF†R÷&F–æ'¥·&VVçG&çB6ö×&—6öâFW7EÒ‚ââ÷FW7G2öÇVöÖF‚×&VVçG&çBæÇV’W†W&6—6W0¦&÷F‚÷W&æB÷&FW'2æB6ÆÆ&6²F†B7v—F6†W2F†R&VÖ–æ–ær6ö×&—6öç0¦g&öÒÖWFÖWF†öBF—7F6‚FòÖ—†VBçVÖW&–2÷W&æG2à ¥´Ö—†VB÷&FW&–æuÒ†Ö—†VEö÷&FW"ç6×C"’6†V6·26WfVçFVVâ–çFVvW"&—F†ÖWF–0¦ö&Æ–vF–öç2v—F‚£2â—BÖöFVÇ2&–æ'“cB6öçfW'6–öâ2&÷VæF–ærFòF†P¦æV&W7Bw&–Bö–çBÂ'&V¶–ærF–W2F÷v&BâWfVâ6–væ–f–6æBâ—Bf—'7@¦6†V6·2F†RæV&W7B×ö–çB'VÆRæBÖöæ÷Föæ–6—G’f÷"&&—G&'’6–væV@§V÷F–VçG2æBæöææVvF—fR&VÖ–æFW'2â—BF†Vâ6÷fW'2WfW'’–çFVvW §76–ærF‡&÷Vv‚%ãc2Â6ö×÷6–ærF†R6ÖR×76–ær&W7VÇB7&÷72F¦6Vç@§÷vW"Ööb×Gvò&÷VæF&–W2âf÷"F†Rg&7F–öæÂ66R—BFÖ—G2WfW'§6–væ–f–6æB&VÆ÷r%ãS2æBWfW'’–çFVvW"FVæöÖ–æF÷"öbBÆV7BGvòà¥F†—2–æ6ÇVFW2ÆÂ7V&æ÷&ÖÇ2â—B&÷fW2F†RGvòæV–v†&÷&–ær–çFVvW'0¦Æ–R–âF†RW†7B&ævRæB&VGV6W2&÷F‚7G&–7B6ö×&—6öç2FòF†÷6P¦VæGö–çG2â6†V6·2.(	3b6÷fW"F†R÷&6ÆRw2¦W&òæ@§7V'Væ—B66W2Â÷&FW&–ær'’V÷F–VçBæB&VÖ–æFW"Â6–vâ&WfW'6ÂÀ§Vç6–væVB6†–gB&ævRæB÷fW&fÆ÷r7WFöfbâF†W6RW6RF†R&–æ'“c@§6–væ–f–6æBæBW‡öæVçB–çFW'&WFF–öâÂv—F‚&–v‡B6†–gG2æBÖ6·0¦ÖöFVÆVB'’WV6Æ–FVâV÷F–VçBæB&VÖ–æFW"âæç2æB–æf–æ—F–W2&P¦6÷fW&VB6W&FVÇ’'’F†R¶æ’†&æW76W2âF†—2—2â&—F†ÖWF–2ÖöFVÂöbF†R&–æ'“cBVæ6öF–æræ@§&÷VæF–ær'VÆRâF†R¶æ’†&æW76W2W†W&6—6RF†R'W7B6öçfW'6–öç2à¥F†R6÷W&6RwV&B6†V6·2F†R&–Ö—F—fRF—7F6‚Â÷W&æBF—&V7F–öç2À¦W†7B–çFVvW"6öçfW'6–öâÂ6ö×&F÷"æB&—BÖÆWfVÂ÷&6ÆRv–ç7BF†P§&Wf–WvVBW†6W'G2â—BÇ6ò6†V6·2F†BF†R¶æ’W‡öæVçB&VF–6FW0§'F—F–öâÆÂVæ6öF–æw2BsRæBF†BF†RÖöFVÂVçVÖW&FW2WfW'¦–çFVvW"76–ærg&öÒFò#BâF†W6R6†V6·2FWFV7B6÷W&6RG&–gBà¥F†R&—F†ÖWF–2ÖöFVÂ77VÖW2”TTR&÷VæB×FòÖæV&W7BÂF–W2×FòÖWfVâà ¤6†V6²r6ö×÷6W2ÆÂF‡&VR'VçF–ÖR'&æ6†W2f÷"WfW'’6–væVBcBÖ&—@¦–çFVvW"æBWfW'’f–æ—FR&–æ'“cBW‡&W76VB26–væVB&F–öæÂâ—@¦ÆÆ÷w2ç’&÷VæFVB–çFVvW"6F—6g––ærF†R&÷fVB&–æFR&÷VæBæBç§÷6—F—fRFVæöÖ–æF÷"âæöç¦W&ò&VÖ–æFW"&WV—&W2âVç6–væVBçVÖW&F÷ ¦&VÆ÷r%ãS2Â2W7F&Æ—6†VBg&öÒF†RVæ6öFVBg&7F–öââVæFW"F†W6R&÷VæG0§F†R'VçF–ÖR&W7VÇBWVÇ2F†R6–vâÖv&R÷&6ÆRæBF†RW†7B&F–öæÀ¦6ö×&—6öââæVvF–ærF†R&W7VÇBv—fW2F†RW†7B&WfW'6R6ö×&—6öâà¥F†R6ÖR6†V6²fW&–f–W2W†7B–çFVvW"6öçfW'6–öâf÷"WVÆ—G’æ@¦–æWVÆ—G’æBF†RF—6§Væ7F–öâöb7G&–7B6ö×&—6öâv—F‚WVÆ—G¦f÷"&÷F‚æöâ×7G&–7B÷W&F÷'2à ¥´&–æ'“cBf–VÆG5Ò†Ö—†VEö&—G2ç6×C"’6†V6·2f—fR&—B×fV7F÷"ö&Æ–vF–öç0¦f÷"F†R÷&6ÆRW6VB'’F†RÖ—†VB÷&FW&–ær†&æW76W2â—B6ö×&W26†–gG0¦æBÖ6·2v—F‚–æFWVæFVçB”TTRf–VÆB6Æ–6W2Â–æ6ÇVF–ær&÷F‚¦W&÷2À¦–æf–æ—F–W2æBæç2ÂæB6†V6·2F†RVç6–væVBÖvæ—GVFRöbWfW'’6–væV@¦–çFVvW"v–ç7Bv–FVæVB'6öÇWFRfÇVRâf÷"V6‚g&7F–öæÂ6†–gBÀ¦—B&V6öç7G'V7G2F†R6–væ–f–6æBg&öÒV÷F–VçBæB&÷VæFVB&VÖ–æFW §W6–ærbÖ&—B–çFW&ÖVF–FW2âF†R6ÖRv–FVæ–ær6†V6·2F†BF†R–çFVw&À§6†–gBF—66&G2æò†–v‚&—G2&VÆ÷rF†R÷fW&fÆ÷rF‡&W6†öÆBâF†W6Rf7G0§7WÇ’F†Rf–VÆBæBF—f—6–öâ–çFW'&WFF–öç2–âF†R–çFVvW"ÖöFVÂà¥F†R6÷W&6RwV&B6†V6·2F†R6†&VB6†–gBÆ–Ö—G2æBW‡öæVçB7WFöfg2à ¥´”TTR6öçfW'6–öç5Ò†Ö—†VEöfÆöBç6×C"’6†V6·26—‚ö&Æ–vF–öç2W6–ær£2w0¦&–æ'“cBæB&—B×fV7F÷"F†V÷&–W2â—B6†V6·2&÷VæFVB6–væVBVæGö–çG2À§F†RW†7BWW"æBÆ÷vW"&ævRwV&G2æB&÷F‚7G&–7B6ö×&—6öà¦F—&V7F–öç2f÷"–æf–æ—F–W2æBæç2v–ç7Bç’&÷VæFVB–çFVvW"–à§F†R&÷fVB&÷VæG2âæV—F†W"7V6–Â66R6âVçFW"F†RW†7B–çFVvW"'&æ6‚âf÷"f–æ—FRfÇVW2—B6†V6·2F†B7V'G&7F–ærF†P§G'Væ6F–öâv—fW2¦W&òW†7FÇ’v†VâF†R&—B÷&6ÆR&W÷'G2â–çFVvW"à¥v—F†–âF†R6–væVB&ævRÂG'Væ6F–öâFò6–væVB–çFVvW"w&VW2v—F€§F†R–æFWVæFVçBÖvæ—GVFRæB6–vâ6Æ7VÆF–öââF†R&ööbW6W2”TTP§&÷VæB×Fò×¦W&òf÷"G'Væ6F–öâæB&÷VæB×FòÖæV&W7Bf÷"7V'G&7F–öâà¤—B77VÖW2F†÷6R÷W&F–öç2–×ÆVÖVçBF†R6÷'&W7öæF–ær'W7B6VÖçF–72à ¥µ6–væVB–çFVvW"67G5Ò†Ö—†VEö67Bç6×C"’6ö×&W2”TTR6öçfW'6–öâö`¦&&—G&'’6–væVBcBÖ&—B–çFVvW'2v—F‚F†R&÷VæF–ærÖöFVÂâ—B6†V6·0¦FöÖ–â6÷fW&vRæBF†RW†7BÖ–æ–×VÒÂF†Vâ&÷fW2â–çFVw&Â&W7VÇ@¦æBW†7B6–væVB&÷VæBG&—f÷"Övæ—GVFW2F‡&÷Vv‚%ãS2â–âÆ&vW ¦&–æFW2—B6ö×&W2F†R6öçfW'FVBfÇVRv–ç7B6W&FVÇ’6¶V@¦&–æ'“cBâF†R6¶VBf÷&Ò6†–gG2F†RVç6–væVBÖvæ—GVFRÂ&÷VæG2—G0§V÷F–VçBW&÷fRF†RÖ–Gö–çB÷"öââöFBÖ–Gö–çBÂ&÷vFW0¦6''’–çFòF†RW‡öæVçBæB&W7F÷&W2F†R6–vââF†R&–æFR–æFW€§&ævW2÷fW"WfW'’6†–gBg&öÒF‡&÷Vv‚à ¥F†RV&Æ–22FFW"6÷–W2F†R&–æ'“cB&W&W6VçFF–öâFòæBg&öÒ§6–væVBcBÖ&—Bv÷&Bâ´4$Ô5Ò††÷7Eö&÷VæG2æ2’6†V6·2&÷F‚÷W&F–öç2öâà¦&&—G&'’v÷&B–âF†R6ÖR†VFW"W6VB'’F†R6Æ–VçBâ´¶æ¦†&æW75Ò‚ââ÷7&2ö†÷7EöçVÖ&W"ç'2’6†V6·2F†R'W7B&W&W6VçFF–öâ–â&÷F€¦F—&V7F–öç2âF†R6÷W&6RwV&B6†V6·2F†V—"W6R'’F†R26Æ–VçBæB'W7@¦F—7F6†W"âF†W6R6†V6·277VÖRVæ6†ævVBFVÆ—fW'’öbF†R6–væVBv÷&Bà¥F†RV&Æ–22FW7BÇ6ò6†V6·26–væVB¦W&÷2æBV–WBæB6–væÆ–æræà§–ÆöG27&÷72â7GVÂW6‚æB&VBv—F†÷WB&—F†ÖWF–2à ¤f÷"&–æ'“cBæB6–væVBcBÖ&—B–çFVvW'2ÂF†R&öGV7F–öâ6ö×&—6öâ—0¦W†7B'’66W2âæç2&VÖ–âVæ÷&FW&VBâWfW'’fÆöBBÆV7B%ãc2W†6VVG0¦WfW'’–çFVvW"Â–æ6ÇVF–ærF†RÆ&vW7B–çFVvW"Âv†–6‚&÷VæG2Fò%ãc2öà¦6öçfW'6–öââF†RWW"wV&B†æFÆW2F†B66R&Vf÷&Rç’67Bâà¦–çFVw&ÂfÆöB–â¾(‰#%ãc2Â%ãc2’6öçfW'G2W†7FÇ’Fò6–væVB–çFVvW"À¦–æ6ÇVF–ærV—F†W"¦W&òâf÷"fÆöB&VÆ÷r(‰#%ãc2F†R6öçfW'FVB–çFVvW"—0¦BÆV7B(‰#%ãc2'’Ööæ÷Föæ–6—G’Â6òF†RfÆÆ&6²6ö×&—6öâ&VÖ–ç0§7G&–7BâF†W6R÷WFW"66W2–æ6ÇVFRF†RGvò–æf–æ—F–W2âf–æÆÇ’Âf–æ—FP¦g&7F–öæÂ&–æ'“cBfÇVR†2Övæ—GVFR&VÆ÷r%ãS"&V6W6RF†R76–æp¦g&öÒ%ãS"öçv&B—2BÆV7BöæRâ–çFVvW"Övæ—GVFW2F‡&÷Vv‚%ãS2&P¦W†7FÇ’&W&W6VçF&ÆRâÆ&vW"Övæ—GVFW27F–ÆÂ&÷VæBFòBÆV7B%ãS0§v—F†÷WB6†æv–ær6–vâæBF†W&Vf÷&R6ææ÷B7&÷72÷"F–RF†Bg&7F–öâà ¥F†R·&÷FV7FVB7F—fF–öâÖöFVÅÒ††æFÆW%ög&ÖW2ç'2’6†V6·2F†R÷&FW ¦öbg&ÖR–FVçF—F–W2&W7F÷&VBf÷"âW'&÷"†æFÆW"æB&V6÷fW'’öbF†P§&÷FV7FVB6ÆÆW"&Vf—‚gFW"æW7FVBGFV×G2âF†R&WG'’6ö×÷6—F–öà§Æ6W2ÆÂ6†–ÆG&Vâöbf–ÆVB†æFÆW"&÷fRF†B†æFÆW"æB&W6W'fW0§F†RV&Æ–W"f–ÇW&R&Æö6²&VÆ÷r—BâÖ—†VBG&6W26öçF–æ–æp¦&VæFW&VBÖöæÇ’÷6—F–öâæBF†RVÖW&vVæ7’7F6²Ö÷fW&fÆ÷r&÷WFR7F§Væ6†ævVBâF†RwV&B6†V6·2F†R'VçF–ÖRG&ç6fW"v–ç7B—G2ÖöFVÀ¦W†6W'Bâf÷"Vç&÷FV7FVB&WV—&VÂÖF‚æÖ–ææBÖF‚æÖ†6ÆÇ2F†RÖöFVÂ6†V6·2F†RFV6—6–öà§Fò&W7F÷&RæW7FVBW'&÷&÷"76W'FG&6RÂF—&V7BÇV&Vv—7FW ¦f–ÇW&R÷"F†R&VçG2öbf–ÆVBæF—fR6ÆÆ&6²âF—&V7BVW ¦¶VW2F†R6–ævÆR&WV—&R&÷râæW7FVBVW"G&÷2öæÇ’F†R26ÆÆVP¦Ç&VG’&W&W6VçFVB'’F†R6W&FRf–ÇW&R6†–âæB&WF–ç2WfW'§&VÖ–æ–ærÇVæB&WV—&R&÷râF†RVW"VçG'’&ööb&WV—&W2&WV—&P§&÷rBF†R&6RæB66WG2&WV—&R÷"ÇV6Æ÷7W&R&÷w2&÷fR—BâF†—0¦–æ6ÇVFW2÷&F–æ'’ÇV†VÇW'2â—BÇ6ò6†V6·2F‡&VB÷væW'6†—æB&WG'’7FFRâ—G2W†—@§&W7F÷&W2F†RVç&÷FV7FVBFWF‚æB&V6÷&G2F†RVW"v†Vâ&÷F‚FVfW'&V@§6Æ÷G2æBf–ÆVB26ÆÇ2W†—7BâF†R6†V6¶W"6ö×&W2F†R†÷7B6ÆÆ&6²À¦6Æ÷6W"6GW&RæBf–ÇW&RV&Æ–6F–öâF‡2v—F‚F†V—"W†6W'G2à¤f÷"7–æ6‡&öæ÷W22ÇVö6ÆÆ–çFòÇV6Æ÷7W&R–ç6–FRÆöFW"À¦6GW&U÷&WV—&Uö'&–FvV&WF–ç2F†R–ææW"f–ÇW&RG&6Rv†VâF†P§7–çF†WF–26öçF–çVF–öâ6â&R&W6W'fVBâ—B&V6÷&G2F†R–ææW"G&6P¦ÆVæwF‚æB6Æ÷6R&Vf—‚âV&Æ—6…öÆöFW&¶VW2F†RgVÆÂÇVô2÷&WV—&P§G&6RæBöÖ—G2F†RGWÆ–6FR26ÆÆW"g&öÒF†R6W&FRf–ÆVBÖ6ÆÀ¦6†–ââ&W7F÷&VEö'&–FvVW7F&Æ—6†W2F†RFV'VvvW"÷&FW"öb&÷F€§&VÖ–æ–ær6WVVæ6W2â'&–FvU÷&VçEöÆWfVÆ&V¦V7G266W72Fò2&Vç@§6Æ÷G2g&öÒ–ç6–FRF†R6GW&VBÇVG&6RæBG&ç6ÆFW2ÆFW"ÆWfVÇ0§7BF†R7–çF†WF–26öçF–çVF–öââ'&–FvUö6Æ÷6W%ö÷&FW&&÷fW2F†BF†P¦–ææW"6Æ÷6R&Vf—‚—26öç7VÖVB–â6GW&R÷&FW"&Vf÷&RF†RÆFW ¦&÷VæF'’vÆ²âF†R6÷W&6R6†V6¶W"–ç2'&–FvRF—7F6‚Â6GW&RÀ§V&Æ–6F–öâÂ&VçB×6Æ÷BG&ç6ÆF–öâæB6Æ÷6R÷&FW"âF†R&ö¦V7F–öà§F¶W2F†R6GW&VBg&ÖW2ÂF†V—"÷væW'6†—ÂF†RGWÆ–6FR26ÆÆW §÷6—F–öâæB7V66W76gVÂ6öçF–çVF–öâ&W6W'fF–öâ2–çWG2à¥F†R–×Æ–6—Bf–ÇW&RÖöFVÂ—'2V6‚&WF–æVBÇVg&ÖRv—F‚—G0¦FV'VrG&6RVçG'’BF†R6ÖRæF—fRFWF‚âF†Rg&ÖW2G&ç6fW"–à§&WfW'6R6GW&R÷&FW"FòF†R&V6öç7G'V7FVB7F6²&÷fRF†R26ÆÆW"à¤f–ÆVB6ÆÂFòæöâÖ6ÆÆ&ÆRfÇVRÖFW&–Æ—¦W2ç’W‡G&&wVÖVçG0¦æBG'Væ6FW2F†R&Vv—7FW"&÷rFòF†R7GVÂ&wVÖVçBVæBâF†P¦F–væ÷7F–2&VÖ÷fVBg&öÒF†R26ÆÆW"föÆÆ÷w2F†—2&÷ræBâ÷F–öæÀ¦÷W&æBÆ&VÂâF†R&W6WBvÆ²f—6—G2ÇVg&ÖW2g&öÒ–ææW&Ö÷7BFð¦÷WFW&Ö÷7B&Vf÷&R—B&V6†W2F†R2VW"æBF†R7W'&÷VæF–ærÆöFW'2à¥F†R&ööb77VÖW2fÆ–B&wVÖVçB&÷VæG2Â&Vv—7FW"6öçFVçG2æ@¦6öçF–çVF–öâ6æ6†÷G2â—BFöW2æ÷BW†V7WFRF†R6Æ÷6R6ÆÆ&6·2à ¦&÷FV7FVE÷VW%öf–ÇW&V6ö×÷6W2F†R&÷FV7FVB÷6öFR&÷VæF'’v—F€§F†RæW7FVBÖÆöFW"vFRæB6ÆÆ&6²&WGW&ââVæFW"—G2FWF‚æ@¦g&ÖRÖ6Æ76–f–6F–öâ&VÖ—6W2Â&÷FV7FVBf–ÇW&RÆVfW2F†R÷WFW §VW"&V6÷&BÂf–ÆVB6ÆÂÆ—7BæBFVfW'&VB7F6²VçV&Æ—6†VBâF†P¦ÖöFVÂW†6ÇVFW26VÆb×&W6WBÂv†–6‚FVÆ–&W&FVÇ’'—76W2&÷FV7F–öâà¥F†R6†V6¶W"–ç2F†R÷6öFRÆÆ÷vÆ—7BÂF†RÆöFW"6GW&RwV&@¦æBF†R†÷7Bf–ÇW&RV&Æ–6F–öâ6öæF—F–öç2âÆö6Â6ÆVçWÂ6–FP¦VffV7G2öb6Æ÷6W'2æBF†R6ö×ÆWFVæW72öbF†RFWF‚6æ6†÷B&P¦÷WG6–FRF†—2&ööbà¥F†RÖöFVÂ&÷fW2F†BWfW'’ÆWfVÀ¦&WGvVVâF†RF‡&÷v–ærg&ÖRæBF†R÷&–v–æÂ6ÆÆW'2Ö2FòF†R6GW&V@§&÷rBF†BÆWfVÂÂæBW†7FÇ’F†÷6R&÷w2&R–âF†RFF—F–öæÂ&ævP§f—6—FVB'’F‡&VG3£§G&6Vâf÷"&öÖ÷FVB'VffW'2F†R&ööbÇ6òÖöFVÇ0§&WfW'6–ærF†R6GW&VB6Æ÷BÆ—7B&Vf÷&RVçv–æF–æræB6†V6·2F†B¦6†ævVB6Æ÷B7WÆ–W2F†RfÇVRö'6W'fVBöâ6Æ÷6RâF†RFV6—6–öâ77VÖW0§F†Rf–ÇW&RÂF‡&VB÷væW'6†—ÂF‡&÷ræB&W6WBfÆw2&VfÆV7BF†P¦7F—fR–çfö6F–öâà¥F†RÖöFVÂÇ6òfW&–f–W2F†Bf–æÆ—¦W"&F6‚7F'G2v—F€¦âV×G’f–ÇW&RG&6RÂ–ç6W'F–öâö–çBæB÷fW&fÆ÷r6—FRÂF†Vâ&W7F÷&W0¦ÆÂF‡&VRf÷"&&—G&'’6ÆÆ&6²w&—FW2âF†RwV&B6†V6·2F†R6÷'&W7öæF–æp§6fRæB&W7F÷&R&Æö6·2âF†R&ö¦V7F–öâ77VÖW2fÆ–B6æ6†÷Bæ@§&ö÷FVBÆ—fR6Æ÷G2à¤—BFöW2æ÷B&÷fR6GW&R6ö×ÆWFVæW72Ât2&V6†&–Æ—G’Â÷"F†P¦f–Æ&–Æ—G’öbWfW'’f–ÆVB7F—fF–öâGW&–ær÷fW&fÆ÷rà ¥F†R·&÷FV7FVBg&ÖRÖöFVÅÒ†g&vÖVçG2÷&÷FV7FVBç'2’F—7F–æwV—6†W0¦g&W6‚7–æ6‡&öæ÷W2&WVW7G2g&öÒ&¶VB†æFÆW'2öâ&W7VÖVBF‡&VBà¤&W7VÖRFG2öæRÆWfVÂFòF†R6ÆÆW"w27W'&VçBæF—fRFWF‚â&WGW&æ–æp§F‡&÷Vv‚öÆB†æFÆW'26ææ÷B&VGV6RF†BfÆö÷"âöâf–ÇW&RÂÖW76vP¦†æFÆW"6VW2F†Rf–Æ–ærFWF‚&Vf÷&R&V6÷fW'’&WGW&ç2FòF†RfÆö÷"à¤VæF–ær6Æ÷6RF†VâVçFW'2öæRæF—fRÆWfVÂâæÖVB†VF—7F6€¦6öç7VÖW2ÆWfVÂ–â&÷F‚7–æ6‡&öæ÷W2æB&W7VÖVBW†V7WF–öâà¦æF—fU÷G&6Uö÷væW'66ö×÷6W2F†W6RG&ç6—F–öç2÷fW"ç’FÖ—GFV@§G&6Râ6†&vRÖVÆ–v–&ÆR&V6÷&G2&R÷&FW&VB'’F†R7F—fF–öâ7F6²à¥&¶VB&V6÷&G2f÷&Ò&Vf—‚æBV6‚&VÖ–æ–ær&V6÷&B÷vç2öæRæF—fP¦ÆWfVÂâ&WGW&æ–ærF‡&÷Vv‚F†RF÷–B&V6÷&B&W—2F†B&V6÷&BÆöæRà¤6÷&÷WF–æR&V6÷fW'’&·2ÆÂW†—7F–ær&V6÷&G2&Vf÷&R7F'F–ær&V6÷fW'¦6Æ÷6R÷"F—66&F–ærf–ÆVB7Vff—‚â7–æ6‡&öæ÷W2&V6÷fW'’6ÆV'2V6€¦6†&vVBÇVF—7F6‚&÷fRF†R6F6†–ær&÷FV7F–öâæB&W6W'fW2F†P¦V&Æ–W"÷væW'2âF†R†æFÆW"w2æ÷&ÖÂÖ6Æ÷6R7WÆVÖVçB6÷VçG2öæÇ’6Æ÷6W0§v†÷6Rg&ÖW2Æ6²F—7F6‚6†&vRâ––VÆBæBVæ†æFÆVBf–ÇW&R&W7F÷&P§F†R÷WFW"æF—fRFWF‚&Vf÷&RV&Æ—6†–ær7F÷&VBg&ÖW2à ¤F—&V7B–çFW'&WFW"F—7F6†W2W6R6W&FR6÷VçFW"âF†RFÖ—76–öà¦wV&Bf÷"&÷F‚F—&V7BæBæÖVB†VF—7F6†W2W6W2F†R7VÒöbF†@¦6÷VçFW"æBF†R&6RFWF‚â&÷FV7FVB6ÆÂ÷"6÷&÷WF–æRÖFW&–Æ—¦W0§F†RF—&V7B6÷VçFW"–çFò—G2&6RFWF‚æB&W7F÷&W2&÷F‚6ÆÆW"f–VÆG0¦gFW"6ö×ÆWF–öâââW'&÷"6Æ÷6W"FV×÷&&–Ç’†–FW2F—&V7BF—7F6†W0§F†B†fRÇ&VG’Vçv÷VæBâF†R6†V6¶W"–ç2F†R6÷VçFW"w&W'2ÂF†P¦†V6ÆÂF‚F†B'—76W2F†RF—&V7B6†&vRÂæBF†R7–æ6‡&öæ÷W0§&V6÷fW'’66ââF†R&ö¦V7F–öâ77VÖW2æW7FVB6ÆÇ2&Ææ6RF†V—"÷và¦66÷VçF–ærà ¥v†VâFVW7–æ6‡&öæ÷W26ÆÂf–Ç2gFW"&WGW&æ–ærg&öÒF†R&÷FV7FV@¦†V'VææW"ÂF†R†æFÆW"6VW2F†R6ÆÆW"w2F—&V7B6÷VçFW"ÇW2F†P§&VÖ–æ–æræÖVBÇVF—7F6†W2âF†R÷fW&fÆ÷r&W6W'fR7F–ÆÂ†æFÆW2—G0¦÷&–v–æÂVÆ–v–&ÆR66Râ÷F†W"f–ÇW&W2VçFW"F†R&ö¦V7FVB†æFÆW"F€¦öæÇ’v†Vâ†VÖ&¶W"6öçG&–'WFVBÆWfVÂâF†R6ÆÆW"w2÷&–v–æÀ¦F—&V7B6÷VçFW"—2&W7F÷&VB&Vf÷&RF†R6Æ÷6RföÆB7F'G2âÖ&¶W"fÆ–F—G¦6öÖW2g&öÒF†RæF—fRÖ÷væW"G&6RæBæW7FVB†æFÆW"W†V7WF–öâ—0¦'7G&7FVB'’F†RÖöFVÂà ¤26öçF–çVF–öâ6âVæBg&ÖW2g&öÒ7–æ6‡&öæ÷W26ÆÂF†B†0¦Ç&VG’F—66†&vVB—G2æF—fRÆWfVÇ2â—G2––VÆB6'&–W2æò6ÆÆ&6°§F&vWBÂ6òF†R&W7VÖRW†—G2&Vf÷&Rç’öbF†÷6Rg&ÖW26â&WGW&âà¥F†RæW‡B&W7VÖR7F'G2v—F‚F†R6ÆÆW"w2æWrfÆö÷"æBÆÂ6fV@§&V6÷&G2&¶VBâF†R6†V6¶W"föÆÆ÷w2F†Rv÷&¶W"&WVW7BÂ2––VÆ@¦†æFöfbÂ7F6²VæBæB&W7VÖR&W7F÷&F–öââF†RG&6R77VÖW0§fÆ–B7F—fF–öâ÷&FW"æBF†BæW7FVB–çfö6F–öç2&W7F÷&RF†V— §&ö¦V7FVBæF—fR66÷VçF–ærÂ÷"F¶RF†R6W&FVÇ’6†V6¶VB†÷7@§&V6÷fW'’F‚âF†—2—2Æöv–6ÂæF—fRÖFWF‚–çf&–çBà¦&W7VÖVB×&÷FV7F–öâæÇV6ö×&W2FWF‚Æ–Ö—G2&Vf÷&RæBgFW"––VÆG2À¦†æFÆW"æB6Æ÷6R6ÆÇ2ÂæB&W7VÖW'2v—F‚F–ffW&VçB7F—fRFWF‡2à ¥––VÆF&ÆR2&÷FV7F–öâ6â6''’â'6öÇWFRW'&÷"Ö†æFÆW"÷&F–æÀ¦Æöæw6–FR—G26öçF–çVF–öâ†æFÆRâfÆ–B÷&F–æÂ–â6†&VB&Vf—€§&WF–ç2F†R6VÆÂ–FVçF—G’7&÷727W7Vç6–öââ7F—fF–öâ&ö÷G2F†R6VÆÂÀ§F†R7W7VæFVBf—6—F÷"&VG2—BÂæB&V6÷fW'’&VG2—G27W'&VçBfÇVRà¤&WVW7Bv—F†÷WBW6&ÆR6†&VB6VÆÂ&WF–ç2F†R6÷–VB†æFÆW"à¥F†—2&ö¦V7F–öâ6†V6·26¶WBv–GF‚æB–FVçF—G’6VÆV7F–öâæBF¶W0¦FV6öFVBfÇVW2Â7F&ÆR6VÆÂ–FVçF—F–W2æB6ÆÆ&6²W†V7WF–öâ2–çWG2à ¥v†Vâ÷&F–æ'’ÇV‡6ÆÆ&V6÷fW'’7F'G2ÂF†R'VçF–ÖR¶VW2F†P¦÷&–v–æÂ†æFÆW"6Æ÷B&ö÷FVBæB&VG2—Bv–â&Vf÷&RV6‚GFV×Bà¥F†RFV'VrÆ–'&'’6â&WÆ6RF†BgVæ7F–öâ&WGvVVâGFV×G2à¦&÷FV7FVB×7FGW2æÇV6†V6·2F†—2v—F‚æW7FVB6ÆÇ2Â7W7VæFV@§F‡&VG2æBf÷&6VB6öÆÆV7F–öç2âF†R&WG'’&ööbF¶W26ÆÆ&6²&WÆ–W0¦2–çWG2â6VÆV7F–öâöbF†RÆ—fR6Æ÷B—26÷fW&VB'’F†RFW7G2à ¥F†R¶g&ÖRÆöö·W&ööeÒ†g&ÖUöÆöö·Wç'2’&VÆFW2ÇVw2&WfW'6VBÆWfVÇ0§FòöæRÖ&6VB2g&ÖRFö¶Vç2Â–æ6ÇVF–æræW7FVB–çfö6F–öâv—F‚6†ævV@§7F6²FWF‚â—B6†V6·2F†R–æFW‚&WGW&æVB'’ÇVövWF–æföVæFW"F†R2–ç@¦FWF‚&÷VæBv†–ÆRF†R7F—fF–öâ&VÖ–ç2Æ—fRâG&6V&6²Æöö·W66÷VçG0¦f÷"F†R÷F–öæÂ&÷GFöÒ†÷7Bg&ÖRÂ&WfW'6VB&Æö6²öbf–ÆVBg&ÖW0¦æBF†R&VÖ–æ–ærÆ—fRg&ÖW2âV6‚7FWöbF†R&VæFW&W"—2–â&÷VæG0¦æBGfæ6W2Â–æ6ÇVF–ærF†R6¶—g&öÒF†Rf—'7BFVâFòF†Rf–æÂVÆWfVà¦g&ÖW2âF†RgVÆÂÆö÷&ö¦V7F–öâ&÷fW2F†R6÷VçBæB÷&FW"öbÆÂ&÷w0¦f÷"ç’7F'F–ærÆWfVÂÂ–æ6ÇVF–æröæR&W–öæBF†R7F6²âF†R–ç6W'F–öà§÷6—F–öâÂ6÷W&6RÖWFFFæB6öÆÆV7FVB7F6°¦6öçFVçG2&R–çWG2âF†R&ööbFöW2æ÷BW7F&Æ—6‚g&ÖR–FVçF—G’gFW ¦&WGW&âæB7V'6WVVçB7F6²&WW6RâÇVf—‡GW&W2W†W&6—6R&÷F‚6–FW0¦öbF†R#"×&÷rF‡&W6†öÆBöâ7W7VæFVBF‡&VG2à ¤f÷"F†RW‡÷6VBF÷g&ÖRÂW‡÷6VEöÆö6Æ6öçfW'G2öæÇ’÷6—F—fP¦–â×&ævRÆö6Â÷&F–æÇ2Fò¦W&òÖ&6VB÷6—F–öç2â66W75öW‡÷6VF §&÷fW2F†Bf–ÆVBÆöö·W2&W6W'fRF†Rv†öÆR&÷rÂ&VG2W6‚W†7FÇ§F†R6VÆV7FVB&W&W6VçFF–öâÂæB7V66W76gVÂw&—FW26öç7VÖRF†RF÷ §&WÆ6VÖVçBv†–ÆRÆVf–ærWfW'’÷F†W"7W'f—f–ær6Æ÷BVæ6†ævVBà¤f÷"g&ÖRFö¶Vç2ÂW‡÷6VE÷&WVW7F6öÖ&–æW2F†RÆWfVÂÆöö·WæBF†P§6Æ÷B÷W&F–öââöæÇ’F†R7W'&VçBF÷Fö¶Vâ6âF¶RF†—2'&æ6‚Â÷WG6–FP¦†öö·2æBv—F‚7W'&VçBÂf—6–&ÆR÷"Æ–6&ÆRf–ÆVBÇVg&ÖRâF†P¦6†V6¶W"6ö×&W2F†R–æFW‚†VÇW"æB–ç2F†RF—7F6‚F‡&÷Vv‚F†P¦F—&V7B&WÇ’âF†R&ööb77VÖW2F†R7WÆ–VBg&ÖRfÆw2æB66—G§FòW6‚â—B7F÷2&Vf÷&RFVÆVvFVBÆöö·W2æBgVæ7F–öâÖæÖRVW&–W2à ¥F†R†÷7B†öö²ÖöFVÂ–âF†R6ÖRf–ÆR&÷fW27–æ6‡&öæ—¦F–öâgFW ¦â’&WVW7Bf÷"–æFWVæFVçBg&ÖR6Æ÷G2â6†ævVB’fÇVW2F¶R&–÷&—G’À¦÷F†W'v—6R6†ævW2F‡&÷Vv‚FV'VvvW"Æö6Ç2&÷vFR&6²FòF†R’à¥F†R6öÖÖöâ&Vf—‚w&VW2Âç’7Vff—‚÷WG6–FRF†R6†÷'FW"f–Wr7F—0§Væ6†ævVBæB6V6öæB7–æ6‡&öæ—¦F–öâ&W6W'fW2F†R&W7VÇBâF†P¦6†V6¶W"wV&G2F†R'VçF–ÖR6GW&RæB7–æ6‡&öæ—¦F–öâW†6W'Bæ@§F†R&WVW7B&÷VæF'’â&W&W6VçFF–öâ–FVçF—F–W2&R–çWG2âF†—0¦FöW2æ÷B&÷fRÆ–2g&VVFöÒ÷"÷væW'6†—öbW‡FW&æÂ7G&–æw2à ¥F†R¶FV'Vr÷F–öâfÆ–FF÷%Ò†–æfõö÷F–öç2ç'2’66WG2W†7FÇ’F†P¤ÇVRãRFV'VrævWF–æföfÆw2F‡&÷Vv‚F†Rf—'7BåTÂæB&÷fW2F†P¦66WFVBW‡FVçB—2Væ—VRâF†R6†V6¶W"6ö×&W2—G2W†V7WF&ÆRÆö÷ §v—F‚'W7BæBwV&G2fÆ–FF–öâ÷&FW"âF†R÷F–öç2G—RæBÆVF–æp¦æ&R6†V6¶VB&Vf÷&Rg&ÖRÆöö·WââVæ¶æ÷vâfÆr—2&V¦V7FVBöæÇ¦f÷"Æ—fRg&ÖR÷"gVæ7F–öââFW7G2öÇVöFV'VrÖ÷F–öç2æÇV6ö×&W0¦W'&÷"&wVÖVçB÷6—F–öç2Â–çfÆ–B'—FW2æB–æFW‚æ'&÷v–ærv–ç7B2à ¥F†RFV'VrFV6Æ&F–öâ66â7F÷2BF†Rf—'7BÆö6Â7F'F–ærgFW §F†R&WVW7FVB2â7F—fU÷&Vf—†&÷fW2F†B7WFöfbæB&W6W'fW0¦WfW'’&V6VF–ær&V6÷&Bv—F†÷WB77VÖ–ær6÷'FVBFV'VrÖWFFFà¦–æ7F—fUöæÖVF†Vâ6VÆV7G2F†R&WVW7FVBÆ—fRæÖRB2¦W&òà¥'Vææ–ær&Vv—7FW"g&ÖW2W6RF†R6ÖR7WFöfb&Vf÷&RÖFW&–Æ—¦F–öà¦æB6Æ÷B6VÆV7F–öââF†R6÷W&6R6†V6¶W"–ç2F†R6†&VB—FW&F÷ ¦–âF†RFV'VvvW"Â6Æ÷6W"Â7–Ö&öÂæB7W7VæFVBÖg&ÖRF‡2à ¥µF†RFV'Vr–æFW‚Væ—EÒ†FV'Vuö–æF–6W2ç'2’fW&–f–W2F†R'VçF–ÖRæ'&÷v–æp¦öbç’ÇV–çFVvW"FòF†R6–væVBÆ÷r3"&—G2&Vf÷&R7F6²Æöö·Wà¥F†R&—B×fV7F÷"&ööbF—7F–æwV—6†W2æVvF—fRf&&r÷6—F–öç2g&öÐ§÷6—F—fRÆö6ÂÂWfÇVRæBW6W&FF–æF–6W2âF†R6†V6¶W"wV&G2F†W6P¦6öçfW'6–öâ6—FW2æBF†R7F6²ÆWfVÇ2f÷"vWF–æfòÂvWFÆö6Âæ@§6WFÆö6ÂâF†—277VÖW2ÇVw23"Ö&—B2–çB6öçfW'6–öâöâ7W÷'FVB†÷7G2à¥F†R6öçfW'6–öâ&ööbFöW2æ÷BW7F&Æ—6‚v†–6‚7F6²g&ÖR—27F—fRà ¤f÷"6VÆV7FVB&Vv—7FW"g&ÖRF†RÖFW&–Æ—¦F–öâÖöFVÂf–ÇFW'2F†P¦FV'VrVçG&–W2BF†R7W'&VçB2Â—'2F†VÒ–â÷&FW"v—F‚&Vv—7FW ¦FG&W76W2æBW‡FVæG2F†VÒv—F‚FV×÷&'’Æ&VÇ2â—BFW&—fW2F†P§f—6–&ÆR6÷VçB2F†RÆ&vW"öbF†R7F—fR6÷VçBæBF†RFV×÷&'¦Æ–Ö—BÂ6VB'’F†RçVÖ&W"öb&Vv—7FW'2âÆöö·WgFW"æ'&÷v–æp§6VÆV7G2F†R6÷'&W7öæF–ær&Vv—7FW"f÷"÷6—F—fRf—6–&ÆR–æFW‚÷ §F†R6÷'&W7öæF–ærW‡G&6Æ÷Bf÷"â–â×&ævRæVvF—fR–æFW‚â¦W&ð¦æB÷WBÖöb×&ævR÷6—F–öç26VÆV7BæöæRâf&&w2&R7WÆ–VBgFW §f—6–&–Æ—G’f–ÇFW&–ærâF†R6†V6¶W"wV&G2F†RÖFW&–Æ—¦F–öâæ@¦66W726öFRâ7G&–ærFV6öF–æræB×WFF–öâöb6†&VB6VÆÇ2&R÷WG6–FP§F†—2&ö¦V7F–öâà ¤†–FFVâ×f&&r6ÆÆVRÖ÷fW2—G2gVæ7F–öâæBf—†VB&wVÖVçG27@§F†RW‡G&2â&W–öæBF†R6ÆÆW"w2÷&F–æ'’6Æ÷G2Â†–FFVåööfg6WFæ@¦&VÆö6FVE÷6Æ÷F&÷fRF†R7Æ—B–çFò÷&–v–æÂgVæ7F–öâÂ6ÆV&V@§&ÖWFW'2æBW‡G&2Â–æ6ÇVF–ærF†RWW"7WFöfbâ&VÆö6FVEöÆ–6 §6†÷w2F†B÷6—F—fR÷6—F–öâ–âF†RW‡G&&Vv–öâæBF†RÖF6†–æp¦æVvF—fR6ÆÆVR÷6—F–öâ&W6öÇfRFòF†R6ÖR6Æ÷Bâ6ÆÆW%öÆ–6 ¦6ö×WFW2F†R6ÆÆW"&÷VæF'’g&öÒ7F—fRFV6Æ&F–öç2æB&Vv—7FW'0¦gFW"6†ö÷6–ærF†R7F—fR÷"6fVB7F6²âv—F‚F¦6VçBÆ–æ¶VBÆWfVÇ2À¦—B&÷fW2F†B÷&F–æ'’Æöö·WÖ—76W2Âv†–ÆRF†R&VÆö6FVB7Vff—€§6VÆV7G2W†7FÇ’F†RæVvF—fR6ÆÆVRFG&W72âw&—FUö6ÆÆW%öW‡G& §6†÷w2F†B÷6—F—fRw&—FR6†ævW2öæÇ’F†BFG&W72âF†—277VÖW0§F†R7WÆ–VB&Vv—7FW"Æ–Ö—BÂf—†VB6÷VçBæB&Vf—‚–FVçF—F–W2âF†R'W7B–×ÆVÖVçFF–öà¦ÖFW&–Æ—¦W2F†RF—66&FVB&Vf—‚öæÇ’öâw&—FRæBG&6W2—G2VF—FV@§fÇVW2f÷"7F—fRæB7W7VæFVB7F6·2âF†Rf&&r×&WÆ6Rf—‡GW&P¦6†V6·2VF—G2–â&÷F‚F—&V7F–öç27&÷726öÆÆV7F–öâæB&W7V×F–öâà ¤BÆWfVÂ¦W&ò–âF†RFV'VrÆ–'&'’w2÷vâF‡&VBÂF†R&wVÖVçBf–Wp¦–æ6ÇVFW2F†RW‡Æ–6—BF‡&VBv†Vâ&W6VçBâF†R6†V6¶VBFV×÷&'– ¦†VÇW"æB7W'&VçFÖöFVÂ&÷fRF†B&VG2&V6‚ÆÂ÷&–v–æÂ&wVÖVç@§6Æ÷G2v†–ÆRw&—FW26VRBÖ÷7BF†R÷F–öæÂF‡&VBÂÆWfVÂÂ÷6—F–öà¦æB&WÆ6VÖVçBâF†R6ÆÂw2÷vâFV×÷&'’6Æ÷G2W‡—&Röâ&WGW&âà¥F†R†÷7B’'—76W2F†—2Æ–'&'’×7V6–f–2f–Wrâ7W7VæFVB†÷7@¦6ÆÆ&6·2W6RF†V—"7GVÂ’7F6²à ¥F†R&W6öÇfV&ö¦V7F–öâ6VÆV7G2F†R7W'&VçB÷"6fVB&Vv—7FW"7F6²À¦6†V6·2F†R6–væVBÆWfVÂv–ç7B—G2FWF‚Â6÷VçG2g&öÒF†RF÷Âæ@¦f–ÇFW'2W‡G&6Æ÷G2'’F†R&÷F÷G—Rw2†–FFVâ×f&&r&—Bâ—B6ö×÷6W0§F†—2v—F‚ÖFW&–Æ—¦F–öâæB÷6—F–öâ6VÆV7F–öââÖ—76–ærg&ÖRæ@¦Ö—76–ærÆö6Â&VÖ–âF—7F–æ7BâVæFW"F†RfÆ–BÖFG&W726öæF—F–öâÀ¦&WÆ6VWFFW2W†7FÇ’F†R6VÆV7FVB†V6VÆÂâ÷F†W"FG&W76W2&P§Væ6†ævVBæBWfW'’Æ–26VW2F†R&WÆ6VÖVçBââ–çFVw&F–öâ66P¦×WFFW27W7VæFVB6÷&÷WF–æRw2&ÖWFW"æBf&&rÂ6†V6·26Æ÷7W&P§F†B6GW&VBF†R&ÖWFW"ÂæB&W7VÖW2F†R6÷&÷WF–æRâF†—277VÖW0§F†RGvòg&ÖR6WVVæ6W2æBF†V—"6fVB72&R7WÆ–VB6÷'&V7FÇ’à ¥F†RfÆ–FF–öâÖöFVÂfW&–f–W2W'&÷"&V6VFVæ6RgFW"&ö¦V7F–ærF†P¦–çFVvW"6öçfW'6–öç2âvWFÆö6Â6†V6·2F†R÷6—F–öâf—'7BæB66WG2¦gVæ7F–öâ–ç7FVBöbÆWfVÂâ6WFÆö6Â6†V6·2&÷F‚–çFVvW'2–â&wVÖVç@¦÷&FW"æBfÆ–FFW2F†R7F6²ÆWfVÂ&Vf÷&R&V¦V7F–ærÖ—76–æp§&WÆ6VÖVçBâ&wVÖVçBçVÖ&W'266÷VçBf÷"âW‡Æ–6—BF‡&VBâ7G&–æp¦f÷&ÖGF–ær&VÖ–ç26÷fW&VB'’ÇVF–ffW&VçF–Â66W2à ¥F†R6†V6¶VBWfÇVU÷&WÆ6VÖVçF†VÇW"&WV—&W2F†—&B&wVÖVç@¦æB6VÆV7G2F†R7GVÂF÷öbF†R7F6²ÂWfVâv—F‚FF—F–öæÀ¦&wVÖVçG2âF†R6WGWÖöFVÂfW&–f–W2F†R÷&FW"öbF†RÖ—76–ær×fÇVRÀ¦–çFVvW"æBgVæ7F–öâ6†V6·2ÂföÆÆ÷vVB'’6–væVB–æFW‚6VÆV7F–öâà¤v—fVâfÆ–B6Æ÷7W&RFG&W76W2ÂF†R6VÆV7FVB6VÆÂ&V6V—fW2F†RÆ7@¦&wVÖVçBæBWfW'’÷F†W"FG&W727F—2Væ6†ævVBâ'6VçBWfÇVW0¦æB&wVÖVçBW'&÷'2&W6W'fRF†R†VâWfÇVRæÖRÆöö·Wæ@¦6Æ÷7W&R&W6öÇWF–öâ&VÖ–â÷WG6–FRF†—2&ö¦V7F–öâà ¥´7F—fRWfÇVR¦ö–ç5Ò†g&vÖVçG2öFV'Vuö¦ö–âç'2’&W6öÇfRF†R6÷W&6P¦FG&W72&Vf÷&R6†æv–ærF†RFW7F–æF–öâÂ–æ6ÇVF–ær¦ö–âv—F†–âöæP¦6Æ÷7W&Râ÷F†W"÷væW"&÷w27F’–çF7BââW†—7F–ærg&ÖRö'6W'fW2F†P¦¦ö–æVB6VÆÂÂv†–ÆRF—7F–æ7BÆW†–6Â6†F÷r&WF–ç2—G2÷vâFG&W72à¥F†—277VÖW2fÆ–B÷væW"æB6VÆÂ–æF–6W2æB6öç6—7FVçB–æ—F–À¦÷fW'&–FRF&ÆRâF†R6†V6¶VBF—&V7Eö6GW&W66VÆV7F÷"¶VW2F—&V7@¦6GW&W2f÷"Væ÷væVBg&ÖW2â÷væVBg&ÖW2G&6RF†R6æöæ–6Â6Æ÷7W&P¦–ç7FVBâv—fVâ—G27W'&VçB6GW&RÆ—7BÂFWF6†VBFG&W72'6Vç@¦g&öÒF†BÆ—7B6öçG&–'WFW2&ö÷BöæÇ’F‡&÷Vv‚â–æFWVæFVçB&–æF–ærà¥6÷W&6R6†V6·2wV&BF†RÆW†–6Â÷fW'&–FRæB÷væW"×&ö÷BF‡2âF†P¦ÖöFVÂFöW2æ÷BW7F&Æ—6‚÷væW"76–væÖVçB÷"†Vw&‚G&fW'6Âà¤–çFVw&F–öâ66W26÷fW"76–væÖVçG2v†÷6R&–v‡B6–FR¦ö–ç2F†RF&vWBÀ¦æW7FVB6GW&W2Â7W7VæFVB6ÆÇ2ÂÖ–âVçf—&öæÖVçG2æB6öÆÆV7F–öà¦öbf÷&ÖW"fÇVW2¶WBöæÇ’–âvV²F&ÆRâF†R¦ö–å÷F†Vå÷6WGW ¦6ö×÷6—F–öâ6†V6·2F†B7V'6WVVçBw&—FRf–F†R¦ö–æVBFW7F–æF–öà§WFFW2W†7FÇ’F†R6÷W&6RFG&W72ÂWfVâv†Vâ&÷F‚–æF–6W2&R–âöæP¦6Æ÷7W&RâF—7F–æ7B÷&–v–æÂFW7F–æF–öâ6VÆÂ&VÖ–ç2Væ6†ævVBà ¢222&WVFVBWfÇVR¦ö–ç2æB÷væW"&WW6P ¥¶¦ö–æVBç'5Ò†¦ö–æVBç'2’6ö×&W2g&ÖR6æ6†÷G2v—F‚6æöæ–6ÂÖ ¦g&öÒgVæ7F–öâ–FVçF—G’Fò6VÆÂ–FVçF—F–W2â7'6R÷fW'&–FR×W7@¦ÖF6‚—G2÷væW"w27W'&VçB&÷râV6‚7F—fR÷"7W7VæFVBg&ÖR×W7@§&W6öÇfRF†B6ÖR&÷râ¦ö–â&VG2F†R÷&–v–æÂ6÷W&6R6VÆÂ&Vf÷&P§&WÆ6–ærF†RFW7F–æF–öâÂ–æ6ÇVF–ærf÷"Gvò–æF–6W2öböæR6Æ÷7W&Rà¥F†R&ööb&W6W'fW2F†—2&VÆF–öâ÷fW"&&—G&'’f–æ—FRG&6W2ö`¦¦ö–ç2Âg&ÖRVçG'’æB&VÖ÷fÂÂæB&V7–6Æ–ærgFW"F†RÆ7Bg&ÖP¦†2vöæRâ&WW6R6ÆV'2F†R&Wf–÷W2÷fW'&–FRWfVâ–bF†RæWrgVæ7F–öà¦†2F–ffW&VçB&—G’âF†—277VÖW26ö×ÆWFRÆ—fRÖg&ÖR–çfVçF÷'’æ@¦6÷'&V7B&ö÷BF—66÷fW'’â—BÖöFVÇ2–FVçF—G’Âæ÷BF†R–ÆöBöb6VÆÀ¦÷"F†R6öæ7&WFR6öÆÆV7F÷"à ¥F†R6†V6¶VBÆ—fU÷WfÇVW6&öG’&ö¦V7G2F†R'W7B†6‚ÖöçFòF†—0§6ÖR&W6öÇWF–öâgVæ7F–öââF†R&ö¦V7F–öâÖ2V6‚6†&VB6VÆÂFò—G0¦ÆÆö6F–öâ–FVçF—G’ââV×G’ÖÂâ÷væW&ÆW72g&ÖRæBÖ—76–æp¦÷væW"VçG'’ÆÂ&WF–âF†R÷&–v–æÂ6WVVæ6Râ&W6VçB&÷r6VÆV7G0§F†R7W'&VçB6WVVæ6RWfVâv†Vâ—B—2V×G’â6÷W&6R6†V6·2Ç6ò–à§F†R&Vv—7FW"÷W&æBW6VBBF†Rf÷W"–æFW†VB66W726—FW2âF†P§&ö¦V7F–öâ77VÖW2fÆ–B6†&VB6VÆÂ–FVçF—F–W2æB†6‚ÖÖ–çf&–çG2à ¥F†RV&Æ–6F–öâ&ööb&VÆFW2F†R6öæ7&WFR†6‚Ö–ç6W'F–öâæ@§&VÖ÷fÂFòF†RÖöFVÂw2÷fW'&–FRWFFW2âv—fVâ6†V6¶VB–æF–6W2ÂF†P§6÷W&6R–FVçF—G’BF†RFW7F–æF–öâæB&W6W'fF–öâöbF†R&VÖ–æ–æp¦6VÆÇ2ÂF†R&ööb6öææV7G2F†RæWr&÷rFòF†R6æöæ–6Â†VæBÆÀ¦W†—7F–ærg&ÖW2âF†R6†V6¶W"wV&G2F†RGvò&6¶VæBw&—FW2æBF†V— §V&Æ–6F–öâ÷&FW"â&W6öÇf–æræÖW2Â6ö×–Æ–ærÆW†–6Âg&ÖW2æ@¦6÷’Ööâ×w&—FRÆÆö6F–öâ7F–ÆÂ7WÇ’F†R&÷r&VÖ—6W2à ¢222Æ–æR—FW&F÷"66—G ¥¶Æ–æUöf–VÆG2ç'5Ò†Æ–æUöf–VÆG2ç'2’6†V6·2WfW'’6–væVB3"Ö&—BvVæW&F÷ ¦6÷VçBgFW"2–çFVvW"6öçfW'6–öââæöç÷6—F—fR6÷VçG26VÆV7BFVfVÇ@¦Æ–æRâF†R6öçG&öÂ&wVÖVçBÂf÷&ÖG2Â&W7VÇG2Â&—fFRgVæ7F–öâ÷6—F–öà¦æBÖ–æ–×VÒ7F6²&W6W'fR×W7Bf—BF†R'6öÇWFRÇV7F6²Æ–Ö—BâF†—0¦'6öÇWFR&÷VæB&V6VFW2GvòÆ–çW‚†÷7B&W6W'fF–öç2âF†R6ö×÷6—F–öà¦–â¶†÷7E÷7F6²ç'5Ò††÷7E÷7F6²ç'2’–æ6ÇVFW2F†R&V6÷&FVB6ÆÆW"&Vf—‚à¤—B6†V6·2&÷F‚&WVW7G2VæFW"&&—G&'’ÆÆö6F÷"÷WF6öÖW2Â77VÖ–ærF†P¦6Æ–VçB&W÷'G2F†R&WVW7FVB66—G’öâw&÷wF‚æB&WF–ç2F†RöÆ@¦66—G’öâ&V¦V7F–öââF†R6†V6²FöW2æ÷B&÷fRF†R&V6÷&FVB&Vf—€¦66÷VçG2f÷"WfW'’–çFW'fVæ–ærÇV7F—fF–öââF†R2f—‡GW&RFVæ–W2V6€¦w&÷wF‚6W&FVÇ’öâg&W6‚6÷&÷WF–æRæB6†V6·2F†R–çWB÷6—F–öâà¤Ö—76–ærf÷&ÖB&V6öÖW2æ–ÂæBf–Ç2öæÇ’v†Vâ&VBâF†R†÷7BFW7@¦6†V6·2F†R6öç7VÖVB'—FRæB7V'6WVVçBTôb–æFWVæFVçFÇ’à ¢222Ö–âF‡&VB66÷VçF–æp ¥¶†÷7E÷7v—F6‚ç'5Ò††÷7E÷7v—F6‚ç'2’&÷fW2F†R6†V6¶VBFW7Eö6÷VçF ¦ÖWF†öB&WGW&ç2F†R6&F–æÆ—G’öbF†R7FFR¶W—2FövWF†W"v—F‚F‡&V@§¦W&òâ&VÖ÷f–ærF†RöæRÖ–â6Æ÷Bg&öÒF†BF÷FÂv—fW2F†RçVÖ&W"ö`¦F—7F–æ7B6†–ÆB¶W—2Â–æ6ÇVF–ærv†VâF—&V7B&W7VÖR÷"&W6WB†2Ç&VG¦–ç6W'FVBF†RÖ–â&V6÷&BâF†R&ööb77VÖW2fÆ–B7FFRÖv—F‚fWvW §F†âW6—¦S£¤Ô†VçG&–W2âF†R6†V6¶VB†5÷F‡&VF ¦ÖWF†öBFW7G2ÖVÖ&W'6†—–âF†R6ÖRVæ–öââf÷"ç’—FW&F–öâ÷&FW"ö`§7F6²÷fW'&–FW2Â–çfVçF÷'–FW&—fW2F†R6†–ÆB6÷VçBæBW"×&÷p§&W6Væ6RfÆw2&WV—&VB'’F†R¶†÷7B7F6²6Vç7W5Ò††÷7E÷7F6²ç'2’à¥Væ—VVæW72öb÷fW'&–FR¶W—2æB'—FRÆ–Ö—G2&VÖ–â6Vç7W2&V6öæF—F–öç2à¥F†R7G&–ærÆö÷6†÷'F7WB7F–ÆÂ&V¦V7G2WfW'’æöæV×G’7FFRÖà ¤–âF†RÅcB2f—‡GW&RÖ–å÷F‡&VEö6÷VçG6Âf—'7BV×G’6ÆÂFG0£cB'—FW2öb6fVB6ÆÂ–æf÷&ÖF–öââ&W6WB&VGV6W2F†R7F6²'£3B'—FW2öâV—F†W"g&W6‚÷"&Wf–÷W6Ç’&W7VÖVBF‡&VBâ&WVFV@§&W6WG2&W6W'fRF†RF÷FÂâF†R6†–ÆB66RÇ6ò6†V6·2—G2÷vâ“3bÖ'—FP¦–æ—F–Â6†&vRà ¢2226÷&÷WF–æRFV'Vr7FFR†æFöf` ¥¶†÷7E÷7v—F6‚ç'5Ò††÷7E÷7v—F6‚ç'2’6†V6·2F†R&öF–W2öbVçFW&Â7v—F6† ¦æBÆVfVâ—B&ö¦V7G2F†R&VÖ–æ–ærFV'Vrf–VÆG2Fòâ÷VR–Æö@¦æBF†RFVfVÇBFV'Vr7FFRFòFö¶Vâ¦W&òv—F‚6ÆV"&¶VBfÆrà¥F†R6†V6¶W"wV&G2F†RFVfVÇBFW&—fF–öâæBæ÷&ÖÆ—¦W2F†RGWÆP¦FW7G'V7GW&–æræBF†RFVfVÇBW‡&W76–öââF‡&VRÖVÓ£§&WÆ6V6ÆÇ0¦&R6†V6¶VBf–vVæW&–27v&WGW&æ–ærF†RF—7Æ6VBfÇVRà¥7v—F6†–ærFòF—7F–æ7B6†–Æ@§V&Æ—6†W2F†R6ÆÆW"æB—G27W'&VçB––VÆB&'&–W"ÂÆöG2F†R6†–ÆBw0§&¶VB&÷r÷"FVfVÇBæB&VÖ÷fW2F†B&÷râgFW"6†–ÆB6ÆÂ÷"§&VVçG&çBVF—BöbF†R6ÆÆW"ÂF†R÷&–v–æÂF‡&VBæB—G2öÆBfÆr&P§&W7F÷&VBv†–ÆRF†RVF—B7W'f—fW2âF—&V7BVçG'’öâF†R6ÖRF‡&VB¶VW0§F†R7F—fR–ÆöBâF†R&÷VæBG&—277VÖRfÆ–B†6‚Öv—F‚æð§&¶VB&÷rf÷"F†R7F—fR6ÆÆW"æBæòVF—G2÷WG6–FRF†R6VÆV7FVB&÷rà¥F†R6†V6¶VB—5÷––VÆF&ÆV&VF–6FRFW7G2v†WF†W"F†RÖ–â&6R†0¦&VVâ–æ—F–Æ—¦VBÂv†WF†W"F†R7W'&VçBg&ÖRW&Ö—G2––VÆF–ærÂæBv†–6€¦&'&–W"æöâÖ7W'&VçB6ÆÆW"&¶VBâVW'•÷&VçF6ö×÷6W2F†BÆöö·W §v—F‚VçG'’æB&WGW&âf÷"ç’6ÆÆW"æB6†–ÆBFWF‡2âF†R6†–ÆB6ææ÷@¦6†ævRF†Rç7vW"'’6†æv–ær—G2÷vâFWF‚âVW'•öF—&V7FW7F&Æ—6†W0§F†BF—&V7B&W7VÖR6öç7VÇG2F†R7F—fRFWF‚–ç7FVBöb&–÷"&¶V@¦fÆrâF†R–æ6öÖ–ærFWF‚æB6ÆÆ&6²––VÆBöÆ–7’&VÖ–â–çWG2à¥F†R&¶VEö6ÆÆW%÷––VÆFf—‡GW&R&VVçFW'2&¶VB6ÆÆW"v—F‚Æ–à¤26ÆÂÂ–ç7FÆÇ26÷VçB†öö²æB6†V6·2&÷F‚F‡&VB&'&–W'2ÂF†R†öö°¦–FVçF—G’æB—G2W&–öBgFW"æ÷&ÖÂæBf–ÆVB&WGW&ç2à ¢222†÷7B6÷&÷WF–æR7FGW0 ¥¶†÷7E÷7FGW2ç'5Ò††÷7E÷7FGW2ç'2’6†V6·2F†R&öG’öb†÷7EöÇV÷7FGW6 ¦v–ç7BF†RFV6—6–öâ÷&FW"–âÇVRãRãw2W‡7FGW6âF†R7W'&Vç@§F‡&VBF¶W2&V6VFVæ6R÷fW"––VÆBæBf–ÇW&Râf÷"†VÇF‡’VW"À¦Æ—fR7F—fF–öâF¶W2&V6VFVæ6R÷fW"VæF–ærVçG'’÷"æöæV×G§V&Æ–27F6²âF†R&ö¦V7F–öâW6W2öæÇ’F†R&W6Væ6RöbF†W6RfÇVW2À¦77VÖ–ærF†R7FFRÂFV'Vrg&ÖRæBV&Æ–27F6²Ö2&R7W'&VçBà¥F†R&ööbFöW2æ÷BW7F&Æ—6‚F†BWfW'’†÷7B÷W&F–öâÖ–çF–ç2F†VÒà ¢222&VVçG&çB’6ÆÇ2&WGvVVâF‡&VG0 ¥¶†÷7E÷F‡&VG2ç'5Ò††÷7E÷F‡&VG2ç'2’ÖöFVÇ2F†RfÇVR×7F6²W†6†ævW2–à¦†÷7E÷'VæâF—&V7B6ÆÂÖ÷fW2F†R6ÆÆW"w2f—6–&ÆRfÇVW2–çFò—G0§F‡&VB&÷râ6†–ÆB6â&VVçFW"F†R&VçBæB&WÆ6RF†W6RfÇVW2à¥F†RÖöFVÂföÆÆ÷w2&÷F‚G&ç6fW'2Â–æ6ÇVF–ærF†R6fVB&6¶–ær&÷rÂæ@¦ÆÆ÷w2&&—G&'’&W7VÇBæBW'&÷"6öçFVçG2â—BW6W2F—7F–æ7BF‡&VB”G0¦æB&ö¦V7G2Ö—76–ær&÷w2FòV×G’fV7F÷'2âF†R6†V6¶W"–ç2&÷F€¦W†6†ævR6—FW2âF†RÖöFVÂ77VÖW2æ÷&ÖÂG&ç7÷'BæB6ö×ÆWFVB7v2à¥F†R&¶VBÖg&ÖR&ö¦V7F–öâföÆÆ÷w2F†R7FGW2æBWfÇVR–FVçF—F–W0§F‡&÷Vv‚æW7FVB&WGW&âv—F‚V—F†W"&÷'&÷vVB÷"g&W6‚F&vWBâ—@¦77VÖW2F†R7F—fR6ÆÆW"†2æò&¶VB&÷râ6†&VB6VÆÇ2&RÖöFVÆV@¦'’FG&W72Â–æ6ÇVF–ærÆ–6VB÷6—F–öç2â6W&FRÖ&¶W"&ö¦V7F–öà¦6†V6·2&W7F÷&F–öâöb&÷F‚'6VçBæB&W6VçB6fVB&÷w2âF†W6RÖöFVÇ0¦Fòæ÷BW7F&Æ—6‚fÆ–F—G’öbF†RÖ&¶W'2Â'W7B&÷'&÷rÆ–fWF–ÖW2Â†öö°¦FVÆ—fW'’÷"&ö÷F–ærâ2F–ffW&VçF–ÂFW7G2W†W&6—6RF†W6R7F6²VF—G2À¦6öÆÆV7F–öâÂF†RW'&÷"&WGW&âÂæBWFFW2Fò&VçBw26GW&VB6VÆÂà ¢22–æFW†VB76–væÖVçB6öæfÆ–7G0 ¤f÷"f—†VB&W7VÇBÆ—7G2Âf—†VE÷fÇVV6ö×&W2F†R6÷W&6RÖÆ–æ¶V@¦f&&u÷v–GF†æBF§W7FVEö&—G–¶W&æVÇ2âWFò#SBFW7F–æF–öç2À§F†RöæRÖ&6VB6÷VçBf—G2F†R4ÄÂ÷"d$$r÷W&æBÂ–æ6ÇVF–ær¦F—66&FVB7Vff—‚â6öÖÖ—E÷7Vff—†6†V6·2&&—G&'’Æ–6W2æB÷76–&ÆP¦–çFW''WFVB&WfW'6R7F÷&RÆö÷âf÷"ç’6VÆV7FVBFW7F–æF–öâF†Rf—'7@¦ÖF6†–ær–æFW‚–âF†R6ö×ÆWFVB7Vff—‚v–ç2Â÷"—G2÷&–v–æÂfÇVP§7W'f—fW2âF†RÖöFVÂ77VÖW2WfÇVFVB66Æ"&Vf—†W2ÂF–Â&W7VÇG0¦æB&W6öÇfVBF&vWG2â—BG&VG2æ–Â2¦W&òæBW†6ÇVFW26ÆÆ&6°§w&—FW2Fò÷F†W"Æö6F–öç2â6÷W&6RwV&G26†V6²F†R76–væÖVçBÆö÷0¦æBæ–Âf–ÆÂâF†R&Vw&W76–öâf—‡GW&R6÷fW'2×WF&ÆRV&Æ–W"&W7VÇG2À§vV²6öÆÆV7F–öâÂ&VçF†W6—¦VB6ÆÇ2æBf–Æ–ær6WGFW'2à ¦VF—FVE÷7F÷&V&ö¦V7G2öæR6WGFW"VF—BöçFòç’F§W7FVB$…26Æ÷Bà¥F†R6÷–VB&wVÖVçBöbF†R7W'&VçB6WGFW"—2VæffV7FVBâöæÇ’âV&Æ–W ¦–æFW‚6â7F–ÆÂö'6W'fRF†R6†ævRâwV&G26†V6²÷W&æB7Fv–ær7&÷70§F†R6ÆÆ&6²æBF†R&Vv—7FW"f–Wrf÷"4UB–ç7G'V7F–öç2âF†—2ÖöFVÀ¦77VÖW2&W6öÇfVB6Æ÷BçVÖ&W"â7FvVEöÆ–6W6W2F†R&öGV7F–öà¦W6…÷VæF–æv&öG’æB6†V6·2F†B6öæfÆ–7F–ær÷W&æG2&VfW'&–ærFòöæP§FV×÷&'’6VRF†R6ÖRWFFRgFW"â&&—G&'’æW7FVB7Vff—‚—2&VÖ÷fVBà¤&÷F‚F†R7F—fRFWF‚æBF†RV&Æ–W"&Vf—‚&R&W6W'fVBâwV&G26÷fW ¦6ÆÂÖ÷væVB¶W’÷6—F–öç2æB&VÆö6F&ÆR6–×ÆR¶W—2â&&—G&'’FV'VvvW ¦Æ–÷WG2æBF†R÷&FW&–æröb6ö×ÆW‚W‡&W76–öâFV×÷&&–W2&R÷WG6–FP§F†R&ööbà ¥F†RFV6Æ&F–öâ&ö¦V7F–öâ–â¶76–væÖVçBç'5Ò†76–væÖVçBç'2’F—7F–æwV—6†W0§F†R&V6V—fW"&Vf÷&R–æ—F–Æ—¦F–öâÂF†RöæR6†V6¶VBgFW"F†R$…2æ@§F†RöæR6VÆV7FVBgFW"7V66W76gVÂÆöö·WâF†W6R–FVçF—F–W2Ö¦F–ffW"GVRFò6ÆÆ&6·2âF†R6÷W&6RÖÆ–æ¶VB6fUöVçf—&öæÖVçFFV6—6–öà¦¶VW2F†R–æ—F–Â&V6V—fW"f÷"6GW&VB¶W—2ÆöævW"F†âC'—FW0¦÷"÷WG6–FRF†Rf—'7B#Sb6öç7FçG2â66†VE÷&V6V—fW&&ö¦V7G2V6€¦Æ—FW&ÂFò—G2–FVçF—G’æB6†V6·2F†B7V'6WVVçBÆ–6W26ææ÷B6†–g@§F†Rf—'7BÖF6†–ær–æFW‚7&÷72F†R4UED%UF‡&W6†öÆBâÆö6Â&V6V—fW'0§&VÖ–âÆ—fRBWfW'’–æFW‚â6÷W&6R6†V6·2wV&BööÂ6öç7G'V7F–öâÂÆöö·WÀ¦g&W6‚–æFW†VB&VG2æB7V'6WVVçB7F÷&W2âF†R&ö¦V7F–öâ77VÖW2§7V66W76gVÆÇ’Æ÷vW&VB&öG’ÂFö¶Vâ6÷VçB&÷VæF–ær—G2F—7F–æ7B6öç7FçG2À¦æB6÷'&V7BWVÆ—G’f÷"'—FR¶W—2âF†RÖöFVÂG&VG2V6‚6ÆÆ&6²&W7VÇ@¦2â–çWBâ6ÖRÖÆ–æR6–&Æ–æw2æB&WVFVB6Æ÷7W&R7&VF–öâW†W&6—6RF†P§7FFVÖVçB×fV7F÷"–FVçF—G’W6VB'’F†R6÷W&6R66†Rà ¦vÆö&Å÷7F'F6†V6·2&WfW'6R6VÆV7F–öâöbFV6Æ&F–öâFW7F–æF–öà¦g&öÒ—G26fVB&Vf—‚âFV6Æ&F–öå÷6Æ÷G6&÷fW2F†Rg&W6‚Æöö·WW6W0§67&F6‚76R&÷fRÆÂ7F–ÆÂ×VæF–ærfÇVW2Â–æ6ÇVF–ær6GW&VBv–FP¦¶W’v—F‚Gvò67&F6‚6Æ÷G2â—B77VÖW2F†R6ö×WFVBv–GF‡2æB7Vff–6–Vç@§&ööÒf÷"F†R&Vv—7FW"Æ—7BÂæBFöW2æ÷BÖöFVÂ7&R7F6²6öçFVçG2à¥&Vw&W76–öâ66W2VF—B6fVB&V6V—fW"æB¶W’–âF†R–æ—F–Æ—¦W"æ@¦VæF–ærfÇVRg&öÒ&÷F‚Æöö·WæB6WGFW"6ÆÆ&6·2à ¦–çFVvW%ö¶W–6†V6·2F†RW†7B6–væVB&ævRæB–æFW‚W6VB'’4UD’æ@¤tUD’âwV&G26†V6²F†R6÷W&6R&Vv—7FW"&ö¦V7F–öâæB6öç7G'V7F÷"Æ÷vW&–ærà¥F†R&ööbF¶W2F†RÇ&VG’ÖföÆFVB–çFVvW"2–çWBâ&Vw&W76–öâ&WF–ç0¦6W&FRFV×÷&'’f÷"çVÖW&–6ÆÇ’WVÂfÆöF–ær×ö–çB¶W’à ¦F—&V7E÷7Vff—†6†V6·2F†B6†–âöbÆöv–6Â¶W’÷W&æG26â&WW6P¦—G2f–æÂ&Vv—7FW"W†7FÇ’v†VâWfW'’&V6VF–ær¶æ÷vâ&VF–6FR6VÆV7G0¦—G2&–v‡B÷W&æBâVæ¶æ÷vâ&VF–6FW26öç6W'fF—fVÇ’7F÷F†R÷F–Ö—¦F–öâà¥F†R&ööb77VÖW2F†RG'WF‚6Æ76–f–6F–öâöbV6‚W&R&Vf—‚âwV&G0¦Æ–æ²F†R¶W’6Æ76–f–W"Fò&÷F‚–çFW'&WFW'2â&Vw&W76–öâ66W2–ç7V7@§F†RVÖ—GFVB7F÷&W2æB6†V6²F†B6†æv–ærÆ—fR¶W’6â&VÆV6R—G0¦öÆBfÇVR&Vf÷&R6öÆÆV7F–öâà ¥µF†R76–væÖVçBÖöFVÅÒ†76–væÖVçBç'2’fW&–f–W2F†R&öGV7F–öà¦76–væÖVçEö6öæfÆ–7FFV6—6–öââ—B&ö¦V7G2Æö6Â6VÆÂ–FVçF—G’Fð¦FG&W72WVÆ—G’æB6GW&VBæÖW2FòF†V—"FW‡Bâf÷"F—7F–æ7BÆö6À§&Vv—7FW'2æB6GW&RF&ÆRv—F‚Væ—VRæÖW2ÂF†R6÷W&6RFV6—6–öà¦w&VW2v—F‚F†R6ö×–ÆW"w26ÖR×&Vv—7FW"÷"6ÖR×WfÇVRFW7BâF†—0§7F–ÆÂ†öÆG2v†VâF–ffW&VçBWfÇVW2Æ–2öæR6VÆÂâ–à¦‚æf–VÆBÂ’ÒfÇVRÂF&ÆVÂ–b‚æB’&RF–ffW&VçB¦ö–æVB6GW&W2À§F†Rf–VÆB7F÷&R&V6†W2F†RæWvÇ’76–væVBF&ÆRâf÷"F†R6ÖR6GW&P§F†R6ö×–ÆW"6fW2F†R÷&–v–æÂF&ÆRâF†R6†V6¶W"wV&G2&÷F‚÷W&æ@§÷6—F–öç2æBF†Rf÷W"6ö×–ÆW"66W2âF†—2&W7VÇB77VÖW2ÆW†–6À§&W6öÇWF–öâæBW†6ÇVFW2ÖWFÖWF†öBVffV7G2à ¥F†RfW&–f–VB6ö×–ÆW"†VÇW"&Ww&—FUö6öæfÆ–7F6W&FVÇ’&VF—&V7G0§F†RF&ÆR&Vv—7FW"Â¶W’&Vv—7FW"÷"&÷F‚æBÆVfW26öç7FçB÷W&æG0§VçF÷V6†VBââWfÇVR6öæfÆ–7B&VF—&V7G2F†RF&ÆRFò6fVB&Vv—7FW §v†–ÆR&W6W'f–ær—G27G&–ær¶W’âF†R–æFW†VF&ööb6ö×&W2&÷F€¦W†V7WF&ÆRFV6—6–öç2v—fVâF†R&W6öÇfVBÆö6F–öç2Â–æ6ÇVF–ærg&÷¦Và§FV×÷&&–W2&W–öæBF†RÆö6Â&Vv—7FW"&ævRâÆö÷ÖöFVÂFW&—fW2F†@¦ÆÂffV7FVBV&Æ–W"F&vWG26†&RöæRFV×÷&'’æB&WVW7B6÷¦W†7FÇ’v†Vâ6öÖR÷W&æB6öæfÆ–7G2âF†R6†V6¶W"wV&G2F†R6ö×–ÆW ¦—FW&F–öâæBVÖ—76–öâ6—FW2à ¥F†R—77VVÖöFVÂW6W2F†R6†V6¶VBg&ÖU÷6—¦V†VÇW"æB$2Væ6öFW"à¤—B†æFÆW2æòÖ6÷’Â&Vv—7FW"÷"÷W&æB÷fW&fÆ÷rÂæB6–ævÆRVÖ—GFV@¤ÔõdR÷"tUEUdÂâ—BFW&—fW2÷W&æB÷6—F–öç2Âg&ÖRw&÷wF‚æBF†P¦æW‡BFV×÷&'’–æFW‚âv—fVâfÆ–B6÷W&6R–æF–6W2æB7F÷&vRf÷"F†P§&W6W'fVBFV×÷&'’Â6fVFV6öFW2F†Bv÷&BæB&÷fW2F†RFV×÷&'¦6öçF–ç2F†R&RÖ76–væÖVçBfÇVRæB÷F†W"&Vv—7FW'2&RVæ6†ævVBà¥F†—2ÖöFVÇ27V66W76gVÂg&ÖRÆÆö6F–öâæBF†R6GW&Rf–Wrf–Æ&ÆP¦B–ç7G'V7F–öâF–ÖRâÆFW"wVW7B6öFRæB†öö·2&VÖ–â6W&FRà ¥F†RÖWFFF†æFöfb–â†÷7E÷F‡&VG2ç'6F—7F–æwV—6†W2'6VçB&V6÷&G0¦g&öÒV×G’öæW2â—BÖöFVÇ2F†R6Æ÷6RÆ—7BæBF†R&¶VB—"öb7FGW0¦æBWfÇVR–FVçF—F–W2–æFWVæFVçFÇ’âöâVçG'’F†R7F—fR6ÆÆW"†0¦æò&¶VB&V6÷&BâF†R6†–ÆB&÷'&÷w2—G2÷vâ&V6÷&BW†7FÇ’v†Vâ&W6VçBà¤77VÖ–æræW7FVB&WVW7G2&W6W'fRF†R6WBöb&¶VB¶W—2ÂF†R6ÆÆW"w0§&V6÷&BW†—7G2B&WGW&âæBF†R÷&–v–æÂ¶W’6WB—2&W7F÷&VBÂ–æ6ÇVF–æp§F†R66Rv†W&R&Wf–÷W6Ç’7F—fRæ6W7F÷"—2&÷'&÷vVBâg&ÖR6öçFVçG0¦Ö’6†ævRâ6Æ÷6RÆ—7G2föÆÆ÷rF–ffW&VçB'VÆRâF†R6†–ÆBw2Æ—7B—0§V&Æ—6†VBVæ6öæF—F–öæÆÇ’æBF†R6fVB6ÆÆW"VçG'’—2&W7F÷&VBv—F€¦—G2÷&–v–æÂ&W6Væ6RâF†W6R&RÖG&ç6—F–öâ&÷W'F–W2âF†W’Fð¦æ÷BW7F&Æ—6‚F†RfÆ–F—G’öb–æF—f–GVÂÖ&¶W'2÷"F†RVffV7G2ö`¦6Æ÷6–ær&W6÷W&6Rà ¢222f–ÆVBÇV&Vv—7FW"g&ÖW2öâF†R2’7F6° ¦f–ÆVEöÆö6Æ6öææV7G2â–â×&ævRFV'VvvW"&WVW7BöâF†RæWvW7Bf–ÆV@¤ÇV7F—fF–öâFòÆöF–ærÂ7–æ6‡&öæ—¦F–öâæBF–Â6ÆV&–ærâ7V'6WVVç@§&VBgFW"6öÆÆV7F–öâö'6W'fW2F†R6VÆV7FVB–FVçF—G’VæFVBf÷"&VBÀ¦÷"F†R&WÆ6VÖVçB6öç7VÖVBæBÆ–VBFò7W'f—f–ær6Æ÷Bf÷"w&—FRà¥F†R&ööb77VÖW27F&ÆRg&ÖRÂF—7F–æ7B&Vv—7FW"6VÆÇ2Âæò–çFW'fVæ–æp¦6ÆÆ&6²æB66—G’FòVæBöâ&VBà ¦f–ÆVE÷6Æ÷G2ç'6&÷fW2'’–æGV7F–öâ÷fW"F†RW‡÷6VB&Vf—‚F†BÆöF–æp¦æB6öÖÖ—GF–ærâVæVF—FVB&÷r&W6W'fW2WfW'’&Vv—7FW"æBF†RæW‡B§f–Wrâf÷"â&&—G&'’7V'6WVVçB7F6²ÆVæwF‚Â6†ævVB÷"æWvÇ’W‡÷6V@§6Æ÷G2&R–×÷'FVBÂVæ6†ævVB÷6—F–öç2ö'6W'fRw&—FW2F‡&÷Vv‚÷Và§WfÇVW2ÂæBF†R÷fW&Æ–ær’7F÷&vR—26ÆV&VBFòæ–Ââ&Vv—7FW'0¦æBW'&÷"fÇVW2÷WG6–FRF†R÷fW&Æ&R&W6W'fVBâF†RÖöFVÂW6W0¦F—7F–æ7B&Vv—7FW"6VÆÇ2æB÷VR&W&W6VçFF–öâ–FVçF—F–W2Â–æ6ÇVF–æp¦fÆöB&—G2æB'—FR÷væW'2â—B77VÖW2F†R6ÖRf–ÆVBg&ÖRv†Vâ§&Wf–÷W2–ÖvR—2f–Æ&ÆRâ—BÖöFVÇ2F†RGvò6æ6†÷G2BF†R¦&÷VæF'’æBFöW2æ÷BW7F&Æ—6‚â÷&FW&–æröb–çFW&ÖVF–FRw&—FW2F†@¦ÆVfR–FVçF–6Â6æ6†÷G2÷"&÷fRÆÆö6F÷"Æ—fVæW72à ¥F†RW†V7WF&ÆR&ö¦V7F–öç2ÆöE÷6Æ÷G6Â6öÖÖ—E÷6Æ÷G6æB6ÆV%÷F–Æ ¦–×ÆVÖVçBF†W6RF‡&VR&÷rG&ç6—F–öç2öâ×WF&ÆRfV7F÷'2öb–FVçF—G§Fö¶Vç2âF†R6öÖÖ—B7F'G2g&öÒF†R7W'&VçB&Vv—7FW'2æB66WG2ç§&Wf–÷W2–ÖvRÂ–æ6ÇVF–ærâV×G’öæRâF†—2W&Ö—G2–çFW'fVæ–ærw&—FW0§F‡&÷Vv‚Æ—fRÆ–6W2âF†R6÷W&6R6†V6¶W"æ6†÷'2F†RÆöBæB6öÖÖ—@¦Æö÷2Â6ö×&F÷"æB&WVW7B&÷VæF&–W2âF†R2f—‡GW&R6GW&VEöW'&÷%÷6Æ÷G66†V6·2w&—FW0§F‡&÷Vv‚F†RW‡÷6VB7F6²Â6Æ÷7W&Röâ6V6öæBF‡&VBÂ&÷FV7FV@¦6ÆÂöâF†Rf–ÆVBF‡&VB—G6VÆbÂæBF—&V7BÇV÷6WGWfÇVV&Vf÷&Rt2à ¥v†Vât2f—6—G2f–ÆVBÇVF‡&VBBF†RFöÖ–2†6RÂ—B6ÆV'2F†P§&Vv—7FW"7Vff—‚&W–öæBF†RÆ7B6öÖÖ—GFVB’F÷âF†—2&W6W'fW2F†P§f—6–&ÆR&÷ræB—2–FV×÷FVçBâf÷"ç’æöâÖæ–ÂFö¶VâÂ6öÖÖ—GFVE÷&ö÷G6 §6†÷w2F†BF†R6ÆV&VB&Vv—7FW'2Â’6Æ÷G2æB6fVBW'&÷"FövWF†W ¦6öçF–âF†RFö¶VâW†7FÇ’v†Vâ—BV'2–âF†Rf—6–&ÆR&÷r÷"—2§&WF–æVBÖVÖ÷'’W'&÷"â6ÆV&–ærÇ6ò&W6W'fW2F†RW'&÷"6VÆV7FVB@¦6Æ÷6Râ&—FÖç'6&V6öç2&÷WBF†R&W7VÇF–æp§F‡&VB6æ6†÷Bâ6Æ÷7W&RÇ&VG’66ææVB6W&FVÇ’Ö’¶VW§&Wf–÷W2fÇVRÖ&¶VBf÷"F†R7W'&VçB6öÆÆV7F–öâà ¥F†RW'&÷"÷væW'6†—&öög26÷fW"7V66W76gVÂW‡÷7W&R'’ÇV÷&W7VÖV ¦æB÷&F–æ'’7F6²VF—G2&Vf÷&R6Æ÷6RâF†Rf—'7BW‡÷6VBF÷&WGW&ç0§F†R&—6VBö&¦V7BâÖVÖ÷'’f–ÇW&W2&WF–âF†V—"÷&–v–æÂö&¦V7Bà¤÷&F–æ'’f–ÇW&W2W6RF†R7W'&VçBf—6–&ÆRF÷ÂfÆÆ–ær&6²FòF†P¦f–ÆVBgVæ7F–öâv†Vâf–Æ&ÆRöââV×G’7F6²â6ÆV&–ærF†RFV@§7Vff—‚gFW"6öÖÖ—BÆVfW2æò6÷’öb÷VBæöâÖæ–ÂW'&÷"–âF†W6P§F‡&VRÆö6F–öç2v†VâF†RVF—FVB&÷ræB7W'f—f–ærÆ–6W2æòÆöævW ¦6öçF–â—BâF†—2W†6ÇVFW2–æFWVæFVçB&VfW&Væ6W2g&öÒ÷F†W"&ö÷G2à¦G'Væ6FVEöW'&÷%÷6Æ÷G6Â&WÆ6VEöf–ÇW&VæB6Æ÷6UöW‡÷6VE÷&Vv—7FW& ¦6†V6²vV²&VfW&Væ6W2Ât2F–Ö–æræBF†RÇVÖf6–ær6Æ÷6R&W7VÇBà ¥F†R2ÇV÷†Ö÷fV&WVW7BæÖW2&÷F‚F‡&VG2âöâfÆ–B7&÷72×F‡&V@¦Ö÷fR—BVæG2F†Rf—6–&ÆR6÷W&6R7Vff—‚–âöæR&WVW7BâF†R6÷W&6P¦æBFW7F–æF–öâ&VfW"Fò’&÷w2ÂW†6ÇVF–ær&—fFR7F6²&Vf—†W2à¥F†RÖöFVÂ–â†÷7E÷7F6²ç'6W6W2F†R6†V6¶VB7V'G&7F–öâg&öÐ¦G&ç6fW%÷&Vf—†Â6†V6·2æòÖ÷æB&VgW6Â'&æ6†W2ÂæB&÷fW2÷&FW&V@¦FVÆ—fW'’Â6öç6W'fF–öâÂ&WfW'6–&–Æ—G’æB&W6W'fF–öâöbVç&VÆFV@§&÷w2âF†RW†V7WF&ÆRÖ÷fU÷fÇVW6&ö¦V7F–öâÖöFVÇ2F†R7Vff—‚G&–à§v—F‚fV7F÷"7Æ—BæBVæBâæWrFW7F–æF–öâ6â7F–ÆÂ†öÆBF†P¦VçG'’gVæ7F–öâ6W&FVÇ’ââVç7V66W76gVÂ&W6W'fF–öâÖ’ÖFW&–Æ—¦P§F†BgVæ7F–öâBF†R&÷GFöÒöb—G2&÷r'WBÆVfW2&÷F‚f—6–&ÆR&÷w0§Væ6†ævVBâ–FVçF—G’Fö¶Vç27FæBf÷"fÇVW2æBF†R&W6W'fF–öâ&W7VÇ@¦—27WÆ–VB'’F†R6ÆÆW"âF†RÖöFVÂÇ6ò&÷fW2F†B&W7F÷&–ær&¶VB6ÆÆW"v—fW2F†R6ÖP§f—6–&ÆR7F6·2v†VâF†R6ÆÆW"—2F†R6÷W&6RÂFW7F–æF–öâ÷"æV—F†W"à¤—B77VÖW2F—7F–æ7BfÆ–B–FVçF—F–W2f÷"&VÂÖ÷fRÂâ–æ—F–Â&6¶–æp§&÷rf÷"V6‚F‡&VB†V×G’–b'6VçB’Â7V66W76gVÂ&W6W'fF–öâæBæ÷&ÖÀ§fV7F÷"÷W&F–öç2âF†Rv—&RæB'W7B&WVW7B&öF–W2&R6÷W&6RÖ6†V6¶VBà¥G&ç7÷'B–çFW''WF–öâÂ27F6²66—G’æB&VVçG&çBFV'Vr6ÆÆ&6·0¦&R÷WG6–FRF†—2&ööbâF†R2f—‡GW&W2W†W&6—6R&÷F‚&¶VB6ÆÆW'2æ@¦f–ÆVB&Vv—7FW"g&ÖW2v—F‚÷VâWfÇVW2à ¤f÷"GvòF—7F–æ7Bf–ÆVB&Vv—7FW"g&ÖW2ÂG&ç6fW%öæEö6öÆÆV7F–à¦f–ÆVE÷6Æ÷G2ç'66ö×÷6W2G&–æ–ærÂVæF–ærÂ7–æ6‡&öæ—¦F–öâæ@¦FöÖ–26ÆV&–ærâ—B&V6öç7G'V7G2&÷F‚f—6–&ÆR&÷w2æBfW&–f–W2F†P¦6öçFVçG2öbWfW'’æWrFW7F–æF–öâ&Vv—7FW"æBWfW'’6ÆV&VB6÷W&6P¦6VÆÂâG&ç6fW%÷&ö÷G66†÷w2F†BÂv†Vâ&÷F‚f–ÆVBF‡&VG2&VÖ–à§&V6†&ÆRÂF†RGvò&÷w2FövWF†W"&W6W'fRW†7FÇ’F†R6ÖRæöâÖæ–À¦–FVçF—F–W2Â–æ6ÇVF–ærç’&WF–æVBÖVÖ÷'’W'&÷'2âF†—277VÖW2F—6¦ö–ç@§&Vv—7FW"&æ·2v—F‚æò–çFW'fVæ–ærwVW7B6öFRà¥F†RÖ÷fUöæEö6öÆÆV7F&ö¦V7F–öâ6ÆÇ2F†RW†V7WF&ÆRÆöBÂ6öÖÖ—@¦æB6ÆV"Æö÷2&÷VæBfV7F÷"7Æ—BæBVæBâ—G2f÷W"&W7VÇF–æp§fV7F÷'2&Vf–æRF†RGvò'7G&7B7FFW2gFW"6öÆÆV7F–öâà¤f÷"æöæV×G’Ö÷fRÂ6Æ÷6UögFW%öÖ÷fV6†V6·2F†R6÷W&6RfÆÆ&6°§v†VâÆÂ—G2f—6–&ÆR6Æ÷G2Ö÷fRÂæBF†RFW7F–æF–öâw2æWrF÷â¦ÖVÖ÷'’f–ÇW&R–âV—F†W"g&ÖR¶VW2—G2÷&–v–æÂö&¦V7BâÖ÷fUö&6¶ §6†÷w2F†BG&ç6fW'&–ærF†R7Vff—‚&6²&W7F÷&W2&÷F‚f—6–&ÆR&÷w0¦æB&÷F‚6†ö–6W2öb6Æ÷6RW'&÷"WfVâv—F‚6öÆÆV7F–öâgFW"V6€§G&ç6fW"âF†R7FFVÖVçBW&Ö—G2VçW6VB&Vv—7FW'2Fò&VÖ–â6ÆV&VBà¥F†RW†V7WF&ÆR&ö¦V7F–öâ&÷VæE÷G&—W&f÷&×2&÷F‚G&ç6fW'2Â&ö&W0§F†RW'&÷"6†ö–6RöâV6‚6–FR&Vf÷&RæBgFW"F†R–çfW'6RÂæB6†V6·0¦ÆÂf÷W"&W7VÇG2v–ç7BF†÷6RF†V÷&V×2âF†R&ö&W2&VBF†RW‡÷6V@§&Vv—7FW"÷fW&Æ’÷"7–ÆÂv—F†÷WBW†V7WF–ær6Æ÷6W"âF†R2f—‡GW&P¦Ö÷fUö&6µöW'&÷'66ö×&W2F&ÆRæBgVæ7F–öâ–FVçF—F–W2v†Vâ6Æ÷6–æp¦gFW"V—F†W"öæR÷"&÷F‚Ö÷fW2Â6öÆÆV7F–ærBV6‚7FWà ¢222W'&÷'2GW&–ær÷&F–æ'’66÷RVçv–æF–æp ¥F†RVçv–æE÷G&6VÖöFVÂ–â¶f–æÆ—¦F–öâç'5Ò†f–æÆ—¦F–öâç'2’6ÆÇ0§F†R6†V6¶VB&wVÖVçB6öç7G'V7F÷"BV6‚7FWâ—BF¶W2Æ—fRfÇVW0¦–â&Vv—7G&F–öâ÷&FW"æB6WVVæ6Röb6ÆÆ&6²&W÷'G2–âF—7F6€¦÷&FW"â7V66W76gVÂ6ÆÆ&6²&W6W'fW2F†RVæF–ærö&¦V7Bâf–ÇW&P§&WÆ6W2—BÂ–æ6ÇVF–ærv†VâF†RæWrW'&÷"—2æ–ÂâF†RÆ7Eöf–ÇW&V ¦ÆVÖÖ6†&7FW&—¦W2F†R6'&–VBW'&÷"f÷"WfW'’&Vf—‚æBF†R–æ—F–À¦W'&÷"v†VâWfW'’6ÆÆ&6²7V66VVFVBâF†R6÷W&6R6†V6¶W"G&6·2F†P§&WfW'6RG&fW'6ÂæB&W7F÷&F–öâöbF†RVæF–ærfÇVRà ¤f÷"F‡&VB&W6WBÂ&6U÷G&6Vf—'7B6VÆV7G2F†RVW"&Vf—‚v†Vâ&W6VçBÀ¦WfVâ–bV×G’Â÷"F†RVF—F&ÆR&÷r÷F†W'v—6Rââ'6VçB&÷r—2ÖöFVÆV@¦2V×G’âF†RW†V7WF&ÆR&ö¦V7F–öâöbF¶Uö&6Uö6Æ÷6W'6&W6W'fW2F†P¦÷&FW"æB×VÇF—Æ–6—G’öbfÆ–BöæRÖ&6VB–æF–6W2æB6¶—2¦W&òæ@¦÷WBÖöb×&ævR–æF–6W2â—G2&W7VÇBfVVG2Vçv–æE÷G&6Vv—F‚F†RW'&÷"ÆVg@¦gFW"F†R7F—fF–öâg&ÖW26Æ÷6RâF†R6†V6¶W"–ç26VÆV7F–öâÂ&ö÷@§V&Æ–6F–öâ&Vf÷&R&÷r&VÖ÷fÂæBF—7F6‚gFW"F†R7F—fF–öâÆö÷à ¥F†—2—2&ö¦V7F–öâöb6ö×ÆWFVBVçv–æG2â—BF¶W2ç’†æFÆW"VffV7G0¦2'BöbF†R7WÆ–VBW'&÷"&W÷'G2æB77VÖW27F&ÆRW'&÷"–FVçF—G¦&WGvVVâ6ÆÇ2â—BW†6ÇVFW2&ö6W72W†—BÂFVfW'&VBg&ÖW2æB7W7Vç6–öâà¤—BFöW2æ÷BW7F&Æ—6‚F†R&V†f–÷"öbF†R†æFÆW"÷"F†Rt2&ö÷G2à ¢222æF—fR6ÆÆ&6²†æFÆW0 ¥¶†÷7Eö6ÆÆ&6·2æ5Ò††÷7Eö6ÆÆ&6·2æ2’W6W2F†R6ÖR6FÆörÆöö·WÀ§V&Æ–6F–öâæBFG&W72&W6öÇWF–öâ2F†R6Æ–VçBâ—G2GvòÖVçG'’–æÆ–æP¦'&’W†W&6—6W27F6²&VÆö6F–öâÂ&VçBæB6†–ÆBf–Ww2ÂæBGvð¦w&÷wF‡2âV6‚w&÷wF‚6âf–Âöæ6R&Vf÷&R&WG'’âF†RÆÆö6F÷"ÖöFVÀ§&W6W'fW2öÆBVçG&–W2öâ7V66W76gVÂÖ÷fW2æBF†R÷&–v–æÂÆÆö6F–öà¦öâ&VgW6ÂâF†—2†&æW726†V6·2†æFÆR7F&–Æ—G’æBV&Æ–6F–öà§VæFW"F†÷6R77V×F–öç2âF†R6W&FRÆÆö6F÷"FW7G2W6RF†RgVÆÀ£CÖVçG'’–æÆ–æR'&’æBF†R7GVÂÇVÆÆö6F÷"–çFW&f6Rà ¢222ÆW†–6Â6Æ÷6RÖ&¶W'0 ¥F†R·F‡&VBÖöFVÅÒ††÷7E÷F‡&VG2ç'2’6†V6·2F†R7W'6÷"W6VBv†Và¦FWF6…÷66÷VvÆ·2F†RÆVf–ær7Vff—‚öbÆW†–6Â66÷Râv—fVâF—7F–æ7@¦&–æF–ær6VÆÇ2æB7G&–7FÇ’÷&FW&VB7V'6WVVæ6Röb6Æ÷6R÷6—F–öç2ÂF†P¦7W'6÷"7F'G2B¦W&òÂ6öç7VÖW2Ö&¶W"W†7FÇ’B—G2÷6—F–öâæ@¦VæG2v—F‚æöæRÆVgBâF†R6W&FR†VÆVÖÖÖöFVÇ2g&W6‚6VÆÂW ¦6÷–VB&–æF–ærâFV'VvvW"w&—FW2æBw&—FW2F‡&÷Vv‚F†R÷&–v–æÂ6GW&P§F†VâffV7BF–ffW&VçB6VÆÇ2âF†R6÷W&6RwV&B6†V6·2&–æF–ær7&VF–öâÂ&Vv—7G&F–öâÀ§F†R6fVBFWF‚ÂF†R&6·v&B§V×æBF†RFWF6†ÖVçBÆö÷âv—fVâ¦g&W6‚6Æ÷BÂ7V66W76gVÂ&–æBv—F‚÷"v—F†÷WBÖ&¶W"&W6W'fW2F—7F–æ7@¦–FVçF—F–W2æB7G&–7FÇ’–æ7&V6–ærÖ&¶W"÷6—F–öç2âgW'F†W"FV6Æ&F–öç0§&W6W'fR6fVB7W'6÷"âB&6·v&B§V×F†R7Æ—BBF†B7W'6÷"v—fW0§fÆ–BÖ&¶W"&ævW2f÷"F†R&WF–æVB&Vf—‚æBÆVf–ær7Vff—‚â6VP¥¶&6·v&BÖ6Æ÷6RæÇVÒ‚ââ÷FW7G2öÇVö&6·v&BÖ6Æ÷6RæÇV’f÷"6†F÷v–ær7&÷70§&WVFVB§V×2âF†R÷&FW&VBÕ2ÖöFVÂ77VÖW2öæR6†V6·ö–çBW"&–æF–ærgFW §F†Rf—'7BÆ&VÂæBF†R7FæF&B'F—F–öâ6öçG&7Bf÷"F†RF&vWB2à¤—B6†V6·2Væ—VVæW72öbF†R7Æ—BÂF†R7Vff—‚ÆVæwF‚W6VBFò&Wv–æBÀ¦æB&W6W'fF–öâöbV&Æ–W"FV6Æ&F–öâ6†V6·ö–çG2âVæF–æp¦2BÆV7B2Æ&vR2—G2&VFV6W76÷"&W6W'fW2F†R÷&FW&–ærâFW&—f–æp§F†÷6R–çWB–çf&–çG2g&öÒ&&—G&'’6öçG&öÂfÆ÷rÂÆÆö6F–öâf–ÇW&P¦æBG–æÖ–2&÷'&÷r6†V6·2&VÖ–â÷Vâà ¤×VÇF—ÆRæÖW2–âFV6Æ&F–öâ6†&RF†R6ÖR2æB6fVBFWF‚à¤öæÇ’w&÷W7F'G26â&R6†÷6Vâ'’F†RÆ÷vW"Ö&÷VæB6V&6‚âÆFW"æÖP¦–âF†RFV6Æ&F–öâ6âföÆÆ÷r6Æ÷6RÖ&¶W"WfVâF†÷Vv‚&÷F‚æÖW0§6fVBF†R&RÖFV6Æ&F–öâFWF‚âF†R·&Vw&W76–öåÒ‚ââ÷FW7G2öÇVö&6·v&BÖw&÷WæÇV§WG26Æ÷6RÖ&¶W"&Vf÷&RGvòæÖW2v—F‚F†R6ÖR7VÆÆ–ærà ¥F†R·6†F÷v–ærÖöFVÅÒ‡6†F÷rç'2’&ö¦V7G2â&&—G&'’æÖRFò—G0¦÷F–öæÂ6Æ÷B–FVçF—G’âÆÂ6æ6†÷G2f÷"FV6Æ&F–öâ6VRF†R÷&–v–æÀ¦Öâ—BÖöFVÇ2&WfW'6R&VÖ÷fÂf÷"ç’çVÖ&W"öb&WVFVBæÖW2æ@§F†RGvòÖWFFW2f÷"&W6VçB÷"'6VçB÷WFW"6Æ÷Bâ—B77VÖW0§7V66W76gVÂ&–æF–æræB7F÷&vRÂæBÆVfW2F†R6öçFVçG2öbF†R6VÆÇ0§FòF†R6W&FR†VÖöFVÂà ¢222w&Vv÷&–â6ÆVæF"&—F†ÖWF–0 ¥F†RfW'W2¦ö"'Vç2£2öâ¶6ÆVæF"ç6×C%Ò†6ÆVæF"ç6×C"’âGvVçG¦6÷VçFW&W†×ÆRVW&–W2ÖöFVÂF†R–çFVvW"6Æ7VÆF–öç2–à¥¶÷2ç'5Ò‚ââ÷7&2ö÷2ç'2’âF†W’W7F&Æ—6‚F†R¦çV'’Wö6‚ÂÆV'VÆRÀ£C×–V"6†–gBÂF†R–V"W7F–ÖFRæB—G2öæR×7FW6÷'&V7F–öâf÷"6–væV@£cBÖ&—BF–ÖW7F×2âF†RÖöçF‚Æö÷&W6W'fW2÷6—F—fR&VÖ–æ–ærF¦æBFW&Ö–æFW2v—F†–âF†RGvVÇfRVçG&–W2â—G2–æFWVæFVçBÖöçF‚öfg6WG0§W6R6Æ÷6VBf÷&Òv—F‚fV''V'’6÷'&V7F–öââF†R6öç7G'V7F÷"6†V6·0¦–æ6ÇVFR6–væVBÖöçF‚6''’Â÷WBÖöb×&ævRF—2æB6Æö6²f–VÆG2Âæ@¦–çFW&ÖVF–FR&—F†ÖWF–2&÷VæG2f÷"66WFVB–çWBf–VÆG2à ¥F†R•4òVW'’6ö×&W2F†RF‡W'6F’'VÆRv—F‚F†RÖöæF’öbF†RvVV°¦6öçF–æ–ær¦çV'’BÂ77VÖ–ærfÆ–B÷&F–æÂ–âw&Vv÷&–â–V"à¥F†RFF—F–öæÂVW&–W26†V6²f–VÆBFÖ—76–öâgFW"F†R–V"æBÖöçF€¦öfg6WG2ÂVæ—VR–V"æBÖöçF‚6VÆV7F–öâÂF†R6–væVB–V"Æ–Ö—G2Âæ@§&V6ö×÷6—F–öâöbF†RF–ÖW7F×g&öÒF†R6ÆVæF"æB6Æö6²f–VÆG2à¥F†W’Ç6ò6†V6²F†Rf—'7B7VæF’æBÖöæF’'VÆW2f÷"vVV²çVÖ&W'2À§F†RS2×vVV²•4ò–V"7&—FW&–öâÂF†R"Ö†÷W"6Æö6²Â6–væVBæ'&÷v–æp¦f÷"tåRF—7Æ’æBF†RGvòÖF–v—B–V"&W6–GVRâF†RÖöFVÂFöW2æ÷B6÷fW"ÆFf÷&Òf÷&ÖGF–ærÂ6ÆÆ&6²&V†f–÷"÷"F†P¥'W7B6ö×–ÆW"âF†Rf÷&×VÆ2&RÖçVÂ&ö¦V7F–öââF†R6÷W&6R6†V6¶W ¦6ö×&W2F†R&Wf–WvVB–V"ÂÖöçF‚ÂF–ÖW7F×æBvVV²&—F†ÖWF–2v—F€§F†R6÷'&W7öæF–ær'W7BW†6W'G27F÷&VB24ÕB6öÖÖVçG2âVæ—BFW7G0¦–æFWVæFVçFÇ’W†W&6—6RF†R'W7B–×ÆVÖVçFF–öâ7&÷72C×–V ¦7–6ÆR7ææ–ær–V"¦W&òæBB6†–gFVBÖöçF‚&÷VæF&–W2à ¢222f–æÆ—¦W"&W6W'fF–öâ&—F†ÖWF–0 ¥F†RfW'W2¦ö"Ç6ò'Vç2£2öâ¶f–æÆ—¦W%÷&W6W'fF–öâç6×C%Ò†f–æÆ—¦W%÷&W6W'fF–öâç6×C"’à¤f÷W"6÷VçFW&W†×ÆRVW&–W26†V6²F†R7&RÖg&ÖR6÷VçBæBÆÆö6F–öà¦÷WF6öÖW2Â&W6W'fF–öâöbÆ—fR6Æ÷G2æB6ÆÆ&6²7F÷&vR7&÷726‡&–æ²À§F†RC×6Æ÷B66WFæ6R&÷VæF'’æB&VgW6ÂF‚ÂæB&V6÷fW'’gFW"öæP¦Ö÷&R7vVWv—F‚7V66W76gVÂÆÆö6F–öç2â–çWG2&ævR÷fW"ÅcBg&ÖP¦6÷VçG2v—F‚cB'—FW2W"&V6÷&Bf—GF–ær–â6–væVBö–çFW"F–ffW&Væ6RÀ¦æB7F6·2öb#F‡&÷Vv‚ÃÃ6Æ÷G2â&WG'’77VÖW2F†R6ÖR7F—fP§&Vf—‚ÂF÷æBg&ÖRÆ–Ö—BâF†W6R&—F†ÖWF–2&W7VÇG277VÖRâ7–6Æ–0¦Æ—7Bv—F‚F†RÖöFVÆVB7vVW6÷VçBæB&VÆÆö2F†B&W6W'fW2F†RÆ—fP§&Vf—‚öâ7V66W72æBF†RöÆB&Æö6²öâf–ÇW&RâF†W’Fòæ÷BW7F&Æ—6€§F†÷6Rö–çFW"&÷W'F–W2÷"W†V7WF–öâöbF†Rf–æÆ—¦W'2F†V×6VÇfW2à ¥F†Rf—'7BVW'’–æ6ÇVFW2F†R–æGV7F–öâ7FWf÷"ç’f–æ—FR6WVVæ6Rö`§&W6W'fF–öâGFV×G2Bf—†VBFWF‚ÂF÷æBÆ–Ö—BâF†RæWr6÷VçG26F—6g§F†R6ÖR–çWB&÷VæG2f÷"WfW'’6†ö–6RöbÆÆö6F÷"÷WF6öÖW2âæöæV×G§7&RÆ—7B7F—2æöæV×G’âv†–ÆR—B†2Ö÷&RF†âGvòVçG&–W2—B7G&–7FÇ¦FV7&V6W2ÂæBgFW"'F–Â7V66W72BÖ÷7BöæRæWrg&ÖR—2æVVFVBöà§F†RæW‡B7V66W76gVÂGFV×BâF†—2FöW2æ÷B–×Ç’WfVçGVÂÆÆö6F–öâà ¢222WFöÖF–2ÆÆö6F–öâ6†V6·ö–çG0 ¥·W6W&FFöv2ç'5Ò‡W6W&FFöv2ç'2’6öææV7G2F†R2ÆÆö6F–öâ&WG'’À§W6W&FFV&Æ–6F–öâæBWFöÖF–26öÆÆV7F÷"vFRâF†RÆÆö6F–öà¦ÖöFVÂGfæ6W2F†R†æFÆRöæÇ’gFW"F†R6Æ–VçBö'F–ç27F÷&vRà¥F†Rv÷&¶W"VæG2F†RV&Æ—6†VBfÇVR&Vf÷&R6†&v–ærF†R&÷VæFV@§W6W"×fÇVRÆ–÷WBâ7F÷VB6öÆÆV7F–öâÂf–æÆ—¦F–öâæBÖ—76–æp¦6†ææVÂ6¶—F†RWFöÖF–26†&vRâv†VâF†R6öÆÆV7F÷"—2GVRÀ¦WFöÖF–5ö6†V6·ö–çF&W6VçG2F†RgVÆÂÆ—fR7F6²Â–æ6ÇVF–ærF†P¦æWrW6W&FFÂFòF†R7FWæB&W7F÷&W2F†RöÆB&ö÷B&Vf—‚æBt2F÷à¥F†R&ööb77VÖW2F†÷6R&ö÷G2&R†öæ÷&VB'’F†R6öÆÆV7F÷"à ¥F†RWFöÖF–2&W6W'fF–öâW6W2F†RæVvF—fRF÷FòF—7F–æwV—6‚—@¦g&öÒW‡Æ–6—B26öÆÆV7F–öââfÆ–BFVfW'&VB&WÇ’&WF–ç2ç¦66—G’Ç&VG’7V—&VBæB&W6W'fW2F†RVæF–ærf–æÆ—¦W"&F6‚à¤â–çfÆ–B&WÇ’ÆVfW2F†R&W6W'fF–öâÆVFvW"Væ6†ævVBæBFVfW'0§F†R6ÖR&F6‚âF†R6÷W&6R6†V6¶W"–ç2–ç6W'F–öâöbFVfW'&V@¦f–æÆ—¦W'2–çFòF†R&ö÷BVWVRâÆÆö6F–öâ7V66W72æBG&ç7÷'@¦6ö×ÆWF–öâ&R&WV—&VBf÷"f–æÆ—¦W"&öw&W72à ¥F†R&VÆV6R&ö¦V7F–öâF—7F–æwV—6†W2&V¦V7FVBV&Æ–6F–öâÂv†–6€§VæÆ–æ·2F†R6Æ–VçB&Æö6²F—&V7FÇ’Âg&öÒ6ö×ÆWFVBv÷&¶W"7vVWà¥F†Rv÷&¶W"&VÖ÷fW2F†RÆ—fRÖ–ær&Vf÷&RVWV–ær—G2v—&R†æFÆRà¤B&WVW7B6ö×ÆWF–öâF†R6Æ–VçBVæÆ–æ·2F†R&Æö6²æB76W2F†P¦÷&–v–æÂ&6RæB6—¦RFò—G2ÆÆö6F÷"W†7FÇ’öæ6RâF†—277VÖW0¦öæRÆ—fR&V6÷&BW"†æFÆRÂ6÷'&V7B7vVWVÆ–v–&–Æ—G’gFW ¦f–æÆ—¦F–öâæB&W7W'&V7F–öâÂæB7V66W76gVÂFVÆ—fW'’öbF†P§&VÆV6RÖW76vRâ—BFöW2æ÷BfW&–g’ÆÆö6F÷"–çFW&æÇ2÷"&V6÷fW'¦g&öÒâ–çFW''WFVB6öææV7F–öâà ¥F†RF&ÆR6†V6·ö–çB6†&W2F†RW6W&FFvFRâF†RFVfVÇB6Æ–Vç@§&V6V—fW2æVvF—fRF&ÆR–FVçF—G’öæÇ’v†Vâ7FW—2GVRÂ–ç7FÆÇ0§F†R6÷'&W7öæF–ær÷6—F—fR–FVçF—G’&Vf÷&R&WVW7F–ærÆÆö6F–öæv6À§F†Vâ&V6†V6·2F†RvFRv—F‚¦W&ò'—FR6†&vRâv—F‚7W7FöÐ¦ÆÆö6F÷"ÂæöæV×G’66—G’'G2×W7B&R66WFVBæB6öÖÖ—GFV@¦&Vf÷&R7FWâF†R6†V6¶W"6ö×&W2&÷F‚&WVW7B&÷WFW2æBF†V— ¦÷&FW&–ærv—F‚F†R–×ÆVÖVçFF–öâà ¥F†R$’7G&–ærF‚W6W2F†R6ÖRÆÆö6F–öæv6föÆÆ÷wWgFW ¦ÇV÷W6†Ç7G&–æv÷"æöâÖçVÆÂÇV÷W6‡7G&–ævf–æ—6†W2W‡÷'F–ær—G0¤2ö–çFW"âF†R6†&vR—2¦W&òf÷"âW†—7F–ærV&Æ—6†VB6÷’÷"F†P§W&ÖæVçBÖVÖ÷'’ÖW'&÷"7G&–ærâæWr÷&F–æ'’7G&–ær—26†&vVB—G0¦ÖöFVÆVBö&¦V7B'—FW2Âv—F‚CÖ'—FR6†÷'B×7G&–ær7WFöfbæB6GW&F–öà¦BF†RÖ6†–æRÆ–Ö—Bâf–VÆBÖ¶W’W6‚&WVW7G2æòWFöÖF–26†V6²à¤çVÆÂ27G&–ærW6†W2æ–ÂæB6†V6·2W†—7F–ærFV'Bv—F†÷WB7G&–æp¦W‡÷'BâF†R6÷’ÖöFVÂ6÷fW'2F†Rf—'7BÆÆö6F–öâ&VgW6ÂÂf÷&vWGF–æp§F†B6÷’”B&Vf÷&RVÖW&vVæ7’&WG'’ÂæBf–æÂ&VgW6Âv—F‚æòWFöÖF–0¦föÆÆ÷wWâF†RföÆÆ÷wW&V6†V6·2F†R6öÆÆV7F÷"v—F†÷WB6÷VçF–ær7G&–æp¦'—FW2Gv–6RâF†R6†V6¶W"–ç26†÷'B×g2ÖÆöærV&Æ–6F–öâÆöö·WÂF†P¦Æ–÷WB6Æ7VÆF–öâÂv÷&¶W"†–çBæB6Æ–VçBW‡÷'B÷&FW&–ærâ—B77VÖW0§F†RV&Æ—6†VB6÷’&VÖ–ç2&ö÷FVBF‡&÷Vv‚F†RföÆÆ÷wWæB'7G&7G0§ö–çFW"fÆ–F—G’æBÆÆö6F÷"÷WF6öÖW2à ¤f÷"26Æ÷7W&Rv—F‚WfÇVW2ÂF†Rv÷&¶W"6†&vW23"'—FW2ÇW2bW §WfÇVRæBVæ6öFW2F†RGVR†–çB–âF†R6–vâöb—G2÷6—F—fR–FVçF—G’à¥F†R6Æ–VçB&W6W'fW2&6¶–ær7F÷&vR&Vf÷&R6VæF–ærF†R6Æ÷7W&R&WVW7BÀ§6òW††W7F–öâgFW"ÆÆö6F–öâ&WG'’ÆVfW2ÆÂWfÇVW2f–Æ&ÆRFð§F†R6ÆÆW"â&÷FV7FVBv÷&¶W"W'&÷"&W7F÷&W2F†R&–÷"6Æ–VçB†æFÆW"À§&VÆV6W2F†R7F–ÆÂ×&—fFR&W6W'fF–öâöæ6RæB&÷vFW2F†RW'&÷"à¤7V66W76gVÂ&WVW7BG&ç6fW'27F÷&vRFòF†R÷6—F—fR–FVçF—G’&Vf÷&P¦—B6â&WVW7BF†R6†V6·ö–çBâÆ–v‡B2gVæ7F–öç26¶—F†R&W6W'fF–öâÀ¦6†&vRæBföÆÆ÷wWâF†RÖöFVÂ77VÖW2fÆ–B÷6—F—fRv÷&¶W"–FVçF—G¦æB6ö×ÆWFVB6Æ–VçB&VÆV6Râv÷&¶W"×WFF–öç2&Vf÷&Rv÷&¶W"W'&÷ ¦æBÖÆf÷&ÖVBv—&R&WÆ–W2fÆÂ÷WG6–FRF†—2&ö¦V7F–öâà ¤2’6öæ6FVæF–öâ66÷W27G&–ær6†&vW2FòF†R&WVW7Bw27W'&VçBdÐ¦FWF‚â7V66W76gVÂ÷W&æB÷"&W7VÇBV&Æ–6F–öâ6âFV&—Bg&W6‚7G&–æp¦'—FW2âF†R&WVW7B&W7F÷&W2F†R&–÷"66÷R&Vf÷&R&÷vF–ærâW'&÷ ¦÷"6†V6¶–ærf÷"7FWâ÷6—F—fR7V66W76gVÂ6÷VçG26†V6²W†—7F–ærFV'@¦WfVâ–bæòæWr'—FW2vW&R6†&vVBâF†RÖöFVÂF¶W27G&–ær6Æ76–f–6F–öâÀ¦g&W6†æW72æBV&Æ–6F–öâ7V66W72g&öÒF†R–×ÆVÖVçFF–öâæBFöW2æ÷@¦66÷VçBf÷"&&—G&'’6ÆÆ&6·2GW&–ær6öæ6FVæF–öâà ¥F†Rf÷&ÖGFVB×7G&–ærF‚FVfW'2F†R7G&–ær6†V6·ö–çBVçF–ÂF†R26÷¦—2f–Æ&ÆRæB67&F6‚7F÷&vRæBF†RFV×÷&'’†æFÆW"&R&VÆV6VBà¥F†Rf&–F–2w&W"VæG2—G2÷vâ&wVÖVçBG&fW'6Â&Vf÷&R6†V6·ö–ç@¦÷"ôôÒâ–bf÷&ÖGF–ærf–Ç2ÂF†R&÷FV7FVB†VÇW"&W7F÷&W2F†RöÆB7F6°§F÷âF†RfÖÆ—7Bw&W"&WGW&ç2çVÆÂæB6â&V6†V6²W†—7F–ærFV'@¦&Vf÷&R&WGW&æ–ærv†Vâf–ÇW&R&V6VFW26÷’7F'GWâgFW"6÷’7F'GWÀ§F†RfÖÆ—7Bw&W"7W&W76W2F†BföÆÆ÷wWâF†Rf&–F–2w&W"&—6W0¦ÖVÖ÷'’W'&÷"v—F†÷WBföÆÆ÷wWâF†RÖöFVÂ77VÖW2&÷FV7FVB6ÆVçW ¦6ö×ÆWFW2à ¤W‡FW&æÂ×7G&–ærV&Æ–6F–öâ6†&vW2F†R3"Ö'—FR&÷'&÷vVB÷"C‚Ö'—FP¦÷væVBw&W"gFW"F†RfÇVR—2öâF†Rv÷&¶W"7F6²âF†R'—FR7à§&VÖ–ç2÷væVB'’F†R6ÆÆW"÷"—G2F—7÷6W"âF†R&V¦V7F–öâÖöFVÂ6ÆÇ0¦â÷væVBF—7÷6W"öæ6Rv—F‚F†R÷&–v–æÂÆVæwF‚ÇW2F†RFW&Ö–æF÷"À¦æB6¶—2&÷F‚F—7÷6Âöb&÷'&÷vVB–çWBæBF†RWFöÖF–26†V6·ö–çBà¤†÷7Bt2&W7F'B6ÆV'2F†RW6RæB&–ÖW2F†RæW‡BÆÆö6F–öà¦6†V6·ö–çBÂv—F†÷WB&WÆ6–ær7FæFÆöæR&W7F'B66÷VçF–ærà ¤f÷"ÇV÷FöÇ7G&–ævöâçVÖ&W"ÂF†Rv÷&¶W"6VæG2F†R÷&–v–æÀ¦V–v‡BÖ'—FR&W&W6VçFF–öâv—F‚F†RçVÖ&W"¶–æBæBt2†–çBâF†R6Æ–Vç@¦6†V6·2F†R&WÇ’FrÂ6fW2F†R÷&–v–æÂ7&÷726÷’&WG'’Âæ@§&W7F÷&W2F†R÷&–v–æÂ¶–æBæB&—G2–b&÷F‚2ÆÆö6F–öâGFV×G0¦f–Ââ7V66W76gVÂ6÷’6âW6RF†R†–çBöæÇ’gFW"V&Æ–6F–öâæ@§&WVW7G2F†R6ÖR¦W&òÖ6†&vRföÆÆ÷wWâf–ÆVBWfÇVR6öçfW'6–öà§&W7F÷&W2F†R6†&VB6VÆÂâ7V66W76gVÂ6öçfW'6–öâv—F‚6öÆÆV7F–öà§&VG2F†R7W'&VçB6Æ÷Bv–âÂ6òf–æÆ—¦W"6â&WÆ6RF†R7G&–æp¦&Vf÷&RF†R6ÆÂ&WGW&ç2âF†R6†V6¶W"–ç2F†R&WÇ¦g&Ö–ærÂ&W7F÷&F–öâ&WVW7BæBv÷&¶W"6Æ÷Bw&—FRÂF†RW‡FW&æÀ§w&W"Æ–fV7–6ÆRÂæB&W7F'BâF†R&ööb77VÖW2fÆ–B6öçfW'6–öà§F&vWG2æB6ö×ÆWFVBG&ç7÷'Bâ—BFöW2æ÷BW7F&Æ—6‚çVÖW&–0¦f÷&ÖGF–ærÂö–çFW"Æ–fWF–ÖRVæFW"â&&—G&'’6ÆÆ&6²÷"ÆÆö6F÷ §&öw&W72à ¥F†RæWwF‡&VFæB&÷FV7FVBÆöB&÷WFW2W6R¦W&òÖ6†&vP¦6†V6·ö–çB&Vf÷&RÆÆö6F–ær6†–ÆB÷"÷Væ–ærF†R'6W"âF†P¦æWr×F‡&VB&ö¦V7F–öâ÷&FW'2F†R6†V6·ö–çBÂv÷&¶W"V&Æ–6F–öâÀ¤2w&W"æB–æ—F–Â×7F6²ÆÆö6F–öââ–bF†R–æ—F–Â7F6²—0§&VgW6VBÂ—B&VÆV6W2F†RVæÆ–æ¶VBw&W"v†–ÆRF†Rv÷&¶W"F‡&V@§&VÖ–ç2&ö÷FVBöâF†R6ÆÆW"7F6²âF†RÆöB&V6÷&G2—G2&6RgFW §F†R6†V6·ö–çBæB&Vf÷&R÷Væ–ær—G2Æö6Â&÷FV7F–öâ&÷VæF'’à¥F†R'6W"æ6†÷"Ö¶W2æògW'F†W"WFöÖF–26†V6·ö–çBÂæB§&VgW6VBæ6†÷"6ææ÷B&V6‚F†Rf—'7B&VFW"âöâ&WGW&âÂF†R6ÆVçW ¦¶VW2öæRÇVgVæ7F–öâ÷"F–væ÷7F–2BF†R&V6÷&FVB&6RâF†P§&ööbF¶W2F†R÷7BÖf–æÆ—¦W"7F6²ÂÆÆö6F÷"&WÆ–W2æB6ö×ÆWFV@§&WVW7BW†6†ævR2–çWG2æBFöW2æ÷B&÷fRF†R'6W"÷"ÆÆö6F÷"à ¢222GFW&â6GW&R6VÆV7F–öà ¥·GFW&åö6GW&Rç'5Ò‡GFW&åö6GW&Rç'2’6†V6·2F†R&öGV7F–öâ6GW&RÆöö·WÀ¦6÷VçBÂöæRÖ&6VB÷6—F–öâæB'VFvWB†VÇW'2â–æFW‚¦W&òæÖW2F†RVçF—&P¦ÖF6‚â–æFW‚öæRÇ6òæÖW2F†RÖF6‚v†VâæòW‡Æ–6—B6GW&RW†—7G2à¤÷F†W"Væf–Æ&ÆR–æF–6W2&WGW&âæòfÇVRâ&WÆ6VÖVçBF&ÆR&VG2§W7@¦öæR¶W’ÂWfVâv†VâÆFW"6GW&R—2Væf–æ—6†VBà ¤v—fVâ†—Bv—F‚fÆ–B&÷VæG2æB7V&¦V7B6†÷'FW"F†â“cC£¤Ô‚ÂF†P§V&Æ–6F–öâÖöFVÂ&÷fW2F†RçVÖ&W"öb6ö×ÆWFVB6GW&R&VG2æBW†7@§&VÖ–æ–ær7G&–ær'VFvWBâ–b—B7F÷2V&Ç’ÂF†RæW‡B6GW&R—2Væf–æ—6†V@¦÷"v÷VÆBW†6VVBF†B'VFvWBâ÷6—F–öâ7BF†RÆ7B'—FR—2fÆ–Bf÷ ¦âV×G’ÖF6‚æB6÷7G2æò7G&–ær'—FW2âF†R6÷W&6RwV&Bæ6†÷'2F†P§&W7VÇBÆö÷æBF†RGvòöfg6WG2V&Æ—6†VBf—'7B'’f–æFâF†RÖöFVÀ¦77VÖW27V66W76gVÂfÇVRÆÆö6F–öââÖF6†–ærÂ&6·G&6¶–ærÂFV×ÆFP§'6–ærÂt2æB†÷7BÆÆö6F–öâf–ÇW&W2&VÖ–â6W&FRö&Æ–vF–öç2à ¤f÷"7FæFÆöæR7G&–æræw7V&ÂF†R&W7VÇB×6Æ÷B†VÇW"6VÆV7G2&wVÖVç@§¦W&òW†7FÇ’v†VâF†R7V'7F—GWF–öâF—66&G2—G2'VffW"âF†R6÷W&6P¦wV&B6†V6·2F†BF†—2'&æ6‚ÆöG2F†R7W'&VçB&wVÖVçB6Æ÷BgFW §F†RÆ7B6ÆÆ&6²âÖF6†–ær7F–ÆÂW6W2F†R&WF–æVB7V&¦V7B'—FW2æ@§F†R÷&–v–æÂ&WÆ6VÖVçB¶–æBâF†RÖöFVÂF¶W2F†RF—66&B7FFR0¦–çWBæBFöW2æ÷B&÷fR6ÆÆ&6²W†V7WF–öâ÷"F†Rt2&ö÷G2à ¥F†R6÷W&6RÖæÖR66†RW6W2F†RÆ÷r3"FG&W72&—G22—G2¶W’à¦†÷7EöVçG&–W3£¦Æ&VÅ÷&÷v6†V6·2F†R&VÖ–æFW"æB&÷VæG2öbF†R&÷p¦f÷"WfW'’7V6‚¶W’â66†UöÆ&VÆ6†V6·2ÆöærÆ&VÂv–ç7B&÷F€§6Æ÷G2–âF†R6VÆV7FVB&÷râ—B&WGW&ç2F†Rf—'7BÆ—fRÖF6†–ær÷væW"æ@¦ÆVfW2F†R&÷rVæ6†ævVBöâ†—BâÖ—72Ö÷fW2F†Rf—'7B6Æ÷B–çFòF†P§6V6öæBÂ–ç7FÆÇ2F†Rg&W6‚÷væW"æB&W6W'fW2ÆÂ÷F†W"&÷w2à¦Æ&VÅöWf–7F–öæ&÷fW26V6öæB×6Æ÷B†—BÆVfW2F†RöÆFW"÷væW"æW‡@¦f÷"Wf–7F–öâÂæBFVBf—'7B6Æ÷BFöW2æ÷B†–FRÆ—fR6V6öæB6Æ÷Bà¦&ö&UöÆ&VÆ'Vç2F†RfW&–f–VBåTÂ66âæB6VÆV7G2F†R÷&–v–æÀ¦÷"G'Væ6FVB6†÷'B7G&–ærv—F†÷WB66W76–ærF†R66†Râf÷"Æöæp¦Æ&VÂ—B6ö×&W2F†RW†7Bf—6–&ÆR&Vf—‚v—F‚V6‚6æF–FFRW6–æp¦Æ&VÅöWVÆÂF†VâÆ–W2F†R6ÖR—"G&ç6—F–öâ266†UöÆ&VÆà¤V6‚6Æ÷Bw26ö×&—6öâFö¶VâFW67&–&W2WVÆ—G’f÷"F†—2Æöö·WöæÇ’à¥F†R&ööbF¶W2F†RÆ÷rFG&W72&—G2Â6×ÆVBvV²Æ—fVæW72Â6Æ÷B'—FW0¦æB÷væW"–FVçF—F–W22–çWG2âF†R6÷W&6R6†V6¶W"–ç2F†RvV°§Ww&FW2ÂåTÂ×&Vf—‚6ÆÂæB&WÆ6VÖVçB÷&FW"à¦6†÷'E÷7æ&÷fW2fÆ–B6Æ–6R&÷VæG2f÷"F†RF‡&VR6‡Væ²–FVçF–f–W ¦f÷&×2â—B6†ö÷6W2BÖ÷7BS’Æ—FW&Â'—FW2ÂgVÆÂF‚÷"—G2Æ7@£Sb'—FW2v—F‚ÆVF–ærVÆÆ—6—2Â÷"F†Rf—'7BÆ–æRWFòCR'—FW2à¥F†Rw&W"æBç’VÆÆ—6—2f—BF†RS’Ö'—FR–ÆöBöbcÖ'—FP¦'VffW"âF†R6÷W&6R6†V6²–ç2F†R&VæFW&–æræB7V'6WVVçBåTÂ66âà¤&–æ'’6‡Væ²FW7G2–æ6ÇVFR¦W&ò&Vf÷&RF†R&WF–æVBF‚7Vff—‚à ¤f÷"FV'VrævWF–æföF†RgVÆÂ6÷W&6RW6W2g&W6‚Æöær7G&–æröâV6€¤ÇVV&Æ–6F–öââF†RFV×÷&'’F&ÆRW6VB'’2ÇVövWF–æfö&÷'&÷w0§F†R6÷W&6Röbâ–çFW'&WFVB6Æ÷7W&R–ç7FVBâF†R6†÷'E÷7&6f–VÆ@§W6W27F6²'VffW"æBF†R6ÖRGvò×6Æ÷B66†R2ÆöBÆ&VÇ2f÷ ¦ÆVæwF‡2÷fW"CâFG&W76W2æB6öÆÆ—6–öç2&R–×ÆVÖVçFF–öâÖFWVæFVçBÀ§6ò&WW6R7&÷726ÆÂFWF‡2—2æ÷BwV&çFVVBâF†R&Vw&W76–öâ6ö×&W0§F†R–FVçF—F–W2öb&WF–æVBgVÆÂ6÷W&6R7G&–æw2BÆVæwF‡2CF‡&÷Vv‚#Srà¤ÇVvWGFW'2æB6WGFW'2f÷"Æö6Ç2æBWfÇVW2W6RF†R6ÖR66†P¦gFW"&W6öÇf–ærF†RgVæ7F–öâ÷"7F6²g&ÖRæBF†R&WF–æVB–FVçF–f–W ¦÷væW"âöæÇ’F†R&WGW&æVBæÖR—26öçfW'FVBFò27G&–ærâ2FV'Vp§&WVW7G2'—72V&Æ–6F–öââv†VâÖFW&–Æ—¦VBÆö6Â6öçF–ç2Væ–6öFR&WÆ6VÖVçB6†&7FW"À¦&Vv—7FW%öæÖV6†V6·2F†R7F—fR'—FV6öFRæÖR÷"6ÆÂÖ†öö²&ÖWFW ¦v–ç7B—G2FW‡B&ö¦V7F–öâ&Vf÷&RV&Æ—6†–ærF†R÷&–v–æÂ'—FW2à¦FV'Vuö–æF–6W3£§&Vv—7FW%öæÖV6ö×÷6W2F†R7F—fRFV6Æ&F–öà§66âv—F‚ÖFW&–Æ—¦F–öâÂ&W6W'f–ærF†R6ÖR6Æ÷BæB÷F–öæÂæÖP¦WfVâv†VâV&Æ–W"FV6Æ&F–öç2Æ6²æÖW2âVçG'•÷&ÖWFW&6†V6·0§F†R6ÆÂ†öö²w2öæRÖ&6VBG&ç6fW"–çFW'fÂæB÷F–öæÂf&&r6Æ÷Bà¥F†R6÷W&6RwV&B¶VW2&÷F‚F‡2æBF†RUDbÓ‚&ö¦V7F–öâ6†V6²FövWF†W"à¤f÷"Æöær6ÆÆVRæÖRÂF†R6ÆÆW"w2ÆW†–6ÂF&ÆR÷"'—FV6öFP¦ÖWFFF7WÆ–W2F†R÷væW"âf–VÆG2ÂÖWF†öG2æBvÆö&Ç2–â'—FV6öFP§W6R6öç7FçBVçG&–W2âF†R6÷W&6R6†V6²–ç2F†—2Æöö·WæBV&Æ–6F–öà¦gFW"6†÷'E÷7&6âF†R&ööb77VÖW2F†RæÖR¶–æBv2–æfW'&VB6÷'&V7FÇ’à¦V&Æ—6…öæÖVÖöFVÇ2F†R'—FV6öFRF‚f÷"ÆöæræÖRâ—B6VÆV7G0§F†Rf—'7BÖF6†–ær÷væW"Ööær6öç7FçG2f÷"f–VÆBÖÆ–¶R6ÆÇ2÷"–à§F†RæÖRÆ—7BgFW"F†R÷F–öæÂÆöær6÷W&6Rf÷"ÆW†–6Â6ÆÇ2à¤âVç&W6öÇfVBæÖRÆVfW2F†R66†RVçF÷V6†VBâ&WVEöæÖV&÷fW0§F†BF†RæW‡BÆöö·W–âF†R6ÖR&÷r¶VW2F†R&W7VÇB–FVçF—G’–`§F†R&VÆWfçB†æFÆW27F’Æ—fRæBæò–çFW'fVæ–ær66W726†ævW2—Bà¤f÷"ÖFW&–Æ—¦VBg&ÖW2F†R÷væW"Æöö·W §W6W2F†RæÖR'—FW2Â6òF—7F–æ7BVçG&–W2v—F‚–FVçF–6Â'—FW2–à¦†æF7&gFVB6‡Væ·2Ö’6VÆV7BF†R6ÖR÷væW"âF†R÷væW'6†—&ö¦V7F–öà¦FöW2æ÷B&÷fRg&ÖRÖFW&–Æ—¦F–öâ÷"&&—G&'’'—FRFV6öF–ærà¦&÷F÷G—RÖ6÷VçBæÇV&WF–ç2F†R÷&–v–æÂ&wVÖVçBæB&÷F‚gVæ7F–öç0§FòF—7F–æwV—6‚F†R–æ—F–Â6÷’g&öÒ66†R†—Bà ¥F†RwVW7B7G&–ær6Vç7W2æB†÷7BÆ–fWF–ÖR726†&P¦ÇV£§f—6—Eög&ÖU÷fÇVW6âF†R72&VG27W'&VçB&ö÷B6Æ÷G2æBW‡G&2À§6fVBF‡&VG2Â'—FV6öFRæB6÷W&6RWfÇVW2ÂæF—fR6GW&W2æBF†P§VæF–ærW'&÷"â—BW6W2F†R6ÖR6†÷'BÖ6öçFVçBæBÆöærÖ÷væW"6WG20§&÷F÷G—RæBF&ÆR66÷VçF–ærâF†R6÷W&6R6†V6²–ç2F†BvÆ²æ@§F†R6†&vR6—FW2âF†RW"Öö67W'&Væ6R&öög277VÖRF†R7WÆ–V@§6WVVæ6RâF†W’Fòæ÷B&÷fRF†BWfW'’Æ—fRFV×÷&'’—2ÖFW&–Æ—¦V@¦÷"F†B&Vv—7FW"F–W2BF†R6ÖRö–çB2–âF†R2–çFW'&WFW"à¦g&ÖR×7G&–ærÖ6÷VçBæÇV6÷fW'2w&÷wF‚æBÆ7B×&VfW&Væ6R&VÆV6Rf÷ ¦öæRÆW†–6Â7G&–ærv—F‚GvòÆ–6W2BCÂCÂcBæB#Sr'—FW2à ¦6†&vUög&ÖW6–âwVW7EöÆ–÷WBç'666WG2F†R7G&–ær†—7F÷'’gFW §F&ÆR66÷VçF–æræBâ&&—G&'’W‡FW&æÂ÷væW"6WBâ—Bf–ÇFW'2f—†V@§7G&–æw2æBæöâ×7G&–ær6Æ÷G2Â&W6W'fW2W‡FW&æÂ÷væW'2æBFW&—fW2F†P¦F–ffW&Væ6R–â6Vç7W26÷7G2f÷"F†Rv†öÆR&ö¦V7FVBg&ÖR7G&VÒà¦g&ÖUöÆ–5ö6†&vVv—fW2F†RW†7Bf—'7B6†&vRæB¦W&ò6V6öæ@¦6†&vRWfVâv—F‚&–÷"F&ÆRÆ–2÷"âW‡FW&æÂ÷væW"âF†R–çW@§7F–ÆÂ77VÖW2F†Rg&ÖRvÆ²7WÆ–W2F†R&–v‡BfÇVW2æBf—†VBfÆw2à¦Æ–2×7G&–ærÖ6÷VçBæÇV6†V6·2Æ–6VBf&&w2æBF†RG&ç6—F–öâg&öÐ§6†&VBF&ÆRæBÆö6Â7F÷&vRFòÆö6Â&VfW&Væ6RæBF†Vâæò÷væW"à ¥F†RF–væ÷7F–27F6²–çFW'&WFW"&V6÷&G2F†R÷WF6öÖRöbÖW76vRÖ†æFÆW §&WG&–W27&÷72&÷FV7FVB6ÆÂæB&W7F÷&W2F†R&Wf–÷W2÷WF6öÖRöà§&WGW&ââF†R¶æ’†&æW72•öf–ÇW&U÷7FGW5öFWVæG5ööåö÷våö†æFÆW& ¦6†V6·2F†R7FGW2Ö–ærf÷"ÆÂ6öÖ&–æF–öç2öb–ç7FÆÆVB†æFÆW"À§&WG'’÷WF6öÖRæBÖVÖ÷'’ÖÖW76vRfÆrâæW7FVB–çfö6F–öç2æB&WVFV@¦ÆÆö6F–öâf–ÇW&W2GW&–ærF&ÆR7F÷&W2&RW†V7WF&ÆRFW7G2âF†RÖ–æp¦ÆöæRFöW2æ÷BW7F&Æ—6‚v†–6‚†æFÆW"&â÷"v†WF†W"F†RwVW7B7G&–æp¦†2F†R6ÖR–FVçF—G’2F†R&VfW&Væ6RÆÆö6F÷"w2ÖW76vRà  ¢222f—'GVÂf–ÆR7F÷&vP ¥F†R¶æ’†&æW72v÷&·76U÷&WÆ6VÖVçE÷&W6W'fW5ö÷F†W%ö6†&vW6 ¦6†V6·2F†R'VçF–ÖR6†&vR6Æ7VÆF–öâf÷"&&—G&'’Ö6†–æR×v÷&B6—¦W0¦æBÆ–Ö—G2âw&÷wF‚×W7Bf—B&÷F‚Æ–Ö—G2â6ÖÆÆW"&WÆ6VÖVçBÖ§&VGV6RW6vRWfVâgFW"F†R†÷7BÆ÷vW'2Æ–Ö—B&VÆ÷rF†RW†—7F–æp§F÷FÂâ&VÆV6–ærF†RæWr6öçFVçG2ÆVfW2W†7FÇ’F†R÷F†W"f–ÆW2p¦6†&vRâF†—277VÖW2F†RöÆBÆVæwF‚—26†&vVBöæ6Râ†æFÆR–FVçF—G’À§F†RF–Ö–æröbF†RÆ7BG&÷gFW"VæÆ–æ²÷"&VæÖRÂæBÆÆö6F–öà¦f–ÇW&W2&R÷WG6–FRF†—2&—F†ÖWF–26†V6²â'W7BFW7G2W†W&6—6RF†P§6†&VB6÷VçFW'2æB2Ö†÷7BFW7G26ö×&Rv†B÷Vâ†æFÆW2&VBà ¢222çVÖW&–2Æö÷6öçfW'6–öâ÷&FW  ¦f÷%ö6öçfW'6–öå÷&V6VFVæ6V6ÆÇ2F†R'VçF–ÖRw2çVÖW&–5öf÷%÷v—F†v—F€§F‡&VR&&—G&'’'—FW26VÆV7F–ærF†Rf—fR÷&–v–æÂ–çWB6Æ76W2‡F&ÆRÀ¦–çFVvW"¦W&òæBöæRÂæVvF—fRfÆöF–ær¦W&òæBfÆöF–æröæR’âF†P§'6W"&wVÖVçB—2Vç&V6†&ÆRæB6ÆÂf–Ç2F†R&ööbâF†—2ÆWG0¤¶æ’6†V6²F†R–çFVvW"¦W&ò×7FWW†6WF–öâÂÆ–Ö—BÂ7FWæB–æ—F–À¦÷W&æB&–÷&—G’ÂæBF†R÷&–v–æÂf–Æ–ærF&ÆRw2–FVçF—G’v—F†÷W@§Vçv–æF–ærF†R7G&–ær'6W"â'W7BFW7B6†V6·2F†R6ÖR#R6öÖ&–æF–öç0§F‡&÷Vv‚F†R&öGV7F–öâw&W"æBW†W&6—6W2'6VB&÷VæG2Âg&7F–öæÀ§7FW2æBF†RVffV7Böb7G&–ær–æ—F–ÂfÇVRöâW'&÷"&–÷&—G’à¥'6–ær&&—G&'’çVÖW&–27G&–æw2—26W&FRö&Æ–vF–öâà ¢222GFW&â&6·&VfW&Væ6W0 ¦&6·&VfW&Væ6V6VÆV7G2âV&Æ–W"6GW&R'’—G2öæRÖ&6VBçVÖ&W"à¥¦W&òÂ'6VçBæBVæf–æ—6†VB&VfW&Væ6W2&R–çfÆ–Bâ÷6—F–öâ6GW&P§&WVW7G2&6·G&6¶–ærÂ–æ6ÇVF–ærv†Vâ—B—2F†RöæÇ’6GW&Râ7à§6VÆV7G2F†RW†7BVæGö–çG2Fò6ö×&Râ6ö×&—6öå÷&ævV&÷VæG2F†P§6VÆV7FVB6Æ–6RæB—G2v÷&²6†&vR77VÖ–ærfÆ–B6GW&R&V6÷&G2à¥F†R6÷W&6R6†V6²–ç2F†RF‡&VRF—7F6‚'&æ6†W2â7V&¦V7B6ö×&—6öâÀ§F†R6V&6‚7F6²æBF†R7&VF–öâöbF†R&V6÷&G2&VÖ–â6W&FRà ¢222GFW&â6†ö–6R7F6° ¦&WG'•öÆWfVÆ6ö×WFW2F†RFWF‚Fò&W7F÷&RâW6…ö6†ö–6Væ@¦&W7VÖUö6†ö–6V6†÷rF†BVæF–ær6†ö–6W2W6RfWvW"VçG&–W2F†âF†P¦7F—fRÖF6‚FWF‚Â–æ6ÇVF–ærgFW"ç’çVÖ&W"öb–çFW'fVæ–ær÷2à¤â÷F–öæÂFöÒ&WG&–W2öæ6RBF†R&VçBÆWfVÂæB&VÖ÷fW2—G2g&ÖRà¤÷F†W"VçF–f–W'2Ö’&WF–âF†Rg&ÖRBF†RFVWW"ÆWfVÂâF†R7F6°¦6â&V6‚#VçG&–W2öæÇ’öâVçG'’FòF†R&V¦V7FVBFWF‚#à¥F†R6†V6¶W"6ö×&W2&÷F‚W6†W2ÂF†RFWF‚Æ–Ö—BæBF†R&WG'’Æö÷à¥F†—2ÖöFVÂ77VÖW2V6‚÷F–öæÂÖF6‚6öç7VÖW2öæR'—FRÂg&W6€¦6GW&W2VçFW"öæRÆWfVÂæBWfW'’6fVBfÆrFW67&–&W2—G2VçF–f–W"à¤—BFöW2æ÷B&÷fR6V&6‚6ö×ÆWFVæW72÷"F†Rv÷&²'VFvWBà ¢222&–æ'’66Æ–æp ¦66ÆU÷66†VGVÆV6†V6·2F†BF†RÆö÷föÆÆ÷v–ær2–çFVvW"6öçfW'6–öà¦æB6Æ×–ærFW&Ö–æFW2æB6öç7VÖW2F†RW†7B&WVW7FVBW‡öæVçBà¤WfW'’f7F÷"—2–âF†Ræ÷&ÖÂ&–æ'“cB&ævRâæöæf–æÂF÷vçv&@§7FWÆVfW2BÆV7BSB&—G2öbF÷vçv&B66Æ–ærâWfVâ&öGV7@§&÷VæFVBWFòF†RÆV7Bæ÷&ÖÂfÇVRv–ÆÂVæB&VÆ÷rF†R†Æb×Væ—@§F‡&W6†öÆBf÷"F†R6ÖÆÆW7B7V&æ÷&ÖÂâ¶æ’6†V6·2F†BF†R'W7Bf7F÷ ¦†2F†RW‡V7FVB&–6VBW‡öæVçBÂ¦W&ò6–vâæB¦W&òg&7F–öââF†W6P¦6†V6·277VÖR&–æ'“cB×VÇF—Æ–6F–öâv—F‚&÷VæB×FòÖæV&W7BÂF–W2×FòÖWfVâà¥F†R–çFVvW"&÷VæF–ær÷&6ÆRæBÇV6ö×&—6öç26÷fW"çVÖW&–6Â&W7VÇG0§6W&FVÇ’â6–væÆ–æræâ&V†f–÷"FWVæG2öâF†R†÷7BÆFf÷&Òà ¤öâæ÷&ÖÂÇV&WGW&â–ç6–FRæW7FVB2ÆöFW"Â&W7F÷&Uö'&–FvU÷v–æF÷v ¦ÖöFVÇ2F†R&Vv—7FW"v–æF÷r&Vf÷&R&W7VÇBÆ6VÖVçBâf—†VBÖ&wVÖVç@¦6ÆÆVR6öçG&–'WFW2—G2Æ—fR&Vv—7FW'2â†–FFVâ×f&&r6ÆÆVP¦6öçG&–'WFW2æ–Âf÷"V6‚öÆBf—†VB&wVÖVçBÂF†R7W'&VçBW‡G&fÇVW2À¦6÷’öbF†R6ÆÆVRgVæ7F–öâÂæBF†RÆ—fR&Vv—7FW'2–âF†B÷&FW"à¥F†R6÷’7F÷2v†VâF†R6ÆÆW"6VÆÇ2÷"6†–ÆBfÇVW2'Vâ÷WBÂ&W6W'f–æp§F†R÷&–v–æÂgVæ7F–öâ6Æ÷BæBÆÂ6VÆÇ2÷WG6–FRF†R÷fW&ÆâF†P¦6†V6¶W"–ç2F†R'VçF–ÖRVÆ–v–&–Æ—G’6†V6·2ÂW‡G&Æöö·WÂ—FW&F÷ ¦÷&FW"æB6÷’Æö÷âF†RÖöFVÂ77VÖW2F—7F–æ7B&Vv—7FW"6VÆÇ2æBF¶W0§F†R÷væW"æB7W'&VçB&Vv—7FW"fÇVW2g&öÒF†RÖF6†–ær4ÄÂæBF†P§&WGW&æVBg&ÖRâf÷"7V66W76gVÂ&WGW&â†öö²Â'&–FvUö†ööµöVF—F6†V6·0§F†B&WÆ6VÖVçB—2f—6–&ÆRBF†R&VÆö6FVBöfg6WBÂÆVfW2F—7F–æ7@¦6VÆÇ2–çF7BæBW†6ÇVFW2F†RF—7F6†W"7Vff—‚â—B77VÖW2F†RW‡÷6V@¦6VÆÂÆ–Ö—Bâ†öö²F—7F6‚Âf–ÇW&RæBF–ÂÖ6ÆÂ&WW6R&VÖ–â÷Vâà ¤f÷"FVWæW7FVBÆöFW"f–ÇW&W2ÂF†R†V&¶–ærÖöFVÂÖ÷fW2g&ÖW0¦–çFòF†R6fVBÆ—7Bg&öÒ–ææW&Ö÷7BFò÷WFW&Ö÷7Bâ—B6öç7VÖW2V6€¦7F—fR&ö÷BÖ&²æBW‡÷6W2F†Rf—'7Bg&ÖRöæÇ’v†VâF†R6fVBÆ—7@§v2V×G’âF†R&ö÷BÖöFVÂ—2W"6ö×öæVçBæB77VÖW2Ö&·27F’@¦÷"&÷fRF†R7W'&÷VæF–ær6ÆÆW"w2&ö÷B&÷VæF'’âf÷"W‡Æ–6—B&6P§F‡&÷w2ÂF†R6fVB7–çF†WF–2W'&÷"&÷ræBF†RÇV6Æ÷6R6VÆÇ2†fP§6W&FR÷væW'2âF†RÖöFVÂG&–ç2VÆ–v–&ÆR†Vg&ÖR6Æ÷6R6VÆÇ2–à¦–ææW&Ö÷7BÖf—'7Bg&ÖR÷&FW"æB&WfW'6R&Vv—7G&F–öâ÷&FW"âF†R&W6W@§vÆ²6öç7VÖW2F†B6GW&VB&Vf—‚–âF†R6ÖR÷&FW"&Vf÷&R÷&F–æ'¦6Æ÷6R&ö6W76–ærâF†R6÷W&6R6†V6·26÷fW"F†RVÆ–v–&–Æ—G’'&æ6†W2À§&ö÷B&W7F÷&F–öâÂG&ç6fW"ÂæBW†—7F–ær&W6WBF‚âF†RÖöFVÂF¶W0¦g&ÖRVÆ–v–&–Æ—G’æBF†R&ö÷B&÷VæF'’2–çWG2à ¥F†R†VÖg&ÖR&ö÷BÖöFVÂ–âg&ÖRç'6FW&—fW2g&W6‚Ö&²g&öÒF†P¦7W'&VçBÆVæwF‡2öbF†R6Æ÷BÂf&&rÂö&¦V7BæB†÷7B×7F6²&ö÷BÆæW2à¥&Vg&W6†–ærâW†—7F–ærg&ÖRF¶W2F†RÖ–æ–×VÒöbV6‚7W'&VçBÆVæwF€¦æB—G2&Wf–÷W2Ö&²âWfW'’–ç7FÆÂÂ&Vg&W6‚æB&W7F÷&R&W6W'fW0§F†R7W'&÷VæF–ær6ÆÆW"&Vf—‚âg&W6†Ç’–ç7FÆÆVBg&ÖR6â&VÆV6P¦—G2VçF—&R&ö÷B7Vff—‚v†–ÆRF†R&¶VBg&ÖRW‡÷6W2F†R6ÖRÆ—fP§fÇVW2F‡&÷Vv‚F‡&VBG&6RâF†RÖöFVÂ&VG2&Vv—7FW"æB6Æ÷6W ¦6VÆÇ2æBF†R6†&VBf&&rÆ—7Bg&öÒF†R6ÖR7W'&VçB7F÷&RÂ–æ6ÇVF–æp¦Æ–6W2â6÷W&6R6†V6·2föÆÆ÷rg&ÖR7&VF–öâÂ7F—fF–öâÂ&Vg&W6‚À§&¶–æræBF†R6öÆÆV7F÷"w27F—fRæBf–ÆVB×F‡&VBG&fW'6ÂâF†P¦6ö×÷6—F–öâ77VÖW2F†R6ÆÆW"&Vf—‚7W'f—fW2–çFW'fVæ–ærdÒ7F–öç0¦æBF†R&¶VBF‡&VB—2&V6†&ÆRâ—BFöW2æ÷B&÷fRF†R6öÆÆV7F÷"w0¦gVÆÂG&ç6—F—fR&V6†&–Æ—G’÷"ÖöFVÂÆÆö6F–öâf–ÇW&Rà ¥F†RÖ&²G&fW'6ÂÖöFVÂ6ö×÷6W2â÷&F–æ'’7G&öærF‚g&öÒ6VV@§FòF†R&W7VÖVBF‡&VBv—F‚F†R÷WFvö–ærVFvW27WÆ–VB'’F†@§F‡&VBw2G&6Râ—B&÷fW2F†BG&–æVBÖ&²72f—6—G2F†RF‡&V@¦æBWfW'’6VÆV7FVBfÇVR–â—G2&¶VB&÷râF—&V7B&W7VÖR&ö÷G2F†P§F‡&VB&Vf÷&R7F—fF–öââæW7FVB&W7VÖRVæG26†–ÆB&ö÷BæB6à¦G&÷F†R6†–ÆB7Vff—‚v†–ÆR&WF–æ–ærF†RöÆFW"&W7VÖW"&ö÷BâÆ—fP§w&W"&V6†W2—G2F‡&VBF‡&÷Vv‚F†Rw&W"w2÷&F–æ'’gVæ7F–öà¦VFvRâgFW"7FFRV&Æ–6F–öâæB&VÖ÷fÂöbF†RG&ç6–VçB&W7VÖP§&ö÷BÂF†R&¶VB&÷r—2&WF–æVBF‡&÷Vv‚&VÖ–æ–ær7G&öærF‚à¥F†RF†V÷&VÒW6W2F†RÆ—fRG&6R&÷rgFW"ç’FöÖ–2G&–ÖÖ–æröbF†P¦W‡÷6VBW'&÷"7F6²â—BFöW2æ÷B&WF–â&¶VBF‡&VBv†÷6RÆ7@§7G&öær&VfW&Væ6R†2&VVâ&VÖ÷fVBà ¥v—F‚2Ö†÷7BVæ&ÆVBÂFöÖ–2Ö&¶–ær6ÆV'26†&VB&Vv—7FW"6VÆÇ2&÷fRF†R’F÷öæÇ§v†Vâf—'7Bf—6—F–ærf–ÆVBF‡&VBv†÷6RÆ7B7F—fF–öâ—2âW‡÷6V@¤ÇVg&ÖRâ7F÷Ö&Vf÷&RÖFöÖ–2G&fW'6Â7F–ÆÂG&6W2F†RVçG&–ÖÖV@§&÷râF†RÖöFVÂ–âg&ÖRç'6föÆÆ÷w26Æ÷B”G2F‡&÷Vv‚F†R6ÆV"æBF†P§7V'6WVVçBG&6Râç’WfÇVRÆ–2öb6ÆV&VB6VÆÂ&VG2æ–ÂÂv†–ÆP¦WfW'’÷F†W"6VÆÂ¶VW2—G2fÇVRââö&¦V7Bf÷VæBöæÇ’–â6ÆV&VB6VÆÇ0¦FG2æòæWr&Vv—7FW"VFvRÂæBâö&¦V7BÇ&VG’öâF†RÖ&²VWVP§&VÖ–ç2VWVVBââV&Æ–W"66â÷"æ÷F†W"7G&öær&VfW&Væ6R6à§F†W&Vf÷&R&WF–âF†Rö&¦V7B–âF†B7–6ÆRâ6÷W&6R6†V6·26÷fW §6VÆV7F–öâöbF†RW‡÷6VB7F—fF–öâÂ’F÷WFFW2ÂF†R6†&VBÖ6VÆÀ§w&—FRæBF†RG&ç6—F–öâg&öÒ&RÖFöÖ–2G&fW'6ÂFòFöÖ–2Ö&¶–ærà ¥F†R7–æ6‡&öæ÷W2†V†öö²ÆVFvW"¶VW27F6²ÖFWF‚Ö&¶W"f÷"V6€¦FF—F–öæÂFV'Vr&÷râæ÷&ÖÂ&WGW&â6öç7VÖW2F†RÖF6†–ærÖ&¶W ¦æB&÷rWfVâ–b†öö²F—6&ÆVB—G6VÆbâf–ÆVB&WGW&â†öö²ÆVfW0§F†R—"f÷"&÷FV7FVB&V6÷fW'’÷"FW&Ö–æÂ6ÆVçWâF†RÖW76vP¦†æFÆW"7F–ÆÂ6VW2F†Rf–Æ–ær&÷w2ÂF†Vâ&V6÷fW'’&VÖ÷fW2öæÇ¦Ö&¶W'2&÷fRF†R&÷FV7FVB&÷VæF'’&Vf÷&RVçFW&–ær6Æ÷6RÖWF†öG2à¥FW&Ö–æÂ6ÆVçW&W6W'fW2F†R6ÆÆW"w2FV'Vr&÷r&Vf—‚âF†R6÷W&6P¦6†V6·26÷fW"ÇVÂ&÷FV7FVBÖ6ÆÂÂFöf–ÆRæB—'2VçG'’Â&WGW&à¦F—7F6‚Â&V6÷fW'’÷&FW"æB&ÆÆVÂgVæ7F–öâ÷6—FRöÆö6ÂW6‚æ@§÷âF†RÖöFVÂ77VÖW2æW7FVBG&6¶VBVçG&–W2–æ7&V6R–â†V ¦FWF‚Â6ÆÆ&6·2&Ææ6Rç’FV×÷&'’&÷w2F†W’÷vâÂæBF†P§6W&FR6÷&÷WF–æR÷"†÷7BÖ&6R6ÆVçWFöW2æ÷B&VÖ÷fRG&6¶V@§7–æ6‡&öæ÷W2&÷w2Ç&VG’†æFÆVB'’F†RÆVFvW"â—BG&6·2&÷p¦–FVçF—G’&F†W"F†âfÇVW2†öö²Ö’VF—Bà ¤'&–FvVB†VF—7F6‚6âFV×÷&&–Ç’Æ–vâF†R&WG'’FWF‚f÷"¦æF—fRW'&÷&÷"76W'FâF†R&÷FV7FVB×7F6²ÖöFVÂ6÷VçG2W†7FÇ§F†RÖ&¶VBÇVg&ÖW2æBFÖ—G26†ævRöæÇ’v†VâF†B6÷VçBWVÇ0§F†R÷6—F—fRæF—fRÖFWF‚F–ffW&Væ6RâWfW'’æöâÔÇVg&ÖR&Æö6·2F†P¦6†ævRÂ–æ6ÇVF–ær&÷FV7FVB7F—fF–öâv†÷6RæF—fR6†&vR—0¦Ç&VG’&¶VBâF†R6fVB&WG'’FWF‚—2&W7F÷&VBgFW"F†RæF—fP¦–çfö6F–öâ&WGW&ç2V—F†W"&W7VÇBÂ&Vf÷&Rf–ÆVBÖg&ÖR&ö6W76–ærà¥F†R6†V6¶W"–ç2F†R66÷VB6ÆÂæBF†R6öç7VÖW'2öbF†RF§W7FV@¦FWF‚âF†RÖöFVÂ&ö¦V7G2F†R7W'&VçB†V7F6²æB77VÖW2—G0¦7F—fRÖ&¶W'2&W&W6VçBF†R6÷'&W7öæF–ærÆ—fRæF—fR6†&vW2à¤—B77VÖW2F†RæF—fR6ÆÂ&WGW&ç2æ÷&ÖÆÇ’Fò—G2'W7B6ÆÆW"À¦–æ6ÇVF–ærv†Vâ—B&WGW&ç2âW'&÷"fÇVRà ¥F†R&÷FV7FVB×7F6²Ö&¶W"&ööb6öææV7G2F†B6ö×&—6öâFò6öæ7&WFP¤ÇV7F—fF–öç2âg&W6‚÷"&VG’g&ÖR†26ÆV"Ö&¶W"âFÖ—GF–æp¦æÖVB6ÆÂ6WG2—G2Ö&¶W"æBFG2öæRæF—fR6†&vRâ66WF–æp§&W7VÇG26ÆV'2F†RÖ&¶W"&Vf÷&RF†Rg&ÖR'Vç2v–ââÆ—fRÖ&¶W §&W—2öæR6†&vRÂv†–ÆR&WÆ’öbâÇ&VG’&¶VBÖ&¶W"ÆVfW0§F†RæF—fRfÆö÷"–çF7Bâ&VG’g&ÖR6âÆVfRv—F†÷WB6†æv–ærF†P¦6÷VçBâ7–æ6‡&öæ÷W2&V6÷fW'’6ÆV'2æB&W—2öæÇ’F†Rf–ÆVB7Vff—‚à¤6÷&÷WF–æR&V6÷fW'’&W6WG2F†RÆ—fRFWF‚æBÆVfW2F†RöÆBÖ&¶W ¦&—G2&¶VBâF†W6RG&ç6—F–öç2W7F&Æ—6‚F†RæÖVBÖ6ÆÂFWF€¦F–ffW&Væ6RBÇVÖöæÇ’7–æ6‡&öæ÷W2'&–FvR&WG'’ö–çG2v†VâF†P§&WG'’FWF‚—2F†R7W'&÷VæF–ærfÆö÷"âF†RÖöFVÂ77VÖW2Vç&VÆFV@¦æF—fR6ÆÇ2&Ææ6RF†V—"÷vâ6†&vW2ÂæBç’÷WG7FæF–æp§&÷FV7F–öâ÷"6Æ÷6R6†&vR—266÷VçFVBf÷"6W&FVÇ’â&¶V@¦7F—fF–öç2&V6VFRæWvÇ’6†&vVB7F—fF–öç2à

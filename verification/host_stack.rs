@@ -244,6 +244,26 @@ verus! {
         if native + dispatches + 1 >= NATIVE_LIMIT { None } else { Some(native + 1) }
     }
 
+    // Count at peer entry, before that callback calls Lua again. The
+    // initial outer protection pays one level. Each later round keeps
+    // the prior frames live and adds reentry, conversion and, optionally,
+    // its own protection. Earlier guards in the round see smaller depths.
+    spec fn conversion_peer_depth(entry: int, protected: bool) -> int {
+        if protected { 3 * entry } else { 2 * entry }
+    }
+
+    proof fn repeated_conversion_peer_bound(entry: int, protected: bool)
+        requires entry >= 1,
+        ensures
+            conversion_peer_depth(1, protected) == if protected { 3int } else { 2int },
+            conversion_peer_depth(entry + 1, protected) - conversion_peer_depth(entry, protected)
+                == if protected { 3int } else { 2int },
+            (conversion_peer_depth(entry, protected) < NATIVE_LIMIT)
+                == (entry <= if protected { 66int } else { 99int }),
+    {
+        assert(NATIVE_LIMIT == 200);
+    }
+
     // The worker check never consumes a native-depth allowance. Its two
     // numeric limits bound the VM counter, independently of the
     // native protected-call counter.

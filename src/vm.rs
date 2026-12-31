@@ -2824,6 +2824,19 @@ impl Lua {
         result
     }
 
+    // Library comparisons enter a callback through lua_call. Keep this
+    // transient charge in the dispatch counter so the active error handler
+    // remains associated with the same native frame while the callback runs.
+    fn native_library_subcall(&mut self, target: Value, args: Values) -> Result<Values> {
+        if self.native_depth + self.sync_dispatches + 1 >= NATIVE_LIMIT {
+            return Err("C stack overflow".into());
+        }
+        self.sync_dispatches += 1;
+        let result = self.native_subcall(target, args);
+        self.sync_dispatches -= 1;
+        result
+    }
+
     fn call_named(
         &mut self,
         f: Value,
@@ -4526,6 +4539,8 @@ impl Lua {
     ) -> Result<Values> {
         match name {
             "print" => self.print_values(args, caller.copied()),
+            "pairs" if !args.is_empty() => self.native_pairs(args, caller.copied()),
+            "ipairsaux" => self.native_ipairs_next(args, caller.copied()),
             "tostring" if !args.is_empty() => self.native_tostring(args, caller.copied()),
             "warn" => self.warn(&args),
             name if name.starts_with("io.") => self.io_library(name, &args),
@@ -4691,7 +4706,7 @@ impl Lua {
                     // roots before comparing the next pair.
                     let mark = self.roots.mark();
                     // A native caller has no LT instruction to name __lt.
-                    let values = self.native_subcall(target, operands)?;
+                    let values = self.native_library_subcall(target, operands)?;
                     self.roots.restore(mark);
                     values.first().is_some_and(truth)
                 }
@@ -5045,11 +5060,9 @@ impl Lua {
         let arguments = arguments.collect();
         let outcome = if let Some(caller) = caller {
             self.roots.restore(*caller);
-            let result = self.invoke_transferred(first, arguments);
-            if let Ok(values) = &result {
-                self.roots.values(values);
-            }
-            result
+            // No guest code runs on success until the return hook
+            // installs editable result cells.
+            self.invoke_transferred(first, arguments)
         } else {
             self.call(first, arguments)
         };
@@ -5115,6 +5128,55 @@ impl Lua {
         }
         self.debug_state.failed = previous_trace;
         result
+    }
+
+    fn native_pairs(&mut self, mut args: Values, caller: Option<gc::Mark>) -> Result<Values> {
+        let first = args[0].clone();
+        let Some(method) = self.metamethod(&first, "__pairs") else {
+            return Ok(vec![Value::Native("next"), first, Value::Nil, Value::Nil]);
+        };
+        let mut slots = meta::NativeCallbackSlots::new(caller);
+        let results = slots.call(self, method, vec![first], None, &mut args);
+        slots.finish(self);
+        let mut results = results?;
+        results.resize(4, Value::Nil);
+        Ok(results)
+    }
+
+    fn native_ipairs_next(&mut self, mut args: Values, caller: Option<gc::Mark>) -> Result<Values> {
+        const NAME: &str = "ipairsaux";
+        let index = match crate::stdlib::integer(&at(&args, 1)) {
+            Ok(number) => Value::Int(number.wrapping_add(1)),
+            Err(reason) => return self.base_integer_error(NAME, args, 2, &reason),
+        };
+        let (index, value) = match self.lookup_op(at(&args, 0), index.clone()) {
+            Ok(meta::Operation::Ready(value)) => (index, value),
+            Ok(meta::Operation::Call(method, arguments, event)) => {
+                args.push(index);
+                let mut slots = meta::NativeCallbackSlots::new(caller);
+                let results = slots.call(
+                    self,
+                    method,
+                    arguments,
+                    Some((event, "metamethod")),
+                    &mut args,
+                );
+                slots.finish(self);
+                (args.pop().unwrap(), at(&results?, 0))
+            }
+            Err(message) => {
+                args.push(index);
+                return self.primitive_failure(args, message);
+            }
+        };
+        if value != Value::Nil {
+            return Ok(vec![index, value]);
+        }
+        // A nil return leaves the (possibly edited) index before it.
+        if self.debug_state.return_slots() {
+            self.debug_state.retain_native(std::iter::once(index));
+        }
+        Ok(vec![Value::Nil])
     }
 
     #[inline(never)]
@@ -5220,37 +5282,7 @@ impl Lua {
                 };
                 return Ok(args.split_off(start));
             }
-            "pairs" => {
-                if let Some(method) = self.metamethod(&first, "__pairs") {
-                    let mut results = self.call(method, vec![first])?;
-                    results.resize(4, Value::Nil);
-                    return Ok(results);
-                }
-                return Ok(vec![Value::Native("next"), first, Value::Nil, Value::Nil]);
-            }
             "ipairs" => return Ok(vec![Value::Native("ipairsaux"), first, Value::Int(0)]),
-            "ipairsaux" => {
-                let index = match crate::stdlib::integer(&at(&args, 1)) {
-                    Ok(number) => Value::Int(number.wrapping_add(1)),
-                    Err(reason) => return self.base_integer_error(name, args, 2, &reason),
-                };
-                let v = match self.lookup_op(first, index.clone()) {
-                    Ok(operation) => operation.finish(self)?,
-                    Err(message) => {
-                        args.push(index);
-                        return self.primitive_failure(args, message);
-                    }
-                };
-                if v != Value::Nil {
-                    return Ok(vec![index, v]);
-                }
-                // End of iteration returns only nil. The incremented
-                // index is still visible just before that result.
-                if self.debug_state.return_slots() {
-                    self.debug_state.retain_native(std::iter::once(index));
-                }
-                Value::Nil
-            }
             "next" => {
                 let Value::Table(id) = first else {
                     return self.base_argument(name, args, 1, Some("table"));

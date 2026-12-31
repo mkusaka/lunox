@@ -2783,27 +2783,40 @@ verus! {
     // END LUA RAWSET
 
     // BEGIN LUA IPAIRSAUX
-    // "ipairsaux" => {
+    // fn native_ipairs_next(&mut self, mut args: Values, caller: Option<gc::Mark>) -> Result<Values> {
+    //     const NAME: &str = "ipairsaux";
     //     let index = match crate::stdlib::integer(&at(&args, 1)) {
     //         Ok(number) => Value::Int(number.wrapping_add(1)),
-    //         Err(reason) => return self.base_integer_error(name, args, 2, &reason),
+    //         Err(reason) => return self.base_integer_error(NAME, args, 2, &reason),
     //     };
-    //     let v = match self.lookup_op(first, index.clone()) {
-    //         Ok(operation) => operation.finish(self)?,
+    //     let (index, value) = match self.lookup_op(at(&args, 0), index.clone()) {
+    //         Ok(meta::Operation::Ready(value)) => (index, value),
+    //         Ok(meta::Operation::Call(method, arguments, event)) => {
+    //             args.push(index);
+    //             let mut slots = meta::NativeCallbackSlots::new(caller);
+    //             let results = slots.call(
+    //                 self,
+    //                 method,
+    //                 arguments,
+    //                 Some((event, "metamethod")),
+    //                 &mut args,
+    //             );
+    //             slots.finish(self);
+    //             (args.pop().unwrap(), at(&results?, 0))
+    //         }
     //         Err(message) => {
     //             args.push(index);
     //             return self.primitive_failure(args, message);
     //         }
     //     };
-    //     if v != Value::Nil {
-    //         return Ok(vec![index, v]);
+    //     if value != Value::Nil {
+    //         return Ok(vec![index, value]);
     //     }
-    //     // End of iteration returns only nil. The incremented
-    //     // index is still visible just before that result.
+    //     // A nil return leaves the (possibly edited) index before it.
     //     if self.debug_state.return_slots() {
     //         self.debug_state.retain_native(std::iter::once(index));
     //     }
-    //     Value::Nil
+    //     Ok(vec![Value::Nil])
     // }
     // END LUA IPAIRSAUX
 

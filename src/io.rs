@@ -1,5 +1,5 @@
 //! VM-buffered standard output. No direct host descriptors are exposed.
-use super::{Lua, Result, Value, Values, bytes, gc, meta::TostringSlots, render};
+use super::{Lua, Result, Value, Values, bytes, gc, meta::NativeCallbackSlots, render};
 
 pub(super) fn output_fits(limit: Option<usize>, written: usize, count: usize) -> bool {
     limit.is_none_or(|max| count <= max.saturating_sub(written))
@@ -117,13 +117,17 @@ impl Lua {
         mut args: Values,
         caller: Option<gc::Mark>,
     ) -> Result<Values> {
-        let mut slots = TostringSlots::new(caller);
+        let mut slots = NativeCallbackSlots::new(caller);
         let outcome = self.print_arguments(&mut args, &mut slots);
         slots.finish(self);
         outcome
     }
 
-    fn print_arguments(&mut self, args: &mut [Value], slots: &mut TostringSlots) -> Result<Values> {
+    fn print_arguments(
+        &mut self,
+        args: &mut [Value],
+        slots: &mut NativeCallbackSlots,
+    ) -> Result<Values> {
         #[cfg(all(feature = "c-host", target_os = "linux"))]
         if self.peer.is_some() && self.host_print(args, slots)? {
             return Ok(vec![]);

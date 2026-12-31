@@ -2328,7 +2328,12 @@ verus! {
 //         Activation::Api(f) => f.trace(&mut visit),
 //         Activation::Closing(handler, _) => visit(handler),
 //         Activation::Protected(Some(handler), _) => handler.trace(&mut visit),
-//         Activation::Pairs | Activation::Forward | Activation::Protected(None, _) => {}
+//         Activation::Pairs(row) => {
+//             for (_, slot) in row.0.iter() {
+//                 visit(&slot.borrow());
+//             }
+//         }
+//         Activation::Forward | Activation::Protected(None, _) => {}
 //         #[cfg(feature = "c-host")]
 //         Activation::Call(_) => {}
 //     }
@@ -2715,7 +2720,7 @@ verus! {
 //             Some(
 //                 Activation::Lua(_)
 //                     | Activation::Protected(_, None)
-//                     | Activation::Pairs
+//                     | Activation::Pairs(_)
 //                     | Activation::Forward
 //             )
 //         )
@@ -2757,26 +2762,41 @@ verus! {
 // END heap_hook_dofile_entry
 
 // BEGIN heap_hook_pairs_entry
-// ByteExit::TailCall(Value::Native("pairs"), mut args) if !args.is_empty() => {
-//     if self.trace_heap_entry(stack, traced) {
-//         self.debug_state.push(Value::Native("pairs"));
+// ByteExit::TailCall(target @ Value::Native("pairs"), mut args)
+//     if !args.is_empty() =>
+// {
+//     let visible = self.trace_heap_entry(stack, traced);
+//     if visible {
+//         self.debug_state.push(target.clone());
 //         self.transfer_hook("call", &mut args)?;
-//         if self.debug_state.return_slots() {
-//             self.debug_state.retain_native(args.iter().cloned());
-//         }
 //     }
-//     stack.push(Activation::Pairs);
-//     let value = args.first().ok_or("pairs expects a value")?;
-//     if let Some(method) = self.metamethod(value, "__pairs") {
-//         action = ByteExit::TailCall(method, vec![value.clone()]);
+//     if !tail
+//         && redirects == 0
+//         && let Some(Activation::Lua(caller)) = stack.last()
+//     {
+//         caller.release_arguments(self, &target, &args);
+//     }
+//     let value = args[0].clone();
+//     let method = self.metamethod(&value, "__pairs");
+//     let bindings = if visible {
+//         self.debug_state.retain_native(args.into_iter());
+//         self.debug_state.locals.last().unwrap().bindings.clone()
 //     } else {
-//         action = ByteExit::Return(vec![
-//             Value::Native("next"),
-//             value.clone(),
-//             Value::Nil,
-//             Value::Nil,
-//         ]);
+//         Rc::new(
+//             args.into_iter()
+//                 .map(|value| (Rc::from("(C temporary)"), Slot::new(value.into())))
+//                 .collect(),
+//         )
+//     };
+//     for (_, slot) in bindings.iter() {
+//         self.roots.slot(slot);
 //     }
+//     stack.push(Activation::Pairs(PairsSlots(bindings)));
+//     action = if let Some(method) = method {
+//         ByteExit::TailCall(method, vec![value])
+//     } else {
+//         ByteExit::Return(vec![Value::Native("next"), value, Value::Nil, Value::Nil])
+//     };
 //     continue;
 // }
 // END heap_hook_pairs_entry
@@ -2839,9 +2859,14 @@ verus! {
 // END heap_hook_lua_entry
 
 // BEGIN heap_hook_native_return
-// Some(Activation::Pairs | Activation::Forward | Activation::Protected(_, _)) => {
-//     match stack.pop() {
-//         Some(Activation::Pairs) => values.resize(4, Value::Nil),
+// Some(
+//     Activation::Pairs(_) | Activation::Forward | Activation::Protected(_, _),
+// ) => {
+//     let _pairs = match stack.pop() {
+//         Some(Activation::Pairs(row)) => {
+//             values.resize(4, Value::Nil);
+//             Some(row)
+//         }
 //         Some(Activation::Protected(_, base)) => {
 //             if self.native_depth > native_floor
 //                 && charged_boundary(stack.len(), base)
@@ -2853,9 +2878,10 @@ verus! {
 //                 action = ByteExit::Return(values);
 //                 continue;
 //             }
+//             None
 //         }
-//         _ => {}
-//     }
+//         _ => None,
+//     };
 //     let traced_return = traced.last() == Some(&stack.len());
 //     if self.threads.yield_depth == Some(self.depth + 1) || traced_return {
 //         self.transfer_hook("return", &mut values)?;
@@ -3070,6 +3096,7 @@ verus! {
 //                 | "string.format"
 //                 | "print"
 //                 | "tostring"
+//                 | "ipairsaux"
 //         ) | Value::Function(_)
 //     )
 //     && let Some(Activation::Lua(caller)) = stack.last()

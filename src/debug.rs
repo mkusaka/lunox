@@ -1351,7 +1351,12 @@ impl Lua {
         // A native can enable return hooks during the call.
         let result = entry.and_then(|mut v| {
             if !self.debug_state.native_yield && self.debug_state.hook_enabled {
-                self.roots.values(&v);
+                // Native return values become editable hook cells before
+                // any guest code runs. A second snapshot would keep values
+                // alive after the hook has overwritten their only slot.
+                if !matches!(self.debug_state.stack.last(), Some(Value::Native(_))) {
+                    self.roots.values(&v);
+                }
                 self.transfer_hook("return", &mut v)?;
             }
             Ok(v)

@@ -782,7 +782,9 @@ impl Frame {
     pub(super) fn release_arguments(&self, vm: &Lua, target: &Value, args: &[Value]) -> bool {
         match target {
             Value::Function(_)
-            | Value::Native("string.gsub" | "string.format" | "print" | "tostring") => {}
+            | Value::Native(
+                "string.gsub" | "string.format" | "print" | "tostring" | "pairs" | "ipairsaux",
+            ) => {}
             Value::Native(name @ ("pcall" | "xpcall")) if Lua::valid_protection(name, args) => {}
             Value::Native("coroutine.resume") if matches!(args.first(), Some(Value::Thread(_))) => {
             }
@@ -822,7 +824,7 @@ impl Frame {
             }
             Value::Native(
                 "pcall" | "xpcall" | "coroutine.resume" | "string.gsub" | "string.format" | "print"
-                | "tostring",
+                | "tostring" | "pairs" | "ipairsaux",
             ) => true,
             _ => false,
         };

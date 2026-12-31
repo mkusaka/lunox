@@ -4,13 +4,13 @@ use super::{
 };
 
 // The native call starts with ordinary argument roots. On the first
-// __tostring callback, editable debug cells take over the live values.
-pub(super) struct TostringSlots {
+// guest callback, editable debug cells take over the live values.
+pub(super) struct NativeCallbackSlots {
     caller: Option<gc::Mark>,
     live: Option<(usize, Bindings)>,
 }
 
-impl TostringSlots {
+impl NativeCallbackSlots {
     pub(super) fn new(caller: Option<gc::Mark>) -> Self {
         Self { caller, live: None }
     }
@@ -46,10 +46,28 @@ impl TostringSlots {
         value: Value,
         args: &mut [Value],
     ) -> Result<Value> {
+        // luaL_callmeta crosses a non-yieldable native call boundary.
+        let charged = vm.debug_state.locals.last().is_some();
+        if charged && vm.native_depth + vm.sync_dispatches + 1 >= super::NATIVE_LIMIT {
+            return Err("C stack overflow".into());
+        }
+        vm.native_depth += usize::from(charged);
+        let outcome = self.call(vm, method, vec![value], None, args);
+        vm.native_depth -= usize::from(charged);
+        vm.tostring_metamethod_result(outcome?.into_iter().next(), Some(args))
+    }
+
+    pub(super) fn call(
+        &mut self,
+        vm: &mut Lua,
+        method: Value,
+        arguments: Values,
+        name: Option<(&str, &'static str)>,
+        args: &mut [Value],
+    ) -> Result<Values> {
         if self.live.is_none() {
             let Some(frame) = vm.debug_state.locals.last() else {
-                let outcome = vm.call(method, vec![value])?;
-                return vm.tostring_metamethod_result(outcome.into_iter().next(), Some(args));
+                return vm.invoke_named_with_transfer(method, arguments, name, false);
             };
             let base = frame.bindings.len();
             if let Some(caller) = self.caller {
@@ -62,18 +80,12 @@ impl TostringSlots {
             frame.root_for_hook(&mut vm.roots);
             self.live = Some((base, frame.bindings.clone()));
         }
-        // luaL_callmeta crosses a non-yieldable native call boundary.
-        if vm.native_depth + vm.sync_dispatches + 1 >= super::NATIVE_LIMIT {
-            return Err("C stack overflow".into());
-        }
-        vm.native_depth += 1;
-        let outcome = vm.invoke_named_with_transfer(method, vec![value], None, true);
-        vm.native_depth -= 1;
+        let outcome = vm.invoke_named_with_transfer(method, arguments, name, true);
         let (_, cells) = self.live.as_ref().unwrap();
         for (value, (_, cell)) in args.iter_mut().zip(cells.iter()) {
             *value = cell.borrow().clone();
         }
-        vm.tostring_metamethod_result(outcome?.into_iter().next(), Some(args))
+        outcome
     }
 
     pub(super) fn finish(self, vm: &mut Lua) {
@@ -334,7 +346,7 @@ impl Lua {
         mut args: Values,
         caller: Option<gc::Mark>,
     ) -> Result<Values> {
-        let mut slots = TostringSlots::new(caller);
+        let mut slots = NativeCallbackSlots::new(caller);
         let outcome = slots.convert(self, args[0].clone(), &mut args);
         slots.finish(self);
         outcome.map(|value| vec![value])
