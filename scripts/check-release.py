@@ -22,9 +22,8 @@ REQUIRED = [
 # Retire an entry with its implementation and verification evidence.
 OPEN = {
     "in-process-abi": [
-        "Nested Lua and C loader failure frames, slot edits and close timing",
-        "Allocator accounting, collection and finalization across host callbacks",
-        "Callback depth on fallback worker stacks",
+        "Unnamed temporaries of Lua frames retained by a failed loader",
+        "Allocation refusal in the parser, C call hooks on Lua functions and plain Lua recursion",
     ],
     "vm-refinement": [
         "Refine source evaluation and compiler output to Lua 5.5.1 semantics",
