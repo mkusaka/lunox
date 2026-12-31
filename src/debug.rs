@@ -29,7 +29,7 @@ struct DebugUpvalue {
 pub(super) struct UpvalueIds {
     // Frames already executing or suspended may still hold the previous
     // closure snapshot. Only joined functions need a live override.
-    pub(super) joined: super::HashMap<usize, Vec<Slot>>,
+    pub(super) joined: super::DeferredMap<usize, Vec<Slot>>,
     entries: Vec<(std::rc::Weak<std::cell::RefCell<Value>>, u64)>,
     next: u64,
 }
@@ -436,7 +436,7 @@ impl DebugState {
     // label table to every frame.
     pub(super) fn register_name<'a>(
         &'a self,
-        functions: &'a super::HashMap<usize, super::Rc<super::bytevm::ByteFn>>,
+        functions: &'a super::DeferredMap<usize, super::Rc<super::bytevm::ByteFn>>,
         level: usize,
         index: usize,
     ) -> Option<&'a [u8]> {

@@ -791,7 +791,7 @@ impl Lua {
         #[cfg(target_os = "linux")]
         let entry = self.debug_state.bridge_entry;
         #[cfg(not(target_os = "linux"))]
-        let entry = None::<usize>;
+        let entry = self.debug_state.require_base;
         let saved = if !self.debug_state.stack.is_empty()
             && let Some(base) = self.debug_state.require_base
             && depth > base + 1
