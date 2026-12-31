@@ -57,6 +57,35 @@ pub(crate) fn begin_resume(state: &mut State, args: Values) -> Option<(Stack, By
     }
 }
 
+// What a run leaves its thread as. A yield parks the frames as they are, so
+// protected calls keep their handlers, and an error keeps them for the reset.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures match outcome {
+        Ok((values, yielded)) => out.1 == Ok::<Values, Value>(values)
+            && (yielded ==> out.0 == State::Suspended(stack))
+            && (!yielded ==> out.0 is Dead),
+        Err((error, kind)) => out.1 == Err::<Values, Value>(error)
+            && out.0 == State::Failed(stack, error, kind),
+    },
+))]
+#[inline]
+pub(crate) fn publish(
+    stack: Stack,
+    outcome: std::result::Result<(Values, bool), (Value, Failure)>,
+) -> (State, std::result::Result<Values, Value>) {
+    match outcome {
+        Ok((values, true)) => (State::Suspended(stack), Ok(values)),
+        Ok((values, false)) => (State::Dead, Ok(values)),
+        Err((error, kind)) => {
+            #[cfg(not(verus_keep_ghost))]
+            let kept = error.clone();
+            #[cfg(verus_keep_ghost)]
+            let kept = error;
+            (State::Failed(stack, kept, kind), Err(error))
+        }
+    }
+}
+
 // Take the frames of a thread to reset, with the error they failed with.
 // lua_close starts with LUA_OK even for an errored main thread.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>

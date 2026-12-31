@@ -3263,7 +3263,13 @@ these steps. The functions `resume`, `reset`, `recover`,
 `closer_returned` and `reset_step` compose them in the runtime's order
 and refine one machine step each. The order of the calls in
 `resume_with_depth`, `resume_traced` and `finish_close` is not proved. The
-remaining events (enter, register, normal close, yield, raise,
+run's end goes through `publish`: a yield parks the very frames, so a resume
+gives back the same stack with its protected calls and handlers
+(`yield_and_resume`), and an error leaves them for the reset. A hook callback
+ends through `end_hook` in [hook_count.rs](../src/kernels/hook_count.rs), which
+lets hooks run again after a return or an error. The message handler of a
+synchronous protected call is swapped out and back in straight-line code that
+no theorem covers. The remaining events (enter, register, normal close, raise,
 self-close and drop) are inputs of the machine without a refinement.
 Frames project to their registrations and native charge. The machine has
 no hook or handler state. `repay_native` never takes the native depth

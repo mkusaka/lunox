@@ -4372,10 +4372,11 @@ impl HostStrings {
                 or not rust.index(handler) < rust.index(recover) < rust.index(closer)):
             raise ValueError("review message handler and coroutine recovery depth")
         exit_states = (
-            "let (state, result) = match outcome {",
-            "(State::Suspended(stack), Ok(values))",
-            "(State::Dead, Ok(values))",
-            "(State::Failed(stack, error.clone(), kind), Err(error))",
+            "let outcome = match outcome {",
+            "Ok((values, true))",
+            "Ok((values, false))",
+            "Err((error, kind))",
+            "let (state, result) = publish(stack, outcome);",
         )
         restore = "self.native_depth = outer_depth;"
         if (any(rust.count(piece) != 1 for piece in (*exit_states, restore))

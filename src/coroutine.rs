@@ -11,7 +11,7 @@ use crate::kernels::protected::{
     suspend_closer,
 };
 use crate::kernels::transitions::{
-    Failure, State, Unwound, begin_close, begin_resume, leave_boundary, protected_count,
+    Failure, State, Unwound, begin_close, begin_resume, leave_boundary, protected_count, publish,
     rejoin_unwound, unwind_step,
 };
 
@@ -1776,7 +1776,7 @@ impl Lua {
         self.threads.yield_depth = depth;
         self.roots.restore(mark);
         self.threads.leave(caller, &mut self.debug_state);
-        let (state, result) = match outcome {
+        let outcome = match outcome {
             Ok(Stop::Yield(values)) => {
                 // Ordinary coroutine yields need no continuation scan.
                 if self.test_heap.is_some() {
@@ -1786,9 +1786,9 @@ impl Lua {
                         }
                     }
                 }
-                (State::Suspended(stack), Ok(values))
+                Ok((values, true))
             }
-            Ok(Stop::Return(values)) => (State::Dead, Ok(values)),
+            Ok(Stop::Return(values)) => Ok((values, false)),
             Err(msg) => {
                 let memory_error = self.pending_error.is_none() && msg == "not enough memory";
                 let error = self.take_protected_error(&msg);
@@ -1805,9 +1805,10 @@ impl Lua {
                 } else {
                     Failure::Runtime
                 };
-                (State::Failed(stack, error.clone(), kind), Err(error))
+                Err((error, kind))
             }
         };
+        let (state, result) = publish(stack, outcome);
         self.threads.states.insert(id, state);
         result
     }

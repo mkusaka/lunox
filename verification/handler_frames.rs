@@ -733,7 +733,7 @@ verus! {
 // self.threads.yield_depth = depth;
 // self.roots.restore(mark);
 // self.threads.leave(caller, &mut self.debug_state);
-// let (state, result) = match outcome {
+// let outcome = match outcome {
 //     Ok(Stop::Yield(values)) => {
 //         // Ordinary coroutine yields need no continuation scan.
 //         if self.test_heap.is_some() {
@@ -743,9 +743,9 @@ verus! {
 //                 }
 //             }
 //         }
-//         (State::Suspended(stack), Ok(values))
+//         Ok((values, true))
 //     }
-//     Ok(Stop::Return(values)) => (State::Dead, Ok(values)),
+//     Ok(Stop::Return(values)) => Ok((values, false)),
 //     Err(msg) => {
 //         let memory_error = self.pending_error.is_none() && msg == "not enough memory";
 //         let error = self.take_protected_error(&msg);
@@ -762,9 +762,10 @@ verus! {
 //         } else {
 //             Failure::Runtime
 //         };
-//         (State::Failed(stack, error.clone(), kind), Err(error))
+//         Err((error, kind))
 //     }
 // };
+// let (state, result) = publish(stack, outcome);
 // self.threads.states.insert(id, state);
 // END resume_state_publication
 

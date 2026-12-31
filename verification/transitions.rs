@@ -273,6 +273,23 @@ fn reset(state:&mut State,shutdown:bool,Ghost(m):Ghost<Machine>) -> (out:Option<
     out
 }
 
+// A yield parked and resumed gives back the very stack, so every protected
+// call keeps its boundary and handler. The machine takes the same two steps.
+fn yield_and_resume(stack: Stack, values: Values, args: Values, Ghost(m): Ghost<Machine>)
+    -> (out: (Stack, ByteExit))
+    requires m.phase is Running, m.stack == acts(stack@),
+    ensures out.0 == stack, out.1 == ByteExit::Return(args),
+        step(m, Event::Yield).is_some(),
+        step(step(m, Event::Yield).unwrap(), Event::Resume).is_some(),
+        step(step(m, Event::Yield).unwrap(), Event::Resume).unwrap().stack == acts(out.0@),
+{
+    let ghost parked = stack;
+    let (mut state, _) = publish(stack, Ok((values, true)));
+    proof { assert(parked_as(state, step(m, Event::Yield).unwrap())); }
+    let out = begin_resume(&mut state, args);
+    out.unwrap()
+}
+
 enum Recovery { Failed, Call(ByteExit), Next, Caught, Api(ApiContinuation) }
 
 fn recover(stack:&mut Stack,method:Option<Value>,error:Value,message:String,Ghost(m):Ghost<Machine>)
