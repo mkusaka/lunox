@@ -1576,6 +1576,9 @@ impl Lua {
     // Rust handles carry no lifetime, so keep each exported object pinned
     // until the host explicitly releases the whole set or drops this VM.
     pub(super) fn collect_after_chunk(&mut self, returned: &[Value]) {
+        // Only the Rust API gets here, and no guest code holds a Lua to call
+        // it with: no finalizer batch is running.
+        debug_assert!(!self.finalizers.busy);
         self.pending_error = None;
         self.exported
             .extend(returned.iter().filter_map(Object::from_value));
@@ -1656,6 +1659,7 @@ impl Lua {
     pub(super) fn emergency_collection(&mut self) {
         #[cfg(feature = "c-host")]
         let checkpoint_due = self.peer.is_some() && !self.gc_paused && self.collector.due();
+        debug_assert!(!self.finalizers.busy);
         self.finalizers.busy = true;
         self.collect_live();
         self.finalizers.busy = false;
@@ -2064,6 +2068,7 @@ impl Lua {
     }
 
     fn mark_live(&mut self, full: bool) {
+        debug_assert!(self.collector.work.is_empty());
         self.trace_live(full, false)
     }
     fn trace_live(&mut self, full: bool, stop_before_atomic: bool) {
@@ -2743,6 +2748,27 @@ mod tests {
             debug.sethook()
             assert(ran==2)
             assert(table.concat(log,",")=="sethook,collectgarbage,collectgarbage,sethook")
+        "#,
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_finalizer_batch_keeps_its_rest_while_a_finalizer_asks_for_collections()
+    -> super::super::Result<()> {
+        let mut lua = Lua::new();
+        lua.run(
+            br#"
+            log={}
+            for i=1,3 do
+                setmetatable({i},{__gc=function(o)
+                    for _=1,3 do collectgarbage("collect"); collectgarbage("step") end
+                    assert(load("local t={} for i=1,100 do t[i]={} end"))()
+                    log[#log+1]=o[1]
+                end})
+            end
+            collectgarbage()
+            assert(table.concat(log,",")=="3,2,1")
         "#,
         )?;
         Ok(())
