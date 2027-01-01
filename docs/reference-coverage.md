@@ -49,6 +49,7 @@ separately profiled source and generated-binary comparisons.
 | `lbaselib.c` | 267/278 → 278/278 | 91/109 → 109/109 | None in this graph |
 | `lstrlib.c` | 667/821 → 820/821 | 367/586 → 577/586 | One line and nine arcs, classified below |
 | `ltablib.c` | 175/182 → 182/182 | 96/115 → 115/115 | None in this graph |
+| `lmathlib.c` | 136/205 → 205/205 | 39/66 → 66/66 | None in this graph |
 
 `base-coverage.lua` reaches the conversion failures and signed radix paths,
 finalizer GC rejection, loading modes and environments, and the `dofile`
@@ -88,6 +89,9 @@ Remaining `lstrlib.c` counters in this build:
 `table-coverage.lua` checks read-only, write-only and full sequence proxies,
 argument and result-count errors, and a deliberately imbalanced sort. The
 sort compares the resulting sequence, not libc-dependent pivot choices.
+`math-coverage.lua` covers the scalar routines and the PRNG's argument,
+float and rejection paths. It compares seeded draws exactly; only the
+return types of the unspecified default seed are checked.
 
 ## Full baseline
 
