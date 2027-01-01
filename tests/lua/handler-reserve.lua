@@ -47,8 +47,9 @@ for level = 190, 197 do
           return call(next_call)
         end)
         if ok then return 'ok' end
-        if err == 'error in error handling' then return err end
-        return tostring(err):gsub('^[^ ]-:%d+: C stack overflow$', 'C stack overflow')
+        -- Chunk names can contain the source itself and stripped chunks
+        -- have no line number. Only the ordinary overflow has a location.
+        return (tostring(err):gsub('^.+:[%d?]+: C stack overflow$', 'C stack overflow'))
       end)
       print(level, name, limit, n, result)
     end
