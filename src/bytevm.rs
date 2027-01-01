@@ -2285,6 +2285,95 @@ assert(ok==false and line==origin and calls==2)
     }
 
     #[test]
+    fn open_setlist_writes_the_live_vararg_window() -> Result<()> {
+        const BASE: i64 = 1027;
+        let proto = Proto {
+            flags: 1,
+            max_stack: 4,
+            num_params: 2,
+            code: vec![
+                abc("VARARGPREP", 2, 0, 0)?,
+                abc("VARARG", 2, 0, 0)?,
+                // The high bits of B encode the low offset, leaving the count open.
+                Instruction::abc("SETLIST", 0, 192, 0, true)?.0,
+                abc("EXTRAARG", 1, 0, 0)?,
+                abc("RETURN", 0, 2, 3)?,
+            ],
+            ..Proto::default()
+        };
+        crate::validate::validate(&proto)?;
+        let function = Rc::new(ByteFn::loaded(proto, Value::Nil));
+        let mut scalar = vec![Value::Nil; 260];
+        scalar[1] = Value::Int(17);
+        scalar[259] = Value::Int(19);
+
+        for (mut extra, has_table, physical, spill) in [
+            (vec![], false, 4, 0),
+            (vec![Value::Nil, Value::Bool(false)], false, 4, 0),
+            (scalar.clone(), false, 4, 258),
+            (scalar, true, 262, 0),
+        ] {
+            let mut vm = Lua::new();
+            let id = vm.guest_table()?;
+            if has_table {
+                extra[259] = Value::Table(vm.guest_table()?);
+            }
+            let table = Value::Table(id);
+            let mut expected = vec![Value::Bool(true)];
+            expected.extend(extra);
+            let after = BASE + expected.len() as i64 + 1;
+            vm.set(id, Key::Int(BASE), Value::Int(31));
+            vm.set(id, Key::Int(after), Value::Int(37));
+            if expected.len() > 1 {
+                vm.set(id, Key::Int(BASE + 2), Value::Int(41));
+            }
+            let args = std::iter::once(table.clone())
+                .chain(expected.iter().cloned())
+                .collect();
+            let mut frame = Frame::new(function.clone(), args)?;
+            let top = 1 + expected.len();
+
+            vm.set_budget(Some(2));
+            assert_eq!(
+                vm.step_frame_inner(&mut frame).err().as_deref(),
+                Some("execution budget exceeded")
+            );
+            assert_eq!(frame.pc, 2);
+            assert_eq!(frame.top, Some(top));
+            assert_eq!(frame.regs.len(), physical);
+            assert_eq!(frame.spill_extent, spill);
+            assert_eq!(frame.read(0)?, table);
+            assert_eq!(frame.range(1, top)?, expected);
+
+            vm.set_budget(Some(1));
+            assert_eq!(
+                vm.step_frame_inner(&mut frame).err().as_deref(),
+                Some("execution budget exceeded")
+            );
+            assert_eq!(frame.pc, 4);
+            assert_eq!(frame.top, None);
+            assert_eq!(frame.regs.len(), physical);
+            assert_eq!(frame.spill_extent, spill);
+            assert_eq!(frame.range(1, top)?, expected);
+            assert_eq!(vm.get(id, Value::Int(BASE)), Value::Int(31));
+            for (offset, value) in expected.iter().enumerate() {
+                let key = BASE + offset as i64 + 1;
+                assert_eq!(&vm.get(id, Value::Int(key)), value, "table key {key}");
+            }
+            assert_eq!(vm.get(id, Value::Int(after)), Value::Int(37));
+
+            vm.set_budget(Some(1));
+            let Step::End(ByteExit::Return(actual)) = vm.step_frame_inner(&mut frame)? else {
+                panic!("expected to return the SETLIST table");
+            };
+            assert_eq!(actual, [table]);
+            assert_eq!(frame.pc, 5);
+            assert_eq!(frame.top, None);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn final_results_require_the_complete_live_range() {
         let regs = [slot(Value::Nil), slot(Value::Int(7)), slot(Value::Int(9))];
         let mut values = [Value::Bool(false), Value::Nil];
