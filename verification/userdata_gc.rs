@@ -1373,19 +1373,17 @@ verus! {
 // if pending.is_empty() {
 //     return;
 // }
-// if self.finalizers.busy || (self.test_heap.is_some() && self.reserve_finalizer().is_err()) {
-//     self.finalizers.deferred = pending;
+// let Some(pending) = offer(self, pending) else {
 //     return;
-// }
-// #[cfg(feature = "c-host")]
-// if !self.reserve_host_finalizers().unwrap_or(false) {
-//     self.finalizers.deferred = pending;
-//     return;
-// }
+// };
 // END finalize_refusal
 
 // BEGIN deferred_root
-// queue.extend(lua.finalizers.deferred.iter().copied().map(Object::Table))
+// let deferred = lua.finalizers.deferred.iter();
+// admit_cells(
+//     &mut Items(deferred.map(|&id| Some(Object::Table(id)))),
+//     queue,
+// );
 // END deferred_root
 
 // BEGIN userdata_retire

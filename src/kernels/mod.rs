@@ -64,6 +64,7 @@ pub(crate) mod queue;
 pub(crate) mod radix;
 pub(crate) mod reachability;
 pub(crate) mod redirect;
+pub(crate) mod refusal;
 pub(crate) mod register;
 pub(crate) mod retry;
 pub(crate) mod selection;

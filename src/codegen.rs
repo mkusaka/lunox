@@ -7,12 +7,12 @@ pub(crate) use crate::kernels::constants::can_emit_self;
 use crate::kernels::emitter::{bx, byte, jump};
 use crate::kernels::environment::child_environment;
 use crate::kernels::expression::{
-    expression, fallthrough_operand, global, immediate_key, literal_truth, operand, read, unparen,
+    expression, fallthrough_operand, global, immediate_key, operand, read, unparen,
 };
 use crate::kernels::operands::short_constant;
 use crate::kernels::sequence::{captures_stack, has_closer, specialize_code};
 use crate::kernels::statement::{
-    adjust, local_declaration, parameter_slots, scope, statements, store, store_field,
+    adjust, generic_loop, local_declaration, parameter_slots, statements, store, store_field,
 };
 use crate::kernels::upvalues::{child_upvalue, resolve_parent};
 use crate::opcode::{Instruction, Opcode as Op};
@@ -641,6 +641,16 @@ impl Generator<'_> {
             .any(|child| captures_stack(&child.upvalues))
     }
 
+    // Whether a closure made since `first` captures `reg`.
+    pub(crate) fn captures_register(&self, first: usize, reg: usize) -> bool {
+        self.proto.protos[first..].iter().any(|child| {
+            child
+                .upvalues
+                .iter()
+                .any(|u| u.in_stack && usize::from(u.index) == reg)
+        })
+    }
+
     // Lua closes a block and jumps out of it before consuming 'end' or
     // 'else', so these instructions stay on the line of the body.
     // ponytail: the last emitted line, not the last token of the body.
@@ -673,12 +683,10 @@ impl Generator<'_> {
             | Stmt::Do(_)
             | Stmt::If(..)
             | Stmt::While(..)
+            | Stmt::Repeat(..)
+            | Stmt::For(..)
             | Stmt::Break => Err("statement dispatched by the kernel".into()),
-            Stmt::Repeat(body, condition) => self.repeat_loop(body, condition),
-            Stmt::For(name, first, last, step, body) => {
-                self.numeric_loop(name, first, last, step, body)
-            }
-            Stmt::ForIn(names, values, body) => self.generic_loop(names, values, body),
+            Stmt::ForIn(names, values, body) => generic_loop(self, names, values, body),
         }
     }
 
@@ -786,119 +794,6 @@ impl Generator<'_> {
     // Whether a word since `start` leaves something to close.
     pub(crate) fn closer_since(&self, start: usize) -> bool {
         has_closer(&self.proto.code[start..])
-    }
-
-    #[inline(never)]
-    fn repeat_loop(&mut self, body: &Block, condition: &Expr) -> Result<()> {
-        let base = self.top;
-        let outer = self.exits.len();
-        let start = self.proto.code.len();
-        let locals = self.locals.len();
-        let previous = self.inside_closing_scope;
-        let first_child = self.proto.protos.len();
-        statements(self, body, true)?;
-        let test = literal_truth(condition) != Some(true);
-        if test {
-            let top = self.top;
-            expression(self, condition, top)?;
-        }
-        // The condition is inside the iteration's lexical scope and can
-        // itself create the first closure over a loop-local register.
-        let cleanup = self.inside_closing_scope || self.captures_since(first_child);
-        if test {
-            // Test while the locals are live. A close handler may call
-            // back into Lua or mutate an upvalue used in the condition.
-            self.emit_k(Op::Test, self.top, 0, 0, true)?;
-            let done = self.reserve_jump()?;
-            if cleanup {
-                self.emit(Op::Close, base, 0, 0)?;
-            }
-            self.proto.code.push(jump(self.proto.code.len(), start)?);
-            self.patch(done)?;
-        }
-        if cleanup || self.exits.len() > outer {
-            self.finish_loop(outer)?;
-            self.emit(Op::Close, base, 0, 0)?;
-        }
-        self.end_locals(base);
-        self.locals.truncate(locals);
-        self.top = base;
-        self.inside_closing_scope = previous;
-        Ok(())
-    }
-
-    #[inline(never)]
-    fn numeric_loop(
-        &mut self,
-        name: &str,
-        first: &Expr,
-        last: &Expr,
-        step: &Expr,
-        body: &Block,
-    ) -> Result<()> {
-        let base = self.top;
-        let outer = self.exits.len();
-        expression(self, first, base)?;
-        expression(self, last, base + 1)?;
-        expression(self, step, base + 2)?;
-        self.top += 3;
-        self.locals.push((name.to_owned(), base + 2));
-        let pc = self.reserve_jump()?;
-        let first_child = self.proto.protos.len();
-        scope(self, body)?;
-        if self.proto.protos[first_child..].iter().any(|child| {
-            child
-                .upvalues
-                .iter()
-                .any(|u| u.in_stack && usize::from(u.index) == base + 2)
-        }) {
-            self.emit(Op::Close, base + 2, 0, 0)?;
-        }
-        let (header, back) = lowering::loop_words(byte(base)?, pc, self.proto.code.len(), false)
-            .ok_or("bytecode index out of range")?;
-        self.proto.code[pc] = header;
-        self.proto.code.push(back);
-        self.top = base;
-        self.end_locals(base);
-        self.locals.pop();
-        if self.exits.len() > outer {
-            self.finish_loop(outer)?;
-            self.emit(Op::Close, base, 0, 0)?;
-        }
-        Ok(())
-    }
-
-    #[inline(never)]
-    fn generic_loop(&mut self, names: &[String], values: &[Expr], body: &Block) -> Result<()> {
-        let base = self.top;
-        let outer = self.exits.len();
-        let nlocals = self.locals.len();
-        adjust(self, values, base, 4)?;
-        self.register(base + 2 + names.len().max(3))?;
-        self.top = base + 3 + names.len();
-        for (i, name) in names.iter().enumerate() {
-            self.locals.push((name.clone(), base + 3 + i));
-        }
-        let prep = self.reserve_jump()?;
-        let previous = self.inside_closing_scope;
-        self.inside_closing_scope = true;
-        let first_child = self.proto.protos.len();
-        scope(self, body)?;
-        self.inside_closing_scope = previous;
-        if self.captures_since(first_child) {
-            self.emit(Op::Close, base + 3, 0, 0)?;
-        }
-        let (header, back) = lowering::loop_words(byte(base)?, prep, self.proto.code.len(), true)
-            .ok_or("bytecode index out of range")?;
-        self.proto.code[prep] = header;
-        self.emit(Op::Tforcall, base, 0, names.len())?;
-        self.proto.code.push(back);
-        self.finish_loop(outer)?;
-        self.emit(Op::Close, base, 0, 0)?;
-        self.end_locals(base);
-        self.locals.truncate(nlocals);
-        self.top = base;
-        Ok(())
     }
 
     // Lua's open lists encode B=0. Otherwise the operand is the count plus one.
