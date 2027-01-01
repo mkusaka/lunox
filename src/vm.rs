@@ -591,7 +591,8 @@ impl<T, C: CloseTarget> Closing<C> for Unwinding<'_, T> {
     fn call(&mut self, target: C) {
         let vm = &mut *self.vm;
         if self.reset
-            && let Some(error) = protected_native_error(vm.native_depth - 1, vm.sync_dispatches)
+            && let Some(error) =
+                crate::kernels::transitions::close_refusal(vm.native_depth, vm.sync_dispatches)
         {
             vm.pending_error = None;
             self.outcome = Err(error.into());
@@ -2240,6 +2241,7 @@ impl Lua {
                     if vm.peer.as_ref().is_some_and(|peer| peer.custom_allocator) {
                         vm.host_parser_lexer(id, false)?;
                         lexer = Some(id);
+                        vm.host_parser_cache()?;
                     }
                     vm.host_grow_text_parser_anchor(anchor)?;
                     vm.host_parser_upvalues(id, false)?;
@@ -2596,13 +2598,13 @@ impl Lua {
             }
             _ => return Err("load expects a string or reader function".into()),
         };
-        // load installs the environment after parsing, so any reader
-        // call can still replace the argument.
-        let env = || {
+        // Readers can replace either the explicit argument or the
+        // registry's default environment before loading finishes.
+        let env = |vm: &Self| {
             slots
                 .and_then(|slots| slots.get(3))
                 .or_else(|| args.get(3).cloned())
-                .unwrap_or(Value::Table(0))
+                .unwrap_or_else(|| vm.get(vm.registry, Value::Int(2)))
         };
         let binary_chunk = data.first() == Some(&0x1b);
         if !permitted(binary_chunk) {
@@ -2621,13 +2623,14 @@ impl Lua {
             if let ControlFlow::Break(error) = closure.binary(self, data)? {
                 return Ok(error);
             }
-            self.load_binary_input(args, (data, decoded), env(), fixed, allow_fixed, closure)
+            let env = env(self);
+            self.load_binary_input(args, (data, decoded), env, fixed, allow_fixed, closure)
         } else {
             // The first reader block selects text mode. Lua reserves the
             // closure before lexing that block or asking for another.
             #[cfg(feature = "c-host")]
             let prepared_label = allow_fixed
-                .then(|| self.peer.as_ref()?.load_sources.last()?.clone())
+                .then(|| self.peer.as_ref()?.loads.last()?.source.clone())
                 .flatten();
             #[cfg(not(feature = "c-host"))]
             let prepared_label: Option<Rc<Vec<u8>>> = Option::default();
@@ -2641,6 +2644,15 @@ impl Lua {
             if let ControlFlow::Break(error) = closure.prepare(self, 1, Some(&label))? {
                 return Ok(error);
             }
+            #[cfg(feature = "c-host")]
+            let materialized_cache = cfg!(target_os = "linux")
+                && self.peer.as_ref().is_some_and(|peer| {
+                    if allow_fixed {
+                        peer.loads.last().is_some_and(|scope| scope.cache.is_some())
+                    } else {
+                        closure.id.is_some() && peer.custom_allocator
+                    }
+                });
             // The parser shares the callback's C stack budget. A
             // protected entry has already folded its outer charges
             // into native_depth and cleared sync_dispatches.
@@ -2658,12 +2670,15 @@ impl Lua {
                     Some(self.native_depth + self.sync_dispatches),
                 )
             };
-            let env = env();
+            let env = env(self);
             #[cfg(feature = "c-host")]
             if self.peer.is_some()
                 && let Ok((_, _, count)) = &parsed
             {
-                self.collector.parser_tables = self.collector.parser_tables.saturating_add(*count);
+                self.collector.parser_tables = self
+                    .collector
+                    .parser_tables
+                    .saturating_add(count - usize::from(materialized_cache));
             }
             match parsed {
                 Ok((body, (lines, identifiers), _)) => {

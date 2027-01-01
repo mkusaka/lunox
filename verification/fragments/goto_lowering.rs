@@ -65,6 +65,55 @@ pub(super) proof fn emitted_goto(a:Gen,mid:Gen,j:Gen,b:Gen,level:int,pc:int)
     assert(b.code[pc]==j.code.last());
 }
 
+// A named edge retains its name until the declaring block handles it.
+// This judgment handles one resolved edge, not label search or unwind.
+closed spec fn named_exit(jump:Stmt,label:Stmt,level:int,target:int,s:Store) -> Option<(Store,int)> {
+    match (jump,label) {
+        (Stmt::Goto(from),Stmt::Label(to)) if from@==to@ && 0<=level<=s.locals.len() =>
+            Some((Store { locals:s.locals.take(level),..s },target)),
+        _ => None,
+    }
+}
+
+// Entries to the suffix have no live capture or close callback modeled
+// there. Under that projection, CLOSE only removes source-scope slots.
+proof fn resolved_goto_reaches_label(a:Gen,b:Gen,jump:Stmt,label:Stmt,level:int,pc:int,target:int,
+    sites:Seq<usize>,original:Seq<u32>,code:Seq<u32>,x:Ctx,c:Snapshot)
+    requires goto_words(a,b,level,pc), patched_label(original,code,sites,target),
+        prefix(b.code,original), sites.contains(pc as usize),
+        forall |i:int| 0<=i<sites.len() ==> tag(#[trigger] original[sites[i] as int])==56,
+        0<=target<code.len(), c.3==a.code.len(), a.top<=x.l.regs.len()<=c.0.len(),
+        level<a.top ==> detached(&x.l,level) && super::super::super::capture::detached(&x.l,level),
+        named_exit(jump,label,level,target,store(a,x,c)).is_some(),
+    ensures reaches(x.l,code,c,(c.0,c.1,c.2,target)),
+        named_exit(jump,label,level,target,store(a,x,c))==Some((Store {
+            locals:c.0.take(level),..store(a,x,c)
+        },target)),
+{
+    let at=(c.0,c.1,c.2,pc);
+    if level<a.top {
+        assert(original[pc-1]==b.code[pc-1]);
+        if sites.contains((pc-1) as usize) {
+            let i=choose |i:int| 0<=i<sites.len() && sites[i]==(pc-1) as usize;
+            assert(tag(original[sites[i] as int])==56);
+        }
+        assert(code[pc-1]==original[pc-1]);
+        let regs=c.0.take(x.l.regs.len() as int);
+        assert(regs+c.0.skip(x.l.regs.len() as int) =~= c.0);
+        once(x.l,code,c);
+        assert(transition(&x.l,c.0,c.1,c.2,c.3,code)==at);
+    } else {
+        assert(c==at);
+        stay(x.l,code,c);
+    }
+    assert(0<=pc<code.len());
+    assert(tag(code[pc])==56 && pc+1+delta(code[pc])==target);
+    once(x.l,code,at);
+    assert(c.0.take(x.l.regs.len() as int)+c.0.skip(x.l.regs.len() as int) =~= c.0);
+    join(x.l,code,c,at,(c.0,c.1,c.2,target));
+    assert(c.0.take(a.top).take(level) =~= c.0.take(level));
+}
+
 // At a patched site the scalar VM really transfers to the label, with
 // a non-observable CLOSE placeholder after a same-level branch.
 proof fn patched_jump_transfer(a:Seq<u32>,b:Seq<u32>,jumps:Seq<usize>,target:int,pc:int,

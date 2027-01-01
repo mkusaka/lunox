@@ -325,6 +325,21 @@ assumed, as the heap entry did: trait contracts that only tests check
 as hooks and collection between steps. A simulation of the whole concrete
 VM is not part of either entry.
 
+The compiler entry closes when each of the 90 lowering rules has a theorem
+on the shared lowering that ends in the source meaning of the construct.
+These premises may stay, by name, in any rule:
+
+- syntax: the parser builds the stated tree from the tokens. Name
+  resolution, attributes and labels are not part of this premise;
+- replies: calls and metamethods answer as a `world` that may change the
+  heap. The dispatch entry covers how they are requested and delivered;
+- closing: leaving a scope runs its close methods under the `Closing`
+  contract. The suspension entry covers their execution;
+- numbers: conversion between decimal text and binary64 is exact;
+- resources: allocation succeeds and a new table is fresh;
+- observers: line records, local names and hooks change no value. Tests
+  compare what they report.
+
 Unwritten registers in the innermost Lua frame after an unprotected
 loader failure closed on `cc74ba06806ac88678fc4d92b17ec63ce6b0d640`.
 The [Linux CI job](https://github.com/mkusaka/lunox/actions/runs/53092559890/job/164411567145)

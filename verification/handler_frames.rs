@@ -1423,23 +1423,3 @@ verus! {
 //     );
 // }
 // END heap_marker_repay_recovery
-
-// BEGIN heap_marker_sync_floor
-// fn run_protected_stack(&mut self, stack: &mut Stack, action: ByteExit) -> Result<Stop> {
-//     // A fresh synchronous entry includes the host protection record.
-//     // Only this native invocation pays for it.
-//     let guards = self.debug_state.guards;
-//     let outer = enter_run(&mut self.native_depth, charged_depth(stack));
-//     self.debug_state.add_guards(protected_count(stack));
-//     let mut traced = Vec::new();
-//     let result = self.resume_traced(stack, action, outer, false, &mut traced, false);
-//     self.debug_state.guards = guards;
-//     self.native_depth = outer;
-//     if result.is_ok() || !self.unrecoverable() {
-//         for _ in traced {
-//             self.debug_state.pop();
-//         }
-//     }
-//     result
-// }
-// END heap_marker_sync_floor

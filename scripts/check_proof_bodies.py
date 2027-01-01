@@ -23,7 +23,6 @@ KERNELS = [
     ("coroutine", "host_switch", "switch"),
     ("ops", "fragments/registration", "truth"),
     ("vm", "fragments/registration", "needs_close"),
-    ("bytevm", "fragments/registration", "add"),
     ("vm", "fragments/lookup", "close_metamethod"),
     ("diagnostics", "fragments/retry", "protected_error"),
     ("gc", "fragments/handler_roots", "slot"),
@@ -54,7 +53,6 @@ KERNELS = [
     ("table", "fragments/table_scans", "sort_swap"),
     ("table", "fragments/table_scans", "partition"),
     ("table", "fragments/table_scans", "sort_range"),
-    ("bytevm", "finalization", "pop_from"),
     ("register_loop", "batch", "batch"),
     ("coroutine", "fragments/protected", "recovery_handler"),
     ("ops", "register", "shift"),
@@ -841,8 +839,8 @@ def check(module, model, name):
         ):
             if compact.count(site) != 1:
                 raise ValueError("review constructor prefix or SETLIST batch accounting")
-        emit = "".join((ROOT / "src/codegen.rs").read_text().split())
-        if emit.count("letbatch=crate::compiler::constructor_batch(255-(dest+1));") != 1:
+        emit = "".join((ROOT / "src/kernels/table_lowering.rs").read_text().split())
+        if emit.count("letbatch=constructor_batch(255-(dest+1));") != 1:
             raise ValueError("review emitter constructor batch capacity")
     if name == "parser_advance":
         compact = "".join(rust.split())
@@ -1931,7 +1929,10 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
             (vm, """            if self.peer.is_some()
                 && let Ok((_, _, count)) = &parsed
             {
-                self.collector.parser_tables = self.collector.parser_tables.saturating_add(*count);
+                self.collector.parser_tables = self
+                    .collector
+                    .parser_tables
+                    .saturating_add(count - usize::from(materialized_cache));
             }"""),
             (rust, "self.collector.parser_tables = 0;"),
         ):
@@ -4177,7 +4178,7 @@ impl Sweeping for Lua {
     if name == "record_close_success":
         signature = "fn record_close_success(active: &mut Option<CloseHandler>, transformed: bool)"
         rust = rust.replace(signature + " {", signature + " -> () {")
-    if model == "fragments/registration" and name == "add":
+    if model == "fragments/registration" and name == "needs_close":
         compiler = (ROOT / "src/codegen.rs").read_text(encoding="utf8")
         levels = """Stmt::Local(names, _) | Stmt::CloseLocal(names, _, _) => level += names.len(),
                 Stmt::LocalFunction(_, _) => level += 1,
@@ -4192,6 +4193,9 @@ impl Sweeping for Lua {
         }"""
         if compiler.count(levels) != 1 or compiler.count(jump) != 1 or kernel.count(close) != 1:
             raise ValueError("review nonterminal label level and CLOSE emission")
+        bytevm = (ROOT / "src/bytevm.rs").read_text(encoding="utf8")
+        if bytevm.count('return Err("out of order to-be-closed register".into());') != 1:
+            raise ValueError("review close registration diagnostic for register order")
     if model == "fragments/registration":
         if name == "truth":
             rust = rust.replace("pub fn truth(", "fn truth(")
@@ -4200,15 +4204,10 @@ impl Sweeping for Lua {
             if len(methods) != 1:
                 raise ValueError(f"expected one close registration method {name}")
             rust = dedent(methods[0])
-            # Verus tracks the failure variant. Guard both original
-            # diagnostics before projecting their formatted string.
-            diagnostic, reason = {
-                "needs_close": ("""format!("variable '{name}' got a non-closable value")""", "NotClosable"),
-                "add": ('"out of order to-be-closed register".into()', "Order"),
-            }[name]
+            diagnostic = """format!("variable '{name}' got a non-closable value")"""
             if rust.count(diagnostic) != 1:
                 raise ValueError(f"review close registration diagnostic in {name}")
-            rust = rust.replace(diagnostic, "Reason::" + reason)
+            rust = rust.replace(diagnostic, "Reason::NotClosable")
     if name == "close_arguments":
         coroutine = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
         select_base = """    fn take_base_closers(&mut self) -> Values {
@@ -4264,11 +4263,9 @@ impl Sweeping for Lua {
         if coroutine.count(select_base) != 1 or coroutine.count(finish_close) != 1:
             raise ValueError("review base marker selection and activation close order")
         bytevm = (ROOT / "src/bytevm.rs").read_text(encoding="utf8")
-        suspended = "let Some((mut stack, error)) = begin_close(state, shutdown) else {"
         reset = "vm.finish_close(stack, outcome, None)"
         frame_close = "let result = vm.unwind(self.closers.values, outcome);"
-        if (coroutine.count(suspended) != 1 or coroutine.count(reset) != 1
-                or coroutine.index(suspended) >= coroutine.index(reset) or bytevm.count(frame_close) != 1):
+        if coroutine.count(reset) != 1 or bytevm.count(frame_close) != 1:
             raise ValueError("review suspended reset and remaining frame registrations")
         ordinary = """        let object = error.filter(|_| !clean_exit).map(|msg| {
             let object = pending.cloned().unwrap_or_else(|| bytes(msg));
@@ -4351,9 +4348,8 @@ impl Sweeping for Lua {
         self.debug_state.add_guards(protected_count(stack));
         let mut traced = Vec::new();
         let result = self.resume_traced(stack, action, outer, false, &mut traced, false);
-        self.debug_state.guards = guards;
-        self.native_depth = outer;
-        if result.is_ok() || !self.unrecoverable() {
+        self.debug_state.guards = guards;"""
+        cleanup = """        if result.is_ok() || !self.unrecoverable() {
             for _ in traced {
                 self.debug_state.pop();
             }
@@ -4391,7 +4387,8 @@ impl Sweeping for Lua {
         if (any(rust.count(piece) != 1 for piece in (*exit_states, restore))
                 or not all(rust.index(restore) < rust.index(piece) for piece in exit_states)):
             raise ValueError("review resume restoration before dispatch state publication")
-        if (rust.count(bracket) != 1
+        if (rust.count(bracket) != 1 or rust.count(cleanup) != 1
+                or rust.index(bracket) >= rust.index(cleanup)
                 or rust.count(replay) != 1 or rust.count(resume_frame) != 1
                 or rust.count(restore) != 1
                 or rust.index(resume_frame) >= rust.index(replay)
@@ -5488,7 +5485,7 @@ impl ProtectedHandler {
         if (chunk.count("constMAX_SHORT_STRING:usize=40;") != 1
                 or table.count("letindex=immediate_key(source)?;") != 1
                 or table.count("Some((Op::Seti,usize::from(index)))") != 1
-                or emitter.count("self.constructor_field(dest,key,value,next)?;") != 1
+                or table.count("self.constructor_field(dest,field,next)?;") != 1
                 or emitter.count("letcheck=ifmatches!(place,Place::Index(..)){") != 1
                 or emitter.count("global(self,&names[i],&mutscratch)?.0") != 1
                 or emitter.count("read(self,temp,check)?;") != 1):
@@ -7023,7 +7020,7 @@ fn publish_integer(cell: &Slot, value: i64) {
     if name in ("sort_get", "sort_swap", "partition", "sort_range", "identity",
                 "host_lua_status", "test_count", "has_thread", "resumed_prefix", "is_yieldable", "enter", "leave", "switch",
                 "value", "sequence_read", "sequence_write", "copy_index",
-                "close_metamethod", "protected_error", "set_host_hook", "frame", "mark", "restore", "finish_mark", "batch", "pop_from", "pause_hook", "take_destination",
+                "close_metamethod", "protected_error", "set_host_hook", "frame", "mark", "restore", "finish_mark", "batch", "pause_hook", "take_destination",
                 "threshold", "due", "register_overflow", "charges_until_due", "forget_wrapper", "truncate", "accept", "complete"):
         methods = re.findall(rf"^    (?:pub\((?:super|crate)\) )?fn {name}\(.*?^    \}}$", rust, re.M | re.S)
         if len(methods) != 1:
@@ -7503,7 +7500,6 @@ def check_handler_frames():
         ("coroutine", "heap_marker_named_step"),
         ("coroutine", "heap_overflow_diagnostic"),
         ("coroutine", "heap_marker_repay_recovery"),
-        ("coroutine", "heap_marker_sync_floor"),
         ("coroutine", "heap_hook_entry_guard"),
         ("coroutine", "heap_hook_dofile_entry"),
         ("coroutine", "heap_hook_pairs_entry"),

@@ -6,7 +6,7 @@ mod kernels;
 pub(crate) use kernels::*;
 
 #[path = "threading.rs"]
-mod threading;
+pub(crate) mod threading;
 use threading::*;
 pub(crate) use threading::same_jump_exits;
 

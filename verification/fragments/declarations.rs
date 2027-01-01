@@ -58,4 +58,80 @@ proof fn global_check(a:Gen,b:Gen,dest:int,key:int,reg:Seq<Value>,pool:Seq<Value
     reveal_with_fuel(crate::trace,2);
 }
 
+// The check observes the value returned by the actual read, not an
+// initializer slot or the value from an earlier declaration in the group.
+proof fn live_global_check(a:Gen,read:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,
+    p:Place,r:Ref,dest:int,key:int,out:(Value,Store)) -> (result:Snapshot)
+    requires
+        pushed(a,read,read.code.last()), loads(read.code.last(),p,dest),
+        emits_global_check(read,b,dest,key), r is Field, denotes(x,c.0,p,r),
+        a.top<=dest<a.stack, starts(a.code.len() as int,b,x,code,c),
+        read_ref(x,r,store(b,x,c))==Some(out),
+    ensures
+        reaches(x.l,code,c,result), result.3==read.code.len(), result.0[dest]==out.0,
+        store(b,x,result)==out.1,
+        world_trace(x.l,result,code,1)==if out.0==Value::Nil {
+            Some((result.0,result.1,result.2,b.code.len() as int))
+        } else { None },
+{
+    grown(a,read,b);
+    assert(code[c.3]==read.code.last());
+    load_place(b,x,code,c,p,r,dest,store(b,x,c),out);
+    let d=after_value(x,c,out,dest,c.3+1);
+    assert(d.0.take(b.top) =~= c.0.take(b.top));
+    assert(d.0.skip(x.l.regs.len() as int) =~= out.1.outside);
+    assert(code[d.3]==b.code.last());
+    assert(d.0.take(x.l.regs.len() as int)[dest]==out.0);
+    assert(indexed_answer(x.l,d,code).is_none());
+    assert(drained(x.l,d,code).is_none()) by {
+        reveal_with_fuel(drain_calls,2);
+    }
+    reveal_with_fuel(world_trace,2);
+    if out.0==Value::Nil {
+        assert(d.0.take(x.l.regs.len() as int)+d.0.skip(x.l.regs.len() as int) =~= d.0);
+    }
+    d
+}
+
+fn lower_global_check(g:&mut Generator<'_>, p:Place, dest:usize, key:usize) -> (out:Result<()>)
+    requires sane(old(g)@), old(g)@.top<=dest<old(g)@.stack,
+    ensures out.is_ok() ==> forall |x:Ctx,code:Seq<u32>,c:Snapshot,r:Ref|
+        #![trigger starts(old(g)@.code.len() as int,final(g)@,x,code,c), denotes(x,c.0,p,r)] {
+        let a=old(g)@;
+        let b=final(g)@;
+        let looked=read_ref(x,r,store(b,x,c));
+        let o=looked.unwrap();
+        starts(a.code.len() as int,b,x,code,c) && r is Field && denotes(x,c.0,p,r)
+            && looked.is_some() ==>
+            exists |d:Snapshot| #[trigger] reaches(x.l,code,c,d) && d.3==b.code.len()-1
+                && store(b,x,d)==o.1 && d.0[dest as int]==o.0
+                && world_trace(x.l,d,code,1)==if o.0==Value::Nil {
+                    Some((d.0,d.1,d.2,b.code.len() as int))
+                } else { None }
+    },
+{
+    read(g,dest,p)?;
+    let ghost checked=g@;
+    g.emit_global_check(dest,key)?;
+    proof {
+        let a=old(g)@;
+        let b=g@;
+        assert forall |x:Ctx,code:Seq<u32>,c:Snapshot,r:Ref|
+            #![trigger starts(a.code.len() as int,b,x,code,c), denotes(x,c.0,p,r)] {
+            starts(a.code.len() as int,b,x,code,c) && r is Field && denotes(x,c.0,p,r)
+                && read_ref(x,r,store(b,x,c)).is_some()
+        } implies {
+            let o=read_ref(x,r,store(b,x,c)).unwrap();
+            exists |d:Snapshot| #[trigger] reaches(x.l,code,c,d) && d.3==b.code.len()-1
+                && store(b,x,d)==o.1 && d.0[dest as int]==o.0
+                && world_trace(x.l,d,code,1)==if o.0==Value::Nil {
+                    Some((d.0,d.1,d.2,b.code.len() as int))
+                } else { None }
+        } by {
+            live_global_check(a,checked,b,x,code,c,p,r,dest as int,key as int,read_ref(x,r,store(b,x,c)).unwrap());
+        }
+    }
+    Ok(())
+}
+
 } // verus!

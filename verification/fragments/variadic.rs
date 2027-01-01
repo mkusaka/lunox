@@ -49,6 +49,12 @@ pub(super) closed spec fn writes(l:&Layout, cells:Seq<Value>, w:u32) -> Seq<Valu
     }
 }
 
+pub(super) proof fn retargets_index(l:&Layout,cells:Seq<Value>,w:u32,v:u32)
+    requires tag(w)==81, tag(v)==81, c_of(v)==c_of(w), a_of(w)<cells.len(),
+    ensures writes(l,cells,v)==cells.update(a_of(v),writes(l,cells,w)[a_of(w)]),
+{
+}
+
 pub(super) proof fn prep_keeps_cells(l:&Layout,cells:Seq<Value>,w:u32)
     requires tag(w)==83,
     ensures writes(l,cells,w)==cells,

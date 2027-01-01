@@ -2,6 +2,7 @@
 //! cell vector is the register window. Upvalues may name any cell.
 use crate::{Frame, Value};
 use crate::bindings as bind;
+use crate::branch::threading::{corresponding_exit, has_exit, is_jump, register_observation, same_jump_exits, unchanged_non_jump};
 use super::{strings,numeric,capture,calls,constructor,variadic};
 use super::{Action, Entry, Layout, State};
 use vstd::prelude::*;
@@ -104,6 +105,85 @@ spec fn transition(l:&Layout, cells:Seq<Value>, log:Seq<Entry>, id:usize, pc:int
         (crate::update(w,regs,l.constants@,code,pc) + cells.skip(n),
          log,id, crate::next_pc(w,pc,regs,l.constants@,code))
     }
+}
+
+proof fn threaded_step(l:&Layout, cells:Seq<Value>, log:Seq<Entry>, id:usize, a:Seq<u32>, b:Seq<u32>, p:int, q:int)
+    requires same_jump_exits(a,b), 0<=p<a.len(), !is_jump(a,p),
+    ensures valid(l,cells,log,id,p,a)==valid(l,cells,log,id,p,b),
+        valid(l,cells,log,id,p,a) ==> ({
+            let x=transition(l,cells,log,id,p,a);
+            let y=transition(l,cells,log,id,p,b);
+            x.0==y.0 && x.1==y.1 && x.2==y.2 && has_exit(a,x.3,q)==has_exit(b,y.3,q)
+        }),
+{
+    unchanged_non_jump(a,b,p);
+    unchanged_non_jump(a,b,p+1);
+    unchanged_non_jump(a,b,0);
+    let w=a[p];
+    if p+1<a.len() && crate::tag(a[p+1])==84 {
+        assert(a[p+1]==b[p+1]);
+    }
+    let regs=cells.take(l.regs.len() as int);
+    register_observation(a,b,l.constants@,regs,p,q);
+    if valid(l,cells,log,id,p,a) {
+        let x=transition(l,cells,log,id,p,a);
+        let y=transition(l,cells,log,id,p,b);
+        if x.3==y.3 { corresponding_exit(a,b,x.3,q); }
+    }
+}
+
+// Non-JMP positions and their full store. JMPs neither edit that store
+// nor contribute an observation; finite prefixes also work for cycles.
+closed spec fn mixed_observations(l:&Layout, code:Seq<u32>, s:Snapshot, prefix:Seq<Snapshot>) -> bool
+    decreases prefix.len(),
+{
+    if prefix.len()==0 { true }
+    else {
+        let p=prefix[0];
+        &&& (s.0,s.1,s.2)==(p.0,p.1,p.2) && 0<=p.3<code.len() && has_exit(code,s.3,p.3)
+        &&& (prefix.len()>1 ==> valid(l,p.0,p.1,p.2,p.3,code)
+            && mixed_observations(l,code,transition(l,p.0,p.1,p.2,p.3,code),prefix.drop_first()))
+    }
+}
+
+proof fn same_mixed_prefix(l:&Layout, a:Seq<u32>, b:Seq<u32>, x:Snapshot, y:Snapshot, prefix:Seq<Snapshot>)
+    requires same_jump_exits(a,b), (x.0,x.1,x.2)==(y.0,y.1,y.2),
+        prefix.len()>0 ==> has_exit(a,x.3,prefix[0].3)==has_exit(b,y.3,prefix[0].3),
+    ensures mixed_observations(l,a,x,prefix)==mixed_observations(l,b,y,prefix),
+    decreases prefix.len(),
+{
+    unchanged_non_jump(a,b,0);
+    if prefix.len()>1 {
+        let p=prefix[0];
+        if 0<=p.3<a.len() && has_exit(a,x.3,p.3) {
+            corresponding_exit(a,b,x.3,p.3);
+            let tail=prefix.drop_first();
+            threaded_step(l,p.0,p.1,p.2,a,b,p.3,tail[0].3);
+            if valid(l,p.0,p.1,p.2,p.3,a) {
+                same_mixed_prefix(l,a,b,transition(l,p.0,p.1,p.2,p.3,a),transition(l,p.0,p.1,p.2,p.3,b),tail);
+            }
+        }
+    }
+}
+
+proof fn threading_preserves_mixed_trace(l:&Layout, a:Seq<u32>, b:Seq<u32>, s:Snapshot, prefix:Seq<Snapshot>)
+    requires same_jump_exits(a,b),
+    ensures mixed_observations(l,a,s,prefix)==mixed_observations(l,b,s,prefix),
+{
+    if prefix.len()>0 { corresponding_exit(a,b,s.3,prefix[0].3); }
+    same_mixed_prefix(l,a,b,s,s,prefix);
+}
+
+fn thread_function(code:&mut Vec<u32>) -> (out:core::result::Result<(), &'static str>)
+    ensures out.is_ok() ==> forall |l:&Layout, s:Snapshot, prefix:Seq<Snapshot>|
+        #[trigger] mixed_observations(l,old(code)@,s,prefix)==mixed_observations(l,final(code)@,s,prefix),
+{
+    crate::branch::thread_jumps(code)?;
+    assert forall |l:&Layout, s:Snapshot, prefix:Seq<Snapshot>|
+        #[trigger] mixed_observations(l,old(code)@,s,prefix)==mixed_observations(l,code@,s,prefix) by {
+        threading_preserves_mixed_trace(l,old(code)@,code@,s,prefix);
+    }
+    Ok(())
 }
 
 proof fn binding_size(l:&Layout, cells:Seq<Value>, log:Seq<Entry>, a:Action)

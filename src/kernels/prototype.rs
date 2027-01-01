@@ -70,26 +70,6 @@ pub(crate) fn constructor_room(base: usize, hidden: usize, live: &[Binding]) -> 
     available.checked_sub(live_registers(live))
 }
 
-// Lua 5.5 maxtostore chooses a SETLIST batch using the registers
-// remaining after allocating the constructor itself.
-#[cfg_attr(verus_keep_ghost, verus_spec(n =>
-    ensures
-        n > 0,
-        free > 0 ==> n <= free,
-        free < 80 ==> n == 1,
-        80 <= free < 160 ==> n == 10,
-        free >= 160 ==> n == free / 5,
-))]
-pub(crate) fn constructor_batch(free: usize) -> usize {
-    if free >= 160 {
-        free / 5
-    } else if free >= 80 {
-        10
-    } else {
-        1
-    }
-}
-
 #[cfg_attr(verus_keep_ghost, verus_spec(next =>
     requires pending < batch, free > 0 ==> batch <= free,
     ensures

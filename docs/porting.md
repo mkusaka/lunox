@@ -156,10 +156,19 @@ after `return ` stops after 25 loads, where Lua permits 99. More active
 parser levels lower this limit, since they share the same Rust stack.
 With a custom allocator, the guest text parser grows its scanner anchor
 from one hash node to two before asking the reader for more input.
-The loader matrix checks the 48-byte reservation and retry against Lua
-5.5.1. A permanent refusal returns nil and `not enough memory` before the
-next reader call. The constant-cache table header and later scanner growth
-still lack matching reservations.
+The loader matrix checks the 48-byte reservation and emergency GC before
+retry against Lua 5.5.1. A permanent refusal returns nil and `not enough
+memory` before the next reader call. The main constant cache also reserves
+its 48-byte table header before the scanner grows. The quota fixture checks
+permanent refusal, a successful retry after emergency reclamation, and release
+after loading. Later scanner growth and the constant caches for child
+prototypes still lack matching reservations.
+
+With a custom allocator, C text loads use the cache as a key and value in
+the scanner anchor. A reader that keeps the anchor can inspect the cache
+during a refill and after a syntax error. A successful parse removes the
+cache entry even when the reader keeps the anchor alive. The individual
+cached constants remain outside this model.
 The loader matrix also checks emergency reclamation on the guest text
 parser's main `_ENV` descriptor shrink from 64 to 16 bytes. With automatic
 GC stopped, the EOF reader drops an unfinalizable userdata. Both Lua
@@ -167,15 +176,15 @@ GC stopped, the EOF reader drops an unfinalizable userdata. Both Lua
 successful retry and a second refusal. The same test also drops an empty
 table in the EOF reader and checks its allocator release before the retry.
 The worker delivers swept identities and userdata disposals at that point.
-Other guest parser reservations still retry locally. Reclaimed string
-copies and thread allocations still follow the ordinary release boundary.
+Reclaimed string copies and thread allocations still follow the ordinary
+release boundary.
 A return hook that observes the `debug.sethook` call installing it sees
 one temporary table there, where Lua shows the arguments and two tables.
 In the C host, a C function called from Lua code keeps its arguments
 reachable through the caller's registers until it returns, even after it
 removes them from its stack. Lua can collect them during the call.
-A traceback also omits Lua's `(...tail calls...)` line when a function
-is entered by a tail call, such as `return error(message)`.
+Tracebacks now render `(...tail calls...)` for a live or directly captured
+frame with the tail flag. Reconstructed failed frames do not retain that flag.
 The plain Cargo binary reports a write to a closed pipe and exits with
 status 1, where `lua.c` ends by SIGPIPE. The binary from
 `scripts/linux-dynamic.sh` follows `lua.c`. Both exit with status 1 when the
@@ -494,12 +503,38 @@ A second oversized expansion in the error handler differs as well:
 
 ```lua
 local f = assert(load("return function(...a) a.n=1000001; return ... end", "=stack"))()
+collectgarbage("stop")
 print(xpcall(f, f))
 ```
 
 Lua prints `false` and `stack:1: stack overflow`; Lunox prints `false`
-and `error in error handling`. The heap dispatcher uses different
-stack/reserve accounting, including while a protected handler runs.
+and `error in error handling`. Stopping automatic collection keeps the
+reference overflow reserve from being shrunk while the handler runs.
+The heap dispatcher accounts for the handler's stack differently.
+`local ok,x = pcall(string.byte, ('x'):rep(1000000), 1, -1); print(ok,x)`
+prints `false, stack overflow (string slice too long)` in Lua and
+`true, 120` in Lunox: the result vector does not use Lua's shared stack
+budget.
+
+The C closures exposed by a wrapped coroutine and `string.gmatch` have
+other debug upvalue counts in the portable VM. For example,
+`debug.getinfo(coroutine.wrap(function() end), 'u').nups` is 1 in Lua
+and 0 in Lunox; `debug.getinfo(string.gmatch('ab', '.'), 'u').nups`
+is 3 and 2. Lua stores the thread or match state in C closure slots;
+Lunox retains those objects through its wrapper and iterator state.
+
+`print(xpcall(function() error('not enough memory', 0) end,
+function() return 'handler' end))` prints `false, not enough memory` in Lua
+but `false, handler` in Lunox. `lua_error` raises `LUA_ERRMEM` for that
+interned object before entering the message handler; Lunox treats an
+explicit error object as an ordinary throw.
+
+For standalone GC, enter generational mode, stop automatic collection,
+then fill a table with `for i=1,4096 do rawset(t,i,i) end` and call
+`collectgarbage('step', math.maxinteger)`. Lua returns false after a minor
+step; Lunox returns whether its sweep queue emptied (true here), not
+whether the Lua collector entered `GCSpause`. Matching the signal needs
+matching the generational phase transitions.
 
 `table.unpack` caps the result count at one million and allocation may
 fail earlier. The C limit also depends on available stack slots. With

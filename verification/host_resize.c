@@ -75,7 +75,7 @@ static void transaction(size_t hash, size_t array, size_t h, size_t a,
         if (old[i]) object.capacity[i] = (Capacity){&tokens[i], old[i]};
     }
     PendingResize pending = {0};
-    int ok = begin_resize(&L, &pending, 3, layout);
+    int ok = begin_resize(&L, &pending, 3, layout, constructor_alloc);
     int required = !existing + (custom && h != 0) + (custom && a && a != old[1]);
     assert(ok == (deny == 0 || deny > required));
     if (ok) {
