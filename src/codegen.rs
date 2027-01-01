@@ -16,7 +16,9 @@ use crate::kernels::main_lowering::main_environment;
 use crate::kernels::operands::short_constant;
 use crate::kernels::sequence::{captures_stack, has_closer, specialize_code};
 use crate::kernels::statement::{adjust, local_declaration, parameter_slots, statements, store};
-use crate::kernels::upvalues::{child_upvalue, resolve_parent};
+#[cfg(test)]
+use crate::kernels::upvalues::child_upvalue;
+use crate::kernels::upvalues::descriptors;
 #[cfg(any(test, kani))]
 use crate::opcode::{Instruction, Opcode as Op};
 use std::collections::HashSet;
@@ -315,30 +317,26 @@ impl Generator<'_> {
         dest: usize,
     ) -> Result<()> {
         let outer = child_environment(&self.outer, &self.captured, &self.locals);
-        let lowered = Self::child_proto(
+        let lowered = self.child_proto(
             params,
             variadic.as_deref(),
             body,
             info,
             self.proto.source.clone(),
             outer,
-            |name| {
-                resolve_parent(&self.locals, &mut self.captured, &self.outer, name)
-                    .ok_or_else(|| "unresolved parent upvalue".into())
-            },
         )?;
         self.children.push(Origin::source(info, lowered.children));
         self.install_child(lowered.proto, dest)
     }
 
     fn child_proto(
+        &mut self,
         params: &[String],
         variadic: Option<&str>,
         body: &Block,
         info: &FunctionLines,
         source: Option<Vec<u8>>,
         outer: HashSet<String>,
-        mut resolve: impl FnMut(&str) -> Result<(bool, usize)>,
     ) -> Result<Lowered> {
         let indexed = variadic.filter(|n| crate::vararg::indexed_only(n, body));
         let mut child = Generator {
@@ -395,14 +393,12 @@ impl Generator<'_> {
         child.specialize_returns()?;
         child.thread_jumps()?;
         byte(child.captured.len())?;
-        child.proto.upvalues.reserve_exact(child.captured.len());
-        for name in &child.captured {
-            let (in_stack, index) = resolve(name)?;
-            child
-                .proto
-                .upvalues
-                .push(child_upvalue(in_stack, index).ok_or("bytecode operand overflow")?);
-        }
+        child.proto.upvalues = descriptors(
+            &self.locals,
+            &mut self.captured,
+            &self.outer,
+            &child.captured,
+        )?;
         Ok(child.finish())
     }
 
