@@ -20,7 +20,7 @@ pub(crate) fn small_float(bits: f64, low: i32, high: i32) -> Option<i64> {
     } else {
         // Neither a nonzero magnitude below 1 nor one above 2^32-1
         // can fit in an i32-bounded interval.
-        if exponent < 1023 || exponent > 1054 {
+        if !(1023..=1054).contains(&exponent) {
             return None;
         }
         let shift = 1075 - exponent;
