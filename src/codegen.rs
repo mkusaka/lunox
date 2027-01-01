@@ -10,9 +10,7 @@ use crate::kernels::emitter::byte;
 use crate::kernels::environment::child_environment;
 use crate::kernels::expression::expression;
 use crate::kernels::global_declaration::global_declaration;
-use crate::kernels::goto_lowering::{
-    Labels, collect_labels, goto_site, mark_named_label, patch_labels, record_scoped_goto,
-};
+use crate::kernels::goto_lowering::{Labels, patch_labels};
 use crate::kernels::main_lowering::main_environment;
 #[cfg(any(test, kani))]
 use crate::kernels::operands::short_constant;
@@ -243,7 +241,7 @@ pub(crate) struct Generator<'a> {
     pub(crate) line: u32,
     pub(crate) previous_line: u32,
     pub(crate) last_line: u32,
-    labels: Vec<Labels>,
+    pub(crate) labels: Vec<Labels>,
     pub(crate) last_label_pc: usize,
     pub(crate) proto: Proto,
     pub(crate) top: usize,
@@ -396,17 +394,6 @@ impl Generator<'_> {
         Ok(child.finish())
     }
 
-    // Labels of a block are declared only when it has some, which keeps the
-    // label stack unallocated in most functions.
-    pub(crate) fn declare_labels(&mut self, body: &Block, repeat: bool) -> Result<bool> {
-        // Empty label scopes never shadow an outer target.
-        let declared = body.iter().any(|s| matches!(s, Stmt::Label(_)));
-        if declared {
-            self.labels.push(collect_labels(body, self.top, repeat)?);
-        }
-        Ok(declared)
-    }
-
     #[cold]
     pub(crate) fn close_labels(&mut self, start: usize) -> Result<()> {
         let labels = self.labels.pop().ok_or("missing label scope")?;
@@ -419,9 +406,9 @@ impl Generator<'_> {
         match stmt {
             Stmt::Global(names, exprs) => global_declaration(self, names, exprs),
             Stmt::LocalFunction(name, expr) => self.local_function(name, expr),
-            Stmt::Label(name) => self.mark_label(name),
             Stmt::Goto(name) => self.jump_to(name),
-            Stmt::Local(..)
+            Stmt::Label(..)
+            | Stmt::Local(..)
             | Stmt::CloseLocal(..)
             | Stmt::Assign(..)
             | Stmt::Do(_)
@@ -441,20 +428,6 @@ impl Generator<'_> {
         self.bind_child_slot(name);
         expression(self, expr, base)?;
         self.begin_locals();
-        Ok(())
-    }
-
-    #[cold]
-    fn mark_label(&mut self, name: &str) -> Result<()> {
-        let labels = self.labels.last_mut().ok_or("missing label")?;
-        mark_named_label(labels, name, &self.proto.code, &mut self.last_label_pc)
-    }
-
-    #[cold]
-    fn jump_to(&mut self, name: &str) -> Result<()> {
-        let (scope, index, level) = goto_site(&self.labels, name).ok_or("unresolved goto")?;
-        let pc = self.reserve_goto(level)?;
-        record_scoped_goto(&mut self.labels, scope, index, pc);
         Ok(())
     }
 }

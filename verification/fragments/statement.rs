@@ -17,6 +17,7 @@ mod label_witnesses;
 #[path = "source_layout.rs"]
 pub(crate) mod source_layout;
 use source_layout::*;
+use super::goto_lowering::{active_mark,active_mark_name,marked_active};
 
 #[path = "../../src/kernels/scan_closer.rs"]
 mod close_scan;
@@ -2615,6 +2616,10 @@ pub(crate) closed spec fn declares_label(ss: Seq<Stmt>) -> bool {
     exists|i: int| 0 <= i < ss.len() && #[trigger] ss[i] is Label
 }
 
+pub(crate) proof fn label_declared_view(ss: Seq<Stmt>)
+    ensures declares_label(ss) == (exists |i:int| 0<=i<ss.len() && #[trigger] ss[i] is Label),
+{}
+
 pub(crate) open spec fn declares_closer(ss: Seq<Stmt>, end: int) -> bool {
     exists|i: int| 0 <= i < end && #[trigger] ss[i] is CloseLocal
 }
@@ -3470,6 +3475,21 @@ proof fn no_statements(a: Gen, ss: Seq<Stmt>)
         assert(arrived(a, a, x, code, c, c, Outcome::Normal, s, to));
         witness(a, a, x, code, c, c, Outcome::Normal, s, to);
         assert(stepped(a, a, x, code, c, to, (a.scope, Outcome::Normal, s)));
+    }
+}
+
+proof fn marked_statement(a:Gen,st:Stmt)
+    requires sane(a), st is Label,
+    ensures entered(a,a), housed(a,a), steps(a,a,one(st,a.scope)),
+{
+    assert forall |x:Ctx,code:Seq<u32>,c:Snapshot,to:int| #[trigger] halts(a,a,x,code,c,to) implies
+        stepped(a,a,x,code,c,to,one(st,a.scope)(x,store(a,x,c)).unwrap()) by {
+        let s=store(a,x,c);
+        assert(no_live_exit(s,s)) by { reveal(no_live_exit); }
+        assert(one(st,a.scope)(x,s)==Some((a.scope,Outcome::Normal,s)));
+        stay(x.l,code,c);
+        assert(arrived(a,a,x,code,c,c,Outcome::Normal,s,to));
+        witness(a,a,x,code,c,c,Outcome::Normal,s,to);
     }
 }
 
@@ -4664,10 +4684,6 @@ impl Generator<'_> {
     // The flags of the prototype decide the C of a return.
     pub(crate) fn return_adjustment(&self) -> usize { 0 }
 
-    // The label stack and line records do not change the trace.
-    pub(crate) fn declare_labels(&mut self, body: &Block, repeat: bool) -> (out: Result<bool>)
-        ensures final(self)@ == old(self)@, out.is_ok() ==> out.unwrap() == declares_label(body@),
-    { failure("not modeled") }
     // Assumed: gotos are patched only in the block that is closing.
     pub(crate) fn close_labels(&mut self, start: usize) -> (out: Result<()>)
         ensures
@@ -4681,7 +4697,7 @@ impl Generator<'_> {
     pub(crate) fn other_statement(&mut self, stmt: &Stmt) -> (out: Result<()>)
         requires sane(old(self)@),
             !(*stmt is Local || *stmt is CloseLocal || *stmt is Assign || *stmt is Do || *stmt is If || *stmt is While || *stmt is Repeat
-                || *stmt is For || *stmt is ForIn || *stmt is Break || *stmt is Call || *stmt is Return),
+                || *stmt is For || *stmt is ForIn || *stmt is Break || *stmt is Call || *stmt is Return || *stmt is Label),
         ensures out.is_ok() ==> entered(old(self)@, final(self)@) && housed(old(self)@, final(self)@)
             && final(self)@.exits == old(self)@.exits
             && steps(old(self)@, final(self)@, one(*stmt, old(self)@.scope)),

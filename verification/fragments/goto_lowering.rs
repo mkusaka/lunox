@@ -3,10 +3,10 @@ use super::*;
 use vstd::std_specs::cmp::PartialEqSpec;
 use vstd::std_specs::hash::{group_hash_axioms,hash_set_inv};
 use super::statement::{Outcome, Step, label_fallthrough, label_frontier, label_index, leave_jump, stmt_run};
-use super::statement::source_layout::{LayoutBlock,layout_block,layout_map,source_at};
+use super::statement::source_layout::{LayoutBlock,layout_block,layout_map,layout_mark,source_at,source_at_root};
 
 #[path = "../../src/kernels/goto_lowering.rs"]
-mod kernels;
+pub(super) mod kernels;
 
 verus! {
 
@@ -177,12 +177,66 @@ pub(crate) closed spec fn marked_name(a:LabelEntries,b:LabelEntries,name:Seq<cha
         && b[i].1.origins@==a[i].1.origins@ && b[i].1.jumps@==a[i].1.jumps@ && b[i].1.level==a[i].1.level
 }
 
+pub(crate) open spec fn marked_active(a:Seq<kernels::Labels>,b:Seq<kernels::Labels>,name:Seq<char>,pc:usize) -> bool {
+    let i=a.len() as int-1;
+    &&& 0<=i && b==a.update(i,b[i])
+    &&& marked_name(a[i].entries@,b[i].entries@,name,pc,b[i].next_mark as int-1)
+}
+
+pub(crate) open spec fn active_mark(b:Seq<kernels::Labels>) -> (String,kernels::Label) {
+    b.last().entries@[b.last().next_mark as int-1]
+}
+
+pub(crate) proof fn active_mark_name(a:Seq<kernels::Labels>,b:Seq<kernels::Labels>,name:Seq<char>,pc:usize)
+    requires marked_active(a,b,name,pc),
+    ensures active_mark(b).0@==name, active_mark(b).1.marked@==Some(pc), active_mark(b).1.pc==pc,
+{
+    assert(b.last()==b[a.len()-1]);
+}
+
+pub(crate) proof fn marked_layout(a:Seq<kernels::Labels>,b:Seq<kernels::Labels>,name:Seq<char>,pc:usize,p:LabelPosition)
+    requires marked_active(a,b,name,pc), names_position(p,name,pc as int),
+    ensures b.last().entries@[b.last().next_mark as int-1].1.pc as int==layout_map(p.layout)[p.path],
+{
+    assert(b.last()==b[a.len()-1]);
+}
+
 pub(crate) closed spec fn recorded_site(a:LabelEntries,b:LabelEntries,k:int,o:SiteOrigin) -> bool {
     &&& 0<=k<a.len() && a[k].0@==o.name && a[k].1.level==o.level
     &&& b==a.update(k,(a[k].0,b[k].1))
     &&& b[k].1.level==a[k].1.level && b[k].1.pc==a[k].1.pc && b[k].1.marked@==a[k].1.marked@
     &&& b[k].1.declaration@==a[k].1.declaration@
     &&& b[k].1.jumps@==a[k].1.jumps@.push(o.pc) && b[k].1.origins@==a[k].1.origins@.push(o)
+}
+
+pub(crate) closed spec fn emitted_site(a:Gen,b:Gen,old:Seq<kernels::Labels>,new:Seq<kernels::Labels>,name:Seq<char>) -> bool {
+    exists |scope:usize,index:usize,level:usize,pc:usize|
+        #[trigger] resolved_site(old,name,Some((scope,index,level)))
+        && #[trigger] goto_words(a,b,level as int,pc as int)
+        && new.len()==old.len()
+        && (forall |j:int| 0<=j<old.len() && j!=scope ==> #[trigger] new[j]==old[j])
+        && new[scope as int].next_mark==old[scope as int].next_mark
+        && recorded_site(old[scope as int].entries@,new[scope as int].entries@,index as int,
+            SiteOrigin { name,pc,scope,level,top:a.top as usize,depth:old.len() as usize })
+        && (pending_scope(old[scope as int].entries@,scope,a.code.len() as int) ==>
+            pending_scope(new[scope as int].entries@,scope,b.code.len() as int))
+}
+
+proof fn selected_site(a:Gen,b:Gen,before:Seq<kernels::Labels>,after:Seq<kernels::Labels>,name:Seq<char>,
+    scope:usize,index:usize,level:usize,pc:usize)
+    requires resolved_site(before,name,Some((scope,index,level))), goto_words(a,b,level as int,pc as int),
+        before.len()==after.len(), forall |j:int| 0<=j<before.len() && j!=scope ==> #[trigger] after[j]==before[j],
+        after[scope as int].next_mark==before[scope as int].next_mark,
+        recorded_site(before[scope as int].entries@,after[scope as int].entries@,index as int,
+            SiteOrigin {name,pc,scope,level,top:a.top as usize,depth:before.len() as usize}),
+        pending_scope(before[scope as int].entries@,scope,pc as int) ==>
+            pending_scope(after[scope as int].entries@,scope,pc+1),
+    ensures emitted_site(a,b,before,after,name),
+{
+    if pending_scope(before[scope as int].entries@,scope,a.code.len() as int) {
+        pending_extends(before[scope as int].entries@,scope,a.code.len() as int,pc as int);
+        pending_extends(after[scope as int].entries@,scope,pc+1,b.code.len() as int);
+    }
 }
 
 pub(crate) closed spec fn pending_scope(a:LabelEntries,owner:usize,end:int) -> bool {
@@ -201,6 +255,11 @@ pub(crate) closed spec fn pending_scope(a:LabelEntries,owner:usize,end:int) -> b
     &&& forall |p:int,q:int,pc:usize| 0<=p<a.len() && 0<=q<a.len() && p!=q
         && #[trigger] a[p].1.jumps@.contains(pc) ==> !(#[trigger] a[q].1.jumps@.contains(pc))
 }
+
+proof fn pending_extends(a:LabelEntries,owner:usize,lo:int,hi:int)
+    requires pending_scope(a,owner,lo), lo<=hi,
+    ensures pending_scope(a,owner,hi),
+{}
 
 #[verifier::spinoff_prover]
 pub(super) proof fn recorded_preserves_scope(a:LabelEntries,b:LabelEntries,k:int,o:SiteOrigin)
@@ -644,15 +703,18 @@ proof fn source_goto_patched<R:crate::aliasing::Detach>(a:Gen,b:Gen,ast:Block,ba
 
 // A same-name mark is an entry point, not an executable word.
 proof fn source_label_entry(a:Gen,ast:Block,entry:Scope,base:int,repeat:bool,i:int,fuel:nat,
-    label:(String,kernels::Label),x:Ctx,code:Seq<u32>,c:Snapshot)
-    requires 0<=i<ast.len(), ast@[i] is Label, ast@[i]->Label_0==label.0, fuel>0,
-        label.1.marked@==Some(label.1.pc), c.3==label.1.pc,
+    layout:LayoutBlock,x:Ctx,code:Seq<u32>,c:Snapshot)
+    requires 0<=i<ast.len(), ast@[i] is Label, fuel>0,
+        layout_block(ast,layout), c.3==layout_map(layout)[seq![i]],
     ensures reaches(x.l,code,c,c), ({
         let s=store(a,x,c);
         super::statement::label_walk(ast,entry,base,repeat,i,a.scope,x,s,fuel)==
             super::statement::label_walk(ast,entry,base,repeat,i+1,a.scope,x,s,(fuel-1) as nat)
     }),
 {
+    source_at_root(ast,i);
+    let mark=layout_mark(ast,layout,seq![i]);
+    assert(mark.1.pc==c.3 && mark.1.marked@==Some(mark.1.pc));
     super::statement::source_label(ast,entry,base,repeat,i,a.scope,x,store(a,x,c),fuel);
     stay(x.l,code,c);
 }
@@ -758,7 +820,7 @@ fn mark_and_patch(label:&mut kernels::Label,code:&mut [u32],start:usize,at:usize
     }),
 {
     let mut last_label_pc=0;
-    label.mark_pc(&code[..at],&mut last_label_pc);
+    label.mark(&code[..at],&mut last_label_pc);
     assert(last_label_pc==at);
     label.patch(code,start)?;
     proof {

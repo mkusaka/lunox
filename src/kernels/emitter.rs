@@ -197,6 +197,7 @@ impl Generator<'_> {
         requires sane(old(self)@),
         ensures pushed(old(self)@, final(self)@, word),
             final(self)@ == (Gen { code: old(self)@.code.push(word), ..old(self)@ }),
+            final(self).labels@ == old(self).labels@,
             final(self).proto.protos@ == old(self).proto.protos@,
             final(self).inside_closing_scope == old(self).inside_closing_scope,
     ))]
@@ -208,6 +209,7 @@ impl Generator<'_> {
         requires sane(old(self)@),
         ensures
             out.is_ok() ==> emitted(old(self)@, final(self)@, op.number(), a as int, b as int, c as int, false),
+            final(self).labels@ == old(self).labels@,
             final(self)@.constants == old(self)@.constants,
             out.is_ok() ==> final(self).proto.protos@ == old(self).proto.protos@,
             final(self).inside_closing_scope == old(self).inside_closing_scope,
@@ -220,6 +222,7 @@ impl Generator<'_> {
         requires sane(old(self)@),
         ensures
             out.is_ok() ==> emitted(old(self)@, final(self)@, op.number(), a as int, b as int, c as int, k),
+            final(self).labels@ == old(self).labels@,
             final(self)@.constants == old(self)@.constants,
             out.is_ok() ==> final(self).proto.protos@ == old(self).proto.protos@,
             final(self).inside_closing_scope == old(self).inside_closing_scope,
@@ -301,7 +304,8 @@ impl Generator<'_> {
 
     #[cfg_attr(verus_keep_ghost, verus_spec(out =>
         requires sane(old(self)@),
-        ensures out.is_ok() ==> out.unwrap() == old(self)@.code.len()
+        ensures final(self).labels@ == old(self).labels@,
+            out.is_ok() ==> out.unwrap() == old(self)@.code.len()
             && pushed(old(self)@, final(self)@, final(self)@.code.last()) && tag(final(self)@.code.last()) == 56,
     ))]
     pub(crate) fn reserve_jump(&mut self) -> Result<usize> {

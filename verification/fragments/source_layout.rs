@@ -13,6 +13,7 @@ pub(crate) struct LayoutSite {
     pub left: int,
     pub right: int,
     pub blocks: Seq<LayoutBlock>,
+    pub mark: Option<(String,goto_lowering::kernels::Label)>,
 }
 
 pub(crate) open spec fn empty_layout(pc:int) -> LayoutBlock {
@@ -27,6 +28,12 @@ pub(crate) open spec fn layout_site(st:Stmt,p:LayoutSite) -> bool
     decreases st,
 {
     &&& p.left<=p.right
+    &&& match st {
+        Stmt::Label(name) => p.mark.is_some() && p.left==p.right
+            && p.mark.unwrap().0@==name@ && p.mark.unwrap().1.pc==p.left
+            && p.mark.unwrap().1.marked@==Some(p.left as usize),
+        _ => p.mark.is_none(),
+    }
     &&& match st {
         Stmt::Do(b) | Stmt::While(_,b) | Stmt::Repeat(b,_) | Stmt::For(_,_,_,_,b) | Stmt::ForIn(_,_,b) =>
             p.blocks.len()==1 && child_at(p.blocks[0],p.left,p.right) && layout_block(b,p.blocks[0]),
@@ -89,6 +96,11 @@ pub(crate) closed spec fn source_at(b:Block,path:Seq<int>) -> Option<Stmt>
     }
 }
 
+pub(crate) proof fn source_at_root(b:Block,i:int)
+    requires 0<=i<b.len(),
+    ensures source_at(b,seq![i])==Some(b@[i]),
+{}
+
 pub(crate) proof fn layout_lookup(b:Block,l:LayoutBlock,path:Seq<int>)
     requires layout_block(b,l),
     ensures layout_at(l,path).is_some()==source_at(b,path).is_some(),
@@ -109,6 +121,15 @@ pub(crate) proof fn layout_lookup(b:Block,l:LayoutBlock,path:Seq<int>)
             layout_lookup(child,site.blocks[j],path.skip(2));
         }
     }
+}
+
+pub(crate) proof fn layout_mark(b:Block,l:LayoutBlock,path:Seq<int>) -> (pair:(String,goto_lowering::kernels::Label))
+    requires layout_block(b,l), source_at(b,path).is_some(), source_at(b,path).unwrap() is Label,
+    ensures pair==layout_at(l,path).unwrap().mark.unwrap(), pair.0@==source_at(b,path).unwrap()->Label_0@,
+        layout_map(l).dom().contains(path) && pair.1.pc as int==layout_map(l)[path] && pair.1.marked@==Some(pair.1.pc),
+{
+    layout_lookup(b,l,path);
+    layout_at(l,path).unwrap().mark.unwrap()
 }
 
 pub(crate) closed spec fn layout_map(l:LayoutBlock) -> IMap<Seq<int>,int> {

@@ -1097,6 +1097,9 @@ pub(crate) fn merge_nil(g: &mut Generator<'_>, pc: usize) -> Result<()> {
         && steps(old(g)@, final(g)@, one(*stmt, old(g)@.scope))
         && layout_site(*stmt, final(layout)@) && final(layout)@.left == old(g)@.code.len()
         && final(layout)@.right == final(g)@.code.len()
+        && (*stmt is Label ==> final(g)@==old(g)@
+            && marked_active(old(g).labels@,final(g).labels@,stmt->Label_0@,old(g).proto.code.len())
+            && final(layout)@.mark==Some(active_mark(final(g).labels@)))
         && (*stmt is Local || *stmt is CloseLocal || *stmt is Assign ==> final(g)@.exits == old(g)@.exits),
     decreases stmt, 5int,
 ))]
@@ -1111,7 +1114,7 @@ pub(crate) fn statement(
         return failure("local without a register");
     }
     #[cfg(verus_keep_ghost)]
-    proof_decl! { let ghost start = g@; }
+    proof_decl! { let ghost start = g@; let ghost before_labels=g.labels@; }
     #[cfg(verus_keep_ghost)]
     let mut blocks = verus_exec_expr!(Ghost(Seq::<LayoutBlock>::empty()));
     let out = match stmt {
@@ -1262,11 +1265,23 @@ pub(crate) fn statement(
             proof! { break_step(start, g@, *stmt); }
             Ok(())
         }
+        Stmt::Label(name) => {
+            g.mark_label(name)?;
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                marked_statement(start,*stmt);
+                active_mark_name(before_labels,g.labels@,name@,g.proto.code.len());
+            }
+            Ok(())
+        }
         _ => g.other_statement(stmt),
     };
     #[cfg(verus_keep_ghost)]
     {
-        *layout = verus_exec_expr!(Ghost(LayoutSite {left:start.code.len() as int,right:g@.code.len() as int,blocks:blocks@}));
+        *layout = verus_exec_expr!(Ghost(LayoutSite {
+            left:start.code.len() as int,right:g@.code.len() as int,blocks:blocks@,
+            mark:if *stmt is Label {Some(active_mark(g.labels@))} else {None},
+        }));
     }
     out
 }
@@ -1330,7 +1345,8 @@ pub(crate) fn statements(
         let mut site = verus_exec_expr!(Ghost(LayoutSite {
             left: 0,
             right: 0,
-            blocks: Seq::empty()
+            blocks: Seq::empty(),
+            mark: None,
         }));
         statement(
             g,

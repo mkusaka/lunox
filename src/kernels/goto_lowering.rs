@@ -32,29 +32,12 @@ pub(crate) struct Labels {
 impl Label {
     #[inline]
     #[cfg_attr(verus_keep_ghost, verus_spec(
-        requires names_position(position@,old(self).declaration@,code.len() as int),
-        ensures final(self).marked@==Some(code.len()),
-            final(self).pc as int==layout_map(position@.layout)[position@.path],
-            final(self).declaration@==old(self).declaration@, final(self).level==old(self).level,
-            final(self).jumps@==old(self).jumps@, final(self).origins@==old(self).origins@,
-            *final(last_label_pc)==if code.len()>*old(last_label_pc) {code.len()} else {*old(last_label_pc)},
-    ))]
-    pub(crate) fn mark(
-        &mut self,
-        code: &[u32],
-        last_label_pc: &mut usize,
-        #[cfg(verus_keep_ghost)] position: Ghost<LabelPosition>,
-    ) {
-        self.mark_pc(code, last_label_pc);
-    }
-
-    #[cfg_attr(verus_keep_ghost, verus_spec(
         ensures final(self).pc==code.len(), final(self).level==old(self).level,
             final(self).jumps@==old(self).jumps@, final(self).origins@==old(self).origins@,
             final(self).marked@==Some(code.len()), final(self).declaration@==old(self).declaration@,
             *final(last_label_pc)==if code.len()>*old(last_label_pc) {code.len()} else {*old(last_label_pc)},
     ))]
-    pub(crate) fn mark_pc(&mut self, code: &[u32], last_label_pc: &mut usize) {
+    pub(crate) fn mark(&mut self, code: &[u32], last_label_pc: &mut usize) {
         let pc = code.len();
         self.pc = pc;
         #[cfg(verus_keep_ghost)]
@@ -183,14 +166,14 @@ pub(crate) fn collect_labels(body: &Block, top: usize, repeat: bool) -> Result<L
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    requires start<=labels.len(),
-    ensures out.is_some()==has_label(labels@.skip(start as int),name@),
+    ensures start<=labels.len() ==> out.is_some()==has_label(labels@.skip(start as int),name@),
         out.is_some() ==> start<=out.unwrap()<labels.len() && labels@[out.unwrap() as int].0@==name@,
 ))]
 fn find_label(labels: &[(String, Label)], start: usize, name: &str) -> Option<usize> {
     let mut i = start;
     #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant start<=i<=labels.len(), forall |j:int| start<=j<i ==> (#[trigger] labels@[j]).0@!=name@,
+        invariant start<=i, i<=labels.len() || i==start,
+            forall |j:int| start<=j<i ==> (#[trigger] labels@[j]).0@!=name@,
         decreases labels.len()-i,
     ))]
     while i < labels.len() {
@@ -229,12 +212,9 @@ pub(crate) fn goto_site(scopes: &[Labels], name: &str) -> Option<(usize, usize, 
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    requires names_position(position@,name@,code.len() as int),
-        old(labels).next_mark<=old(labels).entries.len(),
-        forall |j:int| 0<=j<old(labels).entries.len() ==>
-            (#[trigger] old(labels).entries@[j]).1.declaration@==old(labels).entries@[j].0@,
-    ensures out.is_ok()==has_label(old(labels).entries@.skip(old(labels).next_mark as int),name@),
-        final(labels).entries.len()==old(labels).entries.len(),
+    ensures final(labels).entries.len()==old(labels).entries.len(),
+        old(labels).next_mark<=old(labels).entries.len() ==>
+            out.is_ok()==has_label(old(labels).entries@.skip(old(labels).next_mark as int),name@),
         out.is_ok() ==> marked_name(old(labels).entries@,final(labels).entries@,name@,code.len(),final(labels).next_mark as int-1),
         out.is_ok() ==> *final(last_label_pc)==if code.len()>*old(last_label_pc) {code.len()} else {*old(last_label_pc)},
 ))]
@@ -243,18 +223,12 @@ pub(crate) fn mark_named_label(
     name: &str,
     code: &[u32],
     last_label_pc: &mut usize,
-    #[cfg(verus_keep_ghost)] position: Ghost<LabelPosition>,
 ) -> Result<()> {
     // Declarations and marks follow source order within each scope.
     let Some(index) = find_label(&labels.entries, labels.next_mark, name) else {
         return failure("missing label");
     };
-    labels.entries[index].1.mark(
-        code,
-        last_label_pc,
-        #[cfg(verus_keep_ghost)]
-        position,
-    );
+    labels.entries[index].1.mark(code, last_label_pc);
     labels.next_mark = index + 1;
     Ok(())
 }
@@ -265,12 +239,13 @@ pub(crate) fn mark_named_label(
         origin@.scope==scope, origin@.depth==old(scopes).len(), origin@.pc==pc,
         old(scopes)@[scope as int].entries@[index as int].0@==origin@.name,
         old(scopes)@[scope as int].entries@[index as int].1.level==origin@.level,
-        origin@.level<=origin@.top, pending_scope(old(scopes)@[scope as int].entries@,scope,pc as int),
+        origin@.level<=origin@.top,
     ensures final(scopes)@.len()==old(scopes)@.len(),
         forall |i:int| 0<=i<old(scopes).len() && i!=scope ==> #[trigger] final(scopes)@[i]==old(scopes)@[i],
         final(scopes)@[scope as int].next_mark==old(scopes)@[scope as int].next_mark,
         recorded_site(old(scopes)@[scope as int].entries@,final(scopes)@[scope as int].entries@,index as int,origin@),
-        pending_scope(final(scopes)@[scope as int].entries@,scope,pc+1),
+        pending_scope(old(scopes)@[scope as int].entries@,scope,pc as int) ==>
+            pending_scope(final(scopes)@[scope as int].entries@,scope,pc+1),
 ))]
 pub(crate) fn record_scoped_goto(
     scopes: &mut [Labels],
@@ -287,7 +262,11 @@ pub(crate) fn record_scoped_goto(
         origin,
     );
     #[cfg(verus_keep_ghost)]
-    proof! { recorded_preserves_scope(before,scopes@[scope as int].entries@,index as int,origin@); }
+    proof! {
+        if pending_scope(before,scope,pc as int) {
+            recorded_preserves_scope(before,scopes@[scope as int].entries@,index as int,origin@);
+        }
+    }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
@@ -366,11 +345,76 @@ pub(crate) fn patch_labels(
     Ok(())
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out==super::super::statement::declares_label(body@)))]
+fn contains_label(body: &Block) -> bool {
+    #[cfg(verus_keep_ghost)]
+    proof! { super::super::statement::label_declared_view(body@); }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i<=body.len(), forall |j:int| 0<=j<i ==> !(#[trigger] body@[j] is Label),
+        decreases body.len()-i,
+    ))]
+    while i < body.len() {
+        if matches!(body[i], Stmt::Label(_)) {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                super::super::statement::label_declared_view(body@);
+                assert(exists |j:int| 0<=j<body.len() && #[trigger] body@[j] is Label);
+            }
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl Generator<'_> {
+    // Empty label scopes never shadow an outer target or allocate a stack.
+    #[cfg_attr(verus_keep_ghost, verus_spec(out =>
+        ensures final(self)@==old(self)@, final(self).last_label_pc==old(self).last_label_pc,
+            out.is_ok() ==> out.unwrap()==super::super::statement::declares_label(body@),
+            out==Ok(false) ==> final(self).labels@==old(self).labels@,
+            out==Ok(true) ==> final(self).labels@==old(self).labels@.push(final(self).labels@.last())
+                && label_plan(final(self).labels@.last().entries@,body@,repeat,old(self).top as int)
+                && final(self).labels@.last().next_mark==0
+                && pending_scope(final(self).labels@.last().entries@,old(self).labels.len(),0),
+    ))]
+    pub(crate) fn declare_labels(&mut self, body: &Block, repeat: bool) -> Result<bool> {
+        let declared = contains_label(body);
+        if declared {
+            let labels = collect_labels(body, self.top, repeat)?;
+            #[cfg(verus_keep_ghost)]
+            proof! { assert(pending_scope(labels.entries@,self.labels.len(),0)); }
+            self.labels.push(labels);
+        }
+        Ok(declared)
+    }
+
+    #[cold]
+    #[cfg_attr(verus_keep_ghost, verus_spec(out =>
+        ensures final(self)@==old(self)@, final(self).labels.len()==old(self).labels.len(),
+            out.is_ok() ==> marked_active(old(self).labels@,final(self).labels@,name@,old(self).proto.code.len()),
+            out.is_ok() ==> final(self).last_label_pc==if old(self).proto.code.len()>old(self).last_label_pc
+                {old(self).proto.code.len()} else {old(self).last_label_pc},
+    ))]
+    pub(crate) fn mark_label(&mut self, name: &str) -> Result<()> {
+        let len = self.labels.len();
+        if len == 0 {
+            return failure("missing label");
+        }
+        mark_named_label(
+            &mut self.labels[len - 1],
+            name,
+            &self.proto.code,
+            &mut self.last_label_pc,
+        )
+    }
+
     #[cfg_attr(verus_keep_ghost, verus_spec(out =>
         requires sane(old(self)@),
-        ensures out.is_ok() ==> goto_words(old(self)@,final(self)@,level as int,out.unwrap() as int),
+        ensures final(self).labels@==old(self).labels@,
+            out.is_ok() ==> goto_words(old(self)@,final(self)@,level as int,out.unwrap() as int),
             level>old(self)@.top ==> out.is_err(),
     ))]
     pub(crate) fn reserve_goto(&mut self, level: usize) -> Result<usize> {
@@ -393,5 +437,30 @@ impl Generator<'_> {
         #[cfg(verus_keep_ghost)]
         proof! { emitted_goto(old(self)@,before,branched,self@,level as int,pc as int); }
         Ok(pc)
+    }
+
+    #[cold]
+    #[cfg_attr(verus_keep_ghost, verus_spec(out =>
+        requires sane(old(self)@),
+        ensures out.is_ok() ==> emitted_site(old(self)@,final(self)@,old(self).labels@,final(self).labels@,name@),
+    ))]
+    pub(crate) fn jump_to(&mut self, name: &str) -> Result<()> {
+        let Some((scope, index, level)) = goto_site(&self.labels, name) else {
+            return failure("unresolved goto");
+        };
+        let pc = self.reserve_goto(level)?;
+        record_scoped_goto(
+            &mut self.labels,
+            scope,
+            index,
+            pc,
+            #[cfg(verus_keep_ghost)]
+            verus_exec_expr!(Ghost(SiteOrigin {
+                pc,name:name@,scope,level,depth:old(self).labels.len(),top:old(self).top,
+            })),
+        );
+        #[cfg(verus_keep_ghost)]
+        proof! { selected_site(old(self)@,self@,old(self).labels@,self.labels@,name@,scope,index,level,pc); }
+        Ok(())
     }
 }
