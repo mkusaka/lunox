@@ -657,7 +657,7 @@ verus! {
 // END heap_boundary_close_restore
 
 // BEGIN heap_boundary_thread_seed
-// let caller = self.threads.enter(id, self.depth, &mut self.debug_state);
+// let caller = self.threads.enter(id, call_depth, &mut self.debug_state);
 // let mark = self.roots.mark();
 // self.roots.value(&Value::Thread(id));
 // self.activate_stack(&mut stack);
@@ -746,6 +746,8 @@ verus! {
 //         Ok((values, true))
 //     }
 //     Ok(Stop::Return(values)) => Ok((values, false)),
+//     // The run loop performs every resume before it returns.
+//     Ok(Stop::Resume(_)) => Err((bytes("missing coroutine frame"), Failure::Runtime)),
 //     Err(msg) => {
 //         let memory_error = self.pending_error.is_none() && msg == "not enough memory";
 //         let error = self.take_protected_error(&msg);
