@@ -2146,6 +2146,8 @@ pub(crate) trait ResetClosing: Sized {
 struct ResetTrace {
     context: Ghost<(usize, int, bool, Log)>,
     log: Ghost<Log>,
+    close_level: usize,
+    pending: usize,
 }
 
 impl ResetClosing for ResetTrace {
@@ -2157,12 +2159,13 @@ impl ResetClosing for ResetTrace {
         let (floor, sync, coroutine, g) = self.context@;
         let h = self.log@;
         &&& good(floor as int, floor as int, sync, stack, h, coroutine)
+        &&& self.close_level == floor + 1 && self.pending == sync
         &&& forall|j: int| 0 <= j < h.fresh.len() ==> #[trigger] h.fresh[j] == 0
         &&& newest_first(g, h, pending(stack))
     }
 
     #[verifier::rlimit(30)]
-    fn close_step(&mut self, step: Unwound, outcome: Result<(), String>,
+    fn close_step(&mut self, step: Unwound, mut outcome: Result<(), String>,
         Ghost(before): Ghost<Seq<Activation>>, Ghost(after): Ghost<Seq<Activation>>) -> ResetStep
     {
         let ghost (floor, sync, coroutine, g) = self.context@;
@@ -2170,6 +2173,9 @@ impl ResetClosing for ResetTrace {
         let ghost mut h = was;
         match step {
             Unwound::Closer(value) => {
+                if close_refusal(self.close_level, self.pending).is_some() {
+                    outcome = Err(String::new());
+                }
                 proof {
                     take_good(floor as int, floor as int, sync, before, after, was, coroutine);
                     h = Log { ran: was.ran.push(registered(before.last()).last()), ..was };
@@ -2210,17 +2216,21 @@ impl ResetClosing for ResetTrace {
 
 // coroutine.close or lua_close, and the end of a thread that closed itself:
 // every frame leaves and every registration is handed to a closer.
-fn move_reset(stack: &mut Stack, depth: &mut usize, floor: usize, Ghost(sync): Ghost<int>,
+fn move_reset(stack: &mut Stack, depth: &mut usize, floor: usize, sync: usize,
     Ghost(g): Ghost<Log>, Ghost(coroutine): Ghost<bool>) -> (out: Ghost<Log>)
-    requires good(*old(depth) as int, floor as int, sync, old(stack)@, g, coroutine),
-    ensures good(*final(depth) as int, floor as int, sync, final(stack)@, out@, coroutine),
+    requires good(*old(depth) as int, floor as int, sync as int, old(stack)@, g, coroutine),
+        floor < usize::MAX,
+    ensures good(*final(depth) as int, floor as int, sync as int, final(stack)@, out@, coroutine),
         final(stack)@.len() == 0, *final(depth) == floor, newest_first(g, out@, Seq::empty()),
 {
     let found = catching_boundary(stack, true);
     assert(found is None);
-    let Ghost(h) = resume_here(stack, depth, floor, Ghost(sync), Ghost(g), Ghost(coroutine), Ghost(0nat), true);
+    let Ghost(h) = resume_here(stack, depth, floor, Ghost(sync as int), Ghost(g), Ghost(coroutine), Ghost(0nat), true);
     assert(h.ran.take(g.ran.len() as int) =~= g.ran);
-    let mut effects = ResetTrace { context: Ghost((floor, sync, coroutine, g)), log: Ghost(h) };
+    let mut close_level = floor;
+    enter_run(&mut close_level, 1);
+    let mut effects = ResetTrace { context: Ghost((floor, sync as int, coroutine, g)), log: Ghost(h),
+        close_level, pending: sync };
     let (_outcome, _interrupted) = reset_frames(stack, &mut effects, Ok(()), None);
     assert(pending(stack@) =~= Seq::<nat>::empty());
     effects.log
@@ -2504,7 +2514,7 @@ fn any_sequence(moves: &Vec<Move>, floor: usize, method: Option<Value>, error: u
     }
     let run = FrameRun { stack, depth, ledger: FrameLedger { sync, made: 0, log: Ghost(g) } };
     let mut run = run_moves(moves, run, floor, method, error, coroutine);
-    let Ghost(done) = move_reset(&mut run.stack, &mut run.depth, floor, Ghost(run.ledger.sync as int),
+    let Ghost(done) = move_reset(&mut run.stack, &mut run.depth, floor, run.ledger.sync,
         run.ledger.log, Ghost(coroutine));
     proof { completed_reset(run.stack@, done); }
     Ghost(done)
@@ -2633,7 +2643,7 @@ fn run_moves(moves: &Vec<Move>, run: FrameRun, floor: usize, method: Option<Valu
                 next = yield_again(&mut stack, &mut depth, floor, Vec::new(), Ghost(sync as int), next, Ghost(coroutine));
             },
             Move::SelfClose => {
-                next = move_reset(&mut stack, &mut depth, floor, Ghost(sync as int), next, Ghost(coroutine));
+                next = move_reset(&mut stack, &mut depth, floor, sync, next, Ghost(coroutine));
             },
         }
         proof { g = next@; }
@@ -3063,8 +3073,7 @@ impl<'a> ChildLoop<Waiting, (), &'a HeapMove, HeapStop> for HeapTrace<'a> {
                             }
                         }
                         let mut close_depth = 0;
-                        let Ghost(done) = move_reset(&mut stack, &mut close_depth, 0,
-                            Ghost(ledger.sync as int), ledger.log, Ghost(true));
+                        let Ghost(done) = move_reset(&mut stack, &mut close_depth, 0, ledger.sync, ledger.log, Ghost(true));
                         proof { completed_reset(stack@, done); }
                         store_state(&mut self.states, *id, State::Dead);
                         assert(self.states@ =~= table.insert(*id, State::Dead));
@@ -3115,7 +3124,7 @@ impl<'a> ChildLoop<Waiting, (), &'a HeapMove, HeapStop> for HeapTrace<'a> {
             // outcome. Only a supplied reset drains frames here.
             HeapStop::Return | HeapStop::Raise => Err((Value::Nil, Failure::Runtime)),
             HeapStop::Reset => {
-                let Ghost(done) = move_reset(&mut stack, &mut self.native, outer, Ghost(ledger.sync as int),
+                let Ghost(done) = move_reset(&mut stack, &mut self.native, outer, ledger.sync,
                     Ghost(rebased), Ghost(true));
                 proof { completed_reset(stack@, done); }
                 Ok((Vec::new(), false))

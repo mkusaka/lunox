@@ -18,11 +18,11 @@ use crate::kernels::scoped::scoped;
 use crate::kernels::transitions::host_entry;
 use crate::kernels::transitions::{
     ChildStep, Failure, Follow, ResetStep, State, Unwound, begin_thread_close, catching_boundary,
-    drive_children, enter_pairs, enter_protected, enter_resume_guards, enter_resume_level,
-    exchange, follow, kind, leave_boundary, leave_frame, pairs_results, park_activation,
-    park_child, pop_frame, protected_count, publish, push_frame, rebase_pairs, recover_closer,
-    recover_frames, rejoin_unwound, reset_frames, resume_body_error, resume_thread_state,
-    return_success, store_state,
+    close_refusal, drive_children, enter_pairs, enter_protected, enter_resume_guards,
+    enter_resume_level, exchange, follow, kind, leave_boundary, leave_frame, pairs_results,
+    park_activation, park_child, pop_frame, protected_count, publish, push_frame, rebase_pairs,
+    recover_closer, recover_frames, rejoin_unwound, reset_frames, resume_body_error,
+    resume_thread_state, return_success, store_state,
 };
 
 pub(crate) enum Activation {
@@ -822,7 +822,7 @@ impl ResetClosing for Lua {
         let outcome = match step {
             // The call of the close method is itself a native level.
             Unwound::Closer(value) => {
-                match super::protected_native_error(self.native_depth - 1, self.sync_dispatches) {
+                match close_refusal(self.native_depth, self.sync_dispatches) {
                     Some(error) => {
                         self.pending_error = None;
                         Err(error.into())

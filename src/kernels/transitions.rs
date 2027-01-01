@@ -625,6 +625,16 @@ pub(crate) fn reset_frames<E: ResetClosing>(
     (outcome, interrupted == Some(true))
 }
 
+// The enclosing close scope already owns the level of this call.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires level > 0,
+    ensures out == native_call_error_at(level as int + pending as int),
+))]
+pub(crate) fn close_refusal(level: usize, pending: usize) -> Option<&'static str> {
+    native_call_full(level - 1, pending)
+}
+
 // Coroutine recovery calls the closer from the saved resumer level.
 // Even a refused call leaves a continuation for the new error to unwind.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
@@ -644,9 +654,8 @@ pub(crate) fn recover_closer(
     cause: (Value, String),
 ) -> (ByteExit, Option<&'static str>) {
     let refusal = if coroutine {
-        let refusal = native_call_full(*depth, pending);
         *depth += 1;
-        refusal
+        close_refusal(*depth, pending)
     } else {
         None
     };
