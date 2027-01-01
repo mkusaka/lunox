@@ -1187,8 +1187,11 @@ Existing partial evidence in [dispatch.rs](dispatch.rs):
   `helper_call_and_return` for a decoded arithmetic helper, and **K** names
   `concat_call_and_return` for one pending reduction. Both use the same
   return route and consumer. Fetching the suffix from the code and taking
-  the pending CONCAT window remain separate obligations, as do tail
-  transfer and deferred close calls.
+  the pending CONCAT window remain separate obligations. **T** is
+  `tail_call_and_return` with `follow_step`'s tail-transfer case: the
+  departing frame leaves, the replacement has the same prefix, and
+  the lower Lua caller accepts the result, not the departing frame
+  (`tail_recursion_reuses_the_frame_and_preserves_all_results`).
 - The binary fallback column names the step's local contract. `math_post`,
   `helper_selected`, `compare_post` and `concat_post` now use the running
   `binary_route`, `arithmetic_helper_operation` and `binary_fallback`.
@@ -1203,20 +1206,54 @@ Existing partial evidence in [dispatch.rs](dispatch.rs):
   absence on a table from a type error. At 2,000 redirects it permits only
   the last raw probe. Changing that hit to nil fails Verus (230/1).
   Constant-field materialization, normalization, raw field/metatable
-  replies and error decoration are VM answers. `write_post` and
-  `unary_post` still start from arbitrary selected-operation answers.
+  replies and error decoration are VM answers.
+- `write_post` composes `assign_chain` for SETTABUP, SETTABLE, SETI and
+  SETFIELD. A stored field bypasses `__newindex`. Otherwise the proof
+  follows redirects to a setter, the missing-field write, or an error.
+  At the limit it permits only overwrite or fast insert, not another
+  handler or a slow insert (a slow-insert mutation fails, 272/1). Key
+  normalization, negative-cache reads/updates and actual writes are
+  VM adapters (`assignment-setters.lua`, `chain-capacity.lua`,
+  `lowering-index.lua`).
+- `unary_post` executes `unary_fallback` and `register_unary`. NOT selects
+  the truth result directly; UNM, BNOT and LEN either finish a primitive,
+  select a duplicated-operand metamethod call, or report a missing or
+  rejected method at the original register. Wrong event selection and
+  bypassing the admission check fail Verus. Primitive evaluation, raw
+  fields, and diagnostic construction are tested adapters
+  (`unary-metamethod-errors.lua`, `ltm-coverage.lua`).
 - **E** is `register_follow`: it joins the indicated local contract to
   the runtime's `follow`. An `Err(e)` becomes `Follow::Raise(e)` without
   another token or a native level change. E also applies to the named
   contracts for fetched words below. `helper_follow` and `concat_follow`
   are the corresponding deferred cases. Replacing a fault with a raw
   token, suppressing Raise, skipping the native charge, and delivering
-  on a non-enter action each fail Verus (241/1). Deciding and passing the
-  error to protected recovery are distinct: the bridge from `Raise(e)`
-  to recovery's error object and any replacement errors is still open.
-- `close_call` describes Discard and the request for one selected
-  closer; `return_post` covers preparation, not closer resolution and
-  return/error delivery.
+  on a non-enter action each fail Verus (241/1). The common failure
+  theorem `follow_step` in [transitions.rs](transitions.rs) consumes that
+  `Raise(e)`: `raise` and `unwind_above` use `catching_boundary`,
+  `recover_frames` and `leave_boundary` to give the innermost protection
+  the original payload and remove its upper frames on completed unwind.
+  Without protection the payload escapes unchanged. The failed coroutine
+  keeps its frames until reset, and a suspending closer postpones the
+  unwind; `failed-thread-frames.lua` and
+  `close_can_suspend_during_return_and_protected_error` exercise both.
+  Handler replacements are not asserted to equal the original payload
+  (`protected_calls_preserve_error_objects_and_multiple_results`).
+  Substituting the separately supplied overflow token for `e` breaks the
+  `follow_step` postcondition. This common proof applies to every raising
+  row; it does not decide which primitive or metamethod produced the error.
+- **D** is `closer_call_and_return`. From the pending state installed by
+  `step_post` or `return_post`, `normal_close_step` uses `advance_close`,
+  `close_call` and `commit_return`: one qualifying slot is popped, the
+  registered value becomes the sole argument, and a successful reply
+  consumes Discard without changing the pending scope. `closer_follow`
+  routes a missing method to Raise; it does not treat it as an empty
+  success. The live slot, handler lookup and scheduling are adapters
+  (`close_locals_unwind_after_return_values_in_reverse_order`,
+  `removed_close_method_dispatches_nil_or_raises_a_new_error`,
+  `close_can_suspend_during_return_and_protected_error`). Changing
+  Discard, skipping a slot exactly at the threshold, or delivering a
+  tail result to the departing frame fails Verus (260/1 each).
 
 | Tag | Register step | Call → `return_to` → `accept_return` | Primitive fallback / raised error | Extra contracts and VM answers |
 | --- | --- | --- | --- | --- |
@@ -1235,10 +1272,10 @@ Existing partial evidence in [dispatch.rs](dispatch.rs):
 | 12 GETTABLE | `register_step` | R | `read_post` (local) | key normalization, raw probes, blame |
 | 13 GETI | `register_step` | R | `read_post` (local) | integer key, raw probes, blame |
 | 14 GETFIELD | `register_step` | R | `read_post` (local) | constant key, raw probes, blame |
-| 15 SETTABUP | `register_step` | R | | Cells, upvalue read, assignment, blame |
-| 16 SETTABLE | `register_step` | R | | assignment, blame |
-| 17 SETI | `register_step` | R | | assignment, blame |
-| 18 SETFIELD | `register_step` | R | | assignment, blame |
+| 15 SETTABUP | `register_step` | R | `write_post` + E | Cells, upvalue read, normalized key, cache/storage replies, blame |
+| 16 SETTABLE | `register_step` | R | `write_post` + E | normalized key, cache/storage replies, blame |
+| 17 SETI | `register_step` | R | `write_post` + E | integer key, cache/storage replies, blame |
+| 18 SETFIELD | `register_step` | R | `write_post` + E | constant key, cache/storage replies, blame |
 | 19 NEWTABLE | `register_step` | — | `step_post` + E | allocation |
 | 20 SELF | `register_step` | R | `read_post` (local) | constant key, raw probes, blame |
 | 21 ADDI | `register_step` | R, H | `math_post` | arithmetic answers (below) |
@@ -1269,12 +1306,12 @@ Existing partial evidence in [dispatch.rs](dispatch.rs):
 | 46 MMBIN | | H | `helper_selected` | arithmetic answers; register helper |
 | 47 MMBINI | | H | `helper_selected` | arithmetic answers; immediate helper |
 | 48 MMBINK | | H | `helper_selected` | arithmetic answers; constant helper |
-| 49 UNM | `register_step` | R | | unary answer, blame |
-| 50 BNOT | `register_step` | R | | unary answer, blame |
-| 51 NOT | `register_step` | — | — | unary answer currently modeled |
-| 52 LEN | `register_step` | R | | unary answer, blame |
+| 49 UNM | `register_step` | R | `unary_post` + E | primitive result, metatable fields, callable check, blame |
+| 50 BNOT | `register_step` | R | `unary_post` + E | integer classification, primitive result, metatable fields, callable check, blame |
+| 51 NOT | `register_step` | — | — | — |
+| 52 LEN | `register_step` | R | `unary_post` + E | primitive result, metatable fields, callable check, blame |
 | 53 CONCAT | `register_step` (open window) | K | `concat_post` | binary answers, primitive run, text charge, blame |
-| 54 CLOSE | `register_step` (start close) | | | Cells, ScopeSlot, Closing, closer answers |
+| 54 CLOSE | `register_step`, `normal_close_step` | D | `close_request` + `closer_follow` | Cells, ScopeSlot, Closing, closer answers |
 | 55 TBC | `register_step` | — | `step_post` + E | ScopeSlot, close registration answer |
 | 56 JMP | `register_step` | — | — | — |
 | 57 EQ | `register_step` | R | `compare_post` | binary answers |
@@ -1289,8 +1326,8 @@ Existing partial evidence in [dispatch.rs](dispatch.rs):
 | 66 TEST | `register_step` | — | — | — |
 | 67 TESTSET | `register_step` | — | — | — |
 | 68 CALL | `register_step` | R | `transfer_post` + E (preflight) | Cells, callable/admission answers, select, blame |
-| 69 TAILCALL | `register_step` | R (retained caller only) | `transfer_post` + E (preflight) | Cells, callable/admission answers, select, caller retention, blame |
-| 70 RETURN | `register_step` (prepare return) | | | Cells, ScopeSlot, Closing, closer answers |
+| 69 TAILCALL | `register_step` | R, T | `transfer_post` + E (preflight) | Cells, callable/admission answers, select, caller retention, blame |
+| 70 RETURN | `register_step`, `normal_close_step` | D | `return_post` + `closer_follow` | Cells, ScopeSlot, Closing, closer answers |
 | 71 RETURN0 | `register_step` | — | — | caller delivery is outside the returning step |
 | 72 RETURN1 | `register_step` | — | — | caller delivery is outside the returning step |
 | 73 FORLOOP | `register_step` | — | `forloop_post` + E | numeric loop advance |

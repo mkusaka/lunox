@@ -3,7 +3,9 @@ use super::{
     Key, Lua, Result, Value, Values, at, binary, gc, locals::Bindings, render, truth, unary,
 };
 use crate::kernels::binary_fallback::{BinaryRoute, binary_fallback, binary_route};
+use crate::kernels::index_assign::assign_chain;
 use crate::kernels::index_chain::lookup_chain;
+use crate::kernels::unary_fallback::unary_fallback;
 
 // The native call starts with ordinary argument roots. On the first
 // guest callback, editable debug cells take over the live values.
@@ -124,6 +126,7 @@ impl NativeCallbackSlots {
 }
 
 type Slot = std::result::Result<Key, &'static str>;
+pub(crate) type AssignmentKey = (Slot, Option<f64>);
 
 fn assignment_key(key: Value) -> (Slot, Option<f64>) {
     let number = match key {
@@ -160,7 +163,7 @@ impl Operation {
 
 // A numeric metatable can handle a failed bitwise conversion, but it
 // must never intercept a successful primitive numeric instruction.
-fn integer_operand(v: &Value) -> bool {
+pub(crate) fn integer_operand(v: &Value) -> bool {
     match v {
         Value::Int(_) => true,
         Value::Float(n) => crate::stdlib::exact_int(*n).is_some(),
@@ -555,76 +558,91 @@ impl Lua {
 
     fn assign_slot(
         &mut self,
-        mut base: Value,
+        base: Value,
         slot: Slot,
         number: Option<f64>,
         value: Value,
     ) -> Result<Operation> {
-        for _ in 0..2000 {
-            if let Value::Table(id) = base
-                && slot
-                    .as_ref()
-                    .is_ok_and(|key| self.tables[id].contains_key(key))
-            {
-                self.set(id, slot?, value);
-                return Ok(Operation::Ready(Value::Nil));
+        assign_chain(self, base, (slot, number), value)
+    }
+
+    pub(crate) fn assignment_existing(&self, id: usize, key: &AssignmentKey) -> bool {
+        key.0
+            .as_ref()
+            .is_ok_and(|key| self.tables[id].contains_key(key))
+    }
+
+    pub(crate) fn assignment_method(&self, base: &Value) -> (Option<usize>, Option<Value>) {
+        // Keep the same raw metatable for the negative-cache update.
+        let metatable = self.raw_metatable(base);
+        let handler = metatable.and_then(|mt| {
+            let table = &self.tables[mt];
+            if table.newindex_unknown {
+                table.get_name(b"__newindex")
+            } else {
+                None
             }
-            // An absent handler stays absent until a mutation invalidates
-            // the cache. Keep the same raw metatable for the cache update.
-            let metatable = self.raw_metatable(&base);
-            let handler = metatable.and_then(|mt| {
-                let table = &self.tables[mt];
-                if table.newindex_unknown {
-                    table.get_name(b"__newindex")
-                } else {
-                    None
-                }
-            });
-            match handler {
-                None => {
-                    let Value::Table(id) = base else {
-                        return Err(index_error(&base));
-                    };
-                    let mut cached = true;
-                    if let Some(mt) = metatable {
-                        cached = !self.tables[mt].newindex_unknown;
-                        self.tables[mt].newindex_unknown = false;
-                    }
-                    let key = slot?;
-                    // A slow assignment invalidates the target's own
-                    // cache. New sparse fields also invalidate in insert.
-                    let invalidate = !cached
-                        || (matches!(key, Key::Bytes(_)) && value != Value::Nil)
-                        || !self.tables[id].fast_vacancy(&key, value == Value::Nil);
-                    self.checked_set(id, key, value)?;
-                    self.tables[id].newindex_unknown |= invalidate;
-                    return Ok(Operation::Ready(Value::Nil));
-                }
-                Some(f @ (Value::Function(_) | Value::Native(_))) => {
-                    let key = callback_key(&slot, number);
-                    return Ok(Operation::Call(f, vec![base, key, value], "newindex"));
-                }
-                Some(other) => base = other,
-            }
+        });
+        (metatable, handler)
+    }
+
+    pub(crate) fn assignment_overwrite(
+        &mut self,
+        id: usize,
+        key: AssignmentKey,
+        value: Value,
+    ) -> Result<()> {
+        self.set(id, key.0?, value);
+        Ok(())
+    }
+
+    pub(crate) fn assignment_missing(
+        &mut self,
+        id: usize,
+        meta: Option<usize>,
+        key: AssignmentKey,
+        value: Value,
+    ) -> Result<()> {
+        let mut cached = true;
+        if let Some(mt) = meta {
+            cached = !self.tables[mt].newindex_unknown;
+            self.tables[mt].newindex_unknown = false;
         }
-        // The last redirect may complete a fast write, but it must
-        // neither invoke another handler nor grow the guest table.
-        if let (Value::Table(id), Ok(key)) = (base, slot) {
-            if self.tables[id].contains_key(&key) {
-                self.set(id, key, value);
-                return Ok(Operation::Ready(Value::Nil));
-            }
-            if self
-                .metatables
+        let key = key.0?;
+        // Slow assignment invalidates the target cache; insert also
+        // invalidates when it adds sparse fields.
+        let invalidate = !cached
+            || (matches!(key, Key::Bytes(_)) && value != Value::Nil)
+            || !self.tables[id].fast_vacancy(&key, value == Value::Nil);
+        self.checked_set(id, key, value)?;
+        self.tables[id].newindex_unknown |= invalidate;
+        Ok(())
+    }
+
+    pub(crate) fn assignment_vacancy(&self, id: usize, key: &AssignmentKey, value: &Value) -> bool {
+        key.0.as_ref().is_ok_and(|key| {
+            self.metatables
                 .get(&id)
                 .is_none_or(|&mt| !self.tables[mt].newindex_unknown)
-                && self.tables[id].fast_vacancy(&key, value == Value::Nil)
-            {
-                self.checked_set(id, key, value)?;
-                return Ok(Operation::Ready(Value::Nil));
-            }
-        }
-        Err("'__newindex' chain too long; possible loop".into())
+                && self.tables[id].fast_vacancy(key, *value == Value::Nil)
+        })
+    }
+
+    pub(crate) fn assignment_fast_insert(
+        &mut self,
+        id: usize,
+        key: AssignmentKey,
+        value: Value,
+    ) -> Result<()> {
+        self.checked_set(id, key.0?, value)
+    }
+
+    pub(crate) fn assignment_callback_key(&self, key: &AssignmentKey) -> Value {
+        callback_key(&key.0, key.1)
+    }
+
+    pub(crate) fn assignment_chain_error(&self) -> String {
+        "'__newindex' chain too long; possible loop".into()
     }
 
     pub(super) fn unary_op(&mut self, op: &str, value: Value) -> Result<Value> {
@@ -632,26 +650,14 @@ impl Lua {
     }
 
     pub(crate) fn prepare_unary(&self, op: &str, value: Value) -> Result<Operation> {
-        if matches!(
-            (op, &value),
-            ("#", Value::Bytes(_)) | ("-", Value::Int(_) | Value::Float(_))
-        ) || (op == "~" && integer_operand(&value))
-        {
-            return unary(op, value).map(Operation::Ready);
-        }
-        let event = match op {
-            "#" => "__len",
-            "-" => "__unm",
-            "~" => "__bnot",
-            _ => return unary(op, value).map(Operation::Ready),
-        };
-        if let Some(method) = self.metamethod(&value, event) {
-            return Ok(Operation::Call(
-                method,
-                vec![value.clone(), value],
-                &event[2..],
-            ));
-        }
+        unary_fallback(self, op, value)
+    }
+
+    pub(crate) fn unary_primitive(&self, op: &str, value: Value) -> Result<Value> {
+        unary(op, value)
+    }
+
+    pub(crate) fn unary_missing(&self, op: &str, value: Value) -> Result<Value> {
         match (op, value) {
             ("#", Value::Table(id)) => Ok(Value::Int(self.len(id))),
             ("-", Value::Bytes(_)) => Err("attempt to perform arithmetic on a string value".into()),
@@ -663,7 +669,6 @@ impl Lua {
             }
             (_, v) => unary(op, v),
         }
-        .map(Operation::Ready)
     }
 
     pub(super) fn binary_op(&mut self, op: &str, a: Value, b: Value) -> Result<Value> {

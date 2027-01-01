@@ -22,8 +22,8 @@
 //!
 //! VM, arbitrary answers that leave the frame's registers, pc, top and
 //! spill alone except where said: upvalue, set_upvalue (which may write the value to one
-//! register, the case of a cell shared with this frame), assign_op,
-//! prepare_register_unary, new_table, new_closure, hidden_argument,
+//! register, the case of a cell shared with this frame),
+//! new_table, new_closure, hidden_argument,
 //! start_close, track_local, track_iterator,
 //! expose, hooked, has_metatable, concat_registers (a run it returns
 //! starts inside the window, an assumption of concat_step), charge_text,
@@ -41,6 +41,10 @@
 //! A helper probe models the raw fields as they are after any hook edits.
 //! Index reads use lookup_chain, with storage normalization, raw probes,
 //! constant-key materialization and error formatting supplied by the VM.
+//! Index writes use assign_chain, with normalized keys, cached handler
+//! replies, capacity, and committing storage effects supplied by the VM.
+//! The unary path uses register_unary, with primitive results, raw method
+//! lookup, and rejection diagnostics supplied by the VM.
 //!
 //! primitive_math, Control::prepare and Control::advance are arbitrary
 //! functions of their arguments.
@@ -67,6 +71,9 @@ use fallback_kernel::{arithmetic_event_index, arithmetic_operands};
 #[path = "../src/kernels/index_chain.rs"]
 mod index_chain_kernel;
 use index_chain_kernel::lookup_chain;
+#[path = "../src/kernels/index_assign.rs"]
+mod index_assign_kernel;
+use index_assign_kernel::assign_chain;
 #[path = "../src/kernels/at.rs"]
 mod at_kernel;
 pub(crate) use at_kernel::*;
@@ -81,6 +88,18 @@ use handler_limits::{native_call_full, native_call_error_at};
 #[path = "../src/kernels/step_follow.rs"]
 mod step_action;
 use step_action::{Follow, follow};
+#[path = "../src/kernels/close_registers.rs"]
+mod register_closers;
+use register_closers::pop_close_register;
+#[path = "../src/kernels/pending.rs"]
+mod pending_close;
+use pending_close::{CloseAction, advance_close, commit_return, pending_count};
+#[path = "../src/kernels/finalization.rs"]
+mod finalization;
+use finalization::close_arguments;
+#[path = "../src/kernels/unary_fallback.rs"]
+mod unary_fallback_kernel;
+use unary_fallback_kernel::register_unary;
 #[path = "../src/kernels/return_route.rs"]
 mod return_route;
 use return_route::{FrameKind, ReturnTo, return_to};
@@ -152,7 +171,7 @@ impl Instruction {
 #[derive(Clone,Copy)]
 enum Blame { Raw, Register(usize), Upvalue(usize), Assignment(bool,usize), Arithmetic(Instruction),
     Uncallable(usize), Global(usize), Loop, Unsupported, Instruction, Metamethod(&'static str), MalformedHelper,
-    IndexType(Value), IndexLimit, FieldKey }
+    IndexType(Value), IndexLimit, FieldKey, MissingClose, AssignmentLimit }
 
 #[derive(Clone,Copy)]
 struct Error { blame: Blame, cause: u64, pc: usize }
@@ -166,6 +185,28 @@ fn fail<T>() -> (out: Result<T>) ensures out == Err::<T,Error>(raw()) {
 enum Destination { Register(usize), Test(bool), Discard, Results(usize,usize) }
 enum Operation { Ready(Value), Call(Value, Vec<Value>, &'static str) }
 type Values = Vec<Value>;
+type Slot = Value;
+type PendingClose = Option<(usize, Option<usize>)>;
+
+struct CloseStack { registers: Vec<usize>, values: Vec<Slot> }
+
+impl CloseStack {
+    fn pop_from(&mut self, level: usize) -> (out: Option<Slot>)
+        requires old(self).registers.len() == old(self).values.len(),
+        ensures if old(self).registers.len() > 0 && old(self).registers@.last() >= level {
+            out == Some(old(self).values@.last()) && final(self).registers@ == old(self).registers@.drop_last()
+                && final(self).values@ == old(self).values@.drop_last()
+        } else { out is None && final(self).registers@ == old(self).registers@
+            && final(self).values@ == old(self).values@ },
+    { pop_close_register(&mut self.registers, &mut self.values, level) }
+}
+
+spec fn done(count: Option<usize>) -> CloseAction {
+    match count { Some(n) => CloseAction::Return(n), None => CloseAction::Continue }
+}
+
+fn live_result(slot: &Slot) -> (out: Value) ensures out == *slot { *slot }
+
 #[derive(Clone,Copy)]
 enum Pause { Instruction, Arithmetic(Instruction, usize) }
 enum ByteExit { Return(Vec<Value>), TailCall(Value, Vec<Value>) }
@@ -193,7 +234,7 @@ impl Suspension {
 
 struct Frame {
     regs: Vec<Value>, consts: Vec<Value>, pc: usize, codelen: usize, max_stack: usize,
-    top: Option<usize>, suspension: Suspension, concat: Option<(usize,usize)>,
+    top: Option<usize>, suspension: Suspension, concat: Option<(usize,usize)>, closing: PendingClose,
     // The words at pc: the offset if it is a JMP, the argument if it is an
     // EXTRAARG and the word itself if it is an MMBIN.
     pair_jmp: Option<i64>, extra_word: Option<usize>, helper_word: Option<Instruction>,
@@ -372,11 +413,10 @@ impl Frame {
         ensures (out is Ok) == in_stack(*self, begin as int, end as int),
             out is Ok ==> out->Ok_0 == end - begin,
     {
-        let width = self.regs.len();
-        if begin > width || end < begin || (end > width && end - width > self.spill.len()) {
-            return fail();
+        match pending_count(begin, end, self.regs.len(), self.spill.len()) {
+            Some(count) => Ok(count),
+            None => fail(),
         }
-        Ok(end - begin)
     }
     fn detach_captured(&mut self) -> (out: Result<()>)
         ensures out == old(self).captured, *final(self) == *old(self),
@@ -481,7 +521,7 @@ impl Frame {
         while self.regs.len() < width
             invariant self.consts == old(self).consts, self.pc == old(self).pc, self.codelen == old(self).codelen,
                 self.max_stack == old(self).max_stack, self.suspension == old(self).suspension,
-                self.concat == old(self).concat, self.pair_jmp == old(self).pair_jmp,
+                self.concat == old(self).concat, self.closing == old(self).closing, self.pair_jmp == old(self).pair_jmp,
                 self.extra_word == old(self).extra_word, self.helper_word == old(self).helper_word,
                 self.store_ok == old(self).store_ok, self.detached == old(self).detached,
                 self.stored@ == Some((start, count, vals@)), self.is_variadic == old(self).is_variadic,
@@ -669,7 +709,11 @@ impl Detach for Frame {
     }
 }
 
+type AssignmentKey = Value;
+enum WriteEffect { Overwrite, Missing(Option<usize>), FastInsert }
+
 enum Ev {
+    IndexWrite(usize, Value, Value, WriteEffect),
     ReadUp(usize), WriteUp(usize,Value), Lookup(Value,Value), LookupConstant(Value,usize),
     Assign(Value,Value,Value), Unary(&'static str,Value), Binary(&'static str,Value,Value),
     Helper(Instruction,Seq<Value>), Hook, Expose(usize,usize), Table(Instruction,usize),
@@ -684,7 +728,7 @@ struct Lua {
     alias: Option<usize>,
     log: Ghost<Seq<Ev>>,
     // Answers, arbitrary in the initial state.
-    up: Result<Value>, unit: Result<()>, made: Result<Value>, answer: Option<Result<Operation>>,
+    up: Result<Value>, unit: Result<()>, made: Result<Value>,
     run: Result<Option<(usize,Value)>>, hook_on: bool, yielded: Result<bool>, edited: Vec<Value>,
     // The values that have a metatable, and whether this is a c-host
     // state that can no longer recover (false without the feature).
@@ -692,6 +736,7 @@ struct Lua {
     // Raw fields and outcomes of primitive computation after a missing method.
     methods: Vec<(Value, &'static str, Value)>, miss: Result<Value>,
     index_hits: Vec<(usize, Value, Value)>,
+    assignment_meta: Option<usize>, assignment_vacant: bool,
     // What the loop accelerator leaves in the registers and returns.
     accelerated: Vec<Value>, accelerate_result: Result<()>,
     // SETLIST, CALL, RETURN and the variadic setups.
@@ -705,9 +750,6 @@ spec fn logged(v0: Lua, v1: Lua, e: Ev) -> bool { v1.log@ == v0.log@.push(e) }
 spec fn shared(r0: Frame, r1: Frame, v: Value) -> bool {
     r1 == r0 || framed(r0, r1) && exists |k: int| 0 <= k < r0.regs@.len() && r1.regs@ == #[trigger] r0.regs@.update(k, v)
 }
-spec fn answer(v: Lua) -> Result<Operation> {
-    match v.answer { Some(a) => a, None => Err(raw()) }
-}
 spec fn blamed(b: Blame, e: Error, pc: usize) -> Error { Error { blame: b, cause: e.cause, pc } }
 
 impl Lua {
@@ -715,12 +757,6 @@ impl Lua {
         ensures *final(self) == (Lua { log: final(self).log, ..*old(self) }), logged(*old(self), *final(self), e@),
     {
         self.log = Ghost(self.log@.push(e@));
-    }
-    fn take(&mut self, e: Ghost<Ev>) -> (out: Result<Operation>)
-        ensures out == answer(*old(self)), logged(*old(self), *final(self), e@),
-    {
-        self.record(e);
-        match self.answer.take() { Some(a) => a, None => fail() }
     }
     fn upvalue(&mut self, r: &Frame, index: usize) -> (out: Result<Value>)
         ensures out == old(self).up, logged(*old(self), *final(self), Ev::ReadUp(index)),
@@ -790,11 +826,52 @@ impl Lua {
         ensures out == blamed(Blame::IndexLimit, raw(), 0),
     { Error { blame: Blame::IndexLimit, cause: 0, pc: 0 } }
     fn assign_op(&mut self, base: Value, key: Value, value: Value) -> (out: Result<Operation>)
-        ensures out == answer(*old(self)), logged(*old(self), *final(self), Ev::Assign(base, key, value)),
-    { self.take(Ghost(Ev::Assign(base, key, value))) }
+        ensures selected_assignment(assignment_answers(*old(self)), old(self).log@.push(Ev::Assign(base, key, value)),
+            final(self).log@, base, key, value, out),
+    {
+        self.record(Ghost(Ev::Assign(base, key, value)));
+        assign_chain(self, base, key, value)
+    }
+    fn assignment_existing(&self, id: usize, key: &AssignmentKey) -> (out: bool)
+        ensures out == (index_raw(index_answers(*self), id, *key) is Some),
+    { self.index_probe(id, *key).is_some() }
+    fn assignment_method(&self, base: &Value) -> (out: (Option<usize>, Option<Value>))
+        ensures out == (self.assignment_meta, probe(self.methods@, *base, "__newindex")),
+    { (self.assignment_meta, self.metamethod(base, "__newindex")) }
+    fn assignment_callback_key(&self, key: &AssignmentKey) -> (out: Value)
+        ensures out == *key,
+    { *key }
+    fn assignment_overwrite(&mut self, id: usize, key: AssignmentKey, value: Value) -> (out: Result<()>)
+        ensures out == Ok::<(), Error>(()), logged(*old(self), *final(self), Ev::IndexWrite(id, key, value, WriteEffect::Overwrite)),
+    { self.record(Ghost(Ev::IndexWrite(id, key, value, WriteEffect::Overwrite))); Ok(()) }
+    fn assignment_missing(&mut self, id: usize, meta: Option<usize>, key: AssignmentKey, value: Value) -> (out: Result<()>)
+        ensures out == old(self).unit, logged(*old(self), *final(self), Ev::IndexWrite(id, key, value, WriteEffect::Missing(meta))),
+    { self.record(Ghost(Ev::IndexWrite(id, key, value, WriteEffect::Missing(meta)))); self.unit }
+    fn assignment_vacancy(&self, id: usize, key: &AssignmentKey, value: &Value) -> (out: bool)
+        ensures out == self.assignment_vacant,
+    { self.assignment_vacant }
+    fn assignment_fast_insert(&mut self, id: usize, key: AssignmentKey, value: Value) -> (out: Result<()>)
+        ensures out == old(self).unit, logged(*old(self), *final(self), Ev::IndexWrite(id, key, value, WriteEffect::FastInsert)),
+    { self.record(Ghost(Ev::IndexWrite(id, key, value, WriteEffect::FastInsert))); self.unit }
+    fn assignment_chain_error(&self) -> (out: Error)
+        ensures out == blamed(Blame::AssignmentLimit, raw(), 0),
+    { Error { blame: Blame::AssignmentLimit, cause: 0, pc: 0 } }
     fn prepare_register_unary(&mut self, op: &'static str, value: Value) -> (out: Result<Operation>)
-        ensures out == answer(*old(self)), logged(*old(self), *final(self), Ev::Unary(op, value)),
-    { self.take(Ghost(Ev::Unary(op, value))) }
+        ensures unary_admitted(binary_answers(*old(self)), op, value, out),
+            logged(*old(self), *final(self), Ev::Unary(op, value)),
+    {
+        self.record(Ghost(Ev::Unary(op, value)));
+        register_unary(self, op, value)
+    }
+    fn unary_primitive(&self, op: &str, value: Value) -> (out: Result<Value>)
+        ensures out == self.made,
+    { self.made }
+    fn unary_missing(&self, op: &str, value: Value) -> (out: Result<Value>)
+        ensures out == self.miss,
+    { self.miss }
+    fn unary_rejected(&mut self, err: Error, event: &'static str) -> (out: Error)
+        ensures *final(self) == *old(self), out == blamed(Blame::Metamethod(event), err, err.pc),
+    { Error { blame: Blame::Metamethod(event), ..err } }
     fn prepare_binary(&mut self, op: &'static str, a: Value, b: Value) -> (out: Result<Operation>)
         ensures prepared_binary(binary_answers(*old(self)), op, a, b, out), logged(*old(self), *final(self), Ev::Binary(op, a, b)),
     {
@@ -863,8 +940,16 @@ impl Lua {
         ensures out == old(self).made, logged(*old(self), *final(self), Ev::Hidden(c)),
     { self.record(Ghost(Ev::Hidden(c))); self.made }
     fn start_close(&mut self, r: &mut Frame, a: usize) -> (out: Result<()>)
-        ensures out == old(self).unit, logged(*old(self), *final(self), Ev::Close(a)), *final(r) == *old(r),
-    { self.record(Ghost(Ev::Close(a))); self.unit }
+        ensures out == old(self).unit, logged(*old(self), *final(self), Ev::Close(a)),
+            *final(r) == if out is Ok { Frame { closing: Some((a, None)), ..*old(r) } } else { *old(r) },
+    {
+        self.record(Ghost(Ev::Close(a)));
+        if self.unit.is_ok() { r.closing = Some((a, None)); }
+        self.unit
+    }
+    fn missing_close_method() -> (e: Error)
+        ensures e == blamed(Blame::MissingClose, raw(), 0),
+    { Error { blame: Blame::MissingClose, cause: 0, pc: 0 } }
     fn track_local(&mut self, r: &mut Frame, a: usize) -> (out: Result<()>)
         ensures out == old(self).unit, logged(*old(self), *final(self), Ev::Track(a)), *final(r) == *old(r),
     { self.record(Ghost(Ev::Track(a))); self.unit }
@@ -1014,13 +1099,13 @@ spec fn index_value(s: IndexAnswers, base: Value, key: Value) -> Option<Value> {
     if let Value::Table(id) = base { index_raw(s, id, key) } else { None }
 }
 
-spec fn index_reached(s: IndexAnswers, root: Value, key: Value, hops: nat) -> Option<Value>
+spec fn reached(s: IndexAnswers, root: Value, key: Value, hops: nat, field: &'static str) -> Option<Value>
     decreases hops,
 {
     if hops == 0 { Some(root) } else {
-        match index_reached(s, root, key, (hops - 1) as nat) {
+        match reached(s, root, key, (hops - 1) as nat, field) {
             Some(base) if index_value(s, base, key) is None =>
-                match probe(s.methods, base, "__index") {
+                match probe(s.methods, base, field) {
                     Some(v) if !(v is Function || v is Native) => Some(v),
                     _ => None,
                 },
@@ -1028,6 +1113,66 @@ spec fn index_reached(s: IndexAnswers, root: Value, key: Value, hops: nat) -> Op
         }
     }
 }
+
+spec fn index_reached(s: IndexAnswers, root: Value, key: Value, hops: nat) -> Option<Value> {
+    reached(s, root, key, hops, "__index")
+}
+
+spec fn assignment_reached(s: IndexAnswers, root: Value, key: Value, hops: nat) -> Option<Value> {
+    reached(s, root, key, hops, "__newindex")
+}
+
+struct AssignmentAnswers {
+    index: IndexAnswers, meta: Option<usize>, vacant: bool, write: Result<()>,
+}
+
+spec fn assignment_answers(vm: Lua) -> AssignmentAnswers {
+    AssignmentAnswers { index: index_answers(vm), meta: vm.assignment_meta, vacant: vm.assignment_vacant, write: vm.unit }
+}
+
+spec fn assignment_terminal(s: AssignmentAnswers, before: Seq<Ev>, after: Seq<Ev>, base: Value, key: Value,
+                            value: Value, hops: nat, out: Result<Operation>) -> bool {
+    let write = |id: usize, how: WriteEffect, result: Result<()>| {
+        after == before.push(Ev::IndexWrite(id, key, value, how))
+            && out == match result {
+                Ok(()) => Ok::<Operation, Error>(Operation::Ready(Value::Nil)),
+                Err(e) => Err::<Operation, Error>(e),
+            }
+    };
+    if base is Table && index_value(s.index, base, key) is Some {
+        write(base->Table_0, WriteEffect::Overwrite, Ok(()))
+    } else if hops == 2000 {
+        if base is Table && s.vacant { write(base->Table_0, WriteEffect::FastInsert, s.write) }
+        else { after == before && out == Err::<Operation, Error>(blamed(Blame::AssignmentLimit, raw(), 0)) }
+    } else {
+        match probe(s.index.methods, base, "__newindex") {
+            None if base is Table => write(base->Table_0, WriteEffect::Missing(s.meta), s.write),
+            None => after == before && out == Err::<Operation, Error>(blamed(Blame::IndexType(base), raw(), 0)),
+            Some(f) if f is Native || f is Function => after == before && (out matches Ok(Operation::Call(callee, args, event))
+                && callee == f && args@ == seq![base, key, value] && event == "newindex"),
+            _ => false,
+        }
+    }
+}
+
+spec fn selected_assignment(s: AssignmentAnswers, before: Seq<Ev>, after: Seq<Ev>, root: Value,
+                            key: Value, value: Value, out: Result<Operation>) -> bool {
+    exists |hops: nat| hops <= 2000 && match #[trigger] assignment_reached(s.index, root, key, hops) {
+        Some(base) => assignment_terminal(s, before, after, base, key, value, hops, out),
+        None => false,
+    }
+}
+
+spec fn assignment_answer(v0: Lua, v1: Lua, base: Value, key: Value, value: Value, out: Result<Operation>) -> bool {
+    selected_assignment(assignment_answers(v0), v0.log@, v1.log@, base, key, value, out)
+}
+
+proof fn assignment_exit(v0: Lua, v1: Lua, root: Value, base: Value, key: Value,
+                         value: Value, hops: nat, out: Result<Operation>)
+    requires hops <= 2000, assignment_reached(index_answers(v0), root, key, hops) == Some(base),
+        assignment_terminal(assignment_answers(v0), v0.log@, v1.log@, base, key, value, hops, out),
+    ensures assignment_answer(v0, v1, root, key, value, out),
+{}
 
 spec fn index_terminal(s: IndexAnswers, base: Value, key: Value, hops: nat, out: Result<Operation>) -> bool {
     match index_value(s, base, key) {
@@ -1201,8 +1346,12 @@ impl Lua {
     fn tail_keeps_caller(&self, callee: &Value) -> (out: bool) ensures out == self.keeps_caller { self.keeps_caller }
     fn start_return(&mut self, r: &mut Frame, count: usize) -> (out: Result<()>)
         ensures out == old(self).unit, logged(*old(self), *final(self), Ev::StartReturn(count)),
-            *final(r) == *old(r),
-    { self.record(Ghost(Ev::StartReturn(count))); self.unit }
+            *final(r) == if out is Ok { Frame { closing: Some((0, Some(count))), ..*old(r) } } else { *old(r) },
+    {
+        self.record(Ghost(Ev::StartReturn(count)));
+        if self.unit.is_ok() { r.closing = Some((0, Some(count))); }
+        self.unit
+    }
     fn missing_varargs(&self) -> (out: Error) ensures out == raw() { Error { blame: Blame::Raw, cause: 0, pc: 0 } }
     fn expand_varargs(&mut self, table: Value, wanted: Option<usize>, live: usize) -> (out: Result<Vec<Value>>)
         ensures out == match old(self).expanded { Some(e) => e, None => Err(raw()) },
@@ -1316,6 +1465,9 @@ fn primitive_math(n: Opcode, l: &Value, r: &Value) -> (out: Option<Value>) ensur
 // others numbers. No coercion from strings.
 spec fn numeric(v: Value) -> bool { v is Int || v is Float }
 spec fn integral(v: Value) -> bool { match v { Value::Int(_) => true, Value::Float(f) => f.exact, _ => false } }
+fn integer_operand(v: &Value) -> (out: bool) ensures out == integral(*v) {
+    match *v { Value::Int(_) => true, Value::Float(f) => f.exact, _ => false }
+}
 spec fn bitwise(op: &str) -> bool {
     op@ == "&"@ || op@ == "|"@ || op@ == "~"@ || op@ == "<<"@ || op@ == ">>"@
 }
@@ -1433,6 +1585,16 @@ spec fn finished(log: Seq<Ev>, v1: Lua, r0: Frame, r1: Frame, op: Operation, des
 
 // An operation chosen by the VM after the logged events, or its failure
 // decorated by blame. A failure delivers nothing.
+spec fn close_request(r0: Frame, r1: Frame, handler: Option<Value>, value: Value, out: Result<Step>) -> bool {
+    match handler {
+        None => out == Err::<Step, Error>(blamed(Blame::MissingClose, raw(), 0))
+            && r1 == Frame { closing: None, ..r0 },
+        Some(f) => out matches Ok(Step::Call(callee, args, name))
+            && callee == f && args@ == seq![value] && name == Some(("close", "metamethod"))
+            && r1 == Frame { suspension: Suspension { waiting: Some(Destination::Discard), ..r0.suspension }, ..r0 },
+    }
+}
+
 spec fn selected(log: Seq<Ev>, ans: Result<Operation>, v1: Lua, r0: Frame, r1: Frame, dest: Destination,
                  pair: Option<usize>, blame: Option<Blame>, out: Result<Option<Step>>) -> bool {
     match ans {
@@ -1518,6 +1680,14 @@ spec fn assign_key(r: Frame, name: Opcode, ins: Instruction) -> Result<Value> {
     }
 }
 
+spec fn assignment_selected(v0: Lua, v1: Lua, r0: Frame, r1: Frame, request: Seq<Ev>,
+                            base: Value, key: Value, value: Value, blame: Blame,
+                            out: Result<Option<Step>>) -> bool {
+    exists |ans: Result<Operation>, effects: Seq<Ev>|
+        #[trigger] selected_assignment(assignment_answers(v0), request, effects, base, key, value, ans)
+        && selected(effects, ans, v1, r0, r1, Destination::Discard, None, Some(blame), out)
+}
+
 spec fn write_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, name: Opcode, ins: Instruction,
                    out: Result<Option<Step>>) -> bool {
     let up = name == Opcode::Settabup;
@@ -1526,11 +1696,39 @@ spec fn write_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, name: Opcode, ins: In
     let value = if ins.flag { got(r0.consts@, ins.rc as int) } else { got(r0.regs@, ins.rc as int) };
     let read = if up { v0.log@.push(Ev::ReadUp(ins.ra)) } else { v0.log@ };
     if base is Ok && key is Ok && value is Ok {
-        selected(read.push(Ev::Assign(base->Ok_0, key->Ok_0, value->Ok_0)), answer(v0), v1, r0, r1,
-                 Destination::Discard, None, Some(Blame::Assignment(up, ins.ra)), out)
+        let request = read.push(Ev::Assign(base->Ok_0, key->Ok_0, value->Ok_0));
+        assignment_selected(v0, v1, r0, r1, request, base->Ok_0, key->Ok_0, value->Ok_0,
+                            Blame::Assignment(up, ins.ra), out)
     } else {
         upfront(r0, r1, v1, out)
     }
+}
+
+spec fn unary_selected(a: BinaryAnswers, op: &str, v: Value, out: Result<Operation>) -> bool {
+    if op@ == "not"@ { ready_result(Ok(Value::Bool(!truthy(v))), out) }
+    else if (op@ == "#"@ && v is Bytes) || (op@ == "-"@ && numeric(v)) || (op@ == "~"@ && integral(v)) {
+        ready_result(a.made, out)
+    } else {
+        let candidate = if op@ == "#"@ { Some(("__len", "len")) }
+            else if op@ == "-"@ { Some(("__unm", "unm")) }
+            else if op@ == "~"@ { Some(("__bnot", "bnot")) } else { None };
+        match candidate {
+            Some((field, label)) => match probe(a.methods, v, field) {
+                None => ready_result(a.miss, out),
+                Some(f) => out matches Ok(Operation::Call(callee, args, event))
+                    && callee == f && args@ == seq![v, v] && event == label,
+            },
+            None => ready_result(a.made, out),
+        }
+    }
+}
+
+spec fn unary_admitted(a: BinaryAnswers, op: &str, v: Value, out: Result<Operation>) -> bool {
+    exists |choice: Result<Operation>| #[trigger] unary_selected(a, op, v, choice)
+        && out == match (choice, a.unit) {
+            (Ok(Operation::Call(_, _, event)), Err(e)) => Err::<Operation, Error>(blamed(Blame::Metamethod(event), e, e.pc)),
+            _ => choice,
+        }
 }
 
 spec fn unary_name(n: Opcode) -> &'static str {
@@ -1540,8 +1738,11 @@ spec fn unary_name(n: Opcode) -> &'static str {
 spec fn unary_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, name: Opcode, ins: Instruction,
                    out: Result<Option<Step>>) -> bool {
     if ins.rb < r0.regs.len() {
-        selected(v0.log@.push(Ev::Unary(unary_name(name), r0.regs@[ins.rb as int])), answer(v0),
-                 v1, r0, r1, Destination::Register(ins.ra), None, Some(Blame::Register(ins.rb)), out)
+        let op = unary_name(name);
+        let v = r0.regs@[ins.rb as int];
+        exists |ans: Result<Operation>| #[trigger] unary_admitted(binary_answers(v0), op, v, ans)
+            && selected(v0.log@.push(Ev::Unary(op, v)), ans, v1, r0, r1,
+                       Destination::Register(ins.ra), None, Some(Blame::Register(ins.rb)), out)
     } else {
         upfront(r0, r1, v1, out)
     }
@@ -1875,10 +2076,10 @@ spec fn return_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, a: usize, b: usize,
         &&& r1 == Frame { spill: r1.spill, ..rt }
         &&& out matches Ok(Some(Step::End(ByteExit::Return(v)))) && v@ == stack(r0).subrange(a as int, end as int)
     } else {
-        &&& r1 == rt
         &&& if r0.captured is Err {
-                out is Err && silent
+                out is Err && silent && r1 == rt
             } else {
+                &&& r1 == if v0.unit is Ok { Frame { closing: Some((0, Some((end - a) as usize))), ..rt } } else { rt }
                 &&& v1.log@ == v0.log@.push(Ev::StartReturn((end - a) as usize))
                 &&& (out is Ok) == (v0.unit is Ok)
                 &&& out is Ok ==> out->Ok_0 is None
@@ -1962,7 +2163,7 @@ enum Action {
     Word, Resume(Values), Retry(Instruction, usize),
     // One pass over a CONCAT window, with the primitive run the VM answers
     // for it, and the call of a __close method. Neither fetches a word.
-    Concat(usize, usize, Result<Option<(usize,Value)>>), CloseCall(Value, Values),
+    Concat(usize, usize, Result<Option<(usize,Value)>>), CloseCall(Option<Value>, Value),
 }
 
 // What validation gives an instruction before it reaches a kernel.
@@ -2125,8 +2326,8 @@ fn trace(vm: &mut Lua, r: &mut Frame, code: &[(Opcode, Instruction)], steps: &Ve
                 assert(kept(before, *r));
                 assert(parked(out, *r));
             }
-            Action::CloseCall(handler, args) => {
-                let step = close_call(r, *handler, copy(args));
+            Action::CloseCall(handler, value) => {
+                let Ok(step) = close_call(r, *handler, *value) else { return false; };
                 assert(kept(before, *r));
                 assert(parked(Ok(Some(step)), *r));
             }
@@ -2279,6 +2480,108 @@ fn register_admitted_return(vm: &mut Lua, r: &mut Frame, code: &[(Opcode, Instru
     (action, result, Ghost(admission))
 }
 
+// A tail transfer has no destination in the departing frame. The next
+// lower Lua receiver (supplied by the scheduler) consumes the result.
+fn tail_call_and_return(vm: &mut Lua, r: &mut Frame, receiver: &mut Frame,
+                        code: &[(Opcode, Instruction)], values: Values)
+    -> (out: (Option<Follow<Error>>, Option<Result<()>>, Ghost<Result<Option<Step>>>))
+    requires inv(*old(r)), code.len() == old(r).codelen,
+        forall |i: int| 0 <= i < code.len() ==> ins_ok(#[trigger] code@[i].1),
+    ensures fetched_post(*old(vm), *final(vm), *old(r), *final(r), code@, out.2@),
+        (out.0 matches Some(Follow::Leave(ByteExit::TailCall(f, args))))
+            == (out.2@ matches Ok(Some(Step::End(ByteExit::TailCall(..))))),
+        match out.0 {
+            Some(Follow::Leave(ByteExit::TailCall(f, args))) => {
+                &&& out.2@ == Ok::<Option<Step>, Error>(Some(Step::End(ByteExit::TailCall(f, args))))
+                &&& out.1 is Some && delivered(*old(receiver), *final(receiver), values@, out.1->0)
+            },
+            _ => out.1 is None && *final(receiver) == *old(receiver),
+        },
+{
+    let mut depth = 0;
+    let mut charged = false;
+    let (action, step) = register_follow(vm, r, code, &mut depth, 0, &mut charged);
+    let returned = if matches!(&action, Some(Follow::Leave(ByteExit::TailCall(..)))) {
+        Some(deliver_lua_return(receiver, values))
+    } else { None };
+    (action, returned, step)
+}
+
+spec fn closing_step(r0: Frame, r1: Frame, c0: CloseStack, c1: CloseStack, handler: Option<Value>,
+                     start: usize, out: Result<Option<Step>>) -> bool {
+    let p = r0.closing;
+    if p is Some && c0.registers.len() > 0 && c0.registers@.last() >= p.unwrap().0 {
+        &&& c1.registers@ == c0.registers@.drop_last() && c1.values@ == c0.values@.drop_last()
+        &&& match out {
+            Ok(Some(step)) => close_request(r0, r1, handler, c0.values@.last(), Ok(step)),
+            Err(e) => close_request(r0, r1, handler, c0.values@.last(), Err(e)),
+            Ok(None) => false,
+        }
+    } else {
+        &&& c1.registers@ == c0.registers@ && c1.values@ == c0.values@
+        &&& r1 == Frame { closing: None, ..r0 }
+        &&& if p is Some && p.unwrap().1 is Some {
+            let count = p.unwrap().1.unwrap();
+            if start + count <= r0.regs.len() {
+                returns(out, r0.regs@.subrange(start as int, start + count))
+            } else { out == Err::<Option<Step>, Error>(raw()) }
+        } else { out == Ok::<Option<Step>, Error>(None) }
+    }
+}
+
+// One normal-close step after the initiating CLOSE or RETURN. `slots`
+// projects the registered cells, and `handler` is the VM's lookup reply
+// for the popped value. `start` is the saved RETURN instruction's A.
+fn normal_close_step(r: &mut Frame, slots: &mut CloseStack, handler: Option<Value>,
+                     start: usize, mut scratch: Values) -> (out: Result<Option<Step>>)
+    requires old(slots).registers.len() == old(slots).values.len(),
+        old(r).closing matches Some((_, Some(n))) ==> scratch.len() == n,
+    ensures closing_step(*old(r), *final(r), *old(slots), *final(slots), handler, start, out),
+{
+    match advance_close(slots, &mut r.closing) {
+        CloseAction::Continue => Ok(None),
+        CloseAction::Call(cell) => Ok(Some(close_call(r, handler, live_result(&cell))?)),
+        CloseAction::Return(count) => {
+            assert(count == scratch.len());
+            if commit_return(start, r.regs.as_slice(), scratch.as_mut_slice()).is_none() {
+                return fail();
+            }
+            assert(scratch@ =~= r.regs@.subrange(start as int, start + count));
+            Ok(Some(Step::End(ByteExit::Return(scratch))))
+        },
+    }
+}
+
+fn closer_follow(r: &mut Frame, slots: &mut CloseStack, handler: Option<Value>, start: usize,
+                 scratch: Values, depth: &mut usize, pending: usize, charged: &mut bool)
+    -> (out: (Option<Follow<Error>>, Ghost<Result<Option<Step>>>))
+    requires old(slots).registers.len() == old(slots).values.len(),
+        old(r).closing matches Some((_, Some(n))) ==> scratch.len() == n,
+    ensures closing_step(*old(r), *final(r), *old(slots), *final(slots), handler, start, out.1@),
+        routed(out.1@, out.0, *old(depth), *final(depth), pending, *old(charged), *final(charged)),
+{
+    let step = normal_close_step(r, slots, handler, start, scratch);
+    let ghost result = step;
+    (follow_result(step, depth, pending, charged), Ghost(result))
+}
+
+fn closer_call_and_return(r: &mut Frame, slots: &mut CloseStack, handler: Option<Value>,
+                          start: usize, scratch: Values, values: Values)
+    -> (out: (Result<Option<Step>>, Option<Result<()>>, Ghost<Frame>))
+    requires old(slots).registers.len() == old(slots).values.len(),
+        old(r).closing matches Some((_, Some(n))) ==> scratch.len() == n,
+    ensures closing_step(*old(r), out.2@, *old(slots), *final(slots), handler, start, out.0),
+        answered(out.0, out.2@, *final(r), values@, out.1),
+        out.0 matches Ok(Some(Step::Call(..))) ==> *final(r) == (Frame {
+            suspension: Suspension { waiting: None, ..old(r).suspension }, ..*old(r)
+        }),
+{
+    let step = normal_close_step(r, slots, handler, start, scratch);
+    let ghost parked_frame = *r;
+    let returned = return_after_call(r, &step, values);
+    (step, returned, Ghost(parked_frame))
+}
+
 // A metamethod call followed by its returned values leaves the frame as
 // an immediate first value (or nil) would. CONCAT saves its window
 // before the call and the result destination belongs to that window.
@@ -2367,6 +2670,7 @@ spec fn step_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, name: Opcode, ins: Ins
         Opcode::Concat => silent && done && ((out is Ok) == (b >= 2))
             && r1 == if b >= 2 { Frame { concat: Some((ins.ra, (a + b) as usize)), ..r0 } } else { r0 },
         Opcode::Close => logged(v0, v1, Ev::Close(ins.ra)) && done && r1.regs == r0.regs && r1.pc == r0.pc
+            && r1.closing == (if v0.unit is Ok { Some((ins.ra, None)) } else { r0.closing })
             && (forall |i: int| a <= i < r0.regs.len() ==> #[trigger] r1.detached@.contains(i))
             && ((out is Ok) == (v0.unit is Ok)),
         Opcode::Tbc => logged(v0, v1, Ev::Track(ins.ra)) && r1 == r0 && out == match v0.unit {

@@ -3,7 +3,7 @@
 pub(crate) mod register_loop;
 
 use super::locals::{extra_field, shared_extra, with_extra};
-pub(crate) use super::meta::{Operation, numeric_primitive};
+pub(crate) use super::meta::{AssignmentKey, Operation, integer_operand, numeric_primitive};
 use super::{Key, Lua, Rc, RefCell, Result, Slot, Value, Values, at, table_id};
 use crate::cells::Detach;
 use crate::chunk::{Constant, Proto};
@@ -183,7 +183,7 @@ pub(crate) struct Frame {
     // A yielding __close may suspend either CLOSE or RETURN. The latter
     // keeps the original result count across all handler calls. The
     // final values are read back from the detached live registers.
-    closing: PendingClose,
+    pub(crate) closing: PendingClose,
     mark: Option<super::gc::Mark>,
     regs: Rc<Vec<Slot>>,
     #[cfg(all(feature = "c-host", target_os = "linux"))]
@@ -1411,24 +1411,20 @@ impl Lua {
     }
 
     pub(crate) fn prepare_register_unary(&mut self, op: &str, value: Value) -> Result<Operation> {
-        let operation = self.prepare_unary(op, value)?;
-        if let Operation::Call(method, _, event) = &operation {
-            // A rejected metamethod call still belongs to the unary instruction.
-            // Report it before exposing a call activation to the error handler.
-            self.check_callable(method).map_err(|err| {
-                if !err.ends_with(" value") {
-                    return err;
-                }
-                let suffix = format!(" (metamethod '{event}')");
-                if let Some(raw) = self.debug_state.operand_bytes(&err) {
-                    self.debug_state
-                        .argument_text([raw.as_ref(), suffix.as_bytes()].concat())
-                } else {
-                    err + &suffix
-                }
-            })?;
+        crate::kernels::unary_fallback::register_unary(self, op, value)
+    }
+
+    pub(crate) fn unary_rejected(&mut self, err: String, event: &str) -> String {
+        if !err.ends_with(" value") {
+            return err;
         }
-        Ok(operation)
+        let suffix = format!(" (metamethod '{event}')");
+        if let Some(raw) = self.debug_state.operand_bytes(&err) {
+            self.debug_state
+                .argument_text([raw.as_ref(), suffix.as_bytes()].concat())
+        } else {
+            err + &suffix
+        }
     }
 
     pub(crate) fn arithmetic_helper(
@@ -1493,6 +1489,11 @@ impl Lua {
             && !self.debug_state.hook_enabled
             && matches!(argv, [Value::Table(id), Value::Table(_) | Value::Nil]
                 if self.table_metatable(*id).is_none())
+    }
+
+    #[cold]
+    pub(crate) fn missing_close_method() -> String {
+        "attempt to call a nil value (metamethod 'close')".into()
     }
 
     #[cold]
@@ -1796,11 +1797,7 @@ impl Lua {
                         locals.registers(&f, pc, &r.regs, extra, r.regs.len());
                     }
                     self.debug_state.byte_line(f.clone(), pc);
-                    let Some(handler) = self.close_metamethod(&value) else {
-                        r.closing = None;
-                        return Err("attempt to call a nil value (metamethod 'close')".into());
-                    };
-                    return Ok(close_call(r, handler, super::close_arguments(value, None)));
+                    return close_call(r, self.close_metamethod(&value), value);
                 }
                 CloseAction::Return(count) => {
                     let mut values = vec![Value::Nil; count];
