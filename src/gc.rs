@@ -389,6 +389,7 @@ fn root_fields(lua: &Lua) {
         depth: _,
         native_depth: _,
         sync_dispatches: _,
+        close_dispatch_floor: _,
         library_dispatches: _,
         protected_library_depth: _,
         library_heap_active: _,

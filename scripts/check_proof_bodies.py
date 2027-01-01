@@ -4632,14 +4632,14 @@ impl ProtectedHandler {
                         None
                     }
                 });"""
-        handler_direct = """                                let active = handler.as_ref().map(|handler| {
-                                    let (value, slot) = handler.resolve();
-                                    let mut active = self.active_handler(value, lua);
-                                    if slot.is_some() {
-                                        active.slot = slot;
-                                    }
-                                    active
-                                });"""
+        handler_direct = """                                    let active = handler.as_ref().map(|handler| {
+                                        let (value, slot) = handler.resolve();
+                                        let mut active = self.active_handler(value, lua);
+                                        if slot.is_some() {
+                                            active.slot = slot;
+                                        }
+                                        active
+                                    });"""
         handler_activate = """                Activation::Closing(handler, _) => self.roots.value(handler),
                 Activation::Protected(Some(handler), _) => handler.activate(&mut self.roots),"""
         handler_wire = """                    let (handle_bytes, handler_bytes) =
@@ -4707,18 +4707,21 @@ impl ProtectedHandler {
                     &mut self.sync_dispatches,
                 );
             }"""
-        error_close = """        let dispatches = error.map(|_| std::mem::take(&mut self.sync_dispatches));
+        error_close = """        let dispatches =
+            error.map(|_| exchange(&mut self.sync_dispatches, self.close_dispatch_floor));
         let result = self.call_named(method, args, name);
         if let Some(saved) = dispatches {
             self.sync_dispatches = saved;
         }"""
         folded_dispatch = """    fn with_dispatch_depth<T>(&mut self, run: impl FnOnce(&mut Self) -> T) -> T {
         let dispatches = std::mem::take(&mut self.sync_dispatches);
+        let close_dispatch_floor = std::mem::take(&mut self.close_dispatch_floor);
         let outer = self.native_depth;
         self.native_depth += dispatches;
         let result = run(self);
         self.native_depth = outer;
         self.sync_dispatches = dispatches;
+        self.close_dispatch_floor = close_dispatch_floor;
         result
     }
 
@@ -5313,7 +5316,7 @@ impl ProtectedHandler {
             raise ValueError("review library callback scope, heap dispatch routing and yield guard")
         deeper = """        let limit = self.dispatch_limit(&f, &mark);
         let result = self.guarded_to(limit, |vm| {
-            vm.debug_call(f, args, name, retain_failure, retained)
+            vm.debug_call(f, args, name, retain_failure, retained, mark)
         });"""
         worker_limit = """    #[cfg(all(feature = "c-host", target_os = "linux"))]
     #[cold]
@@ -5862,7 +5865,7 @@ impl ProtectedHandler {
         debug = (ROOT / "src/debug.rs").read_text(encoding="utf8")
         if debug.count("if result.is_err()\n            && (retain_failure") != 1:
             raise ValueError("review failed handler retention")
-        if vm.count("vm.debug_call(f, args, name, retain_failure, retained)") != 1:
+        if vm.count("vm.debug_call(f, args, name, retain_failure, retained, mark)") != 1:
             raise ValueError("review handler call forwarding")
     if name == "slot" and module == "gc":
         locals_source = (ROOT / "src/locals.rs").read_text(encoding="utf8")
@@ -7063,7 +7066,7 @@ fn publish_integer(cell: &Slot, value: i64) {
         if (vm.count("mark = caller;") != 1
                 or vm.count("self.roots.restore(mark);\n                let stripped") != 1
                 or vm.count("let limit = self.dispatch_limit(&f, &caller);") != 1
-                or vm.count("self.guarded_to(limit, |vm| vm.debug_call(f, args, name, false, caller))") != 1):
+                or vm.count("vm.debug_call(f, args, name, false, caller, caller)") != 1):
             raise ValueError("review evaluated call operand root coverage")
         rust = rust.replace("fn value(&mut self, value: &Value) {",
                             "fn value(&mut self, value: &Value) -> () {")
@@ -7476,23 +7479,28 @@ let library = matches!(
     )
 );
 let saved = if reader || library {
-    stack.iter().rev().find_map(|activation| {
-        let Activation::Protected(handler, base) = activation else {
-            return None;
-        };
-        let lua = base.is_none()
-            && (synchronous_library
-                || self.threads.yield_depth == Some(self.depth + 1));
-        let active = handler.as_ref().map(|handler| {
-            let (value, slot) = handler.resolve();
-            let mut active = self.active_handler(value, lua);
-            if slot.is_some() {
-                active.slot = slot;
-            }
-            active
-        });
-        Some(exchange(&mut self.close_handler, active))
-    })
+    protected_dispatch_floor(stack, self.sync_dispatches).and_then(
+        |(index, floor)| {
+            let Activation::Protected(handler, base) = &stack[index] else {
+                return None;
+            };
+            let lua = base.is_none()
+                && (synchronous_library
+                    || self.threads.yield_depth == Some(self.depth + 1));
+            let active = handler.as_ref().map(|handler| {
+                let (value, slot) = handler.resolve();
+                let mut active = self.active_handler(value, lua);
+                if slot.is_some() {
+                    active.slot = slot;
+                }
+                active
+            });
+            Some((
+                exchange(&mut self.close_handler, active),
+                exchange(&mut self.close_dispatch_floor, floor),
+            ))
+        },
+    )
 } else {
     None
 };
@@ -7555,7 +7563,8 @@ if let Some(usage) = previous_usage {
 if trace_library {
     self.debug_state.failed = None;
 }
-if let Some(previous) = saved {
+if let Some((previous, floor)) = saved {
+    self.close_dispatch_floor = floor;
     if library && result.is_err() {
         *resumed_error =
             self.close_handler.as_ref().is_some_and(|h| h.transformed);

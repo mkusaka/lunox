@@ -1296,21 +1296,46 @@ impl Lua {
             return Ok(());
         }
         if finish {
-            if self.finalizing() {
-                self.interrupt_finalizers();
-            } else {
-                // The guest load still roots the prototype and scanner
-                // anchor. The client has acknowledged the failed resize
-                // and can consume disposal replies before trying again.
-                self.emergency_collection();
-                self.host_release_swept_identities()?;
-                self.host_dispose_swept()?;
-            }
+            self.host_parser_retry()?;
             if Self::host_reserve(Reply::ParserUpvalues, wire, &payload)? {
                 return Ok(());
             }
         }
         self.host_quota_error()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn host_parser_lexer(&mut self, closure: usize, finish: bool) -> Result<()> {
+        let wire = *self
+            .peer
+            .as_ref()
+            .and_then(|peer| peer.identities.get(&super::gc::Object::Function(closure)))
+            .ok_or("missing parser closure")?;
+        let payload = [u8::from(finish)];
+        if Self::host_reserve(Reply::ParserLexer, wire, &payload)? {
+            return Ok(());
+        }
+        if !finish {
+            self.host_parser_retry()?;
+            if Self::host_reserve(Reply::ParserLexer, wire, &payload)? {
+                return Ok(());
+            }
+        }
+        self.host_quota_error()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn host_parser_retry(&mut self) -> Result<()> {
+        // Parser roots still own the partly constructed closure and anchor.
+        // The client has acknowledged the refusal and can process frees.
+        if self.finalizing() {
+            self.interrupt_finalizers();
+        } else {
+            self.emergency_collection();
+            self.host_release_swept_identities()?;
+            self.host_dispose_swept()?;
+        }
+        Ok(())
     }
 
     // Opening the main text function anchors its constant cache before

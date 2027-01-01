@@ -798,6 +798,60 @@ static void guest_reader_closure_quota(void) {
     assert(!ledger.live);
 }
 
+static int hook_finalized, hook_use_setlocal;
+
+static int finalize_hook_argument(lua_State *L) {
+    hook_finalized |= *(int *)lua_touserdata(L,1);
+    return 0;
+}
+
+static void push_hook_argument(lua_State *L,int flag) {
+    *(int *)lua_newuserdatauv(L,sizeof(int),0)=flag;
+    luaL_setmetatable(L,"hook-argument");
+}
+
+static void replace_hook_argument(lua_State *L,lua_Debug *ar) {
+    assert(ar->event==LUA_HOOKCALL && lua_gettop(L)==2);
+    lua_sethook(L,NULL,0,0);
+    push_hook_argument(L,2);
+    if (hook_use_setlocal) {
+        const char *name=lua_setlocal(L,ar,1);
+        assert(name && !strcmp(name,"x"));
+    } else lua_replace(L,1);
+    lua_gc(L,LUA_GCCOLLECT);
+    assert(hook_finalized==1);
+}
+
+static void check_edited_hook_argument(void) {
+    for (int binary=0;binary<=1;++binary) {
+        for (hook_use_setlocal=0;hook_use_setlocal<=1;++hook_use_setlocal) {
+            lua_State *L=luaL_newstate();
+            assert(L && luaL_newmetatable(L,"hook-argument"));
+            lua_pushcfunction(L,finalize_hook_argument);
+            lua_setfield(L,-2,"__gc");
+            lua_pop(L,1);
+            assert(luaL_dostring(L,"return function(x) return x end")==LUA_OK);
+            if (binary) {
+                ConstructorChunk chunk={0};
+                assert(!lua_dump(L,save_constructor,&chunk,0));
+                lua_pop(L,1);
+                assert(!luaL_loadbufferx(L,chunk.bytes,chunk.used,"=hook-argument","b"));
+            }
+            hook_finalized=0;
+            push_hook_argument(L,1);
+            lua_gc(L,LUA_GCCOLLECT);
+            lua_sethook(L,replace_hook_argument,LUA_MASKCALL,0);
+            assert(lua_pcall(L,1,1,0)==LUA_OK);
+            assert(lua_isuserdata(L,1) && *(int *)lua_touserdata(L,1)==2);
+            assert(hook_finalized==1);
+            lua_pop(L,1);
+            lua_gc(L,LUA_GCCOLLECT);
+            assert(hook_finalized==3);
+            lua_close(L);
+        }
+    }
+}
+
 static int hook_stack_calls, hook_stack_nested;
 
 static void hook_stack_probe(lua_State *L,lua_Debug *ar) {
@@ -11320,6 +11374,7 @@ static void alloc_test(void) {
     callback_text_quota();
     guest_reader_closure_quota();
     lexer_buffer_quota();
+    check_edited_hook_argument();
     hook_stack_quota();
     vararg_hook_stack_quota();
     upvalue_conversion_quota();

@@ -728,10 +728,10 @@ pub struct Lua {
     console: Option<console::Console>,
     depth: usize,
     native_depth: usize,
-    // Native levels added by direct interpreter dispatch since the
-    // current protection boundary. An unwind leaves these calls before
-    // entering the error closers, while the handler sees them all.
+    // Native levels tracked outside the heap's native-depth ledger.
     sync_dispatches: usize,
+    // The nearest protection's synchronous levels survive error recovery.
+    close_dispatch_floor: usize,
     // Library callbacks keep the ordinary interpreter stack until return.
     library_dispatches: usize,
     protected_library_depth: usize,
@@ -821,6 +821,7 @@ impl Lua {
             // Account for the interpreter entry and the initial chunk.
             native_depth: BASE_NATIVE_DEPTH,
             sync_dispatches: 0,
+            close_dispatch_floor: 0,
             library_dispatches: 0,
             protected_library_depth: 0,
             library_heap_active: false,
@@ -1358,7 +1359,9 @@ impl Lua {
     ) -> Result<Values> {
         self.check_exit()?;
         let limit = self.dispatch_limit(&f, &caller);
-        let result = self.guarded_to(limit, |vm| vm.debug_call(f, args, name, false, caller));
+        let result = self.guarded_to(limit, |vm| {
+            vm.debug_call(f, args, name, false, caller, caller)
+        });
         self.check_exit()?;
         result
     }
@@ -1542,7 +1545,7 @@ impl Lua {
         let retained = if transfer { mark } else { retained };
         let limit = self.dispatch_limit(&f, &mark);
         let result = self.guarded_to(limit, |vm| {
-            vm.debug_call(f, args, name, retain_failure, retained)
+            vm.debug_call(f, args, name, retain_failure, retained, mark)
         });
         self.roots.restore(mark);
         self.check_exit()?;
@@ -1917,7 +1920,10 @@ impl Lua {
             None
         };
         let suspended = error.and_then(|_| self.debug_state.suspend_failed());
-        let dispatches = error.map(|_| std::mem::take(&mut self.sync_dispatches));
+        // The failed dispatches are still on the Rust stack. A closer runs
+        // at the protected boundary, with its outer dispatches still live.
+        let dispatches =
+            error.map(|_| exchange(&mut self.sync_dispatches, self.close_dispatch_floor));
         let result = self.call_named(method, args, name);
         if let Some(saved) = dispatches {
             self.sync_dispatches = saved;
@@ -2182,6 +2188,7 @@ impl Lua {
             }
             let mark = self.roots.mark();
             self.roots.value(&Value::Table(anchor));
+            let mut lexer = None;
             let mut reserve = |vm: &mut Self, upvalues, source: Option<&Rc<Vec<u8>>>| {
                 let id = vm.guest_function()?;
                 vm.roots.value(&Value::Function(id));
@@ -2190,13 +2197,19 @@ impl Lua {
                     let source = Value::Bytes(source.clone());
                     vm.roots.value(&source);
                     vm.host_string_result(&source)?;
+                    if vm.peer.as_ref().is_some_and(|peer| peer.custom_allocator) {
+                        vm.host_parser_lexer(id, false)?;
+                        lexer = Some(id);
+                    }
                     vm.host_grow_text_parser_anchor(anchor)?;
                     vm.host_parser_upvalues(id, false)?;
                 }
                 Ok(id)
             };
             let result = self.parse_input(args, mode, allow_fixed, slots, None, Some(&mut reserve));
+            let released = lexer.map_or(Ok(()), |id| self.host_parser_lexer(id, true));
             self.roots.restore(mark);
+            released?;
             let result = result?;
             if let [Value::Function(id)] = result.as_slice()
                 && let Err(error) = self.host_loaded_literals(*id)
@@ -3135,11 +3148,13 @@ impl Lua {
     #[inline]
     fn with_dispatch_depth<T>(&mut self, run: impl FnOnce(&mut Self) -> T) -> T {
         let dispatches = std::mem::take(&mut self.sync_dispatches);
+        let close_dispatch_floor = std::mem::take(&mut self.close_dispatch_floor);
         let outer = self.native_depth;
         self.native_depth += dispatches;
         let result = run(self);
         self.native_depth = outer;
         self.sync_dispatches = dispatches;
+        self.close_dispatch_floor = close_dispatch_floor;
         result
     }
 

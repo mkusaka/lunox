@@ -2065,7 +2065,6 @@ verus! {
 //     L->reading=1;
 //     jmp_buf scope;
 //     jmp_buf *previous=L->handler;
-//     enum { LEXER_BUFFER_BYTES=32 };
 //     char *volatile bytes=NULL;
 //     void *volatile lexer_buffer=NULL;
 //     FixedInput *volatile parts=NULL;

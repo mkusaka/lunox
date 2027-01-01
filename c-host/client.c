@@ -46,6 +46,7 @@ typedef struct PrototypeAddress {
     void *initial_code;
     struct PrototypeAddress *next_child;
     Capacity upvalues;
+    void *lexer;
 } PrototypeAddress;
 
 typedef struct {
@@ -56,7 +57,7 @@ typedef struct {
 _Static_assert(sizeof(FunctionAddress)==32,"closure_extent LP64 header");
 enum { PROTOTYPE_TAG=LUA_NUMTYPES+1, PROTOTYPE_BYTES=128,
        ANCHOR_NODE_BYTES=24, INITIAL_CODE_BYTES=16, ANCHOR_ARRAY_BYTES=13,
-       INITIAL_UPVALUE_BYTES=64, MAIN_UPVALUE_BYTES=16 };
+       INITIAL_UPVALUE_BYTES=64, MAIN_UPVALUE_BYTES=16, LEXER_BUFFER_BYTES=32 };
 
 #include "hook_updates.h"
 _Static_assert(ATOMIC_INT_LOCK_FREE == 2, "signal-safe hook publication");
@@ -320,6 +321,8 @@ static void release_function(lua_State *L,FunctionAddress *fn) {
     PrototypeAddress *prototype=fn->prototype;
     while (prototype) {
         PrototypeAddress *next=prototype->next_child;
+        if (prototype->lexer)
+            client_resize(L,prototype->lexer,LEXER_BUFFER_BYTES,0);
         if (prototype->initial_code)
             client_resize(L,prototype->initial_code,INITIAL_CODE_BYTES,0);
         if (prototype->upvalues.data)
@@ -392,6 +395,22 @@ static int resize_parser_upvalues(lua_State *L,int64_t id,unsigned char finish) 
     if (!data) return 0;
     main->upvalues=(Capacity){data,bytes};
     return 1;
+}
+
+static int parser_lexer(lua_State *L,int64_t id,unsigned char finish) {
+    Identity *node=*identity_slot(L,id);
+    if (!node || node->id>=0 || finish>1) abort();
+    PrototypeAddress *main=((FunctionAddress *)node)->prototype;
+    if (!main) return 1;
+    if (finish) {
+        if (!main->lexer) abort();
+        client_resize(L,main->lexer,LEXER_BUFFER_BYTES,0);
+        main->lexer=NULL;
+        return 1;
+    }
+    if (main->lexer) abort();
+    main->lexer=client_resize(L,NULL,0,LEXER_BUFFER_BYTES);
+    return main->lexer!=NULL;
 }
 
 static int register_constructor(lua_State *L,int64_t id,int function,uint64_t layout[2]) {
@@ -1510,14 +1529,15 @@ retry_request:
             continue;
         }
         if (status == LX_NEW_TABLE || status == LX_NEW_CLOSURE || status == LX_BEGIN_RESIZE ||
-            status == LX_PARSER_CHILD || status == LX_PARSER_UPVALUES) {
+            status == LX_PARSER_CHILD || status == LX_PARSER_UPVALUES || status == LX_PARSER_LEXER) {
             int accepted;
             if (status == LX_PARSER_CHILD) {
                 accepted=reserve_parser_child(L,value);
-            } else if (status == LX_PARSER_UPVALUES) {
+            } else if (status == LX_PARSER_UPVALUES || status == LX_PARSER_LEXER) {
                 unsigned char finish;
-                if (!transfer(L->fd,&finish,1,0)) abort();
-                accepted=resize_parser_upvalues(L,value,finish);
+                if (n!=1 || !transfer(L->fd,&finish,1,0)) abort();
+                accepted=status==LX_PARSER_LEXER ? parser_lexer(L,value,finish)
+                         : resize_parser_upvalues(L,value,finish);
             } else {
                 uint64_t layout[2];
                 if (n!=sizeof(layout) || !transfer(L->fd,layout,sizeof(layout),0)) abort();
@@ -2455,7 +2475,6 @@ static int protected_load(lua_State *L,lua_Reader read_fn,void *ud,
     L->reading=1;
     jmp_buf scope;
     jmp_buf *previous=L->handler;
-    enum { LEXER_BUFFER_BYTES=32 };
     char *volatile bytes=NULL;
     void *volatile lexer_buffer=NULL;
     FixedInput *volatile parts=NULL;

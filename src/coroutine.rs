@@ -4,7 +4,8 @@ use super::gmatch::{SubstitutionFrame, SubstitutionStep};
 use super::{DeferredMap, Lua, Rc, Result, Slot, Value, Values, bytes, locals::Bindings};
 use crate::collectable::ThreadParts;
 use crate::kernels::accounting::{
-    charge_substitution, repay_boundary, repay_call, repay_region, repay_substitution,
+    charge_substitution, protected_dispatch_floor, repay_boundary, repay_call, repay_region,
+    repay_substitution,
 };
 #[cfg(feature = "c-host")]
 use crate::kernels::host_threads::resume_count;
@@ -650,6 +651,7 @@ struct Child {
     call: ResumeCall,
     native_depth: usize,
     sync_dispatches: usize,
+    close_dispatch_floor: usize,
 }
 
 impl Lua {
@@ -1393,23 +1395,28 @@ impl Lua {
                             )
                         );
                         let saved = if reader || library {
-                            stack.iter().rev().find_map(|activation| {
-                                let Activation::Protected(handler, base) = activation else {
-                                    return None;
-                                };
-                                let lua = base.is_none()
-                                    && (synchronous_library
-                                        || self.threads.yield_depth == Some(self.depth + 1));
-                                let active = handler.as_ref().map(|handler| {
-                                    let (value, slot) = handler.resolve();
-                                    let mut active = self.active_handler(value, lua);
-                                    if slot.is_some() {
-                                        active.slot = slot;
-                                    }
-                                    active
-                                });
-                                Some(exchange(&mut self.close_handler, active))
-                            })
+                            protected_dispatch_floor(stack, self.sync_dispatches).and_then(
+                                |(index, floor)| {
+                                    let Activation::Protected(handler, base) = &stack[index] else {
+                                        return None;
+                                    };
+                                    let lua = base.is_none()
+                                        && (synchronous_library
+                                            || self.threads.yield_depth == Some(self.depth + 1));
+                                    let active = handler.as_ref().map(|handler| {
+                                        let (value, slot) = handler.resolve();
+                                        let mut active = self.active_handler(value, lua);
+                                        if slot.is_some() {
+                                            active.slot = slot;
+                                        }
+                                        active
+                                    });
+                                    Some((
+                                        exchange(&mut self.close_handler, active),
+                                        exchange(&mut self.close_dispatch_floor, floor),
+                                    ))
+                                },
+                            )
                         } else {
                             None
                         };
@@ -1472,7 +1479,8 @@ impl Lua {
                         if trace_library {
                             self.debug_state.failed = None;
                         }
-                        if let Some(previous) = saved {
+                        if let Some((previous, floor)) = saved {
+                            self.close_dispatch_floor = floor;
                             if library && result.is_err() {
                                 *resumed_error =
                                     self.close_handler.as_ref().is_some_and(|h| h.transformed);
@@ -1855,6 +1863,7 @@ impl Lua {
     ) -> Result<ByteExit> {
         let ResumeRequest { thread, args, call } = request;
         let sync_dispatches = std::mem::take(&mut self.sync_dispatches);
+        let close_dispatch_floor = std::mem::take(&mut self.close_dispatch_floor);
         let native_depth = self.native_depth;
         self.native_depth += sync_dispatches;
         // The library call would have entered one Rust level.
@@ -1866,12 +1875,14 @@ impl Lua {
                     call,
                     native_depth,
                     sync_dispatches,
+                    close_dispatch_floor,
                 });
                 start.map(|()| action)
             }
             Err(error) => {
                 self.native_depth = native_depth;
                 self.sync_dispatches = sync_dispatches;
+                self.close_dispatch_floor = close_dispatch_floor;
                 let result = self.resumed(thread, &call, Err(error));
                 result.map(ByteExit::Return)
             }
@@ -1885,6 +1896,7 @@ impl Lua {
         let result = self.leave_resume(stack, stop, &child.entry);
         self.native_depth = child.native_depth;
         self.sync_dispatches = child.sync_dispatches;
+        self.close_dispatch_floor = child.close_dispatch_floor;
         self.resumed(thread, &child.call, result)
             .map(ByteExit::Return)
     }
@@ -2102,10 +2114,10 @@ impl Lua {
                             .ok_or("missing coroutine error")?;
                     }
                     Unwound::Frame(Activation::Lua(frame)) => {
-                        message = frame
-                            .close::<()>(self, Err(message))
-                            .err()
-                            .ok_or("missing coroutine error")?;
+                        let outer = exchange(&mut self.close_dispatch_floor, self.sync_dispatches);
+                        let result = frame.close::<()>(self, Err(message));
+                        self.close_dispatch_floor = outer;
+                        message = result.err().ok_or("missing coroutine error")?;
                     }
                     Unwound::Frame(Activation::Substitution(frame)) => {
                         self.roots.restore(frame.mark());

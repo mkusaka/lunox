@@ -65,4 +65,5 @@ enum LunoxReply {
     LX_READ_TEXT = 233,
     LX_PARSER_CHILD = 234,
     LX_PARSER_UPVALUES = 235,
+    LX_PARSER_LEXER = 236,
 };

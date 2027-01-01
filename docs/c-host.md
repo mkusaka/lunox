@@ -96,7 +96,7 @@ Two differences remain, and the script normalizes only those.
   refuses the second child allocation and checks whether the reader
   refills, including a successful allocator retry. The main closure
   owns these reservations. Guest constructor retries use the constructor
-  acknowledgment path. Lexer growth, guest lexer and instruction buffers,
+  acknowledgment path. Lexer growth, guest instruction buffers,
   instruction-vector resizing, child prototype lifetimes, contiguous
   child prototypes, child arrays and other scanner allocations remain open.
   Ordinary and fixed C binary loaders reserve the anchor array for the
@@ -104,19 +104,21 @@ Two differences remain, and the script normalizes only those.
   checks allocator refusal and retry for streamed and contiguous
   buffers.
   The `load-reader` and `api-reader` rows compare the distinct outcomes
-  for the full trace. Hard refusals through ordinal 16 for the guest reader
+  for the full trace. Hard refusals through ordinal 17 for the guest reader
   and ordinal 15 for the C reader compare raw ordinals, sizes, request
   counts, status, stack values and finalizers. The three recovered rows
   in each calling mode compare the same fields with the total request
-  count omitted. The guest parser reserves the source name before
-  growing the scanner anchor. Its main prototype reserves a 64-byte
+  count omitted. The guest parser reserves the initial 32-byte lexer
+  buffer after the source name and before growing the scanner anchor.
+  A refusal runs emergency GC before retry, and the parser releases
+  the buffer when the protected load finishes. Its main prototype reserves a 64-byte
   descriptor vector for `_ENV`, then shrinks it to 16 bytes after EOF.
   The late refusal compares request sizes, retry count, status, stack
   values and finalizers. The quota fixture also checks heap balance
   after accepting the shrink immediately, accepting its retry, and
   refusing both attempts. In the no-refusal rows Lua makes 31 and 24
-  requests. Lunox makes 24 and 16. The guest reader next differs at
-  ordinal 17, where Lua reserves its lexer buffer. The C reader
+  requests. Lunox makes 25 and 16. The guest reader next differs at
+  ordinal 18, where Lua allocates the constant cache. The C reader
   differs at ordinal 16, where Lua allocates the constant cache
   before growing the scanner anchor and instruction vector.
 * `lua_gettop` in a C call hook on a Lua function counts its registers in
@@ -126,6 +128,15 @@ Two differences remain, and the script normalizes only those.
   always shows nil. The `api-hook` row drops these two slots.
   The `api-hook-after-gc` row collects before the protected call and
   compares the complete success and refusal traces with the slots intact.
+  A separate test replaces a fixed parameter through lua_replace
+  and lua_setlocal from a C call hook. A full collection finalizes
+  the displaced userdata during the hook and preserves the replacement
+  until after Lua returns it. Both source and binary functions run
+  through the same checks.
+  In a fresh state, push integers 101 and 202 above the closure
+  returned by "return function() end" and pop both. The call hook
+  reads 101 and 202 in Lua and nils in Lunox. A full collection
+  between the pop and the call makes both values nil in Lua as well.
 
 The run also refuses new call records at every depth of a recursion through
 plain calls, tail calls, metamethods, coroutines, `pcall`, `string.gsub`

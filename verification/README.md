@@ -3460,6 +3460,19 @@ an exiting state, or none are left. The effects are the `Closing` trait in
 src/vm.rs. Their contracts are assumed: none changes which registrations
 the list names, and `retain` receives them in order.
 
+Before a synchronous library callback can unwind through Rust, the
+production `protected_dispatch_floor` kernel finds the nearest protected
+activation and subtracts exactly the parked substitution charges above it.
+The transition unit checks that calculation for an arbitrary activation
+slice with a consistent dispatch count. The message handler sees all live
+charges, and the error closer temporarily uses the saved protected floor.
+Normal completion restores the surrounding dispatch state. The differential
+fixture checks the handler, both closers, and subsequent calls through
+`table.sort` and `math.min` with one or two `gsub` callbacks, on the main
+thread and after a resume. It runs from source and bytecode. The kernel
+proof assumes the dispatch ledger represents the active frames and leaves
+the effects of the handler and closers to the runtime.
+
 ### Progress
 
 [temporal.rs](fragments/temporal.rs) defines behaviors, always, eventually,
@@ -5028,6 +5041,19 @@ second allocator acknowledgement. The loader matrix checks that path
 against the pinned reference with separately reclaimed userdata and table
 objects. The table case checks release of a registered identity before the
 retry. This check is differential and does not extend the userdata theorem.
+The initial guest text lexer buffer uses the same delivery path between
+its two allocation attempts. The C ABI comparison checks refusal of
+both requests before the second reader call and compares the finalizer
+trace with Lua 5.5.1. The reply harness covers the lexer's identity and
+payload framing.
+
+The C ABI allocation fixture also exercises a fixed-arity Lua entry
+with a C call hook. The hook replaces the only reference to one userdata
+through a stack index or a debug local, then collects before returning.
+The old userdata finalizes in the hook, and the updated slot stays live
+through result publication. The fixture checks this for source and
+binary prototypes. It covers editable argument roots at this boundary,
+while physical stale stack cells remain a separate compatibility gap.
 
 The table checkpoint shares the userdata gate. The default client
 receives a negative table identity only when a step is due, installs

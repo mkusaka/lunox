@@ -817,7 +817,10 @@ impl Lua {
         frame.root_for_hook(&mut self.roots);
         // A coroutine call hook precedes construction of its register frame.
         // Trailing varargs are not part of the fixed parameter transfer.
-        if !returning && values.len() > count {
+        if !returning
+            && values.len() > count
+            && !(fixed_arguments && self.debug_state.hook_token > 0)
+        {
             self.roots.values(&values[count..]);
         }
         // Call hooks can inspect the entry line. Restore the original
@@ -967,7 +970,8 @@ impl Lua {
         &mut self,
         f: Value,
         mut args: Values,
-        caller: super::gc::Mark,
+        mut caller: super::gc::Mark,
+        operands: super::gc::Mark,
     ) -> Result<Values> {
         let (f, redirects) =
             if !matches!(f, Value::Function(_) | Value::Native(_)) && self.tail_keeps_caller(&f) {
@@ -975,6 +979,18 @@ impl Lua {
             } else {
                 (f, 0)
             };
+        // The next operation publishes all fixed-call slots before a
+        // guest checkpoint. The original operand snapshot would keep
+        // userdata alive after the C hook overwrites its argument cell.
+        let editable = self.debug_state.hook_token > 0
+            && !self.debug_state.busy
+            && self.debug_state.mask.contains(&b'c')
+            && matches!(f, Value::Function(id)
+                if self.byte_functions.get(&id).is_some_and(|f| f.proto.flags & 3 == 0));
+        if editable {
+            self.roots.restore(operands);
+            caller = operands;
+        }
         let exposed = self.entry_hook(&f, &mut args)?;
         // The string arithmetic library leaves the original arguments
         // below its result. UNM consumes only the second conversion.
@@ -1045,6 +1061,7 @@ impl Lua {
         name: Option<(&[u8], &'static str)>,
         retain_failure: bool,
         caller: super::gc::Mark,
+        operands: super::gc::Mark,
     ) -> Result<Values> {
         if self.test_heap.is_some()
             && matches!(f, Value::Function(_))
@@ -1055,7 +1072,7 @@ impl Lua {
         self.enter_function(f.clone())?;
         self.debug_state.set_lexical_name(name);
         let entry = if self.debug_state.hook_enabled {
-            self.hooked_entry(f, args, caller)
+            self.hooked_entry(f, args, caller, operands)
         } else {
             // Without entry hooks the rooted inputs have not changed.
             match f {

@@ -244,7 +244,8 @@ for script in sorted((ROOT / "tests" / "lua").glob("*.lua")):
     # without local names or source locations.
     if script.stem in {
         "gsub-recursive-depth", "ipairs-callback-depth", "ipairs-edit-error", "library-direct-descent", "library-edit-error",
-        "library-first-callback-depth", "library-mixed-callback-depth", "load-reader-depth",
+        "library-first-callback-depth", "library-mixed-callback-depth",
+        "library-protected-close-depth", "load-reader-depth",
         "load-reader-order",
         "math-boundary", "math-callable", "math-handler", "math-protected-depth", "math-reentrant",
         "pairs-ipairs-edit-error", "pairs-overflow-recovery-depth", "parser-callback-depth",
