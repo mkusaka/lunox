@@ -13,7 +13,9 @@ use crate::kernels::handler_frames::{
 #[cfg(feature = "c-host")]
 use crate::kernels::host_threads::resume_count;
 pub(super) use crate::kernels::protected::forward_protected_overflow;
-use crate::kernels::protected::{charged_depth, normal_close_depth, resume_closer};
+use crate::kernels::protected::{
+    charged_depth, normal_close_depth, recovery_handler, resume_closer,
+};
 use crate::kernels::reachability::{ThreadPart, scan_thread};
 use crate::kernels::return_route::{ReturnTo, return_to};
 use crate::kernels::scoped::scoped;
@@ -142,14 +144,6 @@ impl ProtectedHandler {
             Self::Slot(cell) => roots.slot(cell),
         }
     }
-}
-
-fn recovery_handler(frame: &Activation, resumed: bool) -> Option<&ProtectedHandler> {
-    let handler = match frame {
-        Activation::Protected(handler, _) => handler.as_ref(),
-        _ => None,
-    };
-    crate::kernels::protected::pending_handler(handler, resumed)
 }
 
 /// Diagnostics keep an empty allocation for subsequent deep calls. Never
