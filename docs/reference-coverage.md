@@ -101,6 +101,7 @@ union of the baseline and the separately profiled fixture comparisons.
 | `lvm.c` | 860/916 → 907/916 | 735/1011 → 992/1011 | C comparison API, allocation/size limits and opcode invariants | Operand attribution after index redirects fixed |
 | `ldo.c` | 428/459 → 437/459 | 170/210 → 186/210 | C callbacks, allocator failures and stack reserve | Two stack-limit reproductions reported |
 | `lgc.c` | 704/719 → 707/719 | 447/512 → 472/512 | C API, emergency collection and marking invariants | Native closure debug metadata reported |
+| `lstring.c` | 146/161 → 151/161 | 71/88 → 74/88 | Allocation failure, size limits, C userdata and fixed headers | None |
 
 `llex-coverage.lua` compares the EOF errors inside `load` in both source
 and binary runs. `load('return "' .. string.char(92), '=lexer')` reported
@@ -333,6 +334,19 @@ retention and finalizer results independent of the hash seed. The remainder:
 - 1694–1699: the normal collector passes `fast=1` and GCC specializes
   those calls; the remaining out-of-line paths require the GC phase
   control in the C test library.
+
+`lstring-coverage.lua` reads short and long contents into an oversized
+buffer. It compares external-to-interned equality in both operand orders
+and both string-key normalization paths. Remaining counters:
+
+- 102–104, 327–329: allocation refusal, including rollback on string
+  table shrink and freeing an external buffer when its header fails.
+- 201–206, 254–255: string count or size near `INT_MAX`, `MAXSTRTB`
+  or `MAX_SIZE`; beyond the test allocation budget.
+- 290–298: explicit userdata sizing and nonzero uservalue arrays need
+  the C API; built-in userdata sizes and slot counts are fixed.
+- 313: the protected out-of-line header constructor is for an allocated
+  external buffer. The fixed-header caller is inlined separately.
 
 ## Full baseline
 
