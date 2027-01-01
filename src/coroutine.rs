@@ -13,8 +13,8 @@ use crate::kernels::protected::{charged_depth, normal_close_depth, resume_closer
 use crate::kernels::reachability::{ThreadPart, scan_thread};
 use crate::kernels::transitions::{
     Failure, Follow, State, Unwound, begin_close, begin_resume, catching_boundary, enter_pairs,
-    enter_protected, exchange, follow, forget_pairs, leave_boundary, leave_frame, protected_count,
-    publish, rejoin_unwound, unwind_step,
+    enter_protected, exchange, follow, forget_pairs, leave_boundary, leave_frame, park_activation,
+    protected_count, publish, rejoin_unwound, unwind_step,
 };
 
 pub(crate) enum Activation {
@@ -921,14 +921,18 @@ impl Lua {
             .take()
             .ok_or("missing API continuation")?;
         continuation.activate(&mut self.roots);
-        stack.push(Activation::Api(continuation));
         #[cfg(feature = "c-host")]
-        if !self.threads.peer_callee.is_empty() {
-            let mut callee = std::mem::take(&mut self.threads.peer_callee);
-            self.activate_stack(&mut callee);
-            self.debug_state.add_guards(protected_count(&callee));
-            stack.append(&mut callee);
-        }
+        let peer_callee = {
+            let mut frames = std::mem::take(&mut self.threads.peer_callee);
+            if !frames.is_empty() {
+                self.activate_stack(&mut frames);
+                self.debug_state.add_guards(protected_count(&frames));
+            }
+            frames
+        };
+        #[cfg(not(feature = "c-host"))]
+        let peer_callee = Vec::new();
+        park_activation(stack, Activation::Api(continuation), peer_callee);
         Ok(match callee {
             Some(f) => Ok(ByteExit::TailCall(f, args)),
             None => Err(Stop::Yield(args)),

@@ -25,8 +25,9 @@ for name in compare extra threads streams loader_matrix boundaries; do
         done
         # Refuse each allocation during every callback site in turn. The
         # parser's own requests differ, so compare the distinct outcomes of
-        # the two reader rows. Drop the two registers a C hook sees in the
-        # interrupted function. Lua leaves stale values in them.
+        # the two reader rows, and compare the initial failed requests
+        # exactly. Lua exposes inactive registers before collection.
+        # The post-collection hook row compares without filtering.
         for exe in reference candidate; do
             timeout 60 "$out/$exe" alloc-callbacks >"$out/alloc-callbacks.$exe"
             readers='^(load|api)-reader '
@@ -37,6 +38,14 @@ for name in compare extra threads streams loader_matrix boundaries; do
                     sed -E 's/ #[0-9]+:/:/; s/requests=.* slots=/slots=/' | sort -u
             } >"$out/alloc-outcomes.$exe"
         done
+        # These refusals terminate before the allocators' traces diverge.
+        # Keep ordinal, request size, retry count and stack values.
+        reader_prefix='^(api-reader (source|binary) #[1-7]|load-reader (source|binary) #[1-8]):'
+        for exe in reference candidate; do
+            grep -E "$reader_prefix" "$out/alloc-callbacks.$exe" >"$out/alloc-prefix.$exe"
+            test "$(wc -l <"$out/alloc-prefix.$exe")" = 30
+        done
+        diff -u "$out/alloc-prefix.reference" "$out/alloc-prefix.candidate"
         diff -u "$out/alloc-outcomes.reference" "$out/alloc-outcomes.candidate"
     fi
     if [[ $name == streams ]]; then

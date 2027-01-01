@@ -178,6 +178,16 @@ pub(crate) fn begin_close(state: &mut State, shutdown: bool) -> Option<(Stack, O
     })
 }
 
+// The continuation stays below the frames of a callee that already ran.
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    ensures final(stack)@ == old(stack)@.push(continuation) + callee@,
+))]
+#[inline]
+pub(crate) fn park_activation(stack: &mut Stack, continuation: Activation, mut callee: Stack) {
+    stack.push(continuation);
+    stack.append(&mut callee);
+}
+
 // Frames that left the native stack are recorded innermost first.
 #[cfg_attr(verus_keep_ghost, verus_spec(
     ensures final(stack)@==old(stack)@+frames@.reverse(),

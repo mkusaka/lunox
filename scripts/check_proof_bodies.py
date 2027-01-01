@@ -2408,14 +2408,15 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
                 Ok((true, values))
             }"""
         parent_append = """        continuation.activate(&mut self.roots);
-        stack.push(Activation::Api(continuation));
         #[cfg(feature = "c-host")]
-        if !self.threads.peer_callee.is_empty() {
-            let mut callee = std::mem::take(&mut self.threads.peer_callee);
-            self.activate_stack(&mut callee);
-            self.debug_state.add_guards(protected_count(&callee));
-            stack.append(&mut callee);
-        }"""
+        let peer_callee = {
+            let mut frames = std::mem::take(&mut self.threads.peer_callee);
+            if !frames.is_empty() {
+                self.activate_stack(&mut frames);
+                self.debug_state.add_guards(protected_count(&frames));
+            }
+            frames
+        };"""
         parent_slots = """        let args = s.values.split_off(base + 1);
         let target = s.pop()?;
         let handler = (handler != Nil).then_some(handler);
@@ -4452,15 +4453,16 @@ impl Sweeping for Lua {
             .take()
             .ok_or("missing API continuation")?;
         continuation.activate(&mut self.roots);
-        stack.push(Activation::Api(continuation));
         #[cfg(feature = "c-host")]
-        if !self.threads.peer_callee.is_empty() {
-            let mut callee = std::mem::take(&mut self.threads.peer_callee);
-            self.activate_stack(&mut callee);
-            self.debug_state.add_guards(protected_count(&callee));
-            stack.append(&mut callee);
-        }
-        Ok(match callee {
+        let peer_callee = {
+            let mut frames = std::mem::take(&mut self.threads.peer_callee);
+            if !frames.is_empty() {
+                self.activate_stack(&mut frames);
+                self.debug_state.add_guards(protected_count(&frames));
+            }
+            frames
+        };"""
+        park_exit = """        Ok(match callee {
             Some(f) => Ok(ByteExit::TailCall(f, args)),
             None => Err(Stop::Yield(args)),
         })"""
@@ -4583,7 +4585,7 @@ impl Sweeping for Lua {
                 or [rust.index(step) for step in admission_steps]
                 != sorted(rust.index(step) for step in admission_steps)):
             raise ValueError("review Lua protection as a native depth owner")
-        if (any(rust.count(piece) != 1 for piece in (park, nested_yield, close_return))
+        if (any(rust.count(piece) != 1 for piece in (park, park_exit, nested_yield, close_return))
                 or rust.count("self.threads.peer_callee = ") != 1
                 or rust.count("Err(stop) => return Ok(stop),") != 2
                 or rust.count("if std::mem::take(&mut self.debug_state.native_yield) {") != 2

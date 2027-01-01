@@ -318,6 +318,42 @@ fn yield_and_resume(stack: Stack, values: Values, args: Values, Ghost(m): Ghost<
     out.unwrap()
 }
 
+// The production stack operations used on the yield path preserve the
+// continuation below its peer callee, then restore innermost-first records.
+fn parked_api_resume(
+    mut stack: Stack,
+    continuation: ApiContinuation,
+    peer_callee: Stack,
+    unwound: Stack,
+    values: Values,
+    args: Values,
+) -> (out: (Stack, ByteExit))
+    ensures
+        out.0@ == stack@.push(Activation::Api(continuation)) + peer_callee@ + unwound@.reverse(),
+        out.1 == ByteExit::Return(args),
+{
+    park_activation(&mut stack, Activation::Api(continuation), peer_callee);
+    rejoin_unwound(&mut stack, unwound);
+    let (mut state, _) = publish(stack, Ok((values, true)));
+    begin_resume(&mut state, args).unwrap()
+}
+
+// A failed run retains the same rejoined frames for reset, with its error.
+fn rejoined_failure_reset(
+    mut stack: Stack,
+    unwound: Stack,
+    error: Value,
+    kind: Failure,
+    shutdown: bool,
+) -> (out: (Stack, Option<Value>))
+    ensures out.0@ == stack@ + unwound@.reverse(),
+        out.1 == if shutdown { None } else { Some(error) },
+{
+    rejoin_unwound(&mut stack, unwound);
+    let (mut state, _) = publish(stack, Err((error, kind)));
+    begin_close(&mut state, shutdown).unwrap()
+}
+
 enum Recovery { Failed, Call(ByteExit), Next, Caught, Api(ApiContinuation) }
 
 fn recover(stack:&mut Stack,method:Option<Value>,error:Value,message:String,Ghost(m):Ghost<Machine>)

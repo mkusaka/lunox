@@ -101,11 +101,18 @@ Two differences remain, and the script normalizes only those.
   checks allocator refusal and retry for streamed and contiguous
   buffers.
   The `load-reader` and `api-reader` rows compare the distinct outcomes
-  instead of request positions.
+  for the full trace. Their first seven and eight failed requests,
+  respectively for `api-reader` and `load-reader`, also compare raw
+  ordinals, sizes, status, stack values and finalizers. In the no-refusal
+  rows Lua makes 24 and 31 requests. Lunox makes 16 and 22. The first
+  request-size differences are at ordinals 14 and 16, where Lua allocates
+  the source name before initializing the lexer.
 * `lua_gettop` in a C call hook on a Lua function counts its registers in
   Lua, including stale values. In the `api-hook` row these are two tables
   left on the stack by `luaL_openlibs`. A full collection clears them in
   Lua. Lunox always shows nil. The `api-hook` row drops these two slots.
+  The `api-hook-after-gc` row collects before the protected call and
+  compares the complete success and refusal traces with the slots intact.
 
 The run also refuses new call records at every depth of a recursion through
 plain calls, tail calls, metamethods, coroutines, `pcall`, `string.gsub`

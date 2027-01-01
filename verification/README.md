@@ -3408,9 +3408,18 @@ The theorem is about the order of kernel calls written in the unit. Lua and
 substitution frame pushes and pops, the resume's stores, `finish_close`'s
 loop and the charge of a coroutine's close method are copies of straight-line
 runtime code. A close method's own frames are more
-steps of the same sequence. A parked callee appended by `park_api` and frames
-rejoined from `unwound` are not steps. Also assumed are the absence of
-overflow and that `floor <= depth` when a run is entered.
+steps of the same sequence. The sequence assumes absence of overflow and
+`floor <= depth` when a run is entered.
+
+`parked_api_resume` and `rejoined_failure_reset` compose the production stack
+kernels separately from that state machine. The first places the API
+continuation below the peer callee's existing frames, rejoins native frames
+recorded innermost first, and proves that publication and resume preserve the
+resulting stack in order and deliver the supplied resume arguments. The
+second proves that reset of a failed run takes the rejoined frames in order
+with the published error, or without that error on shutdown. These are
+stack-order properties. Root activation, guard accounting, and dispatch
+between frame operations remain outside the proofs.
 
 ### Register steps and close lists
 
