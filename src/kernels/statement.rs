@@ -579,6 +579,9 @@ pub(crate) fn return_statement(g: &mut Generator<'_>, exprs: &[Expr]) -> Result<
         Ok(())
     } else {
         let b = list(g, exprs, base)?;
+        if let Some(Expr::Function(_, _, _, info)) = exprs.last() {
+            g.move_to_line(info.last);
+        }
         #[cfg(verus_keep_ghost)]
         proof_decl! { let ghost ready = g@; }
         return_values(g, base, b)?;

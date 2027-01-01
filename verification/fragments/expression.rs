@@ -148,7 +148,7 @@ pub(crate) enum Stmt {
     For(String, Expr, Expr, Box<Expr>, Block),
     ForIn(Vec<String>, Vec<Expr>, Block),
 }
-pub(crate) struct FunctionLines { first: u32 }
+pub(crate) struct FunctionLines { first: u32, pub(crate) last: u32 }
 pub(crate) enum Expr {
     Nil,
     Bool(bool),

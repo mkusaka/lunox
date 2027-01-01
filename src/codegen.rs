@@ -381,9 +381,13 @@ impl Generator<'_> {
             },
         )?;
         self.children.push(Origin::source(info, lowered.children));
-        // luaK_codeABx sees the line of the closing `end` token.
+        // Only CLOSURE uses the closing token here. A named function's
+        // assignment can still fail at the line where it was declared.
+        let outer_line = self.current_line();
         self.move_to_line(info.last);
-        self.install_child(lowered.proto, dest)
+        let result = self.install_child(lowered.proto, dest);
+        self.leave_line(outer_line);
+        result
     }
 
     fn child_proto(
