@@ -103,20 +103,24 @@ pub(super) proof fn emitted_pool_float(a:Gen, mid:Gen, b:Gen, dest:int, f:f64, i
     assert(pool_float_words(b,a.code.len() as int,dest,f.to_bits_spec(),index));
 }
 
+spec fn literal_layout(b:Gen, start:int, dest:int, code:Seq<u32>, pool:Seq<Value>, regs:Seq<Value>) -> bool {
+    &&& b.code.len()<=code.len() && dest<regs.len() && b.constants.len()<=pool.len()
+    &&& forall |p:int| start<=p<b.code.len() ==> #[trigger] code[p]==b.code[p]
+    &&& forall |i:int| 0<=i<b.constants.len() && (#[trigger] constant_key(b.constants[i])) is Float
+        ==> pool[i]==Value::Opaque(constant_key(b.constants[i])->Float_0)
+}
+
 // The scalar register model represents LOADF by its exact i64 operand.
 // Pool floats are opaque binary64 payloads, supplied by prototype loading.
 // No float arithmetic, equality or table-key conversion is inferred.
+spec fn float_result(bits:u64) -> Value {
+    match immediate_float(bits) { Some(n) => Value::FloatImmediate(n), None => Value::Opaque(bits) }
+}
+
 proof fn loaded_float_bits(b:Gen, start:int, dest:int, bits:u64, code:Seq<u32>,
                            pool:Seq<Value>, regs:Seq<Value>)
-    requires
-        float_words(b,start,dest,bits), b.code.len()<=code.len(),
-        forall |p:int| start<=p<b.code.len() ==> #[trigger] code[p]==b.code[p],
-        dest<regs.len(), b.constants.len()<=pool.len(),
-        forall |i:int| 0<=i<b.constants.len() && (#[trigger] constant_key(b.constants[i])) is Float
-            ==> pool[i]==Value::Opaque(constant_key(b.constants[i])->Float_0),
-    ensures crate::trace(code,pool,regs,start,1)==Some((regs.update(dest,
-        match immediate_float(bits) { Some(n) => Value::FloatImmediate(n), None => Value::Opaque(bits) }),
-        b.code.len() as int)),
+    requires float_words(b,start,dest,bits), literal_layout(b,start,dest,code,pool,regs),
+    ensures crate::trace(code,pool,regs,start,1)==Some((regs.update(dest,float_result(bits)),b.code.len() as int)),
 {
     reveal_with_fuel(crate::trace, 2);
     assert(code[start]==b.code[start]);
@@ -125,6 +129,32 @@ proof fn loaded_float_bits(b:Gen, start:int, dest:int, bits:u64, code:Seq<u32>,
         assert(pool[i]==Value::Opaque(bits));
         if b.code.len()==start+2 { assert(code[start+1]==b.code[start+1]); }
     }
+}
+
+// Executable proof harness: the emitter below is the production
+// expression function. The execution side is the scalar register model.
+fn lower_float_literal(g:&mut Generator<'_>, f:f64, dest:usize) -> (out:Result<()>)
+    requires sane(old(g)@), old(g)@.top <= dest,
+    ensures out.is_ok() ==> ({
+        let start=old(g)@.code.len() as int;
+        let b=final(g)@;
+        forall |code:Seq<u32>,pool:Seq<Value>,regs:Seq<Value>|
+            #[trigger] literal_layout(b,start,dest as int,code,pool,regs) ==>
+            crate::trace(code,pool,regs,start,1)==
+                Some((regs.update(dest as int,float_result(f.to_bits_spec())),b.code.len() as int))
+    }),
+{
+    expression(g,&Expr::Float(f),dest)?;
+    proof {
+        let start=old(g)@.code.len() as int;
+        assert forall |code:Seq<u32>,pool:Seq<Value>,regs:Seq<Value>|
+            #[trigger] literal_layout(g@,start,dest as int,code,pool,regs) implies
+            crate::trace(code,pool,regs,start,1)==
+                Some((regs.update(dest as int,float_result(f.to_bits_spec())),g@.code.len() as int)) by {
+            loaded_float_bits(g@,start,dest as int,f.to_bits_spec(),code,pool,regs);
+        }
+    }
+    Ok(())
 }
 
 } // verus!
