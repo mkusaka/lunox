@@ -2240,6 +2240,7 @@ impl Lua {
                     if vm.peer.as_ref().is_some_and(|peer| peer.custom_allocator) {
                         vm.host_parser_lexer(id, false)?;
                         lexer = Some(id);
+                        vm.host_parser_cache()?;
                     }
                     vm.host_grow_text_parser_anchor(anchor)?;
                     vm.host_parser_upvalues(id, false)?;
@@ -2627,7 +2628,7 @@ impl Lua {
             // closure before lexing that block or asking for another.
             #[cfg(feature = "c-host")]
             let prepared_label = allow_fixed
-                .then(|| self.peer.as_ref()?.load_sources.last()?.clone())
+                .then(|| self.peer.as_ref()?.loads.last()?.source.clone())
                 .flatten();
             #[cfg(not(feature = "c-host"))]
             let prepared_label: Option<Rc<Vec<u8>>> = Option::default();
@@ -2641,6 +2642,15 @@ impl Lua {
             if let ControlFlow::Break(error) = closure.prepare(self, 1, Some(&label))? {
                 return Ok(error);
             }
+            #[cfg(feature = "c-host")]
+            let materialized_cache = cfg!(target_os = "linux")
+                && self.peer.as_ref().is_some_and(|peer| {
+                    if allow_fixed {
+                        peer.loads.last().is_some_and(|scope| scope.cache.is_some())
+                    } else {
+                        closure.id.is_some() && peer.custom_allocator
+                    }
+                });
             // The parser shares the callback's C stack budget. A
             // protected entry has already folded its outer charges
             // into native_depth and cleared sync_dispatches.
@@ -2663,7 +2673,10 @@ impl Lua {
             if self.peer.is_some()
                 && let Ok((_, _, count)) = &parsed
             {
-                self.collector.parser_tables = self.collector.parser_tables.saturating_add(*count);
+                self.collector.parser_tables = self
+                    .collector
+                    .parser_tables
+                    .saturating_add(count - usize::from(materialized_cache));
             }
             match parsed {
                 Ok((body, (lines, identifiers), _)) => {
