@@ -94,6 +94,46 @@ pub(super) closed spec fn writes(l:&Layout,cells:Seq<Value>,w:u32) -> Seq<Value>
     Seq::new(cells.len(),|i:int| if a<=i<end-1 { item(l,cells,i,end) } else { cells[i] })
 }
 
+// A source list has the same meaning as its window in the register model.
+pub(super) closed spec fn result(l:&Layout, parts:Seq<Value>) -> Option<Value> {
+    if ready(l,parts,0,parts.len() as int) { Some(item(l,parts,0,parts.len() as int)) } else { None }
+}
+
+proof fn suffix_in_window(l:&Layout, cells:Seq<Value>, parts:Seq<Value>, base:int, i:int)
+    requires
+        0<=base && base+parts.len()<=cells.len(), 0<=i<=parts.len(),
+        forall |j:int| 0<=j<parts.len() ==> cells[base+j]==#[trigger] parts[j],
+    ensures suffix(l,cells,base+i,base+parts.len())==suffix(l,parts,i,parts.len() as int),
+    decreases parts.len()-i,
+{
+    if i<parts.len() {
+        assert(cells[base+i]==parts[i]);
+        if i+1<parts.len() { suffix_in_window(l,cells,parts,base,i+1); }
+    }
+}
+
+pub(super) proof fn execute_window(l:&Layout, cells:Seq<Value>, parts:Seq<Value>, w:u32)
+    requires
+        tag(w)==53 && b_of(w)==parts.len(), a_of(w)+parts.len()<=l.regs.len()<=cells.len(),
+        forall |j:int| 0<=j<parts.len() ==> cells[a_of(w)+j]==#[trigger] parts[j],
+        result(l,parts).is_some(),
+    ensures
+        admitted(l,cells,w), writes(l,cells,w)[a_of(w)]==result(l,parts).unwrap(),
+        writes(l,cells,w).len()==cells.len(),
+        forall |j:int| 0<=j<cells.len() && !(a_of(w)<=j<a_of(w)+b_of(w)-1) ==>
+            #[trigger] writes(l,cells,w)[j]==cells[j],
+{
+    let base=a_of(w);
+    let end=base+parts.len();
+    assert forall |i:int| base<=i<end implies present(l,#[trigger] cells[i]) by {
+        assert(parts[i-base]==cells[i]);
+    }
+    assert forall |i:int| base<=i<end-1 implies (#[trigger] name(l,suffix(l,cells,i,end))).is_some() by {
+        suffix_in_window(l,cells,parts,base,i-base);
+    }
+    suffix_in_window(l,cells,parts,base,0);
+}
+
 fn join(l:&Layout,left:Value,right:Value) -> (v:Value)
     requires
         present(l,left), present(l,right),

@@ -2513,8 +2513,8 @@ comparisons, `and`, `or` and flattened operator chains.
 
 A source evaluation that is undefined proves nothing about the emitted
 code beyond an unchanged prefix. The source semantics is undefined for
-floats, metamethods, errors, varargs, constructors, concatenation,
-closures and the hidden vararg table. It is also undefined for a key whose
+floats, metamethods, errors, varargs, constructors, closures and the
+hidden vararg table. It is also undefined for a key whose
 result `retarget` moves after a captured table was loaded, or for a calling
 key on an unparenthesized captured receiver.
 
@@ -2527,6 +2527,13 @@ the runtime callee. A request must be answered without changing the number
 of cells outside the frame, and no closure may capture a frame register.
 Only the frame's locals are unchanged by evaluation; the heap, table log
 and allocation id are passed to the next expression.
+
+For both binary `..` and the `Concat` list, the shared lowerer computes
+parts left to right, then one CONCAT leaves their joined bytes in the
+first register. Its execution theorem uses the register model: the parts
+must be strings, and its immutable pool must have a canonical entry for
+each concatenated suffix. This does not cover number coercion, allocation
+or `__concat`.
 
 The helper methods of `Generator` that append words, patch jumps, grow the
 frame, intern literals, resolve names and move a pending result are the
@@ -2547,8 +2554,8 @@ These stay trusted:
   negative zero tests of float operands and rests on tests alone;
 - `begin_locals` and `move_to_line`, which write debug records outside the
   observed state;
-- the open-list tail emitter, constructors, the concatenation execution
-  step, closures and varargs. Their full semantics are not stated.
+- the open-list tail emitter, constructors, closures and varargs. Their
+  full semantics are not stated.
 
 ### Statement lowering
 

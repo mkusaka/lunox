@@ -562,10 +562,10 @@ proof fn evals_len(es: Seq<Expr>, g: Scope, x: Ctx, s: Store)
     }
 }
 
-proof fn evals_pure(es: Seq<Expr>, g: Scope, x: Ctx, s: Store)
+pub(super) proof fn evals_pure(es: Seq<Expr>, g: Scope, x: Ctx, s: Store)
     requires quiet_list(es),
     ensures evals(es, g, x, s).is_some() ==> evals(es, g, x, s).unwrap().1 == s && evals(es, g, x, s).unwrap().0.len() == es.len(),
-    decreases es.len(),
+    decreases es, 3int,
 {
     if es.len() > 0 {
         assert forall |i: int| 0 <= i < es.drop_last().len() implies calls_free(#[trigger] es.drop_last()[i]) by {
@@ -1553,6 +1553,55 @@ pub(crate) closed spec fn returned(a: Gen, b: Gen, es: Seq<Expr>, closing: bool)
         exists|m: Gen, n: int, adj: int| #[trigger] valued_list(a, m, es, a.top, n) && grows(a, m)
             && #[trigger] appended_word(m, b, 70, a.top, n, adj, true)
     }
+}
+
+// Execute CONCAT after evaluating its parts into the window. String ids
+// and intermediate suffixes come from the register model's immutable pool.
+proof fn concat_computed(a: Gen, m: Gen, b: Gen, parts: Seq<Expr>, dest: int)
+    requires
+        grows(a, m), computed(a, m, parts, dest), 2 <= parts.len(),
+        appended_word(m, b, 53, dest, parts.len() as int, 0, false), a.top <= dest,
+    ensures yields(a.code.len() as int, b, |x: Ctx, s: Store| concatenate(parts, a.scope, x, s), dest, dest, false),
+{
+    let start = a.code.len() as int;
+    let f = |x: Ctx, s: Store| concatenate(parts, a.scope, x, s);
+    assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(start, b, x, code, c)
+        && f(x, store(b, x, c)).is_some() implies
+        exists |e: Snapshot| #[trigger] lands(b, x, code, c, f(x, store(b, x, c)).unwrap(), e, dest, dest, false) by {
+        let s = store(b, x, c);
+        let (vs, t) = evals(parts, a.scope, x, s).unwrap();
+        evals_len(parts, a.scope, x, s);
+        earlier(start, m, b, x, code, c);
+        let d = choose |d: Snapshot| #[trigger] holds(x, code, c, d, vs, dest, m.code.len() as int)
+            && reflects(m, x, c, d, t);
+        carried_on(start, m, b, x, code, c, d, t, dest);
+        assert(code[d.3] == b.code[d.3]);
+        let w = code[d.3];
+        assert(dest == a_of(w) && dest + vs.len() <= x.l.regs.len() <= d.0.len());
+        super::super::strings::execute_window(&x.l, d.0, vs, w);
+        let e = transition(&x.l, d.0, d.1, d.2, d.3, code);
+        once(x.l, code, d);
+        join(x.l, code, c, d, e);
+        assert(e.0.skip(x.l.regs.len() as int) =~= d.0.skip(x.l.regs.len() as int));
+        assert(e.0[dest] == f(x, s).unwrap().0);
+        assert(t.locals == c.0.take(b.top));
+        assert forall |i: int| 0 <= i < dest && i < x.l.regs.len() implies #[trigger] e.0[i] == c.0[i] by {
+            assert(d.0[i] == c.0[i]);
+        }
+        assert(lands(b, x, code, c, f(x, s).unwrap(), e, dest, dest, false));
+    }
+}
+
+pub(super) proof fn concat_expression(a: Gen, begin: Gen, b: Gen, e: Expr, dest: int)
+    requires
+        grows(a, begin), a.code == begin.code, grows(begin, b), e is Concat,
+        yields(begin.code.len() as int, b, |x: Ctx, s: Store| concatenate(e->Concat_0@, begin.scope, x, s), dest, dest, false),
+    ensures grows(a, b), emits(a, b, e, dest, dest, false),
+{
+    grown(a, begin, b);
+    let f = |x: Ctx, s: Store| concatenate(e->Concat_0@, a.scope, x, s);
+    assert(refines(meaning(e, a.scope), f));
+    weaken(a.code.len() as int, b, f, meaning(e, a.scope), dest, dest, false);
 }
 
 // A CALL with fixed arguments, run. The callee is the premise calls::valid on
@@ -4529,4 +4578,4 @@ proof fn counted_step(a: Gen, b: Gen, st: Stmt, name: String, first: Expr, last:
 
 #[path = "../../src/kernels/statement.rs"]
 mod kernels;
-pub(crate) use kernels::call;
+pub(crate) use kernels::{call, concat};

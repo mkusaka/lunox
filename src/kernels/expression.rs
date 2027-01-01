@@ -2,7 +2,7 @@
 // Verus reads kernels as edition 2021, which has no let chains.
 #![allow(clippy::collapsible_if)]
 #[cfg(verus_keep_ghost)]
-use super::statement::{call, called_value};
+use super::statement::{call, called_value, concat, concat_expression};
 #[cfg(verus_keep_ghost)]
 use super::*;
 #[cfg(not(verus_keep_ghost))]
@@ -16,7 +16,7 @@ use crate::{
         emitter::{byte, small_load, small_number},
         lowering::{immediate, indexed_event, indexed_pair},
         operands::short_constant,
-        statement::call,
+        statement::{call, concat},
     },
     opcode::Opcode as Op,
 };
@@ -547,6 +547,7 @@ pub(crate) fn compare(
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires sane(old(g)@), dest < old(g)@.stack,
+        op@ == ".."@ ==> lhs == dest && rhs == dest + 1,
     ensures out.is_ok() ==> operated(old(g)@, final(g)@, op@, dest as int, lhs as int, rhs as int),
 ))]
 pub(crate) fn binary(
@@ -1244,7 +1245,7 @@ pub(crate) fn expression(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Res
         }
         Expr::Concat(..) | Expr::Call(..) | Expr::Method(..) | Expr::Function(..) => {
             match expr {
-                Expr::Concat(parts) => g.concat(parts, dest)?,
+                Expr::Concat(parts) => concat(g, parts, dest)?,
                 Expr::Function(params, vararg, body, info) => {
                     g.closure(params, vararg, body, info, dest)?
                 }
@@ -1254,6 +1255,8 @@ pub(crate) fn expression(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Res
             proof! {
                 if expr is Call || expr is Method {
                     called_value(start, begin, g@, *expr, dest as int);
+                } else if expr is Concat {
+                    concat_expression(start, begin, g@, *expr, dest as int);
                 } else {
                     no_value(start, begin, g@, *expr, dest as int);
                 }

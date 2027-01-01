@@ -178,6 +178,7 @@ pub(crate) closed spec fn eval(e: Expr, g: Scope, x: Ctx, s: Store) -> Option<(V
             Some((v, t)) => apply(steps@, v, g, x, t),
             None => None,
         },
+        Expr::Concat(parts) => concatenate(parts@, g, x, s),
         Expr::Call(func, args, _) => if statement::tail_open(args@) { None } else {
             match eval(*func, g, x, s) {
                 Some((f, t)) => match evals(args@, g, x, t) {
@@ -227,6 +228,17 @@ pub(crate) closed spec fn evals(es: Seq<Expr>, g: Scope, x: Ctx, s: Store) -> Op
     }
 }
 
+pub(crate) closed spec fn concatenate(parts: Seq<Expr>, g: Scope, x: Ctx, s: Store) -> Option<(Value, Store)>
+    decreases parts, 4int,
+{
+    match evals(parts, g, x, s) {
+        Some((values, t)) => match super::super::strings::result(&x.l, values) {
+            Some(v) => Some((v, t)), None => None,
+        },
+        None => None,
+    }
+}
+
 // No call can run while e is evaluated, so the store stays as it was.
 pub(crate) closed spec fn calls_free(e: Expr) -> bool
     decreases e,
@@ -239,6 +251,7 @@ pub(crate) closed spec fn calls_free(e: Expr) -> bool
         Expr::Binary(_, left, right, _) => calls_free(*left) && calls_free(*right),
         Expr::Chain(first, steps) => calls_free(*first)
             && forall |i: int| 0 <= i < steps@.len() ==> calls_free(#[trigger] steps@[i].1),
+        Expr::Concat(parts) => forall |i: int| 0 <= i < parts@.len() ==> calls_free(#[trigger] parts@[i]),
         _ => true,
     }
 }
@@ -247,13 +260,17 @@ pub(crate) closed spec fn quiet_list(es: Seq<Expr>) -> bool {
     forall |i: int| 0 <= i < es.len() ==> calls_free(#[trigger] es[i])
 }
 
+pub(crate) closed spec fn binary_value(x: Ctx, op: Seq<char>, a: Value, b: Value) -> Option<Value> {
+    if op == ".."@ { super::super::strings::result(&x.l, seq![a, b]) } else { operate(op, a, b) }
+}
+
 pub(crate) closed spec fn combine(op: Seq<char>, v: Value, right: Expr, g: Scope, x: Ctx, s: Store) -> Option<(Value, Store)>
     decreases right, 2int,
 {
     if logical(op) && live(v) == (op == "or"@) { Some((v, s)) } else {
         match eval(right, g, x, s) {
             Some((w, t)) => if logical(op) { Some((w, t)) } else {
-                match operate(op, v, w) { Some(r) => Some((r, t)), None => None }
+                match binary_value(x, op, v, w) { Some(r) => Some((r, t)), None => None }
             },
             None => None,
         }
@@ -1272,14 +1289,14 @@ proof fn pair(start: int, a: Gen, b: Gen, m1: M, m2: M, r1: int, r2: int, lo1: i
 // The appended words compute op on two registers in one step or more.
 pub(crate) closed spec fn operated(a: Gen, b: Gen, op: Seq<char>, dest: int, l: int, r: int) -> bool {
     grows(a, b) && forall |x: Ctx, code: Seq<u32>, d: Snapshot| #[trigger] starts(a.code.len() as int, b, x, code, d)
-        && l < x.l.regs.len() && r < x.l.regs.len() && operate(op, d.0[l], d.0[r]).is_some()
-        ==> reaches(x.l, code, d, (d.0.update(dest, operate(op, d.0[l], d.0[r]).unwrap()), d.1, d.2, b.code.len() as int))
+        && l < x.l.regs.len() && r < x.l.regs.len() && binary_value(x, op, d.0[l], d.0[r]).is_some()
+        ==> reaches(x.l, code, d, (d.0.update(dest, binary_value(x, op, d.0[l], d.0[r]).unwrap()), d.1, d.2, b.code.len() as int))
 }
 
 pub(crate) closed spec fn applied(op: Seq<char>, m1: M, m2: M) -> M {
     |x: Ctx, s: Store| match m1(x, s) {
         Some((v, t)) => match m2(x, t) {
-            Some((w, u)) => match operate(op, v, w) { Some(r) => Some((r, u)), None => None },
+            Some((w, u)) => match binary_value(x, op, v, w) { Some(r) => Some((r, u)), None => None },
             None => None,
         },
         None => None,
@@ -1302,7 +1319,7 @@ proof fn operate_pair(start: int, a: Gen, b: Gen, op: Seq<char>, m1: M, m2: M, r
         let d = choose |d: Snapshot| #[trigger] lands(a, x, code, c, two, d, r2, lo, false)
             && 0 <= r1 < x.l.regs.len() && d.0[r1] == one.0;
         resumed(start, a, b, x, code, c, two, d, r2, lo);
-        let v = operate(op, one.0, two.0).unwrap();
+        let v = binary_value(x, op, one.0, two.0).unwrap();
         let e = land(a, b, x, code, c, two, d, r2, lo, dest, v);
         assert(lands(b, x, code, c, f(x, store(b, x, c)).unwrap(), e, dest, lo, true));
     }
@@ -1693,10 +1710,22 @@ proof fn math_operated(a: Gen, b: Gen, op: Seq<char>, e: usize, dest: int, l: in
 }
 
 proof fn concatenated(a: Gen, b: Gen, op: Seq<char>, dest: int, l: int, r: int)
-    requires op == ".."@, grows(a, b),
+    requires op == ".."@, emitted(a, b, 53, dest, 2, 0, false), l == dest, r == dest + 1,
     ensures operated(a, b, op, dest, l, r),
 {
-    words();
+    assert forall |x: Ctx, code: Seq<u32>, d: Snapshot| #[trigger] starts(a.code.len() as int, b, x, code, d)
+        && l < x.l.regs.len() && r < x.l.regs.len() && binary_value(x, op, d.0[l], d.0[r]).is_some() implies
+        reaches(x.l, code, d, (d.0.update(dest, binary_value(x, op, d.0[l], d.0[r]).unwrap()), d.1, d.2, b.code.len() as int)) by {
+        let vs = seq![d.0[l], d.0[r]];
+        let w = code[d.3];
+        assert(w == b.code.last());
+        assert forall |j: int| 0 <= j < vs.len() implies d.0[dest + j] == #[trigger] vs[j] by { }
+        super::super::strings::execute_window(&x.l, d.0, vs, w);
+        let v = binary_value(x, op, d.0[l], d.0[r]).unwrap();
+        let e = transition(&x.l, d.0, d.1, d.2, d.3, code);
+        assert(e.0 =~= d.0.update(dest, v));
+        once(x.l, code, d);
+    }
 }
 
 // A comparison word whose operands are integers.
@@ -1809,7 +1838,8 @@ proof fn operand_pair(a: Gen, begin: Gen, first: Gen, second: Gen, b: Gen, e: Ex
 proof fn pair_binary(a: Gen, first: Gen, second: Gen, b: Gen, e: Expr, l: int, next: int, dest: int)
     requires
         e is Binary, !logical(e->Binary_0@), grows(a, first), grows(first, second),
-        e->Binary_0@ == ".."@ || placed(a, first, *e->Binary_1, l, dest, next),
+        if e->Binary_0@ == ".."@ { l == dest && next == dest + 1 && emits(a, first, *e->Binary_1, dest, dest, false) }
+        else { placed(a, first, *e->Binary_1, l, dest, next) },
         emits(first, second, *e->Binary_2, next, next, false), dest <= next,
         operated(second, b, e->Binary_0@, dest, l, next), a.top <= dest < b.stack,
     ensures grows(a, b), emits(a, b, e, dest, dest, false),
@@ -1819,18 +1849,10 @@ proof fn pair_binary(a: Gen, first: Gen, second: Gen, b: Gen, e: Expr, l: int, n
     grown(a, first, second);
     grown(a, second, b);
     applied_meaning(e, a.scope);
-    if e->Binary_0@ == ".."@ {
-        words();
-        let m = meaning(e, a.scope);
-        assert forall |x: Ctx, s: Store| (#[trigger] m(x, s)).is_none() by {
-            if m(x, s).is_some() { assert(applied(e->Binary_0@, m1, m2)(x, s) == m(x, s)); }
-        }
-    } else {
-        pair(start, first, second, m1, m2, l, next, if next == dest { 255 } else { dest }, next, dest);
-        operate_pair(start, second, b, e->Binary_0@, m1, m2, l, next, dest, dest);
-        weaken(start, b, applied(e->Binary_0@, m1, m2), meaning(e, a.scope), dest, dest, true);
-        settle(a, b, e, dest, dest, true);
-    }
+    pair(start, first, second, m1, m2, l, next, if next == dest { 255 } else { dest }, next, dest);
+    operate_pair(start, second, b, e->Binary_0@, m1, m2, l, next, dest, dest);
+    weaken(start, b, applied(e->Binary_0@, m1, m2), meaning(e, a.scope), dest, dest, true);
+    settle(a, b, e, dest, dest, true);
 }
 
 // A literal operand travels in the instruction or in the pool.
@@ -1841,7 +1863,7 @@ pub(crate) closed spec fn against(op: Seq<char>, flip: bool, i: i64) -> spec_fn(
 
 proof fn against_meaning(e: Expr, g: Scope, flip: bool, i: i64)
     requires
-        e is Binary, !logical(e->Binary_0@),
+        e is Binary, event(e->Binary_0@).is_some(),
         folds_to(if flip { *e->Binary_1 } else { *e->Binary_2 }, Constant::Int(i)),
     ensures refines(meaning(e, g),
         mapped(meaning(if flip { *e->Binary_2 } else { *e->Binary_1 }, g), against(e->Binary_0@, flip, i))),
@@ -1864,7 +1886,7 @@ pub(crate) closed spec fn math_done(a: Gen, b: Gen, e: Expr, dest: int) -> bool 
 
 proof fn literal_math(a: Gen, begin: Gen, read: Gen, b: Gen, e: Expr, flip: bool, i: i64, reg: int, dest: int, next: int)
     requires
-        grows(a, begin), a.code == begin.code, grows(begin, read), e is Binary, !logical(e->Binary_0@),
+        grows(a, begin), a.code == begin.code, grows(begin, read), e is Binary, event(e->Binary_0@).is_some(),
         folds_to(if flip { *e->Binary_1 } else { *e->Binary_2 }, Constant::Int(i)),
         !(bare(if flip { *e->Binary_1 } else { *e->Binary_2 }) is Var),
         placed(begin, read, if flip { *e->Binary_2 } else { *e->Binary_1 }, reg, dest, next),
@@ -2378,6 +2400,11 @@ proof fn eval_locals(e: Expr, g: Scope, x: Ctx, s: Store)
             if let Some((v, t)) = eval(*first, g, x, s) { apply_locals(steps@, v, g, x, t); }
             assert(preserved);
         },
+        Expr::Concat(parts) => {
+            evals_locals(parts@, g, x, s);
+            assert(eval(e, g, x, s) == concatenate(parts@, g, x, s));
+            assert(preserved);
+        },
         Expr::Call(first, args, _) => {
             reveal(requested);
             eval_locals(*first, g, x, s);
@@ -2449,6 +2476,11 @@ proof fn pure(e: Expr, g: Scope, x: Ctx, s: Store)
                 pure_steps(steps@, v, g, x, s);
                 assert(eval(e, g, x, s) == apply(steps@, v, g, x, s));
             }
+        },
+        Expr::Concat(parts) => {
+            assert(quiet_list(parts@));
+            statement::evals_pure(parts@, g, x, s);
+            assert(eval(e, g, x, s) == concatenate(parts@, g, x, s));
         },
         _ => {},
     }
@@ -3074,7 +3106,7 @@ proof fn literal_constant(e: Expr, k: Constant)
 proof fn no_value(a: Gen, begin: Gen, b: Gen, e: Expr, dest: int)
     requires
         grows(a, begin), a.code == begin.code, grows(begin, b), dest <= 255, match e {
-            Expr::Vararg | Expr::Table(_) | Expr::Concat(_) | Expr::Function(..) => true,
+            Expr::Vararg | Expr::Table(_) | Expr::Function(..) => true,
             Expr::Index(table, _) => hidden(*table, a.scope),
             _ => false,
         },
