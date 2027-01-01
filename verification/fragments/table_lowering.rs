@@ -503,9 +503,22 @@ pub(crate) closed spec fn constructed(a:Gen,b:Gen,fs:Seq<(Option<Expr>,Expr)>,de
 // Reserving the expression destination changes the frame watermark,
 // not the original source state or the start of the code range.
 pub(super) proof fn constructor_expression(a:Gen,m:Gen,b:Gen,fs:Seq<(Option<Expr>,Expr)>,dest:int)
-    requires grows(a,m), a.code==m.code, constructed(m,b,fs,dest),
-    ensures constructed(a,b,fs,dest),
+    requires grows(a,m), a.code==m.code, constructor_header(m,b,fs,dest),
+        !open_field(fs) ==> constructed(m,b,fs,dest),
+    ensures constructor_header(a,b,fs,dest), !open_field(fs) ==> constructed(a,b,fs,dest),
 {
+    let h=choose |h:Gen| header_written(m,h,fs,dest) && grows(h,b);
+    let array=array_fields(fs,fs.len());
+    let hash=fs.len()-array;
+    let bits=if hash==0 {0int} else {usize::BITS-((hash-1) as usize).leading_zeros()+1};
+    let fixed=array-(if open_field(fs) {1int} else {0int});
+    assert(table_emitted(m,h,true,dest,bits,fixed));
+    let words=choose |w:(Instruction,Option<Instruction>)| table_tail(m,h,w) && table_words_shape(true,dest,bits,fixed,w);
+    grown(a,m,h);
+    assert(table_tail(a,h,words));
+    assert(table_emitted(a,h,true,dest,bits,fixed));
+    assert(header_written(a,h,fs,dest));
+    if open_field(fs) { return; }
     assert forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] constructor_starts(a,b,x,code,c,dest)
         && source_constructor(fs,dest,a.scope,x,store(a,x,c)).is_some() implies
         exists |d:Snapshot| #[trigger] lands(b,x,code,c,source_constructor(fs,dest,a.scope,x,store(a,x,c)).unwrap(),d,dest,dest,false) by {
