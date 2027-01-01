@@ -332,7 +332,8 @@ fn parked_api_resume(
         out.0@ == stack@.push(Activation::Api(continuation)) + peer_callee@ + unwound@.reverse(),
         out.1 == ByteExit::Return(args),
 {
-    park_activation(&mut stack, Activation::Api(continuation), peer_callee);
+    let values = park_activation(&mut stack, Activation::Api(continuation), peer_callee, None, values)
+        .err().unwrap();
     rejoin_unwound(&mut stack, unwound);
     let (mut state, _) = publish(stack, Ok((values, true)));
     begin_resume(&mut state, args).unwrap()

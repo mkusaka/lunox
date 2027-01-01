@@ -3412,14 +3412,18 @@ steps of the same sequence. The sequence assumes absence of overflow and
 `floor <= depth` when a run is entered.
 
 `parked_api_resume` and `rejoined_failure_reset` compose the production stack
-kernels separately from that state machine. The first places the API
-continuation below the peer callee's existing frames, rejoins native frames
-recorded innermost first, and proves that publication and resume preserve the
-resulting stack in order and deliver the supplied resume arguments. The
-second proves that reset of a failed run takes the rejoined frames in order
-with the published error, or without that error on shutdown. These are
-stack-order properties. Root activation, guard accounting, and dispatch
-between frame operations remain outside the proofs.
+kernels separately from that state machine. The first uses the direct-yield
+branch of `park_activation`, which returns the original values for
+suspension. The kernel also proves that a supplied target instead produces a
+tail call with that target and the same arguments. Both branches put the API
+continuation below the peer callee's existing frames. The direct-yield
+composition then rejoins native frames recorded innermost first and proves
+that publication and resume preserve the resulting stack in order and
+deliver the supplied resume arguments. The second composition proves that
+reset of a failed run takes the rejoined frames in order with the published
+error, or without that error on shutdown. Root activation, guard accounting,
+and execution of the selected action in the VM dispatch loop remain outside
+these proofs.
 
 ### Register steps and close lists
 

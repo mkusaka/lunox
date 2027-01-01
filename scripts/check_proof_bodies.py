@@ -4462,10 +4462,6 @@ impl Sweeping for Lua {
             }
             frames
         };"""
-        park_exit = """        Ok(match callee {
-            Some(f) => Ok(ByteExit::TailCall(f, args)),
-            None => Err(Stop::Yield(args)),
-        })"""
         nested_yield = """        let original = self.debug_state.stack.len();
         let handler = match handler_slot {
             Some(cell) => Some(ProtectedHandler::Slot(cell)),
@@ -4585,7 +4581,7 @@ impl Sweeping for Lua {
                 or [rust.index(step) for step in admission_steps]
                 != sorted(rust.index(step) for step in admission_steps)):
             raise ValueError("review Lua protection as a native depth owner")
-        if (any(rust.count(piece) != 1 for piece in (park, park_exit, nested_yield, close_return))
+        if (any(rust.count(piece) != 1 for piece in (park, nested_yield, close_return))
                 or rust.count("self.threads.peer_callee = ") != 1
                 or rust.count("Err(stop) => return Ok(stop),") != 2
                 or rust.count("if std::mem::take(&mut self.debug_state.native_yield) {") != 2

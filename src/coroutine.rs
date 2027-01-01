@@ -932,11 +932,14 @@ impl Lua {
         };
         #[cfg(not(feature = "c-host"))]
         let peer_callee = Vec::new();
-        park_activation(stack, Activation::Api(continuation), peer_callee);
-        Ok(match callee {
-            Some(f) => Ok(ByteExit::TailCall(f, args)),
-            None => Err(Stop::Yield(args)),
-        })
+        Ok(park_activation(
+            stack,
+            Activation::Api(continuation),
+            peer_callee,
+            callee,
+            args,
+        )
+        .map_err(Stop::Yield))
     }
 
     // The initial synchronous function already owns a debug slot. Every

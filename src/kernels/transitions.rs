@@ -179,13 +179,27 @@ pub(crate) fn begin_close(state: &mut State, shutdown: bool) -> Option<(Stack, O
 }
 
 // The continuation stays below the frames of a callee that already ran.
-#[cfg_attr(verus_keep_ghost, verus_spec(
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
     ensures final(stack)@ == old(stack)@.push(continuation) + callee@,
+        out == match target {
+            Some(value) => Ok(ByteExit::TailCall(value, args)),
+            None => Err(args),
+        },
 ))]
 #[inline]
-pub(crate) fn park_activation(stack: &mut Stack, continuation: Activation, mut callee: Stack) {
+pub(crate) fn park_activation(
+    stack: &mut Stack,
+    continuation: Activation,
+    mut callee: Stack,
+    target: Option<Value>,
+    args: Values,
+) -> Result<ByteExit, Values> {
     stack.push(continuation);
     stack.append(&mut callee);
+    match target {
+        Some(value) => Ok(ByteExit::TailCall(value, args)),
+        None => Err(args),
+    }
 }
 
 // Frames that left the native stack are recorded innermost first.
