@@ -4298,7 +4298,8 @@ impl Sweeping for Lua {
         if (rust.count(carry) != 1
                 or rust.count(ordinary) != 1 or rust.count(transfer) != 1
                 or rust.count(shutdown) != 1 or rust.count(fallback) != 1
-                or bytevm.count("super::close_arguments(value, None)") != 1):
+                or bytevm.count("return close_call(r, self.close_metamethod(&value), value);") != 1
+                or (ROOT / "src/kernels/dispatch.rs").read_text(encoding="utf8").count("close_arguments(value, None)") != 1):
             raise ValueError("review normal and protected close argument arity")
     if name == "close_metamethod":
         coroutine = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
@@ -4735,7 +4736,9 @@ impl ProtectedHandler {
                 or vm.count("const NATIVE_LIMIT: usize = 200;") != 1
                 or bytevm.count("native_dispatch: false,") != 1
                 or (bytevm + (ROOT / "src/kernels/dispatch.rs").read_text(encoding="utf8")).count('Step::Call(f, args, Some((event, "metamethod")))') != 1
-                or (bytevm + (ROOT / "src/kernels/dispatch.rs").read_text(encoding="utf8")).count('\n    Step::Call(handler, args, Some(("close", "metamethod")))\n') != 1
+                or (ROOT / "src/kernels/dispatch.rs").read_text(encoding="utf8").count(
+                    '\n    Ok(Step::Call(\n        handler,\n        close_arguments(value, None),\n'
+                    '        Some(("close", "metamethod")),\n    ))\n') != 1
                 or (bytevm + (ROOT / "src/kernels/dispatch.rs").read_text(encoding="utf8")).count('Some(("for iterator", "for iterator"));') != 1
                 or (bytevm + (ROOT / "src/kernels/dispatch.rs").read_text(encoding="utf8")).count("Step::Call(callee, argv, None)") != 2):
             raise ValueError("review named native dispatch entry and repayment")

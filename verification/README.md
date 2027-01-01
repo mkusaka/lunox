@@ -1173,8 +1173,11 @@ Existing partial evidence in [dispatch.rs](dispatch.rs):
   `helper_call_and_return` for a decoded arithmetic helper, and **K** names
   `concat_call_and_return` for one pending reduction. Both use the same
   return route and consumer. Fetching the suffix from the code and taking
-  the pending CONCAT window remain separate obligations, as do tail
-  transfer and deferred close calls.
+  the pending CONCAT window remain separate obligations. **T** is
+  `tail_call_and_return` with `follow_step`'s tail-transfer case: the
+  departing frame leaves, the replacement has the same prefix, and
+  the lower Lua caller accepts the result, not the departing frame
+  (`tail_recursion_reuses_the_frame_and_preserves_all_results`).
 - The binary fallback column names the step's local contract. `math_post`,
   `helper_selected`, `compare_post` and `concat_post` now use the running
   `binary_route`, `arithmetic_helper_operation` and `binary_fallback`.
@@ -1211,9 +1214,18 @@ Existing partial evidence in [dispatch.rs](dispatch.rs):
   Substituting the separately supplied overflow token for `e` breaks the
   `follow_step` postcondition. This common proof applies to every raising
   row; it does not decide which primitive or metamethod produced the error.
-- `close_call` describes Discard and the request for one selected
-  closer; `return_post` covers preparation, not closer resolution and
-  return/error delivery.
+- **D** is `closer_call_and_return`. From the pending state installed by
+  `step_post` or `return_post`, `normal_close_step` uses `advance_close`,
+  `close_call` and `commit_return`: one qualifying slot is popped, the
+  registered value becomes the sole argument, and a successful reply
+  consumes Discard without changing the pending scope. `closer_follow`
+  routes a missing method to Raise; it does not treat it as an empty
+  success. The live slot, handler lookup and scheduling are adapters
+  (`close_locals_unwind_after_return_values_in_reverse_order`,
+  `removed_close_method_dispatches_nil_or_raises_a_new_error`,
+  `close_can_suspend_during_return_and_protected_error`). Changing
+  Discard, skipping a slot exactly at the threshold, or delivering a
+  tail result to the departing frame fails Verus (260/1 each).
 
 | Tag | Register step | Call → `return_to` → `accept_return` | Primitive fallback / raised error | Extra contracts and VM answers |
 | --- | --- | --- | --- | --- |
@@ -1271,7 +1283,7 @@ Existing partial evidence in [dispatch.rs](dispatch.rs):
 | 51 NOT | `register_step` | — | — | unary answer currently modeled |
 | 52 LEN | `register_step` | R | | unary answer, blame |
 | 53 CONCAT | `register_step` (open window) | K | `concat_post` | binary answers, primitive run, text charge, blame |
-| 54 CLOSE | `register_step` (start close) | | | Cells, ScopeSlot, Closing, closer answers |
+| 54 CLOSE | `register_step`, `normal_close_step` | D | `close_request` + `closer_follow` | Cells, ScopeSlot, Closing, closer answers |
 | 55 TBC | `register_step` | — | `step_post` + E | ScopeSlot, close registration answer |
 | 56 JMP | `register_step` | — | — | — |
 | 57 EQ | `register_step` | R | `compare_post` | binary answers |
@@ -1286,8 +1298,8 @@ Existing partial evidence in [dispatch.rs](dispatch.rs):
 | 66 TEST | `register_step` | — | — | — |
 | 67 TESTSET | `register_step` | — | — | — |
 | 68 CALL | `register_step` | R | `transfer_post` + E (preflight) | Cells, callable/admission answers, select, blame |
-| 69 TAILCALL | `register_step` | R (retained caller only) | `transfer_post` + E (preflight) | Cells, callable/admission answers, select, caller retention, blame |
-| 70 RETURN | `register_step` (prepare return) | | | Cells, ScopeSlot, Closing, closer answers |
+| 69 TAILCALL | `register_step` | R, T | `transfer_post` + E (preflight) | Cells, callable/admission answers, select, caller retention, blame |
+| 70 RETURN | `register_step`, `normal_close_step` | D | `return_post` + `closer_follow` | Cells, ScopeSlot, Closing, closer answers |
 | 71 RETURN0 | `register_step` | — | — | caller delivery is outside the returning step |
 | 72 RETURN1 | `register_step` | — | — | caller delivery is outside the returning step |
 | 73 FORLOOP | `register_step` | — | `forloop_post` + E | numeric loop advance |

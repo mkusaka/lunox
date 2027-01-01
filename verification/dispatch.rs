@@ -81,6 +81,15 @@ use handler_limits::{native_call_full, native_call_error_at};
 #[path = "../src/kernels/step_follow.rs"]
 mod step_action;
 use step_action::{Follow, follow};
+#[path = "../src/kernels/close_registers.rs"]
+mod register_closers;
+use register_closers::pop_close_register;
+#[path = "../src/kernels/pending.rs"]
+mod pending_close;
+use pending_close::{CloseAction, advance_close, commit_return, pending_count};
+#[path = "../src/kernels/finalization.rs"]
+mod finalization;
+use finalization::close_arguments;
 #[path = "../src/kernels/return_route.rs"]
 mod return_route;
 use return_route::{FrameKind, ReturnTo, return_to};
@@ -149,7 +158,7 @@ impl Instruction {
 #[derive(Clone,Copy)]
 enum Blame { Raw, Register(usize), Upvalue(usize), Assignment(bool,usize), Arithmetic(Instruction),
     Uncallable(usize), Global(usize), Loop, Unsupported, Instruction, Metamethod(&'static str), MalformedHelper,
-    IndexType(Value), IndexLimit, FieldKey }
+    IndexType(Value), IndexLimit, FieldKey, MissingClose }
 
 #[derive(Clone,Copy)]
 struct Error { blame: Blame, cause: u64, pc: usize }
@@ -163,6 +172,28 @@ fn fail<T>() -> (out: Result<T>) ensures out == Err::<T,Error>(raw()) {
 enum Destination { Register(usize), Test(bool), Discard, Results(usize,usize) }
 enum Operation { Ready(Value), Call(Value, Vec<Value>, &'static str) }
 type Values = Vec<Value>;
+type Slot = Value;
+type PendingClose = Option<(usize, Option<usize>)>;
+
+struct CloseStack { registers: Vec<usize>, values: Vec<Slot> }
+
+impl CloseStack {
+    fn pop_from(&mut self, level: usize) -> (out: Option<Slot>)
+        requires old(self).registers.len() == old(self).values.len(),
+        ensures if old(self).registers.len() > 0 && old(self).registers@.last() >= level {
+            out == Some(old(self).values@.last()) && final(self).registers@ == old(self).registers@.drop_last()
+                && final(self).values@ == old(self).values@.drop_last()
+        } else { out is None && final(self).registers@ == old(self).registers@
+            && final(self).values@ == old(self).values@ },
+    { pop_close_register(&mut self.registers, &mut self.values, level) }
+}
+
+spec fn done(count: Option<usize>) -> CloseAction {
+    match count { Some(n) => CloseAction::Return(n), None => CloseAction::Continue }
+}
+
+fn live_result(slot: &Slot) -> (out: Value) ensures out == *slot { *slot }
+
 #[derive(Clone,Copy)]
 enum Pause { Instruction, Arithmetic(Instruction, usize) }
 enum ByteExit { Return(Vec<Value>), TailCall(Value, Vec<Value>) }
@@ -190,7 +221,7 @@ impl Suspension {
 
 struct Frame {
     regs: Vec<Value>, consts: Vec<Value>, pc: usize, codelen: usize, max_stack: usize,
-    top: Option<usize>, suspension: Suspension, concat: Option<(usize,usize)>,
+    top: Option<usize>, suspension: Suspension, concat: Option<(usize,usize)>, closing: PendingClose,
     // The words at pc: the offset if it is a JMP, the argument if it is an
     // EXTRAARG and the word itself if it is an MMBIN.
     pair_jmp: Option<i64>, extra_word: Option<usize>, helper_word: Option<Instruction>,
@@ -369,11 +400,10 @@ impl Frame {
         ensures (out is Ok) == in_stack(*self, begin as int, end as int),
             out is Ok ==> out->Ok_0 == end - begin,
     {
-        let width = self.regs.len();
-        if begin > width || end < begin || (end > width && end - width > self.spill.len()) {
-            return fail();
+        match pending_count(begin, end, self.regs.len(), self.spill.len()) {
+            Some(count) => Ok(count),
+            None => fail(),
         }
-        Ok(end - begin)
     }
     fn detach_captured(&mut self) -> (out: Result<()>)
         ensures out == old(self).captured, *final(self) == *old(self),
@@ -478,7 +508,7 @@ impl Frame {
         while self.regs.len() < width
             invariant self.consts == old(self).consts, self.pc == old(self).pc, self.codelen == old(self).codelen,
                 self.max_stack == old(self).max_stack, self.suspension == old(self).suspension,
-                self.concat == old(self).concat, self.pair_jmp == old(self).pair_jmp,
+                self.concat == old(self).concat, self.closing == old(self).closing, self.pair_jmp == old(self).pair_jmp,
                 self.extra_word == old(self).extra_word, self.helper_word == old(self).helper_word,
                 self.store_ok == old(self).store_ok, self.detached == old(self).detached,
                 self.stored@ == Some((start, count, vals@)), self.is_variadic == old(self).is_variadic,
@@ -860,8 +890,16 @@ impl Lua {
         ensures out == old(self).made, logged(*old(self), *final(self), Ev::Hidden(c)),
     { self.record(Ghost(Ev::Hidden(c))); self.made }
     fn start_close(&mut self, r: &mut Frame, a: usize) -> (out: Result<()>)
-        ensures out == old(self).unit, logged(*old(self), *final(self), Ev::Close(a)), *final(r) == *old(r),
-    { self.record(Ghost(Ev::Close(a))); self.unit }
+        ensures out == old(self).unit, logged(*old(self), *final(self), Ev::Close(a)),
+            *final(r) == if out is Ok { Frame { closing: Some((a, None)), ..*old(r) } } else { *old(r) },
+    {
+        self.record(Ghost(Ev::Close(a)));
+        if self.unit.is_ok() { r.closing = Some((a, None)); }
+        self.unit
+    }
+    fn missing_close_method() -> (e: Error)
+        ensures e == blamed(Blame::MissingClose, raw(), 0),
+    { Error { blame: Blame::MissingClose, cause: 0, pc: 0 } }
     fn track_local(&mut self, r: &mut Frame, a: usize) -> (out: Result<()>)
         ensures out == old(self).unit, logged(*old(self), *final(self), Ev::Track(a)), *final(r) == *old(r),
     { self.record(Ghost(Ev::Track(a))); self.unit }
@@ -1198,8 +1236,12 @@ impl Lua {
     fn tail_keeps_caller(&self, callee: &Value) -> (out: bool) ensures out == self.keeps_caller { self.keeps_caller }
     fn start_return(&mut self, r: &mut Frame, count: usize) -> (out: Result<()>)
         ensures out == old(self).unit, logged(*old(self), *final(self), Ev::StartReturn(count)),
-            *final(r) == *old(r),
-    { self.record(Ghost(Ev::StartReturn(count))); self.unit }
+            *final(r) == if out is Ok { Frame { closing: Some((0, Some(count))), ..*old(r) } } else { *old(r) },
+    {
+        self.record(Ghost(Ev::StartReturn(count)));
+        if self.unit.is_ok() { r.closing = Some((0, Some(count))); }
+        self.unit
+    }
     fn missing_varargs(&self) -> (out: Error) ensures out == raw() { Error { blame: Blame::Raw, cause: 0, pc: 0 } }
     fn expand_varargs(&mut self, table: Value, wanted: Option<usize>, live: usize) -> (out: Result<Vec<Value>>)
         ensures out == match old(self).expanded { Some(e) => e, None => Err(raw()) },
@@ -1423,6 +1465,16 @@ spec fn finished(log: Seq<Ev>, v1: Lua, r0: Frame, r1: Frame, op: Operation, des
 
 // An operation chosen by the VM after the logged events, or its failure
 // decorated by blame. A failure delivers nothing.
+spec fn close_request(r0: Frame, r1: Frame, handler: Option<Value>, value: Value, out: Result<Step>) -> bool {
+    match handler {
+        None => out == Err::<Step, Error>(blamed(Blame::MissingClose, raw(), 0))
+            && r1 == Frame { closing: None, ..r0 },
+        Some(f) => out matches Ok(Step::Call(callee, args, name))
+            && callee == f && args@ == seq![value] && name == Some(("close", "metamethod"))
+            && r1 == Frame { suspension: Suspension { waiting: Some(Destination::Discard), ..r0.suspension }, ..r0 },
+    }
+}
+
 spec fn selected(log: Seq<Ev>, ans: Result<Operation>, v1: Lua, r0: Frame, r1: Frame, dest: Destination,
                  pair: Option<usize>, blame: Option<Blame>, out: Result<Option<Step>>) -> bool {
     match ans {
@@ -1865,10 +1917,10 @@ spec fn return_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, a: usize, b: usize,
         &&& r1 == Frame { spill: r1.spill, ..rt }
         &&& out matches Ok(Some(Step::End(ByteExit::Return(v)))) && v@ == stack(r0).subrange(a as int, end as int)
     } else {
-        &&& r1 == rt
         &&& if r0.captured is Err {
-                out is Err && silent
+                out is Err && silent && r1 == rt
             } else {
+                &&& r1 == if v0.unit is Ok { Frame { closing: Some((0, Some((end - a) as usize))), ..rt } } else { rt }
                 &&& v1.log@ == v0.log@.push(Ev::StartReturn((end - a) as usize))
                 &&& (out is Ok) == (v0.unit is Ok)
                 &&& out is Ok ==> out->Ok_0 is None
@@ -1952,7 +2004,7 @@ enum Action {
     Word, Resume(Values), Retry(Instruction, usize),
     // One pass over a CONCAT window, with the primitive run the VM answers
     // for it, and the call of a __close method. Neither fetches a word.
-    Concat(usize, usize, Result<Option<(usize,Value)>>), CloseCall(Value, Values),
+    Concat(usize, usize, Result<Option<(usize,Value)>>), CloseCall(Option<Value>, Value),
 }
 
 // What validation gives an instruction before it reaches a kernel.
@@ -2114,8 +2166,8 @@ fn trace(vm: &mut Lua, r: &mut Frame, code: &[(Opcode, Instruction)], steps: &Ve
                 assert(kept(before, *r));
                 assert(parked(out, *r));
             }
-            Action::CloseCall(handler, args) => {
-                let step = close_call(r, *handler, copy(args));
+            Action::CloseCall(handler, value) => {
+                let Ok(step) = close_call(r, *handler, *value) else { return false; };
                 assert(kept(before, *r));
                 assert(parked(Ok(Some(step)), *r));
             }
@@ -2229,6 +2281,108 @@ fn register_admitted_return(vm: &mut Lua, r: &mut Frame, code: &[(Opcode, Instru
     (action, result, Ghost(admission))
 }
 
+// A tail transfer has no destination in the departing frame. The next
+// lower Lua receiver (supplied by the scheduler) consumes the result.
+fn tail_call_and_return(vm: &mut Lua, r: &mut Frame, receiver: &mut Frame,
+                        code: &[(Opcode, Instruction)], values: Values)
+    -> (out: (Option<Follow<Error>>, Option<Result<()>>, Ghost<Result<Option<Step>>>))
+    requires inv(*old(r)), code.len() == old(r).codelen,
+        forall |i: int| 0 <= i < code.len() ==> ins_ok(#[trigger] code@[i].1),
+    ensures fetched_post(*old(vm), *final(vm), *old(r), *final(r), code@, out.2@),
+        (out.0 matches Some(Follow::Leave(ByteExit::TailCall(f, args))))
+            == (out.2@ matches Ok(Some(Step::End(ByteExit::TailCall(..))))),
+        match out.0 {
+            Some(Follow::Leave(ByteExit::TailCall(f, args))) => {
+                &&& out.2@ == Ok::<Option<Step>, Error>(Some(Step::End(ByteExit::TailCall(f, args))))
+                &&& out.1 is Some && delivered(*old(receiver), *final(receiver), values@, out.1->0)
+            },
+            _ => out.1 is None && *final(receiver) == *old(receiver),
+        },
+{
+    let mut depth = 0;
+    let mut charged = false;
+    let (action, step) = register_follow(vm, r, code, &mut depth, 0, &mut charged);
+    let returned = if matches!(&action, Some(Follow::Leave(ByteExit::TailCall(..)))) {
+        Some(deliver_lua_return(receiver, values))
+    } else { None };
+    (action, returned, step)
+}
+
+spec fn closing_step(r0: Frame, r1: Frame, c0: CloseStack, c1: CloseStack, handler: Option<Value>,
+                     start: usize, out: Result<Option<Step>>) -> bool {
+    let p = r0.closing;
+    if p is Some && c0.registers.len() > 0 && c0.registers@.last() >= p.unwrap().0 {
+        &&& c1.registers@ == c0.registers@.drop_last() && c1.values@ == c0.values@.drop_last()
+        &&& match out {
+            Ok(Some(step)) => close_request(r0, r1, handler, c0.values@.last(), Ok(step)),
+            Err(e) => close_request(r0, r1, handler, c0.values@.last(), Err(e)),
+            Ok(None) => false,
+        }
+    } else {
+        &&& c1.registers@ == c0.registers@ && c1.values@ == c0.values@
+        &&& r1 == Frame { closing: None, ..r0 }
+        &&& if p is Some && p.unwrap().1 is Some {
+            let count = p.unwrap().1.unwrap();
+            if start + count <= r0.regs.len() {
+                returns(out, r0.regs@.subrange(start as int, start + count))
+            } else { out == Err::<Option<Step>, Error>(raw()) }
+        } else { out == Ok::<Option<Step>, Error>(None) }
+    }
+}
+
+// One normal-close step after the initiating CLOSE or RETURN. `slots`
+// projects the registered cells, and `handler` is the VM's lookup reply
+// for the popped value. `start` is the saved RETURN instruction's A.
+fn normal_close_step(r: &mut Frame, slots: &mut CloseStack, handler: Option<Value>,
+                     start: usize, mut scratch: Values) -> (out: Result<Option<Step>>)
+    requires old(slots).registers.len() == old(slots).values.len(),
+        old(r).closing matches Some((_, Some(n))) ==> scratch.len() == n,
+    ensures closing_step(*old(r), *final(r), *old(slots), *final(slots), handler, start, out),
+{
+    match advance_close(slots, &mut r.closing) {
+        CloseAction::Continue => Ok(None),
+        CloseAction::Call(cell) => Ok(Some(close_call(r, handler, live_result(&cell))?)),
+        CloseAction::Return(count) => {
+            assert(count == scratch.len());
+            if commit_return(start, r.regs.as_slice(), scratch.as_mut_slice()).is_none() {
+                return fail();
+            }
+            assert(scratch@ =~= r.regs@.subrange(start as int, start + count));
+            Ok(Some(Step::End(ByteExit::Return(scratch))))
+        },
+    }
+}
+
+fn closer_follow(r: &mut Frame, slots: &mut CloseStack, handler: Option<Value>, start: usize,
+                 scratch: Values, depth: &mut usize, pending: usize, charged: &mut bool)
+    -> (out: (Option<Follow<Error>>, Ghost<Result<Option<Step>>>))
+    requires old(slots).registers.len() == old(slots).values.len(),
+        old(r).closing matches Some((_, Some(n))) ==> scratch.len() == n,
+    ensures closing_step(*old(r), *final(r), *old(slots), *final(slots), handler, start, out.1@),
+        routed(out.1@, out.0, *old(depth), *final(depth), pending, *old(charged), *final(charged)),
+{
+    let step = normal_close_step(r, slots, handler, start, scratch);
+    let ghost result = step;
+    (follow_result(step, depth, pending, charged), Ghost(result))
+}
+
+fn closer_call_and_return(r: &mut Frame, slots: &mut CloseStack, handler: Option<Value>,
+                          start: usize, scratch: Values, values: Values)
+    -> (out: (Result<Option<Step>>, Option<Result<()>>, Ghost<Frame>))
+    requires old(slots).registers.len() == old(slots).values.len(),
+        old(r).closing matches Some((_, Some(n))) ==> scratch.len() == n,
+    ensures closing_step(*old(r), out.2@, *old(slots), *final(slots), handler, start, out.0),
+        answered(out.0, out.2@, *final(r), values@, out.1),
+        out.0 matches Ok(Some(Step::Call(..))) ==> *final(r) == (Frame {
+            suspension: Suspension { waiting: None, ..old(r).suspension }, ..*old(r)
+        }),
+{
+    let step = normal_close_step(r, slots, handler, start, scratch);
+    let ghost parked_frame = *r;
+    let returned = return_after_call(r, &step, values);
+    (step, returned, Ghost(parked_frame))
+}
+
 // A metamethod call followed by its returned values leaves the frame as
 // an immediate first value (or nil) would. CONCAT saves its window
 // before the call and the result destination belongs to that window.
@@ -2317,6 +2471,7 @@ spec fn step_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, name: Opcode, ins: Ins
         Opcode::Concat => silent && done && ((out is Ok) == (b >= 2))
             && r1 == if b >= 2 { Frame { concat: Some((ins.ra, (a + b) as usize)), ..r0 } } else { r0 },
         Opcode::Close => logged(v0, v1, Ev::Close(ins.ra)) && done && r1.regs == r0.regs && r1.pc == r0.pc
+            && r1.closing == (if v0.unit is Ok { Some((ins.ra, None)) } else { r0.closing })
             && (forall |i: int| a <= i < r0.regs.len() ==> #[trigger] r1.detached@.contains(i))
             && ((out is Ok) == (v0.unit is Ok)),
         Opcode::Tbc => logged(v0, v1, Ev::Track(ins.ra)) && r1 == r0 && out == match v0.unit {

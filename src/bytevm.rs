@@ -182,7 +182,7 @@ pub(crate) struct Frame {
     // A yielding __close may suspend either CLOSE or RETURN. The latter
     // keeps the original result count across all handler calls. The
     // final values are read back from the detached live registers.
-    closing: PendingClose,
+    pub(crate) closing: PendingClose,
     mark: Option<super::gc::Mark>,
     regs: Rc<Vec<Slot>>,
     #[cfg(all(feature = "c-host", target_os = "linux"))]
@@ -1306,6 +1306,11 @@ impl Lua {
     }
 
     #[cold]
+    pub(crate) fn missing_close_method() -> String {
+        "attempt to call a nil value (metamethod 'close')".into()
+    }
+
+    #[cold]
     pub(crate) fn pending_tail_close(&self) -> String {
         "tail call with a pending close".into()
     }
@@ -1598,11 +1603,7 @@ impl Lua {
                         locals.registers(&f, pc, &r.regs, extra, r.regs.len());
                     }
                     self.debug_state.byte_line(f.clone(), pc);
-                    let Some(handler) = self.close_metamethod(&value) else {
-                        r.closing = None;
-                        return Err("attempt to call a nil value (metamethod 'close')".into());
-                    };
-                    return Ok(close_call(r, handler, super::close_arguments(value, None)));
+                    return close_call(r, self.close_metamethod(&value), value);
                 }
                 CloseAction::Return(count) => {
                     let mut values = vec![Value::Nil; count];
