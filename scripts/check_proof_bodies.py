@@ -4496,10 +4496,11 @@ impl Sweeping for Lua {
                             .ok_or("missing close continuation")?;
                         return Err(message);
                     }"""
-        protect = """                    stack.push(Activation::Protected(
+        protect = """                    enter_protected(
+                        stack,
+                        &mut self.native_depth,
                         handler.map(ProtectedHandler::Value),
-                        None,
-                    ));
+                    );
                     self.debug_state.add_guards(1);
                     if let Some(error) = overflow {
                         // Recovery runs the installed handler. When the
@@ -4521,8 +4522,7 @@ impl Sweeping for Lua {
                         action = ByteExit::Return(vec![Value::Bool(false), bytes(error)]);
                         continue;
                     }"""
-        charge_protect = """                    self.native_depth += 1;
-                    if let Some(f) = &handler {
+        charge_protect = """                    if let Some(f) = &handler {
                         self.roots.value(f);
                     }"""
         full_protect = """                    if stack.len() == limit {
@@ -4531,6 +4531,7 @@ impl Sweeping for Lua {
                         } else {
                             STACK_OVERFLOW
                         };
+                        self.native_depth += 1;
                         self.debug_state.add_guards(1);
                         let error = match handler {
                             Some(handler) => self.with_overflow_stack(stack, |vm| {
@@ -4808,13 +4809,12 @@ impl ProtectedHandler {
                 or (bytevm + (ROOT / "src/kernels/dispatch.rs").read_text(encoding="utf8")).count('Some(("for iterator", "for iterator"));') != 1
                 or (bytevm + (ROOT / "src/kernels/dispatch.rs").read_text(encoding="utf8")).count("Step::Call(callee, argv, None)") != 2):
             raise ValueError("review named native dispatch entry and repayment")
-        if (rust.count("repay_boundary(") != 2
-                or rust.count("                                    stack.len(),\n"
-                              "                                    base,\n") != 1
+        if (rust.count("repay_boundary(") != 1
+                or rust.count("match leave_frame(stack, &mut self.native_depth, native_floor)") != 1
                 or rust.count("repay_boundary(&mut self.native_depth, native_floor, index, base);") != 1
                 or rust.count(run_stack) != 1):
             raise ValueError("review active versus suspended protection charges")
-        for call in ("protected_boundary(stack) else {",
+        for call in ("catching_boundary(stack, closing) else {",
                      "recovery_handler(&stack[index], resumed_error)",
                      "suspend_closer(stack, method, value, error, message)",
                      "resume_closer(stack, &mut self.pending_error, resumed_error)",
@@ -5207,13 +5207,10 @@ impl ProtectedHandler {
                         self.roots.slot(slot);
                     }
                     let charged = method.is_some();
-                    if charged {
-                        if super::native_call_full(self.native_depth, self.sync_dispatches) {
-                            return Err("C stack overflow".into());
-                        }
-                        self.native_depth += 1;
+                    if charged && super::native_call_full(self.native_depth, self.sync_dispatches) {
+                        return Err("C stack overflow".into());
                     }
-                    stack.push(Activation::Pairs(PairsSlots(bindings, charged)));
+                    enter_pairs(stack, &mut self.native_depth, PairsSlots(bindings, charged));
                     action = if let Some(method) = method {
                         ByteExit::TailCall(method, vec![value])
                     } else {
@@ -5221,9 +5218,9 @@ impl ProtectedHandler {
                     };
                     continue;
                 }"""
-        heap_pairs_return = """                        let _pairs = match stack.pop() {
+        heap_pairs_return = """                        let _pairs = match leave_frame(stack, &mut self.native_depth, native_floor)
+                        {
                             Some(Activation::Pairs(row)) => {
-                                repay_native(&mut self.native_depth, native_floor, row.1);
                                 values.resize(4, Value::Nil);
                                 Some(row)
                             }"""
@@ -7479,7 +7476,7 @@ let saved = if reader || library {
             }
             active
         });
-        Some(std::mem::replace(&mut self.close_handler, active))
+        Some(exchange(&mut self.close_handler, active))
     })
 } else {
     None
@@ -7548,7 +7545,7 @@ if let Some(previous) = saved {
         *resumed_error =
             self.close_handler.as_ref().is_some_and(|h| h.transformed);
     }
-    self.close_handler = previous;
+    exchange(&mut self.close_handler, previous);
 }
 if std::mem::take(&mut self.debug_state.native_yield) {"""
     if len(dispatcher) != 1 or dispatcher[0].count(indent(boundary, " " * 24)) != 1:

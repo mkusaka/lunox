@@ -2,6 +2,10 @@
 #[cfg(verus_keep_ghost)]
 use super::*;
 #[cfg(not(verus_keep_ghost))]
+use crate::kernels::accounting::repay_boundary;
+#[cfg(not(verus_keep_ghost))]
+use crate::kernels::protected::{protected_boundary, repay_native};
+#[cfg(not(verus_keep_ghost))]
 use crate::vm::Value;
 #[cfg(not(verus_keep_ghost))]
 use crate::vm::Values;
@@ -11,6 +15,10 @@ use crate::vm::bytevm::ByteExit;
 use crate::vm::bytevm::live_result;
 #[cfg(not(verus_keep_ghost))]
 use crate::vm::coroutine::Activation;
+#[cfg(not(verus_keep_ghost))]
+use crate::vm::coroutine::PairsSlots;
+#[cfg(not(verus_keep_ghost))]
+use crate::vm::coroutine::ProtectedHandler;
 #[cfg(not(verus_keep_ghost))]
 use crate::vm::coroutine::Stack;
 
@@ -197,4 +205,83 @@ pub(crate) fn protected_count(stack: &[Activation]) -> usize {
     #[cfg(verus_keep_ghost)]
     proof! { assert(stack@.take(i as int)=~=stack@); }
     count
+}
+
+// A pairs call parks its operands. Only a __pairs method takes a native level.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    requires *old(depth) < usize::MAX,
+    ensures final(stack)@ == old(stack)@.push(Activation::Pairs(row)),
+        *final(depth) == *old(depth) + if row.1 { 1int } else { 0 },
+))]
+pub(crate) fn enter_pairs(stack: &mut Stack, depth: &mut usize, row: PairsSlots) {
+    if row.1 {
+        *depth += 1;
+    }
+    stack.push(Activation::Pairs(row));
+}
+
+// pcall and xpcall take a native level for as long as their frame stays.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    requires *old(depth) < usize::MAX,
+    ensures final(stack)@ == old(stack)@.push(Activation::Protected(handler, None)),
+        *final(depth) == *old(depth) + 1,
+))]
+pub(crate) fn enter_protected(
+    stack: &mut Stack,
+    depth: &mut usize,
+    handler: Option<ProtectedHandler>,
+) {
+    *depth += 1;
+    stack.push(Activation::Protected(handler, None));
+}
+
+// Values returned to the frame on top, which has no code of its own left to
+// run: it leaves and gives back what it held.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires old(stack)@.len() > 0,
+    ensures out == Some(old(stack)@.last()), final(stack)@ == old(stack)@.drop_last(),
+        *final(depth) == left_depth(old(stack)@, *old(depth) as int, floor as int),
+))]
+pub(crate) fn leave_frame(
+    stack: &mut Stack,
+    depth: &mut usize,
+    floor: usize,
+) -> Option<Activation> {
+    let left = stack.pop();
+    match &left {
+        Some(Activation::Pairs(row)) => repay_native(depth, floor, row.1),
+        Some(Activation::Protected(_, base)) => repay_boundary(depth, floor, stack.len(), *base),
+        _ => {}
+    }
+    left
+}
+
+// An error stops at the innermost protected call. Closing the running
+// coroutine passes them all.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out == if closing_self { None } else { boundary(stack@, stack@.len()) },
+))]
+pub(crate) fn catching_boundary(
+    stack: &[Activation],
+    closing_self: bool,
+) -> Option<(usize, Option<usize>)> {
+    if closing_self {
+        return None;
+    }
+    protected_boundary(stack)
+}
+
+// Install a synchronous message handler, or put the previous one back.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out == *old(slot), *final(slot) == value,
+))]
+pub(crate) fn exchange<T>(slot: &mut T, value: T) -> T {
+    let mut other = value;
+    std::mem::swap(slot, &mut other);
+    other
 }

@@ -12,6 +12,7 @@ use crate::kernels::ordinary::{begin_close_error, finish_close_error, record_clo
 use crate::kernels::reachability::take_slot;
 pub(super) use crate::kernels::retry::{protected_native_error, reject_protected_overflow};
 use crate::kernels::selection::{select_offset, selector_prefix, vararg_count, vararg_space};
+use crate::kernels::transitions::exchange;
 use crate::ops::{binary, render, truth, unary};
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
@@ -3018,7 +3019,7 @@ impl Lua {
             active
         });
         // An inner pcall must mask an outer xpcall as well.
-        let previous = std::mem::replace(&mut self.close_handler, active);
+        let previous = exchange(&mut self.close_handler, active);
         // A protected Lua call consumes its arguments. xpcall's
         // retained slots are traced by DebugState::trace.
         // Direct host calls have no such native frame.
@@ -3039,7 +3040,7 @@ impl Lua {
         } else {
             self.call(first, arguments)
         };
-        let handler = std::mem::replace(&mut self.close_handler, previous);
+        let handler = exchange(&mut self.close_handler, previous);
         // The protected native frame is live until its message
         // handler finishes, including any recursive attempts.
         let result = match outcome {

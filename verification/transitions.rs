@@ -73,14 +73,14 @@ impl Frame {
 }
 
 // Bindings, then whether the frame holds a native level.
-struct Pairs((), bool);
+struct PairsSlots((), bool);
 struct Substitution { charged: bool }
 struct ApiContinuation { close:Vec<Slot> }
 enum ProtectedHandler { Value(Value), Slot(Slot) }
 
 // Every variant of the runtime's Activation.
 enum Activation {
-    Pairs(Pairs),
+    Pairs(PairsSlots),
     Substitution(Substitution),
     Forward,
     Lua(Frame),
@@ -411,6 +411,26 @@ spec fn repaid(depth: int, floor: int, charged: bool) -> int {
 spec fn lowered(depth: int, floor: int, n: int) -> int {
     if depth - n >= floor { depth - n } else { floor }
 }
+// The depth after the frame on top returned. A host boundary above other
+// frames holds no level.
+spec fn left_depth(s: Seq<Activation>, depth: int, floor: int) -> int {
+    match s.last() {
+        Activation::Pairs(row) => repaid(depth, floor, row.1),
+        Activation::Protected(_, base) => repaid(depth, floor, s.len() == 1 || base.is_none()),
+        _ => depth,
+    }
+}
+
+// Installing a handler and putting the previous one back leaves the slot as
+// it was, whatever the protected call wrote to it.
+fn exchange_round_trip(slot: &mut Option<u64>, active: Option<u64>, written: Option<u64>)
+    ensures *final(slot) == *old(slot),
+{
+    let previous = exchange(slot, active);
+    *slot = written;
+    exchange(slot, previous);
+}
+
 spec fn levels(s: Seq<Activation>) -> nat
     decreases s.len(),
 {
