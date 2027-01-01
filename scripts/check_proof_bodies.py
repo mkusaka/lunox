@@ -746,7 +746,7 @@ def check(module, model, name):
                 or host.count(finish_return) != 1 or host.index(hold_return) >= host.index(finish_return)
                 or api.count("Self::finish_held(lua)?;") != 1
                 or host.count(bare) != 1 or api.count(resume) != 1
-                or rust.count(".unwind(self, Err(message))") != 1
+                or rust.count(".unwind(vm, Err(message))") != 1
                 or api.count("lua.host_release_frame()?;") != 2
                 or host.count("send(Reply::ReleaseFrame, self.threads.current as i64, &[])") != 1):
             raise ValueError("review resumed callback errors and implicit close ownership")
@@ -2380,20 +2380,7 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
                 or (ROOT / "src/host_api.rs").read_text(encoding="utf8").count(resumed_host_row) != 1
                 or api.count(bare_resume_return) != 1 or api.count(pending_return) != 1):
             raise ValueError("review suspended C caller stack projection")
-        parent_depth = """        let original = self.debug_state.stack.len();
-        let handler = match handler_slot {
-            Some(cell) => Some(ProtectedHandler::Slot(cell)),
-            None => handler.map(ProtectedHandler::Value),
-        };
-        // Without a recovery point lua_callk has no boundary to return to.
-        // Its callee stays on the failed thread.
-        let open = !protected && self.unrecoverable();
-        let mut frames = vec![if open {
-            Activation::Call(original)
-        } else {
-            Activation::Protected(handler, Some(original))
-        }];
-        let depth = self.threads.yield_depth.replace(self.depth + 1);
+        parent_depth = """        let depth = self.threads.yield_depth.replace(self.depth + 1);
         self.native_depth += usize::from(open);
         let action = ByteExit::TailCall(target, args);
         let result = self.run_protected_stack(&mut frames, action);
@@ -4237,8 +4224,8 @@ impl Sweeping for Lua {
         finish_close = """    fn finish_close(
         &mut self,
         mut stack: Stack,
-        mut outcome: Result<()>,
-        mut interrupted: Option<bool>,
+        outcome: Result<()>,
+        interrupted: Option<bool>,
     ) -> Result<(Result<()>, bool)> {
         self.detach_failed_region(&mut stack, 0);
         self.threads.self_close = None;
@@ -4258,46 +4245,7 @@ impl Sweeping for Lua {
             let slots = base.into_iter().map(|value| Slot::new(value.into()));
             stack.insert(0, Activation::Closers(slots.collect(), false));
         }
-        let outer = self.threads.resetting.replace(self.threads.current);
-        while let Some(step) = unwind_step(&mut stack, 0) {
-            let failed = outcome.is_err();
-            outcome = match step {
-                // The call of the close method is itself a native level.
-                Unwound::Closer(value) => {
-                    match super::protected_native_error(self.native_depth - 1, self.sync_dispatches)
-                    {
-                        Some(error) => {
-                            self.pending_error = None;
-                            Err(error.into())
-                        }
-                        None => self.unwind(vec![value], outcome),
-                    }
-                }
-                Unwound::Frame(Activation::Api(frame)) => {
-                    self.threads.reset_list = true;
-                    let closed = frame.close(self, outcome);
-                    self.threads.reset_list = false;
-                    closed
-                }
-                Unwound::Frame(Activation::Lua(frame)) => frame.close(self, outcome),
-                Unwound::Frame(_) => continue,
-            };
-            if self.threads.closing_self() {
-                self.threads.self_close = None;
-                self.native_depth = self.threads.self_close_depth + 1;
-                self.sync_dispatches = 0;
-                self.pending_error = None;
-                interrupted.get_or_insert(failed);
-                outcome = Ok(());
-                let mut frames = std::mem::take(&mut self.threads.unwound);
-                self.activate_stack(&mut frames);
-                self.detach_failed_region(&mut frames, 0);
-                rejoin_unwound(&mut stack, frames);
-            }
-        }
-        self.threads.resetting = outer;
-        Ok((outcome, interrupted == Some(true)))
-    }"""
+        let outer = self.threads.resetting.replace(self.threads.current);"""
         require_box = """            if frame.promoted {
                 return self.unwind(vec![frame.marker], result);
             }"""
@@ -4348,7 +4296,7 @@ impl Sweeping for Lua {
     if name == "close_metamethod":
         coroutine = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
         meta = (ROOT / "src/meta.rs").read_text(encoding="utf8")
-        if (coroutine.count('let method = self.metamethod(&value, "__close");') != 1
+        if (coroutine.count('let method = vm.metamethod(&value, "__close");') != 1
                 # linked_bootstrap also checks the entire method and excludes
                 # __close from the initial string metatable's event set.
                 or meta.count('let mt = self.raw_metatable(v)?;') != 1
@@ -4419,12 +4367,8 @@ impl Sweeping for Lua {
         recover = """            if coroutine_resume {
                 rebase_pairs(stack, &mut self.native_depth, native_floor);
             }"""
-        closer = """                        if coroutine_resume {
-                            self.native_depth += 1;
-                        }
-                        action = suspend_closer(stack, method, value, error, message);"""
-        if (any(rust.count(piece) != 1 for piece in (handler, recover, closer))
-                or not rust.index(handler) < rust.index(recover) < rust.index(closer)):
+        if (any(rust.count(piece) != 1 for piece in (handler, recover))
+                or not rust.index(handler) < rust.index(recover)):
             raise ValueError("review message handler and coroutine recovery depth")
         exit_states = (
             "let outcome = match outcome {",
@@ -4468,28 +4412,7 @@ impl Sweeping for Lua {
         };
         // Without a recovery point lua_callk has no boundary to return to.
         // Its callee stays on the failed thread.
-        let open = !protected && self.unrecoverable();
-        let mut frames = vec![if open {
-            Activation::Call(original)
-        } else {
-            Activation::Protected(handler, Some(original))
-        }];
-        let depth = self.threads.yield_depth.replace(self.depth + 1);
-        self.native_depth += usize::from(open);
-        let action = ByteExit::TailCall(target, args);
-        let result = self.run_protected_stack(&mut frames, action);
-        self.native_depth -= usize::from(open);
-        self.threads.yield_depth = depth;
-        match result {
-            Ok(Stop::Yield(values)) => {
-                // The temporary boundary only services the original
-                // synchronous request. After a yield, only pcallk catches.
-                if !protected {
-                    frames[0] = Activation::Call(original);
-                }
-                self.threads.peer_callee = frames;
-                Ok((true, values))
-            }"""
+        let open = !protected && self.unrecoverable();"""
         peer_request = """        let ((paused, mut values), prefix) = result?;
         if paused {
             let slots = std::mem::replace(s, ApiStack::new(&[], vec![])?);
@@ -4534,9 +4457,8 @@ impl Sweeping for Lua {
                             handler.is_some(),
                             self.threads.yield_depth == Some(self.depth + 1),
                         )
-                    {
-                        stack.push(Activation::Forward);
-                        action = ByteExit::Return(vec![Value::Bool(false), bytes(error)]);
+                    {"""
+        forward_error = """                        action = ByteExit::Return(vec![Value::Bool(false), bytes(error)]);
                         continue;
                     }"""
         charge_protect = """                    if let Some(f) = &handler {
@@ -4574,7 +4496,8 @@ impl Sweeping for Lua {
             self.debug_state.drop_guard();
             repay_boundary(&mut self.native_depth, native_floor, index, base);"""
         admission_steps = (
-            protect_admission, charge_protect, full_protect, protect, handler, recover, caught_protect,
+            protect_admission, forward_error, charge_protect, full_protect, protect, handler, recover,
+            caught_protect,
         )
         if (any(rust.count(step) != 1 for step in admission_steps)
                 or [rust.index(step) for step in admission_steps]
@@ -4816,7 +4739,6 @@ impl ProtectedHandler {
             raise ValueError("review active versus suspended protection charges")
         for call in ("catching_boundary(stack, closing) else {",
                      "recovery_handler(&stack[index], resumed_error)",
-                     "suspend_closer(stack, method, value, error, message)",
                      "resume_closer(stack, &mut self.pending_error, resumed_error)",
                      "self.host_allocation_error(e)"):
             if call not in rust:
@@ -5240,12 +5162,7 @@ impl ProtectedHandler {
                                     let frame = self.debug_state.locals.last_mut().unwrap();
                                     Rc::make_mut(&mut frame.bindings).truncate(prefix);
                                     values = self.iterator_result(index, super::at(&values, 0));
-                                    self.roots.restore(mark);
-                                } else {
-                                    values.resize(4, Value::Nil);
-                                }
-                                Some(row)
-                            }"""
+                                    self.roots.restore(mark);"""
         heap_pairs_recover = """            if coroutine_resume {
                 rebase_pairs(stack, &mut self.native_depth, native_floor);
             } else {
@@ -6687,65 +6604,7 @@ fn publish_integer(cell: &Slot, value: i64) {
                 if let Value::Function(f) = result {
                     self.register_wrapper(f, id)?;
                 }
-                self.threads.states.insert(id, State::New(target));"""
-        accepted = """        if accepted == 0 {
-            let message = Rc::new(b"not enough memory".to_vec());
-            self.mark_allocation_error(&message);
-            return self.raise(Bytes(message)).map(|_| ());
-        }
-        self.peer.as_mut().unwrap().thread_handles.insert(id);"""
-        refused = """        let wire = peer.identity(object)?;
-        if !Self::host_approve(status, wire, layout)? {
-            peer.identities.remove(&object);
-            return self.host_quota_error();
-        }"""
-        cleanup = """            let handles = &mut peer.thread_handles;
-            let dead = handles.extract_if(|id| !self.threads.has_thread(*id));
-            for id in dead {
-                peer.closing.remove(&id);
-                peer.stack_bytes.remove(&id);
-                send(Reply::ReleaseThread, id as i64, &[])?;
-            }"""
-        if (threads.count(registration) != 1 or threads.count("id == 0 || self.states.contains_key(&id)") != 1
-                or rust.count(accepted) != 1 or rust.count(refused) != 1 or rust.count(cleanup) != 1):
-            raise ValueError("review wrapper constructor order, refusal and child handle drain")
-        threads = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
-        registration = """                if self.peer.is_some() {
-                    self.host_register_thread(id)?;
-                }
-                if let Value::Function(f) = result {
-                    self.register_wrapper(f, id)?;
-                }
-                self.threads.states.insert(id, State::New(target));"""
-        accepted = """        if accepted == 0 {
-            let message = Rc::new(b"not enough memory".to_vec());
-            self.mark_allocation_error(&message);
-            return self.raise(Bytes(message)).map(|_| ());
-        }
-        self.peer.as_mut().unwrap().thread_handles.insert(id);"""
-        refused = """        let wire = peer.identity(object)?;
-        if !Self::host_approve(status, wire, layout)? {
-            peer.identities.remove(&object);
-            return self.host_quota_error();
-        }"""
-        cleanup = """            let handles = &mut peer.thread_handles;
-            let dead = handles.extract_if(|id| !self.threads.has_thread(*id));
-            for id in dead {
-                peer.closing.remove(&id);
-                peer.stack_bytes.remove(&id);
-                send(Reply::ReleaseThread, id as i64, &[])?;
-            }"""
-        if (threads.count(registration) != 1 or threads.count("id == 0 || self.states.contains_key(&id)") != 1
-                or rust.count(accepted) != 1 or rust.count(refused) != 1 or rust.count(cleanup) != 1):
-            raise ValueError("review wrapper constructor order, refusal and child handle drain")
-        threads = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
-        registration = """                if self.peer.is_some() {
-                    self.host_register_thread(id)?;
-                }
-                if let Value::Function(f) = result {
-                    self.register_wrapper(f, id)?;
-                }
-                self.threads.states.insert(id, State::New(target));"""
+                store_state(&mut self.threads.states, id, State::New(target));"""
         accepted = """        if accepted == 0 {
             let message = Rc::new(b"not enough memory".to_vec());
             self.mark_allocation_error(&message);
@@ -7620,6 +7479,7 @@ def check_handler_frames():
         ("coroutine", "heap_marker_fresh_spare"),
         ("coroutine", "heap_marker_accept"),
         ("coroutine", "heap_marker_named_step"),
+        ("coroutine", "heap_overflow_diagnostic"),
         ("coroutine", "heap_marker_repay_recovery"),
         ("coroutine", "heap_marker_sync_floor"),
         ("coroutine", "heap_hook_entry_guard"),

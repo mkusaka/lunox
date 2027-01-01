@@ -5,7 +5,7 @@
 #![feature(proc_macro_hygiene)]
 use std::collections::HashMap;
 use vstd::prelude::*;
-use vstd::std_specs::hash::{group_hash_axioms, hash_map_inv};
+use vstd::std_specs::hash::{builds_valid_hashers, group_hash_axioms, hash_map_inv};
 
 #[path = "../src/kernels/transitions.rs"]
 mod kernels;
@@ -39,8 +39,23 @@ use accounting::*;
 mod handlers;
 use handlers::{native_call_error_at, native_call_full};
 
+mod closing;
+use closing::{Closing, close_each};
+
 verus! {
 const NATIVE_LIMIT: usize = 200;
+
+spec fn resume_error(id: usize, current: usize, remote: bool, state: Option<&State>,
+    counted: bool, native: usize) -> Option<&'static str>
+{
+    if (id == 0 && !remote) || (state matches Some(s) && *s is Active) {
+        Some("cannot resume non-suspended coroutine")
+    } else if !remote && (id == current || !(state matches Some(s) && (*s is New || *s is Suspended))) {
+        Some("cannot resume dead coroutine")
+    } else if counted && native >= 200 {
+        Some("C stack overflow")
+    } else { None }
+}
 
 // Only native_call_full of that file matters here.
 spec fn library_heap_admitted(library: usize, protected: usize, active: bool) -> bool {
@@ -60,7 +75,7 @@ mod progress;
 
 verus! {
 #[derive(Clone,Copy,PartialEq,Eq,Structural)]
-enum Value { Nil, Token(u64) }
+enum Value { Nil, Token(u64), Bool(bool) }
 type Values=Vec<Value>;
 
 struct Slot(Value);
@@ -132,7 +147,8 @@ type CallName = Option<u8>;
 enum Step { HookYield, Call(Value,Values,CallName), End(ByteExit) }
 
 spec fn token(v:Value) -> nat {
-    match v {Value::Nil => 0,Value::Token(n) => n as nat+1}
+    match v { Value::Nil => 0, Value::Token(n) => n as nat + 1,
+        Value::Bool(b) => u64::MAX as nat + if b { 2nat } else { 3nat } }
 }
 
 spec fn tokens(slots:Seq<Slot>) -> Seq<nat> {
@@ -992,53 +1008,77 @@ proof fn take_good(depth: int, floor: int, sync: int, s: Seq<Activation>, t: Seq
     assert(h.ran.take(g.ran.len() as int) =~= g.ran);
 }
 
-// Running a popped API list, last first. vm.unwind takes it with
-// next_back, whose order is the standard library's.
+struct ListTrace(Ghost<Seq<nat>>);
+
+impl Closing<Slot> for ListTrace {
+    type Id = nat;
+    closed spec fn id(slot: Slot) -> nat { token(slot.0) }
+    open spec fn can_stop() -> bool { false }
+    closed spec fn ran(&self) -> Seq<nat> { self.0@ }
+    open spec fn kept(&self) -> Seq<nat> { Seq::empty() }
+    fn keeps_rest(&mut self) -> bool { false }
+    fn exits(&mut self) -> bool { false }
+    fn prepare(&mut self) {}
+    fn leaves_rest(&mut self) -> bool { false }
+    fn failed(&self) -> bool { false }
+    fn retain(&mut self, rest: Vec<Slot>) {}
+    fn detach(&mut self, rest: &mut Vec<Slot>) {}
+    fn call(&mut self, target: Slot) { self.0 = Ghost(self.0@.push(token(target.0))); }
+}
+
+proof fn list_log(list: Seq<nat>, below: Seq<nat>, g: Log) -> (h: Log)
+    requires counted(below + list, g.ran, g.made),
+    ensures h == (Log { ran: g.ran + list.reverse(), ..g }), counted(below, h.ran, g.made),
+        newest_first(g, h, below), drawn(g, h, below + list),
+    decreases list.len(),
+{
+    let p = below + list;
+    assert(g.ran.take(g.ran.len() as int) =~= g.ran);
+    if list.len() == 0 {
+        assert(p =~= below && g.ran + list.reverse() =~= g.ran);
+        return g;
+    }
+    let q = below + list.drop_last();
+    assert(p.drop_last() =~= q);
+    assert(p.take(q.len() as int) =~= q);
+    run_one(p, g.ran, g.made);
+    let k = Log { ran: g.ran.push(p.last()), ..g };
+    assert(k.ran.take(g.ran.len() as int) =~= g.ran);
+    assert(p.contains(p.last()));
+    assert(drawn(g, k, p));
+    assert forall|i: int| 0 <= i < q.len() implies q[i] < k.ran.last() && 0 <= #[trigger] q[i] by {
+        assert(q[i] == p[i]);
+    }
+    assert(newest_first(g, k, q));
+    let h = list_log(list.drop_last(), below, k);
+    assert(q.take(below.len() as int) =~= below);
+    extend_newest(g, k, h, q, below);
+    drawn_more(g, k, h, p, q);
+    assert(list.reverse() =~= seq![p.last()] + list.drop_last().reverse());
+    assert(k.ran =~= g.ran + seq![p.last()]);
+    assert(h.ran =~= g.ran + list.reverse());
+    h
+}
+
+// A popped API list goes through the same loop as vm.unwind. This trace
+// supplies outcomes which do not retain the rest or exit the state.
 fn run_list(list: Vec<Slot>, Ghost(below): Ghost<Seq<nat>>, Ghost(g): Ghost<Log>) -> (out: Ghost<Log>)
     requires counted(below + tokens(list@), g.ran, g.made),
     ensures out@ == (Log { ran: out@.ran, ..g }), counted(below, out@.ran, g.made),
         newest_first(g, out@, below), drawn(g, out@, below + tokens(list@)),
 {
-    let mut list = list;
-    let ghost mut h = g;
-    let ghost old_list = list@;
-    assert(tokens(old_list).take(list.len() as int) =~= tokens(old_list));
-    assert(g.ran.take(g.ran.len() as int) =~= g.ran);
-    while list.len() > 0
-        invariant h == (Log { ran: h.ran, ..g }), counted(below + tokens(list@), h.ran, g.made),
-            newest_first(g, h, below + tokens(list@)), drawn(g, h, below + tokens(old_list)),
-            tokens(list@).len() <= tokens(old_list).len(), tokens(list@) == tokens(old_list).take(list.len() as int),
-        decreases list.len(),
-    {
-        let ghost p = below + tokens(list@);
-        let ghost before = h.ran;
-        list.pop();
-        proof {
-            run_one(p, before, g.made);
-            assert(p.drop_last() =~= below + tokens(list@));
-            h = Log { ran: before.push(p.last()), ..h };
-            assert(tokens(list@) =~= tokens(old_list).take(list.len() as int));
-            let all = below + tokens(old_list);
-            assert(all[below.len() + list.len() as int] == p.last());
-            assert(all.contains(p.last()));
-            assert forall|j: int| g.ran.len() <= j < h.ran.len() implies all.contains(#[trigger] h.ran[j]) by {
-                if j < before.len() { assert(h.ran[j] == before[j]); }
-            }
-            assert(h.ran.take(g.ran.len() as int) =~= g.ran);
-            let q = below + tokens(list@);
-            assert forall|j: int, k: int| g.ran.len() <= j < k < h.ran.len() implies h.ran[k] < h.ran[j] by {
-                if k == before.len() {
-                    assert(p[p.len() - 1] < before[j]);
-                }
-            }
-            assert forall|j: int, i: int| g.ran.len() <= j < h.ran.len() && 0 <= i < q.len()
-                implies q[i] < #[trigger] h.ran[j] && 0 <= #[trigger] q[i] by {
-                assert(q[i] == p[i]);
-                if j < before.len() { assert(p[i] < before[j]); }
-            }
-        }
+    let ghost slots = list@;
+    let mut effects = ListTrace(Ghost(g.ran));
+    let stopped = close_each(&mut effects, list);
+    let ghost ids = tokens(slots);
+    proof {
+        assert(stopped is Done);
+        assert(closing::ids::<Slot, ListTrace>(slots) =~= ids);
+        assert(ids.skip(0) =~= ids);
+        assert(closing::newest_first(ids) =~= ids.reverse());
     }
-    assert(below + tokens(list@) =~= below);
+    let ghost h = list_log(ids, below, g);
+    assert(effects.0@ == h.ran);
     Ghost(h)
 }
 
@@ -1089,6 +1129,21 @@ fn resume_here(stack: &mut Stack, depth: &mut usize, floor: usize, Ghost(sync): 
             implies sum(h.fresh.take(i + 1)) == 0 by {}
     }
     Ghost(h)
+}
+
+// Publish a suspension before obtaining the very same frames on resume.
+fn yield_again(stack: &mut Stack, depth: &mut usize, floor: usize, values: Values,
+    Ghost(sync): Ghost<int>, Ghost(g): Ghost<Log>, Ghost(coroutine): Ghost<bool>) -> (out: Ghost<Log>)
+    requires good(*old(depth) as int, floor as int, sync, old(stack)@, g, coroutine),
+    ensures good(*final(depth) as int, floor as int, sync, final(stack)@, out@, coroutine),
+        *final(depth) == floor, final(stack)@.len() == old(stack)@.len(), out@ == resumed(g),
+{
+    let mut parked = Vec::new();
+    std::mem::swap(stack, &mut parked);
+    let (mut state, _) = publish(parked, Ok((values, true)));
+    let (mut restored, _) = begin_resume(&mut state, Vec::new()).unwrap();
+    std::mem::swap(stack, &mut restored);
+    resume_here(stack, depth, floor, Ghost(sync), Ghost(g), Ghost(coroutine))
 }
 
 proof fn same_pending(s: Seq<Activation>, t: Seq<Activation>)
@@ -1365,60 +1420,79 @@ fn settle(stack: &mut Stack, depth: &mut usize, floor: usize, sync: &mut usize, 
     }
 }
 
-// The frames above the catching call, one registration or frame a step, until
-// a close method has to run.
-#[verifier::spinoff_prover]
-#[verifier::rlimit(60)]
-fn unwind_above(stack: &mut Stack, depth: &mut usize, floor: usize, Ghost(sync): Ghost<int>,
-    index: usize, method: Option<Value>, error: Value, message: String, coroutine: bool,
-    Ghost(g): Ghost<Log>) -> (out: (bool, Ghost<Log>))
-    requires good(*old(depth) as int, floor as int, sync, old(stack)@, g, coroutine),
-        index < old(stack)@.len() < usize::MAX, floor < usize::MAX,
-        old(stack)@[index as int] is Protected,
-        forall|j: int| index < j < old(stack)@.len() ==> !(#[trigger] old(stack)@[j] is Protected),
-        forall|j: int| index < j < old(stack)@.len() ==> #[trigger] g.fresh[j] == 0,
-        coroutine ==> *old(depth) == floor,
-    ensures
-        good(*final(depth) as int, floor as int, sync, final(stack)@, out.1@, coroutine),
-        newest_first(g, out.1@, pending(final(stack)@)),
-        drawn(g, out.1@, pending(old(stack)@)),
-        out.0 ==> final(stack)@.len() > 0 && final(stack)@.last() is Closing,
-        !out.0 ==> {
-            &&& final(stack)@ == old(stack)@.take(index + 1)
-            &&& out.1@.fresh.take(index + 1) == g.fresh.take(index + 1)
-            &&& out.1@.began.take(index + 1) == g.began.take(index + 1)
-            &&& out.1@.run == g.run
-            &&& coroutine ==> *final(depth) == floor
-        },
-{
-    let ghost i = index as int;
-    let ghost whole = stack@;
-    let ghost mut h = g;
-    assert(g.ran.take(g.ran.len() as int) =~= g.ran);
-    loop
-        invariant
-            index < stack@.len() <= whole.len(), index == i, whole.len() < usize::MAX, floor < usize::MAX,
-            whole == old(stack)@, stack@ == whole.take(stack@.len() as int), whole[i] is Protected,
-            forall|j: int| i < j < whole.len() ==> !(#[trigger] whole[j] is Protected),
-            forall|j: int| i < j < stack@.len() ==> #[trigger] h.fresh[j] == 0,
-            h.fresh.take(i + 1) == g.fresh.take(i + 1), h.began.take(i + 1) == g.began.take(i + 1),
-            h.run == g.run, coroutine ==> *depth == floor,
-            good(*depth as int, floor as int, sync, stack@, h, coroutine),
-            newest_first(g, h, pending(stack@)), drawn(g, h, pending(whole)),
-            pending(stack@).len() <= pending(whole).len(),
-            pending(whole).take(pending(stack@).len() as int) == pending(stack@),
-        decreases stack@.len(), pending(stack@).len(),
-    {
-        let ghost before = stack@;
-        let ghost was = h;
-        let Some(step) = unwind_step(stack, index + 1) else {
-            proof { assert(stack@ =~= whole.take(i + 1)); }
-            return (false, Ghost(h));
+pub(crate) trait RecoveryClosing<T>: Sized {
+    type Context;
+    spec fn context(&self) -> Self::Context;
+    spec fn ready(&self, stack: Seq<Activation>, limit: usize) -> bool;
+    spec fn stopped(&self, stack: Seq<Activation>, stop: T) -> bool;
+
+    fn recovery_step(&mut self, stack: &mut Stack, step: Unwound, message: String,
+        point: Ghost<(Seq<Activation>, usize)>) -> (out: Result<String, T>)
+        requires old(self).ready(point@.0, point@.1), point@.0.len() > point@.1,
+            unwound(point@.0, old(stack)@, step),
+        ensures final(self).context() == old(self).context(), match out {
+            Ok(_) => final(self).ready(final(stack)@, point@.1) && final(stack)@.len() < point@.0.len(),
+            Err(stop) => final(self).stopped(final(stack)@, stop),
         };
+}
+
+struct RecoverTrace {
+    method: Option<Value>,
+    error: Value,
+    depth: usize,
+    floor: usize,
+    pending: usize,
+    coroutine: bool,
+    history: Ghost<(Seq<Activation>, Log)>,
+    log: Ghost<Log>,
+}
+
+impl RecoveryClosing<()> for RecoverTrace {
+    type Context = (usize, usize, bool, Seq<Activation>, Log);
+    spec fn context(&self) -> Self::Context {
+        (self.floor, self.pending, self.coroutine, self.history@.0, self.history@.1)
+    }
+    spec fn ready(&self, stack: Seq<Activation>, limit: usize) -> bool {
+        let (whole, g) = self.history@;
+        let h = self.log@;
+        &&& 0 < limit <= stack.len() <= whole.len() < usize::MAX && self.floor < usize::MAX
+        &&& stack == whole.take(stack.len() as int) && whole[limit - 1] is Protected
+        &&& forall|j: int| limit <= j < whole.len() ==> !(#[trigger] whole[j] is Protected)
+        &&& forall|j: int| limit <= j < stack.len() ==> #[trigger] h.fresh[j] == 0
+        &&& h.fresh.take(limit as int) == g.fresh.take(limit as int)
+        &&& h.began.take(limit as int) == g.began.take(limit as int)
+        &&& h.run == g.run && (self.coroutine ==> self.depth == self.floor)
+        &&& good(self.depth as int, self.floor as int, self.pending as int, stack, h, self.coroutine)
+        &&& newest_first(g, h, pending(stack)) && drawn(g, h, pending(whole))
+        &&& pending(stack).len() <= pending(whole).len()
+        &&& pending(whole).take(pending(stack).len() as int) == pending(stack)
+    }
+    spec fn stopped(&self, stack: Seq<Activation>, stop: ()) -> bool {
+        let (whole, g) = self.history@;
+        let h = self.log@;
+        &&& good(self.depth as int, self.floor as int, self.pending as int, stack, h, self.coroutine)
+        &&& newest_first(g, h, pending(stack)) && drawn(g, h, pending(whole))
+        &&& stack.len() > 0 && stack.last() is Closing
+    }
+
+    #[verifier::spinoff_prover]
+    #[verifier::rlimit(60)]
+    fn recovery_step(&mut self, stack: &mut Stack, step: Unwound, message: String,
+        Ghost(point): Ghost<(Seq<Activation>, usize)>) -> Result<String, ()>
+    {
+        let ghost (before, limit) = point;
+        let ghost i = limit as int - 1;
+        let ghost (whole, g) = self.history@;
+        let ghost was = self.log@;
+        let ghost mut h = was;
+        let depth = self.depth;
+        let floor = self.floor;
+        let ghost sync = self.pending as int;
+        let coroutine = self.coroutine;
         match step {
             Unwound::Closer(value) => {
                 proof {
-                    take_good(*depth as int, floor as int, sync, before, stack@, was, coroutine);
+                    take_good(depth as int, floor as int, sync, before, stack@, was, coroutine);
                     h = Log { ran: was.ran.push(registered(before.last()).last()), ..was };
                     assert(pending(before).last() == h.ran.last());
                     assert(pending(before).contains(pending(before).last()));
@@ -1428,26 +1502,25 @@ fn unwind_above(stack: &mut Stack, depth: &mut usize, floor: usize, Ghost(sync):
                     drawn_more(g, was, h, pending(whole), pending(before));
                 }
                 let ghost s = stack@;
-                suspend_closer(stack, method, value, error, message);
-                if coroutine {
-                    *depth += 1;
-                }
+                let (_action, _refusal) = recover_closer(stack, &mut self.depth, self.pending, coroutine,
+                    self.method, value, (self.error, message));
                 let ghost took: nat = if coroutine { 1 } else { 0 };
                 proof {
                     let closing = stack@.last();
                     assert(closing is Closing && stack@ == s.push(closing));
-                    push_good((*depth - took) as int, floor as int, sync, s, h, coroutine, closing, took);
+                    push_good(depth as int, floor as int, sync, s, h, coroutine, closing, took);
                     pending_push(s, closing);
                     assert(pending(stack@) =~= pending(s));
                     h = entered(h, took);
                 }
-                return (true, Ghost(h));
+                self.log = Ghost(h);
+                return Err(());
             }
             Unwound::Frame(Activation::Api(frame)) => {
                 proof {
                     assert(before.len() - 1 > i);
                     assert(was.fresh.last() == 0);
-                    pop_good(*depth as int, floor as int, sync, before, was, coroutine);
+                    pop_good(depth as int, floor as int, sync, before, was, coroutine);
                     assert(pending(before) =~= pending(stack@) + tokens(frame.close@));
                 }
                 let Ghost(next) = run_list(frame.close, Ghost(pending(stack@)), Ghost(exited(was)));
@@ -1463,7 +1536,7 @@ fn unwind_above(stack: &mut Stack, depth: &mut usize, floor: usize, Ghost(sync):
                     assert(before.len() - 1 > i);
                     assert(registered(before.last()).len() == 0);
                     assert(was.fresh.last() == 0);
-                    pop_good(*depth as int, floor as int, sync, before, was, coroutine);
+                    pop_good(depth as int, floor as int, sync, before, was, coroutine);
                     h = exited(was);
                     assert(pending(stack@) =~= pending(before));
                     assert(pending(before).take(pending(stack@).len() as int) =~= pending(stack@));
@@ -1476,7 +1549,45 @@ fn unwind_above(stack: &mut Stack, depth: &mut usize, floor: usize, Ghost(sync):
             assert(h.began.take(i + 1) =~= was.began.take(i + 1));
             prefix_of(pending(whole), pending(before), pending(stack@));
         }
+        self.log = Ghost(h);
+        Ok(message)
     }
+}
+
+// The frames above the catching call, one registration or frame a step, until
+// a close method has to run.
+fn unwind_above(stack: &mut Stack, depth: &mut usize, floor: usize, pending_depth: usize,
+    index: usize, method: Option<Value>, error: Value, message: String, coroutine: bool,
+    Ghost(g): Ghost<Log>) -> (out: (bool, Ghost<Log>))
+    requires good(*old(depth) as int, floor as int, pending_depth as int, old(stack)@, g, coroutine),
+        index < old(stack)@.len() < usize::MAX, floor < usize::MAX,
+        old(stack)@[index as int] is Protected,
+        forall|j: int| index < j < old(stack)@.len() ==> !(#[trigger] old(stack)@[j] is Protected),
+        forall|j: int| index < j < old(stack)@.len() ==> #[trigger] g.fresh[j] == 0,
+        coroutine ==> *old(depth) == floor,
+    ensures
+        good(*final(depth) as int, floor as int, pending_depth as int, final(stack)@, out.1@, coroutine),
+        newest_first(g, out.1@, pending(final(stack)@)),
+        drawn(g, out.1@, pending(old(stack)@)),
+        out.0 ==> final(stack)@.len() > 0 && final(stack)@.last() is Closing,
+        !out.0 ==> {
+            &&& final(stack)@ == old(stack)@.take(index + 1)
+            &&& out.1@.fresh.take(index + 1) == g.fresh.take(index + 1)
+            &&& out.1@.began.take(index + 1) == g.began.take(index + 1)
+            &&& out.1@.run == g.run
+            &&& coroutine ==> *final(depth) == floor
+        },
+{
+    proof {
+        assert(g.ran.take(g.ran.len() as int) =~= g.ran);
+        assert(stack@.take(stack@.len() as int) =~= stack@);
+        assert(pending(stack@).take(pending(stack@).len() as int) =~= pending(stack@));
+    }
+    let mut effects = RecoverTrace { method, error, depth: *depth, floor, pending: pending_depth,
+        coroutine, history: Ghost((stack@, g)), log: Ghost(g) };
+    let out = recover_frames(stack, &mut effects, index + 1, message);
+    *depth = effects.depth;
+    (out.is_err(), effects.log)
 }
 
 proof fn prefix_of(p: Seq<nat>, q: Seq<nat>, r: Seq<nat>)
@@ -1546,7 +1657,7 @@ fn raise(stack: &mut Stack, depth: &mut usize, floor: usize, sync: &mut usize, m
     let ghost settled = stack@;
     assert(k.ran.take(k.ran.len() as int) =~= k.ran);
     proof { assert(settled[i] is Protected); }
-    let (suspended, Ghost(h)) = unwind_above(stack, depth, floor, Ghost(*sync as int), index, method,
+    let (suspended, Ghost(h)) = unwind_above(stack, depth, floor, *sync, index, method,
         error, message, coroutine, Ghost(k));
     if suspended {
         return Ghost(h);
@@ -1649,9 +1760,8 @@ fn move_call(stack: &mut Stack, depth: &mut usize, floor: usize, Ghost(sync): Gh
         final(stack)@.last() is Lua, final(stack)@.last()->Lua_0.native_dispatch,
 {
     let ghost s = stack@;
-    let Some(Activation::Lua(mut frame)) = stack.pop() else { return Ghost(g); };
+    let Some(Activation::Lua(frame)) = stack.last_mut() else { return Ghost(g); };
     charge_call(depth, &mut frame.native_dispatch);
-    stack.push(Activation::Lua(frame));
     proof {
         assert(g.fresh[s.len() - 1] <= room(s[s.len() - 1], s.len() - 1, coroutine));
         assert(stack@.drop_last() =~= s.drop_last());
@@ -1670,9 +1780,8 @@ fn move_return(stack: &mut Stack, depth: &mut usize, floor: usize, Ghost(sync): 
         final(stack)@.last() is Lua && !final(stack)@.last()->Lua_0.native_dispatch,
 {
     let ghost s = stack@;
-    let Some(Activation::Lua(mut frame)) = stack.pop() else { return Ghost(g); };
+    let Some(Activation::Lua(frame)) = stack.last_mut() else { return Ghost(g); };
     repay_call(depth, floor, &mut frame.native_dispatch);
-    stack.push(Activation::Lua(frame));
     proof {
         let top = s.len() - 1;
         assert(g.fresh[top] <= room(s[top], top, coroutine));
@@ -1709,7 +1818,13 @@ fn move_leave(stack: &mut Stack, depth: &mut usize, floor: usize, Ghost(sync): G
         }
         pop_good(*depth as int, floor as int, sync, s, g, coroutine);
     }
-    let _left = leave_frame(stack, depth, floor);
+    let left = leave_frame(stack, depth, floor);
+    let mut values = Vec::new();
+    match left {
+        Some(Activation::Pairs(row)) if row.2.is_none() => pairs_results(&mut values),
+        Some(Activation::Protected(..) | Activation::Call(_)) => return_success(&mut values),
+        _ => {},
+    }
     Ghost(exited(g))
 }
 
@@ -1733,8 +1848,39 @@ fn move_end(stack: &mut Stack, depth: &mut usize, floor: usize, Ghost(sync): Gho
         assert(g.fresh[top] <= room(s[top], top, coroutine));
         pop_good(*depth as int, floor as int, sync, s, g, coroutine);
     }
-    stack.pop();
+    pop_frame(stack);
     Ghost(exited(g))
+}
+
+// The popped frame owns its list until vm.unwind hands its targets to the
+// VM. The close-list effects of this trace do not suspend or self-close.
+fn move_leave_with_list(stack: &mut Stack, depth: usize, floor: usize, Ghost(sync): Ghost<int>,
+    Ghost(g): Ghost<Log>, Ghost(coroutine): Ghost<bool>) -> (out: Ghost<Log>)
+    requires good(depth as int, floor as int, sync, old(stack)@, g, coroutine),
+        old(stack)@.len() > 0, match old(stack)@.last() {
+            Activation::Lua(frame) => !frame.native_dispatch,
+            Activation::Api(_) => true,
+            _ => false,
+        },
+    ensures good(depth as int, floor as int, sync, final(stack)@, out@, coroutine),
+        final(stack)@ == old(stack)@.drop_last(), out@.left == g.left.insert(g.live.last()), out@.made == g.made,
+{
+    let ghost s = stack@;
+    proof {
+        let top = s.len() - 1;
+        assert(g.fresh[top] <= room(s[top], top, coroutine));
+        pop_good(depth as int, floor as int, sync, s, g, coroutine);
+    }
+    let list = match pop_frame(stack) {
+        Some(Activation::Lua(frame)) => frame.closers,
+        Some(Activation::Api(frame)) => frame.close,
+        _ => { assert(false); return Ghost(g); },
+    };
+    proof {
+        assert(registered(s.last()) =~= tokens(list@));
+        assert(pending(s) =~= pending(stack@) + tokens(list@));
+    }
+    run_list(list, Ghost(pending(stack@)), Ghost(exited(g)))
 }
 
 // Lua frame entry, substitution entry and the frames that only carry a close
@@ -1758,7 +1904,12 @@ fn move_push(stack: &mut Stack, frame: Activation, depth: usize, floor: usize, G
         assert(registered(frame) =~= Seq::<nat>::empty());
         push_good(depth as int, floor as int, sync, stack@, g, coroutine, frame, 0);
     }
-    stack.push(frame);
+    if matches!(&frame, Activation::Api(_)) {
+        let _ = park_activation(stack, frame, Vec::new(), Some(Value::Nil), Vec::new());
+        assert(stack@ =~= old(stack)@.push(frame));
+    } else {
+        push_frame(stack, frame);
+    }
     Ghost(entered(g, 0))
 }
 
@@ -1798,21 +1949,23 @@ fn move_protect(stack: &mut Stack, depth: &mut usize, floor: usize, Ghost(sync):
 
 // The synchronous gsub callback counts outside native_depth.
 fn move_substitution_call(stack: &mut Stack, depth: usize, floor: usize, sync: &mut usize,
-    Ghost(g): Ghost<Log>, Ghost(coroutine): Ghost<bool>)
+    returning: bool, Ghost(g): Ghost<Log>, Ghost(coroutine): Ghost<bool>)
     requires good(depth as int, floor as int, *old(sync) as int, old(stack)@, g, coroutine),
-        old(stack)@.len() > 0, old(stack)@.last() is Substitution, *old(sync) < usize::MAX,
+        old(stack)@.len() > 0, old(stack)@.last() is Substitution,
+        !returning ==> *old(sync) < usize::MAX,
     ensures good(depth as int, floor as int, *final(sync) as int, final(stack)@, g, coroutine),
+        final(stack)@.len() == old(stack)@.len(), final(stack)@.last() is Substitution,
+        final(stack)@.drop_last() == old(stack)@.drop_last(),
+        final(stack)@.last()->Substitution_0.charged == !returning,
 {
     let ghost s = stack@;
-    let Some(Activation::Substitution(mut frame)) = stack.pop() else { return; };
-    // run_stack: take the charge of a returned callback, or charge the next.
-    if frame.charged {
-        assert(substitutions(s) > 0);
+    let Some(Activation::Substitution(frame)) = stack.last_mut() else { return; };
+    if returning {
+        assert(frame.charged ==> substitutions(s) > 0);
         repay_substitution(sync, &mut frame.charged);
     } else {
         charge_substitution(sync, &mut frame.charged);
     }
-    stack.push(Activation::Substitution(frame));
     proof {
         let t = stack@;
         let top = s.len() - 1;
@@ -1915,8 +2068,87 @@ fn move_closer_returns(stack: &mut Stack, depth: &mut usize, floor: usize, sync:
     raise(stack, depth, floor, sync, method, error, message, coroutine, Ghost(exited(k)))
 }
 
+pub(crate) trait ResetClosing: Sized {
+    type Context;
+    spec fn context(&self) -> Self::Context;
+    spec fn ready(&self, stack: Seq<Activation>) -> bool;
+
+    fn close_step(&mut self, step: Unwound, outcome: Result<(), String>,
+        before: Ghost<Seq<Activation>>, after: Ghost<Seq<Activation>>) -> (next: ResetStep)
+        requires old(self).ready(before@), before@.len() > 0, unwound(before@, after@, step),
+        ensures final(self).context() == old(self).context(), match next {
+            ResetStep::Continue(_) => final(self).ready(after@),
+            ResetStep::Restart(frames) => final(self).ready(after@ + frames@.reverse()),
+        };
+}
+
+struct ResetTrace {
+    context: Ghost<(usize, int, bool, Log)>,
+    log: Ghost<Log>,
+}
+
+impl ResetClosing for ResetTrace {
+    type Context = (usize, int, bool, Log);
+
+    spec fn context(&self) -> Self::Context { self.context@ }
+
+    spec fn ready(&self, stack: Seq<Activation>) -> bool {
+        let (floor, sync, coroutine, g) = self.context@;
+        let h = self.log@;
+        &&& good(floor as int, floor as int, sync, stack, h, coroutine)
+        &&& forall|j: int| 0 <= j < h.fresh.len() ==> #[trigger] h.fresh[j] == 0
+        &&& newest_first(g, h, pending(stack))
+    }
+
+    #[verifier::rlimit(30)]
+    fn close_step(&mut self, step: Unwound, outcome: Result<(), String>,
+        Ghost(before): Ghost<Seq<Activation>>, Ghost(after): Ghost<Seq<Activation>>) -> ResetStep
+    {
+        let ghost (floor, sync, coroutine, g) = self.context@;
+        let ghost was = self.log@;
+        let ghost mut h = was;
+        match step {
+            Unwound::Closer(value) => {
+                proof {
+                    take_good(floor as int, floor as int, sync, before, after, was, coroutine);
+                    h = Log { ran: was.ran.push(registered(before.last()).last()), ..was };
+                    assert(pending(before).last() == h.ran.last());
+                    assert(pending(before).contains(pending(before).last()));
+                    assert(pending(after) =~= pending(before).drop_last());
+                    assert(pending(before).take(pending(after).len() as int) =~= pending(after));
+                    extend_newest(g, was, h, pending(before), pending(after));
+                }
+            }
+            Unwound::Frame(Activation::Api(frame)) => {
+                proof {
+                    assert(was.fresh.last() == 0);
+                    pop_good(floor as int, floor as int, sync, before, was, coroutine);
+                    assert(pending(before) =~= pending(after) + tokens(frame.close@));
+                }
+                let Ghost(next) = run_list(frame.close, Ghost(pending(after)), Ghost(exited(was)));
+                proof {
+                    h = next;
+                    assert(pending(before).take(pending(after).len() as int) =~= pending(after));
+                    extend_newest(g, exited(was), h, pending(before), pending(after));
+                }
+            }
+            Unwound::Frame(left) => {
+                proof {
+                    assert(registered(before.last()).len() == 0);
+                    assert(was.fresh.last() == 0);
+                    pop_good(floor as int, floor as int, sync, before, was, coroutine);
+                    h = exited(was);
+                    assert(pending(after) =~= pending(before));
+                }
+            }
+        }
+        self.log = Ghost(h);
+        ResetStep::Continue(outcome)
+    }
+}
+
 // coroutine.close or lua_close, and the end of a thread that closed itself:
-// every frame leaves and every registration runs.
+// every frame leaves and every registration is handed to a closer.
 fn move_reset(stack: &mut Stack, depth: &mut usize, floor: usize, Ghost(sync): Ghost<int>,
     Ghost(g): Ghost<Log>, Ghost(coroutine): Ghost<bool>) -> (out: Ghost<Log>)
     requires good(*old(depth) as int, floor as int, sync, old(stack)@, g, coroutine),
@@ -1925,58 +2157,12 @@ fn move_reset(stack: &mut Stack, depth: &mut usize, floor: usize, Ghost(sync): G
 {
     let found = catching_boundary(stack, true);
     assert(found is None);
-    let Ghost(mut h) = resume_here(stack, depth, floor, Ghost(sync), Ghost(g), Ghost(coroutine));
+    let Ghost(h) = resume_here(stack, depth, floor, Ghost(sync), Ghost(g), Ghost(coroutine));
     assert(h.ran.take(g.ran.len() as int) =~= g.ran);
-    proof { assert(h.fresh =~= Seq::new(h.fresh.len(), |i: int| 0nat)); zero_sum(h.fresh); }
-    loop
-        invariant good(*depth as int, floor as int, sync, stack@, h, coroutine), *depth == floor,
-            forall|j: int| 0 <= j < h.fresh.len() ==> #[trigger] h.fresh[j] == 0,
-            newest_first(g, h, pending(stack@)),
-        ensures stack@.len() == 0, good(*depth as int, floor as int, sync, stack@, h, coroutine),
-            *depth == floor, newest_first(g, h, pending(stack@)),
-        decreases stack@.len(), pending(stack@).len(),
-    {
-        let ghost before = stack@;
-        let ghost was = h;
-        let Some(step) = unwind_step(stack, 0) else { break; };
-        match step {
-            Unwound::Closer(value) => {
-                proof {
-                    take_good(*depth as int, floor as int, sync, before, stack@, was, coroutine);
-                    h = Log { ran: was.ran.push(registered(before.last()).last()), ..was };
-                    assert(pending(before).last() == h.ran.last());
-                    assert(pending(before).contains(pending(before).last()));
-                    assert(pending(stack@) =~= pending(before).drop_last());
-                    assert(pending(before).take(pending(stack@).len() as int) =~= pending(stack@));
-                    extend_newest(g, was, h, pending(before), pending(stack@));
-                }
-            }
-            Unwound::Frame(Activation::Api(frame)) => {
-                proof {
-                    assert(was.fresh.last() == 0);
-                    pop_good(*depth as int, floor as int, sync, before, was, coroutine);
-                    assert(pending(before) =~= pending(stack@) + tokens(frame.close@));
-                }
-                let Ghost(next) = run_list(frame.close, Ghost(pending(stack@)), Ghost(exited(was)));
-                proof {
-                    h = next;
-                    assert(pending(before).take(pending(stack@).len() as int) =~= pending(stack@));
-                    extend_newest(g, exited(was), h, pending(before), pending(stack@));
-                }
-            }
-            Unwound::Frame(left) => {
-                proof {
-                    assert(registered(before.last()).len() == 0);
-                    assert(was.fresh.last() == 0);
-                    pop_good(*depth as int, floor as int, sync, before, was, coroutine);
-                    h = exited(was);
-                    assert(pending(stack@) =~= pending(before));
-                }
-            }
-        }
-    }
+    let mut effects = ResetTrace { context: Ghost((floor, sync, coroutine, g)), log: Ghost(h) };
+    let (_outcome, _interrupted) = reset_frames(stack, &mut effects, Ok(()), None);
     assert(pending(stack@) =~= Seq::<nat>::empty());
-    Ghost(h)
+    effects.log
 }
 
 // Frames of a call inside a C function, which lua_pcallk or lua_callk keeps
@@ -1997,7 +2183,8 @@ fn move_parked(stack: &mut Stack, depth: &mut usize, floor: usize, Ghost(sync): 
         assert forall|i: int| 0 <= i < k.fresh.len() implies #[trigger] k.fresh[i] == 0 by {}
         push_stale(*depth as int, floor as int, sync, s, k, coroutine, frame);
     }
-    stack.push(frame);
+    rejoin_unwound(stack, vec![frame]);
+    assert(stack@ =~= s.push(frame));
     Ghost(entered(k, 0))
 }
 
@@ -2032,12 +2219,9 @@ proof fn push_stale(depth: int, floor: int, sync: int, s: Seq<Activation>, g: Lo
     }
 }
 
-// The outcome of one register instruction (Step in src/bytevm.rs and in
-// verification/dispatch.rs, whose step kernel says which one an opcode gives),
-// or its error. This is a model of the match in run_stack: it says which of
-// the moves above each outcome is, not that run_stack makes no other.
-// run_stack's handling of one register step: the decision is the runtime
-// kernel follow, the moves of each arm are this unit's.
+// Compose the kernels used by run_stack and its surrounding resume and
+// recovery scopes. Enter and tail-call inputs here supply a Lua callee;
+// target resolution and close-callback outcomes are external to the trace.
 fn follow_step(stack: &mut Stack, depth: &mut usize, floor: usize, sync: &mut usize, method: Option<Value>,
     error: u64, step: Result<Step,u64>, Ghost(g): Ghost<Log>, coroutine: bool) -> (out: Ghost<Log>)
     requires good(*old(depth) as int, floor as int, *old(sync) as int, old(stack)@, g, coroutine),
@@ -2075,10 +2259,9 @@ fn follow_step(stack: &mut Stack, depth: &mut usize, floor: usize, sync: &mut us
 {
     let ghost s = stack@;
     let ghost before = *depth as int;
-    let Some(Activation::Lua(mut frame)) = stack.pop() else { return Ghost(g); };
+    let Some(Activation::Lua(frame)) = stack.last_mut() else { return Ghost(g); };
     let next = follow(step, depth, *sync, &mut frame.native_dispatch);
     let charged = frame.native_dispatch;
-    stack.push(Activation::Lua(frame));
     let mut h = Ghost(g);
     proof { assert(stack@.drop_last() =~= s.drop_last()); }
     if charged {
@@ -2091,11 +2274,12 @@ fn follow_step(stack: &mut Stack, depth: &mut usize, floor: usize, sync: &mut us
         proof { assert(stack@ =~= s); }
     }
     match next {
-        Follow::Park => resume_here(stack, depth, floor, Ghost(*sync as int), h, Ghost(coroutine)),
+        Follow::Park(values) => yield_again(stack, depth, floor, values, Ghost(*sync as int), h, Ghost(coroutine)),
         Follow::InvalidCharge => { assert(false); h },
         Follow::Raise(_) | Follow::Overflow(_) => raise(stack, depth, floor, sync, method, Value::Token(error),
             String::new(), coroutine, h),
-        Follow::Enter(..) => {
+        Follow::Enter(action, _) => {
+            assert(action is TailCall);
             let ghost called = stack@;
             let frame = Frame { closers: Vec::new(), native_dispatch: false, closing: false };
             let h = move_push(stack, Activation::Lua(frame), *depth, floor, Ghost(*sync as int), h, Ghost(coroutine));
@@ -2103,17 +2287,7 @@ fn follow_step(stack: &mut Stack, depth: &mut usize, floor: usize, sync: &mut us
             h
         },
         Follow::Leave(exit) => {
-            let ghost s = stack@;
-            while match &stack[stack.len() - 1] { Activation::Lua(f) => f.closers.len() > 0, _ => false }
-                invariant good(*depth as int, floor as int, *sync as int, stack@, h@, coroutine),
-                    stack@.len() == s.len(), stack@.len() > 0, stack@.drop_last() == s.drop_last(),
-                    stack@.last() is Lua, !stack@.last()->Lua_0.native_dispatch,
-                    h@.left == g.left, h@.live == g.live,
-                decreases stack@.last()->Lua_0.closers@.len(),
-            {
-                h = move_close(stack, *depth, floor, Ghost(*sync as int), h, Ghost(coroutine));
-            }
-            let h = move_end(stack, depth, floor, Ghost(*sync as int), h, Ghost(coroutine));
+            let h = move_leave_with_list(stack, *depth, floor, Ghost(*sync as int), h, Ghost(coroutine));
             if matches!(exit, ByteExit::TailCall(..)) {
                 let ghost below = stack@;
                 let frame = Frame { closers: Vec::new(), native_dispatch: false, closing: false };
@@ -2147,7 +2321,7 @@ spec fn frame_kind(frame: Option<&Activation>) -> FrameKind {
 // register unit proves accept_return; here its error is an input, as are
 // the effects of the API continuation and substitution runner.
 fn after_return(stack: &mut Stack, depth: &mut usize, floor: usize, sync: &mut usize,
-    method: Option<Value>, error: u64, rejected: bool, coroutine: bool, Ghost(g): Ghost<Log>) -> (out: Ghost<Log>)
+    method: Option<Value>, error: u64, rejected: bool, repeat: bool, coroutine: bool, Ghost(g): Ghost<Log>) -> (out: Ghost<Log>)
     requires good(*old(depth) as int, floor as int, *old(sync) as int, old(stack)@, g, coroutine),
         old(stack)@.len() < usize::MAX - 1, *old(depth) < usize::MAX - 1,
     ensures good(*final(depth) as int, floor as int, *final(sync) as int, final(stack)@, out@, coroutine),
@@ -2157,6 +2331,9 @@ fn after_return(stack: &mut Stack, depth: &mut usize, floor: usize, sync: &mut u
             && final(stack)@.len() == old(stack)@.len() && *final(depth) <= *old(depth),
         old(stack)@.len() > 0 && (old(stack)@.last() is Pairs || old(stack)@.last() is Forward
             || old(stack)@.last() is Protected || old(stack)@.last() is Call) ==>
+            final(stack)@ == old(stack)@.drop_last() && out@.left == g.left.insert(g.live.last()),
+        old(stack)@.len() > 0 && !rejected && !repeat
+            && (old(stack)@.last() is Substitution || old(stack)@.last() is Api) ==>
             final(stack)@ == old(stack)@.drop_last() && out@.left == g.left.insert(g.live.last()),
 {
     match return_to(kind(stack.last())) {
@@ -2174,7 +2351,34 @@ fn after_return(stack: &mut Stack, depth: &mut usize, floor: usize, sync: &mut u
         ReturnTo::RaiseClose => move_closer_returns(stack, depth, floor, sync, method, coroutine, Ghost(g)),
         ReturnTo::RaiseMissing => raise(stack, depth, floor, sync, method, Value::Token(error),
             String::new(), coroutine, Ghost(g)),
-        ReturnTo::Substitute | ReturnTo::Api => Ghost(g),
+        ReturnTo::Substitute => {
+            move_substitution_call(stack, *depth, floor, sync, true, Ghost(g), Ghost(coroutine));
+            if rejected || (repeat && native_call_full(*depth, *sync).is_some()) {
+                raise(stack, depth, floor, sync, method, Value::Token(error), String::new(), coroutine, Ghost(g))
+            } else if repeat {
+                move_substitution_call(stack, *depth, floor, sync, false, Ghost(g), Ghost(coroutine));
+                Ghost(g)
+            } else {
+                move_end(stack, depth, floor, Ghost(*sync as int), Ghost(g), Ghost(coroutine))
+            }
+        },
+        ReturnTo::Api => {
+            if repeat && !rejected && coroutine {
+                // This continuation yields again with its same close list.
+                let ghost s = stack@;
+                let Some(api @ Activation::Api(_)) = pop_frame(stack) else { assert(false); return Ghost(g); };
+                let Err(values) = park_activation(stack, api, Vec::new(), None, Vec::new()) else {
+                    assert(false); return Ghost(g);
+                };
+                assert(stack@ =~= s);
+                yield_again(stack, depth, floor, values, Ghost(*sync as int), Ghost(g), Ghost(coroutine))
+            } else {
+                let h = move_leave_with_list(stack, *depth, floor, Ghost(*sync as int), Ghost(g), Ghost(coroutine));
+                if rejected {
+                    raise(stack, depth, floor, sync, method, Value::Token(error), String::new(), coroutine, h)
+                } else { h }
+            }
+        },
     }
 }
 
@@ -2187,14 +2391,14 @@ fn accept_then_follow(stack: &mut Stack, depth: &mut usize, floor: usize, sync: 
         *old(depth) < usize::MAX - 1, step matches Ok(Step::HookYield) ==> coroutine,
     ensures good(*final(depth) as int, floor as int, *final(sync) as int, final(stack)@, out@, coroutine),
 {
-    let h = after_return(stack, depth, floor, sync, method, error, false, coroutine, Ghost(g));
+    let h = after_return(stack, depth, floor, sync, method, error, false, false, coroutine, Ghost(g));
     follow_step(stack, depth, floor, sync, method, error, step, h, coroutine)
 }
 
 #[derive(Clone,Copy)]
 enum Move {
     Forward, Parked(u8),
-    Enter, Call, Return(bool), Pairs(bool), Protect, Leave, End, Substitute, SubstitutionCall,
+    Enter, Call, Return(bool), ReturnAgain, Pairs(bool), Protect, Leave, End, Substitute, SubstitutionCall,
     ApiPark, Retain, Register, Close, Raise, CloserReturns, Yield, SelfClose,
 }
 
@@ -2220,13 +2424,17 @@ fn any_sequence(moves: &Vec<Move>, floor: usize, method: Option<Value>, error: u
     // Some(true) is the protected entry, which charged_depth counts, and
     // Some(false) the open one, whose level is already in the floor.
     if let Some(protected) = host {
-        let frame = if protected { Activation::Protected(None, Some(0)) } else { Activation::Call(0) };
-        let took: usize = if protected { 1 } else { 0 };
+        let entry = host_entry(!protected, None, 0);
+        let took = charged_depth(&entry);
         proof {
+            let frame = entry@.last();
+            reveal_with_fuel(charges, 2);
+            assert(took == if protected { 1usize } else { 0usize });
             assert(registered(frame) =~= Seq::<nat>::empty());
             push_good(depth as int, floor as int, 0, stack@, g, coroutine, frame, took as nat);
+            assert(entry@ =~= stack@.push(frame));
         }
-        stack.push(frame);
+        stack = entry;
         let entered_floor = enter_run(&mut depth, took);
         assert(entered_floor == floor && floor <= depth);
         proof { g = entered(g, took as nat); }
@@ -2285,7 +2493,10 @@ fn any_sequence(moves: &Vec<Move>, floor: usize, method: Option<Value>, error: u
                 next = move_call(&mut stack, &mut depth, floor, Ghost(sync as int), next, Ghost(coroutine));
             },
             Move::Return(rejected) => if room_left {
-                next = after_return(&mut stack, &mut depth, floor, &mut sync, method, error, rejected, coroutine, next);
+                next = after_return(&mut stack, &mut depth, floor, &mut sync, method, error, rejected, false, coroutine, next);
+            },
+            Move::ReturnAgain => if room_left {
+                next = after_return(&mut stack, &mut depth, floor, &mut sync, method, error, false, true, coroutine, next);
             },
             Move::Leave => if len > 0 && matches!(&stack[len - 1], Activation::Pairs(_) | Activation::Forward | Activation::Protected(_, _) | Activation::Call(_)) {
                 next = move_leave(&mut stack, &mut depth, floor, Ghost(sync as int), next, Ghost(coroutine));
@@ -2298,7 +2509,8 @@ fn any_sequence(moves: &Vec<Move>, floor: usize, method: Option<Value>, error: u
                 next = move_end(&mut stack, &mut depth, floor, Ghost(sync as int), next, Ghost(coroutine));
             },
             Move::SubstitutionCall => if sync < usize::MAX && len > 0 && matches!(&stack[len - 1], Activation::Substitution(_)) {
-                move_substitution_call(&mut stack, depth, floor, &mut sync, next, Ghost(coroutine));
+                let returning = matches!(&stack[len - 1], Activation::Substitution(f) if f.charged);
+                move_substitution_call(&mut stack, depth, floor, &mut sync, returning, next, Ghost(coroutine));
             },
             Move::Register => if made < u64::MAX - 1 && len > 0 && matches!(&stack[len - 1], Activation::Lua(_) | Activation::Api(_) | Activation::Closers(_, _)) {
                 next = move_register(&mut stack, depth, floor, Ghost(sync as int), &mut made, next, Ghost(coroutine));
@@ -2313,7 +2525,7 @@ fn any_sequence(moves: &Vec<Move>, floor: usize, method: Option<Value>, error: u
                 next = move_closer_returns(&mut stack, &mut depth, floor, &mut sync, method, coroutine, next);
             },
             Move::Yield => if coroutine {
-                next = resume_here(&mut stack, &mut depth, floor, Ghost(sync as int), next, Ghost(coroutine));
+                next = yield_again(&mut stack, &mut depth, floor, Vec::new(), Ghost(sync as int), next, Ghost(coroutine));
             },
             Move::SelfClose => {
                 next = move_reset(&mut stack, &mut depth, floor, Ghost(sync as int), next, Ghost(coroutine));
@@ -2435,6 +2647,7 @@ proof fn parked_update(s: Seq<Waiting>, states: Map<usize, State>, root: usize,
     reveal(parked_children);
 }
 
+#[verifier::rlimit(20)]
 proof fn parked_push(s: Seq<Waiting>, states: Map<usize, State>, root: usize,
     base: (usize, usize), base_yield: Option<usize>, here: usize, c: Waiting)
     requires parked_children(s, states, root, base, base_yield, here),
@@ -2534,146 +2747,222 @@ proof fn ticket_advance(s: Seq<Waiting>, started: Set<nat>, left: Set<nat>, i: n
     reveal(lifecycle);
 }
 
-#[verifier::rlimit(20)]
-fn heap_sequence(events: &Vec<HeapMove>, root: usize, base: (usize, usize),
-    base_yield: Option<usize>, here: usize)
-    requires events.len() < usize::MAX / 2, (base.0 as int + base.1 as int) < usize::MAX,
-{
-    broadcast use {group_hash_axioms, vstd::laws_eq::group_laws_eq};
-    let mut states: HashMap<usize, State> = HashMap::new();
-    let mut children: Vec<Waiting> = Vec::new();
-    let mut current = root;
-    let mut native = base.0;
-    let mut sync = base.1;
-    let mut close_floor = 0usize;
-    let mut yield_depth = base_yield;
-    let ghost mut started = Set::<nat>::empty();
-    let ghost mut left = Set::<nat>::empty();
-    proof {
-        reveal(parked_children);
-        reveal(lifecycle);
+pub(crate) trait ChildLoop<C, A, R, S>: Sized {
+    type Context;
+    spec fn context(&self) -> Self::Context;
+    spec fn ready(&self, children: Seq<C>) -> bool;
+    spec fn done(&self) -> bool;
+
+    fn step(&mut self, children: &mut Vec<C>, action: A) -> (next: ChildStep<R, S>)
+        requires old(self).ready(old(children)@),
+        ensures final(self).ready(final(children)@), final(self).context() == old(self).context(),
+            next is Stop && final(children)@.len() == 0 ==> final(self).done();
+    fn push_child(&mut self, children: &mut Vec<C>, request: R) -> A
+        requires old(self).ready(old(children)@),
+        ensures final(self).ready(final(children)@), final(self).context() == old(self).context();
+    fn resume_parent(&mut self, child: C, stop: S, remaining: Ghost<Seq<C>>) -> A
+        requires old(self).ready(remaining@.push(child)),
+        ensures final(self).ready(remaining@), final(self).context() == old(self).context();
+}
+
+struct HeapTrace<'a> {
+    events: &'a Vec<HeapMove>,
+    i: usize,
+    states: HashMap<usize, State>,
+    root: usize,
+    base: (usize, usize),
+    base_yield: Option<usize>,
+    here: usize,
+    current: usize,
+    native: usize,
+    sync: usize,
+    close_floor: usize,
+    yield_depth: Option<usize>,
+    started: Ghost<Set<nat>>,
+    left: Ghost<Set<nat>>,
+}
+
+enum HeapStop { Yield, Return, Raise }
+
+impl<'a> ChildLoop<Waiting, (), &'a HeapMove, HeapStop> for HeapTrace<'a> {
+    type Context = (Seq<HeapMove>, usize, (usize, usize), Option<usize>, usize);
+    spec fn context(&self) -> Self::Context {
+        (self.events@, self.root, self.base, self.base_yield, self.here)
     }
-    let mut i = 0usize;
-    while i < events.len() || children.len() > 0
-        invariant i <= events.len(), events.len() < usize::MAX / 2,
-            children.len() <= i,
-            hash_map_inv(&states), states@.dom().len() <= i,
-            parked_children(children@, states@, root, base, base_yield, here),
-            lifecycle(children@, started, left, i as nat),
-            current == current_of(children@, root), yield_depth == yield_of(children@, base_yield, here),
-            children@.len() == 0 ==> (native, sync) == base && close_floor == 0,
-            children@.len() > 0 ==> native >= children@.last().floor,
-            (native as int + sync as int) < usize::MAX,
-            (base.0 as int + base.1 as int) < usize::MAX,
-        decreases events.len() - i, children.len(),
-    {
-        // Drain any live children at the end; this is not a fairness claim
-        // about guest code or about a host choosing to resume a coroutine.
-        let fallback = HeapMove::Return;
-        let event = if i < events.len() { &events[i] } else { &fallback };
+    spec fn done(&self) -> bool { self.i == self.events.len() }
+    spec fn ready(&self, children: Seq<Waiting>) -> bool {
+        &&& self.i <= self.events.len() < usize::MAX / 2 && children.len() <= self.i
+        &&& hash_map_inv(&self.states) && self.states@.dom().len() <= self.i
+        &&& parked_children(children, self.states@, self.root, self.base, self.base_yield, self.here)
+        &&& lifecycle(children, self.started@, self.left@, self.i as nat)
+        &&& self.current == current_of(children, self.root)
+        &&& self.yield_depth == yield_of(children, self.base_yield, self.here)
+        &&& children.len() == 0 ==> (self.native, self.sync) == self.base && self.close_floor == 0
+        &&& children.len() > 0 ==> self.native >= children.last().floor
+        &&& (self.native as int + self.sync as int) < usize::MAX
+        &&& (self.base.0 as int + self.base.1 as int) < usize::MAX
+    }
+
+    fn step(&mut self, children: &mut Vec<Waiting>, _: ()) -> ChildStep<&'a HeapMove, HeapStop> {
+        if self.i == self.events.len() {
+            // Explicitly drain the input trace, not a fairness claim.
+            return ChildStep::Stop(HeapStop::Return);
+        }
+        let event = &self.events[self.i];
+        if children.is_empty() {
+            return ChildStep::Resume(event);
+        }
+        match event {
+            HeapMove::Yield => ChildStep::Stop(HeapStop::Yield),
+            HeapMove::Return => ChildStep::Stop(HeapStop::Return),
+            HeapMove::Raise => ChildStep::Stop(HeapStop::Raise),
+            HeapMove::Reset(id) if *id == self.current => ChildStep::Stop(HeapStop::Return),
+            _ => ChildStep::Resume(event),
+        }
+    }
+
+    #[verifier::rlimit(60)]
+    fn push_child(&mut self, children: &mut Vec<Waiting>, event: &'a HeapMove) {
+        broadcast use {group_hash_axioms, vstd::laws_eq::group_laws_eq};
+        if self.i == self.events.len() { return; }
+        let i = self.i;
+        let (root, here) = (self.root, self.here);
+        let ghost (base, base_yield) = (self.base, self.base_yield);
         let ghost s = children@;
-        let ghost table = states@;
+        let ghost table = self.states@;
         let ghost mut added = false;
         match event {
             HeapMove::New(id) => {
-                if *id != root && !states.contains_key(id) {
-                    states.insert(*id, State::New(Value::Nil));
+                if *id != root && !self.states.contains_key(id) {
+                    store_state(&mut self.states, *id, State::New(Value::Nil));
                     proof { parked_update(s, table, root, base, base_yield, here, *id, State::New(Value::Nil)); }
                 }
             },
             HeapMove::Resume(id, moves) => {
-                let saved_depth = enter_dispatch_depth(&mut native, &mut sync, &mut close_floor);
-                let admitted = *id != root && resume_refusal(*id, current, false,
-                    states.get(id), true, native).is_none();
-                if admitted {
-                    let mut state = states.remove(id).unwrap();
-                    let (stack, action) = begin_resume(&mut state, Vec::new()).unwrap();
-                    states.insert(*id, state);
-                    assert(states@ =~= table.insert(*id, State::Active));
-                    let caller = exchange(&mut current, *id);
-                    let saved_yield = exchange(&mut yield_depth, Some(here));
-                    let _outer = enter_resume_level(&mut native);
-                    let error = resume_body_error(true, matches!(action, ByteExit::TailCall(..)), native);
+                let saved_depth = enter_dispatch_depth(&mut self.native, &mut self.sync, &mut self.close_floor);
+                // vstd has no HashMap::get_mut contract. Materialize the
+                // slot here and put it back before observing the table.
+                let resumed = if *id != root {
+                    if let Some(mut state) = self.states.remove(id) {
+                        let out = resume_state(&mut state, Vec::new(), *id, self.current, false, true, self.native);
+                        store_state(&mut self.states, *id, state);
+                        assert(out is Ok ==> self.states@ =~= table.insert(*id, State::Active));
+                        assert(out is Ok ==> !(table[*id] is Active) && self.native < 200);
+                        assert(out is Err ==> self.states@ =~= table);
+                        out.ok()
+                    } else {
+                        assert(self.states@ =~= table);
+                        None
+                    }
+                } else { None };
+                if let Some((stack, action)) = resumed {
+                    assert(self.states@ == table.insert(*id, State::Active));
+                    let caller = exchange(&mut self.current, *id);
+                    let saved_yield = exchange(&mut self.yield_depth, Some(here));
+                    let _outer = enter_resume_level(&mut self.native);
+                    let error = resume_body_error(true, matches!(action, ByteExit::TailCall(..)), self.native);
                     let frame_run = if error.is_none() {
-                        // Frame trace of this invocation, including its
-                        // eventual reset. The frame projection is supplied,
-                        // not extracted from run_thread.
-                        let Ghost(frames) = any_sequence(moves, native, None, 0, true, None);
+                        // The register and native invocations supply their own traces.
+                        let Ghost(frames) = any_sequence(moves, self.native, None, 0, true, None);
                         Ghost(Some(frames))
                     } else {
                         Ghost(None::<Log>)
                     };
-                    let ticket = Ghost(i as nat);
-                    let waiting = Waiting { id: *id, ticket, frame_run, caller,
-                        saved_yield, saved_depth, floor: native, stack };
+                    let waiting = Waiting { id: *id, ticket: Ghost(i as nat), frame_run, caller,
+                        saved_yield, saved_depth, floor: self.native, stack };
                     proof {
                         parked_push(s, table, root, base, base_yield, here, waiting);
-                        ticket_push(s, waiting, started, left, i as nat);
-                        started = started.insert(i as nat);
+                        ticket_push(s, waiting, self.started@, self.left@, i as nat);
                         added = true;
                     }
-                    park_child(&mut children, waiting, ());
+                    self.started = Ghost(self.started@.insert(i as nat));
+                    park_child(children, waiting, ());
                 } else {
-                    leave_dispatch_depth(&mut native, &mut sync, &mut close_floor, saved_depth);
+                    leave_dispatch_depth(&mut self.native, &mut self.sync, &mut self.close_floor, saved_depth);
                 }
             },
             HeapMove::Run(depth, pending, close) => {
                 if children.len() > 0 && *depth >= children[children.len() - 1].floor
                     && *depth < usize::MAX - *pending
                 {
-                    native = *depth;
-                    sync = *pending;
-                    close_floor = *close;
+                    self.native = *depth;
+                    self.sync = *pending;
+                    self.close_floor = *close;
                 }
             },
-            HeapMove::Reset(id) if children.len() == 0 || *id != current => {
+            HeapMove::Reset(id) if children.len() == 0 || *id != self.current => {
                 // An ancestor remains Active; begin_close refuses it.
-                if let Some(mut state) = states.remove(id) {
+                if let Some(mut state) = self.states.remove(id) {
                     if begin_close(&mut state, false).is_some() { state = State::Dead; }
                     proof { parked_update(s, table, root, base, base_yield, here, *id, state); }
                     let ghost published = state;
-                    states.insert(*id, state);
-                    assert(states@ =~= table.insert(*id, published));
+                    store_state(&mut self.states, *id, state);
+                    assert(self.states@ =~= table.insert(*id, published));
                 }
             },
-            HeapMove::Yield | HeapMove::Return | HeapMove::Raise | HeapMove::Reset(_) => {
-                if let Some(child) = take_child(&mut children) {
-                    proof {
-                        ticket_pop(s, started, left, i as nat);
-                        parked_at(s, table, root, base, base_yield, here, s.len() - 1);
-                        assert(child.frame_run@ is Some ==> completed_run(child.frame_run@->Some_0));
-                    }
-                    let mut stack = child.stack;
-                    rebase_pairs(&mut stack, &mut native, child.floor - 1);
-                    let result = match event {
-                        HeapMove::Yield => Ok((Vec::new(), true)),
-                        HeapMove::Raise => Err((Value::Nil, Failure::Runtime)),
-                        _ => Ok((Vec::new(), false)),
-                    };
-                    let (state, _) = publish(stack, result);
-                    proof { parked_pop(s, table, root, base, base_yield, here, state); }
-                    states.insert(child.id, state);
-                    exchange(&mut yield_depth, child.saved_yield);
-                    exchange(&mut current, child.caller);
-                    let ghost saved = child.saved_depth;
-                    leave_dispatch_depth(&mut native, &mut sync, &mut close_floor, child.saved_depth);
-                    proof {
-                        assert((native, sync, close_floor, current, yield_depth) ==
-                            (saved.depth, saved.pending, saved.close_floor, child.caller, child.saved_yield));
-                        left = left.insert(child.ticket@);
-                        assert(children@ =~= s.take((s.len() - 1) as int));
-                    }
-                }
-            },
+            _ => {},
         }
-        if i < events.len() {
-            proof { if !added { ticket_advance(children@, started, left, i as nat); } }
-            i += 1;
+        assert(children@.len() <= i + 1);
+        assert(self.states@.dom().len() <= i + 1);
+        assert(parked_children(children@, self.states@, root, base, base_yield, here));
+        assert(self.current == current_of(children@, root));
+        assert(self.yield_depth == yield_of(children@, base_yield, here));
+        proof { if !added { ticket_advance(children@, self.started@, self.left@, i as nat); } }
+        self.i += 1;
+    }
+
+    fn resume_parent(&mut self, child: Waiting, stop: HeapStop, Ghost(remaining): Ghost<Seq<Waiting>>) {
+        broadcast use {group_hash_axioms, vstd::laws_eq::group_laws_eq};
+        let ghost s = remaining.push(child);
+        let ghost table = self.states@;
+        proof {
+            ticket_pop(s, self.started@, self.left@, self.i as nat);
+            parked_at(s, table, self.root, self.base, self.base_yield, self.here, s.len() - 1);
+            assert(child.frame_run@ is Some ==> completed_run(child.frame_run@->Some_0));
+        }
+        let mut stack = child.stack;
+        rebase_pairs(&mut stack, &mut self.native, child.floor - 1);
+        let result = match stop {
+            HeapStop::Yield => Ok((Vec::new(), true)),
+            HeapStop::Raise => Err((Value::Nil, Failure::Runtime)),
+            HeapStop::Return => Ok((Vec::new(), false)),
+        };
+        let (state, _) = publish(stack, result);
+        proof { parked_pop(s, table, self.root, self.base, self.base_yield, self.here, state); }
+        store_state(&mut self.states, child.id, state);
+        exchange(&mut self.yield_depth, child.saved_yield);
+        exchange(&mut self.current, child.caller);
+        let ghost saved = child.saved_depth;
+        leave_dispatch_depth(&mut self.native, &mut self.sync, &mut self.close_floor, child.saved_depth);
+        proof {
+            assert((self.native, self.sync, self.close_floor, self.current, self.yield_depth) ==
+                (saved.depth, saved.pending, saved.close_floor, child.caller, child.saved_yield));
+            assert(remaining =~= s.take((s.len() - 1) as int));
+            assert(remaining =~= s.drop_last());
+            assert(self.current == current_of(remaining, self.root));
+            assert(self.yield_depth == yield_of(remaining, self.base_yield, self.here));
+            assert(parked_children(remaining, self.states@, self.root, self.base, self.base_yield, self.here));
+        }
+        self.left = Ghost(self.left@.insert(child.ticket@));
+        if self.i < self.events.len() {
+            proof { ticket_advance(remaining, self.started@, self.left@, self.i as nat); }
+            self.i += 1;
         }
     }
-    assert((native, sync, current, yield_depth) == (base.0, base.1, root, base_yield));
-    proof { reveal(lifecycle); }
-    assert(forall |ticket: nat| #[trigger] started.contains(ticket) ==> left.contains(ticket));
+}
+
+fn heap_sequence(events: &Vec<HeapMove>, root: usize, base: (usize, usize),
+    base_yield: Option<usize>, here: usize)
+    requires events.len() < usize::MAX / 2, (base.0 as int + base.1 as int) < usize::MAX,
+{
+    broadcast use {group_hash_axioms, vstd::laws_eq::group_laws_eq};
+    let mut trace = HeapTrace { events, i: 0, states: HashMap::new(), root, base, base_yield, here,
+        current: root, native: base.0, sync: base.1, close_floor: 0, yield_depth: base_yield,
+        started: Ghost(Set::empty()), left: Ghost(Set::empty()) };
+    proof { reveal(parked_children); reveal(lifecycle); }
+    drive_children(&mut trace, ());
+    assert((trace.native, trace.sync, trace.current, trace.yield_depth) == (base.0, base.1, root, base_yield));
+    assert(forall |ticket: nat| #[trigger] trace.started@.contains(ticket) ==> trace.left@.contains(ticket));
 }
 
 proof fn boundary_is_innermost(s: Seq<Activation>, n: nat)
