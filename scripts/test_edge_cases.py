@@ -20,7 +20,8 @@ class BatchTests(unittest.TestCase):
             CompletedProcess([], 0, reference, b''),
             CompletedProcess([], 0, lunox, b''),
         ]) as invoke:
-            rows, _ = compare('.', 'lua', 'lunox', ['print(1)', 'print(2)'], (), True)
+            rows, _ = compare('.', 'lua', 'lunox', ['print(1)', 'print(2)'], (), True, lua_setup='setup')
+        self.assertEqual([call.args[1] for call in invoke.call_args_list], ['setup', 'lua', 'lunox'])
         self.assertEqual(rows, [(1, b'1\x02\nvalue\n', b'1\x02\nValue\n')])
         self.assertEqual(invoke.call_args_list[1].args[2], invoke.call_args_list[2].args[2])
 

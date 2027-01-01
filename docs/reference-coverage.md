@@ -27,6 +27,7 @@ exit status and suite logs, not only the hit counts.
 | `compat.py`, `generated.py`, `properties.py` | Lua execution against Lunox source or bytecode | Identity checks and `string.dump` chunk preparation |
 | `bytecode.py` | `luac` chunks against the Rust codec, source results against Lunox VM cases | Reference-to-reference execution, including the padded chunk checks |
 | `hooks.py`, `opcode_cases.py` | Execution traces against Lunox, or the same expected `OK` in both VMs | Preparing chunks to execute |
+| `edge_cases.py` | Source and binary modes of the seeded comparisons | Identity checks and preparing chunks to execute |
 | `entry_cases.py`, `cli_cases.py`, `api_surface.py` | Existing status, output, trace, and API checks with their normalizations | Lunox-only cases don't start the reference |
 | `upstream.py` | None | Compile inventory is setup; the basic suite checks assertions and a completion marker |
 
@@ -47,12 +48,22 @@ separately profiled source and generated-binary comparisons.
 | --- | --- | --- | --- |
 | `lbaselib.c` | 267/278 → 278/278 | 91/109 → 109/109 | None in this graph |
 | `lstrlib.c` | 667/821 → 820/821 | 367/586 → 577/586 | One line and nine arcs, classified below |
+| `ltablib.c` | 175/182 → 182/182 | 96/115 → 115/115 | None in this graph |
+| `lmathlib.c` | 136/205 → 205/205 | 39/66 → 66/66 | None in this graph |
+| `lutf8lib.c` | 111/129 → 128/129 | 63/120 → 118/120 | Decode bound (71), oversized slice (131–132) |
+| `loslib.c` | 117/137 → 126/137 | 43/50 → 46/50 | Shell capability, temp-name refusal and unreachable returns |
+| `liolib.c` | 104/323 → 310/323 | 25/139 → 131/139 | Pipe capability, temp-file refusal and unreachable growth |
+| `lcorolib.c` | 94/100 → 95/100 | 31/37 → 33/37 | Stack and allocation refusal, unreachable status default |
+| `ldblib.c` | 235/245 → 241/245 | 91/106 → 101/106 | Stack refusal, C userdata slots and external hooks |
+| `loadlib.c` | 155/216 → 214/216 | 49/82 → 81/82 | Successful native root search unavailable in generic build |
 
 `base-coverage.lua` reaches the conversion failures and signed radix paths,
 finalizer GC rejection, loading modes and environments, and the `dofile`
-continuation and syntax error. The different diagnostic when a virtual file
-cannot be opened is recorded in [porting.md](porting.md); the fixture compares
-an actual chunk syntax error, exercising `luaB_dofile`'s failure return.
+continuation and syntax error. Its virtual missing-file probe and
+`base-file-errors.lua` compare both `loadfile` and `dofile`: the loaders
+share the open diagnostic (filename and errno text) and the read diagnostic
+(filename only, since Lua clears errno). Rust host callbacks retain their
+own policy error messages.
 
 `string-pack-coverage.lua` reproduces two consequences of the same bound:
 `string.pack` reported Lunox's buffer limit instead of Lua's `result too long`
@@ -80,6 +91,53 @@ Remaining `lstrlib.c` counters in this build:
   the comparison uses the C locale.
 - 1636 and 1797: unused switch defaults. The option parser supplies only
   the handled `KOption` values or raises an error.
+
+`table-coverage.lua` checks read-only, write-only and full sequence proxies,
+argument and result-count errors, and a deliberately imbalanced sort. The
+sort compares the resulting sequence, not libc-dependent pivot choices.
+`math-coverage.lua` covers the scalar routines and the PRNG's argument,
+float and rejection paths. It compares seeded draws exactly; only the
+return types of the unspecified default seed are checked.
+`utf8-coverage.lua` checks strict and lax decoding, iterator failure, and
+position bounds. After rejecting lead bytes at or above `0xfe`, the decoder
+has at most 31 payload bits, so the value cannot exceed `MAXUTF`. The slice
+size guard needs at least `INT_MAX + 1` bytes, beyond the test allocation
+budget.
+
+`os-coverage.lua` compares UTC/date range errors and virtual file moves and
+removals. Missing files keep the real errno through the writer; Lua's
+`os.remove` includes the filename, whereas `os.rename` omits it. Lines
+143–152 require shell execution, an opt-in embedding capability unavailable
+to the standalone comparison. Temp-name failure (176–177) needs host
+resource or permission failure. Line 290 follows `luaL_argerror`, and the
+false arm at 404 and return at 405 cannot be reached with a valid state.
+
+`io-coverage.lua` compares file handles, numeric scanning, buffered reads
+and writes, line iteration, and failures. Open errors keep their errno and
+use the appropriate return tuple or raised diagnostic. Reads and writes on
+incompatible handle modes use the existing device-error paths in both
+standalone and C-peer VMs, preserving validation order and the write count.
+Missing counters: 283–298 require the opt-in pipe capability, 306 requires
+`tmpfile` failure, and the newline append at 535 cannot grow the buffer:
+the line reader reserves a block and encounters the newline before filling it.
+
+`coroutine-coverage.lua` checks closing the main thread and a normal parent,
+argument errors, and forwarding a non-string wrapper error. Remaining
+counters at 35–45 are stack-capacity refusals during result or argument
+transfer; 84 needs `LUA_ERRMEM`; the default at 179 follows the exhaustive
+status cases (self-close does not return).
+
+`debug-coverage.lua` compares cross-thread active lines, upvalue identities
+and joining errors, and the debug console at EOF. The CLI syntax-error
+probe sends a separate console input stream. The remaining counters are
+stack-capacity refusal (37–38), success with userdata uservalue slots
+(70–83, only C-created with slots) and a C-installed hook (408–409).
+
+`package-coverage.lua` compares Lua loading failures and default results,
+path substitution, and the generic native-loader outcomes. The CLI probes
+exercise default path expansion at both startup buffer boundaries. The
+native root search success arm (591, 599–600) needs an actual resolved
+symbol; the generic build can only return an error there.
 
 ## Full baseline
 
