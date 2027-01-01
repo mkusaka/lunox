@@ -1996,6 +1996,8 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
     pub(crate) fn decoded(proto: &Proto, owners: &crate::chunk::NameOwners) -> Self {
         Self {
             key: Default::default(),
+            #[cfg(all(feature = "c-host", target_os = "linux"))]
+            parser_child_index: None,
             names: if owners.is_empty() {
                 Vec::new()
             } else {
@@ -2068,7 +2070,7 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
             (codegen, ".bind_literal_owners(&|bytes| ids.names.get(bytes.as_ref()).cloned());"),
             (codegen, "origin.bind_debug_identifiers(&self.proto, &ids.names);"),
             (bytevm, "let origin = crate::codegen::Origin::decoded(&proto, names);"),
-            (bytevm, "origin: f.origin.children()[index].clone(),"),
+            (bytevm, "let origin = f.origin.children()[index].clone();"),
             (bytevm + (ROOT / "src/kernels/dispatch.rs").read_text(encoding="utf8"), "Opcode::Closure => vm.new_closure(r, a, ins.bx())?,"),
         ):
             if source.count(edge) != 1:
@@ -6083,8 +6085,7 @@ fn publish_integer(cell: &Slot, value: i64) {
             return self.raise(Bytes(message)).map(|_| ());
         }
         self.peer.as_mut().unwrap().thread_handles.insert(id);"""
-        refused = """        let wire = peer.identity(object)?;
-        if !Self::host_approve(status, wire, layout)? {
+        refused = """        if !accepted {
             peer.identities.remove(&object);
             return self.host_quota_error();
         }"""
@@ -6117,8 +6118,7 @@ fn publish_integer(cell: &Slot, value: i64) {
             release_identity(L,identity_slot(L,value));
             continue;
         }"""
-        refused = """        let wire = peer.identity(object)?;
-        if !Self::host_approve(status, wire, layout)? {
+        refused = """        if !accepted {
             peer.identities.remove(&object);
             return self.host_quota_error();
         }"""
@@ -6150,7 +6150,7 @@ fn publish_integer(cell: &Slot, value: i64) {
                             "fn identity(&mut self, object: K)")
     if name == "forget_wrapper":
         host = (ROOT / "src/host_api.rs").read_text(encoding="utf8")
-        wrapper = """        self.host_register_object(super::gc::Object::Function(function), [1, 1])?;
+        wrapper = """        self.host_register_object(super::gc::Object::Function(function), [1, 1], None)?;
         self.callbacks.insert(function, Callback::Peer(handle));
         self.callback_slots
             .insert(function, vec![Rc::new(RefCell::new(state))]);"""

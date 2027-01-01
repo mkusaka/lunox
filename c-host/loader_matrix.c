@@ -1113,6 +1113,74 @@ static void parser_child_vectors(void) {
     }
 }
 
+typedef struct {
+    void *prototypes[4];
+    int loading, count;
+} PrototypeQuota;
+
+static void *prototype_alloc(void *ud, void *ptr, size_t old, size_t size) {
+    PrototypeQuota *probe = ud;
+    if (!size) {
+        for (int i = 0; ptr && i < probe->count; ++i)
+            if (probe->prototypes[i] == ptr) probe->prototypes[i] = NULL;
+        free(ptr);
+        return NULL;
+    }
+    int prototype = probe->loading && !ptr && old == LUA_NUMTYPES + 1 && size == 128;
+    void *result = realloc(ptr, size);
+    if (prototype && result) {
+        assert(probe->count < 4);
+        probe->prototypes[probe->count++] = result;
+    }
+    return result;
+}
+
+static void prototype_stage(lua_State *L, const PrototypeQuota *probe, int mask) {
+    lua_gc(L, LUA_GCCOLLECT);
+    for (int i = 0; i < 4; ++i)
+        assert((probe->prototypes[i] != NULL) == ((mask >> i) & 1));
+}
+
+static void surviving_prototypes(void) {
+    const char *source =
+        "return function() return function() return 41 end end,"
+        " function() return 42 end";
+    PrototypeQuota probe = {0};
+    lua_State *L = lua_newstate(prototype_alloc, &probe, 42);
+    assert(L);
+    luaL_openlibs(L);
+    lua_gc(L, LUA_GCSTOP);
+    lua_getglobal(L, "load");
+    lua_pushstring(L, source);
+    probe.loading = 1;
+    lua_call(L, 1, 1);
+    probe.loading = 0;
+    assert(lua_isfunction(L, 1) && probe.count == 4);
+    prototype_stage(L, &probe, 15);
+    lua_call(L, 0, 2);
+    prototype_stage(L, &probe, 14);
+    for (int i = 0; i < 2; ++i) {
+        lua_pushvalue(L, 1);
+        lua_call(L, 0, 1);
+    }
+    lua_remove(L, 1);
+    prototype_stage(L, &probe, 12);
+    lua_pushvalue(L, 1);
+    lua_call(L, 0, 1);
+    assert(lua_tointeger(L, -1) == 42);
+    lua_pop(L, 1);
+    lua_remove(L, 1);
+    prototype_stage(L, &probe, 4);
+    lua_call(L, 0, 1);
+    assert(lua_tointeger(L, -1) == 41);
+    lua_pop(L, 1);
+    prototype_stage(L, &probe, 4);
+    lua_pop(L, 1);
+    prototype_stage(L, &probe, 0);
+    lua_close(L);
+    puts("surviving child prototypes");
+}
+
 static void parser_child_vector_growth(void) {
     const char *source = "return function() return 42 end, function() end, "
                          "function() end, function() end, function() end";
@@ -1436,6 +1504,10 @@ int main(int argc, char **argv) {
                 runtime_cells(binary, refusals);
         return 0;
     }
+    if (argc == 2 && !strcmp(argv[1], "surviving-prototypes")) {
+        surviving_prototypes();
+        return 0;
+    }
     if (argc == 2 && !strcmp(argv[1], "child-vectors")) {
         parser_child_vectors();
         parser_child_vector_growth();
@@ -1455,6 +1527,7 @@ int main(int argc, char **argv) {
     parser_child_quota();
     parser_child_vectors();
     parser_child_vector_growth();
+    surviving_prototypes();
     c_parser_child_caches();
     parser_lexer_quota(LEXER_IDENTIFIER);
     parser_lexer_quota(LEXER_NUMERAL);

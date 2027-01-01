@@ -45,7 +45,8 @@ typedef union { LUAI_MAXALIGN; } HostAlign;
 typedef struct PrototypeAddress {
     Capacity code;
     Capacity lineinfo;
-    struct PrototypeAddress *next_child;
+    // References from the parent prototype and each instantiated closure.
+    size_t owners;
     Capacity upvalues;
     Capacity lexer;
     Capacity children;
@@ -324,23 +325,26 @@ static Identity *identity(lua_State *L, int64_t id, int tag) {
     return *slot;
 }
 
+static void release_prototype(lua_State *L,PrototypeAddress *prototype) {
+    if (!prototype || --prototype->owners) return;
+    PrototypeAddress **children=prototype->children.data;
+    for (size_t i=prototype->child_count; i>0; --i)
+        release_prototype(L,children[i-1]);
+    if (prototype->lexer.data)
+        client_resize(L,prototype->lexer.data,prototype->lexer.bytes,0);
+    if (prototype->code.data)
+        client_resize(L,prototype->code.data,prototype->code.bytes,0);
+    if (prototype->lineinfo.data)
+        client_resize(L,prototype->lineinfo.data,prototype->lineinfo.bytes,0);
+    if (prototype->upvalues.data)
+        client_resize(L,prototype->upvalues.data,prototype->upvalues.bytes,0);
+    if (prototype->children.data)
+        client_resize(L,prototype->children.data,prototype->children.bytes,0);
+    client_resize(L,prototype,PROTOTYPE_BYTES,0);
+}
+
 static void release_function(lua_State *L,FunctionAddress *fn) {
-    PrototypeAddress *prototype=fn->prototype;
-    while (prototype) {
-        PrototypeAddress *next=prototype->next_child;
-        if (prototype->lexer.data)
-            client_resize(L,prototype->lexer.data,prototype->lexer.bytes,0);
-        if (prototype->code.data)
-            client_resize(L,prototype->code.data,prototype->code.bytes,0);
-        if (prototype->lineinfo.data)
-            client_resize(L,prototype->lineinfo.data,prototype->lineinfo.bytes,0);
-        if (prototype->upvalues.data)
-            client_resize(L,prototype->upvalues.data,prototype->upvalues.bytes,0);
-        if (prototype->children.data)
-            client_resize(L,prototype->children.data,prototype->children.bytes,0);
-        client_resize(L,prototype,PROTOTYPE_BYTES,0);
-        prototype=next;
-    }
+    release_prototype(L,fn->prototype);
     client_resize(L,fn,fn->bytes,0);
 }
 
@@ -459,8 +463,10 @@ static int parser_lexer(lua_State *L,int64_t id,size_t size,volatile Capacity *c
     return resize_parser_lexer(L,&main->lexer,size);
 }
 
-static int register_constructor(lua_State *L,int64_t id,int function,uint64_t layout[2]) {
+static int register_constructor(lua_State *L,int64_t id,int function,uint64_t layout[2],
+                                const uint64_t child[2]) {
     if (function) {
+        if (child && (layout[1] || child[0]<3 || child[0]>INT64_MAX)) abort();
         /* A parser closure carries the anchor identity in place of the
          * closure kind flag. Reserve the anchor node before the prototype. */
         ObjectAddress *anchor=NULL;
@@ -490,7 +496,16 @@ static int register_constructor(lua_State *L,int64_t id,int function,uint64_t la
                 release_function(L,fn);
                 return 0;
             }
-            *fn->prototype=(PrototypeAddress){0};
+            *fn->prototype=(PrototypeAddress){.owners=1};
+        }
+        if (child) {
+            Identity *node=*identity_slot(L,(int64_t)child[0]);
+            PrototypeAddress *parent=node && node->id<0
+                ? ((FunctionAddress *)node)->prototype : NULL;
+            if (parent && child[1]<parent->child_count) {
+                fn->prototype=((PrototypeAddress **)parent->children.data)[child[1]];
+                ++fn->prototype->owners;
+            }
         }
         publish_function(L,id,fn);
         return 1;
@@ -1075,8 +1090,7 @@ static int open_parser_child(lua_State *L,PrototypeAddress *main,ParserResize re
     }
     PrototypeAddress *child=resize(L,NULL,PROTOTYPE_TAG,PROTOTYPE_BYTES);
     if (!child) return 0;
-    *child=(PrototypeAddress){.next_child=main->next_child,.parent=parent};
-    main->next_child=child;
+    *child=(PrototypeAddress){.owners=1,.parent=parent};
     main->active_child=child;
     ((PrototypeAddress **)children->data)[parent->child_count++]=child;
     return 1;
@@ -1093,6 +1107,7 @@ static int close_parser_child(lua_State *L,PrototypeAddress *main,ParserResize r
         *children=(Capacity){data,bytes};
     }
     main->active_child=child->parent==main ? NULL : child->parent;
+    child->parent=NULL;
     return 1;
 }
 
@@ -1686,15 +1701,17 @@ retry_request:
                 if (!transfer(L->fd,&size,sizeof(size),0)) abort();
                 accepted=parser_lexer(L,value,size,reader ? reader->lexer : NULL);
             } else {
-                uint64_t layout[2];
-                if (n!=sizeof(layout) || !transfer(L->fd,layout,sizeof(layout),0)) abort();
+                uint64_t layout[4];
+                if ((n!=16 && (status!=LX_NEW_CLOSURE || n!=32)) ||
+                    !transfer(L->fd,layout,n,0)) abort();
                 if (status==LX_BEGIN_RESIZE || status==LX_PARSER_RESIZE) {
                     accepted=begin_resize(L,&pending,value,layout,
                                           status==LX_PARSER_RESIZE ? constructor_alloc_once
                                                                    : constructor_alloc,
                                           status==LX_PARSER_RESIZE);
                 } else {
-                    accepted=register_constructor(L,value,status==LX_NEW_CLOSURE,layout);
+                    accepted=register_constructor(L,value,status==LX_NEW_CLOSURE,layout,
+                                                  n==32 ? layout+2 : NULL);
                 }
             }
             unsigned char reply[40]="objectready";
@@ -2609,7 +2626,7 @@ static void reserve_parser_closure(lua_State *L,const char *source,size_t size,
         }
         fn->prototype=retry_resize(L,NULL,PROTOTYPE_TAG,PROTOTYPE_BYTES);
         if (!fn->prototype) client_oom(L);
-        *fn->prototype=(PrototypeAddress){0};
+        *fn->prototype=(PrototypeAddress){.owners=1};
     }
 }
 
