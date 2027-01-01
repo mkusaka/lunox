@@ -4893,6 +4893,22 @@ earlier owners. The handler's normal-close supplement counts only closes
 whose frames lack a dispatch charge. Yield and unhandled failure restore
 the outer native depth before publishing stored frames.
 
+`protected_reentry_after_yield` in [transitions.rs](transitions.rs) composes
+the synchronous runner's shared entry and exit kernels with suspension,
+resume guard installation, the resume level, and a second synchronous
+entry. The parked stack and resume arguments survive the yield. The
+resumed guard count includes every parked protection. The second
+synchronous entry adds the guard count of its supplied frames and only
+their charge-eligible native levels. Both exits restore the caller's
+native depth and guard scope, even with arbitrary counter values at
+the end of dispatch. The proof assumes that counter arithmetic fits
+and takes the suspended, reentry and post-dispatch stacks as inputs.
+It leaves callback execution, host continuation routing and debug-row
+cleanup to the runtime. The C differential in `boundaries.c` checks
+successful and failing protected reentry in the message handler after a
+C metamethod yields, including the native depth before, inside and after
+reentry and the error seen by the closer.
+
 Direct interpreter dispatches use a separate counter. The admission
 guard for both direct and named heap dispatches uses the sum of that
 counter and the base depth. A protected call or coroutine materializes

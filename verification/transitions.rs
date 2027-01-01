@@ -412,6 +412,54 @@ fn nested_resume_guards(
     exchange(active, caller_guards);
 }
 
+// Each synchronous adapter restores its own caller's counters. When a
+// suspended caller resumes, its guard count comes from the parked frames,
+// and a synchronous reentry adds only the supplied stack's native charges.
+fn protected_reentry_after_yield(
+    native: &mut usize,
+    active: &mut Option<usize>,
+    stack: Stack,
+    reentry: &[Activation],
+    finished: &mut Stack,
+    values: Values,
+    args: Values,
+    dispatch_depth: usize,
+    dispatch_guards: Option<usize>,
+) -> (out: (Stack, ByteExit, usize, Option<usize>))
+    requires
+        *old(native) + charges(stack@, stack@.len()) <= usize::MAX,
+        match *old(active) {
+            Some(count) => count + guards(acts(stack@)) <= usize::MAX,
+            None => true,
+        },
+        *old(native) + 1 + charges(reentry@, reentry@.len()) <= usize::MAX,
+        guards(acts(stack@)) + guards(acts(reentry@)) <= usize::MAX,
+    ensures
+        out.0 == stack, out.1 == ByteExit::Return(args),
+        out.2 == *old(native) + 1 + charges(reentry@, reentry@.len()),
+        out.3 == Some((guards(acts(stack@)) + guards(acts(reentry@))) as usize),
+        *final(native) == *old(native), *final(active) == *old(active),
+{
+    let first = enter_protected_run(native, active, &stack);
+    *native = dispatch_depth;
+    *active = dispatch_guards;
+    leave_protected_run(native, active, first);
+    let (mut state, _) = publish(stack, Ok((values, true)));
+    let (stack, action) = begin_resume(&mut state, args).unwrap();
+    let caller_guards = enter_resume_guards(active, &stack);
+    let outer_depth = enter_resume_level(native);
+    let resumed_guards = *active;
+    let inner = enter_protected_run(native, active, reentry);
+    let entered = (*native, *active);
+    *native = dispatch_depth;
+    *active = dispatch_guards;
+    leave_protected_run(native, active, inner);
+    assert(*active == resumed_guards);
+    exchange(active, caller_guards);
+    rebase_pairs(finished, native, outer_depth);
+    (stack, action, entered.0, entered.1)
+}
+
 // The production stack operations used on the yield path preserve the
 // continuation below its peer callee, then restore innermost-first records.
 fn parked_api_resume(

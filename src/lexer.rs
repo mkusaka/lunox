@@ -550,7 +550,6 @@ impl<I: Input> Scanner<I> {
             };
         }
         if matches!(first, b'\'' | b'"') {
-            self.pop();
             return self.quoted(first).map(Token::Bytes);
         }
         let n = identifier_len(self.rest());
@@ -620,10 +619,15 @@ impl<I: Input> Scanner<I> {
         if self.peek() != Some(expected) {
             return Ok(false);
         }
+        self.save_current(scratch)?;
+        Ok(true)
+    }
+
+    fn save_current(&mut self, scratch: &mut usize) -> Result<(), &'static str> {
         *scratch += 1;
         self.reserve_lexeme(*scratch)?;
         self.advance(1);
-        Ok(true)
+        Ok(())
     }
 
     fn bracket_prefix(&mut self, bracket: u8, scratch: &mut usize) -> Result<usize, &'static str> {
@@ -701,91 +705,115 @@ impl<I: Input> Scanner<I> {
 
     fn quoted(&mut self, quote: u8) -> Result<Vec<u8>, &'static str> {
         let mut bytes = Vec::new();
+        let mut scratch = 0;
+        self.take_saved(quote, &mut scratch)?;
         loop {
             let start = self.pos;
-            self.plain(quote, b'\\', None)?;
+            self.plain(quote, b'\\', Some(&mut scratch))?;
             let end = self.pos;
-            if self.take(quote) {
+            if self.take_saved(quote, &mut scratch)? {
                 if bytes.is_empty() {
                     return Ok(self.input.as_ref()[start..end].to_vec());
                 }
                 bytes.extend_from_slice(&self.input.as_ref()[start..end]);
                 return Ok(bytes);
             }
-            if !self.take(b'\\') {
+            if !self.take_saved(b'\\', &mut scratch)? {
                 return Err("unfinished string");
             }
             bytes.extend_from_slice(&self.input.as_ref()[start..end]);
             if self.newline() {
                 bytes.push(b'\n');
             } else {
-                self.escape(&mut bytes)?;
+                self.escape(&mut bytes, scratch)?;
             }
+            scratch = 1 + bytes.len();
+        }
+    }
+
+    fn escape_error<T>(
+        &mut self,
+        scratch: &mut usize,
+        message: &'static str,
+    ) -> Result<T, &'static str> {
+        if self.peek().is_some() {
+            self.save_current(scratch)?;
+        }
+        Err(message)
+    }
+
+    // Read the next digit after saving the escape introducer or previous digit.
+    fn escape_hex_digit(&mut self, scratch: &mut usize) -> Result<u32, &'static str> {
+        self.save_current(scratch)?;
+        match self.peek().and_then(digit) {
+            Some(value) => Ok(value),
+            None => self.escape_error(scratch, "hexadecimal digit expected"),
         }
     }
 
     #[inline(never)]
-    fn escape(&mut self, bytes: &mut Vec<u8>) -> Result<(), &'static str> {
-        match self.pop().ok_or("unfinished string")? {
-            b'a' => bytes.push(7),
-            b'b' => bytes.push(8),
-            b'f' => bytes.push(12),
-            b'n' => bytes.push(b'\n'),
-            b'r' => bytes.push(b'\r'),
-            b't' => bytes.push(b'\t'),
-            b'v' => bytes.push(11),
-            b @ (b'\\' | b'\'' | b'"') => bytes.push(b),
-            b'z' => self.skip_space(),
-            b'x' => {
-                let hi = self
-                    .pop()
-                    .and_then(digit)
-                    .ok_or("hexadecimal digit expected")?;
-                let lo = self
-                    .pop()
-                    .and_then(digit)
-                    .ok_or("hexadecimal digit expected")?;
-                bytes.push((hi * 16 + lo) as u8);
+    fn escape(&mut self, bytes: &mut Vec<u8>, mut scratch: usize) -> Result<(), &'static str> {
+        let value = match self.peek().ok_or("unfinished string")? {
+            b'a' => 7,
+            b'b' => 8,
+            b'f' => 12,
+            b'n' => b'\n',
+            b'r' => b'\r',
+            b't' => b'\t',
+            b'v' => 11,
+            b @ (b'\\' | b'\'' | b'"') => b,
+            b'z' => {
+                self.advance(1);
+                self.skip_space();
+                return Ok(());
             }
-            b'u' => self.unicode(bytes)?,
-            b @ b'0'..=b'9' => {
-                let mut n = u16::from(b - b'0');
-                for _ in 0..2 {
-                    if let Some(d @ b'0'..=b'9') = self.peek() {
-                        n = n * 10 + u16::from(d - b'0');
-                        self.pop();
-                    }
+            b'x' => {
+                let hi = self.escape_hex_digit(&mut scratch)?;
+                let lo = self.escape_hex_digit(&mut scratch)?;
+                (hi * 16 + lo) as u8
+            }
+            b'u' => return self.unicode(bytes, scratch),
+            b'0'..=b'9' => {
+                let mut n = 0;
+                for _ in 0..3 {
+                    let Some(d @ b'0'..=b'9') = self.peek() else {
+                        break;
+                    };
+                    n = n * 10 + u16::from(d - b'0');
+                    self.save_current(&mut scratch)?;
                 }
                 let Ok(value) = u8::try_from(n) else {
-                    // Lua's esccheck saves the lookahead after the digits.
-                    self.pop();
-                    return Err("decimal escape too large");
+                    return self.escape_error(&mut scratch, "decimal escape too large");
                 };
                 bytes.push(value);
+                return Ok(());
             }
-            _ => return Err("invalid escape sequence"),
-        }
+            _ => return self.escape_error(&mut scratch, "invalid escape sequence"),
+        };
+        self.advance(1);
+        bytes.push(value);
         Ok(())
     }
 
     // Lua accepts the original UTF-8 range up to 31 bits, including surrogates.
-    fn unicode(&mut self, bytes: &mut Vec<u8>) -> Result<(), &'static str> {
-        if self.pop() != Some(b'{') {
-            return Err("missing '{'");
+    fn unicode(&mut self, bytes: &mut Vec<u8>, mut scratch: usize) -> Result<(), &'static str> {
+        self.save_current(&mut scratch)?;
+        if self.peek() != Some(b'{') {
+            return self.escape_error(&mut scratch, "missing '{'");
         }
-        let mut code = self
-            .pop()
-            .and_then(digit)
-            .ok_or("hexadecimal digit expected")?;
-        while let Some(n) = self.peek().and_then(digit) {
-            self.pop();
+        let mut code = self.escape_hex_digit(&mut scratch)?;
+        loop {
+            self.save_current(&mut scratch)?;
+            let Some(n) = self.peek().and_then(digit) else {
+                break;
+            };
             if code > 0x07ff_ffff {
-                return Err("UTF-8 value too large");
+                return self.escape_error(&mut scratch, "UTF-8 value too large");
             }
             code = (code << 4) | n;
         }
-        if self.pop() != Some(b'}') {
-            return Err("missing '}'");
+        if !self.take(b'}') {
+            return self.escape_error(&mut scratch, "missing '}'");
         }
         if code < 128 {
             bytes.push(code as u8);

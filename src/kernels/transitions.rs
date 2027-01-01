@@ -2,11 +2,11 @@
 #[cfg(verus_keep_ghost)]
 use super::*;
 #[cfg(not(verus_keep_ghost))]
-use crate::kernels::accounting::repay_boundary;
+use crate::kernels::accounting::{enter_run, repay_boundary};
 #[cfg(not(verus_keep_ghost))]
 use crate::kernels::handler_frames::native_call_full;
 #[cfg(not(verus_keep_ghost))]
-use crate::kernels::protected::{protected_boundary, repay_native, suspend_closer};
+use crate::kernels::protected::{charged_depth, protected_boundary, repay_native, suspend_closer};
 #[cfg(not(verus_keep_ghost))]
 use crate::kernels::return_route::FrameKind;
 #[cfg(not(verus_keep_ghost))]
@@ -641,6 +641,57 @@ pub(crate) fn protected_count(stack: &[Activation]) -> usize {
     #[cfg(verus_keep_ghost)]
     proof! { assert(stack@.take(i as int)=~=stack@); }
     count
+}
+
+// A synchronous run inherits guard tracking. A parked host boundary
+// still catches, but only a fresh boundary contributes to native depth.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub(crate) struct ProtectedRun {
+    pub(crate) floor: usize,
+    pub(crate) guards: Option<usize>,
+}
+
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(saved =>
+    requires
+        *old(native) + charges(stack@, stack@.len()) <= usize::MAX,
+        match *old(active) {
+            Some(count) => count + guards(acts(stack@)) <= usize::MAX,
+            None => true,
+        },
+    ensures
+        saved.floor == *old(native), saved.guards == *old(active),
+        *final(native) == saved.floor + charges(stack@, stack@.len()),
+        *final(active) == match *old(active) {
+            Some(count) => Some((count + guards(acts(stack@))) as usize),
+            None => None,
+        },
+))]
+pub(crate) fn enter_protected_run(
+    native: &mut usize,
+    active: &mut Option<usize>,
+    stack: &[Activation],
+) -> ProtectedRun {
+    let guards = *active;
+    let floor = enter_run(native, charged_depth(stack));
+    let count = protected_count(stack);
+    if let Some(active) = active {
+        *active += count;
+    }
+    ProtectedRun { floor, guards }
+}
+
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    ensures *final(native) == saved.floor, *final(active) == saved.guards,
+))]
+pub(crate) fn leave_protected_run(
+    native: &mut usize,
+    active: &mut Option<usize>,
+    saved: ProtectedRun,
+) {
+    *active = saved.guards;
+    *native = saved.floor;
 }
 
 // Resume starts a new guard scope, even if the caller tracks no guards.

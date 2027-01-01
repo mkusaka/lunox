@@ -13,22 +13,20 @@ use crate::kernels::handler_frames::{
 #[cfg(feature = "c-host")]
 use crate::kernels::host_threads::resume_count;
 pub(super) use crate::kernels::protected::forward_protected_overflow;
-use crate::kernels::protected::{
-    charged_depth, normal_close_depth, recovery_handler, resume_closer,
-};
+use crate::kernels::protected::{normal_close_depth, recovery_handler, resume_closer};
 use crate::kernels::reachability::{ThreadPart, scan_thread};
 use crate::kernels::return_route::{ReturnTo, return_to};
 use crate::kernels::scoped::scoped;
-#[cfg(feature = "c-host")]
-use crate::kernels::transitions::host_entry;
 use crate::kernels::transitions::{
     ChildStep, Failure, Follow, ResetStep, State, Unwound, begin_thread_close, catching_boundary,
-    close_refusal, drive_children, enter_pairs, enter_protected, enter_resume_guards,
-    enter_resume_level, exchange, follow, kind, leave_boundary, leave_frame, pairs_results,
-    park_activation, park_child, pop_frame, protected_count, publish, push_frame, rebase_pairs,
-    recover_closer, recover_frames, rejoin_unwound, reset_frames, resume_body_error,
-    resume_thread_state, return_success, store_state,
+    close_refusal, drive_children, enter_pairs, enter_protected, enter_protected_run,
+    enter_resume_guards, enter_resume_level, exchange, follow, kind, leave_boundary, leave_frame,
+    leave_protected_run, pairs_results, park_activation, park_child, pop_frame, publish,
+    push_frame, rebase_pairs, recover_closer, recover_frames, rejoin_unwound, reset_frames,
+    resume_body_error, resume_thread_state, return_success, store_state,
 };
+#[cfg(feature = "c-host")]
+use crate::kernels::transitions::{host_entry, protected_count};
 
 pub(crate) enum Activation {
     Pairs(PairsSlots),
@@ -1941,13 +1939,10 @@ impl Lua {
     fn run_protected_stack(&mut self, stack: &mut Stack, action: ByteExit) -> Result<Stop> {
         // A fresh synchronous entry includes the host protection record.
         // Only this native invocation pays for it.
-        let guards = self.debug_state.guards;
-        let outer = enter_run(&mut self.native_depth, charged_depth(stack));
-        self.debug_state.add_guards(protected_count(stack));
+        let run = enter_protected_run(&mut self.native_depth, &mut self.debug_state.guards, stack);
         let mut traced = Vec::new();
-        let result = self.resume_traced(stack, action, outer, false, &mut traced, false);
-        exchange(&mut self.debug_state.guards, guards);
-        exchange(&mut self.native_depth, outer);
+        let result = self.resume_traced(stack, action, run.floor, false, &mut traced, false);
+        leave_protected_run(&mut self.native_depth, &mut self.debug_state.guards, run);
         if result.is_ok() || !self.unrecoverable() {
             finish_traced_rows(traced, &mut self.debug_state);
         }

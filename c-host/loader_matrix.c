@@ -460,7 +460,7 @@ static void c_parser_child_caches(void) {
 typedef struct {
     char source[192];
     void *lexer, *garbage;
-    size_t length, prefix, capacity, released;
+    size_t length, prefix, second_piece_end, capacity, released;
     int reads, live, growths, attempts, refusals, enabled, capture_garbage;
     int freed_before_retry;
 } LexerQuota;
@@ -505,7 +505,7 @@ static void *lexer_alloc(void *ud, void *ptr, size_t old, size_t size) {
 
 static const char *read_lexer_quota(lua_State *L, void *ud, size_t *size) {
     LexerQuota *probe = ud;
-    size_t first = probe->prefix + 32, second = probe->prefix + 72;
+    size_t first = probe->prefix + 32, second = probe->prefix + probe->second_piece_end;
     switch (++probe->reads) {
     case 1:
         *size = first;
@@ -539,7 +539,10 @@ static int guest_lexer_quota_reader(lua_State *L) {
     return 1;
 }
 
-typedef enum { LEXER_IDENTIFIER, LEXER_NUMERAL, LEXER_LONG_STRING, LEXER_LONG_COMMENT } LexerToken;
+typedef enum {
+    LEXER_IDENTIFIER, LEXER_NUMERAL, LEXER_LONG_STRING, LEXER_LONG_COMMENT, LEXER_QUOTED_STRING,
+    LEXER_QUOTED_ESCAPES
+} LexerToken;
 
 static void parser_lexer_quota(LexerToken token) {
     static const struct {
@@ -550,6 +553,8 @@ static void parser_lexer_quota(LexerToken token) {
         [LEXER_IDENTIFIER] = {6, 'a', "local %s=42;return %s"},
         [LEXER_NUMERAL] = {7, '0', "return %s"},
         [LEXER_LONG_STRING] = {8, 'a', "return #[[%s]]-37"},
+        [LEXER_QUOTED_STRING] = {8, 'a', "return #\"%s\"-38"},
+        [LEXER_QUOTED_ESCAPES] = {8, 'a', "return #'%s'-29"},
         [LEXER_LONG_COMMENT] = {2, '=', "--[%s[body\r\n]%s] return 42"},
     };
     char spelling[81];
@@ -559,11 +564,21 @@ static void parser_lexer_quota(LexerToken token) {
         memcpy(spelling + 20, "\r\n", 2);
         memcpy(spelling + 60, "]=", 2);
     }
+    if (token == LEXER_QUOTED_ESCAPES) {
+        // The first hex digit grows the 48-byte buffer while it is saved
+        // alongside the backslash and 'x'. The closing quote then needs 73 bytes.
+        memcpy(spelling + 45, "\\x41", 4);
+        memcpy(spelling + 66, "\\u{041}", 7);
+    }
     spelling[sizeof(spelling) - 1] = '\0';
     for (int guest = 0; guest <= 1; ++guest) {
         for (int stream = 0; stream <= 1; ++stream) {
             for (int refusals = 0; refusals <= 2; ++refusals) {
-                LexerQuota probe = {.prefix = cases[token].prefix, .refusals = refusals};
+                LexerQuota probe = {
+                    .prefix = cases[token].prefix,
+                    .second_piece_end = token == LEXER_QUOTED_ESCAPES ? 49 : 72,
+                    .refusals = refusals,
+                };
                 int length = snprintf(probe.source, sizeof(probe.source), cases[token].format,
                                       spelling, spelling);
                 assert(length > 0 && (size_t)length < sizeof(probe.source));
@@ -916,6 +931,8 @@ int main(int argc, char **argv) {
     parser_lexer_quota(LEXER_NUMERAL);
     parser_lexer_quota(LEXER_LONG_STRING);
     parser_lexer_quota(LEXER_LONG_COMMENT);
+    parser_lexer_quota(LEXER_QUOTED_STRING);
+    parser_lexer_quota(LEXER_QUOTED_ESCAPES);
     guest_parser_quota(0);
     for (int growth = 0; growth <= 1; ++growth) {
         guest_parser_cache_quota(growth);

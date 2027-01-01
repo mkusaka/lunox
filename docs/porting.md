@@ -170,9 +170,10 @@ the scanner anchor. A reader that keeps the anchor can inspect the cache
 during a refill and after a syntax error. A successful parse removes the
 cache entry even when the reader keeps the anchor alive. The individual
 cached constants remain outside this model.
-The loader matrix compares allocator refusal while scanning a long string
-body or long comment delimiter in contiguous and split C and guest loads.
-Quoted strings still lack matching lexer buffer growth.
+The loader matrix compares allocator refusal while scanning quoted strings,
+long string bodies and long comment delimiters in contiguous and split C
+and guest loads. A quoted-string case triggers growth while temporarily
+saving a hexadecimal escape and again while saving the closing quote.
 
 The loader matrix also checks emergency reclamation on the guest text
 parser's main `_ENV` descriptor shrink from 64 to 16 bytes. With automatic
