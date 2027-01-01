@@ -1182,8 +1182,15 @@ Existing partial evidence in [dispatch.rs](dispatch.rs):
   Wrong routing, swapped helper operands, right-first lookup and a wrong
   suffix event offset each fail Verus (217/1). The following transfer of
   the dispatch error into protected recovery is still open in those rows.
-  `read_post`, `write_post` and `unary_post` still start from arbitrary
-  selected-operation answers.
+- `read_post` uses `lookup_chain` for GETTABUP, GETTABLE, GETI, GETFIELD
+  and SELF. It gives the first raw hit priority, resolves function-valued
+  handlers with the current receiver and original key, and distinguishes
+  absence on a table from a type error. At 2,000 redirects it permits only
+  the last raw probe. Changing that hit to nil fails Verus (230/1).
+  Constant-field materialization, normalization, raw field/metatable
+  replies and error decoration are VM answers. Protection still needs
+  to consume the local error. `write_post` and `unary_post` still start
+  from arbitrary selected-operation answers.
 - `close_call` describes Discard and the request for one selected
   closer; `return_post` covers preparation, not closer resolution and
   return/error delivery. The ERRNNIL arm of `step_post` constrains the
@@ -1202,16 +1209,16 @@ Existing partial evidence in [dispatch.rs](dispatch.rs):
 | 8 LOADNIL | `register_step` | — | — | — |
 | 9 GETUPVAL | `register_step` | — | — | Cells, upvalue read |
 | 10 SETUPVAL | `register_step` | — | — | Cells, upvalue write/alias |
-| 11 GETTABUP | `register_step` | R | | Cells, upvalue read, constant lookup, blame |
-| 12 GETTABLE | `register_step` | R | | key lookup, blame |
-| 13 GETI | `register_step` | R | | integer key lookup, blame |
-| 14 GETFIELD | `register_step` | R | | constant lookup, blame |
+| 11 GETTABUP | `register_step` | R | `read_post` (local) | Cells, upvalue read, constant key, raw probes, blame |
+| 12 GETTABLE | `register_step` | R | `read_post` (local) | key normalization, raw probes, blame |
+| 13 GETI | `register_step` | R | `read_post` (local) | integer key, raw probes, blame |
+| 14 GETFIELD | `register_step` | R | `read_post` (local) | constant key, raw probes, blame |
 | 15 SETTABUP | `register_step` | R | | Cells, upvalue read, assignment, blame |
 | 16 SETTABLE | `register_step` | R | | assignment, blame |
 | 17 SETI | `register_step` | R | | assignment, blame |
 | 18 SETFIELD | `register_step` | R | | assignment, blame |
 | 19 NEWTABLE | `register_step` | — | | allocation |
-| 20 SELF | `register_step` | R | | constant lookup, blame |
+| 20 SELF | `register_step` | R | `read_post` (local) | constant key, raw probes, blame |
 | 21 ADDI | `register_step` | R, H | `math_post` | arithmetic answers (below) |
 | 22 ADDK | `register_step` | R, H | `math_post` | arithmetic answers |
 | 23 SUBK | `register_step` | R, H | `math_post` | arithmetic answers |

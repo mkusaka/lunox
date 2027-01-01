@@ -22,7 +22,7 @@
 //!
 //! VM, arbitrary answers that leave the frame's registers, pc, top and
 //! spill alone except where said: upvalue, set_upvalue (which may write the value to one
-//! register, the case of a cell shared with this frame), lookup_op, lookup_constant, assign_op,
+//! register, the case of a cell shared with this frame), assign_op,
 //! prepare_register_unary, new_table, new_closure, hidden_argument,
 //! start_close, track_local, track_iterator,
 //! expose, hooked, has_metatable, concat_registers (a run it returns
@@ -39,6 +39,8 @@
 //! raw field values, callable admission, primitive/concat/miss results
 //! and diagnostics; no arbitrary Operation::Call answer is supplied.
 //! A helper probe models the raw fields as they are after any hook edits.
+//! Index reads use lookup_chain, with storage normalization, raw probes,
+//! constant-key materialization and error formatting supplied by the VM.
 //!
 //! primitive_math, Control::prepare and Control::advance are arbitrary
 //! functions of their arguments.
@@ -62,6 +64,9 @@ use binary_fallback_kernel::{BinaryRoute, arithmetic_helper_operation, binary_fa
 #[path = "../src/kernels/fallback.rs"]
 mod fallback_kernel;
 use fallback_kernel::{arithmetic_event_index, arithmetic_operands};
+#[path = "../src/kernels/index_chain.rs"]
+mod index_chain_kernel;
+use index_chain_kernel::lookup_chain;
 #[path = "../src/kernels/at.rs"]
 mod at_kernel;
 pub(crate) use at_kernel::*;
@@ -83,7 +88,7 @@ pub struct Number { pub bits: i64, pub exact: bool }
 // Float carries an abstract payload and whether it has an exact integer
 // value, which is all numeric_primitive reads of it.
 #[derive(Clone,Copy,PartialEq,Eq,Structural)]
-pub enum Value { Nil, Bool(bool), Int(i64), Float(Number), Bytes(u64), Table(u64),
+pub enum Value { Nil, Bool(bool), Int(i64), Float(Number), Bytes(u64), Table(usize),
     Userdata(u64), Native(u64), Function(u64) }
 
 #[derive(Clone,Copy,PartialEq,Eq,Structural)]
@@ -130,7 +135,8 @@ impl Instruction {
 // pc the position after the words the instruction consumed.
 #[derive(Clone,Copy)]
 enum Blame { Raw, Register(usize), Upvalue(usize), Assignment(bool,usize), Arithmetic(Instruction),
-    Uncallable(usize), Global(usize), Loop, Unsupported, Instruction, Metamethod(&'static str), MalformedHelper }
+    Uncallable(usize), Global(usize), Loop, Unsupported, Instruction, Metamethod(&'static str), MalformedHelper,
+    IndexType(Value), IndexLimit, FieldKey }
 
 #[derive(Clone,Copy)]
 struct Error { blame: Blame, cause: u64, pc: usize }
@@ -668,6 +674,7 @@ struct Lua {
     meta: Vec<Value>, unrecoverable: bool,
     // Raw fields and outcomes of primitive computation after a missing method.
     methods: Vec<(Value, &'static str, Value)>, miss: Result<Value>,
+    index_hits: Vec<(usize, Value, Value)>,
     // What the loop accelerator leaves in the registers and returns.
     accelerated: Vec<Value>, accelerate_result: Result<()>,
     // SETLIST, CALL, RETURN and the variadic setups.
@@ -715,11 +722,56 @@ impl Lua {
         self.unit
     }
     fn lookup_op(&mut self, base: Value, key: Value) -> (out: Result<Operation>)
-        ensures out == answer(*old(self)), logged(*old(self), *final(self), Ev::Lookup(base, key)),
-    { self.take(Ghost(Ev::Lookup(base, key))) }
+        ensures lookup_answer(index_answers(*old(self)), base, key, out),
+            logged(*old(self), *final(self), Ev::Lookup(base, key)),
+    {
+        self.record(Ghost(Ev::Lookup(base, key)));
+        self.read_index_answer(base, key)
+    }
     fn lookup_constant(&mut self, r: &Frame, base: Value, n: usize) -> (out: Result<Operation>)
-        ensures out == answer(*old(self)), logged(*old(self), *final(self), Ev::LookupConstant(base, n)),
-    { self.take(Ghost(Ev::LookupConstant(base, n))) }
+        ensures field_lookup(index_answers(*old(self)), *r, base, n, out),
+            logged(*old(self), *final(self), Ev::LookupConstant(base, n)),
+    {
+        self.record(Ghost(Ev::LookupConstant(base, n)));
+        match r.constant(n) {
+            Ok(key @ Value::Bytes(_)) => self.read_index_answer(base, key),
+            _ => Err(Error { blame: Blame::FieldKey, cause: 0, pc: 0 }),
+        }
+    }
+    fn read_index_answer(&self, base: Value, key: Value) -> (out: Result<Operation>)
+        ensures lookup_answer(index_answers(*self), base, key, out),
+    {
+        let raw_at = |id: usize| -> (v: Option<Value>)
+            ensures v == index_raw(index_answers(*self), id, key),
+        { self.index_probe(id, key) };
+        let key_at = || -> (v: Value) ensures v == key { key };
+        lookup_chain(self, base, raw_at, key_at, Ghost(key))
+    }
+    fn index_probe(&self, id: usize, key: Value) -> (out: Option<Value>)
+        ensures out == raw_field(self.index_hits@, id, key),
+    {
+        let mut i = 0;
+        assert(self.index_hits@.skip(0) =~= self.index_hits@);
+        while i < self.index_hits.len()
+            invariant i <= self.index_hits.len(),
+                raw_field(self.index_hits@.skip(i as int), id, key) == raw_field(self.index_hits@, id, key),
+            decreases self.index_hits.len() - i,
+        {
+            let (table, k, value) = self.index_hits[i];
+            assert(self.index_hits@.skip(i as int).first() == (table, k, value));
+            if table == id && k == key { return Some(value); }
+            assert(self.index_hits@.skip(i as int).skip(1) =~= self.index_hits@.skip(i as int + 1));
+            i += 1;
+        }
+        assert(self.index_hits@.skip(i as int).len() == 0);
+        None
+    }
+    fn index_error(&self, base: &Value) -> (out: Error)
+        ensures out == blamed(Blame::IndexType(*base), raw(), 0),
+    { Error { blame: Blame::IndexType(*base), cause: 0, pc: 0 } }
+    fn index_chain_error(&self) -> (out: Error)
+        ensures out == blamed(Blame::IndexLimit, raw(), 0),
+    { Error { blame: Blame::IndexLimit, cause: 0, pc: 0 } }
     fn assign_op(&mut self, base: Value, key: Value, value: Value) -> (out: Result<Operation>)
         ensures out == answer(*old(self)), logged(*old(self), *final(self), Ev::Assign(base, key, value)),
     { self.take(Ghost(Ev::Assign(base, key, value))) }
@@ -916,6 +968,82 @@ spec fn probe(fields: Seq<(Value, &'static str, Value)>, value: Value, field: &s
     if fields.len() == 0 { None } else {
         let (key, name, answer) = fields.first();
         if key == value && name@ == field@ { Some(answer) } else { probe(fields.skip(1), value, field) }
+    }
+}
+
+struct IndexAnswers {
+    hits: Seq<(usize, Value, Value)>,
+    methods: Seq<(Value, &'static str, Value)>,
+}
+
+spec fn index_answers(vm: Lua) -> IndexAnswers {
+    IndexAnswers { hits: vm.index_hits@, methods: vm.methods@ }
+}
+
+spec fn raw_field(hits: Seq<(usize, Value, Value)>, table: usize, key: Value) -> Option<Value>
+    decreases hits.len(),
+{
+    if hits.len() == 0 { None } else {
+        let (t, k, v) = hits.first();
+        if table == t && key == k { Some(v) } else { raw_field(hits.skip(1), table, key) }
+    }
+}
+
+spec fn index_raw(s: IndexAnswers, table: usize, key: Value) -> Option<Value> {
+    raw_field(s.hits, table, key)
+}
+
+spec fn index_value(s: IndexAnswers, base: Value, key: Value) -> Option<Value> {
+    if let Value::Table(id) = base { index_raw(s, id, key) } else { None }
+}
+
+spec fn index_reached(s: IndexAnswers, root: Value, key: Value, hops: nat) -> Option<Value>
+    decreases hops,
+{
+    if hops == 0 { Some(root) } else {
+        match index_reached(s, root, key, (hops - 1) as nat) {
+            Some(base) if index_value(s, base, key) is None =>
+                match probe(s.methods, base, "__index") {
+                    Some(v) if !(v is Function || v is Native) => Some(v),
+                    _ => None,
+                },
+            _ => None,
+        }
+    }
+}
+
+spec fn index_terminal(s: IndexAnswers, base: Value, key: Value, hops: nat, out: Result<Operation>) -> bool {
+    match index_value(s, base, key) {
+        Some(v) => out == Ok::<Operation, Error>(Operation::Ready(v)),
+        None if hops == 2000 => out == Err::<Operation, Error>(blamed(Blame::IndexLimit, raw(), 0)),
+        None => match probe(s.methods, base, "__index") {
+            None if base is Table => out == Ok::<Operation, Error>(Operation::Ready(Value::Nil)),
+            None => out == Err::<Operation, Error>(blamed(Blame::IndexType(base), raw(), 0)),
+            Some(f) if f is Native || f is Function => out matches Ok(Operation::Call(callee, args, event))
+                && callee == f && args@ == seq![base, key] && event == "index",
+            _ => false,
+        },
+    }
+}
+
+spec fn lookup_answer(s: IndexAnswers, root: Value, key: Value, out: Result<Operation>) -> bool {
+    exists |hops: nat| 0 <= hops <= 2000 &&
+        match #[trigger] index_reached(s, root, key, hops) {
+            Some(base) => index_terminal(s, base, key, hops, out),
+            None => false,
+        }
+}
+
+proof fn lookup_exit(s: IndexAnswers, root: Value, base: Value, key: Value, hops: nat, out: Result<Operation>)
+    requires hops <= 2000, index_reached(s, root, key, hops) == Some(base),
+        index_terminal(s, base, key, hops, out),
+    ensures lookup_answer(s, root, key, out),
+{}
+
+spec fn field_lookup(s: IndexAnswers, r: Frame, base: Value, n: usize, out: Result<Operation>) -> bool {
+    match got(r.consts@, n as int) {
+        Ok(key @ Value::Bytes(_)) => lookup_answer(s, base, key, out),
+        _ => out == Err::<Operation, Error>(blamed(Blame::FieldKey, raw(), 0)),
     }
 }
 
@@ -1297,12 +1425,26 @@ spec fn upfront(r0: Frame, r1: Frame, v1: Lua, out: Result<Option<Step>>) -> boo
 // Names the frame between the two effects of SELF for the solver.
 spec fn witness(r: Frame) -> bool { true }
 
+spec fn index_request(s: IndexAnswers, r: Frame, event: Ev, ans: Result<Operation>) -> bool {
+    match event {
+        Ev::Lookup(base, key) => lookup_answer(s, base, key, ans),
+        Ev::LookupConstant(base, n) => field_lookup(s, r, base, n, ans),
+        _ => false,
+    }
+}
+
+spec fn lookup_selected(s: IndexAnswers, v1: Lua, r0: Frame, r1: Frame, log: Seq<Ev>,
+                        event: Ev, dest: Destination, blame: Blame, out: Result<Option<Step>>) -> bool {
+    exists |ans: Result<Operation>| #[trigger] index_request(s, r0, event, ans)
+        && selected(log.push(event), ans, v1, r0, r1, dest, None, Some(blame), out)
+}
+
 // SELF: the receiver is copied to A+1, then looked up.
 spec fn self_call(v0: Lua, v1: Lua, r0: Frame, rm: Frame, r1: Frame, ins: Instruction, b: Value,
                   out: Result<Option<Step>>) -> bool {
     written(r0, rm, ins.ra + 1, b, true)
-        && selected(v0.log@.push(Ev::LookupConstant(b, ins.rc)), answer(v0), v1, rm, r1,
-                    Destination::Register(ins.ra), None, Some(Blame::Register(ins.rb)), out)
+        && lookup_selected(index_answers(v0), v1, rm, r1, v0.log@, Ev::LookupConstant(b, ins.rc),
+                           Destination::Register(ins.ra), Blame::Register(ins.rb), out)
 }
 
 spec fn lookups(n: Opcode) -> bool {
@@ -1318,19 +1460,19 @@ spec fn read_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, name: Opcode, ins: Ins
     // SELF copies the receiver before the lookup, so a failing or calling
     // lookup still observes the copy and nothing else.
     match base {
-        Err(_) => upfront(r0, r1, v1, out),
+        Err(e) => out == Err::<Option<Step>, Error>(e) && r1 == r0 && v1.log@ == read,
         Ok(b) => if name == Opcode::SelfOp {
             if ins.ra + 1 < r0.regs.len() {
                 exists |rm: Frame| #![trigger witness(rm)]
                     witness(rm) && self_call(v0, v1, r0, rm, r1, ins, b, out)
             } else {
-                upfront(r0, r1, v1, out)
+                out == Err::<Option<Step>, Error>(raw()) && r1 == r0 && v1.log@ == read
             }
         } else {
             match index_key(r0, name, ins, b) {
-                None => upfront(r0, r1, v1, out),
-                Some(event) => selected(read.push(event), answer(v0), v1, r0, r1,
-                                        Destination::Register(ins.ra), None, Some(blame), out),
+                None => out == Err::<Option<Step>, Error>(raw()) && r1 == r0 && v1.log@ == read,
+                Some(event) => lookup_selected(index_answers(v0), v1, r0, r1, read, event,
+                                               Destination::Register(ins.ra), blame, out),
             }
         },
     }

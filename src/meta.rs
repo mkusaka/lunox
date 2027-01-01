@@ -3,6 +3,7 @@ use super::{
     Key, Lua, Result, Value, Values, at, binary, gc, locals::Bindings, render, truth, unary,
 };
 use crate::kernels::binary_fallback::{BinaryRoute, binary_fallback, binary_route};
+use crate::kernels::index_chain::lookup_chain;
 
 // The native call starts with ordinary argument roots. On the first
 // guest callback, editable debug cells take over the live values.
@@ -504,33 +505,19 @@ impl Lua {
 
     pub(super) fn lookup_chain(
         &self,
-        mut base: Value,
+        base: Value,
         probe: impl Fn(usize) -> Option<Value>,
         key: impl FnOnce() -> Value,
     ) -> Result<Operation> {
-        for _ in 0..2000 {
-            if let Value::Table(id) = base
-                && let Some(raw) = probe(id)
-            {
-                return Ok(Operation::Ready(raw));
-            }
-            match self.metamethod(&base, "__index") {
-                None if matches!(base, Value::Table(_)) => return Ok(Operation::Ready(Value::Nil)),
-                None => return Err(index_error(&base)),
-                Some(f @ (Value::Function(_) | Value::Native(_))) => {
-                    return Ok(Operation::Call(f, vec![base, key()], "index"));
-                }
-                Some(other) => base = other,
-            }
-        }
-        // Each redirect ends with a raw lookup. The final one can
-        // still hit, but cannot start another metamethod dispatch.
-        if let Value::Table(id) = base
-            && let Some(raw) = probe(id)
-        {
-            return Ok(Operation::Ready(raw));
-        }
-        Err("'__index' chain too long; possible loop".into())
+        lookup_chain(self, base, probe, key)
+    }
+
+    pub(crate) fn index_error(&self, base: &Value) -> String {
+        index_error(base)
+    }
+
+    pub(crate) fn index_chain_error(&self) -> String {
+        "'__index' chain too long; possible loop".into()
     }
 
     // Generic rawset invalidates the negative handler cache even on

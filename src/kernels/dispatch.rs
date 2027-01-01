@@ -106,6 +106,8 @@ fn read_index(vm: &mut Lua, r: &mut Frame, name: Opcode, ins: Instruction) -> Re
     } else {
         r.read(b)?
     };
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost receiver = base; }
     let found = match name {
         Opcode::Gettable => vm.lookup_op(base, r.read(c)?),
         Opcode::Geti => vm.lookup_op(base, Value::Int(c as i64)),
@@ -128,6 +130,15 @@ fn read_index(vm: &mut Lua, r: &mut Frame, name: Opcode, ins: Instruction) -> Re
     };
     #[cfg(verus_keep_ghost)]
     proof! {
+        let reads_upvalue = name == Opcode::Gettabup;
+        let log = if reads_upvalue { old(vm).log@.push(Ev::ReadUp(b)) } else { old(vm).log@ };
+        let blame = if reads_upvalue { Blame::Upvalue(b) } else { Blame::Register(b) };
+        let event = index_key(mid, name, ins, receiver)->0;
+        let replies = index_answers(*old(vm));
+        assert(index_request(replies, mid, event, found));
+        assert(lookup_selected(replies, *vm, mid, *r, log, event, Destination::Register(a), blame, out)) by {
+            assert(selected(log.push(event), found, *vm, mid, *r, Destination::Register(a), None, Some(blame), out));
+        }
         if name == Opcode::SelfOp {
             assert(witness(mid));
             assert(self_call(*old(vm), *vm, *old(r), mid, *r, ins,
