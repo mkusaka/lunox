@@ -32,6 +32,7 @@ pub(crate) mod fetch;
 pub(crate) mod finalization;
 pub(crate) mod float;
 pub(crate) mod flow;
+pub(crate) mod folding;
 pub(crate) mod frame;
 pub(crate) mod frame_lookup;
 pub(crate) mod goto_lowering;

@@ -36,11 +36,7 @@ pub(crate) fn failure<T>(message: &str) -> Result<T> {
 }
 
 pub(crate) fn folded_number(expr: &Expr) -> Option<Constant> {
-    match expr.numeric_constant()? {
-        crate::Value::Int(i) => Some(Constant::Int(i)),
-        crate::Value::Float(f) => Some(Constant::Float(f)),
-        _ => None,
-    }
+    expr.numeric_constant()
 }
 
 #[cfg(kani)]
@@ -1775,6 +1771,33 @@ print(obj:sum(1),get():sum(2),obj:abcdefghijklmnopqrstuvwxyz0123456789abcdef(3),
         }
         let out = crate::Lua::new().run_bytecode(&crate::chunk::dump(&p, true)?)?;
         assert_eq!(out, crate::Lua::new().run(src)?);
+        Ok(())
+    }
+
+    #[test]
+    fn integer_folds_match_runtime_operators() -> Result<()> {
+        use crate::Value::Int;
+
+        for op in ["+", "-", "*", "//", "%", "&", "|", "~", "<<", ">>"] {
+            for (x, y) in [(i64::MIN, -1), (i64::MAX, 2), (-5, 2), (5, -2), (3, 64)] {
+                let e = Expr::Binary(op, Box::new(Expr::Int(x)), Box::new(Expr::Int(y)), None);
+                let Int(expected) = crate::ops::binary(op, Int(x), Int(y))? else {
+                    unreachable!();
+                };
+                assert!(matches!(folded_number(&e), Some(Constant::Int(n)) if n==expected));
+            }
+        }
+        for op in ["-", "~"] {
+            let e = Expr::Unary(op, Box::new(Expr::Int(i64::MIN)));
+            let Int(expected) = crate::ops::unary(op, Int(i64::MIN))? else {
+                unreachable!();
+            };
+            assert!(matches!(folded_number(&e), Some(Constant::Int(n)) if n==expected));
+        }
+        for op in ["//", "%", "/"] {
+            let e = Expr::Binary(op, Box::new(Expr::Int(1)), Box::new(Expr::Int(0)), None);
+            assert!(folded_number(&e).is_none());
+        }
         Ok(())
     }
 

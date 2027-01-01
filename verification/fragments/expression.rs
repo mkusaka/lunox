@@ -4427,3 +4427,6 @@ mod statement;
 
 #[path = "exit_rewrite.rs"]
 mod exit_rewrite;
+
+#[path = "folding.rs"]
+mod folding;
