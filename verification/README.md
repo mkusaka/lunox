@@ -2779,6 +2779,26 @@ constructors and closures, and a key whose result `retarget` moves after
 loading a captured table. A calling key on a captured receiver needs the
 receiver to stay stable across its effects.
 
+[Source arithmetic selection](fragments/source_arithmetic.rs) states the
+numeric choice independently of emitted instructions: subtracting a
+literal integer from −127 through 127 adds its negation; for addition and
+multiplication with only the left operand a numeric literal, that literal
+is taken as the right operand. This selects the primitive on evaluated
+numbers; a metamethod still receives the original operation and operand
+order. `integer_selection` proves equality on integer operands. The
+`signed_zero_selection` witness uses the two observed binary64 answers:
+adding integer zero to negative zero yields positive zero, but subtracting
+integer zero preserves negative zero. The fixture
+[`primitive-selection.lua`](../tests/lua/primitive-selection.lua) checks
+that distinction, the string coercion path, and the immediate and pooled
+literal boundaries against the reference.
+
+The selection is not yet substituted into the ordinary lowering theorem.
+Pinned Lua makes the same numeric choice across a newline; Lunox does not
+([reproduction](../docs/porting.md#signed-zero-in-multiline-subtraction)).
+Claiming that the same syntax-only rule already covers both would hide
+that behavioral difference.
+
 A fixed-argument call or method call obtains its callee and arguments in
 order, then requests one result. A method looks up the method before
 its arguments and passes the evaluated receiver as the first argument. Both

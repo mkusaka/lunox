@@ -43,6 +43,26 @@ and ownership differ.
 | M5-01 | `scripts/cli_cases.py` exercises standalone options, startup variables, errors and interactive behavior. Diagnostic wording, locales and signals remain platform dependent. An optional subprocess hosts native modules. The [C client](c-host.md) exposes all public symbols in-process with a dedicated VM thread and documented behavioral limits. | Inventory base, package, I/O, OS, debug and coroutine APIs. Test script arguments, diagnostics and CLI exit codes. Track C-specific cases separately. |
 | M6-01 | The curated differential corpus and binary round trips cover selected cases. No complete upstream pass is claimed. | Record results for every basic, complete and internal upstream test. Identify required C helpers, Rust equivalents and justified exclusions. |
 
+### Signed zero in multiline subtraction
+
+Pinned Lua 5.5.1 prints `inf` for this source, while Lunox prints `-inf`:
+
+```lua
+local function subtract(x)
+    return x -
+           0
+end
+print(1 / subtract(-0.0))
+```
+
+Lua treats the small integer literal as addition of its negation, even
+across the newline. Lunox uses ordinary subtraction on the multiline
+expression; on a single line it agrees with Lua. The two forms retain
+subtraction for string coercion. Cross-loaded chunks follow the arithmetic
+chosen by their compiler. The source result must agree before a lowering
+proof can cover this case; the line annotation is not merely a debug
+observation in the current Lunox path.
+
 ### Callback depth and protected errors
 
 The differential corpus exercises direct recursion in sort and math

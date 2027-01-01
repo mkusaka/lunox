@@ -4773,3 +4773,6 @@ mod folding;
 
 #[path = "primitive_witnesses.rs"]
 mod primitive_witnesses;
+
+#[path = "source_arithmetic.rs"]
+mod source_arithmetic;
