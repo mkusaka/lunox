@@ -2558,6 +2558,13 @@ apply to distinct tables, never to EQK. The answer's heap feeds the branch
 or the enclosing expression. Integer primitive comparisons remain in the
 register model.
 
+`read_binding` connects GETTABLE/GETI/GETFIELD/GETTABUP and SELF to
+`read_ref`. A non-nil raw table entry wins; otherwise the world model
+uses `field_handler` to distinguish no handler (raw nil) from a handler
+with no answer (outside the source domain). In a method call the lookup
+and its heap precede the arguments; the original receiver is retained.
+The model does not verify metatable lookup or non-table receivers.
+
 The helper methods of `Generator` that append words, patch jumps, grow the
 frame, intern literals, resolve names and move a pending result are the
 kernel [emitter.rs](../src/kernels/emitter.rs), checked by

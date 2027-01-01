@@ -163,7 +163,7 @@ pub(crate) closed spec fn eval(e: Expr, g: Scope, x: Ctx, s: Store) -> Option<(V
         Expr::Bytes(b) => Some((text(x.l, b@), s)),
         Expr::Paren(inner) => eval(*inner, g, x, s),
         Expr::Var(_) | Expr::Index(..) => match place_of(e, g, x, s) {
-            Some((r, t)) => Some((deref(r, t), t)),
+            Some((r, t)) => read_ref(x, r, t),
             None => None,
         },
         Expr::Unary(op, inner) => match eval(*inner, g, x, s) {
@@ -191,8 +191,11 @@ pub(crate) closed spec fn eval(e: Expr, g: Scope, x: Ctx, s: Store) -> Option<(V
         Expr::Method(obj, key, args, _) => if statement::tail_open(args@) { None } else {
             match eval(*obj, g, x, s) {
                 Some((t, u)) => match field(t, text(x.l, vstd::utf8::encode_utf8(key@))) {
-                    Some(r) => match evals(args@, g, x, u) {
-                        Some((vs, w)) => requested(seq![deref(r, u), t] + vs, x, w),
+                    Some(r) => match read_ref(x, r, u) {
+                        Some((f, n)) => match evals(args@, g, x, n) {
+                            Some((vs, w)) => requested(seq![f, t] + vs, x, w),
+                            None => None,
+                        },
                         None => None,
                     },
                     None => None,
@@ -238,31 +241,32 @@ pub(crate) closed spec fn concatenate(parts: Seq<Expr>, g: Scope, x: Ctx, s: Sto
 }
 
 // No explicit call or modeled metamethod request can run.
-pub(crate) closed spec fn calls_free(e: Expr) -> bool
+pub(crate) closed spec fn calls_free(e: Expr, g: Scope, x: Ctx) -> bool
     decreases e,
 {
     match e {
         Expr::Call(..) | Expr::Method(..) => false,
-        Expr::Paren(inner) => calls_free(*inner),
-        Expr::Unary(op, inner) => op@ == "not"@ && calls_free(*inner),
-        Expr::Index(table, key) => calls_free(*table) && calls_free(*key),
+        Expr::Paren(inner) => calls_free(*inner, g, x),
+        Expr::Unary(op, inner) => op@ == "not"@ && calls_free(*inner, g, x),
+        Expr::Var(name) => slot(name@, g).is_some() || find(x.cap, name@).is_some(),
+        Expr::Index(..) => false,
         Expr::Binary(op, left, right, _) => op@ != ".."@ && event(op@).is_none() && !known(op@)
-            && calls_free(*left) && calls_free(*right),
-        Expr::Chain(first, steps) => calls_free(*first)
-            && forall |i: int| 0 <= i < steps@.len() ==> quiet_step(#[trigger] steps@[i]),
+            && calls_free(*left, g, x) && calls_free(*right, g, x),
+        Expr::Chain(first, steps) => calls_free(*first, g, x)
+            && forall |i: int| 0 <= i < steps@.len() ==> quiet_step(#[trigger] steps@[i], g, x),
         Expr::Concat(_) => false,
         _ => true,
     }
 }
 
-pub(crate) open spec fn quiet_step(step: (&'static str, Expr)) -> bool
+pub(crate) open spec fn quiet_step(step: (&'static str, Expr), g: Scope, x: Ctx) -> bool
     decreases step,
 {
-    step.0@ != ".."@ && event(step.0@).is_none() && !known(step.0@) && calls_free(step.1)
+    step.0@ != ".."@ && event(step.0@).is_none() && !known(step.0@) && calls_free(step.1, g, x)
 }
 
-pub(crate) closed spec fn quiet_list(es: Seq<Expr>) -> bool {
-    forall |i: int| 0 <= i < es.len() ==> calls_free(#[trigger] es[i])
+pub(crate) closed spec fn quiet_list(es: Seq<Expr>, g: Scope, x: Ctx) -> bool {
+    forall |i: int| 0 <= i < es.len() ==> calls_free(#[trigger] es[i], g, x)
 }
 
 pub(crate) closed spec fn combine(op: Seq<char>, v: Value, right: Expr, g: Scope, x: Ctx, s: Store) -> Option<(Value, Store)>
@@ -404,6 +408,7 @@ pub(crate) enum Request {
     // UNM, BNOT or LEN. Lua supplies the same operand twice.
     Unary(u32),
     Compare(u32),
+    Index,
     Concat,
     // The number-spelling/interning interface, checked against joined bytes.
     ConcatNumber,
@@ -432,6 +437,25 @@ pub(crate) closed spec fn request_value(x: Ctx, req: Request, args: Seq<Value>, 
             None => None,
         }
     } else { None }
+}
+
+// Whether a missing raw field has a handler. An installed handler with no
+// answer is outside the source domain; that is not a raw nil result.
+pub(crate) uninterp spec fn field_handler(req: Request, at: Address, h: Heap) -> bool;
+
+pub(crate) closed spec fn needs_field(req: Request, at: Address, h: Heap) -> bool {
+    raw(h.log, at) == Value::Nil && field_handler(req, at, h)
+}
+
+pub(crate) closed spec fn store_heap(s: Store) -> Heap { Heap { outside: s.outside, log: s.log, id: s.id } }
+
+pub(crate) closed spec fn read_ref(x: Ctx, r: Ref, s: Store) -> Option<(Value, Store)> {
+    match r {
+        Ref::Field(at) => if needs_field(Request::Index, at, store_heap(s)) {
+            request_value(x, Request::Index, seq![Value::Table(at.table), at.key], s)
+        } else { Some((deref(r, s), s)) },
+        _ => Some((deref(r, s), s)),
+    }
 }
 
 pub(crate) closed spec fn heap(l: Layout, a: Snapshot) -> Heap {
@@ -672,9 +696,47 @@ pub(crate) closed spec fn compare_answer(l: Layout, a: Snapshot, code: Seq<u32>)
     } else { None }
 }
 
+// The binding decoder also records SELF's receiver-copy bit. A reply to
+// __index changes the heap, not the registers holding the receiver/key.
+pub(crate) closed spec fn index_registers(l: Layout, regs: Seq<Value>, dest: usize, copy: bool, receiver: Value, v: Value)
+    -> Seq<Value> {
+    let copied = if copy { regs.update(l.regs@[dest as int + 1] as int, receiver) } else { regs };
+    copied.update(l.regs@[dest as int] as int, v)
+}
+
+pub(crate) closed spec fn indexed_answer(l: Layout, a: Snapshot, code: Seq<u32>) -> Option<Snapshot> {
+    let w = code[a.3];
+    if !(0 <= a.3 < code.len() && l.regs.len() <= a.0.len() && (11 <= tag(w) <= 14 || tag(w) == 20)) { None }
+    else {
+        let act = bind::decode_spec(w);
+        if !bind::valid(&l, a.0, act) { None } else {
+            match act {
+                bind::Action::Load(dest, base, key, copy) => {
+                    let v = bind::read(&l, a.0, base);
+                    let k = bind::read(&l, a.0, key);
+                    let at = Address { table: v->Table_0, key: k };
+                    let h = heap(l, a);
+                    if !needs_field(Request::Index, at, h) || l.regs@[dest as int] >= l.regs.len()
+                        || (copy && l.regs@[dest as int + 1] >= l.regs.len()) { None } else {
+                        match ask(Request::Index, seq![v, k], h) {
+                            Some((vs, t)) => {
+                                let regs = index_registers(l, a.0.take(l.regs.len() as int), dest, copy, v, first_result(vs));
+                                Some((regs + t.outside, t.log, t.id, a.3 + 1))
+                            },
+                            None => None,
+                        }
+                    }
+                },
+                _ => None,
+            }
+        }
+    }
+}
+
 // The mixed trace, which asks the world where its own step does not apply.
 pub(crate) closed spec fn world_step(l: Layout, a: Snapshot, code: Seq<u32>) -> Snapshot {
-    if valid(&l, a.0, a.1, a.2, a.3, code) { transition(&l, a.0, a.1, a.2, a.3, code) }
+    if let Some(out) = indexed_answer(l, a, code) { out }
+    else if valid(&l, a.0, a.1, a.2, a.3, code) { transition(&l, a.0, a.1, a.2, a.3, code) }
     else if asks(l, a, code) { answered(l, a, code) }
     else if tag(code[a.3]) == 53 { concat_answered(l, a, code) }
     else if 57 <= tag(code[a.3]) <= 65 { compare_answer(l, a, code).unwrap() }
@@ -686,7 +748,7 @@ pub(crate) closed spec fn world_trace(l: Layout, a: Snapshot, code: Seq<u32>, n:
 {
     if n == 0 { Some(a) }
     else if !(valid(&l, a.0, a.1, a.2, a.3, code) || asks(l, a, code) || math_answer(l, a, code).is_some()
-        || concat_answer(l, a, code).is_some() || compare_answer(l, a, code).is_some()) { None }
+        || concat_answer(l, a, code).is_some() || compare_answer(l, a, code).is_some() || indexed_answer(l, a, code).is_some()) { None }
     else { world_trace(l, world_step(l, a, code), code, (n - 1) as nat) }
 }
 
@@ -722,7 +784,7 @@ proof fn stay(l: Layout, code: Seq<u32>, a: Snapshot)
 }
 
 proof fn once(l: Layout, code: Seq<u32>, a: Snapshot)
-    requires valid(&l, a.0, a.1, a.2, a.3, code),
+    requires valid(&l, a.0, a.1, a.2, a.3, code), indexed_answer(l, a, code).is_none(),
     ensures reaches(l, code, a, transition(&l, a.0, a.1, a.2, a.3, code)),
 {
     let b = transition(&l, a.0, a.1, a.2, a.3, code);
@@ -742,6 +804,7 @@ proof fn unanswered(l: Layout, a: Snapshot, code: Seq<u32>, n: nat)
     unanswered_concat(l, a.0.subrange(a_of(w), a_of(w) + b_of(w)), heap(l, a));
     assert(concat_answer(l, a, code).is_none());
     assert(compare_answer(l, a, code).is_none());
+    assert(indexed_answer(l, a, code).is_none());
     if n > 0 && valid(&l, a.0, a.1, a.2, a.3, code) {
         unanswered(l, transition(&l, a.0, a.1, a.2, a.3, code), code, (n - 1) as nat);
     }
@@ -2415,6 +2478,8 @@ proof fn immediate_math(a: Gen, read: Gen, b: Gen, e: Expr, event_id: usize, fli
     literal_math(a, a, read, b, e, flip, i, reg, dest, next);
 }
 
+#[verifier::spinoff_prover]
+#[verifier::rlimit(60)]
 proof fn indexed_math(a: Gen, pooled: Gen, read: Gen, b: Gen, e: Expr, event_id: usize, flip: bool, value: Constant,
                       index: int, reg: int, dest: int, next: int, w: u32, helper: u32)
     requires
@@ -2617,10 +2682,10 @@ proof fn captures_later(a: Gen, b: Gen, name: Seq<char>, id: int)
     assert(b.captured[id] == a.captured[id]);
 }
 
-// One instruction on cells and the table log.
+// One captured-cell read. Field loads also have a request path below.
 proof fn bind_step(x: Ctx, code: Seq<u32>, d: Snapshot, dest: int, v: Value)
     requires
-        0 <= d.3 < code.len(), 9 <= tag(code[d.3]) <= 14, tag(code[d.3]) != 10, x.l.regs.len() <= d.0.len(),
+        0 <= d.3 < code.len(), tag(code[d.3]) == 9, x.l.regs.len() <= d.0.len(),
         bind::valid(&x.l, d.0, bind::decode_spec(code[d.3])),
         bind::writes(&x.l, d.0, d.1, bind::decode_spec(code[d.3])) == d.0.update(dest, v),
         bind::stores(&x.l, d.0, d.1, bind::decode_spec(code[d.3])) == d.1,
@@ -2628,6 +2693,47 @@ proof fn bind_step(x: Ctx, code: Seq<u32>, d: Snapshot, dest: int, v: Value)
 {
     assert(!super::super::numeric::supported(code[d.3])) by { reveal(super::super::numeric::supported); }
     once(x.l, code, d);
+}
+
+pub(crate) closed spec fn lindex_within(l: Layout, i: int) -> bool {
+    0 <= i < l.regs.len() && l.regs@[i] < l.regs.len()
+}
+
+proof fn read_binding(x: Ctx, code: Seq<u32>, d: Snapshot, dest: usize, at: Address, copy: bool, s: Store, out: (Value, Store))
+    -> (f: Snapshot)
+    requires
+        0 <= d.3 < code.len(), x.l.regs.len() <= d.0.len(), read_ref(x, Ref::Field(at), s) == Some(out),
+        heap(x.l, d) == store_heap(s), 11 <= tag(code[d.3]) <= 14 || tag(code[d.3]) == 20,
+        lindex_within(x.l, dest as int), copy ==> lindex_within(x.l, dest as int + 1),
+        match bind::decode_spec(code[d.3]) {
+            bind::Action::Load(a, base, key, c) => a == dest && c == copy && bind::valid(&x.l, d.0, bind::decode_spec(code[d.3]))
+                && bind::read(&x.l, d.0, base) == Value::Table(at.table) && bind::read(&x.l, d.0, key) == at.key,
+            _ => false,
+        },
+    ensures
+        reaches(x.l, code, d, f), f.3 == d.3 + 1, f.0.len() == d.0.len(),
+        f.0.take(x.l.regs.len() as int) == index_registers(x.l, d.0.take(x.l.regs.len() as int), dest, copy,
+            Value::Table(at.table), out.0),
+        heap(x.l, f) == store_heap(out.1), out.1.locals == s.locals,
+{
+    let w = code[d.3];
+    let n = x.l.regs.len() as int;
+    let regs = index_registers(x.l, d.0.take(n), dest, copy, Value::Table(at.table), out.0);
+    let f: Snapshot = (regs + out.1.outside, out.1.log, out.1.id, d.3 + 1);
+    if needs_field(Request::Index, at, store_heap(s)) {
+        assert(indexed_answer(x.l, d, code) == Some(f));
+        assert(world_trace(x.l, f, code, 0) == Some(f));
+        assert(world_trace(x.l, d, code, 1) == Some(f));
+    } else {
+        assert(!super::super::numeric::supported(w)) by { reveal(super::super::numeric::supported); }
+        once(x.l, code, d);
+        let raw = transition(&x.l, d.0, d.1, d.2, d.3, code);
+        assert(raw.0 =~= f.0);
+        assert(raw == f);
+    }
+    assert(f.0.take(n) =~= regs);
+    assert(f.0.skip(n) =~= out.1.outside);
+    f
 }
 
 proof fn upvalue_step(g: Gen, x: Ctx, code: Seq<u32>, d: Snapshot, dest: int, id: int)
@@ -2737,10 +2843,10 @@ proof fn ordered_meaning(e: Expr, g: Scope, op: Seq<char>, var: Expr, literal: E
         let (v, u) = eval(*e->Binary_1, g, x, s).unwrap();
         assert(eval(e, g, x, s) == combine(source, v, *e->Binary_2, g, x, u));
         assert(eval(*e->Binary_2, g, x, u).is_some());
-        literal_some(e, g, var, literal, swap, k, x, s);
-        pure(var, g, x, s);
-        let y = eval(var, g, x, s).unwrap().0;
-        reorder_literal_comparison(source, op, swap, y, constant_value(k, x.l), x, s);
+        let (y, t) = eval(var, g, x, s).unwrap();
+        if swap { assert(eval(literal, g, x, s) == Some((constant_value(k, x.l), s))); }
+        else { assert(eval(literal, g, x, t) == Some((constant_value(k, x.l), t))); }
+        reorder_literal_comparison(source, op, swap, y, constant_value(k, x.l), x, t);
     }
 }
 
@@ -2819,7 +2925,10 @@ proof fn literal_test(a: Gen, read: Gen, b: Gen, e: Expr, op: Seq<char>, var: Ex
     } else {
         assert forall |x: Ctx, s: Store| (#[trigger] m(x, s)).is_none() by {
             if m(x, s).is_some() {
-                literal_some(e, a.scope, var, literal, swap, k, x, s);
+                let (v, t) = eval(*e->Binary_1, a.scope, x, s).unwrap();
+                assert(eval(e, a.scope, x, s) == combine(e->Binary_0@, v, *e->Binary_2, a.scope, x, t));
+                assert(eval(*e->Binary_2, a.scope, x, t).is_some());
+                assert(eval(literal, a.scope, x, if swap { s } else { t }).is_some());
                 assert(!(k is Float));
                 let fixed = constant_value(k, x.l);
                 assert(!(fixed is Int || fixed is Table));
@@ -2872,7 +2981,7 @@ proof fn register_test(a: Gen, mid: Gen, read: Gen, b: Gen, e: Expr, op: Seq<cha
 
 proof fn literal_some(e: Expr, g: Scope, var: Expr, literal: Expr, swap: bool, k: Constant, x: Ctx, s: Store)
     requires swapped(e, var, literal, swap), meaning(e, g)(x, s).is_some(), stands_constant(literal, k), known(e->Binary_0@),
-        var is Var,
+        var is Var, calls_free(var, g, x),
     ensures eval(literal, g, x, s) == Some((constant_value(k, x.l), s)),
 {
     words();
@@ -2954,10 +3063,14 @@ proof fn eval_locals(e: Expr, g: Scope, x: Ctx, s: Store)
             if let Some((_, t)) = eval(*first, g, x, s) { evals_locals(args@, g, x, t); }
             assert(preserved);
         },
-        Expr::Method(first, _, args, _) => {
+        Expr::Method(first, name, args, _) => {
             reveal(requested);
             eval_locals(*first, g, x, s);
-            if let Some((_, t)) = eval(*first, g, x, s) { evals_locals(args@, g, x, t); }
+            if let Some((v, t)) = eval(*first, g, x, s) {
+                if let Some(r) = field(v, text(x.l, vstd::utf8::encode_utf8(name@))) {
+                    if let Some((_, u)) = read_ref(x, r, t) { evals_locals(args@, g, x, u); }
+                }
+            }
             assert(preserved);
         },
         _ => { assert(preserved); },
@@ -2991,7 +3104,7 @@ proof fn evals_locals(es: Seq<Expr>, g: Scope, x: Ctx, s: Store)
 
 // A call-free expression leaves the entire store unchanged.
 proof fn pure(e: Expr, g: Scope, x: Ctx, s: Store)
-    requires calls_free(e),
+    requires calls_free(e, g, x),
     ensures
         eval(e, g, x, s).is_some() ==> eval(e, g, x, s).unwrap().1 == s,
         place_of(e, g, x, s).is_some() ==> place_of(e, g, x, s).unwrap().1 == s,
@@ -3000,11 +3113,7 @@ proof fn pure(e: Expr, g: Scope, x: Ctx, s: Store)
     match e {
         Expr::Paren(inner) => pure(*inner, g, x, s),
         Expr::Unary(_, inner) => pure(*inner, g, x, s),
-        Expr::Index(table, key) => {
-            pure(*table, g, x, s);
-            pure(*key, g, x, s);
-            assert(place_of(e, g, x, s).is_some() ==> place_of(e, g, x, s).unwrap().1 == s);
-        },
+        Expr::Index(..) => { assert(false); },
         Expr::Var(_) => { assert(place_of(e, g, x, s).is_some() ==> place_of(e, g, x, s).unwrap().1 == s); },
         Expr::Binary(op, left, right, _) => {
             pure(*left, g, x, s);
@@ -3026,17 +3135,17 @@ proof fn pure(e: Expr, g: Scope, x: Ctx, s: Store)
 }
 
 proof fn pure_steps(steps: Seq<(&'static str, Expr)>, v: Value, g: Scope, x: Ctx, s: Store)
-    requires forall |i: int| 0 <= i < steps.len() ==> quiet_step(#[trigger] steps[i]),
+    requires forall |i: int| 0 <= i < steps.len() ==> quiet_step(#[trigger] steps[i], g, x),
     ensures apply(steps, v, g, x, s).is_some() ==> apply(steps, v, g, x, s).unwrap().1 == s,
     decreases steps, 3int,
 {
     if steps.len() > 0 {
-        assert forall |i: int| 0 <= i < steps.drop_last().len() implies quiet_step(#[trigger] steps.drop_last()[i]) by {
+        assert forall |i: int| 0 <= i < steps.drop_last().len() implies quiet_step(#[trigger] steps.drop_last()[i], g, x) by {
             assert(steps.drop_last()[i] == steps[i]);
         }
         pure_steps(steps.drop_last(), v, g, x, s);
         assert(steps.last() == steps[steps.len() - 1]);
-        assert(quiet_step(steps.last()));
+        assert(quiet_step(steps.last(), g, x));
         pure(steps.last().1, g, x, s);
         if let Some((w, _)) = apply(steps.drop_last(), v, g, x, s) {
             assert(apply(steps, v, g, x, s) == combine(steps.last().0@, w, steps.last().1, g, x, s));
@@ -3306,35 +3415,43 @@ pub(crate) closed spec fn loads(w: u32, p: Place, dest: int) -> bool {
     }
 }
 
-proof fn load_place(g: Gen, x: Ctx, code: Seq<u32>, d: Snapshot, p: Place, r: Ref, dest: int)
+proof fn load_place(g: Gen, x: Ctx, code: Seq<u32>, d: Snapshot, p: Place, r: Ref, dest: int, s: Store, out: (Value, Store))
     requires
         serves(x, g), 0 <= d.3 < code.len(), x.l.regs.len() <= d.0.len(), 0 <= dest < x.l.regs.len(),
         forall |i: int| 0 <= i < x.l.up.len() ==> x.l.regs.len() <= #[trigger] x.l.up@[i] < d.0.len(),
-        loads(code[d.3], p, dest), denotes(x, d.0, p, r), match p { Place::Local(reg) => reg < x.l.regs.len(), _ => true },
-    ensures reaches(x.l, code, d, (d.0.update(dest, match r {
-        Ref::Slot(i) => d.0[i],
-        Ref::Outside(i) => d.0[x.l.regs.len() + i],
-        Ref::Field(at) => raw(d.1, at),
-    }), d.1, d.2, d.3 + 1)),
+        loads(code[d.3], p, dest), denotes(x, d.0, p, r),
+        match p { Place::Local(reg) => reg < g.top <= x.l.regs.len(), _ => true },
+        store(g, x, d) == s, read_ref(x, r, s) == Some(out),
+    ensures completed_value(x, code, d, s, out, dest, d.3 + 1),
 {
     let w = code[d.3];
-    let v = match r {
-        Ref::Slot(i) => d.0[i],
-        Ref::Outside(i) => d.0[x.l.regs.len() + i],
-        Ref::Field(at) => raw(d.1, at),
-    };
-    if let Place::Local(reg) = p {
-        write_value(x, code, d, dest, v, d.3 + 1);
-    } else {
-        assert(((w >> 7) & 255u32) as usize == dest && ((w >> 16) & 255u32) as usize == b_of(w)
-            && ((w >> 24) & 255u32) as usize == c_of(w));
-        assert(x.l.regs@[dest] == dest);
-        match p {
-            Place::Index(t, k) => { assert(x.l.regs@[t as int] == t && x.l.regs@[k as int] == k); },
-            Place::Integer(t, _) | Place::Field(t, _) => { assert(x.l.regs@[t as int] == t); },
-            _ => {},
-        }
-        bind_step(x, code, d, dest, v);
+    match p {
+        Place::Local(reg) => {
+            assert(r == Ref::Slot(reg as int) && s.locals == d.0.take(g.top));
+            assert(out.0 == s.locals[reg as int] && out.0 == d.0[reg as int]);
+            assert(d.0.take(x.l.regs.len() as int)[reg as int] == out.0);
+            write_value(x, code, d, dest, out.0, d.3 + 1);
+            primitive_completed(x, code, d, out.0, s, dest, d.3 + 1);
+        },
+        Place::Upvalue(id) => {
+            upvalue_step(g, x, code, d, dest, id as int);
+            assert(d.0.skip(x.l.regs.len() as int)[r->Outside_0] == d.0[x.l.up@[id as int] as int]);
+            primitive_completed(x, code, d, out.0, s, dest, d.3 + 1);
+        },
+        _ => {
+            assert(((w >> 7) & 255u32) as usize == dest && ((w >> 16) & 255u32) as usize == b_of(w)
+                && ((w >> 24) & 255u32) as usize == c_of(w));
+            assert(x.l.regs@[dest] == dest);
+            match p {
+                Place::Index(t, k) => { assert(x.l.regs@[t as int] == t && x.l.regs@[k as int] == k); },
+                Place::Integer(t, _) | Place::Field(t, _) => { assert(x.l.regs@[t as int] == t); },
+                _ => {},
+            }
+            let f = read_binding(x, code, d, dest as usize, r->Field_0, false, s, out);
+            let n = x.l.regs.len() as int;
+            assert(f.0 =~= f.0.take(n) + f.0.skip(n));
+            assert(f == after_value(x, d, out, dest, d.3 + 1));
+        },
     }
 }
 
@@ -3355,16 +3472,18 @@ proof fn loaded_place(a: Gen, begin: Gen, located: Gen, b: Gen, e: Expr, p: Plac
         earlier(start, located, b, x, code, c);
         let s = store(b, x, c);
         let (r, u) = target(e, a.scope)(x, s).unwrap();
-        assert(eval(e, a.scope, x, s) == Some((deref(r, u), u)));
+        assert(eval(e, a.scope, x, s) == read_ref(x, r, u));
         let d = choose |d: Snapshot| #[trigger] moved(x, code, c, d, located.code.len() as int, dest) && denotes(x, d.0, p, r)
             && reflects(located, x, c, d, u);
         assert(code[d.3] == b.code[d.3]);
-        load_place(b, x, code, d, p, r, dest);
-        let v = deref(r, u);
-        let f: Snapshot = (d.0.update(dest, v), d.1, d.2, d.3 + 1);
+        assert(d.0.take(b.top) =~= c.0.take(b.top));
+        assert(store(b, x, d) == u);
+        let out = m(x, s).unwrap();
+        load_place(b, x, code, d, p, r, dest, u, out);
+        let f = after_value(x, d, out, dest, d.3 + 1);
         join(x.l, code, c, d, f);
-        assert(f.0.skip(x.l.regs.len() as int) =~= d.0.skip(x.l.regs.len() as int));
-        assert(lands(b, x, code, c, m(x, s).unwrap(), f, dest, dest, false));
+        assert(f.0.skip(x.l.regs.len() as int) =~= out.1.outside);
+        assert(lands(b, x, code, c, out, f, dest, dest, false));
     }
 }
 }
@@ -3442,7 +3561,11 @@ proof fn string_place(a: Gen, begin: Gen, read: Gen, pool: Gen, b: Gen, e: Expr,
         let s = store(b, x, c);
         index_target(e, key, a.scope, x, s);
         let (v, t) = eval(table, a.scope, x, s).unwrap();
-        if from is Upvalue { pure(table, a.scope, x, s); }
+        if let TableSource::Upvalue(id) = from {
+            captures_later(begin, b, table->Var_0@, id as int);
+            served(x, b, table->Var_0@, id as int);
+            pure(table, a.scope, x, s);
+        }
         let kv = constant_value(pool.constants[k], x.l);
         assert(eval(key, a.scope, x, t) == Some((kv, t)));
         match from {
