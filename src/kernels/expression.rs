@@ -1058,7 +1058,8 @@ pub(crate) fn place(g: &mut Generator<'_>, expr: &Expr, next: &mut usize) -> Res
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    ensures out.is_some() ==> folds_to(*expr, Constant::Int(out.unwrap() as i64)),
+    ensures out.is_some() ==> folds_to(*expr, Constant::Int(out.unwrap() as i64))
+        && folding::unfolded_number(*expr)==Some(Value::Int(out.unwrap() as i64)),
 ))]
 pub(crate) fn immediate_key(expr: &Expr) -> Option<u8> {
     match folded_number(expr) {
