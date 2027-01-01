@@ -85,6 +85,12 @@ pub(crate) closed spec fn float_words(b:Gen, start:int, dest:int, bits:u64) -> b
     }
 }
 
+pub(super) proof fn small_comparison_float(bits:u64,n:i64)
+    requires bits!=1u64<<63, integral_float(bits,-127,128)==Some(n),
+    ensures float_result(bits)==Value::FloatImmediate(n),
+{
+}
+
 pub(super) proof fn emitted_immediate_float(a:Gen, b:Gen, dest:int, f:f64)
     requires pushed(a,b,b.code.last()), 0<=dest<a.stack, a_of(b.code.last())==dest,
         tag(b.code.last())==2, immediate_float(f.to_bits_spec())==Some((bx_of(b.code.last())-65535) as i64),
@@ -107,14 +113,13 @@ spec fn literal_layout(b:Gen, start:int, dest:int, code:Seq<u32>, pool:Seq<Value
     &&& b.code.len()<=code.len() && dest<regs.len() && b.constants.len()<=pool.len()
     &&& forall |p:int| start<=p<b.code.len() ==> #[trigger] code[p]==b.code[p]
     &&& forall |i:int| 0<=i<b.constants.len() && (#[trigger] constant_key(b.constants[i])) is Float
-        ==> pool[i]==Value::Opaque(constant_key(b.constants[i])->Float_0)
+        ==> pool[i]==float_result(constant_key(b.constants[i])->Float_0)
 }
 
 // The scalar register model represents LOADF by its exact i64 operand.
-// Pool floats are opaque binary64 payloads, supplied by prototype loading.
-// No float arithmetic, equality or table-key conversion is inferred.
-spec fn float_result(bits:u64) -> Value {
-    match immediate_float(bits) { Some(n) => Value::FloatImmediate(n), None => Value::Opaque(bits) }
+// Other binary64 payloads stay distinct from function identities.
+pub(crate) open spec fn float_result(bits:u64) -> Value {
+    match immediate_float(bits) { Some(n) => Value::FloatImmediate(n), None => Value::FloatBits(bits) }
 }
 
 proof fn loaded_float_bits(b:Gen, start:int, dest:int, bits:u64, code:Seq<u32>,
@@ -126,33 +131,27 @@ proof fn loaded_float_bits(b:Gen, start:int, dest:int, bits:u64, code:Seq<u32>,
     assert(code[start]==b.code[start]);
     if immediate_float(bits).is_none() {
         let i = choose |i:int| pool_float_words(b,start,dest,bits,i);
-        assert(pool[i]==Value::Opaque(bits));
+        assert(pool[i]==float_result(bits));
         if b.code.len()==start+2 { assert(code[start+1]==b.code[start+1]); }
     }
 }
 
-// A mixed entry already ties the code and destination window to the
-// lowering state. Only the pool arm needs a relation on literal bits.
+// `starts` relates the executable window and literal pool to lowering.
 proof fn literal_in_mixed_frame(b:Gen,start:int,dest:int,bits:u64,x:Ctx,code:Seq<u32>,c:Snapshot)
     requires float_words(b,start,dest,bits), starts(start,b,x,code,c),
-        immediate_float(bits).is_none() ==> forall |i:int| #[trigger] pool_float_words(b,start,dest,bits,i)
-            ==> x.l.constants@[i]==Value::Opaque(bits),
     ensures lands(b,x,code,c,(float_result(bits),store(b,x,c)),
         (c.0.update(dest,float_result(bits)),c.1,c.2,b.code.len() as int),dest,255,true),
 {
     assert(code[start]==b.code[start]);
     if immediate_float(bits).is_none() {
         let i=choose |i:int| pool_float_words(b,start,dest,bits,i);
-        assert(x.l.constants@[i]==Value::Opaque(bits));
+        assert(x.l.constants@[i]==constant_value(b.constants[i],x.l));
+        assert(b.constants[i] is Float && b.constants[i]->Float_0.to_bits_spec()==bits);
+        assert(x.l.constants@[i]==float_result(bits));
         if b.code.len()==start+2 { assert(code[start+1]==b.code[start+1]); }
     }
     write_value(x,code,c,dest,float_result(bits),b.code.len() as int);
     landed(b,x,code,c,start,dest,float_result(bits));
-}
-
-closed spec fn float_entry(b:Gen,start:int,dest:int,bits:u64,x:Ctx,code:Seq<u32>,c:Snapshot) -> bool {
-    starts(start,b,x,code,c) && (immediate_float(bits).is_none() ==> forall |i:int|
-        #[trigger] pool_float_words(b,start,dest,bits,i) ==> x.l.constants@[i]==Value::Opaque(bits))
 }
 
 // Executable proof harness: the emitter below is the production
@@ -167,8 +166,8 @@ fn lower_float_literal(g:&mut Generator<'_>, f:f64, dest:usize) -> (out:Result<(
             crate::trace(code,pool,regs,start,1)==
                 Some((regs.update(dest as int,float_result(f.to_bits_spec())),b.code.len() as int))
         &&& forall |x:Ctx,code:Seq<u32>,c:Snapshot|
-            #[trigger] float_entry(b,start,dest as int,f.to_bits_spec(),x,code,c) ==>
-            lands(b,x,code,c,(float_result(f.to_bits_spec()),store(b,x,c)),
+            #[trigger] starts(start,b,x,code,c) ==>
+            lands(b,x,code,c,eval(Expr::Float(f),old(g)@.scope,x,store(b,x,c)).unwrap(),
                 (c.0.update(dest as int,float_result(f.to_bits_spec())),c.1,c.2,b.code.len() as int),dest as int,255,true)
     }),
 {
@@ -183,8 +182,8 @@ fn lower_float_literal(g:&mut Generator<'_>, f:f64, dest:usize) -> (out:Result<(
         }
         let bits=f.to_bits_spec();
         assert forall |x:Ctx,code:Seq<u32>,c:Snapshot|
-            #[trigger] float_entry(g@,start,dest as int,bits,x,code,c) implies
-            lands(g@,x,code,c,(float_result(bits),store(g@,x,c)),
+            #[trigger] starts(start,g@,x,code,c) implies
+            lands(g@,x,code,c,eval(Expr::Float(f),old(g)@.scope,x,store(g@,x,c)).unwrap(),
                 (c.0.update(dest as int,float_result(bits)),c.1,c.2,g@.code.len() as int),dest as int,255,true) by {
             literal_in_mixed_frame(g@,start,dest as int,bits,x,code,c);
         }

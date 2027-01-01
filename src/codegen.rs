@@ -1841,6 +1841,10 @@ print(obj:sum(1),get():sum(2),obj:abcdefghijklmnopqrstuvwxyz0123456789abcdef(3),
 
     #[test]
     fn small_numbers_keep_their_type_and_negative_zero() -> Result<()> {
+        use crate::kernels::emitter::small_number;
+
+        assert_eq!(small_number(&Constant::Float(0.0)), Some((0, true)));
+        assert_eq!(small_number(&Constant::Float(-0.0)), None);
         let values = vec![
             Expr::Int(-65_535),
             Expr::Int(65_536),

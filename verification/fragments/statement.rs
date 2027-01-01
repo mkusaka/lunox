@@ -3510,7 +3510,7 @@ proof fn served(x: Ctx, a: Gen, b: Gen)
     ensures serves(x, a),
 {
     assert forall |i: int| 0 <= i < a.constants.len() implies
-        #[trigger] a.constants[i] is Float || x.l.constants@[i] == constant_value(a.constants[i], x.l) by {
+        x.l.constants@[i] == constant_value(#[trigger] a.constants[i], x.l) by {
         assert(b.constants[i] == a.constants[i]);
     }
     assert forall |i: int| 0 <= i < a.captured.len() implies #[trigger] x.cap[i] == a.captured[i] by {
@@ -4352,7 +4352,7 @@ proof fn repeat_tested(a: Gen, h: Gen, r: Gen, w: Gen, test: Expr, x: Ctx, code:
     assert(serves(x, r)) by {
         assert(serves(x, av));
         assert forall |i: int| 0 <= i < r.constants.len() implies
-            #[trigger] r.constants[i] is Float || x.l.constants@[i] == constant_value(r.constants[i], x.l) by {
+            x.l.constants@[i] == constant_value(#[trigger] r.constants[i], x.l) by {
             assert(av.constants[i] == r.constants[i]);
         }
     }
@@ -4708,7 +4708,7 @@ proof fn counted_passes(a: Gen, v1: Gen, v2: Gen, v3: Gen, p: Gen, q: Gen, w: Ge
         jumps_to(code, #[trigger] q.exits[j] as int, to) by { assert(v.exits[j] == q.exits[j]); }
     assert(serves(x, pq)) by {
         assert forall |i: int| 0 <= i < pq.constants.len() implies
-            #[trigger] pq.constants[i] is Float || x.l.constants@[i] == constant_value(pq.constants[i], x.l) by {
+            x.l.constants@[i] == constant_value(#[trigger] pq.constants[i], x.l) by {
             assert(av.constants[i] == pq.constants[i]);
         }
     }
@@ -4819,7 +4819,7 @@ proof fn counted_values(a: Gen, v1: Gen, v2: Gen, v3: Gen, w: Gen, first: Expr, 
     grown(a, v2, v3);
     assert(serves(x, v3)) by {
         assert forall |i: int| 0 <= i < v3.constants.len() implies
-            #[trigger] v3.constants[i] is Float || x.l.constants@[i] == constant_value(v3.constants[i], x.l) by {
+            x.l.constants@[i] == constant_value(#[trigger] v3.constants[i], x.l) by {
             assert(av.constants[i] == v3.constants[i]);
         }
     }

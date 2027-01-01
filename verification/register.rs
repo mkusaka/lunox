@@ -18,7 +18,7 @@ verus! {
 type Result<T> = core::result::Result<T, ()>;
 
 #[derive(Clone,Copy,PartialEq,Eq,Structural)]
-enum Value { Nil, Bool(bool), Int(i64), Opaque(u64), Closure(usize,usize), Text(u64,usize), Table(usize), FloatImmediate(i64) }
+enum Value { Nil, Bool(bool), Int(i64), Opaque(u64), Closure(usize,usize), Text(u64,usize), Table(usize), FloatImmediate(i64), FloatBits(u64) }
 
 #[derive(Clone,Copy,PartialEq,Eq,Structural)]
 enum Opcode { Move, Loadi, Loadf, Loadk, Loadkx, Loadfalse, Lfalseskip, Loadtrue, Jmp, Test, Testset, Tforloop, Errnnil,
@@ -828,7 +828,7 @@ fn lower_and_execute_scalar(r: &mut Frame, expr: ScalarLowering, dest: u8)
             ScalarLowering::NotLocal(source) => source < old(r).regs@.len(),
             ScalarLowering::NotLiteral(value) => matches!(
                 value, Value::Nil | Value::Bool(_) | Value::Int(_)
-                    | Value::FloatImmediate(_) | Value::Text(..)
+                    | Value::FloatImmediate(_) | Value::FloatBits(_) | Value::Text(..)
             ),
             _ => true,
         },

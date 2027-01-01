@@ -162,7 +162,8 @@ pub(crate) fn small_load(value: &Constant) -> Option<(Op, usize)> {
     ensures match (*value, out) {
         (Constant::Int(i), Some((n, float))) => n == i && !float && -127 <= n <= 128,
         (Constant::Int(i), None) => !(-127 <= i <= 128),
-        (Constant::Float(_), Some((n, float))) => float && -127 <= n <= 128,
+        (Constant::Float(f), Some((n, float))) => float && -127 <= n <= 128
+            && float_result(f.to_bits_spec()) == Value::FloatImmediate(n),
         (_, None) => true,
         _ => false,
     },
@@ -170,7 +171,13 @@ pub(crate) fn small_load(value: &Constant) -> Option<(Op, usize)> {
 pub(crate) fn small_number(value: &Constant) -> Option<(i64, bool)> {
     match value {
         Constant::Int(n) if -127 <= *n && *n <= 128 => Some((*n, false)),
-        Constant::Float(n) => Some((small_float(*n, -127, 128)?, true)),
+        // The instruction reconstructs +0.0, which a metamethod can distinguish.
+        Constant::Float(n) if n.to_bits() != 1 << 63 => {
+            let i = small_float(*n, -127, 128)?;
+            #[cfg(verus_keep_ghost)]
+            proof! { small_comparison_float(n.to_bits_spec(), i); }
+            Some((i, true))
+        }
         _ => None,
     }
 }
