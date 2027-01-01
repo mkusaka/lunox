@@ -1213,9 +1213,7 @@ verus! {
 // END heap_hook_lua_entry
 
 // BEGIN heap_hook_native_return
-// Some(
-//     Activation::Pairs(_) | Activation::Forward | Activation::Protected(_, _),
-// ) => {
+// ReturnTo::Leave => {
 //     let _pairs = match leave_frame(stack, &mut self.native_depth, native_floor)
 //     {
 //         Some(Activation::Pairs(row)) => {
@@ -1371,7 +1369,10 @@ verus! {
 // END heap_marker_fresh_spare
 
 // BEGIN heap_marker_accept
-// Some(Activation::Lua(frame)) => {
+// ReturnTo::Accept => {
+//     let Some(Activation::Lua(frame)) = stack.last_mut() else {
+//         return Err("missing coroutine frame".into());
+//     };
 //     repay_call(
 //         &mut self.native_depth,
 //         native_floor,

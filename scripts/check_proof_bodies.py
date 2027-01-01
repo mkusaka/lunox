@@ -4510,7 +4510,7 @@ impl Sweeping for Lua {
         }"""
         peer_recovery = """                self.threads.peer_recovered = true;
                 self.native_depth = self.threads.peer_resume_depth;"""
-        close_return = """                    Some(Activation::Closing(..)) => {
+        close_return = """                    ReturnTo::RaiseClose => {
                         let message = resume_closer(stack, &mut self.pending_error, resumed_error)
                             .ok_or("missing close continuation")?;
                         return Err(message);

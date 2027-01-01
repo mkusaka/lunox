@@ -11,6 +11,10 @@ use vstd::std_specs::hash::{group_hash_axioms, hash_map_inv};
 mod kernels;
 use kernels::*;
 
+#[path = "../src/kernels/return_route.rs"]
+mod return_route;
+use return_route::{FrameKind, ReturnTo, return_to};
+
 #[path = "../src/kernels/finalization.rs"]
 mod arguments;
 use arguments::close_arguments;
@@ -1564,6 +1568,7 @@ fn move_return(stack: &mut Stack, depth: &mut usize, floor: usize, Ghost(sync): 
     requires good(*old(depth) as int, floor as int, sync, old(stack)@, g, coroutine),
         old(stack)@.len() > 0, old(stack)@.last() is Lua,
     ensures out@.made == g.made, good(*final(depth) as int, floor as int, sync, final(stack)@, out@, coroutine),
+        *final(depth) <= *old(depth), final(stack)@.len() == old(stack)@.len(),
 {
     let ghost s = stack@;
     let Some(Activation::Lua(mut frame)) = stack.pop() else { return Ghost(g); };
@@ -2021,10 +2026,59 @@ fn follow_step(stack: &mut Stack, depth: &mut usize, floor: usize, sync: &mut us
     }
 }
 
+spec fn frame_kind(frame: Option<&Activation>) -> FrameKind {
+    match frame {
+        None => FrameKind::Empty,
+        Some(a) => match *a {
+            Activation::Lua(_) => FrameKind::Lua,
+            Activation::Substitution(_) => FrameKind::Substitution,
+            Activation::Api(_) => FrameKind::Api,
+            Activation::Call(_) => FrameKind::Call,
+            Activation::Pairs(_) => FrameKind::Pairs,
+            Activation::Protected(..) => FrameKind::Protected,
+            Activation::Forward => FrameKind::Forward,
+            Activation::Closing(..) => FrameKind::Closing,
+            Activation::Closers(_) => FrameKind::Closers,
+        },
+    }
+}
+
+// Route the caller's result through the same decision as run_stack. The
+// register unit proves accept_return; here its error is an input, as are
+// the effects of the API continuation and substitution runner.
+fn after_return(stack: &mut Stack, depth: &mut usize, floor: usize, sync: &mut usize,
+    method: Option<Value>, error: u64, rejected: bool, coroutine: bool, Ghost(g): Ghost<Log>) -> (out: Ghost<Log>)
+    requires good(*old(depth) as int, floor as int, *old(sync) as int, old(stack)@, g, coroutine),
+        old(stack)@.len() < usize::MAX - 1, *old(depth) < usize::MAX - 1,
+    ensures good(*final(depth) as int, floor as int, *final(sync) as int, final(stack)@, out@, coroutine),
+        out@.made == g.made,
+        old(stack)@.len() > 0 && (old(stack)@.last() is Pairs || old(stack)@.last() is Forward
+            || old(stack)@.last() is Protected || old(stack)@.last() is Call) ==>
+            final(stack)@ == old(stack)@.drop_last() && out@.left == g.left.insert(g.live.last()),
+{
+    match return_to(kind(stack.last())) {
+        ReturnTo::Done => Ghost(g),
+        ReturnTo::Accept => {
+            let h = move_return(stack, depth, floor, Ghost(*sync as int), Ghost(g), Ghost(coroutine));
+            if rejected {
+                raise(stack, depth, floor, sync, method, Value::Token(error), String::new(), coroutine, h)
+            } else {
+                h
+            }
+        },
+        ReturnTo::Leave | ReturnTo::HostCall =>
+            move_leave(stack, depth, floor, Ghost(*sync as int), Ghost(g), Ghost(coroutine)),
+        ReturnTo::RaiseClose => move_closer_returns(stack, depth, floor, sync, method, coroutine, Ghost(g)),
+        ReturnTo::RaiseMissing => raise(stack, depth, floor, sync, method, Value::Token(error),
+            String::new(), coroutine, Ghost(g)),
+        ReturnTo::Substitute | ReturnTo::Api => Ghost(g),
+    }
+}
+
 #[derive(Clone,Copy)]
 enum Move {
     Forward, Parked(u8),
-    Enter, Call, Return, Pairs(bool), Protect, Leave, End, Substitute, SubstitutionCall,
+    Enter, Call, Return(bool), Pairs(bool), Protect, Leave, End, Substitute, SubstitutionCall,
     ApiPark, Retain, Register, Close, Raise, CloserReturns, Yield, SelfClose,
 }
 
@@ -2110,8 +2164,8 @@ fn any_sequence(moves: &Vec<Move>, floor: usize, method: Option<Value>, error: u
             Move::Call => if room_left && len > 0 && matches!(&stack[len - 1], Activation::Lua(f) if !f.native_dispatch) {
                 next = move_call(&mut stack, &mut depth, floor, Ghost(sync as int), next, Ghost(coroutine));
             },
-            Move::Return => if len > 0 && matches!(&stack[len - 1], Activation::Lua(_)) {
-                next = move_return(&mut stack, &mut depth, floor, Ghost(sync as int), next, Ghost(coroutine));
+            Move::Return(rejected) => if room_left {
+                next = after_return(&mut stack, &mut depth, floor, &mut sync, method, error, rejected, coroutine, next);
             },
             Move::Leave => if len > 0 && matches!(&stack[len - 1], Activation::Pairs(_) | Activation::Forward | Activation::Protected(_, _) | Activation::Call(_)) {
                 next = move_leave(&mut stack, &mut depth, floor, Ghost(sync as int), next, Ghost(coroutine));

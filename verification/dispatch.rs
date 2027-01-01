@@ -55,6 +55,9 @@ mod at_kernel;
 pub(crate) use at_kernel::*;
 #[path = "../src/kernels/continuation.rs"]
 mod continuation_kernel;
+#[path = "../src/kernels/return_route.rs"]
+mod return_route;
+use return_route::{FrameKind, ReturnTo, return_to};
 pub(crate) use continuation_kernel::*;
 
 verus! {
@@ -1653,7 +1656,7 @@ fn trace(vm: &mut Lua, r: &mut Frame, steps: &Vec<Action>) -> (ok: bool)
             }
             // A callee or metamethod returned, possibly after yielding.
             Action::Resume(values) => {
-                if accept_return(r, copy(values)).is_err() { return false; }
+                if deliver_lua_return(r, copy(values)).is_err() { return false; }
                 assert(kept(before, *r));
             }
             Action::Concat(start, end, run) => {
@@ -1680,6 +1683,20 @@ fn trace(vm: &mut Lua, r: &mut Frame, steps: &Vec<Action>) -> (ok: bool)
     true
 }
 
+// The heap loop's Lua return route feeds the same destination consumer
+// used by the register trace. Concrete Frame/VM adapters are separate.
+fn deliver_lua_return(r: &mut Frame, values: Values) -> (out: Result<()>)
+    requires can_accept(*old(r), values@),
+    ensures delivered(*old(r), *final(r), values@, out),
+{
+    if let ReturnTo::Accept = return_to(FrameKind::Lua) {
+        accept_return(r, values)
+    } else {
+        assert(false);
+        Err(Error { blame: Blame::Raw, cause: 0, pc: 0 })
+    }
+}
+
 // A metamethod call followed by its returned values leaves the frame as
 // an immediate first value (or nil) would. CONCAT saves its window
 // before the call and the result destination belongs to that window.
@@ -1691,7 +1708,7 @@ fn call_then_resume(vm: &mut Lua, r: &mut Frame, f: Value, args: Values, event: 
 {
     let out = finish(vm, r, Operation::Call(f, args, event), dest, None);
     assert(out is Ok);
-    accept_return(r, values).is_ok()
+    deliver_lua_return(r, values).is_ok()
 }
 
 // Every tag of the kernel: CALL, TAILCALL, RETURN, SETLIST and the two

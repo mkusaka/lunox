@@ -3346,7 +3346,12 @@ The levels that frames hold move through
 metamethod call charges its caller, the callee's return repays,
 `enter_pairs` and `enter_protected` push and charge, `leave_frame` pops and
 repays, `catching_boundary` picks the protected call that catches and
-`repay_region` repays everything above it.
+`repay_region` repays everything above it. `return_to` classifies a result
+by its receiving frame's kind. `after_return` composes that decision with
+normal leave, repayment and error recovery in the transition projection;
+`deliver_lua_return` composes the Lua route with `accept_return` in the
+register projection. API continuation and substitution effects are not
+proved by the routing theorem.
 
 `any_sequence` runs any sequence of frame entry and exit, metamethod call and
 return, protected call, `pairs`, substitution, registration, normal close,

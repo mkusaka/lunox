@@ -8,6 +8,8 @@ use crate::kernels::handler_frames::native_call_full;
 #[cfg(not(verus_keep_ghost))]
 use crate::kernels::protected::{protected_boundary, repay_native};
 #[cfg(not(verus_keep_ghost))]
+use crate::kernels::return_route::FrameKind;
+#[cfg(not(verus_keep_ghost))]
 use crate::vm::Values;
 #[cfg(not(verus_keep_ghost))]
 use crate::vm::bytevm::ByteExit;
@@ -25,6 +27,26 @@ use crate::vm::coroutine::ProtectedHandler;
 use crate::vm::coroutine::Stack;
 #[cfg(not(verus_keep_ghost))]
 use crate::vm::{NATIVE_LIMIT, Value};
+
+#[inline(always)]
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out == frame_kind(frame),
+))]
+pub(crate) fn kind(frame: Option<&Activation>) -> FrameKind {
+    match frame {
+        None => FrameKind::Empty,
+        Some(Activation::Lua(_)) => FrameKind::Lua,
+        Some(Activation::Substitution(_)) => FrameKind::Substitution,
+        Some(Activation::Api(_)) => FrameKind::Api,
+        #[cfg(any(verus_keep_ghost, feature = "c-host"))]
+        Some(Activation::Call(_)) => FrameKind::Call,
+        Some(Activation::Pairs(_)) => FrameKind::Pairs,
+        Some(Activation::Protected(..)) => FrameKind::Protected,
+        Some(Activation::Forward) => FrameKind::Forward,
+        Some(Activation::Closing(..)) => FrameKind::Closing,
+        Some(Activation::Closers(_)) => FrameKind::Closers,
+    }
+}
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub(crate) enum Failure {

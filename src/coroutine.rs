@@ -11,9 +11,10 @@ use crate::kernels::host_threads::resume_count;
 pub(super) use crate::kernels::protected::forward_protected_overflow;
 use crate::kernels::protected::{charged_depth, normal_close_depth, resume_closer, suspend_closer};
 use crate::kernels::reachability::{ThreadPart, scan_thread};
+use crate::kernels::return_route::{ReturnTo, return_to};
 use crate::kernels::transitions::{
     Failure, Follow, State, Unwound, begin_close, begin_resume, catching_boundary, enter_pairs,
-    enter_protected, enter_resume_level, exchange, fold_resume_depth, follow, forget_pairs,
+    enter_protected, enter_resume_level, exchange, fold_resume_depth, follow, forget_pairs, kind,
     leave_boundary, leave_frame, park_child, protected_count, publish, rejoin_unwound,
     restore_resume_depth, resume_body_error, resume_refusal, take_child, unwind_step,
 };
@@ -1415,8 +1416,11 @@ impl Lua {
                         continue;
                     }
                 }
-                ByteExit::Return(mut values) => match stack.last_mut() {
-                    Some(Activation::Lua(frame)) => {
+                ByteExit::Return(mut values) => match return_to(kind(stack.last())) {
+                    ReturnTo::Accept => {
+                        let Some(Activation::Lua(frame)) = stack.last_mut() else {
+                            return Err("missing coroutine frame".into());
+                        };
                         repay_call(
                             &mut self.native_depth,
                             native_floor,
@@ -1425,7 +1429,10 @@ impl Lua {
                         self.collector.charge_result(&values);
                         frame.accept(values)?;
                     }
-                    Some(Activation::Substitution(frame)) => {
+                    ReturnTo::Substitute => {
+                        let Some(Activation::Substitution(frame)) = stack.last_mut() else {
+                            return Err("missing substitution frame".into());
+                        };
                         if repay_substitution(&mut self.sync_dispatches, &mut frame.charged) {
                             frame.accept(self, super::at(&values, 0))?;
                         }
@@ -1457,7 +1464,7 @@ impl Lua {
                         };
                         continue;
                     }
-                    Some(Activation::Api(_)) => {
+                    ReturnTo::Api => {
                         let Some(Activation::Api(continuation)) = stack.pop() else {
                             return Err("missing API frame".into());
                         };
@@ -1479,15 +1486,13 @@ impl Lua {
                         continue;
                     }
                     #[cfg(feature = "c-host")]
-                    Some(Activation::Call(_)) => {
+                    ReturnTo::HostCall => {
                         stack.pop();
                         values.insert(0, Value::Bool(true));
                         action = ByteExit::Return(values);
                         continue;
                     }
-                    Some(
-                        Activation::Pairs(_) | Activation::Forward | Activation::Protected(_, _),
-                    ) => {
+                    ReturnTo::Leave => {
                         let _pairs = match leave_frame(stack, &mut self.native_depth, native_floor)
                         {
                             Some(Activation::Pairs(row)) => {
@@ -1516,13 +1521,13 @@ impl Lua {
                         action = ByteExit::Return(values);
                         continue;
                     }
-                    Some(Activation::Closers(_)) => return Err("missing coroutine frame".into()),
-                    Some(Activation::Closing(..)) => {
+                    ReturnTo::RaiseMissing => return Err("missing coroutine frame".into()),
+                    ReturnTo::RaiseClose => {
                         let message = resume_closer(stack, &mut self.pending_error, resumed_error)
                             .ok_or("missing close continuation")?;
                         return Err(message);
                     }
-                    None => return Ok(Stop::Return(values)),
+                    ReturnTo::Done => return Ok(Stop::Return(values)),
                 },
             }
             redirects = 0;
