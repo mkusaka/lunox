@@ -181,6 +181,10 @@ pub(crate) closed spec fn eval(e: Expr, g: Scope, x: Ctx, s: Store) -> Option<(V
         Expr::Int(i) => Some((Value::Int(i), s)),
         Expr::Float(f) => Some((float_result(f.to_bits_spec()), s)),
         Expr::Bytes(b) => Some((text(x.l, b@), s)),
+        Expr::Table(fields) => match g.table_slot {
+            Some(dest) => table_lowering::eval_table(fields@,dest,Scope { table_slot:None,..g },x,s),
+            None => None,
+        },
         Expr::Paren(inner) => eval(*inner, g, x, s),
         Expr::Vararg => match extra_values(g, x.l, s) { Some(vs) => Some((first_result(vs), s)), None => None },
         Expr::Index(table, key) if hidden(*table, g) => if hidden_args(g, x.l) {
@@ -312,6 +316,7 @@ pub(crate) closed spec fn calls_free(e: Expr, g: Scope, x: Ctx) -> bool
         Expr::Unary(op, inner) => op@ == "not"@ && calls_free(*inner, g, x),
         Expr::Var(name) => slot(name@, g).is_some() || find(x.cap, name@).is_some(),
         Expr::Index(..) => false,
+        Expr::Table(_) => g.table_slot.is_none(),
         Expr::Binary(op, left, right, _) => op@ != ".."@ && event(op@).is_none() && !known(op@)
             && calls_free(*left, g, x) && calls_free(*right, g, x),
         Expr::Chain(first, steps) => calls_free(*first, g, x)
@@ -377,7 +382,11 @@ pub(crate) closed spec fn place_of(e: Expr, g: Scope, x: Ctx, s: Store) -> Optio
 
 // The scope seen by an expression. The parser rejects every use of the
 // hidden vararg table other than an index, which has its own opcode.
-pub(crate) struct Scope { locals: Seq<(String, usize)>, vararg: Option<Seq<char>>, fixed: int, flags: u8 }
+pub(crate) struct Scope {
+    locals: Seq<(String, usize)>, vararg: Option<Seq<char>>, fixed: int, flags: u8,
+    // The constructor rule supplies its actual destination; fields start with their own context.
+    table_slot: Option<int>,
+}
 
 pub(crate) closed spec fn hidden_args(g: Scope, l: Layout) -> bool {
     g.flags == 1 && l.hidden && l.fixed == g.fixed && l.fixed < l.regs.len() && l.args.len() <= i64::MAX
@@ -3466,6 +3475,9 @@ proof fn eval_locals(e: Expr, g: Scope, x: Ctx, s: Store)
     reveal(combine);
     let preserved = eval(e, g, x, s).is_some() ==> eval(e, g, x, s).unwrap().1.locals == s.locals;
     match e {
+        Expr::Table(fields) => if let Some(dest)=g.table_slot {
+            table_lowering::table_keeps_locals(fields@,dest,Scope { table_slot:None,..g },x,s);
+        },
         Expr::Paren(inner) => { eval_locals(*inner, g, x, s); assert(preserved); },
         Expr::Unary(_, inner) => { eval_locals(*inner, g, x, s); assert(preserved); },
         Expr::Var(_) => {
@@ -4233,7 +4245,8 @@ proof fn literal_constant(e: Expr, k: Constant)
 proof fn no_value(a: Gen, begin: Gen, b: Gen, e: Expr, dest: int)
     requires
         grows(a, begin), a.code == begin.code, grows(begin, b), dest <= 255, match e {
-            Expr::Table(_) | Expr::Function(..) => true,
+            Expr::Table(_) => a.scope.table_slot.is_none(),
+            Expr::Function(..) => true,
             _ => false,
         },
     ensures grows(a, b), emits(a, b, e, dest, dest, false),
@@ -4405,7 +4418,7 @@ impl View for Generator<'_> {
             scope: Scope {
                 locals: self.locals@,
                 vararg: match self.indexed_vararg { Some(name) => Some(name@), None => None },
-                fixed: self.proto.num_params as int, flags: self.proto.flags,
+                fixed: self.proto.num_params as int, flags: self.proto.flags, table_slot: None,
             },
             top: self.top as int, stack: self.proto.max_stack as int, exits: self.exits@,
         }

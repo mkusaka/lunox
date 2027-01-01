@@ -1777,6 +1777,23 @@ pub(crate) closed spec fn open_yields(start: int, b: Gen, m: ValuesMeaning, base
         }
 }
 
+pub(super) proof fn open_yields_at(start:int,b:Gen,m:ValuesMeaning,base:int,x:Ctx,code:Seq<u32>,c:Snapshot)
+    -> (r:(Snapshot,Snapshot,nat))
+    requires open_yields(start,b,m,base), starts(start,b,x,code,c), m(x,store(b,x,c)).is_some(),
+    ensures ({
+        let (first,d,n)=r;
+        let (values,t)=m(x,store(b,x,c)).unwrap();
+        &&& n>0 && reaches(x.l,code,c,first)
+        &&& open_run(x.l,first,code,None,n)==Some((d,Some(base+values.len())))
+        &&& d.3==b.code.len() && frame(x,c.0,d.0,base,0,false)
+        &&& 0<=base<=base+values.len()<=x.l.regs.len() && d.0.subrange(base,base+values.len())==values
+        &&& reflects(b,x,c,d,t)
+    }),
+{
+    let v=m(x,store(b,x,c)).unwrap();
+    choose |first:Snapshot,d:Snapshot,n:nat| #[trigger] open_lands(b,x,code,c,first,d,n,v,base)
+}
+
 proof fn open_args_emitted(a: Gen, m: Gen, b: Gen, base: int)
     requires grows(a, m), a.code == m.code, a.top <= base < m.stack,
         emitted(m, b, 80, base, m.scope.fixed, 0, m.scope.flags == 2),

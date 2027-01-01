@@ -190,7 +190,8 @@ impl Generator<'_> {
         ensures out.is_ok() ==> grows(old(self)@,final(self)@)
             && constructor_header(old(self)@,final(self)@,fields@,dest as int)
             && (!open_field(fields@) ==> constructed(old(self)@,final(self)@,fields@,dest as int))
-            && (open_field(fields@) ==> constructed_open_call(old(self)@,final(self)@,fields@,dest as int)),
+            && (open_field(fields@) ==> constructed_open_call(old(self)@,final(self)@,fields@,dest as int)
+                && constructed_expanded(old(self)@,final(self)@,fields@,dest as int)),
         decreases fields@, 0int,
     ))]
     pub(crate) fn constructor(
@@ -251,6 +252,7 @@ impl Generator<'_> {
                     grown(before,tail,self@);
                     constructor_grows(start,before,self@,fields@,dest as int);
                     finish_open_constructor(start,before,tail,self@,fields@,dest as int,i as nat,kept,queued);
+                    finish_expanded_constructor(start,before,tail,self@,fields@,dest as int,i as nat,kept,queued);
                 }
                 return Ok(());
             } else {
