@@ -83,7 +83,7 @@ proof fn silent_world_prefix(l:Layout,code:Seq<u32>,s:Snapshot,at:int,n:nat)
     }
 }
 
-proof fn trace_entry_size(l:Layout,code:Seq<u32>,s:Snapshot,n:nat)
+pub(super) proof fn trace_entry_size(l:Layout,code:Seq<u32>,s:Snapshot,n:nat)
     requires n>0, world_trace(l,s,code,n).is_some(),
     ensures l.regs.len()<=s.0.len(), 0<=s.3<code.len(),
 {

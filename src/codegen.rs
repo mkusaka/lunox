@@ -2153,6 +2153,10 @@ print(obj:sum(1),get():sum(2),obj:abcdefghijklmnopqrstuvwxyz0123456789abcdef(3),
             ),
             ("(-p)", vec![("UNM", 2)]),
             ("not p", vec![("NOT", 2)]),
+            (
+                "not (true and p)",
+                vec![("LOADFALSE", 1), ("TEST", 1), ("JMP", 0), ("NOT", 2)],
+            ),
             ("p.x", vec![("GETFIELD", 2)]),
             ("p[p]", vec![("GETTABLE", 2)]),
             ("nil or -p", vec![("UNM", 2)]),
@@ -2162,6 +2166,10 @@ print(obj:sum(1),get():sum(2),obj:abcdefghijklmnopqrstuvwxyz0123456789abcdef(3),
             ("(p())", vec![("MOVE", 1), ("CALL", 1)]),
             ("p..p", vec![("MOVE", 1), ("MOVE", 2), ("CONCAT", 1)]),
             ("p and -p", vec![("TESTSET", 1), ("JMP", 0), ("UNM", 1)]),
+            (
+                "not (p and p)",
+                vec![("NOT", 1), ("TEST", 1), ("JMP", 0), ("NOT", 1)],
+            ),
         ];
         for (keys, table) in [(&pending[..], 1), (&settled[..], 2)] {
             for (key, words) in keys {

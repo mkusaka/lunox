@@ -16,7 +16,7 @@ mod kernels;
 pub(crate) use kernels::*;
 
 #[path = "retarget.rs"]
-mod retarget;
+pub(crate) mod retarget;
 
 #[path = "line_records.rs"]
 mod line_records;
