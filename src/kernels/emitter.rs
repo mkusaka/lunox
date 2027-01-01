@@ -189,6 +189,7 @@ impl Generator<'_> {
         ensures pushed(old(self)@, final(self)@, word),
             final(self)@ == (Gen { code: old(self)@.code.push(word), ..old(self)@ }),
             final(self).proto.protos@ == old(self).proto.protos@,
+            final(self).inside_closing_scope == old(self).inside_closing_scope,
     ))]
     pub(crate) fn push(&mut self, word: u32) {
         self.proto.code.push(word);
@@ -199,6 +200,7 @@ impl Generator<'_> {
         ensures
             out.is_ok() ==> emitted(old(self)@, final(self)@, op.number(), a as int, b as int, c as int, false),
             final(self)@.constants == old(self)@.constants,
+            final(self).inside_closing_scope == old(self).inside_closing_scope,
     ))]
     pub(crate) fn emit(&mut self, op: Op, a: usize, b: usize, c: usize) -> Result<()> {
         self.emit_k(op, a, b, c, false)
@@ -209,6 +211,7 @@ impl Generator<'_> {
         ensures
             out.is_ok() ==> emitted(old(self)@, final(self)@, op.number(), a as int, b as int, c as int, k),
             final(self)@.constants == old(self)@.constants,
+            final(self).inside_closing_scope == old(self).inside_closing_scope,
     ))]
     pub(crate) fn emit_k(&mut self, op: Op, a: usize, b: usize, c: usize, k: bool) -> Result<()> {
         self.push(Instruction::abc_op(op, byte(a)?, byte(b)?, byte(c)?, k).0);

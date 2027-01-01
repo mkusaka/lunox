@@ -4,7 +4,7 @@ use super::*;
 #[cfg(not(verus_keep_ghost))]
 use crate::{
     codegen::{Generator, Result},
-    compiler::{Binding, LocalKind},
+    compiler::{Attribute, Binding, LocalKind},
     opcode::Opcode as Op,
 };
 
@@ -53,6 +53,24 @@ fn global_kind(read_only: bool) -> LocalKind {
     } else {
         LocalKind::Mutable
     }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out == attribute_kind(attr, equals),
+))]
+pub(crate) fn local_attribute_kind(attr: Attribute, equals: bool) -> LocalKind {
+    match attr {
+        Attribute::Mutable => LocalKind::Mutable,
+        Attribute::Const if equals => LocalKind::Foldable,
+        _ => LocalKind::ReadOnly,
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out == (assignment && direct && !(*kind is Mutable)),
+))]
+pub(crate) fn rejects_assignment(kind: &LocalKind, assignment: bool, direct: bool) -> bool {
+    assignment && direct && !matches!(kind, LocalKind::Mutable)
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]

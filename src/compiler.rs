@@ -329,7 +329,7 @@ fn parse_tokens<'a, const STREAM: bool>(
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Attribute {
+pub(crate) enum Attribute {
     Mutable,
     Const,
     Close,
@@ -1187,7 +1187,7 @@ impl<const STREAM: bool> Parser<'_, STREAM> {
         } else {
             matches!(self.peek(), Token::Sym("=" | ","))
         };
-        if assignment && direct && kind != LocalKind::Mutable {
+        if crate::kernels::declarations::rejects_assignment(&kind, assignment, direct) {
             return Err(
                 self.semantic_error(&format!("attempt to assign to const variable '{name}'"))
             );
@@ -1493,11 +1493,10 @@ impl<const STREAM: bool> Parser<'_, STREAM> {
             if attr == Attribute::Close && close.replace(names.len()).is_some() {
                 return Err(self.semantic_error("multiple to-be-closed variables in local list"));
             }
-            let kind = match attr {
-                Attribute::Mutable => LocalKind::Mutable,
-                Attribute::Const if self.peek() == &Token::Sym("=") => LocalKind::Foldable,
-                _ => LocalKind::ReadOnly,
-            };
+            let kind = crate::kernels::declarations::local_attribute_kind(
+                attr,
+                self.peek() == &Token::Sym("="),
+            );
             let binding = Binding::Local(name.clone(), kind);
             names.push(name);
             if !self.eat(",") {

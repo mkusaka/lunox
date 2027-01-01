@@ -8,7 +8,14 @@ verus! {
 
 // The resolver preserves kinds without interpreting folded values.
 #[derive(Clone,Copy)]
-pub(crate) enum LocalKind { Mutable, ReadOnly, Vararg, Opaque(u64) }
+pub(crate) enum LocalKind { Mutable, ReadOnly, Vararg, Foldable, Opaque(u64) }
+pub(crate) enum Attribute { Mutable, Const, Close }
+
+pub(crate) open spec fn attribute_kind(attr:Attribute,equals:bool) -> LocalKind {
+    if attr is Mutable { LocalKind::Mutable }
+    else if attr is Const && equals { LocalKind::Foldable }
+    else { LocalKind::ReadOnly }
+}
 pub(crate) enum Binding { Local(String, LocalKind), Global(String, bool), Wildcard(bool) }
 
 pub(crate) open spec fn kind_for_global(ro:bool) -> LocalKind {
