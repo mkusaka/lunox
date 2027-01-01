@@ -15,11 +15,11 @@ use crate::kernels::reachability::{ThreadPart, scan_thread};
 use crate::kernels::return_route::{ReturnTo, return_to};
 use crate::kernels::scoped::scoped;
 use crate::kernels::transitions::{
-    Failure, Follow, State, Unwound, begin_close, begin_resume, catching_boundary, enter_pairs,
-    enter_protected, enter_resume_guards, enter_resume_level, exchange, follow, kind,
+    Failure, Follow, ResetStep, State, Unwound, begin_close, begin_resume, catching_boundary,
+    enter_pairs, enter_protected, enter_resume_guards, enter_resume_level, exchange, follow, kind,
     leave_boundary, leave_frame, park_activation, park_child, pop_frame, protected_count, publish,
-    push_frame, rebase_pairs, recover_closer, rejoin_unwound, resume_body_error, resume_refusal,
-    take_child, unwind_step,
+    push_frame, rebase_pairs, recover_closer, rejoin_unwound, reset_frames, resume_body_error,
+    resume_refusal, take_child, unwind_step,
 };
 
 pub(crate) enum Activation {
@@ -674,6 +674,48 @@ struct Child {
     entry: Entry,
     call: ResumeCall,
     dispatch_depth: DispatchDepth,
+}
+
+pub(crate) trait ResetClosing {
+    fn close_step(&mut self, step: Unwound, outcome: Result<()>) -> ResetStep;
+}
+
+impl ResetClosing for Lua {
+    fn close_step(&mut self, step: Unwound, outcome: Result<()>) -> ResetStep {
+        let outcome = match step {
+            // The call of the close method is itself a native level.
+            Unwound::Closer(value) => {
+                match super::protected_native_error(self.native_depth - 1, self.sync_dispatches) {
+                    Some(error) => {
+                        self.pending_error = None;
+                        Err(error.into())
+                    }
+                    None => self.unwind(vec![value], outcome),
+                }
+            }
+            Unwound::Frame(Activation::Api(frame)) => {
+                self.threads.reset_list = true;
+                let closed = frame.close(self, outcome);
+                self.threads.reset_list = false;
+                closed
+            }
+            Unwound::Frame(Activation::Lua(frame)) => frame.close(self, outcome),
+            Unwound::Frame(_) => return ResetStep::Continue(outcome),
+        };
+        if self.threads.closing_self() {
+            self.threads.self_close = None;
+            self.native_depth = self.threads.self_close_depth + 1;
+            self.sync_dispatches = 0;
+            self.pending_error = None;
+            drop(outcome);
+            let mut frames = std::mem::take(&mut self.threads.unwound);
+            self.activate_stack(&mut frames);
+            self.detach_failed_region(&mut frames, 0);
+            ResetStep::Restart(frames)
+        } else {
+            ResetStep::Continue(outcome)
+        }
+    }
 }
 
 impl Lua {
@@ -2404,8 +2446,8 @@ impl Lua {
     fn finish_close(
         &mut self,
         mut stack: Stack,
-        mut outcome: Result<()>,
-        mut interrupted: Option<bool>,
+        outcome: Result<()>,
+        interrupted: Option<bool>,
     ) -> Result<(Result<()>, bool)> {
         self.detach_failed_region(&mut stack, 0);
         self.threads.self_close = None;
@@ -2426,44 +2468,9 @@ impl Lua {
             stack.insert(0, Activation::Closers(slots.collect(), false));
         }
         let outer = self.threads.resetting.replace(self.threads.current);
-        while let Some(step) = unwind_step(&mut stack, 0) {
-            let failed = outcome.is_err();
-            outcome = match step {
-                // The call of the close method is itself a native level.
-                Unwound::Closer(value) => {
-                    match super::protected_native_error(self.native_depth - 1, self.sync_dispatches)
-                    {
-                        Some(error) => {
-                            self.pending_error = None;
-                            Err(error.into())
-                        }
-                        None => self.unwind(vec![value], outcome),
-                    }
-                }
-                Unwound::Frame(Activation::Api(frame)) => {
-                    self.threads.reset_list = true;
-                    let closed = frame.close(self, outcome);
-                    self.threads.reset_list = false;
-                    closed
-                }
-                Unwound::Frame(Activation::Lua(frame)) => frame.close(self, outcome),
-                Unwound::Frame(_) => continue,
-            };
-            if self.threads.closing_self() {
-                self.threads.self_close = None;
-                self.native_depth = self.threads.self_close_depth + 1;
-                self.sync_dispatches = 0;
-                self.pending_error = None;
-                interrupted.get_or_insert(failed);
-                outcome = Ok(());
-                let mut frames = std::mem::take(&mut self.threads.unwound);
-                self.activate_stack(&mut frames);
-                self.detach_failed_region(&mut frames, 0);
-                rejoin_unwound(&mut stack, frames);
-            }
-        }
+        let closed = reset_frames(&mut stack, self, outcome, interrupted);
         self.threads.resetting = outer;
-        Ok((outcome, interrupted == Some(true)))
+        Ok(closed)
     }
 
     // A self-close leaves every remaining close method to the reset that

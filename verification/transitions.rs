@@ -1914,9 +1914,87 @@ fn move_closer_returns(stack: &mut Stack, depth: &mut usize, floor: usize, sync:
     raise(stack, depth, floor, sync, method, error, message, coroutine, Ghost(exited(k)))
 }
 
+pub(crate) trait ResetClosing: Sized {
+    type Context;
+    spec fn context(&self) -> Self::Context;
+    spec fn ready(&self, stack: Seq<Activation>) -> bool;
+
+    fn close_step(&mut self, step: Unwound, outcome: Result<(), String>,
+        before: Ghost<Seq<Activation>>, after: Ghost<Seq<Activation>>) -> (next: ResetStep)
+        requires old(self).ready(before@), before@.len() > 0, unwound(before@, after@, step),
+        ensures final(self).context() == old(self).context(), match next {
+            ResetStep::Continue(_) => final(self).ready(after@),
+            ResetStep::Restart(frames) => final(self).ready(after@ + frames@.reverse()),
+        };
+}
+
+struct ResetTrace {
+    context: Ghost<(usize, int, bool, Log)>,
+    log: Ghost<Log>,
+}
+
+impl ResetClosing for ResetTrace {
+    type Context = (usize, int, bool, Log);
+
+    spec fn context(&self) -> Self::Context { self.context@ }
+
+    spec fn ready(&self, stack: Seq<Activation>) -> bool {
+        let (floor, sync, coroutine, g) = self.context@;
+        let h = self.log@;
+        &&& good(floor as int, floor as int, sync, stack, h, coroutine)
+        &&& forall|j: int| 0 <= j < h.fresh.len() ==> #[trigger] h.fresh[j] == 0
+        &&& newest_first(g, h, pending(stack))
+    }
+
+    #[verifier::rlimit(30)]
+    fn close_step(&mut self, step: Unwound, outcome: Result<(), String>,
+        Ghost(before): Ghost<Seq<Activation>>, Ghost(after): Ghost<Seq<Activation>>) -> ResetStep
+    {
+        let ghost (floor, sync, coroutine, g) = self.context@;
+        let ghost was = self.log@;
+        let ghost mut h = was;
+        match step {
+            Unwound::Closer(value) => {
+                proof {
+                    take_good(floor as int, floor as int, sync, before, after, was, coroutine);
+                    h = Log { ran: was.ran.push(registered(before.last()).last()), ..was };
+                    assert(pending(before).last() == h.ran.last());
+                    assert(pending(before).contains(pending(before).last()));
+                    assert(pending(after) =~= pending(before).drop_last());
+                    assert(pending(before).take(pending(after).len() as int) =~= pending(after));
+                    extend_newest(g, was, h, pending(before), pending(after));
+                }
+            }
+            Unwound::Frame(Activation::Api(frame)) => {
+                proof {
+                    assert(was.fresh.last() == 0);
+                    pop_good(floor as int, floor as int, sync, before, was, coroutine);
+                    assert(pending(before) =~= pending(after) + tokens(frame.close@));
+                }
+                let Ghost(next) = run_list(frame.close, Ghost(pending(after)), Ghost(exited(was)));
+                proof {
+                    h = next;
+                    assert(pending(before).take(pending(after).len() as int) =~= pending(after));
+                    extend_newest(g, exited(was), h, pending(before), pending(after));
+                }
+            }
+            Unwound::Frame(left) => {
+                proof {
+                    assert(registered(before.last()).len() == 0);
+                    assert(was.fresh.last() == 0);
+                    pop_good(floor as int, floor as int, sync, before, was, coroutine);
+                    h = exited(was);
+                    assert(pending(after) =~= pending(before));
+                }
+            }
+        }
+        self.log = Ghost(h);
+        ResetStep::Continue(outcome)
+    }
+}
+
 // coroutine.close or lua_close, and the end of a thread that closed itself:
-// every frame leaves and every registration runs.
-#[verifier::rlimit(30)]
+// every frame leaves and every registration is handed to a closer.
 fn move_reset(stack: &mut Stack, depth: &mut usize, floor: usize, Ghost(sync): Ghost<int>,
     Ghost(g): Ghost<Log>, Ghost(coroutine): Ghost<bool>) -> (out: Ghost<Log>)
     requires good(*old(depth) as int, floor as int, sync, old(stack)@, g, coroutine),
@@ -1925,58 +2003,12 @@ fn move_reset(stack: &mut Stack, depth: &mut usize, floor: usize, Ghost(sync): G
 {
     let found = catching_boundary(stack, true);
     assert(found is None);
-    let Ghost(mut h) = resume_here(stack, depth, floor, Ghost(sync), Ghost(g), Ghost(coroutine));
+    let Ghost(h) = resume_here(stack, depth, floor, Ghost(sync), Ghost(g), Ghost(coroutine));
     assert(h.ran.take(g.ran.len() as int) =~= g.ran);
-    proof { assert(h.fresh =~= Seq::new(h.fresh.len(), |i: int| 0nat)); zero_sum(h.fresh); }
-    loop
-        invariant good(*depth as int, floor as int, sync, stack@, h, coroutine), *depth == floor,
-            forall|j: int| 0 <= j < h.fresh.len() ==> #[trigger] h.fresh[j] == 0,
-            newest_first(g, h, pending(stack@)),
-        ensures stack@.len() == 0, good(*depth as int, floor as int, sync, stack@, h, coroutine),
-            *depth == floor, newest_first(g, h, pending(stack@)),
-        decreases stack@.len(), pending(stack@).len(),
-    {
-        let ghost before = stack@;
-        let ghost was = h;
-        let Some(step) = unwind_step(stack, 0) else { break; };
-        match step {
-            Unwound::Closer(value) => {
-                proof {
-                    take_good(*depth as int, floor as int, sync, before, stack@, was, coroutine);
-                    h = Log { ran: was.ran.push(registered(before.last()).last()), ..was };
-                    assert(pending(before).last() == h.ran.last());
-                    assert(pending(before).contains(pending(before).last()));
-                    assert(pending(stack@) =~= pending(before).drop_last());
-                    assert(pending(before).take(pending(stack@).len() as int) =~= pending(stack@));
-                    extend_newest(g, was, h, pending(before), pending(stack@));
-                }
-            }
-            Unwound::Frame(Activation::Api(frame)) => {
-                proof {
-                    assert(was.fresh.last() == 0);
-                    pop_good(*depth as int, floor as int, sync, before, was, coroutine);
-                    assert(pending(before) =~= pending(stack@) + tokens(frame.close@));
-                }
-                let Ghost(next) = run_list(frame.close, Ghost(pending(stack@)), Ghost(exited(was)));
-                proof {
-                    h = next;
-                    assert(pending(before).take(pending(stack@).len() as int) =~= pending(stack@));
-                    extend_newest(g, exited(was), h, pending(before), pending(stack@));
-                }
-            }
-            Unwound::Frame(left) => {
-                proof {
-                    assert(registered(before.last()).len() == 0);
-                    assert(was.fresh.last() == 0);
-                    pop_good(*depth as int, floor as int, sync, before, was, coroutine);
-                    h = exited(was);
-                    assert(pending(stack@) =~= pending(before));
-                }
-            }
-        }
-    }
+    let mut effects = ResetTrace { context: Ghost((floor, sync, coroutine, g)), log: Ghost(h) };
+    let (_outcome, _interrupted) = reset_frames(stack, &mut effects, Ok(()), None);
     assert(pending(stack@) =~= Seq::<nat>::empty());
-    Ghost(h)
+    effects.log
 }
 
 // Frames of a call inside a C function, which lua_pcallk or lua_callk keeps

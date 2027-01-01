@@ -22,9 +22,9 @@ use crate::vm::coroutine::Activation;
 #[cfg(not(verus_keep_ghost))]
 use crate::vm::coroutine::PairsSlots;
 #[cfg(not(verus_keep_ghost))]
-use crate::vm::coroutine::ProtectedHandler;
-#[cfg(not(verus_keep_ghost))]
 use crate::vm::coroutine::Stack;
+#[cfg(not(verus_keep_ghost))]
+use crate::vm::coroutine::{ProtectedHandler, ResetClosing};
 #[cfg(not(verus_keep_ghost))]
 use crate::vm::{NATIVE_LIMIT, Value};
 
@@ -383,6 +383,65 @@ pub(crate) fn unwind_step(stack: &mut Stack, floor: usize) -> Option<Unwound> {
     #[cfg(verus_keep_ghost)]
     proof! { kept(old(stack)@,stack@); }
     Some(Unwound::Frame(stack.pop()?))
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub(crate) enum ResetStep {
+    Continue(Result<(), String>),
+    Restart(Stack),
+}
+
+// A callback can close its own thread, contributing newly unwound frames.
+// This proves the exit condition, not that callbacks stop restarting.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires old(effects).ready(old(stack)@),
+    ensures final(stack)@.len() == 0, final(effects).ready(final(stack)@),
+        final(effects).context() == old(effects).context(),
+        interrupted.is_some() ==> out.1 == (interrupted == Some(true)),
+))]
+#[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)]
+pub(crate) fn reset_frames<E: ResetClosing>(
+    stack: &mut Stack,
+    effects: &mut E,
+    mut outcome: Result<(), String>,
+    mut interrupted: Option<bool>,
+) -> (Result<(), String>, bool) {
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost initial = interrupted; }
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant effects.ready(stack@), effects.context() == old(effects).context(),
+            initial.is_some() ==> interrupted == initial,
+        ensures effects.ready(stack@), stack.len() == 0,
+            initial.is_some() ==> interrupted == initial,
+    ))]
+    loop {
+        #[cfg(verus_keep_ghost)]
+        proof_decl! { let ghost before = stack@; }
+        let Some(step) = unwind_step(stack, 0) else {
+            break;
+        };
+        #[cfg(verus_keep_ghost)]
+        proof_decl! { let ghost after = stack@; }
+        let failed = outcome.is_err();
+        match effects.close_step(
+            step,
+            outcome,
+            #[cfg(verus_keep_ghost)]
+            verus_exec_expr!(Ghost(before)),
+            #[cfg(verus_keep_ghost)]
+            verus_exec_expr!(Ghost(after)),
+        ) {
+            ResetStep::Continue(closed) => outcome = closed,
+            ResetStep::Restart(frames) => {
+                if interrupted.is_none() {
+                    interrupted = Some(failed);
+                }
+                outcome = Ok(());
+                rejoin_unwound(stack, frames);
+            }
+        }
+    }
+    (outcome, interrupted == Some(true))
 }
 
 // Coroutine recovery calls the closer from the saved resumer level.

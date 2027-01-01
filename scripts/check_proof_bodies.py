@@ -4235,8 +4235,8 @@ impl Sweeping for Lua {
         finish_close = """    fn finish_close(
         &mut self,
         mut stack: Stack,
-        mut outcome: Result<()>,
-        mut interrupted: Option<bool>,
+        outcome: Result<()>,
+        interrupted: Option<bool>,
     ) -> Result<(Result<()>, bool)> {
         self.detach_failed_region(&mut stack, 0);
         self.threads.self_close = None;
@@ -4256,46 +4256,7 @@ impl Sweeping for Lua {
             let slots = base.into_iter().map(|value| Slot::new(value.into()));
             stack.insert(0, Activation::Closers(slots.collect(), false));
         }
-        let outer = self.threads.resetting.replace(self.threads.current);
-        while let Some(step) = unwind_step(&mut stack, 0) {
-            let failed = outcome.is_err();
-            outcome = match step {
-                // The call of the close method is itself a native level.
-                Unwound::Closer(value) => {
-                    match super::protected_native_error(self.native_depth - 1, self.sync_dispatches)
-                    {
-                        Some(error) => {
-                            self.pending_error = None;
-                            Err(error.into())
-                        }
-                        None => self.unwind(vec![value], outcome),
-                    }
-                }
-                Unwound::Frame(Activation::Api(frame)) => {
-                    self.threads.reset_list = true;
-                    let closed = frame.close(self, outcome);
-                    self.threads.reset_list = false;
-                    closed
-                }
-                Unwound::Frame(Activation::Lua(frame)) => frame.close(self, outcome),
-                Unwound::Frame(_) => continue,
-            };
-            if self.threads.closing_self() {
-                self.threads.self_close = None;
-                self.native_depth = self.threads.self_close_depth + 1;
-                self.sync_dispatches = 0;
-                self.pending_error = None;
-                interrupted.get_or_insert(failed);
-                outcome = Ok(());
-                let mut frames = std::mem::take(&mut self.threads.unwound);
-                self.activate_stack(&mut frames);
-                self.detach_failed_region(&mut frames, 0);
-                rejoin_unwound(&mut stack, frames);
-            }
-        }
-        self.threads.resetting = outer;
-        Ok((outcome, interrupted == Some(true)))
-    }"""
+        let outer = self.threads.resetting.replace(self.threads.current);"""
         require_box = """            if frame.promoted {
                 return self.unwind(vec![frame.marker], result);
             }"""
