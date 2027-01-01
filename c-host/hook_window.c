@@ -247,18 +247,25 @@ static void run_fresh_preload(int binary, int sentinel, int collect, int spare) 
     lua_close(L);
 }
 
-static int fresh_string_spare;
-static int fresh_string_collected;
+typedef struct {
+    const char *name;
+    const char *last_field;
+    int mask;
+} FreshLibrary;
 
-static void string_key(lua_State *L, int slot) {
+static const FreshLibrary *fresh_library;
+static int fresh_library_spare;
+static int fresh_library_collected;
+
+static void library_key(lua_State *L, int slot) {
     assert(lua_type(L, slot) == LUA_TSTRING);
-    assert(!strcmp(lua_tostring(L, slot), "string"));
+    assert(!strcmp(lua_tostring(L, slot), fresh_library->name));
 }
 
-static void hook_fresh_string(lua_State *L, lua_Debug *ar) {
+static void hook_fresh_library(lua_State *L, lua_Debug *ar) {
     assert(ar->event == LUA_HOOKCALL && !hooked++ && lua_gettop(L) == 10);
     lua_sethook(L, NULL, 0, 0);
-    if (fresh_string_collected) {
+    if (fresh_library_collected) {
         for (int i = 1; i <= 10; ++i) assert(lua_isnil(L, i));
         return;
     }
@@ -266,33 +273,43 @@ static void hook_fresh_string(lua_State *L, lua_Debug *ar) {
     assert(lua_getfield(L, LUA_REGISTRYINDEX, LUA_PRELOAD_TABLE) == LUA_TTABLE);
     assert(lua_rawequal(L, 1, -1));
     lua_pop(L, 1);
-    assert(lua_getglobal(L, "string") == LUA_TTABLE);
-    assert(lua_rawequal(L, 2, -1) && lua_rawequal(L, 3, -1) && lua_rawequal(L, 7, -1));
+    assert(lua_getglobal(L, fresh_library->name) == LUA_TTABLE);
+    assert(lua_rawequal(L, 2, -1) && lua_rawequal(L, 3, -1));
+    if (!fresh_library->last_field) assert(lua_rawequal(L, 7, -1));
     lua_pop(L, 1);
 
-    if (fresh_string_spare & 2) {
+    if (fresh_library_spare & 2) {
         assert(lua_rawequal(L, 4, 2));
-        if (fresh_string_spare & 1) assert(lua_rawequal(L, 5, 2));
-        else string_key(L, 5);
+        if (fresh_library_spare & 1) assert(lua_rawequal(L, 5, 2));
+        else library_key(L, 5);
     } else {
-        string_key(L, 4);
+        library_key(L, 4);
         lua_pushglobaltable(L);
         assert(lua_rawequal(L, 5, -1));
         lua_pop(L, 1);
     }
-    lua_pushliteral(L, "");
-    assert(lua_getmetatable(L, -1) && lua_rawequal(L, 8, -1));
-    if (fresh_string_spare & 1) assert(lua_rawequal(L, 6, -1));
-    lua_pop(L, 2);
-    if (!(fresh_string_spare & 1)) {
+    int first_retained = 7;
+    if (!fresh_library->last_field) {
+        lua_pushliteral(L, "");
+        assert(lua_getmetatable(L, -1) && lua_rawequal(L, 8, -1));
+        if (fresh_library_spare & 1) assert(lua_rawequal(L, 6, -1));
+        lua_pop(L, 2);
+        first_retained = 9;
+    } else if (fresh_library_spare & 1) {
+        assert(lua_getfield(L, 2, fresh_library->last_field) != LUA_TNIL);
+        assert(lua_rawequal(L, 6, -1));
+        lua_pop(L, 1);
+    }
+    if (!(fresh_library_spare & 1)) {
         assert(lua_getfield(L, LUA_REGISTRYINDEX, LUA_LOADED_TABLE) == LUA_TTABLE);
         assert(lua_rawequal(L, 6, -1));
         lua_pop(L, 1);
     }
-    assert(lua_tointeger(L, 9) == 109 && lua_tointeger(L, 10) == 110);
+    for (int i = first_retained; i <= 10; ++i) assert(lua_tointeger(L, i) == 100 + i);
 }
 
-static void run_fresh_string(int binary, int sentinel, int collect, int spare) {
+static void run_fresh_library(const FreshLibrary *library, int binary, int sentinel,
+                              int collect, int spare) {
     lua_State *L = luaL_newstate();
     assert(L);
     lua_gc(L, LUA_GCSTOP);
@@ -303,7 +320,7 @@ static void run_fresh_string(int binary, int sentinel, int collect, int spare) {
         struct chunk chunk = {0};
         assert(lua_dump(L, write_chunk, &chunk, 0) == LUA_OK);
         lua_pop(L, 1);
-        assert(luaL_loadbufferx(L, chunk.bytes, chunk.len, "=fresh-string", "b") == LUA_OK);
+        assert(luaL_loadbufferx(L, chunk.bytes, chunk.len, "=fresh-library", "b") == LUA_OK);
     }
     lua_call(L, 0, 1);
     if (spare & 1) {
@@ -320,19 +337,20 @@ static void run_fresh_string(int binary, int sentinel, int collect, int spare) {
 
     for (int i = 1; i <= 10; ++i) lua_pushinteger(L, 100 + i);
     lua_settop(L, sentinel + 1);
-    luaL_openselectedlibs(L, LUA_STRLIBK, 0);
+    luaL_openselectedlibs(L, library->mask, 0);
     assert(lua_gettop(L) == sentinel + 1);
     if (collect) lua_gc(L, LUA_GCCOLLECT);
 
     hooked = 0;
-    fresh_string_spare = spare;
-    fresh_string_collected = collect;
-    lua_sethook(L, hook_fresh_string, LUA_MASKCALL, 0);
+    fresh_library = library;
+    fresh_library_spare = spare;
+    fresh_library_collected = collect;
+    lua_sethook(L, hook_fresh_library, LUA_MASKCALL, 0);
     assert(lua_pcall(L, 0, 0, 0) == LUA_OK);
     assert(hooked == 1 && lua_gettop(L) == sentinel);
     if (sentinel) assert(lua_tointeger(L, 1) == 99);
-    printf("fresh string binary=%d sentinel=%d collect=%d spare=%d\n",
-           binary, sentinel, collect, spare);
+    printf("fresh %s binary=%d sentinel=%d collect=%d spare=%d\n",
+           library->name, binary, sentinel, collect, spare);
     lua_close(L);
 }
 
@@ -444,6 +462,14 @@ static void run_scalar(int nested) {
 }
 
 int main(void) {
+    static const FreshLibrary libraries[] = {
+        {LUA_STRLIBNAME, NULL, LUA_STRLIBK},
+        {LUA_COLIBNAME, "close", LUA_COLIBK},
+        {LUA_DBLIBNAME, "traceback", LUA_DBLIBK},
+        {LUA_OSLIBNAME, "tmpname", LUA_OSLIBK},
+        {LUA_TABLIBNAME, "sort", LUA_TABLIBK},
+        {LUA_UTF8LIBNAME, "charpattern", LUA_UTF8LIBK},
+    };
     for (int binary = 0; binary <= 1; ++binary) {
         run_scalar(0);
         run_scalar(1);
@@ -454,10 +480,11 @@ int main(void) {
             for (int collect = 0; collect <= 1; ++collect)
                 for (int spare = 0; spare <= 1; ++spare)
                     run_fresh_preload(binary, sentinel, collect, spare);
-        for (int sentinel = 0; sentinel <= 1; ++sentinel)
-            for (int collect = 0; collect <= 1; ++collect)
-                for (int spare = 0; spare < 4; ++spare)
-                    run_fresh_string(binary, sentinel, collect, spare);
+        for (size_t i = 0; i < sizeof(libraries) / sizeof(*libraries); ++i)
+            for (int sentinel = 0; sentinel <= 1; ++sentinel)
+                for (int collect = 0; collect <= 1; ++collect)
+                    for (int spare = 0; spare < 4; ++spare)
+                        run_fresh_library(&libraries[i], binary, sentinel, collect, spare);
         for (int resume = 0; resume <= 1; ++resume) {
             run(binary, resume, 0, 0);
             run(binary, resume, 1, 0);

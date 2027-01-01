@@ -327,7 +327,7 @@ def check(module, model, name):
     if name in ("identifier_len", "literal_run"):
         scan = """        let n = identifier_len(self.rest());
         if n != 0 {
-            if !self.input.reserve_identifier(n) {
+            if !self.input.reserve_lexeme(n) {
                 return Err("cannot grow lexer buffer");
             }
             self.advance(n);
@@ -336,7 +336,7 @@ def check(module, model, name):
                     .peek()
                     .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_')
                 {
-                    if !self.input.reserve_identifier(self.pos - self.token + 1) {
+                    if !self.input.reserve_lexeme(self.pos - self.token + 1) {
                         return Err("cannot grow lexer buffer");
                     }
                     self.advance(1);

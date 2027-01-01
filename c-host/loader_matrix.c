@@ -460,7 +460,7 @@ static void c_parser_child_caches(void) {
 typedef struct {
     char source[192];
     void *lexer, *garbage;
-    size_t length, capacity, released;
+    size_t length, prefix, capacity, released;
     int reads, live, growths, attempts, refusals, enabled, capture_garbage;
     int freed_before_retry;
 } LexerQuota;
@@ -505,9 +505,10 @@ static void *lexer_alloc(void *ud, void *ptr, size_t old, size_t size) {
 
 static const char *read_lexer_quota(lua_State *L, void *ud, size_t *size) {
     LexerQuota *probe = ud;
+    size_t first = probe->prefix + 32, second = probe->prefix + 72;
     switch (++probe->reads) {
     case 1:
-        *size = 6 + 32;  /* "local " and exactly 32 identifier bytes. */
+        *size = first;
         return probe->source;
     case 2:
         assert(!probe->growths);
@@ -516,12 +517,12 @@ static const char *read_lexer_quota(lua_State *L, void *ud, size_t *size) {
         probe->capture_garbage = 0;
         assert(probe->garbage);
         lua_pop(L, 1);
-        *size = 40;
-        return probe->source + 6 + 32;
+        *size = second - first;
+        return probe->source + first;
     case 3:
         assert(probe->growths == 2);
-        *size = probe->length - (6 + 72);
-        return probe->source + 6 + 72;
+        *size = probe->length - second;
+        return probe->source + second;
     default:
         assert(probe->reads == 4 && probe->growths == 3);
         *size = 0;
@@ -538,15 +539,17 @@ static int guest_lexer_quota_reader(lua_State *L) {
     return 1;
 }
 
-static void parser_lexer_quota(void) {
-    char name[81];
-    memset(name, 'a', sizeof(name) - 1);
-    name[sizeof(name) - 1] = '\0';
+static void parser_lexer_quota(int numeral) {
+    char spelling[81];
+    memset(spelling, numeral ? '0' : 'a', sizeof(spelling) - 1);
+    if (numeral) memcpy(spelling + sizeof(spelling) - 3, "42", 2);
+    spelling[sizeof(spelling) - 1] = '\0';
     for (int guest = 0; guest <= 1; ++guest) {
         for (int stream = 0; stream <= 1; ++stream) {
             for (int refusals = 0; refusals <= 2; ++refusals) {
-                LexerQuota probe = {.refusals = refusals};
-                int length = snprintf(probe.source, sizeof(probe.source), "local %s=42;return %s", name, name);
+                LexerQuota probe = {.prefix = numeral ? 7 : 6, .refusals = refusals};
+                int length = numeral ? snprintf(probe.source, sizeof(probe.source), "return %s", spelling)
+                    : snprintf(probe.source, sizeof(probe.source), "local %s=42;return %s", spelling, spelling);
                 assert(length > 0 && (size_t)length < sizeof(probe.source));
                 probe.length = (size_t)length;
                 lua_State *L = lua_newstate(lexer_alloc, &probe, 42);
@@ -893,7 +896,8 @@ int main(int argc, char **argv) {
     parser_initial_code_quota();
     parser_child_quota();
     c_parser_child_caches();
-    parser_lexer_quota();
+    parser_lexer_quota(0);
+    parser_lexer_quota(1);
     guest_parser_quota(0);
     for (int growth = 0; growth <= 1; ++growth) {
         guest_parser_cache_quota(growth);
