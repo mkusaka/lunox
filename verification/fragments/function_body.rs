@@ -430,6 +430,25 @@ proof fn child_return_rule(a:Gen,b:Gen,body:Block,adj:int)
     }
 }
 
+proof fn published_return_allocations(a:Gen,b:Gen,body:Block,es:Vec<Expr>,x:Ctx,c:Snapshot)
+    requires function_body_words(a,b,body,body_adjustment(a),false),
+        begins(a.code.len() as int,b,x,b.code,c), 0<=a.top<=255, a.exits==b.exits,
+        x.l.hidden || a.scope.flags==2 ==> a.code.len()>0 && tag(a.code[0])==83,
+        body@==seq![Stmt::Return(es)], es@.len()==2,
+        es@[0] is Table, es@[0]->Table_0@==seq![(None,Expr::Int(1))], es@[1] is Function,
+        c.2+1<usize::MAX, c.1.len()<usize::MAX, !close_pending(c.1,a.top),
+    ensures exists |d:Snapshot,h:Heap,vs:Seq<Value>| #[trigger] return_trace(x.l,b.code,c,d,vs,h)
+        && vs==seq![Value::Table(c.2),Value::Closure((c.2+1) as usize,child_prototype::child_index(x,(c.2+1) as usize))],
+{
+    statement::begins_frame(a.code.len() as int,b,x,b.code,c);
+    let s=store(a,x,c);
+    assert(s.locals.len()==a.top && s.id==c.2 && s.log==c.1) by { reveal(store); reveal(starts); reveal(wired); }
+    statement::return_allocations(body,es,a.scope,x,s);
+    compiled_block_returns(a,b,body,body_adjustment(a),false,x,c);
+    reveal(body_returns);
+    reveal(body_rejects);
+}
+
 proof fn published_child_empty(a:Gen,b:Gen,raw:Proto,p:Proto,body:Block,x:Ctx,c:Snapshot)
     requires child_fallthrough(a,b,body), raw.code@==b.code, same_executable(raw,p),
         begins(a.code.len() as int,b,x,p.code@,c), a.exits==b.exits, 0<=a.top<=255,

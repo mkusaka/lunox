@@ -3823,6 +3823,40 @@ proof fn return_step(a: Gen, b: Gen, st: Stmt, es: Vec<Expr>,closing:bool)
     }
 }
 
+pub(super) proof fn return_allocations(body:Block,es:Vec<Expr>,g:Scope,x:Ctx,s:Store)
+    requires body@==seq![Stmt::Return(es)], es@.len()==2,
+        es@[0] is Table, es@[0]->Table_0@==seq![(None,Expr::Int(1))], es@[1] is Function,
+        s.id+1<usize::MAX, s.log.len()<usize::MAX, !close_pending(s.log,s.locals.len() as int),
+    ensures ({
+        let v=Value::Closure((s.id+1) as usize,child_prototype::child_index(x,(s.id+1) as usize));
+        let t=Store {id:(s.id+2) as usize,
+            log:s.log.push(Entry::Write {at:Address {table:s.id,key:Value::Int(1)},value:Value::Int(1)}),..s};
+        let out=Some((Outcome::Returned(seq![Value::Table(s.id),v],s.locals),t));
+        linear_block_run(body,g,x,s)==out && block_run(body,g,x,s)==out
+    }),
+{
+    let v=Value::Table(s.id);
+    let field=Entry::Write {at:Address {table:s.id,key:Value::Int(1)},value:Value::Int(1)};
+    let u=Store {id:(s.id+1) as usize,log:s.log.push(field),..s};
+    let (f,t)=child_prototype::make_source_closure(x,u).unwrap();
+    let vs=seq![v,f];
+    table_lowering::singleton_table_value(es@[0]->Table_0@,g,x,s,1);
+    assert(es@.drop_last() =~= seq![es@[0]] && es@.last()==es@[1]);
+    assert(argument_values(es@,g,x,s)==Some((vs,t))) by {
+        reveal(argument_values);
+        reveal_with_fuel(evals,3);
+    }
+    let st=Stmt::Return(es);
+    assert(stmt_step(st,g,x,s)==Some((g,Outcome::Returned(vs,s.locals),t)));
+    singleton_run(st,g,x,s);
+    reveal(linear_block_run);
+    reveal(run_block);
+    reveal(clip);
+    assert(t.locals.take(s.locals.len() as int) =~= s.locals);
+    assert(linear_block_run(body,g,x,s).is_some());
+    linear_agrees(body,g,x,s);
+}
+
 proof fn assigned_step(a: Gen, b: Gen, st: Stmt, targets: Vec<Expr>, values: Vec<Expr>)
     requires
         sane(a), st == Stmt::Assign(targets, values), grows(a, b),

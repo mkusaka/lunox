@@ -39,6 +39,13 @@ target[1] = {1}
 target.f = function() return target[1][1] end
 assert(target[1] ~= first and target.f() == 1)
 
+local function return_list()
+  return {1}, function() return 23 end
+end
+local tab, fun = return_list()
+local tab2, fun2 = return_list()
+assert(tab[1] == 1 and fun() == 23 and tab ~= tab2 and fun ~= fun2)
+
 -- A record write overlapping a list slot sees Lua's actual flush order.
 local fields = '{1,2,3,4,5,6,7,8,9,10,11,12,[1]="record"}'
 local function from_params(n)
