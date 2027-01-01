@@ -306,7 +306,12 @@ Other targets keep the requested significant digits in both cases.
 The seeded property runner adds 2,500 hexadecimal inputs to 500 general
 programs by default. It compares exact packed floating-point bytes after
 lexical conversion and after calling `tonumber`. Change `--seed`,
-`--count` and `--hex-count` to extend the run.
+`--count` and `--hex-count` to extend the run. On the pinned amd64
+reference at seed 551, `0x1.00000000000008p-1075` rounds to zero and
+`0x1.00000000000018p-1023` to `0x0.8p-1022`; Lunox returns
+`0x0.0000000000001p-1022` and `0x0.8000000000001p-1022`, respectively.
+Both source literals and `tonumber` show the difference. The property
+runner still reports it as a failure.
 
 `python3 scripts/edge_cases.py` batches seeded library, scope and VM edge
 cases in the C locale and UTC. Use `--count 1024 --batch 32` for 1,024
