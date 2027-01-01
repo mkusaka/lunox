@@ -496,12 +496,14 @@ A second oversized expansion in the error handler differs as well:
 
 ```lua
 local f = assert(load("return function(...a) a.n=1000001; return ... end", "=stack"))()
+collectgarbage("stop")
 print(xpcall(f, f))
 ```
 
 Lua prints `false` and `stack:1: stack overflow`; Lunox prints `false`
-and `error in error handling`. The heap dispatcher uses different
-stack/reserve accounting, including while a protected handler runs.
+and `error in error handling`. Stopping automatic collection keeps the
+reference overflow reserve from being shrunk while the handler runs.
+The heap dispatcher accounts for the handler's stack differently.
 `local ok,x = pcall(string.byte, ('x'):rep(1000000), 1, -1); print(ok,x)`
 prints `false, stack overflow (string slice too long)` in Lua and
 `true, 120` in Lunox: the result vector does not use Lua's shared stack
