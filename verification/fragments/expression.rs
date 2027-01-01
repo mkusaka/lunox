@@ -474,7 +474,7 @@ pub(crate) closed spec fn store(g: Gen, x: Ctx, c: Snapshot) -> Store {
 
 // Only registers from lo up, and the named result, may differ.
 pub(crate) closed spec fn frame(x: Ctx, a: Seq<Value>, b: Seq<Value>, lo: int, r: int, direct: bool) -> bool {
-    a.len() == b.len() && forall |i: int| 0 <= i < a.len() && (i < lo || x.l.regs.len() <= i)
+    a.len() == b.len() && forall |i: int| 0 <= i < a.len() && i < lo && i < x.l.regs.len()
         && !(direct && i == r) ==> #[trigger] b[i] == a[i]
 }
 
@@ -484,7 +484,7 @@ pub(crate) closed spec fn lands(g: Gen, x: Ctx, code: Seq<u32>, c: Snapshot, out
     &&& reaches(x.l, code, c, d) && d.3 == g.code.len()
     &&& frame(x, c.0, d.0, lo, r, direct) && 0 <= r < x.l.regs.len() && d.0[r] == v
     &&& d.1 == s.log && d.2 == s.id
-    &&& s.locals == c.0.take(g.top) && s.outside == c.0.skip(x.l.regs.len() as int)
+    &&& s.locals == c.0.take(g.top) && s.outside == d.0.skip(x.l.regs.len() as int)
 }
 
 // The simulation theorem for one emitted range. If the source gives a
@@ -532,7 +532,6 @@ proof fn resume(start: int, a: Gen, b: Gen, x: Ctx, code: Seq<u32>, c: Snapshot,
     ensures starts(a.code.len() as int, b, x, code, d), store(b, x, d) == out.1,
 {
     assert(d.0.take(b.top) =~= c.0.take(b.top));
-    assert(d.0.skip(x.l.regs.len() as int) =~= c.0.skip(x.l.regs.len() as int));
 }
 
 proof fn run(start: int, g: Gen, m: M, r: int, lo: int, direct: bool, x: Ctx, code: Seq<u32>, c: Snapshot)
@@ -607,6 +606,7 @@ proof fn land(a: Gen, b: Gen, x: Ctx, code: Seq<u32>, c: Snapshot, out: (Value, 
 {
     let e: Snapshot = (d.0.update(dest, v), d.1, d.2, b.code.len() as int);
     join(x.l, code, c, d, e);
+    assert(e.0.skip(x.l.regs.len() as int) =~= d.0.skip(x.l.regs.len() as int));
     e
 }
 
@@ -939,6 +939,7 @@ proof fn landed(b: Gen, x: Ctx, code: Seq<u32>, c: Snapshot, start: int, dest: i
         reaches(x.l, code, c, (c.0.update(dest, v), c.1, c.2, b.code.len() as int)),
     ensures lands(b, x, code, c, (v, store(b, x, c)), (c.0.update(dest, v), c.1, c.2, b.code.len() as int), dest, 255, true),
 {
+    assert(c.0.update(dest, v).skip(x.l.regs.len() as int) =~= c.0.skip(x.l.regs.len() as int));
 }
 
 pub(crate) closed spec fn stands_constant(e: Expr, k: Constant) -> bool {
@@ -1100,7 +1101,6 @@ proof fn resumed(start: int, a: Gen, b: Gen, x: Ctx, code: Seq<u32>, c: Snapshot
     ensures starts(a.code.len() as int, b, x, code, d), store(b, x, d) == out.1,
 {
     assert(d.0.take(b.top) =~= c.0.take(b.top));
-    assert(d.0.skip(x.l.regs.len() as int) =~= c.0.skip(x.l.regs.len() as int));
 }
 
 pub(crate) closed spec fn paired(start: int, g: Gen, m1: M, m2: M, r1: int, r2: int, lo: int) -> bool {
@@ -1133,8 +1133,7 @@ proof fn pair(start: int, a: Gen, b: Gen, m1: M, m2: M, r1: int, r2: int, lo1: i
         let e = run(a.code.len() as int, b, m2, r2, lo2, false, x, code, d);
         join(x.l, code, c, d, e);
         assert(d.0.take(b.top) =~= c.0.take(b.top));
-        assert(d.0.skip(x.l.regs.len() as int) =~= c.0.skip(x.l.regs.len() as int));
-        assert forall |i: int| 0 <= i < c.0.len() && (i < lo || x.l.regs.len() <= i) implies #[trigger] e.0[i] == c.0[i] by {
+        assert forall |i: int| 0 <= i < c.0.len() && i < lo && i < x.l.regs.len() implies #[trigger] e.0[i] == c.0[i] by {
             assert(d.0[i] == c.0[i]);
         }
         assert(e.0[r1] == d.0[r1]);
@@ -1361,6 +1360,7 @@ proof fn skipped(start: int, a: Gen, t: Gen, b: Gen, e: Gen, m1: M, m2: M, keep:
             write_value_or_keep(x, code, d, dest, src, out.0, e.code.len() as int);
             let f: Snapshot = (d.0.update(dest, out.0), d.1, d.2, e.code.len() as int);
             join(x.l, code, c, d, f);
+            assert(f.0.skip(k) =~= d.0.skip(k));
             assert(lands(e, x, code, c, m(x, store(e, x, c)).unwrap(), f, dest, dest, false));
         } else {
             scalar_step(x.l, code, d, regs, n + 2);
@@ -1368,12 +1368,11 @@ proof fn skipped(start: int, a: Gen, t: Gen, b: Gen, e: Gen, m1: M, m2: M, keep:
             let f: Snapshot = (d.0, d.1, d.2, n + 2);
             join(x.l, code, c, d, f);
             assert(d.0.take(e.top) =~= c.0.take(e.top));
-            assert(d.0.skip(k) =~= c.0.skip(k));
             assert(starts(t.code.len() as int, b, x, code, f));
             assert(store(b, x, f) == out.1);
             let h = run(t.code.len() as int, b, m2, dest, dest, false, x, code, f);
             join(x.l, code, c, f, h);
-            assert forall |i: int| 0 <= i < c.0.len() && (i < dest || k <= i) implies #[trigger] h.0[i] == c.0[i] by {
+            assert forall |i: int| 0 <= i < c.0.len() && i < dest && i < k implies #[trigger] h.0[i] == c.0[i] by {
                 assert(d.0[i] == c.0[i]);
             }
             assert(lands(e, x, code, c, m(x, store(e, x, c)).unwrap(), h, dest, dest, false));
@@ -1971,7 +1970,7 @@ pub(crate) closed spec fn decides(g: Gen, x: Ctx, code: Seq<u32>, c: Snapshot, o
     let w = g.code.last();
     &&& reaches(x.l, code, c, d) && d.3 == g.code.len() - 1 && frame(x, c.0, d.0, lo, 0, false)
     &&& d.1 == out.1.log && d.2 == out.1.id
-    &&& out.1.locals == c.0.take(g.top) && out.1.outside == c.0.skip(x.l.regs.len() as int)
+    &&& out.1.locals == c.0.take(g.top) && out.1.outside == d.0.skip(x.l.regs.len() as int)
     &&& ready(w, regs, x.l.constants@) && out.0 == Value::Bool(follows(w, regs, x.l.constants@) == jump)
 }
 
@@ -2148,13 +2147,16 @@ proof fn materialized(a: Gen, t: Gen, b: Gen, e: Expr, dest: int)
         materialize(t, b, x, code, d, dest);
         let f: Snapshot = (d.0.update(dest, out.0), d.1, d.2, b.code.len() as int);
         join(x.l, code, c, d, f);
+        assert(f.0.skip(x.l.regs.len() as int) =~= d.0.skip(x.l.regs.len() as int));
         assert(lands(b, x, code, c, out, f, dest, dest, false));
     }
 }
 
 // Nothing in the domain has side effects yet.
 proof fn pure(e: Expr, g: Scope, x: Ctx, s: Store)
-    ensures eval(e, g, x, s).is_some() ==> eval(e, g, x, s).unwrap().1 == s,
+    ensures
+        eval(e, g, x, s).is_some() ==> eval(e, g, x, s).unwrap().1 == s,
+        place_of(e, g, x, s).is_some() ==> place_of(e, g, x, s).unwrap().1 == s,
     decreases e, 1int,
 {
     match e {
@@ -2241,8 +2243,14 @@ pub(crate) closed spec fn settled(p: Place, next: int) -> bool {
 
 pub(crate) closed spec fn homed(p: Place, top: int) -> bool { match p { Place::Local(r) => r < top, _ => true } }
 
+// The store s, as a state d reached from c holds it. The locals are those of
+// c, and the rest of the frame is not part of a store.
+pub(crate) closed spec fn reflects(g: Gen, x: Ctx, c: Snapshot, d: Snapshot, s: Store) -> bool {
+    s.locals == c.0.take(g.top) && s.outside == d.0.skip(x.l.regs.len() as int) && s.log == d.1 && s.id == d.2
+}
+
 pub(crate) closed spec fn moved(x: Ctx, code: Seq<u32>, c: Snapshot, d: Snapshot, pc: int, lo: int) -> bool {
-    reaches(x.l, code, c, d) && d.3 == pc && frame(x, c.0, d.0, lo, 0, false) && d.1 == c.1 && d.2 == c.2
+    reaches(x.l, code, c, d) && d.3 == pc && frame(x, c.0, d.0, lo, 0, false)
 }
 
 // The words find the place without storing or loading through it. The
@@ -2251,8 +2259,9 @@ pub(crate) closed spec fn locates(start: int, g: Gen, n: N, p: Place, lo: int) -
     forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(start, g, x, code, c) ==>
         match n(x, store(g, x, c)) {
             None => true,
-            Some((r, s)) => s == store(g, x, c) && (match p { Place::Local(reg) => reg < g.top, _ => true })
-                && exists |d: Snapshot| #[trigger] moved(x, code, c, d, g.code.len() as int, lo) && denotes(x, d.0, p, r),
+            Some((r, s)) => (match p { Place::Local(reg) => reg < g.top, _ => true })
+                && exists |d: Snapshot| #[trigger] moved(x, code, c, d, g.code.len() as int, lo) && denotes(x, d.0, p, r)
+                    && reflects(g, x, c, d, s),
         }
 }
 
@@ -2276,6 +2285,7 @@ pub(crate) closed spec fn field_place(a: Gen, b: Gen, source: TableSource, k: in
         && field(source_value(source, x, d.0), constant_value(a.constants[k], x.l)).is_some()
         ==> exists |e: Snapshot| #[trigger] moved(x, code, d, e, b.code.len() as int, lo)
             && denotes(x, e.0, p, field(source_value(source, x, d.0), constant_value(a.constants[k], x.l)).unwrap())
+            && heap(x.l, e) == heap(x.l, d)
 }
 
 proof fn stayed(x: Ctx, code: Seq<u32>, c: Snapshot, lo: int)
@@ -2297,7 +2307,8 @@ proof fn direct_field(a: Gen, source: TableSource, k: int, p: Place, lo: int)
     assert forall |x: Ctx, code: Seq<u32>, d: Snapshot| #[trigger] starts(a.code.len() as int, a, x, code, d) && source_ok(source, x, lo)
         && field(source_value(source, x, d.0), constant_value(a.constants[k], x.l)).is_some() implies
         exists |e: Snapshot| #[trigger] moved(x, code, d, e, a.code.len() as int, lo)
-            && denotes(x, e.0, p, field(source_value(source, x, d.0), constant_value(a.constants[k], x.l)).unwrap()) by {
+            && denotes(x, e.0, p, field(source_value(source, x, d.0), constant_value(a.constants[k], x.l)).unwrap())
+            && heap(x.l, e) == heap(x.l, d) by {
         stayed(x, code, d, lo);
         assert(x.l.constants@[k] == constant_value(a.constants[k], x.l));
     }
@@ -2337,7 +2348,8 @@ proof fn indirect_field(a: Gen, load: Gen, mid: Gen, b: Gen, source: TableSource
     assert forall |x: Ctx, code: Seq<u32>, d: Snapshot| #[trigger] starts(a.code.len() as int, b, x, code, d) && source_ok(source, x, lo)
         && field(source_value(source, x, d.0), constant_value(a.constants[k], x.l)).is_some() implies
         exists |e: Snapshot| #[trigger] moved(x, code, d, e, b.code.len() as int, lo)
-            && denotes(x, e.0, p, field(source_value(source, x, d.0), constant_value(a.constants[k], x.l)).unwrap()) by {
+            && denotes(x, e.0, p, field(source_value(source, x, d.0), constant_value(a.constants[k], x.l)).unwrap())
+            && heap(x.l, e) == heap(x.l, d) by {
         let v = constant_value(a.constants[k], x.l);
         let tv = source_value(source, x, d.0);
         if let TableSource::Upvalue(id) = source {
@@ -2349,10 +2361,12 @@ proof fn indirect_field(a: Gen, load: Gen, mid: Gen, b: Gen, source: TableSource
             load_step(mid, b, x, code, f, key, k);
             let e: Snapshot = (f.0.update(key, v), d.1, d.2, b.code.len() as int);
             join(x.l, code, d, f, e);
+            assert(e.0.skip(x.l.regs.len() as int) =~= d.0.skip(x.l.regs.len() as int));
             assert(moved(x, code, d, e, b.code.len() as int, lo));
         } else {
             load_step(mid, b, x, code, d, key, k);
             let e: Snapshot = (d.0.update(key, v), d.1, d.2, b.code.len() as int);
+            assert(e.0.skip(x.l.regs.len() as int) =~= d.0.skip(x.l.regs.len() as int));
             assert(moved(x, code, d, e, b.code.len() as int, lo));
         }
     }
@@ -2365,7 +2379,8 @@ proof fn local_place(g: Gen, e: Expr, reg: int, lo: int)
     same(g);
     slot_below(g, e->Var_0@);
     assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(g.code.len() as int, g, x, code, c) implies
-        exists |d: Snapshot| #[trigger] moved(x, code, c, d, g.code.len() as int, lo) && denotes(x, d.0, Place::Local(reg as usize), Ref::Slot(reg)) by {
+        exists |d: Snapshot| #[trigger] moved(x, code, c, d, g.code.len() as int, lo) && denotes(x, d.0, Place::Local(reg as usize), Ref::Slot(reg))
+            && reflects(g, x, c, d, target(e, g.scope)(x, store(g, x, c)).unwrap().1) by {
         stayed(x, code, c, lo);
     }
 }
@@ -2378,7 +2393,8 @@ proof fn upvalue_place(a: Gen, b: Gen, e: Expr, id: int, lo: int)
         && target(e, a.scope)(x, store(b, x, c)).is_some() implies
         target(e, a.scope)(x, store(b, x, c)).unwrap().1 == store(b, x, c)
         && exists |d: Snapshot| #[trigger] moved(x, code, c, d, b.code.len() as int, lo)
-            && denotes(x, d.0, Place::Upvalue(id as usize), target(e, a.scope)(x, store(b, x, c)).unwrap().0) by {
+            && denotes(x, d.0, Place::Upvalue(id as usize), target(e, a.scope)(x, store(b, x, c)).unwrap().0)
+            && reflects(b, x, c, d, target(e, a.scope)(x, store(b, x, c)).unwrap().1) by {
         served(x, b, e->Var_0@, id);
         stayed(x, code, c, lo);
     }
@@ -2401,7 +2417,8 @@ proof fn global_field(a: Gen, mid: Gen, b: Gen, source: TableSource, name: Seq<c
         && named(name, a.scope)(x, store(b, x, c)).is_some() implies
         named(name, a.scope)(x, store(b, x, c)).unwrap().1 == store(b, x, c)
         && exists |d: Snapshot| #[trigger] moved(x, code, c, d, b.code.len() as int, lo)
-            && denotes(x, d.0, p, named(name, a.scope)(x, store(b, x, c)).unwrap().0) by {
+            && denotes(x, d.0, p, named(name, a.scope)(x, store(b, x, c)).unwrap().0)
+            && reflects(b, x, c, d, named(name, a.scope)(x, store(b, x, c)).unwrap().1) by {
         let s = store(b, x, c);
         if let TableSource::Upvalue(id) = source {
             served(x, b, "_ENV"@, id as int);
@@ -2410,6 +2427,10 @@ proof fn global_field(a: Gen, mid: Gen, b: Gen, source: TableSource, name: Seq<c
         let env = binding("_ENV"@, a.scope.locals, x, s).unwrap();
         assert(deref(env, s) == source_value(source, x, c.0));
         assert(starts(mid.code.len() as int, b, x, code, c));
+        let tv = source_value(source, x, c.0);
+        let e = choose |e: Snapshot| #[trigger] moved(x, code, c, e, b.code.len() as int, lo)
+            && denotes(x, e.0, p, field(tv, constant_value(mid.constants[k], x.l)).unwrap())
+            && heap(x.l, e) == heap(x.l, c);
     }
 }
 
@@ -2489,13 +2510,16 @@ proof fn loaded_place(a: Gen, begin: Gen, located: Gen, b: Gen, e: Expr, p: Plac
         earlier(start, located, b, x, code, c);
         let s = store(b, x, c);
         let r = target(e, a.scope)(x, s).unwrap().0;
+        pure(e, a.scope, x, s);
         assert(eval(e, a.scope, x, s) == Some((deref(r, s), s)));
-        let d = choose |d: Snapshot| #[trigger] moved(x, code, c, d, located.code.len() as int, dest) && denotes(x, d.0, p, r);
+        let d = choose |d: Snapshot| #[trigger] moved(x, code, c, d, located.code.len() as int, dest) && denotes(x, d.0, p, r)
+            && reflects(located, x, c, d, s);
         assert(code[d.3] == b.code[d.3]);
         load_place(b, x, code, d, p, r, dest);
         let v = deref(r, s);
         let f: Snapshot = (d.0.update(dest, v), d.1, d.2, d.3 + 1);
         join(x.l, code, c, d, f);
+        assert(f.0.skip(x.l.regs.len() as int) =~= d.0.skip(x.l.regs.len() as int));
         assert(lands(b, x, code, c, m(x, s).unwrap(), f, dest, dest, false));
     }
 }
@@ -2507,7 +2531,7 @@ proof fn moved_on(x: Ctx, code: Seq<u32>, c: Snapshot, d: Snapshot, e: Snapshot,
     ensures moved(x, code, c, e, pc, lo),
 {
     join(x.l, code, c, d, e);
-    assert forall |i: int| 0 <= i < c.0.len() && (i < lo || x.l.regs.len() <= i) implies #[trigger] e.0[i] == c.0[i] by {
+    assert forall |i: int| 0 <= i < c.0.len() && i < lo && i < x.l.regs.len() implies #[trigger] e.0[i] == c.0[i] by {
         assert(d.0[i] == c.0[i]);
     }
 }
@@ -2567,7 +2591,8 @@ proof fn string_place(a: Gen, begin: Gen, read: Gen, pool: Gen, b: Gen, e: Expr,
         && n(x, store(b, x, c)).is_some() implies
         n(x, store(b, x, c)).unwrap().1 == store(b, x, c)
         && exists |d: Snapshot| #[trigger] moved(x, code, c, d, b.code.len() as int, lo)
-            && denotes(x, d.0, p, n(x, store(b, x, c)).unwrap().0) by {
+            && denotes(x, d.0, p, n(x, store(b, x, c)).unwrap().0)
+            && reflects(b, x, c, d, n(x, store(b, x, c)).unwrap().1) by {
         let s = store(b, x, c);
         index_target(e, key, a.scope, x, s);
         let v = eval(table, a.scope, x, s).unwrap().0;
@@ -2582,7 +2607,7 @@ proof fn string_place(a: Gen, begin: Gen, read: Gen, pool: Gen, b: Gen, e: Expr,
                 assert(starts(pool.code.len() as int, b, x, code, d));
                 assert(source_ok(from, x, low));
                 let f = choose |f: Snapshot| #[trigger] moved(x, code, d, f, b.code.len() as int, low)
-                    && denotes(x, f.0, p, field(v, kv).unwrap());
+                    && denotes(x, f.0, p, field(v, kv).unwrap()) && heap(x.l, f) == heap(x.l, d);
                 assert(moved(x, code, c, d, read.code.len() as int, bound));
                 moved_down(x, code, c, d, read.code.len() as int, bound, lo);
                 moved_on(x, code, c, d, f, read.code.len() as int, b.code.len() as int, lo, low, lo);
@@ -2592,6 +2617,9 @@ proof fn string_place(a: Gen, begin: Gen, read: Gen, pool: Gen, b: Gen, e: Expr,
                 captured_value(b, table, id as int, x, c, start, code);
                 assert(starts(pool.code.len() as int, b, x, code, c));
                 assert(source_ok(from, x, low));
+                let f = choose |f: Snapshot| #[trigger] moved(x, code, c, f, b.code.len() as int, low)
+                    && denotes(x, f.0, p, field(v, kv).unwrap()) && heap(x.l, f) == heap(x.l, c);
+                moved_down(x, code, c, f, b.code.len() as int, low, lo);
             },
         }
     }
@@ -2612,7 +2640,8 @@ proof fn integer_place(a: Gen, begin: Gen, b: Gen, e: Expr, key: Expr, reg: int,
         && n(x, store(b, x, c)).is_some() implies
         n(x, store(b, x, c)).unwrap().1 == store(b, x, c)
         && exists |d: Snapshot| #[trigger] moved(x, code, c, d, b.code.len() as int, lo)
-            && denotes(x, d.0, p, n(x, store(b, x, c)).unwrap().0) by {
+            && denotes(x, d.0, p, n(x, store(b, x, c)).unwrap().0)
+            && reflects(b, x, c, d, n(x, store(b, x, c)).unwrap().1) by {
         let s = store(b, x, c);
         index_target(e, key, a.scope, x, s);
         let d = run(start, b, meaning(table, a.scope), reg, if next == lo { 255 } else { lo }, false, x, code, c);
@@ -2640,7 +2669,8 @@ proof fn register_place(a: Gen, b: Gen, e: Expr, key: Expr, t: int, k: int, lo: 
         && n(x, store(b, x, c)).is_some() implies
         n(x, store(b, x, c)).unwrap().1 == store(b, x, c)
         && exists |d: Snapshot| #[trigger] moved(x, code, c, d, b.code.len() as int, lo)
-            && denotes(x, d.0, p, n(x, store(b, x, c)).unwrap().0) by {
+            && denotes(x, d.0, p, n(x, store(b, x, c)).unwrap().0)
+            && reflects(b, x, c, d, n(x, store(b, x, c)).unwrap().1) by {
         let s = store(b, x, c);
         index_target(e, key, a.scope, x, s);
         let v = m1(x, s).unwrap().0;
@@ -2703,7 +2733,8 @@ proof fn captured_last(a: Gen, mid: Gen, read: Gen, ready: Gen, b: Gen, e: Expr,
         && n(x, store(b, x, c)).is_some() implies
         n(x, store(b, x, c)).unwrap().1 == store(b, x, c)
         && exists |d: Snapshot| #[trigger] moved(x, code, c, d, b.code.len() as int, lo)
-            && denotes(x, d.0, p, n(x, store(b, x, c)).unwrap().0) by {
+            && denotes(x, d.0, p, n(x, store(b, x, c)).unwrap().0)
+            && reflects(b, x, c, d, n(x, store(b, x, c)).unwrap().1) by {
         let s = store(b, x, c);
         index_target(e, key, a.scope, x, s);
         captured_value(b, table, id, x, c, start, code);
@@ -2712,11 +2743,13 @@ proof fn captured_last(a: Gen, mid: Gen, read: Gen, ready: Gen, b: Gen, e: Expr,
         assert(code[d.3] == b.code[d.3]);
         upvalue_step(b, x, code, d, t, id);
         let v = c.0[x.l.up@[id] as int];
+        assert(d.0.skip(x.l.regs.len() as int)[x.l.up@[id] - x.l.regs.len()] == c.0.skip(x.l.regs.len() as int)[x.l.up@[id] - x.l.regs.len()]);
         assert(d.0[x.l.up@[id] as int] == v);
         let f: Snapshot = (d.0.update(t, v), d.1, d.2, d.3 + 1);
         join(x.l, code, c, d, f);
         assert(moved(x, code, c, f, b.code.len() as int, lo));
         assert(denotes(x, f.0, p, n(x, s).unwrap().0));
+        assert(f.0.skip(x.l.regs.len() as int) =~= d.0.skip(x.l.regs.len() as int));
     }
 }
 
