@@ -29,6 +29,9 @@ mod declarations;
 #[path = "goto_lowering.rs"]
 mod goto_lowering;
 
+#[path = "world_threading.rs"]
+mod world_threading;
+
 verus! {
 pub(crate) type M = spec_fn(Ctx, Store) -> Option<(Value, Store)>;
 
@@ -949,13 +952,17 @@ pub(crate) closed spec fn world_step(l: Layout, a: Snapshot, code: Seq<u32>) -> 
     else { math_answered(l, a, code) }
 }
 
+pub(super) open spec fn world_enabled(l:Layout,a:Snapshot,code:Seq<u32>) -> bool {
+    valid(&l,a.0,a.1,a.2,a.3,code) || asks(l,a,code) || math_answer(l,a,code).is_some()
+        || concat_answer(l,a,code).is_some() || compare_answer(l,a,code).is_some()
+        || indexed_answer(l,a,code).is_some() || drained(l,a,code).is_some()
+}
+
 pub(crate) closed spec fn world_trace(l: Layout, a: Snapshot, code: Seq<u32>, n: nat) -> Option<Snapshot>
     decreases n,
 {
     if n == 0 { Some(a) }
-    else if !(valid(&l, a.0, a.1, a.2, a.3, code) || asks(l, a, code) || math_answer(l, a, code).is_some()
-        || concat_answer(l, a, code).is_some() || compare_answer(l, a, code).is_some() || indexed_answer(l, a, code).is_some()
-        || drained(l, a, code).is_some()) { None }
+    else if !world_enabled(l,a,code) { None }
     else { world_trace(l, world_step(l, a, code), code, (n - 1) as nat) }
 }
 

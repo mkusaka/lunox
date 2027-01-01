@@ -49,6 +49,40 @@ proof fn nothing_returned(a:Gen,b:Gen,adjustment:int,regs:Seq<Value>,i:int)
 {
 }
 
+// A child that falls through returns no values. Specialization may
+// shorten RETURN only when its whole-function closing check allows it;
+// jump threading does not change the terminal word at all.
+fn finalize_implicit_return(g:&mut Generator<'_>,adjustment:usize,flags:u8,
+    children:&[crate::lowering::fixed::sequence::Proto]) -> (out:Result<()>)
+    requires sane(old(g)@),
+    ensures out.is_ok() ==> ({
+        let a=old(g)@;
+        let w=final(g)@.code.last();
+        &&& final(g)@.code.len()==a.code.len()+1
+        &&& a_of(w)==a.top
+        &&& (tag(w)==70 && b_of(w)==1 && c_of(w)==adjustment || tag(w)==71 && adjustment==0)
+        &&& forall |r:Seq<Value>,i:int| i>=0 ==> #[trigger] crate::result_at(r,w,i)==Value::Nil
+    }),
+{
+    use crate::lowering::fixed::sequence::{specialize_code,eligible};
+    use crate::branch::threading::unchanged_non_jump;
+    g.emit_implicit_return(adjustment)?;
+    let ghost after=g@.code;
+    if !specialize_code(flags,children,&mut g.proto.code) { return failure("invalid opcode"); }
+    let ghost specialized=g@.code;
+    proof {
+        if eligible(flags,children@,after) {
+            assert(crate::lowering::fixed::sequence::rewritten(after.last(),specialized.last()));
+        }
+        assert(tag(specialized.last())==70 || tag(specialized.last())==71);
+    }
+    if crate::branch::thread_jumps(&mut g.proto.code).is_err() { return failure("invalid jump"); }
+    proof {
+        unchanged_non_jump(specialized,g@.code,specialized.len() as int-1);
+    }
+    Ok(())
+}
+
 // When the executable layout supplies the selected child's descriptors,
 // the closure points at their live cells, not at copies of the values.
 proof fn installed_closure(a:Gen,b:Gen,dest:int,child:int,l:&Layout,cells:Seq<Value>,log:Seq<Entry>,id:usize)
