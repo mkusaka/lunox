@@ -15,7 +15,7 @@ use crate::kernels::main_lowering::main_environment;
 #[cfg(any(test, kani))]
 use crate::kernels::operands::short_constant;
 use crate::kernels::sequence::{captures_stack, has_closer, specialize_code};
-use crate::kernels::statement::{adjust, local_declaration, parameter_slots, statements, store};
+use crate::kernels::statement::{adjust, parameter_slots, statements, store};
 #[cfg(test)]
 use crate::kernels::upvalues::child_upvalue;
 use crate::kernels::upvalues::descriptors;
@@ -453,13 +453,11 @@ impl Generator<'_> {
     pub(crate) fn other_statement(&mut self, stmt: &Stmt) -> Result<()> {
         match stmt {
             Stmt::Global(names, exprs) => self.global_declaration(names, exprs),
-            Stmt::CloseLocal(names, exprs, index) => {
-                local_declaration(self, names, exprs, Some(*index))
-            }
             Stmt::LocalFunction(name, expr) => self.local_function(name, expr),
             Stmt::Label(name) => self.mark_label(name),
             Stmt::Goto(name) => self.jump_to(name),
             Stmt::Local(..)
+            | Stmt::CloseLocal(..)
             | Stmt::Assign(..)
             | Stmt::Do(_)
             | Stmt::If(..)

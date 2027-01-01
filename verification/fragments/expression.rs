@@ -32,6 +32,9 @@ mod goto_lowering;
 #[path = "world_threading.rs"]
 mod world_threading;
 
+#[path = "close_edge.rs"]
+mod closing;
+
 verus! {
 pub(crate) type M = spec_fn(Ctx, Store) -> Option<(Value, Store)>;
 
@@ -40,6 +43,32 @@ pub(crate) struct Ctx { l: Layout, cap: Seq<String> }
 
 // Locals are visible by slot. Every other binding lives outside the frame.
 pub(crate) struct Store { locals: Seq<Value>, outside: Seq<Value>, log: Seq<Entry>, id: usize }
+
+// Admission is part of closing, not a call of the close method. A
+// successful check returns no values and cannot change Lua-visible state.
+pub(crate) closed spec fn check_closer(slot: usize, value: Value, h: Heap) -> Option<closing::CloseEvent<Value>> {
+    match world(Request::CheckCloser(slot), seq![value], h) {
+        Some((vs, next)) if next == h && vs.len() <= 1 => Some(closing::CloseEvent::Closed(closing::CloseAnswer {
+            slots: seq![slot], targets: seq![value], error: if vs.len() == 0 { None } else { Some(vs[0]) },
+        })),
+        _ => None,
+    }
+}
+
+pub(crate) closed spec fn register_closer(slot: usize, value: Value, h: Heap) -> Option<Seq<Entry>> {
+    let active = bind::close_slots(h.log);
+    if active.len() != 0 && active.last() >= slot { None }
+    else if !live(value) { Some(h.log) }
+    else {
+        match check_closer(slot, value, h) {
+            Some(closing::CloseEvent::Closed(answer)) if answer.error.is_none() =>
+                Some(h.log.push(Entry::Closers(Ghost(active.push(slot))))),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) closed spec fn registrations(s: Store) -> Seq<usize> { bind::close_slots(s.log) }
 
 pub(crate) enum Ref { Slot(int), Outside(int), Field(Address) }
 
@@ -507,6 +536,7 @@ pub(crate) enum Request {
     Concat,
     // The number-spelling/interning interface, checked against joined bytes.
     ConcatNumber,
+    CheckCloser(usize),
 }
 
 // The part of a Store, and of a machine state, that the frame does not hold.
@@ -516,10 +546,12 @@ pub(crate) struct Heap { outside: Seq<Value>, log: Seq<Entry>, id: usize }
 // error: nothing is stated about such a run.
 pub(crate) uninterp spec fn world(r: Request, operands: Seq<Value>, h: Heap) -> Option<(Seq<Value>, Heap)>;
 
-// No answer may add or drop a cell outside the frame.
+// A reply may not change frame-local registrations or the extent of the outside cells.
 pub(crate) closed spec fn ask(r: Request, operands: Seq<Value>, h: Heap) -> Option<(Seq<Value>, Heap)> {
     match world(r, operands, h) {
-        Some(out) => if out.1.outside.len() == h.outside.len() { Some(out) } else { None },
+        Some(out) => if out.1.outside.len() == h.outside.len() && bind::close_slots(out.1.log) == bind::close_slots(h.log) {
+            Some(out)
+        } else { None },
         None => None,
     }
 }
@@ -560,7 +592,7 @@ pub(crate) closed spec fn write_field(l: Layout, at: Address, value: Value, h: H
                 Some((_, t)) => Some(t), None => None,
             }
         } else { None }
-    } else { Some(Heap { log: h.log.push(Entry { at, value }), ..h }) }
+    } else { Some(Heap { log: h.log.push(Entry::Write { at, value }), ..h }) }
 }
 
 pub(crate) closed spec fn heap(l: Layout, a: Snapshot) -> Heap {
@@ -872,9 +904,9 @@ proof fn concat_request_order(x: Ctx, s: Store, left: usize, mid: usize, right: 
                               h: Heap, k: Heap, v: Value)
     requires
         super::super::capture::detached(&x.l, 0), h.outside.len() == s.outside.len() == k.outside.len(),
-        world(Request::Concat, seq![Value::Table(mid), Value::Table(right)],
+        ask(Request::Concat, seq![Value::Table(mid), Value::Table(right)],
             Heap { outside: s.outside, log: s.log, id: s.id }) == Some((seq![Value::Table(interim)], h)),
-        world(Request::Concat, seq![Value::Table(left), Value::Table(interim)], h) == Some((seq![v], k)),
+        ask(Request::Concat, seq![Value::Table(left), Value::Table(interim)], h) == Some((seq![v], k)),
     ensures concat_result(x, seq![Value::Table(left), Value::Table(mid), Value::Table(right)], s)
         == Some((v, Store { locals: s.locals, outside: k.outside, log: k.log, id: k.id })),
 {
@@ -1065,11 +1097,20 @@ proof fn answer_iterator(l: Layout, d: Snapshot, code: Seq<u32>, e: Snapshot)
     assert(world_trace(l, d, code, 1) == Some(e));
 }
 
+#[verifier::opaque]
+pub(crate) closed spec fn tbc_answer(l: Layout, a: Snapshot, w: u32) -> Option<Seq<Entry>> {
+    let slot = a_of(w);
+    if slot < l.regs.len() <= a.0.len() && live(a.0[slot]) {
+        register_closer(slot as usize, a.0[slot], heap(l, a))
+    } else { None }
+}
+
 // The mixed trace, which asks the world where its own step does not apply.
 pub(crate) closed spec fn world_step(l: Layout, a: Snapshot, code: Seq<u32>) -> Snapshot {
     if let Some(out) = indexed_answer(l, a, code) { out }
     else if valid(&l, a.0, a.1, a.2, a.3, code) { transition(&l, a.0, a.1, a.2, a.3, code) }
     else if asks(l, a, code) { answered(l, a, code) }
+    else if tag(code[a.3]) == 55 { (a.0, tbc_answer(l, a, code[a.3]).unwrap(), a.2, a.3+1) }
     else if tag(code[a.3]) == 76 { iterator_answer(l, a, code).unwrap() }
     else if tag(code[a.3]) == 68 || tag(code[a.3]) == 80 { drained(l, a, code).unwrap() }
     else if tag(code[a.3]) == 53 { concat_answered(l, a, code) }
@@ -1081,6 +1122,8 @@ pub(super) open spec fn world_enabled(l:Layout,a:Snapshot,code:Seq<u32>) -> bool
     valid(&l,a.0,a.1,a.2,a.3,code) || asks(l,a,code) || math_answer(l,a,code).is_some()
         || concat_answer(l,a,code).is_some() || compare_answer(l,a,code).is_some()
         || indexed_answer(l,a,code).is_some() || iterator_answer(l,a,code).is_some() || drained(l,a,code).is_some()
+        || (0 <= a.3 < code.len() && l.regs.len() <= a.0.len() && tag(code[a.3]) == 55
+            && tbc_answer(l,a,code[a.3]).is_some())
 }
 
 pub(crate) closed spec fn world_trace(l: Layout, a: Snapshot, code: Seq<u32>, n: nat) -> Option<Snapshot>
@@ -1131,6 +1174,31 @@ proof fn once(l: Layout, code: Seq<u32>, a: Snapshot)
     assert(world_trace(l, a, code, 1) == Some(b));
 }
 
+proof fn registered_step(l: Layout, code: Seq<u32>, a: Snapshot, slot: int, log: Seq<Entry>)
+    requires 0 <= a.3 < code.len(), word(code[a.3], 55, slot, 0, 0, false),
+        0 <= slot < l.regs.len() <= a.0.len(),
+        register_closer(slot as usize, a.0[slot], heap(l, a)) == Some(log),
+    ensures reaches(l, code, a, (a.0, log, a.2, a.3+1)),
+        bind::close_slots(log) == if live(a.0[slot]) { bind::close_slots(a.1).push(slot as usize) } else { bind::close_slots(a.1) },
+{
+    let w = code[a.3];
+    if live(a.0[slot]) {
+        let stamp = Entry::Closers(Ghost(bind::close_slots(a.1).push(slot as usize)));
+        assert(log == a.1.push(stamp));
+        bind::close_slots_after(a.1, stamp);
+        assert(!super::super::numeric::supported(w)) by { reveal(super::super::numeric::supported); }
+        assert(!valid(&l, a.0, a.1, a.2, a.3, code));
+        let d = (a.0, log, a.2, a.3+1);
+        assert(tbc_answer(l, a, w) == Some(log)) by { reveal(tbc_answer); }
+        assert(world_trace(l, d, code, 0) == Some(d));
+        assert(world_trace(l, a, code, 1) == Some(d));
+    } else {
+        assert(log == a.1);
+        assert(a.0.take(l.regs.len() as int) + a.0.skip(l.regs.len() as int) =~= a.0);
+        scalar_step(l, code, a, a.0.take(l.regs.len() as int), a.3+1);
+    }
+}
+
 proof fn unanswered_drain(l: Layout, a: Snapshot, code: Seq<u32>, top: Option<int>, fuel: nat)
     requires forall |r: Request, o: Seq<Value>, h: Heap| (#[trigger] world(r, o, h)).is_none(),
     ensures drain_calls(l, a, code, top, fuel).is_none(),
@@ -1157,6 +1225,7 @@ proof fn unanswered(l: Layout, a: Snapshot, code: Seq<u32>, n: nat)
     assert(compare_answer(l, a, code).is_none());
     assert(indexed_answer(l, a, code).is_none());
     assert(iterator_answer(l, a, code).is_none());
+    assert(tbc_answer(l, a, w).is_none()) by { reveal(tbc_answer); }
     unanswered_drain(l, a, code, None, (code.len() - a.3) as nat);
     if n > 0 && valid(&l, a.0, a.1, a.2, a.3, code) {
         unanswered(l, transition(&l, a.0, a.1, a.2, a.3, code), code, (n - 1) as nat);
@@ -2739,7 +2808,7 @@ proof fn sub_table_example(e: Expr, table: Expr, g: Scope, x: Ctx, s: Store, id:
         e == Expr::Binary("-", Box::new(table), Box::new(Expr::Int(17)), None),
         table is Var, slot(table->Var_0@, g) == Some(0usize), s.locals.len() > 0, s.locals[0] == Value::Table(id),
         super::super::capture::detached(&x.l, 0), h.outside.len() == s.outside.len(),
-        world(Request::Arithmetic(1), seq![Value::Table(id), Value::Int(17)],
+        ask(Request::Arithmetic(1), seq![Value::Table(id), Value::Int(17)],
             Heap { outside: s.outside, log: s.log, id: s.id }) == Some((seq![v], h)),
     ensures eval(e, g, x, s) == Some((v, Store { locals: s.locals, outside: h.outside, log: h.log, id: h.id })),
 {

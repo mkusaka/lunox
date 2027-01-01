@@ -25,8 +25,12 @@ pub(super) open spec fn high(w:u32,code:Seq<u32>,pc:int) -> int {
 pub(super) open spec fn count(w:u32) -> int { ((w >> 16) & 63u32) as int }
 pub(super) open spec fn offset(w:u32,hi:int) -> int { ((w >> 22) & 1023u32) as int + hi*1024 }
 
+spec fn older(e: Entry, id: usize) -> bool {
+    !(e matches Entry::Write { at, .. } && at.table >= id)
+}
+
 spec fn unused(log:Seq<Entry>,id:usize) -> bool {
-    forall |i:int| 0 <= i < log.len() ==> #[trigger] log[i].at.table < id
+    forall |i:int| 0 <= i < log.len() ==> #[trigger] older(log[i], id)
 }
 
 spec fn prior(values:Seq<Value>,id:usize) -> bool {
@@ -38,9 +42,10 @@ pub(super) closed spec fn fresh(l:&Layout,cells:Seq<Value>,log:Seq<Entry>,id:usi
     &&& id < usize::MAX
     &&& prior(cells,id) && prior(l.constants@,id) && prior(l.args@,id)
     &&& unused(log,id)
-    &&& forall |i:int| 0 <= i < log.len() && #[trigger] log[i].value is Table
-            ==> log[i].value->Table_0 < id
-    &&& forall |i:int| 0 <= i < log.len() ==> !(#[trigger] log[i].at.key is Table)
+    &&& forall |i:int| 0 <= i < log.len() ==> match #[trigger] log[i] {
+        Entry::Write { at, value } => !(at.key is Table) && (value is Table ==> value->Table_0 < id),
+        Entry::Closers(_) => true,
+    }
 }
 
 // Derive emptiness from address separation, without assuming the raw
@@ -51,9 +56,9 @@ proof fn empty(log:Seq<Entry>,id:usize,key:Value)
     decreases log.len(),
 {
     if log.len() != 0 {
-        assert(log[log.len()-1].at.table < id);
+        assert(older(log.last(), id));
         assert forall |i:int| 0 <= i < log.drop_last().len()
-            implies #[trigger] log.drop_last()[i].at.table < id by {
+            implies #[trigger] older(log.drop_last()[i], id) by {
             assert(log.drop_last()[i] == log[i]);
         }
         empty(log.drop_last(),id,key);
@@ -66,7 +71,7 @@ spec fn stores(log:Seq<Entry>,cells:Seq<Value>,a:int,base:int,n:nat) -> Seq<Entr
     if n == 0 { log }
     else {
         let at = Address{table:cells[a]->Table_0,key:Value::Int((base+n) as i64)};
-        stores(log,cells,a,base,(n-1) as nat).push(Entry{at,value:cells[a+n]})
+        stores(log,cells,a,base,(n-1) as nat).push(Entry::Write {at,value:cells[a+n]})
     }
 }
 
@@ -77,7 +82,7 @@ pub(super) closed spec fn publish_values(log:Seq<Entry>,id:usize,base:int,values
     if n==0 { log }
     else {
         let at=Address{table:id,key:Value::Int((base+n) as i64)};
-        publish_values(log,id,base,values,(n-1) as nat).push(Entry{at,value:values[n-1]})
+        publish_values(log,id,base,values,(n-1) as nat).push(Entry::Write {at,value:values[n-1]})
     }
 }
 
@@ -120,7 +125,7 @@ proof fn readback(log:Seq<Entry>,cells:Seq<Value>,a:int,base:int,n:nat,addr:Addr
 {
     if n != 0 {
         let at = Address{table:cells[a]->Table_0,key:Value::Int((base+n) as i64)};
-        let entry = Entry{at,value:cells[a+n]};
+        let entry = Entry::Write {at,value:cells[a+n]};
         readback(log,cells,a,base,(n-1) as nat,addr);
         last_write(stores(log,cells,a,base,(n-1) as nat),entry,addr);
     }
@@ -145,7 +150,7 @@ fn bulk(log:&mut Vec<Entry>,cells:&Vec<Value>,a:usize,base:i64,n:usize)
         decreases n-i,
     {
         let at = Address{table:id,key:Value::Int(list_key(base,i))};
-        log.push(Entry{at,value:cells[a+1+i]});
+        log.push(Entry::Write {at,value:cells[a+1+i]});
         i += 1;
     }
     assert forall |addr:Address| #[trigger] raw(log@,addr)

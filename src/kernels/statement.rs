@@ -912,7 +912,10 @@ fn assign_places(
         && final(g)@.exits == old(g)@.exits
         && performs(old(g)@, final(g)@, declaration(names@, exprs@, old(g)@.scope)),
         out.is_ok() && close.is_some() ==> final(g).inside_closing_scope
-            && close_declaration(old(g)@, final(g)@, names@, exprs@, close.unwrap() as int),
+            && close_declaration(old(g)@, final(g)@, names@, exprs@, close.unwrap() as int)
+            && scoped(old(g)@, final(g)@, names@) && entered(old(g)@, final(g)@) && housed(old(g)@, final(g)@)
+            && final(g)@.exits == old(g)@.exits
+            && performs(old(g)@, final(g)@, close_init(names@, exprs@, old(g)@.scope, close.unwrap())),
 ))]
 pub(crate) fn local_declaration(
     g: &mut Generator<'_>,
@@ -1015,7 +1018,7 @@ pub(crate) fn merge_nil(g: &mut Generator<'_>, pc: usize) -> Result<()> {
     requires sane(old(g)@),
     ensures out.is_ok() ==> entered(old(g)@, final(g)@) && housed(old(g)@, final(g)@)
         && steps(old(g)@, final(g)@, one(*stmt, old(g)@.scope))
-        && (*stmt is Local || *stmt is Assign ==> final(g)@.exits == old(g)@.exits),
+        && (*stmt is Local || *stmt is CloseLocal || *stmt is Assign ==> final(g)@.exits == old(g)@.exits),
     decreases stmt, 5int,
 ))]
 pub(crate) fn statement(g: &mut Generator<'_>, stmt: &Stmt) -> Result<()> {
@@ -1030,7 +1033,13 @@ pub(crate) fn statement(g: &mut Generator<'_>, stmt: &Stmt) -> Result<()> {
         Stmt::Local(names, exprs) => {
             local_declaration(g, names, exprs, None)?;
             #[cfg(verus_keep_ghost)]
-            proof! { declared_step(start, g@, *stmt, *names, *exprs); }
+            proof! { declared_step(start, g@, *stmt, *names, *exprs, None); }
+            Ok(())
+        }
+        Stmt::CloseLocal(names, exprs, index) => {
+            local_declaration(g, names, exprs, Some(*index))?;
+            #[cfg(verus_keep_ghost)]
+            proof! { declared_step(start, g@, *stmt, *names, *exprs, Some(*index)); }
             Ok(())
         }
         Stmt::Assign(targets, values) => {
@@ -1566,6 +1575,13 @@ pub(crate) fn numeric_loop(
     g.end_locals(base);
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost named = g.locals@; }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert forall |i: int| 0 <= i < named.len() implies {
+            &&& #[trigger] named[i].1 == ended.scope.locals[i].1
+            &&& ended.scope.locals[i].1 < base ==> named[i] == ended.scope.locals[i]
+        } by { assert(named[i].1 == g.locals@[i].1); }
+    }
     g.locals.pop();
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost words = g@; }

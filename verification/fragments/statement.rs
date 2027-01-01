@@ -14,6 +14,12 @@ use generic::*;
 verus! {
 pub(crate) type Act = spec_fn(Ctx, Store) -> Option<Store>;
 
+// The existing scalar exit lemmas do not consume live close replies.
+#[verifier::opaque]
+closed spec fn no_live_exit(before: Store, after: Store) -> bool {
+    registrations(before) == registrations(after)
+}
+
 // Distinct captures of one function name distinct cells. Only
 // debug.upvaluejoin breaks this.
 pub(crate) closed spec fn begins(start: int, g: Gen, x: Ctx, code: Seq<u32>, c: Snapshot) -> bool {
@@ -176,7 +182,7 @@ pub(crate) closed spec fn put(s: Store, r: Ref, v: Value) -> Store {
     match r {
         Ref::Slot(i) => Store { locals: s.locals.update(i, v), ..s },
         Ref::Outside(i) => Store { outside: s.outside.update(i, v), ..s },
-        Ref::Field(at) => Store { log: s.log.push(Entry { at, value: v }), ..s },
+        Ref::Field(at) => Store { log: s.log.push(Entry::Write { at, value: v }), ..s },
     }
 }
 
@@ -196,7 +202,7 @@ pub(crate) closed spec fn written(x: Ctx, d: Snapshot, r: Ref, v: Value, pc: int
         Ref::Outside(i) => (d.0.update(x.l.regs.len() + i, v), d.1, d.2, pc),
         Ref::Field(at) => match write_field(x.l, at, v, heap(x.l, d)) {
             Some(h) => (d.0.take(x.l.regs.len() as int) + h.outside, h.log, h.id, pc),
-            None => (d.0, d.1.push(Entry { at, value: v }), d.2, pc),
+            None => (d.0, d.1.push(Entry::Write { at, value: v }), d.2, pc),
         },
     }
 }
@@ -1462,17 +1468,56 @@ pub(crate) closed spec fn scoped(a: Gen, b: Gen, names: Seq<String>) -> bool {
         && b.scope.locals[n + i].1 == a.top + i
 }
 
+pub(crate) closed spec fn close_init(names: Seq<String>, values: Seq<Expr>, g: Scope, i: usize) -> Act {
+    |x: Ctx, s: Store| {
+        let slot = s.locals.len() + i;
+        match declaration(names, values, g)(x, s) {
+            Some(t) if i < names.len() && slot < t.locals.len() => {
+                match register_closer(slot as usize, t.locals[slot], store_heap(t)) {
+                    Some(log) => Some(Store { log, ..t }), None => None,
+                }
+            },
+            _ => None,
+        }
+    }
+}
+
 pub(crate) closed spec fn close_declaration(a:Gen,b:Gen,names:Seq<String>,values:Seq<Expr>,i:int) -> bool {
     0<=i<names.len() && exists |mid:Gen| #[trigger] scoped(a,mid,names)
         && performs(a,mid,declaration(names,values,a.scope))
         && emitted(mid,b,55,a.top+i,0,0,false)
 }
 
+#[verifier::spinoff_prover]
 proof fn declared_close(a:Gen,mid:Gen,b:Gen,names:Seq<String>,values:Seq<Expr>,i:int)
     requires 0<=i<names.len(), scoped(a,mid,names), performs(a,mid,declaration(names,values,a.scope)),
-        emitted(mid,b,55,a.top+i,0,0,false),
-    ensures close_declaration(a,b,names,values,i),
+        entered(a,mid), emitted(mid,b,55,a.top+i,0,0,false),
+    ensures close_declaration(a,b,names,values,i), entered(a,b), scoped(a,b,names),
+        b.exits==mid.exits, performs(a,b,close_init(names,values,a.scope,i as usize)),
 {
+    let start = a.code.len() as int;
+    let init = declaration(names, values, a.scope);
+    let act = close_init(names, values, a.scope, i as usize);
+    let slot = a.top+i;
+    joined(a,mid,b);
+    assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] begins(start,b,x,code,c)
+        && act(x,store(a,x,c)).is_some() implies
+        exists |d: Snapshot| #[trigger] ended(b,x,code,c,d,act(x,store(a,x,c)).unwrap()) by {
+        earlier(start,mid,b,x,code,c);
+        assert(begins(start,mid,x,code,c));
+        let s = store(a,x,c);
+        let t = init(x,s).unwrap();
+        assert(init(x,s).is_some());
+        let d = choose |d: Snapshot| #[trigger] ended(mid,x,code,c,d,t);
+        assert(slot < mid.top <= x.l.regs.len() <= d.0.len());
+        assert(d.0[slot] == t.locals[slot] && heap(x.l,d) == store_heap(t));
+        let out = act(x,s).unwrap();
+        assert(code[d.3] == b.code[d.3]);
+        registered_step(x.l,code,d,slot,out.log);
+        let z = (d.0,out.log,d.2,d.3+1);
+        join(x.l,code,c,d,z);
+        assert(ended(b,x,code,c,z,out));
+    }
 }
 
 // The no-registration arm of TBC: nil and false leave the frame alone.
@@ -2472,6 +2517,10 @@ pub(crate) closed spec fn stmt_step(st: Stmt, g: Scope, x: Ctx, s: Store) -> Ste
             None => None,
         },
         Stmt::Assign(targets, values) => kept(g, normal(assignment(targets@, values@, g)(x, s))),
+        Stmt::CloseLocal(names, values, i) => match close_init(names@, values@, g, i)(x,s) {
+            Some(t) => Some((bound(g,names@,s.locals.len() as int), Outcome::Normal, t)),
+            None => None,
+        },
         Stmt::Do(body) => kept(g, block_run(body, g, x, s)),
         Stmt::If(branches, fallback) => match first_true(branches@, g, x, s) {
             Some((i, t)) => if 0 <= i < branches@.len() { kept(g, block_run(branches@[i].1, g, x, t)) }
@@ -2489,7 +2538,10 @@ pub(crate) closed spec fn stmt_step(st: Stmt, g: Scope, x: Ctx, s: Store) -> Ste
         Stmt::Return(es) => match argument_values(es@, g, x, s) {
             Some((vs, t)) => Some((g, Outcome::Returned(vs), t)), None => None,
         },
-        _ => match other_step(st, g, x, s) { Some((h, t)) => Some((h, Outcome::Normal, t)), None => None },
+        _ => match other_step(st, g, x, s) {
+            Some((h, t)) if no_live_exit(s, t) => Some((h, Outcome::Normal, t)),
+            _ => None,
+        },
     }
 }
 
@@ -2522,14 +2574,15 @@ pub(super) proof fn label_fallthrough(label: Stmt, tail: Seq<Stmt>, g: Scope, x:
     }
 }
 
-// The locals of the block end with it.
+// The locals of the block end with it. A live exit is not a scalar
+// truncation: leave it outside this judgment until the close reply is threaded.
 pub(crate) closed spec fn block_run(b: Block, g: Scope, x: Ctx, s: Store) -> Run
     decreases b, 0int, 0nat,
 {
     if declares_label(b@) { None } else {
         match stmt_run(b@, g, x, s) {
-            Some((_, o, t)) => Some((o, clip(t, s.locals.len() as int))),
-            None => None,
+            Some((_, o, t)) if no_live_exit(s, t) => Some((o, clip(t, s.locals.len() as int))),
+            _ => None,
         }
     }
 }
@@ -2547,6 +2600,7 @@ pub(super) proof fn empty_do(st:Stmt,g:Scope,x:Ctx,s:Store)
     ensures block_run(st->Do_0,g,x,s)==Some((Outcome::Normal,s)),
         stmt_step(st,g,x,s)==Some((g,Outcome::Normal,s)),
 {
+    assert(no_live_exit(s, s)) by { reveal(no_live_exit); }
     assert(s.locals.take(s.locals.len() as int) =~= s.locals);
 }
 
@@ -2776,10 +2830,12 @@ proof fn unlabelled(a: Gen, b: Gen, body: Block)
 // The statements that stay what one statement does.
 
 
-proof fn declared_step(a: Gen, b: Gen, st: Stmt, names: Vec<String>, values: Vec<Expr>)
+proof fn declared_step(a: Gen, b: Gen, st: Stmt, names: Vec<String>, values: Vec<Expr>, close: Option<usize>)
     requires
-        sane(a), st == Stmt::Local(names, values), entered(a, b), scoped(a, b, names@), a.exits == b.exits,
-        performs(a, b, declaration(names@, values@, a.scope)),
+        sane(a), st == if close.is_some() { Stmt::CloseLocal(names, values, close.unwrap()) } else { Stmt::Local(names, values) },
+        entered(a, b), scoped(a, b, names@), a.exits == b.exits,
+        performs(a, b, if close.is_some() { close_init(names@, values@, a.scope, close.unwrap()) }
+                        else { declaration(names@, values@, a.scope) }),
     ensures steps(a, b, one(st, a.scope)),
 {
     let act = one(st, a.scope);
@@ -2798,8 +2854,10 @@ proof fn declared_step(a: Gen, b: Gen, st: Stmt, names: Vec<String>, values: Vec
             }
         }
         assert(b.scope.locals =~= locals);
-        assert(declaration(names@, values@, a.scope)(x, s).is_some());
-        let t = declaration(names@, values@, a.scope)(x, s).unwrap();
+        let init = if close.is_some() { close_init(names@, values@, a.scope, close.unwrap()) }
+                   else { declaration(names@, values@, a.scope) };
+        assert(init(x, s).is_some());
+        let t = init(x, s).unwrap();
         assert(stmt_step(st, a.scope, x, s) == Some((bound(a.scope, names@, a.top), Outcome::Normal, t)));
         assert(act(x, s) == stmt_step(st, a.scope, x, s));
         let d = choose |d: Snapshot| #[trigger] ended(b, x, code, c, d, t);
@@ -3187,9 +3245,9 @@ proof fn two_requests(first: Stmt, second: Stmt, ss: Seq<Stmt>, g: Scope, x: Ctx
         first == Stmt::Call(Expr::Call(Box::new(Expr::Int(1)), two, 1)), two@ == seq![Expr::Int(2)],
         second == Stmt::Call(Expr::Call(Box::new(Expr::Int(3)), four, 1)), four@ == seq![Expr::Int(4)],
         ss == seq![first, second],
-        world(Request::Call(0), seq![Value::Int(1), Value::Int(2)],
+        ask(Request::Call(0), seq![Value::Int(1), Value::Int(2)],
               Heap { outside: s.outside, log: s.log, id: s.id }) == Some((Seq::<Value>::empty(), h)),
-        world(Request::Call(0), seq![Value::Int(3), Value::Int(4)], h) == Some((Seq::<Value>::empty(), k)),
+        ask(Request::Call(0), seq![Value::Int(3), Value::Int(4)], h) == Some((Seq::<Value>::empty(), k)),
         h.outside.len() == s.outside.len(), k.outside.len() == s.outside.len(),
         super::super::capture::detached(&x.l, 0),
     ensures stmt_run(ss, g, x, s)
@@ -3212,7 +3270,7 @@ proof fn two_requests(first: Stmt, second: Stmt, ss: Seq<Stmt>, g: Scope, x: Ctx
 proof fn one_request(f: i64, v: i64, args: Vec<Expr>, g: Scope, x: Ctx, s: Store, h: Heap)
     requires
         args@ == seq![Expr::Int(v)], h.outside.len() == s.outside.len(), super::super::capture::detached(&x.l, 0),
-        world(Request::Call(0), seq![Value::Int(f), Value::Int(v)],
+        ask(Request::Call(0), seq![Value::Int(f), Value::Int(v)],
               Heap { outside: s.outside, log: s.log, id: s.id }) == Some((Seq::<Value>::empty(), h)),
     ensures called(Expr::Call(Box::new(Expr::Int(f)), args, 1), g, x, s)
         == Some(Store { locals: s.locals, outside: h.outside, log: h.log, id: h.id }),
@@ -3237,7 +3295,7 @@ proof fn answered_call(f: i64, e: Expr, args: Vec<Expr>, g: Scope, x: Ctx, s: St
     requires
         e == Expr::Call(Box::new(Expr::Int(f)), args, 1), args@ == Seq::<Expr>::empty(),
         super::super::capture::detached(&x.l, 0), h.outside.len() == s.outside.len(),
-        world(Request::Call(1), seq![Value::Int(f)], Heap { outside: s.outside, log: s.log, id: s.id })
+        ask(Request::Call(1), seq![Value::Int(f)], Heap { outside: s.outside, log: s.log, id: s.id })
             == Some((seq![v], h)),
     ensures eval(e, g, x, s) == Some((v, Store { locals: s.locals, outside: h.outside, log: h.log, id: h.id })),
 {
@@ -3260,9 +3318,9 @@ proof fn two_operands(op: &'static str, e: Expr, first: Expr, second: Expr, none
         targets.len() == 1, targets[0] is Var, slot(targets[0]->Var_0@, g) == Some(0usize), s.locals.len() > 0,
         values == seq![e],
         super::super::capture::detached(&x.l, 0), h.outside.len() == s.outside.len(), k.outside.len() == s.outside.len(),
-        world(Request::Call(1), seq![Value::Int(1)], Heap { outside: s.outside, log: s.log, id: s.id })
+        ask(Request::Call(1), seq![Value::Int(1)], Heap { outside: s.outside, log: s.log, id: s.id })
             == Some((seq![v], h)),
-        world(Request::Call(1), seq![Value::Int(2)], h) == Some((seq![w], k)),
+        ask(Request::Call(1), seq![Value::Int(2)], h) == Some((seq![w], k)),
     ensures assignment(targets, values, g)(x, s) == Some(Store {
         locals: s.locals.update(0, operate(op@, v, w).unwrap()), outside: k.outside, log: k.log, id: k.id }),
 {
@@ -3295,7 +3353,7 @@ proof fn keyed_by_call(e: Expr, key: Expr, table: Expr, none: Vec<Expr>, g: Scop
         e == Expr::Index(Box::new(table), Box::new(key)), table is Var, slot(table->Var_0@, g) == Some(0usize),
         g.vararg is None, s.locals.len() > 0, s.locals[0] == Value::Table(id), v == Value::Int(5),
         super::super::capture::detached(&x.l, 0), h.outside.len() == s.outside.len(),
-        world(Request::Call(1), seq![Value::Int(1)], Heap { outside: s.outside, log: s.log, id: s.id })
+        ask(Request::Call(1), seq![Value::Int(1)], Heap { outside: s.outside, log: s.log, id: s.id })
             == Some((seq![v], h)),
     ensures
         place_of(e, g, x, s) == Some((Ref::Field(Address { table: id, key: v }),
@@ -3327,14 +3385,14 @@ proof fn assigned_by_calls(targets: Seq<Expr>, values: Seq<Expr>, table: Expr, f
         table is Var, slot(table->Var_0@, g) == Some(0usize), g.vararg is None,
         s.locals.len() > 0, s.locals[0] == Value::Table(id),
         super::super::capture::detached(&x.l, 0), h.outside.len() == s.outside.len(), k.outside.len() == s.outside.len(),
-        world(Request::Call(1), seq![Value::Int(1)], Heap { outside: s.outside, log: s.log, id: s.id })
+        ask(Request::Call(1), seq![Value::Int(1)], Heap { outside: s.outside, log: s.log, id: s.id })
             == Some((seq![Value::Int(5)], h)),
-        world(Request::Call(1), seq![Value::Int(2)], h) == Some((seq![v], k)),
+        ask(Request::Call(1), seq![Value::Int(2)], h) == Some((seq![v], k)),
         keeps_receiver(x, Ref::Field(Address { table: id, key: Value::Int(5) }), h.outside, k.outside),
         !needs_field(Request::NewIndex, Address { table: id, key: Value::Int(5) }, k),
     ensures assignment(targets, values, g)(x, s) == Some(Store {
         locals: s.locals, outside: k.outside, id: k.id,
-        log: k.log.push(Entry { at: Address { table: id, key: Value::Int(5) }, value: v }) }),
+        log: k.log.push(Entry::Write { at: Address { table: id, key: Value::Int(5) }, value: v }) }),
 {
     let t = Store { locals: s.locals, outside: h.outside, log: h.log, id: h.id };
     let u = Store { locals: s.locals, outside: k.outside, log: k.log, id: k.id };
@@ -3901,7 +3959,7 @@ impl Generator<'_> {
     // other_step, whatever that is.
     pub(crate) fn other_statement(&mut self, stmt: &Stmt) -> (out: Result<()>)
         requires sane(old(self)@),
-            !(*stmt is Local || *stmt is Assign || *stmt is Do || *stmt is If || *stmt is While || *stmt is Repeat
+            !(*stmt is Local || *stmt is CloseLocal || *stmt is Assign || *stmt is Do || *stmt is If || *stmt is While || *stmt is Repeat
                 || *stmt is For || *stmt is ForIn || *stmt is Break || *stmt is Call || *stmt is Return),
         ensures out.is_ok() ==> entered(old(self)@, final(self)@) && housed(old(self)@, final(self)@)
             && final(self)@.exits == old(self)@.exits
@@ -4669,14 +4727,15 @@ pub(crate) closed spec fn pass(body: Block, test: Expr, g: Scope, x: Ctx, s: Sto
 {
     if declares_label(body@) { None } else {
         match stmt_run(body@, g, x, s) {
-            None => None,
-            Some((h, o, t)) => if !(o is Normal) { Some((Some(o), clip(t, s.locals.len() as int))) } else {
-                match meaning(test, h)(x, t) {
-                    None => None,
-                    Some(out) => Some((if live(out.0) { Some(Outcome::Normal) } else { None },
-                        clip(out.1, s.locals.len() as int))),
-                }
-            },
+            Some((h, o, t)) if no_live_exit(s, t) =>
+                if !(o is Normal) { Some((Some(o), clip(t, s.locals.len() as int))) } else {
+                    match meaning(test, h)(x, t) {
+                        Some(out) if no_live_exit(s, out.1) =>
+                            Some((if live(out.0) { Some(Outcome::Normal) } else { None }, clip(out.1, s.locals.len() as int))),
+                        _ => None,
+                    }
+                },
+            _ => None,
         }
     }
 }
