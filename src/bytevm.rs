@@ -1122,19 +1122,24 @@ impl Lua {
             return None;
         }
         self.debug_state.byte_line(r.function.clone(), r.pc - 1);
-        // Unlike luaL_where, luaG_addinfo marks errors without debug records.
-        if r.function.proto.source.is_none() {
-            Some(b"?:?: ".to_vec())
-        } else {
-            self.error_location(0)
+        self.error_location(0)
+    }
+
+    // Lua still marks a runtime error when the prototype has no source.
+    #[cold]
+    fn stripped_prefix(&mut self, r: &Frame) -> Option<Vec<u8>> {
+        let prefix = self.instruction_prefix(r);
+        if prefix.is_none() && r.function.proto.source.is_none() {
+            return Some(b"?:?: ".to_vec());
         }
+        prefix
     }
 
     // Zero means the name does not fit Bx. The name is a constant, so it
     // survives stripping.
     #[cold]
     pub(crate) fn global_error(&mut self, r: &Frame, index: usize) -> String {
-        let prefix = self.instruction_prefix(r);
+        let prefix = self.stripped_prefix(r);
         let name = match index
             .checked_sub(1)
             .map(|k| r.function.proto.constants.get(k))
@@ -1476,7 +1481,7 @@ impl Lua {
 
     #[cold]
     pub(crate) fn loop_error(&mut self, r: &Frame, err: crate::ops::ForError) -> String {
-        let prefix = self.instruction_prefix(r);
+        let prefix = self.stripped_prefix(r);
         self.for_error(prefix, err)
     }
 
@@ -1576,11 +1581,6 @@ impl Lua {
                     // through debug.setlocal, including across a suspension.
                     let start = Instruction(p.code[r.pc - 1]).a();
                     commit_return(start, &r.regs, &mut values).ok_or("invalid return registers")?;
-                    if self.debug_state.hook_enabled
-                        && let Some(locals) = self.debug_state.locals.last_mut()
-                    {
-                        locals.registers(&f, r.pc - 1, &r.regs, extra, start);
-                    }
                     return Ok(Step::End(ByteExit::Return(values)));
                 }
                 CloseAction::Continue => {}
@@ -2447,50 +2447,72 @@ print(coroutine.resume(co))
 
     #[test]
     fn resuming_an_arithmetic_hook_uses_live_operands_before_the_next_tick() -> Result<()> {
-        let mut vm = Lua::new();
-        let mut values = vm.run(
-            br#"
-            local handler = function() return 42 end
-            return setmetatable({}, {__add = handler}), handler
-        "#,
-        )?;
-        let handler = values.pop().unwrap();
-        let operand = values.pop().unwrap();
-        let helper = Instruction(abc("MMBINI", 1, 129, 6)?);
+        let helper = Instruction(abc("MMBINI", 2, 129, 6)?);
         let proto = Proto {
-            max_stack: 2,
-            code: vec![abc("ADDI", 0, 1, 129)?, helper.0, abc("RETURN1", 0, 0, 0)?],
+            max_stack: 3,
+            code: vec![abc("ADDI", 1, 2, 129)?, helper.0, abc("RETURN1", 1, 0, 0)?],
             ..Proto::default()
         };
-        let mut frame = Frame::new(Rc::new(ByteFn::loaded(proto, Value::Nil)), vec![])?;
-        frame.pc = 2;
-        // The first opcode and hook have run. The suspended hook can change
-        // the operand before the helper looks up the metamethod.
-        assert!(matches!(
-            frame.suspension.pause_hook(Pause::Arithmetic(helper, 0)),
-            Step::HookYield
-        ));
-        frame.write(1, operand.clone())?;
-        frame.accept(vec![Value::Bool(false)])?;
-        vm.set_budget(Some(0));
-        match vm.step_frame_inner(&mut frame)? {
-            Step::Call(callee, args, _) => {
-                assert_eq!(callee, handler);
-                assert_eq!(args, [operand, Value::Int(2)]);
+        let function = Rc::new(ByteFn::loaded(proto, Value::Nil));
+        for (results, expected) in [
+            (vec![], Value::Nil),
+            (vec![Value::Int(42)], Value::Int(42)),
+            (vec![Value::Int(42), Value::Int(99)], Value::Int(42)),
+        ] {
+            let mut vm = Lua::new();
+            let mut values = vm.run(
+                br#"
+                local handler = function() return 42 end
+                return setmetatable({}, {__add = handler}), handler
+            "#,
+            )?;
+            let handler = values.pop().unwrap();
+            let operand = values.pop().unwrap();
+            let mut frame = Frame::new(function.clone(), vec![])?;
+            frame.pc = 2;
+            frame.write(0, Value::Int(11))?;
+            frame.write(1, Value::Int(22))?;
+            // The first opcode and hook have run. The suspended hook can
+            // change the operand before the helper looks up the metamethod.
+            assert!(matches!(
+                frame.suspension.pause_hook(Pause::Arithmetic(helper, 1)),
+                Step::HookYield
+            ));
+            frame.write(2, operand.clone())?;
+            frame.accept(vec![Value::Bool(false)])?;
+            vm.set_budget(Some(0));
+            match vm.step_frame_inner(&mut frame)? {
+                Step::Call(callee, args, _) => {
+                    assert_eq!(callee, handler);
+                    assert_eq!(args, [operand.clone(), Value::Int(2)]);
+                }
+                _ => panic!("expected the arithmetic metamethod call"),
             }
-            _ => panic!("expected the arithmetic metamethod call"),
-        }
-        assert!(!frame.paused_hook());
-        assert_eq!(frame.pc, 2);
-        assert_eq!(frame.read(0)?, Value::Nil);
+            assert!(!frame.paused_hook());
+            assert_eq!(frame.pc, 2);
+            assert_eq!(frame.read(1)?, Value::Int(22));
 
-        frame.accept(vec![Value::Int(42)])?;
-        assert_eq!(frame.read(0)?, Value::Int(42));
-        assert_eq!(
-            vm.step_frame_inner(&mut frame).err().as_deref(),
-            Some("execution budget exceeded")
-        );
-        assert_eq!(frame.pc, 2);
+            frame.accept(results)?;
+            assert_eq!(
+                frame.accept(vec![Value::Int(100)]).err().as_deref(),
+                Some("no suspended call")
+            );
+            assert_eq!(frame.read(0)?, Value::Int(11));
+            assert_eq!(frame.read(1)?, expected);
+            assert_eq!(frame.read(2)?, operand);
+            assert_eq!(
+                vm.step_frame_inner(&mut frame).err().as_deref(),
+                Some("execution budget exceeded")
+            );
+            assert_eq!(frame.pc, 2);
+
+            vm.set_budget(Some(1));
+            assert!(matches!(
+                vm.step_frame_inner(&mut frame)?,
+                Step::End(ByteExit::Return(values)) if values == [expected]
+            ));
+            assert_eq!(frame.pc, 3);
+        }
         Ok(())
     }
 
