@@ -410,11 +410,11 @@ def batch_source(cases):
                      for i, case in enumerate(cases)).encode()
 
 
-def compare(cwd, reference, candidate, cases, args, binary):
+def compare(cwd, reference, candidate, cases, args, binary, *, lua_setup=None):
     data = batch_source(cases)
     if binary:
         dump = 'io.write(string.dump(assert(load(io.read("a"),"=stdin"))))'
-        chunk = invoke(cwd, reference, data, '-E', '-e', dump)
+        chunk = invoke(cwd, lua_setup or reference, data, '-E', '-e', dump)
         if chunk.returncode or chunk.stderr or not chunk.stdout.startswith(b'\x1bLua\x55'):
             raise ValueError(f'reference compile failed: {chunk.stderr!r}')
         data = chunk.stdout
@@ -442,16 +442,18 @@ def main():
     parser.add_argument('--examples', type=int, default=3, help='mismatches to print per family')
     parser.add_argument('--lua', type=Path, default=ROOT / 'target/reference/lua-5.5.1/src/lua')
     parser.add_argument('--lunox', type=Path, default=ROOT / 'target/release/lunox')
+    parser.add_argument('--lua-setup', type=Path, help='Lua for identity and chunk preparation')
     parser.add_argument('family', nargs='*', metavar='FAMILY', help=', '.join(FAMILIES))
     opts = parser.parse_args()
     if opts.count < 1 or opts.batch < 1 or any(f not in FAMILIES for f in opts.family):
         parser.error('invalid count, batch size or family')
     lua, lunox = opts.lua.resolve(strict=True), opts.lunox.resolve(strict=True)
+    lua_setup = (opts.lua_setup or lua).resolve(strict=True)
     if lua.samefile(lunox):
         parser.error('expected distinct interpreters')
     failures = 0
     with tempfile.TemporaryDirectory() as cwd:
-        if invoke(cwd, lua, b'print(_VERSION)').stdout != b'Lua 5.5\n':
+        if invoke(cwd, lua_setup, b'print(_VERSION)').stdout != b'Lua 5.5\n':
             parser.error('reference does not report Lua 5.5')
         for family in opts.family or FAMILIES:
             binary = opts.binary or family == 'hook'
@@ -463,14 +465,15 @@ def main():
             for offset in range(0, len(cases), opts.batch):
                 batch = cases[offset:offset + opts.batch]
                 try:
-                    rows, _ = compare(cwd, lua, lunox, batch, args, binary)
+                    rows, _ = compare(cwd, lua, lunox, batch, args, binary, lua_setup=lua_setup)
                 except subprocess.TimeoutExpired:
                     rows = None
                 if rows is None:
                     rows = []
                     for j, case in enumerate(batch):
                         try:
-                            single, (a, b) = compare(cwd, lua, lunox, [case], args, binary)
+                            single, (a, b) = compare(cwd, lua, lunox, [case], args, binary,
+                                                     lua_setup=lua_setup)
                         except subprocess.TimeoutExpired as exc:
                             raise SystemExit(f'{family} seed={opts.seed} index={offset+j}: '
                                              f'{Path(exc.cmd[0]).name} timed out\n{case}') from None

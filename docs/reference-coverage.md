@@ -27,6 +27,7 @@ exit status and suite logs, not only the hit counts.
 | `compat.py`, `generated.py`, `properties.py` | Lua execution against Lunox source or bytecode | Identity checks and `string.dump` chunk preparation |
 | `bytecode.py` | `luac` chunks against the Rust codec, source results against Lunox VM cases | Reference-to-reference execution, including the padded chunk checks |
 | `hooks.py`, `opcode_cases.py` | Execution traces against Lunox, or the same expected `OK` in both VMs | Preparing chunks to execute |
+| `edge_cases.py` | Source and binary modes of the seeded comparisons | Identity checks and preparing chunks to execute |
 | `entry_cases.py`, `cli_cases.py`, `api_surface.py` | Existing status, output, trace, and API checks with their normalizations | Lunox-only cases don't start the reference |
 | `upstream.py` | None | Compile inventory is setup; the basic suite checks assertions and a completion marker |
 
