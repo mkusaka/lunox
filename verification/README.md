@@ -4518,18 +4518,19 @@ call. This assumes delivery of the reply and a positive identity.
 
 `host_resize.c` includes the production `begin_resize` and `finish_resize`
 from the C adapter. It checks the two parts of a rehash, rejection at
-any allocation, VM rollback after approval, an unchanged array, and the
-default allocator dropping reservations after an allocator switch. The
-commit check requires exactly one reference to each remaining block and
-the original size at every release. An existing address must survive
-rollback. A provisional address must disappear on rollback.
+any allocation, VM rollback after approval, and an unchanged array.
+With the default allocator, ordinary resizes drop backing reservations
+and parser resizes reserve the requested backing. The commit check
+requires exactly one reference to each remaining block and the original
+size at every release. An existing address must survive rollback.
+A provisional address must disappear on rollback.
 
 The harness models the catalog by one identity and allocations by distinct
 tokens. It assumes no nested requests during migration. It does not prove
 allocator behavior, the request protocol or the VM's selection of sizes.
 The CBMC check uses symbolic LP64 sizes and a loop bound of six with
 unwinding assertions. Compiling the same file as C without `VERIFY_RESIZE`
-runs 20,000 deterministic combinations.
+runs 40,000 deterministic combinations.
 
 ## Hook masks and short-circuit branches
 
