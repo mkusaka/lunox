@@ -1,6 +1,6 @@
 //! The cell selection part of CLOSURE. Capturing copies addresses,
 //! so later writes are visible through every alias to the same slot.
-use super::{Layout,Value};
+use super::{Entry,Layout,Value};
 use vstd::prelude::*;
 
 verus! {
@@ -53,6 +53,103 @@ proof fn observe_write(l:&Layout,desc:Seq<Descriptor>,cells:Seq<Value>,i:int,slo
 {
 }
 
+// A register is a reply-visible cell only after CLOSURE has opened it.
+#[verifier::opaque]
+pub(super) closed spec fn open_slots(log:Seq<Entry>) -> Set<int>
+    decreases log.len(),
+{
+    if log.len()==0 { Set::empty() }
+    else if let Entry::OpenCells(slots)=log.last() { slots@ }
+    else { open_slots(log.drop_last()) }
+}
+
+pub(super) open spec fn open_below(log:Seq<Entry>,n:int) -> bool {
+    forall |i:int| #[trigger] open_slots(log).contains(i) ==> 0<=i<n
+}
+
+pub(super) proof fn open_after(log:Seq<Entry>,entry:Entry)
+    ensures open_slots(log.push(entry))==match entry { Entry::OpenCells(slots)=>slots@, _=>open_slots(log) },
+{
+    reveal_with_fuel(open_slots,1);
+    assert(log.push(entry).drop_last() =~= log);
+}
+
+pub(super) closed spec fn publish(slots:Set<int>,regs:Seq<Value>) -> Map<int,Value> {
+    Map::new(slots,|i:int| regs[i])
+}
+
+pub(super) closed spec fn refresh(regs:Seq<Value>,cells:Map<int,Value>) -> Seq<Value> {
+    Seq::new(regs.len(), |i:int| if cells.dom().contains(i) { cells[i] } else { regs[i] })
+}
+
+pub(super) proof fn published(slots:Set<int>,regs:Seq<Value>)
+    ensures publish(slots,regs).dom()==slots,
+        forall |i:int| #[trigger] slots.contains(i) ==> publish(slots,regs)[i]==regs[i],
+{
+}
+
+pub(super) proof fn refresh_length(regs:Seq<Value>,cells:Map<int,Value>)
+    ensures refresh(regs,cells).len()==regs.len(),
+{}
+
+pub(super) proof fn refreshed(regs:Seq<Value>,cells:Map<int,Value>,i:int)
+    requires 0<=i<regs.len(),
+    ensures refresh(regs,cells).len()==regs.len(),
+        refresh(regs,cells)[i]==if cells.dom().contains(i) { cells[i] } else { regs[i] },
+{
+}
+
+pub(super) proof fn publish_prefix(slots:Set<int>,regs:Seq<Value>,n:int)
+    requires 0<=n<=regs.len(), forall |i:int| #[trigger] slots.contains(i) ==> 0<=i<n,
+    ensures publish(slots,regs.take(n))==publish(slots,regs),
+{
+    assert(publish(slots,regs.take(n)) =~= publish(slots,regs));
+}
+
+pub(super) proof fn refresh_prefix(regs:Seq<Value>,cells:Map<int,Value>,n:int)
+    requires 0<=n<=regs.len(),
+    ensures refresh(regs,cells).take(n)==refresh(regs.take(n),cells),
+{
+    assert(refresh(regs,cells).take(n) =~= refresh(regs.take(n),cells));
+}
+
+pub(super) proof fn refresh_empty(regs:Seq<Value>,cells:Map<int,Value>)
+    requires cells.dom().is_empty(),
+    ensures refresh(regs,cells)==regs,
+{
+    assert(refresh(regs,cells) =~= regs);
+}
+
+pub(super) proof fn refresh_published(slots:Set<int>,regs:Seq<Value>)
+    ensures refresh(regs,publish(slots,regs))==regs,
+{
+    assert(refresh(regs,publish(slots,regs)) =~= regs);
+}
+
+pub(super) proof fn publish_refreshed(slots:Set<int>,regs:Seq<Value>,cells:Map<int,Value>)
+    requires cells.dom()==slots, forall |i:int| #[trigger] slots.contains(i) ==> 0<=i<regs.len(),
+    ensures publish(slots,refresh(regs,cells))==cells,
+{
+    assert(publish(slots,refresh(regs,cells)) =~= cells);
+}
+
+pub(super) closed spec fn opened(l:&Layout,log:Seq<Entry>,w:u32) -> Seq<Entry> {
+    let refs = captured(l,l.descriptors@[crate::bx_of(w)]@);
+    let newly = refs.to_set().filter(|i:usize| i<l.regs.len()).map(|i:usize| i as int);
+    if newly.subset_of(open_slots(log)) { log }
+    else { log.push(Entry::OpenCells(Ghost(open_slots(log).union(newly)))) }
+}
+
+pub(super) proof fn opened_keeps_closers(l:&Layout,log:Seq<Entry>,w:u32)
+    ensures super::close_slots(opened(l,log,w))==super::close_slots(log),
+{
+    if opened(l,log,w)!=log {
+        let refs=captured(l,l.descriptors@[crate::bx_of(w)]@);
+        let added=refs.to_set().filter(|i:usize| i<l.regs.len()).map(|i:usize| i as int);
+        super::close_slots_after(log,Entry::OpenCells(Ghost(open_slots(log).union(added))));
+    }
+}
+
 // The layout is immutable along a trace. The pair (fresh id, prototype)
 // identifies a closure. Its captured addresses can be projected from
 // the prototype's descriptor list while the layout stays unchanged.
@@ -68,7 +165,9 @@ spec fn fresh(l:&Layout,cells:Seq<Value>,log:Seq<super::Entry>,id:usize) -> bool
         super::Entry::Write { at, value } => (value is Closure ==> value->Closure_0<id)
             && (at.key is Closure ==> at.key->Closure_0<id),
         super::Entry::CloseError(v) => v is Closure ==> v->Closure_0<id,
-        super::Entry::Closers(_) => true,
+        super::Entry::Closers(_) | super::Entry::OpenCells(_) => true,
+        super::Entry::DetachedCells(cells) => forall |i:int| cells@.dom().contains(i) && #[trigger] cells@[i] is Closure
+            ==> cells@[i]->Closure_0<id,
     }
     &&& forall |i:int| 0<=i<l.bodies.len() ==> prior(#[trigger] l.bodies@[i].constants@,id)
 }

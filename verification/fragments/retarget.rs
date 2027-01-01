@@ -679,7 +679,7 @@ pub(in crate::bindings::interleave::expression) proof fn read_captured_after_key
     ensures ({
         let out=eval(e,a.scope,x,store(a,x,c)).unwrap();
         &&& moved(x,code,c,f,end.code.len() as int,from)
-        &&& reflects(end,x,c,f,out.1)
+        &&& reflects(end,x,f,out.1)
         &&& f.0[to]==out.0 && f.0[from]==out.1.outside[x.l.up@[id]-x.l.regs.len()]
     }),
 {

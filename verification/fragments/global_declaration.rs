@@ -40,7 +40,7 @@ closed spec fn put(x: Ctx, receiver: Value, key: Value, value: Value, s: Store) 
         Some(r) => put_ref(x, s, r, value),
         None => if crate::bindings::capture::detached(&x.l, 0) {
             match ask(Request::NewIndex, seq![receiver, key, value], store_heap(s)) {
-                Some((_, h)) => Some(Store { outside: h.outside, log: h.log, id: h.id, ..s }),
+                Some((_, h)) => Some(reply_store(s,h)),
                 None => None,
             }
         } else { None },
@@ -315,7 +315,7 @@ closed spec fn write_target(x:Ctx,c:Snapshot,env:Ref,t:GlobalTarget,p:Place,base
 }
 
 proof fn moved_target(x:Ctx,c:Snapshot,d:Snapshot,env:Ref,t:GlobalTarget,p:Place,base:int)
-    requires write_target(x,c,env,t,p,base), frame(x,c.0,d.0,base,0,false), x.l.regs.len()<=c.0.len(),
+    requires write_target(x,c,env,t,p,base), frame(x,c,d,base,0,false), x.l.regs.len()<=c.0.len(),
     ensures write_target(x,d,env,t,p,base),
 {
     reveal(write_target);
@@ -397,8 +397,8 @@ closed spec fn ran_check(b:Gen,x:Ctx,code:Seq<u32>,start:Snapshot,p:Place,temp:i
 }
 
 proof fn previous_cells(x:Ctx,d:Snapshot,e:Snapshot,lo:int,hi:int)
-    requires frame(x,d.0,e.0,hi,0,false), lo<=hi,
-    ensures frame(x,d.0,e.0,lo,0,false),
+    requires frame(x,d,e,hi,0,false), lo<=hi,
+    ensures frame(x,d,e,lo,0,false),
 { reveal(frame); }
 
 proof fn get_frame(x:Ctx,receiver:Value,key:Value,s:Store,v:Value,t:Store)
@@ -426,7 +426,7 @@ proof fn put_frame(x:Ctx,receiver:Value,key:Value,v:Value,s:Store,t:Store)
 proof fn new_heap(x:Ctx,b:Gen,d:Snapshot,s:Store,pc:int)
     requires 0<=b.top<=x.l.regs.len()<=d.0.len(), s.outside.len()==d.0.len()-x.l.regs.len(),
         s.locals==store(b,x,d).locals,
-    ensures store(b,x,with_heap(x,d,s,pc))==s, frame(x,d.0,with_heap(x,d,s,pc).0,x.l.regs.len() as int,0,false),
+    ensures store(b,x,with_heap(x,d,s,pc))==s, frame(x,d,with_heap(x,d,s,pc),x.l.regs.len() as int,0,false),
 {
     let n=x.l.regs.len() as int;
     let a=with_heap(x,d,s,pc);
@@ -449,7 +449,7 @@ proof fn reached_check(a:Gen,end:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,env:Re
         get(x,deref(env,store(b,x,c)),t.key,store(b,x,c))==Some(read),
         read.0 is Nil ==> put(x,receiver(env,t,read.1),t.key,c.0[value],read.1).is_some(),
     ensures
-        ran_check(b,x,code,c,p,temp,value,res), frame(x,c.0,res.state.0,temp,0,false),
+        ran_check(b,x,code,c,p,temp,value,res), frame(x,c,res.state,temp,0,false),
         if read.0 is Nil {
             res.error.is_none() && res.state.3==end.code.len()
             && store(b,x,res.state)==put(x,receiver(env,t,read.1),t.key,c.0[value],read.1).unwrap()
@@ -500,7 +500,7 @@ proof fn reached_check(a:Gen,end:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,env:Re
     assert forall |i:int| 0<=i<temp implies #[trigger] test.0[i]==c.0[i] by {
         assert(loaded.0[i]==d.0[i]);
     }
-    assert(frame(x,c.0,test.0,temp,0,false));
+    assert(frame(x,c,test,temp,0,false));
     assert(code[test.3]==r.checked.code.last());
     let res=if read.0 is Nil {
         moved_target(x,c,test,env,t,p,temp);
@@ -514,7 +514,7 @@ proof fn reached_check(a:Gen,end:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,env:Re
         let last=with_heap(x,next,u,next.3+1);
         reveal(global_store);
         assert(global_store(b,x,code,next,p,value)==Some(last));
-        assert(frame(x,c.0,last.0,temp,0,false)) by {
+        assert(frame(x,c,last,temp,0,false)) by {
             assert forall |i:int| 0<=i<temp implies #[trigger] last.0[i]==c.0[i] by {
                 assert(last.0[i]==next.0[i]);
             }
@@ -574,8 +574,8 @@ proof fn continues(a:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,d:Snapshot,pc:int)
 }
 
 proof fn combine_frames(x:Ctx,c:Snapshot,d:Snapshot,e:Snapshot,lo:int,hi:int)
-    requires frame(x,c.0,d.0,lo,0,false), frame(x,d.0,e.0,hi,0,false), lo<=hi,
-    ensures frame(x,c.0,e.0,lo,0,false),
+    requires frame(x,c,d,lo,0,false), frame(x,d,e,hi,0,false), lo<=hi,
+    ensures frame(x,c,e,lo,0,false),
 {
     reveal(frame);
     assert forall |i:int| 0<=i<c.0.len() && i<lo && i<x.l.regs.len() implies #[trigger] e.0[i]==c.0[i] by {
@@ -584,7 +584,7 @@ proof fn combine_frames(x:Ctx,c:Snapshot,d:Snapshot,e:Snapshot,lo:int,hi:int)
 }
 
 proof fn same_store(b:Gen,x:Ctx,c:Snapshot,d:Snapshot,lo:int)
-    requires frame(x,c.0,d.0,lo,0,false), 0<=b.top<=lo, b.top<=x.l.regs.len()<=c.0.len(), heap(x.l,c)==heap(x.l,d),
+    requires frame(x,c,d,lo,0,false), 0<=b.top<=lo, b.top<=x.l.regs.len()<=c.0.len(), heap(x.l,c)==heap(x.l,d),
     ensures store(b,x,c)==store(b,x,d),
 {
     reveal(frame);
@@ -649,7 +649,7 @@ closed spec fn targets_ready(x:Ctx,d:Snapshot,env:Ref,ts:Seq<GlobalTarget>,plan:
 }
 
 proof fn targets_moved(x:Ctx,c:Snapshot,d:Snapshot,env:Ref,ts:Seq<GlobalTarget>,plan:Seq<Prepared>,next:int)
-    requires targets_ready(x,c,env,ts,plan,next), frame(x,c.0,d.0,next,0,false), x.l.regs.len()<=c.0.len(),
+    requires targets_ready(x,c,env,ts,plan,next), frame(x,c,d,next,0,false), x.l.regs.len()<=c.0.len(),
     ensures targets_ready(x,d,env,ts,plan,next),
 {
     reveal(targets_ready);
@@ -665,7 +665,7 @@ proof fn later_scope(a:Gen,b:Gen)
 
 proof fn snapshot_at(x:Ctx,code:Seq<u32>,c:Snapshot,d:Snapshot,pc:int,lo:int)
     requires moved(x,code,c,d,pc,lo),
-    ensures d.3==pc, d.0.len()==c.0.len(), frame(x,c.0,d.0,lo,0,false), reaches(x.l,code,c,d),
+    ensures d.3==pc, d.0.len()==c.0.len(), frame(x,c,d,lo,0,false), reaches(x.l,code,c,d),
 { reveal(moved); reveal(frame); }
 
 proof fn reached_moved(x:Ctx,code:Seq<u32>,c:Snapshot,d:Snapshot,e:Snapshot,pc:int,end:int,lo:int,hi:int)
@@ -872,12 +872,12 @@ proof fn source_check(x:Ctx,env:Ref,ts:Seq<GlobalTarget>,vs:Seq<Value>,s:Store) 
 }
 
 proof fn framed_len(x:Ctx,c:Snapshot,d:Snapshot,base:int)
-    requires frame(x,c.0,d.0,base,0,false),
+    requires frame(x,c,d,base,0,false),
     ensures d.0.len()==c.0.len(),
 { reveal(frame); }
 
 proof fn drop_targets(x:Ctx,c:Snapshot,d:Snapshot,env:Ref,ts:Seq<GlobalTarget>,plan:Seq<Prepared>,base:int)
-    requires targets_ready(x,c,env,ts,plan,base), frame(x,c.0,d.0,base,0,false), x.l.regs.len()<=c.0.len(),
+    requires targets_ready(x,c,env,ts,plan,base), frame(x,c,d,base,0,false), x.l.regs.len()<=c.0.len(),
         ts.len()==plan.len()>0,
     ensures targets_ready(x,d,env,ts.drop_last(),plan.drop_last(),base),
 {
@@ -1065,7 +1065,7 @@ proof fn prepared_entry(a:Gen,located:Gen,rhs:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Sn
 }
 
 proof fn rhs_store(rhs:Gen,b:Gen,x:Ctx,c:Snapshot,d:Snapshot,t:Store,base:int)
-    requires grows(rhs,b), reflects(rhs,x,c,d,t), frame(x,c.0,d.0,base,0,false),
+    requires grows(rhs,b), reflects(rhs,x,d,t), frame(x,c,d,base,0,false),
         0<=rhs.top<=base, rhs.top<=x.l.regs.len()<=c.0.len(),
     ensures store(b,x,d)==t,
 {

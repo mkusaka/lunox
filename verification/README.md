@@ -2790,8 +2790,8 @@ comparisons, `and`, `or` and flattened operator chains.
 A source evaluation that is undefined proves nothing about the emitted
 code beyond an unchanged prefix. This includes general floats, errors,
 constructors and closures, and a key whose result `retarget` moves after
-loading a captured table. A calling key on a captured receiver needs the
-receiver to stay stable across its effects.
+loading a captured table. Executable reference comparisons and focused
+operand proofs do not establish the complete lowering theorem.
 
 [Source arithmetic selection](fragments/source_arithmetic.rs) states the
 numeric choice independently of emitted instructions: subtracting a
@@ -2806,6 +2806,25 @@ integer zero preserves negative zero. The fixture
 [`primitive-selection.lua`](../tests/lua/primitive-selection.lua) checks
 that distinction, the string coercion path, and the immediate and pooled
 literal boundaries against the reference.
+
+A local in an arithmetic, bitwise or comparison operand denotes its
+binding, including through parentheses. The operation reads the current
+binding after both operands have been evaluated. A compile-time short
+circuit can expose that local: `(false or n) + f()` reads `n` after `f()`,
+as does `((0 + 0) and n) + f()`. Floating zero is not folded, so
+`((0.0 + 0.0) and n) + f()` keeps the earlier value. An upvalue in an
+arithmetic operand is copied instead, and a literal `<const>` supplies
+its constant value.
+
+Indexing also reads a local receiver and key when the access takes
+place. A bare upvalue receiver in `t[f()]` is read after the key, but
+`(t)[f()]` copies that receiver before evaluating the key. An indexed
+assignment can therefore see a change made by its right-hand side. When
+a later assignment target names the same local, as in `t[n], n = f(), 2`,
+the earlier target keeps the old key. Call arguments, concatenation
+operands, list fields and return values are copied in order. The fixture
+[`lowering-live-operands.lua`](../tests/lua/lowering-live-operands.lua)
+checks these choices against Lua 5.5.1 in source and both chunk forms.
 
 A recorded line span no longer disables these binary instruction forms.
 Arithmetic and its fallback carry the operator line, as does a binary

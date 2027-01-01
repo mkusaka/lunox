@@ -157,9 +157,9 @@ fn hidden_vararg_float_key() {
 
 fn missing_nil_key(Ghost(x): Ghost<Ctx>)
     requires !field_handler(Request::Index, Address { table:1, key:Value::Nil },
-        Heap { outside:Seq::empty(), log:Seq::empty(), id:2 }),
+        Heap { outside:Seq::empty(), open:Map::empty(), log:Seq::empty(), id:2 }),
         !field_handler(Request::NewIndex, Address { table:1, key:Value::Nil },
-            Heap { outside:Seq::empty(), log:Seq::empty(), id:2 }),
+            Heap { outside:Seq::empty(), open:Map::empty(), log:Seq::empty(), id:2 }),
 {
     let name = "t".to_string();
     let left = Expr::Var("t".to_string());
@@ -185,9 +185,9 @@ fn missing_nil_key(Ghost(x): Ghost<Ctx>)
 
 fn unanswered_table_index()
     requires field_handler(Request::Index, Address { table:1, key:Value::Nil },
-        Heap { outside:Seq::empty(), log:Seq::empty(), id:2 }),
+        Heap { outside:Seq::empty(), open:Map::empty(), log:Seq::empty(), id:2 }),
         ask(Request::Index, seq![Value::Table(1), Value::Nil],
-            Heap { outside:Seq::empty(), log:Seq::empty(), id:2 }).is_none(),
+            Heap { outside:Seq::empty(), open:Map::empty(), log:Seq::empty(), id:2 }).is_none(),
 {
     let l = Layout { strings: Vec::new(), descriptors: Vec::new(), bodies: Vec::new(),
         arity: Vec::new(), budget: Vec::new(), hidden: false, fixed: 0, args: Vec::new(),
@@ -202,7 +202,7 @@ fn unanswered_table_index()
         assert(bind::valid(&l, a.0, bind::decode_spec(w)));
         assert(bind::read(&l,a.0,bind::Source::Reg(0))==Value::Table(1));
         assert(bind::read(&l,a.0,bind::Source::Reg(1))==Value::Nil);
-        let h = Heap { outside:Seq::empty(), log:Seq::empty(), id:2 };
+        let h = Heap { outside:Seq::empty(), open:Map::empty(), log:Seq::empty(), id:2 };
         assert(a.0.skip(l.regs.len() as int) =~= h.outside);
         assert(heap(l,a)==h);
         assert(needs_field(Request::Index, Address { table:1,key:Value::Nil }, h));

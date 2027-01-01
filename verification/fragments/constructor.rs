@@ -46,7 +46,9 @@ pub(super) closed spec fn fresh(l:&Layout,cells:Seq<Value>,log:Seq<Entry>,id:usi
         Entry::Write { at, value } => (at.key is Table ==> at.key->Table_0 < id)
             && (value is Table ==> value->Table_0 < id),
         Entry::CloseError(v) => v is Table ==> v->Table_0 < id,
-        Entry::Closers(_) => true,
+        Entry::Closers(_) | Entry::OpenCells(_) => true,
+        Entry::DetachedCells(cells) => forall |i:int| cells@.dom().contains(i) && #[trigger] cells@[i] is Table
+            ==> cells@[i]->Table_0<id,
     }
 }
 
@@ -110,13 +112,16 @@ pub(super) closed spec fn publish_values(log:Seq<Entry>,id:usize,base:int,values
 }
 
 pub(super) proof fn publish_keeps_registrations(log:Seq<Entry>,id:usize,base:int,values:Seq<Value>,n:nat)
-    ensures super::close_slots(publish_values(log,id,base,values,n)) == super::close_slots(log),
+    ensures super::close_slots(publish_values(log,id,base,values,n))==super::close_slots(log),
+        super::capture::open_slots(publish_values(log,id,base,values,n))==super::capture::open_slots(log),
     decreases n,
 {
-    if n > 0 {
+    if n>0 {
+        let prefix=publish_values(log,id,base,values,(n-1) as nat);
+        let record=Entry::Write {at:Address{table:id,key:Value::Int((base+n) as i64)},value:values[n-1]};
         publish_keeps_registrations(log,id,base,values,(n-1) as nat);
-        super::close_slots_after(publish_values(log,id,base,values,(n-1) as nat),
-            Entry::Write { at: Address{table:id,key:Value::Int((base+n) as i64)}, value:values[n-1] });
+        super::close_slots_after(prefix,record);
+        super::capture::open_after(prefix,record);
     }
 }
 

@@ -493,7 +493,7 @@ proof fn goto_leaves_scope<R:crate::aliasing::Detach>(a:Gen,b:Gen,name:Seq<char>
         0<=pc-1<pc<code.len(), 0<=target<code.len(),
         word(code[pc-1],54,level as int,0,0,false), tag(code[pc])==56, pc+1+delta(code[pc])==target,
         c.3==a.code.len(), a.top<=x.l.regs.len()<=c.0.len(), goto_after_close(name,level,store(a,x,c)).is_some(),
-        before.ids().len()==x.l.regs.len(), crate::aliasing::released(before,detached,level as int,before.ids().len() as int),
+        super::super::super::capture::open_below(c.1,a.top as int), before.ids().len()==x.l.regs.len(), crate::aliasing::released(before,detached,level as int,before.ids().len() as int),
         forall |i:int| 0<=i<held.len() ==> before.heap().dom().contains(#[trigger] held[i]),
     ensures ({
         let (o,s)=goto_after_close(name,level,store(a,x,c)).unwrap();
@@ -555,7 +555,7 @@ proof fn source_goto_patched<R:crate::aliasing::Detach>(a:Gen,b:Gen,ast:Block,ba
         prefix(b.code,raw), forall |p:(String,kernels::Label),k:usize| #[trigger] all.contains(p) && #[trigger] p.1.jumps@.contains(k) ==>
             tag(raw[k as int])==56,
         c.3==a.code.len(), a.top<=x.l.regs.len()<=c.0.len(), leave_jump(label.1.level as int,store(a,x,c)).is_some(),
-        before.ids().len()==x.l.regs.len(),
+        super::super::super::capture::open_below(c.1,a.top as int), before.ids().len()==x.l.regs.len(),
         if label.1.level<a.top {crate::aliasing::released(before,detached,label.1.level as int,before.ids().len() as int)}
             else {detached==before},
         forall |j:int| 0<=j<held.len() ==> before.heap().dom().contains(#[trigger] held[j]),

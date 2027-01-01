@@ -93,7 +93,8 @@ pub(crate) closed spec fn close_pending(log: Seq<Entry>, level: int) -> bool {
 pub(crate) closed spec fn drain_scope(level: usize, regs: Seq<Value>, h: Heap, incoming: Option<Value>)
     -> Option<(Option<Value>, Heap)>
 {
-    let active = bind::close_slots(h.log);
+    let h=detached_heap(level,h);
+    let active=bind::close_slots(h.log);
     if !close_pending(h.log, level as int) {
         Some((incoming, if incoming.is_some() { Heap { log: h.log.push(Entry::CloseError(incoming.unwrap())), ..h } } else { h }))
     }
@@ -249,6 +250,76 @@ pub(crate) enum Expr {
     Method(Box<Expr>, String, Vec<Expr>, u32),
 }
 
+// Operand position can retain a variable rather than its value. A
+// compile-time short circuit can select a subexpression without effects.
+pub(crate) struct OperandSyntax { pub(crate) name:Option<Seq<char>>, pub(crate) truth:Option<bool> }
+
+pub(crate) closed spec fn operand_syntax(e:Expr) -> OperandSyntax
+    decreases e,1int,
+{
+    match e {
+        Expr::Paren(inner) => operand_syntax(*inner),
+        Expr::Binary(op,left,right,_) if logical(op@) && operand_syntax(*left).truth==Some(op@=="and"@)
+            => operand_syntax(*right),
+        Expr::Chain(_,steps) if steps.len()>0 && operand_prefix(e,steps@.len()) => operand_syntax(steps@.last().1),
+        _ => operand_leaf_syntax(e),
+    }
+}
+
+pub(crate) closed spec fn operand_leaf_syntax(e:Expr) -> OperandSyntax
+    decreases e,0int,
+{
+    match e {
+        Expr::Var(name) => OperandSyntax {name:Some(name@),truth:None},
+        Expr::Nil => OperandSyntax {name:None,truth:Some(false)},
+        Expr::Bool(b) => OperandSyntax {name:None,truth:Some(b)},
+        Expr::Bytes(_) => OperandSyntax {name:None,truth:Some(true)},
+        Expr::Unary(op,inner) if op@=="not"@ => OperandSyntax {name:None,
+            truth:match operand_syntax(*inner).truth {Some(b)=>Some(!b),None=>None}},
+        _ => OperandSyntax {name:None,truth:if folding::selected_number(e).is_some() {Some(true)} else {None}},
+    }
+}
+
+closed spec fn operand_prefix(e:Expr,n:nat) -> bool
+    recommends e is Chain, n<=e->Chain_1.len(),
+    decreases e,0int,n,
+{
+    if n==0 { true } else {
+        let (op,_)=e->Chain_1@[n-1];
+        let prev=if n==1 {*e->Chain_0} else {e->Chain_1@[n-2].1};
+        operand_prefix(e,(n-1) as nat) && logical(op@) && operand_syntax(prev).truth==Some(op@=="and"@)
+    }
+}
+
+proof fn operand_bare(e:Expr)
+    ensures operand_syntax(e)==operand_syntax(bare(e)),
+    decreases e,
+{
+    if let Expr::Paren(sub)=e { operand_bare(*sub); }
+}
+
+proof fn no_operand_prefix(e:Expr,p:nat,n:nat)
+    requires e is Chain, p<=n<=e->Chain_1@.len(), !operand_prefix(e,p),
+    ensures !operand_prefix(e,n),
+    decreases n,
+{
+    if n>p { no_operand_prefix(e,p,(n-1) as nat); }
+}
+
+pub(crate) closed spec fn operand_slot(e:Expr,g:Scope) -> Option<usize> {
+    match operand_syntax(e).name { Some(name)=>slot(name,g), None=>None }
+}
+
+closed spec fn operand_index(e:Expr,g:Scope) -> int {
+    match operand_slot(e,g) {Some(i)=>i as int,None=>-1}
+}
+
+closed spec fn operand_read(e:Expr,g:Scope,s:Store,saved:Value) -> Value {
+    match operand_slot(e,g) {
+        Some(i) if i<s.locals.len() => s.locals[i as int], _ => saved,
+    }
+}
+
 pub(crate) closed spec fn eval(e: Expr, g: Scope, x: Ctx, s: Store) -> Option<(Value, Store)>
     decreases e, 1int,
 {
@@ -278,9 +349,9 @@ pub(crate) closed spec fn eval(e: Expr, g: Scope, x: Ctx, s: Store) -> Option<(V
             Some((v, t)) => unary_action(op@)(x, v, t),
             None => None,
         },
-        Expr::Binary(op, left, right, _) => match eval(*left, g, x, s) {
-            Some((v, t)) => combine(op@, v, *right, g, x, t),
-            None => None,
+        Expr::Binary(op,left,right,_) => match eval(*left,g,x,s) {
+            Some((v,t)) => combine_operand(op@,*left,v,*right,g,x,t),
+            None=>None,
         },
         Expr::Chain(first, steps) => match eval(*first, g, x, s) {
             Some((v, t)) => apply(steps@, v, g, x, t),
@@ -340,27 +411,17 @@ pub(crate) closed spec fn eval_all(e: Expr, g: Scope, x: Ctx, s: Store) -> Optio
     if e is Vararg {
         match extra_values(g, x.l, s) { Some(vs) => Some((vs, s)), None => None }
     } else { match call_window(e, g, x, s) {
-        Some((args, t)) => if super::super::calls::external(&x.l, args[0]) && super::super::capture::detached(&x.l, 0) {
-            match ask(Request::CallAll, args, store_heap(t)) {
-                Some((vs, h)) => Some((vs, Store { outside: h.outside, log: h.log, id: h.id, ..t })),
-                None => None,
-            }
-        } else { None },
+        Some((args, t)) => match ask(Request::CallAll, args, store_heap(t)) {
+            Some((vs, h)) => Some((vs, reply_store(t,h))),
+            None => None,
+        },
         None => None,
     } }
 }
 
-// The value of a call: one request for one result, nil when the answer is
-// empty. The world cannot write a register of this frame, so no closure may
-// have captured one. A callee of the fixed-call model has no meaning here.
+// One result, adjusted to nil if the reply is empty.
 pub(crate) closed spec fn requested(vs: Seq<Value>, x: Ctx, s: Store) -> Option<(Value, Store)> {
-    if super::super::calls::external(&x.l, vs[0]) && super::super::capture::detached(&x.l, 0) {
-        match ask(Request::Call(1), vs, Heap { outside: s.outside, log: s.log, id: s.id }) {
-            Some((out, h)) => Some((if out.len() > 0 { out[0] } else { Value::Nil },
-                Store { locals: s.locals, outside: h.outside, log: h.log, id: h.id })),
-            None => None,
-        }
-    } else { None }
+    request_value(x,Request::Call(1),vs,s)
 }
 
 pub(crate) closed spec fn evals(es: Seq<Expr>, g: Scope, x: Ctx, s: Store) -> Option<(Seq<Value>, Store)>
@@ -413,6 +474,15 @@ pub(crate) closed spec fn quiet_list(es: Seq<Expr>, g: Scope, x: Ctx) -> bool {
     forall |i: int| 0 <= i < es.len() ==> calls_free(#[trigger] es[i], g, x)
 }
 
+closed spec fn combine_operand(op:Seq<char>,left:Expr,v:Value,right:Expr,g:Scope,x:Ctx,s:Store)
+    -> Option<(Value,Store)>
+    decreases right,3int,
+{
+    if logical(op) || op==".."@ { combine(op,v,right,g,x,s) }
+    else if let Some((w,t))=eval(right,g,x,s) { binary_effect(x,op,operand_read(left,g,t,v),w,t) }
+    else {None}
+}
+
 pub(crate) closed spec fn combine(op: Seq<char>, v: Value, right: Expr, g: Scope, x: Ctx, s: Store) -> Option<(Value, Store)>
     decreases right, 2int,
 {
@@ -443,8 +513,7 @@ pub(crate) closed spec fn place_of(e: Expr, g: Scope, x: Ctx, s: Store) -> Optio
     match e {
         Expr::Var(name) => match variable(name@, g.locals, x, s) { Some(r) => Some((r, s)), None => None },
         Expr::Index(table, key) => if hidden(*table, g) { None }
-        else if pending(*table,*key,g,x) {
-            let id=captured_receiver(*table,g,x).unwrap();
+        else if let Some(id)=captured_receiver(*table,g,x) {
             if !(0<=id<x.l.up.len()) { None } else {
                 let at=x.l.up@[id]-x.l.regs.len();
                 match eval(*key,g,x,s) {
@@ -454,14 +523,12 @@ pub(crate) closed spec fn place_of(e: Expr, g: Scope, x: Ctx, s: Store) -> Optio
                 }
             }
         } else {
-            match eval(*table, g, x, s) {
-                Some((t, u)) => match eval(*key, g, x, u) {
-                    Some((k, w)) => if stable_receiver(*table, g, x, u, w) {
-                        match field(t, k) { Some(r) => Some((r, w)), None => None }
-                    } else { None },
-                    None => None,
+            match eval(*table,g,x,s) {
+                Some((v,t)) => match eval(*key,g,x,t) {
+                    Some((k,u)) => match field(operand_read(*table,g,u,v),k) {Some(r)=>Some((r,u)),None=>None},
+                    None=>None,
                 },
-                None => None,
+                None=>None,
             }
         },
         _ => None,
@@ -507,18 +574,6 @@ pub(crate) closed spec fn captured_receiver(table: Expr, g: Scope, x: Ctx) -> Op
     match table {
         Expr::Var(name) => if slot(name@, g).is_none() { find(x.cap, name@) } else { None },
         _ => None,
-    }
-}
-
-// Some emitted forms read the captured receiver after evaluating the key.
-// A key's effects are allowed as long as the receiver itself did not move.
-pub(crate) closed spec fn stable_receiver(table: Expr, g: Scope, x: Ctx, before: Store, after: Store) -> bool {
-    match captured_receiver(table, g, x) {
-        Some(id) => {
-            let at = x.l.up@[id] - x.l.regs.len();
-            before.outside[at] == after.outside[at]
-        },
-        None => true,
     }
 }
 
@@ -612,31 +667,99 @@ pub(crate) enum Request {
     Close(usize, Seq<usize>, Option<Value>),
 }
 
-// The part of a Store, and of a machine state, that the frame does not hold.
-pub(crate) struct Heap { outside: Seq<Value>, log: Seq<Entry>, id: usize }
+// The world sees external cells and the cells open in this frame, not
+// unshared locals or scratch registers.
+pub(crate) struct Heap { outside: Seq<Value>, open: Map<int,Value>, log: Seq<Entry>, id: usize }
+
+// A lexical close detaches upvalues before the first handler sees the heap.
+// The closed cells remain in the world history, not in the reused slots.
+closed spec fn detached_cells(level:usize,h:Heap) -> Map<int,Value> {
+    let before=super::super::capture::open_slots(h.log);
+    Map::new(before.difference(before.filter(|i:int| 0<=i<level)),|i:int| h.open[i])
+}
+
+closed spec fn detached_heap(level:usize,h:Heap) -> Heap {
+    let before=super::super::capture::open_slots(h.log);
+    let kept=before.filter(|i:int| 0<=i<level);
+    if kept==before { h } else {
+        Heap { open:Map::new(h.open.dom().intersect(kept),|i:int| h.open[i]),
+            log:h.log.push(Entry::DetachedCells(Ghost(detached_cells(level,h)))).push(Entry::OpenCells(Ghost(kept))), ..h }
+    }
+}
+
+proof fn detached_heap_view(level:usize,h:Heap)
+    ensures ({
+        let k=detached_heap(level,h);
+        &&& k.outside==h.outside && k.id==h.id
+        &&& bind::close_slots(k.log)==bind::close_slots(h.log)
+        &&& super::super::capture::open_slots(k.log)==super::super::capture::open_slots(h.log).filter(|i:int| 0<=i<level)
+        &&& h.open.dom()==super::super::capture::open_slots(h.log) ==> k.open.dom()==super::super::capture::open_slots(k.log)
+        &&& !detached_cells(level,h).dom().is_empty() ==>
+            k.log.len()==h.log.len()+2 && k.log[h.log.len() as int]==Entry::DetachedCells(Ghost(detached_cells(level,h)))
+    }),
+{
+    let before=super::super::capture::open_slots(h.log);
+    let kept=before.filter(|i:int| 0<=i<level);
+    if kept!=before {
+        let removed=Entry::DetachedCells(Ghost(detached_cells(level,h)));
+        let stamp=Entry::OpenCells(Ghost(kept));
+        bind::close_slots_after(h.log,removed);
+        bind::close_slots_after(h.log.push(removed),stamp);
+        super::super::capture::open_after(h.log.push(removed),stamp);
+    } else if h.open.dom().subset_of(before) {
+        assert(h.open.dom().intersect(kept) =~= h.open.dom());
+    }
+}
+
+// The bank may rotate register identities, but a closure continues to
+// name the old cell, with the value published to the close callback.
+#[verifier::spinoff_prover]
+proof fn close_cell_identity<R:crate::aliasing::Detach>(level:usize,h:Heap,before:R,after:R,decode:spec_fn(int)->Value)
+    requires super::super::capture::open_below(h.log,before.ids().len() as int),
+        crate::aliasing::released(before,after,level as int,before.ids().len() as int),
+        forall |i:int| #[trigger] super::super::capture::open_slots(h.log).contains(i) ==>
+            before.heap().dom().contains(before.ids()[i]) && decode(before.heap()[before.ids()[i]])==h.open[i],
+    ensures ({
+        let cells=detached_cells(level,h);
+        forall |i:int| #[trigger] cells.dom().contains(i) ==> after.ids()[i]!=before.ids()[i]
+            && decode(after.heap()[before.ids()[i]])==cells[i]
+    }),
+{
+    let cells=detached_cells(level,h);
+    assert forall |i:int| #[trigger] cells.dom().contains(i) implies after.ids()[i]!=before.ids()[i]
+        && decode(after.heap()[before.ids()[i]])==cells[i] by {
+        assert(super::super::capture::open_slots(h.log).contains(i));
+        assert(level<=i<before.ids().len());
+        let old=before.ids()[i];
+        assert(before.heap().dom().contains(old));
+        assert(after.heap()[old]==before.heap()[old]);
+    }
+}
 
 // The results and the heap afterwards. None is no answer, which includes an
 // error: nothing is stated about such a run.
 pub(crate) uninterp spec fn world(r: Request, operands: Seq<Value>, h: Heap) -> Option<(Seq<Value>, Heap)>;
 
-// A reply may not change frame-local registrations or the extent of the outside cells.
-pub(crate) closed spec fn ask(r: Request, operands: Seq<Value>, h: Heap) -> Option<(Seq<Value>, Heap)> {
-    match world(r, operands, h) {
-        Some(out) => if out.1.outside.len() == h.outside.len() && bind::close_slots(out.1.log) == bind::close_slots(h.log) {
-            Some(out)
-        } else { None },
-        None => None,
+// The reply can write cell values, not reallocate the caller's slots.
+closed spec fn reply_shape(h:Heap,k:Heap) -> bool {
+    &&& k.outside.len()==h.outside.len()
+    &&& k.open.dom()==h.open.dom()
+    &&& bind::close_slots(k.log)==bind::close_slots(h.log)
+    &&& super::super::capture::open_slots(k.log)==super::super::capture::open_slots(h.log)
+}
+
+pub(crate) closed spec fn ask(r:Request,operands:Seq<Value>,h:Heap) -> Option<(Seq<Value>,Heap)> {
+    match world(r,operands,h) {
+        Some(out) if reply_shape(h,out.1) => Some(out),
+        _ => None,
     }
 }
 
-// A requested value cannot write any cell of the current register frame.
 pub(crate) closed spec fn request_value(x: Ctx, req: Request, args: Seq<Value>, s: Store) -> Option<(Value, Store)> {
-    if super::super::capture::detached(&x.l, 0) {
-        match ask(req, args, Heap { outside: s.outside, log: s.log, id: s.id }) {
-            Some((vs, h)) => Some((first_result(vs), Store { locals: s.locals, outside: h.outside, log: h.log, id: h.id })),
-            None => None,
-        }
-    } else { None }
+    match ask(req,args,store_heap(s)) {
+        Some((vs,h)) => Some((first_result(vs),reply_store(s,h))),
+        None => None,
+    }
 }
 
 // Whether a missing raw field has a handler. An installed handler with no
@@ -647,7 +770,60 @@ pub(crate) closed spec fn needs_field(req: Request, at: Address, h: Heap) -> boo
     raw(h.log, at) == Value::Nil && field_handler(req, at, h)
 }
 
-pub(crate) closed spec fn store_heap(s: Store) -> Heap { Heap { outside: s.outside, log: s.log, id: s.id } }
+pub(crate) closed spec fn store_heap(s: Store) -> Heap {
+    Heap { outside:s.outside, open:super::super::capture::publish(super::super::capture::open_slots(s.log),s.locals), log:s.log, id:s.id }
+}
+
+pub(crate) closed spec fn reply_store(s:Store,h:Heap) -> Store {
+    Store { locals:super::super::capture::refresh(s.locals,h.open), outside:h.outside, log:h.log, id:h.id }
+}
+
+proof fn reply_local(s:Store,h:Heap,i:int)
+    requires 0<=i<s.locals.len(),
+    ensures reply_store(s,h).locals.len()==s.locals.len(),
+        reply_store(s,h).locals[i]==if h.open.dom().contains(i) { h.open[i] } else { s.locals[i] },
+{
+    super::super::capture::refreshed(s.locals,h.open,i);
+}
+
+// Evaluating an expression can open existing slots and write through them.
+// It does not exit the lexical scope of the current activation.
+pub(crate) closed spec fn keeps_locals(s:Store,t:Store) -> bool {
+    let open=super::super::capture::open_slots(t.log);
+    &&& s.locals.len()==t.locals.len()
+    &&& super::super::capture::open_slots(s.log).subset_of(open)
+    &&& super::super::capture::open_below(s.log,s.locals.len() as int) ==>
+        super::super::capture::open_below(t.log,t.locals.len() as int)
+    &&& forall |i:int| 0<=i<s.locals.len() && !open.contains(i) ==> #[trigger] t.locals[i]==s.locals[i]
+}
+
+pub(crate) closed spec fn expression_effect(s:Store,t:Store) -> bool {
+    keeps_locals(s,t) && registrations(t)==registrations(s) && t.outside.len()==s.outside.len()
+}
+
+proof fn reply_keeps_locals(s:Store,h:Heap)
+    requires reply_shape(store_heap(s),h),
+    ensures expression_effect(s,reply_store(s,h)),
+{
+    let open=super::super::capture::open_slots(s.log);
+    super::super::capture::published(open,s.locals);
+    super::super::capture::refresh_length(s.locals,h.open);
+    assert forall |i:int| 0<=i<s.locals.len() && !open.contains(i)
+        implies #[trigger] reply_store(s,h).locals[i]==s.locals[i] by { reply_local(s,h,i); }
+}
+
+proof fn republish_reply(s:Store,h:Heap)
+    requires reply_shape(store_heap(s),h), super::super::capture::open_below(s.log,s.locals.len() as int),
+    ensures store_heap(reply_store(s,h))==h,
+{
+    let slots=super::super::capture::open_slots(s.log);
+    super::super::capture::published(slots,s.locals);
+    super::super::capture::publish_refreshed(slots,s.locals,h.open);
+}
+
+closed spec fn reply_regs(l:Layout,a:Snapshot,h:Heap) -> Seq<Value> {
+    super::super::capture::refresh(a.0.take(l.regs.len() as int),h.open)
+}
 
 pub(crate) closed spec fn read_ref(x: Ctx, r: Ref, s: Store) -> Option<(Value, Store)> {
     match r {
@@ -660,51 +836,110 @@ pub(crate) closed spec fn read_ref(x: Ctx, r: Ref, s: Store) -> Option<(Value, S
 
 pub(crate) closed spec fn write_field(l: Layout, at: Address, value: Value, h: Heap) -> Option<Heap> {
     if needs_field(Request::NewIndex, at, h) {
-        if super::super::capture::detached(&l, 0) {
-            match ask(Request::NewIndex, seq![Value::Table(at.table), at.key, value], h) {
-                Some((_, t)) => Some(t), None => None,
-            }
-        } else { None }
+        match ask(Request::NewIndex,seq![Value::Table(at.table),at.key,value],h) {
+            Some((_,t)) => Some(t), None => None,
+        }
     } else if supported_key(at.key) { Some(Heap { log: h.log.push(Entry::Write { at, value }), ..h }) }
     else { None }
 }
 
 proof fn write_keeps_registrations(l: Layout, at: Address, v: Value, h: Heap, out: Heap)
     requires write_field(l,at,v,h) == Some(out),
-    ensures bind::close_slots(out.log) == bind::close_slots(h.log),
+    ensures reply_shape(h,out),
 {
     if !needs_field(Request::NewIndex,at,h) {
-        bind::close_slots_after(h.log,Entry::Write{at,value:v});
+        let record=Entry::Write {at,value:v};
+        bind::close_slots_after(h.log,record);
+        super::super::capture::open_after(h.log,record);
     }
 }
 
 pub(crate) closed spec fn heap(l: Layout, a: Snapshot) -> Heap {
-    Heap { outside: a.0.skip(l.regs.len() as int), log: a.1, id: a.2 }
+    Heap { outside:a.0.skip(l.regs.len() as int), open:super::super::capture::publish(super::super::capture::open_slots(a.1),a.0), log:a.1, id:a.2 }
 }
 
-// A CALL of a callee outside the fixed-call model, for a fixed number of
-// arguments and results, that the world answers. Operands are read from the
-// fields of the word.
+#[verifier::spinoff_prover]
+proof fn reply_projection(l:Layout,a:Snapshot,s:Store,h:Heap)
+    requires s.locals.len()<=l.regs.len()<=a.0.len(), s.locals==a.0.take(s.locals.len() as int),
+        s.outside==a.0.skip(l.regs.len() as int), s.log==a.1, s.id==a.2,
+        forall |i:int| #[trigger] super::super::capture::open_slots(s.log).contains(i) ==> 0<=i<s.locals.len(),
+    ensures heap(l,a)==store_heap(s), reply_regs(l,a,h).take(s.locals.len() as int)==reply_store(s,h).locals,
+{
+    let n = s.locals.len() as int;
+    let slots = super::super::capture::open_slots(s.log);
+    super::super::capture::publish_prefix(slots,a.0,n);
+    let regs = a.0.take(l.regs.len() as int);
+    assert(regs.take(n) =~= s.locals);
+    super::super::capture::refresh_prefix(regs,h.open,n);
+}
+
+// A fixed-window CALL addressed to the same world as source evaluation.
 pub(crate) closed spec fn asks(l: Layout, a: Snapshot, code: Seq<u32>) -> bool {
     let w = code[a.3];
     let n = l.regs.len();
     &&& 0 <= a.3 < code.len() && n <= a.0.len()
     &&& tag(w) == 68 && b_of(w) > 0 && c_of(w) > 0 && a_of(w) + b_of(w) <= n && a_of(w) + c_of(w) - 1 <= n
-    &&& super::super::calls::external(&l, a.0[a_of(w) as int])
     &&& ask(Request::Call(c_of(w) - 1), a.0.subrange(a_of(w) as int, a_of(w) + b_of(w)), heap(l, a)).is_some()
 }
 
-// The results from A, padded with nil. Registers above the arguments are
-// dead and become nil, as in the fixed-call model.
+// Install the reply first, then update the selected result window. The
+// discarded argument/scratch suffix must not clear a live open cell.
+closed spec fn place_reply(l:Layout,d:Snapshot,base:int,count:int,dead:int,vs:Seq<Value>,h:Heap) -> Snapshot {
+    let after=reply_regs(l,d,h);
+    let regs=Seq::new(l.regs.len() as nat,|i:int|
+        if base<=i<base+count { super::variadic::padded(vs,i-base) }
+        else if dead<=i && !h.open.dom().contains(i) { Value::Nil } else { after[i] });
+    (regs+h.outside,h.log,h.id,d.3+1)
+}
+
+proof fn reflected_heap(g:Gen,x:Ctx,d:Snapshot,s:Store)
+    requires reflects(g,x,d,s),
+    ensures heap(x.l,d)==store_heap(s),
+{
+    reply_projection(x.l,d,s,store_heap(s));
+}
+
+#[verifier::spinoff_prover]
+proof fn place_reply_current(g:Gen,x:Ctx,d:Snapshot,s:Store,base:int,count:int,dead:int,vs:Seq<Value>,h:Heap)
+    requires reflects(g,x,d,s), g.top<=base<=dead, base<=x.l.regs.len(), reply_shape(store_heap(s),h),
+    ensures ({
+        let e=place_reply(x.l,d,base,count,dead,vs,h);
+        let n=x.l.regs.len() as int;
+        &&& reflects(g,x,e,reply_store(s,h)) && frame(x,d,e,base,0,false)
+        &&& heap(x.l,e)==h
+        &&& forall |i:int| 0<=i<count && base+i<n ==> #[trigger] e.0[base+i]==super::variadic::padded(vs,i)
+    }),
+{
+    let n=x.l.regs.len() as int;
+    reveal(reflects);
+    assert(g.top<=n<=d.0.len() && s.locals==d.0.take(g.top) && s.locals.len()==g.top);
+    let e=place_reply(x.l,d,base,count,dead,vs,h);
+    let after=reply_regs(x.l,d,h);
+    let open=super::super::capture::open_slots(s.log);
+    let regs=d.0.take(n);
+    let t=reply_store(s,h);
+    reply_projection(x.l,d,s,h);
+    super::super::capture::refresh_length(regs,h.open);
+    super::super::capture::refresh_length(s.locals,h.open);
+    super::super::capture::published(open,s.locals);
+    assert forall |i:int| 0<=i<base implies #[trigger] e.0[i]==after[i] by {}
+    assert forall |i:int| 0<=i<base && !open.contains(i) implies #[trigger] e.0[i]==d.0[i] by {
+        super::super::capture::refreshed(regs,h.open,i);
+    }
+    assert(e.0.take(g.top) =~= after.take(g.top));
+    assert(e.0.take(g.top) == t.locals);
+    assert(e.0.skip(n) =~= t.outside);
+    assert(reflects(g,x,e,t));
+    reflected_heap(g,x,e,t);
+    super::super::capture::publish_refreshed(open,s.locals,h.open);
+    assert(store_heap(t)==h);
+}
+
 pub(crate) closed spec fn answered(l: Layout, a: Snapshot, code: Seq<u32>) -> Snapshot {
     let w = code[a.3];
-    let n = l.regs.len() as int;
-    let at = a_of(w) as int;
-    let out = ask(Request::Call(c_of(w) - 1), a.0.subrange(at, at + b_of(w)), heap(l, a)).unwrap();
-    let regs = Seq::new(n as nat, |i: int| if at <= i < at + c_of(w) - 1 {
-        if i - at < out.0.len() { out.0[i - at] } else { Value::Nil }
-    } else if at + b_of(w) <= i { Value::Nil } else { a.0[i] });
-    (regs + out.1.outside, out.1.log, out.1.id, a.3 + 1)
+    let at=a_of(w);
+    let out=ask(Request::Call(c_of(w)-1),a.0.subrange(at,at+b_of(w)),heap(l,a)).unwrap();
+    place_reply(l,a,at,c_of(w)-1,at+b_of(w),out.0,out.1)
 }
 
 // Keep overflow separate from both the fixed frame and the outside cells.
@@ -755,8 +990,7 @@ pub(crate) closed spec fn call_args(l:Layout,d:Snapshot,code:Seq<u32>,top:Option
     let w=code[d.3];
     let a=a_of(w);
     let n=l.regs.len();
-    if !(0<=d.3<code.len() && (tag(w)==68 || tag(w)==69) && a<n<=d.0.len()
-        && super::super::calls::external(&l,d.0[a])) { None }
+    if !(0<=d.3<code.len() && (tag(w)==68 || tag(w)==69) && a<n<=d.0.len()) { None }
     else if let Some(t)=top {
         if b_of(w)==0 && a<t.end && t.spill.len()==t.end-fixed_end(t,n as int) {
             Some(open_values(l,d,a,t))
@@ -781,9 +1015,7 @@ pub(crate) closed spec fn open_step(l: Layout, d: Snapshot, code: Seq<u32>, top:
         match call_args(l,d,code,top) {
             Some(args) => match ask(Request::CallAll,args,heap(l,d)) {
                 Some((vs,h)) => {
-                    let regs=Seq::new(n as nat,|i:int| if i<a { d.0[i] }
-                        else if i<a+vs.len() { vs[i-a] } else { Value::Nil });
-                    Some(((regs+h.outside,h.log,h.id,d.3+1),written_top(a,n as int,vs)))
+                    Some((place_reply(l,d,a,vs.len() as int,a,vs,h),written_top(a,n as int,vs)))
                 },
                 None => None,
             },
@@ -803,10 +1035,7 @@ pub(crate) closed spec fn close_open(l:Layout,d:Snapshot,code:Seq<u32>,top:OpenT
         match call_args(l,d,code,Some(top)) {
             Some(args) => match ask(Request::Call(count),args,heap(l,d)) {
                 Some((vs,h)) => {
-                    let regs=Seq::new(n as nat,|i:int| if a<=i<a+count {
-                        if i-a<vs.len() { vs[i-a] } else { Value::Nil }
-                    } else if top.end<=i { Value::Nil } else { d.0[i] });
-                    Some((regs+h.outside,h.log,h.id,d.3+1))
+                    Some(place_reply(l,d,a,count,top.end,vs,h))
                 },
                 None => None,
             },
@@ -1010,19 +1239,18 @@ pub(crate) closed spec fn first_result(vs: Seq<Value>) -> Value {
 
 pub(crate) closed spec fn math_answered(l: Layout, a: Snapshot, code: Seq<u32>) -> Snapshot {
     let (vs, h) = math_answer(l, a, code).unwrap();
-    let n = l.regs.len() as int;
-    (a.0.take(n).update(a_of(code[a.3]), first_result(vs)) + h.outside, h.log, h.id,
+    (reply_regs(l,a,h).update(a_of(code[a.3]),first_result(vs))+h.outside,h.log,h.id,
         a.3 + if unary_tag(code[a.3]) { 1int } else { 2int })
 }
 
 pub(crate) closed spec fn concat_pair_result(l: Layout, left: Value, right: Value, h: Heap) -> Option<(Value, Heap)> {
     if (left is Text || folding::model_number(left)) && (right is Text || folding::model_number(right)) {
         match super::super::strings::joined(&l, left, right) { Some(v) => Some((v, h)), None => None }
-    } else if super::super::capture::detached(&l, 0) {
-        match ask(Request::Concat, seq![left, right], h) {
-            Some((vs, t)) => Some((first_result(vs), t)), None => None,
+    } else {
+        match ask(Request::Concat,seq![left,right],h) {
+            Some((vs,t)) => Some((first_result(vs),t)), None => None,
         }
-    } else { None }
+    }
 }
 
 // Reduce from the right, passing the result and heap to the next pair.
@@ -1044,8 +1272,8 @@ pub(crate) closed spec fn concat_result(x: Ctx, vs: Seq<Value>, s: Store) -> Opt
     match super::super::strings::result(&x.l, vs) {
         Some(v) => Some((v, s)),
         None => if concat_needs_service(vs) {
-            match concat_reduce(x.l, vs, Heap { outside: s.outside, log: s.log, id: s.id }) {
-                Some((v, h)) => Some((v, Store { locals: s.locals, outside: h.outside, log: h.log, id: h.id })),
+            match concat_reduce(x.l,vs,store_heap(s)) {
+                Some((v,h)) => Some((v,reply_store(s,h))),
                 None => None,
             }
         } else { None },
@@ -1058,7 +1286,7 @@ proof fn concat_request_order(x: Ctx, s: Store, left: usize, mid: usize, right: 
     requires
         super::super::capture::detached(&x.l, 0), h.outside.len() == s.outside.len() == k.outside.len(),
         ask(Request::Concat, seq![Value::Table(mid), Value::Table(right)],
-            Heap { outside: s.outside, log: s.log, id: s.id }) == Some((seq![Value::Table(interim)], h)),
+            store_heap(s)) == Some((seq![Value::Table(interim)],h)),
         ask(Request::Concat, seq![Value::Table(left), Value::Table(interim)], h) == Some((seq![v], k)),
     ensures concat_result(x, seq![Value::Table(left), Value::Table(mid), Value::Table(right)], s)
         == Some((v, Store { locals: s.locals, outside: k.outside, log: k.log, id: k.id })),
@@ -1068,7 +1296,7 @@ proof fn concat_request_order(x: Ctx, s: Store, left: usize, mid: usize, right: 
     assert(vs.skip(1).skip(1) =~= seq![Value::Table(right)]);
     assert(concat_needs_service(vs)) by { assert(vs[0] is Table); }
     super::super::strings::reject_nontext(&x.l, vs, 0);
-    let initial = Heap { outside: s.outside, log: s.log, id: s.id };
+    let initial = store_heap(s);
     let rest = vs.skip(1);
     assert(concat_reduce(x.l, rest.skip(1), initial) == Some((Value::Table(right), initial)));
     assert(concat_pair_result(x.l, Value::Table(mid), Value::Table(right), initial) == Some((Value::Table(interim), h)));
@@ -1086,9 +1314,8 @@ pub(crate) closed spec fn concat_answer(l: Layout, a: Snapshot, code: Seq<u32>) 
 }
 
 pub(crate) closed spec fn concat_answered(l: Layout, a: Snapshot, code: Seq<u32>) -> Snapshot {
-    let (v, h) = concat_answer(l, a, code).unwrap();
-    let n = l.regs.len() as int;
-    (a.0.take(n).update(a_of(code[a.3]), v) + h.outside, h.log, h.id, a.3 + 1)
+    let (v,h) = concat_answer(l,a,code).unwrap();
+    (reply_regs(l,a,h).update(a_of(code[a.3]),v)+h.outside,h.log,h.id,a.3+1)
 }
 
 proof fn concat_keeps_size(l: Layout, vs: Seq<Value>, h: Heap)
@@ -1139,7 +1366,7 @@ pub(crate) closed spec fn compare_answer(l: Layout, a: Snapshot, code: Seq<u32>)
         match compare_vote(l, a, w) {
             Some((take, h)) => {
                 let pc = comparison_end(code, a.3, take);
-                if 0 <= pc < code.len() { Some((a.0.take(l.regs.len() as int) + h.outside, h.log, h.id, pc)) } else { None }
+                if 0<=pc<code.len() { Some((reply_regs(l,a,h)+h.outside,h.log,h.id,pc)) } else { None }
             },
             None => None,
         }
@@ -1184,7 +1411,7 @@ pub(crate) closed spec fn indexed_answer(l: Layout, a: Snapshot, code: Seq<u32>)
                     || (copy && l.regs@[dest as int + 1] >= l.regs.len()) { None } else {
                     match ask(Request::Index, seq![v, k], h) {
                         Some((vs, t)) => {
-                            let regs = index_registers(l, a.0.take(l.regs.len() as int), dest, copy, v, first_result(vs));
+                            let regs = index_registers(l,reply_regs(l,a,t),dest,copy,v,first_result(vs));
                             Some((regs + t.outside, t.log, t.id, a.3 + 1))
                         },
                         None => None,
@@ -1200,7 +1427,7 @@ pub(crate) closed spec fn indexed_answer(l: Layout, a: Snapshot, code: Seq<u32>)
                 let h = heap(l, a);
                 if !needs_field(Request::NewIndex, at, h) { None } else {
                     match write_field(l, at, bind::read(&l, a.0, value), h) {
-                        Some(t) => Some((a.0.take(l.regs.len() as int) + t.outside, t.log, t.id, a.3 + 1)),
+                        Some(t) => Some((reply_regs(l,a,t)+t.outside,t.log,t.id,a.3+1)),
                         None => None,
                     }
                 }
@@ -1212,7 +1439,7 @@ pub(crate) closed spec fn indexed_answer(l: Layout, a: Snapshot, code: Seq<u32>)
 
 pub(crate) closed spec fn iterator_request(l: Layout, h: Heap, f: Value, state: Value, ctrl: Value, n: int)
     -> Option<(Seq<Value>, Heap)> {
-    if super::super::calls::external(&l, f) { ask(Request::Call(n), seq![f, state, ctrl], h) } else { None }
+    ask(Request::Call(n),seq![f,state,ctrl],h)
 }
 
 pub(crate) closed spec fn iterator_answer(l: Layout, d: Snapshot, code: Seq<u32>) -> Option<Snapshot> {
@@ -1223,9 +1450,10 @@ pub(crate) closed spec fn iterator_answer(l: Layout, d: Snapshot, code: Seq<u32>
     if 0 <= d.3 < code.len() && tag(w) == 76 && 0 < count && a + 3 + count <= n <= d.0.len() {
         match iterator_request(l, heap(l, d), d.0[a], d.0[a+1], d.0[a+3], count) {
             Some((vs, h)) => {
-                let regs = Seq::new(n as nat, |i: int| if a+3 <= i < a+3+count {
-                    super::variadic::padded(vs, i-a-3)
-                } else { d.0[i] });
+                let after = reply_regs(l,d,h);
+                let regs = Seq::new(n as nat,|i:int| if a+3<=i<a+3+count {
+                    super::variadic::padded(vs,i-a-3)
+                } else { after[i] });
                 Some((regs + h.outside, h.log, h.id, d.3 + 1))
             },
             None => None,
@@ -1270,14 +1498,17 @@ pub(crate) closed spec fn tbc_answer(l: Layout, a: Snapshot, w: u32) -> Option<(
 pub(crate) closed spec fn world_step(l: Layout, a: Snapshot, code: Seq<u32>) -> Snapshot {
     let w = code[a.3];
     if tag(w) == 54 {
-        let (error, h) = drain_scope(a_of(w) as usize, a.0.take(l.regs.len() as int), heap(l, a), None).unwrap();
-        (a.0.take(l.regs.len() as int) + h.outside, h.log, h.id, if error.is_none() { a.3+1 } else { -1int })
+        let (error,h)=drain_scope(a_of(w) as usize,a.0.take(l.regs.len() as int),heap(l,a),None).unwrap();
+        (reply_regs(l,a,h)+h.outside,h.log,h.id,if error.is_none() {a.3+1} else {-1int})
     }
     else if let Some(out) = indexed_answer(l, a, code) { out }
     else if numeric_answer(l,a,code).is_some() { math_answered(l,a,code) }
-    else if valid(&l, a.0, a.1, a.2, a.3, code) { transition(&l, a.0, a.1, a.2, a.3, code) }
+    else if asks(l,a,code) { answered(l,a,code) }
+    else if valid(&l,a.0,a.1,a.2,a.3,code) {
+        let b = transition(&l,a.0,a.1,a.2,a.3,code);
+        if tag(w)==79 { (b.0,super::super::capture::opened(&l,b.1,w),b.2,b.3) } else { b }
+    }
     else if tag(w) == 75 && iterator_prep_answer(l,a,code).is_some() { iterator_prep_answer(l,a,code).unwrap() }
-    else if asks(l, a, code) { answered(l, a, code) }
     else if tag(code[a.3]) == 55 {
         let (error,h) = tbc_answer(l,a,w).unwrap();
         (a.0.take(l.regs.len() as int) + h.outside, h.log, h.id, if error.is_none() { a.3+1 } else { -1int })
@@ -1336,11 +1567,12 @@ proof fn drain_keeps_lower_registrations(level: usize, regs: Seq<Value>, h: Heap
     ensures !close_pending(reply.1.log,base),
 {
     reveal(drain_scope);
+    detached_heap_view(level,h);
     if close_pending(h.log,level as int) {
-        let active = bind::close_slots(h.log);
-        let n = choose |n: int| #[trigger] closing::cut_at(active,level,n);
-        let values = active.map_values(|slot: usize| regs[slot as int]);
-        let (vs,next) = ask(Request::Close(level,active,None),closing::newest_first(values),h).unwrap();
+        let active=bind::close_slots(h.log);
+        let n=choose |n:int| #[trigger] closing::cut_at(active,level,n);
+        let values=active.map_values(|slot:usize| regs[slot as int]);
+        let (vs,next)=ask(Request::Close(level,active,None),closing::newest_first(values),detached_heap(level,h)).unwrap();
         let left = if vs.len() == 0 { n } else { 0int };
         let stamp = Entry::Closers(Ghost(active.take(left)));
         bind::close_slots_after(next.log,stamp);
@@ -1357,9 +1589,9 @@ proof fn drain_keeps_lower_registrations(level: usize, regs: Seq<Value>, h: Heap
     }
 }
 
-proof fn concat_keeps_registrations(l: Layout, vs: Seq<Value>, h: Heap, reply: (Value,Heap))
-    requires concat_reduce(l,vs,h) == Some(reply),
-    ensures bind::close_slots(reply.1.log) == bind::close_slots(h.log),
+proof fn concat_keeps_registrations(l:Layout,vs:Seq<Value>,h:Heap,reply:(Value,Heap))
+    requires concat_reduce(l,vs,h)==Some(reply),
+    ensures reply_shape(h,reply.1),
     decreases vs.len(),
 {
     if vs.len() >= 2 {
@@ -1388,10 +1620,14 @@ proof fn trace_without_tbc(l: Layout, code: Seq<u32>, a: Snapshot, d: Snapshot, 
             assert(bind::close_slots(b.1) == bind::close_slots(a.1));
         } else if numeric_answer(l,a,code).is_some() {
             assert(b.1 == a.1);
+        } else if asks(l,a,code) {
+            assert(bind::close_slots(b.1)==bind::close_slots(a.1));
         } else if valid(&l,a.0,a.1,a.2,a.3,code) {
             transition_keeps_registrations(&l,a.0,a.1,a.2,a.3,code);
-        } else if asks(l,a,code) {
-            assert(bind::close_slots(b.1) == bind::close_slots(a.1));
+            if tag(w)==79 {
+                let t=transition(&l,a.0,a.1,a.2,a.3,code);
+                super::super::capture::opened_keeps_closers(&l,t.1,w);
+            }
         } else if tag(w) == 76 {
             assert(iterator_answer(l,a,code).is_some());
             assert(bind::close_slots(b.1) == bind::close_slots(a.1));
@@ -1446,16 +1682,23 @@ proof fn stay(l: Layout, code: Seq<u32>, a: Snapshot)
 
 proof fn once(l: Layout, code: Seq<u32>, a: Snapshot)
     requires valid(&l, a.0, a.1, a.2, a.3, code), !needs_index_reply(l,a,code[a.3]),
-        indexed_answer(l, a, code).is_none(), numeric_answer(l,a,code).is_none(),
-        tag(code[a.3]) == 54 ==> !close_pending(a.1, a_of(code[a.3])),
+        indexed_answer(l,a,code).is_none(), numeric_answer(l,a,code).is_none(),
+        !asks(l,a,code), tag(code[a.3])!=79,
+        tag(code[a.3])==54 ==> !close_pending(a.1,a_of(code[a.3]))
+            && super::super::capture::open_below(a.1,a_of(code[a.3])),
     ensures reaches(l, code, a, transition(&l, a.0, a.1, a.2, a.3, code)),
 {
     let b = transition(&l, a.0, a.1, a.2, a.3, code);
     if tag(code[a.3]) == 54 {
-        let regs = a.0.take(l.regs.len() as int);
-        assert(drain_scope(a_of(code[a.3]) as usize, regs, heap(l,a), None) == Some((None,heap(l,a)))) by {
-            reveal(drain_scope);
-        }
+        let n=l.regs.len() as int;
+        let regs=a.0.take(n);
+        let slots=super::super::capture::open_slots(a.1);
+        let level=a_of(code[a.3]);
+        assert(slots.filter(|i:int| 0<=i<level) =~= slots);
+        assert(detached_heap(level as usize,heap(l,a))==heap(l,a));
+        super::super::capture::refresh_published(slots,a.0);
+        super::super::capture::refresh_prefix(a.0,heap(l,a).open,n);
+        assert(drain_scope(level as usize,regs,heap(l,a),None)==Some((None,heap(l,a)))) by { reveal(drain_scope); }
         assert(regs + a.0.skip(l.regs.len() as int) =~= a.0);
         assert(b == (a.0,a.1,a.2,a.3+1));
     }
@@ -1471,13 +1714,27 @@ proof fn drain_prefix(level: usize, regs: Seq<Value>, locals: Seq<Value>, h: Hea
         drain_scope(level, locals, h, incoming) == Some(reply),
     ensures drain_scope(level, regs, h, incoming) == Some(reply), reply.1.outside.len() == h.outside.len(),
         incoming.is_some() ==> reply.0.is_some(),
-        reply.0.is_some() ==> reply.1.log.len() > 0 && reply.1.log.last() == Entry::CloseError(reply.0.unwrap()),
+        reply.0.is_some() ==> reply.1.log.len()>0 && reply.1.log.last()==Entry::CloseError(reply.0.unwrap()),
+        super::super::capture::open_slots(reply.1.log)==super::super::capture::open_slots(h.log).filter(|i:int| 0<=i<level),
+        h.open.dom()==super::super::capture::open_slots(h.log) ==> reply.1.open.dom()==super::super::capture::open_slots(reply.1.log),
 {
     reveal(drain_scope);
-    if close_pending(h.log, level as int) {
+    detached_heap_view(level,h);
+    let cut=detached_heap(level,h);
+    if close_pending(h.log,level as int) {
         let active = bind::close_slots(h.log);
         assert forall |i: int| 0 <= i < active.len() implies regs[#[trigger] active[i] as int] == locals[active[i] as int] by {};
-        assert(active.map_values(|slot: usize| regs[slot as int]) =~= active.map_values(|slot: usize| locals[slot as int]));
+        let values=active.map_values(|slot:usize| locals[slot as int]);
+        assert(active.map_values(|slot:usize| regs[slot as int]) =~= values);
+        let (_,next)=ask(Request::Close(level,active,incoming),closing::newest_first(values),cut).unwrap();
+        let mark=reply.1.log[next.log.len() as int];
+        assert(mark is Closers);
+        super::super::capture::open_after(next.log,mark);
+        if let Some(e)=reply.0 {
+            super::super::capture::open_after(next.log.push(mark),Entry::CloseError(e));
+        }
+    } else if let Some(e)=incoming {
+        super::super::capture::open_after(cut.log,Entry::CloseError(e));
     }
 }
 
@@ -1486,17 +1743,25 @@ proof fn drained_step(l: Layout, code: Seq<u32>, a: Snapshot, level: int, reply:
         0 <= level <= l.regs.len() <= a.0.len(),
         drain_scope(level as usize,a.0.take(l.regs.len() as int),heap(l,a),None) == Some(reply),
     ensures reaches(l,code,a,b), b.0.len() == a.0.len(), heap(l,b) == reply.1,
-        b.0.take(l.regs.len() as int) == a.0.take(l.regs.len() as int),
-        b.3 == if reply.0.is_none() { a.3+1 } else { -1int },
+        b.0.take(l.regs.len() as int)==reply_regs(l,a,reply.1),
+        b.3==if reply.0.is_none() {a.3+1} else {-1int},
 {
-    let n = l.regs.len() as int;
-    let regs = a.0.take(n);
-    assert(regs.take(regs.len() as int) =~= regs);
-    drain_prefix(level as usize,regs,regs,heap(l,a),None,reply);
-    let b = (regs + reply.1.outside, reply.1.log, reply.1.id, if reply.0.is_none() { a.3+1 } else { -1int });
-    assert(world_trace(l,b,code,0) == Some(b));
-    assert(world_trace(l,a,code,1) == Some(b));
-    assert(b.0.skip(n) =~= reply.1.outside);
+    let n=l.regs.len() as int;
+    let regs=a.0.take(n);
+    let h=heap(l,a);
+    let out=reply.1;
+    let updated=reply_regs(l,a,out);
+    assert(regs.take(n) =~= regs);
+    super::super::capture::published(super::super::capture::open_slots(a.1),a.0);
+    drain_prefix(level as usize,regs,regs,h,None,reply);
+    super::super::capture::refresh_length(regs,out.open);
+    let b=(updated+out.outside,out.log,out.id,if reply.0.is_none() {a.3+1} else {-1int});
+    assert(world_trace(l,b,code,0)==Some(b));
+    assert(world_trace(l,a,code,1)==Some(b));
+    assert(b.0.take(n) =~= updated && b.0.skip(n) =~= out.outside);
+    let live=super::super::capture::open_slots(out.log);
+    super::super::capture::publish_prefix(live,b.0,n);
+    super::super::capture::publish_refreshed(live,regs,out.open);
     b
 }
 
@@ -1506,18 +1771,24 @@ proof fn admission_prefix(slot: usize, regs: Seq<Value>, locals: Seq<Value>, h: 
     ensures admit_closer(slot,regs,h) == Some(reply), reply.1.outside.len() == h.outside.len(),
         reply.0.is_some() ==> reply.1.log.len() > 0 && reply.1.log.last() == Entry::CloseError(reply.0.unwrap()),
         reply.0.is_none() ==> bind::close_slots(reply.1.log)
-            == if live(regs[slot as int]) { bind::close_slots(h.log).push(slot) } else { bind::close_slots(h.log) },
+            == if live(regs[slot as int]) {bind::close_slots(h.log).push(slot)} else {bind::close_slots(h.log)},
+        reply.0.is_none() ==> reply.1.outside==h.outside && reply.1.open==h.open
+            && super::super::capture::open_slots(reply.1.log)==super::super::capture::open_slots(h.log),
+        h.open.dom()==super::super::capture::open_slots(h.log) && reply.0.is_some() ==>
+            reply.1.open.dom().is_empty() && super::super::capture::open_slots(reply.1.log).is_empty(),
 {
     assert(regs[slot as int] == locals[slot as int]);
     if let Some(log) = register_closer(slot,regs[slot as int],h) {
         if live(regs[slot as int]) {
             let stamp = Entry::Closers(Ghost(bind::close_slots(h.log).push(slot)));
-            assert(log == h.log.push(stamp));
+            assert(log==h.log.push(stamp));
             bind::close_slots_after(h.log,stamp);
+            super::super::capture::open_after(h.log,stamp);
         }
     } else {
         let closing::CloseEvent::Closed(answer) = check_closer(slot,regs[slot as int],h).unwrap();
         drain_prefix(0,regs,locals,h,answer.error,reply);
+        assert(super::super::capture::open_slots(reply.1.log) =~= Set::empty());
     }
 }
 
@@ -1533,6 +1804,8 @@ proof fn registered_step(l: Layout, code: Seq<u32>, a: Snapshot, slot: int, repl
     let n = l.regs.len() as int;
     let regs = a.0.take(n);
     assert(regs.take(n) =~= regs);
+    let slots=super::super::capture::open_slots(a.1);
+    super::super::capture::published(slots,a.0);
     admission_prefix(slot as usize,regs,regs,heap(l,a),reply);
     if live(a.0[slot]) {
         assert(!super::super::numeric::supported(w)) by { reveal(super::super::numeric::supported); }
@@ -1542,6 +1815,13 @@ proof fn registered_step(l: Layout, code: Seq<u32>, a: Snapshot, slot: int, repl
         assert(world_trace(l,d,code,0) == Some(d));
         assert(world_trace(l,a,code,1) == Some(d));
         assert(d.0.skip(n) =~= reply.1.outside);
+        if reply.0.is_none() {
+            assert(d.0 =~= a.0);
+        } else {
+            assert(super::super::capture::open_slots(d.1).is_empty());
+            super::super::capture::published(super::super::capture::open_slots(d.1),d.0);
+            assert(heap(l,d).open =~= reply.1.open);
+        }
         d
     } else {
         assert(reply == (None,heap(l,a)));
@@ -1558,10 +1838,10 @@ proof fn answer_math(l: Layout, a: Snapshot, code: Seq<u32>, event: usize, left:
                      vs: Seq<Value>, h: Heap)
     requires
         !valid(&l, a.0, a.1, a.2, a.3, code), a_of(code[a.3]) == dest,
-        arithmetic_packet(l, a, code) == Some((Request::Arithmetic(event), seq![left, right])),
-        ask(Request::Arithmetic(event), seq![left, right], heap(l, a)) == Some((vs, h)),
-    ensures reaches(l, code, a,
-        (a.0.take(l.regs.len() as int).update(dest, first_result(vs)) + h.outside, h.log, h.id, a.3 + 2)),
+        arithmetic_packet(l,a,code)==Some((Request::Arithmetic(event),seq![left,right])),
+        numeric_answer(l,a,code).is_none(),
+        ask(Request::Arithmetic(event),seq![left,right],heap(l,a))==Some((vs,h)),
+    ensures reaches(l,code,a,(reply_regs(l,a,h).update(dest,first_result(vs))+h.outside,h.log,h.id,a.3+2)),
 {
     assert(!asks(l, a, code));
     let b = math_answered(l, a, code);
@@ -1573,9 +1853,8 @@ proof fn answer_unary(l: Layout, a: Snapshot, code: Seq<u32>, op: u32, v: Value,
     requires
         !valid(&l, a.0, a.1, a.2, a.3, code), a_of(code[a.3]) == dest, unary_tag(code[a.3]),
         unary_packet(l, a, code) == Some((Request::Unary(op), seq![v, v])), numeric_answer(l,a,code).is_none(),
-        ask(Request::Unary(op), seq![v, v], heap(l, a)) == Some((vs, h)),
-    ensures reaches(l, code, a,
-        (a.0.take(l.regs.len() as int).update(dest, first_result(vs)) + h.outside, h.log, h.id, a.3 + 1)),
+        ask(Request::Unary(op),seq![v,v],heap(l,a))==Some((vs,h)),
+    ensures reaches(l,code,a,(reply_regs(l,a,h).update(dest,first_result(vs))+h.outside,h.log,h.id,a.3+1)),
 {
     assert(!asks(l, a, code));
     let b = math_answered(l, a, code);
@@ -1605,7 +1884,6 @@ pub(super) proof fn answer_open(l: Layout, first: Snapshot, code: Seq<u32>, n: n
     assert(open_step(l, first, code, None).is_some());
     let w = code[first.3];
     assert(c_of(w) == 0 && (tag(w) == 80 || tag(w) == 68 && b_of(w) > 0));
-    if tag(w) == 68 { super::super::calls::unmodelled(&l, first.0, w); }
     assert(!super::super::numeric::supported(w)) by { reveal(super::super::numeric::supported); }
     assert(!valid(&l, first.0, first.1, first.2, first.3, code));
     open_run_position(l, first, code, None, n);
@@ -1623,11 +1901,44 @@ proof fn answers(l: Layout, code: Seq<u32>, a: Snapshot)
 {
     let b = answered(l, a, code);
     let w = code[a.3];
-    super::super::calls::unmodelled(&l, a.0, w);
     assert(!super::super::numeric::supported(w)) by { reveal(super::super::numeric::supported); }
-    assert(!valid(&l, a.0, a.1, a.2, a.3, code));
     assert(world_trace(l, b, code, 0) == Some(b));
     assert(world_trace(l, a, code, 1) == Some(b));
+}
+
+// The result window is scratch here. Captured writes happen before result
+// adjustment, and the source sees exactly the refreshed live prefix.
+#[verifier::spinoff_prover]
+proof fn fixed_answer_agrees(l:Layout,d:Snapshot,code:Seq<u32>,s:Store,args:Seq<Value>,vs:Seq<Value>,h:Heap)
+    requires 0<=d.3<code.len(), tag(code[d.3])==68, 0<b_of(code[d.3]), 0<c_of(code[d.3]),
+        s.locals.len()<=a_of(code[d.3]), a_of(code[d.3])+b_of(code[d.3])<=l.regs.len()<=d.0.len(),
+        a_of(code[d.3])+c_of(code[d.3])-1<=l.regs.len(), s.locals==d.0.take(s.locals.len() as int),
+        s.outside==d.0.skip(l.regs.len() as int), s.log==d.1, s.id==d.2,
+        forall |i:int| #[trigger] super::super::capture::open_slots(s.log).contains(i) ==> 0<=i<s.locals.len(),
+        args==d.0.subrange(a_of(code[d.3]),a_of(code[d.3])+b_of(code[d.3])),
+        ask(Request::Call(c_of(code[d.3])-1),args,store_heap(s))==Some((vs,h)),
+    ensures ({
+        let e=answered(l,d,code);
+        let a=a_of(code[d.3]);
+        &&& reaches(l,code,d,e) && e.3==d.3+1
+        &&& e.0.take(s.locals.len() as int)==reply_store(s,h).locals
+        &&& e.0.skip(l.regs.len() as int)==h.outside && e.1==h.log && e.2==h.id
+        &&& forall |i:int| 0<=i<c_of(code[d.3])-1 ==> #[trigger] e.0[a+i]==super::variadic::padded(vs,i)
+    }),
+{
+    hide(ask);
+    let n=s.locals.len() as int;
+    reply_projection(l,d,s,h);
+    assert(asks(l,d,code));
+    answers(l,code,d);
+    let e=answered(l,d,code);
+    let fresh=reply_regs(l,d,h);
+    super::super::capture::refresh_length(d.0.take(l.regs.len() as int),h.open);
+    assert forall |i:int| 0<=i<n implies #[trigger] e.0[i]==fresh[i] by {
+        assert(i<a_of(code[d.3]));
+    }
+    assert(e.0.take(n) =~= fresh.take(n));
+    assert(e.0.skip(l.regs.len() as int) =~= h.outside);
 }
 
 pub(crate) closed spec fn scalar(w: u32) -> bool {
@@ -1724,6 +2035,7 @@ pub(crate) closed spec fn starts(start: int, g: Gen, x: Ctx, code: Seq<u32>, c: 
     &&& forall |i: int| start <= i < g.code.len() ==> #[trigger] code[i] == g.code[i]
     &&& c.3 == start
     &&& g.top <= x.l.regs.len() <= c.0.len()
+    &&& super::super::capture::open_below(c.1,g.top as int)
     &&& forall |i: int| 0 <= i < x.l.up.len() ==> x.l.regs.len() <= #[trigger] x.l.up@[i] < c.0.len()
 }
 
@@ -1731,25 +2043,40 @@ pub(crate) closed spec fn store(g: Gen, x: Ctx, c: Snapshot) -> Store {
     Store { locals: c.0.take(g.top), outside: c.0.skip(x.l.regs.len() as int), log: c.1, id: c.2 }
 }
 
-// Only registers from lo up, and the named result, may differ.
-pub(crate) closed spec fn frame(x: Ctx, a: Seq<Value>, b: Seq<Value>, lo: int, r: int, direct: bool) -> bool {
-    a.len() == b.len() && forall |i: int| 0 <= i < a.len() && i < lo && i < x.l.regs.len()
-        && !(direct && i == r) ==> #[trigger] b[i] == a[i]
+// The scratch frontier and open cells are independent: a reply can write
+// below the frontier through a capture, but not through an unshared slot.
+pub(crate) closed spec fn frame(x:Ctx,a:Snapshot,b:Snapshot,lo:int,r:int,direct:bool) -> bool {
+    let open=super::super::capture::open_slots(b.1);
+    &&& a.0.len()==b.0.len()
+    &&& super::super::capture::open_slots(a.1).subset_of(open)
+    &&& forall |i:int| 0<=i<lo && i<x.l.regs.len() && i<a.0.len()
+        && !open.contains(i) && !(direct && i==r) ==> #[trigger] b.0[i]==a.0[i]
+}
+
+proof fn compose_frame(x:Ctx,a:Snapshot,b:Snapshot,c:Snapshot,lo1:int,lo2:int,lo:int)
+    requires frame(x,a,b,lo1,0,false), frame(x,b,c,lo2,0,false), lo<=lo1 && lo<=lo2,
+    ensures frame(x,a,c,lo,0,false),
+{
+    let open=super::super::capture::open_slots(c.1);
+    assert forall |i:int| 0<=i<lo && i<x.l.regs.len() && i<a.0.len() && !open.contains(i)
+        implies #[trigger] c.0[i]==a.0[i] by {
+        assert(!super::super::capture::open_slots(b.1).contains(i));
+        assert(c.0[i]==b.0[i]);
+    }
 }
 
 pub(crate) closed spec fn lands(g: Gen, x: Ctx, code: Seq<u32>, c: Snapshot, out: (Value, Store), d: Snapshot,
               r: int, lo: int, direct: bool) -> bool {
     let (v, s) = out;
     &&& reaches(x.l, code, c, d) && d.3 == g.code.len()
-    &&& frame(x, c.0, d.0, lo, r, direct) && 0 <= r < x.l.regs.len() && d.0[r] == v
-    &&& d.1 == s.log && d.2 == s.id
-    &&& s.locals == c.0.take(g.top) && s.outside == d.0.skip(x.l.regs.len() as int)
+    &&& frame(x,c,d,lo,r,direct) && 0<=r<x.l.regs.len() && d.0[r]==v
+    &&& reflects(g,x,d,if direct && r<g.top { Store { locals:s.locals.update(r,v),..s } } else { s })
 }
 
 // The simulation theorem for one emitted range. If the source gives a
 // value and a store, the words reach the end with that value in r and
-// that store, leaving every register below lo alone. When direct is set
-// r itself may be below lo.
+// that store. Below lo, unshared slots are unchanged except for a direct
+// destination, whose write follows the expression's store effects.
 pub(crate) closed spec fn yields(start: int, g: Gen, m: M, r: int, lo: int, direct: bool) -> bool {
     forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(start, g, x, code, c) ==>
         match m(x, store(g, x, c)) {
@@ -1789,9 +2116,7 @@ proof fn resume(start: int, a: Gen, b: Gen, x: Ctx, code: Seq<u32>, c: Snapshot,
         0 <= start <= a.code.len(), later(start, a, b), starts(start, b, x, code, c),
         lands(a, x, code, c, out, d, r, lo, false), a.top <= lo,
     ensures starts(a.code.len() as int, b, x, code, d), store(b, x, d) == out.1,
-{
-    assert(d.0.take(b.top) =~= c.0.take(b.top));
-}
+{}
 
 proof fn run(start: int, g: Gen, m: M, r: int, lo: int, direct: bool, x: Ctx, code: Seq<u32>, c: Snapshot)
     -> (d: Snapshot)
@@ -1872,14 +2197,51 @@ proof fn write_value(x: Ctx, code: Seq<u32>, d: Snapshot, dest: int, v: Value, p
 }
 
 // A handled operation writes its destination and adopts the resulting heap.
-pub(crate) closed spec fn after_value(x: Ctx, d: Snapshot, out: (Value, Store), dest: int, end: int) -> Snapshot {
-    (d.0.take(x.l.regs.len() as int).update(dest, out.0) + out.1.outside, out.1.log, out.1.id, end)
+pub(crate) closed spec fn after_value(x:Ctx,d:Snapshot,out:(Value,Store),dest:int,end:int) -> Snapshot {
+    (reply_regs(x.l,d,store_heap(out.1)).update(dest,out.0)+out.1.outside,out.1.log,out.1.id,end)
 }
 
 pub(crate) closed spec fn completed_value(x: Ctx, code: Seq<u32>, d: Snapshot, s: Store, out: (Value, Store),
                                          dest: int, end: int) -> bool {
-    &&& out.1.locals == s.locals && out.1.outside.len() == s.outside.len()
-    &&& reaches(x.l, code, d, after_value(x, d, out, dest, end))
+    &&& keeps_locals(s,out.1) && out.1.outside.len()==s.outside.len()
+    &&& reaches(x.l,code,d,after_value(x,d,out,dest,end))
+}
+
+// A direct destination is updated after the reply, even if it is itself
+// captured. Other live slots are read back from the current store.
+#[verifier::spinoff_prover]
+proof fn action_projection(g:Gen,x:Ctx,d:Snapshot,s:Store,out:(Value,Store),dest:int,pc:int)
+    requires reflects(g,x,d,s), keeps_locals(s,out.1), s.outside.len()==out.1.outside.len(),
+        0<=dest<x.l.regs.len(),
+    ensures ({
+        let e=after_value(x,d,out,dest,pc);
+        &&& frame(x,d,e,x.l.regs.len() as int,dest,true)
+        &&& e.0[dest]==out.0
+        &&& reflects(g,x,e,if dest<g.top {
+            Store { locals:out.1.locals.update(dest,out.0),..out.1 }
+        } else { out.1 })
+    }),
+{
+    let n=x.l.regs.len() as int;
+    let e=after_value(x,d,out,dest,pc);
+    let open=super::super::capture::open_slots(out.1.log);
+    let regs=d.0.take(n);
+    let h=store_heap(out.1);
+    super::super::capture::published(open,out.1.locals);
+    super::super::capture::refresh_length(regs,h.open);
+    let result=reply_regs(x.l,d,h).update(dest,out.0);
+    assert(result.len()==n && e.0.len()==d.0.len() && e.0.skip(n) =~= h.outside);
+    assert forall |i:int| 0<=i<n implies #[trigger] e.0[i]==result[i] by {}
+    assert forall |i:int| 0<=i<n && i!=dest && !open.contains(i)
+        implies #[trigger] e.0[i]==d.0[i] by {
+        super::super::capture::refreshed(regs,h.open,i);
+    }
+    assert(out.1.locals.len()==g.top);
+    let live=if dest<g.top {out.1.locals.update(dest,out.0)} else {out.1.locals};
+    assert forall |i:int| 0<=i<g.top implies #[trigger] e.0[i]==live[i] by {
+        if i!=dest { super::super::capture::refreshed(regs,h.open,i); }
+    }
+    assert(e.0.take(g.top) =~= live);
 }
 
 proof fn land_action(a: Gen, b: Gen, x: Ctx, code: Seq<u32>, c: Snapshot, d: Snapshot, old: (Value, Store),
@@ -1891,21 +2253,28 @@ proof fn land_action(a: Gen, b: Gen, x: Ctx, code: Seq<u32>, c: Snapshot, d: Sna
 {
     let n = x.l.regs.len() as int;
     let e = after_value(x, d, out, dest, b.code.len() as int);
-    join(x.l, code, c, d, e);
-    assert(e.0.skip(n) =~= out.1.outside);
-    assert forall |i: int| 0 <= i < c.0.len() && i < lo && i < n && i != dest implies #[trigger] e.0[i] == c.0[i] by {
-        assert(d.0[i] == c.0[i]);
+    join(x.l,code,c,d,e);
+    action_projection(b,x,d,old.1,out,dest,b.code.len() as int);
+    let open=super::super::capture::open_slots(e.1);
+    assert forall |i:int| 0<=i<lo && i<n && i!=dest && !open.contains(i)
+        implies #[trigger] e.0[i]==c.0[i] by {
+        assert(!super::super::capture::open_slots(d.1).contains(i));
+        assert(e.0[i]==d.0[i]);
     }
     e
 }
 
 proof fn primitive_completed(x: Ctx, code: Seq<u32>, d: Snapshot, v: Value, s: Store, dest: int, end: int)
     requires
-        0 <= dest < x.l.regs.len() <= d.0.len(), s.outside == d.0.skip(x.l.regs.len() as int), s.log == d.1, s.id == d.2,
-        reaches(x.l, code, d, (d.0.update(dest, v), d.1, d.2, end)),
+        0<=dest<x.l.regs.len()<=d.0.len(), store_heap(s)==heap(x.l,d),
+        reaches(x.l,code,d,(d.0.update(dest,v),d.1,d.2,end)),
     ensures completed_value(x, code, d, s, (v, s), dest, end),
 {
-    assert(after_value(x, d, (v, s), dest, end).0 =~= d.0.update(dest, v));
+    let regs=d.0.take(x.l.regs.len() as int);
+    let open=super::super::capture::open_slots(d.1);
+    super::super::capture::refresh_published(open,d.0);
+    super::super::capture::refresh_prefix(d.0,store_heap(s).open,regs.len() as int);
+    assert(after_value(x,d,(v,s),dest,end).0 =~= d.0.update(dest,v));
 }
 
 pub(crate) closed spec fn unary_code(op: Seq<char>) -> u32 {
@@ -2371,7 +2740,7 @@ pub(crate) closed spec fn negation(m: M) -> M { unary_meaning("not"@, m) }
 pub(crate) closed spec fn placed(a: Gen, b: Gen, e: Expr, r: int, lo: int, next: int) -> bool {
     &&& yields(a.code.len() as int, b, meaning(e, a.scope), r, if next == lo { 255 } else { lo }, false)
     &&& if next == lo { 0 <= r < a.top } else { next == lo + 1 && r == lo && a.top <= lo && r < b.stack }
-    &&& reads_local(e, a.scope) ==> next == lo
+    &&& operand_index(e,a.scope)==if next==lo {r} else {-1}
 }
 
 // Both result forms of a rule that reads one operand.
@@ -2529,6 +2898,7 @@ proof fn slot_below(g: Gen, name: Seq<char>)
 proof fn bare_local(g: Gen, e: Expr, name: Seq<char>, reg: int, lo: int)
     requires
         sane(g), slot(name, g.scope) == Some(reg as usize), 0 <= reg <= usize::MAX,
+        operand_slot(e,g.scope)==Some(reg as usize),
         exists |v: Expr| v is Var && v->Var_0@ == name && #[trigger] stands_for(v, e),
     ensures placed(g, g, e, reg, lo, lo),
 {
@@ -2562,10 +2932,14 @@ proof fn resumed(start: int, a: Gen, b: Gen, x: Ctx, code: Seq<u32>, c: Snapshot
                  d: Snapshot, r: int, lo: int)
     requires
         0 <= start <= a.code.len(), later(start, a, b), starts(start, b, x, code, c),
-        lands(a, x, code, c, out, d, r, lo, false), a.top <= lo || lo == 255,
-    ensures starts(a.code.len() as int, b, x, code, d), store(b, x, d) == out.1,
-{
-    assert(d.0.take(b.top) =~= c.0.take(b.top));
+        lands(a,x,code,c,out,d,r,lo,false), a.top<=lo || lo==255,
+    ensures starts(a.code.len() as int,b,x,code,d), store(b,x,d)==out.1,
+{}
+
+// A reused local is read by the eventual instruction, not snapshotted
+// before the next operand. A temporary retains the earlier value.
+closed spec fn operand_value(s:Store,slot:int,held:Value) -> Value {
+    if 0<=slot<s.locals.len() { s.locals[slot] } else { held }
 }
 
 pub(crate) closed spec fn paired(start: int, g: Gen, m1: M, m2: M, r1: int, r2: int, lo: int) -> bool {
@@ -2575,7 +2949,7 @@ pub(crate) closed spec fn paired(start: int, g: Gen, m1: M, m2: M, r1: int, r2: 
             Some((v, s)) => match m2(x, s) {
                 None => true,
                 Some(out) => exists |d: Snapshot| #[trigger] lands(g, x, code, c, out, d, r2, lo, false)
-                    && 0 <= r1 < x.l.regs.len() && d.0[r1] == v,
+                    && 0<=r1<x.l.regs.len() && d.0[r1]==operand_value(out.1,r1,v),
             },
         }
 }
@@ -2590,19 +2964,26 @@ proof fn pair(start: int, a: Gen, b: Gen, m1: M, m2: M, r1: int, r2: int, lo1: i
     assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(start, b, x, code, c)
         && m1(x, store(b, x, c)).is_some() && m2(x, m1(x, store(b, x, c)).unwrap().1).is_some() implies
         exists |d: Snapshot| #[trigger] lands(b, x, code, c, m2(x, m1(x, store(b, x, c)).unwrap().1).unwrap(), d, r2, lo, false)
-            && 0 <= r1 < x.l.regs.len() && d.0[r1] == m1(x, store(b, x, c)).unwrap().0 by {
+            && 0<=r1<x.l.regs.len() && d.0[r1]==operand_value(m2(x,m1(x,store(b,x,c)).unwrap().1).unwrap().1,
+                r1,m1(x,store(b,x,c)).unwrap().0) by {
         earlier(start, a, b, x, code, c);
         let one = m1(x, store(b, x, c)).unwrap();
         let d = run(start, a, m1, r1, lo1, false, x, code, c);
         resumed(start, a, b, x, code, c, one, d, r1, lo1);
         let e = run(a.code.len() as int, b, m2, r2, lo2, false, x, code, d);
-        join(x.l, code, c, d, e);
-        assert(d.0.take(b.top) =~= c.0.take(b.top));
-        assert forall |i: int| 0 <= i < c.0.len() && i < lo && i < x.l.regs.len() implies #[trigger] e.0[i] == c.0[i] by {
-            assert(d.0[i] == c.0[i]);
+        join(x.l,code,c,d,e);
+        let n=x.l.regs.len() as int;
+        let bound=if lo<n {lo} else {n};
+        compose_frame(x,c,d,e,lo1,lo2,bound);
+        let out=m2(x,one.1).unwrap();
+        if r1<b.top {
+            assert(out.1.locals[r1]==e.0[r1]);
+        } else {
+            assert(!super::super::capture::open_slots(e.1).contains(r1));
+            assert(e.0[r1]==d.0[r1]);
         }
-        assert(e.0[r1] == d.0[r1]);
-        assert(lands(b, x, code, c, m2(x, one.1).unwrap(), e, r2, lo, false));
+        assert(e.0[r1]==operand_value(out.1,r1,one.0));
+        assert(lands(b,x,code,c,out,e,r2,lo,false));
     }
 }
 
@@ -2618,10 +2999,12 @@ pub(crate) closed spec fn operated(a: Gen, b: Gen, op: Seq<char>, dest: int, l: 
         }
 }
 
-pub(crate) closed spec fn applied(op: Seq<char>, m1: M, m2: M) -> M {
-    |x: Ctx, s: Store| match m1(x, s) {
-        Some((v, t)) => match m2(x, t) {
-            Some((w, u)) => binary_effect(x, op, v, w, u),
+pub(crate) closed spec fn applied(op:Seq<char>,m1:M,m2:M) -> M { applied_at(op,m1,m2,-1) }
+
+closed spec fn applied_at(op:Seq<char>,m1:M,m2:M,left:int) -> M {
+    |x:Ctx,s:Store| match m1(x,s) {
+        Some((v,t)) => match m2(x,t) {
+            Some((w,u)) => binary_effect(x,op,operand_value(u,left,v),w,u),
             None => None,
         },
         None => None,
@@ -2632,10 +3015,11 @@ proof fn operate_pair(start: int, a: Gen, b: Gen, op: Seq<char>, m1: M, m2: M, r
     requires
         0 <= start <= a.code.len(), paired(start, a, m1, m2, r1, r2, lo), operated(a, b, op, dest, r1, r2),
         a.top <= lo || lo == 255, 0 <= dest < b.stack,
-    ensures yields(start, b, applied(op, m1, m2), dest, lo, true),
-        event(op).is_some() ==> tail_for(start,b,applied(op,m1,m2),dest,b.code.len()-2),
+    ensures yields(start,b,applied_at(op,m1,m2,if r1<a.top {r1} else {-1}),dest,lo,true),
+        event(op).is_some() ==> tail_for(start,b,applied_at(op,m1,m2,if r1<a.top {r1} else {-1}),dest,b.code.len()-2),
 {
-    let f = applied(op, m1, m2);
+    let left=if r1<a.top {r1} else {-1};
+    let f=applied_at(op,m1,m2,left);
     if event(op).is_some() {
         let at=a.code.len() as int;
         assert forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] starts(start,b,x,code,c)
@@ -2648,7 +3032,7 @@ proof fn operate_pair(start: int, a: Gen, b: Gen, op: Seq<char>, m1: M, m2: M, r
             let one=m1(x,store(b,x,c)).unwrap();
             let two=m2(x,one.1).unwrap();
             let d=choose |d:Snapshot| #[trigger] lands(a,x,probe,c,two,d,r2,lo,false)
-                && 0<=r1<x.l.regs.len() && d.0[r1]==one.0;
+                && 0<=r1<x.l.regs.len() && d.0[r1]==operand_value(two.1,r1,one.0);
             retarget::lift_probe(x.l,code,c,at,d);
         }
     }
@@ -2658,11 +3042,14 @@ proof fn operate_pair(start: int, a: Gen, b: Gen, op: Seq<char>, m1: M, m2: M, r
         earlier(start, a, b, x, code, c);
         let one = m1(x, store(b, x, c)).unwrap();
         let two = m2(x, one.1).unwrap();
-        let d = choose |d: Snapshot| #[trigger] lands(a, x, code, c, two, d, r2, lo, false)
-            && 0 <= r1 < x.l.regs.len() && d.0[r1] == one.0;
-        resumed(start, a, b, x, code, c, two, d, r2, lo);
-        assert(store(b, x, d) == two.1);
-        let out = binary_effect(x, op, one.0, two.0, two.1).unwrap();
+        let lhs=operand_value(two.1,r1,one.0);
+        let d=choose |d:Snapshot| #[trigger] lands(a,x,code,c,two,d,r2,lo,false)
+            && 0<=r1<x.l.regs.len() && d.0[r1]==lhs;
+        resumed(start,a,b,x,code,c,two,d,r2,lo);
+        assert(store(b,x,d)==two.1);
+        assert(two.1.locals.len()==a.top);
+        assert(lhs==operand_value(two.1,left,one.0));
+        let out=binary_effect(x,op,lhs,two.0,two.1).unwrap();
         let e = land_action(a, b, x, code, c, d, two, out, r2, lo, dest);
         assert(lands(b, x, code, c, f(x, store(b, x, c)).unwrap(), e, dest, lo, true));
     }
@@ -3172,13 +3559,16 @@ proof fn arithmetic_completed(x: Ctx, code: Seq<u32>, d: Snapshot, s: Store, op:
         event(op) == Some(event_id), operate(op, left, right).is_none(),
         !valid(&x.l, d.0, d.1, d.2, d.3, code), a_of(code[d.3]) == dest,
         arithmetic_packet(x.l, d, code) == Some((Request::Arithmetic((event_id - 6) as usize), seq![left, right])),
-        heap(x.l, d) == (Heap { outside: s.outside, log: s.log, id: s.id }),
-        binary_effect(x, op, left, right, s).is_some(),
-    ensures completed_value(x, code, d, s, binary_effect(x, op, left, right, s).unwrap(), dest, d.3 + 2),
+        heap(x.l,d)==store_heap(s), super::super::capture::open_below(s.log,s.locals.len() as int),
+        numeric_answer(x.l,d,code).is_none(), !x.native_numbers,
+        binary_effect(x,op,left,right,s).is_some(),
+    ensures completed_value(x,code,d,s,binary_effect(x,op,left,right,s).unwrap(),dest,d.3+2),
 {
-    let req = Request::Arithmetic((event_id - 6) as usize);
-    let (vs, h) = ask(req, seq![left, right], heap(x.l, d)).unwrap();
-    answer_math(x.l, d, code, (event_id - 6) as usize, left, right, dest, vs, h);
+    let req=Request::Arithmetic((event_id-6) as usize);
+    let (vs,h)=ask(req,seq![left,right],store_heap(s)).unwrap();
+    republish_reply(s,h);
+    reply_keeps_locals(s,h);
+    answer_math(x.l,d,code,(event_id-6) as usize,left,right,dest,vs,h);
 }
 
 proof fn math_operated(a: Gen, b: Gen, op: Seq<char>, e: usize, dest: int, l: int, r: int)
@@ -3196,9 +3586,10 @@ proof fn math_operated(a: Gen, b: Gen, op: Seq<char>, e: usize, dest: int, l: in
         implies completed_value(x, code, d, store(b, x, d), binary_effect(x, op, d.0[l], d.0[r], store(b, x, d)).unwrap(),
             dest, b.code.len() as int) by {
         assert(code[d.3] == b.code[d.3] && code[d.3 + 1] == b.code[d.3 + 1]);
-        let s = store(b, x, d);
-        let (left, right) = (d.0[l], d.0[r]);
-        if let Some(v) = operate(op, left, right) {
+        let s=store(b,x,d);
+        reflected_heap(b,x,d,s);
+        let (left,right)=(d.0[l],d.0[r]);
+        if let Some(v)=operate(op,left,right) {
             canonical_numeric_pair(x,code,d,s,e,dest as u8,l as u8,r as u8,v);
         } else {
             register_request(x.l,d,code,e,dest as u8,l as u8,r as u8);
@@ -3209,28 +3600,29 @@ proof fn math_operated(a: Gen, b: Gen, op: Seq<char>, e: usize, dest: int, l: in
 
 // The register model first tries its batch of strings. Otherwise it reduces
 // the emitted register window from the right and keeps the resulting heap.
-proof fn execute_concat(x: Ctx, code: Seq<u32>, d: Snapshot, vs: Seq<Value>, s: Store, out: (Value, Store), dest: int)
+proof fn execute_concat(g:Gen,x:Ctx,code:Seq<u32>,d:Snapshot,vs:Seq<Value>,s:Store,out:(Value,Store),dest:int)
     -> (e: Snapshot)
     requires
         0 <= d.3 < code.len(), tag(code[d.3]) == 53, a_of(code[d.3]) == dest, b_of(code[d.3]) == vs.len(),
         0 <= dest && dest + vs.len() <= x.l.regs.len() <= d.0.len(), 2 <= vs.len(),
         forall |j: int| 0 <= j < vs.len() ==> d.0[dest + j] == #[trigger] vs[j],
-        heap(x.l, d) == (Heap { outside: s.outside, log: s.log, id: s.id }), concat_result(x, vs, s) == Some(out),
+        g.top<=dest, reflects(g,x,d,s), concat_result(x,vs,s)==Some(out),
     ensures
-        reaches(x.l, code, d, e), e.3 == d.3 + 1, e.0[dest] == out.0, e.0.len() == d.0.len(),
-        heap(x.l, e) == (Heap { outside: out.1.outside, log: out.1.log, id: out.1.id }), out.1.locals == s.locals,
-        forall |j: int| 0 <= j < dest ==> #[trigger] e.0[j] == d.0[j],
-        vs.len() == 2 ==> completed_value(x, code, d, s, out, dest, d.3 + 1),
+        reaches(x.l,code,d,e), e.3==d.3+1, e.0[dest]==out.0, e.0.len()==d.0.len(),
+        reflects(g,x,e,out.1), frame(x,d,e,dest,0,false),
+        vs.len()==2 ==> completed_value(x,code,d,s,out,dest,d.3+1),
 {
     let w = code[d.3];
     let end = d.3 + 1;
-    let n = x.l.regs.len() as int;
-    if super::super::strings::result(&x.l, vs).is_some() {
+    let n=x.l.regs.len() as int;
+    reflected_heap(g,x,d,s);
+    if super::super::strings::result(&x.l,vs).is_some() {
         super::super::strings::execute_window(&x.l, d.0, vs, w);
         let e = transition(&x.l, d.0, d.1, d.2, d.3, code);
         once(x.l, code, d);
         assert(e.0.skip(n) =~= d.0.skip(n));
-        if vs.len() == 2 {
+        assert(e.0.take(g.top) =~= s.locals);
+        if vs.len()==2 {
             assert(e.0 =~= d.0.update(dest, out.0));
             primitive_completed(x, code, d, out.0, s, dest, end);
         }
@@ -3242,17 +3634,23 @@ proof fn execute_concat(x: Ctx, code: Seq<u32>, d: Snapshot, vs: Seq<Value>, s: 
     }
     assert(d.0.subrange(dest, dest + vs.len()) =~= vs);
     concat_keeps_size(x.l, vs, heap(x.l, d));
-    assert(!asks(x.l, d, code));
-    let e = concat_answered(x.l, d, code);
-    assert(e == after_value(x, d, out, dest, end));
-    assert(world_trace(x.l, e, code, 0) == Some(e));
-    assert(world_trace(x.l, d, code, 1) == Some(e));
-    assert(e.0.skip(n) =~= out.1.outside);
+    assert(!asks(x.l,d,code));
+    let h=store_heap(s);
+    let reply=concat_reduce(x.l,vs,h).unwrap();
+    concat_keeps_registrations(x.l,vs,h,reply);
+    republish_reply(s,reply.1);
+    concat_effect(x,vs,s);
+    let e=concat_answered(x.l,d,code);
+    assert(e==after_value(x,d,out,dest,end));
+    action_projection(g,x,d,s,out,dest,end);
+    assert(frame(x,d,e,dest,0,false));
+    assert(world_trace(x.l,e,code,0)==Some(e));
+    assert(world_trace(x.l,d,code,1)==Some(e));
     e
 }
 
 proof fn concatenated(a: Gen, b: Gen, op: Seq<char>, dest: int, l: int, r: int)
-    requires op == ".."@, emitted(a, b, 53, dest, 2, 0, false), l == dest, r == dest + 1,
+    requires op==".."@, emitted(a,b,53,dest,2,0,false), a.top<=dest, l==dest, r==dest+1,
     ensures operated(a, b, op, dest, l, r),
 {
     words();
@@ -3265,7 +3663,7 @@ proof fn concatenated(a: Gen, b: Gen, op: Seq<char>, dest: int, l: int, r: int)
         assert(w == b.code.last());
         assert forall |j: int| 0 <= j < vs.len() implies d.0[dest + j] == #[trigger] vs[j] by { }
         let s = store(b, x, d);
-        execute_concat(x, code, d, vs, s, binary_effect(x, op, d.0[l], d.0[r], s).unwrap(), dest);
+        execute_concat(b,x,code,d,vs,s,binary_effect(x,op,d.0[l],d.0[r],s).unwrap(),dest);
     }
 }
 
@@ -3343,10 +3741,8 @@ proof fn compare_request_vote(x: Ctx, d: Snapshot, w: u32, op: Seq<char>, l: Val
         args == (if op == ">"@ || op == ">="@ { seq![r, l] } else { seq![l, r] }),
         compare_packet(x.l, d, w) == Some((Request::Compare(comparison_event(op).unwrap()), args)),
         (w & (1u32 << 15) != 0) == ((op == "~="@) != jump),
-        heap(x.l, d) == (Heap { outside: s.outside, log: s.log, id: s.id }),
-    ensures
-        compare_vote(x.l, d, w) == Some((live(out.0) == jump,
-            Heap { outside: out.1.outside, log: out.1.log, id: out.1.id })),
+        heap(x.l,d)==store_heap(s),
+    ensures compare_vote(x.l,d,w)==Some((live(out.0)==jump,store_heap(out.1))),
 {
     words();
     assert(!ready(w, d.0.take(x.l.regs.len() as int), x.l.constants@));
@@ -3360,12 +3756,11 @@ proof fn register_vote(x: Ctx, d: Snapshot, w: u32, op: Seq<char>, l: int, r: in
     requires
         known(op), 0 <= l <= 255, 0 <= r <= 255, l < x.l.regs.len(), r < x.l.regs.len() <= d.0.len(),
         w == branch::relation_word(op, l as u8, r as u8, jump),
-        heap(x.l, d) == (Heap { outside: s.outside, log: s.log, id: s.id }),
+        heap(x.l,d)==store_heap(s),
         binary_effect(x, op, d.0[l], d.0[r], s) == Some(out),
     ensures
         out.0 is Bool, out.1.locals == s.locals, out.1.outside.len() == s.outside.len(),
-        compare_vote(x.l, d, w) == Some((live(out.0) == jump,
-            Heap { outside: out.1.outside, log: out.1.log, id: out.1.id })),
+        compare_vote(x.l,d,w)==Some((live(out.0)==jump,store_heap(out.1))),
 {
     words();
     branch::relation_word_fields(op, l as u8, r as u8, jump);
@@ -3411,7 +3806,7 @@ proof fn sub_table_example(e: Expr, table: Expr, g: Scope, x: Ctx, s: Store, id:
         table is Var, slot(table->Var_0@, g) == Some(0usize), s.locals.len() > 0, s.locals[0] == Value::Table(id),
         super::super::capture::detached(&x.l, 0), h.outside.len() == s.outside.len(),
         ask(Request::Arithmetic(1), seq![Value::Table(id), Value::Int(17)],
-            Heap { outside: s.outside, log: s.log, id: s.id }) == Some((seq![v], h)),
+            store_heap(s)) == Some((seq![v],h)),
     ensures eval(e, g, x, s) == Some((v, Store { locals: s.locals, outside: h.outside, log: h.log, id: h.id })),
 {
     assert(place_of(table, g, x, s) == Some((Ref::Slot(0), s)));
@@ -3419,20 +3814,43 @@ proof fn sub_table_example(e: Expr, table: Expr, g: Scope, x: Ctx, s: Store, id:
     assert(eval(e, g, x, s) == combine("-"@, Value::Table(id), Expr::Int(17), g, x, s));
 }
 
-proof fn applied_meaning(e: Expr, g: Scope)
+proof fn applied_meaning(e:Expr,g:Scope,left:int)
     requires e is Binary, !logical(e->Binary_0@),
-    ensures refines(meaning(e, g), applied(e->Binary_0@, meaning(*e->Binary_1, g), meaning(*e->Binary_2, g))),
+        e->Binary_0@!=".."@ ==> left==operand_index(*e->Binary_1,g),
+        e->Binary_0@==".."@ ==> left<0,
+    ensures refines(meaning(e,g),applied_at(e->Binary_0@,meaning(*e->Binary_1,g),meaning(*e->Binary_2,g),left)),
 {
-    let m = applied(e->Binary_0@, meaning(*e->Binary_1, g), meaning(*e->Binary_2, g));
-    assert forall |x: Ctx, s: Store| (#[trigger] meaning(e, g)(x, s)).is_some() implies m(x, s) == meaning(e, g)(x, s) by {
-        let (v, u) = eval(*e->Binary_1, g, x, s).unwrap();
-        assert(eval(e, g, x, s) == combine(e->Binary_0@, v, *e->Binary_2, g, x, u));
+    let m1=meaning(*e->Binary_1,g);
+    let m2=meaning(*e->Binary_2,g);
+    let op=e->Binary_0@;
+    let m=applied_at(op,m1,m2,left);
+    assert forall |x:Ctx,s:Store| (#[trigger] meaning(e,g)(x,s)).is_some() implies m(x,s)==meaning(e,g)(x,s) by {
+        assert(eval(e,g,x,s).is_some());
+        assert(eval(*e->Binary_1,g,x,s).is_some());
+        let (v,t)=eval(*e->Binary_1,g,x,s).unwrap();
+        assert(eval(e,g,x,s)==combine_operand(op,*e->Binary_1,v,*e->Binary_2,g,x,t));
+        reveal(combine_operand);
+        reveal(combine);
+        assert(eval(*e->Binary_2,g,x,t).is_some());
+        let (w,u)=eval(*e->Binary_2,g,x,t).unwrap();
+        let lhs=if op==".."@ {v} else {operand_read(*e->Binary_1,g,u,v)};
+        assert(lhs==operand_value(u,left,v));
+        assert(eval(e,g,x,s)==binary_effect(x,op,lhs,w,u));
     }
+}
+
+proof fn local_operand(e:Expr,g:Scope)
+    requires bare(e) is Var,
+    ensures operand_slot(e,g)==slot(bare(e)->Var_0@,g),
+    decreases e,
+{
+    if let Expr::Paren(inner)=e { local_operand(*inner,g); }
 }
 
 proof fn local_pair(a: Gen, b: Gen, e: Expr, l: int, r: int, dest: int)
     requires
-        sane(a), e is Binary, !logical(e->Binary_0@), operated(a, b, e->Binary_0@, dest, l, r), 0 <= dest < b.stack,
+        sane(a), e is Binary, !logical(e->Binary_0@), e->Binary_0@!=".."@,
+        operated(a, b, e->Binary_0@, dest, l, r), 0 <= dest < b.stack,
         0 <= l <= usize::MAX, 0 <= r <= usize::MAX,
         bare(*e->Binary_1) is Var, slot(bare(*e->Binary_1)->Var_0@, a.scope) == Some(l as usize),
         bare(*e->Binary_2) is Var, slot(bare(*e->Binary_2)->Var_0@, a.scope) == Some(r as usize),
@@ -3443,21 +3861,25 @@ proof fn local_pair(a: Gen, b: Gen, e: Expr, l: int, r: int, dest: int)
     let start = a.code.len() as int;
     stands_bare(*e->Binary_1);
     stands_bare(*e->Binary_2);
+    local_operand(*e->Binary_1,a.scope);
+    local_operand(*e->Binary_2,a.scope);
     bare_local(a, *e->Binary_1, bare(*e->Binary_1)->Var_0@, l, 0);
     bare_local(a, *e->Binary_2, bare(*e->Binary_2)->Var_0@, r, 0);
     same(a);
     pair(start, a, a, m1, m2, l, r, 255, 255, 255);
     operate_pair(start, a, b, e->Binary_0@, m1, m2, l, r, 255, dest);
-    applied_meaning(e, a.scope);
-    weaken(start, b, applied(e->Binary_0@, m1, m2), meaning(e, a.scope), dest, 255, true);
+    applied_meaning(e,a.scope,l);
+    let model=applied_at(e->Binary_0@,m1,m2,l);
+    weaken(start,b,model,meaning(e,a.scope),dest,255,true);
     if event(e->Binary_0@).is_some() {
-        narrow_tail(start,b,applied(e->Binary_0@,m1,m2),meaning(e,a.scope),dest,b.code.len()-2);
+        narrow_tail(start,b,model,meaning(e,a.scope),dest,b.code.len()-2);
     }
 }
 
 proof fn operand_pair(a: Gen, begin: Gen, first: Gen, second: Gen, b: Gen, e: Expr, l: int, r: int, dest: int, n1: int, n2: int)
     requires
-        grows(a, begin), a.code == begin.code, e is Binary, !logical(e->Binary_0@), grows(begin, first), grows(first, second),
+        grows(a, begin), a.code == begin.code, e is Binary, !logical(e->Binary_0@), e->Binary_0@!=".."@,
+        grows(begin, first), grows(first, second),
         placed(begin, first, *e->Binary_1, l, dest, n1), placed(first, second, *e->Binary_2, r, n1, n2),
         operated(second, b, e->Binary_0@, dest, l, r), a.top <= dest < b.stack,
     ensures grows(a, b), emits(a, b, e, dest, dest, false),
@@ -3470,11 +3892,13 @@ proof fn operand_pair(a: Gen, begin: Gen, first: Gen, second: Gen, b: Gen, e: Ex
     grown(a, second, b);
     pair(start, first, second, m1, m2, l, r, if n1 == dest { 255 } else { dest }, if n2 == n1 { 255 } else { n1 }, dest);
     operate_pair(start, second, b, e->Binary_0@, m1, m2, l, r, dest, dest);
-    applied_meaning(e, a.scope);
-    weaken(start, b, applied(e->Binary_0@, m1, m2), meaning(e, a.scope), dest, dest, true);
-    settle(a, b, e, dest, dest, true);
+    let left=if l<a.top {l} else {-1};
+    applied_meaning(e,a.scope,left);
+    let model=applied_at(e->Binary_0@,m1,m2,left);
+    weaken(start,b,model,meaning(e,a.scope),dest,dest,true);
+    settle(a,b,e,dest,dest,true);
     if event(e->Binary_0@).is_some() {
-        narrow_tail(start,b,applied(e->Binary_0@,m1,m2),meaning(e,a.scope),dest,b.code.len()-2);
+        narrow_tail(start,b,model,meaning(e,a.scope),dest,b.code.len()-2);
     }
 }
 
@@ -3492,13 +3916,15 @@ proof fn pair_binary(a: Gen, first: Gen, second: Gen, b: Gen, e: Expr, l: int, n
     let start = a.code.len() as int;
     grown(a, first, second);
     grown(a, second, b);
-    applied_meaning(e, a.scope);
+    let left=if l<a.top {l} else {-1};
+    applied_meaning(e,a.scope,left);
     pair(start, first, second, m1, m2, l, next, if next == dest { 255 } else { dest }, next, dest);
     operate_pair(start, second, b, e->Binary_0@, m1, m2, l, next, dest, dest);
-    weaken(start, b, applied(e->Binary_0@, m1, m2), meaning(e, a.scope), dest, dest, true);
-    settle(a, b, e, dest, dest, true);
+    let model=applied_at(e->Binary_0@,m1,m2,left);
+    weaken(start,b,model,meaning(e,a.scope),dest,dest,true);
+    settle(a,b,e,dest,dest,true);
     if event(e->Binary_0@).is_some() {
-        narrow_tail(start,b,applied(e->Binary_0@,m1,m2),meaning(e,a.scope),dest,b.code.len()-2);
+        narrow_tail(start,b,model,meaning(e,a.scope),dest,b.code.len()-2);
     }
 }
 
@@ -3585,8 +4011,9 @@ proof fn immediate_action(read: Gen, b: Gen, op: Seq<char>, event_id: usize, fli
         && reg < x.l.regs.len() && f(x, d.0[reg], store(b, x, d)).is_some() implies
         completed_value(x, code, d, store(b, x, d), f(x, d.0[reg], store(b, x, d)).unwrap(), dest, b.code.len() as int) by {
         assert(code[d.3] == b.code[d.3] && code[d.3 + 1] == b.code[d.3 + 1]);
-        let s = store(b, x, d);
-        let (left, right) = if flip { (Value::Int(i), d.0[reg]) } else { (d.0[reg], Value::Int(i)) };
+        let s=store(b,x,d);
+        reflected_heap(b,x,d,s);
+        let (left,right)=if flip {(Value::Int(i),d.0[reg])} else {(d.0[reg],Value::Int(i))};
         if let Some(v) = operate(op, left, right) {
             let regs = d.0.take(x.l.regs.len() as int);
             lowering::immediate_math(w, event_id, flip, i, dest as u8, reg as u8, read.code, regs, x.l.constants@, code, d.3);
@@ -3880,8 +4307,9 @@ proof fn read_binding(x: Ctx, code: Seq<u32>, d: Snapshot, dest: usize, at: Addr
     -> (f: Snapshot)
     requires
         0 <= d.3 < code.len(), x.l.regs.len() <= d.0.len(), read_ref(x, Ref::Field(at), s) == Some(out),
-        heap(x.l, d) == store_heap(s), 11 <= tag(code[d.3]) <= 14 || tag(code[d.3]) == 20,
-        lindex_within(x.l, dest as int), copy ==> lindex_within(x.l, dest as int + 1),
+        heap(x.l,d)==store_heap(s), super::super::capture::open_below(s.log,s.locals.len() as int),
+        11<=tag(code[d.3])<=14 || tag(code[d.3])==20,
+        lindex_within(x.l,dest as int), copy ==> lindex_within(x.l,dest as int+1),
         match bind::decode_spec(code[d.3]) {
             bind::Action::Load(a, base, key, c) => a == dest && c == copy && bind::valid(&x.l, d.0, bind::decode_spec(code[d.3]))
                 && bind::read(&x.l, d.0, base) == Value::Table(at.table) && bind::read(&x.l, d.0, key) == at.key,
@@ -3889,22 +4317,32 @@ proof fn read_binding(x: Ctx, code: Seq<u32>, d: Snapshot, dest: usize, at: Addr
         },
     ensures
         reaches(x.l, code, d, f), f.3 == d.3 + 1, f.0.len() == d.0.len(),
-        f.0.take(x.l.regs.len() as int) == index_registers(x.l, d.0.take(x.l.regs.len() as int), dest, copy,
-            Value::Table(at.table), out.0),
-        heap(x.l, f) == store_heap(out.1), out.1.locals == s.locals,
+        f.0.take(x.l.regs.len() as int)==index_registers(x.l,reply_regs(x.l,d,store_heap(out.1)),dest,copy,
+            Value::Table(at.table),out.0),
+        f.0.skip(x.l.regs.len() as int)==out.1.outside, f.1==out.1.log, f.2==out.1.id,
+        expression_effect(s,out.1),
+        super::super::capture::open_slots(out.1.log)==super::super::capture::open_slots(s.log),
 {
-    let w = code[d.3];
-    let n = x.l.regs.len() as int;
-    let regs = index_registers(x.l, d.0.take(n), dest, copy, Value::Table(at.table), out.0);
-    let f: Snapshot = (regs + out.1.outside, out.1.log, out.1.id, d.3 + 1);
-    if needs_field(Request::Index, at, store_heap(s)) {
-        assert(indexed_answer(x.l, d, code) == Some(f));
+    let w=code[d.3];
+    let n=x.l.regs.len() as int;
+    let h=store_heap(out.1);
+    let regs=index_registers(x.l,reply_regs(x.l,d,h),dest,copy,Value::Table(at.table),out.0);
+    let f:Snapshot=(regs+out.1.outside,out.1.log,out.1.id,d.3+1);
+    read_effect(x,Ref::Field(at),s);
+    super::super::capture::refresh_length(d.0.take(n),h.open);
+    if needs_field(Request::Index,at,store_heap(s)) {
+        let (_,reply)=ask(Request::Index,seq![Value::Table(at.table),at.key],store_heap(s)).unwrap();
+        republish_reply(s,reply);
+        assert(indexed_answer(x.l,d,code)==Some(f));
         assert(world_trace(x.l, f, code, 0) == Some(f));
         assert(world_trace(x.l, d, code, 1) == Some(f));
     } else {
         assert(!super::super::numeric::supported(w)) by { reveal(super::super::numeric::supported); }
         once(x.l, code, d);
-        let raw = transition(&x.l, d.0, d.1, d.2, d.3, code);
+        let raw=transition(&x.l,d.0,d.1,d.2,d.3,code);
+        let slots=super::super::capture::open_slots(d.1);
+        super::super::capture::refresh_published(slots,d.0);
+        super::super::capture::refresh_prefix(d.0,h.open,n);
         assert(raw.0 =~= f.0);
         assert(raw == f);
     }
@@ -3959,9 +4397,9 @@ pub(crate) closed spec fn decides(g: Gen, x: Ctx, code: Seq<u32>, c: Snapshot, o
                                   jump: bool) -> bool {
     let w = g.code.last();
     let vote = compare_vote(x.l, d, w);
-    &&& reaches(x.l, code, c, d) && d.3 == g.code.len() - 1 && frame(x, c.0, d.0, lo, 0, false)
+    &&& reaches(x.l, code, c, d) && d.3 == g.code.len() - 1 && frame(x,c,d, lo, 0, false)
     &&& vote.is_some() && out.0 == Value::Bool(vote.unwrap().0 == jump)
-    &&& vote.unwrap().1 == (Heap { outside: out.1.outside, log: out.1.log, id: out.1.id })
+    &&& vote.unwrap().1 == store_heap(out.1)
     &&& out.1.locals == c.0.take(g.top)
 }
 
@@ -4065,12 +4503,9 @@ proof fn float_vote(x:Ctx,d:Snapshot,w:u32,op:Seq<char>,r:int,k:Constant,jump:bo
 proof fn literal_vote(x: Ctx, d: Snapshot, w: u32, g: Gen, op: Seq<char>, r: int, i: i64, jump: bool, s: Store, out: (Value, Store))
     requires
         known(op), against_literal(w, g, op, r, i, jump), serves(x, g), 0 <= r < x.l.regs.len() <= d.0.len(),
-        heap(x.l, d) == (Heap { outside: s.outside, log: s.log, id: s.id }),
+        heap(x.l,d)==store_heap(s),
         compared_with(op, Value::Int(i))(x, d.0[r], s) == Some(out),
-    ensures
-        out.0 is Bool,
-        compare_vote(x.l, d, w) == Some((live(out.0) == jump,
-            Heap { outside: out.1.outside, log: out.1.log, id: out.1.id })),
+    ensures out.0 is Bool, compare_vote(x.l,d,w)==Some((live(out.0)==jump,store_heap(out.1))),
 {
     words();
     let v = d.0[r];
@@ -4221,57 +4656,129 @@ proof fn materialized(a: Gen, t: Gen, b: Gen, e: Expr, dest: int)
     }
 }
 
-#[verifier::spinoff_prover]
-proof fn binary_keeps_frame(x:Ctx,op:Seq<char>,left:Value,right:Value,s:Store)
-    ensures binary_effect(x,op,left,right,s).is_some() ==> ({
-        let t=binary_effect(x,op,left,right,s).unwrap().1;
-        t.locals==s.locals && registrations(t)==registrations(s)
-    }),
+proof fn effect_trans(s:Store,t:Store,u:Store)
+    requires expression_effect(s,t), expression_effect(t,u),
+    ensures expression_effect(s,u),
 {
-    if op==".."@ {
-        let vs=seq![left,right];
-        let h=store_heap(s);
-        if let Some(reply)=concat_reduce(x.l,vs,h) { concat_keeps_registrations(x.l,vs,h,reply); }
+    let open=super::super::capture::open_slots(u.log);
+    assert forall |i:int| 0<=i<s.locals.len() && !open.contains(i)
+        implies #[trigger] u.locals[i]==s.locals[i] by {
+        assert(!super::super::capture::open_slots(t.log).contains(i));
+        assert(u.locals[i]==t.locals[i]);
     }
 }
 
-// Calls can change the heap but cannot write this frame's locals.
+proof fn request_effect(x:Ctx,req:Request,args:Seq<Value>,s:Store)
+    ensures request_value(x,req,args,s).is_some() ==> ({
+        let t=request_value(x,req,args,s).unwrap().1;
+        &&& expression_effect(s,t)
+        &&& super::super::capture::open_slots(t.log)==super::super::capture::open_slots(s.log)
+    }),
+{
+    if let Some((_,h))=ask(req,args,store_heap(s)) { reply_keeps_locals(s,h); }
+}
+
+proof fn read_effect(x:Ctx,r:Ref,s:Store)
+    ensures read_ref(x,r,s).is_some() ==> ({
+        let t=read_ref(x,r,s).unwrap().1;
+        &&& expression_effect(s,t)
+        &&& super::super::capture::open_slots(t.log)==super::super::capture::open_slots(s.log)
+    }),
+{
+    if let Ref::Field(at)=r {
+        request_effect(x,Request::Index,seq![Value::Table(at.table),at.key],s);
+    }
+}
+
+proof fn concat_effect(x:Ctx,vs:Seq<Value>,s:Store)
+    ensures concat_result(x,vs,s).is_some() ==> expression_effect(s,concat_result(x,vs,s).unwrap().1),
+{
+    let h=store_heap(s);
+    if let Some(reply)=concat_reduce(x.l,vs,h) {
+        concat_keeps_registrations(x.l,vs,h,reply);
+        reply_keeps_locals(s,reply.1);
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn binary_keeps_locals(x:Ctx,op:Seq<char>,a:Value,b:Value,s:Store)
+    ensures binary_effect(x,op,a,b,s).is_some() ==> expression_effect(s,binary_effect(x,op,a,b,s).unwrap().1),
+{
+    if op==".."@ { concat_effect(x,seq![a,b],s); }
+    else if let Some(e)=event(op) { request_effect(x,Request::Arithmetic((e-6) as usize),seq![a,b],s); }
+    else if let Some(e)=comparison_event(op) {
+        let args=if op==">"@ || op==">="@ { seq![b,a] } else { seq![a,b] };
+        request_effect(x,Request::Compare(e),args,s);
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn operand_effect(op:Seq<char>,left:Expr,v:Value,right:Expr,g:Scope,x:Ctx,s:Store)
+    requires eval(right,g,x,s).is_some() ==> expression_effect(s,eval(right,g,x,s).unwrap().1),
+    ensures combine_operand(op,left,v,right,g,x,s).is_some() ==>
+        expression_effect(s,combine_operand(op,left,v,right,g,x,s).unwrap().1),
+{
+    if let Some((_,after))=combine_operand(op,left,v,right,g,x,s) {
+        reveal(combine);
+        if logical(op) && live(v)==(op=="or"@) { assert(after==s); }
+        else {
+            let (w,t)=eval(right,g,x,s).unwrap();
+            if logical(op) { assert(after==t); }
+            else {
+                let lhs=if op==".."@ {v} else {operand_read(left,g,t,v)};
+                binary_keeps_locals(x,op,lhs,w,t);
+                assert(binary_effect(x,op,lhs,w,t).unwrap().1==after);
+                effect_trans(s,t,after);
+            }
+        }
+    }
+}
+
 #[verifier::spinoff_prover]
 proof fn eval_locals(e: Expr, g: Scope, x: Ctx, s: Store)
-    ensures eval(e, g, x, s).is_some() ==> eval(e, g, x, s).unwrap().1.locals == s.locals
-        && registrations(eval(e,g,x,s).unwrap().1) == registrations(s),
-    decreases e, 1int,
+    ensures eval(e,g,x,s).is_some() ==> expression_effect(s,eval(e,g,x,s).unwrap().1),
+    decreases e,1int,
 {
-    hide(binary_effect);
     reveal(combine);
-    let preserved = eval(e,g,x,s).is_some() ==> eval(e,g,x,s).unwrap().1.locals == s.locals
-        && registrations(eval(e,g,x,s).unwrap().1) == registrations(s);
+    let preserved=eval(e,g,x,s).is_some() ==> expression_effect(s,eval(e,g,x,s).unwrap().1);
     match e {
-        Expr::Table(fields) => if let Some(dest)=g.table_slot {
-            table_lowering::table_keeps_locals(fields@,dest,Scope { table_slot:None,..g },x,s);
+        Expr::Table(fields) => {
+            if let Some(dest)=g.table_slot {
+                table_lowering::table_keeps_locals(fields@,dest,Scope {table_slot:None,..g},x,s);
+            }
+            assert(preserved);
         },
         Expr::Paren(inner) => { eval_locals(*inner, g, x, s); assert(preserved); },
-        Expr::Unary(_, inner) => { eval_locals(*inner, g, x, s); assert(preserved); },
+        Expr::Unary(op,inner) => {
+            eval_locals(*inner,g,x,s);
+            if let Some((v,t))=eval(*inner,g,x,s) {
+                request_effect(x,Request::Unary(unary_code(op@)),seq![v,v],t);
+            }
+            assert(preserved);
+        },
         Expr::Var(_) => {
-            assert(place_of(e, g, x, s).is_some() ==> place_of(e, g, x, s).unwrap().1.locals == s.locals);
+            if let Some((r,t))=place_of(e,g,x,s) { read_effect(x,r,t); }
+            assert(preserved);
         },
         Expr::Index(table, key) => {
-            if hidden(*table,g) || pending(*table,*key,g,x) {
+            if hidden(*table,g) || captured_receiver(*table,g,x).is_some() {
                 eval_locals(*key,g,x,s);
             } else {
                 eval_locals(*table,g,x,s);
                 if let Some((_,t))=eval(*table,g,x,s) { eval_locals(*key,g,x,t); }
             }
-            assert(place_of(e,g,x,s).is_some() ==> place_of(e,g,x,s).unwrap().1.locals==s.locals);
-        },
-        Expr::Binary(op, left, right, _) => {
-            eval_locals(*left, g, x, s);
-            if let Some((v, t)) = eval(*left, g, x, s) {
-                eval_locals(*right, g, x, t);
-                if let Some((r,u))=eval(*right,g,x,t) { binary_keeps_frame(x,op@,v,r,u); }
-                assert(eval(e, g, x, s) == combine(op@, v, *right, g, x, t));
-            }
+            if let Some((r,t))=place_of(e,g,x,s) { read_effect(x,r,t); }
             assert(preserved);
+        },
+        Expr::Binary(op,left,right,_) => {
+            if let Some((_,u))=eval(e,g,x,s) {
+                eval_locals(*left,g,x,s);
+                let (v,t)=eval(*left,g,x,s).unwrap();
+                eval_locals(*right,g,x,t);
+                operand_effect(op@,*left,v,*right,g,x,t);
+                assert(eval(e,g,x,s)==combine_operand(op@,*left,v,*right,g,x,t));
+                effect_trans(s,t,u);
+            }
         },
         Expr::Chain(first, steps) => {
             eval_locals(*first, g, x, s);
@@ -4281,17 +4788,15 @@ proof fn eval_locals(e: Expr, g: Scope, x: Ctx, s: Store)
         Expr::Concat(parts) => {
             evals_locals(parts@, g, x, s);
             if let Some((vs,t)) = evals(parts@,g,x,s) {
-                let h = store_heap(t);
-                if let Some(reply) = concat_reduce(x.l,vs,h) {
-                    concat_keeps_registrations(x.l,vs,h,reply);
-                }
+                concat_effect(x,vs,t);
             }
             assert(eval(e, g, x, s) == concatenate(parts@, g, x, s));
             assert(preserved);
         },
         Expr::Call(..) | Expr::Method(..) => {
             reveal(requested);
-            call_window_locals(e, g, x, s);
+            call_window_locals(e,g,x,s);
+            if let Some((args,t))=call_window(e,g,x,s) { request_effect(x,Request::Call(1),args,t); }
             assert(preserved);
         },
         _ => { assert(preserved); },
@@ -4299,8 +4804,7 @@ proof fn eval_locals(e: Expr, g: Scope, x: Ctx, s: Store)
 }
 
 proof fn call_window_locals(e: Expr, g: Scope, x: Ctx, s: Store)
-    ensures call_window(e, g, x, s).is_some() ==> call_window(e, g, x, s).unwrap().1.locals == s.locals
-        && registrations(call_window(e,g,x,s).unwrap().1) == registrations(s),
+    ensures call_window(e,g,x,s).is_some() ==> expression_effect(s,call_window(e,g,x,s).unwrap().1),
     decreases e, 0int,
 {
     match e {
@@ -4312,7 +4816,8 @@ proof fn call_window_locals(e: Expr, g: Scope, x: Ctx, s: Store)
             eval_locals(*first, g, x, s);
             if let Some((v, t)) = eval(*first, g, x, s) {
                 if let Some(r) = field(v, text(x.l, vstd::utf8::encode_utf8(name@))) {
-                    if let Some((_, u)) = read_ref(x, r, t) { args_locals(args@, g, x, u); }
+                    read_effect(x,r,t);
+                    if let Some((_,u))=read_ref(x,r,t) { args_locals(args@,g,x,u); }
                 }
             }
         },
@@ -4320,23 +4825,33 @@ proof fn call_window_locals(e: Expr, g: Scope, x: Ctx, s: Store)
     }
 }
 
-proof fn args_locals(es: Seq<Expr>, g: Scope, x: Ctx, s: Store)
-    ensures argument_values(es, g, x, s).is_some() ==> argument_values(es, g, x, s).unwrap().1.locals == s.locals
-        && registrations(argument_values(es,g,x,s).unwrap().1) == registrations(s),
+proof fn eval_all_locals(e:Expr,g:Scope,x:Ctx,s:Store)
+    ensures eval_all(e,g,x,s).is_some() ==> expression_effect(s,eval_all(e,g,x,s).unwrap().1),
+    decreases e,2int,
+{
+    if !(e is Vararg) {
+        call_window_locals(e,g,x,s);
+        if let Some((args,t))=call_window(e,g,x,s) {
+            if let Some((_,h))=ask(Request::CallAll,args,store_heap(t)) { reply_keeps_locals(t,h); }
+        }
+    }
+}
+
+proof fn args_locals(es:Seq<Expr>,g:Scope,x:Ctx,s:Store)
+    ensures argument_values(es,g,x,s).is_some() ==> expression_effect(s,argument_values(es,g,x,s).unwrap().1),
     decreases es, 4int,
 {
     if es.len() > 0 && statement::opens(es[es.len() - 1]) {
         evals_locals(es.drop_last(), g, x, s);
         if let Some((_, t)) = evals(es.drop_last(), g, x, s) {
             assert(es.last() == es[es.len() - 1]);
-            call_window_locals(es.last(), g, x, t);
+            eval_all_locals(es.last(),g,x,t);
         }
-    } else { evals_locals(es, g, x, s); }
+    } else { evals_locals(es,g,x,s); }
 }
 
 proof fn apply_locals(steps: Seq<(&'static str, Expr)>, v: Value, g: Scope, x: Ctx, s: Store)
-    ensures apply(steps, v, g, x, s).is_some() ==> apply(steps, v, g, x, s).unwrap().1.locals == s.locals
-        && registrations(apply(steps,v,g,x,s).unwrap().1) == registrations(s),
+    ensures apply(steps,v,g,x,s).is_some() ==> expression_effect(s,apply(steps,v,g,x,s).unwrap().1),
     decreases steps, 3int,
 {
     if steps.len() > 0 {
@@ -4345,10 +4860,7 @@ proof fn apply_locals(steps: Seq<(&'static str, Expr)>, v: Value, g: Scope, x: C
         if let Some((w, t)) = apply(steps.drop_last(), v, g, x, s) {
             eval_locals(steps.last().1, g, x, t);
             if let Some((right,u)) = eval(steps.last().1,g,x,t) {
-                let vs = seq![w,right];
-                if let Some(reply) = concat_reduce(x.l,vs,store_heap(u)) {
-                    concat_keeps_registrations(x.l,vs,store_heap(u),reply);
-                }
+                binary_keeps_locals(x,steps.last().0@,w,right,u);
             }
             assert(apply(steps, v, g, x, s) == combine(steps.last().0@, w, steps.last().1, g, x, t));
         }
@@ -4356,8 +4868,7 @@ proof fn apply_locals(steps: Seq<(&'static str, Expr)>, v: Value, g: Scope, x: C
 }
 
 proof fn evals_locals(es: Seq<Expr>, g: Scope, x: Ctx, s: Store)
-    ensures evals(es, g, x, s).is_some() ==> evals(es, g, x, s).unwrap().1.locals == s.locals
-        && registrations(evals(es,g,x,s).unwrap().1) == registrations(s),
+    ensures evals(es,g,x,s).is_some() ==> expression_effect(s,evals(es,g,x,s).unwrap().1),
     decreases es, 3int,
 {
     if es.len() > 0 {
@@ -4383,8 +4894,10 @@ proof fn pure(e: Expr, g: Scope, x: Ctx, s: Store)
         Expr::Binary(op, left, right, _) => {
             pure(*left, g, x, s);
             pure(*right, g, x, s);
-            if let Some((v, _)) = eval(*left, g, x, s) {
-                assert(eval(e, g, x, s) == combine(op@, v, *right, g, x, s));
+            if logical(op@) {
+                if let Some((v,_))=eval(*left,g,x,s) {
+                    assert(eval(e,g,x,s)==combine(op@,v,*right,g,x,s));
+                }
             }
         },
         Expr::Chain(first, steps) => {
@@ -4483,14 +4996,16 @@ pub(crate) closed spec fn settled(p: Place, next: int) -> bool {
 
 pub(crate) closed spec fn homed(p: Place, top: int) -> bool { match p { Place::Local(r) => r < top, _ => true } }
 
-// The store s, as a state d reached from c holds it. The locals are those of
-// c, and the rest of the frame is not part of a store.
-pub(crate) closed spec fn reflects(g: Gen, x: Ctx, c: Snapshot, d: Snapshot, s: Store) -> bool {
-    s.locals == c.0.take(g.top) && s.outside == d.0.skip(x.l.regs.len() as int) && s.log == d.1 && s.id == d.2
+// Compare the live source locals to the reached registers, not the entry
+// registers. The open-cell view is a projection of the same live prefix.
+pub(crate) closed spec fn reflects(g:Gen,x:Ctx,d:Snapshot,s:Store) -> bool {
+    &&& g.top<=x.l.regs.len()<=d.0.len() && s.locals.len()==g.top
+    &&& super::super::capture::open_below(d.1,g.top as int)
+    &&& store(g,x,d)==s
 }
 
 pub(crate) closed spec fn moved(x: Ctx, code: Seq<u32>, c: Snapshot, d: Snapshot, pc: int, lo: int) -> bool {
-    reaches(x.l, code, c, d) && d.3 == pc && frame(x, c.0, d.0, lo, 0, false)
+    reaches(x.l, code, c, d) && d.3 == pc && frame(x,c,d, lo, 0, false)
 }
 
 // The words find the place without storing or loading through it. The
@@ -4501,7 +5016,7 @@ pub(crate) closed spec fn locates(start: int, g: Gen, n: N, p: Place, lo: int) -
             None => true,
             Some((r, s)) => (match p { Place::Local(reg) => reg < g.top, _ => true })
                 && exists |d: Snapshot| #[trigger] moved(x, code, c, d, g.code.len() as int, lo) && denotes(x, d.0, p, r)
-                    && reflects(g, x, c, d, s),
+                    && reflects(g,x,d, s),
         }
 }
 
@@ -4545,6 +5060,7 @@ pub(crate) closed spec fn field_place(a: Gen, b: Gen, source: TableSource, k: in
             && (field(source_value(source,x,d.0),constant_value(a.constants[k],x.l)).is_some()
                 ==> denotes(x,e.0,p,field(source_value(source,x,d.0),constant_value(a.constants[k],x.l)).unwrap()))
             && heap(x.l, e) == heap(x.l, d)
+            && (b.top<=lo ==> store(b,x,e)==store(b,x,d))
 }
 
 proof fn stayed(x: Ctx, code: Seq<u32>, c: Snapshot, lo: int)
@@ -4568,7 +5084,8 @@ proof fn direct_field(a: Gen, source: TableSource, k: int, p: Place, lo: int)
             && place_pair(x,e.0,p)==Some((source_value(source,x,d.0),constant_value(a.constants[k],x.l)))
             && (field(source_value(source,x,d.0),constant_value(a.constants[k],x.l)).is_some()
                 ==> denotes(x,e.0,p,field(source_value(source,x,d.0),constant_value(a.constants[k],x.l)).unwrap()))
-            && heap(x.l, e) == heap(x.l, d) by {
+            && heap(x.l, e) == heap(x.l, d)
+            && (a.top<=lo ==> store(a,x,e)==store(a,x,d)) by {
         stayed(x, code, d, lo);
         assert(x.l.constants@[k] == constant_value(a.constants[k], x.l));
     }
@@ -4589,7 +5106,7 @@ proof fn load_step(a: Gen, b: Gen, x: Ctx, code: Seq<u32>, d: Snapshot, dest: in
 proof fn indirect_field(a: Gen, load: Gen, mid: Gen, b: Gen, source: TableSource, k: int, table: int, key: int, lo: int)
     requires
         sane(a), 0 <= k < a.constants.len(), a.constants[k] is Bytes, extended(load, mid), index_load(mid, b, key, k),
-        key < mid.stack, 0 <= table <= usize::MAX, 0 <= lo,
+        key < mid.stack, 0 <= table <= usize::MAX, a.top <= lo,
         match source {
             TableSource::Register(r) => load == a && table == r && key == lo,
             TableSource::Upvalue(id) => table == lo && key == lo + 1 && 0 <= lo < load.stack && exists |r: Gen|
@@ -4610,10 +5127,11 @@ proof fn indirect_field(a: Gen, load: Gen, mid: Gen, b: Gen, source: TableSource
             && place_pair(x,e.0,p)==Some((source_value(source,x,d.0),constant_value(a.constants[k],x.l)))
             && (field(source_value(source,x,d.0),constant_value(a.constants[k],x.l)).is_some()
                 ==> denotes(x,e.0,p,field(source_value(source,x,d.0),constant_value(a.constants[k],x.l)).unwrap()))
-            && heap(x.l, e) == heap(x.l, d) by {
+            && heap(x.l, e) == heap(x.l, d)
+            && (b.top<=lo ==> store(b,x,e)==store(b,x,d)) by {
         let v = constant_value(a.constants[k], x.l);
         let tv = source_value(source, x, d.0);
-        if let TableSource::Upvalue(id) = source {
+        let e = if let TableSource::Upvalue(id) = source {
             assert(b.code[d.3] == mid.code[d.3] && mid.code[d.3] == load.code[d.3]);
             assert(code[d.3] == b.code[d.3]);
             upvalue_step(b, x, code, d, lo, id as int);
@@ -4621,15 +5139,18 @@ proof fn indirect_field(a: Gen, load: Gen, mid: Gen, b: Gen, source: TableSource
             assert(starts(mid.code.len() as int, b, x, code, f));
             load_step(mid, b, x, code, f, key, k);
             let e: Snapshot = (f.0.update(key, v), d.1, d.2, b.code.len() as int);
-            join(x.l, code, d, f, e);
-            assert(e.0.skip(x.l.regs.len() as int) =~= d.0.skip(x.l.regs.len() as int));
-            assert(moved(x, code, d, e, b.code.len() as int, lo));
+            join(x.l,code,d,f,e);
+            e
         } else {
-            load_step(mid, b, x, code, d, key, k);
-            let e: Snapshot = (d.0.update(key, v), d.1, d.2, b.code.len() as int);
-            assert(e.0.skip(x.l.regs.len() as int) =~= d.0.skip(x.l.regs.len() as int));
-            assert(moved(x, code, d, e, b.code.len() as int, lo));
-        }
+            load_step(mid,b,x,code,d,key,k);
+            (d.0.update(key,v),d.1,d.2,b.code.len() as int)
+        };
+        assert(e.0.skip(x.l.regs.len() as int) =~= d.0.skip(x.l.regs.len() as int));
+        assert(e.0.take(b.top) =~= d.0.take(b.top));
+        assert(reflects(b,x,e,store(b,x,d)) && reflects(b,x,d,store(b,x,d)));
+        reflected_heap(b,x,e,store(b,x,d));
+        reflected_heap(b,x,d,store(b,x,d));
+        assert(moved(x,code,d,e,b.code.len() as int,lo));
     }
 }
 
@@ -4641,7 +5162,7 @@ proof fn local_place(g: Gen, e: Expr, reg: int, lo: int)
     slot_below(g, e->Var_0@);
     assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(g.code.len() as int, g, x, code, c) implies
         exists |d: Snapshot| #[trigger] moved(x, code, c, d, g.code.len() as int, lo) && denotes(x, d.0, Place::Local(reg as usize), Ref::Slot(reg))
-            && reflects(g, x, c, d, target(e, g.scope)(x, store(g, x, c)).unwrap().1) by {
+            && reflects(g,x,d, target(e, g.scope)(x, store(g, x, c)).unwrap().1) by {
         stayed(x, code, c, lo);
     }
 }
@@ -4655,7 +5176,7 @@ proof fn upvalue_place(a: Gen, b: Gen, e: Expr, id: int, lo: int)
         target(e, a.scope)(x, store(b, x, c)).unwrap().1 == store(b, x, c)
         && exists |d: Snapshot| #[trigger] moved(x, code, c, d, b.code.len() as int, lo)
             && denotes(x, d.0, Place::Upvalue(id as usize), target(e, a.scope)(x, store(b, x, c)).unwrap().0)
-            && reflects(b, x, c, d, target(e, a.scope)(x, store(b, x, c)).unwrap().1) by {
+            && reflects(b,x,d, target(e, a.scope)(x, store(b, x, c)).unwrap().1) by {
         served(x, b, e->Var_0@, id);
         stayed(x, code, c, lo);
     }
@@ -4691,7 +5212,7 @@ proof fn global_field(a: Gen, mid: Gen, b: Gen, source: TableSource, name: Seq<c
         named(name, a.scope)(x, store(b, x, c)).unwrap().1 == store(b, x, c)
         && exists |d: Snapshot| #[trigger] moved(x, code, c, d, b.code.len() as int, lo)
             && denotes(x, d.0, p, named(name, a.scope)(x, store(b, x, c)).unwrap().0)
-            && reflects(b, x, c, d, named(name, a.scope)(x, store(b, x, c)).unwrap().1) by {
+            && reflects(b,x,d, named(name, a.scope)(x, store(b, x, c)).unwrap().1) by {
         let s = store(b, x, c);
         if let TableSource::Upvalue(id) = source {
             served(x, b, "_ENV"@, id as int);
@@ -4740,10 +5261,11 @@ proof fn load_place(g: Gen, x: Ctx, code: Seq<u32>, d: Snapshot, p: Place, r: Re
         forall |i: int| 0 <= i < x.l.up.len() ==> x.l.regs.len() <= #[trigger] x.l.up@[i] < d.0.len(),
         loads(code[d.3], p, dest), denotes(x, d.0, p, r),
         match p { Place::Local(reg) => reg < g.top <= x.l.regs.len(), _ => true },
-        store(g, x, d) == s, read_ref(x, r, s) == Some(out),
-    ensures completed_value(x, code, d, s, out, dest, d.3 + 1),
+        reflects(g,x,d,s), read_ref(x,r,s)==Some(out),
+    ensures completed_value(x,code,d,s,out,dest,d.3+1),
 {
-    let w = code[d.3];
+    let w=code[d.3];
+    reflected_heap(g,x,d,s);
     match p {
         Place::Local(reg) => {
             assert(r == Ref::Slot(reg as int) && s.locals == d.0.take(g.top));
@@ -4801,7 +5323,7 @@ proof fn loaded_place(a: Gen, begin: Gen, located: Gen, b: Gen, e: Expr, p: Plac
         let s=store(a,x,c);
         let (r,u)=target(e,a.scope)(x,s).unwrap();
         let d=choose |d:Snapshot| #[trigger] moved(x,probe,c,d,at,dest) && denotes(x,d.0,p,r)
-            && reflects(located,x,c,d,u);
+            && reflects(located,x,d,u);
         assert(code[at]==b.code.last());
         retarget::lift_probe(x.l,code,c,at,d);
     }
@@ -4813,7 +5335,7 @@ proof fn loaded_place(a: Gen, begin: Gen, located: Gen, b: Gen, e: Expr, p: Plac
         let (r, u) = target(e, a.scope)(x, s).unwrap();
         assert(eval(e, a.scope, x, s) == read_ref(x, r, u));
         let d = choose |d: Snapshot| #[trigger] moved(x, code, c, d, located.code.len() as int, dest) && denotes(x, d.0, p, r)
-            && reflects(located, x, c, d, u);
+            && reflects(located,x,d, u);
         assert(code[d.3] == b.code[d.3]);
         assert(d.0.take(b.top) =~= c.0.take(b.top));
         assert(store(b, x, d) == u);
@@ -4832,10 +5354,8 @@ proof fn moved_on(x: Ctx, code: Seq<u32>, c: Snapshot, d: Snapshot, e: Snapshot,
     requires moved(x, code, c, d, at, lo1), moved(x, code, d, e, pc, lo2), lo <= lo1, lo <= lo2,
     ensures moved(x, code, c, e, pc, lo),
 {
-    join(x.l, code, c, d, e);
-    assert forall |i: int| 0 <= i < c.0.len() && i < lo && i < x.l.regs.len() implies #[trigger] e.0[i] == c.0[i] by {
-        assert(d.0[i] == c.0[i]);
-    }
+    join(x.l,code,c,d,e);
+    compose_frame(x,c,d,e,lo1,lo2,lo);
 }
 
 // Table and key are both values before the lookup. The key may change the
@@ -4856,28 +5376,32 @@ proof fn pure_not_key(e:Expr,b:bool)
 
 proof fn index_target(e: Expr, key: Expr, g: Scope, x: Ctx, s: Store)
     requires e is Index, stands_for(key, *e->Index_1), target(e, g)(x, s).is_some(),
-        pending(*e->Index_0,*e->Index_1,g,x) ==> pure_key(key),
+        captured_receiver(*e->Index_0,g,x).is_some() ==> pure_key(key),
     ensures
-        eval(*e->Index_0, g, x, s).is_some(),
+        eval(*e->Index_0,g,x,s).is_some(),
         ({
-            let (v, t) = eval(*e->Index_0, g, x, s).unwrap();
-            &&& eval(key, g, x, t).is_some()
-            &&& field(v, eval(key, g, x, t).unwrap().0).is_some()
-            &&& stable_receiver(*e->Index_0, g, x, t, eval(key, g, x, t).unwrap().1)
-            &&& target(e, g)(x, s).unwrap()
-                == (field(v, eval(key, g, x, t).unwrap().0).unwrap(), eval(key, g, x, t).unwrap().1)
+            let table=*e->Index_0;
+            let (v,t)=eval(table,g,x,s).unwrap();
+            let out=eval(key,g,x,t);
+            let r=field(operand_read(table,g,out.unwrap().1,v),out.unwrap().0);
+            &&& out.is_some() && r.is_some()
+            &&& target(e,g)(x,s)==Some((r.unwrap(),out.unwrap().1))
         }),
 {
-    assert(place_of(e, g, x, s).is_some());
-    if pending(*e->Index_0,*e->Index_1,g,x) {
+    let table=*e->Index_0;
+    assert(place_of(e,g,x,s).is_some());
+    if let Some(id)=captured_receiver(table,g,x) {
+        let at=x.l.up@[id]-x.l.regs.len();
+        assert(table is Var && slot(table->Var_0@,g).is_none());
+        local_operand(table,g);
         assert(eval(*e->Index_1,g,x,s).is_some());
         assert(eval(key,g,x,s)==eval(*e->Index_1,g,x,s));
-        assert(eval(key,g,x,s).unwrap().1==s);
-        pure(*e->Index_0,g,x,s);
-        assert(eval(*e->Index_0,g,x,s).unwrap().1==s);
+        assert(pure_key(key) && eval(key,g,x,s).unwrap().1==s);
+        assert(place_of(table,g,x,s)==Some((Ref::Outside(at),s)));
+        assert(eval(table,g,x,s)==Some((s.outside[at],s)));
     }
-    let (v, t) = eval(*e->Index_0, g, x, s).unwrap();
-    assert(eval(*e->Index_1, g, x, t).is_some());
+    let (v,t)=eval(table,g,x,s).unwrap();
+    assert(eval(*e->Index_1,g,x,t).is_some());
 }
 
 proof fn target_after_key(e:Expr,key:Expr,g:Scope,x:Ctx,s:Store,id:int)
@@ -4891,18 +5415,9 @@ proof fn target_after_key(e:Expr,key:Expr,g:Scope,x:Ctx,s:Store,id:int)
         &&& target(e,g)(x,s)==Some((field(out.unwrap().1.outside[at],out.unwrap().0).unwrap(),out.unwrap().1))
     }),
 {
-    let table=*e->Index_0;
-    let at=x.l.up@[id]-x.l.regs.len();
-    assert(table is Var);
-    if pending(table,*e->Index_1,g,x) {
-        let (k,u)=eval(*e->Index_1,g,x,s).unwrap();
-        assert(eval(key,g,x,s)==Some((k,u)));
-    } else {
-        index_target(e,key,g,x,s);
-        pure(table,g,x,s);
-        assert(place_of(table,g,x,s)==Some((Ref::Outside(at),s)));
-        assert(eval(table,g,x,s)==Some((s.outside[at],s)));
-    }
+    assert(place_of(e,g,x,s).is_some());
+    assert(eval(*e->Index_1,g,x,s).is_some());
+    assert(eval(key,g,x,s)==eval(*e->Index_1,g,x,s));
 }
 
 proof fn captured_value(g: Gen, table: Expr, id: int, x: Ctx, c: Snapshot, start: int, code: Seq<u32>)
@@ -4944,17 +5459,14 @@ proof fn string_place(a: Gen, begin: Gen, read: Gen, pool: Gen, b: Gen, e: Expr,
         && n(x, store(b, x, c)).is_some() implies
         exists |d: Snapshot| #[trigger] moved(x, code, c, d, b.code.len() as int, lo)
             && denotes(x, d.0, p, n(x, store(b, x, c)).unwrap().0)
-            && reflects(b, x, c, d, n(x, store(b, x, c)).unwrap().1) by {
+            && reflects(b,x,d, n(x, store(b, x, c)).unwrap().1) by {
         let s = store(b, x, c);
-        index_target(e, key, a.scope, x, s);
-        let (v, t) = eval(table, a.scope, x, s).unwrap();
-        if let TableSource::Upvalue(id) = from {
-            captures_later(begin, b, table->Var_0@, id as int);
-            served(x, b, table->Var_0@, id as int);
-            pure(table, a.scope, x, s);
-        }
-        let kv = constant_value(pool.constants[k], x.l);
-        assert(eval(key, a.scope, x, t) == Some((kv, t)));
+        assert(target(e,a.scope)(x,s).is_some());
+        index_target(e,key,a.scope,x,s);
+        assert(eval(table,a.scope,x,s).is_some());
+        let (v,t)=eval(table,a.scope,x,s).unwrap();
+        let kv=constant_value(pool.constants[k],x.l);
+        assert(eval(key,a.scope,x,t)==Some((kv,t)));
         match from {
             TableSource::Register(reg) => {
                 earlier(start, read, b, x, code, c);
@@ -4962,21 +5474,32 @@ proof fn string_place(a: Gen, begin: Gen, read: Gen, pool: Gen, b: Gen, e: Expr,
                 let d = run(start, read, meaning(table, a.scope), reg as int, bound, false, x, code, c);
                 resumed(start, read, b, x, code, c, (v, t), d, reg as int, bound);
                 assert(starts(pool.code.len() as int, b, x, code, d));
-                assert(source_ok(from, x, low));
+                assert(source_ok(from,x,low));
+                assert(d.0[reg as int]==v && store(b,x,d)==t);
+                assert(operand_index(table,a.scope)==if low==lo {reg as int} else {-1});
+                assert(operand_read(table,a.scope,t,v)==v);
+                assert(field(v,kv)==Some(n(x,s).unwrap().0));
                 let f = choose |f: Snapshot| #[trigger] moved(x, code, d, f, b.code.len() as int, low)
-                    && denotes(x, f.0, p, field(v, kv).unwrap()) && heap(x.l, f) == heap(x.l, d);
+                    && denotes(x,f.0,p,field(v,kv).unwrap()) && store(b,x,f)==store(b,x,d);
                 assert(moved(x, code, c, d, read.code.len() as int, bound));
                 moved_down(x, code, c, d, read.code.len() as int, bound, lo);
                 moved_on(x, code, c, d, f, read.code.len() as int, b.code.len() as int, lo, low, lo);
+                assert(reflects(b,x,f,t));
             },
             TableSource::Upvalue(id) => {
                 captures_later(begin, b, table->Var_0@, id as int);
                 captured_value(b, table, id as int, x, c, start, code);
+                served(x,b,table->Var_0@,id as int);
+                assert(place_of(table,a.scope,x,s)==Some((Ref::Outside(x.l.up@[id as int]-x.l.regs.len()),s)));
+                local_operand(table,a.scope);
+                assert(t==s && operand_read(table,a.scope,t,v)==v);
+                assert(field(v,kv)==Some(n(x,s).unwrap().0));
                 assert(starts(pool.code.len() as int, b, x, code, c));
                 assert(source_ok(from, x, low));
                 let f = choose |f: Snapshot| #[trigger] moved(x, code, c, f, b.code.len() as int, low)
-                    && denotes(x, f.0, p, field(v, kv).unwrap()) && heap(x.l, f) == heap(x.l, c);
+                    && denotes(x,f.0,p,field(v,kv).unwrap()) && store(b,x,f)==s;
                 moved_down(x, code, c, f, b.code.len() as int, low, lo);
+                assert(reflects(b,x,f,t));
             },
         }
     }
@@ -4998,7 +5521,7 @@ proof fn integer_place(a: Gen, begin: Gen, b: Gen, e: Expr, key: Expr, reg: int,
         && n(x, store(b, x, c)).is_some() implies
         exists |d: Snapshot| #[trigger] moved(x, code, c, d, b.code.len() as int, lo)
             && denotes(x, d.0, p, n(x, store(b, x, c)).unwrap().0)
-            && reflects(b, x, c, d, n(x, store(b, x, c)).unwrap().1) by {
+            && reflects(b,x,d, n(x, store(b, x, c)).unwrap().1) by {
         let s = store(b, x, c);
         index_target(e, key, a.scope, x, s);
         let d = run(start, b, meaning(table, a.scope), reg, if next == lo { 255 } else { lo }, false, x, code, c);
@@ -5016,6 +5539,7 @@ proof fn register_place(a: Gen, b: Gen, e: Expr, key: Expr, t: int, k: int, lo: 
     requires
         e is Index, stands_for(key, *e->Index_1), 0 <= t <= usize::MAX, 0 <= k <= usize::MAX,
         paired(a.code.len() as int, b, meaning(*e->Index_0, a.scope), meaning(key, a.scope), t, k, lo),
+        operand_index(*e->Index_0,a.scope)==if t<b.top {t} else {-1},
         pure_key(key) || !(*e->Index_0 is Var) || slot((*e->Index_0)->Var_0@,a.scope).is_some()
             || !visible(b.outer,(*e->Index_0)->Var_0@),
     ensures locates(a.code.len() as int, b, target(e, a.scope), Place::Index(t as usize, k as usize), lo),
@@ -5028,7 +5552,7 @@ proof fn register_place(a: Gen, b: Gen, e: Expr, key: Expr, t: int, k: int, lo: 
         && n(x, store(b, x, c)).is_some() implies
         exists |d: Snapshot| #[trigger] moved(x, code, c, d, b.code.len() as int, lo)
             && denotes(x, d.0, p, n(x, store(b, x, c)).unwrap().0)
-            && reflects(b, x, c, d, n(x, store(b, x, c)).unwrap().1) by {
+            && reflects(b,x,d, n(x, store(b, x, c)).unwrap().1) by {
         let s = store(b, x, c);
         if !pure_key(key) && *e->Index_0 is Var && slot((*e->Index_0)->Var_0@,a.scope).is_none() {
             let name=(*e->Index_0)->Var_0@;
@@ -5041,8 +5565,11 @@ proof fn register_place(a: Gen, b: Gen, e: Expr, key: Expr, t: int, k: int, lo: 
         index_target(e, key, a.scope, x, s);
         let (v, u) = m1(x, s).unwrap();
         assert(m2(x, u) == eval(key, a.scope, x, u));
-        let d = choose |d: Snapshot| #[trigger] lands(b, x, code, c, m2(x, u).unwrap(), d, k, lo, false)
-            && 0 <= t < x.l.regs.len() && d.0[t] == v;
+        let out=m2(x,u).unwrap();
+        let d=choose |d:Snapshot| #[trigger] lands(b,x,code,c,out,d,k,lo,false)
+            && 0<=t<x.l.regs.len() && d.0[t]==operand_value(out.1,t,v);
+        assert(out.1.locals.len()==b.top);
+        assert(d.0[t]==operand_read(*e->Index_0,a.scope,out.1,v));
         assert(moved(x, code, c, d, b.code.len() as int, lo));
         assert(denotes(x, d.0, p, n(x, s).unwrap().0));
     }
@@ -5075,7 +5602,8 @@ proof fn captured_first(a: Gen, mid: Gen, read: Gen, b: Gen, e: Expr, key: Expr,
     grown(a, read, b);
     pair(a.code.len() as int, read, b, meaning(*e->Index_0, a.scope), meaning(key, a.scope), lo, k,
         lo, if next == lo + 1 { 255 } else { lo + 1 }, lo);
-    register_place(a, b, e, key, lo, k, lo);
+    local_operand(*e->Index_0,a.scope);
+    register_place(a,b,e,key,lo,k,lo);
 }
 
 proof fn captured_last(a: Gen, mid: Gen, read: Gen, ready: Gen, b: Gen, e: Expr, key: Expr, id: int, t: int, k: int, lo: int, klo: int, next: int)
@@ -5100,7 +5628,7 @@ proof fn captured_last(a: Gen, mid: Gen, read: Gen, ready: Gen, b: Gen, e: Expr,
         && n(x, store(b, x, c)).is_some() implies
         exists |d: Snapshot| #[trigger] moved(x, code, c, d, b.code.len() as int, lo)
             && denotes(x, d.0, p, n(x, store(b, x, c)).unwrap().0)
-            && reflects(b, x, c, d, n(x, store(b, x, c)).unwrap().1) by {
+            && reflects(b,x,d, n(x, store(b, x, c)).unwrap().1) by {
         let s = store(b, x, c);
         served(x, b, (*e->Index_0)->Var_0@, id);
         target_after_key(e,key,a.scope,x,s,id);
@@ -5143,7 +5671,7 @@ proof fn relocated_place(a:Gen,mid:Gen,read:Gen,ready:Gen,edit:Gen,b:Gen,e:Expr,
         && n(x,store(b,x,c)).is_some() implies
         exists |f:Snapshot| #[trigger] moved(x,code,c,f,b.code.len() as int,lo)
             && denotes(x,f.0,p,n(x,store(b,x,c)).unwrap().0)
-            && reflects(b,x,c,f,n(x,store(b,x,c)).unwrap().1) by {
+            && reflects(b,x,f,n(x,store(b,x,c)).unwrap().1) by {
         let s=store(b,x,c);
         served(x,b,name,id);
         target_after_key(e,key,a.scope,x,s,id);

@@ -501,7 +501,7 @@ proof fn generic_runs(a: Gen, m: Gen, p: Gen, q: Gen, w: Gen, names: Seq<String>
             }
         }
         let (it, t) = enter_iterator(names, vals, a.scope, x, s).unwrap();
-        let d = choose |d: Snapshot| #[trigger] holds(x, code, c, d, it, base, header) && reflects(m, x, c, d, t);
+        let d = choose |d: Snapshot| #[trigger] holds(x, code, c, d, it, base, header) && reflects(m,x,d, t);
         assert(code[header] == w.code[header]);
         assert(!stopped(a, w, call)) by {
             assert forall |j: int| a.exits.len() <= j < w.exits.len() implies #[trigger] w.exits[j] < call by {};

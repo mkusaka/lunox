@@ -45,6 +45,9 @@ pub(crate) fn unparen(expr: &Expr) -> &Expr {
 // a reusable local. A short circuit to the left needs a register.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     ensures stands_for(*out, *expr), within(*out, *expr), !(*out is Paren),
+        operand_syntax(*out)==operand_syntax(*expr),
+        operand_syntax(*out)==operand_leaf_syntax(*out),
+        operand_syntax(*out).name.is_some() == (*out is Var),
         !(bare(*expr) is Binary || bare(*expr) is Chain) ==> *out == bare(*expr),
         negation_tail(*out) ==> negation_tail(*expr),
         bare(*expr) is Binary && known(bare(*expr)->Binary_0@) ==> *out==bare(*expr),
@@ -53,7 +56,7 @@ pub(crate) fn unparen(expr: &Expr) -> &Expr {
 pub(crate) fn fallthrough_operand(expr: &Expr) -> &Expr {
     let key = unparen(expr);
     #[cfg(verus_keep_ghost)]
-    proof! { stands_bare(*expr); negation_at_bare(*expr); not_paren_bare(*expr); words(); }
+    proof! { stands_bare(*expr); negation_at_bare(*expr); not_paren_bare(*expr); operand_bare(*expr); words(); }
     match key {
         Expr::Binary(op, lhs, rhs, _) if *op == "and" || *op == "or" => {
             let truth = key_truth(lhs);
@@ -65,6 +68,7 @@ pub(crate) fn fallthrough_operand(expr: &Expr) -> &Expr {
                     assert(truth == Some(op@ == "and"@));
                     stands_trans(*out, **rhs, *key);
                     stands_trans(*out, *key, *expr);
+                    assert(operand_syntax(*key)==operand_syntax(**rhs));
                 }
                 return out;
             }
@@ -79,8 +83,11 @@ pub(crate) fn fallthrough_operand(expr: &Expr) -> &Expr {
                 invariant
                     i <= steps.len(), *key is Chain, **first == *key->Chain_0, *steps == key->Chain_1,
                     reached(*key, **first, steps@.take(i as int), *lhs),
+                    operand_prefix(*key,i as nat),
+                    *lhs==if i==0 { **first } else { steps@[i as int-1].1 },
                     decreases_to!(*key => *lhs), within(*key, *expr), *key == bare(*expr),
                     stands_for(*key, *expr), negation_tail(*key)==negation_tail(*expr),
+                    operand_syntax(*key)==operand_syntax(*expr),
                 decreases steps.len() - i,
             ))]
             while i < steps.len() {
@@ -88,10 +95,18 @@ pub(crate) fn fallthrough_operand(expr: &Expr) -> &Expr {
                 if !(*op == "and" || *op == "or")
                     || !key_falls_through(*op == "and", key_truth(lhs))
                 {
+                    #[cfg(verus_keep_ghost)]
+                    proof! {
+                        assert(!operand_prefix(*key,(i+1) as nat));
+                        no_operand_prefix(*key,(i+1) as nat,steps@.len());
+                    }
                     return key;
                 }
                 #[cfg(verus_keep_ghost)]
-                proof! { reach_next(*key, i as int, *lhs, op@ == "and"@); }
+                proof! {
+                    reach_next(*key, i as int, *lhs, op@ == "and"@);
+                    assert(operand_prefix(*key,(i+1) as nat));
+                }
                 lhs = rhs;
                 i += 1;
             }
@@ -99,6 +114,8 @@ pub(crate) fn fallthrough_operand(expr: &Expr) -> &Expr {
             #[cfg(verus_keep_ghost)]
             proof! {
                 reach_end(*key, *lhs);
+                assert(*lhs==steps@.last().1);
+                assert(operand_syntax(*key)==operand_syntax(*lhs));
                 stands_trans(*out, *lhs, *key);
                 stands_trans(*out, *key, *expr);
             }
@@ -109,7 +126,8 @@ pub(crate) fn fallthrough_operand(expr: &Expr) -> &Expr {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    ensures out.is_some() ==> known_truth(*expr, out.unwrap()),
+    ensures out==operand_syntax(*expr).truth,
+        out.is_some() ==> known_truth(*expr, out.unwrap()),
     decreases expr, 2int,
 ))]
 pub(crate) fn key_truth(expr: &Expr) -> Option<bool> {
@@ -124,8 +142,12 @@ pub(crate) fn key_truth(expr: &Expr) -> Option<bool> {
             proof! { truth_of_not(*key, value); }
             Some(!value)
         }
-        _ if folded_number(key).is_some() => Some(true),
-        _ => None,
+        _ => {
+            let folded = folded_number(key).is_some();
+            #[cfg(verus_keep_ghost)]
+            proof! { assert(folded == folding::selected_number(*key).is_some()); }
+            if folded { Some(true) } else { None }
+        }
     };
     #[cfg(verus_keep_ghost)]
     proof! { if truth.is_some() { truth_of_bare(*expr, *key, truth.unwrap()); } }
@@ -234,18 +256,22 @@ pub(crate) fn load(g: &mut Generator<'_>, dest: usize, value: Constant) -> Resul
 pub(crate) fn operand(g: &mut Generator<'_>, expr: &Expr, next: &mut usize) -> Result<usize> {
     let source = fallthrough_operand(expr);
     if let Expr::Var(name) = source {
-        if let Some(reg) = g.local(name) {
+        let found = g.local(name);
+        #[cfg(verus_keep_ghost)]
+        proof! { assert(found==operand_slot(*expr,g@.scope)); }
+        if let Some(reg) = found {
             #[cfg(verus_keep_ghost)]
             proof! {
                 assert(stands_for(*source, *expr));
                 same(g@);
+                assert(operand_slot(*expr,g@.scope)==Some(reg));
                 bare_local(g@, *expr, name@, reg as int, *next as int);
             }
             return Ok(reg);
         }
     }
     #[cfg(verus_keep_ghost)]
-    proof! { if reads_local(*expr, g@.scope) { local_found(*expr, *source, g@); } }
+    proof! { assert(operand_slot(*expr,g@.scope).is_none()); }
     let reg = *next;
     expression(g, expr, reg)?;
     *next += 1;
@@ -613,7 +639,7 @@ pub(crate) fn compare(
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires sane(old(g)@), dest < old(g)@.stack,
-        op@ == ".."@ ==> lhs == dest && rhs == dest + 1,
+        op@ == ".."@ ==> old(g)@.top <= dest && lhs == dest && rhs == dest + 1,
     ensures out.is_ok() ==> operated(old(g)@, final(g)@, op@, dest as int, lhs as int, rhs as int),
 ))]
 pub(crate) fn binary(

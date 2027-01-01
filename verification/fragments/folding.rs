@@ -102,6 +102,56 @@ pub(crate) closed spec fn unfolded_number(e:Expr) -> Option<Value>
     }
 }
 
+// A compile-time numeral is selected only if each intermediate fold
+// is allowed, not merely when the final numeric value is a number.
+pub(super) open spec fn fold_result(v:Value) -> Option<Value> {
+    if v is Int || (v is FloatImmediate && v->FloatImmediate_0!=0)
+        || (v is FloatBits && may_fold_float(v->FloatBits_0)) { Some(v) } else { None }
+}
+
+pub(super) open spec fn numeric_zero(v:Value) -> bool {
+    v==Value::Int(0) || v==Value::FloatImmediate(0) || (v is FloatBits && v->FloatBits_0<<1==0)
+}
+
+pub(super) open spec fn selected_binary(op:Seq<char>,a:Value,b:Value) -> Option<Value> {
+    match event(op) {
+        Some(e) if !((e==9 || e==11 || e==12) && numeric_zero(b)) =>
+            match numeric_binary(e,a,b) {Some(v)=>fold_result(v),None=>None},
+        _ => None,
+    }
+}
+
+pub(super) closed spec fn selected_number(e:Expr) -> Option<Value>
+    decreases e,1int,
+{
+    match e {
+        Expr::Int(_) | Expr::Float(_) => unfolded_number(e),
+        Expr::Paren(sub) => selected_number(*sub),
+        Expr::Unary(op,sub) => match selected_number(*sub) {
+            Some(a) => match numeric_unary(op@,a) {Some(v)=>fold_result(v),None=>None},
+            None => None,
+        },
+        Expr::Binary(op,left,right,_) => match (selected_number(*left),selected_number(*right)) {
+            (Some(a),Some(b)) => selected_binary(op@,a,b), _ => None,
+        },
+        Expr::Chain(first,steps) => match selected_number(*first) {
+            Some(a)=>selected_chain(a,steps@), None=>None,
+        },
+        _ => None,
+    }
+}
+
+closed spec fn selected_chain(first:Value,steps:Seq<(&'static str,Expr)>) -> Option<Value>
+    decreases steps,2int,
+{
+    if steps.len()==0 {Some(first)} else {
+        let (op,r)=steps.last();
+        match (selected_chain(first,steps.drop_last()),selected_number(r)) {
+            (Some(a),Some(b)) => selected_binary(op@,a,b), _ => None,
+        }
+    }
+}
+
 pub(super) proof fn constructor_does_not_fold(e:Expr)
     requires bare(e) is Table,
     ensures unfolded_number(e).is_none(),
@@ -155,6 +205,30 @@ pub(super) proof fn unfolded_refines(e:Expr,k:Constant)
     }
 }
 
+proof fn numeral_operand(e:Expr,g:Scope)
+    requires unfolded_number(e).is_some(),
+    ensures operand_slot(e,g).is_none(),
+    decreases e,
+{
+    match e {
+        Expr::Paren(inner) => { numeral_operand(*inner,g); assert(operand_slot(e,g)==operand_slot(*inner,g)); },
+        Expr::Chain(first,steps) if steps@.len()>0 => {
+            let (op,_)=steps@.last();
+            let a=unfolded_number(*first).unwrap();
+            assert(unfolded_chain(a,steps@).is_some());
+            assert(op==steps@[steps@.len()-1].0);
+            assert(event(op@).is_some() && !logical(op@));
+            assert(!operand_prefix(e,steps@.len()));
+            assert(operand_syntax(e).name.is_none());
+        },
+        Expr::Binary(op,_,_,_) => {
+            assert(event(op@).is_some() && !logical(op@));
+            assert(operand_syntax(e).name.is_none());
+        },
+        _ => { assert(operand_syntax(e).name.is_none()); },
+    }
+}
+
 proof fn unfolded_agrees(e:Expr,g:Scope,x:Ctx,s:Store,k:Value)
     requires unfolded_number(e)==Some(k), x.native_numbers || eval(e,g,x,s).is_some(),
     ensures eval(e,g,x,s)==Some((k,s)),
@@ -173,7 +247,8 @@ proof fn unfolded_agrees(e:Expr,g:Scope,x:Ctx,s:Store,k:Value)
             let b=unfolded_number(*r).unwrap();
             assert(event(op@).is_some() && !logical(op@) && op@!=".."@);
             unfolded_agrees(*l,g,x,s,a);
-            assert(eval(e,g,x,s)==combine(op@,a,*r,g,x,s)) by {};
+            numeral_operand(*l,g);
+            assert(eval(e,g,x,s)==combine(op@,a,*r,g,x,s)) by { reveal(combine); };
             assert(x.native_numbers || eval(*r,g,x,s).is_some()) by { reveal(combine); };
             unfolded_agrees(*r,g,x,s,b);
             assert(combine(op@,a,*r,g,x,s)==binary_effect(x,op@,a,b,s)) by { reveal(combine); };
