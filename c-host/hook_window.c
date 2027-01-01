@@ -10,6 +10,7 @@
 static lua_State *hook_thread;
 static unsigned finalized;
 static int hooked;
+static int edit_root;
 
 static int finalize(lua_State *L) {
     unsigned *value = lua_touserdata(L, 1);
@@ -34,6 +35,10 @@ static void hook(lua_State *L, lua_Debug *ar) {
     assert(lua_isnil(L, 1) || lua_isinteger(L, 1));
     assert(lua_isnil(L, 2) || lua_type(L, 2) == LUA_TUSERDATA);
     printf(" enter=%lld,%u/%u", marker(L), root(L), finalized);
+    if (edit_root) {
+        lua_pushnil(L);
+        lua_replace(L, 2);
+    }
     lua_gc(L, LUA_GCCOLLECT);
     assert(lua_gettop(L) == 2);
     printf(" collect=%lld,%u/%u", marker(L), root(L), finalized);
@@ -67,10 +72,11 @@ static void prepare(lua_State *L, unsigned id, int binary) {
     unsigned *value = lua_newuserdatauv(L, sizeof(*value), 0);
     *value = id;
     luaL_setmetatable(L, "hook-window-root");
-    lua_pop(L, 2);
+    lua_pop(L, 1);
+    lua_pop(L, 1);
 }
 
-static void run(int binary, int resume, int precollect) {
+static void run(int binary, int resume, int precollect, int edit) {
     lua_State *L = luaL_newstate();
     assert(L);
     lua_gc(L, LUA_GCSTOP);
@@ -82,11 +88,17 @@ static void run(int binary, int resume, int precollect) {
     lua_State *child = lua_newthread(L);
     /* Retain the child off-stack so both closures start at the same slot. */
     int ref = luaL_ref(L, LUA_REGISTRYINDEX);
+    // The first slot stays below the function throughout the call.
+    if (edit && !resume) {
+        lua_pushinteger(L, 99);
+        lua_pushinteger(child, 99);
+    }
     prepare(L, 1, binary);
     prepare(child, 2, binary);
 
     finalized = 0;
     hooked = 0;
+    edit_root = edit;
     hook_thread = resume ? child : L;
     if (precollect) {
         lua_gc(L, LUA_GCCOLLECT);
@@ -96,6 +108,7 @@ static void run(int binary, int resume, int precollect) {
     }
     printf("%s %s precollect=%d", binary ? "binary" : "source",
            resume ? "resume" : "pcall", precollect);
+    if (edit) printf(" edit");
     lua_sethook(hook_thread, hook, LUA_MASKCALL, 0);
     if (resume) {
         int nresults = -1;
@@ -104,7 +117,8 @@ static void run(int binary, int resume, int precollect) {
         assert(lua_pcall(L, 0, 0, 0) == LUA_OK);
     }
     lua_sethook(hook_thread, NULL, 0, 0);
-    assert(hooked == 1 && lua_gettop(hook_thread) == 0);
+    assert(hooked == 1 && lua_gettop(hook_thread) == (edit && !resume));
+    if (edit && !resume) assert(lua_tointeger(hook_thread, 1) == 99);
     printf(" return=%u", finalized);
     lua_gc(L, LUA_GCCOLLECT);
     printf(" exit=%u\n", finalized);
@@ -114,8 +128,11 @@ static void run(int binary, int resume, int precollect) {
 }
 
 int main(void) {
-    for (int binary = 0; binary <= 1; ++binary)
-        for (int resume = 0; resume <= 1; ++resume)
-            for (int precollect = 0; precollect <= 1; ++precollect)
-                run(binary, resume, precollect);
+    for (int binary = 0; binary <= 1; ++binary) {
+        for (int resume = 0; resume <= 1; ++resume) {
+            run(binary, resume, 0, 0);
+            run(binary, resume, 1, 0);
+            run(binary, resume, 0, 1);
+        }
+    }
 }

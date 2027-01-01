@@ -5077,13 +5077,13 @@ through result publication. The fixture checks this for source and
 binary prototypes. It covers editable argument roots at this boundary,
 while physical stale stack cells remain a separate compatibility gap.
 The `hook_window` ABI fixture places a distinct popped userdata at the
-same inactive offset on each of two threads. In the reference, the
-selected thread's hook makes that slot a root until the hook returns.
-Collection during the hook finalizes only the other thread's userdata.
-Lunox finalizes both during the hook. The fixture compares the
-pre-collected rows and retains the full traces for both implementations.
-This bounds the missing root lifetime at direct protected call and
-coroutine resume for source and binary closures.
+same inactive offset on each of two threads. The selected thread's
+fixed-arity call hook makes that slot a root until the hook returns.
+Collection during the hook finalizes the other thread's userdata.
+Editing the exposed slot to nil allows both to finalize during the
+hook. The fixture compares the full traces at direct protected call
+and initial resume for source and binary closures. It exercises only
+windows recorded by shrinking the base C API frame.
 
 The table checkpoint shares the userdata gate. The default client
 receives a negative table identity only when a step is due, installs

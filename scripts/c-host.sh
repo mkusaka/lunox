@@ -148,8 +148,7 @@ for lib in "$ref" "$out"; do
 done
 
 # A call hook raises Lua's physical stack top before the next collection.
-# Keep the full witness for both implementations. Compare the rows where
-# collection clears inactive slots before either thread enters the hook.
+# Compare active roots during the hook and inactive slots cleared by GC.
 cc "${flags[@]}" -c c-host/hook_window.c -o "$out/hook_window.o"
 cc "${flags[@]}" "$out/hook_window.o" "$src/liblua.a" -lm -ldl -o "$out/reference"
 cc "${flags[@]}" "$out/hook_window.o" -L"$out" -llunox-host -Wl,-rpath,'$ORIGIN' -o "$out/candidate"
@@ -158,12 +157,13 @@ for exe in reference candidate; do
     grep '^source ' "$out/hook-window.$exe" | cut -d ' ' -f 2- >"$out/hook-window-source.$exe"
     grep '^binary ' "$out/hook-window.$exe" | cut -d ' ' -f 2- >"$out/hook-window-binary.$exe"
     diff -u "$out/hook-window-source.$exe" "$out/hook-window-binary.$exe"
-    grep ' precollect=1 ' "$out/hook-window-source.$exe" >"$out/hook-window-cleared.$exe"
 done
-diff -u "$out/hook-window-cleared.reference" "$out/hook-window-cleared.candidate"
+diff -u "$out/hook-window-source.reference" "$out/hook-window-source.candidate"
 diff -u - "$out/hook-window-source.reference" <<'EOF'
 pcall precollect=0 enter=101,1/0 collect=101,1/2 return=2 exit=3
 pcall precollect=1 enter=0,0/3 collect=0,0/3 return=3 exit=3
+pcall precollect=0 edit enter=101,1/0 collect=101,0/3 return=3 exit=3
 resume precollect=0 enter=102,2/0 collect=102,2/1 return=1 exit=3
 resume precollect=1 enter=0,0/3 collect=0,0/3 return=3 exit=3
+resume precollect=0 edit enter=102,2/0 collect=102,0/3 return=3 exit=3
 EOF

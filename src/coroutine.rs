@@ -4206,6 +4206,12 @@ impl Lua {
             return Ok((4, n.to_le_bytes().to_vec()));
         }
         if needs_body && let Some(body) = slots.pop() {
+            #[cfg(target_os = "linux")]
+            if let Value::Function(owner) = body
+                && self.byte_functions.contains_key(&owner)
+            {
+                self.peer.as_mut().unwrap().windows.enter_api(id, owner, i);
+            }
             self.threads.states.insert(id, State::New(body));
         }
         // Keep the prefix with the thread across yields and collections.

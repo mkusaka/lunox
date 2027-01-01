@@ -2152,7 +2152,7 @@ int lua_dump(lua_State *L,lua_Writer write,void *ud,int strip) {
 static int call_client(lua_State *L,int nargs,int results,int err,
                        lua_KContext ctx,lua_KFunction k,const char *op) {
     int64_t errslot=err ? lua_absindex(L,err) : 0;
-    if(err) lua_pushvalue(L,err); else lua_pushnil(L);
+    R("callhandler",errslot,0);
     if (!k || !L->handler || !lua_isyieldable(L)) {
         const char *command=op[0]=='c' ? "call" : "pcall";
         if (!errslot) return R(command,nargs,results);

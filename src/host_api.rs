@@ -1642,6 +1642,52 @@ impl Lua {
                 None
             };
             let close = exposed.as_mut().unwrap_or(close);
+            #[cfg(target_os = "linux")]
+            let base_row = !borrowed
+                && stack.status != "HOOK"
+                && if current {
+                    self.debug_state.stack.is_empty()
+                } else {
+                    self.threads
+                        .saved_debug(id)
+                        .is_none_or(|d| d.stack.is_empty())
+                };
+            #[cfg(target_os = "linux")]
+            if base_row {
+                let windows = &mut self.peer.as_mut().unwrap().windows;
+                match op.as_str() {
+                    "resize" if close.is_empty() => {
+                        let size = if a < 0 { stack.top() + 1 + a } else { a };
+                        if let Ok(size) = count(size) {
+                            match stack.values.get(size..) {
+                                Some(popped) if !popped.is_empty() => {
+                                    windows.save_api(id, size, popped);
+                                }
+                                Some(_) => {}
+                                None => windows.discard_api(id),
+                            }
+                        }
+                    }
+                    "call" | "pcall" | "callk" | "pcallk" => {
+                        let base = count(a)
+                            .ok()
+                            .and_then(|nargs| stack.values.len().checked_sub(nargs + 1));
+                        if let Some(base) = base.filter(|base| *base > 0)
+                            && let Some(Function(owner)) = stack.values.get(base - 1)
+                            && self.byte_functions.contains_key(owner)
+                        {
+                            windows.enter_api(id, *owner, base);
+                        } else {
+                            windows.discard_api(id);
+                        }
+                    }
+                    "resume" | "callhandler" | "top" | "dbhook" | "dbgethook" | "dbcount"
+                    | "dbmask" | "status" | "gc" | "gcparam" | "emergency" | "type" | "integer"
+                    | "truth" | "toint" | "tonum" | "checkstack" | "stackbytes" | "framebytes" => {}
+                    _ => windows.discard_api(id),
+                }
+            }
+
             let result = match op.as_str() {
                 // The caller has drained its previous reply. Keep both
                 // stacks rooted, skip hooks and defer guest finalizers.
@@ -1767,6 +1813,10 @@ impl Lua {
                 "checkstack" => Ok((reserve_stack(stack, prefix, a, b), vec![])),
                 _ => self.on_host_thread(id, |vm| vm.host_step(stack, &op, a, b, data, close)),
             };
+            #[cfg(target_os = "linux")]
+            if base_row && (direct || op == "resume") {
+                self.peer.as_mut().unwrap().windows.discard_api(id);
+            }
             if let Some(indices) = exposed
                 && let Some(frame) = self.threads.direct_frame(id)
             {
@@ -2578,6 +2628,10 @@ impl Lua {
                     self.host_close_slots(s, closing.split_off(start))?;
                 }
                 s.values.resize(size, Nil)
+            }
+            "callhandler" => {
+                // Transport metadata is not a physical Lua stack write.
+                s.values.push(x);
             }
             "copy" => s.put(b, x)?,
             "rotate" => {

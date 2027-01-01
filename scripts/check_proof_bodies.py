@@ -1735,7 +1735,7 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
     }"""
         call_vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
         sync_call_client = """    int64_t errslot=err ? lua_absindex(L,err) : 0;
-    if(err) lua_pushvalue(L,err); else lua_pushnil(L);
+    R("callhandler",errslot,0);
     if (!k || !L->handler || !lua_isyieldable(L)) {
         const char *command=op[0]=='c' ? "call" : "pcall";
         if (!errslot) return R(command,nargs,results);

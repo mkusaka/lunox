@@ -746,6 +746,21 @@ impl Lua {
         } else {
             None
         };
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        let (inactive_start, mut inactive) = if fixed_arguments
+            && self.debug_state.hook_token > 0
+            && self.debug_state.locals.len() == 1
+            && let Some(Value::Function(function)) = self.debug_state.stack.last()
+            && let Some(peer) = &mut self.peer
+        {
+            peer.windows.take_api(
+                self.threads.current,
+                *function,
+                register_top.unwrap_or_default(),
+            )
+        } else {
+            (0, vec![])
+        };
         // A failed hook can leave its own frame above this one.
         let owner = self.debug_state.locals.len().wrapping_sub(1);
         let Some(frame) = self.debug_state.locals.last_mut() else {
@@ -796,7 +811,17 @@ impl Lua {
             let limit = hook_top(slots.len(), top, values.len(), fixed_arguments);
             for i in slots.len()..limit {
                 let value = if fixed_arguments {
-                    at(values, i)
+                    let value = at(values, i);
+                    #[cfg(all(feature = "c-host", target_os = "linux"))]
+                    let value = if i < values.len() {
+                        value
+                    } else {
+                        i.checked_sub(inactive_start)
+                            .and_then(|i| inactive.get_mut(i))
+                            .map(|value| std::mem::replace(value, Value::Nil))
+                            .unwrap_or(value)
+                    };
+                    value
                 } else {
                     registers
                         .as_ref()
