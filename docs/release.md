@@ -319,7 +319,7 @@ work found is larger than its row.
 | Compiler refinement | Source has one execution path, the register VM. Most lowering rules have tests or partial models only | One stated theorem per lowering rule |
 | Register dispatch composition | Metamethod calls, effects and errors after a primitive fails | The register simulation covers all 85 tags including the calling cases |
 | Suspension, protection and reentry | Derivation of model inputs from concrete frames | Transition proofs whose inputs come from shared kernels |
-| Heap reachability | Root enumeration, allocation failure and finalizer transitions | A reachability theorem over the enumerated root lanes, with each lane tied to a shared kernel |
+| Heap reachability | The marking precondition (no sweep work or finalizer batch left) is asserted and tested, not proved. The allocation and finalizer offer steps of `collector_safe` are derived in part. No test reaches a mark with unwound frames. Assumptions are listed in [verification/README.md](../verification/README.md) | A reachability theorem over the enumerated root lanes, with each lane tied to a shared kernel |
 
 Callback depth on the fallback worker stacks closed on `6014284`. The 46-row
 table in `alloc_test.inc` matches the reference on both stack sizes in its
