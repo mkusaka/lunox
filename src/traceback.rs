@@ -1,9 +1,39 @@
 //! Render suspended and active threads, preserving failed frames across unwind.
 use super::{
-    DebugState, FailedActivation, FailedFrame, Lua, Position, Result, Value, at, error_source,
-    render,
+    CallSite, DebugState, FailedActivation, FailedFrame, Lua, Position, Result, Value, at,
+    error_source, render,
 };
 use crate::kernels::frame_lookup::{TraceRow, trace_row};
+use crate::kernels::handler_frames::restore_exposed;
+use crate::vm::coroutine::FailedRows;
+
+struct RestoredRows<'a> {
+    stack: &'a mut Vec<Value>,
+    sites: &'a mut Vec<CallSite>,
+    locals: &'a mut Vec<super::super::locals::Locals>,
+    roots: &'a mut super::super::gc::Roots,
+}
+
+impl FailedRows<FailedFrame> for RestoredRows<'_> {
+    fn inspectable(entry: &FailedFrame) -> bool {
+        entry.activation.is_some()
+    }
+
+    fn publish_failed(&mut self, entry: FailedFrame) -> bool {
+        let Some(mut frame) = entry.activation else {
+            return false;
+        };
+        // Materialize shared slots first so the handler can edit a binding
+        // and still inspect it after collection.
+        frame.locals.materialize();
+        frame.locals.root_for_hook(self.roots);
+        self.roots.value(&frame.function);
+        self.stack.push(frame.function);
+        self.sites.push(frame.site);
+        self.locals.push(frame.locals);
+        true
+    }
+}
 
 impl Lua {
     pub(in crate::vm) fn traceback(&self, args: &[Value]) -> Result<Value> {
@@ -92,23 +122,16 @@ impl Lua {
         let Some(trace) = &mut state.failed else {
             return;
         };
-        if state.failed_at.is_some() || trace.iter().any(|entry| entry.activation.is_none()) {
-            return;
-        }
-        // Failed frames arrive innermost first. Materialize shared slots
-        // before publishing the frame so a handler can edit a binding,
-        // collect, and inspect the new value again.
-        while let Some(entry) = trace.pop() {
-            let Some(mut frame) = entry.activation else {
-                break;
-            };
-            frame.locals.materialize();
-            frame.locals.root_for_hook(&mut self.roots);
-            self.roots.value(&frame.function);
-            state.stack.push(frame.function);
-            state.sites.push(frame.site);
-            state.locals.push(frame.locals);
-        }
+        restore_exposed(
+            &mut RestoredRows {
+                stack: &mut state.stack,
+                sites: &mut state.sites,
+                locals: &mut state.locals,
+                roots: &mut self.roots,
+            },
+            trace,
+            state.failed_at.is_some(),
+        );
     }
 
     pub(in crate::vm) fn captures_failures(&self) -> bool {
