@@ -22,7 +22,7 @@
 //!
 //! VM, arbitrary answers that leave the frame's registers, pc, top and
 //! spill alone except where said: upvalue, set_upvalue (which may write the value to one
-//! register, the case of a cell shared with this frame), assign_op,
+//! register, the case of a cell shared with this frame),
 //! prepare_register_unary, new_table, new_closure, hidden_argument,
 //! start_close, track_local, track_iterator,
 //! expose, hooked, has_metatable, concat_registers (a run it returns
@@ -41,6 +41,8 @@
 //! A helper probe models the raw fields as they are after any hook edits.
 //! Index reads use lookup_chain, with storage normalization, raw probes,
 //! constant-key materialization and error formatting supplied by the VM.
+//! Index writes use assign_chain, with normalized keys, cached handler
+//! replies, capacity, and committing storage effects supplied by the VM.
 //!
 //! primitive_math, Control::prepare and Control::advance are arbitrary
 //! functions of their arguments.
@@ -67,6 +69,9 @@ use fallback_kernel::{arithmetic_event_index, arithmetic_operands};
 #[path = "../src/kernels/index_chain.rs"]
 mod index_chain_kernel;
 use index_chain_kernel::lookup_chain;
+#[path = "../src/kernels/index_assign.rs"]
+mod index_assign_kernel;
+use index_assign_kernel::assign_chain;
 #[path = "../src/kernels/at.rs"]
 mod at_kernel;
 pub(crate) use at_kernel::*;
@@ -158,7 +163,7 @@ impl Instruction {
 #[derive(Clone,Copy)]
 enum Blame { Raw, Register(usize), Upvalue(usize), Assignment(bool,usize), Arithmetic(Instruction),
     Uncallable(usize), Global(usize), Loop, Unsupported, Instruction, Metamethod(&'static str), MalformedHelper,
-    IndexType(Value), IndexLimit, FieldKey, MissingClose }
+    IndexType(Value), IndexLimit, FieldKey, MissingClose, AssignmentLimit }
 
 #[derive(Clone,Copy)]
 struct Error { blame: Blame, cause: u64, pc: usize }
@@ -696,7 +701,11 @@ impl Detach for Frame {
     }
 }
 
+type AssignmentKey = Value;
+enum WriteEffect { Overwrite, Missing(Option<usize>), FastInsert }
+
 enum Ev {
+    IndexWrite(usize, Value, Value, WriteEffect),
     ReadUp(usize), WriteUp(usize,Value), Lookup(Value,Value), LookupConstant(Value,usize),
     Assign(Value,Value,Value), Unary(&'static str,Value), Binary(&'static str,Value,Value),
     Helper(Instruction,Seq<Value>), Hook, Expose(usize,usize), Table(Instruction,usize),
@@ -719,6 +728,7 @@ struct Lua {
     // Raw fields and outcomes of primitive computation after a missing method.
     methods: Vec<(Value, &'static str, Value)>, miss: Result<Value>,
     index_hits: Vec<(usize, Value, Value)>,
+    assignment_meta: Option<usize>, assignment_vacant: bool,
     // What the loop accelerator leaves in the registers and returns.
     accelerated: Vec<Value>, accelerate_result: Result<()>,
     // SETLIST, CALL, RETURN and the variadic setups.
@@ -817,8 +827,36 @@ impl Lua {
         ensures out == blamed(Blame::IndexLimit, raw(), 0),
     { Error { blame: Blame::IndexLimit, cause: 0, pc: 0 } }
     fn assign_op(&mut self, base: Value, key: Value, value: Value) -> (out: Result<Operation>)
-        ensures out == answer(*old(self)), logged(*old(self), *final(self), Ev::Assign(base, key, value)),
-    { self.take(Ghost(Ev::Assign(base, key, value))) }
+        ensures selected_assignment(assignment_answers(*old(self)), old(self).log@.push(Ev::Assign(base, key, value)),
+            final(self).log@, base, key, value, out),
+    {
+        self.record(Ghost(Ev::Assign(base, key, value)));
+        assign_chain(self, base, key, value)
+    }
+    fn assignment_existing(&self, id: usize, key: &AssignmentKey) -> (out: bool)
+        ensures out == (index_raw(index_answers(*self), id, *key) is Some),
+    { self.index_probe(id, *key).is_some() }
+    fn assignment_method(&self, base: &Value) -> (out: (Option<usize>, Option<Value>))
+        ensures out == (self.assignment_meta, probe(self.methods@, *base, "__newindex")),
+    { (self.assignment_meta, self.metamethod(base, "__newindex")) }
+    fn assignment_callback_key(&self, key: &AssignmentKey) -> (out: Value)
+        ensures out == *key,
+    { *key }
+    fn assignment_overwrite(&mut self, id: usize, key: AssignmentKey, value: Value) -> (out: Result<()>)
+        ensures out == Ok::<(), Error>(()), logged(*old(self), *final(self), Ev::IndexWrite(id, key, value, WriteEffect::Overwrite)),
+    { self.record(Ghost(Ev::IndexWrite(id, key, value, WriteEffect::Overwrite))); Ok(()) }
+    fn assignment_missing(&mut self, id: usize, meta: Option<usize>, key: AssignmentKey, value: Value) -> (out: Result<()>)
+        ensures out == old(self).unit, logged(*old(self), *final(self), Ev::IndexWrite(id, key, value, WriteEffect::Missing(meta))),
+    { self.record(Ghost(Ev::IndexWrite(id, key, value, WriteEffect::Missing(meta)))); self.unit }
+    fn assignment_vacancy(&self, id: usize, key: &AssignmentKey, value: &Value) -> (out: bool)
+        ensures out == self.assignment_vacant,
+    { self.assignment_vacant }
+    fn assignment_fast_insert(&mut self, id: usize, key: AssignmentKey, value: Value) -> (out: Result<()>)
+        ensures out == old(self).unit, logged(*old(self), *final(self), Ev::IndexWrite(id, key, value, WriteEffect::FastInsert)),
+    { self.record(Ghost(Ev::IndexWrite(id, key, value, WriteEffect::FastInsert))); self.unit }
+    fn assignment_chain_error(&self) -> (out: Error)
+        ensures out == blamed(Blame::AssignmentLimit, raw(), 0),
+    { Error { blame: Blame::AssignmentLimit, cause: 0, pc: 0 } }
     fn prepare_register_unary(&mut self, op: &'static str, value: Value) -> (out: Result<Operation>)
         ensures out == answer(*old(self)), logged(*old(self), *final(self), Ev::Unary(op, value)),
     { self.take(Ghost(Ev::Unary(op, value))) }
@@ -1049,13 +1087,13 @@ spec fn index_value(s: IndexAnswers, base: Value, key: Value) -> Option<Value> {
     if let Value::Table(id) = base { index_raw(s, id, key) } else { None }
 }
 
-spec fn index_reached(s: IndexAnswers, root: Value, key: Value, hops: nat) -> Option<Value>
+spec fn reached(s: IndexAnswers, root: Value, key: Value, hops: nat, field: &'static str) -> Option<Value>
     decreases hops,
 {
     if hops == 0 { Some(root) } else {
-        match index_reached(s, root, key, (hops - 1) as nat) {
+        match reached(s, root, key, (hops - 1) as nat, field) {
             Some(base) if index_value(s, base, key) is None =>
-                match probe(s.methods, base, "__index") {
+                match probe(s.methods, base, field) {
                     Some(v) if !(v is Function || v is Native) => Some(v),
                     _ => None,
                 },
@@ -1063,6 +1101,66 @@ spec fn index_reached(s: IndexAnswers, root: Value, key: Value, hops: nat) -> Op
         }
     }
 }
+
+spec fn index_reached(s: IndexAnswers, root: Value, key: Value, hops: nat) -> Option<Value> {
+    reached(s, root, key, hops, "__index")
+}
+
+spec fn assignment_reached(s: IndexAnswers, root: Value, key: Value, hops: nat) -> Option<Value> {
+    reached(s, root, key, hops, "__newindex")
+}
+
+struct AssignmentAnswers {
+    index: IndexAnswers, meta: Option<usize>, vacant: bool, write: Result<()>,
+}
+
+spec fn assignment_answers(vm: Lua) -> AssignmentAnswers {
+    AssignmentAnswers { index: index_answers(vm), meta: vm.assignment_meta, vacant: vm.assignment_vacant, write: vm.unit }
+}
+
+spec fn assignment_terminal(s: AssignmentAnswers, before: Seq<Ev>, after: Seq<Ev>, base: Value, key: Value,
+                            value: Value, hops: nat, out: Result<Operation>) -> bool {
+    let write = |id: usize, how: WriteEffect, result: Result<()>| {
+        after == before.push(Ev::IndexWrite(id, key, value, how))
+            && out == match result {
+                Ok(()) => Ok::<Operation, Error>(Operation::Ready(Value::Nil)),
+                Err(e) => Err::<Operation, Error>(e),
+            }
+    };
+    if base is Table && index_value(s.index, base, key) is Some {
+        write(base->Table_0, WriteEffect::Overwrite, Ok(()))
+    } else if hops == 2000 {
+        if base is Table && s.vacant { write(base->Table_0, WriteEffect::FastInsert, s.write) }
+        else { after == before && out == Err::<Operation, Error>(blamed(Blame::AssignmentLimit, raw(), 0)) }
+    } else {
+        match probe(s.index.methods, base, "__newindex") {
+            None if base is Table => write(base->Table_0, WriteEffect::Missing(s.meta), s.write),
+            None => after == before && out == Err::<Operation, Error>(blamed(Blame::IndexType(base), raw(), 0)),
+            Some(f) if f is Native || f is Function => after == before && (out matches Ok(Operation::Call(callee, args, event))
+                && callee == f && args@ == seq![base, key, value] && event == "newindex"),
+            _ => false,
+        }
+    }
+}
+
+spec fn selected_assignment(s: AssignmentAnswers, before: Seq<Ev>, after: Seq<Ev>, root: Value,
+                            key: Value, value: Value, out: Result<Operation>) -> bool {
+    exists |hops: nat| hops <= 2000 && match #[trigger] assignment_reached(s.index, root, key, hops) {
+        Some(base) => assignment_terminal(s, before, after, base, key, value, hops, out),
+        None => false,
+    }
+}
+
+spec fn assignment_answer(v0: Lua, v1: Lua, base: Value, key: Value, value: Value, out: Result<Operation>) -> bool {
+    selected_assignment(assignment_answers(v0), v0.log@, v1.log@, base, key, value, out)
+}
+
+proof fn assignment_exit(v0: Lua, v1: Lua, root: Value, base: Value, key: Value,
+                         value: Value, hops: nat, out: Result<Operation>)
+    requires hops <= 2000, assignment_reached(index_answers(v0), root, key, hops) == Some(base),
+        assignment_terminal(assignment_answers(v0), v0.log@, v1.log@, base, key, value, hops, out),
+    ensures assignment_answer(v0, v1, root, key, value, out),
+{}
 
 spec fn index_terminal(s: IndexAnswers, base: Value, key: Value, hops: nat, out: Result<Operation>) -> bool {
     match index_value(s, base, key) {
@@ -1560,6 +1658,14 @@ spec fn assign_key(r: Frame, name: Opcode, ins: Instruction) -> Result<Value> {
     }
 }
 
+spec fn assignment_selected(v0: Lua, v1: Lua, r0: Frame, r1: Frame, request: Seq<Ev>,
+                            base: Value, key: Value, value: Value, blame: Blame,
+                            out: Result<Option<Step>>) -> bool {
+    exists |ans: Result<Operation>, effects: Seq<Ev>|
+        #[trigger] selected_assignment(assignment_answers(v0), request, effects, base, key, value, ans)
+        && selected(effects, ans, v1, r0, r1, Destination::Discard, None, Some(blame), out)
+}
+
 spec fn write_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, name: Opcode, ins: Instruction,
                    out: Result<Option<Step>>) -> bool {
     let up = name == Opcode::Settabup;
@@ -1568,8 +1674,9 @@ spec fn write_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, name: Opcode, ins: In
     let value = if ins.flag { got(r0.consts@, ins.rc as int) } else { got(r0.regs@, ins.rc as int) };
     let read = if up { v0.log@.push(Ev::ReadUp(ins.ra)) } else { v0.log@ };
     if base is Ok && key is Ok && value is Ok {
-        selected(read.push(Ev::Assign(base->Ok_0, key->Ok_0, value->Ok_0)), answer(v0), v1, r0, r1,
-                 Destination::Discard, None, Some(Blame::Assignment(up, ins.ra)), out)
+        let request = read.push(Ev::Assign(base->Ok_0, key->Ok_0, value->Ok_0));
+        assignment_selected(v0, v1, r0, r1, request, base->Ok_0, key->Ok_0, value->Ok_0,
+                            Blame::Assignment(up, ins.ra), out)
     } else {
         upfront(r0, r1, v1, out)
     }

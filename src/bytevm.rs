@@ -3,7 +3,7 @@
 pub(crate) mod register_loop;
 
 use super::locals::{extra_field, shared_extra, with_extra};
-pub(crate) use super::meta::{Operation, numeric_primitive};
+pub(crate) use super::meta::{AssignmentKey, Operation, numeric_primitive};
 use super::{Key, Lua, Rc, RefCell, Result, Slot, Value, Values, at, table_id};
 use crate::cells::Detach;
 use crate::chunk::{Constant, Proto};

@@ -6069,7 +6069,7 @@ let method = method?;
             ("LOOKUP ERRORS", meta, r"^    pub\(crate\) fn index_error\(.*?^    \}\n\n    pub\(crate\) fn index_chain_error\(.*?^    \}"),
             ("ASSIGN", meta, r"^    (?:pub\((?:super|crate)\) )?fn assign_op\(.*?^    \}"),
             ("RAW SET", meta, r"^    pub\(super\) fn raw_set\(.*?^    \}"),
-            ("ASSIGN SLOT", meta, r"^    (?:pub\((?:super|crate)\) )?fn assign_slot\(.*?^    \}"),
+            ("ASSIGN SLOT", meta, r"^    fn assign_slot\(.*?^    pub\(crate\) fn assignment_chain_error\(.*?^    \}"),
             ("GLOBAL READ", rust, r"^    pub\(super\) fn lookup\(self, target:.*?^    \}"),
             ("GLOBAL VALUE", rust, r"^    fn value\(name: .*?^    \}"),
             ("GLOBAL ARGS", vm, r"^    pub fn set_arg_strings\(.*?^    \}"),

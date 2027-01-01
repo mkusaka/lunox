@@ -1192,8 +1192,16 @@ Existing partial evidence in [dispatch.rs](dispatch.rs):
   absence on a table from a type error. At 2,000 redirects it permits only
   the last raw probe. Changing that hit to nil fails Verus (230/1).
   Constant-field materialization, normalization, raw field/metatable
-  replies and error decoration are VM answers. `write_post` and
-  `unary_post` still start from arbitrary selected-operation answers.
+  replies and error decoration are VM answers.
+- `write_post` composes `assign_chain` for SETTABUP, SETTABLE, SETI and
+  SETFIELD. A stored field bypasses `__newindex`. Otherwise the proof
+  follows redirects to a setter, the missing-field write, or an error.
+  At the limit it permits only overwrite or fast insert, not another
+  handler or a slow insert (a slow-insert mutation fails, 272/1). Key
+  normalization, negative-cache reads/updates and actual writes are
+  VM adapters (`assignment-setters.lua`, `chain-capacity.lua`,
+  `lowering-index.lua`). `unary_post` still starts from a selected-operation
+  answer.
 - **E** is `register_follow`: it joins the indicated local contract to
   the runtime's `follow`. An `Err(e)` becomes `Follow::Raise(e)` without
   another token or a native level change. E also applies to the named
@@ -1244,10 +1252,10 @@ Existing partial evidence in [dispatch.rs](dispatch.rs):
 | 12 GETTABLE | `register_step` | R | `read_post` (local) | key normalization, raw probes, blame |
 | 13 GETI | `register_step` | R | `read_post` (local) | integer key, raw probes, blame |
 | 14 GETFIELD | `register_step` | R | `read_post` (local) | constant key, raw probes, blame |
-| 15 SETTABUP | `register_step` | R | | Cells, upvalue read, assignment, blame |
-| 16 SETTABLE | `register_step` | R | | assignment, blame |
-| 17 SETI | `register_step` | R | | assignment, blame |
-| 18 SETFIELD | `register_step` | R | | assignment, blame |
+| 15 SETTABUP | `register_step` | R | `write_post` + E | Cells, upvalue read, normalized key, cache/storage replies, blame |
+| 16 SETTABLE | `register_step` | R | `write_post` + E | normalized key, cache/storage replies, blame |
+| 17 SETI | `register_step` | R | `write_post` + E | integer key, cache/storage replies, blame |
+| 18 SETFIELD | `register_step` | R | `write_post` + E | constant key, cache/storage replies, blame |
 | 19 NEWTABLE | `register_step` | — | `step_post` + E | allocation |
 | 20 SELF | `register_step` | R | `read_post` (local) | constant key, raw probes, blame |
 | 21 ADDI | `register_step` | R, H | `math_post` | arithmetic answers (below) |
