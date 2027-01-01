@@ -1,6 +1,6 @@
 //! Structural close-list projection used by both finalization and transitions.
-//! The concrete register/slot pop is still pinned to bytevm.rs.
 use super::Slot;
+use crate::closing::pop_close_register;
 use vstd::prelude::*;
 
 verus! {
@@ -26,13 +26,7 @@ impl CloseSlots {
             }
         }),
     {
-        // START RUST
-        if *self.registers.last()? < reg {
-            return None;
-        }
-        self.registers.pop();
-        self.values.pop()
-        // END RUST
+        pop_close_register(&mut self.registers, &mut self.values, reg)
     }
 }
 }

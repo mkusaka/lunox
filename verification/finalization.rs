@@ -17,6 +17,7 @@ use host_budget::{allowance,callback_starts,reserved,residue,sweep_batches,sweep
 #[path = "fragments/close_slots.rs"]
 mod close_slots;
 use close_slots::CloseSlots as CloseStack;
+mod closing;
 
 verus! {
 fn schedule(ids:&Vec<usize>,live:&Vec<bool>) -> (out:(Vec<usize>,Vec<usize>))

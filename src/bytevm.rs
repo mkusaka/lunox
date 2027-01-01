@@ -8,6 +8,7 @@ use super::{Key, Lua, Rc, RefCell, Result, Slot, Value, Values, at, table_id};
 use crate::cells::Detach;
 use crate::chunk::{Constant, Proto};
 use crate::kernels::arguments::{argument_gap, hole_prefix};
+use crate::kernels::closing::{close_register_in_order, pop_close_register, push_close_register};
 use crate::kernels::concat::concat_window;
 use crate::kernels::constructor::list_key;
 use crate::kernels::continuation::error_argument;
@@ -59,22 +60,17 @@ pub(crate) fn take_close_target(cell: Slot) -> Value {
 
 impl CloseStack {
     fn add(&mut self, vm: &Lua, reg: usize, cell: &Slot, value: &Value, name: &str) -> Result<()> {
-        if matches!(self.registers.last(), Some(&last) if last >= reg) {
+        if !close_register_in_order(&self.registers, reg) {
             return Err("out of order to-be-closed register".into());
         }
         if vm.needs_close(name, value)? {
-            self.values.push(cell.clone());
-            self.registers.push(reg);
+            push_close_register(&mut self.registers, &mut self.values, reg, cell.clone());
         }
         Ok(())
     }
 
     pub(crate) fn pop_from(&mut self, reg: usize) -> Option<Slot> {
-        if *self.registers.last()? < reg {
-            return None;
-        }
-        self.registers.pop();
-        self.values.pop()
+        pop_close_register(&mut self.registers, &mut self.values, reg)
     }
 }
 

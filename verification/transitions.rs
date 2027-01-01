@@ -40,7 +40,7 @@ mod handlers;
 use handlers::{native_call_error_at, native_call_full};
 
 mod closing;
-use closing::{Closing, close_each};
+use closing::{Closing, close_each, close_register_in_order, push_close_register};
 
 #[path = "fragments/close_slots.rs"]
 mod close_slots;
@@ -118,6 +118,27 @@ fn take_close_target(cell:Slot) -> (out:Value)
     cell
 }
 
+// Frame-life traces observe relative marker order, not absolute register
+// numbers. A full-frame CLOSE uses level zero in either representation.
+fn project_close_stack(slots: &mut Vec<Slot>) -> (out: CloseStack)
+    ensures out.values@ == old(slots)@, out.registers.len() == old(slots).len(),
+        final(slots)@.len() == 0,
+        forall|i: int| 0 <= i < out.registers.len() ==> #[trigger] out.registers@[i] == i,
+{
+    let count = slots.len();
+    let mut registers = Vec::new();
+    while registers.len() < count
+        invariant registers.len() <= count,
+            forall|i: int| 0 <= i < registers.len() ==> #[trigger] registers@[i] == i,
+        decreases count - registers.len(),
+    {
+        registers.push(registers.len());
+    }
+    let mut values = Vec::new();
+    std::mem::swap(&mut values, slots);
+    CloseStack { registers, values }
+}
+
 struct Frame {
     closers:Vec<Slot>,
     native_dispatch:bool,
@@ -140,7 +161,10 @@ impl Frame {
             old(self).closers.len()>0 ==> out==Some(old(self).closers@.last())
                 && final(self).closers@==old(self).closers@.drop_last(),
     {
-        match self.closers.pop() {
+        let mut closers = project_close_stack(&mut self.closers);
+        let slot = closers.pop_from(0);
+        self.closers = closers.values;
+        match slot {
             Some(slot) => Some(live_result(&slot)),
             None => None,
         }
@@ -2025,7 +2049,12 @@ fn move_register(stack: &mut Stack, depth: usize, floor: usize, Ghost(sync): Gho
     let slot = Value::Token(*made);
     *made += 1;
     let Some(Activation::Lua(frame)) = stack.last_mut() else { assert(false); return Ghost(g); };
-    frame.closers.push(slot);
+    let mut closers = project_close_stack(&mut frame.closers);
+    let reg = closers.registers.len();
+    let allowed = close_register_in_order(&closers.registers, reg);
+    assert(allowed);
+    push_close_register(&mut closers.registers, &mut closers.values, reg, slot);
+    frame.closers = closers.values;
     let ghost h = Log { made: g.made + 1, ..g };
     proof {
         let t = stack@;
@@ -2084,21 +2113,11 @@ fn move_close(stack: &mut Stack, depth: usize, floor: usize, Ghost(sync): Ghost<
 {
     let ghost s = stack@;
     let Some(Activation::Lua(frame)) = stack.last_mut() else { return Ghost(g); };
-    let count = frame.closers.len();
-    // This event selects a full-frame close (base zero). The absolute
-    // indices of these already selected live slots are not in the trace.
-    let mut closers = CloseStack { registers: Vec::new(), values: Vec::new() };
-    while closers.registers.len() < count
-        invariant closers.registers.len() <= count,
-        decreases count - closers.registers.len(),
-    {
-        closers.registers.push(closers.registers.len());
-    }
-    std::mem::swap(&mut closers.values, &mut frame.closers);
+    let mut closers = project_close_stack(&mut frame.closers);
     let mut pending = Some((0, None));
     let action = advance_close(&mut closers, &mut pending);
     assert(action == CloseAction::Call(s.last()->Lua_0.closers@.last()));
-    std::mem::swap(&mut closers.values, &mut frame.closers);
+    frame.closers = closers.values;
     proof {
         assert(stack@.drop_last() =~= s.drop_last());
         take_good(depth as int, floor as int, sync, s, stack@, g, coroutine);

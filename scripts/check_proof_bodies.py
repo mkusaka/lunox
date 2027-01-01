@@ -23,7 +23,6 @@ KERNELS = [
     ("coroutine", "host_switch", "switch"),
     ("ops", "fragments/registration", "truth"),
     ("vm", "fragments/registration", "needs_close"),
-    ("bytevm", "fragments/registration", "add"),
     ("vm", "fragments/lookup", "close_metamethod"),
     ("diagnostics", "fragments/retry", "protected_error"),
     ("gc", "fragments/handler_roots", "slot"),
@@ -54,7 +53,6 @@ KERNELS = [
     ("table", "fragments/table_scans", "sort_swap"),
     ("table", "fragments/table_scans", "partition"),
     ("table", "fragments/table_scans", "sort_range"),
-    ("bytevm", "fragments/close_slots", "pop_from"),
     ("register_loop", "batch", "batch"),
     ("coroutine", "fragments/protected", "recovery_handler"),
     ("ops", "register", "shift"),
@@ -4167,7 +4165,7 @@ impl Sweeping for Lua {
     if name == "record_close_success":
         signature = "fn record_close_success(active: &mut Option<CloseHandler>, transformed: bool)"
         rust = rust.replace(signature + " {", signature + " -> () {")
-    if model == "fragments/registration" and name == "add":
+    if model == "fragments/registration" and name == "needs_close":
         compiler = (ROOT / "src/codegen.rs").read_text(encoding="utf8")
         levels = """Stmt::Local(names, _) | Stmt::CloseLocal(names, _, _) => level += names.len(),
                 Stmt::LocalFunction(_, _) => level += 1,
@@ -4182,6 +4180,9 @@ impl Sweeping for Lua {
         }"""
         if compiler.count(levels) != 1 or compiler.count(jump) != 1 or kernel.count(close) != 1:
             raise ValueError("review nonterminal label level and CLOSE emission")
+        bytevm = (ROOT / "src/bytevm.rs").read_text(encoding="utf8")
+        if bytevm.count('return Err("out of order to-be-closed register".into());') != 1:
+            raise ValueError("review close registration diagnostic for register order")
     if model == "fragments/registration":
         if name == "truth":
             rust = rust.replace("pub fn truth(", "fn truth(")
@@ -4190,15 +4191,10 @@ impl Sweeping for Lua {
             if len(methods) != 1:
                 raise ValueError(f"expected one close registration method {name}")
             rust = dedent(methods[0])
-            # Verus tracks the failure variant. Guard both original
-            # diagnostics before projecting their formatted string.
-            diagnostic, reason = {
-                "needs_close": ("""format!("variable '{name}' got a non-closable value")""", "NotClosable"),
-                "add": ('"out of order to-be-closed register".into()', "Order"),
-            }[name]
+            diagnostic = """format!("variable '{name}' got a non-closable value")"""
             if rust.count(diagnostic) != 1:
                 raise ValueError(f"review close registration diagnostic in {name}")
-            rust = rust.replace(diagnostic, "Reason::" + reason)
+            rust = rust.replace(diagnostic, "Reason::NotClosable")
     if name == "close_arguments":
         coroutine = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
         select_base = """    fn take_base_closers(&mut self) -> Values {
@@ -7008,7 +7004,7 @@ fn publish_integer(cell: &Slot, value: i64) {
     if name in ("sort_get", "sort_swap", "partition", "sort_range", "identity",
                 "host_lua_status", "test_count", "has_thread", "resumed_prefix", "is_yieldable", "enter", "leave", "switch",
                 "value", "sequence_read", "sequence_write", "copy_index",
-                "close_metamethod", "protected_error", "set_host_hook", "frame", "mark", "restore", "finish_mark", "batch", "pop_from", "pause_hook", "take_destination",
+                "close_metamethod", "protected_error", "set_host_hook", "frame", "mark", "restore", "finish_mark", "batch", "pause_hook", "take_destination",
                 "threshold", "due", "register_overflow", "charges_until_due", "forget_wrapper", "truncate", "accept", "complete"):
         methods = re.findall(rf"^    (?:pub\((?:super|crate)\) )?fn {name}\(.*?^    \}}$", rust, re.M | re.S)
         if len(methods) != 1:
