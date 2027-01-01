@@ -1390,7 +1390,9 @@ pub(crate) fn while_loop(g: &mut Generator<'_>, test: &Expr, body: &Block) -> Re
                 assert(no_tbc_words(start,words,body_start as int)) by {
                     reveal(no_tbc_words);
                     assert forall |i: int| body_start <= i < words.code.len() && !stopped(start,words,i)
-                        implies tag(#[trigger] words.code[i]) != 55 by { assert(words.code[i] == patched.code[i]); }
+                        implies tag(#[trigger] words.code[i]) != 55 && tag(words.code[i]) != 75 by {
+                            assert(words.code[i] == patched.code[i]);
+                        }
                 }
             }
             looped_out(start, words, patched, g@, body_start as int, *test, *body);

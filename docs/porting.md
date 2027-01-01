@@ -208,7 +208,10 @@ Two diagnostic differences to reproduce in the lowering lane:
 When a Lua comparator fails with a runtime error inside `table.sort`, the
 traceback seen by an `xpcall` handler has one extra entry without a line
 number. `luaL_dofile` on an absolute path reports errors with the file name
-only, where Lua keeps the path as given.
+only, where Lua keeps the path as given. The standalone CLI also uses the
+file name for a script passed with a relative directory. For example, the
+iterator admission error in `tests/lua/lowering-iterator-close.lua` has the
+same message body as Lua, but Lua includes `tests/lua/` in the prefix.
 
 ## Reproduction and triage
 

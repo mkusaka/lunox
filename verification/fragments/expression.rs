@@ -35,6 +35,10 @@ mod world_threading;
 #[path = "close_edge.rs"]
 mod closing;
 
+#[path = "iterator_prep.rs"]
+mod iterator_prep;
+use iterator_prep::*;
+
 verus! {
 pub(crate) type M = spec_fn(Ctx, Store) -> Option<(Value, Store)>;
 
@@ -1215,6 +1219,7 @@ pub(crate) closed spec fn world_step(l: Layout, a: Snapshot, code: Seq<u32>) -> 
     else if let Some(out) = indexed_answer(l, a, code) { out }
     else if numeric_answer(l,a,code).is_some() { math_answered(l,a,code) }
     else if valid(&l, a.0, a.1, a.2, a.3, code) { transition(&l, a.0, a.1, a.2, a.3, code) }
+    else if tag(w) == 75 && iterator_prep_answer(l,a,code).is_some() { iterator_prep_answer(l,a,code).unwrap() }
     else if asks(l, a, code) { answered(l, a, code) }
     else if tag(code[a.3]) == 55 {
         let (error,h) = tbc_answer(l,a,w).unwrap();
@@ -1227,7 +1232,7 @@ pub(crate) closed spec fn world_step(l: Layout, a: Snapshot, code: Seq<u32>) -> 
     else { math_answered(l, a, code) }
 }
 
-pub(super) open spec fn world_enabled(l:Layout,a:Snapshot,code:Seq<u32>) -> bool {
+pub(super) closed spec fn world_enabled(l:Layout,a:Snapshot,code:Seq<u32>) -> bool {
     if tag(code[a.3]) == 54 {
         0 <= a.3 < code.len() && l.regs.len() <= a.0.len() && a_of(code[a.3]) <= l.regs.len()
             && drain_scope(a_of(code[a.3]) as usize, a.0.take(l.regs.len() as int), heap(l,a), None).is_some()
@@ -1235,6 +1240,8 @@ pub(super) open spec fn world_enabled(l:Layout,a:Snapshot,code:Seq<u32>) -> bool
     valid(&l,a.0,a.1,a.2,a.3,code) || asks(l,a,code) || math_answer(l,a,code).is_some()
         || concat_answer(l,a,code).is_some() || compare_answer(l,a,code).is_some()
         || indexed_answer(l,a,code).is_some() || iterator_answer(l,a,code).is_some() || drained(l,a,code).is_some()
+        || (0 <= a.3 < code.len() && l.regs.len() <= a.0.len() && tag(code[a.3]) == 75
+            && iterator_prep_answer(l,a,code).is_some())
         || (0 <= a.3 < code.len() && l.regs.len() <= a.0.len() && tag(code[a.3]) == 55
             && tbc_answer(l,a,code[a.3]).is_some())
     }
@@ -1304,7 +1311,7 @@ proof fn concat_keeps_registrations(l: Layout, vs: Seq<Value>, h: Heap, reply: (
 #[verifier::spinoff_prover]
 proof fn trace_without_tbc(l: Layout, code: Seq<u32>, a: Snapshot, d: Snapshot, n: nat, level: int)
     requires world_trace(l,a,code,n) == Some(d), !close_pending(a.1,level),
-        forall |i: int| 0 <= i < code.len() ==> tag(#[trigger] code[i]) != 55,
+        forall |i: int| 0 <= i < code.len() ==> tag(#[trigger] code[i]) != 55 && tag(code[i]) != 75,
     ensures !close_pending(d.1,level),
     decreases n,
 {
@@ -1513,6 +1520,7 @@ proof fn unanswered(l: Layout, a: Snapshot, code: Seq<u32>, n: nat)
     assert(indexed_answer(l, a, code).is_none());
     assert(iterator_answer(l, a, code).is_none());
     assert(tbc_answer(l, a, w).is_none()) by { reveal(tbc_answer); }
+    unanswered_iterator_prep(l,a,code);
     unanswered_drain(l, a, code, None, (code.len() - a.3) as nat);
     if n > 0 && valid(&l, a.0, a.1, a.2, a.3, code) {
         unanswered(l, transition(&l, a.0, a.1, a.2, a.3, code), code, (n - 1) as nat);
@@ -3905,6 +3913,7 @@ proof fn materialized(a: Gen, t: Gen, b: Gen, e: Expr, dest: int)
 }
 
 // Calls can change the heap but cannot write this frame's locals.
+#[verifier::spinoff_prover]
 proof fn eval_locals(e: Expr, g: Scope, x: Ctx, s: Store)
     ensures eval(e, g, x, s).is_some() ==> eval(e, g, x, s).unwrap().1.locals == s.locals
         && registrations(eval(e,g,x,s).unwrap().1) == registrations(s),

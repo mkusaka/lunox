@@ -2874,13 +2874,15 @@ is stated for integer control values and a nonzero step: the number of
 passes is that of the `countdown` kernel. Its count and step sit in two
 registers that no name refers to, and its meaning is defined only when the
 body leaves them alone and leaves an integer in the loop variable, because
-`other_step` is arbitrary. `generic_loop` is a kernel only so far: its
-contract restores the scope, the top and the pending breaks.
+`other_step` is arbitrary. `generic_loop` evaluates all four inputs before
+TFORPREP. `iterator_prep_step` admits the fourth input at A+2 before the
+swap, or unwinds with the rejected admission's error without calling the
+iterator. Exhaustion and break reach the same final CLOSE; the loop body
+uses the shared lexical close before the next TFORCALL.
 
-The recursion over statements in statement.rs terminates, by the structure
-of the statement tree. That leaves out the recursions behind
-`other_statement`: through closures, and through the body of a generic for,
-whose kernel has no measure.
+Statement lowering, including the body of a generic for, recurses on the
+statement tree. The termination proof does not cover closure recursion
+behind `other_statement`.
 
 `parameter_slots` shows that parameter locals, an empty pool and visible
 captures satisfy the emitter invariant. That the generator constructors in

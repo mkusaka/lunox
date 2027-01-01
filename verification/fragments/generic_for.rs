@@ -1,4 +1,4 @@
-//! Generic for in the answered-call model, with an inactive closing slot.
+//! Generic for in the answered-call model, including its hidden closer.
 use super::*;
 
 verus! {
@@ -19,7 +19,7 @@ pub(super) closed spec fn advance(round: spec_fn(Store) -> Run, x: Ctx, s: Store
             Some((values, heap)) => {
                 let t = Store { outside: heap.outside, log: heap.log, id: heap.id, ..s };
                 let slots = padded(values, count);
-                if slots[0] == Value::Nil { Some((Outcome::Normal, t)) }
+                if slots[0] == Value::Nil { Some((Outcome::LoopDone(t.locals + seq![f,state,close]),t)) }
                 else {
                     let u = Store { locals: t.locals + seq![f, state, close] + slots, ..t };
                     match round(u) {
@@ -42,7 +42,7 @@ pub(super) closed spec fn advance(round: spec_fn(Store) -> Run, x: Ctx, s: Store
 pub(super) closed spec fn enter_iterator(names: Seq<String>, vals: Seq<Expr>, g: Scope, x: Ctx, s: Store)
     -> Option<(Seq<Value>, Store)> {
     match given(vals, 4, g, x, s) {
-        Some((vs, t)) => if names.len() > 0 && !live(padded(vs, 4)[3]) { Some((padded(vs, 4), t)) } else { None },
+        Some((vs, t)) => if names.len() > 0 { Some((padded(vs, 4), t)) } else { None },
         None => None,
     }
 }
@@ -55,11 +55,25 @@ pub(super) closed spec fn iterator_body(body: Block) -> IteratorBody
     |g: Scope, x: Ctx| iterable(body, g, x)
 }
 
+closed spec fn iterator_admission(it: Seq<Value>,t: Store) -> Option<(Option<Value>,Store)> {
+    if !live(it[3]) { Some((None,t)) } else {
+        let regs = t.locals + seq![it[0],it[1],it[3]];
+        match admit_closer((t.locals.len()+2) as usize,regs,store_heap(t)) {
+            Some((error,h)) => Some((error,Store{ outside:h.outside,log:h.log,id:h.id,..t })),
+            None => None,
+        }
+    }
+}
+
 closed spec fn generic_at(names: Seq<String>, vals: Seq<Expr>, round: IteratorBody, g: Scope, n: nat, x: Ctx, s: Store) -> Run {
     match enter_iterator(names, vals, g, x, s) {
         None => None,
-        Some((it, t)) => advance(round(bound(g, names, s.locals.len() + 3int), x), x, t,
-            it[0], it[1], it[3], it[2], names.len() as int, n),
+        Some((it,t)) => match iterator_admission(it,t) {
+            Some((None,u)) => advance(round(bound(g,names,s.locals.len()+3int),x),x,u,
+                it[0],it[1],it[3],it[2],names.len() as int,n),
+            Some((Some(err),u)) => Some((Outcome::Raised(err),u)),
+            None => None,
+        },
     }
 }
 
@@ -102,7 +116,7 @@ proof fn iterator_round(round: spec_fn(Store) -> Run, x: Ctx, s: Store, f: Value
         let h = reply.1;
         let t = Store { outside: h.outside, log: h.log, id: h.id, ..s };
         let out = advance(round, x, s, f, state, close, ctrl, count, n);
-        if slots[0] == Value::Nil { out == Some((Outcome::Normal, t)) }
+        if slots[0] == Value::Nil { out == Some((Outcome::LoopDone(t.locals+seq![f,state,close]),t)) }
         else {
             let u = Store { locals: s.locals + seq![f, state, close] + slots, ..t };
             let base = s.locals.len() as int;
@@ -309,6 +323,52 @@ proof fn iterator_fetch(a: Gen, p: Gen, q: Gen, w: Gen, names: Seq<String>, body
 }
 
 #[verifier::spinoff_prover]
+proof fn iterator_exhausted(a: Gen,p: Gen,q: Gen,w: Gen,names: Seq<String>,body: Block,x: Ctx,
+                            code: Seq<u32>,origin: Snapshot,c: Snapshot,to: int,reply: Seq<Value>,h: Heap)
+    requires iterator_words(a,p,q,w,names,body), halts(a,w,x,code,origin,to),
+        c.3 == w.code.len()-2 && c.0.len() == origin.0.len() && names.len() > 0,
+        iterator_request(x.l,heap(x.l,c),c.0[a.top],c.0[a.top+1],c.0[a.top+3],names.len() as int) == Some((reply,h)),
+        padded(reply,names.len() as int)[0] == Value::Nil,
+    ensures ({
+        let t = Store{ locals:store(a,x,c).locals,outside:h.outside,log:h.log,id:h.id };
+        let regs = c.0.take(a.top+3);
+        exists |d: Snapshot| #[trigger] pending_loop_arrived(a,w,x,code,c,d,Outcome::LoopDone(regs),t,to)
+    }),
+{
+    let d = iterator_fetch(a,p,q,w,names,body,x,code,origin,c,to,reply,h);
+    let t = Store{ locals:store(a,x,c).locals,outside:h.outside,log:h.log,id:h.id };
+    let regs = c.0.take(a.top+3);
+    assert(clip(t,a.top).locals =~= t.locals);
+    assert(d.0.take(a.top+3) =~= regs);
+    assert(pending_loop_arrived(a,w,x,code,c,d,Outcome::LoopDone(regs),t,to));
+}
+
+#[verifier::spinoff_prover]
+proof fn iterator_body_edge(a: Gen,p: Gen,q: Gen,w: Gen,names: Seq<String>,body: Block,x: Ctx,
+                            code: Seq<u32>,origin: Snapshot,c: Snapshot,to: int,reply: Seq<Value>,h: Heap,bo: Outcome,v: Store)
+    -> (next: Snapshot)
+    requires iterator_words(a,p,q,w,names,body), halts(a,w,x,code,origin,to),
+        c.3 == w.code.len()-2 && c.0.len() == origin.0.len() && names.len() > 0,
+        iterator_request(x.l,heap(x.l,c),c.0[a.top],c.0[a.top+1],c.0[a.top+3],names.len() as int) == Some((reply,h)),
+        padded(reply,names.len() as int)[0] != Value::Nil,
+        block_meaning(body,p.scope)(x,Store { locals:c.0.take(a.top+3)+padded(reply,names.len() as int),
+            outside:h.outside,log:h.log,id:h.id }) == Some((bo,v)),
+        bo is Normal ==> !close_pending(v.log,a.top+3),
+    ensures if bo is Normal {
+        reaches(x.l,code,c,next) && next.3 == w.code.len()-2 && next.0.len() == c.0.len()
+            && next.0.take(p.top) == v.locals && store(a,x,next) == clip(v,a.top)
+    } else { pending_loop_arrived(a,w,x,code,c,next,bo,clip(v,a.top),to) },
+{
+    let d = iterator_fetch(a,p,q,w,names,body,x,code,origin,c,to,reply,h);
+    let u = Store{ locals:c.0.take(a.top+3)+padded(reply,names.len() as int),outside:h.outside,log:h.log,id:h.id };
+    assert(store(p,x,d) == u);
+    let next = iterator_body_result(a,p,q,w,names,body,x,code,origin,d,to,bo,v);
+    if bo is Normal { join(x.l,code,c,d,next); }
+    else { prepend_pending(a,w,x,code,c,d,next,bo,clip(v,a.top),to); }
+    next
+}
+
+#[verifier::spinoff_prover]
 #[verifier::rlimit(70)]
 proof fn generic_passes(a: Gen, p: Gen, q: Gen, w: Gen, names: Seq<String>, body: Block,
                        x: Ctx, code: Seq<u32>, origin: Snapshot, c: Snapshot, to: int, n: nat,
@@ -320,10 +380,11 @@ proof fn generic_passes(a: Gen, p: Gen, q: Gen, w: Gen, names: Seq<String>, body
         advance(iterable(body, p.scope, x), x, store(a, x, c), f, state, close, ctrl, names.len() as int, n).is_some(),
     ensures ({
         let (o, t) = advance(iterable(body, p.scope, x), x, store(a, x, c), f, state, close, ctrl, names.len() as int, n).unwrap();
-        ran(a, w, x, code, c, to, o, t)
+        exists |d: Snapshot| #[trigger] pending_loop_arrived(a,w,x,code,c,d,o,t,to)
     }),
     decreases n,
 {
+    hide(pending_loop_arrived);
     let base = a.top;
     let count = names.len() as int;
     let round = iterable(body, p.scope, x);
@@ -334,21 +395,15 @@ proof fn generic_passes(a: Gen, p: Gen, q: Gen, w: Gen, names: Seq<String>, body
     assert(n > 0 && s.locals.len() == base);
     let slots = padded(reply, count);
     assert(heap(x.l, c) == store_heap(s));
-    let d = iterator_fetch(a, p, q, w, names, body, x, code, origin, c, to, reply, h);
+    assert(c.0.take(base+3) =~= s.locals + seq![f,state,close]);
     if slots[0] == Value::Nil {
-        assert(o is Normal && store(w, x, d) == t);
-        assert(arrived(a, w, x, code, c, d, o, t, to));
+        iterator_exhausted(a,p,q,w,names,body,x,code,origin,c,to,reply,h);
         return;
     }
     let u = Store { locals: s.locals + seq![f, state, close] + slots, outside: h.outside, log: h.log, id: h.id };
-    assert(c.0.take(base+3) =~= s.locals + seq![f, state, close]);
-    assert(d.0.take(p.top) == u.locals);
-    assert(store(p, x, d) == u);
     let (bo, v) = round(u).unwrap();
-    assert(block_meaning(body, p.scope)(x, u) == Some((bo, v)));
-    let next = iterator_body_result(a, p, q, w, names, body, x, code, origin, d, to, bo, v);
+    let next = iterator_body_edge(a,p,q,w,names,body,x,code,origin,c,to,reply,h,bo,v);
     if bo is Normal {
-        join(x.l, code, c, d, next);
         let nf = v.locals[base];
         let ns = v.locals[base+1];
         let nc = v.locals[base+2];
@@ -358,11 +413,51 @@ proof fn generic_passes(a: Gen, p: Gen, q: Gen, w: Gen, names: Seq<String>, body
         assert(store(a, x, next) == clip(v, base));
         assert(advance(round, x, store(a, x, next), nf, ns, nc, ni, count, (n-1) as nat) == run);
         generic_passes(a, p, q, w, names, body, x, code, origin, next, to, (n - 1) as nat, nf, ns, nc, ni);
-        let end = choose |end: Snapshot| #[trigger] arrived(a, w, x, code, next, end, o, t, to);
-        prepend_arrival(a, w, x, code, c, next, end, o, t, to);
+        let end = choose |end: Snapshot| #[trigger] pending_loop_arrived(a,w,x,code,next,end,o,t,to);
+        prepend_pending(a,w,x,code,c,next,end,o,t,to);
     } else {
-        assert(o == bo && t == clip(v, base));
-        prepend_arrival(a, w, x, code, c, d, next, o, t, to);
+        assert(o == bo && t == clip(v,base));
+        assert(pending_loop_arrived(a,w,x,code,c,next,o,t,to));
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn iterator_entered(a: Gen,x: Ctx,code: Seq<u32>,d: Snapshot,it: Seq<Value>,t: Store,to: int) -> (e: Snapshot)
+    requires it.len() == 4, t.locals.len() == a.top,
+        0 <= d.3 < code.len(), tag(code[d.3]) == 75, a_of(code[d.3]) == a.top,
+        to == d.3+1+bx_of(code[d.3]), 0 <= to < code.len(), tag(code[to]) == 76,
+        a.top+4 <= x.l.regs.len() <= d.0.len(), d.0.take(a.top) == t.locals,
+        d.0.subrange(a.top,a.top+4) == it, heap(x.l,d) == store_heap(t), iterator_admission(it,t).is_some(),
+    ensures reaches(x.l,code,d,e), e.0.len() == d.0.len(), ({
+        let (error,u) = iterator_admission(it,t).unwrap();
+        &&& store(a,x,e) == u
+        &&& if error.is_none() { e.3 == to && e.0.subrange(a.top,a.top+4) == seq![it[0],it[1],it[3],it[2]] }
+            else { e.3 == -1 && e.1.len() > 0 && e.1.last() == Entry::CloseError(error.unwrap()) }
+    }),
+{
+    let base = a.top;
+    let hi = x.l.regs.len() as int;
+    let regs = iterator_swap(d.0.take(hi),base);
+    let (error,u) = iterator_admission(it,t).unwrap();
+    assert(d.0[base+2] == it[2] && d.0[base+3] == it[3]);
+    if !live(it[3]) {
+        assert(regs == d.0.take(hi).update(base+3,it[2]).update(base+2,it[3]));
+        scalar_step(x.l,code,d,regs,to);
+        let e = (regs+d.0.skip(hi),d.1,d.2,to);
+        assert(e.0.subrange(base,base+4) =~= seq![it[0],it[1],it[3],it[2]]);
+        assert(e.0.take(base) =~= t.locals && e.0.skip(hi) =~= t.outside);
+        e
+    } else {
+        let locals = t.locals + seq![it[0],it[1],it[3]];
+        assert(regs.take(base+3) =~= locals);
+        admission_prefix((base+2) as usize,regs,locals,store_heap(t),(error,store_heap(u)));
+        let bank = if error.is_none() { regs } else { d.0.take(hi) };
+        let expected = (bank+u.outside,u.log,u.id,if error.is_none() { to } else { -1int });
+        assert(iterator_prep_answer(x.l,d,code) == Some(expected)) by { reveal(iterator_prep_answer); }
+        let e = iterator_prep_step(x.l,code,d);
+        assert(e.0.take(base) =~= t.locals && e.0.skip(hi) =~= u.outside);
+        if error.is_none() { assert(e.0.subrange(base,base+4) =~= seq![it[0],it[1],it[3],it[2]]); }
+        e
     }
 }
 
@@ -370,11 +465,14 @@ proof fn generic_passes(a: Gen, p: Gen, q: Gen, w: Gen, names: Seq<String>, body
 #[verifier::rlimit(70)]
 proof fn generic_runs(a: Gen, m: Gen, p: Gen, q: Gen, w: Gen, names: Seq<String>, vals: Seq<Expr>, body: Block, n: nat)
     requires generic_parts(a, m, p, q, w, names, vals, body),
-    ensures runs(a, w, generic_for(names, vals, body, a.scope, n)),
+    ensures pending_loop_runs(a,w,generic_for(names,vals,body,a.scope,n)),
 {
     let act = generic_for(names, vals, body, a.scope, n);
-    assert forall |x: Ctx, code: Seq<u32>, c: Snapshot, to: int| #[trigger] halts(a, w, x, code, c, to) && act(x, store(a, x, c)).is_some() implies
-        ran(a, w, x, code, c, to, act(x, store(a, x, c)).unwrap().0, act(x, store(a, x, c)).unwrap().1) by {
+    assert forall |x: Ctx,code: Seq<u32>,c: Snapshot,to: int|
+        #[trigger] halts(a,w,x,code,c,to) && (#[trigger] act(x,store(a,x,c))).is_some() implies ({
+            let (o,u) = act(x,store(a,x,c)).unwrap();
+            exists |z: Snapshot| #[trigger] pending_loop_arrived(a,w,x,code,c,z,o,u,to)
+        }) by {
         let s = store(a, x, c);
         let base = a.top;
         let header = m.code.len() as int;
@@ -399,19 +497,30 @@ proof fn generic_runs(a: Gen, m: Gen, p: Gen, q: Gen, w: Gen, names: Seq<String>
             assert forall |j: int| a.exits.len() <= j < w.exits.len() implies #[trigger] w.exits[j] < call by {};
         }
         assert(code[call] == w.code[call]) by { assert(code[call] == aw.code[call]); }
-        let hi = x.l.regs.len() as int;
-        let regs = d.0.take(hi).update(base+3, it[2]).update(base+2, it[3]);
-        let e: Snapshot = (regs + d.0.skip(hi), d.1, d.2, call);
-        assert(d.0[base+2] == it[2] && d.0[base+3] == it[3]);
-        scalar_step(x.l, code, d, regs, call);
-        join(x.l, code, c, d, e);
-        assert(e.0.skip(hi) =~= t.outside && e.0.take(base) =~= t.locals);
-        assert(store(a, x, e) == t);
-        assert(s.locals.len() == base && p.scope == bound(a.scope, names, s.locals.len() + 3int));
-        generic_passes(a, p, q, w, names, body, x, code, c, e, to, n, it[0], it[1], it[3], it[2]);
-        let (o, u) = act(x, s).unwrap();
-        let z = choose |z: Snapshot| #[trigger] arrived(a, w, x, code, e, z, o, u, to);
-        prepend_arrival(a, w, x, code, c, e, z, o, u, to);
+        let (err,ready) = iterator_admission(it,t).unwrap();
+        assert(d.0.take(base) =~= t.locals) by {
+            assert forall |i: int| 0 <= i < base implies #[trigger] d.0.take(base)[i] == t.locals[i] by {
+                assert(d.0[i] == c.0[i]);
+            }
+        }
+        assert(d.0.subrange(base,base+4) =~= it) by {
+            assert forall |i: int| 0 <= i < 4 implies #[trigger] d.0.subrange(base,base+4)[i] == it[i] by {
+                assert(d.0[base+i] == it[i]);
+            }
+        }
+        let e = iterator_entered(a,x,code,d,it,t,call);
+        join(x.l,code,c,d,e);
+        let (o,u) = act(x,s).unwrap();
+        if let Some(error) = err {
+            assert(o == Outcome::Raised(error) && u == ready);
+            assert(clip(u,base).locals =~= u.locals);
+            assert(pending_loop_arrived(a,w,x,code,c,e,o,u,to));
+        } else {
+            assert(s.locals.len() == base && p.scope == bound(a.scope,names,base+3));
+            generic_passes(a,p,q,w,names,body,x,code,c,e,to,n,it[0],it[1],it[3],it[2]);
+            let z = choose |z: Snapshot| #[trigger] pending_loop_arrived(a,w,x,code,e,z,o,u,to);
+            prepend_pending(a,w,x,code,c,e,z,o,u,to);
+        }
     }
 }
 
@@ -431,7 +540,8 @@ pub(super) proof fn generic_exited(a: Gen, m: Gen, p: Gen, q: Gen, w: Gen, f: Ge
             let (it, t) = enter_iterator(names, vals, a.scope, x, s).unwrap();
             let round = iterable(body, bound(a.scope, names, s.locals.len() + 3int), x);
             given_locals(vals, 4, a.scope, x, s);
-            advance_locals(round, x, t, it[0], it[1], it[3], it[2], names.len() as int, n);
+            let (err,u) = iterator_admission(it,t).unwrap();
+            if err.is_none() { advance_locals(round,x,u,it[0],it[1],it[3],it[2],names.len() as int,n); }
         }
         exited(a, w, f, b, act);
     }
