@@ -740,6 +740,8 @@ ghost struct Log {
     // Close registrations are numbered from one.
     made: nat,
     ran: Seq<nat>,
+    // Original payload at recovery entry, before a handler or closer replaces it.
+    fault: Option<(Option<usize>, Value)>,
 }
 
 spec fn registered(a: Activation) -> Seq<nat> {
@@ -1558,9 +1560,9 @@ struct RecoverTrace {
 }
 
 impl RecoveryClosing<()> for RecoverTrace {
-    type Context = (usize, usize, bool, Seq<Activation>, Log);
+    type Context = (usize, usize, bool, Seq<Activation>, Log, Value);
     spec fn context(&self) -> Self::Context {
-        (self.floor, self.pending, self.coroutine, self.history@.0, self.history@.1)
+        (self.floor, self.pending, self.coroutine, self.history@.0, self.history@.1, self.error)
     }
     spec fn ready(&self, stack: Seq<Activation>, limit: usize) -> bool {
         let (whole, g) = self.history@;
@@ -1679,6 +1681,7 @@ fn unwind_above(stack: &mut Stack, depth: &mut usize, floor: usize, pending_dept
         good(*final(depth) as int, floor as int, pending_depth as int, final(stack)@, out.1@, coroutine),
         newest_first(g, out.1@, pending(final(stack)@)),
         drawn(g, out.1@, pending(old(stack)@)),
+        out.1@.fault == Some((Some(index), error)),
         out.0 ==> final(stack)@.len() > 0 && final(stack)@.last() is Closing,
         !out.0 ==> {
             &&& final(stack)@ == old(stack)@.take(index + 1)
@@ -1697,7 +1700,7 @@ fn unwind_above(stack: &mut Stack, depth: &mut usize, floor: usize, pending_dept
         coroutine, history: Ghost((stack@, g)), log: Ghost(g) };
     let out = recover_frames(stack, &mut effects, index + 1, message);
     *depth = effects.depth;
-    (out.is_err(), effects.log)
+    (out.is_err(), Ghost(Log { fault: Some((Some(index), effects.error)), ..effects.log@ }))
 }
 
 proof fn prefix_of(p: Seq<nat>, q: Seq<nat>, r: Seq<nat>)
@@ -1724,6 +1727,10 @@ proof fn drawn_more(a: Log, b: Log, c: Log, p: Seq<nat>, q: Seq<nat>)
     }
 }
 
+spec fn fault_base(s: Seq<Activation>) -> Option<usize> {
+    match boundary(s, s.len()) { Some((index, _)) => Some(index), None => None }
+}
+
 // An error leaves the run: to the innermost protected call, to a close
 // method on the way there, or out of the run when nothing catches it.
 fn raise(stack: &mut Stack, depth: &mut usize, floor: usize, sync: &mut usize, method: Option<Value>,
@@ -1734,6 +1741,7 @@ fn raise(stack: &mut Stack, depth: &mut usize, floor: usize, sync: &mut usize, m
     ensures
         good(*final(depth) as int, floor as int, *final(sync) as int, final(stack)@, out@, coroutine),
         newest_first(g, out@, pending(final(stack)@)),
+        out@.fault == Some((fault_base(old(stack)@), error)),
         match boundary(old(stack)@, old(stack)@.len()) {
             Some((index, base)) => !(final(stack)@.len() > 0 && final(stack)@.last() is Closing) ==> {
                 // The depth after a catch is the depth when the protected call
@@ -1768,7 +1776,8 @@ fn raise(stack: &mut Stack, depth: &mut usize, floor: usize, sync: &mut usize, m
     let Some((index, base)) = catching_boundary(stack, false) else {
         // run_thread passes the error out untouched. The enclosing run's
         // exit restores its depth; only leave_resume clears pair flags.
-        return resume_here(stack, depth, floor, Ghost(*sync as int), Ghost(g), Ghost(coroutine), Ghost(retired), coroutine);
+        let Ghost(h) = resume_here(stack, depth, floor, Ghost(*sync as int), Ghost(g), Ghost(coroutine), Ghost(retired), coroutine);
+        return Ghost(Log { fault: Some((None, error)), ..h });
     };
     let ghost i = index as int;
     assert(whole[i] is Protected);
@@ -2395,6 +2404,7 @@ fn follow_step(stack: &mut Stack, depth: &mut usize, floor: usize, sync: &mut us
     ensures
         out@.made == g.made,
         good(*final(depth) as int, floor as int, *final(sync) as int, final(stack)@, out@, coroutine),
+        step matches Err(e) ==> out@.fault == Some((fault_base(old(stack)@), Value::Token(e))),
         match step {
             // The callee enters. A metamethod or iterator call leaves its
             // level on the caller, unless no level is left: then it raises.
@@ -2440,7 +2450,9 @@ fn follow_step(stack: &mut Stack, depth: &mut usize, floor: usize, sync: &mut us
     match next {
         Follow::Park(values) => yield_again(stack, depth, floor, values, Ghost(*sync as int), h, Ghost(coroutine)),
         Follow::InvalidCharge => { assert(false); h },
-        Follow::Raise(_) | Follow::Overflow(_) => raise(stack, depth, floor, sync, method, Value::Token(error),
+        Follow::Raise(payload) => raise(stack, depth, floor, sync, method, Value::Token(payload),
+            String::new(), coroutine, h, Ghost(0nat)),
+        Follow::Overflow(..) => raise(stack, depth, floor, sync, method, Value::Token(error),
             String::new(), coroutine, h, Ghost(0nat)),
         Follow::Enter(action, _) => {
             assert(action is TailCall);
@@ -2614,7 +2626,7 @@ fn any_sequence(moves: &Vec<Move>, floor: usize, method: Option<Value>, error: u
 
 spec fn empty_log() -> Log {
     Log { fresh: Seq::empty(), began: Seq::empty(), run: 0, live: Seq::empty(),
-        entered: 0, left: Set::empty(), made: 0, ran: Seq::empty() }
+        entered: 0, left: Set::empty(), made: 0, ran: Seq::empty(), fault: None }
 }
 
 #[derive(Clone, Copy)]

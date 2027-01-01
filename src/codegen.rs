@@ -15,8 +15,10 @@ use crate::kernels::main_lowering::main_environment;
 #[cfg(any(test, kani))]
 use crate::kernels::operands::short_constant;
 use crate::kernels::sequence::{captures_stack, has_closer, specialize_code};
-use crate::kernels::statement::{adjust, local_declaration, parameter_slots, statements, store};
-use crate::kernels::upvalues::{child_upvalue, resolve_parent};
+use crate::kernels::statement::{adjust, parameter_slots, statements, store};
+#[cfg(test)]
+use crate::kernels::upvalues::child_upvalue;
+use crate::kernels::upvalues::descriptors;
 #[cfg(any(test, kani))]
 use crate::opcode::{Instruction, Opcode as Op};
 use std::collections::HashSet;
@@ -183,7 +185,9 @@ impl Lowered {
         if let Some(ids) = identifiers
             && !ids.names.is_empty()
         {
-            origin.bind_identifiers(&mut self.proto, &ids.names);
+            self.proto
+                .bind_literal_owners(&|bytes| ids.names.get(bytes.as_ref()).cloned());
+            origin.bind_debug_identifiers(&self.proto, &ids.names);
         }
         (self.proto, origin)
     }
@@ -205,15 +209,7 @@ impl Origin {
 
     // The label, if long, already occupies the first slot. Only the
     // scanner's identifiers and literals share an ownership domain.
-    fn bind_identifiers(&mut self, proto: &mut Proto, ids: &HashSet<std::rc::Rc<Vec<u8>>>) {
-        for item in &mut proto.constants {
-            if let Constant::Bytes(bytes) = item
-                && bytes.len() > MAX_SHORT_STRING
-                && let Some(owner) = ids.get(bytes.as_ref())
-            {
-                *bytes = owner.clone();
-            }
-        }
+    fn bind_debug_identifiers(&mut self, proto: &Proto, ids: &HashSet<std::rc::Rc<Vec<u8>>>) {
         for name in Self::names(proto).skip(usize::from(proto.source.is_some())) {
             if name.len() > MAX_SHORT_STRING {
                 self.names.push(
@@ -226,16 +222,16 @@ impl Origin {
         if let Some(children) = &mut self.children {
             for (child, body) in std::rc::Rc::make_mut(children)
                 .iter_mut()
-                .zip(&mut proto.protos)
+                .zip(&proto.protos)
             {
-                child.bind_identifiers(body, ids);
+                child.bind_debug_identifiers(body, ids);
             }
         }
     }
 }
 
 pub(crate) struct Generator<'a> {
-    children: Vec<Origin>,
+    pub(crate) children: Vec<Origin>,
     pub(crate) literals: Option<std::collections::HashMap<Literal, usize>>,
     pub(crate) debug_slots: Vec<usize>,
     pub(crate) indexed_vararg: Option<String>,
@@ -273,19 +269,13 @@ impl Generator<'_> {
         self.end_locals_encoded(top, String::into_bytes);
     }
 
-    // All child descriptors have resolved their captures before this
-    // point. Transfer each UTF-8 allocation directly to the debug record.
-    fn finish(mut self) -> Lowered {
-        self.finish_debug(String::into_bytes, |captures| {
+    fn finish(self) -> Lowered {
+        self.finish_with_names(String::into_bytes, |captures| {
             captures
                 .into_iter()
                 .map(|name| Some(name.into_bytes()))
                 .collect()
-        });
-        Lowered {
-            proto: self.proto,
-            children: self.children,
-        }
+        })
     }
 
     pub(crate) fn return_adjustment(&self) -> usize {
@@ -315,30 +305,26 @@ impl Generator<'_> {
         dest: usize,
     ) -> Result<()> {
         let outer = child_environment(&self.outer, &self.captured, &self.locals);
-        let lowered = Self::child_proto(
+        let lowered = self.child_proto(
             params,
             variadic.as_deref(),
             body,
             info,
             self.proto.source.clone(),
             outer,
-            |name| {
-                resolve_parent(&self.locals, &mut self.captured, &self.outer, name)
-                    .ok_or_else(|| "unresolved parent upvalue".into())
-            },
         )?;
         self.children.push(Origin::source(info, lowered.children));
-        self.install_child(lowered.proto, dest)
+        self.install_child(lowered.proto, dest, info.last)
     }
 
     fn child_proto(
+        &mut self,
         params: &[String],
         variadic: Option<&str>,
         body: &Block,
         info: &FunctionLines,
         source: Option<Vec<u8>>,
         outer: HashSet<String>,
-        mut resolve: impl FnMut(&str) -> Result<(bool, usize)>,
     ) -> Result<Lowered> {
         let indexed = variadic.filter(|n| crate::vararg::indexed_only(n, body));
         let mut child = Generator {
@@ -395,14 +381,12 @@ impl Generator<'_> {
         child.specialize_returns()?;
         child.thread_jumps()?;
         byte(child.captured.len())?;
-        child.proto.upvalues.reserve_exact(child.captured.len());
-        for name in &child.captured {
-            let (in_stack, index) = resolve(name)?;
-            child
-                .proto
-                .upvalues
-                .push(child_upvalue(in_stack, index).ok_or("bytecode operand overflow")?);
-        }
+        child.proto.upvalues = descriptors(
+            &self.locals,
+            &mut self.captured,
+            &self.outer,
+            &child.captured,
+        )?;
         Ok(child.finish())
     }
 
@@ -457,13 +441,11 @@ impl Generator<'_> {
     pub(crate) fn other_statement(&mut self, stmt: &Stmt) -> Result<()> {
         match stmt {
             Stmt::Global(names, exprs) => self.global_declaration(names, exprs),
-            Stmt::CloseLocal(names, exprs, index) => {
-                local_declaration(self, names, exprs, Some(*index))
-            }
             Stmt::LocalFunction(name, expr) => self.local_function(name, expr),
             Stmt::Label(name) => self.mark_label(name),
             Stmt::Goto(name) => self.jump_to(name),
             Stmt::Local(..)
+            | Stmt::CloseLocal(..)
             | Stmt::Assign(..)
             | Stmt::Do(_)
             | Stmt::If(..)
@@ -639,7 +621,13 @@ mod tests {
                     false,
                 )?;
                 let lowered = lower_main(&body, Some(&lines), Some((*label).clone()))?;
-                let (proto, root) = lowered.into_source(&lines, &ids);
+                let (mut proto, root) = lowered.into_source(&lines, &ids);
+                let (without_lines, _) =
+                    lower_main(&body, None, Some((*label).clone()))?.into_source(&lines, &ids);
+                assert!(!proto.debug.line_deltas.is_empty());
+                assert!(without_lines.debug.line_deltas.is_empty());
+                proto.debug = without_lines.debug.clone();
+                assert_eq!(proto, without_lines);
                 let child = &root.children()[0];
                 if n == 40 {
                     assert!(ids.is_none());
@@ -653,7 +641,12 @@ mod tests {
                 assert!(Rc::ptr_eq(&child.names[0], &label));
                 assert!(!Rc::ptr_eq(owner, &label));
                 assert!(Rc::ptr_eq(owner, &child.names[1]));
-                for p in [&proto, &proto.protos[0]] {
+                for p in [
+                    &proto,
+                    &proto.protos[0],
+                    &without_lines,
+                    &without_lines.protos[0],
+                ] {
                     assert!(
                         p.constants
                             .iter()
@@ -1734,6 +1727,42 @@ print(obj:sum(1),get():sum(2),obj:abcdefghijklmnopqrstuvwxyz0123456789abcdef(3),
     }
 
     #[test]
+    fn folded_unary_numbers_match_unfolded_register_execution() -> Result<()> {
+        let source = br#"
+            local function check(folded, runtime)
+                assert(math.type(folded) == math.type(runtime))
+                local fmt = math.type(folded) == 'integer' and '>j' or '>d'
+                assert(string.pack(fmt, folded) == string.pack(fmt, runtime))
+            end
+            local function add(x,y) return -(x+y) end
+            local function subtract(x,y) return -(x-y) end
+            local function multiply(x,y) return -(x*y) end
+            local function power(x,y) return -(x^y) end
+            local function floormod(x,y) return ~(x%y+x//y) end
+            check(-(9007199254740993+1.5), add(9007199254740993,1.5))
+            check(-(0.5-3), subtract(0.5,3))
+            check(-(-3*0.25), multiply(-3,0.25))
+            check(-(2^3.5), power(2,3.5))
+            check(~(-13.0%5+-13.0//5), floormod(-13.0,5))
+            local function immediate(x) return x-0 end
+            local function registers(x,y) return x-y end
+            local function negative_zero() return -0.0 end
+            -- The reference ADDI and the unfolded SUB differ at this zero.
+            assert(1/immediate(negative_zero()) == math.huge)
+            assert(1/registers(negative_zero(),0) == 0-math.huge)
+        "#;
+        let proto = compile_chunk(source, b"=unary-fold")?;
+        assert!(
+            !proto
+                .code
+                .iter()
+                .any(|&w| { matches!(Instruction(w).opcode(), Ok(Op::Unm | Op::Bnot)) })
+        );
+        crate::Lua::new().run_bytecode(&crate::chunk::dump(&proto, true)?)?;
+        Ok(())
+    }
+
+    #[test]
     fn small_numbers_keep_their_type_and_negative_zero() -> Result<()> {
         use crate::kernels::emitter::small_number;
 
@@ -1798,6 +1827,19 @@ print(obj:sum(1),get():sum(2),obj:abcdefghijklmnopqrstuvwxyz0123456789abcdef(3),
         }
         assert_eq!(g.constant(Constant::Bytes(vec![0, 255].into())), 7);
         assert_eq!(g.proto.constants.len(), items.len());
+    }
+
+    #[test]
+    fn binary_spans_do_not_depend_on_line_recording() -> Result<()> {
+        let (body, lines) =
+            crate::compiler::parse(b"local a = 7\nreturn a +\n 1, a ==\n 7, a and\n 2")?;
+        let mut recorded = lower(&body, Some(&lines), None)?;
+        let unrecorded = lower(&body, None, None)?;
+        assert!(recorded.debug.line_deltas.iter().any(|&delta| delta != 0));
+        assert!(unrecorded.debug.line_deltas.is_empty());
+        recorded.debug = unrecorded.debug.clone();
+        assert_eq!(recorded, unrecorded);
+        Ok(())
     }
 
     #[test]

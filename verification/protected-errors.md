@@ -91,6 +91,14 @@ successful close consumes one eligible resource in reverse order,
 retaining the result count across each callback. The next
 advance after completion cannot replay the return. CLOSE retains the
 outer registrations below its level. RETURN drains the entire list.
+[`Closed(answer)`](fragments/close_edge.rs) is the shared observation of
+both drains: it records the registers and registration identities in
+execution order and the final error, if any. An ordinary close that fails
+continues with the protected drain; the combined event includes the
+rest of this frame. A successful RETURN reads the selected window from
+the post-callback register bank, not the original values. This models
+the exit edge, not which bytecode edges the source block reaches or how
+it registers live closers.
 
 The checked interval starts in the fixed registers or at their end and
 may extend into a scalar spill. Before the first close callback, the

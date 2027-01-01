@@ -2,10 +2,9 @@
 #[cfg(verus_keep_ghost)]
 use super::*;
 #[cfg(not(verus_keep_ghost))]
-use crate::kernels::{
-    fetch::{fetch_extra_index, fetch_word},
-    operands::branch_target,
-};
+use crate::kernels::operands::branch_target;
+#[cfg(not(verus_keep_ghost))]
+use crate::kernels::suffix::{SuffixError, SuffixKind, extra_payload, next_suffix, raw_word};
 #[cfg(not(verus_keep_ghost))]
 use crate::opcode::Instruction;
 #[cfg(not(verus_keep_ghost))]
@@ -174,7 +173,19 @@ pub(crate) fn target(
         *final(pc)==*old(pc)+(if *old(pc)<code.len() {1int} else {0int}),
 ))]
 pub(crate) fn fetch_extra(code: &[u32], pc: &mut usize) -> Result<usize> {
-    Ok(fetch_extra_index(code, pc)?)
+    match next_suffix(
+        code,
+        pc,
+        SuffixKind::Extra,
+        raw_word,
+        #[cfg(verus_keep_ghost)]
+        verus_exec_expr!(Ghost(code@)),
+    ) {
+        Ok(word) => Ok(extra_payload(word)),
+        Err(SuffixError::Missing) => Err("missing instruction".into()),
+        Err(SuffixError::Opcode) => Err("invalid opcode".into()),
+        Err(SuffixError::Kind) => Err("expected EXTRAARG".into()),
+    }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
@@ -184,14 +195,19 @@ pub(crate) fn fetch_extra(code: &[u32], pc: &mut usize) -> Result<usize> {
         *final(pc)==*old(pc)+(if *old(pc)<code.len() {1int} else {0int}),
 ))]
 pub(crate) fn fetch_arithmetic(code: &[u32], pc: &mut usize) -> Result<Instruction> {
-    let helper = fetch_word(code, pc).ok_or("missing instruction")?;
-    if !matches!(
-        helper.opcode()?,
-        Opcode::Mmbin | Opcode::Mmbini | Opcode::Mmbink
+    match next_suffix(
+        code,
+        pc,
+        SuffixKind::Arithmetic,
+        raw_word,
+        #[cfg(verus_keep_ghost)]
+        verus_exec_expr!(Ghost(code@)),
     ) {
-        return Err("arithmetic opcode missing metamethod instruction".into());
+        Ok(word) => Ok(Instruction(word)),
+        Err(SuffixError::Missing) => Err("missing instruction".into()),
+        Err(SuffixError::Opcode) => Err("invalid opcode".into()),
+        Err(SuffixError::Kind) => Err("arithmetic opcode missing metamethod instruction".into()),
     }
-    Ok(helper)
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
@@ -213,11 +229,19 @@ pub(crate) fn jump_pc(pc: &mut usize, len: usize, offset: i64) -> Result<()> {
         out.is_err() ==> *final(pc)==*old(pc)+(if *old(pc)<code.len() {1int} else {0int}),
 ))]
 pub(crate) fn paired_jump(code: &[u32], pc: &mut usize) -> Result<()> {
-    let branch = fetch_word(code, pc).ok_or("missing instruction")?;
-    if branch.opcode()? != Opcode::Jmp {
-        return Err("expected conditional jump".into());
+    match next_suffix(
+        code,
+        pc,
+        SuffixKind::Jump,
+        raw_word,
+        #[cfg(verus_keep_ghost)]
+        verus_exec_expr!(Ghost(code@)),
+    ) {
+        Ok(word) => jump_pc(pc, code.len(), Instruction(word).sj()),
+        Err(SuffixError::Missing) => Err("missing instruction".into()),
+        Err(SuffixError::Opcode) => Err("invalid opcode".into()),
+        Err(SuffixError::Kind) => Err("expected conditional jump".into()),
     }
-    jump_pc(pc, code.len(), branch.sj())
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>

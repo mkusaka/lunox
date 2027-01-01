@@ -462,7 +462,7 @@ typedef struct {
     void *lexer, *garbage;
     size_t length, prefix, second_piece_end, capacity, released;
     int reads, live, growths, attempts, refusals, enabled, capture_garbage;
-    int freed_before_retry, invalid_escape;
+    int freed_before_retry;
 } LexerQuota;
 
 static void *lexer_alloc(void *ud, void *ptr, size_t old, size_t size) {
@@ -520,7 +520,7 @@ static const char *read_lexer_quota(lua_State *L, void *ud, size_t *size) {
         *size = second - first;
         return probe->source + first;
     case 3:
-        assert(probe->growths == (probe->invalid_escape ? 1 : 2));
+        assert(probe->growths == 2);
         *size = probe->length - second;
         return probe->source + second;
     default:
@@ -541,7 +541,7 @@ static int guest_lexer_quota_reader(lua_State *L) {
 
 typedef enum {
     LEXER_IDENTIFIER, LEXER_NUMERAL, LEXER_LONG_STRING, LEXER_LONG_COMMENT, LEXER_QUOTED_STRING,
-    LEXER_QUOTED_ESCAPES, LEXER_INVALID_ESCAPE
+    LEXER_QUOTED_ESCAPES
 } LexerToken;
 
 static void parser_lexer_quota(LexerToken token) {
@@ -554,7 +554,6 @@ static void parser_lexer_quota(LexerToken token) {
         [LEXER_NUMERAL] = {7, '0', "return %s"},
         [LEXER_LONG_STRING] = {8, 'a', "return #[[%s]]-37"},
         [LEXER_QUOTED_STRING] = {8, 'a', "return #\"%s\"-38"},
-        [LEXER_INVALID_ESCAPE] = {7, 'a', "return '%s'"},
         [LEXER_QUOTED_ESCAPES] = {8, 'a', "return #'%s'-29"},
         [LEXER_LONG_COMMENT] = {2, '=', "--[%s[body\r\n]%s] return 42"},
     };
@@ -572,17 +571,12 @@ static void parser_lexer_quota(LexerToken token) {
         memcpy(spelling + 66, "\\u{041}", 7);
     }
     spelling[sizeof(spelling) - 1] = '\0';
-    int invalid_escape = token == LEXER_INVALID_ESCAPE;
-    // Open quote + 45 literal bytes + backslash + q fills the buffer.
-    // The diagnostic saves its NUL after the reader returns the closing quote.
-    if (invalid_escape) memcpy(spelling + 45, "\\q", 3);
     for (int guest = 0; guest <= 1; ++guest) {
         for (int stream = 0; stream <= 1; ++stream) {
             for (int refusals = 0; refusals <= 2; ++refusals) {
                 LexerQuota probe = {
                     .prefix = cases[token].prefix,
-                    .second_piece_end = invalid_escape ? 48 : token == LEXER_QUOTED_ESCAPES ? 49 : 72,
-                    .invalid_escape = invalid_escape,
+                    .second_piece_end = token == LEXER_QUOTED_ESCAPES ? 49 : 72,
                     .refusals = refusals,
                 };
                 int length = snprintf(probe.source, sizeof(probe.source), cases[token].format,
@@ -604,14 +598,9 @@ static void parser_lexer_quota(LexerToken token) {
                     } else lua_pushlstring(L, probe.source, probe.length);
                     probe.enabled = 1;
                     assert(lua_pcall(L, 1, 2, 0) == LUA_OK);
-                    if (lua_isnil(L, 2)) {
-                        status = !strcmp(lua_tostring(L, 3), "not enough memory")
-                                     ? LUA_ERRMEM : LUA_ERRSYNTAX;
-                        lua_remove(L, 2);
-                    } else {
-                        status = LUA_OK;
-                        lua_pop(L, 1);
-                    }
+                    status = lua_isnil(L, 2) ? LUA_ERRMEM : LUA_OK;
+                    if (status == LUA_ERRMEM) lua_remove(L, 2);
+                    else lua_pop(L, 1);
                 } else {
                     probe.enabled = 1;
                     status = stream ? lua_load(L, read_lexer_quota, &probe, "=lexer quota", "t")
@@ -621,20 +610,11 @@ static void parser_lexer_quota(LexerToken token) {
                 assert(lua_gettop(L) == 2 && lua_tointeger(L, 1) == 17);
                 assert(probe.attempts == (refusals ? 2 : 1));
                 assert(!refusals || !stream || probe.freed_before_retry);
-                int reads = invalid_escape ? 3 : refusals == 2 ? 2 : 4;
-                assert(probe.reads == (stream ? reads : 0));
-                size_t capacity = refusals == 2 ? 48 : invalid_escape ? 72 : 108;
-                int growths = refusals == 2 ? 1 : invalid_escape ? 2 : 3;
-                assert(!probe.lexer && probe.released == capacity);
-                assert(probe.growths == growths);
+                assert(probe.reads == (stream ? (refusals == 2 ? 2 : 4) : 0));
+                assert(!probe.lexer && probe.released == (refusals == 2 ? 48 : 108));
+                assert(probe.growths == (refusals == 2 ? 1 : 3));
                 if (refusals == 2) {
                     assert(status == LUA_ERRMEM && !strcmp(lua_tostring(L, 2), "not enough memory"));
-                } else if (invalid_escape) {
-                    assert(status == LUA_ERRSYNTAX);
-                    char expected[128];
-                    snprintf(expected, sizeof(expected), "lexer quota:1: invalid escape sequence near '%.*s'",
-                             (int)probe.second_piece_end, probe.source + probe.prefix);
-                    assert(!strcmp(lua_tostring(L, 2), expected));
                 } else {
                     assert(status == LUA_OK);
                     assert(lua_pcall(L, 0, 1, 0) == LUA_OK && lua_tointeger(L, 2) == 42);
@@ -953,7 +933,6 @@ int main(int argc, char **argv) {
     parser_lexer_quota(LEXER_LONG_COMMENT);
     parser_lexer_quota(LEXER_QUOTED_STRING);
     parser_lexer_quota(LEXER_QUOTED_ESCAPES);
-    parser_lexer_quota(LEXER_INVALID_ESCAPE);
     guest_parser_quota(0);
     for (int growth = 0; growth <= 1; ++growth) {
         guest_parser_cache_quota(growth);

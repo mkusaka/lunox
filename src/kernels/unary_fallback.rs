@@ -1,4 +1,4 @@
-//! Primitive precedence, raw unary metamethod selection and register admission.
+//! Primitive and metamethod selection for the unary register operators.
 #[cfg(verus_keep_ghost)]
 use super::*;
 #[cfg(not(verus_keep_ghost))]
@@ -11,9 +11,9 @@ use crate::vm::{Lua, Value};
 type Result<T> = std::result::Result<T, String>;
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    ensures prepared_unary(unary_answers(*vm), op, value, out),
+    ensures unary_selected(binary_answers(*vm), op, value, out),
 ))]
-pub(crate) fn prepare_unary(vm: &Lua, op: &str, value: Value) -> Result<Operation> {
+pub(crate) fn unary_fallback(vm: &Lua, op: &str, value: Value) -> Result<Operation> {
     if op == "not" {
         return Ok(Operation::Ready(Value::Bool(!truth(&value))));
     }
@@ -32,22 +32,25 @@ pub(crate) fn prepare_unary(vm: &Lua, op: &str, value: Value) -> Result<Operatio
     } else {
         return Ok(Operation::Ready(vm.unary_primitive(op, value)?));
     };
-    if let Some(method) = vm.metamethod(&value, field) {
-        return Ok(Operation::Call(method, vec![value.clone(), value], event));
+    match vm.metamethod(&value, field) {
+        Some(method) => Ok(Operation::Call(method, vec![value.clone(), value], event)),
+        None => Ok(Operation::Ready(vm.unary_missing(op, value)?)),
     }
-    Ok(Operation::Ready(vm.unary_miss(op, value)?))
 }
 
+// Report a rejected target at the unary instruction, before exposing a
+// callee activation to a message handler.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    ensures admitted_unary(unary_answers(*vm), op, value, out),
+    ensures unary_admitted(binary_answers(*old(vm)), op, value, out), *final(vm) == *old(vm),
 ))]
-pub(crate) fn register_unary(vm: &Lua, op: &str, value: Value) -> Result<Operation> {
-    let operation = prepare_unary(vm, op, value)?;
+pub(crate) fn register_unary(vm: &mut Lua, op: &str, value: Value) -> Result<Operation> {
+    let result = unary_fallback(vm, op, value);
+    let operation = result?;
     let Operation::Call(method, _, event) = &operation else {
         return Ok(operation);
     };
-    match vm.check_callable(method) {
-        Ok(()) => Ok(operation),
-        Err(err) => Err(vm.unary_rejection(err, event)),
+    if let Err(err) = vm.check_callable(method) {
+        return Err(vm.unary_rejected(err, event));
     }
+    Ok(operation)
 }
