@@ -90,6 +90,7 @@ union of the baseline and the separately profiled fixture comparisons.
 | --- | --- | --- | --- | --- |
 | `llex.c` | 305/310 → 308/310 | 235/243 → 241/243 | Lexical element and line-count limits | Trailing backslash at EOF, fixed |
 | `lparser.c` | 1064/1070 → 1066/1070 | 434/468 → 450/468 | Invariants, emergency GC, build configuration, constructor size and loop span | Loop span diagnostic, reported to lowering lane |
+| `lcode.c` | 754/788 → 787/788 | 373/424 → 401/424 | Jump span, allocation failure, compiler graph invariants | None in passing comparisons |
 
 `llex-coverage.lua` compares the EOF errors inside `load` in both source
 and binary runs. `load('return "' .. string.char(92), '=lexer')` reported
@@ -118,6 +119,35 @@ conflicts. The remaining parser counters:
 - 2163, 2180, 2182: fixed `_ENV` cannot be white; no ordinary GC step
   between initial parser closure/prototype allocations and their barriers
   (or the startup barrier at 821). Allocation refusal is a separate lane.
+
+`lcode-coverage.lua` compares constant conversion, arithmetic and bitwise
+folding refusal, materialized and indexed varargs, and both large table
+list and constant operands. It compiles the wide constant list without
+calling its 131072 dead-branch call sites. The remaining code counters:
+
+- 46: the formatting helper's null result is an allocation failure.
+- 62, 65: `tonumeral`'s remaining out-of-line callers pass a destination;
+  GCC inlines the null-destination calls separately.
+- 172–173: a signed jump displacement needs more than 16 million
+  instructions to overflow; outside the test input/memory budget.
+- 526, 1324, 1771: duplicated register-free checks. The global check,
+  method receiver and concatenation operands are already in registers;
+  constructed `VK` operands are not. The fixture exercises register and
+  constant operands at the code-generation entry points.
+- 729, 1106, 1232, 1701, 1721, 1793: assertion-only switch defaults.
+  The expression tags come from `luaK_exp2const` or variable discharge;
+  the unary and binary operator enums come from the parser, excluding
+  the no-operator sentinel.
+- 1034, 1266, 1274: short-circuit guard arcs in copies of the operand
+  predicates. Suffix bases are discharged before indexing, and the
+  constant-key and immediate operands in the relevant copies are
+  jump-free after conversion or materialization. Pending jumps in other
+  copies are exercised by the fixture.
+- 1381: `luaK_indexed` receives a local table through
+  `luaK_exp2anyregup`, which discharges it from `VLOCAL` to `VNONRELOC`.
+  Constructor field stores pass the already materialized table register.
+- 1599: compiler arc at the inlined commutative dispatch; `+` and `*`
+  both exercise this function, with and without commutation.
 
 ## Full baseline
 
