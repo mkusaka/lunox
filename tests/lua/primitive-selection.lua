@@ -5,6 +5,12 @@ local function multiline(x)
            0
 end
 
+local function chain(x)
+    return x * 1 * 1 * 1 * 1 * 1 * 1 - 0
+end
+
+assert(1 / chain(-0.0) == math.huge)
+assert(1 / chain('-0.0') == math.huge)
 assert(1 / immediate(-0.0) == math.huge)
 assert(1 / multiline(-0.0) == math.huge)
 assert(1 / registers(-0.0, 0) == -math.huge)

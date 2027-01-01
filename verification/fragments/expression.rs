@@ -2418,6 +2418,13 @@ pub(crate) closed spec fn stepped(a: Gen, b: Gen, f: ValueAction, dest: int, r: 
         }
 }
 
+proof fn rebase_stepped(a:Gen, read:Gen, b:Gen, f:ValueAction, r:int)
+    requires grows(a,read), a.code==read.code, stepped(read,b,f,r,r),
+    ensures stepped(a,b,f,r,r),
+{
+    grown(a,read,b);
+}
+
 proof fn step_one(start: int, a: Gen, b: Gen, m: M, f: ValueAction, src: int, lo: int, dest: int)
     requires
         0 <= start <= a.code.len(), yields(start, a, m, src, lo, false), stepped(a, b, f, dest, src),
@@ -3218,18 +3225,14 @@ proof fn literal_math(a: Gen, begin: Gen, read: Gen, b: Gen, e: Expr, flip: bool
     if next == dest { weaken(start, b, m, meaning(e, a.scope), dest, 255, true); }
 }
 
-proof fn immediate_math(a: Gen, read: Gen, b: Gen, e: Expr, event_id: usize, flip: bool, i: i64, w: lowering::Immediate,
-                        reg: int, dest: int, next: int)
+proof fn immediate_action(read: Gen, b: Gen, op: Seq<char>, event_id: usize, flip: bool, i: i64,
+                          w: lowering::Immediate, reg: int, dest: int)
     requires
-        sane(a), grows(a, read), e is Binary, event(e->Binary_0@) == Some(event_id),
-        folds_to(if flip { *e->Binary_1 } else { *e->Binary_2 }, Constant::Int(i)),
-        !(bare(if flip { *e->Binary_1 } else { *e->Binary_2 }) is Var),
-        placed(a, read, if flip { *e->Binary_2 } else { *e->Binary_1 }, reg, dest, next),
+        event(op) == Some(event_id),
         lowering::encodable(event_id, flip, i), lowering::correct(w, event_id, flip, i), grows(read, b),
         0 <= dest <= 255, 0 <= reg <= 255, dest < b.stack, b.code == lowering::emitted(read.code, w, dest as u8, reg as u8),
-    ensures math_done(a, b, e, dest),
+    ensures stepped(read, b, against(op, flip, i), dest, reg),
 {
-    let op = e->Binary_0@;
     let f = against(op, flip, i);
     words();
     lowering::emitted_words(read.code, w, dest as u8, reg as u8);
@@ -3249,27 +3252,37 @@ proof fn immediate_math(a: Gen, read: Gen, b: Gen, e: Expr, event_id: usize, fli
             arithmetic_completed(x, code, d, s, op, event_id, left, right, dest);
         }
     }
+}
+
+proof fn immediate_math(a: Gen, read: Gen, b: Gen, e: Expr, event_id: usize, flip: bool, i: i64, w: lowering::Immediate,
+                        reg: int, dest: int, next: int)
+    requires
+        sane(a), grows(a, read), e is Binary, event(e->Binary_0@) == Some(event_id),
+        folds_to(if flip { *e->Binary_1 } else { *e->Binary_2 }, Constant::Int(i)),
+        !(bare(if flip { *e->Binary_1 } else { *e->Binary_2 }) is Var),
+        placed(a, read, if flip { *e->Binary_2 } else { *e->Binary_1 }, reg, dest, next),
+        lowering::encodable(event_id, flip, i), lowering::correct(w, event_id, flip, i), grows(read, b),
+        0 <= dest <= 255, 0 <= reg <= 255, dest < b.stack, b.code == lowering::emitted(read.code, w, dest as u8, reg as u8),
+    ensures math_done(a, b, e, dest),
+{
+    immediate_action(read,b,e->Binary_0@,event_id,flip,i,w,reg,dest);
     same(a);
     literal_math(a, a, read, b, e, flip, Constant::Int(i), reg, dest, next);
 }
 
 #[verifier::spinoff_prover]
 #[verifier::rlimit(60)]
-proof fn indexed_math(a: Gen, pooled: Gen, read: Gen, b: Gen, e: Expr, event_id: usize, flip: bool, value: Constant,
-                      index: int, reg: int, dest: int, next: int, w: u32, helper: u32)
+proof fn indexed_action(read: Gen, b: Gen, op: Seq<char>, event_id: usize, flip: bool, value: Constant,
+                        index: int, reg: int, dest: int, w: u32, helper: u32)
     requires
-        extended(a, pooled), grows(pooled, read), e is Binary, event(e->Binary_0@) == Some(event_id),
-        folds_to(if flip { *e->Binary_1 } else { *e->Binary_2 }, value),
-        !(bare(if flip { *e->Binary_1 } else { *e->Binary_2 }) is Var),
-        placed(pooled, read, if flip { *e->Binary_2 } else { *e->Binary_1 }, reg, dest, next),
-        lowering::allowed(event_id, flip, value is Int), grows(read, b), 0 <= dest <= 255, 0 <= reg <= 255, dest < b.stack,
-        0 <= index <= 255, index < pooled.constants.len(), same_constant(pooled.constants[index], value),
+        event(op) == Some(event_id), lowering::allowed(event_id, flip, value is Int), grows(read, b),
+        0 <= dest <= 255, 0 <= reg <= 255, dest < b.stack,
+        0 <= index <= 255, index < read.constants.len(), same_constant(read.constants[index], value),
         b.code == read.code.push(w).push(helper), tag(w) == event_id + 16, a_of(w) == dest, b_of(w) == reg, c_of(w) == index,
         tag(helper) == 48, a_of(helper) == reg, b_of(helper) == index, c_of(helper) == event_id,
         (helper & (1u32 << 15) != 0) == flip,
-    ensures math_done(a, b, e, dest),
+    ensures stepped(read,b,against_constant(op,flip,value),dest,reg),
 {
-    let op = e->Binary_0@;
     words();
     {
         let f = against_constant(op, flip, value);
@@ -3277,8 +3290,7 @@ proof fn indexed_math(a: Gen, pooled: Gen, read: Gen, b: Gen, e: Expr, event_id:
             && reg < x.l.regs.len() && f(x, d.0[reg], store(b, x, d)).is_some() implies
             completed_value(x, code, d, store(b, x, d), f(x, d.0[reg], store(b, x, d)).unwrap(), dest, b.code.len() as int) by {
             assert(code[d.3] == b.code[d.3] && code[d.3 + 1] == b.code[d.3 + 1]);
-            assert(read.constants[index] == pooled.constants[index]);
-            assert(b.constants[index] == pooled.constants[index]);
+            assert(b.constants[index] == read.constants[index]);
             let operand=constant_value(value,x.l);
             assert(x.l.constants@[index] == operand);
             let s = store(b, x, d);
@@ -3294,8 +3306,26 @@ proof fn indexed_math(a: Gen, pooled: Gen, read: Gen, b: Gen, e: Expr, event_id:
                 arithmetic_completed(x, code, d, s, op, event_id, left, right, dest);
             }
         }
-        literal_math(a, pooled, read, b, e, flip, value, reg, dest, next);
     }
+}
+
+proof fn indexed_math(a: Gen, pooled: Gen, read: Gen, b: Gen, e: Expr, event_id: usize, flip: bool, value: Constant,
+                      index: int, reg: int, dest: int, next: int, w: u32, helper: u32)
+    requires
+        extended(a, pooled), grows(pooled, read), e is Binary, event(e->Binary_0@) == Some(event_id),
+        folds_to(if flip { *e->Binary_1 } else { *e->Binary_2 }, value),
+        !(bare(if flip { *e->Binary_1 } else { *e->Binary_2 }) is Var),
+        placed(pooled, read, if flip { *e->Binary_2 } else { *e->Binary_1 }, reg, dest, next),
+        lowering::allowed(event_id, flip, value is Int), grows(read, b), 0 <= dest <= 255, 0 <= reg <= 255, dest < b.stack,
+        0 <= index <= 255, index < pooled.constants.len(), same_constant(pooled.constants[index], value),
+        b.code == read.code.push(w).push(helper), tag(w) == event_id + 16, a_of(w) == dest, b_of(w) == reg, c_of(w) == index,
+        tag(helper) == 48, a_of(helper) == reg, b_of(helper) == index, c_of(helper) == event_id,
+        (helper & (1u32 << 15) != 0) == flip,
+    ensures math_done(a, b, e, dest),
+{
+    assert(read.constants[index]==pooled.constants[index]);
+    indexed_action(read,b,e->Binary_0@,event_id,flip,value,index,reg,dest,w,helper);
+    literal_math(a, pooled, read, b, e, flip, value, reg, dest, next);
 }
 
 // Chains
@@ -3355,11 +3385,11 @@ proof fn chain_logical(a: Gen, left: Gen, t: Gen, right: Gen, b: Gen, first: Exp
     patch_grows(a, left, t, right, b);
 }
 
-proof fn chain_binary(a: Gen, left: Gen, right: Gen, b: Gen, first: Expr, steps: Seq<(&'static str, Expr)>, i: int, dest: int)
+proof fn chain_binary(a: Gen, left: Gen, begin: Gen, right: Gen, b: Gen, first: Expr, steps: Seq<(&'static str, Expr)>, i: int, dest: int)
     requires
         0 <= i < steps.len(), !logical(steps[i].0@), grows(a, left),
         yields(a.code.len() as int, left, folded(first, steps.take(i), a.scope), dest, dest, false),
-        grows(left, right), emits(left, right, steps[i].1, dest + 1, dest + 1, false),
+        extended(left, begin), grows(begin, right), emits(begin, right, steps[i].1, dest + 1, dest + 1, false),
         operated(right, b, steps[i].0@, dest, dest, dest + 1), a.top <= dest < b.stack,
     ensures grows(a, b), yields(a.code.len() as int, b, folded(first, steps.take(i + 1), a.scope), dest, dest, false),
 {
@@ -3367,6 +3397,7 @@ proof fn chain_binary(a: Gen, left: Gen, right: Gen, b: Gen, first: Expr, steps:
     let (m1, m2) = (folded(first, steps.take(i), a.scope), meaning(steps[i].1, a.scope));
     let m = folded(first, steps.take(i + 1), a.scope);
     let start = a.code.len() as int;
+    grown(left, begin, right);
     grown(a, left, right);
     grown(a, right, b);
     pair(start, left, right, m1, m2, dest, dest + 1, dest, dest + 1, dest);
@@ -3376,6 +3407,29 @@ proof fn chain_binary(a: Gen, left: Gen, right: Gen, b: Gen, first: Expr, steps:
     }
     weaken(start, b, applied(op, m1, m2), m, dest, dest, true);
     relax(start, b, m, dest, dest, true, dest);
+}
+
+proof fn chain_literal(a: Gen, left: Gen, b: Gen, first: Expr, steps: Seq<(&'static str, Expr)>,
+                       i: int, dest: int, value: Constant)
+    requires
+        0 <= i < steps.len(), event(steps[i].0@).is_some(), grows(a,left), 0 <= a.top <= dest < left.stack,
+        yields(a.code.len() as int,left,folded(first,steps.take(i),a.scope),dest,dest,false),
+        folds_to(steps[i].1,value), stepped(left,b,against_constant(steps[i].0@,false,value),dest,dest),
+    ensures grows(a,b), yields(a.code.len() as int,b,folded(first,steps.take(i+1),a.scope),dest,dest,false),
+{
+    let start=a.code.len() as int;
+    let f=against_constant(steps[i].0@,false,value);
+    let prefix=folded(first,steps.take(i),a.scope);
+    let m=folded(first,steps.take(i+1),a.scope);
+    step_one(start,left,b,prefix,f,dest,dest,dest);
+    grown(a,left,b);
+    assert forall |x:Ctx,s:Store| (#[trigger] m(x,s)).is_some() implies acted(prefix,f)(x,s)==m(x,s) by {
+        chain_step(first,steps,i,a.scope,x,s);
+        let (v,t)=prefix(x,s).unwrap();
+        assert(eval(steps[i].1,a.scope,x,t).is_some());
+    }
+    weaken(start,b,acted(prefix,f),m,dest,dest,true);
+    relax(start,b,m,dest,dest,true,dest);
 }
 
 proof fn chain_end(a: Gen, b: Gen, e: Expr, dest: int)

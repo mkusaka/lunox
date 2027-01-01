@@ -639,6 +639,57 @@ pub(crate) fn binary(
     Ok(())
 }
 
+// A flattened chain has no left expression to lower, only its accumulator.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires sane(old(g)@), old(g)@.top <= dest < old(g)@.stack,
+    ensures out.is_ok() ==> grows(old(g)@,final(g)@),
+        out==Ok(false) ==> extended(old(g)@,final(g)@),
+        out==Ok(true) ==> event(op@).is_some() && exists |k:Constant| #[trigger] folds_to(*rhs,k)
+            && stepped(old(g)@,final(g)@,against_constant(op@,false,k),dest as int,dest as int),
+))]
+fn accumulator_math(g: &mut Generator<'_>, op: &str, rhs: &Expr, dest: usize) -> Result<bool> {
+    #[cfg(verus_keep_ghost)]
+    proof! { same(g@); }
+    let Some(event) = arithmetic(op) else {
+        return Ok(false);
+    };
+    let Some(value) = folded_number(rhs) else {
+        return Ok(false);
+    };
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost start = g@; let ghost k = value; }
+    if let Constant::Int(n) = value {
+        if let Some(encoded) = immediate(event, false, n) {
+            g.emit_immediate(encoded, dest, dest)?;
+            #[cfg(verus_keep_ghost)]
+            proof! { immediate_action(start,g@,op@,event,false,n,encoded,dest as int,dest as int); }
+            return Ok(true);
+        }
+    }
+    let Some(event) = indexed_event(event, false, matches!(value, Constant::Int(_))) else {
+        return Ok(false);
+    };
+    let index = g.constant(value);
+    if !short_constant(index) {
+        #[cfg(verus_keep_ghost)]
+        proof! { same(start); }
+        return Ok(false);
+    }
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost pooled = g@; }
+    let register = byte(dest)?;
+    let (word, helper) = indexed_pair(event, false, register, register, byte(index)?);
+    g.push(word);
+    g.push(helper);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        same(start);
+        indexed_action(pooled,g@,op@,event as usize,false,k,index as int,dest as int,dest as int,word,helper);
+        rebase_stepped(start,pooled,g@,against_constant(op@,false,k),dest as int);
+    }
+    Ok(true)
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires sane(old(g)@), old(g)@.top <= dest < old(g)@.stack,
     ensures out.is_ok() ==> grows(old(g)@, final(g)@)
@@ -684,13 +735,22 @@ fn chain(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Result<()> {
             g.patch(skip)?;
             #[cfg(verus_keep_ghost)]
             proof! { chain_logical(start, left, test, right, g@, **first, steps@, i as int, dest as int); }
+        } else if accumulator_math(g, op, rhs, dest)? {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                let k=choose |k:Constant| #[trigger] folds_to(*rhs,k)
+                    && stepped(left,g@,against_constant(op@,false,k),dest as int,dest as int);
+                chain_literal(start,left,g@,**first,steps@,i as int,dest as int,k);
+            }
         } else {
+            #[cfg(verus_keep_ghost)]
+            proof_decl! { let ghost begin = g@; }
             expression(g, rhs, dest + 1)?;
             #[cfg(verus_keep_ghost)]
             proof_decl! { let ghost right = g@; }
             binary(g, op, dest, dest, dest + 1)?;
             #[cfg(verus_keep_ghost)]
-            proof! { chain_binary(start, left, right, g@, **first, steps@, i as int, dest as int); }
+            proof! { chain_binary(start, left, begin, right, g@, **first, steps@, i as int, dest as int); }
         }
         i += 1;
     }
