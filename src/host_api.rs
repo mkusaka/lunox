@@ -1318,11 +1318,9 @@ impl Lua {
         if Self::host_reserve(Reply::ParserUpvalues, wire, &payload)? {
             return Ok(());
         }
-        if finish {
-            self.host_parser_retry()?;
-            if Self::host_reserve(Reply::ParserUpvalues, wire, &payload)? {
-                return Ok(());
-            }
+        self.host_parser_retry()?;
+        if Self::host_reserve(Reply::ParserUpvalues, wire, &payload)? {
+            return Ok(());
         }
         self.host_quota_error()
     }

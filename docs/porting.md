@@ -171,12 +171,14 @@ permanent refusal, a successful retry after emergency reclamation, and release
 after loading. Later scanner growth and the constant caches for child
 prototypes still lack matching reservations.
 
-The first instruction and line-info allocations now match for both source
-reader entry points. In the C source reader trace, Lua next reserves a
-64-byte main upvalue descriptor vector before lexing, which still lacks
-a matching C loader reservation. The guest source reader trace matches
-through the first token's scanner-anchor growth. The short chunk's
-final code and line-info reallocations still differ.
+The first instruction, line-info and 64-byte `_ENV` descriptor
+allocations match for both source reader entry points. The focused
+matrix verifies that emergency GC reclaims a reader's temporary
+userdata before retry and that hard refusal prevents further refills. The guest source
+reader trace matches through the first token's scanner-anchor growth.
+After parsing the short source chunk, Lua's C reader trace next shrinks
+the instruction vector from 16 to 8 bytes. The final instruction and
+line-info reallocations still differ for both source reader entry points.
 
 With a custom allocator, C text loads use the cache as a key and value in
 the scanner anchor. A reader that keeps the anchor can inspect the cache

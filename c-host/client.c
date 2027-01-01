@@ -420,9 +420,6 @@ static int resize_parser_upvalues(lua_State *L,int64_t id,unsigned char finish) 
     if (finish>1 || old.bytes!=(finish ? INITIAL_UPVALUE_BYTES : 0)) abort();
     size_t bytes=finish ? MAIN_UPVALUE_BYTES : INITIAL_UPVALUE_BYTES;
     void *data=client_resize(L,old.data,old.bytes,bytes);
-    /* The worker collects between attempts at the completed parser's
-     * shrink. The initial allocation still retries during this reply. */
-    if (!data && !finish) data=client_resize(L,old.data,old.bytes,bytes);
     if (!data) return 0;
     main->upvalues=(Capacity){data,bytes};
     return 1;
@@ -2631,6 +2628,9 @@ static int protected_load(lua_State *L,lua_Reader read_fn,void *ud,
                 if (!pending->prototype->initial_code) client_oom(L);
                 pending->prototype->initial_lineinfo=retry_resize(L,NULL,0,INITIAL_LINEINFO_BYTES);
                 if (!pending->prototype->initial_lineinfo) client_oom(L);
+                void *upvalues=retry_resize(L,NULL,0,INITIAL_UPVALUE_BYTES);
+                if (!upvalues) client_oom(L);
+                pending->prototype->upvalues=(Capacity){upvalues,INITIAL_UPVALUE_BYTES};
             }
         }
         int64_t namesize=(int64_t)strlen(label);

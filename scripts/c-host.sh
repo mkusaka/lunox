@@ -40,13 +40,13 @@ for name in compare extra threads streams loader_matrix boundaries; do
         done
         # These hard refusals terminate before the respective traces diverge.
         # Keep ordinal, request size, retry count and stack values.
-        reader_prefix='^(api-reader (source|binary) #([1-7]|1[1-8])|load-reader (source|binary) #([1-8]|1[2-9])|api-reader source #19|load-reader source #2[01]):'
+        reader_prefix='^(api-reader (source|binary) #([1-7]|1[1-8])|load-reader (source|binary) #([1-8]|1[2-9])|api-reader source #(19|20)|load-reader source #2[0-2]):'
         # The intermediate optional allocations recover. Later requests
         # differ, so preserve the refused request and omit only the total.
         reader_retry='^(api-reader (source|binary) #([89]|10)|load-reader (source|binary) #(9|1[01])):'
         for exe in reference candidate; do
             grep -E "$reader_prefix" "$out/alloc-callbacks.$exe" >"$out/alloc-prefix.$exe"
-            test "$(wc -l <"$out/alloc-prefix.$exe")" = 65
+            test "$(wc -l <"$out/alloc-prefix.$exe")" = 67
             grep -E "$reader_retry" "$out/alloc-callbacks.$exe" |
                 sed -E 's/ requests=[0-9]+//' >"$out/alloc-retries.$exe"
             test "$(wc -l <"$out/alloc-retries.$exe")" = 12

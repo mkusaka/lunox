@@ -68,7 +68,7 @@ typedef struct {
     int live, reads, anchor_attempts, refusals, protos, main_closure, phase;
     int binary_mode, enabled, seed_anchor, vector_attempts;
     size_t vector_bytes;
-    int vector_contiguous;
+    int vector_contiguous, vector_phase;
     int growth_quota, growth_attempts;
     int child_quota, child_attempts;
     int upvalue_quota, upvalue_attempts;
@@ -155,15 +155,17 @@ static void *parser_alloc(void *ud, void *ptr, size_t old, size_t size) {
         } else if (probe->vector_bytes && probe->phase == 3 && old == 0 && size == 32) {
             probe->phase = 4;
         } else if (probe->vector_bytes && probe->phase == 4 && old == 0 && size == 16 &&
-                   probe->vector_bytes == 4) {
+                   probe->vector_bytes != 16) {
             probe->phase = 5;
+        } else if (probe->vector_bytes == 64 && probe->phase == 5 && old == 0 && size == 4) {
+            probe->phase = 6;
         } else if (probe->vector_bytes == size && old == 0 &&
-                   probe->phase == (probe->vector_bytes == 4 ? 5 : 4)) {
+                   probe->phase == probe->vector_phase) {
             assert(probe->reads == !probe->vector_contiguous);
             if (!probe->vector_contiguous && probe->vector_attempts == 1)
                 probe->freed_before_retry = !probe->retry_garbage;
             if (++probe->vector_attempts <= probe->refusals) return NULL;
-            probe->phase = 6;
+            probe->phase = 7;
         }
     }
     void *next = realloc(ptr, size);
@@ -801,7 +803,12 @@ static void parser_source_quota(void) {
 
 static void parser_initial_vector_quota(int guest, int contiguous, size_t bytes) {
     for (int refusals = 0; refusals <= 2; ++refusals) {
-        ParserQuota probe = {.refusals = refusals, .vector_bytes = bytes, .vector_contiguous = contiguous};
+        // After the lexer buffer, the parser allocates code, line info,
+        // then the _ENV descriptor vector.
+        ParserQuota probe = {
+            .refusals = refusals, .vector_bytes = bytes, .vector_contiguous = contiguous,
+            .vector_phase = bytes == 16 ? 4 : bytes == 4 ? 5 : 6,
+        };
         lua_State *L = lua_newstate(parser_alloc, &probe, 42);
         assert(L);
         lua_gc(L, LUA_GCSTOP);
@@ -959,6 +966,7 @@ int main(int argc, char **argv) {
         for (int contiguous = 0; contiguous <= 1; ++contiguous) {
             parser_initial_vector_quota(guest, contiguous, 16);
             parser_initial_vector_quota(guest, contiguous, 4);
+            parser_initial_vector_quota(guest, contiguous, 64);
         }
     }
     parser_child_quota();

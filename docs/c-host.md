@@ -89,9 +89,9 @@ Two differences remain, and the script normalizes only those.
   source name tests cover allocator retry, a nested load, collection from
   a reader and the published function's debug source. The main text
   prototype reserves its initial 16-byte instruction vector followed by
-  its 4-byte line-info vector for C and guest loads before reading the
-  first token. The comparison covers contiguous and streamed input,
-  terminal refusal and a successful retry.
+  its 4-byte line-info vector and 64-byte `_ENV` descriptor vector for
+  C and guest loads before reading the first token. The comparison covers
+  contiguous and streamed input, terminal refusal and a successful retry.
   Streamed inputs verify that emergency collection reclaims a reader's
   temporary userdata before retry and terminal refusal prevents a reader
   refill. Guest text loads also reserve the first scanner-anchor rehash
@@ -119,8 +119,8 @@ Two differences remain, and the script normalizes only those.
   checks allocator refusal and retry for streamed and contiguous
   buffers.
   The `load-reader` and `api-reader` rows compare the distinct outcomes
-  for the full trace. Hard refusals through ordinal 21 for the guest
-  source reader and ordinal 19 for the C source reader compare raw
+  for the full trace. Hard refusals through ordinal 22 for the guest
+  source reader and ordinal 20 for the C source reader compare raw
   ordinals, sizes, request counts, status, stack values and finalizers.
   For binary readers the corresponding cutoffs are 19 and 18. The three
   recovered rows in each calling mode compare the same fields with the
