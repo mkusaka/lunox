@@ -52,10 +52,15 @@ pub trait Cells: Sized {
             old(self).distinct() ==> final(self).distinct();
     fn push(&mut self, value: Value)
         ensures final(self).view() == old(self).view().push(value),
-            old(self).distinct() ==> final(self).distinct();
+            old(self).distinct() ==> final(self).distinct(),
+            forall |i: int| 0 <= i < old(self).view().len() ==> #[trigger] final(self).ids()[i] == old(self).ids()[i];
     fn resize(&mut self, len: usize)
         ensures final(self).view() == padded(old(self).view(), len as int),
-            old(self).distinct() ==> final(self).distinct();
+            old(self).distinct() ==> final(self).distinct(),
+            forall |i: int| 0 <= i < old(self).view().len() && i < len ==> #[trigger] final(self).ids()[i] == old(self).ids()[i];
+    fn truncate(&mut self, end: usize)
+        ensures final(self).view() == cut(old(self).view(), end as int),
+            forall |i: int| 0 <= i < final(self).view().len() ==> #[trigger] final(self).ids()[i] == old(self).ids()[i];
 }
 
 // A pick that a suffix answers is the pick from the whole list.
@@ -88,6 +93,9 @@ pub open spec fn over(s: Spill) -> Seq<Value> {
     nils(s.holes as int) + s.buffer@.skip(s.prefix as int)
 }
 pub open spec fn stack(regs: Seq<Value>, s: Spill) -> Seq<Value> { regs + over(s) }
+pub open spec fn materialized(regs: Seq<Value>, s: Spill, extent: usize) -> Seq<Value> {
+    if extent == 0 { regs } else { padded(stack(regs, s), regs.len() + extent) }
+}
 pub open spec fn in_stack(regs: Seq<Value>, s: Spill, begin: int, end: int) -> bool {
     begin <= regs.len() && begin <= end && end <= stack(regs, s).len()
         || begin <= regs.len() && begin <= end && end <= regs.len()

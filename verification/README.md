@@ -3649,9 +3649,12 @@ empty thread, and resets it at the end. Steps that do not apply are skipped.
   resume. A frame with an older charge has no such level at or below it, so
   repaying it finds the floor.
 
-`boundary_returns` and `boundary_catches` keep the weaker two-sided bound
-across a protected call's return and catch, also at a host boundary.
-`any_sequence` can start with either a host protection or an open host call.
+`boundary_returns` keeps the two-sided depth bound for a normal return.
+On a completed synchronous catch, `raise` preserves the exact prefix below
+the handler (and installs `Forward` when required), repays the substitution
+charges above it, and keeps the same depth bound. It does this through
+`recover_frames`, not a projected stack truncation. `any_sequence` can
+start with either a host protection or an open host call.
 
 `raise` adds that once a catch has run its close methods the depth is the
 depth at which the protected call began. If the thread was resumed in
@@ -3763,28 +3766,74 @@ closer execution to the runtime.
 | Verified claim | Executable operations it binds |
 | --- | --- |
 | On each admitted frame move, a frame stays on the stack or leaves once. Pending close registrations are disjoint from those visited; a close selects the newest outstanding registration. | `any_sequence` composes `push_frame`, `pop_frame`, `leave_frame`, `follow`, `return_to` and the return-effect kernels, `close_register_in_order`, `push_close_register`, `pop_close_register` and `advance_close`. The proof carries the close index and slot vectors with each frame; it does not rebuild the indices on pop. |
-| The innermost protection catches. The prefix beneath it survives; only the charges of the affected region are repaid, never lowering the depth below its floor. An interrupted close leaves the not-yet-run suffix in order. | `catching_boundary`, `repay_region`, `rebase_pairs`, `recover_frames`, `recover_closer`, `leave_boundary`, `repay_boundary`, `close_each` and `reset_frames`. The standalone two-sided accounting lemma `boundary_catches` still represents a completed close as a truncated prefix; it is not evidence for either close loop. |
+| The innermost protection catches. A completed synchronous catch preserves the exact prefix, repays only the affected charges, and leaves the depth between the floor and the levels held by remaining frames. An interrupted close leaves the not-yet-run suffix in order. | `raise` (used by `any_sequence` and `heap_sequence`) composes `catching_boundary`, `repay_region`, `rebase_pairs`, `recover_frames`, `recover_closer`, `leave_boundary`, `repay_boundary`, `close_each` and `reset_frames`. `pending_handler` skips a handler if the returning closer already carries the transformed error. |
 | Yield and failure park the same stack, with its handler frames. A later resume delivers the supplied arguments; reset takes the stopped frames with the saved error except during shutdown. A parked API continuation precedes its peer's frames, and native unwind records rejoin in reverse recording order. | `park_activation`, `rejoin_unwound`, `publish`, `begin_resume`, `begin_close`. |
 | In a finite, explicitly drained child schedule, no active child is listed twice. Entries leave in reverse order and restore the caller and its depth, dispatch, close-floor and yield state. A later start takes the stack that its earlier yield published. | `heap_sequence` uses `drive_children`, `park_child`, `resume_thread_state`, `begin_thread_close`, `store_state`, `enter_dispatch_depth`, `leave_dispatch_depth`, `enter_resume_level`, `rebase_pairs`, `exchange` and `publish`. The frame ledger follows the same stack across starts; the ledger itself is proof state. |
 | Nested resumes restore each saved guard count; nested handler or hook scopes restore the caller's slot despite callback writes. A finalizer cannot overwrite the enclosing handler's saved failure state. | `enter_resume_guards`, `exchange`, `scoped`, `end_hook`, `take_failure` and `restore_failure`. |
 | Visible failure rows restore in reverse capture order, without changing the old prefix; overflow and rendered-only rows reject restoration. A synchronous wrapper removes only its own rows on return or recovery. | `restore_exposed`, `trace_entry`, `traced_at`, `pop_traced_row`, `trim_traced_rows`, `finish_traced_rows`. |
+| A failed CALL keeps the fixed cells below the actual argument end, materializes only the open extent, including nil holes, and exposes the operand label immediately before the error when both are supplied. | `result_end`, `materialize_failed` (using `materialize`), `failed_register_values`, `finish_diagnostic_row`. |
 
-The proofs assume that production adapters satisfy their trait contracts:
-`Cells` reads and writes the same bindings; `Closing` preserves registration
-identity on detach and retains older targets in order; `RecoveryClosing`
-and `ResetClosing` perform only their permitted changes, including a restart
-after self-close; `ChildLoop` dispatches and supplies the kernel its next
-stop or request; `ScopeSlot` and `ScopeCall` exchange the intended slot and
-return the supplied outcome; and `FailedRows` and `HeapRows` publish or remove
-the corresponding debugger rows. The proofs use valid frame, slot, marker
-and thread identities, stable map hashing and equality, and machine counters
-and lengths that fit. Actions, targets and return values are supplied by the
-caller, as are handler and closer results, guest dispatch effects and the
-finite schedule. They do not prove that runtime hooks, register dispatch,
-root marks, the collector, host callbacks or allocation failures produce
-those inputs or satisfy the adapters. No guest termination, fairness,
-shutdown visitation order or whole-VM simulation follows from the finite
-traces. Body pins at those boundaries are maintenance checks, not proofs.
+The following implementation contracts are assumptions of the kernel
+composition. The tests exercise the adapters, not the quantification in the
+proofs. Lua fixtures below are in `tests/lua/` and run against the pinned
+reference; selected fixtures also run as compiled chunks. C tests run
+under `scripts/c-host.sh`.
+
+| Assumed adapter contract | Executable exercise |
+| --- | --- |
+| `Cells`: reads and writes use the same binding; growth and truncation preserve the identity of retained cells. | `c-host/alloc_test.inc`: `captured_error_slots`, `failed_register_frames`; `c-host/threads.c`: `failed_call_rows`. |
+| `Closing`: invoke or refuse the selected target, preserve registration identity on detach, and retain older targets in order. | `close-error-detach.lua`, `library-resumed-close-depth.lua`. |
+| `RecoveryClosing`: detach and expose the active error before calling a closer; return the stopped stack and its error. | `recovery-close-depth.lua`, `nested-close-yields.lua`. |
+| `ResetClosing`: activate the stopped stack, detach failed cells and remove stale debug rows before the first closer; install base markers below it and restart after self-close. | `self-close-order.lua`, `reset-close-depth.lua`; `c-host/boundaries.c` (nested C/Lua close); `c-host/alloc_test.inc`: `exposed_close_markers`. |
+| `ChildLoop`: supply the next stop or request from the child, restore the parent, and carry the child's real yield or failure values. | `flat-resume.lua`; `c-host/threads.c`: `continuations`. |
+| `ScopeSlot` / `ScopeCall`: exchange the actual handler or hook slot for the duration of the callback and restore it on both success and error. | `library-protected-close-depth.lua`, `deep-protected-hooks.lua`. |
+| `FailedRows`: materialize and root the real function, site and bindings before publishing the row. | `debug-options.lua`: `retry_frames`. |
+| `HeapRows`: pop function, site and locals together; the caller row is not a tracked heap row. | `deep-hook-unwind.lua`, `deep-return-hook.lua`. |
+| Native admission uses the actual caller depth, pending direct dispatches and protected reserve. A reused spare stack starts empty and owns no charges. | `protected-native-admission.lua`, `synchronous-dispatch.lua`, `failed-thread-frames.lua`; `vm::nested_readers_overflow_inside_active_parser_frames`. |
+| A return to Lua repays the caller's charge before it accepts the result. | `synchronous-dispatch.lua`, `sequence-protected-depth.lua`. |
+| A named step publishes its own failing row and charges its owning frame before entering the target. | `deep-hook-unwind.lua`, `deep-pairs-hook.lua`. |
+| Overflow reports the location of the failing instruction, not a parked caller. | `protected-native-admission.lua`, `synchronous-dispatch.lua`. |
+| Synchronous recovery repays only the discarded region; coroutine recovery rebases to the resumer before closers. | `recovery-close-depth.lua`, `library-resumed-close-depth.lua`. |
+| The heap `dofile` adapter publishes the new row before its call hook. | `deep-dofile-hook.lua`. |
+| The heap `pairs` adapter publishes arguments and roots editable bindings before calling `__pairs`. | `deep-pairs-hook.lua`, `resumed-activation-roots.lua`. |
+| Protected entry publishes `pcall`/`xpcall` before the call hook and retains the `xpcall` arguments. | `deep-protected-hooks.lua`. |
+| Full-stack protection pays its temporary depth and guard while applying the handler and repays both before the return hook. | `protected-native-admission.lua`, `deep-protected-hooks.lua`. |
+| Lua entry publishes the callee or reuses the tail-call row before the hook; failed entry does not leave a tracked row. | `deep-call-hook.lua`, `deep-hook-unwind.lua`. |
+| Native return delivers the result to the return hook before dropping the debugger row. | `native-return-hook-gc.lua`, `deep-return-hook.lua`. |
+| Lua return runs its return hook before removing the row and closing the frame; tail calls do not produce a return hook for the replaced row. | `deep-return-hook.lua`, `close-return-hook.lua`. |
+| Protected recovery runs the message handler while failing frames are visible, then drops their debugger rows before entering closers. | `deep-hook-unwind.lua`, `protected-close-handler.lua`; `debug-options.lua`: `retry_frames`. |
+| `run_protected_stack` charges the supplied host stack at entry, installs the guard count, and restores caller depth, guards and eligible rows on exit. | `synchronous-dispatch.lua`; `c-host/boundaries.c` (mixed native/Lua protection). |
+| `retry_handler` sees the still-live native charges and normal-close supplement; a resumed closer does not invoke it again. | `library-protected-close-depth.lua`, `library-resumed-close-depth.lua`, `protected-close-handler.lua`. |
+| C continuation parking activates the peer frames and handler cells before their next run; the continuation resumes with the same slot, not a copied value. | `c-host/threads.c`: `continuations`; `c-host/debug_test.inc`: `held_frames`. |
+| Fresh heap entry takes an empty frame stack; a newly pushed Lua frame has no prior close mark or native charge. | `failed-thread-frames.lua`, `deep-call-hook.lua`. |
+| Lua frame construction installs the initial bindings before its first step. | `deep-call-hook.lua`; `c-host/hook_window.c` (call-hook collection). |
+| Stepping refreshes the actual owned register window before a hook or collector can inspect it. | `resumed-activation-roots.lua`; `c-host/hook_window.c`. |
+| Refresh and tracing visit the closure, registers, captures, varargs and close cells that the activation still owns. | `close-return-roots.lua`, `resumed-activation-roots.lua`. |
+| Frame close restores its root mark after running closers, not before. | `close-return-roots.lua`, `close-return-yield.lua`. |
+| Thread entry roots the new current thread before starting its stack. | `resumed-activation-roots.lua`; `c-host/alloc_test.inc`: `allocation_lifetimes`. |
+| Resume transfer keeps the child and its values rooted until they reach the caller. | `flat-resume.lua`, `resumed-activation-roots.lua`; `c-host/threads.c`: `continuations`. |
+| Resume reattaches captured frames and restores the caller's depth before publishing yielded, returned or failed state. | `flat-resume.lua`, `failed-thread-frames.lua`; `c-host/threads.c`: `continuations`. |
+| A thread value converts to the identity of its collector object and registering a root marks that same object. | `c-host/alloc_test.inc`: `allocation_lifetimes`; `c-host/streams.c`: `wrap_closures`. |
+| Thread wrapper lookup returns the same closure for a live `lua_State`; its upvalue roots the dormant thread. | `c-host/streams.c`: `wrap_closures`. |
+| The collector's active queue includes live native/host stack values. | `c-host/debug_test.inc`: `held_frames`. |
+| The collector's parked queue includes the stopped frames until publication or reset transfers their ownership. | `resumed-activation-roots.lua`; `c-host/alloc_test.inc`: `failed_threads`. |
+| Failed-thread lookup retains the relevant Lua activation, not a completed caller. | `failed-thread-frames.lua`; `c-host/alloc_test.inc`: `failed_register_frames`. |
+| Exposed debugger writes reach the same failed register cells as reads. | `c-host/alloc_test.inc`: `captured_error_slots`, `failed_register_frames`. |
+| Shortening an exposed failed row clears the now-inactive tail before marking. | `c-host/alloc_test.inc`: `truncated_error_slots`. |
+| Atomic marking reads the current exposed slots, not the snapshot from before editing. | `c-host/alloc_test.inc`: `captured_error_slots`, `failed_register_frames` (collection between editing and inspection). |
+| The test collector's explicit atomic and sweep requests run the matching observation paths. | Pinned `gc.lua` via `native_cases.py`: `T.gcstate("enteratomic")` and `T.gcstate("sweepallgc")`. |
+| The failed-CALL adapter materializes arguments after callability fails, before formatting the operand label, and supplies the label only for the faulting owner's matching diagnostic. | `c-host/threads.c`: `failed_call_rows`; `c-host/alloc_test.inc`: `failed_register_frames` (labeled and unlabeled errors). |
+| The failed-row adapter publishes no additional error object when diagnostic allocation fails. | `c-host/alloc_test.inc`: `interrupted_type_error`. |
+| The finalizer adapter saves the enclosing failure state before the batch and restores it even if a finalizer fails. | `debug-options.lua`: `isolated_finalizer`; `c-host/alloc_test.inc`: `check_interrupted_finalizers`. |
+| Closer adapters supply the live handler and prior error, and restore them on success; clean shutdown suppresses the previous error. | `close-diagnostics.lua`, `close-return.lua`, `self-close-order.lua`; `c-host/boundaries.c` (shutdown close). |
+| A promoted `require` marker is released by unwind before the failing loader returns to protection. | `c-host/loader_matrix.c` and `c-host/loader_matrix.lua` (loader failure and reset). |
+
+The proofs also require valid frame, slot, marker and thread identities,
+stable map hashing and equality, and machine counters and lengths that fit.
+Actions, targets, callback outcomes, guest dispatch effects and schedules are
+supplied, not derived from guest execution. The tests above do not establish
+adapter contracts for every concrete VM run. No guest termination, fairness,
+shutdown visitation order or whole-VM simulation follows from the traces.
 
 ### Progress
 
@@ -4703,14 +4752,15 @@ every pair of machine-sized counters. For the mathematical sum of native
 depth, pending dispatches and one new call, it returns `C stack overflow`
 at 200, `error in error handling` at 220 or higher, and admits the call
 otherwise. Saturating addition preserves this classification. The
-executable guard is shared. The source checker pins its uses in the
-interpreter, register dispatcher and native conversions. Which calls
-must be charged is a separate refinement obligation.
+executable guard is shared. The source checker checks the limit constant;
+charge ownership and placement in the interpreter are adapter contracts
+exercised by the tests in the closing section.
 
 The [library heap entry and exit kernels](handler_frames.rs) share
 their executable bodies with `enter_library_heap` and `leave_library_heap`
-in the VM. The checker pins the dispatch site, including
-the restore on a failed call. Verus checks that an active runner admits
+in the VM. Placement around both successful and failed dispatch is an
+adapter contract, exercised by `library-protected-close-depth.lua`.
+Verus checks that an active runner admits
 nested entry only at a matching protected depth, that rejection leaves
 the marker unchanged, and that exit restores the saved marker and returns
 the original outcome. The nested proof treats the guest result as arbitrary.
@@ -4734,9 +4784,9 @@ not execute the close callbacks.
 The model also verifies that a finalizer batch starts with
 an empty failure trace, insertion point and overflow site, then restores
 all three for arbitrary callback writes. The executable `take_failure` and
-`restore_failure` implement the two transfers. The checker still guards their
-placement around the finalizer batch. The projection assumes a valid
-snapshot and rooted live slots.
+`restore_failure` implement the two transfers. `isolated_finalizer` in
+`debug-options.lua` exercises their placement around the batch. The
+projection assumes a valid snapshot and rooted live slots.
 It does not prove capture completeness, GC reachability, or the
 availability of every failed activation during overflow.
 
@@ -4762,10 +4812,10 @@ recovery catches it. Coroutine recovery parks the record at the floor
 before removing it. Forwarding consumes no charge, and the separate
 full-stack path releases its temporary charge before returning.
 The direct path allows a handler-only charge at level 200 and repays it
-after the handler path returns. The source checker links both admission
-conditions and pins their charge, target selection and recovery order.
-The model projects handler selection and depth, while the separate
-retry proof covers whether the installed handler can actually run.
+after the handler path returns. The admission, repayment, and target
+selection kernels are shared. The tests in the closing section exercise
+where runtime wrappers call them. The model projects handler selection and
+depth, while the separate retry proof checks the installed handler path.
 Synchronous recovery clears each
 charged Lua dispatch above the catching protection and preserves the
 earlier owners. The handler's normal-close supplement counts only closes
@@ -4777,10 +4827,9 @@ guard for both direct and named heap dispatches uses the sum of that
 counter and the base depth. A protected call or coroutine materializes
 the direct counter into its base depth and restores both caller fields
 after completion. An error closer temporarily hides direct dispatches
-that have already unwound. The checker pins the counter wrappers, the
-heap call path that bypasses the direct charge, and the synchronous
-recovery scan. The projection assumes nested calls balance their own
-accounting.
+that have already unwound. The counter transfer and recovery scan are
+shared; using them around the correct calls is an adapter contract. The
+projection assumes nested calls balance their own accounting.
 
 When a deep synchronous call fails after returning from the protected
 heap runner, the handler sees the caller's direct counter plus the

@@ -343,6 +343,7 @@ pub(crate) fn select_open<S: Selector>(
         final(regs).view().len() >= old(regs).view().len(),
         *old(extent) == 0 ==> final(regs).view() == old(regs).view(),
         old(regs).distinct() ==> final(regs).distinct(),
+        forall |j: int| 0 <= j < old(regs).view().len() ==> #[trigger] final(regs).ids()[j] == old(regs).ids()[j],
         *old(extent) != 0 ==> final(regs).view()
             == padded(stack(old(regs).view(), *old(spill)), old(regs).view().len() + *old(extent)),
 ))]
@@ -357,6 +358,8 @@ pub(crate) fn materialize<C: Cells>(regs: &mut C, spill: &mut Spill, extent: &mu
         #[cfg_attr(verus_keep_ghost, verus_spec(
             invariant taken.prefix <= i <= taken.buffer.len(),
                 old(regs).distinct() ==> regs.distinct(),
+                regs.view().len() >= old(regs).view().len(),
+                forall |j: int| 0 <= j < old(regs).view().len() ==> #[trigger] regs.ids()[j] == old(regs).ids()[j],
                 regs.view() == padded(old(regs).view(), old(regs).view().len() + taken.holes)
                     + taken.buffer@.subrange(taken.prefix as int, i as int),
             decreases taken.buffer.len() - i,
@@ -378,6 +381,47 @@ pub(crate) fn materialize<C: Cells>(regs: &mut C, spill: &mut Spill, extent: &mu
                 =~= padded(stack(old(regs).view(), *old(spill)), end as int));
         }
     }
+}
+
+// A failed CALL exposes the arguments, not the unused registers beyond them.
+#[cfg(any(feature = "c-host", verus_keep_ghost))]
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    requires wf(*old(spill)), over(*old(spill)).len() <= *old(extent),
+        old(regs).view().len() + *old(extent) <= usize::MAX,
+    ensures wf(*final(spill)), *final(extent) == 0, over(*final(spill)).len() == 0,
+        final(regs).view() == cut(materialized(old(regs).view(), *old(spill), *old(extent)), end as int),
+        forall |i: int| 0 <= i < old(regs).view().len() && i < final(regs).view().len() ==>
+            #[trigger] final(regs).ids()[i] == old(regs).ids()[i],
+))]
+pub(crate) fn materialize_failed<C: Cells>(
+    regs: &mut C,
+    spill: &mut Spill,
+    extent: &mut usize,
+    end: usize,
+) {
+    materialize(regs, spill, extent);
+    regs.truncate(end);
+}
+
+#[cfg(any(feature = "c-host", verus_keep_ghost))]
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out@ == regs.view()))]
+pub(crate) fn failed_register_values<C: Cells>(regs: &C) -> Values {
+    let width = regs.width();
+    let mut values = Vec::with_capacity(width);
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= width, width == regs.view().len(), values@ == regs.view().take(i as int),
+        decreases width - i,
+    ))]
+    while i < width {
+        values.push(regs.get(i));
+        i += 1;
+        #[cfg(verus_keep_ghost)]
+        proof! { assert(values@ =~= regs.view().take(i as int)); }
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(values@ =~= regs.view()); }
+    values
 }
 
 // Store a result list at start. count is zero for an open list, which sets

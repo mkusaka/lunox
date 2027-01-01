@@ -12,6 +12,15 @@ use crate::vm::coroutine::Activation;
 #[cfg(not(verus_keep_ghost))]
 use crate::vm::coroutine::Stack;
 
+// A successful recovery close returns the same error, already transformed.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out == if resumed { None } else { handler },
+))]
+pub(crate) fn pending_handler<T>(handler: Option<T>, resumed: bool) -> Option<T> {
+    if resumed { None } else { handler }
+}
+
 // The failed guest call may be inside a normal CLOSE or RETURN.
 // A protected unwind has already left that native invocation.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>

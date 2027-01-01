@@ -145,13 +145,11 @@ impl ProtectedHandler {
 }
 
 fn recovery_handler(frame: &Activation, resumed: bool) -> Option<&ProtectedHandler> {
-    if resumed {
-        return None;
-    }
-    match frame {
+    let handler = match frame {
         Activation::Protected(handler, _) => handler.as_ref(),
         _ => None,
-    }
+    };
+    crate::kernels::protected::pending_handler(handler, resumed)
 }
 
 /// Diagnostics keep an empty allocation for subsequent deep calls. Never
@@ -3820,12 +3818,14 @@ impl Lua {
                     if pending.is_none() {
                         *message = text;
                     }
-                    if let Some(registers) = registers {
+                    if let Some((registers, label)) = registers {
                         slots = registers;
                         let error = pending.unwrap_or_else(|| self.generated_diagnostic(message));
-                        if !self.host_allocation_error(&error) {
-                            slots.push(error.clone());
-                        }
+                        let diagnostic =
+                            (!self.host_allocation_error(&error)).then(|| error.clone());
+                        crate::kernels::handler_frames::finish_diagnostic_row(
+                            &mut slots, label, diagnostic,
+                        );
                         self.pending_error = Some(error);
                     } else {
                         self.pending_error = pending;

@@ -1435,7 +1435,9 @@ fn settle(stack: &mut Stack, depth: &mut usize, floor: usize, sync: &mut usize, 
         forall|j: int| index < j < final(stack)@.len() ==> !(#[trigger] final(stack)@[j] is Protected),
         forall|j: int| index < j < final(stack)@.len() ==> #[trigger] out@.fresh[j] == 0,
         coroutine ==> *final(depth) == floor && sum(out@.fresh.take(index as int)) == 0,
-        !coroutine ==> out@.run == g.run && out@.fresh.take(index + 1) == g.fresh.take(index + 1),
+        !coroutine ==> out@.run == g.run && out@.fresh.take(index + 1) == g.fresh.take(index + 1)
+            && final(stack)@.take(index + 1) == old(stack)@.take(index + 1)
+            && *final(sync) == *old(sync) - substitutions(old(stack)@.skip(index + 1)),
         out@.began == g.began, out@.ran == g.ran, out@.made == g.made,
         pending(final(stack)@) == pending(old(stack)@),
 {
@@ -1696,6 +1698,12 @@ fn raise(stack: &mut Stack, depth: &mut usize, floor: usize, sync: &mut usize, m
                         Activation::Pairs(_) => #[trigger] final(stack)@[j] is Pairs,
                         a => final(stack)@[j] == a,
                     }
+                &&& !coroutine ==> {
+                    &&& final(stack)@ == if base.is_some() { old(stack)@.take(index as int) }
+                        else { old(stack)@.take(index as int).push(Activation::Forward) }
+                    &&& *final(sync) == *old(sync) - substitutions(old(stack)@.skip(index + 1))
+                    &&& balanced(*final(depth) as int, floor as int, final(stack)@)
+                }
                 &&& *final(depth) == floor
                         + if !coroutine && g.began[index as int].1 == g.run { g.began[index as int].0 } else { 0 }
             },
@@ -1763,12 +1771,38 @@ fn raise(stack: &mut Stack, depth: &mut usize, floor: usize, sync: &mut usize, m
             assert(held_stack[j] == settled[j]);
         }
         if !coroutine {
+            assert(held_stack =~= whole.take(i + 1));
+            assert(s =~= whole.take(i));
+            assert(stack@ == if base.is_some() { s } else { s.push(Activation::Forward) });
+            good_implies_balanced(*depth as int, floor as int, *sync as int, stack@, end);
             sum_prefix(g.fresh.take(i + 1), i);
             assert(g.fresh.take(i + 1).take(i) =~= g.fresh.take(i));
         }
         assert(end.ran == h.ran);
     }
     Ghost(end)
+}
+
+proof fn fresh_le_total(s: Seq<Activation>, fresh: Seq<nat>)
+    requires fresh.len() == s.len(),
+        forall |i: int| 0 <= i < s.len() ==> #[trigger] fresh[i] <= held(s[i], i),
+    ensures sum(fresh) <= total(s),
+    decreases s.len(),
+{
+    if s.len() > 0 {
+        fresh_le_total(s.drop_last(), fresh.drop_last());
+        assert(fresh.last() == fresh[s.len() - 1]);
+    }
+}
+
+proof fn good_implies_balanced(depth: int, floor: int, sync: int, s: Seq<Activation>, g: Log)
+    requires good(depth, floor, sync, s, g, false),
+    ensures balanced(depth, floor, s),
+{
+    assert forall |i: int| 0 <= i < s.len() implies #[trigger] g.fresh[i] <= held(s[i], i) by {
+        assert(room(s[i], i, false) == held(s[i], i));
+    }
+    fresh_le_total(s, g.fresh);
 }
 
 // The top frame changes the level it holds, and depth with it.
@@ -2816,7 +2850,7 @@ proof fn parked_update(s: Seq<Waiting>, states: Map<usize, State>, root: usize,
     reveal(parked_children);
 }
 
-#[verifier::rlimit(20)]
+#[verifier::rlimit(50)]
 proof fn parked_push(s: Seq<Waiting>, states: Map<usize, State>, root: usize,
     base: (usize, usize), base_yield: Option<usize>, here: usize, c: Waiting)
     requires parked_children(s, states, root, base, base_yield, here),
@@ -3237,70 +3271,6 @@ fn boundary_returns(stack: &mut Stack, depth: &mut usize, floor: usize)
     proof { total_split(stack@); }
     let Some(Activation::Protected(_, base)) = pop_frame(stack) else { return; };
     repay_boundary(depth, floor, stack.len(), base);
-}
-
-// An error caught at the protected call at index: every frame above it
-// leaves, it leaves, and the depth is balanced for what remains below. A
-// Lua caller resumes through the Forward a host boundary leaves behind.
-fn boundary_catches(stack: &mut Stack, index: usize, depth: &mut usize, floor: usize,
-    sync: &mut usize)
-    requires index < old(stack)@.len(), old(stack)@[index as int] is Protected,
-        forall |j: int| index < j < old(stack)@.len() ==> !(#[trigger] old(stack)@[j] is Protected),
-        balanced(*old(depth) as int, floor as int, old(stack)@),
-        substitutions(old(stack)@.skip(index + 1)) <= *old(sync),
-    ensures
-        balanced(*final(depth) as int, floor as int, final(stack)@),
-        final(stack)@ == if old(stack)@[index as int]->Protected_1.is_some() {
-            old(stack)@.take(index as int)
-        } else {
-            old(stack)@.take(index as int).push(Activation::Forward)
-        },
-        *final(sync) == *old(sync) - substitutions(old(stack)@.skip(index + 1)),
-{
-    let ghost whole = stack@;
-    let ghost below = whole.take(index + 1);
-    let base = match &stack[index] { Activation::Protected(_, base) => *base, _ => None };
-    let len = stack.len();
-    assert(index < len);
-    repay_region(stack, index + 1, depth, floor, sync);
-    // unwind_step takes the frames above, one at a time.
-    proof { assert(stack@.take(index as int) =~= whole.take(index as int));
-        assert(stack@[index as int] == whole[index as int]); }
-    stack.truncate(index + 1);
-    proof {
-        region_total(whole, index as int);
-        total_split(below);
-        assert(below.drop_last() =~= whole.take(index as int));
-    }
-    proof { assert(stack@ =~= below); }
-    leave_boundary(stack, base);
-    repay_boundary(depth, floor, index, base);
-    proof {
-        let kept = whole.take(index as int);
-        assert(below.drop_last() =~= kept);
-        if base.is_none() {
-            assert(stack@.drop_last() =~= kept);
-            total_split(stack@);
-        } else {
-            assert(stack@ =~= kept);
-        }
-    }
-}
-// The charges above a protected call are exactly the flags repay_region takes.
-proof fn region_total(s: Seq<Activation>, index: int)
-    requires 0 <= index < s.len(),
-        forall |j: int| index < j < s.len() ==> !(#[trigger] s[j] is Protected),
-    ensures total(s) == total(s.take(index + 1)) + levels(s.skip(index + 1)),
-    decreases s.len(),
-{
-    if s.len() == index + 1 {
-        assert(s.take(index + 1) =~= s);
-        assert(s.skip(index + 1) =~= Seq::<Activation>::empty());
-    } else {
-        region_total(s.drop_last(), index);
-        assert(s.drop_last().take(index + 1) =~= s.take(index + 1));
-        assert(s.drop_last().skip(index + 1) =~= s.skip(index + 1).drop_last());
-    }
 }
 
 // The resume that restores a parked stack charges only its protected calls,

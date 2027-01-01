@@ -110,6 +110,25 @@ pub(crate) fn restore_failure<T, E>(
     *overflow = saved.2;
 }
 
+// The operand description, if any, belongs immediately below the error.
+#[cfg(any(feature = "c-host", verus_keep_ghost))]
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    requires old(row).len() + (if label.is_some() { 1int } else { 0 })
+        + (if error.is_some() { 1int } else { 0 }) <= usize::MAX,
+    ensures final(row)@ == ({
+        let args = match label { Some(value) => old(row)@.push(value), None => old(row)@ };
+        match error { Some(value) => args.push(value), None => args }
+    }),
+))]
+pub(crate) fn finish_diagnostic_row<T>(row: &mut Vec<T>, label: Option<T>, error: Option<T>) {
+    if let Some(label) = label {
+        row.push(label);
+    }
+    if let Some(error) = error {
+        row.push(error);
+    }
+}
+
 // The native entry owns the first synchronous row already.
 #[inline(always)]
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
