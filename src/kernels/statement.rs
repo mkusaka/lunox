@@ -1325,7 +1325,7 @@ pub(crate) fn statements(
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant i <= body.len(), sane(first), entered(first, g@), housed(first, g@),
             steps(first, g@, upto(body@, first.scope, i as int)),
-            sites.len() == i, ordered_sites(sites),
+            sites.len() == i, ordered_sites(sites), tiled_sites(sites,first.code.len() as int,g@.code.len() as int),
             forall |j:int| 0<=j<i ==> ({
                 let p=#[trigger] sites[j]; first.code.len()<=p.left<=p.right<=g@.code.len() && layout_site(body@[j],p)
             }),
@@ -1393,6 +1393,8 @@ pub(crate) fn statements(
             assert(old_gen.code.len()<=g@.code.len());
             if i>0 { assert(sites.last()==sites[i as int-1]); }
             if current_nil { assert(p.left+1==p.right && p.right==g@.code.len()); }
+            assert(p.right==g@.code.len());
+            tile_append(sites,p,first.code.len() as int,old_gen.code.len() as int);
             let next = LayoutBlock {left:first.code.len() as int,right:g@.code.len() as int,sites:sites.push(p)};
             layout_append(*body,sites,next,p);
             sites = next.sites;

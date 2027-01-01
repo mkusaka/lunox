@@ -3,7 +3,7 @@ use super::*;
 use vstd::std_specs::cmp::PartialEqSpec;
 use vstd::std_specs::hash::{group_hash_axioms,hash_set_inv};
 use super::statement::{Outcome, Step, label_fallthrough, label_frontier, label_index, leave_jump, stmt_run};
-use super::statement::source_layout::{LayoutBlock,layout_block,layout_map,layout_mark,source_at,source_at_root};
+use super::statement::source_layout::{LayoutBlock,label_resume_pc,layout_block,layout_map,layout_mark,source_at,source_at_root};
 
 #[path = "../../src/kernels/goto_lowering.rs"]
 pub(super) mod kernels;
@@ -706,7 +706,7 @@ proof fn source_label_entry(a:Gen,ast:Block,entry:Scope,base:int,repeat:bool,i:i
     layout:LayoutBlock,x:Ctx,code:Seq<u32>,c:Snapshot)
     requires 0<=i<ast.len(), ast@[i] is Label, fuel>0,
         layout_block(ast,layout), c.3==layout_map(layout)[seq![i]],
-    ensures reaches(x.l,code,c,c), ({
+    ensures reaches(x.l,code,c,c), c.3==if i+1==ast.len() {layout.right} else {layout.sites[i+1].left}, ({
         let s=store(a,x,c);
         super::statement::label_walk(ast,entry,base,repeat,i,a.scope,x,s,fuel)==
             super::statement::label_walk(ast,entry,base,repeat,i+1,a.scope,x,s,(fuel-1) as nat)
@@ -714,6 +714,7 @@ proof fn source_label_entry(a:Gen,ast:Block,entry:Scope,base:int,repeat:bool,i:i
 {
     source_at_root(ast,i);
     let mark=layout_mark(ast,layout,seq![i]);
+    label_resume_pc(ast,layout,i);
     assert(mark.1.pc==c.3 && mark.1.marked@==Some(mark.1.pc));
     super::statement::source_label(ast,entry,base,repeat,i,a.scope,x,store(a,x,c),fuel);
     stay(x.l,code,c);

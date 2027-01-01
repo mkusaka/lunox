@@ -49,10 +49,23 @@ pub(crate) open spec fn ordered_sites(s:Seq<LayoutSite>) -> bool {
     forall |i:int,j:int| 0<=i<j<s.len() ==> (#[trigger] s[i]).left<=(#[trigger] s[j]).left && s[i].right<=s[j].right
 }
 
+// A fused LOADNIL can cover a second statement at the same word, but a
+// zero-width label always shares its PC with the following entry or epilogue.
+pub(crate) open spec fn adjoining(a:LayoutSite,b:LayoutSite) -> bool {
+    a.right==b.left || (a.left==b.left && a.right==b.right && a.right==a.left+1)
+}
+
+pub(crate) open spec fn tiled_sites(s:Seq<LayoutSite>,left:int,right:int) -> bool {
+    if s.len()==0 { left==right } else {
+        &&& s[0].left==left && s.last().right==right
+        &&& forall |i:int| 1<=i<s.len() ==> adjoining(s[i-1],#[trigger] s[i])
+    }
+}
+
 pub(crate) open spec fn layout_block(b:Block,l:LayoutBlock) -> bool
     decreases b,
 {
-    l.left<=l.right && l.sites.len()==b@.len() && ordered_sites(l.sites)
+    l.left<=l.right && l.sites.len()==b@.len() && ordered_sites(l.sites) && tiled_sites(l.sites,l.left,l.right)
         && forall |i:int| 0<=i<b@.len() ==> ({
             let p=#[trigger] l.sites[i];
             l.left<=p.left<=p.right<=l.right && layout_site(b@[i],p)
@@ -132,6 +145,17 @@ pub(crate) proof fn layout_mark(b:Block,l:LayoutBlock,path:Seq<int>) -> (pair:(S
     layout_at(l,path).unwrap().mark.unwrap()
 }
 
+pub(crate) proof fn label_resume_pc(b:Block,l:LayoutBlock,i:int)
+    requires layout_block(b,l), 0<=i<b.len(), b@[i] is Label,
+    ensures layout_map(l)[seq![i]]==if i+1==b.len() {l.right} else {l.sites[i+1].left},
+{
+    source_at_root(b,i);
+    layout_lookup(b,l,seq![i]);
+    assert(layout_at(l,seq![i])==Some(l.sites[i]));
+    if i+1==b.len() { assert(l.sites[i]==l.sites.last()); }
+    else { assert(adjoining(l.sites[i],l.sites[i+1])); }
+}
+
 pub(crate) closed spec fn layout_map(l:LayoutBlock) -> IMap<Seq<int>,int> {
     IMap::new(|path:Seq<int>| layout_pc(l,path).is_some(), |path:Seq<int>| layout_pc(l,path).unwrap())
 }
@@ -158,8 +182,21 @@ pub(super) proof fn layout_append(b:Block,sites:Seq<LayoutSite>,l:LayoutBlock,p:
     }
 }
 
+pub(super) proof fn tile_append(s:Seq<LayoutSite>,p:LayoutSite,left:int,right:int)
+    requires tiled_sites(s,left,right),
+        if s.len()==0 {p.left==left} else {adjoining(s.last(),p)},
+    ensures tiled_sites(s.push(p),left,p.right),
+{
+    let t=s.push(p);
+    assert(t.last()==p);
+    assert forall |i:int| 1<=i<t.len() implies adjoining(t[i-1],#[trigger] t[i]) by {
+        if i==s.len() { assert(t[i-1]==s.last()); }
+        else { assert(t[i-1]==s[i-1] && t[i]==s[i]); }
+    }
+}
+
 pub(super) proof fn layout_finish(b:Block,l:LayoutBlock)
-    requires l.left<=l.right, l.sites.len()==b@.len(), ordered_sites(l.sites),
+    requires l.left<=l.right, l.sites.len()==b@.len(), ordered_sites(l.sites), tiled_sites(l.sites,l.left,l.right),
         forall |i:int| 0<=i<l.sites.len() ==> ({
             let p=#[trigger] l.sites[i]; l.left<=p.left<=p.right<=l.right && layout_site(b@[i],p)
         }),
