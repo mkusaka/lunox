@@ -719,6 +719,46 @@ static void callback_text_quota(void) {
     lua_close(L);
 }
 
+static const char *lexer_quota_reader(lua_State *L,void *ud,size_t *len) {
+    (void)L;
+    int *calls=ud;
+    const char *pieces[]={"return ", "42", NULL};
+    assert(*calls<3);
+    const char *piece=pieces[(*calls)++];
+    *len=piece ? strlen(piece) : 0;
+    return piece;
+}
+
+static void lexer_buffer_quota(void) {
+    for (int streamed=0;streamed<=1;streamed++) {
+        Ledger ledger={0};
+        int calls=0;
+        lua_State *L=lua_newstate(tracked_alloc,&ledger,42);
+        assert(L);
+        lua_gc(L,LUA_GCSTOP);
+        for (int refuse=1;refuse>=0;refuse--) {
+            lua_pushinteger(L,17);
+            ledger.deny_part=refuse ? 32 : 0;
+            int status=streamed ? lua_load(L,lexer_quota_reader,&calls,"=lexer","t")
+                               : luaL_loadbufferx(L,"return 42",9,"=lexer","t");
+            ledger.deny_part=0;
+            assert(lua_gettop(L)==2 && lua_tointeger(L,1)==17);
+            if (refuse) {
+                assert(status==LUA_ERRMEM && ledger.denied==32);
+                assert(!strcmp(lua_tostring(L,2),"not enough memory"));
+                assert(calls==streamed);
+            } else {
+                assert(status==LUA_OK && calls==(streamed ? 3 : 0));
+                assert(lua_pcall(L,0,1,0)==LUA_OK && lua_tointeger(L,2)==42);
+            }
+            lua_settop(L,0);
+            calls=0;
+        }
+        lua_close(L);
+        assert(!ledger.live);
+    }
+}
+
 static int guest_quota_reader(lua_State *L) {
     int *calls=lua_touserdata(L,lua_upvalueindex(1));
     if (++*calls!=1) return 0;
@@ -11271,6 +11311,7 @@ static void alloc_test(void) {
     child_pressure();
     callback_text_quota();
     guest_reader_closure_quota();
+    lexer_buffer_quota();
     hook_stack_quota();
     vararg_hook_stack_quota();
     upvalue_conversion_quota();

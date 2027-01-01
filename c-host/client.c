@@ -2344,7 +2344,9 @@ static int protected_load(lua_State *L,lua_Reader read_fn,void *ud,
     L->reading=1;
     jmp_buf scope;
     jmp_buf *previous=L->handler;
+    enum { LEXER_BUFFER_BYTES=32 };
     char *volatile bytes=NULL;
+    void *volatile lexer_buffer=NULL;
     FixedInput *volatile parts=NULL;
     FunctionAddress *volatile pending=NULL;
     volatile size_t capacity=0;
@@ -2416,6 +2418,11 @@ static int protected_load(lua_State *L,lua_Reader read_fn,void *ud,
          * source (luaL_loadstring). A mode length of -1 denotes NULL. */
         size_t len=read_fn ? size : input_len;
         reserve_parser_closure(L,source,len,mode,&pending);
+        if (pending && (!len || source[0]!=LUA_SIGNATURE[0]) &&
+            shared(L)->alloc!=luaL_alloc) {
+            lexer_buffer=retry_resize(L,NULL,0,LEXER_BUFFER_BYTES);
+            if (!lexer_buffer) client_oom(L);
+        }
         const char *label=name ? name : "?";
         int64_t namesize=(int64_t)strlen(label);
         int64_t modesize=mode ? (int64_t)strlen(mode) : -1;
@@ -2445,6 +2452,7 @@ static int protected_load(lua_State *L,lua_Reader read_fn,void *ud,
     }
     L->handler=previous;
     L->reading=reading;
+    if (lexer_buffer) client_resize(L,lexer_buffer,LEXER_BUFFER_BYTES,0);
     if (pending) release_function(L,pending);
     while (parts) {
         FixedInput *part=parts;
