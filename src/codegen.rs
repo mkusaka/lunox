@@ -10,7 +10,9 @@ use crate::kernels::emitter::byte;
 use crate::kernels::environment::child_environment;
 use crate::kernels::expression::expression;
 use crate::kernels::global_declaration::global_declaration;
-use crate::kernels::goto_lowering::{Label, collect_labels, goto_level, record_named_goto};
+use crate::kernels::goto_lowering::{
+    Label, collect_labels, goto_level, patch_labels, record_scoped_goto,
+};
 use crate::kernels::main_lowering::main_environment;
 #[cfg(any(test, kani))]
 use crate::kernels::operands::short_constant;
@@ -407,15 +409,8 @@ impl Generator<'_> {
 
     #[cold]
     pub(crate) fn close_labels(&mut self, start: usize) -> Result<()> {
-        for label in self
-            .labels
-            .pop()
-            .ok_or("missing label scope")?
-            .into_values()
-        {
-            label.patch(&mut self.proto.code, start)?;
-        }
-        Ok(())
+        let labels = self.labels.pop().ok_or("missing label scope")?;
+        patch_labels(labels, &mut self.proto.code, start)
     }
 
     // The statements whose lowering has no theorem yet; the rest are
@@ -464,7 +459,7 @@ impl Generator<'_> {
     fn jump_to(&mut self, name: &str) -> Result<()> {
         let (scope, level) = goto_level(&self.labels, name).ok_or("unresolved goto")?;
         let pc = self.reserve_goto(level)?;
-        record_named_goto(&mut self.labels[scope], name.to_owned(), pc)
+        record_scoped_goto(&mut self.labels, scope, name.to_owned(), pc)
     }
 }
 
