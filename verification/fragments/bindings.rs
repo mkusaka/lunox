@@ -10,7 +10,7 @@ use super::Value;
 struct Address { table:usize, key:Value }
 
 #[derive(Clone, Copy)]
-enum Entry { Write { at: Address, value: Value }, Closers(Ghost<Seq<usize>>) }
+enum Entry { Write { at: Address, value: Value }, Closers(Ghost<Seq<usize>>), CloseError(Value) }
 
 // A snapshot and its source Store share the close stack. Raw table
 // reads skip its entries, and only TBC/CLOSE may change the stack.
