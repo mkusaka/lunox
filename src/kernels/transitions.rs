@@ -2,7 +2,7 @@
 #[cfg(verus_keep_ghost)]
 use super::*;
 #[cfg(not(verus_keep_ghost))]
-use crate::kernels::accounting::{charge_call, repay_boundary};
+use crate::kernels::accounting::repay_boundary;
 #[cfg(not(verus_keep_ghost))]
 use crate::kernels::handler_frames::native_call_full;
 #[cfg(not(verus_keep_ghost))]
@@ -13,8 +13,7 @@ use crate::kernels::return_route::FrameKind;
 use crate::vm::Values;
 #[cfg(not(verus_keep_ghost))]
 use crate::vm::bytevm::ByteExit;
-#[cfg(not(verus_keep_ghost))]
-use crate::vm::bytevm::{CallName, Step};
+
 #[cfg(not(verus_keep_ghost))]
 use crate::vm::bytevm::{live_result, take_close_target};
 #[cfg(not(verus_keep_ghost))]
@@ -63,72 +62,11 @@ pub(crate) enum Failure {
     Exposed,
 }
 
-// What the run loop does next with the Lua frame on top of the stack.
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-pub(crate) enum Follow<E> {
-    // The thread suspends and keeps the frame.
-    Park(Values),
-    // The error goes to the nearest boundary.
-    Raise(E),
-    // A running frame must not still own the previous call's charge.
-    InvalidCharge,
-    // A metamethod or iterator call has no native level left. The frame
-    // takes no charge and the run loop raises.
-    Overflow(&'static str),
-    Enter(ByteExit, CallName),
-    // The frame leaves and runs its remaining close methods.
-    Leave(ByteExit),
-}
-
-// Lua enters metamethods and generic iterators through luaD_call. Ordinary
-// CALL (including __call redirects) continues in the interpreter without
-// that native level.
-#[inline(always)]
-#[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    ensures match step {
-        Ok(Step::Call(target, args, name)) =>
-            if name.is_some() && *old(charged) {
-                out is InvalidCharge && *final(depth) == *old(depth) && *final(charged)
-            } else if name.is_some() && native_call_error_at(*old(depth) as int + pending as int + 1).is_some() {
-                out == Follow::<E>::Overflow(native_call_error_at(*old(depth) as int + pending as int + 1).unwrap())
-                    && *final(depth) == *old(depth) && *final(charged) == *old(charged)
-            } else {
-                &&& out == Follow::<E>::Enter(ByteExit::TailCall(target, args), name)
-                &&& *final(depth) == *old(depth) + if name.is_some() { 1int } else { 0int }
-                &&& *final(charged) == (*old(charged) || name.is_some())
-            },
-        _ => *final(depth) == *old(depth) && *final(charged) == *old(charged) && match step {
-            Ok(Step::HookYield) => out matches Follow::Park(values) && values@.len() == 0,
-            Ok(Step::End(exit)) => out == Follow::Leave(exit),
-            Err(error) => out == Follow::Raise(error),
-            Ok(Step::Call(..)) => false,
-        },
-    },
-))]
-pub(crate) fn follow<E>(
-    step: Result<Step, E>,
-    depth: &mut usize,
-    pending: usize,
-    charged: &mut bool,
-) -> Follow<E> {
-    match step {
-        Ok(Step::HookYield) => Follow::Park(Vec::new()),
-        Ok(Step::Call(target, args, name)) => {
-            if name.is_some() {
-                if *charged {
-                    return Follow::InvalidCharge;
-                }
-                if let Some(error) = native_call_full(*depth, pending) {
-                    return Follow::Overflow(error);
-                }
-                charge_call(depth, charged);
-            }
-            Follow::Enter(ByteExit::TailCall(target, args), name)
-        }
-        Ok(Step::End(exit)) => Follow::Leave(exit),
-        Err(error) => Follow::Raise(error),
-    }
-}
+#[path = "step_follow.rs"]
+mod step_follow;
+#[cfg(verus_keep_ghost)]
+pub(crate) use step_follow::charge_call;
+pub(crate) use step_follow::{Follow, follow};
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub(crate) enum State {
