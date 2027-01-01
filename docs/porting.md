@@ -78,6 +78,17 @@ body after 63 levels (62 under the C host), where Lua permits 197 (198),
 and a close method that closes another coroutine from inside a reset
 after 28 levels, where Lua permits 196.
 
+The interpreter limit is 64 Rust levels. A nested resume takes one, a
+nested close two. On macOS arm64 a level takes 29.9 KiB of stack in a debug
+build and 5.6 KiB in release for a resume, and 36.4 and 8.6 KiB per closed
+coroutine. Reaching Lua's levels would take 5.9 MiB (resume) and 7.0 MiB
+(close) in debug, 1.1 and 1.6 MiB in release. The library runs on the
+embedder's thread, whose stack size it cannot learn (a Rust thread has
+2 MiB by default, and 64 debug levels already span 1.8 MiB), so the limit
+stays. Matching needs both nested calls to run from heap frames, which
+means splitting `resume_with_depth`, the reset loop and the library call
+around the run loop.
+
 A reset (`coroutine.close`, `lua_closethread`, a self-close or a failed
 wrapper) calls its close methods one native level above its caller, as
 `reset-close-depth.lua` and `c-host/boundaries.c` compare. The close
