@@ -91,8 +91,10 @@ local body = {"local sink, define = ...; if sink then "}
 for i = 1, 131072 do body[#body + 1] = ("sink'%d';"):format(i) end
 body[#body + 1] = "end; if define then global name = 1 else return ('wide constant')() end"
 local wide = assert(load(table.concat(body), "=wide", "t", {name = true}))
+debug.sethook(function() end, "", 10000)
 print(pcall(wide, nil, true))
 print(pcall(wide, nil, false))
+debug.sethook()
 
 local fail = assert(load("local x = 0; " .. ("x=x+1;"):rep(64) .. " error(0)"))
 local function run_hooked()

@@ -98,6 +98,7 @@ union of the baseline and the separately profiled fixture comparisons.
 | `lfunc.c` | 152/159 → 159/159 | 60/69 → 65/69 | Fixed buffers and live-stack/color invariants | Close diagnostics fixed; deep frame cap reported |
 | `ltm.c` | 161/162 → 162/162 | 89/97 → 97/97 | None in this graph | None |
 | `ldebug.c` | 372/417 → 411/417 | 244/296 → 290/296 | Allocation failure and yielding C hooks | Tail name fixed; two lowering diagnostics reported |
+| `lvm.c` | 860/916 → 907/916 | 735/1011 → 992/1011 | C comparison API, allocation/size limits and opcode invariants | Operand attribution after index redirects fixed |
 
 `llex-coverage.lua` compares the EOF errors inside `load` in both source
 and binary runs. `load('return "' .. string.char(92), '=lexer')` reported
@@ -249,6 +250,36 @@ was not entered by tail call. It takes frame flags as inputs, not a proof
 of how the VM sets them. Reversing its tail-call test makes Verus reject
 the postcondition. The two lowering reproductions are in
 [porting.md](porting.md).
+
+`lvm-coverage.lua` compares arithmetic and order combinations, NUL-delimited
+string order, userdata and table equality, for limits, fast and slow table
+paths, and resumption of concatenation and scope close. The `lvm.c` row
+also includes the wide constant under a count hook in `ldebug-coverage.lua`.
+The remaining VM counters:
+
+- 525–526, 577–580: `lua_compare` is the sole caller of out-of-line
+  `luaV_lessequal`; the VM handles two integers before calling `LEnum`.
+- 700: the first operand already passed the string-or-number test, so
+  `tostring` cannot return false.
+- 711–713: total string size approaching `MAX_SIZE`, outside the test
+  allocation budget.
+- 853: the installed closure is new and no regular collection runs
+  during upvalue binding; only emergency allocation recovery can run.
+- 1451, 1455, 1459, 1464, 1468, 1472, 1477: the arithmetic `K` opcode
+  has a numeric constant by construction. Its register operand may be
+  nonnumeric; the fixture covers that fallback.
+- 1970–1972: `EXTRAARG` is consumed by its preceding opcode and may not
+  be dispatched as an instruction; the standalone arm asserts.
+
+With `a = setmetatable({}, {__index = false})`, `a[1]` used to append
+`(local 'a')` to the error about a boolean. The analogous assignment via
+`__newindex` and accesses through upvalues had the same issue. The shared
+error path now names only the failing original operand. The runtime
+kernel `name_index_operand` proves the decision given a terminal index
+type error and a redirect flag: no guest handler has executed when this
+error is returned, so a handler on the original receiver implies a
+redirect. It does not prove the chain implementation. Reversing the
+redirect test makes Verus reject its postcondition.
 
 ## Full baseline
 
