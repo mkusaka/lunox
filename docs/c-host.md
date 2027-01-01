@@ -166,8 +166,14 @@ Two differences remain, and the script normalizes only those.
   the last library. The fourth slot retains its userdata through a full
   collection, while userdata displaced from the third slot finalizes
   during that collection. The fixture compares source and binary
-  closures. Fresh library opens can leave deeper scratch values from
-  table growth and library initializers. Their projections remain open.
+  closures. A fresh string-only selection exposes eight scratch slots
+  with the default allocator, plain empty globals and loaded tables, and
+  incremental collection stopped between cycles. The fixture installs
+  the hook after opening the library. It checks four combinations of
+  spare hash capacity, retained values beyond the written slots, and
+  clearing by full collection, with source and binary closures and an
+  optional caller slot. Other fresh library opens can leave deeper scratch
+  values from table growth and library initializers.
   A scalar integer push followed by a pop preserves an already saved inactive
   suffix in both the base C call window and a nested C-to-Lua call window; the
   fixture checks its marker, userdata root and finalizer timing. Each native

@@ -1751,6 +1751,15 @@ impl Lua {
         self.sweep(usize::MAX);
     }
 
+    #[cfg(all(feature = "c-host", target_os = "linux"))]
+    pub(super) fn host_gc_stopped_between_cycles(&self) -> bool {
+        self.gc_paused
+            && self.collector.mode == Mode::Incremental
+            && self.collector.after_atomic.is_none()
+            && self.collector.work.is_empty()
+            && !self.finalizers.busy
+    }
+
     // Record only arena indices. Intervening mutations are observed by
     // the atomic trace. No slot here can retain a guest object.
     #[cfg(feature = "c-host")]
