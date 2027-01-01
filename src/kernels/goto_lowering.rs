@@ -169,7 +169,22 @@ pub(crate) fn collect_labels(body: &Block, top: usize, repeat: bool) -> Result<L
     ensures start<=labels.len() ==> out.is_some()==has_label(labels@.skip(start as int),name@),
         out.is_some() ==> start<=out.unwrap()<labels.len() && labels@[out.unwrap() as int].0@==name@,
 ))]
-fn find_label(labels: &[(String, Label)], start: usize, name: &str) -> Option<usize> {
+#[inline]
+fn find_label(
+    labels: &[(String, Label)],
+    start: usize,
+    name: &str,
+    next_mark: Option<usize>,
+) -> Option<usize> {
+    // Common forward gotos target the next declaration in this block.
+    match next_mark {
+        Some(i) if start <= i && i < labels.len() && labels[i].0.as_str() == name => {
+            #[cfg(verus_keep_ghost)]
+            proof! { assert(labels@.skip(start as int)[(i-start) as int]==labels@[i as int]); }
+            return Some(i);
+        }
+        _ => {}
+    }
     let mut i = start;
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant start<=i, i<=labels.len() || i==start,
@@ -203,8 +218,9 @@ pub(crate) fn goto_site(scopes: &[Labels], name: &str) -> Option<(usize, usize, 
         let scope = n - 1;
         #[cfg(verus_keep_ghost)]
         proof! { assert(scopes@[scope as int].entries@.skip(0) =~= scopes@[scope as int].entries@); }
-        if let Some(index) = find_label(&scopes[scope].entries, 0, name) {
-            return Some((scope, index, scopes[scope].entries[index].1.level));
+        let labels = &scopes[scope];
+        if let Some(index) = find_label(&labels.entries, 0, name, Some(labels.next_mark)) {
+            return Some((scope, index, labels.entries[index].1.level));
         }
         n = scope;
     }
@@ -225,7 +241,7 @@ pub(crate) fn mark_named_label(
     last_label_pc: &mut usize,
 ) -> Result<()> {
     // Declarations and marks follow source order within each scope.
-    let Some(index) = find_label(&labels.entries, labels.next_mark, name) else {
+    let Some(index) = find_label(&labels.entries, labels.next_mark, name, None) else {
         return failure("missing label");
     };
     labels.entries[index].1.mark(code, last_label_pc);
