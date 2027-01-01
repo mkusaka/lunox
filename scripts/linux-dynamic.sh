@@ -34,12 +34,13 @@ paste <(nm -p --defined-only "$archive" 2>/dev/null) \
     ' scripts/startup-functions.txt - >"$archive.sections"
 echo "Grouping $(($(wc -l <"$archive.sections") / 2)) startup functions"
 objcopy --globalize-symbol="$entry" "@$archive.sections" "$archive"
+# Aligning each load segment keeps .data on one page that a start writes.
 # Cargo hard links its own executable to this path.
 rm -f "$out/lunox"
 cc -std=c11 -O2 -Wall -Wextra -Werror -D_GNU_SOURCE "-DLUNOX_ENTRY=\"$entry\"" \
     -fPIE -pie c-host/cli.c "$archive" -fuse-ld=mold -static-libgcc \
     -Wl,--as-needed,--gc-sections,--strip-debug,-O1 \
     -Wl,-z,relro,-z,now,-z,noexecstack,-z,pack-relative-relocs,-z,separate-code \
-    -Wl,-z,keep-text-section-prefix \
+    -Wl,-z,keep-text-section-prefix,-z,separate-loadable-segments \
     "$@" -lm -o "$out/lunox"
 rm "$archive" "$archive.sections"
