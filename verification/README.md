@@ -2541,6 +2541,15 @@ of cells outside the frame, and no closure may capture a frame register.
 Only the frame's locals are unchanged by evaluation; the heap, table log
 and allocation id are passed to the next expression.
 
+An unparenthesized final call or method call can request all results.
+`open_lands` records where the contiguous producer/consumer run begins
+and its dynamic top; `answer_open` consumes that top at CALL B=0, including
+when there are no results or a nil hole. `multiple`, `list` and
+`call_operands` are the shared lowering functions. The model reserves room
+for the returned values after any byte-sized base, and does not model
+physical spill allocation or hooks between the words. A VARARG producer
+is not yet connected to this trace.
+
 For both binary `..` and the `Concat` list, the shared lowerer computes
 parts left to right, then one CONCAT reduces the register window from
 the right. `execute_concat` composes the primitive string batch and the

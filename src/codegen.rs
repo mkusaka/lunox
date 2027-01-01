@@ -12,8 +12,8 @@ use crate::kernels::expression::{
 use crate::kernels::operands::short_constant;
 use crate::kernels::sequence::{captures_stack, has_closer, specialize_code};
 use crate::kernels::statement::{
-    adjust, call, generic_loop, local_declaration, parameter_slots, return_statement, statements,
-    store, store_field,
+    adjust, generic_loop, local_declaration, parameter_slots, return_statement, statements, store,
+    store_field,
 };
 use crate::kernels::upvalues::{child_upvalue, resolve_parent};
 use crate::opcode::{Instruction, Opcode as Op};
@@ -767,19 +767,7 @@ impl Generator<'_> {
     }
 
     pub(crate) fn multiple(&mut self, expr: &Expr, base: usize, count: usize) -> Result<bool> {
-        match expr {
-            Expr::Call(..) | Expr::Method(..) => self.call(expr, base, count)?,
-            Expr::Vararg => {
-                self.register(base)?;
-                self.varargs(base, count)?;
-            }
-            _ => return Ok(false),
-        }
-        Ok(true)
-    }
-
-    pub(crate) fn call(&mut self, expr: &Expr, base: usize, count: usize) -> Result<()> {
-        call(self, expr, base, count)
+        crate::kernels::statement::multiple(self, expr, base, count)
     }
 
     // Lua 5.5 uses a 6-bit vB and a 10-bit vC for table sizes and

@@ -132,6 +132,46 @@ pub(crate) fn store_field(
     Ok(())
 }
 
+// Only unparenthesized calls and varargs can produce a multiple tail.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires sane(old(g)@), old(g)@.top <= base <= 255,
+    ensures out.is_ok() ==> if out.unwrap() {
+        grows(old(g)@, final(g)@) && opens(*expr)
+        && (count == 0 ==> open_yields(old(g)@.code.len() as int, final(g)@,
+            |x: Ctx, s: Store| eval_all(*expr, old(g)@.scope, x, s), base as int))
+    } else { final(g)@ == old(g)@ && !opens(*expr) },
+    decreases expr, 3int,
+))]
+pub(crate) fn multiple(
+    g: &mut Generator<'_>,
+    expr: &Expr,
+    base: usize,
+    count: usize,
+) -> Result<bool> {
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost start = g@; }
+    match expr {
+        Expr::Call(..) | Expr::Method(..) => {
+            call(g, expr, base, count)?;
+            #[cfg(verus_keep_ghost)]
+            proof! { if count == 0 { open_call_emitted(start, g@, *expr, base as int); } }
+        }
+        Expr::Vararg => {
+            g.register(base)?;
+            #[cfg(verus_keep_ghost)]
+            proof_decl! { let ghost framed = g@; }
+            g.varargs(base, count)?;
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                grown(start, framed, g@);
+                assert forall |x: Ctx, s: Store| (#[trigger] eval_all(*expr, start.scope, x, s)).is_none() by {};
+            }
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
 // Evaluate a value list into count registers from base. Extra values
 // are computed and dropped, missing ones are nil.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
@@ -174,7 +214,7 @@ pub(crate) fn adjust(
             let Some(arity) = adjusted_arity(count, i) else {
                 return failure("bytecode operand overflow");
             };
-            if g.multiple(&exprs[i], base + i, arity)? {
+            if multiple(g, &exprs[i], base + i, arity)? {
                 #[cfg(verus_keep_ghost)]
                 proof! {
                     grown(start, before, g@);
@@ -237,12 +277,14 @@ pub(crate) fn list(g: &mut Generator<'_>, exprs: &[Expr], base: usize) -> Result
     while i < exprs.len() {
         #[cfg(verus_keep_ghost)]
         proof_decl! { let ghost before = g@; }
-        if i + 1 == exprs.len() && g.multiple(&exprs[i], base + i, 0)? {
+        if i + 1 == exprs.len() && multiple(g, &exprs[i], base + i, 0)? {
             #[cfg(verus_keep_ghost)]
             proof! {
                 grown(start, before, g@);
                 assert(exprs@.take(i as int) =~= exprs@.drop_last());
                 assert(prefixed(start, before, g@, exprs@.drop_last(), base as int));
+                assert(exprs@.last() == exprs@[i as int]);
+                open_list(start, before, g@, exprs@, base as int);
             }
             return Ok(0);
         }
@@ -337,7 +379,9 @@ pub(crate) fn call_operands(g: &mut Generator<'_>, expr: &Expr, base: usize) -> 
     #[cfg(verus_keep_ghost)]
     proof! {
         grown(start, ready, g@);
-        if expr is Method && !tail_open(args@) {
+        if tail_open(args@) {
+            open_operands(start, ready, g@, *expr, args@, base as int, offset as int);
+        } else if expr is Method {
             method_window(start, ready, g@, *expr->Method_0, expr->Method_1@, args@, base as int);
         }
         if expr is Call {

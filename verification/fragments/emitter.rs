@@ -313,25 +313,6 @@ impl Generator<'_> {
     // Not modeled: these only promise to append code in the same scope.
     pub(crate) fn varargs(&mut self, dest: usize, count: usize) -> (out: Result<()>)
         requires sane(old(self)@), ensures out.is_ok() ==> grows(old(self)@, final(self)@), { Ok(()) }
-    pub(crate) fn multiple(&mut self, expr: &Expr, base: usize, count: usize) -> (out: Result<bool>)
-        requires sane(old(self)@), old(self)@.top <= base <= 255,
-        ensures out.is_ok() ==> if out.unwrap() {
-            grows(old(self)@, final(self)@) && (*expr is Call || *expr is Method || *expr is Vararg)
-        } else { final(self)@ == old(self)@ && !(*expr is Call || *expr is Method || *expr is Vararg) },
-        decreases expr, 3int,
-    {
-        match expr {
-            Expr::Call(..) | Expr::Method(..) => super::statement::call(self, expr, base, count)?,
-            Expr::Vararg => {
-                self.register(base)?;
-                let ghost framed = self@;
-                self.varargs(base, count)?;
-                proof { grown(old(self)@, framed, self@); }
-            }
-            _ => { return Ok(false); }
-        }
-        Ok(true)
-    }
     pub(crate) fn emit_vararg_lookup(&mut self, dest: usize) -> (out: Result<()>)
         requires sane(old(self)@), ensures out.is_ok() ==> grows(old(self)@, final(self)@), { Ok(()) }
     pub(crate) fn constructor(&mut self, fields: &Vec<(Option<Expr>, Expr)>, dest: usize) -> (out: Result<()>)

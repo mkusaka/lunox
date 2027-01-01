@@ -179,31 +179,64 @@ pub(crate) closed spec fn eval(e: Expr, g: Scope, x: Ctx, s: Store) -> Option<(V
             None => None,
         },
         Expr::Concat(parts) => concatenate(parts@, g, x, s),
-        Expr::Call(func, args, _) => if statement::tail_open(args@) { None } else {
-            match eval(*func, g, x, s) {
-                Some((f, t)) => match evals(args@, g, x, t) {
-                    Some((vs, u)) => requested(seq![f] + vs, x, u),
-                    None => None,
-                },
-                None => None,
-            }
+        Expr::Call(..) | Expr::Method(..) => match call_window(e, g, x, s) {
+            Some((vs, t)) => requested(vs, x, t), None => None,
         },
-        Expr::Method(obj, key, args, _) => if statement::tail_open(args@) { None } else {
-            match eval(*obj, g, x, s) {
-                Some((t, u)) => match field(t, text(x.l, vstd::utf8::encode_utf8(key@))) {
-                    Some(r) => match read_ref(x, r, u) {
-                        Some((f, n)) => match evals(args@, g, x, n) {
-                            Some((vs, w)) => requested(seq![f, t] + vs, x, w),
-                            None => None,
-                        },
-                        None => None,
+        _ => None,
+    }
+}
+
+// Only the final unparenthesized producer sees an all-results request.
+pub(crate) closed spec fn argument_values(es: Seq<Expr>, g: Scope, x: Ctx, s: Store) -> Option<(Seq<Value>, Store)>
+    decreases es, 4int,
+{
+    if es.len() > 0 && statement::opens(es[es.len() - 1]) {
+        match evals(es.drop_last(), g, x, s) {
+            Some((prefix, t)) => match eval_all(es[es.len() - 1], g, x, t) {
+                Some((suffix, u)) => Some((prefix + suffix, u)), None => None,
+            },
+            None => None,
+        }
+    } else { evals(es, g, x, s) }
+}
+
+pub(crate) closed spec fn call_window(e: Expr, g: Scope, x: Ctx, s: Store) -> Option<(Seq<Value>, Store)>
+    decreases e, 0int,
+{
+    match e {
+        Expr::Call(func, args, _) => match eval(*func, g, x, s) {
+            Some((f, t)) => match argument_values(args@, g, x, t) {
+                Some((vs, u)) => Some((seq![f] + vs, u)), None => None,
+            },
+            None => None,
+        },
+        Expr::Method(obj, key, args, _) => match eval(*obj, g, x, s) {
+            Some((v, t)) => match field(v, text(x.l, vstd::utf8::encode_utf8(key@))) {
+                Some(r) => match read_ref(x, r, t) {
+                    Some((f, u)) => match argument_values(args@, g, x, u) {
+                        Some((vs, w)) => Some((seq![f, v] + vs, w)), None => None,
                     },
                     None => None,
                 },
                 None => None,
-            }
+            },
+            None => None,
         },
         _ => None,
+    }
+}
+
+pub(crate) closed spec fn eval_all(e: Expr, g: Scope, x: Ctx, s: Store) -> Option<(Seq<Value>, Store)>
+    decreases e, 2int,
+{
+    match call_window(e, g, x, s) {
+        Some((args, t)) => if super::super::calls::external(&x.l, args[0]) && super::super::capture::detached(&x.l, 0) {
+            match all_answer(x.l, args, store_heap(t)) {
+                Some((vs, h)) => Some((vs, Store { outside: h.outside, log: h.log, id: h.id, ..t })),
+                None => None,
+            }
+        } else { None },
+        None => None,
     }
 }
 
@@ -403,6 +436,7 @@ pub(crate) closed spec fn comparison_effect(x: Ctx, op: Seq<char>, a: Value, b: 
 pub(crate) enum Request {
     // A call of the first operand with the others, for this many results.
     Call(int),
+    CallAll,
     // Select and invoke the binary metamethod for this event (ADD = 0).
     Arithmetic(usize),
     // UNM, BNOT or LEN. Lua supplies the same operand twice.
@@ -496,6 +530,136 @@ pub(crate) closed spec fn answered(l: Layout, a: Snapshot, code: Seq<u32>) -> Sn
         if i - at < out.0.len() { out.0[i - at] } else { Value::Nil }
     } else if at + b_of(w) <= i { Value::Nil } else { a.0[i] });
     (regs + out.1.outside, out.1.log, out.1.id, a.3 + 1)
+}
+
+// The abstract register window includes space for the dynamic spill. A
+// bytecode register base is at most 255, so this bound works for any base.
+pub(crate) closed spec fn all_answer(l: Layout, args: Seq<Value>, h: Heap) -> Option<(Seq<Value>, Heap)> {
+    match ask(Request::CallAll, args, h) {
+        Some(out) => if 255 + out.0.len() <= l.regs.len() { Some(out) } else { None },
+        None => None,
+    }
+}
+
+pub(crate) closed spec fn call_limit(l: Layout, d: Snapshot, code: Seq<u32>, top: Option<int>) -> Option<int> {
+    let w = code[d.3];
+    let a = a_of(w);
+    if !(0 <= d.3 < code.len() && tag(w) == 68 && l.regs.len() <= d.0.len()) { None }
+    else {
+        let end = if top.is_some() { top.unwrap() } else { a + b_of(w) };
+        if (b_of(w) == 0) == top.is_some() && a < end <= l.regs.len()
+            && super::super::calls::external(&l, d.0[a]) { Some(end) } else { None }
+    }
+}
+
+pub(crate) closed spec fn open_step(l: Layout, d: Snapshot, code: Seq<u32>, top: Option<int>) -> Option<(Snapshot, int)> {
+    let w = code[d.3];
+    let a = a_of(w);
+    if c_of(w) != 0 { None } else {
+        match call_limit(l, d, code, top) {
+            Some(end) => match all_answer(l, d.0.subrange(a, end), heap(l, d)) {
+                Some((vs, h)) => {
+                    let n = l.regs.len();
+                    let regs = Seq::new(n as nat, |i: int| if i < a { d.0[i] }
+                        else if i < a + vs.len() { vs[i - a] } else { Value::Nil });
+                    Some(((regs + h.outside, h.log, h.id, d.3 + 1), a + vs.len()))
+                },
+                None => None,
+            },
+            None => None,
+        }
+    }
+}
+
+pub(crate) closed spec fn close_open(l: Layout, d: Snapshot, code: Seq<u32>, top: int) -> Option<Snapshot> {
+    let w = code[d.3];
+    let a = a_of(w);
+    let count = c_of(w) - 1;
+    let n = l.regs.len();
+    if !(0 <= count && a + count <= n) { None } else {
+        match call_limit(l, d, code, Some(top)) {
+            Some(end) => match ask(Request::Call(count), d.0.subrange(a, end), heap(l, d)) {
+                Some((vs, h)) => {
+                    let regs = Seq::new(n as nat, |i: int| if a <= i < a + count {
+                        if i - a < vs.len() { vs[i - a] } else { Value::Nil }
+                    } else if end <= i { Value::Nil } else { d.0[i] });
+                    Some((regs + h.outside, h.log, h.id, d.3 + 1))
+                },
+                None => None,
+            },
+            None => None,
+        }
+    }
+}
+
+// The top lives through the consecutive open words, not in the closed
+// snapshot. The observable edge consumes the top at a fixed-result CALL.
+pub(crate) closed spec fn open_run(l: Layout, d: Snapshot, code: Seq<u32>, top: Option<int>, n: nat)
+    -> Option<(Snapshot, Option<int>)>
+    decreases n,
+{
+    if n == 0 { Some((d, top)) } else {
+        match open_step(l, d, code, top) {
+            Some((next, hi)) => open_run(l, next, code, Some(hi), (n - 1) as nat),
+            None => None,
+        }
+    }
+}
+
+pub(crate) closed spec fn drain_calls(l: Layout, d: Snapshot, code: Seq<u32>, top: Option<int>, fuel: nat) -> Option<Snapshot>
+    decreases fuel,
+{
+    if fuel == 0 { None } else {
+        match open_step(l, d, code, top) {
+            Some((next, hi)) => drain_calls(l, next, code, Some(hi), (fuel - 1) as nat),
+            None => if let Some(hi) = top { close_open(l, d, code, hi) } else { None },
+        }
+    }
+}
+
+pub(crate) closed spec fn drained(l: Layout, d: Snapshot, code: Seq<u32>) -> Option<Snapshot> {
+    drain_calls(l, d, code, None, (code.len() - d.3) as nat)
+}
+
+proof fn drain_after_open(l: Layout, d: Snapshot, code: Seq<u32>, top: Option<int>, n: nat,
+                          last: Snapshot, hi: int, f: Snapshot, fuel: nat)
+    requires
+        n < fuel, open_run(l, d, code, top, n) == Some((last, Some(hi))), close_open(l, last, code, hi) == Some(f),
+    ensures drain_calls(l, d, code, top, fuel) == Some(f),
+    decreases n,
+{
+    if n > 0 {
+        let (next, hi1) = open_step(l, d, code, top).unwrap();
+        drain_after_open(l, next, code, Some(hi1), (n - 1) as nat, last, hi, f, (fuel - 1) as nat);
+    }
+}
+
+proof fn open_run_extend(l: Layout, d: Snapshot, code: Seq<u32>, top: Option<int>, n: nat,
+                         last: Snapshot, pending: Option<int>, next: Snapshot, hi: int)
+    requires open_run(l, d, code, top, n) == Some((last, pending)), open_step(l, last, code, pending) == Some((next, hi)),
+    ensures open_run(l, d, code, top, n + 1) == Some((next, Some(hi))),
+    decreases n,
+{
+    reveal_with_fuel(open_run, 2);
+    if n > 0 {
+        let (after, h) = open_step(l, d, code, top).unwrap();
+        open_run_extend(l, after, code, Some(h), (n - 1) as nat, last, pending, next, hi);
+        assert(open_run(l, d, code, top, n + 1) == open_run(l, after, code, Some(h), n));
+    } else {
+        assert(d == last && top == pending);
+        assert(open_run(l, next, code, Some(hi), 0) == Some((next, Some(hi))));
+    }
+}
+
+proof fn open_run_position(l: Layout, d: Snapshot, code: Seq<u32>, top: Option<int>, n: nat)
+    requires open_run(l, d, code, top, n).is_some(),
+    ensures open_run(l, d, code, top, n).unwrap().0.3 == d.3 + n,
+    decreases n,
+{
+    if n > 0 {
+        let (next, hi) = open_step(l, d, code, top).unwrap();
+        open_run_position(l, next, code, Some(hi), (n - 1) as nat);
+    }
 }
 
 // Model of an arithmetic fallback without hooks. A table operand rules
@@ -761,6 +925,7 @@ pub(crate) closed spec fn world_step(l: Layout, a: Snapshot, code: Seq<u32>) -> 
     if let Some(out) = indexed_answer(l, a, code) { out }
     else if valid(&l, a.0, a.1, a.2, a.3, code) { transition(&l, a.0, a.1, a.2, a.3, code) }
     else if asks(l, a, code) { answered(l, a, code) }
+    else if tag(code[a.3]) == 68 { drained(l, a, code).unwrap() }
     else if tag(code[a.3]) == 53 { concat_answered(l, a, code) }
     else if 57 <= tag(code[a.3]) <= 65 { compare_answer(l, a, code).unwrap() }
     else { math_answered(l, a, code) }
@@ -771,7 +936,8 @@ pub(crate) closed spec fn world_trace(l: Layout, a: Snapshot, code: Seq<u32>, n:
 {
     if n == 0 { Some(a) }
     else if !(valid(&l, a.0, a.1, a.2, a.3, code) || asks(l, a, code) || math_answer(l, a, code).is_some()
-        || concat_answer(l, a, code).is_some() || compare_answer(l, a, code).is_some() || indexed_answer(l, a, code).is_some()) { None }
+        || concat_answer(l, a, code).is_some() || compare_answer(l, a, code).is_some() || indexed_answer(l, a, code).is_some()
+        || drained(l, a, code).is_some()) { None }
     else { world_trace(l, world_step(l, a, code), code, (n - 1) as nat) }
 }
 
@@ -828,6 +994,8 @@ proof fn unanswered(l: Layout, a: Snapshot, code: Seq<u32>, n: nat)
     assert(concat_answer(l, a, code).is_none());
     assert(compare_answer(l, a, code).is_none());
     assert(indexed_answer(l, a, code).is_none());
+    assert(open_step(l, a, code, None).is_none());
+    assert(drained(l, a, code).is_none());
     if n > 0 && valid(&l, a.0, a.1, a.2, a.3, code) {
         unanswered(l, transition(&l, a.0, a.1, a.2, a.3, code), code, (n - 1) as nat);
     }
@@ -863,6 +1031,26 @@ proof fn answer_unary(l: Layout, a: Snapshot, code: Seq<u32>, op: u32, v: Value,
     let b = math_answered(l, a, code);
     assert(world_trace(l, b, code, 0) == Some(b));
     assert(world_trace(l, a, code, 1) == Some(b));
+}
+
+proof fn answer_open(l: Layout, first: Snapshot, code: Seq<u32>, n: nat, last: Snapshot, top: int, f: Snapshot)
+    requires
+        n > 0, open_run(l, first, code, None, n) == Some((last, Some(top))),
+        close_open(l, last, code, top) == Some(f),
+    ensures reaches(l, code, first, f),
+{
+    assert(open_step(l, first, code, None).is_some());
+    let w = code[first.3];
+    assert(tag(w) == 68 && c_of(w) == 0 && b_of(w) > 0);
+    super::super::calls::unmodelled(&l, first.0, w);
+    assert(!super::super::numeric::supported(w)) by { reveal(super::super::numeric::supported); }
+    assert(!valid(&l, first.0, first.1, first.2, first.3, code));
+    open_run_position(l, first, code, None, n);
+    assert(last.3 < code.len());
+    drain_after_open(l, first, code, None, n, last, top, f, (code.len() - first.3) as nat);
+    assert(!asks(l, first, code));
+    assert(world_trace(l, f, code, 0) == Some(f));
+    assert(world_trace(l, first, code, 1) == Some(f));
 }
 
 // One CALL that the world answers.
@@ -3080,24 +3268,47 @@ proof fn eval_locals(e: Expr, g: Scope, x: Ctx, s: Store)
             assert(eval(e, g, x, s) == concatenate(parts@, g, x, s));
             assert(preserved);
         },
-        Expr::Call(first, args, _) => {
+        Expr::Call(..) | Expr::Method(..) => {
             reveal(requested);
-            eval_locals(*first, g, x, s);
-            if let Some((_, t)) = eval(*first, g, x, s) { evals_locals(args@, g, x, t); }
-            assert(preserved);
-        },
-        Expr::Method(first, name, args, _) => {
-            reveal(requested);
-            eval_locals(*first, g, x, s);
-            if let Some((v, t)) = eval(*first, g, x, s) {
-                if let Some(r) = field(v, text(x.l, vstd::utf8::encode_utf8(name@))) {
-                    if let Some((_, u)) = read_ref(x, r, t) { evals_locals(args@, g, x, u); }
-                }
-            }
+            call_window_locals(e, g, x, s);
             assert(preserved);
         },
         _ => { assert(preserved); },
     }
+}
+
+proof fn call_window_locals(e: Expr, g: Scope, x: Ctx, s: Store)
+    ensures call_window(e, g, x, s).is_some() ==> call_window(e, g, x, s).unwrap().1.locals == s.locals,
+    decreases e, 0int,
+{
+    match e {
+        Expr::Call(first, args, _) => {
+            eval_locals(*first, g, x, s);
+            if let Some((_, t)) = eval(*first, g, x, s) { args_locals(args@, g, x, t); }
+        },
+        Expr::Method(first, name, args, _) => {
+            eval_locals(*first, g, x, s);
+            if let Some((v, t)) = eval(*first, g, x, s) {
+                if let Some(r) = field(v, text(x.l, vstd::utf8::encode_utf8(name@))) {
+                    if let Some((_, u)) = read_ref(x, r, t) { args_locals(args@, g, x, u); }
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+proof fn args_locals(es: Seq<Expr>, g: Scope, x: Ctx, s: Store)
+    ensures argument_values(es, g, x, s).is_some() ==> argument_values(es, g, x, s).unwrap().1.locals == s.locals,
+    decreases es, 4int,
+{
+    if es.len() > 0 && statement::opens(es[es.len() - 1]) {
+        evals_locals(es.drop_last(), g, x, s);
+        if let Some((_, t)) = evals(es.drop_last(), g, x, s) {
+            assert(es.last() == es[es.len() - 1]);
+            call_window_locals(es.last(), g, x, t);
+        }
+    } else { evals_locals(es, g, x, s); }
 }
 
 proof fn apply_locals(steps: Seq<(&'static str, Expr)>, v: Value, g: Scope, x: Ctx, s: Store)

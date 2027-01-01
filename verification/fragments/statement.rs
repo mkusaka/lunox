@@ -1259,6 +1259,8 @@ proof fn kept_local(a: Gen, b: Gen, e: Expr, dest: int)
     }
 }
 
+#[verifier::spinoff_prover]
+#[verifier::rlimit(60)]
 proof fn loaded_local(a: Gen, located: Gen, b: Gen, e: Expr, p: Place, dest: int)
     requires
         grows(a, located), 0 <= dest < a.top, a.top <= b.stack, e is Var || e is Index,
@@ -1406,7 +1408,8 @@ pub(crate) closed spec fn prefixed(a: Gen, m: Gen, b: Gen, es: Seq<Expr>, base: 
 // A value list from base, given the count list returns.
 pub(crate) closed spec fn valued_list(a: Gen, b: Gen, es: Seq<Expr>, base: int, n: int) -> bool {
     if tail_open(es) {
-        n == 0 && exists|m: Gen| #[trigger] prefixed(a, m, b, es.drop_last(), base)
+        &&& n == 0 && (exists|m: Gen| #[trigger] prefixed(a, m, b, es.drop_last(), base))
+        &&& open_yields(a.code.len() as int, b, |x: Ctx, s: Store| argument_values(es, a.scope, x, s), base)
     } else {
         n == es.len() + 1 && computed(a, b, es, base) && (es.len() > 0 ==> base + es.len() <= 255)
     }
@@ -1618,18 +1621,148 @@ proof fn method_window(a: Gen, ready: Gen, b: Gen, obj: Expr, name: Seq<char>, a
     }
 }
 
+pub(crate) type ValuesMeaning = spec_fn(Ctx, Store) -> Option<(Seq<Value>, Store)>;
+
+// The closed prefix runs normally. The following open CALLs leave an
+// explicit top, with no closed trace state between them and their consumer.
+pub(crate) closed spec fn open_lands(b: Gen, x: Ctx, code: Seq<u32>, c: Snapshot, first: Snapshot, d: Snapshot, n: nat,
+                                   out: (Seq<Value>, Store), base: int) -> bool {
+    &&& n > 0 && reaches(x.l, code, c, first)
+    &&& open_run(x.l, first, code, None, n) == Some((d, Some(base + out.0.len())))
+    &&& d.3 == b.code.len() && frame(x, c.0, d.0, base, 0, false)
+    &&& 0 <= base <= base + out.0.len() <= x.l.regs.len()
+    &&& d.0.subrange(base, base + out.0.len()) == out.0
+    &&& reflects(b, x, c, d, out.1)
+}
+
+pub(crate) closed spec fn open_yields(start: int, b: Gen, m: ValuesMeaning, base: int) -> bool {
+    forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(start, b, x, code, c) ==>
+        match m(x, store(b, x, c)) {
+            Some(out) => exists |first: Snapshot, d: Snapshot, n: nat| #[trigger] open_lands(b, x, code, c, first, d, n, out, base),
+            None => true,
+        }
+}
+
+pub(crate) closed spec fn closed_values(start: int, b: Gen, m: ValuesMeaning, base: int) -> bool {
+    forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(start, b, x, code, c) ==>
+        match m(x, store(b, x, c)) {
+            Some((vs, t)) => exists |d: Snapshot| #[trigger] holds(x, code, c, d, vs, base, b.code.len() as int)
+                && reflects(b, x, c, d, t),
+            None => true,
+        }
+}
+
+pub(crate) closed spec fn with_open_tail(prefix: ValuesMeaning, tail: ValuesMeaning, size: int) -> ValuesMeaning {
+    |x: Ctx, s: Store| match prefix(x, s) {
+        Some((vs, t)) => if vs.len() == size {
+            match tail(x, t) { Some((ws, u)) => Some((vs + ws, u)), None => None }
+        } else { None },
+        None => None,
+    }
+}
+
+proof fn join_open(a: Gen, m: Gen, b: Gen, prefix: ValuesMeaning, tail: ValuesMeaning, size: int, base: int)
+    requires
+        grows(a, m), grows(m, b), a.top <= base, 0 <= size,
+        closed_values(a.code.len() as int, m, prefix, base), open_yields(m.code.len() as int, b, tail, base + size),
+    ensures open_yields(a.code.len() as int, b, with_open_tail(prefix, tail, size), base),
+{
+    let start = a.code.len() as int;
+    let whole = with_open_tail(prefix, tail, size);
+    grown(a, m, b);
+    assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(start, b, x, code, c)
+        && whole(x, store(b, x, c)).is_some() implies
+        exists |first: Snapshot, f: Snapshot, n: nat| #[trigger] open_lands(b, x, code, c, first, f, n,
+            whole(x, store(b, x, c)).unwrap(), base) by {
+        earlier(start, m, b, x, code, c);
+        let s = store(b, x, c);
+        let (vs, t) = prefix(x, s).unwrap();
+        let (ws, u) = tail(x, t).unwrap();
+        let d = choose |d: Snapshot| #[trigger] holds(x, code, c, d, vs, base, m.code.len() as int) && reflects(m, x, c, d, t);
+        carried_on(start, m, b, x, code, c, d, t, base);
+        let (first, f, n) = choose |p: Snapshot, f: Snapshot, n: nat|
+            #[trigger] open_lands(b, x, code, d, p, f, n, (ws, u), base + size);
+        join(x.l, code, c, d, first);
+        assert(f.0.subrange(base, base + size + ws.len()) =~= vs + ws) by {
+            assert forall |j: int| 0 <= j < size implies #[trigger] f.0[base + j] == vs[j] by {
+                assert(f.0[base + j] == d.0[base + j]);
+            }
+        }
+        assert forall |j: int| 0 <= j < base && j < x.l.regs.len() implies #[trigger] f.0[j] == c.0[j] by {
+            assert(f.0[j] == d.0[j]);
+        }
+        assert(d.0.take(b.top) =~= c.0.take(b.top));
+        assert(open_lands(b, x, code, c, first, f, n, whole(x, s).unwrap(), base));
+    }
+}
+
+proof fn open_list(a: Gen, mid: Gen, b: Gen, es: Seq<Expr>, base: int)
+    requires
+        grows(a, mid), grows(mid, b), a.top <= base, tail_open(es),
+        computed(a, mid, es.drop_last(), base),
+        open_yields(mid.code.len() as int, b, |x: Ctx, s: Store| eval_all(es.last(), a.scope, x, s), base + es.len() - 1),
+    ensures open_yields(a.code.len() as int, b, |x: Ctx, s: Store| argument_values(es, a.scope, x, s), base),
+{
+    let front = |x: Ctx, s: Store| evals(es.drop_last(), a.scope, x, s);
+    let tail = |x: Ctx, s: Store| eval_all(es.last(), a.scope, x, s);
+    assert(closed_values(a.code.len() as int, mid, front, base));
+    join_open(a, mid, b, front, tail, es.len() - 1, base);
+    assert forall |x: Ctx, s: Store| (#[trigger] argument_values(es, a.scope, x, s)).is_some() implies
+        argument_values(es, a.scope, x, s) == with_open_tail(front, tail, es.len() - 1)(x, s) by {
+        evals_len(es.drop_last(), a.scope, x, s);
+    }
+}
+
+pub(crate) closed spec fn call_head(e: Expr, g: Scope) -> ValuesMeaning {
+    |x: Ctx, s: Store| match e {
+        Expr::Call(func, _, _) => evals(seq![*func], g, x, s),
+        Expr::Method(obj, name, _, _) => method_values(*obj, name@, Seq::empty(), g, x, s),
+        _ => None,
+    }
+}
+
+proof fn open_operands(a: Gen, m: Gen, b: Gen, expr: Expr, args: Seq<Expr>, base: int, offset: int)
+    requires
+        grows(a, m), grows(m, b), a.top <= base,
+        match expr {
+            Expr::Call(func, es, _) => offset == 1 && args == es@ && computed(a, m, seq![*func], base),
+            Expr::Method(obj, key, es, _) => offset == 2 && args == es@ && looked_up(a, m, *obj, key@, base),
+            _ => false,
+        },
+        valued_list(m, b, args, base + offset, 0),
+    ensures open_yields(a.code.len() as int, b, |x: Ctx, s: Store| call_window(expr, a.scope, x, s), base),
+{
+    let start = a.code.len() as int;
+    let head = call_head(expr, a.scope);
+    let tail = |x: Ctx, s: Store| argument_values(args, a.scope, x, s);
+    assert(closed_values(start, m, head, base));
+    join_open(a, m, b, head, tail, offset, base);
+    assert forall |x: Ctx, s: Store| (#[trigger] call_window(expr, a.scope, x, s)).is_some() implies
+        call_window(expr, a.scope, x, s) == with_open_tail(head, tail, offset)(x, s) by {
+        match expr {
+            Expr::Call(func, _, _) => { evals_head(*func, Seq::empty(), a.scope, x, s); },
+            Expr::Method(obj, key, _, _) => {
+                let (v, t) = eval(*obj, a.scope, x, s).unwrap();
+                let u = read_ref(x, field(v, text(x.l, vstd::utf8::encode_utf8(key@))).unwrap(), t).unwrap().1;
+                assert(evals(Seq::<Expr>::empty(), a.scope, x, u) == Some((Seq::<Value>::empty(), u)));
+            },
+            _ => {},
+        }
+    }
+}
+
 // The window of a call: the callee, then the arguments left to right, given
 // the B that call_operands returns.
 pub(crate) closed spec fn operands(a: Gen, b: Gen, expr: Expr, base: int, argc: int) -> bool {
     match expr {
         Expr::Call(func, args, _) => if tail_open(args@) {
-            argc == 0 && exists|m: Gen| #[trigger] prefixed(a, m, b, seq![*func] + args@.drop_last(), base)
+            &&& argc == 0 && (exists|m: Gen| #[trigger] prefixed(a, m, b, seq![*func] + args@.drop_last(), base))
+            &&& open_yields(a.code.len() as int, b, |x: Ctx, s: Store| call_window(expr, a.scope, x, s), base)
         } else {
             argc == args@.len() + 1 && computed(a, b, seq![*func] + args@, base)
         },
-        // With an open argument list only B is stated.
         Expr::Method(obj, key, args, _) => if tail_open(args@) {
-            argc == 0
+            argc == 0 && open_yields(a.code.len() as int, b, |x: Ctx, s: Store| call_window(expr, a.scope, x, s), base)
         } else {
             argc == args@.len() + 2
                 && (exists|k: Gen| grows(a, k) && #[trigger] computed(k, b, args@, base + 2))
@@ -1971,14 +2104,7 @@ pub(crate) closed spec fn rounds(body: Block, g: Scope, x: Ctx) -> spec_fn(Store
 // The values a call with fixed arguments puts in its window: the callee and
 // the arguments, or the method, the receiver and the arguments.
 pub(crate) closed spec fn window(e: Expr, g: Scope, x: Ctx, s: Store) -> Option<(Seq<Value>, Store)> {
-    match e {
-        Expr::Call(func, args, _) => if tail_open(args@) { None } else {
-            evals(seq![*func] + args@, g, x, s)
-        },
-        Expr::Method(obj, key, args, _) => if tail_open(args@) { None }
-            else { method_values(*obj, key@, args@, g, x, s) },
-        _ => None,
-    }
+    call_window(e, g, x, s)
 }
 
 // A call statement that the world answers: one request for no results, after
@@ -2317,7 +2443,7 @@ proof fn assigned_step(a: Gen, b: Gen, st: Stmt, targets: Vec<Expr>, values: Vec
 // machine with the store it states. The callee and arguments may be calls.
 proof fn window_run(a: Gen, m: Gen, expr: Expr, base: int, argc: int, x: Ctx, code: Seq<u32>, c: Snapshot) -> (d: Snapshot)
     requires
-        operands(a, m, expr, base, argc), starts(a.code.len() as int, m, x, code, c),
+        operands(a, m, expr, base, argc), 0 < argc, starts(a.code.len() as int, m, x, code, c),
         window(expr, a.scope, x, store(m, x, c)).is_some(),
     ensures
         ({
@@ -2329,6 +2455,8 @@ proof fn window_run(a: Gen, m: Gen, expr: Expr, base: int, argc: int, x: Ctx, co
     let (vs, t) = window(expr, a.scope, x, s).unwrap();
     match expr {
         Expr::Call(func, args, _) => {
+            assert(!tail_open(args@));
+            evals_head(*func, args@, a.scope, x, s);
             evals_len(seq![*func] + args@, a.scope, x, s);
             assert(computed(a, m, seq![*func] + args@, base));
         },
@@ -2342,6 +2470,111 @@ proof fn window_run(a: Gen, m: Gen, expr: Expr, base: int, argc: int, x: Ctx, co
         _ => {},
     }
     choose|d: Snapshot| #[trigger] holds(x, code, c, d, vs, base, m.code.len() as int) && reflects(m, x, c, d, t)
+}
+
+proof fn prepare_input(a: Gen, m: Gen, expr: Expr, base: int, argc: int, x: Ctx, code: Seq<u32>, c: Snapshot)
+    -> (o: (Snapshot, Snapshot, Option<int>, nat))
+    requires
+        operands(a, m, expr, base, argc), starts(a.code.len() as int, m, x, code, c), 0 <= base,
+        window(expr, a.scope, x, store(m, x, c)).is_some(),
+    ensures ({
+        let (first, d, top, n) = o;
+        let (vs, t) = window(expr, a.scope, x, store(m, x, c)).unwrap();
+        &&& reaches(x.l, code, c, first) && open_run(x.l, first, code, None, n) == Some((d, top))
+        &&& if argc == 0 { n > 0 && top == Some(base + vs.len()) } else { n == 0 && top is None && argc == vs.len() }
+        &&& d.3 == m.code.len() && frame(x, c.0, d.0, base, 0, false)
+        &&& 0 <= base < base + vs.len() <= x.l.regs.len() && d.0.subrange(base, base + vs.len()) == vs
+        &&& reflects(m, x, c, d, t)
+    }),
+{
+    let s = store(m, x, c);
+    let (vs, t) = window(expr, a.scope, x, s).unwrap();
+    assert(vs.len() > 0);
+    if argc == 0 {
+        let (first, d, n) = choose |p: Snapshot, q: Snapshot, n: nat| #[trigger] open_lands(m, x, code, c, p, q, n, (vs, t), base);
+        (first, d, Some(base + vs.len()), n)
+    } else {
+        let d = window_run(a, m, expr, base, argc, x, code, c);
+        assert(d.0.subrange(base, base + argc) =~= vs);
+        (d, d, None, 0)
+    }
+}
+
+// The runtime's fixed result convention also consumes an open argument
+// window. In that branch the entire adjacent unclosed run is one edge.
+proof fn finish_call(a: Gen, m: Gen, b: Gen, expr: Expr, base: int, argc: int, count: int, x: Ctx, code: Seq<u32>, c: Snapshot,
+                      results: Seq<Value>, h: Heap) -> (e: Snapshot)
+    requires
+        grows(a, m), operands(a, m, expr, base, argc), appended_word(m, b, 68, base, argc, count + 1, false), 0 <= count,
+        starts(a.code.len() as int, b, x, code, c), 0 <= base, count > 1 ==> base + count <= x.l.regs.len(),
+        window(expr, a.scope, x, store(b, x, c)).is_some(),
+        ({
+            let (vs, t) = window(expr, a.scope, x, store(b, x, c)).unwrap();
+            super::super::calls::external(&x.l, vs[0]) && ask(Request::Call(count), vs, store_heap(t)) == Some((results, h))
+        }),
+    ensures
+        moved(x, code, c, e, b.code.len() as int, base), heap(x.l, e) == h, base + count <= x.l.regs.len() <= e.0.len(),
+        forall |i: int| 0 <= i < count ==> #[trigger] e.0[base + i] == padded(results, count)[i],
+{
+    let s = store(b, x, c);
+    earlier(a.code.len() as int, m, b, x, code, c);
+    let (vs, t) = window(expr, a.scope, x, s).unwrap();
+    let (first, d, top, n) = prepare_input(a, m, expr, base, argc, x, code, c);
+    let end = b.code.len() as int;
+    let k = x.l.regs.len() as int;
+    assert(code[d.3] == b.code[d.3]);
+    assert(d.0[base] == vs[0]);
+    assert(d.0.skip(k) =~= t.outside);
+    let e = if argc == 0 {
+        let hi = top.unwrap();
+        assert(close_open(x.l, d, code, hi).is_some());
+        let e = close_open(x.l, d, code, hi).unwrap();
+        answer_open(x.l, first, code, n, d, hi, e);
+        e
+    } else {
+        assert(asks(x.l, d, code));
+        answers(x.l, code, d);
+        answered(x.l, d, code)
+    };
+    join(x.l, code, c, first, e);
+    assert(e.0.skip(k) =~= h.outside);
+    assert forall |i: int| 0 <= i < base && i < k implies #[trigger] e.0[i] == c.0[i] by {
+        assert(e.0[i] == d.0[i]);
+    }
+    assert(moved(x, code, c, e, end, base));
+    e
+}
+
+proof fn open_call_emitted(a: Gen, b: Gen, expr: Expr, base: int)
+    requires a.top <= base, calls_with(a, b, expr, base, 68, 0, false),
+    ensures open_yields(a.code.len() as int, b, |x: Ctx, s: Store| eval_all(expr, a.scope, x, s), base),
+{
+    let start = a.code.len() as int;
+    let (m, argc) = choose|m: Gen, argc: int| #[trigger] operands(a, m, expr, base, argc) && grows(a, m)
+        && appended_word(m, b, 68, base, argc, 0, false);
+    assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(start, b, x, code, c)
+        && eval_all(expr, a.scope, x, store(b, x, c)).is_some() implies
+        exists |first: Snapshot, f: Snapshot, n: nat| #[trigger] open_lands(b, x, code, c, first, f, n,
+            eval_all(expr, a.scope, x, store(b, x, c)).unwrap(), base) by {
+        let s = store(b, x, c);
+        let out = eval_all(expr, a.scope, x, s).unwrap();
+        let (vs, t) = window(expr, a.scope, x, s).unwrap();
+        earlier(start, m, b, x, code, c);
+        let (first, d, top, n) = prepare_input(a, m, expr, base, argc, x, code, c);
+        assert(code[d.3] == b.code[d.3]);
+        let k = x.l.regs.len() as int;
+        assert(d.0[base] == vs[0]);
+        assert(d.0.skip(k) =~= t.outside);
+        assert(open_step(x.l, d, code, top).is_some());
+        let (f, hi) = open_step(x.l, d, code, top).unwrap();
+        open_run_extend(x.l, first, code, None, n, d, top, f, hi);
+        assert(f.0.skip(k) =~= out.1.outside);
+        assert(f.0.subrange(base, hi) =~= out.0);
+        assert forall |j: int| 0 <= j < base && j < k implies #[trigger] f.0[j] == c.0[j] by {
+            assert(f.0[j] == d.0[j]);
+        }
+        assert(open_lands(b, x, code, c, first, f, (n + 1) as nat, out, base));
+    }
 }
 
 #[verifier::spinoff_prover]
@@ -2365,19 +2598,15 @@ proof fn call_step(a: Gen, b: Gen, st: Stmt, expr: Expr)
         earlier(a.code.len() as int, m, b, x, code, c);
         assert(store(m, x, c) == s);
         let (vs, u) = window(expr, a.scope, x, s).unwrap();
-        let d = window_run(a, m, expr, base, argc, x, code, c);
-        assert(code[d.3] == b.code[d.3]);
-        let w = code[d.3];
+        let (results, h) = ask(Request::Call(0), vs, store_heap(u)).unwrap();
+        let e = finish_call(a, m, b, expr, base, argc, 0, x, code, c, results, h);
         let n = x.l.regs.len() as int;
-        assert(d.0.subrange(base, base + argc) =~= vs);
-        assert(d.0.skip(n) =~= u.outside);
-        assert(d.0[base] == vs[0]);
-        assert(asks(x.l, d, code));
-        answers(x.l, code, d);
-        let e = answered(x.l, d, code);
-        join(x.l, code, c, d, e);
         let t = called(expr, a.scope, x, s).unwrap();
-        assert(e.0.take(b.top as int) =~= t.locals);
+        call_window_locals(expr, a.scope, x, s);
+        assert(t.locals == c.0.take(b.top));
+        assert(e.0.take(b.top) =~= t.locals) by {
+            assert forall |j: int| 0 <= j < b.top implies #[trigger] e.0[j] == c.0[j] by {}
+        }
         assert(e.0.skip(n) =~= t.outside);
         assert(ended(b, x, code, c, e, t));
         assert(arrived(a, b, x, code, c, e, Outcome::Normal, t, to));
@@ -2393,14 +2622,6 @@ proof fn window_value(e: Expr, g: Scope, x: Ctx, s: Store)
         None => None,
     },
 {
-    match e {
-        Expr::Call(func, args, _) => {
-            if !tail_open(args@) {
-                evals_head(*func, args@, g, x, s);
-            }
-        },
-        _ => {},
-    }
 }
 
 proof fn evals_head(head: Expr, rest: Seq<Expr>, g: Scope, x: Ctx, s: Store)
@@ -2454,22 +2675,15 @@ proof fn call_value(a: Gen, b: Gen, expr: Expr, base: int)
         earlier(start, m, b, x, code, c);
         let (vs, u) = window(expr, a.scope, x, s).unwrap();
         window_value(expr, a.scope, x, s);
-        let d = window_run(a, m, expr, base, argc, x, code, c);
-        assert(code[d.3] == b.code[d.3]);
-        let n = x.l.regs.len() as int;
-        assert(d.0.subrange(base, base + argc) =~= vs);
-        assert(d.0.skip(n) =~= u.outside);
-        assert(d.0[base] == vs[0]);
-        assert(asks(x.l, d, code));
-        answers(x.l, code, d);
-        let e = answered(x.l, d, code);
-        join(x.l, code, c, d, e);
+        let (results, h) = ask(Request::Call(1), vs, store_heap(u)).unwrap();
+        let e = finish_call(a, m, b, expr, base, argc, 1, x, code, c, results, h);
         let out = meaning(expr, a.scope)(x, s).unwrap();
-        assert(e.0.skip(n) =~= out.1.outside);
+        assert(padded(results, 1)[0] == out.0);
+        assert(e.0[base + 0] == padded(results, 1)[0]);
         assert(e.0[base] == out.0);
-        assert forall |i: int| 0 <= i < c.0.len() && i < base && i < n implies #[trigger] e.0[i] == c.0[i] by {
-            assert(e.0[i] == d.0[i]);
-        }
+        eval_locals(expr, a.scope, x, s);
+        assert(out.1.locals == c.0.take(b.top));
+        assert(heap(x.l, e) == store_heap(out.1));
         assert(lands(b, x, code, c, out, e, base, base, false));
     }
 }
@@ -2545,7 +2759,10 @@ proof fn one_request(f: i64, v: i64, args: Vec<Expr>, g: Scope, x: Ctx, s: Store
     assert(es.drop_last().last() == Expr::Int(f));
     assert(evals(es.drop_last(), g, x, s) == Some((seq![Value::Int(f)], s)));
     assert(es.last() == Expr::Int(v));
-    assert(evals(es, g, x, s).unwrap().0 =~= seq![Value::Int(f), Value::Int(v)]);
+    assert(args@[0] == Expr::Int(v));
+    assert(args@.drop_last() =~= Seq::<Expr>::empty());
+    assert(argument_values(args@, g, x, s) == Some((seq![Value::Int(v)], s)));
+    assert(seq![Value::Int(f)] + seq![Value::Int(v)] =~= seq![Value::Int(f), Value::Int(v)]);
 }
 
 // `f()` with no arguments that the world answers with one value.
@@ -2558,8 +2775,10 @@ proof fn answered_call(f: i64, e: Expr, args: Vec<Expr>, g: Scope, x: Ctx, s: St
     ensures eval(e, g, x, s) == Some((v, Store { locals: s.locals, outside: h.outside, log: h.log, id: h.id })),
 {
     assert(eval(Expr::Int(f), g, x, s) == Some((Value::Int(f), s)));
-    assert(evals(args@, g, x, s) == Some((Seq::<Value>::empty(), s)));
+    assert(argument_values(args@, g, x, s) == Some((Seq::<Value>::empty(), s)));
     assert(seq![Value::Int(f)] + Seq::<Value>::empty() =~= seq![Value::Int(f)]);
+    assert(call_window(e, g, x, s) == Some((seq![Value::Int(f)], s)));
+    assert(eval(e, g, x, s) == requested(seq![Value::Int(f)], x, s));
 }
 
 // `x = f() <op> g()` with a local x: the second request sees the heap the first
