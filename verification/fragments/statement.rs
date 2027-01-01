@@ -2129,6 +2129,98 @@ proof fn call_step(a: Gen, b: Gen, st: Stmt, expr: Expr)
     }
 }
 
+// The value of a call with fixed arguments: its window, then one request for
+// one result, nil when the answer is empty. eval has no such arm. This is a
+// meaning on its own, which the theorems over any M compose.
+pub(crate) closed spec fn value_of(e: Expr, g: Scope) -> M {
+    |x: Ctx, s: Store| match window(e, g, x, s) {
+        Some(vs) => if super::super::calls::external(&x.l, vs[0]) {
+            match ask(Request::Call(1), vs, Heap { outside: s.outside, log: s.log, id: s.id }) {
+                Some((out, h)) => Some((if out.len() > 0 { out[0] } else { Value::Nil },
+                    Store { locals: s.locals, outside: h.outside, log: h.log, id: h.id })),
+                None => None,
+            }
+        } else { None },
+        None => None,
+    }
+}
+
+// The words `call` emits with C=2 leave that value in the base register. The
+// machine answers a CALL without touching registers below A, which is the real
+// machine only while no closure holds a local.
+proof fn call_value(a: Gen, b: Gen, expr: Expr, base: int)
+    requires sane(a), grows(a, b), a.top <= base, calls_with(a, b, expr, base, 68, 2, false),
+    ensures yields(a.code.len() as int, b, value_of(expr, a.scope), base, base, false),
+{
+    let start = a.code.len() as int;
+    assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(start, b, x, code, c)
+        && value_of(expr, a.scope)(x, store(b, x, c)).is_some() implies
+        exists |d: Snapshot| #[trigger] lands(b, x, code, c, value_of(expr, a.scope)(x, store(b, x, c)).unwrap(),
+            d, base, base, false) by {
+        let s = store(b, x, c);
+        let (m, argc) = choose|m: Gen, argc: int| #[trigger] operands(a, m, expr, base, argc) && grows(a, m)
+            && appended_word(m, b, 68, base, argc, 2, false);
+        earlier(start, m, b, x, code, c);
+        let vs = window(expr, a.scope, x, s).unwrap();
+        assert(argc == vs.len() && vs.len() > 0) by {
+            match expr {
+                Expr::Call(func, args, _) => { evals_pure(seq![*func] + args@, a.scope, x, s); },
+                Expr::Method(obj, key, args, _) => {
+                    pure(*obj, a.scope, x, s);
+                    evals_pure(args@, a.scope, x, s);
+                },
+                _ => {},
+            }
+        }
+        let d = choose|d: Snapshot| #[trigger] holds(x, code, c, d, vs, base, m.code.len() as int) && heap(x.l, d) == heap(x.l, c);
+        assert(holds(x, code, c, d, vs, base, m.code.len() as int) && heap(x.l, d) == heap(x.l, c)) by {
+            match expr {
+                Expr::Call(func, args, _) => {
+                    assert(computed(a, m, seq![*func] + args@, base));
+                    assert(starts(start, m, x, code, c));
+                    evals_pure(seq![*func] + args@, a.scope, x, s);
+                    assert(evals(seq![*func] + args@, a.scope, x, s).is_some()
+                        && evals(seq![*func] + args@, a.scope, x, s).unwrap() == (vs, s));
+                    let e = choose|e: Snapshot| #[trigger] holds(x, code, c, e, vs, base, m.code.len() as int) && reflects(m, x, c, e, s);
+                    assert(heap(x.l, e) == heap(x.l, c));
+                },
+                Expr::Method(obj, key, args, _) => { assert(selected(a, m, *obj, key@, args@, base)); },
+                _ => {},
+            }
+        }
+        assert(code[d.3] == b.code[d.3]);
+        let n = x.l.regs.len() as int;
+        assert(d.0.subrange(base, base + argc) =~= vs);
+        assert(d.0.skip(n) =~= c.0.skip(n));
+        assert(d.0[base] == vs[0]);
+        assert(asks(x.l, d, code));
+        answers(x.l, code, d);
+        let e = answered(x.l, d, code);
+        join(x.l, code, c, d, e);
+        let out = value_of(expr, a.scope)(x, s).unwrap();
+        assert(e.0.skip(n) =~= out.1.outside);
+        assert(e.0[base] == out.0);
+        assert forall |i: int| 0 <= i < c.0.len() && i < base && i < n implies #[trigger] e.0[i] == c.0[i] by {
+            assert(e.0[i] == d.0[i]);
+        }
+        assert(lands(b, x, code, c, out, e, base, base, false));
+    }
+}
+
+// `f() + g()` up to the operator: the second call sees the heap the first
+// one left, and the first result stays below its window.
+proof fn two_values(a: Gen, m: Gen, b: Gen, first: Expr, second: Expr, base: int)
+    requires
+        sane(a), grows(a, m), grows(m, b), a.top <= base < 254,
+        calls_with(a, m, first, base, 68, 2, false), calls_with(m, b, second, base + 1, 68, 2, false),
+    ensures paired(a.code.len() as int, b, value_of(first, a.scope), value_of(second, a.scope), base, base + 1, base),
+{
+    call_value(a, m, first, base);
+    call_value(m, b, second, base + 1);
+    pair(a.code.len() as int, m, b, value_of(first, a.scope), value_of(second, a.scope), base, base + 1,
+        base, base + 1, base);
+}
+
 // `1(2); 3(4)` computed: the second request sees the heap the first one left.
 proof fn two_requests(first: Stmt, second: Stmt, ss: Seq<Stmt>, g: Scope, x: Ctx, s: Store,
                       two: Vec<Expr>, four: Vec<Expr>, h: Heap, k: Heap)
