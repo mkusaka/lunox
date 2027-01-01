@@ -1297,19 +1297,21 @@ impl Lua {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn host_parser_child(&mut self, closure: usize) -> Result<()> {
+    pub(super) fn host_parser_child(&mut self, closure: usize, close: bool) -> Result<()> {
         let peer = self.peer.as_ref().ok_or("no host")?;
-        if !peer.custom_allocator {
-            return Ok(());
-        }
         let wire = *peer
             .identities
             .get(&super::gc::Object::Function(closure))
             .ok_or("missing parser closure")?;
-        if !Self::host_reserve(Reply::ParserChild, wire, &[])? {
-            return self.host_quota_error();
+        let payload = [u8::from(close)];
+        if Self::host_reserve(Reply::ParserChild, wire, &payload)? {
+            return Ok(());
         }
-        Ok(())
+        self.host_parser_retry()?;
+        if Self::host_reserve(Reply::ParserChild, wire, &payload)? {
+            return Ok(());
+        }
+        self.host_quota_error()
     }
 
     #[cfg(target_os = "linux")]
@@ -1336,15 +1338,8 @@ impl Lua {
         instructions: usize,
     ) -> Result<()> {
         let peer = self.peer.as_ref().ok_or("no host")?;
+        let custom_allocator = peer.custom_allocator;
         let small = (1..=4).contains(&instructions);
-        if let Some(id) = closure {
-            if !peer.custom_allocator {
-                return Ok(());
-            }
-            if !small {
-                return self.host_parser_upvalues(id, true);
-            }
-        }
         let wire = if let Some(id) = closure {
             *peer
                 .identities
@@ -1354,9 +1349,7 @@ impl Lua {
             1 // An unpublished C load uses the active reader's prototype.
         };
         // The pointer vector is between line info and _ENV descriptors.
-        let vectors: &[u8] = if closure.is_some() {
-            &[1, 2, 3]
-        } else if small && peer.custom_allocator {
+        let vectors: &[u8] = if small && custom_allocator {
             &[1, 2, 4, 3]
         } else {
             &[4]
@@ -1369,6 +1362,12 @@ impl Lua {
                     return self.host_quota_error();
                 }
             }
+        }
+        if let Some(id) = closure
+            && !small
+            && custom_allocator
+        {
+            return self.host_parser_upvalues(id, true);
         }
         Ok(())
     }
@@ -1921,7 +1920,8 @@ impl Lua {
                     "open" => {}
                     "resume" | "callhandler" | "top" | "dbhook" | "dbgethook" | "dbcount"
                     | "dbmask" | "status" | "gc" | "gcparam" | "emergency" | "type" | "integer"
-                    | "truth" | "toint" | "tonum" | "checkstack" | "stackbytes" | "framebytes" => {}
+                    | "truth" | "toint" | "tonum" | "rawlen" | "equal" | "isc" | "cfunc"
+                    | "checkstack" | "stackbytes" | "framebytes" => {}
                     _ => windows.discard_api(id, api_frame),
                 }
             }
