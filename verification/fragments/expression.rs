@@ -3574,7 +3574,8 @@ proof fn immediate_action(read: Gen, b: Gen, op: Seq<char>, event_id: usize, fli
         event(op) == Some(event_id),
         lowering::encodable(event_id, flip, i), lowering::correct(w, event_id, flip, i), grows(read, b),
         0 <= dest <= 255, 0 <= reg <= 255, dest < b.stack, b.code == lowering::emitted(read.code, w, dest as u8, reg as u8),
-    ensures stepped(read, b, against(op, flip, i), dest, reg),
+    ensures stepped(read,b,against(op,flip,i),dest,reg),
+        b.code.len()==read.code.len()+2, result_suffix(b,dest,read.code.len() as int),
 {
     let f = against(op, flip, i);
     words();
@@ -3626,6 +3627,7 @@ proof fn indexed_action(read: Gen, b: Gen, op: Seq<char>, event_id: usize, flip:
         tag(helper) == 48, a_of(helper) == reg, b_of(helper) == index, c_of(helper) == event_id,
         (helper & (1u32 << 15) != 0) == flip,
     ensures stepped(read,b,against_constant(op,flip,value),dest,reg),
+        b.code.len()==read.code.len()+2, result_suffix(b,dest,read.code.len() as int),
 {
     words();
     {
@@ -3765,7 +3767,9 @@ proof fn chain_literal(a: Gen, left: Gen, b: Gen, first: Expr, steps: Seq<(&'sta
         0 <= i < steps.len(), event(steps[i].0@).is_some(), grows(a,left), 0 <= a.top <= dest < left.stack,
         yields(a.code.len() as int,left,folded(first,steps.take(i),a.scope),dest,dest,false),
         folds_to(steps[i].1,value), stepped(left,b,against_constant(steps[i].0@,false,value),dest,dest),
+        b.code.len()==left.code.len()+2, result_suffix(b,dest,left.code.len() as int),
     ensures grows(a,b), yields(a.code.len() as int,b,folded(first,steps.take(i+1),a.scope),dest,dest,false),
+        tail_for(a.code.len() as int,b,folded(first,steps.take(i+1),a.scope),dest,b.code.len()-2),
 {
     let start=a.code.len() as int;
     let f=against_constant(steps[i].0@,false,value);
@@ -3778,6 +3782,7 @@ proof fn chain_literal(a: Gen, left: Gen, b: Gen, first: Expr, steps: Seq<(&'sta
         let (v,t)=prefix(x,s).unwrap();
         assert(eval(steps[i].1,a.scope,x,t).is_some());
     }
+    tail_after_value(a,left,b,m,dest,prefix,dest,dest);
     weaken(start,b,acted(prefix,f),m,dest,dest,true);
     relax(start,b,m,dest,dest,true,dest);
 }
@@ -4216,6 +4221,20 @@ proof fn materialized(a: Gen, t: Gen, b: Gen, e: Expr, dest: int)
     }
 }
 
+#[verifier::spinoff_prover]
+proof fn binary_keeps_frame(x:Ctx,op:Seq<char>,left:Value,right:Value,s:Store)
+    ensures binary_effect(x,op,left,right,s).is_some() ==> ({
+        let t=binary_effect(x,op,left,right,s).unwrap().1;
+        t.locals==s.locals && registrations(t)==registrations(s)
+    }),
+{
+    if op==".."@ {
+        let vs=seq![left,right];
+        let h=store_heap(s);
+        if let Some(reply)=concat_reduce(x.l,vs,h) { concat_keeps_registrations(x.l,vs,h,reply); }
+    }
+}
+
 // Calls can change the heap but cannot write this frame's locals.
 #[verifier::spinoff_prover]
 proof fn eval_locals(e: Expr, g: Scope, x: Ctx, s: Store)
@@ -4223,6 +4242,7 @@ proof fn eval_locals(e: Expr, g: Scope, x: Ctx, s: Store)
         && registrations(eval(e,g,x,s).unwrap().1) == registrations(s),
     decreases e, 1int,
 {
+    hide(binary_effect);
     reveal(combine);
     let preserved = eval(e,g,x,s).is_some() ==> eval(e,g,x,s).unwrap().1.locals == s.locals
         && registrations(eval(e,g,x,s).unwrap().1) == registrations(s);
@@ -4248,12 +4268,7 @@ proof fn eval_locals(e: Expr, g: Scope, x: Ctx, s: Store)
             eval_locals(*left, g, x, s);
             if let Some((v, t)) = eval(*left, g, x, s) {
                 eval_locals(*right, g, x, t);
-                if let Some((r,u)) = eval(*right,g,x,t) {
-                    let vs = seq![v,r];
-                    if let Some(reply) = concat_reduce(x.l,vs,store_heap(u)) {
-                        concat_keeps_registrations(x.l,vs,store_heap(u),reply);
-                    }
-                }
+                if let Some((r,u))=eval(*right,g,x,t) { binary_keeps_frame(x,op@,v,r,u); }
                 assert(eval(e, g, x, s) == combine(op@, v, *right, g, x, t));
             }
             assert(preserved);

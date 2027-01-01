@@ -654,8 +654,12 @@ pub(crate) fn binary(
     requires sane(old(g)@), old(g)@.top <= dest < old(g)@.stack,
     ensures out.is_ok() ==> grows(old(g)@,final(g)@),
         out==Ok(false) ==> extended(old(g)@,final(g)@),
-        out==Ok(true) ==> event(op@).is_some() && exists |k:Constant| #[trigger] folds_to(*rhs,k)
-            && stepped(old(g)@,final(g)@,against_constant(op@,false,k),dest as int,dest as int),
+        out==Ok(true) ==> ({
+            &&& event(op@).is_some() && final(g)@.code.len()==old(g)@.code.len()+2
+            &&& result_suffix(final(g)@,dest as int,old(g)@.code.len() as int)
+            &&& exists |k:Constant| #[trigger] folds_to(*rhs,k)
+                && stepped(old(g)@,final(g)@,against_constant(op@,false,k),dest as int,dest as int)
+        }),
 ))]
 fn accumulator_math(g: &mut Generator<'_>, op: &str, rhs: &Expr, dest: usize) -> Result<bool> {
     #[cfg(verus_keep_ghost)]

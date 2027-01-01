@@ -2939,6 +2939,7 @@ proof fn parked_update(s: Seq<Waiting>, states: Map<usize, State>, root: usize,
     reveal(parked_children);
 }
 
+#[verifier::spinoff_prover]
 #[verifier::rlimit(50)]
 proof fn parked_push(s: Seq<Waiting>, states: Map<usize, State>, root: usize,
     base: (usize, usize), base_yield: Option<usize>, here: usize, c: Waiting)
@@ -2951,6 +2952,7 @@ proof fn parked_push(s: Seq<Waiting>, states: Map<usize, State>, root: usize,
         s.len() == 0 ==> (c.saved_depth.depth, c.saved_depth.pending) == base && c.saved_depth.close_floor == 0,
     ensures parked_children(s.push(c), states.insert(c.id, State::Active), root, base, base_yield, here),
 {
+    hide(frames_good);
     reveal(parked_children);
     let t = s.push(c);
     assert forall |j: int| 0 <= j < s.len() implies (#[trigger] s[j]).id != c.id by {
