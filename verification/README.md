@@ -3323,6 +3323,10 @@ empty thread, and resets it at the end. Steps that do not apply are skipped.
   resume. A frame with an older charge has no such level at or below it, so
   repaying it finds the floor.
 
+`boundary_returns` and `boundary_catches` keep the weaker two-sided bound
+across a protected call's return and catch, also at a host boundary.
+`any_sequence` covers only protected calls without a `base`.
+
 `raise` adds that once a catch has run its close methods the depth is the
 depth at which the protected call began. If the thread was resumed in
 between, and in every catch of a coroutine run, which recovers at the

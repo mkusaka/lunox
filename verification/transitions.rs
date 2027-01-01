@@ -1994,6 +1994,89 @@ proof fn boundary_is_innermost(s: Seq<Activation>, n: nat)
     }
 }
 
+// The two exits of a protected call on the two-sided bound, including a
+// host boundary (base set), which any_sequence leaves out.
+proof fn total_split(s: Seq<Activation>)
+    requires s.len() > 0,
+    ensures total(s) == total(s.drop_last()) + held(s.last(), s.len() - 1),
+{
+}
+// A protected call that returns leaves once and gives its level back.
+fn boundary_returns(stack: &mut Stack, depth: &mut usize, floor: usize)
+    requires old(stack)@.len() > 0, old(stack)@.last() is Protected,
+        balanced(*old(depth) as int, floor as int, old(stack)@),
+    ensures final(stack)@ == old(stack)@.drop_last(),
+        balanced(*final(depth) as int, floor as int, final(stack)@),
+{
+    proof { total_split(stack@); }
+    let Some(Activation::Protected(_, base)) = stack.pop() else { return; };
+    repay_boundary(depth, floor, stack.len(), base);
+}
+
+// An error caught at the protected call at index: every frame above it
+// leaves, it leaves, and the depth is balanced for what remains below. A
+// Lua caller resumes through the Forward a host boundary leaves behind.
+fn boundary_catches(stack: &mut Stack, index: usize, depth: &mut usize, floor: usize,
+    sync: &mut usize)
+    requires index < old(stack)@.len(), old(stack)@[index as int] is Protected,
+        forall |j: int| index < j < old(stack)@.len() ==> !(#[trigger] old(stack)@[j] is Protected),
+        balanced(*old(depth) as int, floor as int, old(stack)@),
+        substitutions(old(stack)@.skip(index + 1)) <= *old(sync),
+    ensures
+        balanced(*final(depth) as int, floor as int, final(stack)@),
+        final(stack)@ == if old(stack)@[index as int]->Protected_1.is_some() {
+            old(stack)@.take(index as int)
+        } else {
+            old(stack)@.take(index as int).push(Activation::Forward)
+        },
+        *final(sync) == *old(sync) - substitutions(old(stack)@.skip(index + 1)),
+{
+    let ghost whole = stack@;
+    let ghost below = whole.take(index + 1);
+    let base = match &stack[index] { Activation::Protected(_, base) => *base, _ => None };
+    let len = stack.len();
+    assert(index < len);
+    repay_region(stack, index + 1, depth, floor, sync);
+    // unwind_step takes the frames above, one at a time.
+    proof { assert(stack@.take(index as int) =~= whole.take(index as int));
+        assert(stack@[index as int] == whole[index as int]); }
+    stack.truncate(index + 1);
+    proof {
+        region_total(whole, index as int);
+        total_split(below);
+        assert(below.drop_last() =~= whole.take(index as int));
+    }
+    proof { assert(stack@ =~= below); }
+    leave_boundary(stack, base);
+    repay_boundary(depth, floor, index, base);
+    proof {
+        let kept = whole.take(index as int);
+        assert(below.drop_last() =~= kept);
+        if base.is_none() {
+            assert(stack@.drop_last() =~= kept);
+            total_split(stack@);
+        } else {
+            assert(stack@ =~= kept);
+        }
+    }
+}
+// The charges above a protected call are exactly the flags repay_region takes.
+proof fn region_total(s: Seq<Activation>, index: int)
+    requires 0 <= index < s.len(),
+        forall |j: int| index < j < s.len() ==> !(#[trigger] s[j] is Protected),
+    ensures total(s) == total(s.take(index + 1)) + levels(s.skip(index + 1)),
+    decreases s.len(),
+{
+    if s.len() == index + 1 {
+        assert(s.take(index + 1) =~= s);
+        assert(s.skip(index + 1) =~= Seq::<Activation>::empty());
+    } else {
+        region_total(s.drop_last(), index);
+        assert(s.drop_last().take(index + 1) =~= s.take(index + 1));
+        assert(s.drop_last().skip(index + 1) =~= s.skip(index + 1).drop_last());
+    }
+}
+
 // The resume that restores a parked stack charges only its protected calls,
 // and a run whose frames are all gone is back at its floor.
 proof fn resumed_and_finished(s: Seq<Activation>, depth: int, floor: int)
