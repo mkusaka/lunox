@@ -265,7 +265,7 @@ pub(crate) fn token_at(source: &[u8], index: usize) -> Option<(String, usize)> {
 pub(crate) trait Input: AsRef<[u8]> {
     const STREAMING: bool;
     fn fill(&mut self);
-    fn reserve_identifier(&mut self, _len: usize) -> bool {
+    fn reserve_lexeme(&mut self, _len: usize) -> bool {
         true
     }
 }
@@ -311,7 +311,7 @@ impl Input for Stream<'_> {
         }
     }
 
-    fn reserve_identifier(&mut self, len: usize) -> bool {
+    fn reserve_lexeme(&mut self, len: usize) -> bool {
         while len > self.lexer_capacity {
             let Some(capacity) = self.lexer_capacity.checked_add(self.lexer_capacity / 2) else {
                 return false;
@@ -551,7 +551,7 @@ impl<I: Input> Scanner<I> {
         }
         let n = identifier_len(self.rest());
         if n != 0 {
-            if !self.input.reserve_identifier(n) {
+            if !self.input.reserve_lexeme(n) {
                 return Err("cannot grow lexer buffer");
             }
             self.advance(n);
@@ -560,7 +560,7 @@ impl<I: Input> Scanner<I> {
                     .peek()
                     .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_')
                 {
-                    if !self.input.reserve_identifier(self.pos - self.token + 1) {
+                    if !self.input.reserve_lexeme(self.pos - self.token + 1) {
                         return Err("cannot grow lexer buffer");
                     }
                     self.advance(1);
@@ -760,18 +760,34 @@ impl<I: Input> Scanner<I> {
         Ok(())
     }
 
-    fn number(&mut self, first: u8) -> Result<Token, &'static str> {
+    fn reserve_numeral_byte(&mut self) -> Result<(), &'static str> {
+        self.input
+            .reserve_lexeme(self.pos - self.token + 1)
+            .then_some(())
+            .ok_or("cannot grow lexer buffer")
+    }
+
+    fn take_numeral_byte(&mut self) -> Result<(), &'static str> {
+        self.reserve_numeral_byte()?;
         self.advance(1);
-        let hex = first == b'0' && (self.take(b'x') || self.take(b'X'));
+        Ok(())
+    }
+
+    fn number(&mut self, first: u8) -> Result<Token, &'static str> {
+        self.take_numeral_byte()?;
+        let hex = first == b'0' && matches!(self.peek(), Some(b'x' | b'X'));
+        if hex {
+            self.take_numeral_byte()?;
+        }
         let exp = if hex { b'p' } else { b'e' };
         while let Some(b) = self.peek() {
             if b.eq_ignore_ascii_case(&exp) {
-                self.pop();
-                if !self.take(b'+') {
-                    self.take(b'-');
+                self.take_numeral_byte()?;
+                if matches!(self.peek(), Some(b'+' | b'-')) {
+                    self.take_numeral_byte()?;
                 }
             } else if b.is_ascii_hexdigit() || b == b'.' {
-                self.pop();
+                self.take_numeral_byte()?;
             } else {
                 break;
             }
@@ -782,8 +798,10 @@ impl<I: Input> Scanner<I> {
             .peek()
             .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
         {
-            self.pop();
+            self.take_numeral_byte()?;
         }
+        // Lua saves a trailing NUL after looking at the next byte.
+        self.reserve_numeral_byte()?;
         let raw = self.spelling();
         // The integer parser already validates every byte as ASCII.
         if !hex && let Some(n) = decimal_integer(raw, false) {
@@ -1012,7 +1030,28 @@ fn hexadecimal_rounding_crosses_each_binade_and_extreme_scale() {
 
 #[cfg(test)]
 mod tests {
-    use super::{Token::*, lex};
+    use super::{ParseEvent, Scanner, Token::*, lex};
+
+    #[test]
+    fn numeral_buffer_reserves_terminator_after_refill() {
+        let mut spelling = vec![b'0'; 32];
+        spelling[30..].copy_from_slice(b"42");
+        let mut growth = Vec::new();
+        let mut refill = |source: &mut Vec<u8>, _, event| match event {
+            ParseEvent::Refill => {
+                source.push(b';');
+                true
+            }
+            ParseEvent::GrowLexer(capacity) => {
+                growth.push((source.len(), capacity));
+                true
+            }
+            _ => unreachable!(),
+        };
+        let mut scanner = Scanner::stream(spelling, &mut refill);
+        assert_eq!(scanner.read(0), Ok((Int(42), 1)));
+        assert_eq!(growth, [(33, 48)]);
+    }
 
     #[test]
     fn identifiers_comments_and_longest_symbols() {
