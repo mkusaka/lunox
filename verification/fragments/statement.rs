@@ -21,6 +21,12 @@ pub(crate) closed spec fn ended(g: Gen, x: Ctx, code: Seq<u32>, c: Snapshot, d: 
     reaches(x.l, code, c, d) && d.3 == g.code.len() && d.0.len() == c.0.len() && store(g, x, d) == t
 }
 
+pub(super) proof fn ended_at(g: Gen, x: Ctx, code: Seq<u32>, c: Snapshot, d: Snapshot, t: Store)
+    requires ended(g,x,code,c,d,t),
+    ensures reaches(x.l,code,c,d), d.3==g.code.len(), store(g,x,d)==t,
+{
+}
+
 // The simulation theorem for a statement. Scratch registers above the
 // locals are free afterwards.
 pub(crate) closed spec fn performs(a: Gen, b: Gen, act: Act) -> bool {
@@ -3301,7 +3307,7 @@ pub(crate) closed spec fn runs(a: Gen, b: Gen, act: Blocks) -> bool {
 }
 
 // Words with no pending break run off their end, as `performs` says.
-proof fn unbroken_runs(a: Gen, b: Gen, act: Blocks, x: Ctx, code: Seq<u32>, c: Snapshot)
+pub(super) proof fn unbroken_runs(a: Gen, b: Gen, act: Blocks, x: Ctx, code: Seq<u32>, c: Snapshot)
     requires runs(a, b, act), a.exits == b.exits, begins(a.code.len() as int, b, x, code, c),
         super::super::capture::detached(&x.l, a.top), act(x, store(a, x, c)).is_some(),
     ensures ({

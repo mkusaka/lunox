@@ -77,6 +77,12 @@ pub(super) closed spec fn detached(l:&Layout,base:int) -> bool {
         ==> !(base<=#[trigger] address(l,l.descriptors@[p]@[i])<l.regs.len())
 }
 
+pub(super) proof fn detached_without_children(l:&Layout,base:int)
+    requires l.descriptors.len()==0,
+    ensures detached(l,base),
+{
+}
+
 pub(super) proof fn detached_above(l:&Layout,base:int,from:int)
     requires detached(l,base), base<=from,
     ensures detached(l,from),
