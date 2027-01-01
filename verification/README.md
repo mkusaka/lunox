@@ -2767,8 +2767,11 @@ Cases include open calls, varargs, constructors and debug hook access.
 
 The register evaluator can use `select_tail` for a native
 `select` count or a suffix available in the borrowed tail.
-[selection.rs](selection.rs) checks the actual `select_offset` helper
-for every signed integer index. Given a tail equal to a suffix of the
+[selection.rs](selection.rs) checks `pick_tail`, which `select_tail`
+returns for an integer index: the values it copies are the ones the whole
+list of `len` arguments would give, whatever precedes the suffix. This
+assumes the `to_vec` specification the unit states. It also checks the
+`select_offset` helper for every signed integer index. Given a tail equal to a suffix of the
 complete list, success requires a nonzero index and a requested suffix
 that fits in that tail. The returned offset exposes exactly those
 values. Positive indices beyond the end select an empty suffix. Zero,

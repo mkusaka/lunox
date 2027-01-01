@@ -1005,7 +1005,7 @@ def check(module, model, name):
         }
         match index {
             Value::Bytes(s) if s.starts_with(b"#") => Some(vec![Value::Int(len as i64)]),
-            Value::Int(i) => Some(tail[select_offset(*i, len, tail.len())?..].to_vec()),
+            Value::Int(i) => pick_tail(*i, len, tail),
             _ => None,
         }
     }"""

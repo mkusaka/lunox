@@ -19,6 +19,22 @@ pub(crate) fn select_offset(index: i64, len: usize, available: usize) -> Option<
     available.checked_sub(count)
 }
 
+// select from the suffix a register window still holds. The pick is the one
+// the whole list of len values would give, whatever precedes the suffix.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires tail@.len() <= len,
+    ensures
+        out.is_some() <==> index != 0 && requested(index, len as nat) <= tail@.len(),
+        out.is_some() ==> out.unwrap()@.len() == requested(index, len as nat),
+        out.is_some() ==> forall |head: Seq<T>, k: int| head.len() + tail@.len() == len
+            && 0 <= k < out.unwrap()@.len() ==> cloned::<T>(
+                #[trigger] (head + tail@)[len - requested(index, len as nat) + k], out.unwrap()@[k]),
+))]
+pub(crate) fn pick_tail<T: Clone>(index: i64, len: usize, tail: &[T]) -> Option<Vec<T>> {
+    let start = select_offset(index, len, tail.len())?;
+    Some(tail[start..].to_vec())
+}
+
 // Both GETVARG paths receive an already-normalized key.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     ensures
