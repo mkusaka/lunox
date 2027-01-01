@@ -591,7 +591,8 @@ impl<T, C: CloseTarget> Closing<C> for Unwinding<'_, T> {
     fn call(&mut self, target: C) {
         let vm = &mut *self.vm;
         if self.reset
-            && let Some(error) = protected_native_error(vm.native_depth - 1, vm.sync_dispatches)
+            && let Some(error) =
+                crate::kernels::transitions::close_refusal(vm.native_depth, vm.sync_dispatches)
         {
             vm.pending_error = None;
             self.outcome = Err(error.into());

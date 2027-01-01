@@ -14,6 +14,9 @@ use finalizer_batch::partition;
 #[path = "fragments/host_budget.rs"]
 mod host_budget;
 use host_budget::{allowance,callback_starts,reserved,residue,sweep_batches,sweep_pause};
+#[path = "fragments/close_slots.rs"]
+mod close_slots;
+use close_slots::CloseSlots as CloseStack;
 
 verus! {
 fn schedule(ids:&Vec<usize>,live:&Vec<bool>) -> (out:(Vec<usize>,Vec<usize>))
@@ -386,40 +389,8 @@ type Values = Vec<Value>;
 // Static traces can equivalently project its value at dispatch.
 type Slot = Value;
 
-struct CloseStack {
-    registers:Vec<usize>,
-    values:Vec<Slot>,
-}
-
 spec fn sorted(regs:Seq<usize>) -> bool {
     forall |i:int,j:int| 0<=i<j<regs.len() ==> #[trigger] regs[i]<#[trigger] regs[j]
-}
-
-impl CloseStack {
-    fn pop_from(&mut self, reg: usize) -> (out: Option<Slot>)
-        requires old(self).registers.len()==old(self).values.len(),
-        ensures ({
-            let regs=old(self).registers@;
-            let vals=old(self).values@;
-            if regs.len()>0 && regs.last()>=reg {
-                &&& out==Some(vals.last())
-                &&& final(self).registers@==regs.drop_last()
-                &&& final(self).values@==vals.drop_last()
-            } else {
-                &&& out.is_none()
-                &&& final(self).registers@==regs
-                &&& final(self).values@==vals
-            }
-        }),
-    {
-        // START RUST
-        if *self.registers.last()? < reg {
-            return None;
-        }
-        self.registers.pop();
-        self.values.pop()
-        // END RUST
-    }
 }
 
 spec fn drained(regs:Seq<usize>,vals:Seq<Value>,base:usize,calls:Seq<Value>) -> bool {

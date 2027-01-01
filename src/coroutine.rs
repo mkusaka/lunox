@@ -17,12 +17,12 @@ use crate::kernels::scoped::scoped;
 #[cfg(feature = "c-host")]
 use crate::kernels::transitions::host_entry;
 use crate::kernels::transitions::{
-    ChildStep, Failure, Follow, ResetStep, State, Unwound, begin_close, catching_boundary,
-    drive_children, enter_pairs, enter_protected, enter_resume_guards, enter_resume_level,
-    exchange, follow, kind, leave_boundary, leave_frame, pairs_results, park_activation,
-    park_child, pop_frame, protected_count, publish, push_frame, rebase_pairs, recover_closer,
-    recover_frames, rejoin_unwound, reset_frames, resume_body_error, resume_refusal, resume_state,
-    return_success, store_state,
+    ChildStep, Failure, Follow, ResetStep, State, Unwound, begin_thread_close, catching_boundary,
+    close_refusal, drive_children, enter_pairs, enter_protected, enter_resume_guards,
+    enter_resume_level, exchange, follow, kind, leave_boundary, leave_frame, pairs_results,
+    park_activation, park_child, pop_frame, protected_count, publish, push_frame, rebase_pairs,
+    recover_closer, recover_frames, rejoin_unwound, reset_frames, resume_body_error,
+    resume_thread_state, return_success, store_state,
 };
 
 pub(crate) enum Activation {
@@ -822,7 +822,7 @@ impl ResetClosing for Lua {
         let outcome = match step {
             // The call of the close method is itself a native level.
             Unwound::Closer(value) => {
-                match super::protected_native_error(self.native_depth - 1, self.sync_dispatches) {
+                match close_refusal(self.native_depth, self.sync_dispatches) {
                     Some(error) => {
                         self.pending_error = None;
                         Err(error.into())
@@ -1945,7 +1945,7 @@ impl Lua {
         let mut traced = Vec::new();
         let result = self.resume_traced(stack, action, outer, false, &mut traced, false);
         self.debug_state.guards = guards;
-        self.native_depth = outer;
+        exchange(&mut self.native_depth, outer);
         if result.is_ok() || !self.unrecoverable() {
             for _ in traced {
                 self.debug_state.pop();
@@ -2358,20 +2358,8 @@ impl Lua {
         let counted = self.peer.is_none();
         #[cfg(not(feature = "c-host"))]
         let counted = true;
-        let Some(state) = self.threads.states.get_mut(&id) else {
-            let message = resume_refusal(
-                id,
-                self.threads.current,
-                remote_main,
-                None,
-                counted,
-                self.native_depth,
-            )
-            .unwrap_or("cannot resume dead coroutine");
-            return Err(bytes(message));
-        };
-        let (mut stack, mut action) = resume_state(
-            state,
+        let (mut stack, mut action) = resume_thread_state(
+            &mut self.threads.states,
             args,
             id,
             self.threads.current,
@@ -2640,8 +2628,8 @@ impl Lua {
         if !remote_main && id == 0 {
             return Err("cannot close a normal coroutine".into());
         }
-        let state = self.threads.states.entry(id).or_insert(State::Dead);
-        let Some((mut stack, error)) = begin_close(state, shutdown) else {
+        let Some((mut stack, error)) = begin_thread_close(&mut self.threads.states, id, shutdown)
+        else {
             return Err(format!(
                 "cannot close a {} coroutine",
                 self.threads.status(id)
