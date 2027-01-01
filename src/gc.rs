@@ -2522,8 +2522,6 @@ mod tests {
         }
     }
 
-    // A failed thread keeps its close list in `unwound` until its resume
-    // drains it. No guest path is known to mark in between.
     // A mark that found sweep work or a batch would forget the listed slots
     // and condemn the objects the batch has still to finalize.
     #[test]
@@ -2543,6 +2541,8 @@ mod tests {
         assert!(vm.collector.work == work);
     }
 
+    // A failed thread keeps its close list in `unwound` until its resume
+    // drains it. No guest path is known to mark in between.
     #[test]
     fn a_mark_reads_the_frames_a_failed_thread_still_holds() {
         let mut vm = Lua::new();

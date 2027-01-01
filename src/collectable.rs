@@ -18,11 +18,13 @@ pub(crate) trait ThreadParts {
     fn part(&mut self, part: ThreadPart);
 }
 
-/// The sweep list and the free lists as one slice of the sweep uses them.
+/// The slots of one object kind, free or in use.
 pub(crate) trait Arena {
     /// Appends an empty slot and returns its index.
     fn grow(&mut self) -> usize;
 }
+
+/// The sweep list and the free lists as one slice of the sweep uses them.
 pub(crate) trait Sweeping {
     fn next_victim(&mut self) -> Option<Object>;
     /// Drops what one object owns and makes its slot reusable. Returns the
