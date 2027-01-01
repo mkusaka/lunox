@@ -358,9 +358,25 @@ static void publish_function(lua_State *L,int64_t id,FunctionAddress *fn) {
 
 /* Called while Rust waits for an acknowledgement. Only local operations
  * are valid here. Do not use retry_resize, client_oom or any Lua call. */
+static void *constructor_alloc_once(lua_State *L,int tag,size_t bytes) {
+    return client_resize(L,NULL,tag,bytes);
+}
+
 static void *constructor_alloc(lua_State *L,int tag,size_t bytes) {
-    void *p=client_resize(L,NULL,tag,bytes);
-    return p ? p : client_resize(L,NULL,tag,bytes);
+    void *p=constructor_alloc_once(L,tag,bytes);
+    return p ? p : constructor_alloc_once(L,tag,bytes);
+}
+
+static ObjectAddress *register_table_header(lua_State *L,int64_t id,int retry) {
+    Identity **slot=identity_slot(L,id);
+    if (*slot) abort();
+    ObjectAddress *address=retry ? constructor_alloc(L,LUA_TTABLE,sizeof(*address))
+                                 : constructor_alloc_once(L,LUA_TTABLE,sizeof(*address));
+    if (address) {
+        *address=(ObjectAddress){.identity={NULL,id}};
+        *slot=&address->identity;
+    }
+    return address;
 }
 
 static int reserve_parser_child(lua_State *L,int64_t id) {
@@ -449,18 +465,14 @@ static int register_constructor(lua_State *L,int64_t id,int function,uint64_t la
         publish_function(L,id,fn);
         return 1;
     }
-    Identity **slot=identity_slot(L,id);
-    if (*slot) abort();
-    ObjectAddress *address=constructor_alloc(L,LUA_TTABLE,sizeof(*address));
+    ObjectAddress *address=register_table_header(L,id,1);
     if (!address) return 0;
-    *address=(ObjectAddress){.identity={NULL,id}};
-    *slot=&address->identity;
     if (shared(L)->alloc!=luaL_alloc) {
         for (int i=0; i<2; ++i) {
             if (!layout[i]) continue;
             void *part=layout[i]<=SIZE_MAX ? constructor_alloc(L,0,(size_t)layout[i]) : NULL;
             if (!part) {
-                release_identity(L,slot);
+                release_identity(L,identity_slot(L,id));
                 return 0;
             }
             address->capacity[i]=(Capacity){part,(size_t)layout[i]};
@@ -1529,10 +1541,14 @@ retry_request:
             continue;
         }
         if (status == LX_NEW_TABLE || status == LX_NEW_CLOSURE || status == LX_BEGIN_RESIZE ||
-            status == LX_PARSER_CHILD || status == LX_PARSER_UPVALUES || status == LX_PARSER_LEXER) {
+            status == LX_PARSER_CHILD || status == LX_PARSER_UPVALUES || status == LX_PARSER_LEXER ||
+            status == LX_PARSER_CACHE || status == LX_PARSER_RESIZE) {
             int accepted;
             if (status == LX_PARSER_CHILD) {
                 accepted=reserve_parser_child(L,value);
+            } else if (status == LX_PARSER_CACHE) {
+                if (n) abort();
+                accepted=register_table_header(L,value,0)!=NULL;
             } else if (status == LX_PARSER_UPVALUES || status == LX_PARSER_LEXER) {
                 unsigned char finish;
                 if (n!=1 || !transfer(L->fd,&finish,1,0)) abort();
@@ -1541,8 +1557,13 @@ retry_request:
             } else {
                 uint64_t layout[2];
                 if (n!=sizeof(layout) || !transfer(L->fd,layout,sizeof(layout),0)) abort();
-                accepted=status==LX_BEGIN_RESIZE ? begin_resize(L,&pending,value,layout)
-                         : register_constructor(L,value,status==LX_NEW_CLOSURE,layout);
+                if (status==LX_BEGIN_RESIZE || status==LX_PARSER_RESIZE) {
+                    accepted=begin_resize(L,&pending,value,layout,
+                                          status==LX_PARSER_RESIZE ? constructor_alloc_once
+                                                                   : constructor_alloc);
+                } else {
+                    accepted=register_constructor(L,value,status==LX_NEW_CLOSURE,layout);
+                }
             }
             unsigned char reply[40]="objectready";
             int64_t id=accepted ? value : 0;
@@ -2561,6 +2582,7 @@ static int protected_load(lua_State *L,lua_Reader read_fn,void *ud,
             request(L,"parsersource",bucket,0,label,strlen(label));
             lexer_buffer=retry_resize(L,NULL,0,LEXER_BUFFER_BYTES);
             if (!lexer_buffer) client_oom(L);
+            R("parsercache",anchor->capacity[0].bytes,0);
             /* VARARGPREP grows code to four instructions before the
              * lexer reads the first token. The prototype owns the block. */
             if (pending->prototype) {
