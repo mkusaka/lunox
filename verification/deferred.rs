@@ -2736,7 +2736,7 @@ verus! {
     //         Ok(meta::Operation::Call(method, arguments, event)) => {
     //             args.push(index);
     //             let mut slots = meta::NativeCallbackSlots::new(caller);
-    //             let results = if self.heap_iterator_callback()
+    //             let results = if self.standalone_library_callbacks()
     //                 && !native_call_full(self.native_depth, self.sync_dispatches)
     //             {
     //                 slots.expose(self, &args);

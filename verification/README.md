@@ -1104,6 +1104,15 @@ src/validate.rs holds that assumption.
 The table in the next section describes the mixed model and does not count
 this unit.
 
+[unary-metamethod-errors.lua](../tests/lua/unary-metamethod-errors.lua)
+checks that a rejected `__len`, `__unm` or `__bnot` target preserves
+the initiating Lua frame and its error location in `xpcall`, including
+a failed `__call` redirect, a non-UTF-8 type name and the redirect limit.
+It also checks yield and first-result delivery for callable targets.
+The differential and bytecode suites exercise the case with source and
+chunks from both compilers. The dispatch proof assumes the outcome of
+this runtime callability check.
+
 ## Register transfer kernel
 
 Run `verus --crate-type lib verification/stack.rs`. The unit verifies
@@ -3408,9 +3417,30 @@ The theorem is about the order of kernel calls written in the unit. Lua and
 substitution frame pushes and pops, the resume's stores, `finish_close`'s
 loop and the charge of a coroutine's close method are copies of straight-line
 runtime code. A close method's own frames are more
-steps of the same sequence. A parked callee appended by `park_api` and frames
-rejoined from `unwound` are not steps. Also assumed are the absence of
-overflow and that `floor <= depth` when a run is entered.
+steps of the same sequence. The sequence assumes absence of overflow and
+`floor <= depth` when a run is entered.
+
+`parked_api_resume` and `rejoined_failure_reset` compose the production stack
+kernels separately from that state machine. The first uses the direct-yield
+branch of `park_activation`, which returns the original values for
+suspension. The kernel also proves that a supplied target instead produces a
+tail call with that target and the same arguments. Both branches put the API
+continuation below the peer callee's existing frames. The direct-yield
+composition then rejoins native frames recorded innermost first and proves
+that publication and resume preserve the resulting stack in order and
+deliver the supplied resume arguments. The second composition proves that
+reset of a failed run takes the rejoined frames in order with the published
+error, or without that error on shutdown. Root activation and execution of
+the selected action in the VM dispatch loop remain outside these proofs.
+
+`nested_resume_guards` uses the runtime's `enter_resume_guards` to
+establish the guard count of each resumed stack. Entry saves the caller's
+optional count and installs the exact number of protected activations,
+including zero when the stack has none. Given arbitrary changes to both
+active counts during dispatch, the two restoration stores restore the
+most recent caller's count first and then the original count. The stores
+project the assignment in `leave_resume`. Guard updates during a dispatch
+are outside this composition.
 
 ### Register steps and close lists
 
@@ -3425,10 +3455,45 @@ value returns, are still the unit's description of `run_stack`.
 [close_each](../src/kernels/closing.rs) over its list. Each listed target is
 handed to `call` at most once, newest first. The call runs its close method,
 or in a reset past the level limit refuses it. The older ones either stay in
-their order with the thread, when a reset will close them, or are dropped by
-an exiting state, or none are left. The effects are the `Closing` trait in
+their order with the thread for a reset or coroutine recovery, or are
+dropped by an exiting state, or none are left. The effects are the `Closing` trait in
 src/vm.rs. Their contracts are assumed: none changes which registrations
 the list names, and `retain` receives them in order.
+
+Before a synchronous library callback can unwind through Rust, the
+production `protected_dispatch_floor` kernel finds the nearest protected
+activation and subtracts exactly the parked substitution charges above it.
+The transition unit checks that calculation for an arbitrary activation
+slice with a consistent dispatch count. The message handler sees all live
+charges. In synchronous protection, the error closer temporarily uses
+the saved protected floor. Its replacement error reaches the message
+handler before the suspended dispatch charges are restored. The differential
+fixture checks the original error, replacement errors from two closers,
+and subsequent calls through `pairs`, `ipairsaux`, `string.gsub`,
+`table.sort`, `table.concat` and `math.min` with one or two enclosing
+`gsub` callbacks, on the main thread and after a resume. It runs from
+source and bytecode.
+
+For a standalone yieldable `xpcall`, [defer_error_closers](../src/kernels/ordinary.rs)
+selects retention only after transformation and preserves the handled
+marker for the recovery loop. The transition proof for `rejoin_unwound`
+preserves the ordering of the retained suffix as it moves back to the
+resume stack. Recovery consumes each detached target cell when it forms
+the close call, and the stack model checks which target it consumes.
+The differential fixture `library-resumed-close-depth.lua`
+checks the live targets, resumed closer yields, and handler depth after
+nested protected failure in a closer. These proofs cover the marker and
+stack operations. The differential checks exercise their integration
+with the callback dispatcher, the native-depth reset and the collector.
+
+The production `enter_dispatch_depth` and `leave_dispatch_depth` kernels
+also check the native-depth transfer used by synchronous protection,
+message handling and heap coroutine resume. Entry folds pending
+dispatches into native depth and starts with zero pending charges and
+a zero close floor. Exit restores all three saved counters even if
+the guest action changes them. These contracts require the incoming
+aggregate depth to fit in the machine counter and leave handler and
+closer execution to the runtime.
 
 ### Progress
 
@@ -4992,7 +5057,33 @@ original base and size to its allocator exactly once. This assumes
 one live record per handle, correct sweep eligibility after
 finalization and resurrection, and successful delivery of the
 release message. It does not verify allocator internals or recovery
-from an interrupted connection.
+from an interrupted connection. The guest parser descriptor shrink
+also invokes the delivery code after an emergency sweep and before its
+second allocator acknowledgement. The loader matrix checks that path
+against the pinned reference with separately reclaimed userdata and table
+objects. The table case checks release of a registered identity before the
+retry. This check is differential and does not extend the userdata theorem.
+The initial guest text lexer buffer uses the same delivery path between
+its two allocation attempts. The C ABI comparison checks refusal of
+both requests before the second reader call and compares the finalizer
+trace with Lua 5.5.1. The reply harness covers the lexer's identity and
+payload framing.
+
+The C ABI allocation fixture also exercises a fixed-arity Lua entry
+with a C call hook. The hook replaces the only reference to one userdata
+through a stack index or a debug local, then collects before returning.
+The old userdata finalizes in the hook, and the updated slot stays live
+through result publication. The fixture checks this for source and
+binary prototypes. It covers editable argument roots at this boundary,
+while physical stale stack cells remain a separate compatibility gap.
+The `hook_window` ABI fixture places a distinct popped userdata at the
+same inactive offset on each of two threads. The selected thread's
+fixed-arity call hook makes that slot a root until the hook returns.
+Collection during the hook finalizes the other thread's userdata.
+Editing the exposed slot to nil allows both to finalize during the
+hook. The fixture compares the full traces at direct protected call
+and initial resume for source and binary closures. It exercises only
+windows recorded by shrinking the base C API frame.
 
 The table checkpoint shares the userdata gate. The default client
 receives a negative table identity only when a step is due, installs

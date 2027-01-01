@@ -13,6 +13,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parent.parent
 CASES = {
+    "unary-metamethod-errors": (ROOT / "tests/lua/unary-metamethod-errors.lua").read_text(),
     "gc-reservation-deltas": """
 local function probe(a,h)
  collectgarbage('collect');collectgarbage('stop')
@@ -214,6 +215,28 @@ for _,bytes in ipairs{b.."tail", b:sub(1,-5)..string.char(7,2,120,0),
 end
 """
 
+# Lua batches constructor list fields according to the free register count.
+# Interleave a record store to slot 1 so flushing before or after that store
+# is observable. An open final call also checks the next batch's offset.
+constructor_cases = []
+for free, count, first in ((160, 10, 1), (159, 10, 2), (80, 1, 1), (79, 1, 2)):
+    locals_ = ",".join(f"v{i}" for i in range(254 - free))
+    fields = ",".join(["1"] * count + ["[1]=2", "tail()"])
+    constructor_cases.append(f"""
+do
+    local function build()
+        local {locals_}
+        return {{{fields}}}
+    end
+    local t = build()
+    assert(t[1] == {first} and #t == {count + 2})
+    print(t[1], t[{count + 1}], t[{count + 2}])
+end
+""")
+CASES["constructor-batch-boundaries"] = (
+    "local function tail() return 3, 4 end\n" + "".join(constructor_cases)
+)
+
 for script in sorted((ROOT / "tests" / "lua").glob("*.lua")):
     source = script.read_text(encoding="utf8")
     CASES[f"script-{script.stem}"] = source
@@ -221,7 +244,8 @@ for script in sorted((ROOT / "tests" / "lua").glob("*.lua")):
     # without local names or source locations.
     if script.stem in {
         "gsub-recursive-depth", "ipairs-callback-depth", "ipairs-edit-error", "library-direct-descent", "library-edit-error",
-        "library-first-callback-depth", "library-mixed-callback-depth", "load-reader-depth",
+        "library-first-callback-depth", "library-mixed-callback-depth",
+        "library-protected-close-depth", "library-resumed-close-depth", "load-reader-depth",
         "load-reader-order",
         "math-boundary", "math-callable", "math-handler", "math-protected-depth", "math-reentrant",
         "pairs-ipairs-edit-error", "pairs-overflow-recovery-depth", "parser-callback-depth",

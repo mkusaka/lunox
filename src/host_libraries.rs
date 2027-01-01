@@ -450,6 +450,31 @@ impl Lua {
         Ok(Table(table))
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn host_open_empty(&mut self, top: usize) -> Result<()> {
+        let thread = self.threads.current;
+        let registry = Table(self.registry);
+        let field = Key::literal(b"_PRELOAD");
+        let old = self.get(self.registry, field.value());
+        let plain = self.raw_metatable(&registry).is_none();
+        let opened = self.module_registry(b"_PRELOAD");
+        let windows = &mut self.peer.as_mut().unwrap().windows;
+        if let (true, Ok(table)) = (plain, &opened) {
+            // luaL_getsubtable leaves its result at the current top, and
+            // when creating a table it also pushes a copy. A missing key
+            // can use additional scratch slots if the registry must grow.
+            if old == Nil {
+                windows.discard_api(thread);
+            }
+            let table = Table(*table);
+            let count = if matches!(old, Table(_)) { 1 } else { 2 };
+            windows.save_api(thread, top, &[table.clone(), table][..count]);
+        } else {
+            windows.discard_api(thread);
+        }
+        opened.map(|_| ())
+    }
+
     pub(super) fn host_open(&mut self, mask: i64) -> Result<()> {
         // Even an empty selection creates PRELOAD. LOADED appears only
         // when the first module is required. Use the registry's current

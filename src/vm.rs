@@ -2,6 +2,7 @@
 use crate::cells::Selector;
 use crate::collectable::Arena;
 use crate::compiler::Block;
+use crate::kernels::accounting::{enter_dispatch_depth, leave_dispatch_depth};
 use crate::kernels::at::at;
 use crate::kernels::bootstrap::stream_binding;
 use crate::kernels::border::sparse_border;
@@ -12,7 +13,9 @@ use crate::kernels::hook_count::charge_step;
 #[cfg(all(feature = "c-host", target_os = "linux"))]
 use crate::kernels::host_stack::library_worker_limit;
 pub(crate) use crate::kernels::ordinary::{CloseDecision, CloseHandler};
-use crate::kernels::ordinary::{begin_close_error, finish_close_error, record_close_success};
+use crate::kernels::ordinary::{
+    begin_close_error, defer_error_closers, finish_close_error, record_close_success,
+};
 use crate::kernels::reachability::allocate_slot;
 pub(super) use crate::kernels::retry::{protected_native_error, reject_protected_overflow};
 use crate::kernels::selection::{pick_tail, selector_prefix, vararg_count, vararg_space};
@@ -47,7 +50,8 @@ mod host_windows;
 type LoadPiece = ControlFlow<Values, Rc<Vec<u8>>>;
 type LoadRefill<'a> =
     &'a mut dyn FnMut(&mut Lua, usize, crate::lexer::ParseEvent) -> Result<LoadPiece>;
-type ReserveLoadClosure<'a> = &'a mut dyn FnMut(&mut Lua, usize, bool) -> Result<usize>;
+type ReserveLoadClosure<'a> =
+    &'a mut dyn FnMut(&mut Lua, usize, Option<&Rc<Vec<u8>>>) -> Result<usize>;
 
 struct LoadClosure<'a> {
     reserve: Option<ReserveLoadClosure<'a>>,
@@ -59,11 +63,11 @@ impl LoadClosure<'_> {
         &mut self,
         vm: &mut Lua,
         upvalues: usize,
-        binary: bool,
+        source: Option<&Rc<Vec<u8>>>,
     ) -> Result<ControlFlow<Values>> {
         if let Some(reserve) = self.reserve.take() {
             let saved = vm.debug_state.failed.as_ref().map_or(0, Vec::len);
-            match reserve(vm, upvalues, binary) {
+            match reserve(vm, upvalues, source) {
                 Ok(id) => self.id = Some(id),
                 Err(error) => return vm.reader_error(error, saved).map(ControlFlow::Break),
             }
@@ -75,7 +79,7 @@ impl LoadClosure<'_> {
         if self.reserve.is_some()
             && let Some(upvalues) = crate::chunk::binary_upvalue_count(data)
         {
-            return self.prepare(vm, upvalues, true);
+            return self.prepare(vm, upvalues, None);
         }
         Ok(ControlFlow::Continue(()))
     }
@@ -503,7 +507,7 @@ pub(crate) trait Closing<C> {
     fn exits(&mut self) -> bool;
     /// Run the message handler on the error the next target receives.
     fn prepare(&mut self);
-    /// That handler left the rest to a reset.
+    /// Leave the rest to the coroutine recovery loop or a reset.
     fn leaves_rest(&mut self) -> bool;
     fn failed(&self) -> bool;
     /// Hand targets to the thread, above its older registrations.
@@ -519,6 +523,7 @@ struct Unwinding<'a, T> {
     shutdown: Option<ExitRequest>,
     clean_exit: bool,
     transformed: bool,
+    deferred: bool,
     // Check each call against the level limit, as a reset does.
     reset: bool,
 }
@@ -550,16 +555,24 @@ impl<T, C: CloseTarget> Closing<C> for Unwinding<'_, T> {
     }
 
     fn leaves_rest(&mut self) -> bool {
-        self.vm.leaves_closers()
+        self.deferred = defer_error_closers(&mut self.vm.close_handler, self.transformed);
+        self.deferred || self.vm.leaves_closers()
     }
 
     fn failed(&self) -> bool {
         self.outcome.is_err()
     }
 
-    fn retain(&mut self, rest: Vec<C>) {
+    fn retain(&mut self, mut rest: Vec<C>) {
+        if self.deferred {
+            // The message handler could edit the live cells. The pending
+            // registrations now belong to recovery, separately from captures.
+            C::detach(&mut rest);
+        }
         let slots = rest.into_iter().map(C::into_slot);
-        self.vm.threads.retain_closers(slots.collect());
+        self.vm
+            .threads
+            .retain_closers(slots.collect(), self.deferred);
     }
 
     // xpcall can still edit the failing frame. After that handler
@@ -727,10 +740,10 @@ pub struct Lua {
     console: Option<console::Console>,
     depth: usize,
     native_depth: usize,
-    // Native levels added by direct interpreter dispatch since the
-    // current protection boundary. An unwind leaves these calls before
-    // entering the error closers, while the handler sees them all.
+    // Native levels tracked outside the heap's native-depth ledger.
     sync_dispatches: usize,
+    // The nearest protection's synchronous levels survive error recovery.
+    close_dispatch_floor: usize,
     // Library callbacks keep the ordinary interpreter stack until return.
     library_dispatches: usize,
     protected_library_depth: usize,
@@ -820,6 +833,7 @@ impl Lua {
             // Account for the interpreter entry and the initial chunk.
             native_depth: BASE_NATIVE_DEPTH,
             sync_dispatches: 0,
+            close_dispatch_floor: 0,
             library_dispatches: 0,
             protected_library_depth: 0,
             library_heap_active: false,
@@ -1357,7 +1371,9 @@ impl Lua {
     ) -> Result<Values> {
         self.check_exit()?;
         let limit = self.dispatch_limit(&f, &caller);
-        let result = self.guarded_to(limit, |vm| vm.debug_call(f, args, name, false, caller));
+        let result = self.guarded_to(limit, |vm| {
+            vm.debug_call(f, args, name, false, caller, caller)
+        });
         self.check_exit()?;
         result
     }
@@ -1541,7 +1557,7 @@ impl Lua {
         let retained = if transfer { mark } else { retained };
         let limit = self.dispatch_limit(&f, &mark);
         let result = self.guarded_to(limit, |vm| {
-            vm.debug_call(f, args, name, retain_failure, retained)
+            vm.debug_call(f, args, name, retain_failure, retained, mark)
         });
         self.roots.restore(mark);
         self.check_exit()?;
@@ -1834,6 +1850,7 @@ impl Lua {
             depth: self.native_depth,
             finalizing: self.finalizing(),
             transformed: false,
+            defer_closers: false,
         }
     }
 
@@ -1908,9 +1925,20 @@ impl Lua {
             None
         };
         let suspended = error.and_then(|_| self.debug_state.suspend_failed());
-        let dispatches = error.map(|_| std::mem::take(&mut self.sync_dispatches));
+        // The failed dispatches are still on the Rust stack. A closer runs
+        // at the protected boundary, with its outer dispatches still live.
+        let dispatches =
+            error.map(|_| exchange(&mut self.sync_dispatches, self.close_dispatch_floor));
         let result = self.call_named(method, args, name);
         if let Some(saved) = dispatches {
+            // A replacement error belongs to the closer's dispatch
+            // context. The suspended charges still belong to its caller.
+            if saved > self.close_dispatch_floor
+                && let Err(message) = &result
+            {
+                let transformed = self.prepare_close_error(message);
+                record_close_success(&mut self.close_handler, transformed);
+            }
             self.sync_dispatches = saved;
         }
         if let Some(frames) = suspended {
@@ -1938,6 +1966,7 @@ impl Lua {
             shutdown: None,
             clean_exit: false,
             transformed: false,
+            deferred: false,
             reset,
         };
         close_each(&mut unwinding, closers);
@@ -2173,17 +2202,28 @@ impl Lua {
             }
             let mark = self.roots.mark();
             self.roots.value(&Value::Table(anchor));
-            let mut reserve = |vm: &mut Self, upvalues, binary: bool| {
+            let mut lexer = None;
+            let mut reserve = |vm: &mut Self, upvalues, source: Option<&Rc<Vec<u8>>>| {
                 let id = vm.guest_function()?;
                 vm.roots.value(&Value::Function(id));
                 vm.host_new_parser_closure(id, upvalues, anchor)?;
-                if !binary {
+                if let Some(source) = source {
+                    let source = Value::Bytes(source.clone());
+                    vm.roots.value(&source);
+                    vm.host_string_result(&source)?;
+                    if vm.peer.as_ref().is_some_and(|peer| peer.custom_allocator) {
+                        vm.host_parser_lexer(id, false)?;
+                        lexer = Some(id);
+                    }
                     vm.host_grow_text_parser_anchor(anchor)?;
+                    vm.host_parser_upvalues(id, false)?;
                 }
                 Ok(id)
             };
             let result = self.parse_input(args, mode, allow_fixed, slots, None, Some(&mut reserve));
+            let released = lexer.map_or(Ok(()), |id| self.host_parser_lexer(id, true));
             self.roots.restore(mark);
+            released?;
             let result = result?;
             if let [Value::Function(id)] = result.as_slice()
                 && let Err(error) = self.host_loaded_literals(*id)
@@ -2558,16 +2598,22 @@ impl Lua {
         } else {
             // The first reader block selects text mode. Lua reserves the
             // closure before lexing that block or asking for another.
-            if let ControlFlow::Break(error) = closure.prepare(self, 1, false)? {
-                return Ok(error);
-            }
-            let label = match args.get(1) {
+            #[cfg(feature = "c-host")]
+            let prepared_label = allow_fixed
+                .then(|| self.peer.as_ref()?.load_sources.last()?.clone())
+                .flatten();
+            #[cfg(not(feature = "c-host"))]
+            let prepared_label = None;
+            let label = prepared_label.unwrap_or_else(|| match args.get(1) {
                 Some(Value::Bytes(s)) => self.source_labels.intern(s),
                 _ => match args.first() {
                     Some(Value::Bytes(s)) => self.source_labels.intern(s),
                     _ => Rc::new(b"=(load)".to_vec()),
                 },
-            };
+            });
+            if let ControlFlow::Break(error) = closure.prepare(self, 1, Some(&label))? {
+                return Ok(error);
+            }
             // The parser shares the callback's C stack budget. A
             // protected entry has already folded its outer charges
             // into native_depth and cleared sync_dispatches.
@@ -2601,6 +2647,13 @@ impl Lua {
                                 return self.load_diagnostic(allow_fixed, message.into_bytes());
                             }
                         };
+                    #[cfg(all(feature = "c-host", target_os = "linux"))]
+                    if let Some(id) = closure.id {
+                        let saved = self.debug_state.failed.as_ref().map_or(0, Vec::len);
+                        if let Err(error) = self.host_parser_upvalues(id, true) {
+                            return self.reader_error(error, saved);
+                        }
+                    }
                     let id = closure.finish(self)?;
                     self.byte_functions.insert(id, Rc::new(function));
                     Ok(vec![Value::Function(id)])
@@ -3108,12 +3161,18 @@ impl Lua {
     // dispatch. Restore the caller even when a handler returns an error.
     #[inline]
     fn with_dispatch_depth<T>(&mut self, run: impl FnOnce(&mut Self) -> T) -> T {
-        let dispatches = std::mem::take(&mut self.sync_dispatches);
-        let outer = self.native_depth;
-        self.native_depth += dispatches;
+        let saved = enter_dispatch_depth(
+            &mut self.native_depth,
+            &mut self.sync_dispatches,
+            &mut self.close_dispatch_floor,
+        );
         let result = run(self);
-        self.native_depth = outer;
-        self.sync_dispatches = dispatches;
+        leave_dispatch_depth(
+            &mut self.native_depth,
+            &mut self.sync_dispatches,
+            &mut self.close_dispatch_floor,
+            saved,
+        );
         result
     }
 
@@ -3251,7 +3310,7 @@ impl Lua {
         Ok(results)
     }
 
-    fn heap_iterator_callback(&self) -> bool {
+    fn standalone_library_callbacks(&self) -> bool {
         #[cfg(all(feature = "c-host", target_os = "linux"))]
         if self.peer.is_some() {
             return false;
@@ -3270,7 +3329,7 @@ impl Lua {
             Ok(meta::Operation::Call(method, arguments, event)) => {
                 args.push(index);
                 let mut slots = meta::NativeCallbackSlots::new(caller);
-                let results = if self.heap_iterator_callback()
+                let results = if self.standalone_library_callbacks()
                     && !native_call_full(self.native_depth, self.sync_dispatches)
                 {
                     slots.expose(self, &args);
@@ -3878,6 +3937,7 @@ print(temps())
                 depth: 1,
                 finalizing: false,
                 transformed: true,
+                defer_closers: false,
             });
             let decision = begin_close_error(
                 &mut handler,

@@ -1735,7 +1735,7 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
     }"""
         call_vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
         sync_call_client = """    int64_t errslot=err ? lua_absindex(L,err) : 0;
-    if(err) lua_pushvalue(L,err); else lua_pushnil(L);
+    R("callhandler",errslot,0);
     if (!k || !L->handler || !lua_isyieldable(L)) {
         const char *command=op[0]=='c' ? "call" : "pcall";
         if (!errslot) return R(command,nargs,results);
@@ -2408,14 +2408,15 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
                 Ok((true, values))
             }"""
         parent_append = """        continuation.activate(&mut self.roots);
-        stack.push(Activation::Api(continuation));
         #[cfg(feature = "c-host")]
-        if !self.threads.peer_callee.is_empty() {
-            let mut callee = std::mem::take(&mut self.threads.peer_callee);
-            self.activate_stack(&mut callee);
-            self.debug_state.add_guards(protected_count(&callee));
-            stack.append(&mut callee);
-        }"""
+        let peer_callee = {
+            let mut frames = std::mem::take(&mut self.threads.peer_callee);
+            if !frames.is_empty() {
+                self.activate_stack(&mut frames);
+                self.debug_state.add_guards(protected_count(&frames));
+            }
+            frames
+        };"""
         parent_slots = """        let args = s.values.split_off(base + 1);
         let target = s.pop()?;
         let handler = (handler != Nil).then_some(handler);
@@ -4253,7 +4254,7 @@ impl Sweeping for Lua {
         #[cfg(feature = "c-host")]
         if !base.is_empty() {
             let slots = base.into_iter().map(|value| Slot::new(value.into()));
-            stack.insert(0, Activation::Closers(slots.collect()));
+            stack.insert(0, Activation::Closers(slots.collect(), false));
         }
         let outer = self.threads.resetting.replace(self.threads.current);
         while let Some(step) = unwind_step(&mut stack, 0) {
@@ -4452,18 +4453,15 @@ impl Sweeping for Lua {
             .take()
             .ok_or("missing API continuation")?;
         continuation.activate(&mut self.roots);
-        stack.push(Activation::Api(continuation));
         #[cfg(feature = "c-host")]
-        if !self.threads.peer_callee.is_empty() {
-            let mut callee = std::mem::take(&mut self.threads.peer_callee);
-            self.activate_stack(&mut callee);
-            self.debug_state.add_guards(protected_count(&callee));
-            stack.append(&mut callee);
-        }
-        Ok(match callee {
-            Some(f) => Ok(ByteExit::TailCall(f, args)),
-            None => Err(Stop::Yield(args)),
-        })"""
+        let peer_callee = {
+            let mut frames = std::mem::take(&mut self.threads.peer_callee);
+            if !frames.is_empty() {
+                self.activate_stack(&mut frames);
+                self.debug_state.add_guards(protected_count(&frames));
+            }
+            frames
+        };"""
         nested_yield = """        let original = self.debug_state.stack.len();
         let handler = match handler_slot {
             Some(cell) => Some(ProtectedHandler::Slot(cell)),
@@ -4634,14 +4632,21 @@ impl ProtectedHandler {
                         None
                     }
                 });"""
-        handler_direct = """                                let active = handler.as_ref().map(|handler| {
-                                    let (value, slot) = handler.resolve();
-                                    let mut active = self.active_handler(value, lua);
-                                    if slot.is_some() {
-                                        active.slot = slot;
-                                    }
-                                    active
-                                });"""
+        handler_direct = """                                    let active = handler.as_ref().map(|handler| {
+                                        let (value, slot) = handler.resolve();
+                                        let mut active = self.active_handler(value, lua);
+                                        // Recovery of a yieldable protection runs on the
+                                        // resume loop after the native callback has unwound.
+                                        active.defer_closers = library
+                                            && !synchronous_library
+                                            && self.standalone_library_callbacks()
+                                            && self.threads.yield_depth == Some(self.depth + 1)
+                                            && base.is_none();
+                                        if slot.is_some() {
+                                            active.slot = slot;
+                                        }
+                                        active
+                                    });"""
         handler_activate = """                Activation::Closing(handler, _) => self.roots.value(handler),
                 Activation::Protected(Some(handler), _) => handler.activate(&mut self.roots),"""
         handler_wire = """                    let (handle_bytes, handler_bytes) =
@@ -4709,22 +4714,7 @@ impl ProtectedHandler {
                     &mut self.sync_dispatches,
                 );
             }"""
-        error_close = """        let dispatches = error.map(|_| std::mem::take(&mut self.sync_dispatches));
-        let result = self.call_named(method, args, name);
-        if let Some(saved) = dispatches {
-            self.sync_dispatches = saved;
-        }"""
-        folded_dispatch = """    fn with_dispatch_depth<T>(&mut self, run: impl FnOnce(&mut Self) -> T) -> T {
-        let dispatches = std::mem::take(&mut self.sync_dispatches);
-        let outer = self.native_depth;
-        self.native_depth += dispatches;
-        let result = run(self);
-        self.native_depth = outer;
-        self.sync_dispatches = dispatches;
-        result
-    }
-
-    fn native_protected(
+        folded_dispatch = """    fn native_protected(
         &mut self,
         name: &str,
         args: Values,
@@ -4804,7 +4794,7 @@ impl ProtectedHandler {
             .rev()
             .fold(result, |outcome, activation| match activation {
                 Activation::Lua(frame) => frame.close(self, outcome),"""
-        if (any(vm.count(piece) != 1 for piece in (direct_dispatch, folded_dispatch, error_close))
+        if (any(vm.count(piece) != 1 for piece in (direct_dispatch, folded_dispatch))
                 or rust.count(sync_unwind) != 1 or rust.count(deep_dispatch) != 1
                 or rust.count("self.with_dispatch_depth(|vm| vm.resume_with_depth(id, args, remote_main))") != 1
                 or rust.count("super::native_call_full(self.native_depth, self.sync_dispatches)") != 3):
@@ -5286,7 +5276,7 @@ impl ProtectedHandler {
         ipairs_scope = """            Ok(meta::Operation::Call(method, arguments, event)) => {
                 args.push(index);
                 let mut slots = meta::NativeCallbackSlots::new(caller);
-                let results = if self.heap_iterator_callback()
+                let results = if self.standalone_library_callbacks()
                     && !native_call_full(self.native_depth, self.sync_dispatches)
                 {
                     slots.expose(self, &args);
@@ -5321,7 +5311,7 @@ impl ProtectedHandler {
             raise ValueError("review library callback scope, heap dispatch routing and yield guard")
         deeper = """        let limit = self.dispatch_limit(&f, &mark);
         let result = self.guarded_to(limit, |vm| {
-            vm.debug_call(f, args, name, retain_failure, retained)
+            vm.debug_call(f, args, name, retain_failure, retained, mark)
         });"""
         worker_limit = """    #[cfg(all(feature = "c-host", target_os = "linux"))]
     #[cold]
@@ -5870,7 +5860,7 @@ impl ProtectedHandler {
         debug = (ROOT / "src/debug.rs").read_text(encoding="utf8")
         if debug.count("if result.is_err()\n            && (retain_failure") != 1:
             raise ValueError("review failed handler retention")
-        if vm.count("vm.debug_call(f, args, name, retain_failure, retained)") != 1:
+        if vm.count("vm.debug_call(f, args, name, retain_failure, retained, mark)") != 1:
             raise ValueError("review handler call forwarding")
     if name == "slot" and module == "gc":
         locals_source = (ROOT / "src/locals.rs").read_text(encoding="utf8")
@@ -6781,9 +6771,9 @@ fn publish_integer(cell: &Slot, value: i64) {
     Identity *node=*slot;
     if (!node) return;  /* client allocation was rejected */
     *slot=node->next;"""
-        delivery = """            for id in peer.released_identities.drain(..) {
-                send(Reply::ReleaseIdentity, id, &[])?;
-            }"""
+        delivery = """        for id in peer.released_identities.drain(..) {
+            send(Reply::ReleaseIdentity, id, &[])?;
+        }"""
         receipt = """        if (status == LX_RELEASE_IDENTITY && !n) {
             release_identity(L,identity_slot(L,value));
             continue;
@@ -7071,7 +7061,7 @@ fn publish_integer(cell: &Slot, value: i64) {
         if (vm.count("mark = caller;") != 1
                 or vm.count("self.roots.restore(mark);\n                match self.run_proto(proto, args, Some(id))? {") != 1
                 or vm.count("let limit = self.dispatch_limit(&f, &caller);") != 1
-                or vm.count("self.guarded_to(limit, |vm| vm.debug_call(f, args, name, false, caller))") != 1):
+                or vm.count("vm.debug_call(f, args, name, false, caller, caller)") != 1):
             raise ValueError("review evaluated call operand root coverage")
         rust = rust.replace("fn value(&mut self, value: &Value) {",
                             "fn value(&mut self, value: &Value) -> () {")
@@ -7484,23 +7474,35 @@ let library = matches!(
     )
 );
 let saved = if reader || library {
-    stack.iter().rev().find_map(|activation| {
-        let Activation::Protected(handler, base) = activation else {
-            return None;
-        };
-        let lua = base.is_none()
-            && (synchronous_library
-                || self.threads.yield_depth == Some(self.depth + 1));
-        let active = handler.as_ref().map(|handler| {
-            let (value, slot) = handler.resolve();
-            let mut active = self.active_handler(value, lua);
-            if slot.is_some() {
-                active.slot = slot;
-            }
-            active
-        });
-        Some(exchange(&mut self.close_handler, active))
-    })
+    protected_dispatch_floor(stack, self.sync_dispatches).and_then(
+        |(index, floor)| {
+            let Activation::Protected(handler, base) = &stack[index] else {
+                return None;
+            };
+            let lua = base.is_none()
+                && (synchronous_library
+                    || self.threads.yield_depth == Some(self.depth + 1));
+            let active = handler.as_ref().map(|handler| {
+                let (value, slot) = handler.resolve();
+                let mut active = self.active_handler(value, lua);
+                // Recovery of a yieldable protection runs on the
+                // resume loop after the native callback has unwound.
+                active.defer_closers = library
+                    && !synchronous_library
+                    && self.standalone_library_callbacks()
+                    && self.threads.yield_depth == Some(self.depth + 1)
+                    && base.is_none();
+                if slot.is_some() {
+                    active.slot = slot;
+                }
+                active
+            });
+            Some((
+                exchange(&mut self.close_handler, active),
+                exchange(&mut self.close_dispatch_floor, floor),
+            ))
+        },
+    )
 } else {
     None
 };
@@ -7563,12 +7565,26 @@ if let Some(usage) = previous_usage {
 if trace_library {
     self.debug_state.failed = None;
 }
-if let Some(previous) = saved {
+if let Some((previous, floor)) = saved {
+    self.close_dispatch_floor = floor;
     if library && result.is_err() {
         *resumed_error =
             self.close_handler.as_ref().is_some_and(|h| h.transformed);
     }
+    let defer = self
+        .close_handler
+        .as_ref()
+        .is_some_and(|handler| handler.defer_closers);
     exchange(&mut self.close_handler, previous);
+    if defer
+        && result.is_err()
+        && !self.threads.closing_self()
+        && !self.threads.unwound.is_empty()
+    {
+        let mut frames = std::mem::take(&mut self.threads.unwound);
+        self.activate_stack(&mut frames);
+        rejoin_unwound(stack, frames);
+    }
 }
 if std::mem::take(&mut self.debug_state.native_yield) {"""
     if len(dispatcher) != 1 or dispatcher[0].count(indent(boundary, " " * 24)) != 1:
@@ -7925,7 +7941,7 @@ def check_register_fragment():
         Opcode::Not => "not",
         _ => "#",
     };
-    match vm.prepare_unary(op, r.read(ins.b())?) {
+    match vm.prepare_register_unary(op, r.read(ins.b())?) {
         Ok(operation) => finish(vm, r, operation, Destination::Register(ins.a()), None),
         Err(err) => Err(vm.register_error(r, ins.b(), err)),
     }

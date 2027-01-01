@@ -45,6 +45,8 @@ typedef union { LUAI_MAXALIGN; } HostAlign;
 typedef struct PrototypeAddress {
     void *initial_code;
     struct PrototypeAddress *next_child;
+    Capacity upvalues;
+    void *lexer;
 } PrototypeAddress;
 
 typedef struct {
@@ -54,7 +56,8 @@ typedef struct {
 } FunctionAddress;
 _Static_assert(sizeof(FunctionAddress)==32,"closure_extent LP64 header");
 enum { PROTOTYPE_TAG=LUA_NUMTYPES+1, PROTOTYPE_BYTES=128,
-       ANCHOR_NODE_BYTES=24, INITIAL_CODE_BYTES=16, ANCHOR_ARRAY_BYTES=13 };
+       ANCHOR_NODE_BYTES=24, INITIAL_CODE_BYTES=16, ANCHOR_ARRAY_BYTES=13,
+       INITIAL_UPVALUE_BYTES=64, MAIN_UPVALUE_BYTES=16, LEXER_BUFFER_BYTES=32 };
 
 #include "hook_updates.h"
 _Static_assert(ATOMIC_INT_LOCK_FREE == 2, "signal-safe hook publication");
@@ -318,8 +321,12 @@ static void release_function(lua_State *L,FunctionAddress *fn) {
     PrototypeAddress *prototype=fn->prototype;
     while (prototype) {
         PrototypeAddress *next=prototype->next_child;
+        if (prototype->lexer)
+            client_resize(L,prototype->lexer,LEXER_BUFFER_BYTES,0);
         if (prototype->initial_code)
             client_resize(L,prototype->initial_code,INITIAL_CODE_BYTES,0);
+        if (prototype->upvalues.data)
+            client_resize(L,prototype->upvalues.data,prototype->upvalues.bytes,0);
         client_resize(L,prototype,PROTOTYPE_BYTES,0);
         prototype=next;
     }
@@ -365,9 +372,45 @@ static int reserve_parser_child(lua_State *L,int64_t id) {
     if (!main) return 1;
     PrototypeAddress *next=constructor_alloc(L,PROTOTYPE_TAG,PROTOTYPE_BYTES);
     if (!next) return 0;
-    *next=(PrototypeAddress){NULL,main->next_child};
+    *next=(PrototypeAddress){.next_child=main->next_child};
     main->next_child=next;
     return 1;
+}
+
+/* The source main prototype grows its _ENV descriptor vector before
+ * lexing and shrinks it after parsing. Failed reallocation leaves the
+ * original block owned by that prototype. */
+static int resize_parser_upvalues(lua_State *L,int64_t id,unsigned char finish) {
+    Identity *node=*identity_slot(L,id);
+    if (!node || node->id>=0) abort();
+    PrototypeAddress *main=((FunctionAddress *)node)->prototype;
+    if (!main) return 1;
+    Capacity old=main->upvalues;
+    if (finish>1 || old.bytes!=(finish ? INITIAL_UPVALUE_BYTES : 0)) abort();
+    size_t bytes=finish ? MAIN_UPVALUE_BYTES : INITIAL_UPVALUE_BYTES;
+    void *data=client_resize(L,old.data,old.bytes,bytes);
+    /* The worker collects between attempts at the completed parser's
+     * shrink. The initial allocation still retries during this reply. */
+    if (!data && !finish) data=client_resize(L,old.data,old.bytes,bytes);
+    if (!data) return 0;
+    main->upvalues=(Capacity){data,bytes};
+    return 1;
+}
+
+static int parser_lexer(lua_State *L,int64_t id,unsigned char finish) {
+    Identity *node=*identity_slot(L,id);
+    if (!node || node->id>=0 || finish>1) abort();
+    PrototypeAddress *main=((FunctionAddress *)node)->prototype;
+    if (!main) return 1;
+    if (finish) {
+        if (!main->lexer) abort();
+        client_resize(L,main->lexer,LEXER_BUFFER_BYTES,0);
+        main->lexer=NULL;
+        return 1;
+    }
+    if (main->lexer) abort();
+    main->lexer=client_resize(L,NULL,0,LEXER_BUFFER_BYTES);
+    return main->lexer!=NULL;
 }
 
 static int register_constructor(lua_State *L,int64_t id,int function,uint64_t layout[2]) {
@@ -982,7 +1025,7 @@ static void read_text(lua_State *L,const TextReader *reader,int child) {
             if (!next) {
                 status=LUA_ERRMEM;
             } else {
-                *next=(PrototypeAddress){NULL,main->next_child};
+                *next=(PrototypeAddress){.next_child=main->next_child};
                 main->next_child=next;
             }
             break;
@@ -1486,10 +1529,15 @@ retry_request:
             continue;
         }
         if (status == LX_NEW_TABLE || status == LX_NEW_CLOSURE || status == LX_BEGIN_RESIZE ||
-            status == LX_PARSER_CHILD) {
+            status == LX_PARSER_CHILD || status == LX_PARSER_UPVALUES || status == LX_PARSER_LEXER) {
             int accepted;
             if (status == LX_PARSER_CHILD) {
                 accepted=reserve_parser_child(L,value);
+            } else if (status == LX_PARSER_UPVALUES || status == LX_PARSER_LEXER) {
+                unsigned char finish;
+                if (n!=1 || !transfer(L->fd,&finish,1,0)) abort();
+                accepted=status==LX_PARSER_LEXER ? parser_lexer(L,value,finish)
+                         : resize_parser_upvalues(L,value,finish);
             } else {
                 uint64_t layout[2];
                 if (n!=sizeof(layout) || !transfer(L->fd,layout,sizeof(layout),0)) abort();
@@ -1566,7 +1614,8 @@ retry_request:
             collect_conversion=(value&2)!=0;
             continue;
         }
-        int ordinary = status == LX_DONE && string_id(value).kind==STRING_COPY && !strcmp(op,"tostring");
+        int ordinary = status == LX_DONE && string_id(value).kind==STRING_COPY &&
+            (!strcmp(op,"tostring") || !strcmp(op,"parsersource"));
         /* An empty payload either reuses the published ID or installs
          * the first ordinary empty string, which has a real header. */
         if (ordinary && !n && *copy_slot(L,value)) {
@@ -1587,7 +1636,7 @@ retry_request:
                 if (status == LX_OUTPUT) continue;
                 if (ordinary) {
                     /* Finish draining the failed export before collecting.
-                     * The stack slot still owns the converted string. */
+                     * The stack slot or load scope still owns the string. */
                     request(L,"forgetstring",value,0,NULL,0);
                     if (!retried) {
                         retried=1;
@@ -2103,7 +2152,7 @@ int lua_dump(lua_State *L,lua_Writer write,void *ud,int strip) {
 static int call_client(lua_State *L,int nargs,int results,int err,
                        lua_KContext ctx,lua_KFunction k,const char *op) {
     int64_t errslot=err ? lua_absindex(L,err) : 0;
-    if(err) lua_pushvalue(L,err); else lua_pushnil(L);
+    R("callhandler",errslot,0);
     if (!k || !L->handler || !lua_isyieldable(L)) {
         const char *command=op[0]=='c' ? "call" : "pcall";
         if (!errslot) return R(command,nargs,results);
@@ -2426,7 +2475,6 @@ static int protected_load(lua_State *L,lua_Reader read_fn,void *ud,
     L->reading=1;
     jmp_buf scope;
     jmp_buf *previous=L->handler;
-    enum { LEXER_BUFFER_BYTES=32 };
     char *volatile bytes=NULL;
     void *volatile lexer_buffer=NULL;
     FixedInput *volatile parts=NULL;
@@ -2505,8 +2553,12 @@ static int protected_load(lua_State *L,lua_Reader read_fn,void *ud,
         if (!read_fn && pending && len && source[0]==LUA_SIGNATURE[0]) {
             reserve_binary_anchor_array(L,source,len,mode && strchr(mode,'B'),anchor);
         }
+        const char *label=name ? name : "?";
         if (pending && (!len || source[0]!=LUA_SIGNATURE[0]) &&
             shared(L)->alloc!=luaL_alloc) {
+            /* The prototype acquires its source before lexer setup. */
+            unsigned bucket=(unsigned)(uintptr_t)label % 53;
+            request(L,"parsersource",bucket,0,label,strlen(label));
             lexer_buffer=retry_resize(L,NULL,0,LEXER_BUFFER_BYTES);
             if (!lexer_buffer) client_oom(L);
             /* VARARGPREP grows code to four instructions before the
@@ -2516,7 +2568,6 @@ static int protected_load(lua_State *L,lua_Reader read_fn,void *ud,
                 if (!pending->prototype->initial_code) client_oom(L);
             }
         }
-        const char *label=name ? name : "?";
         int64_t namesize=(int64_t)strlen(label);
         int64_t modesize=mode ? (int64_t)strlen(mode) : -1;
         if (label==source && (size_t)namesize==len) {

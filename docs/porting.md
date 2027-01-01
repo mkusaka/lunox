@@ -97,6 +97,13 @@ handler and receive the transformed error in reverse activation order.
 The targets become collectible afterwards. Alternating substitution
 with `table.sort`, `table.concat` or `math.min` can still reach the
 interpreter limit before consuming the Lua native budget.
+A yieldable `xpcall` in a resumed coroutine runs its message handler
+while a synchronous library callback's failing frames are live. Pending
+close targets then return to the coroutine recovery loop. The resumed
+library close regression checks that a nested protected error in a
+closer resets the native depth before the closer rethrows. It also
+checks a closer that yields, ordered error replacement, and collection
+of the close targets after recovery.
 
 A `coroutine.resume` or wrapper call made by a coroutine body runs from heap
 frames and reaches Lua's levels. It still takes a Rust level under the C
@@ -135,6 +142,10 @@ those inside a synchronous library callback such as a `require` loader, a
 `coroutine.close`, in both source and register execution. Unnamed register
 slots can read as nil where Lua still holds the value of a finished call.
 
+When a failed `table.sort` comparator has two Lua <close> locals in
+one frame, that frame can keep the newer target alive during the older
+target's closer. Lua 5.5.1 can collect the newer target at that point.
+
 Text readers for `load` and `lua_load` run when the parser needs their next
 byte, at the native depth of its active frames. `load-reader-order.lua` and
 `compare.c` compare reader calls, errors and that depth with Lua 5.5.1.
@@ -148,6 +159,15 @@ The loader matrix checks the 48-byte reservation and retry against Lua
 5.5.1. A permanent refusal returns nil and `not enough memory` before the
 next reader call. The constant-cache table header and later scanner growth
 still lack matching reservations.
+The loader matrix also checks emergency reclamation on the guest text
+parser's main `_ENV` descriptor shrink from 64 to 16 bytes. With automatic
+GC stopped, the EOF reader drops an unfinalizable userdata. Both Lua
+5.5.1 and Lunox free it between the first refusal and the retry, for a
+successful retry and a second refusal. The same test also drops an empty
+table in the EOF reader and checks its allocator release before the retry.
+The worker delivers swept identities and userdata disposals at that point.
+Other guest parser reservations still retry locally. Reclaimed string
+copies and thread allocations still follow the ordinary release boundary.
 A return hook that observes the `debug.sethook` call installing it sees
 one temporary table there, where Lua shows the arguments and two tables.
 In the C host, a C function called from Lua code keeps its arguments

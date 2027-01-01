@@ -746,6 +746,21 @@ impl Lua {
         } else {
             None
         };
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        let (inactive_start, mut inactive) = if fixed_arguments
+            && self.debug_state.hook_token > 0
+            && self.debug_state.locals.len() == 1
+            && let Some(Value::Function(function)) = self.debug_state.stack.last()
+            && let Some(peer) = &mut self.peer
+        {
+            peer.windows.take_api(
+                self.threads.current,
+                *function,
+                register_top.unwrap_or_default(),
+            )
+        } else {
+            (0, vec![])
+        };
         // A failed hook can leave its own frame above this one.
         let owner = self.debug_state.locals.len().wrapping_sub(1);
         let Some(frame) = self.debug_state.locals.last_mut() else {
@@ -807,7 +822,17 @@ impl Lua {
             let limit = hook_top(slots.len(), top, values.len(), fixed_arguments);
             for i in slots.len()..limit {
                 let value = if fixed_arguments {
-                    at(values, i)
+                    let value = at(values, i);
+                    #[cfg(all(feature = "c-host", target_os = "linux"))]
+                    let value = if i < values.len() {
+                        value
+                    } else {
+                        i.checked_sub(inactive_start)
+                            .and_then(|i| inactive.get_mut(i))
+                            .map(|value| std::mem::replace(value, Value::Nil))
+                            .unwrap_or(value)
+                    };
+                    value
                 } else {
                     registers
                         .as_ref()
@@ -828,7 +853,10 @@ impl Lua {
         frame.root_for_hook(&mut self.roots);
         // A coroutine call hook precedes construction of its register frame.
         // Trailing varargs are not part of the fixed parameter transfer.
-        if !returning && values.len() > count {
+        if !returning
+            && values.len() > count
+            && !(fixed_arguments && self.debug_state.hook_token > 0)
+        {
             self.roots.values(&values[count..]);
         }
         // Call hooks can inspect the entry line. Restore the original
@@ -973,7 +1001,8 @@ impl Lua {
         &mut self,
         f: Value,
         mut args: Values,
-        caller: super::gc::Mark,
+        mut caller: super::gc::Mark,
+        operands: super::gc::Mark,
     ) -> Result<Values> {
         let (f, redirects) =
             if !matches!(f, Value::Function(_) | Value::Native(_)) && self.tail_keeps_caller(&f) {
@@ -981,6 +1010,18 @@ impl Lua {
             } else {
                 (f, 0)
             };
+        // The next operation publishes all fixed-call slots before a
+        // guest checkpoint. The original operand snapshot would keep
+        // userdata alive after the C hook overwrites its argument cell.
+        let editable = self.debug_state.hook_token > 0
+            && !self.debug_state.busy
+            && self.debug_state.mask.contains(&b'c')
+            && matches!(f, Value::Function(id)
+                if self.byte_functions.get(&id).is_some_and(|f| f.proto.flags & 3 == 0));
+        if editable {
+            self.roots.restore(operands);
+            caller = operands;
+        }
         let exposed = self.entry_hook(&f, &mut args)?;
         // The string arithmetic library leaves the original arguments
         // below its result. UNM consumes only the second conversion.
@@ -1051,6 +1092,7 @@ impl Lua {
         name: Option<(&[u8], &'static str)>,
         retain_failure: bool,
         caller: super::gc::Mark,
+        operands: super::gc::Mark,
     ) -> Result<Values> {
         if self.test_heap.is_some()
             && matches!(f, Value::Function(_))
@@ -1061,7 +1103,7 @@ impl Lua {
         self.enter_function(f.clone())?;
         self.debug_state.set_lexical_name(name);
         let entry = if self.debug_state.hook_enabled {
-            self.hooked_entry(f, args, caller)
+            self.hooked_entry(f, args, caller, operands)
         } else {
             // Without entry hooks the rooted inputs have not changed.
             match f {

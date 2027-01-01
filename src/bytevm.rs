@@ -50,6 +50,12 @@ pub(crate) fn live_result(cell: &Slot) -> Value {
     cell.borrow().clone()
 }
 
+// Clear the detached cell as the recovery stack transfers its target to
+// the close call. A root registered for that cell may outlive the call.
+pub(crate) fn take_close_target(cell: Slot) -> Value {
+    cell.replace(Value::Nil)
+}
+
 impl CloseStack {
     fn add(&mut self, vm: &Lua, reg: usize, cell: &Slot, value: &Value, name: &str) -> Result<()> {
         if matches!(self.registers.last(), Some(&last) if last >= reg) {
@@ -1185,6 +1191,27 @@ impl Lua {
             Some(reg) => self.register_error(r, reg, err),
             None => self.instruction_error(r, err),
         }
+    }
+
+    pub(crate) fn prepare_register_unary(&mut self, op: &str, value: Value) -> Result<Operation> {
+        let operation = self.prepare_unary(op, value)?;
+        if let Operation::Call(method, _, event) = &operation {
+            // A rejected metamethod call still belongs to the unary instruction.
+            // Report it before exposing a call activation to the error handler.
+            self.check_callable(method).map_err(|err| {
+                if !err.ends_with(" value") {
+                    return err;
+                }
+                let suffix = format!(" (metamethod '{event}')");
+                if let Some(raw) = self.debug_state.operand_bytes(&err) {
+                    self.debug_state
+                        .argument_text([raw.as_ref(), suffix.as_bytes()].concat())
+                } else {
+                    err + &suffix
+                }
+            })?;
+        }
+        Ok(operation)
     }
 
     pub(crate) fn arithmetic_helper(

@@ -363,6 +363,10 @@ int main(void) {
     assert(!reply_frame_fits(LX_RESERVE_FINALIZERS,INT64_MIN,8,0,LUNOX_PAYLOAD_LIMIT));
     assert(!reply_frame_fits(LX_RESERVE_FINALIZERS,-1000001,8,0,LUNOX_PAYLOAD_LIMIT));
     assert(!reply_frame_fits(LX_RESERVE_FINALIZERS,1,0,0,LUNOX_PAYLOAD_LIMIT));
+    assert(reply_frame_fits(LX_PARSER_UPVALUES,3,1,0,LUNOX_PAYLOAD_LIMIT));
+    assert(!reply_frame_fits(LX_PARSER_UPVALUES,0,1,0,LUNOX_PAYLOAD_LIMIT));
+    assert(!reply_frame_fits(LX_PARSER_UPVALUES,3,0,0,LUNOX_PAYLOAD_LIMIT));
+    assert(!reply_frame_fits(LX_PARSER_UPVALUES,3,2,0,LUNOX_PAYLOAD_LIMIT));
     assert(reply_frame_fits(LX_RESERVE_FRAMES,1,8,0,LUNOX_PAYLOAD_LIMIT));
     assert(!reply_frame_fits(LX_RESERVE_FRAMES,0,8,0,LUNOX_PAYLOAD_LIMIT));
     assert(!reply_frame_fits(LX_RESERVE_FRAMES,1000001,8,0,LUNOX_PAYLOAD_LIMIT));

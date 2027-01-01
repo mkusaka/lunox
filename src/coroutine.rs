@@ -4,7 +4,8 @@ use super::gmatch::{SubstitutionFrame, SubstitutionStep};
 use super::{DeferredMap, Lua, Rc, Result, Slot, Value, Values, bytes, locals::Bindings};
 use crate::collectable::ThreadParts;
 use crate::kernels::accounting::{
-    charge_substitution, repay_boundary, repay_call, repay_region, repay_substitution,
+    DispatchDepth, charge_substitution, enter_dispatch_depth, leave_dispatch_depth,
+    protected_dispatch_floor, repay_boundary, repay_call, repay_region, repay_substitution,
 };
 #[cfg(feature = "c-host")]
 use crate::kernels::host_threads::resume_count;
@@ -13,8 +14,8 @@ use crate::kernels::protected::{charged_depth, normal_close_depth, resume_closer
 use crate::kernels::reachability::{ThreadPart, scan_thread};
 use crate::kernels::transitions::{
     Failure, Follow, State, Unwound, begin_close, begin_resume, catching_boundary, enter_pairs,
-    enter_protected, exchange, follow, forget_pairs, leave_boundary, leave_frame, protected_count,
-    publish, rejoin_unwound, unwind_step,
+    enter_protected, enter_resume_guards, exchange, follow, forget_pairs, leave_boundary,
+    leave_frame, park_activation, protected_count, publish, rejoin_unwound, unwind_step,
 };
 
 pub(crate) enum Activation {
@@ -32,9 +33,9 @@ pub(crate) enum Activation {
     // A protected error survives a successful, possibly yielding, __close.
     // An error in that handler replaces this one.
     Closing(Value, String),
-    // A synchronous scope ended with its thread. Its close targets wait
-    // for the reset, in declaration order.
-    Closers(Vec<Slot>),
+    // A synchronous scope ended. Its targets wait in declaration order.
+    // Coroutine recovery owns detached cells that it clears as it consumes them.
+    Closers(Vec<Slot>, bool),
 }
 
 impl Activation {
@@ -50,7 +51,7 @@ impl Activation {
                     visit(&slot.borrow());
                 }
             }
-            Self::Closers(slots) => {
+            Self::Closers(slots, _) => {
                 for slot in slots {
                     visit(&slot.borrow());
                 }
@@ -79,6 +80,27 @@ impl Drop for PairsSlots {
 }
 
 pub(crate) type Stack = Vec<Activation>;
+
+// Copy live close registrations into private cells before recovery. Root
+// the resulting cells only after this handoff, so consuming one can clear it.
+fn detach_recovery_slots(stack: &mut [Activation]) -> bool {
+    let mut changed = false;
+    for activation in stack {
+        match activation {
+            Activation::Lua(frame) => changed |= frame.detach_failed_closers(),
+            Activation::Closers(slots, detached) if !*detached => {
+                for slot in slots {
+                    let value = slot.borrow().clone();
+                    *slot = Slot::new(value.into());
+                }
+                *detached = true;
+                changed = true;
+            }
+            _ => {}
+        }
+    }
+    changed
+}
 
 pub(crate) enum ProtectedHandler {
     Value(Value),
@@ -234,8 +256,8 @@ pub(super) struct Threads {
 }
 
 impl Threads {
-    pub(super) fn retain_closers(&mut self, slots: Vec<Slot>) {
-        self.unwound.push(Activation::Closers(slots));
+    pub(super) fn retain_closers(&mut self, slots: Vec<Slot>, detached: bool) {
+        self.unwound.push(Activation::Closers(slots, detached));
     }
 
     // Copy the base count, never a partially elapsed period. A disabled
@@ -648,8 +670,7 @@ struct Child {
     stack: Stack,
     entry: Entry,
     call: ResumeCall,
-    native_depth: usize,
-    sync_dispatches: usize,
+    dispatch_depth: DispatchDepth,
 }
 
 impl Lua {
@@ -778,7 +799,7 @@ impl Lua {
                 | Activation::Forward
                 | Activation::Protected(_, _)
                 | Activation::Closing(..)
-                | Activation::Closers(_) => outcome,
+                | Activation::Closers(..) => outcome,
             })
     }
 
@@ -864,21 +885,7 @@ impl Lua {
     }
 
     fn detach_failed_region(&mut self, stack: &mut Stack, base: usize) {
-        let mut changed = false;
-        for activation in &mut stack[base..] {
-            match activation {
-                Activation::Lua(frame) => changed |= frame.detach_failed_closers(),
-                Activation::Closers(slots) => {
-                    for slot in slots {
-                        let value = slot.borrow().clone();
-                        *slot = Slot::new(value.into());
-                    }
-                    changed = true;
-                }
-                _ => {}
-            }
-        }
-        if changed {
+        if detach_recovery_slots(&mut stack[base..]) {
             self.activate_stack(stack);
         }
     }
@@ -896,7 +903,7 @@ impl Lua {
                         self.roots.slot(slot);
                     }
                 }
-                Activation::Closers(slots) => {
+                Activation::Closers(slots, _) => {
                     for slot in slots {
                         self.roots.slot(slot);
                     }
@@ -921,18 +928,25 @@ impl Lua {
             .take()
             .ok_or("missing API continuation")?;
         continuation.activate(&mut self.roots);
-        stack.push(Activation::Api(continuation));
         #[cfg(feature = "c-host")]
-        if !self.threads.peer_callee.is_empty() {
-            let mut callee = std::mem::take(&mut self.threads.peer_callee);
-            self.activate_stack(&mut callee);
-            self.debug_state.add_guards(protected_count(&callee));
-            stack.append(&mut callee);
-        }
-        Ok(match callee {
-            Some(f) => Ok(ByteExit::TailCall(f, args)),
-            None => Err(Stop::Yield(args)),
-        })
+        let peer_callee = {
+            let mut frames = std::mem::take(&mut self.threads.peer_callee);
+            if !frames.is_empty() {
+                self.activate_stack(&mut frames);
+                self.debug_state.add_guards(protected_count(&frames));
+            }
+            frames
+        };
+        #[cfg(not(feature = "c-host"))]
+        let peer_callee = Vec::new();
+        Ok(park_activation(
+            stack,
+            Activation::Api(continuation),
+            peer_callee,
+            callee,
+            args,
+        )
+        .map_err(Stop::Yield))
     }
 
     // The initial synchronous function already owns a debug slot. Every
@@ -1149,7 +1163,7 @@ impl Lua {
                     continue;
                 }
                 ByteExit::TailCall(target @ Value::Native("ipairsaux"), mut args)
-                    if synchronous_library && self.heap_iterator_callback() =>
+                    if synchronous_library && self.standalone_library_callbacks() =>
                 {
                     let mark = self.roots.mark();
                     self.roots.values(&args);
@@ -1386,23 +1400,35 @@ impl Lua {
                             )
                         );
                         let saved = if reader || library {
-                            stack.iter().rev().find_map(|activation| {
-                                let Activation::Protected(handler, base) = activation else {
-                                    return None;
-                                };
-                                let lua = base.is_none()
-                                    && (synchronous_library
-                                        || self.threads.yield_depth == Some(self.depth + 1));
-                                let active = handler.as_ref().map(|handler| {
-                                    let (value, slot) = handler.resolve();
-                                    let mut active = self.active_handler(value, lua);
-                                    if slot.is_some() {
-                                        active.slot = slot;
-                                    }
-                                    active
-                                });
-                                Some(exchange(&mut self.close_handler, active))
-                            })
+                            protected_dispatch_floor(stack, self.sync_dispatches).and_then(
+                                |(index, floor)| {
+                                    let Activation::Protected(handler, base) = &stack[index] else {
+                                        return None;
+                                    };
+                                    let lua = base.is_none()
+                                        && (synchronous_library
+                                            || self.threads.yield_depth == Some(self.depth + 1));
+                                    let active = handler.as_ref().map(|handler| {
+                                        let (value, slot) = handler.resolve();
+                                        let mut active = self.active_handler(value, lua);
+                                        // Recovery of a yieldable protection runs on the
+                                        // resume loop after the native callback has unwound.
+                                        active.defer_closers = library
+                                            && !synchronous_library
+                                            && self.standalone_library_callbacks()
+                                            && self.threads.yield_depth == Some(self.depth + 1)
+                                            && base.is_none();
+                                        if slot.is_some() {
+                                            active.slot = slot;
+                                        }
+                                        active
+                                    });
+                                    Some((
+                                        exchange(&mut self.close_handler, active),
+                                        exchange(&mut self.close_dispatch_floor, floor),
+                                    ))
+                                },
+                            )
                         } else {
                             None
                         };
@@ -1465,12 +1491,26 @@ impl Lua {
                         if trace_library {
                             self.debug_state.failed = None;
                         }
-                        if let Some(previous) = saved {
+                        if let Some((previous, floor)) = saved {
+                            self.close_dispatch_floor = floor;
                             if library && result.is_err() {
                                 *resumed_error =
                                     self.close_handler.as_ref().is_some_and(|h| h.transformed);
                             }
+                            let defer = self
+                                .close_handler
+                                .as_ref()
+                                .is_some_and(|handler| handler.defer_closers);
                             exchange(&mut self.close_handler, previous);
+                            if defer
+                                && result.is_err()
+                                && !self.threads.closing_self()
+                                && !self.threads.unwound.is_empty()
+                            {
+                                let mut frames = std::mem::take(&mut self.threads.unwound);
+                                self.activate_stack(&mut frames);
+                                rejoin_unwound(stack, frames);
+                            }
                         }
                         if std::mem::take(&mut self.debug_state.native_yield) {
                             action = match self.park_api(stack, result?)? {
@@ -1606,7 +1646,7 @@ impl Lua {
                         action = ByteExit::Return(values);
                         continue;
                     }
-                    Some(Activation::Closers(_)) => return Err("missing coroutine frame".into()),
+                    Some(Activation::Closers(..)) => return Err("missing coroutine frame".into()),
                     Some(Activation::Closing(..)) => {
                         let message = resume_closer(stack, &mut self.pending_error, resumed_error)
                             .ok_or("missing close continuation")?;
@@ -1847,9 +1887,11 @@ impl Lua {
         children: &mut Vec<Child>,
     ) -> Result<ByteExit> {
         let ResumeRequest { thread, args, call } = request;
-        let sync_dispatches = std::mem::take(&mut self.sync_dispatches);
-        let native_depth = self.native_depth;
-        self.native_depth += sync_dispatches;
+        let dispatch_depth = enter_dispatch_depth(
+            &mut self.native_depth,
+            &mut self.sync_dispatches,
+            &mut self.close_dispatch_floor,
+        );
         // The library call would have entered one Rust level.
         match self.enter_resume(thread, args, false, self.depth + 1) {
             Ok((stack, action, start, _, entry)) => {
@@ -1857,14 +1899,17 @@ impl Lua {
                     stack,
                     entry,
                     call,
-                    native_depth,
-                    sync_dispatches,
+                    dispatch_depth,
                 });
                 start.map(|()| action)
             }
             Err(error) => {
-                self.native_depth = native_depth;
-                self.sync_dispatches = sync_dispatches;
+                leave_dispatch_depth(
+                    &mut self.native_depth,
+                    &mut self.sync_dispatches,
+                    &mut self.close_dispatch_floor,
+                    dispatch_depth,
+                );
                 let result = self.resumed(thread, &call, Err(error));
                 result.map(ByteExit::Return)
             }
@@ -1872,12 +1917,15 @@ impl Lua {
     }
 
     #[inline(always)]
-    fn leave_child(&mut self, child: &mut Child, stop: Result<Stop>) -> Result<ByteExit> {
+    fn leave_child(&mut self, child: Child, stop: Result<Stop>) -> Result<ByteExit> {
         let thread = child.entry.id;
-        let stack = std::mem::take(&mut child.stack);
-        let result = self.leave_resume(stack, stop, &child.entry);
-        self.native_depth = child.native_depth;
-        self.sync_dispatches = child.sync_dispatches;
+        let result = self.leave_resume(child.stack, stop, &child.entry);
+        leave_dispatch_depth(
+            &mut self.native_depth,
+            &mut self.sync_dispatches,
+            &mut self.close_dispatch_floor,
+            child.dispatch_depth,
+        );
         self.resumed(thread, &child.call, result)
             .map(ByteExit::Return)
     }
@@ -1944,12 +1992,10 @@ impl Lua {
             next = match stop {
                 Ok(Stop::Resume(request)) => self.enter_child(request, &mut children),
                 stop => {
-                    let Some(child) = children.last_mut() else {
+                    let Some(child) = children.pop() else {
                         return stop;
                     };
-                    let next = self.leave_child(child, stop);
-                    children.pop();
-                    next
+                    self.leave_child(child, stop)
                 }
             };
         }
@@ -2095,10 +2141,10 @@ impl Lua {
                             .ok_or("missing coroutine error")?;
                     }
                     Unwound::Frame(Activation::Lua(frame)) => {
-                        message = frame
-                            .close::<()>(self, Err(message))
-                            .err()
-                            .ok_or("missing coroutine error")?;
+                        let outer = exchange(&mut self.close_dispatch_floor, self.sync_dispatches);
+                        let result = frame.close::<()>(self, Err(message));
+                        self.close_dispatch_floor = outer;
+                        message = result.err().ok_or("missing coroutine error")?;
                     }
                     Unwound::Frame(Activation::Substitution(frame)) => {
                         self.roots.restore(frame.mark());
@@ -2185,7 +2231,7 @@ impl Lua {
         // interrupted instruction without consuming any values as results.
         let hook = matches!(stack.last(), Some(Activation::Lua(frame)) if frame.paused_hook())
             || matches!(stack.last(),Some(Activation::Api(frame)) if frame.direct);
-        let guards = self.debug_state.guards.replace(protected_count(&stack));
+        let guards = enter_resume_guards(&mut self.debug_state.guards, &stack);
         let start = if let ByteExit::Return(values) = &mut action
             && !hook
         {
@@ -2376,7 +2422,7 @@ impl Lua {
         #[cfg(feature = "c-host")]
         if !base.is_empty() {
             let slots = base.into_iter().map(|value| Slot::new(value.into()));
-            stack.insert(0, Activation::Closers(slots.collect()));
+            stack.insert(0, Activation::Closers(slots.collect(), false));
         }
         let outer = self.threads.resetting.replace(self.threads.current);
         while let Some(step) = unwind_step(&mut stack, 0) {
@@ -2490,6 +2536,7 @@ impl Lua {
         let caller = self.threads.enter(id, self.depth, &mut self.debug_state);
         let mark = self.roots.mark();
         self.roots.value(&Value::Thread(id));
+        detach_recovery_slots(&mut stack);
         self.activate_stack(&mut stack);
         let depth = self.threads.yield_depth.take();
         // Lua calls the close methods one native level above lua_closethread.
@@ -2869,6 +2916,37 @@ impl Lua {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mixed_activation_registers_editable_roots_in_stack_order() {
+        let mut lua = Lua::new();
+        let caller = Value::Int(17);
+        let pairs_slot = Slot::new(Value::Nil.into());
+        let close_slot = Slot::new(Value::Nil.into());
+        lua.roots.slot(&Slot::new(caller.clone().into()));
+        let base = lua.roots.mark();
+        let mut stack = vec![
+            Activation::Pairs(PairsSlots(
+                Rc::new(vec![(Rc::from("(C temporary)"), pairs_slot.clone())]),
+                false,
+                None,
+            )),
+            Activation::Forward,
+            Activation::Closers(vec![close_slot.clone()], false),
+        ];
+
+        lua.activate_stack(&mut stack);
+        pairs_slot.replace(Value::Int(45));
+        close_slot.replace(Value::Int(56));
+        let mut values = Vec::new();
+        lua.roots.visit_values(|value| values.push(value.clone()));
+        assert_eq!(values, [caller.clone(), Value::Int(45), Value::Int(56)]);
+
+        lua.roots.restore(base);
+        values.clear();
+        lua.roots.visit_values(|value| values.push(value.clone()));
+        assert_eq!(values, [caller]);
+    }
 
     #[test]
     fn thread_inventory_counts_main_once() {
@@ -4136,6 +4214,12 @@ impl Lua {
             return Ok((4, n.to_le_bytes().to_vec()));
         }
         if needs_body && let Some(body) = slots.pop() {
+            #[cfg(target_os = "linux")]
+            if let Value::Function(owner) = body
+                && self.byte_functions.contains_key(&owner)
+            {
+                self.peer.as_mut().unwrap().windows.enter_api(id, owner, i);
+            }
             self.threads.states.insert(id, State::New(body));
         }
         // Keep the prefix with the thread across yields and collections.
