@@ -22,7 +22,7 @@ verus! {
 pub(crate) enum Op {
     Move = 0, Loadi = 1, Loadf = 2, Loadfalse = 5, Loadtrue = 7, Loadnil = 8, Getupval = 9, Gettabup = 11,
     Gettable = 12, Geti = 13, Getfield = 14, Unm = 49, Bnot = 50, Not = 51, Len = 52, Concat = 53, Jmp = 56,
-    Test = 66, Testset = 67, Setupval = 10, Settabup = 15, Settable = 16, Seti = 17, Setfield = 18, Close = 54, Tbc = 55, Tforcall = 76, SelfOp = 20, Call = 68, Tailcall = 69, Return = 70, Closure = 79, Varargprep = 83,
+    Test = 66, Testset = 67, Setupval = 10, Settabup = 15, Settable = 16, Seti = 17, Setfield = 18, Close = 54, Tbc = 55, Tforcall = 76, SelfOp = 20, Call = 68, Tailcall = 69, Return = 70, Closure = 79, Errnnil = 82, Varargprep = 83,
 }
 
 impl Op {
@@ -32,7 +32,7 @@ impl Op {
             Op::Getupval => 9, Op::Gettabup => 11, Op::Gettable => 12, Op::Geti => 13, Op::Getfield => 14,
             Op::Unm => 49, Op::Bnot => 50, Op::Not => 51, Op::Len => 52, Op::Concat => 53,
             Op::Jmp => 56, Op::Test => 66, Op::Testset => 67,
-            Op::Setupval => 10, Op::Settabup => 15, Op::Settable => 16, Op::Seti => 17, Op::Setfield => 18, Op::Close => 54, Op::Tbc => 55, Op::Tforcall => 76, Op::SelfOp => 20, Op::Call => 68, Op::Tailcall => 69, Op::Return => 70, Op::Closure => 79, Op::Varargprep => 83,
+            Op::Setupval => 10, Op::Settabup => 15, Op::Settable => 16, Op::Seti => 17, Op::Setfield => 18, Op::Close => 54, Op::Tbc => 55, Op::Tforcall => 76, Op::SelfOp => 20, Op::Call => 68, Op::Tailcall => 69, Op::Return => 70, Op::Closure => 79, Op::Errnnil => 82, Op::Varargprep => 83,
         }
     }
 
@@ -44,7 +44,7 @@ impl Op {
             Op::Getupval => 9, Op::Gettabup => 11, Op::Gettable => 12, Op::Geti => 13, Op::Getfield => 14,
             Op::Unm => 49, Op::Bnot => 50, Op::Not => 51, Op::Len => 52, Op::Concat => 53,
             Op::Jmp => 56, Op::Test => 66, Op::Testset => 67,
-            Op::Setupval => 10, Op::Settabup => 15, Op::Settable => 16, Op::Seti => 17, Op::Setfield => 18, Op::Close => 54, Op::Tbc => 55, Op::Tforcall => 76, Op::SelfOp => 20, Op::Call => 68, Op::Tailcall => 69, Op::Return => 70, Op::Closure => 79, Op::Varargprep => 83,
+            Op::Setupval => 10, Op::Settabup => 15, Op::Settable => 16, Op::Seti => 17, Op::Setfield => 18, Op::Close => 54, Op::Tbc => 55, Op::Tforcall => 76, Op::SelfOp => 20, Op::Call => 68, Op::Tailcall => 69, Op::Return => 70, Op::Closure => 79, Op::Errnnil => 82, Op::Varargprep => 83,
         }
     }
 }

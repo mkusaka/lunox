@@ -56,6 +56,7 @@ const _: () = assert!(
         && Op::Test as u8 == 66
         && Op::Testset as u8 == 67
         && Op::Closure as u8 == 79
+        && Op::Errnnil as u8 == 82
         && Op::Varargprep as u8 == 83
 );
 

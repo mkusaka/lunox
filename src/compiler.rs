@@ -1156,38 +1156,8 @@ impl<const STREAM: bool> Parser<'_, STREAM> {
     }
 
     fn resolve(&self, name: &str) -> Parsed<(bool, LocalKind)> {
-        let global = |ro| {
-            (
-                true,
-                if ro {
-                    LocalKind::ReadOnly
-                } else {
-                    LocalKind::Mutable
-                },
-            )
-        };
-        let mut wildcard = None;
-        let mut strict = false;
-        for binding in self.bindings.iter().rev() {
-            match binding {
-                Binding::Local(n, kind) if n == name => {
-                    return Ok((false, kind.clone()));
-                }
-                Binding::Global(n, ro) if n == name => return Ok(global(*ro)),
-                Binding::Global(..) => strict = true,
-                Binding::Wildcard(ro) if wildcard.is_none() => wildcard = Some(*ro),
-                _ => {}
-            }
-        }
-        // The implicit main binding predates every declaration. An
-        // explicit local or global _ENV above always takes precedence.
-        if name == "_ENV" {
-            return Ok((false, LocalKind::Mutable));
-        }
-        if strict && wildcard.is_none() {
-            return Err(self.semantic_error(&format!("variable '{name}' not declared")));
-        }
-        Ok(global(wildcard.unwrap_or(false)))
+        crate::kernels::declarations::resolve_binding(&self.bindings, name)
+            .ok_or_else(|| self.semantic_error(&format!("variable '{name}' not declared")))
     }
 
     // Identify a named vararg before lowering implicit environment

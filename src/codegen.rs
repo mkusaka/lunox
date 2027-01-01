@@ -5,7 +5,7 @@ use crate::compiler::{Block, Expr, FunctionLines, Stmt};
 use crate::kernels::assignment::Place;
 use crate::kernels::branch::thread_jumps;
 use crate::kernels::closure_lowering::child_vararg_flags;
-use crate::kernels::emitter::{bx, byte, jump};
+use crate::kernels::emitter::{byte, jump};
 use crate::kernels::environment::child_environment;
 use crate::kernels::expression::{expression, global, read};
 #[cfg(any(test, kani))]
@@ -691,11 +691,7 @@ impl Generator<'_> {
                 place
             };
             read(self, temp, check)?;
-            // Zero means the name does not fit the Bx operand.
-            let name_index = if key < 131_071 { key + 1 } else { 0 };
-            self.proto
-                .code
-                .push(bx(crate::opcode::Opcode::Errnnil, temp, name_index)?);
+            self.emit_global_check(temp, key)?;
             store(self, place, next + i)?;
         }
         Ok(())
