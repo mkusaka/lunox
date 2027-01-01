@@ -1433,7 +1433,15 @@ impl Lua {
                 params = usize::from(p.num_params);
                 vararg = p.flags & 3 != 0;
             } else if let Some(slots) = self.callback_slots.get(&index) {
-                nups = slots.len();
+                // The portable gmatch iterator keeps Lua's third slot
+                // (the match state) in its Rust callback instead.
+                nups = slots.len()
+                    + usize::from(matches!(
+                        self.callbacks.get(&index),
+                        Some(super::Callback::Gmatch(_))
+                    ));
+            } else if self.threads.wrapper(index).is_some() {
+                nups = 1; // the thread retained by coroutine.wrap
             }
         }
         if opts.contains(&b'L')

@@ -489,13 +489,6 @@ reference reserve from being shrunk while the handler runs. As shown above,
 both return the original overflow message, as tested in
 `tests/lua/stack-slot-limit.lua`.
 
-The C closures exposed by a wrapped coroutine and `string.gmatch` have
-other debug upvalue counts in the portable VM. For example,
-`debug.getinfo(coroutine.wrap(function() end), 'u').nups` is 1 in Lua
-and 0 in Lunox; `debug.getinfo(string.gmatch('ab', '.'), 'u').nups`
-is 3 and 2. Lua stores the thread or match state in C closure slots;
-Lunox retains those objects through its wrapper and iterator state.
-
 For standalone GC, enter generational mode, stop automatic collection,
 then fill a table with `for i=1,4096 do rawset(t,i,i) end` and call
 `collectgarbage('step', math.maxinteger)`. Lua returns false after a minor
