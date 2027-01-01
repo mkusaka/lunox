@@ -12,8 +12,7 @@ use crate::kernels::expression::{
 use crate::kernels::operands::short_constant;
 use crate::kernels::sequence::{captures_stack, has_closer, specialize_code};
 use crate::kernels::statement::{
-    adjust, generic_loop, local_declaration, parameter_slots, return_statement, statements, store,
-    store_field,
+    adjust, generic_loop, local_declaration, parameter_slots, statements, store, store_field,
 };
 use crate::kernels::upvalues::{child_upvalue, resolve_parent};
 use crate::opcode::{Instruction, Opcode as Op};
@@ -662,7 +661,6 @@ impl Generator<'_> {
                 local_declaration(self, names, exprs, Some(*index))
             }
             Stmt::LocalFunction(name, expr) => self.local_function(name, expr),
-            Stmt::Return(exprs) => return_statement(self, exprs),
             Stmt::Label(name) => self.mark_label(name),
             Stmt::Goto(name) => self.jump_to(name),
             Stmt::Local(..)
@@ -673,7 +671,8 @@ impl Generator<'_> {
             | Stmt::Repeat(..)
             | Stmt::For(..)
             | Stmt::Break
-            | Stmt::Call(_) => Err("statement dispatched by the kernel".into()),
+            | Stmt::Call(_)
+            | Stmt::Return(_) => Err("statement dispatched by the kernel".into()),
             Stmt::ForIn(names, values, body) => generic_loop(self, names, values, body),
         }
     }

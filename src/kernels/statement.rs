@@ -527,7 +527,8 @@ fn return_values(g: &mut Generator<'_>, base: usize, count: usize) -> Result<()>
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires sane(old(g)@), old(g)@.top <= 255,
-    ensures out.is_ok() ==> returned(old(g)@, final(g)@, exprs@, old(g).inside_closing_scope),
+    ensures out.is_ok() ==> returned(old(g)@, final(g)@, exprs@, old(g).inside_closing_scope)
+        && grows(old(g)@, final(g)@) && returned_values(old(g)@, final(g)@, exprs@),
 ))]
 pub(crate) fn return_statement(g: &mut Generator<'_>, exprs: &[Expr]) -> Result<()> {
     #[cfg(verus_keep_ghost)]
@@ -543,6 +544,7 @@ pub(crate) fn return_statement(g: &mut Generator<'_>, exprs: &[Expr]) -> Result<
                     let adj = choose|adj: int| #[trigger] appended_word(start, g@, 70, reg as int, 2, adj, true);
                     assert(bare(exprs@[0]) == Expr::Var(*name));
                     assert(appended_word(start, g@, 70, reg as int, 2, adj, true));
+                    return_executes(start, g@, exprs@, old(g).inside_closing_scope);
                 }
                 return Ok(());
             }
@@ -572,6 +574,7 @@ pub(crate) fn return_statement(g: &mut Generator<'_>, exprs: &[Expr]) -> Result<
             assert(calls_with(start, called, exprs@[0], start.top, 69, adjustment as int, true));
             assert(appended_word(called, g@, 70, start.top, 0, adj, true));
             assert(returned(start, g@, exprs@, closing));
+            return_executes(start, g@, exprs@, closing);
         }
         Ok(())
     } else {
@@ -586,6 +589,7 @@ pub(crate) fn return_statement(g: &mut Generator<'_>, exprs: &[Expr]) -> Result<
             assert(valued_list(start, ready, exprs@, start.top, b as int) && grows(start, ready)
                 && appended_word(ready, g@, 70, start.top, b as int, adj, true));
             assert(returned(start, g@, exprs@, closing));
+            return_executes(start, g@, exprs@, closing);
         }
         Ok(())
     }
@@ -1049,6 +1053,12 @@ pub(crate) fn statement(g: &mut Generator<'_>, stmt: &Stmt) -> Result<()> {
             call(g, expr, g.top, 1)?;
             #[cfg(verus_keep_ghost)]
             proof! { call_step(start, g@, *stmt, *expr); }
+            Ok(())
+        }
+        Stmt::Return(values) => {
+            return_statement(g, values)?;
+            #[cfg(verus_keep_ghost)]
+            proof! { return_step(start, g@, *stmt, *values); }
             Ok(())
         }
         Stmt::Break => {

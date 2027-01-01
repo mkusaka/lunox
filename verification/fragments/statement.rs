@@ -1799,6 +1799,121 @@ pub(crate) closed spec fn returned(a: Gen, b: Gen, es: Seq<Expr>, closing: bool)
     }
 }
 
+// The return site and its values, not a fallthrough PC. Cleanup of active
+// to-be-closed locals is not part of this register model.
+pub(crate) closed spec fn returned_values(a: Gen, b: Gen, es: Seq<Expr>) -> bool {
+    forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(a.code.len() as int, b, x, code, c) ==>
+        match argument_values(es, a.scope, x, store(b, x, c)) {
+            Some((vs, t)) => exists |d: Snapshot| #[trigger] return_trace(x.l, code, c, d, vs, store_heap(t))
+                && a.code.len() <= d.3 < b.code.len() && d.0.len() == c.0.len() && d.0.take(a.top) == t.locals,
+            None => true,
+        }
+}
+
+#[verifier::spinoff_prover]
+#[verifier::rlimit(60)]
+proof fn return_executes(a: Gen, b: Gen, es: Seq<Expr>, closing: bool)
+    requires sane(a), returned(a, b, es, closing),
+    ensures grows(a, b), returned_values(a, b, es),
+{
+    let start = a.code.len() as int;
+    if es.len() == 1 && bare(es[0]) is Var && slot(bare(es[0])->Var_0@, a.scope).is_some() {
+        let var = bare(es[0]);
+        let r = slot(var->Var_0@, a.scope).unwrap() as int;
+        let adj = choose |adj: int| #[trigger] appended_word(a, b, 70, r, 2, adj, true);
+        slot_below(a, var->Var_0@);
+        bare_value(es[0]);
+        assert(es.drop_last() =~= Seq::empty() && es.last() == es[0]);
+        assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(start, b, x, code, c)
+            && argument_values(es, a.scope, x, store(b, x, c)).is_some() implies
+            exists |d: Snapshot| #[trigger] return_trace(x.l, code, c, d,
+                argument_values(es, a.scope, x, store(b, x, c)).unwrap().0,
+                store_heap(argument_values(es, a.scope, x, store(b, x, c)).unwrap().1))
+                && start <= d.3 < b.code.len() && d.0.len() == c.0.len()
+                && d.0.take(a.top) == argument_values(es, a.scope, x, store(b, x, c)).unwrap().1.locals by {
+            let s = store(b, x, c);
+            assert(eval(es[0], a.scope, x, s) == eval(var, a.scope, x, s));
+            assert(place_of(var, a.scope, x, s) == Some((Ref::Slot(r), s)));
+            let vs = seq![c.0[r]];
+            assert(argument_values(es, a.scope, x, s) == Some((vs, s)));
+            assert(code[c.3] == b.code[c.3] && b.code[c.3] == b.code.last());
+            assert(c.0.subrange(r, r + 1) =~= vs);
+            assert(return_at(x.l, c, code, None) == Some((vs, store_heap(s))));
+            stay(x.l, code, c);
+            assert(open_run(x.l, c, code, None, 0) == Some((c, None)));
+            assert(return_trace(x.l, code, c, c, vs, store_heap(s)));
+            assert(start <= c.3 < b.code.len() && c.0.take(a.top) == s.locals);
+            let out = argument_values(es, a.scope, x, store(b, x, c)).unwrap();
+            assert(return_trace(x.l, code, c, c, out.0, store_heap(out.1)) && c.0.take(a.top) == out.1.locals);
+        }
+    } else if !closing && es.len() == 1 && (es[0] is Call || es[0] is Method) {
+        let expr = es[0];
+        let (end, c1, c2) = choose |end: Gen, c1: int, c2: int|
+            #![trigger calls_with(a, end, expr, a.top, 69, c1, true), appended_word(end, b, 70, a.top, 0, c2, true)]
+            calls_with(a, end, expr, a.top, 69, c1, true) && appended_word(end, b, 70, a.top, 0, c2, true);
+        let (m, argc) = choose |m: Gen, argc: int| #[trigger] operands(a, m, expr, a.top, argc) && grows(a, m)
+            && appended_word(m, end, 69, a.top, argc, c1, true);
+        grown(a, m, end);
+        grown(m, end, b);
+        grown(a, end, b);
+        assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(start, b, x, code, c)
+            && argument_values(es, a.scope, x, store(b, x, c)).is_some() implies
+            exists |d: Snapshot| #[trigger] return_trace(x.l, code, c, d,
+                argument_values(es, a.scope, x, store(b, x, c)).unwrap().0,
+                store_heap(argument_values(es, a.scope, x, store(b, x, c)).unwrap().1))
+                && start <= d.3 < b.code.len() && d.0.len() == c.0.len()
+                && d.0.take(a.top) == argument_values(es, a.scope, x, store(b, x, c)).unwrap().1.locals by {
+            let s = store(b, x, c);
+            assert(es.drop_last() =~= Seq::empty() && es.last() == expr);
+            let (vs, t) = argument_values(es, a.scope, x, s).unwrap();
+            assert(eval_all(expr, a.scope, x, s) == Some((vs, t)));
+            let (args, u) = window(expr, a.scope, x, s).unwrap();
+            earlier(start, m, b, x, code, c);
+            let (first, d, top, n) = prepare_input(a, m, expr, a.top, argc, x, code, c);
+            assert(code[d.3] == b.code[d.3] && b.code[d.3] == end.code.last());
+            assert(d.0[a.top] == args[0]);
+            assert(d.0.skip(x.l.regs.len() as int) =~= u.outside);
+            assert(d.0.take(a.top) =~= c.0.take(a.top));
+            assert(return_at(x.l, d, code, top) == Some((vs, store_heap(t))));
+            assert(return_trace(x.l, code, c, d, vs, store_heap(t)));
+        }
+    } else {
+        let (m, argc, adj) = choose |m: Gen, n: int, adj: int|
+            #![trigger valued_list(a, m, es, a.top, n), appended_word(m, b, 70, a.top, n, adj, true)]
+            valued_list(a, m, es, a.top, n) && grows(a, m) && appended_word(m, b, 70, a.top, n, adj, true);
+        grown(a, m, b);
+        assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(start, b, x, code, c)
+            && argument_values(es, a.scope, x, store(b, x, c)).is_some() implies
+            exists |d: Snapshot| #[trigger] return_trace(x.l, code, c, d,
+                argument_values(es, a.scope, x, store(b, x, c)).unwrap().0,
+                store_heap(argument_values(es, a.scope, x, store(b, x, c)).unwrap().1))
+                && start <= d.3 < b.code.len() && d.0.len() == c.0.len()
+                && d.0.take(a.top) == argument_values(es, a.scope, x, store(b, x, c)).unwrap().1.locals by {
+            let s = store(b, x, c);
+            let (vs, t) = argument_values(es, a.scope, x, s).unwrap();
+            earlier(start, m, b, x, code, c);
+            let (first, d, top, n) = if argc == 0 {
+                let (first, d, n) = choose |p: Snapshot, d: Snapshot, n: nat|
+                    #[trigger] open_lands(m, x, code, c, p, d, n, (vs, t), a.top);
+                (first, d, Some(a.top + vs.len()), n)
+            } else {
+                assert(!tail_open(es));
+                evals_len(es, a.scope, x, s);
+                let d = choose |d: Snapshot| #[trigger] holds(x, code, c, d, vs, a.top, m.code.len() as int)
+                    && reflects(m, x, c, d, t);
+                assert(d.0.subrange(a.top, a.top + vs.len()) =~= vs);
+                (d, d, None, 0nat)
+            };
+            assert(code[d.3] == b.code[d.3] && b.code[d.3] == b.code.last());
+            assert(d.0.skip(x.l.regs.len() as int) =~= t.outside);
+            assert(d.0.take(a.top) =~= c.0.take(a.top));
+            assert(return_at(x.l, d, code, top) == Some((vs, store_heap(t))));
+            assert(open_run(x.l, first, code, None, n) == Some((d, top)));
+            assert(return_trace(x.l, code, c, d, vs, store_heap(t)));
+        }
+    }
+}
+
 // Execute CONCAT after evaluating its parts into the window. Primitive
 // string suffixes use the immutable pool; requests use the post-list heap.
 proof fn concat_computed(a: Gen, m: Gen, b: Gen, parts: Seq<Expr>, dest: int)
@@ -2019,9 +2134,9 @@ proof fn appended(a: Gen, m: Gen, b: Gen, es1: Seq<Expr>, es2: Seq<Expr>, base: 
 
 // The scope after a statement and the store it leaves, when it runs to its
 // end.
-pub(crate) enum Outcome { Normal, Broke }
+pub(crate) enum Outcome { Normal, Broke, Returned(Seq<Value>) }
 
-// A block ends by running off its end or at a break, and so does a statement.
+// A statement or a block can fall through, break or return values.
 pub(crate) type Run = Option<(Outcome, Store)>;
 pub(crate) type Blocks = spec_fn(Ctx, Store) -> Run;
 pub(crate) type Step = Option<(Scope, Outcome, Store)>;
@@ -2071,16 +2186,21 @@ pub(crate) closed spec fn bound(g: Scope, names: Seq<String>, base: int) -> Scop
 
 // A while loop whose body does `round`, when it ends within n tests. A break
 // in the body ends the loop.
+pub(crate) closed spec fn loop_outcome(o: Outcome) -> Outcome {
+    if o is Broke { Outcome::Normal } else { o }
+}
+
 pub(crate) closed spec fn whirl(test: Expr, g: Scope, round: spec_fn(Store) -> Run, n: nat,
-                                x: Ctx, s: Store) -> Option<Store>
+                                x: Ctx, s: Store) -> Run
     decreases n,
 {
     if n == 0 { None } else {
         match meaning(test, g)(x, s) {
             None => None,
-            Some(out) => if !live(out.0) { Some(out.1) } else {
+            Some(out) => if !live(out.0) { Some((Outcome::Normal, out.1)) } else {
                 match round(out.1) {
-                    Some((o, t)) => if o is Normal { whirl(test, g, round, (n - 1) as nat, x, t) } else { Some(t) },
+                    Some((o, t)) => if o is Normal { whirl(test, g, round, (n - 1) as nat, x, t) }
+                        else { Some((loop_outcome(o), t)) },
                     None => None,
                 }
             },
@@ -2088,8 +2208,7 @@ pub(crate) closed spec fn whirl(test: Expr, g: Scope, round: spec_fn(Store) -> R
     }
 }
 
-pub(crate) closed spec fn settle(test: Expr, g: Scope, round: spec_fn(Store) -> Run, x: Ctx, s: Store)
-    -> Option<Store> {
+pub(crate) closed spec fn settle(test: Expr, g: Scope, round: spec_fn(Store) -> Run, x: Ctx, s: Store) -> Run {
     if exists|n: nat| #[trigger] whirl(test, g, round, n, x, s).is_some() {
         whirl(test, g, round, choose|n: nat| #[trigger] whirl(test, g, round, n, x, s).is_some(), x, s)
     } else { None }
@@ -2139,11 +2258,14 @@ pub(crate) closed spec fn stmt_step(st: Stmt, g: Scope, x: Ctx, s: Store) -> Ste
                 else { kept(g, block_run(fallback, g, x, t)) },
             None => None,
         },
-        Stmt::While(test, body) => kept(g, normal(settle(test, g, rounds(body, g, x), x, s))),
-        Stmt::Repeat(body, test) => kept(g, normal(lasted(passes(body, test, g, x), s))),
+        Stmt::While(test, body) => kept(g, settle(test, g, rounds(body, g, x), x, s)),
+        Stmt::Repeat(body, test) => kept(g, lasted(passes(body, test, g, x), s)),
         Stmt::For(name, first, last, step, body) =>
             kept(g, left(counted(name, first, last, *step, body, g))(x, s)),
         Stmt::Break => Some((g, Outcome::Broke, s)),
+        Stmt::Return(es) => match argument_values(es@, g, x, s) {
+            Some((vs, t)) => Some((g, Outcome::Returned(vs), t)), None => None,
+        },
         _ => match other_step(st, g, x, s) { Some((h, t)) => Some((h, Outcome::Normal, t)), None => None },
     }
 }
@@ -2205,7 +2327,21 @@ pub(crate) closed spec fn arrived(a: Gen, b: Gen, x: Ctx, code: Seq<u32>, c: Sna
         Outcome::Normal => ended(b, x, code, c, d, t),
         Outcome::Broke => a.exits.len() < b.exits.len() && reaches(x.l, code, c, d) && d.3 == to
             && d.0.len() == c.0.len() && store(a, x, d) == clip(t, a.top),
+        Outcome::Returned(vs) => return_trace(x.l, code, c, d, vs, store_heap(t))
+            && a.code.len() <= d.3 < b.code.len() && d.0.len() == c.0.len()
+            && d.0.take(a.top) == clip(t, a.top).locals,
     }
+}
+
+// Extend the already-consumed prefix of a run that has the same exit.
+proof fn prepend_arrival(a: Gen, b: Gen, x: Ctx, code: Seq<u32>, c: Snapshot, p: Snapshot, d: Snapshot,
+                         o: Outcome, t: Store, to: int)
+    requires reaches(x.l, code, c, p), c.0.len() == p.0.len(), arrived(a, b, x, code, p, d, o, t, to),
+    ensures arrived(a, b, x, code, c, d, o, t, to),
+{
+    if let Outcome::Returned(vs) = o {
+        return_prepend(x.l, code, c, p, d, vs, store_heap(t));
+    } else { join(x.l, code, c, p, d); }
 }
 
 // The run arrives, and a block that runs off its end is in the scope b has.
@@ -2266,7 +2402,7 @@ proof fn chained(a: Gen, m: Gen, b: Gen, first: Steps, then: spec_fn(Scope) -> S
         let s = store(a, x, c);
         let (h, o, t) = first(x, s).unwrap();
         let d = choose |d: Snapshot| #[trigger] arrived(a, m, x, code, c, d, o, t, to);
-        if o is Broke {
+        if !(o is Normal) {
             assert(arrived(a, b, x, code, c, d, o, t, to));
         } else {
             assert(ended(m, x, code, c, d, t));
@@ -2275,8 +2411,8 @@ proof fn chained(a: Gen, m: Gen, b: Gen, first: Steps, then: spec_fn(Scope) -> S
             assert(then(m.scope)(x, store(m, x, d)).is_some());
             let (k, o2, u) = then(h)(x, t).unwrap();
             let e = choose |e: Snapshot| #[trigger] arrived(m, b, x, code, d, e, o2, u, to);
-            join(x.l, code, c, d, e);
-            if o2 is Broke {
+            prepend_arrival(m, b, x, code, c, d, e, o2, u, to);
+            if !(o2 is Normal) {
                 assert(b.top <= c.0.len() && e.0.len() == c.0.len());
                 assert(store(m, x, e).locals.len() == m.top);
                 assert(m.top <= u.locals.len());
@@ -2286,7 +2422,7 @@ proof fn chained(a: Gen, m: Gen, b: Gen, first: Steps, then: spec_fn(Scope) -> S
                     assert(store(m, x, e).locals[i] == u.locals.take(m.top)[i]);
                 }
                 assert(store(a, x, e).locals =~= clip(u, a.top).locals);
-                assert(store(a, x, e) == clip(u, a.top));
+                if o2 is Broke { assert(store(a, x, e) == clip(u, a.top)); }
             }
             assert(arrived(a, b, x, code, c, e, o2, u, to));
         }
@@ -2413,6 +2549,28 @@ proof fn declared_step(a: Gen, b: Gen, st: Stmt, names: Vec<String>, values: Vec
         assert(act(x, s) == stmt_step(st, a.scope, x, s));
         let d = choose |d: Snapshot| #[trigger] ended(b, x, code, c, d, t);
         assert(arrived(a, b, x, code, c, d, Outcome::Normal, t, to));
+    }
+}
+
+proof fn return_step(a: Gen, b: Gen, st: Stmt, es: Vec<Expr>)
+    requires sane(a), st == Stmt::Return(es), grows(a, b), returned_values(a, b, es@),
+    ensures entered(a, b), steps(a, b, one(st, a.scope)),
+{
+    let act = one(st, a.scope);
+    assert forall |x: Ctx, code: Seq<u32>, c: Snapshot, to: int|
+        #[trigger] halts(a, b, x, code, c, to) && super::super::capture::detached(&x.l, a.top)
+            && act(x, store(a, x, c)).is_some() implies
+        stepped(a, b, x, code, c, to, act(x, store(a, x, c)).unwrap()) by {
+        plain(a, b, x, code, c, to);
+        let s = store(a, x, c);
+        let (vs, t) = argument_values(es@, a.scope, x, s).unwrap();
+        let d = choose |d: Snapshot| #[trigger] return_trace(x.l, code, c, d, vs, store_heap(t))
+            && a.code.len() <= d.3 < b.code.len() && d.0.len() == c.0.len() && d.0.take(a.top) == t.locals;
+        let o = Outcome::Returned(vs);
+        assert(t.locals.len() == a.top);
+        assert(clip(t, a.top).locals =~= t.locals);
+        assert(arrived(a, b, x, code, c, d, o, t, to));
+        witness(a, b, x, code, c, d, o, t, to);
     }
 }
 
@@ -2933,8 +3091,7 @@ proof fn same_loop(test: Expr, g: Scope, round: spec_fn(Store) -> Run, m: nat, n
 }
 
 proof fn whirl_iterates(test: Expr, body: Block, g: Scope, n: nat, x: Ctx, s: Store)
-    ensures whirl(test, g, rounds(body, g, x), n, x, s)
-        == match iterated(test, body, g, n, x, s) { Some(out) => Some(out.1), None => None },
+    ensures whirl(test, g, rounds(body, g, x), n, x, s) == left_loop(test, body, g, n)(x, s),
     decreases n,
 {
     let round = rounds(body, g, x);
@@ -3025,15 +3182,15 @@ proof fn while_step(a: Gen, b: Gen, st: Stmt, test: Expr, body: Block)
         let s = store(a, x, c);
         assert(act(x, s) == stmt_step(st, a.scope, x, s));
         let round = rounds(body, a.scope, x);
-        assert(stmt_step(st, a.scope, x, s) == kept(a.scope, normal(settle(test, a.scope, round, x, s))));
+        assert(stmt_step(st, a.scope, x, s) == kept(a.scope, settle(test, a.scope, round, x, s)));
         let n = choose |n: nat| #[trigger] whirl(test, a.scope, round, n, x, s).is_some();
-        let t = whirl(test, a.scope, round, n, x, s).unwrap();
-        assert(settle(test, a.scope, round, x, s) == Some(t));
+        let (o, t) = whirl(test, a.scope, round, n, x, s).unwrap();
+        assert(settle(test, a.scope, round, x, s) == Some((o, t)));
         whirl_iterates(test, body, a.scope, n, x, s);
         assert(runs(a, b, left_loop(test, body, a.scope, n)));
-        assert(left_loop(test, body, a.scope, n)(x, s) == Some((Outcome::Normal, t)));
-        let d = choose |d: Snapshot| #[trigger] arrived(a, b, x, code, c, d, Outcome::Normal, t, to);
-        assert(arrived(a, b, x, code, c, d, Outcome::Normal, t, to));
+        assert(left_loop(test, body, a.scope, n)(x, s) == Some((o, t)));
+        let d = choose |d: Snapshot| #[trigger] arrived(a, b, x, code, c, d, o, t, to);
+        assert(arrived(a, b, x, code, c, d, o, t, to));
     }
 }
 
@@ -3260,10 +3417,11 @@ pub(crate) closed spec fn runs(a: Gen, b: Gen, act: Blocks) -> bool {
         }
 }
 
-// Words with no pending break run off their end, as `performs` says.
+// A run that neither returns nor has a pending break runs off its end.
 proof fn unbroken_runs(a: Gen, b: Gen, act: Blocks, x: Ctx, code: Seq<u32>, c: Snapshot)
     requires runs(a, b, act), a.exits == b.exits, begins(a.code.len() as int, b, x, code, c),
         super::super::capture::detached(&x.l, a.top), act(x, store(a, x, c)).is_some(),
+        !(act(x, store(a, x, c)).unwrap().0 is Returned),
     ensures ({
         let out = act(x, store(a, x, c)).unwrap();
         out.0 is Normal && exists |d: Snapshot| #[trigger] ended(b, x, code, c, d, out.1)
@@ -3275,6 +3433,7 @@ proof fn unbroken_runs(a: Gen, b: Gen, act: Blocks, x: Ctx, code: Seq<u32>, c: S
 proof fn unbroken_steps(a: Gen, b: Gen, act: Steps, x: Ctx, code: Seq<u32>, c: Snapshot)
     requires steps(a, b, act), a.exits == b.exits, begins(a.code.len() as int, b, x, code, c),
         super::super::capture::detached(&x.l, a.top), act(x, store(a, x, c)).is_some(),
+        !(act(x, store(a, x, c)).unwrap().1 is Returned),
     ensures ({
         let out = act(x, store(a, x, c)).unwrap();
         out.1 is Normal && out.0 == b.scope && exists |d: Snapshot| #[trigger] ended(b, x, code, c, d, out.2)
@@ -3509,7 +3668,7 @@ proof fn left_block(a: Gen, inner: Gen, closed: Gen, b: Gen, body: Block)
         assert(store(a, x, c) == c_store(m, x, c)) by { assert(a.top == m.top); }
         let (o, t) = act(x, store(a, x, c)).unwrap();
         let d = choose |d: Snapshot| #[trigger] arrived(a, m, x, code, c, d, o, t, to);
-        if closed == inner || o is Broke {
+        if closed == inner || !(o is Normal) {
             assert(arrived(a, b, x, code, c, d, o, t, to));
         } else {
             let at = inner.code.len() as int;
@@ -3577,7 +3736,7 @@ pub(crate) closed spec fn looped(test: Expr, body: Block, g: Scope, n: nat) -> B
 // The loop once its breaks are patched.
 pub(crate) closed spec fn left_loop(test: Expr, body: Block, g: Scope, n: nat) -> Blocks {
     |x: Ctx, s: Store| match iterated(test, body, g, n, x, s) {
-        Some(out) => Some((Outcome::Normal, out.1)),
+        Some(out) => Some((loop_outcome(out.0), out.1)),
         None => None,
     }
 }
@@ -3659,8 +3818,8 @@ proof fn iterations(a: Gen, t: Gen, h: Gen, f: Gen, test: Expr, body: Block, n: 
         assert(halts(t, h, x, code, d, to));
         assert(store(t, x, d) == got.1);
         let e = choose |e: Snapshot| #[trigger] arrived(t, h, x, code, d, e, r.0, r.1, to);
-        join(x.l, code, c, d, e);
-        if r.0 is Broke {
+        prepend_arrival(t, h, x, code, c, d, e, r.0, r.1, to);
+        if !(r.0 is Normal) {
             assert(o == r.0 && out == r.1);
             assert(store(a, x, e) == store(t, x, e));
             assert(arrived(a, f, x, code, c, e, o, out, to));
@@ -3674,7 +3833,7 @@ proof fn iterations(a: Gen, t: Gen, h: Gen, f: Gen, test: Expr, body: Block, n: 
             assert(store(a, x, again) == next);
             iterations(a, t, h, f, test, body, (n - 1) as nat, x, code, again, o, out, to);
             let z = choose |z: Snapshot| #[trigger] arrived(a, f, x, code, again, z, o, out, to);
-            join(x.l, code, c, again, z);
+            prepend_arrival(a, f, x, code, c, again, z, o, out, to);
             assert(arrived(a, f, x, code, c, z, o, out, to));
         }
     }
@@ -3791,8 +3950,8 @@ pub(crate) closed spec fn opened(ends: Seq<usize>, i: int) -> bool {
 pub(crate) closed spec fn passed(a: Gen, b: Gen, bs: Seq<(Expr, Block)>, fallback: Block, i: int, x: Ctx,
                 code: Seq<u32>, c: Snapshot, to: int, bt: int, d: Snapshot, o: Outcome, t: Store) -> bool {
     let s = store(a, x, c);
-    &&& reaches(x.l, code, c, d) && d.0.len() == c.0.len()
-    &&& {
+    ||| o is Returned && arrived(a, b, x, code, c, d, o, t, bt)
+    ||| reaches(x.l, code, c, d) && d.0.len() == c.0.len() && {
         ||| o is Normal && d.3 == to && store(a, x, d) == t
         ||| o is Broke && a.exits.len() < b.exits.len() && d.3 == bt && store(a, x, d) == clip(t, a.top)
         ||| d.3 == b.code.len()
@@ -3909,7 +4068,8 @@ proof fn next_branch(a: Gen, g0: Gen, g1: Gen, g2: Gen, g3: Gen, g4: Gen, bs: Se
         assert(pending_ends(a, g0, before, x, code, c, to, bt));
         let d = choose |d: Snapshot| #[trigger] passed(a, g0, bs, fallback, i, x, code, c, to, bt, d, o, t);
         if (o is Normal && d.3 == to && store(a, x, d) == t)
-            || (o is Broke && a.exits.len() < g0.exits.len() && d.3 == bt && store(a, x, d) == clip(t, a.top)) {
+            || (o is Broke && a.exits.len() < g0.exits.len() && d.3 == bt && store(a, x, d) == clip(t, a.top))
+            || (o is Returned && arrived(a, g0, x, code, c, d, o, t, bt)) {
             assert(passed(a, g4, bs, fallback, i + 1, x, code, c, to, bt, d, o, t));
         } else {
             assert(d.3 == g0.code.len());
@@ -3969,8 +4129,8 @@ proof fn next_branch(a: Gen, g0: Gen, g1: Gen, g2: Gen, g3: Gen, g4: Gen, bs: Se
                 assert(halts(g1, g2, x, code, e, bt));
                 assert(store(g1, x, e) == out.1);
                 let f = choose |f: Snapshot| #[trigger] arrived(g1, g2, x, code, e, f, o, t, bt);
-                join(x.l, code, c, e, f);
-                if o is Broke {
+                prepend_arrival(g1, g2, x, code, c, e, f, o, t, bt);
+                if !(o is Normal) {
                     assert(store(a, x, f) == store(g1, x, f));
                     assert(passed(a, g4, bs, fallback, i + 1, x, code, c, to, bt, f, o, t));
                 } else if jumping {
@@ -4041,7 +4201,8 @@ proof fn last_branch(a: Gen, g: Gen, h: Gen, f: Gen, bs: Seq<(Expr, Block)>, fal
         let d = choose |d: Snapshot| #[trigger] passed(a, g, bs, fallback, bs.len() as int, x, code, c, to, bt, d, o, t);
         if o is Normal && d.3 == to && store(a, x, d) == t {
             assert(arrived(a, f, x, code, c, d, o, t, bt));
-        } else if o is Broke && a.exits.len() < g.exits.len() && d.3 == bt && store(a, x, d) == clip(t, a.top) {
+        } else if (o is Broke && a.exits.len() < g.exits.len() && d.3 == bt && store(a, x, d) == clip(t, a.top))
+            || (o is Returned && arrived(a, g, x, code, c, d, o, t, bt)) {
             assert(arrived(a, f, x, code, c, d, o, t, bt));
         } else if d.3 == g.code.len()
             && chosen(bs, fallback, a.scope, x, s)
@@ -4061,8 +4222,8 @@ proof fn last_branch(a: Gen, g: Gen, h: Gen, f: Gen, bs: Seq<(Expr, Block)>, fal
             assert(halts(g, h, x, code, d, bt));
             assert(store(g, x, d) == store(a, x, d));
             let e = choose |e: Snapshot| #[trigger] arrived(g, h, x, code, d, e, o, t, bt);
-            join(x.l, code, c, d, e);
-            if o is Broke {
+            prepend_arrival(g, h, x, code, c, d, e, o, t, bt);
+            if !(o is Normal) {
                 assert(store(a, x, e) == store(g, x, e));
             }
             assert(arrived(a, f, x, code, c, e, o, t, bt));
@@ -4099,7 +4260,7 @@ proof fn looped_out(a: Gen, w: Gen, f: Gen, b: Gen, test: Expr, body: Block)
 // A loop seen from behind it, where a break counts as running to the end.
 pub(crate) closed spec fn left(act: Blocks) -> Blocks {
     |x: Ctx, s: Store| match act(x, s) {
-        Some(out) => Some((Outcome::Normal, out.1)),
+        Some(out) => Some((loop_outcome(out.0), out.1)),
         None => None,
     }
 }
@@ -4148,18 +4309,20 @@ proof fn exited(a: Gen, w: Gen, f: Gen, b: Gen, act: Blocks)
             }
             assert(halts(a, w, x, code, c, end));
             let d = choose |d: Snapshot| #[trigger] arrived(a, w, x, code, c, d, o, t, end);
-            if o is Broke {
-                assert(clip(t, a.top).locals =~= t.locals);
-            }
-            assert(ended(f, x, code, c, d, t));
-            if b == f {
-                assert(arrived(a, b, x, code, c, d, Outcome::Normal, t, to));
+            if o is Returned {
+                assert(arrived(a, b, x, code, c, d, o, t, to));
             } else {
-                assert(code[end] == b.code[end]);
-                close_step(x.l, code, d);
-                let e: Snapshot = (d.0, d.1, d.2, d.3 + 1);
-                join(x.l, code, c, d, e);
-                assert(arrived(a, b, x, code, c, e, Outcome::Normal, t, to));
+                if o is Broke { assert(clip(t, a.top).locals =~= t.locals); }
+                assert(ended(f, x, code, c, d, t));
+                if b == f {
+                    assert(arrived(a, b, x, code, c, d, Outcome::Normal, t, to));
+                } else {
+                    assert(code[end] == b.code[end]);
+                    close_step(x.l, code, d);
+                    let e: Snapshot = (d.0, d.1, d.2, d.3 + 1);
+                    join(x.l, code, c, d, e);
+                    assert(arrived(a, b, x, code, c, e, Outcome::Normal, t, to));
+                }
             }
     }
 }
@@ -4175,7 +4338,7 @@ pub(crate) closed spec fn pass(body: Block, test: Expr, g: Scope, x: Ctx, s: Sto
     if declares_label(body@) { None } else {
         match stmt_run(body@, g, x, s) {
             None => None,
-            Some((h, o, t)) => if o is Broke { Some((Some(o), clip(t, s.locals.len() as int))) } else {
+            Some((h, o, t)) => if !(o is Normal) { Some((Some(o), clip(t, s.locals.len() as int))) } else {
                 match meaning(test, h)(x, t) {
                     None => None,
                     Some(out) => Some((if live(out.0) { Some(Outcome::Normal) } else { None },
@@ -4207,9 +4370,10 @@ pub(crate) closed spec fn turns(round: Pass, n: nat, s: Store) -> Option<(Outcom
     }
 }
 
-pub(crate) closed spec fn lasted(round: Pass, s: Store) -> Option<Store> {
+pub(crate) closed spec fn lasted(round: Pass, s: Store) -> Run {
     if exists|n: nat| #[trigger] turns(round, n, s).is_some() {
-        Some(turns(round, choose|n: nat| #[trigger] turns(round, n, s).is_some(), s).unwrap().1)
+        let (o, t) = turns(round, choose|n: nat| #[trigger] turns(round, n, s).is_some(), s).unwrap();
+        Some((loop_outcome(o), t))
     } else { None }
 }
 
@@ -4383,7 +4547,7 @@ proof fn repeat_iterations(a: Gen, h: Gen, r: Gen, w: Gen, test: Expr, body: Blo
     let (hs, oc, t) = stmt_run(body@, a.scope, x, s).unwrap();
     assert(stepped(a, h, x, code, c, to, (hs, oc, t)));
     let d = choose |d: Snapshot| #[trigger] arrived(a, h, x, code, c, d, oc, t, to);
-    if oc is Broke {
+    if !(oc is Normal) {
         assert(o == oc && out == clip(t, a.top));
         assert(clip(out, a.top).locals =~= out.locals);
         assert(store(a, x, d) == store(v, x, d));
@@ -4400,7 +4564,7 @@ proof fn repeat_iterations(a: Gen, h: Gen, r: Gen, w: Gen, test: Expr, body: Blo
             assert(halts(a, v, x, code, e, to));
             repeat_iterations(a, h, r, w, test, body, (n - 1) as nat, x, code, e, o, out, to);
             let z = choose |z: Snapshot| #[trigger] arrived(a, v, x, code, e, z, o, out, to);
-            join(x.l, code, c, e, z);
+            prepend_arrival(a, v, x, code, c, e, z, o, out, to);
             assert(arrived(a, v, x, code, c, z, o, out, to));
         }
     }
@@ -4513,15 +4677,16 @@ proof fn repeat_step(a: Gen, b: Gen, st: Stmt, body: Block, test: Expr)
         let s = store(a, x, c);
         assert(act(x, s) == stmt_step(st, a.scope, x, s));
         let round = passes(body, test, a.scope, x);
-        assert(stmt_step(st, a.scope, x, s) == kept(a.scope, normal(lasted(round, s))));
+        assert(stmt_step(st, a.scope, x, s) == kept(a.scope, lasted(round, s)));
         let n = choose |n: nat| #[trigger] turns(round, n, s).is_some();
-        let t = turns(round, n, s).unwrap().1;
-        assert(lasted(round, s) == Some(t));
+        let (raw, t) = turns(round, n, s).unwrap();
+        let o = loop_outcome(raw);
+        assert(lasted(round, s) == Some((o, t)));
         let after = left(turned(body, test, a.scope, n));
         assert(runs(a, b, after));
-        assert(after(x, s) == Some((Outcome::Normal, t)));
-        let d = choose |d: Snapshot| #[trigger] arrived(a, b, x, code, c, d, Outcome::Normal, t, to);
-        assert(arrived(a, b, x, code, c, d, Outcome::Normal, t, to));
+        assert(after(x, s) == Some((o, t)));
+        let d = choose |d: Snapshot| #[trigger] arrived(a, b, x, code, c, d, o, t, to);
+        assert(arrived(a, b, x, code, c, d, o, t, to));
     }
 }
 // A numeric for. The count of further passes and the step sit in the two
@@ -4538,7 +4703,7 @@ pub(crate) closed spec fn iterate(body: Block, h: Scope, x: Ctx, base: int, n: u
 {
     match block_run(body, h, x, t) {
         None => None,
-        Some((o, u)) => if o is Broke { Some((o, u)) }
+        Some((o, u)) => if !(o is Normal) { Some((o, u)) }
             else if !(u.locals.len() == base + 3 && u.locals[base] == Value::Int(n as i64)
                 && u.locals[base + 1] == Value::Int(step) && u.locals[base + 2] is Int) { None }
             else if n == 0 { Some((o, u)) }
@@ -4673,13 +4838,14 @@ proof fn counted_passes(a: Gen, v1: Gen, v2: Gen, v3: Gen, p: Gen, q: Gen, w: Ge
     let (oc, u) = block_run(body, p.scope, x, t).unwrap();
     assert(ran(p, q, x, code, c, to, oc, u));
     let d = choose |d: Snapshot| #[trigger] arrived(p, q, x, code, c, d, oc, u, to);
-    if oc is Broke {
+    if !(oc is Normal) {
         assert(o == oc && out == u);
         assert(store(a, x, d).locals =~= store(p, x, d).locals.take(base));
         assert(clip(clip(u, p.top), base).locals =~= clip(u, base).locals);
         assert(store(v, x, d) == store(a, x, d));
         assert(clip(clip(out, base), base).locals =~= clip(out, base).locals);
-        assert(store(a, x, d) == clip(clip(out, base), base));
+        if oc is Broke { assert(store(a, x, d) == clip(clip(out, base), base)); }
+        else { assert(d.0.take(a.top) =~= clip(clip(out, base), base).locals); }
         assert(arrived(a, v, x, code, c, d, o, clip(out, base), to));
     } else {
         assert(u.locals.len() == base + 3);
@@ -4730,8 +4896,7 @@ proof fn counted_passes(a: Gen, v1: Gen, v2: Gen, v3: Gen, p: Gen, q: Gen, w: Ge
             counted_passes(a, v1, v2, v3, p, q, w, name, first, last, step, body, x, code, e, (n - 1) as u64, k,
                 o, out, to);
             let z = choose |z: Snapshot| #[trigger] arrived(a, v, x, code, e, z, o, clip(out, base), to);
-            join(x.l, code, c, e, z);
-            assert(store(a, x, z) == store(a, x, z));
+            prepend_arrival(a, v, x, code, c, e, z, o, clip(out, base), to);
             assert(arrived(a, v, x, code, c, z, o, clip(out, base), to));
         }
     }
@@ -4866,7 +5031,7 @@ proof fn counted_runs(a: Gen, v1: Gen, v2: Gen, v3: Gen, p: Gen, q: Gen, w: Gen,
                 counted_passes(a, v1, v2, v3, p, q, w, name, first, last, step, body, x, code, e, n, k->Int_0,
                     ol, u, to);
                 let z = choose |z: Snapshot| #[trigger] arrived(a, v, x, code, e, z, ol, clip(u, a.top), to);
-                join(x.l, code, c, e, z);
+                prepend_arrival(a, v, x, code, c, e, z, o, out, to);
                 assert(arrived(a, v, x, code, c, z, o, out, to));
             },
         }

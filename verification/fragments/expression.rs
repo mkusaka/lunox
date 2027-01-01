@@ -544,7 +544,7 @@ pub(crate) closed spec fn all_answer(l: Layout, args: Seq<Value>, h: Heap) -> Op
 pub(crate) closed spec fn call_limit(l: Layout, d: Snapshot, code: Seq<u32>, top: Option<int>) -> Option<int> {
     let w = code[d.3];
     let a = a_of(w);
-    if !(0 <= d.3 < code.len() && tag(w) == 68 && l.regs.len() <= d.0.len()) { None }
+    if !(0 <= d.3 < code.len() && (tag(w) == 68 || tag(w) == 69) && l.regs.len() <= d.0.len()) { None }
     else {
         let end = if top.is_some() { top.unwrap() } else { a + b_of(w) };
         if (b_of(w) == 0) == top.is_some() && a < end <= l.regs.len()
@@ -555,7 +555,7 @@ pub(crate) closed spec fn call_limit(l: Layout, d: Snapshot, code: Seq<u32>, top
 pub(crate) closed spec fn open_step(l: Layout, d: Snapshot, code: Seq<u32>, top: Option<int>) -> Option<(Snapshot, int)> {
     let w = code[d.3];
     let a = a_of(w);
-    if c_of(w) != 0 { None } else {
+    if tag(w) != 68 || c_of(w) != 0 { None } else {
         match call_limit(l, d, code, top) {
             Some(end) => match all_answer(l, d.0.subrange(a, end), heap(l, d)) {
                 Some((vs, h)) => {
@@ -576,7 +576,7 @@ pub(crate) closed spec fn close_open(l: Layout, d: Snapshot, code: Seq<u32>, top
     let a = a_of(w);
     let count = c_of(w) - 1;
     let n = l.regs.len();
-    if !(0 <= count && a + count <= n) { None } else {
+    if !(tag(w) == 68 && 0 <= count && a + count <= n) { None } else {
         match call_limit(l, d, code, Some(top)) {
             Some(end) => match ask(Request::Call(count), d.0.subrange(a, end), heap(l, d)) {
                 Some((vs, h)) => {
@@ -615,6 +615,45 @@ pub(crate) closed spec fn drain_calls(l: Layout, d: Snapshot, code: Seq<u32>, to
             None => if let Some(hi) = top { close_open(l, d, code, hi) } else { None },
         }
     }
+}
+
+// Logical return values before any cleanup. The frame layout already
+// uses logical register indices (including a vararg frame's adjustment).
+pub(crate) closed spec fn return_at(l: Layout, d: Snapshot, code: Seq<u32>, top: Option<int>) -> Option<(Seq<Value>, Heap)> {
+    let w = code[d.3];
+    let a = a_of(w);
+    let n = l.regs.len();
+    let h = heap(l, d);
+    if !(0 <= d.3 < code.len() && n <= d.0.len()) { None }
+    else if tag(w) == 69 {
+        match call_limit(l, d, code, top) {
+            Some(end) => all_answer(l, d.0.subrange(a, end), h),
+            None => None,
+        }
+    } else if tag(w) == 71 && top.is_none() { Some((Seq::empty(), h)) }
+    else if tag(w) == 72 && a < n && top.is_none() { Some((seq![d.0[a]], h)) }
+    else if tag(w) == 70 && (b_of(w) == 0) == top.is_some() {
+        let end = if top.is_some() { top.unwrap() } else { a + b_of(w) - 1 };
+        if a <= end <= n { Some((d.0.subrange(a, end), h)) } else { None }
+    } else { None }
+}
+
+pub(crate) closed spec fn return_trace(l: Layout, code: Seq<u32>, c: Snapshot, d: Snapshot, values: Seq<Value>, h: Heap) -> bool {
+    exists |first: Snapshot, top: Option<int>, n: nat| #![trigger open_run(l, first, code, None, n), return_at(l, d, code, top)]
+        reaches(l, code, c, first) && open_run(l, first, code, None, n) == Some((d, top))
+            && return_at(l, d, code, top) == Some((values, h))
+}
+
+proof fn return_prepend(l: Layout, code: Seq<u32>, c: Snapshot, prev: Snapshot, d: Snapshot, values: Seq<Value>, h: Heap)
+    requires reaches(l, code, c, prev), return_trace(l, code, prev, d, values, h),
+    ensures return_trace(l, code, c, d, values, h),
+{
+    let (first, top, n) = choose |first: Snapshot, top: Option<int>, n: nat|
+        #![trigger open_run(l, first, code, None, n), return_at(l, d, code, top)]
+        reaches(l, code, prev, first) && open_run(l, first, code, None, n) == Some((d, top))
+            && return_at(l, d, code, top) == Some((values, h));
+    join(l, code, c, prev, first);
+    assert(open_run(l, first, code, None, n) == Some((d, top)));
 }
 
 pub(crate) closed spec fn drained(l: Layout, d: Snapshot, code: Seq<u32>) -> Option<Snapshot> {
