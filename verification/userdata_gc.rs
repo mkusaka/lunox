@@ -1397,7 +1397,10 @@ verus! {
 // END userdata_retire
 
 // BEGIN userdata_delivery
+// fn host_dispose_swept(&mut self) -> Result<()> {
+//     let peer = self.peer.as_mut().ok_or("no host")?;
 //     for handle in peer.disposed.drain(..) {
+//         peer.patterns.remove(&handle);
 //         #[cfg(target_os = "linux")]
 //         peer.files.remove(&handle);
 //         #[cfg(target_os = "linux")]
@@ -1405,6 +1408,7 @@ verus! {
 //         peer.streams.remove(&handle);
 //         send(Reply::Dispose, handle, &[])?;
 //     }
+//     Ok(())
 // }
 // END userdata_delivery
 

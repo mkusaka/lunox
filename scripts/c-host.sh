@@ -72,6 +72,10 @@ for name in compare extra threads streams loader_matrix boundaries; do
     fi
     diff -u "$out/$name.expected" "$out/$name.actual"
     if [[ $name == loader_matrix ]]; then
+        for exe in reference candidate; do
+            timeout 15 "$out/$exe" guest-retry-gc >"$out/guest-retry-gc.$exe"
+        done
+        diff -u "$out/guest-retry-gc.reference" "$out/guest-retry-gc.candidate"
         tail -n 1 "$out/$name.actual"
     else
         cat "$out/$name.actual"

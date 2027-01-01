@@ -148,6 +148,14 @@ The loader matrix checks the 48-byte reservation and retry against Lua
 5.5.1. A permanent refusal returns nil and `not enough memory` before the
 next reader call. The constant-cache table header and later scanner growth
 still lack matching reservations.
+The loader matrix also checks emergency reclamation on the guest text
+parser's main `_ENV` descriptor shrink from 64 to 16 bytes. With automatic
+GC stopped, the EOF reader drops an unfinalizable userdata. Both Lua
+5.5.1 and Lunox free it between the first refusal and the retry, for a
+successful retry and a second refusal. The worker delivers swept userdata
+disposals before retrying. Other guest parser reservations still retry
+locally, and allocator effects from other reclaimed objects during the
+descriptor shrink remain subject to the ordinary release boundary.
 A return hook that observes the `debug.sethook` call installing it sees
 one temporary table there, where Lua shows the arguments and two tables.
 In the C host, a C function called from Lua code keeps its arguments

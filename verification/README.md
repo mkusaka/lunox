@@ -5013,7 +5013,10 @@ original base and size to its allocator exactly once. This assumes
 one live record per handle, correct sweep eligibility after
 finalization and resurrection, and successful delivery of the
 release message. It does not verify allocator internals or recovery
-from an interrupted connection.
+from an interrupted connection. The guest parser descriptor shrink
+also invokes the delivery code after an emergency sweep and before its
+second allocator acknowledgement. The loader matrix checks that path
+against the pinned reference.
 
 The table checkpoint shares the userdata gate. The default client
 receives a negative table identity only when a step is due, installs

@@ -1291,10 +1291,25 @@ impl Lua {
             .identities
             .get(&super::gc::Object::Function(closure))
             .ok_or("missing parser closure")?;
-        if !Self::host_reserve(Reply::ParserUpvalues, wire, &[u8::from(finish)])? {
-            return self.host_quota_error();
+        let payload = [u8::from(finish)];
+        if Self::host_reserve(Reply::ParserUpvalues, wire, &payload)? {
+            return Ok(());
         }
-        Ok(())
+        if finish {
+            if self.finalizing() {
+                self.interrupt_finalizers();
+            } else {
+                // The guest load still roots the prototype and scanner
+                // anchor. The client has acknowledged the failed resize
+                // and can consume disposal replies before trying again.
+                self.emergency_collection();
+                self.host_dispose_swept()?;
+            }
+            if Self::host_reserve(Reply::ParserUpvalues, wire, &payload)? {
+                return Ok(());
+            }
+        }
+        self.host_quota_error()
     }
 
     // Opening the main text function anchors its constant cache before
@@ -1950,18 +1965,25 @@ impl Lua {
             for id in peer.released_identities.drain(..) {
                 send(Reply::ReleaseIdentity, id, &[])?;
             }
-            for handle in peer.disposed.drain(..) {
-                #[cfg(target_os = "linux")]
-                peer.files.remove(&handle);
-                #[cfg(target_os = "linux")]
-                peer.caller_userdata.remove(&handle);
-                peer.streams.remove(&handle);
-                send(Reply::Dispose, handle, &[])?;
-            }
+            self.host_dispose_swept()?;
         }
         let output = self.take_output();
         if !output.is_empty() {
             send(Reply::Output, 0, &output)?
+        }
+        Ok(())
+    }
+
+    fn host_dispose_swept(&mut self) -> Result<()> {
+        let peer = self.peer.as_mut().ok_or("no host")?;
+        for handle in peer.disposed.drain(..) {
+            peer.patterns.remove(&handle);
+            #[cfg(target_os = "linux")]
+            peer.files.remove(&handle);
+            #[cfg(target_os = "linux")]
+            peer.caller_userdata.remove(&handle);
+            peer.streams.remove(&handle);
+            send(Reply::Dispose, handle, &[])?;
         }
         Ok(())
     }

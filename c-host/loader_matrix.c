@@ -64,12 +64,13 @@ static int reset_loader(lua_State *L) {
 typedef struct {
     char binary[512];
     size_t length;
-    void *anchor_node, *grown_anchor, *upvalues;
+    void *anchor_node, *grown_anchor, *upvalues, *retry_garbage;
     int live, reads, anchor_attempts, refusals, protos, main_closure, phase;
     int binary_mode, enabled, seed_anchor, code_quota, code_attempts;
     int growth_quota, growth_attempts;
     int child_quota, child_attempts;
     int upvalue_quota, upvalue_attempts;
+    int track_retry_gc, capture_garbage, freed_before_retry;
     size_t source_bytes;
     int source_attempts;
 } ParserQuota;
@@ -81,6 +82,7 @@ static void *parser_alloc(void *ud, void *ptr, size_t old, size_t size) {
         if (ptr == probe->anchor_node) probe->anchor_node = NULL;
         if (ptr == probe->grown_anchor) probe->grown_anchor = NULL;
         if (ptr == probe->upvalues) probe->upvalues = NULL;
+        if (ptr == probe->retry_garbage) probe->retry_garbage = NULL;
         free(ptr);
         return NULL;
     }
@@ -91,7 +93,12 @@ static void *parser_alloc(void *ud, void *ptr, size_t old, size_t size) {
                : ptr == probe->upvalues);
     if (upvalues && !fresh) {
         assert(old == 64 && size == 16 && probe->reads == 3);
-        if (++probe->upvalue_attempts <= probe->refusals) return NULL;
+        ++probe->upvalue_attempts;
+        if (probe->track_retry_gc && probe->upvalue_attempts == 1)
+            assert(probe->retry_garbage);
+        if (probe->track_retry_gc && probe->upvalue_attempts == 2)
+            probe->freed_before_retry = probe->retry_garbage == NULL;
+        if (probe->upvalue_attempts <= probe->refusals) return NULL;
     }
     if (probe->enabled && fresh) {
         if (old == LUA_TFUNCTION && !probe->main_closure) {
@@ -131,6 +138,10 @@ static void *parser_alloc(void *ud, void *ptr, size_t old, size_t size) {
     }
     void *next = realloc(ptr, size);
     if (next && fresh) ++probe->live;
+    if (next && fresh && probe->capture_garbage && old == LUA_TUSERDATA) {
+        assert(!probe->retry_garbage);
+        probe->retry_garbage = next;
+    }
     if (anchor_node) probe->anchor_node = next;
     if (grown_anchor) probe->grown_anchor = next;
     if (upvalues) probe->upvalues = next;
@@ -196,18 +207,28 @@ static int guest_parser_quota_reader(lua_State *L) {
     ParserQuota *probe = lua_touserdata(L, lua_upvalueindex(1));
     size_t len = 0;
     const char *chunk = read_parser_quota(L, probe, &len);
-    if (!chunk) return 0;
+    if (!chunk) {
+        if (probe->track_retry_gc) {
+            probe->capture_garbage = 1;
+            lua_newuserdatauv(L, 57, 0);
+            probe->capture_garbage = 0;
+            assert(probe->retry_garbage);
+            lua_pop(L, 1);
+        }
+        return 0;
+    }
     lua_pushlstring(L, chunk, len);
     return 1;
 }
 
-static void guest_parser_quota(void) {
-    for (int mode = 0; mode < 5; ++mode) {
+static void guest_parser_quota(int track_retry_gc) {
+    for (int mode = track_retry_gc ? 4 : 0; mode < 5; ++mode) {
         int binary = mode == 1, growth = mode == 2, child = mode == 3, upvalues = mode == 4;
         for (int refusals = 0; refusals <= 2; ++refusals) {
             ParserQuota probe = {
                 .binary_mode = binary, .refusals = refusals, .growth_quota = growth,
-                .child_quota = child, .upvalue_quota = upvalues
+                .child_quota = child, .upvalue_quota = upvalues,
+                .track_retry_gc = track_retry_gc
             };
             lua_State *L = lua_newstate(parser_alloc, &probe, 42);
             assert(L);
@@ -226,6 +247,11 @@ static void guest_parser_quota(void) {
             probe.enabled = 1;
             assert(lua_pcall(L, 2, 2, 0) == LUA_OK);
             probe.enabled = 0;
+            if (track_retry_gc && refusals) {
+                assert(probe.freed_before_retry);
+                printf("descriptor refusals %d, garbage freed before retry %d\n",
+                       refusals, probe.freed_before_retry);
+            }
             if (refusals == 2) {
                 assert(lua_isnil(L, 1) && probe.protos == growth + 2 * child + upvalues);
                 assert(probe.reads == (upvalues ? 3 : 1));
@@ -453,12 +479,17 @@ static void binary_anchor_array_quota(int streamed, const char *mode) {
     }
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "guest-retry-gc")) {
+        guest_parser_quota(1);
+        return 0;
+    }
+    assert(argc == 1);
     parser_anchor_quota();
     parser_source_quota();
     parser_initial_code_quota();
     parser_child_quota();
-    guest_parser_quota();
+    guest_parser_quota(0);
     binary_anchor_array_quota(1, "b");
     binary_anchor_array_quota(1, "B");
     binary_anchor_array_quota(0, "b");

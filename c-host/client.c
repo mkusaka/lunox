@@ -386,7 +386,9 @@ static int resize_parser_upvalues(lua_State *L,int64_t id,unsigned char finish) 
     if (finish>1 || old.bytes!=(finish ? INITIAL_UPVALUE_BYTES : 0)) abort();
     size_t bytes=finish ? MAIN_UPVALUE_BYTES : INITIAL_UPVALUE_BYTES;
     void *data=client_resize(L,old.data,old.bytes,bytes);
-    if (!data) data=client_resize(L,old.data,old.bytes,bytes);
+    /* The worker collects between attempts at the completed parser's
+     * shrink. The initial allocation still retries during this reply. */
+    if (!data && !finish) data=client_resize(L,old.data,old.bytes,bytes);
     if (!data) return 0;
     main->upvalues=(Capacity){data,bytes};
     return 1;
