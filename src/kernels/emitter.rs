@@ -7,11 +7,12 @@ use super::*;
 #[cfg(not(verus_keep_ghost))]
 use crate::{
     chunk::Constant,
-    codegen::{Generator, Literal, Result, failure, small_float},
+    codegen::{Generator, Literal, Result, failure},
     compiler::Expr,
     kernels::{
         branch::{boolean_words, jump_word},
         constants::constant_words,
+        float::small_float,
         loop_words::bx_word,
         lowering::{Immediate, emit_immediate, emit_register, local_slot},
         operands::frame_size,
@@ -54,6 +55,9 @@ const _: () = assert!(
         && Op::Jmp as u8 == 56
         && Op::Test as u8 == 66
         && Op::Testset as u8 == 67
+        && Op::Closure as u8 == 79
+        && Op::Errnnil as u8 == 82
+        && Op::Varargprep as u8 == 83
 );
 
 // Pools up to this size are searched, larger ones use a hash index.
@@ -135,7 +139,9 @@ pub(crate) fn same_literal(left: &Constant, right: &Constant) -> bool {
     ensures match (*value, out) {
         (Constant::Int(n), Some((op, biased))) => op is Loadi && biased == n + 65535,
         (Constant::Int(n), None) => !(-65535 <= n <= 65536),
-        (Constant::Float(_), Some((op, biased))) => op is Loadf && biased <= 131071,
+        (Constant::Float(n), Some((op, biased))) => op is Loadf && biased <= 131071
+            && immediate_float(n.to_bits_spec()) == Some((biased-65535) as i64),
+        (Constant::Float(n), None) => immediate_float(n.to_bits_spec()).is_none(),
         (_, None) => true,
         _ => false,
     },
@@ -182,6 +188,8 @@ impl Generator<'_> {
         requires sane(old(self)@),
         ensures pushed(old(self)@, final(self)@, word),
             final(self)@ == (Gen { code: old(self)@.code.push(word), ..old(self)@ }),
+            final(self).proto.protos@ == old(self).proto.protos@,
+            final(self).inside_closing_scope == old(self).inside_closing_scope,
     ))]
     pub(crate) fn push(&mut self, word: u32) {
         self.proto.code.push(word);
@@ -192,6 +200,7 @@ impl Generator<'_> {
         ensures
             out.is_ok() ==> emitted(old(self)@, final(self)@, op.number(), a as int, b as int, c as int, false),
             final(self)@.constants == old(self)@.constants,
+            final(self).inside_closing_scope == old(self).inside_closing_scope,
     ))]
     pub(crate) fn emit(&mut self, op: Op, a: usize, b: usize, c: usize) -> Result<()> {
         self.emit_k(op, a, b, c, false)
@@ -202,6 +211,7 @@ impl Generator<'_> {
         ensures
             out.is_ok() ==> emitted(old(self)@, final(self)@, op.number(), a as int, b as int, c as int, k),
             final(self)@.constants == old(self)@.constants,
+            final(self).inside_closing_scope == old(self).inside_closing_scope,
     ))]
     pub(crate) fn emit_k(&mut self, op: Op, a: usize, b: usize, c: usize, k: bool) -> Result<()> {
         self.push(Instruction::abc_op(op, byte(a)?, byte(b)?, byte(c)?, k).0);
@@ -210,10 +220,11 @@ impl Generator<'_> {
 
     #[cfg_attr(verus_keep_ghost, verus_spec(out =>
         requires sane(old(self)@),
-        ensures out.is_ok() ==> ({
-            let w = final(self)@.code.last();
-            pushed(old(self)@, final(self)@, w) && tag(w) == op.number() && a_of(w) == dest && bx_of(w) == index
-        }),
+        ensures final(self).proto.protos@ == old(self).proto.protos@,
+            out.is_ok() ==> ({
+                let w = final(self)@.code.last();
+                pushed(old(self)@, final(self)@, w) && tag(w) == op.number() && a_of(w) == dest && bx_of(w) == index
+            }),
     ))]
     pub(crate) fn emit_bx(&mut self, op: Op, dest: usize, index: usize) -> Result<()> {
         self.push(bx(op, dest, index)?);

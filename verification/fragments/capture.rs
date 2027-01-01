@@ -100,6 +100,11 @@ pub(super) closed spec fn writes(cells:Seq<Value>,id:usize,w:u32) -> Seq<Value> 
     cells.update(crate::a_of(w),Value::Closure(id,crate::bx_of(w) as usize))
 }
 
+pub(super) proof fn closure_write(cells:Seq<Value>,id:usize,w:u32)
+    ensures writes(cells,id,w)==cells.update(crate::a_of(w),Value::Closure(id,crate::bx_of(w) as usize)),
+{
+}
+
 pub(super) fn create(l:&Layout,s:&mut super::State,w:u32) -> (refs:Vec<usize>)
     requires admitted(l,old(s).cells@,old(s).log@,old(s).next,w),
     ensures

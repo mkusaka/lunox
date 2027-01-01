@@ -1249,6 +1249,27 @@ pub(crate) closed spec fn scoped(a: Gen, b: Gen, names: Seq<String>) -> bool {
         && b.scope.locals[n + i].1 == a.top + i
 }
 
+pub(crate) closed spec fn close_declaration(a:Gen,b:Gen,names:Seq<String>,values:Seq<Expr>,i:int) -> bool {
+    0<=i<names.len() && exists |mid:Gen| #[trigger] scoped(a,mid,names)
+        && performs(a,mid,declaration(names,values,a.scope))
+        && emitted(mid,b,55,a.top+i,0,0,false)
+}
+
+proof fn declared_close(a:Gen,mid:Gen,b:Gen,names:Seq<String>,values:Seq<Expr>,i:int)
+    requires 0<=i<names.len(), scoped(a,mid,names), performs(a,mid,declaration(names,values,a.scope)),
+        emitted(mid,b,55,a.top+i,0,0,false),
+    ensures close_declaration(a,b,names,values,i),
+{
+}
+
+// The no-registration arm of TBC: nil and false leave the frame alone.
+proof fn tbc_inactive(a:Gen,b:Gen,base:int,regs:Seq<Value>,pool:Seq<Value>)
+    requires emitted(a,b,55,base,0,0,false), 0<=base<regs.len(), !live(regs[base]),
+    ensures crate::trace(b.code,pool,regs,a.code.len() as int,1)==Some((regs,b.code.len() as int)),
+{
+    reveal_with_fuel(crate::trace,2);
+}
+
 pub(crate) closed spec fn declared(a: Gen, b: Gen, names: Seq<String>) -> bool {
     scoped(a, b, names) && b == (Gen { scope: b.scope, top: b.top, ..a })
 }
@@ -4576,4 +4597,13 @@ proof fn counted_step(a: Gen, b: Gen, st: Stmt, name: String, first: Expr, last:
 
 #[path = "../../src/kernels/statement.rs"]
 mod kernels;
-pub(crate) use kernels::{call, concat};
+pub(crate) use kernels::{call, concat, store_field};
+
+verus! {
+pub(crate) proof fn constructor_places(t:usize,k:usize)
+    ensures field_of(Op::Settable,t,k)==Some(Place::Index(t,k)),
+        field_of(Op::Seti,t,k)==Some(Place::Integer(t,k)),
+        field_of(Op::Setfield,t,k)==Some(Place::Field(t,k)),
+{
+}
+}

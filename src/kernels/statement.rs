@@ -849,6 +849,8 @@ fn assign_places(
         && entered(old(g)@, final(g)@) && housed(old(g)@, final(g)@)
         && final(g)@.exits == old(g)@.exits
         && performs(old(g)@, final(g)@, declaration(names@, exprs@, old(g)@.scope)),
+        out.is_ok() && close.is_some() ==> final(g).inside_closing_scope
+            && close_declaration(old(g)@, final(g)@, names@, exprs@, close.unwrap() as int),
 ))]
 pub(crate) fn local_declaration(
     g: &mut Generator<'_>,
@@ -890,7 +892,11 @@ pub(crate) fn local_declaration(
             return failure("invalid to-be-closed local index");
         }
         g.inside_closing_scope = true;
+        #[cfg(verus_keep_ghost)]
+        proof_decl! { let ghost bound = g@; }
         g.emit(Op::Tbc, base + index, 0, 0)?;
+        #[cfg(verus_keep_ghost)]
+        proof! { declared_close(start,bound,g@,names@,exprs@,index as int); }
     }
     Ok(())
 }
@@ -1163,7 +1169,7 @@ pub(crate) fn scope(g: &mut Generator<'_>, body: &Block) -> Result<()> {
 // such a state satisfies the invariant every operation assumes.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     ensures out@.len() == params@.len(),
-        forall |j: int| 0 <= j < out@.len() ==> #[trigger] out@[j].1 == j,
+        forall |j: int| 0 <= j < out@.len() ==> (#[trigger] out@[j]).1 == j && out@[j].0@ == params@[j]@,
         forall |g: Gen| made(g, out@, params@.len() as int) ==> #[trigger] sane(g),
 ))]
 pub(crate) fn parameter_slots(params: &[String]) -> Vec<(String, usize)> {
@@ -1171,12 +1177,21 @@ pub(crate) fn parameter_slots(params: &[String]) -> Vec<(String, usize)> {
     let mut i = 0;
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant i <= params.len(), locals@.len() == i,
-            forall |j: int| 0 <= j < i ==> #[trigger] locals@[j].1 == j,
+            forall |j: int| 0 <= j < i ==> (#[trigger] locals@[j]).1 == j && locals@[j].0@ == params@[j]@,
         decreases params.len() - i,
     ))]
     while i < params.len() {
         locals.push((params[i].clone(), i));
         i += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert forall |j: int| 0 <= j < locals@.len() implies (#[trigger] locals@[j]).1 == j
+            && locals@[j].0@ == params@[j]@ by {
+            assert(j < i);
+            assert(locals@[j].1 == j);
+            assert(locals@[j].0@ == params@[j]@);
+        }
     }
     locals
 }

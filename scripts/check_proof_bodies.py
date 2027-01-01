@@ -904,7 +904,8 @@ def check(module, model, name):
         if ("".join(rust.split()).count(check) != 1
                 or emitter.count("constPF_VAHID:u8=1;") != 1
                 or emitter.count("crate::validate::vararg_adjustment(self.proto.flags,self.proto.num_params)") != 1
-                or emitter.count("self.emit_k(Op::Return,base,count,self.return_adjustment(),true)") != 1
+                or emitter.count("child.emit_implicit_return(child.return_adjustment())?;") != 1
+                or emitter.count("generator.emit_implicit_return(generator.return_adjustment())?;") != 1
                 or kernel.count("letadjustment=g.return_adjustment();") != 2
                 or kernel.count("emit_call(g,&exprs[0],base,argc,adjustment,true)") != 1):
             raise ValueError("review return and tail-call frame adjustment")
@@ -2066,7 +2067,8 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
             (codegen, "(!children.is_empty()).then(|| std::rc::Rc::new(children))"),
             (codegen, "self.children.as_deref().map_or(&[], Vec::as_slice)"),
             (codegen, ".map(|child| Self::decoded(child, owners))"),
-            (codegen, "self.proto.protos.push(lowered.proto);"),
+            (codegen, "self.install_child(lowered.proto, dest)"),
+            ((ROOT / "src/kernels/closure_lowering.rs").read_text(encoding="utf8"), "self.proto.protos.push(child);"),
             (codegen, "let mut origin = Origin::source(info, self.children);"),
             (codegen, "origin.bind_identifiers(&mut self.proto, &ids.names);"),
             (bytevm, "let origin = crate::codegen::Origin::decoded(&proto, names);"),
@@ -5555,8 +5557,11 @@ impl ProtectedHandler {
     if name == "constant_words":
         emitter = "".join(rust.split())
         chunk = "".join((ROOT / "src/chunk.rs").read_text().split())
+        table = "".join((ROOT / "src/kernels/table_lowering.rs").read_text().split())
         if (chunk.count("constMAX_SHORT_STRING:usize=40;") != 1
-                or emitter.count("immediate_key(key).map(|i|(Op::Seti,usize::from(i)))") != 1
+                or table.count("letindex=immediate_key(source)?;") != 1
+                or table.count("Some((Op::Seti,usize::from(index)))") != 1
+                or emitter.count("self.constructor_field(dest,key,value,next)?;") != 1
                 or emitter.count("letcheck=ifmatches!(place,Place::Index(..)){") != 1
                 or emitter.count("global(self,&names[i],&mutscratch)?.0") != 1
                 or emitter.count("read(self,temp,check)?;") != 1):
@@ -8521,7 +8526,7 @@ fn primitive_math_with_mul(
         use crate::Value::{Float, Int};
         match result {
             Int(_) => Some(result),
-            Float(n) if n != 0.0 && !n.is_nan() => Some(result),
+            Float(n) if crate::kernels::float::foldable_float(n) => Some(result),
             _ => None,
         }
     }"""
@@ -8535,8 +8540,9 @@ fn primitive_math_with_mul(
     if (dispatch.count(comparison_upvalue) != 1
             or dispatch.count("Opcode::Move => r.write(a, r.read(b)?)?,") != 1):
         raise ValueError("review source comparison selection")
-    logical_return_emit = """    fn return_values(&mut self, base: usize, count: usize) -> Result<()> {
-        self.emit_k(Op::Return, base, count, self.return_adjustment(), true)
+    closure_lowering = (ROOT / "src/kernels/closure_lowering.rs").read_text(encoding="utf8")
+    logical_return_emit = """    pub(crate) fn emit_implicit_return(&mut self, adjustment: usize) -> Result<()> {
+        self.emit_k(Op::Return, self.top, 1, adjustment, true)
     }"""
     ops = (ROOT / "src/ops.rs").read_text(encoding="utf8")
     truth_body = """pub fn truth(v: &Value) -> bool {
@@ -8546,7 +8552,8 @@ fn primitive_math_with_mul(
             let value = r.read(a)?;
             return Ok(Some(Step::End(ByteExit::Return(vec![value]))));
         }"""
-    if (codegen.count(logical_return_emit) != 1
+    if (closure_lowering.count(logical_return_emit) != 1
+            or codegen.count(".emit_implicit_return(") != 2
             or ops.count(truth_body) != 1 or dispatch.count(fixed_return) != 1):
         raise ValueError("review logical source selection and single-result return")
     if ops.count('("not", v) => Ok(Bool(!truth(&v)))') != 1:

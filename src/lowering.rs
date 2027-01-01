@@ -14,7 +14,7 @@ pub(super) use crate::kernels::{
 mod tests {
     use super::*;
     use crate::kernels::branch::{
-        compare_pool, compare_small, comparison_order, relation, thread_word,
+        compare_pool, compare_small, comparison_order, relation, thread_jumps, thread_word,
     };
     use crate::kernels::lowering::{immediate, indexed_event, indexed_pair};
     use crate::opcode::Instruction;
@@ -33,6 +33,14 @@ mod tests {
         assert_eq!(thread_word(&cycle, 0), Ok(next));
         assert_eq!(thread_word(&[next], 0), Err("jump out of range"));
         assert_eq!(thread_word(&[next, 85], 0), Err("invalid opcode"));
+
+        assert_eq!(thread_jumps(&mut code), Ok(()));
+        assert_eq!(code[0], jump_word(0, 100).unwrap());
+        assert_eq!(code[1], jump_word(1, 101).unwrap());
+        assert_eq!(code[101], stop);
+        let mut cyclic = cycle;
+        assert_eq!(thread_jumps(&mut cyclic), Ok(()));
+        assert_eq!(cyclic, cycle);
     }
 
     #[test]

@@ -3,20 +3,23 @@
 use crate::chunk::{Constant, MAX_SHORT_STRING, Proto, Upvalue};
 use crate::compiler::{Block, Expr, FunctionLines, Stmt};
 use crate::kernels::assignment::Place;
-use crate::kernels::branch::thread_word;
-use crate::kernels::emitter::{bx, byte, jump};
+use crate::kernels::branch::thread_jumps;
+use crate::kernels::closure_lowering::child_vararg_flags;
+use crate::kernels::emitter::{byte, jump};
 use crate::kernels::environment::child_environment;
-use crate::kernels::expression::{
-    expression, fallthrough_operand, global, immediate_key, operand, read,
-};
+use crate::kernels::expression::{expression, global, read};
+#[cfg(any(test, kani))]
 use crate::kernels::operands::short_constant;
 use crate::kernels::sequence::{captures_stack, has_closer, specialize_code};
 use crate::kernels::statement::{
     adjust, call, generic_loop, local_declaration, parameter_slots, return_statement, statements,
-    store, store_field,
+    store,
 };
+use crate::kernels::table_lowering::constructor_shape;
 use crate::kernels::upvalues::{child_upvalue, resolve_parent};
-use crate::opcode::{Instruction, Opcode as Op};
+#[cfg(any(test, kani))]
+use crate::opcode::Instruction;
+use crate::opcode::Opcode as Op;
 use std::collections::HashSet;
 
 #[path = "lowering.rs"]
@@ -33,17 +36,25 @@ pub(crate) fn failure<T>(message: &str) -> Result<T> {
     Err(message.into())
 }
 
-// The integer that a float operand of an instruction encodes.
-pub(crate) fn small_float(n: f64, low: i32, high: i32) -> Option<i64> {
-    ((f64::from(low)..=f64::from(high)).contains(&n) && n.fract() == 0.0).then_some(n as i64)
-}
-
 pub(crate) fn folded_number(expr: &Expr) -> Option<Constant> {
     match expr.numeric_constant()? {
         crate::Value::Int(i) => Some(Constant::Int(i)),
         crate::Value::Float(f) => Some(Constant::Float(f)),
         _ => None,
     }
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn integral_float_matches_cast() {
+    use crate::kernels::float::{foldable_float, small_float};
+
+    let n = f64::from_bits(kani::any());
+    let (low, high): (i32, i32) = kani::any();
+    let expected =
+        ((f64::from(low)..=f64::from(high)).contains(&n) && n.fract() == 0.0).then_some(n as i64);
+    assert_eq!(small_float(n, low, high), expected);
+    assert_eq!(foldable_float(n), n != 0.0 && !n.is_nan());
 }
 
 fn constructor_hints(hash: usize, array: usize, open: bool) -> Option<(usize, usize)> {
@@ -385,10 +396,6 @@ impl Generator<'_> {
         crate::validate::vararg_adjustment(self.proto.flags, self.proto.num_params)
     }
 
-    fn return_values(&mut self, base: usize, count: usize) -> Result<()> {
-        self.emit_k(Op::Return, base, count, self.return_adjustment(), true)
-    }
-
     // Specialize after lowering the whole body. Even a later closure can
     // capture a local before a backwards jump reaches an earlier return.
     fn specialize_returns(&mut self) -> Result<()> {
@@ -400,11 +407,7 @@ impl Generator<'_> {
     }
 
     fn thread_jumps(&mut self) -> Result<()> {
-        let code = &mut self.proto.code;
-        for pc in 0..code.len() {
-            code[pc] = thread_word(code, pc)?;
-        }
-        Ok(())
+        Ok(thread_jumps(&mut self.proto.code)?)
     }
 
     pub(crate) fn closure(
@@ -428,13 +431,8 @@ impl Generator<'_> {
                     .ok_or_else(|| "unresolved parent upvalue".into())
             },
         )?;
-        let index = self.proto.protos.len();
         self.children.push(Origin::source(info, lowered.children));
-        self.proto.protos.push(lowered.proto);
-        self.proto
-            .code
-            .push(bx(crate::opcode::Opcode::Closure, dest, index)?);
-        Ok(())
+        self.install_child(lowered.proto, dest)
     }
 
     fn child_proto(
@@ -462,12 +460,7 @@ impl Generator<'_> {
                 line_defined: info.first,
                 last_line_defined: info.last,
                 num_params: byte(params.len())?,
-                flags: match variadic {
-                    None => 0,
-                    Some("") => PF_VAHID,
-                    Some(_) if indexed.is_some() => PF_VAHID,
-                    Some(_) => PF_VATAB,
-                },
+                flags: child_vararg_flags(variadic, indexed.is_some()),
                 max_stack: byte(params.len().max(2))?,
                 ..Proto::default()
             },
@@ -486,14 +479,13 @@ impl Generator<'_> {
         child.begin_locals();
         if let Some(name) = variadic {
             child.register(params.len())?;
-            child.emit(Op::Varargprep, 0, 0, 0)?;
+            child.emit_vararg_prep()?;
             let label = if name.is_empty() {
                 "(vararg table)"
             } else {
                 name
             };
-            child.locals.push((label.to_owned(), child.top));
-            child.top += 1;
+            child.bind_child_slot(label);
         }
         child.begin_locals();
         // The terminal RETURN belongs to the function scope. Leave
@@ -503,7 +495,7 @@ impl Generator<'_> {
         child.line = info.return_line;
         // A also bounds the visible temporary registers in a stripped
         // return hook, even though B=1 transfers no values.
-        child.return_values(child.top, 1)?;
+        child.emit_implicit_return(child.return_adjustment())?;
         child.specialize_returns()?;
         child.thread_jumps()?;
         byte(child.captured.len())?;
@@ -699,11 +691,7 @@ impl Generator<'_> {
                 place
             };
             read(self, temp, check)?;
-            // Zero means the name does not fit the Bx operand.
-            let name_index = if key < 131_071 { key + 1 } else { 0 };
-            self.proto
-                .code
-                .push(bx(crate::opcode::Opcode::Errnnil, temp, name_index)?);
+            self.emit_global_check(temp, key)?;
             store(self, place, next + i)?;
         }
         Ok(())
@@ -711,8 +699,7 @@ impl Generator<'_> {
 
     fn local_function(&mut self, name: &str, expr: &Expr) -> Result<()> {
         let base = self.top;
-        self.locals.push((name.to_owned(), base));
-        self.top += 1;
+        self.bind_child_slot(name);
         expression(self, expr, base)?;
         self.begin_locals();
         Ok(())
@@ -782,49 +769,12 @@ impl Generator<'_> {
         call(self, expr, base, count)
     }
 
-    // Lua 5.5 uses a 6-bit vB and a 10-bit vC for table sizes and
-    // SETLIST offsets. NEWTABLE always consumes the following EXTRAARG.
-    fn table_instruction(
-        &mut self,
-        new: bool,
-        dest: usize,
-        count: usize,
-        offset: usize,
-    ) -> Result<()> {
-        let offset = u32::try_from(offset).map_err(|_| "table too large")?;
-        let (word, suffix) = Instruction::table_words(new, byte(dest)?, byte(count)?, offset)
-            .ok_or("table count overflow")?;
-        self.proto.code.push(word.0);
-        if let Some(extra) = suffix {
-            self.proto.code.push(extra.0);
-        }
-        Ok(())
-    }
-
-    // A literal key can travel in the opcode itself. All other keys must
-    // still be evaluated once before the value expression.
-    fn key_operand(&mut self, key: &Expr) -> Option<(Op, usize)> {
-        let key = fallthrough_operand(key);
-        if let Expr::Bytes(s) = key
-            && s.len() <= crate::chunk::MAX_SHORT_STRING
-        {
-            let index = self.constant(Constant::Bytes(s.clone()));
-            return short_constant(index).then_some((Op::Setfield, index));
-        }
-        immediate_key(key).map(|i| (Op::Seti, usize::from(i)))
-    }
-
     pub(crate) fn constructor(
         &mut self,
         fields: &[(Option<Expr>, Expr)],
         dest: usize,
     ) -> Result<()> {
-        let array = fields.iter().filter(|(key, _)| key.is_none()).count();
-        let hash = fields.len() - array;
-        let open = matches!(
-            fields.last(),
-            Some((None, Expr::Call(..) | Expr::Method(..) | Expr::Vararg))
-        );
+        let (hash, array, open) = constructor_shape(fields);
         let (bits, fixed) = constructor_hints(hash, array, open).ok_or("table too large")?;
         self.table_instruction(true, dest, bits, fixed)?;
         // Match maxtostore in Lua's lparser.c. Keep list values in
@@ -835,13 +785,7 @@ impl Generator<'_> {
         for (i, (key, value)) in fields.iter().enumerate() {
             let next = dest + 1 + pending;
             if let Some(key) = key {
-                if let Some((store, index)) = self.key_operand(key) {
-                    store_field(self, store, dest, index, value, next)?;
-                } else {
-                    let mut next = next;
-                    let index = operand(self, key, &mut next)?;
-                    store_field(self, Op::Settable, dest, index, value, next)?;
-                }
+                self.constructor_field(dest, key, value, next)?;
             } else if i + 1 == fields.len() && self.multiple(value, next, 0)? {
                 // Publishing open results continues on the final call
                 // line when the closing brace shares that line.
@@ -937,7 +881,7 @@ pub(crate) fn lower_main(
         return Err("break outside loop".into());
     }
     generator.line = info.map_or(0, |info| info.return_line);
-    generator.return_values(generator.top, 1)?;
+    generator.emit_implicit_return(generator.return_adjustment())?;
     generator.specialize_returns()?;
     generator.thread_jumps()?;
     Ok(generator.finish())
