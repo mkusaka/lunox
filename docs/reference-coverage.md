@@ -499,8 +499,8 @@ remaining zero-hit span, including files not listed in the table.
 These are comparison-run coverage counts, not passing-only coverage.
 `properties` failed four batches on two hexadecimal literals. Both
 `edge_cases` runs matched 472/512 hook cases and 512/512 in every other
-family; the reduced return-hook reproduction is in [porting.md](porting.md). The other eight comparison drivers
-exited 0. The combined LLVM report warned of mismatched function profile
+family. `close-return-hook.lua` holds the reduced case, fixed since then.
+The other eight comparison drivers exited 0. The combined LLVM report warned of mismatched function profile
 data, so the counts do not establish completeness for every instantiation.
 
 The single amd64 full gate exited 1: nextest passed 798/800, failing
@@ -508,8 +508,8 @@ The single amd64 full gate exited 1: nextest passed 798/800, failing
 `oversized_string_buffers_are_catchable_inside_the_guest`; the seeded
 properties also failed as above. Every other gate command passed,
 including C-host with and without UBSan, the native suite with
-`--rust-suite`, and the full upstream suite. The gate does not run
-`edge_cases.py`; its mismatch remains separate. No new Verus or Kani
+`--rust-suite`, and the full upstream suite. CI runs
+`edge_cases.py` since the return-hook fix. No new Verus or Kani
 claim was made by the coverage fixtures.
 
 ### Runtime region triage
