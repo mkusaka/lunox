@@ -4399,7 +4399,7 @@ impl Sweeping for Lua {
             }
         }
         result"""
-        replay = """        let mut outcome = start.and_then(|()| {
+        replay = """        let outcome = start.and_then(|()| {
             let traced = &mut Vec::new();
             self.resume_traced(&mut stack, action, native_floor, true, traced, false)
         });"""
@@ -4678,14 +4678,20 @@ impl ProtectedHandler {
         rust = rust.replace("Activation::Protected(handler, _) => handler.as_ref(),",
                             "Activation::Protected(handler, _) => handler.clone(),")
     if name == "protected_boundary":
-        run_stack = """            let mut message = match self.run_stack(
-                stack,
-                action,
-                &mut resumed_error,
-                native_floor,
-                traced,
-                synchronous_library,
-            ) {"""
+        run_stack = """            let mut message = match refused.take() {
+                Some(message) => message,
+                None => match self.run_stack(
+                    stack,
+                    action,
+                    &mut resumed_error,
+                    native_floor,
+                    traced,
+                    synchronous_library,
+                ) {
+                    Ok(stop) => return Ok(stop),
+                    Err(msg) => msg,
+                },
+            };"""
         leave_dispatch = """                        repay_call(
                             &mut self.native_depth,
                             native_floor,
@@ -5941,9 +5947,11 @@ impl ProtectedHandler {
                 raise ValueError(f"review {signature} lookup, ordering and error precedence")
         order = (
             "self.peer_entry(f, &mut args)?",
-            'let exposed = self.transfer_values("call", &mut args)?;',
+            'let exposed = self.entry_hook(&f, &mut args)?;',
             "self.dispatch(f, args, !exposed, redirects, caller)",
         )
+        if debug.count('let exposed = self.transfer_values("call", args)?;') != 1:
+            raise ValueError("review the call hook of a transfer")
         if any(debug.count(step) != 1 for step in order) or sorted(order, key=debug.index) != list(order):
             raise ValueError("review callback resolution before transfer hooks")
         vm = (ROOT / "src/vm.rs").read_text()

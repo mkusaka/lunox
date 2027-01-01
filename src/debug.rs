@@ -325,7 +325,7 @@ impl DebugState {
         self.set_lexical_name(name.map(|(n, k)| (n.as_bytes(), k)));
     }
 
-    fn set_lexical_name(&mut self, name: Option<(&[u8], &'static str)>) {
+    pub(super) fn set_lexical_name(&mut self, name: Option<(&[u8], &'static str)>) {
         if let Some(site) = self.sites.last_mut() {
             site.name = name.map(|(n, k)| (frame_name(self.stack.last(), n), k));
         }
@@ -975,12 +975,7 @@ impl Lua {
             } else {
                 (f, 0)
             };
-        let exposed = self.transfer_values("call", &mut args)?;
-        if self.debug_state.return_slots()
-            && let Value::Native(name) = f
-        {
-            self.native_prefix(name, &args);
-        }
+        let exposed = self.entry_hook(&f, &mut args)?;
         // The string arithmetic library leaves the original arguments
         // below its result. UNM consumes only the second conversion.
         if !self.debug_state.busy
@@ -1000,6 +995,17 @@ impl Lua {
             }
         }
         self.dispatch(f, args, !exposed, redirects, caller)
+    }
+
+    // Run the call hook. Reports whether the hook saw the arguments.
+    pub(super) fn entry_hook(&mut self, f: &Value, args: &mut Values) -> Result<bool> {
+        let exposed = self.transfer_values("call", args)?;
+        if self.debug_state.return_slots()
+            && let Value::Native(name) = f
+        {
+            self.native_prefix(name, args);
+        }
+        Ok(exposed)
     }
 
     // Push the row of a called function.
@@ -1057,8 +1063,14 @@ impl Lua {
                 _ => self.dispatch(f, args, true, 0, caller),
             }
         };
-        // A native can enable return hooks during the call.
-        let result = entry.and_then(|mut v| {
+        let result = self.return_hook(entry);
+        self.leave_debug_call(result, retain_failure)
+    }
+
+    // A native can enable return hooks during the call.
+    #[inline(always)]
+    pub(super) fn return_hook(&mut self, entry: Result<Values>) -> Result<Values> {
+        entry.and_then(|mut v| {
             if !self.debug_state.native_yield && self.debug_state.hook_enabled {
                 // Native return values become editable hook cells before
                 // any guest code runs. A second snapshot would keep values
@@ -1069,7 +1081,16 @@ impl Lua {
                 self.transfer_hook("return", &mut v)?;
             }
             Ok(v)
-        });
+        })
+    }
+
+    // Release the row of a called function.
+    #[inline(always)]
+    pub(super) fn leave_debug_call(
+        &mut self,
+        result: Result<Values>,
+        retain_failure: bool,
+    ) -> Result<Values> {
         if let Some(raw) = self.debug_state.argument_bytes.take()
             && let Err(message) = &result
             && self.pending_error.is_none()

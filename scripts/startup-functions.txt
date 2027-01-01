@@ -113,6 +113,7 @@
 <lunox::vm::Lua>::quiet_stream_shutdown
 <lunox::vm::Lua>::raw_arguments
 <lunox::vm::Lua>::raw_metatable
+<lunox::vm::Lua>::return_hook::{closure#0}
 <lunox::vm::Lua>::run_command_script
 <lunox::vm::Lua>::run_proto
 <lunox::vm::Lua>::run_register_main
