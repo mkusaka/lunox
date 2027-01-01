@@ -1061,13 +1061,15 @@ static void binary_anchor_array_quota(int streamed, const char *mode) {
 }
 
 typedef struct {
-    void *cells[2];
-    int live, accepted, attempts, refusals, freed, target;
+    void *cells[2], *garbage;
+    int live, accepted, attempts, refusals, freed, target, runtime;
+    int capture_garbage, checked_retry, sweeps;
 } CellQuota;
 
 static void *cell_alloc(void *ud, void *ptr, size_t old, size_t size) {
     CellQuota *probe = ud;
     if (!size) {
+        if (ptr == probe->garbage) probe->garbage = NULL;
         for (int i = 0; i < probe->accepted; ++i) {
             if (ptr && ptr == probe->cells[i]) {
                 assert(old == 40);
@@ -1082,15 +1084,24 @@ static void *cell_alloc(void *ud, void *ptr, size_t old, size_t size) {
     int cell = probe->target && !ptr && old == LUA_NUMTYPES && size == 40;
     if (cell) {
         ++probe->attempts;
-        if (probe->accepted == probe->target - 1 && probe->refusals) {
-            --probe->refusals;
-            return NULL;
+        if (probe->accepted == probe->target - 1) {
+            if (probe->runtime && probe->attempts == probe->target + 1) {
+                assert(!probe->garbage && !probe->freed);
+                probe->checked_retry = 1;
+            }
+            if (probe->refusals) {
+                if (probe->runtime && probe->attempts == probe->target) assert(probe->garbage);
+                --probe->refusals;
+                return NULL;
+            }
         }
     }
     int fresh = ptr == NULL;
     void *next = realloc(ptr, size);
     assert(next);
     probe->live += fresh;
+    if (fresh && probe->capture_garbage && old == LUA_TUSERDATA)
+        probe->garbage = next;
     if (cell) {
         assert(probe->accepted < 2);
         probe->cells[probe->accepted++] = next;
@@ -1166,6 +1177,83 @@ static void parser_cells(int guest, int binary, int refusals) {
     assert(!probe.live);
 }
 
+static int drop_cell_garbage(lua_State *L) {
+    CellQuota *probe = lua_touserdata(L, lua_upvalueindex(1));
+    probe->capture_garbage = 1;
+    lua_newuserdatauv(L, 57, 0);
+    probe->capture_garbage = 0;
+    assert(probe->garbage);
+    lua_pop(L, 1);
+    lua_pushnil(L);
+    lua_pop(L, 1);
+    return 0;
+}
+
+static int sweep_open_cells(lua_State *L) {
+    CellQuota *probe = lua_touserdata(L, lua_upvalueindex(1));
+    lua_gc(L, LUA_GCCOLLECT);
+    assert(!probe->garbage && !probe->freed);
+    assert(probe->accepted == 2);
+    ++probe->sweeps;
+    return 0;
+}
+
+static void runtime_cells(int binary, int refusals) {
+    static const char program[] =
+        "local prime,sweep=...; local x,y=41,43; prime(); "
+        "local first=function() return x,y end; "
+        "assert(first()==41); first=nil; sweep(); "
+        "local second=function() return x,y end; "
+        "return second,function() return function() return x end end";
+    CellQuota probe = {.refusals = refusals, .runtime = 1};
+    ParserQuota dump = {0};
+    lua_State *L = lua_newstate(cell_alloc, &probe, 42);
+    assert(L);
+    lua_gc(L, LUA_GCSTOP);
+    luaL_requiref(L, LUA_GNAME, luaopen_base, 1);
+    lua_pop(L, 1);
+    lua_pushinteger(L, 19);
+    assert(luaL_loadbufferx(L, program, sizeof(program) - 1, "=open cells", "t") == LUA_OK);
+    if (binary) {
+        assert(lua_dump(L, save_binary, &dump, 0) == LUA_OK);
+        lua_pop(L, 1);
+        assert(luaL_loadbufferx(L, dump.binary, dump.length, "=open cells", "b") == LUA_OK);
+    }
+    lua_pushlightuserdata(L, &probe);
+    lua_pushcclosure(L, drop_cell_garbage, 1);
+    lua_pushlightuserdata(L, &probe);
+    lua_pushcclosure(L, sweep_open_cells, 1);
+    probe.target = 2;
+    int status = lua_pcall(L, 2, 2, 0);
+    assert(lua_tointeger(L, 1) == 19);
+    assert(probe.attempts == 2 + (refusals != 0));
+    assert(probe.checked_retry == (refusals != 0));
+    assert(!probe.freed && !probe.garbage);
+    if (refusals == 2) {
+        assert(status == LUA_ERRMEM && lua_gettop(L) == 2 && probe.accepted == 1);
+        assert(!probe.sweeps && !strcmp(lua_tostring(L, 2), "not enough memory"));
+        lua_pop(L, 1);
+    } else {
+        assert(status == LUA_OK && lua_gettop(L) == 3 && probe.accepted == 2);
+        assert(probe.sweeps == 1);
+        assert(lua_pcall(L, 0, 1, 0) == LUA_OK);
+        assert(probe.attempts == 2 + (refusals != 0));
+        assert(lua_upvalueid(L, 2, 1) == lua_upvalueid(L, 3, 1));
+        lua_remove(L, 2);
+        lua_gc(L, LUA_GCCOLLECT);
+        assert(probe.freed == 2);
+        assert(lua_pcall(L, 0, 1, 0) == LUA_OK && lua_tointeger(L, 2) == 41);
+        lua_pop(L, 1);
+    }
+    probe.target = 0;
+    lua_gc(L, LUA_GCCOLLECT);
+    assert(probe.freed == (1 << probe.accepted) - 1);
+    printf("runtime cells %s, refusals %d, requests %d, freed %d\n",
+           binary ? "binary" : "source", refusals, probe.attempts, probe.freed);
+    lua_close(L);
+    assert(!probe.live);
+}
+
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "guest-retry-gc")) {
         guest_parser_quota(LUA_TUSERDATA);
@@ -1182,6 +1270,12 @@ int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "guest-finish-vectors")) {
         parser_finish_quota(1, 0);
         parser_finish_quota(1, 1);
+        return 0;
+    }
+    if (argc == 2 && !strcmp(argv[1], "runtime-cells")) {
+        for (int binary = 0; binary <= 1; ++binary)
+            for (int refusals = 0; refusals <= 2; ++refusals)
+                runtime_cells(binary, refusals);
         return 0;
     }
     assert(argc == 1);

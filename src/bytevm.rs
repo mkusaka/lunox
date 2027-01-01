@@ -1616,7 +1616,12 @@ impl Lua {
         Ok(Value::Table(id))
     }
 
-    pub(crate) fn new_closure(&mut self, r: &Frame, index: usize) -> Result<Value> {
+    pub(crate) fn new_closure(
+        &mut self,
+        r: &Frame,
+        destination: usize,
+        index: usize,
+    ) -> Result<()> {
         let f = &r.function;
         let proto = f
             .proto
@@ -1635,8 +1640,17 @@ impl Lua {
             proto,
             upvalues,
         };
-        self.byte_functions.insert(id, Rc::new(child));
-        Ok(Value::Function(id))
+        let child = Rc::new(child);
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        let host_child = self.peer.is_some().then(|| child.clone());
+        self.byte_functions.insert(id, child);
+        // Lua anchors the child before a capture allocation can collect.
+        r.write(destination, Value::Function(id))?;
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if let Some(child) = host_child {
+            self.host_open_cells(&child)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn hidden_argument(&self, r: &Frame, c: usize) -> Result<Value> {
@@ -2652,36 +2666,50 @@ print(coroutine.resume(co))
     #[test]
     fn pending_return_traces_only_live_temporaries_after_a_spill() -> Result<()> {
         let mut vm = Lua::new();
-        let resource = vm
-            .run(b"return setmetatable({},{__close=function() end})")?
-            .remove(0);
+        let resources = vm.run(
+            b"local mt={__close=function() end}; return setmetatable({},mt),setmetatable({},mt)",
+        )?;
         let proto = Proto {
-            max_stack: 2,
+            max_stack: 3,
             code: vec![
                 abc("TBC", 0, 0, 0)?,
-                Instruction::abc("RETURN", 1, 0, 0, true)?.0,
+                abc("TBC", 1, 0, 0)?,
+                Instruction::abc("RETURN", 2, 0, 0, true)?.0,
             ],
             ..Proto::default()
         };
         let mut frame = Frame::new(Rc::new(ByteFn::loaded(proto, Value::Nil)), vec![])?;
-        frame.write(0, resource)?;
+        frame.write(0, resources[0].clone())?;
+        frame.write(1, resources[1].clone())?;
         let id = vm.alloc();
         vm.set(id, Key::Int(1), Value::Int(42));
         let original = vec![Value::Table(id), Value::Nil, Value::Int(7)];
-        frame.store_results(1, 0, &original)?;
+        frame.store_results(2, 0, &original)?;
         assert!(frame.spill_extent > 0);
-        assert!(matches!(vm.step_frame(&mut frame)?, Step::Call(..)));
+        assert!(
+            matches!(vm.step_frame(&mut frame)?, Step::Call(_, args, _) if args.first() == Some(&resources[1]))
+        );
         assert_eq!(frame.spill_extent, 0);
         vm.emergency_collection();
         assert_eq!(vm.get(id, Value::Int(1)), Value::Int(42));
-        // A debug callback can replace a temporary while the method runs.
+        // Callbacks can replace temporaries while the methods run.
         frame.write(1, Value::Nil)?;
+        frame.write(2, Value::Nil)?;
+        // R(4) was a spill slot before the first closer was called.
+        frame.write(4, Value::Int(11))?;
         assert_eq!(frame.closing, Some((0, Some(original.len()))));
         vm.emergency_collection();
         assert!(vm.free_tables.contains(&id));
         frame.accept(vec![Value::Bool(true)])?;
+        assert!(
+            matches!(vm.step_frame(&mut frame)?, Step::Call(_, args, _) if args.first() == Some(&resources[0]))
+        );
+        assert_eq!(frame.read(4)?, Value::Int(11));
+        frame.write(4, Value::Int(12))?;
+        frame.accept(vec![Value::Bool(false)])?;
         let mut expected = original;
         expected[0] = Value::Nil;
+        expected[2] = Value::Int(12);
         assert!(matches!(vm.step_frame(&mut frame)?,Step::End(ByteExit::Return(v)) if v==expected));
         Ok(())
     }

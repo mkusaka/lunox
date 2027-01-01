@@ -78,10 +78,12 @@ for name in compare extra threads streams loader_matrix boundaries; do
         for exe in reference candidate; do
             timeout 15 "$out/$exe" guest-retry-gc >"$out/guest-retry-gc.$exe"
             timeout 15 "$out/$exe" parser-cells >"$out/parser-cells.$exe"
+            timeout 15 "$out/$exe" runtime-cells >"$out/runtime-cells.$exe"
             timeout 15 "$out/$exe" guest-finish-vectors >"$out/guest-finish-vectors.$exe"
         done
         diff -u "$out/guest-retry-gc.reference" "$out/guest-retry-gc.candidate"
         diff -u "$out/parser-cells.reference" "$out/parser-cells.candidate"
+        diff -u "$out/runtime-cells.reference" "$out/runtime-cells.candidate"
         diff -u "$out/guest-finish-vectors.reference" "$out/guest-finish-vectors.candidate"
         tail -n 1 "$out/$name.actual"
     else

@@ -152,7 +152,14 @@ Two differences remain, and the script normalizes only those.
   donor, and checks that the shared cell remains allocated until its last
   owner disappears. The successful short source reader rows compare 24
   requests through `lua_load` and 31 through guest `load`. The guest
-  comparison also checks the full trace when each request is refused.'
+  comparison also checks the full trace when each request is refused.
+  At runtime, creating a Lua closure first anchors the child in the
+  destination register. The first capture of a live stack slot allocates
+  a 40-byte open cell. Later captures share it while the parent is active
+  and inherited upvalues reuse it after the parent returns. The source and
+  bytecode comparisons refuse the second new cell, check reclamation
+  before retry, and confirm that a collection preserves both open cells
+  after the first capturing closure is dropped.
 * `lua_gettop` in a C call hook on a Lua function counts its registers in
   Lua, including stale values. In the `api-hook` row these are the
   global `string` table and the string type's metatable, left on the

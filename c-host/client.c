@@ -125,7 +125,7 @@ typedef struct {
     Buffer **copies;
     size_t copy_count, copy_capacity;
     uint64_t table_layout[2];
-    Identity *upvalues, *parser_cells;
+    Identity *upvalues, *upvalue_cells;
     size_t remaining_upvalues;
     Buffer *dump;
     int64_t next_object;
@@ -338,7 +338,7 @@ static void release_function(lua_State *L,FunctionAddress *fn) {
     client_resize(L,fn,fn->bytes,0);
 }
 
-static void release_parser_cell(lua_State *L,Identity **slot) {
+static void release_upvalue_cell(lua_State *L,Identity **slot) {
     Identity *cell=*slot;
     *slot=cell->next;
     client_resize(L,cell,UPVALUE_BYTES,0);
@@ -534,7 +534,7 @@ static void release(lua_State *L) {
             shared(L)->strings[i] = next;
         }
     }
-    while (shared(L)->parser_cells) release_parser_cell(L,&shared(L)->parser_cells);
+    while (shared(L)->upvalue_cells) release_upvalue_cell(L,&shared(L)->upvalue_cells);
     while (shared(L)->upvalues) {
         Identity *node=shared(L)->upvalues;
         shared(L)->upvalues=node->next;
@@ -1587,7 +1587,7 @@ retry_request:
         if (status == LX_NEW_TABLE || status == LX_NEW_CLOSURE || status == LX_BEGIN_RESIZE ||
             status == LX_PARSER_CHILD || status == LX_PARSER_UPVALUES || status == LX_PARSER_LEXER ||
             status == LX_PARSER_CACHE || status == LX_PARSER_RESIZE || status == LX_PARSER_CODE ||
-            status == LX_PARSER_FINISH || status == LX_PARSER_CELL) {
+            status == LX_PARSER_FINISH || status == LX_UPVALUE_CELL) {
             int accepted;
             if (status == LX_PARSER_CHILD) {
                 accepted=reserve_parser_child(L,value);
@@ -1595,11 +1595,11 @@ retry_request:
                 unsigned char lineinfo;
                 if (n!=1 || !transfer(L->fd,&lineinfo,1,0) || lineinfo>1) abort();
                 accepted=reserve_parser_code(L,value,lineinfo);
-            } else if (status == LX_PARSER_CELL) {
+            } else if (status == LX_UPVALUE_CELL) {
                 Identity *cell=constructor_alloc_once(L,UPVALUE_TAG,UPVALUE_BYTES);
                 if (cell) {
-                    *cell=(Identity){shared(L)->parser_cells,value};
-                    shared(L)->parser_cells=cell;
+                    *cell=(Identity){shared(L)->upvalue_cells,value};
+                    shared(L)->upvalue_cells=cell;
                 }
                 accepted=cell!=NULL;
             } else if (status == LX_PARSER_FINISH) {
@@ -1682,11 +1682,11 @@ retry_request:
             send_hook_updates(L);
             continue;
         }
-        if (status == LX_RELEASE_PARSER_CELL) {
-            Identity **slot=&shared(L)->parser_cells;
+        if (status == LX_RELEASE_UPVALUE_CELL) {
+            Identity **slot=&shared(L)->upvalue_cells;
             while (*slot && (*slot)->id!=value) slot=&(*slot)->next;
             if (!*slot) abort();
-            release_parser_cell(L,slot);
+            release_upvalue_cell(L,slot);
             continue;
         }
         if (status == LX_RELEASE_IDENTITY && !n) {

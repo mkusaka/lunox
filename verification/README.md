@@ -1144,11 +1144,21 @@ this runtime callability check.
 
 ### Register simulation closing matrix
 
-A full table does not close the entry. Four gaps remain: the calling rows
-deliver a successful reply but do not carry the error or yield of a callee
-back to the parked frame; RETURN with open results and a pending closer
-lacks the step that materializes the spill; SETUPVAL does not tie its
-status to the write; and CONCAT covers one pending reduction at a time.
+A full table does not close the entry. The calling rows deliver a successful
+reply and leave callee errors and yields outside the parked-frame proof.
+Open RETURN with pending close work still needs composition across failed
+or yielded close calls. SETUPVAL does not tie its status
+to the write. CONCAT covers one pending reduction at a time.
+
+`spilled_closer_return` composes the open RETURN path with any nonempty
+list of successful closers. It materializes the spill before the first call
+and selects closers newest first. Each callback can replace a value in the
+live result window, including a formerly spilled slot, and its results go
+to `Discard`. The terminal close step reads the original interval with
+those edits applied in call order. The projection assumes successful close
+registration, lookup and callback completion. The runtime regression uses
+two closers that overwrite the same formerly spilled slot and checks that
+the second write wins.
 
 The rows are in [wire order](../src/opcode.rs). A blank is an open proof
 obligation; `—` means the column does not apply. The step column does not
