@@ -2493,7 +2493,8 @@ outside these contracts.
 
 A block means the fold of its statements: `statements`, `statement` and
 `merge_nil` compose local declarations, assignments, `scope` (Do),
-`conditional` (If), `while_loop` (While) and `break` down to the theorems
+`conditional` (If), `while_loop` (While), `repeat_loop` (Repeat),
+`numeric_loop` (numeric for) and `break` down to the theorems
 above, and fusing adjacent LOADNIL words preserves the result. A block
 either runs off its end or stops at a break. A break is a jump recorded in
 `exits`; the theorems hold for any code in which the pending jumps go to
@@ -2510,9 +2511,21 @@ are outside these theorems.
 Assumed about `codegen.rs`: `other_statement` performs `other_step` and
 leaves no break pending; `close_labels` patches only words of its own block;
 label declaration and line records leave the trace alone. A CLOSE is covered for layouts where no
-closure of the function captures a register from the block on. While
-theorems cover runs that end within any number of tests. Termination of the
-recursion over statements is not proved.
+closure of the function captures a register from the block on. While and
+repeat theorems cover runs that end within any number of tests.
+
+A repeat evaluates its condition in the scope the body ends in. A numeric
+for is stated for integer control values and a nonzero step: the number of
+passes is that of the `countdown` kernel. Its count and step sit in two
+registers that no name refers to, and its meaning is defined only when the
+body leaves them alone and leaves an integer in the loop variable, because
+`other_step` is arbitrary. `generic_loop` is a kernel only so far: its
+contract restores the scope, the top and the pending breaks.
+
+The recursion over statements in statement.rs terminates, by the structure
+of the statement tree. That leaves out the recursions behind
+`other_statement`: through closures, and through the body of a generic for,
+whose kernel has no measure.
 
 `parameter_slots` shows that parameter locals, an empty pool and visible
 captures satisfy the emitter invariant. That the generator constructors in
