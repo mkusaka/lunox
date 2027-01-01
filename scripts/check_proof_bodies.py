@@ -4354,19 +4354,19 @@ impl Sweeping for Lua {
             self.resume_traced(&mut stack, action, native_floor, true, traced, false)
         });"""
         resume_frame = """        let outer_depth = enter_resume_level(&mut self.native_depth);"""
-        handler = """                let outer = self.native_depth;
-                if !coroutine_resume {
-                    self.native_depth += normal_close_depth(stack);
-                }
-                self.pending_error = Some(if synchronous_library {
-                    self.with_dispatch_depth(|vm| vm.retry_handler(handler, slot, &message))
-                } else {
-                    self.retry_handler(handler, slot, &message)
-                });
-                self.native_depth = outer;"""
-        recover = """            if coroutine_resume {
-                rebase_pairs(stack, &mut self.native_depth, native_floor);
-            }"""
+        handler = """            let outer = self.native_depth;
+            if !coroutine_resume {
+                self.native_depth += normal_close_depth(stack);
+            }
+            self.pending_error = Some(if synchronous_library {
+                self.with_dispatch_depth(|vm| vm.retry_handler(handler, slot, &message))
+            } else {
+                self.retry_handler(handler, slot, &message)
+            });
+            self.native_depth = outer;"""
+        recover = """        if coroutine_resume {
+            rebase_pairs(stack, &mut self.native_depth, native_floor);
+        }"""
         if (any(rust.count(piece) != 1 for piece in (handler, recover))
                 or not rust.index(handler) < rust.index(recover)):
             raise ValueError("review message handler and coroutine recovery depth")
@@ -4492,9 +4492,9 @@ impl Sweeping for Lua {
                         action = ByteExit::Return(values);
                         continue;
                     }"""
-        caught_protect = """            leave_boundary(stack, base);
-            self.debug_state.drop_guard();
-            repay_boundary(&mut self.native_depth, native_floor, index, base);"""
+        caught_protect = """        leave_boundary(stack, base);
+        self.debug_state.drop_guard();
+        repay_boundary(&mut self.native_depth, native_floor, index, base);"""
         admission_steps = (
             protect_admission, forward_error, charge_protect, full_protect, protect, handler, recover,
             caught_protect,
@@ -4544,16 +4544,16 @@ impl ProtectedHandler {
         }
     }
 }"""
-        handler_recovery = """                let (handler, slot) = handler.resolve();
-                let slot = slot.or_else(|| {
-                    if base.is_none()
-                        && (synchronous_library || self.threads.yield_depth == Some(self.depth + 1))
-                    {
-                        self.debug_state.handler_slot()
-                    } else {
-                        None
-                    }
-                });"""
+        handler_recovery = """            let (handler, slot) = handler.resolve();
+            let slot = slot.or_else(|| {
+                if base.is_none()
+                    && (synchronous_library || self.threads.yield_depth == Some(self.depth + 1))
+                {
+                    self.debug_state.handler_slot()
+                } else {
+                    None
+                }
+            });"""
         handler_direct = """                                    let active = handler.as_ref().map(|handler| {
                                         let (value, slot) = handler.resolve();
                                         let mut active = self.active_handler(value, lua);
@@ -4605,7 +4605,7 @@ impl ProtectedHandler {
         rust = rust.replace("Activation::Protected(handler, _) => handler.as_ref(),",
                             "Activation::Protected(handler, _) => handler.clone(),")
     if name == "protected_boundary":
-        run_stack = """            let mut message = match refused.take() {
+        run_stack = """            let message = match refused.take() {
                 Some(message) => message,
                 None => match self.run_stack(
                     stack,
@@ -4628,14 +4628,14 @@ impl ProtectedHandler {
                         frame.accept(values)?;"""
         bytevm = (ROOT / "src/bytevm.rs").read_text(encoding="utf8")
         vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
-        sync_unwind = """                repay_region(
-                    stack,
-                    index + 1,
-                    &mut self.native_depth,
-                    native_floor,
-                    &mut self.sync_dispatches,
-                );
-            }"""
+        sync_unwind = """            repay_region(
+                stack,
+                index + 1,
+                &mut self.native_depth,
+                native_floor,
+                &mut self.sync_dispatches,
+            );
+        }"""
         folded_dispatch = """    fn native_protected(
         &mut self,
         name: &str,
@@ -5163,17 +5163,17 @@ impl ProtectedHandler {
                                     Rc::make_mut(&mut frame.bindings).truncate(prefix);
                                     values = self.iterator_result(index, super::at(&values, 0));
                                     self.roots.restore(mark);"""
-        heap_pairs_recover = """            if coroutine_resume {
-                rebase_pairs(stack, &mut self.native_depth, native_floor);
-            } else {
-                repay_region(
-                    stack,
-                    index + 1,
-                    &mut self.native_depth,
-                    native_floor,
-                    &mut self.sync_dispatches,
-                );
-            }"""
+        heap_pairs_recover = """        if coroutine_resume {
+            rebase_pairs(stack, &mut self.native_depth, native_floor);
+        } else {
+            repay_region(
+                stack,
+                index + 1,
+                &mut self.native_depth,
+                native_floor,
+                &mut self.sync_dispatches,
+            );
+        }"""
         heap_pairs_park = """        rebase_pairs(&mut stack, &mut self.native_depth, outer_depth);"""
         library_heap_route = """            if self.depth >= 20
                 && self.byte_functions.contains_key(&id)
