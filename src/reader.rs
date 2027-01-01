@@ -10,7 +10,7 @@ use crate::kernels::host_input::{file_mode, line_tail, number_span, write_end};
 #[cfg(feature = "c-host")]
 pub(crate) use crate::kernels::host_input::{stream_pair, write_progress};
 use crate::stdlib::{integer, numeric};
-use crate::writer::{FileChange, MAX_SIZE, Writer, failure};
+use crate::writer::{FileChange, MAX_SIZE, WriteError, WriteResult, Writer, failure};
 use std::cell::Cell;
 
 /// A virtual command operation requested by the guest. Command bytes are
@@ -81,6 +81,16 @@ pub(super) fn io_error_text(error: &std::io::Error) -> String {
         text.truncate(reason.len());
     }
     text
+}
+
+fn file_result_error(error: std::io::Error, path: Option<Vec<u8>>) -> Values {
+    let mut values = io_failure(error);
+    if let Some(mut path) = path {
+        path.extend_from_slice(b": ");
+        path.extend_from_slice(&render(&values[1]));
+        values[1] = Value::bytes(path);
+    }
+    values
 }
 
 fn write_live(pipe: &mut dyn WritePipe, id: usize, args: &[Value]) -> Result<Values> {
@@ -901,6 +911,13 @@ impl Lua {
     where
         F: Fn(FileChange<'_>) -> Result<()> + 'static,
     {
+        self.install_file_writer(move |change| writer(change).map_err(WriteError::Message));
+    }
+
+    pub(crate) fn install_file_writer(
+        &mut self,
+        writer: impl Fn(FileChange<'_>) -> WriteResult + 'static,
+    ) {
         if self.readers.writer.is_some() {
             for handle in self.readers.handles.values() {
                 if handle
@@ -1254,7 +1271,7 @@ impl Lua {
                 }
             };
             if let Err(e) = writer(request) {
-                return Ok(failure(&e, 13));
+                return Ok(failure(&String::from(e), 13));
             }
         }
         let (file, handle) = self.finish_reader(reserved, data)?;
@@ -1377,8 +1394,12 @@ impl Lua {
                 let path = format!("lunox-{:016x}.tmp", self.readers.sequence).into_bytes();
                 match writer(FileChange::Create(&path)) {
                     Ok(()) => return Ok(vec![Value::bytes(path)]),
-                    Err(e) if self.readers.virtual_sinks && e == "file already exists" => continue,
-                    Err(e) => return Err(e),
+                    Err(WriteError::Message(e))
+                        if self.readers.virtual_sinks && e == "file already exists" =>
+                    {
+                        continue;
+                    }
+                    Err(e) => return Err(e.into()),
                 }
             }
             return Err("no temporary names available".into());
@@ -1419,20 +1440,9 @@ impl Lua {
         };
         Ok(match status {
             Ok(()) => vec![Value::Bool(true)],
-            #[cfg(feature = "c-host")]
-            Err(e) if self.peer.is_some() && e == "no such file" => {
-                // luaL_fileresult receives the name for remove, but
-                // rename passes NULL and reports only the errno text.
-                let mut values = io_failure(std::io::Error::from_raw_os_error(2));
-                if !rename {
-                    let mut detail = path;
-                    detail.extend_from_slice(b": ");
-                    detail.extend_from_slice(&render(&values[1]));
-                    values[1] = Value::bytes(detail);
-                }
-                values
-            }
-            Err(e) => failure(&e, 2),
+            // luaL_fileresult receives the name for remove, not for rename.
+            Err(WriteError::Io(error)) => file_result_error(error, (!rename).then_some(path)),
+            Err(WriteError::Message(message)) => failure(&message, 2),
         })
     }
 

@@ -51,6 +51,7 @@ separately profiled source and generated-binary comparisons.
 | `ltablib.c` | 175/182 → 182/182 | 96/115 → 115/115 | None in this graph |
 | `lmathlib.c` | 136/205 → 205/205 | 39/66 → 66/66 | None in this graph |
 | `lutf8lib.c` | 111/129 → 128/129 | 63/120 → 118/120 | Decode bound (71), oversized slice (131–132) |
+| `loslib.c` | 117/137 → 126/137 | 43/50 → 46/50 | Shell capability, temp-name refusal and unreachable returns |
 
 `base-coverage.lua` reaches the conversion failures and signed radix paths,
 finalizer GC rejection, loading modes and environments, and the `dofile`
@@ -98,6 +99,14 @@ position bounds. After rejecting lead bytes at or above `0xfe`, the decoder
 has at most 31 payload bits, so the value cannot exceed `MAXUTF`. The slice
 size guard needs at least `INT_MAX + 1` bytes, beyond the test allocation
 budget.
+
+`os-coverage.lua` compares UTC/date range errors and virtual file moves and
+removals. Missing files keep the real errno through the writer; Lua's
+`os.remove` includes the filename, whereas `os.rename` omits it. Lines
+143–152 require shell execution, an opt-in embedding capability unavailable
+to the standalone comparison. Temp-name failure (176–177) needs host
+resource or permission failure. Line 290 follows `luaL_argerror`, and the
+false arm at 404 and return at 405 cannot be reached with a valid state.
 
 ## Full baseline
 

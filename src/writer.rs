@@ -23,7 +23,22 @@ pub enum FileChange<'a> {
     },
 }
 
-pub(crate) type Writer = Box<dyn Fn(FileChange<'_>) -> Result<(), String>>;
+pub(crate) enum WriteError {
+    Io(std::io::Error),
+    Message(String),
+}
+
+impl From<WriteError> for String {
+    fn from(error: WriteError) -> Self {
+        match error {
+            WriteError::Io(error) => error.to_string(),
+            WriteError::Message(message) => message,
+        }
+    }
+}
+
+pub(crate) type WriteResult = Result<(), WriteError>;
+pub(crate) type Writer = Box<dyn Fn(FileChange<'_>) -> WriteResult>;
 pub(crate) const MAX_SIZE: usize = 64 * 1024 * 1024;
 
 #[derive(Default)]
@@ -157,21 +172,22 @@ impl TempFiles {
         Ok(())
     }
 
-    fn change(&mut self, change: FileChange<'_>, limit: usize) -> Result<(), String> {
+    fn change(&mut self, change: FileChange<'_>, limit: usize) -> WriteResult {
+        let missing = || WriteError::Io(std::io::Error::from_raw_os_error(2));
         match change {
             FileChange::Create(name) => {
                 if self.data.contains_key(name) {
-                    return Err("file already exists".into());
+                    return Err(WriteError::Message("file already exists".into()));
                 }
                 self.change(FileChange::Write { name, data: &[] }, limit)?;
             }
             FileChange::Write { name, data } => {
-                self.check(name)?;
+                self.check(name).map_err(WriteError::Message)?;
                 if let Some(file) = self.data.get(name) {
-                    return file.replace(data, limit);
+                    return file.replace(data, limit).map_err(WriteError::Message);
                 }
                 if self.usage.files.get() >= 4096 {
-                    return Err("virtual workspace full".into());
+                    return Err(WriteError::Message("virtual workspace full".into()));
                 }
                 let file = Rc::new(WorkspaceFile {
                     data: RefCell::new(Vec::new()),
@@ -182,15 +198,15 @@ impl TempFiles {
                 // A denied first write drops the unpublished entry and
                 // returns its slot before this method exits.
                 self.usage.files.set(self.usage.files.get() + 1);
-                file.replace(data, limit)?;
+                file.replace(data, limit).map_err(WriteError::Message)?;
                 self.data.insert(name.to_vec(), file);
             }
             FileChange::Remove(name) => {
-                self.data.remove(name).ok_or("no such file")?;
+                self.data.remove(name).ok_or_else(missing)?;
             }
             FileChange::Rename { from, to } => {
-                self.check(to)?;
-                let file = self.data.remove(from).ok_or("no such file")?;
+                self.check(to).map_err(WriteError::Message)?;
+                let file = self.data.remove(from).ok_or_else(missing)?;
                 self.data.insert(to.to_vec(), file);
             }
         }
@@ -264,7 +280,7 @@ impl Lua {
         #[cfg(feature = "c-host")]
         let entries = data.clone();
         let limit = self.io_byte_limit();
-        self.set_file_writer(move |change| {
+        self.install_file_writer(move |change| {
             let change = if aliases {
                 change.flat_aliases()
             } else {
@@ -273,7 +289,7 @@ impl Lua {
             if let FileChange::Create(path) = change
                 && reserved(path)
             {
-                return Err("file already exists".into());
+                return Err(WriteError::Message("file already exists".into()));
             }
             data.borrow_mut()
                 .change(change, limit.get().unwrap_or(MAX_SIZE))
