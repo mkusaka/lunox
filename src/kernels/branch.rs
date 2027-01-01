@@ -179,6 +179,32 @@ pub(crate) fn thread_word(code: &[u32], pc: usize) -> core::result::Result<u32, 
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out.is_ok() ==> same_jump_exits(old(code)@, final(code)@),
+))]
+pub(crate) fn thread_jumps(code: &mut [u32]) -> core::result::Result<(), &'static str> {
+    #[cfg(verus_keep_ghost)]
+    proof! { same_original(code@); }
+    let mut pc = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant pc <= code.len(), same_jump_exits(old(code)@, code@),
+        decreases code.len() - pc,
+    ))]
+    while pc < code.len() {
+        #[cfg(verus_keep_ghost)]
+        proof_decl! { let ghost before = code@; }
+        let word = thread_word(code, pc)?;
+        code[pc] = word;
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            replace_jump(before, pc as int, word);
+            compose_jump_exits(old(code)@, before, code@);
+        }
+        pc += 1;
+    }
+    Ok(())
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
     ensures out.is_some() == known(op@),
         out.is_some() ==> out.unwrap() == relation_word(op@,a,b,jump_on_true),
 ))]

@@ -3,7 +3,7 @@
 use crate::chunk::{Constant, MAX_SHORT_STRING, Proto, Upvalue};
 use crate::compiler::{Block, Expr, FunctionLines, Stmt};
 use crate::kernels::assignment::Place;
-use crate::kernels::branch::thread_word;
+use crate::kernels::branch::thread_jumps;
 use crate::kernels::emitter::{bx, byte, jump};
 use crate::kernels::environment::child_environment;
 use crate::kernels::expression::{
@@ -400,11 +400,7 @@ impl Generator<'_> {
     }
 
     fn thread_jumps(&mut self) -> Result<()> {
-        let code = &mut self.proto.code;
-        for pc in 0..code.len() {
-            code[pc] = thread_word(code, pc)?;
-        }
-        Ok(())
+        Ok(thread_jumps(&mut self.proto.code)?)
     }
 
     pub(crate) fn closure(
