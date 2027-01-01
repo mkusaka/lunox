@@ -1,4 +1,7 @@
 local function check_placement()
+    -- A stripped chunk has no lines or names to compare.
+    local stripped = debug.getinfo(1, "l").currentline < 0
+
     -- A new Lua frame must be able to charge on its first instruction.
     do
         local receiver = setmetatable({}, {__len = function() return 23 end})
@@ -65,7 +68,7 @@ local function check_placement()
             if n > 0 then local result = heap(n - 1); return result end
             local ok, err = xpcall(named, function(e) return e end, 196)
             assert(not ok and not closed)
-            assert(tonumber(err:match(":(%d+): C stack overflow$")) == close_line, err)
+            assert(stripped or tonumber(err:match(":(%d+): C stack overflow$")) == close_line, err)
         end
         heap(30)
     end
@@ -130,7 +133,7 @@ local function check_placement()
         end)
         assert(not coroutine.resume(failed))
         local name, value = debug.getlocal(failed, 0, 1)
-        assert(name == "value" and value == 42)
+        assert((stripped or name == "value") and value == 42)
     end
 
     -- A native-return hook still sees the protected call that owns the result.
@@ -243,7 +246,7 @@ local function check_placement()
         setmetatable(a, {__len = step_a})
         setmetatable(b, {__len = step_b})
         local resumed, err = coroutine.resume(coroutine.create(step_a))
-        assert(not resumed and tonumber(err:match(":(%d+): C stack overflow$")) == failing_site, err)
+        assert(not resumed and (stripped or tonumber(err:match(":(%d+): C stack overflow$")) == failing_site), err)
     end
 end
 
