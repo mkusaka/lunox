@@ -260,3 +260,105 @@ run('iterator name', function()
     return #names
   end)()
 end)
+
+local function depth()
+  local n = 0
+  local function go() n = n + 1 assert(pcall(go)) end
+  pcall(go)
+  return n
+end
+
+-- Nest until Lua refuses. Each scenario reports how far it got, why it
+-- stopped, and the native levels left before and after.
+local function limit(name, step, wrap)
+  run('limit ' .. name, function()
+    local before, n, why, left = depth(), 0
+    local function f()
+      n = n + 1
+      local ok, e = step(f, wrap)
+      if not ok and not why then why, left = short(e):match('C stack overflow$') or short(e), depth() end
+    end
+    coroutine.wrap(f)()
+    return n, why, left, before, depth()
+  end)
+end
+local function resume(f) return coroutine.resume(coroutine.create(f)) end
+local function wrapped(f) return pcall(coroutine.wrap(f)) end
+local function mixed(f)
+  mixing = not mixing
+  if mixing then return wrapped(f) end
+  return resume(f)
+end
+
+for _, kind in ipairs{{'resume', resume}, {'wrap', wrapped}, {'mixed', mixed}} do
+  local name, call = kind[1], kind[2]
+  limit(name, call)
+  limit(name .. ' with yields', function(f)
+    local function body() coroutine.yield() f() return 'done' end
+    local co = coroutine.wrap(body)
+    co()
+    return pcall(co)
+  end)
+  limit(name .. ' with closers', function(f)
+    return call(function()
+      local v <close> = setmetatable({}, {__close = function() closes = (closes or 0) + 1 end})
+      f()
+    end)
+  end)
+  limit(name .. ' with collection', function(f)
+    return call(function() local keep = {name} collectgarbage('step') f() assert(keep[1] == name) end)
+  end)
+end
+
+run('closers that ran', function() return closes end)
+
+run('error and closers at every level', function()
+  local before, seen, n = depth(), 0, 0
+  local function f()
+    n = n + 1
+    local v <close> = setmetatable({}, {__close = function() seen = seen + 1 end})
+    coroutine.wrap(f)()
+  end
+  local ok, e = pcall(coroutine.wrap(f))
+  return n, seen, short(e):match('C stack overflow$'), before, depth()
+end)
+
+for _, mask in ipairs{'call', 'count'} do
+  limit('resume with ' .. mask .. ' hooks', function(f)
+    return resume(function()
+      local fired = 0
+      debug.sethook(function() fired = fired + 1 end, mask == 'call' and 'c' or '', mask == 'count' and 1 or 0)
+      f()
+      assert(fired > 0)
+    end)
+  end)
+end
+
+run('from a replacement function', function()
+  return coroutine.wrap(function()
+    local before, n, why = depth(), 0
+    local function f()
+      n = n + 1
+      string.gsub('x', 'x', function()
+        local ok, e = coroutine.resume(coroutine.create(f))
+        if not ok and not why then why = short(e):match('C stack overflow$') or short(e) end
+      end)
+    end
+    f()
+    return n < 100, why ~= nil, before, depth()
+  end)()
+end)
+
+run('failed wrapper closes inside the call', function()
+  return coroutine.wrap(function()
+    local parent, seen = coroutine.running()
+    local w = coroutine.wrap(function()
+      local v <close> = setmetatable({}, {__close = function()
+        seen = table.concat({tostring(coroutine.isyieldable(parent)), coroutine.status(parent), depth()}, ' ')
+      end})
+      error('x')
+    end)
+    local ok = pcall(w)
+    return ok, seen, depth()
+  end)()
+end)

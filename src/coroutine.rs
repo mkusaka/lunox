@@ -1250,11 +1250,18 @@ impl Lua {
                         {
                             let transfer = !tail && name.is_none();
                             let label = name.take().map(|(n, k)| (n.as_bytes(), k));
-                            match self
-                                .start_resume_call(stack, target, thread, args, transfer, label)
-                            {
+                            // The library call runs one Rust level up, as on
+                            // the recursive path.
+                            self.depth += 1;
+                            let started = self
+                                .start_resume_call(stack, target, thread, args, transfer, label);
+                            self.depth -= 1;
+                            match started {
                                 Ok(request) => return Ok(Stop::Resume(request)),
-                                Err(result) => action = ByteExit::Return(result?),
+                                Err((call, result)) => {
+                                    let result = self.finish_resume_call(&call, result);
+                                    action = ByteExit::Return(result?);
+                                }
                             }
                             continue;
                         }
@@ -1631,7 +1638,7 @@ impl Lua {
         mut args: Values,
         transfer: bool,
         name: Option<(&[u8], &'static str)>,
-    ) -> std::result::Result<ResumeRequest, Result<Values>> {
+    ) -> std::result::Result<ResumeRequest, (ResumeCall, Result<Values>)> {
         let wrapper = matches!(target, Value::Function(_));
         let transfer = transfer
             && matches!(stack.last(), Some(Activation::Lua(caller))
@@ -1643,7 +1650,7 @@ impl Lua {
             mark: self.roots.mark(),
         };
         if let Err(message) = self.check_exit() {
-            return Err(self.finish_resume_call(&call, Err(message)));
+            return Err((call, Err(message)));
         }
         self.roots.value(&target);
         self.roots.values(&args);
@@ -1653,7 +1660,7 @@ impl Lua {
             self.roots.mark()
         };
         if let Err(message) = self.enter_function(target.clone()) {
-            return Err(self.finish_resume_call(&call, Err(message)));
+            return Err((call, Err(message)));
         }
         self.debug_state.set_lexical_name(name);
         if self.debug_state.hook_enabled {
@@ -1661,7 +1668,7 @@ impl Lua {
                 Ok(exposed) => exposed,
                 Err(message) => {
                     let result = self.leave_debug_call(Err(message), false);
-                    return Err(self.finish_resume_call(&call, result));
+                    return Err((call, result));
                 }
             };
             // The hook may have replaced the thread.
@@ -1669,7 +1676,7 @@ impl Lua {
                 let entry = self.dispatch(target, args, !exposed, 0, retained);
                 let entry = self.return_hook(entry);
                 let result = self.leave_debug_call(entry, false);
-                return Err(self.finish_resume_call(&call, result));
+                return Err((call, result));
             }
             if !exposed {
                 self.roots.value(&target);
@@ -1758,6 +1765,8 @@ impl Lua {
         call: &ResumeCall,
         result: std::result::Result<Values, Value>,
     ) -> Result<Values> {
+        // A failed wrapper resets its thread from inside the library call.
+        self.depth += 1;
         let result = match result {
             Ok(mut values) => {
                 if !call.wrapper {
@@ -1770,6 +1779,7 @@ impl Lua {
         };
         let result = self.return_hook(result);
         let result = self.leave_debug_call(result, false);
+        self.depth -= 1;
         self.finish_resume_call(call, result)
     }
 
