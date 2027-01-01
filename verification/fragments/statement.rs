@@ -1362,6 +1362,29 @@ proof fn lowered(a: Gen, b: Gen, e: Expr, dest: int)
     }
 }
 
+proof fn folded_local_store(a:Gen,b:Gen,e:Expr,dest:int)
+    requires grows(a,b), 0<=dest<a.top, yields(a.code.len() as int,b,unfolded_meaning(e,a.scope),dest,255,true),
+    ensures forall |x:Ctx,code:Seq<u32>,c:Snapshot|
+        #[trigger] starts(a.code.len() as int,b,x,code,c) && unfolded_meaning(e,a.scope)(x,store(a,x,c)).is_some() ==>
+        exists |d:Snapshot| #[trigger] reaches(x.l,code,c,d) && d.3==b.code.len() && ({
+            let (v,t)=unfolded_meaning(e,a.scope)(x,store(a,x,c)).unwrap();
+            store(b,x,d)==Store { locals:t.locals.update(dest,v),..t }
+        }),
+{
+    let m=unfolded_meaning(e,a.scope);
+    assert forall |x:Ctx,code:Seq<u32>,c:Snapshot|
+        #[trigger] starts(a.code.len() as int,b,x,code,c) && m(x,store(a,x,c)).is_some() implies
+        exists |d:Snapshot| #[trigger] reaches(x.l,code,c,d) && d.3==b.code.len() && ({
+            let (v,t)=m(x,store(a,x,c)).unwrap();
+            store(b,x,d)==Store { locals:t.locals.update(dest,v),..t }
+        }) by {
+        let (v,t)=m(x,store(a,x,c)).unwrap();
+        let d=run(a.code.len() as int,b,m,dest,255,true,x,code,c);
+        assert(d.0.take(b.top) =~= t.locals.update(dest,v));
+        assert(store(b,x,d)==Store {locals:t.locals.update(dest,v),..t});
+    }
+}
+
 proof fn kept_local(a: Gen, b: Gen, e: Expr, dest: int)
     requires
         grows(a, b), 0 <= dest < a.top, e is Var || (e matches Expr::Index(table, _) && !hidden(*table, a.scope)),
@@ -3920,6 +3943,14 @@ proof fn same_prefix(outer: Seq<(String, usize)>, before: Seq<(String, usize)>, 
     }
 }
 
+pub(crate) open spec fn live_names_kept(before:Seq<(String,usize)>,after:Seq<(String,usize)>,top:usize) -> bool {
+    &&& before.len()==after.len()
+    &&& forall |i:int| 0<=i<before.len() ==> {
+        &&& #[trigger] after[i].1==before[i].1
+        &&& before[i].1<top ==> after[i]==before[i]
+    }
+}
+
 impl Generator<'_> {
     pub(crate) fn child_count(&self) -> usize { 0 }
     pub(crate) fn closer_since(&self, start: usize) -> bool { false }
@@ -3931,11 +3962,7 @@ impl Generator<'_> {
     pub(crate) fn end_locals(&mut self, top: usize)
         ensures
             renamed(old(self)@, final(self)@, final(self).locals@),
-            final(self).locals@.len() == old(self).locals@.len(),
-            forall |i: int| 0 <= i < old(self).locals@.len() ==> {
-                &&& #[trigger] final(self).locals@[i].1 == old(self).locals@[i].1
-                &&& old(self).locals@[i].1 < top ==> final(self).locals@[i] == old(self).locals@[i]
-            },
+            live_names_kept(old(self).locals@,final(self).locals@,top),
     {
         self.end_locals_encoded(top, |_:String| Vec::<u8>::new());
     }

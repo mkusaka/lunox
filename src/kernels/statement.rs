@@ -729,6 +729,7 @@ fn assign_local(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Result<bool>
         #[cfg(verus_keep_ghost)]
         proof! {
             folded_load(start, start, g@, *expr, literal, dest as int);
+            folded_local_store(start,g@,*expr,dest as int);
             lowered(start, g@, *expr, dest as int);
         }
         return Ok(true);

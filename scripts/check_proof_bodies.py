@@ -7958,20 +7958,76 @@ fn primitive_math_with_mul(
 ) -> Option<Value> {
     use Opcode::{Add, Addi, Addk, Mul, Mulk, Sub, Subk};
     use Value::{Float, Int};
-    let (x, y) = match (lhs, rhs) {
-        (Int(x), Int(y)) => return primitive_integer(op, *x, *y).map(Int),
-        (Int(x), Float(y)) => (*x as f64, *y),
-        (Float(x), Int(y)) => (*x, *y as f64),
-        (Float(x), Float(y)) => (*x, *y),
+    if let (Int(x), Int(y)) = (lhs, rhs) {
+        return primitive_integer(op, *x, *y).map(Int);
+    }
+    let x = crate::stdlib::promote_number(lhs)?;
+    let y = crate::stdlib::promote_number(rhs)?;
+    let operator = match op {
+        Add | Addi | Addk => "+",
+        Sub | Subk => "-",
+        Mul | Mulk => "*",
         _ => return None,
     };
-    Some(Float(match op {
-        Add | Addi | Addk => x + y,
-        Sub | Subk => x - y,
-        Mul | Mulk => multiply(x, y),
-        _ => return None,
-    }))
+    crate::ops::binary64(operator, x, y, multiply).map(Float)
 }"""
+    arithmetic_float = """    let (x, y) = (as_float(&x)?, as_float(&y)?);
+    binary64(op, x, y, <f64 as std::ops::Mul>::mul)
+        .map(Float)
+        .ok_or_else(|| format!("unsupported operator {op}"))
+}
+
+// Both the register fast path and the primitive used by folding end here.
+#[inline]
+pub(crate) fn binary64(
+    op: &str,
+    x: f64,
+    y: f64,
+    multiply: impl FnOnce(f64, f64) -> f64,
+) -> Option<f64> {
+    Some(match op {
+        "+" => x + y,
+        "-" => x - y,
+        "*" => multiply(x, y),
+        "/" => x / y,
+        "//" => (x / y).floor(),
+        "%" => {
+            let r = x % y;
+            if r != 0.0 && r.is_sign_negative() != y.is_sign_negative() {
+                r + y
+            } else {
+                r
+            }
+        }
+        "^" => x.powf(y),
+        _ => return None,
+    })
+}"""
+    fold_adapter = """pub(crate) fn numeric_constant(&self) -> Option<Constant> {
+        fn value(k: Constant) -> Option<crate::Value> {
+            match k {
+                Constant::Int(n) => Some(crate::Value::Int(n)),
+                Constant::Float(n) => Some(crate::Value::Float(n)),
+                _ => None,
+            }
+        }
+        fn number(v: crate::Value) -> Option<Constant> {
+            match v {
+                crate::Value::Int(n) => Some(Constant::Int(n)),
+                crate::Value::Float(n) => Some(Constant::Float(n)),
+                _ => None,
+            }
+        }
+        crate::kernels::folding::fold_number(
+            self,
+            &|op, arg| number(crate::ops::unary(op, value(arg)?).ok()?),
+            &|op, lhs, rhs| number(crate::ops::binary(op, value(lhs)?, value(rhs)?).ok()?),
+        )
+    }"""
+    compiler = (ROOT / "src/compiler.rs").read_text(encoding="utf8")
+    if (compiler.count(fold_adapter) != 1
+            or codegen.count("fn folded_number(expr: &Expr) -> Option<Constant> {\n    expr.numeric_constant()\n}") != 1):
+        raise ValueError("review the typed native numbers binding used by the shared fold walk")
     arithmetic_numeric = """pub(crate) fn numeric_primitive(op: &str, a: &Value, b: &Value) -> bool {
     if matches!(op, "&" | "|" | "~" | "<<" | ">>") {
         integer_operand(a) && integer_operand(b)
@@ -8048,6 +8104,7 @@ fn primitive_math_with_mul(
             or meta.count(arithmetic_numeric) != 1
             or ops.count(arithmetic_bitwise) != 1
             or ops.count(arithmetic_integer) != 1
+            or ops.count(arithmetic_float) != 1
             or ops.count(arithmetic_div_rem) != 1
             or meta.count(arithmetic_ready) != 1 or validate.count(arithmetic_validation) != 1
             or opcode.count("pub const fn sc(self) -> i64 {\n        self.c() as i64 - 127") != 1):

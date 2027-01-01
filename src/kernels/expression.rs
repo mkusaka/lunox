@@ -1161,6 +1161,7 @@ pub(crate) fn expression(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Res
             proof! {
                 literal_constant(*expr, literal);
                 folded_load(start, begin, g@, *expr, literal, dest as int);
+                assert(yields(start.code.len() as int,g@,unfolded_meaning(*expr,start.scope),dest as int,255,true));
             }
             return Ok(());
         }

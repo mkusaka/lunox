@@ -1728,6 +1728,42 @@ print(obj:sum(1),get():sum(2),obj:abcdefghijklmnopqrstuvwxyz0123456789abcdef(3),
     }
 
     #[test]
+    fn folded_unary_numbers_match_unfolded_register_execution() -> Result<()> {
+        let source = br#"
+            local function check(folded, runtime)
+                assert(math.type(folded) == math.type(runtime))
+                local fmt = math.type(folded) == 'integer' and '>j' or '>d'
+                assert(string.pack(fmt, folded) == string.pack(fmt, runtime))
+            end
+            local function add(x,y) return -(x+y) end
+            local function subtract(x,y) return -(x-y) end
+            local function multiply(x,y) return -(x*y) end
+            local function power(x,y) return -(x^y) end
+            local function floormod(x,y) return ~(x%y+x//y) end
+            check(-(9007199254740993+1.5), add(9007199254740993,1.5))
+            check(-(0.5-3), subtract(0.5,3))
+            check(-(-3*0.25), multiply(-3,0.25))
+            check(-(2^3.5), power(2,3.5))
+            check(~(-13.0%5+-13.0//5), floormod(-13.0,5))
+            local function immediate(x) return x-0 end
+            local function registers(x,y) return x-y end
+            local function negative_zero() return -0.0 end
+            -- The reference ADDI and the unfolded SUB differ at this zero.
+            assert(1/immediate(negative_zero()) == math.huge)
+            assert(1/registers(negative_zero(),0) == 0-math.huge)
+        "#;
+        let proto = compile_chunk(source, b"=unary-fold")?;
+        assert!(
+            !proto
+                .code
+                .iter()
+                .any(|&w| { matches!(Instruction(w).opcode(), Ok(Op::Unm | Op::Bnot)) })
+        );
+        crate::Lua::new().run_bytecode(&crate::chunk::dump(&proto, true)?)?;
+        Ok(())
+    }
+
+    #[test]
     fn small_numbers_keep_their_type_and_negative_zero() -> Result<()> {
         use crate::kernels::emitter::small_number;
 
