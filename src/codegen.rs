@@ -381,6 +381,8 @@ impl Generator<'_> {
             },
         )?;
         self.children.push(Origin::source(info, lowered.children));
+        // luaK_codeABx sees the line of the closing `end` token.
+        self.move_to_line(info.last);
         self.install_child(lowered.proto, dest)
     }
 
