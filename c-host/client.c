@@ -345,12 +345,22 @@ static void *constructor_alloc(lua_State *L,int tag,size_t bytes) {
 
 static int register_constructor(lua_State *L,int64_t id,int function,uint64_t layout[2]) {
     if (function) {
-        size_t bytes=closure_extent(layout[0],layout[1]);
+        /* Loads supply a prototype extent in place of the closure kind
+         * flag. Reserve both objects before publishing the closure. */
+        int parser_prototype=layout[1]==PROTOTYPE_BYTES;
+        size_t bytes=closure_extent(layout[0],parser_prototype ? 0 : layout[1]);
         if (!bytes) return 0;
         FunctionAddress *fn=constructor_alloc(L,LUA_TFUNCTION,bytes);
         if (!fn) return 0;
         fn->bytes=bytes;
         fn->prototype=NULL;
+        if (parser_prototype && shared(L)->alloc!=luaL_alloc) {
+            fn->prototype=constructor_alloc(L,PROTOTYPE_TAG,PROTOTYPE_BYTES);
+            if (!fn->prototype) {
+                release_function(L,fn);
+                return 0;
+            }
+        }
         publish_function(L,id,fn);
         return 1;
     }
@@ -2297,25 +2307,29 @@ int luaL_callmeta(lua_State *L,int i,const char *key) {
     if(luaL_getmetafield(L,i,key)==LUA_TNIL) return 0;
     lua_pushvalue(L,i);lua_call(L,1,1);return 1;
 }
-/* Allocate the parser's closure before requesting another reader block.
- * A complete 5.5.1 header (40 bytes) and its upvalue count form a valid
- * but necessarily incomplete prefix. Use the codec's probe to check that
- * prefix, so a malformed header cannot turn into an allocation error. */
-static FunctionAddress *parser_closure(lua_State *L,const char *source,size_t size,
-                                       const char *mode) {
+/* Allocate the main closure and prototype before refilling the reader.
+ * A valid 5.5.1 binary header and its upvalue count are sufficient
+ * to reach these allocations before reading the prototype body. */
+static void reserve_parser_closure(lua_State *L,const char *source,size_t size,
+                                   const char *mode,FunctionAddress *volatile *pending) {
     enum { HEADER_BYTES=40 };
+    if (*pending) return;
     size_t slots=1;
     if (size && source[0]==LUA_SIGNATURE[0]) {
         if (size<=HEADER_BYTES || (mode && !strpbrk(mode,"bB")) ||
-            !request(L,"binarymore",0,0,source,HEADER_BYTES+1)) return NULL;
+            !request(L,"binarymore",0,0,source,HEADER_BYTES+1)) return;
         slots=(unsigned char)source[HEADER_BYTES];
-    } else if (mode && !strchr(mode,'t')) return NULL;
+    } else if (mode && !strchr(mode,'t')) return;
     size_t bytes=closure_extent(slots,0);
     FunctionAddress *fn=retry_resize(L,NULL,LUA_TFUNCTION,bytes);
     if (!fn) client_oom(L);
     fn->bytes=bytes;
     fn->prototype=NULL;
-    return fn;
+    *pending=fn;
+    if (shared(L)->alloc!=luaL_alloc) {
+        fn->prototype=retry_resize(L,NULL,PROTOTYPE_TAG,PROTOTYPE_BYTES);
+        if (!fn->prototype) client_oom(L);
+    }
 }
 
 /* Both buffer and reader loads protect the complete parse, including
@@ -2390,7 +2404,7 @@ static int protected_load(lua_State *L,lua_Reader read_fn,void *ud,
             memcpy(bytes+size,chunk,len);
             size+=len;
             source=bytes;
-            if (!pending) pending=parser_closure(L,source,size,mode);
+            reserve_parser_closure(L,source,size,mode,&pending);
             if (fixed) {
                 if (!request(L,"fixedmore",0,0,source,size)) break;
             } else if (source[0]==LUA_SIGNATURE[0] && size>=threshold) {
@@ -2401,14 +2415,7 @@ static int protected_load(lua_State *L,lua_Reader read_fn,void *ud,
         /* A name length of -1 reuses the
          * source (luaL_loadstring). A mode length of -1 denotes NULL. */
         size_t len=read_fn ? size : input_len;
-        if (!pending) pending=parser_closure(L,source,len,mode);
-        /* The text parser creates the main prototype after its closure
-         * and before the lexer asks for another block. */
-        if (pending && (!len || source[0]!=LUA_SIGNATURE[0]) &&
-            shared(L)->alloc!=luaL_alloc) {
-            pending->prototype=retry_resize(L,NULL,PROTOTYPE_TAG,PROTOTYPE_BYTES);
-            if (!pending->prototype) client_oom(L);
-        }
+        reserve_parser_closure(L,source,len,mode,&pending);
         const char *label=name ? name : "?";
         int64_t namesize=(int64_t)strlen(label);
         int64_t modesize=mode ? (int64_t)strlen(mode) : -1;

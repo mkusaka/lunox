@@ -1400,7 +1400,7 @@ impl Lua {
         let id = self.guest_function()?;
         #[cfg(all(feature = "c-host", target_os = "linux"))]
         if self.peer.is_some() {
-            self.host_new_closure(id, upvalues.len())?;
+            self.host_new_closure(id, upvalues.len(), false)?;
         }
         let child = ByteFn {
             origin: f.origin.children()[index].clone(),
@@ -2418,6 +2418,55 @@ print(coroutine.resume(co))
         assert_eq!(frame.pc, 1);
         assert_eq!(frame.read(0)?, Value::Bool(true));
         assert!(!frame.paused_hook());
+        Ok(())
+    }
+
+    #[test]
+    fn resuming_an_arithmetic_hook_uses_live_operands_before_the_next_tick() -> Result<()> {
+        let mut vm = Lua::new();
+        let mut values = vm.run(
+            br#"
+            local handler = function() return 42 end
+            return setmetatable({}, {__add = handler}), handler
+        "#,
+        )?;
+        let handler = values.pop().unwrap();
+        let operand = values.pop().unwrap();
+        let helper = Instruction(abc("MMBINI", 1, 129, 6)?);
+        let proto = Proto {
+            max_stack: 2,
+            code: vec![abc("ADDI", 0, 1, 129)?, helper.0, abc("RETURN1", 0, 0, 0)?],
+            ..Proto::default()
+        };
+        let mut frame = Frame::new(Rc::new(ByteFn::loaded(proto, Value::Nil)), vec![])?;
+        frame.pc = 2;
+        // The first opcode and hook have run. The suspended hook can change
+        // the operand before the helper looks up the metamethod.
+        assert!(matches!(
+            frame.suspension.pause_hook(Pause::Arithmetic(helper, 0)),
+            Step::HookYield
+        ));
+        frame.write(1, operand.clone())?;
+        frame.accept(vec![Value::Bool(false)])?;
+        vm.set_budget(Some(0));
+        match vm.step_frame_inner(&mut frame)? {
+            Step::Call(callee, args, _) => {
+                assert_eq!(callee, handler);
+                assert_eq!(args, [operand, Value::Int(2)]);
+            }
+            _ => panic!("expected the arithmetic metamethod call"),
+        }
+        assert!(!frame.paused_hook());
+        assert_eq!(frame.pc, 2);
+        assert_eq!(frame.read(0)?, Value::Nil);
+
+        frame.accept(vec![Value::Int(42)])?;
+        assert_eq!(frame.read(0)?, Value::Int(42));
+        assert_eq!(
+            vm.step_frame_inner(&mut frame).err().as_deref(),
+            Some("execution budget exceeded")
+        );
+        assert_eq!(frame.pc, 2);
         Ok(())
     }
 

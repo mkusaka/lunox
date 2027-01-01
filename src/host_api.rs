@@ -1240,8 +1240,18 @@ impl Lua {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn host_new_closure(&mut self, id: usize, slots: usize) -> Result<()> {
-        self.host_register_object(super::gc::Object::Function(id), [slots as u64, 0])
+    pub(super) fn host_new_closure(
+        &mut self,
+        id: usize,
+        slots: usize,
+        parser_prototype: bool,
+    ) -> Result<()> {
+        // A loader creates the main prototype with its first closure.
+        let prototype_bytes = if parser_prototype { 128 } else { 0 };
+        self.host_register_object(
+            super::gc::Object::Function(id),
+            [slots as u64, prototype_bytes],
+        )
     }
 
     #[cfg(target_os = "linux")]
