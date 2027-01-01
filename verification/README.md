@@ -1257,18 +1257,20 @@ Existing partial evidence in [dispatch.rs](dispatch.rs):
   Substituting the separately supplied overflow token for `e` breaks the
   `follow_step` postcondition. This common proof applies to every raising
   row; it does not decide which primitive or metamethod produced the error.
-- From the pending state installed by
-  `step_post` or `return_post`, `normal_close_step` uses `advance_close`,
-  `close_call` and `commit_return`: one qualifying slot is popped, the
-  registered value becomes the sole argument, and a successful reply
-  consumes Discard without changing the pending scope. `closer_follow`
-  routes a missing method to Raise; it does not treat it as an empty
-  success. The live slot, handler lookup and scheduling are adapters
-  (`close_locals_unwind_after_return_values_in_reverse_order`,
-  `removed_close_method_dispatches_nil_or_raises_a_new_error`,
-  `close_can_suspend_during_return_and_protected_error`). Changing
-  Discard, skipping a slot exactly at the threshold, or delivering a
-  tail result to the departing frame fails Verus (260/1 each).
+- `normal_close_step` takes one qualifying slot with `advance_close`,
+  materializes the logical spill through `stack::materialize` before
+  requesting its method, and uses `commit_return` with A from the saved
+  RETURN after the last closer. `closer_follow` routes a missing method
+  to Raise. `return_with_closers` starts at the fetched RETURN and proves
+  that its full result window survives any nonempty list of successful
+  close replies (including a yield followed by success). The result
+  cells must not be edited by a closer or hook: the runtime reads the
+  live cells, including `debug.setlocal` edits, at commit. The live slot,
+  handler lookup, spare physical extent and scheduling are adapters.
+  `example_open_return` verifies two closers (one yields) and returns
+  `[7, 42]`, with `42` initially in spill. Omitting materialization, the
+  audit's open-return omission, fails `normal_close_step` (334 verified /
+  1 failing function, 2 postcondition diagnostics).
 
 | Tag | Register step | Call → `return_to` → `accept_return` | Primitive fallback / raised error | Extra contracts and VM answers |
 | --- | --- | --- | --- | --- |

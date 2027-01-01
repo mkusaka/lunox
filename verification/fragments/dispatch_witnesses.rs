@@ -36,6 +36,23 @@ fn example_word(op: Opcode, a: u8, b: u8, c: u8) -> (w: Word)
         tag: Some(op) })
 }
 
+// An open return with two closers and one result above the registers.
+#[verifier::spinoff_prover]
+fn example_open_return(vm: &mut Lua) {
+    let word = example_word(Opcode::Return, 2, 0, 0);
+    let mut f = example_frame(vec![Value::Table(10), Value::Table(11), Value::Int(7)], vec![word]);
+    f.no_closers = false;
+    f.top = Some(4);
+    f.spill = vec![Value::Int(42)];
+    let mut frames = vec![f];
+    let mut slots = CloseStack { registers: vec![0usize, 1], values: vec![Value::Table(10), Value::Table(11)] };
+    let replies = vec![(Value::Function(2), Some(vec![Value::Bool(true)]), vec![Value::Int(99)]),
+                       (Value::Function(2), None, vec![Value::Int(80)])];
+    vm.unit = Ok(());
+    let out = return_with_closers(vm, &mut frames, &mut slots, &replies);
+    assert(returns(out, seq![Value::Int(7), Value::Int(42)]));
+}
+
 // A one-argument CALL in a protected caller; the callee can suspend and
 // then return one result (with nil padding), or raise an object instead.
 #[verifier::spinoff_prover]

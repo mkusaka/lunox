@@ -2533,21 +2533,53 @@ fn tail_window(vm: &mut Lua, r: &mut Frame, ins: Instruction) -> (out: Result<Op
     dispatch_decoded(vm, r, Opcode::Tailcall, ins)
 }
 
+spec fn saved_return(r: Frame) -> Option<usize> {
+    if 0 < r.pc <= r.code.len() && r.code@[r.pc - 1].0 == Opcode::Return {
+        Some(r.code@[r.pc - 1].1.ra)
+    } else { None }
+}
+
+spec fn materialized_for_close(r0: Frame, r1: Frame) -> bool {
+    &&& r1 == Frame { regs: r1.regs, spill: r1.spill, ..r0 }
+    &&& r1.regs@ == stack(r0) && r1.spill.len() == 0
+}
+
+fn materialize_for_close(r: &mut Frame)
+    requires stack(*old(r)).len() <= usize::MAX,
+    ensures materialized_for_close(*old(r), *final(r)),
+{
+    let mut extent = r.spill.len();
+    if extent != 0 {
+        let mut tail = Vec::new();
+        let mut regs = ModelCells(Vec::new());
+        std::mem::swap(&mut r.spill, &mut tail);
+        std::mem::swap(&mut r.regs, &mut regs.0);
+        let mut spill = into_spill(tail);
+        stacks::materialize(&mut regs, &mut spill, &mut extent);
+        r.regs = regs.0;
+    }
+}
+
 spec fn closing_step(r0: Frame, r1: Frame, c0: CloseStack, c1: CloseStack, handler: Option<Value>,
-                     start: usize, out: Result<Option<Step>>) -> bool {
+                     out: Result<Option<Step>>) -> bool {
     let p = r0.closing;
     if p is Some && c0.registers.len() > 0 && c0.registers@.last() >= p.unwrap().0 {
         &&& c1.registers@ == c0.registers@.drop_last() && c1.values@ == c0.values@.drop_last()
-        &&& match out {
-            Ok(Some(step)) => close_request(r0, r1, handler, c0.values@.last(), Ok(step)),
-            Err(e) => close_request(r0, r1, handler, c0.values@.last(), Err(e)),
-            Ok(None) => false,
+        &&& {
+            let live = Frame { regs: r1.regs, spill: r1.spill, ..r0 };
+            &&& materialized_for_close(r0, live)
+            &&& match out {
+                Ok(Some(step)) => close_request(live, r1, handler, c0.values@.last(), Ok(step)),
+                Err(e) => close_request(live, r1, handler, c0.values@.last(), Err(e)),
+                Ok(None) => false,
+            }
         }
     } else {
         &&& c1.registers@ == c0.registers@ && c1.values@ == c0.values@
         &&& r1 == Frame { closing: None, ..r0 }
         &&& if p is Some && p.unwrap().1 is Some {
             let count = p.unwrap().1.unwrap();
+            let start = saved_return(r0)->0;
             if start + count <= r0.regs.len() {
                 returns(out, r0.regs@.subrange(start as int, start + count))
             } else { out == Err::<Option<Step>, Error>(raw()) }
@@ -2557,18 +2589,23 @@ spec fn closing_step(r0: Frame, r1: Frame, c0: CloseStack, c1: CloseStack, handl
 
 // One normal-close step after the initiating CLOSE or RETURN. `slots`
 // projects the registered cells, and `handler` is the VM's lookup reply
-// for the popped value. `start` is the saved RETURN instruction's A.
+// for the popped value. The saved RETURN instruction supplies A.
 fn normal_close_step(r: &mut Frame, slots: &mut CloseStack, handler: Option<Value>,
-                     start: usize, mut scratch: Values) -> (out: Result<Option<Step>>)
-    requires old(slots).registers.len() == old(slots).values.len(),
-        old(r).closing matches Some((_, Some(n))) ==> scratch.len() == n,
-    ensures closing_step(*old(r), *final(r), *old(slots), *final(slots), handler, start, out),
+                     mut scratch: Values) -> (out: Result<Option<Step>>)
+    requires old(slots).registers.len() == old(slots).values.len(), stack(*old(r)).len() <= usize::MAX,
+        old(r).closing matches Some((_, Some(n))) ==> scratch.len() == n && saved_return(*old(r)) is Some,
+    ensures closing_step(*old(r), *final(r), *old(slots), *final(slots), handler, out),
 {
     match advance_close(slots, &mut r.closing) {
         CloseAction::Continue => Ok(None),
-        CloseAction::Call(cell) => Ok(Some(close_call(r, handler, live_result(&cell))?)),
+        CloseAction::Call(cell) => {
+            let value = live_result(&cell);
+            materialize_for_close(r);
+            Ok(Some(close_call(r, handler, value)?))
+        },
         CloseAction::Return(count) => {
             assert(count == scratch.len());
+            let start = r.code[r.pc - 1].1.a();
             if commit_return(start, r.regs.as_slice(), scratch.as_mut_slice()).is_none() {
                 return fail();
             }
@@ -2578,15 +2615,15 @@ fn normal_close_step(r: &mut Frame, slots: &mut CloseStack, handler: Option<Valu
     }
 }
 
-fn closer_follow(r: &mut Frame, slots: &mut CloseStack, handler: Option<Value>, start: usize,
+fn closer_follow(r: &mut Frame, slots: &mut CloseStack, handler: Option<Value>,
                  scratch: Values, depth: &mut usize, pending: usize, charged: &mut bool)
     -> (out: (Option<Follow<Error>>, Ghost<Result<Option<Step>>>))
-    requires old(slots).registers.len() == old(slots).values.len(),
-        old(r).closing matches Some((_, Some(n))) ==> scratch.len() == n,
-    ensures closing_step(*old(r), *final(r), *old(slots), *final(slots), handler, start, out.1@),
+    requires old(slots).registers.len() == old(slots).values.len(), stack(*old(r)).len() <= usize::MAX,
+        old(r).closing matches Some((_, Some(n))) ==> scratch.len() == n && saved_return(*old(r)) is Some,
+    ensures closing_step(*old(r), *final(r), *old(slots), *final(slots), handler, out.1@),
         routed(out.1@, out.0, *old(depth), *final(depth), pending, *old(charged), *final(charged)),
 {
-    let step = normal_close_step(r, slots, handler, start, scratch);
+    let step = normal_close_step(r, slots, handler, scratch);
     let ghost result = step;
     (follow_result(step, depth, pending, charged), Ghost(result))
 }
@@ -2761,6 +2798,7 @@ spec fn step_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, name: Opcode, ins: Ins
 }
 
 include!("fragments/dispatch_calls.rs");
+include!("fragments/dispatch_close.rs");
 include!("fragments/dispatch_witnesses.rs");
 
 fn main() {}

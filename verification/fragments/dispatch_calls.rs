@@ -232,15 +232,17 @@ fn concat_call_outcome(vm: &mut Lua, stack: &mut Vec<Frame>, depth: usize, pendi
 
 // D takes the top slot at the threshold installed by CLOSE or RETURN.
 fn closer_call_outcome(stack: &mut Vec<Frame>, slots: &mut CloseStack, handler: Option<Value>,
-                       start: usize, scratch: Values, depth: usize, pending: usize, charged: bool,
+                       scratch: Values, depth: usize, pending: usize, charged: bool,
                        reply: CalleeReply, unwind: bool) -> (out: CallRun)
     requires old(stack).len() > 0, old(slots).registers.len() == old(slots).values.len(),
-        old(stack)@.last().closing matches Some((_, Some(n))) ==> scratch.len() == n,
+        crate::stack(old(stack)@.last()).len() <= usize::MAX,
+        old(stack)@.last().closing matches Some((_, Some(n))) ==>
+            scratch.len() == n && saved_return(old(stack)@.last()) is Some,
     ensures call_run(old(stack)@, final(stack)@, depth, pending, charged, reply, unwind, out),
-        closing_step(old(stack)@.last(), out.2@.parked.last(), *old(slots), *final(slots), handler, start, out.2@.step),
+        closing_step(old(stack)@.last(), out.2@.parked.last(), *old(slots), *final(slots), handler, out.2@.step),
 {
     let ghost before = stack@;
-    let step = normal_close_step(stack.last_mut().unwrap(), slots, handler, start, scratch);
+    let step = normal_close_step(stack.last_mut().unwrap(), slots, handler, scratch);
     assert(stack@.drop_last() =~= before.drop_last());
     compose_call(stack, step, depth, pending, charged, reply, unwind)
 }
