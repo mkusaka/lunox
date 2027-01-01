@@ -158,6 +158,7 @@ for exe in reference candidate; do
     grep '^binary ' "$out/hook-window.$exe" | cut -d ' ' -f 2- >"$out/hook-window-binary.$exe"
     diff -u "$out/hook-window-source.$exe" "$out/hook-window-binary.$exe"
 done
+diff -u "$out/hook-window.reference" "$out/hook-window.candidate"
 diff -u "$out/hook-window-source.reference" "$out/hook-window-source.candidate"
 diff -u - "$out/hook-window-source.reference" <<'EOF'
 pcall precollect=0 enter=101,1/0 collect=101,1/2 return=2 exit=3

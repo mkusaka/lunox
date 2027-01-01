@@ -1681,7 +1681,10 @@ impl Lua {
                             windows.discard_api(id);
                         }
                     }
-                    "open" if a == 0 => {}
+                    "push" if matches!(a, 0 | 1 | 2 | 3 | 5) => {
+                        windows.overwrite_api(id, stack.values.len(), 1);
+                    }
+                    "open" => {}
                     "resume" | "callhandler" | "top" | "dbhook" | "dbgethook" | "dbcount"
                     | "dbmask" | "status" | "gc" | "gcparam" | "emergency" | "type" | "integer"
                     | "truth" | "toint" | "tonum" | "checkstack" | "stackbytes" | "framebytes" => {}
@@ -1813,8 +1816,8 @@ impl Lua {
                 }
                 "checkstack" => Ok((reserve_stack(stack, prefix, a, b), vec![])),
                 #[cfg(target_os = "linux")]
-                "open" if a == 0 && base_row => self
-                    .on_host_thread(id, |vm| vm.host_open_empty(stack.values.len()))
+                "open" if base_row => self
+                    .on_host_thread(id, |vm| vm.host_open_base(a, stack.values.len()))
                     .map(|()| (0, vec![])),
                 _ => self.on_host_thread(id, |vm| vm.host_step(stack, &op, a, b, data, close)),
             };

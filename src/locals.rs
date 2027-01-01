@@ -344,6 +344,17 @@ impl Locals {
         self.view.as_ref().map(|view| view.regs.clone())
     }
 
+    pub(super) fn return_base(&self) -> Option<usize> {
+        use crate::opcode::{Instruction, Opcode};
+        let view = self.view.as_ref()?;
+        let ins = Instruction(*view.function.proto.code.get(view.pc)?);
+        matches!(
+            ins.opcode(),
+            Ok(Opcode::Return | Opcode::Return0 | Opcode::Return1)
+        )
+        .then_some(view.limit)
+    }
+
     pub(super) fn materialize(&mut self) {
         let Some(RegisterView {
             function,

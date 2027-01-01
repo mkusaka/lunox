@@ -68,6 +68,20 @@ impl Windows {
         self.entries.remove(&thread);
     }
 
+    pub(super) fn overwrite_api(&mut self, thread: usize, start: usize, count: usize) {
+        let Some((saved_start, values)) = self.api.get_mut(&thread) else {
+            return;
+        };
+        let from = start.saturating_sub(*saved_start).min(values.len());
+        let to = start
+            .saturating_add(count)
+            .saturating_sub(*saved_start)
+            .min(values.len());
+        if from < to {
+            values[from..to].fill(Value::Nil);
+        }
+    }
+
     pub(super) fn enter_api(&mut self, thread: usize, owner: usize, base: usize) {
         if self.api.contains_key(&thread) {
             self.entries.insert(thread, (owner, base));

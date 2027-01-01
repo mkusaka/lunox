@@ -1749,15 +1749,7 @@ impl Lua {
                 // checkpoint. A tail retry must also start at this prefix.
                 mark = caller;
                 self.roots.restore(mark);
-                let stripped =
-                    proto.proto.source.is_none() && proto.proto.debug.line_deltas.is_empty();
-                match self.run_proto(proto, args, Some(id)).map_err(|err| {
-                    if stripped && err.starts_with("attempt to ") && self.pending_error.is_none() {
-                        format!("?:?: {err}")
-                    } else {
-                        err
-                    }
-                })? {
+                match self.run_proto(proto, args, Some(id))? {
                     bytevm::ByteExit::Return(values) => return Ok(values),
                     bytevm::ByteExit::TailCall(target, values)
                         if self.tail_keeps_caller(&target) =>
@@ -2611,7 +2603,7 @@ impl Lua {
                 .then(|| self.peer.as_ref()?.load_sources.last()?.clone())
                 .flatten();
             #[cfg(not(feature = "c-host"))]
-            let prepared_label = None;
+            let prepared_label: Option<Rc<Vec<u8>>> = Option::default();
             let label = prepared_label.unwrap_or_else(|| match args.get(1) {
                 Some(Value::Bytes(s)) => self.source_labels.intern(s),
                 _ => match args.first() {
