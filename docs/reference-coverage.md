@@ -92,6 +92,7 @@ union of the baseline and the separately profiled fixture comparisons.
 | `lparser.c` | 1064/1070 → 1066/1070 | 434/468 → 450/468 | Invariants, emergency GC, build configuration, constructor size and loop span | Loop span diagnostic, reported to lowering lane |
 | `lcode.c` | 754/788 → 787/788 | 373/424 → 401/424 | Jump span, allocation failure, compiler graph invariants | None in passing comparisons |
 | `lundump.c` | 196/219 → 203/219 | 76/115 → 99/115 | C-only fixed buffers and allocation/color invariants | None |
+| `ldump.c` | 130/130 → 130/130 | 41/42 → 41/42 | Nonzero C writer status | None |
 
 `llex-coverage.lua` compares the EOF errors inside `load` in both source
 and binary runs. `load('return "' .. string.char(92), '=lexer')` reported
@@ -163,6 +164,11 @@ loader counters:
 - 414: the closure is new and no normal GC step runs between anchoring it
   and installing its new prototype. An emergency collection on allocation
   refusal is outside this comparison.
+
+`ldump.c:53` skips later writes only after a writer returns nonzero.
+`string.dump`'s writer returns zero on every completed call; allocation
+failure throws instead of returning a writer status. A C API writer or
+`luac` file-output failure is needed, so no Lua fixture was added.
 
 ## Full baseline
 
