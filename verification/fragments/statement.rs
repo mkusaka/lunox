@@ -39,9 +39,9 @@ pub(super) proof fn begins_recode(start:int,a:Gen,b:Gen,x:Ctx,c:Snapshot,old:Seq
 { reveal(begins); }
 
 pub(super) proof fn begins_pc(a:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,d:Snapshot)
-    requires begins(c.3,a,x,code,c), d.0==c.0, 0<=d.3<=a.code.len(), c.3<=d.3,
+    requires begins(c.3,a,x,code,c), d.0==c.0, 0<=d.3<=a.code.len(), c.3<=d.3, reaches(x.l,code,c,d),
     ensures begins(d.3,a,x,code,d),
-{ reveal(begins); reveal(starts); }
+{ reveal(begins); reveal(starts); closure_schedule_reached(x,code,c,d); }
 
 pub(crate) closed spec fn ended(g: Gen, x: Ctx, code: Seq<u32>, c: Snapshot, d: Snapshot, t: Store) -> bool {
     reaches(x.l, code, c, d) && d.3 == g.code.len() && d.0.len() == c.0.len() && store(g, x, d) == t
@@ -69,6 +69,7 @@ proof fn onward(start: int, a: Gen, b: Gen, x: Ctx, code: Seq<u32>, c: Snapshot,
         moved(x, code, c, d, a.code.len() as int, lo), a.top <= lo,
     ensures starts(a.code.len() as int, b, x, code, d), d.0.take(b.top) == c.0.take(b.top),
 {
+    closure_schedule_reached(x,code,c,d);
     assert(d.0.take(b.top) =~= c.0.take(b.top));
 }
 
@@ -700,6 +701,7 @@ proof fn carried_on(start: int, a: Gen, b: Gen, x: Ctx, code: Seq<u32>, c: Snaps
         c.0.len() == d.0.len(),
     ensures starts(a.code.len() as int, b, x, code, d), store(b, x, d) == t, store(a, x, c) == store(b, x, c),
 {
+    closure_schedule_reached(x,code,c,d);
     assert(d.0.take(b.top) =~= c.0.take(b.top));
 }
 
@@ -4574,6 +4576,7 @@ proof fn iterations(a: Gen, t: Gen, h: Gen, f: Gen, test: Expr, body: Block, n: 
         assert forall |j: int| t.exits.len() <= j < h.exits.len() implies
             jumps_to(code, #[trigger] h.exits[j] as int, to) by { assert(f.exits[j] == h.exits[j]); }
         assert(d.3 == t.code.len());
+        closure_schedule_reached(x,code,c,d);
         assert(halts(t, h, x, code, d, to));
         assert(store(t, x, d) == got.1);
         let e = choose |e: Snapshot| #[trigger] arrived(t, h, x, code, d, e, r.0, r.1, to);
@@ -4588,6 +4591,7 @@ proof fn iterations(a: Gen, t: Gen, h: Gen, f: Gen, test: Expr, body: Block, n: 
             jump_step(x.l, code, e, start);
             let again: Snapshot = (e.0, e.1, e.2, start);
             join(x.l, code, c, e, again);
+            closure_schedule_reached(x,code,c,again);
             assert(halts(a, f, x, code, again, to));
             assert(store(a, x, again) == next);
             iterations(a, t, h, f, test, body, (n - 1) as nat, x, code, again, o, out, to);
@@ -4703,6 +4707,7 @@ pub(crate) closed spec fn branched(a: Gen, b: Gen, bs: Seq<(Expr, Block)>, fallb
 pub(crate) closed spec fn pending_ends(a: Gen, b: Gen, ends: Seq<usize>, x: Ctx, code: Seq<u32>, c: Snapshot,
                 to: int, bt: int) -> bool {
     &&& serves(x, b) && b.code.len() <= to < code.len()
+    &&& closure_schedule(x,code,c)
     &&& (x.l.hidden || b.scope.flags == 2 ==> tag(code[0]) == 83)
     &&& forall |i: int| a.code.len() <= i < b.code.len() && !opened(ends, i) && !stopped(a, b, i) ==>
         #[trigger] code[i] == b.code[i]
@@ -4865,6 +4870,7 @@ proof fn next_branch(a: Gen, g0: Gen, g1: Gen, g2: Gen, g3: Gen, g4: Gen, bs: Se
                 assert(g2.code[k] == g1.code[k]);
                 assert(g3.code[k] == g1.code[k]);
             }
+            closure_schedule_reached(x,code,c,d);
             assert(starts(g0.code.len() as int, open(g1), x, code, d));
             assert(jumps(g1, code));
             assert(store(g1, x, d) == prior);
@@ -4873,6 +4879,7 @@ proof fn next_branch(a: Gen, g0: Gen, g1: Gen, g2: Gen, g3: Gen, g4: Gen, bs: Se
             let e = choose |e: Snapshot| #[trigger] forked(g1, x, code, d, out.0, e, g0.top)
                 && reflects(g1, x, d, e, out.1);
             join(x.l, code, c, d, e);
+            closure_schedule_reached(x,code,c,e);
             assert(e.0.take(a.top) =~= d.0.take(a.top));
             assert(store(a, x, e) == out.1);
             if !live(out.0) {
@@ -5254,6 +5261,7 @@ proof fn repeat_tested(a: Gen, h: Gen, r: Gen, w: Gen, test: Expr, x: Ctx, code:
             assert(av.constants[i] == r.constants[i]);
         }
     }
+    closure_schedule_reached(x,code,c,d);
     assert(starts(h.code.len() as int, r, x, code, d)) by {
         assert forall |k: int| h.code.len() <= k < r.code.len() implies #[trigger] code[k] == r.code[k] by {
             assert(w.code[k] == r.code[k]);
@@ -5609,11 +5617,12 @@ pub(crate) closed spec fn counted_parts(a: Gen, v1: Gen, v2: Gen, v3: Gen, p: Ge
 #[verifier::rlimit(40)]
 proof fn counted_passes(a: Gen, v1: Gen, v2: Gen, v3: Gen, p: Gen, q: Gen, w: Gen, name: String,
                         first: Expr, last: Expr, step: Expr, body: Block, x: Ctx, code: Seq<u32>,
-                        c: Snapshot, n: u64, k: i64, o: Outcome, out: Store, to: int)
+                        origin:Snapshot, c: Snapshot, n: u64, k: i64, o: Outcome, out: Store, to: int)
     requires
         sane(a), counted_parts(a, v1, v2, v3, p, q, w, first, last, step, body),
         p.scope == counting(a.scope, name, a.top), widened(a, outside(a, w)),
-        c.3 == v3.code.len() + 1, halts(a, outside(a, w), x, code, (c.0, c.1, c.2, a.code.len() as int), to),
+        c.3 == v3.code.len() + 1, halts(a, outside(a, w), x, code, origin, to),
+        reaches(x.l,code,origin,c), c.0.len()==origin.0.len(),
         c.0[a.top] == Value::Int(n as i64), c.0[a.top + 1] == Value::Int(k), c.0[a.top + 2] is Int,
         iterate(body, p.scope, x, a.top, n, k, store(p, x, c)) == Some((o, out)),
     ensures exists |d: Snapshot| #[trigger] arrived(a, outside(a, w), x, code, c, d, o, clip(out, a.top), to),
@@ -5625,7 +5634,7 @@ proof fn counted_passes(a: Gen, v1: Gen, v2: Gen, v3: Gen, p: Gen, q: Gen, w: Ge
     let back = w.code.len() - 1;
     let base = a.top;
     let av = aim(a, v, code);
-    let from: Snapshot = (c.0, c.1, c.2, a.code.len() as int);
+    closure_schedule_reached(x,code,origin,c);
     served(x, av, av);
     assert(serves(x, av));
     assert(a.code.len() <= v3.code.len());
@@ -5710,9 +5719,8 @@ proof fn counted_passes(a: Gen, v1: Gen, v2: Gen, v3: Gen, p: Gen, q: Gen, w: Ge
             assert(store(p, x, e).locals =~= after.locals);
             assert(e.0.skip(size) =~= d.0.skip(size));
             assert(store(p, x, e) == after);
-            let again: Snapshot = (e.0, e.1, e.2, a.code.len() as int);
-            assert(halts(a, v, x, code, again, to));
-            counted_passes(a, v1, v2, v3, p, q, w, name, first, last, step, body, x, code, e, (n - 1) as u64, k,
+            join(x.l,code,origin,c,e);
+            counted_passes(a, v1, v2, v3, p, q, w, name, first, last, step, body, x, code, origin, e, (n - 1) as u64, k,
                 o, out, to);
             let z = choose |z: Snapshot| #[trigger] arrived(a, v, x, code, e, z, o, clip(out, base), to);
             prepend_arrival(a, v, x, code, c, e, z, o, clip(out, base), to);
@@ -5877,8 +5885,7 @@ proof fn counted_entry(a: Gen, v1: Gen, v2: Gen, v3: Gen, p: Gen, q: Gen, w: Gen
                 == iterate(body, p.scope, x, a.top, n, k->Int_0, t)) by { reveal_with_fuel(counted_body, 2); }
             let (ol, u) = iterate(body, p.scope, x, a.top, n, k->Int_0, t).unwrap();
             assert(o == ol && out == clip(u, a.top));
-            assert(halts(a, v, x, code, (e.0, e.1, e.2, a.code.len() as int), to));
-            counted_passes(a, v1, v2, v3, p, q, w, name, first, last, step, body, x, code, e, n, k->Int_0,
+            counted_passes(a, v1, v2, v3, p, q, w, name, first, last, step, body, x, code, c, e, n, k->Int_0,
                 ol, u, to);
             let z = choose |z: Snapshot| #[trigger] arrived(a, v, x, code, e, z, ol, clip(u, a.top), to);
             prepend_arrival(a, v, x, code, c, e, z, o, out, to);

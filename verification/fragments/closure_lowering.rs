@@ -20,7 +20,7 @@ pub(crate) closed spec fn binds_child_slot(a:Gen,b:Gen,name:Seq<char>) -> bool {
 
 pub(super) proof fn child_slot_layout(a:Gen,b:Gen,name:Seq<char>)
     requires binds_child_slot(a,b,name),
-    ensures b.top==a.top+1, b.code==a.code,
+    ensures sane(b), b.top==a.top+1, b.code==a.code,
         b.scope.locals.drop_last()==a.scope.locals,
         b.scope.locals.last().0@==name, b.scope.locals.last().1==a.top,
 { reveal(binds_child_slot); }
@@ -42,6 +42,11 @@ pub(crate) closed spec fn installs_child(a:Gen,b:Gen,dest:int,i:int) -> bool {
     let w=b.code.last();
     pushed(a,b,w) && tag(w)==79 && a_of(w)==dest && bx_of(w)==i
 }
+
+pub(super) proof fn closure_opcode(a:Gen,b:Gen,dest:int,i:int)
+    requires installs_child(a,b,dest,i),
+    ensures grows(a,b), b.code==a.code.push(b.code.last()), tag(b.code.last())==79, a_of(b.code.last())==dest,
+{ reveal(installs_child); reveal(pushed); }
 
 pub(crate) closed spec fn emits_vararg_prep(a:Gen,b:Gen) -> bool {
     emitted(a,b,83,0,0,0,false)
@@ -141,7 +146,7 @@ proof fn fallthrough_returns_empty(a:Gen,body:Gen,raw:Gen,st:Block,x:Ctx,c:Snaps
 
 // When the executable layout supplies the selected child's descriptors,
 // the closure points at their live cells, not at copies of the values.
-proof fn installed_closure(a:Gen,b:Gen,dest:int,child:int,l:&Layout,cells:Seq<Value>,log:Seq<Entry>,id:usize)
+pub(super) proof fn installed_closure(a:Gen,b:Gen,dest:int,child:int,l:&Layout,cells:Seq<Value>,log:Seq<Entry>,id:usize)
     requires installs_child(a,b,dest,child), vm::valid(l,cells,log,id,a.code.len() as int,b.code),
     ensures vm::trace(l,cells,log,id,a.code.len() as int,b.code,1)==
         Some((cells.update(dest,Value::Closure(id,child as usize)),log,(id+1) as usize,b.code.len() as int)),

@@ -11,7 +11,7 @@ use vstd::std_specs::iter::IteratorSpec;
 mod arguments;
 use arguments::{argument_gap, hole_prefix};
 #[path = "../../src/kernels/vararg_entry.rs"]
-mod kernels;
+pub(super) mod kernels;
 
 verus! {
 
@@ -190,7 +190,7 @@ pub(crate) closed spec fn child_prologue(a:Gen,b:Gen,name:Option<Seq<char>>) -> 
 proof fn entry_words(a:Gen,ready:Gen,prep:Gen,b:Gen,name:Seq<char>)
     requires extended(a,ready), a.top<ready.stack, emits_vararg_prep(ready,prep),
         binds_child_slot(prep,b,if name.len()==0 { "(vararg table)"@ } else { name }),
-    ensures child_prologue(a,b,Some(name)),
+    ensures child_prologue(a,b,Some(name)), sane(b),
 {
     reveal(child_prologue);
     reveal(variadic_label);

@@ -901,11 +901,13 @@ def check(module, model, name):
         emitter = "".join((ROOT / "src/codegen.rs").read_text().split())
         kernel = "".join((ROOT / "src/kernels/statement.rs").read_text().split())
         body = "".join((ROOT / "src/kernels/function_body.rs").read_text().split())
+        child = "".join((ROOT / "src/kernels/child_prototype.rs").read_text().split())
         check = "ifmatches!(name,Return|Tailcall)&&c!=vararg_adjustment(p.flags,p.num_params){"
         if ("".join(rust.split()).count(check) != 1
                 or emitter.count("constPF_VAHID:u8=1;") != 1
                 or body.count("vararg_adjustment(self.proto.flags,self.proto.num_params)") != 1
-                or emitter.count("lower_child_words(&mutchild,body,info.return_line)?;") != 1
+                or emitter.count("emit_child(") != 1
+                or child.count("lower_child_words(&mutchild,body,return_line)?;") != 1
                 or body.count("letadjustment=g.return_adjustment();lower_function_body(g,body,return_line,adjustment,false)?;") != 1
                 or body.count("lower_function_body(g,body,return_line,1,true)?;") != 1
                 or body.count("g.emit_implicit_return(adjustment)?;") != 1
@@ -2057,12 +2059,13 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
         }
         Ok(Some(bytes))
     }"""),
-            (codegen, "Origin::source(info, lowered.children)"),
+            (codegen, "Origin::source(info, children)"),
+            ((ROOT / "src/kernels/child_prototype.rs").read_text(encoding="utf8"), "parent.record_child(info, lowered.children);"),
             (codegen, "children: Self::share(children),"),
             (codegen, "(!children.is_empty()).then(|| std::rc::Rc::new(children))"),
             (codegen, "self.children.as_deref().map_or(&[], Vec::as_slice)"),
             (codegen, ".map(|child| Self::decoded(child, owners))"),
-            (codegen, "self.install_child(lowered.proto, dest)"),
+            ((ROOT / "src/kernels/child_prototype.rs").read_text(encoding="utf8"), "parent.install_child(lowered.proto, dest)?;"),
             ((ROOT / "src/kernels/closure_lowering.rs").read_text(encoding="utf8"), "self.proto.protos.push(child);"),
             (codegen, "let mut origin = Origin::source(info, self.children);"),
             (codegen, ".bind_literal_owners(&|bytes| ids.names.get(bytes.as_ref()).cloned());"),
@@ -8452,10 +8455,13 @@ pub(crate) fn binary64(
             return Ok(Some(Step::End(ByteExit::Return(vec![value]))));
         }"""
     function_body = (ROOT / "src/kernels/function_body.rs").read_text(encoding="utf8")
+    child_prototype = (ROOT / "src/kernels/child_prototype.rs").read_text(encoding="utf8")
     if (closure_lowering.count(logical_return_emit) != 1
             or function_body.count("g.emit_implicit_return(adjustment)?;") != 1
             or function_body.count("lower_function_body(g, body, return_line, 1, true)?;") != 1
-            or codegen.count("lower_child_words(&mut child, body, info.return_line)?;") != 1
+            or codegen.count("    emit_child(") != 1
+            or child_prototype.count("lower_and_bind_child(parent, child, body, info.return_line,") != 1
+            or child_prototype.count("lower_child_words(&mut child, body, return_line)?;") != 1
             or function_body.count("lower_function_body(g, body, return_line, adjustment, false)?;") != 1
             or codegen.count("    lower_main_prototype(\n") != 1
             or ops.count(truth_body) != 1 or dispatch.count(fixed_return) != 1):

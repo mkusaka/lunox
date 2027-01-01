@@ -1340,7 +1340,7 @@ pub(crate) fn expression(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Res
                 } else if expr is Concat {
                     concat_expression(start, begin, g@, *expr, dest as int);
                 } else {
-                    no_value(start, begin, g@, *expr, dest as int);
+                    closure_expression(start, begin, g@, *expr, dest as int);
                 }
             }
             Ok(())

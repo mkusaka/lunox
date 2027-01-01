@@ -41,6 +41,9 @@ mod vararg_entry;
 #[path = "vararg_scan.rs"]
 mod vararg_scan;
 
+#[path = "child_prototype.rs"]
+mod child_prototype;
+
 #[path = "reply_frame.rs"]
 mod reply_frame;
 
@@ -57,7 +60,7 @@ verus! {
 pub(crate) type M = spec_fn(Ctx, Store) -> Option<(Value, Store)>;
 
 // A finished prototype: its layout and the names of its upvalues.
-pub(crate) struct Ctx { l: Layout, cap: Seq<String>, native_numbers: bool }
+pub(crate) struct Ctx { l: Layout, cap: Seq<String>, native_numbers: bool, child_at: Map<usize,usize> }
 pub(crate) closed spec fn has_native_numbers(x:Ctx) -> bool { x.native_numbers }
 
 // Locals are visible by slot. Every other binding lives outside the frame.
@@ -235,7 +238,10 @@ pub(crate) enum Stmt {
     For(String, Expr, Expr, Box<Expr>, Block),
     ForIn(Vec<String>, Vec<Expr>, Block),
 }
-pub(crate) struct FunctionLines { pub(crate) first: u32, pub(crate) captures: Rc<Vec<String>> }
+pub(crate) struct FunctionLines {
+    pub(crate) first: u32, pub(crate) last: u32, pub(crate) return_line: u32,
+    pub(crate) statements: Rc<Vec<u32>>, pub(crate) captures: Rc<Vec<String>>,
+}
 pub(crate) enum Expr {
     Nil,
     Bool(bool),
@@ -265,6 +271,7 @@ pub(crate) closed spec fn eval(e: Expr, g: Scope, x: Ctx, s: Store) -> Option<(V
         Expr::Int(i) => Some((Value::Int(i), s)),
         Expr::Float(f) => Some((float_result(f.to_bits_spec()), s)),
         Expr::Bytes(b) => Some((text(x.l, b@), s)),
+        Expr::Function(..) => child_prototype::make_source_closure(x,s),
         Expr::Table(fields) => match g.table_slot {
             Some(dest) => table_lowering::eval_table(fields@,dest,Scope { table_slot:None,..g },x,s),
             None => None,
@@ -297,7 +304,6 @@ pub(crate) closed spec fn eval(e: Expr, g: Scope, x: Ctx, s: Store) -> Option<(V
         Expr::Call(..) | Expr::Method(..) => match call_window(e, g, x, s) {
             Some((vs, t)) => requested(vs, x, t), None => None,
         },
-        _ => None,
     }
 }
 
@@ -395,7 +401,7 @@ pub(crate) closed spec fn calls_free(e: Expr, g: Scope, x: Ctx) -> bool
     decreases e,
 {
     match e {
-        Expr::Call(..) | Expr::Method(..) => false,
+        Expr::Call(..) | Expr::Method(..) | Expr::Function(..) => false,
         Expr::Paren(inner) => calls_free(*inner, g, x),
         Expr::Unary(op, inner) => op@ == "not"@ && calls_free(*inner, g, x),
         Expr::Var(name) => slot(name@, g).is_some() || find(x.cap, name@).is_some(),
@@ -1594,16 +1600,41 @@ pub(crate) closed spec fn serves(x: Ctx, g: Gen) -> bool {
     &&& forall |i: int| 0 <= i < x.l.regs.len() ==> #[trigger] x.l.regs@[i] == i
 }
 
-// Any machine state about to run the words emitted since start. Later
-// passes may only change words outside that range.
-pub(crate) closed spec fn starts(start: int, g: Gen, x: Ctx, code: Seq<u32>, c: Snapshot) -> bool {
-    &&& serves(x, g)
+// Installed prototypes and their parent cells must match at every
+// reached CLOSURE. Source identity allocation does not depend on a register.
+#[verifier::opaque]
+pub(crate) closed spec fn closure_schedule(x:Ctx,code:Seq<u32>,c:Snapshot) -> bool {
+    forall |d:Snapshot| #[trigger] reaches(x.l,code,c,d) && x.l.regs.len()<=d.0.len()
+        && 0<=d.3<code.len() && tag(code[d.3])==79 ==>
+        valid(&x.l,d.0,d.1,d.2,d.3,code) && child_prototype::child_index(x,d.2)==bx_of(code[d.3])
+}
+
+proof fn closure_schedule_reached(x:Ctx,code:Seq<u32>,c:Snapshot,d:Snapshot)
+    requires closure_schedule(x,code,c), reaches(x.l,code,c,d),
+    ensures closure_schedule(x,code,d),
+{
+    reveal(closure_schedule);
+    assert forall |e:Snapshot| #[trigger] reaches(x.l,code,d,e) && x.l.regs.len()<=e.0.len()
+        && 0<=e.3<code.len() && tag(code[e.3])==79 implies
+        valid(&x.l,e.0,e.1,e.2,e.3,code) && child_prototype::child_index(x,e.2)==bx_of(code[e.3]) by {
+        join(x.l,code,c,d,e);
+    }
+}
+
+// Word/frame correspondence, also usable by fixed instruction
+// sequences that never allocate a closure.
+pub(crate) closed spec fn wired(start:int,g:Gen,x:Ctx,code:Seq<u32>,c:Snapshot) -> bool {
+    &&& serves(x,g)
     &&& g.code.len() < code.len()
     &&& (x.l.hidden || g.scope.flags == 2 ==> tag(code[0]) == 83)
     &&& forall |i: int| start <= i < g.code.len() ==> #[trigger] code[i] == g.code[i]
     &&& c.3 == start
     &&& g.top <= x.l.regs.len() <= c.0.len()
     &&& forall |i: int| 0 <= i < x.l.up.len() ==> x.l.regs.len() <= #[trigger] x.l.up@[i] < c.0.len()
+}
+
+pub(crate) closed spec fn starts(start:int,g:Gen,x:Ctx,code:Seq<u32>,c:Snapshot) -> bool {
+    wired(start,g,x,code,c) && closure_schedule(x,code,c)
 }
 
 pub(crate) closed spec fn store(g: Gen, x: Ctx, c: Snapshot) -> Store {
@@ -1650,8 +1681,13 @@ pub(crate) closed spec fn later(start: int, a: Gen, b: Gen) -> bool {
 pub(crate) closed spec fn grows(a: Gen, b: Gen) -> bool { later(0, a, b) }
 
 proof fn earlier(start: int, a: Gen, b: Gen, x: Ctx, code: Seq<u32>, c: Snapshot)
-    requires later(start, a, b), starts(start, b, x, code, c),
-    ensures starts(start, a, x, code, c), store(a, x, c) == store(b, x, c),
+    requires later(start,a,b), starts(start,b,x,code,c),
+    ensures starts(start,a,x,code,c), store(a,x,c)==store(b,x,c),
+{ earlier_wired(start,a,b,x,code,c); }
+
+proof fn earlier_wired(start: int, a: Gen, b: Gen, x: Ctx, code: Seq<u32>, c: Snapshot)
+    requires later(start,a,b), wired(start,b,x,code,c),
+    ensures wired(start,a,x,code,c), store(a,x,c)==store(b,x,c),
 {
     assert forall |i: int| 0 <= i < a.constants.len() implies
         x.l.constants@[i] == constant_value(#[trigger] a.constants[i], x.l) by {
@@ -1669,15 +1705,18 @@ proof fn resume(start: int, a: Gen, b: Gen, x: Ctx, code: Seq<u32>, c: Snapshot,
         lands(a, x, code, c, out, d, r, lo, false), a.top <= lo,
     ensures starts(a.code.len() as int, b, x, code, d), store(b, x, d) == out.1,
 {
+    closure_schedule_reached(x,code,c,d);
     assert(d.0.take(b.top) =~= c.0.take(b.top));
 }
 
 proof fn run(start: int, g: Gen, m: M, r: int, lo: int, direct: bool, x: Ctx, code: Seq<u32>, c: Snapshot)
     -> (d: Snapshot)
     requires yields(start, g, m, r, lo, direct), starts(start, g, x, code, c), m(x, store(g, x, c)).is_some(),
-    ensures lands(g, x, code, c, m(x, store(g, x, c)).unwrap(), d, r, lo, direct),
+    ensures lands(g, x, code, c, m(x, store(g, x, c)).unwrap(), d, r, lo, direct), closure_schedule(x,code,d),
 {
-    choose |d: Snapshot| #[trigger] lands(g, x, code, c, m(x, store(g, x, c)).unwrap(), d, r, lo, direct)
+    let d=choose |d: Snapshot| #[trigger] lands(g, x, code, c, m(x, store(g, x, c)).unwrap(), d, r, lo, direct);
+    closure_schedule_reached(x,code,c,d);
+    d
 }
 
 // The emitted code may compute more than the source asks for.
@@ -2332,6 +2371,7 @@ proof fn resumed(start: int, a: Gen, b: Gen, x: Ctx, code: Seq<u32>, c: Snapshot
         lands(a, x, code, c, out, d, r, lo, false), a.top <= lo || lo == 255,
     ensures starts(a.code.len() as int, b, x, code, d), store(b, x, d) == out.1,
 {
+    closure_schedule_reached(x,code,c,d);
     assert(d.0.take(b.top) =~= c.0.take(b.top));
 }
 
@@ -2639,6 +2679,7 @@ proof fn skipped(start: int, a: Gen, t: Gen, b: Gen, e: Gen, m1: M, m2: M, keep:
             assert(regs + d.0.skip(k) =~= d.0);
             let f: Snapshot = (d.0, d.1, d.2, n + 2);
             join(x.l, code, c, d, f);
+            closure_schedule_reached(x,code,c,f);
             assert(d.0.take(e.top) =~= c.0.take(e.top));
             assert(starts(t.code.len() as int, b, x, code, f));
             assert(store(b, x, f) == out.1);
@@ -3923,7 +3964,7 @@ proof fn evals_locals(es: Seq<Expr>, g: Scope, x: Ctx, s: Store)
     }
 }
 
-// A call-free expression leaves the entire store unchanged.
+// An expression with neither a reply nor an allocation leaves the store unchanged.
 proof fn pure(e: Expr, g: Scope, x: Ctx, s: Store)
     requires calls_free(e, g, x),
     ensures
@@ -4020,7 +4061,7 @@ pub(crate) closed spec fn place_pair(x:Ctx,cells:Seq<Value>,p:Place) -> Option<(
 }
 
 pub(crate) closed spec fn named_access(start:int,b:Gen,name:Seq<char>,p:Place,lo:int) -> bool {
-    forall |x:Ctx,code:Seq<u32>,d:Snapshot| #[trigger] starts(start,b,x,code,d)
+    forall |x:Ctx,code:Seq<u32>,d:Snapshot| #[trigger] wired(start,b,x,code,d)
         && binding("_ENV"@,b.scope.locals,x,store(b,x,d)).is_some() ==>
         exists |e:Snapshot| #[trigger] moved(x,code,d,e,b.code.len() as int,lo)
             && place_pair(x,e.0,p)==Some((deref(binding("_ENV"@,b.scope.locals,x,store(b,x,d)).unwrap(),store(b,x,d)),
@@ -4095,7 +4136,7 @@ pub(crate) closed spec fn global_place_layout(a:Gen,b:Gen,name:Seq<char>,p:Place
 
 // A constant string key of a table that is already at hand.
 pub(crate) closed spec fn field_place(a: Gen, b: Gen, source: TableSource, k: int, p: Place, lo: int) -> bool {
-    forall |x: Ctx, code: Seq<u32>, d: Snapshot| #[trigger] starts(a.code.len() as int, b, x, code, d) && source_ok(source, x, lo)
+    forall |x: Ctx, code: Seq<u32>, d: Snapshot| #[trigger] wired(a.code.len() as int, b, x, code, d) && source_ok(source, x, lo)
         ==> exists |e: Snapshot| #[trigger] moved(x, code, d, e, b.code.len() as int, lo)
             && place_pair(x,e.0,p)==Some((source_value(source,x,d.0),constant_value(a.constants[k],x.l)))
             && (field(source_value(source,x,d.0),constant_value(a.constants[k],x.l)).is_some()
@@ -4119,7 +4160,7 @@ proof fn direct_field(a: Gen, source: TableSource, k: int, p: Place, lo: int)
     ensures grows(a, a), field_place(a, a, source, k, p, lo), !(p is Local),
 {
     same(a);
-    assert forall |x: Ctx, code: Seq<u32>, d: Snapshot| #[trigger] starts(a.code.len() as int, a, x, code, d) && source_ok(source, x, lo) implies
+    assert forall |x: Ctx, code: Seq<u32>, d: Snapshot| #[trigger] wired(a.code.len() as int, a, x, code, d) && source_ok(source, x, lo) implies
         exists |e: Snapshot| #[trigger] moved(x, code, d, e, a.code.len() as int, lo)
             && place_pair(x,e.0,p)==Some((source_value(source,x,d.0),constant_value(a.constants[k],x.l)))
             && (field(source_value(source,x,d.0),constant_value(a.constants[k],x.l)).is_some()
@@ -4132,7 +4173,7 @@ proof fn direct_field(a: Gen, source: TableSource, k: int, p: Place, lo: int)
 
 proof fn load_step(a: Gen, b: Gen, x: Ctx, code: Seq<u32>, d: Snapshot, dest: int, k: int)
     requires
-        index_load(a, b, dest, k), starts(a.code.len() as int, b, x, code, d), 0 <= dest < b.stack,
+        index_load(a, b, dest, k), wired(a.code.len() as int, b, x, code, d), 0 <= dest < b.stack,
         0 <= k < a.constants.len(), a.constants[k] is Bytes,
     ensures reaches(x.l, code, d, (d.0.update(dest, constant_value(a.constants[k], x.l)), d.1, d.2, b.code.len() as int)),
 {
@@ -4161,7 +4202,7 @@ proof fn indirect_field(a: Gen, load: Gen, mid: Gen, b: Gen, source: TableSource
     grown(a, mid, b);
     let p = Place::Index(table as usize, key as usize);
     assert(mid.constants[k] == a.constants[k]);
-    assert forall |x: Ctx, code: Seq<u32>, d: Snapshot| #[trigger] starts(a.code.len() as int, b, x, code, d) && source_ok(source, x, lo) implies
+    assert forall |x: Ctx, code: Seq<u32>, d: Snapshot| #[trigger] wired(a.code.len() as int, b, x, code, d) && source_ok(source, x, lo) implies
         exists |e: Snapshot| #[trigger] moved(x, code, d, e, b.code.len() as int, lo)
             && place_pair(x,e.0,p)==Some((source_value(source,x,d.0),constant_value(a.constants[k],x.l)))
             && (field(source_value(source,x,d.0),constant_value(a.constants[k],x.l)).is_some()
@@ -4174,7 +4215,7 @@ proof fn indirect_field(a: Gen, load: Gen, mid: Gen, b: Gen, source: TableSource
             assert(code[d.3] == b.code[d.3]);
             upvalue_step(b, x, code, d, lo, id as int);
             let f: Snapshot = (d.0.update(lo, tv), d.1, d.2, d.3 + 1);
-            assert(starts(mid.code.len() as int, b, x, code, f));
+            assert(wired(mid.code.len() as int, b, x, code, f));
             load_step(mid, b, x, code, f, key, k);
             let e: Snapshot = (f.0.update(key, v), d.1, d.2, b.code.len() as int);
             join(x.l, code, d, f, e);
@@ -4231,7 +4272,7 @@ proof fn global_field(a: Gen, mid: Gen, b: Gen, source: TableSource, name: Seq<c
 {
     grown(a, mid, b);
     if source is Register { slot_below(a, "_ENV"@); }
-    assert forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] starts(a.code.len() as int,b,x,code,c)
+    assert forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] wired(a.code.len() as int,b,x,code,c)
         && binding("_ENV"@,b.scope.locals,x,store(b,x,c)).is_some() implies
         exists |d:Snapshot| #[trigger] moved(x,code,c,d,b.code.len() as int,lo)
             && place_pair(x,d.0,p)==Some((deref(binding("_ENV"@,b.scope.locals,x,store(b,x,c)).unwrap(),store(b,x,c)),
@@ -4240,7 +4281,7 @@ proof fn global_field(a: Gen, mid: Gen, b: Gen, source: TableSource, name: Seq<c
         if let TableSource::Upvalue(id)=source { served(x,b,"_ENV"@,id as int); }
         let env=binding("_ENV"@,b.scope.locals,x,s).unwrap();
         assert(deref(env,s)==source_value(source,x,c.0));
-        assert(starts(mid.code.len() as int,b,x,code,c));
+        assert(wired(mid.code.len() as int,b,x,code,c));
     }
     assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(a.code.len() as int, b, x, code, c)
         && named(name, a.scope)(x, store(b, x, c)).is_some() implies
@@ -4644,11 +4685,35 @@ proof fn literal_constant(e: Expr, k: Constant)
 {
 }
 
+proof fn closure_expression(a:Gen,begin:Gen,b:Gen,e:Expr,dest:int)
+    requires grows(a,begin), a.code==begin.code, child_prototype::appended_closure(begin,b,dest),
+        e is Function, 0<=dest<begin.stack,
+    ensures grows(a,b), emits(a,b,e,dest,dest,false),
+{
+    grown(a,begin,b);
+    let start=a.code.len() as int;
+    let m=meaning(e,a.scope);
+    assert forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] starts(start,b,x,code,c)
+        && m(x,store(b,x,c)).is_some() implies
+            exists |d:Snapshot| #[trigger] lands(b,x,code,c,m(x,store(b,x,c)).unwrap(),d,dest,dest,false) by {
+        assert(code[c.3]==b.code.last());
+        stay(x.l,code,c);
+        assert(valid(&x.l,c.0,c.1,c.2,c.3,code)
+            && child_prototype::child_index(x,c.2)==bx_of(code[c.3])) by { reveal(starts); reveal(closure_schedule); }
+        once(x.l,code,c);
+        let v=Value::Closure(c.2,bx_of(code[c.3]) as usize);
+        let d:Snapshot=(c.0.update(dest,v),c.1,(c.2+1) as usize,c.3+1);
+        super::capture::closure_write(c.0,c.2,code[c.3]);
+        assert(d==transition(&x.l,c.0,c.1,c.2,c.3,code));
+        assert(d.0.skip(x.l.regs.len() as int) =~= c.0.skip(x.l.regs.len() as int));
+        assert(lands(b,x,code,c,m(x,store(b,x,c)).unwrap(),d,dest,dest,false));
+    }
+}
+
 proof fn no_value(a: Gen, begin: Gen, b: Gen, e: Expr, dest: int)
     requires
         grows(a, begin), a.code == begin.code, grows(begin, b), dest <= 255, match e {
             Expr::Table(_) => a.scope.table_slot.is_none(),
-            Expr::Function(..) => true,
             _ => false,
         },
     ensures grows(a, b), emits(a, b, e, dest, dest, false),

@@ -181,10 +181,11 @@ proof fn generic_body(a: Gen, p: Gen, q: Gen, w: Gen, x: Ctx, code: Seq<u32>, c:
         q.scope.flags == w.scope.flags,
         a.code.len() <= p.code.len() <= q.code.len() <= w.code.len(), p.top <= w.stack,
         forall |k: int| p.code.len() <= k < q.code.len() ==> #[trigger] w.code[k] == q.code[k],
-        d.0.len() == c.0.len() && d.3 == p.code.len(),
+        d.0.len() == c.0.len() && d.3 == p.code.len(), reaches(x.l,code,c,d),
     ensures halts(p, q, x, code, d, to),
 {
     let (aq, aw) = (aim(p, q, code), aim(a, w, code));
+    closure_schedule_reached(x,code,c,d);
     served(x, aq, aw);
     assert forall |k: int| p.code.len() <= k < q.code.len() implies #[trigger] code[k] == aq.code[k] by {
         assert(code[k] == aw.code[k]);
@@ -222,7 +223,7 @@ proof fn iterator_body_result(a: Gen, p: Gen, q: Gen, w: Gen, names: Seq<String>
                               x: Ctx, code: Seq<u32>, origin: Snapshot, d: Snapshot, to: int,
                               o: Outcome, v: Store) -> (end: Snapshot)
     requires iterator_words(a, p, q, w, names, body), halts(a, w, x, code, origin, to),
-        d.0.len() == origin.0.len() && d.3 == p.code.len(),
+        d.0.len() == origin.0.len() && d.3 == p.code.len(), reaches(x.l,code,origin,d),
         block_meaning(body, p.scope)(x, store(p, x, d)) == Some((o, v)),
         o is Normal ==> !close_pending(v.log,a.top+3),
     ensures if o is Normal {
@@ -314,6 +315,7 @@ proof fn generic_passes(a: Gen, p: Gen, q: Gen, w: Gen, names: Seq<String>, body
     requires
         iterator_words(a, p, q, w, names, body),
         halts(a, w, x, code, origin, to), c.3 == w.code.len() - 2 && c.0.len() == origin.0.len() && names.len() > 0,
+        reaches(x.l,code,origin,c),
         c.0[a.top] == f && c.0[a.top+1] == state && c.0[a.top+2] == close && c.0[a.top+3] == ctrl,
         advance(iterable(body, p.scope, x), x, store(a, x, c), f, state, close, ctrl, names.len() as int, n).is_some(),
     ensures ({
@@ -344,9 +346,11 @@ proof fn generic_passes(a: Gen, p: Gen, q: Gen, w: Gen, names: Seq<String>, body
     assert(store(p, x, d) == u);
     let (bo, v) = round(u).unwrap();
     assert(block_meaning(body, p.scope)(x, u) == Some((bo, v)));
+    join(x.l,code,origin,c,d);
     let next = iterator_body_result(a, p, q, w, names, body, x, code, origin, d, to, bo, v);
     if bo is Normal {
         join(x.l, code, c, d, next);
+        join(x.l,code,origin,c,next);
         let nf = v.locals[base];
         let ns = v.locals[base+1];
         let nc = v.locals[base+2];

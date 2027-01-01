@@ -1140,6 +1140,7 @@ proof fn prefix_end(a:Gen,m:Gen,b:Gen,fs:Seq<(Option<Expr>,Expr)>,dest:int,i:nat
     let d=choose |d:Snapshot| #[trigger] prefix_landed(a,m,x,code,c,d,p,dest,stored,pending);
     assert(d.0.len()==c.0.len());
     assert(d.3>=a.code.len());
+    closure_schedule_reached(x,code,c,d);
     assert(starts(d.3,b,x,code,d));
     d
 }

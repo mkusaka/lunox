@@ -15,7 +15,7 @@ use super::world_threading::{threaded_reaches, threaded_rejection, threaded_retu
 use crate::branch::threading::{is_jump, same_jump_lengths, unchanged_non_jump};
 
 #[path = "../../src/kernels/function_body.rs"]
-mod kernels;
+pub(super) mod kernels;
 
 verus! {
 
@@ -130,14 +130,39 @@ pub(super) closed spec fn body_returns(b:Gen,x:Ctx,c:Snapshot,entry:int,out:Run)
         }
 }
 
-proof fn raw_body_start(a:Gen,emitted:Gen,raw:Gen,b:Gen,x:Ctx,c:Snapshot,adj:int)
+proof fn published_schedule(x:Ctx,raw:Seq<u32>,special:Seq<u32>,finished:Seq<u32>,c:Snapshot)
+    requires closure_schedule(x,finished,c), raw.len()==special.len(),
+        raw==special || forall |i:int| 0<=i<raw.len() ==> rewritten(raw[i],#[trigger] special[i]),
+        same_jump_exits(special,finished),
+    ensures closure_schedule(x,raw,c),
+{
+    reveal(closure_schedule);
+    assert forall |d:Snapshot| #[trigger] reaches(x.l,raw,c,d) && x.l.regs.len()<=d.0.len()
+        && 0<=d.3<raw.len() && tag(raw[d.3])==79 implies
+            vm::valid(&x.l,d.0,d.1,d.2,d.3,raw) && super::child_prototype::child_index(x,d.2)==bx_of(raw[d.3]) by {
+        if raw!=special { rewritten_reaches(x.l,c,d,raw,special); }
+        assert(raw[d.3]==special[d.3]);
+        assert(!is_jump(special,d.3));
+        threaded_reaches(x.l,special,finished,c,d);
+        unchanged_non_jump(special,finished,d.3);
+        same_jump_lengths(special,finished);
+        assert(finished[d.3]==raw[d.3]);
+        assert(vm::valid(&x.l,d.0,d.1,d.2,d.3,finished));
+        reveal(vm::valid);
+    }
+}
+
+proof fn raw_body_start(a:Gen,emitted:Gen,raw:Gen,b:Gen,x:Ctx,c:Snapshot,adj:int,special:Seq<u32>)
     requires entered(a,emitted), implicit_return(emitted,raw,adj), b==(Gen {code:b.code,..raw}),
+        raw.code.len()==special.len(), raw.code==special || forall |i:int| 0<=i<raw.code.len() ==> rewritten(raw.code[i],#[trigger] special[i]),
+        same_jump_exits(special,b.code),
         begins(a.code.len() as int,b,x,b.code,c),
         x.l.hidden || raw.scope.flags==2 ==> tag(raw.code[0])==83,
     ensures begins(a.code.len() as int,emitted,x,raw.code,c),
 {
     implicit_return_grows(emitted,raw,adj);
     statement::begins_frame(a.code.len() as int,b,x,b.code,c);
+    published_schedule(x,raw.code,special,b.code,c);
     assert(starts(a.code.len() as int,raw,x,raw.code,c)) by {
         reveal(serves);
         reveal(starts);
@@ -215,7 +240,7 @@ pub(super) proof fn compiled_block_returns(a:Gen,b:Gen,body:Block,adj:int,main:b
         assert(raw.scope.flags==a.scope.flags);
         assert(mid.code[0]==a.code[0] && raw.code[0]==mid.code[0]) by { reveal(prefix); }
     }
-    raw_body_start(a,mid,raw,b,x,c,adj);
+    raw_body_start(a,mid,raw,b,x,c,adj,special);
     let d=function_statement_exit(a,mid,body,x,raw.code,c);
     let (_,o,t)=stmt_run(body@,a.scope,x,s).unwrap();
     if let Outcome::Returned(values)=o {
@@ -368,6 +393,11 @@ pub(crate) closed spec fn child_fallthrough(a:Gen,b:Gen,body:Block) -> bool {
         && block_run(body,a.scope,x,store(a,x,c)).unwrap().0 is Normal ==>
         empty_fallthrough(a,b,x,c,block_run(body,a.scope,x,store(a,x,c)).unwrap().1)
 }
+
+pub(super) proof fn child_word_body(a:Gen,b:Gen,body:Block)
+    requires child_fallthrough(a,b,body),
+    ensures function_body_words(a,b,body,body_adjustment(a),false),
+{ reveal(child_fallthrough); }
 
 proof fn body_empty_result(a:Gen,b:Gen,x:Ctx,c:Snapshot,s:Store)
     requires body_returns(b,x,c,a.top,Some((Outcome::Normal,s))),

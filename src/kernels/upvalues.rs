@@ -60,6 +60,8 @@ pub(crate) fn bind_slots(
                 available(locals@,old(captured)@,outer,#[trigger] names@[j]@)) ==> out.is_ok(),
         extends(old(captured)@,final(captured)@),
         final(captured).len()<=old(captured).len()+names.len(),
+        forall |j:int| old(captured).len()<=j<final(captured).len() ==>
+            visible(outer,(#[trigger] final(captured)@[j])@),
         out.is_ok() ==> out.unwrap().len()==names.len() && forall |j:int| 0<=j<names.len() ==>
             selects(locals@,final(captured)@,names@[j]@,#[trigger] out.unwrap()@[j]),
 ))]
@@ -74,6 +76,7 @@ pub(crate) fn descriptors(
         invariant
             hash_set_inv(outer), slots.len()<=names.len(), old(captured).len()+names.len()<=usize::MAX,
             extends(old(captured)@,captured@), captured.len()<=old(captured).len()+slots.len(),
+            forall |j:int| old(captured).len()<=j<captured.len() ==> visible(outer,(#[trigger] captured@[j])@),
             forall |j:int| 0<=j<slots.len() ==>
                 selects(locals@,captured@,names@[j]@,#[trigger] slots@[j]),
         decreases names.len()-slots.len(),
@@ -83,8 +86,10 @@ pub(crate) fn descriptors(
         let name = names[i].as_str();
         #[cfg(verus_keep_ghost)]
         proof_decl! { let ghost before=captured@; }
-        let (stack, index) =
-            resolve_parent(locals, captured, outer, name).ok_or("unresolved parent upvalue")?;
+        let found = resolve_parent(locals, captured, outer, name);
+        #[cfg(verus_keep_ghost)]
+        proof! { resolved_growth(locals@,before,captured@,outer,name@,found); }
+        let (stack, index) = found.ok_or("unresolved parent upvalue")?;
         let slot = child_upvalue(stack, index).ok_or("bytecode operand overflow")?;
         #[cfg(verus_keep_ghost)]
         proof_decl! { let ghost prior=slots@; }
@@ -92,6 +97,9 @@ pub(crate) fn descriptors(
         #[cfg(verus_keep_ghost)]
         proof! {
             assert(extends(before,captured@));
+            assert forall |j:int| old(captured).len()<=j<captured.len() implies visible(outer,(#[trigger] captured@[j])@) by {
+                if j<before.len() { assert(captured@[j]==before[j]); }
+            }
             assert(selects(locals@,captured@,name@,slot));
             assert forall |j:int| 0<=j<slots.len() implies
                 selects(locals@,captured@,names@[j]@,#[trigger] slots@[j]) by {

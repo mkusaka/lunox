@@ -9,6 +9,7 @@ pub(crate) mod bootstrap;
 pub(crate) mod border;
 pub(crate) mod branch;
 pub(crate) mod captures;
+pub(crate) mod child_prototype;
 pub(crate) mod closing;
 pub(crate) mod closure_lowering;
 pub(crate) mod concat;

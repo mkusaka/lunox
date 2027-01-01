@@ -336,11 +336,22 @@ pub(crate) proof fn kept_below(a: Gen, b: Gen, start: int)
 
 pub(crate) fn failure<T>(message: &str) -> (out: Result<T>) ensures out.is_err() { Err(()) }
 
+pub(super) fn child_source(parent:&Generator<'_>,info:&FunctionLines) -> Option<Vec<u8>> { None }
+
 impl Generator<'_> {
-    // Not modeled: these only promise to append code in the same scope.
+    // Source and literal owner metadata do not affect the emitted word.
+    pub(crate) fn record_child(&mut self,info:&FunctionLines,children:Vec<usize>)
+        ensures final(self)@==old(self)@, final(self).proto==old(self).proto,
+    { self.children.push(0); }
+
     pub(crate) fn closure(&mut self, params: &Vec<String>, vararg: &Option<String>, body: &Block, info: &FunctionLines, dest: usize)
         -> (out: Result<()>)
-        requires sane(old(self)@), ensures out.is_ok() ==> grows(old(self)@, final(self)@), { Ok(()) }
+        requires sane(old(self)@), ensures out.is_ok() ==> child_prototype::appended_closure(old(self)@, final(self)@,dest as int),
+        decreases body, 6int,
+    {
+        let variadic=match vararg { Some(name)=>Some(name.as_str()),None=>None };
+        child_prototype::kernels::emit_child(self,params,variadic,body,info,dest,(|_| Vec::new(),|_| Vec::new()))
+    }
 }
 
 }

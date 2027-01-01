@@ -22,6 +22,7 @@ impl Generator<'_> {
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires sane(old(g)@),
     ensures out.is_ok() ==> function_body_words(old(g)@,final(g)@,*body,adjustment as int,main),
+    decreases body,2int,
 ))]
 pub(crate) fn lower_function_body(
     g: &mut Generator<'_>,
@@ -61,6 +62,7 @@ pub(crate) fn lower_function_body(
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires sane(old(g)@),
     ensures out.is_ok() ==> child_fallthrough(old(g)@,final(g)@,*body),
+    decreases body,3int,
 ))]
 pub(crate) fn lower_child_words(
     g: &mut Generator<'_>,

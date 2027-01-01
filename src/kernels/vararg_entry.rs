@@ -161,7 +161,8 @@ impl PackedFields {
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires sane(old(g)@),
-    ensures out.is_ok() ==> child_prologue(old(g)@,final(g)@,match name { Some(n)=>Some(n@), None=>None }),
+    ensures out.is_ok() ==> sane(final(g)@)
+        && child_prologue(old(g)@,final(g)@,match name { Some(n)=>Some(n@), None=>None }),
 ))]
 pub(crate) fn child_vararg_entry(g: &mut Generator<'_>, name: Option<&str>) -> Result<()> {
     #[cfg(verus_keep_ghost)]

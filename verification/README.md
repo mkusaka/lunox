@@ -2896,6 +2896,15 @@ and also applies to a `repeat` condition. This is a lexical certificate,
 not a proof that every parser capture list or `world` satisfies its own
 contract.
 
+[Child prototypes](fragments/child_prototype.rs) checks the production
+body-lowering/descriptor/publication sequence. Ordinary `eval` allocates
+function values without a destination. Its context relates each fresh
+closure identity to the installed executable body; the `CLOSURE` proof
+uses the exact descriptor order and projects the live lexical cell
+addresses, not their current contents. The shared function-body theorem
+handles execution with the related child entry frame. Calls from other
+code remain under **replies**.
+
 [Prototype publication](fragments/prototype_lines.rs) preserves instruction
 words, constant contents, upvalue descriptors and frame sizes at every
 child index. Debug finalization moves the exact constants and children;

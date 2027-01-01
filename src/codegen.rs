@@ -2,13 +2,13 @@
 //! Each expression owns its destination register and all higher temporaries.
 use crate::chunk::{Constant, MAX_SHORT_STRING, Proto};
 use crate::compiler::{Block, Expr, FunctionLines, Stmt};
+use crate::kernels::child_prototype::emit_child;
 #[cfg(kani)]
 use crate::kernels::constructor::constructor_hints;
-use crate::kernels::emitter::byte;
+#[cfg(test)]
 use crate::kernels::environment::child_environment;
 use crate::kernels::expression::expression;
-use crate::kernels::function_body::{lower_child_words, lower_main_prototype};
-use crate::kernels::function_parameters::parameter_layout;
+use crate::kernels::function_body::lower_main_prototype;
 use crate::kernels::global_declaration::global_declaration;
 use crate::kernels::goto_lowering::{Label, collect_labels, label_scope};
 #[cfg(test)]
@@ -20,9 +20,6 @@ use crate::kernels::sequence::has_closer;
 use crate::kernels::statement::statements;
 #[cfg(test)]
 use crate::kernels::upvalues::child_upvalue;
-use crate::kernels::upvalues::descriptors;
-use crate::kernels::vararg_entry::child_vararg_entry;
-use crate::kernels::vararg_scan::select_child_vararg;
 #[cfg(any(test, kani))]
 use crate::opcode::{Instruction, Opcode as Op};
 use std::collections::HashSet;
@@ -35,6 +32,14 @@ pub(crate) const PF_VAHID: u8 = 1;
 pub(crate) const PF_VATAB: u8 = 2;
 
 pub(crate) type Result<T> = std::result::Result<T, String>;
+
+pub(crate) fn child_source(parent: &Generator<'_>, info: &FunctionLines) -> Option<Vec<u8>> {
+    parent
+        .proto
+        .source
+        .clone()
+        .or_else(|| info.source.as_deref().cloned())
+}
 
 #[cold]
 pub(crate) fn failure<T>(message: &str) -> Result<T> {
@@ -257,7 +262,7 @@ impl Generator<'_> {
     // Statement lines exclude nested bodies. Estimate five instructions
     // per statement plus the implicit return, with a bounded reservation
     // even for a caller-supplied line table. Both vectors can still grow.
-    fn reserve_body(&mut self) {
+    pub(crate) fn reserve_body(&mut self) {
         if let Some(lines) = self.lines {
             let hint = lines
                 .len()
@@ -273,6 +278,7 @@ impl Generator<'_> {
         self.end_locals_encoded(top, String::into_bytes);
     }
 
+    #[cfg(test)]
     fn finish(self) -> Lowered {
         self.finish_with_names(String::into_bytes, capture_debug_bytes)
     }
@@ -285,69 +291,19 @@ impl Generator<'_> {
         info: &FunctionLines,
         dest: usize,
     ) -> Result<()> {
-        let outer = child_environment(&self.outer, &self.captured, &self.locals);
-        let lowered = self.child_proto(
+        emit_child(
+            self,
             params,
             variadic.as_deref(),
             body,
             info,
-            self.proto.source.clone(),
-            outer,
-        )?;
-        self.children.push(Origin::source(info, lowered.children));
-        self.install_child(lowered.proto, dest)
+            dest,
+            (String::into_bytes, capture_debug_bytes),
+        )
     }
 
-    fn child_proto(
-        &mut self,
-        params: &[String],
-        variadic: Option<&str>,
-        body: &Block,
-        info: &FunctionLines,
-        source: Option<Vec<u8>>,
-        outer: HashSet<String>,
-    ) -> Result<Lowered> {
-        let (indexed, flags) = select_child_vararg(variadic, body);
-        let (num_params, locals) = parameter_layout(params)?;
-        let mut child = Generator {
-            children: Vec::new(),
-            literals: Default::default(),
-            debug_slots: Vec::new(),
-            indexed_vararg: indexed.map(str::to_owned),
-            lines: Some(&info.statements),
-            line: info.first,
-            previous_line: info.first,
-            last_line: info.first,
-            labels: Vec::new(),
-            proto: Proto {
-                source: source.or_else(|| info.source.as_deref().cloned()),
-                line_defined: info.first,
-                last_line_defined: info.last,
-                num_params,
-                flags,
-                max_stack: byte(params.len().max(2))?,
-                ..Proto::default()
-            },
-            top: params.len(),
-            locals,
-            exits: Vec::new(),
-            inside_closing_scope: false,
-            // First-use order is still determined by upvalue_slot. Only
-            // use the lexical count as a hint, bounded by the wire limit.
-            captured: Vec::with_capacity(info.captures.len().min(u8::MAX as usize)),
-            outer,
-        };
-        child.reserve_body();
-        child_vararg_entry(&mut child, variadic)?;
-        lower_child_words(&mut child, body, info.return_line)?;
-        byte(child.captured.len())?;
-        child.proto.upvalues = descriptors(
-            &self.locals,
-            &mut self.captured,
-            &self.outer,
-            &child.captured,
-        )?;
-        Ok(child.finish())
+    pub(crate) fn record_child(&mut self, info: &FunctionLines, children: Vec<Origin>) {
+        self.children.push(Origin::source(info, children));
     }
 
     // Labels of a block are declared only when it has some, which keeps the
