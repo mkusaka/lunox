@@ -33,7 +33,13 @@ assume_specification[fold_native_binary](op: &'static str, l: Constant, r: Const
 
 // The numbers premise fixes these two replies for the original typed
 // inputs. No identity such as commutativity of the opaque part is assumed.
-pub(crate) uninterp spec fn numeric_unary_reply(op:Seq<char>, v:Value) -> Option<Value>;
+pub(crate) uninterp spec fn binary64_negation(v:Value) -> Option<Value>;
+pub(crate) open spec fn numeric_unary_reply(op:Seq<char>, v:Value) -> Option<Value> {
+    if op=="~"@ {
+        match bind::table_key(v) { Some(Value::Int(i)) => Some(Value::Int(!i)), _ => None }
+    } else if op=="-"@ { binary64_negation(v) }
+    else { None }
+}
 pub(crate) uninterp spec fn numeric_binary_reply(event:usize, l:Value, r:Value) -> Option<Value>;
 
 pub(crate) open spec fn model_number(v:Value) -> bool { v is Int || v is FloatBits || v is FloatImmediate }

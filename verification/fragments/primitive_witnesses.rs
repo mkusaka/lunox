@@ -21,6 +21,35 @@ fn integer_folds(Ghost(g): Ghost<Scope>, Ghost(x): Ghost<Ctx>, Ghost(s): Ghost<S
     let _ = folded_number(&added);
 }
 
+fn float_negation(Ghost(x): Ghost<Ctx>)
+    requires folding::numeric_unary_reply("-"@, Value::FloatBits(0x3ff8_0000_0000_0000u64))
+        == Some(Value::FloatBits(0xbff8_0000_0000_0000u64)),
+{
+    let name = "n".to_string();
+    let left = Expr::Var("n".to_string());
+    let ghost a = left;
+    let expr = Expr::Unary("-", Box::new(left));
+    let arg = Expr::Var("n".to_string());
+    let ghost operand = arg;
+    let bitwise = Expr::Unary("~", Box::new(arg));
+    let ghost g = Scope { locals:seq![(name, 0usize)], vararg:None, fixed:0, flags:0, table_slot:None };
+    let ghost v = Value::FloatBits(0x3ff8_0000_0000_0000u64);
+    let ghost s = Store { locals:seq![v], outside:Seq::empty(), log:Seq::empty(), id:0 };
+    proof {
+        words();
+        assert(variable("n"@, g.locals, x, s) == Some(Ref::Slot(0)));
+        assert(place_of(a, g, x, s) == Some((Ref::Slot(0), s)));
+        assert(eval(a, g, x, s) == Some((v, s)));
+        assert(eval(expr, g, x, s) == Some((Value::FloatBits(0xbff8_0000_0000_0000u64), s)));
+        let k = Value::FloatBits(0x40f0_0010_0000_0000u64);
+        let t = Store { locals: seq![k], ..s };
+        assert(bind::table_key(Value::FloatBits(0x40f0_0010_0000_0000u64)) == Some(Value::Int(65537))) by (compute_only);
+        assert(place_of(operand,g,x,t)==Some((Ref::Slot(0),t)));
+        assert(eval(operand,g,x,t)==Some((k,t)));
+        assert(eval(bitwise,g,x,t)==Some((Value::Int(-65538i64),t)));
+    }
+}
+
 fn boolean_raw_key(Ghost(x): Ghost<Ctx>) {
     let name = "t".to_string();
     let name_ref = Expr::Var("t".to_string());

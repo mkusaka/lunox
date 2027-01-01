@@ -189,7 +189,7 @@ pub(crate) closed spec fn operate(op: Seq<char>, a: Value, b: Value) -> Option<V
 
 pub(crate) closed spec fn unary(op: Seq<char>, a: Value) -> Option<Value> {
     if op == "not"@ { Some(Value::Bool(!live(a))) }
-    else if (op == "-"@ || op == "~"@) && a is Int { folding::numeric_unary(op,a) }
+    else if op == "-"@ || op == "~"@ { folding::numeric_unary(op,a) }
     else if op == "#"@ {
         if a is Text && a->Text_1 <= i64::MAX { Some(Value::Int(a->Text_1 as i64)) } else { None }
     } else { None }
@@ -913,8 +913,9 @@ pub(crate) closed spec fn unary_tag(w: u32) -> bool { tag(w) == 49 || tag(w) == 
 pub(crate) closed spec fn unary_packet(l: Layout, a: Snapshot, code: Seq<u32>) -> Option<(Request, Seq<Value>)> {
     let w = code[a.3];
     let v = a.0[b_of(w)];
-    if 0 <= a.3 < code.len() && unary_tag(w) && a_of(w) < l.regs.len() && b_of(w) < l.regs.len() <= a.0.len()
-        && v is Table { Some((Request::Unary(tag(w)), seq![v, v])) }
+    if 0 <= a.3 < code.len() && unary_tag(w) && a_of(w) < l.regs.len() && b_of(w) < l.regs.len() <= a.0.len() {
+        Some((Request::Unary(tag(w)), seq![v, v]))
+    }
     else { None }
 }
 
@@ -1431,7 +1432,7 @@ proof fn answer_math(l: Layout, a: Snapshot, code: Seq<u32>, event: usize, left:
 proof fn answer_unary(l: Layout, a: Snapshot, code: Seq<u32>, op: u32, v: Value, dest: int, vs: Seq<Value>, h: Heap)
     requires
         !valid(&l, a.0, a.1, a.2, a.3, code), a_of(code[a.3]) == dest, unary_tag(code[a.3]),
-        unary_packet(l, a, code) == Some((Request::Unary(op), seq![v, v])),
+        unary_packet(l, a, code) == Some((Request::Unary(op), seq![v, v])), numeric_answer(l,a,code).is_none(),
         ask(Request::Unary(op), seq![v, v], heap(l, a)) == Some((vs, h)),
     ensures reaches(l, code, a,
         (a.0.take(l.regs.len() as int).update(dest, first_result(vs)) + h.outside, h.log, h.id, a.3 + 1)),
@@ -1696,11 +1697,9 @@ pub(crate) closed spec fn acted(m: M, f: ValueAction) -> M {
 }
 
 pub(crate) closed spec fn unary_action(op: Seq<char>) -> ValueAction {
-    |x: Ctx, v: Value, s: Store| match if x.native_numbers && (op=="-"@ || op=="~"@) {
-        folding::numeric_unary(op,v)
-    } else { unary(op,v) } {
+    |x: Ctx, v: Value, s: Store| match unary(op,v) {
         Some(w) => Some((w, s)),
-        None => if (op == "-"@ || op == "~"@ || op == "#"@) && v is Table {
+        None => if op == "-"@ || op == "~"@ || op == "#"@ {
             request_value(x, Request::Unary(unary_code(op)), seq![v, v], s)
         } else { None },
     }
@@ -2478,7 +2477,8 @@ proof fn unary_step(a: Gen, b: Gen, op: Seq<char>, dest: int, src: int)
             let req = Request::Unary(unary_code(op));
             let (vs, h) = ask(req, seq![v, v], heap(x.l, d)).unwrap();
             let regs = d.0.take(x.l.regs.len() as int);
-            assert(regs[src] == v && v is Table);
+            assert(regs[src] == v);
+            assert(numeric_answer(x.l,d,code).is_none());
             assert(!crate::valid(w, regs, x.l.constants@, d.3, code));
             assert(unary_packet(x.l, d, code) == Some((req, seq![v, v])));
             answer_unary(x.l, d, code, unary_code(op), v, dest, vs, h);
