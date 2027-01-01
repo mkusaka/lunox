@@ -242,7 +242,7 @@ pub(crate) struct Generator<'a> {
     pub(crate) lines: Option<&'a [u32]>,
     pub(crate) line: u32,
     pub(crate) previous_line: u32,
-    last_line: u32,
+    pub(crate) last_line: u32,
     labels: Vec<std::collections::HashMap<String, Label>>,
     pub(crate) proto: Proto,
     pub(crate) top: usize,
@@ -270,37 +270,18 @@ impl Generator<'_> {
     }
 
     pub(crate) fn end_locals(&mut self, top: usize) {
-        // Each caller discards the ending bindings immediately afterwards.
-        // Both stacks are register-ordered. Hidden loop state has a debug
-        // slot but no lexical binding, so leave the next name for its slot.
-        let mut remaining = self.locals.len();
-        while self.debug_slots.len() > top {
-            if let Some(i) = self.debug_slots.pop() {
-                let reg = self.debug_slots.len();
-                let next = lowering::ending_binding(&self.locals, remaining, reg);
-                let name = if next == remaining {
-                    b"(for state)".to_vec()
-                } else {
-                    remaining = next;
-                    std::mem::take(&mut self.locals[next].0).into_bytes()
-                };
-                let local = &mut self.proto.debug.locals[i];
-                local.name = Some(name);
-                local.end_pc = self.proto.code.len() as u32;
-            }
-        }
+        self.end_locals_encoded(top, String::into_bytes);
     }
 
     // All child descriptors have resolved their captures before this
     // point. Transfer each UTF-8 allocation directly to the debug record.
     fn finish(mut self) -> Lowered {
-        self.end_locals(0);
-        self.flush_lines();
-        self.proto.debug.upvalue_names = self
-            .captured
-            .into_iter()
-            .map(|name| Some(name.into_bytes()))
-            .collect();
+        self.finish_debug(String::into_bytes, |captures| {
+            captures
+                .into_iter()
+                .map(|name| Some(name.into_bytes()))
+                .collect()
+        });
         Lowered {
             proto: self.proto,
             children: self.children,
@@ -436,40 +417,6 @@ impl Generator<'_> {
         Ok(declared)
     }
 
-    pub(crate) fn current_line(&self) -> u32 {
-        self.line
-    }
-
-    pub(crate) fn statement_line(&mut self) -> Result<()> {
-        if let Some(lines) = self.lines {
-            self.flush_lines();
-            let (&line, remaining) = lines.split_first().ok_or("missing statement line")?;
-            self.lines = Some(remaining);
-            self.line = line;
-            if self.proto.line_defined != 0 {
-                self.proto.last_line_defined = self.proto.last_line_defined.max(self.line);
-            }
-        }
-        Ok(())
-    }
-
-    pub(crate) fn end_statement_lines(&mut self, outer_line: u32) {
-        self.flush_lines();
-        // A trailing label emits nothing but still advances the line.
-        self.last_line = self.previous_line.max(self.line);
-        self.line = outer_line;
-    }
-
-    // Locals that began after a fused LOADNIL now begin at it.
-    pub(crate) fn fused_word(&mut self, pc: usize) {
-        for local in self.proto.debug.locals.iter_mut().rev() {
-            if local.start_pc as usize <= pc {
-                break;
-            }
-            local.start_pc = pc as u32;
-        }
-    }
-
     #[cold]
     pub(crate) fn close_labels(&mut self, start: usize) -> Result<()> {
         for label in self
@@ -503,20 +450,6 @@ impl Generator<'_> {
                 .iter()
                 .any(|u| u.in_stack && usize::from(u.index) == reg)
         })
-    }
-
-    // Lua closes a block and jumps out of it before consuming 'end' or
-    // 'else', so these instructions stay on the line of the body.
-    // ponytail: the last emitted line, not the last token of the body.
-    // They differ only when the final statement spans several lines.
-    pub(crate) fn enter_last_line(&mut self) -> u32 {
-        self.flush_lines();
-        std::mem::replace(&mut self.line, self.last_line)
-    }
-
-    pub(crate) fn leave_line(&mut self, line: u32) {
-        self.flush_lines();
-        self.line = line;
     }
 
     // The statements whose lowering has no theorem yet; the rest are

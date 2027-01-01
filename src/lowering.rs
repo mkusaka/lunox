@@ -3,11 +3,10 @@
 //! The verifier checks the two words and the unchanged code prefix.
 #[cfg(test)]
 pub(super) use crate::kernels::loop_words::loop_words;
-pub(super) use crate::kernels::lowering::ending_binding;
 #[cfg(test)]
 pub(super) use crate::kernels::{
     branch::{boolean_words, jump_word},
-    lowering::{emit_immediate, emit_register, local_slot},
+    lowering::{emit_immediate, emit_register, ending_binding, local_slot},
 };
 
 #[cfg(test)]

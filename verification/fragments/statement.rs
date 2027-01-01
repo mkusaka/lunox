@@ -3820,6 +3820,12 @@ pub(crate) closed spec fn renamed(a: Gen, b: Gen, locals: Seq<(String, usize)>) 
     b == (Gen { scope: Scope { locals: locals, ..a.scope }, ..a })
 }
 
+pub(super) proof fn renamed_fields(a:Gen,b:Gen,locals:Seq<(String,usize)>)
+    requires b==(Gen { scope:Scope {locals,..a.scope},..a }),
+    ensures renamed(a,b,locals),
+{
+}
+
 // Ending the locals from top on keeps the bindings the statement found.
 proof fn same_prefix(outer: Seq<(String, usize)>, before: Seq<(String, usize)>, named: Seq<(String, usize)>, top: int)
     requires
@@ -3844,8 +3850,6 @@ impl Generator<'_> {
     pub(crate) fn captures_since(&self, first: usize) -> bool { false }
     pub(crate) fn captures_register(&self, first: usize, reg: usize) -> bool { false }
     // Line records do not change the trace.
-    pub(crate) fn enter_last_line(&mut self) -> (line: u32) ensures final(self)@ == old(self)@ { 0 }
-    pub(crate) fn leave_line(&mut self, line: u32) ensures final(self)@ == old(self)@ {}
     // Debug records take the names of the ending bindings, so only the
     // bindings below top keep theirs.
     pub(crate) fn end_locals(&mut self, top: usize)
@@ -3856,7 +3860,9 @@ impl Generator<'_> {
                 &&& #[trigger] final(self).locals@[i].1 == old(self).locals@[i].1
                 &&& old(self).locals@[i].1 < top ==> final(self).locals@[i] == old(self).locals@[i]
             },
-    {}
+    {
+        self.end_locals_encoded(top, |_:String| Vec::<u8>::new());
+    }
 
     // The flags of the prototype decide the C of a return.
     pub(crate) fn return_adjustment(&self) -> usize { 0 }
@@ -3865,10 +3871,6 @@ impl Generator<'_> {
     pub(crate) fn declare_labels(&mut self, body: &Block, repeat: bool) -> (out: Result<bool>)
         ensures final(self)@ == old(self)@, out.is_ok() ==> out.unwrap() == declares_label(body@),
     { failure("not modeled") }
-    pub(crate) fn current_line(&self) -> u32 { 0 }
-    pub(crate) fn statement_line(&mut self) -> (out: Result<()>) ensures final(self)@ == old(self)@ { Ok(()) }
-    pub(crate) fn end_statement_lines(&mut self, outer_line: u32) ensures final(self)@ == old(self)@ {}
-    pub(crate) fn fused_word(&mut self, pc: usize) ensures final(self)@ == old(self)@ {}
     // Assumed: gotos are patched only in the block that is closing.
     pub(crate) fn close_labels(&mut self, start: usize) -> (out: Result<()>)
         ensures
