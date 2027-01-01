@@ -206,7 +206,14 @@ proof fn error_dispatch(l:Layout,d:Snapshot,code:Seq<u32>)
     assert(world_trace(l,d,code,1)==Some(world_step(l,d,code))) by { reveal_with_fuel(world_trace,2); }
     trace_entry_size(l,code,d,1);
     reveal(world_step);
-    if tag(w)==54 && close_pending(d.1,a_of(w)) {} else if let Some(out)=indexed_answer(l,d,code) {
+    if tag(w)==54 {
+        if !close_pending(d.1,a_of(w)) {
+            assert(heap(l,d).log==d.1) by { reveal(heap); }
+            assert(drain_scope(a_of(w) as usize,d.0.take(l.regs.len() as int),heap(l,d),None)
+                ==Some((None,heap(l,d)))) by { reveal(drain_scope); }
+            assert(world_step(l,d,code).3==d.3+1);
+        }
+    } else if let Some(out)=indexed_answer(l,d,code) {
         assert(out.3==d.3+1) by { reveal(indexed_answer); }
     } else if numeric_answer(l,d,code).is_some() { reveal(math_answered); }
     else if valid(&l,d.0,d.1,d.2,d.3,code) {
