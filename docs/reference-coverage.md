@@ -50,9 +50,11 @@ separately profiled source and generated-binary comparisons.
 
 `base-coverage.lua` reaches the conversion failures and signed radix paths,
 finalizer GC rejection, loading modes and environments, and the `dofile`
-continuation and syntax error. The different diagnostic when a virtual file
-cannot be opened is recorded in [porting.md](porting.md); the fixture compares
-an actual chunk syntax error, exercising `luaB_dofile`'s failure return.
+continuation and syntax error. Its virtual missing-file probe and
+`base-file-errors.lua` compare both `loadfile` and `dofile`: the loaders
+share the open diagnostic (filename and errno text) and the read diagnostic
+(filename only, since Lua clears errno). Rust host callbacks retain their
+own policy error messages.
 
 `string-pack-coverage.lua` reproduces two consequences of the same bound:
 `string.pack` reported Lunox's buffer limit instead of Lua's `result too long`

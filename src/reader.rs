@@ -1,5 +1,7 @@
 //! Snapshots from an explicit FileLoader. Writes require a separate callback.
 //! Lua handles are opaque userdata. The bytes and cursor stay private to this VM.
+#[cfg(feature = "c-host")]
+use super::files::FileError;
 use super::{DeferredMap, Key, Lua, Rc, RefCell, Result, Value, Values, bytes, render};
 use crate::kernels::finalization::{plain_stream, standard_stream};
 #[cfg(all(feature = "c-host", target_os = "linux"))]
@@ -64,13 +66,21 @@ pub(super) fn io_failure(error: std::io::Error) -> Values {
     if error.raw_os_error() == Some(0) {
         return failure("(no extra info)", 0);
     }
-    let text = error.to_string();
-    let Some(code) = error.raw_os_error() else {
-        return failure(&text, 5);
-    };
-    // Lua returns strerror and the errno separately. Keep custom errors intact.
-    let suffix = format!(" (os error {code})");
-    failure(text.strip_suffix(&suffix).unwrap_or(&text), i64::from(code))
+    failure(
+        &io_error_text(&error),
+        i64::from(error.raw_os_error().unwrap_or(5)),
+    )
+}
+
+pub(super) fn io_error_text(error: &std::io::Error) -> String {
+    let mut text = error.to_string();
+    // Keep the strerror text, but not Rust's appended numeric errno.
+    if let Some(code) = error.raw_os_error()
+        && let Some(reason) = text.strip_suffix(&format!(" (os error {code})"))
+    {
+        text.truncate(reason.len());
+    }
+    text
 }
 
 fn write_live(pipe: &mut dyn WritePipe, id: usize, args: &[Value]) -> Result<Values> {
@@ -1198,7 +1208,7 @@ impl Lua {
                     Vec::new()
                 }
                 #[cfg(feature = "c-host")]
-                Err(message) if self.peer.is_some() && message == "no such file" => {
+                Err(FileError::Missing) if self.peer.is_some() => {
                     // The workspace never opens a host path. Keep the caller's
                     // filename as raw bytes when reporting a lookup failure.
                     let mut values = io_failure(std::io::Error::from_raw_os_error(2));
@@ -1218,7 +1228,7 @@ impl Lua {
                     values[1] = Value::bytes(error);
                     return Ok(values);
                 }
-                Err(message) => return Ok(failure(&message, 2)),
+                Err(error) => return Ok(failure(&String::from(error), 2)),
             }
         };
         // Refuse before invoking a writer that could truncate an existing file.

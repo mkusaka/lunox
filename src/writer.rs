@@ -1,4 +1,5 @@
 //! Optional virtual filesystem mutations. No process-wide state is changed.
+use crate::vm::files::{FileError, FileRead};
 use crate::{Lua, Value};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -213,7 +214,7 @@ impl Lua {
                 if name.is_none() {
                     Ok(Vec::new())
                 } else {
-                    Err("no such file".into())
+                    Err(FileError::Missing)
                 }
             },
             |_| false,
@@ -224,7 +225,7 @@ impl Lua {
         &mut self,
         tree: bool,
         aliases: bool,
-        fallback: impl Fn(Option<&[u8]>) -> Result<Vec<u8>, String> + 'static,
+        fallback: impl Fn(Option<&[u8]>) -> FileRead + 'static,
         reserved: impl Fn(&[u8]) -> bool + 'static,
     ) {
         let data = Rc::new(RefCell::new(TempFiles {
@@ -232,10 +233,10 @@ impl Lua {
             ..TempFiles::default()
         }));
         let files = data.clone();
-        self.set_file_loader(move |name| {
+        self.install_file_loader(move |name| {
             if let Some(path) = name {
                 if matches!(path, b"/dev/null" | b"/dev/full") {
-                    return Err("write-only virtual stream".into());
+                    return Err(FileError::Message("write-only virtual stream".into()));
                 }
                 // Lua's default package.path uses "./?.lua".
                 let key = if aliases {

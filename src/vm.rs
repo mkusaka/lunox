@@ -3690,7 +3690,7 @@ mod test_stack;
 mod test_stats;
 
 #[path = "files.rs"]
-mod files;
+pub(crate) mod files;
 #[path = "gmatch.rs"]
 mod gmatch;
 #[path = "os.rs"]
