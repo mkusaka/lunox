@@ -4,6 +4,10 @@
 use vstd::prelude::*;
 pub(crate) use super::{scalar_value, Value};
 
+#[path = "distinct.rs"]
+mod cells;
+pub(crate) use cells::distinct_ids;
+
 #[path = "../../src/kernels/arguments.rs"]
 mod arguments;
 #[path = "../../src/kernels/at.rs"]
@@ -33,8 +37,10 @@ impl Default for Spill {
 
 pub trait Cells: Sized {
     spec fn view(&self) -> Seq<Value>;
+    // The cell of each register.
+    spec fn ids(&self) -> Seq<int>;
     // Every index has a cell no other index has.
-    spec fn distinct(&self) -> bool;
+    open spec fn distinct(&self) -> bool { distinct_ids(self.ids()) }
     fn width(&self) -> (n: usize)
         ensures n == self.view().len();
     fn get(&self, n: usize) -> (out: Value)
