@@ -2593,146 +2593,210 @@ proof fn ticket_advance(s: Seq<Waiting>, started: Set<nat>, left: Set<nat>, i: n
     reveal(lifecycle);
 }
 
-#[verifier::rlimit(20)]
-fn heap_sequence(events: &Vec<HeapMove>, root: usize, base: (usize, usize),
-    base_yield: Option<usize>, here: usize)
-    requires events.len() < usize::MAX / 2, (base.0 as int + base.1 as int) < usize::MAX,
-{
-    broadcast use {group_hash_axioms, vstd::laws_eq::group_laws_eq};
-    let mut states: HashMap<usize, State> = HashMap::new();
-    let mut children: Vec<Waiting> = Vec::new();
-    let mut current = root;
-    let mut native = base.0;
-    let mut sync = base.1;
-    let mut close_floor = 0usize;
-    let mut yield_depth = base_yield;
-    let ghost mut started = Set::<nat>::empty();
-    let ghost mut left = Set::<nat>::empty();
-    proof {
-        reveal(parked_children);
-        reveal(lifecycle);
+pub(crate) trait ChildLoop<C, A, R, S>: Sized {
+    type Context;
+    spec fn context(&self) -> Self::Context;
+    spec fn ready(&self, children: Seq<C>) -> bool;
+    spec fn done(&self) -> bool;
+
+    fn step(&mut self, children: &mut Vec<C>, action: A) -> (next: ChildStep<R, S>)
+        requires old(self).ready(old(children)@),
+        ensures final(self).ready(final(children)@), final(self).context() == old(self).context(),
+            next is Stop && final(children)@.len() == 0 ==> final(self).done();
+    fn push_child(&mut self, children: &mut Vec<C>, request: R) -> A
+        requires old(self).ready(old(children)@),
+        ensures final(self).ready(final(children)@), final(self).context() == old(self).context();
+    fn resume_parent(&mut self, child: C, stop: S, remaining: Ghost<Seq<C>>) -> A
+        requires old(self).ready(remaining@.push(child)),
+        ensures final(self).ready(remaining@), final(self).context() == old(self).context();
+}
+
+struct HeapTrace<'a> {
+    events: &'a Vec<HeapMove>,
+    i: usize,
+    states: HashMap<usize, State>,
+    root: usize,
+    base: (usize, usize),
+    base_yield: Option<usize>,
+    here: usize,
+    current: usize,
+    native: usize,
+    sync: usize,
+    close_floor: usize,
+    yield_depth: Option<usize>,
+    started: Ghost<Set<nat>>,
+    left: Ghost<Set<nat>>,
+}
+
+enum HeapStop { Yield, Return, Raise }
+
+impl<'a> ChildLoop<Waiting, (), &'a HeapMove, HeapStop> for HeapTrace<'a> {
+    type Context = (Seq<HeapMove>, usize, (usize, usize), Option<usize>, usize);
+    spec fn context(&self) -> Self::Context {
+        (self.events@, self.root, self.base, self.base_yield, self.here)
     }
-    let mut i = 0usize;
-    while i < events.len() || children.len() > 0
-        invariant i <= events.len(), events.len() < usize::MAX / 2,
-            children.len() <= i,
-            hash_map_inv(&states), states@.dom().len() <= i,
-            parked_children(children@, states@, root, base, base_yield, here),
-            lifecycle(children@, started, left, i as nat),
-            current == current_of(children@, root), yield_depth == yield_of(children@, base_yield, here),
-            children@.len() == 0 ==> (native, sync) == base && close_floor == 0,
-            children@.len() > 0 ==> native >= children@.last().floor,
-            (native as int + sync as int) < usize::MAX,
-            (base.0 as int + base.1 as int) < usize::MAX,
-        decreases events.len() - i, children.len(),
-    {
-        // Drain any live children at the end; this is not a fairness claim
-        // about guest code or about a host choosing to resume a coroutine.
-        let fallback = HeapMove::Return;
-        let event = if i < events.len() { &events[i] } else { &fallback };
+    spec fn done(&self) -> bool { self.i == self.events.len() }
+    spec fn ready(&self, children: Seq<Waiting>) -> bool {
+        &&& self.i <= self.events.len() < usize::MAX / 2 && children.len() <= self.i
+        &&& hash_map_inv(&self.states) && self.states@.dom().len() <= self.i
+        &&& parked_children(children, self.states@, self.root, self.base, self.base_yield, self.here)
+        &&& lifecycle(children, self.started@, self.left@, self.i as nat)
+        &&& self.current == current_of(children, self.root)
+        &&& self.yield_depth == yield_of(children, self.base_yield, self.here)
+        &&& children.len() == 0 ==> (self.native, self.sync) == self.base && self.close_floor == 0
+        &&& children.len() > 0 ==> self.native >= children.last().floor
+        &&& (self.native as int + self.sync as int) < usize::MAX
+        &&& (self.base.0 as int + self.base.1 as int) < usize::MAX
+    }
+
+    fn step(&mut self, children: &mut Vec<Waiting>, _: ()) -> ChildStep<&'a HeapMove, HeapStop> {
+        if self.i == self.events.len() {
+            // Explicitly drain the input trace, not a fairness claim.
+            return ChildStep::Stop(HeapStop::Return);
+        }
+        let event = &self.events[self.i];
+        if children.is_empty() {
+            return ChildStep::Resume(event);
+        }
+        match event {
+            HeapMove::Yield => ChildStep::Stop(HeapStop::Yield),
+            HeapMove::Return => ChildStep::Stop(HeapStop::Return),
+            HeapMove::Raise => ChildStep::Stop(HeapStop::Raise),
+            HeapMove::Reset(id) if *id == self.current => ChildStep::Stop(HeapStop::Return),
+            _ => ChildStep::Resume(event),
+        }
+    }
+
+    #[verifier::rlimit(60)]
+    fn push_child(&mut self, children: &mut Vec<Waiting>, event: &'a HeapMove) {
+        broadcast use {group_hash_axioms, vstd::laws_eq::group_laws_eq};
+        if self.i == self.events.len() { return; }
+        let i = self.i;
+        let (root, here) = (self.root, self.here);
+        let ghost (base, base_yield) = (self.base, self.base_yield);
         let ghost s = children@;
-        let ghost table = states@;
+        let ghost table = self.states@;
         let ghost mut added = false;
         match event {
             HeapMove::New(id) => {
-                if *id != root && !states.contains_key(id) {
-                    states.insert(*id, State::New(Value::Nil));
+                if *id != root && !self.states.contains_key(id) {
+                    self.states.insert(*id, State::New(Value::Nil));
                     proof { parked_update(s, table, root, base, base_yield, here, *id, State::New(Value::Nil)); }
                 }
             },
             HeapMove::Resume(id, moves) => {
-                let saved_depth = enter_dispatch_depth(&mut native, &mut sync, &mut close_floor);
-                let admitted = *id != root && resume_refusal(*id, current, false,
-                    states.get(id), true, native).is_none();
+                let saved_depth = enter_dispatch_depth(&mut self.native, &mut self.sync, &mut self.close_floor);
+                let admitted = *id != root && resume_refusal(*id, self.current, false,
+                    self.states.get(id), true, self.native).is_none();
                 if admitted {
-                    let mut state = states.remove(id).unwrap();
+                    let mut state = self.states.remove(id).unwrap();
                     let (stack, action) = begin_resume(&mut state, Vec::new()).unwrap();
-                    states.insert(*id, state);
-                    assert(states@ =~= table.insert(*id, State::Active));
-                    let caller = exchange(&mut current, *id);
-                    let saved_yield = exchange(&mut yield_depth, Some(here));
-                    let _outer = enter_resume_level(&mut native);
-                    let error = resume_body_error(true, matches!(action, ByteExit::TailCall(..)), native);
+                    self.states.insert(*id, state);
+                    assert(self.states@ =~= table.insert(*id, State::Active));
+                    let caller = exchange(&mut self.current, *id);
+                    let saved_yield = exchange(&mut self.yield_depth, Some(here));
+                    let _outer = enter_resume_level(&mut self.native);
+                    let error = resume_body_error(true, matches!(action, ByteExit::TailCall(..)), self.native);
                     let frame_run = if error.is_none() {
-                        // Frame trace of this invocation, including its
-                        // eventual reset. The frame projection is supplied,
-                        // not extracted from run_thread.
-                        let Ghost(frames) = any_sequence(moves, native, None, 0, true, None);
+                        // The register and native invocations supply their own traces.
+                        let Ghost(frames) = any_sequence(moves, self.native, None, 0, true, None);
                         Ghost(Some(frames))
                     } else {
                         Ghost(None::<Log>)
                     };
-                    let ticket = Ghost(i as nat);
-                    let waiting = Waiting { id: *id, ticket, frame_run, caller,
-                        saved_yield, saved_depth, floor: native, stack };
+                    let waiting = Waiting { id: *id, ticket: Ghost(i as nat), frame_run, caller,
+                        saved_yield, saved_depth, floor: self.native, stack };
                     proof {
                         parked_push(s, table, root, base, base_yield, here, waiting);
-                        ticket_push(s, waiting, started, left, i as nat);
-                        started = started.insert(i as nat);
+                        ticket_push(s, waiting, self.started@, self.left@, i as nat);
                         added = true;
                     }
-                    park_child(&mut children, waiting, ());
+                    self.started = Ghost(self.started@.insert(i as nat));
+                    park_child(children, waiting, ());
                 } else {
-                    leave_dispatch_depth(&mut native, &mut sync, &mut close_floor, saved_depth);
+                    leave_dispatch_depth(&mut self.native, &mut self.sync, &mut self.close_floor, saved_depth);
                 }
             },
             HeapMove::Run(depth, pending, close) => {
                 if children.len() > 0 && *depth >= children[children.len() - 1].floor
                     && *depth < usize::MAX - *pending
                 {
-                    native = *depth;
-                    sync = *pending;
-                    close_floor = *close;
+                    self.native = *depth;
+                    self.sync = *pending;
+                    self.close_floor = *close;
                 }
             },
-            HeapMove::Reset(id) if children.len() == 0 || *id != current => {
+            HeapMove::Reset(id) if children.len() == 0 || *id != self.current => {
                 // An ancestor remains Active; begin_close refuses it.
-                if let Some(mut state) = states.remove(id) {
+                if let Some(mut state) = self.states.remove(id) {
                     if begin_close(&mut state, false).is_some() { state = State::Dead; }
                     proof { parked_update(s, table, root, base, base_yield, here, *id, state); }
                     let ghost published = state;
-                    states.insert(*id, state);
-                    assert(states@ =~= table.insert(*id, published));
+                    self.states.insert(*id, state);
+                    assert(self.states@ =~= table.insert(*id, published));
                 }
             },
-            HeapMove::Yield | HeapMove::Return | HeapMove::Raise | HeapMove::Reset(_) => {
-                if let Some(child) = take_child(&mut children) {
-                    proof {
-                        ticket_pop(s, started, left, i as nat);
-                        parked_at(s, table, root, base, base_yield, here, s.len() - 1);
-                        assert(child.frame_run@ is Some ==> completed_run(child.frame_run@->Some_0));
-                    }
-                    let mut stack = child.stack;
-                    rebase_pairs(&mut stack, &mut native, child.floor - 1);
-                    let result = match event {
-                        HeapMove::Yield => Ok((Vec::new(), true)),
-                        HeapMove::Raise => Err((Value::Nil, Failure::Runtime)),
-                        _ => Ok((Vec::new(), false)),
-                    };
-                    let (state, _) = publish(stack, result);
-                    proof { parked_pop(s, table, root, base, base_yield, here, state); }
-                    states.insert(child.id, state);
-                    exchange(&mut yield_depth, child.saved_yield);
-                    exchange(&mut current, child.caller);
-                    let ghost saved = child.saved_depth;
-                    leave_dispatch_depth(&mut native, &mut sync, &mut close_floor, child.saved_depth);
-                    proof {
-                        assert((native, sync, close_floor, current, yield_depth) ==
-                            (saved.depth, saved.pending, saved.close_floor, child.caller, child.saved_yield));
-                        left = left.insert(child.ticket@);
-                        assert(children@ =~= s.take((s.len() - 1) as int));
-                    }
-                }
-            },
+            _ => {},
         }
-        if i < events.len() {
-            proof { if !added { ticket_advance(children@, started, left, i as nat); } }
-            i += 1;
+        assert(children@.len() <= i + 1);
+        assert(self.states@.dom().len() <= i + 1);
+        assert(parked_children(children@, self.states@, root, base, base_yield, here));
+        assert(self.current == current_of(children@, root));
+        assert(self.yield_depth == yield_of(children@, base_yield, here));
+        proof { if !added { ticket_advance(children@, self.started@, self.left@, i as nat); } }
+        self.i += 1;
+    }
+
+    fn resume_parent(&mut self, child: Waiting, stop: HeapStop, Ghost(remaining): Ghost<Seq<Waiting>>) {
+        broadcast use {group_hash_axioms, vstd::laws_eq::group_laws_eq};
+        let ghost s = remaining.push(child);
+        let ghost table = self.states@;
+        proof {
+            reveal(parked_children);
+            reveal(lifecycle);
+            ticket_pop(s, self.started@, self.left@, self.i as nat);
+            parked_at(s, table, self.root, self.base, self.base_yield, self.here, s.len() - 1);
+            assert(child.frame_run@ is Some ==> completed_run(child.frame_run@->Some_0));
+        }
+        let mut stack = child.stack;
+        rebase_pairs(&mut stack, &mut self.native, child.floor - 1);
+        let result = match stop {
+            HeapStop::Yield => Ok((Vec::new(), true)),
+            HeapStop::Raise => Err((Value::Nil, Failure::Runtime)),
+            HeapStop::Return => Ok((Vec::new(), false)),
+        };
+        let (state, _) = publish(stack, result);
+        proof { parked_pop(s, table, self.root, self.base, self.base_yield, self.here, state); }
+        self.states.insert(child.id, state);
+        exchange(&mut self.yield_depth, child.saved_yield);
+        exchange(&mut self.current, child.caller);
+        let ghost saved = child.saved_depth;
+        leave_dispatch_depth(&mut self.native, &mut self.sync, &mut self.close_floor, child.saved_depth);
+        proof {
+            assert((self.native, self.sync, self.close_floor, self.current, self.yield_depth) ==
+                (saved.depth, saved.pending, saved.close_floor, child.caller, child.saved_yield));
+            assert(remaining =~= s.take((s.len() - 1) as int));
+        }
+        self.left = Ghost(self.left@.insert(child.ticket@));
+        if self.i < self.events.len() {
+            proof { ticket_advance(remaining, self.started@, self.left@, self.i as nat); }
+            self.i += 1;
         }
     }
-    assert((native, sync, current, yield_depth) == (base.0, base.1, root, base_yield));
-    proof { reveal(lifecycle); }
-    assert(forall |ticket: nat| #[trigger] started.contains(ticket) ==> left.contains(ticket));
+}
+
+fn heap_sequence(events: &Vec<HeapMove>, root: usize, base: (usize, usize),
+    base_yield: Option<usize>, here: usize)
+    requires events.len() < usize::MAX / 2, (base.0 as int + base.1 as int) < usize::MAX,
+{
+    broadcast use {group_hash_axioms, vstd::laws_eq::group_laws_eq};
+    let mut trace = HeapTrace { events, i: 0, states: HashMap::new(), root, base, base_yield, here,
+        current: root, native: base.0, sync: base.1, close_floor: 0, yield_depth: base_yield,
+        started: Ghost(Set::empty()), left: Ghost(Set::empty()) };
+    proof { reveal(parked_children); reveal(lifecycle); }
+    drive_children(&mut trace, ());
+    assert((trace.native, trace.sync, trace.current, trace.yield_depth) == (base.0, base.1, root, base_yield));
+    assert(forall |ticket: nat| #[trigger] trace.started@.contains(ticket) ==> trace.left@.contains(ticket));
 }
 
 proof fn boundary_is_innermost(s: Seq<Activation>, n: nat)

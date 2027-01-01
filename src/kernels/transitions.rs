@@ -24,7 +24,7 @@ use crate::vm::coroutine::PairsSlots;
 #[cfg(not(verus_keep_ghost))]
 use crate::vm::coroutine::Stack;
 #[cfg(not(verus_keep_ghost))]
-use crate::vm::coroutine::{ProtectedHandler, ResetClosing};
+use crate::vm::coroutine::{ChildLoop, ProtectedHandler, ResetClosing};
 #[cfg(not(verus_keep_ghost))]
 use crate::vm::{NATIVE_LIMIT, Value};
 
@@ -209,6 +209,54 @@ pub(crate) fn park_child<T, A>(children: &mut Vec<T>, child: T, start: A) -> A {
 ))]
 pub(crate) fn take_child<T>(children: &mut Vec<T>) -> Option<T> {
     children.pop()
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub(crate) enum ChildStep<R, S> {
+    Resume(R),
+    Stop(S),
+}
+
+// Drive nested resumes without recursing on the native stack.
+#[inline(always)]
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires old(effects).ready(Seq::<C>::empty()),
+    ensures final(effects).ready(Seq::<C>::empty()), final(effects).done(),
+        final(effects).context() == old(effects).context(),
+))]
+#[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)]
+pub(crate) fn drive_children<C, A, R, S, E: ChildLoop<C, A, R, S>>(
+    effects: &mut E,
+    mut action: A,
+) -> S {
+    let mut children = Vec::new();
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant effects.ready(children@), effects.context() == old(effects).context(),
+    ))]
+    loop {
+        action = match effects.step(&mut children, action) {
+            ChildStep::Resume(request) => effects.push_child(&mut children, request),
+            ChildStep::Stop(stop) => {
+                #[cfg(verus_keep_ghost)]
+                proof_decl! { let ghost parked = children@; }
+                let Some(child) = take_child(&mut children) else {
+                    #[cfg(verus_keep_ghost)]
+                    proof! { assert(parked =~= Seq::<C>::empty()); }
+                    return stop;
+                };
+                #[cfg(verus_keep_ghost)]
+                proof_decl! { let ghost remaining = children@; }
+                #[cfg(verus_keep_ghost)]
+                proof! { assert(remaining.push(child) =~= parked); }
+                effects.resume_parent(
+                    child,
+                    stop,
+                    #[cfg(verus_keep_ghost)]
+                    verus_exec_expr!(Ghost(remaining)),
+                )
+            }
+        };
+    }
 }
 
 // Take the parked frames of a thread that can run. A refusal must leave

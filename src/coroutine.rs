@@ -15,11 +15,11 @@ use crate::kernels::reachability::{ThreadPart, scan_thread};
 use crate::kernels::return_route::{ReturnTo, return_to};
 use crate::kernels::scoped::scoped;
 use crate::kernels::transitions::{
-    Failure, Follow, ResetStep, State, Unwound, begin_close, begin_resume, catching_boundary,
-    enter_pairs, enter_protected, enter_resume_guards, enter_resume_level, exchange, follow, kind,
-    leave_boundary, leave_frame, park_activation, park_child, pop_frame, protected_count, publish,
-    push_frame, rebase_pairs, recover_closer, rejoin_unwound, reset_frames, resume_body_error,
-    resume_refusal, take_child, unwind_step,
+    ChildStep, Failure, Follow, ResetStep, State, Unwound, begin_close, begin_resume,
+    catching_boundary, drive_children, enter_pairs, enter_protected, enter_resume_guards,
+    enter_resume_level, exchange, follow, kind, leave_boundary, leave_frame, park_activation,
+    park_child, pop_frame, protected_count, publish, push_frame, rebase_pairs, recover_closer,
+    rejoin_unwound, reset_frames, resume_body_error, resume_refusal, unwind_step,
 };
 
 pub(crate) enum Activation {
@@ -674,6 +674,70 @@ struct Child {
     entry: Entry,
     call: ResumeCall,
     dispatch_depth: DispatchDepth,
+}
+
+pub(crate) trait ChildLoop<C, A, R, S> {
+    fn step(&mut self, children: &mut Vec<C>, action: A) -> ChildStep<R, S>;
+    fn push_child(&mut self, children: &mut Vec<C>, request: R) -> A;
+    fn resume_parent(&mut self, child: C, stop: S) -> A;
+}
+
+struct ResumeDriver<'a> {
+    vm: &'a mut Lua,
+    root: &'a mut Stack,
+    floor: usize,
+    coroutine: bool,
+    traced: &'a mut Vec<usize>,
+    synchronous: bool,
+}
+
+impl ChildLoop<Child, Result<ByteExit>, ResumeRequest, Result<Stop>> for ResumeDriver<'_> {
+    #[inline(always)]
+    fn step(
+        &mut self,
+        children: &mut Vec<Child>,
+        action: Result<ByteExit>,
+    ) -> ChildStep<ResumeRequest, Result<Stop>> {
+        // A resumed thread is yieldable, so it records no traced rows.
+        let mut untraced = Vec::new();
+        let (stack, floor, coroutine, traced, synchronous) = match children.last_mut() {
+            Some(child) => (
+                &mut child.stack,
+                child.entry.native_floor,
+                true,
+                &mut untraced,
+                false,
+            ),
+            None => (
+                &mut *self.root,
+                self.floor,
+                self.coroutine,
+                &mut *self.traced,
+                self.synchronous,
+            ),
+        };
+        match self
+            .vm
+            .run_thread(stack, action, floor, coroutine, traced, synchronous)
+        {
+            Ok(Stop::Resume(request)) => ChildStep::Resume(request),
+            stop => ChildStep::Stop(stop),
+        }
+    }
+
+    #[inline(always)]
+    fn push_child(
+        &mut self,
+        children: &mut Vec<Child>,
+        request: ResumeRequest,
+    ) -> Result<ByteExit> {
+        self.vm.enter_child(request, children)
+    }
+
+    #[inline(always)]
+    fn resume_parent(&mut self, child: Child, stop: Result<Stop>) -> Result<ByteExit> {
+        self.vm.leave_child(child, stop)
+    }
 }
 
 pub(crate) trait ResetClosing {
@@ -2016,38 +2080,15 @@ impl Lua {
         traced: &mut Vec<usize>,
         synchronous_library: bool,
     ) -> Result<Stop> {
-        let mut children: Vec<Child> = Vec::new();
-        let mut next = Ok(action);
-        loop {
-            // A resumed thread is yieldable, so it records no traced rows.
-            let mut untraced = Vec::new();
-            let (stack, floor, coroutine, traced, synchronous) = match children.last_mut() {
-                Some(child) => (
-                    &mut child.stack,
-                    child.entry.native_floor,
-                    true,
-                    &mut untraced,
-                    false,
-                ),
-                None => (
-                    &mut *stack,
-                    native_floor,
-                    coroutine_resume,
-                    &mut *traced,
-                    synchronous_library,
-                ),
-            };
-            let stop = self.run_thread(stack, next, floor, coroutine, traced, synchronous);
-            next = match stop {
-                Ok(Stop::Resume(request)) => self.enter_child(request, &mut children),
-                stop => {
-                    let Some(child) = take_child(&mut children) else {
-                        return stop;
-                    };
-                    self.leave_child(child, stop)
-                }
-            };
-        }
+        let mut driver = ResumeDriver {
+            vm: self,
+            root: stack,
+            floor: native_floor,
+            coroutine: coroutine_resume,
+            traced,
+            synchronous: synchronous_library,
+        };
+        drive_children(&mut driver, Ok(action))
     }
 
     // Start is the next action, or an error raised in the thread.
