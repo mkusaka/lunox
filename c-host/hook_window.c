@@ -1,0 +1,121 @@
+/* The two threads have different values at the same stack offsets.
+ * Full collection inside the hook distinguishes visible stale roots from
+ * stale cells that have not yet been exposed by advancing the thread top. */
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+#include <lua.h>
+#include <lauxlib.h>
+
+static lua_State *hook_thread;
+static unsigned finalized;
+static int hooked;
+
+static int finalize(lua_State *L) {
+    unsigned *value = lua_touserdata(L, 1);
+    assert(value && (*value == 1 || *value == 2));
+    assert(!(finalized & *value));
+    finalized |= *value;
+    return 0;
+}
+
+static long long marker(lua_State *L) {
+    return (long long)lua_tointeger(L, 1);
+}
+
+static unsigned root(lua_State *L) {
+    unsigned *value = lua_touserdata(L, 2);
+    return value ? *value : 0;
+}
+
+static void hook(lua_State *L, lua_Debug *ar) {
+    assert(L == hook_thread && ar->event == LUA_HOOKCALL);
+    assert(!hooked++ && lua_gettop(L) == 2);
+    assert(lua_isnil(L, 1) || lua_isinteger(L, 1));
+    assert(lua_isnil(L, 2) || lua_type(L, 2) == LUA_TUSERDATA);
+    printf(" enter=%lld,%u/%u", marker(L), root(L), finalized);
+    lua_gc(L, LUA_GCCOLLECT);
+    assert(lua_gettop(L) == 2);
+    printf(" collect=%lld,%u/%u", marker(L), root(L), finalized);
+}
+
+struct chunk {
+    char bytes[1024];
+    size_t len;
+};
+
+static int write_chunk(lua_State *L, const void *data, size_t len, void *ud) {
+    (void)L;
+    struct chunk *chunk = ud;
+    if (len == 0) return 0;
+    assert(len <= sizeof(chunk->bytes) - chunk->len);
+    memcpy(chunk->bytes + chunk->len, data, len);
+    chunk->len += len;
+    return 0;
+}
+
+static void prepare(lua_State *L, unsigned id, int binary) {
+    assert(luaL_loadstring(L, "return function() end") == LUA_OK);
+    if (binary) {
+        struct chunk chunk = {0};
+        assert(lua_dump(L, write_chunk, &chunk, 0) == LUA_OK);
+        lua_pop(L, 1);
+        assert(luaL_loadbufferx(L, chunk.bytes, chunk.len, "=hook-window", "b") == LUA_OK);
+    }
+    lua_call(L, 0, 1);
+    lua_pushinteger(L, 100 + id);
+    unsigned *value = lua_newuserdatauv(L, sizeof(*value), 0);
+    *value = id;
+    luaL_setmetatable(L, "hook-window-root");
+    lua_pop(L, 2);
+}
+
+static void run(int binary, int resume, int precollect) {
+    lua_State *L = luaL_newstate();
+    assert(L);
+    lua_gc(L, LUA_GCSTOP);
+    assert(luaL_newmetatable(L, "hook-window-root"));
+    lua_pushcfunction(L, finalize);
+    lua_setfield(L, -2, "__gc");
+    lua_pop(L, 1);
+
+    lua_State *child = lua_newthread(L);
+    /* Retain the child off-stack so both closures start at the same slot. */
+    int ref = luaL_ref(L, LUA_REGISTRYINDEX);
+    prepare(L, 1, binary);
+    prepare(child, 2, binary);
+
+    finalized = 0;
+    hooked = 0;
+    hook_thread = resume ? child : L;
+    if (precollect) {
+        lua_gc(L, LUA_GCCOLLECT);
+        /* The first collection can leave the finalizer arguments in
+         * inactive slots of the main thread. The second clears them. */
+        lua_gc(L, LUA_GCCOLLECT);
+    }
+    printf("%s %s precollect=%d", binary ? "binary" : "source",
+           resume ? "resume" : "pcall", precollect);
+    lua_sethook(hook_thread, hook, LUA_MASKCALL, 0);
+    if (resume) {
+        int nresults = -1;
+        assert(lua_resume(child, L, 0, &nresults) == LUA_OK && nresults == 0);
+    } else {
+        assert(lua_pcall(L, 0, 0, 0) == LUA_OK);
+    }
+    lua_sethook(hook_thread, NULL, 0, 0);
+    assert(hooked == 1 && lua_gettop(hook_thread) == 0);
+    printf(" return=%u", finalized);
+    lua_gc(L, LUA_GCCOLLECT);
+    printf(" exit=%u\n", finalized);
+    assert(finalized == 3);
+    luaL_unref(L, LUA_REGISTRYINDEX, ref);
+    lua_close(L);
+}
+
+int main(void) {
+    for (int binary = 0; binary <= 1; ++binary)
+        for (int resume = 0; resume <= 1; ++resume)
+            for (int precollect = 0; precollect <= 1; ++precollect)
+                run(binary, resume, precollect);
+}

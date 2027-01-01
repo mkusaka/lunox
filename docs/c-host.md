@@ -137,6 +137,15 @@ Two differences remain, and the script normalizes only those.
   returned by "return function() end" and pop both. The call hook
   reads 101 and 202 in Lua and nils in Lunox. A full collection
   between the pop and the call makes both values nil in Lua as well.
+  The `hook_window` fixture parks a different integer and userdata at
+  the same inactive offsets on the main thread and a coroutine.
+  Lua exposes the active thread's pair when a direct protected call or
+  resume runs the hook. Collection during the hook finalizes the other
+  thread's userdata. A collection after return finalizes the remaining
+  userdata. Lunox shows nil in both slots and finalizes both userdata
+  during the hook. Collecting before the call or resume clears both
+  windows in Lua, and both implementations agree on those rows for
+  source and binary closures.
 
 The run also refuses new call records at every depth of a recursion through
 plain calls, tail calls, metamethods, coroutines, `pcall`, `string.gsub`
