@@ -8,7 +8,7 @@ use crate::kernels::handler_frames::native_call_full;
 #[cfg(not(verus_keep_ghost))]
 use crate::kernels::protected::{protected_boundary, repay_native};
 #[cfg(not(verus_keep_ghost))]
-use crate::vm::Value;
+use crate::kernels::return_route::FrameKind;
 #[cfg(not(verus_keep_ghost))]
 use crate::vm::Values;
 #[cfg(not(verus_keep_ghost))]
@@ -25,6 +25,28 @@ use crate::vm::coroutine::PairsSlots;
 use crate::vm::coroutine::ProtectedHandler;
 #[cfg(not(verus_keep_ghost))]
 use crate::vm::coroutine::Stack;
+#[cfg(not(verus_keep_ghost))]
+use crate::vm::{NATIVE_LIMIT, Value};
+
+#[inline(always)]
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out == frame_kind(frame),
+))]
+pub(crate) fn kind(frame: Option<&Activation>) -> FrameKind {
+    match frame {
+        None => FrameKind::Empty,
+        Some(Activation::Lua(_)) => FrameKind::Lua,
+        Some(Activation::Substitution(_)) => FrameKind::Substitution,
+        Some(Activation::Api(_)) => FrameKind::Api,
+        #[cfg(any(verus_keep_ghost, feature = "c-host"))]
+        Some(Activation::Call(_)) => FrameKind::Call,
+        Some(Activation::Pairs(_)) => FrameKind::Pairs,
+        Some(Activation::Protected(..)) => FrameKind::Protected,
+        Some(Activation::Forward) => FrameKind::Forward,
+        Some(Activation::Closing(..)) => FrameKind::Closing,
+        Some(Activation::Closers(..)) => FrameKind::Closers,
+    }
+}
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub(crate) enum Failure {
@@ -43,9 +65,11 @@ pub(crate) enum Follow<E> {
     Park,
     // The error goes to the nearest boundary.
     Raise(E),
+    // A running frame must not still own the previous call's charge.
+    InvalidCharge,
     // A metamethod or iterator call has no native level left. The frame
     // takes no charge and the run loop raises.
-    Overflow,
+    Overflow(&'static str),
     Enter(Value, Values, CallName),
     // The frame leaves and runs its remaining close methods.
     Leave(ByteExit),
@@ -58,8 +82,11 @@ pub(crate) enum Follow<E> {
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     ensures match step {
         Ok(Step::Call(target, args, name)) =>
-            if name.is_some() && *old(depth) as int + pending as int + 1 >= 200 {
-                out is Overflow && *final(depth) == *old(depth) && *final(charged) == *old(charged)
+            if name.is_some() && *old(charged) {
+                out is InvalidCharge && *final(depth) == *old(depth) && *final(charged)
+            } else if name.is_some() && native_call_error_at(*old(depth) as int + pending as int + 1).is_some() {
+                out == Follow::<E>::Overflow(native_call_error_at(*old(depth) as int + pending as int + 1).unwrap())
+                    && *final(depth) == *old(depth) && *final(charged) == *old(charged)
             } else {
                 &&& out == Follow::<E>::Enter(target, args, name)
                 &&& *final(depth) == *old(depth) + if name.is_some() { 1int } else { 0int }
@@ -83,8 +110,11 @@ pub(crate) fn follow<E>(
         Ok(Step::HookYield) => Follow::Park,
         Ok(Step::Call(target, args, name)) => {
             if name.is_some() {
-                if native_call_full(*depth, pending) {
-                    return Follow::Overflow;
+                if *charged {
+                    return Follow::InvalidCharge;
+                }
+                if let Some(error) = native_call_full(*depth, pending) {
+                    return Follow::Overflow(error);
                 }
                 charge_call(depth, charged);
             }
@@ -102,6 +132,83 @@ pub(crate) enum State {
     Suspended(Stack),
     Failed(Stack, Value, Failure),
     Dead,
+}
+
+// A remote main state uses the host's admission rule, not Lua's status
+// string. An active thread cannot be a new child, even for the host.
+#[inline(always)]
+#[cfg_attr(verus_keep_ghost, verus_spec(error =>
+    ensures error == if (id == 0 && !remote) || (state matches Some(s) && *s is Active) {
+        Some("cannot resume non-suspended coroutine")
+    } else if !remote && (id == current || !(state matches Some(s) && (*s is New || *s is Suspended))) {
+        Some("cannot resume dead coroutine")
+    } else if counted && native >= 200 {
+        Some("C stack overflow")
+    } else { None },
+))]
+pub(crate) fn resume_refusal(
+    id: usize,
+    current: usize,
+    remote: bool,
+    state: Option<&State>,
+    counted: bool,
+    native: usize,
+) -> Option<&'static str> {
+    if (id == 0 && !remote) || matches!(state, Some(State::Active)) {
+        Some("cannot resume non-suspended coroutine")
+    } else if !remote
+        && (id == current || !matches!(state, Some(State::New(_) | State::Suspended(_))))
+    {
+        Some("cannot resume dead coroutine")
+    } else if counted && native >= NATIVE_LIMIT {
+        Some("C stack overflow")
+    } else {
+        None
+    }
+}
+
+#[inline(always)]
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires *old(native) < usize::MAX,
+    ensures out == *old(native), *final(native) == out + 1,
+))]
+pub(crate) fn enter_resume_level(native: &mut usize) -> usize {
+    let floor = *native + 1;
+    exchange(native, floor)
+}
+
+#[inline(always)]
+#[cfg_attr(verus_keep_ghost, verus_spec(error =>
+    ensures error == if counted && new && floor >= 200 { Some("C stack overflow") } else { None },
+))]
+pub(crate) fn resume_body_error(counted: bool, new: bool, floor: usize) -> Option<&'static str> {
+    if counted && new && floor >= NATIVE_LIMIT {
+        Some("C stack overflow")
+    } else {
+        None
+    }
+}
+
+#[inline(always)]
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires old(children).len() < usize::MAX,
+    ensures final(children)@ == old(children)@.push(child), out == start,
+))]
+pub(crate) fn park_child<T, A>(children: &mut Vec<T>, child: T, start: A) -> A {
+    children.push(child);
+    start
+}
+
+#[inline(always)]
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures if old(children)@.len() == 0 {
+        out.is_none() && final(children)@ == old(children)@
+    } else {
+        out == Some(old(children)@.last()) && final(children)@ == old(children)@.drop_last()
+    },
+))]
+pub(crate) fn take_child<T>(children: &mut Vec<T>) -> Option<T> {
+    children.pop()
 }
 
 // Take the parked frames of a thread that can run. A refusal must leave
@@ -407,6 +514,21 @@ pub(crate) fn forget_pairs(stack: &mut Stack) {
         }
         i += 1;
     }
+}
+
+// Parked iterator frames outlive their native charges. Restore the
+// native floor and forget the charges together on resume exit or catch.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    ensures *final(depth) == floor, final(stack)@.len() == old(stack)@.len(),
+        forall |i: int| 0 <= i < old(stack)@.len() ==> match old(stack)@[i] {
+            Activation::Pairs(_) => #[trigger] final(stack)@[i] is Pairs && !final(stack)@[i]->Pairs_0.1,
+            a => final(stack)@[i] == a,
+        },
+))]
+pub(crate) fn rebase_pairs(stack: &mut Stack, depth: &mut usize, floor: usize) {
+    exchange(depth, floor);
+    forget_pairs(stack);
 }
 
 // Install a synchronous message handler, or put the previous one back.

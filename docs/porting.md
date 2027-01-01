@@ -128,9 +128,10 @@ wrapper) calls its close methods one native level above its caller, as
 `reset-close-depth.lua` and `c-host/boundaries.c` compare, including the
 close lists of C functions parked by a yield or `lua_callk`.
 
-Between the 200th and the 220th native level, where Lua's handlers run on a
-reserve, Lunox refuses every metamethod call. An `__index` chain in a message
-handler entered 196 `pcall` deep counts 0 calls where Lua counts 17.
+Native calls fail at level 200 and at 220 or higher; message handlers
+can use levels 201 through 219. `handler-reserve.lua` compares the call
+counts and failure messages with Lua, including the `__index` chain in a
+handler entered 196 `pcall` deep (17 calls; previously none in Lunox).
 
 A close list of a parked C function that recovery runs after a resume leaves
 one level more than in Lua (195 against 194 from the top).

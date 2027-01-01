@@ -8,6 +8,7 @@ use crate::kernels::bootstrap::stream_binding;
 use crate::kernels::border::sparse_border;
 use crate::kernels::closing::close_each;
 use crate::kernels::finalization::close_arguments;
+pub(super) use crate::kernels::handler_frames::native_call_full as protected_native_error;
 use crate::kernels::handler_frames::{enter_library_heap, leave_library_heap, native_call_full};
 use crate::kernels::hook_count::charge_step;
 #[cfg(all(feature = "c-host", target_os = "linux"))]
@@ -17,10 +18,12 @@ use crate::kernels::ordinary::{
     begin_close_error, defer_error_closers, finish_close_error, record_close_success,
 };
 use crate::kernels::reachability::allocate_slot;
-pub(super) use crate::kernels::retry::{protected_native_error, reject_protected_overflow};
+pub(super) use crate::kernels::retry::reject_protected_overflow;
+use crate::kernels::scoped::scoped;
 use crate::kernels::selection::{pick_tail, selector_prefix, vararg_count, vararg_space};
 use crate::kernels::transitions::exchange;
 use crate::ops::{binary, render, truth, unary};
+use crate::scope_slot::ScopeSlot;
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};
@@ -783,6 +786,26 @@ impl Default for Lua {
     }
 }
 
+impl ScopeSlot<Option<CloseHandler>> for Lua {
+    #[inline(always)]
+    fn swap_slot(&mut self, value: Option<CloseHandler>) -> Option<CloseHandler> {
+        exchange(&mut self.close_handler, value)
+    }
+}
+
+impl ScopeSlot<(Option<CloseHandler>, usize)> for Lua {
+    #[inline(always)]
+    fn swap_slot(
+        &mut self,
+        (value, floor): (Option<CloseHandler>, usize),
+    ) -> (Option<CloseHandler>, usize) {
+        (
+            exchange(&mut self.close_handler, value),
+            exchange(&mut self.close_dispatch_floor, floor),
+        )
+    }
+}
+
 impl Lua {
     #[inline]
     pub fn new() -> Self {
@@ -1399,8 +1422,8 @@ impl Lua {
 
     // A C library function enters its callback through lua_call.
     fn with_native_call<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
-        if native_call_full(self.native_depth, self.sync_dispatches) {
-            return Err("C stack overflow".into());
+        if let Some(error) = native_call_full(self.native_depth, self.sync_dispatches) {
+            return Err(error.into());
         }
         self.sync_dispatches += 1;
         let result = f(self);
@@ -1414,8 +1437,8 @@ impl Lua {
         args: Values,
         transfer: bool,
     ) -> Result<Values> {
-        if native_call_full(self.native_depth, self.sync_dispatches) {
-            return Err("C stack overflow".into());
+        if let Some(error) = native_call_full(self.native_depth, self.sync_dispatches) {
+            return Err(error.into());
         }
         self.library_dispatches += 1;
         self.sync_dispatches += 1;
@@ -1488,9 +1511,12 @@ impl Lua {
                 transfer,
             );
         };
-        if native_call_full(self.native_depth, self.sync_dispatches) {
-            let site = self.error_location(0);
-            return Err(self.operand_error(site, "C stack overflow".into(), None));
+        if let Some(error) = native_call_full(self.native_depth, self.sync_dispatches) {
+            if error == "C stack overflow" {
+                let site = self.error_location(0);
+                return Err(self.operand_error(site, error.into(), None));
+            }
+            return Err(error.into());
         }
         self.sync_dispatches += 1;
         let result = self.invoke_scoped_with_transfer(
@@ -2272,8 +2298,9 @@ impl Lua {
         self.depth += evaluator_levels;
         self.sync_dispatches += parser_levels;
         let mut calls = parser_levels;
-        let result = if native_call_full(self.native_depth, self.sync_dispatches) {
-            Err("C stack overflow".into())
+        let result = if let Some(error) = native_call_full(self.native_depth, self.sync_dispatches)
+        {
+            Err(error.into())
         } else {
             self.sync_dispatches += 1;
             calls += 1;
@@ -3234,29 +3261,28 @@ impl Lua {
             }
             active
         });
-        // An inner pcall must mask an outer xpcall as well.
-        let previous = exchange(&mut self.close_handler, active);
         // A protected Lua call consumes its arguments. xpcall's
         // retained slots are traced by DebugState::trace.
         // Direct host calls have no such native frame.
         let arguments = arguments.collect();
-        let outcome = if let Some(error) = overflow {
-            Err(error.into())
-        } else if let Some(caller) = caller {
-            self.roots.restore(*caller);
-            // No guest code runs on success until the return hook
-            // installs editable result cells.
-            // A Lua protection boundary can move deeper guest calls onto
-            // the heap. A new library callback must still stay synchronous.
-            let outer = self.protected_library_depth;
-            self.protected_library_depth = self.library_dispatches;
-            let result = self.invoke_transferred(first, arguments);
-            self.protected_library_depth = outer;
-            result
-        } else {
-            self.call(first, arguments)
-        };
-        let handler = exchange(&mut self.close_handler, previous);
+        // Some(None) masks an outer xpcall for an inner pcall.
+        let (outcome, handler) = scoped(self, Some(active), |vm: &mut Self| {
+            if let Some(error) = overflow {
+                Err(error.into())
+            } else if let Some(caller) = caller {
+                vm.roots.restore(*caller);
+                // A Lua protection boundary can move deeper guest calls onto
+                // the heap. A new library callback must still stay synchronous.
+                let outer = vm.protected_library_depth;
+                vm.protected_library_depth = vm.library_dispatches;
+                let result = vm.invoke_transferred(first, arguments);
+                vm.protected_library_depth = outer;
+                result
+            } else {
+                vm.call(first, arguments)
+            }
+        });
+        let handler = handler.flatten();
         // The protected native frame is live until its message
         // handler finishes, including any recursive attempts.
         let result = match outcome {
@@ -3295,8 +3321,8 @@ impl Lua {
         let Some(method) = self.metamethod(&first, "__pairs") else {
             return Ok(vec![Value::Native("next"), first, Value::Nil, Value::Nil]);
         };
-        if native_call_full(self.native_depth, self.sync_dispatches) {
-            return Err("C stack overflow".into());
+        if let Some(error) = native_call_full(self.native_depth, self.sync_dispatches) {
+            return Err(error.into());
         }
         let mut slots = meta::NativeCallbackSlots::new(caller);
         self.sync_dispatches += 1;
@@ -3330,7 +3356,7 @@ impl Lua {
                 args.push(index);
                 let mut slots = meta::NativeCallbackSlots::new(caller);
                 let results = if self.standalone_library_callbacks()
-                    && !native_call_full(self.native_depth, self.sync_dispatches)
+                    && native_call_full(self.native_depth, self.sync_dispatches).is_none()
                 {
                     slots.expose(self, &args);
                     let result = self.run_iterator_callback(method, arguments);
@@ -3769,16 +3795,22 @@ mod tests {
 
     #[test]
     fn native_entry_counts_pending_calls_without_wrapping() {
-        for depth in 0..NATIVE_LIMIT {
-            let rejected = NATIVE_LIMIT - 1 - depth;
-            if rejected > 0 {
-                assert!(!native_call_full(depth, rejected - 1));
+        for level in 195..=222 {
+            let expected = match level {
+                200 => Some("C stack overflow"),
+                220.. => Some("error in error handling"),
+                _ => None,
+            };
+            for depth in 0..level {
+                assert_eq!(native_call_full(depth, level - 1 - depth), expected);
             }
-            assert!(native_call_full(depth, rejected));
-            assert!(native_call_full(depth, usize::MAX));
         }
-        assert!(native_call_full(usize::MAX, 0));
-        assert!(native_call_full(usize::MAX, usize::MAX));
+        for (depth, pending) in [(0, usize::MAX), (usize::MAX, 0), (usize::MAX, usize::MAX)] {
+            assert_eq!(
+                native_call_full(depth, pending),
+                Some("error in error handling")
+            );
+        }
     }
 
     #[test]

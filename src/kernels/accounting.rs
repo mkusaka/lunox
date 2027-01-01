@@ -57,11 +57,24 @@ pub(crate) fn leave_dispatch_depth(
     *close_floor = saved.close_floor;
 }
 
+// A fresh dispatch starts at the caller's depth and may incur a charge
+// for the boundary it just entered.
+#[inline(always)]
+#[cfg_attr(verus_keep_ghost, verus_spec(floor =>
+    requires *old(depth) + charge <= usize::MAX,
+    ensures floor == *old(depth), *final(depth) == floor + charge, floor <= *final(depth),
+))]
+pub(crate) fn enter_run(depth: &mut usize, charge: usize) -> usize {
+    let floor = *depth;
+    *depth += charge;
+    floor
+}
+
 // A metamethod or generic iterator call takes a native level and leaves the
 // charge on the calling frame.
 #[inline]
 #[cfg_attr(verus_keep_ghost, verus_spec(
-    requires *old(depth) < usize::MAX,
+    requires *old(depth) < usize::MAX, !*old(charged),
     ensures *final(depth) == *old(depth) + 1, *final(charged),
 ))]
 pub(crate) fn charge_call(depth: &mut usize, charged: &mut bool) {

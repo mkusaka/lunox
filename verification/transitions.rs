@@ -3,11 +3,25 @@
 //! projected: a value is an identity token, a frame keeps only its close
 //! registrations and native charge, and a cell keeps its contents.
 #![feature(proc_macro_hygiene)]
+use std::collections::HashMap;
 use vstd::prelude::*;
+use vstd::std_specs::hash::{group_hash_axioms, hash_map_inv};
 
 #[path = "../src/kernels/transitions.rs"]
 mod kernels;
 use kernels::*;
+
+#[path = "../src/kernels/return_route.rs"]
+mod return_route;
+use return_route::{FrameKind, ReturnTo, return_to};
+
+#[path = "../src/kernels/scoped.rs"]
+mod scopes;
+use scopes::scoped;
+
+#[path = "../src/scope_slot.rs"]
+mod scope_slot;
+use scope_slot::{ScopeCall, ScopeSlot};
 
 #[path = "../src/kernels/finalization.rs"]
 mod arguments;
@@ -23,7 +37,7 @@ use accounting::*;
 
 #[path = "../src/kernels/handler_frames.rs"]
 mod handlers;
-use handlers::native_call_full;
+use handlers::{native_call_error_at, native_call_full};
 
 verus! {
 const NATIVE_LIMIT: usize = 200;
@@ -513,14 +527,40 @@ spec fn left_depth(s: Seq<Activation>, depth: int, floor: int) -> int {
     }
 }
 
-// Installing a handler and putting the previous one back leaves the slot as
-// it was, whatever the protected call wrote to it.
-fn exchange_round_trip(slot: &mut Option<u64>, active: Option<u64>, written: Option<u64>)
-    ensures *final(slot) == *old(slot),
+// Projection of each production swap adapter: the handler, the handler
+// with a close floor, or the busy/yieldable hook flags.
+pub(crate) struct ScopeCell<T> { pub(crate) slot: T }
+
+impl<T> ScopeSlot<T> for ScopeCell<T> {
+    spec fn installed(&self) -> T { self.slot }
+
+    fn swap_slot(&mut self, value: T) -> T {
+        exchange(&mut self.slot, value)
+    }
+}
+
+struct Callback<T, R> { written: T, exit: R }
+
+impl<T, R> ScopeCall<ScopeCell<T>, R> for Callback<T, R> {
+    fn run(self, state: &mut ScopeCell<T>) -> R {
+        state.slot = self.written;
+        self.exit
+    }
+}
+
+// Arbitrary outcomes include success, a yield, an error or a self-reset.
+// Scope restoration does not depend on the result or the callback's writes.
+fn scoped_then_leave<T, R>(slot: &mut ScopeCell<T>, active: T, written: T, exit: R,
+    stack: &mut Stack, depth: &mut usize, floor: usize)
+    ensures final(slot).slot == old(slot).slot, *final(depth) == floor,
+        final(stack)@.len() == old(stack)@.len(),
+        forall |i: int| 0 <= i < old(stack)@.len() ==> match old(stack)@[i] {
+            Activation::Pairs(_) => #[trigger] final(stack)@[i] is Pairs && !final(stack)@[i]->Pairs_0.1,
+            a => final(stack)@[i] == a,
+        },
 {
-    let previous = exchange(slot, active);
-    *slot = written;
-    exchange(slot, previous);
+    scoped(slot, Some(active), Callback { written, exit });
+    rebase_pairs(stack, depth, floor);
 }
 
 spec fn levels(s: Seq<Activation>) -> nat
@@ -1029,8 +1069,7 @@ fn resume_here(stack: &mut Stack, depth: &mut usize, floor: usize, Ghost(sync): 
         },
 {
     let ghost s = stack@;
-    forget_pairs(stack);
-    *depth = floor;
+    rebase_pairs(stack, depth, floor);
     let ghost h = resumed(g);
     proof {
         let t = stack@;
@@ -1169,6 +1208,7 @@ proof fn no_substitutions(s: Seq<Activation>)
 }
 
 // repay_region leaves exactly the levels of this run at and below the call.
+#[verifier::rlimit(20)]
 proof fn region_cleared(s: Seq<Activation>, t: Seq<Activation>, g: Log, index: int,
     floor: int, depth: int, sync: int, old_sync: int)
     requires good(floor + sum(g.fresh), floor, old_sync, s, g, false),
@@ -1626,6 +1666,8 @@ fn move_return(stack: &mut Stack, depth: &mut usize, floor: usize, Ghost(sync): 
     requires good(*old(depth) as int, floor as int, sync, old(stack)@, g, coroutine),
         old(stack)@.len() > 0, old(stack)@.last() is Lua,
     ensures out@.made == g.made, good(*final(depth) as int, floor as int, sync, final(stack)@, out@, coroutine),
+        *final(depth) <= *old(depth), final(stack)@.len() == old(stack)@.len(),
+        final(stack)@.last() is Lua && !final(stack)@.last()->Lua_0.native_dispatch,
 {
     let ghost s = stack@;
     let Some(Activation::Lua(mut frame)) = stack.pop() else { return Ghost(g); };
@@ -2009,7 +2051,7 @@ fn follow_step(stack: &mut Stack, depth: &mut usize, floor: usize, sync: &mut us
             // The callee enters. A metamethod or iterator call leaves its
             // level on the caller, unless no level is left: then it raises.
             Ok(Step::Call(_, _, name)) if !(name.is_some()
-                && *old(depth) as int + *old(sync) as int + 1 >= 200) => {
+                && native_call_error_at(*old(depth) as int + *old(sync) as int + 1).is_some()) => {
                 &&& final(stack)@.len() == old(stack)@.len() + 1 && final(stack)@.last() is Lua
                 &&& final(stack)@[old(stack)@.len() - 1]->Lua_0.native_dispatch == name.is_some()
                 &&& *final(depth) == *old(depth) + if name.is_some() { 1int } else { 0int }
@@ -2050,7 +2092,8 @@ fn follow_step(stack: &mut Stack, depth: &mut usize, floor: usize, sync: &mut us
     }
     match next {
         Follow::Park => resume_here(stack, depth, floor, Ghost(*sync as int), h, Ghost(coroutine)),
-        Follow::Raise(_) | Follow::Overflow => raise(stack, depth, floor, sync, method, Value::Token(error),
+        Follow::InvalidCharge => { assert(false); h },
+        Follow::Raise(_) | Follow::Overflow(_) => raise(stack, depth, floor, sync, method, Value::Token(error),
             String::new(), coroutine, h),
         Follow::Enter(..) => {
             let ghost called = stack@;
@@ -2083,10 +2126,75 @@ fn follow_step(stack: &mut Stack, depth: &mut usize, floor: usize, sync: &mut us
     }
 }
 
+spec fn frame_kind(frame: Option<&Activation>) -> FrameKind {
+    match frame {
+        None => FrameKind::Empty,
+        Some(a) => match *a {
+            Activation::Lua(_) => FrameKind::Lua,
+            Activation::Substitution(_) => FrameKind::Substitution,
+            Activation::Api(_) => FrameKind::Api,
+            Activation::Call(_) => FrameKind::Call,
+            Activation::Pairs(_) => FrameKind::Pairs,
+            Activation::Protected(..) => FrameKind::Protected,
+            Activation::Forward => FrameKind::Forward,
+            Activation::Closing(..) => FrameKind::Closing,
+            Activation::Closers(..) => FrameKind::Closers,
+        },
+    }
+}
+
+// Route the caller's result through the same decision as run_stack. The
+// register unit proves accept_return; here its error is an input, as are
+// the effects of the API continuation and substitution runner.
+fn after_return(stack: &mut Stack, depth: &mut usize, floor: usize, sync: &mut usize,
+    method: Option<Value>, error: u64, rejected: bool, coroutine: bool, Ghost(g): Ghost<Log>) -> (out: Ghost<Log>)
+    requires good(*old(depth) as int, floor as int, *old(sync) as int, old(stack)@, g, coroutine),
+        old(stack)@.len() < usize::MAX - 1, *old(depth) < usize::MAX - 1,
+    ensures good(*final(depth) as int, floor as int, *final(sync) as int, final(stack)@, out@, coroutine),
+        out@.made == g.made,
+        old(stack)@.len() > 0 && old(stack)@.last() is Lua && !rejected ==>
+            final(stack)@.last() is Lua && !final(stack)@.last()->Lua_0.native_dispatch
+            && final(stack)@.len() == old(stack)@.len() && *final(depth) <= *old(depth),
+        old(stack)@.len() > 0 && (old(stack)@.last() is Pairs || old(stack)@.last() is Forward
+            || old(stack)@.last() is Protected || old(stack)@.last() is Call) ==>
+            final(stack)@ == old(stack)@.drop_last() && out@.left == g.left.insert(g.live.last()),
+{
+    match return_to(kind(stack.last())) {
+        ReturnTo::Done => Ghost(g),
+        ReturnTo::Accept => {
+            let h = move_return(stack, depth, floor, Ghost(*sync as int), Ghost(g), Ghost(coroutine));
+            if rejected {
+                raise(stack, depth, floor, sync, method, Value::Token(error), String::new(), coroutine, h)
+            } else {
+                h
+            }
+        },
+        ReturnTo::Leave | ReturnTo::HostCall =>
+            move_leave(stack, depth, floor, Ghost(*sync as int), Ghost(g), Ghost(coroutine)),
+        ReturnTo::RaiseClose => move_closer_returns(stack, depth, floor, sync, method, coroutine, Ghost(g)),
+        ReturnTo::RaiseMissing => raise(stack, depth, floor, sync, method, Value::Token(error),
+            String::new(), coroutine, Ghost(g)),
+        ReturnTo::Substitute | ReturnTo::Api => Ghost(g),
+    }
+}
+
+// Returning to a Lua caller repays its charge before the next register
+// dispatch. A fresh Lua activation starts in the same clear state.
+fn accept_then_follow(stack: &mut Stack, depth: &mut usize, floor: usize, sync: &mut usize,
+    method: Option<Value>, error: u64, step: Result<Step,u64>, coroutine: bool, Ghost(g): Ghost<Log>) -> (out: Ghost<Log>)
+    requires good(*old(depth) as int, floor as int, *old(sync) as int, old(stack)@, g, coroutine),
+        0 < old(stack)@.len() < usize::MAX - 1, old(stack)@.last() is Lua,
+        *old(depth) < usize::MAX - 1, step matches Ok(Step::HookYield) ==> coroutine,
+    ensures good(*final(depth) as int, floor as int, *final(sync) as int, final(stack)@, out@, coroutine),
+{
+    let h = after_return(stack, depth, floor, sync, method, error, false, coroutine, Ghost(g));
+    follow_step(stack, depth, floor, sync, method, error, step, h, coroutine)
+}
+
 #[derive(Clone,Copy)]
 enum Move {
     Forward, Parked(u8),
-    Enter, Call, Return, Pairs(bool), Protect, Leave, End, Substitute, SubstitutionCall,
+    Enter, Call, Return(bool), Pairs(bool), Protect, Leave, End, Substitute, SubstitutionCall,
     ApiPark, Retain, Register, Close, Raise, CloserReturns, Yield, SelfClose,
 }
 
@@ -2095,8 +2203,9 @@ enum Move {
 // Steps that do not apply are skipped. Every frame that entered left exactly
 // once, every registration ran exactly once and the depth is the floor.
 fn any_sequence(moves: &Vec<Move>, floor: usize, method: Option<Value>, error: u64, coroutine: bool,
-    host: Option<bool>)
+    host: Option<bool>) -> (out: Ghost<Log>)
     requires floor < usize::MAX - 1,
+    ensures completed_run(out@),
 {
     let mut stack: Stack = Vec::new();
     let mut depth = floor;
@@ -2118,8 +2227,12 @@ fn any_sequence(moves: &Vec<Move>, floor: usize, method: Option<Value>, error: u
             push_good(depth as int, floor as int, 0, stack@, g, coroutine, frame, took as nat);
         }
         stack.push(frame);
-        depth += took;
+        let entered_floor = enter_run(&mut depth, took);
+        assert(entered_floor == floor && floor <= depth);
         proof { g = entered(g, took as nat); }
+    } else {
+        let entered_floor = enter_run(&mut depth, 0);
+        assert(entered_floor == floor && floor <= depth);
     }
     let mut i = 0;
     while i < moves.len()
@@ -2171,8 +2284,8 @@ fn any_sequence(moves: &Vec<Move>, floor: usize, method: Option<Value>, error: u
             Move::Call => if room_left && len > 0 && matches!(&stack[len - 1], Activation::Lua(f) if !f.native_dispatch) {
                 next = move_call(&mut stack, &mut depth, floor, Ghost(sync as int), next, Ghost(coroutine));
             },
-            Move::Return => if len > 0 && matches!(&stack[len - 1], Activation::Lua(_)) {
-                next = move_return(&mut stack, &mut depth, floor, Ghost(sync as int), next, Ghost(coroutine));
+            Move::Return(rejected) => if room_left {
+                next = after_return(&mut stack, &mut depth, floor, &mut sync, method, error, rejected, coroutine, next);
             },
             Move::Leave => if len > 0 && matches!(&stack[len - 1], Activation::Pairs(_) | Activation::Forward | Activation::Protected(_, _) | Activation::Call(_)) {
                 next = move_leave(&mut stack, &mut depth, floor, Ghost(sync as int), next, Ghost(coroutine));
@@ -2219,6 +2332,348 @@ fn any_sequence(moves: &Vec<Move>, floor: usize, method: Option<Value>, error: u
     assert forall|k: nat| 1 <= k <= done.made implies #[trigger] done.ran.contains(k) by {
         assert(!pending(stack@).contains(k));
     }
+    proof { reveal(completed_run); }
+    Ghost(done)
+}
+
+#[verifier::opaque]
+spec fn completed_run(g: Log) -> bool {
+    &&& forall|k: nat| k < g.entered ==> #[trigger] g.left.contains(k)
+    &&& g.ran.no_duplicates()
+    &&& forall|k: nat| 1 <= k <= g.made ==> #[trigger] g.ran.contains(k)
+}
+
+// Heap scheduler projection. The table contains the runtime State tags and
+// parked frame stacks; debug rows, roots, and the work of installing hooks
+// are not in this projection. Each start gets a fresh ticket (its index),
+// independently of the identity of the coroutine, which may resume again.
+struct Waiting {
+    id: usize,
+    ticket: Ghost<nat>,
+    frame_run: Ghost<Option<Log>>,
+    caller: usize,
+    saved_yield: Option<usize>,
+    saved_depth: DispatchDepth,
+    floor: usize,
+    stack: Stack,
+}
+
+enum HeapMove {
+    New(usize),
+    Resume(usize, Vec<Move>),
+    // Counters left by the projected in-thread run before another resume.
+    Run(usize, usize, usize),
+    Yield,
+    Return,
+    Raise,
+    Reset(usize),
+}
+
+spec fn current_of(s: Seq<Waiting>, root: usize) -> usize {
+    if s.len() == 0 { root } else { s.last().id }
+}
+
+spec fn yield_of(s: Seq<Waiting>, base: Option<usize>, here: usize) -> Option<usize> {
+    if s.len() == 0 { base } else { Some(here) }
+}
+
+#[verifier::opaque]
+spec fn parked_children(s: Seq<Waiting>, states: Map<usize, State>, root: usize,
+    base: (usize, usize), base_yield: Option<usize>, here: usize) -> bool {
+    &&& forall |j: int| 0 <= j < s.len() ==> {
+        let c = #[trigger] s[j];
+        &&& c.id != root
+        &&& states.dom().contains(c.id) && states[c.id] is Active
+        &&& c.caller == current_of(s.take(j), root)
+        &&& c.saved_yield == yield_of(s.take(j), base_yield, here)
+        &&& c.floor == c.saved_depth.depth + c.saved_depth.pending + 1
+        &&& c.floor <= 200
+        &&& c.frame_run@ is Some ==> completed_run(c.frame_run@->Some_0)
+        &&& if j == 0 {
+            (c.saved_depth.depth, c.saved_depth.pending) == base && c.saved_depth.close_floor == 0
+        } else { c.saved_depth.depth >= s[j - 1].floor }
+    }
+    &&& forall |j: int, k: int| 0 <= j < k < s.len() ==> (#[trigger] s[j]).id != (#[trigger] s[k]).id
+}
+
+#[verifier::opaque]
+spec fn lifecycle(s: Seq<Waiting>, started: Set<nat>, left: Set<nat>, i: nat) -> bool {
+    &&& forall |j: int| 0 <= j < s.len() ==> {
+        let c = #[trigger] s[j];
+        &&& started.contains(c.ticket@) && !left.contains(c.ticket@) && c.ticket@ < i
+    }
+    &&& forall |j: int, k: int| 0 <= j < k < s.len() ==> (#[trigger] s[j]).ticket@ < (#[trigger] s[k]).ticket@
+    &&& forall |k: nat| #[trigger] left.contains(k) ==> started.contains(k)
+    &&& forall |k: nat| #[trigger] started.contains(k) ==> k < i
+    &&& forall |k: nat| #[trigger] started.contains(k) && !left.contains(k)
+        ==> exists |j: int| 0 <= j < s.len() && (#[trigger] s[j]).ticket@ == k
+}
+
+proof fn parked_at(s: Seq<Waiting>, states: Map<usize, State>, root: usize,
+    base: (usize, usize), base_yield: Option<usize>, here: usize, j: int)
+    requires parked_children(s, states, root, base, base_yield, here), 0 <= j < s.len(),
+    ensures
+        states.dom().contains(s[j].id), states[s[j].id] is Active,
+        s[j].caller == current_of(s.take(j), root),
+        s[j].saved_yield == yield_of(s.take(j), base_yield, here),
+        s[j].floor == s[j].saved_depth.depth + s[j].saved_depth.pending + 1,
+        s[j].floor <= 200,
+        s[j].frame_run@ is Some ==> completed_run(s[j].frame_run@->Some_0),
+        if j == 0 {
+            (s[j].saved_depth.depth, s[j].saved_depth.pending) == base && s[j].saved_depth.close_floor == 0
+        } else { s[j].saved_depth.depth >= s[j - 1].floor },
+{
+    reveal(parked_children);
+}
+
+proof fn parked_update(s: Seq<Waiting>, states: Map<usize, State>, root: usize,
+    base: (usize, usize), base_yield: Option<usize>, here: usize, id: usize, state: State)
+    requires parked_children(s, states, root, base, base_yield, here),
+        states.dom().contains(id) && states[id] is Active ==> state is Active,
+    ensures parked_children(s, states.insert(id, state), root, base, base_yield, here),
+{
+    reveal(parked_children);
+}
+
+proof fn parked_push(s: Seq<Waiting>, states: Map<usize, State>, root: usize,
+    base: (usize, usize), base_yield: Option<usize>, here: usize, c: Waiting)
+    requires parked_children(s, states, root, base, base_yield, here),
+        c.id != root, !(states.dom().contains(c.id) && states[c.id] is Active),
+        c.caller == current_of(s, root), c.saved_yield == yield_of(s, base_yield, here),
+        c.floor == c.saved_depth.depth + c.saved_depth.pending + 1, c.floor <= 200,
+        c.frame_run@ is Some ==> completed_run(c.frame_run@->Some_0),
+        c.saved_depth.depth >= if s.len() > 0 { s.last().floor as int } else { 0int },
+        s.len() == 0 ==> (c.saved_depth.depth, c.saved_depth.pending) == base && c.saved_depth.close_floor == 0,
+    ensures parked_children(s.push(c), states.insert(c.id, State::Active), root, base, base_yield, here),
+{
+    reveal(parked_children);
+    let t = s.push(c);
+    assert forall |j: int| 0 <= j < s.len() implies (#[trigger] s[j]).id != c.id by {
+        if s[j].id == c.id { assert(states[c.id] is Active); }
+    }
+    assert forall |j: int| 0 <= j <= s.len() implies #[trigger] t.take(j) =~= s.take(j) by {};
+    assert(s.take(s.len() as int) =~= s);
+    assert forall |j: int| 0 <= j < t.len() implies ({
+        let row = #[trigger] t[j];
+        let updated = states.insert(c.id, State::Active);
+        &&& row.id != root
+        &&& updated.dom().contains(row.id) && updated[row.id] is Active
+        &&& row.caller == current_of(t.take(j), root)
+        &&& row.saved_yield == yield_of(t.take(j), base_yield, here)
+        &&& row.floor == row.saved_depth.depth + row.saved_depth.pending + 1
+        &&& row.floor <= 200
+        &&& row.frame_run@ is Some ==> completed_run(row.frame_run@->Some_0)
+        &&& if j == 0 {
+            (row.saved_depth.depth, row.saved_depth.pending) == base && row.saved_depth.close_floor == 0
+        } else { row.saved_depth.depth >= t[j - 1].floor }
+    }) by {
+        if j < s.len() {
+            assert(t[j] == s[j]);
+            assert(s[j].id != c.id);
+        } else {
+            assert(j == s.len());
+            assert(t[j] == c);
+        }
+        if j > 0 { assert(t[j - 1] == s[j - 1]); }
+    }
+    assert forall |j: int, k: int| 0 <= j < k < t.len() implies
+        (#[trigger] t[j]).id != (#[trigger] t[k]).id by {
+        assert(t[j] == s[j]);
+        if k < s.len() { assert(t[k] == s[k]); }
+    }
+}
+
+proof fn parked_pop(s: Seq<Waiting>, states: Map<usize, State>, root: usize,
+    base: (usize, usize), base_yield: Option<usize>, here: usize, state: State)
+    requires s.len() > 0, parked_children(s, states, root, base, base_yield, here),
+    ensures parked_children(s.drop_last(), states.insert(s.last().id, state), root, base, base_yield, here),
+{
+    reveal(parked_children);
+    let t = s.drop_last();
+    assert forall |j: int| 0 <= j < t.len() implies #[trigger] t.take(j) =~= s.take(j) by {};
+    assert forall |j: int| 0 <= j < t.len() implies (#[trigger] t[j]).id != s.last().id by {
+        assert(t[j] == s[j]);
+    }
+}
+
+proof fn ticket_push(s: Seq<Waiting>, c: Waiting, started: Set<nat>, left: Set<nat>, i: nat)
+    requires lifecycle(s, started, left, i), c.ticket@ == i,
+    ensures lifecycle(s.push(c), started.insert(i), left, i + 1),
+{
+    reveal(lifecycle);
+    let t = s.push(c);
+    assert forall |k: nat| #[trigger] started.insert(i).contains(k) && !left.contains(k)
+        implies exists |j: int| 0 <= j < t.len() && (#[trigger] t[j]).ticket@ == k by {
+        if k == i { assert(t[s.len() as int].ticket@ == k); }
+        else {
+            let j = choose |j: int| 0 <= j < s.len() && (#[trigger] s[j]).ticket@ == k;
+            assert(t[j] == s[j]);
+        }
+    }
+}
+
+proof fn ticket_pop(s: Seq<Waiting>, started: Set<nat>, left: Set<nat>, i: nat)
+    requires s.len() > 0, lifecycle(s, started, left, i),
+    ensures !left.contains(s.last().ticket@),
+        lifecycle(s.drop_last(), started, left.insert(s.last().ticket@), i),
+{
+    reveal(lifecycle);
+    let t = s.drop_last();
+    assert forall |k: nat| #[trigger] started.contains(k) && !left.insert(s.last().ticket@).contains(k)
+        implies exists |j: int| 0 <= j < t.len() && (#[trigger] t[j]).ticket@ == k by {
+        let j = choose |j: int| 0 <= j < s.len() && (#[trigger] s[j]).ticket@ == k;
+        assert(j < t.len());
+        assert(t[j] == s[j]);
+    }
+}
+
+proof fn ticket_advance(s: Seq<Waiting>, started: Set<nat>, left: Set<nat>, i: nat)
+    requires lifecycle(s, started, left, i),
+    ensures lifecycle(s, started, left, i + 1),
+{
+    reveal(lifecycle);
+}
+
+#[verifier::rlimit(20)]
+fn heap_sequence(events: &Vec<HeapMove>, root: usize, base: (usize, usize),
+    base_yield: Option<usize>, here: usize)
+    requires events.len() < usize::MAX / 2, (base.0 as int + base.1 as int) < usize::MAX,
+{
+    broadcast use {group_hash_axioms, vstd::laws_eq::group_laws_eq};
+    let mut states: HashMap<usize, State> = HashMap::new();
+    let mut children: Vec<Waiting> = Vec::new();
+    let mut current = root;
+    let mut native = base.0;
+    let mut sync = base.1;
+    let mut close_floor = 0usize;
+    let mut yield_depth = base_yield;
+    let ghost mut started = Set::<nat>::empty();
+    let ghost mut left = Set::<nat>::empty();
+    proof {
+        reveal(parked_children);
+        reveal(lifecycle);
+    }
+    let mut i = 0usize;
+    while i < events.len() || children.len() > 0
+        invariant i <= events.len(), events.len() < usize::MAX / 2,
+            children.len() <= i,
+            hash_map_inv(&states), states@.dom().len() <= i,
+            parked_children(children@, states@, root, base, base_yield, here),
+            lifecycle(children@, started, left, i as nat),
+            current == current_of(children@, root), yield_depth == yield_of(children@, base_yield, here),
+            children@.len() == 0 ==> (native, sync) == base && close_floor == 0,
+            children@.len() > 0 ==> native >= children@.last().floor,
+            (native as int + sync as int) < usize::MAX,
+            (base.0 as int + base.1 as int) < usize::MAX,
+        decreases events.len() - i, children.len(),
+    {
+        // Drain any live children at the end; this is not a fairness claim
+        // about guest code or about a host choosing to resume a coroutine.
+        let fallback = HeapMove::Return;
+        let event = if i < events.len() { &events[i] } else { &fallback };
+        let ghost s = children@;
+        let ghost table = states@;
+        let ghost mut added = false;
+        match event {
+            HeapMove::New(id) => {
+                if *id != root && !states.contains_key(id) {
+                    states.insert(*id, State::New(Value::Nil));
+                    proof { parked_update(s, table, root, base, base_yield, here, *id, State::New(Value::Nil)); }
+                }
+            },
+            HeapMove::Resume(id, moves) => {
+                let saved_depth = enter_dispatch_depth(&mut native, &mut sync, &mut close_floor);
+                let admitted = *id != root && resume_refusal(*id, current, false,
+                    states.get(id), true, native).is_none();
+                if admitted {
+                    let mut state = states.remove(id).unwrap();
+                    let (stack, action) = begin_resume(&mut state, Vec::new()).unwrap();
+                    states.insert(*id, state);
+                    assert(states@ =~= table.insert(*id, State::Active));
+                    let caller = exchange(&mut current, *id);
+                    let saved_yield = exchange(&mut yield_depth, Some(here));
+                    let _outer = enter_resume_level(&mut native);
+                    let error = resume_body_error(true, matches!(action, ByteExit::TailCall(..)), native);
+                    let frame_run = if error.is_none() {
+                        // Frame trace of this invocation, including its
+                        // eventual reset. The frame projection is supplied,
+                        // not extracted from run_thread.
+                        let Ghost(frames) = any_sequence(moves, native, None, 0, true, None);
+                        Ghost(Some(frames))
+                    } else {
+                        Ghost(None::<Log>)
+                    };
+                    let ticket = Ghost(i as nat);
+                    let waiting = Waiting { id: *id, ticket, frame_run, caller,
+                        saved_yield, saved_depth, floor: native, stack };
+                    proof {
+                        parked_push(s, table, root, base, base_yield, here, waiting);
+                        ticket_push(s, waiting, started, left, i as nat);
+                        started = started.insert(i as nat);
+                        added = true;
+                    }
+                    park_child(&mut children, waiting, ());
+                } else {
+                    leave_dispatch_depth(&mut native, &mut sync, &mut close_floor, saved_depth);
+                }
+            },
+            HeapMove::Run(depth, pending, close) => {
+                if children.len() > 0 && *depth >= children[children.len() - 1].floor
+                    && *depth < usize::MAX - *pending
+                {
+                    native = *depth;
+                    sync = *pending;
+                    close_floor = *close;
+                }
+            },
+            HeapMove::Reset(id) if children.len() == 0 || *id != current => {
+                // An ancestor remains Active; begin_close refuses it.
+                if let Some(mut state) = states.remove(id) {
+                    if begin_close(&mut state, false).is_some() { state = State::Dead; }
+                    proof { parked_update(s, table, root, base, base_yield, here, *id, state); }
+                    let ghost published = state;
+                    states.insert(*id, state);
+                    assert(states@ =~= table.insert(*id, published));
+                }
+            },
+            HeapMove::Yield | HeapMove::Return | HeapMove::Raise | HeapMove::Reset(_) => {
+                if let Some(child) = take_child(&mut children) {
+                    proof {
+                        ticket_pop(s, started, left, i as nat);
+                        parked_at(s, table, root, base, base_yield, here, s.len() - 1);
+                        assert(child.frame_run@ is Some ==> completed_run(child.frame_run@->Some_0));
+                    }
+                    let mut stack = child.stack;
+                    rebase_pairs(&mut stack, &mut native, child.floor - 1);
+                    let result = match event {
+                        HeapMove::Yield => Ok((Vec::new(), true)),
+                        HeapMove::Raise => Err((Value::Nil, Failure::Runtime)),
+                        _ => Ok((Vec::new(), false)),
+                    };
+                    let (state, _) = publish(stack, result);
+                    proof { parked_pop(s, table, root, base, base_yield, here, state); }
+                    states.insert(child.id, state);
+                    exchange(&mut yield_depth, child.saved_yield);
+                    exchange(&mut current, child.caller);
+                    let ghost saved = child.saved_depth;
+                    leave_dispatch_depth(&mut native, &mut sync, &mut close_floor, child.saved_depth);
+                    proof {
+                        assert((native, sync, close_floor, current, yield_depth) ==
+                            (saved.depth, saved.pending, saved.close_floor, child.caller, child.saved_yield));
+                        left = left.insert(child.ticket@);
+                        assert(children@ =~= s.take((s.len() - 1) as int));
+                    }
+                }
+            },
+        }
+        if i < events.len() {
+            proof { if !added { ticket_advance(children@, started, left, i as nat); } }
+            i += 1;
+        }
+    }
+    assert((native, sync, current, yield_depth) == (base.0, base.1, root, base_yield));
+    proof { reveal(lifecycle); }
+    assert(forall |ticket: nat| #[trigger] started.contains(ticket) ==> left.contains(ticket));
 }
 
 proof fn boundary_is_innermost(s: Seq<Activation>, n: nat)
