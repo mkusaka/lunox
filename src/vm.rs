@@ -1733,15 +1733,7 @@ impl Lua {
                 // checkpoint. A tail retry must also start at this prefix.
                 mark = caller;
                 self.roots.restore(mark);
-                let stripped =
-                    proto.proto.source.is_none() && proto.proto.debug.line_deltas.is_empty();
-                match self.run_proto(proto, args, Some(id)).map_err(|err| {
-                    if stripped && err.starts_with("attempt to ") && self.pending_error.is_none() {
-                        format!("?:?: {err}")
-                    } else {
-                        err
-                    }
-                })? {
+                match self.run_proto(proto, args, Some(id))? {
                     bytevm::ByteExit::Return(values) => return Ok(values),
                     bytevm::ByteExit::TailCall(target, values)
                         if self.tail_keeps_caller(&target) =>

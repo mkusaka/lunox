@@ -7046,7 +7046,7 @@ fn publish_integer(cell: &Slot, value: i64) {
                 or vm.count("self.native_at(name, args, Some(&caller))") != 1):
             raise ValueError("review protected argument handoff and xpcall slots")
         if (vm.count("mark = caller;") != 1
-                or vm.count("self.roots.restore(mark);\n                let stripped") != 1
+                or vm.count("self.roots.restore(mark);\n                match self.run_proto(proto, args, Some(id))? {") != 1
                 or vm.count("let limit = self.dispatch_limit(&f, &caller);") != 1
                 or vm.count("self.guarded_to(limit, |vm| vm.debug_call(f, args, name, false, caller))") != 1):
             raise ValueError("review evaluated call operand root coverage")

@@ -1116,24 +1116,19 @@ impl Lua {
             return None;
         }
         self.debug_state.byte_line(r.function.clone(), r.pc - 1);
-        self.error_location(0)
-    }
-
-    // Lua still marks a runtime error when the prototype has no source.
-    #[cold]
-    fn stripped_prefix(&mut self, r: &Frame) -> Option<Vec<u8>> {
-        let prefix = self.instruction_prefix(r);
-        if prefix.is_none() && r.function.proto.source.is_none() {
-            return Some(b"?:?: ".to_vec());
+        // Unlike luaL_where, luaG_addinfo marks errors without debug records.
+        if r.function.proto.source.is_none() {
+            Some(b"?:?: ".to_vec())
+        } else {
+            self.error_location(0)
         }
-        prefix
     }
 
     // Zero means the name does not fit Bx. The name is a constant, so it
     // survives stripping.
     #[cold]
     pub(crate) fn global_error(&mut self, r: &Frame, index: usize) -> String {
-        let prefix = self.stripped_prefix(r);
+        let prefix = self.instruction_prefix(r);
         let name = match index
             .checked_sub(1)
             .map(|k| r.function.proto.constants.get(k))
@@ -1454,7 +1449,7 @@ impl Lua {
 
     #[cold]
     pub(crate) fn loop_error(&mut self, r: &Frame, err: crate::ops::ForError) -> String {
-        let prefix = self.stripped_prefix(r);
+        let prefix = self.instruction_prefix(r);
         self.for_error(prefix, err)
     }
 
