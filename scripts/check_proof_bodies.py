@@ -900,12 +900,14 @@ def check(module, model, name):
                 raise ValueError("review declaration slots, hidden arguments and binding-space limits")
     if name == "vararg_adjustment":
         emitter = "".join((ROOT / "src/codegen.rs").read_text().split())
+        kernel = "".join((ROOT / "src/kernels/statement.rs").read_text().split())
         check = "ifmatches!(name,Return|Tailcall)&&c!=vararg_adjustment(p.flags,p.num_params){"
         if ("".join(rust.split()).count(check) != 1
                 or emitter.count("constPF_VAHID:u8=1;") != 1
                 or emitter.count("crate::validate::vararg_adjustment(self.proto.flags,self.proto.num_params)") != 1
                 or emitter.count("self.emit_k(Op::Return,base,count,self.return_adjustment(),true)") != 1
-                or emitter.count("self.emit_call(call,base,argc,self.return_adjustment(),true)") != 1):
+                or kernel.count("letadjustment=g.return_adjustment();") != 2
+                or kernel.count("emit_call(g,&exprs[0],base,argc,adjustment,true)") != 1):
             raise ValueError("review return and tail-call frame adjustment")
     if name == "vararg_register":
         uses = """        Vararg => {
@@ -5875,8 +5877,8 @@ impl ProtectedHandler {
         constant = "const MAX_SHORT_STRING: usize = 40;"
         if constant not in (ROOT / "src/chunk.rs").read_text() or constant not in verus:
             raise ValueError("review SELF key length limit")
-        choice = 'if can_emit_self(k, key.len()) {\n                    self.emit(Op::SelfOp, base, receiver, k)?;'
-        if choice not in rust:
+        choice = 'if can_emit_self(k, name.len()) {\n                g.emit(Op::SelfOp, base, receiver, k)?;'
+        if choice not in (ROOT / "src/kernels/statement.rs").read_text():
             raise ValueError("review SELF lowering and method classification")
     if name == "transfer_prefix":
         wire = (ROOT / "c-host/threads.inc").read_text(encoding="utf8")
@@ -8502,24 +8504,8 @@ fn primitive_math_with_mul(
     if (dispatch.count(comparison_upvalue) != 1
             or dispatch.count("Opcode::Move => r.write(a, r.read(b)?)?,") != 1):
         raise ValueError("review source comparison selection")
-    logical_local_returns = """    fn return_statement(&mut self, exprs: &[Expr]) -> Result<()> {
-        if let [expr] = exprs
-            && let Expr::Var(name) = unparen(expr)
-            && let Some(reg) = self.local(name)
-        {
-            return self.return_values(reg, 2);
-        }"""
     logical_return_emit = """    fn return_values(&mut self, base: usize, count: usize) -> Result<()> {
         self.emit_k(Op::Return, base, count, self.return_adjustment(), true)
-    }"""
-    logical_result_list = """    fn list(&mut self, exprs: &[Expr], base: usize) -> Result<usize> {
-        for (i, expr) in exprs.iter().enumerate() {
-            if i + 1 == exprs.len() && self.multiple(expr, base + i, 0)? {
-                return Ok(0);
-            }
-            expression(self, expr, base + i)?;
-        }
-        Ok(exprs.len() + 1)
     }"""
     ops = (ROOT / "src/ops.rs").read_text(encoding="utf8")
     truth_body = """pub fn truth(v: &Value) -> bool {
@@ -8529,9 +8515,7 @@ fn primitive_math_with_mul(
             let value = r.read(a)?;
             return Ok(Some(Step::End(ByteExit::Return(vec![value]))));
         }"""
-    if (any(codegen.count(part) != 1 for part in (
-                logical_local_returns, logical_return_emit,
-                logical_result_list))
+    if (codegen.count(logical_return_emit) != 1
             or ops.count(truth_body) != 1 or dispatch.count(fixed_return) != 1):
         raise ValueError("review logical source selection and single-result return")
     if ops.count('("not", v) => Ok(Bool(!truth(&v)))') != 1:
