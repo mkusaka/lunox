@@ -1103,7 +1103,8 @@ pub(crate) fn statements(g: &mut Generator<'_>, body: &Block, repeat: bool) -> R
         invariant i <= body.len(), sane(first), entered(first, g@), housed(first, g@),
             steps(first, g@, upto(body@, first.scope, i as int)),
             i == 0 ==> g@ == first && !previous_nil,
-            previous_nil ==> open_nil(first, m, g@, before, last, upto(body@, first.scope, i as int)),
+            previous_nil ==> i>0 && !(body@[i as int-1] is Label)
+                && open_nil(first, m, g@, before, last, upto(body@, first.scope, i as int)),
         decreases body.len() - i,
     ))]
     while i < body.len() {

@@ -10,7 +10,7 @@ use crate::kernels::constructor::constructor_hints;
 use crate::kernels::emitter::byte;
 use crate::kernels::environment::child_environment;
 use crate::kernels::expression::{expression, global, read};
-use crate::kernels::goto_lowering::patch_label;
+use crate::kernels::goto_lowering::{Label, collect_labels, label_scope, patch_label};
 use crate::kernels::main_lowering::main_environment;
 #[cfg(any(test, kani))]
 use crate::kernels::operands::short_constant;
@@ -112,12 +112,6 @@ fn setlist_words_preserve_batch_and_offset() {
             Some(offset as usize)
         );
     }
-}
-
-struct Label {
-    level: usize,
-    pc: usize,
-    jumps: Vec<usize>,
 }
 
 // Keep integer, float and string literals distinct. Float bit patterns
@@ -443,50 +437,13 @@ impl Generator<'_> {
         Ok(child.finish())
     }
 
-    #[cold]
-    fn open_labels(&mut self, body: &Block, repeat: bool) -> Result<()> {
-        // Labels at the end of a block are outside its locals, except
-        // before 'until', where the condition can still use those locals.
-        let mut labels = std::collections::HashMap::new();
-        let mut level = self.top;
-        let last = if repeat {
-            Some(body.len())
-        } else {
-            body.iter().rposition(|s| !matches!(s, Stmt::Label(_)))
-        };
-        for (index, stmt) in body.iter().enumerate() {
-            match stmt {
-                Stmt::Local(names, _) | Stmt::CloseLocal(names, _, _) => level += names.len(),
-                Stmt::LocalFunction(_, _) => level += 1,
-                Stmt::Label(name) => {
-                    let level = if last.is_some_and(|end| index < end) {
-                        level
-                    } else {
-                        self.top
-                    };
-                    let label = Label {
-                        level,
-                        pc: 0,
-                        jumps: Vec::new(),
-                    };
-                    if labels.insert(name.clone(), label).is_some() {
-                        return Err("duplicate label".into());
-                    }
-                }
-                _ => {}
-            }
-        }
-        self.labels.push(labels);
-        Ok(())
-    }
-
     // Labels of a block are declared only when it has some, which keeps the
     // label stack unallocated in most functions.
     pub(crate) fn declare_labels(&mut self, body: &Block, repeat: bool) -> Result<bool> {
         // Empty label scopes never shadow an outer target.
         let declared = body.iter().any(|s| matches!(s, Stmt::Label(_)));
         if declared {
-            self.open_labels(body, repeat)?;
+            self.labels.push(collect_labels(body, self.top, repeat)?);
         }
         Ok(declared)
     }
@@ -647,11 +604,7 @@ impl Generator<'_> {
 
     #[cold]
     fn jump_to(&mut self, name: &str) -> Result<()> {
-        let scope = self
-            .labels
-            .iter()
-            .rposition(|m| m.contains_key(name))
-            .ok_or("unresolved goto")?;
+        let scope = label_scope(&self.labels, name).ok_or("unresolved goto")?;
         let level = self.labels[scope][name].level;
         let pc = self.reserve_goto(level)?;
         self.labels[scope]

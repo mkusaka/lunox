@@ -2065,9 +2065,9 @@ proof fn appended(a: Gen, m: Gen, b: Gen, es1: Seq<Expr>, es2: Seq<Expr>, base: 
 
 // The scope after a statement and the store it leaves, when it runs to its
 // end.
-pub(crate) enum Outcome { Normal, Broke }
+pub(crate) enum Outcome { Normal, Broke, Goto(Seq<char>), Returned(Seq<Value>) }
 
-// A block ends by running off its end or at a break, and so does a statement.
+// An abrupt exit is propagated until a construct handles it.
 pub(crate) type Run = Option<(Outcome, Store)>;
 pub(crate) type Blocks = spec_fn(Ctx, Store) -> Run;
 pub(crate) type Step = Option<(Scope, Outcome, Store)>;
@@ -2126,7 +2126,11 @@ pub(crate) closed spec fn whirl(test: Expr, g: Scope, round: spec_fn(Store) -> R
             None => None,
             Some(out) => if !live(out.0) { Some(out.1) } else {
                 match round(out.1) {
-                    Some((o, t)) => if o is Normal { whirl(test, g, round, (n - 1) as nat, x, t) } else { Some(t) },
+                    Some((o, t)) => match o {
+                        Outcome::Normal => whirl(test, g, round, (n - 1) as nat, x, t),
+                        Outcome::Broke => Some(t),
+                        _ => None,
+                    },
                     None => None,
                 }
             },
@@ -2190,6 +2194,12 @@ pub(crate) closed spec fn stmt_step(st: Stmt, g: Scope, x: Ctx, s: Store) -> Ste
         Stmt::For(name, first, last, step, body) =>
             kept(g, left(counted(name, first, last, *step, body, g))(x, s)),
         Stmt::Break => Some((g, Outcome::Broke, s)),
+        Stmt::Label(_) => Some((g, Outcome::Normal, s)),
+        Stmt::Goto(name) => Some((g, Outcome::Goto(name@), s)),
+        Stmt::Return(values) => match given(values@, g, x, s) {
+            Some((vs,t)) => Some((g,Outcome::Returned(vs),t)),
+            None => None,
+        },
         _ => match other_step(st, g, x, s) { Some((h, t)) => Some((h, Outcome::Normal, t)), None => None },
     }
 }
@@ -2251,6 +2261,8 @@ pub(crate) closed spec fn arrived(a: Gen, b: Gen, x: Ctx, code: Seq<u32>, c: Sna
         Outcome::Normal => ended(b, x, code, c, d, t),
         Outcome::Broke => a.exits.len() < b.exits.len() && reaches(x.l, code, c, d) && d.3 == to
             && d.0.len() == c.0.len() && store(a, x, d) == clip(t, a.top),
+        // The break-only machine interface has no named target or return destination.
+        Outcome::Goto(_) | Outcome::Returned(_) => false,
     }
 }
 
@@ -3010,7 +3022,10 @@ proof fn same_loop(test: Expr, g: Scope, round: spec_fn(Store) -> Run, m: nat, n
 
 proof fn whirl_iterates(test: Expr, body: Block, g: Scope, n: nat, x: Ctx, s: Store)
     ensures whirl(test, g, rounds(body, g, x), n, x, s)
-        == match iterated(test, body, g, n, x, s) { Some(out) => Some(out.1), None => None },
+        == match iterated(test, body, g, n, x, s) {
+            Some((Outcome::Normal | Outcome::Broke,t)) => Some(t),
+            _ => None,
+        },
     decreases n,
 {
     let round = rounds(body, g, x);
@@ -3652,10 +3667,7 @@ pub(crate) closed spec fn looped(test: Expr, body: Block, g: Scope, n: nat) -> B
 
 // The loop once its breaks are patched.
 pub(crate) closed spec fn left_loop(test: Expr, body: Block, g: Scope, n: nat) -> Blocks {
-    |x: Ctx, s: Store| match iterated(test, body, g, n, x, s) {
-        Some(out) => Some((Outcome::Normal, out.1)),
-        None => None,
-    }
+    left(looped(test,body,g,n))
 }
 
 // The parts of the finished loop: the test, unless literally true, the
@@ -4175,7 +4187,8 @@ proof fn looped_out(a: Gen, w: Gen, f: Gen, b: Gen, test: Expr, body: Block)
 // A loop seen from behind it, where a break counts as running to the end.
 pub(crate) closed spec fn left(act: Blocks) -> Blocks {
     |x: Ctx, s: Store| match act(x, s) {
-        Some(out) => Some((Outcome::Normal, out.1)),
+        Some((Outcome::Normal | Outcome::Broke, t)) => Some((Outcome::Normal, t)),
+        Some(out) => Some(out),
         None => None,
     }
 }
@@ -4251,7 +4264,7 @@ pub(crate) closed spec fn pass(body: Block, test: Expr, g: Scope, x: Ctx, s: Sto
     if declares_label(body@) { None } else {
         match stmt_run(body@, g, x, s) {
             None => None,
-            Some((h, o, t)) => if o is Broke { Some((Some(o), clip(t, s.locals.len() as int))) } else {
+            Some((h, o, t)) => if !(o is Normal) { Some((Some(o), clip(t, s.locals.len() as int))) } else {
                 match meaning(test, h)(x, t) {
                     None => None,
                     Some(out) => Some((if live(out.0) { Some(Outcome::Normal) } else { None },
@@ -4285,7 +4298,8 @@ pub(crate) closed spec fn turns(round: Pass, n: nat, s: Store) -> Option<(Outcom
 
 pub(crate) closed spec fn lasted(round: Pass, s: Store) -> Option<Store> {
     if exists|n: nat| #[trigger] turns(round, n, s).is_some() {
-        Some(turns(round, choose|n: nat| #[trigger] turns(round, n, s).is_some(), s).unwrap().1)
+        let (o,t)=turns(round,choose|n:nat| #[trigger] turns(round,n,s).is_some(),s).unwrap();
+        if o is Normal || o is Broke { Some(t) } else { None }
     } else { None }
 }
 
@@ -4614,7 +4628,7 @@ pub(crate) closed spec fn iterate(body: Block, h: Scope, x: Ctx, base: int, n: u
 {
     match block_run(body, h, x, t) {
         None => None,
-        Some((o, u)) => if o is Broke { Some((o, u)) }
+        Some((o, u)) => if !(o is Normal) { Some((o, u)) }
             else if !(u.locals.len() == base + 3 && u.locals[base] == Value::Int(n as i64)
                 && u.locals[base + 1] == Value::Int(step) && u.locals[base + 2] is Int) { None }
             else if n == 0 { Some((o, u)) }

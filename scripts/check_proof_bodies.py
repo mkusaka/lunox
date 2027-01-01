@@ -4169,11 +4169,7 @@ impl Sweeping for Lua {
         rust = rust.replace(signature + " {", signature + " -> () {")
     if model == "fragments/registration" and name == "add":
         compiler = (ROOT / "src/codegen.rs").read_text(encoding="utf8")
-        levels = """Stmt::Local(names, _) | Stmt::CloseLocal(names, _, _) => level += names.len(),
-                Stmt::LocalFunction(_, _) => level += 1,
-                Stmt::Label(name) => {
-                    let level = if last.is_some_and(|end| index < end) {
-                        level"""
+        levels = "self.labels.push(collect_labels(body, self.top, repeat)?);"
         jump = """let level = self.labels[scope][name].level;
         let pc = self.reserve_goto(level)?;"""
         kernel = (ROOT / "src/kernels/goto_lowering.rs").read_text(encoding="utf8")
