@@ -1607,6 +1607,7 @@ impl Lua {
 
     // Whether the run loop can perform this call itself. Everything else,
     // including every refusal, takes the library path.
+    #[inline(always)]
     fn flat_resume(&self, target: &Value, args: &[Value]) -> Option<usize> {
         let thread = match target {
             Value::Native("coroutine.resume") => match args.first() {
