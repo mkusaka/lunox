@@ -755,6 +755,35 @@ static void guest_reader_closure_quota(void) {
     assert(!ledger.live);
 }
 
+static int hook_stack_calls;
+
+static void hook_stack_probe(lua_State *L,lua_Debug *ar) {
+    assert(ar->event==LUA_HOOKCALL && lua_gettop(L)==24);
+    ++hook_stack_calls;
+}
+
+static void hook_stack_quota(void) {
+    Ledger ledger={0};
+    lua_State *L=lua_newstate(tracked_alloc,&ledger,42);
+    assert(L);
+    lua_gc(L,LUA_GCSTOP);
+    assert(!luaL_loadstring(L,"local a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,q,r,s,t,u,v,w,x; x=42; return x"));
+    lua_sethook(L,hook_stack_probe,LUA_MASKCALL,0);
+    hook_stack_calls=0;
+    lua_pushvalue(L,1);
+    ledger.limit=ledger.watch_stack=(2*LUA_MINSTACK+5)*16;
+    assert(lua_pcall(L,0,1,0)==LUA_ERRMEM);
+    ledger.limit=0;
+    assert(hook_stack_calls==0 && ledger.resized>ledger.watch_stack);
+    assert(!strcmp(lua_tostring(L,-1),"not enough memory"));
+    lua_pop(L,1);
+
+    assert(lua_pcall(L,0,1,0)==LUA_OK);
+    assert(hook_stack_calls==1 && lua_tointeger(L,1)==42);
+    lua_close(L);
+    assert(!ledger.live);
+}
+
 static void loop_quota(lua_State *L, Ledger *state) {
     assert(!lua_gettop(L));
     for (int offset=0; offset<=1; ++offset) {
@@ -11095,6 +11124,7 @@ static void alloc_test(void) {
     child_pressure();
     callback_text_quota();
     guest_reader_closure_quota();
+    hook_stack_quota();
     upvalue_conversion_quota();
     upvalue_conversion_gc();
     source_quota();

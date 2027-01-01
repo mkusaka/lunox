@@ -298,6 +298,9 @@ and control flow through callbacks.
   including deep protected and unprotected calls. The
   caller sees that edit in the overlapping slot while a distinct copy
   of the old value in the next register remains unchanged.
+  A C call hook needs `LUA_MINSTACK` spare slots above its visible Lua
+  registers. The comparison refuses that growth and checks that the call
+  returns `LUA_ERRMEM` before the hook runs. A retry enters the hook.
   `c-host/loader_matrix.lua` runs the same client on both libraries for
   every combination of Lua, C and alternating loaders at depths 1, 2, 3
   and 16, five kinds of failure, protection at the inner loader, at the
