@@ -28,7 +28,8 @@ pub(super) closed spec fn advance(round: spec_fn(Store) -> Run, x: Ctx, s: Store
                             let inner = clip(v, s.locals.len() as int);
                             if o is Normal {
                                 let b = s.locals.len() as int;
-                                advance(round, x, inner, v.locals[b], v.locals[b+1], v.locals[b+2], v.locals[b+3], count, (fuel - 1) as nat)
+                                if close_pending(v.log,b+3) { None }
+                                else { advance(round, x, inner, v.locals[b], v.locals[b+1], v.locals[b+2], v.locals[b+3], count, (fuel - 1) as nat) }
                             } else { Some((o, inner)) }
                         },
                     }
@@ -75,10 +76,7 @@ closed spec fn generic_fuel(names: Seq<String>, vals: Seq<Expr>, round: Iterator
 
 pub(super) closed spec fn generic_done(names: Seq<String>, vals: Seq<Expr>, round: IteratorBody, g: Scope, x: Ctx, s: Store) -> Run {
     match generic_fuel(names, vals, round, g, x, s) {
-        Some(n) => match generic_at(names, vals, round, g, n, x, s) {
-            Some((o, t)) => Some((loop_outcome(o), t)),
-            None => None,
-        },
+        Some(n) => legacy_loop_exit(s,generic_at(names,vals,round,g,n,x,s)),
         None => None,
     }
 }
@@ -113,7 +111,7 @@ proof fn iterator_round(round: spec_fn(Store) -> Run, x: Ctx, s: Store, f: Value
                 let (o, v) = round(u).unwrap();
                 let clipped = clip(v, base);
                 if o is Normal {
-                    out == advance(round, x, clipped, v.locals[base], v.locals[base+1], v.locals[base+2],
+                    !close_pending(v.log,base+3) && out == advance(round, x, clipped, v.locals[base], v.locals[base+1], v.locals[base+2],
                         v.locals[base+3], count, (n-1) as nat)
                 } else { out == Some((o, clipped)) }
             }
@@ -224,16 +222,15 @@ proof fn iterator_body_result(a: Gen, p: Gen, q: Gen, w: Gen, names: Seq<String>
                               x: Ctx, code: Seq<u32>, origin: Snapshot, d: Snapshot, to: int,
                               o: Outcome, v: Store) -> (end: Snapshot)
     requires iterator_words(a, p, q, w, names, body), halts(a, w, x, code, origin, to),
-        super::super::super::capture::detached(&x.l, a.top),
         d.0.len() == origin.0.len() && d.3 == p.code.len(),
         block_meaning(body, p.scope)(x, store(p, x, d)) == Some((o, v)),
+        o is Normal ==> !close_pending(v.log,a.top+3),
     ensures if o is Normal {
         reaches(x.l, code, d, end) && end.0.len() == d.0.len() && end.3 == w.code.len()-2
             && end.0.take(p.top) == v.locals && store(a, x, end) == clip(v, a.top)
     } else { arrived(a, w, x, code, d, end, o, clip(v, a.top), to) },
 {
     generic_body(a, p, q, w, x, code, origin, d, to);
-    super::super::super::capture::detached_above(&x.l, a.top, p.top);
     assert(ran(p, q, x, code, d, to, o, v));
     let z = choose |z: Snapshot| #[trigger] arrived(p, q, x, code, d, z, o, v, to);
     let base = a.top;
@@ -249,7 +246,6 @@ proof fn iterator_body_result(a: Gen, p: Gen, q: Gen, w: Gen, names: Seq<String>
                 }
             }
             assert(code[z.3] == aim(a, w, code).code[z.3]);
-            super::super::super::capture::detached_above(&x.l, a.top, a.top + 3);
             close_step(x.l, code, z);
             join(x.l, code, d, z, next);
         }
@@ -269,6 +265,47 @@ proof fn iterator_body_result(a: Gen, p: Gen, q: Gen, w: Gen, names: Seq<String>
     }
 }
 
+proof fn iterator_fetch(a: Gen, p: Gen, q: Gen, w: Gen, names: Seq<String>, body: Block,
+                        x: Ctx, code: Seq<u32>, origin: Snapshot, c: Snapshot, to: int,
+                        reply: Seq<Value>, h: Heap) -> (d: Snapshot)
+    requires iterator_words(a, p, q, w, names, body), halts(a, w, x, code, origin, to),
+        c.3 == w.code.len()-2 && c.0.len() == origin.0.len() && names.len() > 0,
+        iterator_request(x.l, heap(x.l, c), c.0[a.top], c.0[a.top+1], c.0[a.top+3], names.len() as int)
+            == Some((reply, h)),
+    ensures reaches(x.l, code, c, d), heap(x.l, d) == h, d.0.len() == c.0.len(),
+        d.3 == if padded(reply, names.len() as int)[0] == Value::Nil { w.code.len() as int } else { p.code.len() as int },
+        d.0.take(a.top) == c.0.take(a.top), d.0.take(p.top) == c.0.take(a.top+3) + padded(reply, names.len() as int),
+{
+    let call = c.3;
+    let aw = aim(a, w, code);
+    assert(!stopped(a, w, call) && !stopped(a, w, call + 1)) by {
+        assert forall |j: int| a.exits.len() <= j < w.exits.len() implies #[trigger] w.exits[j] < q.code.len() by {
+            assert(w.exits[j] == q.exits[j]);
+            assert(q.exits[j] < q.code.len());
+        }
+    }
+    assert(code[call] == w.code[call] && code[call+1] == w.code[call+1]) by {
+        assert(code[call] == aw.code[call] && code[call+1] == aw.code[call+1]);
+    }
+    let d = iterator_footer(x.l, code, c, a.top, names.len() as int, p.code.len() as int, reply, h);
+    assert(d.0.take(a.top) =~= c.0.take(a.top));
+    let base = a.top;
+    let count = names.len() as int;
+    let slots = padded(reply, count);
+    let window = c.0.take(base+3) + slots;
+    assert(base + 3 + count == p.top && slots.len() == count);
+    assert(d.0.take(p.top) =~= window) by {
+        assert forall |i: int| 0 <= i < p.top implies d.0.take(p.top)[i] == #[trigger] window[i] by {
+            if i < base+3 {
+                assert(d.0[i] == c.0[i]);
+            } else {
+                assert(d.0[base+3+(i-base-3)] == slots[i-base-3]);
+            }
+        }
+    }
+    d
+}
+
 #[verifier::spinoff_prover]
 #[verifier::rlimit(70)]
 proof fn generic_passes(a: Gen, p: Gen, q: Gen, w: Gen, names: Seq<String>, body: Block,
@@ -276,8 +313,7 @@ proof fn generic_passes(a: Gen, p: Gen, q: Gen, w: Gen, names: Seq<String>, body
                        f: Value, state: Value, close: Value, ctrl: Value)
     requires
         iterator_words(a, p, q, w, names, body),
-        halts(a, w, x, code, origin, to), super::super::super::capture::detached(&x.l, a.top),
-        c.3 == w.code.len() - 2 && c.0.len() == origin.0.len() && names.len() > 0,
+        halts(a, w, x, code, origin, to), c.3 == w.code.len() - 2 && c.0.len() == origin.0.len() && names.len() > 0,
         c.0[a.top] == f && c.0[a.top+1] == state && c.0[a.top+2] == close && c.0[a.top+3] == ctrl,
         advance(iterable(body, p.scope, x), x, store(a, x, c), f, state, close, ctrl, names.len() as int, n).is_some(),
     ensures ({
@@ -290,41 +326,36 @@ proof fn generic_passes(a: Gen, p: Gen, q: Gen, w: Gen, names: Seq<String>, body
     let count = names.len() as int;
     let round = iterable(body, p.scope, x);
     let s = store(a, x, c);
-    let (o, t) = advance(round, x, s, f, state, close, ctrl, count, n).unwrap();
+    let run = advance(round, x, s, f, state, close, ctrl, count, n);
+    let (o, t) = run.unwrap();
     let (reply, h) = iterator_round(round, x, s, f, state, close, ctrl, count, n);
+    assert(n > 0 && s.locals.len() == base);
     let slots = padded(reply, count);
-    let call = c.3;
-    let aw = aim(a, w, code);
-    assert(!stopped(a, w, call) && !stopped(a, w, call + 1)) by {
-        assert forall |j: int| a.exits.len() <= j < w.exits.len() implies #[trigger] w.exits[j] < q.code.len() by {
-            assert(w.exits[j] == q.exits[j]);
-            assert(q.exits[j] < q.code.len());
-        }
-    }
-    assert(code[call] == w.code[call] && code[call+1] == w.code[call+1]) by {
-        assert(code[call] == aw.code[call] && code[call+1] == aw.code[call+1]);
-    }
-    assert(base + 3 + count == p.top <= w.stack <= x.l.regs.len());
     assert(heap(x.l, c) == store_heap(s));
-    let d = iterator_footer(x.l, code, c, base, count, p.code.len() as int, reply, h);
-    assert(d.0.take(base) =~= s.locals);
+    let d = iterator_fetch(a, p, q, w, names, body, x, code, origin, c, to, reply, h);
     if slots[0] == Value::Nil {
         assert(o is Normal && store(w, x, d) == t);
         assert(arrived(a, w, x, code, c, d, o, t, to));
         return;
     }
     let u = Store { locals: s.locals + seq![f, state, close] + slots, outside: h.outside, log: h.log, id: h.id };
-    assert(d.0.take(p.top) =~= u.locals) by {
-        assert forall |i: int| 0 <= i < count implies d.0[base+3+i] == #[trigger] slots[i] by {};
-    }
+    assert(c.0.take(base+3) =~= s.locals + seq![f, state, close]);
+    assert(d.0.take(p.top) == u.locals);
     assert(store(p, x, d) == u);
     let (bo, v) = round(u).unwrap();
     assert(block_meaning(body, p.scope)(x, u) == Some((bo, v)));
     let next = iterator_body_result(a, p, q, w, names, body, x, code, origin, d, to, bo, v);
     if bo is Normal {
         join(x.l, code, c, d, next);
-        generic_passes(a, p, q, w, names, body, x, code, origin, next, to, (n - 1) as nat,
-            v.locals[base], v.locals[base+1], v.locals[base+2], v.locals[base+3]);
+        let nf = v.locals[base];
+        let ns = v.locals[base+1];
+        let nc = v.locals[base+2];
+        let ni = v.locals[base+3];
+        assert(base + 3 < p.top && next.0.take(p.top) == v.locals);
+        assert(next.0[base] == nf && next.0[base+1] == ns && next.0[base+2] == nc && next.0[base+3] == ni);
+        assert(store(a, x, next) == clip(v, base));
+        assert(advance(round, x, store(a, x, next), nf, ns, nc, ni, count, (n-1) as nat) == run);
+        generic_passes(a, p, q, w, names, body, x, code, origin, next, to, (n - 1) as nat, nf, ns, nc, ni);
         let end = choose |end: Snapshot| #[trigger] arrived(a, w, x, code, next, end, o, t, to);
         prepend_arrival(a, w, x, code, c, next, end, o, t, to);
     } else {
@@ -340,8 +371,7 @@ proof fn generic_runs(a: Gen, m: Gen, p: Gen, q: Gen, w: Gen, names: Seq<String>
     ensures runs(a, w, generic_for(names, vals, body, a.scope, n)),
 {
     let act = generic_for(names, vals, body, a.scope, n);
-    assert forall |x: Ctx, code: Seq<u32>, c: Snapshot, to: int| #[trigger] halts(a, w, x, code, c, to)
-        && super::super::super::capture::detached(&x.l, a.top) && act(x, store(a, x, c)).is_some() implies
+    assert forall |x: Ctx, code: Seq<u32>, c: Snapshot, to: int| #[trigger] halts(a, w, x, code, c, to) && act(x, store(a, x, c)).is_some() implies
         ran(a, w, x, code, c, to, act(x, store(a, x, c)).unwrap().0, act(x, store(a, x, c)).unwrap().1) by {
         let s = store(a, x, c);
         let base = a.top;
@@ -404,8 +434,7 @@ pub(super) proof fn generic_exited(a: Gen, m: Gen, p: Gen, q: Gen, w: Gen, f: Ge
         exited(a, w, f, b, act);
     }
     let act = generic_meaning(names, vals, body, a.scope);
-    assert forall |x: Ctx, code: Seq<u32>, c: Snapshot, to: int| #[trigger] halts(a, b, x, code, c, to)
-        && super::super::super::capture::detached(&x.l, a.top) && act(x, store(a, x, c)).is_some() implies
+    assert forall |x: Ctx, code: Seq<u32>, c: Snapshot, to: int| #[trigger] halts(a, b, x, code, c, to) && act(x, store(a, x, c)).is_some() implies
         ran(a, b, x, code, c, to, act(x, store(a, x, c)).unwrap().0, act(x, store(a, x, c)).unwrap().1) by {
         let s = store(a, x, c);
         let n = picked_iteration(names, vals, body, a.scope, x, s);

@@ -4,7 +4,7 @@ use crate::branch::threading::{after_edge,corresponding_exit,edge,exit_in,has_ex
 
 verus! {
 
-proof fn threaded_open_calls(l:Layout,a:Seq<u32>,b:Seq<u32>,x:Snapshot,top:Option<int>,n:nat)
+proof fn threaded_open_calls(l:Layout,a:Seq<u32>,b:Seq<u32>,x:Snapshot,top:Option<OpenTop>,n:nat)
     requires same_jump_exits(a,b),
     ensures drain_calls(l,x,a,top,n)==drain_calls(l,x,b,top,n),
     decreases n,
@@ -16,6 +16,13 @@ proof fn threaded_open_calls(l:Layout,a:Seq<u32>,b:Seq<u32>,x:Snapshot,top:Optio
         if let Some((d,hi))=open_step(l,x,a,top) {
             threaded_open_calls(l,a,b,d,Some(hi),(n-1) as nat);
         } else if let Some(hi)=top {
+            unchanged_non_jump(a,b,x.3+1);
+            if 0<=x.3<a.len() && (tag(a[x.3])==68 || tag(a[x.3])==78) {
+                assert(!is_jump(a,x.3));
+                assert(a[x.3]==b[x.3]);
+                assert(call_args(l,x,a,Some(hi))==call_args(l,x,b,Some(hi)));
+                table_lowering::same_settle_list(l,x,a,b,hi);
+            }
             assert(close_open(l,x,a,hi)==close_open(l,x,b,hi));
         }
     }

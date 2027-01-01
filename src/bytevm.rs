@@ -917,19 +917,18 @@ fn primitive_math_with_mul(
 ) -> Option<Value> {
     use Opcode::{Add, Addi, Addk, Mul, Mulk, Sub, Subk};
     use Value::{Float, Int};
-    let (x, y) = match (lhs, rhs) {
-        (Int(x), Int(y)) => return primitive_integer(op, *x, *y).map(Int),
-        (Int(x), Float(y)) => (*x as f64, *y),
-        (Float(x), Int(y)) => (*x, *y as f64),
-        (Float(x), Float(y)) => (*x, *y),
+    if let (Int(x), Int(y)) = (lhs, rhs) {
+        return primitive_integer(op, *x, *y).map(Int);
+    }
+    let x = crate::stdlib::promote_number(lhs)?;
+    let y = crate::stdlib::promote_number(rhs)?;
+    let operator = match op {
+        Add | Addi | Addk => "+",
+        Sub | Subk => "-",
+        Mul | Mulk => "*",
         _ => return None,
     };
-    Some(Float(match op {
-        Add | Addi | Addk => x + y,
-        Sub | Subk => x - y,
-        Mul | Mulk => multiply(x, y),
-        _ => return None,
-    }))
+    crate::ops::binary64(operator, x, y, multiply).map(Float)
 }
 
 pub(crate) fn arithmetic(op: Opcode) -> Option<&'static str> {

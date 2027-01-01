@@ -220,7 +220,9 @@ pub(crate) fn load(g: &mut Generator<'_>, dest: usize, value: Constant) -> Resul
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires sane(old(g)@), old(g)@.top <= *old(next) || reads_local(*expr, old(g)@.scope),
     ensures out.is_ok() ==> grows(old(g)@, final(g)@)
-        && placed(old(g)@, final(g)@, *expr, out.unwrap() as int, *old(next) as int, *final(next) as int),
+        && placed(old(g)@, final(g)@, *expr, out.unwrap() as int, *old(next) as int, *final(next) as int)
+        && (table_lowering::table_expr(*expr) ==> out.unwrap()==*old(next) && *final(next)==*old(next)+1
+            && table_lowering::placed_table(old(g)@,final(g)@,*expr,*old(next) as int)),
     decreases expr, 4int,
 ))]
 pub(crate) fn operand(g: &mut Generator<'_>, expr: &Expr, next: &mut usize) -> Result<usize> {
@@ -1056,7 +1058,8 @@ pub(crate) fn place(g: &mut Generator<'_>, expr: &Expr, next: &mut usize) -> Res
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    ensures out.is_some() ==> folds_to(*expr, Constant::Int(out.unwrap() as i64)),
+    ensures out.is_some() ==> folds_to(*expr, Constant::Int(out.unwrap() as i64))
+        && folding::unfolded_number(*expr)==Some(Value::Int(out.unwrap() as i64)),
 ))]
 pub(crate) fn immediate_key(expr: &Expr) -> Option<u8> {
     match folded_number(expr) {
@@ -1134,6 +1137,7 @@ pub(crate) fn read(g: &mut Generator<'_>, dest: usize, place: Place) -> Result<(
     ensures out.is_ok() ==> ({
         &&& grows(old(g)@, final(g)@) && dest < 255 && dest < final(g)@.stack
         &&& old(g)@.top <= dest ==> emits(old(g)@, final(g)@, *expr, dest as int, dest as int, false)
+        &&& table_lowering::table_expr(*expr) ==> table_lowering::placed_table(old(g)@,final(g)@,*expr,dest as int)
         &&& direct(*expr, old(g)@.scope) ==> emits(old(g)@, final(g)@, *expr, dest as int, 255, true)
         &&& *expr is Float ==> float_words(final(g)@, old(g)@.code.len() as int, dest as int, (*expr)->Float_0.to_bits_spec())
         &&& *expr is Table ==> {
@@ -1161,6 +1165,7 @@ pub(crate) fn expression(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Res
             proof! {
                 literal_constant(*expr, literal);
                 folded_load(start, begin, g@, *expr, literal, dest as int);
+                assert(yields(start.code.len() as int,g@,unfolded_meaning(*expr,start.scope),dest as int,255,true));
             }
             return Ok(());
         }
@@ -1203,7 +1208,10 @@ pub(crate) fn expression(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Res
         Expr::Paren(inner) => {
             expression(g, inner, dest)?;
             #[cfg(verus_keep_ghost)]
-            proof! { parenthesized(start, begin, g@, *expr, dest as int); }
+            proof! {
+                parenthesized(start, begin, g@, *expr, dest as int);
+                table_lowering::parenthesized_table(start,begin,g@,*expr,dest as int);
+            }
             Ok(())
         }
         Expr::Table(fields) => {

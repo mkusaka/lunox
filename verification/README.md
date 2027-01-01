@@ -827,8 +827,13 @@ reads exactly local A for every encoded C. A resolved TAILCALL uses its
 fixed or open B window for arguments; it either transfers that window
 out or keeps the caller waiting at A with an open result count, never C.
 The latter uses the VM's answer about native retention and the matching
-successor. These theorems do not compose the exiting transfer with frame
-replacement, or the retained caller with delivery and its next fetch.
+successor. [`retained_tail_return`](fragments/tail_delivery.rs) uses
+`deliver_lua_return` (and thus `return_to` and `accept_return`), realizes
+its destination with the concrete stack kernel over `Cells`, and fetches
+the matching open RETURN at the retained PC. The returned sequence is
+the entire reply, even for an empty reply or a spill. The model assumes
+no intervening observer mutation and does not compose the exiting
+transfer with physical frame replacement.
 
 For a validated open CALL or native TAILCALL followed by a matching
 open RETURN, `spilled_return` connects the selected PC, logical top
@@ -2912,12 +2917,20 @@ are outside these theorems.
 
 Assumed about `codegen.rs`: `other_statement` performs `other_step` and
 leaves no break pending; `close_labels` patches only words of its own block;
-label declaration and line records leave the trace alone. A CLOSE is covered for layouts where no
-closure of the function captures a register from the block on. While and
-repeat theorems cover runs that end within any number of tests.
+label declaration and line records leave the trace alone. At a lexical CLOSE,
+`scope_boundary` identifies the register cut and `scope_projection` observes
+only surviving locals, the reply heap, and the cells retained by closures
+under the `Detach` contract. `scope_continuation` does not constrain the
+contents of the reused suffix. While and repeat theorems cover runs that end
+within any number of tests.
 
-An `if` or a loop passes the store after its test to the selected branch,
-body or exit. A repeat evaluates its condition in the scope the body ends
+`chosen_first`, `conditional`, and `if_step` connect the first true source
+branch (or `else`) to its ordinary `block_run`. The selected branch alone
+adopts its CLOSE reply. It reaches the join on success and propagates a
+close error without running the continuation.
+
+A loop passes the store after its test to the body or exit. A repeat
+evaluates its condition in the scope the body ends
 in. A numeric for evaluates its three control expressions in order and
 passes their final store to the first iteration or the zero-trip exit. It
 is stated for integer control values and a nonzero step: the number of

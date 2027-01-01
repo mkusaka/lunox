@@ -14,9 +14,11 @@ use crate::kernels::goto_lowering::{Label, collect_labels, label_scope};
 use crate::kernels::main_lowering::main_environment;
 #[cfg(any(test, kani))]
 use crate::kernels::operands::short_constant;
-use crate::kernels::sequence::{captures_stack, has_closer, specialize_code};
-use crate::kernels::statement::{adjust, local_declaration, parameter_slots, statements, store};
-use crate::kernels::upvalues::{child_upvalue, resolve_parent};
+use crate::kernels::sequence::{has_closer, specialize_code};
+use crate::kernels::statement::{adjust, parameter_slots, statements, store};
+#[cfg(test)]
+use crate::kernels::upvalues::child_upvalue;
+use crate::kernels::upvalues::descriptors;
 #[cfg(any(test, kani))]
 use crate::opcode::{Instruction, Opcode as Op};
 use std::collections::HashSet;
@@ -244,6 +246,7 @@ pub(crate) struct Generator<'a> {
     pub(crate) previous_line: u32,
     pub(crate) last_line: u32,
     labels: Vec<std::collections::HashMap<String, Label>>,
+    pub(crate) last_label_pc: usize,
     pub(crate) proto: Proto,
     pub(crate) top: usize,
     pub(crate) locals: Vec<(String, usize)>,
@@ -315,30 +318,26 @@ impl Generator<'_> {
         dest: usize,
     ) -> Result<()> {
         let outer = child_environment(&self.outer, &self.captured, &self.locals);
-        let lowered = Self::child_proto(
+        let lowered = self.child_proto(
             params,
             variadic.as_deref(),
             body,
             info,
             self.proto.source.clone(),
             outer,
-            |name| {
-                resolve_parent(&self.locals, &mut self.captured, &self.outer, name)
-                    .ok_or_else(|| "unresolved parent upvalue".into())
-            },
         )?;
         self.children.push(Origin::source(info, lowered.children));
         self.install_child(lowered.proto, dest)
     }
 
     fn child_proto(
+        &mut self,
         params: &[String],
         variadic: Option<&str>,
         body: &Block,
         info: &FunctionLines,
         source: Option<Vec<u8>>,
         outer: HashSet<String>,
-        mut resolve: impl FnMut(&str) -> Result<(bool, usize)>,
     ) -> Result<Lowered> {
         let indexed = variadic.filter(|n| crate::vararg::indexed_only(n, body));
         let mut child = Generator {
@@ -351,6 +350,7 @@ impl Generator<'_> {
             previous_line: info.first,
             last_line: info.first,
             labels: Vec::new(),
+            last_label_pc: 0,
             proto: Proto {
                 source: source.or_else(|| info.source.as_deref().cloned()),
                 line_defined: info.first,
@@ -395,14 +395,12 @@ impl Generator<'_> {
         child.specialize_returns()?;
         child.thread_jumps()?;
         byte(child.captured.len())?;
-        child.proto.upvalues.reserve_exact(child.captured.len());
-        for name in &child.captured {
-            let (in_stack, index) = resolve(name)?;
-            child
-                .proto
-                .upvalues
-                .push(child_upvalue(in_stack, index).ok_or("bytecode operand overflow")?);
-        }
+        child.proto.upvalues = descriptors(
+            &self.locals,
+            &mut self.captured,
+            &self.outer,
+            &child.captured,
+        )?;
         Ok(child.finish())
     }
 
@@ -430,40 +428,16 @@ impl Generator<'_> {
         Ok(())
     }
 
-    pub(crate) fn child_count(&self) -> usize {
-        self.proto.protos.len()
-    }
-
-    // An earlier child cannot capture a later lexical slot. Children
-    // with only inherited upvalues need no stack detachment either.
-    pub(crate) fn captures_since(&self, first: usize) -> bool {
-        self.proto.protos[first..]
-            .iter()
-            .any(|child| captures_stack(&child.upvalues))
-    }
-
-    // Whether a closure made since `first` captures `reg`.
-    pub(crate) fn captures_register(&self, first: usize, reg: usize) -> bool {
-        self.proto.protos[first..].iter().any(|child| {
-            child
-                .upvalues
-                .iter()
-                .any(|u| u.in_stack && usize::from(u.index) == reg)
-        })
-    }
-
     // The statements whose lowering has no theorem yet; the rest are
     // dispatched by \`statement\` in kernels/statement.rs.
     pub(crate) fn other_statement(&mut self, stmt: &Stmt) -> Result<()> {
         match stmt {
             Stmt::Global(names, exprs) => self.global_declaration(names, exprs),
-            Stmt::CloseLocal(names, exprs, index) => {
-                local_declaration(self, names, exprs, Some(*index))
-            }
             Stmt::LocalFunction(name, expr) => self.local_function(name, expr),
             Stmt::Label(name) => self.mark_label(name),
             Stmt::Goto(name) => self.jump_to(name),
             Stmt::Local(..)
+            | Stmt::CloseLocal(..)
             | Stmt::Assign(..)
             | Stmt::Do(_)
             | Stmt::If(..)
@@ -519,7 +493,7 @@ impl Generator<'_> {
             .last_mut()
             .and_then(|m| m.get_mut(name))
             .ok_or("missing label")?;
-        label.mark(self.proto.code.len());
+        label.mark(self.proto.code.len(), &mut self.last_label_pc);
         Ok(())
     }
 
@@ -565,6 +539,7 @@ fn main_generator(lines: Option<&[u32]>, source: Option<Vec<u8>>) -> Generator<'
         previous_line: 0,
         last_line: 0,
         labels: Vec::new(),
+        last_label_pc: 0,
         proto: Proto {
             source,
             flags: PF_VAHID,
@@ -1734,6 +1709,42 @@ print(obj:sum(1),get():sum(2),obj:abcdefghijklmnopqrstuvwxyz0123456789abcdef(3),
     }
 
     #[test]
+    fn folded_unary_numbers_match_unfolded_register_execution() -> Result<()> {
+        let source = br#"
+            local function check(folded, runtime)
+                assert(math.type(folded) == math.type(runtime))
+                local fmt = math.type(folded) == 'integer' and '>j' or '>d'
+                assert(string.pack(fmt, folded) == string.pack(fmt, runtime))
+            end
+            local function add(x,y) return -(x+y) end
+            local function subtract(x,y) return -(x-y) end
+            local function multiply(x,y) return -(x*y) end
+            local function power(x,y) return -(x^y) end
+            local function floormod(x,y) return ~(x%y+x//y) end
+            check(-(9007199254740993+1.5), add(9007199254740993,1.5))
+            check(-(0.5-3), subtract(0.5,3))
+            check(-(-3*0.25), multiply(-3,0.25))
+            check(-(2^3.5), power(2,3.5))
+            check(~(-13.0%5+-13.0//5), floormod(-13.0,5))
+            local function immediate(x) return x-0 end
+            local function registers(x,y) return x-y end
+            local function negative_zero() return -0.0 end
+            -- The reference ADDI and the unfolded SUB differ at this zero.
+            assert(1/immediate(negative_zero()) == math.huge)
+            assert(1/registers(negative_zero(),0) == 0-math.huge)
+        "#;
+        let proto = compile_chunk(source, b"=unary-fold")?;
+        assert!(
+            !proto
+                .code
+                .iter()
+                .any(|&w| { matches!(Instruction(w).opcode(), Ok(Op::Unm | Op::Bnot)) })
+        );
+        crate::Lua::new().run_bytecode(&crate::chunk::dump(&proto, true)?)?;
+        Ok(())
+    }
+
+    #[test]
     fn small_numbers_keep_their_type_and_negative_zero() -> Result<()> {
         use crate::kernels::emitter::small_number;
 
@@ -1910,6 +1921,28 @@ print(obj:sum(1),get():sum(2),obj:abcdefghijklmnopqrstuvwxyz0123456789abcdef(3),
         let mut generator = main_generator(None, None);
         statements(&mut generator, &block, false)?;
         assert_eq!(generator.labels.capacity(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn nil_fusion_keeps_the_marked_entry() -> Result<()> {
+        use crate::kernels::statement::merge_nil;
+
+        let mut g = main_generator(None, None);
+        g.declare_labels(&compile(b"::entry::")?, false)?;
+        g.emit(Op::Loadnil, 0, 0, 0)?;
+        g.mark_label("entry")?;
+        g.emit(Op::Loadnil, 1, 0, 0)?;
+        let marked = g.proto.code.clone();
+        merge_nil(&mut g, 1)?;
+        assert_eq!(g.proto.code, marked);
+
+        g.emit(Op::Loadnil, 0, 0, 0)?;
+        merge_nil(&mut g, 2)?;
+        assert_eq!(g.proto.code.len(), 2);
+        assert_eq!(g.proto.code[0], marked[0]);
+        let fused = Instruction(g.proto.code[1]);
+        assert_eq!((fused.a(), fused.b()), (0, 1));
         Ok(())
     }
 
