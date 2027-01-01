@@ -707,15 +707,6 @@ pub(super) proof fn finish_open_constructor(a:Gen,m:Gen,tail:Gen,b:Gen,fs:Seq<(O
     }
 }
 
-// The current open-call model uses a single window for fixed slots
-// and the spill. A nonempty CallAll reply needs a larger window than
-// `serves` permits. This is a model limit, not a property of Lua calls.
-proof fn fixed_window_has_no_nonempty_open_answer(x:Ctx,g:Gen,args:Seq<Value>,h:Heap)
-    requires serves(x,g), all_answer(x.l,args,h).is_some(),
-    ensures all_answer(x.l,args,h).unwrap().0.len()==0,
-{
-}
-
 pub(super) proof fn last_open(fs:Seq<(Option<Expr>,Expr)>,i:nat)
     requires i+1==fs.len(), fs[i as int].0.is_none(), opens(fs[i as int].1),
     ensures open_field(fs),

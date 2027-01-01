@@ -17,7 +17,7 @@ proof fn main_entry(a:Gen,b:Gen,l:&Layout,cells:Seq<Value>,log:Seq<Entry>,id:usi
         vm::valid(l,cells,log,id,0,b.code),
     ensures vm::trace(l,cells,log,id,0,b.code,1)==Some((cells,log,id,1)),
 {
-    variadic::prep_keeps_cells(l,cells,b.code[0]);
+    variadic::prep_keeps_cells(l,cells,log,b.code[0]);
     reveal_with_fuel(vm::trace,2);
 }
 
@@ -35,6 +35,7 @@ proof fn main_fallthrough(a:Gen,entry:Gen,body:Gen,terminal:Gen,source:Block,x:C
         begins(1,Gen { top:0,..body },x,terminal.code,(c.0,c.1,c.2,1)),
         prefix(entry.code,body.code),
         block_meaning(source,entry.scope)(x,store(entry,x,c)).is_some(),
+        block_meaning(source,entry.scope)(x,store(entry,x,c)).unwrap().0 is Normal,
     ensures
         reaches(x.l,terminal.code,c,end), 0<=end.3==body.code.len()<terminal.code.len(),
         store(Gen { top:0,..body },x,end)==block_meaning(source,entry.scope)(x,store(entry,x,c)).unwrap().1,
@@ -44,7 +45,7 @@ proof fn main_fallthrough(a:Gen,entry:Gen,body:Gen,terminal:Gen,source:Block,x:C
     let d=(c.0,c.1,c.2,1);
     let scoped=Gen { top:0,..body };
     assert(entry.code.len()==1 && tag(code[0])==83);
-    variadic::prep_keeps_cells(&x.l,c.0,code[0]);
+    variadic::prep_keeps_cells(&x.l,c.0,c.1,code[0]);
     once(x.l,code,c);
     assert(vm::transition(&x.l,c.0,c.1,c.2,0,code)==d);
     super::super::super::super::capture::detached_without_children(&x.l,0);

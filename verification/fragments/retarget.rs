@@ -143,7 +143,7 @@ proof fn retargets_mixed_result(a:Gen,b:Gen,start:int,at:int,from:int,to:int,l:&
     if tag(w)==81 {
         assert(at>0);
         assert(a.code[0]==b.code[0]);
-        bind::variadic::retargets_index(l,s.0,w,v);
+        bind::variadic::retargets_index(l,s.0,s.1,w,v);
     } else {
         assert(a.code[at+1]==b.code[at+1]);
         bind::numeric::retargets(l,s.0,w,v);

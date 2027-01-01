@@ -15,13 +15,10 @@ use crate::kernels::main_lowering::main_environment;
 #[cfg(any(test, kani))]
 use crate::kernels::operands::short_constant;
 use crate::kernels::sequence::{captures_stack, has_closer, specialize_code};
-use crate::kernels::statement::{
-    adjust, generic_loop, local_declaration, parameter_slots, return_statement, statements, store,
-};
+use crate::kernels::statement::{adjust, local_declaration, parameter_slots, statements, store};
 use crate::kernels::upvalues::{child_upvalue, resolve_parent};
 #[cfg(any(test, kani))]
-use crate::opcode::Instruction;
-use crate::opcode::Opcode as Op;
+use crate::opcode::{Instruction, Opcode as Op};
 use std::collections::HashSet;
 
 #[path = "lowering.rs"]
@@ -29,7 +26,7 @@ mod lowering;
 
 // The two mutually exclusive vararg storage kinds in Lua 5.5's lobject.h.
 const PF_VAHID: u8 = 1;
-const PF_VATAB: u8 = 2;
+pub(crate) const PF_VATAB: u8 = 2;
 
 pub(crate) type Result<T> = std::result::Result<T, String>;
 
@@ -314,11 +311,6 @@ impl Generator<'_> {
         }
     }
 
-    // Index the hidden vararg table with the key in dest.
-    pub(crate) fn emit_vararg_lookup(&mut self, dest: usize) -> Result<()> {
-        self.emit(Op::Getvarg, dest, usize::from(self.proto.num_params), dest)
-    }
-
     pub(crate) fn return_adjustment(&self) -> usize {
         crate::validate::vararg_adjustment(self.proto.flags, self.proto.num_params)
     }
@@ -540,7 +532,6 @@ impl Generator<'_> {
                 local_declaration(self, names, exprs, Some(*index))
             }
             Stmt::LocalFunction(name, expr) => self.local_function(name, expr),
-            Stmt::Return(exprs) => return_statement(self, exprs),
             Stmt::Label(name) => self.mark_label(name),
             Stmt::Goto(name) => self.jump_to(name),
             Stmt::Local(..)
@@ -550,9 +541,10 @@ impl Generator<'_> {
             | Stmt::While(..)
             | Stmt::Repeat(..)
             | Stmt::For(..)
+            | Stmt::ForIn(..)
             | Stmt::Break
-            | Stmt::Call(_) => Err("statement dispatched by the kernel".into()),
-            Stmt::ForIn(names, values, body) => generic_loop(self, names, values, body),
+            | Stmt::Call(_)
+            | Stmt::Return(_) => Err("statement dispatched by the kernel".into()),
         }
     }
 
@@ -618,12 +610,6 @@ impl Generator<'_> {
     // Whether a word since `start` leaves something to close.
     pub(crate) fn closer_since(&self, start: usize) -> bool {
         has_closer(&self.proto.code[start..])
-    }
-
-    pub(crate) fn varargs(&mut self, dest: usize, count: usize) -> Result<()> {
-        let table = self.proto.flags == PF_VATAB;
-        let reg = usize::from(self.proto.num_params);
-        self.emit_k(Op::Vararg, dest, reg, count, table)
     }
 }
 

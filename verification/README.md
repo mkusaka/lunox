@@ -2674,15 +2674,14 @@ binary arithmetic with register, immediate and constant operands,
 comparisons, `and`, `or` and flattened operator chains.
 
 A source evaluation that is undefined proves nothing about the emitted
-code beyond an unchanged prefix. The source semantics is undefined for
-floats, metamethods, errors, varargs, constructors, closures and the
-hidden vararg table. It is also undefined for a key whose
-result `retarget` moves after a captured table was loaded, or for a calling
-key on an unparenthesized captured receiver.
+code beyond an unchanged prefix. This includes general floats, errors,
+constructors and closures, and a key whose result `retarget` moves after
+loading a captured table. A calling key on a captured receiver needs the
+receiver to stay stable across its effects.
 
 A fixed-argument call or method call obtains its callee and arguments in
-order, then requests one result. A method looks up the method through a
-raw table and passes the evaluated receiver as the first argument. Both
+order, then requests one result. A method looks up the method before
+its arguments and passes the evaluated receiver as the first argument. Both
 the source and the trace use the same uninterpreted `world` for callees
 outside the fixed-call model. This is a model of dispatch, not a proof of
 the runtime callee. A request must be answered without changing the number
@@ -2694,10 +2693,40 @@ An unparenthesized final call or method call can request all results.
 `open_lands` records where the contiguous producer/consumer run begins
 and its dynamic top; `answer_open` consumes that top at CALL B=0, including
 when there are no results or a nil hole. `multiple`, `list` and
-`call_operands` are the shared lowering functions. The model reserves room
-for the returned values after any byte-sized base, and does not model
-physical spill allocation or hooks between the words. A VARARG producer
-is not yet connected to this trace.
+`call_operands` are the shared lowering functions. The abstract register
+window reserves a suffix after the static stack for dynamic results. This
+allows nonempty replies without modeling physical spill allocation or
+hooks between the words. `fixed_arg`, `open_args_emitted` and
+`hidden_lookup` connect single and open VARARG and GETVARG in prepared
+vararg frames. Positional VARARG reads the extra argument vector;
+packed VARARG reads the current raw `n` field and numbered entries,
+including holes. GETVARG handles integer and integral-float keys, `n`,
+and returns nil for other represented keys. The model needs the
+canonical `n` token and does not check allocation, hooks or vararg
+frame preparation. `adjusted_tail` uses the fixed-count form of
+`multiple`: the last call or VARARG supplies the remaining slots, with
+nil padding and surplus results dropped. Even a discarded call is
+requested with zero results. Earlier values and the reply heap feed the
+same right-to-left assignment stores; the last-local shortcut still
+reads that local from its own register.
+
+`return_executes` reads fixed results, open results, or the answer to
+TAILCALL at the terminal word. `Returned` propagates through statement
+lists, blocks, branches and all four loop forms. The model works in
+logical register coordinates and stops before return cleanup; it neither
+verifies frame reuse nor executes pending close handlers. The
+`specialize_preserves` harness runs the shared return specializer and
+preserves that trace, including the closed prefix, dynamic top and
+logical exit results. Ineligible prototypes are unchanged.
+
+`generic_loop` proves the generic-for header, body and footer through
+`generic_parts`. TFORPREP moves the control past the closing slot;
+TFORCALL requests the loop-variable count with state and control, and
+TFORLOOP stops only on nil. Break skips the next iterator call, and
+Returned skips both that call and the fallthrough CLOSE. The theorem
+uses modeled initializers, terminating answered iterator runs and an
+inactive (nil or false) closing slot. The reference test also checks a
+live closer, which is outside this proof.
 
 For both binary `..` and the `Concat` list, the shared lowerer computes
 parts left to right, then one CONCAT reduces the register window from

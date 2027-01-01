@@ -11,6 +11,7 @@ proof fn threaded_open_calls(l:Layout,a:Seq<u32>,b:Seq<u32>,x:Snapshot,top:Optio
 {
     if n>0 {
         unchanged_non_jump(a,b,x.3);
+        unchanged_non_jump(a,b,0);
         assert(open_step(l,x,a,top)==open_step(l,x,b,top));
         if let Some((d,hi))=open_step(l,x,a,top) {
             threaded_open_calls(l,a,b,d,Some(hi),(n-1) as nat);
