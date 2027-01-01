@@ -2105,7 +2105,9 @@ mod tests {
                 } else {
                     let value = Value::Int(30 + step);
                     table.prepare_insert(&key)?;
+                    let reserved = table.storage_bytes();
                     table.insert(key.clone(), value.clone());
+                    assert_eq!(table.storage_bytes(), reserved);
                     model.insert(key, value);
                 }
                 trace /= 8;

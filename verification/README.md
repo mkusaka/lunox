@@ -5253,7 +5253,8 @@ assert it in debug builds, which the Rust tests run, and
 asks for collections from inside a batch. It is not a proof. The guest cannot
 reach `collect_after_chunk` from a finalizer: only `run`, `run_bytecode`,
 `require_as` and `run_command_script` call it, each needs `&mut Lua`, and a
-host function receives only its arguments.
+host function receives only its arguments. `T.doremote` runs a script in a
+separate state that is not running one.
 
 The remaining assumptions are claims about the whole VM: running code can
 root and link only what it can reach, what a running batch hands it or what it

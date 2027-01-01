@@ -1320,6 +1320,10 @@ fn object_order_is_lawful() {
     let (a, b, c) = (any(), any(), any());
     assert!(a.cmp(&a) == Equal);
     assert!((a.cmp(&b) == Equal) == (a == b));
+    assert!((a == b) == (b == a));
+    if a.cmp(&b) == Equal {
+        assert!(a.cmp(&c) == b.cmp(&c) && c.cmp(&a) == c.cmp(&b));
+    }
     assert!((a.cmp(&b) == Less) == (b.cmp(&a) == Greater));
     assert!(a.partial_cmp(&b) == Some(a.cmp(&b)));
     if a.cmp(&b) == Less && b.cmp(&c) == Less {
@@ -2870,7 +2874,7 @@ mod tests {
 
     // The lanes no script can set alone. Each plants a fresh table into one
     // source, and the drop leaves the table to the next cycle. The c-host
-    // stacks are covered by c-host/debug_test.inc.
+    // stacks are covered by the alloc-callbacks comparison of c-host.sh.
     #[test]
     fn every_root_lane_keeps_its_object_until_dropped() {
         use super::Object;
