@@ -758,7 +758,7 @@ separate. No primitive arithmetic is retried by this model.
 [continuation.rs](fragments/continuation.rs) runs under `flow.rs`.
 The source checker compares the destination, pause, suspension,
 operation and step types, plus `pause_hook`, `take_destination`,
-`evaluate`, `complete` and `accept`. `at` and `error_argument` are
+`evaluate` and `complete`. `at`, `error_argument` and `accept_return` are
 shared with the runtime. The projection uses independent
 register cells, tokens for all values other than nil and booleans, and
 static error strings.
@@ -1073,8 +1073,13 @@ returned value, a CONCAT reduction and the call of a __close method, and shows t
 not change, the registers never shrink below the frame size, the pc stays in
 the code and every step that leaves for a call or a hook has a destination to
 resume with. It stops at the first error. `call_then_resume` shows that a
-metamethod call followed by its result leaves the frame as an immediate value
-would.
+metamethod call followed by its result vector leaves the frame as an
+immediate first value (or nil for an empty return) would. Both proofs use
+the runtime's `accept_return` kernel. Its dispatch contract also covers
+failed stores and invalid destinations. It consumes the saved destination
+even if completion fails, and passes the whole vector to an ordinary call's
+result store. These statements assume the coroutine or synchronous call
+driver has delivered the callee's return vector to the right frame.
 
 The register reads and order checks of CONCAT, SELF, CLOSE and TFORCALL may
 differ from a plain reading of the opcode only on code that `validate`
@@ -1156,8 +1161,8 @@ without completing the destination. The modeled caller error site is the
 last consumed word and the prototype's fixed register limit, except that
 a pairwise CONCAT publishes the current window end. This is the caller
 site, not a replacement location on the error object. This uses the
-runtime's source-checked pair and visibility kernels and complements the
-source-checked delivery path in `flow.rs`. The actual scheduler,
+runtime's pair and visibility kernels and complements the shared return
+delivery kernel checked in `flow.rs`. The actual scheduler,
 protected unwinding, debug snapshot identity and GC are not proved by
 this composition.
 

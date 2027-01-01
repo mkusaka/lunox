@@ -50,6 +50,12 @@ pub(crate) use detach_kernel::*;
 #[path = "../src/kernels/dispatch.rs"]
 mod dispatch_kernel;
 pub(crate) use dispatch_kernel::*;
+#[path = "../src/kernels/at.rs"]
+mod at_kernel;
+pub(crate) use at_kernel::*;
+#[path = "../src/kernels/continuation.rs"]
+mod continuation_kernel;
+pub(crate) use continuation_kernel::*;
 
 verus! {
 type Result<T> = core::result::Result<T, Error>;
@@ -123,6 +129,12 @@ enum Step { HookYield, Call(Value, Values, Option<(&'static str, &'static str)>)
 #[derive(Clone,Copy)]
 struct Suspension { waiting: Option<Destination>, paused_hook: Option<Pause> }
 impl Suspension {
+    fn take_destination(&mut self) -> (out: Result<Destination>)
+        ensures final(self).waiting is None, final(self).paused_hook == old(self).paused_hook,
+            out == match old(self).waiting { Some(dest) => Ok(dest), None => Err(raw()) },
+    {
+        match self.waiting.take() { Some(dest) => Ok(dest), None => fail() }
+    }
     fn pause_hook(&mut self, point: Pause) -> (out: Step)
         ensures out == Step::HookYield, final(self).paused_hook == Some(point),
             final(self).waiting == Some(Destination::Discard),
@@ -1020,6 +1032,35 @@ spec fn completed(r0: Frame, r1: Frame, dest: Destination, v: Value, ok: bool) -
     }
 }
 
+// This model also checks delivery with invalid destinations and failed
+// result stores. No validity assumption is needed to consume the wait.
+spec fn can_accept(r: Frame, results: Seq<Value>) -> bool { true }
+
+spec fn delivered(r0: Frame, r1: Frame, results: Seq<Value>, out: Result<()>) -> bool {
+    let ready = Frame {
+        suspension: Suspension { waiting: None, ..r0.suspension },
+        ..r0
+    };
+    &&& r1.suspension == ready.suspension
+    &&& match r0.suspension.waiting {
+        None => out == Err(raw()) && r1 == r0,
+        Some(Destination::Results(start, count)) =>
+            store_allowed(ready, r1, start, count, results, out is Ok),
+        Some(dest) => completed(ready, r1, dest,
+            if results.len() == 0 { Value::Nil } else { results[0] }, out is Ok),
+    }
+    &&& (out is Ok ==> kept(r0, r1))
+}
+
+// No use of error_argument in this unit. Its contract is checked by the
+// continuation fragment that models the host's direct error slot.
+spec fn direct_error(waiting: Option<Destination>, callee: usize, operands: usize, len: usize) -> bool {
+    &&& waiting is Some
+    &&& waiting->0 matches Destination::Results(a, _) && a == callee
+    &&& operands != 1
+    &&& callee+1 < len
+}
+
 spec fn site(r: Frame, pair: Option<usize>) -> Ev {
     Ev::Expose(
         if r.pc == 0 { 0 } else { (r.pc - 1) as usize },
@@ -1541,7 +1582,7 @@ spec fn parked(out: Result<Option<Step>>, r: Frame) -> bool {
 
 enum Action {
     Execute(Opcode, Instruction), SetList(Instruction), Call(Opcode, usize, usize, usize),
-    Return(usize, usize), Vararg(Instruction), Prep, Resume(Value), Retry(Instruction, usize),
+    Return(usize, usize), Vararg(Instruction), Prep, Resume(Values), Retry(Instruction, usize),
     // One pass over a CONCAT window, with the primitive run the VM answers
     // for it, and the call of a __close method. Neither fetches a word.
     Concat(usize, usize, Result<Option<(usize,Value)>>), CloseCall(Value, Values),
@@ -1611,10 +1652,8 @@ fn trace(vm: &mut Lua, r: &mut Frame, steps: &Vec<Action>) -> (ok: bool)
                 assert(kept(before, *r));
             }
             // A callee or metamethod returned, possibly after yielding.
-            Action::Resume(value) => {
-                let Some(dest) = r.suspension.waiting else { return false; };
-                r.suspension.waiting = None;
-                if complete(r, dest, *value).is_err() { return false; }
+            Action::Resume(values) => {
+                if accept_return(r, copy(values)).is_err() { return false; }
                 assert(kept(before, *r));
             }
             Action::Concat(start, end, run) => {
@@ -1641,19 +1680,18 @@ fn trace(vm: &mut Lua, r: &mut Frame, steps: &Vec<Action>) -> (ok: bool)
     true
 }
 
-// A metamethod call followed by its returned value leaves the frame as an
-// immediate value would have. CONCAT saves its window before the call.
-fn call_then_resume(vm: &mut Lua, r: &mut Frame, f: Value, args: Vec<Value>, event: &'static str,
-                    dest: Destination, value: Value) -> (ok: bool)
-    requires old(r).suspension.waiting is None,
-    ensures completed(*old(r), *final(r), dest, value, ok),
+// A metamethod call followed by its returned values leaves the frame as
+// an immediate first value (or nil) would. CONCAT saves its window
+// before the call and the result destination belongs to that window.
+fn call_then_resume(vm: &mut Lua, r: &mut Frame, f: Value, args: Values, event: &'static str,
+                    dest: Destination, values: Values) -> (ok: bool)
+    requires old(r).suspension.waiting is None, !(dest is Results),
+    ensures completed(*old(r), *final(r), dest,
+        if values.len() == 0 { Value::Nil } else { values@[0] }, ok),
 {
     let out = finish(vm, r, Operation::Call(f, args, event), dest, None);
     assert(out is Ok);
-    let Some(parked_at) = r.suspension.waiting else { return false; };
-    r.suspension.waiting = None;
-    assert(*r == *old(r));
-    complete(r, parked_at, value).is_ok()
+    accept_return(r, values).is_ok()
 }
 
 // Every tag of the kernel: CALL, TAILCALL, RETURN, SETLIST and the two

@@ -13,8 +13,8 @@ use crate::kernels::constructor::list_key;
 use crate::kernels::continuation::error_argument;
 use crate::kernels::detach_listed::detach_listed;
 use crate::kernels::dispatch::{
-    call, close_call, complete, concat_step, execute, retry_arithmetic, return_values, set_list,
-    vararg, vararg_prep,
+    call, close_call, concat_step, execute, retry_arithmetic, return_values, set_list, vararg,
+    vararg_prep,
 };
 use crate::kernels::fallback::arithmetic_operands;
 use crate::kernels::fetch::fetch_word;
@@ -155,7 +155,7 @@ impl Suspension {
         Step::HookYield
     }
 
-    fn take_destination(&mut self) -> Result<Destination> {
+    pub(crate) fn take_destination(&mut self) -> Result<Destination> {
         self.waiting
             .take()
             .ok_or_else(|| "no suspended call".into())
@@ -657,10 +657,7 @@ impl Frame {
     }
 
     pub(super) fn accept(&mut self, results: Values) -> Result<()> {
-        match self.suspension.take_destination()? {
-            Destination::Results(start, count) => self.store_owned(start, count, results),
-            dest => complete(self, dest, at(&results, 0)),
-        }
+        crate::kernels::continuation::accept_return(self, results)
     }
 
     // A protected failure or coroutine reset closes all open upvalues
