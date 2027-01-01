@@ -2380,20 +2380,7 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
                 or (ROOT / "src/host_api.rs").read_text(encoding="utf8").count(resumed_host_row) != 1
                 or api.count(bare_resume_return) != 1 or api.count(pending_return) != 1):
             raise ValueError("review suspended C caller stack projection")
-        parent_depth = """        let original = self.debug_state.stack.len();
-        let handler = match handler_slot {
-            Some(cell) => Some(ProtectedHandler::Slot(cell)),
-            None => handler.map(ProtectedHandler::Value),
-        };
-        // Without a recovery point lua_callk has no boundary to return to.
-        // Its callee stays on the failed thread.
-        let open = !protected && self.unrecoverable();
-        let mut frames = vec![if open {
-            Activation::Call(original)
-        } else {
-            Activation::Protected(handler, Some(original))
-        }];
-        let depth = self.threads.yield_depth.replace(self.depth + 1);
+        parent_depth = """        let depth = self.threads.yield_depth.replace(self.depth + 1);
         self.native_depth += usize::from(open);
         let action = ByteExit::TailCall(target, args);
         let result = self.run_protected_stack(&mut frames, action);
@@ -4425,28 +4412,7 @@ impl Sweeping for Lua {
         };
         // Without a recovery point lua_callk has no boundary to return to.
         // Its callee stays on the failed thread.
-        let open = !protected && self.unrecoverable();
-        let mut frames = vec![if open {
-            Activation::Call(original)
-        } else {
-            Activation::Protected(handler, Some(original))
-        }];
-        let depth = self.threads.yield_depth.replace(self.depth + 1);
-        self.native_depth += usize::from(open);
-        let action = ByteExit::TailCall(target, args);
-        let result = self.run_protected_stack(&mut frames, action);
-        self.native_depth -= usize::from(open);
-        self.threads.yield_depth = depth;
-        match result {
-            Ok(Stop::Yield(values)) => {
-                // The temporary boundary only services the original
-                // synchronous request. After a yield, only pcallk catches.
-                if !protected {
-                    frames[0] = Activation::Call(original);
-                }
-                self.threads.peer_callee = frames;
-                Ok((true, values))
-            }"""
+        let open = !protected && self.unrecoverable();"""
         peer_request = """        let ((paused, mut values), prefix) = result?;
         if paused {
             let slots = std::mem::replace(s, ApiStack::new(&[], vec![])?);

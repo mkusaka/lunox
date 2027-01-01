@@ -378,6 +378,20 @@ pub(crate) fn begin_close(state: &mut State, shutdown: bool) -> Option<(Stack, O
     })
 }
 
+// The temporary host boundary belongs to the existing callback.
+#[cfg(any(verus_keep_ghost, feature = "c-host"))]
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out@ == seq![if open { Activation::Call(base) }
+        else { Activation::Protected(handler, Some(base)) }],
+))]
+pub(crate) fn host_entry(open: bool, handler: Option<ProtectedHandler>, base: usize) -> Stack {
+    vec![if open {
+        Activation::Call(base)
+    } else {
+        Activation::Protected(handler, Some(base))
+    }]
+}
+
 #[inline(always)]
 #[cfg_attr(verus_keep_ghost, verus_spec(
     ensures final(stack)@ == old(stack)@.push(frame),

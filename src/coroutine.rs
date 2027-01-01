@@ -14,6 +14,8 @@ use crate::kernels::protected::{charged_depth, normal_close_depth, resume_closer
 use crate::kernels::reachability::{ThreadPart, scan_thread};
 use crate::kernels::return_route::{ReturnTo, return_to};
 use crate::kernels::scoped::scoped;
+#[cfg(feature = "c-host")]
+use crate::kernels::transitions::host_entry;
 use crate::kernels::transitions::{
     ChildStep, Failure, Follow, ResetStep, State, Unwound, begin_close, catching_boundary,
     drive_children, enter_pairs, enter_protected, enter_resume_guards, enter_resume_level,
@@ -2598,7 +2600,7 @@ impl Lua {
         let depth = self.threads.yield_depth.take();
         // Lua calls the close methods one native level above lua_closethread.
         let closed = self.with_dispatch_depth(|vm| {
-            vm.native_depth += 1;
+            enter_run(&mut vm.native_depth, 1);
             vm.finish_close(stack, outcome, None)
         });
         self.threads.yield_depth = depth;
@@ -4026,11 +4028,7 @@ impl Lua {
         // Without a recovery point lua_callk has no boundary to return to.
         // Its callee stays on the failed thread.
         let open = !protected && self.unrecoverable();
-        let mut frames = vec![if open {
-            Activation::Call(original)
-        } else {
-            Activation::Protected(handler, Some(original))
-        }];
+        let mut frames = host_entry(open, handler, original);
         let depth = self.threads.yield_depth.replace(self.depth + 1);
         self.native_depth += usize::from(open);
         let action = ByteExit::TailCall(target, args);

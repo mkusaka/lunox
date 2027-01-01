@@ -1847,7 +1847,12 @@ fn move_push(stack: &mut Stack, frame: Activation, depth: usize, floor: usize, G
         assert(registered(frame) =~= Seq::<nat>::empty());
         push_good(depth as int, floor as int, sync, stack@, g, coroutine, frame, 0);
     }
-    push_frame(stack, frame);
+    if matches!(&frame, Activation::Api(_)) {
+        let _ = park_activation(stack, frame, Vec::new(), Some(Value::Nil), Vec::new());
+        assert(stack@ =~= old(stack)@.push(frame));
+    } else {
+        push_frame(stack, frame);
+    }
     Ghost(entered(g, 0))
 }
 
@@ -2121,7 +2126,8 @@ fn move_parked(stack: &mut Stack, depth: &mut usize, floor: usize, Ghost(sync): 
         assert forall|i: int| 0 <= i < k.fresh.len() implies #[trigger] k.fresh[i] == 0 by {}
         push_stale(*depth as int, floor as int, sync, s, k, coroutine, frame);
     }
-    push_frame(stack, frame);
+    rejoin_unwound(stack, vec![frame]);
+    assert(stack@ =~= s.push(frame));
     Ghost(entered(k, 0))
 }
 
@@ -2361,13 +2367,17 @@ fn any_sequence(moves: &Vec<Move>, floor: usize, method: Option<Value>, error: u
     // Some(true) is the protected entry, which charged_depth counts, and
     // Some(false) the open one, whose level is already in the floor.
     if let Some(protected) = host {
-        let frame = if protected { Activation::Protected(None, Some(0)) } else { Activation::Call(0) };
-        let took: usize = if protected { 1 } else { 0 };
+        let entry = host_entry(!protected, None, 0);
+        let took = charged_depth(&entry);
         proof {
+            let frame = entry@.last();
+            reveal_with_fuel(charges, 2);
+            assert(took == if protected { 1usize } else { 0usize });
             assert(registered(frame) =~= Seq::<nat>::empty());
             push_good(depth as int, floor as int, 0, stack@, g, coroutine, frame, took as nat);
+            assert(entry@ =~= stack@.push(frame));
         }
-        push_frame(&mut stack, frame);
+        stack = entry;
         let entered_floor = enter_run(&mut depth, took);
         assert(entered_floor == floor && floor <= depth);
         proof { g = entered(g, took as nat); }
@@ -2580,6 +2590,7 @@ proof fn parked_update(s: Seq<Waiting>, states: Map<usize, State>, root: usize,
     reveal(parked_children);
 }
 
+#[verifier::rlimit(20)]
 proof fn parked_push(s: Seq<Waiting>, states: Map<usize, State>, root: usize,
     base: (usize, usize), base_yield: Option<usize>, here: usize, c: Waiting)
     requires parked_children(s, states, root, base, base_yield, here),
