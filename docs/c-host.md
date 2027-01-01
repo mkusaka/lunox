@@ -88,9 +88,10 @@ Two differences remain, and the script normalizes only those.
   buffer is released at the protected load boundary. The short and long
   source name tests cover allocator retry, a nested load, collection from
   a reader and the published function's debug source. The main text
-  prototype reserves its initial 16-byte instruction vector for C and
-  guest loads before reading the first token. The comparison covers
-  contiguous and streamed input, terminal refusal and a successful retry.
+  prototype reserves its initial 16-byte instruction vector followed by
+  its 4-byte line-info vector for C and guest loads before reading the
+  first token. The comparison covers contiguous and streamed input,
+  terminal refusal and a successful retry.
   Streamed inputs verify that emergency collection reclaims a reader's
   temporary userdata before retry and terminal refusal prevents a reader
   refill. Guest text loads also reserve the first scanner-anchor rehash
@@ -118,11 +119,12 @@ Two differences remain, and the script normalizes only those.
   checks allocator refusal and retry for streamed and contiguous
   buffers.
   The `load-reader` and `api-reader` rows compare the distinct outcomes
-  for the full trace. Hard refusals through ordinal 19 for the guest reader
-  and ordinal 18 for the C reader compare raw ordinals, sizes, request
-  counts, status, stack values and finalizers. The three recovered rows
-  in each calling mode compare the same fields with the total request
-  count omitted. The guest parser reserves the initial 32-byte lexer
+  for the full trace. Hard refusals through ordinal 21 for the guest
+  source reader and ordinal 19 for the C source reader compare raw
+  ordinals, sizes, request counts, status, stack values and finalizers.
+  For binary readers the corresponding cutoffs are 19 and 18. The three
+  recovered rows in each calling mode compare the same fields with the
+  total request count omitted. The guest parser reserves the initial 32-byte lexer
   buffer and 48-byte main constant-cache table header after the source
   name and before growing the scanner anchor. A refusal of these allocations
   or the anchor growth runs emergency GC before retry. The parser releases

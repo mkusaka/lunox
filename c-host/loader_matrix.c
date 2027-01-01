@@ -66,8 +66,9 @@ typedef struct {
     size_t length;
     void *anchor_node, *grown_anchor, *upvalues, *retry_garbage, *cache;
     int live, reads, anchor_attempts, refusals, protos, main_closure, phase;
-    int binary_mode, enabled, seed_anchor, code_quota, code_attempts;
-    int code_contiguous;
+    int binary_mode, enabled, seed_anchor, vector_attempts;
+    size_t vector_bytes;
+    int vector_contiguous;
     int growth_quota, growth_attempts;
     int child_quota, child_attempts;
     int upvalue_quota, upvalue_attempts;
@@ -112,7 +113,7 @@ static void *parser_alloc(void *ud, void *ptr, size_t old, size_t size) {
             probe->phase = 1;
         } else if (probe->phase == 1 && old == 0 && size == 24) {
             ++probe->anchor_attempts;
-            if (!probe->code_quota && !probe->growth_quota && !probe->child_quota &&
+            if (!probe->vector_bytes && !probe->growth_quota && !probe->child_quota &&
                 !probe->upvalue_quota && !probe->cache_quota && !probe->source_bytes &&
                 probe->anchor_attempts <= probe->refusals) return NULL;
             anchor_node = 1;
@@ -151,14 +152,18 @@ static void *parser_alloc(void *ud, void *ptr, size_t old, size_t size) {
             if (probe->growth_attempts <= probe->refusals) return NULL;
             grown_anchor = 1;
             probe->phase = 5;
-        } else if (probe->code_quota && probe->phase == 3 && old == 0 && size == 32) {
+        } else if (probe->vector_bytes && probe->phase == 3 && old == 0 && size == 32) {
             probe->phase = 4;
-        } else if (probe->code_quota && probe->phase == 4 && old == 0 && size == 16) {
-            assert(probe->reads == !probe->code_contiguous);
-            if (!probe->code_contiguous && probe->code_attempts == 1)
-                probe->freed_before_retry = !probe->retry_garbage;
-            if (++probe->code_attempts <= probe->refusals) return NULL;
+        } else if (probe->vector_bytes && probe->phase == 4 && old == 0 && size == 16 &&
+                   probe->vector_bytes == 4) {
             probe->phase = 5;
+        } else if (probe->vector_bytes == size && old == 0 &&
+                   probe->phase == (probe->vector_bytes == 4 ? 5 : 4)) {
+            assert(probe->reads == !probe->vector_contiguous);
+            if (!probe->vector_contiguous && probe->vector_attempts == 1)
+                probe->freed_before_retry = !probe->retry_garbage;
+            if (++probe->vector_attempts <= probe->refusals) return NULL;
+            probe->phase = 6;
         }
     }
     void *next = realloc(ptr, size);
@@ -191,7 +196,7 @@ static void drop_parser_garbage(lua_State *L, ParserQuota *probe, int type);
 static const char *read_parser_quota(lua_State *L, void *ud, size_t *len) {
     ParserQuota *probe = ud;
     if (++probe->reads == 1) {
-        if (probe->code_quota) drop_parser_garbage(L, probe, LUA_TUSERDATA);
+        if (probe->vector_bytes) drop_parser_garbage(L, probe, LUA_TUSERDATA);
         if (probe->seed_anchor) {
             lua_pushliteral(L, "reader key");
             lua_pushboolean(L, 1);
@@ -794,9 +799,9 @@ static void parser_source_quota(void) {
     }
 }
 
-static void parser_initial_code_quota(int guest, int contiguous) {
+static void parser_initial_vector_quota(int guest, int contiguous, size_t bytes) {
     for (int refusals = 0; refusals <= 2; ++refusals) {
-        ParserQuota probe = {.refusals = refusals, .code_quota = 1, .code_contiguous = contiguous};
+        ParserQuota probe = {.refusals = refusals, .vector_bytes = bytes, .vector_contiguous = contiguous};
         lua_State *L = lua_newstate(parser_alloc, &probe, 42);
         assert(L);
         lua_gc(L, LUA_GCSTOP);
@@ -823,7 +828,7 @@ static void parser_initial_code_quota(int guest, int contiguous) {
         }
         probe.enabled = 0;
         assert(lua_gettop(L) == 2 && lua_tointeger(L, 1) == 19);
-        assert(probe.code_attempts == (refusals ? 2 : 1));
+        assert(probe.vector_attempts == (refusals ? 2 : 1));
         assert(contiguous || !refusals || probe.freed_before_retry);
         assert(probe.reads == (contiguous ? 0 : (refusals == 2 ? 1 : 3)));
         if (refusals == 2) {
@@ -952,7 +957,8 @@ int main(int argc, char **argv) {
     parser_source_quota();
     for (int guest = 0; guest <= 1; ++guest) {
         for (int contiguous = 0; contiguous <= 1; ++contiguous) {
-            parser_initial_code_quota(guest, contiguous);
+            parser_initial_vector_quota(guest, contiguous, 16);
+            parser_initial_vector_quota(guest, contiguous, 4);
         }
     }
     parser_child_quota();

@@ -2265,7 +2265,8 @@ impl Lua {
                         vm.host_add_parser_cache(anchor, &mut hash_bytes)?;
                         parser_anchor = Some((anchor, hash_bytes));
                         // The main function emits VARARGPREP before creating _ENV.
-                        vm.host_parser_code(id)?;
+                        vm.host_parser_code(id, false)?;
+                        vm.host_parser_code(id, true)?;
                     }
                     vm.host_parser_upvalues(id, false)?;
                 }

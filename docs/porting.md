@@ -171,6 +171,13 @@ permanent refusal, a successful retry after emergency reclamation, and release
 after loading. Later scanner growth and the constant caches for child
 prototypes still lack matching reservations.
 
+The first instruction and line-info allocations now match for both source
+reader entry points. In the C source reader trace, Lua next reserves a
+64-byte main upvalue descriptor vector before lexing, which still lacks
+a matching C loader reservation. The guest source reader trace matches
+through the first token's scanner-anchor growth. The short chunk's
+final code and line-info reallocations still differ.
+
 With a custom allocator, C text loads use the cache as a key and value in
 the scanner anchor. A reader that keeps the anchor can inspect the cache
 during a refill and after a syntax error. A successful parse removes the

@@ -44,6 +44,7 @@ typedef union { LUAI_MAXALIGN; } HostAlign;
 /* Negative local IDs distinguish variable-size closure records. */
 typedef struct PrototypeAddress {
     void *initial_code;
+    void *initial_lineinfo;
     struct PrototypeAddress *next_child;
     Capacity upvalues;
     Capacity lexer;
@@ -56,7 +57,8 @@ typedef struct {
 } FunctionAddress;
 _Static_assert(sizeof(FunctionAddress)==32,"closure_extent LP64 header");
 enum { PROTOTYPE_TAG=LUA_NUMTYPES+1, PROTOTYPE_BYTES=128,
-       ANCHOR_NODE_BYTES=24, INITIAL_CODE_BYTES=16, ANCHOR_ARRAY_BYTES=13,
+       ANCHOR_NODE_BYTES=24, INITIAL_CODE_BYTES=16, INITIAL_LINEINFO_BYTES=4,
+       ANCHOR_ARRAY_BYTES=13,
        INITIAL_UPVALUE_BYTES=64, MAIN_UPVALUE_BYTES=16, LEXER_BUFFER_BYTES=32 };
 
 #include "hook_updates.h"
@@ -325,6 +327,8 @@ static void release_function(lua_State *L,FunctionAddress *fn) {
             client_resize(L,prototype->lexer.data,prototype->lexer.bytes,0);
         if (prototype->initial_code)
             client_resize(L,prototype->initial_code,INITIAL_CODE_BYTES,0);
+        if (prototype->initial_lineinfo)
+            client_resize(L,prototype->initial_lineinfo,INITIAL_LINEINFO_BYTES,0);
         if (prototype->upvalues.data)
             client_resize(L,prototype->upvalues.data,prototype->upvalues.bytes,0);
         client_resize(L,prototype,PROTOTYPE_BYTES,0);
@@ -393,14 +397,15 @@ static int reserve_parser_child(lua_State *L,int64_t id) {
     return 1;
 }
 
-static int reserve_parser_code(lua_State *L,int64_t id) {
+static int reserve_parser_code(lua_State *L,int64_t id,unsigned char lineinfo) {
     Identity *node=*identity_slot(L,id);
     if (!node || node->id>=0) abort();
     PrototypeAddress *main=((FunctionAddress *)node)->prototype;
     if (!main) return 1;
-    if (main->initial_code) abort();
-    main->initial_code=constructor_alloc_once(L,0,INITIAL_CODE_BYTES);
-    return main->initial_code!=NULL;
+    void **block=lineinfo ? &main->initial_lineinfo : &main->initial_code;
+    if (*block || (lineinfo && !main->initial_code)) abort();
+    *block=constructor_alloc_once(L,0,lineinfo ? INITIAL_LINEINFO_BYTES : INITIAL_CODE_BYTES);
+    return *block!=NULL;
 }
 
 /* The source main prototype grows its _ENV descriptor vector before
@@ -1574,7 +1579,9 @@ retry_request:
             if (status == LX_PARSER_CHILD) {
                 accepted=reserve_parser_child(L,value);
             } else if (status == LX_PARSER_CODE) {
-                accepted=reserve_parser_code(L,value);
+                unsigned char lineinfo;
+                if (n!=1 || !transfer(L->fd,&lineinfo,1,0) || lineinfo>1) abort();
+                accepted=reserve_parser_code(L,value,lineinfo);
             } else if (status == LX_PARSER_CACHE) {
                 if (n) abort();
                 accepted=register_table_header(L,value,0)!=NULL;
@@ -2617,11 +2624,13 @@ static int protected_load(lua_State *L,lua_Reader read_fn,void *ud,
             if (!buffer) client_oom(L);
             lexer=(Capacity){buffer,LEXER_BUFFER_BYTES};
             R("parsercache",anchor->capacity[0].bytes,0);
-            /* VARARGPREP grows code to four instructions before the
-             * lexer reads the first token. The prototype owns the block. */
+            /* VARARGPREP grows both instruction and line-info vectors
+             * before the lexer reads the first token. */
             if (pending->prototype) {
                 pending->prototype->initial_code=retry_resize(L,NULL,0,INITIAL_CODE_BYTES);
                 if (!pending->prototype->initial_code) client_oom(L);
+                pending->prototype->initial_lineinfo=retry_resize(L,NULL,0,INITIAL_LINEINFO_BYTES);
+                if (!pending->prototype->initial_lineinfo) client_oom(L);
             }
         }
         int64_t namesize=(int64_t)strlen(label);
