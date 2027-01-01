@@ -677,6 +677,8 @@ proof fn reached_moved(x:Ctx,code:Seq<u32>,c:Snapshot,d:Snapshot,e:Snapshot,pc:i
     join(x.l,code,c,d,e);
 }
 
+#[verifier::spinoff_prover]
+#[verifier::rlimit(30)]
 proof fn reach_prepared(a:Gen,located:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,env:Ref,
     names:Seq<String>,plan:Seq<Prepared>,base:int) -> (d:Snapshot)
     requires sane(a), prepared(a,located,names,plan,base), grows(located,b),

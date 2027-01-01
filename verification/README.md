@@ -2910,10 +2910,17 @@ ends the loop normally. Where no break is pending, `unbroken_runs` and
 `unbroken_steps` give the plain statement: the run reaches the end of the
 words. Fixed-argument call statements are covered by the world model
 with zero results. The remaining statements perform `other_step`, about
-which nothing is known. A block that declares a label has no meaning here. `goto` and
-`return` never fall through, so for them the `other_statement` assumption
-can only hold where `other_step` is nothing: bodies with a pending `goto`
-are outside these theorems.
+which nothing is known. The pre-patch emitter certificate still uses
+`linear_block_run` and excludes directly labelled blocks. Ordinary
+`block_run` instead walks source statement indices with an existential fuel;
+`walk_agrees` makes the result independent of which sufficient fuel is
+chosen. A goto carries the live frame past intermediate blocks until the
+nearest declaring block resolves it. The source walk closes to that label's
+lexical frontier before resuming; repeat-body labels retain the locals
+needed by the test. `source_goto_edge` projects this source step through a
+recorded, patched jump and its CLOSE reply. The surrounding emitter has
+not yet established that certificate from the entire statement list, nor
+has this edge theorem related the retained capture identities.
 
 Assumed about `codegen.rs`: `other_statement` performs `other_step` and
 leaves no break pending; `close_labels` patches only words of its own block;

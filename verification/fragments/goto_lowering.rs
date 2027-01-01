@@ -1,6 +1,6 @@
 //! One label's patched sites, and goto's scope-exit instruction order.
 use super::*;
-use super::statement::{Outcome, Step, label_fallthrough, stmt_run};
+use super::statement::{Outcome, Step, label_fallthrough, label_frontier, label_index, leave_jump, stmt_run};
 use vstd::std_specs::cmp::PartialEqSpec;
 use vstd::std_specs::hash::{group_hash_axioms,hash_map_inv,OccupiedEntrySpecFns};
 
@@ -31,6 +31,11 @@ pub(crate) closed spec fn declared_slots(ss:Seq<Stmt>,n:nat) -> nat
     }
 }
 
+pub(super) proof fn no_declared_slots(ss:Seq<Stmt>)
+    ensures declared_slots(ss,0)==0,
+{
+}
+
 pub(crate) open spec fn predeclared(m:Map<String,kernels::Label>,ss:Seq<Stmt>,i:int,top:int,limit:int) -> bool {
     &&& forall |j:int| 0<=j<i && #[trigger] ss[j] is Label ==> ({
         let name=ss[j]->Label_0;
@@ -54,6 +59,35 @@ pub(super) proof fn planned(m:Map<String,kernels::Label>,ss:Seq<Stmt>,repeat:boo
 
 pub(crate) open spec fn has_label(m:Map<String,kernels::Label>,name:Seq<char>) -> bool {
     exists |s:String| #[trigger] m.dom().contains(s) && s@==name
+}
+
+pub(super) proof fn planned_target(m:Map<String,kernels::Label>,ss:Seq<Stmt>,repeat:bool,top:int,name:Seq<char>)
+    requires label_plan(m,ss,repeat,top),
+    ensures has_label(m,name)==label_index(ss,name).is_some(),
+        label_index(ss,name).is_some() ==> ({
+            let i=label_index(ss,name).unwrap();
+            let key=ss[i]->Label_0;
+            &&& m.dom().contains(key)
+            &&& m[key].level==top+declared_slots(ss,label_frontier(ss,i,repeat))
+        }),
+{
+    let limit=choose |limit:int| limits_labels(ss,repeat,limit) && #[trigger] predeclared(m,ss,ss.len() as int,top,limit);
+    super::statement::label_index_view(ss,name);
+    if let Some(i)=label_index(ss,name) {
+        let key=ss[i]->Label_0;
+        assert(m.dom().contains(key));
+        assert(has_label(m,name));
+        if !repeat && i<limit {
+            assert(!(ss[limit] is Label));
+        }
+        if !repeat && i>=limit {
+            assert(forall |j:int| i<j<ss.len() ==> #[trigger] ss[j] is Label);
+        }
+    } else if has_label(m,name) {
+        let key=choose |s:String| #[trigger] m.dom().contains(s) && s@==name;
+        assert(exists |j:int| 0<=j<ss.len() && #[trigger] ss[j] is Label && ss[j]->Label_0==key);
+        assert(false);
+    }
 }
 
 pub(crate) closed spec fn resolved_level(scopes:Seq<std::collections::HashMap<String,kernels::Label>>,
@@ -203,14 +237,9 @@ proof fn transfer_after_closing(a:Seq<u32>,b:Seq<u32>,sites:Seq<usize>,site:int,
 // The declaring label supplies the scope frontier. The source's named
 // jump keeps that name through a successful close, but an error aborts it.
 closed spec fn goto_after_close(name:Seq<char>,level:usize,s:Store) -> Option<(Outcome,Store)> {
-    if level>s.locals.len() { None }
-    else if level==s.locals.len() { Some((Outcome::Goto(name),s)) }
-    else {
-        match drain_scope(level,s.locals,store_heap(s),None) {
-            Some((error,h)) => Some((if let Some(v)=error {Outcome::Raised(v)} else {Outcome::Goto(name)},
-                Store {locals:s.locals.take(level as int),outside:h.outside,log:h.log,id:h.id})),
-            None => None,
-        }
+    match leave_jump(level as int,s) {
+        Some((Outcome::Normal,t)) => Some((Outcome::Goto(name,t),t)),
+        other => other,
     }
 }
 
@@ -230,6 +259,7 @@ proof fn reached_goto_close(a:Gen,b:Gen,name:Seq<char>,level:usize,pc:int,target
 {
     let s=store(a,x,c);
     let (out,post)=goto_after_close(name,level,s).unwrap();
+    super::statement::leave_jump_view(level,s);
     let at=if level<a.top {
         assert(original[pc-1]==b.code[pc-1]);
         if sites.contains((pc-1) as usize) {
@@ -260,24 +290,59 @@ proof fn reached_goto_close(a:Gen,b:Gen,name:Seq<char>,level:usize,pc:int,target
 // Recording the goto under its resolved name supplies the patch site;
 // the label's own mark supplies the destination, not the CLOSE reply.
 proof fn recorded_goto_reaches(a:Gen,b:Gen,name:String,pc:usize,
-    before:Map<String,kernels::Label>,after:Map<String,kernels::Label>,
+    before:Map<String,kernels::Label>,after:Map<String,kernels::Label>,label:kernels::Label,
     original:Seq<u32>,code:Seq<u32>,x:Ctx,c:Snapshot) -> (d:Snapshot)
     requires recorded_name(before,after,name@,pc), before.dom().contains(name),
-        goto_words(a,b,after[name].level as int,pc as int), prefix(b.code,original),
-        patched_label(original,code,after[name].jumps@,after[name].pc as int),
-        forall |i:int| 0<=i<after[name].jumps.len() ==> tag(#[trigger] original[after[name].jumps@[i] as int])==56,
-        after[name].pc<code.len(), c.3==a.code.len(), a.top<=x.l.regs.len()<=c.0.len(),
-        goto_after_close(name@,after[name].level,store(a,x,c)).is_some(),
+        label.level==after[name].level, label.jumps@==after[name].jumps@,
+        goto_words(a,b,label.level as int,pc as int), prefix(b.code,original),
+        patched_label(original,code,label.jumps@,label.pc as int),
+        forall |i:int| 0<=i<label.jumps.len() ==> tag(#[trigger] original[label.jumps@[i] as int])==56,
+        label.pc<code.len(), c.3==a.code.len(), a.top<=x.l.regs.len()<=c.0.len(),
+        goto_after_close(name@,label.level,store(a,x,c)).is_some(),
     ensures ({
-        let label=after[name];
         let (o,s)=goto_after_close(name@,label.level,store(a,x,c)).unwrap();
         &&& reaches(x.l,code,c,d) && d.0.take(label.level as int)==s.locals && heap(x.l,d)==store_heap(s)
         &&& d.3==if o is Raised {-1int} else {label.pc as int}
     }),
 {
-    let label=after[name];
+    reveal(recorded_name);
+    assert(after[name].jumps@==before[name].jumps@.push(pc));
+    assert(label.jumps@==before[name].jumps@.push(pc));
+    assert(label.jumps@[label.jumps.len()-1]==pc);
     assert(label.jumps@.last()==pc && label.jumps@.contains(pc));
     reached_goto_close(a,b,name@,label.level,pc as int,label.pc as int,label.jumps@,original,code,x,c)
+}
+
+// Local simulation at a reached goto. The enclosing emitter still has to
+// establish the binding from the source indices to these two bytecode PCs.
+#[verifier::spinoff_prover]
+proof fn source_goto_edge(a:Gen,b:Gen,ast:Block,base:int,entry:Scope,repeat:bool,at:int,to:int,fuel:nat,
+    plan:Map<String,kernels::Label>,before:Map<String,kernels::Label>,after:Map<String,kernels::Label>,
+    name:String,label:kernels::Label,pc:usize,raw:Seq<u32>,code:Seq<u32>,x:Ctx,c:Snapshot) -> (d:Snapshot)
+    requires label_plan(plan,ast@,repeat,base), label_index(ast@,name@)==Some(to),
+        0<=at<ast.len(), ast@[at] is Goto, ast@[at]->Goto_0@==name@, fuel>0,
+        before.dom().contains(name), recorded_name(before,after,name@,pc),
+        label.level==after[name].level==plan[ast@[to]->Label_0].level, label.jumps@==after[name].jumps@,
+        goto_words(a,b,label.level as int,pc as int), prefix(b.code,raw),
+        patched_label(raw,code,label.jumps@,label.pc as int), label.pc<code.len(),
+        forall |i:int| 0<=i<label.jumps.len() ==> tag(#[trigger] raw[label.jumps@[i] as int])==56,
+        c.3==a.code.len(), a.top<=x.l.regs.len()<=c.0.len(),
+        leave_jump(label.level as int,store(a,x,c)).is_some(),
+    ensures ({
+        let (o,s)=leave_jump(label.level as int,store(a,x,c)).unwrap();
+        let k=label_frontier(ast@,to,repeat);
+        let h=super::statement::lexical_prefix(ast@,k,entry,base);
+        &&& reaches(x.l,code,c,d) && d.0.take(label.level as int)==s.locals && heap(x.l,d)==store_heap(s)
+        &&& d.3==if o is Raised {-1int} else {label.pc as int}
+        &&& super::statement::label_walk(ast,entry,base,repeat,at,a.scope,x,store(a,x,c),fuel)==
+            if o is Normal {super::statement::label_walk(ast,entry,base,repeat,to+1,h,x,s,(fuel-1) as nat)}
+            else {Some((h,o,s))}
+    }),
+{
+    planned_target(plan,ast@,repeat,base,name@);
+    super::statement::source_goto(ast,entry,base,repeat,at,a.scope,x,store(a,x,c),fuel,name@,to);
+    super::statement::leave_jump_view(label.level,store(a,x,c));
+    recorded_goto_reaches(a,b,name,pc,before,after,label,raw,code,x,c)
 }
 
 closed spec fn resume_label(ss: Seq<Stmt>, at: int, g: Scope, x: Ctx, outcome: Outcome, s: Store) -> Step {
@@ -294,13 +359,13 @@ proof fn resume_patched_label(prefix: Seq<Stmt>, ss: Seq<Stmt>, index: int, from
     x: Ctx, s: Store, incoming: Store, name: Seq<char>,
     a: Seq<u32>, b: Seq<u32>, label: kernels::Label, d: Snapshot)
     requires
-        stmt_run(prefix, from, x, s) == Some((from, Outcome::Goto(name), incoming)),
+        stmt_run(prefix, from, x, s) == Some((from, Outcome::Goto(name,incoming), incoming)),
         0 <= index < ss.len(), ss[index] is Label, ss[index]->Label_0@ == name,
         patched_label(a, b, label.jumps@, label.pc as int), label.pc < b.len(), label.jumps@.contains(d.3 as usize),
         0 <= d.3 < b.len(), label.level <= x.l.regs.len() <= d.0.len(),
     ensures reaches(x.l, b, d, (d.0, d.1, d.2, label.pc as int)), ({
         let outgoing = Store { locals: d.0.take(label.level as int), outside: d.0.skip(x.l.regs.len() as int), log: d.1, id: d.2 };
-        resume_label(ss, index, label_scope, x, Outcome::Goto(name), outgoing)
+        resume_label(ss, index, label_scope, x, Outcome::Goto(name,outgoing), outgoing)
             == stmt_run(ss.skip(index+1), label_scope, x, outgoing)
     }),
 {

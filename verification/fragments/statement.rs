@@ -11,6 +11,9 @@ use crate::places::{adjusted_arity, key, overwritten, rewrite_conflict, rewritte
 mod generic;
 use generic::*;
 
+#[path = "label_witnesses.rs"]
+mod label_witnesses;
+
 verus! {
 pub(crate) type Act = spec_fn(Ctx, Store) -> Option<Store>;
 
@@ -2486,7 +2489,9 @@ proof fn appended(a: Gen, m: Gen, b: Gen, es1: Seq<Expr>, es2: Seq<Expr>, base: 
 
 // The scope after a statement and the store it leaves, when it runs to its
 // end.
-pub(crate) enum Outcome { Normal, Broke, Goto(Seq<char>), Returned(Seq<Value>), Raised(Value) }
+// A goto carries the live source frame until the block that owns its
+// label can close it. Intermediate scope projections must not cut it.
+pub(crate) enum Outcome { Normal, Broke, Goto(Seq<char>, Store), Returned(Seq<Value>), Raised(Value) }
 
 // An abrupt exit is propagated until a construct handles it.
 pub(crate) type Run = Option<(Outcome, Store)>;
@@ -2498,8 +2503,7 @@ pub(crate) type Steps = spec_fn(Ctx, Store) -> Step;
 // this, about which nothing is known.
 pub(crate) uninterp spec fn other_step(st: Stmt, g: Scope, x: Ctx, s: Store) -> Option<(Scope, Store)>;
 
-// A label makes the block's jumps patchable after its statements, so such
-// a block has no meaning here.
+// The linear statement judgment is enough when there is no local label.
 pub(crate) closed spec fn declares_label(ss: Seq<Stmt>) -> bool {
     exists|i: int| 0 <= i < ss.len() && #[trigger] ss[i] is Label
 }
@@ -2564,16 +2568,24 @@ pub(crate) closed spec fn whirl(test: Expr, g: Scope, round: spec_fn(Store) -> R
     }
 }
 
-pub(crate) closed spec fn settle(test: Expr, g: Scope, round: spec_fn(Store) -> Run, x: Ctx, s: Store) -> Run {
-    if exists|n: nat| #[trigger] whirl(test, g, round, n, x, s).is_some() {
-        legacy_loop_exit(s, whirl(test, g, round, choose|n: nat| #[trigger] whirl(test, g, round, n, x, s).is_some(), x, s))
+closed spec fn settle_in(test:Expr,g:Scope,round:spec_fn(Store)->Run,x:Ctx,s:Store,resolve:bool) -> Run {
+    if exists|n:nat| #[trigger] whirl(test,g,round,n,x,s).is_some() {
+        loop_exit(s,whirl(test,g,round,choose|n:nat| #[trigger] whirl(test,g,round,n,x,s).is_some(),x,s),resolve)
     } else { None }
 }
 
-pub(crate) closed spec fn rounds(body: Block, g: Scope, x: Ctx) -> spec_fn(Store) -> Run
-    decreases body, 1int, 0nat,
+pub(crate) closed spec fn settle(test:Expr,g:Scope,round:spec_fn(Store)->Run,x:Ctx,s:Store) -> Run {
+    settle_in(test,g,round,x,s,false)
+}
+
+closed spec fn rounds_in(body: Block, g: Scope, x: Ctx, resolve: bool) -> spec_fn(Store) -> Run
+    decreases body, 3int, 0nat,
 {
-    |t: Store| block_run(body, g, x, t)
+    |t: Store| run_block(body,g,x,t,resolve)
+}
+
+pub(crate) closed spec fn rounds(body: Block, g: Scope, x: Ctx) -> spec_fn(Store) -> Run {
+    rounds_in(body,g,x,false)
 }
 
 // The values a call with fixed arguments puts in its window: the callee and
@@ -2597,7 +2609,7 @@ pub(crate) closed spec fn called(e: Expr, g: Scope, x: Ctx, s: Store) -> Option<
     }
 }
 
-pub(crate) closed spec fn stmt_step(st: Stmt, g: Scope, x: Ctx, s: Store) -> Step
+closed spec fn step_in(st:Stmt,g:Scope,x:Ctx,s:Store,resolve:bool) -> Step
     decreases st, 0int, 0nat,
 {
     let result = match st {
@@ -2610,20 +2622,20 @@ pub(crate) closed spec fn stmt_step(st: Stmt, g: Scope, x: Ctx, s: Store) -> Ste
         Stmt::Assign(targets, values) => kept(g, normal(assignment(targets@, values@, g)(x, s))),
         Stmt::Global(names, values) => super::global_declaration::globals(names@, values@, g, x, s),
         Stmt::CloseLocal(names, values, i) => close_init(names@,values@,g,i)(x,s),
-        Stmt::Do(body) => kept(g, block_run(body, g, x, s)),
+        Stmt::Do(body) => kept(g, run_block(body,g,x,s,resolve)),
         Stmt::If(branches, fallback) => match first_true(branches@, g, x, s) {
-            Some((i, t)) => if 0 <= i < branches@.len() { kept(g, block_run(branches@[i].1, g, x, t)) }
-                else { kept(g, block_run(fallback, g, x, t)) },
+            Some((i, t)) => if 0 <= i < branches@.len() { kept(g, run_block(branches@[i].1,g,x,t,resolve)) }
+                else { kept(g, run_block(fallback,g,x,t,resolve)) },
             None => None,
         },
-        Stmt::While(test, body) => kept(g, settle(test, g, rounds(body, g, x), x, s)),
-        Stmt::Repeat(body, test) => kept(g, lasted(passes(body, test, g, x), s)),
-        Stmt::For(name, first, last, step, body) =>
-            kept(g, left(counted(name, first, last, *step, body, g))(x, s)),
-        Stmt::ForIn(names, vals, body) => kept(g, generic_done(names@, vals@, iterator_body(body), g, x, s)),
+        Stmt::While(test, body) => kept(g, settle_in(test,g,rounds_in(body,g,x,resolve),x,s,resolve)),
+        Stmt::Repeat(body, test) => kept(g, lasted_in(passes_in(body,test,g,x,resolve),s,resolve)),
+        Stmt::For(name, first, last, step, body) => kept(g,
+            loop_exit(s,counted_run(name,first,last,*step,counted_body_in(body,resolve),g,x,s),resolve)),
+        Stmt::ForIn(names, vals, body) => kept(g, generic_done(names@,vals@,iterator_body_in(body,resolve),g,x,s)),
         Stmt::Break => Some((g, Outcome::Broke, s)),
         Stmt::Label(_) => Some((g, Outcome::Normal, s)),
-        Stmt::Goto(name) => Some((g, Outcome::Goto(name@), s)),
+        Stmt::Goto(name) => Some((g, Outcome::Goto(name@,s), s)),
         Stmt::Return(es) => match argument_values(es@, g, x, s) {
             Some((vs, t)) => Some((g, Outcome::Returned(vs), t)), None => None,
         },
@@ -2638,6 +2650,13 @@ pub(crate) closed spec fn stmt_step(st: Stmt, g: Scope, x: Ctx, s: Store) -> Ste
         Some((h, o, t)) if st is CloseLocal || !(o is Normal) || no_live_exit(s, t) => result,
         _ => None,
     }
+}
+
+// This emitter certificate only covers execution before label patching.
+pub(crate) closed spec fn stmt_step(st:Stmt,g:Scope,x:Ctx,s:Store) -> Step
+    decreases st,1int,0nat,
+{
+    step_in(st,g,x,s,false)
 }
 
 pub(crate) closed spec fn stmt_run(ss: Seq<Stmt>, g: Scope, x: Ctx, s: Store) -> Step
@@ -2692,7 +2711,8 @@ proof fn body_keeps_registrations(ss: Seq<Stmt>, g: Scope, x: Ctx, s: Store, h: 
     } else { assert(t == s); }
 }
 
-// The statement-list projection before the enclosing scope's exit word.
+// The linear statement-list certificate used before label patching. The
+// ordinary block semantics below also accepts blocks with local edges.
 pub(crate) closed spec fn body_meaning(b: Block, g: Scope) -> Blocks {
     |x: Ctx, s: Store| if declares_label(b@) { None } else {
         match stmt_run(b@, g, x, s) {
@@ -2711,13 +2731,207 @@ closed spec fn leave_store(level: usize, t: Store) -> Run {
     }
 }
 
-pub(crate) closed spec fn block_run(b: Block, g: Scope, x: Ctx, s: Store) -> Run
-    decreases b, 0int, 0nat,
+// Only labels directly declared by this block are visible to its jump
+// resolver. A jump propagates outward until one of these searches succeeds.
+pub(crate) closed spec fn label_index(ss:Seq<Stmt>,name:Seq<char>) -> Option<int>
+    decreases ss.len(),
+{
+    if ss.len()==0 { None }
+    else if ss.last() is Label && ss.last()->Label_0@==name { Some(ss.len()-1) }
+    else { label_index(ss.drop_last(),name) }
+}
+
+pub(super) proof fn label_index_view(ss:Seq<Stmt>,name:Seq<char>)
+    ensures match label_index(ss,name) {
+        None => forall |i:int| 0<=i<ss.len() && #[trigger] ss[i] is Label ==> ss[i]->Label_0@!=name,
+        Some(i) => 0<=i<ss.len() && ss[i] is Label && ss[i]->Label_0@==name,
+    },
+    decreases ss.len(),
+{
+    reveal(label_index);
+    if ss.len()!=0 {
+        let last=ss.len()-1;
+        assert(ss.last()==ss[last]);
+        if !(ss[last] is Label && ss[last]->Label_0@==name) {
+            let pre=ss.drop_last();
+            assert(label_index(ss,name)==label_index(pre,name));
+            label_index_view(pre,name);
+            if let Some(i)=label_index(pre,name) {
+                assert(pre[i]==ss[i]);
+            } else {
+                assert forall |i:int| 0<=i<ss.len() && #[trigger] ss[i] is Label implies ss[i]->Label_0@!=name by {
+                    if i<last { assert(pre[i]==ss[i]); }
+                }
+            }
+        }
+    }
+}
+
+pub(super) closed spec fn lexical_prefix(ss:Seq<Stmt>,i:nat,g:Scope,base:int) -> Scope
+    decreases i,
+{
+    if i==0 { g } else {
+        let h=lexical_prefix(ss,(i-1) as nat,g,base);
+        let slot=base+goto_lowering::declared_slots(ss,(i-1) as nat);
+        match ss[i-1] {
+            Stmt::Local(names,_) | Stmt::CloseLocal(names,_,_) => bound(h,names@,slot),
+            Stmt::LocalFunction(name,_) => bound(h,seq![name],slot),
+            _ => h,
+        }
+    }
+}
+
+// A trailing label is outside the local scope being left, except in a
+// repeat body: its test still runs in the body's scope.
+pub(super) open spec fn label_frontier(ss:Seq<Stmt>,i:int,repeat:bool) -> nat {
+    if !repeat && (forall |j:int| i<j<ss.len() ==> #[trigger] ss[j] is Label) { 0 }
+    else { i as nat }
+}
+
+pub(super) closed spec fn leave_jump(level:int,s:Store) -> Run {
+    if !(0<=level<=s.locals.len() && level<=usize::MAX) { None }
+    else if level==s.locals.len() { Some((Outcome::Normal,s)) }
+    else { leave_store(level as usize,s) }
+}
+
+pub(super) proof fn leave_jump_view(level:usize,s:Store)
+    ensures leave_jump(level as int,s)==if level>s.locals.len() { None }
+        else if level==s.locals.len() { Some((Outcome::Normal,s)) }
+        else { match drain_scope(level,s.locals,store_heap(s),None) {
+            Some((error,h)) => Some((if error.is_none() {Outcome::Normal} else {Outcome::Raised(error.unwrap())},
+                Store { locals:s.locals.take(level as int),outside:h.outside,log:h.log,id:h.id })),
+            None => None,
+        } },
+{
+}
+
+#[verifier::opaque]
+pub(crate) closed spec fn label_walk(b:Block,entry:Scope,base:int,repeat:bool,pc:int,g:Scope,x:Ctx,s:Store,fuel:nat) -> Step
+    decreases b,0int,fuel,
+{
+    if pc==b.len() { Some((g,Outcome::Normal,s)) }
+    else if !(0<=pc<b.len()) || fuel==0 { None }
+    else {
+        match step_in(b@[pc],g,x,s,true) {
+            Some((h,Outcome::Normal,t)) => label_walk(b,entry,base,repeat,pc+1,h,x,t,(fuel-1) as nat),
+            Some((h,Outcome::Goto(name,live),t)) => match label_index(b@,name) {
+                Some(i) => {
+                    let frontier=label_frontier(b@,i,repeat);
+                    let level=base+goto_lowering::declared_slots(b@,frontier);
+                    let resume=lexical_prefix(b@,frontier,entry,base);
+                    match leave_jump(level,live) {
+                        Some((Outcome::Normal,u)) => label_walk(b,entry,base,repeat,i+1,resume,x,u,(fuel-1) as nat),
+                        Some((o,u)) => Some((resume,o,u)),
+                        None => None,
+                    }
+                },
+                None => Some((h,Outcome::Goto(name,live),t)),
+            },
+            other => other,
+        }
+    }
+}
+
+proof fn walk_jump(b:Block,entry:Scope,base:int,repeat:bool,pc:int,g:Scope,x:Ctx,s:Store,fuel:nat,
+    h:Scope,name:Seq<char>,live:Store,t:Store,i:int)
+    requires 0<=pc<b.len(), fuel>0, step_in(b@[pc],g,x,s,true)==Some((h,Outcome::Goto(name,live),t)),
+        label_index(b@,name)==Some(i),
+    ensures ({
+        let k=label_frontier(b@,i,repeat);
+        let resume=lexical_prefix(b@,k,entry,base);
+        label_walk(b,entry,base,repeat,pc,g,x,s,fuel)==match leave_jump(base+goto_lowering::declared_slots(b@,k),live) {
+            Some((Outcome::Normal,t)) => label_walk(b,entry,base,repeat,i+1,resume,x,t,(fuel-1) as nat),
+            Some((o,t)) => Some((resume,o,t)),
+            None => None,
+        }
+    }),
+{
+    reveal(label_walk);
+}
+
+pub(super) proof fn source_goto(b:Block,entry:Scope,base:int,repeat:bool,pc:int,g:Scope,x:Ctx,s:Store,fuel:nat,name:Seq<char>,i:int)
+    requires 0<=pc<b.len(), fuel>0, b@[pc] is Goto, b@[pc]->Goto_0@==name, label_index(b@,name)==Some(i),
+    ensures ({
+        let k=label_frontier(b@,i,repeat);
+        let resume=lexical_prefix(b@,k,entry,base);
+        label_walk(b,entry,base,repeat,pc,g,x,s,fuel)==match leave_jump(base+goto_lowering::declared_slots(b@,k),s) {
+            Some((Outcome::Normal,t)) => label_walk(b,entry,base,repeat,i+1,resume,x,t,(fuel-1) as nat),
+            Some((o,t)) => Some((resume,o,t)),
+            None => None,
+        }
+    }),
+{
+    assert(step_in(b@[pc],g,x,s,true)==Some((g,Outcome::Goto(name,s),s)));
+    walk_jump(b,entry,base,repeat,pc,g,x,s,fuel,g,name,s,s,i);
+}
+
+pub(super) proof fn source_label(b:Block,entry:Scope,base:int,repeat:bool,pc:int,g:Scope,x:Ctx,s:Store,fuel:nat)
+    requires 0<=pc<b.len(), fuel>0, b@[pc] is Label,
+    ensures label_walk(b,entry,base,repeat,pc,g,x,s,fuel)==
+        label_walk(b,entry,base,repeat,pc+1,g,x,s,(fuel-1) as nat),
+{
+    assert(no_live_exit(s,s)) by { reveal(no_live_exit); }
+    assert(step_in(b@[pc],g,x,s,true)==Some((g,Outcome::Normal,s)));
+    reveal(label_walk);
+}
+
+// The choice of a sufficient fuel does not affect a completed run.
+#[verifier::spinoff_prover]
+proof fn walk_agrees(b:Block,entry:Scope,base:int,repeat:bool,pc:int,g:Scope,x:Ctx,s:Store,n:nat,m:nat)
+    requires label_walk(b,entry,base,repeat,pc,g,x,s,n).is_some(),
+        label_walk(b,entry,base,repeat,pc,g,x,s,m).is_some(),
+    ensures label_walk(b,entry,base,repeat,pc,g,x,s,n)==label_walk(b,entry,base,repeat,pc,g,x,s,m),
+    decreases n,
+{
+    reveal(label_walk);
+    if pc!=b.len() {
+        match step_in(b@[pc],g,x,s,true) {
+            Some((h,Outcome::Normal,t)) => walk_agrees(b,entry,base,repeat,pc+1,h,x,t,(n-1) as nat,(m-1) as nat),
+            Some((_,Outcome::Goto(name,live),_)) => {
+                if let Some(i)=label_index(b@,name) {
+                    let k=label_frontier(b@,i,repeat);
+                    let level=base+goto_lowering::declared_slots(b@,k);
+                    if let Some((Outcome::Normal,u))=leave_jump(level,live) {
+                        walk_agrees(b,entry,base,repeat,i+1,lexical_prefix(b@,k,entry,base),x,u,(n-1) as nat,(m-1) as nat);
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+}
+
+#[verifier::opaque]
+pub(crate) closed spec fn block_steps(b:Block,g:Scope,x:Ctx,s:Store,repeat:bool) -> Step
+    decreases b,1int,0nat,
+{
+    if exists |fuel:nat| #[trigger] label_walk(b,g,s.locals.len() as int,repeat,0,g,x,s,fuel).is_some() {
+        let fuel=choose |fuel:nat| #[trigger] label_walk(b,g,s.locals.len() as int,repeat,0,g,x,s,fuel).is_some();
+        label_walk(b,g,s.locals.len() as int,repeat,0,g,x,s,fuel)
+    } else { None }
+}
+
+#[verifier::spinoff_prover]
+pub(super) proof fn completed_walk(b:Block,g:Scope,x:Ctx,s:Store,repeat:bool,n:nat)
+    requires label_walk(b,g,s.locals.len() as int,repeat,0,g,x,s,n).is_some(),
+    ensures block_steps(b,g,x,s,repeat)==label_walk(b,g,s.locals.len() as int,repeat,0,g,x,s,n),
+{
+    reveal(block_steps);
+    let base=s.locals.len() as int;
+    assert(exists |m:nat| #[trigger] label_walk(b,g,base,repeat,0,g,x,s,m).is_some());
+    let m=choose |m:nat| #[trigger] label_walk(b,g,base,repeat,0,g,x,s,m).is_some();
+    assert(block_steps(b,g,x,s,repeat)==label_walk(b,g,base,repeat,0,g,x,s,m));
+    walk_agrees(b,g,base,repeat,0,g,x,s,n,m);
+}
+
+closed spec fn run_block(b:Block,g:Scope,x:Ctx,s:Store,resolve:bool) -> Run
+    decreases b,2int,0nat,
 {
     if b@.len() == 0 { Some((Outcome::Normal, s)) }
-    else if declares_label(b@) || close_pending(s.log, s.locals.len() as int) { None }
+    else if (!resolve && declares_label(b@)) || close_pending(s.log, s.locals.len() as int) { None }
     else {
-        match stmt_run(b@, g, x, s) {
+        let step=if resolve {block_steps(b,g,x,s,false)} else {stmt_run(b@,g,x,s)};
+        match step {
             Some((_, o, t)) if o is Normal => leave_store(s.locals.len() as usize, t),
             // Break, goto and return bypass this lexical CLOSE. Their
             // eventual destination still owns the live registration list.
@@ -2725,6 +2939,47 @@ pub(crate) closed spec fn block_run(b: Block, g: Scope, x: Ctx, s: Store) -> Run
             None => None,
         }
     }
+}
+
+pub(crate) closed spec fn block_run(b:Block,g:Scope,x:Ctx,s:Store) -> Run {
+    run_block(b,g,x,s,true)
+}
+
+pub(crate) closed spec fn linear_block_run(b:Block,g:Scope,x:Ctx,s:Store) -> Run {
+    run_block(b,g,x,s,false)
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_exit(b:Block,g:Scope,x:Ctx,s:Store,h:Scope,o:Outcome,t:Store)
+    requires b@.len()>0, !close_pending(s.log,s.locals.len() as int), block_steps(b,g,x,s,false)==Some((h,o,t)),
+    ensures block_run(b,g,x,s)==if o is Normal {leave_store(s.locals.len() as usize,t)}
+        else {Some((o,clip(t,s.locals.len() as int)))},
+{
+    reveal(block_run);
+    reveal(run_block);
+}
+
+proof fn walk_end(b:Block,entry:Scope,base:int,repeat:bool,g:Scope,x:Ctx,s:Store,fuel:nat)
+    ensures label_walk(b,entry,base,repeat,b.len() as int,g,x,s,fuel)==Some((g,Outcome::Normal,s)),
+{
+    reveal(label_walk);
+}
+
+proof fn walk_next(b:Block,entry:Scope,base:int,repeat:bool,pc:int,g:Scope,x:Ctx,s:Store,fuel:nat,h:Scope,t:Store)
+    requires 0<=pc<b.len(), fuel>0, step_in(b@[pc],g,x,s,true)==Some((h,Outcome::Normal,t)),
+    ensures label_walk(b,entry,base,repeat,pc,g,x,s,fuel)==
+        label_walk(b,entry,base,repeat,pc+1,h,x,t,(fuel-1) as nat),
+{
+    reveal(label_walk);
+}
+
+proof fn walk_outer_goto(b:Block,entry:Scope,base:int,repeat:bool,pc:int,g:Scope,x:Ctx,s:Store,fuel:nat,name:Seq<char>)
+    requires 0<=pc<b.len(), fuel>0, b@[pc] is Goto, b@[pc]->Goto_0@==name,
+        label_index(b@,name).is_none(),
+    ensures label_walk(b,entry,base,repeat,pc,g,x,s,fuel)==Some((g,Outcome::Goto(name,s),s)),
+{
+    assert(step_in(b@[pc],g,x,s,true)==Some((g,Outcome::Goto(name,s),s)));
+    reveal(label_walk);
 }
 
 proof fn singleton_run(st:Stmt,g:Scope,x:Ctx,s:Store)
@@ -2755,16 +3010,37 @@ proof fn quiet_leave(s:Store,t:Store)
     reveal(clip);
 }
 
+#[verifier::spinoff_prover]
+proof fn singleton_source(body:Block,st:Stmt,g:Scope,x:Ctx,s:Store)
+    requires body@==seq![st], step_in(st,g,x,s,true).is_some() ==> !(step_in(st,g,x,s,true).unwrap().1 is Goto),
+    ensures block_steps(body,g,x,s,false)==step_in(st,g,x,s,true),
+{
+    let base=s.locals.len() as int;
+    reveal_with_fuel(label_walk,2);
+    match step_in(st,g,x,s,true) {
+        Some(out) => {
+            assert(label_walk(body,g,base,false,0,g,x,s,1)==Some(out));
+            completed_walk(body,g,x,s,false,1);
+        },
+        None => {
+            assert forall |n:nat| #[trigger] label_walk(body,g,base,false,0,g,x,s,n).is_none() by {};
+            reveal(block_steps);
+        },
+    }
+}
+
 pub(super) proof fn global_block_view(body:Block,names:Vec<String>,es:Vec<Expr>,g:Scope,x:Ctx,s:Store)
     requires body@==seq![Stmt::Global(names,es)], s.locals.len()<=usize::MAX, block_run(body,g,x,s).is_some(),
     ensures ({ let out=block_run(body,g,x,s).unwrap();
         super::global_declaration::globals(names@,es@,g,x,s)==Some((g,out.0,out.1)) }),
 {
     reveal(block_run);
-    singleton_run(Stmt::Global(names,es),g,x,s);
-    global_step_view(names,es,g,x,s);
-    let out=stmt_step(Stmt::Global(names,es),g,x,s).unwrap();
+    let st=Stmt::Global(names,es);
+    assert(step_in(st,g,x,s,true)==stmt_step(st,g,x,s));
     super::global_declaration::globals_keep_locals(names@,es@,g,x,s);
+    singleton_source(body,st,g,x,s);
+    global_step_view(names,es,g,x,s);
+    let out=stmt_step(st,g,x,s).unwrap();
     if out.1 is Normal { quiet_leave(s,out.2); }
     else {
         assert(clip(out.2,s.locals.len() as int)==out.2) by {
@@ -2774,10 +3050,10 @@ pub(super) proof fn global_block_view(body:Block,names:Vec<String>,es:Vec<Expr>,
     }
 }
 
-pub(crate) closed spec fn block_meaning(b: Block, g: Scope) -> Blocks { |x: Ctx, s: Store| block_run(b, g, x, s) }
+pub(crate) closed spec fn block_meaning(b:Block,g:Scope) -> Blocks { |x:Ctx,s:Store| linear_block_run(b,g,x,s) }
 
 pub(super) proof fn block_means(b:Block,g:Scope,x:Ctx,s:Store)
-    ensures block_meaning(b,g)(x,s)==block_run(b,g,x,s),
+    ensures block_meaning(b,g)(x,s)==linear_block_run(b,g,x,s),
 {
 }
 pub(crate) open spec fn empty_block(b: Block) -> bool { b@.len() == 0 }
@@ -2828,7 +3104,7 @@ pub(crate) closed spec fn arrived(a: Gen, b: Gen, x: Ctx, code: Seq<u32>, c: Sna
         Outcome::Raised(err) => reaches(x.l, code, c, d) && d.3 == -1
             && d.1.len() > 0 && d.1.last() == Entry::CloseError(err)
             && d.0.len() == c.0.len() && store(a, x, d) == clip(t, a.top),
-        Outcome::Goto(_) => false,
+        Outcome::Goto(..) => false,
     }
 }
 
@@ -3712,7 +3988,7 @@ proof fn do_step(a: Gen, b: Gen, st: Stmt, body: Block)
 proof fn chosen_first(bs: Seq<(Expr, Block)>, fallback: Block, g: Scope, x: Ctx, s: Store)
     ensures
         chosen(bs, fallback, g, x, s) == match first_true(bs, g, x, s) {
-            Some((i, t)) => block_run(if i < bs.len() { bs[i].1 } else { fallback }, g, x, t),
+            Some((i,t)) => linear_block_run(if i<bs.len() {bs[i].1} else {fallback},g,x,t),
             None => None,
         },
         first_true(bs, g, x, s).is_some() ==> 0 <= first_true(bs, g, x, s).unwrap().0 <= bs.len(),
@@ -4970,13 +5246,15 @@ proof fn looped_out(a: Gen, w: Gen, f: Gen, b: Gen, test: Expr, body: Block)
 
 // Loop epilogues not yet connected to an active drain can only consume
 // a normal/break exit with no closer at their level.
-pub(super) closed spec fn legacy_loop_exit(s: Store, run: Run) -> Run {
+closed spec fn loop_exit(s:Store,run:Run,resolve:bool) -> Run {
     match run {
-        Some((o,t)) if o is Returned || o is Raised || !close_pending(t.log,s.locals.len() as int) =>
+        Some((o,t)) if o is Returned || o is Raised || (resolve && o is Goto) || !close_pending(t.log,s.locals.len() as int) =>
             Some((loop_outcome(o),t)),
         _ => None,
     }
 }
+
+pub(super) closed spec fn legacy_loop_exit(s:Store,run:Run) -> Run { loop_exit(s,run,false) }
 
 pub(crate) closed spec fn left(act: Blocks) -> Blocks {
     |x: Ctx, s: Store| legacy_loop_exit(s,act(x,s))
@@ -5049,11 +5327,30 @@ proof fn exited(a: Gen, w: Gen, f: Gen, b: Gen, act: Blocks)
 // locals. The outcome is None when another pass follows.
 pub(crate) type Pass = spec_fn(Store) -> Option<(Option<Outcome>, Store)>;
 
-pub(crate) closed spec fn pass(body: Block, test: Expr, g: Scope, x: Ctx, s: Store)
-    -> Option<(Option<Outcome>, Store)>
-    decreases body, 1int, 0nat,
+closed spec fn pass_in(body:Block,test:Expr,g:Scope,x:Ctx,s:Store,resolve:bool)
+    -> Option<(Option<Outcome>,Store)>
+    decreases body,2int,0nat,
 {
-    if declares_label(body@) { None } else {
+    if resolve {
+        let base=s.locals.len() as usize;
+        match block_steps(body,g,x,s,true) {
+            Some((h,Outcome::Normal,t)) => match meaning(test,h)(x,t) {
+                Some((v,u)) => match leave_store(base,u) {
+                    Some((Outcome::Normal,post)) if !live(v) => Some((None,post)),
+                    Some((o,post)) => Some((Some(o),post)),
+                    None => None,
+                },
+                None => None,
+            },
+            Some((_,Outcome::Broke,t)) => match leave_store(base,t) {
+                Some((Outcome::Normal,post)) => Some((Some(Outcome::Broke),post)),
+                Some((o,post)) => Some((Some(o),post)),
+                None => None,
+            },
+            Some((_,o,t)) => Some((Some(o),clip(t,base as int))),
+            None => None,
+        }
+    } else if declares_label(body@) { None } else {
         match stmt_run(body@, g, x, s) {
             Some((h, o, t)) if no_live_exit(s, t) =>
                 if !(o is Normal) { Some((Some(o), clip(t, s.locals.len() as int))) } else {
@@ -5068,10 +5365,18 @@ pub(crate) closed spec fn pass(body: Block, test: Expr, g: Scope, x: Ctx, s: Sto
     }
 }
 
-pub(crate) closed spec fn passes(body: Block, test: Expr, g: Scope, x: Ctx) -> Pass
-    decreases body, 2int, 0nat,
+pub(crate) closed spec fn pass(body:Block,test:Expr,g:Scope,x:Ctx,s:Store) -> Option<(Option<Outcome>,Store)> {
+    pass_in(body,test,g,x,s,false)
+}
+
+closed spec fn passes_in(body:Block,test:Expr,g:Scope,x:Ctx,resolve:bool) -> Pass
+    decreases body,3int,0nat,
 {
-    |t: Store| pass(body, test, g, x, t)
+    |t:Store| pass_in(body,test,g,x,t,resolve)
+}
+
+pub(crate) closed spec fn passes(body:Block,test:Expr,g:Scope,x:Ctx) -> Pass {
+    passes_in(body,test,g,x,false)
 }
 
 // The loop when it ends within n passes, by a break or by its condition.
@@ -5089,11 +5394,13 @@ pub(crate) closed spec fn turns(round: Pass, n: nat, s: Store) -> Option<(Outcom
     }
 }
 
-pub(crate) closed spec fn lasted(round: Pass, s: Store) -> Run {
-    if exists|n: nat| #[trigger] turns(round, n, s).is_some() {
-        legacy_loop_exit(s, turns(round, choose|n: nat| #[trigger] turns(round, n, s).is_some(), s))
+closed spec fn lasted_in(round:Pass,s:Store,resolve:bool) -> Run {
+    if exists|n:nat| #[trigger] turns(round,n,s).is_some() {
+        loop_exit(s,turns(round,choose|n:nat| #[trigger] turns(round,n,s).is_some(),s),resolve)
     } else { None }
 }
+
+pub(crate) closed spec fn lasted(round:Pass,s:Store) -> Run { lasted_in(round,s,false) }
 
 pub(crate) closed spec fn turned(body: Block, test: Expr, g: Scope, n: nat) -> Blocks {
     |x: Ctx, s: Store| turns(passes(body, test, g, x), n, s)
@@ -5419,18 +5726,22 @@ pub(crate) closed spec fn passed_on(u: Store, base: int, n: u64, step: i64) -> S
 }
 
 #[verifier::opaque]
-pub(crate) closed spec fn iterate(body: Block, h: Scope, x: Ctx, base: int, n: u64, step: i64, t: Store) -> Run
-    decreases body, 1int, n,
+closed spec fn iterate_in(body:Block,h:Scope,x:Ctx,base:int,n:u64,step:i64,t:Store,resolve:bool) -> Run
+    decreases body,3int,n,
 {
-    match block_run(body, h, x, t) {
+    match run_block(body,h,x,t,resolve) {
         None => None,
         Some((o, u)) => if !(o is Normal) { Some((o, u)) }
             else if !(u.locals.len() == base + 3 && u.locals[base] == Value::Int(n as i64)
                 && u.locals[base + 1] == Value::Int(step) && u.locals[base + 2] is Int
                 && !close_pending(u.log,base+2)) { None }
             else if n == 0 { Some((o, u)) }
-            else { iterate(body, h, x, base, (n - 1) as u64, step, passed_on(u, base, n, step)) },
+            else { iterate_in(body,h,x,base,(n-1) as u64,step,passed_on(u,base,n,step),resolve) },
     }
+}
+
+pub(crate) closed spec fn iterate(body:Block,h:Scope,x:Ctx,base:int,n:u64,step:i64,t:Store) -> Run {
+    iterate_in(body,h,x,base,n,step,t,false)
 }
 
 #[verifier::opaque]
@@ -5449,11 +5760,13 @@ pub(crate) closed spec fn bounds(first: Expr, last: Expr, step: Expr, g: Scope, 
 
 type CountedBody = spec_fn(Scope, Ctx, int, u64, i64, Store) -> Run;
 
-closed spec fn counted_body(body: Block) -> CountedBody
-    decreases body, 2int, 0nat,
+closed spec fn counted_body_in(body:Block,resolve:bool) -> CountedBody
+    decreases body,4int,0nat,
 {
-    |g: Scope, x: Ctx, base: int, n: u64, step: i64, s: Store| iterate(body, g, x, base, n, step, s)
+    |g:Scope,x:Ctx,base:int,n:u64,step:i64,s:Store| iterate_in(body,g,x,base,n,step,s,resolve)
 }
+
+closed spec fn counted_body(body:Block) -> CountedBody { counted_body_in(body,false) }
 
 #[verifier::opaque]
 pub(crate) closed spec fn counted_run(name: String, first: Expr, last: Expr, step: Expr, round: CountedBody, g: Scope,
@@ -5506,7 +5819,7 @@ pub(crate) closed spec fn counting(g: Scope, name: String, base: int) -> Scope {
 }
 
 pub(crate) closed spec fn counted(name: String, first: Expr, last: Expr, step: Expr, body: Block, g: Scope) -> Blocks
-    decreases body, 3int, 0nat,
+    decreases body, 5int, 0nat,
 {
     |x: Ctx, s: Store| counted_run(name, first, last, step, counted_body(body), g, x, s)
 }
@@ -5514,7 +5827,7 @@ pub(crate) closed spec fn counted(name: String, first: Expr, last: Expr, step: E
 proof fn counted_meaning(name: String, first: Expr, last: Expr, step: Expr, body: Block, g: Scope, x: Ctx, s: Store)
     ensures counted(name, first, last, step, body, g)(x, s) == counted_run(name, first, last, step, counted_body(body), g, x, s),
 {
-    reveal_with_fuel(counted, 2);
+    reveal(counted);
 }
 
 // The parts of the finished loop: three values, FORPREP, the body, the
@@ -5557,7 +5870,7 @@ proof fn counted_passes(a: Gen, v1: Gen, v2: Gen, v3: Gen, p: Gen, q: Gen, w: Ge
     ensures exists |d: Snapshot| #[trigger] arrived(a, outside(a, w), x, code, c, d, o, clip(out, a.top), to),
     decreases n,
 {
-    reveal_with_fuel(iterate, 1);
+    reveal_with_fuel(iterate_in,1);
     let v = outside(a, w);
     let pc = v3.code.len() as int;
     let back = w.code.len() - 1;
@@ -5592,8 +5905,8 @@ proof fn counted_passes(a: Gen, v1: Gen, v2: Gen, v3: Gen, p: Gen, q: Gen, w: Ge
     }
     assert(halts(p, q, x, code, c, to));
     let act = block_meaning(body, p.scope);
-    assert(act(x, t) == block_run(body, p.scope, x, t));
-    let (oc, u) = block_run(body, p.scope, x, t).unwrap();
+    assert(act(x,t)==linear_block_run(body,p.scope,x,t));
+    let (oc,u)=linear_block_run(body,p.scope,x,t).unwrap();
     assert(ran(p, q, x, code, c, to, oc, u));
     let d = choose |d: Snapshot| #[trigger] arrived(p, q, x, code, c, d, oc, u, to);
     if !(oc is Normal) {
@@ -5812,7 +6125,7 @@ proof fn counted_entry(a: Gen, v1: Gen, v2: Gen, v3: Gen, p: Gen, q: Gen, w: Gen
             assert(e.0[a.top+1] == t.locals[a.top+1] && t.locals[a.top+1] == k);
             assert(e.0[a.top+2] == t.locals[a.top+2] && t.locals[a.top+2] == i);
             assert(counted_body(body)(p.scope, x, a.top, n, k->Int_0, t)
-                == iterate(body, p.scope, x, a.top, n, k->Int_0, t)) by { reveal_with_fuel(counted_body, 2); }
+                == iterate(body, p.scope, x, a.top, n, k->Int_0, t)) by { reveal(counted_body); }
             let (ol, u) = iterate(body, p.scope, x, a.top, n, k->Int_0, t).unwrap();
             assert(o == ol && out == clip(u, a.top));
             assert(halts(a, v, x, code, (e.0, e.1, e.2, a.code.len() as int), to));
