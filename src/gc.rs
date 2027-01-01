@@ -2868,6 +2868,142 @@ mod tests {
         assert_eq!(lua.tables[weak].len(), 2);
     }
 
+    // The lanes no script can set alone. Each plants a fresh table into one
+    // source, and the drop leaves the table to the next cycle. The c-host
+    // stacks are covered by c-host/debug_test.inc.
+    #[test]
+    fn every_root_lane_keeps_its_object_until_dropped() {
+        use super::Object;
+        type Step = fn(&mut Lua, usize);
+        let lanes: [(&str, Step, Step); 11] = [
+            (
+                "exported",
+                |lua, id| _ = lua.exported.insert(Object::Table(id)),
+                |lua, id| _ = lua.exported.remove(&Object::Table(id)),
+            ),
+            (
+                "values",
+                |lua, id| lua.roots.value(&Value::Table(id)),
+                |lua, _| lua.roots.restore(Default::default()),
+            ),
+            (
+                "varargs",
+                |lua, id| {
+                    let extra = std::rc::Rc::new(std::cell::RefCell::new(vec![Value::Table(id)]));
+                    lua.roots.extra(&extra)
+                },
+                |lua, _| lua.roots.restore(Default::default()),
+            ),
+            (
+                "cells",
+                |lua, id| {
+                    lua.roots
+                        .slot(&std::rc::Rc::new(std::cell::RefCell::new(Value::Table(id))))
+                },
+                |lua, _| lua.roots.restore(Default::default()),
+            ),
+            (
+                "pending error",
+                |lua, id| lua.pending_error = Some(Value::Table(id)),
+                |lua, _| lua.pending_error = None,
+            ),
+            (
+                "debug",
+                |lua, id| lua.debug_state.push(Value::Table(id)),
+                |lua, _| lua.debug_state.pop(),
+            ),
+            (
+                "primitives",
+                |lua, id| lua.primitive_metatables[0] = Some(id),
+                |lua, _| lua.primitive_metatables[0] = None,
+            ),
+            (
+                "streams",
+                |lua, id| {
+                    lua.exported.insert(Object::Table(lua.stdout_id));
+                    lua.stdout_id = id
+                },
+                |lua, _| lua.stdout_id = 0,
+            ),
+            (
+                "registry",
+                |lua, id| {
+                    lua.exported.insert(Object::Table(lua.registry));
+                    lua.registry = id
+                },
+                |lua, _| lua.registry = 0,
+            ),
+            (
+                "modules",
+                |lua, id| {
+                    lua.exported.insert(Object::Table(lua.modules[0]));
+                    lua.modules[0] = id
+                },
+                |lua, _| lua.modules[0] = 0,
+            ),
+            (
+                "deferred",
+                |lua, id| lua.finalizers.deferred.push(id),
+                |lua, _| lua.finalizers.deferred.clear(),
+            ),
+        ];
+        let globals: (&str, Step, Step) = (
+            "globals",
+            // _G is also in the registry and the module tables.
+            |lua, id| {
+                lua.set(0, Key::Int(1), Value::Table(id));
+                let empty = lua.alloc();
+                (lua.registry, lua.modules) = (empty, [empty; 3]);
+            },
+            |lua, _| lua.set(0, Key::Int(1), Value::Nil),
+        );
+        for (name, plant, forget) in lanes.into_iter().chain([globals]) {
+            let mut lua = Lua::new();
+            let id = lua.alloc();
+            plant(&mut lua, id);
+            lua.collect_live();
+            assert!(!lua.free_tables.contains(&id), "{name} lost");
+            forget(&mut lua, id);
+            lua.collect_live();
+            assert!(lua.free_tables.contains(&id), "{name} kept");
+        }
+        // The old set is a lane of minor cycles only.
+        let mut lua = Lua::new();
+        let id = lua.alloc();
+        lua.collector.mode = super::Mode::Generational;
+        lua.collector.old.insert(Object::Table(id));
+        for kept in [true, false] {
+            if !kept {
+                lua.collector.old.remove(&Object::Table(id));
+            }
+            lua.collector.major = false;
+            lua.mark_live(false);
+            lua.sweep(usize::MAX);
+            assert_eq!(!lua.free_tables.contains(&id), kept, "tenured");
+        }
+    }
+
+    // The test library's slots of a thread, which xmove fills.
+    #[test]
+    fn a_threads_api_slots_keep_their_object_until_moved_out() -> super::super::Result<()> {
+        let mut lua = Lua::new();
+        lua.enable_test_api()?;
+        lua.run(
+            br#"
+            local w=setmetatable({},{__mode="v"})
+            local co=coroutine.create(print)
+            local function plant() local o={} w[1]=o T.testC("xmove 0 2 1",co,o) end
+            plant()
+            collectgarbage() collectgarbage()
+            assert(w[1]~=nil,"slot lost")
+            T.testC("xmove 2 0 1",co)
+            collectgarbage() collectgarbage()
+            assert(w[1]==nil,"slot kept")
+        "#,
+        )?;
+        Ok(())
+    }
+
     #[test]
     fn large_free_lists_keep_only_unreachable_slots_and_preserve_reuse_order() {
         let mut lua = Lua::new();
