@@ -69,6 +69,7 @@ pub(crate) fn complete(r: &mut Frame, dest: Destination, value: Value) -> Result
 // current right edge of its shrinking run.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     ensures finished(old(vm).log@, *final(vm), *old(r), *final(r), operation, dest, pair, out),
+        *final(vm) == (Lua { log: final(vm).log, ..*old(vm) }),
         parked(out, *final(r)),
         out is Ok ==> kept(*old(r), *final(r)),
 ))]

@@ -950,6 +950,7 @@ impl Lua {
     { Error { blame: Blame::Metamethod(event), ..err } }
     fn prepare_binary(&mut self, op: &'static str, a: Value, b: Value) -> (out: Result<Operation>)
         ensures prepared_binary(binary_answers(*old(self)), op, a, b, out), logged(*old(self), *final(self), Ev::Binary(op, a, b)),
+            *final(self) == (Lua { log: final(self).log, ..*old(self) }),
     {
         self.record(Ghost(Ev::Binary(op, a, b)));
         match binary_route(self, op, &a, &b) {
@@ -1926,7 +1927,8 @@ spec fn run_ok(v: Lua, start: usize, end: usize) -> bool {
 
 spec fn concat_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, start: usize, end: usize,
                     out: Result<Option<Step>>) -> bool {
-    if end - start > 2 && v0.run is Err {
+    &&& v1 == (Lua { log: v1.log, ..v0 })
+    &&& if end - start > 2 && v0.run is Err {
         out == Err::<Option<Step>,Error>(v0.run->Err_0) && r1 == r0
     } else if end - start > 2 && v0.run->Ok_0 is Some {
         let (first, v) = v0.run->Ok_0->0;
@@ -2804,6 +2806,7 @@ spec fn step_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, name: Opcode, ins: Ins
 
 include!("fragments/dispatch_calls.rs");
 include!("fragments/dispatch_close.rs");
+include!("fragments/dispatch_concat.rs");
 include!("fragments/dispatch_witnesses.rs");
 
 fn main() {}

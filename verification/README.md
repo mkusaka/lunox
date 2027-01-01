@@ -1207,6 +1207,19 @@ Existing partial evidence in [dispatch.rs](dispatch.rs):
   Admission charge is an outgoing decision. Callee execution, recovery
   boundary selection, intervening handlers and closes, repayment and
   concrete frame/stack mapping are not proved by this composition.
+- `reduce_concat` starts with the installed window, consumes one supplied
+  answer per checked reduction, and relates the processed prefix to the
+  exact sequence of register and call effects. Successful reductions
+  shrink the window or yield the final value in A. A local or callee
+  failure, refusal, or yield without a later completion stops at that
+  edge, without consuming the remaining answers. An exhausted script
+  reports the still-pending window, not a successful result.
+  `example_concat` fetches CONCAT for three tables, reduces through two
+  selected `__concat` calls, and checks both the final string and the
+  second callee's original error. Skipping the saved smaller window
+  fails `concat_step` (342 verified / 1 failing function, 2 diagnostics);
+  treating a recovered error as an accepted result fails `can_reduce_next`
+  (342 verified / 1 error).
 - The binary fallback column names the step's local contract. `math_post`,
   `helper_selected`, `compare_post` and `concat_post` now use the running
   `binary_route`, `arithmetic_helper_operation` and `binary_fallback`.
@@ -1336,7 +1349,7 @@ Existing partial evidence in [dispatch.rs](dispatch.rs):
 | 50 BNOT | `register_step` | R | `unary_post` + E | integer classification, primitive result, metatable fields, callable check, blame |
 | 51 NOT | `register_step` | — | — | — |
 | 52 LEN | `register_step` | R | `unary_post` + E | primitive result, metatable fields, callable check, blame |
-| 53 CONCAT | `register_step`, `pending_concat_step` | K | `concat_post` + `concat_follow` | binary answers, primitive run, text charge, blame |
+| 53 CONCAT | `register_step`, `pending_concat_step`, `reduce_concat` | K | `concat_post` + `concat_follow` | binary answers, primitive run, text charge, blame |
 | 54 CLOSE | `register_step`, `normal_close_step` | D | `close_request` + `closer_follow` | Cells, ScopeSlot, Closing, closer answers |
 | 55 TBC | `register_step` | — | `step_post` + E | ScopeSlot, close registration answer |
 | 56 JMP | `register_step` | — | — | — |

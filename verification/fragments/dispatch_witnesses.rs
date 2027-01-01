@@ -36,6 +36,54 @@ fn example_word(op: Opcode, a: u8, b: u8, c: u8) -> (w: Word)
         tag: Some(op) })
 }
 
+// Three operands, two actual __concat requests. The second reply is
+// either the string result or the original error object.
+#[verifier::spinoff_prover]
+#[verifier::rlimit(30)]
+fn example_concat(vm: &mut Lua, errors: bool) {
+    let t = Value::Table(1);
+    let f = Value::Function(6);
+    let e = Error { blame: Blame::Raw, cause: 21, pc: 5 };
+    let word = example_word(Opcode::Concat, 0, 3, 0);
+    let mut r = example_frame(vec![t, t, t], vec![word]);
+    let installed = register_step(vm, &mut r);
+    assert(installed == Ok(None));
+    assert(r.concat == Some((0, 3)) && r.regs@ =~= seq![t, t, t]);
+    let mut frames = vec![r];
+    vm.unit = Ok(());
+    vm.methods = vec![(t, "__concat", f)];
+    vm.meta = vec![t];
+    let first = ConcatAnswer { run: Ok(None), primitive: Err(e), miss: Err(e),
+        callee: CalleeReply::Complete(Completion::Return(vec![t])) };
+    let second = ConcatAnswer { run: Ok(None), primitive: Err(e), miss: Err(e),
+        callee: CalleeReply::Complete(if errors { Completion::Err(e) } else { Completion::Return(vec![Value::Bytes(123)]) }) };
+    let mut replies = vec![second, first];
+    let ghost before = frames@;
+    let ghost vm0 = *vm;
+    let (out, Ghost(h)) = reduce_concat(vm, &mut frames, &mut replies, 0, 0);
+    proof {
+        reveal(reduction_effect);
+        reveal_strlit("..");
+        reveal_with_fuel(probe, 3);
+        assert(h.len() > 0);
+        let a = h[0];
+        assert(a.before == before);
+        assert(a.vm.methods == vm0.methods && a.vm.meta == vm0.meta && a.vm.unit == Ok(()));
+        assert(a.out.0 matches Some(Follow::Enter(ByteExit::TailCall(Value::Function(6), args), _)) && args@ == seq![t,t]);
+        assert(next_reduction(a.out) && a.after.last().concat == Some((0, 2)));
+        assert(h.len() == 2);
+        let b = h[1];
+        assert(b.vm.methods == vm0.methods && b.vm.meta == vm0.meta && b.vm.unit == Ok(()));
+        assert(b.out.0 matches Some(Follow::Enter(ByteExit::TailCall(Value::Function(6), args), _)) && args@ == seq![t,t]);
+        if errors {
+            assert(out is Interrupted);
+            assert(b.out.1 == CallEffect::Finished(CompletedCall::Recovery(e, None)));
+        } else {
+            assert(out == ConcatStop::Value(Value::Bytes(123)));
+        }
+    }
+}
+
 // A closure writes a captured cell reached through a joined binding.
 #[verifier::spinoff_prover]
 fn example_setupval(vm: &mut Lua, errors: bool) {
