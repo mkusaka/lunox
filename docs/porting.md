@@ -173,8 +173,8 @@ one temporary table there, where Lua shows the arguments and two tables.
 In the C host, a C function called from Lua code keeps its arguments
 reachable through the caller's registers until it returns, even after it
 removes them from its stack. Lua can collect them during the call.
-A traceback also omits Lua's `(...tail calls...)` line when a function
-is entered by a tail call, such as `return error(message)`.
+Tracebacks now render `(...tail calls...)` for a live or directly captured
+frame with the tail flag. Reconstructed failed frames do not retain that flag.
 The plain Cargo binary reports a write to a closed pipe and exits with
 status 1, where `lua.c` ends by SIGPIPE. The binary from
 `scripts/linux-dynamic.sh` follows `lua.c`. Both exit with status 1 when the
@@ -214,7 +214,10 @@ The C-locale reference prints `false` and
 `cannot open absent.lua: No such file or directory`. `file_chunk` passes
 through the workspace reader's diagnostic in the standalone build; the
 C-peer path constructs Lua's file diagnostic. This is separate from errors
-reported after opening a file.
+reported after opening a file. In the same workspace,
+`io.open('absent.lua', 'r')` gives `nil, 'no such file', 2` rather than
+Lua's `nil, 'absent.lua: No such file or directory', 2`. This is the
+library's filename/error formatting, not an `errno` difference.
 
 ## Reproduction and triage
 
@@ -499,6 +502,10 @@ print(xpcall(f, f))
 Lua prints `false` and `stack:1: stack overflow`; Lunox prints `false`
 and `error in error handling`. The heap dispatcher uses different
 stack/reserve accounting, including while a protected handler runs.
+`local ok,x = pcall(string.byte, ('x'):rep(1000000), 1, -1); print(ok,x)`
+prints `false, stack overflow (string slice too long)` in Lua and
+`true, 120` in Lunox: the result vector does not use Lua's shared stack
+budget.
 
 The C closures exposed by a wrapped coroutine and `string.gmatch` have
 other debug upvalue counts in the portable VM. For example,

@@ -104,6 +104,7 @@ union of the baseline and the separately profiled fixture comparisons.
 | `lstring.c` | 146/161 → 151/161 | 71/88 → 74/88 | Allocation failure, size limits, C userdata and fixed headers | None |
 | `lzio.c` | 28/35 → 28/35 | 12/16 → 12/16 | C-only fixed buffer cursor | None |
 | `lapi.c` | 575/628 → 588/628 | 280/384 → 319/384 | C API, allocation and entry invariants | Registry default fixed; memory-error and GC-step signals reported |
+| `lauxlib.c` | 465/541 → 475/541 | 189/241 → 205/241 | C API, allocation/stack limits and file/output policies | Tail marker fixed for flagged frames; file and stack errors reported |
 
 `llex-coverage.lua` compares the EOF errors inside `load` in both source
 and binary runs. `load('return "' .. string.char(92), '=lexer')` reported
@@ -387,6 +388,35 @@ an explicit nil environment is still respected. Remaining API counters:
 - 1289, 1302–1309, 1328, 1335–1340, 1375: positive close-stack indices,
   empty-count `lua_concat`, allocator access/replacement, and calling
   `getupvalue` on a non-function bypassing `ldblib`'s type check.
+
+`lauxlib-coverage.lua` compares traceback buffers and non-string module
+keys, argument and method errors, optional numbers, and successful or
+partial BOM reads. It reaches the tail marker through a suspended thread;
+Lunox now appends the marker for a frame already flagged as a tail call.
+The row includes file and buffer calls from `lapi`, `lstring` and `ldo`.
+The remaining auxiliary-library counters:
+
+- 174–175, 213, 445: the Lua argument checker has a current C frame;
+  the closing braces follow nonreturning error calls.
+- 258–260, 774–782, 835–856: failing OS I/O with a filename, failure
+  without `errno`, binary reopen failure and stream read failure.
+  The temp workspace's missing-file diagnostic differs; see
+  [porting.md](porting.md). The unnamed `EINVAL` path is compared.
+- 291–303: wait statuses and shell/process failures require host process
+  execution outside the deterministic workspace comparison.
+- 318, 702–738, 889–890, 1023, 1032, 1052–1058: extension registration,
+  reference lists, C string loading and substitution helpers are C API
+  or startup-only. Lua's `require` uses a different function.
+- 387–391: stack reservation failure. Lua's string slice reaches the
+  named diagnostic but Lunox does not charge the same stack slots (see
+  [porting.md](porting.md)); the null-message entry is C-only.
+- 419: length-returning default string callers pass nonnull defaults.
+- 492–494, 561–564, 1199: allocation refusal and output too large for
+  the buffer representation.
+- 768: file-reader EOF/stdio edge; the fixture reads exact and partial
+  buffer lengths with ordinary regular files and no injected stdio failure.
+- 1077–1083, 1209–1212: unprotected C API panic and incompatible linked
+  C types or versions. Neither is an ordinary script entry.
 
 ## Full baseline
 

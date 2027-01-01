@@ -210,6 +210,9 @@ impl Lua {
         } else {
             out.extend_from_slice(b"[C]: in ?");
         }
+        if debug.locals.get(index).is_some_and(|frame| frame.tail_call) {
+            out.extend_from_slice(b"\n\t(...tail calls...)");
+        }
     }
 }
 
