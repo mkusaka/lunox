@@ -164,7 +164,7 @@ pub(crate) fn multiple(
             #[cfg(verus_keep_ghost)]
             proof! {
                 grown(start, framed, g@);
-                assert forall |x: Ctx, s: Store| (#[trigger] eval_all(*expr, start.scope, x, s)).is_none() by {};
+                if count == 0 { open_args_emitted(start, framed, g@, base as int); }
             }
         }
         _ => return Ok(false),
@@ -310,7 +310,7 @@ pub(crate) fn list(g: &mut Generator<'_>, exprs: &[Expr], base: usize) -> Result
 // The callee in base and the arguments above it. Gives the B of the CALL.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires sane(old(g)@), old(g)@.top <= base <= 255,
-    ensures out.is_ok() ==> grows(old(g)@, final(g)@)
+    ensures out.is_ok() ==> grows(old(g)@, final(g)@) && base < final(g)@.stack
         && operands(old(g)@, final(g)@, *expr, base as int, out.unwrap() as int),
     decreases expr, 1int,
 ))]
@@ -439,7 +439,7 @@ pub(crate) fn emit_call(
 // count is the C of the CALL: the number of results plus one, or 0 for all.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires sane(old(g)@), old(g)@.top <= base <= 255,
-    ensures out.is_ok() ==> grows(old(g)@, final(g)@)
+    ensures out.is_ok() ==> grows(old(g)@, final(g)@) && base < final(g)@.stack
         && calls_with(old(g)@, final(g)@, *expr, base as int, 68, count as int, false),
     decreases expr, 2int,
 ))]

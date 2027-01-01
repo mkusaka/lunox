@@ -1170,7 +1170,7 @@ pub(crate) fn expression(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Res
         Expr::Vararg => {
             g.varargs(dest, 2)?;
             #[cfg(verus_keep_ghost)]
-            proof! { no_value(start, begin, g@, *expr, dest as int); }
+            proof! { fixed_arg(start, begin, g@, dest as int); }
             Ok(())
         }
         Expr::Paren(inner) => {
@@ -1191,7 +1191,11 @@ pub(crate) fn expression(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Res
             proof_decl! { let ghost read = g@; }
             g.emit_vararg_lookup(dest)?;
             #[cfg(verus_keep_ghost)]
-            proof! { grown(begin, read, g@); no_value(start, begin, g@, *expr, dest as int); }
+            proof! {
+                grown(start, begin, read);
+                assert(emits(start, read, **key, dest as int, dest as int, false));
+                hidden_lookup(start, read, g@, *expr, **table, **key, dest as int);
+            }
             Ok(())
         }
         Expr::Var(_) | Expr::Index(..) => {

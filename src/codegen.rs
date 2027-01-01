@@ -23,7 +23,7 @@ mod lowering;
 
 // The two mutually exclusive vararg storage kinds in Lua 5.5's lobject.h.
 const PF_VAHID: u8 = 1;
-const PF_VATAB: u8 = 2;
+pub(crate) const PF_VATAB: u8 = 2;
 
 pub(crate) type Result<T> = std::result::Result<T, String>;
 
@@ -368,11 +368,6 @@ impl Generator<'_> {
             proto: self.proto,
             children: self.children,
         }
-    }
-
-    // Index the hidden vararg table with the key in dest.
-    pub(crate) fn emit_vararg_lookup(&mut self, dest: usize) -> Result<()> {
-        self.emit(Op::Getvarg, dest, usize::from(self.proto.num_params), dest)
     }
 
     pub(crate) fn move_to_line(&mut self, line: u32) {
@@ -757,12 +752,6 @@ impl Generator<'_> {
     // Whether a word since `start` leaves something to close.
     pub(crate) fn closer_since(&self, start: usize) -> bool {
         has_closer(&self.proto.code[start..])
-    }
-
-    pub(crate) fn varargs(&mut self, dest: usize, count: usize) -> Result<()> {
-        let table = self.proto.flags == PF_VATAB;
-        let reg = usize::from(self.proto.num_params);
-        self.emit_k(Op::Vararg, dest, reg, count, table)
     }
 
     pub(crate) fn multiple(&mut self, expr: &Expr, base: usize, count: usize) -> Result<bool> {

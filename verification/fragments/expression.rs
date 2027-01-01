@@ -162,6 +162,13 @@ pub(crate) closed spec fn eval(e: Expr, g: Scope, x: Ctx, s: Store) -> Option<(V
         Expr::Int(i) => Some((Value::Int(i), s)),
         Expr::Bytes(b) => Some((text(x.l, b@), s)),
         Expr::Paren(inner) => eval(*inner, g, x, s),
+        Expr::Vararg => if hidden_args(g, x.l) { Some((first_result(x.l.args@), s)) } else { None },
+        Expr::Index(table, key) if hidden(*table, g) => if hidden_args(g, x.l) {
+            match eval(*key, g, x, s) {
+                Some((v, t)) if v is Int || v is Text => Some((super::variadic::indexed(&x.l, v), t)),
+                _ => None,
+            }
+        } else { None },
         Expr::Var(_) | Expr::Index(..) => match place_of(e, g, x, s) {
             Some((r, t)) => read_ref(x, r, t),
             None => None,
@@ -229,7 +236,9 @@ pub(crate) closed spec fn call_window(e: Expr, g: Scope, x: Ctx, s: Store) -> Op
 pub(crate) closed spec fn eval_all(e: Expr, g: Scope, x: Ctx, s: Store) -> Option<(Seq<Value>, Store)>
     decreases e, 2int,
 {
-    match call_window(e, g, x, s) {
+    if e is Vararg {
+        if hidden_args(g, x.l) && x.l.args.len() <= x.l.spill { Some((x.l.args@, s)) } else { None }
+    } else { match call_window(e, g, x, s) {
         Some((args, t)) => if super::super::calls::external(&x.l, args[0]) && super::super::capture::detached(&x.l, 0) {
             match all_answer(x.l, args, store_heap(t)) {
                 Some((vs, h)) => Some((vs, Store { outside: h.outside, log: h.log, id: h.id, ..t })),
@@ -237,7 +246,7 @@ pub(crate) closed spec fn eval_all(e: Expr, g: Scope, x: Ctx, s: Store) -> Optio
             }
         } else { None },
         None => None,
-    }
+    } }
 }
 
 // The value of a call: one request for one result, nil when the answer is
@@ -348,7 +357,11 @@ pub(crate) closed spec fn place_of(e: Expr, g: Scope, x: Ctx, s: Store) -> Optio
 
 // The scope seen by an expression. The parser rejects every use of the
 // hidden vararg table other than an index, which has its own opcode.
-pub(crate) struct Scope { locals: Seq<(String, usize)>, vararg: Option<Seq<char>>, fixed: int }
+pub(crate) struct Scope { locals: Seq<(String, usize)>, vararg: Option<Seq<char>>, fixed: int, flags: u8 }
+
+pub(crate) closed spec fn hidden_args(g: Scope, l: Layout) -> bool {
+    g.flags == 1 && l.hidden && l.fixed == g.fixed && l.fixed < l.regs.len() && l.args.len() <= i64::MAX
+}
 
 // Emission of these keys ends by moving the pending result to another
 // register, as luaK_indexed does. That edit has no theorem yet.
@@ -532,11 +545,11 @@ pub(crate) closed spec fn answered(l: Layout, a: Snapshot, code: Seq<u32>) -> Sn
     (regs + out.1.outside, out.1.log, out.1.id, a.3 + 1)
 }
 
-// The abstract register window includes space for the dynamic spill. A
-// bytecode register base is at most 255, so this bound works for any base.
+// The abstract window reserves a suffix beyond the highest emitted
+// static slot for dynamic results, independent of the producer's base.
 pub(crate) closed spec fn all_answer(l: Layout, args: Seq<Value>, h: Heap) -> Option<(Seq<Value>, Heap)> {
     match ask(Request::CallAll, args, h) {
-        Some(out) => if 255 + out.0.len() <= l.regs.len() { Some(out) } else { None },
+        Some(out) => if out.0.len() <= l.spill { Some(out) } else { None },
         None => None,
     }
 }
@@ -555,7 +568,13 @@ pub(crate) closed spec fn call_limit(l: Layout, d: Snapshot, code: Seq<u32>, top
 pub(crate) closed spec fn open_step(l: Layout, d: Snapshot, code: Seq<u32>, top: Option<int>) -> Option<(Snapshot, int)> {
     let w = code[d.3];
     let a = a_of(w);
-    if tag(w) != 68 || c_of(w) != 0 { None } else {
+    if tag(w) == 80 && c_of(w) == 0 && top.is_none() && w & 32768u32 == 0
+        && l.hidden && l.fixed < l.regs.len() <= d.0.len() && l.args.len() <= i64::MAX
+        && 0 < d.3 < code.len() && tag(code[0]) == 83 && a + l.args.len() <= l.regs.len() {
+        let end = a + l.args.len();
+        let cells = Seq::new(d.0.len(), |i: int| if a <= i < end { l.args@[i-a] } else { d.0[i] });
+        Some(((cells, d.1, d.2, d.3 + 1), end))
+    } else if tag(w) != 68 || c_of(w) != 0 { None } else {
         match call_limit(l, d, code, top) {
             Some(end) => match all_answer(l, d.0.subrange(a, end), heap(l, d)) {
                 Some((vs, h)) => {
@@ -964,7 +983,7 @@ pub(crate) closed spec fn world_step(l: Layout, a: Snapshot, code: Seq<u32>) -> 
     if let Some(out) = indexed_answer(l, a, code) { out }
     else if valid(&l, a.0, a.1, a.2, a.3, code) { transition(&l, a.0, a.1, a.2, a.3, code) }
     else if asks(l, a, code) { answered(l, a, code) }
-    else if tag(code[a.3]) == 68 { drained(l, a, code).unwrap() }
+    else if tag(code[a.3]) == 68 || tag(code[a.3]) == 80 { drained(l, a, code).unwrap() }
     else if tag(code[a.3]) == 53 { concat_answered(l, a, code) }
     else if 57 <= tag(code[a.3]) <= 65 { compare_answer(l, a, code).unwrap() }
     else { math_answered(l, a, code) }
@@ -1020,6 +1039,18 @@ proof fn once(l: Layout, code: Seq<u32>, a: Snapshot)
     assert(world_trace(l, a, code, 1) == Some(b));
 }
 
+proof fn unanswered_drain(l: Layout, a: Snapshot, code: Seq<u32>, top: Option<int>, fuel: nat)
+    requires forall |r: Request, o: Seq<Value>, h: Heap| (#[trigger] world(r, o, h)).is_none(),
+    ensures drain_calls(l, a, code, top, fuel).is_none(),
+    decreases fuel,
+{
+    if fuel > 0 {
+        if let Some((next, hi)) = open_step(l, a, code, top) {
+            unanswered_drain(l, next, code, Some(hi), (fuel - 1) as nat);
+        }
+    }
+}
+
 // With a world that never answers, this is the mixed trace itself.
 proof fn unanswered(l: Layout, a: Snapshot, code: Seq<u32>, n: nat)
     requires forall |r: Request, o: Seq<Value>, h: Heap| (#[trigger] world(r, o, h)).is_none(),
@@ -1033,8 +1064,7 @@ proof fn unanswered(l: Layout, a: Snapshot, code: Seq<u32>, n: nat)
     assert(concat_answer(l, a, code).is_none());
     assert(compare_answer(l, a, code).is_none());
     assert(indexed_answer(l, a, code).is_none());
-    assert(open_step(l, a, code, None).is_none());
-    assert(drained(l, a, code).is_none());
+    unanswered_drain(l, a, code, None, (code.len() - a.3) as nat);
     if n > 0 && valid(&l, a.0, a.1, a.2, a.3, code) {
         unanswered(l, transition(&l, a.0, a.1, a.2, a.3, code), code, (n - 1) as nat);
     }
@@ -1080,8 +1110,8 @@ proof fn answer_open(l: Layout, first: Snapshot, code: Seq<u32>, n: nat, last: S
 {
     assert(open_step(l, first, code, None).is_some());
     let w = code[first.3];
-    assert(tag(w) == 68 && c_of(w) == 0 && b_of(w) > 0);
-    super::super::calls::unmodelled(&l, first.0, w);
+    assert(c_of(w) == 0 && (tag(w) == 80 || tag(w) == 68 && b_of(w) > 0));
+    if tag(w) == 68 { super::super::calls::unmodelled(&l, first.0, w); }
     assert(!super::super::numeric::supported(w)) by { reveal(super::super::numeric::supported); }
     assert(!valid(&l, first.0, first.1, first.2, first.3, code));
     open_run_position(l, first, code, None, n);
@@ -1176,7 +1206,7 @@ pub(crate) closed spec fn serves(x: Ctx, g: Gen) -> bool {
     &&& g.constants.len() <= x.l.constants.len()
     &&& forall |i: int| 0 <= i < g.constants.len() ==>
         #[trigger] g.constants[i] is Float || x.l.constants@[i] == constant_value(g.constants[i], x.l)
-    &&& g.stack <= x.l.regs.len() <= 255
+    &&& g.stack + x.l.spill <= x.l.regs.len() <= 255
     &&& forall |i: int| 0 <= i < x.l.regs.len() ==> #[trigger] x.l.regs@[i] == i
 }
 
@@ -1185,6 +1215,7 @@ pub(crate) closed spec fn serves(x: Ctx, g: Gen) -> bool {
 pub(crate) closed spec fn starts(start: int, g: Gen, x: Ctx, code: Seq<u32>, c: Snapshot) -> bool {
     &&& serves(x, g)
     &&& g.code.len() < code.len()
+    &&& (x.l.hidden ==> tag(code[0]) == 83)
     &&& forall |i: int| start <= i < g.code.len() ==> #[trigger] code[i] == g.code[i]
     &&& c.3 == start
     &&& g.top <= x.l.regs.len() <= c.0.len()
@@ -1656,6 +1687,67 @@ proof fn same(a: Gen)
 
 pub(crate) closed spec fn emits(a: Gen, b: Gen, e: Expr, r: int, lo: int, direct: bool) -> bool {
     yields(a.code.len() as int, b, meaning(e, a.scope), r, lo, direct)
+}
+
+proof fn fixed_arg(a: Gen, m: Gen, b: Gen, dest: int)
+    requires grows(a, m), a.code == m.code, 0 <= dest < m.stack,
+        emitted(m, b, 80, dest, m.scope.fixed, 2, m.scope.flags == 2),
+    ensures grows(a, b), emits(a, b, Expr::Vararg, dest, dest, false),
+{
+    grown(a, m, b);
+    let start = a.code.len() as int;
+    assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(start, b, x, code, c)
+        && eval(Expr::Vararg, a.scope, x, store(b, x, c)).is_some() implies
+        exists |d: Snapshot| #[trigger] lands(b, x, code, c, eval(Expr::Vararg, a.scope, x, store(b, x, c)).unwrap(),
+            d, dest, dest, false) by {
+        let w = code[c.3];
+        let v = first_result(x.l.args@);
+        assert(hidden_args(a.scope, x.l));
+        assert(word(w, 80, dest, m.scope.fixed, 2, false) && c.3 > 0);
+        assert(0 <= dest < x.l.regs.len() <= c.0.len());
+        assert(x.l.hidden && tag(code[0]) == 83 && x.l.fixed < x.l.regs.len());
+        assert(c.3 < code.len() && x.l.args.len() <= i64::MAX);
+        assert(w & (1u32 << 15) == 0) by (bit_vector) requires w & 32768u32 == 0;
+        assert(super::variadic::valid(&x.l, c.0, w, c.3, code));
+        assert(valid(&x.l, c.0, c.1, c.2, c.3, code));
+        assert(super::variadic::padded(x.l.args@, 0) == v);
+        super::variadic::one_value(&x.l, c.0, w);
+        once(x.l, code, c);
+        landed(b, x, code, c, start, dest, v);
+        let d: Snapshot = (c.0.update(dest, v), c.1, c.2, b.code.len() as int);
+        let out = eval(Expr::Vararg, a.scope, x, store(b, x, c)).unwrap();
+        assert(out == (v, store(b, x, c)));
+        assert(lands(b, x, code, c, out, d, dest, dest, false));
+    }
+}
+
+proof fn hidden_lookup(a: Gen, m: Gen, b: Gen, e: Expr, table: Expr, key: Expr, dest: int)
+    requires grows(a, m), hidden(table, a.scope), a.top <= dest < m.stack,
+        e matches Expr::Index(t, k) && *t == table && *k == key,
+        emits(a, m, key, dest, dest, false), emitted(m, b, 81, dest, m.scope.fixed, dest, false),
+    ensures grows(a, b), emits(a, b, e, dest, dest, false),
+{
+    grown(a, m, b);
+    let start = a.code.len() as int;
+    assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(start, b, x, code, c)
+        && eval(e, a.scope, x, store(b, x, c)).is_some() implies
+        exists |f: Snapshot| #[trigger] lands(b, x, code, c, eval(e, a.scope, x, store(b, x, c)).unwrap(),
+            f, dest, dest, false) by {
+        earlier(start, m, b, x, code, c);
+        let out = eval(key, a.scope, x, store(m, x, c)).unwrap();
+        let d = choose |d: Snapshot| #[trigger] lands(m, x, code, c, out, d, dest, dest, false);
+        let w = code[d.3];
+        let v = super::variadic::indexed(&x.l, out.0);
+        assert(word(w, 81, dest, m.scope.fixed, dest, false) && d.3 > 0);
+        assert(valid(&x.l, d.0, d.1, d.2, d.3, code));
+        super::variadic::indexed_value(&x.l, d.0, w);
+        once(x.l, code, d);
+        primitive_completed(x, code, d, v, out.1, dest, b.code.len() as int);
+        let f = land_action(m, b, x, code, c, d, out, (v, out.1), dest, dest, dest);
+        let result = eval(e, a.scope, x, store(b, x, c)).unwrap();
+        assert(result == (v, out.1));
+        assert(lands(b, x, code, c, result, f, dest, dest, false));
+    }
 }
 
 pub(crate) closed spec fn constant(k: Constant) -> M { |x: Ctx, s: Store| Some((constant_value(k, x.l), s)) }
@@ -3285,6 +3377,7 @@ proof fn eval_locals(e: Expr, g: Scope, x: Ctx, s: Store)
             assert(place_of(e, g, x, s).is_some() ==> place_of(e, g, x, s).unwrap().1.locals == s.locals);
         },
         Expr::Index(table, key) => {
+            if hidden(*table, g) { eval_locals(*key, g, x, s); }
             eval_locals(*table, g, x, s);
             if let Some((_, t)) = eval(*table, g, x, s) { eval_locals(*key, g, x, t); }
             assert(place_of(e, g, x, s).is_some() ==> place_of(e, g, x, s).unwrap().1.locals == s.locals);
@@ -3730,7 +3823,8 @@ proof fn load_place(g: Gen, x: Ctx, code: Seq<u32>, d: Snapshot, p: Place, r: Re
 
 proof fn loaded_place(a: Gen, begin: Gen, located: Gen, b: Gen, e: Expr, p: Place, dest: int)
     requires
-        grows(a, begin), a.code == begin.code, grows(begin, located), e is Var || e is Index,
+        grows(a, begin), a.code == begin.code, grows(begin, located),
+        e is Var || (e matches Expr::Index(table, _) && !hidden(*table, a.scope)),
         locates(begin.code.len() as int, located, target(e, a.scope), p, dest),
         pushed(located, b, b.code.last()), loads(b.code.last(), p, dest), 0 <= dest < b.stack, a.top <= dest,
     ensures grows(a, b), emits(a, b, e, dest, dest, false),
@@ -4044,15 +4138,14 @@ proof fn literal_constant(e: Expr, k: Constant)
 proof fn no_value(a: Gen, begin: Gen, b: Gen, e: Expr, dest: int)
     requires
         grows(a, begin), a.code == begin.code, grows(begin, b), dest <= 255, match e {
-            Expr::Vararg | Expr::Table(_) | Expr::Function(..) => true,
-            Expr::Index(table, _) => hidden(*table, a.scope),
+            Expr::Table(_) | Expr::Function(..) => true,
             _ => false,
         },
     ensures grows(a, b), emits(a, b, e, dest, dest, false),
 {
     grown(a, begin, b);
     assert forall |g: Scope, x: Ctx, s: Store| (#[trigger] eval(e, g, x, s)).is_none() || g != a.scope by {
-        if e is Index && g == a.scope { assert(place_of(e, g, x, s).is_none()); }
+
     }
     outside(a, b, e, dest);
 }
@@ -4216,7 +4309,7 @@ impl View for Generator<'_> {
             scope: Scope {
                 locals: self.locals@,
                 vararg: match self.indexed_vararg { Some(name) => Some(name@), None => None },
-                fixed: self.proto.num_params as int,
+                fixed: self.proto.num_params as int, flags: self.proto.flags,
             },
             top: self.top as int, stack: self.proto.max_stack as int, exits: self.exits@,
         }

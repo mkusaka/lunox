@@ -25,7 +25,7 @@ pub(super) open spec fn valid(l:&Layout, cells:Seq<Value>, w:u32, pc:int, code:S
     }
 }
 
-spec fn indexed(l:&Layout,key:Value) -> Value {
+pub(super) closed spec fn indexed(l:&Layout,key:Value) -> Value {
     match key {
         Value::Int(k) if 1 <= k <= l.args.len() => l.args@[k-1],
         Value::Text(id,1) if id == l.n_token => Value::Int(l.args.len() as i64),
@@ -33,7 +33,7 @@ spec fn indexed(l:&Layout,key:Value) -> Value {
     }
 }
 
-spec fn padded(args:Seq<Value>,i:int) -> Value {
+pub(super) open spec fn padded(args:Seq<Value>,i:int) -> Value {
     if 0 <= i < args.len() { args[i] } else { Value::Nil }
 }
 
@@ -47,6 +47,19 @@ pub(super) closed spec fn writes(l:&Layout, cells:Seq<Value>, w:u32) -> Seq<Valu
         81 => cells.update(a,indexed(l,cells[c])),
         _ => cells,
     }
+}
+
+pub(super) proof fn one_value(l:&Layout, cells:Seq<Value>, w:u32)
+    requires tag(w) == 80, c_of(w) == 2, a_of(w) < cells.len(),
+    ensures writes(l,cells,w) == cells.update(a_of(w),padded(l.args@,0)),
+{
+    assert(writes(l,cells,w) =~= cells.update(a_of(w),padded(l.args@,0)));
+}
+
+pub(super) proof fn indexed_value(l:&Layout, cells:Seq<Value>, w:u32)
+    requires tag(w) == 81,
+    ensures writes(l,cells,w) == cells.update(a_of(w),indexed(l,cells[c_of(w)])),
+{
 }
 
 fn read(l:&Layout,key:Value) -> (out:Value)

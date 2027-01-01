@@ -7,7 +7,7 @@ use super::*;
 #[cfg(not(verus_keep_ghost))]
 use crate::{
     chunk::Constant,
-    codegen::{Generator, Literal, Result, failure, small_float},
+    codegen::{Generator, Literal, PF_VATAB, Result, failure, small_float},
     compiler::Expr,
     kernels::{
         branch::{boolean_words, jump_word},
@@ -54,6 +54,8 @@ const _: () = assert!(
         && Op::Jmp as u8 == 56
         && Op::Test as u8 == 66
         && Op::Testset as u8 == 67
+        && Op::Vararg as u8 == 80
+        && Op::Getvarg as u8 == 81
 );
 
 // Pools up to this size are searched, larger ones use a hash index.
@@ -345,6 +347,27 @@ impl Generator<'_> {
     ))]
     pub(crate) fn local(&self, name: &str) -> Option<usize> {
         local_slot(&self.locals, name)
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(out =>
+        requires sane(old(self)@),
+        ensures out.is_ok() ==> emitted(old(self)@, final(self)@, 80, dest as int,
+            old(self).proto.num_params as int, count as int, old(self).proto.flags == 2),
+    ))]
+    pub(crate) fn varargs(&mut self, dest: usize, count: usize) -> Result<()> {
+        let table = self.proto.flags == PF_VATAB;
+        let reg = usize::from(self.proto.num_params);
+        self.emit_k(Op::Vararg, dest, reg, count, table)
+    }
+
+    // Index the hidden vararg table with the key in dest.
+    #[cfg_attr(verus_keep_ghost, verus_spec(out =>
+        requires sane(old(self)@),
+        ensures out.is_ok() ==> emitted(old(self)@, final(self)@, 81, dest as int,
+            old(self).proto.num_params as int, dest as int, false),
+    ))]
+    pub(crate) fn emit_vararg_lookup(&mut self, dest: usize) -> Result<()> {
+        self.emit(Op::Getvarg, dest, usize::from(self.proto.num_params), dest)
     }
 
     // The parser rejects every use of the hidden vararg table but an index.

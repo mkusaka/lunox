@@ -2525,15 +2525,14 @@ binary arithmetic with register, immediate and constant operands,
 comparisons, `and`, `or` and flattened operator chains.
 
 A source evaluation that is undefined proves nothing about the emitted
-code beyond an unchanged prefix. The source semantics is undefined for
-floats, metamethods, errors, varargs, constructors, closures and the
-hidden vararg table. It is also undefined for a key whose
-result `retarget` moves after a captured table was loaded, or for a calling
-key on an unparenthesized captured receiver.
+code beyond an unchanged prefix. This includes general floats, errors,
+constructors and closures, and a key whose result `retarget` moves after
+loading a captured table. A calling key on a captured receiver needs the
+receiver to stay stable across its effects.
 
 A fixed-argument call or method call obtains its callee and arguments in
-order, then requests one result. A method looks up the method through a
-raw table and passes the evaluated receiver as the first argument. Both
+order, then requests one result. A method looks up the method before
+its arguments and passes the evaluated receiver as the first argument. Both
 the source and the trace use the same uninterpreted `world` for callees
 outside the fixed-call model. This is a model of dispatch, not a proof of
 the runtime callee. A request must be answered without changing the number
@@ -2545,10 +2544,20 @@ An unparenthesized final call or method call can request all results.
 `open_lands` records where the contiguous producer/consumer run begins
 and its dynamic top; `answer_open` consumes that top at CALL B=0, including
 when there are no results or a nil hole. `multiple`, `list` and
-`call_operands` are the shared lowering functions. The model reserves room
-for the returned values after any byte-sized base, and does not model
-physical spill allocation or hooks between the words. A VARARG producer
-is not yet connected to this trace.
+`call_operands` are the shared lowering functions. The abstract register
+window reserves a suffix after the static stack for dynamic results. This
+allows nonempty replies without modeling physical spill allocation or
+hooks between the words. `fixed_arg`, `open_args_emitted` and
+`hidden_lookup` connect single and open positional VARARG and integer or
+string GETVARG keys in an already prepared hidden-argument frame. The
+`n` key needs the canonical token; expanding a mutable packed `...name`
+table is outside the model.
+
+`return_executes` reads fixed results, open results, or the answer to
+TAILCALL at the terminal word. `Returned` propagates through statement
+lists, blocks, branches, while, repeat and numeric for. The model works
+in logical register coordinates and stops before return cleanup; it
+neither verifies frame reuse nor executes pending close handlers.
 
 For both binary `..` and the `Concat` list, the shared lowerer computes
 parts left to right, then one CONCAT reduces the register window from

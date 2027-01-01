@@ -1241,7 +1241,8 @@ proof fn lowered(a: Gen, b: Gen, e: Expr, dest: int)
 
 proof fn kept_local(a: Gen, b: Gen, e: Expr, dest: int)
     requires
-        grows(a, b), 0 <= dest < a.top, e is Var || e is Index, dest <= usize::MAX,
+        grows(a, b), 0 <= dest < a.top, e is Var || (e matches Expr::Index(table, _) && !hidden(*table, a.scope)),
+        dest <= usize::MAX,
         locates(a.code.len() as int, b, target(e, a.scope), Place::Local(dest as usize), a.top),
     ensures emits(a, b, e, dest, a.top, true),
 {
@@ -1263,7 +1264,8 @@ proof fn kept_local(a: Gen, b: Gen, e: Expr, dest: int)
 #[verifier::rlimit(60)]
 proof fn loaded_local(a: Gen, located: Gen, b: Gen, e: Expr, p: Place, dest: int)
     requires
-        grows(a, located), 0 <= dest < a.top, a.top <= b.stack, e is Var || e is Index,
+        grows(a, located), 0 <= dest < a.top, a.top <= b.stack,
+        e is Var || (e matches Expr::Index(table, _) && !hidden(*table, a.scope)),
         locates(a.code.len() as int, located, target(e, a.scope), p, a.top),
         pushed(located, b, b.code.last()), loads(b.code.last(), p, dest),
     ensures grows(a, b), emits(a, b, e, dest, a.top, true),
@@ -1336,7 +1338,7 @@ pub(crate) closed spec fn declaration(names: Seq<String>, values: Seq<Expr>, g: 
 pub(crate) closed spec fn scoped(a: Gen, b: Gen, names: Seq<String>) -> bool {
     let n = a.scope.locals.len();
     &&& sane(b) && b.top == a.top + names.len() && b.outer == a.outer
-    &&& b.scope.vararg == a.scope.vararg && b.scope.fixed == a.scope.fixed
+    &&& b.scope.vararg == a.scope.vararg && b.scope.fixed == a.scope.fixed && b.scope.flags == a.scope.flags
     &&& b.scope.locals.len() == n + names.len() && prefix(a.scope.locals, b.scope.locals)
     &&& forall |i: int| 0 <= i < names.len() ==> b.scope.locals[n + i].0 == #[trigger] names[i]
         && b.scope.locals[n + i].1 == a.top + i
@@ -1641,6 +1643,35 @@ pub(crate) closed spec fn open_yields(start: int, b: Gen, m: ValuesMeaning, base
             Some(out) => exists |first: Snapshot, d: Snapshot, n: nat| #[trigger] open_lands(b, x, code, c, first, d, n, out, base),
             None => true,
         }
+}
+
+proof fn open_args_emitted(a: Gen, m: Gen, b: Gen, base: int)
+    requires grows(a, m), a.code == m.code, a.top <= base < m.stack,
+        emitted(m, b, 80, base, m.scope.fixed, 0, m.scope.flags == 2),
+    ensures grows(a, b), open_yields(a.code.len() as int, b, |x: Ctx, s: Store| eval_all(Expr::Vararg, a.scope, x, s), base),
+{
+    grown(a, m, b);
+    let start = a.code.len() as int;
+    let meaning = |x: Ctx, s: Store| eval_all(Expr::Vararg, a.scope, x, s);
+    assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(start, b, x, code, c)
+        && meaning(x, store(b, x, c)).is_some() implies
+        exists |p: Snapshot, d: Snapshot, n: nat| #[trigger] open_lands(b, x, code, c, p, d, n,
+            meaning(x, store(b, x, c)).unwrap(), base) by {
+        let w = code[c.3];
+        let (vs, s) = meaning(x, store(b, x, c)).unwrap();
+        let hi = base + vs.len();
+        assert(word(w, 80, base, m.scope.fixed, 0, false) && c.3 > 0);
+        assert(hi <= x.l.regs.len());
+        assert(open_step(x.l, c, code, None).is_some());
+        let (d, end) = open_step(x.l, c, code, None).unwrap();
+        assert(end == hi);
+        open_run_extend(x.l, c, code, None, 0, c, None, d, hi);
+        stay(x.l, code, c);
+        assert(d.0.subrange(base, hi) =~= vs);
+        assert(d.0.skip(x.l.regs.len() as int) =~= s.outside);
+        assert(d.0.take(b.top) =~= c.0.take(b.top));
+        assert(open_lands(b, x, code, c, c, d, 1, (vs, s), base));
+    }
 }
 
 pub(crate) closed spec fn closed_values(start: int, b: Gen, m: ValuesMeaning, base: int) -> bool {
@@ -2704,7 +2735,7 @@ proof fn finish_call(a: Gen, m: Gen, b: Gen, expr: Expr, base: int, argc: int, c
 }
 
 proof fn open_call_emitted(a: Gen, b: Gen, expr: Expr, base: int)
-    requires a.top <= base, calls_with(a, b, expr, base, 68, 0, false),
+    requires a.top <= base < b.stack, expr is Call || expr is Method, calls_with(a, b, expr, base, 68, 0, false),
     ensures open_yields(a.code.len() as int, b, |x: Ctx, s: Store| eval_all(expr, a.scope, x, s), base),
 {
     let start = a.code.len() as int;
@@ -3298,6 +3329,7 @@ proof fn one_nil(m: Gen, b: Gen, act: Steps, x: Ctx, code: Seq<u32>, c: Snapshot
     requires
         sane(b), b.code == m.code.push(b.code.last()), tag(b.code.last()) == 8, steps(m, b, act), b.exits == m.exits,
         serves(x, b), c.3 == m.code.len(), b.top <= x.l.regs.len() <= c.0.len(), m.top <= b.top,
+        c.3 <= code.len(), x.l.hidden ==> 0 < c.3 && tag(code[0]) == 83,
         forall |i: int| 0 <= i < x.l.up.len() ==> x.l.regs.len() <= #[trigger] x.l.up@[i] < c.0.len(),
         forall |i: int, j: int| 0 <= i < j < x.l.up.len() ==> #[trigger] x.l.up@[i] != #[trigger] x.l.up@[j],
         super::super::capture::detached(&x.l, m.top),
@@ -3311,9 +3343,10 @@ proof fn one_nil(m: Gen, b: Gen, act: Steps, x: Ctx, code: Seq<u32>, c: Snapshot
 {
     let w = b.code.last();
     let at = m.code.len() as int;
-    let probe = m.code.push(w).push(self_jump());
+    let probe = code.take(at).push(w).push(self_jump());
     assert(probe[at] == w && probe[at + 1] == self_jump());
     assert(begins(at, b, x, probe, c)) by {
+        if x.l.hidden { assert(probe[0] == code[0]); }
         assert forall |i: int| at <= i < b.code.len() implies #[trigger] probe[i] == b.code[i] by {
             assert(i == at);
         }
@@ -3357,6 +3390,7 @@ proof fn fused_nil(m: Gen, g: Gen, h: Gen, f: Gen, first: Steps, second: spec_fn
         served(x, g, f);
         served(x, h, f);
         let (scope, o, t) = first(x, store(m, x, c)).unwrap();
+        assert(at > 0 || !x.l.hidden) by { assert(code[at] == f.code[at]); }
         one_nil(m, g, first, x, code, c);
         let d: Snapshot = (nil_filled(c.0, v), c.1, c.2, at + 1);
         super::super::capture::detached_above(&x.l, m.top, g.top);
@@ -3511,7 +3545,7 @@ pub(crate) closed spec fn entered(a: Gen, b: Gen) -> bool {
     &&& forall |i: int| 0 <= i < a.code.len() ==> #[trigger] b.code[i] == a.code[i]
     &&& prefix(a.constants, b.constants) && prefix(a.captured, b.captured)
     &&& prefix(a.scope.locals, b.scope.locals)
-    &&& a.scope.vararg == b.scope.vararg && a.scope.fixed == b.scope.fixed
+    &&& a.scope.vararg == b.scope.vararg && a.scope.fixed == b.scope.fixed && a.scope.flags == b.scope.flags
     &&& prefix(a.exits, b.exits)
     &&& forall |j: int| a.exits.len() <= j < b.exits.len() ==> a.code.len() <= #[trigger] b.exits[j] < b.code.len()
 }
@@ -4519,6 +4553,8 @@ proof fn repeat_tested(a: Gen, h: Gen, r: Gen, w: Gen, test: Expr, x: Ctx, code:
     again
 }
 
+#[verifier::spinoff_prover]
+#[verifier::rlimit(100)]
 proof fn repeat_iterations(a: Gen, h: Gen, r: Gen, w: Gen, test: Expr, body: Block, n: nat, x: Ctx,
                            code: Seq<u32>, c: Snapshot, o: Outcome, out: Store, to: int)
     requires
