@@ -331,8 +331,10 @@ proof fn generic_passes(a: Gen, p: Gen, q: Gen, w: Gen, names: Seq<String>, body
     let count = names.len() as int;
     let round = iterable(body, p.scope, x);
     let s = store(a, x, c);
-    let (o, t) = advance(round, x, s, f, state, close, ctrl, count, n).unwrap();
+    let run = advance(round, x, s, f, state, close, ctrl, count, n);
+    let (o, t) = run.unwrap();
     let (reply, h) = iterator_round(round, x, s, f, state, close, ctrl, count, n);
+    assert(n > 0 && s.locals.len() == base);
     let slots = padded(reply, count);
     assert(heap(x.l, c) == store_heap(s));
     let d = iterator_fetch(a, p, q, w, names, body, x, code, origin, c, to, reply, h);
@@ -350,8 +352,15 @@ proof fn generic_passes(a: Gen, p: Gen, q: Gen, w: Gen, names: Seq<String>, body
     let next = iterator_body_result(a, p, q, w, names, body, x, code, origin, d, to, bo, v);
     if bo is Normal {
         join(x.l, code, c, d, next);
-        generic_passes(a, p, q, w, names, body, x, code, origin, next, to, (n - 1) as nat,
-            v.locals[base], v.locals[base+1], v.locals[base+2], v.locals[base+3]);
+        let nf = v.locals[base];
+        let ns = v.locals[base+1];
+        let nc = v.locals[base+2];
+        let ni = v.locals[base+3];
+        assert(base + 3 < p.top && next.0.take(p.top) == v.locals);
+        assert(next.0[base] == nf && next.0[base+1] == ns && next.0[base+2] == nc && next.0[base+3] == ni);
+        assert(store(a, x, next) == clip(v, base));
+        assert(advance(round, x, store(a, x, next), nf, ns, nc, ni, count, (n-1) as nat) == run);
+        generic_passes(a, p, q, w, names, body, x, code, origin, next, to, (n - 1) as nat, nf, ns, nc, ni);
         let end = choose |end: Snapshot| #[trigger] arrived(a, w, x, code, next, end, o, t, to);
         prepend_arrival(a, w, x, code, c, next, end, o, t, to);
     } else {
