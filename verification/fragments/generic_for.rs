@@ -28,7 +28,8 @@ pub(super) closed spec fn advance(round: spec_fn(Store) -> Run, x: Ctx, s: Store
                             let inner = clip(v, s.locals.len() as int);
                             if o is Normal {
                                 let b = s.locals.len() as int;
-                                advance(round, x, inner, v.locals[b], v.locals[b+1], v.locals[b+2], v.locals[b+3], count, (fuel - 1) as nat)
+                                if close_pending(v.log,b+3) { None }
+                                else { advance(round, x, inner, v.locals[b], v.locals[b+1], v.locals[b+2], v.locals[b+3], count, (fuel - 1) as nat) }
                             } else { Some((o, inner)) }
                         },
                     }
@@ -75,10 +76,7 @@ closed spec fn generic_fuel(names: Seq<String>, vals: Seq<Expr>, round: Iterator
 
 pub(super) closed spec fn generic_done(names: Seq<String>, vals: Seq<Expr>, round: IteratorBody, g: Scope, x: Ctx, s: Store) -> Run {
     match generic_fuel(names, vals, round, g, x, s) {
-        Some(n) => match generic_at(names, vals, round, g, n, x, s) {
-            Some((o, t)) => Some((loop_outcome(o), t)),
-            None => None,
-        },
+        Some(n) => legacy_loop_exit(s,generic_at(names,vals,round,g,n,x,s)),
         None => None,
     }
 }
@@ -113,7 +111,7 @@ proof fn iterator_round(round: spec_fn(Store) -> Run, x: Ctx, s: Store, f: Value
                 let (o, v) = round(u).unwrap();
                 let clipped = clip(v, base);
                 if o is Normal {
-                    out == advance(round, x, clipped, v.locals[base], v.locals[base+1], v.locals[base+2],
+                    !close_pending(v.log,base+3) && out == advance(round, x, clipped, v.locals[base], v.locals[base+1], v.locals[base+2],
                         v.locals[base+3], count, (n-1) as nat)
                 } else { out == Some((o, clipped)) }
             }
@@ -227,6 +225,7 @@ proof fn iterator_body_result(a: Gen, p: Gen, q: Gen, w: Gen, names: Seq<String>
         super::super::super::capture::detached(&x.l, a.top),
         d.0.len() == origin.0.len() && d.3 == p.code.len(),
         block_meaning(body, p.scope)(x, store(p, x, d)) == Some((o, v)),
+        o is Normal ==> !close_pending(v.log,a.top+3),
     ensures if o is Normal {
         reaches(x.l, code, d, end) && end.0.len() == d.0.len() && end.3 == w.code.len()-2
             && end.0.take(p.top) == v.locals && store(a, x, end) == clip(v, a.top)
