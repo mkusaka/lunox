@@ -1021,13 +1021,11 @@ impl Lua {
 
     pub(super) fn run_register_main(&mut self, function: ByteFn, args: Values) -> Result<Values> {
         let previous_slot = self.debug_state.stack_func;
-        let previous_trace = if self.command_diagnostics {
+        let had_trace = self.debug_state.failed.is_some();
+        if self.command_diagnostics {
             // Standalone Lua calls the chunk above pmain's arguments and message handler.
             self.debug_state.stack_func = 5;
-            self.debug_state.failed.replace(Vec::new())
-        } else {
-            None
-        };
+        }
         let function = Rc::new(function);
         let main = self.alloc_function();
         self.byte_functions.insert(main, function.clone());
@@ -1053,8 +1051,8 @@ impl Lua {
             }
             error
         });
-        if self.command_diagnostics {
-            self.debug_state.failed = previous_trace;
+        if !had_trace {
+            self.debug_state.failed = None;
         }
         self.debug_state.stack_func = previous_slot;
         self.debug_state.stack_error_top = None;
@@ -1124,6 +1122,9 @@ impl Lua {
             "error in error handling".into()
         } else {
             self.debug_state.stack_error_top = Some(top);
+            if self.command_reader() && self.debug_state.failed.is_none() {
+                self.debug_state.failed = Some(Vec::new());
+            }
             super::coroutine::STACK_OVERFLOW.into()
         }
     }
