@@ -457,6 +457,141 @@ static void c_parser_child_caches(void) {
     }
 }
 
+typedef struct {
+    char source[192];
+    void *lexer, *garbage;
+    size_t length, capacity, released;
+    int reads, live, growths, attempts, refusals, enabled, capture_garbage;
+    int freed_before_retry;
+} LexerQuota;
+
+static void *lexer_alloc(void *ud, void *ptr, size_t old, size_t size) {
+    LexerQuota *probe = ud;
+    int fresh = ptr == NULL;
+    if (!size) {
+        if (ptr) --probe->live;
+        if (ptr && ptr == probe->garbage) probe->garbage = NULL;
+        if (ptr && ptr == probe->lexer) {
+            assert(old == probe->capacity);
+            probe->released = old;
+            probe->lexer = NULL;
+        }
+        free(ptr);
+        return NULL;
+    }
+    if (probe->enabled && !fresh && !probe->lexer && old == 32 && size == 48) {
+        probe->lexer = ptr;
+        probe->capacity = old;
+    }
+    int growth = !fresh && ptr == probe->lexer;
+    if (growth) {
+        assert(old == probe->capacity && size == old + old / 2);
+        if (old == 48) {
+            ++probe->attempts;
+            if (probe->attempts == 2) probe->freed_before_retry = !probe->garbage;
+            if (probe->attempts <= probe->refusals) return NULL;
+        }
+    }
+    void *next = realloc(ptr, size);
+    if (next && fresh) ++probe->live;
+    if (next && fresh && probe->capture_garbage && old == LUA_TUSERDATA) probe->garbage = next;
+    if (next && growth) {
+        probe->lexer = next;
+        probe->capacity = size;
+        ++probe->growths;
+    }
+    return next;
+}
+
+static const char *read_lexer_quota(lua_State *L, void *ud, size_t *size) {
+    LexerQuota *probe = ud;
+    switch (++probe->reads) {
+    case 1:
+        *size = 6 + 32;  /* "local " and exactly 32 identifier bytes. */
+        return probe->source;
+    case 2:
+        assert(!probe->growths);
+        probe->capture_garbage = 1;
+        lua_newuserdatauv(L, 57, 0);
+        probe->capture_garbage = 0;
+        assert(probe->garbage);
+        lua_pop(L, 1);
+        *size = 40;
+        return probe->source + 6 + 32;
+    case 3:
+        assert(probe->growths == 2);
+        *size = probe->length - (6 + 72);
+        return probe->source + 6 + 72;
+    default:
+        assert(probe->reads == 4 && probe->growths == 3);
+        *size = 0;
+        return NULL;
+    }
+}
+
+static int guest_lexer_quota_reader(lua_State *L) {
+    LexerQuota *probe = lua_touserdata(L, lua_upvalueindex(1));
+    size_t size = 0;
+    const char *piece = read_lexer_quota(L, probe, &size);
+    if (!piece) return 0;
+    lua_pushlstring(L, piece, size);
+    return 1;
+}
+
+static void parser_lexer_quota(void) {
+    char name[81];
+    memset(name, 'a', sizeof(name) - 1);
+    name[sizeof(name) - 1] = '\0';
+    for (int guest = 0; guest <= 1; ++guest) {
+        for (int stream = 0; stream <= 1; ++stream) {
+            for (int refusals = 0; refusals <= 2; ++refusals) {
+                LexerQuota probe = {.refusals = refusals};
+                int length = snprintf(probe.source, sizeof(probe.source), "local %s=42;return %s", name, name);
+                assert(length > 0 && (size_t)length < sizeof(probe.source));
+                probe.length = (size_t)length;
+                lua_State *L = lua_newstate(lexer_alloc, &probe, 42);
+                assert(L);
+                lua_gc(L, LUA_GCSTOP);
+                lua_pushinteger(L, 17);
+                int status;
+                if (guest) {
+                    luaL_requiref(L, LUA_GNAME, luaopen_base, 1);
+                    lua_pop(L, 1);
+                    assert(luaL_loadstring(L, "return load(..., '=lexer quota', 't')") == LUA_OK);
+                    if (stream) {
+                        lua_pushlightuserdata(L, &probe);
+                        lua_pushcclosure(L, guest_lexer_quota_reader, 1);
+                    } else lua_pushlstring(L, probe.source, probe.length);
+                    probe.enabled = 1;
+                    assert(lua_pcall(L, 1, 2, 0) == LUA_OK);
+                    status = lua_isnil(L, 2) ? LUA_ERRMEM : LUA_OK;
+                    if (status == LUA_ERRMEM) lua_remove(L, 2);
+                    else lua_pop(L, 1);
+                } else {
+                    probe.enabled = 1;
+                    status = stream ? lua_load(L, read_lexer_quota, &probe, "=lexer quota", "t")
+                                    : luaL_loadbufferx(L, probe.source, probe.length, "=lexer quota", "t");
+                }
+                probe.enabled = 0;
+                assert(lua_gettop(L) == 2 && lua_tointeger(L, 1) == 17);
+                assert(probe.attempts == (refusals ? 2 : 1));
+                assert(!refusals || !stream || probe.freed_before_retry);
+                assert(probe.reads == (stream ? (refusals == 2 ? 2 : 4) : 0));
+                assert(!probe.lexer && probe.released == (refusals == 2 ? 48 : 108));
+                assert(probe.growths == (refusals == 2 ? 1 : 3));
+                if (refusals == 2) {
+                    assert(status == LUA_ERRMEM && !strcmp(lua_tostring(L, 2), "not enough memory"));
+                } else {
+                    assert(status == LUA_OK);
+                    assert(lua_pcall(L, 0, 1, 0) == LUA_OK && lua_tointeger(L, 2) == 42);
+                }
+                lua_close(L);
+                assert(!probe.live && !probe.garbage);
+            }
+        }
+    }
+}
+
 static void guest_parser_cache_quota(int growth) {
     for (int refusals = 0; refusals <= 2; ++refusals) {
         ParserQuota probe = {.cache_quota = 1, .growth_quota = growth, .refusals = refusals};
@@ -758,6 +893,7 @@ int main(int argc, char **argv) {
     parser_initial_code_quota();
     parser_child_quota();
     c_parser_child_caches();
+    parser_lexer_quota();
     guest_parser_quota(0);
     for (int growth = 0; growth <= 1; ++growth) {
         guest_parser_cache_quota(growth);
