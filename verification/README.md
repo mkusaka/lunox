@@ -769,7 +769,9 @@ connect this request to `eval` and to both expression result forms. A
 primitive result wins when defined; with a table operand, the first
 answer and its heap reach the enclosing expression. This still models
 metamethod selection and invocation through `world`, not the callee or
-hook execution.
+hook execution. `unary_step` models UNM, BNOT and LEN on a table in the
+same way, supplying the receiver twice and retaining only the first
+result. A table length without `__len` is outside this expression model.
 
 `select_method` composes those reconstructed operands with raw lookup in
 the binding write log. Table metatables use individual slots, numbers

@@ -44,3 +44,15 @@ local negated = lhs - 17
 assert(reg == 13 and imm == 9 and pool == 904 and negated == -13)
 assert(table.concat(trace, ",") == "4:9,5:4,900:4,4:17")
 print(reg, imm, pool, negated, table.concat(trace, ","))
+
+local unary_trace = ""
+local function unary(tag, result)
+    return function(a, b)
+        assert(rawequal(a, b))
+        unary_trace = unary_trace .. tag
+        return result, "ignored"
+    end
+end
+local u = setmetatable({}, {__unm=unary("-", 2), __bnot=unary("~", 3), __len=unary("#", 4)})
+assert(-u + ~u + #u == 9 and unary_trace == "-~#")
+print(unary_trace)

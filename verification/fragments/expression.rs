@@ -167,7 +167,7 @@ pub(crate) closed spec fn eval(e: Expr, g: Scope, x: Ctx, s: Store) -> Option<(V
             None => None,
         },
         Expr::Unary(op, inner) => match eval(*inner, g, x, s) {
-            Some((v, t)) => match unary(op@, v) { Some(r) => Some((r, t)), None => None },
+            Some((v, t)) => unary_action(op@)(x, v, t),
             None => None,
         },
         Expr::Binary(op, left, right, _) => match eval(*left, g, x, s) {
@@ -239,14 +239,14 @@ pub(crate) closed spec fn concatenate(parts: Seq<Expr>, g: Scope, x: Ctx, s: Sto
     }
 }
 
-// No explicit call or arithmetic metamethod request can run.
+// No explicit call or arithmetic/unary metamethod request can run.
 pub(crate) closed spec fn calls_free(e: Expr) -> bool
     decreases e,
 {
     match e {
         Expr::Call(..) | Expr::Method(..) => false,
         Expr::Paren(inner) => calls_free(*inner),
-        Expr::Unary(_, inner) => calls_free(*inner),
+        Expr::Unary(op, inner) => op@ == "not"@ && calls_free(*inner),
         Expr::Index(table, key) => calls_free(*table) && calls_free(*key),
         Expr::Binary(op, left, right, _) => event(op@).is_none() && calls_free(*left) && calls_free(*right),
         Expr::Chain(first, steps) => calls_free(*first)
@@ -361,6 +361,8 @@ pub(crate) enum Request {
     Call(int),
     // Select and invoke the binary metamethod for this event (ADD = 0).
     Arithmetic(usize),
+    // UNM, BNOT or LEN. Lua supplies the same operand twice.
+    Unary(u32),
 }
 
 // The part of a Store, and of a machine state, that the frame does not hold.
@@ -439,8 +441,19 @@ pub(crate) closed spec fn arithmetic_packet(l: Layout, a: Snapshot, code: Seq<u3
     } else { None }
 }
 
+pub(crate) closed spec fn unary_tag(w: u32) -> bool { tag(w) == 49 || tag(w) == 50 || tag(w) == 52 }
+
+pub(crate) closed spec fn unary_packet(l: Layout, a: Snapshot, code: Seq<u32>) -> Option<(Request, Seq<Value>)> {
+    let w = code[a.3];
+    let v = a.0[b_of(w)];
+    if 0 <= a.3 < code.len() && unary_tag(w) && a_of(w) < l.regs.len() && b_of(w) < l.regs.len() <= a.0.len()
+        && v is Table { Some((Request::Unary(tag(w)), seq![v, v])) }
+    else { None }
+}
+
 pub(crate) closed spec fn math_answer(l: Layout, a: Snapshot, code: Seq<u32>) -> Option<(Seq<Value>, Heap)> {
-    match arithmetic_packet(l, a, code) {
+    let packet = if unary_tag(code[a.3]) { unary_packet(l, a, code) } else { arithmetic_packet(l, a, code) };
+    match packet {
         Some((request, args)) => ask(request, args, heap(l, a)),
         None => None,
     }
@@ -453,7 +466,8 @@ pub(crate) closed spec fn first_result(vs: Seq<Value>) -> Value {
 pub(crate) closed spec fn math_answered(l: Layout, a: Snapshot, code: Seq<u32>) -> Snapshot {
     let (vs, h) = math_answer(l, a, code).unwrap();
     let n = l.regs.len() as int;
-    (a.0.take(n).update(a_of(code[a.3]), first_result(vs)) + h.outside, h.log, h.id, a.3 + 2)
+    (a.0.take(n).update(a_of(code[a.3]), first_result(vs)) + h.outside, h.log, h.id,
+        a.3 + if unary_tag(code[a.3]) { 1int } else { 2int })
 }
 
 // The mixed trace, which asks the world where its own step does not apply.
@@ -535,6 +549,20 @@ proof fn answer_math(l: Layout, a: Snapshot, code: Seq<u32>, event: usize, left:
         ask(Request::Arithmetic(event), seq![left, right], heap(l, a)) == Some((vs, h)),
     ensures reaches(l, code, a,
         (a.0.take(l.regs.len() as int).update(dest, first_result(vs)) + h.outside, h.log, h.id, a.3 + 2)),
+{
+    assert(!asks(l, a, code));
+    let b = math_answered(l, a, code);
+    assert(world_trace(l, b, code, 0) == Some(b));
+    assert(world_trace(l, a, code, 1) == Some(b));
+}
+
+proof fn answer_unary(l: Layout, a: Snapshot, code: Seq<u32>, op: u32, v: Value, dest: int, vs: Seq<Value>, h: Heap)
+    requires
+        !valid(&l, a.0, a.1, a.2, a.3, code), a_of(code[a.3]) == dest, unary_tag(code[a.3]),
+        unary_packet(l, a, code) == Some((Request::Unary(op), seq![v, v])),
+        ask(Request::Unary(op), seq![v, v], heap(l, a)) == Some((vs, h)),
+    ensures reaches(l, code, a,
+        (a.0.take(l.regs.len() as int).update(dest, first_result(vs)) + h.outside, h.log, h.id, a.3 + 1)),
 {
     assert(!asks(l, a, code));
     let b = math_answered(l, a, code);
@@ -751,7 +779,12 @@ pub(crate) closed spec fn acted(m: M, f: ValueAction) -> M {
 }
 
 pub(crate) closed spec fn unary_action(op: Seq<char>) -> ValueAction {
-    |x: Ctx, v: Value, s: Store| match unary(op, v) { Some(w) => Some((w, s)), None => None }
+    |x: Ctx, v: Value, s: Store| match unary(op, v) {
+        Some(w) => Some((w, s)),
+        None => if (op == "-"@ || op == "~"@ || op == "#"@) && v is Table {
+            request_value(x, Request::Unary(unary_code(op)), seq![v, v], s)
+        } else { None },
+    }
 }
 
 // Append one word that turns the value in src into f of it in dest.
@@ -778,19 +811,6 @@ proof fn write_value(x: Ctx, code: Seq<u32>, d: Snapshot, dest: int, v: Value, p
     let n = x.l.regs.len() as int;
     scalar_step(x.l, code, d, d.0.take(n).update(dest, v), pc);
     assert(d.0.take(n).update(dest, v) + d.0.skip(n) =~= d.0.update(dest, v));
-}
-
-proof fn land(a: Gen, b: Gen, x: Ctx, code: Seq<u32>, c: Snapshot, out: (Value, Store), d: Snapshot,
-              src: int, lo: int, dest: int, v: Value) -> (e: Snapshot)
-    requires
-        lands(a, x, code, c, out, d, src, lo, false), later(0, a, b), 0 <= dest < x.l.regs.len() <= c.0.len(),
-        reaches(x.l, code, d, (d.0.update(dest, v), d.1, d.2, b.code.len() as int)),
-    ensures lands(b, x, code, c, (v, out.1), e, dest, lo, true),
-{
-    let e: Snapshot = (d.0.update(dest, v), d.1, d.2, b.code.len() as int);
-    join(x.l, code, c, d, e);
-    assert(e.0.skip(x.l.regs.len() as int) =~= d.0.skip(x.l.regs.len() as int));
-    e
 }
 
 // A handled operation writes its destination and adopts the resulting heap.
@@ -842,19 +862,8 @@ proof fn unary_word(start: int, a: Gen, b: Gen, m: M, op: Seq<char>, src: int, l
         word(w, unary_code(op), dest, src, 0, false), dest < b.stack, a.top <= lo,
     ensures yields(start, b, unary_meaning(op, m), dest, lo, true),
 {
-    let f = unary_meaning(op, m);
-    assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(start, b, x, code, c)
-        && f(x, store(b, x, c)).is_some() implies
-        exists |d: Snapshot| #[trigger] lands(b, x, code, c, f(x, store(b, x, c)).unwrap(), d, dest, lo, true) by {
-        earlier(start, a, b, x, code, c);
-        let d = run(start, a, m, src, lo, false, x, code, c);
-        let out = m(x, store(a, x, c)).unwrap();
-        let v = unary(op, out.0).unwrap();
-        assert(code[d.3] == b.code[d.3]);
-        write_value(x, code, d, dest, v, d.3 + 1);
-        let e = land(a, b, x, code, c, out, d, src, lo, dest, v);
-        assert(lands(b, x, code, c, f(x, store(b, x, c)).unwrap(), e, dest, lo, true));
-    }
+    unary_step(a, b, op, dest, src);
+    step_one(start, a, b, m, unary_action(op), src, lo, dest);
 }
 
 // Syntax
@@ -1456,9 +1465,20 @@ proof fn unary_step(a: Gen, b: Gen, op: Seq<char>, dest: int, src: int)
         && src < x.l.regs.len() && f(x, d.0[src], store(b, x, d)).is_some() implies
         completed_value(x, code, d, store(b, x, d), f(x, d.0[src], store(b, x, d)).unwrap(), dest, b.code.len() as int) by {
         assert(code[d.3] == b.code[d.3]);
-        let v = unary(op, d.0[src]).unwrap();
-        write_value(x, code, d, dest, v, d.3 + 1);
-        primitive_completed(x, code, d, v, store(b, x, d), dest, d.3 + 1);
+        let w = code[d.3];
+        let v = d.0[src];
+        if let Some(result) = unary(op, v) {
+            write_value(x, code, d, dest, result, d.3 + 1);
+            primitive_completed(x, code, d, result, store(b, x, d), dest, d.3 + 1);
+        } else {
+            let req = Request::Unary(unary_code(op));
+            let (vs, h) = ask(req, seq![v, v], heap(x.l, d)).unwrap();
+            let regs = d.0.take(x.l.regs.len() as int);
+            assert(regs[src] == v && v is Table);
+            assert(!crate::valid(w, regs, x.l.constants@, d.3, code));
+            assert(unary_packet(x.l, d, code) == Some((req, seq![v, v])));
+            answer_unary(x.l, d, code, unary_code(op), v, dest, vs, h);
+        }
     }
 }
 
