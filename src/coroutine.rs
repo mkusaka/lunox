@@ -13,8 +13,9 @@ use crate::kernels::protected::{charged_depth, normal_close_depth, resume_closer
 use crate::kernels::reachability::{ThreadPart, scan_thread};
 use crate::kernels::transitions::{
     Failure, Follow, State, Unwound, begin_close, begin_resume, catching_boundary, enter_pairs,
-    enter_protected, exchange, follow, forget_pairs, leave_boundary, leave_frame, protected_count,
-    publish, rejoin_unwound, unwind_step,
+    enter_protected, enter_resume_level, exchange, fold_resume_depth, follow, forget_pairs,
+    leave_boundary, leave_frame, park_child, protected_count, publish, rejoin_unwound,
+    restore_resume_depth, resume_body_error, resume_refusal, take_child, unwind_step,
 };
 
 pub(crate) enum Activation {
@@ -624,7 +625,6 @@ struct ResumeCall {
 }
 
 // What entering a thread changed, for leaving it.
-#[derive(Clone, Copy)]
 struct Entry {
     id: usize,
     caller: (usize, bool),
@@ -642,8 +642,7 @@ struct Child {
     stack: Stack,
     entry: Entry,
     call: ResumeCall,
-    native_depth: usize,
-    sync_dispatches: usize,
+    depth: (usize, usize),
 }
 
 impl Lua {
@@ -1761,24 +1760,21 @@ impl Lua {
         children: &mut Vec<Child>,
     ) -> Result<ByteExit> {
         let ResumeRequest { thread, args, call } = request;
-        let sync_dispatches = std::mem::take(&mut self.sync_dispatches);
-        let native_depth = self.native_depth;
-        self.native_depth += sync_dispatches;
+        let depth = fold_resume_depth(&mut self.native_depth, &mut self.sync_dispatches);
         // The library call would have entered one Rust level.
         match self.enter_resume(thread, args, false, self.depth + 1) {
-            Ok((stack, action, start, _, entry)) => {
-                children.push(Child {
+            Ok((stack, action, start, _, entry)) => park_child(
+                children,
+                Child {
                     stack,
                     entry,
                     call,
-                    native_depth,
-                    sync_dispatches,
-                });
-                start.map(|()| action)
-            }
+                    depth,
+                },
+                start.map(|()| action),
+            ),
             Err(error) => {
-                self.native_depth = native_depth;
-                self.sync_dispatches = sync_dispatches;
+                restore_resume_depth(&mut self.native_depth, &mut self.sync_dispatches, depth);
                 let result = self.resumed(thread, &call, Err(error));
                 result.map(ByteExit::Return)
             }
@@ -1786,12 +1782,14 @@ impl Lua {
     }
 
     #[inline(always)]
-    fn leave_child(&mut self, child: &mut Child, stop: Result<Stop>) -> Result<ByteExit> {
+    fn leave_child(&mut self, child: Child, stop: Result<Stop>) -> Result<ByteExit> {
         let thread = child.entry.id;
-        let stack = std::mem::take(&mut child.stack);
-        let result = self.leave_resume(stack, stop, &child.entry);
-        self.native_depth = child.native_depth;
-        self.sync_dispatches = child.sync_dispatches;
+        let result = self.leave_resume(child.stack, stop, child.entry);
+        restore_resume_depth(
+            &mut self.native_depth,
+            &mut self.sync_dispatches,
+            child.depth,
+        );
         self.resumed(thread, &child.call, result)
             .map(ByteExit::Return)
     }
@@ -1805,7 +1803,7 @@ impl Lua {
         result: std::result::Result<Values, Value>,
     ) -> Result<Values> {
         // A failed wrapper resets its thread from inside the library call.
-        self.depth += 1;
+        let depth = enter_resume_level(&mut self.depth);
         let result = match result {
             Ok(mut values) => {
                 if !call.wrapper {
@@ -1818,7 +1816,7 @@ impl Lua {
         };
         let result = self.return_hook(result);
         let result = self.leave_debug_call(result, false);
-        self.depth -= 1;
+        exchange(&mut self.depth, depth);
         self.finish_resume_call(call, result)
     }
 
@@ -1858,12 +1856,10 @@ impl Lua {
             next = match stop {
                 Ok(Stop::Resume(request)) => self.enter_child(request, &mut children),
                 stop => {
-                    let Some(child) = children.last_mut() else {
+                    let Some(child) = take_child(&mut children) else {
                         return stop;
                     };
-                    let next = self.leave_child(child, stop);
-                    children.pop();
-                    next
+                    self.leave_child(child, stop)
                 }
             };
         }
@@ -2061,22 +2057,22 @@ impl Lua {
         remote_main: bool,
         call_depth: usize,
     ) -> std::result::Result<(Stack, ByteExit, Result<()>, usize, Entry), Value> {
-        if (id == 0 && !remote_main) || matches!(self.threads.states.get(&id), Some(State::Active))
-        {
-            return Err(bytes("cannot resume non-suspended coroutine"));
-        }
-        if !remote_main && self.threads.status(id) != "suspended" {
-            return Err(bytes("cannot resume dead coroutine"));
-        }
         // lua_resume refuses a resumer at the limit and leaves the thread.
         #[cfg(feature = "c-host")]
         let counted = self.peer.is_none();
         #[cfg(not(feature = "c-host"))]
         let counted = true;
-        if counted && self.native_depth >= super::NATIVE_LIMIT {
-            return Err(bytes("C stack overflow"));
-        }
         let state = self.threads.states.get_mut(&id);
+        if let Some(error) = resume_refusal(
+            id,
+            self.threads.current,
+            remote_main,
+            state.as_deref(),
+            counted,
+            self.native_depth,
+        ) {
+            return Err(bytes(error));
+        }
         let Some((mut stack, mut action)) = state.and_then(|state| begin_resume(state, args))
         else {
             return Err(bytes("cannot resume dead coroutine"));
@@ -2087,7 +2083,7 @@ impl Lua {
         let mark = self.roots.mark();
         self.roots.value(&Value::Thread(id));
         self.activate_stack(&mut stack);
-        let depth = self.threads.yield_depth.replace(self.depth + 1);
+        let depth = exchange(&mut self.threads.yield_depth, Some(self.depth + 1));
         // Hook yields have no native activation to return from. Resume the
         // interrupted instruction without consuming any values as results.
         let hook = matches!(stack.last(), Some(Activation::Lua(frame)) if frame.paused_hook())
@@ -2105,8 +2101,7 @@ impl Lua {
             Ok(())
         };
         // lua_resume enters one native level even on the remote main state.
-        let outer_depth = self.native_depth;
-        self.native_depth += 1;
+        let outer_depth = enter_resume_level(&mut self.native_depth);
         #[cfg(feature = "c-host")]
         let parent = (
             std::mem::take(&mut self.threads.peer_recovered),
@@ -2117,12 +2112,9 @@ impl Lua {
         // can add or remove a native level during this resume.
         let native_floor = self.native_depth;
         // The body of a new coroutine is one more call.
-        let start = start.and_then(|()| {
-            if counted && new && native_floor >= super::NATIVE_LIMIT {
-                Err("C stack overflow".into())
-            } else {
-                Ok(())
-            }
+        let start = start.and_then(|()| match resume_body_error(counted, new, native_floor) {
+            Some(error) => Err(error.into()),
+            None => Ok(()),
         });
         let entry = Entry {
             id,
@@ -2150,7 +2142,7 @@ impl Lua {
             let traced = &mut Vec::new();
             self.resume_traced(&mut stack, action, native_floor, true, traced, false)
         });
-        self.leave_resume(stack, outcome, &entry)
+        self.leave_resume(stack, outcome, entry)
     }
 
     #[inline(always)]
@@ -2158,7 +2150,7 @@ impl Lua {
         &mut self,
         mut stack: Stack,
         mut outcome: Result<Stop>,
-        entry: &Entry,
+        entry: Entry,
     ) -> std::result::Result<Values, Value> {
         let Entry {
             id,
@@ -2170,13 +2162,13 @@ impl Lua {
             native_floor: _,
             #[cfg(feature = "c-host")]
             parent,
-        } = *entry;
+        } = entry;
         self.debug_state.guards = guards;
         #[cfg(feature = "c-host")]
         {
             (self.threads.peer_recovered, self.threads.peer_resume_depth) = parent;
         }
-        self.native_depth = outer_depth;
+        exchange(&mut self.native_depth, outer_depth);
         forget_pairs(&mut stack);
         if !self.threads.unwound.is_empty() {
             // The reset closes them from the top of the restored stack.
@@ -2216,7 +2208,7 @@ impl Lua {
             #[cfg(feature = "c-host")]
             self.threads.peer_prefix.remove(&id);
         }
-        self.threads.yield_depth = depth;
+        exchange(&mut self.threads.yield_depth, depth);
         self.roots.restore(mark);
         self.threads.leave(caller, &mut self.debug_state);
         let outcome = match outcome {

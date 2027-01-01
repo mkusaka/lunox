@@ -4403,8 +4403,7 @@ impl Sweeping for Lua {
             let traced = &mut Vec::new();
             self.resume_traced(&mut stack, action, native_floor, true, traced, false)
         });"""
-        resume_frame = """        let outer_depth = self.native_depth;
-        self.native_depth += 1;"""
+        resume_frame = """        let outer_depth = enter_resume_level(&mut self.native_depth);"""
         handler = """                let outer = self.native_depth;
                 if !coroutine_resume {
                     self.native_depth += normal_close_depth(stack);
@@ -4433,15 +4432,15 @@ impl Sweeping for Lua {
             "Err((error, kind))",
             "let (state, result) = publish(stack, outcome);",
         )
-        restore = "self.native_depth = outer_depth;"
+        restore = "exchange(&mut self.native_depth, outer_depth);"
         if (any(rust.count(piece) != 1 for piece in (*exit_states, restore))
                 or not all(rust.index(restore) < rust.index(piece) for piece in exit_states)):
             raise ValueError("review resume restoration before dispatch state publication")
         if (rust.count(bracket) != 1
                 or rust.count(replay) != 1 or rust.count(resume_frame) != 1
-                or rust.count("self.native_depth = outer_depth;") != 1
+                or rust.count(restore) != 1
                 or rust.index(resume_frame) >= rust.index(replay)
-                or rust.index(replay) >= rust.index("self.native_depth = outer_depth;")):
+                or rust.index(replay) >= rust.index(restore)):
             raise ValueError("review native protection accounting and depth restoration")
         host = (ROOT / "src/host_api.rs").read_text(encoding="utf8")
         client = (ROOT / "c-host/client.c").read_text(encoding="utf8")
@@ -5251,7 +5250,7 @@ impl ProtectedHandler {
                     &mut self.sync_dispatches,
                 );
             }"""
-        heap_pairs_park = """        self.native_depth = outer_depth;
+        heap_pairs_park = """        exchange(&mut self.native_depth, outer_depth);
         forget_pairs(&mut stack);"""
         library_heap_route = """            if self.depth >= 20
                 && self.byte_functions.contains_key(&id)
@@ -6813,7 +6812,7 @@ fn publish_integer(cell: &Slot, value: i64) {
         self.resume_wrapped_from(id, args, Some(cells))"""
         active = """        self.roots.value(&Value::Thread(id));
         self.activate_stack(&mut stack);
-        let depth = self.threads.yield_depth.replace(self.depth + 1);"""
+        let depth = exchange(&mut self.threads.yield_depth, Some(self.depth + 1));"""
         if (host.count("self.capture_native(function, WRAP_ENTRY, Thread(thread))") != 1
                 or host.count("self.call_host_wrapper(&slots, args, Some(caller))") != 1
                 or host.count("self.call_host_wrapper(&s.upvalues, s.values.clone(), None)?") != 1

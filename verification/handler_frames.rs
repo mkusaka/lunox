@@ -670,7 +670,7 @@ verus! {
 // let mark = self.roots.mark();
 // self.roots.value(&Value::Thread(id));
 // self.activate_stack(&mut stack);
-// let depth = self.threads.yield_depth.replace(self.depth + 1);
+// let depth = exchange(&mut self.threads.yield_depth, Some(self.depth + 1));
 // END heap_boundary_thread_seed
 
 // BEGIN heap_boundary_active_queue
@@ -739,7 +739,7 @@ verus! {
 // END resume_transfer_root
 
 // BEGIN resume_state_publication
-// self.threads.yield_depth = depth;
+// exchange(&mut self.threads.yield_depth, depth);
 // self.roots.restore(mark);
 // self.threads.leave(caller, &mut self.debug_state);
 // let outcome = match outcome {

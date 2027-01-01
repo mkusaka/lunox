@@ -3,7 +3,9 @@
 //! projected: a value is an identity token, a frame keeps only its close
 //! registrations and native charge, and a cell keeps its contents.
 #![feature(proc_macro_hygiene)]
+use std::collections::HashMap;
 use vstd::prelude::*;
+use vstd::std_specs::hash::{group_hash_axioms, hash_map_inv};
 
 #[path = "../src/kernels/transitions.rs"]
 mod kernels;
@@ -2031,8 +2033,9 @@ enum Move {
 // Steps that do not apply are skipped. Every frame that entered left exactly
 // once, every registration ran exactly once and the depth is the floor.
 fn any_sequence(moves: &Vec<Move>, floor: usize, method: Option<Value>, error: u64, coroutine: bool,
-    host: Option<bool>)
+    host: Option<bool>) -> (out: Ghost<Log>)
     requires floor < usize::MAX - 1,
+    ensures completed_run(out@),
 {
     let mut stack: Stack = Vec::new();
     let mut depth = floor;
@@ -2155,6 +2158,339 @@ fn any_sequence(moves: &Vec<Move>, floor: usize, method: Option<Value>, error: u
     assert forall|k: nat| 1 <= k <= done.made implies #[trigger] done.ran.contains(k) by {
         assert(!pending(stack@).contains(k));
     }
+    proof { reveal(completed_run); }
+    Ghost(done)
+}
+
+#[verifier::opaque]
+spec fn completed_run(g: Log) -> bool {
+    &&& forall|k: nat| k < g.entered ==> #[trigger] g.left.contains(k)
+    &&& g.ran.no_duplicates()
+    &&& forall|k: nat| 1 <= k <= g.made ==> #[trigger] g.ran.contains(k)
+}
+
+// Heap scheduler projection. The table contains the runtime State tags and
+// parked frame stacks; debug rows, roots, and the work of installing hooks
+// are not in this projection. Each start gets a fresh ticket (its index),
+// independently of the identity of the coroutine, which may resume again.
+struct Waiting {
+    id: usize,
+    ticket: Ghost<nat>,
+    frame_run: Ghost<Option<Log>>,
+    caller: usize,
+    saved_yield: Option<usize>,
+    saved_depth: (usize, usize),
+    floor: usize,
+    stack: Stack,
+}
+
+enum HeapMove {
+    New(usize),
+    Resume(usize, Vec<Move>),
+    // Counters left by the projected in-thread run before another resume.
+    Run(usize, usize),
+    Yield,
+    Return,
+    Raise,
+    Reset(usize),
+}
+
+spec fn current_of(s: Seq<Waiting>, root: usize) -> usize {
+    if s.len() == 0 { root } else { s.last().id }
+}
+
+spec fn yield_of(s: Seq<Waiting>, base: Option<usize>, here: usize) -> Option<usize> {
+    if s.len() == 0 { base } else { Some(here) }
+}
+
+#[verifier::opaque]
+spec fn parked_children(s: Seq<Waiting>, states: Map<usize, State>, root: usize,
+    base: (usize, usize), base_yield: Option<usize>, here: usize) -> bool {
+    &&& forall |j: int| 0 <= j < s.len() ==> {
+        let c = #[trigger] s[j];
+        &&& c.id != root
+        &&& states.dom().contains(c.id) && states[c.id] is Active
+        &&& c.caller == current_of(s.take(j), root)
+        &&& c.saved_yield == yield_of(s.take(j), base_yield, here)
+        &&& c.floor == c.saved_depth.0 + c.saved_depth.1 + 1
+        &&& c.floor <= 200
+        &&& c.frame_run@ is Some ==> completed_run(c.frame_run@->Some_0)
+        &&& if j == 0 { c.saved_depth == base } else { c.saved_depth.0 >= s[j - 1].floor }
+    }
+    &&& forall |j: int, k: int| 0 <= j < k < s.len() ==> (#[trigger] s[j]).id != (#[trigger] s[k]).id
+}
+
+#[verifier::opaque]
+spec fn lifecycle(s: Seq<Waiting>, started: Set<nat>, left: Set<nat>, i: nat) -> bool {
+    &&& forall |j: int| 0 <= j < s.len() ==> {
+        let c = #[trigger] s[j];
+        &&& started.contains(c.ticket@) && !left.contains(c.ticket@) && c.ticket@ < i
+    }
+    &&& forall |j: int, k: int| 0 <= j < k < s.len() ==> (#[trigger] s[j]).ticket@ < (#[trigger] s[k]).ticket@
+    &&& forall |k: nat| #[trigger] left.contains(k) ==> started.contains(k)
+    &&& forall |k: nat| #[trigger] started.contains(k) ==> k < i
+    &&& forall |k: nat| #[trigger] started.contains(k) && !left.contains(k)
+        ==> exists |j: int| 0 <= j < s.len() && (#[trigger] s[j]).ticket@ == k
+}
+
+proof fn parked_at(s: Seq<Waiting>, states: Map<usize, State>, root: usize,
+    base: (usize, usize), base_yield: Option<usize>, here: usize, j: int)
+    requires parked_children(s, states, root, base, base_yield, here), 0 <= j < s.len(),
+    ensures
+        states.dom().contains(s[j].id), states[s[j].id] is Active,
+        s[j].caller == current_of(s.take(j), root),
+        s[j].saved_yield == yield_of(s.take(j), base_yield, here),
+        s[j].floor == s[j].saved_depth.0 + s[j].saved_depth.1 + 1,
+        s[j].floor <= 200,
+        s[j].frame_run@ is Some ==> completed_run(s[j].frame_run@->Some_0),
+        if j == 0 { s[j].saved_depth == base } else { s[j].saved_depth.0 >= s[j - 1].floor },
+{
+    reveal(parked_children);
+}
+
+proof fn parked_update(s: Seq<Waiting>, states: Map<usize, State>, root: usize,
+    base: (usize, usize), base_yield: Option<usize>, here: usize, id: usize, state: State)
+    requires parked_children(s, states, root, base, base_yield, here),
+        states.dom().contains(id) && states[id] is Active ==> state is Active,
+    ensures parked_children(s, states.insert(id, state), root, base, base_yield, here),
+{
+    reveal(parked_children);
+}
+
+proof fn parked_push(s: Seq<Waiting>, states: Map<usize, State>, root: usize,
+    base: (usize, usize), base_yield: Option<usize>, here: usize, c: Waiting)
+    requires parked_children(s, states, root, base, base_yield, here),
+        c.id != root, !(states.dom().contains(c.id) && states[c.id] is Active),
+        c.caller == current_of(s, root), c.saved_yield == yield_of(s, base_yield, here),
+        c.floor == c.saved_depth.0 + c.saved_depth.1 + 1, c.floor <= 200,
+        c.frame_run@ is Some ==> completed_run(c.frame_run@->Some_0),
+        c.saved_depth.0 >= if s.len() > 0 { s.last().floor as int } else { 0int },
+        s.len() == 0 ==> c.saved_depth == base,
+    ensures parked_children(s.push(c), states.insert(c.id, State::Active), root, base, base_yield, here),
+{
+    reveal(parked_children);
+    let t = s.push(c);
+    assert forall |j: int| 0 <= j < s.len() implies (#[trigger] s[j]).id != c.id by {
+        if s[j].id == c.id { assert(states[c.id] is Active); }
+    }
+    assert forall |j: int| 0 <= j <= s.len() implies #[trigger] t.take(j) =~= s.take(j) by {};
+    assert(s.take(s.len() as int) =~= s);
+    assert forall |j: int| 0 <= j < t.len() implies ({
+        let row = #[trigger] t[j];
+        let updated = states.insert(c.id, State::Active);
+        &&& row.id != root
+        &&& updated.dom().contains(row.id) && updated[row.id] is Active
+        &&& row.caller == current_of(t.take(j), root)
+        &&& row.saved_yield == yield_of(t.take(j), base_yield, here)
+        &&& row.floor == row.saved_depth.0 + row.saved_depth.1 + 1
+        &&& row.floor <= 200
+        &&& row.frame_run@ is Some ==> completed_run(row.frame_run@->Some_0)
+        &&& if j == 0 { row.saved_depth == base } else { row.saved_depth.0 >= t[j - 1].floor }
+    }) by {
+        if j < s.len() {
+            assert(t[j] == s[j]);
+            assert(s[j].id != c.id);
+        } else {
+            assert(j == s.len());
+            assert(t[j] == c);
+        }
+        if j > 0 { assert(t[j - 1] == s[j - 1]); }
+    }
+    assert forall |j: int, k: int| 0 <= j < k < t.len() implies
+        (#[trigger] t[j]).id != (#[trigger] t[k]).id by {
+        assert(t[j] == s[j]);
+        if k < s.len() { assert(t[k] == s[k]); }
+    }
+}
+
+proof fn parked_pop(s: Seq<Waiting>, states: Map<usize, State>, root: usize,
+    base: (usize, usize), base_yield: Option<usize>, here: usize, state: State)
+    requires s.len() > 0, parked_children(s, states, root, base, base_yield, here),
+    ensures parked_children(s.drop_last(), states.insert(s.last().id, state), root, base, base_yield, here),
+{
+    reveal(parked_children);
+    let t = s.drop_last();
+    assert forall |j: int| 0 <= j < t.len() implies #[trigger] t.take(j) =~= s.take(j) by {};
+    assert forall |j: int| 0 <= j < t.len() implies (#[trigger] t[j]).id != s.last().id by {
+        assert(t[j] == s[j]);
+    }
+}
+
+proof fn ticket_push(s: Seq<Waiting>, c: Waiting, started: Set<nat>, left: Set<nat>, i: nat)
+    requires lifecycle(s, started, left, i), c.ticket@ == i,
+    ensures lifecycle(s.push(c), started.insert(i), left, i + 1),
+{
+    reveal(lifecycle);
+    let t = s.push(c);
+    assert forall |k: nat| #[trigger] started.insert(i).contains(k) && !left.contains(k)
+        implies exists |j: int| 0 <= j < t.len() && (#[trigger] t[j]).ticket@ == k by {
+        if k == i { assert(t[s.len() as int].ticket@ == k); }
+        else {
+            let j = choose |j: int| 0 <= j < s.len() && (#[trigger] s[j]).ticket@ == k;
+            assert(t[j] == s[j]);
+        }
+    }
+}
+
+proof fn ticket_pop(s: Seq<Waiting>, started: Set<nat>, left: Set<nat>, i: nat)
+    requires s.len() > 0, lifecycle(s, started, left, i),
+    ensures !left.contains(s.last().ticket@),
+        lifecycle(s.drop_last(), started, left.insert(s.last().ticket@), i),
+{
+    reveal(lifecycle);
+    let t = s.drop_last();
+    assert forall |k: nat| #[trigger] started.contains(k) && !left.insert(s.last().ticket@).contains(k)
+        implies exists |j: int| 0 <= j < t.len() && (#[trigger] t[j]).ticket@ == k by {
+        let j = choose |j: int| 0 <= j < s.len() && (#[trigger] s[j]).ticket@ == k;
+        assert(j < t.len());
+        assert(t[j] == s[j]);
+    }
+}
+
+proof fn ticket_advance(s: Seq<Waiting>, started: Set<nat>, left: Set<nat>, i: nat)
+    requires lifecycle(s, started, left, i),
+    ensures lifecycle(s, started, left, i + 1),
+{
+    reveal(lifecycle);
+}
+
+#[verifier::rlimit(20)]
+fn heap_sequence(events: &Vec<HeapMove>, root: usize, base: (usize, usize),
+    base_yield: Option<usize>, here: usize)
+    requires events.len() < usize::MAX / 2, (base.0 as int + base.1 as int) < usize::MAX,
+{
+    broadcast use {group_hash_axioms, vstd::laws_eq::group_laws_eq};
+    let mut states: HashMap<usize, State> = HashMap::new();
+    let mut children: Vec<Waiting> = Vec::new();
+    let mut current = root;
+    let mut native = base.0;
+    let mut sync = base.1;
+    let mut yield_depth = base_yield;
+    let ghost mut started = Set::<nat>::empty();
+    let ghost mut left = Set::<nat>::empty();
+    proof {
+        reveal(parked_children);
+        reveal(lifecycle);
+    }
+    let mut i = 0usize;
+    while i < events.len() || children.len() > 0
+        invariant i <= events.len(), events.len() < usize::MAX / 2,
+            children.len() <= i,
+            hash_map_inv(&states), states@.dom().len() <= i,
+            parked_children(children@, states@, root, base, base_yield, here),
+            lifecycle(children@, started, left, i as nat),
+            current == current_of(children@, root), yield_depth == yield_of(children@, base_yield, here),
+            children@.len() == 0 ==> (native, sync) == base,
+            children@.len() > 0 ==> native >= children@.last().floor,
+            (native as int + sync as int) < usize::MAX,
+            (base.0 as int + base.1 as int) < usize::MAX,
+        decreases events.len() - i, children.len(),
+    {
+        // Drain any live children at the end; this is not a fairness claim
+        // about guest code or about a host choosing to resume a coroutine.
+        let fallback = HeapMove::Return;
+        let event = if i < events.len() { &events[i] } else { &fallback };
+        let ghost s = children@;
+        let ghost table = states@;
+        let ghost mut added = false;
+        match event {
+            HeapMove::New(id) => {
+                if *id != root && !states.contains_key(id) {
+                    states.insert(*id, State::New(Value::Nil));
+                    proof { parked_update(s, table, root, base, base_yield, here, *id, State::New(Value::Nil)); }
+                }
+            },
+            HeapMove::Resume(id, moves) => {
+                let saved_depth = fold_resume_depth(&mut native, &mut sync);
+                let admitted = *id != root && resume_refusal(*id, current, false,
+                    states.get(id), true, native).is_none();
+                if admitted {
+                    let mut state = states.remove(id).unwrap();
+                    let (stack, action) = begin_resume(&mut state, Vec::new()).unwrap();
+                    states.insert(*id, state);
+                    assert(states@ =~= table.insert(*id, State::Active));
+                    let caller = exchange(&mut current, *id);
+                    let saved_yield = exchange(&mut yield_depth, Some(here));
+                    let _outer = enter_resume_level(&mut native);
+                    let error = resume_body_error(true, matches!(action, ByteExit::TailCall(..)), native);
+                    let frame_run = if error.is_none() {
+                        // Frame trace of this invocation, including its
+                        // eventual reset. The frame projection is supplied,
+                        // not extracted from run_thread.
+                        let Ghost(frames) = any_sequence(moves, native, None, 0, true, None);
+                        Ghost(Some(frames))
+                    } else {
+                        Ghost(None::<Log>)
+                    };
+                    let ticket = Ghost(i as nat);
+                    let waiting = Waiting { id: *id, ticket, frame_run, caller,
+                        saved_yield, saved_depth, floor: native, stack };
+                    proof {
+                        parked_push(s, table, root, base, base_yield, here, waiting);
+                        ticket_push(s, waiting, started, left, i as nat);
+                        started = started.insert(i as nat);
+                        added = true;
+                    }
+                    park_child(&mut children, waiting, ());
+                } else {
+                    restore_resume_depth(&mut native, &mut sync, saved_depth);
+                }
+            },
+            HeapMove::Run(depth, pending) => {
+                if children.len() > 0 && *depth >= children[children.len() - 1].floor
+                    && *depth < usize::MAX - *pending
+                {
+                    native = *depth;
+                    sync = *pending;
+                }
+            },
+            HeapMove::Reset(id) if children.len() == 0 || *id != current => {
+                // An ancestor remains Active; begin_close refuses it.
+                if let Some(mut state) = states.remove(id) {
+                    if begin_close(&mut state, false).is_some() { state = State::Dead; }
+                    proof { parked_update(s, table, root, base, base_yield, here, *id, state); }
+                    let ghost published = state;
+                    states.insert(*id, state);
+                    assert(states@ =~= table.insert(*id, published));
+                }
+            },
+            HeapMove::Yield | HeapMove::Return | HeapMove::Raise | HeapMove::Reset(_) => {
+                if let Some(child) = take_child(&mut children) {
+                    proof {
+                        ticket_pop(s, started, left, i as nat);
+                        parked_at(s, table, root, base, base_yield, here, s.len() - 1);
+                        assert(child.frame_run@ is Some ==> completed_run(child.frame_run@->Some_0));
+                    }
+                    let mut stack = child.stack;
+                    forget_pairs(&mut stack);
+                    let result = match event {
+                        HeapMove::Yield => Ok((Vec::new(), true)),
+                        HeapMove::Raise => Err((Value::Nil, Failure::Runtime)),
+                        _ => Ok((Vec::new(), false)),
+                    };
+                    let (state, _) = publish(stack, result);
+                    proof { parked_pop(s, table, root, base, base_yield, here, state); }
+                    states.insert(child.id, state);
+                    exchange(&mut yield_depth, child.saved_yield);
+                    exchange(&mut current, child.caller);
+                    restore_resume_depth(&mut native, &mut sync, child.saved_depth);
+                    proof {
+                        assert((native, sync, current, yield_depth) ==
+                            (child.saved_depth.0, child.saved_depth.1, child.caller, child.saved_yield));
+                        left = left.insert(child.ticket@);
+                        assert(children@ =~= s.take((s.len() - 1) as int));
+                    }
+                }
+            },
+        }
+        if i < events.len() {
+            proof { if !added { ticket_advance(children@, started, left, i as nat); } }
+            i += 1;
+        }
+    }
+    assert((native, sync, current, yield_depth) == (base.0, base.1, root, base_yield));
+    proof { reveal(lifecycle); }
+    assert(forall |ticket: nat| #[trigger] started.contains(ticket) ==> left.contains(ticket));
 }
 
 proof fn boundary_is_innermost(s: Seq<Activation>, n: nat)

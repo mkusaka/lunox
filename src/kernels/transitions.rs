@@ -8,8 +8,6 @@ use crate::kernels::handler_frames::native_call_full;
 #[cfg(not(verus_keep_ghost))]
 use crate::kernels::protected::{protected_boundary, repay_native};
 #[cfg(not(verus_keep_ghost))]
-use crate::vm::Value;
-#[cfg(not(verus_keep_ghost))]
 use crate::vm::Values;
 #[cfg(not(verus_keep_ghost))]
 use crate::vm::bytevm::ByteExit;
@@ -25,6 +23,8 @@ use crate::vm::coroutine::PairsSlots;
 use crate::vm::coroutine::ProtectedHandler;
 #[cfg(not(verus_keep_ghost))]
 use crate::vm::coroutine::Stack;
+#[cfg(not(verus_keep_ghost))]
+use crate::vm::{NATIVE_LIMIT, Value};
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub(crate) enum Failure {
@@ -103,6 +103,105 @@ pub(crate) enum State {
     Suspended(Stack),
     Failed(Stack, Value, Failure),
     Dead,
+}
+
+// A remote main state uses the host's admission rule, not Lua's status
+// string. An active thread cannot be a new child, even for the host.
+#[inline(always)]
+#[cfg_attr(verus_keep_ghost, verus_spec(error =>
+    ensures error == if (id == 0 && !remote) || (state matches Some(s) && *s is Active) {
+        Some("cannot resume non-suspended coroutine")
+    } else if !remote && (id == current || !(state matches Some(s) && (*s is New || *s is Suspended))) {
+        Some("cannot resume dead coroutine")
+    } else if counted && native >= 200 {
+        Some("C stack overflow")
+    } else { None },
+))]
+pub(crate) fn resume_refusal(
+    id: usize,
+    current: usize,
+    remote: bool,
+    state: Option<&State>,
+    counted: bool,
+    native: usize,
+) -> Option<&'static str> {
+    if (id == 0 && !remote) || matches!(state, Some(State::Active)) {
+        Some("cannot resume non-suspended coroutine")
+    } else if !remote
+        && (id == current || !matches!(state, Some(State::New(_) | State::Suspended(_))))
+    {
+        Some("cannot resume dead coroutine")
+    } else if counted && native >= NATIVE_LIMIT {
+        Some("C stack overflow")
+    } else {
+        None
+    }
+}
+
+// The heap path crosses the same native boundary as with_dispatch_depth.
+#[inline(always)]
+#[cfg_attr(verus_keep_ghost, verus_spec(saved =>
+    requires *old(native) as int + *old(sync) as int <= usize::MAX,
+    ensures saved == (*old(native), *old(sync)),
+        *final(native) == *old(native) + *old(sync), *final(sync) == 0,
+))]
+pub(crate) fn fold_resume_depth(native: &mut usize, sync: &mut usize) -> (usize, usize) {
+    let pending = exchange(sync, 0);
+    let depth = *native;
+    *native += pending;
+    (depth, pending)
+}
+
+#[inline(always)]
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    ensures (*final(native), *final(sync)) == saved,
+))]
+pub(crate) fn restore_resume_depth(native: &mut usize, sync: &mut usize, saved: (usize, usize)) {
+    (*native, *sync) = saved;
+}
+
+#[inline(always)]
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires *old(native) < usize::MAX,
+    ensures out == *old(native), *final(native) == out + 1,
+))]
+pub(crate) fn enter_resume_level(native: &mut usize) -> usize {
+    let floor = *native + 1;
+    exchange(native, floor)
+}
+
+#[inline(always)]
+#[cfg_attr(verus_keep_ghost, verus_spec(error =>
+    ensures error == if counted && new && floor >= 200 { Some("C stack overflow") } else { None },
+))]
+pub(crate) fn resume_body_error(counted: bool, new: bool, floor: usize) -> Option<&'static str> {
+    if counted && new && floor >= NATIVE_LIMIT {
+        Some("C stack overflow")
+    } else {
+        None
+    }
+}
+
+#[inline(always)]
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires old(children).len() < usize::MAX,
+    ensures final(children)@ == old(children)@.push(child), out == start,
+))]
+pub(crate) fn park_child<T, A>(children: &mut Vec<T>, child: T, start: A) -> A {
+    children.push(child);
+    start
+}
+
+#[inline(always)]
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures if old(children)@.len() == 0 {
+        out.is_none() && final(children)@ == old(children)@
+    } else {
+        out == Some(old(children)@.last()) && final(children)@ == old(children)@.drop_last()
+    },
+))]
+pub(crate) fn take_child<T>(children: &mut Vec<T>) -> Option<T> {
+    children.pop()
 }
 
 // Take the parked frames of a thread that can run. A refusal must leave
