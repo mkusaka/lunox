@@ -128,9 +128,10 @@ wrapper) calls its close methods one native level above its caller, as
 `reset-close-depth.lua` and `c-host/boundaries.c` compare, including the
 close lists of C functions parked by a yield or `lua_callk`.
 
-Between the 200th and the 220th native level, where Lua's handlers run on a
-reserve, Lunox refuses every metamethod call. An `__index` chain in a message
-handler entered 196 `pcall` deep counts 0 calls where Lua counts 17.
+Native calls fail at level 200 and at 220 or higher; message handlers
+can use levels 201 through 219. `handler-reserve.lua` compares the call
+counts and failure messages with Lua, including the `__index` chain in a
+handler entered 196 `pcall` deep (17 calls; previously none in Lunox).
 
 A close list of a parked C function that recovery runs after a resume leaves
 one level more than in Lua (195 against 194 from the top).
@@ -181,17 +182,22 @@ status 1, where `lua.c` ends by SIGPIPE. The binary from
 last flush of standard output fails, which `lua.c` ignores.
 The standalone Rust `lexer::lex` API rejects unrecognized bytes directly.
 
+An oversized numeric `for` reports a generic bytecode index error instead
+of the parser span diagnostic. Reproduction for the lowering lane:
+
+```lua
+local _, message = load("local x=0; for i=1,1 do " .. ("x=x+1;"):rep(65536) .. " end", "=loop")
+print(message)
+```
+
+Lua prints `loop:1: control structure too long near 'end'`; Lunox prints
+`bytecode index out of range`. `numeric_loop` in `src/kernels/statement.rs`
+propagates the failed 17-bit encoding without the parser location.
+
 When a Lua comparator fails with a runtime error inside `table.sort`, the
 traceback seen by an `xpcall` handler has one extra entry without a line
 number. `luaL_dofile` on an absolute path reports errors with the file name
 only, where Lua keeps the path as given.
-In the standalone `--temp-files` workspace, `print(pcall(dofile,
-"absent.lua"))` prints `false` and `no such file` for a missing file.
-The C-locale reference prints `false` and
-`cannot open absent.lua: No such file or directory`. `file_chunk` passes
-through the workspace reader's diagnostic in the standalone build; the
-C-peer path constructs Lua's file diagnostic. This is separate from errors
-reported after opening a file.
 
 ## Reproduction and triage
 
@@ -233,8 +239,10 @@ and pipes. The same check covers 35 nested entries in the reference
 including searchers, metatables and stream methods. This measures names
 and types only. The I/O and command integration tests exercise finalizer
 timing, iterator reachability and exit statuses without launching a shell.
-Environment initialization is opt-in. Lunox accepts `-h` as a help
-option. Parse error wording and C stack frames visible to error-object
+Environment initialization is opt-in. With `LUA_CPATH='prefix;;suffix'`,
+`--allow-env -e 'print(package.cpath)'` expands `;;` with Lunox's empty
+native search default; the reference inserts its compiled-in native paths.
+Lunox accepts `-h` as a help option. Parse error wording and C stack frames visible to error-object
 formatters can differ. The CLI comparison checks selected diagnostic
 fragments where program names and stack frames vary.
 The register boundary fixture checks the function slot, method receiver,
@@ -460,6 +468,9 @@ can request additional debug commands. The interpreter does not export
 C symbols or give guest programs raw pointers.
 
 When comparing limits, account for VM-specific frame sizes.
+`local function f(n) if n > 0 then f(n - 1) end end; f(8000); print(42)`
+prints `42` in Lua but fails with `coroutine stack overflow` in Lunox's
+heap dispatcher (`FRAME_LIMIT = 4096`); reported to the coroutine lane.
 `table.unpack` caps the result count at one million and allocation may
 fail earlier. The C limit also depends on available stack slots. With
 explicit indices, both evaluate the sequence length first, including

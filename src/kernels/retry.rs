@@ -45,21 +45,6 @@ pub(crate) fn next_handler_depth(depth: usize) -> Option<(usize, bool)> {
     }
 }
 
-// A message handler entered after an overflow can still make protected
-// calls until the error-handling reserve is exhausted.
-#[inline]
-#[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    ensures
-        out.is_some() == native_protection_fails(depth + pending + 1),
-))]
-pub(crate) fn protected_native_error(depth: usize, pending: usize) -> Option<&'static str> {
-    match depth.saturating_add(pending).saturating_add(1) {
-        NATIVE_LIMIT => Some("C stack overflow"),
-        depth if depth >= NATIVE_LIMIT / 10 * 11 => Some("error in error handling"),
-        _ => None,
-    }
-}
-
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     ensures out == (!handler || depth >= 200),
 ))]

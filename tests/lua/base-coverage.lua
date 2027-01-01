@@ -25,6 +25,11 @@ local ok, why = pcall(dofile, name)
 local first, last = assert(why:find(name, 1, true))
 print(ok, why:sub(1, first - 1) .. "<file>" .. why:sub(last + 1))
 assert(os.remove(name))
+local missing, detail = loadfile(name)
+ok, why = pcall(dofile, name)
+assert(not ok and missing == nil and why == detail)
+first, last = assert(detail:find(name, 1, true))
+print(detail:sub(1, first - 1) .. "<file>" .. detail:sub(last + 1))
 
 -- All these operations call lua_gc while a finalizer is running.
 local function finalize()

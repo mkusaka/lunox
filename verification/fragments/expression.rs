@@ -183,7 +183,7 @@ pub(crate) closed spec fn eval(e: Expr, g: Scope, x: Ctx, s: Store) -> Option<(V
             None => None,
         },
         Expr::Unary(op, inner) => match eval(*inner, g, x, s) {
-            Some((v, t)) => match unary(op@, v) { Some(r) => Some((r, t)), None => None },
+            Some((v, t)) => unary_action(op@)(x, v, t),
             None => None,
         },
         Expr::Binary(op, left, right, _) => match eval(*left, g, x, s) {
@@ -248,36 +248,36 @@ pub(crate) closed spec fn concatenate(parts: Seq<Expr>, g: Scope, x: Ctx, s: Sto
     decreases parts, 4int,
 {
     match evals(parts, g, x, s) {
-        Some((values, t)) => match super::super::strings::result(&x.l, values) {
-            Some(v) => Some((v, t)), None => None,
-        },
+        Some((values, t)) => concat_result(x, values, t),
         None => None,
     }
 }
 
-// No call can run while e is evaluated, so the store stays as it was.
+// No explicit call or modeled metamethod request can run.
 pub(crate) closed spec fn calls_free(e: Expr) -> bool
     decreases e,
 {
     match e {
         Expr::Call(..) | Expr::Method(..) => false,
         Expr::Paren(inner) => calls_free(*inner),
-        Expr::Unary(_, inner) => calls_free(*inner),
+        Expr::Unary(op, inner) => op@ == "not"@ && calls_free(*inner),
         Expr::Index(table, key) => calls_free(*table) && calls_free(*key),
-        Expr::Binary(_, left, right, _) => calls_free(*left) && calls_free(*right),
+        Expr::Binary(op, left, right, _) => op@ != ".."@ && event(op@).is_none() && calls_free(*left) && calls_free(*right),
         Expr::Chain(first, steps) => calls_free(*first)
-            && forall |i: int| 0 <= i < steps@.len() ==> calls_free(#[trigger] steps@[i].1),
-        Expr::Concat(parts) => forall |i: int| 0 <= i < parts@.len() ==> calls_free(#[trigger] parts@[i]),
+            && forall |i: int| 0 <= i < steps@.len() ==> quiet_step(#[trigger] steps@[i]),
+        Expr::Concat(_) => false,
         _ => true,
     }
 }
 
-pub(crate) closed spec fn quiet_list(es: Seq<Expr>) -> bool {
-    forall |i: int| 0 <= i < es.len() ==> calls_free(#[trigger] es[i])
+pub(crate) open spec fn quiet_step(step: (&'static str, Expr)) -> bool
+    decreases step,
+{
+    step.0@ != ".."@ && event(step.0@).is_none() && calls_free(step.1)
 }
 
-pub(crate) closed spec fn binary_value(x: Ctx, op: Seq<char>, a: Value, b: Value) -> Option<Value> {
-    if op == ".."@ { super::super::strings::result(&x.l, seq![a, b]) } else { operate(op, a, b) }
+pub(crate) closed spec fn quiet_list(es: Seq<Expr>) -> bool {
+    forall |i: int| 0 <= i < es.len() ==> calls_free(#[trigger] es[i])
 }
 
 pub(crate) closed spec fn combine(op: Seq<char>, v: Value, right: Expr, g: Scope, x: Ctx, s: Store) -> Option<(Value, Store)>
@@ -286,7 +286,7 @@ pub(crate) closed spec fn combine(op: Seq<char>, v: Value, right: Expr, g: Scope
     if logical(op) && live(v) == (op == "or"@) { Some((v, s)) } else {
         match eval(right, g, x, s) {
             Some((w, t)) => if logical(op) { Some((w, t)) } else {
-                match binary_value(x, op, v, w) { Some(r) => Some((r, t)), None => None }
+                binary_effect(x, op, v, w, t)
             },
             None => None,
         }
@@ -312,7 +312,9 @@ pub(crate) closed spec fn place_of(e: Expr, g: Scope, x: Ctx, s: Store) -> Optio
         Expr::Index(table, key) => if hidden(*table, g) || pending(*table, *key, g, x) { None } else {
             match eval(*table, g, x, s) {
                 Some((t, u)) => match eval(*key, g, x, u) {
-                    Some((k, w)) => match field(t, k) { Some(r) => Some((r, w)), None => None },
+                    Some((k, w)) => if stable_receiver(*table, g, x, u, w) {
+                        match field(t, k) { Some(r) => Some((r, w)), None => None }
+                    } else { None },
                     None => None,
                 },
                 None => None,
@@ -328,12 +330,26 @@ pub(crate) struct Scope { locals: Seq<(String, usize)>, vararg: Option<Seq<char>
 
 // Emission of these keys ends by moving the pending result to another
 // register, as luaK_indexed does. That edit has no theorem yet.
-// An upvalue table is read after its key, as the reference does. A key that
-// can call might assign the upvalue, so that order has no meaning either.
 pub(crate) closed spec fn pending(table: Expr, key: Expr, g: Scope, x: Ctx) -> bool {
-    (unplaced(key) || !calls_free(key)) && match table {
-        Expr::Var(name) => slot(name@, g).is_none() && find(x.cap, name@).is_some(),
-        _ => false,
+    unplaced(key) && captured_receiver(table, g, x).is_some()
+}
+
+pub(crate) closed spec fn captured_receiver(table: Expr, g: Scope, x: Ctx) -> Option<int> {
+    match table {
+        Expr::Var(name) => if slot(name@, g).is_none() { find(x.cap, name@) } else { None },
+        _ => None,
+    }
+}
+
+// Some emitted forms read the captured receiver after evaluating the key.
+// A key's effects are allowed as long as the receiver itself did not move.
+pub(crate) closed spec fn stable_receiver(table: Expr, g: Scope, x: Ctx, before: Store, after: Store) -> bool {
+    match captured_receiver(table, g, x) {
+        Some(id) => {
+            let at = x.l.up@[id] - x.l.regs.len();
+            before.outside[at] == after.outside[at]
+        },
+        None => true,
     }
 }
 
@@ -352,6 +368,20 @@ pub(crate) closed spec fn hidden_name(name: Seq<char>, g: Scope) -> bool {
 
 pub(crate) closed spec fn meaning(e: Expr, g: Scope) -> M { |x: Ctx, s: Store| eval(e, g, x, s) }
 
+pub(crate) closed spec fn binary_effect(x: Ctx, op: Seq<char>, a: Value, b: Value, s: Store) -> Option<(Value, Store)> {
+    if op == ".."@ { concat_result(x, seq![a, b], s) } else {
+        match operate(op, a, b) {
+            Some(v) => Some((v, s)),
+            None => match event(op) {
+                Some(e) => if a is Table || b is Table {
+                    request_value(x, Request::Arithmetic((e - 6) as usize), seq![a, b], s)
+                } else { None },
+                None => None,
+            },
+        }
+    }
+}
+
 // Everything outside the function. What a request does is not known, and
 // both the source and the machine ask with the same operands and heap.
 pub(crate) enum Request {
@@ -359,6 +389,11 @@ pub(crate) enum Request {
     Call(int),
     // Select and invoke the binary metamethod for this event (ADD = 0).
     Arithmetic(usize),
+    // UNM, BNOT or LEN. Lua supplies the same operand twice.
+    Unary(u32),
+    Concat,
+    // The number-spelling/interning interface, checked against joined bytes.
+    ConcatNumber,
 }
 
 // The part of a Store, and of a machine state, that the frame does not hold.
@@ -374,6 +409,16 @@ pub(crate) closed spec fn ask(r: Request, operands: Seq<Value>, h: Heap) -> Opti
         Some(out) => if out.1.outside.len() == h.outside.len() { Some(out) } else { None },
         None => None,
     }
+}
+
+// A requested value cannot write any cell of the current register frame.
+pub(crate) closed spec fn request_value(x: Ctx, req: Request, args: Seq<Value>, s: Store) -> Option<(Value, Store)> {
+    if super::super::capture::detached(&x.l, 0) {
+        match ask(req, args, Heap { outside: s.outside, log: s.log, id: s.id }) {
+            Some((vs, h)) => Some((first_result(vs), Store { locals: s.locals, outside: h.outside, log: h.log, id: h.id })),
+            None => None,
+        }
+    } else { None }
 }
 
 pub(crate) closed spec fn heap(l: Layout, a: Snapshot) -> Heap {
@@ -427,8 +472,19 @@ pub(crate) closed spec fn arithmetic_packet(l: Layout, a: Snapshot, code: Seq<u3
     } else { None }
 }
 
+pub(crate) closed spec fn unary_tag(w: u32) -> bool { tag(w) == 49 || tag(w) == 50 || tag(w) == 52 }
+
+pub(crate) closed spec fn unary_packet(l: Layout, a: Snapshot, code: Seq<u32>) -> Option<(Request, Seq<Value>)> {
+    let w = code[a.3];
+    let v = a.0[b_of(w)];
+    if 0 <= a.3 < code.len() && unary_tag(w) && a_of(w) < l.regs.len() && b_of(w) < l.regs.len() <= a.0.len()
+        && v is Table { Some((Request::Unary(tag(w)), seq![v, v])) }
+    else { None }
+}
+
 pub(crate) closed spec fn math_answer(l: Layout, a: Snapshot, code: Seq<u32>) -> Option<(Seq<Value>, Heap)> {
-    match arithmetic_packet(l, a, code) {
+    let packet = if unary_tag(code[a.3]) { unary_packet(l, a, code) } else { arithmetic_packet(l, a, code) };
+    match packet {
         Some((request, args)) => ask(request, args, heap(l, a)),
         None => None,
     }
@@ -441,13 +497,126 @@ pub(crate) closed spec fn first_result(vs: Seq<Value>) -> Value {
 pub(crate) closed spec fn math_answered(l: Layout, a: Snapshot, code: Seq<u32>) -> Snapshot {
     let (vs, h) = math_answer(l, a, code).unwrap();
     let n = l.regs.len() as int;
-    (a.0.take(n).update(a_of(code[a.3]), first_result(vs)) + h.outside, h.log, h.id, a.3 + 2)
+    (a.0.take(n).update(a_of(code[a.3]), first_result(vs)) + h.outside, h.log, h.id,
+        a.3 + if unary_tag(code[a.3]) { 1int } else { 2int })
+}
+
+pub(crate) closed spec fn concat_pair_result(l: Layout, left: Value, right: Value, h: Heap) -> Option<(Value, Heap)> {
+    if left is Text && right is Text {
+        match super::super::strings::joined(&l, left, right) { Some(v) => Some((v, h)), None => None }
+    } else if left is FloatImmediate || right is FloatImmediate { None }
+    else if (left is Text || left is Int) && (right is Text || right is Int) {
+        match ask(Request::ConcatNumber, seq![left, right], h) {
+            Some((vs, t)) => if t == h && super::super::strings::joined(&l, left, right) == Some(first_result(vs)) {
+                Some((first_result(vs), h))
+            } else { None },
+            None => None,
+        }
+    } else if super::super::capture::detached(&l, 0) {
+        match ask(Request::Concat, seq![left, right], h) {
+            Some((vs, t)) => Some((first_result(vs), t)), None => None,
+        }
+    } else { None }
+}
+
+// Reduce from the right, passing the result and heap to the next pair.
+pub(crate) closed spec fn concat_reduce(l: Layout, vs: Seq<Value>, h: Heap) -> Option<(Value, Heap)>
+    decreases vs.len(),
+{
+    if vs.len() == 0 { None } else if vs.len() == 1 { Some((vs[0], h)) } else {
+        match concat_reduce(l, vs.skip(1), h) {
+            Some((r, t)) => concat_pair_result(l, vs[0], r, t), None => None,
+        }
+    }
+}
+
+pub(crate) closed spec fn concat_needs_service(vs: Seq<Value>) -> bool {
+    vs.len() >= 2 && exists |i: int| 0 <= i < vs.len() && !(#[trigger] vs[i] is Text)
+}
+
+pub(crate) closed spec fn concat_result(x: Ctx, vs: Seq<Value>, s: Store) -> Option<(Value, Store)> {
+    match super::super::strings::result(&x.l, vs) {
+        Some(v) => Some((v, s)),
+        None => if concat_needs_service(vs) {
+            match concat_reduce(x.l, vs, Heap { outside: s.outside, log: s.log, id: s.id }) {
+                Some((v, h)) => Some((v, Store { locals: s.locals, outside: h.outside, log: h.log, id: h.id })),
+                None => None,
+            }
+        } else { None },
+    }
+}
+
+// The leftmost table must see the middle/right answer, not the middle table.
+proof fn concat_request_order(x: Ctx, s: Store, left: usize, mid: usize, right: usize, interim: usize,
+                              h: Heap, k: Heap, v: Value)
+    requires
+        super::super::capture::detached(&x.l, 0), h.outside.len() == s.outside.len() == k.outside.len(),
+        world(Request::Concat, seq![Value::Table(mid), Value::Table(right)],
+            Heap { outside: s.outside, log: s.log, id: s.id }) == Some((seq![Value::Table(interim)], h)),
+        world(Request::Concat, seq![Value::Table(left), Value::Table(interim)], h) == Some((seq![v], k)),
+    ensures concat_result(x, seq![Value::Table(left), Value::Table(mid), Value::Table(right)], s)
+        == Some((v, Store { locals: s.locals, outside: k.outside, log: k.log, id: k.id })),
+{
+    let vs = seq![Value::Table(left), Value::Table(mid), Value::Table(right)];
+    assert(vs.skip(1) =~= seq![Value::Table(mid), Value::Table(right)]);
+    assert(vs.skip(1).skip(1) =~= seq![Value::Table(right)]);
+    assert(concat_needs_service(vs)) by { assert(vs[0] is Table); }
+    super::super::strings::reject_nontext(&x.l, vs, 0);
+    let initial = Heap { outside: s.outside, log: s.log, id: s.id };
+    let rest = vs.skip(1);
+    assert(concat_reduce(x.l, rest.skip(1), initial) == Some((Value::Table(right), initial)));
+    assert(concat_pair_result(x.l, Value::Table(mid), Value::Table(right), initial) == Some((Value::Table(interim), h)));
+    assert(concat_reduce(x.l, rest, initial) == Some((Value::Table(interim), h)));
+}
+
+pub(crate) closed spec fn concat_answer(l: Layout, a: Snapshot, code: Seq<u32>) -> Option<(Value, Heap)> {
+    let w = code[a.3];
+    let base = a_of(w);
+    let n = b_of(w);
+    let vs = a.0.subrange(base, base + n);
+    if 0 <= a.3 < code.len() && tag(w) == 53 && base + n <= l.regs.len() <= a.0.len() && concat_needs_service(vs) {
+        concat_reduce(l, vs, heap(l, a))
+    } else { None }
+}
+
+pub(crate) closed spec fn concat_answered(l: Layout, a: Snapshot, code: Seq<u32>) -> Snapshot {
+    let (v, h) = concat_answer(l, a, code).unwrap();
+    let n = l.regs.len() as int;
+    (a.0.take(n).update(a_of(code[a.3]), v) + h.outside, h.log, h.id, a.3 + 1)
+}
+
+proof fn unanswered_concat(l: Layout, vs: Seq<Value>, h: Heap)
+    requires forall |r: Request, o: Seq<Value>, h: Heap| (#[trigger] world(r, o, h)).is_none(),
+    ensures concat_needs_service(vs) ==> concat_reduce(l, vs, h).is_none(),
+    decreases vs.len(),
+{
+    if concat_needs_service(vs) && concat_reduce(l, vs, h).is_some() {
+        let rest = vs.skip(1);
+        unanswered_concat(l, rest, h);
+        let i = choose |i: int| 0 <= i < vs.len() && !(#[trigger] vs[i] is Text);
+        if i > 0 && rest.len() >= 2 {
+            assert(rest[i - 1] == vs[i]);
+            assert(concat_needs_service(rest));
+        } else {
+            let (r, t) = concat_reduce(l, rest, h).unwrap();
+            assert(i == 0 || r == vs[i]);
+            assert(concat_pair_result(l, vs[0], r, t).is_none());
+        }
+    }
+}
+
+proof fn concat_keeps_size(l: Layout, vs: Seq<Value>, h: Heap)
+    ensures concat_reduce(l, vs, h).is_some() ==> concat_reduce(l, vs, h).unwrap().1.outside.len() == h.outside.len(),
+    decreases vs.len(),
+{
+    if vs.len() >= 2 { concat_keeps_size(l, vs.skip(1), h); }
 }
 
 // The mixed trace, which asks the world where its own step does not apply.
 pub(crate) closed spec fn world_step(l: Layout, a: Snapshot, code: Seq<u32>) -> Snapshot {
     if valid(&l, a.0, a.1, a.2, a.3, code) { transition(&l, a.0, a.1, a.2, a.3, code) }
     else if asks(l, a, code) { answered(l, a, code) }
+    else if tag(code[a.3]) == 53 { concat_answered(l, a, code) }
     else { math_answered(l, a, code) }
 }
 
@@ -455,7 +624,8 @@ pub(crate) closed spec fn world_trace(l: Layout, a: Snapshot, code: Seq<u32>, n:
     decreases n,
 {
     if n == 0 { Some(a) }
-    else if !(valid(&l, a.0, a.1, a.2, a.3, code) || asks(l, a, code) || math_answer(l, a, code).is_some()) { None }
+    else if !(valid(&l, a.0, a.1, a.2, a.3, code) || asks(l, a, code) || math_answer(l, a, code).is_some()
+        || concat_answer(l, a, code).is_some()) { None }
     else { world_trace(l, world_step(l, a, code), code, (n - 1) as nat) }
 }
 
@@ -507,6 +677,9 @@ proof fn unanswered(l: Layout, a: Snapshot, code: Seq<u32>, n: nat)
 {
     assert(!asks(l, a, code));
     assert(math_answer(l, a, code).is_none());
+    let w = code[a.3];
+    unanswered_concat(l, a.0.subrange(a_of(w), a_of(w) + b_of(w)), heap(l, a));
+    assert(concat_answer(l, a, code).is_none());
     if n > 0 && valid(&l, a.0, a.1, a.2, a.3, code) {
         unanswered(l, transition(&l, a.0, a.1, a.2, a.3, code), code, (n - 1) as nat);
     }
@@ -523,6 +696,20 @@ proof fn answer_math(l: Layout, a: Snapshot, code: Seq<u32>, event: usize, left:
         ask(Request::Arithmetic(event), seq![left, right], heap(l, a)) == Some((vs, h)),
     ensures reaches(l, code, a,
         (a.0.take(l.regs.len() as int).update(dest, first_result(vs)) + h.outside, h.log, h.id, a.3 + 2)),
+{
+    assert(!asks(l, a, code));
+    let b = math_answered(l, a, code);
+    assert(world_trace(l, b, code, 0) == Some(b));
+    assert(world_trace(l, a, code, 1) == Some(b));
+}
+
+proof fn answer_unary(l: Layout, a: Snapshot, code: Seq<u32>, op: u32, v: Value, dest: int, vs: Seq<Value>, h: Heap)
+    requires
+        !valid(&l, a.0, a.1, a.2, a.3, code), a_of(code[a.3]) == dest, unary_tag(code[a.3]),
+        unary_packet(l, a, code) == Some((Request::Unary(op), seq![v, v])),
+        ask(Request::Unary(op), seq![v, v], heap(l, a)) == Some((vs, h)),
+    ensures reaches(l, code, a,
+        (a.0.take(l.regs.len() as int).update(dest, first_result(vs)) + h.outside, h.log, h.id, a.3 + 1)),
 {
     assert(!asks(l, a, code));
     let b = math_answered(l, a, code);
@@ -732,6 +919,21 @@ proof fn relax(start: int, g: Gen, m: M, r: int, lo: int, direct: bool, low: int
     }
 }
 
+pub(crate) type ValueAction = spec_fn(Ctx, Value, Store) -> Option<(Value, Store)>;
+
+pub(crate) closed spec fn acted(m: M, f: ValueAction) -> M {
+    |x: Ctx, s: Store| match m(x, s) { Some((v, t)) => f(x, v, t), None => None }
+}
+
+pub(crate) closed spec fn unary_action(op: Seq<char>) -> ValueAction {
+    |x: Ctx, v: Value, s: Store| match unary(op, v) {
+        Some(w) => Some((w, s)),
+        None => if (op == "-"@ || op == "~"@ || op == "#"@) && v is Table {
+            request_value(x, Request::Unary(unary_code(op)), seq![v, v], s)
+        } else { None },
+    }
+}
+
 // Append one word that turns the value in src into f of it in dest.
 pub(crate) closed spec fn mapped(m: M, f: spec_fn(Ctx, Value) -> Option<Value>) -> M {
     |x: Ctx, s: Store| match m(x, s) {
@@ -758,24 +960,48 @@ proof fn write_value(x: Ctx, code: Seq<u32>, d: Snapshot, dest: int, v: Value, p
     assert(d.0.take(n).update(dest, v) + d.0.skip(n) =~= d.0.update(dest, v));
 }
 
-proof fn land(a: Gen, b: Gen, x: Ctx, code: Seq<u32>, c: Snapshot, out: (Value, Store), d: Snapshot,
-              src: int, lo: int, dest: int, v: Value) -> (e: Snapshot)
+// A handled operation writes its destination and adopts the resulting heap.
+pub(crate) closed spec fn after_value(x: Ctx, d: Snapshot, out: (Value, Store), dest: int, end: int) -> Snapshot {
+    (d.0.take(x.l.regs.len() as int).update(dest, out.0) + out.1.outside, out.1.log, out.1.id, end)
+}
+
+pub(crate) closed spec fn completed_value(x: Ctx, code: Seq<u32>, d: Snapshot, s: Store, out: (Value, Store),
+                                         dest: int, end: int) -> bool {
+    &&& out.1.locals == s.locals && out.1.outside.len() == s.outside.len()
+    &&& reaches(x.l, code, d, after_value(x, d, out, dest, end))
+}
+
+proof fn land_action(a: Gen, b: Gen, x: Ctx, code: Seq<u32>, c: Snapshot, d: Snapshot, old: (Value, Store),
+                     out: (Value, Store), src: int, lo: int, dest: int) -> (e: Snapshot)
     requires
-        lands(a, x, code, c, out, d, src, lo, false), later(0, a, b), 0 <= dest < x.l.regs.len() <= c.0.len(),
-        reaches(x.l, code, d, (d.0.update(dest, v), d.1, d.2, b.code.len() as int)),
-    ensures lands(b, x, code, c, (v, out.1), e, dest, lo, true),
+        lands(a, x, code, c, old, d, src, lo, false), grows(a, b), 0 <= dest < x.l.regs.len() <= c.0.len(),
+        completed_value(x, code, d, old.1, out, dest, b.code.len() as int),
+    ensures lands(b, x, code, c, out, e, dest, lo, true),
 {
-    let e: Snapshot = (d.0.update(dest, v), d.1, d.2, b.code.len() as int);
+    let n = x.l.regs.len() as int;
+    let e = after_value(x, d, out, dest, b.code.len() as int);
     join(x.l, code, c, d, e);
-    assert(e.0.skip(x.l.regs.len() as int) =~= d.0.skip(x.l.regs.len() as int));
+    assert(e.0.skip(n) =~= out.1.outside);
+    assert forall |i: int| 0 <= i < c.0.len() && i < lo && i < n && i != dest implies #[trigger] e.0[i] == c.0[i] by {
+        assert(d.0[i] == c.0[i]);
+    }
     e
+}
+
+proof fn primitive_completed(x: Ctx, code: Seq<u32>, d: Snapshot, v: Value, s: Store, dest: int, end: int)
+    requires
+        0 <= dest < x.l.regs.len() <= d.0.len(), s.outside == d.0.skip(x.l.regs.len() as int), s.log == d.1, s.id == d.2,
+        reaches(x.l, code, d, (d.0.update(dest, v), d.1, d.2, end)),
+    ensures completed_value(x, code, d, s, (v, s), dest, end),
+{
+    assert(after_value(x, d, (v, s), dest, end).0 =~= d.0.update(dest, v));
 }
 
 pub(crate) closed spec fn unary_code(op: Seq<char>) -> u32 {
     if op == "not"@ { 51 } else if op == "-"@ { 49 } else if op == "~"@ { 50 } else { 52 }
 }
 
-pub(crate) closed spec fn unary_meaning(op: Seq<char>, m: M) -> M { mapped(m, |x: Ctx, v: Value| unary(op, v)) }
+pub(crate) closed spec fn unary_meaning(op: Seq<char>, m: M) -> M { acted(m, unary_action(op)) }
 
 proof fn unary_word(start: int, a: Gen, b: Gen, m: M, op: Seq<char>, src: int, lo: int, dest: int, w: u32)
     requires
@@ -783,19 +1009,8 @@ proof fn unary_word(start: int, a: Gen, b: Gen, m: M, op: Seq<char>, src: int, l
         word(w, unary_code(op), dest, src, 0, false), dest < b.stack, a.top <= lo,
     ensures yields(start, b, unary_meaning(op, m), dest, lo, true),
 {
-    let f = unary_meaning(op, m);
-    assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(start, b, x, code, c)
-        && f(x, store(b, x, c)).is_some() implies
-        exists |d: Snapshot| #[trigger] lands(b, x, code, c, f(x, store(b, x, c)).unwrap(), d, dest, lo, true) by {
-        earlier(start, a, b, x, code, c);
-        let d = run(start, a, m, src, lo, false, x, code, c);
-        let out = m(x, store(a, x, c)).unwrap();
-        let v = unary(op, out.0).unwrap();
-        assert(code[d.3] == b.code[d.3]);
-        write_value(x, code, d, dest, v, d.3 + 1);
-        let e = land(a, b, x, code, c, out, d, src, lo, dest, v);
-        assert(lands(b, x, code, c, f(x, store(b, x, c)).unwrap(), e, dest, lo, true));
-    }
+    unary_step(a, b, op, dest, src);
+    step_one(start, a, b, m, unary_action(op), src, lo, dest);
 }
 
 // Syntax
@@ -1305,14 +1520,17 @@ proof fn pair(start: int, a: Gen, b: Gen, m1: M, m2: M, r1: int, r2: int, lo1: i
 // The appended words compute op on two registers in one step or more.
 pub(crate) closed spec fn operated(a: Gen, b: Gen, op: Seq<char>, dest: int, l: int, r: int) -> bool {
     grows(a, b) && forall |x: Ctx, code: Seq<u32>, d: Snapshot| #[trigger] starts(a.code.len() as int, b, x, code, d)
-        && l < x.l.regs.len() && r < x.l.regs.len() && binary_value(x, op, d.0[l], d.0[r]).is_some()
-        ==> reaches(x.l, code, d, (d.0.update(dest, binary_value(x, op, d.0[l], d.0[r]).unwrap()), d.1, d.2, b.code.len() as int))
+        && l < x.l.regs.len() && r < x.l.regs.len()
+        ==> match binary_effect(x, op, d.0[l], d.0[r], store(b, x, d)) {
+            Some(out) => completed_value(x, code, d, store(b, x, d), out, dest, b.code.len() as int),
+            None => true,
+        }
 }
 
 pub(crate) closed spec fn applied(op: Seq<char>, m1: M, m2: M) -> M {
     |x: Ctx, s: Store| match m1(x, s) {
         Some((v, t)) => match m2(x, t) {
-            Some((w, u)) => match binary_value(x, op, v, w) { Some(r) => Some((r, u)), None => None },
+            Some((w, u)) => binary_effect(x, op, v, w, u),
             None => None,
         },
         None => None,
@@ -1335,26 +1553,29 @@ proof fn operate_pair(start: int, a: Gen, b: Gen, op: Seq<char>, m1: M, m2: M, r
         let d = choose |d: Snapshot| #[trigger] lands(a, x, code, c, two, d, r2, lo, false)
             && 0 <= r1 < x.l.regs.len() && d.0[r1] == one.0;
         resumed(start, a, b, x, code, c, two, d, r2, lo);
-        let v = binary_value(x, op, one.0, two.0).unwrap();
-        let e = land(a, b, x, code, c, two, d, r2, lo, dest, v);
+        assert(store(b, x, d) == two.1);
+        let out = binary_effect(x, op, one.0, two.0, two.1).unwrap();
+        let e = land_action(a, b, x, code, c, d, two, out, r2, lo, dest);
         assert(lands(b, x, code, c, f(x, store(b, x, c)).unwrap(), e, dest, lo, true));
     }
 }
 
 // The same with one register and an operand held by the instruction.
-pub(crate) closed spec fn stepped(a: Gen, b: Gen, f: spec_fn(Ctx, Value) -> Option<Value>, dest: int, r: int) -> bool {
+pub(crate) closed spec fn stepped(a: Gen, b: Gen, f: ValueAction, dest: int, r: int) -> bool {
     grows(a, b) && forall |x: Ctx, code: Seq<u32>, d: Snapshot| #[trigger] starts(a.code.len() as int, b, x, code, d)
-        && r < x.l.regs.len() && f(x, d.0[r]).is_some()
-        ==> reaches(x.l, code, d, (d.0.update(dest, f(x, d.0[r]).unwrap()), d.1, d.2, b.code.len() as int))
+        && r < x.l.regs.len() ==> match f(x, d.0[r], store(b, x, d)) {
+            Some(out) => completed_value(x, code, d, store(b, x, d), out, dest, b.code.len() as int),
+            None => true,
+        }
 }
 
-proof fn step_one(start: int, a: Gen, b: Gen, m: M, f: spec_fn(Ctx, Value) -> Option<Value>, src: int, lo: int, dest: int)
+proof fn step_one(start: int, a: Gen, b: Gen, m: M, f: ValueAction, src: int, lo: int, dest: int)
     requires
         0 <= start <= a.code.len(), yields(start, a, m, src, lo, false), stepped(a, b, f, dest, src),
         a.top <= lo || lo == 255, 0 <= dest < b.stack,
-    ensures yields(start, b, mapped(m, f), dest, lo, true),
+    ensures yields(start, b, acted(m, f), dest, lo, true),
 {
-    let q = mapped(m, f);
+    let q = acted(m, f);
     assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(start, b, x, code, c)
         && q(x, store(b, x, c)).is_some() implies
         exists |d: Snapshot| #[trigger] lands(b, x, code, c, q(x, store(b, x, c)).unwrap(), d, dest, lo, true) by {
@@ -1362,35 +1583,49 @@ proof fn step_one(start: int, a: Gen, b: Gen, m: M, f: spec_fn(Ctx, Value) -> Op
         let out = m(x, store(b, x, c)).unwrap();
         let d = run(start, a, m, src, lo, false, x, code, c);
         resumed(start, a, b, x, code, c, out, d, src, lo);
-        let e = land(a, b, x, code, c, out, d, src, lo, dest, f(x, out.0).unwrap());
+        assert(store(b, x, d) == out.1);
+        let e = land_action(a, b, x, code, c, d, out, f(x, out.0, out.1).unwrap(), src, lo, dest);
         assert(lands(b, x, code, c, q(x, store(b, x, c)).unwrap(), e, dest, lo, true));
     }
 }
 
 // An operand followed by one step, in both result forms.
-proof fn operand_step(a: Gen, read: Gen, b: Gen, e: Expr, f: spec_fn(Ctx, Value) -> Option<Value>, src: int, dest: int, next: int)
+proof fn operand_step(a: Gen, read: Gen, b: Gen, e: Expr, f: ValueAction, src: int, dest: int, next: int)
     requires grows(a, read), placed(a, read, e, src, dest, next), stepped(read, b, f, dest, src), 0 <= dest < b.stack,
-    ensures grows(a, b), finished(a, b, mapped(meaning(e, a.scope), f), dest, next == dest),
+    ensures grows(a, b), finished(a, b, acted(meaning(e, a.scope), f), dest, next == dest),
 {
     grown(a, read, b);
     let start = a.code.len() as int;
     let lo = if next == dest { 255 } else { dest };
-    let m = mapped(meaning(e, a.scope), f);
+    let m = acted(meaning(e, a.scope), f);
     step_one(start, read, b, meaning(e, a.scope), f, src, lo, dest);
     relax(start, b, m, dest, lo, true, dest);
 }
 
 proof fn unary_step(a: Gen, b: Gen, op: Seq<char>, dest: int, src: int)
     requires emitted(a, b, unary_code(op), dest, src, 0, false), 0 <= dest < b.stack,
-    ensures stepped(a, b, |x: Ctx, v: Value| unary(op, v), dest, src),
+    ensures stepped(a, b, unary_action(op), dest, src),
 {
-    let f = |x: Ctx, v: Value| unary(op, v);
+    let f = unary_action(op);
     words();
     assert forall |x: Ctx, code: Seq<u32>, d: Snapshot| #[trigger] starts(a.code.len() as int, b, x, code, d)
-        && src < x.l.regs.len() && f(x, d.0[src]).is_some() implies
-        reaches(x.l, code, d, (d.0.update(dest, f(x, d.0[src]).unwrap()), d.1, d.2, b.code.len() as int)) by {
+        && src < x.l.regs.len() && f(x, d.0[src], store(b, x, d)).is_some() implies
+        completed_value(x, code, d, store(b, x, d), f(x, d.0[src], store(b, x, d)).unwrap(), dest, b.code.len() as int) by {
         assert(code[d.3] == b.code[d.3]);
-        write_value(x, code, d, dest, f(x, d.0[src]).unwrap(), d.3 + 1);
+        let w = code[d.3];
+        let v = d.0[src];
+        if let Some(result) = unary(op, v) {
+            write_value(x, code, d, dest, result, d.3 + 1);
+            primitive_completed(x, code, d, result, store(b, x, d), dest, d.3 + 1);
+        } else {
+            let req = Request::Unary(unary_code(op));
+            let (vs, h) = ask(req, seq![v, v], heap(x.l, d)).unwrap();
+            let regs = d.0.take(x.l.regs.len() as int);
+            assert(regs[src] == v && v is Table);
+            assert(!crate::valid(w, regs, x.l.constants@, d.3, code));
+            assert(unary_packet(x.l, d, code) == Some((req, seq![v, v])));
+            answer_unary(x.l, d, code, unary_code(op), v, dest, vs, h);
+        }
     }
 }
 
@@ -1399,7 +1634,7 @@ proof fn negated_operand(a: Gen, read: Gen, b: Gen, e: Expr, src: int, dest: int
     ensures grows(a, b), finished(a, b, negation(meaning(e, a.scope)), dest, next == dest),
 {
     unary_step(read, b, "not"@, dest, src);
-    operand_step(a, read, b, e, |x: Ctx, v: Value| unary("not"@, v), src, dest, next);
+    operand_step(a, read, b, e, unary_action("not"@), src, dest, next);
 }
 
 proof fn unary_operand(a: Gen, begin: Gen, read: Gen, b: Gen, e: Expr, src: int, dest: int, next: int)
@@ -1413,8 +1648,7 @@ proof fn unary_operand(a: Gen, begin: Gen, read: Gen, b: Gen, e: Expr, src: int,
 {
     let op = e->Unary_0@;
     unary_step(read, b, op, dest, src);
-    let f = |x: Ctx, v: Value| unary(op, v);
-    operand_step(begin, read, b, *e->Unary_1, f, src, dest, next);
+    operand_step(begin, read, b, *e->Unary_1, unary_action(op), src, dest, next);
     grown(a, begin, b);
     unary_forms(a, b, e, dest);
 }
@@ -1642,8 +1876,8 @@ proof fn outside(a: Gen, b: Gen, e: Expr, dest: int)
 verus! {
 // Arithmetic
 
-// Model requests for the three emitted helper forms. These statements
-// stop short of integrating metamethod results into eval.
+// Decode the three emitted helper forms before composing their answers
+// with the source operator and the surrounding expression.
 proof fn register_request(l: Layout, a: Snapshot, code: Seq<u32>, event: usize, dest: u8, left: u8, right: u8)
     requires
         6 <= event <= 17, 0 <= a.3 && a.3 + 1 < code.len(), l.regs.len() <= a.0.len(),
@@ -1708,6 +1942,21 @@ proof fn indexed_request(l: Layout, a: Snapshot, code: Seq<u32>, event: usize, f
     }
 }
 
+proof fn arithmetic_completed(x: Ctx, code: Seq<u32>, d: Snapshot, s: Store, op: Seq<char>, event_id: usize,
+                              left: Value, right: Value, dest: int)
+    requires
+        event(op) == Some(event_id), operate(op, left, right).is_none(),
+        !valid(&x.l, d.0, d.1, d.2, d.3, code), a_of(code[d.3]) == dest,
+        arithmetic_packet(x.l, d, code) == Some((Request::Arithmetic((event_id - 6) as usize), seq![left, right])),
+        heap(x.l, d) == (Heap { outside: s.outside, log: s.log, id: s.id }),
+        binary_effect(x, op, left, right, s).is_some(),
+    ensures completed_value(x, code, d, s, binary_effect(x, op, left, right, s).unwrap(), dest, d.3 + 2),
+{
+    let req = Request::Arithmetic((event_id - 6) as usize);
+    let (vs, h) = ask(req, seq![left, right], heap(x.l, d)).unwrap();
+    answer_math(x.l, d, code, (event_id - 6) as usize, left, right, dest, vs, h);
+}
+
 proof fn math_operated(a: Gen, b: Gen, op: Seq<char>, e: usize, dest: int, l: int, r: int)
     requires
         event(op) == Some(e), grows(a, b), 0 <= dest <= 255, 0 <= l <= 255, 0 <= r <= 255, dest < b.stack,
@@ -1715,32 +1964,85 @@ proof fn math_operated(a: Gen, b: Gen, op: Seq<char>, e: usize, dest: int, l: in
             .push(lowering::packed(46, l as u8, r as u8, e as u8)),
     ensures operated(a, b, op, dest, l, r),
 {
+    words();
     assert forall |x: Ctx, code: Seq<u32>, d: Snapshot| #[trigger] starts(a.code.len() as int, b, x, code, d)
-        && l < x.l.regs.len() && r < x.l.regs.len() && operate(op, d.0[l], d.0[r]).is_some() implies
-        reaches(x.l, code, d, (d.0.update(dest, operate(op, d.0[l], d.0[r]).unwrap()), d.1, d.2, b.code.len() as int)) by {
+        && l < x.l.regs.len() && r < x.l.regs.len() && binary_effect(x, op, d.0[l], d.0[r], store(b, x, d)).is_some()
+        implies completed_value(x, code, d, store(b, x, d), binary_effect(x, op, d.0[l], d.0[r], store(b, x, d)).unwrap(),
+            dest, b.code.len() as int) by {
         assert(code[d.3] == b.code[d.3] && code[d.3 + 1] == b.code[d.3 + 1]);
-        let regs = d.0.take(x.l.regs.len() as int);
-        lowering::register_math(e, dest as u8, l as u8, r as u8, regs, x.l.constants@, code, d.3);
-        write_value(x, code, d, dest, operate(op, d.0[l], d.0[r]).unwrap(), d.3 + 2);
+        let s = store(b, x, d);
+        let (left, right) = (d.0[l], d.0[r]);
+        if let Some(v) = operate(op, left, right) {
+            let regs = d.0.take(x.l.regs.len() as int);
+            lowering::register_math(e, dest as u8, l as u8, r as u8, regs, x.l.constants@, code, d.3);
+            write_value(x, code, d, dest, v, d.3 + 2);
+            primitive_completed(x, code, d, v, s, dest, d.3 + 2);
+        } else {
+            register_request(x.l, d, code, e, dest as u8, l as u8, r as u8);
+            arithmetic_completed(x, code, d, s, op, e, left, right, dest);
+        }
     }
+}
+
+// The register model first tries its batch of strings. Otherwise it reduces
+// the emitted register window from the right and keeps the resulting heap.
+proof fn execute_concat(x: Ctx, code: Seq<u32>, d: Snapshot, vs: Seq<Value>, s: Store, out: (Value, Store), dest: int)
+    -> (e: Snapshot)
+    requires
+        0 <= d.3 < code.len(), tag(code[d.3]) == 53, a_of(code[d.3]) == dest, b_of(code[d.3]) == vs.len(),
+        0 <= dest && dest + vs.len() <= x.l.regs.len() <= d.0.len(), 2 <= vs.len(),
+        forall |j: int| 0 <= j < vs.len() ==> d.0[dest + j] == #[trigger] vs[j],
+        heap(x.l, d) == (Heap { outside: s.outside, log: s.log, id: s.id }), concat_result(x, vs, s) == Some(out),
+    ensures
+        reaches(x.l, code, d, e), e.3 == d.3 + 1, e.0[dest] == out.0, e.0.len() == d.0.len(),
+        heap(x.l, e) == (Heap { outside: out.1.outside, log: out.1.log, id: out.1.id }), out.1.locals == s.locals,
+        forall |j: int| 0 <= j < dest ==> #[trigger] e.0[j] == d.0[j],
+        vs.len() == 2 ==> completed_value(x, code, d, s, out, dest, d.3 + 1),
+{
+    let w = code[d.3];
+    let end = d.3 + 1;
+    let n = x.l.regs.len() as int;
+    if super::super::strings::result(&x.l, vs).is_some() {
+        super::super::strings::execute_window(&x.l, d.0, vs, w);
+        let e = transition(&x.l, d.0, d.1, d.2, d.3, code);
+        once(x.l, code, d);
+        assert(e.0.skip(n) =~= d.0.skip(n));
+        if vs.len() == 2 {
+            assert(e.0 =~= d.0.update(dest, out.0));
+            primitive_completed(x, code, d, out.0, s, dest, end);
+        }
+        return e;
+    }
+    if valid(&x.l, d.0, d.1, d.2, d.3, code) {
+        super::super::strings::admitted_window(&x.l, d.0, vs, w);
+        assert(false);
+    }
+    assert(d.0.subrange(dest, dest + vs.len()) =~= vs);
+    concat_keeps_size(x.l, vs, heap(x.l, d));
+    assert(!asks(x.l, d, code));
+    let e = concat_answered(x.l, d, code);
+    assert(e == after_value(x, d, out, dest, end));
+    assert(world_trace(x.l, e, code, 0) == Some(e));
+    assert(world_trace(x.l, d, code, 1) == Some(e));
+    assert(e.0.skip(n) =~= out.1.outside);
+    e
 }
 
 proof fn concatenated(a: Gen, b: Gen, op: Seq<char>, dest: int, l: int, r: int)
     requires op == ".."@, emitted(a, b, 53, dest, 2, 0, false), l == dest, r == dest + 1,
     ensures operated(a, b, op, dest, l, r),
 {
+    words();
     assert forall |x: Ctx, code: Seq<u32>, d: Snapshot| #[trigger] starts(a.code.len() as int, b, x, code, d)
-        && l < x.l.regs.len() && r < x.l.regs.len() && binary_value(x, op, d.0[l], d.0[r]).is_some() implies
-        reaches(x.l, code, d, (d.0.update(dest, binary_value(x, op, d.0[l], d.0[r]).unwrap()), d.1, d.2, b.code.len() as int)) by {
+        && l < x.l.regs.len() && r < x.l.regs.len() && binary_effect(x, op, d.0[l], d.0[r], store(b, x, d)).is_some()
+        implies completed_value(x, code, d, store(b, x, d), binary_effect(x, op, d.0[l], d.0[r], store(b, x, d)).unwrap(),
+            dest, b.code.len() as int) by {
         let vs = seq![d.0[l], d.0[r]];
         let w = code[d.3];
         assert(w == b.code.last());
         assert forall |j: int| 0 <= j < vs.len() implies d.0[dest + j] == #[trigger] vs[j] by { }
-        super::super::strings::execute_window(&x.l, d.0, vs, w);
-        let v = binary_value(x, op, d.0[l], d.0[r]).unwrap();
-        let e = transition(&x.l, d.0, d.1, d.2, d.3, code);
-        assert(e.0 =~= d.0.update(dest, v));
-        once(x.l, code, d);
+        let s = store(b, x, d);
+        execute_concat(x, code, d, vs, s, binary_effect(x, op, d.0[l], d.0[r], s).unwrap(), dest);
     }
 }
 
@@ -1791,13 +2093,30 @@ proof fn relation_operated(a: Gen, t: Gen, b: Gen, op: Seq<char>, dest: int, l: 
     branch::relation_word_fields(op, l as u8, r as u8, true);
     assert(b.code[a.code.len() as int] == t.code[a.code.len() as int]);
     assert forall |x: Ctx, code: Seq<u32>, d: Snapshot| #[trigger] starts(a.code.len() as int, b, x, code, d)
-        && l < x.l.regs.len() && r < x.l.regs.len() && operate(op, d.0[l], d.0[r]).is_some() implies
-        reaches(x.l, code, d, (d.0.update(dest, operate(op, d.0[l], d.0[r]).unwrap()), d.1, d.2, b.code.len() as int)) by {
+        && l < x.l.regs.len() && r < x.l.regs.len() && binary_effect(x, op, d.0[l], d.0[r], store(b, x, d)).is_some()
+        implies completed_value(x, code, d, store(b, x, d), binary_effect(x, op, d.0[l], d.0[r], store(b, x, d)).unwrap(),
+            dest, b.code.len() as int) by {
         let regs = d.0.take(x.l.regs.len() as int);
         assert(code[d.3] == w);
         assert(follows(w, regs, x.l.constants@) == branch::holds(op, regs[l]->Int_0, regs[r]->Int_0));
         materialize(t, b, x, code, d, dest);
+        primitive_completed(x, code, d, operate(op, d.0[l], d.0[r]).unwrap(), store(b, x, d), dest, b.code.len() as int);
     }
+}
+
+// The negated fast immediate must not reach the source request for t - 17.
+proof fn sub_table_example(e: Expr, table: Expr, g: Scope, x: Ctx, s: Store, id: usize, v: Value, h: Heap)
+    requires
+        e == Expr::Binary("-", Box::new(table), Box::new(Expr::Int(17)), None),
+        table is Var, slot(table->Var_0@, g) == Some(0usize), s.locals.len() > 0, s.locals[0] == Value::Table(id),
+        super::super::capture::detached(&x.l, 0), h.outside.len() == s.outside.len(),
+        world(Request::Arithmetic(1), seq![Value::Table(id), Value::Int(17)],
+            Heap { outside: s.outside, log: s.log, id: s.id }) == Some((seq![v], h)),
+    ensures eval(e, g, x, s) == Some((v, Store { locals: s.locals, outside: h.outside, log: h.log, id: h.id })),
+{
+    assert(place_of(table, g, x, s) == Some((Ref::Slot(0), s)));
+    assert(eval(table, g, x, s) == Some((Value::Table(id), s)));
+    assert(eval(e, g, x, s) == combine("-"@, Value::Table(id), Expr::Int(17), g, x, s));
 }
 
 proof fn applied_meaning(e: Expr, g: Scope)
@@ -1873,8 +2192,9 @@ proof fn pair_binary(a: Gen, first: Gen, second: Gen, b: Gen, e: Expr, l: int, n
 
 // A literal operand travels in the instruction or in the pool.
 
-pub(crate) closed spec fn against(op: Seq<char>, flip: bool, i: i64) -> spec_fn(Ctx, Value) -> Option<Value> {
-    |x: Ctx, v: Value| if flip { operate(op, Value::Int(i), v) } else { operate(op, v, Value::Int(i)) }
+pub(crate) closed spec fn against(op: Seq<char>, flip: bool, i: i64) -> ValueAction {
+    |x: Ctx, v: Value, s: Store| if flip { binary_effect(x, op, Value::Int(i), v, s) }
+        else { binary_effect(x, op, v, Value::Int(i), s) }
 }
 
 proof fn against_meaning(e: Expr, g: Scope, flip: bool, i: i64)
@@ -1882,10 +2202,10 @@ proof fn against_meaning(e: Expr, g: Scope, flip: bool, i: i64)
         e is Binary, event(e->Binary_0@).is_some(),
         folds_to(if flip { *e->Binary_1 } else { *e->Binary_2 }, Constant::Int(i)),
     ensures refines(meaning(e, g),
-        mapped(meaning(if flip { *e->Binary_2 } else { *e->Binary_1 }, g), against(e->Binary_0@, flip, i))),
+        acted(meaning(if flip { *e->Binary_2 } else { *e->Binary_1 }, g), against(e->Binary_0@, flip, i))),
 {
     let input = if flip { *e->Binary_2 } else { *e->Binary_1 };
-    let m = mapped(meaning(input, g), against(e->Binary_0@, flip, i));
+    let m = acted(meaning(input, g), against(e->Binary_0@, flip, i));
     assert forall |x: Ctx, s: Store| (#[trigger] meaning(e, g)(x, s)).is_some() implies m(x, s) == meaning(e, g)(x, s) by {
         let (v, u) = eval(*e->Binary_1, g, x, s).unwrap();
         assert(eval(e, g, x, s) == combine(e->Binary_0@, v, *e->Binary_2, g, x, u));
@@ -1916,7 +2236,7 @@ proof fn literal_math(a: Gen, begin: Gen, read: Gen, b: Gen, e: Expr, flip: bool
     operand_step(begin, read, b, input, f, reg, dest, next);
     grown(a, begin, b);
     against_meaning(e, a.scope, flip, i);
-    let m = mapped(meaning(input, a.scope), f);
+    let m = acted(meaning(input, a.scope), f);
     if a.top <= dest { weaken(start, b, m, meaning(e, a.scope), dest, dest, false); }
     if next == dest { weaken(start, b, m, meaning(e, a.scope), dest, 255, true); }
 }
@@ -1937,12 +2257,20 @@ proof fn immediate_math(a: Gen, read: Gen, b: Gen, e: Expr, event_id: usize, fli
     words();
     lowering::emitted_words(read.code, w, dest as u8, reg as u8);
     assert forall |x: Ctx, code: Seq<u32>, d: Snapshot| #[trigger] starts(read.code.len() as int, b, x, code, d)
-        && reg < x.l.regs.len() && f(x, d.0[reg]).is_some() implies
-        reaches(x.l, code, d, (d.0.update(dest, f(x, d.0[reg]).unwrap()), d.1, d.2, b.code.len() as int)) by {
+        && reg < x.l.regs.len() && f(x, d.0[reg], store(b, x, d)).is_some() implies
+        completed_value(x, code, d, store(b, x, d), f(x, d.0[reg], store(b, x, d)).unwrap(), dest, b.code.len() as int) by {
         assert(code[d.3] == b.code[d.3] && code[d.3 + 1] == b.code[d.3 + 1]);
-        let regs = d.0.take(x.l.regs.len() as int);
-        lowering::immediate_math(w, event_id, flip, i, dest as u8, reg as u8, read.code, regs, x.l.constants@, code, d.3);
-        write_value(x, code, d, dest, f(x, d.0[reg]).unwrap(), d.3 + 2);
+        let s = store(b, x, d);
+        let (left, right) = if flip { (Value::Int(i), d.0[reg]) } else { (d.0[reg], Value::Int(i)) };
+        if let Some(v) = operate(op, left, right) {
+            let regs = d.0.take(x.l.regs.len() as int);
+            lowering::immediate_math(w, event_id, flip, i, dest as u8, reg as u8, read.code, regs, x.l.constants@, code, d.3);
+            write_value(x, code, d, dest, v, d.3 + 2);
+            primitive_completed(x, code, d, v, s, dest, d.3 + 2);
+        } else {
+            immediate_request(x.l, d, code, event_id, flip, i, w, dest as u8, reg as u8);
+            arithmetic_completed(x, code, d, s, op, event_id, left, right, dest);
+        }
     }
     same(a);
     literal_math(a, a, read, b, e, flip, i, reg, dest, next);
@@ -1958,7 +2286,8 @@ proof fn indexed_math(a: Gen, pooled: Gen, read: Gen, b: Gen, e: Expr, event_id:
         lowering::allowed(event_id, flip, value is Int), grows(read, b), 0 <= dest <= 255, 0 <= reg <= 255, dest < b.stack,
         0 <= index <= 255, index < pooled.constants.len(), same_constant(pooled.constants[index], value),
         b.code == read.code.push(w).push(helper), tag(w) == event_id + 16, a_of(w) == dest, b_of(w) == reg, c_of(w) == index,
-        tag(helper) == 48,
+        tag(helper) == 48, a_of(helper) == reg, b_of(helper) == index, c_of(helper) == event_id,
+        (helper & (1u32 << 15) != 0) == flip,
     ensures math_done(a, b, e, dest),
 {
     let op = e->Binary_0@;
@@ -1966,16 +2295,24 @@ proof fn indexed_math(a: Gen, pooled: Gen, read: Gen, b: Gen, e: Expr, event_id:
     if let Constant::Int(i) = value {
         let f = against(op, flip, i);
         assert forall |x: Ctx, code: Seq<u32>, d: Snapshot| #[trigger] starts(read.code.len() as int, b, x, code, d)
-            && reg < x.l.regs.len() && f(x, d.0[reg]).is_some() implies
-            reaches(x.l, code, d, (d.0.update(dest, f(x, d.0[reg]).unwrap()), d.1, d.2, b.code.len() as int)) by {
+            && reg < x.l.regs.len() && f(x, d.0[reg], store(b, x, d)).is_some() implies
+            completed_value(x, code, d, store(b, x, d), f(x, d.0[reg], store(b, x, d)).unwrap(), dest, b.code.len() as int) by {
             assert(code[d.3] == b.code[d.3] && code[d.3 + 1] == b.code[d.3 + 1]);
-            let regs = d.0.take(x.l.regs.len() as int);
             assert(read.constants[index] == pooled.constants[index]);
             assert(b.constants[index] == pooled.constants[index]);
             assert(x.l.constants@[index] == Value::Int(i));
-            lowering::indexed_math(event_id, flip, dest as u8, reg as u8, index as u8, w, helper, regs, x.l.constants@,
-                code, d.3);
-            write_value(x, code, d, dest, f(x, d.0[reg]).unwrap(), d.3 + 2);
+            let s = store(b, x, d);
+            let (left, right) = if flip { (Value::Int(i), d.0[reg]) } else { (d.0[reg], Value::Int(i)) };
+            if let Some(v) = operate(op, left, right) {
+                let regs = d.0.take(x.l.regs.len() as int);
+                lowering::indexed_math(event_id, flip, dest as u8, reg as u8, index as u8, w, helper, regs, x.l.constants@,
+                    code, d.3);
+                write_value(x, code, d, dest, v, d.3 + 2);
+                primitive_completed(x, code, d, v, s, dest, d.3 + 2);
+            } else {
+                indexed_request(x.l, d, code, event_id, flip, dest, reg, index);
+                arithmetic_completed(x, code, d, s, op, event_id, left, right, dest);
+            }
         }
         literal_math(a, pooled, read, b, e, flip, i, reg, dest, next);
     } else {
@@ -2493,26 +2830,23 @@ proof fn pure(e: Expr, g: Scope, x: Ctx, s: Store)
                 assert(eval(e, g, x, s) == apply(steps@, v, g, x, s));
             }
         },
-        Expr::Concat(parts) => {
-            assert(quiet_list(parts@));
-            statement::evals_pure(parts@, g, x, s);
-            assert(eval(e, g, x, s) == concatenate(parts@, g, x, s));
-        },
+        Expr::Concat(_) => { assert(false); },
         _ => {},
     }
 }
 
 proof fn pure_steps(steps: Seq<(&'static str, Expr)>, v: Value, g: Scope, x: Ctx, s: Store)
-    requires forall |i: int| 0 <= i < steps.len() ==> calls_free(#[trigger] steps[i].1),
+    requires forall |i: int| 0 <= i < steps.len() ==> quiet_step(#[trigger] steps[i]),
     ensures apply(steps, v, g, x, s).is_some() ==> apply(steps, v, g, x, s).unwrap().1 == s,
     decreases steps, 3int,
 {
     if steps.len() > 0 {
-        assert forall |i: int| 0 <= i < steps.drop_last().len() implies calls_free(#[trigger] steps.drop_last()[i].1) by {
+        assert forall |i: int| 0 <= i < steps.drop_last().len() implies quiet_step(#[trigger] steps.drop_last()[i]) by {
             assert(steps.drop_last()[i] == steps[i]);
         }
         pure_steps(steps.drop_last(), v, g, x, s);
         assert(steps.last() == steps[steps.len() - 1]);
+        assert(quiet_step(steps.last()));
         pure(steps.last().1, g, x, s);
         if let Some((w, _)) = apply(steps.drop_last(), v, g, x, s) {
             assert(apply(steps, v, g, x, s) == combine(steps.last().0@, w, steps.last().1, g, x, s));
@@ -2856,8 +3190,8 @@ proof fn moved_on(x: Ctx, code: Seq<u32>, c: Snapshot, d: Snapshot, e: Snapshot,
     }
 }
 
-// Table and key are both values before the lookup. Neither evaluation
-// can change what the other one reads in this domain.
+// Table and key are both values before the lookup. The key may change the
+// store without changing a captured receiver.
 proof fn index_target(e: Expr, key: Expr, g: Scope, x: Ctx, s: Store)
     requires e is Index, stands_for(key, *e->Index_1), target(e, g)(x, s).is_some(),
     ensures
@@ -2866,6 +3200,7 @@ proof fn index_target(e: Expr, key: Expr, g: Scope, x: Ctx, s: Store)
             let (v, t) = eval(*e->Index_0, g, x, s).unwrap();
             &&& eval(key, g, x, t).is_some()
             &&& field(v, eval(key, g, x, t).unwrap().0).is_some()
+            &&& stable_receiver(*e->Index_0, g, x, t, eval(key, g, x, t).unwrap().1)
             &&& target(e, g)(x, s).unwrap()
                 == (field(v, eval(key, g, x, t).unwrap().0).unwrap(), eval(key, g, x, t).unwrap().1)
         }),
@@ -3057,17 +3392,18 @@ proof fn captured_last(a: Gen, mid: Gen, read: Gen, ready: Gen, b: Gen, e: Expr,
         let s = store(b, x, c);
         index_target(e, key, a.scope, x, s);
         served(x, b, (*e->Index_0)->Var_0@, id);
-        assert(calls_free(*e->Index_1));
         captured_value(b, table, id, x, c, start, code);
         pure(table, a.scope, x, s);
-        pure(*e->Index_1, a.scope, x, s);
+        assert(captured_receiver(table, a.scope, x) == Some(id));
         assert(eval(key, a.scope, x, s) == eval(*e->Index_1, a.scope, x, s));
         earlier(start, read, b, x, code, c);
         let d = run(start, read, meaning(key, a.scope), k, hi, false, x, code, c);
         assert(code[d.3] == b.code[d.3]);
         upvalue_step(b, x, code, d, t, id);
         let v = c.0[x.l.up@[id] as int];
-        assert(d.0.skip(x.l.regs.len() as int)[x.l.up@[id] - x.l.regs.len()] == c.0.skip(x.l.regs.len() as int)[x.l.up@[id] - x.l.regs.len()]);
+        let at = x.l.up@[id] - x.l.regs.len();
+        assert(stable_receiver(table, a.scope, x, s, eval(key, a.scope, x, s).unwrap().1));
+        assert(d.0.skip(x.l.regs.len() as int)[at] == c.0.skip(x.l.regs.len() as int)[at]);
         assert(d.0[x.l.up@[id] as int] == v);
         let f: Snapshot = (d.0.update(t, v), d.1, d.2, d.3 + 1);
         join(x.l, code, c, d, f);

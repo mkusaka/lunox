@@ -670,7 +670,7 @@ verus! {
 // let mark = self.roots.mark();
 // self.roots.value(&Value::Thread(id));
 // self.activate_stack(&mut stack);
-// let depth = self.threads.yield_depth.replace(self.depth + 1);
+// let depth = exchange(&mut self.threads.yield_depth, Some(self.depth + 1));
 // END heap_boundary_thread_seed
 
 // BEGIN heap_boundary_active_queue
@@ -739,7 +739,7 @@ verus! {
 // END resume_transfer_root
 
 // BEGIN resume_state_publication
-// self.threads.yield_depth = depth;
+// exchange(&mut self.threads.yield_depth, depth);
 // self.roots.restore(mark);
 // self.threads.leave(caller, &mut self.debug_state);
 // let outcome = match outcome {
@@ -1122,8 +1122,11 @@ verus! {
 //         self.roots.slot(slot);
 //     }
 //     let charged = method.is_some();
-//     if charged && super::native_call_full(self.native_depth, self.sync_dispatches) {
-//         return Err("C stack overflow".into());
+//     if charged
+//         && let Some(error) =
+//             super::native_call_full(self.native_depth, self.sync_dispatches)
+//     {
+//         return Err(error.into());
 //     }
 //     enter_pairs(
 //         stack,
@@ -1214,9 +1217,7 @@ verus! {
 // END heap_hook_lua_entry
 
 // BEGIN heap_hook_native_return
-// Some(
-//     Activation::Pairs(_) | Activation::Forward | Activation::Protected(_, _),
-// ) => {
+// ReturnTo::Leave => {
 //     let _pairs = match leave_frame(stack, &mut self.native_depth, native_floor)
 //     {
 //         Some(Activation::Pairs(row)) => {
@@ -1316,8 +1317,7 @@ verus! {
 // // message handler saw the failing depth, while recovery runs
 // // from the resumer's saved level, even without an earlier yield.
 // if coroutine_resume {
-//     self.native_depth = native_floor;
-//     forget_pairs(stack);
+//     rebase_pairs(stack, &mut self.native_depth, native_floor);
 // } else {
 //     repay_region(
 //         stack,
@@ -1380,7 +1380,10 @@ verus! {
 // END heap_marker_fresh_spare
 
 // BEGIN heap_marker_accept
-// Some(Activation::Lua(frame)) => {
+// ReturnTo::Accept => {
+//     let Some(Activation::Lua(frame)) = stack.last_mut() else {
+//         return Err("missing coroutine frame".into());
+//     };
 //     repay_call(
 //         &mut self.native_depth,
 //         native_floor,
@@ -1408,7 +1411,11 @@ verus! {
 // ) {
 //     Follow::Park => return Ok(Stop::Yield(vec![])),
 //     Follow::Raise(error) => return Err(error),
-//     Follow::Overflow => {
+//     Follow::InvalidCharge => return Err("native charge already held".into()),
+//     Follow::Overflow(error) => {
+//         if error != "C stack overflow" {
+//             return Err(error.into());
+//         }
 //         if let Some((f, pc)) = frame.last_instruction() {
 //             self.debug_state.byte_line(f, pc);
 //         }
@@ -1420,7 +1427,7 @@ verus! {
 //         {
 //             site = Some(b"?:?: ".to_vec());
 //         }
-//         return Err(self.operand_error(site, "C stack overflow".into(), None));
+//         return Err(self.operand_error(site, error.into(), None));
 //     }
 //     Follow::Enter(target, args, call_name) => {
 //         name = call_name;
@@ -1434,8 +1441,7 @@ verus! {
 
 // BEGIN heap_marker_repay_recovery
 // if coroutine_resume {
-//     self.native_depth = native_floor;
-//     forget_pairs(stack);
+//     rebase_pairs(stack, &mut self.native_depth, native_floor);
 // } else {
 //     repay_region(
 //         stack,
@@ -1451,9 +1457,8 @@ verus! {
 // fn run_protected_stack(&mut self, stack: &mut Stack, action: ByteExit) -> Result<Stop> {
 //     // A fresh synchronous entry includes the host protection record.
 //     // Only this native invocation pays for it.
-//     let outer = self.native_depth;
 //     let guards = self.debug_state.guards;
-//     self.native_depth += charged_depth(stack);
+//     let outer = enter_run(&mut self.native_depth, charged_depth(stack));
 //     self.debug_state.add_guards(protected_count(stack));
 //     let mut traced = Vec::new();
 //     let result = self.resume_traced(stack, action, outer, false, &mut traced, false);

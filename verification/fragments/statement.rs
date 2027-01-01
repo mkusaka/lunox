@@ -1576,8 +1576,8 @@ pub(crate) closed spec fn returned(a: Gen, b: Gen, es: Seq<Expr>, closing: bool)
     }
 }
 
-// Execute CONCAT after evaluating its parts into the window. String ids
-// and intermediate suffixes come from the register model's immutable pool.
+// Execute CONCAT after evaluating its parts into the window. Primitive
+// string suffixes use the immutable pool; requests use the post-list heap.
 proof fn concat_computed(a: Gen, m: Gen, b: Gen, parts: Seq<Expr>, dest: int)
     requires
         grows(a, m), computed(a, m, parts, dest), 2 <= parts.len(),
@@ -1599,12 +1599,10 @@ proof fn concat_computed(a: Gen, m: Gen, b: Gen, parts: Seq<Expr>, dest: int)
         assert(code[d.3] == b.code[d.3]);
         let w = code[d.3];
         assert(dest == a_of(w) && dest + vs.len() <= x.l.regs.len() <= d.0.len());
-        super::super::strings::execute_window(&x.l, d.0, vs, w);
-        let e = transition(&x.l, d.0, d.1, d.2, d.3, code);
-        once(x.l, code, d);
+        let out = f(x, s).unwrap();
+        let e = execute_concat(x, code, d, vs, t, out, dest);
         join(x.l, code, c, d, e);
-        assert(e.0.skip(x.l.regs.len() as int) =~= d.0.skip(x.l.regs.len() as int));
-        assert(e.0[dest] == f(x, s).unwrap().0);
+        assert(e.0[dest] == out.0);
         assert(t.locals == c.0.take(b.top));
         assert forall |i: int| 0 <= i < dest && i < x.l.regs.len() implies #[trigger] e.0[i] == c.0[i] by {
             assert(d.0[i] == c.0[i]);

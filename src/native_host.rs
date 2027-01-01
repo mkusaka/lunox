@@ -104,27 +104,30 @@ impl Lua {
     /// directory. This is not a sandbox. Do not share the directory with
     /// other writers, or run scripts from an untrusted source.
     pub fn enable_cli_writes(&mut self) {
-        use crate::FileChange;
+        use crate::{FileChange, writer::WriteError};
         use std::fs;
-        fn filename(name: &[u8]) -> Result<&Path, String> {
-            let s = std::str::from_utf8(name).map_err(|_| "invalid filename")?;
+        fn filename(name: &[u8]) -> Result<&Path, WriteError> {
+            let s = std::str::from_utf8(name)
+                .map_err(|_| WriteError::Message("invalid filename".into()))?;
             if matches!(s, "" | "." | "..") || s.contains(['/', '\\', ':', '\0']) {
-                return Err("expected a single host filename".into());
+                return Err(WriteError::Message(
+                    "expected a single host filename".into(),
+                ));
             }
             let path = Path::new(s);
             if fs::symlink_metadata(path).is_ok_and(|meta| !meta.is_file()) {
-                return Err("regular files only".into());
+                return Err(WriteError::Message("regular files only".into()));
             }
             Ok(path)
         }
-        self.set_file_writer(|change| {
+        self.install_file_writer(|change| {
             match change {
                 FileChange::Create(name) => fs::File::create_new(filename(name)?).map(drop),
                 FileChange::Write { name, data } => fs::write(filename(name)?, data),
                 FileChange::Remove(name) => fs::remove_file(filename(name)?),
                 FileChange::Rename { from, to } => fs::rename(filename(from)?, filename(to)?),
             }
-            .map_err(|e| e.to_string())
+            .map_err(WriteError::Io)
         });
     }
 }

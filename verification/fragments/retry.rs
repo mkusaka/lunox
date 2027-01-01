@@ -7,12 +7,20 @@ use vstd::prelude::*;
 mod kernels;
 pub(crate) use kernels::*;
 
+#[path = "../../src/kernels/handler_frames.rs"]
+mod handlers;
+pub(crate) use handlers::native_call_full as protected_native_error;
+
 verus! {
 const NATIVE_LIMIT: usize = 200;
 
-    pub(crate) open spec fn native_protection_fails(attempt: int) -> bool {
-        attempt == 200 || attempt >= 220
-    }
+pub(crate) open spec fn native_protection_fails(attempt: int) -> bool {
+    handlers::native_call_error_at(attempt).is_some()
+}
+
+pub(crate) open spec fn library_heap_admitted(library: usize, protected: usize, active: bool) -> bool {
+    library == protected || !active
+}
 
 pub(crate) open spec fn capacity(d:int) -> int {
     if d<200 {218-d} else if d<219 {219-d} else {0}

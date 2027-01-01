@@ -1122,7 +1122,7 @@ impl Lua {
             return None;
         }
         self.debug_state.byte_line(r.function.clone(), r.pc - 1);
-        // Unlike luaL_where, luaG_addinfo marks errors without debug records.
+        // Lua still marks a runtime error when the prototype has no source.
         if r.function.proto.source.is_none() {
             Some(b"?:?: ".to_vec())
         } else {
@@ -1445,28 +1445,44 @@ impl Lua {
         Ok(())
     }
 
-    pub(crate) fn track_local(&self, r: &mut Frame, a: usize) -> Result<()> {
+    fn track_close(&mut self, r: &mut Frame, reg: usize, value: Option<&Value>) -> Result<()> {
         let pc = (r.pc - 1) as u32;
-        let name = r
-            .function
-            .proto
-            .debug
+        let debug = &r.function.proto.debug;
+        let name = debug
             .active_locals(pc)
-            .nth(a)
+            .nth(reg)
             .and_then(|v| v.name.as_deref())
-            .unwrap_or(b"?");
-        let cell = r.regs.get(a).ok_or("invalid register")?;
-        r.closers.add(
-            self,
-            a,
-            cell,
-            &cell.borrow(),
-            &String::from_utf8_lossy(name),
-        )
+            // Source lowering omits the synthetic iterator locals.
+            .unwrap_or(if value.is_some() && !debug.line_deltas.is_empty() {
+                b"(for state)"
+            } else {
+                b"(temporary)"
+            });
+        let cell = r.regs.get(reg).ok_or("invalid register")?;
+        let local;
+        let value = match value {
+            Some(value) => value,
+            None => {
+                local = cell.borrow();
+                &local
+            }
+        };
+        r.closers
+            .add(self, reg, cell, value, &String::from_utf8_lossy(name))
+            .map_err(|err| self.instruction_error(r, err))
     }
 
-    pub(crate) fn track_iterator(&self, r: &mut Frame, reg: usize, value: &Value) -> Result<()> {
-        r.closers.add(self, reg, &r.regs[reg], value, "(for state)")
+    pub(crate) fn track_local(&mut self, r: &mut Frame, reg: usize) -> Result<()> {
+        self.track_close(r, reg, None)
+    }
+
+    pub(crate) fn track_iterator(
+        &mut self,
+        r: &mut Frame,
+        reg: usize,
+        value: &Value,
+    ) -> Result<()> {
+        self.track_close(r, reg, Some(value))
     }
 
     #[cold]
@@ -1576,11 +1592,6 @@ impl Lua {
                     // through debug.setlocal, including across a suspension.
                     let start = Instruction(p.code[r.pc - 1]).a();
                     commit_return(start, &r.regs, &mut values).ok_or("invalid return registers")?;
-                    if self.debug_state.hook_enabled
-                        && let Some(locals) = self.debug_state.locals.last_mut()
-                    {
-                        locals.registers(&f, r.pc - 1, &r.regs, extra, start);
-                    }
                     return Ok(Step::End(ByteExit::Return(values)));
                 }
                 CloseAction::Continue => {}
@@ -2447,50 +2458,72 @@ print(coroutine.resume(co))
 
     #[test]
     fn resuming_an_arithmetic_hook_uses_live_operands_before_the_next_tick() -> Result<()> {
-        let mut vm = Lua::new();
-        let mut values = vm.run(
-            br#"
-            local handler = function() return 42 end
-            return setmetatable({}, {__add = handler}), handler
-        "#,
-        )?;
-        let handler = values.pop().unwrap();
-        let operand = values.pop().unwrap();
-        let helper = Instruction(abc("MMBINI", 1, 129, 6)?);
+        let helper = Instruction(abc("MMBINI", 2, 129, 6)?);
         let proto = Proto {
-            max_stack: 2,
-            code: vec![abc("ADDI", 0, 1, 129)?, helper.0, abc("RETURN1", 0, 0, 0)?],
+            max_stack: 3,
+            code: vec![abc("ADDI", 1, 2, 129)?, helper.0, abc("RETURN1", 1, 0, 0)?],
             ..Proto::default()
         };
-        let mut frame = Frame::new(Rc::new(ByteFn::loaded(proto, Value::Nil)), vec![])?;
-        frame.pc = 2;
-        // The first opcode and hook have run. The suspended hook can change
-        // the operand before the helper looks up the metamethod.
-        assert!(matches!(
-            frame.suspension.pause_hook(Pause::Arithmetic(helper, 0)),
-            Step::HookYield
-        ));
-        frame.write(1, operand.clone())?;
-        frame.accept(vec![Value::Bool(false)])?;
-        vm.set_budget(Some(0));
-        match vm.step_frame_inner(&mut frame)? {
-            Step::Call(callee, args, _) => {
-                assert_eq!(callee, handler);
-                assert_eq!(args, [operand, Value::Int(2)]);
+        let function = Rc::new(ByteFn::loaded(proto, Value::Nil));
+        for (results, expected) in [
+            (vec![], Value::Nil),
+            (vec![Value::Int(42)], Value::Int(42)),
+            (vec![Value::Int(42), Value::Int(99)], Value::Int(42)),
+        ] {
+            let mut vm = Lua::new();
+            let mut values = vm.run(
+                br#"
+                local handler = function() return 42 end
+                return setmetatable({}, {__add = handler}), handler
+            "#,
+            )?;
+            let handler = values.pop().unwrap();
+            let operand = values.pop().unwrap();
+            let mut frame = Frame::new(function.clone(), vec![])?;
+            frame.pc = 2;
+            frame.write(0, Value::Int(11))?;
+            frame.write(1, Value::Int(22))?;
+            // The first opcode and hook have run. The suspended hook can
+            // change the operand before the helper looks up the metamethod.
+            assert!(matches!(
+                frame.suspension.pause_hook(Pause::Arithmetic(helper, 1)),
+                Step::HookYield
+            ));
+            frame.write(2, operand.clone())?;
+            frame.accept(vec![Value::Bool(false)])?;
+            vm.set_budget(Some(0));
+            match vm.step_frame_inner(&mut frame)? {
+                Step::Call(callee, args, _) => {
+                    assert_eq!(callee, handler);
+                    assert_eq!(args, [operand.clone(), Value::Int(2)]);
+                }
+                _ => panic!("expected the arithmetic metamethod call"),
             }
-            _ => panic!("expected the arithmetic metamethod call"),
-        }
-        assert!(!frame.paused_hook());
-        assert_eq!(frame.pc, 2);
-        assert_eq!(frame.read(0)?, Value::Nil);
+            assert!(!frame.paused_hook());
+            assert_eq!(frame.pc, 2);
+            assert_eq!(frame.read(1)?, Value::Int(22));
 
-        frame.accept(vec![Value::Int(42)])?;
-        assert_eq!(frame.read(0)?, Value::Int(42));
-        assert_eq!(
-            vm.step_frame_inner(&mut frame).err().as_deref(),
-            Some("execution budget exceeded")
-        );
-        assert_eq!(frame.pc, 2);
+            frame.accept(results)?;
+            assert_eq!(
+                frame.accept(vec![Value::Int(100)]).err().as_deref(),
+                Some("no suspended call")
+            );
+            assert_eq!(frame.read(0)?, Value::Int(11));
+            assert_eq!(frame.read(1)?, expected);
+            assert_eq!(frame.read(2)?, operand);
+            assert_eq!(
+                vm.step_frame_inner(&mut frame).err().as_deref(),
+                Some("execution budget exceeded")
+            );
+            assert_eq!(frame.pc, 2);
+
+            vm.set_budget(Some(1));
+            assert!(matches!(
+                vm.step_frame_inner(&mut frame)?,
+                Step::End(ByteExit::Return(values)) if values == [expected]
+            ));
+            assert_eq!(frame.pc, 3);
+        }
         Ok(())
     }
 

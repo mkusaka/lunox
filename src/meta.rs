@@ -49,8 +49,9 @@ impl NativeCallbackSlots {
     ) -> Result<Value> {
         // luaL_callmeta crosses a non-yieldable native call boundary.
         let charged = vm.debug_state.locals.last().is_some();
-        if charged && super::native_call_full(vm.native_depth, vm.sync_dispatches) {
-            return Err("C stack overflow".into());
+        if charged && let Some(error) = super::native_call_full(vm.native_depth, vm.sync_dispatches)
+        {
+            return Err(error.into());
         }
         vm.native_depth += usize::from(charged);
         let outcome = self.call(vm, method, vec![value], None, args);
