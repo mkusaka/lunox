@@ -2606,9 +2606,19 @@ impl Lua {
         if fixed {
             self.host_fixed_literals(literals)?;
         }
+        let function = bytevm::ByteFn::with_names(proto, env, &names);
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        {
+            let saved = self.debug_state.failed.as_ref().map_or(0, Vec::len);
+            if let Err(error) = self.host_parser_cells(&function.upvalues) {
+                if allow_fixed {
+                    return Err(error);
+                }
+                return self.reader_error(error, saved);
+            }
+        }
         let id = closure.finish(self)?;
-        self.byte_functions
-            .insert(id, Rc::new(bytevm::ByteFn::with_names(proto, env, &names)));
+        self.byte_functions.insert(id, Rc::new(function));
         Ok(vec![Value::Function(id)])
     }
 
@@ -2799,15 +2809,26 @@ impl Lua {
                             }
                         };
                     #[cfg(all(feature = "c-host", target_os = "linux"))]
-                    if let Some(id) = closure.id {
+                    if closure.id.is_some() || (allow_fixed && materialized_cache) {
                         let saved = self.debug_state.failed.as_ref().map_or(0, Vec::len);
-                        if let Err(error) = self.host_parser_upvalues(id, true) {
+                        if let Err(error) =
+                            self.host_finish_parser(closure.id, function.proto.code.len())
+                        {
+                            if allow_fixed {
+                                return Err(error);
+                            }
                             return self.reader_error(error, saved);
                         }
                     }
                     #[cfg(all(feature = "c-host", target_os = "linux"))]
-                    if allow_fixed && materialized_cache {
-                        self.host_finish_short_parser(function.proto.code.len())?;
+                    {
+                        let saved = self.debug_state.failed.as_ref().map_or(0, Vec::len);
+                        if let Err(error) = self.host_parser_cells(&function.upvalues) {
+                            if allow_fixed {
+                                return Err(error);
+                            }
+                            return self.reader_error(error, saved);
+                        }
                     }
                     let id = closure.finish(self)?;
                     self.byte_functions.insert(id, Rc::new(function));

@@ -1144,11 +1144,21 @@ this runtime callability check.
 
 ### Register simulation closing matrix
 
-A full table does not close the entry. Four gaps remain: the calling rows
-deliver a successful reply but do not carry the error or yield of a callee
-back to the parked frame; RETURN with open results and a pending closer
-lacks the step that materializes the spill; SETUPVAL does not tie its
-status to the write; and CONCAT covers one pending reduction at a time.
+A full table does not close the entry. The calling rows deliver a successful
+reply and leave callee errors and yields outside the parked-frame proof.
+Open RETURN with pending close work still needs composition across failed
+or yielded close calls. SETUPVAL does not tie its status
+to the write. CONCAT covers one pending reduction at a time.
+
+`spilled_closer_return` composes the open RETURN path with any nonempty
+list of successful closers. It materializes the spill before the first call
+and selects closers newest first. Each callback can replace a value in the
+live result window, including a formerly spilled slot, and its results go
+to `Discard`. The terminal close step reads the original interval with
+those edits applied in call order. The projection assumes successful close
+registration, lookup and callback completion. The runtime regression uses
+two closers that overwrite the same formerly spilled slot and checks that
+the second write wins.
 
 The rows are in [wire order](../src/opcode.rs). A blank is an open proof
 obligation; `—` means the column does not apply. The step column does not
@@ -3841,9 +3851,16 @@ The schedule drains at the end. A listed thread stays Active and is not listed t
 each successful entry leaves once in LIFO order, and each leave restores
 its caller, native depth, pending dispatches, close floor and yield depth. It carries
 `any_sequence`'s frame/registration result for the supplied frame trace of
-each started invocation. The scheduler projection does not derive those
-traces or the thread table from `run_thread`, nor does it check the child
-reply delivered to its caller, model hooks or track GC roots.
+each started invocation. After a child leaves, the projection passes the
+published result through the runtime's non-wrapper `resume_reply` kernel
+and provides the resulting action to the next scheduler step for the
+restored caller. Each admitted ticket records one reply by the end of the
+drain. The schedule uses a supplied value for yield and terminal return.
+The reply kernel preserves the entire value list after `true`, or the error
+identity after `false`.
+This proof begins with supplied child outcomes and ends at the scheduler's
+return action. It leaves wrapper errors, return hooks, delivery to live
+registers, GC roots and derivation of the trace from `run_thread` open.
 The finite drain is not a termination proof for a running guest.
 
 `parked_api_resume` and `rejoined_failure_reset` compose the production stack

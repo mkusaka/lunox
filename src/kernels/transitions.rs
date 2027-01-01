@@ -157,7 +157,7 @@ pub(crate) enum ChildStep<R, S> {
 // Drive nested resumes without recursing on the native stack.
 #[inline(always)]
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    requires old(effects).ready(Seq::<C>::empty()),
+    requires old(effects).ready(Seq::<C>::empty()), old(effects).action_ready(action),
     ensures final(effects).ready(Seq::<C>::empty()), final(effects).done(),
         final(effects).context() == old(effects).context(),
 ))]
@@ -168,7 +168,8 @@ pub(crate) fn drive_children<C, A, R, S, E: ChildLoop<C, A, R, S>>(
 ) -> S {
     let mut children = Vec::new();
     #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant effects.ready(children@), effects.context() == old(effects).context(),
+        invariant effects.ready(children@), effects.action_ready(action),
+            effects.context() == old(effects).context(),
     ))]
     loop {
         action = match effects.step(&mut children, action) {
@@ -745,6 +746,24 @@ pub(crate) fn enter_protected(
 ))]
 pub(crate) fn return_success(values: &mut Values) {
     values.insert(0, Value::Bool(true));
+}
+
+#[inline(always)]
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires result matches Ok(values) ==> values.len() < usize::MAX,
+    ensures out@ == match result {
+        Ok(values) => seq![Value::Bool(true)] + values@,
+        Err(error) => seq![Value::Bool(false), error],
+    },
+))]
+pub(crate) fn resume_reply(result: std::result::Result<Values, Value>) -> Values {
+    match result {
+        Ok(mut values) => {
+            return_success(&mut values);
+            values
+        }
+        Err(error) => vec![Value::Bool(false), error],
+    }
 }
 
 #[inline(always)]
