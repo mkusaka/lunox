@@ -81,8 +81,8 @@ and binary forms of every row must match the reference in status, visible
 slots, finalizer order, the refused request and three later collections.
 Two differences remain, and the script normalizes only those.
 
-* C and guest text loaders reserve the main prototype after its
-  closure and before requesting more input. The comparison refuses that allocation
+* C and guest loaders reserve the main prototype after its closure
+  and before requesting more input, for source and binary chunks. The comparison refuses that allocation
   and retries the load. Other prototype, instruction and scanner storage
   still lives in Rust without equivalent client allocator requests.
   The `load-reader` and `api-reader` rows compare the distinct outcomes

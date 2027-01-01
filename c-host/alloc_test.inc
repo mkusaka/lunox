@@ -4495,14 +4495,26 @@ static void binary_closure_quota(lua_State *L,Ledger *state) {
     assert(!lua_dump(L,save_constructor,&chunk,0));
     lua_pop(L,1);
     assert(chunk.used>41 && chunk.bytes[40]==0);
-    for (size_t split=40;split<=41;split++) {
-        PrefixReader r={&chunk,split,0};
-        state->reject_tag=LUA_TFUNCTION;
-        int status=lua_load(L,prefix_reader,&r,"=quota","b");
-        state->reject_tag=0;
-        assert(status==LUA_ERRMEM && r.calls==(split==40 ? 2 : 1));
-        if (sizeof(void *)==8) assert(state->function_bytes==32);
-        lua_pop(L,1);
+    const int tags[]={LUA_TFUNCTION,LUA_NUMTYPES+1};
+    for (int fixed=0;fixed<=1;fixed++) {
+        const char *mode=fixed ? "B" : "b";
+        for (size_t split=40;split<=41;split++) {
+            for (size_t i=0;i<sizeof(tags)/sizeof(*tags);i++) {
+                PrefixReader r={&chunk,split,0};
+                state->reject_tag=tags[i];
+                int status=lua_load(L,prefix_reader,&r,"=quota",mode);
+                state->reject_tag=0;
+                assert(status==LUA_ERRMEM && r.calls==(split==40 ? 2 : 1));
+                assert(!strcmp(lua_tostring(L,-1),"not enough memory"));
+                if (sizeof(void *)==8) assert(state->function_bytes==32);
+                lua_pop(L,1);
+            }
+            PrefixReader r={&chunk,split,0};
+            assert(lua_load(L,prefix_reader,&r,"=quota",mode)==LUA_OK);
+            assert(r.calls==2 && lua_pcall(L,0,1,0)==LUA_OK);
+            assert(lua_tointeger(L,-1)==17);
+            lua_pop(L,1);
+        }
     }
     chunk.bytes[1]='?';
     state->reject_tag=LUA_TFUNCTION;
@@ -6861,16 +6873,19 @@ static void guest_load_quotas(lua_State *L, Ledger *state) {
         PrefixReader r={&chunk,split,0};
         lua_pushlightuserdata(L,&r);
         lua_pushcclosure(L,guest_binary_reader,1);
-        lua_pushvalue(L,1);
-        lua_pushvalue(L,2);
-        state->reject_tag=LUA_TFUNCTION;
-        assert(lua_pcall(L,1,2,0)==LUA_OK);
-        state->reject_tag=0;
-        assert(r.calls==(split==40 ? 2 : 1));
-        assert(lua_isnil(L,-2) && !strcmp(lua_tostring(L,-1),"not enough memory"));
-        if (sizeof(void *)==8) assert(state->function_bytes==32);
-        lua_pop(L,2);
-        r.calls=0;
+        const int tags[]={LUA_TFUNCTION,LUA_NUMTYPES+1};
+        for (size_t i=0;i<sizeof(tags)/sizeof(*tags);i++) {
+            lua_pushvalue(L,1);
+            lua_pushvalue(L,2);
+            state->reject_tag=tags[i];
+            assert(lua_pcall(L,1,2,0)==LUA_OK);
+            state->reject_tag=0;
+            assert(r.calls==(split==40 ? 2 : 1));
+            assert(lua_isnil(L,-2) && !strcmp(lua_tostring(L,-1),"not enough memory"));
+            if (sizeof(void *)==8) assert(state->function_bytes==32);
+            lua_pop(L,2);
+            r.calls=0;
+        }
         lua_pushvalue(L,1);
         lua_pushvalue(L,2);
         assert(lua_pcall(L,1,2,0)==LUA_OK);
