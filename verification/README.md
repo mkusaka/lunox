@@ -2541,6 +2541,15 @@ of cells outside the frame, and no closure may capture a frame register.
 Only the frame's locals are unchanged by evaluation; the heap, table log
 and allocation id are passed to the next expression.
 
+An unparenthesized final call or method call can request all results.
+`open_lands` records where the contiguous producer/consumer run begins
+and its dynamic top; `answer_open` consumes that top at CALL B=0, including
+when there are no results or a nil hole. `multiple`, `list` and
+`call_operands` are the shared lowering functions. The model reserves room
+for the returned values after any byte-sized base, and does not model
+physical spill allocation or hooks between the words. A VARARG producer
+is not yet connected to this trace.
+
 For both binary `..` and the `Concat` list, the shared lowerer computes
 parts left to right, then one CONCAT reduces the register window from
 the right. `execute_concat` composes the primitive string batch and the
@@ -2550,6 +2559,25 @@ answer against signed base-ten digits and an unchanged heap. Pure string
 suffixes and coerced results need their canonical entries in the model's
 immutable pool. This states lowering and model execution, not runtime
 allocation, the standard formatter, float conversion or hook execution.
+
+`compare_vote` uses the request result's truth value and the word's K bit
+for both materialized booleans and direct branches. LT/LE preserve the
+canonical operand order (including swapped immediate GTI/GEI); EQ requests
+apply to distinct tables, never to EQK. The answer's heap feeds the branch
+or the enclosing expression. Integer primitive comparisons remain in the
+register model.
+
+`read_binding` connects GETTABLE/GETI/GETFIELD/GETTABUP and SELF to
+`read_ref`. A non-nil raw table entry wins; otherwise the world model
+uses `field_handler` to distinguish no handler (raw nil) from a handler
+with no answer (outside the source domain). In a method call the lookup
+and its heap precede the arguments; the original receiver is retained.
+For a field store, `write_field` similarly chooses a raw write or an
+answered `__newindex`, keeping the returned heap and discarding reply
+values. `stores_down` composes these effects right to left. Across a
+setter response an earlier captured receiver must stay stable; writes
+from the explicit assignment itself use the existing conflict protection.
+The model does not verify metatable lookup or non-table receivers.
 
 The helper methods of `Generator` that append words, patch jumps, grow the
 frame, intern literals, resolve names and move a pending result are the
