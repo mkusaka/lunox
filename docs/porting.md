@@ -95,9 +95,15 @@ thread and after a yield and resume. At callback depths 1, 2, 11 and 12
 and at depth 96 for `ipairsaux`, an error reaches the handler before any
 closer runs. All pending close targets survive collection in the
 handler and receive the transformed error in reverse activation order.
-The targets become collectible afterwards. Alternating substitution
-with `table.sort`, `table.concat` or `math.min` can still reach the
-interpreter limit before consuming the Lua native budget.
+The targets become collectible afterwards.
+
+In `table.concat`, the first sequence callback moves argument roots into
+the editable native slots. The differential test replaces an extra
+argument from `__len` or `__index`, collects the original during the
+callback, and checks that the replacement survives through later lookups
+and becomes collectible after return. Alternating substitution with
+`table.sort`, `table.concat` or `math.min` can still reach the interpreter
+limit before consuming the Lua native budget.
 A yieldable `xpcall` in a resumed coroutine runs its message handler
 while a synchronous library callback's failing frames are live. Pending
 close targets then return to the coroutine recovery loop. The resumed

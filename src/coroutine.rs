@@ -8,7 +8,7 @@ use crate::kernels::accounting::{
     protected_dispatch_floor, repay_boundary, repay_call, repay_region, repay_substitution,
 };
 use crate::kernels::handler_frames::{
-    finish_traced_rows, pop_traced_row, trace_entry, traced_at, trim_traced_rows,
+    pop_heap_rows, pop_traced_row, trace_entry, traced_at, trim_traced_rows,
 };
 #[cfg(feature = "c-host")]
 use crate::kernels::host_threads::resume_count;
@@ -1052,7 +1052,7 @@ impl Lua {
         }
         self.native_depth = floor;
         self.sync_dispatches = dispatches;
-        finish_traced_rows(traced, &mut self.debug_state);
+        pop_heap_rows(&mut self.debug_state, traced.len());
         match result {
             Ok(Stop::Return(values)) => Ok(values),
             Ok(Stop::Yield(_) | Stop::Resume(_)) => {
@@ -1620,6 +1620,7 @@ impl Lua {
                                             | "ipairsaux"
                                             | "math.min"
                                             | "math.max"
+                                            | "table.concat"
                                     ) | Value::Function(_)
                                 )
                                 && let Some(Activation::Lua(caller)) = stack.last()
@@ -1630,7 +1631,15 @@ impl Lua {
                                 let label = name
                                     .take()
                                     .map(|(n, k): (&str, &'static str)| (n.as_bytes(), k));
-                                vm.invoke_scoped(target.clone(), args, label, false)
+                                // A protected activation has no caller argument registers
+                                // to move. concat replaces these roots with its editable row.
+                                vm.invoke_scoped_with_transfer(
+                                    target.clone(),
+                                    args,
+                                    label,
+                                    false,
+                                    target == Value::Native("table.concat"),
+                                )
                             };
                             if let Ok(values) = &outcome {
                                 vm.roots.values(values);
@@ -1924,7 +1933,7 @@ impl Lua {
         exchange(&mut self.debug_state.stack_func, stack_func);
         leave_protected_run(&mut self.native_depth, &mut self.debug_state.guards, run);
         if result.is_ok() || !self.unrecoverable() {
-            finish_traced_rows(traced, &mut self.debug_state);
+            pop_heap_rows(&mut self.debug_state, traced.len());
         }
         result
     }
@@ -2529,9 +2538,8 @@ impl Lua {
         let base = self.take_base_closers();
         // Reset discards the suspended call chain before running any
         // cleanup. The activated stack still roots the resources.
-        while !self.debug_state.stack.is_empty() {
-            self.debug_state.pop();
-        }
+        let rows = self.debug_state.stack.len();
+        pop_heap_rows(&mut self.debug_state, rows);
         #[cfg(feature = "c-host")]
         if !base.is_empty() {
             let slots = base.into_iter().map(|value| Slot::new(value.into()));

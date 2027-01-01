@@ -2831,8 +2831,19 @@ Arithmetic and its fallback carry the operator line, as does a binary
 concatenation; comparison and its jump carry the right operand's end
 line. `scripts/opcode_cases.py` compares the emitted words, decoded source
 lines and error lines against the reference across four line-break
-placements. The selection is not yet substituted into the ordinary
-lowering theorem.
+placements. Ordinary expression and statement lowering use the selected
+subtraction primitive and the original ordered fallback in the same
+model. `immediate_signed_zero_word` checks the source result and the
+emitted interval; `native_division_examples` checks folded, local,
+pooled and register operands. Integer results are concrete. The numbers
+adapter supplies binary64 results, including equality under exchange for
+addition and multiplication with at most one NaN; the model keeps the
+original order when both inputs are NaNs. A source numeral cannot spell
+a NaN, but the word model still accepts and preserves arbitrary
+binary64 literal bits. The string adapter identifies the selected
+built-in arithmetic method and parses its bytes; unsuccessful coercion
+or a replaced method uses the ordinary ordered reply, not an assumed
+number.
 
 A fixed-argument call or method call obtains its callee and arguments in
 order, then requests one result. A method looks up the method before
@@ -4027,7 +4038,7 @@ closer execution to the runtime.
 | Yield and failure park the same stack, with its handler frames. A later resume delivers the supplied arguments; reset takes the stopped frames with the saved error except during shutdown. A parked API continuation precedes its peer's frames, and native unwind records rejoin in reverse recording order. | `park_activation`, `rejoin_unwound`, `publish`, `begin_resume`, `begin_close`. |
 | In a finite, explicitly drained child schedule, no active child is listed twice. Entries leave in reverse order and restore the caller and its depth, dispatch, close-floor and yield state. A later start takes the stack that its earlier yield published. | `heap_sequence` uses `drive_children`, `park_child`, `resume_thread_state`, `begin_thread_close`, `store_state`, `enter_dispatch_depth`, `leave_dispatch_depth`, `enter_resume_level`, `rebase_pairs`, `exchange` and `publish`. The frame ledger follows the same stack across starts; the ledger itself is proof state. |
 | Nested resumes restore each saved guard count; nested handler or hook scopes restore the caller's slot despite callback writes. A finalizer cannot overwrite the enclosing handler's saved failure state. | `enter_resume_guards`, `exchange`, `scoped`, `end_hook`, `take_failure` and `restore_failure`. |
-| Visible failure rows restore in reverse capture order, without changing the old prefix; overflow and rendered-only rows reject restoration. A synchronous wrapper removes only its own rows on return or recovery. | `restore_exposed`, `trace_entry`, `traced_at`, `pop_traced_row`, `trim_traced_rows`, `finish_traced_rows`. |
+| Visible failure rows restore in reverse capture order, without changing the old prefix; overflow and rendered-only rows reject restoration. A synchronous wrapper removes only its own rows on return or recovery. Thread reset removes all visible rows before invoking closers. | `restore_exposed`, `trace_entry`, `traced_at`, `pop_traced_row`, `trim_traced_rows`, `pop_heap_rows`. |
 | A failed CALL keeps the fixed cells below the actual argument end, materializes only the open extent, including nil holes, and exposes the operand label immediately before the error when both are supplied. | `result_end`, `materialize_failed` (using `materialize`), `failed_register_values`, `finish_diagnostic_row`. |
 
 The following implementation contracts are assumptions of the kernel

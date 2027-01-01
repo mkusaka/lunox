@@ -775,7 +775,7 @@ impl Lua {
                 Value::Nil
             } else {
                 let args = values.get(count..).unwrap_or_default().to_vec();
-                at(&self.table_lib("table.pack", args)?, 0)
+                at(&self.table_lib("table.pack", args, None)?, 0)
             };
             Some((name, Rc::new(RefCell::new(value))))
         } else {
