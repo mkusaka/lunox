@@ -96,6 +96,7 @@ union of the baseline and the separately profiled fixture comparisons.
 | `lobject.c` | 225/259 → 234/259 | 147/193 → 167/193 | C API, locale, assertion, allocation and size limits | Existing local `strtod` differences confirmed |
 | `ltable.c` | 453/470 → 466/470 | 294/314 → 307/314 | Table size limits, allocation failure and resize invariant | None |
 | `lfunc.c` | 152/159 → 159/159 | 60/69 → 65/69 | Fixed buffers and live-stack/color invariants | Close diagnostics fixed; deep frame cap reported |
+| `ltm.c` | 161/162 → 162/162 | 89/97 → 97/97 | None in this graph | None |
 
 `llex-coverage.lua` compares the EOF errors inside `load` in both source
 and binary runs. `load('return "' .. string.char(92), '=lexer')` reported
@@ -228,6 +229,10 @@ frames keep the delta test below Lunox's separate frame cap (see
 - 132: the checked value is in a live stack slot; `luaG_findlocal`
   supplies its declared name or `'(temporary)'`, not null.
 - 276, 286: `PF_FIXED` comes only from C API mode `B`.
+
+`ltm-coverage.lua` compares custom, non-string and absent userdata names,
+false and truthy order results, and virtual vararg string keys. Repeated
+materialization under incremental GC reaches the vararg allocation check.
 
 ## Full baseline
 
