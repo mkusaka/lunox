@@ -22,6 +22,7 @@ use crate::kernels::fetch::fetch_word;
 use crate::kernels::flow::{
     fetch_arithmetic, fetch_extra, jump_pc, native_tail_return, paired_jump,
 };
+use crate::kernels::function_parameters::{install_fixed_iter, install_fixed_prefix};
 use crate::kernels::live_close::rebind_closers;
 #[cfg(kani)]
 use crate::kernels::open_results::{adopt_prefix, return_len};
@@ -204,28 +205,24 @@ pub(crate) struct Frame {
 // Where the varargs start with nils, keep them in the vacated slots and
 // shift only the suffix after the run. No register or debug view aliases
 // this owned buffer until after binding.
-pub(super) fn bind_arguments(
+pub(super) fn bind_arguments<R>(
     mut args: Values,
     fixed: usize,
     variadic: bool,
-    mut bind: impl FnMut(usize, Value),
+    regs: &mut Vec<R>,
+    wrap: impl Fn(Value) -> R,
 ) -> Values {
     if variadic && fixed != 0 && fixed < args.len() {
         let holes = hole_prefix(&args[fixed..]);
         if holes != 0 {
-            for (i, value) in args[..fixed].iter_mut().enumerate() {
-                bind(i, std::mem::replace(value, Value::Nil));
-            }
+            install_fixed_prefix(&mut args, fixed, regs, &wrap);
             // The first fixed + holes elements are now all nil. Removing
             // the last fixed of them leaves exactly holes before the suffix.
             args.drain(argument_gap(fixed, holes));
             return args;
         }
     }
-    let mut args = args.into_iter();
-    for i in 0..fixed {
-        bind(i, args.next().unwrap_or(Value::Nil));
-    }
+    let args = install_fixed_iter(args, fixed, regs, &wrap);
     if !variadic {
         return Vec::new();
     }
@@ -450,7 +447,7 @@ impl Frame {
         }
         let mut regs = Vec::with_capacity(size);
         let variadic = function.proto.flags & 3 != 0;
-        let extra = bind_arguments(args, fixed, variadic, |_, v| regs.push(slot(v)));
+        let extra = bind_arguments(args, fixed, variadic, &mut regs, slot);
         regs.resize_with(size, || slot(Value::Nil));
         Ok(Self {
             function,
@@ -1954,10 +1951,8 @@ assert(ok==false and line==origin and calls==2)
                 for input in cases {
                     for variadic in [false, true] {
                         let mut bound = Vec::new();
-                        let tail = bind_arguments(input.clone(), fixed, variadic, |i, v| {
-                            assert_eq!(i, bound.len());
-                            bound.push(v);
-                        });
+                        let tail =
+                            bind_arguments(input.clone(), fixed, variadic, &mut bound, |v| v);
                         let expected: Vec<_> = (0..fixed).map(|i| at(&input, i)).collect();
                         assert_eq!(bound, expected);
                         if variadic {

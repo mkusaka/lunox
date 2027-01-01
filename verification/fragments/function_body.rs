@@ -121,7 +121,7 @@ closed spec fn body_rejects(b:Gen,x:Ctx,c:Snapshot,out:Run) -> bool {
         && heap(x.l,d)==store_heap(out.unwrap().1)
 }
 
-closed spec fn body_returns(b:Gen,x:Ctx,c:Snapshot,entry:int,out:Run) -> bool {
+pub(super) closed spec fn body_returns(b:Gen,x:Ctx,c:Snapshot,entry:int,out:Run) -> bool {
     body_rejects(b,x,c,out) || out.is_some() && exists |d:Snapshot,vs:Seq<Value>,h:Heap|
         #[trigger] return_trace(x.l,b.code,c,d,vs,h) && match out.unwrap().0 {
             Outcome::Returned(values) => vs==values && h==store_heap(out.unwrap().1),
@@ -186,7 +186,7 @@ proof fn terminal_return(a:Gen,b:Gen,raw:Gen,adj:int,x:Ctx,c:Snapshot,d:Snapshot
 
 // The same certificate is used for a child or the main chunk. The
 // return terminal and a reached rejecting close are distinct exits.
-proof fn compiled_block_returns(a:Gen,b:Gen,body:Block,adj:int,main:bool,x:Ctx,c:Snapshot)
+pub(super) proof fn compiled_block_returns(a:Gen,b:Gen,body:Block,adj:int,main:bool,x:Ctx,c:Snapshot)
     requires function_body_words(a,b,body,adj,main),
         begins(a.code.len() as int,b,x,b.code,c),
         0<=a.top<=255, a.exits==b.exits,

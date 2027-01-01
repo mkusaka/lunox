@@ -2868,6 +2868,13 @@ requiring the child's descriptors to avoid stack captures. The model
 observes a return window or an error exit, not host stack unwinding;
 syntax, replies, closing, resources and observers delimit the claim.
 
+[Parameter entry](fragments/function_parameters.rs) pairs the compiler's
+parameter names and indices with the value prefix produced by the same
+iterator and sparse-prefix kernels used by `Frame::new`. Each formal
+receives its supplied argument or nil. The argument sequence may come
+from a fixed or open call window, and variadic functions use the same
+fixed prefix. The model observes the contents of the new register cells.
+
 [Prototype publication](fragments/prototype_lines.rs) preserves instruction
 words, constant contents, upvalue descriptors and frame sizes at every
 child index. Debug finalization moves the exact constants and children;

@@ -5947,7 +5947,7 @@ proof fn counted_step(a: Gen, b: Gen, st: Stmt, name: String, first: Expr, last:
 
 #[path = "../../src/kernels/statement.rs"]
 mod kernels;
-pub(crate) use kernels::{adjust, call, concat, multiple, scope, statements, store as emit_store, store_field};
+pub(crate) use kernels::{adjust, call, concat, multiple, parameter_slots, scope, statements, store as emit_store, store_field};
 
 verus! {
 pub(crate) proof fn constructor_places(t:usize,k:usize)

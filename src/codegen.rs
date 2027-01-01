@@ -9,6 +9,7 @@ use crate::kernels::emitter::byte;
 use crate::kernels::environment::child_environment;
 use crate::kernels::expression::expression;
 use crate::kernels::function_body::{lower_child_words, lower_main_prototype};
+use crate::kernels::function_parameters::parameter_layout;
 use crate::kernels::global_declaration::global_declaration;
 use crate::kernels::goto_lowering::{Label, collect_labels, label_scope};
 #[cfg(test)]
@@ -16,7 +17,6 @@ use crate::kernels::main_lowering::main_generator;
 #[cfg(any(test, kani))]
 use crate::kernels::operands::short_constant;
 use crate::kernels::sequence::has_closer;
-use crate::kernels::statement::parameter_slots;
 #[cfg(test)]
 use crate::kernels::statement::statements;
 #[cfg(test)]
@@ -307,6 +307,7 @@ impl Generator<'_> {
         outer: HashSet<String>,
     ) -> Result<Lowered> {
         let indexed = variadic.filter(|n| crate::vararg::indexed_only(n, body));
+        let (num_params, locals) = parameter_layout(params)?;
         let mut child = Generator {
             children: Vec::new(),
             literals: Default::default(),
@@ -321,13 +322,13 @@ impl Generator<'_> {
                 source: source.or_else(|| info.source.as_deref().cloned()),
                 line_defined: info.first,
                 last_line_defined: info.last,
-                num_params: byte(params.len())?,
+                num_params,
                 flags: child_vararg_flags(variadic, indexed.is_some()),
                 max_stack: byte(params.len().max(2))?,
                 ..Proto::default()
             },
             top: params.len(),
-            locals: parameter_slots(params),
+            locals,
             exits: Vec::new(),
             inside_closing_scope: false,
             // First-use order is still determined by upvalue_slot. Only

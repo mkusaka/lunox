@@ -36,6 +36,7 @@ pub(crate) mod folding;
 pub(crate) mod frame;
 pub(crate) mod frame_lookup;
 pub(crate) mod function_body;
+pub(crate) mod function_parameters;
 pub(crate) mod global_declaration;
 pub(crate) mod goto_lowering;
 pub(crate) mod guest_layout;
