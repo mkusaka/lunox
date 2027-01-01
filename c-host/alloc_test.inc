@@ -807,26 +807,29 @@ static void vararg_hook_probe(lua_State *L,lua_Debug *ar) {
 static void vararg_hook_stack_quota(void) {
     static const struct {
         const char *source;
-        int args, entered, calls, top[3], tail, result;
+        int args, entered, calls, top[3], tail, result, prefix;
+        size_t denied;
     } cases[]={
         {"return function(...) local a,b,c,d,e,f,g,h,i,j,k,p; p=42; "
-         "return p + (... or 0) end", 2, 0, 1, {14}, 0, 43},
+         "return p + (... or 0) end", 2, 0, 1, {14}, 0, 43, 0, 0},
+        {"return function(...) local a,b,c,d,e,f,g,h,i,j,k,p; p=42; "
+         "return p + (... or 0) end", 16, 0, 1, {14}, 0, 43, 7, 1040},
         {"local function f(x,...) local a,b,c,d,e,f,g,h,i,j,k,l; l=42; "
          "local t=...; return l+x+t end; return function() "
          "local a,b,c,d,e,v,g,h,i; local r=f(1,2,3); return r end",
-         0, 1, 2, {13,16}, 0, 45},
+         0, 1, 2, {13,16}, 0, 45, 0, 0},
         {"local function f(x,...t) local a,b,c,d,e,f,g,h,i,j,k,l; l=42; "
          "return l+x+t[1] end; return function() "
          "local a,b,c,d,e,v,g,h,i; local r=f(1,2,3); return r end",
-         0, 1, 2, {13,16}, 0, 45},
+         0, 1, 2, {13,16}, 0, 45, 0, 0},
         {"local function f(x,...) local a,b,c,d,e,f,g,h,i,j,k,l; l=42; "
          "local t=...; return l+x+t end; return function() "
          "local a,b,c,d,e,v,g,h,i; return f(1,2,3) end",
-         0, 1, 2, {13,16}, 1, 45},
+         0, 1, 2, {13,16}, 1, 45, 0, 0},
         {"local function f(x) local a,b,c,d,e,f,g,h,i,j,k; k=42; return k+x end; "
          "local function g() return f(1) end; return function() "
          "local a,b,c,d,e,v,g0,h,i; local r=g(); return r end",
-         0, 2, 3, {10,2,13}, 1, 43},
+         0, 2, 3, {10,2,13}, 1, 43, 0, 0},
     };
     for (size_t i=0;i<sizeof(cases)/sizeof(*cases);i++) {
         Ledger ledger={0};
@@ -835,6 +838,8 @@ static void vararg_hook_stack_quota(void) {
         lua_gc(L,LUA_GCSTOP);
         assert(!luaL_loadstring(L,cases[i].source));
         assert(lua_pcall(L,0,1,0)==LUA_OK);
+        for (int j=0;j<cases[i].prefix;j++) lua_pushnil(L);
+        assert(lua_checkstack(L,cases[i].args+1));
         lua_sethook(L,vararg_hook_probe,LUA_MASKCALL,0);
         for (int retry=0;retry<2;retry++) {
             lua_pushvalue(L,1);
@@ -843,11 +848,13 @@ static void vararg_hook_stack_quota(void) {
             ledger.watch_stack=(2*LUA_MINSTACK+5)*16;
             ledger.limit=retry ? 0 : ledger.watch_stack;
             int status=lua_pcall(L,cases[i].args,1,0);
-            assert(lua_gettop(L)==2);
+            ledger.limit=0;
+            assert(lua_gettop(L)==2+cases[i].prefix);
             if (retry) {
                 assert(status==LUA_OK && lua_tointeger(L,-1)==cases[i].result);
             } else {
                 assert(status==LUA_ERRMEM && ledger.resized>ledger.watch_stack);
+                if (cases[i].denied) assert(ledger.resized==cases[i].denied);
                 assert(!strcmp(lua_tostring(L,-1),"not enough memory"));
             }
             assert(vararg_hook_calls==(retry ? cases[i].calls : cases[i].entered));
