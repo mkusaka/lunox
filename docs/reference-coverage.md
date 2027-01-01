@@ -52,6 +52,7 @@ separately profiled source and generated-binary comparisons.
 | `lmathlib.c` | 136/205 → 205/205 | 39/66 → 66/66 | None in this graph |
 | `lutf8lib.c` | 111/129 → 128/129 | 63/120 → 118/120 | Decode bound (71), oversized slice (131–132) |
 | `loslib.c` | 117/137 → 126/137 | 43/50 → 46/50 | Shell capability, temp-name refusal and unreachable returns |
+| `liolib.c` | 104/323 → 310/323 | 25/139 → 131/139 | Pipe capability, temp-file refusal and unreachable growth |
 
 `base-coverage.lua` reaches the conversion failures and signed radix paths,
 finalizer GC rejection, loading modes and environments, and the `dofile`
@@ -107,6 +108,15 @@ removals. Missing files keep the real errno through the writer; Lua's
 to the standalone comparison. Temp-name failure (176–177) needs host
 resource or permission failure. Line 290 follows `luaL_argerror`, and the
 false arm at 404 and return at 405 cannot be reached with a valid state.
+
+`io-coverage.lua` compares file handles, numeric scanning, buffered reads
+and writes, line iteration, and failures. Open errors keep their errno and
+use the appropriate return tuple or raised diagnostic. Reads and writes on
+incompatible handle modes use the existing device-error paths in both
+standalone and C-peer VMs, preserving validation order and the write count.
+Missing counters: 283–298 require the opt-in pipe capability, 306 requires
+`tmpfile` failure, and the newline append at 535 cannot grow the buffer:
+the line reader reserves a block and encounters the newline before filling it.
 
 ## Full baseline
 
