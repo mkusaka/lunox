@@ -78,11 +78,12 @@ impl From<&'static str> for OperandError {
 impl std::fmt::Display for OperandError {
     #[cold]
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        use crate::opcode::NAMES;
+        let name =
+            |op: &crate::opcode::Opcode| crate::opcode::text(*op as usize).ok_or(std::fmt::Error);
         match self {
             Self::Message(text) => f.write_str(text),
-            Self::Range(op) => write!(f, "{}: register range exceeds frame", NAMES[*op as usize]),
-            Self::Expected(op, pc) => write!(f, "expected {} at {pc}", NAMES[*op as usize]),
+            Self::Range(op) => write!(f, "{}: register range exceeds frame", name(op)?),
+            Self::Expected(op, pc) => write!(f, "expected {} at {pc}", name(op)?),
         }
     }
 }
