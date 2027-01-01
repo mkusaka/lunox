@@ -42,8 +42,9 @@ typedef union { LUAI_MAXALIGN; } HostAlign;
 #include "resize_types.h"
 
 /* Negative local IDs distinguish variable-size closure records. */
-typedef struct {
+typedef struct PrototypeAddress {
     void *initial_code;
+    struct PrototypeAddress *next_child;
 } PrototypeAddress;
 
 typedef struct {
@@ -314,10 +315,13 @@ static Identity *identity(lua_State *L, int64_t id, int tag) {
 }
 
 static void release_function(lua_State *L,FunctionAddress *fn) {
-    if (fn->prototype) {
-        if (fn->prototype->initial_code)
-            client_resize(L,fn->prototype->initial_code,INITIAL_CODE_BYTES,0);
-        client_resize(L,fn->prototype,PROTOTYPE_BYTES,0);
+    PrototypeAddress *prototype=fn->prototype;
+    while (prototype) {
+        PrototypeAddress *next=prototype->next_child;
+        if (prototype->initial_code)
+            client_resize(L,prototype->initial_code,INITIAL_CODE_BYTES,0);
+        client_resize(L,prototype,PROTOTYPE_BYTES,0);
+        prototype=next;
     }
     client_resize(L,fn,fn->bytes,0);
 }
@@ -383,7 +387,7 @@ static int register_constructor(lua_State *L,int64_t id,int function,uint64_t la
                 release_function(L,fn);
                 return 0;
             }
-            fn->prototype->initial_code=NULL;
+            *fn->prototype=(PrototypeAddress){0};
         }
         publish_function(L,id,fn);
         return 1;
@@ -941,12 +945,12 @@ static int64_t copy_result(lua_State *L,Buffer *buf,int collect,int64_t index,in
     return id;
 }
 
-typedef struct { lua_Reader read; void *ud; } TextReader;
+typedef struct { lua_Reader read; void *ud; FunctionAddress *pending; } TextReader;
 
-/* The worker's parser needs its next text block. The reader can call
- * back into Lua, so finish its nested requests before replying. An error
- * object stays on the stack for the worker to raise from the parser. */
-static void read_text(lua_State *L,const TextReader *reader) {
+/* The parser needs its next text block or a child prototype. Complete
+ * any nested reader calls or emergency collection before replying. A
+ * reader's error stays on the stack for the worker to raise. */
+static void read_text(lua_State *L,const TextReader *reader,int child) {
     if (!reader) abort();
     jmp_buf scope,*previous=L->handler;
     const char *volatile chunk=NULL;
@@ -955,6 +959,20 @@ static void read_text(lua_State *L,const TextReader *reader) {
     L->handler=&scope;
     switch (setjmp(scope)) {
     case 0: {
+        if (child) {
+            /* A reader can install a custom allocator after the main
+             * closure was reserved with the default allocator. */
+            PrototypeAddress *main=reader->pending ? reader->pending->prototype : NULL;
+            if (!main) break;
+            PrototypeAddress *next=retry_resize(L,NULL,PROTOTYPE_TAG,PROTOTYPE_BYTES);
+            if (!next) {
+                status=LUA_ERRMEM;
+            } else {
+                *next=(PrototypeAddress){NULL,main->next_child};
+                main->next_child=next;
+            }
+            break;
+        }
         size_t len=0;
         const char *next=reader->read(L,reader->ud,&len);
         if (next && len) {
@@ -1299,7 +1317,7 @@ retry_request:
             continue;
         }
         if (status == LX_READ_TEXT) {
-            read_text(L,reader);
+            read_text(L,reader,(int)value);
             continue;
         }
         if (status == LX_SEARCH_PATH) {
@@ -2361,7 +2379,7 @@ static void reserve_parser_closure(lua_State *L,const char *source,size_t size,
         }
         fn->prototype=retry_resize(L,NULL,PROTOTYPE_TAG,PROTOTYPE_BYTES);
         if (!fn->prototype) client_oom(L);
-        fn->prototype->initial_code=NULL;
+        *fn->prototype=(PrototypeAddress){0};
     }
 }
 
@@ -2470,7 +2488,7 @@ static int protected_load(lua_State *L,lua_Reader read_fn,void *ud,
             label=NULL;
         }
         FixedInput contiguous={NULL,source,0,len};
-        TextReader reader={read_fn,ud};
+        TextReader reader={read_fn,ud,pending};
         int64_t result=exchange_scope(L,text ? "loadreader" : "loadbuffer",namesize,modesize,
                                       source,len,label,mode,read_fn ? parts : &contiguous,
                                       NULL,NULL,text ? &reader : NULL);

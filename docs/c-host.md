@@ -91,6 +91,11 @@ Two differences remain, and the script normalizes only those.
   Lexer growth, guest
   lexer and instruction buffers, instruction-vector resizing, child
   prototype storage and other scanner allocations remain open.
+  Streamed C text loads also reserve each child prototype header on entry
+  to its body, before parsing the parameter list. The main closure owns
+  these reservations. Independent child prototype lifetimes, other load
+  paths for child prototypes, child arrays and other scanner allocations
+  remain open.
   The `load-reader` and `api-reader` rows compare the distinct outcomes
   instead of request positions.
 * `lua_gettop` in a C call hook on a Lua function counts its registers in

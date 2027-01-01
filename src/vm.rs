@@ -45,7 +45,8 @@ mod host_windows;
 
 // A reader's next piece, empty at the end of input, or load's results.
 type LoadPiece = ControlFlow<Values, Rc<Vec<u8>>>;
-type LoadRefill<'a> = &'a mut dyn FnMut(&mut Lua, usize) -> Result<LoadPiece>;
+type LoadRefill<'a> =
+    &'a mut dyn FnMut(&mut Lua, usize, crate::lexer::ParseEvent) -> Result<LoadPiece>;
 type ReserveLoadClosure<'a> = &'a mut dyn FnMut(&mut Lua, usize, bool) -> Result<usize>;
 
 struct LoadClosure<'a> {
@@ -2362,9 +2363,12 @@ impl Lua {
             return Ok(ControlFlow::Break(error));
         }
         let mut failure = None;
-        let mut fill = |source: &mut Vec<u8>, level: usize| {
-            let piece = refill(self, level - depth).and_then(|piece| match piece {
+        let mut fill = |source: &mut Vec<u8>, level: usize, event| {
+            let piece = refill(self, level - depth, event).and_then(|piece| match piece {
                 ControlFlow::Continue(piece) => {
+                    if matches!(event, crate::lexer::ParseEvent::ChildPrototype) {
+                        return Ok(ControlFlow::Continue(piece));
+                    }
                     self.test_alloc(piece.len())?;
                     let rejected = self.extend_load_buffer(source, &piece)?;
                     Ok(rejected.map_or(ControlFlow::Continue(piece), ControlFlow::Break))
@@ -2372,7 +2376,10 @@ impl Lua {
                 stopped => Ok(stopped),
             });
             match piece {
-                Ok(ControlFlow::Continue(piece)) => return !piece.is_empty(),
+                Ok(ControlFlow::Continue(piece)) => {
+                    return matches!(event, crate::lexer::ParseEvent::ChildPrototype)
+                        || !piece.is_empty();
+                }
                 Ok(ControlFlow::Break(values)) => failure = Some(Ok(values)),
                 Err(error) => failure = Some(Err(error)),
             }
@@ -2504,8 +2511,14 @@ impl Lua {
                 } else {
                     // The first byte settles the mode check below.
                     let start = first.iter().copied().take(1).collect();
-                    read_piece =
-                        |vm: &mut Self, levels: usize| vm.read_load_piece(reader, slots, levels);
+                    read_piece = |vm: &mut Self, levels: usize, event| match event {
+                        crate::lexer::ParseEvent::Refill => {
+                            vm.read_load_piece(reader, slots, levels)
+                        }
+                        crate::lexer::ParseEvent::ChildPrototype => {
+                            Ok(ControlFlow::Continue(Rc::default()))
+                        }
+                    };
                     streamed = Some((first, &mut read_piece));
                     start
                 };

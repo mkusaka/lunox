@@ -272,13 +272,20 @@ impl Input for &[u8] {
     fn fill(&mut self) {}
 }
 
-// Append the next piece for a parser at the given native depth. The
-// result is false at the end of the input.
-pub(crate) type Refill<'a> = dyn FnMut(&mut Vec<u8>, usize) -> bool + 'a;
+#[derive(Clone, Copy)]
+pub(crate) enum ParseEvent {
+    Refill,
+    ChildPrototype,
+}
+
+// A refill appends bytes at the given native depth and returns false
+// at EOF. A prototype event returns false when the allocator refuses it.
+pub(crate) type Refill<'a> = dyn FnMut(&mut Vec<u8>, usize, ParseEvent) -> bool + 'a;
 
 pub(crate) struct Stream<'a> {
     source: Vec<u8>,
-    refill: Option<&'a mut Refill<'a>>,
+    refill: &'a mut Refill<'a>,
+    exhausted: bool,
     depth: usize,
 }
 
@@ -291,10 +298,8 @@ impl AsRef<[u8]> for Stream<'_> {
 impl Input for Stream<'_> {
     const STREAMING: bool = true;
     fn fill(&mut self) {
-        if let Some(refill) = &mut self.refill
-            && !refill(&mut self.source, self.depth)
-        {
-            self.refill = None;
+        if !self.exhausted {
+            self.exhausted = !(self.refill)(&mut self.source, self.depth, ParseEvent::Refill);
         }
     }
 }
@@ -310,7 +315,8 @@ pub(crate) struct Scanner<I> {
 impl<'a> Scanner<Stream<'a>> {
     pub(crate) fn stream(first: Vec<u8>, refill: &'a mut Refill<'a>) -> Self {
         Self::new(Stream {
-            refill: (!first.is_empty()).then_some(refill),
+            exhausted: first.is_empty(),
+            refill,
             source: first,
             depth: 0,
         })
@@ -318,6 +324,10 @@ impl<'a> Scanner<Stream<'a>> {
 
     pub(crate) fn source(&self) -> &[u8] {
         self.input.as_ref()
+    }
+
+    pub(crate) fn child_prototype(&mut self, depth: usize) -> bool {
+        (self.input.refill)(&mut self.input.source, depth, ParseEvent::ChildPrototype)
     }
 
     pub(crate) fn read(&mut self, depth: usize) -> Result<(Token, u32), String> {

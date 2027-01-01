@@ -175,7 +175,9 @@ pub(crate) fn parse_runtime(
         Ok(tokens) => tokens,
         // Lua reports a grammar error found before the bad token instead.
         Err(error) => {
-            let mut end = |_: &mut Vec<u8>, _: usize| false;
+            let mut end = |_: &mut Vec<u8>, _: usize, event| {
+                matches!(event, crate::lexer::ParseEvent::ChildPrototype)
+            };
             return match parse_pieces(
                 source.to_vec(),
                 name,
@@ -1642,6 +1644,16 @@ impl<const STREAM: bool> Parser<'_, STREAM> {
         #[cfg(feature = "c-host")]
         {
             self.functions += 1;
+        }
+        if STREAM {
+            let reader = self.reader.as_mut().unwrap();
+            if reader.error.is_some()
+                || !reader
+                    .scanner
+                    .child_prototype(self.parser_depth.unwrap_or(0))
+            {
+                return Err(self.error("cannot allocate function prototype"));
+            }
         }
         self.expect("(")?;
         let mut params = Vec::new();

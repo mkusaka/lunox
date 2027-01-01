@@ -1787,7 +1787,16 @@ impl Lua {
     }
     // Run a C reader on the stack that lua_load exposes, with the native
     // levels of the parser frames that wait for its next block.
-    fn host_read_text(&mut self, s: &mut ApiStack, parser_levels: usize) -> Result<LoadPiece> {
+    fn host_read_text(
+        &mut self,
+        s: &mut ApiStack,
+        parser_levels: usize,
+        event: crate::lexer::ParseEvent,
+    ) -> Result<LoadPiece> {
+        let child = matches!(event, crate::lexer::ParseEvent::ChildPrototype);
+        if child && self.peer.as_ref().is_none_or(|peer| !peer.custom_allocator) {
+            return Ok(ControlFlow::Continue(Rc::default()));
+        }
         let mut response = FileReply {
             #[cfg(target_os = "linux")]
             marker: false,
@@ -1797,14 +1806,16 @@ impl Lua {
         self.roots.update_host_stack(s);
         self.sync_dispatches += parser_levels;
         self.depth += parser_levels / 2;
-        let outcome = send(Reply::ReadText, 0, &[])
+        let outcome = send(Reply::ReadText, i64::from(child), &[])
             .and_then(|()| self.host_run(s, vec![], Some(&mut response)));
         self.depth -= parser_levels / 2;
         self.sync_dispatches -= parser_levels;
         self.roots.update_host_stack(s);
         let closing = outcome?;
         let result = match response.received {
-            Some((0, 0, data)) => return Ok(ControlFlow::Continue(Rc::new(data))),
+            Some((0, 0, data)) if !child || data.is_empty() => {
+                return Ok(ControlFlow::Continue(Rc::new(data)));
+            }
             #[cfg(target_os = "linux")]
             Some((4, 0, data)) if data.is_empty() => self.host_quota_error(),
             Some((2, 0, data)) if data.is_empty() => self.raise(s.get(-1)).map(|_| ()),
@@ -2696,7 +2707,8 @@ impl Lua {
                         Bytes(mode) => crate::stdlib::option_name(mode),
                         _ => b"bt",
                     };
-                    let mut refill = |vm: &mut Self, levels| vm.host_read_text(s, levels);
+                    let mut refill =
+                        |vm: &mut Self, levels, event| vm.host_read_text(s, levels, event);
                     self.parse_input(&args, flags, true, None, Some(&mut refill), None)?
                 } else {
                     self.load_input(&args, true)?
