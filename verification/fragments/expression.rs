@@ -26,6 +26,9 @@ mod closure_lowering;
 #[path = "declarations.rs"]
 mod declarations;
 
+#[path = "goto_lowering.rs"]
+mod goto_lowering;
+
 verus! {
 pub(crate) type M = spec_fn(Ctx, Store) -> Option<(Value, Store)>;
 

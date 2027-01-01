@@ -5,9 +5,10 @@ use crate::compiler::{Block, Expr, FunctionLines, Stmt};
 use crate::kernels::assignment::Place;
 use crate::kernels::branch::thread_jumps;
 use crate::kernels::closure_lowering::child_vararg_flags;
-use crate::kernels::emitter::{byte, jump};
+use crate::kernels::emitter::byte;
 use crate::kernels::environment::child_environment;
 use crate::kernels::expression::{expression, global, read};
+use crate::kernels::goto_lowering::patch_label;
 #[cfg(any(test, kani))]
 use crate::kernels::operands::short_constant;
 use crate::kernels::sequence::{captures_stack, has_closer, specialize_code};
@@ -600,11 +601,7 @@ impl Generator<'_> {
             .ok_or("missing label scope")?
             .into_values()
         {
-            for pc in label.jumps {
-                // Only words of the closing block are patched.
-                debug_assert!(pc >= start);
-                self.proto.code[pc] = jump(pc, label.pc)?;
-            }
+            patch_label(&mut self.proto.code, &label.jumps, start, label.pc)?;
         }
         Ok(())
     }
@@ -724,16 +721,7 @@ impl Generator<'_> {
             .rposition(|m| m.contains_key(name))
             .ok_or("unresolved goto")?;
         let level = self.labels[scope][name].level;
-        if level > self.top {
-            return Err("goto enters a local scope".into());
-        }
-        if level < self.top {
-            self.emit(Op::Close, level, 0, 0)?;
-        }
-        let pc = self.reserve_jump()?;
-        if level == self.top {
-            self.emit(Op::Close, 0, 1, 0)?;
-        }
+        let pc = self.reserve_goto(level)?;
         self.labels[scope]
             .get_mut(name)
             .ok_or("missing label")?

@@ -34,6 +34,7 @@ pub(crate) mod float;
 pub(crate) mod flow;
 pub(crate) mod frame;
 pub(crate) mod frame_lookup;
+pub(crate) mod goto_lowering;
 pub(crate) mod guest_layout;
 pub(crate) mod handler_frames;
 pub(crate) mod hexadecimal;
