@@ -46,7 +46,7 @@ mod host_windows;
 // A reader's next piece, empty at the end of input, or load's results.
 type LoadPiece = ControlFlow<Values, Rc<Vec<u8>>>;
 type LoadRefill<'a> = &'a mut dyn FnMut(&mut Lua, usize) -> Result<LoadPiece>;
-type ReserveLoadClosure<'a> = &'a mut dyn FnMut(&mut Lua, usize) -> Result<usize>;
+type ReserveLoadClosure<'a> = &'a mut dyn FnMut(&mut Lua, usize, bool) -> Result<usize>;
 
 struct LoadClosure<'a> {
     reserve: Option<ReserveLoadClosure<'a>>,
@@ -54,10 +54,15 @@ struct LoadClosure<'a> {
 }
 
 impl LoadClosure<'_> {
-    fn prepare(&mut self, vm: &mut Lua, upvalues: usize) -> Result<ControlFlow<Values>> {
+    fn prepare(
+        &mut self,
+        vm: &mut Lua,
+        upvalues: usize,
+        text: bool,
+    ) -> Result<ControlFlow<Values>> {
         if let Some(reserve) = self.reserve.take() {
             let saved = vm.debug_state.failed.as_ref().map_or(0, Vec::len);
-            match reserve(vm, upvalues) {
+            match reserve(vm, upvalues, text) {
                 Ok(id) => self.id = Some(id),
                 Err(error) => return vm.reader_error(error, saved).map(ControlFlow::Break),
             }
@@ -69,7 +74,7 @@ impl LoadClosure<'_> {
         if self.reserve.is_some()
             && let Some(upvalues) = crate::chunk::binary_upvalue_count(data)
         {
-            return self.prepare(vm, upvalues);
+            return self.prepare(vm, upvalues, false);
         }
         Ok(ControlFlow::Continue(()))
     }
@@ -2175,10 +2180,10 @@ impl Lua {
             }
             let mark = self.roots.mark();
             self.roots.value(&Value::Table(anchor));
-            let mut reserve = |vm: &mut Self, upvalues| {
+            let mut reserve = |vm: &mut Self, upvalues, text| {
                 let id = vm.guest_function()?;
                 vm.roots.value(&Value::Function(id));
-                vm.host_new_closure(id, upvalues)?;
+                vm.host_new_closure(id, upvalues, text)?;
                 Ok(id)
             };
             let result = self.parse_input(args, mode, allow_fixed, slots, None, Some(&mut reserve));
@@ -2534,7 +2539,7 @@ impl Lua {
         } else {
             // The first reader block selects text mode. Lua reserves the
             // closure before lexing that block or asking for another.
-            if let ControlFlow::Break(error) = closure.prepare(self, 1)? {
+            if let ControlFlow::Break(error) = closure.prepare(self, 1, true)? {
                 return Ok(error);
             }
             let label = match args.get(1) {

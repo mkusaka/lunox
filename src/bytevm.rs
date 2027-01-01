@@ -1400,7 +1400,7 @@ impl Lua {
         let id = self.guest_function()?;
         #[cfg(all(feature = "c-host", target_os = "linux"))]
         if self.peer.is_some() {
-            self.host_new_closure(id, upvalues.len())?;
+            self.host_new_closure(id, upvalues.len(), false)?;
         }
         let child = ByteFn {
             origin: f.origin.children()[index].clone(),

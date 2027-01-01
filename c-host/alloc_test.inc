@@ -737,16 +737,19 @@ static void guest_reader_closure_quota(void) {
     lua_pushlightuserdata(L,&calls);
     lua_pushcclosure(L,guest_quota_reader,1);
 
-    lua_pushvalue(L,1);
-    lua_pushvalue(L,2);
-    ledger.reject_tag=LUA_TFUNCTION;
-    assert(lua_pcall(L,1,2,0)==LUA_OK);
-    ledger.reject_tag=0;
-    assert(calls==1 && lua_isnil(L,-2));
-    assert(!strcmp(lua_tostring(L,-1),"not enough memory"));
-    lua_pop(L,2);
+    const int tags[]={LUA_TFUNCTION,LUA_NUMTYPES+1};
+    for (size_t i=0;i<sizeof(tags)/sizeof(*tags);i++) {
+        lua_pushvalue(L,1);
+        lua_pushvalue(L,2);
+        ledger.reject_tag=tags[i];
+        assert(lua_pcall(L,1,2,0)==LUA_OK);
+        ledger.reject_tag=0;
+        assert(calls==1 && lua_isnil(L,-2));
+        assert(!strcmp(lua_tostring(L,-1),"not enough memory"));
+        lua_pop(L,2);
+        calls=0;
+    }
 
-    calls=0;
     assert(lua_pcall(L,1,2,0)==LUA_OK);
     assert(calls==2 && lua_isfunction(L,1) && lua_isnil(L,2));
     lua_pop(L,1);

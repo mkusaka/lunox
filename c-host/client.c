@@ -345,12 +345,22 @@ static void *constructor_alloc(lua_State *L,int tag,size_t bytes) {
 
 static int register_constructor(lua_State *L,int64_t id,int function,uint64_t layout[2]) {
     if (function) {
-        size_t bytes=closure_extent(layout[0],layout[1]);
+        /* Text loads supply a prototype extent in place of the closure
+         * kind flag. Reserve both objects before publishing the closure. */
+        int text_prototype=layout[1]==PROTOTYPE_BYTES;
+        size_t bytes=closure_extent(layout[0],text_prototype ? 0 : layout[1]);
         if (!bytes) return 0;
         FunctionAddress *fn=constructor_alloc(L,LUA_TFUNCTION,bytes);
         if (!fn) return 0;
         fn->bytes=bytes;
         fn->prototype=NULL;
+        if (text_prototype && shared(L)->alloc!=luaL_alloc) {
+            fn->prototype=constructor_alloc(L,PROTOTYPE_TAG,PROTOTYPE_BYTES);
+            if (!fn->prototype) {
+                release_function(L,fn);
+                return 0;
+            }
+        }
         publish_function(L,id,fn);
         return 1;
     }
