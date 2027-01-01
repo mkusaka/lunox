@@ -1104,6 +1104,15 @@ src/validate.rs holds that assumption.
 The table in the next section describes the mixed model and does not count
 this unit.
 
+[unary-metamethod-errors.lua](../tests/lua/unary-metamethod-errors.lua)
+checks that a rejected `__len`, `__unm` or `__bnot` target preserves
+the initiating Lua frame and its error location in `xpcall`, including
+a failed `__call` redirect, a non-UTF-8 type name and the redirect limit.
+It also checks yield and first-result delivery for callable targets.
+The differential and bytecode suites exercise the case with source and
+chunks from both compilers. The dispatch proof assumes the outcome of
+this runtime callability check.
+
 ## Register transfer kernel
 
 Run `verus --crate-type lib verification/stack.rs`. The unit verifies
@@ -5016,7 +5025,9 @@ release message. It does not verify allocator internals or recovery
 from an interrupted connection. The guest parser descriptor shrink
 also invokes the delivery code after an emergency sweep and before its
 second allocator acknowledgement. The loader matrix checks that path
-against the pinned reference.
+against the pinned reference with separately reclaimed userdata and table
+objects. The table case checks release of a registered identity before the
+retry. This check is differential and does not extend the userdata theorem.
 
 The table checkpoint shares the userdata gate. The default client
 receives a negative table identity only when a step is due, installs

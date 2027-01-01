@@ -45,6 +45,7 @@ COMPILER_CASES = {
     "branch": b"if 2<3 then print('ok') end",
     "array": b"local t={1,2}; print(t[1])",
     "yielding-comparisons": (ROOT / "tests/lua/yielding-comparisons.lua").read_bytes(),
+    "unary-metamethod-errors": (ROOT / "tests/lua/unary-metamethod-errors.lua").read_bytes(),
 }
 VM_CASES = {
     **COMPILER_CASES,

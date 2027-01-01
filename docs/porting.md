@@ -152,10 +152,11 @@ The loader matrix also checks emergency reclamation on the guest text
 parser's main `_ENV` descriptor shrink from 64 to 16 bytes. With automatic
 GC stopped, the EOF reader drops an unfinalizable userdata. Both Lua
 5.5.1 and Lunox free it between the first refusal and the retry, for a
-successful retry and a second refusal. The worker delivers swept userdata
-disposals before retrying. Other guest parser reservations still retry
-locally, and allocator effects from other reclaimed objects during the
-descriptor shrink remain subject to the ordinary release boundary.
+successful retry and a second refusal. The same test also drops an empty
+table in the EOF reader and checks its allocator release before the retry.
+The worker delivers swept identities and userdata disposals at that point.
+Other guest parser reservations still retry locally. Reclaimed string
+copies and thread allocations still follow the ordinary release boundary.
 A return hook that observes the `debug.sethook` call installing it sees
 one temporary table there, where Lua shows the arguments and two tables.
 In the C host, a C function called from Lua code keeps its arguments

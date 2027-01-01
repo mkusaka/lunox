@@ -1192,6 +1192,27 @@ impl Lua {
         }
     }
 
+    pub(crate) fn prepare_register_unary(&mut self, op: &str, value: Value) -> Result<Operation> {
+        let operation = self.prepare_unary(op, value)?;
+        if let Operation::Call(method, _, event) = &operation {
+            // A rejected metamethod call still belongs to the unary instruction.
+            // Report it before exposing a call activation to the error handler.
+            self.check_callable(method).map_err(|err| {
+                if !err.ends_with(" value") {
+                    return err;
+                }
+                let suffix = format!(" (metamethod '{event}')");
+                if let Some(raw) = self.debug_state.operand_bytes(&err) {
+                    self.debug_state
+                        .argument_text([raw.as_ref(), suffix.as_bytes()].concat())
+                } else {
+                    err + &suffix
+                }
+            })?;
+        }
+        Ok(operation)
+    }
+
     pub(crate) fn arithmetic_helper(
         &mut self,
         r: &Frame,

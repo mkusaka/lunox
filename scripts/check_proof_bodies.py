@@ -6773,9 +6773,9 @@ fn publish_integer(cell: &Slot, value: i64) {
     Identity *node=*slot;
     if (!node) return;  /* client allocation was rejected */
     *slot=node->next;"""
-        delivery = """            for id in peer.released_identities.drain(..) {
-                send(Reply::ReleaseIdentity, id, &[])?;
-            }"""
+        delivery = """        for id in peer.released_identities.drain(..) {
+            send(Reply::ReleaseIdentity, id, &[])?;
+        }"""
         receipt = """        if (status == LX_RELEASE_IDENTITY && !n) {
             release_identity(L,identity_slot(L,value));
             continue;
@@ -7917,7 +7917,7 @@ def check_register_fragment():
         Opcode::Not => "not",
         _ => "#",
     };
-    match vm.prepare_unary(op, r.read(ins.b())?) {
+    match vm.prepare_register_unary(op, r.read(ins.b())?) {
         Ok(operation) => finish(vm, r, operation, Destination::Register(ins.a()), None),
         Err(err) => Err(vm.register_error(r, ins.b(), err)),
     }

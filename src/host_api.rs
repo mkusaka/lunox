@@ -1303,6 +1303,7 @@ impl Lua {
                 // anchor. The client has acknowledged the failed resize
                 // and can consume disposal replies before trying again.
                 self.emergency_collection();
+                self.host_release_swept_identities()?;
                 self.host_dispose_swept()?;
             }
             if Self::host_reserve(Reply::ParserUpvalues, wire, &payload)? {
@@ -1962,14 +1963,20 @@ impl Lua {
                 peer.stack_bytes.remove(&id);
                 send(Reply::ReleaseThread, id as i64, &[])?;
             }
-            for id in peer.released_identities.drain(..) {
-                send(Reply::ReleaseIdentity, id, &[])?;
-            }
+            self.host_release_swept_identities()?;
             self.host_dispose_swept()?;
         }
         let output = self.take_output();
         if !output.is_empty() {
             send(Reply::Output, 0, &output)?
+        }
+        Ok(())
+    }
+
+    fn host_release_swept_identities(&mut self) -> Result<()> {
+        let peer = self.peer.as_mut().ok_or("no host")?;
+        for id in peer.released_identities.drain(..) {
+            send(Reply::ReleaseIdentity, id, &[])?;
         }
         Ok(())
     }

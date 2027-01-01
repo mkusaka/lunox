@@ -70,7 +70,8 @@ typedef struct {
     int growth_quota, growth_attempts;
     int child_quota, child_attempts;
     int upvalue_quota, upvalue_attempts;
-    int track_retry_gc, capture_garbage, freed_before_retry;
+    int retry_gc_type, freed_before_retry;
+    size_t capture_garbage;
     size_t source_bytes;
     int source_attempts;
 } ParserQuota;
@@ -94,9 +95,9 @@ static void *parser_alloc(void *ud, void *ptr, size_t old, size_t size) {
     if (upvalues && !fresh) {
         assert(old == 64 && size == 16 && probe->reads == 3);
         ++probe->upvalue_attempts;
-        if (probe->track_retry_gc && probe->upvalue_attempts == 1)
+        if (probe->retry_gc_type && probe->upvalue_attempts == 1)
             assert(probe->retry_garbage);
-        if (probe->track_retry_gc && probe->upvalue_attempts == 2)
+        if (probe->retry_gc_type && probe->upvalue_attempts == 2)
             probe->freed_before_retry = probe->retry_garbage == NULL;
         if (probe->upvalue_attempts <= probe->refusals) return NULL;
     }
@@ -138,7 +139,7 @@ static void *parser_alloc(void *ud, void *ptr, size_t old, size_t size) {
     }
     void *next = realloc(ptr, size);
     if (next && fresh) ++probe->live;
-    if (next && fresh && probe->capture_garbage && old == LUA_TUSERDATA) {
+    if (next && fresh && probe->capture_garbage && probe->capture_garbage == old) {
         assert(!probe->retry_garbage);
         probe->retry_garbage = next;
     }
@@ -208,9 +209,14 @@ static int guest_parser_quota_reader(lua_State *L) {
     size_t len = 0;
     const char *chunk = read_parser_quota(L, probe, &len);
     if (!chunk) {
-        if (probe->track_retry_gc) {
-            probe->capture_garbage = 1;
-            lua_newuserdatauv(L, 57, 0);
+        if (probe->retry_gc_type) {
+            if (probe->retry_gc_type == LUA_TTABLE) {
+                probe->capture_garbage = LUA_TTABLE;
+                lua_newtable(L);
+            } else {
+                probe->capture_garbage = LUA_TUSERDATA;
+                lua_newuserdatauv(L, 57, 0);
+            }
             probe->capture_garbage = 0;
             assert(probe->retry_garbage);
             lua_pop(L, 1);
@@ -221,14 +227,14 @@ static int guest_parser_quota_reader(lua_State *L) {
     return 1;
 }
 
-static void guest_parser_quota(int track_retry_gc) {
-    for (int mode = track_retry_gc ? 4 : 0; mode < 5; ++mode) {
+static void guest_parser_quota(int retry_gc_type) {
+    for (int mode = retry_gc_type ? 4 : 0; mode < 5; ++mode) {
         int binary = mode == 1, growth = mode == 2, child = mode == 3, upvalues = mode == 4;
         for (int refusals = 0; refusals <= 2; ++refusals) {
             ParserQuota probe = {
                 .binary_mode = binary, .refusals = refusals, .growth_quota = growth,
                 .child_quota = child, .upvalue_quota = upvalues,
-                .track_retry_gc = track_retry_gc
+                .retry_gc_type = retry_gc_type
             };
             lua_State *L = lua_newstate(parser_alloc, &probe, 42);
             assert(L);
@@ -247,10 +253,10 @@ static void guest_parser_quota(int track_retry_gc) {
             probe.enabled = 1;
             assert(lua_pcall(L, 2, 2, 0) == LUA_OK);
             probe.enabled = 0;
-            if (track_retry_gc && refusals) {
+            if (retry_gc_type && refusals) {
                 assert(probe.freed_before_retry);
-                printf("descriptor refusals %d, garbage freed before retry %d\n",
-                       refusals, probe.freed_before_retry);
+                printf("descriptor refusals %d, %s freed before retry %d\n",
+                       refusals, lua_typename(L, retry_gc_type), probe.freed_before_retry);
             }
             if (refusals == 2) {
                 assert(lua_isnil(L, 1) && probe.protos == growth + 2 * child + upvalues);
@@ -481,7 +487,8 @@ static void binary_anchor_array_quota(int streamed, const char *mode) {
 
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "guest-retry-gc")) {
-        guest_parser_quota(1);
+        guest_parser_quota(LUA_TUSERDATA);
+        guest_parser_quota(LUA_TTABLE);
         return 0;
     }
     assert(argc == 1);

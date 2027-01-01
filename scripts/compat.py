@@ -13,6 +13,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parent.parent
 CASES = {
+    "unary-metamethod-errors": (ROOT / "tests/lua/unary-metamethod-errors.lua").read_text(),
     "gc-reservation-deltas": """
 local function probe(a,h)
  collectgarbage('collect');collectgarbage('stop')
