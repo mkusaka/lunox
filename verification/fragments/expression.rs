@@ -39,6 +39,10 @@ mod closing;
 mod iterator_prep;
 use iterator_prep::*;
 
+#[path = "return_close.rs"]
+mod return_close;
+use return_close::*;
+
 verus! {
 pub(crate) type M = spec_fn(Ctx, Store) -> Option<(Value, Store)>;
 

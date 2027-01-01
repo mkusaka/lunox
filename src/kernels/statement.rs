@@ -603,7 +603,8 @@ fn return_values(g: &mut Generator<'_>, base: usize, count: usize) -> Result<()>
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires sane(old(g)@), old(g)@.top <= 255,
     ensures out.is_ok() ==> returned(old(g)@, final(g)@, exprs@, old(g).inside_closing_scope)
-        && grows(old(g)@, final(g)@) && returned_values(old(g)@, final(g)@, exprs@),
+        && grows(old(g)@,final(g)@) && returned_values(old(g)@,final(g)@,exprs@,old(g).inside_closing_scope)
+        && (old(g).inside_closing_scope ==> closing_returned(old(g)@,final(g)@,exprs@)),
 ))]
 pub(crate) fn return_statement(g: &mut Generator<'_>, exprs: &[Expr]) -> Result<()> {
     #[cfg(verus_keep_ghost)]
@@ -1153,9 +1154,11 @@ pub(crate) fn statement(g: &mut Generator<'_>, stmt: &Stmt) -> Result<()> {
             Ok(())
         }
         Stmt::Return(values) => {
+            #[cfg(verus_keep_ghost)]
+            proof_decl! { let ghost closing = g.inside_closing_scope; }
             return_statement(g, values)?;
             #[cfg(verus_keep_ghost)]
-            proof! { return_step(start, g@, *stmt, *values); }
+            proof! { return_step(start,g@,*stmt,*values,closing); }
             Ok(())
         }
         Stmt::Break => {

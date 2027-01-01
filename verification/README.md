@@ -2817,8 +2817,8 @@ is in scope. Effects of each target and each value reach the next one.
 An already resolved field remains in scope only when those evaluations do
 not change a captured cell containing its receiver: an `Upfield` reads that
 cell at the store, and the premise also conservatively covers other field
-places that could alias it. To-be-closed locals and return execution remain
-outside these contracts.
+places that could alias it. Physical replacement of a tail caller's frame
+is separate from the logical return-window proof.
 
 A block means the fold of its statements: `statements`, `statement` and
 `merge_nil` compose local declarations, assignments, `scope` (Do),
@@ -2867,6 +2867,12 @@ statement result. A break does not evaluate the condition.
 by `finish_loop`. `exited` consumes it at the final CLOSE of a counted or
 generic loop, including a close-handler error. This does not establish
 admission of the iterator's fourth value; that belongs to generic for.
+
+An abrupt return keeps its live register prefix while lexical scopes pass
+it on. At the function boundary, `closing_executes` connects the emitted
+RETURN k to `finish_block_return` on ordinary `block_run`. The shared drain
+completes before `closing::returned` reads the selected window; a failed
+close produces no result list.
 
 A numeric for evaluates its three control expressions in order and
 passes their final store to the first iteration or the zero-trip exit. It
