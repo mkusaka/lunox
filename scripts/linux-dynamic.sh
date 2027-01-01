@@ -59,6 +59,7 @@ objcopy --globalize-symbol="$entry" "@$archive.sections" "$archive"
 # A page-aligned .data stays on one page that a start writes. Keep this instead
 # of -z separate-loadable-segments, with which mold 2.30 leaves the end of the
 # GOT outside the pages RELRO protects.
+# Search libc first: most dynamic imports come from it, not libm.
 # Cargo hard links its own executable to this path.
 rm -f "$out/lunox"
 cc -std=c11 -O2 -Wall -Wextra -Werror -D_GNU_SOURCE "-DLUNOX_ENTRY=\"$entry\"" \
@@ -66,5 +67,5 @@ cc -std=c11 -O2 -Wall -Wextra -Werror -D_GNU_SOURCE "-DLUNOX_ENTRY=\"$entry\"" \
     -Wl,--as-needed,--gc-sections,--strip-debug,-O1 \
     -Wl,-z,relro,-z,now,-z,noexecstack,-z,pack-relative-relocs,-z,separate-code \
     -Wl,-z,keep-text-section-prefix,--section-align,.data=4096 \
-    "$@" -lm -o "$out/lunox"
+    "$@" -lc -lm -o "$out/lunox"
 rm "$archive" "$archive.sections" "$archive.hot"
