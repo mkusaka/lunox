@@ -2499,8 +2499,9 @@ body leaves them alone and leaves an integer in the loop variable, because
 contract restores the scope, the top and the pending breaks.
 
 The recursion over statements in statement.rs terminates, by the structure
-of the statement tree. That leaves out the recursion through closures,
-which is behind `other_statement`.
+of the statement tree. That leaves out the recursions behind
+`other_statement`: through closures, and through the body of a generic for,
+whose kernel has no measure.
 
 `parameter_slots` shows that parameter locals, an empty pool and visible
 captures satisfy the emitter invariant. That the generator constructors in
