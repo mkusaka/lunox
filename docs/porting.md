@@ -182,10 +182,12 @@ status 1, where `lua.c` ends by SIGPIPE. The binary from
 last flush of standard output fails, which `lua.c` ignores.
 The standalone Rust `lexer::lex` API rejects unrecognized bytes directly.
 
-When a Lua comparator fails with a runtime error inside `table.sort`, the
-traceback seen by an `xpcall` handler has one extra entry without a line
-number. `luaL_dofile` on an absolute path reports errors with the file name
-only, where Lua keeps the path as given.
+The previously reported extra `table.sort` comparator traceback row
+was not reproduced in standalone `xpcall` calls, including from a
+coroutine and from heap recursion. `tests/lua/sort-error-trace.lua`
+compares the full traceback of a comparator operand error in a coroutine.
+`luaL_dofile` on an absolute path reports errors with the file name only,
+where Lua keeps the path as given.
 
 ## Reproduction and triage
 
