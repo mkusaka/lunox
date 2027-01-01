@@ -56,6 +56,7 @@ separately profiled source and generated-binary comparisons.
 | `lcorolib.c` | 94/100 → 95/100 | 31/37 → 33/37 | Stack and allocation refusal, unreachable status default |
 | `ldblib.c` | 235/245 → 241/245 | 91/106 → 101/106 | Stack refusal, C userdata slots and external hooks |
 | `loadlib.c` | 155/216 → 214/216 | 49/82 → 81/82 | Successful native root search unavailable in generic build |
+| `lvm.c` | 857/916 → 907/916 | 720/1011 → 948/1011 | C API, size and bytecode guards; remaining dispatch/GC arcs |
 
 `base-coverage.lua` reaches the conversion failures and signed radix paths,
 finalizer GC rejection, loading modes and environments, and the `dofile`
@@ -138,6 +139,14 @@ path substitution, and the generic native-loader outcomes. The CLI probes
 exercise default path expansion at both startup buffer boundaries. The
 native root search success arm (591, 599–600) needs an actual resolved
 symbol; the generic build can only return an error there.
+
+`vm-coverage.lua` compares register and constant arithmetic with and
+without a hook, mixed comparisons, metamethod fallbacks, and numeric for
+limits. `luaV_lessequal` (577–580) is the C API path, whereas Lua bytecode
+uses inlined order dispatch. A single-operand `luaV_concat` (691) is also
+for the C API; 711–713 require an oversized string. `EXTRAARG` (1970)
+is consumed by paired instructions, not dispatched from valid bytecode.
+Residual dispatch and GC arcs still need individual triage.
 
 ## Full baseline
 
