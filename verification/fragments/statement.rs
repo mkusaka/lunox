@@ -1192,6 +1192,185 @@ pub(crate) closed spec fn valued_list(a: Gen, b: Gen, es: Seq<Expr>, base: int, 
     }
 }
 
+// The method looked up in the receiver, the receiver, then the arguments.
+// Only raw tables with no metatable.
+pub(crate) closed spec fn method_values(obj: Expr, name: Seq<char>, args: Seq<Expr>, g: Scope, x: Ctx, s: Store)
+    -> Option<Seq<Value>>
+{
+    match eval(obj, g, x, s) {
+        Some((t, u)) => match field(t, text(x.l, vstd::utf8::encode_utf8(name))) {
+            Some(r) => match evals(args, g, x, u) {
+                Some((vs, _)) => Some(seq![deref(r, u), t] + vs),
+                None => None,
+            },
+            None => None,
+        },
+        None => None,
+    }
+}
+
+pub(crate) closed spec fn selected(a: Gen, b: Gen, obj: Expr, name: Seq<char>, args: Seq<Expr>, base: int) -> bool {
+    forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(a.code.len() as int, b, x, code, c) ==>
+        match method_values(obj, name, args, a.scope, x, store(b, x, c)) {
+            None => true,
+            Some(vs) => exists |d: Snapshot| #[trigger] holds(x, code, c, d, vs, base, b.code.len() as int),
+        }
+}
+
+// The method and the receiver are in base and base + 1.
+pub(crate) closed spec fn looked_up(a: Gen, b: Gen, obj: Expr, name: Seq<char>, base: int) -> bool {
+    selected(a, b, obj, name, Seq::empty(), base)
+}
+
+proof fn reselected(a: Gen, e: Gen, m: Gen, obj: Expr, name: Seq<char>, args: Seq<Expr>, base: int)
+    requires selected(e, m, obj, name, args, base), e.code == a.code, e.scope == a.scope,
+    ensures selected(a, m, obj, name, args, base),
+{
+    assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(a.code.len() as int, m, x, code, c)
+        && method_values(obj, name, args, a.scope, x, store(m, x, c)).is_some() implies
+        exists |d: Snapshot| #[trigger] holds(x, code, c, d,
+            method_values(obj, name, args, a.scope, x, store(m, x, c)).unwrap(), base, m.code.len() as int) by {
+        assert(starts(e.code.len() as int, m, x, code, c));
+    }
+}
+
+// SELF copies the receiver above the method it finds under the key.
+proof fn self_word(x: Ctx, code: Seq<u32>, d: Snapshot, base: int, r: int, k: int)
+    requires
+        0 <= d.3 < code.len(), word(code[d.3], 20, base, r, k, false), x.l.regs.len() <= d.0.len(),
+        0 <= base, base + 1 < x.l.regs.len(), 0 <= r < x.l.regs.len(), 0 <= k < x.l.constants.len(),
+        x.l.regs@[base] == base, x.l.regs@[base + 1] == base + 1, x.l.regs@[r] == r,
+        d.0[r] is Table, x.l.constants@[k] is Text,
+    ensures reaches(x.l, code, d, (d.0.update(base + 1, d.0[r]).update(base,
+        raw(d.1, Address { table: d.0[r]->Table_0, key: x.l.constants@[k] })), d.1, d.2, d.3 + 1)),
+{
+    let w = code[d.3];
+    assert(((w >> 7) & 255u32) as usize == base && ((w >> 16) & 255u32) as usize == r
+        && ((w >> 24) & 255u32) as usize == k);
+    assert(!super::super::numeric::supported(w)) by { reveal(super::super::numeric::supported); }
+    once(x.l, code, d);
+}
+
+// MOVE the receiver up, then GETTABLE the method from it.
+proof fn split_words(x: Ctx, code: Seq<u32>, d: Snapshot, base: int, r: int)
+    requires
+        0 <= d.3 && d.3 + 1 < code.len(), x.l.regs.len() <= d.0.len(),
+        word(code[d.3], 0, base + 1, r, 0, false), word(code[d.3 + 1], 12, base, r, base + 2, false),
+        0 <= base, base + 2 < x.l.regs.len(), 0 <= r <= base,
+        x.l.regs@[base] == base, x.l.regs@[r] == r, x.l.regs@[base + 2] == base + 2,
+        d.0[r] is Table, d.0[base + 2] is Text,
+    ensures reaches(x.l, code, d, (d.0.update(base + 1, d.0[r]).update(base,
+        raw(d.1, Address { table: d.0[r]->Table_0, key: d.0[base + 2] })), d.1, d.2, d.3 + 2)),
+{
+    write_value(x, code, d, base + 1, d.0[r], d.3 + 1);
+    let h: Snapshot = (d.0.update(base + 1, d.0[r]), d.1, d.2, d.3 + 1);
+    let w = code[h.3];
+    assert(((w >> 7) & 255u32) as usize == base && ((w >> 16) & 255u32) as usize == r
+        && ((w >> 24) & 255u32) as usize == base + 2);
+    let v = raw(d.1, Address { table: d.0[r]->Table_0, key: d.0[base + 2] });
+    bind_step(x, code, h, base, v);
+    join(x.l, code, d, h, (h.0.update(base, v), h.1, h.2, h.3 + 1));
+}
+
+// SELF, or the key load, MOVE and GETTABLE that stand for it.
+#[verifier::spinoff_prover]
+proof fn self_lookup(a: Gen, m1: Gen, m3: Gen, ready: Gen, obj: Expr, name: Seq<char>, r: int, base: int,
+                     next: int, k: int, direct: bool, sized: Gen, loaded: Gen, copied: Gen)
+    requires
+        sane(a), a.top <= base, grows(a, m1), placed(a, m1, obj, r, base, next), extended(m1, m3), later(0, m3, ready),
+        0 <= k < m3.constants.len(), m3.constants[k] is Bytes,
+        m3.constants[k]->Bytes_0@ == vstd::utf8::encode_utf8(name),
+        0 <= base, base + 1 < m3.stack,
+        direct ==> emitted(m3, ready, 20, base, r, k, false),
+        !direct ==> extended(m3, sized) && base + 2 < sized.stack && index_load(sized, loaded, base + 2, k)
+            && emitted(loaded, copied, 0, base + 1, r, 0, false) && emitted(copied, ready, 12, base, r, base + 2, false),
+    ensures looked_up(a, ready, obj, name, base),
+{
+    assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(a.code.len() as int, ready, x, code, c)
+        && method_values(obj, name, Seq::empty(), a.scope, x, store(ready, x, c)).is_some() implies
+        exists |d: Snapshot| #[trigger] holds(x, code, c, d,
+            method_values(obj, name, Seq::empty(), a.scope, x, store(ready, x, c)).unwrap(), base,
+            ready.code.len() as int) by {
+        let so = store(ready, x, c);
+        grown(m1, m3, ready);
+        earlier(a.code.len() as int, m1, ready, x, code, c);
+        pure(obj, a.scope, x, so);
+        let t = eval(obj, a.scope, x, so).unwrap().0;
+        assert(evals(Seq::<Expr>::empty(), a.scope, x, so) == Some((Seq::<Value>::empty(), so)));
+        let key = text(x.l, vstd::utf8::encode_utf8(name));
+        let lo = if next == base { 255int } else { base };
+        let d = run(a.code.len() as int, m1, meaning(obj, a.scope), r, lo, false, x, code, c);
+        assert(ready.constants[k] == m3.constants[k]);
+        assert(x.l.constants@[k] == key);
+        let v = raw(c.1, field(t, key).unwrap()->Field_0);
+        assert(x.l.regs@[base] == base && x.l.regs@[base + 1] == base + 1 && x.l.regs@[r] == r);
+        assert(moved(x, code, c, d, m1.code.len() as int, base));
+        let cells = if direct { d.0.update(base + 1, t).update(base, v) } else {
+            d.0.update(base + 2, key).update(base + 1, t).update(base, v)
+        };
+        let end: Snapshot = (cells, d.1, d.2, ready.code.len() as int);
+        if direct {
+            assert(code[d.3] == ready.code[d.3]);
+            self_word(x, code, d, base, r, k);
+        } else {
+            grown(sized, loaded, ready);
+            grown(loaded, copied, ready);
+            served(x, loaded, ready);
+            assert forall |i: int| sized.code.len() <= i < loaded.code.len() implies #[trigger] code[i] == loaded.code[i] by {
+                assert(ready.code[i] == copied.code[i] && copied.code[i] == loaded.code[i]);
+            }
+            assert(starts(sized.code.len() as int, loaded, x, code, d));
+            load_step(sized, loaded, x, code, d, base + 2, k);
+            let f: Snapshot = (d.0.update(base + 2, key), d.1, d.2, loaded.code.len() as int);
+            assert(code[f.3] == ready.code[f.3] && ready.code[f.3] == copied.code[f.3]);
+            assert(code[f.3 + 1] == ready.code[f.3 + 1]);
+            assert(x.l.regs@[base + 2] == base + 2);
+            split_words(x, code, f, base, r);
+            join(x.l, code, d, f, end);
+        }
+        join(x.l, code, c, d, end);
+        let vs = seq![v, t] + Seq::<Value>::empty();
+        assert(vs =~= method_values(obj, name, Seq::empty(), a.scope, x, so).unwrap());
+        assert(frame(x, c.0, end.0, base, 0, false));
+        assert(end.3 == ready.code.len());
+        assert(d.1 == c.1 && d.2 == c.2);
+        assert(moved(x, code, c, end, ready.code.len() as int, base));
+        assert(base + vs.len() <= x.l.regs.len());
+        assert forall |i: int| 0 <= i < vs.len() implies end.0[base + i] == #[trigger] vs[i] by {}
+        assert(holds(x, code, c, end, vs, base, ready.code.len() as int));
+    }
+}
+
+// The arguments follow the method and the receiver.
+proof fn method_window(a: Gen, ready: Gen, b: Gen, obj: Expr, name: Seq<char>, args: Seq<Expr>, base: int)
+    requires
+        sane(a), a.top <= base, looked_up(a, ready, obj, name, base), later(0, ready, b),
+        later(a.code.len() as int, a, ready), ready.scope == a.scope, ready.top == a.top,
+        computed(ready, b, args, base + 2),
+    ensures selected(a, b, obj, name, args, base),
+{
+    assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(a.code.len() as int, b, x, code, c)
+        && method_values(obj, name, args, a.scope, x, store(b, x, c)).is_some() implies
+        exists |d: Snapshot| #[trigger] holds(x, code, c, d,
+            method_values(obj, name, args, a.scope, x, store(b, x, c)).unwrap(), base, b.code.len() as int) by {
+        let s = store(b, x, c);
+        pure(obj, a.scope, x, s);
+        evals_pure(args, a.scope, x, s);
+        assert(evals(Seq::<Expr>::empty(), a.scope, x, s) == Some((Seq::<Value>::empty(), s)));
+        earlier(a.code.len() as int, ready, b, x, code, c);
+        let head = method_values(obj, name, Seq::empty(), a.scope, x, s).unwrap();
+        let d = choose|d: Snapshot| #[trigger] holds(x, code, c, d, head, base, ready.code.len() as int);
+        onward(a.code.len() as int, ready, b, x, code, c, d, base);
+        let vs = evals(args, a.scope, x, s).unwrap().0;
+        let e = choose|e: Snapshot| #[trigger] holds(x, code, d, e, vs, base + 2, b.code.len() as int);
+        moved_twice(x, code, c, d, e, ready.code.len() as int, b.code.len() as int, base, base + 2);
+        assert(e.0[base] == d.0[base] && e.0[base + 1] == d.0[base + 1]);
+        assert(head =~= seq![head[0], head[1]]);
+        assert(holds(x, code, c, e, head + vs, base, b.code.len() as int));
+        assert(head + vs =~= method_values(obj, name, args, a.scope, x, s).unwrap());
+    }
+}
+
 // The window of a call: the callee, then the arguments left to right, given
 // the B that call_operands returns.
 pub(crate) closed spec fn operands(a: Gen, b: Gen, expr: Expr, base: int, argc: int) -> bool {
@@ -1201,12 +1380,13 @@ pub(crate) closed spec fn operands(a: Gen, b: Gen, expr: Expr, base: int, argc: 
         } else {
             argc == args@.len() + 1 && computed(a, b, seq![*func] + args@, base)
         },
-        // Only the arguments after the method and the receiver are stated.
-        Expr::Method(_, _, args, _) => if tail_open(args@) {
+        // With an open argument list only B is stated.
+        Expr::Method(obj, key, args, _) => if tail_open(args@) {
             argc == 0
         } else {
             argc == args@.len() + 2
-                && exists|k: Gen| grows(a, k) && #[trigger] computed(k, b, args@, base + 2)
+                && (exists|k: Gen| grows(a, k) && #[trigger] computed(k, b, args@, base + 2))
+                && selected(a, b, *obj, key@, args@, base)
         },
         _ => false,
     }
@@ -1314,9 +1494,10 @@ proof fn reframed(a: Gen, e: Gen, m: Gen, expr: Expr, es: Seq<Expr>, base: int, 
                 } else {
                     rebased(a, e, m, seq![*func] + args@, base);
                 },
-                Expr::Method(_, _, args, _) => if !tail_open(args@) {
+                Expr::Method(obj, key, args, _) => if !tail_open(args@) {
                     let k = choose|k: Gen| grows(e, k) && #[trigger] computed(k, m, args@, base + 2);
                     grown(a, e, k);
+                    reselected(a, e, m, *obj, key@, args@, base);
                 },
                 _ => {},
             }

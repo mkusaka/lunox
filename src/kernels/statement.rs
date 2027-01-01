@@ -291,17 +291,39 @@ pub(crate) fn call_operands(g: &mut Generator<'_>, expr: &Expr, base: usize) -> 
         Expr::Method(obj, key, args, _) => {
             let mut next = base;
             let receiver = operand(g, obj, &mut next)?;
+            #[cfg(verus_keep_ghost)]
+            proof_decl! { let ghost found = g@; }
             g.register(base + 1)?;
             let name: &str = key;
             let k = g.name_constant(name);
+            #[cfg(verus_keep_ghost)]
+            proof_decl! { let ghost named = g@; }
+            #[cfg(verus_keep_ghost)]
+            proof! { grown(start, start, found); }
             if can_emit_self(k, name.len()) {
                 g.emit(Op::SelfOp, base, receiver, k)?;
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    self_lookup(start, found, named, g@, **obj, key@, receiver as int, base as int, next as int, k as int,
+                        true, named, named, named);
+                }
             } else {
                 // Keep the receiver intact if evaluating it used the call base.
                 g.register(base + 2)?;
+                #[cfg(verus_keep_ghost)]
+                proof_decl! { let ghost sized = g@; }
                 g.load_index(base + 2, k)?;
+                #[cfg(verus_keep_ghost)]
+                proof_decl! { let ghost loaded = g@; }
                 g.emit(Op::Move, base + 1, receiver, 0)?;
+                #[cfg(verus_keep_ghost)]
+                proof_decl! { let ghost copied = g@; }
                 g.emit(Op::Gettable, base, receiver, base + 2)?;
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    self_lookup(start, found, named, g@, **obj, key@, receiver as int, base as int, next as int, k as int,
+                        false, sized, loaded, copied);
+                }
             }
             (args, 2)
         }
@@ -313,6 +335,9 @@ pub(crate) fn call_operands(g: &mut Generator<'_>, expr: &Expr, base: usize) -> 
     #[cfg(verus_keep_ghost)]
     proof! {
         grown(start, ready, g@);
+        if expr is Method && !tail_open(args@) {
+            method_window(start, ready, g@, *expr->Method_0, expr->Method_1@, args@, base as int);
+        }
         if expr is Call {
             let es = seq![*expr->Call_0];
             if tail_open(args@) {
