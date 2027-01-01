@@ -5229,6 +5229,41 @@ native calls balance their own charges, and any outstanding
 protection or close charge is accounted for separately. Parked
 activations precede newly charged activations.
 
+## Collector transitions
+
+`collector_safe` in `verification/reachability.rs` composes the mark, sweep
+slices, allocation, stores, registration, the finalizer batch (offer, call,
+defer, drop) and mode switches. Over any run from a safe state, a sweep slice
+releases nothing that the program or a running batch can reach, and no
+registration is called twice. This is a model: `System` and each step
+predicate are stated in Verus, not executed. `collected_is_mark` derives the
+marks and the registration split of the mark step from what `collect`
+ensures. The rest of that step and the sweep, allocation, offer and call steps
+restate `sweep_list_*`, `age_marks`, `sweep_slice`, `take_slot`, `offer` and
+`run_batch` without a lemma that derives them. It assumes that no mark runs while the sweep list or
+a batch is nonempty (the `finalizers.busy` guards and the drain in
+`gc_step`, `collect_live` and `control_gc`), and that running code can root
+and link only what it can reach, what a batch hands it or what it allocated.
+The reordering in `host_gc_step` is a step that keeps the same entries.
+
+## Refused allocations
+
+`verus --crate-type lib verification/refusal.rs` proves `staged` and `offer`
+in `src/kernels/refusal.rs`, which the runtime calls. `staged` orders one
+change as approval, reservation and write: a refusal leaves the table's
+entries as they were and a success leaves what the write intended. Raw
+stores (`checked_set`), list growth and every path of the hash growth go
+through it. `offer` hands a finalizer batch back to run only when both
+reservations succeed; otherwise the batch is on the deferred list, which is
+a root lane, and no registration changed.
+
+Assumed: `approve` and `reserve` change no entry and `commit` makes the
+intended one without allocating (std containers within reserved capacity).
+The limit's emergency collection is an ordinary collection and can clear
+weak entries as Lua's does. Free lists and the sweep list are out of reach
+of a storage change. Marking allocates with the Rust allocator, which
+aborts, so it has no refusal to handle.
+
 ## Atomic mark from the root lanes
 
 `verus --crate-type lib verification/reachability.rs` proves
@@ -5263,13 +5298,17 @@ splits the registration list against the first mark, keeping the order of
 both halves. `clear_weak_values` leaves only marked values in every
 weak-valued table that was listed when the second pass starts, and
 `collect` asserts that there, before anything is resurrected.
-`admit_rows` admits every row its iterator yields. `admit_function` admits
-the wrapped thread of a function and every object its cell iterator yields.
-`Threads::trace` goes through `scan_thread`, which reads every
+`admit_rows` admits every row its iterator yields. `admit_cells` admits
+every object its iterator yields and each root lane that is a container
+goes through it; single roots and the two visitor closures use
+`queue_object`. `scan_table` admits the metatable of a table and its rows.
+`admit_function` admits the wrapped thread of a function and its cells.
+`age_marks` keeps a mark as the old set only in a generational cycle that is
+not full. `Threads::trace` goes through `scan_thread`, which reads every
 `ThreadPart`; the reader of each part matches the enum without a wildcard.
 
 The assumptions are the contracts of `Collectable`, `Rows`, `Cells` and
-`ThreadParts`: `next_cell` yields each cell of one function once, `part`
+`ThreadParts`: `next_cell` yields what its iterator yields, `part`
 reports every value of one source of a thread, `lane`
 reports all roots of its lane, `scan` all edges of one object, `tenure`
 replaces the old set only by marks, `take_registrations` hands out the

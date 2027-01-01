@@ -1,6 +1,6 @@
 //! Atomic graph tracing and incremental sweep from live VM roots.
 use super::{Key, Lua, Slot, TableSlot, Value};
-use crate::collectable::{Cells, Collectable, Finalizing, Marks, Rows, Sweeping};
+use crate::collectable::{Cells, Collectable, Finalizing, Marks, Reserving, Rows, Sweeping};
 #[cfg(any(feature = "c-host", test))]
 use crate::kernels::bitmap::all_sweeps;
 #[cfg(any(feature = "c-host", kani))]
@@ -23,9 +23,10 @@ use crate::kernels::host_budget::{callback_starts, sweep_batches, sweep_pause};
 #[cfg(test)]
 use crate::kernels::queue::pop_mark;
 use crate::kernels::reachability::{
-    Lane, admit_function, admit_rows, age, collect, propagate, run_batch, seed, survives,
-    sweep_list_dense, sweep_list_sparse, sweep_slice,
+    Lane, admit_cells, admit_function, age, age_marks, collect, propagate, queue_object, run_batch,
+    scan_table, seed, survives, sweep_list_dense, sweep_list_sparse, sweep_slice,
 };
+use crate::kernels::refusal::offer;
 use crate::kernels::string_batch::{charge_count, percent_ceiling, step_quota};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -81,6 +82,28 @@ impl Finalizing for Batch<'_> {
     }
 }
 
+impl Reserving for Lua {
+    #[inline]
+    fn running(&self) -> bool {
+        self.finalizers.busy
+    }
+
+    fn reserve_frames(&mut self) -> bool {
+        self.test_heap.is_none() || self.reserve_finalizer().is_ok()
+    }
+
+    fn reserve_host(&mut self) -> bool {
+        #[cfg(feature = "c-host")]
+        return self.reserve_host_finalizers().unwrap_or(false);
+        #[cfg(not(feature = "c-host"))]
+        true
+    }
+
+    fn defer(&mut self, pending: Vec<usize>) {
+        self.finalizers.deferred = pending;
+    }
+}
+
 struct SetMarks(std::collections::btree_set::IntoIter<Object>);
 
 impl Marks for SetMarks {
@@ -100,13 +123,19 @@ impl<'a, I: Iterator<Item = (Key, &'a Value)>> Rows for TableRows<I> {
     }
 }
 
-struct FunctionCells<I>(I);
+// Every root container and cell list reaches the queue through this adapter.
+struct Items<I>(I);
 
-impl<'a, I: Iterator<Item = &'a super::Slot>> Cells for FunctionCells<I> {
+impl<I: Iterator<Item = Option<Object>>> Cells for Items<I> {
     #[inline]
     fn next_cell(&mut self) -> Option<Option<Object>> {
-        Some(Object::from_value(&self.0.next()?.borrow()))
+        self.0.next()
     }
+}
+
+// The object one captured cell holds.
+fn held(slot: &Slot) -> Option<Object> {
+    Object::from_value(&slot.borrow())
 }
 
 // The collector's view of the heap. verification/reachability.rs states
@@ -128,52 +157,69 @@ impl Collectable for Trace<'_> {
     fn lane(&self, lane: Lane, queue: &mut Vec<Object>) {
         let lua = &*self.lua;
         match lane {
-            Lane::Exported => queue.extend(lua.exported.iter().copied()),
-            Lane::Values => queue.extend(lua.roots.objects.iter().copied()),
+            Lane::Exported => {
+                admit_cells(&mut Items(lua.exported.iter().copied().map(Some)), queue)
+            }
+            Lane::Values => admit_cells(
+                &mut Items(lua.roots.objects.iter().copied().map(Some)),
+                queue,
+            ),
             Lane::HostStacks =>
             {
                 #[cfg(feature = "c-host")]
                 for stack in &lua.roots.host_stacks {
-                    queue.extend(stack.objects.iter().copied());
+                    admit_cells(&mut Items(stack.objects.iter().copied().map(Some)), queue);
                 }
             }
             Lane::Varargs => {
                 for extra in &lua.roots.extras {
-                    queue.extend(extra.borrow().iter().filter_map(Object::from_value));
+                    let extra = extra.borrow();
+                    admit_cells(&mut Items(extra.iter().map(Object::from_value)), queue);
                 }
             }
-            Lane::Cells => {
-                for slot in &lua.roots.slots {
-                    queue.extend(Object::from_value(&slot.borrow()));
-                }
-            }
-            Lane::PendingError => {
-                queue.extend(lua.pending_error.as_ref().and_then(Object::from_value))
-            }
+            Lane::Cells => admit_cells(&mut Items(lua.roots.slots.iter().map(held)), queue),
+            Lane::PendingError => admit_cells(
+                &mut Items(lua.pending_error.iter().map(Object::from_value)),
+                queue,
+            ),
             Lane::Debug => lua
                 .debug_state
-                .trace(|value| queue.extend(Object::from_value(value))),
-            Lane::Globals => queue.push(Object::Table(0)),
-            Lane::Primitives => queue.extend(
-                lua.primitive_metatables
-                    .iter()
-                    .flatten()
-                    .copied()
-                    .map(Object::Table),
+                .trace(|value| queue_object(Object::from_value(value), queue)),
+            Lane::Globals => queue_object(Some(Object::Table(0)), queue),
+            Lane::Primitives => admit_cells(
+                &mut Items(
+                    lua.primitive_metatables
+                        .iter()
+                        .map(|mt| mt.map(Object::Table)),
+                ),
+                queue,
             ),
-            Lane::MainThread => queue.push(Object::Thread(0)),
+            Lane::MainThread => queue_object(Some(Object::Thread(0)), queue),
             Lane::Streams => {
-                queue.push(Object::Table(lua.stdout_id));
-                queue.extend(lua.readers.roots().map(Object::Table));
+                queue_object(Some(Object::Table(lua.stdout_id)), queue);
+                let readers = lua.readers.roots().map(|id| Some(Object::Table(id)));
+                admit_cells(&mut Items(readers), queue);
             }
-            Lane::Registry => queue.push(Object::Table(lua.registry)),
-            Lane::Modules => queue.extend(lua.modules.map(Object::Table)),
+            Lane::Registry => queue_object(Some(Object::Table(lua.registry)), queue),
+            Lane::Modules => {
+                let modules = lua.modules.into_iter().map(|id| Some(Object::Table(id)));
+                admit_cells(&mut Items(modules), queue);
+            }
             Lane::Deferred => {
-                queue.extend(lua.finalizers.deferred.iter().copied().map(Object::Table))
+                let deferred = lua.finalizers.deferred.iter();
+                admit_cells(
+                    &mut Items(deferred.map(|&id| Some(Object::Table(id)))),
+                    queue,
+                );
             }
             Lane::Tenured => {
                 if self.minor {
-                    queue.extend(lua.collector.old.iter().copied());
+                    // The one large lane: grow the queue once.
+                    queue.reserve(lua.collector.old.len());
+                    admit_cells(
+                        &mut Items(lua.collector.old.iter().copied().map(Some)),
+                        queue,
+                    );
                 }
             }
         }
@@ -191,27 +237,25 @@ impl Collectable for Trace<'_> {
         match object {
             Object::Table(id) => {
                 let mut weak = (false, false);
-                if let Some(&mt) = lua.metatables.get(&id) {
-                    queue.push(Object::Table(mt));
-                    if let Some(Value::Bytes(mode)) = lua.tables[mt].get(&self.mode_key) {
-                        weak = edges::weak_mode(&mode);
-                    }
+                let metatable = lua.metatables.get(&id).copied();
+                if let Some(mt) = metatable
+                    && let Some(Value::Bytes(mode)) = lua.tables[mt].get(&self.mode_key)
+                {
+                    weak = edges::weak_mode(&mode);
                 }
                 // Unopened slots are empty or contain only scalar
                 // library bindings. Metatables are separate edges
                 // and must be traced even before the first write.
-                let Some(table) = TableSlot::get(&lua.tables[id]) else {
-                    return;
-                };
-                if weak.0 || weak.1 {
+                let table = TableSlot::get(&lua.tables[id]);
+                if table.is_some() && (weak.0 || weak.1) {
                     self.weak_tables.push((id, weak.1));
                 }
                 // A weak-key table's reference to its value becomes strong
                 // only when the key is marked through some other path.
                 // Waiting on the key lets chains converge without
                 // repeatedly scanning the heap.
-                let mut rows = TableRows(table.stored_entries());
-                admit_rows(weak, &mut rows, marked, queue, pending);
+                let rows = table.map(|table| TableRows(table.stored_entries()));
+                scan_table(metatable, weak, rows, marked, queue, pending);
             }
             Object::Thread(id) => {
                 #[cfg(feature = "c-host")]
@@ -221,13 +265,13 @@ impl Collectable for Trace<'_> {
                     frame.clear_error_tail();
                 }
                 lua.threads
-                    .trace(id, |v| queue.extend(Object::from_value(v)));
+                    .trace(id, |v| queue_object(Object::from_value(v), queue));
             }
             Object::Function(id) => {
                 let captures = lua.callback_slots.get(&id).into_iter().flatten();
                 let upvalues = lua.byte_functions.get(&id).into_iter();
                 let cells = captures.chain(upvalues.flat_map(|f| &f.upvalues));
-                admit_function(lua.threads.wrapper(id), &mut FunctionCells(cells), queue);
+                admit_function(lua.threads.wrapper(id), &mut Items(cells.map(held)), queue);
             }
         }
     }
@@ -238,8 +282,8 @@ impl Collectable for Trace<'_> {
         // Tenure only ordinary live objects, never temporary resurrection roots.
         lua.collector
             .finish_mark(self.full, self.minor, marked.len());
-        let kept = !self.full && lua.collector.mode == Mode::Generational;
-        age(&mut lua.collector.old, kept.then_some(marked));
+        let generational = lua.collector.mode == Mode::Generational;
+        age_marks(&mut lua.collector.old, marked, self.full, generational);
     }
 
     // Queue all unreachable finalizable objects together. A strong link
@@ -1289,15 +1333,9 @@ impl Lua {
         if pending.is_empty() {
             return;
         }
-        if self.finalizers.busy || (self.test_heap.is_some() && self.reserve_finalizer().is_err()) {
-            self.finalizers.deferred = pending;
+        let Some(pending) = offer(self, pending) else {
             return;
-        }
-        #[cfg(feature = "c-host")]
-        if !self.reserve_host_finalizers().unwrap_or(false) {
-            self.finalizers.deferred = pending;
-            return;
-        }
+        };
         let original = self.pending_error.take();
         // Finalizer errors are warnings. Keep them out of any enclosing
         // message handler, including its overflow traceback position.

@@ -1805,7 +1805,7 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
         if handle < 0 {"""
         threads = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
         if (threads.count("if let Some(values) = threads.test_slots.get(&id) {\n                    values.iter().for_each(visit);") != 1
-                or gc.count(".trace(id, |v| queue.extend(Object::from_value(v)));") != 1):
+                or gc.count(".trace(id, |v| queue_object(Object::from_value(v), queue));") != 1):
             raise ValueError("review parked caller row collection roots")
         resolve_receiver = """                    let target = self.call_redirect(&f, &mut redirects)?;
                     args.insert(0, f);
@@ -2939,15 +2939,9 @@ impl HostStrings {
         if pending.is_empty() {
             return;
         }
-        if self.finalizers.busy || (self.test_heap.is_some() && self.reserve_finalizer().is_err()) {
-            self.finalizers.deferred = pending;
+        let Some(pending) = offer(self, pending) else {
             return;
-        }
-        #[cfg(feature = "c-host")]
-        if !self.reserve_host_finalizers().unwrap_or(false) {
-            self.finalizers.deferred = pending;
-            return;
-        }
+        };
         let original = self.pending_error.take();
         // Finalizer errors are warnings. Keep them out of any enclosing
         // message handler, including its overflow traceback position.
@@ -3011,52 +3005,68 @@ impl HostStrings {
     fn lane(&self, lane: Lane, queue: &mut Vec<Object>) {
         let lua = &*self.lua;
         match lane {
-            Lane::Exported => queue.extend(lua.exported.iter().copied()),
-            Lane::Values => queue.extend(lua.roots.objects.iter().copied()),
+            Lane::Exported => {
+                admit_cells(&mut Items(lua.exported.iter().copied().map(Some)), queue)
+            }
+            Lane::Values => admit_cells(
+                &mut Items(lua.roots.objects.iter().copied().map(Some)),
+                queue,
+            ),
             Lane::HostStacks =>
             {
                 #[cfg(feature = "c-host")]
                 for stack in &lua.roots.host_stacks {
-                    queue.extend(stack.objects.iter().copied());
+                    admit_cells(&mut Items(stack.objects.iter().copied().map(Some)), queue);
                 }
             }
             Lane::Varargs => {
                 for extra in &lua.roots.extras {
-                    queue.extend(extra.borrow().iter().filter_map(Object::from_value));
+                    let extra = extra.borrow();
+                    admit_cells(&mut Items(extra.iter().map(Object::from_value)), queue);
                 }
             }
-            Lane::Cells => {
-                for slot in &lua.roots.slots {
-                    queue.extend(Object::from_value(&slot.borrow()));
-                }
-            }
-            Lane::PendingError => {
-                queue.extend(lua.pending_error.as_ref().and_then(Object::from_value))
-            }
+            Lane::Cells => admit_cells(&mut Items(lua.roots.slots.iter().map(held)), queue),
+            Lane::PendingError => admit_cells(
+                &mut Items(lua.pending_error.iter().map(Object::from_value)),
+                queue,
+            ),
             Lane::Debug => lua
                 .debug_state
-                .trace(|value| queue.extend(Object::from_value(value))),
-            Lane::Globals => queue.push(Object::Table(0)),
-            Lane::Primitives => queue.extend(
-                lua.primitive_metatables
-                    .iter()
-                    .flatten()
-                    .copied()
-                    .map(Object::Table),
+                .trace(|value| queue_object(Object::from_value(value), queue)),
+            Lane::Globals => queue_object(Some(Object::Table(0)), queue),
+            Lane::Primitives => admit_cells(
+                &mut Items(
+                    lua.primitive_metatables
+                        .iter()
+                        .map(|mt| mt.map(Object::Table)),
+                ),
+                queue,
             ),
-            Lane::MainThread => queue.push(Object::Thread(0)),
+            Lane::MainThread => queue_object(Some(Object::Thread(0)), queue),
             Lane::Streams => {
-                queue.push(Object::Table(lua.stdout_id));
-                queue.extend(lua.readers.roots().map(Object::Table));
+                queue_object(Some(Object::Table(lua.stdout_id)), queue);
+                let readers = lua.readers.roots().map(|id| Some(Object::Table(id)));
+                admit_cells(&mut Items(readers), queue);
             }
-            Lane::Registry => queue.push(Object::Table(lua.registry)),
-            Lane::Modules => queue.extend(lua.modules.map(Object::Table)),
+            Lane::Registry => queue_object(Some(Object::Table(lua.registry)), queue),
+            Lane::Modules => {
+                let modules = lua.modules.into_iter().map(|id| Some(Object::Table(id)));
+                admit_cells(&mut Items(modules), queue);
+            }
             Lane::Deferred => {
-                queue.extend(lua.finalizers.deferred.iter().copied().map(Object::Table))
+                let deferred = lua.finalizers.deferred.iter();
+                admit_cells(
+                    &mut Items(deferred.map(|&id| Some(Object::Table(id)))),
+                    queue,
+                );
             }
             Lane::Tenured => {
                 if self.minor {
-                    queue.extend(lua.collector.old.iter().copied());
+                    queue.reserve(lua.collector.old.len());
+                    admit_cells(
+                        &mut Items(lua.collector.old.iter().copied().map(Some)),
+                        queue,
+                    );
                 }
             }
         }
@@ -3074,20 +3084,18 @@ impl HostStrings {
         match object {
             Object::Table(id) => {
                 let mut weak = (false, false);
-                if let Some(&mt) = lua.metatables.get(&id) {
-                    queue.push(Object::Table(mt));
-                    if let Some(Value::Bytes(mode)) = lua.tables[mt].get(&self.mode_key) {
-                        weak = edges::weak_mode(&mode);
-                    }
+                let metatable = lua.metatables.get(&id).copied();
+                if let Some(mt) = metatable
+                    && let Some(Value::Bytes(mode)) = lua.tables[mt].get(&self.mode_key)
+                {
+                    weak = edges::weak_mode(&mode);
                 }
-                let Some(table) = TableSlot::get(&lua.tables[id]) else {
-                    return;
-                };
-                if weak.0 || weak.1 {
+                let table = TableSlot::get(&lua.tables[id]);
+                if table.is_some() && (weak.0 || weak.1) {
                     self.weak_tables.push((id, weak.1));
                 }
-                let mut rows = TableRows(table.stored_entries());
-                admit_rows(weak, &mut rows, marked, queue, pending);
+                let rows = table.map(|table| TableRows(table.stored_entries()));
+                scan_table(metatable, weak, rows, marked, queue, pending);
             }
             Object::Thread(id) => {
                 #[cfg(feature = "c-host")]
@@ -3097,13 +3105,13 @@ impl HostStrings {
                     frame.clear_error_tail();
                 }
                 lua.threads
-                    .trace(id, |v| queue.extend(Object::from_value(v)));
+                    .trace(id, |v| queue_object(Object::from_value(v), queue));
             }
             Object::Function(id) => {
                 let captures = lua.callback_slots.get(&id).into_iter().flatten();
                 let upvalues = lua.byte_functions.get(&id).into_iter();
                 let cells = captures.chain(upvalues.flat_map(|f| &f.upvalues));
-                admit_function(lua.threads.wrapper(id), &mut FunctionCells(cells), queue);
+                admit_function(lua.threads.wrapper(id), &mut Items(cells.map(held)), queue);
             }
         }
     }"""
@@ -3114,8 +3122,8 @@ impl HostStrings {
         let lua = &mut *self.lua;
         lua.collector
             .finish_mark(self.full, self.minor, marked.len());
-        let kept = !self.full && lua.collector.mode == Mode::Generational;
-        age(&mut lua.collector.old, kept.then_some(marked));
+        let generational = lua.collector.mode == Mode::Generational;
+        age_marks(&mut lua.collector.old, marked, self.full, generational);
     }""", """    fn take_registrations(&mut self, marked: &BTreeSet<Object>) -> Option<Vec<usize>> {
         let order = &mut self.lua.finalizers.order;
         let unchanged = matches!(
@@ -6338,24 +6346,18 @@ let method = method?;
         if rust.count(histogram) != 1:
             raise ValueError("review sparse, pending and array histogram inputs")
         migrate_route = """        sparse = growth::round_slots(sparse, self.holes != 0).ok_or("table overflow")?;
-        approve(capacity, sparse)?;
-        if capacity == self.array.capacity() && self.holes == 0 && sparse >= self.sparse.len() {
-            let additional = sparse - self.sparse.len();
-            self.index_mut()
-                .try_reserve(additional)
-                .map_err(|_| "not enough memory")?;
-            self.sparse
-                .try_reserve_exact(sparse - self.sparse.len())
-                .map_err(|_| "not enough memory")?;
-            self.reset_length_hint();
-            return Ok(());
-        }
-        self.migrate(capacity, sparse, Self::reserve)"""
+        let plan = if capacity == self.array.capacity()
+            && self.holes == 0
+            && sparse >= self.sparse.len()
+        {
+            Plan::Index
+        } else {
+            Plan::Migrate(Self::reserve)
+        };
+        self.change(plan, capacity, sparse, approve)"""
         if rust.count(migrate_route) != 1:
             raise ValueError("review rounded growth hints and the physical migration route")
-        reservation = """        let mut fresh = Self::new();
-        reserve(&mut fresh, capacity, sparse)?;
-        fresh.newindex_unknown = self.newindex_unknown;
+        reservation = """        fresh.newindex_unknown = self.newindex_unknown;
         let index = fresh.index.get_mut().expect("reserved index");
         debug_assert!(fresh.array.capacity() >= capacity);
         debug_assert!(fresh.sparse.capacity() >= sparse);
@@ -6490,7 +6492,7 @@ let method = method?;
             raise ValueError("record_bucket mismatch between storage and migration")
         marker = r"^// BEGIN MIGRATION\n(.*?)^// END MIGRATION$"
         blocks = re.findall(marker, verus, re.M | re.S)
-        methods = re.findall(r"^    fn migrate\(.*?^    \}", rust, re.M | re.S)
+        methods = re.findall(r"^    fn adopt\(.*?^    \}", rust, re.M | re.S)
         if len(blocks) != 1 or len(methods) != 1:
             raise ValueError("expected one migration loop and one model excerpt")
         excerpt = "".join(line.removeprefix("// ") for line in blocks[0].splitlines(True))
@@ -6498,7 +6500,7 @@ let method = method?;
             raise ValueError("review table layout model against migration loop")
         publication = """        debug_assert_eq!(fresh.live, self.live);
         *self = fresh;
-        Ok(())"""
+    }"""
         if methods[0].count(publication) != 1:
             raise ValueError("review publication of migrated table")
     if name == "weak_mode":
