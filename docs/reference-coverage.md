@@ -81,6 +81,23 @@ Remaining `lstrlib.c` counters in this build:
 - 1636 and 1797: unused switch defaults. The option parser supplies only
   the handled `KOption` values or raises an error.
 
+## Compiler and VM fixtures
+
+Baseline: `a940666`, GCC/gcov 13.3, amd64 Linux. After counts are the
+union of the baseline and the separately profiled fixture comparisons.
+
+| File | Lines, before → after | Branch arcs, before → after | Remaining | Differences |
+| --- | --- | --- | --- | --- |
+| `llex.c` | 305/310 → 308/310 | 235/243 → 241/243 | Lexical element and line-count limits | Trailing backslash at EOF, fixed |
+
+`llex-coverage.lua` compares the EOF errors inside `load` in both source
+and binary runs. `load('return "' .. string.char(92), '=lexer')` reported
+`unfinished escape near <eof>` instead of `unfinished string near <eof>`.
+The lexer now uses the same EOF diagnostic for both paths. The remaining
+`save` limit (66–67) needs a token whose buffer approaches `MAX_SIZE`,
+beyond the test allocation budget; `inclinenumber` (171–172) needs
+`INT_MAX - 1` newline events, beyond the test input/time budget.
+
 ## Full baseline
 
 The last two columns are unique hits from the upstream basic suite, not
