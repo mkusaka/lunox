@@ -2554,7 +2554,12 @@ packed VARARG reads the current raw `n` field and numbered entries,
 including holes. GETVARG handles integer and integral-float keys, `n`,
 and returns nil for other represented keys. The model needs the
 canonical `n` token and does not check allocation, hooks or vararg
-frame preparation.
+frame preparation. `adjusted_tail` uses the fixed-count form of
+`multiple`: the last call or VARARG supplies the remaining slots, with
+nil padding and surplus results dropped. Even a discarded call is
+requested with zero results. Earlier values and the reply heap feed the
+same right-to-left assignment stores; the last-local shortcut still
+reads that local from its own register.
 
 `return_executes` reads fixed results, open results, or the answer to
 TAILCALL at the terminal word. `Returned` propagates through statement

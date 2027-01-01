@@ -134,11 +134,13 @@ pub(crate) fn store_field(
 
 // Only unparenthesized calls and varargs can produce a multiple tail.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    requires sane(old(g)@), old(g)@.top <= base <= 255,
+    requires sane(old(g)@), old(g)@.top <= base <= 255, count > 1 ==> base + count - 1 <= old(g)@.stack,
     ensures out.is_ok() ==> if out.unwrap() {
         grows(old(g)@, final(g)@) && opens(*expr)
-        && (count == 0 ==> open_yields(old(g)@.code.len() as int, final(g)@,
-            |x: Ctx, s: Store| eval_all(*expr, old(g)@.scope, x, s), base as int))
+        && if count == 0 { open_yields(old(g)@.code.len() as int, final(g)@,
+            |x: Ctx, s: Store| eval_all(*expr, old(g)@.scope, x, s), base as int) }
+        else { closed_values(old(g)@.code.len() as int, final(g)@,
+            |x: Ctx, s: Store| fixed_values(*expr, count - 1int, old(g)@.scope, x, s), base as int) }
     } else { final(g)@ == old(g)@ && !opens(*expr) },
     decreases expr, 3int,
 ))]
@@ -154,7 +156,10 @@ pub(crate) fn multiple(
         Expr::Call(..) | Expr::Method(..) => {
             call(g, expr, base, count)?;
             #[cfg(verus_keep_ghost)]
-            proof! { if count == 0 { open_call_emitted(start, g@, *expr, base as int); } }
+            proof! {
+                if count == 0 { open_call_emitted(start, g@, *expr, base as int); }
+                else { fixed_call_emitted(start, g@, *expr, base as int, count - 1int); }
+            }
         }
         Expr::Vararg => {
             g.register(base)?;
@@ -165,6 +170,7 @@ pub(crate) fn multiple(
             proof! {
                 grown(start, framed, g@);
                 if count == 0 { open_args_emitted(start, framed, g@, base as int); }
+                else { fixed_varargs_emitted(start, framed, g@, base as int, count - 1int); }
             }
         }
         _ => return Ok(false),
@@ -204,6 +210,7 @@ pub(crate) fn adjust(
             i <= exprs.len(), start == old(g)@, sane(start), start.top <= base <= 255,
             i > 0 ==> base + i <= 255,
             grows(start, g@), count > 0 ==> base + count <= g@.stack,
+            i == exprs.len() ==> !tail_open(exprs@),
             computed(start, g@, exprs@.take(i as int), base as int),
         decreases exprs.len() - i,
     ))]
@@ -217,11 +224,16 @@ pub(crate) fn adjust(
             if multiple(g, &exprs[i], base + i, arity)? {
                 #[cfg(verus_keep_ghost)]
                 proof! {
+                    assert(exprs@.take(i as int) =~= exprs@.drop_last());
+                    assert(exprs@.last() == exprs@[i as int]);
+                    assert(arity - 1int == tail_count(count as int, exprs@.len() - 1));
                     grown(start, before, g@);
-                    open_values(start, g@, exprs@, base as int, count as int);
+                    adjusted_tail(start, before, g@, exprs@, base as int, count as int);
                 }
                 return Ok(());
             }
+            #[cfg(verus_keep_ghost)]
+            proof! { assert(exprs@.last() == exprs@[i as int]); }
         }
         #[cfg(verus_keep_ghost)]
         proof_decl! { let ghost begin = g@; }

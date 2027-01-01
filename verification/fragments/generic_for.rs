@@ -39,7 +39,7 @@ pub(super) closed spec fn advance(round: spec_fn(Store) -> Run, x: Ctx, s: Store
 
 pub(super) closed spec fn enter_iterator(names: Seq<String>, vals: Seq<Expr>, g: Scope, x: Ctx, s: Store)
     -> Option<(Seq<Value>, Store)> {
-    match given(vals, g, x, s) {
+    match given(vals, 4, g, x, s) {
         Some((vs, t)) => if names.len() > 0 && !live(padded(vs, 4)[3]) { Some((padded(vs, 4), t)) } else { None },
         None => None,
     }
@@ -120,23 +120,18 @@ pub(super) proof fn generic_step(a: Gen, b: Gen, st: Stmt, names: Vec<String>, v
     same_scope(a, b, st, generic_meaning(names@, vals@, body, a.scope));
 }
 
-// m has the four input values, p starts the body, q ends it and w includes
-// the footer but has not yet patched breaks or appended the final CLOSE.
-pub(super) open spec fn generic_parts(a: Gen, m: Gen, p: Gen, q: Gen, w: Gen, names: Seq<String>, vals: Seq<Expr>, body: Block) -> bool {
+// p starts the body, q ends it and w includes the footer but has not
+// yet patched breaks or appended the final CLOSE.
+pub(super) open spec fn iterator_words(a: Gen, p: Gen, q: Gen, w: Gen, names: Seq<String>, body: Block) -> bool {
     let base = a.top;
-    let header = m.code.len() as int;
     let call = w.code.len() - 2int;
-    &&& grows(a, m) && adjusted(a, m, vals, base, 4)
     &&& sane(p) && p.scope == bound(a.scope, names, base + 3) && p.top == base + 3 + names.len()
-    &&& p.code.len() == header + 1 && p.exits == a.exits
+    &&& a.code.len() <= p.code.len() && p.exits == a.exits
     &&& widened(p, q) && runs(p, q, block_meaning(body, p.scope))
     &&& widened(a, w) && prefix(q.constants, w.constants) && prefix(q.captured, w.captured)
     &&& w.outer == q.outer && w.stack >= q.stack
-    &&& prefix(m.constants, w.constants) && prefix(m.captured, w.captured) && w.stack >= m.stack
     &&& q.top <= w.stack && base + 4 <= w.stack && w.exits == q.exits
-    &&& prefix(m.code, w.code)
     &&& forall |j: int| a.exits.len() <= j < w.exits.len() ==> p.code.len() <= #[trigger] w.exits[j] < q.code.len()
-    &&& tag(w.code[header]) == 75 && a_of(w.code[header]) == base && header + 1 + bx_of(w.code[header]) == call
     &&& forall |k: int| p.code.len() <= k < q.code.len() ==> #[trigger] w.code[k] == q.code[k]
     &&& q.code.len() <= call <= q.code.len() + 1
     &&& call > q.code.len() ==> tag(w.code[q.code.len() as int]) == 54 && a_of(w.code[q.code.len() as int]) == base + 3
@@ -144,9 +139,19 @@ pub(super) open spec fn generic_parts(a: Gen, m: Gen, p: Gen, q: Gen, w: Gen, na
     &&& tag(w.code[call + 1]) == 77 && a_of(w.code[call + 1]) == base && call + 2 - bx_of(w.code[call + 1]) == p.code.len()
 }
 
+pub(super) open spec fn generic_parts(a: Gen, m: Gen, p: Gen, q: Gen, w: Gen, names: Seq<String>, vals: Seq<Expr>, body: Block) -> bool {
+    let header = m.code.len() as int;
+    &&& iterator_words(a, p, q, w, names, body)
+    &&& grows(a, m) && adjusted(a, m, vals, a.top, 4) && p.code.len() == header + 1
+    &&& prefix(m.constants, w.constants) && prefix(m.captured, w.captured) && w.stack >= m.stack
+    &&& prefix(m.code, w.code)
+    &&& tag(w.code[header]) == 75 && a_of(w.code[header]) == a.top && header + 1 + bx_of(w.code[header]) == w.code.len() - 2
+}
+
 proof fn generic_body(a: Gen, p: Gen, q: Gen, w: Gen, x: Ctx, code: Seq<u32>, c: Snapshot, d: Snapshot, to: int)
     requires halts(a, w, x, code, c, to), widened(p, q), p.exits == a.exits, q.exits == w.exits,
         prefix(q.constants, w.constants), prefix(q.captured, w.captured), q.outer == w.outer && q.stack <= w.stack,
+        q.scope.flags == w.scope.flags,
         a.code.len() <= p.code.len() <= q.code.len() <= w.code.len(), p.top <= w.stack,
         forall |k: int| p.code.len() <= k < q.code.len() ==> #[trigger] w.code[k] == q.code[k],
         d.0.len() == c.0.len() && d.3 == p.code.len(),
@@ -162,11 +167,11 @@ proof fn generic_body(a: Gen, p: Gen, q: Gen, w: Gen, x: Ctx, code: Seq<u32>, c:
 
 #[verifier::spinoff_prover]
 #[verifier::rlimit(70)]
-proof fn generic_passes(a: Gen, m: Gen, p: Gen, q: Gen, w: Gen, names: Seq<String>, vals: Seq<Expr>, body: Block,
+proof fn generic_passes(a: Gen, p: Gen, q: Gen, w: Gen, names: Seq<String>, body: Block,
                        x: Ctx, code: Seq<u32>, origin: Snapshot, c: Snapshot, to: int, n: nat,
                        f: Value, state: Value, close: Value, ctrl: Value)
     requires
-        generic_parts(a, m, p, q, w, names, vals, body),
+        iterator_words(a, p, q, w, names, body),
         halts(a, w, x, code, origin, to), super::super::super::capture::detached(&x.l, a.top),
         c.3 == w.code.len() - 2 && c.0.len() == origin.0.len() && names.len() > 0,
         c.0[a.top] == f && c.0[a.top+1] == state && c.0[a.top+2] == close && c.0[a.top+3] == ctrl,
@@ -257,7 +262,7 @@ proof fn generic_passes(a: Gen, m: Gen, p: Gen, q: Gen, w: Gen, names: Seq<Strin
         assert(store(a, x, next) == clipped);
         assert(next.0[base] == v.locals[base] && next.0[base+1] == v.locals[base+1]
             && next.0[base+2] == v.locals[base+2] && next.0[base+3] == v.locals[base+3]);
-        generic_passes(a, m, p, q, w, names, vals, body, x, code, origin, next, to, (n - 1) as nat,
+        generic_passes(a, p, q, w, names, body, x, code, origin, next, to, (n - 1) as nat,
             v.locals[base], v.locals[base+1], v.locals[base+2], v.locals[base+3]);
         let end = choose |end: Snapshot| #[trigger] arrived(a, w, x, code, next, end, o, t, to);
         prepend_arrival(a, w, x, code, c, next, end, o, t, to);
@@ -307,7 +312,7 @@ proof fn generic_runs(a: Gen, m: Gen, p: Gen, q: Gen, w: Gen, names: Seq<String>
         assert(e.0.skip(hi) =~= t.outside && e.0.take(base) =~= t.locals);
         assert(store(a, x, e) == t);
         assert(s.locals.len() == base && p.scope == bound(a.scope, names, s.locals.len() + 3int));
-        generic_passes(a, m, p, q, w, names, vals, body, x, code, c, e, to, n, it[0], it[1], it[3], it[2]);
+        generic_passes(a, p, q, w, names, body, x, code, c, e, to, n, it[0], it[1], it[3], it[2]);
         let (o, u) = act(x, s).unwrap();
         let z = choose |z: Snapshot| #[trigger] arrived(a, w, x, code, e, z, o, u, to);
         prepend_arrival(a, w, x, code, c, e, z, o, u, to);
@@ -329,7 +334,7 @@ pub(super) proof fn generic_exited(a: Gen, m: Gen, p: Gen, q: Gen, w: Gen, f: Ge
         assert forall |x: Ctx, s: Store| (#[trigger] act(x, s)).is_some() implies act(x, s).unwrap().1.locals.len() <= s.locals.len() by {
             let (it, t) = enter_iterator(names, vals, a.scope, x, s).unwrap();
             let round = iterable(body, bound(a.scope, names, s.locals.len() + 3int), x);
-            evals_locals(vals, a.scope, x, s);
+            given_locals(vals, 4, a.scope, x, s);
             advance_locals(round, x, t, it[0], it[1], it[3], it[2], names.len() as int, n);
         }
         exited(a, w, f, b, act);

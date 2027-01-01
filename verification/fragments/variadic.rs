@@ -71,6 +71,14 @@ pub(super) proof fn one_value(l:&Layout, cells:Seq<Value>, log:Seq<Entry>, w:u32
     assert(writes(l,cells,log,w) =~= cells.update(a_of(w),padded(args,0)));
 }
 
+pub(super) proof fn fixed_window(l:&Layout, cells:Seq<Value>, log:Seq<Entry>, w:u32, args:Seq<Value>)
+    requires tag(w) == 80, 0 < c_of(w), bulk(l,cells,log,w) == Some(args),
+    ensures writes(l,cells,log,w).len() == cells.len(),
+        forall |i:int| 0 <= i < cells.len() ==> #[trigger] writes(l,cells,log,w)[i]
+            == if a_of(w) <= i < a_of(w)+c_of(w)-1 { padded(args,i-a_of(w)) } else { cells[i] },
+{
+}
+
 pub(super) proof fn indexed_value(l:&Layout, cells:Seq<Value>, log:Seq<Entry>, w:u32)
     requires tag(w) == 81,
     ensures writes(l,cells,log,w) == cells.update(a_of(w),indexed(l,cells[c_of(w)])),
