@@ -102,6 +102,7 @@ union of the baseline and the separately profiled fixture comparisons.
 | `ldo.c` | 428/459 → 437/459 | 170/210 → 186/210 | C callbacks, allocator failures and stack reserve | Two stack-limit reproductions reported |
 | `lgc.c` | 704/719 → 707/719 | 447/512 → 472/512 | C API, emergency collection and marking invariants | Native closure debug metadata reported |
 | `lstring.c` | 146/161 → 151/161 | 71/88 → 74/88 | Allocation failure, size limits, C userdata and fixed headers | None |
+| `lzio.c` | 28/35 → 28/35 | 12/16 → 12/16 | C-only fixed buffer cursor | None |
 
 `llex-coverage.lua` compares the EOF errors inside `load` in both source
 and binary runs. `load('return "' .. string.char(92), '=lexer')` reported
@@ -347,6 +348,11 @@ and both string-key normalization paths. Remaining counters:
   the C API; built-in userdata sizes and slot counts are fixed.
 - 313: the protected out-of-line header constructor is for an allocated
   external buffer. The fixed-header caller is inlined separately.
+
+`lzio.c:79–88` implements the zero-copy cursor requested only by the fixed
+undumper (`lundump.c:getaddr_`). `lbaselib:getMode` rejects `B` at the
+script boundary; ordinary readers, including the split
+readers above, use copies. No separate Lua fixture was added.
 
 ## Full baseline
 
