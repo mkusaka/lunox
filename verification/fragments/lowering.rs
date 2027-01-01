@@ -362,6 +362,8 @@ pub(super) closed spec fn binary(event:usize,x:Value,y:Value) -> Value {
 pub(super) proof fn emitted_words(code:Seq<u32>,i:Immediate,dest:u8,reg:u8)
     ensures emitted(code,i,dest,reg).len() == code.len()+2,
         forall |j:int| 0 <= j < code.len() ==> #[trigger] emitted(code,i,dest,reg)[j] == code[j],
+        emitted(code,i,dest,reg)[code.len() as int] == emitted(Seq::empty(),i,dest,reg)[0],
+        emitted(code,i,dest,reg)[code.len() as int + 1] == emitted(Seq::empty(),i,dest,reg)[1],
 {
 }
 

@@ -764,8 +764,12 @@ models an arithmetic fallback for a table operand without hooks.
 emitted helper to the ordered request `(event, left, right)`;
 `answer_math` puts the first answer (or nil) in the primary instruction's
 destination and continues after the helper with the answer's heap.
-This model leaves metamethod selection and invocation to `world` and is
-not yet connected to the source expression's `eval`.
+`binary_effect`, `math_operated`, `immediate_math` and `indexed_math`
+connect this request to `eval` and to both expression result forms. A
+primitive result wins when defined; with a table operand, the first
+answer and its heap reach the enclosing expression. This still models
+metamethod selection and invocation through `world`, not the callee or
+hook execution.
 
 `select_method` composes those reconstructed operands with raw lookup in
 the binding write log. Table metatables use individual slots, numbers

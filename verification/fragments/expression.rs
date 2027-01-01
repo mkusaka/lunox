@@ -276,7 +276,7 @@ pub(crate) closed spec fn combine(op: Seq<char>, v: Value, right: Expr, g: Scope
     if logical(op) && live(v) == (op == "or"@) { Some((v, s)) } else {
         match eval(right, g, x, s) {
             Some((w, t)) => if logical(op) { Some((w, t)) } else {
-                match binary_value(x, op, v, w) { Some(r) => Some((r, t)), None => None }
+                binary_effect(x, op, v, w, t)
             },
             None => None,
         }
@@ -342,6 +342,18 @@ pub(crate) closed spec fn hidden_name(name: Seq<char>, g: Scope) -> bool {
 
 pub(crate) closed spec fn meaning(e: Expr, g: Scope) -> M { |x: Ctx, s: Store| eval(e, g, x, s) }
 
+pub(crate) closed spec fn binary_effect(x: Ctx, op: Seq<char>, a: Value, b: Value, s: Store) -> Option<(Value, Store)> {
+    match binary_value(x, op, a, b) {
+        Some(v) => Some((v, s)),
+        None => match event(op) {
+            Some(e) => if a is Table || b is Table {
+                request_value(x, Request::Arithmetic((e - 6) as usize), seq![a, b], s)
+            } else { None },
+            None => None,
+        },
+    }
+}
+
 // Everything outside the function. What a request does is not known, and
 // both the source and the machine ask with the same operands and heap.
 pub(crate) enum Request {
@@ -364,6 +376,16 @@ pub(crate) closed spec fn ask(r: Request, operands: Seq<Value>, h: Heap) -> Opti
         Some(out) => if out.1.outside.len() == h.outside.len() { Some(out) } else { None },
         None => None,
     }
+}
+
+// A requested value cannot write any cell of the current register frame.
+pub(crate) closed spec fn request_value(x: Ctx, req: Request, args: Seq<Value>, s: Store) -> Option<(Value, Store)> {
+    if super::super::capture::detached(&x.l, 0) {
+        match ask(req, args, Heap { outside: s.outside, log: s.log, id: s.id }) {
+            Some((vs, h)) => Some((first_result(vs), Store { locals: s.locals, outside: h.outside, log: h.log, id: h.id })),
+            None => None,
+        }
+    } else { None }
 }
 
 pub(crate) closed spec fn heap(l: Layout, a: Snapshot) -> Heap {
@@ -722,6 +744,16 @@ proof fn relax(start: int, g: Gen, m: M, r: int, lo: int, direct: bool, low: int
     }
 }
 
+pub(crate) type ValueAction = spec_fn(Ctx, Value, Store) -> Option<(Value, Store)>;
+
+pub(crate) closed spec fn acted(m: M, f: ValueAction) -> M {
+    |x: Ctx, s: Store| match m(x, s) { Some((v, t)) => f(x, v, t), None => None }
+}
+
+pub(crate) closed spec fn unary_action(op: Seq<char>) -> ValueAction {
+    |x: Ctx, v: Value, s: Store| match unary(op, v) { Some(w) => Some((w, s)), None => None }
+}
+
 // Append one word that turns the value in src into f of it in dest.
 pub(crate) closed spec fn mapped(m: M, f: spec_fn(Ctx, Value) -> Option<Value>) -> M {
     |x: Ctx, s: Store| match m(x, s) {
@@ -761,11 +793,48 @@ proof fn land(a: Gen, b: Gen, x: Ctx, code: Seq<u32>, c: Snapshot, out: (Value, 
     e
 }
 
+// A handled operation writes its destination and adopts the resulting heap.
+pub(crate) closed spec fn after_value(x: Ctx, d: Snapshot, out: (Value, Store), dest: int, end: int) -> Snapshot {
+    (d.0.take(x.l.regs.len() as int).update(dest, out.0) + out.1.outside, out.1.log, out.1.id, end)
+}
+
+pub(crate) closed spec fn completed_value(x: Ctx, code: Seq<u32>, d: Snapshot, s: Store, out: (Value, Store),
+                                         dest: int, end: int) -> bool {
+    &&& out.1.locals == s.locals && out.1.outside.len() == s.outside.len()
+    &&& reaches(x.l, code, d, after_value(x, d, out, dest, end))
+}
+
+proof fn land_action(a: Gen, b: Gen, x: Ctx, code: Seq<u32>, c: Snapshot, d: Snapshot, old: (Value, Store),
+                     out: (Value, Store), src: int, lo: int, dest: int) -> (e: Snapshot)
+    requires
+        lands(a, x, code, c, old, d, src, lo, false), grows(a, b), 0 <= dest < x.l.regs.len() <= c.0.len(),
+        completed_value(x, code, d, old.1, out, dest, b.code.len() as int),
+    ensures lands(b, x, code, c, out, e, dest, lo, true),
+{
+    let n = x.l.regs.len() as int;
+    let e = after_value(x, d, out, dest, b.code.len() as int);
+    join(x.l, code, c, d, e);
+    assert(e.0.skip(n) =~= out.1.outside);
+    assert forall |i: int| 0 <= i < c.0.len() && i < lo && i < n && i != dest implies #[trigger] e.0[i] == c.0[i] by {
+        assert(d.0[i] == c.0[i]);
+    }
+    e
+}
+
+proof fn primitive_completed(x: Ctx, code: Seq<u32>, d: Snapshot, v: Value, s: Store, dest: int, end: int)
+    requires
+        0 <= dest < x.l.regs.len() <= d.0.len(), s.outside == d.0.skip(x.l.regs.len() as int), s.log == d.1, s.id == d.2,
+        reaches(x.l, code, d, (d.0.update(dest, v), d.1, d.2, end)),
+    ensures completed_value(x, code, d, s, (v, s), dest, end),
+{
+    assert(after_value(x, d, (v, s), dest, end).0 =~= d.0.update(dest, v));
+}
+
 pub(crate) closed spec fn unary_code(op: Seq<char>) -> u32 {
     if op == "not"@ { 51 } else if op == "-"@ { 49 } else if op == "~"@ { 50 } else { 52 }
 }
 
-pub(crate) closed spec fn unary_meaning(op: Seq<char>, m: M) -> M { mapped(m, |x: Ctx, v: Value| unary(op, v)) }
+pub(crate) closed spec fn unary_meaning(op: Seq<char>, m: M) -> M { acted(m, unary_action(op)) }
 
 proof fn unary_word(start: int, a: Gen, b: Gen, m: M, op: Seq<char>, src: int, lo: int, dest: int, w: u32)
     requires
@@ -1295,14 +1364,17 @@ proof fn pair(start: int, a: Gen, b: Gen, m1: M, m2: M, r1: int, r2: int, lo1: i
 // The appended words compute op on two registers in one step or more.
 pub(crate) closed spec fn operated(a: Gen, b: Gen, op: Seq<char>, dest: int, l: int, r: int) -> bool {
     grows(a, b) && forall |x: Ctx, code: Seq<u32>, d: Snapshot| #[trigger] starts(a.code.len() as int, b, x, code, d)
-        && l < x.l.regs.len() && r < x.l.regs.len() && binary_value(x, op, d.0[l], d.0[r]).is_some()
-        ==> reaches(x.l, code, d, (d.0.update(dest, binary_value(x, op, d.0[l], d.0[r]).unwrap()), d.1, d.2, b.code.len() as int))
+        && l < x.l.regs.len() && r < x.l.regs.len()
+        ==> match binary_effect(x, op, d.0[l], d.0[r], store(b, x, d)) {
+            Some(out) => completed_value(x, code, d, store(b, x, d), out, dest, b.code.len() as int),
+            None => true,
+        }
 }
 
 pub(crate) closed spec fn applied(op: Seq<char>, m1: M, m2: M) -> M {
     |x: Ctx, s: Store| match m1(x, s) {
         Some((v, t)) => match m2(x, t) {
-            Some((w, u)) => match binary_value(x, op, v, w) { Some(r) => Some((r, u)), None => None },
+            Some((w, u)) => binary_effect(x, op, v, w, u),
             None => None,
         },
         None => None,
@@ -1325,26 +1397,29 @@ proof fn operate_pair(start: int, a: Gen, b: Gen, op: Seq<char>, m1: M, m2: M, r
         let d = choose |d: Snapshot| #[trigger] lands(a, x, code, c, two, d, r2, lo, false)
             && 0 <= r1 < x.l.regs.len() && d.0[r1] == one.0;
         resumed(start, a, b, x, code, c, two, d, r2, lo);
-        let v = binary_value(x, op, one.0, two.0).unwrap();
-        let e = land(a, b, x, code, c, two, d, r2, lo, dest, v);
+        assert(store(b, x, d) == two.1);
+        let out = binary_effect(x, op, one.0, two.0, two.1).unwrap();
+        let e = land_action(a, b, x, code, c, d, two, out, r2, lo, dest);
         assert(lands(b, x, code, c, f(x, store(b, x, c)).unwrap(), e, dest, lo, true));
     }
 }
 
 // The same with one register and an operand held by the instruction.
-pub(crate) closed spec fn stepped(a: Gen, b: Gen, f: spec_fn(Ctx, Value) -> Option<Value>, dest: int, r: int) -> bool {
+pub(crate) closed spec fn stepped(a: Gen, b: Gen, f: ValueAction, dest: int, r: int) -> bool {
     grows(a, b) && forall |x: Ctx, code: Seq<u32>, d: Snapshot| #[trigger] starts(a.code.len() as int, b, x, code, d)
-        && r < x.l.regs.len() && f(x, d.0[r]).is_some()
-        ==> reaches(x.l, code, d, (d.0.update(dest, f(x, d.0[r]).unwrap()), d.1, d.2, b.code.len() as int))
+        && r < x.l.regs.len() ==> match f(x, d.0[r], store(b, x, d)) {
+            Some(out) => completed_value(x, code, d, store(b, x, d), out, dest, b.code.len() as int),
+            None => true,
+        }
 }
 
-proof fn step_one(start: int, a: Gen, b: Gen, m: M, f: spec_fn(Ctx, Value) -> Option<Value>, src: int, lo: int, dest: int)
+proof fn step_one(start: int, a: Gen, b: Gen, m: M, f: ValueAction, src: int, lo: int, dest: int)
     requires
         0 <= start <= a.code.len(), yields(start, a, m, src, lo, false), stepped(a, b, f, dest, src),
         a.top <= lo || lo == 255, 0 <= dest < b.stack,
-    ensures yields(start, b, mapped(m, f), dest, lo, true),
+    ensures yields(start, b, acted(m, f), dest, lo, true),
 {
-    let q = mapped(m, f);
+    let q = acted(m, f);
     assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(start, b, x, code, c)
         && q(x, store(b, x, c)).is_some() implies
         exists |d: Snapshot| #[trigger] lands(b, x, code, c, q(x, store(b, x, c)).unwrap(), d, dest, lo, true) by {
@@ -1352,35 +1427,38 @@ proof fn step_one(start: int, a: Gen, b: Gen, m: M, f: spec_fn(Ctx, Value) -> Op
         let out = m(x, store(b, x, c)).unwrap();
         let d = run(start, a, m, src, lo, false, x, code, c);
         resumed(start, a, b, x, code, c, out, d, src, lo);
-        let e = land(a, b, x, code, c, out, d, src, lo, dest, f(x, out.0).unwrap());
+        assert(store(b, x, d) == out.1);
+        let e = land_action(a, b, x, code, c, d, out, f(x, out.0, out.1).unwrap(), src, lo, dest);
         assert(lands(b, x, code, c, q(x, store(b, x, c)).unwrap(), e, dest, lo, true));
     }
 }
 
 // An operand followed by one step, in both result forms.
-proof fn operand_step(a: Gen, read: Gen, b: Gen, e: Expr, f: spec_fn(Ctx, Value) -> Option<Value>, src: int, dest: int, next: int)
+proof fn operand_step(a: Gen, read: Gen, b: Gen, e: Expr, f: ValueAction, src: int, dest: int, next: int)
     requires grows(a, read), placed(a, read, e, src, dest, next), stepped(read, b, f, dest, src), 0 <= dest < b.stack,
-    ensures grows(a, b), finished(a, b, mapped(meaning(e, a.scope), f), dest, next == dest),
+    ensures grows(a, b), finished(a, b, acted(meaning(e, a.scope), f), dest, next == dest),
 {
     grown(a, read, b);
     let start = a.code.len() as int;
     let lo = if next == dest { 255 } else { dest };
-    let m = mapped(meaning(e, a.scope), f);
+    let m = acted(meaning(e, a.scope), f);
     step_one(start, read, b, meaning(e, a.scope), f, src, lo, dest);
     relax(start, b, m, dest, lo, true, dest);
 }
 
 proof fn unary_step(a: Gen, b: Gen, op: Seq<char>, dest: int, src: int)
     requires emitted(a, b, unary_code(op), dest, src, 0, false), 0 <= dest < b.stack,
-    ensures stepped(a, b, |x: Ctx, v: Value| unary(op, v), dest, src),
+    ensures stepped(a, b, unary_action(op), dest, src),
 {
-    let f = |x: Ctx, v: Value| unary(op, v);
+    let f = unary_action(op);
     words();
     assert forall |x: Ctx, code: Seq<u32>, d: Snapshot| #[trigger] starts(a.code.len() as int, b, x, code, d)
-        && src < x.l.regs.len() && f(x, d.0[src]).is_some() implies
-        reaches(x.l, code, d, (d.0.update(dest, f(x, d.0[src]).unwrap()), d.1, d.2, b.code.len() as int)) by {
+        && src < x.l.regs.len() && f(x, d.0[src], store(b, x, d)).is_some() implies
+        completed_value(x, code, d, store(b, x, d), f(x, d.0[src], store(b, x, d)).unwrap(), dest, b.code.len() as int) by {
         assert(code[d.3] == b.code[d.3]);
-        write_value(x, code, d, dest, f(x, d.0[src]).unwrap(), d.3 + 1);
+        let v = unary(op, d.0[src]).unwrap();
+        write_value(x, code, d, dest, v, d.3 + 1);
+        primitive_completed(x, code, d, v, store(b, x, d), dest, d.3 + 1);
     }
 }
 
@@ -1389,7 +1467,7 @@ proof fn negated_operand(a: Gen, read: Gen, b: Gen, e: Expr, src: int, dest: int
     ensures grows(a, b), finished(a, b, negation(meaning(e, a.scope)), dest, next == dest),
 {
     unary_step(read, b, "not"@, dest, src);
-    operand_step(a, read, b, e, |x: Ctx, v: Value| unary("not"@, v), src, dest, next);
+    operand_step(a, read, b, e, unary_action("not"@), src, dest, next);
 }
 
 proof fn unary_operand(a: Gen, begin: Gen, read: Gen, b: Gen, e: Expr, src: int, dest: int, next: int)
@@ -1403,8 +1481,7 @@ proof fn unary_operand(a: Gen, begin: Gen, read: Gen, b: Gen, e: Expr, src: int,
 {
     let op = e->Unary_0@;
     unary_step(read, b, op, dest, src);
-    let f = |x: Ctx, v: Value| unary(op, v);
-    operand_step(begin, read, b, *e->Unary_1, f, src, dest, next);
+    operand_step(begin, read, b, *e->Unary_1, unary_action(op), src, dest, next);
     grown(a, begin, b);
     unary_forms(a, b, e, dest);
 }
@@ -1632,8 +1709,8 @@ proof fn outside(a: Gen, b: Gen, e: Expr, dest: int)
 verus! {
 // Arithmetic
 
-// Model requests for the three emitted helper forms. These statements
-// stop short of integrating metamethod results into eval.
+// Decode the three emitted helper forms before composing their answers
+// with the source operator and the surrounding expression.
 proof fn register_request(l: Layout, a: Snapshot, code: Seq<u32>, event: usize, dest: u8, left: u8, right: u8)
     requires
         6 <= event <= 17, 0 <= a.3 && a.3 + 1 < code.len(), l.regs.len() <= a.0.len(),
@@ -1698,6 +1775,21 @@ proof fn indexed_request(l: Layout, a: Snapshot, code: Seq<u32>, event: usize, f
     }
 }
 
+proof fn arithmetic_completed(x: Ctx, code: Seq<u32>, d: Snapshot, s: Store, op: Seq<char>, event_id: usize,
+                              left: Value, right: Value, dest: int)
+    requires
+        event(op) == Some(event_id), binary_value(x, op, left, right).is_none(),
+        !valid(&x.l, d.0, d.1, d.2, d.3, code), a_of(code[d.3]) == dest,
+        arithmetic_packet(x.l, d, code) == Some((Request::Arithmetic((event_id - 6) as usize), seq![left, right])),
+        heap(x.l, d) == (Heap { outside: s.outside, log: s.log, id: s.id }),
+        binary_effect(x, op, left, right, s).is_some(),
+    ensures completed_value(x, code, d, s, binary_effect(x, op, left, right, s).unwrap(), dest, d.3 + 2),
+{
+    let req = Request::Arithmetic((event_id - 6) as usize);
+    let (vs, h) = ask(req, seq![left, right], heap(x.l, d)).unwrap();
+    answer_math(x.l, d, code, (event_id - 6) as usize, left, right, dest, vs, h);
+}
+
 proof fn math_operated(a: Gen, b: Gen, op: Seq<char>, e: usize, dest: int, l: int, r: int)
     requires
         event(op) == Some(e), grows(a, b), 0 <= dest <= 255, 0 <= l <= 255, 0 <= r <= 255, dest < b.stack,
@@ -1705,13 +1797,23 @@ proof fn math_operated(a: Gen, b: Gen, op: Seq<char>, e: usize, dest: int, l: in
             .push(lowering::packed(46, l as u8, r as u8, e as u8)),
     ensures operated(a, b, op, dest, l, r),
 {
+    words();
     assert forall |x: Ctx, code: Seq<u32>, d: Snapshot| #[trigger] starts(a.code.len() as int, b, x, code, d)
-        && l < x.l.regs.len() && r < x.l.regs.len() && operate(op, d.0[l], d.0[r]).is_some() implies
-        reaches(x.l, code, d, (d.0.update(dest, operate(op, d.0[l], d.0[r]).unwrap()), d.1, d.2, b.code.len() as int)) by {
+        && l < x.l.regs.len() && r < x.l.regs.len() && binary_effect(x, op, d.0[l], d.0[r], store(b, x, d)).is_some()
+        implies completed_value(x, code, d, store(b, x, d), binary_effect(x, op, d.0[l], d.0[r], store(b, x, d)).unwrap(),
+            dest, b.code.len() as int) by {
         assert(code[d.3] == b.code[d.3] && code[d.3 + 1] == b.code[d.3 + 1]);
-        let regs = d.0.take(x.l.regs.len() as int);
-        lowering::register_math(e, dest as u8, l as u8, r as u8, regs, x.l.constants@, code, d.3);
-        write_value(x, code, d, dest, operate(op, d.0[l], d.0[r]).unwrap(), d.3 + 2);
+        let s = store(b, x, d);
+        let (left, right) = (d.0[l], d.0[r]);
+        if let Some(v) = operate(op, left, right) {
+            let regs = d.0.take(x.l.regs.len() as int);
+            lowering::register_math(e, dest as u8, l as u8, r as u8, regs, x.l.constants@, code, d.3);
+            write_value(x, code, d, dest, v, d.3 + 2);
+            primitive_completed(x, code, d, v, s, dest, d.3 + 2);
+        } else {
+            register_request(x.l, d, code, e, dest as u8, l as u8, r as u8);
+            arithmetic_completed(x, code, d, s, op, e, left, right, dest);
+        }
     }
 }
 
@@ -1719,9 +1821,11 @@ proof fn concatenated(a: Gen, b: Gen, op: Seq<char>, dest: int, l: int, r: int)
     requires op == ".."@, emitted(a, b, 53, dest, 2, 0, false), l == dest, r == dest + 1,
     ensures operated(a, b, op, dest, l, r),
 {
+    words();
     assert forall |x: Ctx, code: Seq<u32>, d: Snapshot| #[trigger] starts(a.code.len() as int, b, x, code, d)
-        && l < x.l.regs.len() && r < x.l.regs.len() && binary_value(x, op, d.0[l], d.0[r]).is_some() implies
-        reaches(x.l, code, d, (d.0.update(dest, binary_value(x, op, d.0[l], d.0[r]).unwrap()), d.1, d.2, b.code.len() as int)) by {
+        && l < x.l.regs.len() && r < x.l.regs.len() && binary_effect(x, op, d.0[l], d.0[r], store(b, x, d)).is_some()
+        implies completed_value(x, code, d, store(b, x, d), binary_effect(x, op, d.0[l], d.0[r], store(b, x, d)).unwrap(),
+            dest, b.code.len() as int) by {
         let vs = seq![d.0[l], d.0[r]];
         let w = code[d.3];
         assert(w == b.code.last());
@@ -1731,6 +1835,7 @@ proof fn concatenated(a: Gen, b: Gen, op: Seq<char>, dest: int, l: int, r: int)
         let e = transition(&x.l, d.0, d.1, d.2, d.3, code);
         assert(e.0 =~= d.0.update(dest, v));
         once(x.l, code, d);
+        primitive_completed(x, code, d, v, store(b, x, d), dest, b.code.len() as int);
     }
 }
 
@@ -1781,13 +1886,30 @@ proof fn relation_operated(a: Gen, t: Gen, b: Gen, op: Seq<char>, dest: int, l: 
     branch::relation_word_fields(op, l as u8, r as u8, true);
     assert(b.code[a.code.len() as int] == t.code[a.code.len() as int]);
     assert forall |x: Ctx, code: Seq<u32>, d: Snapshot| #[trigger] starts(a.code.len() as int, b, x, code, d)
-        && l < x.l.regs.len() && r < x.l.regs.len() && operate(op, d.0[l], d.0[r]).is_some() implies
-        reaches(x.l, code, d, (d.0.update(dest, operate(op, d.0[l], d.0[r]).unwrap()), d.1, d.2, b.code.len() as int)) by {
+        && l < x.l.regs.len() && r < x.l.regs.len() && binary_effect(x, op, d.0[l], d.0[r], store(b, x, d)).is_some()
+        implies completed_value(x, code, d, store(b, x, d), binary_effect(x, op, d.0[l], d.0[r], store(b, x, d)).unwrap(),
+            dest, b.code.len() as int) by {
         let regs = d.0.take(x.l.regs.len() as int);
         assert(code[d.3] == w);
         assert(follows(w, regs, x.l.constants@) == branch::holds(op, regs[l]->Int_0, regs[r]->Int_0));
         materialize(t, b, x, code, d, dest);
+        primitive_completed(x, code, d, operate(op, d.0[l], d.0[r]).unwrap(), store(b, x, d), dest, b.code.len() as int);
     }
+}
+
+// The negated fast immediate must not reach the source request for t - 17.
+proof fn sub_table_example(e: Expr, table: Expr, g: Scope, x: Ctx, s: Store, id: usize, v: Value, h: Heap)
+    requires
+        e == Expr::Binary("-", Box::new(table), Box::new(Expr::Int(17)), None),
+        table is Var, slot(table->Var_0@, g) == Some(0usize), s.locals.len() > 0, s.locals[0] == Value::Table(id),
+        super::super::capture::detached(&x.l, 0), h.outside.len() == s.outside.len(),
+        world(Request::Arithmetic(1), seq![Value::Table(id), Value::Int(17)],
+            Heap { outside: s.outside, log: s.log, id: s.id }) == Some((seq![v], h)),
+    ensures eval(e, g, x, s) == Some((v, Store { locals: s.locals, outside: h.outside, log: h.log, id: h.id })),
+{
+    assert(place_of(table, g, x, s) == Some((Ref::Slot(0), s)));
+    assert(eval(table, g, x, s) == Some((Value::Table(id), s)));
+    assert(eval(e, g, x, s) == combine("-"@, Value::Table(id), Expr::Int(17), g, x, s));
 }
 
 proof fn applied_meaning(e: Expr, g: Scope)
@@ -1863,8 +1985,9 @@ proof fn pair_binary(a: Gen, first: Gen, second: Gen, b: Gen, e: Expr, l: int, n
 
 // A literal operand travels in the instruction or in the pool.
 
-pub(crate) closed spec fn against(op: Seq<char>, flip: bool, i: i64) -> spec_fn(Ctx, Value) -> Option<Value> {
-    |x: Ctx, v: Value| if flip { operate(op, Value::Int(i), v) } else { operate(op, v, Value::Int(i)) }
+pub(crate) closed spec fn against(op: Seq<char>, flip: bool, i: i64) -> ValueAction {
+    |x: Ctx, v: Value, s: Store| if flip { binary_effect(x, op, Value::Int(i), v, s) }
+        else { binary_effect(x, op, v, Value::Int(i), s) }
 }
 
 proof fn against_meaning(e: Expr, g: Scope, flip: bool, i: i64)
@@ -1872,10 +1995,10 @@ proof fn against_meaning(e: Expr, g: Scope, flip: bool, i: i64)
         e is Binary, event(e->Binary_0@).is_some(),
         folds_to(if flip { *e->Binary_1 } else { *e->Binary_2 }, Constant::Int(i)),
     ensures refines(meaning(e, g),
-        mapped(meaning(if flip { *e->Binary_2 } else { *e->Binary_1 }, g), against(e->Binary_0@, flip, i))),
+        acted(meaning(if flip { *e->Binary_2 } else { *e->Binary_1 }, g), against(e->Binary_0@, flip, i))),
 {
     let input = if flip { *e->Binary_2 } else { *e->Binary_1 };
-    let m = mapped(meaning(input, g), against(e->Binary_0@, flip, i));
+    let m = acted(meaning(input, g), against(e->Binary_0@, flip, i));
     assert forall |x: Ctx, s: Store| (#[trigger] meaning(e, g)(x, s)).is_some() implies m(x, s) == meaning(e, g)(x, s) by {
         let (v, u) = eval(*e->Binary_1, g, x, s).unwrap();
         assert(eval(e, g, x, s) == combine(e->Binary_0@, v, *e->Binary_2, g, x, u));
@@ -1906,7 +2029,7 @@ proof fn literal_math(a: Gen, begin: Gen, read: Gen, b: Gen, e: Expr, flip: bool
     operand_step(begin, read, b, input, f, reg, dest, next);
     grown(a, begin, b);
     against_meaning(e, a.scope, flip, i);
-    let m = mapped(meaning(input, a.scope), f);
+    let m = acted(meaning(input, a.scope), f);
     if a.top <= dest { weaken(start, b, m, meaning(e, a.scope), dest, dest, false); }
     if next == dest { weaken(start, b, m, meaning(e, a.scope), dest, 255, true); }
 }
@@ -1927,12 +2050,20 @@ proof fn immediate_math(a: Gen, read: Gen, b: Gen, e: Expr, event_id: usize, fli
     words();
     lowering::emitted_words(read.code, w, dest as u8, reg as u8);
     assert forall |x: Ctx, code: Seq<u32>, d: Snapshot| #[trigger] starts(read.code.len() as int, b, x, code, d)
-        && reg < x.l.regs.len() && f(x, d.0[reg]).is_some() implies
-        reaches(x.l, code, d, (d.0.update(dest, f(x, d.0[reg]).unwrap()), d.1, d.2, b.code.len() as int)) by {
+        && reg < x.l.regs.len() && f(x, d.0[reg], store(b, x, d)).is_some() implies
+        completed_value(x, code, d, store(b, x, d), f(x, d.0[reg], store(b, x, d)).unwrap(), dest, b.code.len() as int) by {
         assert(code[d.3] == b.code[d.3] && code[d.3 + 1] == b.code[d.3 + 1]);
-        let regs = d.0.take(x.l.regs.len() as int);
-        lowering::immediate_math(w, event_id, flip, i, dest as u8, reg as u8, read.code, regs, x.l.constants@, code, d.3);
-        write_value(x, code, d, dest, f(x, d.0[reg]).unwrap(), d.3 + 2);
+        let s = store(b, x, d);
+        let (left, right) = if flip { (Value::Int(i), d.0[reg]) } else { (d.0[reg], Value::Int(i)) };
+        if let Some(v) = operate(op, left, right) {
+            let regs = d.0.take(x.l.regs.len() as int);
+            lowering::immediate_math(w, event_id, flip, i, dest as u8, reg as u8, read.code, regs, x.l.constants@, code, d.3);
+            write_value(x, code, d, dest, v, d.3 + 2);
+            primitive_completed(x, code, d, v, s, dest, d.3 + 2);
+        } else {
+            immediate_request(x.l, d, code, event_id, flip, i, w, dest as u8, reg as u8);
+            arithmetic_completed(x, code, d, s, op, event_id, left, right, dest);
+        }
     }
     same(a);
     literal_math(a, a, read, b, e, flip, i, reg, dest, next);
@@ -1948,7 +2079,8 @@ proof fn indexed_math(a: Gen, pooled: Gen, read: Gen, b: Gen, e: Expr, event_id:
         lowering::allowed(event_id, flip, value is Int), grows(read, b), 0 <= dest <= 255, 0 <= reg <= 255, dest < b.stack,
         0 <= index <= 255, index < pooled.constants.len(), same_constant(pooled.constants[index], value),
         b.code == read.code.push(w).push(helper), tag(w) == event_id + 16, a_of(w) == dest, b_of(w) == reg, c_of(w) == index,
-        tag(helper) == 48,
+        tag(helper) == 48, a_of(helper) == reg, b_of(helper) == index, c_of(helper) == event_id,
+        (helper & (1u32 << 15) != 0) == flip,
     ensures math_done(a, b, e, dest),
 {
     let op = e->Binary_0@;
@@ -1956,16 +2088,24 @@ proof fn indexed_math(a: Gen, pooled: Gen, read: Gen, b: Gen, e: Expr, event_id:
     if let Constant::Int(i) = value {
         let f = against(op, flip, i);
         assert forall |x: Ctx, code: Seq<u32>, d: Snapshot| #[trigger] starts(read.code.len() as int, b, x, code, d)
-            && reg < x.l.regs.len() && f(x, d.0[reg]).is_some() implies
-            reaches(x.l, code, d, (d.0.update(dest, f(x, d.0[reg]).unwrap()), d.1, d.2, b.code.len() as int)) by {
+            && reg < x.l.regs.len() && f(x, d.0[reg], store(b, x, d)).is_some() implies
+            completed_value(x, code, d, store(b, x, d), f(x, d.0[reg], store(b, x, d)).unwrap(), dest, b.code.len() as int) by {
             assert(code[d.3] == b.code[d.3] && code[d.3 + 1] == b.code[d.3 + 1]);
-            let regs = d.0.take(x.l.regs.len() as int);
             assert(read.constants[index] == pooled.constants[index]);
             assert(b.constants[index] == pooled.constants[index]);
             assert(x.l.constants@[index] == Value::Int(i));
-            lowering::indexed_math(event_id, flip, dest as u8, reg as u8, index as u8, w, helper, regs, x.l.constants@,
-                code, d.3);
-            write_value(x, code, d, dest, f(x, d.0[reg]).unwrap(), d.3 + 2);
+            let s = store(b, x, d);
+            let (left, right) = if flip { (Value::Int(i), d.0[reg]) } else { (d.0[reg], Value::Int(i)) };
+            if let Some(v) = operate(op, left, right) {
+                let regs = d.0.take(x.l.regs.len() as int);
+                lowering::indexed_math(event_id, flip, dest as u8, reg as u8, index as u8, w, helper, regs, x.l.constants@,
+                    code, d.3);
+                write_value(x, code, d, dest, v, d.3 + 2);
+                primitive_completed(x, code, d, v, s, dest, d.3 + 2);
+            } else {
+                indexed_request(x.l, d, code, event_id, flip, dest, reg, index);
+                arithmetic_completed(x, code, d, s, op, event_id, left, right, dest);
+            }
         }
         literal_math(a, pooled, read, b, e, flip, i, reg, dest, next);
     } else {
