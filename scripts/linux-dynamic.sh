@@ -26,12 +26,30 @@ paste <(nm -p --defined-only "$archive" 2>/dev/null) \
     <(nm -pC --defined-only "$archive" 2>/dev/null) |
     awk -F '\t' 'FILENAME != "-" { startup[$0]; next }
         { split($1, symbol, " "); sub(/^[0-9a-f]+ . /, "", $2) }
-        $2 in startup {
-            hot = "=.text.hot." symbol[3]
-            print "--rename-section .text." symbol[3] hot
-            print "--rename-section .text.unlikely." symbol[3] hot
+        $2 in startup { print symbol[3] }
+    ' scripts/startup-functions.txt - >"$archive.hot"
+# Merged functions share one section, named after only one of them. Rename the
+# section by every name it has, whichever of them the list holds.
+readelf -sW "$archive" 2>/dev/null |
+    awk 'FILENAME != "-" { startup[$1]; next }
+        $1 == "File:" { member = $2 }
+        $4 == "FUNC" && $7 ~ /^[0-9]+$/ {
+            section = member " " $7
+            names[section] = names[section] " " $8
+            if ($8 in startup) found[section]
         }
-    ' scripts/startup-functions.txt - >"$archive.sections"
+        END {
+            for (section in found) {
+                n = split(names[section], name, " ")
+                for (i = 1; i <= n; i++) print name[i]
+            }
+        }
+    ' "$archive.hot" - | sort -u |
+    awk '{
+        hot = "=.text.hot." $1
+        print "--rename-section .text." $1 hot
+        print "--rename-section .text.unlikely." $1 hot
+    }' >"$archive.sections"
 echo "Grouping $(($(wc -l <"$archive.sections") / 2)) startup functions"
 objcopy --globalize-symbol="$entry" "@$archive.sections" "$archive"
 # A page-aligned .data stays on one page that a start writes. Keep this instead
@@ -45,4 +63,4 @@ cc -std=c11 -O2 -Wall -Wextra -Werror -D_GNU_SOURCE "-DLUNOX_ENTRY=\"$entry\"" \
     -Wl,-z,relro,-z,now,-z,noexecstack,-z,pack-relative-relocs,-z,separate-code \
     -Wl,-z,keep-text-section-prefix,--section-align,.data=4096 \
     "$@" -lm -o "$out/lunox"
-rm "$archive" "$archive.sections"
+rm "$archive" "$archive.sections" "$archive.hot"
