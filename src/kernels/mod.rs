@@ -56,6 +56,7 @@ pub(crate) mod loop_match;
 pub(crate) mod loop_words;
 pub(crate) mod loops;
 pub(crate) mod lowering;
+pub(crate) mod main_lowering;
 pub(crate) mod metamethod_site;
 pub(crate) mod migration;
 pub(crate) mod open_results;

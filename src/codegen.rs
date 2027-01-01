@@ -1,6 +1,6 @@
 //! Lower supported syntax to stripped, register-based Lua 5.5 instructions.
 //! Each expression owns its destination register and all higher temporaries.
-use crate::chunk::{Constant, MAX_SHORT_STRING, Proto, Upvalue};
+use crate::chunk::{Constant, MAX_SHORT_STRING, Proto};
 use crate::compiler::{Block, Expr, FunctionLines, Stmt};
 use crate::kernels::assignment::Place;
 use crate::kernels::branch::thread_jumps;
@@ -9,6 +9,7 @@ use crate::kernels::emitter::byte;
 use crate::kernels::environment::child_environment;
 use crate::kernels::expression::{expression, global, read};
 use crate::kernels::goto_lowering::patch_label;
+use crate::kernels::main_lowering::main_environment;
 #[cfg(any(test, kani))]
 use crate::kernels::operands::short_constant;
 use crate::kernels::sequence::{captures_stack, has_closer, specialize_code};
@@ -817,6 +818,7 @@ pub fn compile_chunk(source: &[u8], name: &[u8]) -> Result<Proto> {
 }
 
 fn main_generator(lines: Option<&[u32]>, source: Option<Vec<u8>>) -> Generator<'_> {
+    let (captured, upvalues) = main_environment();
     Generator {
         children: Vec::new(),
         literals: Default::default(),
@@ -831,18 +833,14 @@ fn main_generator(lines: Option<&[u32]>, source: Option<Vec<u8>>) -> Generator<'
             source,
             flags: PF_VAHID,
             max_stack: 2,
-            upvalues: vec![Upvalue {
-                in_stack: true,
-                index: 0,
-                kind: 0,
-            }],
+            upvalues,
             ..Proto::default()
         },
         top: 0,
         locals: Vec::new(),
         exits: Vec::new(),
         inside_closing_scope: false,
-        captured: vec!["_ENV".to_owned()],
+        captured,
         outer: Default::default(),
     }
 }
@@ -862,7 +860,7 @@ pub(crate) fn lower_main(
 ) -> Result<Lowered> {
     let mut generator = main_generator(info.map(|info| info.statements.as_slice()), source);
     generator.reserve_body();
-    generator.emit(Op::Varargprep, 0, 0, 0)?;
+    generator.emit_vararg_prep()?;
     // As for nested functions, the implicit return still sees locals.
     statements(&mut generator, block, false)?;
     if !generator.exits.is_empty() {
