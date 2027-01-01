@@ -172,6 +172,8 @@ def run(binary, case, lunox, cwd):
         flags.append("--allow-files")
     # Avoid inheriting host Lua startup code, module paths or locale settings.
     env = {"LC_ALL": "C", "TZ": "UTC", **case.env}
+    if "LLVM_PROFILE_FILE" in os.environ:
+        env["LLVM_PROFILE_FILE"] = os.environ["LLVM_PROFILE_FILE"]
     if "SystemRoot" in os.environ:
         env["SystemRoot"] = os.environ["SystemRoot"]
     result = subprocess.run(

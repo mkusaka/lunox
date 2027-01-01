@@ -360,3 +360,23 @@ property runner reported two distinct hex rounding disagreements, at
 `0x1.00000000000008p-1075` and `0x1.00000000000018p-1023` (four batches);
 the other families passed. The `edge_cases.py` from lane/hunt exists at
 `3a0bd8b` but is not in the `05bcf6c` baseline tree.
+
+## Lunox paths reached by comparisons
+
+On amd64 Linux, install `cargo-llvm-cov` and the matching Rust
+`llvm-tools-preview` component. With the pinned reference already built,
+run `bash scripts/lunox-coverage.sh`. This uses the same Rust coverage tool
+as the verification workflow, on release artifacts rather than unit tests.
+
+The C-entry executable and Rust roundtrip codec are profiled. Compiler
+preparation uses an uninstrumented `lunoxc`; the entry suite runs only cases
+with a Lua peer. The upstream self-check, Rust tests, and the C or test API
+harnesses are not included. A comparison can contribute counters even if it
+finds a difference. A process terminated by a signal may not flush counters.
+The denominator is the default release configuration, not uncompiled
+feature-gated code or standalone compiler preparation.
+
+`target/lunox-coverage/summary.tsv` reports LLVM line and region totals per
+file. `uncovered.tsv` lists source spans with no hit in any emitted
+instantiation, and `coverage.json` retains the raw per-instantiation counts. Logs record each comparator's exit status. The script removes
+its instrumented build and counters on exit and keeps the reports.

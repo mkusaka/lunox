@@ -17,8 +17,6 @@ REFERENCE = ROOT / "target/reference/lua-5.5.1/src"
 RELEASE = ROOT / "target/release"
 LUA = REFERENCE / "lua"
 LUAC = REFERENCE / "luac"
-LUNOXC = RELEASE / "lunoxc"
-CODEC = RELEASE / "examples/roundtrip"
 
 # Exercise the standalone codec even for programs with no Lunox VM support.
 CODEC_CASES = {
@@ -90,10 +88,10 @@ def run_case(cwd, name, program, tools):
         invoke(cwd, tools.luac, *flags, "-o", dest.name, source.name)
         reference = dest.read_bytes()
         if not flags:
-            stripped = invoke(cwd, CODEC, "--strip", data=reference)
+            stripped = invoke(cwd, tools.codec, "--strip", data=reference)
         if not reference.startswith(b"\x1bLua\x55"):
             raise ValueError("missing Lua 5.5 chunk signature")
-        encoded = invoke(cwd, CODEC, data=reference)
+        encoded = invoke(cwd, tools.codec, data=reference)
         require_equal(encoded, reference, "binary round trip")
         output = invoke(cwd, tools.lua_setup, "-E", "-", data=encoded)
         require_equal(output, expected, "Lua execution after round trip")
@@ -102,15 +100,15 @@ def run_case(cwd, name, program, tools):
         padded = reference[:41] + b"\x80" * 16 + reference[41:]
         require_equal(invoke(cwd, tools.lua_setup, "-E", "-", data=padded), expected,
                       "Lua zero-padded line number")
-        require_equal(invoke(cwd, CODEC, data=padded), reference,
+        require_equal(invoke(cwd, tools.codec, data=padded), reference,
                       "canonicalize padded line number")
         if name in VM_CASES:
-            output = invoke(cwd, CODEC, "--run", data=reference)
+            output = invoke(cwd, tools.codec, "--run", data=reference)
             require_equal(output, expected, "Lunox execution of luac output")
     require_equal(stripped, reference, "debug stripping")
     if name in COMPILER_CASES:
         dest = cwd / "generated.luac"
-        invoke(cwd, LUNOXC, "-o", dest.name, source.name)
+        invoke(cwd, tools.lunoxc, "-o", dest.name, source.name)
         if not dest.read_bytes().startswith(b"\x1bLua\x55"):
             raise ValueError("lunoxc did not emit a Lua 5.5 chunk")
         output = invoke(cwd, tools.lua_setup, "-E", dest.name)
@@ -122,11 +120,15 @@ def main():
     parser.add_argument("--lua", type=Path, default=LUA)
     parser.add_argument("--luac", type=Path, default=LUAC)
     parser.add_argument("--lua-setup", type=Path, help="Lua for reference-only execution checks")
+    parser.add_argument("--codec", type=Path, default=RELEASE / "examples/roundtrip")
+    parser.add_argument("--lunoxc", type=Path, default=RELEASE / "lunoxc")
     tools = parser.parse_args()
     tools.lua = tools.lua.resolve()
     tools.luac = tools.luac.resolve()
     tools.lua_setup = (tools.lua_setup or tools.lua).resolve()
-    for exe in [tools.lua, tools.luac, tools.lua_setup, LUNOXC, CODEC]:
+    tools.codec = tools.codec.resolve()
+    tools.lunoxc = tools.lunoxc.resolve()
+    for exe in [tools.lua, tools.luac, tools.lua_setup, tools.lunoxc, tools.codec]:
         if not exe.is_file():
             print(f"missing {exe.name} executable", file=sys.stderr)
             return 1
