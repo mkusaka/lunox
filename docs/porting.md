@@ -182,6 +182,18 @@ status 1, where `lua.c` ends by SIGPIPE. The binary from
 last flush of standard output fails, which `lua.c` ignores.
 The standalone Rust `lexer::lex` API rejects unrecognized bytes directly.
 
+An oversized numeric `for` reports a generic bytecode index error instead
+of the parser span diagnostic. Reproduction for the lowering lane:
+
+```lua
+local _, message = load("local x=0; for i=1,1 do " .. ("x=x+1;"):rep(65536) .. " end", "=loop")
+print(message)
+```
+
+Lua prints `loop:1: control structure too long near 'end'`; Lunox prints
+`bytecode index out of range`. `numeric_loop` in `src/kernels/statement.rs`
+propagates the failed 17-bit encoding without the parser location.
+
 When a Lua comparator fails with a runtime error inside `table.sort`, the
 traceback seen by an `xpcall` handler has one extra entry without a line
 number. `luaL_dofile` on an absolute path reports errors with the file name
@@ -456,6 +468,9 @@ can request additional debug commands. The interpreter does not export
 C symbols or give guest programs raw pointers.
 
 When comparing limits, account for VM-specific frame sizes.
+`local function f(n) if n > 0 then f(n - 1) end end; f(8000); print(42)`
+prints `42` in Lua but fails with `coroutine stack overflow` in Lunox's
+heap dispatcher (`FRAME_LIMIT = 4096`); reported to the coroutine lane.
 `table.unpack` caps the result count at one million and allocation may
 fail earlier. The C limit also depends on available stack slots. With
 explicit indices, both evaluate the sequence length first, including

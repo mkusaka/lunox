@@ -8462,24 +8462,44 @@ fn primitive_math_with_mul(
             or validate.count(for_tail_validate) != 1
             or register_loop.count(for_acceleration_guard) != 1):
         raise ValueError("review scalar numeric FORPREP and FORLOOP dispatch")
-    tbc_dispatch = """    pub(crate) fn track_local(&self, r: &mut Frame, a: usize) -> Result<()> {
+    tbc_dispatch = """    fn track_close(&mut self, r: &mut Frame, reg: usize, value: Option<&Value>) -> Result<()> {
         let pc = (r.pc - 1) as u32;
-        let name = r
-            .function
-            .proto
-            .debug
+        let debug = &r.function.proto.debug;
+        let name = debug
             .active_locals(pc)
-            .nth(a)
+            .nth(reg)
             .and_then(|v| v.name.as_deref())
-            .unwrap_or(b"?");
-        let cell = r.regs.get(a).ok_or("invalid register")?;
-        r.closers.add(
-            self,
-            a,
-            cell,
-            &cell.borrow(),
-            &String::from_utf8_lossy(name),
-        )
+            // Source lowering omits the synthetic iterator locals.
+            .unwrap_or(if value.is_some() && !debug.line_deltas.is_empty() {
+                b"(for state)"
+            } else {
+                b"(temporary)"
+            });
+        let cell = r.regs.get(reg).ok_or("invalid register")?;
+        let local;
+        let value = match value {
+            Some(value) => value,
+            None => {
+                local = cell.borrow();
+                &local
+            }
+        };
+        r.closers
+            .add(self, reg, cell, value, &String::from_utf8_lossy(name))
+            .map_err(|err| self.instruction_error(r, err))
+    }
+
+    pub(crate) fn track_local(&mut self, r: &mut Frame, reg: usize) -> Result<()> {
+        self.track_close(r, reg, None)
+    }
+
+    pub(crate) fn track_iterator(
+        &mut self,
+        r: &mut Frame,
+        reg: usize,
+        value: &Value,
+    ) -> Result<()> {
+        self.track_close(r, reg, Some(value))
     }"""
     errnnil_dispatch = """        Opcode::Errnnil if r.read(a)? != Value::Nil => {
             return Err(vm.global_error(r, ins.bx()));
