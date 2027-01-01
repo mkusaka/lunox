@@ -454,6 +454,8 @@ struct Unwinding<'a, T> {
     shutdown: Option<ExitRequest>,
     clean_exit: bool,
     transformed: bool,
+    // Check each call against the level limit, as a reset does.
+    reset: bool,
 }
 
 impl<T, C: CloseTarget> Closing<C> for Unwinding<'_, T> {
@@ -507,6 +509,13 @@ impl<T, C: CloseTarget> Closing<C> for Unwinding<'_, T> {
 
     fn call(&mut self, target: C) {
         let vm = &mut *self.vm;
+        if self.reset
+            && let Some(error) = protected_native_error(vm.native_depth - 1, vm.sync_dispatches)
+        {
+            vm.pending_error = None;
+            self.outcome = Err(error.into());
+            return;
+        }
         // A close method may itself run pcall. Keep the original error
         // out of the VM's pending slot until this invocation finishes.
         let pending = vm.pending_error.take();
@@ -1746,6 +1755,10 @@ impl Lua {
         if let Ok(values) = &outcome {
             self.roots.values(values);
         }
+        // A reset that runs the list of a parked C function.
+        if std::mem::take(&mut self.threads.reset_list) {
+            return self.unwind_list(closers, outcome, true);
+        }
         self.unwind(closers, outcome)
     }
 
@@ -1847,6 +1860,16 @@ impl Lua {
     }
 
     fn unwind<T, C: CloseTarget>(&mut self, closers: Vec<C>, outcome: Result<T>) -> Result<T> {
+        self.unwind_list(closers, outcome, false)
+    }
+
+    #[inline]
+    fn unwind_list<T, C: CloseTarget>(
+        &mut self,
+        closers: Vec<C>,
+        outcome: Result<T>,
+        reset: bool,
+    ) -> Result<T> {
         let mark = self.roots.mark();
         C::root_all(&mut self.roots, &closers);
         let mut unwinding = Unwinding {
@@ -1855,6 +1878,7 @@ impl Lua {
             shutdown: None,
             clean_exit: false,
             transformed: false,
+            reset,
         };
         close_each(&mut unwinding, closers);
         let Unwinding {

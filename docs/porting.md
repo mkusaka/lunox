@@ -91,8 +91,14 @@ around the run loop.
 
 A reset (`coroutine.close`, `lua_closethread`, a self-close or a failed
 wrapper) calls its close methods one native level above its caller, as
-`reset-close-depth.lua` and `c-host/boundaries.c` compare. The close
-lists that a parked C function owns are not checked against that limit.
+`reset-close-depth.lua` and `c-host/boundaries.c` compare, including the
+close lists of C functions parked by a yield or `lua_callk`.
+
+When an error after a resume reaches a `pcall` inside the coroutine, the
+close methods run during that recovery are not checked against the level
+limit: resumed 196 levels down, Lua reports `C stack overflow` without
+running them, and Lunox runs them. A close list of a parked C function also
+leaves one level more there than in Lua (195 against 194 from the top).
 
 A coroutine that fails without a recovery point keeps its frames, including
 those inside a synchronous library callback such as a `require` loader, a

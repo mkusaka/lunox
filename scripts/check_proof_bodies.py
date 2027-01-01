@@ -4253,7 +4253,12 @@ impl Sweeping for Lua {
                         None => self.unwind(vec![value], outcome),
                     }
                 }
-                Unwound::Frame(Activation::Api(frame)) => frame.close(self, outcome),
+                Unwound::Frame(Activation::Api(frame)) => {
+                    self.threads.reset_list = true;
+                    let closed = frame.close(self, outcome);
+                    self.threads.reset_list = false;
+                    closed
+                }
                 Unwound::Frame(Activation::Lua(frame)) => frame.close(self, outcome),
                 Unwound::Frame(_) => continue,
             };

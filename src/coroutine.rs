@@ -198,6 +198,8 @@ pub(super) struct Threads {
     self_close_depth: usize,
     // The thread whose frames finish_close is closing.
     resetting: Option<usize>,
+    // The next C close list run belongs to a frame that a reset discards.
+    pub(super) reset_list: bool,
     pub(super) yield_depth: Option<usize>,
     next: usize,
     states: DeferredMap<usize, State>,
@@ -1875,7 +1877,12 @@ impl Lua {
                         None => self.unwind(vec![value], outcome),
                     }
                 }
-                Unwound::Frame(Activation::Api(frame)) => frame.close(self, outcome),
+                Unwound::Frame(Activation::Api(frame)) => {
+                    self.threads.reset_list = true;
+                    let closed = frame.close(self, outcome);
+                    self.threads.reset_list = false;
+                    closed
+                }
                 Unwound::Frame(Activation::Lua(frame)) => frame.close(self, outcome),
                 Unwound::Frame(_) => continue,
             };
