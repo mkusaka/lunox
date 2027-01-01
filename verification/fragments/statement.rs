@@ -54,6 +54,7 @@ proof fn moved_twice(x: Ctx, code: Seq<u32>, c: Snapshot, d: Snapshot, e: Snapsh
 proof fn landed_moved(g: Gen, x: Ctx, code: Seq<u32>, c: Snapshot, out: (Value, Store), d: Snapshot, r: int, lo: int)
     requires lands(g, x, code, c, out, d, r, lo, false), out.1 == store(g, x, c),
     ensures moved(x, code, c, d, g.code.len() as int, lo), d.0[r] == out.0, 0 <= r < x.l.regs.len(),
+        heap(x.l, d) == heap(x.l, c),
 {
 }
 
@@ -1494,6 +1495,7 @@ proof fn call_executes(a: Gen, b: Gen, expr: Expr, base: int, count: int, x: Ctx
             &&& #[trigger] holds(x, code, c, d,
                     evals(seq![*expr->Call_0] + expr->Call_1@, a.scope, x, store(b, x, c)).unwrap().0,
                     base, b.code.len() - 1)
+            &&& heap(x.l, d) == heap(x.l, c)
             &&& super::super::calls::valid(&x.l, d.0, code[d.3]) ==> reaches(x.l, code, c,
                     (super::super::calls::writes(&x.l, d.0, code[d.3]), d.1, d.2, b.code.len() as int))
         },
@@ -1504,7 +1506,10 @@ proof fn call_executes(a: Gen, b: Gen, expr: Expr, base: int, count: int, x: Ctx
     assert(computed(a, m, es, base));
     earlier(a.code.len() as int, m, b, x, code, c);
     let vs = evals(es, a.scope, x, store(m, x, c)).unwrap().0;
-    let d = choose|d: Snapshot| #[trigger] holds(x, code, c, d, vs, base, m.code.len() as int);
+    evals_pure(es, a.scope, x, store(m, x, c));
+    let d = choose|d: Snapshot| #[trigger] holds(x, code, c, d, vs, base, m.code.len() as int)
+        && reflects(m, x, c, d, store(m, x, c));
+    assert(heap(x.l, d) == heap(x.l, c));
     assert(code[d.3] == b.code[d.3]);
     if super::super::calls::valid(&x.l, d.0, code[d.3]) {
         let w = code[d.3];
