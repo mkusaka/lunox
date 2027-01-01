@@ -13,6 +13,10 @@ use vstd::std_specs::hash::hash_set_inv;
 use vstd::float::FloatBitsProperties;
 use vstd::prelude::*;
 
+#[path = "float_literals.rs"]
+mod float_literals;
+use float_literals::*;
+
 verus! {
 pub(crate) type M = spec_fn(Ctx, Store) -> Option<(Value, Store)>;
 

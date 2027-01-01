@@ -33,17 +33,25 @@ pub(crate) fn failure<T>(message: &str) -> Result<T> {
     Err(message.into())
 }
 
-// The integer that a float operand of an instruction encodes.
-pub(crate) fn small_float(n: f64, low: i32, high: i32) -> Option<i64> {
-    ((f64::from(low)..=f64::from(high)).contains(&n) && n.fract() == 0.0).then_some(n as i64)
-}
-
 pub(crate) fn folded_number(expr: &Expr) -> Option<Constant> {
     match expr.numeric_constant()? {
         crate::Value::Int(i) => Some(Constant::Int(i)),
         crate::Value::Float(f) => Some(Constant::Float(f)),
         _ => None,
     }
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn integral_float_matches_cast() {
+    use crate::kernels::float::{foldable_float, small_float};
+
+    let n = f64::from_bits(kani::any());
+    let (low, high): (i32, i32) = kani::any();
+    let expected =
+        ((f64::from(low)..=f64::from(high)).contains(&n) && n.fract() == 0.0).then_some(n as i64);
+    assert_eq!(small_float(n, low, high), expected);
+    assert_eq!(foldable_float(n), n != 0.0 && !n.is_nan());
 }
 
 fn constructor_hints(hash: usize, array: usize, open: bool) -> Option<(usize, usize)> {

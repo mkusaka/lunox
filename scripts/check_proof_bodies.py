@@ -8528,7 +8528,7 @@ fn primitive_math_with_mul(
         use crate::Value::{Float, Int};
         match result {
             Int(_) => Some(result),
-            Float(n) if n != 0.0 && !n.is_nan() => Some(result),
+            Float(n) if crate::kernels::float::foldable_float(n) => Some(result),
             _ => None,
         }
     }"""

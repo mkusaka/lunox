@@ -305,11 +305,6 @@ pub(crate) proof fn kept_below(a: Gen, b: Gen, start: int)
 
 pub(crate) fn failure<T>(message: &str) -> (out: Result<T>) ensures out.is_err() { Err(()) }
 
-// Whether a float is a whole number in range. Floats have no value here.
-fn small_float(n: f64, low: i32, high: i32) -> (out: Option<i64>)
-    ensures out.is_some() ==> low <= out.unwrap() <= high,
-{ None }
-
 impl Generator<'_> {
     // Debug slots do not change the trace.
     pub(crate) fn begin_locals(&mut self) ensures final(self)@ == old(self)@ {}

@@ -28,6 +28,7 @@ pub(crate) mod expression;
 pub(crate) mod fallback;
 pub(crate) mod fetch;
 pub(crate) mod finalization;
+pub(crate) mod float;
 pub(crate) mod flow;
 pub(crate) mod frame;
 pub(crate) mod frame_lookup;

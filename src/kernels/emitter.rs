@@ -7,11 +7,12 @@ use super::*;
 #[cfg(not(verus_keep_ghost))]
 use crate::{
     chunk::Constant,
-    codegen::{Generator, Literal, Result, failure, small_float},
+    codegen::{Generator, Literal, Result, failure},
     compiler::Expr,
     kernels::{
         branch::{boolean_words, jump_word},
         constants::constant_words,
+        float::small_float,
         loop_words::bx_word,
         lowering::{Immediate, emit_immediate, emit_register, local_slot},
         operands::frame_size,
@@ -135,7 +136,9 @@ pub(crate) fn same_literal(left: &Constant, right: &Constant) -> bool {
     ensures match (*value, out) {
         (Constant::Int(n), Some((op, biased))) => op is Loadi && biased == n + 65535,
         (Constant::Int(n), None) => !(-65535 <= n <= 65536),
-        (Constant::Float(_), Some((op, biased))) => op is Loadf && biased <= 131071,
+        (Constant::Float(n), Some((op, biased))) => op is Loadf && biased <= 131071
+            && immediate_float(n.to_bits_spec()) == Some((biased-65535) as i64),
+        (Constant::Float(n), None) => immediate_float(n.to_bits_spec()).is_none(),
         (_, None) => true,
         _ => false,
     },
