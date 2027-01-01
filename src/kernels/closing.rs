@@ -18,6 +18,8 @@ pub(crate) enum Stopped {
 // Run the close method of each listed target once, newest first.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     ensures
+        !E::can_stop() ==> out is Done,
+        out is Done ==> final(effects).ran() == old(effects).ran() + newest_first(ids::<C, E>(list@)),
         exists |k: int| 0 <= k <= list@.len() && #[trigger] closed(*old(effects), *final(effects), list@, k, out),
 ))]
 pub(crate) fn close_each<C, E: Closing<C>>(effects: &mut E, list: Vec<C>) -> Stopped {
@@ -25,18 +27,20 @@ pub(crate) fn close_each<C, E: Closing<C>>(effects: &mut E, list: Vec<C>) -> Sto
     let mut detached = false;
     let stopped;
     #[cfg(verus_keep_ghost)]
-    proof! { assert(newest_first(ids(list@).skip(list@.len() as int)) =~= Seq::<int>::empty()); }
+    proof! { assert(newest_first(ids::<C, E>(list@).skip(list@.len() as int)) =~= Seq::<E::Id>::empty()); }
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant_except_break
             rest@.len() <= list@.len(),
-            ids(rest@) == ids(list@).take(rest@.len() as int),
+            ids::<C, E>(rest@) == ids::<C, E>(list@).take(rest@.len() as int),
             effects.ran() == old(effects).ran()
-                + newest_first(ids(list@).skip(rest@.len() as int)),
+                + newest_first(ids::<C, E>(list@).skip(rest@.len() as int)),
             effects.kept() == old(effects).kept(),
         ensures
-            stopped is Done ==> rest@.len() == 0 && effects.kept() == old(effects).kept(),
+            !E::can_stop() ==> stopped is Done,
+            stopped is Done ==> effects.ran() == old(effects).ran() + newest_first(ids::<C, E>(list@))
+                && rest@.len() == 0 && effects.kept() == old(effects).kept(),
             stopped is Retained ==> effects.kept()
-                == old(effects).kept() + ids(list@).take(rest@.len() as int),
+                == old(effects).kept() + ids::<C, E>(list@).take(rest@.len() as int),
             stopped is Exited ==> effects.kept() == old(effects).kept(),
             exists |k: int| 0 <= k <= list@.len() && #[trigger] closed(*old(effects), *effects, list@, k, stopped),
         decreases rest@.len(),
@@ -51,7 +55,7 @@ pub(crate) fn close_each<C, E: Closing<C>>(effects: &mut E, list: Vec<C>) -> Sto
             stopped = Stopped::Retained;
             #[cfg(verus_keep_ghost)]
             proof! {
-                assert(effects.kept() =~= old(effects).kept() + ids(list@).take(k));
+                assert(effects.kept() =~= old(effects).kept() + ids::<C, E>(list@).take(k));
                 assert(closed(*old(effects), *effects, list@, k, stopped));
             }
             break;
@@ -61,7 +65,10 @@ pub(crate) fn close_each<C, E: Closing<C>>(effects: &mut E, list: Vec<C>) -> Sto
         let Some(target) = rest.pop() else {
             stopped = Stopped::Done;
             #[cfg(verus_keep_ghost)]
-            proof! { assert(closed(*old(effects), *effects, list@, 0, stopped)); }
+            proof! {
+                assert(ids::<C, E>(list@).skip(0) =~= ids::<C, E>(list@));
+                assert(closed(*old(effects), *effects, list@, 0, stopped));
+            }
             break;
         };
         if effects.exits() {
@@ -76,7 +83,7 @@ pub(crate) fn close_each<C, E: Closing<C>>(effects: &mut E, list: Vec<C>) -> Sto
             // or closed the coroutine before the target could run.
             rest.push(target);
             #[cfg(verus_keep_ghost)]
-            proof! { assert(ids(rest@) =~= ids(left)); }
+            proof! { assert(ids::<C, E>(rest@) =~= ids::<C, E>(left)); }
             effects.retain(rest);
             stopped = Stopped::Retained;
             #[cfg(verus_keep_ghost)]
@@ -91,10 +98,10 @@ pub(crate) fn close_each<C, E: Closing<C>>(effects: &mut E, list: Vec<C>) -> Sto
         proof! {
             let n = rest@.len() as int;
             assert(left.drop_last() =~= left.take(n));
-            assert(ids(left)[n] == ids(list@)[n]);
-            assert(ids(rest@) =~= ids(list@).take(n));
-            assert(newest_first(ids(list@).skip(n))
-                =~= newest_first(ids(list@).skip(n + 1)).push(id(target)));
+            assert(ids::<C, E>(left)[n] == ids::<C, E>(list@)[n]);
+            assert(ids::<C, E>(rest@) =~= ids::<C, E>(list@).take(n));
+            assert(newest_first(ids::<C, E>(list@).skip(n))
+                =~= newest_first(ids::<C, E>(list@).skip(n + 1)).push(E::id(target)));
         }
         effects.call(target);
     }

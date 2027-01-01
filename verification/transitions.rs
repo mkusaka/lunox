@@ -39,6 +39,9 @@ use accounting::*;
 mod handlers;
 use handlers::{native_call_error_at, native_call_full};
 
+mod closing;
+use closing::{Closing, close_each};
+
 verus! {
 const NATIVE_LIMIT: usize = 200;
 
@@ -992,53 +995,77 @@ proof fn take_good(depth: int, floor: int, sync: int, s: Seq<Activation>, t: Seq
     assert(h.ran.take(g.ran.len() as int) =~= g.ran);
 }
 
-// Running a popped API list, last first. vm.unwind takes it with
-// next_back, whose order is the standard library's.
+struct ListTrace(Ghost<Seq<nat>>);
+
+impl Closing<Slot> for ListTrace {
+    type Id = nat;
+    closed spec fn id(slot: Slot) -> nat { token(slot.0) }
+    open spec fn can_stop() -> bool { false }
+    closed spec fn ran(&self) -> Seq<nat> { self.0@ }
+    open spec fn kept(&self) -> Seq<nat> { Seq::empty() }
+    fn keeps_rest(&mut self) -> bool { false }
+    fn exits(&mut self) -> bool { false }
+    fn prepare(&mut self) {}
+    fn leaves_rest(&mut self) -> bool { false }
+    fn failed(&self) -> bool { false }
+    fn retain(&mut self, rest: Vec<Slot>) {}
+    fn detach(&mut self, rest: &mut Vec<Slot>) {}
+    fn call(&mut self, target: Slot) { self.0 = Ghost(self.0@.push(token(target.0))); }
+}
+
+proof fn list_log(list: Seq<nat>, below: Seq<nat>, g: Log) -> (h: Log)
+    requires counted(below + list, g.ran, g.made),
+    ensures h == (Log { ran: g.ran + list.reverse(), ..g }), counted(below, h.ran, g.made),
+        newest_first(g, h, below), drawn(g, h, below + list),
+    decreases list.len(),
+{
+    let p = below + list;
+    assert(g.ran.take(g.ran.len() as int) =~= g.ran);
+    if list.len() == 0 {
+        assert(p =~= below && g.ran + list.reverse() =~= g.ran);
+        return g;
+    }
+    let q = below + list.drop_last();
+    assert(p.drop_last() =~= q);
+    assert(p.take(q.len() as int) =~= q);
+    run_one(p, g.ran, g.made);
+    let k = Log { ran: g.ran.push(p.last()), ..g };
+    assert(k.ran.take(g.ran.len() as int) =~= g.ran);
+    assert(p.contains(p.last()));
+    assert(drawn(g, k, p));
+    assert forall|i: int| 0 <= i < q.len() implies q[i] < k.ran.last() && 0 <= #[trigger] q[i] by {
+        assert(q[i] == p[i]);
+    }
+    assert(newest_first(g, k, q));
+    let h = list_log(list.drop_last(), below, k);
+    assert(q.take(below.len() as int) =~= below);
+    extend_newest(g, k, h, q, below);
+    drawn_more(g, k, h, p, q);
+    assert(list.reverse() =~= seq![p.last()] + list.drop_last().reverse());
+    assert(k.ran =~= g.ran + seq![p.last()]);
+    assert(h.ran =~= g.ran + list.reverse());
+    h
+}
+
+// A popped API list goes through the same loop as vm.unwind. This trace
+// supplies outcomes which do not retain the rest or exit the state.
 fn run_list(list: Vec<Slot>, Ghost(below): Ghost<Seq<nat>>, Ghost(g): Ghost<Log>) -> (out: Ghost<Log>)
     requires counted(below + tokens(list@), g.ran, g.made),
     ensures out@ == (Log { ran: out@.ran, ..g }), counted(below, out@.ran, g.made),
         newest_first(g, out@, below), drawn(g, out@, below + tokens(list@)),
 {
-    let mut list = list;
-    let ghost mut h = g;
-    let ghost old_list = list@;
-    assert(tokens(old_list).take(list.len() as int) =~= tokens(old_list));
-    assert(g.ran.take(g.ran.len() as int) =~= g.ran);
-    while list.len() > 0
-        invariant h == (Log { ran: h.ran, ..g }), counted(below + tokens(list@), h.ran, g.made),
-            newest_first(g, h, below + tokens(list@)), drawn(g, h, below + tokens(old_list)),
-            tokens(list@).len() <= tokens(old_list).len(), tokens(list@) == tokens(old_list).take(list.len() as int),
-        decreases list.len(),
-    {
-        let ghost p = below + tokens(list@);
-        let ghost before = h.ran;
-        list.pop();
-        proof {
-            run_one(p, before, g.made);
-            assert(p.drop_last() =~= below + tokens(list@));
-            h = Log { ran: before.push(p.last()), ..h };
-            assert(tokens(list@) =~= tokens(old_list).take(list.len() as int));
-            let all = below + tokens(old_list);
-            assert(all[below.len() + list.len() as int] == p.last());
-            assert(all.contains(p.last()));
-            assert forall|j: int| g.ran.len() <= j < h.ran.len() implies all.contains(#[trigger] h.ran[j]) by {
-                if j < before.len() { assert(h.ran[j] == before[j]); }
-            }
-            assert(h.ran.take(g.ran.len() as int) =~= g.ran);
-            let q = below + tokens(list@);
-            assert forall|j: int, k: int| g.ran.len() <= j < k < h.ran.len() implies h.ran[k] < h.ran[j] by {
-                if k == before.len() {
-                    assert(p[p.len() - 1] < before[j]);
-                }
-            }
-            assert forall|j: int, i: int| g.ran.len() <= j < h.ran.len() && 0 <= i < q.len()
-                implies q[i] < #[trigger] h.ran[j] && 0 <= #[trigger] q[i] by {
-                assert(q[i] == p[i]);
-                if j < before.len() { assert(p[i] < before[j]); }
-            }
-        }
+    let ghost slots = list@;
+    let mut effects = ListTrace(Ghost(g.ran));
+    let stopped = close_each(&mut effects, list);
+    let ghost ids = tokens(slots);
+    proof {
+        assert(stopped is Done);
+        assert(closing::ids::<Slot, ListTrace>(slots) =~= ids);
+        assert(ids.skip(0) =~= ids);
+        assert(closing::newest_first(ids) =~= ids.reverse());
     }
-    assert(below + tokens(list@) =~= below);
+    let ghost h = list_log(ids, below, g);
+    assert(effects.0@ == h.ran);
     Ghost(h)
 }
 
