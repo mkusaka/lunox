@@ -128,6 +128,40 @@ impl Lua {
         prefix
     }
 
+    #[cfg(target_os = "linux")]
+    fn hook_hidden_space(&mut self, thread: usize, prefix: usize) -> Result<bool> {
+        let [.., Function(owner)] = self.debug_state.stack.as_slice() else {
+            return Ok(true);
+        };
+        let Some(function) = self.byte_functions.get(owner) else {
+            return Ok(true);
+        };
+        let hidden = self
+            .debug_state
+            .locals
+            .last()
+            .map_or(0, |frame| frame.hidden_call_slots());
+        if hidden == 0 {
+            return Ok(true);
+        }
+        let bytes = self
+            .peer
+            .as_ref()
+            .unwrap()
+            .stack_bytes
+            .get(&thread)
+            .map_or(720, |sizes| sizes.0);
+        let capacity = (bytes / 16).checked_sub(5).ok_or("invalid stack size")?;
+        // VARARGPREP reserves the registers plus the copied function
+        // above the original arguments, before reserving the hook room.
+        let registers = usize::from(function.proto.max_stack);
+        let target = frame_target(prefix, 0, registers, capacity).ok_or("stack overflow")?;
+        if target == capacity {
+            return Ok(true);
+        }
+        self.grow_host_stack(thread, target)
+    }
+
     // A native hook runs in the interrupted frame, with no call/return
     // events or debug-visible trampoline between it and the interrupted code.
     pub(in super::super) fn host_hook(
@@ -162,6 +196,11 @@ impl Lua {
             } else {
                 0
             };
+            if matches!(event, "call" | "tail call")
+                && !self.hook_hidden_space(thread, prefix + nested)?
+            {
+                self.host_quota_error()?;
+            }
             if !self.callback_space(thread, prefix + nested, values.len())? {
                 self.host_quota_error()?;
             }

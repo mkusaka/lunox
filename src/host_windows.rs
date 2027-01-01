@@ -1,6 +1,6 @@
 //! Inactive register windows used by the Linux C stack debugger.
 use super::{Lua, Rc, RefCell, Slot, Value, Values};
-use std::{ops::Range, rc::Weak};
+use std::{collections::HashMap, ops::Range, rc::Weak};
 
 pub(super) struct Window {
     start: usize,
@@ -8,6 +8,22 @@ pub(super) struct Window {
 }
 
 impl Window {
+    fn record_return(&mut self, base: usize, registers: &[Slot]) {
+        let mut values = self.values.borrow_mut();
+        if base < self.start {
+            values.splice(..0, std::iter::repeat_n(Value::Nil, self.start - base));
+            self.start = base;
+        }
+        let offset = base - self.start;
+        let end = offset + registers.len();
+        if end > values.len() {
+            values.resize(end, Value::Nil);
+        }
+        for (value, register) in values[offset..end].iter_mut().zip(registers) {
+            *value = register.borrow().clone();
+        }
+    }
+
     pub(super) fn overwrite(&self, start: usize, count: usize) {
         let mut values = self.values.borrow_mut();
         let end = (start + count).saturating_sub(self.start).min(values.len());
@@ -26,24 +42,79 @@ impl Window {
 }
 
 #[derive(Default)]
-pub(super) struct Windows(Vec<Weak<RefCell<Values>>>);
+pub(super) struct Windows {
+    registers: Vec<Weak<RefCell<Values>>>,
+    api: HashMap<usize, (usize, Values)>,
+    entries: HashMap<usize, (usize, usize)>,
+}
 
 impl Windows {
+    // Record the retired values from operations with a known footprint,
+    // preserving any previous values beyond their last written slot.
+    pub(super) fn save_api(&mut self, thread: usize, top: usize, popped: &[Value]) {
+        let (start, values) = self.api.entry(thread).or_default();
+        let end = top + popped.len();
+        if values.is_empty() || end < *start || end >= *start + values.len() {
+            *values = popped.to_vec();
+        } else {
+            let tail = end - *start;
+            values.splice(..tail, popped.iter().cloned());
+        }
+        *start = top;
+    }
+
+    pub(super) fn discard_api(&mut self, thread: usize) {
+        self.api.remove(&thread);
+        self.entries.remove(&thread);
+    }
+
+    pub(super) fn enter_api(&mut self, thread: usize, owner: usize, base: usize) {
+        if self.api.contains_key(&thread) {
+            self.entries.insert(thread, (owner, base));
+        }
+    }
+
+    pub(super) fn take_api(
+        &mut self,
+        thread: usize,
+        owner: usize,
+        limit: usize,
+    ) -> (usize, Values) {
+        let Some((expected, base)) = self.entries.remove(&thread) else {
+            return (0, vec![]);
+        };
+        let Some((start, mut values)) = self.api.remove(&thread) else {
+            return (0, vec![]);
+        };
+        if expected != owner || start < base {
+            return (0, vec![]);
+        }
+        let offset = start - base;
+        values.truncate(limit.saturating_sub(offset));
+        (offset, values)
+    }
+
     fn save(&mut self, start: usize, values: Values) -> Window {
         let values = Rc::new(RefCell::new(values));
-        if self.0.len() == self.0.capacity() {
-            self.0.retain(|window| window.strong_count() != 0);
+        if self.registers.len() == self.registers.capacity() {
+            self.registers.retain(|window| window.strong_count() != 0);
             // Keep room for new windows even if pruning only found a few dead rows.
-            self.0.reserve(self.0.len());
+            self.registers.reserve(self.registers.len());
         }
-        self.0.push(Rc::downgrade(&values));
+        self.registers.push(Rc::downgrade(&values));
         Window { start, values }
     }
 
     // Only the published registers are roots. Lua clears inactive stack
     // slots during the atomic traversal, before arena IDs can be reused.
     pub(super) fn clear(&mut self) {
-        for window in self.0.drain(..).filter_map(|values| values.upgrade()) {
+        self.api.clear();
+        self.entries.clear();
+        for window in self
+            .registers
+            .drain(..)
+            .filter_map(|values| values.upgrade())
+        {
             window.borrow_mut().clear();
         }
     }
@@ -59,6 +130,13 @@ impl Lua {
         let Some(base) = caller.registered_call_base(owner) else {
             return;
         };
+        if let Some(window) = &mut caller.retired_window
+            && !window.values.borrow().is_empty()
+        {
+            // A shorter return only covers part of the caller's old stack.
+            window.record_return(base, registers);
+            return;
+        }
         let values = registers.iter().map(|slot| slot.borrow().clone()).collect();
         let windows = &mut self.peer.as_mut().unwrap().windows;
         caller.retired_window = Some(windows.save(base, values));

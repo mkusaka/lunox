@@ -325,7 +325,7 @@ impl DebugState {
         self.set_lexical_name(name.map(|(n, k)| (n.as_bytes(), k)));
     }
 
-    fn set_lexical_name(&mut self, name: Option<(&[u8], &'static str)>) {
+    pub(super) fn set_lexical_name(&mut self, name: Option<(&[u8], &'static str)>) {
         if let Some(site) = self.sites.last_mut() {
             site.name = name.map(|(n, k)| (frame_name(self.stack.last(), n), k));
         }
@@ -746,6 +746,21 @@ impl Lua {
         } else {
             None
         };
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        let (inactive_start, mut inactive) = if fixed_arguments
+            && self.debug_state.hook_token > 0
+            && self.debug_state.locals.len() == 1
+            && let Some(Value::Function(function)) = self.debug_state.stack.last()
+            && let Some(peer) = &mut self.peer
+        {
+            peer.windows.take_api(
+                self.threads.current,
+                *function,
+                register_top.unwrap_or_default(),
+            )
+        } else {
+            (0, vec![])
+        };
         // A failed hook can leave its own frame above this one.
         let owner = self.debug_state.locals.len().wrapping_sub(1);
         let Some(frame) = self.debug_state.locals.last_mut() else {
@@ -796,7 +811,17 @@ impl Lua {
             let limit = hook_top(slots.len(), top, values.len(), fixed_arguments);
             for i in slots.len()..limit {
                 let value = if fixed_arguments {
-                    at(values, i)
+                    let value = at(values, i);
+                    #[cfg(all(feature = "c-host", target_os = "linux"))]
+                    let value = if i < values.len() {
+                        value
+                    } else {
+                        i.checked_sub(inactive_start)
+                            .and_then(|i| inactive.get_mut(i))
+                            .map(|value| std::mem::replace(value, Value::Nil))
+                            .unwrap_or(value)
+                    };
+                    value
                 } else {
                     registers
                         .as_ref()
@@ -817,7 +842,10 @@ impl Lua {
         frame.root_for_hook(&mut self.roots);
         // A coroutine call hook precedes construction of its register frame.
         // Trailing varargs are not part of the fixed parameter transfer.
-        if !returning && values.len() > count {
+        if !returning
+            && values.len() > count
+            && !(fixed_arguments && self.debug_state.hook_token > 0)
+        {
             self.roots.values(&values[count..]);
         }
         // Call hooks can inspect the entry line. Restore the original
@@ -967,7 +995,8 @@ impl Lua {
         &mut self,
         f: Value,
         mut args: Values,
-        caller: super::gc::Mark,
+        mut caller: super::gc::Mark,
+        operands: super::gc::Mark,
     ) -> Result<Values> {
         let (f, redirects) =
             if !matches!(f, Value::Function(_) | Value::Native(_)) && self.tail_keeps_caller(&f) {
@@ -975,12 +1004,19 @@ impl Lua {
             } else {
                 (f, 0)
             };
-        let exposed = self.transfer_values("call", &mut args)?;
-        if self.debug_state.return_slots()
-            && let Value::Native(name) = f
-        {
-            self.native_prefix(name, &args);
+        // The next operation publishes all fixed-call slots before a
+        // guest checkpoint. The original operand snapshot would keep
+        // userdata alive after the C hook overwrites its argument cell.
+        let editable = self.debug_state.hook_token > 0
+            && !self.debug_state.busy
+            && self.debug_state.mask.contains(&b'c')
+            && matches!(f, Value::Function(id)
+                if self.byte_functions.get(&id).is_some_and(|f| f.proto.flags & 3 == 0));
+        if editable {
+            self.roots.restore(operands);
+            caller = operands;
         }
+        let exposed = self.entry_hook(&f, &mut args)?;
         // The string arithmetic library leaves the original arguments
         // below its result. UNM consumes only the second conversion.
         if !self.debug_state.busy
@@ -1000,6 +1036,17 @@ impl Lua {
             }
         }
         self.dispatch(f, args, !exposed, redirects, caller)
+    }
+
+    // Run the call hook. Reports whether the hook saw the arguments.
+    pub(super) fn entry_hook(&mut self, f: &Value, args: &mut Values) -> Result<bool> {
+        let exposed = self.transfer_values("call", args)?;
+        if self.debug_state.return_slots()
+            && let Value::Native(name) = f
+        {
+            self.native_prefix(name, args);
+        }
+        Ok(exposed)
     }
 
     // Push the row of a called function.
@@ -1039,6 +1086,7 @@ impl Lua {
         name: Option<(&[u8], &'static str)>,
         retain_failure: bool,
         caller: super::gc::Mark,
+        operands: super::gc::Mark,
     ) -> Result<Values> {
         if self.test_heap.is_some()
             && matches!(f, Value::Function(_))
@@ -1049,7 +1097,7 @@ impl Lua {
         self.enter_function(f.clone())?;
         self.debug_state.set_lexical_name(name);
         let entry = if self.debug_state.hook_enabled {
-            self.hooked_entry(f, args, caller)
+            self.hooked_entry(f, args, caller, operands)
         } else {
             // Without entry hooks the rooted inputs have not changed.
             match f {
@@ -1057,8 +1105,14 @@ impl Lua {
                 _ => self.dispatch(f, args, true, 0, caller),
             }
         };
-        // A native can enable return hooks during the call.
-        let result = entry.and_then(|mut v| {
+        let result = self.return_hook(entry);
+        self.leave_debug_call(result, retain_failure)
+    }
+
+    // A native can enable return hooks during the call.
+    #[inline(always)]
+    pub(super) fn return_hook(&mut self, entry: Result<Values>) -> Result<Values> {
+        entry.and_then(|mut v| {
             if !self.debug_state.native_yield && self.debug_state.hook_enabled {
                 // Native return values become editable hook cells before
                 // any guest code runs. A second snapshot would keep values
@@ -1069,7 +1123,16 @@ impl Lua {
                 self.transfer_hook("return", &mut v)?;
             }
             Ok(v)
-        });
+        })
+    }
+
+    // Release the row of a called function.
+    #[inline(always)]
+    pub(super) fn leave_debug_call(
+        &mut self,
+        result: Result<Values>,
+        retain_failure: bool,
+    ) -> Result<Values> {
         if let Some(raw) = self.debug_state.argument_bytes.take()
             && let Err(message) = &result
             && self.pending_error.is_none()

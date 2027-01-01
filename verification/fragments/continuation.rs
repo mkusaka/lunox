@@ -223,17 +223,14 @@ impl Frame {
         // END RUST
     }
 
-    pub(super) fn accept(&mut self, results: Values) -> (out: Result<()>)
-        requires can_accept(*old(self),results@),
-        ensures delivered(*old(self),*final(self),results@,out),
-    {
-        // START RUST
-        match self.suspension.take_destination()? {
-            Destination::Results(start, count) => self.store_owned(start, count, results),
-            dest => self.complete(dest, at(&results, 0)),
-        }
-        // END RUST
-    }
+}
+
+fn complete(r: &mut Frame, dest: Destination, value: Value) -> (out: Result<()>)
+    requires fits(*old(r), dest, seq![value]),
+    ensures out.is_ok(), state(*final(r)) == result(*old(r), dest, seq![value]),
+        final(r).code@ == old(r).code@, final(r).suspension == old(r).suspension,
+{
+    r.complete(dest, value)
 }
 
 impl Frame {
@@ -281,8 +278,8 @@ fn named(r:&mut Frame,f:Value,args:Values,name:&'static str,d:Destination,
         final(r).code@ == old(r).code@,
 {
     let issued = r.evaluate(Operation::Call(f,args,name),d).unwrap().unwrap();
-    r.accept(values).unwrap();
-    let rejected = r.accept(second);
+    accept_return(r, values).unwrap();
+    let rejected = accept_return(r, second);
     assert(rejected.is_err());
     issued
 }
@@ -308,7 +305,7 @@ fn arithmetic(r:&mut Frame,hook:Values,f:Value,args:Values,name:&'static str,
     let suffix = fetch_arithmetic(&r.code,&mut r.pc).unwrap();
     let step = r.suspension.pause_hook(Pause::Arithmetic(suffix,target));
     assert(step is HookYield);
-    r.accept(hook).unwrap();
+    accept_return(r, hook).unwrap();
     let pause = r.suspension.paused_hook.take().unwrap();
     assert(pause is Arithmetic);
     let slot = match pause {
@@ -354,7 +351,7 @@ fn instruction_hook(r:&mut Frame,values:Values) -> (word:Instruction)
 {
     let step = r.suspension.pause_hook(Pause::Instruction);
     assert(step is HookYield);
-    r.accept(values).unwrap();
+    accept_return(r, values).unwrap();
     assert(r.suspension.paused_hook is Some);
     let point = r.suspension.paused_hook.take().unwrap();
     assert(point is Instruction);
@@ -471,7 +468,7 @@ fn resume_call(node:&Node,start:usize,r:&mut Frame,values:Values)
     assert(paired(c,i+1));
     assert(linked(c,i+1));
     assert(can_accept(*r,values@));
-    r.accept(values).unwrap();
+    accept_return(r, values).unwrap();
     if let Some(end)=r.top {
         assert(output(c[i]).is_some());
         let (consumer,_)=top_flow(Instruction(node.code[r.pc])).unwrap();

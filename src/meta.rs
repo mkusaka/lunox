@@ -75,11 +75,16 @@ impl NativeCallbackSlots {
             return vm.invoke_named_with_transfer(method, arguments, name, false);
         }
         let outcome = vm.invoke_named_with_transfer(method, arguments, name, true);
-        let (_, _, cells) = self.live.as_ref().unwrap();
-        for (value, (_, cell)) in args.iter_mut().zip(cells.iter()) {
-            *value = cell.borrow().clone();
-        }
+        self.read(args);
         outcome
+    }
+
+    pub(super) fn read(&self, args: &mut [Value]) {
+        if let Some((_, _, cells)) = &self.live {
+            for (value, (_, cell)) in args.iter_mut().zip(cells.iter()) {
+                *value = cell.borrow().clone();
+            }
+        }
     }
 
     pub(super) fn expose(&mut self, vm: &mut Lua, args: &[Value]) {

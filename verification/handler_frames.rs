@@ -666,7 +666,7 @@ verus! {
 // END heap_boundary_close_restore
 
 // BEGIN heap_boundary_thread_seed
-// let caller = self.threads.enter(id, self.depth, &mut self.debug_state);
+// let caller = self.threads.enter(id, call_depth, &mut self.debug_state);
 // let mark = self.roots.mark();
 // self.roots.value(&Value::Thread(id));
 // self.activate_stack(&mut stack);
@@ -755,6 +755,8 @@ verus! {
 //         Ok((values, true))
 //     }
 //     Ok(Stop::Return(values)) => Ok((values, false)),
+//     // The run loop performs every resume before it returns.
+//     Ok(Stop::Resume(_)) => Err((bytes("missing coroutine frame"), Failure::Runtime)),
 //     Err(msg) => {
 //         let memory_error = self.pending_error.is_none() && msg == "not enough memory";
 //         let error = self.take_protected_error(&msg);
@@ -1123,7 +1125,11 @@ verus! {
 //     if charged && super::native_call_full(self.native_depth, self.sync_dispatches) {
 //         return Err("C stack overflow".into());
 //     }
-//     enter_pairs(stack, &mut self.native_depth, PairsSlots(bindings, charged));
+//     enter_pairs(
+//         stack,
+//         &mut self.native_depth,
+//         PairsSlots(bindings, charged, None),
+//     );
 //     action = if let Some(method) = method {
 //         ByteExit::TailCall(method, vec![value])
 //     } else {
@@ -1214,7 +1220,15 @@ verus! {
 //     let _pairs = match leave_frame(stack, &mut self.native_depth, native_floor)
 //     {
 //         Some(Activation::Pairs(row)) => {
-//             values.resize(4, Value::Nil);
+//             if let Some(IteratorLookup { mark, prefix }) = row.2 {
+//                 let index = row.0.last().unwrap().1.borrow().clone();
+//                 let frame = self.debug_state.locals.last_mut().unwrap();
+//                 Rc::make_mut(&mut frame.bindings).truncate(prefix);
+//                 values = self.iterator_result(index, super::at(&values, 0));
+//                 self.roots.restore(mark);
+//             } else {
+//                 values.resize(4, Value::Nil);
+//             }
 //             Some(row)
 //         }
 //         Some(Activation::Protected(_, base)) => {

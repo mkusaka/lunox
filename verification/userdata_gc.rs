@@ -1397,7 +1397,10 @@ verus! {
 // END userdata_retire
 
 // BEGIN userdata_delivery
+// fn host_dispose_swept(&mut self) -> Result<()> {
+//     let peer = self.peer.as_mut().ok_or("no host")?;
 //     for handle in peer.disposed.drain(..) {
+//         peer.patterns.remove(&handle);
 //         #[cfg(target_os = "linux")]
 //         peer.files.remove(&handle);
 //         #[cfg(target_os = "linux")]
@@ -1405,6 +1408,7 @@ verus! {
 //         peer.streams.remove(&handle);
 //         send(Reply::Dispose, handle, &[])?;
 //     }
+//     Ok(())
 // }
 // END userdata_delivery
 
@@ -1613,7 +1617,8 @@ verus! {
 // END client_string_push
 
 // BEGIN client_string_export
-// int ordinary = status == LX_DONE && string_id(value).kind==STRING_COPY && !strcmp(op,"tostring");
+// int ordinary = status == LX_DONE && string_id(value).kind==STRING_COPY &&
+//     (!strcmp(op,"tostring") || !strcmp(op,"parsersource"));
 // /* An empty payload either reuses the published ID or installs
 //  * the first ordinary empty string, which has a real header. */
 // if (ordinary && !n && *copy_slot(L,value)) {
@@ -1634,7 +1639,7 @@ verus! {
 //         if (status == LX_OUTPUT) continue;
 //         if (ordinary) {
 //             /* Finish draining the failed export before collecting.
-//              * The stack slot still owns the converted string. */
+//              * The stack slot or load scope still owns the string. */
 //             request(L,"forgetstring",value,0,NULL,0);
 //             if (!retried) {
 //                 retried=1;
@@ -1989,6 +1994,9 @@ verus! {
 //     if op == "loadtop" {
 //         // lua_load catches every error up to "loadend".
 //         self.debug_state.add_guards(1);
+//         if let Some(peer) = &mut self.peer {
+//             peer.load_sources.push(None);
+//         }
 //     }
 //     n = s.top();
 // }
@@ -2058,6 +2066,7 @@ verus! {
 //     jmp_buf scope;
 //     jmp_buf *previous=L->handler;
 //     char *volatile bytes=NULL;
+//     void *volatile lexer_buffer=NULL;
 //     FixedInput *volatile parts=NULL;
 //     FunctionAddress *volatile pending=NULL;
 //     volatile size_t capacity=0;
@@ -2072,7 +2081,7 @@ verus! {
 //         int fixed=0, text=0;
 //         /* Lua publishes a parser anchor before entering the first reader.
 //          * Its table allocation can fail even for a contiguous input. */
-//         identity(L,R("parseranchor",0,0),LUA_TTABLE);
+//         ObjectAddress *anchor=(ObjectAddress *)identity(L,R("parseranchor",0,0),LUA_TTABLE);
 // END client_load_enter
 
 // BEGIN client_load_finish

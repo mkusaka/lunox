@@ -389,6 +389,7 @@ fn root_fields(lua: &Lua) {
         depth: _,
         native_depth: _,
         sync_dispatches: _,
+        close_dispatch_floor: _,
         library_dispatches: _,
         protected_library_depth: _,
         library_heap_active: _,
@@ -2549,7 +2550,7 @@ mod tests {
         let id = vm.alloc();
         let value = Value::Table(id);
         vm.threads
-            .retain_closers(vec![super::Slot::new(value.into())]);
+            .retain_closers(vec![super::Slot::new(value.into())], false);
         vm.mark_live(true);
         assert!(!vm.collector.work.contains(&Object::Table(id)));
     }

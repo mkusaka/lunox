@@ -231,4 +231,33 @@ local function collect_inactive()
     assert(matrix_reset(co) == 2)
 end
 collect_inactive()
+
+-- The shorter returned call leaves a gap below an older temporary.
+local function prepare_window()
+    local a,b,c,d,e,f
+    local saved = "earlier window"
+end
+local function short_window()
+    return 7
+end
+local function fail_window()
+    if true then return 1 // 0 end
+    local a,b,c,d,e,f,g,h
+    return a
+end
+local function loader_window()
+    prepare_window()
+    short_window()
+    local result = fail_window()
+    return result
+end
+package.searchers = {function() return loader_window end}
+local failed = coroutine.create(function()
+    local result = require('return-windows')
+    return result
+end)
+assert(matrix_resume(failed) == 2)
+local name, value = debug.getlocal(failed, 0, 7)
+assert(name == '(temporary)' and value == 'earlier window')
+assert(matrix_reset(failed) == 2)
 print('loader matrix ok', cases)

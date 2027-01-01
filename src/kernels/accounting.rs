@@ -6,6 +6,57 @@ use crate::kernels::protected::{charged_boundary, repay_native};
 #[cfg(not(verus_keep_ghost))]
 use crate::vm::coroutine::Activation;
 
+// A protected call or a resumed child counts its caller's pending
+// dispatches as native depth. Its own unwind floor starts fresh.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub(crate) struct DispatchDepth {
+    pub(crate) depth: usize,
+    pub(crate) pending: usize,
+    pub(crate) close_floor: usize,
+}
+
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(saved =>
+    requires *old(depth) + *old(pending) <= usize::MAX,
+    ensures
+        saved.depth == *old(depth), saved.pending == *old(pending),
+        saved.close_floor == *old(close_floor),
+        *final(depth) == *old(depth) + *old(pending),
+        *final(pending) == 0, *final(close_floor) == 0,
+))]
+pub(crate) fn enter_dispatch_depth(
+    depth: &mut usize,
+    pending: &mut usize,
+    close_floor: &mut usize,
+) -> DispatchDepth {
+    let saved = DispatchDepth {
+        depth: *depth,
+        pending: *pending,
+        close_floor: *close_floor,
+    };
+    *depth += saved.pending;
+    *pending = 0;
+    *close_floor = 0;
+    saved
+}
+
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    ensures
+        *final(depth) == saved.depth, *final(pending) == saved.pending,
+        *final(close_floor) == saved.close_floor,
+))]
+pub(crate) fn leave_dispatch_depth(
+    depth: &mut usize,
+    pending: &mut usize,
+    close_floor: &mut usize,
+    saved: DispatchDepth,
+) {
+    *depth = saved.depth;
+    *pending = saved.pending;
+    *close_floor = saved.close_floor;
+}
+
 // A metamethod or generic iterator call takes a native level and leaves the
 // charge on the calling frame.
 #[inline]
@@ -37,6 +88,53 @@ pub(crate) fn repay_call(depth: &mut usize, floor: usize, charged: &mut bool) {
 ))]
 pub(crate) fn repay_boundary(depth: &mut usize, floor: usize, index: usize, base: Option<usize>) {
     repay_native(depth, floor, charged_boundary(index, base));
+}
+
+// Retain dispatches at or below the nearest protection when a synchronous
+// library callback must close its failed frames before returning to it.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires substitutions(entries@) <= sync,
+    ensures match out {
+        Some((index, floor)) =>
+            boundary(entries@, entries@.len()) == Some((index, entries@[index as int]->Protected_1))
+            && index < entries.len() && entries@[index as int] is Protected
+            && floor == sync - substitutions(entries@.skip(index as int + 1)),
+        None => boundary(entries@, entries@.len()).is_none(),
+    },
+))]
+pub(crate) fn protected_dispatch_floor(
+    entries: &[Activation],
+    sync: usize,
+) -> Option<(usize, usize)> {
+    let mut i = entries.len();
+    let mut floor = sync;
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(entries@.take(i as int) =~= entries@); }
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= entries.len(), substitutions(entries@) <= sync,
+            boundary(entries@, i as nat) == boundary(entries@, entries@.len()),
+            floor as int == sync as int - substitutions(entries@) as int + substitutions(entries@.take(i as int)) as int,
+        decreases i,
+    ))]
+    while i != 0 {
+        i -= 1;
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            region_step(entries@, i as int);
+            assert(floor as int == sync as int - substitutions(entries@) as int
+                + substitutions(entries@.take(i as int + 1)) as int);
+        }
+        match &entries[i] {
+            Activation::Protected(_, _) => {
+                #[cfg(verus_keep_ghost)]
+                proof! { substitutions_split(entries@, i as int + 1); }
+                return Some((i, floor));
+            }
+            Activation::Substitution(frame) if frame.charged => floor -= 1,
+            _ => {}
+        }
+    }
+    None
 }
 
 // An error reached a protected call. Give back every level that the frames
