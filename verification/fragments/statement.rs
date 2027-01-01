@@ -2232,7 +2232,8 @@ pub(crate) open spec fn empty_block(b: Block) -> bool { b@.len() == 0 }
 
 pub(super) proof fn empty_do(st:Stmt,g:Scope,x:Ctx,s:Store)
     requires st is Do, empty_block(st->Do_0),
-    ensures stmt_step(st,g,x,s)==Some((g,Outcome::Normal,s)),
+    ensures block_run(st->Do_0,g,x,s)==Some((Outcome::Normal,s)),
+        stmt_step(st,g,x,s)==Some((g,Outcome::Normal,s)),
 {
     assert(s.locals.take(s.locals.len() as int) =~= s.locals);
 }
