@@ -91,6 +91,7 @@ union of the baseline and the separately profiled fixture comparisons.
 | `llex.c` | 305/310 → 308/310 | 235/243 → 241/243 | Lexical element and line-count limits | Trailing backslash at EOF, fixed |
 | `lparser.c` | 1064/1070 → 1066/1070 | 434/468 → 450/468 | Invariants, emergency GC, build configuration, constructor size and loop span | Loop span diagnostic, reported to lowering lane |
 | `lcode.c` | 754/788 → 787/788 | 373/424 → 401/424 | Jump span, allocation failure, compiler graph invariants | None in passing comparisons |
+| `lundump.c` | 196/219 → 203/219 | 76/115 → 99/115 | C-only fixed buffers and allocation/color invariants | None |
 
 `llex-coverage.lua` compares the EOF errors inside `load` in both source
 and binary runs. `load('return "' .. string.char(92), '=lexer')` reported
@@ -148,6 +149,20 @@ calling its 131072 dead-branch call sites. The remaining code counters:
   Constructor field stores pass the already materialized table register.
 - 1599: compiler arc at the inlined commutative dispatch; `+` and `*`
   both exercise this function, with and without commutation.
+
+`lundump-coverage.lua` compares rejected headers and fields without running
+malformed bytecode, then loads a valid chunk through a split reader. A full
+collection at the reader boundary exercises both string and prototype
+barriers; the children and parent reuse a long source label. The remaining
+loader counters:
+
+- 76–81, 169–172, 190–192, 286–288, 298–300, 332–333: fixed buffers
+  require mode `B` at the C API; the script-level `getMode` forbids it.
+- 176, 256: the target of each barrier is a freshly allocated white
+  object, with no intervening collection before assignment.
+- 414: the closure is new and no normal GC step runs between anchoring it
+  and installing its new prototype. An emergency collection on allocation
+  refusal is outside this comparison.
 
 ## Full baseline
 
