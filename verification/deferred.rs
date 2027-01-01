@@ -1662,6 +1662,8 @@ verus! {
     //     } else {
     //         r.read(b)?
     //     };
+    //     #[cfg(verus_keep_ghost)]
+    //     proof_decl! { let ghost receiver = base; }
     //     let found = match name {
     //         Opcode::Gettable => vm.lookup_op(base, r.read(c)?),
     //         Opcode::Geti => vm.lookup_op(base, Value::Int(c as i64)),
@@ -1684,6 +1686,15 @@ verus! {
     //     };
     //     #[cfg(verus_keep_ghost)]
     //     proof! {
+    //         let reads_upvalue = name == Opcode::Gettabup;
+    //         let log = if reads_upvalue { old(vm).log@.push(Ev::ReadUp(b)) } else { old(vm).log@ };
+    //         let blame = if reads_upvalue { Blame::Upvalue(b) } else { Blame::Register(b) };
+    //         let event = index_key(mid, name, ins, receiver)->0;
+    //         let replies = index_answers(*old(vm));
+    //         assert(index_request(replies, mid, event, found));
+    //         assert(lookup_selected(replies, *vm, mid, *r, log, event, Destination::Register(a), blame, out)) by {
+    //             assert(selected(log.push(event), found, *vm, mid, *r, Destination::Register(a), None, Some(blame), out));
+    //         }
     //         if name == Opcode::SelfOp {
     //             assert(witness(mid));
     //             assert(self_call(*old(vm), *vm, *old(r), mid, *r, ins,
@@ -1697,35 +1708,80 @@ verus! {
     // BEGIN LOOKUP CHAIN
     // pub(super) fn lookup_chain(
     //     &self,
-    //     mut base: Value,
+    //     base: Value,
     //     probe: impl Fn(usize) -> Option<Value>,
     //     key: impl FnOnce() -> Value,
     // ) -> Result<Operation> {
-    //     for _ in 0..2000 {
-    //         if let Value::Table(id) = base
-    //             && let Some(raw) = probe(id)
-    //         {
-    //             return Ok(Operation::Ready(raw));
+    //     lookup_chain(self, base, probe, key)
+    // }
+    // END LOOKUP CHAIN
+
+    // BEGIN LOOKUP ERRORS
+    // pub(crate) fn index_error(&self, base: &Value) -> String {
+    //     index_error(base)
+    // }
+    //
+    // pub(crate) fn index_chain_error(&self) -> String {
+    //     "'__index' chain too long; possible loop".into()
+    // }
+    // END LOOKUP ERRORS
+
+    // BEGIN LOOKUP WALK
+    // pub(crate) fn lookup_chain(
+    //     vm: &Lua,
+    //     root: Value,
+    //     probe: impl Fn(usize) -> Option<Value>,
+    //     key: impl FnOnce() -> Value,
+    //     #[cfg(verus_keep_ghost)] key_view: Ghost<Value>,
+    // ) -> Result<Operation> {
+    //     let mut base = root;
+    //     let mut hop = 0;
+    //     macro_rules! found {
+    //         ($reply:expr) => {{
+    //             let out = $reply;
+    //             #[cfg(verus_keep_ghost)]
+    //             proof! { lookup_exit(index_answers(*vm), root, base, key_view@, hop as nat, out); }
+    //             return out;
+    //         }};
+    //     }
+    //     #[cfg_attr(verus_keep_ghost, verus_spec(
+    //         invariant 0 <= hop <= 2000,
+    //             forall |id: usize| probe.requires((id,)),
+    //             forall |id: usize, v: Option<Value>| #[trigger] probe.ensures((id,), v) ==> v == index_raw(index_answers(*vm), id, key_view@),
+    //             key.requires(()), forall |k: Value| #[trigger] key.ensures((), k) ==> k == key_view@,
+    //             index_reached(index_answers(*vm), root, key_view@, hop as nat) == Some(base),
+    //         decreases 2000 - hop,
+    //     ))]
+    //     while hop < 2000 {
+    //         let raw = match base {
+    //             Value::Table(id) => probe(id),
+    //             _ => None,
+    //         };
+    //         if let Some(raw) = raw {
+    //             found!(Ok(Operation::Ready(raw)));
     //         }
-    //         match self.metamethod(&base, "__index") {
-    //             None if matches!(base, Value::Table(_)) => return Ok(Operation::Ready(Value::Nil)),
-    //             None => return Err(index_error(&base)),
+    //         match vm.metamethod(&base, "__index") {
+    //             None if matches!(base, Value::Table(_)) => found!(Ok(Operation::Ready(Value::Nil))),
+    //             None => found!(Err(vm.index_error(&base))),
     //             Some(f @ (Value::Function(_) | Value::Native(_))) => {
-    //                 return Ok(Operation::Call(f, vec![base, key()], "index"));
+    //                 found!(Ok(Operation::Call(f, vec![base, key()], "index")));
     //             }
     //             Some(other) => base = other,
     //         }
+    //         hop += 1;
     //     }
     //     // Each redirect ends with a raw lookup. The final one can
     //     // still hit, but cannot start another metamethod dispatch.
-    //     if let Value::Table(id) = base
-    //         && let Some(raw) = probe(id)
-    //     {
-    //         return Ok(Operation::Ready(raw));
+    //     let raw = match base {
+    //         Value::Table(id) => probe(id),
+    //         _ => None,
+    //     };
+    //     if let Some(raw) = raw {
+    //         found!(Ok(Operation::Ready(raw)));
     //     }
-    //     Err("'__index' chain too long; possible loop".into())
+    //     found!(Err(vm.index_chain_error()));
     // }
-    // END LOOKUP CHAIN
+    // END LOOKUP WALK
 
     // BEGIN ASSIGN
     // pub(crate) fn assign_op(&mut self, base: Value, key: Value, value: Value) -> Result<Operation> {
@@ -1752,76 +1808,91 @@ verus! {
     // BEGIN ASSIGN SLOT
     // fn assign_slot(
     //     &mut self,
-    //     mut base: Value,
+    //     base: Value,
     //     slot: Slot,
     //     number: Option<f64>,
     //     value: Value,
     // ) -> Result<Operation> {
-    //     for _ in 0..2000 {
-    //         if let Value::Table(id) = base
-    //             && slot
-    //                 .as_ref()
-    //                 .is_ok_and(|key| self.tables[id].contains_key(key))
-    //         {
-    //             self.set(id, slot?, value);
-    //             return Ok(Operation::Ready(Value::Nil));
+    //     assign_chain(self, base, (slot, number), value)
+    // }
+    //
+    // pub(crate) fn assignment_existing(&self, id: usize, key: &AssignmentKey) -> bool {
+    //     key.0
+    //         .as_ref()
+    //         .is_ok_and(|key| self.tables[id].contains_key(key))
+    // }
+    //
+    // pub(crate) fn assignment_method(&self, base: &Value) -> (Option<usize>, Option<Value>) {
+    //     // Keep the same raw metatable for the negative-cache update.
+    //     let metatable = self.raw_metatable(base);
+    //     let handler = metatable.and_then(|mt| {
+    //         let table = &self.tables[mt];
+    //         if table.newindex_unknown {
+    //             table.get_name(b"__newindex")
+    //         } else {
+    //             None
     //         }
-    //         // An absent handler stays absent until a mutation invalidates
-    //         // the cache. Keep the same raw metatable for the cache update.
-    //         let metatable = self.raw_metatable(&base);
-    //         let handler = metatable.and_then(|mt| {
-    //             let table = &self.tables[mt];
-    //             if table.newindex_unknown {
-    //                 table.get_name(b"__newindex")
-    //             } else {
-    //                 None
-    //             }
-    //         });
-    //         match handler {
-    //             None => {
-    //                 let Value::Table(id) = base else {
-    //                     return Err(index_error(&base));
-    //                 };
-    //                 let mut cached = true;
-    //                 if let Some(mt) = metatable {
-    //                     cached = !self.tables[mt].newindex_unknown;
-    //                     self.tables[mt].newindex_unknown = false;
-    //                 }
-    //                 let key = slot?;
-    //                 // A slow assignment invalidates the target's own
-    //                 // cache. New sparse fields also invalidate in insert.
-    //                 let invalidate = !cached
-    //                     || (matches!(key, Key::Bytes(_)) && value != Value::Nil)
-    //                     || !self.tables[id].fast_vacancy(&key, value == Value::Nil);
-    //                 self.checked_set(id, key, value)?;
-    //                 self.tables[id].newindex_unknown |= invalidate;
-    //                 return Ok(Operation::Ready(Value::Nil));
-    //             }
-    //             Some(f @ (Value::Function(_) | Value::Native(_))) => {
-    //                 let key = callback_key(&slot, number);
-    //                 return Ok(Operation::Call(f, vec![base, key, value], "newindex"));
-    //             }
-    //             Some(other) => base = other,
-    //         }
+    //     });
+    //     (metatable, handler)
+    // }
+    //
+    // pub(crate) fn assignment_overwrite(
+    //     &mut self,
+    //     id: usize,
+    //     key: AssignmentKey,
+    //     value: Value,
+    // ) -> Result<()> {
+    //     self.set(id, key.0?, value);
+    //     Ok(())
+    // }
+    //
+    // pub(crate) fn assignment_missing(
+    //     &mut self,
+    //     id: usize,
+    //     meta: Option<usize>,
+    //     key: AssignmentKey,
+    //     value: Value,
+    // ) -> Result<()> {
+    //     let mut cached = true;
+    //     if let Some(mt) = meta {
+    //         cached = !self.tables[mt].newindex_unknown;
+    //         self.tables[mt].newindex_unknown = false;
     //     }
-    //     // The last redirect may complete a fast write, but it must
-    //     // neither invoke another handler nor grow the guest table.
-    //     if let (Value::Table(id), Ok(key)) = (base, slot) {
-    //         if self.tables[id].contains_key(&key) {
-    //             self.set(id, key, value);
-    //             return Ok(Operation::Ready(Value::Nil));
-    //         }
-    //         if self
-    //             .metatables
+    //     let key = key.0?;
+    //     // Slow assignment invalidates the target cache; insert also
+    //     // invalidates when it adds sparse fields.
+    //     let invalidate = !cached
+    //         || (matches!(key, Key::Bytes(_)) && value != Value::Nil)
+    //         || !self.tables[id].fast_vacancy(&key, value == Value::Nil);
+    //     self.checked_set(id, key, value)?;
+    //     self.tables[id].newindex_unknown |= invalidate;
+    //     Ok(())
+    // }
+    //
+    // pub(crate) fn assignment_vacancy(&self, id: usize, key: &AssignmentKey, value: &Value) -> bool {
+    //     key.0.as_ref().is_ok_and(|key| {
+    //         self.metatables
     //             .get(&id)
     //             .is_none_or(|&mt| !self.tables[mt].newindex_unknown)
-    //             && self.tables[id].fast_vacancy(&key, value == Value::Nil)
-    //         {
-    //             self.checked_set(id, key, value)?;
-    //             return Ok(Operation::Ready(Value::Nil));
-    //         }
-    //     }
-    //     Err("'__newindex' chain too long; possible loop".into())
+    //             && self.tables[id].fast_vacancy(key, *value == Value::Nil)
+    //     })
+    // }
+    //
+    // pub(crate) fn assignment_fast_insert(
+    //     &mut self,
+    //     id: usize,
+    //     key: AssignmentKey,
+    //     value: Value,
+    // ) -> Result<()> {
+    //     self.checked_set(id, key.0?, value)
+    // }
+    //
+    // pub(crate) fn assignment_callback_key(&self, key: &AssignmentKey) -> Value {
+    //     callback_key(&key.0, key.1)
+    // }
+    //
+    // pub(crate) fn assignment_chain_error(&self) -> String {
+    //     "'__newindex' chain too long; possible loop".into()
     // }
     // END ASSIGN SLOT
 
@@ -2767,14 +2838,11 @@ verus! {
     // }
     //
     // fn iterator_result(&mut self, index: Value, value: Value) -> Values {
-    //     if value != Value::Nil {
-    //         return vec![index, value];
-    //     }
-    //     // A nil return leaves the (possibly edited) index before it.
-    //     if self.debug_state.return_slots() {
+    //     let (results, temporary) = iterator_results(index, value, self.debug_state.return_slots());
+    //     if let Some(index) = temporary {
     //         self.debug_state.retain_native(std::iter::once(index));
     //     }
-    //     vec![Value::Nil]
+    //     results
     // }
     // END LUA IPAIRSAUX
 

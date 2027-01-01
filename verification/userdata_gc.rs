@@ -1995,7 +1995,7 @@ verus! {
 //         // lua_load catches every error up to "loadend".
 //         self.debug_state.add_guards(1);
 //         if let Some(peer) = &mut self.peer {
-//             peer.load_sources.push(None);
+//             peer.loads.push(LoadScope::default());
 //         }
 //     }
 //     n = s.top();
@@ -2066,7 +2066,7 @@ verus! {
 //     jmp_buf scope;
 //     jmp_buf *previous=L->handler;
 //     char *volatile bytes=NULL;
-//     void *volatile lexer_buffer=NULL;
+//     volatile Capacity lexer={0};
 //     FixedInput *volatile parts=NULL;
 //     FunctionAddress *volatile pending=NULL;
 //     volatile size_t capacity=0;

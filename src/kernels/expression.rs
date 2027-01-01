@@ -44,21 +44,25 @@ pub(crate) fn unparen(expr: &Expr) -> &Expr {
 // without any jump. Only then is the latter still a literal key or
 // a reusable local. A short circuit to the left needs a register.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    ensures stands_for(*out, *expr), within(*out, *expr),
+    ensures stands_for(*out, *expr), within(*out, *expr), !(*out is Paren),
         !(bare(*expr) is Binary || bare(*expr) is Chain) ==> *out == bare(*expr),
+        negation_tail(*out) ==> negation_tail(*expr),
+        bare(*expr) is Binary && known(bare(*expr)->Binary_0@) ==> *out==bare(*expr),
     decreases expr, 1int,
 ))]
 pub(crate) fn fallthrough_operand(expr: &Expr) -> &Expr {
     let key = unparen(expr);
     #[cfg(verus_keep_ghost)]
-    proof! { stands_bare(*expr); }
+    proof! { stands_bare(*expr); negation_at_bare(*expr); not_paren_bare(*expr); words(); }
     match key {
         Expr::Binary(op, lhs, rhs, _) if *op == "and" || *op == "or" => {
-            if key_falls_through(*op == "and", key_truth(lhs)) {
+            let truth = key_truth(lhs);
+            if key_falls_through(*op == "and", truth) {
                 let out = fallthrough_operand(rhs);
                 #[cfg(verus_keep_ghost)]
                 proof! {
                     stands_right(*key, op@ == "and"@);
+                    assert(truth == Some(op@ == "and"@));
                     stands_trans(*out, **rhs, *key);
                     stands_trans(*out, *key, *expr);
                 }
@@ -76,7 +80,7 @@ pub(crate) fn fallthrough_operand(expr: &Expr) -> &Expr {
                     i <= steps.len(), *key is Chain, **first == *key->Chain_0, *steps == key->Chain_1,
                     reached(*key, **first, steps@.take(i as int), *lhs),
                     decreases_to!(*key => *lhs), within(*key, *expr), *key == bare(*expr),
-                    stands_for(*key, *expr),
+                    stands_for(*key, *expr), negation_tail(*key)==negation_tail(*expr),
                 decreases steps.len() - i,
             ))]
             while i < steps.len() {
@@ -221,8 +225,10 @@ pub(crate) fn load(g: &mut Generator<'_>, dest: usize, value: Constant) -> Resul
     requires sane(old(g)@), old(g)@.top <= *old(next) || reads_local(*expr, old(g)@.scope),
     ensures out.is_ok() ==> grows(old(g)@, final(g)@)
         && placed(old(g)@, final(g)@, *expr, out.unwrap() as int, *old(next) as int, *final(next) as int)
-        && (table_lowering::fixed_table(*expr) ==> out.unwrap()==*old(next) && *final(next)==*old(next)+1
-            && table_lowering::placed_table(old(g)@,final(g)@,*expr,*old(next) as int)),
+        && (table_lowering::table_expr(*expr) ==> out.unwrap()==*old(next) && *final(next)==*old(next)+1
+            && table_lowering::placed_table(old(g)@,final(g)@,*expr,*old(next) as int))
+        && (*expr is Index || *expr is Vararg ==> out.unwrap()==*old(next) && *final(next)==*old(next)+1
+            && tail_reached(old(g)@,final(g)@,*expr,*old(next) as int,final(g)@.code.len()-1)),
     decreases expr, 4int,
 ))]
 pub(crate) fn operand(g: &mut Generator<'_>, expr: &Expr, next: &mut usize) -> Result<usize> {
@@ -255,6 +261,7 @@ pub(crate) fn operand(g: &mut Generator<'_>, expr: &Expr, next: &mut usize) -> R
         &&& grows(old(g)@, final(g)@)
         &&& old(g)@.top <= dest ==> yields(old(g)@.code.len() as int, final(g)@, m, dest as int, dest as int, false)
         &&& reads_local(*expr, old(g)@.scope) ==> yields(old(g)@.code.len() as int, final(g)@, m, dest as int, 255, true)
+        &&& negation_tail(*expr) ==> tail_for(old(g)@.code.len() as int,final(g)@,m,dest as int,final(g)@.code.len()-1)
     }),
     decreases expr, 5int,
 ))]
@@ -293,7 +300,7 @@ pub(crate) fn logical_not(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Re
         Expr::Unary(op, inner) if *op == "not" && is_comparison(unparen(inner)) => {
             expression(g, inner, dest)?;
             #[cfg(verus_keep_ghost)]
-            proof! { double_negation(start, g@, *expr, **inner, dest as int); }
+            proof! { negation_at_bare(*expr); double_negation(start, g@, *expr, **inner, dest as int); }
             Ok(())
         }
         _ => {
@@ -340,6 +347,7 @@ fn local_operand(g: &Generator<'_>, expr: &Expr) -> Option<usize> {
         old(g)@.top <= dest || reads_local(*expr->Binary_1, old(g)@.scope)
             || reads_local(*expr->Binary_2, old(g)@.scope),
     ensures out.is_ok() ==> grows(old(g)@, final(g)@) && if out.unwrap() {
+        &&& tail_reached(old(g)@,final(g)@,*expr,dest as int,final(g)@.code.len()-2)
         &&& old(g)@.top <= dest ==> emits(old(g)@, final(g)@, *expr, dest as int, dest as int, false)
         &&& reads_local(*expr->Binary_1, old(g)@.scope) || reads_local(*expr->Binary_2, old(g)@.scope) ==>
             emits(old(g)@, final(g)@, *expr, dest as int, 255, true)
@@ -349,7 +357,7 @@ fn local_operand(g: &Generator<'_>, expr: &Expr) -> Option<usize> {
 fn constant_math(g: &mut Generator<'_>, expr: &Expr, op: usize, dest: usize) -> Result<bool> {
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost start = g@; }
-    let Expr::Binary(_, left, right, _) = expr else {
+    let Expr::Binary(_, left, right, span) = expr else {
         return failure("binary operator expected");
     };
     let (input, value, flip): (&Expr, Constant, bool) = if let Some(n) = folded_number(right) {
@@ -364,11 +372,20 @@ fn constant_math(g: &mut Generator<'_>, expr: &Expr, op: usize, dest: usize) -> 
     };
     if let Constant::Int(i) = value {
         if let Some(encoded) = immediate(op, flip, i) {
+            if let Some((op_line, end_line)) = *span {
+                g.move_to_line(if flip { end_line } else { op_line });
+            }
             let mut next = dest;
             let reg = operand(g, input, &mut next)?;
+            if let Some((op_line, _)) = *span {
+                g.move_to_line(op_line);
+            }
             #[cfg(verus_keep_ghost)]
             proof_decl! { let ghost read = g@; }
             g.emit_immediate(encoded, dest, reg)?;
+            if let Some((_, end_line)) = *span {
+                g.move_to_line(end_line);
+            }
             #[cfg(verus_keep_ghost)]
             proof! {
                 immediate_math(start, read, g@, *expr, op, flip, i, encoded, reg as int, dest as int, next as int);
@@ -385,13 +402,22 @@ fn constant_math(g: &mut Generator<'_>, expr: &Expr, op: usize, dest: usize) -> 
     }
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost pooled = g@; }
+    if let Some((op_line, end_line)) = *span {
+        g.move_to_line(if flip { end_line } else { op_line });
+    }
     let mut next = dest;
     let reg = operand(g, input, &mut next)?;
+    if let Some((op_line, _)) = *span {
+        g.move_to_line(op_line);
+    }
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost read = g@; }
     let (word, helper) = indexed_pair(event, flip, byte(dest)?, byte(reg)?, byte(index)?);
     g.push(word);
     g.push(helper);
+    if let Some((_, end_line)) = *span {
+        g.move_to_line(end_line);
+    }
     #[cfg(verus_keep_ghost)]
     proof! {
         indexed_math(start, pooled, read, g@, *expr, op, flip, value, index as int, reg as int, dest as int,
@@ -407,15 +433,14 @@ fn constant_math(g: &mut Generator<'_>, expr: &Expr, op: usize, dest: usize) -> 
     requires sane(old(g)@), dest < old(g)@.stack,
     ensures out.is_ok() ==> grows(old(g)@, final(g)@) && if out.unwrap() {
         emits(old(g)@, final(g)@, *expr, dest as int, 255, true)
+            && tail_reached(old(g)@,final(g)@,*expr,dest as int,final(g)@.code.len()-2)
     } else { final(g)@.code == old(g)@.code },
-        (*expr matches Expr::Binary(_,_,_,Some(_))) && out.is_ok()
-            ==> !out.unwrap() && final(g)@ == old(g)@,
     decreases expr, 1int,
 ))]
 pub(crate) fn local_math(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Result<bool> {
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost start = g@; }
-    let Expr::Binary(op, left, right, None) = expr else {
+    let Expr::Binary(op, left, right, span) = expr else {
         return Ok(false);
     };
     let Some(op) = arithmetic(op) else {
@@ -423,7 +448,13 @@ pub(crate) fn local_math(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Res
     };
     match (local_operand(g, left), local_operand(g, right)) {
         (Some(lhs), Some(rhs)) => {
+            if let Some((op_line, _)) = *span {
+                g.move_to_line(op_line);
+            }
             g.register_math(op, dest, lhs, rhs)?;
+            if let Some((_, end_line)) = *span {
+                g.move_to_line(end_line);
+            }
             #[cfg(verus_keep_ghost)]
             proof! {
                 words();
@@ -445,11 +476,10 @@ pub(crate) fn local_math(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Res
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires sane(old(g)@), old(g)@.top <= scratch,
     ensures out.is_ok() ==> grows(old(g)@, final(g)@) && if out.unwrap() {
-        final(g)@.code.len() > old(g)@.code.len()
+        *expr is Binary && known(expr->Binary_0@)
+        && final(g)@.code.len() > old(g)@.code.len()
         && tests(old(g)@.code.len() as int, final(g)@, meaning(*expr, old(g)@.scope), scratch as int, jump_on_true)
     } else { final(g)@.code == old(g)@.code },
-        (*expr matches Expr::Binary(_,_,_,Some(_))) && out.is_ok()
-            ==> !out.unwrap() && final(g)@ == old(g)@,
     decreases expr, 1int,
 ))]
 pub(crate) fn compare(
@@ -460,7 +490,7 @@ pub(crate) fn compare(
 ) -> Result<bool> {
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost start = g@; }
-    let Expr::Binary(source, left, right, None) = expr else {
+    let Expr::Binary(source, left, right, span) = expr else {
         return Ok(false);
     };
     if !relational(source) {
@@ -533,6 +563,11 @@ pub(crate) fn compare(
     } else if let Some(index) = pooled {
         compare_pool(op, byte(a)?, byte(index)?, jump_on_true)
     } else if local.is_some() {
+        if let Some((op_line, end_line)) = *span {
+            // Order comparisons load a non-immediate left operand at infix.
+            let left = swap && *source != "==" && *source != "~=";
+            g.move_to_line(if left { op_line } else { end_line });
+        }
         expression(g, literal, scratch)?;
         relation(op, byte(a)?, byte(scratch)?, jump_on_true)
     } else {
@@ -545,6 +580,9 @@ pub(crate) fn compare(
         g.register(scratch)?;
         #[cfg(verus_keep_ghost)]
         proof_decl! { let ghost framed = g@; }
+        if let Some((op_line, end_line)) = *span {
+            g.move_to_line(if swap { end_line } else { op_line });
+        }
         g.emit(Op::Getupval, scratch, index, 0)?;
         #[cfg(verus_keep_ghost)]
         proof! {
@@ -557,6 +595,9 @@ pub(crate) fn compare(
     }
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost read = g@; }
+    if let Some((_, end_line)) = *span {
+        g.move_to_line(end_line);
+    }
     g.push(word);
     #[cfg(verus_keep_ghost)]
     proof! {
@@ -608,10 +649,62 @@ pub(crate) fn binary(
     Ok(())
 }
 
+// A flattened chain has no left expression to lower, only its accumulator.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires sane(old(g)@), old(g)@.top <= dest < old(g)@.stack,
+    ensures out.is_ok() ==> grows(old(g)@,final(g)@),
+        out==Ok(false) ==> extended(old(g)@,final(g)@),
+        out==Ok(true) ==> event(op@).is_some() && exists |k:Constant| #[trigger] folds_to(*rhs,k)
+            && stepped(old(g)@,final(g)@,against_constant(op@,false,k),dest as int,dest as int),
+))]
+fn accumulator_math(g: &mut Generator<'_>, op: &str, rhs: &Expr, dest: usize) -> Result<bool> {
+    #[cfg(verus_keep_ghost)]
+    proof! { same(g@); }
+    let Some(event) = arithmetic(op) else {
+        return Ok(false);
+    };
+    let Some(value) = folded_number(rhs) else {
+        return Ok(false);
+    };
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost start = g@; let ghost k = value; }
+    if let Constant::Int(n) = value {
+        if let Some(encoded) = immediate(event, false, n) {
+            g.emit_immediate(encoded, dest, dest)?;
+            #[cfg(verus_keep_ghost)]
+            proof! { immediate_action(start,g@,op@,event,false,n,encoded,dest as int,dest as int); }
+            return Ok(true);
+        }
+    }
+    let Some(event) = indexed_event(event, false, matches!(value, Constant::Int(_))) else {
+        return Ok(false);
+    };
+    let index = g.constant(value);
+    if !short_constant(index) {
+        #[cfg(verus_keep_ghost)]
+        proof! { same(start); }
+        return Ok(false);
+    }
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost pooled = g@; }
+    let register = byte(dest)?;
+    let (word, helper) = indexed_pair(event, false, register, register, byte(index)?);
+    g.push(word);
+    g.push(helper);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        same(start);
+        indexed_action(pooled,g@,op@,event as usize,false,k,index as int,dest as int,dest as int,word,helper);
+        rebase_stepped(start,pooled,g@,against_constant(op@,false,k),dest as int);
+    }
+    Ok(true)
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires sane(old(g)@), old(g)@.top <= dest < old(g)@.stack,
     ensures out.is_ok() ==> grows(old(g)@, final(g)@)
-        && emits(old(g)@, final(g)@, *expr, dest as int, dest as int, false),
+        && emits(old(g)@, final(g)@, *expr, dest as int, dest as int, false)
+        && (chain_math(*expr) ==> tail_reached(old(g)@,final(g)@,*expr,dest as int,final(g)@.code.len()-2)),
     decreases expr, 1int,
 ))]
 fn chain(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Result<()> {
@@ -630,6 +723,8 @@ fn chain(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Result<()> {
             grows(start, g@), *expr is Chain, **first == *expr->Chain_0, *steps == expr->Chain_1,
             yields(start.code.len() as int, g@, folded(**first, steps@.take(i as int), start.scope),
                 dest as int, dest as int, false),
+            i>0 && event(steps@[i as int-1].0@).is_some() ==>
+                tail_for(start.code.len() as int,g@,folded(**first,steps@.take(i as int),start.scope),dest as int,g@.code.len()-2),
         decreases steps.len() - i,
     ))]
     while i < steps.len() {
@@ -653,13 +748,22 @@ fn chain(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Result<()> {
             g.patch(skip)?;
             #[cfg(verus_keep_ghost)]
             proof! { chain_logical(start, left, test, right, g@, **first, steps@, i as int, dest as int); }
+        } else if accumulator_math(g, op, rhs, dest)? {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                let k=choose |k:Constant| #[trigger] folds_to(*rhs,k)
+                    && stepped(left,g@,against_constant(op@,false,k),dest as int,dest as int);
+                chain_literal(start,left,g@,**first,steps@,i as int,dest as int,k);
+            }
         } else {
+            #[cfg(verus_keep_ghost)]
+            proof_decl! { let ghost begin = g@; }
             expression(g, rhs, dest + 1)?;
             #[cfg(verus_keep_ghost)]
             proof_decl! { let ghost right = g@; }
             binary(g, op, dest, dest, dest + 1)?;
             #[cfg(verus_keep_ghost)]
-            proof! { chain_binary(start, left, right, g@, **first, steps@, i as int, dest as int); }
+            proof! { chain_binary(start, left, begin, right, g@, **first, steps@, i as int, dest as int); }
         }
         i += 1;
     }
@@ -671,7 +775,9 @@ fn chain(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Result<()> {
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires sane(old(g)@), old(g)@.top <= dest < old(g)@.stack,
     ensures out.is_ok() ==> grows(old(g)@, final(g)@)
-        && emits(old(g)@, final(g)@, *expr, dest as int, dest as int, false),
+        && emits(old(g)@, final(g)@, *expr, dest as int, dest as int, false)
+        && (*expr is Binary && event(expr->Binary_0@).is_some() ==>
+            tail_reached(old(g)@,final(g)@,*expr,dest as int,final(g)@.code.len()-2)),
     decreases expr, 1int,
 ))]
 fn general_binary(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Result<()> {
@@ -683,16 +789,22 @@ fn general_binary(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Result<()>
     if let Some((line, _)) = span {
         g.move_to_line(*line);
     }
+    let concat = *op == "..";
     let mut next = dest;
-    let lhs = if *op == ".." {
+    let lhs = if concat {
         expression(g, left, dest)?;
         next += 1;
         dest
     } else {
-        operand(g, left, &mut next)?
+        let r = operand(g, left, &mut next)?;
+        #[cfg(verus_keep_ghost)]
+        proof! { assert(placed(start,g@,**left,r as int,dest as int,next as int)); }
+        r
     };
     #[cfg(verus_keep_ghost)]
-    proof_decl! { let ghost first = g@; }
+    proof_decl! { let ghost first = g@; let ghost low = next; }
+    #[cfg(verus_keep_ghost)]
+    proof! { if !concat { assert(placed(start,first,**left,lhs as int,dest as int,low as int)); } }
     if *op == "and" || *op == "or" {
         if lhs == dest {
             g.emit_k(Op::Test, dest, 0, 0, *op == "or")?;
@@ -717,25 +829,38 @@ fn general_binary(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Result<()>
     if let Some((_, line)) = span {
         g.move_to_line(*line);
     }
-    expression(g, right, next)?;
-    if let Some((line, _)) = span {
-        g.move_to_line(*line);
-    }
+    let rhs = if concat {
+        expression(g, right, next)?;
+        if let Some((op_line, _)) = *span {
+            g.move_to_line(op_line);
+        }
+        next
+    } else {
+        operand(g, right, &mut next)?
+    };
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost second = g@; }
-    binary(g, op, dest, lhs, next)?;
-    if let Some((_, line)) = span {
-        g.move_to_line(*line);
+    binary(g, op, dest, lhs, rhs)?;
+    if let Some((_, end_line)) = *span {
+        g.move_to_line(end_line);
     }
     #[cfg(verus_keep_ghost)]
-    proof! { pair_binary(start, first, second, g@, *expr, lhs as int, next as int, dest as int); }
+    proof! {
+        if concat {
+            pair_binary(start, first, second, g@, *expr, lhs as int, low as int, dest as int);
+        } else {
+            operand_pair(start,start,first,second,g@,*expr,lhs as int,rhs as int,dest as int,low as int,next as int);
+        }
+    }
     Ok(())
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires sane(old(g)@), old(g)@.top <= dest < old(g)@.stack, *expr is Binary,
     ensures out.is_ok() ==> grows(old(g)@, final(g)@)
-        && emits(old(g)@, final(g)@, *expr, dest as int, dest as int, false),
+        && emits(old(g)@, final(g)@, *expr, dest as int, dest as int, false)
+        && (event(expr->Binary_0@).is_some() ==>
+            tail_reached(old(g)@,final(g)@,*expr,dest as int,final(g)@.code.len()-2)),
         out.is_ok() && (*expr matches Expr::Binary(_,_,_,Some(_))) ==>
             emits(old(g)@,final(g)@,without_binary_span(*expr),dest as int,dest as int,false),
     decreases expr, 2int,
@@ -751,7 +876,11 @@ fn binary_expression(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Result<
         proof_decl! { let ghost test = g@; }
         g.emit_boolean(dest)?;
         #[cfg(verus_keep_ghost)]
-        proof! { materialized(start, test, g@, *expr, dest as int); }
+        proof! {
+            words();
+            materialized(start, test, g@, *expr, dest as int);
+            binary_span_erasure(start,g@,*expr,dest as int);
+        }
         return Ok(());
     }
     #[cfg(verus_keep_ghost)]
@@ -761,6 +890,8 @@ fn binary_expression(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Result<
         proof! {
             grown(start, untested, g@);
             settle(start, g@, *expr, dest as int, 255, true);
+            tail_same_entry(start,untested,g@,*expr,dest as int,g@.code.len()-2);
+            binary_span_erasure(start,g@,*expr,dest as int);
         }
         return Ok(());
     }
@@ -768,41 +899,58 @@ fn binary_expression(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Result<
     proof_decl! { let ghost unread = g@; }
     #[cfg(verus_keep_ghost)]
     proof! { grown(start, untested, unread); words(); }
-    if span.is_none() {
-        if let Some(event) = arithmetic(op) {
-            if constant_math(g, expr, event, dest)? {
-                #[cfg(verus_keep_ghost)]
-                proof! { grown(start, unread, g@); }
-                return Ok(());
-            }
-            #[cfg(verus_keep_ghost)]
-            proof_decl! { let ghost begin = g@; }
-            #[cfg(verus_keep_ghost)]
-            proof! { grown(start, unread, begin); }
-            let mut next = dest;
-            let lhs = operand(g, left, &mut next)?;
-            #[cfg(verus_keep_ghost)]
-            proof_decl! { let ghost first = g@; let ghost low = next; }
-            let rhs = operand(g, right, &mut next)?;
-            #[cfg(verus_keep_ghost)]
-            proof_decl! { let ghost second = g@; }
-            g.register_math(event, dest, lhs, rhs)?;
+    if let Some(event) = arithmetic(op) {
+        if constant_math(g, expr, event, dest)? {
             #[cfg(verus_keep_ghost)]
             proof! {
-                math_operated(second, g@, op@, event, dest as int, lhs as int, rhs as int);
-                operand_pair(start, begin, first, second, g@, *expr, lhs as int, rhs as int, dest as int, low as int, next as int);
+                grown(start, unread, g@);
+                tail_same_entry(start,unread,g@,*expr,dest as int,g@.code.len()-2);
+                binary_span_erasure(start,g@,*expr,dest as int);
             }
             return Ok(());
         }
+        #[cfg(verus_keep_ghost)]
+        proof_decl! { let ghost begin = g@; }
+        #[cfg(verus_keep_ghost)]
+        proof! { grown(start, unread, begin); }
+        if let Some((op_line, end_line)) = *span {
+            // Lua can hold a numeral until the end of the expression.
+            g.move_to_line(if folded_number(left).is_some() {
+                end_line
+            } else {
+                op_line
+            });
+        }
+        let mut next = dest;
+        let lhs = operand(g, left, &mut next)?;
+        if let Some((_, end_line)) = *span {
+            g.move_to_line(end_line);
+        }
+        #[cfg(verus_keep_ghost)]
+        proof_decl! { let ghost first = g@; let ghost low = next; }
+        let rhs = operand(g, right, &mut next)?;
+        if let Some((op_line, _)) = *span {
+            g.move_to_line(op_line);
+        }
+        #[cfg(verus_keep_ghost)]
+        proof_decl! { let ghost second = g@; }
+        g.register_math(event, dest, lhs, rhs)?;
+        if let Some((_, end_line)) = *span {
+            g.move_to_line(end_line);
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            math_operated(second, g@, op@, event, dest as int, lhs as int, rhs as int);
+            operand_pair(start, begin, first, second, g@, *expr, lhs as int, rhs as int, dest as int, low as int, next as int);
+            binary_span_erasure(start,g@,*expr,dest as int);
+        }
+        return Ok(());
     }
     general_binary(g, expr, dest)?;
     #[cfg(verus_keep_ghost)]
     proof! {
         grown(start, unread, g@);
-        if span.is_some() {
-            assert(start==unread);
-            binary_span_erasure(start,g@,*expr,dest as int);
-        }
+        binary_span_erasure(start,g@,*expr,dest as int);
     }
     Ok(())
 }
@@ -1054,7 +1202,15 @@ pub(crate) fn place(g: &mut Generator<'_>, expr: &Expr, next: &mut usize) -> Res
             }
             let from = g.position();
             let first = *next;
-            let value = operand(g, key, next)?;
+            let pending = relocatable(key);
+            let value = if pending {
+                // The deferred-key test above already excluded a fold and a local.
+                expression_with_folding(g, key, first, false)?;
+                *next += 1;
+                first
+            } else {
+                operand(g, key, next)?
+            };
             #[cfg(verus_keep_ghost)]
             proof_decl! { let ghost read = g@; let ghost low = *next as int; }
             let second = *next;
@@ -1064,7 +1220,7 @@ pub(crate) fn place(g: &mut Generator<'_>, expr: &Expr, next: &mut usize) -> Res
             proof_decl! { let ghost ready = g@; }
             // luaK_indexed places the table before a pending result.
             // Keep the operands and move only the destination.
-            if relocatable(key) {
+            if pending {
                 g.retarget(from, first, second)?;
                 #[cfg(verus_keep_ghost)]
                 proof_decl! { let ghost edited = g@; }
@@ -1072,10 +1228,9 @@ pub(crate) fn place(g: &mut Generator<'_>, expr: &Expr, next: &mut usize) -> Res
                 #[cfg(verus_keep_ghost)]
                 proof! {
                     grown(begin, read, ready);
-                    moved_result(begin, ready, edited);
-                    grown(begin, edited, g@);
-                    still_unplaced(**source, *key);
-                    pending_place(start, begin, g@, *expr, Place::Index(first, second), id as int, lo);
+                    retarget::reaches_selected(begin,read,ready,edited,*key,first as int,second as int,
+                        relocation_pc(*key,read.code.len() as int));
+                    relocated_place(start,begin,read,ready,edited,g@,*expr,*key,id as int,lo);
                 }
                 return Ok(Place::Index(first, second));
             }
@@ -1105,7 +1260,7 @@ pub(crate) fn immediate_key(expr: &Expr) -> Option<u8> {
 // These keys can be loaded after a captured receiver. An evaluated
 // call result instead occupies its register before GETUPVAL.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    ensures *expr is Var ==> out,
+    ensures *expr is Var ==> out, out && !(*expr is Var) ==> pure_key(*expr),
 ))]
 fn deferred_key(expr: &Expr) -> bool {
     match expr {
@@ -1115,18 +1270,26 @@ fn deferred_key(expr: &Expr) -> bool {
         | Expr::Float(_)
         | Expr::Bytes(_)
         | Expr::Var(_) => true,
-        Expr::Unary(op, value) if *op == "not" && key_truth(value).is_some() => true,
+        Expr::Unary(op, value) if *op == "not" => {
+            if let Some(_truth) = key_truth(value) {
+                #[cfg(verus_keep_ghost)]
+                proof! { pure_not_key(*expr,_truth); }
+                true
+            } else {
+                folded_number(expr).is_some()
+            }
+        }
         _ => folded_number(expr).is_some(),
     }
 }
 
-// Expressions that lcode.c leaves in VRELOC: the last instruction has
-// no fixed destination yet and no jump lands after it.
+// Expressions that lcode.c leaves in VRELOC. The sole caller already
+// passed the key through fallthrough_operand, whose result is a fixed point.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    ensures out ==> unplaced(*expr),
+    ensures out ==> unplaced(*expr) && relocation_shape(*expr),
 ))]
 fn relocatable(expr: &Expr) -> bool {
-    match fallthrough_operand(expr) {
+    match expr {
         Expr::Index(..) | Expr::Vararg => true,
         Expr::Unary(op, value) => *op != "not" || !jumps(value),
         Expr::Binary(op, ..) => arithmetic(op).is_some(),
@@ -1137,15 +1300,23 @@ fn relocatable(expr: &Expr) -> bool {
     }
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures !out ==> negation_tail(*expr) && !(bare(*expr) is Binary && known(bare(*expr)->Binary_0@)),
     decreases expr,
 ))]
 fn jumps(expr: &Expr) -> bool {
-    let op = match fallthrough_operand(expr) {
+    let key = fallthrough_operand(expr);
+    #[cfg(verus_keep_ghost)]
+    proof! { words(); }
+    let op = match key {
         Expr::Unary(op, value) if *op == "not" => return jumps(value),
         Expr::Binary(op, ..) => *op,
         Expr::Chain(_, steps) if !steps.is_empty() => steps[steps.len() - 1].0,
-        _ => return false,
+        _ => {
+            #[cfg(verus_keep_ghost)]
+            proof! { assert(negation_tail(*key)); }
+            return false;
+        }
     };
     op != ".." && arithmetic(op).is_none()
 }
@@ -1168,31 +1339,32 @@ pub(crate) fn read(g: &mut Generator<'_>, dest: usize, place: Place) -> Result<(
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires sane(old(g)@), old(g)@.top <= dest || direct(*expr, old(g)@.scope),
-    ensures out.is_ok() ==> ({
-        &&& grows(old(g)@, final(g)@) && dest < 255 && dest < final(g)@.stack
-        &&& old(g)@.top <= dest ==> emits(old(g)@, final(g)@, *expr, dest as int, dest as int, false)
-        &&& old(g)@.top <= dest && (*expr matches Expr::Binary(_,_,_,Some(_))) ==>
-            emits(old(g)@,final(g)@,without_binary_span(*expr),dest as int,dest as int,false)
-        &&& table_lowering::fixed_table(*expr) ==> table_lowering::placed_table(old(g)@,final(g)@,*expr,dest as int)
-        &&& direct(*expr, old(g)@.scope) ==> emits(old(g)@, final(g)@, *expr, dest as int, 255, true)
-        &&& *expr is Float ==> float_words(final(g)@, old(g)@.code.len() as int, dest as int, (*expr)->Float_0.to_bits_spec())
-        &&& *expr is Table ==> {
-            let fields = (*expr)->Table_0@;
-            table_lowering::constructor_header(old(g)@, final(g)@, fields, dest as int)
-                && table_lowering::contextual_table(old(g)@, final(g)@, *expr, dest as int)
-                && (!table_lowering::open_field(fields) ==>
-                    table_lowering::constructed(old(g)@, final(g)@, fields, dest as int))
-        }
-    }),
-    decreases expr, 3int,
+    ensures out.is_ok() ==> expression_emitted(old(g)@,final(g)@,*expr,dest as int),
+    decreases expr, 3int, 1int,
 ))]
 pub(crate) fn expression(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Result<()> {
+    expression_with_folding(g, expr, dest, true)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires sane(old(g)@), old(g)@.top <= dest || direct(*expr, old(g)@.scope),
+    ensures out.is_ok() ==> expression_emitted(old(g)@,final(g)@,*expr,dest as int)
+        && (!fold && relocation_shape(*expr) ==>
+            tail_reached(old(g)@,final(g)@,*expr,dest as int,relocation_pc(*expr,final(g)@.code.len() as int))),
+    decreases expr, 3int, 0int,
+))]
+fn expression_with_folding(
+    g: &mut Generator<'_>,
+    expr: &Expr,
+    dest: usize,
+    fold: bool,
+) -> Result<()> {
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost start = g@; }
     g.register(dest)?;
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost begin = g@; }
-    if matches!(expr, Expr::Unary(..) | Expr::Binary(..) | Expr::Chain(..)) {
+    if fold && matches!(expr, Expr::Unary(..) | Expr::Binary(..) | Expr::Chain(..)) {
         if let Some(n) = folded_number(expr) {
             #[cfg(verus_keep_ghost)]
             proof_decl! { let ghost literal = n; }
@@ -1316,13 +1488,19 @@ pub(crate) fn expression(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Res
         Expr::Chain(..) => {
             chain(g, expr, dest)?;
             #[cfg(verus_keep_ghost)]
-            proof! { grown(start, begin, g@); }
+            proof! {
+                grown(start, begin, g@);
+                if chain_math(*expr) { tail_same_entry(start,begin,g@,*expr,dest as int,g@.code.len()-2); }
+            }
             Ok(())
         }
         Expr::Binary(..) => {
             binary_expression(g, expr, dest)?;
             #[cfg(verus_keep_ghost)]
-            proof! { grown(start, begin, g@); }
+            proof! {
+                grown(start, begin, g@);
+                if event(expr->Binary_0@).is_some() { tail_same_entry(start,begin,g@,*expr,dest as int,g@.code.len()-2); }
+            }
             Ok(())
         }
         Expr::Concat(..) | Expr::Call(..) | Expr::Method(..) | Expr::Function(..) => {

@@ -80,6 +80,7 @@ pub fn script_body(input: &[u8]) -> &[u8] {
 }
 
 /// Statement lines in lexical preorder, excluding nested function bodies.
+/// Each `for` block also records its closing `end` after its body.
 /// Shared across AST clones so suspended closures keep source positions.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FunctionLines {
@@ -177,7 +178,7 @@ pub(crate) fn parse_runtime(
         // Lua reports a grammar error found before the bad token instead.
         Err(error) => {
             let mut end = |_: &mut Vec<u8>, _: usize, event| {
-                matches!(event, crate::lexer::ParseEvent::ChildPrototype)
+                !matches!(event, crate::lexer::ParseEvent::Refill)
             };
             return match parse_pieces(
                 source.to_vec(),
@@ -1263,6 +1264,7 @@ impl<const STREAM: bool> Parser<'_, STREAM> {
             .unwrap_or(&mut self.main_scope)
             .hidden_registers += hidden;
         let body = self.loop_body("for", line)?;
+        self.lines.push(self.token_lines()[self.position - 1]);
         self.scopes
             .last_mut()
             .unwrap_or(&mut self.main_scope)
@@ -1596,9 +1598,10 @@ impl<const STREAM: bool> Parser<'_, STREAM> {
         if STREAM {
             let reader = self.reader.as_mut().unwrap();
             if reader.error.is_some()
-                || !reader
-                    .scanner
-                    .child_prototype(self.parser_depth.unwrap_or(0))
+                || !reader.scanner.event(
+                    self.parser_depth.unwrap_or(0),
+                    crate::lexer::ParseEvent::ChildPrototype,
+                )
             {
                 return Err(self.error("cannot allocate function prototype"));
             }
@@ -1664,6 +1667,17 @@ impl<const STREAM: bool> Parser<'_, STREAM> {
         self.check_scope(violation)?;
         let statements = Rc::new(std::mem::replace(&mut self.lines, outer));
         self.check_jumps()?;
+        if STREAM {
+            let reader = self.reader.as_mut().unwrap();
+            if reader.error.is_some()
+                || !reader.scanner.event(
+                    self.parser_depth.unwrap_or(0),
+                    crate::lexer::ParseEvent::CloseChild,
+                )
+            {
+                return Err(self.error("cannot close function prototype"));
+            }
+        }
         let scope = self.scopes.pop().expect("function scope");
         let captures = self.capture_names(scope.captured);
         self.labels = labels;

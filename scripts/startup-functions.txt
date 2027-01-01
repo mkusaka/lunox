@@ -1,5 +1,6 @@
 <&std::io::stdio::Stdout as core::io::write::Write>::flush
 <&std::io::stdio::Stdout as core::io::write::Write>::write_all
+<<lunox::vm::Lua>::open_registry::{closure#0} as core::ops::function::FnOnce<()>>::call_once
 <alloc::io::buffered::bufwriter::BufWriter<std::io::stdio::StdoutRaw>>::flush_buf
 <alloc::raw_vec::RawVec<(i32, signal_hook_registry::Slot)>>::grow_one
 <alloc::raw_vec::RawVec<(signal_hook_registry::ActionId, alloc::rcs::arc::Arc<dyn for<'a> core::ops::function::Fn<(&'a libc::new::glibc::sysdeps::unix::linux::bits::types::siginfo_t::siginfo_t,), Output = ()> + core::marker::Send + core::marker::Sync>)>>::grow_one
@@ -33,6 +34,7 @@
 <cli_entry::cli::StandardStream<std::io::stdio::stdout> as core::io::write::Write>::flush
 <cli_entry::cli::StandardStream<std::io::stdio::stdout> as core::io::write::Write>::write_all
 <core::cell::lazy::LazyCell<_, _>>::force_mut::really_init_mut::<lunox::vm::storage::Table, fn() -> lunox::vm::storage::Table>
+<core::cell::lazy::LazyCell<lunox::vm::storage::Table>>::really_init
 <core::cell::once::OnceCell<std::hash::random::RandomState>>::try_init::<<core::cell::once::OnceCell<std::hash::random::RandomState>>::get_or_init<<std::hash::random::RandomState>::new>::{closure#0}, !>
 <core::hash::sip::Hasher<core::hash::sip::Sip13Rounds> as core::hash::Hasher>::write
 <hashbrown::map::HashMap<usize, alloc::rcs::rc::Rc<lunox::vm::bytevm::ByteFn>, lunox::vm::DeferredSeed>>::insert
@@ -55,6 +57,7 @@
 <lunox::codegen::Generator>::constant
 <lunox::codegen::Generator>::emit_k
 <lunox::codegen::Generator>::end_locals
+<lunox::codegen::Generator>::end_locals_encoded::<<alloc::string::String>::into_bytes>
 <lunox::codegen::Generator>::finish
 <lunox::codegen::Generator>::flush_lines
 <lunox::codegen::Generator>::multiple
@@ -95,8 +98,10 @@
 <lunox::vm::Lua>::collect_after_chunk
 <lunox::vm::Lua>::debug_call
 <lunox::vm::Lua>::dispatch
+<lunox::vm::Lua>::get
 <lunox::vm::Lua>::guest_function
 <lunox::vm::Lua>::invoke_named_with_transfer
+<lunox::vm::Lua>::invoke_register
 <lunox::vm::Lua>::invoke_scoped_with_transfer
 <lunox::vm::Lua>::len
 <lunox::vm::Lua>::live_upvalue
@@ -106,8 +111,11 @@
 <lunox::vm::Lua>::lookup_text
 <lunox::vm::Lua>::lower_source
 <lunox::vm::Lua>::metamethod
+<lunox::vm::Lua>::native_at
 <lunox::vm::Lua>::native_inner
+<lunox::vm::Lua>::native_load
 <lunox::vm::Lua>::new_closure
+<lunox::vm::Lua>::open_registry::{closure#0}
 <lunox::vm::Lua>::parse_input::{closure#2}
 <lunox::vm::Lua>::plain_stream_finalizers
 <lunox::vm::Lua>::plain_text
@@ -120,12 +128,15 @@
 <lunox::vm::Lua>::run_register_main
 <lunox::vm::Lua>::run_source_values
 <lunox::vm::Lua>::step_frame_inner
+<lunox::vm::Lua>::string_dump
 <lunox::vm::Lua>::tick
 <lunox::vm::Lua>::upvalue
+<lunox::vm::Value as core::cmp::PartialEq>::eq
 <lunox::vm::bytevm::ByteFn>::with_origin
 <lunox::vm::bytevm::Frame>::accept
 <lunox::vm::bytevm::Frame>::close::<lunox::vm::bytevm::ByteExit>
 <lunox::vm::bytevm::Frame>::new
+<lunox::vm::bytevm::Frame>::new_at
 <lunox::vm::bytevm::Frame>::read
 <lunox::vm::bytevm::Frame>::refresh
 <lunox::vm::bytevm::Frame>::release_arguments
@@ -138,6 +149,7 @@
 <lunox::vm::locals::Locals>::registers
 <lunox::vm::meta::NativeCallbackSlots>::finish
 <lunox::vm::storage::Table as core::default::Default>::default
+<lunox::vm::storage::Table>::get
 <lunox::vm::storage::Table>::install_argument
 <signal_hook_registry::half_lock::WriteGuard<signal_hook_registry::SignalData>>::store
 <signal_hook_registry::vec_map::VecMap<signal_hook_registry::ActionId, alloc::rcs::arc::Arc<dyn for<'a> core::ops::function::Fn<(&'a libc::new::glibc::sysdeps::unix::linux::bits::types::siginfo_t::siginfo_t,), Output = ()> + core::marker::Send + core::marker::Sync>>>::insert
@@ -203,6 +215,7 @@ core::ptr::drop_glue::<lunox::compiler::LiteralPool>
 core::ptr::drop_glue::<lunox::compiler::Stmt>
 core::ptr::drop_glue::<lunox::vm::Lua>
 core::ptr::drop_glue::<lunox::vm::bytevm::ByteFn>
+core::ptr::drop_glue::<lunox::vm::bytevm::Frame>
 core::ptr::drop_glue::<lunox::vm::coroutine::Threads>
 core::ptr::drop_glue::<lunox::vm::debug::DebugState>
 core::ptr::drop_glue::<lunox::vm::debug::UpvalueIds>
@@ -241,6 +254,7 @@ lunox::kernels::statement::call
 lunox::kernels::statement::call_operands
 lunox::kernels::statement::multiple
 lunox::kernels::statement::statements
+lunox::kernels::upvalues::descriptors
 lunox::kernels::upvalues::upvalue_slot
 lunox::lexer::keyword
 lunox::lexer::symbol

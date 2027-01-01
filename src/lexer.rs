@@ -265,6 +265,9 @@ pub(crate) fn token_at(source: &[u8], index: usize) -> Option<(String, usize)> {
 pub(crate) trait Input: AsRef<[u8]> {
     const STREAMING: bool;
     fn fill(&mut self);
+    fn reserve_lexeme(&mut self, _len: usize) -> bool {
+        true
+    }
 }
 
 impl Input for &[u8] {
@@ -276,17 +279,22 @@ impl Input for &[u8] {
 pub(crate) enum ParseEvent {
     Refill,
     ChildPrototype,
+    CloseChild,
+    GrowLexer(usize),
 }
 
 // A refill appends bytes at the given native depth and returns false
-// at EOF. A prototype event returns false when the allocator refuses it.
+// at EOF. A parser event returns false when it cannot proceed.
 pub(crate) type Refill<'a> = dyn FnMut(&mut Vec<u8>, usize, ParseEvent) -> bool + 'a;
+
+pub(crate) const INITIAL_LEXER_CAPACITY: usize = 32;
 
 pub(crate) struct Stream<'a> {
     source: Vec<u8>,
     refill: &'a mut Refill<'a>,
     exhausted: bool,
     depth: usize,
+    lexer_capacity: usize,
 }
 
 impl AsRef<[u8]> for Stream<'_> {
@@ -301,6 +309,23 @@ impl Input for Stream<'_> {
         if !self.exhausted {
             self.exhausted = !(self.refill)(&mut self.source, self.depth, ParseEvent::Refill);
         }
+    }
+
+    fn reserve_lexeme(&mut self, len: usize) -> bool {
+        while len > self.lexer_capacity {
+            let Some(capacity) = self.lexer_capacity.checked_add(self.lexer_capacity / 2) else {
+                return false;
+            };
+            if !(self.refill)(
+                &mut self.source,
+                self.depth,
+                ParseEvent::GrowLexer(capacity),
+            ) {
+                return false;
+            }
+            self.lexer_capacity = capacity;
+        }
+        true
     }
 }
 
@@ -319,6 +344,7 @@ impl<'a> Scanner<Stream<'a>> {
             refill,
             source: first,
             depth: 0,
+            lexer_capacity: INITIAL_LEXER_CAPACITY,
         })
     }
 
@@ -326,8 +352,8 @@ impl<'a> Scanner<Stream<'a>> {
         self.input.as_ref()
     }
 
-    pub(crate) fn child_prototype(&mut self, depth: usize) -> bool {
-        (self.input.refill)(&mut self.input.source, depth, ParseEvent::ChildPrototype)
+    pub(crate) fn event(&mut self, depth: usize, event: ParseEvent) -> bool {
+        (self.input.refill)(&mut self.input.source, depth, event)
     }
 
     pub(crate) fn read(&mut self, depth: usize) -> Result<(Token, u32), String> {
@@ -497,10 +523,14 @@ impl<I: Input> Scanner<I> {
                 break first;
             }
             self.advance(2);
-            if self.take(b'[') {
-                let equals = self.equals();
-                if self.take(b'[') {
-                    self.long_string(equals, true)?;
+            if self.peek() == Some(b'[') {
+                let mut scratch = 0;
+                let equals = self.bracket_prefix(b'[', &mut scratch)?;
+                // The attempted opener affects capacity, but comments discard
+                // that prefix before saving the second opening bracket.
+                scratch = 0;
+                if self.take_saved(b'[', &mut scratch)? {
+                    self.long_string(equals, scratch, true)?;
                     continue;
                 }
             }
@@ -509,10 +539,10 @@ impl<I: Input> Scanner<I> {
             }
         };
         if first == b'[' {
-            self.advance(1);
-            let equals = self.equals();
-            return if self.take(b'[') {
-                self.long_string(equals, false).map(Token::Bytes)
+            let mut scratch = 0;
+            let equals = self.bracket_prefix(b'[', &mut scratch)?;
+            return if self.take_saved(b'[', &mut scratch)? {
+                self.long_string(equals, scratch, false).map(Token::Bytes)
             } else if equals == 0 {
                 Ok(Token::Sym("["))
             } else {
@@ -520,17 +550,22 @@ impl<I: Input> Scanner<I> {
             };
         }
         if matches!(first, b'\'' | b'"') {
-            self.pop();
             return self.quoted(first).map(Token::Bytes);
         }
         let n = identifier_len(self.rest());
         if n != 0 {
+            if !self.input.reserve_lexeme(n) {
+                return Err("cannot grow lexer buffer");
+            }
             self.advance(n);
             if I::STREAMING {
                 while self
                     .peek()
                     .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_')
                 {
+                    if !self.input.reserve_lexeme(self.pos - self.token + 1) {
+                        return Err("cannot grow lexer buffer");
+                    }
                     self.advance(1);
                 }
             }
@@ -573,43 +608,89 @@ impl<I: Input> Scanner<I> {
         }
     }
 
-    fn equals(&mut self) -> usize {
-        let start = self.pos;
-        while self.take(b'=') {}
-        self.pos - start
+    fn reserve_lexeme(&mut self, len: usize) -> Result<(), &'static str> {
+        if I::STREAMING && !self.input.reserve_lexeme(len) {
+            return Err("cannot grow lexer buffer");
+        }
+        Ok(())
     }
 
-    fn plain(&mut self, delimiter: u8, escape: u8) {
+    fn take_saved(&mut self, expected: u8, scratch: &mut usize) -> Result<bool, &'static str> {
+        if self.peek() != Some(expected) {
+            return Ok(false);
+        }
+        self.save_current(scratch)?;
+        Ok(true)
+    }
+
+    fn save_current(&mut self, scratch: &mut usize) -> Result<(), &'static str> {
+        *scratch += 1;
+        self.reserve_lexeme(*scratch)?;
+        self.advance(1);
+        Ok(())
+    }
+
+    fn bracket_prefix(&mut self, bracket: u8, scratch: &mut usize) -> Result<usize, &'static str> {
+        self.take_saved(bracket, scratch)?;
+        let start = self.pos;
+        while self.take_saved(b'=', scratch)? {}
+        Ok(self.pos - start)
+    }
+
+    fn plain(
+        &mut self,
+        delimiter: u8,
+        escape: u8,
+        scratch: Option<&mut usize>,
+    ) -> Result<(), &'static str> {
+        let mut scratch = scratch;
         loop {
             let rest = self.rest();
             let n = literal_run(rest, delimiter, escape);
             let boundary = I::STREAMING && n != 0 && n == rest.len();
+            if let Some(scratch) = scratch.as_deref_mut() {
+                *scratch += n;
+                self.reserve_lexeme(*scratch)?;
+            }
             self.advance(n);
             if !boundary {
-                break;
+                return Ok(());
             }
         }
     }
 
-    fn long_string(&mut self, equals: usize, comment: bool) -> Result<Vec<u8>, &'static str> {
+    fn long_string(
+        &mut self,
+        equals: usize,
+        mut scratch: usize,
+        comment: bool,
+    ) -> Result<Vec<u8>, &'static str> {
         self.newline();
         let mut bytes = Vec::new();
         loop {
             let start = self.pos;
-            self.plain(b']', b']');
+            self.plain(b']', b']', (!comment).then_some(&mut scratch))?;
             if !comment {
                 bytes.extend_from_slice(&self.input.as_ref()[start..self.pos]);
             }
             let start = self.pos;
-            if self.take(b']') {
-                if self.equals() == equals && self.take(b']') {
+            if self.peek() == Some(b']') {
+                if self.bracket_prefix(b']', &mut scratch)? == equals
+                    && self.take_saved(b']', &mut scratch)?
+                {
                     return Ok(bytes);
                 }
                 if !comment {
                     bytes.extend_from_slice(&self.input.as_ref()[start..self.pos]);
                 }
-            } else if self.newline() {
-                if !comment {
+            } else if matches!(self.peek(), Some(b'\n' | b'\r')) {
+                // Lua saves one normalized byte before reading the next line.
+                scratch += 1;
+                self.reserve_lexeme(scratch)?;
+                self.newline();
+                if comment {
+                    scratch = 0;
+                } else {
                     bytes.push(b'\n');
                 }
             } else {
@@ -624,91 +705,115 @@ impl<I: Input> Scanner<I> {
 
     fn quoted(&mut self, quote: u8) -> Result<Vec<u8>, &'static str> {
         let mut bytes = Vec::new();
+        let mut scratch = 0;
+        self.take_saved(quote, &mut scratch)?;
         loop {
             let start = self.pos;
-            self.plain(quote, b'\\');
+            self.plain(quote, b'\\', Some(&mut scratch))?;
             let end = self.pos;
-            if self.take(quote) {
+            if self.take_saved(quote, &mut scratch)? {
                 if bytes.is_empty() {
                     return Ok(self.input.as_ref()[start..end].to_vec());
                 }
                 bytes.extend_from_slice(&self.input.as_ref()[start..end]);
                 return Ok(bytes);
             }
-            if !self.take(b'\\') {
+            if !self.take_saved(b'\\', &mut scratch)? {
                 return Err("unfinished string");
             }
             bytes.extend_from_slice(&self.input.as_ref()[start..end]);
             if self.newline() {
                 bytes.push(b'\n');
             } else {
-                self.escape(&mut bytes)?;
+                self.escape(&mut bytes, scratch)?;
             }
+            scratch = 1 + bytes.len();
+        }
+    }
+
+    fn escape_error<T>(
+        &mut self,
+        scratch: &mut usize,
+        message: &'static str,
+    ) -> Result<T, &'static str> {
+        if self.peek().is_some() {
+            self.save_current(scratch)?;
+        }
+        Err(message)
+    }
+
+    // Read the next digit after saving the escape introducer or previous digit.
+    fn escape_hex_digit(&mut self, scratch: &mut usize) -> Result<u32, &'static str> {
+        self.save_current(scratch)?;
+        match self.peek().and_then(digit) {
+            Some(value) => Ok(value),
+            None => self.escape_error(scratch, "hexadecimal digit expected"),
         }
     }
 
     #[inline(never)]
-    fn escape(&mut self, bytes: &mut Vec<u8>) -> Result<(), &'static str> {
-        match self.pop().ok_or("unfinished string")? {
-            b'a' => bytes.push(7),
-            b'b' => bytes.push(8),
-            b'f' => bytes.push(12),
-            b'n' => bytes.push(b'\n'),
-            b'r' => bytes.push(b'\r'),
-            b't' => bytes.push(b'\t'),
-            b'v' => bytes.push(11),
-            b @ (b'\\' | b'\'' | b'"') => bytes.push(b),
-            b'z' => self.skip_space(),
-            b'x' => {
-                let hi = self
-                    .pop()
-                    .and_then(digit)
-                    .ok_or("hexadecimal digit expected")?;
-                let lo = self
-                    .pop()
-                    .and_then(digit)
-                    .ok_or("hexadecimal digit expected")?;
-                bytes.push((hi * 16 + lo) as u8);
+    fn escape(&mut self, bytes: &mut Vec<u8>, mut scratch: usize) -> Result<(), &'static str> {
+        let value = match self.peek().ok_or("unfinished string")? {
+            b'a' => 7,
+            b'b' => 8,
+            b'f' => 12,
+            b'n' => b'\n',
+            b'r' => b'\r',
+            b't' => b'\t',
+            b'v' => 11,
+            b @ (b'\\' | b'\'' | b'"') => b,
+            b'z' => {
+                self.advance(1);
+                self.skip_space();
+                return Ok(());
             }
-            b'u' => self.unicode(bytes)?,
-            b @ b'0'..=b'9' => {
-                let mut n = u16::from(b - b'0');
-                for _ in 0..2 {
-                    if let Some(d @ b'0'..=b'9') = self.peek() {
-                        n = n * 10 + u16::from(d - b'0');
-                        self.pop();
-                    }
+            b'x' => {
+                let hi = self.escape_hex_digit(&mut scratch)?;
+                let lo = self.escape_hex_digit(&mut scratch)?;
+                (hi * 16 + lo) as u8
+            }
+            b'u' => return self.unicode(bytes, scratch),
+            b'0'..=b'9' => {
+                let mut n = 0;
+                for _ in 0..3 {
+                    let Some(d @ b'0'..=b'9') = self.peek() else {
+                        break;
+                    };
+                    n = n * 10 + u16::from(d - b'0');
+                    self.save_current(&mut scratch)?;
                 }
                 let Ok(value) = u8::try_from(n) else {
-                    // Lua's esccheck saves the lookahead after the digits.
-                    self.pop();
-                    return Err("decimal escape too large");
+                    return self.escape_error(&mut scratch, "decimal escape too large");
                 };
                 bytes.push(value);
+                return Ok(());
             }
-            _ => return Err("invalid escape sequence"),
-        }
+            _ => return self.escape_error(&mut scratch, "invalid escape sequence"),
+        };
+        self.advance(1);
+        bytes.push(value);
         Ok(())
     }
 
     // Lua accepts the original UTF-8 range up to 31 bits, including surrogates.
-    fn unicode(&mut self, bytes: &mut Vec<u8>) -> Result<(), &'static str> {
-        if self.pop() != Some(b'{') {
-            return Err("missing '{'");
+    fn unicode(&mut self, bytes: &mut Vec<u8>, mut scratch: usize) -> Result<(), &'static str> {
+        self.save_current(&mut scratch)?;
+        if self.peek() != Some(b'{') {
+            return self.escape_error(&mut scratch, "missing '{'");
         }
-        let mut code = self
-            .pop()
-            .and_then(digit)
-            .ok_or("hexadecimal digit expected")?;
-        while let Some(n) = self.peek().and_then(digit) {
-            self.pop();
+        let mut code = self.escape_hex_digit(&mut scratch)?;
+        loop {
+            self.save_current(&mut scratch)?;
+            let Some(n) = self.peek().and_then(digit) else {
+                break;
+            };
             if code > 0x07ff_ffff {
-                return Err("UTF-8 value too large");
+                return self.escape_error(&mut scratch, "UTF-8 value too large");
             }
             code = (code << 4) | n;
         }
-        if self.pop() != Some(b'}') {
-            return Err("missing '}'");
+        if !self.take(b'}') {
+            return self.escape_error(&mut scratch, "missing '}'");
         }
         if code < 128 {
             bytes.push(code as u8);
@@ -728,18 +833,34 @@ impl<I: Input> Scanner<I> {
         Ok(())
     }
 
-    fn number(&mut self, first: u8) -> Result<Token, &'static str> {
+    fn reserve_numeral_byte(&mut self) -> Result<(), &'static str> {
+        self.input
+            .reserve_lexeme(self.pos - self.token + 1)
+            .then_some(())
+            .ok_or("cannot grow lexer buffer")
+    }
+
+    fn take_numeral_byte(&mut self) -> Result<(), &'static str> {
+        self.reserve_numeral_byte()?;
         self.advance(1);
-        let hex = first == b'0' && (self.take(b'x') || self.take(b'X'));
+        Ok(())
+    }
+
+    fn number(&mut self, first: u8) -> Result<Token, &'static str> {
+        self.take_numeral_byte()?;
+        let hex = first == b'0' && matches!(self.peek(), Some(b'x' | b'X'));
+        if hex {
+            self.take_numeral_byte()?;
+        }
         let exp = if hex { b'p' } else { b'e' };
         while let Some(b) = self.peek() {
             if b.eq_ignore_ascii_case(&exp) {
-                self.pop();
-                if !self.take(b'+') {
-                    self.take(b'-');
+                self.take_numeral_byte()?;
+                if matches!(self.peek(), Some(b'+' | b'-')) {
+                    self.take_numeral_byte()?;
                 }
             } else if b.is_ascii_hexdigit() || b == b'.' {
-                self.pop();
+                self.take_numeral_byte()?;
             } else {
                 break;
             }
@@ -750,8 +871,10 @@ impl<I: Input> Scanner<I> {
             .peek()
             .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
         {
-            self.pop();
+            self.take_numeral_byte()?;
         }
+        // Lua saves a trailing NUL after looking at the next byte.
+        self.reserve_numeral_byte()?;
         let raw = self.spelling();
         // The integer parser already validates every byte as ASCII.
         if !hex && let Some(n) = decimal_integer(raw, false) {
@@ -980,7 +1103,43 @@ fn hexadecimal_rounding_crosses_each_binade_and_extreme_scale() {
 
 #[cfg(test)]
 mod tests {
-    use super::{Token::*, lex};
+    use super::{ParseEvent, Scanner, Token::*, lex};
+
+    #[test]
+    fn numeral_buffer_reserves_terminator_after_refill() {
+        let mut spelling = vec![b'0'; 32];
+        spelling[30..].copy_from_slice(b"42");
+        let mut growth = Vec::new();
+        let mut refill = |source: &mut Vec<u8>, _, event| match event {
+            ParseEvent::Refill => {
+                source.push(b';');
+                true
+            }
+            ParseEvent::GrowLexer(capacity) => {
+                growth.push((source.len(), capacity));
+                true
+            }
+            _ => unreachable!(),
+        };
+        let mut scanner = Scanner::stream(spelling, &mut refill);
+        assert_eq!(scanner.read(0), Ok((Int(42), 1)));
+        assert_eq!(growth, [(33, 48)]);
+    }
+
+    #[test]
+    fn long_comment_discards_opening_prefix_and_resets_on_newline() {
+        let mut source = b"--[=[".to_vec();
+        source.extend([b']'; 30]);
+        source.extend_from_slice(b"\r\n");
+        source.extend([b']'; 29]);
+        source.extend_from_slice(b"]=]42");
+        let mut refill = |_: &mut Vec<u8>, _, event| match event {
+            ParseEvent::Refill => false,
+            _ => panic!("long comment exceeded the initial lexer capacity"),
+        };
+        let mut scanner = Scanner::stream(source, &mut refill);
+        assert_eq!(scanner.read(0), Ok((Int(42), 2)));
+    }
 
     #[test]
     fn identifiers_comments_and_longest_symbols() {

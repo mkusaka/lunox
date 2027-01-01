@@ -95,6 +95,7 @@ pub(crate) fn emit_child(
         last_line: info.first,
         #[cfg(not(verus_keep_ghost))]
         labels: Vec::new(),
+        last_label_pc: 0,
         proto: Proto {
             source: child_source(parent, info),
             line_defined: info.first,
@@ -133,7 +134,7 @@ pub(crate) fn emit_child(
     parent.record_child(info, lowered.children);
     #[cfg(verus_keep_ghost)]
     let index = parent.proto.protos.len();
-    parent.install_child(lowered.proto, dest)?;
+    parent.install_child(lowered.proto, dest, info.last)?;
     #[cfg(verus_keep_ghost)]
     proof! { installed_prepared(before,prepared,parent@,entry,child_proto,*body,dest as int,index as int); }
     Ok(())

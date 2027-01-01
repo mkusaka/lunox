@@ -51,6 +51,7 @@ pub(crate) fn main_generator(
         last_line: 0,
         #[cfg(not(verus_keep_ghost))]
         labels: Vec::new(),
+        last_label_pc: 0,
         proto: Proto {
             source,
             flags: PF_VAHID,

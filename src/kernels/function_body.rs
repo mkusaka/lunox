@@ -33,7 +33,15 @@ pub(crate) fn lower_function_body(
 ) -> Result<()> {
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost entry=g@; }
-    statements(g, body, false)?;
+    #[cfg(verus_keep_ghost)]
+    let mut layout = verus_exec_expr!(Ghost(empty_layout(g@.code.len() as int)));
+    statements(
+        g,
+        body,
+        false,
+        #[cfg(verus_keep_ghost)]
+        &mut layout,
+    )?;
     if main && !g.exits.is_empty() {
         return failure("break outside loop");
     }

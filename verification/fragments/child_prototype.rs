@@ -131,7 +131,7 @@ proof fn child_means_body(before:Gen,parent:Gen,entry:Gen,p:Proto,body:Block,x:C
     requires prepared_child(before,parent,entry,p,body), 0<=entry.top<=255,
         (!x.l.hidden && entry.scope.flags!=2 || entry.code.len()>0 && tag(entry.code[0])==83),
         !close_pending(store(entry,x,c).log,entry.top),
-        statement::block_run(body,entry.scope,x,store(entry,x,c)).is_some(),
+        statement::linear_block_run(body,entry.scope,x,store(entry,x,c)).is_some(),
         forall |b:Gen| #[trigger] child_fallthrough(entry,b,body) && p.code@==b.code && closure_bindings(parent,p,b.captured)
             ==> statement::begins(entry.code.len() as int,b,x,p.code@,c) && b.exits==entry.exits,
     ensures exists |b:Gen| b.code==p.code@ && #[trigger] body_returns(b,x,c,entry.top,

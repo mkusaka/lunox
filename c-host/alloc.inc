@@ -343,7 +343,6 @@ lua_State *lua_newstate(lua_Alloc f, void *ud, unsigned seed) {
     shared(L)->callbacks = NULL;  /* use the main stack after init_stack */
     shared(L)->pointers = box->initial_pointers;
     shared(L)->callback_capacity = shared(L)->pointer_capacity = INITIAL_HANDLES;
-    shared(L)->spare_upvalues = box->initial_upvalues;
     shared(L)->remaining_upvalues = INITIAL_UPVALUES;
     lua_setallocf(L,f,ud);
     shared(L)->seed = seed;

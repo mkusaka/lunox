@@ -97,14 +97,10 @@ fn pack_into_fields(l:&Layout,mut log:Vec<Entry>,id:usize,args:Vec<Value>) -> (o
     log
 }
 
-closed spec fn raw_key(key:Value) -> Value {
-    if let Value::FloatImmediate(i)=key { Value::Int(i) } else { key }
-}
-
 proof fn positional_lookup(log:Seq<Entry>,id:usize,values:Seq<Value>,key:Value)
     requires values.len()<=i64::MAX, raw(log,Address {table:id,key})==Value::Nil,
     ensures raw(positional_fields(log,id,values),Address {table:id,key})==
-        if key is Int && 1<=key->Int_0<=values.len() { values[key->Int_0-1] } else { Value::Nil },
+        match bind::table_key(key) { Some(Value::Int(k)) if 1<=k<=values.len() => values[k as int-1], _=>Value::Nil },
     decreases values.len(),
 {
     reveal(positional_fields);
@@ -113,25 +109,26 @@ proof fn positional_lookup(log:Seq<Entry>,id:usize,values:Seq<Value>,key:Value)
         let entry=Entry::Write {at,value:values.last()};
         let before=positional_fields(log,id,values.drop_last());
         crate::bindings::last_write(before,entry,Address {table:id,key});
-        if key!=at.key {
+        if bind::table_key(key)!=Some(at.key) {
             positional_lookup(log,id,values.drop_last(),key);
-            if key is Int && 1<=key->Int_0<values.len() { assert(values.drop_last()[key->Int_0-1]==values[key->Int_0-1]); }
+            if let Some(Value::Int(k))=bind::table_key(key) {
+                if 1<=k<values.len() { assert(values.drop_last()[k as int-1]==values[k as int-1]); }
+            }
         }
     }
 }
 
 proof fn indexed_pack_lookup(l:&Layout,log:Seq<Entry>,id:usize,key:Value)
-    requires l.args.len()<=i64::MAX, raw(log,Address {table:id,key:raw_key(key)})==Value::Nil,
-    ensures raw(packed_fields(l,log,id,l.args@),Address {table:id,key:raw_key(key)})==variadic::indexed(l,key),
+    requires l.args.len()<=i64::MAX, raw(log,Address {table:id,key})==Value::Nil,
+    ensures raw(packed_fields(l,log,id,l.args@),Address {table:id,key})==variadic::indexed(l,key),
 {
     reveal(packed_fields);
-    reveal(raw_key);
     variadic::indexed_value_meaning(l,key);
     let n=Value::Text(l.n_token,1);
     let entry=Entry::Write {at:Address {table:id,key:n},value:Value::Int(l.args.len() as i64)};
     let before=positional_fields(log,id,l.args@);
-    crate::bindings::last_write(before,entry,Address {table:id,key:raw_key(key)});
-    positional_lookup(log,id,l.args@,raw_key(key));
+    crate::bindings::last_write(before,entry,Address {table:id,key});
+    positional_lookup(log,id,l.args@,key);
 }
 
 // A key evaluation that asks the world may mutate public tables. Under
@@ -146,14 +143,14 @@ proof fn indexed_after_reply(l:&Layout,id:usize,initial:Seq<Entry>,h:Heap,req:Re
         let (vs,next)=ask(req,operands,h).unwrap();
         let key=first_result(vs);
         &&& ask(req,operands,public_heap(id,h))==Some((vs,public_heap(id,next)))
-        &&& raw(next.log,Address {table:id,key:raw_key(key)})==variadic::indexed(l,key)
+        &&& raw(next.log,Address {table:id,key})==variadic::indexed(l,key)
         &&& variadic::indexed(l,key)!=Value::Table(id)
         &&& inaccessible(id,vs,next)
     }),
 {
     let key=first_result(ask(req,operands,h).unwrap().0);
     indexed_pack_lookup(l,initial,id,key);
-    framed_ask(id,req,operands,h,Address {table:id,key:raw_key(key)});
+    framed_ask(id,req,operands,h,Address {table:id,key});
     variadic::indexed_value_meaning(l,key);
 }
 
@@ -166,7 +163,6 @@ proof fn initial_packed_args(l:&Layout,log:Seq<Entry>,id:usize)
     let n=Value::Text(l.n_token,1);
     indexed_pack_lookup(l,log,id,n);
     variadic::indexed_value_meaning(l,n);
-    reveal(raw_key);
     assert forall |i:int| 0<=i<l.args.len() implies
         #[trigger] raw(table,Address {table:id,key:Value::Int((i+1) as i64)})==l.args@[i] by {
         indexed_pack_lookup(l,log,id,Value::Int((i+1) as i64));
@@ -223,7 +219,7 @@ proof fn variadic_body(fixed:Gen,a:Gen,b:Gen,name:Seq<char>,body:Block,x:Ctx,ini
             a.scope.flags==2 && id==initial.2 && id<usize::MAX && c==after_packing(&x.l,initial,id) && x.l.args.len()<=1073741823
             && forall |key:Value| #[trigger] raw(initial.1,Address {table:id,key})==Value::Nil
         },
-        !close_pending(store(a,x,c).log,a.top), super::statement::block_run(body,a.scope,x,store(a,x,c)).is_some(),
+        !close_pending(store(a,x,c).log,a.top), super::statement::linear_block_run(body,a.scope,x,store(a,x,c)).is_some(),
     ensures a.scope.vararg.is_some() ==> confined_block(name,body,None),
         extra_values(a.scope,x.l,store(a,x,c))==Some(extras(args,fixed.top,true)),
         super::function_body::body_returns(b,x,c,a.top,super::statement::block_run(body,a.scope,x,store(a,x,c))),

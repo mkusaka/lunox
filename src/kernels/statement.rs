@@ -13,7 +13,8 @@ use crate::{
         constants::can_emit_self,
         emitter::{byte, jump},
         expression::{
-            compare, expression, literal_truth, load, local_math, operand, place, read, unparen,
+            compare, expression, fallthrough_operand, literal_truth, load, local_math, operand,
+            place, read, unparen,
         },
         local_function::local_function,
         loop_words::loop_words,
@@ -164,8 +165,8 @@ pub(crate) fn store_field(
         proof_decl! { let ghost constant = literal; }
         #[cfg(verus_keep_ghost)]
         proof! {
-            if table_lowering::fixed_table(*value) { folding::constructor_does_not_fold(*value); }
-            assert(!table_lowering::fixed_table(*value));
+            if table_lowering::table_expr(*value) { folding::constructor_does_not_fold(*value); }
+            assert(!table_lowering::table_expr(*value));
             literal_constant(*value, constant);
         }
         let k = g.constant(literal);
@@ -401,10 +402,12 @@ pub(crate) fn call_operands(g: &mut Generator<'_>, expr: &Expr, base: usize) -> 
     proof! { same(start); }
     let (args, offset) = match expr {
         Expr::Call(func, args, _) => {
-            expression(g, func, base)?;
+            let target = fallthrough_operand(func);
+            expression(g, target, base)?;
             #[cfg(verus_keep_ghost)]
             proof! {
                 callee = g@;
+                equivalent_operand(start, callee, *target, **func, base as int);
                 let es = seq![**func];
                 no_values(start, start, es, base as int);
                 next_value(start, start, start, callee, es, 0, base as int);
@@ -608,7 +611,8 @@ fn return_values(g: &mut Generator<'_>, base: usize, count: usize) -> Result<()>
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires sane(old(g)@), old(g)@.top <= 255,
     ensures out.is_ok() ==> returned(old(g)@, final(g)@, exprs@, old(g).inside_closing_scope)
-        && grows(old(g)@, final(g)@) && returned_values(old(g)@, final(g)@, exprs@),
+        && grows(old(g)@,final(g)@) && returned_values(old(g)@,final(g)@,exprs@,old(g).inside_closing_scope)
+        && (old(g).inside_closing_scope ==> closing_returned(old(g)@,final(g)@,exprs@)),
     decreases exprs@,2int,
 ))]
 pub(crate) fn return_statement(g: &mut Generator<'_>, exprs: &[Expr]) -> Result<()> {
@@ -662,6 +666,9 @@ pub(crate) fn return_statement(g: &mut Generator<'_>, exprs: &[Expr]) -> Result<
         Ok(())
     } else {
         let b = list(g, exprs, base)?;
+        if let Some(Expr::Function(_, _, _, info)) = exprs.last() {
+            g.move_to_line(info.last);
+        }
         #[cfg(verus_keep_ghost)]
         proof_decl! { let ghost ready = g@; }
         return_values(g, base, b)?;
@@ -1053,17 +1060,25 @@ pub(crate) fn local_declaration(
     Ok(())
 }
 
-// Fuse two adjacent LOADNIL words whose registers touch. Both come from
-// straight-line declarations or assignments, so no jump lands between
-// them, and no flushed instruction is removed.
+// A marked entry may start at the first LOADNIL, but never at the removed one.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires 0 < pc, old(g)@.code.len() == pc + 1,
-    ensures out.is_ok() ==> if touching(old(g)@.code[pc - 1], old(g)@.code[pc as int]) {
-        exists |w: u32| covers(w, old(g)@.code[pc - 1], old(g)@.code[pc as int])
-            && final(g)@ == (Gen { code: #[trigger] old(g)@.code.take(pc - 1).push(w), ..old(g)@ })
-    } else { final(g)@ == old(g)@ },
+    ensures out.is_ok() ==> {
+        &&& forall |at:int| 0<=at<old(g)@.code.len() && at<=old(g).last_label_pc ==> {
+            &&& at<final(g)@.code.len()
+            &&& #[trigger] final(g)@.code[at] == old(g)@.code[at] || at==pc-1
+        }
+        &&& final(g)@!=old(g)@ ==> old(g).last_label_pc<pc
+        &&& if pc>old(g).last_label_pc && touching(old(g)@.code[pc - 1], old(g)@.code[pc as int]) {
+            exists |w: u32| covers(w, old(g)@.code[pc - 1], old(g)@.code[pc as int])
+                && final(g)@ == (Gen { code: #[trigger] old(g)@.code.take(pc - 1).push(w), ..old(g)@ })
+        } else { final(g)@ == old(g)@ }
+    },
 ))]
 pub(crate) fn merge_nil(g: &mut Generator<'_>, pc: usize) -> Result<()> {
+    if pc <= g.last_label_pc {
+        return Ok(());
+    }
     let prev = g.proto.code[pc - 1];
     let curr = g.proto.code[pc];
     let (a, b) = ((prev >> 7) & 255, (prev >> 16) & 255);
@@ -1105,10 +1120,16 @@ pub(crate) fn merge_nil(g: &mut Generator<'_>, pc: usize) -> Result<()> {
     requires sane(old(g)@),
     ensures out.is_ok() ==> entered(old(g)@, final(g)@) && housed(old(g)@, final(g)@)
         && steps(old(g)@, final(g)@, one(*stmt, old(g)@.scope))
+        && layout_site(*stmt, final(layout)@) && final(layout)@.left == old(g)@.code.len()
+        && final(layout)@.right == final(g)@.code.len()
         && (*stmt is Local || *stmt is CloseLocal || *stmt is Assign ==> final(g)@.exits == old(g)@.exits),
     decreases stmt, 5int,
 ))]
-pub(crate) fn statement(g: &mut Generator<'_>, stmt: &Stmt) -> Result<()> {
+pub(crate) fn statement(
+    g: &mut Generator<'_>,
+    stmt: &Stmt,
+    #[cfg(verus_keep_ghost)] layout: &mut Ghost<LayoutSite>,
+) -> Result<()> {
     // Not proved unreachable: lowering outside the kernels moves `top`. Every
     // generated and upstream source compiles without reaching it.
     if g.top > g.proto.max_stack as usize {
@@ -1116,7 +1137,9 @@ pub(crate) fn statement(g: &mut Generator<'_>, stmt: &Stmt) -> Result<()> {
     }
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost start = g@; }
-    match stmt {
+    #[cfg(verus_keep_ghost)]
+    let mut blocks = verus_exec_expr!(Ghost(Seq::<LayoutBlock>::empty()));
+    let out = match stmt {
         Stmt::LocalFunction(name, rhs) => local_function(g, name, rhs),
         Stmt::Local(names, exprs) => {
             local_declaration(g, names, exprs, None)?;
@@ -1137,37 +1160,106 @@ pub(crate) fn statement(g: &mut Generator<'_>, stmt: &Stmt) -> Result<()> {
             Ok(())
         }
         Stmt::Do(body) => {
-            scope(g, body)?;
+            #[cfg(verus_keep_ghost)]
+            let mut child = verus_exec_expr!(Ghost(empty_layout(0)));
+            scope(
+                g,
+                body,
+                #[cfg(verus_keep_ghost)]
+                &mut child,
+            )?;
+            #[cfg(verus_keep_ghost)]
+            {
+                blocks = verus_exec_expr!(Ghost(Seq::empty().push(child@)));
+            }
             #[cfg(verus_keep_ghost)]
             proof! { do_step(start, g@, *stmt, *body); }
             Ok(())
         }
         Stmt::If(branches, fallback) => {
-            conditional(g, branches, fallback)?;
+            conditional(
+                g,
+                branches,
+                fallback,
+                #[cfg(verus_keep_ghost)]
+                &mut blocks,
+            )?;
             #[cfg(verus_keep_ghost)]
             proof! { if_step(start, g@, *stmt, *branches, *fallback); }
             Ok(())
         }
         Stmt::Repeat(body, until) => {
-            repeat_loop(g, body, until)?;
+            #[cfg(verus_keep_ghost)]
+            let mut child = verus_exec_expr!(Ghost(empty_layout(0)));
+            repeat_loop(
+                g,
+                body,
+                until,
+                #[cfg(verus_keep_ghost)]
+                &mut child,
+            )?;
+            #[cfg(verus_keep_ghost)]
+            {
+                blocks = verus_exec_expr!(Ghost(Seq::empty().push(child@)));
+            }
             #[cfg(verus_keep_ghost)]
             proof! { repeat_step(start, g@, *stmt, *body, *until); }
             Ok(())
         }
         Stmt::For(name, first, last, step, body) => {
-            numeric_loop(g, name, first, last, step, body)?;
+            #[cfg(verus_keep_ghost)]
+            let mut child = verus_exec_expr!(Ghost(empty_layout(0)));
+            numeric_loop(
+                g,
+                name,
+                first,
+                last,
+                step,
+                body,
+                #[cfg(verus_keep_ghost)]
+                &mut child,
+            )?;
+            #[cfg(verus_keep_ghost)]
+            {
+                blocks = verus_exec_expr!(Ghost(Seq::empty().push(child@)));
+            }
             #[cfg(verus_keep_ghost)]
             proof! { counted_step(start, g@, *stmt, *name, *first, *last, *step, *body); }
             Ok(())
         }
         Stmt::ForIn(names, values, body) => {
-            generic_loop(g, names, values, body)?;
+            #[cfg(verus_keep_ghost)]
+            let mut child = verus_exec_expr!(Ghost(empty_layout(0)));
+            generic_loop(
+                g,
+                names,
+                values,
+                body,
+                #[cfg(verus_keep_ghost)]
+                &mut child,
+            )?;
+            #[cfg(verus_keep_ghost)]
+            {
+                blocks = verus_exec_expr!(Ghost(Seq::empty().push(child@)));
+            }
             #[cfg(verus_keep_ghost)]
             proof! { generic_step(start, g@, *stmt, *names, *values, *body); }
             Ok(())
         }
         Stmt::While(condition, body) => {
-            while_loop(g, condition, body)?;
+            #[cfg(verus_keep_ghost)]
+            let mut child = verus_exec_expr!(Ghost(empty_layout(0)));
+            while_loop(
+                g,
+                condition,
+                body,
+                #[cfg(verus_keep_ghost)]
+                &mut child,
+            )?;
+            #[cfg(verus_keep_ghost)]
+            {
+                blocks = verus_exec_expr!(Ghost(Seq::empty().push(child@)));
+            }
             #[cfg(verus_keep_ghost)]
             proof! { while_step(start, g@, *stmt, *condition, *body); }
             Ok(())
@@ -1179,9 +1271,11 @@ pub(crate) fn statement(g: &mut Generator<'_>, stmt: &Stmt) -> Result<()> {
             Ok(())
         }
         Stmt::Return(values) => {
+            #[cfg(verus_keep_ghost)]
+            proof_decl! { let ghost closing = g.inside_closing_scope; }
             return_statement(g, values)?;
             #[cfg(verus_keep_ghost)]
-            proof! { return_step(start, g@, *stmt, *values); }
+            proof! { return_step(start,g@,*stmt,*values,closing); }
             Ok(())
         }
         Stmt::Break => {
@@ -1195,7 +1289,12 @@ pub(crate) fn statement(g: &mut Generator<'_>, stmt: &Stmt) -> Result<()> {
             Ok(())
         }
         _ => g.other_statement(stmt),
+    };
+    #[cfg(verus_keep_ghost)]
+    {
+        *layout = verus_exec_expr!(Ghost(LayoutSite {left:start.code.len() as int,right:g@.code.len() as int,blocks:blocks@}));
     }
+    out
 }
 
 // The statements of a block, whose locals stay declared.
@@ -1204,12 +1303,19 @@ pub(crate) fn statement(g: &mut Generator<'_>, stmt: &Stmt) -> Result<()> {
     ensures out.is_ok() ==> entered(old(g)@, final(g)@) && housed(old(g)@, final(g)@)
         && runs(old(g)@, Gen { top: old(g)@.top, ..final(g)@ }, body_meaning(*body, old(g)@.scope))
         && out.unwrap() == declares_closer(body@, body@.len() as int)
+        && layout_block(*body, final(layout)@) && final(layout)@.left == old(g)@.code.len()
+        && final(layout)@.right == final(g)@.code.len()
         && (empty_block(*body) ==> final(g)@ == old(g)@)
         && (!declares_label(body@) ==>
             steps(old(g)@, final(g)@, upto(body@, old(g)@.scope, body@.len() as int))),
     decreases body, 1int,
 ))]
-pub(crate) fn statements(g: &mut Generator<'_>, body: &Block, repeat: bool) -> Result<bool> {
+pub(crate) fn statements(
+    g: &mut Generator<'_>,
+    body: &Block,
+    repeat: bool,
+    #[cfg(verus_keep_ghost)] layout: &mut Ghost<LayoutBlock>,
+) -> Result<bool> {
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost first = g@; }
     let declared = g.declare_labels(body, repeat)?;
@@ -1221,6 +1327,7 @@ pub(crate) fn statements(g: &mut Generator<'_>, body: &Block, repeat: bool) -> R
     #[cfg(verus_keep_ghost)]
     proof_decl! {
         let ghost mut m = first;
+        let ghost mut sites = Seq::<LayoutSite>::empty();
         let ghost mut before = upto(body@, first.scope, 0);
         let ghost mut last: spec_fn(Scope) -> Steps = |h: Scope| one(body@[0], h);
     }
@@ -1229,9 +1336,14 @@ pub(crate) fn statements(g: &mut Generator<'_>, body: &Block, repeat: bool) -> R
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant i <= body.len(), sane(first), entered(first, g@), housed(first, g@),
             steps(first, g@, upto(body@, first.scope, i as int)),
+            sites.len() == i, ordered_sites(sites),
+            forall |j:int| 0<=j<i ==> ({
+                let p=#[trigger] sites[j]; first.code.len()<=p.left<=p.right<=g@.code.len() && layout_site(body@[j],p)
+            }),
             close_local == declares_closer(body@, i as int),
             i == 0 ==> g@ == first && !previous_nil,
             previous_nil ==> i>0 && !(body@[i as int-1] is Label)
+                && sites.last().left+1==g@.code.len() && sites.last().right==g@.code.len()
                 && open_nil(first, m, g@, before, last, upto(body@, first.scope, i as int)),
         decreases body.len() - i,
     ))]
@@ -1240,7 +1352,18 @@ pub(crate) fn statements(g: &mut Generator<'_>, body: &Block, repeat: bool) -> R
         let pc = g.position();
         #[cfg(verus_keep_ghost)]
         proof_decl! { let ghost old_gen = g@; }
-        statement(g, &body[i])?;
+        #[cfg(verus_keep_ghost)]
+        let mut site = verus_exec_expr!(Ghost(LayoutSite {
+            left: 0,
+            right: 0,
+            blocks: Seq::empty()
+        }));
+        statement(
+            g,
+            &body[i],
+            #[cfg(verus_keep_ghost)]
+            &mut site,
+        )?;
         #[cfg(verus_keep_ghost)]
         proof_decl! { let ghost new_gen = g@; }
         #[cfg(verus_keep_ghost)]
@@ -1270,6 +1393,20 @@ pub(crate) fn statements(g: &mut Generator<'_>, body: &Block, repeat: bool) -> R
                 }
             }
         }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let p = if fuse && g@ != new_gen {
+                layout_fused(body@[i as int],site@);
+                LayoutSite {left:site@.left-1,right:site@.right-1,..site@}
+            } else { site@ };
+            assert(first.code.len()<=p.left<=p.right<=g@.code.len());
+            assert(old_gen.code.len()<=g@.code.len());
+            if i>0 { assert(sites.last()==sites[i as int-1]); }
+            if current_nil { assert(p.left+1==p.right && p.right==g@.code.len()); }
+            let next = LayoutBlock {left:first.code.len() as int,right:g@.code.len() as int,sites:sites.push(p)};
+            layout_append(*body,sites,next,p);
+            sites = next.sites;
+        }
         previous_nil = current_nil;
         close_local |= matches!(body[i], Stmt::CloseLocal(..));
         i += 1;
@@ -1287,6 +1424,11 @@ pub(crate) fn statements(g: &mut Generator<'_>, body: &Block, repeat: bool) -> R
         #[cfg(verus_keep_ghost)]
         proof! { relabelled(first, ran, g@, *body); }
     }
+    #[cfg(verus_keep_ghost)]
+    {
+        *layout = verus_exec_expr!(Ghost(LayoutBlock {left:first.code.len() as int,right:g@.code.len() as int,sites}));
+        proof! { layout_finish(*body,layout@); }
+    }
     Ok(close_local)
 }
 
@@ -1295,11 +1437,17 @@ pub(crate) fn statements(g: &mut Generator<'_>, body: &Block, repeat: bool) -> R
     requires sane(old(g)@),
     ensures out.is_ok() ==> widened(old(g)@, final(g)@)
         && runs(old(g)@, final(g)@, block_meaning(*body, old(g)@.scope))
+        && layout_block(*body,final(layout)@) && child_at(final(layout)@,old(g)@.code.len() as int,final(g)@.code.len() as int)
+        && final(layout)@.left == old(g)@.code.len()
         && (empty_block(*body) ==> final(g)@ == old(g)@)
         && (exists |inner: Gen| #[trigger] scope_boundary(old(g)@,inner,final(g)@,old(g).proto.protos.len(),final(g).proto.protos@)),
     decreases body, 2int,
 ))]
-pub(crate) fn scope(g: &mut Generator<'_>, body: &Block) -> Result<()> {
+pub(crate) fn scope(
+    g: &mut Generator<'_>,
+    body: &Block,
+    #[cfg(verus_keep_ghost)] layout: &mut Ghost<LayoutBlock>,
+) -> Result<()> {
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost start = g@; }
     g.begin_locals();
@@ -1307,7 +1455,13 @@ pub(crate) fn scope(g: &mut Generator<'_>, body: &Block) -> Result<()> {
     let locals = g.locals.len();
     let top = g.top;
     let previous = g.inside_closing_scope;
-    let direct_close = statements(g, body, false)?;
+    let direct_close = statements(
+        g,
+        body,
+        false,
+        #[cfg(verus_keep_ghost)]
+        layout,
+    )?;
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost inner = g@; let ghost children = g.proto.protos@; }
     if g.top > top && (direct_close || g.inside_closing_scope || g.captures_since(first_child)) {
@@ -1381,40 +1535,65 @@ pub(crate) fn parameter_slots(params: &[String]) -> Vec<(String, usize)> {
     locals
 }
 
+#[cfg(not(verus_keep_ghost))]
+use super::sequence as close_scan;
+
 // A while loop. Its breaks land behind it, before the CLOSE for what an
 // iteration may have left open.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires sane(old(g)@),
     ensures out.is_ok() ==> grows(old(g)@, final(g)@)
+        && layout_block(*body,final(layout)@) && child_at(final(layout)@,old(g)@.code.len() as int,final(g)@.code.len() as int)
         && forall |n: nat| runs(old(g)@, final(g)@, #[trigger] left_loop(*test, *body, old(g)@.scope, n)),
     decreases Stmt::While(*test,*body),4int,
 ))]
 #[inline(never)]
-pub(crate) fn while_loop(g: &mut Generator<'_>, test: &Expr, body: &Block) -> Result<()> {
+pub(crate) fn while_loop(
+    g: &mut Generator<'_>,
+    test: &Expr,
+    body: &Block,
+    #[cfg(verus_keep_ghost)] layout: &mut Ghost<LayoutBlock>,
+) -> Result<()> {
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost start = g@; }
     let base = g.top;
     let outer = g.exits.len();
-    let (first_child, body_start) = while_words(g, test, body)?;
+    let (first_child, body_start) = while_words(
+        g,
+        test,
+        body,
+        #[cfg(verus_keep_ghost)]
+        layout,
+    )?;
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost words = g@; }
     if g.exits.len() > outer {
         g.finish_loop(outer)?;
         #[cfg(verus_keep_ghost)]
         proof_decl! { let ghost patched = g@; }
-        if g.captures_since(first_child) || g.closer_since(body_start) {
+        if g.captures_since(first_child) || close_scan::has_closer_since(&g.proto.code, body_start)
+        {
             g.emit(Op::Close, base, 0, 0)?;
         }
         #[cfg(verus_keep_ghost)]
         proof! {
             assert(words.exits.take(outer as int) =~= start.exits);
-            looped_out(start, words, patched, g@, *test, *body);
+            if g@ == patched {
+                assert(no_tbc_words(start,words,body_start as int)) by {
+                    reveal(no_tbc_words);
+                    assert forall |i: int| body_start <= i < words.code.len() && !stopped(start,words,i)
+                        implies tag(#[trigger] words.code[i]) != 55 && tag(words.code[i]) != 75 by {
+                            assert(words.code[i] == patched.code[i]);
+                        }
+                }
+            }
+            looped_out(start, words, patched, g@, body_start as int, *test, *body);
         }
     } else {
         #[cfg(verus_keep_ghost)]
         proof! {
             assert(words.exits =~= start.exits);
-            looped_out(start, words, words, words, *test, *body);
+            looped_out(start, words, words, words, body_start as int, *test, *body);
         }
     }
     Ok(())
@@ -1465,13 +1644,17 @@ impl Generator<'_> {
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires sane(old(g)@),
     ensures out.is_ok() ==> widened(old(g)@, final(g)@)
-        && forall |n: nat| runs(old(g)@, final(g)@, #[trigger] looped(*test, *body, old(g)@.scope, n)),
+        && layout_block(*body,final(layout)@) && child_at(final(layout)@,old(g)@.code.len() as int,final(g)@.code.len() as int)
+        && out.unwrap().1 <= final(g)@.code.len()
+        && forall |n: nat| runs(old(g)@, final(g)@, #[trigger] looped(*test, *body, old(g)@.scope, n))
+            && no_tbc_exit(old(g)@,final(g)@,out.unwrap().1 as int,looped(*test,*body,old(g)@.scope,n)),
     decreases Stmt::While(*test,*body),3int,
 ))]
 pub(crate) fn while_words(
     g: &mut Generator<'_>,
     test: &Expr,
     body: &Block,
+    #[cfg(verus_keep_ghost)] layout: &mut Ghost<LayoutBlock>,
 ) -> Result<(usize, usize)> {
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost start = g@; }
@@ -1490,7 +1673,12 @@ pub(crate) fn while_words(
     proof_decl! { let ghost tested = g@; }
     let first_child = g.child_count();
     let body_start = g.position();
-    scope(g, body)?;
+    scope(
+        g,
+        body,
+        #[cfg(verus_keep_ghost)]
+        layout,
+    )?;
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost ran = g@; }
     let line = g.enter_last_line();
@@ -1515,11 +1703,17 @@ pub(crate) fn while_words(
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires sane(old(g)@),
     ensures out.is_ok() ==> widened(old(g)@, final(g)@) && final(g)@.exits == old(g)@.exits
-        && forall |n: nat| runs(old(g)@, final(g)@, #[trigger] left(turned(*body, *until, old(g)@.scope, n))),
+        && layout_block(*body,final(layout)@) && child_at(final(layout)@,old(g)@.code.len() as int,final(g)@.code.len() as int)
+        && forall |n: nat| runs(old(g)@,final(g)@,#[trigger] repeat_finished(*body,*until,old(g)@.scope,n)),
     decreases Stmt::Repeat(*body,*until),3int,
 ))]
 #[inline(never)]
-pub(crate) fn repeat_loop(g: &mut Generator<'_>, body: &Block, until: &Expr) -> Result<()> {
+pub(crate) fn repeat_loop(
+    g: &mut Generator<'_>,
+    body: &Block,
+    until: &Expr,
+    #[cfg(verus_keep_ghost)] layout: &mut Ghost<LayoutBlock>,
+) -> Result<()> {
     #[cfg(verus_keep_ghost)]
     proof! {
         let whole=Stmt::Repeat(*body,*until);
@@ -1533,7 +1727,13 @@ pub(crate) fn repeat_loop(g: &mut Generator<'_>, body: &Block, until: &Expr) -> 
     let locals = g.locals.len();
     let previous = g.inside_closing_scope;
     let first_child = g.child_count();
-    statements(g, body, true)?;
+    let direct_close = statements(
+        g,
+        body,
+        true,
+        #[cfg(verus_keep_ghost)]
+        layout,
+    )?;
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost inner = g@; }
     let test = literal_truth(until) != Some(true);
@@ -1547,7 +1747,7 @@ pub(crate) fn repeat_loop(g: &mut Generator<'_>, body: &Block, until: &Expr) -> 
     proof_decl! { let ghost read = g@; }
     // The condition is inside the iteration's lexical scope and can
     // itself create the first closure over a loop-local register.
-    let cleanup = g.inside_closing_scope || g.captures_since(first_child);
+    let cleanup = direct_close || g.inside_closing_scope || g.captures_since(first_child);
     if test {
         // Test while the locals are live. A close handler may call
         // back into Lua or mutate an upvalue used in the condition.
@@ -1571,6 +1771,7 @@ pub(crate) fn repeat_loop(g: &mut Generator<'_>, body: &Block, until: &Expr) -> 
         proof! {
             assert(pushed(kept, backed, back));
             retried_words(start, inner, read, tested, jumped, kept, backed, g@, *until);
+            assert(direct_close ==> retry_has_close(read,g@));
         }
     }
     #[cfg(verus_keep_ghost)]
@@ -1626,6 +1827,7 @@ pub(crate) fn repeat_loop(g: &mut Generator<'_>, body: &Block, until: &Expr) -> 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires sane(old(g)@), old(g)@.top <= 255,
     ensures out.is_ok() ==> widened(old(g)@, final(g)@) && final(g)@.exits == old(g)@.exits
+        && layout_block(*body,final(layout)@) && child_at(final(layout)@,old(g)@.code.len() as int,final(g)@.code.len() as int)
         && runs(old(g)@, final(g)@, left(counted(*name, *first, *last, **step, *body, old(g)@.scope))),
     decreases Stmt::For(*name,*first,*last,*step,*body),3int,
 ))]
@@ -1638,6 +1840,7 @@ pub(crate) fn numeric_loop(
     last: &Expr,
     step: &Box<Expr>,
     body: &Block,
+    #[cfg(verus_keep_ghost)] layout: &mut Ghost<LayoutBlock>,
 ) -> Result<()> {
     #[cfg(verus_keep_ghost)]
     proof! {
@@ -1666,15 +1869,21 @@ pub(crate) fn numeric_loop(
     let first_child = g.child_count();
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost prepared = g@; }
-    scope(g, body)?;
+    scope(
+        g,
+        body,
+        #[cfg(verus_keep_ghost)]
+        layout,
+    )?;
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost ran = g@; }
     if g.captures_register(first_child, base + 2) {
         g.emit(Op::Close, base + 2, 0, 0)?;
     }
+    let end = g.for_end_line()?;
     let (header, back) = match loop_words(byte(base)?, pc, g.position(), false) {
         Some(words) => words,
-        None => return failure("bytecode index out of range"),
+        None => return Generator::for_span_error(end),
     };
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost closed = g@; }
@@ -1745,6 +1954,7 @@ pub(crate) fn numeric_loop(
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires sane(old(g)@), old(g)@.top <= 255,
     ensures out.is_ok() ==> grows(old(g)@, final(g)@)
+        && layout_block(*body,final(layout)@) && child_at(final(layout)@,old(g)@.code.len() as int,final(g)@.code.len() as int)
         && runs(old(g)@, final(g)@, generic_meaning(names@, values@, *body, old(g)@.scope)),
     decreases Stmt::ForIn(*names,*values,*body),3int,
 ))]
@@ -1755,6 +1965,7 @@ pub(crate) fn generic_loop(
     names: &Vec<String>,
     values: &Vec<Expr>,
     body: &Block,
+    #[cfg(verus_keep_ghost)] layout: &mut Ghost<LayoutBlock>,
 ) -> Result<()> {
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost start = g@; }
@@ -1821,16 +2032,22 @@ pub(crate) fn generic_loop(
     let first_child = g.child_count();
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost prepared = g@; }
-    scope(g, body)?;
+    scope(
+        g,
+        body,
+        #[cfg(verus_keep_ghost)]
+        layout,
+    )?;
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost ran = g@; }
     g.inside_closing_scope = previous;
     if g.captures_since(first_child) {
         g.emit(Op::Close, base + 3, 0, 0)?;
     }
+    let end = g.for_end_line()?;
     let (header, back) = match loop_words(byte(base)?, prep, g.position(), true) {
         Some(words) => words,
-        None => return failure("bytecode index out of range"),
+        None => return Generator::for_span_error(end),
     };
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost closed = g@; }
@@ -1927,7 +2144,12 @@ pub(crate) fn generic_loop(
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires sane(old(g)@),
     ensures out.is_ok() ==> widened(old(g)@, final(g)@)
-        && runs(old(g)@, final(g)@, choice(branches@, *fallback, old(g)@.scope)),
+        && runs(old(g)@, final(g)@, choice(branches@, *fallback, old(g)@.scope))
+        && final(layout)@.len()==branches@.len()+1
+        && layout_block(*fallback,final(layout)@[branches@.len() as int])
+        && child_at(final(layout)@[branches@.len() as int],old(g)@.code.len() as int,final(g)@.code.len() as int)
+        && forall |j:int| 0<=j<branches@.len() ==> layout_block(branches@[j].1,#[trigger] final(layout)@[j])
+            && child_at(final(layout)@[j],old(g)@.code.len() as int,final(g)@.code.len() as int),
     decreases Stmt::If(*branches, *fallback), 4int,
 ))]
 #[inline(never)]
@@ -1936,9 +2158,10 @@ pub(crate) fn conditional(
     g: &mut Generator<'_>,
     branches: &Vec<(Expr, Block)>,
     fallback: &Block,
+    #[cfg(verus_keep_ghost)] layout: &mut Ghost<Seq<LayoutBlock>>,
 ) -> Result<()> {
     #[cfg(verus_keep_ghost)]
-    proof_decl! { let ghost start = g@; }
+    proof_decl! { let ghost start = g@; let ghost mut blocks=Seq::<LayoutBlock>::empty(); }
     #[cfg(verus_keep_ghost)]
     proof! { no_branches(start, branches@, *fallback); }
     let mut ends: Vec<usize> = Vec::new();
@@ -1947,6 +2170,9 @@ pub(crate) fn conditional(
         invariant
             i <= branches.len(), start == old(g)@, sane(start), widened(start, g@),
             branched(start, g@, branches@, *fallback, i as int, ends@),
+            blocks.len()==i,
+            forall |j:int| 0<=j<i ==> layout_block(branches@[j].1,#[trigger] blocks[j])
+                && child_at(blocks[j],start.code.len() as int,g@.code.len() as int),
             forall |j: int| 0 <= j < ends@.len() ==> start.code.len() <= #[trigger] ends@[j] < g@.code.len()
                 && !stopped(start, g@, ends@[j] as int),
         decreases branches.len() - i,
@@ -1968,7 +2194,14 @@ pub(crate) fn conditional(
         let skip = condition(g, test)?;
         #[cfg(verus_keep_ghost)]
         proof_decl! { let ghost g1 = g@; }
-        scope(g, body)?;
+        #[cfg(verus_keep_ghost)]
+        let mut child = verus_exec_expr!(Ghost(empty_layout(0)));
+        scope(
+            g,
+            body,
+            #[cfg(verus_keep_ghost)]
+            &mut child,
+        )?;
         #[cfg(verus_keep_ghost)]
         proof_decl! { let ghost g2 = g@; }
         if i + 1 < branches.len() || !fallback.is_empty() {
@@ -1981,7 +2214,10 @@ pub(crate) fn conditional(
         proof_decl! { let ghost g3 = g@; }
         g.patch(skip)?;
         #[cfg(verus_keep_ghost)]
-        proof! { next_branch(start, g0, g1, g2, g3, g@, branches@, *fallback, i as int, before, ends@); }
+        proof! {
+            next_branch(start, g0, g1, g2, g3, g@, branches@, *fallback, i as int, before, ends@);
+            blocks=blocks.push(child@);
+        }
         i += 1;
     }
     #[cfg(verus_keep_ghost)]
@@ -1991,13 +2227,28 @@ pub(crate) fn conditional(
         let whole = Stmt::If(*branches, *fallback);
         assert(decreases_to!(whole => whole->If_1));
     }
-    scope(g, fallback)?;
+    #[cfg(verus_keep_ghost)]
+    let mut tail = verus_exec_expr!(Ghost(empty_layout(0)));
+    scope(
+        g,
+        fallback,
+        #[cfg(verus_keep_ghost)]
+        &mut tail,
+    )?;
+    #[cfg(verus_keep_ghost)]
+    {
+        *layout = verus_exec_expr!(Ghost(blocks.push(tail@)));
+    }
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost last = g@; }
     let mut i = 0;
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant
             i <= ends.len(), sane(g@), g@ == (Gen { code: g@.code, ..last }), g@.code.len() == last.code.len(),
+            layout@==blocks.push(tail@), blocks.len()==branches@.len(),
+            layout_block(*fallback,tail@) && child_at(tail@,start.code.len() as int,last.code.len() as int),
+            forall |j:int| 0<=j<blocks.len() ==> layout_block(branches@[j].1,#[trigger] blocks[j])
+                && child_at(blocks[j],start.code.len() as int,last.code.len() as int),
             forall |j: int| 0 <= j < ends@.len() ==> #[trigger] ends@[j] < last.code.len(),
             forall |k: int| 0 <= k < last.code.len() && !opened(ends@, k) ==> #[trigger] g@.code[k] == last.code[k],
             forall |j: int| 0 <= j < i ==> tag(g@.code[#[trigger] ends@[j] as int]) == 56

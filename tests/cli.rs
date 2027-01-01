@@ -720,6 +720,32 @@ fn command_option_diagnostics_and_release_banner() -> io::Result<()> {
 }
 
 #[test]
+fn value_stack_overflow_elides_the_middle_of_the_command_traceback() -> io::Result<()> {
+    let output = invoke(
+        &["-"],
+        br#"local function f()
+            local a,b,c,d,e,f1,g,h,i,j,k,l,m,n,o,p,q,r,s,t,u,v,w,x,y,z
+            local aa,ab,ac,ad,ae,af,ag,ah,ai,aj,ak,al,am,an,ao,ap
+            f()
+        end
+        f()
+"#,
+    )?;
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.starts_with("lunox: stdin:4: stack overflow\nstack traceback:\n\tstdin:4:"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("\n\t...\t(skipping "), "{stderr}");
+    assert!(
+        stderr.ends_with("stdin:6: in main chunk\n\t[C]: in ?\n"),
+        "{stderr}"
+    );
+    Ok(())
+}
+
+#[test]
 fn error_rendering_can_inspect_the_throwing_line() -> io::Result<()> {
     let output = invoke(
         &["-"],

@@ -1144,6 +1144,22 @@ this runtime callability check.
 
 ### Register simulation closing matrix
 
+A full table does not close the entry. The calling rows deliver a successful
+reply and leave callee errors and yields outside the parked-frame proof.
+Open RETURN with pending close work still needs composition across failed
+or yielded close calls. SETUPVAL does not tie its status
+to the write. CONCAT covers one pending reduction at a time.
+
+`spilled_closer_return` composes the open RETURN path with any nonempty
+list of successful closers. It materializes the spill before the first call
+and selects closers newest first. Each callback can replace a value in the
+live result window, including a formerly spilled slot, and its results go
+to `Discard`. The terminal close step reads the original interval with
+those edits applied in call order. The projection assumes successful close
+registration, lookup and callback completion. The runtime regression uses
+two closers that overwrite the same formerly spilled slot and checks that
+the second write wins.
+
 The rows are in [wire order](../src/opcode.rs). A blank is an open proof
 obligation; `—` means the column does not apply. The step column does not
 count decoder coverage or the isolated `execute`/`step_post` family of
@@ -1164,9 +1180,15 @@ Existing partial evidence in [dispatch.rs](dispatch.rs):
   fails (206/1). The earlier inline-function form increased Callgrind
   `step_frame_inner` instructions; expansion with a separate exit in
   each arm restores the exact count in all five source benchmark cases.
-  The proof uses decoded code and the Frame/VM models. MMBIN, MMBINI,
-  MMBINK and EXTRAARG still need their suffix reads tied to that code,
-  rather than an independent arm.
+  The proof uses the Frame/VM models and a single code sequence carrying
+  both raw words and their validated decoding. **S** is
+  `register_suffix_step`: after the opcode fetch, the runtime `next_suffix`
+  reads the word at the resulting PC. It consumes a present word even on
+  a tag mismatch, leaves PC unchanged on missing suffix, and passes the
+  actual MMBIN/MMBINI/MMBINK operands or EXTRAARG Ax to the consumer.
+  LOADKX uses Ax as the constant index, NEWTABLE passes it to allocation,
+  and wide SETLIST combines it with vC using the shared `list_offset`.
+  `register_step` also covers rejecting standalone suffixes.
 - NEWTABLE, TFORCALL and TFORLOOP now state failed suffix consumption,
   allocation failure, iterator rejection and missing operands, and
   success for a valid iterator loop target. Removing allocation,
@@ -1179,18 +1201,83 @@ Existing partial evidence in [dispatch.rs](dispatch.rs):
   `register_call_and_return`: it runs `register_step` (including `call`
   for CALL/TAILCALL) then applies the runtime return route and consumer
   to the exact parked frame, including `Results`. Skipping the consumer
-  and reporting success fails (206/1). R assumes successful admission
-  and a reply vector from the selected callee; it does not deliver after
-  a local step error, a hook yield, or a tail exit. Tail transfer and
-  deferred CONCAT/close calls still need separate composition.
-- `read_post`, `write_post`, `unary_post`, `compare_post`, `math_post`
-  and `concat_post` constrain ordered requests, parked destinations and
-  local failures given VM answers. `retry_arithmetic` checks composition
-  with the helper answer, not how that answer was selected.
-- `close_call` describes Discard and the request for one selected
-  closer; `return_post` covers preparation, not closer resolution and
-  return/error delivery. The ERRNNIL arm of `step_post` constrains the
-  local error but not its raise.
+  and reporting success fails (206/1). `register_admitted_return` also
+  runs the shared `follow` decision and delivers only for `Follow::Enter`,
+  including the native-level check for a metamethod or iterator. The
+  VM supplies the admitted callee's returned values. Repayment and other
+  scheduling effects are outside this register theorem. **H** names
+  `helper_call_and_return` for a decoded arithmetic helper, and **K** names
+  `concat_call_and_return` for one pending reduction. Both use the same
+  return route and consumer. S and `math_post` establish the fetched
+  helper and its operands. `pending_concat_step` takes the installed
+  CONCAT window before reducing it, so a final reduction cannot leave
+  the original window pending. **T** is
+  `tail_call_and_return` with `follow_step`'s tail-transfer case: the
+  departing frame leaves, the replacement has the same prefix, and
+  the lower Lua caller accepts the result, not the departing frame
+  (`tail_recursion_reuses_the_frame_and_preserves_all_results`).
+- The binary fallback column names the step's local contract. `math_post`,
+  `helper_selected`, `compare_post` and `concat_post` now use the running
+  `binary_route`, `arithmetic_helper_operation` and `binary_fallback`.
+  They constrain primitive vs. lookup routing, the original suffix
+  operands (including flips), left-before-right raw field selection,
+  admission before a call, and the local error or parked destination.
+  Wrong routing, swapped helper operands, right-first lookup and a wrong
+  suffix event offset each fail Verus (217/1).
+- `read_post` uses `lookup_chain` for GETTABUP, GETTABLE, GETI, GETFIELD
+  and SELF. It gives the first raw hit priority, resolves function-valued
+  handlers with the current receiver and original key, and distinguishes
+  absence on a table from a type error. At 2,000 redirects it permits only
+  the last raw probe. Changing that hit to nil fails Verus (230/1).
+  Constant-field materialization, normalization, raw field/metatable
+  replies and error decoration are VM answers.
+- `write_post` composes `assign_chain` for SETTABUP, SETTABLE, SETI and
+  SETFIELD. A stored field bypasses `__newindex`. Otherwise the proof
+  follows redirects to a setter, the missing-field write, or an error.
+  At the limit it permits only overwrite or fast insert, not another
+  handler or a slow insert (a slow-insert mutation fails, 272/1). Key
+  normalization, negative-cache reads/updates and actual writes are
+  VM adapters (`assignment-setters.lua`, `chain-capacity.lua`,
+  `lowering-index.lua`).
+- `unary_post` executes `unary_fallback` and `register_unary`. NOT selects
+  the truth result directly; UNM, BNOT and LEN either finish a primitive,
+  select a duplicated-operand metamethod call, or report a missing or
+  rejected method at the original register. Wrong event selection and
+  bypassing the admission check fail Verus. Primitive evaluation, raw
+  fields, and diagnostic construction are tested adapters
+  (`unary-metamethod-errors.lua`, `ltm-coverage.lua`).
+- **E** is `register_follow`: it joins the indicated local contract to
+  the runtime's `follow`. An `Err(e)` becomes `Follow::Raise(e)` without
+  another token or a native level change. E also applies to the named
+  contracts for fetched words below. `helper_follow` and `concat_follow`
+  are the corresponding deferred cases. Replacing a fault with a raw
+  token, suppressing Raise, skipping the native charge, and delivering
+  on a non-enter action each fail Verus (241/1). The common failure
+  theorem `follow_step` in [transitions.rs](transitions.rs) consumes that
+  `Raise(e)`: `raise` and `unwind_above` use `catching_boundary`,
+  `recover_frames` and `leave_boundary` to give the innermost protection
+  the original payload and remove its upper frames on completed unwind.
+  Without protection the payload escapes unchanged. The failed coroutine
+  keeps its frames until reset, and a suspending closer postpones the
+  unwind; `failed-thread-frames.lua` and
+  `close_can_suspend_during_return_and_protected_error` exercise both.
+  Handler replacements are not asserted to equal the original payload
+  (`protected_calls_preserve_error_objects_and_multiple_results`).
+  Substituting the separately supplied overflow token for `e` breaks the
+  `follow_step` postcondition. This common proof applies to every raising
+  row; it does not decide which primitive or metamethod produced the error.
+- **D** is `closer_call_and_return`. From the pending state installed by
+  `step_post` or `return_post`, `normal_close_step` uses `advance_close`,
+  `close_call` and `commit_return`: one qualifying slot is popped, the
+  registered value becomes the sole argument, and a successful reply
+  consumes Discard without changing the pending scope. `closer_follow`
+  routes a missing method to Raise; it does not treat it as an empty
+  success. The live slot, handler lookup and scheduling are adapters
+  (`close_locals_unwind_after_return_values_in_reverse_order`,
+  `removed_close_method_dispatches_nil_or_raises_a_new_error`,
+  `close_can_suspend_during_return_and_protected_error`). Changing
+  Discard, skipping a slot exactly at the threshold, or delivering a
+  tail result to the departing frame fails Verus (260/1 each).
 
 | Tag | Register step | Call → `return_to` → `accept_return` | Primitive fallback / raised error | Extra contracts and VM answers |
 | --- | --- | --- | --- | --- |
@@ -1198,98 +1285,104 @@ Existing partial evidence in [dispatch.rs](dispatch.rs):
 | 1 LOADI | `register_step` | — | — | — |
 | 2 LOADF | `register_step` | — | — | integer-to-float representation |
 | 3 LOADK | `register_step` | — | — | constant materialization |
-| 4 LOADKX | `register_step` | — | — | constant materialization |
+| 4 LOADKX | S | — | `step_post` + E | constant materialization |
 | 5 LOADFALSE | `register_step` | — | — | — |
 | 6 LFALSESKIP | `register_step` | — | — | — |
 | 7 LOADTRUE | `register_step` | — | — | — |
 | 8 LOADNIL | `register_step` | — | — | — |
 | 9 GETUPVAL | `register_step` | — | — | Cells, upvalue read |
 | 10 SETUPVAL | `register_step` | — | — | Cells, upvalue write/alias |
-| 11 GETTABUP | `register_step` | R | | Cells, upvalue read, constant lookup, blame |
-| 12 GETTABLE | `register_step` | R | | key lookup, blame |
-| 13 GETI | `register_step` | R | | integer key lookup, blame |
-| 14 GETFIELD | `register_step` | R | | constant lookup, blame |
-| 15 SETTABUP | `register_step` | R | | Cells, upvalue read, assignment, blame |
-| 16 SETTABLE | `register_step` | R | | assignment, blame |
-| 17 SETI | `register_step` | R | | assignment, blame |
-| 18 SETFIELD | `register_step` | R | | assignment, blame |
-| 19 NEWTABLE | `register_step` | — | | allocation |
-| 20 SELF | `register_step` | R | | constant lookup, blame |
-| 21 ADDI | `register_step` | R | | arithmetic answers (below) |
-| 22 ADDK | `register_step` | R | | arithmetic answers |
-| 23 SUBK | `register_step` | R | | arithmetic answers |
-| 24 MULK | `register_step` | R | | arithmetic answers |
-| 25 MODK | `register_step` | R | | arithmetic answers |
-| 26 POWK | `register_step` | R | | arithmetic answers |
-| 27 DIVK | `register_step` | R | | arithmetic answers |
-| 28 IDIVK | `register_step` | R | | arithmetic answers |
-| 29 BANDK | `register_step` | R | | arithmetic answers |
-| 30 BORK | `register_step` | R | | arithmetic answers |
-| 31 BXORK | `register_step` | R | | arithmetic answers |
-| 32 SHLI | `register_step` | R | | arithmetic answers |
-| 33 SHRI | `register_step` | R | | arithmetic answers |
-| 34 ADD | `register_step` | R | | arithmetic answers |
-| 35 SUB | `register_step` | R | | arithmetic answers |
-| 36 MUL | `register_step` | R | | arithmetic answers |
-| 37 MOD | `register_step` | R | | arithmetic answers |
-| 38 POW | `register_step` | R | | arithmetic answers |
-| 39 DIV | `register_step` | R | | arithmetic answers |
-| 40 IDIV | `register_step` | R | | arithmetic answers |
-| 41 BAND | `register_step` | R | | arithmetic answers |
-| 42 BOR | `register_step` | R | | arithmetic answers |
-| 43 BXOR | `register_step` | R | | arithmetic answers |
-| 44 SHL | `register_step` | R | | arithmetic answers |
-| 45 SHR | `register_step` | R | | arithmetic answers |
-| 46 MMBIN | | | | arithmetic answers; register helper |
-| 47 MMBINI | | | | arithmetic answers; immediate helper |
-| 48 MMBINK | | | | arithmetic answers; constant helper |
-| 49 UNM | `register_step` | R | | unary answer, blame |
-| 50 BNOT | `register_step` | R | | unary answer, blame |
-| 51 NOT | `register_step` | — | — | unary answer currently modeled |
-| 52 LEN | `register_step` | R | | unary answer, blame |
-| 53 CONCAT | `register_step` (open window) | | | primitive run, pair answer, text charge, blame |
-| 54 CLOSE | `register_step` (start close) | | | Cells, ScopeSlot, Closing, closer answers |
-| 55 TBC | `register_step` | — | | ScopeSlot, close registration answer |
+| 11 GETTABUP | `register_step` | R | `read_post` (local) | Cells, upvalue read, constant key, raw probes, blame |
+| 12 GETTABLE | `register_step` | R | `read_post` (local) | key normalization, raw probes, blame |
+| 13 GETI | `register_step` | R | `read_post` (local) | integer key, raw probes, blame |
+| 14 GETFIELD | `register_step` | R | `read_post` (local) | constant key, raw probes, blame |
+| 15 SETTABUP | `register_step` | R | `write_post` + E | Cells, upvalue read, normalized key, cache/storage replies, blame |
+| 16 SETTABLE | `register_step` | R | `write_post` + E | normalized key, cache/storage replies, blame |
+| 17 SETI | `register_step` | R | `write_post` + E | integer key, cache/storage replies, blame |
+| 18 SETFIELD | `register_step` | R | `write_post` + E | constant key, cache/storage replies, blame |
+| 19 NEWTABLE | S | — | `step_post` + E | allocation |
+| 20 SELF | `register_step` | R | `read_post` (local) | constant key, raw probes, blame |
+| 21 ADDI | `register_step` | R, H | `math_post` | arithmetic answers (below) |
+| 22 ADDK | `register_step` | R, H | `math_post` | arithmetic answers |
+| 23 SUBK | `register_step` | R, H | `math_post` | arithmetic answers |
+| 24 MULK | `register_step` | R, H | `math_post` | arithmetic answers |
+| 25 MODK | `register_step` | R, H | `math_post` | arithmetic answers |
+| 26 POWK | `register_step` | R, H | `math_post` | arithmetic answers |
+| 27 DIVK | `register_step` | R, H | `math_post` | arithmetic answers |
+| 28 IDIVK | `register_step` | R, H | `math_post` | arithmetic answers |
+| 29 BANDK | `register_step` | R, H | `math_post` | arithmetic answers |
+| 30 BORK | `register_step` | R, H | `math_post` | arithmetic answers |
+| 31 BXORK | `register_step` | R, H | `math_post` | arithmetic answers |
+| 32 SHLI | `register_step` | R, H | `math_post` | arithmetic answers |
+| 33 SHRI | `register_step` | R, H | `math_post` | arithmetic answers |
+| 34 ADD | `register_step` | R, H | `math_post` | arithmetic answers |
+| 35 SUB | `register_step` | R, H | `math_post` | arithmetic answers |
+| 36 MUL | `register_step` | R, H | `math_post` | arithmetic answers |
+| 37 MOD | `register_step` | R, H | `math_post` | arithmetic answers |
+| 38 POW | `register_step` | R, H | `math_post` | arithmetic answers |
+| 39 DIV | `register_step` | R, H | `math_post` | arithmetic answers |
+| 40 IDIV | `register_step` | R, H | `math_post` | arithmetic answers |
+| 41 BAND | `register_step` | R, H | `math_post` | arithmetic answers |
+| 42 BOR | `register_step` | R, H | `math_post` | arithmetic answers |
+| 43 BXOR | `register_step` | R, H | `math_post` | arithmetic answers |
+| 44 SHL | `register_step` | R, H | `math_post` | arithmetic answers |
+| 45 SHR | `register_step` | R, H | `math_post` | arithmetic answers |
+| 46 MMBIN | S + `math_post` | R, H | `helper_selected` + `helper_follow`; E for standalone | arithmetic answers; register helper |
+| 47 MMBINI | S + `math_post` | R, H | `helper_selected` + `helper_follow`; E for standalone | arithmetic answers; immediate helper |
+| 48 MMBINK | S + `math_post` | R, H | `helper_selected` + `helper_follow`; E for standalone | arithmetic answers; constant helper |
+| 49 UNM | `register_step` | R | `unary_post` + E | primitive result, metatable fields, callable check, blame |
+| 50 BNOT | `register_step` | R | `unary_post` + E | integer classification, primitive result, metatable fields, callable check, blame |
+| 51 NOT | `register_step` | — | — | — |
+| 52 LEN | `register_step` | R | `unary_post` + E | primitive result, metatable fields, callable check, blame |
+| 53 CONCAT | `register_step`, `pending_concat_step` | K | `concat_post` + `concat_follow` | binary answers, primitive run, text charge, blame |
+| 54 CLOSE | `register_step`, `normal_close_step` | D | `close_request` + `closer_follow` | Cells, ScopeSlot, Closing, closer answers |
+| 55 TBC | `register_step` | — | `step_post` + E | ScopeSlot, close registration answer |
 | 56 JMP | `register_step` | — | — | — |
-| 57 EQ | `register_step` | R | | binary comparison answer |
-| 58 LT | `register_step` | R | | binary comparison answer |
-| 59 LE | `register_step` | R | | binary comparison answer |
-| 60 EQK | `register_step` | — | — | binary comparison answer currently modeled |
-| 61 EQI | `register_step` | — | — | binary comparison answer currently modeled |
-| 62 LTI | `register_step` | R | | binary comparison answer |
-| 63 LEI | `register_step` | R | | binary comparison answer |
-| 64 GTI | `register_step` | R | | binary comparison answer |
-| 65 GEI | `register_step` | R | | binary comparison answer |
+| 57 EQ | `register_step` | R | `compare_post` | binary answers |
+| 58 LT | `register_step` | R | `compare_post` | binary answers |
+| 59 LE | `register_step` | R | `compare_post` | binary answers |
+| 60 EQK | `register_step` | — | — | primitive equality with scalar constant |
+| 61 EQI | `register_step` | — | — | primitive equality with scalar immediate |
+| 62 LTI | `register_step` | R | `compare_post` | binary answers |
+| 63 LEI | `register_step` | R | `compare_post` | binary answers |
+| 64 GTI | `register_step` | R | `compare_post` | binary answers |
+| 65 GEI | `register_step` | R | `compare_post` | binary answers |
 | 66 TEST | `register_step` | — | — | — |
 | 67 TESTSET | `register_step` | — | — | — |
-| 68 CALL | `register_step` | R | | Cells, callable/admission answers, select, blame |
-| 69 TAILCALL | `register_step` | R (retained caller only) | | Cells, callable/admission answers, select, caller retention, blame |
-| 70 RETURN | `register_step` (prepare return) | | | Cells, ScopeSlot, Closing, closer answers |
+| 68 CALL | `register_step` | R | `transfer_post` + E (preflight) | Cells, callable/admission answers, select, blame |
+| 69 TAILCALL | `register_step` | R, T | `transfer_post` + E (preflight) | Cells, callable/admission answers, select, caller retention, blame |
+| 70 RETURN | `register_step`, `normal_close_step` | D | `return_post` + `closer_follow` | Cells, ScopeSlot, Closing, closer answers |
 | 71 RETURN0 | `register_step` | — | — | caller delivery is outside the returning step |
 | 72 RETURN1 | `register_step` | — | — | caller delivery is outside the returning step |
-| 73 FORLOOP | `register_step` | — | | numeric loop advance |
-| 74 FORPREP | `register_step` | — | | numeric loop preparation, acceleration, blame |
-| 75 TFORPREP | `register_step` | — | | ScopeSlot, iterator close registration |
-| 76 TFORCALL | `register_step` | R | | Cells, iterator callability/admission |
+| 73 FORLOOP | `register_step` | — | `forloop_post` + E | numeric loop advance |
+| 74 FORPREP | `register_step` | — | `forprep_post` + E | numeric loop preparation, acceleration, blame |
+| 75 TFORPREP | `register_step` | — | `step_post` + E | ScopeSlot, iterator close registration |
+| 76 TFORCALL | `register_step` | R | `step_post` + E | Cells, iterator callability/admission |
 | 77 TFORLOOP | `register_step` | — | — | — |
-| 78 SETLIST | `register_step` | — | | Cells, list target/reserve/element writes |
-| 79 CLOSURE | `register_step` | — | | Cells, closure capture/allocation |
-| 80 VARARG | `register_step` | — | | Cells, variadic table expansion, blame |
-| 81 GETVARG | `register_step` | — | | hidden argument lookup |
-| 82 ERRNNIL | `register_step` | — | | global diagnostic |
-| 83 VARARGPREP | `register_step` | — | | Cells, hook varargs, table packing |
-| 84 EXTRAARG | | — | — | allocation/list answers belong to the consuming tag |
+| 78 SETLIST | `register_step`, S when wide | — | `list_post` + E | Cells, list target/reserve/element writes |
+| 79 CLOSURE | `register_step` | — | `step_post` + E | Cells, closure capture/allocation |
+| 80 VARARG | `register_step` | — | `vararg_post` + E | Cells, variadic table expansion, blame |
+| 81 GETVARG | `register_step` | — | `step_post` + E | hidden argument lookup |
+| 82 ERRNNIL | `register_step` | — | `step_post` + E | global diagnostic |
+| 83 VARARGPREP | `register_step` | — | `prep_post` + E | Cells, hook varargs, table packing |
+| 84 EXTRAARG | S + `step_post` | — | E for standalone | allocation/list answers belong to the consuming tag |
 
-Arithmetic answers: `primitive_math`, float integrality, metatable
-presence, hook yield/error and intervening register edits, binary or
-helper selection, and arithmetic blame. All tags assume validated code
-and frame entry, concrete Cells/ScopeSlot/Closing contracts where used,
-and hooks and GC between steps. Calling rows also depend on publication
-of the caller site, the selected VM/callee's effects, and the answer
-(return, yield or error) that the call driver supplies. Concrete error
-object construction, message formatting and hook delivery are not
-proved by the dispatch model. Assumed VM answers do not justify copying
-runtime control flow into a proof model.
+The dispatch and transition units assume the following adapter contracts.
+The named executable checks exercise them; they are not refinement proofs.
+
+| Adapter contract | Executable coverage |
+| --- | --- |
+| Decoder/entry: wire operands match the decoded word, and entry supplies validated code and live registers. | `typed_dispatch_preserves_wire_discriminants`, `signed_operands_preserve_every_bit`, `table_fields_are_disjoint_and_decode_exactly`, `fallback_pairs_respect_wire_events`, `paired_test_jumps_over_a_complete_extended_load` |
+| Cells/upvalues/spill: indexes denote distinct cells except for their captured aliases; spill publication and writes preserve the logical register range. | `deep_non_tail_calls_preserve_capture_and_unwind`, `pending_return_traces_only_live_temporaries_after_a_spill` |
+| Constants and scalar VM answers: materialization, integer-to-float representation, scalar equality, float integrality/bitwise conversion, numeric loop control and acceleration agree with the concrete values and bounds. | `numeric-edges.lua`, `numeric-fallback.lua`, `for-errors.lua` |
+| Field effects: normalize the original key, supply actual raw fields and metatables, implement negative-cache reads/updates and commit the selected write. | `metatable_chains_use_raw_access_and_preserve_identity`, `assignment-setters.lua`, `chain-capacity.lua`, `lowering-index.lua` |
+| Allocation and table-list effects: table/closure creation, list target/reservation/element writes and closure capture return the actual result or error. | `allocation_budgets_cover_library_constructors_and_recycled_slots`, `open_results_cross_calls_varargs_and_table_constructors`, `deep_non_tail_calls_preserve_capture_and_unwind` |
+| Primitive and metamethod answers: concrete arithmetic, unary, comparison and CONCAT results, primitive suffix reduction/text charge, raw method fields and callable resolution. | `ltm-coverage.lua`, `unary-metamethod-errors.lua`, `pending_concat_fits_every_instruction_and_its_reductions` |
+| Variadics and select: packing, expansion, hidden argument lookup and selected values agree with the actual arguments and hooks. | `named_varargs_track_updates_across_both_execution_paths`, `select_open_suffix_and_rebound_callee` |
+| ScopeSlot/Closing: registration, live slots, detach/mark effects, pending close state and method lookup reflect the actual frame. | `backward_goto_rebinds_locals_and_unwinds_close_handlers`, `removed_close_method_dispatches_nil_or_raises_a_new_error`, `failed_close_discards_the_return_and_unwinds_outer_resources_once` |
+| Call driver: publish the caller site and live roots, retain the correct lower receiver, and supply actual callee/handler returns, yields, errors and effects. | `call_roots_follow_transfer_hooks_and_open_results`, `mutual_tail_calls_through_methods_reach_host_callbacks`, `protected_calls_preserve_error_objects_and_multiple_results`, `close_can_suspend_during_return_and_protected_error` |
+| Diagnostics: construct the actual error object and message, including blame/site and global or local names. | `binary_close_error_names_the_offending_local`, `unary-metamethod-errors.lua`, `protected_calls_preserve_error_objects_and_multiple_results` |
+| Surrounding VM: instruction hooks, intervening edits, budgets, GC and scheduling/repayment preserve the step and transfer adapter boundaries. | `hooks_and_budget_observe_each_iteration`, `band_helper_preserves_operand_order_after_count_hook_edits`, `resuming_an_arithmetic_hook_uses_live_operands_before_the_next_tick`, `cyclic_values_reachable_only_through_a_metatable_stay_live`, `protected_overflow_restores_the_full_caller_stack` |
 
 ## Register transfer kernel
 
@@ -1493,6 +1586,9 @@ integer local as ADDI with its MMBINI suffix, including the original
 operand-order flag. The model executes both fragments, checks
 wrapping addition and proves the combined PC advance. The shared
 expression kernel selects the load, local and immediate branches.
+For LOADKX, the register simulation reads the encoded index and advances
+past EXTRAARG using `next_suffix`, the same kernel called by the VM.
+Constant lookup and the destination write still use the register model.
 The projection assumes the expression still has a resolved local
 at lowering time and that the interned index names the right
 constant. Constant propagation, large-immediate arithmetic
@@ -2693,6 +2789,28 @@ constructors and closures, and a key whose result `retarget` moves after
 loading a captured table. A calling key on a captured receiver needs the
 receiver to stay stable across its effects.
 
+[Source arithmetic selection](fragments/source_arithmetic.rs) states the
+numeric choice independently of emitted instructions: subtracting a
+literal integer from −127 through 127 adds its negation; for addition and
+multiplication with only the left operand a numeric literal, that literal
+is taken as the right operand. This selects the primitive on evaluated
+numbers; a metamethod still receives the original operation and operand
+order. `integer_selection` proves equality on integer operands. The
+`signed_zero_selection` witness uses the two observed binary64 answers:
+adding integer zero to negative zero yields positive zero, but subtracting
+integer zero preserves negative zero. The fixture
+[`primitive-selection.lua`](../tests/lua/primitive-selection.lua) checks
+that distinction, the string coercion path, and the immediate and pooled
+literal boundaries against the reference.
+
+A recorded line span no longer disables these binary instruction forms.
+Arithmetic and its fallback carry the operator line, as does a binary
+concatenation; comparison and its jump carry the right operand's end
+line. `scripts/opcode_cases.py` compares the emitted words, decoded source
+lines and error lines against the reference across four line-break
+placements. The selection is not yet substituted into the ordinary
+lowering theorem.
+
 A fixed-argument call or method call obtains its callee and arguments in
 order, then requests one result. A method looks up the method before
 its arguments and passes the evaluated receiver as the first argument. Both
@@ -2817,8 +2935,8 @@ is in scope. Effects of each target and each value reach the next one.
 An already resolved field remains in scope only when those evaluations do
 not change a captured cell containing its receiver: an `Upfield` reads that
 cell at the store, and the premise also conservatively covers other field
-places that could alias it. To-be-closed locals and return execution remain
-outside these contracts.
+places that could alias it. Physical replacement of a tail caller's frame
+is separate from the logical return-window proof.
 
 A block means the fold of its statements: `statements`, `statement` and
 `merge_nil` compose local declarations, assignments, `scope` (Do),
@@ -2833,16 +2951,31 @@ ends the loop normally. Where no break is pending, `unbroken_runs` and
 `unbroken_steps` give the plain statement: the run reaches the end of the
 words. Fixed-argument call statements are covered by the world model
 with zero results. The remaining statements perform `other_step`, about
-which nothing is known. A block that declares a label has no meaning here. `goto` and
-`return` never fall through, so for them the `other_statement` assumption
-can only hold where `other_step` is nothing: bodies with a pending `goto`
-are outside these theorems.
+which nothing is known. The pre-patch emitter certificate still uses
+`linear_block_run` and excludes directly labelled blocks. Ordinary
+`block_run` instead walks source statement indices with an existential fuel;
+`walk_agrees` makes the result independent of which sufficient fuel is
+chosen. A goto carries the live frame past intermediate blocks until the
+nearest declaring block resolves it. The source walk closes to that label's
+lexical frontier before resuming; repeat-body labels retain the locals
+needed by the test. `source_goto_edge` projects this source step through a
+recorded, patched jump and its CLOSE reply. The surrounding emitter has
+not yet established that certificate from the entire statement list, nor
+has this edge theorem related the retained capture identities.
 
 Assumed about `codegen.rs`: `other_statement` performs `other_step` and
 leaves no break pending; `close_labels` patches only words of its own block;
-label declaration leaves the trace alone. A CLOSE is covered for layouts where no
-closure of the function captures a register from the block on. While and
-repeat theorems cover runs that end within any number of tests.
+label declaration leaves the trace alone. At a lexical CLOSE,
+`scope_boundary` identifies the register cut and `scope_projection` observes
+only surviving locals, the reply heap, and the cells retained by closures
+under the `Detach` contract. `scope_continuation` does not constrain the
+contents of the reused suffix. While and repeat theorems cover runs that end
+within any number of tests.
+
+`chosen_first`, `conditional`, and `if_step` connect the first true source
+branch (or `else`) to its ordinary `block_run`. The selected branch alone
+adopts its CLOSE reply. It reaches the join on success and propagates a
+close error without running the continuation.
 
 [Checked global declarations](fragments/global_declaration.rs) refine the
 shared emitter to `block_run` for a singleton `Stmt::Global`. In the
@@ -2916,21 +3049,43 @@ installs shared scanner owners for long literals, independently of debug
 names. That step preserves constant bytes, not pointer identity when
 compared to an unbound prototype. The trace model omits debug observers.
 
-An `if` or a loop passes the store after its test to the selected branch,
-body or exit. A repeat evaluates its condition in the scope the body ends
-in. A numeric for evaluates its three control expressions in order and
+A loop passes the store after its test to the body or exit. For `while`,
+`looped_out` closes a break at the patched destination, not at a lexical
+CLOSE the jump bypassed. `body_without_tbc` shows that omitting the
+post-loop CLOSE cannot leave a registration in the exited suffix.
+
+A repeat reads its condition while the iteration locals are still in scope.
+`repeat_tested` drains the reached CLOSE before a retry and stops on a
+close error. For a true test or a break, `repeat_left` carries the live
+register prefix to the final CLOSE, then projects it out of the ordinary
+statement result. A break does not evaluate the condition.
+
+`break_step` carries the live register prefix to the destination selected
+by `finish_loop`. `exited` consumes it at the final CLOSE of a counted or
+generic loop, including a close-handler error. This does not establish
+admission of the iterator's fourth value; that belongs to generic for.
+
+An abrupt return keeps its live register prefix while lexical scopes pass
+it on. At the function boundary, `closing_executes` connects the emitted
+RETURN k to `finish_block_return` on ordinary `block_run`. The shared drain
+completes before `closing::returned` reads the selected window; a failed
+close produces no result list.
+
+A numeric for evaluates its three control expressions in order and
 passes their final store to the first iteration or the zero-trip exit. It
 is stated for integer control values and a nonzero step: the number of
 passes is that of the `countdown` kernel. Its count and step sit in two
 registers that no name refers to, and its meaning is defined only when the
 body leaves them alone and leaves an integer in the loop variable, because
-`other_step` is arbitrary. `generic_loop` is a kernel only so far: its
-contract restores the scope, the top and the pending breaks.
+`other_step` is arbitrary. `generic_loop` evaluates all four inputs before
+TFORPREP. `iterator_prep_step` admits the fourth input at A+2 before the
+swap, or unwinds with the rejected admission's error without calling the
+iterator. Exhaustion and break reach the same final CLOSE; the loop body
+uses the shared lexical close before the next TFORCALL.
 
-The recursion over statements in statement.rs terminates, by the structure
-of the statement tree. That leaves out the recursions behind
-`other_statement`: through closures, and through the body of a generic for,
-whose kernel has no measure.
+Statement lowering, including the body of a generic for, recurses on the
+statement tree. The termination proof does not cover closure recursion
+behind `other_statement`.
 
 `parameter_slots` shows that parameter locals, an empty pool and visible
 captures satisfy the emitter invariant. That the generator constructors in
@@ -3161,6 +3316,27 @@ scalar tail into register slots and tracing after a collectable value
 enters the tail. The [register tests](../tests/register_loop.rs) compare
 budgeted and unbudgeted execution of stripped and unstripped chunks.
 Cases include open calls, varargs, constructors and debug hook access.
+
+The bounded frame test `unnamed_open_varargs_feed_the_exact_return_window`
+validates and dispatches VARARGPREP, unnamed VARARG with C=0, and an open
+RETURN starting one register below the producer. It checks the live top,
+preserved fixed arguments, and the exact returned list for empty extras,
+an in-register list, a sparse scalar spill, and a spill with a table that
+requires register materialization. RETURN consumes that top. This fixture
+checks the concrete producer and consumer for these four lists. The mixed
+model still lacks open VARARG, and arbitrary lists and hook or collection
+interleavings remain outside the fixture.
+
+The bounded frame test `open_setlist_writes_the_live_vararg_window`
+validates and dispatches VARARGPREP, unnamed open VARARG and extended
+SETLIST with a zero count. It checks that SETLIST consumes the live top,
+stores the fixed prefix and every extra at the encoded offset, deletes a
+preexisting entry at a nil position and preserves the adjacent entries.
+The four inputs cover empty extras, an in-register list, a sparse scalar
+spill and a table value that requires register materialization. A fixed
+RETURN checks the identity of the destination table. This fixture covers
+these concrete dispatches. Arbitrary lists, allocation failures, and
+hook or collection interleavings remain open.
 
 The register evaluator can use `select_tail` for a native
 `select` count or a suffix available in the borrowed tail.
@@ -3694,21 +3870,12 @@ Theorems over every event sequence:
   the error current at its call, or none after a clean exit or a
   self-close.
 
-The runtime shares [the kernels](../src/kernels/transitions.rs) that take
-these steps. The functions `resume`, `reset`, `recover`,
-`closer_returned` and `reset_step` compose them in the runtime's order
-and refine one machine step each. The order of the calls in
-`resume_with_depth`, `resume_traced` and `finish_close` is not proved. The
-run's end goes through `publish`: a yield parks the very frames, so a resume
-gives back the same stack with its protected calls and handlers
-(`yield_and_resume`), and an error leaves them for the reset. A hook callback
-ends through `end_hook` in [hook_count.rs](../src/kernels/hook_count.rs), which
-lets hooks run again after a return or an error. The message handler of a
-synchronous protected call is installed and put back through `exchange`, and
-`exchange_round_trip` shows the slot returns to its value whatever the call
-wrote to it. The remaining events (register, normal close, self-close and
-drop) are inputs of the machine without a refinement, and `any_sequence`
-below covers them on the frame stack only.
+The transition lemmas `resume`, `reset`, `recover`, `closer_returned` and
+`reset_step` compose [production kernels](../src/kernels/transitions.rs)
+and relate selected individual steps to the abstract machine. Register,
+normal close and self-close are also checked over frame traces below;
+the machine's owner-drop event is still abstract. This is not a refinement
+of the VM's complete dispatch, hook and collection behavior.
 The count-only instruction entry model in [hook_count.rs](hook_count.rs)
 composes the production budget debit and hook countdown. With the initial
 exit, host, and interrupt checks successful, a fresh entry at zero budget
@@ -3753,9 +3920,12 @@ empty thread, and resets it at the end. Steps that do not apply are skipped.
   resume. A frame with an older charge has no such level at or below it, so
   repaying it finds the floor.
 
-`boundary_returns` and `boundary_catches` keep the weaker two-sided bound
-across a protected call's return and catch, also at a host boundary.
-`any_sequence` can start with either a host protection or an open host call.
+`boundary_returns` keeps the two-sided depth bound for a normal return.
+On a completed synchronous catch, `raise` preserves the exact prefix below
+the handler (and installs `Forward` when required), repays the substitution
+charges above it, and keeps the same depth bound. It does this through
+`recover_frames`, not a projected stack truncation. `any_sequence` can
+start with either a host protection or an open host call.
 
 `raise` adds that once a catch has run its close methods the depth is the
 depth at which the protected call began. If the thread was resumed in
@@ -3763,21 +3933,28 @@ between, and in every catch of a coroutine run, which recovers at the
 resumer's level as Lua does, the depth is the floor.
 
 `heap_sequence` uses the runtime's admission, counter, child push/pop and
-thread-state kernels. For every finite projected schedule (drained at the
-end), it checks that a listed thread stays Active and is not listed twice,
+thread-state kernels. For every resume in a finite projected schedule, its
+result includes the exact admission reply for the caller, thread state, and
+combined native and dispatch depth at that request. A request creates a
+child ticket exactly when its target is a new or suspended non-main thread
+other than the caller and that combined depth is below 200. Admission
+returns the stack and initial action on success or the kernel's refusal
+reason on failure. The projection supplies empty resume arguments.
+The schedule drains at the end. A listed thread stays Active and is not listed twice,
 each successful entry leaves once in LIFO order, and each leave restores
 its caller, native depth, pending dispatches, close floor and yield depth. It carries
 `any_sequence`'s frame/registration result for the supplied frame trace of
-each started invocation. The scheduler projection does not derive those
-traces or the thread table from `run_thread`, nor model hooks or GC roots.
+each started invocation. After a child leaves, the projection passes the
+published result through the runtime's non-wrapper `resume_reply` kernel
+and provides the resulting action to the next scheduler step for the
+restored caller. Each admitted ticket records one reply by the end of the
+drain. The schedule uses a supplied value for yield and terminal return.
+The reply kernel preserves the entire value list after `true`, or the error
+identity after `false`.
+This proof begins with supplied child outcomes and ends at the scheduler's
+return action. It leaves wrapper errors, return hooks, delivery to live
+registers, GC roots and derivation of the trace from `run_thread` open.
 The finite drain is not a termination proof for a running guest.
-
-The theorem is about the order of kernel calls written in the unit. Lua and
-substitution frame pushes and pops, `finish_close`'s loop and the charge of
-a coroutine's close method are copies of straight-line
-runtime code. A close method's own frames are more steps of the same
-sequence. Machine-counter arithmetic must fit; the floor bound follows
-from entry and accounting in the projection, not from a concrete VM refinement.
 
 `parked_api_resume` and `rejoined_failure_reset` compose the production stack
 kernels separately from that state machine. The first uses the direct-yield
@@ -3796,10 +3973,10 @@ the selected action in the VM dispatch loop remain outside these proofs.
 establish the guard count of each resumed stack. Entry saves the caller's
 optional count and installs the exact number of protected activations,
 including zero when the stack has none. Given arbitrary changes to both
-active counts during dispatch, the two restoration stores restore the
-most recent caller's count first and then the original count. The stores
-project the assignment in `leave_resume`. Guard updates during a dispatch
-are outside this composition.
+active counts during dispatch, the shared `exchange` operation (also used by
+`leave_resume`) restores the most recent caller's count first and then the
+original count. Guard updates during guest dispatch are outside this
+composition.
 
 `scoped` exchanges the synchronous handler (and, for heap library calls,
 its close floor) or the running hook's busy/yieldable flags and puts the saved
@@ -3820,10 +3997,10 @@ flag, or rejects without changing the counters. `accept_then_follow` derives
 the clear flag after a successful return in the frame projection. Fresh
 synchronous entries use `enter_run`, which proves the floor bound for a
 fitting charge, and resume starts at the level assigned by `enter_resume_level`.
-Debug assertions check the bound on concrete reentry. `follow_step` runs
-the decision kernel and then the moves
-of the arm it chose. The chosen route on both sides is shared; the effects
-in `follow_step` and `after_return` are the unit's projection of `run_stack`.
+Debug assertions check the bound on concrete reentry. `follow_step` and
+`after_return` compose the routing kernels with shared frame, depth and
+result operations. The proof supplies the next register or host outcome;
+it does not run `run_stack`.
 
 [closing.rs](closing.rs) covers the loop of `vm.unwind`, which runs
 [close_each](../src/kernels/closing.rs) over its list. Each listed target is
@@ -3868,6 +4045,81 @@ a zero close floor. Exit restores all three saved counters even if
 the guest action changes them. These contracts require the incoming
 aggregate depth to fit in the machine counter and leave handler and
 closer execution to the runtime.
+
+### Closing evidence: suspension, protection and native reentry
+
+| Verified claim | Executable operations it binds |
+| --- | --- |
+| On each admitted frame move, a frame stays on the stack or leaves once. Pending close registrations are disjoint from those visited; a close selects the newest outstanding registration. | `any_sequence` composes `push_frame`, `pop_frame`, `leave_frame`, `follow`, `return_to` and the return-effect kernels, `close_register_in_order`, `push_close_register`, `pop_close_register` and `advance_close`. The proof carries the close index and slot vectors with each frame; it does not rebuild the indices on pop. |
+| The innermost protection catches. A completed synchronous catch preserves the exact prefix, repays only the affected charges, and leaves the depth between the floor and the levels held by remaining frames. An interrupted close leaves the not-yet-run suffix in order. | `raise` (used by `any_sequence` and `heap_sequence`) composes `catching_boundary`, `repay_region`, `rebase_pairs`, `recover_frames`, `recover_closer`, `leave_boundary`, `repay_boundary`, `close_each` and `reset_frames`. `pending_handler` skips a handler if the returning closer already carries the transformed error. |
+| Yield and failure park the same stack, with its handler frames. A later resume delivers the supplied arguments; reset takes the stopped frames with the saved error except during shutdown. A parked API continuation precedes its peer's frames, and native unwind records rejoin in reverse recording order. | `park_activation`, `rejoin_unwound`, `publish`, `begin_resume`, `begin_close`. |
+| In a finite, explicitly drained child schedule, no active child is listed twice. Entries leave in reverse order and restore the caller and its depth, dispatch, close-floor and yield state. A later start takes the stack that its earlier yield published. | `heap_sequence` uses `drive_children`, `park_child`, `resume_thread_state`, `begin_thread_close`, `store_state`, `enter_dispatch_depth`, `leave_dispatch_depth`, `enter_resume_level`, `rebase_pairs`, `exchange` and `publish`. The frame ledger follows the same stack across starts; the ledger itself is proof state. |
+| Nested resumes restore each saved guard count; nested handler or hook scopes restore the caller's slot despite callback writes. A finalizer cannot overwrite the enclosing handler's saved failure state. | `enter_resume_guards`, `exchange`, `scoped`, `end_hook`, `take_failure` and `restore_failure`. |
+| Visible failure rows restore in reverse capture order, without changing the old prefix; overflow and rendered-only rows reject restoration. A synchronous wrapper removes only its own rows on return or recovery. | `restore_exposed`, `trace_entry`, `traced_at`, `pop_traced_row`, `trim_traced_rows`, `finish_traced_rows`. |
+| A failed CALL keeps the fixed cells below the actual argument end, materializes only the open extent, including nil holes, and exposes the operand label immediately before the error when both are supplied. | `result_end`, `materialize_failed` (using `materialize`), `failed_register_values`, `finish_diagnostic_row`. |
+
+The following implementation contracts are assumptions of the kernel
+composition. The tests exercise the adapters, not the quantification in the
+proofs. Lua fixtures below are in `tests/lua/` and run against the pinned
+reference; selected fixtures also run as compiled chunks.
+`suspension-placement.lua` runs the same checks again from a dumped chunk.
+C tests run under `scripts/c-host.sh`.
+
+| Assumed adapter contract | Executable exercise |
+| --- | --- |
+| `Cells`: reads and writes use the same binding; growth and truncation preserve the identity of retained cells. | `c-host/alloc_test.inc`: `captured_error_slots`, `failed_register_frames`; `c-host/threads.c`: `failed_call_rows`. |
+| `Closing`: invoke or refuse the selected target, preserve registration identity on detach, and retain older targets in order. | `close-error-detach.lua`, `library-resumed-close-depth.lua`. |
+| `RecoveryClosing`: detach and expose the active error before calling a closer; return the stopped stack and its error. | `close-error-detach.lua`, `recovery-close-depth.lua`, `nested-close-yields.lua`. |
+| `ResetClosing`: activate the stopped stack, detach failed cells and remove stale debug rows before the first closer; install base markers below it and restart after self-close. | `suspension-placement.lua` (a closer cannot inspect the discarded row), `self-close-order.lua`, `reset-close-depth.lua`; `c-host/boundaries.c` (nested C/Lua close); `c-host/alloc_test.inc`: `exposed_close_markers`. `c-host/threads.c`: `base_marker_order` observes that base markers close after the stopped frames. |
+| `ChildLoop`: supply the next stop or request from the child, restore the parent, and carry the child's real yield or failure values. | `flat-resume.lua`; `c-host/threads.c`: `continuations`. These observe the child outcomes, not the individual dispatch-counter restore. |
+| `ScopeSlot` / `ScopeCall`: exchange the actual handler or hook slot for the duration of the callback and restore it on both success and error. | `library-protected-close-depth.lua`, `deep-protected-hooks.lua` observe the handler and hook behavior; they do not independently check the handler-slot restore. |
+| `FailedRows`: materialize and root the real function, site and bindings before publishing the row. | `debug-options.lua`: `retry_frames`. |
+| `HeapRows`: pop function, site and locals together; the caller row is not a tracked heap row. | `deep-hook-unwind.lua`, `deep-return-hook.lua`. |
+| Native admission uses the actual caller depth, pending direct dispatches and protected reserve. A reused spare stack starts empty and owns no charges. | `protected-native-admission.lua`, `synchronous-dispatch.lua`, `failed-thread-frames.lua`; `vm::nested_readers_overflow_inside_active_parser_frames`. `suspension-adapters.lua` observes the resumer depth and the reader admission. None isolates the spare reset. |
+| A return to Lua repays the caller's charge before it accepts the result. | `suspension-placement.lua` observes the repayment on the next named call. Successful register acceptance itself runs no guest callback, hook or collection, so Lua cannot distinguish the order within that successful return. |
+| A named step publishes its own failing row and charges its owning frame before entering the target. | `suspension-placement.lua` inspects failed registers and measures native depth inside `__len`. |
+| Overflow reports the location of the failing instruction, not a parked caller. | `suspension-placement.lua` uses two distinct sites in a chain of named calls. |
+| Synchronous recovery repays only the discarded region; coroutine recovery rebases to the resumer before closers. | `suspension-placement.lua` measures the closer's depth after a synchronous catch; `recovery-close-depth.lua` and `library-resumed-close-depth.lua` measure coroutine recovery. |
+| The heap `dofile` adapter publishes the new row before its call hook. | `deep-dofile-hook.lua`. |
+| The heap `pairs` adapter publishes arguments and roots editable bindings before calling `__pairs`. | `deep-pairs-hook.lua` observes publication. `resumed-activation-roots.lua` checks reachability, without isolating the pre-call root from other roots. |
+| Protected entry publishes `pcall`/`xpcall` before the call hook and retains the `xpcall` arguments. | `deep-protected-hooks.lua` checks the call hook; `suspension-placement.lua` reads the still-active `xpcall` arguments. |
+| Full-stack protection pays its temporary depth and guard while applying the handler and repays both before the return hook. | `suspension-placement.lua` checks that the return hook can enter another protected call at capacity. The probe observes native headroom, not the guard count in isolation. |
+| Lua entry publishes the callee or reuses the tail-call row before the hook; failed entry does not leave a tracked row. | `deep-call-hook.lua`, `deep-hook-unwind.lua` reach the hook, not allocation failure before dispatching the hook. |
+| Native return delivers the result to the return hook before dropping the debugger row. | `suspension-placement.lua` checks the actual protected row in the heap return hook; `native-return-hook-gc.lua` checks return values across collection. |
+| Lua return runs its return hook before removing the row and closing the frame; tail calls do not produce a return hook for the replaced row. | `deep-return-hook.lua`, `close-return-hook.lua`. |
+| Protected recovery runs the message handler while failing frames are visible, then drops their debugger rows before entering closers. | `deep-hook-unwind.lua`, `protected-close-handler.lua`; `debug-options.lua`: `retry_frames`. |
+| `run_protected_stack` charges the supplied host stack at entry, installs the guard count, and restores caller depth, guards and eligible rows on exit. | `c-host/boundaries.c` distinguishes the entry charge; `synchronous-dispatch.lua` observes restored depth; `suspension-placement.lua` observes restored rows. `c-host/alloc_test.inc`: `protected_record_counts` observes the guard installation. The increments and decrements of a completed run balance, and no test isolates the explicit guard restore. |
+| `retry_handler` sees the still-live native charges and normal-close supplement; a resumed closer does not invoke it again. | `library-protected-close-depth.lua` and `library-resumed-close-depth.lua` check handler depth; `suspension-placement.lua` checks the protected overflow at a normal close; `protected-close-handler.lua` checks transformed errors. |
+| C continuation parking activates the peer frames and handler cells before their next run; the continuation resumes with the same slot, not a copied value. | `c-host/threads.c`: `continuations`; `c-host/debug_test.inc`: `held_frames`. They observe the restarted frames and edits, not the activation at the moment of parking. |
+| Fresh heap entry takes an empty frame stack; a newly pushed Lua frame has no prior close mark or native charge. | `suspension-placement.lua` checks that a new activation can charge on its first instruction; `failed-thread-frames.lua` and `deep-call-hook.lua` exercise frame lifetimes. |
+| Lua frame construction installs the initial bindings and the owning closure before its first step. | `deep-call-hook.lua`; `suspension-adapters.lua` (upvalues joined while suspended); `c-host/hook_window.c` (call-hook collection). |
+| Stepping refreshes the actual owned register window before a hook or collector can inspect it. | `resumed-protection.lua`, `resumed-activation-roots.lua`; `c-host/hook_window.c`. |
+| Refresh and tracing visit the closure, registers, captures, varargs and close cells that the activation still owns. | `close-return-roots.lua`, `resumed-activation-roots.lua`, `suspension-placement.lua` (parked registers). |
+| Frame close restores its root mark after running closers, not before. | `suspension-placement.lua` collects before and after an error closer and observes the lifetime of a local held by the failing frame. |
+| Thread entry roots the new current thread before starting its stack. | `resumed-activation-roots.lua` exercises collection during resume but does not isolate this root insertion. |
+| Resume transfer keeps the child and its values rooted until they reach the caller. | `flat-resume.lua`, `resumed-activation-roots.lua`; `c-host/threads.c`: `continuations`. They observe transferred values. `suspension-adapters.lua` isolates the child root by collecting in the return hook. |
+| Resume reattaches captured frames and restores the caller's depth before publishing yielded, returned or failed state. | `failed-thread-frames.lua` distinguishes reattachment; `flat-resume.lua` and `c-host/threads.c` observe resume outcomes, not the placement of the depth rebase relative to publication. |
+| A thread value converts to the identity of its collector object and registering a root marks that same object. | `c-host/streams.c`: `wrap_closures`. |
+| Thread wrapper lookup returns the same closure for a live `lua_State`; its upvalue roots the dormant thread. | `c-host/streams.c`: `wrap_closures` checks wrapping and reachability, not a particular lookup call. |
+| The collector's active queue includes live native/host stack values. | `c-host/debug_test.inc`: `held_frames`. |
+| The collector's parked queue includes the stopped frames until publication or reset transfers their ownership. | `suspension-placement.lua` and `resumed-activation-roots.lua` collect while activations are parked. |
+| Failed-thread lookup retains the relevant Lua activation, not a completed caller. | `failed-thread-frames.lua`; `c-host/alloc_test.inc`: `failed_register_frames`. |
+| Exposed debugger writes reach the same failed register cells as reads. | `c-host/alloc_test.inc`: `captured_error_slots`, `failed_register_frames`. |
+| Shortening an exposed failed row clears the now-inactive tail before marking. | `c-host/alloc_test.inc`: `truncated_error_slots`. |
+| Atomic marking reads the current exposed slots, not the snapshot from before editing. | `c-host/alloc_test.inc`: `captured_error_slots`, `failed_register_frames` check edits across collection, without isolating which snapshot atomic marking reads. |
+| The test collector's explicit atomic and sweep requests run the matching observation paths. | Pinned `gc.lua` via `native_cases.py`: `T.gcstate("enteratomic")` and `T.gcstate("sweepallgc")`. |
+| The failed-CALL adapter materializes arguments after callability fails, before formatting the operand label, and supplies the label only for the faulting owner's matching diagnostic. | `c-host/threads.c`: `failed_call_rows`; `c-host/alloc_test.inc`: `failed_register_frames` (labeled and unlabeled errors). |
+| The failed-row adapter publishes no additional error object when diagnostic allocation fails. | `c-host/alloc_test.inc`: `interrupted_type_error` checks native diagnostics but does not reach this Lua row adapter. A direct Lua CALL probe still [differs from the reference](../docs/porting.md). |
+| The finalizer adapter saves the enclosing failure state before the batch and restores it even if a finalizer fails. | `debug-options.lua`: `isolated_finalizer`; `c-host/alloc_test.inc`: `check_interrupted_finalizers`. |
+| Closer adapters supply the live handler and prior error, and restore them on success; clean shutdown suppresses the previous error. | `close-diagnostics.lua`, `close-return.lua`, `self-close-order.lua`; `c-host/boundaries.c` (shutdown close). |
+| A promoted `require` marker is released by unwind before the failing loader returns to protection. | `c-host/loader_matrix.c` and `c-host/loader_matrix.lua` exercise loader failure and reset, but do not reach this promoted-marker unwind. |
+
+The proofs also require valid frame, slot, marker and thread identities,
+stable map hashing and equality, and machine counters and lengths that fit.
+Actions, targets, callback outcomes, guest dispatch effects and schedules are
+supplied, not derived from guest execution. The tests above do not establish
+adapter contracts for every concrete VM run. No guest termination, fairness,
+shutdown visitation order or whole-VM simulation follows from the traces.
 
 ### Progress
 
@@ -4592,18 +4844,19 @@ call. This assumes delivery of the reply and a positive identity.
 
 `host_resize.c` includes the production `begin_resize` and `finish_resize`
 from the C adapter. It checks the two parts of a rehash, rejection at
-any allocation, VM rollback after approval, an unchanged array, and the
-default allocator dropping reservations after an allocator switch. The
-commit check requires exactly one reference to each remaining block and
-the original size at every release. An existing address must survive
-rollback. A provisional address must disappear on rollback.
+any allocation, VM rollback after approval, and an unchanged array.
+With the default allocator, ordinary resizes drop backing reservations
+and parser resizes reserve the requested backing. The commit check
+requires exactly one reference to each remaining block and the original
+size at every release. An existing address must survive rollback.
+A provisional address must disappear on rollback.
 
 The harness models the catalog by one identity and allocations by distinct
 tokens. It assumes no nested requests during migration. It does not prove
 allocator behavior, the request protocol or the VM's selection of sizes.
 The CBMC check uses symbolic LP64 sizes and a loop bound of six with
 unwinding assertions. Compiling the same file as C without `VERIFY_RESIZE`
-runs 20,000 deterministic combinations.
+runs 40,000 deterministic combinations.
 
 ## Hook masks and short-circuit branches
 
@@ -4786,14 +5039,15 @@ every pair of machine-sized counters. For the mathematical sum of native
 depth, pending dispatches and one new call, it returns `C stack overflow`
 at 200, `error in error handling` at 220 or higher, and admits the call
 otherwise. Saturating addition preserves this classification. The
-executable guard is shared. The source checker pins its uses in the
-interpreter, register dispatcher and native conversions. Which calls
-must be charged is a separate refinement obligation.
+executable guard is shared. The source checker checks the limit constant;
+charge ownership and placement in the interpreter are adapter contracts
+exercised by the tests in the closing section.
 
 The [library heap entry and exit kernels](handler_frames.rs) share
 their executable bodies with `enter_library_heap` and `leave_library_heap`
-in the VM. The checker pins the dispatch site, including
-the restore on a failed call. Verus checks that an active runner admits
+in the VM. Placement around both successful and failed dispatch is an
+adapter contract, exercised by `library-protected-close-depth.lua`.
+Verus checks that an active runner admits
 nested entry only at a matching protected depth, that rejection leaves
 the marker unchanged, and that exit restores the saved marker and returns
 the original outcome. The nested proof treats the guest result as arbitrary.
@@ -4806,8 +5060,9 @@ protected caller prefix after nested attempts. The retry composition
 places all children of a failed handler above that handler and preserves
 the earlier failure block below it. Mixed traces containing
 a rendered-only position and the emergency stack-overflow route stay
-unchanged. The guard checks the runtime transfer against its model
-excerpt.
+unchanged. The runtime and proof call `restore_exposed` for admission and
+restoration order; materialization, rooting and row publication are adapter
+contracts.
 A failed call to a non-callable value materializes any extra arguments
 and truncates the register row to the actual argument end.
 The proof assumes valid argument bounds and register contents. It does
@@ -4815,9 +5070,10 @@ not execute the close callbacks.
 
 The model also verifies that a finalizer batch starts with
 an empty failure trace, insertion point and overflow site, then restores
-all three for arbitrary callback writes. The guard checks the corresponding
-save and restore blocks. The projection assumes a valid snapshot and
-rooted live slots.
+all three for arbitrary callback writes. The executable `take_failure` and
+`restore_failure` implement the two transfers. `isolated_finalizer` in
+`debug-options.lua` exercises their placement around the batch. The
+projection assumes a valid snapshot and rooted live slots.
 It does not prove capture completeness, GC reachability, or the
 availability of every failed activation during overflow.
 
@@ -4843,25 +5099,40 @@ recovery catches it. Coroutine recovery parks the record at the floor
 before removing it. Forwarding consumes no charge, and the separate
 full-stack path releases its temporary charge before returning.
 The direct path allows a handler-only charge at level 200 and repays it
-after the handler path returns. The source checker links both admission
-conditions and pins their charge, target selection and recovery order.
-The model projects handler selection and depth, while the separate
-retry proof covers whether the installed handler can actually run.
+after the handler path returns. The admission, repayment, and target
+selection kernels are shared. The tests in the closing section exercise
+where runtime wrappers call them. The model projects handler selection and
+depth, while the separate retry proof checks the installed handler path.
 Synchronous recovery clears each
 charged Lua dispatch above the catching protection and preserves the
 earlier owners. The handler's normal-close supplement counts only closes
 whose frames lack a dispatch charge. Yield and unhandled failure restore
 the outer native depth before publishing stored frames.
 
+`protected_reentry_after_yield` in [transitions.rs](transitions.rs) composes
+the synchronous runner's shared entry and exit kernels with suspension,
+resume guard installation, the resume level, and a second synchronous
+entry. The parked stack and resume arguments survive the yield. The
+resumed guard count includes every parked protection. The second
+synchronous entry adds the guard count of its supplied frames and only
+their charge-eligible native levels. Both exits restore the caller's
+native depth and guard scope, even with arbitrary counter values at
+the end of dispatch. The proof assumes that counter arithmetic fits
+and takes the suspended, reentry and post-dispatch stacks as inputs.
+It leaves callback execution, host continuation routing and debug-row
+cleanup to the runtime. The C differential in `boundaries.c` checks
+successful and failing protected reentry in the message handler after a
+C metamethod yields, including the native depth before, inside and after
+reentry and the error seen by the closer.
+
 Direct interpreter dispatches use a separate counter. The admission
 guard for both direct and named heap dispatches uses the sum of that
 counter and the base depth. A protected call or coroutine materializes
 the direct counter into its base depth and restores both caller fields
 after completion. An error closer temporarily hides direct dispatches
-that have already unwound. The checker pins the counter wrappers, the
-heap call path that bypasses the direct charge, and the synchronous
-recovery scan. The projection assumes nested calls balance their own
-accounting.
+that have already unwound. The counter transfer and recovery scan are
+shared; using them around the correct calls is an adapter contract. The
+projection assumes nested calls balance their own accounting.
 
 When a deep synchronous call fails after returning from the protected
 heap runner, the handler sees the caller's direct counter plus the
@@ -5442,7 +5713,11 @@ The initial guest text lexer buffer uses the same delivery path between
 its two allocation attempts. The C ABI comparison checks refusal of
 both requests before the second reader call and compares the finalizer
 trace with Lua 5.5.1. The reply harness covers the lexer's identity and
-payload framing.
+eight-byte capacity payload. The C loader matrix compares identifier
+growth, including a refusal before the next refill and emergency
+reclamation before the retry. It tests both C and guest loads with a
+contiguous input or a reader. This comparison exercises reallocations
+from 32 to 48, 72 and 108 bytes and release at the parser boundary.
 
 The C ABI allocation fixture also exercises a fixed-arity Lua entry
 with a C call hook. The hook replaces the only reference to one userdata
@@ -5581,8 +5856,16 @@ refinement proof for the full substitution activation remains open.
 Standalone `ipairsaux` uses the same native level accounting as
 `pairs` for a parked lookup. The transition unit models the charge,
 repayment and stack position of the parked frame. It treats the saved
-root mark and editable operand row as opaque. The iterator differential
-tests check exhaustion, callback names, edited result indices and
+root mark and editable operand row as opaque. The [iterator return
+unit](iterator_return.rs) composes the shared first-result read with
+the result-shaping kernel used by both iterator paths. An empty return
+or a nil first value produces exactly one nil and keeps the live index
+as a separate temporary when return slots are enabled. Any other first
+value, including false, returns exactly the live index and that value.
+The proof takes the live index, callback results and hook flag as
+inputs. The differential tests check the protected callable path with
+an edited index, empty results and discarded extra results. They also
+check exhaustion, callback names, edited result indices and
 collection of discarded operands. A separate mixed callback case
 checks recovery and close order through 96 callbacks. These tests
 cover source and stripped bytecode. They leave full refinement of

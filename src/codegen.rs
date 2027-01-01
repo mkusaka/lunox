@@ -9,11 +9,14 @@ use crate::kernels::constructor::constructor_hints;
 use crate::kernels::environment::child_environment;
 use crate::kernels::function_body::lower_main_prototype;
 use crate::kernels::global_declaration::global_declaration;
-use crate::kernels::goto_lowering::{Label, collect_labels, label_scope};
+use crate::kernels::goto_lowering::{
+    Labels, collect_labels, goto_site, mark_named_label, patch_labels, record_scoped_goto,
+};
 #[cfg(test)]
 use crate::kernels::main_lowering::main_generator;
 #[cfg(any(test, kani))]
 use crate::kernels::operands::short_constant;
+#[cfg(test)]
 use crate::kernels::sequence::has_closer;
 #[cfg(test)]
 use crate::kernels::statement::statements;
@@ -247,7 +250,8 @@ pub(crate) struct Generator<'a> {
     pub(crate) line: u32,
     pub(crate) previous_line: u32,
     pub(crate) last_line: u32,
-    pub(crate) labels: Vec<std::collections::HashMap<String, Label>>,
+    pub(crate) labels: Vec<Labels>,
+    pub(crate) last_label_pc: usize,
     pub(crate) proto: Proto,
     pub(crate) top: usize,
     pub(crate) locals: Vec<(String, usize)>,
@@ -318,15 +322,8 @@ impl Generator<'_> {
 
     #[cold]
     pub(crate) fn close_labels(&mut self, start: usize) -> Result<()> {
-        for label in self
-            .labels
-            .pop()
-            .ok_or("missing label scope")?
-            .into_values()
-        {
-            label.patch(&mut self.proto.code, start)?;
-        }
-        Ok(())
+        let labels = self.labels.pop().ok_or("missing label scope")?;
+        patch_labels(&labels.entries, &mut self.proto.code, start)
     }
 
     // The statements whose lowering has no theorem yet; the rest are
@@ -354,30 +351,16 @@ impl Generator<'_> {
 
     #[cold]
     fn mark_label(&mut self, name: &str) -> Result<()> {
-        let label = self
-            .labels
-            .last_mut()
-            .and_then(|m| m.get_mut(name))
-            .ok_or("missing label")?;
-        label.mark(self.proto.code.len());
-        Ok(())
+        let labels = self.labels.last_mut().ok_or("missing label")?;
+        mark_named_label(labels, name, &self.proto.code, &mut self.last_label_pc)
     }
 
     #[cold]
     fn jump_to(&mut self, name: &str) -> Result<()> {
-        let scope = label_scope(&self.labels, name).ok_or("unresolved goto")?;
-        let level = self.labels[scope][name].level;
+        let (scope, index, level) = goto_site(&self.labels, name).ok_or("unresolved goto")?;
         let pc = self.reserve_goto(level)?;
-        self.labels[scope]
-            .get_mut(name)
-            .ok_or("missing label")?
-            .record(pc);
+        record_scoped_goto(&mut self.labels, scope, index, pc);
         Ok(())
-    }
-
-    // Whether a word since `start` leaves something to close.
-    pub(crate) fn closer_since(&self, start: usize) -> bool {
-        has_closer(&self.proto.code[start..])
     }
 }
 
@@ -671,17 +654,22 @@ mod tests {
             let proto = compile_chunk(source.as_bytes(), b"=negated-comparison")?;
             for (child, single) in proto.protos.iter().zip([true, false]) {
                 let words: Vec<_> = child.code.iter().copied().map(Instruction).collect();
-                let [load, compare, jump, no, yes, next, ..] = words.as_slice() else {
+                let [compare, jump, no, yes, next, ..] = words.as_slice() else {
                     panic!("expected a materialized comparison");
                 };
-                assert_eq!((load.opcode()?, load.a(), load.b()), (Op::Move, 2, 1));
                 assert!(matches!(compare.opcode()?, Op::Eq | Op::Lt | Op::Le));
+                let operands = if matches!(op, ">" | ">=") {
+                    (1, 0)
+                } else {
+                    (0, 1)
+                };
+                assert_eq!((compare.a(), compare.b()), operands);
                 assert_eq!((jump.opcode()?, jump.sj()), (Op::Jmp, 1));
                 assert_eq!((no.opcode()?, no.a()), (Op::Lfalseskip, 2));
                 assert_eq!((yes.opcode()?, yes.a()), (Op::Loadtrue, 2));
                 if single {
                     assert_eq!((next.opcode()?, next.a(), next.b()), (Op::Not, 2, 2));
-                    assert_eq!((words[6].opcode()?, words[6].a()), (Op::Return1, 2));
+                    assert_eq!((words[5].opcode()?, words[5].a()), (Op::Return1, 2));
                 } else {
                     assert_eq!((next.opcode()?, next.a()), (Op::Return1, 2));
                 }
@@ -1788,6 +1776,28 @@ print(obj:sum(1),get():sum(2),obj:abcdefghijklmnopqrstuvwxyz0123456789abcdef(3),
     }
 
     #[test]
+    fn nil_fusion_keeps_the_marked_entry() -> Result<()> {
+        use crate::kernels::statement::merge_nil;
+
+        let (mut g, _) = main_generator(None, None);
+        g.declare_labels(&compile(b"::entry::")?, false)?;
+        g.emit(Op::Loadnil, 0, 0, 0)?;
+        g.mark_label("entry")?;
+        g.emit(Op::Loadnil, 1, 0, 0)?;
+        let marked = g.proto.code.clone();
+        merge_nil(&mut g, 1)?;
+        assert_eq!(g.proto.code, marked);
+
+        g.emit(Op::Loadnil, 0, 0, 0)?;
+        merge_nil(&mut g, 2)?;
+        assert_eq!(g.proto.code.len(), 2);
+        assert_eq!(g.proto.code[0], marked[0]);
+        let fused = Instruction(g.proto.code[1]);
+        assert_eq!((fused.a(), fused.b()), (0, 1));
+        Ok(())
+    }
+
+    #[test]
     fn jumps_match_lua_5_5_1() -> Result<()> {
         for (source, expected) in [
             (
@@ -1994,6 +2004,10 @@ print(obj:sum(1),get():sum(2),obj:abcdefghijklmnopqrstuvwxyz0123456789abcdef(3),
             ),
             ("(-p)", vec![("UNM", 2)]),
             ("not p", vec![("NOT", 2)]),
+            (
+                "not (true and p)",
+                vec![("LOADFALSE", 1), ("TEST", 1), ("JMP", 0), ("NOT", 2)],
+            ),
             ("p.x", vec![("GETFIELD", 2)]),
             ("p[p]", vec![("GETTABLE", 2)]),
             ("nil or -p", vec![("UNM", 2)]),
@@ -2003,6 +2017,10 @@ print(obj:sum(1),get():sum(2),obj:abcdefghijklmnopqrstuvwxyz0123456789abcdef(3),
             ("(p())", vec![("MOVE", 1), ("CALL", 1)]),
             ("p..p", vec![("MOVE", 1), ("MOVE", 2), ("CONCAT", 1)]),
             ("p and -p", vec![("TESTSET", 1), ("JMP", 0), ("UNM", 1)]),
+            (
+                "not (p and p)",
+                vec![("NOT", 1), ("TEST", 1), ("JMP", 0), ("NOT", 1)],
+            ),
         ];
         for (keys, table) in [(&pending[..], 1), (&settled[..], 2)] {
             for (key, words) in keys {

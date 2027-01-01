@@ -70,18 +70,6 @@ pub(crate) fn enter_run(depth: &mut usize, charge: usize) -> usize {
     floor
 }
 
-// A metamethod or generic iterator call takes a native level and leaves the
-// charge on the calling frame.
-#[inline]
-#[cfg_attr(verus_keep_ghost, verus_spec(
-    requires *old(depth) < usize::MAX, !*old(charged),
-    ensures *final(depth) == *old(depth) + 1, *final(charged),
-))]
-pub(crate) fn charge_call(depth: &mut usize, charged: &mut bool) {
-    *depth += 1;
-    *charged = true;
-}
-
 // The callee returned, or its error passed this frame.
 #[inline]
 #[cfg_attr(verus_keep_ghost, verus_spec(

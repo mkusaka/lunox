@@ -116,7 +116,7 @@ proof fn defined_fresh(name:String,rhs:Expr,g:Scope,x:Ctx,s:Store)
 proof fn return_bound(ret:Vec<Expr>,name:String,g:Scope,x:Ctx,s:Store,base:int,value:Value)
     requires ret@==seq![Expr::Var(name)], 0<=base<s.locals.len()<=usize::MAX, s.locals[base]==value,
         lookup(g.locals,name@,g.locals.len())==Some(base as usize),
-    ensures stmt_step(Stmt::Return(ret),g,x,s)==Some((g,Outcome::Returned(seq![value]),s)),
+    ensures stmt_step(Stmt::Return(ret),g,x,s)==Some((g,Outcome::Returned(seq![value],s.locals),s)),
 {
     let e=Expr::Var(name);
     let r=Ref::Slot(base);
@@ -137,8 +137,9 @@ proof fn declared_value_returned(block:Block,name:String,rhs:Expr,ret:Vec<Expr>,
     requires rhs is Function, ret@==seq![Expr::Var(name)],
         block@==seq![Stmt::LocalFunction(name,rhs),Stmt::Return(ret)],
         s.id<usize::MAX, s.locals.len()<usize::MAX, !close_pending(s.log,s.locals.len() as int),
-    ensures block_run(block,g,x,s)==Some((Outcome::Returned(seq![Value::Closure(s.id,child_index(x,s.id))]),
-        Store {id:(s.id+1) as usize,..s})),
+    ensures ({ let v=Value::Closure(s.id,child_index(x,s.id));
+        &&& linear_block_run(block,g,x,s).is_some()
+        &&& block_run(block,g,x,s)==Some((Outcome::Returned(seq![v],s.locals.push(v)),Store {id:(s.id+1) as usize,..s})) }),
 {
     let base=s.locals.len() as int;
     let head=Stmt::LocalFunction(name,rhs);
@@ -156,9 +157,12 @@ proof fn declared_value_returned(block:Block,name:String,rhs:Expr,ret:Vec<Expr>,
     singleton_run(head,g,x,s);
     assert(block@.drop_last() =~= seq![head]);
     reveal_with_fuel(stmt_run,1);
-    reveal(block_run);
+    reveal(linear_block_run);
+    reveal(run_block);
     reveal(clip);
     assert(t.locals.take(base) =~= s.locals);
+    assert(linear_block_run(block,g,x,s).is_some());
+    linear_agrees(block,g,x,s);
 }
 
 proof fn compiled_self_return(a:Gen,b:Gen,block:Block,name:String,rhs:Expr,ret:Vec<Expr>,x:Ctx,c:Snapshot)
@@ -168,8 +172,8 @@ proof fn compiled_self_return(a:Gen,b:Gen,block:Block,name:String,rhs:Expr,ret:V
         rhs is Function, ret@==seq![Expr::Var(name)],
         block@==seq![Stmt::LocalFunction(name,rhs),Stmt::Return(ret)],
         c.2<usize::MAX, !close_pending(c.1,a.top),
-    ensures body_returns(b,x,c,a.top,Some((Outcome::Returned(seq![Value::Closure(c.2,child_index(x,c.2))]),
-        Store {id:(c.2+1) as usize,..store(a,x,c)}))),
+    ensures ({ let s=store(a,x,c); let v=Value::Closure(c.2,child_index(x,c.2));
+        body_returns(b,x,c,a.top,Some((Outcome::Returned(seq![v],s.locals.push(v)),Store {id:(c.2+1) as usize,..s}))) }),
 {
     begins_frame(a.code.len() as int,b,x,b.code,c);
     assert(store(a,x,c).locals.len()==a.top && store(a,x,c).log==c.1) by { reveal(store); reveal(starts); reveal(wired); }

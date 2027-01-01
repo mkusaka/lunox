@@ -88,39 +88,78 @@ Two differences remain, and the script normalizes only those.
   buffer is released at the protected load boundary. The short and long
   source name tests cover allocator retry, a nested load, collection from
   a reader and the published function's debug source. The main text
-  prototype reserves its initial 16-byte instruction vector before the
-  next reader call. Guest text loads also reserve the first scanner-anchor
-  rehash before refilling the reader.
+  prototype reserves its initial 16-byte instruction vector followed by
+  its 4-byte line-info vector and 64-byte `_ENV` descriptor vector for
+  C and guest loads before reading the first token. The comparison covers
+  contiguous and streamed input, terminal refusal and a successful retry.
+  Streamed inputs verify that emergency collection reclaims a reader's
+  temporary userdata before retry and terminal refusal prevents a reader
+  refill. Guest text loads also reserve the first scanner-anchor rehash
+  before refilling the reader.
   Streamed C and guest text loads reserve each child prototype header
   on entry to its body, before parsing the parameter list. The comparison
   refuses the second child allocation and checks whether the reader
   refills, including a successful allocator retry. The main closure
   owns these reservations. Guest constructor retries use the constructor
-  acknowledgment path. Lexer growth, guest instruction buffers,
-  instruction-vector resizing, child prototype lifetimes, contiguous
-  child prototypes, child arrays and other scanner allocations remain open.
+  acknowledgment path. C and guest text loads resize the lexer buffer
+  when scanning an identifier, numeral, quoted string, long string or long comment
+  beyond its current capacity. Long strings count delimiter bytes and normalize
+  newlines. Long comments count scanned delimiters and reset the buffer
+  after a newline. Quoted strings count both quotes and temporary escape
+  bytes, then keep only decoded bytes in the buffer.
+  A numeral also reserves its terminating NUL after reading the next
+  byte. The loader matrix checks lengths that grow the buffer from 32
+  through 48 and 72 to 108 bytes. It checks contiguous inputs and split
+  readers, emergency reclamation before retry, and release of the old
+  buffer after a second refusal. Instruction-vector resizing, child
+  prototype lifetimes, contiguous child prototypes, child arrays and
+  other scanner allocations remain open.
   Ordinary and fixed C binary loaders reserve the anchor array for the
   first saved string before requesting more input. The comparison
   checks allocator refusal and retry for streamed and contiguous
   buffers.
   The `load-reader` and `api-reader` rows compare the distinct outcomes
-  for the full trace. Hard refusals through ordinal 17 for the guest reader
-  and ordinal 15 for the C reader compare raw ordinals, sizes, request
-  counts, status, stack values and finalizers. The three recovered rows
-  in each calling mode compare the same fields with the total request
-  count omitted. The guest parser reserves the initial 32-byte lexer
-  buffer after the source name and before growing the scanner anchor.
-  A refusal runs emergency GC before retry, and the parser releases
-  the buffer when the protected load finishes. Its main prototype reserves a 64-byte
-  descriptor vector for `_ENV`, then shrinks it to 16 bytes after EOF.
-  The late refusal compares request sizes, retry count, status, stack
-  values and finalizers. The quota fixture also checks heap balance
-  after accepting the shrink immediately, accepting its retry, and
-  refusing both attempts. In the no-refusal rows Lua makes 31 and 24
-  requests. Lunox makes 25 and 16. The guest reader next differs at
-  ordinal 18, where Lua allocates the constant cache. The C reader
-  differs at ordinal 16, where Lua allocates the constant cache
-  before growing the scanner anchor and instruction vector.
+  for the full trace. Hard refusals through ordinal 22 for the guest
+  source reader and ordinal 24 for the C source reader compare raw
+  ordinals, sizes, request counts, status, stack values and finalizers.
+  For binary readers the corresponding cutoffs are 19 and 18. The three
+  recovered rows in each calling mode compare the same fields with the
+  total request count omitted. The guest parser reserves the initial 32-byte lexer
+  buffer and 48-byte main constant-cache table header after the source
+  name and before growing the scanner anchor. A refusal of these allocations
+  or the anchor growth runs emergency GC before retry. The parser releases
+  the buffer when the protected load finishes. The cache becomes collectible.
+  The quota fixture checks the cache remains live across collections in the
+  reader and that the retry can reclaim the first reader's discarded userdata.
+  The C parser also reserves the main cache and adds it to the scanner
+  anchor with the cache itself as the key and value. A successful parse
+  removes the entry. After a syntax error, the entry survives while a
+  reader holds the anchor. The matrix checks nested reads, contiguous
+  buffers, both outcomes of a retry, and heap balance. For C and guest
+  readers it checks reclamation before retrying the 48-byte anchor growth.
+  The main prototype reserves a 64-byte descriptor vector for `_ENV`.
+  On C and guest text loads whose main code fits in the initial vectors, closing the
+  parser resizes code and line info to the lowered instruction count and
+  shrinks the descriptor vector to 16 bytes. The final vector fixture
+  verifies immediate success, reclamation of userdata before retry, permanent
+  refusal and heap balance. Guest coverage includes a contiguous source
+  and a reader that drops the userdata at EOF. Under a custom allocator, C and
+  guest text and binary loads reserve each 40-byte closed upvalue cell
+  after parsing. The allocator matrix refuses the sole source cell or
+  the second binary cell. It compares recovery, permanent refusal, and
+  reclamation of the first binary cell on a later sweep. The same matrix
+  joins the loaded closure's cell to a surviving closure, collects the
+  donor, and checks that the shared cell remains allocated until its last
+  owner disappears. The successful short source reader rows compare 24
+  requests through `lua_load` and 31 through guest `load`. The guest
+  comparison also checks the full trace when each request is refused.
+  At runtime, creating a Lua closure first anchors the child in the
+  destination register. The first capture of a live stack slot allocates
+  a 40-byte open cell. Later captures share it while the parent is active
+  and inherited upvalues reuse it after the parent returns. The source and
+  bytecode comparisons refuse the second new cell, check reclamation
+  before retry, and confirm that a collection preserves both open cells
+  after the first capturing closure is dropped.
 * `lua_gettop` in a C call hook on a Lua function counts its registers in
   Lua, including stale values. In the `api-hook` row these are the
   global `string` table and the string type's metatable, left on the
@@ -157,8 +196,17 @@ Two differences remain, and the script normalizes only those.
   the last library. The fourth slot retains its userdata through a full
   collection, while userdata displaced from the third slot finalizes
   during that collection. The fixture compares source and binary
-  closures. Fresh library opens can leave deeper scratch values from
-  table growth and library initializers. Their projections remain open.
+  closures. A fresh string-only selection exposes eight scratch slots.
+  A single fresh coroutine, debug, OS, table, or UTF-8 library exposes
+  six, including the last field stored by its initializer when the
+  loaded table has spare hash capacity. These comparisons use the
+  default allocator, plain empty globals and loaded tables, and
+  incremental collection stopped between cycles. The fixture installs
+  the hook after opening the library. It checks four combinations of
+  spare hash capacity, retained values beyond the written slots, and
+  clearing by full collection, with source and binary closures and an
+  optional caller slot. Other fresh library opens can leave deeper scratch
+  values from table growth and library initializers.
   A scalar integer push followed by a pop preserves an already saved inactive
   suffix in both the base C call window and a nested C-to-Lua call window; the
   fixture checks its marker, userdata root and finalizer timing. Each native

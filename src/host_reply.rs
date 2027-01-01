@@ -109,4 +109,16 @@ pub(crate) enum Reply {
     ParserUpvalues = 235,
     #[cfg(target_os = "linux")]
     ParserLexer = 236,
+    #[cfg(target_os = "linux")]
+    ParserCache = 237,
+    #[cfg(target_os = "linux")]
+    ParserResize = 238,
+    #[cfg(target_os = "linux")]
+    ParserCode = 239,
+    #[cfg(target_os = "linux")]
+    ParserFinish = 240,
+    #[cfg(target_os = "linux")]
+    UpvalueCell = 241,
+    #[cfg(target_os = "linux")]
+    ReleaseUpvalueCell = 242,
 }

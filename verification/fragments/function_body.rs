@@ -8,8 +8,9 @@ mod return_shape;
 use return_shape::vararg_adjustment;
 
 use super::closure_lowering::{emits_vararg_prep, implicit_return, implicit_return_grows, main_generator, vararg_prep_grows};
+use super::statement::source_layout::empty_layout;
 use super::statement::{Outcome, Run, begins, body_meaning, block_run, clip, declares_label, ended, ended_at, entered, entered_sane,
-    function_block_view, function_statement_exit, housed, runs, statements, steps, stmt_run, upto};
+    function_block_view, function_statement_exit, housed, linear_block_run, runs, statements, steps, stmt_run, upto};
 use super::exit_rewrite::{rewritten_reaches, rewritten_return};
 use super::world_threading::{threaded_reaches, threaded_rejection, threaded_return};
 use crate::branch::threading::{is_jump, same_jump_lengths, unchanged_non_jump};
@@ -124,7 +125,7 @@ closed spec fn body_rejects(b:Gen,x:Ctx,c:Snapshot,out:Run) -> bool {
 pub(super) closed spec fn body_returns(b:Gen,x:Ctx,c:Snapshot,entry:int,out:Run) -> bool {
     body_rejects(b,x,c,out) || out.is_some() && exists |d:Snapshot,vs:Seq<Value>,h:Heap|
         #[trigger] return_trace(x.l,b.code,c,d,vs,h) && match out.unwrap().0 {
-            Outcome::Returned(values) => vs==values && h==store_heap(out.unwrap().1),
+            Outcome::Returned(values,_) => vs==values && h==store_heap(out.unwrap().1),
             o => d.3==b.code.len()-1 && vs.len()==0 && drain_scope(entry as usize,d.0.take(x.l.regs.len() as int),h,None)
                 ==Some((if o is Raised {Some(o->Raised_0)} else {None},store_heap(out.unwrap().1))),
         }
@@ -181,7 +182,7 @@ proof fn publish_return(x:Ctx,raw:Seq<u32>,special:Seq<u32>,finished:Seq<u32>,c:
 {
     if raw!=special {
         reveal(return_trace);
-        let (first,top,n)=choose |first:Snapshot,top:Option<int>,n:nat|
+        let (first,top,n)=choose |first:Snapshot,top:Option<OpenTop>,n:nat|
             #![trigger open_run(x.l,first,raw,None,n),return_at(x.l,d,raw,top)]
             reaches(x.l,raw,c,first) && open_run(x.l,first,raw,None,n)==Some((d,top))
                 && return_at(x.l,d,raw,top)==Some((values,h));
@@ -217,7 +218,7 @@ pub(super) proof fn compiled_block_returns(a:Gen,b:Gen,body:Block,adj:int,main:b
         0<=a.top<=255, a.exits==b.exits,
         x.l.hidden || a.scope.flags==2 ==> a.code.len()>0 && tag(a.code[0])==83,
         !close_pending(store(a,x,c).log,a.top),
-        block_run(body,a.scope,x,store(a,x,c)).is_some(),
+        linear_block_run(body,a.scope,x,store(a,x,c)).is_some(),
     ensures body_returns(b,x,c,a.top,block_run(body,a.scope,x,store(a,x,c))),
 {
     reveal(function_body_words);
@@ -243,7 +244,7 @@ pub(super) proof fn compiled_block_returns(a:Gen,b:Gen,body:Block,adj:int,main:b
     raw_body_start(a,mid,raw,b,x,c,adj,special);
     let d=function_statement_exit(a,mid,body,x,raw.code,c);
     let (_,o,t)=stmt_run(body@,a.scope,x,s).unwrap();
-    if let Outcome::Returned(values)=o {
+    if let Outcome::Returned(values,_)=o {
         publish_return(x,raw.code,special,b.code,c,d,values,store_heap(t));
         reveal(body_returns);
     } else if let Outcome::Raised(error)=o {
@@ -310,7 +311,7 @@ proof fn prepend_body_returns(b:Gen,x:Ctx,start:Snapshot,entry:Snapshot,base:int
     }
     let (d,vs,h)=choose |d:Snapshot,vs:Seq<Value>,h:Heap|
         #[trigger] return_trace(x.l,b.code,entry,d,vs,h) && match out.unwrap().0 {
-            Outcome::Returned(values) => vs==values && h==store_heap(out.unwrap().1),
+            Outcome::Returned(values,_) => vs==values && h==store_heap(out.unwrap().1),
             o => d.3==b.code.len()-1 && vs.len()==0 && drain_scope(base as usize,d.0.take(x.l.regs.len() as int),h,None)
                 ==Some((if o is Raised {Some(o->Raised_0)} else {None},store_heap(out.unwrap().1))),
         };
@@ -324,7 +325,7 @@ proof fn published_main_returns(p:Proto,a:Gen,b:Gen,body:Block,x:Ctx,c:Snapshot,
         x.l.hidden, x.l.fixed==0, x.l.args@==args, args.len()<=i64::MAX,
         0<x.l.regs.len()<c.0.len(), x.l.up@==seq![x.l.regs.len()], c.0[x.l.regs.len() as int]==env,
         !close_pending(c.1,0),
-        block_run(body,a.scope,x,store(a,x,c)).is_some(),
+        linear_block_run(body,a.scope,x,store(a,x,c)).is_some(),
     ensures body_returns(b,x,c,0,block_run(body,a.scope,x,store(a,x,c))),
 {
     let e=main_entry_words(a,b,body);
@@ -355,7 +356,7 @@ pub(crate) closed spec fn main_refines(p:Proto,body:Block) -> bool {
     &&& forall |a:Gen,b:Gen,x:Ctx,c:Snapshot,env:Value,args:Seq<Value>|
         #![trigger main_words(a,b,body), main_frame(b,x,c,env,args)] {
         main_seed(a) && main_words(a,b,body) && p.code@==b.code && main_frame(b,x,c,env,args)
-            && block_run(body,a.scope,x,store(a,x,c)).is_some()
+            && linear_block_run(body,a.scope,x,store(a,x,c)).is_some()
             ==> body_returns(b,x,c,0,block_run(body,a.scope,x,store(a,x,c)))
     }
 }
@@ -368,7 +369,7 @@ proof fn main_refinement(p:Proto,body:Block)
     assert forall |a:Gen,b:Gen,x:Ctx,c:Snapshot,env:Value,args:Seq<Value>|
         #![trigger main_words(a,b,body),main_frame(b,x,c,env,args)] {
             main_seed(a) && main_words(a,b,body) && p.code@==b.code && main_frame(b,x,c,env,args)
-            && block_run(body,a.scope,x,store(a,x,c)).is_some()
+            && linear_block_run(body,a.scope,x,store(a,x,c)).is_some()
         } implies body_returns(b,x,c,0,block_run(body,a.scope,x,store(a,x,c))) by {
         reveal(main_frame);
         published_main_returns(p,a,b,body,x,c,env,args);
@@ -389,7 +390,7 @@ pub(crate) closed spec fn child_fallthrough(a:Gen,b:Gen,body:Block) -> bool {
     &&& function_body_words(a,b,body,body_adjustment(a),false)
     &&& forall |x:Ctx,c:Snapshot| #[trigger] begins(a.code.len() as int,b,x,b.code,c) && a.exits==b.exits
         && 0<=a.top<=255 && (!x.l.hidden && a.scope.flags!=2 || a.code.len()>0 && tag(a.code[0])==83)
-        && !close_pending(store(a,x,c).log,a.top) && block_run(body,a.scope,x,store(a,x,c)).is_some()
+        && !close_pending(store(a,x,c).log,a.top) && linear_block_run(body,a.scope,x,store(a,x,c)).is_some()
         && block_run(body,a.scope,x,store(a,x,c)).unwrap().0 is Normal ==>
         empty_fallthrough(a,b,x,c,block_run(body,a.scope,x,store(a,x,c)).unwrap().1)
 }
@@ -419,7 +420,7 @@ proof fn child_return_rule(a:Gen,b:Gen,body:Block,adj:int)
     reveal(child_fallthrough);
     assert forall |x:Ctx,c:Snapshot| #[trigger] begins(a.code.len() as int,b,x,b.code,c) && a.exits==b.exits
         && 0<=a.top<=255 && (!x.l.hidden && a.scope.flags!=2 || a.code.len()>0 && tag(a.code[0])==83)
-        && !close_pending(store(a,x,c).log,a.top) && block_run(body,a.scope,x,store(a,x,c)).is_some()
+        && !close_pending(store(a,x,c).log,a.top) && linear_block_run(body,a.scope,x,store(a,x,c)).is_some()
         && block_run(body,a.scope,x,store(a,x,c)).unwrap().0 is Normal implies
         empty_fallthrough(a,b,x,c,block_run(body,a.scope,x,store(a,x,c)).unwrap().1) by {
         compiled_block_returns(a,b,body,adj,false,x,c);
@@ -431,7 +432,7 @@ proof fn published_child_empty(a:Gen,b:Gen,raw:Proto,p:Proto,body:Block,x:Ctx,c:
     requires child_fallthrough(a,b,body), raw.code@==b.code, same_executable(raw,p),
         begins(a.code.len() as int,b,x,p.code@,c), a.exits==b.exits, 0<=a.top<=255,
         !x.l.hidden && a.scope.flags!=2 || a.code.len()>0 && tag(a.code[0])==83,
-        !close_pending(store(a,x,c).log,a.top), block_run(body,a.scope,x,store(a,x,c)).is_some(),
+        !close_pending(store(a,x,c).log,a.top), linear_block_run(body,a.scope,x,store(a,x,c)).is_some(),
         block_run(body,a.scope,x,store(a,x,c)).unwrap().0 is Normal,
     ensures empty_fallthrough(a,Gen {code:p.code@,..b},x,c,block_run(body,a.scope,x,store(a,x,c)).unwrap().1),
 {

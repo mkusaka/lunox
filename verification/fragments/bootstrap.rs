@@ -203,7 +203,7 @@ verus! {
 // END set_raw_metatable
 
 // BEGIN metamethod
-// pub(super) fn metamethod(&self, v: &Value, field: &'static str) -> Option<Value> {
+// pub(crate) fn metamethod(&self, v: &Value, field: &'static str) -> Option<Value> {
 // let mt = self.raw_metatable(v)?;
 // // Printing plain strings and looking up methods need not build
 // // the entire default metatable. Any field edit forces the slot.

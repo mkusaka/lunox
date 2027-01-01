@@ -117,6 +117,18 @@ proof fn valid_pc_nonnegative(l:&Layout, cells:Seq<Value>, log:Seq<Entry>, id:us
     reveal(crate::next_pc);
 }
 
+proof fn transition_keeps_registrations(l:&Layout, cells:Seq<Value>, log:Seq<Entry>, id:usize, pc:int, code:Seq<u32>)
+    ensures bind::close_slots(transition(l,cells,log,id,pc,code).1) == bind::close_slots(log),
+{
+    let w = code[pc];
+    if constructor::supported(w) {
+        constructor::effect_keeps_registrations(cells,log,id,w,constructor::high(w,code,pc));
+    }
+    if bind::supported(w) {
+        bind::stores_keep_registrations(l,cells,log,bind::decode_spec(w));
+    }
+}
+
 proof fn threaded_step(l:&Layout, cells:Seq<Value>, log:Seq<Entry>, id:usize, a:Seq<u32>, b:Seq<u32>, p:int, q:int)
     requires same_jump_exits(a,b), 0<=p<a.len(), !is_jump(a,p),
     ensures valid(l,cells,log,id,p,a)==valid(l,cells,log,id,p,b),

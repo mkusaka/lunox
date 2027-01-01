@@ -122,15 +122,20 @@ spec fn decimal_digits(n:nat) -> Seq<u8>
     else { decimal_digits((n / 10) as nat).push((48+n%10) as u8) }
 }
 
+// Numeric string coercion observes the same native formatting operation
+// from source concatenation and from the emitted CONCAT word.
+pub(super) uninterp spec fn formatted_float(v:Value) -> Seq<u8>;
+
 spec fn bytes(l:&Layout, v:Value) -> Option<Seq<u8>> {
     if present(l,v) { Some(data(l,v)) }
     else if let Value::Int(i) = v {
         Some(if i < 0 { seq![45u8] + decimal_digits((- (i as int)) as nat) }
             else { decimal_digits(i as nat) })
-    } else { None }
+    } else if v is FloatImmediate || v is FloatBits { Some(formatted_float(v)) }
+    else { None }
 }
 
-// Exact byte join, including base-ten integer coercions. The immutable
+// Exact byte join, with concrete integer and abstract binary64 formatting. The immutable
 // pool represents the interning of the result, not its allocation cost.
 pub(super) closed spec fn joined(l:&Layout,a:Value,b:Value) -> Option<Value> {
     match (bytes(l,a),bytes(l,b)) {
@@ -141,6 +146,26 @@ pub(super) closed spec fn joined(l:&Layout,a:Value,b:Value) -> Option<Value> {
         _ => None,
     }
 }
+
+pub(super) proof fn token_bytes(l:&Layout, i:usize)
+    requires i<l.strings.len(),
+    ensures data(l,Value::Text(i as u64,l.strings@[i as int].len())) == l.strings@[i as int]@,
+{}
+
+pub(super) proof fn named_last(l:&Layout, bytes:Seq<u8>)
+    requires l.strings.len()>0, l.strings@.last()@ == bytes,
+    ensures name(l,bytes) == Some((l.strings.len()-1) as usize),
+{
+    assert(l.strings@[l.strings.len()-1] == l.strings@.last());
+}
+
+pub(super) proof fn formatted_join(l:&Layout, a:Value, b:Value)
+    requires a is FloatBits || a is FloatImmediate,
+        b is Text, b->Text_0<l.strings.len(), b->Text_1==data(l,b).len(),
+        name(l,formatted_float(a)+data(l,b)).is_some(),
+    ensures joined(l,a,b) == Some(Value::Text(name(l,formatted_float(a)+data(l,b)).unwrap() as u64,
+        (formatted_float(a).len()+data(l,b).len()) as usize)),
+{}
 
 pub(super) closed spec fn result(l:&Layout, parts:Seq<Value>) -> Option<Value> {
     if ready(l,parts,0,parts.len() as int) { Some(item(l,parts,0,parts.len() as int)) } else { None }
