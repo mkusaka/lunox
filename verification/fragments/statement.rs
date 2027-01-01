@@ -3739,7 +3739,7 @@ proof fn constructor_single_value(es:Seq<Expr>,g:Scope,x:Ctx,s:Store)
     ensures ({
         let out=Some((seq![Value::Table(s.id)],Store {id:(s.id+1) as usize,
             log:s.log.push(Entry::Write {at:Address {table:s.id,key:Value::Int(1)},value:Value::Int(1)}),..s}));
-        given(es,1,g,x,s)==out && argument_values(es,g,x,s)==out
+        given(es,1,g,x,s)==out && argument_values(es,g,x,s)==out && evals(es,g,x,s)==out
     }),
 {
     assert(es.last()==es[0] && es.drop_last() =~= Seq::<Expr>::empty());
@@ -3843,6 +3843,59 @@ proof fn assigned_step(a: Gen, b: Gen, st: Stmt, targets: Vec<Expr>, values: Vec
         let d = choose |d: Snapshot| #[trigger] ended(b, x, code, c, d, t);
         assert(arrived(a, b, x, code, c, d, Outcome::Normal, t, to));
     }
+}
+
+#[verifier::spinoff_prover]
+proof fn constructor_written(body:Block,targets:Vec<Expr>,es:Vec<Expr>,g:Scope,x:Ctx,s:Store,at:Address)
+    requires body@==seq![Stmt::Assign(targets,es)], s.locals.len()<=usize::MAX,
+        !close_pending(s.log,s.locals.len() as int), places_of(targets@,g,x,s)==Some((seq![Ref::Field(at)],s)),
+        targets@.len()==1,
+        es@.len()==1, es@[0] is Table, es@[0]->Table_0@==seq![(None,Expr::Int(1))],
+        s.id<usize::MAX, s.log.len()+1<usize::MAX, supported_key(at.key),
+        !needs_field(Request::NewIndex,at,Heap {outside:s.outside,id:(s.id+1) as usize,
+            log:s.log.push(Entry::Write {at:Address {table:s.id,key:Value::Int(1)},value:Value::Int(1)})}),
+    ensures block_run(body,g,x,s)==Some((Outcome::Normal,Store {
+        id:(s.id+1) as usize,
+        log:s.log.push(Entry::Write {at:Address {table:s.id,key:Value::Int(1)},value:Value::Int(1)})
+            .push(Entry::Write {at,value:Value::Table(s.id)}),..s
+    })),
+{
+    let v=Value::Table(s.id);
+    let u=Store {id:(s.id+1) as usize,
+        log:s.log.push(Entry::Write {at:Address {table:s.id,key:Value::Int(1)},value:Value::Int(1)}),..s};
+    let r=Ref::Field(at);
+    constructor_single_value(es@,g,x,s);
+    assert(padded(seq![v],1) =~= seq![v]) by { reveal(padded); }
+    assert(keeps_receivers(x,seq![r],s,u));
+    puts_one(x,u,seq![r],seq![v]);
+    reveal(put_ref);
+    reveal(write_field);
+    reveal(assign_values);
+    reveal(assignment_values);
+    reveal(assignment);
+    bind::close_slots_after(s.log,u.log.last());
+    bind::close_slots_after(u.log,Entry::Write {at,value:v});
+    let t=Store {log:u.log.push(Entry::Write {at,value:v}),..u};
+    assert(stmt_step(Stmt::Assign(targets,es),g,x,s)==Some((g,Outcome::Normal,t))) by {
+        reveal(stmt_step);
+        reveal(step_in);
+        reveal(no_live_exit);
+    }
+    constructor_assignment_block(body,targets,es,g,x,s,t);
+}
+
+proof fn constructor_assignment_block(body:Block,targets:Vec<Expr>,es:Vec<Expr>,g:Scope,x:Ctx,s:Store,t:Store)
+    requires body@==seq![Stmt::Assign(targets,es)],
+        stmt_step(Stmt::Assign(targets,es),g,x,s)==Some((g,Outcome::Normal,t)),
+        s.locals.len()==t.locals.len()<=usize::MAX, !close_pending(s.log,s.locals.len() as int),
+    ensures block_run(body,g,x,s)==Some((Outcome::Normal,t)),
+{
+    let st=Stmt::Assign(targets,es);
+    assert(step_in(st,g,x,s,true)==Some((g,Outcome::Normal,t)));
+    singleton_source(body,st,g,x,s);
+    ordinary_exit(body,g,x,s,g,Outcome::Normal,t);
+    assert(no_live_exit(s,t)) by { reveal(step_in); reveal(stmt_step); }
+    quiet_leave(s,t);
 }
 
 // A break is its pending jump. The CLOSE behind it is never reached.
