@@ -1213,16 +1213,24 @@ pub(super) proof fn parenthesized_table(a:Gen,m:Gen,b:Gen,e:Expr,dest:int)
     }
 }
 
+spec fn header_allocated(a:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,dest:int,d:Snapshot) -> bool {
+    &&& reaches(x.l,code,c,d) && d.3==a.code.len()+2
+    &&& d.0==c.0.update(dest,Value::Table(c.2)) && d.1==c.1 && d.2==c.2+1
+    &&& forall |key:Value| #[trigger] crate::bindings::raw(d.1,Address {table:c.2,key})==Value::Nil
+}
+
 // The source retains the chosen flush width, not the result slot.
 pub(crate) closed spec fn contextual_table(a:Gen,b:Gen,e:Expr,dest:int) -> bool {
     e is Table && forall |x:Ctx,code:Seq<u32>,c:Snapshot| {
         let result=eval(e,a.scope,x,store(a,x,c));
-        #[trigger] constructor_starts(a,b,x,code,c,dest) && result.is_some() ==>
-            if open_field(e->Table_0@) {
+        #[trigger] constructor_starts(a,b,x,code,c,dest) && result.is_some() ==> {
+            &&& exists |d:Snapshot| #[trigger] header_allocated(a,x,code,c,dest,d)
+            &&& if open_field(e->Table_0@) {
                 expanded_lands(b,x,code,c,dest,result.unwrap().1)
             } else {
                 exists |d:Snapshot| #[trigger] lands(b,x,code,c,result.unwrap(),d,dest,dest,false)
             }
+        }
     }
 }
 
@@ -1238,13 +1246,18 @@ pub(super) proof fn table_expression_at(a:Gen,m:Gen,b:Gen,e:Expr,dest:int)
     let g=a.scope;
     let fs=e->Table_0@;
     let header=choose |h:Gen| #[trigger] header_written(a,h,fs,dest) && grows(h,b);
+    let array=array_fields(fs,fs.len());
+    let hash=fs.len()-array;
+    let count=if hash==0 {0int} else {usize::BITS-((hash-1) as usize).leading_zeros()+1};
+    let fixed=array-(if open_field(fs) {1int} else {0int});
     let w=choose |w:(Instruction,Option<Instruction>)| #[trigger] table_tail(a,header,w)
-        && tag(w.0.0)==19 && a_of(w.0.0)==dest;
+        && table_words_shape(true,dest,count,fixed,w);
     assert(b.code[a.code.len() as int]==w.0.0);
     assert forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] constructor_starts(a,b,x,code,c,dest)
         && eval(e,g,x,store(a,x,c)).is_some() implies {
             let r=eval(e,g,x,store(a,x,c)).unwrap();
-            if open_field(fs) { expanded_lands(b,x,code,c,dest,r.1) }
+            &&& exists |d:Snapshot| #[trigger] header_allocated(a,x,code,c,dest,d)
+            &&& if open_field(fs) { expanded_lands(b,x,code,c,dest,r.1) }
             else { exists |d:Snapshot| #[trigger] lands(b,x,code,c,r,d,dest,dest,false) }
         } by {
         assert(constructor_starts(m,b,x,code,c,dest));
@@ -1252,6 +1265,10 @@ pub(super) proof fn table_expression_at(a:Gen,m:Gen,b:Gen,e:Expr,dest:int)
         assert(m.scope==a.scope);
         let s=store(a,x,c);
         let r=eval(e,g,x,s).unwrap();
+        earlier(a.code.len() as int,header,b,x,code,c);
+        assert(constructor_starts(a,header,x,code,c,dest));
+        let d=open_constructor(a,header,x,code,c,dest,count,fixed);
+        assert(header_allocated(a,x,code,c,dest,d));
         header_policy(a.code.len() as int,b,x,code,c);
         assert(eval(e,g,x,s)==eval_table(fs,batch_width(dest),a.scope,x,s));
         if open_field(fs) {
@@ -1301,20 +1318,28 @@ pub(super) proof fn constructor_grows(a:Gen,m:Gen,b:Gen,fs:Seq<(Option<Expr>,Exp
 // header, including the suffix consumed by the VM.
 proof fn open_constructor(a:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,dest:int,count:int,array:int) -> (d:Snapshot)
     requires table_emitted(a,b,true,dest,count,array), count<=32, constructor_starts(a,b,x,code,c,dest),
-    ensures reaches(x.l,code,c,d), d== (c.0.update(dest,Value::Table(c.2)),c.1,(c.2+1) as usize,b.code.len() as int),
+    ensures header_allocated(a,x,code,c,dest,d), d.3==b.code.len(),
 {
     let start=a.code.len() as int;
     let words=choose |words:(Instruction,Option<Instruction>)| table_tail(a,b,words)
         && table_words_shape(true,dest,count,array,words);
     let w=words.0.0;
+    assert(words.1.is_some());
+    assert(b.code.len()==start+2);
     assert(code[start]==b.code[start]==w && code[start+1]==b.code[start+1]==words.1.unwrap().0);
     assert(1u32<<15u32==32768u32) by(bit_vector);
     let hi=table::high(w,code,start);
     assert(hi==array/1024);
     table::admit_newtable(&x.l,c.0,c.1,c.2,w,hi);
     table::newtable_empty(&x.l,c.0,c.1,c.2,w,hi,Value::Int(0));
+    let d=(c.0.update(dest,Value::Table(c.2)),c.1,(c.2+1) as usize,b.code.len() as int);
+    assert forall |key:Value| #[trigger] crate::bindings::raw(d.1,Address {table:c.2,key})==Value::Nil by {
+        table::newtable_empty(&x.l,c.0,c.1,c.2,w,hi,key);
+    }
     once(x.l,code,c);
-    (c.0.update(dest,Value::Table(c.2)),c.1,(c.2+1) as usize,b.code.len() as int)
+    assert(reaches(x.l,code,c,d));
+    assert(d.2==c.2+1);
+    d
 }
 
 pub(super) proof fn started_constructor(a:Gen,b:Gen,fs:Seq<(Option<Expr>,Expr)>,dest:int,count:int,array:int,width:int)
