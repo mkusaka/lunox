@@ -1992,14 +1992,10 @@ verus! {
 
     // BEGIN RECYCLE
     // fn alloc(&mut self) -> usize {
-    //     if let Some(id) = take_slot(&mut self.free_tables) {
-    //         if id <= Builtin::Os.id() {
-    //             self.original_libraries = false;
-    //         }
-    //         return id;
+    //     let (id, reused) = allocate_slot(&mut self.free_tables, &mut self.tables);
+    //     if reused && id <= Builtin::Os.id() {
+    //         self.original_libraries = false;
     //     }
-    //     let id = self.tables.len();
-    //     self.tables.push(TableSlot::default());
     //     id
     // }
     // END RECYCLE
