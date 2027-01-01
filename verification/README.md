@@ -1167,12 +1167,23 @@ Existing partial evidence in [dispatch.rs](dispatch.rs):
   to the exact parked frame, including `Results`. Skipping the consumer
   and reporting success fails (206/1). R assumes successful admission
   and a reply vector from the selected callee; it does not deliver after
-  a local step error, a hook yield, or a tail exit. Tail transfer and
-  deferred CONCAT/close calls still need separate composition.
-- `read_post`, `write_post`, `unary_post`, `compare_post`, `math_post`
-  and `concat_post` constrain ordered requests, parked destinations and
-  local failures given VM answers. `retry_arithmetic` checks composition
-  with the helper answer, not how that answer was selected.
+  a local step error, a hook yield, or a tail exit. **H** names
+  `helper_call_and_return` for a decoded arithmetic helper, and **K** names
+  `concat_call_and_return` for one pending reduction. Both use the same
+  return route and consumer. Fetching the suffix from the code and taking
+  the pending CONCAT window remain separate obligations, as do tail
+  transfer and deferred close calls.
+- The binary fallback column names the step's local contract. `math_post`,
+  `helper_selected`, `compare_post` and `concat_post` now use the running
+  `binary_route`, `arithmetic_helper_operation` and `binary_fallback`.
+  They constrain primitive vs. lookup routing, the original suffix
+  operands (including flips), left-before-right raw field selection,
+  admission before a call, and the local error or parked destination.
+  Wrong routing, swapped helper operands, right-first lookup and a wrong
+  suffix event offset each fail Verus (217/1). The following transfer of
+  the dispatch error into protected recovery is still open in those rows.
+  `read_post`, `write_post` and `unary_post` still start from arbitrary
+  selected-operation answers.
 - `close_call` describes Discard and the request for one selected
   closer; `return_post` covers preparation, not closer resolution and
   return/error delivery. The ERRNNIL arm of `step_post` constrains the
@@ -1201,51 +1212,51 @@ Existing partial evidence in [dispatch.rs](dispatch.rs):
 | 18 SETFIELD | `register_step` | R | | assignment, blame |
 | 19 NEWTABLE | `register_step` | — | | allocation |
 | 20 SELF | `register_step` | R | | constant lookup, blame |
-| 21 ADDI | `register_step` | R | | arithmetic answers (below) |
-| 22 ADDK | `register_step` | R | | arithmetic answers |
-| 23 SUBK | `register_step` | R | | arithmetic answers |
-| 24 MULK | `register_step` | R | | arithmetic answers |
-| 25 MODK | `register_step` | R | | arithmetic answers |
-| 26 POWK | `register_step` | R | | arithmetic answers |
-| 27 DIVK | `register_step` | R | | arithmetic answers |
-| 28 IDIVK | `register_step` | R | | arithmetic answers |
-| 29 BANDK | `register_step` | R | | arithmetic answers |
-| 30 BORK | `register_step` | R | | arithmetic answers |
-| 31 BXORK | `register_step` | R | | arithmetic answers |
-| 32 SHLI | `register_step` | R | | arithmetic answers |
-| 33 SHRI | `register_step` | R | | arithmetic answers |
-| 34 ADD | `register_step` | R | | arithmetic answers |
-| 35 SUB | `register_step` | R | | arithmetic answers |
-| 36 MUL | `register_step` | R | | arithmetic answers |
-| 37 MOD | `register_step` | R | | arithmetic answers |
-| 38 POW | `register_step` | R | | arithmetic answers |
-| 39 DIV | `register_step` | R | | arithmetic answers |
-| 40 IDIV | `register_step` | R | | arithmetic answers |
-| 41 BAND | `register_step` | R | | arithmetic answers |
-| 42 BOR | `register_step` | R | | arithmetic answers |
-| 43 BXOR | `register_step` | R | | arithmetic answers |
-| 44 SHL | `register_step` | R | | arithmetic answers |
-| 45 SHR | `register_step` | R | | arithmetic answers |
-| 46 MMBIN | | | | arithmetic answers; register helper |
-| 47 MMBINI | | | | arithmetic answers; immediate helper |
-| 48 MMBINK | | | | arithmetic answers; constant helper |
+| 21 ADDI | `register_step` | R, H | `math_post` | arithmetic answers (below) |
+| 22 ADDK | `register_step` | R, H | `math_post` | arithmetic answers |
+| 23 SUBK | `register_step` | R, H | `math_post` | arithmetic answers |
+| 24 MULK | `register_step` | R, H | `math_post` | arithmetic answers |
+| 25 MODK | `register_step` | R, H | `math_post` | arithmetic answers |
+| 26 POWK | `register_step` | R, H | `math_post` | arithmetic answers |
+| 27 DIVK | `register_step` | R, H | `math_post` | arithmetic answers |
+| 28 IDIVK | `register_step` | R, H | `math_post` | arithmetic answers |
+| 29 BANDK | `register_step` | R, H | `math_post` | arithmetic answers |
+| 30 BORK | `register_step` | R, H | `math_post` | arithmetic answers |
+| 31 BXORK | `register_step` | R, H | `math_post` | arithmetic answers |
+| 32 SHLI | `register_step` | R, H | `math_post` | arithmetic answers |
+| 33 SHRI | `register_step` | R, H | `math_post` | arithmetic answers |
+| 34 ADD | `register_step` | R, H | `math_post` | arithmetic answers |
+| 35 SUB | `register_step` | R, H | `math_post` | arithmetic answers |
+| 36 MUL | `register_step` | R, H | `math_post` | arithmetic answers |
+| 37 MOD | `register_step` | R, H | `math_post` | arithmetic answers |
+| 38 POW | `register_step` | R, H | `math_post` | arithmetic answers |
+| 39 DIV | `register_step` | R, H | `math_post` | arithmetic answers |
+| 40 IDIV | `register_step` | R, H | `math_post` | arithmetic answers |
+| 41 BAND | `register_step` | R, H | `math_post` | arithmetic answers |
+| 42 BOR | `register_step` | R, H | `math_post` | arithmetic answers |
+| 43 BXOR | `register_step` | R, H | `math_post` | arithmetic answers |
+| 44 SHL | `register_step` | R, H | `math_post` | arithmetic answers |
+| 45 SHR | `register_step` | R, H | `math_post` | arithmetic answers |
+| 46 MMBIN | | H | `helper_selected` | arithmetic answers; register helper |
+| 47 MMBINI | | H | `helper_selected` | arithmetic answers; immediate helper |
+| 48 MMBINK | | H | `helper_selected` | arithmetic answers; constant helper |
 | 49 UNM | `register_step` | R | | unary answer, blame |
 | 50 BNOT | `register_step` | R | | unary answer, blame |
 | 51 NOT | `register_step` | — | — | unary answer currently modeled |
 | 52 LEN | `register_step` | R | | unary answer, blame |
-| 53 CONCAT | `register_step` (open window) | | | primitive run, pair answer, text charge, blame |
+| 53 CONCAT | `register_step` (open window) | K | `concat_post` | binary answers, primitive run, text charge, blame |
 | 54 CLOSE | `register_step` (start close) | | | Cells, ScopeSlot, Closing, closer answers |
 | 55 TBC | `register_step` | — | | ScopeSlot, close registration answer |
 | 56 JMP | `register_step` | — | — | — |
-| 57 EQ | `register_step` | R | | binary comparison answer |
-| 58 LT | `register_step` | R | | binary comparison answer |
-| 59 LE | `register_step` | R | | binary comparison answer |
-| 60 EQK | `register_step` | — | — | binary comparison answer currently modeled |
-| 61 EQI | `register_step` | — | — | binary comparison answer currently modeled |
-| 62 LTI | `register_step` | R | | binary comparison answer |
-| 63 LEI | `register_step` | R | | binary comparison answer |
-| 64 GTI | `register_step` | R | | binary comparison answer |
-| 65 GEI | `register_step` | R | | binary comparison answer |
+| 57 EQ | `register_step` | R | `compare_post` | binary answers |
+| 58 LT | `register_step` | R | `compare_post` | binary answers |
+| 59 LE | `register_step` | R | `compare_post` | binary answers |
+| 60 EQK | `register_step` | — | — | primitive equality with scalar constant |
+| 61 EQI | `register_step` | — | — | primitive equality with scalar immediate |
+| 62 LTI | `register_step` | R | `compare_post` | binary answers |
+| 63 LEI | `register_step` | R | `compare_post` | binary answers |
+| 64 GTI | `register_step` | R | `compare_post` | binary answers |
+| 65 GEI | `register_step` | R | `compare_post` | binary answers |
 | 66 TEST | `register_step` | — | — | — |
 | 67 TESTSET | `register_step` | — | — | — |
 | 68 CALL | `register_step` | R | | Cells, callable/admission answers, select, blame |
@@ -1266,9 +1277,11 @@ Existing partial evidence in [dispatch.rs](dispatch.rs):
 | 83 VARARGPREP | `register_step` | — | | Cells, hook varargs, table packing |
 | 84 EXTRAARG | | — | — | allocation/list answers belong to the consuming tag |
 
-Arithmetic answers: `primitive_math`, float integrality, metatable
-presence, hook yield/error and intervening register edits, binary or
-helper selection, and arithmetic blame. All tags assume validated code
+Binary answers: raw metatable presence and field values, callable
+admission, primitive arithmetic/comparison/concat or no-method results,
+and diagnostic construction. Arithmetic additionally assumes
+`primitive_math`, float integrality, hook yield/error and intervening
+register edits, and arithmetic blame. All tags assume validated code
 and frame entry, concrete Cells/ScopeSlot/Closing contracts where used,
 and hooks and GC between steps. Calling rows also depend on publication
 of the caller site, the selected VM/callee's effects, and the answer

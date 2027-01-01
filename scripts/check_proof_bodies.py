@@ -492,7 +492,8 @@ def check(module, model, name):
                                     ("reader", "create_file_metatable"),
                                     ("meta", "set_raw_metatable"), ("meta", "metamethod")):
             source = (ROOT / f"src/{module_name}.rs").read_text(encoding="utf8")
-            body, = re.findall(rf"^    pub\(super\) (?:const )?fn {method}\(.*?^    \}}", source, re.M | re.S)
+            visibility = "crate" if method == "metamethod" else "super"
+            body, = re.findall(rf"^    pub\({visibility}\) (?:const )?fn {method}\(.*?^    \}}", source, re.M | re.S)
             projection = [line.strip() for line in body.splitlines()
                           if "Builtin::" in line or "Value::" in line or "TableSlot::" in line
                           or "factories[" in line or "|| loaded(" in line]
@@ -1204,9 +1205,10 @@ def check(module, model, name):
         Ok(())
     }"""
         pair = """    pub(crate) fn prepare_binary(&mut self, op: &str, a: Value, b: Value) -> Result<Operation> {
-        let number = |v: &Value| matches!(v, Value::Int(_) | Value::Float(_));
-        let stringlike = |v: &Value| number(v) || matches!(v, Value::Bytes(_));
-        if op == ".." && stringlike(&a) && stringlike(&b) {
+        let route = binary_route(self, op, &a, &b);
+        if route == BinaryRoute::Join {
+            #[cfg(all(feature = "c-host", target_os = "linux"))]
+            let number = |v: &Value| matches!(v, Value::Int(_) | Value::Float(_));
             #[cfg(all(feature = "c-host", target_os = "linux"))]
             let (b, a) = if self.peer.is_some() {
                 let mut convert = |v: Value| -> Result<Value> {
@@ -1254,7 +1256,15 @@ def check(module, model, name):
             Ok(None)
         }"""
         dispatch = (ROOT / "src/kernels/dispatch.rs").read_text(encoding="utf8")
+        binary = (ROOT / "src/kernels/binary_fallback.rs").read_text(encoding="utf8")
+        join = """    if op == ".."
+        && matches!(a, Value::Int(_) | Value::Float(_) | Value::Bytes(_))
+        && matches!(b, Value::Int(_) | Value::Float(_) | Value::Bytes(_))
+    {
+        return BinaryRoute::Join;
+    }"""
         if (validate.count(admit) != 1 or "if !register_span(base, len, top) {" not in validate
+                or binary.count(join) != 1
                 or dispatch.count(registers) != 1
                 or any(block not in rust for block in (read_write, fetch,
                     "fetch_word(&self.function.proto.code, &mut self.pc)",
@@ -7158,17 +7168,26 @@ def check_mixed_order(sources, model):
         if len(code) != 1 or block != [indent(code[0], "; ") + "\n"]:
             raise ValueError(f"review mixed ordering correspondence for {key}")
 
+    binary = (ROOT / "src/kernels/binary_fallback.rs").read_text(encoding="utf8")
+    bytevm = (ROOT / "src/bytevm.rs").read_text(encoding="utf8")
+    sources = {**sources, "binary_fallback": binary, "bytevm": bytevm}
     for module, route in (
         ("vm", '"math.min" | "math.max" => self.math_extreme(name, args, caller.copied()),'),
-        ("meta", """        if numeric_primitive(op, &a, &b)
-            || (matches!(op, "<" | "<=" | ">" | ">=")
-                && matches!((&a, &b), (Value::Bytes(_), Value::Bytes(_))))
-            || (!matches!((&a, &b), (Value::Bytes(_), _) | (_, Value::Bytes(_)))
-                && self.raw_metatable(&a).is_none()
-                && self.raw_metatable(&b).is_none())
-        {
+        ("meta", """        if route == BinaryRoute::Primitive {
             return binary(op, a, b).map(Operation::Ready);
         }"""),
+        ("binary_fallback", """    if numeric_primitive(op, a, b)
+        || ((op == "<" || op == "<=" || op == ">" || op == ">=")
+            && matches!((a, b), (Value::Bytes(_), Value::Bytes(_))))
+        || (!matches!((a, b), (Value::Bytes(_), _) | (_, Value::Bytes(_)))
+            && !vm.has_metatable(a)
+            && !vm.has_metatable(b))
+    {
+        BinaryRoute::Primitive
+    } else {
+        BinaryRoute::Fallback
+    }"""),
+        ("bytevm", "self.raw_metatable(value).is_some()"),
         ("ops", '"==" => return Ok(Bool(equal(&a, &b))),'),
         ("ops", '"~=" => return Ok(Bool(!equal(&a, &b))),'),
         ("ops", '"<" | "<=" => return Ok(Bool(less(&a, &b)? || (op == "<=" && equal(&a, &b)))),'),
@@ -7727,8 +7746,10 @@ def check_register_fragment():
     if names[79:84] != ["Closure", "Vararg", "Getvarg", "Errnnil", "Varargprep"]:
         raise ValueError("closure or variadic wire numbers changed")
     # The fallback model produces an index into the runtime event list.
-    helpers = re.findall(r"fn arithmetic_helper\(.*?^    \}", source, re.M | re.S)
-    if len(helpers) != 1:
+    binary = (ROOT / "src/kernels/binary_fallback.rs").read_text(encoding="utf8")
+    suffix = (ROOT / "src/kernels/fallback.rs").read_text(encoding="utf8")
+    helpers = re.findall(r"fn arithmetic_helper_operation\(.*?^\}", binary, re.M | re.S)
+    if len(helpers) != 1 or source.count("arithmetic_helper_operation(self, r, helper)") != 1:
         raise ValueError("expected one arithmetic helper")
     order = re.findall(r"let original = \[(.*?)\];", helpers[0], re.S)
     events = ["+", "-", "*", "%", "^", "/", "//", "&", "|", "~", "<<", ">>"]
@@ -7737,20 +7758,23 @@ def check_register_fragment():
                         "Idiv", "Band", "Bor", "Bxor", "Shl", "Shr"]:
         raise ValueError("compiler arithmetic event order changed")
     if (len(order) != 1 or re.findall(r'"([^"]+)"', order[0]) != events
-            or helpers[0].count(".checked_sub(6)") != 1):
+            or helpers[0].count("arithmetic_event_index(helper.c())") != 1
+            or suffix.count("c.checked_sub(6)?") != 1):
         raise ValueError("arithmetic fallback event order changed")
     meta = (ROOT / "src/meta.rs").read_text(encoding="utf8")
-    fallback = re.findall(r"fn prepare_binary_fallback\(.*?^    \}", meta, re.M | re.S)
+    fallback = re.findall(r"fn binary_fallback\(.*?^\}", binary, re.M | re.S)
     methods = ("add", "sub", "mul", "mod", "pow", "div", "idiv",
                "band", "bor", "bxor", "shl", "shr")
-    if len(fallback) != 1:
+    if len(fallback) != 1 or meta.count("binary_fallback(self, op, a, b)") != 1:
         raise ValueError("expected one binary fallback")
     for op, method in zip(events, methods, strict=True):
-        if fallback[0].splitlines().count(f'            "{op}" => "__{method}",') != 1:
+        arm = f'else if op == "{op}" {{\n        ("__{method}", "{method}")\n    }}'
+        if fallback[0].count(arm) != 1:
             raise ValueError(f"binary method changed for {op}")
-    priority = """let Some(f) = self
-            .metamethod(&a, event)
-            .or_else(|| self.metamethod(&b, event))"""
+    priority = """let method = match vm.metamethod(&a, field) {
+        Some(f) => Some(f),
+        None => vm.metamethod(&b, field),
+    };"""
     if fallback[0].count(priority) != 1:
         raise ValueError("binary metamethod priority changed")
     if names[19] != "Newtable" or names[78] != "Setlist":
@@ -8007,13 +8031,8 @@ fn primitive_math_with_mul(
     arithmetic_div_rem = """fn div_rem(a: i64, b: i64) -> Result<(i64, i64), String> {
     floor_pair(a, b).ok_or_else(|| "attempt to divide by zero".into())
 }"""
-    arithmetic_ready = """        if numeric_primitive(op, &a, &b)
-            || (matches!(op, "<" | "<=" | ">" | ">=")
-                && matches!((&a, &b), (Value::Bytes(_), Value::Bytes(_))))
-            || (!matches!((&a, &b), (Value::Bytes(_), _) | (_, Value::Bytes(_)))
-                && self.raw_metatable(&a).is_none()
-                && self.raw_metatable(&b).is_none())
-        {
+    # check_mixed_order checks the whole shared binary_route predicate.
+    arithmetic_ready = """        if route == BinaryRoute::Primitive {
             return binary(op, a, b).map(Operation::Ready);
         }"""
     arithmetic_validation = """        Addi | Shli | Shri | Addk | Subk | Mulk | Modk | Powk | Divk | Idivk | Bandk | Bork
@@ -8101,25 +8120,18 @@ fn primitive_math_with_mul(
         "~=" => return Ok(Bool(!equal(&a, &b))),
         "<" | "<=" => return Ok(Bool(less(&a, &b)? || (op == "<=" && equal(&a, &b)))),
         ">" | ">=" => return Ok(Bool(less(&b, &a)? || (op == ">=" && equal(&a, &b)))),"""
-    conditional_primitive_eq = """            "==" | "~="
-                if a == b
-                    || !matches!(
-                        (&a, &b),
-                        (Value::Table(_), Value::Table(_))
-                            | (Value::Userdata(_), Value::Userdata(_))
-                    ) =>
-            {
-                return binary(op, a, b).map(Operation::Ready);
-            }"""
-    arith_condition_ready = """        if numeric_primitive(op, &a, &b)
-            || (matches!(op, "<" | "<=" | ">" | ">=")
-                && matches!((&a, &b), (Value::Bytes(_), Value::Bytes(_))))
-            || (!matches!((&a, &b), (Value::Bytes(_), _) | (_, Value::Bytes(_)))
-                && self.raw_metatable(&a).is_none()
-                && self.raw_metatable(&b).is_none())
+    conditional_primitive_eq = """    let (field, event) = if op == "==" || op == "~=" {
+        if a == b
+            || !matches!(
+                (&a, &b),
+                (Value::Table(_), Value::Table(_)) | (Value::Userdata(_), Value::Userdata(_))
+            )
         {
-            return binary(op, a, b).map(Operation::Ready);
+            return Ok(Operation::Ready(vm.binary_primitive(op, a, b)?));
         }"""
+    primitive_body = """    pub(crate) fn binary_primitive(&self, op: &str, a: Value, b: Value) -> Result<Value> {
+        binary(op, a, b)
+    }"""
     stdlib = (ROOT / "src/stdlib.rs").read_text(encoding="utf8")
     conditional_test = """        Opcode::Test | Opcode::Testset => {
             let value = r.read(if name == Opcode::Test { a } else { b })?;
@@ -8139,9 +8151,8 @@ fn primitive_math_with_mul(
             or validate.count(conditional_validation) != 1
             or ops.count(conditional_equality) != 1
             or ops.count(conditional_operations) != 1
-            or meta.count(conditional_primitive_eq) != 1
-            or meta.count(arith_condition_ready) != 1
-            or arith_condition_ready.count("return binary(op, a, b).map(Operation::Ready);") != 1
+            or binary.count(conditional_primitive_eq) != 1
+            or meta.count(primitive_body) != 1
             or opcode.count("pub const fn sb(self) -> i64 {\n        self.b() as i64 - 127") != 1):
         raise ValueError("review register comparisons and conditional JMP")
     load_dispatch = """        Opcode::Loadi => r.write(a, Value::Int(ins.sbx()))?,

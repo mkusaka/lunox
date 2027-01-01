@@ -23,8 +23,8 @@
 //! VM, arbitrary answers that leave the frame's registers, pc, top and
 //! spill alone except where said: upvalue, set_upvalue (which may write the value to one
 //! register, the case of a cell shared with this frame), lookup_op, lookup_constant, assign_op,
-//! prepare_register_unary, prepare_binary, arithmetic_helper, new_table,
-//! new_closure, hidden_argument, start_close, track_local, track_iterator,
+//! prepare_register_unary, new_table, new_closure, hidden_argument,
+//! start_close, track_local, track_iterator,
 //! expose, hooked, has_metatable, concat_registers (a run it returns
 //! starts inside the window, an assumption of concat_step), charge_text,
 //! check_iterator, check_callable and the error decorators (the error is
@@ -33,6 +33,12 @@
 //! end when the c-host state cannot recover. accelerate rewrites any
 //! register and may fail. numeric_primitive is exact except that a float's
 //! integrality is a free flag.
+//!
+//! The binary path uses binary_route, binary_fallback and
+//! arithmetic_helper_operation. Its VM answers are metatable presence,
+//! raw field values, callable admission, primitive/concat/miss results
+//! and diagnostics; no arbitrary Operation::Call answer is supplied.
+//! A helper probe models the raw fields as they are after any hook edits.
 //!
 //! primitive_math, Control::prepare and Control::advance are arbitrary
 //! functions of their arguments.
@@ -50,6 +56,12 @@ pub(crate) use detach_kernel::*;
 #[path = "../src/kernels/dispatch.rs"]
 mod dispatch_kernel;
 pub(crate) use dispatch_kernel::*;
+#[path = "../src/kernels/binary_fallback.rs"]
+mod binary_fallback_kernel;
+use binary_fallback_kernel::{BinaryRoute, arithmetic_helper_operation, binary_fallback, binary_route};
+#[path = "../src/kernels/fallback.rs"]
+mod fallback_kernel;
+use fallback_kernel::{arithmetic_event_index, arithmetic_operands};
 #[path = "../src/kernels/at.rs"]
 mod at_kernel;
 pub(crate) use at_kernel::*;
@@ -71,7 +83,8 @@ pub struct Number { pub bits: i64, pub exact: bool }
 // Float carries an abstract payload and whether it has an exact integer
 // value, which is all numeric_primitive reads of it.
 #[derive(Clone,Copy,PartialEq,Eq,Structural)]
-pub enum Value { Nil, Bool(bool), Int(i64), Float(Number), Bytes(u64), Table(u64), Native(u64), Function(u64) }
+pub enum Value { Nil, Bool(bool), Int(i64), Float(Number), Bytes(u64), Table(u64),
+    Userdata(u64), Native(u64), Function(u64) }
 
 #[derive(Clone,Copy,PartialEq,Eq,Structural)]
 enum Opcode { Move, Loadi, Loadf, Loadk, Loadkx, Loadfalse, Lfalseskip, Loadtrue, Loadnil,
@@ -86,7 +99,7 @@ enum Opcode { Move, Loadi, Loadf, Loadk, Loadkx, Loadfalse, Lfalseskip, Loadtrue
 // Decoded operands. The decoder itself is proved in instruction.rs.
 #[derive(Clone,Copy,PartialEq,Eq,Structural)]
 struct Instruction { ra: usize, rb: usize, rc: usize, flag: bool, ubx: usize, ssbx: i64, ssj: i64, ssb: i64, ssc: i64,
-    uvb: usize, offset: Option<usize> }
+    uvb: usize, offset: Option<usize>, tag: Option<Opcode> }
 
 // The values the spill may hold.
 pub open spec fn scalar_value(v: Value) -> bool { v is Nil || v is Bool || v is Int || v is Float }
@@ -106,17 +119,20 @@ impl Instruction {
     fn sb(self) -> (n: i64) ensures n == self.ssb { self.ssb }
     fn sc(self) -> (n: i64) ensures n == self.ssc { self.ssc }
     fn vb(self) -> (n: usize) ensures n == self.uvb { self.uvb }
+    fn opcode(self) -> (op: Result<Opcode>)
+        ensures op == if self.tag is Some { Ok(self.tag->0) } else { Err(raw()) },
+    { if let Some(op) = self.tag { Ok(op) } else { fail() } }
     // Where SETLIST writes start. The decoder is not modelled.
     fn table_offset(self, extra: usize) -> (n: Option<usize>) ensures n == self.offset { self.offset }
 }
 
 // Where a failure was blamed. cause keeps the original error object and
 // pc the position after the words the instruction consumed.
-#[derive(Clone,Copy,PartialEq,Eq,Structural)]
+#[derive(Clone,Copy)]
 enum Blame { Raw, Register(usize), Upvalue(usize), Assignment(bool,usize), Arithmetic(Instruction),
-    Uncallable(usize), Global(usize), Loop, Unsupported, Instruction }
+    Uncallable(usize), Global(usize), Loop, Unsupported, Instruction, Metamethod(&'static str), MalformedHelper }
 
-#[derive(Clone,Copy,PartialEq,Eq,Structural)]
+#[derive(Clone,Copy)]
 struct Error { blame: Blame, cause: u64, pc: usize }
 
 spec fn raw() -> Error { Error { blame: Blame::Raw, cause: 0, pc: 0 } }
@@ -650,6 +666,8 @@ struct Lua {
     // The values that have a metatable, and whether this is a c-host
     // state that can no longer recover (false without the feature).
     meta: Vec<Value>, unrecoverable: bool,
+    // Raw fields and outcomes of primitive computation after a missing method.
+    methods: Vec<(Value, &'static str, Value)>, miss: Result<Value>,
     // What the loop accelerator leaves in the registers and returns.
     accelerated: Vec<Value>, accelerate_result: Result<()>,
     // SETLIST, CALL, RETURN and the variadic setups.
@@ -709,11 +727,24 @@ impl Lua {
         ensures out == answer(*old(self)), logged(*old(self), *final(self), Ev::Unary(op, value)),
     { self.take(Ghost(Ev::Unary(op, value))) }
     fn prepare_binary(&mut self, op: &'static str, a: Value, b: Value) -> (out: Result<Operation>)
-        ensures out == answer(*old(self)), logged(*old(self), *final(self), Ev::Binary(op, a, b)),
-    { self.take(Ghost(Ev::Binary(op, a, b))) }
+        ensures prepared_binary(binary_answers(*old(self)), op, a, b, out), logged(*old(self), *final(self), Ev::Binary(op, a, b)),
+    {
+        self.record(Ghost(Ev::Binary(op, a, b)));
+        match binary_route(self, op, &a, &b) {
+            BinaryRoute::Join | BinaryRoute::Primitive => Ok(Operation::Ready(self.made?)),
+            BinaryRoute::Fallback => binary_fallback(self, op, a, b),
+        }
+    }
     fn arithmetic_helper(&mut self, r: &Frame, helper: Instruction) -> (out: Result<Operation>)
-        ensures out == answer(*old(self)), logged(*old(self), *final(self), Ev::Helper(helper, r.regs@)),
-    { self.take(Ghost(Ev::Helper(helper, r.regs@))) }
+        ensures prepared_helper(binary_answers(*old(self)), *r, helper, out),
+            logged(*old(self), *final(self), Ev::Helper(helper, r.regs@)),
+    {
+        self.record(Ghost(Ev::Helper(helper, r.regs@)));
+        arithmetic_helper_operation(self, r, helper)
+    }
+    fn invalid_arithmetic_helper(&self) -> (out: Error)
+        ensures out == blamed(Blame::MalformedHelper, raw(), 0),
+    { Error { blame: Blame::MalformedHelper, cause: 0, pc: 0 } }
     fn register_error(&mut self, r: &Frame, reg: usize, err: Error) -> (out: Error)
         ensures out == blamed(Blame::Register(reg), err, r.pc), *final(self) == *old(self),
     { Error { blame: Blame::Register(reg), cause: err.cause, pc: r.pc } }
@@ -791,7 +822,7 @@ impl Lua {
     fn helper_hook(&mut self, r: &mut Frame) -> (out: Result<bool>)
         ensures out == old(self).yielded, logged(*old(self), *final(self), Ev::Hook),
             final(r).regs@ == overlay(old(r).regs@, old(self).edited@), framed(*old(r), *final(r)),
-            final(self).answer == old(self).answer,
+            *final(self) == (Lua { log: final(self).log, ..*old(self) }),
     {
         self.record(Ghost(Ev::Hook));
         write_over(&mut r.regs, &self.edited);
@@ -799,7 +830,7 @@ impl Lua {
     }
     fn concat_registers(&mut self, r: &Frame, start: usize, end: usize) -> (out: Result<Option<(usize,Value)>>)
         ensures out == old(self).run, logged(*old(self), *final(self), Ev::ConcatRun(start, end)),
-            final(self).answer == old(self).answer,
+            *final(self) == (Lua { log: final(self).log, ..*old(self) }),
     { self.record(Ghost(Ev::ConcatRun(start, end))); self.run }
     fn charge_text(&mut self, value: &Value)
         ensures logged(*old(self), *final(self), Ev::Charge(*value)),
@@ -809,6 +840,163 @@ impl Lua {
         ensures out == old(self).unit, logged(*old(self), *final(self), Ev::CheckIterator(*callee)),
     { self.record(Ghost(Ev::CheckIterator(*callee))); self.unit }
     fn check_callable(&self, callee: &Value) -> (out: Result<()>) ensures out == self.unit { self.unit }
+    fn metamethod(&self, value: &Value, field: &'static str) -> (out: Option<Value>)
+        ensures out == probe(self.methods@, *value, field),
+    {
+        let mut i = 0;
+        assert(self.methods@.skip(0) =~= self.methods@);
+        while i < self.methods.len()
+            invariant i <= self.methods.len(),
+                probe(self.methods@.skip(i as int), *value, field) == probe(self.methods@, *value, field),
+            decreases self.methods.len() - i,
+        {
+            let (key, name, answer) = self.methods[i];
+            assert(self.methods@.skip(i as int).first() == (key, name, answer));
+            if key == *value && name == field { return Some(answer); }
+            assert(self.methods@.skip(i as int).skip(1) =~= self.methods@.skip(i as int + 1));
+            i += 1;
+        }
+        assert(self.methods@.skip(i as int).len() == 0);
+        None
+    }
+    fn binary_primitive(&self, op: &str, a: Value, b: Value) -> (out: Result<Value>)
+        ensures out == self.made,
+    { self.made }
+    fn binary_fallback_miss(&self, op: &str, a: Value, b: Value) -> (out: Result<Value>)
+        ensures out == self.miss,
+    { self.miss }
+    fn binary_fallback_reject(&self, err: Error, event: &'static str) -> (out: Error)
+        ensures out == blamed(Blame::Metamethod(event), err, err.pc),
+    { Error { blame: Blame::Metamethod(event), ..err } }
+}
+
+spec fn fallback_operands_ok(helper: Instruction) -> bool { true }
+
+spec fn helper_args(r: Frame, h: Instruction) -> Result<(Value, Value)> {
+    let a = got(r.regs@, h.ra as int);
+    let b = match h.tag {
+        None => Err(raw()),
+        Some(Opcode::Mmbini) => Ok(Value::Int(h.ssb)),
+        Some(Opcode::Mmbink) => got(r.consts@, h.rb as int),
+        _ => got(r.regs@, h.rb as int),
+    };
+    if a is Ok && b is Ok {
+        if h.flag && h.tag != Some(Opcode::Mmbin) { Ok((b->Ok_0, a->Ok_0)) }
+        else { Ok((a->Ok_0, b->Ok_0)) }
+    } else { Err(raw()) }
+}
+
+spec fn fallback_operands_post(r: Frame, helper: Instruction, out: Result<(Value, Value)>) -> bool {
+    out == helper_args(r, helper)
+}
+
+spec fn helper_names() -> Seq<&'static str> { seq!["+", "-", "*", "%", "^", "/", "//", "&", "|", "~", "<<", ">>"] }
+
+spec fn prepared_helper(vm: BinaryAnswers, r: Frame, helper: Instruction, out: Result<Operation>) -> bool {
+    if !(6 <= helper.rc <= 17) {
+        out == Err::<Operation, Error>(blamed(Blame::MalformedHelper, raw(), 0))
+    } else {
+        match helper_args(r, helper) {
+            Err(e) => out == Err::<Operation, Error>(e),
+            Ok((a, b)) => {
+                let op = helper_names()[helper.rc - 6];
+                exists |ans: Result<Operation>| #[trigger] binary_fallback_post(vm, op, a, b, ans)
+                    && out == (match ans {
+                        Err(e) => Err::<Operation, Error>(blamed(Blame::Arithmetic(helper), e, r.pc)),
+                        Ok(_) => ans,
+                    })
+            },
+        }
+    }
+}
+
+spec fn probe(fields: Seq<(Value, &'static str, Value)>, value: Value, field: &str) -> Option<Value>
+    decreases fields.len()
+{
+    if fields.len() == 0 { None } else {
+        let (key, name, answer) = fields.first();
+        if key == value && name@ == field@ { Some(answer) } else { probe(fields.skip(1), value, field) }
+    }
+}
+
+spec fn binary_event(op: &str, a: Value, b: Value) -> Option<(&'static str, &'static str)> {
+    if op@ == "=="@ || op@ == "~="@ {
+        if a != b && matches!((a, b),
+            (Value::Table(_), Value::Table(_)) | (Value::Userdata(_), Value::Userdata(_))) {
+            Some(("__eq", "eq"))
+        } else { None }
+    } else if op@ == "<"@ || op@ == ">"@ { Some(("__lt", "lt")) }
+    else if op@ == "<="@ || op@ == ">="@ { Some(("__le", "le")) }
+    else if op@ == "+"@ { Some(("__add", "add")) }
+    else if op@ == "-"@ { Some(("__sub", "sub")) }
+    else if op@ == "*"@ { Some(("__mul", "mul")) }
+    else if op@ == "/"@ { Some(("__div", "div")) }
+    else if op@ == "//"@ { Some(("__idiv", "idiv")) }
+    else if op@ == "^"@ { Some(("__pow", "pow")) }
+    else if op@ == "%"@ { Some(("__mod", "mod")) }
+    else if op@ == "&"@ { Some(("__band", "band")) }
+    else if op@ == "|"@ { Some(("__bor", "bor")) }
+    else if op@ == "~"@ { Some(("__bxor", "bxor")) }
+    else if op@ == "<<"@ { Some(("__shl", "shl")) }
+    else if op@ == ">>"@ { Some(("__shr", "shr")) }
+    else if op@ == ".."@ { Some(("__concat", "concat")) }
+    else { None }
+}
+
+spec fn ready_result(ans: Result<Value>, op: Result<Operation>) -> bool {
+    match ans {
+        Ok(v) => op == Ok::<Operation,Error>(Operation::Ready(v)),
+        Err(e) => op == Err::<Operation,Error>(e),
+    }
+}
+
+struct BinaryAnswers {
+    meta: Seq<Value>, methods: Seq<(Value, &'static str, Value)>,
+    unit: Result<()>, made: Result<Value>, miss: Result<Value>,
+}
+
+spec fn binary_answers(vm: Lua) -> BinaryAnswers {
+    BinaryAnswers { meta: vm.meta@, methods: vm.methods@, unit: vm.unit, made: vm.made, miss: vm.miss }
+}
+
+spec fn binary_route_spec(vm: BinaryAnswers, op: &str, a: Value, b: Value) -> BinaryRoute {
+    if op@ == ".."@ && (numeric(a) || a is Bytes) && (numeric(b) || b is Bytes) {
+        BinaryRoute::Join
+    } else if primitive_ok(op, a, b)
+        || ((op@ == "<"@ || op@ == "<="@ || op@ == ">"@ || op@ == ">="@) && a is Bytes && b is Bytes)
+        || (!(a is Bytes) && !(b is Bytes) && !vm.meta.contains(a) && !vm.meta.contains(b)) {
+        BinaryRoute::Primitive
+    } else {
+        BinaryRoute::Fallback
+    }
+}
+
+spec fn prepared_binary(vm: BinaryAnswers, op: &str, a: Value, b: Value, out: Result<Operation>) -> bool {
+    match binary_route_spec(vm, op, a, b) {
+        BinaryRoute::Join | BinaryRoute::Primitive => ready_result(vm.made, out),
+        BinaryRoute::Fallback => binary_fallback_post(vm, op, a, b, out),
+    }
+}
+
+spec fn binary_fallback_post(vm: BinaryAnswers, op: &str, a: Value, b: Value, out: Result<Operation>) -> bool {
+    let (left, right) = if op@ == ">"@ || op@ == ">="@ { (b, a) } else { (a, b) };
+    match binary_event(op, a, b) {
+        None => ready_result(vm.made, out),
+        Some((field, event)) => {
+            let f = match probe(vm.methods, left, field) {
+                Some(f) => Some(f),
+                None => probe(vm.methods, right, field),
+            };
+            match f {
+                None => ready_result(vm.miss, out),
+                Some(f) => match vm.unit {
+                    Err(e) => out == Err::<Operation, Error>(blamed(Blame::Metamethod(event), e, e.pc)),
+                    Ok(()) => out matches Ok(Operation::Call(callee, args, label))
+                        && callee == f && args@ == seq![left, right] && label == event,
+                },
+            }
+        },
+    }
 }
 
 // The c-host failure path materializes the spill and cuts the registers at
@@ -976,13 +1164,13 @@ fn primitive_math(n: Opcode, l: &Value, r: &Value) -> (out: Option<Value>) ensur
 // others numbers. No coercion from strings.
 spec fn numeric(v: Value) -> bool { v is Int || v is Float }
 spec fn integral(v: Value) -> bool { match v { Value::Int(_) => true, Value::Float(f) => f.exact, _ => false } }
-spec fn bitwise(op: &'static str) -> bool {
+spec fn bitwise(op: &str) -> bool {
     op@ == "&"@ || op@ == "|"@ || op@ == "~"@ || op@ == "<<"@ || op@ == ">>"@
 }
-spec fn primitive_ok(op: &'static str, l: Value, r: Value) -> bool {
+spec fn primitive_ok(op: &str, l: Value, r: Value) -> bool {
     if bitwise(op) { integral(l) && integral(r) } else { numeric(l) && numeric(r) }
 }
-fn is_bitwise(op: &'static str) -> (out: bool) ensures out == bitwise(op) {
+fn is_bitwise(op: &str) -> (out: bool) ensures out == bitwise(op) {
     proof {
         reveal_strlit("&"); reveal_strlit("|"); reveal_strlit("~"); reveal_strlit("<<"); reveal_strlit(">>");
     }
@@ -1007,7 +1195,7 @@ fn is_bitwise(op: &'static str) -> (out: bool) ensures out == bitwise(op) {
         false
     }
 }
-fn numeric_primitive(op: &'static str, l: &Value, r: &Value) -> (out: bool)
+fn numeric_primitive(op: &str, l: &Value, r: &Value) -> (out: bool)
     ensures out == primitive_ok(op, *l, *r),
 {
     if is_bitwise(op) {
@@ -1211,8 +1399,12 @@ spec fn compare_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, name: Opcode, ins: 
                      out: Result<Option<Step>>) -> bool {
     let rhs = compare_rhs(r0, name, ins);
     if rhs is Ok && ins.ra < r0.regs.len() {
-        selected(v0.log@.push(Ev::Binary(compare_name(name), r0.regs@[ins.ra as int], rhs->Ok_0)),
-                 answer(v0), v1, r0, r1, Destination::Test(ins.flag), None, None, out)
+        let op = compare_name(name);
+        let a = r0.regs@[ins.ra as int];
+        let b = rhs->Ok_0;
+        exists |ans: Result<Operation>| #[trigger] prepared_binary(binary_answers(v0), op, a, b, ans)
+            && selected(v0.log@.push(Ev::Binary(op, a, b)), ans, v1, r0, r1,
+                        Destination::Test(ins.flag), None, None, out)
     } else {
         upfront(r0, r1, v1, out)
     }
@@ -1231,6 +1423,19 @@ spec fn math_rhs(r: Frame, name: Opcode, ins: Instruction) -> Result<Value> {
 
 // The primary, then its helper. Order: operands, helper word, primitive,
 // hook, metamethod check, selection.
+spec fn helper_selected(v0: Lua, v1: Lua, r0: Frame, r1: Frame, log: Seq<Ev>, helper: Instruction,
+                        dest: Destination, out: Result<Option<Step>>) -> bool {
+    exists |ans: Result<Operation>| #[trigger] prepared_helper(binary_answers(v0), r0, helper, ans)
+        && selected(log.push(Ev::Helper(helper, r0.regs@)), ans, v1, r0, r1, dest, None, None, out)
+}
+
+spec fn prepared_selected(v0: Lua, v1: Lua, r0: Frame, r1: Frame, op: &'static str, p: Value, q: Value,
+                          dest: Destination, helper: Instruction, out: Result<Option<Step>>) -> bool {
+    exists |ans: Result<Operation>| #[trigger] prepared_binary(binary_answers(v0), op, p, q, ans)
+        && selected(v0.log@.push(Ev::Binary(op, p, q)), ans, v1, r0, r1, dest, None,
+                    Some(Blame::Arithmetic(helper)), out)
+}
+
 spec fn math_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, name: Opcode, ins: Instruction,
                   out: Result<Option<Step>>) -> bool {
     let op = arith_name(name);
@@ -1265,11 +1470,10 @@ spec fn math_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, name: Opcode, ins: Ins
                     // The helper reads the registers as the hook left them.
                     exists |rm: Frame| #![trigger framed(rh, rm)] framed(rh, rm)
                         && rm.regs@ == (if hooked { overlay(r0.regs@, v0.edited@) } else { r0.regs@ })
-                        && selected(log.push(Ev::Helper(h, rm.regs@)), answer(v0), v1, rm, r1, dest, None, None, out)
+                        && helper_selected(v0, v1, rm, r1, log, h, dest, out)
                 } else {
                     let (p, q) = if name == Opcode::Shli { (x, l) } else { (l, x) };
-                    selected(log.push(Ev::Binary(op->0, p, q)), answer(v0), v1, rh, r1, dest, None,
-                             Some(Blame::Arithmetic(h)), out)
+                    prepared_selected(v0, v1, rh, r1, op->0, p, q, dest, h, out)
                 }
             },
         }
@@ -1304,12 +1508,13 @@ spec fn concat_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, start: usize, end: u
             let bad = if l is Int || l is Float || l is Bytes { right } else { left };
             let ran = if end - start > 2 { v0.log@.push(Ev::ConcatRun(start, end)) } else { v0.log@ };
             let log = ran.push(Ev::Binary("..", l, x));
-            match answer(v0) {
-                Err(e) => out == Err::<Option<Step>,Error>(blamed(Blame::Register(bad), e, r0.pc))
-                    && r1 == rm && v1.log@ == log,
-                Ok(op) => finished(match op { Operation::Ready(v) => log.push(Ev::Charge(v)), _ => log },
-                                   v1, rm, r1, op, Destination::Register(left), Some(left), out),
-            }
+            exists |ans: Result<Operation>| #[trigger] prepared_binary(binary_answers(v0), "..", l, x, ans)
+                && match ans {
+                    Err(e) => out == Err::<Option<Step>,Error>(blamed(Blame::Register(bad), e, r0.pc))
+                        && r1 == rm && v1.log@ == log,
+                    Ok(op) => finished(match op { Operation::Ready(v) => log.push(Ev::Charge(v)), _ => log },
+                                       v1, rm, r1, op, Destination::Register(left), Some(left), out),
+                }
         } else {
             out is Err && r1 == rm
         }
@@ -1709,27 +1914,60 @@ fn deliver_lua_return(r: &mut Frame, values: Values) -> (out: Result<()>)
     }
 }
 
-// The driver answers an actual call of the fetched opcode with this return
-// vector, possibly after yielding. Do not deliver it on another outcome.
+spec fn answered(step: Result<Option<Step>>, parked_frame: Frame, r: Frame,
+                 values: Seq<Value>, out: Option<Result<()>>) -> bool {
+    if step matches Ok(Some(Step::Call(..))) {
+        out is Some && delivered(parked_frame, r, values, out->0)
+    } else {
+        out is None && r == parked_frame
+    }
+}
+
+// The driver answers an actual call with this return vector, possibly
+// after yielding. It does not deliver after any other outcome.
+fn return_after_call(r: &mut Frame, step: &Result<Option<Step>>, values: Values)
+    -> (out: Option<Result<()>>)
+    ensures answered(*step, *old(r), *final(r), values@, out),
+{
+    if matches!(step, Ok(Some(Step::Call(..)))) { Some(deliver_lua_return(r, values)) }
+    else { None }
+}
+
 // An exiting tail call is not a call returning to this frame.
 fn register_call_and_return(vm: &mut Lua, r: &mut Frame, code: &[(Opcode, Instruction)], values: Values)
     -> (out: (Result<Option<Step>>, Option<Result<()>>, Ghost<Frame>))
     requires inv(*old(r)), code.len() == old(r).codelen,
         forall |i: int| 0 <= i < code.len() ==> ins_ok(#[trigger] code@[i].1),
     ensures fetched_post(*old(vm), *final(vm), *old(r), out.2@, code@, out.0),
-        if out.0 matches Ok(Some(Step::Call(..))) {
-            out.1 is Some && delivered(out.2@, *final(r), values@, out.1->0)
-        } else {
-            out.1 is None && *final(r) == out.2@
-        },
+        answered(out.0, out.2@, *final(r), values@, out.1),
 {
     let step = register_step(vm, r, code);
     let ghost parked_frame = *r;
-    let returned = if matches!(&step, Ok(Some(Step::Call(..)))) {
-        Some(deliver_lua_return(r, values))
-    } else {
-        None
-    };
+    let returned = return_after_call(r, &step, values);
+    (step, returned, Ghost(parked_frame))
+}
+
+fn helper_call_and_return(vm: &mut Lua, r: &mut Frame, helper: Instruction, target: usize, values: Values)
+    -> (out: (Result<Option<Step>>, Option<Result<()>>, Ghost<Frame>))
+    ensures helper_selected(*old(vm), *final(vm), *old(r), out.2@, old(vm).log@, helper,
+        Destination::Register(target), out.0),
+        answered(out.0, out.2@, *final(r), values@, out.1),
+{
+    let step = retry_arithmetic(vm, r, helper, target);
+    let ghost parked_frame = *r;
+    let returned = return_after_call(r, &step, values);
+    (step, returned, Ghost(parked_frame))
+}
+
+fn concat_call_and_return(vm: &mut Lua, r: &mut Frame, start: usize, end: usize, values: Values)
+    -> (out: (Result<Option<Step>>, Option<Result<()>>, Ghost<Frame>))
+    requires start + 2 <= end <= 511, run_ok(*old(vm), start, end),
+    ensures concat_post(*old(vm), *final(vm), *old(r), out.2@, start, end, out.0),
+        answered(out.0, out.2@, *final(r), values@, out.1),
+{
+    let step = concat_step(vm, r, start, end);
+    let ghost parked_frame = *r;
+    let returned = return_after_call(r, &step, values);
     (step, returned, Ghost(parked_frame))
 }
 

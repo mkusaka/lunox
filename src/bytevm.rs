@@ -8,6 +8,7 @@ use super::{Key, Lua, Rc, RefCell, Result, Slot, Value, Values, at, table_id};
 use crate::cells::Detach;
 use crate::chunk::{Constant, Proto};
 use crate::kernels::arguments::{argument_gap, hole_prefix};
+use crate::kernels::binary_fallback::arithmetic_helper_operation;
 use crate::kernels::concat::concat_window;
 use crate::kernels::constructor::list_key;
 use crate::kernels::continuation::error_argument;
@@ -1249,20 +1250,11 @@ impl Lua {
         r: &Frame,
         helper: Instruction,
     ) -> Result<Operation> {
-        // The compiler can flip operands or replace subtraction
-        // with addition of the negated immediate. The helper
-        // carries the original operation and operand order.
-        let original = [
-            "+", "-", "*", "%", "^", "/", "//", "&", "|", "~", "<<", ">>",
-        ];
-        let event = helper
-            .c()
-            .checked_sub(6)
-            .and_then(|i| original.get(i))
-            .ok_or("invalid binary metamethod")?;
-        let (left, right) = arithmetic_operands(r, helper)?;
-        self.prepare_binary_fallback(event, left, right)
-            .map_err(|err| self.arithmetic_error(r, helper, err))
+        arithmetic_helper_operation(self, r, helper)
+    }
+
+    pub(crate) fn invalid_arithmetic_helper(&self) -> String {
+        "invalid binary metamethod".into()
     }
 
     fn live_upvalues<'a>(&'a self, frame: &'a Frame) -> &'a [Slot] {

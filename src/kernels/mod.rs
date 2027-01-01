@@ -4,6 +4,7 @@ pub(crate) mod accounting;
 pub(crate) mod arguments;
 pub(crate) mod assignment;
 pub(crate) mod at;
+pub(crate) mod binary_fallback;
 pub(crate) mod bitmap;
 pub(crate) mod bootstrap;
 pub(crate) mod border;

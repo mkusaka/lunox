@@ -270,8 +270,8 @@ fn calculate(vm: &mut Lua, r: &mut Frame, name: Opcode, ins: Instruction) -> Res
 // Also the continuation of a hook that yielded between an arithmetic
 // instruction and its helper. The operands come from the live registers.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    ensures selected(old(vm).log@.push(Ev::Helper(helper, old(r).regs@)), answer(*old(vm)), *final(vm),
-        *old(r), *final(r), Destination::Register(target), None, None, out),
+    ensures helper_selected(*old(vm), *final(vm), *old(r), *final(r), old(vm).log@, helper,
+        Destination::Register(target), out),
         parked(out, *final(r)),
         out is Ok ==> kept(*old(r), *final(r)),
 ))]

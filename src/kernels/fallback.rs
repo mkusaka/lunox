@@ -13,11 +13,16 @@ use crate::vm::bytevm::Frame;
 type Result<T> = std::result::Result<T, String>;
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    requires 46 <= tag(helper.0) <= 48, 6 <= c_of(helper.0) <= 17,
-    ensures plan(helper.0,r.regs@,r.constants@) == match out {
-        Ok((x,y)) => Ok(((c_of(helper.0)-6) as usize,x,y)),
-        Err(_) => Err(()),
-    },
+    ensures out == if 6 <= c <= 17 { Some((c - 6) as usize) } else { None },
+))]
+pub(crate) fn arithmetic_event_index(c: usize) -> Option<usize> {
+    let i = c.checked_sub(6)?;
+    if i < 12 { Some(i) } else { None }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires fallback_operands_ok(helper),
+    ensures fallback_operands_post(*r, helper, out),
 ))]
 pub(crate) fn arithmetic_operands(r: &Frame, helper: Instruction) -> Result<(Value, Value)> {
     let x = r.read(helper.a())?;
