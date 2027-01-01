@@ -1603,6 +1603,18 @@ spec fn validated(x: Action) -> bool {
     }
 }
 
+spec fn fetched_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, code: Seq<(Opcode, Instruction)>,
+                     out: Result<Option<Step>>) -> bool {
+    &&& parked(out, r1)
+    &&& (out is Ok ==> kept(r0, r1))
+    &&& if r0.pc >= code.len() {
+        out == Err::<Option<Step>, Error>(raw()) && r1 == r0 && v1.log@ == v0.log@
+    } else {
+        let (name, ins) = code[r0.pc as int];
+        word_post(v0, v1, fetched(r0), r1, name, ins, out)
+    }
+}
+
 // One fetched instruction in the decoded program model. The running loop
 // fetches raw words with fetch_word (which calls fetch_at), then decodes.
 // This theorem assumes decoding and the hook/GC prologue are done at the
@@ -1611,14 +1623,7 @@ fn register_step(vm: &mut Lua, r: &mut Frame, code: &[(Opcode, Instruction)])
     -> (out: Result<Option<Step>>)
     requires inv(*old(r)), code.len() == old(r).codelen,
         forall |i: int| 0 <= i < code.len() ==> ins_ok(#[trigger] code@[i].1),
-    ensures parked(out, *final(r)), out is Ok ==> kept(*old(r), *final(r)),
-        if old(r).pc >= code.len() {
-            out == Err::<Option<Step>, Error>(raw()) && *final(r) == *old(r)
-                && final(vm).log@ == old(vm).log@
-        } else {
-            let (name, ins) = code@[old(r).pc as int];
-            word_post(*old(vm), *final(vm), fetched(*old(r)), *final(r), name, ins, out)
-        },
+    ensures fetched_post(*old(vm), *final(vm), *old(r), *final(r), code@, out),
 {
     let Some((name, ins)) = fetch_at(code, &mut r.pc) else { return fail(); };
     assert(*r == fetched(*old(r)));
@@ -1689,6 +1694,30 @@ fn deliver_lua_return(r: &mut Frame, values: Values) -> (out: Result<()>)
         assert(false);
         Err(Error { blame: Blame::Raw, cause: 0, pc: 0 })
     }
+}
+
+// The driver answers an actual call of the fetched opcode with this return
+// vector, possibly after yielding. Do not deliver it on another outcome.
+// An exiting tail call is not a call returning to this frame.
+fn register_call_and_return(vm: &mut Lua, r: &mut Frame, code: &[(Opcode, Instruction)], values: Values)
+    -> (out: (Result<Option<Step>>, Option<Result<()>>, Ghost<Frame>))
+    requires inv(*old(r)), code.len() == old(r).codelen,
+        forall |i: int| 0 <= i < code.len() ==> ins_ok(#[trigger] code@[i].1),
+    ensures fetched_post(*old(vm), *final(vm), *old(r), out.2@, code@, out.0),
+        if out.0 matches Ok(Some(Step::Call(..))) {
+            out.1 is Some && delivered(out.2@, *final(r), values@, out.1->0)
+        } else {
+            out.1 is None && *final(r) == out.2@
+        },
+{
+    let step = register_step(vm, r, code);
+    let ghost parked_frame = *r;
+    let returned = if matches!(&step, Ok(Some(Step::Call(..)))) {
+        Some(deliver_lua_return(r, values))
+    } else {
+        None
+    };
+    (step, returned, Ghost(parked_frame))
 }
 
 // A metamethod call followed by its returned values leaves the frame as
