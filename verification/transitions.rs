@@ -570,8 +570,7 @@ spec fn exact(depth: int, floor: int, s: Seq<Activation>, g: Log, coroutine: boo
     &&& forall|i: int| 0 <= i < s.len() ==> #[trigger] g.fresh[i] <= room(s[i], i, coroutine)
     &&& forall|i: int| 0 <= i < s.len() && held(s[i], i) > #[trigger] g.fresh[i]
             ==> sum(g.fresh.take(i + 1)) == 0
-    &&& forall|i: int| 0 <= i < s.len() && #[trigger] s[i] is Protected ==> s[i]->Protected_1 is None
-            && if g.began[i].1 == g.run { sum(g.fresh.take(i)) == g.began[i].0 }
+    &&& forall|i: int| 0 <= i < s.len() && #[trigger] s[i] is Protected ==> if g.began[i].1 == g.run { sum(g.fresh.take(i)) == g.began[i].0 }
                else { sum(g.fresh.take(i + 1)) == 0 && g.began[i].1 < g.run }
 }
 
@@ -747,7 +746,7 @@ proof fn same_below(s: Seq<Activation>, t: Seq<Activation>)
 proof fn push_good(depth: int, floor: int, sync: int, s: Seq<Activation>, g: Log, coroutine: bool,
     a: Activation, took: nat)
     requires good(depth, floor, sync, s, g, coroutine), took == room(a, s.len() as int, coroutine),
-        took >= held(a, s.len() as int), a is Protected ==> a->Protected_1 is None,
+        took >= held(a, s.len() as int),
         registered(a).len() == 0,
         !(a is Substitution && a->Substitution_0.charged),
     ensures good(depth + took, floor, sync, s.push(a), entered(g, took), coroutine),
@@ -771,8 +770,8 @@ proof fn push_good(depth: int, floor: int, sync: int, s: Seq<Activation>, g: Log
     assert forall|i: int| 0 <= i < t.len() implies #[trigger] h.fresh[i] <= room(t[i], i, coroutine) by {
         if i < s.len() { assert(h.fresh[i] == g.fresh[i] && t[i] == s[i]); }
     }
-    assert forall|i: int| 0 <= i < t.len() && #[trigger] t[i] is Protected implies t[i]->Protected_1 is None
-        && if h.began[i].1 == h.run { sum(h.fresh.take(i)) == h.began[i].0 }
+    assert forall|i: int| 0 <= i < t.len() && #[trigger] t[i] is Protected implies
+        if h.began[i].1 == h.run { sum(h.fresh.take(i)) == h.began[i].0 }
            else { sum(h.fresh.take(i + 1)) == 0 && h.began[i].1 < h.run } by {
         if i < s.len() {
             assert(t[i] == s[i] && h.began[i] == g.began[i]);
@@ -809,8 +808,7 @@ proof fn pop_good(depth: int, floor: int, sync: int, s: Seq<Activation>, g: Log,
     assert forall|i: int| 0 <= i < t.len() implies #[trigger] h.fresh[i] <= room(t[i], i, coroutine) by {
         assert(h.fresh[i] == g.fresh[i] && t[i] == s[i]);
     }
-    assert forall|i: int| 0 <= i < t.len() && #[trigger] t[i] is Protected implies t[i]->Protected_1 is None
-        && if h.began[i].1 == h.run { sum(h.fresh.take(i)) == h.began[i].0 }
+    assert forall|i: int| 0 <= i < t.len() && #[trigger] t[i] is Protected implies if h.began[i].1 == h.run { sum(h.fresh.take(i)) == h.began[i].0 }
            else { sum(h.fresh.take(i + 1)) == 0 && h.began[i].1 < h.run } by {
         assert(t[i] == s[i] && h.began[i] == g.began[i]);
         assert(h.fresh.take(i) =~= g.fresh.take(i));
@@ -841,8 +839,7 @@ proof fn top_good(depth: int, floor: int, sync: int, s: Seq<Activation>, t: Seq<
     assert forall|i: int| 0 <= i < t.len() implies #[trigger] h.fresh[i] <= room(t[i], i, coroutine) by {
         assert(room(t[i], i, coroutine) == room(s[i], i, coroutine));
     }
-    assert forall|i: int| 0 <= i < t.len() && #[trigger] t[i] is Protected implies t[i]->Protected_1 is None
-        && if h.began[i].1 == h.run { sum(h.fresh.take(i)) == h.began[i].0 }
+    assert forall|i: int| 0 <= i < t.len() && #[trigger] t[i] is Protected implies if h.began[i].1 == h.run { sum(h.fresh.take(i)) == h.began[i].0 }
            else { sum(h.fresh.take(i + 1)) == 0 && h.began[i].1 < h.run } by {
         assert(t[i] == s[i]);
     }
@@ -991,7 +988,7 @@ fn resume_here(stack: &mut Stack, depth: &mut usize, floor: usize, Ghost(sync): 
         same_pending(s, t);
         same_substitutions(s, t);
         assert forall|i: int| 0 <= i < t.len() && #[trigger] t[i] is Protected
-            implies t[i]->Protected_1 is None && g.began[i].1 < h.run by {
+            implies g.began[i].1 < h.run by {
             assert(t[i] == s[i]);
         }
         assert forall|i: int| 0 <= i < t.len() && held(t[i], i) > #[trigger] h.fresh[i]
@@ -1165,8 +1162,7 @@ proof fn region_cleared(s: Seq<Activation>, t: Seq<Activation>, g: Log, index: i
             assert(cleared(s[i], t[i]));
         }
     }
-    assert forall|i: int| 0 <= i < t.len() && #[trigger] t[i] is Protected implies t[i]->Protected_1 is None
-        && if h.began[i].1 == h.run { sum(h.fresh.take(i)) == h.began[i].0 }
+    assert forall|i: int| 0 <= i < t.len() && #[trigger] t[i] is Protected implies if h.began[i].1 == h.run { sum(h.fresh.take(i)) == h.began[i].0 }
            else { sum(h.fresh.take(i + 1)) == 0 && h.began[i].1 < h.run } by {
         if i > index { assert(cleared(s[i], t[i])); assert(s[i] is Protected); }
         assert(t[i] == s[i]);
@@ -1422,11 +1418,13 @@ fn raise(stack: &mut Stack, depth: &mut usize, floor: usize, sync: &mut usize, m
         good(*final(depth) as int, floor as int, *final(sync) as int, final(stack)@, out@, coroutine),
         newest_first(g, out@, pending(final(stack)@)),
         match boundary(old(stack)@, old(stack)@.len()) {
-            Some((index, _)) => !(final(stack)@.len() > 0 && final(stack)@.last() is Closing) ==> {
+            Some((index, base)) => !(final(stack)@.len() > 0 && final(stack)@.last() is Closing) ==> {
                 // The depth after a catch is the depth when the protected call
                 // began, unless its thread was resumed in between. A coroutine
                 // recovers at the resumer's level.
-                &&& final(stack)@.len() == index + 1 && final(stack)@.last() is Forward
+                &&& if base is Some { final(stack)@.len() == index } else {
+                        final(stack)@.len() == index + 1 && final(stack)@.last() is Forward
+                    }
                 &&& forall|j: int| 0 <= j < index ==> match old(stack)@[j] {
                         Activation::Pairs(_) => #[trigger] final(stack)@[j] is Pairs,
                         a => final(stack)@[j] == a,
@@ -1448,7 +1446,7 @@ fn raise(stack: &mut Stack, depth: &mut usize, floor: usize, sync: &mut usize, m
         return resume_here(stack, depth, floor, Ghost(*sync as int), Ghost(g), Ghost(coroutine));
     };
     let ghost i = index as int;
-    assert(whole[i] is Protected && base is None);
+    assert(whole[i] is Protected);
     let Ghost(k) = settle(stack, depth, floor, sync, index, coroutine, Ghost(g));
     let ghost settled = stack@;
     assert(k.ran.take(k.ran.len() as int) =~= k.ran);
@@ -1473,18 +1471,20 @@ fn raise(stack: &mut Stack, depth: &mut usize, floor: usize, sync: &mut usize, m
         assert(h.began[i] == h.began.take(i + 1)[i]);
         assert(k.began[i] == k.began.take(i + 1)[i]);
         assert(h.fresh[i] <= room(held_stack[i], i, coroutine));
-        assert(h.fresh.last() == 0 ==> sum(h.fresh) == 0) by {
-            if h.fresh.last() == 0 { assert(held(held_stack[i], i) > h.fresh[i]); }
+        assert(h.fresh.last() == 0 && held(held_stack[i], i) > 0 ==> sum(h.fresh) == 0) by {
+            if h.fresh.last() == 0 && held(held_stack[i], i) > 0 { assert(held(held_stack[i], i) > h.fresh[i]); }
         }
     }
     repay_boundary(depth, floor, index, base);
     let ghost s = held_stack.drop_last();
-    let ghost end = entered(exited(h), 0);
+    let ghost end = if base is Some { exited(h) } else { entered(exited(h), 0) };
     proof {
-        assert(stack@ == s.push(Activation::Forward));
-        push_good(*depth as int, floor as int, *sync as int, s, exited(h), coroutine,
-            Activation::Forward, 0);
-        pending_push(s, Activation::Forward);
+        if base is None {
+            assert(stack@ == s.push(Activation::Forward));
+            push_good(*depth as int, floor as int, *sync as int, s, exited(h), coroutine,
+                Activation::Forward, 0);
+            pending_push(s, Activation::Forward);
+        }
         assert(pending(stack@) =~= pending(held_stack));
         assert forall|j: int| 0 <= j < i implies match whole[j] {
             Activation::Pairs(_) => #[trigger] stack@[j] is Pairs,
@@ -1534,8 +1534,7 @@ proof fn level_good(depth: int, new_depth: int, floor: int, sync: int, s: Seq<Ac
     assert forall|i: int| 0 <= i < t.len() implies #[trigger] h.fresh[i] <= room(t[i], i, coroutine) by {
         if i < top { assert(t[i] == s[i] && h.fresh[i] == g.fresh[i]); }
     }
-    assert forall|i: int| 0 <= i < t.len() && #[trigger] t[i] is Protected implies t[i]->Protected_1 is None
-        && if h.began[i].1 == h.run { sum(h.fresh.take(i)) == h.began[i].0 }
+    assert forall|i: int| 0 <= i < t.len() && #[trigger] t[i] is Protected implies if h.began[i].1 == h.run { sum(h.fresh.take(i)) == h.began[i].0 }
            else { sum(h.fresh.take(i + 1)) == 0 && h.began[i].1 < h.run } by {
         assert(t[i] == s[i]);
         assert(h.fresh.take(i) =~= g.fresh.take(i));
@@ -1594,7 +1593,8 @@ fn move_leave(stack: &mut Stack, depth: &mut usize, floor: usize, Ghost(sync): G
     Ghost(g): Ghost<Log>, Ghost(coroutine): Ghost<bool>) -> (out: Ghost<Log>)
     requires good(*old(depth) as int, floor as int, sync, old(stack)@, g, coroutine),
         old(stack)@.len() > 0,
-        old(stack)@.last() is Pairs || old(stack)@.last() is Forward || old(stack)@.last() is Protected,
+        old(stack)@.last() is Pairs || old(stack)@.last() is Forward || old(stack)@.last() is Protected
+            || old(stack)@.last() is Call,
     ensures out@.made == g.made, good(*final(depth) as int, floor as int, sync, final(stack)@, out@, coroutine),
         final(stack)@ == old(stack)@.drop_last(), !g.left.contains(g.live.last()),
         out@.left == g.left.insert(g.live.last()),
@@ -1648,6 +1648,7 @@ fn move_push(stack: &mut Stack, frame: Activation, depth: usize, floor: usize, G
             Activation::Substitution(f) => !f.charged,
             Activation::Api(f) => f.close@.len() == 0,
             Activation::Closers(slots) => slots@.len() == 0,
+            Activation::Forward => true,
             _ => false,
         },
     ensures out@.made == g.made, good(depth as int, floor as int, sync, final(stack)@, out@, coroutine),
@@ -1723,8 +1724,7 @@ fn move_substitution_call(stack: &mut Stack, depth: usize, floor: usize, sync: &
         assert forall|i: int| 0 <= i < t.len() implies #[trigger] g.fresh[i] <= room(t[i], i, coroutine) by {
             assert(room(t[i], i, coroutine) == room(s[i], i, coroutine));
         }
-        assert forall|i: int| 0 <= i < t.len() && #[trigger] t[i] is Protected implies t[i]->Protected_1 is None
-            && if g.began[i].1 == g.run { sum(g.fresh.take(i)) == g.began[i].0 }
+        assert forall|i: int| 0 <= i < t.len() && #[trigger] t[i] is Protected implies if g.began[i].1 == g.run { sum(g.fresh.take(i)) == g.began[i].0 }
                else { sum(g.fresh.take(i + 1)) == 0 && g.began[i].1 < g.run } by { assert(t[i] == s[i]); }
     }
 }
@@ -1874,17 +1874,73 @@ fn move_reset(stack: &mut Stack, depth: &mut usize, floor: usize, Ghost(sync): G
     Ghost(h)
 }
 
+// Frames of a call inside a C function, which lua_pcallk or lua_callk keeps
+// when it yields: park_api appends them and the thread suspends, so every
+// charge on them is older than the next resume.
+fn move_parked(stack: &mut Stack, depth: &mut usize, floor: usize, Ghost(sync): Ghost<int>,
+    frame: Activation, Ghost(g): Ghost<Log>, Ghost(coroutine): Ghost<bool>) -> (out: Ghost<Log>)
+    requires good(*old(depth) as int, floor as int, sync, old(stack)@, g, coroutine),
+        old(stack)@.len() < usize::MAX, registered(frame).len() == 0,
+        !(frame is Substitution) && !(frame is Closing),
+    ensures out@.made == g.made, good(*final(depth) as int, floor as int, sync, final(stack)@, out@, coroutine),
+        *final(depth) == floor, final(stack)@.len() == old(stack)@.len() + 1,
+{
+    let h = resume_here(stack, depth, floor, Ghost(sync), Ghost(g), Ghost(coroutine));
+    let ghost s = stack@;
+    let ghost k = h@;
+    proof {
+        assert forall|i: int| 0 <= i < k.fresh.len() implies #[trigger] k.fresh[i] == 0 by {}
+        push_stale(*depth as int, floor as int, sync, s, k, coroutine, frame);
+    }
+    stack.push(frame);
+    Ghost(entered(k, 0))
+}
+
+proof fn push_stale(depth: int, floor: int, sync: int, s: Seq<Activation>, g: Log, coroutine: bool,
+    a: Activation)
+    requires good(depth, floor, sync, s, g, coroutine),
+        forall|i: int| 0 <= i < g.fresh.len() ==> #[trigger] g.fresh[i] == 0,
+        registered(a).len() == 0, !(a is Substitution), !(a is Closing),
+    ensures good(depth, floor, sync, s.push(a), entered(g, 0), coroutine),
+{
+    let h = entered(g, 0);
+    let t = s.push(a);
+    sum_push(g.fresh, 0);
+    match_enter(g.live, g.entered, g.left);
+    pending_push(s, a);
+    assert(pending(t) =~= pending(s));
+    assert(t.drop_last() =~= s);
+    assert forall|i: int| 0 <= i <= h.fresh.len() implies sum(#[trigger] h.fresh.take(i)) == 0 by {
+        zero_sum(h.fresh.take(i));
+    }
+    zero_sum(g.fresh);
+    assert forall|i: int| 0 <= i < t.len() implies #[trigger] h.fresh[i] <= room(t[i], i, coroutine) by {}
+    assert forall|i: int| 0 <= i < t.len() && #[trigger] t[i] is Protected implies
+        if h.began[i].1 == h.run { sum(h.fresh.take(i)) == h.began[i].0 }
+        else { sum(h.fresh.take(i + 1)) == 0 && h.began[i].1 < h.run } by {
+        if i < s.len() {
+            assert(t[i] == s[i] && h.began[i] == g.began[i]);
+            zero_sum(g.fresh.take(i));
+        } else {
+            zero_sum(g.fresh);
+        }
+    }
+}
+
 #[derive(Clone,Copy)]
 enum Move {
+    Forward, Parked(u8),
     Enter, Call, Return, Pairs(bool), Protect, Leave, End, Substitute, SubstitutionCall,
     ApiPark, Retain, Register, Close, Raise, CloserReturns, Yield, SelfClose,
 }
 
-// Any sequence of the steps above from an empty thread, then its reset.
+// Any sequence of the steps above from an empty thread or from the one frame
+// host_nested_call hands to run_protected_stack, then its reset.
 // Steps that do not apply are skipped. Every frame that entered left exactly
 // once, every registration ran exactly once and the depth is the floor.
-fn any_sequence(moves: &Vec<Move>, floor: usize, method: Option<Value>, error: u64, coroutine: bool)
-    requires floor < usize::MAX,
+fn any_sequence(moves: &Vec<Move>, floor: usize, method: Option<Value>, error: u64, coroutine: bool,
+    host: Option<bool>)
+    requires floor < usize::MAX - 1,
 {
     let mut stack: Stack = Vec::new();
     let mut depth = floor;
@@ -1896,9 +1952,22 @@ fn any_sequence(moves: &Vec<Move>, floor: usize, method: Option<Value>, error: u
         assert(pending(stack@) =~= Seq::<nat>::empty());
         assert(g.ran.no_duplicates());
     }
+    // Some(true) is the protected entry, which charged_depth counts, and
+    // Some(false) the open one, whose level is already in the floor.
+    if let Some(protected) = host {
+        let frame = if protected { Activation::Protected(None, Some(0)) } else { Activation::Call(0) };
+        let took: usize = if protected { 1 } else { 0 };
+        proof {
+            assert(registered(frame) =~= Seq::<nat>::empty());
+            push_good(depth as int, floor as int, 0, stack@, g, coroutine, frame, took as nat);
+        }
+        stack.push(frame);
+        depth += took;
+        proof { g = entered(g, took as nat); }
+    }
     let mut i = 0;
     while i < moves.len()
-        invariant i <= moves.len(), floor < usize::MAX, g.made == made,
+        invariant i <= moves.len(), floor < usize::MAX - 1, g.made == made,
             good(depth as int, floor as int, sync as int, stack@, g, coroutine),
         decreases moves.len() - i,
     {
@@ -1906,6 +1975,24 @@ fn any_sequence(moves: &Vec<Move>, floor: usize, method: Option<Value>, error: u
         let room_left = len < usize::MAX - 1 && depth < usize::MAX - 1;
         let mut next = Ghost(g);
         match moves[i] {
+            Move::Forward => if room_left {
+                next = move_push(&mut stack, Activation::Forward, depth, floor, Ghost(sync as int), next, Ghost(coroutine));
+            },
+            Move::Parked(kind) => if coroutine && room_left {
+                let frame = if kind == 0 {
+                    Activation::Lua(Frame { closers: Vec::new(), native_dispatch: true, closing: false })
+                } else if kind == 1 {
+                    Activation::Pairs(PairsSlots((), true))
+                } else if kind == 2 {
+                    Activation::Protected(None, None)
+                } else if kind == 3 {
+                    Activation::Protected(None, Some(0))
+                } else {
+                    Activation::Call(0)
+                };
+                assert(registered(frame) =~= Seq::<nat>::empty());
+                next = move_parked(&mut stack, &mut depth, floor, Ghost(sync as int), frame, next, Ghost(coroutine));
+            },
             Move::Enter => if room_left {
                 let frame = Frame { closers: Vec::new(), native_dispatch: false, closing: false };
                 next = move_push(&mut stack, Activation::Lua(frame), depth, floor, Ghost(sync as int), next, Ghost(coroutine));
@@ -1931,7 +2018,7 @@ fn any_sequence(moves: &Vec<Move>, floor: usize, method: Option<Value>, error: u
             Move::Return => if len > 0 && matches!(&stack[len - 1], Activation::Lua(_)) {
                 next = move_return(&mut stack, &mut depth, floor, Ghost(sync as int), next, Ghost(coroutine));
             },
-            Move::Leave => if len > 0 && matches!(&stack[len - 1], Activation::Pairs(_) | Activation::Forward | Activation::Protected(_, _)) {
+            Move::Leave => if len > 0 && matches!(&stack[len - 1], Activation::Pairs(_) | Activation::Forward | Activation::Protected(_, _) | Activation::Call(_)) {
                 next = move_leave(&mut stack, &mut depth, floor, Ghost(sync as int), next, Ghost(coroutine));
             },
             Move::End => if len > 0 && match &stack[len - 1] {
