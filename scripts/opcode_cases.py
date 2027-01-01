@@ -75,7 +75,9 @@ def main():
     parser.add_argument("--lua", type=Path, default=ROOT / "target/reference/lua-5.5.1/src/lua")
     parser.add_argument("--lunox", type=Path, default=ROOT / "target/release/lunox")
     parser.add_argument("--lunoxc", type=Path, default=ROOT / "target/release/lunoxc")
+    parser.add_argument("--lua-setup", type=Path, help="Lua for chunk preparation")
     tools = parser.parse_args()
+    tools.lua_setup = tools.lua_setup or tools.lua
     for name, path in vars(tools).items():
         if not path.is_file():
             parser.error(f"missing {name} executable")
@@ -83,7 +85,7 @@ def main():
     if tools.lua.samefile(tools.lunox):
         parser.error("expected two distinct interpreters")
     dump = 'io.write(string.dump(assert(load(io.read("a")))))'
-    compilers = (("Lua", tools.lua, "-E", "-e", dump), ("Lunox", tools.lunoxc, "-o", "-"))
+    compilers = (("Lua", tools.lua_setup, "-E", "-e", dump), ("Lunox", tools.lunoxc, "-o", "-"))
     with tempfile.TemporaryDirectory() as cwd:
         for case, source in cases():
             for compiler, exe, *flags in compilers:

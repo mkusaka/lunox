@@ -170,10 +170,10 @@ def invoke(exe, cwd, *args, data=b""):
     return result.stdout
 
 
-def compare(lua, lunox, program, *, check_source=False):
+def compare(lua, lunox, program, *, check_source=False, lua_setup=None):
     with tempfile.TemporaryDirectory() as cwd:
         dump = 'io.write(string.dump(assert(load(io.read("a"), "=probe", "t"))))'
-        chunk = invoke(lua, cwd, "-e", dump, data=program.encode())
+        chunk = invoke(lua_setup or lua, cwd, "-e", dump, data=program.encode())
         if not chunk.startswith(b"\x1bLua\x55"):
             raise ValueError("expected a Lua 5.5 binary chunk")
         filename = "probe.luac"
@@ -196,7 +196,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--lua", type=Path, default=LUA)
     parser.add_argument("--lunox", type=Path, default=RELEASE / "lunox")
+    parser.add_argument("--lua-setup", type=Path, help="Lua for chunk preparation")
     args = parser.parse_args()
+    args.lua_setup = args.lua_setup or args.lua
     for name, binary in vars(args).items():
         if not binary.is_file():
             parser.error(f"missing {name} executable")
@@ -206,7 +208,8 @@ def main():
     for name, source in PROBES.items():
         try:
             lines = compare(args.lua.resolve(), args.lunox.resolve(), source,
-                            check_source=name == "nested-count-periods")
+                            check_source=name == "nested-count-periods",
+                            lua_setup=args.lua_setup.resolve())
         except subprocess.TimeoutExpired:
             print(name, "timeout")
         except OSError as error:
