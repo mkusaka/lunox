@@ -9,9 +9,9 @@ impl Generator<'_> {
     // Lua reserves -128 for an absolute line record. Every absolute
     // record restarts the 128-word interval, even after a large jump.
     #[cfg_attr(verus_keep_ghost, verus_spec(
-        requires old(self).proto.code.len() <= u32::MAX,
-            debug_anchor(old(self).proto.debug.absolute_lines@) <= old(self).proto.debug.line_deltas.len(),
         ensures final(self)@ == old(self)@, final(self).proto.protos@ == old(self).proto.protos@,
+            debug_anchor(old(self).proto.debug.absolute_lines@) <= old(self).proto.debug.line_deltas.len()
+                ==> debug_anchor(final(self).proto.debug.absolute_lines@) <= final(self).proto.debug.line_deltas.len(),
             old(self).lines.is_some() && old(self).proto.debug.line_deltas.len() <= old(self).proto.code.len()
                 ==> final(self).proto.debug.line_deltas.len() == old(self).proto.code.len(),
     ))]
@@ -31,14 +31,19 @@ impl Generator<'_> {
         };
         let mut delta = self.line as i64 - self.previous_line as i64;
         #[cfg_attr(verus_keep_ghost, verus_spec(
-            invariant anchor<=pc, pc<=u32::MAX || pc==old(self).proto.debug.line_deltas.len(),
-                pc==debug.line_deltas.len(), end<=u32::MAX,
+            invariant pc==debug.line_deltas.len(),
                 pc<=end || pc==old(self).proto.debug.line_deltas.len(),
+                debug_anchor(debug.absolute_lines@)<=anchor,
+                debug_anchor(old(self).proto.debug.absolute_lines@)<=old(self).proto.debug.line_deltas.len()
+                    ==> anchor<=pc,
             decreases end - pc,
         ))]
         while pc < end {
-            if !(-127..=127).contains(&delta) || pc - anchor >= 128 {
-                debug.absolute_lines.push((pc as u32, self.line));
+            if !(-127..=127).contains(&delta) || pc.saturating_sub(anchor) >= 128 {
+                let at = pc as u32;
+                #[cfg(verus_keep_ghost)]
+                proof! { assert(at <= pc) by (bit_vector) requires at == pc as u32; }
+                debug.absolute_lines.push((at, self.line));
                 debug.line_deltas.push(i8::MIN);
                 anchor = pc;
             } else if delta != 0 {
@@ -50,6 +55,14 @@ impl Generator<'_> {
             delta = 0;
         }
         self.previous_line = self.line;
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        ensures final(self)@ == old(self)@, final(self).proto.protos@ == old(self).proto.protos@,
+    ))]
+    pub(crate) fn move_to_line(&mut self, line: u32) {
+        self.flush_lines();
+        self.line = line;
     }
 
     #[cfg_attr(verus_keep_ghost, verus_spec(

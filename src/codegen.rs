@@ -325,11 +325,6 @@ impl Generator<'_> {
         self.emit(Op::Getvarg, dest, usize::from(self.proto.num_params), dest)
     }
 
-    pub(crate) fn move_to_line(&mut self, line: u32) {
-        self.flush_lines();
-        self.line = line;
-    }
-
     pub(crate) fn return_adjustment(&self) -> usize {
         crate::validate::vararg_adjustment(self.proto.flags, self.proto.num_params)
     }

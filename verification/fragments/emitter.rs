@@ -319,9 +319,6 @@ pub(crate) proof fn kept_below(a: Gen, b: Gen, start: int)
 pub(crate) fn failure<T>(message: &str) -> (out: Result<T>) ensures out.is_err() { Err(()) }
 
 impl Generator<'_> {
-    // Line records do not change the trace.
-    pub(crate) fn move_to_line(&mut self, line: u32) ensures final(self)@ == old(self)@ {}
-
     // Not modeled: these only promise to append code in the same scope.
     pub(crate) fn varargs(&mut self, dest: usize, count: usize) -> (out: Result<()>)
         requires sane(old(self)@), ensures out.is_ok() ==> grows(old(self)@, final(self)@), { Ok(()) }
