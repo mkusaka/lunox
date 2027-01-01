@@ -5004,6 +5004,64 @@ print(temps())
         Ok(())
     }
 
+    #[cfg(all(unix, feature = "signals"))]
+    #[test]
+    fn tick_observes_exit_then_interrupt_then_budget() {
+        use std::sync::atomic::Ordering;
+
+        let mut vm = Lua::new();
+        vm.command_diagnostics = true;
+        vm.set_budget(Some(0));
+        vm.exit_request = Some(ExitRequest {
+            status: 1,
+            close: false,
+        });
+        crate::INTERRUPTED.store(true, Ordering::Relaxed);
+        let exit_result = vm.tick();
+        let exit = vm.take_exit_request();
+        let interrupt_result = vm.tick();
+        let budget_result = vm.tick();
+        crate::INTERRUPTED.store(false, Ordering::Relaxed);
+
+        assert!(exit.is_some());
+        assert_eq!(exit_result.unwrap_err(), "guest requested exit");
+        assert_eq!(interrupt_result.unwrap_err(), "interrupted!");
+        assert_eq!(budget_result.unwrap_err(), "execution budget exceeded");
+    }
+
+    #[test]
+    fn library_callback_reentry_spends_the_active_budget() -> Result<()> {
+        let mut vm = Lua::new();
+        vm.run(
+            br#"
+            entered = false
+            finished = false
+            function compare(a, b)
+                entered = true
+                local n = 0
+                for i = 1, 256 do n = n + i end
+                finished = n == 32896
+                return a < b
+            end
+        "#,
+        )?;
+        vm.set_budget(Some(64));
+        assert_eq!(
+            vm.run(b"table.sort({2, 1}, compare)").unwrap_err(),
+            "execution budget exceeded"
+        );
+        assert_eq!(vm.budget, Some(0));
+
+        vm.set_budget(None);
+        assert_eq!(
+            vm.run(b"return entered, finished")?,
+            [Value::Bool(true), Value::Bool(false)]
+        );
+        assert_eq!(vm.run(b"return compare(1, 2)")?, [Value::Bool(true)]);
+        assert_eq!(vm.run(b"return finished")?, [Value::Bool(true)]);
+        Ok(())
+    }
+
     #[test]
     fn budget_and_error_recovery() -> Result<()> {
         let mut lua = Lua::new();
