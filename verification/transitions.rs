@@ -1524,6 +1524,8 @@ fn move_call(stack: &mut Stack, depth: &mut usize, floor: usize, Ghost(sync): Gh
         *old(depth) < usize::MAX,
     ensures out@.made == g.made, good(*final(depth) as int, floor as int, sync, final(stack)@, out@, coroutine),
         *final(depth) == *old(depth) + 1,
+        final(stack)@.len() == old(stack)@.len(), final(stack)@.drop_last() == old(stack)@.drop_last(),
+        final(stack)@.last() is Lua, final(stack)@.last()->Lua_0.native_dispatch,
 {
     let ghost s = stack@;
     let Some(Activation::Lua(mut frame)) = stack.pop() else { return Ghost(g); };
@@ -1600,6 +1602,7 @@ fn move_end(stack: &mut Stack, depth: &mut usize, floor: usize, Ghost(sync): Gho
         },
     ensures out@.made == g.made, good(*final(depth) as int, floor as int, sync, final(stack)@, out@, coroutine),
         final(stack)@ == old(stack)@.drop_last(), !g.left.contains(g.live.last()),
+        out@.left == g.left.insert(g.live.last()),
 {
     let ghost s = stack@;
     proof {
@@ -1626,6 +1629,7 @@ fn move_push(stack: &mut Stack, frame: Activation, depth: usize, floor: usize, G
             _ => false,
         },
     ensures out@.made == g.made, good(depth as int, floor as int, sync, final(stack)@, out@, coroutine),
+        final(stack)@ == old(stack)@.push(frame), out@.left == g.left,
 {
     proof {
         assert(registered(frame) =~= Seq::<nat>::empty());
@@ -1739,6 +1743,11 @@ fn move_close(stack: &mut Stack, depth: usize, floor: usize, Ghost(sync): Ghost<
         old(stack)@.len() > 0, old(stack)@.last() is Lua, old(stack)@.last()->Lua_0.closers@.len() > 0,
     ensures good(depth as int, floor as int, sync, final(stack)@, out@, coroutine),
         out@.ran.len() == g.ran.len() + 1, newest_first(g, out@, pending(final(stack)@)),
+        out@.left == g.left, out@.live == g.live,
+        final(stack)@.len() == old(stack)@.len(), final(stack)@.drop_last() == old(stack)@.drop_last(),
+        final(stack)@.last() is Lua,
+        final(stack)@.last()->Lua_0.native_dispatch == old(stack)@.last()->Lua_0.native_dispatch,
+        final(stack)@.last()->Lua_0.closers@ == old(stack)@.last()->Lua_0.closers@.drop_last(),
 {
     let ghost s = stack@;
     let Some(Activation::Lua(mut frame)) = stack.pop() else { return Ghost(g); };
@@ -1897,6 +1906,84 @@ proof fn push_stale(depth: int, floor: int, sync: int, s: Seq<Activation>, g: Lo
         } else {
             zero_sum(g.fresh);
         }
+    }
+}
+
+// The outcome of one register instruction (Step in src/bytevm.rs and in
+// verification/dispatch.rs, whose step kernel says which one an opcode gives),
+// or its error. This is a model of the match in run_stack: it says which of
+// the moves above each outcome is, not that run_stack makes no other.
+#[derive(Clone,Copy)]
+enum Outcome { HookYield, Call(bool), Return, TailCall, Error }
+
+fn follow_step(stack: &mut Stack, depth: &mut usize, floor: usize, sync: &mut usize, method: Option<Value>,
+    error: u64, outcome: Outcome, Ghost(g): Ghost<Log>, coroutine: bool) -> (out: Ghost<Log>)
+    requires good(*old(depth) as int, floor as int, *old(sync) as int, old(stack)@, g, coroutine),
+        // The running frame is on top and holds no level while it runs.
+        old(stack)@.len() > 0, old(stack)@.last() is Lua, !old(stack)@.last()->Lua_0.native_dispatch,
+        old(stack)@.len() < usize::MAX - 1, floor < usize::MAX, *old(depth) < usize::MAX,
+        outcome is HookYield ==> coroutine,
+    ensures
+        good(*final(depth) as int, floor as int, *final(sync) as int, final(stack)@, out@, coroutine),
+        match outcome {
+            // The callee enters. A metamethod or iterator call leaves its
+            // level on the caller.
+            Outcome::Call(metamethod) => {
+                &&& final(stack)@.len() == old(stack)@.len() + 1 && final(stack)@.last() is Lua
+                &&& final(stack)@[old(stack)@.len() - 1]->Lua_0.native_dispatch == metamethod
+                &&& *final(depth) == *old(depth) + if metamethod { 1int } else { 0int }
+            },
+            // The frame leaves, after every close variable left in it ran.
+            Outcome::Return => final(stack)@ == old(stack)@.drop_last() && out@.left == g.left.insert(g.live.last()),
+            Outcome::TailCall => final(stack)@.len() == old(stack)@.len() && final(stack)@.last() is Lua
+                && final(stack)@.drop_last() == old(stack)@.drop_last()
+                && out@.left == g.left.insert(g.live.last()),
+            Outcome::HookYield => final(stack)@.len() == old(stack)@.len() && *final(depth) == floor,
+            // The error is raised; raise states where it stops.
+            Outcome::Error => match boundary(old(stack)@, old(stack)@.len()) {
+                Some((index, base)) => !(final(stack)@.len() > 0 && final(stack)@.last() is Closing)
+                    ==> final(stack)@.len() == index + if base is Some { 0int } else { 1int },
+                None => *final(depth) == floor,
+            },
+        },
+{
+    match outcome {
+        Outcome::HookYield => resume_here(stack, depth, floor, Ghost(*sync as int), Ghost(g), Ghost(coroutine)),
+        Outcome::Error => raise(stack, depth, floor, sync, method, Value::Token(error), String::new(), coroutine,
+            Ghost(g)),
+        Outcome::Call(metamethod) => {
+            let mut h = Ghost(g);
+            if metamethod {
+                h = move_call(stack, depth, floor, Ghost(*sync as int), h, Ghost(coroutine));
+            }
+            let ghost called = stack@;
+            let frame = Frame { closers: Vec::new(), native_dispatch: false, closing: false };
+            let h = move_push(stack, Activation::Lua(frame), *depth, floor, Ghost(*sync as int), h, Ghost(coroutine));
+            assert(stack@.drop_last() == called);
+            h
+        },
+        Outcome::Return | Outcome::TailCall => {
+            let ghost s = stack@;
+            let mut h = Ghost(g);
+            while match &stack[stack.len() - 1] { Activation::Lua(f) => f.closers.len() > 0, _ => false }
+                invariant good(*depth as int, floor as int, *sync as int, stack@, h@, coroutine),
+                    stack@.len() == s.len(), stack@.len() > 0, stack@.drop_last() == s.drop_last(),
+                    stack@.last() is Lua, !stack@.last()->Lua_0.native_dispatch,
+                    h@.left == g.left, h@.live == g.live,
+                decreases stack@.last()->Lua_0.closers@.len(),
+            {
+                h = move_close(stack, *depth, floor, Ghost(*sync as int), h, Ghost(coroutine));
+            }
+            let h = move_end(stack, depth, floor, Ghost(*sync as int), h, Ghost(coroutine));
+            if matches!(outcome, Outcome::TailCall) {
+                let ghost below = stack@;
+                let frame = Frame { closers: Vec::new(), native_dispatch: false, closing: false };
+                let h = move_push(stack, Activation::Lua(frame), *depth, floor, Ghost(*sync as int), h, Ghost(coroutine));
+                assert(stack@.drop_last() == below);
+                return h;
+            }
+            h
+        },
     }
 }
 
