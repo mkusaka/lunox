@@ -1009,17 +1009,13 @@ def check(module, model, name):
             _ => None,
         }
     }"""
-        spill = """    fn select(&mut self, vm: &Lua, index: &Value, len: usize, used: usize) -> Option<Values> {
-        let (_, keep) = split_holes(used, self.holes);
-        let tail = self.tail().get(..keep)?;
-        let values = vm.select_tail(index, len, tail);
-        if values.is_some() || self.holes == 0 {
-            return values;
-        }
-        self.expand();
-        vm.select_tail(index, len, self.tail().get(..used)?)
-    }
-}"""
+        spill = """        Ok(stack::select_open(
+            &mut self.spill,
+            vm,
+            &index,
+            end - a - 2,
+            end - width,
+        ))"""
         dispatch = """    if name == Opcode::Call && b == 0 && vm.is_select(&callee) {
         if let Some(values) = r.select_open(vm, a, end)? {
             r.clip_spill(end);

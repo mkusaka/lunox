@@ -1097,11 +1097,19 @@ readable from its start and set top after it, or fill a fixed count with nil
 padding, and keep everything below the start. Materializing the spill does
 not change the stack.
 
+`select_open`, the `select('#', ...)` and GETVARG pick from the open results,
+returns what the pick from the whole logical list returns, also when it stops
+at the materialized tail. It assumes of `Lua::select_tail` that a pick which
+a suffix answers is the pick from the whole list.
+
 The registers are behind the `Cells` trait. Its five contracts are assumed of
 [src/cells.rs](../src/cells.rs): one value per index, and a write changes
-only that index. Who else holds a cell (an open upvalue, a parked root) is
-outside them. The unit does not cover `Spill::select`, the detachment of
-captured cells (next section but one) or the callers that compute the bounds.
+only that index. `distinct` says no two indices share a cell. Writes, new
+cells and truncation are assumed to keep it, and materialization, result
+stores and dead slot clearing are proved to keep it because they use nothing
+else. Who else holds a cell (an open upvalue, a parked root) is outside these
+contracts. The unit does not cover the detachment of captured cells (next
+section but one) or the callers that compute the bounds.
 
 ## Register cells and upvalues
 

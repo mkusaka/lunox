@@ -1,4 +1,5 @@
 //! Interpreter state, native libraries and Lua's adjustment of result lists.
+use crate::cells::Selector;
 use crate::compiler::Block;
 use crate::kernels::at::at;
 use crate::kernels::bootstrap::stream_binding;
@@ -1112,24 +1113,6 @@ impl Lua {
             return n;
         }
         sparse_border(table)
-    }
-
-    // Select can read directly from an open list. Only a suffix entirely
-    // available in the borrowed tail is eligible. Invalid indices and
-    // conversions must run the ordinary native error path.
-    fn select_tail(&self, index: &Value, len: usize, tail: &[Value]) -> Option<Values> {
-        if self.debug_state.hook_enabled
-            || self.budget.is_some()
-            || self.test_heap.is_some()
-            || self.depth >= 16
-        {
-            return None;
-        }
-        match index {
-            Value::Bytes(s) if s.starts_with(b"#") => Some(vec![Value::Int(len as i64)]),
-            Value::Int(i) => Some(tail[select_offset(*i, len, tail.len())?..].to_vec()),
-            _ => None,
-        }
     }
 
     // Lua reserves the base stack slot and each activation has a
@@ -3409,6 +3392,26 @@ impl Lua {
             _ => return crate::stdlib::call(name, args),
         };
         Ok(vec![v])
+    }
+}
+
+// Select can read directly from an open list. Only a suffix entirely
+// available in the borrowed tail is eligible. Invalid indices and
+// conversions must run the ordinary native error path.
+impl Selector for Lua {
+    fn select_tail(&self, index: &Value, len: usize, tail: &[Value]) -> Option<Values> {
+        if self.debug_state.hook_enabled
+            || self.budget.is_some()
+            || self.test_heap.is_some()
+            || self.depth >= 16
+        {
+            return None;
+        }
+        match index {
+            Value::Bytes(s) if s.starts_with(b"#") => Some(vec![Value::Int(len as i64)]),
+            Value::Int(i) => Some(tail[select_offset(*i, len, tail.len())?..].to_vec()),
+            _ => None,
+        }
     }
 }
 
