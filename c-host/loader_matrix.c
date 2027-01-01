@@ -850,6 +850,62 @@ static void parser_initial_vector_quota(int guest, int contiguous, size_t bytes)
     }
 }
 
+typedef struct {
+    ParserQuota quota;
+    size_t old, size;
+    int attempts, refusals;
+} ParserFinishQuota;
+
+static void *parser_finish_alloc(void *ud, void *ptr, size_t old, size_t size) {
+    ParserFinishQuota *probe = ud;
+    if (probe->quota.enabled && ptr && old == probe->old && size == probe->size) {
+        assert(probe->quota.reads == 2);
+        if (++probe->attempts == 1) assert(probe->quota.retry_garbage);
+        else assert(!probe->quota.retry_garbage);
+        if (probe->attempts <= probe->refusals) return NULL;
+    }
+    return parser_alloc(&probe->quota, ptr, old, size);
+}
+
+static const char *read_parser_finish(lua_State *L, void *ud, size_t *len) {
+    ParserFinishQuota *probe = ud;
+    if (++probe->quota.reads == 1) {
+        *len = 2;
+        return "--";
+    }
+    assert(probe->quota.reads == 2);
+    drop_parser_garbage(L, &probe->quota, LUA_TUSERDATA);
+    *len = 0;
+    return NULL;
+}
+
+static void parser_finish_quota(void) {
+    static const size_t vectors[][2] = {{16, 8}, {4, 2}, {64, 16}};
+    for (size_t i = 0; i < sizeof(vectors)/sizeof(vectors[0]); ++i) {
+        for (int refusals = 0; refusals <= 2; ++refusals) {
+            ParserFinishQuota probe = {
+                .old = vectors[i][0], .size = vectors[i][1], .refusals = refusals
+            };
+            lua_State *L = lua_newstate(parser_finish_alloc, &probe, 42);
+            assert(L);
+            lua_gc(L, LUA_GCSTOP);
+            lua_pushinteger(L, 19);
+            probe.quota.enabled = 1;
+            int status = lua_load(L, read_parser_finish, &probe, "=finish quota", "t");
+            probe.quota.enabled = 0;
+            assert(lua_gettop(L) == 2 && lua_tointeger(L, 1) == 19);
+            assert(probe.attempts == (refusals ? 2 : 1));
+            if (refusals == 2) {
+                assert(status == LUA_ERRMEM && !strcmp(lua_tostring(L, 2), "not enough memory"));
+            } else {
+                assert(status == LUA_OK && lua_pcall(L, 0, 0, 0) == LUA_OK);
+            }
+            lua_close(L);
+            assert(!probe.quota.live && !probe.quota.retry_garbage);
+        }
+    }
+}
+
 static void parser_child_quota(void) {
     for (int refusals = 0; refusals <= 2; ++refusals) {
         ParserQuota probe = {.refusals = refusals, .child_quota = 1};
@@ -969,6 +1025,7 @@ int main(int argc, char **argv) {
             parser_initial_vector_quota(guest, contiguous, 64);
         }
     }
+    parser_finish_quota();
     parser_child_quota();
     c_parser_child_caches();
     parser_lexer_quota(LEXER_IDENTIFIER);

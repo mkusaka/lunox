@@ -1305,6 +1305,25 @@ impl Lua {
     }
 
     #[cfg(target_os = "linux")]
+    pub(super) fn host_finish_short_parser(&mut self, instructions: usize) -> Result<()> {
+        // Larger vectors require modeling their growth during parsing first.
+        if !(1..=4).contains(&instructions) {
+            return Ok(());
+        }
+        let payload = [instructions as u8];
+        // Lua closes code, line information and then the _ENV descriptors.
+        for vector in 1..=3 {
+            if !Self::host_reserve(Reply::ParserFinish, vector, &payload)? {
+                self.host_parser_retry()?;
+                if !Self::host_reserve(Reply::ParserFinish, vector, &payload)? {
+                    return self.host_quota_error();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
     pub(super) fn host_parser_upvalues(&mut self, closure: usize, finish: bool) -> Result<()> {
         let peer = self.peer.as_ref().ok_or("no host")?;
         if !peer.custom_allocator {

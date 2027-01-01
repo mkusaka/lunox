@@ -2805,6 +2805,10 @@ impl Lua {
                             return self.reader_error(error, saved);
                         }
                     }
+                    #[cfg(all(feature = "c-host", target_os = "linux"))]
+                    if allow_fixed && materialized_cache {
+                        self.host_finish_short_parser(function.proto.code.len())?;
+                    }
                     let id = closure.finish(self)?;
                     self.byte_functions.insert(id, Rc::new(function));
                     Ok(vec![Value::Function(id)])

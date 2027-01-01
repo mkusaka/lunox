@@ -120,7 +120,7 @@ Two differences remain, and the script normalizes only those.
   buffers.
   The `load-reader` and `api-reader` rows compare the distinct outcomes
   for the full trace. Hard refusals through ordinal 22 for the guest
-  source reader and ordinal 20 for the C source reader compare raw
+  source reader and ordinal 23 for the C source reader compare raw
   ordinals, sizes, request counts, status, stack values and finalizers.
   For binary readers the corresponding cutoffs are 19 and 18. The three
   recovered rows in each calling mode compare the same fields with the
@@ -137,15 +137,18 @@ Two differences remain, and the script normalizes only those.
   reader holds the anchor. The matrix checks nested reads, contiguous
   buffers, both outcomes of a retry, and heap balance. For C and guest
   readers it checks reclamation before retrying the 48-byte anchor growth.
-  The main prototype reserves a 64-byte
-  descriptor vector for `_ENV`, then shrinks it to 16 bytes after EOF.
-  The late refusal compares request sizes, retry count, status, stack
-  values and finalizers. The quota fixture also checks heap balance
-  after accepting the shrink immediately, accepting its retry, and
-  refusing both attempts. In the no-refusal rows Lua makes 31 and 24
-  requests. Lunox makes 26 and 18. The guest reader next differs at
-  ordinal 20, where Lua first grows the main instruction vector. The C
-  reader next differs at ordinal 19, where Lua grows the line delta vector.
+  The main prototype reserves a 64-byte descriptor vector for `_ENV`.
+  On C text loads whose main code fits in the initial vectors, closing the
+  parser resizes code and line info to the lowered instruction count and
+  shrinks the descriptor vector to 16 bytes. The final vector fixture
+  verifies immediate success, reclaiming userdata before a successful retry,
+  permanent refusal and heap balance. Guest text loads also shrink the
+  descriptor vector after EOF. Their late refusal checks request sizes,
+  retry count, status, stack values and finalizers. In the no-refusal
+  rows Lua makes 31 and 24 requests for guest and C readers, respectively.
+  Lunox makes 28 and 23. The next unmatched guest request is the code resize
+  after the EOF reader. The C reader still lacks Lua's final 40-byte
+  upvalue-object allocation.
 * `lua_gettop` in a C call hook on a Lua function counts its registers in
   Lua, including stale values. In the `api-hook` row these are the
   global `string` table and the string type's metatable, left on the
