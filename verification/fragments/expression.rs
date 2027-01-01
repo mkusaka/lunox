@@ -4777,6 +4777,10 @@ impl View for Generator<'_> {
 
 }
 
+#[path = "binary_lines.rs"]
+mod binary_lines;
+use binary_lines::{binary_span_erasure, without_binary_span};
+
 #[path = "emitter.rs"]
 mod emitter;
 pub(crate) use emitter::*;

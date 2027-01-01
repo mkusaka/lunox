@@ -408,6 +408,8 @@ fn constant_math(g: &mut Generator<'_>, expr: &Expr, op: usize, dest: usize) -> 
     ensures out.is_ok() ==> grows(old(g)@, final(g)@) && if out.unwrap() {
         emits(old(g)@, final(g)@, *expr, dest as int, 255, true)
     } else { final(g)@.code == old(g)@.code },
+        (*expr matches Expr::Binary(_,_,_,Some(_))) && out.is_ok()
+            ==> !out.unwrap() && final(g)@ == old(g)@,
     decreases expr, 1int,
 ))]
 pub(crate) fn local_math(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Result<bool> {
@@ -446,6 +448,8 @@ pub(crate) fn local_math(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Res
         final(g)@.code.len() > old(g)@.code.len()
         && tests(old(g)@.code.len() as int, final(g)@, meaning(*expr, old(g)@.scope), scratch as int, jump_on_true)
     } else { final(g)@.code == old(g)@.code },
+        (*expr matches Expr::Binary(_,_,_,Some(_))) && out.is_ok()
+            ==> !out.unwrap() && final(g)@ == old(g)@,
     decreases expr, 1int,
 ))]
 pub(crate) fn compare(
@@ -732,6 +736,8 @@ fn general_binary(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Result<()>
     requires sane(old(g)@), old(g)@.top <= dest < old(g)@.stack, *expr is Binary,
     ensures out.is_ok() ==> grows(old(g)@, final(g)@)
         && emits(old(g)@, final(g)@, *expr, dest as int, dest as int, false),
+        out.is_ok() && (*expr matches Expr::Binary(_,_,_,Some(_))) ==>
+            emits(old(g)@,final(g)@,without_binary_span(*expr),dest as int,dest as int,false),
     decreases expr, 2int,
 ))]
 fn binary_expression(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Result<()> {
@@ -791,7 +797,13 @@ fn binary_expression(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Result<
     }
     general_binary(g, expr, dest)?;
     #[cfg(verus_keep_ghost)]
-    proof! { grown(start, unread, g@); }
+    proof! {
+        grown(start, unread, g@);
+        if span.is_some() {
+            assert(start==unread);
+            binary_span_erasure(start,g@,*expr,dest as int);
+        }
+    }
     Ok(())
 }
 
@@ -1138,6 +1150,8 @@ pub(crate) fn read(g: &mut Generator<'_>, dest: usize, place: Place) -> Result<(
         &&& grows(old(g)@, final(g)@) && dest < 255 && dest < final(g)@.stack
         &&& old(g)@.top <= dest ==> emits(old(g)@, final(g)@, *expr, dest as int, dest as int, false)
         &&& table_lowering::fixed_table(*expr) ==> table_lowering::placed_table(old(g)@,final(g)@,*expr,dest as int)
+        &&& old(g)@.top <= dest && (*expr matches Expr::Binary(_,_,_,Some(_))) ==>
+            emits(old(g)@,final(g)@,without_binary_span(*expr),dest as int,dest as int,false)
         &&& direct(*expr, old(g)@.scope) ==> emits(old(g)@, final(g)@, *expr, dest as int, 255, true)
         &&& *expr is Float ==> float_words(final(g)@, old(g)@.code.len() as int, dest as int, (*expr)->Float_0.to_bits_spec())
         &&& *expr is Table ==> {
@@ -1166,6 +1180,9 @@ pub(crate) fn expression(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Res
                 literal_constant(*expr, literal);
                 folded_load(start, begin, g@, *expr, literal, dest as int);
                 assert(yields(start.code.len() as int,g@,unfolded_meaning(*expr,start.scope),dest as int,255,true));
+                if start.top<=dest && (*expr matches Expr::Binary(_,_,_,Some(_))) {
+                    binary_span_erasure(start,g@,*expr,dest as int);
+                }
             }
             return Ok(());
         }

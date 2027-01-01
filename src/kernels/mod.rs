@@ -70,6 +70,7 @@ pub(crate) mod pattern_capture;
 pub(crate) mod pending;
 pub(crate) mod protected;
 pub(crate) mod prototype;
+pub(crate) mod prototype_lines;
 pub(crate) mod queue;
 pub(crate) mod radix;
 pub(crate) mod reachability;
