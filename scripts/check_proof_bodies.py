@@ -904,8 +904,9 @@ def check(module, model, name):
         check = "ifmatches!(name,Return|Tailcall)&&c!=vararg_adjustment(p.flags,p.num_params){"
         if ("".join(rust.split()).count(check) != 1
                 or emitter.count("constPF_VAHID:u8=1;") != 1
-                or emitter.count("crate::validate::vararg_adjustment(self.proto.flags,self.proto.num_params)") != 1
-                or emitter.count("letadjustment=child.return_adjustment();lower_function_body(&mutchild,body,info.return_line,adjustment,false)?;") != 1
+                or body.count("vararg_adjustment(self.proto.flags,self.proto.num_params)") != 1
+                or emitter.count("lower_child_words(&mutchild,body,info.return_line)?;") != 1
+                or body.count("letadjustment=g.return_adjustment();lower_function_body(g,body,return_line,adjustment,false)?;") != 1
                 or body.count("lower_function_body(g,body,return_line,1,true)?;") != 1
                 or body.count("g.emit_implicit_return(adjustment)?;") != 1
                 or kernel.count("letadjustment=g.return_adjustment();") != 2
@@ -8454,7 +8455,8 @@ pub(crate) fn binary64(
     if (closure_lowering.count(logical_return_emit) != 1
             or function_body.count("g.emit_implicit_return(adjustment)?;") != 1
             or function_body.count("lower_function_body(g, body, return_line, 1, true)?;") != 1
-            or codegen.count("lower_function_body(&mut child, body, info.return_line, adjustment, false)?;") != 1
+            or codegen.count("lower_child_words(&mut child, body, info.return_line)?;") != 1
+            or function_body.count("lower_function_body(g, body, return_line, adjustment, false)?;") != 1
             or codegen.count("    lower_main_prototype(\n") != 1
             or ops.count(truth_body) != 1 or dispatch.count(fixed_return) != 1):
         raise ValueError("review logical source selection and single-result return")

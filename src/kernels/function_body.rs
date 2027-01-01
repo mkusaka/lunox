@@ -6,10 +6,18 @@ use crate::{
     codegen::{Generator, Lowered, Result, failure},
     compiler::Block,
     kernels::{
-        branch::thread_jumps, main_lowering::main_generator, sequence::specialize_code,
-        statement::statements,
+        branch::thread_jumps, main_lowering::main_generator, return_shape::vararg_adjustment,
+        sequence::specialize_code, statement::statements,
     },
 };
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl Generator<'_> {
+    #[cfg_attr(verus_keep_ghost, verus_spec(n => ensures n==body_adjustment(self@)))]
+    pub(crate) fn return_adjustment(&self) -> usize {
+        vararg_adjustment(self.proto.flags, self.proto.num_params)
+    }
+}
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires sane(old(g)@),
@@ -47,6 +55,24 @@ pub(crate) fn lower_function_body(
     }
     #[cfg(verus_keep_ghost)]
     proof! { body_words(entry,emitted,raw,g@,*body,adjustment as int,main,specialized); }
+    Ok(())
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires sane(old(g)@),
+    ensures out.is_ok() ==> child_fallthrough(old(g)@,final(g)@,*body),
+))]
+pub(crate) fn lower_child_words(
+    g: &mut Generator<'_>,
+    body: &Block,
+    return_line: u32,
+) -> Result<()> {
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost entry=g@; }
+    let adjustment = g.return_adjustment();
+    lower_function_body(g, body, return_line, adjustment, false)?;
+    #[cfg(verus_keep_ghost)]
+    proof! { child_return_rule(entry,g@,*body,adjustment as int); }
     Ok(())
 }
 

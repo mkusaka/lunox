@@ -79,6 +79,7 @@ pub(crate) mod refusal;
 pub(crate) mod register;
 pub(crate) mod retry;
 pub(crate) mod return_route;
+pub(crate) mod return_shape;
 pub(crate) mod scoped;
 pub(crate) mod selection;
 pub(crate) mod sequence;

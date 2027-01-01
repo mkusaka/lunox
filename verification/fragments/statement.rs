@@ -4218,9 +4218,6 @@ impl Generator<'_> {
         self.end_locals_encoded(top, |_:String| Vec::<u8>::new());
     }
 
-    // The flags of the prototype decide the C of a return.
-    pub(crate) fn return_adjustment(&self) -> usize { 0 }
-
     // The label stack and line records do not change the trace.
     pub(crate) fn declare_labels(&mut self, body: &Block, repeat: bool) -> (out: Result<bool>)
         ensures final(self)@ == old(self)@, out.is_ok() ==> out.unwrap() == declares_label(body@),

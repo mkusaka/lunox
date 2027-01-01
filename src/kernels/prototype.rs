@@ -11,8 +11,11 @@ use crate::compiler::LocalKind;
 #[cfg_attr(verus_keep_ghost, verus_spec)]
 pub(crate) const TABLE_ARGS: u8 = 2;
 
+#[cfg(verus_keep_ghost)]
+pub(crate) use super::return_shape::{HIDDEN_ARGS, vararg_adjustment};
 #[cfg_attr(verus_keep_ghost, verus_spec)]
-pub(crate) const HIDDEN_ARGS: u8 = 1;
+#[cfg(not(verus_keep_ghost))]
+pub(crate) use crate::kernels::return_shape::{HIDDEN_ARGS, vararg_adjustment};
 
 // This is a necessary frame bound for a direct call. Nested expressions
 // may require more temporary registers during lowering.
@@ -119,17 +122,6 @@ pub(crate) fn parser_advance(depth: usize, extra: usize) -> Option<usize> {
     let limit = if depth < 200 { 200 } else { 220 };
     let next = depth.checked_add(extra)?;
     if next < limit { Some(next) } else { None }
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    ensures out == if flags == 1 {params+1} else {0},
-))]
-pub(crate) fn vararg_adjustment(flags: u8, params: u8) -> usize {
-    if flags == HIDDEN_ARGS {
-        usize::from(params) + 1
-    } else {
-        0
-    }
 }
 
 // VARARG carries a table bit. Hidden bulk reads ignore B. GETVARG

@@ -8,7 +8,7 @@ use crate::kernels::constructor::constructor_hints;
 use crate::kernels::emitter::byte;
 use crate::kernels::environment::child_environment;
 use crate::kernels::expression::expression;
-use crate::kernels::function_body::{lower_function_body, lower_main_prototype};
+use crate::kernels::function_body::{lower_child_words, lower_main_prototype};
 use crate::kernels::global_declaration::global_declaration;
 use crate::kernels::goto_lowering::{Label, collect_labels, label_scope};
 #[cfg(test)]
@@ -276,10 +276,6 @@ impl Generator<'_> {
         self.finish_with_names(String::into_bytes, capture_debug_bytes)
     }
 
-    pub(crate) fn return_adjustment(&self) -> usize {
-        crate::validate::vararg_adjustment(self.proto.flags, self.proto.num_params)
-    }
-
     pub(crate) fn closure(
         &mut self,
         params: &[String],
@@ -354,8 +350,7 @@ impl Generator<'_> {
             child.bind_child_slot(label);
         }
         child.begin_locals();
-        let adjustment = child.return_adjustment();
-        lower_function_body(&mut child, body, info.return_line, adjustment, false)?;
+        lower_child_words(&mut child, body, info.return_line)?;
         byte(child.captured.len())?;
         child.proto.upvalues = descriptors(
             &self.locals,
