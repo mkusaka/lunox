@@ -1165,9 +1165,11 @@ Existing partial evidence in [dispatch.rs](dispatch.rs):
   `register_call_and_return`: it runs `register_step` (including `call`
   for CALL/TAILCALL) then applies the runtime return route and consumer
   to the exact parked frame, including `Results`. Skipping the consumer
-  and reporting success fails (206/1). R assumes successful admission
-  and a reply vector from the selected callee; it does not deliver after
-  a local step error, a hook yield, or a tail exit. **H** names
+  and reporting success fails (206/1). `register_admitted_return` also
+  runs the shared `follow` decision and delivers only for `Follow::Enter`,
+  including the native-level check for a metamethod or iterator. The
+  VM supplies the admitted callee's returned values. Repayment and other
+  scheduling effects are outside this register theorem. **H** names
   `helper_call_and_return` for a decoded arithmetic helper, and **K** names
   `concat_call_and_return` for one pending reduction. Both use the same
   return route and consumer. Fetching the suffix from the code and taking
@@ -1180,21 +1182,27 @@ Existing partial evidence in [dispatch.rs](dispatch.rs):
   operands (including flips), left-before-right raw field selection,
   admission before a call, and the local error or parked destination.
   Wrong routing, swapped helper operands, right-first lookup and a wrong
-  suffix event offset each fail Verus (217/1). The following transfer of
-  the dispatch error into protected recovery is still open in those rows.
+  suffix event offset each fail Verus (217/1).
 - `read_post` uses `lookup_chain` for GETTABUP, GETTABLE, GETI, GETFIELD
   and SELF. It gives the first raw hit priority, resolves function-valued
   handlers with the current receiver and original key, and distinguishes
   absence on a table from a type error. At 2,000 redirects it permits only
   the last raw probe. Changing that hit to nil fails Verus (230/1).
   Constant-field materialization, normalization, raw field/metatable
-  replies and error decoration are VM answers. Protection still needs
-  to consume the local error. `write_post` and `unary_post` still start
-  from arbitrary selected-operation answers.
+  replies and error decoration are VM answers. `write_post` and
+  `unary_post` still start from arbitrary selected-operation answers.
+- **E** is `register_follow`: it joins the indicated local contract to
+  the runtime's `follow`. An `Err(e)` becomes `Follow::Raise(e)` without
+  another token or a native level change. E also applies to the named
+  contracts for fetched words below. `helper_follow` and `concat_follow`
+  are the corresponding deferred cases. Replacing a fault with a raw
+  token, suppressing Raise, skipping the native charge, and delivering
+  on a non-enter action each fail Verus (241/1). Deciding and passing the
+  error to protected recovery are distinct: the bridge from `Raise(e)`
+  to recovery's error object and any replacement errors is still open.
 - `close_call` describes Discard and the request for one selected
   closer; `return_post` covers preparation, not closer resolution and
-  return/error delivery. The ERRNNIL arm of `step_post` constrains the
-  local error but not its raise.
+  return/error delivery.
 
 | Tag | Register step | Call → `return_to` → `accept_return` | Primitive fallback / raised error | Extra contracts and VM answers |
 | --- | --- | --- | --- | --- |
@@ -1217,7 +1225,7 @@ Existing partial evidence in [dispatch.rs](dispatch.rs):
 | 16 SETTABLE | `register_step` | R | | assignment, blame |
 | 17 SETI | `register_step` | R | | assignment, blame |
 | 18 SETFIELD | `register_step` | R | | assignment, blame |
-| 19 NEWTABLE | `register_step` | — | | allocation |
+| 19 NEWTABLE | `register_step` | — | `step_post` + E | allocation |
 | 20 SELF | `register_step` | R | `read_post` (local) | constant key, raw probes, blame |
 | 21 ADDI | `register_step` | R, H | `math_post` | arithmetic answers (below) |
 | 22 ADDK | `register_step` | R, H | `math_post` | arithmetic answers |
@@ -1253,7 +1261,7 @@ Existing partial evidence in [dispatch.rs](dispatch.rs):
 | 52 LEN | `register_step` | R | | unary answer, blame |
 | 53 CONCAT | `register_step` (open window) | K | `concat_post` | binary answers, primitive run, text charge, blame |
 | 54 CLOSE | `register_step` (start close) | | | Cells, ScopeSlot, Closing, closer answers |
-| 55 TBC | `register_step` | — | | ScopeSlot, close registration answer |
+| 55 TBC | `register_step` | — | `step_post` + E | ScopeSlot, close registration answer |
 | 56 JMP | `register_step` | — | — | — |
 | 57 EQ | `register_step` | R | `compare_post` | binary answers |
 | 58 LT | `register_step` | R | `compare_post` | binary answers |
@@ -1266,22 +1274,22 @@ Existing partial evidence in [dispatch.rs](dispatch.rs):
 | 65 GEI | `register_step` | R | `compare_post` | binary answers |
 | 66 TEST | `register_step` | — | — | — |
 | 67 TESTSET | `register_step` | — | — | — |
-| 68 CALL | `register_step` | R | | Cells, callable/admission answers, select, blame |
-| 69 TAILCALL | `register_step` | R (retained caller only) | | Cells, callable/admission answers, select, caller retention, blame |
+| 68 CALL | `register_step` | R | `transfer_post` + E (preflight) | Cells, callable/admission answers, select, blame |
+| 69 TAILCALL | `register_step` | R (retained caller only) | `transfer_post` + E (preflight) | Cells, callable/admission answers, select, caller retention, blame |
 | 70 RETURN | `register_step` (prepare return) | | | Cells, ScopeSlot, Closing, closer answers |
 | 71 RETURN0 | `register_step` | — | — | caller delivery is outside the returning step |
 | 72 RETURN1 | `register_step` | — | — | caller delivery is outside the returning step |
-| 73 FORLOOP | `register_step` | — | | numeric loop advance |
-| 74 FORPREP | `register_step` | — | | numeric loop preparation, acceleration, blame |
-| 75 TFORPREP | `register_step` | — | | ScopeSlot, iterator close registration |
-| 76 TFORCALL | `register_step` | R | | Cells, iterator callability/admission |
+| 73 FORLOOP | `register_step` | — | `forloop_post` + E | numeric loop advance |
+| 74 FORPREP | `register_step` | — | `forprep_post` + E | numeric loop preparation, acceleration, blame |
+| 75 TFORPREP | `register_step` | — | `step_post` + E | ScopeSlot, iterator close registration |
+| 76 TFORCALL | `register_step` | R | `step_post` + E | Cells, iterator callability/admission |
 | 77 TFORLOOP | `register_step` | — | — | — |
-| 78 SETLIST | `register_step` | — | | Cells, list target/reserve/element writes |
-| 79 CLOSURE | `register_step` | — | | Cells, closure capture/allocation |
-| 80 VARARG | `register_step` | — | | Cells, variadic table expansion, blame |
-| 81 GETVARG | `register_step` | — | | hidden argument lookup |
-| 82 ERRNNIL | `register_step` | — | | global diagnostic |
-| 83 VARARGPREP | `register_step` | — | | Cells, hook varargs, table packing |
+| 78 SETLIST | `register_step` | — | `list_post` + E | Cells, list target/reserve/element writes |
+| 79 CLOSURE | `register_step` | — | `step_post` + E | Cells, closure capture/allocation |
+| 80 VARARG | `register_step` | — | `vararg_post` + E | Cells, variadic table expansion, blame |
+| 81 GETVARG | `register_step` | — | `step_post` + E | hidden argument lookup |
+| 82 ERRNNIL | `register_step` | — | `step_post` + E | global diagnostic |
+| 83 VARARGPREP | `register_step` | — | `prep_post` + E | Cells, hook varargs, table packing |
 | 84 EXTRAARG | | — | — | allocation/list answers belong to the consuming tag |
 
 Binary answers: raw metatable presence and field values, callable

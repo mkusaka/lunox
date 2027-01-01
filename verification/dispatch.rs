@@ -75,6 +75,12 @@ mod continuation_kernel;
 #[path = "../src/kernels/fetch_at.rs"]
 mod fetch_kernel;
 use fetch_kernel::fetch_at;
+#[path = "../src/kernels/handler_frames.rs"]
+mod handler_limits;
+use handler_limits::{native_call_full, native_call_error_at};
+#[path = "../src/kernels/step_follow.rs"]
+mod step_action;
+use step_action::{Follow, follow};
 #[path = "../src/kernels/return_route.rs"]
 mod return_route;
 use return_route::{FrameKind, ReturnTo, return_to};
@@ -82,6 +88,13 @@ pub(crate) use continuation_kernel::*;
 
 verus! {
 type Result<T> = core::result::Result<T, Error>;
+
+const NATIVE_LIMIT: usize = 200;
+
+// Contract of the unused library-entry adapter in handler_limits.
+spec fn library_heap_admitted(library: usize, protected: usize, active: bool) -> bool {
+    library == protected || !active
+}
 
 #[derive(Clone,Copy,PartialEq,Eq,Structural)]
 pub struct Number { pub bits: i64, pub exact: bool }
@@ -153,7 +166,8 @@ type Values = Vec<Value>;
 #[derive(Clone,Copy)]
 enum Pause { Instruction, Arithmetic(Instruction, usize) }
 enum ByteExit { Return(Vec<Value>), TailCall(Value, Vec<Value>) }
-enum Step { HookYield, Call(Value, Values, Option<(&'static str, &'static str)>), End(ByteExit) }
+type CallName = Option<(&'static str, &'static str)>;
+enum Step { HookYield, Call(Value, Values, CallName), End(ByteExit) }
 
 #[derive(Clone,Copy)]
 struct Suspension { waiting: Option<Destination>, paused_hook: Option<Pause> }
@@ -1990,6 +2004,81 @@ fn register_step(vm: &mut Lua, r: &mut Frame, code: &[(Opcode, Instruction)])
     dispatch_decoded(vm, r, name, ins)
 }
 
+spec fn routed(step: Result<Option<Step>>, action: Option<Follow<Error>>,
+               old_depth: usize, depth: usize, pending: usize, was_charged: bool, charged: bool) -> bool {
+    match step {
+        Ok(Some(Step::Call(target, args, name))) => {
+            let refusal = native_call_error_at(old_depth + pending + 1);
+            if name is Some && was_charged {
+                action == Some(Follow::InvalidCharge) && depth == old_depth && charged
+            } else if name is Some && refusal is Some {
+                action == Some(Follow::Overflow(refusal->0)) && depth == old_depth && charged == was_charged
+            } else {
+                &&& action == Some(Follow::Enter(ByteExit::TailCall(target, args), name))
+                &&& depth == old_depth + if name is Some { 1int } else { 0int }
+                &&& charged == (was_charged || name is Some)
+            }
+        },
+        _ => depth == old_depth && charged == was_charged && match step {
+            Ok(None) => action is None,
+            Err(error) => action == Some(Follow::Raise(error)),
+            Ok(Some(Step::End(exit))) => action == Some(Follow::Leave(exit)),
+            Ok(Some(Step::HookYield)) => action matches Some(Follow::Park(values)) && values@.len() == 0,
+            _ => false,
+        },
+    }
+}
+
+fn follow_result(step: Result<Option<Step>>, depth: &mut usize, pending: usize, charged: &mut bool)
+    -> (action: Option<Follow<Error>>)
+    ensures routed(step, action, *old(depth), *final(depth), pending, *old(charged), *final(charged)),
+{
+    match step {
+        Ok(None) => None,
+        Ok(Some(step)) => Some(follow(Ok(step), depth, pending, charged)),
+        Err(error) => Some(follow(Err(error), depth, pending, charged)),
+    }
+}
+
+// Gate the actual step output at the heap-loop boundary. On an error the
+// error token returned by the instruction itself becomes Raise's payload.
+fn register_follow(vm: &mut Lua, r: &mut Frame, code: &[(Opcode, Instruction)],
+                   depth: &mut usize, pending: usize, charged: &mut bool)
+    -> (out: (Option<Follow<Error>>, Ghost<Result<Option<Step>>>))
+    requires inv(*old(r)), code.len() == old(r).codelen,
+        forall |i: int| 0 <= i < code.len() ==> ins_ok(#[trigger] code@[i].1),
+    ensures fetched_post(*old(vm), *final(vm), *old(r), *final(r), code@, out.1@),
+        routed(out.1@, out.0, *old(depth), *final(depth), pending, *old(charged), *final(charged)),
+{
+    let step = register_step(vm, r, code);
+    let ghost result = step;
+    (follow_result(step, depth, pending, charged), Ghost(result))
+}
+
+fn helper_follow(vm: &mut Lua, r: &mut Frame, helper: Instruction, target: usize,
+                 depth: &mut usize, pending: usize, charged: &mut bool)
+    -> (out: (Option<Follow<Error>>, Ghost<Result<Option<Step>>>))
+    ensures helper_selected(*old(vm), *final(vm), *old(r), *final(r), old(vm).log@, helper,
+        Destination::Register(target), out.1@),
+        routed(out.1@, out.0, *old(depth), *final(depth), pending, *old(charged), *final(charged)),
+{
+    let step = retry_arithmetic(vm, r, helper, target);
+    let ghost result = step;
+    (follow_result(step, depth, pending, charged), Ghost(result))
+}
+
+fn concat_follow(vm: &mut Lua, r: &mut Frame, start: usize, end: usize,
+                 depth: &mut usize, pending: usize, charged: &mut bool)
+    -> (out: (Option<Follow<Error>>, Ghost<Result<Option<Step>>>))
+    requires start + 2 <= end <= 511, run_ok(*old(vm), start, end),
+    ensures concat_post(*old(vm), *final(vm), *old(r), *final(r), start, end, out.1@),
+        routed(out.1@, out.0, *old(depth), *final(depth), pending, *old(charged), *final(charged)),
+{
+    let step = concat_step(vm, r, start, end);
+    let ghost result = step;
+    (follow_result(step, depth, pending, charged), Ghost(result))
+}
+
 // Any sequence of validated steps of one frame, including the delivery of a
 // returned value after a call. It stops at the first error.
 fn trace(vm: &mut Lua, r: &mut Frame, code: &[(Opcode, Instruction)], steps: &Vec<Action>) -> (ok: bool)
@@ -2113,6 +2202,33 @@ fn concat_call_and_return(vm: &mut Lua, r: &mut Frame, start: usize, end: usize,
     (step, returned, Ghost(parked_frame))
 }
 
+// The scheduler's effects between entry and delivery are outside the
+// frame; depth and charge here describe the outgoing decision only.
+struct Admission {
+    step: Result<Option<Step>>, frame: Frame, depth: usize, charged: bool,
+}
+
+fn register_admitted_return(vm: &mut Lua, r: &mut Frame, code: &[(Opcode, Instruction)],
+                            depth: usize, pending: usize, charged: bool, values: Values)
+    -> (out: (Option<Follow<Error>>, Option<Result<()>>, Ghost<Admission>))
+    requires inv(*old(r)), code.len() == old(r).codelen,
+        forall |i: int| 0 <= i < code.len() ==> ins_ok(#[trigger] code@[i].1),
+    ensures fetched_post(*old(vm), *final(vm), *old(r), out.2@.frame, code@, out.2@.step),
+        routed(out.2@.step, out.0, depth, out.2@.depth, pending, charged, out.2@.charged),
+        if out.0 matches Some(Follow::Enter(..)) {
+            out.1 is Some && delivered(out.2@.frame, *final(r), values@, out.1->0)
+        } else {
+            out.1 is None && *final(r) == out.2@.frame
+        },
+{
+    let (mut next_depth, mut next_charge) = (depth, charged);
+    let (action, Ghost(step)) = register_follow(vm, r, code, &mut next_depth, pending, &mut next_charge);
+    let ghost admission = Admission { step, frame: *r, depth: next_depth, charged: next_charge };
+    let result = if matches!(&action, Some(Follow::Enter(..))) { Some(deliver_lua_return(r, values)) }
+        else { None };
+    (action, result, Ghost(admission))
+}
+
 // A metamethod call followed by its returned values leaves the frame as
 // an immediate first value (or nil) would. CONCAT saves its window
 // before the call and the result destination belongs to that window.
@@ -2149,7 +2265,10 @@ spec fn step_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, name: Opcode, ins: Ins
     let done = out is Ok ==> out->Ok_0 is None;
     let silent = v1.log@ == v0.log@;
     let put = |v: Value| done && written(r0, r1, a, v, out is Ok);
-    let load = |v: Result<Value>| match v { Ok(v) => put(v), Err(e) => out is Err && r1 == r0 };
+    let load = |v: Result<Value>| match v {
+        Ok(v) => put(v),
+        Err(e) => out == Err::<Option<Step>, Error>(e) && r1 == r0,
+    };
     match name {
         Opcode::Move => silent && load(got(r0.regs@, b)),
         Opcode::Loadi => silent && put(Value::Int(ins.ssbx)),
@@ -2200,7 +2319,10 @@ spec fn step_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, name: Opcode, ins: Ins
         Opcode::Close => logged(v0, v1, Ev::Close(ins.ra)) && done && r1.regs == r0.regs && r1.pc == r0.pc
             && (forall |i: int| a <= i < r0.regs.len() ==> #[trigger] r1.detached@.contains(i))
             && ((out is Ok) == (v0.unit is Ok)),
-        Opcode::Tbc => logged(v0, v1, Ev::Track(ins.ra)) && done && r1 == r0 && ((out is Ok) == (v0.unit is Ok)),
+        Opcode::Tbc => logged(v0, v1, Ev::Track(ins.ra)) && r1 == r0 && out == match v0.unit {
+            Ok(()) => Ok::<Option<Step>, Error>(None),
+            Err(e) => Err::<Option<Step>, Error>(e),
+        },
         Opcode::Jmp => silent && done && ((out is Ok) == target(r0, ins.ssj as int))
             && r1 == if out is Ok { moved(r0, r0.pc + ins.ssj) } else { r0 },
         Opcode::Test | Opcode::Testset => silent && done && match got(r0.regs@, if name == Opcode::Test { a } else { b }) {
@@ -2230,7 +2352,7 @@ spec fn step_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, name: Opcode, ins: Ins
         Opcode::Tforprep => done && if a + 3 < r0.regs.len() {
             &&& logged(v0, v1, Ev::Iterator((a + 2) as usize, r0.regs@[a + 3]))
             &&& if v0.unit is Err {
-                    out is Err && r1 == r0
+                    out == Err::<Option<Step>, Error>(v0.unit->Err_0) && r1 == r0
                 } else {
                     &&& r1.regs@ == r0.regs@.update(a + 3, r0.regs@[a + 2]).update(a + 2, r0.regs@[a + 3])
                     &&& (out is Ok) == target(r0, ins.ubx as int)
