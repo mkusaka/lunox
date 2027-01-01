@@ -571,7 +571,7 @@ impl Frame {
             Value::Function(_)
             | Value::Native(
                 "string.gsub" | "string.format" | "print" | "tostring" | "pairs" | "ipairsaux"
-                | "math.min" | "math.max",
+                | "math.min" | "math.max" | "table.concat",
             ) => {}
             Value::Native(name @ ("pcall" | "xpcall")) if Lua::valid_protection(name, args) => {}
             Value::Native("coroutine.resume") if matches!(args.first(), Some(Value::Thread(_))) => {
@@ -610,7 +610,7 @@ impl Frame {
             }
             Value::Native(
                 "pcall" | "xpcall" | "coroutine.resume" | "string.gsub" | "string.format" | "print"
-                | "tostring" | "pairs" | "ipairsaux" | "math.min" | "math.max",
+                | "tostring" | "pairs" | "ipairsaux" | "math.min" | "math.max" | "table.concat",
             ) => true,
             _ => false,
         };
@@ -1520,7 +1520,7 @@ impl Lua {
 
     pub(crate) fn pack_varargs(&mut self, r: &Frame) -> Result<Value> {
         let args = with_extra(r.varargs.as_ref(), <[Value]>::to_vec);
-        Ok(at(&self.table_lib("table.pack", args)?, 0))
+        Ok(at(&self.table_lib("table.pack", args, None)?, 0))
     }
 
     pub(crate) fn upvalue(&self, r: &Frame, index: usize) -> Result<Value> {

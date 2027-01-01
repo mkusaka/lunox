@@ -79,7 +79,7 @@ The same table then runs with a client allocator that refuses each request
 during the callback in turn, along with its immediate retry. The source
 and binary forms of every row must match the reference in status, visible
 slots, finalizer order, the refused request and three later collections.
-Two differences remain, and the script normalizes only those.
+The script normalizes two inactive slots in the pre-collection C call hook.
 
 * C and guest loaders reserve the main prototype after its closure
   and before requesting more input, for source and binary chunks. The comparison refuses that allocation
@@ -118,13 +118,11 @@ Two differences remain, and the script normalizes only those.
   first saved string before requesting more input. The comparison
   checks allocator refusal and retry for streamed and contiguous
   buffers.
-  The `load-reader` and `api-reader` rows compare the distinct outcomes
-  for the full trace. Hard refusals through ordinal 22 for the guest
-  source reader and ordinal 24 for the C source reader compare raw
-  ordinals, sizes, request counts, status, stack values and finalizers.
-  For binary readers the corresponding cutoffs are 19 and 18. The three
-  recovered rows in each calling mode compare the same fields with the
-  total request count omitted. The guest parser reserves the initial 32-byte lexer
+  For the short chunks in `alloc_test.inc`, the `load-reader` and
+  `api-reader` rows compare the complete traces in order for source and
+  binary input. This covers the successful runs and every refusal,
+  including ordinals, request sizes and counts, visible slots and
+  finalizer order. The guest parser reserves the initial 32-byte lexer
   buffer and 48-byte main constant-cache table header after the source
   name and before growing the scanner anchor. A refusal of these allocations
   or the anchor growth runs emergency GC before retry. The parser releases
@@ -150,9 +148,7 @@ Two differences remain, and the script normalizes only those.
   reclamation of the first binary cell on a later sweep. The same matrix
   joins the loaded closure's cell to a surviving closure, collects the
   donor, and checks that the shared cell remains allocated until its last
-  owner disappears. The successful short source reader rows compare 24
-  requests through `lua_load` and 31 through guest `load`. The guest
-  comparison also checks the full trace when each request is refused.
+  owner disappears.
   At runtime, creating a Lua closure first anchors the child in the
   destination register. The first capture of a live stack slot allocates
   a 40-byte open cell. Later captures share it while the parent is active

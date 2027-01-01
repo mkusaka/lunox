@@ -23,45 +23,21 @@ for name in compare extra threads streams loader_matrix boundaries; do
             timeout 15 "$out/candidate" "$fallback" >"$out/$fallback.actual"
             diff -u "$out/$fallback.expected" "$out/$fallback.actual"
         done
-        # Refuse each allocation during every callback site in turn. The
-        # parser's own requests differ, so compare the distinct outcomes of
-        # the two reader rows, and compare the initial failed requests
-        # exactly. Lua exposes inactive registers before collection.
-        # The post-collection hook row compares without filtering.
+        # Compare every refused request and its retry in allocation order.
+        # Lua exposes two inactive library slots in the pre-collection
+        # hook, so omit only those slots. The post-collection row is exact.
         for exe in reference candidate; do
             timeout 60 "$out/$exe" alloc-callbacks >"$out/alloc-callbacks.$exe"
-            readers='^(load|api)-reader '
-            {
-                grep -Ev "$readers" "$out/alloc-callbacks.$exe" |
-                    sed -E '/^api-hook /s/(enter|leave)\[(table,table|nil,nil),?/\1[/g'
-                grep -E "$readers" "$out/alloc-callbacks.$exe" |
-                    sed -E 's/ #[0-9]+:/:/; s/requests=.* slots=/slots=/' | sort -u
-            } >"$out/alloc-outcomes.$exe"
+            trace="$out/alloc-callbacks.$exe"
+            test "$(grep -c '^api-reader source #' "$trace")" = 25
+            test "$(grep -c '^api-reader binary #' "$trace")" = 25
+            test "$(grep -c '^load-reader source #' "$trace")" = 32
+            test "$(grep -c '^load-reader binary #' "$trace")" = 32
+            # Guest _ENV descriptor shrink must be refused in both modes.
+            test "$(grep -Ec '^load-reader (source|binary) .*denied=2 \(64,16\)' "$trace")" = 2
+            sed -E '/^api-hook /s/(enter|leave)\[(table,table|nil,nil),?/\1[/g' \
+                "$trace" >"$out/alloc-outcomes.$exe"
         done
-        # Compare the full successful short C source load and the hard
-        # refusals covered by the modeled allocations.
-        reader_prefix='^(api-reader (source|binary) #([1-7]|1[1-8])|load-reader (source|binary) #([1-8]|1[2-9])|api-reader source #(0|19|2[0-4])|load-reader source #2[0-2]):'
-        # The intermediate optional allocations recover. Later requests
-        # differ, so preserve the refused request and omit only the total.
-        reader_retry='^(api-reader (source|binary) #([89]|10)|load-reader (source|binary) #(9|1[01])):'
-        for exe in reference candidate; do
-            grep -E "$reader_prefix" "$out/alloc-callbacks.$exe" >"$out/alloc-prefix.$exe"
-            grep '^load-reader source #' "$out/alloc-callbacks.$exe" >"$out/guest-source.$exe"
-            test "$(wc -l <"$out/guest-source.$exe")" = 32
-            test "$(wc -l <"$out/alloc-prefix.$exe")" = 72
-            grep -E "$reader_retry" "$out/alloc-callbacks.$exe" |
-                sed -E 's/ requests=[0-9]+//' >"$out/alloc-retries.$exe"
-            test "$(wc -l <"$out/alloc-retries.$exe")" = 12
-            # The guest _ENV descriptor shrink occurs after the EOF reader.
-            # Keep the request sizes, denial count, and slots in both modes.
-            grep -E '^load-reader (source|binary) .*denied=2 \(64,16\)' "$out/alloc-callbacks.$exe" |
-                sed -E 's/ #[0-9]+:/:/; s/ requests=[0-9]+//' >"$out/alloc-upvalues.$exe"
-            test "$(wc -l <"$out/alloc-upvalues.$exe")" = 2
-        done
-        diff -u "$out/alloc-prefix.reference" "$out/alloc-prefix.candidate"
-        diff -u "$out/guest-source.reference" "$out/guest-source.candidate"
-        diff -u "$out/alloc-retries.reference" "$out/alloc-retries.candidate"
-        diff -u "$out/alloc-upvalues.reference" "$out/alloc-upvalues.candidate"
         diff -u "$out/alloc-outcomes.reference" "$out/alloc-outcomes.candidate"
     fi
     if [[ $name == streams ]]; then

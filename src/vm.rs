@@ -2911,7 +2911,7 @@ impl Lua {
                 {
                     self.transfer_resume(*id, *caller);
                 }
-                self.native_library(name, args)
+                self.native_library(name, args, caller.copied())
             }
             "pcall" | "xpcall" => self.native_protected(name, args, caller, None),
             _ => self.native_base(name, args),
@@ -3726,13 +3726,18 @@ impl Lua {
     }
 
     #[inline(never)]
-    fn native_library(&mut self, name: &str, mut args: Values) -> Result<Values> {
+    fn native_library(
+        &mut self,
+        name: &str,
+        mut args: Values,
+        caller: Option<gc::Mark>,
+    ) -> Result<Values> {
         let v = match name {
             name if name.starts_with("T.") => {
                 let dispatch = self.test_dispatch.ok_or("test API disabled")?;
                 return (dispatch.native)(self, name, args);
             }
-            _ if name.starts_with("table.") => return self.table_lib(name, args),
+            _ if name.starts_with("table.") => return self.table_lib(name, args, caller),
             "package.loadlib" => return self.load_library(args),
             "package.searchpath" => return self.search_path(args),
             "package.lua_searcher" | "package.native_searcher" | "package.root_searcher" => {
