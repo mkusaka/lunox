@@ -285,6 +285,26 @@ pub(crate) fn begin_close(state: &mut State, shutdown: bool) -> Option<(Stack, O
     })
 }
 
+#[inline(always)]
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    ensures final(stack)@ == old(stack)@.push(frame),
+))]
+pub(crate) fn push_frame(stack: &mut Stack, frame: Activation) {
+    stack.push(frame);
+}
+
+#[inline(always)]
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures if old(stack).len() == 0 {
+        out.is_none() && final(stack)@ == old(stack)@
+    } else {
+        out == Some(old(stack)@.last()) && final(stack)@ == old(stack)@.drop_last()
+    },
+))]
+pub(crate) fn pop_frame(stack: &mut Stack) -> Option<Activation> {
+    stack.pop()
+}
+
 // The continuation stays below the frames of a callee that already ran.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     ensures final(stack)@ == old(stack)@.push(continuation) + callee@,
@@ -301,7 +321,7 @@ pub(crate) fn park_activation(
     target: Option<Value>,
     args: Values,
 ) -> Result<ByteExit, Values> {
-    stack.push(continuation);
+    push_frame(stack, continuation);
     stack.append(&mut callee);
     match target {
         Some(value) => Ok(ByteExit::TailCall(value, args)),
@@ -462,7 +482,7 @@ pub(crate) fn leave_frame(
     depth: &mut usize,
     floor: usize,
 ) -> Option<Activation> {
-    let left = stack.pop();
+    let left = pop_frame(stack);
     match &left {
         Some(Activation::Pairs(row)) => repay_native(depth, floor, row.1),
         Some(Activation::Protected(_, base)) => repay_boundary(depth, floor, stack.len(), *base),

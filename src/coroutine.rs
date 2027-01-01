@@ -17,8 +17,9 @@ use crate::kernels::scoped::scoped;
 use crate::kernels::transitions::{
     Failure, Follow, State, Unwound, begin_close, begin_resume, catching_boundary, enter_pairs,
     enter_protected, enter_resume_guards, enter_resume_level, exchange, follow, kind,
-    leave_boundary, leave_frame, park_activation, park_child, protected_count, publish,
-    rebase_pairs, rejoin_unwound, resume_body_error, resume_refusal, take_child, unwind_step,
+    leave_boundary, leave_frame, park_activation, park_child, pop_frame, protected_count, publish,
+    push_frame, rebase_pairs, rejoin_unwound, resume_body_error, resume_refusal, take_child,
+    unwind_step,
 };
 
 pub(crate) enum Activation {
@@ -260,7 +261,7 @@ pub(super) struct Threads {
 
 impl Threads {
     pub(super) fn retain_closers(&mut self, slots: Vec<Slot>, detached: bool) {
-        self.unwound.push(Activation::Closers(slots, detached));
+        push_frame(&mut self.unwound, Activation::Closers(slots, detached));
     }
 
     // Copy the base count, never a partially elapsed period. A disabled
@@ -1019,7 +1020,7 @@ impl Lua {
                         self.transfer_hook("call", &mut args)?;
                     }
                     let target = self.dofile_chunk(args)?;
-                    stack.push(Activation::Forward);
+                    push_frame(stack, Activation::Forward);
                     action = ByteExit::TailCall(target, vec![]);
                     continue;
                 }
@@ -1115,7 +1116,7 @@ impl Lua {
                             self.threads.yield_depth == Some(self.depth + 1),
                         )
                     {
-                        stack.push(Activation::Forward);
+                        push_frame(stack, Activation::Forward);
                         action = ByteExit::Return(vec![Value::Bool(false), bytes(error)]);
                         continue;
                     }
@@ -1251,9 +1252,10 @@ impl Lua {
                     }
                     self.pattern_arguments("string.gsub", &mut args)?;
                     if self.standalone_substitution(&args) {
-                        stack.push(Activation::Substitution(
-                            self.substitution_frame(args, Some(mark))?,
-                        ));
+                        push_frame(
+                            stack,
+                            Activation::Substitution(self.substitution_frame(args, Some(mark))?),
+                        );
                         action = ByteExit::Return(Vec::new());
                     } else {
                         let mut values = self.substitute_inline(args, Some(mark))?;
@@ -1363,7 +1365,7 @@ impl Lua {
                         {
                             frame.inactive = self.enter_call_window(frame.owner);
                         }
-                        stack.push(Activation::Lua(Box::new(frame)));
+                        push_frame(stack, Activation::Lua(Box::new(frame)));
                     } else {
                         if redirects == 0
                             && let Some(thread) = self.flat_resume(&target, &args)
@@ -1574,7 +1576,7 @@ impl Lua {
                                     self.debug_state.pop();
                                     traced.pop();
                                 }
-                                stack.pop();
+                                pop_frame(stack);
                                 self.roots.restore(mark);
                                 self.roots.values(&values);
                                 ByteExit::Return(values)
@@ -1583,7 +1585,7 @@ impl Lua {
                         continue;
                     }
                     ReturnTo::Api => {
-                        let Some(Activation::Api(continuation)) = stack.pop() else {
+                        let Some(Activation::Api(continuation)) = pop_frame(stack) else {
                             return Err("missing API frame".into());
                         };
                         let out = self.guarded(|vm| {
@@ -1605,7 +1607,7 @@ impl Lua {
                     }
                     #[cfg(feature = "c-host")]
                     ReturnTo::HostCall => {
-                        stack.pop();
+                        pop_frame(stack);
                         values.insert(0, Value::Bool(true));
                         action = ByteExit::Return(values);
                         continue;
@@ -1697,7 +1699,7 @@ impl Lua {
                     ByteExit::TailCall(target, args)
                 }
                 Follow::Leave(mut exit) => {
-                    let Some(Activation::Lua(frame)) = stack.pop() else {
+                    let Some(Activation::Lua(frame)) = pop_frame(stack) else {
                         return Err("missing coroutine frame".into());
                     };
                     tail = matches!(exit, ByteExit::TailCall(Value::Function(_), _));

@@ -4532,9 +4532,8 @@ impl Sweeping for Lua {
                             handler.is_some(),
                             self.threads.yield_depth == Some(self.depth + 1),
                         )
-                    {
-                        stack.push(Activation::Forward);
-                        action = ByteExit::Return(vec![Value::Bool(false), bytes(error)]);
+                    {"""
+        forward_error = """                        action = ByteExit::Return(vec![Value::Bool(false), bytes(error)]);
                         continue;
                     }"""
         charge_protect = """                    if let Some(f) = &handler {
@@ -4572,7 +4571,8 @@ impl Sweeping for Lua {
             self.debug_state.drop_guard();
             repay_boundary(&mut self.native_depth, native_floor, index, base);"""
         admission_steps = (
-            protect_admission, charge_protect, full_protect, protect, handler, recover, caught_protect,
+            protect_admission, forward_error, charge_protect, full_protect, protect, handler, recover,
+            caught_protect,
         )
         if (any(rust.count(step) != 1 for step in admission_steps)
                 or [rust.index(step) for step in admission_steps]

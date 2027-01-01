@@ -1733,7 +1733,7 @@ fn move_end(stack: &mut Stack, depth: &mut usize, floor: usize, Ghost(sync): Gho
         assert(g.fresh[top] <= room(s[top], top, coroutine));
         pop_good(*depth as int, floor as int, sync, s, g, coroutine);
     }
-    stack.pop();
+    pop_frame(stack);
     Ghost(exited(g))
 }
 
@@ -1758,7 +1758,7 @@ fn move_push(stack: &mut Stack, frame: Activation, depth: usize, floor: usize, G
         assert(registered(frame) =~= Seq::<nat>::empty());
         push_good(depth as int, floor as int, sync, stack@, g, coroutine, frame, 0);
     }
-    stack.push(frame);
+    push_frame(stack, frame);
     Ghost(entered(g, 0))
 }
 
@@ -1917,6 +1917,7 @@ fn move_closer_returns(stack: &mut Stack, depth: &mut usize, floor: usize, sync:
 
 // coroutine.close or lua_close, and the end of a thread that closed itself:
 // every frame leaves and every registration runs.
+#[verifier::rlimit(30)]
 fn move_reset(stack: &mut Stack, depth: &mut usize, floor: usize, Ghost(sync): Ghost<int>,
     Ghost(g): Ghost<Log>, Ghost(coroutine): Ghost<bool>) -> (out: Ghost<Log>)
     requires good(*old(depth) as int, floor as int, sync, old(stack)@, g, coroutine),
@@ -1997,7 +1998,7 @@ fn move_parked(stack: &mut Stack, depth: &mut usize, floor: usize, Ghost(sync): 
         assert forall|i: int| 0 <= i < k.fresh.len() implies #[trigger] k.fresh[i] == 0 by {}
         push_stale(*depth as int, floor as int, sync, s, k, coroutine, frame);
     }
-    stack.push(frame);
+    push_frame(stack, frame);
     Ghost(entered(k, 0))
 }
 
@@ -2226,7 +2227,7 @@ fn any_sequence(moves: &Vec<Move>, floor: usize, method: Option<Value>, error: u
             assert(registered(frame) =~= Seq::<nat>::empty());
             push_good(depth as int, floor as int, 0, stack@, g, coroutine, frame, took as nat);
         }
-        stack.push(frame);
+        push_frame(&mut stack, frame);
         let entered_floor = enter_run(&mut depth, took);
         assert(entered_floor == floor && floor <= depth);
         proof { g = entered(g, took as nat); }

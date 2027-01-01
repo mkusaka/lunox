@@ -549,7 +549,6 @@ verus! {
 // {
 //     frame.inactive = self.enter_call_window(frame.owner);
 // }
-// stack.push(Activation::Lua(Box::new(frame)));
 // END heap_boundary_push_lua
 
 // BEGIN heap_boundary_step_lua
@@ -1085,10 +1084,6 @@ verus! {
 //         self.transfer_hook("call", &mut args)?;
 //     }
 //     let target = self.dofile_chunk(args)?;
-//     stack.push(Activation::Forward);
-//     action = ByteExit::TailCall(target, vec![]);
-//     continue;
-// }
 // END heap_hook_dofile_entry
 
 // BEGIN heap_hook_pairs_entry
@@ -1433,10 +1428,6 @@ verus! {
 //         name = call_name;
 //         ByteExit::TailCall(target, args)
 //     }
-//     Follow::Leave(mut exit) => {
-//         let Some(Activation::Lua(frame)) = stack.pop() else {
-//             return Err("missing coroutine frame".into());
-//         };
 // END heap_marker_named_step
 
 // BEGIN heap_marker_repay_recovery
