@@ -1655,6 +1655,7 @@ impl Lua {
             // The C API may re-enter Lua from a native callback.  The
             // visible debug rows then make `base_row` false, but the
             // callback still owns an independent inactive suffix.
+            #[cfg(target_os = "linux")]
             let api_frame = self.debug_state.stack.len();
             #[cfg(target_os = "linux")]
             if base_row || api_frame > 0 {
