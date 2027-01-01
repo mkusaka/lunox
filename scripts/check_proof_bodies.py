@@ -359,8 +359,8 @@ def check(module, model, name):
         if self.command_diagnostics && crate::interrupt_pending() {
             return Err("interrupted!".into());
         }
-        if let Some(n) = &mut self.budget {
-            *n = n.checked_sub(1).ok_or("execution budget exceeded")?;
+        if !charge_step(&mut self.budget) {
+            return Err("execution budget exceeded".into());
         }
         Ok(())
     }"""

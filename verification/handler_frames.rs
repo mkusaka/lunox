@@ -1187,6 +1187,10 @@ verus! {
 //         if let Some(locals) = self.debug_state.locals.last_mut() {
 //             locals.redirects = redirects;
 //             locals.tail_call = tail;
+//             #[cfg(all(feature = "c-host", target_os = "linux"))]
+//             {
+//                 locals.hook_caller_base = hook_caller_base.take();
+//             }
 //         }
 //         self.transfer_hook(if tail { "tail call" } else { "call" }, &mut args)?;
 //     } else if tail && let Some(row) = self.debug_state.stack.last_mut() {
@@ -1195,6 +1199,10 @@ verus! {
 //         if let Some(locals) = self.debug_state.locals.last_mut() {
 //             locals.redirects = redirects;
 //             locals.tail_call = true;
+//             #[cfg(all(feature = "c-host", target_os = "linux"))]
+//             {
+//                 locals.hook_caller_base = hook_caller_base.take();
+//             }
 //         }
 //     }
 // END heap_hook_lua_entry

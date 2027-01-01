@@ -2385,6 +2385,43 @@ print(coroutine.resume(co))
     }
 
     #[test]
+    fn resuming_an_instruction_hook_uses_the_already_charged_step() -> Result<()> {
+        let proto = Proto {
+            max_stack: 2,
+            code: vec![abc("LOADTRUE", 0, 0, 0)?, abc("RETURN0", 0, 0, 0)?],
+            ..Proto::default()
+        };
+        let mut frame = Frame::new(Rc::new(ByteFn::loaded(proto, Value::Nil)), vec![])?;
+        let mut vm = Lua::new();
+        vm.debug_state.hook_enabled = true;
+        // Inject the result of a yielding hook so only register VM steps
+        // contribute to the budget in this test.
+        vm.debug_state.hook_yield = true;
+        vm.set_budget(Some(0));
+
+        assert_eq!(
+            vm.step_frame_inner(&mut frame).err().as_deref(),
+            Some("execution budget exceeded")
+        );
+        assert!(vm.debug_state.hook_yield);
+        assert_eq!(frame.pc, 0);
+
+        vm.set_budget(Some(1));
+        assert!(matches!(vm.step_frame_inner(&mut frame)?, Step::HookYield));
+        assert_eq!(vm.budget, Some(0));
+        assert_eq!(frame.pc, 0);
+
+        assert_eq!(
+            vm.step_frame_inner(&mut frame).err().as_deref(),
+            Some("execution budget exceeded")
+        );
+        assert_eq!(frame.pc, 1);
+        assert_eq!(frame.read(0)?, Value::Bool(true));
+        assert!(!frame.paused_hook());
+        Ok(())
+    }
+
+    #[test]
     fn invalid_operands_and_budget() -> Result<()> {
         let mut vm = Lua::new();
         for word in [

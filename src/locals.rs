@@ -68,6 +68,8 @@ pub(super) struct Locals {
     #[cfg(all(feature = "c-host", target_os = "linux"))]
     pub(super) direct_call: Option<(usize, usize)>,
     #[cfg(all(feature = "c-host", target_os = "linux"))]
+    pub(super) hook_caller_base: Option<usize>,
+    #[cfg(all(feature = "c-host", target_os = "linux"))]
     pub(super) retired_window: Option<super::host_windows::Window>,
     #[cfg(all(feature = "c-host", target_os = "linux"))]
     pub(super) entry_window: Option<(usize, super::host_windows::Window)>,
@@ -94,6 +96,8 @@ impl Locals {
             view: _,
             #[cfg(all(feature = "c-host", target_os = "linux"))]
                 direct_call: _,
+            #[cfg(all(feature = "c-host", target_os = "linux"))]
+                hook_caller_base: _,
             // These windows contain only inactive stack values.
             #[cfg(all(feature = "c-host", target_os = "linux"))]
                 retired_window: _,
@@ -168,6 +172,8 @@ impl Locals {
             view: None,
             #[cfg(all(feature = "c-host", target_os = "linux"))]
             direct_call: None,
+            #[cfg(all(feature = "c-host", target_os = "linux"))]
+            hook_caller_base: None,
             #[cfg(all(feature = "c-host", target_os = "linux"))]
             retired_window: None,
             #[cfg(all(feature = "c-host", target_os = "linux"))]
@@ -245,6 +251,14 @@ impl Locals {
                 }
             }
         }
+    }
+
+    #[cfg(all(feature = "c-host", target_os = "linux"))]
+    pub(super) fn hidden_call_slots(&self) -> usize {
+        self.hidden_fixed.map_or(0, |fixed| {
+            let extra = self.extra.as_ref().map_or(0, |args| args.borrow().len());
+            usize::from(fixed) + extra + 1
+        })
     }
 
     // Lower bound for the part of this frame below its callee. For

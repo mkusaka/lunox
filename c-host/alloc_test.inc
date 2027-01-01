@@ -796,6 +796,73 @@ static void hook_stack_quota(void) {
     }
 }
 
+static int vararg_hook_tops[3], vararg_hook_events[3], vararg_hook_calls;
+
+static void vararg_hook_probe(lua_State *L,lua_Debug *ar) {
+    assert(vararg_hook_calls<3);
+    vararg_hook_tops[vararg_hook_calls]=lua_gettop(L);
+    vararg_hook_events[vararg_hook_calls++]=ar->event;
+}
+
+static void vararg_hook_stack_quota(void) {
+    static const struct {
+        const char *source;
+        int args, entered, calls, top[3], tail, result;
+    } cases[]={
+        {"return function(...) local a,b,c,d,e,f,g,h,i,j,k,p; p=42; "
+         "return p + (... or 0) end", 2, 0, 1, {14}, 0, 43},
+        {"local function f(x,...) local a,b,c,d,e,f,g,h,i,j,k,l; l=42; "
+         "local t=...; return l+x+t end; return function() "
+         "local a,b,c,d,e,v,g,h,i; local r=f(1,2,3); return r end",
+         0, 1, 2, {13,16}, 0, 45},
+        {"local function f(x,...t) local a,b,c,d,e,f,g,h,i,j,k,l; l=42; "
+         "return l+x+t[1] end; return function() "
+         "local a,b,c,d,e,v,g,h,i; local r=f(1,2,3); return r end",
+         0, 1, 2, {13,16}, 0, 45},
+        {"local function f(x,...) local a,b,c,d,e,f,g,h,i,j,k,l; l=42; "
+         "local t=...; return l+x+t end; return function() "
+         "local a,b,c,d,e,v,g,h,i; return f(1,2,3) end",
+         0, 1, 2, {13,16}, 1, 45},
+        {"local function f(x) local a,b,c,d,e,f,g,h,i,j,k; k=42; return k+x end; "
+         "local function g() return f(1) end; return function() "
+         "local a,b,c,d,e,v,g0,h,i; local r=g(); return r end",
+         0, 2, 3, {10,2,13}, 1, 43},
+    };
+    for (size_t i=0;i<sizeof(cases)/sizeof(*cases);i++) {
+        Ledger ledger={0};
+        lua_State *L=lua_newstate(tracked_alloc,&ledger,42);
+        assert(L);
+        lua_gc(L,LUA_GCSTOP);
+        assert(!luaL_loadstring(L,cases[i].source));
+        assert(lua_pcall(L,0,1,0)==LUA_OK);
+        lua_sethook(L,vararg_hook_probe,LUA_MASKCALL,0);
+        for (int retry=0;retry<2;retry++) {
+            lua_pushvalue(L,1);
+            for (int j=1;j<=cases[i].args;j++) lua_pushinteger(L,j);
+            vararg_hook_calls=0;
+            ledger.watch_stack=(2*LUA_MINSTACK+5)*16;
+            ledger.limit=retry ? 0 : ledger.watch_stack;
+            int status=lua_pcall(L,cases[i].args,1,0);
+            assert(lua_gettop(L)==2);
+            if (retry) {
+                assert(status==LUA_OK && lua_tointeger(L,-1)==cases[i].result);
+            } else {
+                assert(status==LUA_ERRMEM && ledger.resized>ledger.watch_stack);
+                assert(!strcmp(lua_tostring(L,-1),"not enough memory"));
+            }
+            assert(vararg_hook_calls==(retry ? cases[i].calls : cases[i].entered));
+            for (int j=0;j<vararg_hook_calls;j++) {
+                assert(vararg_hook_tops[j]==cases[i].top[j]);
+                int tail=cases[i].tail && j==cases[i].calls-1;
+                assert(vararg_hook_events[j]==(tail ? LUA_HOOKTAILCALL : LUA_HOOKCALL));
+            }
+            lua_pop(L,1);
+        }
+        lua_close(L);
+        assert(!ledger.live);
+    }
+}
+
 static void loop_quota(lua_State *L, Ledger *state) {
     assert(!lua_gettop(L));
     for (int offset=0; offset<=1; ++offset) {
@@ -11180,6 +11247,7 @@ static void alloc_test(void) {
     callback_text_quota();
     guest_reader_closure_quota();
     hook_stack_quota();
+    vararg_hook_stack_quota();
     upvalue_conversion_quota();
     upvalue_conversion_gc();
     source_quota();

@@ -81,9 +81,11 @@ and binary forms of every row must match the reference in status, visible
 slots, finalizer order, the refused request and three later collections.
 Two differences remain, and the script normalizes only those.
 
-* The parser holds its prototype, instruction and scanner storage in Rust.
-  `load(function() return nil end)` makes 12 more requests in Lua. The
-  `load-reader` and `api-reader` rows compare the distinct outcomes
+* The C text loader reserves the main prototype after its closure and
+  before requesting more input. The comparison refuses that allocation
+  and retries the load. Other prototype, instruction and scanner storage
+  still lives in Rust without equivalent client allocator requests.
+  The `load-reader` and `api-reader` rows compare the distinct outcomes
   instead of request positions.
 * `lua_gettop` in a C call hook on a Lua function counts its registers in
   Lua, including stale values. In the `api-hook` row these are two tables
@@ -302,10 +304,18 @@ and control flow through callbacks.
   of the old value in the next register remains unchanged.
   A C call hook needs `LUA_MINSTACK` spare slots above its visible Lua
   registers. A fixed-arity function reached through direct Lua calls
-  also needs the caller slots below its registers. The comparison
-  refuses growth before the initial hook or between the caller and
-  callee hooks. The call returns `LUA_ERRMEM`, and a retry enters the
-  hooks in order.
+  also needs the caller slots below its registers. Hidden varargs
+  relocate the function and fixed arguments above the original
+  arguments. Tail calls keep the position of the function they
+  replace in the caller. The comparison refuses growth before the
+  initial hook or between hooks for fixed, hidden-vararg, named-vararg
+  and tail calls. The call returns `LUA_ERRMEM`, and a retry enters the
+  hooks in order. In a 320-case comparison across arities and caller
+  prefixes, the status, hook events and visible tops matched. The
+  refused allocation size differed in 14 cases with many hidden
+  arguments. Lua requested 1040 bytes while preparing the frame.
+  Lunox requested 1056–1136 bytes while preparing the hook. A
+  720-byte limit makes both return `LUA_ERRMEM` before the hook.
   `c-host/loader_matrix.lua` runs the same client on both libraries for
   every combination of Lua, C and alternating loaders at depths 1, 2, 3
   and 16, five kinds of failure, protection at the inner loader, at the

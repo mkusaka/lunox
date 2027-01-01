@@ -8,6 +8,7 @@ use crate::kernels::border::sparse_border;
 use crate::kernels::closing::close_each;
 use crate::kernels::finalization::close_arguments;
 use crate::kernels::handler_frames::{enter_library_heap, leave_library_heap, native_call_full};
+use crate::kernels::hook_count::charge_step;
 #[cfg(all(feature = "c-host", target_os = "linux"))]
 use crate::kernels::host_stack::library_worker_limit;
 pub(crate) use crate::kernels::ordinary::{CloseDecision, CloseHandler};
@@ -1164,8 +1165,8 @@ impl Lua {
         if self.command_diagnostics && crate::interrupt_pending() {
             return Err("interrupted!".into());
         }
-        if let Some(n) = &mut self.budget {
-            *n = n.checked_sub(1).ok_or("execution budget exceeded")?;
+        if !charge_step(&mut self.budget) {
+            return Err("execution budget exceeded".into());
         }
         Ok(())
     }
@@ -1688,11 +1689,21 @@ impl Lua {
                 }
             };
             if std::mem::take(&mut tail) && self.byte_functions.contains_key(&id) {
+                #[cfg(all(feature = "c-host", target_os = "linux"))]
+                let hook_caller_base = self
+                    .debug_state
+                    .locals
+                    .last()
+                    .and_then(|locals| locals.hook_caller_base);
                 self.debug_state.pop();
                 self.debug_state.push(f.clone());
                 if let Some(locals) = self.debug_state.locals.last_mut() {
                     locals.redirects = redirects;
                     locals.tail_call = true;
+                    #[cfg(all(feature = "c-host", target_os = "linux"))]
+                    {
+                        locals.hook_caller_base = hook_caller_base;
+                    }
                 }
                 self.transfer_hook("tail call", &mut args)?;
             }

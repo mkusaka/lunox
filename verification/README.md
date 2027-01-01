@@ -3318,6 +3318,18 @@ synchronous protected call is installed and put back through `exchange`, and
 wrote to it. The remaining events (register, normal close, self-close and
 drop) are inputs of the machine without a refinement, and `any_sequence`
 below covers them on the frame stack only.
+The count-only instruction entry model in [hook_count.rs](hook_count.rs)
+composes the production budget debit and hook countdown. With the initial
+exit, host, and interrupt checks successful, a fresh entry at zero budget
+fails before the count changes. A permitted entry advances the countdown and
+uses the callback outcome when the count hook fires. Resuming an already
+charged instruction preserves both counters. A register VM test injects a
+hook yield and checks that an instruction can resume at zero budget and that
+the following instruction is charged. The model assumes an eligible
+instruction without a pending closer or concatenation. It abstracts the
+callback result and does not account for work in the callback, line events,
+the arithmetic helper, or the production call sequence as a whole.
+
 Frames project to their registrations and native charge. The machine has
 no hook or handler state. `repay_native` never takes the native depth
 below its floor. The runtime restores the entry value by assignment. The

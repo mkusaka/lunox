@@ -7,6 +7,57 @@ mod kernels;
 pub(crate) use kernels::*;
 
 verus! {
+    #[derive(PartialEq, Eq)]
+    enum Entry {
+        BudgetError,
+        HookError,
+        HookYield,
+        Dispatch,
+    }
+
+    // Count-only instruction entry after the VM's exit, host and interrupt
+    // checks succeed. This step has no pending closer or concatenation.
+    // The callback outcome abstracts the code run by a delivered hook.
+    fn count_only_entry(
+        budget: &mut Option<u64>,
+        remaining: &mut u32,
+        period: u32,
+        busy: bool,
+        resumed: bool,
+        callback: Entry,
+    ) -> (out: Entry)
+        requires callback != Entry::BudgetError,
+        ensures
+            resumed ==> out == Entry::Dispatch
+                && *final(budget) == *old(budget)
+                && *final(remaining) == *old(remaining),
+            !resumed && *old(budget) == Some(0u64) ==> out == Entry::BudgetError
+                && *final(budget) == *old(budget)
+                && *final(remaining) == *old(remaining),
+            !resumed && *old(budget) != Some(0u64) ==> (
+                *final(budget) == match *old(budget) {
+                    Some(n) => Some((n - 1) as u64),
+                    None => None,
+                }
+                && *final(remaining) == (if *old(remaining) == 0 { 0int }
+                    else if *old(remaining) == 1 { period as int }
+                    else { *old(remaining) - 1 })
+                && out == (if *old(remaining) == 1 && !busy { callback }
+                    else { Entry::Dispatch })
+            ),
+    {
+        if resumed {
+            return Entry::Dispatch;
+        }
+        if !charge_step(budget) {
+            return Entry::BudgetError;
+        }
+        if count_event(remaining, period, busy) {
+            return callback;
+        }
+        Entry::Dispatch
+    }
+
     // Mask and period stay fixed during this segment. A callback can
     // install a new period, starting a new segment at the next instruction.
     fn segment(period:u32,busy:&[bool]) -> (out:(u32,Vec<bool>))

@@ -90,34 +90,40 @@ impl Lua {
     // registers below the callee. The API base already includes the first
     // Lua function, so stop at the first non-Lua or non-CALL boundary.
     #[cfg(target_os = "linux")]
-    fn hook_call_prefix(&self) -> usize {
+    fn hook_call_prefix(&mut self) -> usize {
         let mut frames = self
             .debug_state
             .stack
             .iter()
             .zip(&self.debug_state.locals)
             .rev();
-        let Some((Function(owner), _)) = frames.next() else {
+        let Some((Function(owner), locals)) = frames.next() else {
             return 0;
         };
-        if self
-            .byte_functions
-            .get(owner)
-            .is_none_or(|f| f.proto.flags & 3 != 0)
-        {
+        if !self.byte_functions.contains_key(owner) {
             return 0;
         }
         let mut owner = *owner;
-        let mut prefix = 0;
-        for (caller, locals) in frames {
+        let mut prefix = locals.hidden_call_slots();
+        let mut caller_base = locals.hook_caller_base;
+        let mut entry_base = None;
+        for (index, (caller, locals)) in frames.enumerate() {
             let Function(caller) = caller else { break };
-            if !self.byte_functions.contains_key(caller)
-                || locals.registered_call_base(owner).is_none()
-            {
+            if !self.byte_functions.contains_key(caller) {
                 break;
             }
-            prefix += locals.caller_slots() + 1;
+            let Some(base) = caller_base.or_else(|| locals.registered_call_base(owner)) else {
+                break;
+            };
+            if index == 0 {
+                entry_base = Some(base);
+            }
+            prefix += base + locals.hidden_call_slots();
+            caller_base = locals.hook_caller_base;
             owner = *caller;
+        }
+        if let Some(locals) = self.debug_state.locals.last_mut() {
+            locals.hook_caller_base = entry_base;
         }
         prefix
     }
@@ -151,7 +157,7 @@ impl Lua {
             } else {
                 base
             };
-            let nested = if event == "call" {
+            let nested = if matches!(event, "call" | "tail call") {
                 self.hook_call_prefix()
             } else {
                 0
