@@ -429,6 +429,7 @@ impl Lua {
             #[cfg(target_os = "linux")]
             api_concat_depth: None,
             stack_bytes: Default::default(),
+            #[cfg(target_os = "linux")]
             windows: super::host_windows::Windows::default(),
             call_bases: Vec::new(),
             call_roots: Vec::new(),
