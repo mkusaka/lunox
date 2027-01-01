@@ -240,6 +240,8 @@ proof fn store_step(g: Gen, x: Ctx, code: Seq<u32>, d: Snapshot, p: Place, r: Re
         forall |i: int| 0 <= i < x.l.up.len() ==> x.l.regs.len() <= #[trigger] x.l.up@[i] < d.0.len(),
         match p { Place::Local(reg) => reg < x.l.regs.len(), _ => true },
         if k { 0 <= value < x.l.constants.len() } else { 0 <= value < x.l.regs.len() },
+        r is Field ==> write_field(x.l, r->Field_0,
+            if k { x.l.constants@[value] } else { d.0[value] }, heap(x.l, d)).is_some(),
     ensures reaches(x.l, code, d, written(x, d, r, if k { x.l.constants@[value] } else { d.0[value] }, d.3 + 1)),
 {
     let w = code[d.3];
@@ -257,13 +259,13 @@ proof fn store_step(g: Gen, x: Ctx, code: Seq<u32>, d: Snapshot, p: Place, r: Re
             _ => {},
         }
         let act = bind::decode_spec(w);
-        assert(bind::valid(&x.l, d.0, act));
         let f = written(x, d, r, v, d.3 + 1);
         if indexed_answer(x.l, d, code).is_some() {
             assert(indexed_answer(x.l, d, code) == Some(f));
             assert(world_trace(x.l, f, code, 0) == Some(f));
             assert(world_trace(x.l, d, code, 1) == Some(f));
         } else {
+            assert(bind::valid(&x.l, d.0, act));
             once(x.l, code, d);
             if r is Field { assert(f.0 =~= d.0); }
             assert(transition(&x.l, d.0, d.1, d.2, d.3, code) == f);
@@ -938,12 +940,10 @@ proof fn filled(a: Gen, mid: Gen, b: Gen, es: Seq<Expr>, base: int, count: int)
 // earlier target. Explicit upvalue stores are handled by `protect` instead.
 pub(crate) closed spec fn safe_field_write(x: Ctx, refs: Seq<Ref>, i: int, v: Value, h: Heap) -> bool {
     if let Ref::Field(at) = refs[i] {
-        if needs_field(Request::NewIndex, at, h) {
-            match write_field(x.l, at, v, h) {
-                Some(t) => forall |j: int| 0 <= j < i ==> keeps_receiver(x, #[trigger] refs[j], h.outside, t.outside),
-                None => false,
-            }
-        } else { true }
+        match write_field(x.l, at, v, h) {
+            Some(t) => forall |j: int| 0 <= j < i ==> keeps_receiver(x, #[trigger] refs[j], h.outside, t.outside),
+            None => false,
+        }
     } else { true }
 }
 
@@ -1164,6 +1164,13 @@ proof fn next_store(a: Gen, mid: Gen, b: Gen, places: Seq<Place>, srcs: Seq<int>
         let e = done(x, d, refs, srcs, i + 1, mid.code.len() as int);
         other_end(x, d, refs, srcs, i + 1, mid.code.len() as int, b.code.len() as int);
         let v = e.0[srcs[i]];
+        assert(i < refs.len());
+        let before = done(x, d, refs, srcs, i + 1, d.3);
+        assert(safe_field_write(x, refs, i, before.0[srcs[i]], heap(x.l,before))) by {
+            reveal_with_fuel(ready_writes, 1);
+        }
+        other_end(x, d, refs, srcs, i + 1, d.3, mid.code.len() as int);
+        assert(before.0 == e.0 && heap(x.l,before) == heap(x.l,e));
         let f = written(x, e, refs[i], v, b.code.len() as int);
         assert(denotes(x, e.0, places[i], refs[i]));
         assert(homed(places[i], a.top));

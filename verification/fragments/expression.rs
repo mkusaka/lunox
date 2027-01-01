@@ -138,7 +138,7 @@ pub(crate) closed spec fn text(l: Layout, bytes: Seq<u8>) -> Value {
 }
 
 pub(crate) closed spec fn field(table: Value, key: Value) -> Option<Ref> {
-    if table is Table && supported_key(key) {
+    if table is Table {
         Some(Ref::Field(Address { table: table->Table_0, key }))
     } else { None }
 }
@@ -633,7 +633,8 @@ pub(crate) closed spec fn write_field(l: Layout, at: Address, value: Value, h: H
                 Some((_, t)) => Some(t), None => None,
             }
         } else { None }
-    } else { Some(Heap { log: h.log.push(Entry::Write { at, value }), ..h }) }
+    } else if supported_key(at.key) { Some(Heap { log: h.log.push(Entry::Write { at, value }), ..h }) }
+    else { None }
 }
 
 pub(crate) closed spec fn heap(l: Layout, a: Snapshot) -> Heap {
@@ -1111,43 +1112,58 @@ pub(crate) closed spec fn index_registers(l: Layout, regs: Seq<Value>, dest: usi
     copied.update(l.regs@[dest as int] as int, v)
 }
 
+// Once an index operation selects a handler, a missing reply is not a
+// successful raw load or store.
+pub(crate) closed spec fn needs_index_reply(l:Layout, a:Snapshot, w:u32) -> bool {
+    if !(11 <= tag(w) <= 18 || tag(w) == 20) { false }
+    else {
+        let (req, base, key) = match bind::decode_spec(w) {
+            bind::Action::Load(_, base, key, _) => (Request::Index, base, key),
+            bind::Action::Store(base, key, _) => (Request::NewIndex, base, key),
+            _ => (Request::Index, bind::Source::Reg(0), bind::Source::Reg(0)),
+        };
+        let v = bind::read(&l,a.0,base);
+        v is Table && needs_field(req, Address { table:v->Table_0, key:bind::read(&l,a.0,key) }, heap(l,a))
+    }
+}
+
 pub(crate) closed spec fn indexed_answer(l: Layout, a: Snapshot, code: Seq<u32>) -> Option<Snapshot> {
     let w = code[a.3];
     if !(0 <= a.3 < code.len() && l.regs.len() <= a.0.len() && (11 <= tag(w) <= 18 || tag(w) == 20)) { None }
     else {
         let act = bind::decode_spec(w);
-        if !bind::valid(&l, a.0, act) { None } else {
-            match act {
-                bind::Action::Load(dest, base, key, copy) => {
-                    let v = bind::read(&l, a.0, base);
-                    let k = bind::read(&l, a.0, key);
-                    let at = Address { table: v->Table_0, key: k };
-                    let h = heap(l, a);
-                    if !needs_field(Request::Index, at, h) || l.regs@[dest as int] >= l.regs.len()
-                        || (copy && l.regs@[dest as int + 1] >= l.regs.len()) { None } else {
-                        match ask(Request::Index, seq![v, k], h) {
-                            Some((vs, t)) => {
-                                let regs = index_registers(l, a.0.take(l.regs.len() as int), dest, copy, v, first_result(vs));
-                                Some((regs + t.outside, t.log, t.id, a.3 + 1))
-                            },
-                            None => None,
-                        }
+        match act {
+            bind::Action::Load(dest, base, key, copy) if bind::valid(&l, a.0, act) => {
+                let v = bind::read(&l, a.0, base);
+                let k = bind::read(&l, a.0, key);
+                let at = Address { table: v->Table_0, key: k };
+                let h = heap(l, a);
+                if !needs_field(Request::Index, at, h) || l.regs@[dest as int] >= l.regs.len()
+                    || (copy && l.regs@[dest as int + 1] >= l.regs.len()) { None } else {
+                    match ask(Request::Index, seq![v, k], h) {
+                        Some((vs, t)) => {
+                            let regs = index_registers(l, a.0.take(l.regs.len() as int), dest, copy, v, first_result(vs));
+                            Some((regs + t.outside, t.log, t.id, a.3 + 1))
+                        },
+                        None => None,
                     }
-                },
-                bind::Action::Store(base, key, value) => {
-                    let v = bind::read(&l, a.0, base);
-                    let k = bind::read(&l, a.0, key);
-                    let at = Address { table: v->Table_0, key: k };
-                    let h = heap(l, a);
-                    if !needs_field(Request::NewIndex, at, h) { None } else {
-                        match write_field(l, at, bind::read(&l, a.0, value), h) {
-                            Some(t) => Some((a.0.take(l.regs.len() as int) + t.outside, t.log, t.id, a.3 + 1)),
-                            None => None,
-                        }
+                }
+            },
+            bind::Action::Store(base, key, value) if bind::readable(&l, a.0, base)
+                && bind::readable(&l, a.0, key) && bind::readable(&l, a.0, value)
+                && bind::read(&l, a.0, base) is Table => {
+                let v = bind::read(&l, a.0, base);
+                let k = bind::read(&l, a.0, key);
+                let at = Address { table: v->Table_0, key: k };
+                let h = heap(l, a);
+                if !needs_field(Request::NewIndex, at, h) { None } else {
+                    match write_field(l, at, bind::read(&l, a.0, value), h) {
+                        Some(t) => Some((a.0.take(l.regs.len() as int) + t.outside, t.log, t.id, a.3 + 1)),
+                        None => None,
                     }
-                },
-                _ => None,
-            }
+                }
+            },
+            _ => None,
         }
     }
 }
@@ -1239,7 +1255,8 @@ pub(super) open spec fn enabled_with_drain(l:Layout,a:Snapshot,code:Seq<u32>,ope
         0 <= a.3 < code.len() && l.regs.len() <= a.0.len() && a_of(code[a.3]) <= l.regs.len()
             && drain_scope(a_of(code[a.3]) as usize, a.0.take(l.regs.len() as int), heap(l,a), None).is_some()
     } else {
-    valid(&l,a.0,a.1,a.2,a.3,code) || asks(l,a,code) || math_answer(l,a,code).is_some()
+    (valid(&l,a.0,a.1,a.2,a.3,code) && !needs_index_reply(l,a,code[a.3]))
+        || asks(l,a,code) || math_answer(l,a,code).is_some()
         || concat_answer(l,a,code).is_some() || compare_answer(l,a,code).is_some()
         || indexed_answer(l,a,code).is_some() || iterator_answer(l,a,code).is_some() || open_consumer
         || (0 <= a.3 < code.len() && l.regs.len() <= a.0.len() && tag(code[a.3]) == 55
@@ -1287,7 +1304,8 @@ proof fn stay(l: Layout, code: Seq<u32>, a: Snapshot)
 }
 
 proof fn once(l: Layout, code: Seq<u32>, a: Snapshot)
-    requires valid(&l, a.0, a.1, a.2, a.3, code), indexed_answer(l, a, code).is_none(), numeric_answer(l,a,code).is_none(),
+    requires valid(&l, a.0, a.1, a.2, a.3, code), !needs_index_reply(l,a,code[a.3]),
+        indexed_answer(l, a, code).is_none(), numeric_answer(l,a,code).is_none(),
         tag(code[a.3]) == 54 ==> !close_pending(a.1, a_of(code[a.3])),
     ensures reaches(l, code, a, transition(&l, a.0, a.1, a.2, a.3, code)),
 {

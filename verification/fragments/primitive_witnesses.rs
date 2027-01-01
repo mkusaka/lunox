@@ -126,6 +126,63 @@ fn hidden_vararg_float_key() {
     }
 }
 
+fn missing_nil_key(Ghost(x): Ghost<Ctx>)
+    requires !field_handler(Request::Index, Address { table:1, key:Value::Nil },
+        Heap { outside:Seq::empty(), log:Seq::empty(), id:2 }),
+        !field_handler(Request::NewIndex, Address { table:1, key:Value::Nil },
+            Heap { outside:Seq::empty(), log:Seq::empty(), id:2 }),
+{
+    let name = "t".to_string();
+    let left = Expr::Var("t".to_string());
+    let ghost a = left;
+    let index = Expr::Index(Box::new(left), Box::new(Expr::Nil));
+    let ghost g = Scope { locals: seq![(name, 0usize)], vararg: None, fixed: 0,
+        flags: 0, table_slot: None };
+    let ghost s = Store { locals:seq![Value::Table(1)], outside:Seq::empty(), log:Seq::empty(), id:2 };
+    let ghost at = Address { table:1, key:Value::Nil };
+    proof {
+        assert(variable("t"@, g.locals, x, s) == Some(Ref::Slot(0)));
+        assert(place_of(a, g, x, s) == Some((Ref::Slot(0), s)));
+        assert(eval(a, g, x, s) == Some((Value::Table(1), s)));
+        assert(!hidden(a, g) && !pending(a, Expr::Nil, g, x));
+        assert(place_of(index, g, x, s) == Some((Ref::Field(at), s))) by { reveal(place_of); };
+        assert(raw(s.log, at) == Value::Nil);
+        assert(!needs_field(Request::Index, at, store_heap(s)));
+        assert(!needs_field(Request::NewIndex, at, store_heap(s)));
+        assert(eval(index, g, x, s) == Some((Value::Nil, s)));
+        assert(write_field(x.l, at, Value::Int(7), store_heap(s)).is_none());
+    }
+}
+
+fn unanswered_table_index()
+    requires field_handler(Request::Index, Address { table:1, key:Value::Nil },
+        Heap { outside:Seq::empty(), log:Seq::empty(), id:2 }),
+        ask(Request::Index, seq![Value::Table(1), Value::Nil],
+            Heap { outside:Seq::empty(), log:Seq::empty(), id:2 }).is_none(),
+{
+    let l = Layout { strings: Vec::new(), descriptors: Vec::new(), bodies: Vec::new(),
+        arity: Vec::new(), budget: Vec::new(), hidden: false, fixed: 0, args: Vec::new(),
+        n_token: 0, regs: vec![0usize, 1usize, 2usize], up: Vec::new(), constants: Vec::new() };
+    let ghost a: Snapshot = (seq![Value::Table(1),Value::Nil,Value::Int(7)], Seq::empty(), 2usize, 0int);
+    let ghost code = seq![0x0100_010cu32]; // GETTABLE 2 0 1
+    proof {
+        let w = code[0];
+        assert(word(0x0100_010cu32, 12, 2, 0, 1, false)) by (compute_only);
+        assert(tag(w)==12);
+        assert(bind::decode_spec(w)==bind::Action::Load(2,bind::Source::Reg(0),bind::Source::Reg(1),false));
+        assert(bind::valid(&l, a.0, bind::decode_spec(w)));
+        assert(bind::read(&l,a.0,bind::Source::Reg(0))==Value::Table(1));
+        assert(bind::read(&l,a.0,bind::Source::Reg(1))==Value::Nil);
+        let h = Heap { outside:Seq::empty(), log:Seq::empty(), id:2 };
+        assert(a.0.skip(l.regs.len() as int) =~= h.outside);
+        assert(heap(l,a)==h);
+        assert(needs_field(Request::Index, Address { table:1,key:Value::Nil }, h));
+        assert(needs_index_reply(l,a,w));
+        assert(indexed_answer(l,a,code).is_none());
+        assert(world_trace(l,a,code,1).is_none());
+    }
+}
+
 fn float_concat()
     requires strings::formatted_float(Value::FloatBits(0x3ff8_0000_0000_0000u64))
         == seq![49u8, 46u8, 53u8], // Native formatting of 1.5.

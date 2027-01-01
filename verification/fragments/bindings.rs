@@ -253,7 +253,7 @@ spec fn valid(l:&Layout, cells:Seq<Value>, action:Action) -> bool {
         Action::Copy(a,b,_) => readable(l,cells,Source::Reg(a)) && readable(l,cells,Source::Up(b)),
         Action::Load(a,base,key,copy) =>
             readable(l,cells,base) && read(l,cells,base) is Table
-            && readable(l,cells,key) && supported_key(read(l,cells,key))
+            && readable(l,cells,key)
             && readable(l,cells,Source::Reg(a))
             && (!copy || (a < usize::MAX && readable(l,cells,Source::Reg((a+1) as usize)))),
         Action::Store(base,key,value) =>
