@@ -1017,7 +1017,6 @@ impl Lua {
             {
                 return self.base_argument(name, args, 1, Some("table"));
             }
-            #[cfg(all(feature = "c-host", target_os = "linux"))]
             let argc = args.len();
             let mut row = SequenceRow::new(self, args);
             let len = self.sequence_row_length(&mut row)?;
@@ -1032,9 +1031,22 @@ impl Lua {
                     return self.base_integer_error(name, row.snapshot(self), index, &reason);
                 }
             };
-            // Both endpoints are included. A result list cannot occupy the
-            // entire Lua stack, even if the caller discards every result.
-            if start <= end && start.abs_diff(end) >= 1_000_000 - 1 {
+            if start > end {
+                return Ok(Vec::new());
+            }
+            // Both endpoints are included. Check the shared stack before
+            // reading any elements, even if the caller discards every result.
+            let count = usize::try_from(start.abs_diff(end))
+                .unwrap_or(usize::MAX)
+                .saturating_add(1);
+            let fits = self.native_results_fit(argc, count);
+            #[cfg(all(feature = "c-host", target_os = "linux"))]
+            let fits = if self.peer.is_some() {
+                count < 1_000_000 && self.host_result_space(argc, count)?
+            } else {
+                fits
+            };
+            if !fits {
                 let message = "too many results to unpack";
                 #[cfg(all(feature = "c-host", target_os = "linux"))]
                 if self.peer.is_some() {
@@ -1042,17 +1054,6 @@ impl Lua {
                         .host_located_error(row.snapshot(self), message.as_bytes().to_vec());
                 }
                 return Err(self.caller_location(message.into()));
-            }
-            if start > end {
-                return Ok(Vec::new());
-            }
-            let count = start.abs_diff(end) as usize + 1;
-            #[cfg(all(feature = "c-host", target_os = "linux"))]
-            if self.peer.is_some() && !self.host_result_space(argc, count)? {
-                return self.host_located_error(
-                    row.snapshot(self),
-                    b"too many results to unpack".to_vec(),
-                );
             }
             let mut chain = [0; 8];
             if let Value::Table(id) = row.get(self, 0)

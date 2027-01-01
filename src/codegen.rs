@@ -328,7 +328,7 @@ impl Generator<'_> {
             },
         )?;
         self.children.push(Origin::source(info, lowered.children));
-        self.install_child(lowered.proto, dest)
+        self.install_child(lowered.proto, dest, info.last)
     }
 
     fn child_proto(

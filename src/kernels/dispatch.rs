@@ -38,7 +38,7 @@ macro_rules! dispatch_word {
                 }
             }
             Opcode::Varargprep => vararg_prep($vm, $r)?,
-            Opcode::Vararg => vararg($vm, $r, $ins)?,
+            Opcode::Vararg => $vm.checked_vararg($r, $ins)?,
             _ => {
                 if let Some($step) = execute($vm, $r, $name, $ins)? {
                     $leave

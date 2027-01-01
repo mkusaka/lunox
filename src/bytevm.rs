@@ -32,6 +32,7 @@ pub(crate) use crate::kernels::pending::CloseAction;
 use crate::kernels::pending::{advance_close, commit_return, pending_count};
 use crate::kernels::register::primitive_integer;
 use crate::kernels::stack::{self, Spill, clear_from};
+use crate::kernels::stack_limit::{ERROR_STACK, MAX_STACK, stack_fits};
 use crate::kernels::upvalues::bind_slots;
 use crate::kernels::writer::blame_register;
 use crate::opcode::{Instruction, Opcode};
@@ -188,6 +189,9 @@ pub(crate) struct Frame {
     #[cfg(all(feature = "c-host", target_os = "linux"))]
     pub(super) inactive: Option<super::host_windows::Window>,
     pub(crate) pc: usize,
+    // Physical Lua stack coordinates, even though Lunox owns registers per frame.
+    function_slot: u32,
+    register_base: u32,
     top: Option<usize>,
     // Values past maxstacksize cannot be operands of a regular instruction.
     // Plain scalars here need neither a GC root nor a separately shared slot.
@@ -437,7 +441,12 @@ impl Frame {
         Some((self.function.clone(), self.pc.checked_sub(1)?))
     }
 
+    #[cfg(any(test, kani))]
     pub(super) fn new(function: Rc<ByteFn>, args: Values) -> Result<Self> {
+        Self::new_at(function, args, (0, 1))
+    }
+
+    pub(super) fn new_at(function: Rc<ByteFn>, args: Values, slots: (u32, u32)) -> Result<Self> {
         let fixed = usize::from(function.proto.num_params);
         let size = usize::from(function.proto.max_stack);
         if fixed > size {
@@ -465,6 +474,8 @@ impl Frame {
             #[cfg(all(feature = "c-host", target_os = "linux"))]
             inactive: None,
             pc: 0,
+            function_slot: slots.0,
+            register_base: slots.1,
             top: None,
             spill: Spill::default(),
             spill_extent: 0,
@@ -531,6 +542,8 @@ impl Frame {
             #[cfg(all(feature = "c-host", target_os = "linux"))]
                 inactive: _,
             pc: _,
+            function_slot: _,
+            register_base: _,
             top: _,
             // Scalars only.
             spill: _,
@@ -685,8 +698,12 @@ impl Frame {
         self.closers.pop_from(0).map(|cell| cell.borrow().clone())
     }
 
-    pub(super) fn close<T>(self, vm: &mut Lua, outcome: Result<T>) -> Result<T> {
-        let result = vm.unwind(self.closers.values, outcome);
+    pub(super) fn close<T>(&mut self, vm: &mut Lua, outcome: Result<T>) -> Result<T> {
+        let result = if self.closers.values.is_empty() {
+            outcome
+        } else {
+            vm.unwind(std::mem::take(&mut self.closers.values), outcome)
+        };
         if let Some(mark) = self.mark {
             vm.roots.restore(mark);
         }
@@ -718,6 +735,33 @@ impl Frame {
 
     pub(crate) fn size(&self) -> usize {
         usize::from(self.function.proto.max_stack)
+    }
+
+    #[inline]
+    pub(super) fn function_slot(&self) -> usize {
+        self.function_slot as usize
+    }
+
+    #[inline]
+    pub(crate) fn register_base(&self) -> usize {
+        self.register_base as usize
+    }
+
+    #[inline]
+    pub(super) fn call_slot(&self) -> usize {
+        self.register_base()
+            + match self.suspension.waiting {
+                Some(Destination::Results(a, _)) => a,
+                _ => self.size(),
+            }
+    }
+
+    pub(super) fn tail_slot(&self, target: &Value) -> usize {
+        if matches!(target, Value::Native(_)) {
+            self.register_base() + Instruction(self.function.proto.code[self.pc - 1]).a()
+        } else {
+            self.function_slot()
+        }
     }
 
     fn reg(&self, n: usize) -> Result<&Slot> {
@@ -971,6 +1015,12 @@ impl Lua {
     }
 
     pub(super) fn run_register_main(&mut self, function: ByteFn, args: Values) -> Result<Values> {
+        let previous_slot = self.debug_state.stack_func;
+        let had_trace = self.debug_state.failed.is_some();
+        if self.command_diagnostics {
+            // Standalone Lua calls the chunk above pmain's arguments and message handler.
+            self.debug_state.stack_func = 5;
+        }
         let function = Rc::new(function);
         let main = self.alloc_function();
         self.byte_functions.insert(main, function.clone());
@@ -981,11 +1031,138 @@ impl Lua {
                 ByteExit::Return(values) => Ok(values),
                 ByteExit::TailCall(target, args) => self.call(target, args),
             });
-        let result = result.map_err(|err| self.command_error(err));
+        let result = result.map_err(|err| {
+            let error = self.command_error(err);
+            if self.command_diagnostics && super::coroutine::is_stack_overflow(&error) {
+                let previous = self
+                    .debug_state
+                    .failed_at
+                    .replace(self.debug_state.stack.len());
+                let trace = self.traceback(&[super::bytes(&error), Value::Int(0)]);
+                self.debug_state.failed_at = previous;
+                if let Ok(Value::Bytes(trace)) = trace {
+                    return String::from_utf8_lossy(&trace).into_owned();
+                }
+            }
+            error
+        });
+        if !had_trace {
+            self.debug_state.failed = None;
+        }
+        self.debug_state.stack_func = previous_slot;
+        self.debug_state.stack_error_top = None;
         self.debug_state.pop();
         self.collect_after_chunk(result.as_deref().unwrap_or_default());
         self.check_exit()?;
         result
+    }
+
+    #[inline]
+    pub(super) fn lua_stack_limit(&self) -> usize {
+        if self.threads.overflow_handler == Some(self.threads.current) {
+            // luaD_checkstack also grows at equality. The emergency stack
+            // cannot grow again, so its last slot is not admissible.
+            ERROR_STACK - 1
+        } else {
+            MAX_STACK
+        }
+    }
+
+    // luaD_precall reserves maxstacksize at the argument top. Hidden varargs
+    // copy the function and fixed parameters above the entire original span.
+    #[inline]
+    pub(super) fn check_call_stack(&mut self, f: &ByteFn, nargs: usize) -> Result<(u32, u32)> {
+        let function = self.debug_state.stack_func.max(1);
+        let width = usize::from(f.proto.max_stack);
+        let hidden = f.proto.flags & 1 != 0;
+        let arg_top = function.saturating_add(nargs).saturating_add(1);
+        let register_base = if hidden {
+            function
+                .saturating_add(nargs.max(usize::from(f.proto.num_params)))
+                .saturating_add(2)
+        } else {
+            function + 1
+        };
+        let top = if hidden { register_base } else { arg_top };
+        if !stack_fits(top, width, MAX_STACK) {
+            self.check_stack_reserve(top, width, usize::from(hidden))?;
+        }
+        Ok((function as u32, register_base as u32))
+    }
+
+    #[inline]
+    fn native_argument_top(&self, nargs: usize) -> usize {
+        self.debug_state
+            .stack_func
+            .max(1)
+            .saturating_add(nargs)
+            .saturating_add(1)
+    }
+
+    pub(super) fn native_results_fit(&self, nargs: usize, results: usize) -> bool {
+        stack_fits(
+            self.native_argument_top(nargs),
+            results,
+            self.lua_stack_limit(),
+        )
+    }
+
+    #[inline]
+    pub(super) fn check_native_stack(&mut self, nargs: usize) -> Result<()> {
+        let top = self.native_argument_top(nargs);
+        // luaD_precallC guarantees LUA_MINSTACK slots beyond the argument top.
+        if !stack_fits(top, 20, MAX_STACK) {
+            self.check_stack_reserve(top, 20, 0)?;
+        }
+        Ok(())
+    }
+
+    #[cold]
+    fn check_stack_reserve(&mut self, top: usize, needed: usize, relocation: usize) -> Result<()> {
+        if stack_fits(top, needed, self.lua_stack_limit()) {
+            Ok(())
+        } else {
+            Err(self.stack_limit_error(top - relocation))
+        }
+    }
+
+    #[cold]
+    pub(super) fn stack_limit_error(&mut self, top: usize) -> String {
+        if self.threads.overflow_handler == Some(self.threads.current) {
+            "error in error handling".into()
+        } else {
+            self.debug_state.stack_error_top = Some(top);
+            if self.command_reader() && self.debug_state.failed.is_none() {
+                self.debug_state.failed = Some(Vec::new());
+            }
+            super::coroutine::STACK_OVERFLOW.into()
+        }
+    }
+
+    #[inline]
+    fn checked_vararg(&mut self, frame: &mut Frame, ins: Instruction) -> Result<()> {
+        if ins.c() != 0 {
+            return vararg(self, frame, ins);
+        }
+        let base = frame.register_base();
+        if ins.k() {
+            // The named-vararg adapter uses the current register base to
+            // check space before allocating its open results.
+            let caller = std::mem::replace(&mut self.debug_state.stack_func, base);
+            let result = vararg(self, frame, ins);
+            self.debug_state.stack_func = caller;
+            return result;
+        }
+        let count = with_extra(frame.varargs.as_ref(), |args| args.len());
+        if !stack_fits(base + frame.size(), count, self.lua_stack_limit()) {
+            let error = self.stack_limit_error(base + frame.size());
+            return Err(if super::coroutine::is_stack_overflow(&error) {
+                self.instruction_error(frame, error)
+            } else {
+                error
+            });
+        }
+        vararg(self, frame, ins)
     }
 
     pub(super) fn run_proto(
@@ -994,7 +1171,14 @@ impl Lua {
         args: Values,
         owner: Option<usize>,
     ) -> Result<ByteExit> {
-        let mut frame = Frame::new(f, args)?;
+        let slots = self.check_call_stack(&f, args.len()).map_err(|err| {
+            if super::coroutine::is_stack_overflow(&err) {
+                self.caller_location(err)
+            } else {
+                err
+            }
+        })?;
+        let mut frame = Frame::new_at(f, args, slots)?;
         frame.owner = owner;
         #[cfg(all(feature = "c-host", target_os = "linux"))]
         {
@@ -1046,10 +1230,14 @@ impl Lua {
         args: Values,
         name: Option<(&'static str, &'static str)>,
     ) -> Result<Values> {
-        if name.is_some() || !frame.release_arguments(self, &callee, &args) {
-            return self.invoke_named(callee, args, name);
-        }
-        self.invoke_transferred(callee, args)
+        let previous = std::mem::replace(&mut self.debug_state.stack_func, frame.call_slot());
+        let result = if name.is_some() || !frame.release_arguments(self, &callee, &args) {
+            self.invoke_named(callee, args, name)
+        } else {
+            self.invoke_transferred(callee, args)
+        };
+        self.debug_state.stack_func = previous;
+        result
     }
 
     pub(super) fn invoke_transferred(&mut self, callee: Value, args: Values) -> Result<Values> {
@@ -1091,7 +1279,12 @@ impl Lua {
                     frame.accept(values)?
                 }
                 Step::HookYield => return Err("attempt to yield across a C-call boundary".into()),
-                Step::End(exit) => return Ok(exit),
+                Step::End(exit) => {
+                    if let ByteExit::TailCall(target, _) = &exit {
+                        self.debug_state.stack_func = frame.tail_slot(target);
+                    }
+                    return Ok(exit);
+                }
             }
         }
     }
@@ -1383,7 +1576,7 @@ impl Lua {
             let extra = r.varargs.as_ref();
             locals.registers(&r.function, r.pc - 1, &r.regs, extra, r.regs.len());
         }
-        self.line_hook(&r.function, r.pc - 1)?;
+        self.frame_line_hook(r, r.pc - 1)?;
         Ok(std::mem::take(&mut self.debug_state.hook_yield))
     }
 
@@ -1559,6 +1752,15 @@ impl Lua {
         self.register_error(r, a, err)
     }
 
+    #[inline]
+    fn frame_line_hook(&mut self, frame: &Frame, pc: usize) -> Result<()> {
+        let top = frame.register_base() + frame.size();
+        let caller = std::mem::replace(&mut self.debug_state.stack_func, top);
+        let result = self.line_hook(&frame.function, pc);
+        self.debug_state.stack_func = caller;
+        result
+    }
+
     fn step_frame_inner(&mut self, r: &mut Frame) -> Result<Step> {
         r.refresh(self);
         let f = r.function.clone();
@@ -1637,7 +1839,7 @@ impl Lua {
             if std::mem::take(&mut skip_hook) {
                 // Already counted and inspected before the hook suspended.
             } else if self.debug_state.hook_enabled {
-                self.line_hook(&f, r.pc)?;
+                self.frame_line_hook(r, r.pc)?;
                 if std::mem::take(&mut self.debug_state.hook_yield) {
                     return Ok(r.suspension.pause_hook(Pause::Instruction));
                 }

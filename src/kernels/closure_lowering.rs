@@ -27,12 +27,19 @@ impl Generator<'_> {
     #[cfg_attr(verus_keep_ghost, verus_spec(out =>
         requires sane(old(self)@),
         ensures final(self).proto.protos@ == old(self).proto.protos@.push(child),
+            final(self).line == old(self).line,
             out.is_ok() ==> installs_child(old(self)@,final(self)@,dest as int,old(self).proto.protos.len() as int),
     ))]
-    pub(crate) fn install_child(&mut self, child: Proto, dest: usize) -> Result<()> {
+    pub(crate) fn install_child(&mut self, child: Proto, dest: usize, end_line: u32) -> Result<()> {
         let index = self.proto.protos.len();
         self.proto.protos.push(child);
-        self.emit_bx(Op::Closure, dest, index)
+        // Only CLOSURE belongs to the closing token; a named assignment
+        // after it can still fail on the declaration line.
+        let outer_line = self.current_line();
+        self.move_to_line(end_line);
+        let result = self.emit_bx(Op::Closure, dest, index);
+        self.leave_line(outer_line);
+        result
     }
 
     #[cfg_attr(verus_keep_ghost, verus_spec(

@@ -2392,7 +2392,7 @@ fn follow_step(stack: &mut Stack, depth: &mut usize, floor: usize, sync: &mut us
     match next {
         Follow::Park(values) => yield_again(stack, depth, floor, values, Ghost(*sync as int), h, Ghost(coroutine)),
         Follow::InvalidCharge => { assert(false); h },
-        Follow::Raise(_) | Follow::Overflow(_) => raise(stack, depth, floor, sync, method, Value::Token(error),
+        Follow::Raise(_) | Follow::Overflow(..) => raise(stack, depth, floor, sync, method, Value::Token(error),
             String::new(), coroutine, h, Ghost(0nat)),
         Follow::Enter(action, _) => {
             assert(action is TailCall);

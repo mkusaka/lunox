@@ -1211,6 +1211,13 @@ impl Lua {
     fn instruction_error(&self, r: &Frame, err: Error) -> (out: Error)
         ensures out == blamed(Blame::Instruction, err, r.pc),
     { Error { blame: Blame::Instruction, cause: err.cause, pc: r.pc } }
+    // Decode/dispatch here starts after value-stack admission. The runtime's
+    // wrapper uses stack_limit.rs before entering this same operand kernel.
+    fn checked_vararg(&mut self, r: &mut Frame, ins: Instruction) -> (out: Result<()>)
+        requires ins_ok(ins),
+        ensures vararg_post(*old(self), *final(self), *old(r), *final(r), ins, out),
+            out is Ok ==> kept(*old(r), *final(r)),
+    { vararg(self, r, ins) }
     fn hook_vararg(&mut self) -> (out: Option<Value>)
         ensures out == old(self).from_hook, *final(self) == (Lua { from_hook: final(self).from_hook, ..*old(self) }),
     { self.from_hook.take() }
@@ -2012,7 +2019,8 @@ spec fn routed(step: Result<Option<Step>>, action: Option<Follow<Error>>,
             if name is Some && was_charged {
                 action == Some(Follow::InvalidCharge) && depth == old_depth && charged
             } else if name is Some && refusal is Some {
-                action == Some(Follow::Overflow(refusal->0)) && depth == old_depth && charged == was_charged
+                action == Some(Follow::Overflow(refusal->0, args@.len() as usize))
+                    && depth == old_depth && charged == was_charged
             } else {
                 &&& action == Some(Follow::Enter(ByteExit::TailCall(target, args), name))
                 &&& depth == old_depth + if name is Some { 1int } else { 0int }
