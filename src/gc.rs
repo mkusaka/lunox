@@ -2495,6 +2495,20 @@ mod tests {
         }
     }
 
+    // A failed thread keeps its close list in `unwound` until its resume
+    // drains it. No guest path is known to mark in between.
+    #[test]
+    fn a_mark_reads_the_frames_a_failed_thread_still_holds() {
+        let mut vm = Lua::new();
+        vm.collect_live();
+        let id = vm.alloc();
+        let value = Value::Table(id);
+        vm.threads
+            .retain_closers(vec![super::Slot::new(value.into())]);
+        vm.mark_live(true);
+        assert!(!vm.collector.work.contains(&Object::Table(id)));
+    }
+
     #[test]
     fn allocation_between_sweep_steps_never_reuses_pending_slots() {
         let mut vm = Lua::new();
