@@ -489,6 +489,9 @@ verus! {
 
 // BEGIN failed_call_register_label
 // pub(crate) fn register_error(&mut self, r: &Frame, reg: usize, err: String) -> String {
+//     if !self.index_error_names_operand(r, &err, || r.read(reg)) {
+//         return self.instruction_error(r, err);
+//     }
 //     let prefix = self.instruction_prefix(r);
 //     let label = super::symbols::register(&r.function.proto, r.pc - 1, reg);
 //     self.operand_error(prefix, err, label)

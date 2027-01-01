@@ -194,6 +194,17 @@ Lua prints `loop:1: control structure too long near 'end'`; Lunox prints
 `bytecode index out of range`. `numeric_loop` in `src/kernels/statement.rs`
 propagates the failed 17-bit encoding without the parser location.
 
+Two diagnostic differences to reproduce in the lowering lane:
+
+- `debug.getinfo(assert(load("return function(a, ...)\n\nreturn a end")), "L").activelines[1]`
+  is nil in Lua and true in Lunox. Both have line 3; `luac -l` shows
+  `CLOSURE` at line 3 in Lua and line 1 in Lunox.
+- `print(pcall(assert(load("local q = ''; return (false or q)()", "=name"))))`
+  reports `name:1: attempt to call a string value` in both, but only
+  Lua appends ` (local 'q')`. Lua folds the left operand away, leaving
+  an unconditional `MOVE` from `q`. Lunox emits a `TEST` and jump past
+  that move, so symbolic lookup cannot attribute the conditional write.
+
 When a Lua comparator fails with a runtime error inside `table.sort`, the
 traceback seen by an `xpcall` handler has one extra entry without a line
 number. `luaL_dofile` on an absolute path reports errors with the file name
@@ -471,6 +482,20 @@ When comparing limits, account for VM-specific frame sizes.
 `local function f(n) if n > 0 then f(n - 1) end end; f(8000); print(42)`
 prints `42` in Lua but fails with `coroutine stack overflow` in Lunox's
 heap dispatcher (`FRAME_LIMIT = 4096`); reported to the coroutine lane.
+Lua also charges both argument ranges in
+`(function(...) print(select('#', ...)) end)(table.unpack({}, 1, 520000))`:
+Lua raises `stack overflow`, while Lunox prints `520000`.
+A second oversized expansion in the error handler differs as well:
+
+```lua
+local f = assert(load("return function(...a) a.n=1000001; return ... end", "=stack"))()
+print(xpcall(f, f))
+```
+
+Lua prints `false` and `stack:1: stack overflow`; Lunox prints `false`
+and `error in error handling`. The heap dispatcher uses different
+stack/reserve accounting, including while a protected handler runs.
+
 `table.unpack` caps the result count at one million and allocation may
 fail earlier. The C limit also depends on available stack slots. With
 explicit indices, both evaluate the sequence length first, including

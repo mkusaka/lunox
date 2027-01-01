@@ -154,6 +154,10 @@ union of the baseline and the separately profiled fixture comparisons.
 | `lobject.c` | 225/259 → 234/259 | 147/193 → 167/193 | C API, locale, assertion, allocation and size limits | Existing local `strtod` differences confirmed |
 | `ltable.c` | 453/470 → 466/470 | 294/314 → 307/314 | Table size limits, allocation failure and resize invariant | None |
 | `lfunc.c` | 152/159 → 159/159 | 60/69 → 65/69 | Fixed buffers and live-stack/color invariants | Close diagnostics fixed; deep frame cap reported |
+| `ltm.c` | 161/162 → 162/162 | 89/97 → 97/97 | None in this graph | None |
+| `ldebug.c` | 372/417 → 411/417 | 244/296 → 290/296 | Allocation failure and yielding C hooks | Tail name fixed; two lowering diagnostics reported |
+| `lvm.c` | 860/916 → 907/916 | 735/1011 → 992/1011 | C comparison API, allocation/size limits and opcode invariants | Operand attribution after index redirects fixed |
+| `ldo.c` | 428/459 → 437/459 | 170/210 → 186/210 | C callbacks, allocator failures and stack reserve | Two stack-limit reproductions reported |
 
 `llex-coverage.lua` compares the EOF errors inside `load` in both source
 and binary runs. `load('return "' .. string.char(92), '=lexer')` reported
@@ -286,6 +290,78 @@ frames keep the delta test below Lunox's separate frame cap (see
 - 132: the checked value is in a live stack slot; `luaG_findlocal`
   supplies its declared name or `'(temporary)'`, not null.
 - 276, 286: `PF_FIXED` comes only from C API mode `B`.
+
+`ltm-coverage.lua` compares custom, non-string and absent userdata names,
+false and truthy order results, and virtual vararg string keys. Repeated
+materialization under incremental GC reaches the vararg allocation check.
+
+`ldebug-coverage.lua` compares debug information for active, inactive,
+stripped and C functions, metamethod and hook attribution, and symbolic
+names including constants beyond `LOADK`'s index limit. Disabling hooks
+within a long count callback exercises the out-of-range old-PC repair.
+The remaining counters are formatter allocation failure (862) and hook
+resumption (917, 952–954, 971–975): Lua hooks run by `debug.sethook`
+cannot yield over the library's `lua_call`; yielding requires a C hook.
+
+The runtime `call_name_requested` contract in `debug_indices.rs` verifies
+that a located frame can be attributed only if `n` was requested and it
+was not entered by tail call. It takes frame flags as inputs, not a proof
+of how the VM sets them. Reversing its tail-call test makes Verus reject
+the postcondition. The two lowering reproductions are in
+[porting.md](porting.md).
+
+`lvm-coverage.lua` compares arithmetic and order combinations, NUL-delimited
+string order, userdata and table equality, for limits, fast and slow table
+paths, and resumption of concatenation and scope close. The `lvm.c` row
+also includes the wide constant under a count hook in `ldebug-coverage.lua`.
+The remaining VM counters:
+
+- 525–526, 577–580: `lua_compare` is the sole caller of out-of-line
+  `luaV_lessequal`; the VM handles two integers before calling `LEnum`.
+- 700: the first operand already passed the string-or-number test, so
+  `tostring` cannot return false.
+- 711–713: total string size approaching `MAX_SIZE`, outside the test
+  allocation budget.
+- 853: the installed closure is new and no regular collection runs
+  during upvalue binding; only emergency allocation recovery can run.
+- 1451, 1455, 1459, 1464, 1468, 1472, 1477: the arithmetic `K` opcode
+  has a numeric constant by construction. Its register operand may be
+  nonnumeric; the fixture covers that fallback.
+- 1970–1972: `EXTRAARG` is consumed by its preceding opcode and may not
+  be dispatched as an instruction; the standalone arm asserts.
+
+With `a = setmetatable({}, {__index = false})`, `a[1]` used to append
+`(local 'a')` to the error about a boolean. The analogous assignment via
+`__newindex` and accesses through upvalues had the same issue. The shared
+error path now names only the failing original operand. The runtime
+kernel `name_index_operand` proves the decision given a terminal index
+type error and a redirect flag: no guest handler has executed when this
+error is returned, so a handler on the original receiver implies a
+redirect. It does not prove the chain implementation. Reversing the
+redirect test makes Verus reject its postcondition.
+
+`ldo-coverage.lua` compares dead-thread results, mode rejection, protected
+continuation with many results, a native return hook after buffer close,
+and stack growth and reserve behavior. The row includes the callback
+that disables hooks in `ldebug-coverage.lua`. Remaining counters:
+
+- 113–114, 231, 233, 342–345: allocator refusal in error construction,
+  call-info reservation or stack reallocation.
+- 126, 131–144, 151: panic or base-level throw without a protected entry;
+  script execution and script-created coroutines have a protected entry.
+- 368–369, 424: stack-error reserve gates. A second raising growth inside
+  the message handler diverges (see [porting.md](porting.md)); collection
+  with live use above `MAXSTACK` needs that extra reserve still occupied.
+- 763: reentry with `EXTRA_STACK` already consumed before `ccall`;
+  the ordinary `__call` growth cases hit `checkstackp` at 700 and 743.
+  The unguarded C callback entry is outside this lane's comparisons.
+- 841–843, 927–933, 936–938, 980, 1023, 1029–1035: native closers
+  yielding on return, yielding C hooks, `lua_yieldk` with a continuation,
+  or `lua_resume` with null `from`. Lua's `coroutine.resume` passes its
+  caller and `coroutine.yield` passes no continuation.
+- 1136, 1139, 1142: Lua's loader enters a reserved C frame, anchors the
+  table before reading, and starts with an empty `ZIO`; fixed mode `B`
+  requires the C API.
 
 ## Full baseline
 

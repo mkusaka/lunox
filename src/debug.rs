@@ -1,6 +1,6 @@
 //! Call/return hooks and inspection of active Lua functions.
 use super::{Key, Lua, Result, Slot, Value, Values, at, bytes, render};
-use crate::kernels::debug_indices::upvalue_replacement;
+use crate::kernels::debug_indices::{call_name_requested, upvalue_replacement};
 pub(super) use crate::kernels::frame_lookup::frame_index;
 use crate::kernels::hook_count::{
     count_event, end_hook, hook_flags, hook_top, take_named, transfer_status,
@@ -1358,7 +1358,12 @@ impl Lua {
                     return Ok(Value::Nil);
                 };
                 let f = &state.stack[index];
-                if opts.contains(&b'n')
+                if let Some(locals) = state.locals.iter().rev().nth(level as usize) {
+                    extraargs = i64::from(locals.redirects);
+                    tail_call = locals.tail_call;
+                    transfer = locals.transfer;
+                }
+                if call_name_requested(opts.contains(&b'n'), tail_call)
                     && let Some((label, kind)) = self.inspected_name(state, index)
                 {
                     let text = std::rc::Rc::new(label.to_vec());
@@ -1371,11 +1376,6 @@ impl Lua {
                     }
                     name = Value::Bytes(text);
                     namewhat = kind;
-                }
-                if let Some(locals) = state.locals.iter().rev().nth(level as usize) {
-                    extraargs = i64::from(locals.redirects);
-                    tail_call = locals.tail_call;
-                    transfer = locals.transfer;
                 }
                 currentline = state
                     .sites
