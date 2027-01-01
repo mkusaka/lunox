@@ -3004,6 +3004,31 @@ mod tests {
         Ok(())
     }
 
+    // The registry also holds the main thread, so it is replaced to leave
+    // the lane as the only way to its slots.
+    #[test]
+    fn the_main_threads_api_slots_keep_their_object_without_the_registry()
+    -> super::super::Result<()> {
+        let mut lua = Lua::new();
+        lua.enable_test_api()?;
+        lua.run(
+            br#"
+            W=setmetatable({},{__mode="v"})
+            local function plant()
+                local o={} W[1]=o T.testC("xmove 0 2 1",(coroutine.running()),o)
+            end
+            plant()
+        "#,
+        )?;
+        let empty = lua.alloc();
+        (lua.registry, lua.modules) = (empty, [empty; 3]);
+        lua.collect_live();
+        lua.run(b"collectgarbage() assert(W[1]~=nil,'main thread slot lost')")?;
+        lua.run(b"T.testC('xmove 2 0 1',(coroutine.running())) collectgarbage() collectgarbage()")?;
+        lua.run(b"assert(W[1]==nil,'main thread slot kept')")?;
+        Ok(())
+    }
+
     #[test]
     fn large_free_lists_keep_only_unreachable_slots_and_preserve_reuse_order() {
         let mut lua = Lua::new();
