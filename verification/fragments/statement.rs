@@ -4015,16 +4015,13 @@ pub(super) proof fn renamed_fields(a:Gen,b:Gen,locals:Seq<(String,usize)>)
 }
 
 // Ending the locals from top on keeps the bindings the statement found.
-proof fn same_prefix(outer: Seq<(String, usize)>, before: Seq<(String, usize)>, named: Seq<(String, usize)>, top: int)
+proof fn same_prefix(outer: Seq<(String, usize)>, before: Seq<(String, usize)>, named: Seq<(String, usize)>, top: usize)
     requires
-        prefix(outer, before), before.len() == named.len(),
+        prefix(outer, before), local_names_kept(before,named,top),
         forall |i: int| 0 <= i < outer.len() ==> #[trigger] outer[i].1 < top,
-        forall |i: int| 0 <= i < named.len() ==> {
-            &&& #[trigger] named[i].1 == before[i].1
-            &&& before[i].1 < top ==> named[i] == before[i]
-        },
     ensures named.take(outer.len() as int) =~= outer,
 {
+    reveal(local_names_kept);
     assert forall |i: int| 0 <= i < outer.len() implies #[trigger] named[i] == outer[i] by {
         assert(before[i] == outer[i]);
         assert(outer[i].1 < top);
