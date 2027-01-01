@@ -319,12 +319,24 @@ work found is larger than its row.
 | Compiler refinement | Source has one execution path, the register VM. Most lowering rules have tests or partial models only | One stated theorem per lowering rule |
 | Register dispatch composition | Metamethod calls, effects and errors after a primitive fails | The register simulation covers all 85 tags including the calling cases |
 | Suspension, protection and reentry | Derivation of model inputs from concrete frames | Transition proofs whose inputs come from shared kernels |
-| Heap reachability | The marking precondition (no sweep work or finalizer batch left) is asserted and tested, not proved. The allocation and finalizer offer steps of `collector_safe` are derived in part. No test reaches a mark with unwound frames. Assumptions are listed in [verification/README.md](../verification/README.md) | A reachability theorem over the enumerated root lanes, with each lane tied to a shared kernel |
 
 Callback depth on the fallback worker stacks closed on `6014284`. The 46-row
 table in `alloc_test.inc` matches the reference on both stack sizes in its
 [CI run](https://github.com/mkusaka/lunox/actions/runs/52967998719), and its
 [Extended run](https://github.com/mkusaka/lunox/actions/runs/52967998887) passed.
+
+Heap reachability, allocation failure and finalization closed on `0fe2f01`,
+with completed [CI](https://github.com/mkusaka/lunox/actions/runs/53074373797)
+and [Extended](https://github.com/mkusaka/lunox/actions/runs/53074373901) runs.
+`collect` marks exactly what the enumerated root lanes reach, every lane
+queues its objects through a shared kernel, and `staged` and `offer` cover
+refused growth and refused finalizers. `collector_safe` composes the steps on
+a model whose list effects come from those kernels. The sweep list and ageing
+clauses of its mark step are restated, not derived. This is no proof of the
+whole collector: the trait contracts of `src/gc.rs` are tested, and the claims
+about the rest of the VM listed under
+[Collector transitions](../verification/README.md#collector-transitions) are
+assumed.
 
 All five matched dynamic cases exceed parity in both modes on `9f84b56`,
 with completed CI and [Extended](https://github.com/mkusaka/lunox/actions/runs/53016793300)

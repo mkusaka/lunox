@@ -5351,10 +5351,12 @@ through it. `offer` hands a finalizer batch back to run only when both
 reservations succeed and no batch is running; otherwise the batch is on the
 deferred list, which is a root lane, and no registration changed.
 
-Assumed: `approve` and `reserve` change no entry and `commit` makes the
-intended one without allocating (std containers within reserved capacity).
-The limit's emergency collection is an ordinary collection and can clear
-weak entries as Lua's does. Free lists and the sweep list are out of reach
+Assumed of our code: `approve` and `reserve` change no entry. The approval of
+a raw store under a memory limit can run an emergency collection, which
+clears dead entries of weak tables as Lua's does, the table being stored to
+included. For a weak table the theorem therefore speaks of the entries after
+that collection. Assumed of the standard library: `commit` does not allocate
+within the reserved capacity. Free lists and the sweep list are out of reach
 of a storage change. Marking allocates with the Rust allocator, which
 aborts, so it has no refusal to handle.
 
@@ -5443,12 +5445,13 @@ positive budget. Allocations take free slots through `take_slot`.
 a free list is neither released by a slice nor left waiting.
 `grown_not_listed` shows that the next index of an arena is not on the list
 that a mark built. Growth itself is a std push outside the kernels.
-Assumed: the work list is empty when a mark starts, the free
-lists and the marks lie inside the arenas, `next_mark` yields each mark,
+`collect` refuses to start while the work list holds entries. Assumed: the
+free lists and the marks lie inside the arenas, `next_mark` yields each mark,
 `next_victim` pops the work list and `release` moves its object to the free
 list of its kind without touching the work list. The C host also moves a
-dead suffix to the end of the list before the first slice. That reordering
-and the drain before a mode switch are not proved.
+dead suffix to the end of the list before the first slice. `collector_safe`
+has steps for that reordering and for a mode switch. That `src/gc.rs` performs
+exactly those steps is by reading.
 
 Every write of the old set goes through `age`, from `tenure` and from a mode
 switch: it leaves the marks or nothing. `old_not_swept` shows that a list
@@ -5459,9 +5462,10 @@ mode switch drains the sweep and forces the next mark to be full, and
 nothing else writes the set. The age counters that choose between minor and
 major cycles are not proved.
 
-A refused allocation must leave the rows the mark reads unchanged. By
-reading `Table::prepare_with`, every approval and fallible reservation
-precedes the first move of an entry. This is not proved. The Kani harness
+A refused allocation must leave the rows the mark reads unchanged. Every
+growth of a table in use goes through `staged`, see
+[Refused allocations](#refused-allocations). The direct calls of
+`Table::reserve` are on tables just created. The Kani harness
 `refused_list_growth_keeps_every_row` checks this for the production
 `ensure_array_size` on a one-element array. Refused insert growth is covered
 by the storage tests only: Kani 0.69.0 fails to compile the `HashMap`
@@ -5473,10 +5477,9 @@ from the back of the batch, which is reverse registration order, once
 each. A handler's error does not reach the kernel, so it can neither repeat
 nor drop an entry. An interrupted batch puts the entries it did not start
 at the back of the deferred batches, where they run next, and only an exit
-request returns them unrun. A batch refused before it starts is stored whole
-by `finalize`, after `combine_finalizers`; that assignment is pinned, not
-proved. Assumed of `Finalizing`: a collection inside a handler only adds
+request returns them unrun. `offer` stores a batch refused before it starts
+whole on the deferred list, after `combine_finalizers`. Assumed of `Finalizing`: a collection inside a handler only adds
 batches in front of the deferred ones.
 
-The theorem does not cover maintenance of the generational age sets or
-allocation refusal during table growth.
+The theorem does not cover the age counters that choose between minor and
+major cycles.
