@@ -1126,10 +1126,17 @@ frame or the surrounding loop is proved.
 
 Existing partial evidence in [dispatch.rs](dispatch.rs):
 
-- `trace` composes opcode kernels but only preserves a frame invariant
-  on success. Replacing `pc += 1` in the proof driver with `pc = 1`
-  still verifies (203/0); it is not a tag-by-tag step theorem. MMBIN,
-  MMBINI, MMBINK and EXTRAARG need a suffix step, not an independent arm.
+- The old `trace` only preserved a frame invariant on success: setting
+  `pc = 1` instead of advancing it verified (203/0). `register_step`
+  now fetches at the current PC and runs the same `dispatch_word` as
+  the runtime, relating the result to the fetched instruction. The same
+  mutation in the shared fetch fails (205/1), as does bypassing the
+  VARARGPREP arm of `dispatch_word` (205/1). The proof uses decoded code
+  and the Frame/VM models. MMBIN, MMBINI, MMBINK and EXTRAARG still need
+  their suffix reads tied to that code, rather than an independent arm.
+  `register_step` inherits gaps in the local contracts: NEWTABLE lacks
+  exact failure effects, TFORCALL lacks failure effects, and TFORLOOP
+  does not require success when its reads and branch target are valid.
 - `call_then_resume` starts at an already selected `Operation::Call` and
   uses `deliver_lua_return` (`return_to` then `accept_return`). Skipping
   delivery fails its postcondition (202/1). It does not compose the
@@ -1147,90 +1154,90 @@ Existing partial evidence in [dispatch.rs](dispatch.rs):
 
 | Tag | Register step | Call → `return_to` → `accept_return` | Primitive fallback / raised error | Extra contracts and VM answers |
 | --- | --- | --- | --- | --- |
-| 0 MOVE | | — | — | — |
-| 1 LOADI | | — | — | — |
-| 2 LOADF | | — | — | integer-to-float representation |
-| 3 LOADK | | — | — | constant materialization |
-| 4 LOADKX | | — | — | constant materialization |
-| 5 LOADFALSE | | — | — | — |
-| 6 LFALSESKIP | | — | — | — |
-| 7 LOADTRUE | | — | — | — |
-| 8 LOADNIL | | — | — | — |
-| 9 GETUPVAL | | — | — | Cells, upvalue read |
-| 10 SETUPVAL | | — | — | Cells, upvalue write/alias |
-| 11 GETTABUP | | | | Cells, upvalue read, constant lookup, blame |
-| 12 GETTABLE | | | | key lookup, blame |
-| 13 GETI | | | | integer key lookup, blame |
-| 14 GETFIELD | | | | constant lookup, blame |
-| 15 SETTABUP | | | | Cells, upvalue read, assignment, blame |
-| 16 SETTABLE | | | | assignment, blame |
-| 17 SETI | | | | assignment, blame |
-| 18 SETFIELD | | | | assignment, blame |
+| 0 MOVE | `register_step` | — | — | — |
+| 1 LOADI | `register_step` | — | — | — |
+| 2 LOADF | `register_step` | — | — | integer-to-float representation |
+| 3 LOADK | `register_step` | — | — | constant materialization |
+| 4 LOADKX | `register_step` | — | — | constant materialization |
+| 5 LOADFALSE | `register_step` | — | — | — |
+| 6 LFALSESKIP | `register_step` | — | — | — |
+| 7 LOADTRUE | `register_step` | — | — | — |
+| 8 LOADNIL | `register_step` | — | — | — |
+| 9 GETUPVAL | `register_step` | — | — | Cells, upvalue read |
+| 10 SETUPVAL | `register_step` | — | — | Cells, upvalue write/alias |
+| 11 GETTABUP | `register_step` | | | Cells, upvalue read, constant lookup, blame |
+| 12 GETTABLE | `register_step` | | | key lookup, blame |
+| 13 GETI | `register_step` | | | integer key lookup, blame |
+| 14 GETFIELD | `register_step` | | | constant lookup, blame |
+| 15 SETTABUP | `register_step` | | | Cells, upvalue read, assignment, blame |
+| 16 SETTABLE | `register_step` | | | assignment, blame |
+| 17 SETI | `register_step` | | | assignment, blame |
+| 18 SETFIELD | `register_step` | | | assignment, blame |
 | 19 NEWTABLE | | — | | allocation |
-| 20 SELF | | | | constant lookup, blame |
-| 21 ADDI | | | | arithmetic answers (below) |
-| 22 ADDK | | | | arithmetic answers |
-| 23 SUBK | | | | arithmetic answers |
-| 24 MULK | | | | arithmetic answers |
-| 25 MODK | | | | arithmetic answers |
-| 26 POWK | | | | arithmetic answers |
-| 27 DIVK | | | | arithmetic answers |
-| 28 IDIVK | | | | arithmetic answers |
-| 29 BANDK | | | | arithmetic answers |
-| 30 BORK | | | | arithmetic answers |
-| 31 BXORK | | | | arithmetic answers |
-| 32 SHLI | | | | arithmetic answers |
-| 33 SHRI | | | | arithmetic answers |
-| 34 ADD | | | | arithmetic answers |
-| 35 SUB | | | | arithmetic answers |
-| 36 MUL | | | | arithmetic answers |
-| 37 MOD | | | | arithmetic answers |
-| 38 POW | | | | arithmetic answers |
-| 39 DIV | | | | arithmetic answers |
-| 40 IDIV | | | | arithmetic answers |
-| 41 BAND | | | | arithmetic answers |
-| 42 BOR | | | | arithmetic answers |
-| 43 BXOR | | | | arithmetic answers |
-| 44 SHL | | | | arithmetic answers |
-| 45 SHR | | | | arithmetic answers |
+| 20 SELF | `register_step` | | | constant lookup, blame |
+| 21 ADDI | `register_step` | | | arithmetic answers (below) |
+| 22 ADDK | `register_step` | | | arithmetic answers |
+| 23 SUBK | `register_step` | | | arithmetic answers |
+| 24 MULK | `register_step` | | | arithmetic answers |
+| 25 MODK | `register_step` | | | arithmetic answers |
+| 26 POWK | `register_step` | | | arithmetic answers |
+| 27 DIVK | `register_step` | | | arithmetic answers |
+| 28 IDIVK | `register_step` | | | arithmetic answers |
+| 29 BANDK | `register_step` | | | arithmetic answers |
+| 30 BORK | `register_step` | | | arithmetic answers |
+| 31 BXORK | `register_step` | | | arithmetic answers |
+| 32 SHLI | `register_step` | | | arithmetic answers |
+| 33 SHRI | `register_step` | | | arithmetic answers |
+| 34 ADD | `register_step` | | | arithmetic answers |
+| 35 SUB | `register_step` | | | arithmetic answers |
+| 36 MUL | `register_step` | | | arithmetic answers |
+| 37 MOD | `register_step` | | | arithmetic answers |
+| 38 POW | `register_step` | | | arithmetic answers |
+| 39 DIV | `register_step` | | | arithmetic answers |
+| 40 IDIV | `register_step` | | | arithmetic answers |
+| 41 BAND | `register_step` | | | arithmetic answers |
+| 42 BOR | `register_step` | | | arithmetic answers |
+| 43 BXOR | `register_step` | | | arithmetic answers |
+| 44 SHL | `register_step` | | | arithmetic answers |
+| 45 SHR | `register_step` | | | arithmetic answers |
 | 46 MMBIN | | | | arithmetic answers; register helper |
 | 47 MMBINI | | | | arithmetic answers; immediate helper |
 | 48 MMBINK | | | | arithmetic answers; constant helper |
-| 49 UNM | | | | unary answer, blame |
-| 50 BNOT | | | | unary answer, blame |
-| 51 NOT | | — | — | unary answer currently modeled |
-| 52 LEN | | | | unary answer, blame |
-| 53 CONCAT | | | | primitive run, pair answer, text charge, blame |
-| 54 CLOSE | | | | Cells, ScopeSlot, Closing, closer answers |
-| 55 TBC | | — | | ScopeSlot, close registration answer |
-| 56 JMP | | — | — | — |
-| 57 EQ | | | | binary comparison answer |
-| 58 LT | | | | binary comparison answer |
-| 59 LE | | | | binary comparison answer |
-| 60 EQK | | — | — | binary comparison answer currently modeled |
-| 61 EQI | | — | — | binary comparison answer currently modeled |
-| 62 LTI | | | | binary comparison answer |
-| 63 LEI | | | | binary comparison answer |
-| 64 GTI | | | | binary comparison answer |
-| 65 GEI | | | | binary comparison answer |
-| 66 TEST | | — | — | — |
-| 67 TESTSET | | — | — | — |
-| 68 CALL | | | | Cells, callable/admission answers, select, blame |
-| 69 TAILCALL | | | | Cells, callable/admission answers, select, caller retention, blame |
-| 70 RETURN | | | | Cells, ScopeSlot, Closing, closer answers |
-| 71 RETURN0 | | — | — | caller delivery is outside the returning step |
-| 72 RETURN1 | | — | — | caller delivery is outside the returning step |
-| 73 FORLOOP | | — | | numeric loop advance |
-| 74 FORPREP | | — | | numeric loop preparation, acceleration, blame |
-| 75 TFORPREP | | — | | ScopeSlot, iterator close registration |
+| 49 UNM | `register_step` | | | unary answer, blame |
+| 50 BNOT | `register_step` | | | unary answer, blame |
+| 51 NOT | `register_step` | — | — | unary answer currently modeled |
+| 52 LEN | `register_step` | | | unary answer, blame |
+| 53 CONCAT | `register_step` (open window) | | | primitive run, pair answer, text charge, blame |
+| 54 CLOSE | `register_step` (start close) | | | Cells, ScopeSlot, Closing, closer answers |
+| 55 TBC | `register_step` | — | | ScopeSlot, close registration answer |
+| 56 JMP | `register_step` | — | — | — |
+| 57 EQ | `register_step` | | | binary comparison answer |
+| 58 LT | `register_step` | | | binary comparison answer |
+| 59 LE | `register_step` | | | binary comparison answer |
+| 60 EQK | `register_step` | — | — | binary comparison answer currently modeled |
+| 61 EQI | `register_step` | — | — | binary comparison answer currently modeled |
+| 62 LTI | `register_step` | | | binary comparison answer |
+| 63 LEI | `register_step` | | | binary comparison answer |
+| 64 GTI | `register_step` | | | binary comparison answer |
+| 65 GEI | `register_step` | | | binary comparison answer |
+| 66 TEST | `register_step` | — | — | — |
+| 67 TESTSET | `register_step` | — | — | — |
+| 68 CALL | `register_step` | | | Cells, callable/admission answers, select, blame |
+| 69 TAILCALL | `register_step` | | | Cells, callable/admission answers, select, caller retention, blame |
+| 70 RETURN | `register_step` (prepare return) | | | Cells, ScopeSlot, Closing, closer answers |
+| 71 RETURN0 | `register_step` | — | — | caller delivery is outside the returning step |
+| 72 RETURN1 | `register_step` | — | — | caller delivery is outside the returning step |
+| 73 FORLOOP | `register_step` | — | | numeric loop advance |
+| 74 FORPREP | `register_step` | — | | numeric loop preparation, acceleration, blame |
+| 75 TFORPREP | `register_step` | — | | ScopeSlot, iterator close registration |
 | 76 TFORCALL | | | | Cells, iterator callability/admission |
 | 77 TFORLOOP | | — | — | — |
-| 78 SETLIST | | — | | Cells, list target/reserve/element writes |
-| 79 CLOSURE | | — | | Cells, closure capture/allocation |
-| 80 VARARG | | — | | Cells, variadic table expansion, blame |
-| 81 GETVARG | | — | | hidden argument lookup |
-| 82 ERRNNIL | | — | | global diagnostic |
-| 83 VARARGPREP | | — | | Cells, hook varargs, table packing |
+| 78 SETLIST | `register_step` | — | | Cells, list target/reserve/element writes |
+| 79 CLOSURE | `register_step` | — | | Cells, closure capture/allocation |
+| 80 VARARG | `register_step` | — | | Cells, variadic table expansion, blame |
+| 81 GETVARG | `register_step` | — | | hidden argument lookup |
+| 82 ERRNNIL | `register_step` | — | | global diagnostic |
+| 83 VARARGPREP | `register_step` | — | | Cells, hook varargs, table packing |
 | 84 EXTRAARG | | — | — | allocation/list answers belong to the consuming tag |
 
 Arithmetic answers: `primitive_math`, float integrality, metatable

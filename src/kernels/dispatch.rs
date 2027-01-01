@@ -22,6 +22,30 @@ use crate::vm::{Lua, Value, Values};
 type Result<T> = std::result::Result<T, String>;
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires ins_ok(ins), 0 < old(r).pc < 1_000_000_000, a == ins.ra, b == ins.rb, c == ins.rc,
+    ensures word_post(*old(vm), *final(vm), *old(r), *final(r), name, ins, out),
+        parked(out, *final(r)), out is Ok ==> kept(*old(r), *final(r)),
+))]
+#[inline(always)]
+pub(crate) fn dispatch_word(
+    vm: &mut Lua,
+    r: &mut Frame,
+    name: Opcode,
+    ins: Instruction,
+    (a, b, c): (usize, usize, usize),
+) -> Result<Option<Step>> {
+    match name {
+        Opcode::Setlist => set_list(vm, r, ins)?,
+        Opcode::Call | Opcode::Tailcall => return call(vm, r, name, a, b, c),
+        Opcode::Return => return return_values(vm, r, a, b),
+        Opcode::Varargprep => vararg_prep(vm, r)?,
+        Opcode::Vararg => vararg(vm, r, ins)?,
+        _ => return execute(vm, r, name, ins),
+    }
+    Ok(None)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
     ensures completed(*old(r), *final(r), dest, value, out is Ok),
         out is Ok ==> kept(*old(r), *final(r)),
 ))]
