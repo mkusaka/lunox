@@ -97,6 +97,7 @@ union of the baseline and the separately profiled fixture comparisons.
 | `ltable.c` | 453/470 → 466/470 | 294/314 → 307/314 | Table size limits, allocation failure and resize invariant | None |
 | `lfunc.c` | 152/159 → 159/159 | 60/69 → 65/69 | Fixed buffers and live-stack/color invariants | Close diagnostics fixed; deep frame cap reported |
 | `ltm.c` | 161/162 → 162/162 | 89/97 → 97/97 | None in this graph | None |
+| `ldebug.c` | 372/417 → 411/417 | 244/296 → 290/296 | Allocation failure and yielding C hooks | Tail name fixed; two lowering diagnostics reported |
 
 `llex-coverage.lua` compares the EOF errors inside `load` in both source
 and binary runs. `load('return "' .. string.char(92), '=lexer')` reported
@@ -233,6 +234,21 @@ frames keep the delta test below Lunox's separate frame cap (see
 `ltm-coverage.lua` compares custom, non-string and absent userdata names,
 false and truthy order results, and virtual vararg string keys. Repeated
 materialization under incremental GC reaches the vararg allocation check.
+
+`ldebug-coverage.lua` compares debug information for active, inactive,
+stripped and C functions, metamethod and hook attribution, and symbolic
+names including constants beyond `LOADK`'s index limit. Disabling hooks
+within a long count callback exercises the out-of-range old-PC repair.
+The remaining counters are formatter allocation failure (862) and hook
+resumption (917, 952–954, 971–975): Lua hooks run by `debug.sethook`
+cannot yield over the library's `lua_call`; yielding requires a C hook.
+
+The runtime `call_name_requested` contract in `debug_indices.rs` verifies
+that a located frame can be attributed only if `n` was requested and it
+was not entered by tail call. It takes frame flags as inputs, not a proof
+of how the VM sets them. Reversing its tail-call test makes Verus reject
+the postcondition. The two lowering reproductions are in
+[porting.md](porting.md).
 
 ## Full baseline
 
