@@ -316,8 +316,22 @@ work found is larger than its row.
 | --- | --- | --- |
 | Allocation refusal | The parser and call hook differences listed in [c-host.md](c-host.md#operating-limits). Recursion matches | The `alloc_test.inc` table matches without normalizing the parser and hook rows |
 | Compiler refinement | Source has one execution path, the register VM. Most lowering rules have tests or partial models only | One stated theorem per lowering rule |
-| Register dispatch composition | Metamethod calls, effects and errors after a primitive fails | The register simulation covers all 85 tags including the calling cases |
-| Suspension, protection and reentry | Derivation of model inputs from concrete frames | Transition proofs whose inputs come from shared kernels |
+| Register dispatch composition | The shared dispatcher, including call and return delivery, is checked over projected frames. Concrete slot, hook, GC and callback effects are not refined to that projection. | The register simulation covers all 85 tags including the calling cases |
+| Suspension, protection and reentry | Shared kernels now cover heap resume accounting and child order, return routing, scoped restoration and entry charges. The concrete scheduler, frame identities and callback effects are not all connected to their projections. | Transition proofs whose inputs come from shared kernels |
+
+Neither VM proof entry closes yet:
+
+- **Suspension, protection and reentry:** shared kernels prove entry and
+  exit accounting, heap child LIFO and uniqueness in the projected thread
+  table, return selection, API parking and recovery steps. The concrete
+  scope-slot and closing-effect contracts are tested. The claim that the
+  whole scheduler supplies the projected frames, events and roots remains
+  unproved.
+- **Register dispatch composition:** the shared instruction, return
+  destination and transition decisions are checked over projected frames.
+  Concrete `Cells` and guest effects are tested at the adapter boundary.
+  The 85-tag coverage of the model does not establish a concrete frame
+  simulation for all calling and error cases, including hooks and GC.
 
 Unwritten registers in the innermost Lua frame after an unprotected
 loader failure closed on `cc74ba06806ac88678fc4d92b17ec63ce6b0d640`.

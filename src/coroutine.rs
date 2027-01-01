@@ -4,7 +4,7 @@ use super::gmatch::{SubstitutionFrame, SubstitutionStep};
 use super::{DeferredMap, Lua, Rc, Result, Slot, Value, Values, bytes, locals::Bindings};
 use crate::collectable::ThreadParts;
 use crate::kernels::accounting::{
-    DispatchDepth, charge_substitution, enter_dispatch_depth, leave_dispatch_depth,
+    DispatchDepth, charge_substitution, enter_dispatch_depth, enter_run, leave_dispatch_depth,
     protected_dispatch_floor, repay_boundary, repay_call, repay_region, repay_substitution,
 };
 #[cfg(feature = "c-host")]
@@ -835,7 +835,7 @@ impl Lua {
     }
 
     fn run_library_callback(&mut self, mut stack: Stack, action: ByteExit) -> Result<Values> {
-        let floor = self.native_depth;
+        let floor = enter_run(&mut self.native_depth, 0);
         let dispatches = self.sync_dispatches;
         let mut traced = Vec::new();
         self.library_dispatches += 1;
@@ -974,6 +974,7 @@ impl Lua {
         traced: &mut Vec<usize>,
         synchronous_library: bool,
     ) -> Result<Stop> {
+        debug_assert!(native_floor <= self.native_depth);
         let mut redirects = 0;
         let mut tail = false;
         #[cfg(all(feature = "c-host", target_os = "linux"))]
@@ -1673,6 +1674,7 @@ impl Lua {
             ) {
                 Follow::Park => return Ok(Stop::Yield(vec![])),
                 Follow::Raise(error) => return Err(error),
+                Follow::InvalidCharge => return Err("native charge already held".into()),
                 Follow::Overflow(error) => {
                     if error != "C stack overflow" {
                         return Err(error.into());
@@ -1756,9 +1758,8 @@ impl Lua {
     fn run_protected_stack(&mut self, stack: &mut Stack, action: ByteExit) -> Result<Stop> {
         // A fresh synchronous entry includes the host protection record.
         // Only this native invocation pays for it.
-        let outer = self.native_depth;
         let guards = self.debug_state.guards;
-        self.native_depth += charged_depth(stack);
+        let outer = enter_run(&mut self.native_depth, charged_depth(stack));
         self.debug_state.add_guards(protected_count(stack));
         let mut traced = Vec::new();
         let result = self.resume_traced(stack, action, outer, false, &mut traced, false);
@@ -2016,6 +2017,7 @@ impl Lua {
         traced: &mut Vec<usize>,
         synchronous_library: bool,
     ) -> Result<Stop> {
+        debug_assert!(native_floor <= self.native_depth);
         // A close method that recovery may not call fails in its place.
         let (mut action, mut refused) = match start {
             Ok(action) => (action, None),

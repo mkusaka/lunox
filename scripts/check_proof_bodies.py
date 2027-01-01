@@ -4386,9 +4386,8 @@ impl Sweeping for Lua {
             if source.count(text) != 1:
                 raise ValueError("review native close depth or transformation timing")
     if name == "charged_depth":
-        bracket = """        let outer = self.native_depth;
-        let guards = self.debug_state.guards;
-        self.native_depth += charged_depth(stack);
+        bracket = """        let guards = self.debug_state.guards;
+        let outer = enter_run(&mut self.native_depth, charged_depth(stack));
         self.debug_state.add_guards(protected_count(stack));
         let mut traced = Vec::new();
         let result = self.resume_traced(stack, action, outer, false, &mut traced, false);

@@ -1411,6 +1411,7 @@ verus! {
 // ) {
 //     Follow::Park => return Ok(Stop::Yield(vec![])),
 //     Follow::Raise(error) => return Err(error),
+//     Follow::InvalidCharge => return Err("native charge already held".into()),
 //     Follow::Overflow(error) => {
 //         if error != "C stack overflow" {
 //             return Err(error.into());
@@ -1456,9 +1457,8 @@ verus! {
 // fn run_protected_stack(&mut self, stack: &mut Stack, action: ByteExit) -> Result<Stop> {
 //     // A fresh synchronous entry includes the host protection record.
 //     // Only this native invocation pays for it.
-//     let outer = self.native_depth;
 //     let guards = self.debug_state.guards;
-//     self.native_depth += charged_depth(stack);
+//     let outer = enter_run(&mut self.native_depth, charged_depth(stack));
 //     self.debug_state.add_guards(protected_count(stack));
 //     let mut traced = Vec::new();
 //     let result = self.resume_traced(stack, action, outer, false, &mut traced, false);

@@ -3411,7 +3411,7 @@ empty thread, and resets it at the end. Steps that do not apply are skipped.
 
 `boundary_returns` and `boundary_catches` keep the weaker two-sided bound
 across a protected call's return and catch, also at a host boundary.
-`any_sequence` covers only protected calls without a `base`.
+`any_sequence` can start with either a host protection or an open host call.
 
 `raise` adds that once a catch has run its close methods the depth is the
 depth at which the protected call began. If the thread was resumed in
@@ -3422,7 +3422,7 @@ resumer's level as Lua does, the depth is the floor.
 thread-state kernels. For every finite projected schedule (drained at the
 end), it checks that a listed thread stays Active and is not listed twice,
 each successful entry leaves once in LIFO order, and each leave restores
-its caller and saved native, pending-dispatch and yield levels. It carries
+its caller, native depth, pending dispatches, close floor and yield depth. It carries
 `any_sequence`'s frame/registration result for the supplied frame trace of
 each started invocation. The scheduler projection does not derive those
 traces or the thread table from `run_thread`, nor model hooks or GC roots.
@@ -3431,9 +3431,9 @@ The finite drain is not a termination proof for a running guest.
 The theorem is about the order of kernel calls written in the unit. Lua and
 substitution frame pushes and pops, `finish_close`'s loop and the charge of
 a coroutine's close method are copies of straight-line
-runtime code. A close method's own frames are more
-steps of the same sequence. The sequence assumes absence of overflow and
-`floor <= depth` when a run is entered.
+runtime code. A close method's own frames are more steps of the same
+sequence. Machine-counter arithmetic must fit; the floor bound follows
+from entry and accounting in the projection, not from a concrete VM refinement.
 
 `parked_api_resume` and `rejoined_failure_reset` compose the production stack
 kernels separately from that state machine. The first uses the direct-yield
@@ -3471,8 +3471,13 @@ pending hook yield.
 
 `run_stack` asks [follow](../src/kernels/transitions.rs) what comes after a
 register step: suspend, raise, enter the callee, or let the frame leave. A
-metamethod or iterator call takes its level there, or reports that none is
-left and takes nothing. `follow_step` runs that function and then the moves
+metamethod or iterator call takes its level there only from a clear charge
+flag, or rejects without changing the counters. `accept_then_follow` derives
+the clear flag after a successful return in the frame projection. Fresh
+synchronous entries use `enter_run`, which proves the floor bound for a
+fitting charge, and resume starts at the level assigned by `enter_resume_level`.
+Debug assertions check the bound on concrete reentry. `follow_step` runs
+the decision kernel and then the moves
 of the arm it chose. The chosen route on both sides is shared; the effects
 in `follow_step` and `after_return` are the unit's projection of `run_stack`.
 

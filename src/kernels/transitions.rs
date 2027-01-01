@@ -65,6 +65,8 @@ pub(crate) enum Follow<E> {
     Park,
     // The error goes to the nearest boundary.
     Raise(E),
+    // A running frame must not still own the previous call's charge.
+    InvalidCharge,
     // A metamethod or iterator call has no native level left. The frame
     // takes no charge and the run loop raises.
     Overflow(&'static str),
@@ -80,7 +82,9 @@ pub(crate) enum Follow<E> {
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     ensures match step {
         Ok(Step::Call(target, args, name)) =>
-            if name.is_some() && native_call_error_at(*old(depth) as int + pending as int + 1).is_some() {
+            if name.is_some() && *old(charged) {
+                out is InvalidCharge && *final(depth) == *old(depth) && *final(charged)
+            } else if name.is_some() && native_call_error_at(*old(depth) as int + pending as int + 1).is_some() {
                 out == Follow::<E>::Overflow(native_call_error_at(*old(depth) as int + pending as int + 1).unwrap())
                     && *final(depth) == *old(depth) && *final(charged) == *old(charged)
             } else {
@@ -106,6 +110,9 @@ pub(crate) fn follow<E>(
         Ok(Step::HookYield) => Follow::Park,
         Ok(Step::Call(target, args, name)) => {
             if name.is_some() {
+                if *charged {
+                    return Follow::InvalidCharge;
+                }
                 if let Some(error) = native_call_full(*depth, pending) {
                     return Follow::Overflow(error);
                 }

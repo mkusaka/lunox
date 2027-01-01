@@ -15,14 +15,10 @@ pub(crate) fn scoped<S: ScopeSlot<T>, T, R, C: ScopeCall<S, R>>(
     active: Option<T>,
     call: C,
 ) -> (R, Option<T>) {
-    let saved = match active {
-        Some(value) => Some(state.swap_slot(value)),
-        None => None,
+    let Some(active) = active else {
+        return (call.run(state), None);
     };
+    let saved = state.swap_slot(active);
     let result = call.run(state);
-    let installed = match saved {
-        Some(value) => Some(state.swap_slot(value)),
-        None => None,
-    };
-    (result, installed)
+    (result, Some(state.swap_slot(saved)))
 }

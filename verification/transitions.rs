@@ -1667,6 +1667,7 @@ fn move_return(stack: &mut Stack, depth: &mut usize, floor: usize, Ghost(sync): 
         old(stack)@.len() > 0, old(stack)@.last() is Lua,
     ensures out@.made == g.made, good(*final(depth) as int, floor as int, sync, final(stack)@, out@, coroutine),
         *final(depth) <= *old(depth), final(stack)@.len() == old(stack)@.len(),
+        final(stack)@.last() is Lua && !final(stack)@.last()->Lua_0.native_dispatch,
 {
     let ghost s = stack@;
     let Some(Activation::Lua(mut frame)) = stack.pop() else { return Ghost(g); };
@@ -2091,6 +2092,7 @@ fn follow_step(stack: &mut Stack, depth: &mut usize, floor: usize, sync: &mut us
     }
     match next {
         Follow::Park => resume_here(stack, depth, floor, Ghost(*sync as int), h, Ghost(coroutine)),
+        Follow::InvalidCharge => { assert(false); h },
         Follow::Raise(_) | Follow::Overflow(_) => raise(stack, depth, floor, sync, method, Value::Token(error),
             String::new(), coroutine, h),
         Follow::Enter(..) => {
@@ -2150,6 +2152,9 @@ fn after_return(stack: &mut Stack, depth: &mut usize, floor: usize, sync: &mut u
         old(stack)@.len() < usize::MAX - 1, *old(depth) < usize::MAX - 1,
     ensures good(*final(depth) as int, floor as int, *final(sync) as int, final(stack)@, out@, coroutine),
         out@.made == g.made,
+        old(stack)@.len() > 0 && old(stack)@.last() is Lua && !rejected ==>
+            final(stack)@.last() is Lua && !final(stack)@.last()->Lua_0.native_dispatch
+            && final(stack)@.len() == old(stack)@.len() && *final(depth) <= *old(depth),
         old(stack)@.len() > 0 && (old(stack)@.last() is Pairs || old(stack)@.last() is Forward
             || old(stack)@.last() is Protected || old(stack)@.last() is Call) ==>
             final(stack)@ == old(stack)@.drop_last() && out@.left == g.left.insert(g.live.last()),
@@ -2171,6 +2176,19 @@ fn after_return(stack: &mut Stack, depth: &mut usize, floor: usize, sync: &mut u
             String::new(), coroutine, Ghost(g)),
         ReturnTo::Substitute | ReturnTo::Api => Ghost(g),
     }
+}
+
+// Returning to a Lua caller repays its charge before the next register
+// dispatch. A fresh Lua activation starts in the same clear state.
+fn accept_then_follow(stack: &mut Stack, depth: &mut usize, floor: usize, sync: &mut usize,
+    method: Option<Value>, error: u64, step: Result<Step,u64>, coroutine: bool, Ghost(g): Ghost<Log>) -> (out: Ghost<Log>)
+    requires good(*old(depth) as int, floor as int, *old(sync) as int, old(stack)@, g, coroutine),
+        0 < old(stack)@.len() < usize::MAX - 1, old(stack)@.last() is Lua,
+        *old(depth) < usize::MAX - 1, step matches Ok(Step::HookYield) ==> coroutine,
+    ensures good(*final(depth) as int, floor as int, *final(sync) as int, final(stack)@, out@, coroutine),
+{
+    let h = after_return(stack, depth, floor, sync, method, error, false, coroutine, Ghost(g));
+    follow_step(stack, depth, floor, sync, method, error, step, h, coroutine)
 }
 
 #[derive(Clone,Copy)]
@@ -2209,8 +2227,12 @@ fn any_sequence(moves: &Vec<Move>, floor: usize, method: Option<Value>, error: u
             push_good(depth as int, floor as int, 0, stack@, g, coroutine, frame, took as nat);
         }
         stack.push(frame);
-        depth += took;
+        let entered_floor = enter_run(&mut depth, took);
+        assert(entered_floor == floor && floor <= depth);
         proof { g = entered(g, took as nat); }
+    } else {
+        let entered_floor = enter_run(&mut depth, 0);
+        assert(entered_floor == floor && floor <= depth);
     }
     let mut i = 0;
     while i < moves.len()
