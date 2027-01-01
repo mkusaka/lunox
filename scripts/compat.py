@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -273,14 +274,17 @@ def lunox_args(name):
 
 
 def run(binary, source, *args):
-    return subprocess.run(
-        [binary, *args, "-"],
-        input=source.encode(),
-        env={**os.environ, "LC_ALL": "C", "TZ": "UTC", "LUA_INIT": "", "LUA_INIT_5_5": ""},
-        capture_output=True,
-        timeout=5,
-        check=False,
-    )
+    # Reference file operations use the host, not Lunox's memory workspace.
+    with tempfile.TemporaryDirectory() as cwd:
+        return subprocess.run(
+            [binary.resolve(), *args, "-"],
+            cwd=cwd,
+            input=source.encode(),
+            env={**os.environ, "LC_ALL": "C", "TZ": "UTC", "LUA_INIT": "", "LUA_INIT_5_5": ""},
+            capture_output=True,
+            timeout=5,
+            check=False,
+        )
 
 
 def main():
