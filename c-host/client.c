@@ -2311,7 +2311,8 @@ int luaL_callmeta(lua_State *L,int i,const char *key) {
  * A valid 5.5.1 binary header and its upvalue count are sufficient
  * to reach these allocations before reading the prototype body. */
 static void reserve_parser_closure(lua_State *L,const char *source,size_t size,
-                                   const char *mode,FunctionAddress *volatile *pending) {
+                                   const char *mode,ObjectAddress *anchor,
+                                   FunctionAddress *volatile *pending) {
     enum { HEADER_BYTES=40 };
     if (*pending) return;
     size_t slots=1;
@@ -2327,6 +2328,14 @@ static void reserve_parser_closure(lua_State *L,const char *source,size_t size,
     fn->prototype=NULL;
     *pending=fn;
     if (shared(L)->alloc!=luaL_alloc) {
+        /* Anchoring the main closure inserts the first hash node before
+         * the prototype allocation. The parser table owns that storage. */
+        if (!anchor->capacity[0].data) {
+            enum { ANCHOR_NODE_BYTES=24 };
+            void *node=retry_resize(L,NULL,0,ANCHOR_NODE_BYTES);
+            if (!node) client_oom(L);
+            anchor->capacity[0]=(Capacity){node,ANCHOR_NODE_BYTES};
+        }
         fn->prototype=retry_resize(L,NULL,PROTOTYPE_TAG,PROTOTYPE_BYTES);
         if (!fn->prototype) client_oom(L);
     }
@@ -2361,7 +2370,7 @@ static int protected_load(lua_State *L,lua_Reader read_fn,void *ud,
         int fixed=0, text=0;
         /* Lua publishes a parser anchor before entering the first reader.
          * Its table allocation can fail even for a contiguous input. */
-        identity(L,R("parseranchor",0,0),LUA_TTABLE);
+        ObjectAddress *anchor=(ObjectAddress *)identity(L,R("parseranchor",0,0),LUA_TTABLE);
         const char *source=read_fn ? NULL : input;
         while (read_fn) {
             size_t len=0;
@@ -2406,7 +2415,7 @@ static int protected_load(lua_State *L,lua_Reader read_fn,void *ud,
             memcpy(bytes+size,chunk,len);
             size+=len;
             source=bytes;
-            reserve_parser_closure(L,source,size,mode,&pending);
+            reserve_parser_closure(L,source,size,mode,anchor,&pending);
             if (fixed) {
                 if (!request(L,"fixedmore",0,0,source,size)) break;
             } else if (source[0]==LUA_SIGNATURE[0] && size>=threshold) {
@@ -2417,7 +2426,7 @@ static int protected_load(lua_State *L,lua_Reader read_fn,void *ud,
         /* A name length of -1 reuses the
          * source (luaL_loadstring). A mode length of -1 denotes NULL. */
         size_t len=read_fn ? size : input_len;
-        reserve_parser_closure(L,source,len,mode,&pending);
+        reserve_parser_closure(L,source,len,mode,anchor,&pending);
         if (pending && (!len || source[0]!=LUA_SIGNATURE[0]) &&
             shared(L)->alloc!=luaL_alloc) {
             lexer_buffer=retry_resize(L,NULL,0,LEXER_BUFFER_BYTES);

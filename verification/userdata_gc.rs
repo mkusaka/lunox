@@ -2074,7 +2074,7 @@ verus! {
 //         int fixed=0, text=0;
 //         /* Lua publishes a parser anchor before entering the first reader.
 //          * Its table allocation can fail even for a contiguous input. */
-//         identity(L,R("parseranchor",0,0),LUA_TTABLE);
+//         ObjectAddress *anchor=(ObjectAddress *)identity(L,R("parseranchor",0,0),LUA_TTABLE);
 // END client_load_enter
 
 // BEGIN client_load_finish
