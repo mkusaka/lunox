@@ -22,10 +22,10 @@ def invoke(command, cwd, timeout=120, marker=None):
             return "missing completion marker"
         return "pass"
     message = result.stderr.decode(errors="replace").strip().splitlines()
-    if message and command[0] == LUA:
+    if message and Path(command[0]).name == "lua":
         # Lua writes a traceback after the diagnostic. Strip the binary
         # path before truncation so even a long checkout path stays private.
-        detail = message[0].replace(str(LUA), "lua")[:160]
+        detail = message[0].replace(str(command[0]), "lua")[:160]
         return f"exit {result.returncode}: {detail}"
     detail = message[-1][:160] if message else "no diagnostic"
     return f"exit {result.returncode}: {detail}"
@@ -42,7 +42,9 @@ def main():
                       help="Run big and verybig without the portable suite's reduced limits.")
     mode.add_argument("--individual", nargs="+", metavar="TEST",
                       help="Run named portable tests in fresh VMs. This does not replace all.lua.")
+    parser.add_argument("--lua", type=Path, default=LUA)
     args = parser.parse_args()
+    lua = args.lua.resolve()
     if not (SUITE / "all.lua").exists():
         parser.error("first run bash scripts/reference.sh")
     with tempfile.TemporaryDirectory() as temp:
@@ -79,7 +81,7 @@ def main():
             print(f"Executed {passed}/{len(args.individual)} selected scripts")
             return int(passed != len(args.individual))
         if args.inventory or args.compile_inventory:
-            if args.compile_inventory and not LUA.exists():
+            if args.compile_inventory and not lua.exists():
                 parser.error("first build the reference Lua executable")
             paths = sorted(working.glob("*.lua"))
             passed = 0
@@ -98,7 +100,7 @@ def main():
                               assert(out:close())
                             end
                         """
-                        status = invoke([LUA, "-E", "-e", dump, "-", path.name], working)
+                        status = invoke([lua, "-E", "-e", dump, "-", path.name], working)
                     for chunk in ("false.luac", "true.luac"):
                         if status == "pass":
                             status = invoke([RELEASE / "lunoxc", "-p", chunk], working)
@@ -109,11 +111,11 @@ def main():
             action = "Compiled and loaded" if args.compile_inventory else "Parsed"
             print(f"{action} {passed}/{len(paths)} suite files")
             return int(passed != len(paths))
-        if not LUA.exists():
+        if not lua.exists():
             parser.error("first build the reference Lua executable")
         reference = Path(temp) / "reference"
         shutil.copytree(SUITE, reference)
-        baseline = invoke([LUA, "-E", "-e", "_U=true", "all.lua"], reference,
+        baseline = invoke([lua, "-E", "-e", "_U=true", "all.lua"], reference,
                           timeout=600, marker=b"final OK !!!")
         print("Reference basic suite:", baseline.replace(temp, "<tmp>"), flush=True)
         status = invoke([RELEASE / "lunox", "--allow-files", "--temp-files", "-e",

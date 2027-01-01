@@ -5,6 +5,7 @@ example in release mode. Work in a fresh directory with relative source names
 so debug records contain only the stable test name.
 """
 
+import argparse
 from pathlib import Path
 import os
 import subprocess
@@ -77,15 +78,15 @@ def require_equal(actual, expected, stage):
         raise ValueError(f"{stage} differs ({len(actual)} vs {len(expected)} bytes)")
 
 
-def run_case(cwd, name, program):
+def run_case(cwd, name, program, tools):
     source = cwd / "case.lua"
     source.write_bytes(program)
-    expected = invoke(cwd, LUA, "-E", source.name)
+    expected = invoke(cwd, tools.lua if name in VM_CASES else tools.lua_setup, "-E", source.name)
     if not expected:
         raise ValueError("reference program produced no output")
     dest = cwd / "reference.luac"
     for flags in ([], ["-s"]):
-        invoke(cwd, LUAC, *flags, "-o", dest.name, source.name)
+        invoke(cwd, tools.luac, *flags, "-o", dest.name, source.name)
         reference = dest.read_bytes()
         if not flags:
             stripped = invoke(cwd, CODEC, "--strip", data=reference)
@@ -93,12 +94,12 @@ def run_case(cwd, name, program):
             raise ValueError("missing Lua 5.5 chunk signature")
         encoded = invoke(cwd, CODEC, data=reference)
         require_equal(encoded, reference, "binary round trip")
-        output = invoke(cwd, LUA, "-E", "-", data=encoded)
+        output = invoke(cwd, tools.lua_setup, "-E", "-", data=encoded)
         require_equal(output, expected, "Lua execution after round trip")
         # Skip the standard header and top-level upvalue byte. A
         # multiple of four extra groups preserves instruction alignment.
         padded = reference[:41] + b"\x80" * 16 + reference[41:]
-        require_equal(invoke(cwd, LUA, "-E", "-", data=padded), expected,
+        require_equal(invoke(cwd, tools.lua_setup, "-E", "-", data=padded), expected,
                       "Lua zero-padded line number")
         require_equal(invoke(cwd, CODEC, data=padded), reference,
                       "canonicalize padded line number")
@@ -111,12 +112,20 @@ def run_case(cwd, name, program):
         invoke(cwd, LUNOXC, "-o", dest.name, source.name)
         if not dest.read_bytes().startswith(b"\x1bLua\x55"):
             raise ValueError("lunoxc did not emit a Lua 5.5 chunk")
-        output = invoke(cwd, LUA, "-E", dest.name)
+        output = invoke(cwd, tools.lua_setup, "-E", dest.name)
         require_equal(output, expected, "Lua execution of lunoxc output")
 
 
 def main():
-    for exe in [LUA, LUAC, LUNOXC, CODEC]:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--lua", type=Path, default=LUA)
+    parser.add_argument("--luac", type=Path, default=LUAC)
+    parser.add_argument("--lua-setup", type=Path, help="Lua for reference-only execution checks")
+    tools = parser.parse_args()
+    tools.lua = tools.lua.resolve()
+    tools.luac = tools.luac.resolve()
+    tools.lua_setup = (tools.lua_setup or tools.lua).resolve()
+    for exe in [tools.lua, tools.luac, tools.lua_setup, LUNOXC, CODEC]:
         if not exe.is_file():
             print(f"missing {exe.name} executable", file=sys.stderr)
             return 1
@@ -125,7 +134,7 @@ def main():
     for name, source in cases.items():
         try:
             with tempfile.TemporaryDirectory() as tmp:
-                run_case(Path(tmp), name, source)
+                run_case(Path(tmp), name, source, tools)
         except (ValueError, OSError, subprocess.TimeoutExpired) as error:
             message = str(error) if isinstance(error, ValueError) else type(error).__name__
             print(f"FAIL {name}: {message}", file=sys.stderr)

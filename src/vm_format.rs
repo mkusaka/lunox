@@ -124,6 +124,7 @@ impl Lua {
             | "string longer than given size"
             | "string contains zeros"
             | "string length does not fit in given size"
+            | "result too long"
             | "number has no integer representation" => {
                 self.base_failure(name, args, index, None, &reason)
             }

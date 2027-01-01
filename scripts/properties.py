@@ -95,22 +95,23 @@ def generate_unpack(rng, index):
 
 
 def check_family(cwd, tools, family, cases, size):
+    errors = 0
     for offset in range(0, len(cases), size):
         batch = cases[offset:offset + size]
         source = '\n'.join('do\n' + case + '\nend' for case in batch).encode()
         try:
             compare(cwd, tools, source)
         except ValueError as error:
+            errors += 1
             for i, case in enumerate(batch):
                 try:
                     compare(cwd, tools, case.encode())
                 except ValueError as detail:
-                    raise SystemExit(
-                        f'{family} seed={tools.seed} index={offset+i}: {detail}\n{case}'
-                    ) from None
-            raise SystemExit(
-                f'{family} seed={tools.seed} offset={offset}: batch mismatch: {error}'
-            ) from None
+                    print(f'{family} seed={tools.seed} index={offset+i}: {detail}\n{case}')
+                    break
+            else:
+                print(f'{family} seed={tools.seed} offset={offset}: batch mismatch: {error}')
+    return errors
 
 
 def capture_subset(mask):
@@ -150,10 +151,13 @@ def main():
     parser.add_argument('--count', type=int, default=500)
     parser.add_argument('--hex-count', type=int, default=2500)
     parser.add_argument('--bin-dir', type=Path, default=ROOT / 'target/release')
+    parser.add_argument('--lua', type=Path, default=ROOT / 'target/reference/lua-5.5.1/src/lua')
+    parser.add_argument('--lua-setup', type=Path, help='Lua for chunk preparation')
     tools = parser.parse_args()
     if tools.count < 1 or tools.hex_count < 1:
         parser.error('counts must be positive')
-    tools.lua = ROOT / 'target/reference/lua-5.5.1/src/lua'
+    tools.lua = tools.lua.resolve()
+    tools.lua_setup = (tools.lua_setup or tools.lua).resolve()
     tools.lunox = tools.bin_dir.resolve() / 'lunox'
     tools.lunoxc = tools.bin_dir.resolve() / 'lunoxc'
     rng = random.Random(tools.seed)
@@ -163,15 +167,17 @@ def main():
     hex_cases = [generate_hex(hex_rng, i) for i in range(tools.hex_count)]
     unpack_rng = random.Random(tools.seed)
     unpack_cases = [generate_unpack(unpack_rng, i) for i in range(140)]
+    failed = False
     with tempfile.TemporaryDirectory() as cwd:
-        check_family(cwd, tools, 'captures', [capture_subset(i) for i in range(64)], 8)
-        print("Passed all 64 capture subsets")
-        check_family(cwd, tools, 'general', cases, 25)
-        check_family(cwd, tools, 'hex', hex_cases, 100)
-        check_family(cwd, tools, 'unpack', unpack_cases, 10)
-    print(f'Passed {len(unpack_cases)} unpack cases, seed={tools.seed}')
-    print(f'Passed {tools.count} general and {tools.hex_count} hex cases, seed={tools.seed}')
+        for family, inputs, size in [('captures', [capture_subset(i) for i in range(64)], 8),
+                                     ('general', cases, 25), ('hex', hex_cases, 100),
+                                     ('unpack', unpack_cases, 10)]:
+            errors = check_family(cwd, tools, family, inputs, size)
+            failed |= bool(errors)
+            if not errors:
+                print(f'Passed {len(inputs)} {family} cases, seed={tools.seed}')
+    return int(failed)
 
 
 if __name__ == '__main__':
-    main()
+    raise SystemExit(main())
