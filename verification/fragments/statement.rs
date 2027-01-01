@@ -589,10 +589,11 @@ pub(crate) closed spec fn given(es: Seq<Expr>, g: Scope, x: Ctx, s: Store) -> Op
     if tail_open(es) { None } else { evals(es, g, x, s) }
 }
 
-// The value lists of assignments and declarations have no theorem yet when
-// an item can call.
-pub(crate) closed spec fn calm(es: Seq<Expr>, g: Scope, x: Ctx, s: Store) -> Option<(Seq<Value>, Store)> {
-    if quiet_list(es) { given(es, g, x, s) } else { None }
+// The value list of an assignment. A last item that is a local is moved from
+// its own register, and the items before it are then adjusted as a list of
+// their own, which has no theorem when that list ends open.
+pub(crate) closed spec fn sourced(es: Seq<Expr>, g: Scope, x: Ctx, s: Store) -> Option<(Seq<Value>, Store)> {
+    if es.len() > 0 && es.last() is Var && tail_open(es.drop_last()) { None } else { given(es, g, x, s) }
 }
 
 pub(crate) closed spec fn padded(vs: Seq<Value>, n: int) -> Seq<Value> {
@@ -762,10 +763,12 @@ pub(crate) closed spec fn puts(s: Store, refs: Seq<Ref>, vs: Seq<Value>, i: int)
 // stores run from the right.
 pub(crate) closed spec fn assignment(targets: Seq<Expr>, values: Seq<Expr>, g: Scope) -> Act {
     |x: Ctx, s: Store| match places_of(targets, g, x, s) {
-        Some((refs, t)) => match calm(values, g, x, t) {
-            Some((vs, u)) => Some(puts(u, refs, padded(vs, refs.len() as int), 0)),
-            None => None,
-        },
+        Some((refs, t)) => if quiet_list(values) || all_slots(refs) {
+            match sourced(values, g, x, t) {
+                Some((vs, u)) => Some(puts(u, refs, padded(vs, refs.len() as int), 0)),
+                None => None,
+            }
+        } else { None },
         None => None,
     }
 }
@@ -783,7 +786,7 @@ pub(crate) closed spec fn carries(x: Ctx, code: Seq<u32>, c: Snapshot, d: Snapsh
 
 pub(crate) closed spec fn valued(a: Gen, b: Gen, values: Seq<Expr>, srcs: Seq<int>, lo: int) -> bool {
     forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(a.code.len() as int, b, x, code, c) ==>
-        match calm(values, a.scope, x, store(b, x, c)) {
+        match sourced(values, a.scope, x, store(b, x, c)) {
             None => true,
             Some(out) => exists |d: Snapshot| #[trigger] carries(x, code, c, d, padded(out.0, srcs.len() as int), srcs, lo,
                 b.code.len() as int)
@@ -797,14 +800,15 @@ proof fn listed(a: Gen, b: Gen, values: Seq<Expr>, next: int, count: int)
 {
     let srcs = sources(next, count, None);
     assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(a.code.len() as int, b, x, code, c)
-        && calm(values, a.scope, x, store(b, x, c)).is_some() implies
-        exists |d: Snapshot| #[trigger] carries(x, code, c, d, padded(calm(values, a.scope, x, store(b, x, c)).unwrap().0, count), srcs,
+        && sourced(values, a.scope, x, store(b, x, c)).is_some() implies
+        exists |d: Snapshot| #[trigger] carries(x, code, c, d, padded(sourced(values, a.scope, x, store(b, x, c)).unwrap().0, count), srcs,
             next, b.code.len() as int)
-            && reflects(b, x, c, d, calm(values, a.scope, x, store(b, x, c)).unwrap().1) by {
-        let vs = padded(calm(values, a.scope, x, store(b, x, c)).unwrap().0, count);
-        evals_pure(values, a.scope, x, store(b, x, c));
+            && reflects(b, x, c, d, sourced(values, a.scope, x, store(b, x, c)).unwrap().1) by {
+        let vs = padded(sourced(values, a.scope, x, store(b, x, c)).unwrap().0, count);
+        let u = sourced(values, a.scope, x, store(b, x, c)).unwrap().1;
+        evals_len(values, a.scope, x, store(b, x, c));
         let d = choose |d: Snapshot| #[trigger] holds(x, code, c, d, vs, next, b.code.len() as int)
-            && reflects(b, x, c, d, store(b, x, c));
+            && reflects(b, x, c, d, u);
         assert forall |i: int| 0 <= i < srcs.len() implies 0 <= #[trigger] srcs[i] < x.l.regs.len() && d.0[srcs[i]] == vs[i] by {
             assert(d.0[next + i] == vs[i]);
         }
@@ -823,31 +827,24 @@ proof fn last_local(a: Gen, b: Gen, values: Seq<Expr>, next: int, count: int, re
     slot_below(a, last->Var_0@);
     assert(values.drop_last() =~= values.take(count - 1));
     assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(a.code.len() as int, b, x, code, c)
-        && calm(values, a.scope, x, store(b, x, c)).is_some() implies
-        exists |d: Snapshot| #[trigger] carries(x, code, c, d, padded(calm(values, a.scope, x, store(b, x, c)).unwrap().0, count), srcs,
+        && sourced(values, a.scope, x, store(b, x, c)).is_some() implies
+        exists |d: Snapshot| #[trigger] carries(x, code, c, d, padded(sourced(values, a.scope, x, store(b, x, c)).unwrap().0, count), srcs,
             next, b.code.len() as int)
-            && reflects(b, x, c, d, calm(values, a.scope, x, store(b, x, c)).unwrap().1) by {
+            && reflects(b, x, c, d, sourced(values, a.scope, x, store(b, x, c)).unwrap().1) by {
         let s = store(b, x, c);
-        evals_pure(values.take(count - 1), a.scope, x, s);
-        evals_pure(values, a.scope, x, s);
-        assert(!tail_open(values.take(count - 1))) by {
-            let head = values.take(count - 1);
-            if head.len() > 0 {
-                assert(evals(head, a.scope, x, s).is_some());
-                assert forall |j: int| 0 <= j < head.drop_last().len() implies calls_free(#[trigger] head.drop_last()[j]) by {
-                    assert(head.drop_last()[j] == values[j]);
-                }
-                evals_pure(head.drop_last(), a.scope, x, s);
-                assert(eval(head.last(), a.scope, x, s).is_some());
-                assert(calls_free(values[count - 2]));
-            }
-        }
-        let head = evals(values.take(count - 1), a.scope, x, s).unwrap().0;
-        let vs = padded(calm(values, a.scope, x, s).unwrap().0, count);
+        let front = values.take(count - 1);
+        assert(values.last() == last);
+        evals_len(front, a.scope, x, s);
+        let (head, t) = evals(front, a.scope, x, s).unwrap();
+        assert(front =~= values.drop_last());
+        assert(!tail_open(front));
+        assert(sourced(values, a.scope, x, s) == given(values, a.scope, x, s));
+        assert(place_of(last, a.scope, x, t) == Some((Ref::Slot(reg as int), t)));
+        assert(eval(last, a.scope, x, t) == Some((t.locals[reg as int], t)));
+        let vs = padded(sourced(values, a.scope, x, s).unwrap().0, count);
         let d = choose |d: Snapshot| #[trigger] holds(x, code, c, d, padded(head, count - 1), next, b.code.len() as int)
-            && reflects(b, x, c, d, s);
-        assert(place_of(last, a.scope, x, s) == Some((Ref::Slot(reg as int), s)));
-        assert(eval(last, a.scope, x, s) == Some((s.locals[reg as int], s)));
+            && reflects(b, x, c, d, t);
+        assert(t.locals == c.0.take(b.top));
         assert(d.0[reg as int] == c.0[reg as int]);
         assert forall |i: int| 0 <= i < srcs.len() implies 0 <= #[trigger] srcs[i] < x.l.regs.len() && d.0[srcs[i]] == vs[i] by {
             if i < count - 1 { assert(d.0[next + i] == padded(head, count - 1)[i]); }
@@ -1008,11 +1005,17 @@ proof fn mirrored(g: Gen, x: Ctx, code: Seq<u32>, d: Snapshot, places: Seq<Place
 pub(crate) closed spec fn fills(a: Gen, b: Gen, places: Seq<Place>, values: Seq<Expr>) -> bool {
     forall |x: Ctx, code: Seq<u32>, c: Snapshot, refs: Seq<Ref>| #[trigger] begins(a.code.len() as int, b, x, code, c)
         && #[trigger] pointed(x, c.0, places, refs) ==>
-        match calm(values, a.scope, x, store(b, x, c)) {
+        match sourced(values, a.scope, x, store(b, x, c)) {
             None => true,
-            Some(out) => exists |d: Snapshot| #[trigger] ended(b, x, code, c, d,
-                puts(store(b, x, c), refs, padded(out.0, refs.len() as int), 0)),
+            // The words read a captured target table at the store, after the
+            // values, so a value that calls needs local targets.
+            Some(out) => (quiet_list(values) || all_slots(refs)) ==> exists |d: Snapshot| #[trigger] ended(b, x, code, c, d,
+                puts(out.1, refs, padded(out.0, refs.len() as int), 0)),
         }
+}
+
+pub(crate) closed spec fn all_slots(refs: Seq<Ref>) -> bool {
+    forall |i: int| 0 <= i < refs.len() ==> #[trigger] refs[i] is Slot
 }
 
 proof fn stored_all(a: Gen, ready: Gen, b: Gen, places: Seq<Place>, values: Seq<Expr>, srcs: Seq<int>, next: int)
@@ -1026,17 +1029,24 @@ proof fn stored_all(a: Gen, ready: Gen, b: Gen, places: Seq<Place>, values: Seq<
     grown(a, ready, b);
     let start = a.code.len() as int;
     assert forall |x: Ctx, code: Seq<u32>, c: Snapshot, refs: Seq<Ref>| #[trigger] begins(start, b, x, code, c)
-        && #[trigger] pointed(x, c.0, places, refs) && calm(values, a.scope, x, store(b, x, c)).is_some() implies
-        exists |d: Snapshot| #[trigger] ended(b, x, code, c, d, puts(store(b, x, c), refs,
-            padded(calm(values, a.scope, x, store(b, x, c)).unwrap().0, refs.len() as int), 0)) by {
+        && #[trigger] pointed(x, c.0, places, refs) && sourced(values, a.scope, x, store(b, x, c)).is_some()
+        && (quiet_list(values) || all_slots(refs)) implies
+        exists |d: Snapshot| #[trigger] ended(b, x, code, c, d, puts(sourced(values, a.scope, x, store(b, x, c)).unwrap().1, refs,
+            padded(sourced(values, a.scope, x, store(b, x, c)).unwrap().0, refs.len() as int), 0)) by {
         let s = store(b, x, c);
         earlier(start, ready, b, x, code, c);
-        evals_pure(values, a.scope, x, s);
-        let vs = padded(calm(values, a.scope, x, s).unwrap().0, srcs.len() as int);
+        evals_len(values, a.scope, x, s);
+        let u = sourced(values, a.scope, x, s).unwrap().1;
+        let vs = padded(sourced(values, a.scope, x, s).unwrap().0, srcs.len() as int);
         let d = choose |d: Snapshot| #[trigger] carries(x, code, c, d, vs, srcs, next, ready.code.len() as int)
-            && reflects(ready, x, c, d, s);
-        onward(start, ready, b, x, code, c, d, next);
+            && reflects(ready, x, c, d, u);
+        if quiet_list(values) { evals_pure(values, a.scope, x, s); }
+        carried_on(start, ready, b, x, code, c, d, u, next);
         assert forall |j: int| 0 <= j < places.len() implies denotes(x, d.0, #[trigger] places[j], refs[j]) by {
+            if all_slots(refs) {
+                assert(refs[j] is Slot);
+                assert(denotes(x, c.0, places[j], refs[j]));
+            }
             kept_place(x, c.0, d.0, places[j], refs[j], next);
         }
         assert(aimed(x, d.0, places, refs, srcs));
@@ -1045,7 +1055,7 @@ proof fn stored_all(a: Gen, ready: Gen, b: Gen, places: Seq<Place>, values: Seq<
         quiet(b, x, code, d, places, refs, srcs, 0, b.code.len() as int);
         mirrored(b, x, code, d, places, refs, srcs, vs, 0, b.code.len() as int);
         join(x.l, code, c, d, e);
-        assert(ended(b, x, code, c, e, puts(s, refs, vs, 0)));
+        assert(ended(b, x, code, c, e, puts(u, refs, vs, 0)));
     }
 }
 
@@ -1055,17 +1065,23 @@ proof fn one_field(a: Gen, b: Gen, places: Seq<Place>, values: Seq<Expr>)
     ensures fills(a, b, places, values),
 {
     assert forall |x: Ctx, code: Seq<u32>, c: Snapshot, refs: Seq<Ref>| #[trigger] begins(a.code.len() as int, b, x, code, c)
-        && #[trigger] pointed(x, c.0, places, refs) && calm(values, a.scope, x, store(b, x, c)).is_some() implies
-        exists |d: Snapshot| #[trigger] ended(b, x, code, c, d, puts(store(b, x, c), refs,
-            padded(calm(values, a.scope, x, store(b, x, c)).unwrap().0, refs.len() as int), 0)) by {
+        && #[trigger] pointed(x, c.0, places, refs) && sourced(values, a.scope, x, store(b, x, c)).is_some()
+        && (quiet_list(values) || all_slots(refs)) implies
+        exists |d: Snapshot| #[trigger] ended(b, x, code, c, d, puts(sourced(values, a.scope, x, store(b, x, c)).unwrap().1, refs,
+            padded(sourced(values, a.scope, x, store(b, x, c)).unwrap().0, refs.len() as int), 0)) by {
         let s = store(b, x, c);
         assert(values.drop_last() =~= Seq::empty());
         assert(evals(values.drop_last(), a.scope, x, s) == Some((Seq::<Value>::empty(), s)));
-        pure(values[0], a.scope, x, s);
-        let v = eval(values[0], a.scope, x, s).unwrap().0;
-        let vs = padded(calm(values, a.scope, x, s).unwrap().0, 1);
-        assert(vs[0] == v);
         assert(denotes(x, c.0, places[0], refs[0]));
+        // A Local is not a field store, so a field place cannot be a slot.
+        assert(!(refs[0] is Slot));
+        assert(quiet_list(values));
+        assert(calls_free(values[0]));
+        pure(values[0], a.scope, x, s);
+        evals_pure(values, a.scope, x, s);
+        let v = eval(values[0], a.scope, x, s).unwrap().0;
+        let vs = padded(sourced(values, a.scope, x, s).unwrap().0, 1);
+        assert(vs[0] == v);
         let d = choose |d: Snapshot| #[trigger] field_done(x, code, c, d, refs[0], v, store(b, x, c), b.code.len() as int, a.top);
         assert(d.0.take(b.top) =~= c.0.take(b.top));
         assert(d.0.skip(x.l.regs.len() as int) =~= c.0.skip(x.l.regs.len() as int));
@@ -1095,7 +1111,6 @@ proof fn all_assigned(a: Gen, mid: Gen, b: Gen, targets: Seq<Expr>, values: Seq<
         onward(start, mid, b, x, code, c, d, a.top);
         assert(begins(mid.code.len() as int, b, x, code, d));
         assert(pointed(x, d.0, places, refs));
-        evals_pure(values, a.scope, x, s);
         let t = act(x, s).unwrap();
         let e = choose |e: Snapshot| #[trigger] ended(b, x, code, d, e, t);
         join(x.l, code, c, d, e);
@@ -1192,15 +1207,15 @@ proof fn local_assigned(a: Gen, b: Gen, targets: Seq<Expr>, values: Seq<Expr>, d
         assert(evals(values.drop_last(), a.scope, x, s) == Some((Seq::<Value>::empty(), s)));
         assert(place_of(targets[0], a.scope, x, s) == Some((Ref::Slot(dest), s)));
         let refs = places_of(targets, a.scope, x, s).unwrap().0;
-        pure(values[0], a.scope, x, s);
         let out = eval(values[0], a.scope, x, s).unwrap();
         let d = run(start, b, meaning(values[0], a.scope), dest, a.top, true, x, code, c);
-        let vs = padded(calm(values, a.scope, x, s).unwrap().0, 1);
+        let vs = padded(sourced(values, a.scope, x, s).unwrap().0, 1);
         assert(vs[0] == out.0);
-        assert(puts(s, refs, vs, 1) == s);
-        assert(puts(s, refs, vs, 0) == put(s, Ref::Slot(dest), out.0));
+        let u = out.1;
+        assert(u.locals == c.0.take(b.top));
+        assert(puts(u, refs, vs, 1) == u);
+        assert(puts(u, refs, vs, 0) == put(u, Ref::Slot(dest), out.0));
         assert(d.0.take(b.top) =~= c.0.take(b.top).update(dest, out.0));
-        assert(d.0.skip(x.l.regs.len() as int) =~= c.0.skip(x.l.regs.len() as int));
         assert(ended(b, x, code, c, d, act(x, s).unwrap()));
     }
 }
@@ -1208,7 +1223,7 @@ proof fn local_assigned(a: Gen, b: Gen, targets: Seq<Expr>, values: Seq<Expr>, d
 // Declarations
 
 pub(crate) closed spec fn declaration(names: Seq<String>, values: Seq<Expr>, g: Scope) -> Act {
-    |x: Ctx, s: Store| match calm(values, g, x, s) {
+    |x: Ctx, s: Store| match given(values, g, x, s) {
         Some((vs, t)) => Some(Store { locals: t.locals + padded(vs, names.len() as int), ..t }),
         None => None,
     }
@@ -1260,14 +1275,14 @@ proof fn all_declared(a: Gen, ready: Gen, b: Gen, names: Seq<String>, values: Se
         exists |d: Snapshot| #[trigger] ended(b, x, code, c, d, act(x, store(a, x, c)).unwrap()) by {
         assert(starts(start, ready, x, code, c));
         let s = store(a, x, c);
-        evals_pure(values, a.scope, x, s);
-        let vs = padded(calm(values, a.scope, x, s).unwrap().0, names.len() as int);
-        let d = choose |d: Snapshot| #[trigger] holds(x, code, c, d, vs, a.top, ready.code.len() as int) && reflects(ready, x, c, d, s);
+        let (given_values, t) = given(values, a.scope, x, s).unwrap();
+        let vs = padded(given_values, names.len() as int);
+        let d = choose |d: Snapshot| #[trigger] holds(x, code, c, d, vs, a.top, ready.code.len() as int) && reflects(ready, x, c, d, t);
+        assert(t.locals == s.locals);
         assert forall |i: int| 0 <= i < b.top implies d.0.take(b.top)[i] == #[trigger] (s.locals + vs)[i] by {
             if i < a.top { assert(d.0[i] == c.0[i]); } else { assert(d.0[a.top + (i - a.top)] == vs[i - a.top]); }
         }
         assert(d.0.take(b.top) =~= s.locals + vs);
-        assert(d.0.skip(x.l.regs.len() as int) =~= c.0.skip(x.l.regs.len() as int));
         assert(ended(b, x, code, c, d, act(x, s).unwrap()));
     }
 }
@@ -1813,7 +1828,7 @@ pub(crate) closed spec fn stmt_step(st: Stmt, g: Scope, x: Ctx, s: Store) -> Ste
 {
     match st {
         Stmt::Call(expr) => kept(g, normal(called(expr, g, x, s))),
-        Stmt::Local(names, values) => match calm(values@, g, x, s) {
+        Stmt::Local(names, values) => match given(values@, g, x, s) {
             Some((vs, t)) => Some((bound(g, names@, s.locals.len() as int), Outcome::Normal,
                 Store { locals: t.locals + padded(vs, names@.len() as int), ..t })),
             None => None,
@@ -2354,6 +2369,84 @@ proof fn one_request(f: i64, v: i64, args: Vec<Expr>, g: Scope, x: Ctx, s: Store
     assert(evals(es.drop_last(), g, x, s) == Some((seq![Value::Int(f)], s)));
     assert(es.last() == Expr::Int(v));
     assert(evals(es, g, x, s).unwrap().0 =~= seq![Value::Int(f), Value::Int(v)]);
+}
+
+// `f()` with no arguments that the world answers with one value.
+proof fn answered_call(f: i64, e: Expr, args: Vec<Expr>, g: Scope, x: Ctx, s: Store, h: Heap, v: Value)
+    requires
+        e == Expr::Call(Box::new(Expr::Int(f)), args, 1), args@ == Seq::<Expr>::empty(),
+        super::super::capture::detached(&x.l, 0), h.outside.len() == s.outside.len(),
+        world(Request::Call(1), seq![Value::Int(f)], Heap { outside: s.outside, log: s.log, id: s.id })
+            == Some((seq![v], h)),
+    ensures eval(e, g, x, s) == Some((v, Store { locals: s.locals, outside: h.outside, log: h.log, id: h.id })),
+{
+    assert(eval(Expr::Int(f), g, x, s) == Some((Value::Int(f), s)));
+    assert(evals(args@, g, x, s) == Some((Seq::<Value>::empty(), s)));
+    assert(seq![Value::Int(f)] + Seq::<Value>::empty() =~= seq![Value::Int(f)]);
+}
+
+// `x = f() <op> g()` with a local x: the second request sees the heap the first
+// one left, and the store goes to x after both.
+proof fn two_operands(op: &'static str, e: Expr, first: Expr, second: Expr, none: Vec<Expr>, no: Vec<Expr>,
+                      targets: Seq<Expr>, values: Seq<Expr>, g: Scope, x: Ctx, s: Store, h: Heap, k: Heap,
+                      v: Value, w: Value)
+    requires
+        first == Expr::Call(Box::new(Expr::Int(1)), none, 1), none@ == Seq::<Expr>::empty(),
+        second == Expr::Call(Box::new(Expr::Int(2)), no, 1), no@ == Seq::<Expr>::empty(),
+        e == Expr::Binary(op, Box::new(first), Box::new(second), None), !logical(op@), operate(op@, v, w).is_some(),
+        targets.len() == 1, targets[0] is Var, slot(targets[0]->Var_0@, g) == Some(0usize), s.locals.len() > 0,
+        values == seq![e],
+        super::super::capture::detached(&x.l, 0), h.outside.len() == s.outside.len(), k.outside.len() == s.outside.len(),
+        world(Request::Call(1), seq![Value::Int(1)], Heap { outside: s.outside, log: s.log, id: s.id })
+            == Some((seq![v], h)),
+        world(Request::Call(1), seq![Value::Int(2)], h) == Some((seq![w], k)),
+    ensures assignment(targets, values, g)(x, s) == Some(Store {
+        locals: s.locals.update(0, operate(op@, v, w).unwrap()), outside: k.outside, log: k.log, id: k.id }),
+{
+    let t = Store { locals: s.locals, outside: h.outside, log: h.log, id: h.id };
+    let u = Store { locals: s.locals, outside: k.outside, log: k.log, id: k.id };
+    let r = operate(op@, v, w).unwrap();
+    answered_call(1, first, none, g, x, s, h, v);
+    answered_call(2, second, no, g, x, t, k, w);
+    assert(eval(e, g, x, s) == combine(op@, v, second, g, x, t));
+    assert(eval(e, g, x, s) == Some((r, u)));
+    assert(targets.drop_last() =~= Seq::empty() && values.drop_last() =~= Seq::empty());
+    assert(places_of(targets.drop_last(), g, x, s) == Some((Seq::<Ref>::empty(), s)));
+    assert(place_of(targets[0], g, x, s) == Some((Ref::Slot(0), s)));
+    let refs = Seq::<Ref>::empty().push(Ref::Slot(0));
+    assert(places_of(targets, g, x, s) == Some((refs, s)));
+    assert(evals(values.drop_last(), g, x, s) == Some((Seq::<Value>::empty(), s)));
+    assert(values.last() == e);
+    assert(sourced(values, g, x, s) == Some((Seq::<Value>::empty().push(r), u)));
+    let vs = padded(Seq::<Value>::empty().push(r), 1);
+    assert(vs[0] == r);
+    assert(puts(u, refs, vs, 1) == u);
+    assert(puts(u, refs, vs, 0) == put(u, Ref::Slot(0), r));
+}
+
+// `local y = t[f()]`: the table is found first and read in the heap f left.
+proof fn keyed_by_call(e: Expr, key: Expr, table: Expr, none: Vec<Expr>, g: Scope, x: Ctx, s: Store, h: Heap,
+                       id: usize, v: Value)
+    requires
+        key == Expr::Call(Box::new(Expr::Int(1)), none, 1), none@ == Seq::<Expr>::empty(),
+        e == Expr::Index(Box::new(table), Box::new(key)), table is Var, slot(table->Var_0@, g) == Some(0usize),
+        g.vararg is None, s.locals.len() > 0, s.locals[0] == Value::Table(id), v == Value::Int(5),
+        super::super::capture::detached(&x.l, 0), h.outside.len() == s.outside.len(),
+        world(Request::Call(1), seq![Value::Int(1)], Heap { outside: s.outside, log: s.log, id: s.id })
+            == Some((seq![v], h)),
+    ensures eval(e, g, x, s) == Some((raw(h.log, Address { table: id, key: v }),
+        Store { locals: s.locals, outside: h.outside, log: h.log, id: h.id })),
+{
+    let t = Store { locals: s.locals, outside: h.outside, log: h.log, id: h.id };
+    answered_call(1, key, none, g, x, s, h, v);
+    assert(place_of(table, g, x, s) == Some((Ref::Slot(0), s)));
+    assert(eval(table, g, x, s) == Some((Value::Table(id), s)));
+    assert(!hidden(table, g));
+    assert(!pending(table, key, g, x));
+    assert(supported_key(v)) by { reveal(supported_key); }
+    let at = Address { table: id, key: v };
+    assert(place_of(e, g, x, s) == Some((Ref::Field(at), t)));
+    assert(deref(Ref::Field(at), t) == raw(h.log, at));
 }
 
 proof fn break_step(a: Gen, b: Gen, st: Stmt)
