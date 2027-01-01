@@ -356,6 +356,20 @@ static void *constructor_alloc(lua_State *L,int tag,size_t bytes) {
     return p ? p : client_resize(L,NULL,tag,bytes);
 }
 
+static int reserve_parser_child(lua_State *L,int64_t id) {
+    Identity *node=*identity_slot(L,id);
+    if (!node || node->id>=0) abort();
+    PrototypeAddress *main=((FunctionAddress *)node)->prototype;
+    /* The reader may install a custom allocator after the main closure
+     * was created with the default allocator and no prototype chain. */
+    if (!main) return 1;
+    PrototypeAddress *next=constructor_alloc(L,PROTOTYPE_TAG,PROTOTYPE_BYTES);
+    if (!next) return 0;
+    *next=(PrototypeAddress){NULL,main->next_child};
+    main->next_child=next;
+    return 1;
+}
+
 static int register_constructor(lua_State *L,int64_t id,int function,uint64_t layout[2]) {
     if (function) {
         /* A parser closure carries the anchor identity in place of the
@@ -1471,12 +1485,18 @@ retry_request:
             if (!transfer(L->fd,reply,sizeof(reply),1)) abort();
             continue;
         }
-        if (status == LX_NEW_TABLE || status == LX_NEW_CLOSURE || status == LX_BEGIN_RESIZE) {
-            uint64_t layout[2];
-            if (n!=sizeof(layout) || !transfer(L->fd,layout,sizeof(layout),0)) abort();
+        if (status == LX_NEW_TABLE || status == LX_NEW_CLOSURE || status == LX_BEGIN_RESIZE ||
+            status == LX_PARSER_CHILD) {
+            int accepted;
+            if (status == LX_PARSER_CHILD) {
+                accepted=reserve_parser_child(L,value);
+            } else {
+                uint64_t layout[2];
+                if (n!=sizeof(layout) || !transfer(L->fd,layout,sizeof(layout),0)) abort();
+                accepted=status==LX_BEGIN_RESIZE ? begin_resize(L,&pending,value,layout)
+                         : register_constructor(L,value,status==LX_NEW_CLOSURE,layout);
+            }
             unsigned char reply[40]="objectready";
-            int accepted=status==LX_BEGIN_RESIZE ? begin_resize(L,&pending,value,layout)
-                                     : register_constructor(L,value,status==LX_NEW_CLOSURE,layout);
             int64_t id=accepted ? value : 0;
             memcpy(reply+16,&id,sizeof(id));
             if (!transfer(L->fd,reply,sizeof(reply),1)) abort();

@@ -8,6 +8,22 @@ pub(super) struct Window {
 }
 
 impl Window {
+    fn record_return(&mut self, base: usize, registers: &[Slot]) {
+        let mut values = self.values.borrow_mut();
+        if base < self.start {
+            values.splice(..0, std::iter::repeat_n(Value::Nil, self.start - base));
+            self.start = base;
+        }
+        let offset = base - self.start;
+        let end = offset + registers.len();
+        if end > values.len() {
+            values.resize(end, Value::Nil);
+        }
+        for (value, register) in values[offset..end].iter_mut().zip(registers) {
+            *value = register.borrow().clone();
+        }
+    }
+
     pub(super) fn overwrite(&self, start: usize, count: usize) {
         let mut values = self.values.borrow_mut();
         let end = (start + count).saturating_sub(self.start).min(values.len());
@@ -59,6 +75,13 @@ impl Lua {
         let Some(base) = caller.registered_call_base(owner) else {
             return;
         };
+        if let Some(window) = &mut caller.retired_window
+            && !window.values.borrow().is_empty()
+        {
+            // A shorter return only covers part of the caller's old stack.
+            window.record_return(base, registers);
+            return;
+        }
         let values = registers.iter().map(|slot| slot.borrow().clone()).collect();
         let windows = &mut self.peer.as_mut().unwrap().windows;
         caller.retired_window = Some(windows.save(base, values));

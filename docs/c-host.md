@@ -88,14 +88,14 @@ Two differences remain, and the script normalizes only those.
   boundary. The main text prototype reserves its initial 16-byte
   instruction vector before the next reader call. Guest text loads also
   reserve the first scanner-anchor rehash before refilling the reader.
-  Lexer growth, guest
-  lexer and instruction buffers, instruction-vector resizing, child
-  prototype storage and other scanner allocations remain open.
-  Streamed C text loads also reserve each child prototype header on entry
-  to its body, before parsing the parameter list. The main closure owns
-  these reservations. Independent child prototype lifetimes, other load
-  paths for child prototypes, child arrays and other scanner allocations
-  remain open.
+  Streamed C and guest text loads reserve each child prototype header
+  on entry to its body, before parsing the parameter list. The comparison
+  refuses the second child allocation and checks whether the reader
+  refills, including a successful allocator retry. The main closure
+  owns these reservations. Guest constructor retries use the constructor
+  acknowledgment path. Lexer growth, guest lexer and instruction buffers,
+  instruction-vector resizing, child prototype lifetimes, contiguous
+  child prototypes, child arrays and other scanner allocations remain open.
   Ordinary and fixed C binary loaders reserve the anchor array for the
   first saved string before requesting more input. The comparison
   checks allocator refusal and retry for streamed and contiguous
@@ -343,6 +343,8 @@ and control flow through callbacks.
   clears stale references to edited guards before collecting. A separate
   case collects between the returning call and the failed call and checks
   that the inactive reference neither prevents finalization nor reappears.
+  Another case checks that a short returning call leaves an earlier
+  temporary beyond its register range visible when the next call fails.
   C package openers take default paths from the client's Lua headers.
   Versioned `LUA_PATH` and `LUA_CPATH` variables take precedence over the
   corresponding unversioned variables. A truthy registry `LUA_NOENV`

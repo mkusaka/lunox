@@ -2354,6 +2354,7 @@ impl Lua {
         first: Rc<Vec<u8>>,
         label: Rc<Vec<u8>>,
         refill: LoadRefill,
+        _parser_closure: Option<usize>,
     ) -> Result<ControlFlow<Values, crate::compiler::Parsed<crate::compiler::ParsedChunk>>> {
         let depth = self.native_depth + self.sync_dispatches;
         let allow_deep = self.depth < 10;
@@ -2364,6 +2365,16 @@ impl Lua {
         }
         let mut failure = None;
         let mut fill = |source: &mut Vec<u8>, level: usize, event| {
+            #[cfg(all(feature = "c-host", target_os = "linux"))]
+            if let Some(id) = _parser_closure
+                && matches!(event, crate::lexer::ParseEvent::ChildPrototype)
+            {
+                let saved = self.debug_state.failed.as_ref().map_or(0, Vec::len);
+                if let Err(error) = self.host_parser_child(id) {
+                    failure = Some(self.reader_error(error, saved));
+                    return false;
+                }
+            }
             let piece = refill(self, level - depth, event).and_then(|piece| match piece {
                 ControlFlow::Continue(piece) => {
                     if matches!(event, crate::lexer::ParseEvent::ChildPrototype) {
@@ -2569,7 +2580,7 @@ impl Lua {
             // protected entry has already folded its outer charges
             // into native_depth and cleared sync_dispatches.
             let parsed = if let Some((first, refill)) = streamed {
-                match self.parse_text_reader(first, label.clone(), refill)? {
+                match self.parse_text_reader(first, label.clone(), refill, closure.id)? {
                     ControlFlow::Break(values) => return Ok(values),
                     ControlFlow::Continue(parsed) => parsed,
                 }

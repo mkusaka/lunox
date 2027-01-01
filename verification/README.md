@@ -1226,6 +1226,23 @@ into A. Source checks pin the operand forms, integer and truth
 predicates, condition completion and paired jump. Float comparisons
 and yielding metamethod comparisons remain outside this projection.
 
+The executable `yielding-comparisons.lua` case checks a separate finite
+slice. A callable comparison method yields its two operands under
+`xpcall`. It resumes with nil, false, a truthy zero, or a raised object.
+The case checks both EQ condition bits, register operand reversal for LT
+and LE, and integer LTI and reversed float GEI. It checks that dispatch
+uses the first returned value, that the method runs once per comparison,
+and that the protected handler receives the identical error object only
+on failure. The compatibility corpus runs source and generated chunks.
+`scripts/bytecode.py` additionally runs Lua-produced debug and stripped
+chunks on Lunox and Lunox-produced debug chunks on Lua. The Lunox
+source run rejects a mutation that clears the condition bit of every
+parked test destination. The Lua bytecode run rejects a compiler
+mutation that drops the float bit from GEI. The remaining obligations
+cover arbitrary lowering, method dispatch, and suspended and unwound
+frames.
+
+
 The `execute_register_load` specialization distinguishes signed
 integer and float immediates, direct and extended pool operands,
 boolean loads, and the inclusive LOADNIL range. A validated LOADKX

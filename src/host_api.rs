@@ -1262,6 +1262,22 @@ impl Lua {
         )
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn host_parser_child(&mut self, closure: usize) -> Result<()> {
+        let peer = self.peer.as_ref().ok_or("no host")?;
+        if !peer.custom_allocator {
+            return Ok(());
+        }
+        let wire = *peer
+            .identities
+            .get(&super::gc::Object::Function(closure))
+            .ok_or("missing parser closure")?;
+        if !Self::host_reserve(Reply::ParserChild, wire, &[])? {
+            return self.host_quota_error();
+        }
+        Ok(())
+    }
+
     // Opening the main text function anchors its constant cache before
     // scanning the first token. Only the host anchor storage needs resizing.
     #[cfg(target_os = "linux")]

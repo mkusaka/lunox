@@ -176,12 +176,13 @@ static int guest_parser_quota_reader(lua_State *L) {
     return 1;
 }
 
-static void guest_parser_anchor_quota(void) {
-    for (int mode = 0; mode < 3; ++mode) {
-        int binary = mode == 1, growth = mode == 2;
+static void guest_parser_quota(void) {
+    for (int mode = 0; mode < 4; ++mode) {
+        int binary = mode == 1, growth = mode == 2, child = mode == 3;
         for (int refusals = 0; refusals <= 2; ++refusals) {
             ParserQuota probe = {
-                .binary_mode = binary, .refusals = refusals, .growth_quota = growth
+                .binary_mode = binary, .refusals = refusals, .growth_quota = growth,
+                .child_quota = child
             };
             lua_State *L = lua_newstate(parser_alloc, &probe, 42);
             assert(L);
@@ -201,18 +202,19 @@ static void guest_parser_anchor_quota(void) {
             assert(lua_pcall(L, 2, 2, 0) == LUA_OK);
             probe.enabled = 0;
             if (refusals == 2) {
-                assert(lua_isnil(L, 1) && probe.protos == growth && probe.reads == 1);
+                assert(lua_isnil(L, 1) && probe.protos == growth + 2 * child && probe.reads == 1);
                 assert(!strcmp(lua_tostring(L, 2), "not enough memory"));
             } else {
-                assert(lua_isfunction(L, 1) && lua_isnil(L, 2) && probe.protos == 1);
+                assert(lua_isfunction(L, 1) && lua_isnil(L, 2) && probe.protos == 1 + 2 * child);
                 assert(probe.reads == (binary ? 2 : 3));
                 lua_gc(L, LUA_GCCOLLECT);
                 assert(!probe.anchor_node && !probe.grown_anchor);
                 lua_pop(L, 1);
                 assert(lua_pcall(L, 0, 1, 0) == LUA_OK && lua_tointeger(L, 1) == 42);
             }
-            assert(probe.anchor_attempts == (refusals && !growth ? 2 : 1));
+            assert(probe.anchor_attempts == (refusals && !growth && !child ? 2 : 1));
             assert(probe.growth_attempts == (growth ? (refusals ? 2 : 1) : 0));
+            assert(probe.child_attempts == (child ? (refusals ? 2 : 1) : 0));
             lua_close(L);
             assert(probe.live == 0);
         }
@@ -392,7 +394,7 @@ int main(void) {
     parser_anchor_quota();
     parser_initial_code_quota();
     parser_child_quota();
-    guest_parser_anchor_quota();
+    guest_parser_quota();
     binary_anchor_array_quota(1, "b");
     binary_anchor_array_quota(1, "B");
     binary_anchor_array_quota(0, "b");

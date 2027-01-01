@@ -49,7 +49,13 @@ The differential corpus exercises direct recursion in sort and math
 comparisons, protected recursion inside library callbacks, and a blocked
 yield caught by the innermost protection boundary. The iterator and library
 error cases edit native slots, collect during the handler, and check that
-weak references clear after recovery. For table sequence metamethods,
+weak references clear after recovery. In a nested `__pairs` and
+`ipairs` iterator failure, both native frames retain edited slots during
+the handler and their overwritten extra arguments can already be
+collected. The depth probe sees 194 recursive protected calls in the
+iterator callback and 193 in the handler, both reduced by one after a
+coroutine resume. The differential case also runs from stripped bytecode.
+For table sequence metamethods,
 the resumed `xpcall` handler observes the failing native call depth
 while the table function's frame is still visible. The admission model in
 `verification/handler_frames.rs` checks the saved runner flag and result
@@ -73,6 +79,33 @@ thread and after 195 in a coroutine, matching Lua 5.5.1. The test also
 checks editable substitution slots and closing order after a failure 96
 callbacks deep. Other synchronous library callbacks can still reach
 the interpreter recursion limit before consuming their Lua native budget.
+For example, start in `string.gsub` under `pcall` and alternate the
+replacement callback with an `ipairs` iterator's `__index` callback.
+With one replacement or lookup per activation, the overflow arrives
+after 42 callbacks on the main thread and 43 in a resumed coroutine.
+Lua 5.5.1 reaches 196 and 195, respectively. Alternating with
+`table.sort`, `table.concat` or `math.min` also reaches the interpreter
+limit early, while alternating `string.gsub` and `__pairs` reaches the
+Lua limit in this probe.
+
+The mixed-callback regression exercises both entry orders for
+`ipairsaux`, `table.sort`, `table.concat` and `math.min`, on the main
+thread and after a yield and resume. At callback depths 1, 2, 11 and 12,
+an error reaches the handler before any closer runs. All pending close
+targets survive collection in the handler. The transformed error reaches
+the closers in reverse activation order, and the targets become
+collectible afterwards. These are bounded source and stripped-bytecode
+checks, with exhaustion still open for these mixed chains.
+
+The `ipairsaux` lookup is a candidate for the first new heap
+continuation. A callback needs one native charge, an editable row
+holding the iterator arguments and incremented index, and a return step
+that reads the edited index and consumes the first lookup result. Nil
+results also expose the index to the return hook. The same row needs
+ownership and cleanup during protected recovery. A continuation used
+only within an existing substitution runner would cover
+`gsub` → `ipairsaux` but leave the reversed entry order on the
+recursive library path.
 A `coroutine.resume` or wrapper call made by a coroutine body runs from heap
 frames and reaches Lua's levels. It still takes a Rust level under the C
 host, under the test API, through `__call`, and from a synchronous library
