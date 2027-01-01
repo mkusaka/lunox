@@ -1068,6 +1068,7 @@ impl Lua {
     }
 
     // A native can enable return hooks during the call.
+    #[inline(always)]
     pub(super) fn return_hook(&mut self, entry: Result<Values>) -> Result<Values> {
         entry.and_then(|mut v| {
             if !self.debug_state.native_yield && self.debug_state.hook_enabled {
@@ -1084,6 +1085,7 @@ impl Lua {
     }
 
     // Release the row of a called function.
+    #[inline(always)]
     pub(super) fn leave_debug_call(
         &mut self,
         result: Result<Values>,

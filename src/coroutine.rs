@@ -624,6 +624,7 @@ struct ResumeCall {
 }
 
 // What entering a thread changed, for leaving it.
+#[derive(Clone, Copy)]
 struct Entry {
     id: usize,
     caller: (usize, bool),
@@ -639,7 +640,6 @@ struct Entry {
 // A resumed thread, run while its resumer waits on the heap.
 struct Child {
     stack: Stack,
-    traced: Vec<usize>,
     entry: Entry,
     call: ResumeCall,
     native_depth: usize,
@@ -1245,10 +1245,14 @@ impl Lua {
                         }
                         stack.push(Activation::Lua(Box::new(frame)));
                     } else {
-                        if redirects == 0 && self.flat_resume(&target, &args) {
+                        if redirects == 0
+                            && let Some(thread) = self.flat_resume(&target, &args)
+                        {
                             let transfer = !tail && name.is_none();
                             let label = name.take().map(|(n, k)| (n.as_bytes(), k));
-                            match self.start_resume_call(stack, target, args, transfer, label) {
+                            match self
+                                .start_resume_call(stack, target, thread, args, transfer, label)
+                            {
                                 Ok(request) => return Ok(Stop::Resume(request)),
                                 Err(result) => action = ByteExit::Return(result?),
                             }
@@ -1596,42 +1600,34 @@ impl Lua {
 
     // Whether the run loop can perform this call itself. Everything else,
     // including every refusal, takes the library path.
-    fn flat_resume(&self, target: &Value, args: &[Value]) -> bool {
-        #[cfg(feature = "c-host")]
-        if self.peer.is_some() {
-            return false;
-        }
-        // The test API yields from hooks and counts the frame buffers.
-        if self.test_dispatch.is_some() || self.test_heap.is_some() || self.depth >= 64 {
-            return false;
-        }
+    fn flat_resume(&self, target: &Value, args: &[Value]) -> Option<usize> {
         let thread = match target {
             Value::Native("coroutine.resume") => match args.first() {
                 Some(&Value::Thread(id)) => id,
-                _ => return false,
+                _ => return None,
             },
-            Value::Function(id) => match self.threads.wrapper(*id) {
-                Some(id) => id,
-                None => return false,
-            },
-            _ => return false,
+            Value::Function(id) => self.threads.wrapper(*id)?,
+            _ => return None,
         };
-        thread != 0
-            && self.native_depth + self.sync_dispatches < super::NATIVE_LIMIT
-            && matches!(
-                self.threads.states.get(&thread),
-                Some(State::New(_) | State::Suspended(_))
-            )
-            && self.threads.status(thread) == "suspended"
+        #[cfg(feature = "c-host")]
+        if self.peer.is_some() {
+            return None;
+        }
+        // The test API yields from hooks and counts the frame buffers.
+        // A thread that cannot run is refused when it is entered.
+        let admitted = self.test_dispatch.is_none() && self.test_heap.is_none() && self.depth < 64;
+        admitted.then_some(thread)
     }
 
     // The first half of the library call: its debug row, call hook and
     // argument roots, as invoke_transferred or invoke_scoped and
     // debug_call make them. Err is the result of a call that ended here.
+    #[inline(always)]
     fn start_resume_call(
         &mut self,
         stack: &Stack,
         target: Value,
+        thread: usize,
         mut args: Values,
         transfer: bool,
         name: Option<(&[u8], &'static str)>,
@@ -1647,7 +1643,7 @@ impl Lua {
             mark: self.roots.mark(),
         };
         if let Err(message) = self.check_exit() {
-            return Err(self.finish_resume_call(call, Err(message)));
+            return Err(self.finish_resume_call(&call, Err(message)));
         }
         self.roots.value(&target);
         self.roots.values(&args);
@@ -1657,7 +1653,7 @@ impl Lua {
             self.roots.mark()
         };
         if let Err(message) = self.enter_function(target.clone()) {
-            return Err(self.finish_resume_call(call, Err(message)));
+            return Err(self.finish_resume_call(&call, Err(message)));
         }
         self.debug_state.set_lexical_name(name);
         if self.debug_state.hook_enabled {
@@ -1665,35 +1661,37 @@ impl Lua {
                 Ok(exposed) => exposed,
                 Err(message) => {
                     let result = self.leave_debug_call(Err(message), false);
-                    return Err(self.finish_resume_call(call, result));
+                    return Err(self.finish_resume_call(&call, result));
                 }
             };
             // The hook may have replaced the thread.
-            if !self.flat_resume(&target, &args) {
+            if self.flat_resume(&target, &args).is_none() {
                 let entry = self.dispatch(target, args, !exposed, 0, retained);
                 let entry = self.return_hook(entry);
                 let result = self.leave_debug_call(entry, false);
-                return Err(self.finish_resume_call(call, result));
+                return Err(self.finish_resume_call(&call, result));
             }
             if !exposed {
                 self.roots.value(&target);
                 self.roots.values(&args);
             }
         }
-        let thread = match target {
-            Value::Function(id) => self.threads.wrapper(id),
-            _ => match args.remove(0) {
-                Value::Thread(id) => Some(id),
-                _ => None,
-            },
+        let thread = match args.first() {
+            _ if wrapper => thread,
+            // The hook may have chosen another thread.
+            Some(&Value::Thread(id)) => {
+                args.remove(0);
+                id
+            }
+            _ => thread,
         };
-        let thread = thread.unwrap_or_default();
         self.transfer_resume(thread, retained);
         Ok(ResumeRequest { thread, args, call })
     }
 
     // The rest of the library call, once it has its result.
-    fn finish_resume_call(&mut self, call: ResumeCall, result: Result<Values>) -> Result<Values> {
+    #[inline(always)]
+    fn finish_resume_call(&mut self, call: &ResumeCall, result: Result<Values>) -> Result<Values> {
         self.roots.restore(call.mark);
         let result = self.check_exit().and(result);
         match &result {
@@ -1703,54 +1701,61 @@ impl Lua {
                 if self.threads.yield_depth == Some(self.depth + 1)
                     && self.debug_state.stack.len() == call.rows =>
             {
-                self.debug_state.push(call.target);
+                self.debug_state.push(call.target.clone());
             }
             Err(_) => {}
         }
         result
     }
 
-    fn enter_child(&mut self, request: ResumeRequest) -> (Option<Child>, Result<ByteExit>) {
+    #[inline(always)]
+    fn enter_child(
+        &mut self,
+        request: ResumeRequest,
+        children: &mut Vec<Child>,
+    ) -> Result<ByteExit> {
         let ResumeRequest { thread, args, call } = request;
         let sync_dispatches = std::mem::take(&mut self.sync_dispatches);
         let native_depth = self.native_depth;
         self.native_depth += sync_dispatches;
         // The library call would have entered one Rust level.
         match self.enter_resume(thread, args, false, self.depth + 1) {
-            Ok((stack, action, start, _, entry)) => (
-                Some(Child {
+            Ok((stack, action, start, _, entry)) => {
+                children.push(Child {
                     stack,
-                    traced: Vec::new(),
                     entry,
                     call,
                     native_depth,
                     sync_dispatches,
-                }),
-                start.map(|()| action),
-            ),
+                });
+                start.map(|()| action)
+            }
             Err(error) => {
                 self.native_depth = native_depth;
                 self.sync_dispatches = sync_dispatches;
-                let result = self.resumed(thread, call, Err(error));
-                (None, result.map(ByteExit::Return))
+                let result = self.resumed(thread, &call, Err(error));
+                result.map(ByteExit::Return)
             }
         }
     }
 
-    fn leave_child(&mut self, child: Child, stop: Result<Stop>) -> Result<ByteExit> {
+    #[inline(always)]
+    fn leave_child(&mut self, child: &mut Child, stop: Result<Stop>) -> Result<ByteExit> {
         let thread = child.entry.id;
-        let result = self.leave_resume(child.stack, stop, child.entry);
+        let stack = std::mem::take(&mut child.stack);
+        let result = self.leave_resume(stack, stop, &child.entry);
         self.native_depth = child.native_depth;
         self.sync_dispatches = child.sync_dispatches;
-        self.resumed(thread, child.call, result)
+        self.resumed(thread, &child.call, result)
             .map(ByteExit::Return)
     }
 
     // What coroutine.resume or the wrapper makes of the thread's result.
+    #[inline(always)]
     fn resumed(
         &mut self,
         thread: usize,
-        call: ResumeCall,
+        call: &ResumeCall,
         result: std::result::Result<Values, Value>,
     ) -> Result<Values> {
         let result = match result {
@@ -1782,39 +1787,41 @@ impl Lua {
         let mut children: Vec<Child> = Vec::new();
         let mut next = Ok(action);
         loop {
-            let stop = match children.last_mut() {
-                Some(child) => self.run_thread(
+            // A resumed thread is yieldable, so it records no traced rows.
+            let mut untraced = Vec::new();
+            let (stack, floor, coroutine, traced, synchronous) = match children.last_mut() {
+                Some(child) => (
                     &mut child.stack,
-                    next,
                     child.entry.native_floor,
                     true,
-                    &mut child.traced,
+                    &mut untraced,
                     false,
                 ),
-                None => self.run_thread(
-                    stack,
-                    next,
+                None => (
+                    &mut *stack,
                     native_floor,
                     coroutine_resume,
-                    traced,
+                    &mut *traced,
                     synchronous_library,
                 ),
             };
+            let stop = self.run_thread(stack, next, floor, coroutine, traced, synchronous);
             next = match stop {
-                Ok(Stop::Resume(request)) => {
-                    let (child, next) = self.enter_child(request);
-                    children.extend(child);
+                Ok(Stop::Resume(request)) => self.enter_child(request, &mut children),
+                stop => {
+                    let Some(child) = children.last_mut() else {
+                        return stop;
+                    };
+                    let next = self.leave_child(child, stop);
+                    children.pop();
                     next
                 }
-                stop => match children.pop() {
-                    Some(child) => self.leave_child(child, stop),
-                    None => return stop,
-                },
             };
         }
     }
 
     // Start is the next action, or an error raised in the thread.
+    #[inline(always)]
     fn run_thread(
         &mut self,
         stack: &mut Stack,
@@ -1988,6 +1995,7 @@ impl Lua {
     }
 
     // Depth is the Rust level of the library call that resumes.
+    #[inline(always)]
     #[allow(clippy::type_complexity)]
     fn enter_resume(
         &mut self,
@@ -2011,12 +2019,13 @@ impl Lua {
         if counted && self.native_depth >= super::NATIVE_LIMIT {
             return Err(bytes("C stack overflow"));
         }
-        let new = matches!(self.threads.states.get(&id), Some(State::New(_)));
         let state = self.threads.states.get_mut(&id);
         let Some((mut stack, mut action)) = state.and_then(|state| begin_resume(state, args))
         else {
             return Err(bytes("cannot resume dead coroutine"));
         };
+        // Only a new thread starts with a call.
+        let new = matches!(action, ByteExit::TailCall(..));
         let caller = self.threads.enter(id, call_depth, &mut self.debug_state);
         let mark = self.roots.mark();
         self.roots.value(&Value::Thread(id));
@@ -2084,14 +2093,15 @@ impl Lua {
             let traced = &mut Vec::new();
             self.resume_traced(&mut stack, action, native_floor, true, traced, false)
         });
-        self.leave_resume(stack, outcome, entry)
+        self.leave_resume(stack, outcome, &entry)
     }
 
+    #[inline(always)]
     fn leave_resume(
         &mut self,
         mut stack: Stack,
         mut outcome: Result<Stop>,
-        entry: Entry,
+        entry: &Entry,
     ) -> std::result::Result<Values, Value> {
         let Entry {
             id,
@@ -2103,7 +2113,7 @@ impl Lua {
             native_floor: _,
             #[cfg(feature = "c-host")]
             parent,
-        } = entry;
+        } = *entry;
         self.debug_state.guards = guards;
         #[cfg(feature = "c-host")]
         {
