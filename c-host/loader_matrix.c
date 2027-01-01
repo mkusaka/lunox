@@ -67,6 +67,7 @@ typedef struct {
     void *anchor_node, *grown_anchor, *upvalues, *retry_garbage, *cache;
     int live, reads, anchor_attempts, refusals, protos, main_closure, phase;
     int binary_mode, enabled, seed_anchor, code_quota, code_attempts;
+    int code_contiguous;
     int growth_quota, growth_attempts;
     int child_quota, child_attempts;
     int upvalue_quota, upvalue_attempts;
@@ -153,7 +154,9 @@ static void *parser_alloc(void *ud, void *ptr, size_t old, size_t size) {
         } else if (probe->code_quota && probe->phase == 3 && old == 0 && size == 32) {
             probe->phase = 4;
         } else if (probe->code_quota && probe->phase == 4 && old == 0 && size == 16) {
-            assert(probe->reads == 1);
+            assert(probe->reads == !probe->code_contiguous);
+            if (!probe->code_contiguous && probe->code_attempts == 1)
+                probe->freed_before_retry = !probe->retry_garbage;
             if (++probe->code_attempts <= probe->refusals) return NULL;
             probe->phase = 5;
         }
@@ -183,9 +186,12 @@ static int save_binary(lua_State *L, const void *bytes, size_t len, void *ud) {
     return 0;
 }
 
+static void drop_parser_garbage(lua_State *L, ParserQuota *probe, int type);
+
 static const char *read_parser_quota(lua_State *L, void *ud, size_t *len) {
     ParserQuota *probe = ud;
     if (++probe->reads == 1) {
+        if (probe->code_quota) drop_parser_garbage(L, probe, LUA_TUSERDATA);
         if (probe->seed_anchor) {
             lua_pushliteral(L, "reader key");
             lua_pushboolean(L, 1);
@@ -788,23 +794,43 @@ static void parser_source_quota(void) {
     }
 }
 
-static void parser_initial_code_quota(void) {
+static void parser_initial_code_quota(int guest, int contiguous) {
     for (int refusals = 0; refusals <= 2; ++refusals) {
-        ParserQuota probe = {.refusals = refusals, .code_quota = 1};
+        ParserQuota probe = {.refusals = refusals, .code_quota = 1, .code_contiguous = contiguous};
         lua_State *L = lua_newstate(parser_alloc, &probe, 42);
         assert(L);
         lua_gc(L, LUA_GCSTOP);
         lua_pushinteger(L, 19);
-        probe.enabled = 1;
-        int status = lua_load(L, read_parser_quota, &probe, "=quota", "t");
+        int status;
+        if (guest) {
+            luaL_requiref(L, LUA_GNAME, luaopen_base, 1);
+            lua_pop(L, 1);
+            assert(luaL_loadstring(L, "return load(..., '=quota', 't')") == LUA_OK);
+            if (contiguous) lua_pushliteral(L, "return 42");
+            else {
+                lua_pushlightuserdata(L, &probe);
+                lua_pushcclosure(L, guest_parser_quota_reader, 1);
+            }
+            probe.enabled = 1;
+            assert(lua_pcall(L, 1, 2, 0) == LUA_OK);
+            status = lua_isnil(L, 2) ? LUA_ERRMEM : LUA_OK;
+            if (status == LUA_ERRMEM) lua_remove(L, 2);
+            else lua_pop(L, 1);
+        } else {
+            probe.enabled = 1;
+            status = contiguous ? luaL_loadbufferx(L, "return 42", 9, "=quota", "t")
+                                : lua_load(L, read_parser_quota, &probe, "=quota", "t");
+        }
         probe.enabled = 0;
         assert(lua_gettop(L) == 2 && lua_tointeger(L, 1) == 19);
         assert(probe.code_attempts == (refusals ? 2 : 1));
+        assert(contiguous || !refusals || probe.freed_before_retry);
+        assert(probe.reads == (contiguous ? 0 : (refusals == 2 ? 1 : 3)));
         if (refusals == 2) {
-            assert(status == LUA_ERRMEM && probe.reads == 1);
+            assert(status == LUA_ERRMEM);
             assert(!strcmp(lua_tostring(L, 2), "not enough memory"));
         } else {
-            assert(status == LUA_OK && probe.reads == 3);
+            assert(status == LUA_OK);
             assert(lua_pcall(L, 0, 1, 0) == LUA_OK && lua_tointeger(L, 2) == 42);
         }
         lua_close(L);
@@ -924,7 +950,11 @@ int main(int argc, char **argv) {
     assert(argc == 1);
     parser_anchor_quota();
     parser_source_quota();
-    parser_initial_code_quota();
+    for (int guest = 0; guest <= 1; ++guest) {
+        for (int contiguous = 0; contiguous <= 1; ++contiguous) {
+            parser_initial_code_quota(guest, contiguous);
+        }
+    }
     parser_child_quota();
     c_parser_child_caches();
     parser_lexer_quota(LEXER_IDENTIFIER);

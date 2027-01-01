@@ -393,6 +393,16 @@ static int reserve_parser_child(lua_State *L,int64_t id) {
     return 1;
 }
 
+static int reserve_parser_code(lua_State *L,int64_t id) {
+    Identity *node=*identity_slot(L,id);
+    if (!node || node->id>=0) abort();
+    PrototypeAddress *main=((FunctionAddress *)node)->prototype;
+    if (!main) return 1;
+    if (main->initial_code) abort();
+    main->initial_code=constructor_alloc_once(L,0,INITIAL_CODE_BYTES);
+    return main->initial_code!=NULL;
+}
+
 /* The source main prototype grows its _ENV descriptor vector before
  * lexing and shrinks it after parsing. Failed reallocation leaves the
  * original block owned by that prototype. */
@@ -1559,10 +1569,12 @@ retry_request:
         }
         if (status == LX_NEW_TABLE || status == LX_NEW_CLOSURE || status == LX_BEGIN_RESIZE ||
             status == LX_PARSER_CHILD || status == LX_PARSER_UPVALUES || status == LX_PARSER_LEXER ||
-            status == LX_PARSER_CACHE || status == LX_PARSER_RESIZE) {
+            status == LX_PARSER_CACHE || status == LX_PARSER_RESIZE || status == LX_PARSER_CODE) {
             int accepted;
             if (status == LX_PARSER_CHILD) {
                 accepted=reserve_parser_child(L,value);
+            } else if (status == LX_PARSER_CODE) {
+                accepted=reserve_parser_code(L,value);
             } else if (status == LX_PARSER_CACHE) {
                 if (n) abort();
                 accepted=register_table_header(L,value,0)!=NULL;

@@ -1288,6 +1288,23 @@ impl Lua {
     }
 
     #[cfg(target_os = "linux")]
+    pub(super) fn host_parser_code(&mut self, closure: usize) -> Result<()> {
+        let wire = *self
+            .peer
+            .as_ref()
+            .and_then(|peer| peer.identities.get(&super::gc::Object::Function(closure)))
+            .ok_or("missing parser closure")?;
+        if Self::host_reserve(Reply::ParserCode, wire, &[])? {
+            return Ok(());
+        }
+        self.host_parser_retry()?;
+        if Self::host_reserve(Reply::ParserCode, wire, &[])? {
+            return Ok(());
+        }
+        self.host_quota_error()
+    }
+
+    #[cfg(target_os = "linux")]
     pub(super) fn host_parser_upvalues(&mut self, closure: usize, finish: bool) -> Result<()> {
         let peer = self.peer.as_ref().ok_or("no host")?;
         if !peer.custom_allocator {

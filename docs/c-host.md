@@ -88,9 +88,13 @@ Two differences remain, and the script normalizes only those.
   buffer is released at the protected load boundary. The short and long
   source name tests cover allocator retry, a nested load, collection from
   a reader and the published function's debug source. The main text
-  prototype reserves its initial 16-byte instruction vector before the
-  next reader call. Guest text loads also reserve the first scanner-anchor
-  rehash before refilling the reader.
+  prototype reserves its initial 16-byte instruction vector for C and
+  guest loads before reading the first token. The comparison covers
+  contiguous and streamed input, terminal refusal and a successful retry.
+  Streamed inputs verify that emergency collection reclaims a reader's
+  temporary userdata before retry and terminal refusal prevents a reader
+  refill. Guest text loads also reserve the first scanner-anchor rehash
+  before refilling the reader.
   Streamed C and guest text loads reserve each child prototype header
   on entry to its body, before parsing the parameter list. The comparison
   refuses the second child allocation and checks whether the reader
@@ -106,9 +110,9 @@ Two differences remain, and the script normalizes only those.
   byte. The loader matrix checks lengths that grow the buffer from 32
   through 48 and 72 to 108 bytes. It checks contiguous inputs and split
   readers, emergency reclamation before retry, and release of the old
-  buffer after a second refusal. Guest instruction buffers,
-  instruction-vector resizing, child prototype lifetimes, contiguous
-  child prototypes, child arrays and other scanner allocations remain open.
+  buffer after a second refusal. Instruction-vector resizing, child
+  prototype lifetimes, contiguous child prototypes, child arrays and
+  other scanner allocations remain open.
   Ordinary and fixed C binary loaders reserve the anchor array for the
   first saved string before requesting more input. The comparison
   checks allocator refusal and retry for streamed and contiguous

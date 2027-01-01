@@ -2264,6 +2264,8 @@ impl Lua {
                         let mut hash_bytes = storage::capacity_blocks(0, 1)[0];
                         vm.host_add_parser_cache(anchor, &mut hash_bytes)?;
                         parser_anchor = Some((anchor, hash_bytes));
+                        // The main function emits VARARGPREP before creating _ENV.
+                        vm.host_parser_code(id)?;
                     }
                     vm.host_parser_upvalues(id, false)?;
                 }
