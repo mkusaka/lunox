@@ -311,11 +311,92 @@ static void parser_child_quota(void) {
     }
 }
 
+typedef struct {
+    ParserQuota quota;
+    size_t string_end;
+    int attempts, refusals;
+    void *array;
+} BinaryAnchorQuota;
+
+static void *binary_anchor_alloc(void *ud, void *ptr, size_t old, size_t size) {
+    BinaryAnchorQuota *probe = ud;
+    if (!size && ptr == probe->array) probe->array = NULL;
+    int array = probe->quota.enabled && !ptr && old == 0 && size == 13;
+    if (array) {
+        assert(probe->quota.reads <= 1 && probe->quota.protos == 1);
+        if (++probe->attempts <= probe->refusals) return NULL;
+    }
+    void *result = parser_alloc(&probe->quota, ptr, old, size);
+    if (array) probe->array = result;
+    return result;
+}
+
+static const char *read_binary_anchor(lua_State *L, void *ud, size_t *len) {
+    (void)L;
+    BinaryAnchorQuota *probe = ud;
+    ParserQuota *quota = &probe->quota;
+    switch (++quota->reads) {
+    case 1:
+        *len = probe->string_end;
+        return quota->binary;
+    case 2:
+        assert(probe->array);
+        *len = quota->length - probe->string_end;
+        return quota->binary + probe->string_end;
+    default:
+        *len = 0;
+        return NULL;
+    }
+}
+
+static void binary_anchor_array_quota(int streamed, const char *mode) {
+    const char literal[] = "binary array marker";
+    for (int refusals = 0; refusals <= 2; ++refusals) {
+        BinaryAnchorQuota probe = {.refusals = refusals};
+        lua_State *L = lua_newstate(binary_anchor_alloc, &probe, 42);
+        assert(L);
+        lua_gc(L, LUA_GCSTOP);
+        assert(luaL_loadstring(L, "return 'binary array marker'") == LUA_OK);
+        assert(lua_dump(L, save_binary, &probe.quota, 1) == LUA_OK);
+        lua_pop(L, 1);
+        for (size_t i = 0; i + sizeof(literal) < probe.quota.length; ++i) {
+            if (!memcmp(probe.quota.binary + i, literal, sizeof(literal))) {
+                probe.string_end = i + sizeof(literal);
+                break;
+            }
+        }
+        assert(probe.string_end > 0);
+        lua_pushinteger(L, 19);
+        probe.quota.enabled = 1;
+        int status = streamed ? lua_load(L, read_binary_anchor, &probe, "=quota", mode)
+                              : luaL_loadbufferx(L, probe.quota.binary, probe.quota.length,
+                                                 "=quota", mode);
+        probe.quota.enabled = 0;
+        assert(lua_gettop(L) == 2 && lua_tointeger(L, 1) == 19);
+        assert(probe.attempts == (refusals ? 2 : 1));
+        if (refusals == 2) {
+            assert(status == LUA_ERRMEM && probe.quota.reads == streamed && !probe.array);
+            assert(!strcmp(lua_tostring(L, 2), "not enough memory"));
+        } else {
+            assert(status == LUA_OK && probe.quota.reads == 2 * streamed);
+            lua_gc(L, LUA_GCCOLLECT);
+            assert(!probe.array);
+            assert(lua_pcall(L, 0, 1, 0) == LUA_OK && !strcmp(lua_tostring(L, 2), literal));
+        }
+        lua_close(L);
+        assert(probe.quota.live == 0);
+    }
+}
+
 int main(void) {
     parser_anchor_quota();
     parser_initial_code_quota();
     parser_child_quota();
     guest_parser_anchor_quota();
+    binary_anchor_array_quota(1, "b");
+    binary_anchor_array_quota(1, "B");
+    binary_anchor_array_quota(0, "b");
+    binary_anchor_array_quota(0, "B");
     lua_State *L = luaL_newstate();
     assert(L);
     luaL_openlibs(L);

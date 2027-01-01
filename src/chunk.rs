@@ -558,17 +558,17 @@ pub(crate) fn binary_upvalue_count(data: &[u8]) -> Option<usize> {
 // For a contiguous first reader result, keep the successfully decoded
 // prototype. Split readers still use the cheap threshold-only probe.
 pub(crate) fn probe_binary(data: &[u8], output: Option<&mut Option<Decoded>>) -> usize {
-    let mut needed = data.len().saturating_add(1);
+    let mut progress = DecodeProgress::new(data.len());
     let mut owners = output.as_ref().map(|_| NameOwners::new());
     match decode(
         data,
         false,
         BufferMode::Ordinary,
         None,
-        Some(&mut needed),
+        Some(&mut progress),
         owners.as_mut(),
     ) {
-        Err("truncated chunk" | "truncated vector") => needed.min(MAX_BYTES + 1),
+        Err("truncated chunk" | "truncated vector") => progress.needed.min(MAX_BYTES + 1),
         Ok(proto) => {
             if let (Some(output), Some(owners)) = (output, owners) {
                 *output = Some((proto, owners));
@@ -593,12 +593,38 @@ pub(crate) fn executable(
     Ok((proto, owners))
 }
 
+#[cfg(feature = "c-host")]
+pub(crate) fn binary_has_saved_string(data: &[u8], fixed: bool) -> bool {
+    let mode = if fixed {
+        BufferMode::Probe
+    } else {
+        BufferMode::Ordinary
+    };
+    let mut progress = DecodeProgress::new(data.len());
+    let _ = decode(data, false, mode, None, Some(&mut progress), None);
+    progress.saved_string
+}
+
+struct DecodeProgress {
+    needed: usize,
+    saved_string: bool,
+}
+
+impl DecodeProgress {
+    fn new(len: usize) -> Self {
+        Self {
+            needed: len.saturating_add(1),
+            saved_string: false,
+        }
+    }
+}
+
 fn decode(
     data: &[u8],
     exact: bool,
     mode: BufferMode,
     literals: Option<&mut FixedLiterals>,
-    threshold: Option<&mut usize>,
+    progress: Option<&mut DecodeProgress>,
     owners: Option<&mut NameOwners>,
 ) -> WireResult<Proto> {
     if data.len() > MAX_BYTES {
@@ -620,8 +646,9 @@ fn decode(
     };
     let n = reader.byte()?;
     let proto = reader.proto(0);
-    if let Some(next) = threshold {
-        *next = reader.needed;
+    if let Some(progress) = progress {
+        progress.needed = reader.needed;
+        progress.saved_string = reader.strings.used != 0;
     }
     let proto = proto?;
     if usize::from(n) != proto.upvalues.len() || (exact && reader.pos != data.len()) {

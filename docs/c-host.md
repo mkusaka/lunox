@@ -96,6 +96,10 @@ Two differences remain, and the script normalizes only those.
   these reservations. Independent child prototype lifetimes, other load
   paths for child prototypes, child arrays and other scanner allocations
   remain open.
+  Ordinary and fixed C binary loaders reserve the anchor array for the
+  first saved string before requesting more input. The comparison
+  checks allocator refusal and retry for streamed and contiguous
+  buffers.
   The `load-reader` and `api-reader` rows compare the distinct outcomes
   instead of request positions.
 * `lua_gettop` in a C call hook on a Lua function counts its registers in

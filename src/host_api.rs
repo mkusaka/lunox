@@ -2683,6 +2683,9 @@ impl Lua {
                 }
             }
             "binarymore" => n = crate::chunk::binary_threshold(&data) as i64,
+            "binarystring" => {
+                n = i64::from(crate::chunk::binary_has_saved_string(&data, a != 0));
+            }
             "fixedmore" => n = i64::from(crate::chunk::fixed_needs_more(&data)),
             "load" | "loadbuffer" | "loadreader" => {
                 let (source, name, mode) = if op == "load" {

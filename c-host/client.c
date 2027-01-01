@@ -54,7 +54,7 @@ typedef struct {
 } FunctionAddress;
 _Static_assert(sizeof(FunctionAddress)==32,"closure_extent LP64 header");
 enum { PROTOTYPE_TAG=LUA_NUMTYPES+1, PROTOTYPE_BYTES=128,
-       ANCHOR_NODE_BYTES=24, INITIAL_CODE_BYTES=16 };
+       ANCHOR_NODE_BYTES=24, INITIAL_CODE_BYTES=16, ANCHOR_ARRAY_BYTES=13 };
 
 #include "hook_updates.h"
 _Static_assert(ATOMIC_INT_LOCK_FREE == 2, "signal-safe hook publication");
@@ -2383,6 +2383,17 @@ static void reserve_parser_closure(lua_State *L,const char *source,size_t size,
     }
 }
 
+/* The undumper saves each new string under its numeric index in the
+ * anchor table. Reserve the first split array before refilling input. */
+static void reserve_binary_anchor_array(lua_State *L,const char *source,size_t size,
+                                        int fixed,ObjectAddress *anchor) {
+    if (shared(L)->alloc==luaL_alloc || anchor->capacity[1].data ||
+        !request(L,"binarystring",fixed,0,source,size)) return;
+    void *array=retry_resize(L,NULL,0,ANCHOR_ARRAY_BYTES);
+    if (!array) client_oom(L);
+    anchor->capacity[1]=(Capacity){array,ANCHOR_ARRAY_BYTES};
+}
+
 /* Both buffer and reader loads protect the complete parse, including
  * handling chunk names, modes and the loaded function's C address.
  * A borrowed contiguous buffer needs no second copy on the C side. */
@@ -2458,6 +2469,8 @@ static int protected_load(lua_State *L,lua_Reader read_fn,void *ud,
             size+=len;
             source=bytes;
             reserve_parser_closure(L,source,size,mode,anchor,&pending);
+            if (pending && (fixed || size>=threshold))
+                reserve_binary_anchor_array(L,source,size,fixed,anchor);
             if (fixed) {
                 if (!request(L,"fixedmore",0,0,source,size)) break;
             } else if (source[0]==LUA_SIGNATURE[0] && size>=threshold) {
@@ -2469,6 +2482,9 @@ static int protected_load(lua_State *L,lua_Reader read_fn,void *ud,
          * source (luaL_loadstring). A mode length of -1 denotes NULL. */
         size_t len=read_fn ? size : input_len;
         reserve_parser_closure(L,source,len,mode,anchor,&pending);
+        if (!read_fn && pending && len && source[0]==LUA_SIGNATURE[0]) {
+            reserve_binary_anchor_array(L,source,len,mode && strchr(mode,'B'),anchor);
+        }
         if (pending && (!len || source[0]!=LUA_SIGNATURE[0]) &&
             shared(L)->alloc!=luaL_alloc) {
             lexer_buffer=retry_resize(L,NULL,0,LEXER_BUFFER_BYTES);
