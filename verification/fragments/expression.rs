@@ -239,7 +239,7 @@ pub(crate) closed spec fn concatenate(parts: Seq<Expr>, g: Scope, x: Ctx, s: Sto
     }
 }
 
-// No call can run while e is evaluated, so the store stays as it was.
+// No explicit call or arithmetic metamethod request can run.
 pub(crate) closed spec fn calls_free(e: Expr) -> bool
     decreases e,
 {
@@ -248,12 +248,18 @@ pub(crate) closed spec fn calls_free(e: Expr) -> bool
         Expr::Paren(inner) => calls_free(*inner),
         Expr::Unary(_, inner) => calls_free(*inner),
         Expr::Index(table, key) => calls_free(*table) && calls_free(*key),
-        Expr::Binary(_, left, right, _) => calls_free(*left) && calls_free(*right),
+        Expr::Binary(op, left, right, _) => event(op@).is_none() && calls_free(*left) && calls_free(*right),
         Expr::Chain(first, steps) => calls_free(*first)
-            && forall |i: int| 0 <= i < steps@.len() ==> calls_free(#[trigger] steps@[i].1),
+            && forall |i: int| 0 <= i < steps@.len() ==> quiet_step(#[trigger] steps@[i]),
         Expr::Concat(parts) => forall |i: int| 0 <= i < parts@.len() ==> calls_free(#[trigger] parts@[i]),
         _ => true,
     }
+}
+
+pub(crate) open spec fn quiet_step(step: (&'static str, Expr)) -> bool
+    decreases step,
+{
+    event(step.0@).is_none() && calls_free(step.1)
 }
 
 pub(crate) closed spec fn quiet_list(es: Seq<Expr>) -> bool {
@@ -2487,16 +2493,17 @@ proof fn pure(e: Expr, g: Scope, x: Ctx, s: Store)
 }
 
 proof fn pure_steps(steps: Seq<(&'static str, Expr)>, v: Value, g: Scope, x: Ctx, s: Store)
-    requires forall |i: int| 0 <= i < steps.len() ==> calls_free(#[trigger] steps[i].1),
+    requires forall |i: int| 0 <= i < steps.len() ==> quiet_step(#[trigger] steps[i]),
     ensures apply(steps, v, g, x, s).is_some() ==> apply(steps, v, g, x, s).unwrap().1 == s,
     decreases steps, 3int,
 {
     if steps.len() > 0 {
-        assert forall |i: int| 0 <= i < steps.drop_last().len() implies calls_free(#[trigger] steps.drop_last()[i].1) by {
+        assert forall |i: int| 0 <= i < steps.drop_last().len() implies quiet_step(#[trigger] steps.drop_last()[i]) by {
             assert(steps.drop_last()[i] == steps[i]);
         }
         pure_steps(steps.drop_last(), v, g, x, s);
         assert(steps.last() == steps[steps.len() - 1]);
+        assert(quiet_step(steps.last()));
         pure(steps.last().1, g, x, s);
         if let Some((w, _)) = apply(steps.drop_last(), v, g, x, s) {
             assert(apply(steps, v, g, x, s) == combine(steps.last().0@, w, steps.last().1, g, x, s));
