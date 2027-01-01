@@ -161,8 +161,9 @@ calling its 131072 dead-branch call sites. The remaining code counters:
 - 1381: `luaK_indexed` receives a local table through
   `luaK_exp2anyregup`, which discharges it from `VLOCAL` to `VNONRELOC`.
   Constructor field stores pass the already materialized table register.
-- 1599: compiler arc at the inlined commutative dispatch; `+` and `*`
-  both exercise this function, with and without commutation.
+- 1599: GCC attributes the inlined `tonumeral` jump guard to the entry
+  of `codecommutative`. `luaK_infix` has already materialized a left
+  operand with pending jumps, so that copy cannot receive one.
 
 `lundump-coverage.lua` compares rejected headers and fields without running
 malformed bytecode, then loads a valid chunk through a split reader. A full
@@ -285,8 +286,10 @@ error path now names only the failing original operand. The runtime
 kernel `name_index_operand` proves the decision given a terminal index
 type error and a redirect flag: no guest handler has executed when this
 error is returned, so a handler on the original receiver implies a
-redirect. It does not prove the chain implementation. Reversing the
-redirect test makes Verus reject its postcondition.
+redirect. It does not prove the chain implementation. Mutating either
+kernel independently (reversing its tail-call or redirect test) gives
+41 verified and one failed postcondition in `verification/debug_indices.rs`;
+the unchanged shared source gives 42 verified and zero errors.
 
 `ldo-coverage.lua` compares dead-thread results, mode rejection, protected
 continuation with many results, a native return hook after buffer close,
@@ -297,12 +300,14 @@ that disables hooks in `ldebug-coverage.lua`. Remaining counters:
   call-info reservation or stack reallocation.
 - 126, 131–144, 151: panic or base-level throw without a protected entry;
   script execution and script-created coroutines have a protected entry.
-- 368–369, 424: stack-error reserve gates. A second raising growth inside
-  the message handler diverges (see [porting.md](porting.md)); collection
-  with live use above `MAXSTACK` needs that extra reserve still occupied.
-- 763: reentry with `EXTRA_STACK` already consumed before `ccall`;
-  the ordinary `__call` growth cases hit `checkstackp` at 700 and 743.
-  The unguarded C callback entry is outside this lane's comparisons.
+- 368–369, 424: stack-limit gates. A second raising growth inside the
+  message handler diverges (see [porting.md](porting.md)). The `stackinuse`
+  calculation adds one to the last live address, so the remaining shrink
+  guard needs a live top at `MAXSTACK` or in the overflow reserve.
+- 763: this `checkstackp` runs only when `getCcalls(L) >= LUAI_MAXCCALLS`,
+  and it grows only if `top >= stack_last` at that entry. This combined
+  C-depth/value-stack limit is not the ordinary `__call` growth reached
+  at 700 and 743. Lunox's independent stack accounting is reported above.
 - 841–843, 927–933, 936–938, 980, 1023, 1029–1035: native closers
   yielding on return, yielding C hooks, `lua_yieldk` with a continuation,
   or `lua_resume` with null `from`. Lua's `coroutine.resume` passes its
@@ -399,7 +404,7 @@ The remaining auxiliary-library counters:
 
 - 174–175, 213, 445: the Lua argument checker has a current C frame;
   the closing braces follow nonreturning error calls.
-- 258–260, 774–782, 835–856: failing OS I/O with a filename, failure
+- 258–260, 774–782, 835–857: failing OS I/O with a filename, failure
   without `errno`, binary reopen failure and stream read failure.
   The temp workspace's missing-file diagnostic differs; see
   [porting.md](porting.md). The unnamed `EINVAL` path is compared.
@@ -414,8 +419,9 @@ The remaining auxiliary-library counters:
 - 419: length-returning default string callers pass nonnull defaults.
 - 492–494, 561–564, 1199: allocation refusal and output too large for
   the buffer representation.
-- 768: file-reader EOF/stdio edge; the fixture reads exact and partial
-  buffer lengths with ordinary regular files and no injected stdio failure.
+- 768: an optimized-out glibc fortified `fread` branch. GCC lowers the
+  call to `__fread_alias` with count 8192 because `lf->buff` contains that
+  many bytes; the other fortified arm cannot be selected with this buffer.
 - 1077–1083, 1209–1212: unprotected C API panic and incompatible linked
   C types or versions. Neither is an ordinary script entry.
 
@@ -427,6 +433,34 @@ with a non-string error, a long string and warnings disabled. Remaining:
 - 332: only a C caller can pass null `from` to `lua_closethread`.
 - 405: `warn('@off')` changes the installed callback to one that
   suppresses output, not to null; a null callback requires the C API.
+
+### Residual counter index
+
+The IDs below enumerate the gaps in the measured fixture unions, not new
+coverage claims. Each source line points to its classification above.
+`line[arc,…]` uses zero-based positions in gcov's `branches` array on
+that line. Ranges in the line column include only unhit executable lines.
+
+| File | Unhit lines | Unhit branch arcs |
+| --- | --- | --- |
+| `llex.c` | `67,172` | `66[0] 171[0]` |
+| `lparser.c` | `1654,2094–2096` | `319[1] 398[2] 780[3] 821[0,2,3] 1050[0] 1653[0] 2055[8] 2163[0,2,3] 2180[0,2,3] 2182[0,2,3]` |
+| `lcode.c` | `173` | `46[0] 62[1] 65[0] 172[0] 526[1,3,7,9,15] 729[6] 1034[2] 1106[7] 1232[4] 1266[3] 1274[3,17] 1324[1] 1381[0] 1599[1] 1701[3] 1721[6] 1771[1] 1793[12]` |
+| `lundump.c` | `76–81,170–172,191–192,287–288,299–300,333` | `79[0,1] 169[0] 172[0,1,2,3] 176[3] 190[0] 256[3] 286[0] 298[0] 332[0] 414[0,2,3]` |
+| `ldump.c` | — | `53[1]` |
+| `lobject.c` | `107–108,162,192,330,516–517,519–521,523–524,555–558,568–569,626,628–629,650–652,669` | `98[1] 105[1] 107[0,1] 117[12] 137[8] 158[3,7] 166[3,7] 178[3,7] 190[0] 329[0] 515[0,1] 520[0,1] 539[1] 551[1] 554[0] 567[0] 602[4,8] 605[0] 668[0]` |
+| `ltable.c` | `612,721,734–735` | `455[1] 495[1] 569[1] 577[0] 611[1] 720[0] 733[0]` |
+| `lfunc.c` | — | `56[3] 132[0] 276[1] 286[1]` |
+| `ltm.c` | — | — |
+| `ldebug.c` | `953–954,972–975` | `862[0] 917[0] 952[0] 971[0] 972[0,1]` |
+| `lvm.c` | `526,577–580,712–713,1970,1972` | `525[0] 578[0,1,2,3] 700[2] 711[0] 853[0,2,3] 1451[11] 1455[11] 1459[11] 1464[11] 1468[7] 1472[7] 1477[11] 1972[0,1]` |
+| `ldo.c` | `114,131–137,140,142,144,343–345,369,843,931–933,938,1030,1035` | `113[0] 126[1] 135[0,1] 140[0,1] 151[1] 231[2] 233[2] 342[0] 344[0,1] 368[0] 424[1] 763[0] 841[0] 927[0] 936[0] 980[1] 1023[1] 1029[0] 1136[0] 1139[0] 1142[1]` |
+| `lgc.c` | `157,170,173,631,633–637,733,1694,1699` | `115[8] 132[0] 164[5,6] 258[1] 341[4] 358[1] 443[1] 444[1,3] 520[1] 610[4] 633[0,1,2,3] 634[0,1] 635[0,1,2,3] 674[1] 700[1] 709[1] 731[1,6] 838[9] 863[0] 936[1] 1070[3] 1296[3] 1553[1,2] 1622[8] 1670[3] 1697[6,7] 1749[2] 1790[3]` |
+| `lstring.c` | `103–104,202–204,255,291,298,328–329` | `102[0] 103[0,1] 201[0] 203[0,1] 206[1] 254[0] 290[0,2] 292[0] 297[0] 313[0] 327[0]` |
+| `lzio.c` | `79,81,83,85–88` | `81[0,1] 83[0,1]` |
+| `lapi.c` | `83,199,261,320–322,360–361,442,455–459,782,787–788,843–844,886,891–894,896–897,899,945,947–949,1014–1015,1265,1308–1309,1335,1337–1338,1340` | `76[1] 79[1] 95[1] 197[2] 206[0] 260[0] 261[0,1,2,3,4,5] 329[1,3] 356[0,2] 357[2,3] 439[2,4] 457[0,1] 458[0,1] 465[2] 466[0] 566[0] 602[0] 673[1] 713[1] 745[0,1] 838[3] 863[1] 892[0,1] 893[0,1] 894[0,1,2,3,4,5] 958[1,2,4,5] 1011[0] 1015[0,1,2,3,4,5] 1107[1] 1126[0] 1137[4] 1179[10] 1264[2] 1289[0] 1302[1] 1328[1] 1368[0] 1375[2]` |
+| `lauxlib.c` | `175,213,260,291–293,298,300–303,388–389,391,445,493–494,562,702,704–706,708–710,714–715,717–720,723–725,729–732,734–736,738,774–778,780–782,856–857,889–890,1052,1056–1058,1077–1081,1083,1210,1212` | `174[0] 258[1] 259[0] 292[0,1,2,3] 318[1] 387[0] 388[0,1] 419[1] 492[0] 561[0] 564[1] 704[0,1] 709[0,1] 718[0,1] 730[0,1] 768[1] 777[0,1] 835[0] 845[0] 855[0] 1023[1] 1032[1] 1080[0,1] 1199[1] 1209[0] 1211[0]` |
+| `lstate.c` | `75–76,263,389` | `74[0] 75[0,1] 178[1] 254[1] 262[0] 332[1] 346[0] 387[0] 405[1]` |
 
 ## Full baseline
 
