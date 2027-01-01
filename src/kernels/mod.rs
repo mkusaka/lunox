@@ -50,6 +50,7 @@ pub(crate) mod identity;
 pub(crate) mod info_options;
 pub(crate) mod lexer;
 pub(crate) mod line_fields;
+pub(crate) mod line_records;
 pub(crate) mod live_close;
 pub(crate) mod loaded_name;
 pub(crate) mod loop_match;
