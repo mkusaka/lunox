@@ -103,6 +103,7 @@ union of the baseline and the separately profiled fixture comparisons.
 | `lgc.c` | 704/719 → 707/719 | 447/512 → 472/512 | C API, emergency collection and marking invariants | Native closure debug metadata reported |
 | `lstring.c` | 146/161 → 151/161 | 71/88 → 74/88 | Allocation failure, size limits, C userdata and fixed headers | None |
 | `lzio.c` | 28/35 → 28/35 | 12/16 → 12/16 | C-only fixed buffer cursor | None |
+| `lapi.c` | 575/628 → 588/628 | 280/384 → 319/384 | C API, allocation and entry invariants | Registry default fixed; memory-error and GC-step signals reported |
 
 `llex-coverage.lua` compares the EOF errors inside `load` in both source
 and binary runs. `load('return "' .. string.char(92), '=lexer')` reported
@@ -353,6 +354,39 @@ and both string-key normalization paths. Remaining counters:
 undumper (`lundump.c:getaddr_`). `lbaselib:getMode` rejects `B` at the
 script boundary; ordinary readers, including the split
 readers above, use copies. No separate Lua fixture was added.
+
+`lapi-coverage.lua` compares live upvalues and barriers, primitive
+metatable access, builtin table moves, protected result growth, GC
+parameter/charge handling and the load environment. Its row includes
+`lgc`, `lvm`, `ldebug`, `ldo` and `lstring` fixtures' API calls. The source,
+binary and reader defaults now use registry slot 2, read at completion;
+an explicit nil environment is still respected. Remaining API counters:
+
+- 76–95, 197–199, 206, 260–261, 320–322, 329, 356–361, 439–442,
+  455–466: C pseudo-indices, stack truncation with a registered close slot,
+  userdata raw length, `lua_tocfunction`, invalid comparison indices and
+  comparison opcodes not used by Lua libraries. `lua_closeslot` and
+  `lua_toclose` in buffer handling pass negative actual indices only;
+  built-in userdata have zero uservalue slots (including at 466, 1368).
+- 566, 602: the external header is always long; the variadic formatting
+  error requires allocation refusal.
+- 673, 713, 745, 782–788, 838–844, 863, 886–899, 945–958, 1011–1015:
+  C raw pointer access, table setters and userdata slots, and fast paths
+  for operand shapes excluded by built-in callers. In particular,
+  `gsub` passes a table to `lua_gettable`; registry helpers use valid
+  tables; the built-in `lua_rawseti` caller initializes package searchers
+  with collectable closures in a new table.
+- 1107: the continuation arm is yieldable, unlike a Lua debug hook called
+  by `lua_call`; it cannot save a disabled allow-hook state from that hook.
+- 1126, 1137: built-ins pass a chunk label; when a new main upvalue is
+  black, the collectable default environment was already marked from
+  the registry. Noncollectable registry values are compared separately.
+- 1179: undefined GC operation enum is only a C API case.
+- 1264–1265: `lua_error` recognizes the reserved interned memory error;
+  the explicit Lua error reproduction diverges (see [porting.md](porting.md)).
+- 1289, 1302–1309, 1328, 1335–1340, 1375: positive close-stack indices,
+  empty-count `lua_concat`, allocator access/replacement, and calling
+  `getupvalue` on a non-function bypassing `ldblib`'s type check.
 
 ## Full baseline
 
