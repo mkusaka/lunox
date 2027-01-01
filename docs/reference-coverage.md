@@ -93,6 +93,7 @@ union of the baseline and the separately profiled fixture comparisons.
 | `lcode.c` | 754/788 → 787/788 | 373/424 → 401/424 | Jump span, allocation failure, compiler graph invariants | None in passing comparisons |
 | `lundump.c` | 196/219 → 203/219 | 76/115 → 99/115 | C-only fixed buffers and allocation/color invariants | None |
 | `ldump.c` | 130/130 → 130/130 | 41/42 → 41/42 | Nonzero C writer status | None |
+| `lobject.c` | 225/259 → 234/259 | 147/193 → 167/193 | C API, locale, assertion, allocation and size limits | Existing local `strtod` differences confirmed |
 
 `llex-coverage.lua` compares the EOF errors inside `load` in both source
 and binary runs. `load('return "' .. string.char(92), '=lexer')` reported
@@ -169,6 +170,35 @@ loader counters:
 `string.dump`'s writer returns zero on every completed call; allocation
 failure throws instead of returning a writer status. A C API writer or
 `luac` file-output failure is needed, so no Lua fixture was added.
+
+`lobject-coverage.lua` compares arithmetic folding, parameter saturation
+and subnormals, decimal integer boundaries, and diagnostic buffers grown
+twice in a single format. The remaining object counters:
+
+- 98, 105, 107–108: GC parameter arithmetic only sees `100`, an encoded
+  step size, or managed heap sizes; the overflow cases need heap sizes
+  beyond the test budget even at the largest encoded multiplier.
+- 117, 137: assertion defaults; only the corresponding integer or number
+  operators can enter either switch.
+- 158–162, 166, 178, 190–192: invalid raw arithmetic inputs need
+  `lua_arith` through the C API. `constfolding` validates both constant
+  operand types (including integer convertibility for bit operations)
+  before calling `luaO_rawarith`; the VM does its own dispatch.
+- 329–330: retry of a dot replacement can succeed only with a non-dot
+  decimal locale. The comparison uses `LC_ALL=C` and the container has
+  no non-dot numeric locale installed.
+- 515–524, 539, 551, 554–558, 567–569, 668–669: formatter allocation
+  failure or `MAX_SIZE/2` formatted-output limit, including operations
+  after the first such failure.
+- 602, 605, 626–629, 650–652: null `%s`, `%f` and unknown format letters
+  require C formatting arguments not supplied by the script-facing
+  callers. Lua `string.format` has a separate formatter.
+
+The two existing hexadecimal subnormal mismatches also reproduce in a
+standalone call to this container's C `strtod`: it returns bits 0 and
+`0x8000000000000`, respectively; Lunox's exact conversion returns 1 and
+`0x8000000000001`. The reference delegates hexadecimal input to `strtod`
+in this build. This is not a newly found Lunox rounding defect.
 
 ## Full baseline
 
