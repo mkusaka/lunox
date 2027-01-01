@@ -821,6 +821,15 @@ destination. Result vectors, callee resolution, hook writes, debug stack
 visibility, physical spill storage, unwinding and GC are outside this
 theorem.
 
+In [dispatch.rs](dispatch.rs), `return_local` and `tail_window` use the
+runtime's `dispatch_word` match. With no pending closers, RETURN B=2
+reads exactly local A for every encoded C. A resolved TAILCALL uses its
+fixed or open B window for arguments; it either transfers that window
+out or keeps the caller waiting at A with an open result count, never C.
+The latter uses the VM's answer about native retention and the matching
+successor. These theorems do not compose the exiting transfer with frame
+replacement, or the retained caller with delivery and its next fetch.
+
 For a validated open CALL or native TAILCALL followed by a matching
 open RETURN, `spilled_return` connects the selected PC, logical top
 and returned range to the storage proof in `open_results.rs`. When

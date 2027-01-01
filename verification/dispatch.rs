@@ -1733,6 +1733,45 @@ fn register_call_and_return(vm: &mut Lua, r: &mut Frame, code: &[(Opcode, Instru
     (step, returned, Ghost(parked_frame))
 }
 
+// RETURN A=slot B=2 selects a local in the frame's register vector. C
+// describes the prototype's adjustment, not an offset into this vector.
+fn return_local(vm: &mut Lua, r: &mut Frame, ins: Instruction) -> (out: Result<Option<Step>>)
+    requires ins_ok(ins), 0 < old(r).pc < 1_000_000_000,
+        ins.rb == 2, ins.ra < old(r).regs@.len(), old(r).no_closers,
+    ensures (returns(out, seq![old(r).regs@[ins.ra as int]])),
+{
+    let ghost before = *r;
+    let step = dispatch_decoded(vm, r, Opcode::Return, ins);
+    assert(stack(before).subrange(ins.ra as int, ins.ra + 1) =~= seq![before.regs@[ins.ra as int]]);
+    step
+}
+
+// TAILCALL uses A and B for its argument window, never the adjustment C.
+// A retained caller waits at the same A for an open list, not C results.
+fn tail_window(vm: &mut Lua, r: &mut Frame, ins: Instruction) -> (out: Result<Option<Step>>)
+    requires ins_ok(ins), 0 < old(r).pc < 1_000_000_000, old(r).no_closers,
+        ins.ra < old(r).regs@.len(),
+        old(r).regs@[ins.ra as int] is Function || old(r).regs@[ins.ra as int] is Native || old(vm).unit is Ok,
+        ins.rb == 0 ==> old(r).top is Some,
+        in_stack(*old(r), ins.ra + 1, if ins.rb == 0 { old(r).top->0 as int } else { ins.ra + ins.rb }),
+        old(vm).keeps_caller ==> old(r).tail_return is Ok,
+    ensures ({
+        let base = ins.ra;
+        let callee = old(r).regs@[base as int];
+        let end = if ins.rb == 0 { old(r).top->0 as int } else { base + ins.rb };
+        let args = stack(*old(r)).subrange(base + 1, end);
+        if old(vm).keeps_caller && old(r).tail_return->Ok_0 {
+            &&& out matches Ok(Some(Step::Call(f, v, None))) && f == callee && v@ == args
+            &&& final(r).suspension.waiting == Some(Destination::Results(base, 0))
+            &&& final(r).pc == old(r).pc
+        } else {
+            out matches Ok(Some(Step::End(ByteExit::TailCall(f, v)))) && f == callee && v@ == args
+        }
+    }),
+{
+    dispatch_decoded(vm, r, Opcode::Tailcall, ins)
+}
+
 // A metamethod call followed by its returned values leaves the frame as
 // an immediate first value (or nil) would. CONCAT saves its window
 // before the call and the result destination belongs to that window.
