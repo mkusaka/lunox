@@ -54,12 +54,17 @@ mod host_windows;
 type LoadPiece = ControlFlow<Values, Rc<Vec<u8>>>;
 type LoadRefill<'a> =
     &'a mut dyn FnMut(&mut Lua, usize, crate::lexer::ParseEvent) -> Result<LoadPiece>;
-type ReserveLoadClosure<'a> =
-    &'a mut dyn FnMut(&mut Lua, usize, Option<&Rc<Vec<u8>>>) -> Result<usize>;
+type ParserAnchor = (usize, u64);
+type ReserveLoadClosure<'a> = &'a mut dyn FnMut(
+    &mut Lua,
+    usize,
+    Option<&Rc<Vec<u8>>>,
+) -> Result<(usize, Option<ParserAnchor>)>;
 
 struct LoadClosure<'a> {
     reserve: Option<ReserveLoadClosure<'a>>,
     id: Option<usize>,
+    parser_anchor: Option<ParserAnchor>,
 }
 
 impl LoadClosure<'_> {
@@ -72,7 +77,10 @@ impl LoadClosure<'_> {
         if let Some(reserve) = self.reserve.take() {
             let saved = vm.debug_state.failed.as_ref().map_or(0, Vec::len);
             match reserve(vm, upvalues, source) {
-                Ok(id) => self.id = Some(id),
+                Ok((id, anchor)) => {
+                    self.id = Some(id);
+                    self.parser_anchor = anchor;
+                }
                 Err(error) => return vm.reader_error(error, saved).map(ControlFlow::Break),
             }
         }
@@ -2244,6 +2252,7 @@ impl Lua {
                 let id = vm.guest_function()?;
                 vm.roots.value(&Value::Function(id));
                 vm.host_new_parser_closure(id, upvalues, anchor)?;
+                let mut parser_anchor = None;
                 if let Some(source) = source {
                     let source = Value::Bytes(source.clone());
                     vm.roots.value(&source);
@@ -2251,12 +2260,13 @@ impl Lua {
                     if vm.peer.as_ref().is_some_and(|peer| peer.custom_allocator) {
                         vm.host_parser_lexer(id, false)?;
                         lexer = Some(id);
-                        vm.host_parser_cache()?;
+                        let mut hash_bytes = storage::capacity_blocks(0, 1)[0];
+                        vm.host_add_parser_cache(anchor, &mut hash_bytes)?;
+                        parser_anchor = Some((anchor, hash_bytes));
                     }
-                    vm.host_grow_text_parser_anchor(anchor)?;
                     vm.host_parser_upvalues(id, false)?;
                 }
-                Ok(id)
+                Ok((id, parser_anchor))
             };
             let result = self.parse_input(args, mode, allow_fixed, slots, None, Some(&mut reserve));
             let released = lexer.map_or(Ok(()), |id| self.host_parser_lexer(id, true));
@@ -2426,7 +2436,10 @@ impl Lua {
         label: Rc<Vec<u8>>,
         refill: LoadRefill,
         _parser_closure: Option<usize>,
+        _anchor: Option<ParserAnchor>,
+        _c_load: bool,
     ) -> Result<ControlFlow<Values, crate::compiler::Parsed<crate::compiler::ParsedChunk>>> {
+        use crate::lexer::ParseEvent::{ChildPrototype, CloseChild, Refill};
         let depth = self.native_depth + self.sync_dispatches;
         let allow_deep = self.depth < 10;
         let reserve_global = self.test_heap.is_some();
@@ -2435,10 +2448,30 @@ impl Lua {
             return Ok(ControlFlow::Break(error));
         }
         let mut failure = None;
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        let mut anchor = _anchor;
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        let mut children = Vec::new();
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        let mut materialized = 0;
+        #[cfg(not(all(feature = "c-host", target_os = "linux")))]
+        let materialized = 0;
         let mut fill = |source: &mut Vec<u8>, level: usize, event| {
+            if failure.is_some() {
+                return false;
+            }
+            if matches!(event, CloseChild) {
+                #[cfg(all(feature = "c-host", target_os = "linux"))]
+                if let Some((id, _)) = anchor
+                    && let Some(cache) = children.pop()
+                {
+                    self.set(id, Key::Table(cache), Value::Nil);
+                }
+                return true;
+            }
             #[cfg(all(feature = "c-host", target_os = "linux"))]
             if let Some(id) = _parser_closure
-                && matches!(event, crate::lexer::ParseEvent::ChildPrototype)
+                && matches!(event, ChildPrototype)
             {
                 let saved = self.debug_state.failed.as_ref().map_or(0, Vec::len);
                 if let Err(error) = self.host_parser_child(id) {
@@ -2448,7 +2481,7 @@ impl Lua {
             }
             let piece = refill(self, level - depth, event).and_then(|piece| match piece {
                 ControlFlow::Continue(piece) => {
-                    if matches!(event, crate::lexer::ParseEvent::ChildPrototype) {
+                    if matches!(event, ChildPrototype) {
                         return Ok(ControlFlow::Continue(piece));
                     }
                     self.test_alloc(piece.len())?;
@@ -2459,15 +2492,35 @@ impl Lua {
             });
             match piece {
                 Ok(ControlFlow::Continue(piece)) => {
-                    return matches!(event, crate::lexer::ParseEvent::ChildPrototype)
-                        || !piece.is_empty();
+                    if matches!(event, Refill) {
+                        return !piece.is_empty();
+                    }
+                    #[cfg(all(feature = "c-host", target_os = "linux"))]
+                    if let Some((id, hash_bytes)) = &mut anchor {
+                        let saved = self.debug_state.failed.as_ref().map_or(0, Vec::len);
+                        match self.host_add_parser_cache(*id, hash_bytes) {
+                            Ok(cache) => {
+                                materialized += 1;
+                                children.push(cache);
+                            }
+                            Err(error) => {
+                                failure = Some(if _c_load {
+                                    Err(error)
+                                } else {
+                                    self.reader_error(error, saved)
+                                });
+                                return false;
+                            }
+                        }
+                    }
+                    return true;
                 }
                 Ok(ControlFlow::Break(values)) => failure = Some(Ok(values)),
                 Err(error) => failure = Some(Err(error)),
             }
             false
         };
-        let parsed = crate::compiler::parse_reader(
+        let mut parsed = crate::compiler::parse_reader(
             source,
             label,
             allow_deep,
@@ -2475,6 +2528,9 @@ impl Lua {
             depth,
             &mut fill,
         );
+        if let Ok((_, _, count)) = &mut parsed {
+            *count -= materialized;
+        }
         match failure {
             Some(failure) => failure.map(ControlFlow::Break),
             None => Ok(ControlFlow::Continue(parsed)),
@@ -2549,6 +2605,7 @@ impl Lua {
         let mut closure = LoadClosure {
             reserve: reserve_closure,
             id: None,
+            parser_anchor: None,
         };
         let fixed = allow_fixed && mode.contains(&b'B');
         let permitted = |binary| {
@@ -2597,7 +2654,8 @@ impl Lua {
                         crate::lexer::ParseEvent::Refill => {
                             vm.read_load_piece(reader, slots, levels)
                         }
-                        crate::lexer::ParseEvent::ChildPrototype => {
+                        crate::lexer::ParseEvent::ChildPrototype
+                        | crate::lexer::ParseEvent::CloseChild => {
                             Ok(ControlFlow::Continue(Rc::default()))
                         }
                     };
@@ -2654,20 +2712,36 @@ impl Lua {
             if let ControlFlow::Break(error) = closure.prepare(self, 1, Some(&label))? {
                 return Ok(error);
             }
+            #[cfg(all(feature = "c-host", target_os = "linux"))]
+            let c_anchor = allow_fixed
+                .then(|| self.peer.as_ref()?.loads.last()?.cache)
+                .flatten()
+                .map(|(anchor, _, hash_bytes)| (anchor, hash_bytes));
+            #[cfg(not(all(feature = "c-host", target_os = "linux")))]
+            let c_anchor = None;
+            let parser_anchor = closure.parser_anchor.or(c_anchor);
             #[cfg(feature = "c-host")]
-            let materialized_cache = cfg!(target_os = "linux")
-                && self.peer.as_ref().is_some_and(|peer| {
-                    if allow_fixed {
-                        peer.loads.last().is_some_and(|scope| scope.cache.is_some())
-                    } else {
-                        closure.id.is_some() && peer.custom_allocator
-                    }
-                });
+            let materialized_cache = parser_anchor.is_some();
+            let mut end = |_: &mut Self, _: usize, _| Ok(ControlFlow::Continue(Rc::default()));
+            if streamed.is_none() && closure.parser_anchor.is_some() {
+                let input = match args.first() {
+                    Some(Value::Bytes(input)) => input.clone(),
+                    _ => Rc::new(data.to_vec()),
+                };
+                streamed = Some((input, &mut end));
+            }
             // The parser shares the callback's C stack budget. A
             // protected entry has already folded its outer charges
             // into native_depth and cleared sync_dispatches.
             let parsed = if let Some((first, refill)) = streamed {
-                match self.parse_text_reader(first, label.clone(), refill, closure.id)? {
+                match self.parse_text_reader(
+                    first,
+                    label.clone(),
+                    refill,
+                    closure.id,
+                    parser_anchor,
+                    allow_fixed,
+                )? {
                     ControlFlow::Break(values) => return Ok(values),
                     ControlFlow::Continue(parsed) => parsed,
                 }

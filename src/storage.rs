@@ -735,8 +735,8 @@ impl Table {
 
     #[cfg(all(feature = "c-host", target_os = "linux"))]
     pub(super) fn parser_cache_blocks(&self) -> Result<[u64; 2]> {
-        // The client has already reserved space for the main closure.
-        // The scanner's new cache uses a second hash entry.
+        // The client stores the main closure's node, while the worker
+        // owns the scanner entries and the newly anchored cache.
         let occupied = self.sparse.len() - self.holes;
         let slots = growth::round_slots(occupied + 2, false).ok_or("table overflow")?;
         Ok(capacity_blocks(

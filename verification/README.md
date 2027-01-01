@@ -3123,6 +3123,17 @@ checks the concrete producer and consumer for these four lists. The mixed
 model still lacks open VARARG, and arbitrary lists and hook or collection
 interleavings remain outside the fixture.
 
+The bounded frame test `open_setlist_writes_the_live_vararg_window`
+validates and dispatches VARARGPREP, unnamed open VARARG and extended
+SETLIST with a zero count. It checks that SETLIST consumes the live top,
+stores the fixed prefix and every extra at the encoded offset, deletes a
+preexisting entry at a nil position and preserves the adjacent entries.
+The four inputs cover empty extras, an in-register list, a sparse scalar
+spill and a table value that requires register materialization. A fixed
+RETURN checks the identity of the destination table. This fixture covers
+these concrete dispatches. Arbitrary lists, allocation failures, and
+hook or collection interleavings remain open.
+
 The register evaluator can use `select_tail` for a native
 `select` count or a suffix available in the borrowed tail.
 [selection.rs](selection.rs) checks `pick_tail`, which `select_tail`

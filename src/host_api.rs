@@ -49,7 +49,7 @@ struct FileReply {
 #[derive(Default)]
 pub(super) struct LoadScope {
     pub(super) source: Option<Rc<Vec<u8>>>,
-    pub(super) cache: Option<(usize, usize)>,
+    pub(super) cache: Option<(usize, usize, u64)>,
 }
 
 pub(super) struct Peer {
@@ -1331,7 +1331,7 @@ impl Lua {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn host_parser_cache(&mut self) -> Result<usize> {
+    fn host_parser_cache(&mut self) -> Result<usize> {
         let cache = self.guest_table()?;
         // Keep the cache live until the guest parser finishes or the C
         // parser anchors it, including collection between attempts.
@@ -1351,7 +1351,39 @@ impl Lua {
 
     #[cfg(target_os = "linux")]
     fn host_c_parser_cache(&mut self, anchor: usize, old_hash_bytes: u64) -> Result<()> {
-        let cache = self.host_parser_cache()?;
+        let mut hash_bytes = old_hash_bytes;
+        let cache = self.host_add_parser_cache(anchor, &mut hash_bytes)?;
+        let scope = self
+            .peer
+            .as_mut()
+            .and_then(|peer| peer.loads.last_mut())
+            .ok_or("missing load scope")?;
+        scope.cache = Some((anchor, cache, hash_bytes));
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn host_add_parser_cache(
+        &mut self,
+        anchor: usize,
+        hash_bytes: &mut u64,
+    ) -> Result<usize> {
+        let mark = self.roots.mark();
+        let result = self.host_parser_cache().and_then(|cache| {
+            self.host_anchor_parser_cache(anchor, cache, hash_bytes)?;
+            Ok(cache)
+        });
+        self.roots.restore(mark);
+        result
+    }
+
+    #[cfg(target_os = "linux")]
+    fn host_anchor_parser_cache(
+        &mut self,
+        anchor: usize,
+        cache: usize,
+        hash_bytes: &mut u64,
+    ) -> Result<()> {
         let key = Key::Table(cache);
         let layout = self.tables[anchor].parser_cache_blocks()?;
         let wire = *self
@@ -1359,7 +1391,7 @@ impl Lua {
             .as_ref()
             .and_then(|peer| peer.identities.get(&super::gc::Object::Table(anchor)))
             .ok_or("missing parser anchor")?;
-        let approved = if layout[0] > old_hash_bytes {
+        let approved = if layout[0] > *hash_bytes {
             Some((wire, self.host_approve_parser_resize(wire, layout)?))
         } else {
             None
@@ -1370,13 +1402,8 @@ impl Lua {
             self.tables[anchor].prepare_insert(&key)
         };
         self.host_finish_resize(approved, result)?;
+        *hash_bytes = (*hash_bytes).max(layout[0]);
         self.set(anchor, key, Table(cache));
-        let scope = self
-            .peer
-            .as_mut()
-            .and_then(|peer| peer.loads.last_mut())
-            .ok_or("missing load scope")?;
-        scope.cache = Some((anchor, cache));
         Ok(())
     }
 
@@ -1401,23 +1428,6 @@ impl Lua {
             self.host_dispose_swept()?;
         }
         Ok(())
-    }
-
-    // Opening the main text function anchors its constant cache before
-    // scanning the first token. Only the host anchor storage needs resizing.
-    #[cfg(target_os = "linux")]
-    pub(super) fn host_grow_text_parser_anchor(&mut self, anchor: usize) -> Result<()> {
-        let peer = self.peer.as_ref().ok_or("no host")?;
-        if !peer.custom_allocator {
-            return Ok(());
-        }
-        let wire = *peer
-            .identities
-            .get(&super::gc::Object::Table(anchor))
-            .ok_or("missing parser anchor")?;
-        let layout = super::storage::capacity_blocks(0, 2);
-        let approved = self.host_approve_parser_resize(wire, layout)?;
-        self.host_finish_resize(Some((wire, approved)), Ok(()))
     }
 
     #[cfg(target_os = "linux")]
@@ -2956,13 +2966,23 @@ impl Lua {
                     (source, name, mode)
                 };
                 let args = [source, name, mode, self.host_globals()];
-                let r = if op == "loadreader" {
+                let reader = op == "loadreader";
+                let parser_events = cfg!(target_os = "linux")
+                    && op == "loadbuffer"
+                    && self.peer.as_ref().is_some_and(|peer| {
+                        peer.loads.last().is_some_and(|scope| scope.cache.is_some())
+                    });
+                let r = if reader || parser_events {
                     let flags = match &args[2] {
                         Bytes(mode) => crate::stdlib::option_name(mode),
                         _ => b"bt",
                     };
-                    let mut refill =
-                        |vm: &mut Self, levels, event| vm.host_read_text(s, levels, event);
+                    let mut refill = |vm: &mut Self, levels, event| {
+                        if !reader && matches!(event, crate::lexer::ParseEvent::Refill) {
+                            return Ok(ControlFlow::Continue(Rc::default()));
+                        }
+                        vm.host_read_text(s, levels, event)
+                    };
                     self.parse_input(&args, flags, true, None, Some(&mut refill), None)?
                 } else {
                     self.load_input(&args, true)?
@@ -2976,7 +2996,7 @@ impl Lua {
                         let Function(id) = function else {
                             return Err("missing loaded function".into());
                         };
-                        if let Some((anchor, cache)) = self
+                        if let Some((anchor, cache, _)) = self
                             .peer
                             .as_mut()
                             .and_then(|peer| peer.loads.last_mut()?.cache.take())
