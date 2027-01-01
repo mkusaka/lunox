@@ -12,6 +12,13 @@ static lua_State *hook_thread;
 static unsigned finalized;
 static int hooked;
 static int edit_root;
+static unsigned scalar_finalized;
+
+static int scalar_finalize(lua_State *L) {
+    (void)L;
+    ++scalar_finalized;
+    return 0;
+}
 
 static int finalize(lua_State *L) {
     unsigned *value = lua_touserdata(L, 1);
@@ -245,8 +252,54 @@ static void run_cached_selection(int binary) {
     lua_close(L);
 }
 
+static void hook_scalar(lua_State *L, lua_Debug *ar) {
+    if (ar->event != LUA_HOOKCALL) return;
+    lua_sethook(L, NULL, 0, 0);
+    printf(" scalar top=%d marker=%lld root=%d", lua_gettop(L),
+           (long long)lua_tointeger(L, 1), lua_type(L, 3));
+    lua_gc(L, LUA_GCCOLLECT);
+    printf(" during=%u", scalar_finalized);
+}
+
+static int scalar_nested(lua_State *L) {
+    assert(lua_gettop(L) == 1);
+    lua_pushinteger(L, 10);
+    lua_pushinteger(L, 20);
+    lua_newuserdatauv(L, 1, 0);
+    luaL_setmetatable(L, "scalar-root");
+    lua_settop(L, 1);
+    lua_pushinteger(L, 77);
+    lua_pop(L, 1);
+    lua_sethook(L, hook_scalar, LUA_MASKCALL, 0);
+    assert(lua_pcall(L, 0, 0, 0) == LUA_OK);
+    return 0;
+}
+
+static void run_scalar(int nested) {
+    lua_State *L = luaL_newstate();
+    assert(L);
+    lua_gc(L, LUA_GCSTOP);
+    scalar_finalized = 0;
+    assert(luaL_newmetatable(L, "scalar-root"));
+    lua_pushcfunction(L, scalar_finalize);
+    lua_setfield(L, -2, "__gc");
+    lua_pop(L, 1);
+    assert(luaL_dostring(L, "return function() return 1,2,3 end") == LUA_OK);
+    if (nested) {
+        lua_pushcfunction(L, scalar_nested);
+        lua_insert(L, 1);
+        assert(lua_pcall(L, 1, 0, 0) == LUA_OK);
+    } else {
+        scalar_nested(L);
+    }
+    lua_gc(L, LUA_GCCOLLECT);
+    printf(" scalar nested=%d after=%u\n", nested, scalar_finalized);
+    lua_close(L);
+}
+
 int main(void) {
     for (int binary = 0; binary <= 1; ++binary) {
+        run_scalar(0);
         run_cached_selection(binary);
         for (int existing = 0; existing <= 2; ++existing)
             run_empty_selection(existing, binary);

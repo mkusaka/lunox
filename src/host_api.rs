@@ -1681,6 +1681,9 @@ impl Lua {
                             windows.discard_api(id);
                         }
                     }
+                    "push" if matches!(a, 0 | 1 | 2 | 3 | 5) => {
+                        windows.overwrite_api(id, stack.values.len(), 1);
+                    }
                     "open" => {}
                     "resume" | "callhandler" | "top" | "dbhook" | "dbgethook" | "dbcount"
                     | "dbmask" | "status" | "gc" | "gcparam" | "emergency" | "type" | "integer"

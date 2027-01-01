@@ -155,6 +155,10 @@ Two differences remain, and the script normalizes only those.
   during that collection. The fixture compares source and binary
   closures. Fresh library opens can leave deeper scratch values from
   table growth and library initializers. Their projections remain open.
+  A scalar integer push followed by a pop now preserves an already saved
+  inactive suffix in the base C call window; the fixture checks its marker,
+  userdata root and finalizer timing. Nested C-to-Lua calls can still lose
+  the suffix and remain open.
 
 The run also refuses new call records at every depth of a recursion through
 plain calls, tail calls, metamethods, coroutines, `pcall`, `string.gsub`
