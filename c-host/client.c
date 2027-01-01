@@ -46,7 +46,7 @@ typedef struct PrototypeAddress {
     void *initial_code;
     struct PrototypeAddress *next_child;
     Capacity upvalues;
-    void *lexer;
+    Capacity lexer;
 } PrototypeAddress;
 
 typedef struct {
@@ -321,8 +321,8 @@ static void release_function(lua_State *L,FunctionAddress *fn) {
     PrototypeAddress *prototype=fn->prototype;
     while (prototype) {
         PrototypeAddress *next=prototype->next_child;
-        if (prototype->lexer)
-            client_resize(L,prototype->lexer,LEXER_BUFFER_BYTES,0);
+        if (prototype->lexer.data)
+            client_resize(L,prototype->lexer.data,prototype->lexer.bytes,0);
         if (prototype->initial_code)
             client_resize(L,prototype->initial_code,INITIAL_CODE_BYTES,0);
         if (prototype->upvalues.data)
@@ -413,20 +413,32 @@ static int resize_parser_upvalues(lua_State *L,int64_t id,unsigned char finish) 
     return 1;
 }
 
-static int parser_lexer(lua_State *L,int64_t id,unsigned char finish) {
-    Identity *node=*identity_slot(L,id);
-    if (!node || node->id>=0 || finish>1) abort();
-    PrototypeAddress *main=((FunctionAddress *)node)->prototype;
-    if (!main) return 1;
-    if (finish) {
-        if (!main->lexer) abort();
-        client_resize(L,main->lexer,LEXER_BUFFER_BYTES,0);
-        main->lexer=NULL;
+static int resize_parser_lexer(lua_State *L,volatile Capacity *lexer,size_t size) {
+    Capacity old=*lexer;
+    if (!size) {
+        if (!old.data) abort();
+        client_resize(L,old.data,old.bytes,0);
+        *lexer=(Capacity){0};
         return 1;
     }
-    if (main->lexer) abort();
-    main->lexer=client_resize(L,NULL,0,LEXER_BUFFER_BYTES);
-    return main->lexer!=NULL;
+    if (size!=(old.data ? old.bytes+old.bytes/2 : LEXER_BUFFER_BYTES)) abort();
+    if (size>LUNOX_PAYLOAD_LIMIT) return 0;
+    void *data=client_resize(L,old.data,old.bytes,size);
+    if (!data) return 0;
+    *lexer=(Capacity){data,size};
+    return 1;
+}
+
+static int parser_lexer(lua_State *L,int64_t id,size_t size,volatile Capacity *c_lexer) {
+    if (id==1) {
+        if (!c_lexer || !c_lexer->data || !size) abort();
+        return resize_parser_lexer(L,c_lexer,size);
+    }
+    Identity *node=*identity_slot(L,id);
+    if (!node || node->id>=0) abort();
+    PrototypeAddress *main=((FunctionAddress *)node)->prototype;
+    if (!main) return 1;
+    return resize_parser_lexer(L,&main->lexer,size);
 }
 
 static int register_constructor(lua_State *L,int64_t id,int function,uint64_t layout[2]) {
@@ -1014,7 +1026,12 @@ static int64_t copy_result(lua_State *L,Buffer *buf,int collect,int64_t index,in
     return id;
 }
 
-typedef struct { lua_Reader read; void *ud; FunctionAddress *pending; } TextReader;
+typedef struct {
+    lua_Reader read;
+    void *ud;
+    FunctionAddress *pending;
+    volatile Capacity *lexer;
+} TextReader;
 
 /* The parser needs its next text block or a child prototype. Complete
  * any nested reader calls or emergency collection before replying. A
@@ -1549,11 +1566,14 @@ retry_request:
             } else if (status == LX_PARSER_CACHE) {
                 if (n) abort();
                 accepted=register_table_header(L,value,0)!=NULL;
-            } else if (status == LX_PARSER_UPVALUES || status == LX_PARSER_LEXER) {
+            } else if (status == LX_PARSER_UPVALUES) {
                 unsigned char finish;
                 if (n!=1 || !transfer(L->fd,&finish,1,0)) abort();
-                accepted=status==LX_PARSER_LEXER ? parser_lexer(L,value,finish)
-                         : resize_parser_upvalues(L,value,finish);
+                accepted=resize_parser_upvalues(L,value,finish);
+            } else if (status == LX_PARSER_LEXER) {
+                uint64_t size;
+                if (!transfer(L->fd,&size,sizeof(size),0)) abort();
+                accepted=parser_lexer(L,value,size,reader ? reader->lexer : NULL);
             } else {
                 uint64_t layout[2];
                 if (n!=sizeof(layout) || !transfer(L->fd,layout,sizeof(layout),0)) abort();
@@ -2498,7 +2518,7 @@ static int protected_load(lua_State *L,lua_Reader read_fn,void *ud,
     jmp_buf scope;
     jmp_buf *previous=L->handler;
     char *volatile bytes=NULL;
-    void *volatile lexer_buffer=NULL;
+    volatile Capacity lexer={0};
     FixedInput *volatile parts=NULL;
     FunctionAddress *volatile pending=NULL;
     volatile size_t capacity=0;
@@ -2581,8 +2601,9 @@ static int protected_load(lua_State *L,lua_Reader read_fn,void *ud,
             /* The prototype acquires its source before lexer setup. */
             unsigned bucket=(unsigned)(uintptr_t)label % 53;
             request(L,"parsersource",bucket,0,label,strlen(label));
-            lexer_buffer=retry_resize(L,NULL,0,LEXER_BUFFER_BYTES);
-            if (!lexer_buffer) client_oom(L);
+            void *buffer=retry_resize(L,NULL,0,LEXER_BUFFER_BYTES);
+            if (!buffer) client_oom(L);
+            lexer=(Capacity){buffer,LEXER_BUFFER_BYTES};
             R("parsercache",anchor->capacity[0].bytes,0);
             /* VARARGPREP grows code to four instructions before the
              * lexer reads the first token. The prototype owns the block. */
@@ -2598,7 +2619,7 @@ static int protected_load(lua_State *L,lua_Reader read_fn,void *ud,
             label=NULL;
         }
         FixedInput contiguous={NULL,source,0,len};
-        TextReader reader={read_fn,ud,pending};
+        TextReader reader={read_fn,ud,pending,&lexer};
         int64_t result=exchange_scope(L,text ? "loadreader" : "loadbuffer",namesize,modesize,
                                       source,len,label,mode,read_fn ? parts : &contiguous,
                                       NULL,NULL,&reader);
@@ -2619,7 +2640,7 @@ static int protected_load(lua_State *L,lua_Reader read_fn,void *ud,
     }
     L->handler=previous;
     L->reading=reading;
-    if (lexer_buffer) client_resize(L,lexer_buffer,LEXER_BUFFER_BYTES,0);
+    if (lexer.data) client_resize(L,lexer.data,lexer.bytes,0);
     if (pending) release_function(L,pending);
     while (parts) {
         FixedInput *part=parts;

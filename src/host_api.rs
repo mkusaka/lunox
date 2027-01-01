@@ -1311,17 +1311,25 @@ impl Lua {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn host_parser_lexer(&mut self, closure: usize, finish: bool) -> Result<()> {
-        let wire = *self
-            .peer
-            .as_ref()
-            .and_then(|peer| peer.identities.get(&super::gc::Object::Function(closure)))
-            .ok_or("missing parser closure")?;
-        let payload = [u8::from(finish)];
+    pub(super) fn host_parser_lexer(
+        &mut self,
+        closure: Option<usize>,
+        capacity: usize,
+    ) -> Result<()> {
+        let wire = if let Some(closure) = closure {
+            *self
+                .peer
+                .as_ref()
+                .and_then(|peer| peer.identities.get(&super::gc::Object::Function(closure)))
+                .ok_or("missing parser closure")?
+        } else {
+            1 // The active C load owns its lexer outside the identity catalog.
+        };
+        let payload = (capacity as u64).to_le_bytes();
         if Self::host_reserve(Reply::ParserLexer, wire, &payload)? {
             return Ok(());
         }
-        if !finish {
+        if capacity != 0 {
             self.host_parser_retry()?;
             if Self::host_reserve(Reply::ParserLexer, wire, &payload)? {
                 return Ok(());
