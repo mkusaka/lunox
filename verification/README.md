@@ -758,6 +758,21 @@ including after hook writes. The statement covers original argument
 order and immediates even when the primary opcode uses negation.
 It assumes that execution reaches the helper.
 
+The lowering trace in [expression.rs](fragments/expression.rs) also
+models an arithmetic fallback for a table operand without hooks.
+`register_request`, `immediate_request` and `indexed_request` relate the
+emitted helper to the ordered request `(event, left, right)`;
+`answer_math` puts the first answer (or nil) in the primary instruction's
+destination and continues after the helper with the answer's heap.
+`binary_effect`, `math_operated`, `immediate_math` and `indexed_math`
+connect this request to `eval` and to both expression result forms. A
+primitive result wins when defined; with a table operand, the first
+answer and its heap reach the enclosing expression. This still models
+metamethod selection and invocation through `world`, not the callee or
+hook execution. `unary_step` models UNM, BNOT and LEN on a table in the
+same way, supplying the receiver twice and retaining only the first
+result. A table length without `__len` is outside this expression model.
+
 `select_method` composes those reconstructed operands with raw lookup in
 the binding write log. Table metatables use individual slots, numbers
 share a slot and opaque tokens here stand for functions. The first
@@ -2511,9 +2526,30 @@ comparisons, `and`, `or` and flattened operator chains.
 
 A source evaluation that is undefined proves nothing about the emitted
 code beyond an unchanged prefix. The source semantics is undefined for
-floats, metamethods, errors, varargs, constructors, concatenation, calls,
-closures and the hidden vararg table. It is also undefined for a key whose
-result `retarget` moves after a captured table was loaded.
+floats, metamethods, errors, varargs, constructors, closures and the
+hidden vararg table. It is also undefined for a key whose
+result `retarget` moves after a captured table was loaded, or for a calling
+key on an unparenthesized captured receiver.
+
+A fixed-argument call or method call obtains its callee and arguments in
+order, then requests one result. A method looks up the method through a
+raw table and passes the evaluated receiver as the first argument. Both
+the source and the trace use the same uninterpreted `world` for callees
+outside the fixed-call model. This is a model of dispatch, not a proof of
+the runtime callee. A request must be answered without changing the number
+of cells outside the frame, and no closure may capture a frame register.
+Only the frame's locals are unchanged by evaluation; the heap, table log
+and allocation id are passed to the next expression.
+
+For both binary `..` and the `Concat` list, the shared lowerer computes
+parts left to right, then one CONCAT reduces the register window from
+the right. `execute_concat` composes the primitive string batch and the
+world model: each `__concat` receives the unreversed operands and its
+first result and heap feed the next pair. Integer coercion checks the
+answer against signed base-ten digits and an unchanged heap. Pure string
+suffixes and coerced results need their canonical entries in the model's
+immutable pool. This states lowering and model execution, not runtime
+allocation, the standard formatter, float conversion or hook execution.
 
 The helper methods of `Generator` that append words, patch jumps, grow the
 frame, intern literals, resolve names and move a pending result are the
@@ -2534,8 +2570,8 @@ These stay trusted:
   negative zero tests of float operands and rests on tests alone;
 - `begin_locals` and `move_to_line`, which write debug records outside the
   observed state;
-- the calls, constructors, concatenations, closures and varargs, which only
-  promise to append code in the same scope.
+- the open-list tail emitter, constructors, closures and varargs. Their
+  full semantics are not stated.
 
 ### Statement lowering
 
@@ -2554,9 +2590,14 @@ a value to a new store.
   value that is a local is read in place before the first store.
 - `local_declaration` brings the names into scope after their values.
 
-The theorem assumes that distinct captures of one function name distinct
-cells, which only `debug.upvaluejoin` can break. A trailing call or vararg
-has no value in the source semantics. To-be-closed locals and returns are
+Distinct captures of one function must name distinct cells. A trailing
+call or vararg in a list that needs adjustment is outside the source model;
+a lone indexed assignment instead requests one result, so `t[f()] = g()`
+is in scope. Effects of each target and each value reach the next one.
+An already resolved field remains in scope only when those evaluations do
+not change a captured cell containing its receiver: an `Upfield` reads that
+cell at the store, and the premise also conservatively covers other field
+places that could alias it. To-be-closed locals and return execution remain
 outside these contracts.
 
 A block means the fold of its statements: `statements`, `statement` and
@@ -2570,8 +2611,9 @@ one common place behind the words. `do` and `if` pass a break on, the fold
 stops at it, and `finish_loop` points the jumps of its loop at the end, which
 ends the loop normally. Where no break is pending, `unbroken_runs` and
 `unbroken_steps` give the plain statement: the run reaches the end of the
-words. Every other statement performs `other_step`, about which nothing is
-known. A block that declares a label has no meaning here. `goto` and
+words. Fixed-argument call statements are covered by the world model
+with zero results. The remaining statements perform `other_step`, about
+which nothing is known. A block that declares a label has no meaning here. `goto` and
 `return` never fall through, so for them the `other_statement` assumption
 can only hold where `other_step` is nothing: bodies with a pending `goto`
 are outside these theorems.
@@ -2582,8 +2624,11 @@ label declaration and line records leave the trace alone. A CLOSE is covered for
 closure of the function captures a register from the block on. While and
 repeat theorems cover runs that end within any number of tests.
 
-A repeat evaluates its condition in the scope the body ends in. A numeric
-for is stated for integer control values and a nonzero step: the number of
+An `if` or a loop passes the store after its test to the selected branch,
+body or exit. A repeat evaluates its condition in the scope the body ends
+in. A numeric for evaluates its three control expressions in order and
+passes their final store to the first iteration or the zero-trip exit. It
+is stated for integer control values and a nonzero step: the number of
 passes is that of the `countdown` kernel. Its count and step sit in two
 registers that no name refers to, and its meaning is defined only when the
 body leaves them alone and leaves an integer in the loop variable, because

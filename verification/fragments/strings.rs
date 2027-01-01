@@ -94,6 +94,96 @@ pub(super) closed spec fn writes(l:&Layout,cells:Seq<Value>,w:u32) -> Seq<Value>
     Seq::new(cells.len(),|i:int| if a<=i<end-1 { item(l,cells,i,end) } else { cells[i] })
 }
 
+// A source list has the same meaning as its window in the register model.
+spec fn decimal_digits(n:nat) -> Seq<u8>
+    decreases n,
+{
+    if n < 10 { seq![(48+n) as u8] }
+    else { decimal_digits((n / 10) as nat).push((48+n%10) as u8) }
+}
+
+spec fn bytes(l:&Layout, v:Value) -> Option<Seq<u8>> {
+    if present(l,v) { Some(data(l,v)) }
+    else if let Value::Int(i) = v {
+        Some(if i < 0 { seq![45u8] + decimal_digits((- (i as int)) as nat) }
+            else { decimal_digits(i as nat) })
+    } else { None }
+}
+
+// Exact byte join, including base-ten integer coercions. The immutable
+// pool represents the interning of the result, not its allocation cost.
+pub(super) closed spec fn joined(l:&Layout,a:Value,b:Value) -> Option<Value> {
+    match (bytes(l,a),bytes(l,b)) {
+        (Some(x),Some(y)) => match name(l,x+y) {
+            Some(i) => Some(Value::Text(i as u64,(x.len()+y.len()) as usize)),
+            None => None,
+        },
+        _ => None,
+    }
+}
+
+pub(super) closed spec fn result(l:&Layout, parts:Seq<Value>) -> Option<Value> {
+    if ready(l,parts,0,parts.len() as int) { Some(item(l,parts,0,parts.len() as int)) } else { None }
+}
+
+pub(super) proof fn reject_nontext(l:&Layout, parts:Seq<Value>, at:int)
+    requires 0<=at<parts.len(), !(parts[at] is Text),
+    ensures result(l,parts).is_none(),
+{
+}
+
+proof fn suffix_in_window(l:&Layout, cells:Seq<Value>, parts:Seq<Value>, base:int, i:int)
+    requires
+        0<=base && base+parts.len()<=cells.len(), 0<=i<=parts.len(),
+        forall |j:int| 0<=j<parts.len() ==> cells[base+j]==#[trigger] parts[j],
+    ensures suffix(l,cells,base+i,base+parts.len())==suffix(l,parts,i,parts.len() as int),
+    decreases parts.len()-i,
+{
+    if i<parts.len() {
+        assert(cells[base+i]==parts[i]);
+        if i+1<parts.len() { suffix_in_window(l,cells,parts,base,i+1); }
+    }
+}
+
+pub(super) proof fn execute_window(l:&Layout, cells:Seq<Value>, parts:Seq<Value>, w:u32)
+    requires
+        tag(w)==53 && b_of(w)==parts.len(), a_of(w)+parts.len()<=l.regs.len()<=cells.len(),
+        forall |j:int| 0<=j<parts.len() ==> cells[a_of(w)+j]==#[trigger] parts[j],
+        result(l,parts).is_some(),
+    ensures
+        admitted(l,cells,w), writes(l,cells,w)[a_of(w)]==result(l,parts).unwrap(),
+        writes(l,cells,w).len()==cells.len(),
+        forall |j:int| 0<=j<cells.len() && !(a_of(w)<=j<a_of(w)+b_of(w)-1) ==>
+            #[trigger] writes(l,cells,w)[j]==cells[j],
+{
+    let base=a_of(w);
+    let end=base+parts.len();
+    assert forall |i:int| base<=i<end implies present(l,#[trigger] cells[i]) by {
+        assert(parts[i-base]==cells[i]);
+    }
+    assert forall |i:int| base<=i<end-1 implies (#[trigger] name(l,suffix(l,cells,i,end))).is_some() by {
+        suffix_in_window(l,cells,parts,base,i-base);
+    }
+    suffix_in_window(l,cells,parts,base,0);
+}
+
+pub(super) proof fn admitted_window(l:&Layout, cells:Seq<Value>, parts:Seq<Value>, w:u32)
+    requires
+        admitted(l,cells,w), b_of(w)==parts.len(),
+        forall |j:int| 0<=j<parts.len() ==> cells[a_of(w)+j]==#[trigger] parts[j],
+    ensures result(l,parts).is_some(),
+{
+    let base=a_of(w);
+    let end=base+parts.len();
+    assert forall |i:int| 0<=i<parts.len() implies present(l,#[trigger] parts[i]) by {
+        assert(parts[i]==cells[base+i]);
+    }
+    assert forall |i:int| 0<=i<parts.len()-1 implies (#[trigger] name(l,suffix(l,parts,i,parts.len() as int))).is_some() by {
+        suffix_in_window(l,cells,parts,base,i);
+        assert(base<=base+i<end-1);
+    }
+}
+
 fn join(l:&Layout,left:Value,right:Value) -> (v:Value)
     requires
         present(l,left), present(l,right),

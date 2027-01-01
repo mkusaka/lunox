@@ -95,6 +95,7 @@ CASES = [
     Case("interrupted-input", ("-i",), b"a.\n", banner=True, diagnostic=b"near <eof>"),
     Case("long-string", ("-i", "--"), b"x=[[line1\nline2]]\nx\n", banner=True),
     Case("debug-console", ("-e", "debug.debug()"), b"io.stderr:write(1000)\ncont\n", files=True),
+    Case("debug-console-syntax", ("-e", "debug.debug()"), b"local =\ncont\n", files=True),
     Case("custom-prompts", ("-e", "_PROMPT='A>' _PROMPT2='B>'", "-i"),
          b"x=\n10\nx\n", banner=True),
     Case("dynamic-prompt", ("-e", "n=0;_PROMPT=setmetatable({},{__tostring=function() "
@@ -147,6 +148,13 @@ CASES = [
          env={"LUA_PATH": "lookup", "LUA_CPATH": "native"}),
     Case("env-default-path", ("-e", "print(package.path:match('^prefix;.+;suffix$')~=nil)"),
          env={"LUA_PATH": "prefix;;suffix"}),
+    Case("env-default-prefixless", ("-e", "print(package.path:match('^.+;suffix$')~=nil)"),
+         env={"LUA_PATH": ";;suffix"}),
+    # On amd64 the local buffer holds 1024 bytes; the default path has 150.
+    Case("env-default-buffer-prefix", ("-e", "print(package.path:match('^p+;.+;suffix$')~=nil)"),
+         env={"LUA_PATH": "p" * 1024 + ";;suffix"}),
+    Case("env-default-buffer-suffix", ("-e", "print(package.path:match('^p+;.+;suffix$')~=nil)"),
+         env={"LUA_PATH": "p" * (1024 - 1 - 150) + ";;suffix"}),
     Case("env-file", ("-e", "print(x+1)", "argv.lua", "5"),
          env={"LUA_INIT": "@init.lua"}, files=True),
     Case("env-error", ("-eprint('late')",), env={"LUA_INIT": "error('bad init')"},

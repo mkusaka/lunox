@@ -2,6 +2,8 @@
 // Verus reads kernels as edition 2021, which has no let chains.
 #![allow(clippy::collapsible_if)]
 #[cfg(verus_keep_ghost)]
+use super::statement::{call, called_value, concat, concat_expression};
+#[cfg(verus_keep_ghost)]
 use super::*;
 #[cfg(not(verus_keep_ghost))]
 use crate::{
@@ -14,6 +16,7 @@ use crate::{
         emitter::{byte, small_load, small_number},
         lowering::{immediate, indexed_event, indexed_pair},
         operands::short_constant,
+        statement::{call, concat},
     },
     opcode::Opcode as Op,
 };
@@ -185,15 +188,19 @@ pub(crate) fn relational(op: &str) -> bool {
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires sane(old(g)@), dest < 255, dest < old(g)@.stack,
     ensures out.is_ok() ==> grows(old(g)@, final(g)@)
-        && (value is Float || yields(old(g)@.code.len() as int, final(g)@, constant(value), dest as int, 255, true)),
+        && (value is Float || yields(old(g)@.code.len() as int, final(g)@, constant(value), dest as int, 255, true))
+        && (value is Float ==> float_words(final(g)@, old(g)@.code.len() as int, dest as int, value->Float_0.to_bits_spec())),
 ))]
 pub(crate) fn load(g: &mut Generator<'_>, dest: usize, value: Constant) -> Result<()> {
     #[cfg(verus_keep_ghost)]
-    proof_decl! { let ghost start = g@; }
+    proof_decl! { let ghost start = g@; let ghost input = value; }
     if let Some((op, biased)) = small_load(&value) {
         g.emit_bx(op, dest, biased)?;
         #[cfg(verus_keep_ghost)]
-        proof! { small_loaded(start, g@, value, dest as int); }
+        proof! {
+            small_loaded(start, g@, value, dest as int);
+            if let Constant::Float(f) = value { emitted_immediate_float(start, g@, dest as int, f); }
+        }
         return Ok(());
     }
     let index = g.constant(value);
@@ -201,7 +208,10 @@ pub(crate) fn load(g: &mut Generator<'_>, dest: usize, value: Constant) -> Resul
     proof_decl! { let ghost pooled = g@; }
     g.load_index(dest, index)?;
     #[cfg(verus_keep_ghost)]
-    proof! { pool_loaded(start, pooled, g@, value, index as int, dest as int); }
+    proof! {
+        pool_loaded(start, pooled, g@, input, index as int, dest as int);
+        if let Constant::Float(f) = input { emitted_pool_float(start, pooled, g@, dest as int, f, index as int); }
+    }
     Ok(())
 }
 
@@ -544,6 +554,7 @@ pub(crate) fn compare(
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires sane(old(g)@), dest < old(g)@.stack,
+        op@ == ".."@ ==> lhs == dest && rhs == dest + 1,
     ensures out.is_ok() ==> operated(old(g)@, final(g)@, op@, dest as int, lhs as int, rhs as int),
 ))]
 pub(crate) fn binary(
@@ -1112,6 +1123,7 @@ pub(crate) fn read(g: &mut Generator<'_>, dest: usize, place: Place) -> Result<(
         &&& grows(old(g)@, final(g)@) && dest < 255 && dest < final(g)@.stack
         &&& old(g)@.top <= dest ==> emits(old(g)@, final(g)@, *expr, dest as int, dest as int, false)
         &&& direct(*expr, old(g)@.scope) ==> emits(old(g)@, final(g)@, *expr, dest as int, 255, true)
+        &&& *expr is Float ==> float_words(final(g)@, old(g)@.code.len() as int, dest as int, (*expr)->Float_0.to_bits_spec())
     }),
     decreases expr, 3int,
 ))]
@@ -1241,14 +1253,22 @@ pub(crate) fn expression(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Res
         }
         Expr::Concat(..) | Expr::Call(..) | Expr::Method(..) | Expr::Function(..) => {
             match expr {
-                Expr::Concat(parts) => g.concat(parts, dest)?,
+                Expr::Concat(parts) => concat(g, parts, dest)?,
                 Expr::Function(params, vararg, body, info) => {
                     g.closure(params, vararg, body, info, dest)?
                 }
-                _ => g.call(expr, dest, 2)?,
+                _ => call(g, expr, dest, 2)?,
             }
             #[cfg(verus_keep_ghost)]
-            proof! { no_value(start, begin, g@, *expr, dest as int); }
+            proof! {
+                if expr is Call || expr is Method {
+                    called_value(start, begin, g@, *expr, dest as int);
+                } else if expr is Concat {
+                    concat_expression(start, begin, g@, *expr, dest as int);
+                } else {
+                    no_value(start, begin, g@, *expr, dest as int);
+                }
+            }
             Ok(())
         }
     }

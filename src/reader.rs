@@ -1,5 +1,6 @@
 //! Snapshots from an explicit FileLoader. Writes require a separate callback.
 //! Lua handles are opaque userdata. The bytes and cursor stay private to this VM.
+use super::files::FileError;
 use super::{DeferredMap, Key, Lua, Rc, RefCell, Result, Value, Values, bytes, render};
 use crate::kernels::finalization::{plain_stream, standard_stream};
 #[cfg(all(feature = "c-host", target_os = "linux"))]
@@ -8,7 +9,7 @@ use crate::kernels::host_input::{file_mode, line_tail, number_span, write_end};
 #[cfg(feature = "c-host")]
 pub(crate) use crate::kernels::host_input::{stream_pair, write_progress};
 use crate::stdlib::{integer, numeric};
-use crate::writer::{FileChange, MAX_SIZE, Writer, failure};
+use crate::writer::{FileChange, MAX_SIZE, WriteError, WriteResult, Writer, failure};
 use std::cell::Cell;
 
 /// A virtual command operation requested by the guest. Command bytes are
@@ -64,13 +65,31 @@ pub(super) fn io_failure(error: std::io::Error) -> Values {
     if error.raw_os_error() == Some(0) {
         return failure("(no extra info)", 0);
     }
-    let text = error.to_string();
-    let Some(code) = error.raw_os_error() else {
-        return failure(&text, 5);
-    };
-    // Lua returns strerror and the errno separately. Keep custom errors intact.
-    let suffix = format!(" (os error {code})");
-    failure(text.strip_suffix(&suffix).unwrap_or(&text), i64::from(code))
+    failure(
+        &io_error_text(&error),
+        i64::from(error.raw_os_error().unwrap_or(5)),
+    )
+}
+
+pub(super) fn io_error_text(error: &std::io::Error) -> String {
+    let mut text = error.to_string();
+    // Keep the strerror text, but not Rust's appended numeric errno.
+    if let Some(code) = error.raw_os_error()
+        && let Some(reason) = text.strip_suffix(&format!(" (os error {code})"))
+    {
+        text.truncate(reason.len());
+    }
+    text
+}
+
+fn file_result_error(error: std::io::Error, path: Option<Vec<u8>>) -> Values {
+    let mut values = io_failure(error);
+    if let Some(mut path) = path {
+        path.extend_from_slice(b": ");
+        path.extend_from_slice(&render(&values[1]));
+        values[1] = Value::bytes(path);
+    }
+    values
 }
 
 fn write_live(pipe: &mut dyn WritePipe, id: usize, args: &[Value]) -> Result<Values> {
@@ -502,6 +521,23 @@ impl Cursor {
         host: Option<&mut Lua>,
         origin: &FileCall,
     ) -> Result<Values> {
+        if !self.readable {
+            let bad_fd = || std::io::Error::from_raw_os_error(9);
+            // g_read checks ferror after processing formats. Only 'a'
+            // permits a subsequent argument error to take precedence.
+            let values = Self::read_fields(args, host, origin, |format, _, _, _| {
+                Ok(if matches!(format, Format::All) {
+                    Ok(Value::bytes(Vec::new()))
+                } else {
+                    Err(bad_fd())
+                })
+            })?;
+            return if values.first() == Some(&Value::Nil) {
+                Ok(values)
+            } else {
+                Ok(io_failure(bad_fd()))
+            };
+        }
         Self::read_fields(args, host, origin, |format, _vm, _capacity, _previous| {
             #[cfg(all(feature = "c-host", target_os = "linux"))]
             let mut vm = _vm;
@@ -891,6 +927,13 @@ impl Lua {
     where
         F: Fn(FileChange<'_>) -> Result<()> + 'static,
     {
+        self.install_file_writer(move |change| writer(change).map_err(WriteError::Message));
+    }
+
+    pub(crate) fn install_file_writer(
+        &mut self,
+        writer: impl Fn(FileChange<'_>) -> WriteResult + 'static,
+    ) {
         if self.readers.writer.is_some() {
             for handle in self.readers.handles.values() {
                 if handle
@@ -1143,11 +1186,11 @@ impl Lua {
             super::Callback::Rust(Box::new(move |_| {
                 let mut file = handle.as_ref().ok_or("bad file descriptor")?.borrow_mut();
                 let cursor = file.as_mut().ok_or("file is already closed")?;
-                if !cursor.readable {
-                    return Err("file not open for reading".into());
-                }
                 let values = cursor.read_checked(&formats, None, &FileCall::Method)?;
                 if values.first() == Some(&Value::Nil) {
+                    if let Some(message) = values.get(1) {
+                        return Err(String::from_utf8_lossy(&render(message)).into_owned());
+                    }
                     if auto {
                         *file = None;
                     }
@@ -1159,7 +1202,25 @@ impl Lua {
         Ok(results)
     }
 
-    fn open_file(&mut self, path: Vec<u8>, mode: &[u8], _raise: bool) -> Result<Values> {
+    fn file_open_failure(
+        &mut self,
+        error: std::io::Error,
+        path: Vec<u8>,
+        raise: bool,
+    ) -> Result<Values> {
+        if !raise {
+            return Ok(file_result_error(error, Some(path)));
+        }
+        let mut detail = self.error_location(1).unwrap_or_default();
+        detail.extend_from_slice(b"cannot open file '");
+        detail.extend_from_slice(&path);
+        detail.extend_from_slice(b"' (");
+        detail.extend_from_slice(io_error_text(&error).as_bytes());
+        detail.push(b')');
+        self.raise(Value::bytes(detail))
+    }
+
+    fn open_file(&mut self, path: Vec<u8>, mode: &[u8], raise: bool) -> Result<Values> {
         let path = self.workspace_path(path);
         // io.open reserves its userdata before checking the mode or path.
         // In particular, denial must never truncate an existing file.
@@ -1197,28 +1258,14 @@ impl Lua {
                     create = true;
                     Vec::new()
                 }
-                #[cfg(feature = "c-host")]
-                Err(message) if self.peer.is_some() && message == "no such file" => {
-                    // The workspace never opens a host path. Keep the caller's
-                    // filename as raw bytes when reporting a lookup failure.
-                    let mut values = io_failure(std::io::Error::from_raw_os_error(2));
-                    let reason = render(&values[1]);
-                    if _raise {
-                        let mut error = self.error_location(1).unwrap_or_default();
-                        error.extend_from_slice(b"cannot open file '");
-                        error.extend_from_slice(&path);
-                        error.extend_from_slice(b"' (");
-                        error.extend_from_slice(&reason);
-                        error.push(b')');
-                        return self.raise(Value::bytes(error));
-                    }
-                    let mut error = path;
-                    error.extend_from_slice(b": ");
-                    error.extend_from_slice(&reason);
-                    values[1] = Value::bytes(error);
-                    return Ok(values);
+                Err(error) => {
+                    let error = match error {
+                        FileError::Open(error) => error,
+                        FileError::Missing => std::io::Error::from_raw_os_error(2),
+                        other => return Ok(failure(&String::from(other), 2)),
+                    };
+                    return self.file_open_failure(error, path, raise);
                 }
-                Err(message) => return Ok(failure(&message, 2)),
             }
         };
         // Refuse before invoking a writer that could truncate an existing file.
@@ -1243,8 +1290,11 @@ impl Lua {
                     data: &data,
                 }
             };
-            if let Err(e) = writer(request) {
-                return Ok(failure(&e, 13));
+            if let Err(error) = writer(request) {
+                return match error {
+                    WriteError::Io(error) => self.file_open_failure(error, path, raise),
+                    WriteError::Message(message) => Ok(failure(&message, 13)),
+                };
             }
         }
         let (file, handle) = self.finish_reader(reserved, data)?;
@@ -1367,8 +1417,12 @@ impl Lua {
                 let path = format!("lunox-{:016x}.tmp", self.readers.sequence).into_bytes();
                 match writer(FileChange::Create(&path)) {
                     Ok(()) => return Ok(vec![Value::bytes(path)]),
-                    Err(e) if self.readers.virtual_sinks && e == "file already exists" => continue,
-                    Err(e) => return Err(e),
+                    Err(WriteError::Message(e))
+                        if self.readers.virtual_sinks && e == "file already exists" =>
+                    {
+                        continue;
+                    }
+                    Err(e) => return Err(e.into()),
                 }
             }
             return Err("no temporary names available".into());
@@ -1409,20 +1463,9 @@ impl Lua {
         };
         Ok(match status {
             Ok(()) => vec![Value::Bool(true)],
-            #[cfg(feature = "c-host")]
-            Err(e) if self.peer.is_some() && e == "no such file" => {
-                // luaL_fileresult receives the name for remove, but
-                // rename passes NULL and reports only the errno text.
-                let mut values = io_failure(std::io::Error::from_raw_os_error(2));
-                if !rename {
-                    let mut detail = path;
-                    detail.extend_from_slice(b": ");
-                    detail.extend_from_slice(&render(&values[1]));
-                    values[1] = Value::bytes(detail);
-                }
-                values
-            }
-            Err(e) => failure(&e, 2),
+            // luaL_fileresult receives the name for remove, not for rename.
+            Err(WriteError::Io(error)) => file_result_error(error, (!rename).then_some(path)),
+            Err(WriteError::Message(message)) => failure(&message, 2),
         })
     }
 
@@ -1993,31 +2036,10 @@ impl Lua {
                 *file = None;
                 Ok(vec![Value::Bool(true)])
             }
-            #[cfg(feature = "c-host")]
-            "reader.read" if !cursor.readable && self.peer.is_some() => {
-                // g_read checks ferror after processing formats. Only 'a'
-                // succeeds on an empty failing read and permits the next
-                // format to raise an argument error first.
-                let vm = (!origin.is_cookie()).then_some(self);
-                let values = Cursor::read_fields(args, vm, &origin, |format, _, _, _| {
-                    Ok(if matches!(format, Format::All) {
-                        Ok(Value::bytes(Vec::new()))
-                    } else {
-                        Err(std::io::Error::from_raw_os_error(9))
-                    })
-                })?;
-                if values.first() == Some(&Value::Nil) {
-                    Ok(values)
-                } else {
-                    Ok(io_failure(std::io::Error::from_raw_os_error(9)))
-                }
-            }
-            "reader.read" if !cursor.readable => Ok(failure("file not open for reading", 9)),
             "reader.read" => {
                 cursor.read_checked(args, (!origin.is_cookie()).then_some(self), &origin)
             }
-            #[cfg(feature = "c-host")]
-            "reader.write" if !cursor.writable && self.peer.is_some() => {
+            "reader.write" if !cursor.writable => {
                 for (index, arg) in args.iter().enumerate() {
                     match arg {
                         Value::Bytes(text) if text.is_empty() => continue,
@@ -2038,7 +2060,6 @@ impl Lua {
                 }
                 Ok(vec![Value::Userdata(*id)])
             }
-            "reader.write" if !cursor.writable => Ok(failure("file not open for writing", 9)),
             "reader.write" if cursor.sink.is_some() => {
                 for arg in args {
                     let part = filename(Some(arg))?;

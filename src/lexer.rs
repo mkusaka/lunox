@@ -413,9 +413,7 @@ impl<I: Input> Scanner<I> {
             "unexpected symbol" if text.len() == 1 && !text[0].is_ascii_graphic() => {
                 format!("'<\\{}>'", text[0])
             }
-            "unfinished long string" | "unfinished long comment" | "unfinished escape" => {
-                "<eof>".into()
-            }
+            "unfinished long string" | "unfinished long comment" => "<eof>".into(),
             "unfinished string" if self.rest().is_empty() => "<eof>".into(),
             _ => format!("'{}'", String::from_utf8_lossy(text)),
         };
@@ -651,7 +649,7 @@ impl<I: Input> Scanner<I> {
 
     #[inline(never)]
     fn escape(&mut self, bytes: &mut Vec<u8>) -> Result<(), &'static str> {
-        match self.pop().ok_or("unfinished escape")? {
+        match self.pop().ok_or("unfinished string")? {
             b'a' => bytes.push(7),
             b'b' => bytes.push(8),
             b'f' => bytes.push(12),

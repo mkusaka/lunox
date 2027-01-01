@@ -1,0 +1,18 @@
+local main, ismain = coroutine.running()
+print(ismain, coroutine.status(main), coroutine.isyieldable(main))
+print(pcall(coroutine.close))
+print(pcall(coroutine.close, main))
+print(pcall(coroutine.isyieldable, nil))
+local parent
+parent = coroutine.create(function()
+    local child = coroutine.create(function()
+        print(coroutine.status(parent))
+        print(pcall(coroutine.close, parent))
+    end)
+    return coroutine.resume(child)
+end)
+print(coroutine.resume(parent))
+local marker = {}
+local call = coroutine.wrap(function() error(marker, 0) end)
+local ok, reason = pcall(call)
+print(ok, reason == marker)
