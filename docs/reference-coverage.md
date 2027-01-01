@@ -53,6 +53,7 @@ separately profiled source and generated-binary comparisons.
 | `lutf8lib.c` | 111/129 → 128/129 | 63/120 → 118/120 | Decode bound (71), oversized slice (131–132) |
 | `loslib.c` | 117/137 → 126/137 | 43/50 → 46/50 | Shell capability, temp-name refusal and unreachable returns |
 | `liolib.c` | 104/323 → 310/323 | 25/139 → 131/139 | Pipe capability, temp-file refusal and unreachable growth |
+| `lcorolib.c` | 94/100 → 95/100 | 31/37 → 33/37 | Stack and allocation refusal, unreachable status default |
 
 `base-coverage.lua` reaches the conversion failures and signed radix paths,
 finalizer GC rejection, loading modes and environments, and the `dofile`
@@ -117,6 +118,12 @@ standalone and C-peer VMs, preserving validation order and the write count.
 Missing counters: 283–298 require the opt-in pipe capability, 306 requires
 `tmpfile` failure, and the newline append at 535 cannot grow the buffer:
 the line reader reserves a block and encounters the newline before filling it.
+
+`coroutine-coverage.lua` checks closing the main thread and a normal parent,
+argument errors, and forwarding a non-string wrapper error. Remaining
+counters at 35–45 are stack-capacity refusals during result or argument
+transfer; 84 needs `LUA_ERRMEM`; the default at 179 follows the exhaustive
+status cases (self-close does not return).
 
 ## Full baseline
 
