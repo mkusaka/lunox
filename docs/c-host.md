@@ -104,15 +104,21 @@ Two differences remain, and the script normalizes only those.
   checks allocator refusal and retry for streamed and contiguous
   buffers.
   The `load-reader` and `api-reader` rows compare the distinct outcomes
-  for the full trace. Hard refusals through ordinal 15 in both rows
-  also compare raw ordinals, sizes, request counts, status,
-  stack values and finalizers. The three recovered rows in each calling
-  mode compare the same fields with the total request count omitted. In the
-  no-refusal rows Lua makes 31 and 24 requests. Lunox makes 22 and 16.
-  The first request-size differences are at ordinal 16. The guest
-  path reaches its scanner anchor rehash while Lua allocates the source
-  name. The C path reaches its instruction vector while Lua allocates
-  the main function's constant cache, then grows the scanner anchor.
+  for the full trace. Hard refusals through ordinal 16 for the guest reader
+  and ordinal 15 for the C reader compare raw ordinals, sizes, request
+  counts, status, stack values and finalizers. The three recovered rows
+  in each calling mode compare the same fields with the total request
+  count omitted. The guest parser reserves the source name before
+  growing the scanner anchor. Its main prototype reserves a 64-byte
+  descriptor vector for `_ENV`, then shrinks it to 16 bytes after EOF.
+  The late refusal compares request sizes, retry count, status, stack
+  values and finalizers. The quota fixture also checks heap balance
+  after accepting the shrink immediately, accepting its retry, and
+  refusing both attempts. In the no-refusal rows Lua makes 31 and 24
+  requests. Lunox makes 24 and 16. The guest reader next differs at
+  ordinal 17, where Lua reserves its lexer buffer. The C reader
+  differs at ordinal 16, where Lua allocates the constant cache
+  before growing the scanner anchor and instruction vector.
 * `lua_gettop` in a C call hook on a Lua function counts its registers in
   Lua, including stale values. In the `api-hook` row these are the
   global `string` table and the string type's metatable, left on the

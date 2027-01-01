@@ -64,4 +64,5 @@ enum LunoxReply {
     LX_RESERVE_FRAMES = 232,
     LX_READ_TEXT = 233,
     LX_PARSER_CHILD = 234,
+    LX_PARSER_UPVALUES = 235,
 };

@@ -47,7 +47,8 @@ mod host_windows;
 type LoadPiece = ControlFlow<Values, Rc<Vec<u8>>>;
 type LoadRefill<'a> =
     &'a mut dyn FnMut(&mut Lua, usize, crate::lexer::ParseEvent) -> Result<LoadPiece>;
-type ReserveLoadClosure<'a> = &'a mut dyn FnMut(&mut Lua, usize, bool) -> Result<usize>;
+type ReserveLoadClosure<'a> =
+    &'a mut dyn FnMut(&mut Lua, usize, Option<&Rc<Vec<u8>>>) -> Result<usize>;
 
 struct LoadClosure<'a> {
     reserve: Option<ReserveLoadClosure<'a>>,
@@ -59,11 +60,11 @@ impl LoadClosure<'_> {
         &mut self,
         vm: &mut Lua,
         upvalues: usize,
-        binary: bool,
+        source: Option<&Rc<Vec<u8>>>,
     ) -> Result<ControlFlow<Values>> {
         if let Some(reserve) = self.reserve.take() {
             let saved = vm.debug_state.failed.as_ref().map_or(0, Vec::len);
-            match reserve(vm, upvalues, binary) {
+            match reserve(vm, upvalues, source) {
                 Ok(id) => self.id = Some(id),
                 Err(error) => return vm.reader_error(error, saved).map(ControlFlow::Break),
             }
@@ -75,7 +76,7 @@ impl LoadClosure<'_> {
         if self.reserve.is_some()
             && let Some(upvalues) = crate::chunk::binary_upvalue_count(data)
         {
-            return self.prepare(vm, upvalues, true);
+            return self.prepare(vm, upvalues, None);
         }
         Ok(ControlFlow::Continue(()))
     }
@@ -2181,12 +2182,16 @@ impl Lua {
             }
             let mark = self.roots.mark();
             self.roots.value(&Value::Table(anchor));
-            let mut reserve = |vm: &mut Self, upvalues, binary: bool| {
+            let mut reserve = |vm: &mut Self, upvalues, source: Option<&Rc<Vec<u8>>>| {
                 let id = vm.guest_function()?;
                 vm.roots.value(&Value::Function(id));
                 vm.host_new_parser_closure(id, upvalues, anchor)?;
-                if !binary {
+                if let Some(source) = source {
+                    let source = Value::Bytes(source.clone());
+                    vm.roots.value(&source);
+                    vm.host_string_result(&source)?;
                     vm.host_grow_text_parser_anchor(anchor)?;
+                    vm.host_parser_upvalues(id, false)?;
                 }
                 Ok(id)
             };
@@ -2566,9 +2571,6 @@ impl Lua {
         } else {
             // The first reader block selects text mode. Lua reserves the
             // closure before lexing that block or asking for another.
-            if let ControlFlow::Break(error) = closure.prepare(self, 1, false)? {
-                return Ok(error);
-            }
             #[cfg(feature = "c-host")]
             let prepared_label = allow_fixed
                 .then(|| self.peer.as_ref()?.load_sources.last()?.clone())
@@ -2582,6 +2584,9 @@ impl Lua {
                     _ => Rc::new(b"=(load)".to_vec()),
                 },
             });
+            if let ControlFlow::Break(error) = closure.prepare(self, 1, Some(&label))? {
+                return Ok(error);
+            }
             // The parser shares the callback's C stack budget. A
             // protected entry has already folded its outer charges
             // into native_depth and cleared sync_dispatches.
@@ -2615,6 +2620,13 @@ impl Lua {
                                 return self.load_diagnostic(allow_fixed, message.into_bytes());
                             }
                         };
+                    #[cfg(all(feature = "c-host", target_os = "linux"))]
+                    if let Some(id) = closure.id {
+                        let saved = self.debug_state.failed.as_ref().map_or(0, Vec::len);
+                        if let Err(error) = self.host_parser_upvalues(id, true) {
+                            return self.reader_error(error, saved);
+                        }
+                    }
                     let id = closure.finish(self)?;
                     self.byte_functions.insert(id, Rc::new(function));
                     Ok(vec![Value::Function(id)])
