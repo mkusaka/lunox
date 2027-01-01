@@ -283,7 +283,7 @@ def run(binary, source, *args):
         input=source.encode(),
         env={**os.environ, "LC_ALL": "C", "TZ": "UTC", "LUA_INIT": "", "LUA_INIT_5_5": ""},
         capture_output=True,
-        timeout=5,
+        timeout=30 if "LLVM_PROFILE_FILE" in os.environ else 5,
         check=False,
     )
 

@@ -21,7 +21,7 @@ def invoke(cwd, binary, data, *args, timeout=5):
         cwd=cwd,
         env={**os.environ, "LC_ALL": "C", "TZ": "UTC", "LUA_INIT": "", "LUA_INIT_5_5": ""},
         capture_output=True,
-        timeout=timeout,
+        timeout=max(30, timeout) if "LLVM_PROFILE_FILE" in os.environ else timeout,
         check=False,
     )
 
