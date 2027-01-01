@@ -2555,9 +2555,18 @@ table is outside the model.
 
 `return_executes` reads fixed results, open results, or the answer to
 TAILCALL at the terminal word. `Returned` propagates through statement
-lists, blocks, branches, while, repeat and numeric for. The model works
-in logical register coordinates and stops before return cleanup; it
-neither verifies frame reuse nor executes pending close handlers.
+lists, blocks, branches and all four loop forms. The model works in
+logical register coordinates and stops before return cleanup; it neither
+verifies frame reuse nor executes pending close handlers.
+
+`generic_loop` proves the generic-for header, body and footer through
+`generic_parts`. TFORPREP moves the control past the closing slot;
+TFORCALL requests the loop-variable count with state and control, and
+TFORLOOP stops only on nil. Break skips the next iterator call, and
+Returned skips both that call and the fallthrough CLOSE. The theorem
+uses modeled initializers, terminating answered iterator runs and an
+inactive (nil or false) closing slot. The reference test also checks a
+live closer, which is outside this proof.
 
 For both binary `..` and the `Concat` list, the shared lowerer computes
 parts left to right, then one CONCAT reduces the register window from

@@ -7,6 +7,10 @@ use super::byte;
 use crate::constants::can_emit_self;
 use crate::places::{adjusted_arity, key, overwritten, rewrite_conflict, rewritten, table};
 
+#[path = "generic_for.rs"]
+mod generic;
+use generic::*;
+
 verus! {
 pub(crate) type Act = spec_fn(Ctx, Store) -> Option<Store>;
 
@@ -2293,6 +2297,7 @@ pub(crate) closed spec fn stmt_step(st: Stmt, g: Scope, x: Ctx, s: Store) -> Ste
         Stmt::Repeat(body, test) => kept(g, lasted(passes(body, test, g, x), s)),
         Stmt::For(name, first, last, step, body) =>
             kept(g, left(counted(name, first, last, *step, body, g))(x, s)),
+        Stmt::ForIn(names, vals, body) => kept(g, generic_done(names@, vals@, iterator_body(body), g, x, s)),
         Stmt::Break => Some((g, Outcome::Broke, s)),
         Stmt::Return(es) => match argument_values(es@, g, x, s) {
             Some((vs, t)) => Some((g, Outcome::Returned(vs), t)), None => None,
@@ -3619,7 +3624,8 @@ impl Generator<'_> {
     // other_step, whatever that is.
     pub(crate) fn other_statement(&mut self, stmt: &Stmt) -> (out: Result<()>)
         requires sane(old(self)@),
-            !(*stmt is Local || *stmt is Assign || *stmt is Do || *stmt is If || *stmt is While || *stmt is Repeat || *stmt is For || *stmt is Break || *stmt is Call),
+            !(*stmt is Local || *stmt is Assign || *stmt is Do || *stmt is If || *stmt is While || *stmt is Repeat
+                || *stmt is For || *stmt is ForIn || *stmt is Break || *stmt is Call || *stmt is Return),
         ensures out.is_ok() ==> entered(old(self)@, final(self)@) && housed(old(self)@, final(self)@)
             && final(self)@.exits == old(self)@.exits
             && steps(old(self)@, final(self)@, one(*stmt, old(self)@.scope)),

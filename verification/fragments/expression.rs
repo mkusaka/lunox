@@ -978,11 +978,47 @@ pub(crate) closed spec fn indexed_answer(l: Layout, a: Snapshot, code: Seq<u32>)
     }
 }
 
+pub(crate) closed spec fn iterator_request(l: Layout, h: Heap, f: Value, state: Value, ctrl: Value, n: int)
+    -> Option<(Seq<Value>, Heap)> {
+    if super::super::calls::external(&l, f) { ask(Request::Call(n), seq![f, state, ctrl], h) } else { None }
+}
+
+pub(crate) closed spec fn iterator_answer(l: Layout, d: Snapshot, code: Seq<u32>) -> Option<Snapshot> {
+    let w = code[d.3];
+    let a = a_of(w);
+    let count = c_of(w);
+    let n = l.regs.len() as int;
+    if 0 <= d.3 < code.len() && tag(w) == 76 && 0 < count && a + 3 + count <= n <= d.0.len() {
+        match iterator_request(l, heap(l, d), d.0[a], d.0[a+1], d.0[a+3], count) {
+            Some((vs, h)) => {
+                let regs = Seq::new(n as nat, |i: int| if a+3 <= i < a+3+count {
+                    super::variadic::padded(vs, i-a-3)
+                } else { d.0[i] });
+                Some((regs + h.outside, h.log, h.id, d.3 + 1))
+            },
+            None => None,
+        }
+    } else { None }
+}
+
+proof fn answer_iterator(l: Layout, d: Snapshot, code: Seq<u32>, e: Snapshot)
+    requires iterator_answer(l, d, code) == Some(e),
+    ensures reaches(l, code, d, e),
+{
+    let w = code[d.3];
+    super::super::calls::unmodelled(&l, d.0, w);
+    assert(!super::super::numeric::supported(w)) by { reveal(super::super::numeric::supported); }
+    assert(!valid(&l, d.0, d.1, d.2, d.3, code) && !asks(l, d, code));
+    assert(world_trace(l, e, code, 0) == Some(e));
+    assert(world_trace(l, d, code, 1) == Some(e));
+}
+
 // The mixed trace, which asks the world where its own step does not apply.
 pub(crate) closed spec fn world_step(l: Layout, a: Snapshot, code: Seq<u32>) -> Snapshot {
     if let Some(out) = indexed_answer(l, a, code) { out }
     else if valid(&l, a.0, a.1, a.2, a.3, code) { transition(&l, a.0, a.1, a.2, a.3, code) }
     else if asks(l, a, code) { answered(l, a, code) }
+    else if tag(code[a.3]) == 76 { iterator_answer(l, a, code).unwrap() }
     else if tag(code[a.3]) == 68 || tag(code[a.3]) == 80 { drained(l, a, code).unwrap() }
     else if tag(code[a.3]) == 53 { concat_answered(l, a, code) }
     else if 57 <= tag(code[a.3]) <= 65 { compare_answer(l, a, code).unwrap() }
@@ -995,7 +1031,7 @@ pub(crate) closed spec fn world_trace(l: Layout, a: Snapshot, code: Seq<u32>, n:
     if n == 0 { Some(a) }
     else if !(valid(&l, a.0, a.1, a.2, a.3, code) || asks(l, a, code) || math_answer(l, a, code).is_some()
         || concat_answer(l, a, code).is_some() || compare_answer(l, a, code).is_some() || indexed_answer(l, a, code).is_some()
-        || drained(l, a, code).is_some()) { None }
+        || iterator_answer(l, a, code).is_some() || drained(l, a, code).is_some()) { None }
     else { world_trace(l, world_step(l, a, code), code, (n - 1) as nat) }
 }
 
@@ -1064,6 +1100,7 @@ proof fn unanswered(l: Layout, a: Snapshot, code: Seq<u32>, n: nat)
     assert(concat_answer(l, a, code).is_none());
     assert(compare_answer(l, a, code).is_none());
     assert(indexed_answer(l, a, code).is_none());
+    assert(iterator_answer(l, a, code).is_none());
     unanswered_drain(l, a, code, None, (code.len() - a.3) as nat);
     if n > 0 && valid(&l, a.0, a.1, a.2, a.3, code) {
         unanswered(l, transition(&l, a.0, a.1, a.2, a.3, code), code, (n - 1) as nat);

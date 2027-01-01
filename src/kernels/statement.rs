@@ -1043,6 +1043,12 @@ pub(crate) fn statement(g: &mut Generator<'_>, stmt: &Stmt) -> Result<()> {
             proof! { counted_step(start, g@, *stmt, *name, *first, *last, *step, *body); }
             Ok(())
         }
+        Stmt::ForIn(names, values, body) => {
+            generic_loop(g, names, values, body)?;
+            #[cfg(verus_keep_ghost)]
+            proof! { generic_step(start, g@, *stmt, *names, *values, *body); }
+            Ok(())
+        }
         Stmt::While(condition, body) => {
             while_loop(g, condition, body)?;
             #[cfg(verus_keep_ghost)]
@@ -1584,7 +1590,9 @@ pub(crate) fn numeric_loop(
 // registers from base, the loop variables above them.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires sane(old(g)@), old(g)@.top <= 255,
-    ensures out.is_ok() ==> widened(old(g)@, final(g)@) && final(g)@.exits == old(g)@.exits,
+    ensures out.is_ok() ==> grows(old(g)@, final(g)@)
+        && runs(old(g)@, final(g)@, generic_meaning(names@, values@, *body, old(g)@.scope)),
+    decreases body, 3int,
 ))]
 #[inline(never)]
 pub(crate) fn generic_loop(
@@ -1599,25 +1607,53 @@ pub(crate) fn generic_loop(
     let outer = g.exits.len();
     let locals = g.locals.len();
     adjust(g, values, base, 4)?;
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost args = g@; }
     g.register(base.saturating_add(2).saturating_add(if names.len() > 3 {
         names.len()
     } else {
         3
     }))?;
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost sized = g@; }
     g.top = base + 3 + names.len();
     let mut i = 0;
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(names@.take(0) =~= Seq::<String>::empty()); }
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant
-            i <= names.len(), base + 3 + names.len() <= 260, g.top == base + 3 + names.len(), locals == start.scope.locals.len(),
-            g@ == (Gen { scope: g@.scope, ..g@ }), g.locals@.len() == locals + i,
-            sane(g@), grows(Gen { top: g@.top, scope: g@.scope, ..start }, g@),
-            prefix(start.scope.locals, g@.scope.locals),
+            i <= names.len(), base + 3 + names.len() <= sized.stack, base + 4 <= sized.stack,
+            g.top == base + 3 + names.len(), locals == start.scope.locals.len(),
+            g@ == (Gen { scope: g@.scope, top: g@.top, ..sized }),
+            g@.scope == bound(start.scope, names@.take(i as int), base as int + 3),
+            sane(g@), prefix(start.scope.locals, g@.scope.locals),
         decreases names.len() - i,
     ))]
     while i < names.len() {
+        #[cfg(verus_keep_ghost)]
+        proof_decl! { let ghost prior = g@; }
         g.locals.push((names[i].clone(), base + 3 + i));
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let glued = bound(start.scope, names@.take(i + 1int), base as int + 3);
+            assert(g.locals@ =~= glued.locals) by {
+                assert forall |j: int| 0 <= j < i implies names@.take(i as int)[j] == #[trigger] names@.take(i + 1int)[j] by {};
+            }
+            assert(prefix(start.scope.locals, g@.scope.locals));
+            assert forall |j: int| 0 <= j < g@.scope.locals.len() implies #[trigger] g@.scope.locals[j].1 < g@.top by {
+                if j < prior.scope.locals.len() {
+                    assert(g@.scope.locals[j] == prior.scope.locals[j]);
+                    assert(prior.scope.locals[j].1 < prior.top);
+                }
+            }
+            assert(g@ == (Gen { scope: Scope { locals: g.locals@, ..prior.scope }, ..prior }));
+            assert(sane(prior));
+            assert(sane(g@));
+        }
         i += 1;
     }
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(names@.take(i as int) =~= names@); }
     let prep = g.reserve_jump()?;
     let previous = g.inside_closing_scope;
     g.inside_closing_scope = true;
@@ -1625,6 +1661,8 @@ pub(crate) fn generic_loop(
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost prepared = g@; }
     scope(g, body)?;
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost ran = g@; }
     g.inside_closing_scope = previous;
     if g.captures_since(first_child) {
         g.emit(Op::Close, base + 3, 0, 0)?;
@@ -1633,17 +1671,73 @@ pub(crate) fn generic_loop(
         Some(words) => words,
         None => return failure("bytecode index out of range"),
     };
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost closed = g@; }
     g.proto.code[prep] = header;
+    #[cfg(verus_keep_ghost)]
+    proof! { replaced(closed, g@, prep as int, header); }
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost patched_header = g@; }
     g.emit(Op::Tforcall, base, 0, names.len())?;
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost foot = g@; }
     g.proto.code.push(back);
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost words = g@; }
     #[cfg(verus_keep_ghost)]
     proof! {
         assert forall |j: int| outer <= j < words.exits.len() implies
-            #[trigger] words.exits[j] < words.code.len() by {}
+            prepared.code.len() <= #[trigger] words.exits[j] < ran.code.len() by { assert(words.exits[j] == ran.exits[j]); }
+        let w = outside(start, words);
+        assert(widened(start, w)) by {
+            assert forall |k: int| 0 <= k < args.code.len() implies #[trigger] w.code[k] == args.code[k] by {
+                assert(patched_header.code[k] == closed.code[k]);
+                assert(closed.code[k] == ran.code[k]);
+                assert(ran.code[k] == prepared.code[k]);
+            }
+        }
+        let call = closed.code.len() as int;
+        assert(prep == args.code.len() && prepared.code.len() == prep + 1 && prepared.exits == start.exits);
+        assert(w.code.len() == call + 2 && w.code[prep as int] == header && w.code[call + 1] == back);
+        assert(w.code[call] == foot.code.last() && word(w.code[call], 76, base as int, 0, names.len() as int, false));
+        assert(prefix(args.code, w.code));
+        assert(prefix(args.constants, w.constants) && prefix(args.captured, w.captured)) by {
+            assert forall |k: int| 0 <= k < args.constants.len() implies #[trigger] w.constants[k] == args.constants[k] by {
+                assert(prepared.constants[k] == args.constants[k]);
+                assert(ran.constants[k] == prepared.constants[k]);
+            }
+            assert forall |k: int| 0 <= k < args.captured.len() implies #[trigger] w.captured[k] == args.captured[k] by {
+                assert(prepared.captured[k] == args.captured[k]);
+                assert(ran.captured[k] == prepared.captured[k]);
+            }
+        }
+        assert(grows(start, args) && adjusted(start, args, values@, start.top, 4));
+        assert(sane(prepared) && prepared.scope == bound(start.scope, names@, start.top + 3)
+            && prepared.top == start.top + 3 + names.len());
+        assert(widened(prepared, ran) && runs(prepared, ran, block_meaning(*body, prepared.scope)));
+        assert(prefix(ran.constants, w.constants));
+        assert(prefix(ran.captured, w.captured)) by {
+            assert forall |k: int| 0 <= k < ran.captured.len() implies #[trigger] w.captured[k] == ran.captured[k] by {
+                assert(closed.captured[k] == ran.captured[k]);
+            }
+        }
+        assert(w.outer == ran.outer && w.stack >= ran.stack && w.stack >= args.stack && w.exits == ran.exits);
+        assert(prepared.top <= prepared.stack && ran.top <= w.stack && base + 4 <= w.stack);
+        assert(tag(w.code[prep as int]) == 75 && a_of(w.code[prep as int]) == base && prep + 1 + bx_of(w.code[prep as int]) == call);
+        assert(ran.code.len() <= call <= ran.code.len() + 1);
+        if call > ran.code.len() {
+            assert(closed.code.last() == w.code[ran.code.len() as int]);
+            assert(tag(w.code[ran.code.len() as int]) == 54 && a_of(w.code[ran.code.len() as int]) == base + 3);
+        }
+        assert(tag(back) == 77 && a_of(back) == base && call + 2 - bx_of(back) == prepared.code.len());
+        assert forall |k: int| prepared.code.len() <= k < ran.code.len() implies #[trigger] w.code[k] == ran.code[k] by {
+            assert(patched_header.code[k] == closed.code[k]);
+        }
+        assert(generic_parts(start, args, prepared, ran, w, names@, values@, *body));
     }
     g.finish_loop(outer)?;
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost patched = g@; }
     g.emit(Op::Close, base, 0, 0)?;
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost ended = g@; }
@@ -1657,6 +1751,10 @@ pub(crate) fn generic_loop(
         assert(g@.exits =~= start.exits);
         same_prefix(start.scope.locals, ended.scope.locals, named, base as int);
         assert(g@.scope.locals =~= start.scope.locals);
+        assert(g@ == outside(start, ended));
+        assert(words.exits.take(outer as int) =~= start.exits);
+        generic_exited(start, args, prepared, ran, outside(start, words), outside(start, patched), g@,
+            names@, values@, *body);
     }
     Ok(())
 }

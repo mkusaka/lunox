@@ -1,0 +1,354 @@
+//! Generic for in the answered-call model, with an inactive closing slot.
+use super::*;
+
+verus! {
+pub(super) closed spec fn iterable(body: Block, g: Scope, x: Ctx) -> spec_fn(Store) -> Run
+    decreases body, 2int, 0nat,
+{
+    |s: Store| block_run(body, g, x, s)
+}
+
+pub(super) closed spec fn advance(round: spec_fn(Store) -> Run, x: Ctx, s: Store, f: Value, state: Value,
+                               close: Value, ctrl: Value, count: int, fuel: nat) -> Run
+    decreases fuel,
+{
+    if fuel == 0 { None } else {
+        match iterator_request(x.l, store_heap(s), f, state, ctrl, count) {
+            None => None,
+            Some((values, heap)) => {
+                let t = Store { outside: heap.outside, log: heap.log, id: heap.id, ..s };
+                let slots = padded(values, count);
+                if slots[0] == Value::Nil { Some((Outcome::Normal, t)) }
+                else {
+                    let u = Store { locals: t.locals + seq![f, state, close] + slots, ..t };
+                    match round(u) {
+                        None => None,
+                        Some((o, v)) => {
+                            let inner = clip(v, s.locals.len() as int);
+                            if o is Normal {
+                                let b = s.locals.len() as int;
+                                advance(round, x, inner, v.locals[b], v.locals[b+1], v.locals[b+2], v.locals[b+3], count, (fuel - 1) as nat)
+                            } else { Some((o, inner)) }
+                        },
+                    }
+                }
+            },
+        }
+    }
+}
+
+pub(super) closed spec fn enter_iterator(names: Seq<String>, vals: Seq<Expr>, g: Scope, x: Ctx, s: Store)
+    -> Option<(Seq<Value>, Store)> {
+    match given(vals, g, x, s) {
+        Some((vs, t)) => if names.len() > 0 && !live(padded(vs, 4)[3]) { Some((padded(vs, 4), t)) } else { None },
+        None => None,
+    }
+}
+
+pub(super) type IteratorBody = spec_fn(Scope, Ctx) -> spec_fn(Store) -> Run;
+
+pub(super) closed spec fn iterator_body(body: Block) -> IteratorBody
+    decreases body, 3int, 0nat,
+{
+    |g: Scope, x: Ctx| iterable(body, g, x)
+}
+
+closed spec fn generic_at(names: Seq<String>, vals: Seq<Expr>, round: IteratorBody, g: Scope, n: nat, x: Ctx, s: Store) -> Run {
+    match enter_iterator(names, vals, g, x, s) {
+        None => None,
+        Some((it, t)) => advance(round(bound(g, names, s.locals.len() + 3int), x), x, t,
+            it[0], it[1], it[3], it[2], names.len() as int, n),
+    }
+}
+
+closed spec fn generic_for(names: Seq<String>, vals: Seq<Expr>, body: Block, g: Scope, n: nat) -> Blocks {
+    |x: Ctx, s: Store| generic_at(names, vals, iterator_body(body), g, n, x, s)
+}
+
+#[verifier::opaque]
+closed spec fn generic_fuel(names: Seq<String>, vals: Seq<Expr>, round: IteratorBody, g: Scope, x: Ctx, s: Store) -> Option<nat> {
+    if exists |n: nat| #[trigger] generic_at(names, vals, round, g, n, x, s).is_some() {
+        Some(choose |n: nat| #[trigger] generic_at(names, vals, round, g, n, x, s).is_some())
+    } else { None }
+}
+
+pub(super) closed spec fn generic_done(names: Seq<String>, vals: Seq<Expr>, round: IteratorBody, g: Scope, x: Ctx, s: Store) -> Run {
+    match generic_fuel(names, vals, round, g, x, s) {
+        Some(n) => match generic_at(names, vals, round, g, n, x, s) {
+            Some((o, t)) => Some((loop_outcome(o), t)),
+            None => None,
+        },
+        None => None,
+    }
+}
+
+pub(crate) closed spec fn generic_meaning(names: Seq<String>, vals: Seq<Expr>, body: Block, g: Scope) -> Blocks {
+    |x: Ctx, s: Store| generic_done(names, vals, iterator_body(body), g, x, s)
+}
+
+proof fn picked_iteration(names: Seq<String>, vals: Seq<Expr>, body: Block, g: Scope, x: Ctx, s: Store) -> (n: nat)
+    requires generic_meaning(names, vals, body, g)(x, s).is_some(),
+    ensures left(generic_for(names, vals, body, g, n))(x, s) == generic_meaning(names, vals, body, g)(x, s),
+{
+    let n = generic_fuel(names, vals, iterator_body(body), g, x, s).unwrap();
+    assert(generic_at(names, vals, iterator_body(body), g, n, x, s) == generic_for(names, vals, body, g, n)(x, s));
+    n
+}
+
+proof fn advance_locals(round: spec_fn(Store) -> Run, x: Ctx, s: Store, f: Value, state: Value, close: Value,
+                        ctrl: Value, count: int, n: nat)
+    requires advance(round, x, s, f, state, close, ctrl, count, n).is_some(),
+    ensures advance(round, x, s, f, state, close, ctrl, count, n).unwrap().1.locals.len() <= s.locals.len(),
+    decreases n,
+{
+    let (vs, h) = iterator_request(x.l, store_heap(s), f, state, ctrl, count).unwrap();
+    if padded(vs, count)[0] != Value::Nil {
+        let u = Store { locals: s.locals + seq![f, state, close] + padded(vs, count), outside: h.outside, log: h.log, id: h.id };
+        let (o, v) = round(u).unwrap();
+        if o is Normal {
+            let b = s.locals.len() as int;
+            advance_locals(round, x, clip(v, b), v.locals[b], v.locals[b+1], v.locals[b+2], v.locals[b+3], count, (n - 1) as nat);
+        }
+    }
+}
+
+pub(super) proof fn generic_step(a: Gen, b: Gen, st: Stmt, names: Vec<String>, vals: Vec<Expr>, body: Block)
+    requires sane(a), grows(a, b), st == Stmt::ForIn(names, vals, body),
+        runs(a, b, generic_meaning(names@, vals@, body, a.scope)),
+    ensures entered(a, b), steps(a, b, one(st, a.scope)),
+{
+    same_scope(a, b, st, generic_meaning(names@, vals@, body, a.scope));
+}
+
+// m has the four input values, p starts the body, q ends it and w includes
+// the footer but has not yet patched breaks or appended the final CLOSE.
+pub(super) open spec fn generic_parts(a: Gen, m: Gen, p: Gen, q: Gen, w: Gen, names: Seq<String>, vals: Seq<Expr>, body: Block) -> bool {
+    let base = a.top;
+    let header = m.code.len() as int;
+    let call = w.code.len() - 2int;
+    &&& grows(a, m) && adjusted(a, m, vals, base, 4)
+    &&& sane(p) && p.scope == bound(a.scope, names, base + 3) && p.top == base + 3 + names.len()
+    &&& p.code.len() == header + 1 && p.exits == a.exits
+    &&& widened(p, q) && runs(p, q, block_meaning(body, p.scope))
+    &&& widened(a, w) && prefix(q.constants, w.constants) && prefix(q.captured, w.captured)
+    &&& w.outer == q.outer && w.stack >= q.stack
+    &&& prefix(m.constants, w.constants) && prefix(m.captured, w.captured) && w.stack >= m.stack
+    &&& q.top <= w.stack && base + 4 <= w.stack && w.exits == q.exits
+    &&& prefix(m.code, w.code)
+    &&& forall |j: int| a.exits.len() <= j < w.exits.len() ==> p.code.len() <= #[trigger] w.exits[j] < q.code.len()
+    &&& tag(w.code[header]) == 75 && a_of(w.code[header]) == base && header + 1 + bx_of(w.code[header]) == call
+    &&& forall |k: int| p.code.len() <= k < q.code.len() ==> #[trigger] w.code[k] == q.code[k]
+    &&& q.code.len() <= call <= q.code.len() + 1
+    &&& call > q.code.len() ==> tag(w.code[q.code.len() as int]) == 54 && a_of(w.code[q.code.len() as int]) == base + 3
+    &&& word(w.code[call], 76, base, 0, names.len() as int, false)
+    &&& tag(w.code[call + 1]) == 77 && a_of(w.code[call + 1]) == base && call + 2 - bx_of(w.code[call + 1]) == p.code.len()
+}
+
+proof fn generic_body(a: Gen, p: Gen, q: Gen, w: Gen, x: Ctx, code: Seq<u32>, c: Snapshot, d: Snapshot, to: int)
+    requires halts(a, w, x, code, c, to), widened(p, q), p.exits == a.exits, q.exits == w.exits,
+        prefix(q.constants, w.constants), prefix(q.captured, w.captured), q.outer == w.outer && q.stack <= w.stack,
+        a.code.len() <= p.code.len() <= q.code.len() <= w.code.len(), p.top <= w.stack,
+        forall |k: int| p.code.len() <= k < q.code.len() ==> #[trigger] w.code[k] == q.code[k],
+        d.0.len() == c.0.len() && d.3 == p.code.len(),
+    ensures halts(p, q, x, code, d, to),
+{
+    let (aq, aw) = (aim(p, q, code), aim(a, w, code));
+    served(x, aq, aw);
+    assert forall |k: int| p.code.len() <= k < q.code.len() implies #[trigger] code[k] == aq.code[k] by {
+        assert(code[k] == aw.code[k]);
+        assert(stopped(a, w, k) == stopped(p, q, k));
+    }
+}
+
+#[verifier::spinoff_prover]
+#[verifier::rlimit(70)]
+proof fn generic_passes(a: Gen, m: Gen, p: Gen, q: Gen, w: Gen, names: Seq<String>, vals: Seq<Expr>, body: Block,
+                       x: Ctx, code: Seq<u32>, origin: Snapshot, c: Snapshot, to: int, n: nat,
+                       f: Value, state: Value, close: Value, ctrl: Value)
+    requires
+        generic_parts(a, m, p, q, w, names, vals, body),
+        halts(a, w, x, code, origin, to), super::super::super::capture::detached(&x.l, a.top),
+        c.3 == w.code.len() - 2 && c.0.len() == origin.0.len() && names.len() > 0,
+        c.0[a.top] == f && c.0[a.top+1] == state && c.0[a.top+2] == close && c.0[a.top+3] == ctrl,
+        advance(iterable(body, p.scope, x), x, store(a, x, c), f, state, close, ctrl, names.len() as int, n).is_some(),
+    ensures ({
+        let (o, t) = advance(iterable(body, p.scope, x), x, store(a, x, c), f, state, close, ctrl, names.len() as int, n).unwrap();
+        ran(a, w, x, code, c, to, o, t)
+    }),
+    decreases n,
+{
+    let base = a.top;
+    let count = names.len() as int;
+    let round = iterable(body, p.scope, x);
+    let s = store(a, x, c);
+    let (o, t) = advance(round, x, s, f, state, close, ctrl, count, n).unwrap();
+    let (reply, h) = iterator_request(x.l, store_heap(s), f, state, ctrl, count).unwrap();
+    let slots = padded(reply, count);
+    let call = c.3;
+    let aw = aim(a, w, code);
+    assert(!stopped(a, w, call) && !stopped(a, w, call + 1)) by {
+        assert forall |j: int| a.exits.len() <= j < w.exits.len() implies #[trigger] w.exits[j] < q.code.len() by {
+            assert(w.exits[j] == q.exits[j]);
+            assert(q.exits[j] < q.code.len());
+        }
+    }
+    assert(code[call] == w.code[call] && code[call+1] == w.code[call+1]) by {
+        assert(code[call] == aw.code[call] && code[call+1] == aw.code[call+1]);
+    }
+    assert(base + 3 + count == p.top <= w.stack <= x.l.regs.len());
+    assert(heap(x.l, c) == store_heap(s));
+    let e = iterator_answer(x.l, c, code).unwrap();
+    assert(iterator_answer(x.l, c, code).is_some());
+    answer_iterator(x.l, c, code, e);
+    let hi = x.l.regs.len() as int;
+    assert(e.0.len() == c.0.len() && e.3 == call + 1);
+    assert(e.0.skip(hi) =~= h.outside);
+    assert(e.0.take(base) =~= s.locals);
+    assert(e.0[base+3] == slots[0]);
+    let at = if slots[0] == Value::Nil { call + 2 } else { p.code.len() as int };
+    let d = (e.0, e.1, e.2, at);
+    scalar_step(x.l, code, e, e.0.take(hi), at);
+    assert(e.0.take(hi) + e.0.skip(hi) =~= e.0);
+    join(x.l, code, c, e, d);
+    if slots[0] == Value::Nil {
+        assert(o is Normal && store(w, x, d) == t);
+        assert(arrived(a, w, x, code, c, d, o, t, to));
+        return;
+    }
+    let u = Store { locals: s.locals + seq![f, state, close] + slots, outside: h.outside, log: h.log, id: h.id };
+    assert(e.0.take(p.top) =~= u.locals) by {
+        assert forall |i: int| 0 <= i < count implies e.0[base+3+i] == #[trigger] slots[i] by {};
+    }
+    generic_body(a, p, q, w, x, code, origin, d, to);
+    super::super::super::capture::detached_above(&x.l, a.top, p.top);
+    assert(store(p, x, d) == u);
+    let (bo, v) = round(u).unwrap();
+    assert(block_meaning(body, p.scope)(x, u) == Some((bo, v)));
+    let z = choose |z: Snapshot| #[trigger] arrived(p, q, x, code, d, z, bo, v, to);
+    prepend_arrival(p, q, x, code, c, d, z, bo, v, to);
+    let clipped = clip(v, base);
+    if !(bo is Normal) {
+        assert(o == bo && t == clipped);
+        assert(clip(clip(v, p.top), base).locals =~= clip(v, base).locals);
+        assert(clip(clipped, base).locals =~= clipped.locals);
+        if bo is Broke {
+            assert(store(a, x, z).locals =~= store(p, x, z).locals.take(base));
+            assert(store(a, x, z) == clipped);
+        } else {
+            assert(z.0.take(base) =~= clipped.locals);
+        }
+        assert(arrived(a, w, x, code, c, z, o, t, to));
+    } else {
+        let next: Snapshot = (z.0, z.1, z.2, call);
+        if z.3 != call {
+            assert(!stopped(a, w, z.3)) by {
+                assert forall |j: int| a.exits.len() <= j < w.exits.len() implies #[trigger] w.exits[j] < q.code.len() by {
+                    assert(w.exits[j] == q.exits[j]);
+                    assert(q.exits[j] < q.code.len());
+                }
+            }
+            assert(code[z.3] == aw.code[z.3] && code[z.3] == w.code[z.3]);
+            super::super::super::capture::detached_above(&x.l, a.top, a.top + 3);
+            close_step(x.l, code, z);
+            join(x.l, code, c, z, next);
+        }
+        assert(z.0.take(p.top) == v.locals);
+        assert(store(a, x, next).locals =~= clipped.locals);
+        assert(store(a, x, next) == clipped);
+        assert(next.0[base] == v.locals[base] && next.0[base+1] == v.locals[base+1]
+            && next.0[base+2] == v.locals[base+2] && next.0[base+3] == v.locals[base+3]);
+        generic_passes(a, m, p, q, w, names, vals, body, x, code, origin, next, to, (n - 1) as nat,
+            v.locals[base], v.locals[base+1], v.locals[base+2], v.locals[base+3]);
+        let end = choose |end: Snapshot| #[trigger] arrived(a, w, x, code, next, end, o, t, to);
+        prepend_arrival(a, w, x, code, c, next, end, o, t, to);
+    }
+}
+
+#[verifier::spinoff_prover]
+#[verifier::rlimit(70)]
+proof fn generic_runs(a: Gen, m: Gen, p: Gen, q: Gen, w: Gen, names: Seq<String>, vals: Seq<Expr>, body: Block, n: nat)
+    requires generic_parts(a, m, p, q, w, names, vals, body),
+    ensures runs(a, w, generic_for(names, vals, body, a.scope, n)),
+{
+    let act = generic_for(names, vals, body, a.scope, n);
+    assert forall |x: Ctx, code: Seq<u32>, c: Snapshot, to: int| #[trigger] halts(a, w, x, code, c, to)
+        && super::super::super::capture::detached(&x.l, a.top) && act(x, store(a, x, c)).is_some() implies
+        ran(a, w, x, code, c, to, act(x, store(a, x, c)).unwrap().0, act(x, store(a, x, c)).unwrap().1) by {
+        let s = store(a, x, c);
+        let base = a.top;
+        let header = m.code.len() as int;
+        let call = w.code.len() - 2int;
+        let aw = aim(a, w, code);
+        served(x, m, aw);
+        assert forall |k: int| a.code.len() <= k <= header implies #[trigger] code[k] == w.code[k] by {
+            assert(!stopped(a, w, k)) by {
+                assert forall |j: int| a.exits.len() <= j < w.exits.len() implies #[trigger] w.exits[j] > k by {};
+            }
+            assert(code[k] == aw.code[k]);
+        }
+        assert(starts(a.code.len() as int, m, x, code, c)) by {
+            assert forall |k: int| a.code.len() <= k < header implies #[trigger] code[k] == m.code[k] by {
+                assert(code[k] == w.code[k]);
+            }
+        }
+        let (it, t) = enter_iterator(names, vals, a.scope, x, s).unwrap();
+        let d = choose |d: Snapshot| #[trigger] holds(x, code, c, d, it, base, header) && reflects(m, x, c, d, t);
+        assert(code[header] == w.code[header]);
+        assert(!stopped(a, w, call)) by {
+            assert forall |j: int| a.exits.len() <= j < w.exits.len() implies #[trigger] w.exits[j] < call by {};
+        }
+        assert(code[call] == w.code[call]) by { assert(code[call] == aw.code[call]); }
+        let hi = x.l.regs.len() as int;
+        let regs = d.0.take(hi).update(base+3, it[2]).update(base+2, it[3]);
+        let e: Snapshot = (regs + d.0.skip(hi), d.1, d.2, call);
+        assert(d.0[base+2] == it[2] && d.0[base+3] == it[3]);
+        scalar_step(x.l, code, d, regs, call);
+        join(x.l, code, c, d, e);
+        assert(e.0.skip(hi) =~= t.outside && e.0.take(base) =~= t.locals);
+        assert(store(a, x, e) == t);
+        assert(s.locals.len() == base && p.scope == bound(a.scope, names, s.locals.len() + 3int));
+        generic_passes(a, m, p, q, w, names, vals, body, x, code, c, e, to, n, it[0], it[1], it[3], it[2]);
+        let (o, u) = act(x, s).unwrap();
+        let z = choose |z: Snapshot| #[trigger] arrived(a, w, x, code, e, z, o, u, to);
+        prepend_arrival(a, w, x, code, c, e, z, o, u, to);
+    }
+}
+
+pub(super) proof fn generic_exited(a: Gen, m: Gen, p: Gen, q: Gen, w: Gen, f: Gen, b: Gen,
+                                    names: Seq<String>, vals: Seq<Expr>, body: Block)
+    requires sane(a), generic_parts(a, m, p, q, w, names, vals, body),
+        sane(f), f == (Gen { code: f.code, exits: a.exits, ..w }), f.code.len() == w.code.len(),
+        forall |k: int| 0 <= k < w.code.len() && !stopped(a, w, k) ==> #[trigger] f.code[k] == w.code[k],
+        forall |j: int| a.exits.len() <= j < w.exits.len() ==> jumps_to(f.code, #[trigger] w.exits[j] as int, w.code.len() as int),
+        emitted(f, b, 54, a.top, 0, 0, false),
+    ensures grows(a, b), runs(a, b, generic_meaning(names, vals, body, a.scope)),
+{
+    assert forall |n: nat| runs(a, b, #[trigger] left(generic_for(names, vals, body, a.scope, n))) by {
+        let act = generic_for(names, vals, body, a.scope, n);
+        generic_runs(a, m, p, q, w, names, vals, body, n);
+        assert forall |x: Ctx, s: Store| (#[trigger] act(x, s)).is_some() implies act(x, s).unwrap().1.locals.len() <= s.locals.len() by {
+            let (it, t) = enter_iterator(names, vals, a.scope, x, s).unwrap();
+            let round = iterable(body, bound(a.scope, names, s.locals.len() + 3int), x);
+            evals_locals(vals, a.scope, x, s);
+            advance_locals(round, x, t, it[0], it[1], it[3], it[2], names.len() as int, n);
+        }
+        exited(a, w, f, b, act);
+    }
+    let act = generic_meaning(names, vals, body, a.scope);
+    assert forall |x: Ctx, code: Seq<u32>, c: Snapshot, to: int| #[trigger] halts(a, b, x, code, c, to)
+        && super::super::super::capture::detached(&x.l, a.top) && act(x, store(a, x, c)).is_some() implies
+        ran(a, b, x, code, c, to, act(x, store(a, x, c)).unwrap().0, act(x, store(a, x, c)).unwrap().1) by {
+        let s = store(a, x, c);
+        let n = picked_iteration(names, vals, body, a.scope, x, s);
+        let finite = left(generic_for(names, vals, body, a.scope, n));
+        assert(runs(a, b, finite));
+    }
+    assert(sane(b) && b.scope == a.scope && b.top == a.top);
+    assert(grows(a, b)) by {
+        assert forall |k: int| 0 <= k < a.code.len() implies #[trigger] b.code[k] == a.code[k] by {
+            assert(!stopped(a, w, k));
+            assert(w.code[k] == a.code[k]);
+        }
+    }
+}
+}
