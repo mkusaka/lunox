@@ -53,15 +53,6 @@ pub(crate) fn extra_count_key(key: &[u8]) -> bool {
     key.len() == 1 && key[0] == b'n'
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(fits =>
-    ensures
-        fits <==> used + count <= 1000000,
-        !fits ==> used + count > 1000000,
-))]
-pub(crate) fn vararg_space(used: usize, count: usize) -> bool {
-    used <= 1_000_000 && count <= 1_000_000 - used
-}
-
 // Lua 5.5 getnumargs validates the raw integer independently of wanted.
 // Lua validates the raw n field before limiting the number of reads.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>

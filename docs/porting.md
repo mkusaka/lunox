@@ -80,11 +80,12 @@ checks editable substitution slots and closing order after a failure 96
 callbacks deep. Other synchronous library callbacks can still reach
 the interpreter recursion limit before consuming their Lua native budget.
 The standalone `ipairsaux` iterator parks its `__index` call in the
-same dispatch loop as substitution. Pure iterator recursion and chains
-alternating with `string.gsub` in either entry order reach 196 callbacks
-on the main thread and 195 in a resumed coroutine. The pending lookup
-owns the editable arguments and incremented index. A successful return
-uses the edited index and the first lookup result. A nil lookup result
+same dispatch loop as substitution. Direct iterator recursion, iterator
+recursion through a table's `__call`, and chains alternating with
+`string.gsub` in either entry order reach 196 callbacks on the main
+thread and 195 in a resumed coroutine. The pending lookup owns the
+editable arguments and incremented index. A successful return uses the
+edited index and the first lookup result. A nil lookup result
 leaves the index visible to the return hook. The C host and the test API
 still use their synchronous callback path.
 
@@ -143,6 +144,12 @@ those inside a synchronous library callback such as a `require` loader, a
 `coroutine.close`, in both source and register execution. Unnamed register
 slots can read as nil where Lua still holds the value of a finished call.
 
+In C-host, load `local f=false; return f(21,nil,98)` onto a new thread,
+then have the custom allocator refuse all `LUA_TSTRING` requests before
+calling `lua_resume`. Both VMs return `LUA_ERRMEM`. Pinned Lua 5.5.1
+leaves six slots on the stopped thread; Lunox leaves seven, with an
+additional string slot before the final error object.
+
 When a failed `table.sort` comparator has two Lua <close> locals in
 one frame, that frame can keep the newer target alive during the older
 target's closer. Lua 5.5.1 can collect the newer target at that point.
@@ -164,11 +171,33 @@ permanent refusal, a successful retry after emergency reclamation, and release
 after loading. Later scanner growth and the constant caches for child
 prototypes still lack matching reservations.
 
+The first instruction, line-info and 64-byte `_ENV` descriptor
+allocations match for both source reader entry points. The focused
+matrix verifies that emergency GC reclaims a reader's temporary
+userdata before retry and that hard refusal prevents further refills. The guest source
+reader trace matches through the first token's scanner-anchor growth.
+For the short C source reader fixture, all 24 requests match on the
+successful load. Hard refusals at requests 21 through 24 compare the
+final code, line-info and `_ENV` descriptor reallocations and allocation
+of the 40-byte closed environment cell. The quota fixture verifies
+reclamation of userdata dropped at EOF before retrying each request.
+The C reservation follows the loaded closure's lifetime. Matching cell
+ownership after upvalue joins and modeling cells for guest and binary
+loads remain open. The guest source reader still lacks both final
+instruction and line-info reallocations. Larger C source chunks still
+lack matching vector growth during parsing and the associated final
+reallocations.
+
 With a custom allocator, C text loads use the cache as a key and value in
 the scanner anchor. A reader that keeps the anchor can inspect the cache
 during a refill and after a syntax error. A successful parse removes the
 cache entry even when the reader keeps the anchor alive. The individual
 cached constants remain outside this model.
+The loader matrix compares allocator refusal while scanning quoted strings,
+long string bodies and long comment delimiters in contiguous and split C
+and guest loads. A quoted-string case triggers growth while temporarily
+saving a hexadecimal escape and again while saving the closing quote.
+
 The loader matrix also checks emergency reclamation on the guest text
 parser's main `_ENV` descriptor shrink from 64 to 16 bytes. With automatic
 GC stopped, the EOF reader drops an unfinalizable userdata. Both Lua
@@ -191,32 +220,7 @@ status 1, where `lua.c` ends by SIGPIPE. The binary from
 last flush of standard output fails, which `lua.c` ignores.
 The standalone Rust `lexer::lex` API rejects unrecognized bytes directly.
 
-An oversized numeric `for` reports a generic bytecode index error instead
-of the parser span diagnostic. Reproduction for the lowering lane:
-
-```lua
-local _, message = load("local x=0; for i=1,1 do " .. ("x=x+1;"):rep(65536) .. " end", "=loop")
-print(message)
-```
-
-Lua prints `loop:1: control structure too long near 'end'`; Lunox prints
-`bytecode index out of range`. `numeric_loop` in `src/kernels/statement.rs`
-propagates the failed 17-bit encoding without the parser location.
-
-Two diagnostic differences to reproduce in the lowering lane:
-
-- `debug.getinfo(assert(load("return function(a, ...)\n\nreturn a end")), "L").activelines[1]`
-  is nil in Lua and true in Lunox. Both have line 3; `luac -l` shows
-  `CLOSURE` at line 3 in Lua and line 1 in Lunox.
-- `print(pcall(assert(load("local q = ''; return (false or q)()", "=name"))))`
-  reports `name:1: attempt to call a string value` in both, but only
-  Lua appends ` (local 'q')`. Lua folds the left operand away, leaving
-  an unconditional `MOVE` from `q`. Lunox emits a `TEST` and jump past
-  that move, so symbolic lookup cannot attribute the conditional write.
-
-When a Lua comparator fails with a runtime error inside `table.sort`, the
-traceback seen by an `xpcall` handler has one extra entry without a line
-number. `luaL_dofile` on an absolute path reports errors with the file name
+`luaL_dofile` on an absolute path reports errors with the file name
 only, where Lua keeps the path as given. The standalone CLI also uses the
 file name for a script passed with a relative directory. For example, the
 iterator admission error in `tests/lua/lowering-iterator-close.lua` has the
@@ -495,101 +499,36 @@ The API covers the commands used by these programs. Other upstream files
 can request additional debug commands. The interpreter does not export
 C symbols or give guest programs raw pointers.
 
-When comparing limits, account for VM-specific frame sizes.
-`local function f(n) if n > 0 then f(n - 1) end end; f(8000); print(42)`
-prints `42` in Lua but fails with `coroutine stack overflow` in Lunox's
-heap dispatcher (`FRAME_LIMIT = 4096`); reported to the coroutine lane.
-Lua also charges both argument ranges in
-`(function(...) print(select('#', ...)) end)(table.unpack({}, 1, 520000))`:
-Lua raises `stack overflow`, while Lunox prints `520000`.
-A second oversized expansion in the error handler differs as well:
+An oversized expansion in the error handler can still differ if
+Lua shrinks the reserve during automatic collection:
 
 ```lua
 local f = assert(load("return function(...a) a.n=1000001; return ... end", "=stack"))()
-collectgarbage("stop")
 print(xpcall(f, f))
 ```
 
-Lua prints `false` and `stack:1: stack overflow`; Lunox prints `false`
-and `error in error handling`. Stopping automatic collection keeps the
-reference overflow reserve from being shrunk while the handler runs.
-The heap dispatcher accounts for the handler's stack differently. The
-reference can also collect while those reserve slots are live. With the
-same `f` and automatic collection stopped, run:
+The pinned reference can print `false, error in error handling` with
+its default collector; Lunox keeps the reserve and prints `false,
+stack:1: stack overflow`. Stopping automatic collection keeps Lua from
+shrinking the reserve while the handler runs; both then return the
+original overflow message.
 
-```lua
-local handler = assert(load([[
-    local visit = ...
-    return function(...a) a.n = 1000001; return visit(...) end
-]], "=handler"))(function(...args)
-    collectgarbage("collect")
-    return args.n
-end)
-print(xpcall(f, handler))
-```
-
-Lua prints `false, 1000001` and hits the no-shrink branch at `ldo.c:424`.
-Lunox prints `false, error in error handling` before the explicit collection.
-
-A near-full value stack can also overflow while entering a metamethod
-at the C-call limit. On the pinned amd64 reference this hits the growth
-branch at `ldo.c:763`; Lunox reaches its C-call limit first. The unused
-locals keep the frame wide without affecting how many slots the guest
-actually uses at the recursive call:
-
-```lua
-local source = [[collectgarbage("stop")
-local meta = setmetatable({}, {__add = function() return 42 end})
-local reached, failure = 0, nil
-local function dive()
-    reached = reached + 1
-    if reached < 0 then local PADDING end
-    if reached == 197 then return meta + 1 end
-    local ok, why = pcall(dive)
-    if not ok and not failure then failure = why end
-end
-local co = coroutine.create(function(...args) dive(); return args.n end)
-print(coroutine.resume(co, table.unpack({}, 1, 999345)))
-print(reached, failure)]]
-local names = {}
-for i = 1, 60 do names[i] = "p" .. i end
-assert(load((source:gsub("PADDING", table.concat(names, ","))), "=depth"))()
-```
-
-Both print `true, 999345` first; Lua then prints `197, depth:7: stack overflow`
-and Lunox prints `197, depth:7: C stack overflow`.
-
-`local ok,x = pcall(string.byte, ('x'):rep(1000000), 1, -1); print(ok,x)`
-prints `false, stack overflow (string slice too long)` in Lua and
-`true, 120` in Lunox: the result vector does not use Lua's shared stack
-budget.
-
-The C closures exposed by a wrapped coroutine and `string.gmatch` have
-other debug upvalue counts in the portable VM. For example,
-`debug.getinfo(coroutine.wrap(function() end), 'u').nups` is 1 in Lua
-and 0 in Lunox; `debug.getinfo(string.gmatch('ab', '.'), 'u').nups`
-is 3 and 2. Lua stores the thread or match state in C closure slots;
-Lunox retains those objects through its wrapper and iterator state.
-
-`print(xpcall(function() error('not enough memory', 0) end,
-function() return 'handler' end))` prints `false, not enough memory` in Lua
-but `false, handler` in Lunox. `lua_error` raises `LUA_ERRMEM` for that
-interned object before entering the message handler; Lunox treats an
-explicit error object as an ordinary throw.
+VM stack boundaries still depend on the register layout and live call
+windows emitted by each compiler. The value-stack bound is separate
+from the native call limit.
 
 For standalone GC, enter generational mode, stop automatic collection,
 then fill a table with `for i=1,4096 do rawset(t,i,i) end` and call
 `collectgarbage('step', math.maxinteger)`. Lua returns false after a minor
 step; Lunox returns whether its sweep queue emptied (true here), not
-whether the Lua collector entered `GCSpause`. Matching the signal needs
-matching the generational phase transitions.
+whether the Lua collector entered `GCSpause`. Returning false for every
+generational step would also differ: with `minormajor` set to 1 and a
+retained batch of 2,048 new tables, the reference reports both false and
+true on consecutive steps. Matching the signal needs Lua's promotion
+and minor-to-major phase accounting, not a different sweep-queue test.
 
-`table.unpack` caps the result count at one million and allocation may
-fail earlier. The C limit also depends on available stack slots. With
-explicit indices, both evaluate the sequence length first, including
-errors and mutations from `__len`. For an eligible optimized integer
-loop, interrupt checks can be up to 1,024 iterations apart. Budgeting
-or an active hook disables batching.
+For an eligible optimized integer loop, interrupt checks can be up to
+1,024 iterations apart. Budgeting or an active hook disables batching.
 
 The Lua 5.5.1 test library has a discrepancy in `ltests.c`. On failure,
 `coresume` leaves the thread argument on the caller's stack. As a result,

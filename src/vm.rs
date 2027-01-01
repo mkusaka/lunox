@@ -13,6 +13,7 @@ use crate::kernels::handler_frames::{enter_library_heap, leave_library_heap, nat
 use crate::kernels::hook_count::charge_step;
 #[cfg(all(feature = "c-host", target_os = "linux"))]
 use crate::kernels::host_stack::library_worker_limit;
+use crate::kernels::iterator_return::iterator_results;
 pub(crate) use crate::kernels::ordinary::{CloseDecision, CloseHandler};
 use crate::kernels::ordinary::{
     begin_close_error, defer_error_closers, finish_close_error, record_close_success,
@@ -20,7 +21,8 @@ use crate::kernels::ordinary::{
 use crate::kernels::reachability::allocate_slot;
 pub(super) use crate::kernels::retry::reject_protected_overflow;
 use crate::kernels::scoped::scoped;
-use crate::kernels::selection::{pick_tail, selector_prefix, vararg_count, vararg_space};
+use crate::kernels::selection::{pick_tail, selector_prefix, vararg_count};
+use crate::kernels::stack_limit::stack_fits;
 use crate::kernels::transitions::exchange;
 use crate::ops::{binary, render, truth, unary};
 use crate::scope_slot::ScopeSlot;
@@ -1119,7 +1121,14 @@ impl Lua {
                 message
             }
         })?;
-        let main = Self::lower_source(&body, &lines, &identifiers, &label, Value::Table(0))?;
+        let main = Self::lower_source(&body, &lines, &identifiers, &label, Value::Table(0))
+            .map_err(|message| {
+                if self.command_diagnostics && name != b"=?" && message.starts_with("chunk:") {
+                    String::from_utf8_lossy(&Self::parse_diagnostic(name, &message)).into_owned()
+                } else {
+                    message
+                }
+            })?;
         self.run_register_main(main, args)
     }
 
@@ -1344,6 +1353,7 @@ impl Lua {
 
     // Lua reserves the base stack slot and each activation has a
     // function slot. Omit unknown source temporaries and native prefixes.
+    #[cfg(feature = "c-host")]
     fn vararg_top(&self, live: usize) -> usize {
         let depth = self.debug_state.stack.len();
         let mut used = 1 + depth + live;
@@ -1356,7 +1366,7 @@ impl Lua {
     // Named varargs are mutable tables. Expansion uses raw integer lookup
     // and the current n field, independent of shadowing and metamethods.
     pub(crate) fn expand_varargs(
-        &self,
+        &mut self,
         value: Value,
         wanted: Option<usize>,
         live: usize,
@@ -1369,8 +1379,9 @@ impl Lua {
         .ok_or("vararg table has no proper 'n'")?;
         // An open result cannot occupy the entire Lua stack. Fixed
         // operands instead inspect only the validated prefix above.
-        if wanted.is_none() && !vararg_space(self.vararg_top(live), count) {
-            return Err("stack overflow".into());
+        let top = self.debug_state.stack_func + live;
+        if wanted.is_none() && !stack_fits(top, count, self.lua_stack_limit()) {
+            return Err(self.stack_limit_error(top));
         }
         Ok((1..=count)
             .map(|i| self.get(id, Value::Int(i as i64)))
@@ -2253,6 +2264,9 @@ impl Lua {
                         let mut hash_bytes = storage::capacity_blocks(0, 1)[0];
                         vm.host_add_parser_cache(anchor, &mut hash_bytes)?;
                         parser_anchor = Some((anchor, hash_bytes));
+                        // The main function emits VARARGPREP before creating _ENV.
+                        vm.host_parser_code(id, false)?;
+                        vm.host_parser_code(id, true)?;
                     }
                     vm.host_parser_upvalues(id, false)?;
                 }
@@ -2592,9 +2606,19 @@ impl Lua {
         if fixed {
             self.host_fixed_literals(literals)?;
         }
+        let function = bytevm::ByteFn::with_names(proto, env, &names);
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        {
+            let saved = self.debug_state.failed.as_ref().map_or(0, Vec::len);
+            if let Err(error) = self.host_parser_cells(&function.upvalues) {
+                if allow_fixed {
+                    return Err(error);
+                }
+                return self.reader_error(error, saved);
+            }
+        }
         let id = closure.finish(self)?;
-        self.byte_functions
-            .insert(id, Rc::new(bytevm::ByteFn::with_names(proto, env, &names)));
+        self.byte_functions.insert(id, Rc::new(function));
         Ok(vec![Value::Function(id)])
     }
 
@@ -2776,13 +2800,33 @@ impl Lua {
                         match Self::lower_source(&body, &lines, &identifiers, &label, env) {
                             Ok(function) => function,
                             Err(message) => {
-                                return self.load_diagnostic(allow_fixed, message.into_bytes());
+                                let message = if message.starts_with("chunk:") {
+                                    Self::parse_diagnostic(&label, &message)
+                                } else {
+                                    message.into_bytes()
+                                };
+                                return self.load_diagnostic(allow_fixed, message);
                             }
                         };
                     #[cfg(all(feature = "c-host", target_os = "linux"))]
-                    if let Some(id) = closure.id {
+                    if closure.id.is_some() || (allow_fixed && materialized_cache) {
                         let saved = self.debug_state.failed.as_ref().map_or(0, Vec::len);
-                        if let Err(error) = self.host_parser_upvalues(id, true) {
+                        if let Err(error) =
+                            self.host_finish_parser(closure.id, function.proto.code.len())
+                        {
+                            if allow_fixed {
+                                return Err(error);
+                            }
+                            return self.reader_error(error, saved);
+                        }
+                    }
+                    #[cfg(all(feature = "c-host", target_os = "linux"))]
+                    {
+                        let saved = self.debug_state.failed.as_ref().map_or(0, Vec::len);
+                        if let Err(error) = self.host_parser_cells(&function.upvalues) {
+                            if allow_fixed {
+                                return Err(error);
+                            }
                             return self.reader_error(error, saved);
                         }
                     }
@@ -2818,6 +2862,13 @@ impl Lua {
 
     #[inline]
     fn native_at(&mut self, name: &str, args: Values, caller: Option<&gc::Mark>) -> Result<Values> {
+        self.check_native_stack(args.len()).map_err(|error| {
+            if coroutine::is_stack_overflow(&error) {
+                self.caller_location(error)
+            } else {
+                error
+            }
+        })?;
         // Library functions acquire a call record before any effect.
         #[cfg(all(feature = "c-host", target_os = "linux"))]
         if self.peer.as_ref().is_some_and(|peer| peer.custom_allocator) {
@@ -3237,6 +3288,24 @@ impl Lua {
         }
     }
 
+    fn byte_slice_space(&mut self, args: &[Value]) -> Result<bool> {
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if self.peer.is_some() {
+            return self.host_slice_space(args, false);
+        }
+        let Some(Value::Bytes(source)) = args.first() else {
+            return Ok(true);
+        };
+        if self.native_results_fit(args.len(), source.len()) {
+            return Ok(true);
+        }
+        // Near the limit only the requested, clamped slice must fit.
+        let len = source.len() as i64;
+        let [start, end] = crate::stdlib::slice_positions(args, len, false).map_err(|(_, e)| e)?;
+        let count = (end.min(len) - (start.max(1) - 1)).max(0) as usize;
+        Ok(count == 0 || self.native_results_fit(args.len(), count))
+    }
+
     fn native_chars(&mut self, name: &str, args: Values) -> Result<Values> {
         let utf8 = name == "utf8.char";
         #[cfg(all(feature = "c-host", target_os = "linux"))]
@@ -3370,6 +3439,10 @@ impl Lua {
         // retained slots are traced by DebugState::trace.
         // Direct host calls have no such native frame.
         let arguments = arguments.collect();
+        let protected_slot = self.debug_state.stack_func;
+        if caller.is_some() {
+            self.debug_state.stack_func += if name == "xpcall" { 4 } else { 2 };
+        }
         // Some(None) masks an outer xpcall for an inner pcall.
         let (outcome, handler) = scoped(self, Some(active), |vm: &mut Self| {
             if let Some(error) = overflow {
@@ -3387,6 +3460,7 @@ impl Lua {
                 vm.call(first, arguments)
             }
         });
+        self.debug_state.stack_func = protected_slot;
         let handler = handler.flatten();
         // The protected native frame is live until its message
         // handler finishes, including any recursive attempts.
@@ -3491,14 +3565,11 @@ impl Lua {
     }
 
     fn iterator_result(&mut self, index: Value, value: Value) -> Values {
-        if value != Value::Nil {
-            return vec![index, value];
-        }
-        // A nil return leaves the (possibly edited) index before it.
-        if self.debug_state.return_slots() {
+        let (results, temporary) = iterator_results(index, value, self.debug_state.return_slots());
+        if let Some(index) = temporary {
             self.debug_state.retain_native(std::iter::once(index));
         }
-        vec![Value::Nil]
+        results
     }
 
     #[inline(never)]
@@ -3728,15 +3799,13 @@ impl Lua {
                     {
                         return self.base_integer_error(name, args, 3, &reason);
                     }
-                    #[cfg(all(feature = "c-host", target_os = "linux"))]
-                    if name == "string.byte"
-                        && self.peer.is_some()
-                        && !self.host_slice_space(&args, false)?
-                    {
-                        return self.host_located_error(
-                            args,
-                            b"stack overflow (string slice too long)".to_vec(),
-                        );
+                    if name == "string.byte" && !self.byte_slice_space(&args)? {
+                        let message = "stack overflow (string slice too long)";
+                        #[cfg(all(feature = "c-host", target_os = "linux"))]
+                        if self.peer.is_some() {
+                            return self.host_located_error(args, message.as_bytes().to_vec());
+                        }
+                        return Err(self.caller_location(message.into()));
                     }
                     crate::stdlib::string(name, &args, self.pattern_work)?
                 };

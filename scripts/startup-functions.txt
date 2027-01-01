@@ -57,6 +57,7 @@
 <lunox::codegen::Generator>::constant
 <lunox::codegen::Generator>::emit_k
 <lunox::codegen::Generator>::end_locals
+<lunox::codegen::Generator>::end_locals_encoded::<<alloc::string::String>::into_bytes>
 <lunox::codegen::Generator>::finish
 <lunox::codegen::Generator>::flush_lines
 <lunox::codegen::Generator>::multiple
@@ -100,6 +101,7 @@
 <lunox::vm::Lua>::get
 <lunox::vm::Lua>::guest_function
 <lunox::vm::Lua>::invoke_named_with_transfer
+<lunox::vm::Lua>::invoke_register
 <lunox::vm::Lua>::invoke_scoped_with_transfer
 <lunox::vm::Lua>::len
 <lunox::vm::Lua>::live_upvalue
@@ -109,7 +111,9 @@
 <lunox::vm::Lua>::lookup_text
 <lunox::vm::Lua>::lower_source
 <lunox::vm::Lua>::metamethod
+<lunox::vm::Lua>::native_at
 <lunox::vm::Lua>::native_inner
+<lunox::vm::Lua>::native_load
 <lunox::vm::Lua>::new_closure
 <lunox::vm::Lua>::open_registry::{closure#0}
 <lunox::vm::Lua>::parse_input::{closure#2}
@@ -124,6 +128,7 @@
 <lunox::vm::Lua>::run_register_main
 <lunox::vm::Lua>::run_source_values
 <lunox::vm::Lua>::step_frame_inner
+<lunox::vm::Lua>::string_dump
 <lunox::vm::Lua>::tick
 <lunox::vm::Lua>::upvalue
 <lunox::vm::Value as core::cmp::PartialEq>::eq
@@ -131,6 +136,7 @@
 <lunox::vm::bytevm::Frame>::accept
 <lunox::vm::bytevm::Frame>::close::<lunox::vm::bytevm::ByteExit>
 <lunox::vm::bytevm::Frame>::new
+<lunox::vm::bytevm::Frame>::new_at
 <lunox::vm::bytevm::Frame>::read
 <lunox::vm::bytevm::Frame>::refresh
 <lunox::vm::bytevm::Frame>::release_arguments
@@ -209,6 +215,7 @@ core::ptr::drop_glue::<lunox::compiler::LiteralPool>
 core::ptr::drop_glue::<lunox::compiler::Stmt>
 core::ptr::drop_glue::<lunox::vm::Lua>
 core::ptr::drop_glue::<lunox::vm::bytevm::ByteFn>
+core::ptr::drop_glue::<lunox::vm::bytevm::Frame>
 core::ptr::drop_glue::<lunox::vm::coroutine::Threads>
 core::ptr::drop_glue::<lunox::vm::debug::DebugState>
 core::ptr::drop_glue::<lunox::vm::debug::UpvalueIds>
@@ -247,6 +254,7 @@ lunox::kernels::statement::call
 lunox::kernels::statement::call_operands
 lunox::kernels::statement::multiple
 lunox::kernels::statement::statements
+lunox::kernels::upvalues::descriptors
 lunox::kernels::upvalues::upvalue_slot
 lunox::lexer::keyword
 lunox::lexer::symbol

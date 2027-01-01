@@ -1,0 +1,12 @@
+local wrap = coroutine.wrap(function() return 42 end)
+local iter = string.gmatch('ab', '.')
+local function info(f)
+  local u = debug.getinfo(f, 'u')
+  print(u.nups, u.nparams, u.isvararg)
+end
+info(wrap)
+info(iter)
+info(print)
+print(wrap(), iter(), iter(), iter())
+info(wrap)
+info(iter)
