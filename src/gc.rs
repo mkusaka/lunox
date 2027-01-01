@@ -2775,6 +2775,76 @@ mod tests {
     }
 
     #[test]
+    fn release_frees_only_its_victim_and_pushes_the_slot() -> super::super::Result<()> {
+        let mut lua = Lua::new();
+        let made = lua.run(
+            b"local function f() local x={} return function() return x end end
+              local mt={} return setmetatable({1,2},mt), setmetatable({3},mt), f(), f()",
+        )?;
+        let [
+            Value::Table(a),
+            Value::Table(b),
+            Value::Function(f),
+            Value::Function(g),
+        ] = made[..]
+        else {
+            panic!("{made:?}")
+        };
+        let (free_tables, free_functions) = (lua.free_tables.clone(), lua.free_functions.clone());
+        let metatable = lua.metatables[&b];
+        assert_eq!(
+            super::Sweeping::release(&mut lua, super::Object::Table(a)),
+            2
+        );
+        assert_eq!(
+            super::Sweeping::release(&mut lua, super::Object::Function(f)),
+            0
+        );
+        assert_eq!(lua.free_tables, [free_tables, vec![a]].concat());
+        assert_eq!(lua.free_functions, [free_functions, vec![f]].concat());
+        assert!(lua.tables[a].len() == 0 && !lua.metatables.contains_key(&a));
+        assert!(!lua.byte_functions.contains_key(&f));
+        assert!(lua.tables[b].len() == 1 && lua.metatables[&b] == metatable);
+        assert!(lua.byte_functions.contains_key(&g));
+        Ok(())
+    }
+
+    #[test]
+    fn registrations_and_weak_rows_change_only_as_their_contracts_say() {
+        let mut lua = Lua::new();
+        let (weak, live, dead) = (lua.alloc(), lua.alloc(), lua.alloc());
+        lua.set(weak, Key::Int(1), Value::Table(live));
+        lua.set(weak, Key::Int(2), Value::Table(dead));
+        lua.set(weak, Key::Int(3), Value::Int(7));
+        lua.finalizers.order = super::Cow::Borrowed(&[3, 4]);
+        let mut heap = super::Trace {
+            lua: &mut lua,
+            full: true,
+            minor: false,
+            stop_before_atomic: false,
+            weak_tables: vec![(weak, true)],
+            mode_key: Key::literal(b"__mode"),
+        };
+        let mut marked = super::BTreeSet::from([3, 4].map(super::Object::Table));
+        // Nothing to separate: the borrowed list is not copied.
+        assert!(super::Collectable::take_registrations(&mut heap, &marked).is_none());
+        marked.remove(&super::Object::Table(4));
+        let taken = super::Collectable::take_registrations(&mut heap, &marked);
+        assert_eq!(taken, Some(vec![3, 4]));
+        assert!(heap.lua.finalizers.order.is_empty());
+        super::Collectable::restore_registrations(&mut heap, vec![3]);
+        assert_eq!(&heap.lua.finalizers.order[..], [3]);
+        assert_eq!(super::Collectable::weak_count(&heap), 1);
+        assert_eq!(super::Collectable::weak_table(&heap, 0), (weak, true));
+        let marked = super::BTreeSet::from([super::Object::Table(live)]);
+        super::Collectable::drop_dead_values(&mut heap, weak, &marked);
+        assert_eq!(lua.get(weak, Value::Int(1)), Value::Table(live));
+        assert_eq!(lua.get(weak, Value::Int(2)), Value::Nil);
+        assert_eq!(lua.get(weak, Value::Int(3)), Value::Int(7));
+        assert_eq!(lua.tables[weak].len(), 2);
+    }
+
+    #[test]
     fn large_free_lists_keep_only_unreachable_slots_and_preserve_reuse_order() {
         let mut lua = Lua::new();
         let tables = (0..1024).map(|_| lua.alloc()).collect::<Vec<_>>();
