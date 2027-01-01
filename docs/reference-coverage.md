@@ -380,3 +380,74 @@ feature-gated code or standalone compiler preparation.
 file. `uncovered.tsv` lists source spans with no hit in any emitted
 instantiation, and `coverage.json` retains the raw per-instantiation counts. Logs record each comparator's exit status. The script removes
 its instrumented build and counters on exit and keeps the reports.
+
+### amd64 baseline and fixture delta
+
+Baseline: `109f987` merged at `1ffd39a`, with the additional
+`close-diagnostics.lua` regression. Candidate: the same instrumented
+objects, with counters from seven independently compared fixtures added.
+Each fixture matched stdout, stderr, and status on source, reference
+chunks, and Lunox chunks. No unit-test profiles were merged. Across 137
+reported files, lines went from 21,573 to 21,612 of 25,960 and regions from
+26,118 to 26,187 of 33,296.
+
+| File | Lines before → after | Regions before → after |
+| --- | ---: | ---: |
+| `examples/cli_entry.rs` | 3 → 3 / 3 | 4 → 4 / 4 |
+| `src/bytevm.rs` | 886 → 892 / 952 | 1,063 → 1,074 / 1,183 |
+| `src/vm.rs` | 1,874 → 1,878 / 2,135 | 2,204 → 2,214 / 2,634 |
+| `src/debug.rs` | 1,083 → 1,084 / 1,168 | 1,349 → 1,351 / 1,499 |
+| `src/storage.rs` | 735 → 743 / 849 | 847 → 856 / 1,017 |
+| `src/gmatch.rs` | 250 → 250 / 373 | 262 → 262 / 429 |
+| `src/pattern.rs` | 463 → 464 / 479 | 524 → 525 / 566 |
+| `src/format.rs` | 353 → 353 / 384 | 464 → 464 / 505 |
+| `src/stdlib.rs` | 462 → 462 / 511 | 593 → 593 / 724 |
+| `src/vm_format.rs` | 134 → 140 / 145 | 180 → 198 / 209 |
+| `src/pack.rs` | 253 → 255 / 278 | 307 → 311 / 355 |
+| `src/gc.rs` | 760 → 764 / 889 | 831 → 835 / 986 |
+| `src/gc_observation.rs` | 0 → 0 / 85 | 0 → 0 / 93 |
+| `src/kernels/arguments.rs` | 15 → 18 / 19 | 17 → 21 / 22 |
+| `src/kernels/dispatch.rs` | 350 → 350 / 360 | 552 → 552 / 670 |
+| `src/kernels/finalization.rs` | 39 → 39 / 39 | 38 → 38 / 38 |
+| `src/kernels/pattern_capture.rs` | 33 → 33 / 33 | 44 → 44 / 45 |
+| `src/kernels/selection.rs` | 31 → 35 / 35 | 46 → 52 / 55 |
+| `src/kernels/string_batch.rs` | 31 → 31 / 31 | 37 → 37 / 38 |
+| `src/coroutine.rs` (report only) | 1,355 → 1,355 / 1,667 | 1,552 → 1,552 / 1,976 |
+| `src/codegen.rs` (report only) | 515 → 515 / 556 | 579 → 579 / 673 |
+| `src/kernels/emitter.rs` (report only) | 198 → 198 / 210 | 253 → 253 / 280 |
+| `src/kernels/expression.rs` (report only) | 496 → 496 / 532 | 731 → 731 / 887 |
+| `src/kernels/statement.rs` (report only) | 590 → 590 / 623 | 789 → 789 / 947 |
+
+These are comparison-run coverage counts, not passing-only coverage.
+`properties` failed four batches on two hexadecimal literals. Both
+`edge_cases` runs matched 472/512 hook cases and 512/512 in every other
+family; the reduced return-hook reproduction is in [porting.md](porting.md). The other eight comparison drivers
+exited 0. The combined LLVM report warned of mismatched function profile
+data, so the counts do not establish completeness for every instantiation.
+
+### Runtime region triage
+
+These are source-region dispositions, not proofs that the rest of each
+file is reachable or unreachable. Optimized-away code and code eliminated
+by `cfg` are not counted as uncovered runtime paths. In particular,
+LLVM can emit regions from a Rust object that the final C link discards.
+
+| File | Newly exercised by a compared Lua fixture | Other checked regions |
+| --- | --- | --- |
+| `src/bytevm.rs` | `bytevm-coverage.lua`: `bind_arguments` with a long nil prefix; `step_frame_inner` after removing `__close`. | `run_bytecode_with_args` is a Rust entry point (the CLI calls `run_bytecode_values`). Hook suspension and arithmetic retry require `T.sethook` from `Lua::enable_test_api`. `take_destination`'s no-call guard rejects a resume without a saved destination; its error also has a direct Rust test. |
+| `src/vm.rs` | `vm-load-coverage.lua`: mode/name validation, numeric mode, reader error, non-string return, and binary rejection before parsing. | `register_close` and `close_scope` serve the `T.testC` API; `register_close` also serves C `lua_toclose`. Callback dispatch requires `Lua::set_function`; the embedding quotas use `Lua::set_allocation_budget`, `Lua::set_output_limit`, and `Lua::set_budget`. |
+| `src/debug.rs` | `debug-transfer-coverage.lua`: call-hook transfer from a fixed function with a missing argument and from a variadic function. | Test hook varargs require `Lua::enable_test_api`. Writing userdata user values needs a userdata source such as the C API `lua_newuserdatauv` or `T.newuserdata`; ordinary tables do not enter the userdata arm. |
+| `src/storage.rs` | `storage-coverage.lua`: resume `next` inside a dense integer range and then delete entries and traverse the materialized table. | `query` is `T.querytab`; `growth_bytes` supports test-memory accounting enabled through `Lua::enable_test_api`. Boot installation assertions rely on unindexed destination tables and unique static definitions; migration assertions rely on capacity reserved before `adopt`. |
+| `src/format.rs`, `src/stdlib.rs` | No line/region gain from these fixtures. | The tested format entry is `Lua::string_format` → `apply_converting`; `apply` and its `apply_with` adapter also have direct Rust tests. The hex rounding discrepancy is reached by both lexical conversion and `tonumber`. |
+| `src/pattern.rs`, `src/gmatch.rs` | `pattern-runtime-coverage.lua`: iterator initialized beyond end of subject and missing closing bracket in a frontier set. | `gsub_shared_with` handles the inline callback path used for a C-host peer; standalone table/function replacements go through `SubstitutionFrame`. Low pattern-work limits can be exercised with `Lua::set_pattern_work`. |
+| `src/vm_format.rs`, `src/pack.rs` | `format-coverage.lua`: invalid argument kinds, preservation of an invalid high-byte format option, the `X!` rejection, and NUL termination. | `pack`/`unpack` convenience wrappers are called by unit tests; the VM calls `pack_with`/`unpack_into`. The `Value::Bytes` destructure after successful `argument_string` is defensive: the helper converts numeric values in place and rejects other types. |
+| `src/gc.rs`, `src/gc_observation.rs` | `gc-coverage.lua`: parameter get/set and errors, and incremental stepping with zero step size. | `observe`/`test_gc` serve the `T` library; `Lua::close` is a Rust API (the CLI uses `close_with_exit`). `emergency_collection` is called from C allocation retry and test-memory accounting, not ordinary Lua GC requests. |
+| `src/kernels/arguments.rs` | The sparse-vararg case in `bytevm-coverage.lua` reaches `argument_gap`. | The kernel consumes a prefix already checked against the argument slice. The zero-prefix threshold and capacity contracts remain checked separately from differential tests. |
+| `src/kernels/selection.rs` | Sparse argument selection in `bytevm-coverage.lua`. | `select_offset`'s magnitude conversion can fail only on narrower `usize`; `extra_index` rejects negative integer keys; `selector_prefix` checks that the call includes a selector. |
+| `src/kernels/string_batch.rs` | `pack_field_fits` and most `repeat_overflow` branches already hit. | The exact `repeat_overflow` maximum with an empty separator is a script-reachable boundary, not a demonstrated invariant. |
+| `src/kernels/dispatch.rs` | Covered through the tested VM operations, not by running Rust tests. | Paused arithmetic retry requires the test or C hook API. Unhandled opcode arms are guarded by the VM's dispatch split (`CALL`, `RETURN`, `SETLIST`, `VARARG*` are handled outside `execute`). |
+| `src/coroutine.rs`, `src/codegen.rs`, lowering kernels | Report only; no implementation edits in this pass. | Zero-hit spans are retained in `uncovered.tsv`; the owning lane should resolve them against its VM and compiler tests. |
+
+The raw inventory still contains spans that have not been classified or
+covered by a reduced fixture. A zero count alone is not grounds for deleting
+code; this pass found no confirmed dead code among the dispositions above.

@@ -295,7 +295,12 @@ Other targets keep the requested significant digits in both cases.
 The seeded property runner adds 2,500 hexadecimal inputs to 500 general
 programs by default. It compares exact packed floating-point bytes after
 lexical conversion and after calling `tonumber`. Change `--seed`,
-`--count` and `--hex-count` to extend the run.
+`--count` and `--hex-count` to extend the run. On the pinned amd64
+reference at seed 551, `0x1.00000000000008p-1075` rounds to zero and
+`0x1.00000000000018p-1023` to `0x0.8p-1022`; Lunox returns
+`0x0.0000000000001p-1022` and `0x0.8000000000001p-1022`, respectively.
+Both source literals and `tonumber` show the difference. The property
+runner still reports it as a failure.
 
 `python3 scripts/edge_cases.py` batches seeded library, scope and VM edge
 cases in the C locale and UTC. Use `--count 1024 --batch 32` for 1,024
@@ -304,6 +309,31 @@ both VMs (always used for hook traces). The probes compare actual local
 names and transfer offsets, not raw object addresses, unspecified sort
 traces, collector phase or libc's unspecified `tm` fields after a failed
 `mktime`.
+
+At `109f987`, a return hook can see the wrong `ftransfer` in a Lua
+function after a `<close>` handler inspects that function's locals.
+The hook family at seed 551 matches 472/512 cases (including the run
+with `--binary`); the first mismatch is index 10. For a smaller
+reproduction, run this script as source or as a pinned `luac` chunk:
+
+```lua
+local function work(p, ...)
+  local x <close> = setmetatable({}, {__close = function() debug.getlocal(2, 1) end})
+  return p + 1
+end
+local thread = coroutine.create(work)
+debug.sethook(thread, function()
+  local info = debug.getinfo(2, 'fr')
+  if info.func == work then print(info.ftransfer, info.ntransfer) end
+end, 'r')
+assert(coroutine.resume(thread, 3, 8, nil))
+```
+
+Lua prints `4\t1`; the amd64 Lunox release prints `7\t1`. In
+`cbf5475`, `CloseAction::Return` stopped republishing the frame's locals
+at the return result register, leaving the debug view published for the
+closer. This is a VM return/close handoff issue, not an LLVM profiling
+artifact; it reproduces on the uninstrumented release build.
 
 The opcode check compiles a large constant table, arithmetic with
 metamethod fallback and a named variadic function with both compilers.
