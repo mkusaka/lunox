@@ -2878,6 +2878,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mixed_activation_registers_editable_roots_in_stack_order() {
+        let mut lua = Lua::new();
+        let caller = Value::Int(17);
+        let pairs_slot = Slot::new(Value::Nil.into());
+        let close_slot = Slot::new(Value::Nil.into());
+        lua.roots.slot(&Slot::new(caller.clone().into()));
+        let base = lua.roots.mark();
+        let mut stack = vec![
+            Activation::Pairs(PairsSlots(
+                Rc::new(vec![(Rc::from("(C temporary)"), pairs_slot.clone())]),
+                false,
+                None,
+            )),
+            Activation::Forward,
+            Activation::Closers(vec![close_slot.clone()]),
+        ];
+
+        lua.activate_stack(&mut stack);
+        pairs_slot.replace(Value::Int(45));
+        close_slot.replace(Value::Int(56));
+        let mut values = Vec::new();
+        lua.roots.visit_values(|value| values.push(value.clone()));
+        assert_eq!(values, [caller.clone(), Value::Int(45), Value::Int(56)]);
+
+        lua.roots.restore(base);
+        values.clear();
+        lua.roots.visit_values(|value| values.push(value.clone()));
+        assert_eq!(values, [caller]);
+    }
+
+    #[test]
     fn thread_inventory_counts_main_once() {
         let mut threads = Threads::default();
         assert_eq!(threads.test_count(), 1);
