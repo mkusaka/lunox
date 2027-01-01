@@ -4680,24 +4680,6 @@ impl ProtectedHandler {
                 traced,
                 synchronous_library,
             ) {"""
-        enter_dispatch = """                    if call_name.is_some() {
-                        if super::native_call_full(self.native_depth, self.sync_dispatches) {
-                            if let Some((f, pc)) = frame.last_instruction() {
-                                self.debug_state.byte_line(f, pc);
-                            }
-                            let mut site = self.error_location(0);
-                            if site.is_none()
-                                && frame
-                                    .last_instruction()
-                                    .is_some_and(|(f, _)| f.proto.source.is_none())
-                            {
-                                site = Some(b"?:?: ".to_vec());
-                            }
-                            return Err(self.operand_error(site, "C stack overflow".into(), None));
-                        }
-                        charge_call(&mut self.native_depth, &mut frame.native_dispatch);
-                    }
-                    name = call_name;"""
         leave_dispatch = """                        repay_call(
                             &mut self.native_depth,
                             native_floor,
@@ -4813,9 +4795,9 @@ impl ProtectedHandler {
         if (any(vm.count(piece) != 1 for piece in (direct_dispatch, folded_dispatch, error_close))
                 or rust.count(sync_unwind) != 1 or rust.count(deep_dispatch) != 1
                 or rust.count("self.with_dispatch_depth(|vm| vm.resume_with_depth(id, args, remote_main))") != 1
-                or rust.count("super::native_call_full(self.native_depth, self.sync_dispatches)") != 3):
+                or rust.count("super::native_call_full(self.native_depth, self.sync_dispatches)") != 2):
             raise ValueError("review synchronous dispatch admission, transfer and failure cleanup")
-        if (any(rust.count(piece) != 1 for piece in (enter_dispatch, leave_dispatch))
+        if (any(rust.count(piece) != 1 for piece in (leave_dispatch,))
                 or vm.count("const NATIVE_LIMIT: usize = 200;") != 1
                 or bytevm.count("native_dispatch: false,") != 1
                 or (bytevm + (ROOT / "src/kernels/dispatch.rs").read_text(encoding="utf8")).count('Step::Call(f, args, Some((event, "metamethod")))') != 1
