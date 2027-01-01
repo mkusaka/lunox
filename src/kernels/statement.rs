@@ -13,7 +13,8 @@ use crate::{
         constants::can_emit_self,
         emitter::{byte, jump},
         expression::{
-            compare, expression, literal_truth, load, local_math, operand, place, read, unparen,
+            compare, expression, fallthrough_operand, literal_truth, load, local_math, operand,
+            place, read, unparen,
         },
         loop_words::loop_words,
         operands::short_constant,
@@ -396,10 +397,12 @@ pub(crate) fn call_operands(g: &mut Generator<'_>, expr: &Expr, base: usize) -> 
     proof! { same(start); }
     let (args, offset) = match expr {
         Expr::Call(func, args, _) => {
-            expression(g, func, base)?;
+            let target = fallthrough_operand(func);
+            expression(g, target, base)?;
             #[cfg(verus_keep_ghost)]
             proof! {
                 callee = g@;
+                equivalent_operand(start, callee, *target, **func, base as int);
                 let es = seq![**func];
                 no_values(start, start, es, base as int);
                 next_value(start, start, start, callee, es, 0, base as int);
@@ -657,6 +660,9 @@ pub(crate) fn return_statement(g: &mut Generator<'_>, exprs: &[Expr]) -> Result<
         Ok(())
     } else {
         let b = list(g, exprs, base)?;
+        if let Some(Expr::Function(_, _, _, info)) = exprs.last() {
+            g.move_to_line(info.last);
+        }
         #[cfg(verus_keep_ghost)]
         proof_decl! { let ghost ready = g@; }
         return_values(g, base, b)?;
@@ -1657,9 +1663,10 @@ pub(crate) fn numeric_loop(
     if g.captures_register(first_child, base + 2) {
         g.emit(Op::Close, base + 2, 0, 0)?;
     }
+    let end = g.for_end_line()?;
     let (header, back) = match loop_words(byte(base)?, pc, g.position(), false) {
         Some(words) => words,
-        None => return failure("bytecode index out of range"),
+        None => return Generator::for_span_error(end),
     };
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost closed = g@; }
@@ -1806,9 +1813,10 @@ pub(crate) fn generic_loop(
     if g.captures_since(first_child) {
         g.emit(Op::Close, base + 3, 0, 0)?;
     }
+    let end = g.for_end_line()?;
     let (header, back) = match loop_words(byte(base)?, prep, g.position(), true) {
         Some(words) => words,
-        None => return failure("bytecode index out of range"),
+        None => return Generator::for_span_error(end),
     };
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost closed = g@; }

@@ -2838,14 +2838,11 @@ verus! {
     // }
     //
     // fn iterator_result(&mut self, index: Value, value: Value) -> Values {
-    //     if value != Value::Nil {
-    //         return vec![index, value];
-    //     }
-    //     // A nil return leaves the (possibly edited) index before it.
-    //     if self.debug_state.return_slots() {
+    //     let (results, temporary) = iterator_results(index, value, self.debug_state.return_slots());
+    //     if let Some(index) = temporary {
     //         self.debug_state.retain_native(std::iter::once(index));
     //     }
-    //     vec![Value::Nil]
+    //     results
     // }
     // END LUA IPAIRSAUX
 

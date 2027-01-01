@@ -2,6 +2,7 @@
 
 import argparse
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 
@@ -70,14 +71,67 @@ def check_code(chunk, case):
             raise ValueError(f"missing {name}")
 
 
+def check_binary_lines(cwd, tools, compilers):
+    operators = "+ - * / % ^ // & | ~ << >> < <= > >= == ~= ..".split()
+    literals = ("3", "128", "129", "3.0", "1.5", '"k"', "true")
+    operands = [("x", "y"), *((v, "x") for v in literals), *(("x", v) for v in literals)]
+    breaks = ((" ", " "), ("\n", " "), (" ", "\n"), ("\n", "\n"))
+    expressions = [f"{a}{before}{op}{after}{b}" for op in operators for a, b in operands for before, after in breaks]
+    # Only these child functions are listed below. Argument errors map to
+    # a line number here, independently of VM-specific diagnostic wording.
+    bodies = ",\n".join(f"function(x,y)\n return {expr}\nend" for expr in expressions)
+    source = ("local functions = {\n" + bodies + "\n}\n"
+              "for _, f in ipairs(functions) do\n"
+              " local ok, err = pcall(f, {}, {})\n"
+              " print(ok and 'ok' or assert(err:match(':(%d+):')))\n"
+              "end\n").encode()
+
+    def checked(exe, data, *flags):
+        run = invoke(cwd, exe, data, *flags, timeout=60)
+        if run.returncode or run.stderr:
+            raise ValueError(f"{exe.name}: {run.stderr.decode(errors='replace').strip()}")
+        return run.stdout
+
+    def listings(chunk):
+        # Use one disassembler for both chunk formats, including the line
+        # deltas, operand fields and K bit. Ignore only return scaffolding.
+        listing = checked(tools.luac, chunk, "-l", "-p").decode()
+        return [
+            [(line, op, fields.strip()) for line, op, fields in re.findall(
+                r"^\s*\d+\s+\[(\d+)\]\s+(\w+)\s*([^;\n]*)", body, re.M
+            ) if not op.startswith("RETURN")]
+            for body in listing.split("\nfunction <")[1:]
+        ]
+
+    reference, candidate = [checked(exe, source, *flags) for _, exe, *flags in compilers]
+    expected, actual = listings(reference), listings(candidate)
+    if len(expected) != len(expressions) or len(actual) != len(expressions):
+        raise ValueError("unexpected binary line matrix function count")
+    for expr, want, got in zip(expressions, expected, actual, strict=True):
+        if want != got:
+            raise ValueError(f"{expr!r}: reference {want}, Lunox {got}")
+
+    lines = checked(tools.lua, source).splitlines()
+    if len(lines) != len(expressions):
+        raise ValueError("unexpected binary line matrix result count")
+    for vm, data in ((tools.lunox, source), (tools.lunox, reference),
+                     (tools.lua, candidate), (tools.lunox, candidate)):
+        for expr, want, got in zip(expressions, lines, checked(vm, data).splitlines(), strict=True):
+            if want != got:
+                raise ValueError(f"{expr!r}: {vm.name} reported line {got!r}, expected {want!r}")
+    print(f"PASS {len(expressions)} binary instruction and error line cases")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--lua", type=Path, default=ROOT / "target/reference/lua-5.5.1/src/lua")
     parser.add_argument("--lunox", type=Path, default=ROOT / "target/release/lunox")
     parser.add_argument("--lunoxc", type=Path, default=ROOT / "target/release/lunoxc")
     parser.add_argument("--lua-setup", type=Path, help="Lua for chunk preparation")
+    parser.add_argument("--luac", type=Path, help="Pinned reference disassembler (defaults to sibling of --lua)")
     tools = parser.parse_args()
     tools.lua_setup = tools.lua_setup or tools.lua
+    tools.luac = tools.luac or tools.lua.with_name("luac")
     for name, path in vars(tools).items():
         if not path.is_file():
             parser.error(f"missing {name} executable")
@@ -104,6 +158,10 @@ def main():
                     reason = str(err) if isinstance(err, ValueError) else type(err).__name__
                     raise SystemExit(f"{stage} failed ({reason})") from None
             print(f"PASS {case} with both compilers and both runtimes")
+        try:
+            check_binary_lines(cwd, tools, compilers)
+        except (OSError, subprocess.TimeoutExpired, ValueError) as err:
+            raise SystemExit(f"binary lines failed ({err})") from None
 
 
 if __name__ == "__main__":

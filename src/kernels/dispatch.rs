@@ -40,7 +40,7 @@ macro_rules! dispatch_word {
                 }
             }
             Opcode::Varargprep => vararg_prep($vm, $r)?,
-            Opcode::Vararg => vararg($vm, $r, $ins)?,
+            Opcode::Vararg => $vm.checked_vararg($r, $ins)?,
             _ => {
                 if let Some($step) = execute($vm, $r, $name, $ins)? {
                     $leave
@@ -528,7 +528,7 @@ pub(crate) fn execute(
         }
         Opcode::Tforloop if r.read(a + 3)? != Value::Nil => r.jump(-(ins.bx() as i64))?,
         Opcode::Tforloop => {}
-        Opcode::Closure => r.write(a, vm.new_closure(r, ins.bx())?)?,
+        Opcode::Closure => vm.new_closure(r, a, ins.bx())?,
         Opcode::Getvarg => r.write(a, vm.hidden_argument(r, c)?)?,
         Opcode::Errnnil if r.read(a)? != Value::Nil => {
             return Err(vm.global_error(r, ins.bx()));
