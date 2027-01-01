@@ -45,8 +45,9 @@ mod host_windows;
 
 // A reader's next piece, empty at the end of input, or load's results.
 type LoadPiece = ControlFlow<Values, Rc<Vec<u8>>>;
-type LoadRefill<'a> = &'a mut dyn FnMut(&mut Lua, usize) -> Result<LoadPiece>;
-type ReserveLoadClosure<'a> = &'a mut dyn FnMut(&mut Lua, usize) -> Result<usize>;
+type LoadRefill<'a> =
+    &'a mut dyn FnMut(&mut Lua, usize, crate::lexer::ParseEvent) -> Result<LoadPiece>;
+type ReserveLoadClosure<'a> = &'a mut dyn FnMut(&mut Lua, usize, bool) -> Result<usize>;
 
 struct LoadClosure<'a> {
     reserve: Option<ReserveLoadClosure<'a>>,
@@ -54,10 +55,15 @@ struct LoadClosure<'a> {
 }
 
 impl LoadClosure<'_> {
-    fn prepare(&mut self, vm: &mut Lua, upvalues: usize) -> Result<ControlFlow<Values>> {
+    fn prepare(
+        &mut self,
+        vm: &mut Lua,
+        upvalues: usize,
+        binary: bool,
+    ) -> Result<ControlFlow<Values>> {
         if let Some(reserve) = self.reserve.take() {
             let saved = vm.debug_state.failed.as_ref().map_or(0, Vec::len);
-            match reserve(vm, upvalues) {
+            match reserve(vm, upvalues, binary) {
                 Ok(id) => self.id = Some(id),
                 Err(error) => return vm.reader_error(error, saved).map(ControlFlow::Break),
             }
@@ -69,7 +75,7 @@ impl LoadClosure<'_> {
         if self.reserve.is_some()
             && let Some(upvalues) = crate::chunk::binary_upvalue_count(data)
         {
-            return self.prepare(vm, upvalues);
+            return self.prepare(vm, upvalues, true);
         }
         Ok(ControlFlow::Continue(()))
     }
@@ -2175,10 +2181,13 @@ impl Lua {
             }
             let mark = self.roots.mark();
             self.roots.value(&Value::Table(anchor));
-            let mut reserve = |vm: &mut Self, upvalues| {
+            let mut reserve = |vm: &mut Self, upvalues, binary: bool| {
                 let id = vm.guest_function()?;
                 vm.roots.value(&Value::Function(id));
-                vm.host_new_closure(id, upvalues)?;
+                vm.host_new_parser_closure(id, upvalues, anchor)?;
+                if !binary {
+                    vm.host_grow_text_parser_anchor(anchor)?;
+                }
                 Ok(id)
             };
             let result = self.parse_input(args, mode, allow_fixed, slots, None, Some(&mut reserve));
@@ -2354,9 +2363,12 @@ impl Lua {
             return Ok(ControlFlow::Break(error));
         }
         let mut failure = None;
-        let mut fill = |source: &mut Vec<u8>, level: usize| {
-            let piece = refill(self, level - depth).and_then(|piece| match piece {
+        let mut fill = |source: &mut Vec<u8>, level: usize, event| {
+            let piece = refill(self, level - depth, event).and_then(|piece| match piece {
                 ControlFlow::Continue(piece) => {
+                    if matches!(event, crate::lexer::ParseEvent::ChildPrototype) {
+                        return Ok(ControlFlow::Continue(piece));
+                    }
                     self.test_alloc(piece.len())?;
                     let rejected = self.extend_load_buffer(source, &piece)?;
                     Ok(rejected.map_or(ControlFlow::Continue(piece), ControlFlow::Break))
@@ -2364,7 +2376,10 @@ impl Lua {
                 stopped => Ok(stopped),
             });
             match piece {
-                Ok(ControlFlow::Continue(piece)) => return !piece.is_empty(),
+                Ok(ControlFlow::Continue(piece)) => {
+                    return matches!(event, crate::lexer::ParseEvent::ChildPrototype)
+                        || !piece.is_empty();
+                }
                 Ok(ControlFlow::Break(values)) => failure = Some(Ok(values)),
                 Err(error) => failure = Some(Err(error)),
             }
@@ -2496,8 +2511,14 @@ impl Lua {
                 } else {
                     // The first byte settles the mode check below.
                     let start = first.iter().copied().take(1).collect();
-                    read_piece =
-                        |vm: &mut Self, levels: usize| vm.read_load_piece(reader, slots, levels);
+                    read_piece = |vm: &mut Self, levels: usize, event| match event {
+                        crate::lexer::ParseEvent::Refill => {
+                            vm.read_load_piece(reader, slots, levels)
+                        }
+                        crate::lexer::ParseEvent::ChildPrototype => {
+                            Ok(ControlFlow::Continue(Rc::default()))
+                        }
+                    };
                     streamed = Some((first, &mut read_piece));
                     start
                 };
@@ -2534,7 +2555,7 @@ impl Lua {
         } else {
             // The first reader block selects text mode. Lua reserves the
             // closure before lexing that block or asking for another.
-            if let ControlFlow::Break(error) = closure.prepare(self, 1)? {
+            if let ControlFlow::Break(error) = closure.prepare(self, 1, false)? {
                 return Ok(error);
             }
             let label = match args.get(1) {
@@ -5001,6 +5022,64 @@ print(temps())
             assert(not ok and err == t)
             "#,
         )?;
+        Ok(())
+    }
+
+    #[cfg(all(unix, feature = "signals"))]
+    #[test]
+    fn tick_observes_exit_then_interrupt_then_budget() {
+        use std::sync::atomic::Ordering;
+
+        let mut vm = Lua::new();
+        vm.command_diagnostics = true;
+        vm.set_budget(Some(0));
+        vm.exit_request = Some(ExitRequest {
+            status: 1,
+            close: false,
+        });
+        crate::INTERRUPTED.store(true, Ordering::Relaxed);
+        let exit_result = vm.tick();
+        let exit = vm.take_exit_request();
+        let interrupt_result = vm.tick();
+        let budget_result = vm.tick();
+        crate::INTERRUPTED.store(false, Ordering::Relaxed);
+
+        assert!(exit.is_some());
+        assert_eq!(exit_result.unwrap_err(), "guest requested exit");
+        assert_eq!(interrupt_result.unwrap_err(), "interrupted!");
+        assert_eq!(budget_result.unwrap_err(), "execution budget exceeded");
+    }
+
+    #[test]
+    fn library_callback_reentry_spends_the_active_budget() -> Result<()> {
+        let mut vm = Lua::new();
+        vm.run(
+            br#"
+            entered = false
+            finished = false
+            function compare(a, b)
+                entered = true
+                local n = 0
+                for i = 1, 256 do n = n + i end
+                finished = n == 32896
+                return a < b
+            end
+        "#,
+        )?;
+        vm.set_budget(Some(64));
+        assert_eq!(
+            vm.run(b"table.sort({2, 1}, compare)").unwrap_err(),
+            "execution budget exceeded"
+        );
+        assert_eq!(vm.budget, Some(0));
+
+        vm.set_budget(None);
+        assert_eq!(
+            vm.run(b"return entered, finished")?,
+            [Value::Bool(true), Value::Bool(false)]
+        );
+        assert_eq!(vm.run(b"return compare(1, 2)")?, [Value::Bool(true)]);
+        assert_eq!(vm.run(b"return finished")?, [Value::Bool(true)]);
         Ok(())
     }
 

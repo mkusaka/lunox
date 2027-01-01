@@ -31,7 +31,6 @@ KERNELS = [
     ("opcode", "fragments/abc", "abc_bits"),
     ("bytevm", "fragments/continuation", "pause_hook"),
     ("bytevm", "fragments/continuation", "take_destination"),
-    ("bytevm", "fragments/continuation", "accept"),
     ("kernels/dispatch", "fragments/continuation", "complete"),
     ("host_api", "queue", "identity"),
     ("coroutine", "host_stack", "resumed_prefix"),
@@ -7102,8 +7101,6 @@ fn publish_integer(cell: &Slot, value: i64) {
         kernel = (ROOT / "src/kernels/frame.rs").read_text(encoding="utf8")
         if kernel.count("use std::rc::Rc;") != 1:
             raise ValueError("root cell identity must use std::rc::Rc")
-    if name == "accept":
-        rust = rust.replace("complete(self, dest, ", "self.complete(dest, ")
     if name == "complete":
         # The kernel is a free function. The continuation model keeps it as a method.
         free = "pub(crate) fn complete(r: &mut Frame, dest: Destination, value: Value) -> Result<()> {"

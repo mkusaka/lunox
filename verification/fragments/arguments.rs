@@ -232,7 +232,7 @@ fn forward(mut caller:Frame,body:Vec<u32>,fixed:usize,size:usize) -> (out:Result
         assert(values@ =~= prefix(original) + extra@);
         return Ok(values);
     }
-    caller.accept(values)?;
+    accept_return(&mut caller, values)?;
     let final_ret = fetch_word(&caller.code,&mut caller.pc).unwrap();
     if final_ret.opcode()? != Opcode::Return { return Err("expected RETURN"); }
     let last = result_end(&mut caller.top,final_ret.a(),final_ret.b()).unwrap();

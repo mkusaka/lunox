@@ -42,13 +42,19 @@ typedef union { LUAI_MAXALIGN; } HostAlign;
 #include "resize_types.h"
 
 /* Negative local IDs distinguish variable-size closure records. */
+typedef struct PrototypeAddress {
+    void *initial_code;
+    struct PrototypeAddress *next_child;
+} PrototypeAddress;
+
 typedef struct {
     Identity identity;
     size_t bytes;
-    void *prototype;
+    PrototypeAddress *prototype;
 } FunctionAddress;
 _Static_assert(sizeof(FunctionAddress)==32,"closure_extent LP64 header");
-enum { PROTOTYPE_TAG=LUA_NUMTYPES+1, PROTOTYPE_BYTES=128 };
+enum { PROTOTYPE_TAG=LUA_NUMTYPES+1, PROTOTYPE_BYTES=128,
+       ANCHOR_NODE_BYTES=24, INITIAL_CODE_BYTES=16, ANCHOR_ARRAY_BYTES=13 };
 
 #include "hook_updates.h"
 _Static_assert(ATOMIC_INT_LOCK_FREE == 2, "signal-safe hook publication");
@@ -309,7 +315,14 @@ static Identity *identity(lua_State *L, int64_t id, int tag) {
 }
 
 static void release_function(lua_State *L,FunctionAddress *fn) {
-    if (fn->prototype) client_resize(L,fn->prototype,PROTOTYPE_BYTES,0);
+    PrototypeAddress *prototype=fn->prototype;
+    while (prototype) {
+        PrototypeAddress *next=prototype->next_child;
+        if (prototype->initial_code)
+            client_resize(L,prototype->initial_code,INITIAL_CODE_BYTES,0);
+        client_resize(L,prototype,PROTOTYPE_BYTES,0);
+        prototype=next;
+    }
     client_resize(L,fn,fn->bytes,0);
 }
 
@@ -345,12 +358,37 @@ static void *constructor_alloc(lua_State *L,int tag,size_t bytes) {
 
 static int register_constructor(lua_State *L,int64_t id,int function,uint64_t layout[2]) {
     if (function) {
-        size_t bytes=closure_extent(layout[0],layout[1]);
+        /* A parser closure carries the anchor identity in place of the
+         * closure kind flag. Reserve the anchor node before the prototype. */
+        ObjectAddress *anchor=NULL;
+        if (layout[1]>=3) {
+            if (layout[1]>INT64_MAX) return 0;
+            Identity *node=*identity_slot(L,(int64_t)layout[1]);
+            if (!node || node->id<0) return 0;
+            anchor=(ObjectAddress *)node;
+        }
+        size_t bytes=closure_extent(layout[0],anchor ? 0 : layout[1]);
         if (!bytes) return 0;
         FunctionAddress *fn=constructor_alloc(L,LUA_TFUNCTION,bytes);
         if (!fn) return 0;
         fn->bytes=bytes;
         fn->prototype=NULL;
+        if (anchor && shared(L)->alloc!=luaL_alloc) {
+            if (!anchor->capacity[0].data) {
+                void *data=constructor_alloc(L,0,ANCHOR_NODE_BYTES);
+                if (!data) {
+                    release_function(L,fn);
+                    return 0;
+                }
+                anchor->capacity[0]=(Capacity){data,ANCHOR_NODE_BYTES};
+            }
+            fn->prototype=constructor_alloc(L,PROTOTYPE_TAG,PROTOTYPE_BYTES);
+            if (!fn->prototype) {
+                release_function(L,fn);
+                return 0;
+            }
+            *fn->prototype=(PrototypeAddress){0};
+        }
         publish_function(L,id,fn);
         return 1;
     }
@@ -907,12 +945,12 @@ static int64_t copy_result(lua_State *L,Buffer *buf,int collect,int64_t index,in
     return id;
 }
 
-typedef struct { lua_Reader read; void *ud; } TextReader;
+typedef struct { lua_Reader read; void *ud; FunctionAddress *pending; } TextReader;
 
-/* The worker's parser needs its next text block. The reader can call
- * back into Lua, so finish its nested requests before replying. An error
- * object stays on the stack for the worker to raise from the parser. */
-static void read_text(lua_State *L,const TextReader *reader) {
+/* The parser needs its next text block or a child prototype. Complete
+ * any nested reader calls or emergency collection before replying. A
+ * reader's error stays on the stack for the worker to raise. */
+static void read_text(lua_State *L,const TextReader *reader,int child) {
     if (!reader) abort();
     jmp_buf scope,*previous=L->handler;
     const char *volatile chunk=NULL;
@@ -921,6 +959,20 @@ static void read_text(lua_State *L,const TextReader *reader) {
     L->handler=&scope;
     switch (setjmp(scope)) {
     case 0: {
+        if (child) {
+            /* A reader can install a custom allocator after the main
+             * closure was reserved with the default allocator. */
+            PrototypeAddress *main=reader->pending ? reader->pending->prototype : NULL;
+            if (!main) break;
+            PrototypeAddress *next=retry_resize(L,NULL,PROTOTYPE_TAG,PROTOTYPE_BYTES);
+            if (!next) {
+                status=LUA_ERRMEM;
+            } else {
+                *next=(PrototypeAddress){NULL,main->next_child};
+                main->next_child=next;
+            }
+            break;
+        }
         size_t len=0;
         const char *next=reader->read(L,reader->ud,&len);
         if (next && len) {
@@ -1265,7 +1317,7 @@ retry_request:
             continue;
         }
         if (status == LX_READ_TEXT) {
-            read_text(L,reader);
+            read_text(L,reader,(int)value);
             continue;
         }
         if (status == LX_SEARCH_PATH) {
@@ -2297,25 +2349,49 @@ int luaL_callmeta(lua_State *L,int i,const char *key) {
     if(luaL_getmetafield(L,i,key)==LUA_TNIL) return 0;
     lua_pushvalue(L,i);lua_call(L,1,1);return 1;
 }
-/* Allocate the parser's closure before requesting another reader block.
- * A complete 5.5.1 header (40 bytes) and its upvalue count form a valid
- * but necessarily incomplete prefix. Use the codec's probe to check that
- * prefix, so a malformed header cannot turn into an allocation error. */
-static FunctionAddress *parser_closure(lua_State *L,const char *source,size_t size,
-                                       const char *mode) {
+/* Allocate the main closure and prototype before refilling the reader.
+ * A valid 5.5.1 binary header and its upvalue count are sufficient
+ * to reach these allocations before reading the prototype body. */
+static void reserve_parser_closure(lua_State *L,const char *source,size_t size,
+                                   const char *mode,ObjectAddress *anchor,
+                                   FunctionAddress *volatile *pending) {
     enum { HEADER_BYTES=40 };
+    if (*pending) return;
     size_t slots=1;
     if (size && source[0]==LUA_SIGNATURE[0]) {
         if (size<=HEADER_BYTES || (mode && !strpbrk(mode,"bB")) ||
-            !request(L,"binarymore",0,0,source,HEADER_BYTES+1)) return NULL;
+            !request(L,"binarymore",0,0,source,HEADER_BYTES+1)) return;
         slots=(unsigned char)source[HEADER_BYTES];
-    } else if (mode && !strchr(mode,'t')) return NULL;
+    } else if (mode && !strchr(mode,'t')) return;
     size_t bytes=closure_extent(slots,0);
     FunctionAddress *fn=retry_resize(L,NULL,LUA_TFUNCTION,bytes);
     if (!fn) client_oom(L);
     fn->bytes=bytes;
     fn->prototype=NULL;
-    return fn;
+    *pending=fn;
+    if (shared(L)->alloc!=luaL_alloc) {
+        /* Anchoring the main closure inserts the first hash node before
+         * the prototype allocation. The parser table owns that storage. */
+        if (!anchor->capacity[0].data) {
+            void *node=retry_resize(L,NULL,0,ANCHOR_NODE_BYTES);
+            if (!node) client_oom(L);
+            anchor->capacity[0]=(Capacity){node,ANCHOR_NODE_BYTES};
+        }
+        fn->prototype=retry_resize(L,NULL,PROTOTYPE_TAG,PROTOTYPE_BYTES);
+        if (!fn->prototype) client_oom(L);
+        *fn->prototype=(PrototypeAddress){0};
+    }
+}
+
+/* The undumper saves each new string under its numeric index in the
+ * anchor table. Reserve the first split array before refilling input. */
+static void reserve_binary_anchor_array(lua_State *L,const char *source,size_t size,
+                                        int fixed,ObjectAddress *anchor) {
+    if (shared(L)->alloc==luaL_alloc || anchor->capacity[1].data ||
+        !request(L,"binarystring",fixed,0,source,size)) return;
+    void *array=retry_resize(L,NULL,0,ANCHOR_ARRAY_BYTES);
+    if (!array) client_oom(L);
+    anchor->capacity[1]=(Capacity){array,ANCHOR_ARRAY_BYTES};
 }
 
 /* Both buffer and reader loads protect the complete parse, including
@@ -2330,7 +2406,9 @@ static int protected_load(lua_State *L,lua_Reader read_fn,void *ud,
     L->reading=1;
     jmp_buf scope;
     jmp_buf *previous=L->handler;
+    enum { LEXER_BUFFER_BYTES=32 };
     char *volatile bytes=NULL;
+    void *volatile lexer_buffer=NULL;
     FixedInput *volatile parts=NULL;
     FunctionAddress *volatile pending=NULL;
     volatile size_t capacity=0;
@@ -2345,7 +2423,7 @@ static int protected_load(lua_State *L,lua_Reader read_fn,void *ud,
         int fixed=0, text=0;
         /* Lua publishes a parser anchor before entering the first reader.
          * Its table allocation can fail even for a contiguous input. */
-        identity(L,R("parseranchor",0,0),LUA_TTABLE);
+        ObjectAddress *anchor=(ObjectAddress *)identity(L,R("parseranchor",0,0),LUA_TTABLE);
         const char *source=read_fn ? NULL : input;
         while (read_fn) {
             size_t len=0;
@@ -2390,7 +2468,9 @@ static int protected_load(lua_State *L,lua_Reader read_fn,void *ud,
             memcpy(bytes+size,chunk,len);
             size+=len;
             source=bytes;
-            if (!pending) pending=parser_closure(L,source,size,mode);
+            reserve_parser_closure(L,source,size,mode,anchor,&pending);
+            if (pending && (fixed || size>=threshold))
+                reserve_binary_anchor_array(L,source,size,fixed,anchor);
             if (fixed) {
                 if (!request(L,"fixedmore",0,0,source,size)) break;
             } else if (source[0]==LUA_SIGNATURE[0] && size>=threshold) {
@@ -2401,13 +2481,20 @@ static int protected_load(lua_State *L,lua_Reader read_fn,void *ud,
         /* A name length of -1 reuses the
          * source (luaL_loadstring). A mode length of -1 denotes NULL. */
         size_t len=read_fn ? size : input_len;
-        if (!pending) pending=parser_closure(L,source,len,mode);
-        /* The text parser creates the main prototype after its closure
-         * and before the lexer asks for another block. */
+        reserve_parser_closure(L,source,len,mode,anchor,&pending);
+        if (!read_fn && pending && len && source[0]==LUA_SIGNATURE[0]) {
+            reserve_binary_anchor_array(L,source,len,mode && strchr(mode,'B'),anchor);
+        }
         if (pending && (!len || source[0]!=LUA_SIGNATURE[0]) &&
             shared(L)->alloc!=luaL_alloc) {
-            pending->prototype=retry_resize(L,NULL,PROTOTYPE_TAG,PROTOTYPE_BYTES);
-            if (!pending->prototype) client_oom(L);
+            lexer_buffer=retry_resize(L,NULL,0,LEXER_BUFFER_BYTES);
+            if (!lexer_buffer) client_oom(L);
+            /* VARARGPREP grows code to four instructions before the
+             * lexer reads the first token. The prototype owns the block. */
+            if (pending->prototype) {
+                pending->prototype->initial_code=retry_resize(L,NULL,0,INITIAL_CODE_BYTES);
+                if (!pending->prototype->initial_code) client_oom(L);
+            }
         }
         const char *label=name ? name : "?";
         int64_t namesize=(int64_t)strlen(label);
@@ -2417,7 +2504,7 @@ static int protected_load(lua_State *L,lua_Reader read_fn,void *ud,
             label=NULL;
         }
         FixedInput contiguous={NULL,source,0,len};
-        TextReader reader={read_fn,ud};
+        TextReader reader={read_fn,ud,pending};
         int64_t result=exchange_scope(L,text ? "loadreader" : "loadbuffer",namesize,modesize,
                                       source,len,label,mode,read_fn ? parts : &contiguous,
                                       NULL,NULL,text ? &reader : NULL);
@@ -2438,6 +2525,7 @@ static int protected_load(lua_State *L,lua_Reader read_fn,void *ud,
     }
     L->handler=previous;
     L->reading=reading;
+    if (lexer_buffer) client_resize(L,lexer_buffer,LEXER_BUFFER_BYTES,0);
     if (pending) release_function(L,pending);
     while (parts) {
         FixedInput *part=parts;

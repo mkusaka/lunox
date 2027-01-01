@@ -81,10 +81,25 @@ and binary forms of every row must match the reference in status, visible
 slots, finalizer order, the refused request and three later collections.
 Two differences remain, and the script normalizes only those.
 
-* The C text loader reserves the main prototype after its closure and
-  before requesting more input. The comparison refuses that allocation
-  and retries the load. Other prototype, instruction and scanner storage
-  still lives in Rust without equivalent client allocator requests.
+* C and guest loaders reserve the main prototype after its closure
+  and before requesting more input, for source and binary chunks. The comparison refuses that allocation
+  and retries the load. C text loads also reserve the initial 32-byte lexer
+  buffer before the next reader call and release it at the protected load
+  boundary. The main text prototype reserves its initial 16-byte
+  instruction vector before the next reader call. Guest text loads also
+  reserve the first scanner-anchor rehash before refilling the reader.
+  Lexer growth, guest
+  lexer and instruction buffers, instruction-vector resizing, child
+  prototype storage and other scanner allocations remain open.
+  Streamed C text loads also reserve each child prototype header on entry
+  to its body, before parsing the parameter list. The main closure owns
+  these reservations. Independent child prototype lifetimes, other load
+  paths for child prototypes, child arrays and other scanner allocations
+  remain open.
+  Ordinary and fixed C binary loaders reserve the anchor array for the
+  first saved string before requesting more input. The comparison
+  checks allocator refusal and retry for streamed and contiguous
+  buffers.
   The `load-reader` and `api-reader` rows compare the distinct outcomes
   instead of request positions.
 * `lua_gettop` in a C call hook on a Lua function counts its registers in
@@ -310,12 +325,12 @@ and control flow through callbacks.
   replace in the caller. The comparison refuses growth before the
   initial hook or between hooks for fixed, hidden-vararg, named-vararg
   and tail calls. The call returns `LUA_ERRMEM`, and a retry enters the
-  hooks in order. In a 320-case comparison across arities and caller
-  prefixes, the status, hook events and visible tops matched. The
-  refused allocation size differed in 14 cases with many hidden
-  arguments. Lua requested 1040 bytes while preparing the frame.
-  Lunox requested 1056–1136 bytes while preparing the hook. A
-  720-byte limit makes both return `LUA_ERRMEM` before the hook.
+  hooks in order. Hidden argument preparation checks stack space
+  before the hook reserves its own room. With 16 arguments and seven
+  caller slots, the comparison refuses the 1040-byte request before
+  either library can enter the hook. A 320-case comparison across
+  arities and caller prefixes matches the refused allocation sizes,
+  statuses, hook events and visible tops.
   `c-host/loader_matrix.lua` runs the same client on both libraries for
   every combination of Lua, C and alternating loaders at depths 1, 2, 3
   and 16, five kinds of failure, protection at the inner loader, at the
