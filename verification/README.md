@@ -1200,8 +1200,14 @@ Existing partial evidence in [dispatch.rs](dispatch.rs):
   handler or a slow insert (a slow-insert mutation fails, 272/1). Key
   normalization, negative-cache reads/updates and actual writes are
   VM adapters (`assignment-setters.lua`, `chain-capacity.lua`,
-  `lowering-index.lua`). `unary_post` still starts from a selected-operation
-  answer.
+  `lowering-index.lua`).
+- `unary_post` executes `unary_fallback` and `register_unary`. NOT selects
+  the truth result directly; UNM, BNOT and LEN either finish a primitive,
+  select a duplicated-operand metamethod call, or report a missing or
+  rejected method at the original register. Wrong event selection and
+  bypassing the admission check fail Verus. Primitive evaluation, raw
+  fields, and diagnostic construction are tested adapters
+  (`unary-metamethod-errors.lua`, `ltm-coverage.lua`).
 - **E** is `register_follow`: it joins the indicated local contract to
   the runtime's `follow`. An `Err(e)` becomes `Follow::Raise(e)` without
   another token or a native level change. E also applies to the named
@@ -1286,10 +1292,10 @@ Existing partial evidence in [dispatch.rs](dispatch.rs):
 | 46 MMBIN | | H | `helper_selected` | arithmetic answers; register helper |
 | 47 MMBINI | | H | `helper_selected` | arithmetic answers; immediate helper |
 | 48 MMBINK | | H | `helper_selected` | arithmetic answers; constant helper |
-| 49 UNM | `register_step` | R | | unary answer, blame |
-| 50 BNOT | `register_step` | R | | unary answer, blame |
-| 51 NOT | `register_step` | — | — | unary answer currently modeled |
-| 52 LEN | `register_step` | R | | unary answer, blame |
+| 49 UNM | `register_step` | R | `unary_post` + E | primitive result, metatable fields, callable check, blame |
+| 50 BNOT | `register_step` | R | `unary_post` + E | integer classification, primitive result, metatable fields, callable check, blame |
+| 51 NOT | `register_step` | — | — | — |
+| 52 LEN | `register_step` | R | `unary_post` + E | primitive result, metatable fields, callable check, blame |
 | 53 CONCAT | `register_step` (open window) | K | `concat_post` | binary answers, primitive run, text charge, blame |
 | 54 CLOSE | `register_step`, `normal_close_step` | D | `close_request` + `closer_follow` | Cells, ScopeSlot, Closing, closer answers |
 | 55 TBC | `register_step` | — | `step_post` + E | ScopeSlot, close registration answer |

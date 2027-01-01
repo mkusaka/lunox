@@ -7831,26 +7831,14 @@ def check_register_fragment():
     }
 }"""
     prepare_unary = """    pub(crate) fn prepare_unary(&self, op: &str, value: Value) -> Result<Operation> {
-        if matches!(
-            (op, &value),
-            ("#", Value::Bytes(_)) | ("-", Value::Int(_) | Value::Float(_))
-        ) || (op == "~" && integer_operand(&value))
-        {
-            return unary(op, value).map(Operation::Ready);
-        }
-        let event = match op {
-            "#" => "__len",
-            "-" => "__unm",
-            "~" => "__bnot",
-            _ => return unary(op, value).map(Operation::Ready),
-        };
-        if let Some(method) = self.metamethod(&value, event) {
-            return Ok(Operation::Call(
-                method,
-                vec![value.clone(), value],
-                &event[2..],
-            ));
-        }
+        unary_fallback(self, op, value)
+    }
+
+    pub(crate) fn unary_primitive(&self, op: &str, value: Value) -> Result<Value> {
+        unary(op, value)
+    }
+
+    pub(crate) fn unary_missing(&self, op: &str, value: Value) -> Result<Value> {
         match (op, value) {
             ("#", Value::Table(id)) => Ok(Value::Int(self.len(id))),
             ("-", Value::Bytes(_)) => Err("attempt to perform arithmetic on a string value".into()),
@@ -7862,8 +7850,31 @@ def check_register_fragment():
             }
             (_, v) => unary(op, v),
         }
-        .map(Operation::Ready)
     }"""
+    unary_selection = """pub(crate) fn unary_fallback(vm: &Lua, op: &str, value: Value) -> Result<Operation> {
+    if op == "not" {
+        return Ok(Operation::Ready(Value::Bool(!truth(&value))));
+    }
+    if (op == "#" && matches!(value, Value::Bytes(_)))
+        || (op == "-" && matches!(value, Value::Int(_) | Value::Float(_)))
+        || (op == "~" && integer_operand(&value))
+    {
+        return Ok(Operation::Ready(vm.unary_primitive(op, value)?));
+    }
+    let (field, event) = if op == "#" {
+        ("__len", "len")
+    } else if op == "-" {
+        ("__unm", "unm")
+    } else if op == "~" {
+        ("__bnot", "bnot")
+    } else {
+        return Ok(Operation::Ready(vm.unary_primitive(op, value)?));
+    };
+    match vm.metamethod(&value, field) {
+        Some(method) => Ok(Operation::Call(method, vec![value.clone(), value], event)),
+        None => Ok(Operation::Ready(vm.unary_missing(op, value)?)),
+    }
+}"""
     ready_path = """pub(crate) fn finish(
     vm: &mut Lua,
     r: &mut Frame,
@@ -7889,6 +7900,8 @@ def check_register_fragment():
     validate = (ROOT / "src/validate.rs").read_text(encoding="utf8")
     if (source.count(unary_arm) != 1 or source.count(ready_path) != 1
             or meta.count(prepare_unary) != 1
+            or source.count("crate::kernels::unary_fallback::register_unary(self, op, value)") != 1
+            or (ROOT / "src/kernels/unary_fallback.rs").read_text(encoding="utf8").count(unary_selection) != 1
             or source.count("Destination::Register(reg) => r.write(reg, value),") != 1
             or source.count("self.reg(n)?.replace(v);") != 1
             or source.count("Ok(self.reg(n)?.borrow().clone())") != 1

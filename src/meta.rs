@@ -5,6 +5,7 @@ use super::{
 use crate::kernels::binary_fallback::{BinaryRoute, binary_fallback, binary_route};
 use crate::kernels::index_assign::assign_chain;
 use crate::kernels::index_chain::lookup_chain;
+use crate::kernels::unary_fallback::unary_fallback;
 
 // The native call starts with ordinary argument roots. On the first
 // guest callback, editable debug cells take over the live values.
@@ -162,7 +163,7 @@ impl Operation {
 
 // A numeric metatable can handle a failed bitwise conversion, but it
 // must never intercept a successful primitive numeric instruction.
-fn integer_operand(v: &Value) -> bool {
+pub(crate) fn integer_operand(v: &Value) -> bool {
     match v {
         Value::Int(_) => true,
         Value::Float(n) => crate::stdlib::exact_int(*n).is_some(),
@@ -649,26 +650,14 @@ impl Lua {
     }
 
     pub(crate) fn prepare_unary(&self, op: &str, value: Value) -> Result<Operation> {
-        if matches!(
-            (op, &value),
-            ("#", Value::Bytes(_)) | ("-", Value::Int(_) | Value::Float(_))
-        ) || (op == "~" && integer_operand(&value))
-        {
-            return unary(op, value).map(Operation::Ready);
-        }
-        let event = match op {
-            "#" => "__len",
-            "-" => "__unm",
-            "~" => "__bnot",
-            _ => return unary(op, value).map(Operation::Ready),
-        };
-        if let Some(method) = self.metamethod(&value, event) {
-            return Ok(Operation::Call(
-                method,
-                vec![value.clone(), value],
-                &event[2..],
-            ));
-        }
+        unary_fallback(self, op, value)
+    }
+
+    pub(crate) fn unary_primitive(&self, op: &str, value: Value) -> Result<Value> {
+        unary(op, value)
+    }
+
+    pub(crate) fn unary_missing(&self, op: &str, value: Value) -> Result<Value> {
         match (op, value) {
             ("#", Value::Table(id)) => Ok(Value::Int(self.len(id))),
             ("-", Value::Bytes(_)) => Err("attempt to perform arithmetic on a string value".into()),
@@ -680,7 +669,6 @@ impl Lua {
             }
             (_, v) => unary(op, v),
         }
-        .map(Operation::Ready)
     }
 
     pub(super) fn binary_op(&mut self, op: &str, a: Value, b: Value) -> Result<Value> {

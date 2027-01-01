@@ -23,7 +23,7 @@
 //! VM, arbitrary answers that leave the frame's registers, pc, top and
 //! spill alone except where said: upvalue, set_upvalue (which may write the value to one
 //! register, the case of a cell shared with this frame),
-//! prepare_register_unary, new_table, new_closure, hidden_argument,
+//! new_table, new_closure, hidden_argument,
 //! start_close, track_local, track_iterator,
 //! expose, hooked, has_metatable, concat_registers (a run it returns
 //! starts inside the window, an assumption of concat_step), charge_text,
@@ -43,6 +43,8 @@
 //! constant-key materialization and error formatting supplied by the VM.
 //! Index writes use assign_chain, with normalized keys, cached handler
 //! replies, capacity, and committing storage effects supplied by the VM.
+//! The unary path uses register_unary, with primitive results, raw method
+//! lookup, and rejection diagnostics supplied by the VM.
 //!
 //! primitive_math, Control::prepare and Control::advance are arbitrary
 //! functions of their arguments.
@@ -95,6 +97,9 @@ use pending_close::{CloseAction, advance_close, commit_return, pending_count};
 #[path = "../src/kernels/finalization.rs"]
 mod finalization;
 use finalization::close_arguments;
+#[path = "../src/kernels/unary_fallback.rs"]
+mod unary_fallback_kernel;
+use unary_fallback_kernel::register_unary;
 #[path = "../src/kernels/return_route.rs"]
 mod return_route;
 use return_route::{FrameKind, ReturnTo, return_to};
@@ -720,7 +725,7 @@ struct Lua {
     alias: Option<usize>,
     log: Ghost<Seq<Ev>>,
     // Answers, arbitrary in the initial state.
-    up: Result<Value>, unit: Result<()>, made: Result<Value>, answer: Option<Result<Operation>>,
+    up: Result<Value>, unit: Result<()>, made: Result<Value>,
     run: Result<Option<(usize,Value)>>, hook_on: bool, yielded: Result<bool>, edited: Vec<Value>,
     // The values that have a metatable, and whether this is a c-host
     // state that can no longer recover (false without the feature).
@@ -742,9 +747,6 @@ spec fn logged(v0: Lua, v1: Lua, e: Ev) -> bool { v1.log@ == v0.log@.push(e) }
 spec fn shared(r0: Frame, r1: Frame, v: Value) -> bool {
     r1 == r0 || framed(r0, r1) && exists |k: int| 0 <= k < r0.regs@.len() && r1.regs@ == #[trigger] r0.regs@.update(k, v)
 }
-spec fn answer(v: Lua) -> Result<Operation> {
-    match v.answer { Some(a) => a, None => Err(raw()) }
-}
 spec fn blamed(b: Blame, e: Error, pc: usize) -> Error { Error { blame: b, cause: e.cause, pc } }
 
 impl Lua {
@@ -752,12 +754,6 @@ impl Lua {
         ensures *final(self) == (Lua { log: final(self).log, ..*old(self) }), logged(*old(self), *final(self), e@),
     {
         self.log = Ghost(self.log@.push(e@));
-    }
-    fn take(&mut self, e: Ghost<Ev>) -> (out: Result<Operation>)
-        ensures out == answer(*old(self)), logged(*old(self), *final(self), e@),
-    {
-        self.record(e);
-        match self.answer.take() { Some(a) => a, None => fail() }
     }
     fn upvalue(&mut self, r: &Frame, index: usize) -> (out: Result<Value>)
         ensures out == old(self).up, logged(*old(self), *final(self), Ev::ReadUp(index)),
@@ -858,8 +854,21 @@ impl Lua {
         ensures out == blamed(Blame::AssignmentLimit, raw(), 0),
     { Error { blame: Blame::AssignmentLimit, cause: 0, pc: 0 } }
     fn prepare_register_unary(&mut self, op: &'static str, value: Value) -> (out: Result<Operation>)
-        ensures out == answer(*old(self)), logged(*old(self), *final(self), Ev::Unary(op, value)),
-    { self.take(Ghost(Ev::Unary(op, value))) }
+        ensures unary_admitted(binary_answers(*old(self)), op, value, out),
+            logged(*old(self), *final(self), Ev::Unary(op, value)),
+    {
+        self.record(Ghost(Ev::Unary(op, value)));
+        register_unary(self, op, value)
+    }
+    fn unary_primitive(&self, op: &str, value: Value) -> (out: Result<Value>)
+        ensures out == self.made,
+    { self.made }
+    fn unary_missing(&self, op: &str, value: Value) -> (out: Result<Value>)
+        ensures out == self.miss,
+    { self.miss }
+    fn unary_rejected(&mut self, err: Error, event: &'static str) -> (out: Error)
+        ensures *final(self) == *old(self), out == blamed(Blame::Metamethod(event), err, err.pc),
+    { Error { blame: Blame::Metamethod(event), ..err } }
     fn prepare_binary(&mut self, op: &'static str, a: Value, b: Value) -> (out: Result<Operation>)
         ensures prepared_binary(binary_answers(*old(self)), op, a, b, out), logged(*old(self), *final(self), Ev::Binary(op, a, b)),
     {
@@ -1446,6 +1455,9 @@ fn primitive_math(n: Opcode, l: &Value, r: &Value) -> (out: Option<Value>) ensur
 // others numbers. No coercion from strings.
 spec fn numeric(v: Value) -> bool { v is Int || v is Float }
 spec fn integral(v: Value) -> bool { match v { Value::Int(_) => true, Value::Float(f) => f.exact, _ => false } }
+fn integer_operand(v: &Value) -> (out: bool) ensures out == integral(*v) {
+    match *v { Value::Int(_) => true, Value::Float(f) => f.exact, _ => false }
+}
 spec fn bitwise(op: &str) -> bool {
     op@ == "&"@ || op@ == "|"@ || op@ == "~"@ || op@ == "<<"@ || op@ == ">>"@
 }
@@ -1682,6 +1694,33 @@ spec fn write_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, name: Opcode, ins: In
     }
 }
 
+spec fn unary_selected(a: BinaryAnswers, op: &str, v: Value, out: Result<Operation>) -> bool {
+    if op@ == "not"@ { ready_result(Ok(Value::Bool(!truthy(v))), out) }
+    else if (op@ == "#"@ && v is Bytes) || (op@ == "-"@ && numeric(v)) || (op@ == "~"@ && integral(v)) {
+        ready_result(a.made, out)
+    } else {
+        let candidate = if op@ == "#"@ { Some(("__len", "len")) }
+            else if op@ == "-"@ { Some(("__unm", "unm")) }
+            else if op@ == "~"@ { Some(("__bnot", "bnot")) } else { None };
+        match candidate {
+            Some((field, label)) => match probe(a.methods, v, field) {
+                None => ready_result(a.miss, out),
+                Some(f) => out matches Ok(Operation::Call(callee, args, event))
+                    && callee == f && args@ == seq![v, v] && event == label,
+            },
+            None => ready_result(a.made, out),
+        }
+    }
+}
+
+spec fn unary_admitted(a: BinaryAnswers, op: &str, v: Value, out: Result<Operation>) -> bool {
+    exists |choice: Result<Operation>| #[trigger] unary_selected(a, op, v, choice)
+        && out == match (choice, a.unit) {
+            (Ok(Operation::Call(_, _, event)), Err(e)) => Err::<Operation, Error>(blamed(Blame::Metamethod(event), e, e.pc)),
+            _ => choice,
+        }
+}
+
 spec fn unary_name(n: Opcode) -> &'static str {
     match n { Opcode::Unm => "-", Opcode::Bnot => "~", Opcode::Not => "not", _ => "#" }
 }
@@ -1689,8 +1728,11 @@ spec fn unary_name(n: Opcode) -> &'static str {
 spec fn unary_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, name: Opcode, ins: Instruction,
                    out: Result<Option<Step>>) -> bool {
     if ins.rb < r0.regs.len() {
-        selected(v0.log@.push(Ev::Unary(unary_name(name), r0.regs@[ins.rb as int])), answer(v0),
-                 v1, r0, r1, Destination::Register(ins.ra), None, Some(Blame::Register(ins.rb)), out)
+        let op = unary_name(name);
+        let v = r0.regs@[ins.rb as int];
+        exists |ans: Result<Operation>| #[trigger] unary_admitted(binary_answers(v0), op, v, ans)
+            && selected(v0.log@.push(Ev::Unary(op, v)), ans, v1, r0, r1,
+                       Destination::Register(ins.ra), None, Some(Blame::Register(ins.rb)), out)
     } else {
         upfront(r0, r1, v1, out)
     }
