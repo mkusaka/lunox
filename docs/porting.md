@@ -191,32 +191,7 @@ status 1, where `lua.c` ends by SIGPIPE. The binary from
 last flush of standard output fails, which `lua.c` ignores.
 The standalone Rust `lexer::lex` API rejects unrecognized bytes directly.
 
-An oversized numeric `for` reports a generic bytecode index error instead
-of the parser span diagnostic. Reproduction for the lowering lane:
-
-```lua
-local _, message = load("local x=0; for i=1,1 do " .. ("x=x+1;"):rep(65536) .. " end", "=loop")
-print(message)
-```
-
-Lua prints `loop:1: control structure too long near 'end'`; Lunox prints
-`bytecode index out of range`. `numeric_loop` in `src/kernels/statement.rs`
-propagates the failed 17-bit encoding without the parser location.
-
-Two diagnostic differences to reproduce in the lowering lane:
-
-- `debug.getinfo(assert(load("return function(a, ...)\n\nreturn a end")), "L").activelines[1]`
-  is nil in Lua and true in Lunox. Both have line 3; `luac -l` shows
-  `CLOSURE` at line 3 in Lua and line 1 in Lunox.
-- `print(pcall(assert(load("local q = ''; return (false or q)()", "=name"))))`
-  reports `name:1: attempt to call a string value` in both, but only
-  Lua appends ` (local 'q')`. Lua folds the left operand away, leaving
-  an unconditional `MOVE` from `q`. Lunox emits a `TEST` and jump past
-  that move, so symbolic lookup cannot attribute the conditional write.
-
-When a Lua comparator fails with a runtime error inside `table.sort`, the
-traceback seen by an `xpcall` handler has one extra entry without a line
-number. `luaL_dofile` on an absolute path reports errors with the file name
+`luaL_dofile` on an absolute path reports errors with the file name
 only, where Lua keeps the path as given.
 
 ## Reproduction and triage
@@ -492,18 +467,11 @@ The API covers the commands used by these programs. Other upstream files
 can request additional debug commands. The interpreter does not export
 C symbols or give guest programs raw pointers.
 
-When comparing limits, account for VM-specific frame sizes.
-`local function f(n) if n > 0 then f(n - 1) end end; f(8000); print(42)`
-prints `42` in Lua but fails with `coroutine stack overflow` in Lunox's
-heap dispatcher (`FRAME_LIMIT = 4096`); reported to the coroutine lane.
-Lua also charges both argument ranges in
-`(function(...) print(select('#', ...)) end)(table.unpack({}, 1, 520000))`:
-Lua raises `stack overflow`, while Lunox prints `520000`.
-A second oversized expansion in the error handler differs as well:
+An oversized expansion in the error handler can still differ if
+Lua shrinks the reserve during automatic collection:
 
 ```lua
 local f = assert(load("return function(...a) a.n=1000001; return ... end", "=stack"))()
-collectgarbage("stop")
 print(xpcall(f, f))
 ```
 
@@ -527,11 +495,8 @@ retained batch of 2,048 new tables, the reference reports both false and
 true on consecutive steps. Matching the signal needs Lua's promotion
 and minor-to-major phase accounting, not a different sweep-queue test.
 
-`table.unpack` checks result space before reading elements. With
-explicit indices, both evaluate the sequence length first, including
-errors and mutations from `__len`. For an eligible optimized integer
-loop, interrupt checks can be up to 1,024 iterations apart. Budgeting
-or an active hook disables batching.
+For an eligible optimized integer loop, interrupt checks can be up to
+1,024 iterations apart. Budgeting or an active hook disables batching.
 
 The Lua 5.5.1 test library has a discrepancy in `ltests.c`. On failure,
 `coresume` leaves the thread argument on the caller's stack. As a result,
