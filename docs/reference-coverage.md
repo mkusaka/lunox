@@ -94,6 +94,7 @@ union of the baseline and the separately profiled fixture comparisons.
 | `lundump.c` | 196/219 → 203/219 | 76/115 → 99/115 | C-only fixed buffers and allocation/color invariants | None |
 | `ldump.c` | 130/130 → 130/130 | 41/42 → 41/42 | Nonzero C writer status | None |
 | `lobject.c` | 225/259 → 234/259 | 147/193 → 167/193 | C API, locale, assertion, allocation and size limits | Existing local `strtod` differences confirmed |
+| `ltable.c` | 453/470 → 466/470 | 294/314 → 307/314 | Table size limits, allocation failure and resize invariant | None |
 
 `llex-coverage.lua` compares the EOF errors inside `load` in both source
 and binary runs. `load('return "' .. string.char(92), '=lexer')` reported
@@ -199,6 +200,21 @@ standalone call to this container's C `strtod`: it returns bits 0 and
 `0x8000000000000`, respectively; Lunox's exact conversion returns 1 and
 `0x8000000000001`. The reference delegates hexadecimal input to `strtod`
 in this build. This is not a newly found Lunox rounding defect.
+
+`ltable-coverage.lua` compares light userdata keys, sparse-array shrink,
+external and long string updates, and duplicate source-line hash writes.
+The sparse length test follows the reference's selected hash probes to the
+integer limit while asserting the specified border property in both VMs;
+there is no mandated single length for a table with holes. The remainder:
+
+- 455, 495, 611–612, 720–721: maximum array/hash sizes, including
+  overflow of the unsigned power-of-two search. These need arrays or
+  hash parts beyond the test budget on this 64-bit build.
+- 569: `resizearray` enters the erasing arm with `oldasize != newasize`
+  and `newasize == 0`; the inlined `concretesize(oldasize)` cannot return
+  zero there.
+- 577, 733–735: allocation refusal and hash rollback after a failed
+  array allocation.
 
 ## Full baseline
 
