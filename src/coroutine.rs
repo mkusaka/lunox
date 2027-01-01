@@ -1945,7 +1945,7 @@ impl Lua {
         let mut traced = Vec::new();
         let result = self.resume_traced(stack, action, outer, false, &mut traced, false);
         self.debug_state.guards = guards;
-        self.native_depth = outer;
+        exchange(&mut self.native_depth, outer);
         if result.is_ok() || !self.unrecoverable() {
             for _ in traced {
                 self.debug_state.pop();

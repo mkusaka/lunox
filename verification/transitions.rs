@@ -1097,19 +1097,22 @@ proof fn zero_sum(f: Seq<nat>)
     }
 }
 
-// Yield and resume, or the end of a run. The frames stay as they are.
+// Rebase at recovery or run exit. A returned closer can have left the
+// activation stack before its level leaves the native counter.
 fn resume_here(stack: &mut Stack, depth: &mut usize, floor: usize, Ghost(sync): Ghost<int>,
-    Ghost(g): Ghost<Log>, Ghost(coroutine): Ghost<bool>) -> (out: Ghost<Log>)
-    requires good(*old(depth) as int, floor as int, sync, old(stack)@, g, coroutine),
+    Ghost(g): Ghost<Log>, Ghost(coroutine): Ghost<bool>, Ghost(retired): Ghost<nat>, clear: bool) -> (out: Ghost<Log>)
+    requires good(*old(depth) as int - retired, floor as int, sync, old(stack)@, g, coroutine),
     ensures good(*final(depth) as int, floor as int, sync, final(stack)@, out@, coroutine),
         *final(depth) == floor, out@ == resumed(g), final(stack)@.len() == old(stack)@.len(),
+        !clear ==> final(stack)@ == old(stack)@,
         forall|i: int| 0 <= i < old(stack)@.len() ==> match old(stack)@[i] {
             Activation::Pairs(_) => #[trigger] final(stack)@[i] is Pairs,
             a => final(stack)@[i] == a,
         },
 {
     let ghost s = stack@;
-    rebase_pairs(stack, depth, floor);
+    if clear { rebase_pairs(stack, depth, floor); }
+    else { exchange(depth, floor); }
     let ghost h = resumed(g);
     proof {
         let t = stack@;
@@ -1143,7 +1146,7 @@ fn yield_again(stack: &mut Stack, depth: &mut usize, floor: usize, values: Value
     let (mut state, _) = publish(parked, Ok((values, true)));
     let (mut restored, _) = begin_resume(&mut state, Vec::new()).unwrap();
     std::mem::swap(stack, &mut restored);
-    resume_here(stack, depth, floor, Ghost(sync), Ghost(g), Ghost(coroutine))
+    resume_here(stack, depth, floor, Ghost(sync), Ghost(g), Ghost(coroutine), Ghost(0nat), true)
 }
 
 proof fn same_pending(s: Seq<Activation>, t: Seq<Activation>)
@@ -1361,8 +1364,9 @@ proof fn extend_newest(a: Log, b: Log, c: Log, p: Seq<nat>, q: Seq<nat>)
 // Give back what the frames above the catching call took in this run. A
 // coroutine recovers at the resumer's level instead.
 fn settle(stack: &mut Stack, depth: &mut usize, floor: usize, sync: &mut usize, index: usize,
-    coroutine: bool, Ghost(g): Ghost<Log>) -> (out: Ghost<Log>)
-    requires good(*old(depth) as int, floor as int, *old(sync) as int, old(stack)@, g, coroutine),
+    coroutine: bool, Ghost(g): Ghost<Log>, Ghost(retired): Ghost<nat>) -> (out: Ghost<Log>)
+    requires good(*old(depth) as int - retired, floor as int, *old(sync) as int, old(stack)@, g, coroutine),
+        !coroutine ==> retired == 0,
         index < old(stack)@.len(), old(stack)@[index as int] is Protected,
         forall|j: int| index < j < old(stack)@.len() ==> !(#[trigger] old(stack)@[j] is Protected),
     ensures
@@ -1382,7 +1386,7 @@ fn settle(stack: &mut Stack, depth: &mut usize, floor: usize, sync: &mut usize, 
     let ghost whole = stack@;
     let ghost i = index as int;
     if coroutine {
-        let h = resume_here(stack, depth, floor, Ghost(*sync as int), Ghost(g), Ghost(coroutine));
+        let h = resume_here(stack, depth, floor, Ghost(*sync as int), Ghost(g), Ghost(coroutine), Ghost(retired), true);
         proof {
             zero_sum(h@.fresh.take(i));
             assert forall|j: int| 0 <= j < stack@.len() implies registered(#[trigger] stack@[j]) == registered(whole[j]) by {
@@ -1617,8 +1621,9 @@ proof fn drawn_more(a: Log, b: Log, c: Log, p: Seq<nat>, q: Seq<nat>)
 // An error leaves the run: to the innermost protected call, to a close
 // method on the way there, or out of the run when nothing catches it.
 fn raise(stack: &mut Stack, depth: &mut usize, floor: usize, sync: &mut usize, method: Option<Value>,
-    error: Value, message: String, coroutine: bool, Ghost(g): Ghost<Log>) -> (out: Ghost<Log>)
-    requires good(*old(depth) as int, floor as int, *old(sync) as int, old(stack)@, g, coroutine),
+    error: Value, message: String, coroutine: bool, Ghost(g): Ghost<Log>, Ghost(retired): Ghost<nat>) -> (out: Ghost<Log>)
+    requires good(*old(depth) as int - retired, floor as int, *old(sync) as int, old(stack)@, g, coroutine),
+        !coroutine ==> retired == 0,
         old(stack)@.len() < usize::MAX, floor < usize::MAX, *old(depth) < usize::MAX,
     ensures
         good(*final(depth) as int, floor as int, *final(sync) as int, final(stack)@, out@, coroutine),
@@ -1638,7 +1643,7 @@ fn raise(stack: &mut Stack, depth: &mut usize, floor: usize, sync: &mut usize, m
                 &&& *final(depth) == floor
                         + if !coroutine && g.began[index as int].1 == g.run { g.began[index as int].0 } else { 0 }
             },
-            None => *final(depth) == floor,
+            None => *final(depth) == floor && (!coroutine ==> final(stack)@ == old(stack)@),
         },
 {
     let ghost whole = stack@;
@@ -1649,11 +1654,13 @@ fn raise(stack: &mut Stack, depth: &mut usize, floor: usize, sync: &mut usize, m
         same_catcher(whole, whole.len());
     }
     let Some((index, base)) = catching_boundary(stack, false) else {
-        return resume_here(stack, depth, floor, Ghost(*sync as int), Ghost(g), Ghost(coroutine));
+        // run_thread passes the error out untouched. The enclosing run's
+        // exit restores its depth; only leave_resume clears pair flags.
+        return resume_here(stack, depth, floor, Ghost(*sync as int), Ghost(g), Ghost(coroutine), Ghost(retired), coroutine);
     };
     let ghost i = index as int;
     assert(whole[i] is Protected);
-    let Ghost(k) = settle(stack, depth, floor, sync, index, coroutine, Ghost(g));
+    let Ghost(k) = settle(stack, depth, floor, sync, index, coroutine, Ghost(g), Ghost(retired));
     let ghost settled = stack@;
     assert(k.ran.take(k.ran.len() as int) =~= k.ran);
     proof { assert(settled[i] is Protected); }
@@ -1746,28 +1753,6 @@ proof fn level_good(depth: int, new_depth: int, floor: int, sync: int, s: Seq<Ac
         assert(h.fresh.take(i) =~= g.fresh.take(i));
         assert(h.fresh.take(i + 1) =~= g.fresh.take(i + 1));
     }
-}
-
-// A metamethod or iterator call from the Lua frame on top.
-fn move_call(stack: &mut Stack, depth: &mut usize, floor: usize, Ghost(sync): Ghost<int>,
-    Ghost(g): Ghost<Log>, Ghost(coroutine): Ghost<bool>) -> (out: Ghost<Log>)
-    requires good(*old(depth) as int, floor as int, sync, old(stack)@, g, coroutine),
-        old(stack)@.len() > 0, old(stack)@.last() is Lua, !old(stack)@.last()->Lua_0.native_dispatch,
-        *old(depth) < usize::MAX,
-    ensures out@.made == g.made, good(*final(depth) as int, floor as int, sync, final(stack)@, out@, coroutine),
-        *final(depth) == *old(depth) + 1,
-        final(stack)@.len() == old(stack)@.len(), final(stack)@.drop_last() == old(stack)@.drop_last(),
-        final(stack)@.last() is Lua, final(stack)@.last()->Lua_0.native_dispatch,
-{
-    let ghost s = stack@;
-    let Some(Activation::Lua(frame)) = stack.last_mut() else { return Ghost(g); };
-    charge_call(depth, &mut frame.native_dispatch);
-    proof {
-        assert(g.fresh[s.len() - 1] <= room(s[s.len() - 1], s.len() - 1, coroutine));
-        assert(stack@.drop_last() =~= s.drop_last());
-        level_good(*old(depth) as int, *depth as int, floor as int, sync, s, stack@, g, coroutine, 1);
-    }
-    Ghost(Log { fresh: g.fresh.update(s.len() - 1, 1), ..g })
 }
 
 // Its callee returned. A charge from before a resume finds the floor.
@@ -2045,27 +2030,18 @@ fn move_closer_returns(stack: &mut Stack, depth: &mut usize, floor: usize, sync:
     ensures out@.made == g.made,
         good(*final(depth) as int, floor as int, *final(sync) as int, final(stack)@, out@, coroutine),
 {
-    let mut h = Ghost(g);
-    // A coroutine's catch assigns the floor, whatever the method's frame held.
-    if coroutine {
-        h = resume_here(stack, depth, floor, Ghost(*sync as int), h, Ghost(coroutine));
-    }
     let ghost s = stack@;
-    let ghost k = h@;
+    let ghost retired = g.fresh.last();
     proof {
         let top = s.len() - 1;
-        assert(s.last() is Closing);
-        assert(k.fresh[top] <= room(s[top], top, coroutine));
-        pop_good(*depth as int, floor as int, *sync as int, s, k, coroutine);
+        assert(g.fresh[top] <= room(s[top], top, coroutine));
+        pop_good(*depth as int, floor as int, *sync as int, s, g, coroutine);
     }
     let mut pending_error = None;
     let mut resumed_error = false;
-    let Some(message) = resume_closer(stack, &mut pending_error, &mut resumed_error) else { return h; };
-    let Some(error) = pending_error else { return h; };
-    proof {
-        if coroutine { zero_sum(k.fresh); assert(k.fresh.last() == 0); }
-    }
-    raise(stack, depth, floor, sync, method, error, message, coroutine, Ghost(exited(k)))
+    let Some(message) = resume_closer(stack, &mut pending_error, &mut resumed_error) else { return Ghost(g); };
+    let Some(error) = pending_error else { return Ghost(g); };
+    raise(stack, depth, floor, sync, method, error, message, coroutine, Ghost(exited(g)), Ghost(retired))
 }
 
 pub(crate) trait ResetClosing: Sized {
@@ -2157,7 +2133,7 @@ fn move_reset(stack: &mut Stack, depth: &mut usize, floor: usize, Ghost(sync): G
 {
     let found = catching_boundary(stack, true);
     assert(found is None);
-    let Ghost(h) = resume_here(stack, depth, floor, Ghost(sync), Ghost(g), Ghost(coroutine));
+    let Ghost(h) = resume_here(stack, depth, floor, Ghost(sync), Ghost(g), Ghost(coroutine), Ghost(0nat), true);
     assert(h.ran.take(g.ran.len() as int) =~= g.ran);
     let mut effects = ResetTrace { context: Ghost((floor, sync, coroutine, g)), log: Ghost(h) };
     let (_outcome, _interrupted) = reset_frames(stack, &mut effects, Ok(()), None);
@@ -2176,7 +2152,7 @@ fn move_parked(stack: &mut Stack, depth: &mut usize, floor: usize, Ghost(sync): 
     ensures out@.made == g.made, good(*final(depth) as int, floor as int, sync, final(stack)@, out@, coroutine),
         *final(depth) == floor, final(stack)@.len() == old(stack)@.len() + 1,
 {
-    let h = resume_here(stack, depth, floor, Ghost(sync), Ghost(g), Ghost(coroutine));
+    let h = resume_here(stack, depth, floor, Ghost(sync), Ghost(g), Ghost(coroutine), Ghost(0nat), true);
     let ghost s = stack@;
     let ghost k = h@;
     proof {
@@ -2230,6 +2206,7 @@ fn follow_step(stack: &mut Stack, depth: &mut usize, floor: usize, sync: &mut us
         old(stack)@.len() < usize::MAX - 1, floor < usize::MAX, *old(depth) < usize::MAX,
         step matches Ok(Step::HookYield) ==> coroutine,
     ensures
+        out@.made == g.made,
         good(*final(depth) as int, floor as int, *final(sync) as int, final(stack)@, out@, coroutine),
         match step {
             // The callee enters. A metamethod or iterator call leaves its
@@ -2277,7 +2254,7 @@ fn follow_step(stack: &mut Stack, depth: &mut usize, floor: usize, sync: &mut us
         Follow::Park(values) => yield_again(stack, depth, floor, values, Ghost(*sync as int), h, Ghost(coroutine)),
         Follow::InvalidCharge => { assert(false); h },
         Follow::Raise(_) | Follow::Overflow(_) => raise(stack, depth, floor, sync, method, Value::Token(error),
-            String::new(), coroutine, h),
+            String::new(), coroutine, h, Ghost(0nat)),
         Follow::Enter(action, _) => {
             assert(action is TailCall);
             let ghost called = stack@;
@@ -2341,7 +2318,7 @@ fn after_return(stack: &mut Stack, depth: &mut usize, floor: usize, sync: &mut u
         ReturnTo::Accept => {
             let h = move_return(stack, depth, floor, Ghost(*sync as int), Ghost(g), Ghost(coroutine));
             if rejected {
-                raise(stack, depth, floor, sync, method, Value::Token(error), String::new(), coroutine, h)
+                raise(stack, depth, floor, sync, method, Value::Token(error), String::new(), coroutine, h, Ghost(0nat))
             } else {
                 h
             }
@@ -2350,11 +2327,11 @@ fn after_return(stack: &mut Stack, depth: &mut usize, floor: usize, sync: &mut u
             move_leave(stack, depth, floor, Ghost(*sync as int), Ghost(g), Ghost(coroutine)),
         ReturnTo::RaiseClose => move_closer_returns(stack, depth, floor, sync, method, coroutine, Ghost(g)),
         ReturnTo::RaiseMissing => raise(stack, depth, floor, sync, method, Value::Token(error),
-            String::new(), coroutine, Ghost(g)),
+            String::new(), coroutine, Ghost(g), Ghost(0nat)),
         ReturnTo::Substitute => {
             move_substitution_call(stack, *depth, floor, sync, true, Ghost(g), Ghost(coroutine));
             if rejected || (repeat && native_call_full(*depth, *sync).is_some()) {
-                raise(stack, depth, floor, sync, method, Value::Token(error), String::new(), coroutine, Ghost(g))
+                raise(stack, depth, floor, sync, method, Value::Token(error), String::new(), coroutine, Ghost(g), Ghost(0nat))
             } else if repeat {
                 move_substitution_call(stack, *depth, floor, sync, false, Ghost(g), Ghost(coroutine));
                 Ghost(g)
@@ -2375,7 +2352,7 @@ fn after_return(stack: &mut Stack, depth: &mut usize, floor: usize, sync: &mut u
             } else {
                 let h = move_leave_with_list(stack, *depth, floor, Ghost(*sync as int), Ghost(g), Ghost(coroutine));
                 if rejected {
-                    raise(stack, depth, floor, sync, method, Value::Token(error), String::new(), coroutine, h)
+                    raise(stack, depth, floor, sync, method, Value::Token(error), String::new(), coroutine, h, Ghost(0nat))
                 } else { h }
             }
         },
@@ -2490,7 +2467,8 @@ fn any_sequence(moves: &Vec<Move>, floor: usize, method: Option<Value>, error: u
                 next = move_protect(&mut stack, &mut depth, floor, Ghost(sync as int), next, Ghost(coroutine));
             },
             Move::Call => if room_left && len > 0 && matches!(&stack[len - 1], Activation::Lua(f) if !f.native_dispatch) {
-                next = move_call(&mut stack, &mut depth, floor, Ghost(sync as int), next, Ghost(coroutine));
+                let step = Step::Call(Value::Token(0), Vec::new(), Some(0));
+                next = follow_step(&mut stack, &mut depth, floor, &mut sync, method, error, Ok(step), next, coroutine);
             },
             Move::Return(rejected) => if room_left {
                 next = after_return(&mut stack, &mut depth, floor, &mut sync, method, error, rejected, false, coroutine, next);
@@ -2519,7 +2497,7 @@ fn any_sequence(moves: &Vec<Move>, floor: usize, method: Option<Value>, error: u
                 next = move_close(&mut stack, depth, floor, Ghost(sync as int), next, Ghost(coroutine));
             },
             Move::Raise => if room_left {
-                next = raise(&mut stack, &mut depth, floor, &mut sync, method, Value::Token(error), String::new(), coroutine, next);
+                next = raise(&mut stack, &mut depth, floor, &mut sync, method, Value::Token(error), String::new(), coroutine, next, Ghost(0nat));
             },
             Move::CloserReturns => if room_left && len > 0 && matches!(&stack[len - 1], Activation::Closing(..)) {
                 next = move_closer_returns(&mut stack, &mut depth, floor, &mut sync, method, coroutine, next);

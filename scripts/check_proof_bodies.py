@@ -4341,9 +4341,8 @@ impl Sweeping for Lua {
         self.debug_state.add_guards(protected_count(stack));
         let mut traced = Vec::new();
         let result = self.resume_traced(stack, action, outer, false, &mut traced, false);
-        self.debug_state.guards = guards;
-        self.native_depth = outer;
-        if result.is_ok() || !self.unrecoverable() {
+        self.debug_state.guards = guards;"""
+        cleanup = """        if result.is_ok() || !self.unrecoverable() {
             for _ in traced {
                 self.debug_state.pop();
             }
@@ -4381,7 +4380,8 @@ impl Sweeping for Lua {
         if (any(rust.count(piece) != 1 for piece in (*exit_states, restore))
                 or not all(rust.index(restore) < rust.index(piece) for piece in exit_states)):
             raise ValueError("review resume restoration before dispatch state publication")
-        if (rust.count(bracket) != 1
+        if (rust.count(bracket) != 1 or rust.count(cleanup) != 1
+                or rust.index(bracket) >= rust.index(cleanup)
                 or rust.count(replay) != 1 or rust.count(resume_frame) != 1
                 or rust.count(restore) != 1
                 or rust.index(resume_frame) >= rust.index(replay)
@@ -7481,7 +7481,6 @@ def check_handler_frames():
         ("coroutine", "heap_marker_named_step"),
         ("coroutine", "heap_overflow_diagnostic"),
         ("coroutine", "heap_marker_repay_recovery"),
-        ("coroutine", "heap_marker_sync_floor"),
         ("coroutine", "heap_hook_entry_guard"),
         ("coroutine", "heap_hook_dofile_entry"),
         ("coroutine", "heap_hook_pairs_entry"),
