@@ -46,9 +46,87 @@ separately profiled source and generated-binary comparisons.
 | File | Lines, before → with fixture | Branch arcs, before → with fixture | Remaining |
 | --- | --- | --- | --- |
 | `lbaselib.c` | 267/278 → 278/278 | 91/109 → 109/109 | None in this graph |
+| `lstrlib.c` | 667/821 → 820/821 | 367/586 → 577/586 | One line and nine arcs, classified below |
 
 `base-coverage.lua` reaches the conversion failures and signed radix paths,
 finalizer GC rejection, loading modes and environments, and the `dofile`
 continuation and syntax error. The different diagnostic when a virtual file
 cannot be opened is recorded in [porting.md](porting.md); the fixture compares
 an actual chunk syntax error, exercising `luaB_dofile`'s failure return.
+
+`string-pack-coverage.lua` reproduces two consequences of the same bound:
+`string.pack` reported Lunox's buffer limit instead of Lua's `result too long`
+argument error, and `string.packsize` could report a later invalid option
+instead of the earlier `format result too large`. For example, use `"b" ..
+string.rep("x", 8) .. "c9223372036854775799"` with `string.pack`, `1` and
+`"a"`: the fixed widths sum to one past `math.maxinteger`, and Lua reports
+argument 2 without allocating the huge field. The shared `pack_field_fits`
+runs before processing each field; Lunox's smaller allocation cap is unchanged.
+The fixture also checks the exact limit and alignment crossing it, without
+allocating those strings.
+
+Remaining `lstrlib.c` counters in this build:
+
+- 146: total length of the input string and separator would have to exceed
+  `MAX_SIZE`; the fixture separately reaches repetition-count overflow.
+- 174–175: slicing at least `INT_MAX + 1` bytes would need a multi-gigabyte
+  input string, outside the test allocation budget.
+- 431: compiler arcs at `tolower` and the switch. Both callers pass an
+  unsigned byte; all explicit character classes and the default are tested.
+- 1133: buffer growth for the opening quote cannot occur: `str_format`
+  has just reserved `MAX_ITEM`. The fixture reaches growth inside the quote
+  and in its closing delimiter instead.
+- 1176: replacing a non-dot radix point requires a locale with that radix;
+  the comparison uses the C locale.
+- 1636 and 1797: unused switch defaults. The option parser supplies only
+  the handled `KOption` values or raises an error.
+
+## Full baseline
+
+The last two columns are unique hits from the upstream basic suite, not
+comparisons. Per-function counts and individual arcs are in the raw reports.
+
+| C file | Compared lines | Compared arcs | Upstream-only lines | Upstream-only arcs |
+| --- | ---: | ---: | ---: | ---: |
+| `lbaselib.c` | 267/278 | 91/109 | 10 | 14 |
+| `lstrlib.c` | 667/821 | 367/586 | 148 | 186 |
+| `ltablib.c` | 175/182 | 96/115 | 4 | 11 |
+| `lmathlib.c` | 136/205 | 39/66 | 69 | 27 |
+| `lutf8lib.c` | 111/129 | 63/120 | 17 | 48 |
+| `loslib.c` | 117/137 | 43/50 | 8 | 1 |
+| `liolib.c` | 104/323 | 25/139 | 205 | 102 |
+| `lcorolib.c` | 94/100 | 31/37 | 1 | 2 |
+| `ldblib.c` | 235/245 | 91/106 | 6 | 6 |
+| `loadlib.c` | 155/216 | 49/82 | 11 | 4 |
+| `lvm.c` | 857/916 | 720/1011 | 50 | 213 |
+| `ldo.c` | 428/459 | 170/210 | 7 | 11 |
+| `ldebug.c` | 372/417 | 243/296 | 36 | 37 |
+| `ltm.c` | 161/162 | 89/97 | 1 | 2 |
+| `lobject.c` | 223/259 | 145/193 | 11 | 19 |
+| `lfunc.c` | 152/159 | 60/69 | 7 | 5 |
+| `ltable.c` | 453/470 | 294/314 | 12 | 6 |
+| `lundump.c` | 196/219 | 76/115 | 2 | 15 |
+| `ldump.c` | 130/130 | 41/42 | 0 | 0 |
+| `lparser.c` | 1064/1070 | 434/468 | 2 | 8 |
+| `lcode.c` | 754/788 | 373/424 | 28 | 23 |
+| `llex.c` | 305/310 | 235/243 | 2 | 5 |
+| `lapi.c` | 573/628 | 277/384 | 15 | 25 |
+| `lauxlib.c` | 465/541 | 189/241 | 18 | 13 |
+| `lgc.c` | 704/719 | 447/512 | 3 | 14 |
+| `linit.c` | 8/11 | 3/6 | 0 | 0 |
+| `lmem.c` | 39/53 | 10/22 | 0 | 0 |
+| `lopcodes.c` | 7/7 | 6/7 | 0 | 0 |
+| `lstate.c` | 218/222 | 38/50 | 0 | 0 |
+| `lstring.c` | 146/161 | 71/88 | 3 | 1 |
+| `lua.c` | 275/284 | 140/160 | 0 | 0 |
+| `luac.c` | 50/255 | 36/318 | 0 | 0 |
+| `lzio.c` | 28/35 | 12/16 | 0 | 0 |
+
+The baseline passed 276/276 source cases, 276/276 generated cases, 15/15
+bytecode cases, 21/21 entry cases, 63/63 CLI cases, all API policies, 6/6
+hook probes and all three opcode probes. Both basic suites passed independently
+and compile inventory cross-loaded 34/34 files. On this amd64 container the
+property runner reported two distinct hex rounding disagreements, at
+`0x1.00000000000008p-1075` and `0x1.00000000000018p-1023` (four batches);
+the other families passed. The `edge_cases.py` from lane/hunt exists at
+`3a0bd8b` but is not in the `05bcf6c` baseline tree.

@@ -2329,6 +2329,13 @@ counterpart is the string plan in [register_loop.rs](../src/register_loop.rs).
   operations with the mathematical product, including nonpositive counts.
   The checker also pins the error call site. Allocation and the separate
   interpreter result-size cap are outside this check.
+- `pack_field_fits` proves that a partial length plus alignment and fixed
+  field size fits exactly when their mathematical sum is at most Lua's
+  `MAX_SIZE` (`min(SIZE_MAX, LUA_MAXINTEGER)`). `pack_with` uses it before
+  writing padding or reading an argument; `packsize` uses it before
+  advancing to the next field. The Kani harness `fixed_fields_fit_lua_size`
+  checks the same executable kernel against a wide integer sum. Parsing,
+  diagnostics and Lunox's separate allocation cap are not proved by this rule.
 - `collapse` shows that at most one transformation is needed per nonempty
   batch. It proves equivalence to repeated byte reversal
   or repeated ASCII upper or lower conversion. Reversing twice restores
