@@ -3,7 +3,7 @@
 -- must keep the original close target and pass the replacement error.
 local function trial(mode)
     local seen, calls = {}, 0
-    local capture
+    local capture, read_answer
     local original, replacement = {}, {}
     local co = coroutine.create(function()
         return xpcall(function()
@@ -31,25 +31,29 @@ local function trial(mode)
                 if mode == 'fail' then error(original, 0) end
                 return resumed, 'unused'
             end})
-            local answer = lhs + 5
+            local answer = 'before'
+            read_answer = function() return answer end
+            answer = lhs + 5
             assert(answer == 17)
             seen[#seen+1] = 'store'
             return answer
         end, function(e)
             seen[#seen+1] = e == original and 'original' or 'replacement'
             assert(e == original or e == replacement)
+            assert(read_answer() == 'before')
             return e
         end)
     end)
     local ok, park, lhs = coroutine.resume(co)
     assert(ok and park == 'park' and type(lhs) == 'table')
-    assert(table.concat(seen, ',') == 'add')
+    assert(table.concat(seen, ',') == 'add' and read_answer() == 'before')
     collectgarbage()
     local resumed, success, result = coroutine.resume(co, 17)
     assert(resumed and success == (mode == 'pass'))
     assert(result == (mode == 'pass' and 17 or replacement),
         'protected call returned the wrong result')
     assert(coroutine.status(co) == 'dead' and calls == 1)
+    assert(read_answer() == (mode == 'pass' and 17 or 'before'))
     assert(capture().tag == (mode == 'pass' and 'original' or 'edited'))
     local trace = table.concat(seen, ',')
     assert(trace == (mode == 'pass' and 'add,store,second,first' or
