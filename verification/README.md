@@ -3366,8 +3366,9 @@ of the arm it chose. The moves, and the dispatch on the frame below once a
 value returns, are still the unit's description of `run_stack`.
 
 [closing.rs](closing.rs) covers the loop of `vm.unwind`, which runs
-[close_each](../src/kernels/closing.rs) over its list. Each listed target's
-method is called at most once, newest first. The older ones either stay in
+[close_each](../src/kernels/closing.rs) over its list. Each listed target is
+handed to `call` at most once, newest first. The call runs its close method,
+or in a reset past the level limit refuses it. The older ones either stay in
 their order with the thread, when a reset will close them, or are dropped by
 an exiting state, or none are left. The effects are the `Closing` trait in
 src/vm.rs. Their contracts are assumed: none changes which registrations

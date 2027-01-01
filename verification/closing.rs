@@ -11,7 +11,8 @@ pub(crate) use kernels::*;
 
 verus! {
     trait Closing<C>: Sized {
-        // The targets whose close method this unwind called, in order.
+        // The targets this unwind handed to `call`, in order. A call runs the
+        // close method, or in a reset past the level limit refuses it.
         spec fn ran(&self) -> Seq<int>;
         // The targets this unwind handed to the thread.
         spec fn kept(&self) -> Seq<int>;
