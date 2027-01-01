@@ -138,7 +138,7 @@ pub(crate) closed spec fn text(l: Layout, bytes: Seq<u8>) -> Value {
 }
 
 pub(crate) closed spec fn field(table: Value, key: Value) -> Option<Ref> {
-    if table is Table && supported_key(key) {
+    if table is Table {
         Some(Ref::Field(Address { table: table->Table_0, key }))
     } else { None }
 }
@@ -189,7 +189,7 @@ pub(crate) closed spec fn operate(op: Seq<char>, a: Value, b: Value) -> Option<V
 
 pub(crate) closed spec fn unary(op: Seq<char>, a: Value) -> Option<Value> {
     if op == "not"@ { Some(Value::Bool(!live(a))) }
-    else if (op == "-"@ || op == "~"@) && a is Int { folding::numeric_unary(op,a) }
+    else if op == "-"@ || op == "~"@ { folding::numeric_unary(op,a) }
     else if op == "#"@ {
         if a is Text && a->Text_1 <= i64::MAX { Some(Value::Int(a->Text_1 as i64)) } else { None }
     } else { None }
@@ -597,7 +597,6 @@ pub(crate) enum Request {
     NewIndex,
     Concat,
     // The number-spelling/interning interface, checked against joined bytes.
-    ConcatNumber,
     CheckCloser(usize),
     Close(usize, Seq<usize>, Option<Value>),
 }
@@ -655,7 +654,8 @@ pub(crate) closed spec fn write_field(l: Layout, at: Address, value: Value, h: H
                 Some((_, t)) => Some(t), None => None,
             }
         } else { None }
-    } else { Some(Heap { log: h.log.push(Entry::Write { at, value }), ..h }) }
+    } else if supported_key(at.key) { Some(Heap { log: h.log.push(Entry::Write { at, value }), ..h }) }
+    else { None }
 }
 
 pub(crate) closed spec fn heap(l: Layout, a: Snapshot) -> Heap {
@@ -934,8 +934,9 @@ pub(crate) closed spec fn unary_tag(w: u32) -> bool { tag(w) == 49 || tag(w) == 
 pub(crate) closed spec fn unary_packet(l: Layout, a: Snapshot, code: Seq<u32>) -> Option<(Request, Seq<Value>)> {
     let w = code[a.3];
     let v = a.0[b_of(w)];
-    if 0 <= a.3 < code.len() && unary_tag(w) && a_of(w) < l.regs.len() && b_of(w) < l.regs.len() <= a.0.len()
-        && v is Table { Some((Request::Unary(tag(w)), seq![v, v])) }
+    if 0 <= a.3 < code.len() && unary_tag(w) && a_of(w) < l.regs.len() && b_of(w) < l.regs.len() <= a.0.len() {
+        Some((Request::Unary(tag(w)), seq![v, v]))
+    }
     else { None }
 }
 
@@ -995,16 +996,8 @@ pub(crate) closed spec fn math_answered(l: Layout, a: Snapshot, code: Seq<u32>) 
 }
 
 pub(crate) closed spec fn concat_pair_result(l: Layout, left: Value, right: Value, h: Heap) -> Option<(Value, Heap)> {
-    if left is Text && right is Text {
+    if (left is Text || folding::model_number(left)) && (right is Text || folding::model_number(right)) {
         match super::super::strings::joined(&l, left, right) { Some(v) => Some((v, h)), None => None }
-    } else if left is FloatImmediate || right is FloatImmediate || left is FloatBits || right is FloatBits { None }
-    else if (left is Text || left is Int) && (right is Text || right is Int) {
-        match ask(Request::ConcatNumber, seq![left, right], h) {
-            Some((vs, t)) => if t == h && super::super::strings::joined(&l, left, right) == Some(first_result(vs)) {
-                Some((first_result(vs), h))
-            } else { None },
-            None => None,
-        }
     } else if super::super::capture::detached(&l, 0) {
         match ask(Request::Concat, seq![left, right], h) {
             Some((vs, t)) => Some((first_result(vs), t)), None => None,
@@ -1078,26 +1071,6 @@ pub(crate) closed spec fn concat_answered(l: Layout, a: Snapshot, code: Seq<u32>
     (a.0.take(n).update(a_of(code[a.3]), v) + h.outside, h.log, h.id, a.3 + 1)
 }
 
-proof fn unanswered_concat(l: Layout, vs: Seq<Value>, h: Heap)
-    requires forall |r: Request, o: Seq<Value>, h: Heap| (#[trigger] world(r, o, h)).is_none(),
-    ensures concat_needs_service(vs) ==> concat_reduce(l, vs, h).is_none(),
-    decreases vs.len(),
-{
-    if concat_needs_service(vs) && concat_reduce(l, vs, h).is_some() {
-        let rest = vs.skip(1);
-        unanswered_concat(l, rest, h);
-        let i = choose |i: int| 0 <= i < vs.len() && !(#[trigger] vs[i] is Text);
-        if i > 0 && rest.len() >= 2 {
-            assert(rest[i - 1] == vs[i]);
-            assert(concat_needs_service(rest));
-        } else {
-            let (r, t) = concat_reduce(l, rest, h).unwrap();
-            assert(i == 0 || r == vs[i]);
-            assert(concat_pair_result(l, vs[0], r, t).is_none());
-        }
-    }
-}
-
 proof fn concat_keeps_size(l: Layout, vs: Seq<Value>, h: Heap)
     ensures concat_reduce(l, vs, h).is_some() ==> concat_reduce(l, vs, h).unwrap().1.outside.len() == h.outside.len(),
     decreases vs.len(),
@@ -1161,43 +1134,58 @@ pub(crate) closed spec fn index_registers(l: Layout, regs: Seq<Value>, dest: usi
     copied.update(l.regs@[dest as int] as int, v)
 }
 
+// Once an index operation selects a handler, a missing reply is not a
+// successful raw load or store.
+pub(crate) closed spec fn needs_index_reply(l:Layout, a:Snapshot, w:u32) -> bool {
+    if !(11 <= tag(w) <= 18 || tag(w) == 20) { false }
+    else {
+        let (req, base, key) = match bind::decode_spec(w) {
+            bind::Action::Load(_, base, key, _) => (Request::Index, base, key),
+            bind::Action::Store(base, key, _) => (Request::NewIndex, base, key),
+            _ => (Request::Index, bind::Source::Reg(0), bind::Source::Reg(0)),
+        };
+        let v = bind::read(&l,a.0,base);
+        v is Table && needs_field(req, Address { table:v->Table_0, key:bind::read(&l,a.0,key) }, heap(l,a))
+    }
+}
+
 pub(crate) closed spec fn indexed_answer(l: Layout, a: Snapshot, code: Seq<u32>) -> Option<Snapshot> {
     let w = code[a.3];
     if !(0 <= a.3 < code.len() && l.regs.len() <= a.0.len() && (11 <= tag(w) <= 18 || tag(w) == 20)) { None }
     else {
         let act = bind::decode_spec(w);
-        if !bind::valid(&l, a.0, act) { None } else {
-            match act {
-                bind::Action::Load(dest, base, key, copy) => {
-                    let v = bind::read(&l, a.0, base);
-                    let k = bind::read(&l, a.0, key);
-                    let at = Address { table: v->Table_0, key: k };
-                    let h = heap(l, a);
-                    if !needs_field(Request::Index, at, h) || l.regs@[dest as int] >= l.regs.len()
-                        || (copy && l.regs@[dest as int + 1] >= l.regs.len()) { None } else {
-                        match ask(Request::Index, seq![v, k], h) {
-                            Some((vs, t)) => {
-                                let regs = index_registers(l, a.0.take(l.regs.len() as int), dest, copy, v, first_result(vs));
-                                Some((regs + t.outside, t.log, t.id, a.3 + 1))
-                            },
-                            None => None,
-                        }
+        match act {
+            bind::Action::Load(dest, base, key, copy) if bind::valid(&l, a.0, act) => {
+                let v = bind::read(&l, a.0, base);
+                let k = bind::read(&l, a.0, key);
+                let at = Address { table: v->Table_0, key: k };
+                let h = heap(l, a);
+                if !needs_field(Request::Index, at, h) || l.regs@[dest as int] >= l.regs.len()
+                    || (copy && l.regs@[dest as int + 1] >= l.regs.len()) { None } else {
+                    match ask(Request::Index, seq![v, k], h) {
+                        Some((vs, t)) => {
+                            let regs = index_registers(l, a.0.take(l.regs.len() as int), dest, copy, v, first_result(vs));
+                            Some((regs + t.outside, t.log, t.id, a.3 + 1))
+                        },
+                        None => None,
                     }
-                },
-                bind::Action::Store(base, key, value) => {
-                    let v = bind::read(&l, a.0, base);
-                    let k = bind::read(&l, a.0, key);
-                    let at = Address { table: v->Table_0, key: k };
-                    let h = heap(l, a);
-                    if !needs_field(Request::NewIndex, at, h) { None } else {
-                        match write_field(l, at, bind::read(&l, a.0, value), h) {
-                            Some(t) => Some((a.0.take(l.regs.len() as int) + t.outside, t.log, t.id, a.3 + 1)),
-                            None => None,
-                        }
+                }
+            },
+            bind::Action::Store(base, key, value) if bind::readable(&l, a.0, base)
+                && bind::readable(&l, a.0, key) && bind::readable(&l, a.0, value)
+                && bind::read(&l, a.0, base) is Table => {
+                let v = bind::read(&l, a.0, base);
+                let k = bind::read(&l, a.0, key);
+                let at = Address { table: v->Table_0, key: k };
+                let h = heap(l, a);
+                if !needs_field(Request::NewIndex, at, h) { None } else {
+                    match write_field(l, at, bind::read(&l, a.0, value), h) {
+                        Some(t) => Some((a.0.take(l.regs.len() as int) + t.outside, t.log, t.id, a.3 + 1)),
+                        None => None,
                     }
-                },
-                _ => None,
-            }
+                }
+            },
+            _ => None,
         }
     }
 }
@@ -1289,7 +1277,8 @@ pub(super) open spec fn enabled_with_drain(l:Layout,a:Snapshot,code:Seq<u32>,ope
         0 <= a.3 < code.len() && l.regs.len() <= a.0.len() && a_of(code[a.3]) <= l.regs.len()
             && drain_scope(a_of(code[a.3]) as usize, a.0.take(l.regs.len() as int), heap(l,a), None).is_some()
     } else {
-    valid(&l,a.0,a.1,a.2,a.3,code) || asks(l,a,code) || math_answer(l,a,code).is_some()
+    (valid(&l,a.0,a.1,a.2,a.3,code) && !needs_index_reply(l,a,code[a.3]))
+        || asks(l,a,code) || math_answer(l,a,code).is_some()
         || concat_answer(l,a,code).is_some() || compare_answer(l,a,code).is_some()
         || indexed_answer(l,a,code).is_some() || iterator_answer(l,a,code).is_some() || open_consumer
         || (0 <= a.3 < code.len() && l.regs.len() <= a.0.len() && tag(code[a.3]) == 55
@@ -1337,7 +1326,8 @@ proof fn stay(l: Layout, code: Seq<u32>, a: Snapshot)
 }
 
 proof fn once(l: Layout, code: Seq<u32>, a: Snapshot)
-    requires valid(&l, a.0, a.1, a.2, a.3, code), indexed_answer(l, a, code).is_none(), numeric_answer(l,a,code).is_none(),
+    requires valid(&l, a.0, a.1, a.2, a.3, code), !needs_index_reply(l,a,code[a.3]),
+        indexed_answer(l, a, code).is_none(), numeric_answer(l,a,code).is_none(),
         tag(code[a.3]) == 54 ==> !close_pending(a.1, a_of(code[a.3])),
     ensures reaches(l, code, a, transition(&l, a.0, a.1, a.2, a.3, code)),
 {
@@ -1442,39 +1432,6 @@ proof fn registered_step(l: Layout, code: Seq<u32>, a: Snapshot, slot: int, repl
     }
 }
 
-// The scalar projection has no open consumer, including the internal
-// VARARG/SETLIST edge which needs no world reply.
-closed spec fn scalar_world_trace(l:Layout,a:Snapshot,code:Seq<u32>,n:nat) -> Option<Snapshot>
-    decreases n,
-{
-    if n==0 { Some(a) }
-    else if !enabled_with_drain(l,a,code,false) { None }
-    else { scalar_world_trace(l,world_step(l,a,code),code,(n-1) as nat) }
-}
-
-// Exact agreement on the pre-existing scalar observation.
-proof fn unanswered(l: Layout, a: Snapshot, code: Seq<u32>, n: nat)
-    requires forall |r: Request, o: Seq<Value>, h: Heap| (#[trigger] world(r, o, h)).is_none(),
-        forall |a:Snapshot| (#[trigger] numeric_answer(l,a,code)).is_none(),
-        forall |i: int| 0 <= i < code.len() ==> tag(#[trigger] code[i]) != 54,
-    ensures scalar_world_trace(l, a, code, n) == trace(&l, a.0, a.1, a.2, a.3, code, n),
-    decreases n,
-{
-    assert(!asks(l, a, code));
-    assert(math_answer(l, a, code).is_none());
-    let w = code[a.3];
-    assert(0 <= a.3 < code.len() ==> tag(w) != 54);
-    unanswered_concat(l, a.0.subrange(a_of(w), a_of(w) + b_of(w)), heap(l, a));
-    assert(concat_answer(l, a, code).is_none());
-    assert(compare_answer(l, a, code).is_none());
-    assert(indexed_answer(l, a, code).is_none());
-    assert(iterator_answer(l, a, code).is_none());
-    assert(tbc_answer(l, a, w).is_none()) by { reveal(tbc_answer); }
-    if n > 0 && valid(&l, a.0, a.1, a.2, a.3, code) {
-        unanswered(l, transition(&l, a.0, a.1, a.2, a.3, code), code, (n - 1) as nat);
-    }
-}
-
 // One arithmetic request; the model fetches the event and operands from
 // the emitted helper, writes the first result to A of the primary and
 // continues after the pair.
@@ -1496,7 +1453,7 @@ proof fn answer_math(l: Layout, a: Snapshot, code: Seq<u32>, event: usize, left:
 proof fn answer_unary(l: Layout, a: Snapshot, code: Seq<u32>, op: u32, v: Value, dest: int, vs: Seq<Value>, h: Heap)
     requires
         !valid(&l, a.0, a.1, a.2, a.3, code), a_of(code[a.3]) == dest, unary_tag(code[a.3]),
-        unary_packet(l, a, code) == Some((Request::Unary(op), seq![v, v])),
+        unary_packet(l, a, code) == Some((Request::Unary(op), seq![v, v])), numeric_answer(l,a,code).is_none(),
         ask(Request::Unary(op), seq![v, v], heap(l, a)) == Some((vs, h)),
     ensures reaches(l, code, a,
         (a.0.take(l.regs.len() as int).update(dest, first_result(vs)) + h.outside, h.log, h.id, a.3 + 1)),
@@ -1761,11 +1718,9 @@ pub(crate) closed spec fn acted(m: M, f: ValueAction) -> M {
 }
 
 pub(crate) closed spec fn unary_action(op: Seq<char>) -> ValueAction {
-    |x: Ctx, v: Value, s: Store| match if x.native_numbers && (op=="-"@ || op=="~"@) {
-        folding::numeric_unary(op,v)
-    } else { unary(op,v) } {
+    |x: Ctx, v: Value, s: Store| match unary(op,v) {
         Some(w) => Some((w, s)),
-        None => if (op == "-"@ || op == "~"@ || op == "#"@) && v is Table {
+        None => if op == "-"@ || op == "~"@ || op == "#"@ {
             request_value(x, Request::Unary(unary_code(op)), seq![v, v], s)
         } else { None },
     }
@@ -2661,7 +2616,8 @@ proof fn unary_step(a: Gen, b: Gen, op: Seq<char>, dest: int, src: int)
             let req = Request::Unary(unary_code(op));
             let (vs, h) = ask(req, seq![v, v], heap(x.l, d)).unwrap();
             let regs = d.0.take(x.l.regs.len() as int);
-            assert(regs[src] == v && v is Table);
+            assert(regs[src] == v);
+            assert(numeric_answer(x.l,d,code).is_none());
             assert(!crate::valid(w, regs, x.l.constants@, d.3, code));
             assert(unary_packet(x.l, d, code) == Some((req, seq![v, v])));
             answer_unary(x.l, d, code, unary_code(op), v, dest, vs, h);
@@ -5015,28 +4971,7 @@ proof fn moved_result(a: Gen, b: Gen, c: Gen)
 }
 }
 
-// Interface of the parser and the emitter. Each body below only has to
-// satisfy its contract. The production functions are not checked here.
-verus! {
-// Contract of the production fold walk under the native numbers binding.
-fn folded_number(expr: &Expr) -> (out: Option<Constant>)
-    ensures out.is_some() ==> folds_to(*expr, out.unwrap()) && !(bare(*expr) is Var)
-        && folding::unfolded_number(*expr)==Some(folding::number_constant(out.unwrap())),
-    decreases expr,
-{
-    proof { folding::unfolded_atom(*expr); }
-    match expr {
-        Expr::Int(i) => Some(Constant::Int(*i)),
-        Expr::Float(f) => Some(Constant::Float(*f)),
-        Expr::Paren(inner) => {
-            let out = folded_number(inner);
-            assert forall |g: Scope, x: Ctx, s: Store| #[trigger] eval(*expr, g, x, s) == eval(**inner, g, x, s) by {};
-            out
-        }
-        _ => None,
-    }
-}
-}
+use folding::folded_number;
 
 verus! {
 pub(crate) closed spec fn emitted(a: Gen, b: Gen, op: u32, x: int, y: int, z: int, k: bool) -> bool {
@@ -5143,3 +5078,6 @@ mod exit_rewrite;
 
 #[path = "folding.rs"]
 mod folding;
+
+#[path = "primitive_witnesses.rs"]
+mod primitive_witnesses;

@@ -198,11 +198,7 @@ impl Instruction {
     }
 
     pub(crate) fn table_offset(self, extra: usize) -> Option<usize> {
-        if self.k() {
-            extra.checked_mul(1024)?.checked_add(self.vc())
-        } else {
-            Some(self.vc())
-        }
+        crate::kernels::suffix::list_offset(self.k(), extra, self.vc())
     }
 
     pub(crate) fn hash_slots(self) -> Option<usize> {

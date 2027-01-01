@@ -41,12 +41,17 @@ pub(super) open spec fn valid(l:&Layout, cells:Seq<Value>, log:Seq<Entry>, w:u32
 }
 
 pub(super) closed spec fn indexed(l:&Layout,key:Value) -> Value {
-    match key {
-        Value::Int(k) | Value::FloatImmediate(k) => if 1 <= k <= l.args.len() { l.args@[k-1] } else { Value::Nil },
-        Value::Text(id,1) if id == l.n_token => Value::Int(l.args.len() as i64),
+    match super::table_key(key) {
+        Some(Value::Int(k)) => if 1 <= k <= l.args.len() { l.args@[k-1] } else { Value::Nil },
+        Some(Value::Text(id,1)) if id == l.n_token => Value::Int(l.args.len() as i64),
         _ => Value::Nil,
     }
 }
+
+pub(super) proof fn normalized_numeric_index(l:&Layout,key:Value,k:i64)
+    requires super::table_key(key)==Some(Value::Int(k)), 1<=k<=l.args.len(),
+    ensures indexed(l,key)==l.args@[k-1],
+{}
 
 pub(super) open spec fn padded(args:Seq<Value>,i:int) -> Value {
     if 0 <= i < args.len() { args[i] } else { Value::Nil }
@@ -101,15 +106,15 @@ fn read(l:&Layout,key:Value) -> (out:Value)
     requires l.args.len() <= i64::MAX,
     ensures out == indexed(l,key),
 {
-    match key {
-        Value::Int(k) | Value::FloatImmediate(k) => {
+    match super::normalize_key(key) {
+        Some(Value::Int(k)) => {
             if k < 1 { return Value::Nil; }
             if let Ok(i) = usize::try_from(k-1) {
                 if i < l.args.len() { return l.args[i]; }
             }
             Value::Nil
         }
-        Value::Text(id,1) if id == l.n_token => Value::Int(l.args.len() as i64),
+        Some(Value::Text(id,1)) if id == l.n_token => Value::Int(l.args.len() as i64),
         _ => Value::Nil,
     }
 }

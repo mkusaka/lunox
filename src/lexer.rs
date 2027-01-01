@@ -265,6 +265,9 @@ pub(crate) fn token_at(source: &[u8], index: usize) -> Option<(String, usize)> {
 pub(crate) trait Input: AsRef<[u8]> {
     const STREAMING: bool;
     fn fill(&mut self);
+    fn reserve_identifier(&mut self, _len: usize) -> bool {
+        true
+    }
 }
 
 impl Input for &[u8] {
@@ -276,17 +279,22 @@ impl Input for &[u8] {
 pub(crate) enum ParseEvent {
     Refill,
     ChildPrototype,
+    CloseChild,
+    GrowLexer(usize),
 }
 
 // A refill appends bytes at the given native depth and returns false
-// at EOF. A prototype event returns false when the allocator refuses it.
+// at EOF. A parser event returns false when it cannot proceed.
 pub(crate) type Refill<'a> = dyn FnMut(&mut Vec<u8>, usize, ParseEvent) -> bool + 'a;
+
+pub(crate) const INITIAL_LEXER_CAPACITY: usize = 32;
 
 pub(crate) struct Stream<'a> {
     source: Vec<u8>,
     refill: &'a mut Refill<'a>,
     exhausted: bool,
     depth: usize,
+    lexer_capacity: usize,
 }
 
 impl AsRef<[u8]> for Stream<'_> {
@@ -301,6 +309,23 @@ impl Input for Stream<'_> {
         if !self.exhausted {
             self.exhausted = !(self.refill)(&mut self.source, self.depth, ParseEvent::Refill);
         }
+    }
+
+    fn reserve_identifier(&mut self, len: usize) -> bool {
+        while len > self.lexer_capacity {
+            let Some(capacity) = self.lexer_capacity.checked_add(self.lexer_capacity / 2) else {
+                return false;
+            };
+            if !(self.refill)(
+                &mut self.source,
+                self.depth,
+                ParseEvent::GrowLexer(capacity),
+            ) {
+                return false;
+            }
+            self.lexer_capacity = capacity;
+        }
+        true
     }
 }
 
@@ -319,6 +344,7 @@ impl<'a> Scanner<Stream<'a>> {
             refill,
             source: first,
             depth: 0,
+            lexer_capacity: INITIAL_LEXER_CAPACITY,
         })
     }
 
@@ -326,8 +352,8 @@ impl<'a> Scanner<Stream<'a>> {
         self.input.as_ref()
     }
 
-    pub(crate) fn child_prototype(&mut self, depth: usize) -> bool {
-        (self.input.refill)(&mut self.input.source, depth, ParseEvent::ChildPrototype)
+    pub(crate) fn event(&mut self, depth: usize, event: ParseEvent) -> bool {
+        (self.input.refill)(&mut self.input.source, depth, event)
     }
 
     pub(crate) fn read(&mut self, depth: usize) -> Result<(Token, u32), String> {
@@ -525,12 +551,18 @@ impl<I: Input> Scanner<I> {
         }
         let n = identifier_len(self.rest());
         if n != 0 {
+            if !self.input.reserve_identifier(n) {
+                return Err("cannot grow lexer buffer");
+            }
             self.advance(n);
             if I::STREAMING {
                 while self
                     .peek()
                     .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_')
                 {
+                    if !self.input.reserve_identifier(self.pos - self.token + 1) {
+                        return Err("cannot grow lexer buffer");
+                    }
                     self.advance(1);
                 }
             }

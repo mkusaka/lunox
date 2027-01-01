@@ -247,6 +247,95 @@ static void run_fresh_preload(int binary, int sentinel, int collect, int spare) 
     lua_close(L);
 }
 
+static int fresh_string_spare;
+static int fresh_string_collected;
+
+static void string_key(lua_State *L, int slot) {
+    assert(lua_type(L, slot) == LUA_TSTRING);
+    assert(!strcmp(lua_tostring(L, slot), "string"));
+}
+
+static void hook_fresh_string(lua_State *L, lua_Debug *ar) {
+    assert(ar->event == LUA_HOOKCALL && !hooked++ && lua_gettop(L) == 10);
+    lua_sethook(L, NULL, 0, 0);
+    if (fresh_string_collected) {
+        for (int i = 1; i <= 10; ++i) assert(lua_isnil(L, i));
+        return;
+    }
+
+    assert(lua_getfield(L, LUA_REGISTRYINDEX, LUA_PRELOAD_TABLE) == LUA_TTABLE);
+    assert(lua_rawequal(L, 1, -1));
+    lua_pop(L, 1);
+    assert(lua_getglobal(L, "string") == LUA_TTABLE);
+    assert(lua_rawequal(L, 2, -1) && lua_rawequal(L, 3, -1) && lua_rawequal(L, 7, -1));
+    lua_pop(L, 1);
+
+    if (fresh_string_spare & 2) {
+        assert(lua_rawequal(L, 4, 2));
+        if (fresh_string_spare & 1) assert(lua_rawequal(L, 5, 2));
+        else string_key(L, 5);
+    } else {
+        string_key(L, 4);
+        lua_pushglobaltable(L);
+        assert(lua_rawequal(L, 5, -1));
+        lua_pop(L, 1);
+    }
+    lua_pushliteral(L, "");
+    assert(lua_getmetatable(L, -1) && lua_rawequal(L, 8, -1));
+    if (fresh_string_spare & 1) assert(lua_rawequal(L, 6, -1));
+    lua_pop(L, 2);
+    if (!(fresh_string_spare & 1)) {
+        assert(lua_getfield(L, LUA_REGISTRYINDEX, LUA_LOADED_TABLE) == LUA_TTABLE);
+        assert(lua_rawequal(L, 6, -1));
+        lua_pop(L, 1);
+    }
+    assert(lua_tointeger(L, 9) == 109 && lua_tointeger(L, 10) == 110);
+}
+
+static void run_fresh_string(int binary, int sentinel, int collect, int spare) {
+    lua_State *L = luaL_newstate();
+    assert(L);
+    lua_gc(L, LUA_GCSTOP);
+    if (sentinel) lua_pushinteger(L, 99);
+    assert(luaL_loadstring(L,
+        "return function() local a,b,c,d,e,f,g,h,i,j = 1,2,3,4,5,6,7,8,9,10 end") == LUA_OK);
+    if (binary) {
+        struct chunk chunk = {0};
+        assert(lua_dump(L, write_chunk, &chunk, 0) == LUA_OK);
+        lua_pop(L, 1);
+        assert(luaL_loadbufferx(L, chunk.bytes, chunk.len, "=fresh-string", "b") == LUA_OK);
+    }
+    lua_call(L, 0, 1);
+    if (spare & 1) {
+        lua_createtable(L, 0, 64);
+        lua_setfield(L, LUA_REGISTRYINDEX, LUA_LOADED_TABLE);
+    }
+    if (spare & 2) {
+        lua_createtable(L, 0, 64);
+        lua_rawseti(L, LUA_REGISTRYINDEX, LUA_RIDX_GLOBALS);
+        lua_newtable(L);
+        lua_setfield(L, LUA_REGISTRYINDEX, LUA_PRELOAD_TABLE);
+    }
+    lua_gc(L, LUA_GCCOLLECT);
+
+    for (int i = 1; i <= 10; ++i) lua_pushinteger(L, 100 + i);
+    lua_settop(L, sentinel + 1);
+    luaL_openselectedlibs(L, LUA_STRLIBK, 0);
+    assert(lua_gettop(L) == sentinel + 1);
+    if (collect) lua_gc(L, LUA_GCCOLLECT);
+
+    hooked = 0;
+    fresh_string_spare = spare;
+    fresh_string_collected = collect;
+    lua_sethook(L, hook_fresh_string, LUA_MASKCALL, 0);
+    assert(lua_pcall(L, 0, 0, 0) == LUA_OK);
+    assert(hooked == 1 && lua_gettop(L) == sentinel);
+    if (sentinel) assert(lua_tointeger(L, 1) == 99);
+    printf("fresh string binary=%d sentinel=%d collect=%d spare=%d\n",
+           binary, sentinel, collect, spare);
+    lua_close(L);
+}
+
 static void hook_cached_selection(lua_State *L, lua_Debug *ar) {
     assert(ar->event == LUA_HOOKCALL && !hooked++);
     assert(lua_gettop(L) == 5);
@@ -365,6 +454,10 @@ int main(void) {
             for (int collect = 0; collect <= 1; ++collect)
                 for (int spare = 0; spare <= 1; ++spare)
                     run_fresh_preload(binary, sentinel, collect, spare);
+        for (int sentinel = 0; sentinel <= 1; ++sentinel)
+            for (int collect = 0; collect <= 1; ++collect)
+                for (int spare = 0; spare < 4; ++spare)
+                    run_fresh_string(binary, sentinel, collect, spare);
         for (int resume = 0; resume <= 1; ++resume) {
             run(binary, resume, 0, 0);
             run(binary, resume, 1, 0);

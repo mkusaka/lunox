@@ -367,6 +367,17 @@ int main(void) {
     assert(!reply_frame_fits(LX_PARSER_UPVALUES,0,1,0,LUNOX_PAYLOAD_LIMIT));
     assert(!reply_frame_fits(LX_PARSER_UPVALUES,3,0,0,LUNOX_PAYLOAD_LIMIT));
     assert(!reply_frame_fits(LX_PARSER_UPVALUES,3,2,0,LUNOX_PAYLOAD_LIMIT));
+    assert(reply_frame_fits(LX_PARSER_LEXER,1,8,0,LUNOX_PAYLOAD_LIMIT));
+    assert(reply_frame_fits(LX_PARSER_LEXER,3,8,0,LUNOX_PAYLOAD_LIMIT));
+    assert(!reply_frame_fits(LX_PARSER_LEXER,0,8,0,LUNOX_PAYLOAD_LIMIT));
+    assert(!reply_frame_fits(LX_PARSER_LEXER,2,8,0,LUNOX_PAYLOAD_LIMIT));
+    assert(!reply_frame_fits(LX_PARSER_LEXER,3,1,0,LUNOX_PAYLOAD_LIMIT));
+    assert(reply_frame_fits(LX_PARSER_CACHE,3,0,0,LUNOX_PAYLOAD_LIMIT));
+    assert(!reply_frame_fits(LX_PARSER_CACHE,2,0,0,LUNOX_PAYLOAD_LIMIT));
+    assert(!reply_frame_fits(LX_PARSER_CACHE,3,1,0,LUNOX_PAYLOAD_LIMIT));
+    assert(reply_frame_fits(LX_PARSER_RESIZE,3,16,0,LUNOX_PAYLOAD_LIMIT));
+    assert(!reply_frame_fits(LX_PARSER_RESIZE,2,16,0,LUNOX_PAYLOAD_LIMIT));
+    assert(!reply_frame_fits(LX_PARSER_RESIZE,3,0,0,LUNOX_PAYLOAD_LIMIT));
     assert(reply_frame_fits(LX_RESERVE_FRAMES,1,8,0,LUNOX_PAYLOAD_LIMIT));
     assert(!reply_frame_fits(LX_RESERVE_FRAMES,0,8,0,LUNOX_PAYLOAD_LIMIT));
     assert(!reply_frame_fits(LX_RESERVE_FRAMES,1000001,8,0,LUNOX_PAYLOAD_LIMIT));

@@ -4,6 +4,8 @@ use super::*;
 #[cfg(not(verus_keep_ghost))]
 use crate::kernels::detach::detach_from;
 #[cfg(not(verus_keep_ghost))]
+use crate::kernels::finalization::close_arguments;
+#[cfg(not(verus_keep_ghost))]
 use crate::kernels::metamethod_site::{concat_pair, metamethod_site};
 #[cfg(not(verus_keep_ghost))]
 use crate::numeric_loop::Control;
@@ -17,7 +19,7 @@ use crate::vm::bytevm::{
     primitive_math, register_loop::accelerate, whole_float,
 };
 #[cfg(not(verus_keep_ghost))]
-use crate::vm::{Lua, Value, Values};
+use crate::vm::{Lua, Value};
 #[cfg(not(verus_keep_ghost))]
 type Result<T> = std::result::Result<T, String>;
 
@@ -106,6 +108,8 @@ fn read_index(vm: &mut Lua, r: &mut Frame, name: Opcode, ins: Instruction) -> Re
     } else {
         r.read(b)?
     };
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost receiver = base; }
     let found = match name {
         Opcode::Gettable => vm.lookup_op(base, r.read(c)?),
         Opcode::Geti => vm.lookup_op(base, Value::Int(c as i64)),
@@ -128,6 +132,15 @@ fn read_index(vm: &mut Lua, r: &mut Frame, name: Opcode, ins: Instruction) -> Re
     };
     #[cfg(verus_keep_ghost)]
     proof! {
+        let reads_upvalue = name == Opcode::Gettabup;
+        let log = if reads_upvalue { old(vm).log@.push(Ev::ReadUp(b)) } else { old(vm).log@ };
+        let blame = if reads_upvalue { Blame::Upvalue(b) } else { Blame::Register(b) };
+        let event = index_key(mid, name, ins, receiver)->0;
+        let replies = index_answers(*old(vm));
+        assert(index_request(replies, mid, event, found));
+        assert(lookup_selected(replies, *vm, mid, *r, log, event, Destination::Register(a), blame, out)) by {
+            assert(selected(log.push(event), found, *vm, mid, *r, Destination::Register(a), None, Some(blame), out));
+        }
         if name == Opcode::SelfOp {
             assert(witness(mid));
             assert(self_call(*old(vm), *vm, *old(r), mid, *r, ins,
@@ -270,8 +283,8 @@ fn calculate(vm: &mut Lua, r: &mut Frame, name: Opcode, ins: Instruction) -> Res
 // Also the continuation of a hook that yielded between an arithmetic
 // instruction and its helper. The operands come from the live registers.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    ensures selected(old(vm).log@.push(Ev::Helper(helper, old(r).regs@)), answer(*old(vm)), *final(vm),
-        *old(r), *final(r), Destination::Register(target), None, None, out),
+    ensures helper_selected(*old(vm), *final(vm), *old(r), *final(r), old(vm).log@, helper,
+        Destination::Register(target), out),
         parked(out, *final(r)),
         out is Ok ==> kept(*old(r), *final(r)),
 ))]
@@ -338,15 +351,20 @@ pub(crate) fn concat_step(
 // A __close call discards its results. Delivering them resumes the same
 // CLOSE or RETURN.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    ensures final(r).suspension.waiting == Some(Destination::Discard),
-        out == Step::Call(handler, args, Some(("close", "metamethod"))),
-        *final(r) == (Frame { suspension: final(r).suspension, ..*old(r) }),
-        final(r).suspension.paused_hook == old(r).suspension.paused_hook,
+    ensures close_request(*old(r), *final(r), handler, value, out),
 ))]
 #[inline(always)]
-pub(crate) fn close_call(r: &mut Frame, handler: Value, args: Values) -> Step {
+pub(crate) fn close_call(r: &mut Frame, handler: Option<Value>, value: Value) -> Result<Step> {
+    let Some(handler) = handler else {
+        r.closing = None;
+        return Err(Lua::missing_close_method());
+    };
     r.suspension.waiting = Some(Destination::Discard);
-    Step::Call(handler, args, Some(("close", "metamethod")))
+    Ok(Step::Call(
+        handler,
+        close_arguments(value, None),
+        Some(("close", "metamethod")),
+    ))
 }
 
 // Lua sets top to the end of the arguments before resolving __call.
