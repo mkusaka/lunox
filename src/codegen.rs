@@ -185,7 +185,9 @@ impl Lowered {
         if let Some(ids) = identifiers
             && !ids.names.is_empty()
         {
-            origin.bind_identifiers(&mut self.proto, &ids.names);
+            self.proto
+                .bind_literal_owners(&|bytes| ids.names.get(bytes.as_ref()).cloned());
+            origin.bind_debug_identifiers(&self.proto, &ids.names);
         }
         (self.proto, origin)
     }
@@ -207,15 +209,7 @@ impl Origin {
 
     // The label, if long, already occupies the first slot. Only the
     // scanner's identifiers and literals share an ownership domain.
-    fn bind_identifiers(&mut self, proto: &mut Proto, ids: &HashSet<std::rc::Rc<Vec<u8>>>) {
-        for item in &mut proto.constants {
-            if let Constant::Bytes(bytes) = item
-                && bytes.len() > MAX_SHORT_STRING
-                && let Some(owner) = ids.get(bytes.as_ref())
-            {
-                *bytes = owner.clone();
-            }
-        }
+    fn bind_debug_identifiers(&mut self, proto: &Proto, ids: &HashSet<std::rc::Rc<Vec<u8>>>) {
         for name in Self::names(proto).skip(usize::from(proto.source.is_some())) {
             if name.len() > MAX_SHORT_STRING {
                 self.names.push(
@@ -228,16 +222,16 @@ impl Origin {
         if let Some(children) = &mut self.children {
             for (child, body) in std::rc::Rc::make_mut(children)
                 .iter_mut()
-                .zip(&mut proto.protos)
+                .zip(&proto.protos)
             {
-                child.bind_identifiers(body, ids);
+                child.bind_debug_identifiers(body, ids);
             }
         }
     }
 }
 
 pub(crate) struct Generator<'a> {
-    children: Vec<Origin>,
+    pub(crate) children: Vec<Origin>,
     pub(crate) literals: Option<std::collections::HashMap<Literal, usize>>,
     pub(crate) debug_slots: Vec<usize>,
     pub(crate) indexed_vararg: Option<String>,
@@ -275,19 +269,13 @@ impl Generator<'_> {
         self.end_locals_encoded(top, String::into_bytes);
     }
 
-    // All child descriptors have resolved their captures before this
-    // point. Transfer each UTF-8 allocation directly to the debug record.
-    fn finish(mut self) -> Lowered {
-        self.finish_debug(String::into_bytes, |captures| {
+    fn finish(self) -> Lowered {
+        self.finish_with_names(String::into_bytes, |captures| {
             captures
                 .into_iter()
                 .map(|name| Some(name.into_bytes()))
                 .collect()
-        });
-        Lowered {
-            proto: self.proto,
-            children: self.children,
-        }
+        })
     }
 
     pub(crate) fn return_adjustment(&self) -> usize {
@@ -633,7 +621,13 @@ mod tests {
                     false,
                 )?;
                 let lowered = lower_main(&body, Some(&lines), Some((*label).clone()))?;
-                let (proto, root) = lowered.into_source(&lines, &ids);
+                let (mut proto, root) = lowered.into_source(&lines, &ids);
+                let (without_lines, _) =
+                    lower_main(&body, None, Some((*label).clone()))?.into_source(&lines, &ids);
+                assert!(!proto.debug.line_deltas.is_empty());
+                assert!(without_lines.debug.line_deltas.is_empty());
+                proto.debug = without_lines.debug.clone();
+                assert_eq!(proto, without_lines);
                 let child = &root.children()[0];
                 if n == 40 {
                     assert!(ids.is_none());
@@ -647,7 +641,12 @@ mod tests {
                 assert!(Rc::ptr_eq(&child.names[0], &label));
                 assert!(!Rc::ptr_eq(owner, &label));
                 assert!(Rc::ptr_eq(owner, &child.names[1]));
-                for p in [&proto, &proto.protos[0]] {
+                for p in [
+                    &proto,
+                    &proto.protos[0],
+                    &without_lines,
+                    &without_lines.protos[0],
+                ] {
                     assert!(
                         p.constants
                             .iter()

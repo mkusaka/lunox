@@ -2840,9 +2840,17 @@ are outside these theorems.
 
 Assumed about `codegen.rs`: `other_statement` performs `other_step` and
 leaves no break pending; `close_labels` patches only words of its own block;
-label declaration and line records leave the trace alone. A CLOSE is covered for layouts where no
+label declaration leaves the trace alone. A CLOSE is covered for layouts where no
 closure of the function captures a register from the block on. While and
 repeat theorems cover runs that end within any number of tests.
+
+[Prototype publication](fragments/prototype_lines.rs) preserves instruction
+words, constant contents, upvalue descriptors and frame sizes at every
+child index. Debug finalization moves the exact constants and children;
+rebinding debug names takes an immutable prototype. Source loading also
+installs shared scanner owners for long literals, independently of debug
+names. That step preserves constant bytes, not pointer identity when
+compared to an unbound prototype. The trace model omits debug observers.
 
 An `if` or a loop passes the store after its test to the selected branch,
 body or exit. A repeat evaluates its condition in the scope the body ends

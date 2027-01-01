@@ -2018,15 +2018,7 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
     }"""),
             (vm, "let (proto, origin) = lowered.into_source(lines, identifiers);"),
             (vm, "Ok(bytevm::ByteFn::with_origin(proto, env, origin))"),
-            (codegen, """    fn bind_identifiers(&mut self, proto: &mut Proto, ids: &HashSet<std::rc::Rc<Vec<u8>>>) {
-        for item in &mut proto.constants {
-            if let Constant::Bytes(bytes) = item
-                && bytes.len() > MAX_SHORT_STRING
-                && let Some(owner) = ids.get(bytes.as_ref())
-            {
-                *bytes = owner.clone();
-            }
-        }
+            (codegen, """    fn bind_debug_identifiers(&mut self, proto: &Proto, ids: &HashSet<std::rc::Rc<Vec<u8>>>) {
         for name in Self::names(proto).skip(usize::from(proto.source.is_some())) {
             if name.len() > MAX_SHORT_STRING {
                 self.names.push(
@@ -2039,9 +2031,9 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
         if let Some(children) = &mut self.children {
             for (child, body) in std::rc::Rc::make_mut(children)
                 .iter_mut()
-                .zip(&mut proto.protos)
+                .zip(&proto.protos)
             {
-                child.bind_identifiers(body, ids);
+                child.bind_debug_identifiers(body, ids);
             }
         }
     }"""),
@@ -2070,7 +2062,8 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
             (codegen, "self.install_child(lowered.proto, dest)"),
             ((ROOT / "src/kernels/closure_lowering.rs").read_text(encoding="utf8"), "self.proto.protos.push(child);"),
             (codegen, "let mut origin = Origin::source(info, self.children);"),
-            (codegen, "origin.bind_identifiers(&mut self.proto, &ids.names);"),
+            (codegen, ".bind_literal_owners(&|bytes| ids.names.get(bytes.as_ref()).cloned());"),
+            (codegen, "origin.bind_debug_identifiers(&self.proto, &ids.names);"),
             (bytevm, "let origin = crate::codegen::Origin::decoded(&proto, names);"),
             (bytevm, "origin: f.origin.children()[index].clone(),"),
             (bytevm + (ROOT / "src/kernels/dispatch.rs").read_text(encoding="utf8"), "Opcode::Closure => r.write(a, vm.new_closure(r, ins.bx())?)?,"),
