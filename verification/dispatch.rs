@@ -967,9 +967,10 @@ impl Lua {
     fn new_table(&mut self, ins: Instruction, extra: usize) -> (out: Result<Value>)
         ensures out == old(self).made, logged(*old(self), *final(self), Ev::Table(ins, extra)),
     { self.record(Ghost(Ev::Table(ins, extra))); self.made }
-    fn new_closure(&mut self, r: &Frame, index: usize) -> (out: Result<Value>)
-        ensures out == old(self).made, logged(*old(self), *final(self), Ev::Closure(index)),
-    { self.record(Ghost(Ev::Closure(index))); self.made }
+    fn new_closure(&mut self, r: &mut Frame, destination: usize, index: usize) -> (out: Result<()>)
+        ensures out == old(self).unit, logged(*old(self), *final(self), Ev::Closure(index)),
+            *final(r) == *old(r),
+    { self.record(Ghost(Ev::Closure(index))); self.unit }
     fn hidden_argument(&mut self, r: &Frame, c: usize) -> (out: Result<Value>)
         ensures out == old(self).made, logged(*old(self), *final(self), Ev::Hidden(c)),
     { self.record(Ghost(Ev::Hidden(c))); self.made }
