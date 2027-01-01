@@ -4416,8 +4416,7 @@ impl Sweeping for Lua {
                 });
                 self.native_depth = outer;"""
         recover = """            if coroutine_resume {
-                self.native_depth = native_floor;
-                forget_pairs(stack);
+                rebase_pairs(stack, &mut self.native_depth, native_floor);
             }"""
         closer = """                        if coroutine_resume {
                             self.native_depth += 1;
@@ -4433,7 +4432,7 @@ impl Sweeping for Lua {
             "Err((error, kind))",
             "let (state, result) = publish(stack, outcome);",
         )
-        restore = "exchange(&mut self.native_depth, outer_depth);"
+        restore = "rebase_pairs(&mut stack, &mut self.native_depth, outer_depth);"
         if (any(rust.count(piece) != 1 for piece in (*exit_states, restore))
                 or not all(rust.index(restore) < rust.index(piece) for piece in exit_states)):
             raise ValueError("review resume restoration before dispatch state publication")
@@ -5241,8 +5240,7 @@ impl ProtectedHandler {
                                 Some(row)
                             }"""
         heap_pairs_recover = """            if coroutine_resume {
-                self.native_depth = native_floor;
-                forget_pairs(stack);
+                rebase_pairs(stack, &mut self.native_depth, native_floor);
             } else {
                 repay_region(
                     stack,
@@ -5252,8 +5250,7 @@ impl ProtectedHandler {
                     &mut self.sync_dispatches,
                 );
             }"""
-        heap_pairs_park = """        exchange(&mut self.native_depth, outer_depth);
-        forget_pairs(&mut stack);"""
+        heap_pairs_park = """        rebase_pairs(&mut stack, &mut self.native_depth, outer_depth);"""
         library_heap_route = """            if self.depth >= 20
                 && self.byte_functions.contains_key(&id)
                 && let Some(outer) = enter_library_heap(
@@ -5405,9 +5402,10 @@ impl ProtectedHandler {
         self.native_depth += 1;"""
         direct_steps = (
             native_cutoff,
-            """        let outcome = if let Some(error) = overflow {
-            Err(error.into())
-        } else if let Some(caller) = caller {""",
+            """        let (outcome, handler) = scoped(self, Some(active), |vm: &mut Self| {
+            if let Some(error) = overflow {
+                Err(error.into())
+            } else if let Some(caller) = caller {""",
             """                let handled = if let Some(f) = finish_close_error(handler) {
                     self.retry_handler(f, slot, &msg)
                 } else {
@@ -7029,28 +7027,29 @@ fn publish_integer(cell: &Slot, value: i64) {
                 or bytevm.count("self.invoke_transferred(callee, args)") != 1
                 or coroutine.count("caller.release_arguments(self, &Value::Native(name), &args);") != 1
                 or coroutine.count("caller.release_arguments(self, &target, &args);") != 4
-                or coroutine.count("&& caller.release_arguments(self, &target, &args)") != 1
-                or coroutine.count("self.invoke_transferred(target.clone(), args)") != 1
+                or coroutine.count("&& caller.release_arguments(vm, &target, &args)") != 1
+                or coroutine.count("vm.invoke_transferred(target.clone(), args)") != 1
                 or coroutine.count("self.roots.restore(caller);\n            self.roots.value(&Value::Thread(id));") != 1):
             raise ValueError("review direct callee argument handoff and private register ownership")
         # Host calls and protected handlers still need invoke_scoped.
         vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
-        protected_library_scope = """        let outcome = if let Some(error) = overflow {
-            Err(error.into())
-        } else if let Some(caller) = caller {
-            self.roots.restore(*caller);
-            // No guest code runs on success until the return hook
-            // installs editable result cells.
-            // A Lua protection boundary can move deeper guest calls onto
-            // the heap. A new library callback must still stay synchronous.
-            let outer = self.protected_library_depth;
-            self.protected_library_depth = self.library_dispatches;
-            let result = self.invoke_transferred(first, arguments);
-            self.protected_library_depth = outer;
-            result
-        } else {
-            self.call(first, arguments)
-        };"""
+        protected_library_scope = """        let (outcome, handler) = scoped(self, Some(active), |vm: &mut Self| {
+            if let Some(error) = overflow {
+                Err(error.into())
+            } else if let Some(caller) = caller {
+                vm.roots.restore(*caller);
+                // A Lua protection boundary can move deeper guest calls onto
+                // the heap. A new library callback must still stay synchronous.
+                let outer = vm.protected_library_depth;
+                vm.protected_library_depth = vm.library_dispatches;
+                let result = vm.invoke_transferred(first, arguments);
+                vm.protected_library_depth = outer;
+                result
+            } else {
+                vm.call(first, arguments)
+            }
+        });
+        let handler = handler.flatten();"""
         if (vm.count('"pcall" | "xpcall" => self.native_protected(name, args, caller, None),') != 1
                 or vm.count("            library_heap_active: false,") != 1
                 or vm.count(protected_library_scope) != 1
@@ -7473,7 +7472,7 @@ let library = matches!(
             | "string.gsub"
     )
 );
-let saved = if reader || library {
+let active = if reader || library {
     protected_dispatch_floor(stack, self.sync_dispatches).and_then(
         |(index, floor)| {
             let Activation::Protected(handler, base) = &stack[index] else {
@@ -7497,85 +7496,74 @@ let saved = if reader || library {
                 }
                 active
             });
-            Some((
-                exchange(&mut self.close_handler, active),
-                exchange(&mut self.close_dispatch_floor, floor),
-            ))
+            Some((active, floor))
         },
     )
 } else {
     None
 };
 let trace_library = library
-    && saved.is_some()
-    && self.close_handler.is_some()
-    && self.debug_state.failed.is_none();
-if trace_library {
-    self.debug_state.failed = Some(Vec::new());
-}
-// Every frame has a debug slot. Count the storage of the
-// activations themselves.
-let previous_usage = if let Some(memory) = &mut self.test_heap
-    && self.threads.yield_depth != Some(self.depth + 1)
-{
-    let active = memory.frames.active;
-    memory.frames.active += stack.capacity();
-    Some(active)
-} else {
-    None
-};
-let rows = self.debug_state.stack.len();
-let result = if !tail
-    && redirects == 0
-    && name.is_none()
-    && matches!(
-        target,
-        Value::Native(
-            "coroutine.resume"
-                | "string.gsub"
-                | "string.format"
-                | "print"
-                | "tostring"
-                | "ipairsaux"
-                | "math.min"
-                | "math.max"
-        ) | Value::Function(_)
-    )
-    && let Some(Activation::Lua(caller)) = stack.last()
-    && caller.release_arguments(self, &target, &args)
-{
-    let outcome = self.invoke_transferred(target.clone(), args);
-    if let Ok(values) = &outcome {
-        self.roots.values(values);
-    }
-    outcome
-} else {
-    let label = name
-        .take()
-        .map(|(n, k): (&str, &'static str)| (n.as_bytes(), k));
-    let outcome = self.invoke_scoped(target.clone(), args, label, false);
-    if let Ok(values) = &outcome {
-        self.roots.values(values);
-    }
-    outcome
-};
-if let Some(usage) = previous_usage {
-    self.test_heap_mut().frames.active = usage;
-}
-if trace_library {
-    self.debug_state.failed = None;
-}
-if let Some((previous, floor)) = saved {
-    self.close_dispatch_floor = floor;
-    if library && result.is_err() {
-        *resumed_error =
-            self.close_handler.as_ref().is_some_and(|h| h.transformed);
-    }
-    let defer = self
-        .close_handler
+    && active
         .as_ref()
-        .is_some_and(|handler| handler.defer_closers);
-    exchange(&mut self.close_handler, previous);
+        .is_some_and(|(handler, _)| handler.is_some())
+    && self.debug_state.failed.is_none();
+let rows = self.debug_state.stack.len();
+let (result, installed) = scoped(self, active, |vm: &mut Self| {
+    if trace_library {
+        vm.debug_state.failed = Some(Vec::new());
+    }
+    // Every frame has a debug slot. Count the storage of the activations.
+    let previous_usage = if let Some(memory) = &mut vm.test_heap
+        && vm.threads.yield_depth != Some(vm.depth + 1)
+    {
+        let active = memory.frames.active;
+        memory.frames.active += stack.capacity();
+        Some(active)
+    } else {
+        None
+    };
+    let outcome = if !tail
+        && redirects == 0
+        && name.is_none()
+        && matches!(
+            target,
+            Value::Native(
+                "coroutine.resume"
+                    | "string.gsub"
+                    | "string.format"
+                    | "print"
+                    | "tostring"
+                    | "ipairsaux"
+                    | "math.min"
+                    | "math.max"
+            ) | Value::Function(_)
+        )
+        && let Some(Activation::Lua(caller)) = stack.last()
+        && caller.release_arguments(vm, &target, &args)
+    {
+        vm.invoke_transferred(target.clone(), args)
+    } else {
+        let label = name
+            .take()
+            .map(|(n, k): (&str, &'static str)| (n.as_bytes(), k));
+        vm.invoke_scoped(target.clone(), args, label, false)
+    };
+    if let Ok(values) = &outcome {
+        vm.roots.values(values);
+    }
+    if let Some(usage) = previous_usage {
+        vm.test_heap_mut().frames.active = usage;
+    }
+    if trace_library {
+        vm.debug_state.failed = None;
+    }
+    outcome
+});
+if let Some((handler, _)) = installed {
+    if library && result.is_err() {
+        *resumed_error = handler.as_ref().is_some_and(|h| h.transformed);
+    }
+    let defer = handler.is_some_and(|h| h.defer_closers);
     if defer
         && result.is_err()
         && !self.threads.closing_self()

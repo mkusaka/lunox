@@ -3457,14 +3457,24 @@ most recent caller's count first and then the original count. The stores
 project the assignment in `leave_resume`. Guard updates during a dispatch
 are outside this composition.
 
+`scoped` exchanges the synchronous handler (and, for heap library calls,
+its close floor) or the running hook's busy/yieldable flags and puts the saved
+values back before delivering any callback result. Its theorem holds even if
+the callback overwrites the slot. `scoped_then_leave` composes the exchange
+with `rebase_pairs`, which restores the native depth and clears parked
+iterator charges. The runtime swap adapters use `exchange`; their mapping
+onto the trait's slot and all other callback effects are tested, not proved
+for the concrete VM. `end_hook` independently clears a failed callback's
+pending hook yield.
+
 ### Register steps and close lists
 
 `run_stack` asks [follow](../src/kernels/transitions.rs) what comes after a
 register step: suspend, raise, enter the callee, or let the frame leave. A
 metamethod or iterator call takes its level there, or reports that none is
 left and takes nothing. `follow_step` runs that function and then the moves
-of the arm it chose. The moves, and the dispatch on the frame below once a
-value returns, are still the unit's description of `run_stack`.
+of the arm it chose. The chosen route on both sides is shared; the effects
+in `follow_step` and `after_return` are the unit's projection of `run_stack`.
 
 [closing.rs](closing.rs) covers the loop of `vm.unwind`, which runs
 [close_each](../src/kernels/closing.rs) over its list. Each listed target is

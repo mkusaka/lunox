@@ -509,6 +509,21 @@ pub(crate) fn forget_pairs(stack: &mut Stack) {
     }
 }
 
+// Parked iterator frames outlive their native charges. Restore the
+// native floor and forget the charges together on resume exit or catch.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    ensures *final(depth) == floor, final(stack)@.len() == old(stack)@.len(),
+        forall |i: int| 0 <= i < old(stack)@.len() ==> match old(stack)@[i] {
+            Activation::Pairs(_) => #[trigger] final(stack)@[i] is Pairs && !final(stack)@[i]->Pairs_0.1,
+            a => final(stack)@[i] == a,
+        },
+))]
+pub(crate) fn rebase_pairs(stack: &mut Stack, depth: &mut usize, floor: usize) {
+    exchange(depth, floor);
+    forget_pairs(stack);
+}
+
 // Install a synchronous message handler, or put the previous one back.
 #[inline]
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>

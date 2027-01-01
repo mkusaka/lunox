@@ -19,9 +19,11 @@ use crate::kernels::ordinary::{
 };
 use crate::kernels::reachability::allocate_slot;
 pub(super) use crate::kernels::retry::reject_protected_overflow;
+use crate::kernels::scoped::scoped;
 use crate::kernels::selection::{pick_tail, selector_prefix, vararg_count, vararg_space};
 use crate::kernels::transitions::exchange;
 use crate::ops::{binary, render, truth, unary};
+use crate::scope_slot::ScopeSlot;
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};
@@ -781,6 +783,26 @@ pub struct Lua {
 impl Default for Lua {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl ScopeSlot<Option<CloseHandler>> for Lua {
+    #[inline(always)]
+    fn swap_slot(&mut self, value: Option<CloseHandler>) -> Option<CloseHandler> {
+        exchange(&mut self.close_handler, value)
+    }
+}
+
+impl ScopeSlot<(Option<CloseHandler>, usize)> for Lua {
+    #[inline(always)]
+    fn swap_slot(
+        &mut self,
+        (value, floor): (Option<CloseHandler>, usize),
+    ) -> (Option<CloseHandler>, usize) {
+        (
+            exchange(&mut self.close_handler, value),
+            exchange(&mut self.close_dispatch_floor, floor),
+        )
     }
 }
 
@@ -3247,29 +3269,28 @@ impl Lua {
             }
             active
         });
-        // An inner pcall must mask an outer xpcall as well.
-        let previous = exchange(&mut self.close_handler, active);
         // A protected Lua call consumes its arguments. xpcall's
         // retained slots are traced by DebugState::trace.
         // Direct host calls have no such native frame.
         let arguments = arguments.collect();
-        let outcome = if let Some(error) = overflow {
-            Err(error.into())
-        } else if let Some(caller) = caller {
-            self.roots.restore(*caller);
-            // No guest code runs on success until the return hook
-            // installs editable result cells.
-            // A Lua protection boundary can move deeper guest calls onto
-            // the heap. A new library callback must still stay synchronous.
-            let outer = self.protected_library_depth;
-            self.protected_library_depth = self.library_dispatches;
-            let result = self.invoke_transferred(first, arguments);
-            self.protected_library_depth = outer;
-            result
-        } else {
-            self.call(first, arguments)
-        };
-        let handler = exchange(&mut self.close_handler, previous);
+        // Some(None) masks an outer xpcall for an inner pcall.
+        let (outcome, handler) = scoped(self, Some(active), |vm: &mut Self| {
+            if let Some(error) = overflow {
+                Err(error.into())
+            } else if let Some(caller) = caller {
+                vm.roots.restore(*caller);
+                // A Lua protection boundary can move deeper guest calls onto
+                // the heap. A new library callback must still stay synchronous.
+                let outer = vm.protected_library_depth;
+                vm.protected_library_depth = vm.library_dispatches;
+                let result = vm.invoke_transferred(first, arguments);
+                vm.protected_library_depth = outer;
+                result
+            } else {
+                vm.call(first, arguments)
+            }
+        });
+        let handler = handler.flatten();
         // The protected native frame is live until its message
         // handler finishes, including any recursive attempts.
         let result = match outcome {

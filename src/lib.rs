@@ -10,6 +10,7 @@ pub mod lexer;
 mod ops;
 mod pattern;
 mod random;
+mod scope_slot;
 mod stdlib;
 mod vm;
 

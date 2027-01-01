@@ -1317,8 +1317,7 @@ verus! {
 // // message handler saw the failing depth, while recovery runs
 // // from the resumer's saved level, even without an earlier yield.
 // if coroutine_resume {
-//     self.native_depth = native_floor;
-//     forget_pairs(stack);
+//     rebase_pairs(stack, &mut self.native_depth, native_floor);
 // } else {
 //     repay_region(
 //         stack,
@@ -1441,8 +1440,7 @@ verus! {
 
 // BEGIN heap_marker_repay_recovery
 // if coroutine_resume {
-//     self.native_depth = native_floor;
-//     forget_pairs(stack);
+//     rebase_pairs(stack, &mut self.native_depth, native_floor);
 // } else {
 //     repay_region(
 //         stack,

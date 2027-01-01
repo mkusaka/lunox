@@ -15,6 +15,14 @@ use kernels::*;
 mod return_route;
 use return_route::{FrameKind, ReturnTo, return_to};
 
+#[path = "../src/kernels/scoped.rs"]
+mod scopes;
+use scopes::scoped;
+
+#[path = "../src/scope_slot.rs"]
+mod scope_slot;
+use scope_slot::{ScopeCall, ScopeSlot};
+
 #[path = "../src/kernels/finalization.rs"]
 mod arguments;
 use arguments::close_arguments;
@@ -519,14 +527,40 @@ spec fn left_depth(s: Seq<Activation>, depth: int, floor: int) -> int {
     }
 }
 
-// Installing a handler and putting the previous one back leaves the slot as
-// it was, whatever the protected call wrote to it.
-fn exchange_round_trip(slot: &mut Option<u64>, active: Option<u64>, written: Option<u64>)
-    ensures *final(slot) == *old(slot),
+// Projection of each production swap adapter: the handler, the handler
+// with a close floor, or the busy/yieldable hook flags.
+pub(crate) struct ScopeCell<T> { pub(crate) slot: T }
+
+impl<T> ScopeSlot<T> for ScopeCell<T> {
+    spec fn installed(&self) -> T { self.slot }
+
+    fn swap_slot(&mut self, value: T) -> T {
+        exchange(&mut self.slot, value)
+    }
+}
+
+struct Callback<T, R> { written: T, exit: R }
+
+impl<T, R> ScopeCall<ScopeCell<T>, R> for Callback<T, R> {
+    fn run(self, state: &mut ScopeCell<T>) -> R {
+        state.slot = self.written;
+        self.exit
+    }
+}
+
+// Arbitrary outcomes include success, a yield, an error or a self-reset.
+// Scope restoration does not depend on the result or the callback's writes.
+fn scoped_then_leave<T, R>(slot: &mut ScopeCell<T>, active: T, written: T, exit: R,
+    stack: &mut Stack, depth: &mut usize, floor: usize)
+    ensures final(slot).slot == old(slot).slot, *final(depth) == floor,
+        final(stack)@.len() == old(stack)@.len(),
+        forall |i: int| 0 <= i < old(stack)@.len() ==> match old(stack)@[i] {
+            Activation::Pairs(_) => #[trigger] final(stack)@[i] is Pairs && !final(stack)@[i]->Pairs_0.1,
+            a => final(stack)@[i] == a,
+        },
 {
-    let previous = exchange(slot, active);
-    *slot = written;
-    exchange(slot, previous);
+    scoped(slot, Some(active), Callback { written, exit });
+    rebase_pairs(stack, depth, floor);
 }
 
 spec fn levels(s: Seq<Activation>) -> nat
@@ -1035,8 +1069,7 @@ fn resume_here(stack: &mut Stack, depth: &mut usize, floor: usize, Ghost(sync): 
         },
 {
     let ghost s = stack@;
-    forget_pairs(stack);
-    *depth = floor;
+    rebase_pairs(stack, depth, floor);
     let ghost h = resumed(g);
     proof {
         let t = stack@;
@@ -1175,6 +1208,7 @@ proof fn no_substitutions(s: Seq<Activation>)
 }
 
 // repay_region leaves exactly the levels of this run at and below the call.
+#[verifier::rlimit(20)]
 proof fn region_cleared(s: Seq<Activation>, t: Seq<Activation>, g: Log, index: int,
     floor: int, depth: int, sync: int, old_sync: int)
     requires good(floor + sum(g.fresh), floor, old_sync, s, g, false),
@@ -2588,7 +2622,7 @@ fn heap_sequence(events: &Vec<HeapMove>, root: usize, base: (usize, usize),
                         assert(child.frame_run@ is Some ==> completed_run(child.frame_run@->Some_0));
                     }
                     let mut stack = child.stack;
-                    forget_pairs(&mut stack);
+                    rebase_pairs(&mut stack, &mut native, child.floor - 1);
                     let result = match event {
                         HeapMove::Yield => Ok((Vec::new(), true)),
                         HeapMove::Raise => Err((Value::Nil, Failure::Runtime)),

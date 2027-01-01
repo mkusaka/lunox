@@ -13,11 +13,12 @@ pub(super) use crate::kernels::protected::forward_protected_overflow;
 use crate::kernels::protected::{charged_depth, normal_close_depth, resume_closer, suspend_closer};
 use crate::kernels::reachability::{ThreadPart, scan_thread};
 use crate::kernels::return_route::{ReturnTo, return_to};
+use crate::kernels::scoped::scoped;
 use crate::kernels::transitions::{
     Failure, Follow, State, Unwound, begin_close, begin_resume, catching_boundary, enter_pairs,
-    enter_protected, enter_resume_guards, enter_resume_level, exchange, follow, forget_pairs, kind,
+    enter_protected, enter_resume_guards, enter_resume_level, exchange, follow, kind,
     leave_boundary, leave_frame, park_activation, park_child, protected_count, publish,
-    rejoin_unwound, resume_body_error, resume_refusal, take_child, unwind_step,
+    rebase_pairs, rejoin_unwound, resume_body_error, resume_refusal, take_child, unwind_step,
 };
 
 pub(crate) enum Activation {
@@ -1404,7 +1405,7 @@ impl Lua {
                                     | "string.gsub"
                             )
                         );
-                        let saved = if reader || library {
+                        let active = if reader || library {
                             protected_dispatch_floor(stack, self.sync_dispatches).and_then(
                                 |(index, floor)| {
                                     let Activation::Protected(handler, base) = &stack[index] else {
@@ -1428,85 +1429,74 @@ impl Lua {
                                         }
                                         active
                                     });
-                                    Some((
-                                        exchange(&mut self.close_handler, active),
-                                        exchange(&mut self.close_dispatch_floor, floor),
-                                    ))
+                                    Some((active, floor))
                                 },
                             )
                         } else {
                             None
                         };
                         let trace_library = library
-                            && saved.is_some()
-                            && self.close_handler.is_some()
-                            && self.debug_state.failed.is_none();
-                        if trace_library {
-                            self.debug_state.failed = Some(Vec::new());
-                        }
-                        // Every frame has a debug slot. Count the storage of the
-                        // activations themselves.
-                        let previous_usage = if let Some(memory) = &mut self.test_heap
-                            && self.threads.yield_depth != Some(self.depth + 1)
-                        {
-                            let active = memory.frames.active;
-                            memory.frames.active += stack.capacity();
-                            Some(active)
-                        } else {
-                            None
-                        };
-                        let rows = self.debug_state.stack.len();
-                        let result = if !tail
-                            && redirects == 0
-                            && name.is_none()
-                            && matches!(
-                                target,
-                                Value::Native(
-                                    "coroutine.resume"
-                                        | "string.gsub"
-                                        | "string.format"
-                                        | "print"
-                                        | "tostring"
-                                        | "ipairsaux"
-                                        | "math.min"
-                                        | "math.max"
-                                ) | Value::Function(_)
-                            )
-                            && let Some(Activation::Lua(caller)) = stack.last()
-                            && caller.release_arguments(self, &target, &args)
-                        {
-                            let outcome = self.invoke_transferred(target.clone(), args);
-                            if let Ok(values) = &outcome {
-                                self.roots.values(values);
-                            }
-                            outcome
-                        } else {
-                            let label = name
-                                .take()
-                                .map(|(n, k): (&str, &'static str)| (n.as_bytes(), k));
-                            let outcome = self.invoke_scoped(target.clone(), args, label, false);
-                            if let Ok(values) = &outcome {
-                                self.roots.values(values);
-                            }
-                            outcome
-                        };
-                        if let Some(usage) = previous_usage {
-                            self.test_heap_mut().frames.active = usage;
-                        }
-                        if trace_library {
-                            self.debug_state.failed = None;
-                        }
-                        if let Some((previous, floor)) = saved {
-                            self.close_dispatch_floor = floor;
-                            if library && result.is_err() {
-                                *resumed_error =
-                                    self.close_handler.as_ref().is_some_and(|h| h.transformed);
-                            }
-                            let defer = self
-                                .close_handler
+                            && active
                                 .as_ref()
-                                .is_some_and(|handler| handler.defer_closers);
-                            exchange(&mut self.close_handler, previous);
+                                .is_some_and(|(handler, _)| handler.is_some())
+                            && self.debug_state.failed.is_none();
+                        let rows = self.debug_state.stack.len();
+                        let (result, installed) = scoped(self, active, |vm: &mut Self| {
+                            if trace_library {
+                                vm.debug_state.failed = Some(Vec::new());
+                            }
+                            // Every frame has a debug slot. Count the storage of the activations.
+                            let previous_usage = if let Some(memory) = &mut vm.test_heap
+                                && vm.threads.yield_depth != Some(vm.depth + 1)
+                            {
+                                let active = memory.frames.active;
+                                memory.frames.active += stack.capacity();
+                                Some(active)
+                            } else {
+                                None
+                            };
+                            let outcome = if !tail
+                                && redirects == 0
+                                && name.is_none()
+                                && matches!(
+                                    target,
+                                    Value::Native(
+                                        "coroutine.resume"
+                                            | "string.gsub"
+                                            | "string.format"
+                                            | "print"
+                                            | "tostring"
+                                            | "ipairsaux"
+                                            | "math.min"
+                                            | "math.max"
+                                    ) | Value::Function(_)
+                                )
+                                && let Some(Activation::Lua(caller)) = stack.last()
+                                && caller.release_arguments(vm, &target, &args)
+                            {
+                                vm.invoke_transferred(target.clone(), args)
+                            } else {
+                                let label = name
+                                    .take()
+                                    .map(|(n, k): (&str, &'static str)| (n.as_bytes(), k));
+                                vm.invoke_scoped(target.clone(), args, label, false)
+                            };
+                            if let Ok(values) = &outcome {
+                                vm.roots.values(values);
+                            }
+                            if let Some(usage) = previous_usage {
+                                vm.test_heap_mut().frames.active = usage;
+                            }
+                            if trace_library {
+                                vm.debug_state.failed = None;
+                            }
+                            outcome
+                        });
+                        if let Some((handler, _)) = installed {
+                            if library && result.is_err() {
+                                *resumed_error = handler.as_ref().is_some_and(|h| h.transformed);
+                            }
+                            let defer = handler.is_some_and(|h| h.defer_closers);
                             if defer
                                 && result.is_err()
                                 && !self.threads.closing_self()
@@ -2098,8 +2088,7 @@ impl Lua {
             // message handler saw the failing depth, while recovery runs
             // from the resumer's saved level, even without an earlier yield.
             if coroutine_resume {
-                self.native_depth = native_floor;
-                forget_pairs(stack);
+                rebase_pairs(stack, &mut self.native_depth, native_floor);
             } else {
                 repay_region(
                     stack,
@@ -2325,8 +2314,7 @@ impl Lua {
         {
             (self.threads.peer_recovered, self.threads.peer_resume_depth) = parent;
         }
-        exchange(&mut self.native_depth, outer_depth);
-        forget_pairs(&mut stack);
+        rebase_pairs(&mut stack, &mut self.native_depth, outer_depth);
         if !self.threads.unwound.is_empty() {
             // The reset closes them from the top of the restored stack.
             let mut frames = std::mem::take(&mut self.threads.unwound);
