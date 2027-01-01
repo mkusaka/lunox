@@ -89,6 +89,7 @@ union of the baseline and the separately profiled fixture comparisons.
 | File | Lines, before → after | Branch arcs, before → after | Remaining | Differences |
 | --- | --- | --- | --- | --- |
 | `llex.c` | 305/310 → 308/310 | 235/243 → 241/243 | Lexical element and line-count limits | Trailing backslash at EOF, fixed |
+| `lparser.c` | 1064/1070 → 1066/1070 | 434/468 → 450/468 | Invariants, emergency GC, build configuration, constructor size and loop span | Loop span diagnostic, reported to lowering lane |
 
 `llex-coverage.lua` compares the EOF errors inside `load` in both source
 and binary runs. `load('return "' .. string.char(92), '=lexer')` reported
@@ -97,6 +98,26 @@ The lexer now uses the same EOF diagnostic for both paths. The remaining
 `save` limit (66–67) needs a token whose buffer approaches `MAX_SIZE`,
 beyond the test allocation budget; `inclinenumber` (171–172) needs
 `INT_MAX - 1` newline events, beyond the test input/time budget.
+
+`lparser-coverage.lua` compares upvalue const errors, long diagnostic
+names, nested global declarations, pending gotos and table/index assignment
+conflicts. The remaining parser counters:
+
+- 319: the merged test receives a name only from declared const locals,
+  upvalue descriptors or the string key of a read-only global; none is null.
+- 398, 780, 821: a captured name is already anchored by the declaring
+  prototype (or fixed for `_ENV`); black child prototypes do not introduce
+  a new white binding name. `addprototype` installs a freshly white child.
+  `open_func` sees that child white or gray, or reassigns the main proto's
+  existing source pointer (which a black proto cannot keep white).
+- 1050: constructor field count limit at `INT_MAX / 2`; out of test budget.
+- 1653–1654: reachable long loop, diagnostic difference under
+  [porting.md](porting.md); not counted as a passing comparison.
+- 2055, 2094–2096: `LUA_COMPAT_GLOBAL=1` leaves `global` as `TK_NAME`,
+  which takes the contextual keyword dispatch instead of `TK_GLOBAL`.
+- 2163, 2180, 2182: fixed `_ENV` cannot be white; no ordinary GC step
+  between initial parser closure/prototype allocations and their barriers
+  (or the startup barrier at 821). Allocation refusal is a separate lane.
 
 ## Full baseline
 
