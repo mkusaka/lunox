@@ -1995,7 +1995,7 @@ verus! {
 //         // lua_load catches every error up to "loadend".
 //         self.debug_state.add_guards(1);
 //         if let Some(peer) = &mut self.peer {
-//             peer.load_sources.push(None);
+//             peer.loads.push(LoadScope::default());
 //         }
 //     }
 //     n = s.top();

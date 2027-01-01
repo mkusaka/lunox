@@ -1929,7 +1929,10 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
             (vm, """            if self.peer.is_some()
                 && let Ok((_, _, count)) = &parsed
             {
-                self.collector.parser_tables = self.collector.parser_tables.saturating_add(*count);
+                self.collector.parser_tables = self
+                    .collector
+                    .parser_tables
+                    .saturating_add(count - usize::from(materialized_cache));
             }"""),
             (rust, "self.collector.parser_tables = 0;"),
         ):

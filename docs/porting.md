@@ -156,10 +156,19 @@ after `return ` stops after 25 loads, where Lua permits 99. More active
 parser levels lower this limit, since they share the same Rust stack.
 With a custom allocator, the guest text parser grows its scanner anchor
 from one hash node to two before asking the reader for more input.
-The loader matrix checks the 48-byte reservation and retry against Lua
-5.5.1. A permanent refusal returns nil and `not enough memory` before the
-next reader call. The constant-cache table header and later scanner growth
-still lack matching reservations.
+The loader matrix checks the 48-byte reservation and emergency GC before
+retry against Lua 5.5.1. A permanent refusal returns nil and `not enough
+memory` before the next reader call. The main constant cache also reserves
+its 48-byte table header before the scanner grows. The quota fixture checks
+permanent refusal, a successful retry after emergency reclamation, and release
+after loading. Later scanner growth and the constant caches for child
+prototypes still lack matching reservations.
+
+With a custom allocator, C text loads use the cache as a key and value in
+the scanner anchor. A reader that keeps the anchor can inspect the cache
+during a refill and after a syntax error. A successful parse removes the
+cache entry even when the reader keeps the anchor alive. The individual
+cached constants remain outside this model.
 The loader matrix also checks emergency reclamation on the guest text
 parser's main `_ENV` descriptor shrink from 64 to 16 bytes. With automatic
 GC stopped, the EOF reader drops an unfinalizable userdata. Both Lua
@@ -167,8 +176,8 @@ GC stopped, the EOF reader drops an unfinalizable userdata. Both Lua
 successful retry and a second refusal. The same test also drops an empty
 table in the EOF reader and checks its allocator release before the retry.
 The worker delivers swept identities and userdata disposals at that point.
-Other guest parser reservations still retry locally. Reclaimed string
-copies and thread allocations still follow the ordinary release boundary.
+Reclaimed string copies and thread allocations still follow the ordinary
+release boundary.
 A return hook that observes the `debug.sethook` call installing it sees
 one temporary table there, where Lua shows the arguments and two tables.
 In the C host, a C function called from Lua code keeps its arguments
