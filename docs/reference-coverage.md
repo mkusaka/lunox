@@ -56,6 +56,9 @@ separately profiled source and generated-binary comparisons.
 | `lcorolib.c` | 94/100 → 95/100 | 31/37 → 33/37 | Stack and allocation refusal, unreachable status default |
 | `ldblib.c` | 235/245 → 241/245 | 91/106 → 101/106 | Stack refusal, C userdata slots and external hooks |
 | `loadlib.c` | 155/216 → 214/216 | 49/82 → 81/82 | Successful native root search unavailable in generic build |
+| `lvm.c` | 857/916 → 907/916 | 720/1011 → 948/1011 | C API, size and bytecode guards; remaining dispatch/GC arcs |
+| `ldo.c` | 428/459 → 433/459 | 170/210 → 174/210 | Stack and allocation limits; C-only calls, continuations and hooks |
+| `ldebug.c` | 372/417 → 410/417 | 243/296 → 268/296 | Yielding C hook and wide-instruction name inference; residual debug-state arcs |
 
 `base-coverage.lua` reaches the conversion failures and signed radix paths,
 finalizer GC rejection, loading modes and environments, and the `dofile`
@@ -362,6 +365,27 @@ that disables hooks in `ldebug-coverage.lua`. Remaining counters:
 - 1136, 1139, 1142: Lua's loader enters a reserved C frame, anchors the
   table before reading, and starts with an empty `ZIO`; fixed mode `B`
   requires the C API.
+
+`vm-coverage.lua` compares register and constant arithmetic with and
+without a hook, mixed comparisons, metamethod fallbacks, and numeric for
+limits. `luaV_lessequal` (577–580) is the C API path, whereas Lua bytecode
+uses inlined order dispatch. A single-operand `luaV_concat` (691) is also
+for the C API; 711–713 require an oversized string. `EXTRAARG` (1970)
+is consumed by paired instructions, not dispatched from valid bytecode.
+Residual dispatch and GC arcs still need individual triage.
+
+`do-coverage.lua` compares dead-thread resumes, yielding closes and library
+continuations, mode errors, and the call-metamethod chain boundary. Remaining
+error paths include allocator refusal (113–114, 231–233, 342–345), panic
+outside a protected entry (126–144), stack growth/capacity (363–425, 700–763),
+C close-return flags (586–609, 841–843), and a C hook or `lua_yieldk`
+continuation (927–938, 1023–1035).
+
+`debug-core-coverage.lua` checks debug line tables for regular, variadic and
+stripped functions, names of metamethods, hook and finalizer calls, and
+upvalue operand diagnostics. The residual lines are the `LOADKX` name
+lookup (528, requiring a wide constant at a debug-sensitive site) and the
+C hook-yield path (953–954, 972–975); a Lua debug hook cannot yield there.
 
 ## Full baseline
 

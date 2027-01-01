@@ -273,7 +273,8 @@ def lunox_args(name):
     return ("--temp-files",) if name in {"script-base-coverage", "script-debug-options",
                                         "script-table-sites", "script-deep-dofile-hook",
                                         "script-io-coverage", "script-os-coverage",
-                                        "script-package-coverage"} else ()
+                                        "script-do-coverage", "script-package-coverage",
+                                        "script-vm-coverage"} else ()
 
 
 def run(binary, source, *args):
