@@ -87,6 +87,7 @@
 <lunox::compiler::Parser<false>>::variable
 <lunox::lexer::Scanner<&[u8]>>::next_token::<true>
 <lunox::lexer::Scanner<&[u8]>>::number
+<lunox::lexer::Token as core::cmp::PartialEq>::eq
 <lunox::vm::DeferredSeed as core::hash::BuildHasher>::hash_one::<&usize>
 <lunox::vm::Lua>::alloc
 <lunox::vm::Lua>::argument_string
@@ -156,10 +157,23 @@
 <std::sync::once_lock::OnceLock<std::sync::reentrant_lock::ReentrantLock<core::cell::RefCell<alloc::io::buffered::linewriter::LineWriter<std::io::stdio::StdoutRaw>>>>>::initialize::<<std::sync::once_lock::OnceLock<std::sync::reentrant_lock::ReentrantLock<core::cell::RefCell<alloc::io::buffered::linewriter::LineWriter<std::io::stdio::StdoutRaw>>>>>::get_or_init<std::io::stdio::stdout::{closure#0}>::{closure#0}, !>
 <std::sys::fs::unix::File>::open_c
 <std::sys::sync::once::futex::Once>::call
+OUTLINED_FUNCTION_0
+OUTLINED_FUNCTION_29
+OUTLINED_FUNCTION_77
+__aarch64_cas4_acq
+__aarch64_cas8_acq
+__aarch64_cas8_relax
+__aarch64_ldadd8_acq_rel
+__aarch64_ldadd8_rel
+__aarch64_ldadd8_relax
+__aarch64_swp4_rel
+__aarch64_swp8_acq_rel
+__aarch64_swp8_rel
 __rustc::__rust_alloc
 alloc::boxed::box_new_uninit
 alloc::io::read::default_read_to_end::small_probe_read::<std::fs::File>
 btree_destroy
+call_weak_fn
 cli_entry::cli::execute
 cli_entry::lunox_cli_entry
 core::ptr::drop_glue::<alloc::collections::btree::map::BTreeMap<*const u8, alloc::rcs::rc::Rc<alloc::vec::Vec<u8>>>>
@@ -170,6 +184,8 @@ core::ptr::drop_glue::<alloc::vec::Vec<alloc::rcs::rc::Rc<core::cell::RefCell<al
 core::ptr::drop_glue::<alloc::vec::Vec<alloc::rcs::rc::Rc<core::cell::RefCell<lunox::vm::Value>>>>
 core::ptr::drop_glue::<alloc::vec::Vec<lunox::compiler::Binding>>
 core::ptr::drop_glue::<alloc::vec::Vec<lunox::vm::debug::CallSite>>
+core::ptr::drop_glue::<alloc::vec::Vec<std::collections::hash::map::HashMap<alloc::string::String, lunox::codegen::Label>>>
+core::ptr::drop_glue::<core::cell::lazy::LazyCell<lunox::vm::storage::Table>>
 core::ptr::drop_glue::<core::cell::once::OnceCell<std::collections::hash::map::HashMap<lunox::vm::KeyRef, usize>>>
 core::ptr::drop_glue::<core::iter::adapters::filter_map::FilterMap<core::iter::adapters::enumerate::Enumerate<core::iter::adapters::chain::Chain<core::iter::adapters::chain::Chain<core::option::IntoIter<std::ffi::os_str::OsString>, alloc::vec::into_iter::IntoIter<std::ffi::os_str::OsString>>, core::iter::adapters::peekable::Peekable<std::env::ArgsOs>>>, cli_entry::cli::run::{closure#6}>>
 core::ptr::drop_glue::<core::option::Option<alloc::boxed::Box<lunox::vm::test_api::Identities>>>
@@ -199,6 +215,8 @@ core::ptr::drop_glue::<std::collections::hash::map::HashMap<usize, lunox::kernel
 core::ptr::drop_glue::<std::collections::hash::map::HashMap<usize, lunox::vm::Callback, lunox::vm::DeferredSeed>>
 core::slice::memchr::memrchr_aligned
 core::str::converts::from_utf8
+init_have_lse_atomics
+init_have_sme
 lunox::chunk::decode
 lunox::chunk::encode::<false>
 lunox::chunk::executable
