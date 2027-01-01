@@ -1065,7 +1065,9 @@ impl Lua {
     #[inline]
     pub(super) fn lua_stack_limit(&self) -> usize {
         if self.threads.overflow_handler == Some(self.threads.current) {
-            ERROR_STACK
+            // luaD_checkstack also grows at equality. The emergency stack
+            // cannot grow again, so its last slot is not admissible.
+            ERROR_STACK - 1
         } else {
             MAX_STACK
         }
