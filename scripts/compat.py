@@ -275,7 +275,6 @@ def lunox_args(name):
                                         "script-table-sites", "script-deep-dofile-hook",
                                         "script-io-coverage", "script-os-coverage",
                                         "script-do-coverage", "script-package-coverage",
-                                        "script-temp-file-errors",
                                         "script-vm-coverage", "script-lstring-coverage",
                                         "script-lapi-coverage", "script-lauxlib-coverage"} else ()
 

@@ -15,9 +15,6 @@ mod countdown_kernel;
 pub(crate) use countdown_kernel::*;
 #[path = "../src/kernels/fetch.rs"]
 mod fetch_kernel;
-use fetch_kernel::fetch_at;
-#[path = "../src/kernels/suffix.rs"]
-mod suffix_kernel;
 
 verus! {
 type Result<T> = core::result::Result<T, ()>;
@@ -270,9 +267,8 @@ impl Frame {
             final(self).pc == old(self).pc + 1,
             out.is_ok(), out.unwrap() == delta(old(self).code@[old(self).pc as int])+16777215,
     {
-        match suffix_kernel::next_suffix(&self.code, &mut self.pc, suffix_kernel::SuffixKind::Extra,
-            suffix_kernel::raw_word, Ghost(self.code@)) {
-            Ok(word) => Ok(suffix_kernel::extra_payload(word)),
+        match fetch_kernel::fetch_extra_index(&self.code, &mut self.pc) {
+            Ok(index) => Ok(index),
             Err(_) => Err(()),
         }
     }

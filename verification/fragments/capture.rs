@@ -64,12 +64,10 @@ spec fn prior(values:Seq<Value>,id:usize) -> bool {
 spec fn fresh(l:&Layout,cells:Seq<Value>,log:Seq<super::Entry>,id:usize) -> bool {
     &&& id<usize::MAX
     &&& prior(cells,id) && prior(l.constants@,id) && prior(l.args@,id)
-    &&& forall |i:int| 0<=i<log.len() ==> match #[trigger] log[i] {
-        super::Entry::Write { at, value } => (value is Closure ==> value->Closure_0<id)
-            && (at.key is Closure ==> at.key->Closure_0<id),
-        super::Entry::CloseError(v) => v is Closure ==> v->Closure_0<id,
-        super::Entry::Closers(_) => true,
-    }
+    &&& forall |i:int| 0<=i<log.len() && #[trigger] log[i].value is Closure
+        ==> log[i].value->Closure_0<id
+    &&& forall |i:int| 0<=i<log.len() && #[trigger] log[i].at.key is Closure
+        ==> log[i].at.key->Closure_0<id
     &&& forall |i:int| 0<=i<l.bodies.len() ==> prior(#[trigger] l.bodies@[i].constants@,id)
 }
 

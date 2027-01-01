@@ -263,7 +263,6 @@ impl Locals {
 
     // Lower bound for the part of this frame below its callee. For
     // ordinary register calls the saved A operand is the exact cut.
-    #[cfg(feature = "c-host")]
     pub(super) fn caller_slots(&self) -> usize {
         use crate::opcode::{Instruction, Opcode};
         let extra = self

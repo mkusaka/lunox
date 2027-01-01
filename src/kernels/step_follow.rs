@@ -30,8 +30,8 @@ pub(crate) enum Follow<E> {
     // A running frame must not still own the previous call's charge.
     InvalidCharge,
     // A metamethod or iterator call has no native level left. The frame
-    // takes no charge. The run loop checks the pushed arguments before raising.
-    Overflow(&'static str, usize),
+    // takes no charge and the run loop raises.
+    Overflow(&'static str),
     Enter(ByteExit, CallName),
     // The frame leaves and runs its remaining close methods.
     Leave(ByteExit),
@@ -47,7 +47,7 @@ pub(crate) enum Follow<E> {
             if name.is_some() && *old(charged) {
                 out is InvalidCharge && *final(depth) == *old(depth) && *final(charged)
             } else if name.is_some() && native_call_error_at(*old(depth) as int + pending as int + 1).is_some() {
-                out == Follow::<E>::Overflow(native_call_error_at(*old(depth) as int + pending as int + 1).unwrap(), args@.len() as usize)
+                out == Follow::<E>::Overflow(native_call_error_at(*old(depth) as int + pending as int + 1).unwrap())
                     && *final(depth) == *old(depth) && *final(charged) == *old(charged)
             } else {
                 &&& out == Follow::<E>::Enter(ByteExit::TailCall(target, args), name)
@@ -76,7 +76,7 @@ pub(crate) fn follow<E>(
                     return Follow::InvalidCharge;
                 }
                 if let Some(error) = native_call_full(*depth, pending) {
-                    return Follow::Overflow(error, args.len());
+                    return Follow::Overflow(error);
                 }
                 charge_call(depth, charged);
             }

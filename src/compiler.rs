@@ -80,7 +80,6 @@ pub fn script_body(input: &[u8]) -> &[u8] {
 }
 
 /// Statement lines in lexical preorder, excluding nested function bodies.
-/// Each `for` block also records its closing `end` after its body.
 /// Shared across AST clones so suspended closures keep source positions.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FunctionLines {
@@ -1264,7 +1263,6 @@ impl<const STREAM: bool> Parser<'_, STREAM> {
             .unwrap_or(&mut self.main_scope)
             .hidden_registers += hidden;
         let body = self.loop_body("for", line)?;
-        self.lines.push(self.token_lines()[self.position - 1]);
         self.scopes
             .last_mut()
             .unwrap_or(&mut self.main_scope)

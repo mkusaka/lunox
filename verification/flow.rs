@@ -16,9 +16,6 @@ pub(crate) use flow_kernel::*;
 #[path = "../src/kernels/fetch.rs"]
 mod fetch_kernel;
 pub(crate) use fetch_kernel::*;
-#[path = "../src/kernels/suffix.rs"]
-mod suffix_kernel;
-pub(crate) use suffix_kernel::{SuffixError, SuffixKind, extra_payload, next_suffix, raw_word};
 
 verus! {
 type Result<T> = core::result::Result<T, &'static str>;

@@ -1,6 +1,34 @@
 local function length(value) return #value end
 local function negate(value) return -value end
 local function invert(value) return ~value end
+local function logical_not(value) return not value end
+
+local function unexpected()
+    error("primitive unary operation called a metamethod")
+end
+
+local numbers = debug.getmetatable(0)
+debug.setmetatable(0, {
+    __unm = unexpected,
+    __bnot = function(left, right)
+        assert(left == 1.5 and right == left)
+        return 17, 18
+    end,
+})
+assert(negate(3) == -3 and negate(1.5) == -1.5)
+assert(invert(3) == -4 and invert(3.0) == -4)
+assert(invert(1.5) == 17)
+debug.setmetatable(0, numbers)
+
+local strings = debug.getmetatable("")
+debug.setmetatable("", {__len = unexpected})
+assert(length("a\0b") == 3)
+debug.setmetatable("", strings)
+assert(length({5, 6}) == 2)
+
+local yes = setmetatable({}, {__not = unexpected})
+assert(not logical_not(yes) and not logical_not(0))
+assert(logical_not(false) and logical_not(nil))
 
 local named = setmetatable({}, {__name = "operand\255"})
 local missing = setmetatable({}, {__call = named})

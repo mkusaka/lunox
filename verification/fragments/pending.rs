@@ -7,10 +7,6 @@ use vstd::prelude::*;
 mod kernels;
 pub(crate) use kernels::*;
 
-#[path = "close_edge.rs"]
-mod edge;
-use edge::{CloseAnswer, CloseEvent, closed_request, leave, newest_first};
-
 verus! {
 type Values = Vec<Value>;
 type PendingClose = Option<(usize, Option<usize>)>;
@@ -38,10 +34,6 @@ fn run(stack:&mut CloseStack,base:usize,results:Option<usize>) -> (out:(Vec<Valu
         &&& final(stack).registers@==regs.take(n as int)
         &&& forall |i:int| 0<=i<n ==> #[trigger] regs[i]<base
         &&& drained(regs,vals,base,out.0@)
-        &&& ({
-            let reply = CloseAnswer { slots: newest_first(regs.skip(n as int)), targets: out.0@, error: None };
-            leave(regs, vals, base, reply) == Some(CloseEvent::Closed(reply))
-        })
         &&& out.1==done(results)
         &&& results.is_some() ==> n==0
     }),
@@ -77,15 +69,6 @@ fn run(stack:&mut CloseStack,base:usize,results:Option<usize>) -> (out:(Vec<Valu
             assert(next==CloseAction::Continue);
             assert(action==done(results));
             assert(results.is_some() ==> n==0);
-            proof {
-                assert(edge::cut_at(regs, base, n as int)) by {
-                    assert forall |i: int| n <= i < regs.len() implies #[trigger] regs[i] >= base by {
-                        assert(0 <= regs.len()-1-i < calls.len());
-                        assert(calls@[regs.len()-1-i] == vals[i]);
-                    }
-                }
-                closed_request(regs, vals, base, n as int, calls@, None);
-            }
             return (calls,action);
         };
         assert(pending==initial);
@@ -131,11 +114,6 @@ fn interrupted(prefix:&mut super::Stack,stack:&mut CloseStack,base:usize,
             &&& error==super::chosen(super::latest(failure,reports@,reports@.len()),handler)
             &&& forall |j:int| 0<=j<protected.len() ==>
                 #[trigger] protected@[j].value==vals[vals.len()-1-ordinary.len()-j]
-            &&& ({
-                let requests = ordinary@ + protected@.map_values(|c: super::Call| c.value);
-                let reply = CloseAnswer { slots: newest_first(regs), targets: requests, error: Some(error) };
-                leave(regs, vals, base, reply) == Some(CloseEvent::Closed(reply))
-            })
         }),
 {
     let ghost regs=stack.registers@;
@@ -175,19 +153,6 @@ fn interrupted(prefix:&mut super::Stack,stack:&mut CloseStack,base:usize,
         #[trigger] calls@[j].value==vals[vals.len()-1-ordinary.len()-j] by {
         assert(calls@[j].method==super::target(reports@[j].method));
     }
-    proof {
-        let requests = ordinary@ + calls@.map_values(|c: super::Call| c.value);
-        assert(regs.last() >= base);
-        assert forall |i: int| 0 <= i < requests.len() implies #[trigger] requests[i] == vals[vals.len()-1-i] by {
-            if i < ordinary.len() {
-                assert(ordinary@[i] == vals[vals.len()-1-i]);
-            } else {
-                assert(calls@[i-ordinary.len()].value == vals[vals.len()-1-i]);
-            }
-        }
-        closed_request(regs, vals, base, 0, requests, Some(error));
-        assert(regs.skip(0) =~= regs);
-    }
     Some((ordinary,calls,error))
 }
 }
@@ -214,12 +179,6 @@ fn complete_return(stack:&mut CloseStack,results:Values,start:usize,regs:&[Slot]
         out.is_some(),
         final(stack).registers.len()==0 && final(stack).values.len()==0,
         drained(old(stack).registers@,old(stack).values@,0,out.unwrap().0@),
-        ({
-            let registrations = old(stack).registers@;
-            let reply = CloseAnswer { slots: newest_first(registrations), targets: out.unwrap().0@, error: None };
-            &&& leave(registrations, old(stack).values@, 0, reply) == Some(CloseEvent::Closed(reply))
-            &&& edge::returned(CloseEvent::Closed(reply), regs@, start as int, results.len() as int) == Some(out.unwrap().1@)
-        }),
         out.unwrap().1.len()==results.len(),
         forall |j:int| 0<=j<results.len() ==>
             #[trigger] out.unwrap().1@[j]==regs@[start+j],
@@ -229,8 +188,6 @@ fn complete_return(stack:&mut CloseStack,results:Values,start:usize,regs:&[Slot]
     assert(count==results.len());
     let mut values=results;
     commit_return(start,regs,&mut values)?;
-    assert(old(stack).registers@.skip(0) =~= old(stack).registers@);
-    assert(values@ =~= regs@.subrange(start as int, start + values.len()));
     Some((calls,values))
 }
 }

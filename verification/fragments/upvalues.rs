@@ -43,7 +43,7 @@ pub(crate) open spec fn resolved(locals:Seq<(String,usize)>,before:Seq<String>,a
     }
 }
 
-pub(crate) closed spec fn extends(before:Seq<String>,after:Seq<String>) -> bool {
+spec fn extends(before:Seq<String>,after:Seq<String>) -> bool {
     before.len()<=after.len() && (forall |j:int| 0<=j<before.len() ==> after[j]==before[j])
 }
 
@@ -52,14 +52,14 @@ spec fn first(slots:Seq<String>,name:Seq<char>,index:int) -> bool {
         && (forall |j:int| 0<=j<index ==> slots[j]@!=name)
 }
 
-pub(crate) closed spec fn selects(locals:Seq<(String,usize)>,parent:Seq<String>,name:Seq<char>,d:Upvalue) -> bool {
+spec fn selects(locals:Seq<(String,usize)>,parent:Seq<String>,name:Seq<char>,d:Upvalue) -> bool {
     d.kind==0 && match lowering::lookup(locals,name,locals.len()) {
         Some(reg) => d.in_stack && d.index==reg,
         None => !d.in_stack && first(parent,name,d.index as int),
     }
 }
 
-pub(crate) closed spec fn available(locals:Seq<(String,usize)>,before:Seq<String>,outer:&HashSet<String>,name:Seq<char>) -> bool {
+spec fn available(locals:Seq<(String,usize)>,before:Seq<String>,outer:&HashSet<String>,name:Seq<char>) -> bool {
     match lowering::lookup(locals,name,locals.len()) {
         Some(reg) => reg<=255,
         None => visible(outer,name) || !absent(before,name),
@@ -75,6 +75,51 @@ proof fn stable(locals:Seq<(String,usize)>,before:Seq<String>,after:Seq<String>,
     }
 }
 
+// Construct the descriptor vector in child first-use order. Appending
+// a new parent capture cannot change the selection of any earlier entry.
+fn descriptors(locals:&[(String,usize)],captured:&mut Vec<String>,outer:&HashSet<String>,
+               names:&[String]) -> (out:Option<Vec<Upvalue>>)
+    requires
+        hash_set_inv(outer), names.len()<=255, old(captured).len()+names.len()<=256,
+        forall |j:int| 0<=j<names.len() ==>
+            available(locals@,old(captured)@,outer,#[trigger] names@[j]@),
+    ensures out.is_some(), out.unwrap().len()==names.len(),
+        extends(old(captured)@,final(captured)@),
+        final(captured).len()<=old(captured).len()+names.len(),
+        forall |j:int| 0<=j<names.len() ==>
+            selects(locals@,final(captured)@,names@[j]@,#[trigger] out.unwrap()@[j]),
+{
+    let mut slots = Vec::new();
+    while slots.len()<names.len()
+        invariant
+            hash_set_inv(outer), slots.len()<=names.len()<=255,
+            old(captured).len()+names.len()<=256,
+            extends(old(captured)@,captured@),
+            captured.len()<=old(captured).len()+slots.len(),
+            forall |j:int| 0<=j<names.len() ==>
+                available(locals@,old(captured)@,outer,#[trigger] names@[j]@),
+            forall |j:int| 0<=j<slots.len() ==>
+                selects(locals@,captured@,names@[j]@,#[trigger] slots@[j]),
+        decreases names.len()-slots.len(),
+    {
+        let i = slots.len();
+        let name = names[i].as_str();
+        let ghost before = captured@;
+        assert(available(locals@,before,outer,name@));
+        let (stack,index) = resolve_parent(locals,captured,outer,name)?;
+        let slot = child_upvalue(stack,index)?;
+        assert(extends(before,captured@));
+        assert(selects(locals@,captured@,name@,slot));
+        let ghost prior = slots@;
+        slots.push(slot);
+        assert forall |j:int| 0<=j<slots.len() implies
+            selects(locals@,captured@,names@[j]@,#[trigger] slots@[j]) by {
+            if j<i { stable(locals@,before,captured@,names@[j]@,prior[j]); }
+        }
+    }
+    Some(slots)
+}
+
 // Link the generated descriptor vector to the parent return optimization.
 fn child_closes(locals:&[(String,usize)],captured:&mut Vec<String>,outer:&HashSet<String>,
                 names:&[String]) -> (out:Option<bool>)
@@ -86,7 +131,7 @@ fn child_closes(locals:&[(String,usize)],captured:&mut Vec<String>,outer:&HashSe
         out.unwrap() == (exists |j:int| 0<=j<names.len() &&
             lowering::lookup(locals@,#[trigger] names@[j]@,locals@.len()).is_some()),
 {
-    let slots = descriptors(locals,captured,outer,names).ok()?;
+    let slots = descriptors(locals,captured,outer,names)?;
     let closes = super::captures_stack(&slots);
     assert forall |j:int| 0<=j<names.len() implies
         slots@[j].in_stack == lowering::lookup(locals@,#[trigger] names@[j]@,locals@.len()).is_some() by {
@@ -138,7 +183,7 @@ fn materialize(locals:&[(String,usize)],captured:&mut Vec<String>,outer:&HashSet
         out.is_some() ==> forall |j:int| 0<=j<names.len() ==>
             lexical(locals@,final(captured)@,names@[j]@,regs@,up@,#[trigger] out.unwrap()@[j]),
 {
-    let ds = descriptors(locals,captured,outer,names).ok()?;
+    let ds = descriptors(locals,captured,outer,names)?;
     proof {
         if up.len()>=captured.len() {
             assert forall |j:int| 0<=j<ds.len() implies

@@ -739,6 +739,9 @@ impl<I: Input> Scanner<I> {
         if self.peek().is_some() {
             self.save_current(scratch)?;
         }
+        // Lua terminates the saved spelling after reading the offending
+        // byte's successor. This save can grow a full lexer buffer.
+        self.reserve_lexeme(*scratch + 1)?;
         Err(message)
     }
 

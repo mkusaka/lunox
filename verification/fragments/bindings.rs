@@ -10,25 +10,7 @@ use super::Value;
 struct Address { table:usize, key:Value }
 
 #[derive(Clone, Copy)]
-enum Entry { Write { at: Address, value: Value }, Closers(Ghost<Seq<usize>>), CloseError(Value) }
-
-// A snapshot and its source Store share the close stack. Raw table
-// reads skip its entries, and only TBC/CLOSE may change the stack.
-#[verifier::opaque]
-spec fn close_slots(log: Seq<Entry>) -> Seq<usize>
-    decreases log.len(),
-{
-    if log.len() == 0 { Seq::empty() }
-    else if let Entry::Closers(slots) = log.last() { slots@ }
-    else { close_slots(log.drop_last()) }
-}
-
-proof fn close_slots_after(log: Seq<Entry>, entry: Entry)
-    ensures close_slots(log.push(entry)) == match entry { Entry::Closers(s) => s@, _ => close_slots(log) },
-{
-    reveal_with_fuel(close_slots, 1);
-    assert(log.push(entry).drop_last() =~= log);
-}
+struct Entry { at:Address, value:Value }
 
 struct Layout {
     strings:Vec<Vec<u8>>,
@@ -150,12 +132,9 @@ fn resolve(l:&Layout, cells:&Vec<Value>, src:Source) -> (v:Value)
 spec fn raw(log:Seq<Entry>, addr:Address) -> Value
     decreases log.len()
 {
-    if log.len()==0 { Value::Nil } else {
-        match log.last() {
-            Entry::Write { at, value } if at == addr => value,
-            _ => raw(log.drop_last(),addr),
-        }
-    }
+    if log.len()==0 { Value::Nil }
+    else if log.last().at==addr { log.last().value }
+    else { raw(log.drop_last(),addr) }
 }
 
 fn lookup(log:&Vec<Entry>, addr:Address) -> (v:Value)
@@ -171,23 +150,20 @@ fn lookup(log:&Vec<Entry>, addr:Address) -> (v:Value)
         n-=1;
         let e=log[n];
         assert(prefix.last()==e);
-        if let Entry::Write { at, value } = e {
-            if at == addr { return value; }
-        }
+        if e.at==addr { return e.value; }
         assert(prefix.drop_last() =~= log@.take(n as int));
     }
     Value::Nil
 }
 
 proof fn last_write(log:Seq<Entry>, entry:Entry, addr:Address)
-    ensures raw(log.push(entry),addr) == match entry {
-        Entry::Write { at, value } if at == addr => value, _ => raw(log,addr),
-    },
+    ensures raw(log.push(entry),addr) ==
+        if addr==entry.at {entry.value} else {raw(log,addr)},
 {
     assert(log.push(entry).drop_last() =~= log);
 }
 
-spec fn supported_key(v:Value) -> bool { v is Int || v is Text || v is Table }
+spec fn supported_key(v:Value) -> bool { v is Int || v is Text }
 
 spec fn valid(l:&Layout, cells:Seq<Value>, action:Action) -> bool {
     match action {
@@ -225,7 +201,7 @@ spec fn stores(l:&Layout, cells:Seq<Value>, log:Seq<Entry>, action:Action) -> Se
     match action {
         Action::Store(base,key,value) => {
             let addr=Address{table:read(l,cells,base)->Table_0,key:read(l,cells,key)};
-            log.push(Entry::Write {at:addr,value:read(l,cells,value)})
+            log.push(Entry{at:addr,value:read(l,cells,value)})
         },
         _ => log,
     }
@@ -258,7 +234,7 @@ fn step(l:&Layout, s:&mut State, word:u32)
             let k=resolve(l,&s.cells,key);
             let v=resolve(l,&s.cells,value);
             if let Value::Table(t)=table {
-                s.log.push(Entry::Write {at:Address{table:t,key:k},value:v});
+                s.log.push(Entry{at:Address{table:t,key:k},value:v});
             }
         }
     }
@@ -295,7 +271,7 @@ proof fn store_then_read(l:&Layout,cells:Seq<Value>,log:Seq<Entry>,
     }),
 {
     let addr=Address{table:read(l,cells,base)->Table_0,key:read(l,cells,key)};
-    last_write(log,Entry::Write {at:addr,value:read(l,cells,value)},addr);
+    last_write(log,Entry{at:addr,value:read(l,cells,value)},addr);
 }
 
 spec fn trace(l:&Layout,cells:Seq<Value>,log:Seq<Entry>,code:Seq<u32>)

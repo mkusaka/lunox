@@ -33,12 +33,15 @@ impl Lua {
     }
 
     pub(super) fn take_protected_error(&mut self, message: &str) -> Value {
-        self.debug_state.stack_error_top = None;
         match self.pending_error.take() {
             Some(Value::Nil) => self.generated_diagnostic("<no error object>"),
             Some(value) => value,
             None => self.generated_diagnostic(message),
         }
+    }
+
+    pub(super) fn apply_handler(&mut self, handler: Value, message: &str) -> Value {
+        self.retry_handler(handler, None, message)
     }
 
     // Keep the original protected frame's cell across nested attempts.
@@ -50,8 +53,8 @@ impl Lua {
         message: &str,
     ) -> Value {
         let previous = self.threads.overflow_handler;
-        let overflow_top = self.debug_state.stack_error_top.take();
-        if overflow_top.is_some() && super::coroutine::is_stack_overflow(message) {
+        // Explicit error objects can have the same text as a VM overflow.
+        if self.pending_error.is_none() && message == super::coroutine::STACK_OVERFLOW {
             self.threads.overflow_handler = Some(self.threads.current);
         }
         let mut error = self
@@ -63,21 +66,14 @@ impl Lua {
             self.threads.overflow_handler = previous;
             return error;
         }
-        let memory_message = |value: &Value| matches!(value, Value::Bytes(s) if s.as_slice() == b"not enough memory");
-        let portable = self.standalone_library_callbacks();
-        // Ordinary portable byte strings have Lua's short-string identity.
-        if memory_message(&error) && (portable || self.test_heap.is_some()) {
-            if let Some(heap) = &mut self.test_heap {
-                heap.handler_outcome = None;
-            }
+        if let Some(heap) = &mut self.test_heap
+            && matches!(&error, Value::Bytes(s) if s.as_slice() == b"not enough memory")
+        {
+            heap.handler_outcome = None;
             self.threads.overflow_handler = previous;
             return error;
         }
         let initial = self.native_depth;
-        let previous_slot = self.debug_state.stack_func;
-        if let Some(top) = overflow_top {
-            self.debug_state.stack_func = top;
-        }
         let mut exhausted = true;
         let mut result = super::bytes("error in error handling");
         let mark = self.roots.mark();
@@ -120,24 +116,6 @@ impl Lua {
                 }
                 // The callers go on to the reset. Nobody handles this error.
                 Err(_) if self.threads.closing_self() => break,
-                Err(msg)
-                    if portable
-                        && self
-                            .pending_error
-                            .as_ref()
-                            .map_or(msg == "not enough memory", memory_message) =>
-                {
-                    result = self.take_protected_error(&msg);
-                    exhausted = false;
-                    break;
-                }
-                Err(msg)
-                    if self.threads.overflow_handler == Some(self.threads.current)
-                        && msg.ends_with("error in error handling")
-                        && self.pending_error.is_none() =>
-                {
-                    break;
-                }
                 Err(msg) => {
                     // Root the live cells, not the original argument. The
                     // handler may have overwritten its parameter before failing.
@@ -173,7 +151,6 @@ impl Lua {
         self.roots.restore(mark);
         self.roots.value(&result);
         self.native_depth = initial;
-        self.debug_state.stack_func = previous_slot;
         self.threads.overflow_handler = previous;
         result
     }

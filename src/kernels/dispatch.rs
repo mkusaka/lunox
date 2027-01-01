@@ -4,8 +4,6 @@ use super::*;
 #[cfg(not(verus_keep_ghost))]
 use crate::kernels::detach::detach_from;
 #[cfg(not(verus_keep_ghost))]
-use crate::kernels::finalization::close_arguments;
-#[cfg(not(verus_keep_ghost))]
 use crate::kernels::metamethod_site::{concat_pair, metamethod_site};
 #[cfg(not(verus_keep_ghost))]
 use crate::numeric_loop::Control;
@@ -19,7 +17,7 @@ use crate::vm::bytevm::{
     primitive_math, register_loop::accelerate, whole_float,
 };
 #[cfg(not(verus_keep_ghost))]
-use crate::vm::{Lua, Value};
+use crate::vm::{Lua, Value, Values};
 #[cfg(not(verus_keep_ghost))]
 type Result<T> = std::result::Result<T, String>;
 
@@ -40,7 +38,7 @@ macro_rules! dispatch_word {
                 }
             }
             Opcode::Varargprep => vararg_prep($vm, $r)?,
-            Opcode::Vararg => $vm.checked_vararg($r, $ins)?,
+            Opcode::Vararg => vararg($vm, $r, $ins)?,
             _ => {
                 if let Some($step) = execute($vm, $r, $name, $ins)? {
                     $leave
@@ -351,20 +349,15 @@ pub(crate) fn concat_step(
 // A __close call discards its results. Delivering them resumes the same
 // CLOSE or RETURN.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    ensures close_request(*old(r), *final(r), handler, value, out),
+    ensures final(r).suspension.waiting == Some(Destination::Discard),
+        out == Step::Call(handler, args, Some(("close", "metamethod"))),
+        *final(r) == (Frame { suspension: final(r).suspension, ..*old(r) }),
+        final(r).suspension.paused_hook == old(r).suspension.paused_hook,
 ))]
 #[inline(always)]
-pub(crate) fn close_call(r: &mut Frame, handler: Option<Value>, value: Value) -> Result<Step> {
-    let Some(handler) = handler else {
-        r.closing = None;
-        return Err(Lua::missing_close_method());
-    };
+pub(crate) fn close_call(r: &mut Frame, handler: Value, args: Values) -> Step {
     r.suspension.waiting = Some(Destination::Discard);
-    Ok(Step::Call(
-        handler,
-        close_arguments(value, None),
-        Some(("close", "metamethod")),
-    ))
+    Step::Call(handler, args, Some(("close", "metamethod")))
 }
 
 // Lua sets top to the end of the arguments before resolving __call.

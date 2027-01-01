@@ -22,7 +22,7 @@
 //!
 //! VM, arbitrary answers that leave the frame's registers, pc, top and
 //! spill alone except where said: upvalue, set_upvalue (which may write the value to one
-//! register, the case of a cell shared with this frame),
+//! register, the case of a cell shared with this frame), assign_op,
 //! new_table, new_closure, hidden_argument,
 //! start_close, track_local, track_iterator,
 //! expose, hooked, has_metatable, concat_registers (a run it returns
@@ -41,10 +41,8 @@
 //! A helper probe models the raw fields as they are after any hook edits.
 //! Index reads use lookup_chain, with storage normalization, raw probes,
 //! constant-key materialization and error formatting supplied by the VM.
-//! Index writes use assign_chain, with normalized keys, cached handler
-//! replies, capacity, and committing storage effects supplied by the VM.
-//! The unary path uses register_unary, with primitive results, raw method
-//! lookup, and rejection diagnostics supplied by the VM.
+//! Unary dispatch uses register_unary with VM-supplied primitive/miss
+//! values, float integrality, raw probes, callability and diagnostics.
 //!
 //! primitive_math, Control::prepare and Control::advance are arbitrary
 //! functions of their arguments.
@@ -65,15 +63,15 @@ pub(crate) use dispatch_kernel::*;
 #[path = "../src/kernels/binary_fallback.rs"]
 mod binary_fallback_kernel;
 use binary_fallback_kernel::{BinaryRoute, arithmetic_helper_operation, binary_fallback, binary_route};
+#[path = "../src/kernels/unary.rs"]
+mod unary_kernel;
+use unary_kernel::register_unary;
 #[path = "../src/kernels/fallback.rs"]
 mod fallback_kernel;
 use fallback_kernel::{arithmetic_event_index, arithmetic_operands};
 #[path = "../src/kernels/index_chain.rs"]
 mod index_chain_kernel;
 use index_chain_kernel::lookup_chain;
-#[path = "../src/kernels/index_assign.rs"]
-mod index_assign_kernel;
-use index_assign_kernel::assign_chain;
 #[path = "../src/kernels/at.rs"]
 mod at_kernel;
 pub(crate) use at_kernel::*;
@@ -82,40 +80,16 @@ mod continuation_kernel;
 #[path = "../src/kernels/fetch_at.rs"]
 mod fetch_kernel;
 use fetch_kernel::fetch_at;
-#[path = "../src/kernels/suffix.rs"]
-mod suffix_kernel;
-use suffix_kernel::{SuffixKind, extra_payload, list_offset, next_suffix, suffix_kind};
-#[path = "../src/kernels/operands.rs"]
-mod operands_kernel;
-use operands_kernel::{branch_target, result_end};
-#[path = "../src/kernels/concat.rs"]
-mod concat_window_kernel;
-use concat_window_kernel::concat_window;
 #[path = "../src/kernels/handler_frames.rs"]
 mod handler_limits;
 use handler_limits::{native_call_full, native_call_error_at};
 #[path = "../src/kernels/step_follow.rs"]
 mod step_action;
 use step_action::{Follow, follow};
-#[path = "../src/kernels/close_registers.rs"]
-mod register_closers;
-use register_closers::pop_close_register;
-#[path = "../src/kernels/pending.rs"]
-mod pending_close;
-use pending_close::{CloseAction, advance_close, commit_return, pending_count};
-#[path = "../src/kernels/finalization.rs"]
-mod finalization;
-use finalization::close_arguments;
-#[path = "../src/kernels/unary_fallback.rs"]
-mod unary_fallback_kernel;
-use unary_fallback_kernel::register_unary;
 #[path = "../src/kernels/return_route.rs"]
 mod return_route;
 use return_route::{FrameKind, ReturnTo, return_to};
 pub(crate) use continuation_kernel::*;
-
-#[path = "fragments/tail_delivery.rs"]
-mod tail_delivery;
 
 verus! {
 type Result<T> = core::result::Result<T, Error>;
@@ -136,20 +110,19 @@ pub enum Value { Nil, Bool(bool), Int(i64), Float(Number), Bytes(u64), Table(usi
     Userdata(u64), Native(u64), Function(u64) }
 
 #[derive(Clone,Copy,PartialEq,Eq,Structural)]
-#[repr(u8)]
 enum Opcode { Move, Loadi, Loadf, Loadk, Loadkx, Loadfalse, Lfalseskip, Loadtrue, Loadnil,
     Getupval, Setupval, Gettabup, Gettable, Geti, Getfield, Settabup, Settable, Seti, Setfield,
     Newtable, SelfOp, Addi, Addk, Subk, Mulk, Modk, Powk, Divk, Idivk, Bandk, Bork, Bxork,
-    Shli, Shri, Add, Sub, Mul, Mod, Pow, Div, Idiv, Band, Bor, Bxor, Shl, Shr, Mmbin, Mmbini, Mmbink,
+    Shli, Shri, Add, Sub, Mul, Mod, Pow, Div, Idiv, Band, Bor, Bxor, Shl, Shr,
     Unm, Bnot, Not, Len, Concat, Close, Tbc, Jmp, Eq, Lt, Le, Eqk, Eqi, Lti, Lei, Gti, Gei,
-    Test, Testset, Call, Tailcall, Return, Return0, Return1, Forloop, Forprep, Tforprep, Tforcall,
-    Tforloop, Setlist, Closure, Vararg, Getvarg, Errnnil, Varargprep, Extraarg }
+    Test, Testset, Return0, Return1, Forloop, Forprep, Tforprep, Tforcall, Tforloop, Closure,
+    Getvarg, Errnnil, Call, Tailcall, Return, Setlist, Vararg, Varargprep,
+    Mmbin, Mmbini, Mmbink, Extraarg }
 
 // Decoded operands. The decoder itself is proved in instruction.rs.
 #[derive(Clone,Copy,PartialEq,Eq,Structural)]
-struct Instruction { raw: u32, ra: usize, rb: usize, rc: usize, flag: bool, ubx: usize, ssbx: i64, ssj: i64, ssb: i64, ssc: i64,
-    uvb: usize, tag: Option<Opcode> }
-type Word = (Opcode, Instruction);
+struct Instruction { ra: usize, rb: usize, rc: usize, flag: bool, ubx: usize, ssbx: i64, ssj: i64, ssb: i64, ssc: i64,
+    uvb: usize, offset: Option<usize>, tag: Option<Opcode> }
 
 // The values the spill may hold.
 pub open spec fn scalar_value(v: Value) -> bool { v is Nil || v is Bool || v is Int || v is Float }
@@ -172,9 +145,8 @@ impl Instruction {
     fn opcode(self) -> (op: Result<Opcode>)
         ensures op == if self.tag is Some { Ok(self.tag->0) } else { Err(raw()) },
     { if let Some(op) = self.tag { Ok(op) } else { fail() } }
-    fn table_offset(self, extra: usize) -> (n: Option<usize>) ensures n == list_base(self, extra) {
-        list_offset(self.flag, extra, ((self.raw >> 22) & 1023) as usize)
-    }
+    // Where SETLIST writes start. The decoder is not modelled.
+    fn table_offset(self, extra: usize) -> (n: Option<usize>) ensures n == self.offset { self.offset }
 }
 
 // Where a failure was blamed. cause keeps the original error object and
@@ -182,7 +154,7 @@ impl Instruction {
 #[derive(Clone,Copy)]
 enum Blame { Raw, Register(usize), Upvalue(usize), Assignment(bool,usize), Arithmetic(Instruction),
     Uncallable(usize), Global(usize), Loop, Unsupported, Instruction, Metamethod(&'static str), MalformedHelper,
-    IndexType(Value), IndexLimit, FieldKey, MissingClose, AssignmentLimit }
+    IndexType(Value), IndexLimit, FieldKey }
 
 #[derive(Clone,Copy)]
 struct Error { blame: Blame, cause: u64, pc: usize }
@@ -196,28 +168,6 @@ fn fail<T>() -> (out: Result<T>) ensures out == Err::<T,Error>(raw()) {
 enum Destination { Register(usize), Test(bool), Discard, Results(usize,usize) }
 enum Operation { Ready(Value), Call(Value, Vec<Value>, &'static str) }
 type Values = Vec<Value>;
-type Slot = Value;
-type PendingClose = Option<(usize, Option<usize>)>;
-
-struct CloseStack { registers: Vec<usize>, values: Vec<Slot> }
-
-impl CloseStack {
-    fn pop_from(&mut self, level: usize) -> (out: Option<Slot>)
-        requires old(self).registers.len() == old(self).values.len(),
-        ensures if old(self).registers.len() > 0 && old(self).registers@.last() >= level {
-            out == Some(old(self).values@.last()) && final(self).registers@ == old(self).registers@.drop_last()
-                && final(self).values@ == old(self).values@.drop_last()
-        } else { out is None && final(self).registers@ == old(self).registers@
-            && final(self).values@ == old(self).values@ },
-    { pop_close_register(&mut self.registers, &mut self.values, level) }
-}
-
-spec fn done(count: Option<usize>) -> CloseAction {
-    match count { Some(n) => CloseAction::Return(n), None => CloseAction::Continue }
-}
-
-fn live_result(slot: &Slot) -> (out: Value) ensures out == *slot { *slot }
-
 #[derive(Clone,Copy)]
 enum Pause { Instruction, Arithmetic(Instruction, usize) }
 enum ByteExit { Return(Vec<Value>), TailCall(Value, Vec<Value>) }
@@ -244,8 +194,11 @@ impl Suspension {
 }
 
 struct Frame {
-    regs: Vec<Value>, consts: Vec<Value>, pc: usize, code: Vec<Word>, max_stack: usize,
-    top: Option<usize>, suspension: Suspension, concat: Option<(usize,usize)>, closing: PendingClose,
+    regs: Vec<Value>, consts: Vec<Value>, pc: usize, codelen: usize, max_stack: usize,
+    top: Option<usize>, suspension: Suspension, concat: Option<(usize,usize)>,
+    // The words at pc: the offset if it is a JMP, the argument if it is an
+    // EXTRAARG and the word itself if it is an MMBIN.
+    pair_jmp: Option<i64>, extra_word: Option<usize>, helper_word: Option<Instruction>,
     stored: Ghost<Option<(usize,usize,Seq<Value>)>>, store_ok: bool, detached: Ghost<Set<int>>,
     // Open results past the registers that are not yet cells, and what a
     // result store may leave behind.
@@ -297,39 +250,16 @@ spec fn cleared(s: Seq<Value>, from: int) -> Seq<Value> {
 spec fn got(s: Seq<Value>, n: int) -> Result<Value> {
     if 0 <= n < s.len() { Ok(s[n]) } else { Err(raw()) }
 }
-spec fn target(r: Frame, off: int) -> bool { 0 <= r.pc + off < r.code.len() }
+spec fn target(r: Frame, off: int) -> bool { 0 <= r.pc + off < r.codelen }
 spec fn moved(r: Frame, pc: int) -> Frame { Frame { pc: pc as usize, ..r } }
 // A fetched word is consumed even when it has the wrong opcode.
-spec fn fetched(r: Frame) -> Frame { if r.pc < r.code.len() { moved(r, r.pc + 1) } else { r } }
-spec fn suffix_at(r: Frame, kind: SuffixKind) -> Option<Instruction> {
-    if r.pc < r.code.len() && suffix_kind(r.code@[r.pc as int].1.raw) == kind {
-        Some(r.code@[r.pc as int].1)
-    } else { None }
-}
-spec fn extra_at(r: Frame) -> Option<usize> {
-    match suffix_at(r, SuffixKind::Extra) {
-        Some(w) => Some(((w.raw >> 7) & 33554431u32) as usize),
-        None => None,
-    }
-}
-spec fn helper_at(r: Frame) -> Option<Instruction> { suffix_at(r, SuffixKind::Arithmetic) }
-spec fn pair_target(r: Frame) -> int {
-    r.pc + 1 + ((((suffix_at(r, SuffixKind::Jump)->0).raw >> 7) & 33554431u32) as int) - 16777215
-}
+spec fn fetched(r: Frame) -> Frame { if r.pc < r.codelen { moved(r, r.pc + 1) } else { r } }
 spec fn pairs(r: Frame) -> bool {
-    suffix_at(r, SuffixKind::Jump) is Some && 0 <= pair_target(r) < r.code.len()
+    r.pc < r.codelen && r.pair_jmp is Some && 0 <= r.pc + 1 + r.pair_jmp->0 < r.codelen
 }
+// The JMP paired with a test, as paired_jump leaves it.
 spec fn paired(r: Frame) -> Frame {
-    if pairs(r) { moved(r, pair_target(r)) } else { fetched(r) }
-}
-spec fn list_base(i: Instruction, extra: usize) -> Option<usize> {
-    let low = ((i.raw >> 22) & 1023u32) as int;
-    if !i.flag { Some(low as usize) }
-    else if extra * 1024 + low <= usize::MAX { Some((extra * 1024 + low) as usize) }
-    else { None }
-}
-spec fn raw_words(code: Seq<Word>) -> Seq<u32> {
-    Seq::new(code.len(), |i: int| code[i].1.raw)
+    if pairs(r) { moved(r, r.pc + 1 + r.pair_jmp->0) } else { fetched(r) }
 }
 spec fn consumed(r: Frame, count: usize) -> Frame {
     if count == 0 { Frame { top: None, ..r } } else { r }
@@ -444,10 +374,11 @@ impl Frame {
         ensures (out is Ok) == in_stack(*self, begin as int, end as int),
             out is Ok ==> out->Ok_0 == end - begin,
     {
-        match pending_count(begin, end, self.regs.len(), self.spill.len()) {
-            Some(count) => Ok(count),
-            None => fail(),
+        let width = self.regs.len();
+        if begin > width || end < begin || (end > width && end - width > self.spill.len()) {
+            return fail();
         }
+        Ok(end - begin)
     }
     fn detach_captured(&mut self) -> (out: Result<()>)
         ensures out == old(self).captured, *final(self) == *old(self),
@@ -494,48 +425,43 @@ impl Frame {
         ensures (out is Ok) == target(*old(self), offset as int),
             *final(self) == if out is Ok { moved(*old(self), old(self).pc + offset) } else { *old(self) },
     {
-        let Some(next) = branch_target(self.pc, offset, self.code.len()) else { return fail(); };
-        self.pc = next;
-        Ok(())
-    }
-    fn fetch_suffix(&mut self, expected: SuffixKind) -> (out: Result<Instruction>)
-        requires expected != SuffixKind::Invalid,
-        ensures *final(self) == fetched(*old(self)),
-            out == match suffix_at(*old(self), expected) { Some(i) => Ok(i), None => Err(raw()) },
-    {
-        let word_bits = |w: Word| -> (bits: u32) ensures bits == w.1.raw { w.1.raw };
-        match next_suffix(self.code.as_slice(), &mut self.pc, expected, word_bits, Ghost(raw_words(self.code@))) {
-            Ok((_, word)) => Ok(word),
-            Err(_) => fail(),
-        }
+        let next = self.pc as i128 + offset as i128;
+        if 0 <= next && next < self.codelen as i128 { self.pc = next as usize; Ok(()) } else { fail() }
     }
     fn next_jump(&mut self) -> (out: Result<()>)
         ensures (out is Ok) == pairs(*old(self)), *final(self) == paired(*old(self)),
     {
-        let w = self.fetch_suffix(SuffixKind::Jump)?;
-        let ax = extra_payload(w.raw);
-        self.jump(ax as i64 - 16777215)
+        if self.pc >= self.codelen { return fail(); }
+        self.pc = self.pc + 1;
+        match self.pair_jmp { Some(d) => self.jump(d), None => fail() }
     }
     fn extra(&mut self) -> (out: Result<usize>)
         ensures *final(self) == fetched(*old(self)),
-            out == match extra_at(*old(self)) { Some(n) => Ok(n), None => Err(raw()) },
+            out == if old(self).pc < old(self).codelen && old(self).extra_word is Some {
+                Ok::<usize,Error>(old(self).extra_word->0)
+            } else { Err::<usize,Error>(raw()) },
     {
-        let w = self.fetch_suffix(SuffixKind::Extra)?;
-        Ok(extra_payload(w.raw))
+        if self.pc >= self.codelen { return fail(); }
+        self.pc = self.pc + 1;
+        match self.extra_word { Some(w) => Ok(w), None => fail() }
     }
     fn helper(&mut self) -> (out: Result<Instruction>)
         ensures *final(self) == fetched(*old(self)),
-            out == match helper_at(*old(self)) { Some(i) => Ok(i), None => Err(raw()) },
-    { self.fetch_suffix(SuffixKind::Arithmetic) }
+            out == if old(self).pc < old(self).codelen && old(self).helper_word is Some {
+                Ok::<Instruction,Error>(old(self).helper_word->0)
+            } else { Err::<Instruction,Error>(raw()) },
+    {
+        if self.pc >= self.codelen { return fail(); }
+        self.pc = self.pc + 1;
+        match self.helper_word { Some(w) => Ok(w), None => fail() }
+    }
     fn size(&self) -> (n: usize) ensures n == self.max_stack { self.max_stack }
     fn width(&self) -> (n: usize) ensures n == self.regs.len() { self.regs.len() }
     fn save_concat(&mut self, start: usize, end: usize) -> (out: Result<()>)
         ensures (out is Ok) == (start + 2 <= end <= u16::MAX),
             *final(self) == if out is Ok { Frame { concat: Some((start,end)), ..*old(self) } } else { *old(self) },
     {
-        let Some((a, b)) = concat_window(start, end) else { return fail(); };
-        self.concat = Some((a as usize, b as usize));
-        Ok(())
+        if start < end && end - start >= 2 && end <= u16::MAX as usize { self.concat = Some((start,end)); Ok(()) } else { fail() }
     }
     fn end(&mut self, start: usize, count: usize) -> (out: Result<usize>)
         requires start + count <= usize::MAX,
@@ -543,7 +469,8 @@ impl Frame {
             out == if count != 0 { Ok::<usize,Error>((start + count - 1) as usize) }
                 else if old(self).top is Some { Ok(old(self).top->0) } else { Err(raw()) },
     {
-        match result_end(&mut self.top, start, count) { Some(t) => Ok(t), None => fail() }
+        if count != 0 { return Ok(start + count - 1); }
+        match self.top.take() { Some(t) => Ok(t), None => fail() }
     }
     fn store_results(&mut self, start: usize, count: usize, vals: &[Value]) -> (out: Result<()>)
         ensures store_allowed(*old(self), *final(self), start, count, vals@, out is Ok),
@@ -554,9 +481,10 @@ impl Frame {
         let width = self.regs.len();
         std::mem::swap(&mut self.regs, &mut self.stored_regs);
         while self.regs.len() < width
-            invariant self.consts == old(self).consts, self.pc == old(self).pc, self.code == old(self).code,
+            invariant self.consts == old(self).consts, self.pc == old(self).pc, self.codelen == old(self).codelen,
                 self.max_stack == old(self).max_stack, self.suspension == old(self).suspension,
-                self.concat == old(self).concat, self.closing == old(self).closing,
+                self.concat == old(self).concat, self.pair_jmp == old(self).pair_jmp,
+                self.extra_word == old(self).extra_word, self.helper_word == old(self).helper_word,
                 self.store_ok == old(self).store_ok, self.detached == old(self).detached,
                 self.stored@ == Some((start, count, vals@)), self.is_variadic == old(self).is_variadic,
                 self.is_vatab == old(self).is_vatab, self.params == old(self).params,
@@ -743,11 +671,7 @@ impl Detach for Frame {
     }
 }
 
-type AssignmentKey = Value;
-enum WriteEffect { Overwrite, Missing(Option<usize>), FastInsert }
-
 enum Ev {
-    IndexWrite(usize, Value, Value, WriteEffect),
     ReadUp(usize), WriteUp(usize,Value), Lookup(Value,Value), LookupConstant(Value,usize),
     Assign(Value,Value,Value), Unary(&'static str,Value), Binary(&'static str,Value,Value),
     Helper(Instruction,Seq<Value>), Hook, Expose(usize,usize), Table(Instruction,usize),
@@ -762,7 +686,7 @@ struct Lua {
     alias: Option<usize>,
     log: Ghost<Seq<Ev>>,
     // Answers, arbitrary in the initial state.
-    up: Result<Value>, unit: Result<()>, made: Result<Value>,
+    up: Result<Value>, unit: Result<()>, made: Result<Value>, answer: Option<Result<Operation>>,
     run: Result<Option<(usize,Value)>>, hook_on: bool, yielded: Result<bool>, edited: Vec<Value>,
     // The values that have a metatable, and whether this is a c-host
     // state that can no longer recover (false without the feature).
@@ -770,7 +694,6 @@ struct Lua {
     // Raw fields and outcomes of primitive computation after a missing method.
     methods: Vec<(Value, &'static str, Value)>, miss: Result<Value>,
     index_hits: Vec<(usize, Value, Value)>,
-    assignment_meta: Option<usize>, assignment_vacant: bool,
     // What the loop accelerator leaves in the registers and returns.
     accelerated: Vec<Value>, accelerate_result: Result<()>,
     // SETLIST, CALL, RETURN and the variadic setups.
@@ -784,6 +707,9 @@ spec fn logged(v0: Lua, v1: Lua, e: Ev) -> bool { v1.log@ == v0.log@.push(e) }
 spec fn shared(r0: Frame, r1: Frame, v: Value) -> bool {
     r1 == r0 || framed(r0, r1) && exists |k: int| 0 <= k < r0.regs@.len() && r1.regs@ == #[trigger] r0.regs@.update(k, v)
 }
+spec fn answer(v: Lua) -> Result<Operation> {
+    match v.answer { Some(a) => a, None => Err(raw()) }
+}
 spec fn blamed(b: Blame, e: Error, pc: usize) -> Error { Error { blame: b, cause: e.cause, pc } }
 
 impl Lua {
@@ -791,6 +717,12 @@ impl Lua {
         ensures *final(self) == (Lua { log: final(self).log, ..*old(self) }), logged(*old(self), *final(self), e@),
     {
         self.log = Ghost(self.log@.push(e@));
+    }
+    fn take(&mut self, e: Ghost<Ev>) -> (out: Result<Operation>)
+        ensures out == answer(*old(self)), logged(*old(self), *final(self), e@),
+    {
+        self.record(e);
+        match self.answer.take() { Some(a) => a, None => fail() }
     }
     fn upvalue(&mut self, r: &Frame, index: usize) -> (out: Result<Value>)
         ensures out == old(self).up, logged(*old(self), *final(self), Ev::ReadUp(index)),
@@ -860,38 +792,10 @@ impl Lua {
         ensures out == blamed(Blame::IndexLimit, raw(), 0),
     { Error { blame: Blame::IndexLimit, cause: 0, pc: 0 } }
     fn assign_op(&mut self, base: Value, key: Value, value: Value) -> (out: Result<Operation>)
-        ensures selected_assignment(assignment_answers(*old(self)), old(self).log@.push(Ev::Assign(base, key, value)),
-            final(self).log@, base, key, value, out),
-    {
-        self.record(Ghost(Ev::Assign(base, key, value)));
-        assign_chain(self, base, key, value)
-    }
-    fn assignment_existing(&self, id: usize, key: &AssignmentKey) -> (out: bool)
-        ensures out == (index_raw(index_answers(*self), id, *key) is Some),
-    { self.index_probe(id, *key).is_some() }
-    fn assignment_method(&self, base: &Value) -> (out: (Option<usize>, Option<Value>))
-        ensures out == (self.assignment_meta, probe(self.methods@, *base, "__newindex")),
-    { (self.assignment_meta, self.metamethod(base, "__newindex")) }
-    fn assignment_callback_key(&self, key: &AssignmentKey) -> (out: Value)
-        ensures out == *key,
-    { *key }
-    fn assignment_overwrite(&mut self, id: usize, key: AssignmentKey, value: Value) -> (out: Result<()>)
-        ensures out == Ok::<(), Error>(()), logged(*old(self), *final(self), Ev::IndexWrite(id, key, value, WriteEffect::Overwrite)),
-    { self.record(Ghost(Ev::IndexWrite(id, key, value, WriteEffect::Overwrite))); Ok(()) }
-    fn assignment_missing(&mut self, id: usize, meta: Option<usize>, key: AssignmentKey, value: Value) -> (out: Result<()>)
-        ensures out == old(self).unit, logged(*old(self), *final(self), Ev::IndexWrite(id, key, value, WriteEffect::Missing(meta))),
-    { self.record(Ghost(Ev::IndexWrite(id, key, value, WriteEffect::Missing(meta)))); self.unit }
-    fn assignment_vacancy(&self, id: usize, key: &AssignmentKey, value: &Value) -> (out: bool)
-        ensures out == self.assignment_vacant,
-    { self.assignment_vacant }
-    fn assignment_fast_insert(&mut self, id: usize, key: AssignmentKey, value: Value) -> (out: Result<()>)
-        ensures out == old(self).unit, logged(*old(self), *final(self), Ev::IndexWrite(id, key, value, WriteEffect::FastInsert)),
-    { self.record(Ghost(Ev::IndexWrite(id, key, value, WriteEffect::FastInsert))); self.unit }
-    fn assignment_chain_error(&self) -> (out: Error)
-        ensures out == blamed(Blame::AssignmentLimit, raw(), 0),
-    { Error { blame: Blame::AssignmentLimit, cause: 0, pc: 0 } }
+        ensures out == answer(*old(self)), logged(*old(self), *final(self), Ev::Assign(base, key, value)),
+    { self.take(Ghost(Ev::Assign(base, key, value))) }
     fn prepare_register_unary(&mut self, op: &'static str, value: Value) -> (out: Result<Operation>)
-        ensures unary_admitted(binary_answers(*old(self)), op, value, out),
+        ensures admitted_unary(unary_answers(*old(self)), op, value, out),
             logged(*old(self), *final(self), Ev::Unary(op, value)),
     {
         self.record(Ghost(Ev::Unary(op, value)));
@@ -900,12 +804,12 @@ impl Lua {
     fn unary_primitive(&self, op: &str, value: Value) -> (out: Result<Value>)
         ensures out == self.made,
     { self.made }
-    fn unary_missing(&self, op: &str, value: Value) -> (out: Result<Value>)
+    fn unary_miss(&self, op: &str, value: Value) -> (out: Result<Value>)
         ensures out == self.miss,
     { self.miss }
-    fn unary_rejected(&mut self, err: Error, event: &'static str) -> (out: Error)
-        ensures *final(self) == *old(self), out == blamed(Blame::Metamethod(event), err, err.pc),
-    { Error { blame: Blame::Metamethod(event), ..err } }
+    fn unary_rejection(&self, err: Error, event: &'static str) -> (out: Error)
+        ensures out == blamed(Blame::Metamethod(event), err, err.pc),
+    { Error { blame: Blame::Metamethod(event), cause: err.cause, pc: err.pc } }
     fn prepare_binary(&mut self, op: &'static str, a: Value, b: Value) -> (out: Result<Operation>)
         ensures prepared_binary(binary_answers(*old(self)), op, a, b, out), logged(*old(self), *final(self), Ev::Binary(op, a, b)),
     {
@@ -974,16 +878,8 @@ impl Lua {
         ensures out == old(self).made, logged(*old(self), *final(self), Ev::Hidden(c)),
     { self.record(Ghost(Ev::Hidden(c))); self.made }
     fn start_close(&mut self, r: &mut Frame, a: usize) -> (out: Result<()>)
-        ensures out == old(self).unit, logged(*old(self), *final(self), Ev::Close(a)),
-            *final(r) == if out is Ok { Frame { closing: Some((a, None)), ..*old(r) } } else { *old(r) },
-    {
-        self.record(Ghost(Ev::Close(a)));
-        if self.unit.is_ok() { r.closing = Some((a, None)); }
-        self.unit
-    }
-    fn missing_close_method() -> (e: Error)
-        ensures e == blamed(Blame::MissingClose, raw(), 0),
-    { Error { blame: Blame::MissingClose, cause: 0, pc: 0 } }
+        ensures out == old(self).unit, logged(*old(self), *final(self), Ev::Close(a)), *final(r) == *old(r),
+    { self.record(Ghost(Ev::Close(a))); self.unit }
     fn track_local(&mut self, r: &mut Frame, a: usize) -> (out: Result<()>)
         ensures out == old(self).unit, logged(*old(self), *final(self), Ev::Track(a)), *final(r) == *old(r),
     { self.record(Ghost(Ev::Track(a))); self.unit }
@@ -1133,13 +1029,13 @@ spec fn index_value(s: IndexAnswers, base: Value, key: Value) -> Option<Value> {
     if let Value::Table(id) = base { index_raw(s, id, key) } else { None }
 }
 
-spec fn reached(s: IndexAnswers, root: Value, key: Value, hops: nat, field: &'static str) -> Option<Value>
+spec fn index_reached(s: IndexAnswers, root: Value, key: Value, hops: nat) -> Option<Value>
     decreases hops,
 {
     if hops == 0 { Some(root) } else {
-        match reached(s, root, key, (hops - 1) as nat, field) {
+        match index_reached(s, root, key, (hops - 1) as nat) {
             Some(base) if index_value(s, base, key) is None =>
-                match probe(s.methods, base, field) {
+                match probe(s.methods, base, "__index") {
                     Some(v) if !(v is Function || v is Native) => Some(v),
                     _ => None,
                 },
@@ -1147,66 +1043,6 @@ spec fn reached(s: IndexAnswers, root: Value, key: Value, hops: nat, field: &'st
         }
     }
 }
-
-spec fn index_reached(s: IndexAnswers, root: Value, key: Value, hops: nat) -> Option<Value> {
-    reached(s, root, key, hops, "__index")
-}
-
-spec fn assignment_reached(s: IndexAnswers, root: Value, key: Value, hops: nat) -> Option<Value> {
-    reached(s, root, key, hops, "__newindex")
-}
-
-struct AssignmentAnswers {
-    index: IndexAnswers, meta: Option<usize>, vacant: bool, write: Result<()>,
-}
-
-spec fn assignment_answers(vm: Lua) -> AssignmentAnswers {
-    AssignmentAnswers { index: index_answers(vm), meta: vm.assignment_meta, vacant: vm.assignment_vacant, write: vm.unit }
-}
-
-spec fn assignment_terminal(s: AssignmentAnswers, before: Seq<Ev>, after: Seq<Ev>, base: Value, key: Value,
-                            value: Value, hops: nat, out: Result<Operation>) -> bool {
-    let write = |id: usize, how: WriteEffect, result: Result<()>| {
-        after == before.push(Ev::IndexWrite(id, key, value, how))
-            && out == match result {
-                Ok(()) => Ok::<Operation, Error>(Operation::Ready(Value::Nil)),
-                Err(e) => Err::<Operation, Error>(e),
-            }
-    };
-    if base is Table && index_value(s.index, base, key) is Some {
-        write(base->Table_0, WriteEffect::Overwrite, Ok(()))
-    } else if hops == 2000 {
-        if base is Table && s.vacant { write(base->Table_0, WriteEffect::FastInsert, s.write) }
-        else { after == before && out == Err::<Operation, Error>(blamed(Blame::AssignmentLimit, raw(), 0)) }
-    } else {
-        match probe(s.index.methods, base, "__newindex") {
-            None if base is Table => write(base->Table_0, WriteEffect::Missing(s.meta), s.write),
-            None => after == before && out == Err::<Operation, Error>(blamed(Blame::IndexType(base), raw(), 0)),
-            Some(f) if f is Native || f is Function => after == before && (out matches Ok(Operation::Call(callee, args, event))
-                && callee == f && args@ == seq![base, key, value] && event == "newindex"),
-            _ => false,
-        }
-    }
-}
-
-spec fn selected_assignment(s: AssignmentAnswers, before: Seq<Ev>, after: Seq<Ev>, root: Value,
-                            key: Value, value: Value, out: Result<Operation>) -> bool {
-    exists |hops: nat| hops <= 2000 && match #[trigger] assignment_reached(s.index, root, key, hops) {
-        Some(base) => assignment_terminal(s, before, after, base, key, value, hops, out),
-        None => false,
-    }
-}
-
-spec fn assignment_answer(v0: Lua, v1: Lua, base: Value, key: Value, value: Value, out: Result<Operation>) -> bool {
-    selected_assignment(assignment_answers(v0), v0.log@, v1.log@, base, key, value, out)
-}
-
-proof fn assignment_exit(v0: Lua, v1: Lua, root: Value, base: Value, key: Value,
-                         value: Value, hops: nat, out: Result<Operation>)
-    requires hops <= 2000, assignment_reached(index_answers(v0), root, key, hops) == Some(base),
-        assignment_terminal(assignment_answers(v0), v0.log@, v1.log@, base, key, value, hops, out),
-    ensures assignment_answer(v0, v1, root, key, value, out),
-{}
 
 spec fn index_terminal(s: IndexAnswers, base: Value, key: Value, hops: nat, out: Result<Operation>) -> bool {
     match index_value(s, base, key) {
@@ -1380,12 +1216,8 @@ impl Lua {
     fn tail_keeps_caller(&self, callee: &Value) -> (out: bool) ensures out == self.keeps_caller { self.keeps_caller }
     fn start_return(&mut self, r: &mut Frame, count: usize) -> (out: Result<()>)
         ensures out == old(self).unit, logged(*old(self), *final(self), Ev::StartReturn(count)),
-            *final(r) == if out is Ok { Frame { closing: Some((0, Some(count))), ..*old(r) } } else { *old(r) },
-    {
-        self.record(Ghost(Ev::StartReturn(count)));
-        if self.unit.is_ok() { r.closing = Some((0, Some(count))); }
-        self.unit
-    }
+            *final(r) == *old(r),
+    { self.record(Ghost(Ev::StartReturn(count))); self.unit }
     fn missing_varargs(&self) -> (out: Error) ensures out == raw() { Error { blame: Blame::Raw, cause: 0, pc: 0 } }
     fn expand_varargs(&mut self, table: Value, wanted: Option<usize>, live: usize) -> (out: Result<Vec<Value>>)
         ensures out == match old(self).expanded { Some(e) => e, None => Err(raw()) },
@@ -1397,13 +1229,6 @@ impl Lua {
     fn instruction_error(&self, r: &Frame, err: Error) -> (out: Error)
         ensures out == blamed(Blame::Instruction, err, r.pc),
     { Error { blame: Blame::Instruction, cause: err.cause, pc: r.pc } }
-    // Decode/dispatch here starts after value-stack admission. The runtime's
-    // wrapper uses stack_limit.rs before entering this same operand kernel.
-    fn checked_vararg(&mut self, r: &mut Frame, ins: Instruction) -> (out: Result<()>)
-        requires ins_ok(ins),
-        ensures vararg_post(*old(self), *final(self), *old(r), *final(r), ins, out),
-            out is Ok ==> kept(*old(r), *final(r)),
-    { vararg(self, r, ins) }
     fn hook_vararg(&mut self) -> (out: Option<Value>)
         ensures out == old(self).from_hook, *final(self) == (Lua { from_hook: final(self).from_hook, ..*old(self) }),
     { self.from_hook.take() }
@@ -1499,9 +1324,6 @@ fn primitive_math(n: Opcode, l: &Value, r: &Value) -> (out: Option<Value>) ensur
 // others numbers. No coercion from strings.
 spec fn numeric(v: Value) -> bool { v is Int || v is Float }
 spec fn integral(v: Value) -> bool { match v { Value::Int(_) => true, Value::Float(f) => f.exact, _ => false } }
-fn integer_operand(v: &Value) -> (out: bool) ensures out == integral(*v) {
-    match *v { Value::Int(_) => true, Value::Float(f) => f.exact, _ => false }
-}
 spec fn bitwise(op: &str) -> bool {
     op@ == "&"@ || op@ == "|"@ || op@ == "~"@ || op@ == "<<"@ || op@ == ">>"@
 }
@@ -1619,16 +1441,6 @@ spec fn finished(log: Seq<Ev>, v1: Lua, r0: Frame, r1: Frame, op: Operation, des
 
 // An operation chosen by the VM after the logged events, or its failure
 // decorated by blame. A failure delivers nothing.
-spec fn close_request(r0: Frame, r1: Frame, handler: Option<Value>, value: Value, out: Result<Step>) -> bool {
-    match handler {
-        None => out == Err::<Step, Error>(blamed(Blame::MissingClose, raw(), 0))
-            && r1 == Frame { closing: None, ..r0 },
-        Some(f) => out matches Ok(Step::Call(callee, args, name))
-            && callee == f && args@ == seq![value] && name == Some(("close", "metamethod"))
-            && r1 == Frame { suspension: Suspension { waiting: Some(Destination::Discard), ..r0.suspension }, ..r0 },
-    }
-}
-
 spec fn selected(log: Seq<Ev>, ans: Result<Operation>, v1: Lua, r0: Frame, r1: Frame, dest: Destination,
                  pair: Option<usize>, blame: Option<Blame>, out: Result<Option<Step>>) -> bool {
     match ans {
@@ -1714,14 +1526,6 @@ spec fn assign_key(r: Frame, name: Opcode, ins: Instruction) -> Result<Value> {
     }
 }
 
-spec fn assignment_selected(v0: Lua, v1: Lua, r0: Frame, r1: Frame, request: Seq<Ev>,
-                            base: Value, key: Value, value: Value, blame: Blame,
-                            out: Result<Option<Step>>) -> bool {
-    exists |ans: Result<Operation>, effects: Seq<Ev>|
-        #[trigger] selected_assignment(assignment_answers(v0), request, effects, base, key, value, ans)
-        && selected(effects, ans, v1, r0, r1, Destination::Discard, None, Some(blame), out)
-}
-
 spec fn write_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, name: Opcode, ins: Instruction,
                    out: Result<Option<Step>>) -> bool {
     let up = name == Opcode::Settabup;
@@ -1730,38 +1534,57 @@ spec fn write_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, name: Opcode, ins: In
     let value = if ins.flag { got(r0.consts@, ins.rc as int) } else { got(r0.regs@, ins.rc as int) };
     let read = if up { v0.log@.push(Ev::ReadUp(ins.ra)) } else { v0.log@ };
     if base is Ok && key is Ok && value is Ok {
-        let request = read.push(Ev::Assign(base->Ok_0, key->Ok_0, value->Ok_0));
-        assignment_selected(v0, v1, r0, r1, request, base->Ok_0, key->Ok_0, value->Ok_0,
-                            Blame::Assignment(up, ins.ra), out)
+        selected(read.push(Ev::Assign(base->Ok_0, key->Ok_0, value->Ok_0)), answer(v0), v1, r0, r1,
+                 Destination::Discard, None, Some(Blame::Assignment(up, ins.ra)), out)
     } else {
         upfront(r0, r1, v1, out)
     }
 }
 
-spec fn unary_selected(a: BinaryAnswers, op: &str, v: Value, out: Result<Operation>) -> bool {
-    if op@ == "not"@ { ready_result(Ok(Value::Bool(!truthy(v))), out) }
-    else if (op@ == "#"@ && v is Bytes) || (op@ == "-"@ && numeric(v)) || (op@ == "~"@ && integral(v)) {
-        ready_result(a.made, out)
+struct UnaryAnswers {
+    methods: Seq<(Value, &'static str, Value)>,
+    unit: Result<()>, made: Result<Value>, miss: Result<Value>,
+}
+
+spec fn unary_answers(vm: Lua) -> UnaryAnswers {
+    UnaryAnswers { methods: vm.methods@, unit: vm.unit, made: vm.made, miss: vm.miss }
+}
+
+
+fn integer_operand(value: &Value) -> (out: bool)
+    ensures out == integral(*value),
+{
+    match *value { Value::Int(_) => true, Value::Float(f) => f.exact, _ => false }
+}
+
+spec fn unary_event(op: &str, value: Value) -> Option<(&'static str, &'static str)> {
+    if op@ == "#"@ && !(value is Bytes) { Some(("__len", "len")) }
+    else if op@ == "-"@ && !numeric(value) { Some(("__unm", "unm")) }
+    else if op@ == "~"@ && !integral(value) { Some(("__bnot", "bnot")) }
+    else { None }
+}
+
+spec fn prepared_unary(vm: UnaryAnswers, op: &str, value: Value, out: Result<Operation>) -> bool {
+    if op@ == "not"@ {
+        ready_result(Ok(Value::Bool(!truthy(value))), out)
     } else {
-        let candidate = if op@ == "#"@ { Some(("__len", "len")) }
-            else if op@ == "-"@ { Some(("__unm", "unm")) }
-            else if op@ == "~"@ { Some(("__bnot", "bnot")) } else { None };
-        match candidate {
-            Some((field, label)) => match probe(a.methods, v, field) {
-                None => ready_result(a.miss, out),
-                Some(f) => out matches Ok(Operation::Call(callee, args, event))
-                    && callee == f && args@ == seq![v, v] && event == label,
+        match unary_event(op, value) {
+            None => ready_result(vm.made, out),
+            Some((field, event)) => match probe(vm.methods, value, field) {
+                None => ready_result(vm.miss, out),
+                Some(method) => out matches Ok(Operation::Call(callee, args, label))
+                    && callee == method && args@ == seq![value, value] && label == event,
             },
-            None => ready_result(a.made, out),
         }
     }
 }
 
-spec fn unary_admitted(a: BinaryAnswers, op: &str, v: Value, out: Result<Operation>) -> bool {
-    exists |choice: Result<Operation>| #[trigger] unary_selected(a, op, v, choice)
-        && out == match (choice, a.unit) {
-            (Ok(Operation::Call(_, _, event)), Err(e)) => Err::<Operation, Error>(blamed(Blame::Metamethod(event), e, e.pc)),
-            _ => choice,
+spec fn admitted_unary(vm: UnaryAnswers, op: &str, value: Value, out: Result<Operation>) -> bool {
+    exists |prepared: Result<Operation>| #[trigger] prepared_unary(vm, op, value, prepared)
+        && match (prepared, vm.unit) {
+            (Ok(Operation::Call(_, _, event)), Err(e)) =>
+                out == Err::<Operation, Error>(blamed(Blame::Metamethod(event), e, e.pc)),
+            _ => out == prepared,
         }
 }
 
@@ -1773,10 +1596,10 @@ spec fn unary_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, name: Opcode, ins: In
                    out: Result<Option<Step>>) -> bool {
     if ins.rb < r0.regs.len() {
         let op = unary_name(name);
-        let v = r0.regs@[ins.rb as int];
-        exists |ans: Result<Operation>| #[trigger] unary_admitted(binary_answers(v0), op, v, ans)
-            && selected(v0.log@.push(Ev::Unary(op, v)), ans, v1, r0, r1,
-                       Destination::Register(ins.ra), None, Some(Blame::Register(ins.rb)), out)
+        let value = r0.regs@[ins.rb as int];
+        exists |ans: Result<Operation>| #[trigger] admitted_unary(unary_answers(v0), op, value, ans)
+            && selected(v0.log@.push(Ev::Unary(op, value)), ans, v1, r0, r1,
+                        Destination::Register(ins.ra), None, Some(Blame::Register(ins.rb)), out)
     } else {
         upfront(r0, r1, v1, out)
     }
@@ -1844,10 +1667,10 @@ spec fn math_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, name: Opcode, ins: Ins
     let rhs = math_rhs(r0, name, ins);
     if op is None || lhs is Err || rhs is Err {
         upfront(r0, r1, v1, out) && v1.log@ == v0.log@
-    } else if helper_at(r0) is None {
+    } else if r0.pc >= r0.codelen || r0.helper_word is None {
         out is Err && r1 == fetched(r0) && v1.log@ == v0.log@
     } else {
-        let h = helper_at(r0)->0;
+        let h = r0.helper_word->0;
         let rh = moved(r0, r0.pc + 1);
         let l = lhs->Ok_0;
         let x = rhs->Ok_0;
@@ -2008,15 +1831,14 @@ spec fn list_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, ins: Instruction, out:
     let a = ins.ra as int;
     let silent = v1.log@ == v0.log@;
     let r2 = if ins.flag { fetched(r0) } else { r0 };
-    let extra = if ins.flag { extra_at(r0)->0 } else { 0usize };
-    let offset = list_base(ins, extra);
+    let extra = if ins.flag { r0.extra_word->0 } else { 0usize };
     let rt = if ins.uvb == 0 { consumed(r2, 0) } else { r2 };
     let end = if ins.uvb == 0 { r2.top->0 } else { (a + 1 + ins.uvb) as usize };
     if !(a < r0.regs@.len()) || v0.target is Err {
         out is Err && r1 == r0 && silent
-    } else if ins.flag && extra_at(r0) is None {
+    } else if ins.flag && (r0.pc >= r0.codelen || r0.extra_word is None) {
         out is Err && r1 == r2 && silent
-    } else if offset is None || (ins.uvb == 0 && r2.top is None) {
+    } else if ins.offset is None || (ins.uvb == 0 && r2.top is None) {
         out is Err && r1 == r2 && silent
     } else {
         &&& r1 == rt
@@ -2025,7 +1847,7 @@ spec fn list_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, ins: Instruction, out:
             } else {
                 let values = stack(r0).subrange(a + 1, end as int);
                 let id = v0.target->Ok_0;
-                let base = offset->0;
+                let base = ins.offset->0;
                 if values.len() == 0 {
                     out is Ok && silent
                 } else if base + values.len() > usize::MAX {
@@ -2111,10 +1933,10 @@ spec fn return_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, a: usize, b: usize,
         &&& r1 == Frame { spill: r1.spill, ..rt }
         &&& out matches Ok(Some(Step::End(ByteExit::Return(v)))) && v@ == stack(r0).subrange(a as int, end as int)
     } else {
+        &&& r1 == rt
         &&& if r0.captured is Err {
-                out is Err && silent && r1 == rt
+                out is Err && silent
             } else {
-                &&& r1 == if v0.unit is Ok { Frame { closing: Some((0, Some((end - a) as usize))), ..rt } } else { rt }
                 &&& v1.log@ == v0.log@.push(Ev::StartReturn((end - a) as usize))
                 &&& (out is Ok) == (v0.unit is Ok)
                 &&& out is Ok ==> out->Ok_0 is None
@@ -2177,36 +1999,15 @@ spec fn prep_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, out: Result<()>) -> bo
 
 // ---- Traces ----
 
-// Decoder boundary: the operands describe the same raw word the suffix
-// kernel reads, not an independent answer about the next PC.
-spec fn decoded(word: Word) -> bool {
-    let (name, ins) = word;
-    let w = ins.raw;
-    &&& name as u32 == w & 127u32
-    &&& ins.tag == Some(name)
-    &&& ins.ra == ((w >> 7) & 255u32) as usize
-    &&& ins.rb == ((w >> 16) & 255u32) as usize
-    &&& ins.rc == ((w >> 24) & 255u32) as usize
-    &&& ins.ubx == ((w >> 15) & 131071u32) as usize
-    &&& ins.uvb == ((w >> 16) & 63u32) as usize
-    &&& ins.flag == (w & (1u32 << 15) != 0)
-    &&& ins.ssb == ins.rb - 127
-    &&& ins.ssc == ins.rc - 127
-    &&& ins.ssbx == ins.ubx - 65535
-    &&& ins.ssj == (((w >> 7) & 33554431u32) as int) - 16777215
-    &&& ins_ok(ins)
-}
-
 // What no step of a frame changes, and what only grows.
 spec fn inv(r: Frame) -> bool {
-    &&& r.code.len() < 1_000_000_000 && r.pc <= r.code.len() && r.max_stack <= r.regs@.len()
-    &&& forall |i: int| 0 <= i < r.code.len() ==> decoded(#[trigger] r.code@[i])
+    r.codelen < 1_000_000_000 && r.pc <= r.codelen && r.max_stack <= r.regs@.len()
 }
 spec fn kept(r0: Frame, r1: Frame) -> bool {
-    r0.pc <= r0.code.len() ==> {
-    &&& r1.consts == r0.consts && r1.code == r0.code && r1.max_stack == r0.max_stack
+    r0.pc <= r0.codelen ==> {
+    &&& r1.consts == r0.consts && r1.codelen == r0.codelen && r1.max_stack == r0.max_stack
     &&& r1.regs@.len() >= r0.regs@.len()
-    &&& r1.pc <= r1.code.len()
+    &&& r1.pc <= r1.codelen
     }
 }
 // A step that leaves the frame for a call or a hook leaves a destination.
@@ -2219,7 +2020,7 @@ enum Action {
     Word, Resume(Values), Retry(Instruction, usize),
     // One pass over a CONCAT window, with the primitive run the VM answers
     // for it, and the call of a __close method. Neither fetches a word.
-    Concat(usize, usize, Result<Option<(usize,Value)>>), CloseCall(Option<Value>, Value),
+    Concat(usize, usize, Result<Option<(usize,Value)>>), CloseCall(Value, Values),
 }
 
 // What validation gives an instruction before it reaches a kernel.
@@ -2260,47 +2061,15 @@ spec fn fetched_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, code: Seq<(Opcode, 
 // fetches raw words with fetch_word (which calls fetch_at), then decodes.
 // This theorem assumes decoding and the hook/GC prologue are done at the
 // specified boundaries; it does not treat the requested opcode as independent of PC.
-fn register_step(vm: &mut Lua, r: &mut Frame) -> (out: Result<Option<Step>>)
-    requires inv(*old(r)),
-    ensures fetched_post(*old(vm), *final(vm), *old(r), *final(r), old(r).code@, out),
+fn register_step(vm: &mut Lua, r: &mut Frame, code: &[(Opcode, Instruction)])
+    -> (out: Result<Option<Step>>)
+    requires inv(*old(r)), code.len() == old(r).codelen,
+        forall |i: int| 0 <= i < code.len() ==> ins_ok(#[trigger] code@[i].1),
+    ensures fetched_post(*old(vm), *final(vm), *old(r), *final(r), code@, out),
 {
-    let Some((name, ins)) = fetch_at(r.code.as_slice(), &mut r.pc) else { return fail(); };
+    let Some((name, ins)) = fetch_at(code, &mut r.pc) else { return fail(); };
     assert(*r == fetched(*old(r)));
     dispatch_decoded(vm, r, name, ins)
-}
-
-spec fn consuming_suffix(name: Opcode, ins: Instruction) -> Option<SuffixKind> {
-    if arith_name(name) is Some { Some(SuffixKind::Arithmetic) }
-    else if name == Opcode::Loadkx || name == Opcode::Newtable || (name == Opcode::Setlist && ins.flag) {
-        Some(SuffixKind::Extra)
-    } else { None }
-}
-
-spec fn reaches_suffix(v: Lua, r: Frame, name: Opcode, ins: Instruction) -> bool {
-    if arith_name(name) is Some {
-        got(r.regs@, ins.rb as int) is Ok && math_rhs(r, name, ins) is Ok
-    } else if name == Opcode::Setlist {
-        got(r.regs@, ins.ra as int) is Ok && v.target is Ok
-    } else { true }
-}
-
-// The suffix step belongs to the instruction at pc, not to an independent
-// dispatch at pc+1. Even an unexpected word is consumed if we reach it.
-fn register_suffix_step(vm: &mut Lua, r: &mut Frame) -> (out: Result<Option<Step>>)
-    requires inv(*old(r)), old(r).pc < old(r).code.len(),
-        consuming_suffix(old(r).code@[old(r).pc as int].0, old(r).code@[old(r).pc as int].1) is Some,
-    ensures fetched_post(*old(vm), *final(vm), *old(r), *final(r), old(r).code@, out),
-        ({
-            let (name, ins) = old(r).code@[old(r).pc as int];
-            let kind = consuming_suffix(name, ins)->0;
-            let at = fetched(*old(r));
-            if reaches_suffix(*old(vm), at, name, ins) {
-                &&& final(r).pc == fetched(at).pc
-                &&& suffix_at(at, kind) is None ==> out is Err
-            } else { final(r).pc == at.pc && out is Err }
-        }),
-{
-    register_step(vm, r)
 }
 
 spec fn routed(step: Result<Option<Step>>, action: Option<Follow<Error>>,
@@ -2311,8 +2080,7 @@ spec fn routed(step: Result<Option<Step>>, action: Option<Follow<Error>>,
             if name is Some && was_charged {
                 action == Some(Follow::InvalidCharge) && depth == old_depth && charged
             } else if name is Some && refusal is Some {
-                action == Some(Follow::Overflow(refusal->0, args@.len() as usize))
-                    && depth == old_depth && charged == was_charged
+                action == Some(Follow::Overflow(refusal->0)) && depth == old_depth && charged == was_charged
             } else {
                 &&& action == Some(Follow::Enter(ByteExit::TailCall(target, args), name))
                 &&& depth == old_depth + if name is Some { 1int } else { 0int }
@@ -2342,13 +2110,15 @@ fn follow_result(step: Result<Option<Step>>, depth: &mut usize, pending: usize, 
 
 // Gate the actual step output at the heap-loop boundary. On an error the
 // error token returned by the instruction itself becomes Raise's payload.
-fn register_follow(vm: &mut Lua, r: &mut Frame, depth: &mut usize, pending: usize, charged: &mut bool)
+fn register_follow(vm: &mut Lua, r: &mut Frame, code: &[(Opcode, Instruction)],
+                   depth: &mut usize, pending: usize, charged: &mut bool)
     -> (out: (Option<Follow<Error>>, Ghost<Result<Option<Step>>>))
-    requires inv(*old(r)),
-    ensures fetched_post(*old(vm), *final(vm), *old(r), *final(r), old(r).code@, out.1@),
+    requires inv(*old(r)), code.len() == old(r).codelen,
+        forall |i: int| 0 <= i < code.len() ==> ins_ok(#[trigger] code@[i].1),
+    ensures fetched_post(*old(vm), *final(vm), *old(r), *final(r), code@, out.1@),
         routed(out.1@, out.0, *old(depth), *final(depth), pending, *old(charged), *final(charged)),
 {
-    let step = register_step(vm, r);
+    let step = register_step(vm, r, code);
     let ghost result = step;
     (follow_result(step, depth, pending, charged), Ghost(result))
 }
@@ -2365,52 +2135,37 @@ fn helper_follow(vm: &mut Lua, r: &mut Frame, helper: Instruction, target: usize
     (follow_result(step, depth, pending, charged), Ghost(result))
 }
 
-spec fn pending_concat(v: Lua, r: Frame) -> bool {
-    let (start, end) = r.concat->0;
-    r.concat is Some && start + 2 <= end <= 511 && run_ok(v, start, end)
-}
-
-spec fn pending_concat_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, out: Result<Option<Step>>) -> bool {
-    let (start, end) = r0.concat->0;
-    concat_post(v0, v1, Frame { concat: None, ..r0 }, r1, start, end, out)
-}
-
-// Same Option::take as the runtime: last reduction must leave no old window.
-fn pending_concat_step(vm: &mut Lua, r: &mut Frame) -> (out: Result<Option<Step>>)
-    requires pending_concat(*old(vm), *old(r)),
-    ensures pending_concat_post(*old(vm), *final(vm), *old(r), *final(r), out),
-{
-    let Some((start, end)) = r.concat.take() else { return fail(); };
-    concat_step(vm, r, start, end)
-}
-
-fn concat_follow(vm: &mut Lua, r: &mut Frame, depth: &mut usize, pending: usize, charged: &mut bool)
+fn concat_follow(vm: &mut Lua, r: &mut Frame, start: usize, end: usize,
+                 depth: &mut usize, pending: usize, charged: &mut bool)
     -> (out: (Option<Follow<Error>>, Ghost<Result<Option<Step>>>))
-    requires pending_concat(*old(vm), *old(r)),
-    ensures pending_concat_post(*old(vm), *final(vm), *old(r), *final(r), out.1@),
+    requires start + 2 <= end <= 511, run_ok(*old(vm), start, end),
+    ensures concat_post(*old(vm), *final(vm), *old(r), *final(r), start, end, out.1@),
         routed(out.1@, out.0, *old(depth), *final(depth), pending, *old(charged), *final(charged)),
 {
-    let step = pending_concat_step(vm, r);
+    let step = concat_step(vm, r, start, end);
     let ghost result = step;
     (follow_result(step, depth, pending, charged), Ghost(result))
 }
 
 // Any sequence of validated steps of one frame, including the delivery of a
 // returned value after a call. It stops at the first error.
-fn trace(vm: &mut Lua, r: &mut Frame, steps: &Vec<Action>) -> (ok: bool)
-    requires inv(*old(r)), forall |i: int| 0 <= i < steps.len() ==> validated(#[trigger] steps@[i]),
+fn trace(vm: &mut Lua, r: &mut Frame, code: &[(Opcode, Instruction)], steps: &Vec<Action>) -> (ok: bool)
+    requires inv(*old(r)), code.len() == old(r).codelen,
+        forall |i: int| 0 <= i < code.len() ==> ins_ok(#[trigger] code@[i].1),
+        forall |i: int| 0 <= i < steps.len() ==> validated(#[trigger] steps@[i]),
     ensures ok ==> inv(*final(r)) && kept(*old(r), *final(r)),
 {
     let mut i = 0;
     while i < steps.len()
-        invariant i <= steps.len(), inv(*r), kept(*old(r), *r),
+        invariant i <= steps.len(), inv(*r), kept(*old(r), *r), code.len() == r.codelen,
+            forall |j: int| 0 <= j < code.len() ==> ins_ok(#[trigger] code@[j].1),
             forall |j: int| 0 <= j < steps.len() ==> validated(#[trigger] steps@[j]),
         decreases steps.len() - i,
     {
         let ghost before = *r;
         match &steps[i] {
             Action::Word => {
-                let out = register_step(vm, r);
+                let out = register_step(vm, r, code);
                 if out.is_err() { return false; }
                 assert(kept(before, *r));
                 assert(parked(out, *r));
@@ -2427,8 +2182,8 @@ fn trace(vm: &mut Lua, r: &mut Frame, steps: &Vec<Action>) -> (ok: bool)
                 assert(kept(before, *r));
                 assert(parked(out, *r));
             }
-            Action::CloseCall(handler, value) => {
-                let Ok(step) = close_call(r, *handler, *value) else { return false; };
+            Action::CloseCall(handler, args) => {
+                let step = close_call(r, *handler, copy(args));
                 assert(kept(before, *r));
                 assert(parked(Ok(Some(step)), *r));
             }
@@ -2478,13 +2233,14 @@ fn return_after_call(r: &mut Frame, step: &Result<Option<Step>>, values: Values)
 }
 
 // An exiting tail call is not a call returning to this frame.
-fn register_call_and_return(vm: &mut Lua, r: &mut Frame, values: Values)
+fn register_call_and_return(vm: &mut Lua, r: &mut Frame, code: &[(Opcode, Instruction)], values: Values)
     -> (out: (Result<Option<Step>>, Option<Result<()>>, Ghost<Frame>))
-    requires inv(*old(r)),
-    ensures fetched_post(*old(vm), *final(vm), *old(r), out.2@, old(r).code@, out.0),
+    requires inv(*old(r)), code.len() == old(r).codelen,
+        forall |i: int| 0 <= i < code.len() ==> ins_ok(#[trigger] code@[i].1),
+    ensures fetched_post(*old(vm), *final(vm), *old(r), out.2@, code@, out.0),
         answered(out.0, out.2@, *final(r), values@, out.1),
 {
-    let step = register_step(vm, r);
+    let step = register_step(vm, r, code);
     let ghost parked_frame = *r;
     let returned = return_after_call(r, &step, values);
     (step, returned, Ghost(parked_frame))
@@ -2502,13 +2258,13 @@ fn helper_call_and_return(vm: &mut Lua, r: &mut Frame, helper: Instruction, targ
     (step, returned, Ghost(parked_frame))
 }
 
-fn concat_call_and_return(vm: &mut Lua, r: &mut Frame, values: Values)
+fn concat_call_and_return(vm: &mut Lua, r: &mut Frame, start: usize, end: usize, values: Values)
     -> (out: (Result<Option<Step>>, Option<Result<()>>, Ghost<Frame>))
-    requires pending_concat(*old(vm), *old(r)),
-    ensures pending_concat_post(*old(vm), *final(vm), *old(r), out.2@, out.0),
+    requires start + 2 <= end <= 511, run_ok(*old(vm), start, end),
+    ensures concat_post(*old(vm), *final(vm), *old(r), out.2@, start, end, out.0),
         answered(out.0, out.2@, *final(r), values@, out.1),
 {
-    let step = pending_concat_step(vm, r);
+    let step = concat_step(vm, r, start, end);
     let ghost parked_frame = *r;
     let returned = return_after_call(r, &step, values);
     (step, returned, Ghost(parked_frame))
@@ -2559,10 +2315,12 @@ struct Admission {
     step: Result<Option<Step>>, frame: Frame, depth: usize, charged: bool,
 }
 
-fn register_admitted_return(vm: &mut Lua, r: &mut Frame, depth: usize, pending: usize, charged: bool, values: Values)
+fn register_admitted_return(vm: &mut Lua, r: &mut Frame, code: &[(Opcode, Instruction)],
+                            depth: usize, pending: usize, charged: bool, values: Values)
     -> (out: (Option<Follow<Error>>, Option<Result<()>>, Ghost<Admission>))
-    requires inv(*old(r)),
-    ensures fetched_post(*old(vm), *final(vm), *old(r), out.2@.frame, old(r).code@, out.2@.step),
+    requires inv(*old(r)), code.len() == old(r).codelen,
+        forall |i: int| 0 <= i < code.len() ==> ins_ok(#[trigger] code@[i].1),
+    ensures fetched_post(*old(vm), *final(vm), *old(r), out.2@.frame, code@, out.2@.step),
         routed(out.2@.step, out.0, depth, out.2@.depth, pending, charged, out.2@.charged),
         if out.0 matches Some(Follow::Enter(..)) {
             out.1 is Some && delivered(out.2@.frame, *final(r), values@, out.1->0)
@@ -2571,111 +2329,11 @@ fn register_admitted_return(vm: &mut Lua, r: &mut Frame, depth: usize, pending: 
         },
 {
     let (mut next_depth, mut next_charge) = (depth, charged);
-    let (action, Ghost(step)) = register_follow(vm, r, &mut next_depth, pending, &mut next_charge);
+    let (action, Ghost(step)) = register_follow(vm, r, code, &mut next_depth, pending, &mut next_charge);
     let ghost admission = Admission { step, frame: *r, depth: next_depth, charged: next_charge };
     let result = if matches!(&action, Some(Follow::Enter(..))) { Some(deliver_lua_return(r, values)) }
         else { None };
     (action, result, Ghost(admission))
-}
-
-// A tail transfer has no destination in the departing frame. The next
-// lower Lua receiver (supplied by the scheduler) consumes the result.
-fn tail_call_and_return(vm: &mut Lua, r: &mut Frame, receiver: &mut Frame, values: Values)
-    -> (out: (Option<Follow<Error>>, Option<Result<()>>, Ghost<Result<Option<Step>>>))
-    requires inv(*old(r)),
-    ensures fetched_post(*old(vm), *final(vm), *old(r), *final(r), old(r).code@, out.2@),
-        (out.0 matches Some(Follow::Leave(ByteExit::TailCall(f, args))))
-            == (out.2@ matches Ok(Some(Step::End(ByteExit::TailCall(..))))),
-        match out.0 {
-            Some(Follow::Leave(ByteExit::TailCall(f, args))) => {
-                &&& out.2@ == Ok::<Option<Step>, Error>(Some(Step::End(ByteExit::TailCall(f, args))))
-                &&& out.1 is Some && delivered(*old(receiver), *final(receiver), values@, out.1->0)
-            },
-            _ => out.1 is None && *final(receiver) == *old(receiver),
-        },
-{
-    let mut depth = 0;
-    let mut charged = false;
-    let (action, step) = register_follow(vm, r, &mut depth, 0, &mut charged);
-    let returned = if matches!(&action, Some(Follow::Leave(ByteExit::TailCall(..)))) {
-        Some(deliver_lua_return(receiver, values))
-    } else { None };
-    (action, returned, step)
-}
-
-spec fn closing_step(r0: Frame, r1: Frame, c0: CloseStack, c1: CloseStack, handler: Option<Value>,
-                     start: usize, out: Result<Option<Step>>) -> bool {
-    let p = r0.closing;
-    if p is Some && c0.registers.len() > 0 && c0.registers@.last() >= p.unwrap().0 {
-        &&& c1.registers@ == c0.registers@.drop_last() && c1.values@ == c0.values@.drop_last()
-        &&& match out {
-            Ok(Some(step)) => close_request(r0, r1, handler, c0.values@.last(), Ok(step)),
-            Err(e) => close_request(r0, r1, handler, c0.values@.last(), Err(e)),
-            Ok(None) => false,
-        }
-    } else {
-        &&& c1.registers@ == c0.registers@ && c1.values@ == c0.values@
-        &&& r1 == Frame { closing: None, ..r0 }
-        &&& if p is Some && p.unwrap().1 is Some {
-            let count = p.unwrap().1.unwrap();
-            if start + count <= r0.regs.len() {
-                returns(out, r0.regs@.subrange(start as int, start + count))
-            } else { out == Err::<Option<Step>, Error>(raw()) }
-        } else { out == Ok::<Option<Step>, Error>(None) }
-    }
-}
-
-// One normal-close step after the initiating CLOSE or RETURN. `slots`
-// projects the registered cells, and `handler` is the VM's lookup reply
-// for the popped value. `start` is the saved RETURN instruction's A.
-fn normal_close_step(r: &mut Frame, slots: &mut CloseStack, handler: Option<Value>,
-                     start: usize, mut scratch: Values) -> (out: Result<Option<Step>>)
-    requires old(slots).registers.len() == old(slots).values.len(),
-        old(r).closing matches Some((_, Some(n))) ==> scratch.len() == n,
-    ensures closing_step(*old(r), *final(r), *old(slots), *final(slots), handler, start, out),
-{
-    match advance_close(slots, &mut r.closing) {
-        CloseAction::Continue => Ok(None),
-        CloseAction::Call(cell) => Ok(Some(close_call(r, handler, live_result(&cell))?)),
-        CloseAction::Return(count) => {
-            assert(count == scratch.len());
-            if commit_return(start, r.regs.as_slice(), scratch.as_mut_slice()).is_none() {
-                return fail();
-            }
-            assert(scratch@ =~= r.regs@.subrange(start as int, start + count));
-            Ok(Some(Step::End(ByteExit::Return(scratch))))
-        },
-    }
-}
-
-fn closer_follow(r: &mut Frame, slots: &mut CloseStack, handler: Option<Value>, start: usize,
-                 scratch: Values, depth: &mut usize, pending: usize, charged: &mut bool)
-    -> (out: (Option<Follow<Error>>, Ghost<Result<Option<Step>>>))
-    requires old(slots).registers.len() == old(slots).values.len(),
-        old(r).closing matches Some((_, Some(n))) ==> scratch.len() == n,
-    ensures closing_step(*old(r), *final(r), *old(slots), *final(slots), handler, start, out.1@),
-        routed(out.1@, out.0, *old(depth), *final(depth), pending, *old(charged), *final(charged)),
-{
-    let step = normal_close_step(r, slots, handler, start, scratch);
-    let ghost result = step;
-    (follow_result(step, depth, pending, charged), Ghost(result))
-}
-
-fn closer_call_and_return(r: &mut Frame, slots: &mut CloseStack, handler: Option<Value>,
-                          start: usize, scratch: Values, values: Values)
-    -> (out: (Result<Option<Step>>, Option<Result<()>>, Ghost<Frame>))
-    requires old(slots).registers.len() == old(slots).values.len(),
-        old(r).closing matches Some((_, Some(n))) ==> scratch.len() == n,
-    ensures closing_step(*old(r), out.2@, *old(slots), *final(slots), handler, start, out.0),
-        answered(out.0, out.2@, *final(r), values@, out.1),
-        out.0 matches Ok(Some(Step::Call(..))) ==> *final(r) == (Frame {
-            suspension: Suspension { waiting: None, ..old(r).suspension }, ..*old(r)
-        }),
-{
-    let step = normal_close_step(r, slots, handler, start, scratch);
-    let ghost parked_frame = *r;
-    let returned = return_after_call(r, &step, values);
-    (step, returned, Ghost(parked_frame))
 }
 
 // A metamethod call followed by its returned values leaves the frame as
@@ -2723,10 +2381,10 @@ spec fn step_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, name: Opcode, ins: Ins
         Opcode::Loadi => silent && put(Value::Int(ins.ssbx)),
         Opcode::Loadf => silent && put(float(ins.ssbx)),
         Opcode::Loadk => silent && load(got(r0.consts@, ins.ubx as int)),
-        Opcode::Loadkx => silent && done && if extra_at(r0) is None {
+        Opcode::Loadkx => silent && done && if r0.pc >= r0.codelen || r0.extra_word is None {
             out is Err && r1 == fetched(r0)
         } else {
-            match got(r0.consts@, extra_at(r0)->0 as int) {
+            match got(r0.consts@, r0.extra_word->0 as int) {
                 Ok(v) => written(fetched(r0), r1, a, v, out is Ok),
                 Err(_) => out is Err && r1 == fetched(r0),
             }
@@ -2754,10 +2412,10 @@ spec fn step_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, name: Opcode, ins: Ins
             read_post(v0, v1, r0, r1, name, ins, out),
         Opcode::Settabup | Opcode::Settable | Opcode::Seti | Opcode::Setfield =>
             write_post(v0, v1, r0, r1, name, ins, out),
-        Opcode::Newtable => done && if extra_at(r0) is None {
+        Opcode::Newtable => done && if r0.pc >= r0.codelen || r0.extra_word is None {
             silent && out == Err::<Option<Step>, Error>(raw()) && r1 == fetched(r0)
         } else {
-            logged(v0, v1, Ev::Table(ins, extra_at(r0)->0)) && match v0.made {
+            logged(v0, v1, Ev::Table(ins, r0.extra_word->0)) && match v0.made {
                 Ok(v) => written(fetched(r0), r1, a, v, out is Ok),
                 Err(e) => out == Err::<Option<Step>, Error>(e) && r1 == fetched(r0),
             }
@@ -2766,7 +2424,6 @@ spec fn step_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, name: Opcode, ins: Ins
         Opcode::Concat => silent && done && ((out is Ok) == (b >= 2))
             && r1 == if b >= 2 { Frame { concat: Some((ins.ra, (a + b) as usize)), ..r0 } } else { r0 },
         Opcode::Close => logged(v0, v1, Ev::Close(ins.ra)) && done && r1.regs == r0.regs && r1.pc == r0.pc
-            && r1.closing == (if v0.unit is Ok { Some((ins.ra, None)) } else { r0.closing })
             && (forall |i: int| a <= i < r0.regs.len() ==> #[trigger] r1.detached@.contains(i))
             && ((out is Ok) == (v0.unit is Ok)),
         Opcode::Tbc => logged(v0, v1, Ev::Track(ins.ra)) && r1 == r0 && out == match v0.unit {

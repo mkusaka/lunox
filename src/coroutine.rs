@@ -158,13 +158,10 @@ impl TestFrames {
     }
 }
 
+const FRAME_LIMIT: usize = 4096;
 const ERROR_RESERVE: usize = 200;
 
-pub(super) const STACK_OVERFLOW: &str = "stack overflow";
-
-pub(super) fn is_stack_overflow(message: &str) -> bool {
-    message == STACK_OVERFLOW || message.ends_with(": stack overflow")
-}
+pub(super) const STACK_OVERFLOW: &str = "coroutine stack overflow";
 
 struct Parts<'a, F> {
     threads: &'a Threads,
@@ -800,7 +797,7 @@ impl RecoveryClosing<RecoveryAction> for Recovering<'_> {
                 .unwind(vm, Err(message))
                 .err()
                 .ok_or_else(|| Err("missing coroutine error".into())),
-            Unwound::Frame(Activation::Lua(mut frame)) => {
+            Unwound::Frame(Activation::Lua(frame)) => {
                 let outer = exchange(&mut vm.close_dispatch_floor, vm.sync_dispatches);
                 let result = frame.close::<()>(vm, Err(message));
                 vm.close_dispatch_floor = outer;
@@ -848,7 +845,7 @@ impl ResetClosing for Lua {
                 self.threads.reset_list = false;
                 closed
             }
-            Unwound::Frame(Activation::Lua(mut frame)) => frame.close(self, outcome),
+            Unwound::Frame(Activation::Lua(frame)) => frame.close(self, outcome),
             Unwound::Frame(_) => return ResetStep::Continue(outcome),
         };
         if self.threads.closing_self() {
@@ -920,7 +917,7 @@ impl Lua {
             // uses the existing emergency path and its rendered trace.
             let inspectable = result
                 .as_ref()
-                .is_err_and(|message| !is_stack_overflow(message) || self.pending_error.is_some())
+                .is_err_and(|message| message != STACK_OVERFLOW || self.pending_error.is_some())
                 && self.captures_failures()
                 && stack
                     .iter()
@@ -957,7 +954,7 @@ impl Lua {
             })
             .count();
         if let Err(message) = &result
-            && is_stack_overflow(message)
+            && message == STACK_OVERFLOW
             && self.pending_error.is_none()
             && self.close_handler.is_some()
         {
@@ -977,14 +974,14 @@ impl Lua {
             super::record_close_success(&mut self.close_handler, transformed);
         }
         self.sync_dispatches = dispatches;
-        if result.as_ref().is_err_and(|e| is_stack_overflow(e)) {
+        if result.as_ref().is_err_and(|e| e == STACK_OVERFLOW) {
             self.debug_state.shrink_slots();
         }
         stack
             .into_iter()
             .rev()
             .fold(result, |outcome, activation| match activation {
-                Activation::Lua(mut frame) => frame.close(self, outcome),
+                Activation::Lua(frame) => frame.close(self, outcome),
                 Activation::Api(_) => outcome,
                 #[cfg(feature = "c-host")]
                 Activation::Call(_) => outcome,
@@ -1063,7 +1060,7 @@ impl Lua {
                 let mut outcome = Err(message);
                 for activation in stack.into_iter().rev() {
                     match activation {
-                        Activation::Lua(mut frame) => outcome = frame.close(self, outcome),
+                        Activation::Lua(frame) => outcome = frame.close(self, outcome),
                         Activation::Substitution(frame) => self.roots.restore(frame.mark()),
                         Activation::Pairs(PairsSlots(_, _, Some(IteratorLookup { mark, .. }))) => {
                             self.roots.restore(mark)
@@ -1167,15 +1164,37 @@ impl Lua {
         #[cfg(all(feature = "c-host", target_os = "linux"))]
         let mut hook_caller_base = None;
         let mut name = None;
+        let recovering = self.threads.overflow_handler == Some(self.threads.current);
+        // The first heap activation already has a debug slot. Charge the
+        // older source frames too, so xpcall consumes exactly one slot
+        // regardless of where dispatch switched to the heap.
+        let limit = if recovering {
+            ERROR_RESERVE
+        } else if self.threads.yield_depth == Some(self.depth + 1) {
+            FRAME_LIMIT
+        } else {
+            FRAME_LIMIT.saturating_sub(
+                self.debug_state
+                    .stack
+                    .len()
+                    .saturating_sub(1 + traced.len()),
+            )
+        };
         loop {
-            if let ByteExit::TailCall(Value::Native(_), args) = &action {
-                self.check_native_stack(args.len())
-                    .map_err(|error| match stack.last() {
-                        Some(Activation::Lua(caller)) if is_stack_overflow(&error) => {
-                            self.instruction_error(caller, error)
-                        }
-                        _ => error,
-                    })?;
+            if stack.len() > limit
+                || (stack.len() == limit
+                    && matches!(action, ByteExit::TailCall(Value::Function(_), _)))
+            {
+                // A second overflow while handling the first exhausts
+                // Lua's reserve for error handling on this thread.
+                return Err(
+                    if self.threads.overflow_handler == Some(self.threads.current) {
+                        "error in error handling"
+                    } else {
+                        STACK_OVERFLOW
+                    }
+                    .into(),
+                );
             }
             match action {
                 ByteExit::TailCall(Value::Native("dofile"), mut args) => {
@@ -1275,7 +1294,7 @@ impl Lua {
                         super::protected_native_error(self.native_depth, self.sync_dispatches);
                     if let Some(error) = overflow
                         && forward_protected_overflow(
-                            false,
+                            stack.len() == limit,
                             handler.is_some(),
                             self.threads.yield_depth == Some(self.depth + 1),
                         )
@@ -1287,9 +1306,34 @@ impl Lua {
                     if let Some(f) = &handler {
                         self.roots.value(f);
                     }
-                    // pcall inserts a success slot; xpcall also retains the
-                    // original function and handler below the duplicated call.
-                    self.debug_state.stack_func += if handler.is_some() { 4 } else { 2 };
+                    // A full stack cannot push the protected marker. Return
+                    // its failure directly instead of overflowing a second
+                    // time on the way back from the handler.
+                    if stack.len() == limit {
+                        let message = if recovering {
+                            "error in error handling"
+                        } else {
+                            STACK_OVERFLOW
+                        };
+                        self.native_depth += 1;
+                        self.debug_state.add_guards(1);
+                        let error = match handler {
+                            Some(handler) => self.with_overflow_stack(stack, |vm| {
+                                vm.apply_handler(handler, message)
+                            }),
+                            None => bytes(message),
+                        };
+                        self.debug_state.drop_guard();
+                        self.native_depth -= 1;
+                        let mut values = vec![Value::Bool(false), error];
+                        let traced_return = traced_at(traced, stack.len());
+                        if self.threads.yield_depth == Some(self.depth + 1) || traced_return {
+                            self.transfer_hook("return", &mut values)?;
+                            pop_traced_row(traced, &mut self.debug_state, traced_return);
+                        }
+                        action = ByteExit::Return(values);
+                        continue;
+                    }
                     enter_protected(
                         stack,
                         &mut self.native_depth,
@@ -1460,14 +1504,6 @@ impl Lua {
                         None
                     };
                     if let Some(f) = f {
-                        let slots = self.check_call_stack(&f, args.len()).map_err(|error| {
-                            match stack.last() {
-                                Some(Activation::Lua(caller)) if is_stack_overflow(&error) => {
-                                    self.instruction_error(caller, error)
-                                }
-                                _ => error,
-                            }
-                        })?;
                         if self.trace_heap_entry(stack, traced) {
                             if let Err(error) = self.enter_function(target.clone()) {
                                 if traced.last() == Some(&stack.len()) {
@@ -1505,7 +1541,7 @@ impl Lua {
                         {
                             caller.release_arguments(self, &target, &args);
                         }
-                        let mut frame = Frame::new_at(f, args, slots)?;
+                        let mut frame = Frame::new(f, args)?;
                         if let Value::Function(id) = target {
                             frame.owner = Some(id);
                         }
@@ -1821,17 +1857,7 @@ impl Lua {
                 Follow::Park(values) => return Ok(Stop::Yield(values)),
                 Follow::Raise(error) => return Err(error),
                 Follow::InvalidCharge => return Err("native charge already held".into()),
-                Follow::Overflow(error, nargs) => {
-                    // luaD_call checks its argument top before checking C depth.
-                    let top = frame.call_slot().saturating_add(nargs).saturating_add(1);
-                    if top > self.lua_stack_limit() {
-                        let error = self.stack_limit_error(top);
-                        return Err(if is_stack_overflow(&error) {
-                            self.instruction_error(frame, error)
-                        } else {
-                            error
-                        });
-                    }
+                Follow::Overflow(error) => {
                     if error != "C stack overflow" {
                         return Err(error.into());
                     }
@@ -1849,18 +1875,14 @@ impl Lua {
                     return Err(self.operand_error(site, error.into(), None));
                 }
                 Follow::Enter(action, call_name) => {
-                    self.debug_state.stack_func = frame.call_slot();
                     name = call_name;
                     action
                 }
                 Follow::Leave(mut exit) => {
-                    let Some(Activation::Lua(mut frame)) = pop_frame(stack) else {
+                    let Some(Activation::Lua(frame)) = pop_frame(stack) else {
                         return Err("missing coroutine frame".into());
                     };
                     tail = matches!(exit, ByteExit::TailCall(Value::Function(_), _));
-                    if let ByteExit::TailCall(target, _) = &exit {
-                        self.debug_state.stack_func = frame.tail_slot(target);
-                    }
                     #[cfg(all(feature = "c-host", target_os = "linux"))]
                     {
                         // A tail call keeps the frame's position relative
@@ -1917,11 +1939,9 @@ impl Lua {
     fn run_protected_stack(&mut self, stack: &mut Stack, action: ByteExit) -> Result<Stop> {
         // A fresh synchronous entry includes the host protection record.
         // Only this native invocation pays for it.
-        let stack_func = self.debug_state.stack_func;
         let run = enter_protected_run(&mut self.native_depth, &mut self.debug_state.guards, stack);
         let mut traced = Vec::new();
         let result = self.resume_traced(stack, action, run.floor, false, &mut traced, false);
-        exchange(&mut self.debug_state.stack_func, stack_func);
         leave_protected_run(&mut self.native_depth, &mut self.debug_state.guards, run);
         if result.is_ok() || !self.unrecoverable() {
             finish_traced_rows(traced, &mut self.debug_state);
@@ -3660,28 +3680,34 @@ fn protected_overflow_restores_the_full_caller_stack() -> Result<()> {
     vm.enable_test_api()?;
     vm.run(
         br#"
-        local handled = 0
-        local function descend(n)
-            if n > 0 then return 1 + descend(n - 1) end
-            return 0
-        end
+        local level, limit, cap, handled = 0, -1, nil, 0
         local function handler(message)
-            assert(message:find("stack overflow") and descend(12) == 12)
+            local _, during = T.stacklevel()
+            assert(message:find("stack overflow") and during == cap + 200)
             handled = handled + 1
             return true
         end
         local function recurse()
-            local a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,q,r,s,t
+            local top
+            top, cap = T.stacklevel()
+            if level == limit then
+                local ok, caught = xpcall(recurse, handler)
+                assert(not ok and caught == true)
+                local after, restored = T.stacklevel()
+                assert(after == top and restored == cap)
+                return
+            end
+            level = level + 1
             recurse()
         end
         local before, initial = T.stacklevel()
-        for i = 1, 2 do
-            local ok, caught = xpcall(recurse, handler)
-            assert(not ok and caught == true)
-            local after, restored = T.stacklevel()
-            assert(after == before and restored < 2 * initial)
-        end
-        assert(handled == 2 and descend(20) == 20)
+        local ok, caught = xpcall(recurse, handler)
+        assert(not ok and caught == true)
+        local after, restored = T.stacklevel()
+        assert(after == before and restored < 2 * initial)
+        limit, level = level, 0
+        recurse()
+        assert(handled == 2)
         "#,
     )?;
     Ok(())
@@ -4077,7 +4103,7 @@ impl Lua {
                     // interrupted callee's closers before dropping its stack.
                     for activation in frames.into_iter().rev() {
                         outcome = match activation {
-                            Activation::Lua(mut frame) => frame.close(self, outcome),
+                            Activation::Lua(frame) => frame.close(self, outcome),
                             Activation::Api(frame) => frame.close(self, outcome),
                             _ => outcome,
                         };

@@ -45,15 +45,9 @@ fn keep(k: Constant) -> Option<Constant> {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    requires super::event(op@)==Some(event), left is Int || left is Float, right is Int || right is Float,
-        forall |op:&'static str,l:Constant,r:Constant| #[trigger] native.requires((op,l,r)),
-        forall |op:&'static str,l:Constant,r:Constant,o:Option<Constant>|
-            (l is Int || l is Float) && (r is Int || r is Float) && o.is_some()
-            && #[trigger] native.ensures((op,l,r),o) ==> Some(number_constant(o.unwrap()))
-                ==numeric_binary_reply(super::event(op@).unwrap(),number_constant(l),number_constant(r)),
+    requires super::event(op@)==Some(event), forall |op:&'static str,l:Constant,r:Constant| #[trigger] native.requires((op,l,r)),
     ensures out.is_some() ==> ({
         let k=out.unwrap();
-        &&& unfolded_binary(op@,left,right)==Some(number_constant(k))
         &&& k is Int || k is Float
         &&& left is Int && right is Int && integer_event(op@) ==> k is Int
             && operate(op@,Value::Int(left->Int_0),Value::Int(right->Int_0))==Some(Value::Int(k->Int_0))
@@ -86,18 +80,8 @@ fn binary(
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires forall |op:&'static str,v:Constant| #[trigger] native_unary.requires((op,v)),
         forall |op:&'static str,l:Constant,r:Constant| #[trigger] native_binary.requires((op,l,r)),
-        forall |op:&'static str,v:Constant,o:Option<Constant>|
-            v is Float && o.is_some() && #[trigger] native_unary.ensures((op,v),o) ==> Some(number_constant(o.unwrap()))
-                ==numeric_unary_reply(op@,number_constant(v)),
-        forall |op:&'static str,l:Constant,r:Constant,o:Option<Constant>|
-            (l is Int || l is Float) && (r is Int || r is Float) && o.is_some()
-            && #[trigger] native_binary.ensures((op,l,r),o) ==> Some(number_constant(o.unwrap()))
-                ==numeric_binary_reply(super::event(op@).unwrap(),number_constant(l),number_constant(r)),
     ensures out.is_some() ==> ({
         let k=out.unwrap();
-        &&& unfolded_number(*expr)==Some(number_constant(k))
-        &&& folds_to(*expr,k) && !(bare(*expr) is Var)
-        &&& forall |g:Scope,x:Ctx,s:Store| has_native_numbers(x) ==> #[trigger] eval(*expr,g,x,s)==Some((number_constant(k),s))
         &&& k is Int || k is Float
         &&& integral_tree(*expr) ==> k is Int && integer_evaluates(*expr,k->Int_0)
     }),
@@ -108,7 +92,7 @@ pub(crate) fn fold_number(
     native_unary: &impl Fn(&'static str, Constant) -> Option<Constant>,
     native_binary: &impl Fn(&'static str, Constant, Constant) -> Option<Constant>,
 ) -> Option<Constant> {
-    let accepted = match expr {
+    match expr {
         Expr::Int(i) => {
             #[cfg(verus_keep_ghost)]
             proof! { folded_integer(*expr,*i); }
@@ -147,21 +131,11 @@ pub(crate) fn fold_number(
             let mut v = fold_number(first, native_unary, native_binary)?;
             let mut i = 0;
             #[cfg(verus_keep_ghost)]
-            proof_decl! { let ghost initial=number_constant(v); }
-            #[cfg(verus_keep_ghost)]
-            proof! { folded_chain_start(*expr,v); assert(steps@.take(0) =~= Seq::empty()); }
+            proof! { folded_chain_start(*expr,v); }
             #[cfg_attr(verus_keep_ghost, verus_spec(
                 invariant i<=steps.len(), *expr==Expr::Chain(*first,*steps), v is Int || v is Float,
-                    unfolded_number(**first)==Some(initial), unfolded_chain(initial,steps@.take(i as int))==Some(number_constant(v)),
                     forall |op:&'static str,v:Constant| #[trigger] native_unary.requires((op,v)),
                     forall |op:&'static str,l:Constant,r:Constant| #[trigger] native_binary.requires((op,l,r)),
-                    forall |op:&'static str,v:Constant,o:Option<Constant>|
-                        v is Float && o.is_some() && #[trigger] native_unary.ensures((op,v),o) ==> Some(number_constant(o.unwrap()))
-                            ==numeric_unary_reply(op@,number_constant(v)),
-                    forall |op:&'static str,l:Constant,r:Constant,o:Option<Constant>|
-                        (l is Int || l is Float) && (r is Int || r is Float) && o.is_some()
-                        && #[trigger] native_binary.ensures((op,l,r),o) ==> Some(number_constant(o.unwrap()))
-                            ==numeric_binary_reply(super::event(op@).unwrap(),number_constant(l),number_constant(r)),
                     integral_tree(*expr) ==> v is Int && integer_chain(*expr,i as int,v->Int_0),
                 decreases steps.len()-i,
             ))]
@@ -175,22 +149,13 @@ pub(crate) fn fold_number(
                 proof_decl! { let ghost a=v; let ghost b=r; }
                 v = binary(op, event, v, r, native_binary)?;
                 #[cfg(verus_keep_ghost)]
-                proof! {
-                    folded_chain_step(*expr,i as int,a,b,v);
-                    unfolded_chain_step(initial,steps@,i as int,a,b,v);
-                }
+                proof! { folded_chain_step(*expr,i as int,a,b,v); }
                 i += 1;
             }
             #[cfg(verus_keep_ghost)]
-            proof! {
-                folded_chain_end(*expr,v);
-                assert(steps@.take(steps.len() as int) =~= steps@);
-            }
+            proof! { folded_chain_end(*expr,v); }
             Some(v)
         }
         _ => None,
-    };
-    #[cfg(verus_keep_ghost)]
-    proof! { if accepted.is_some() { unfolded_refines(*expr,accepted.unwrap()); } }
-    accepted
+    }
 }

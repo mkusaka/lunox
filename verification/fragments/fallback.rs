@@ -180,14 +180,14 @@ pub(super) fn select_method(r:&Frame, helper:Instruction, m:&Metatables, log:&Ve
 // deleting it. With a shared metatable the deletion clears both choices.
 proof fn after_write(log:Seq<Entry>, left:usize, right:usize, key:Value, v:Value)
     ensures ({
-        let entry=Entry::Write {at:Address{table:left,key},value:v};
+        let entry=Entry{at:Address{table:left,key},value:v};
         choose_method(log.push(entry),Some(left),Some(right),key)
             == if v != Value::Nil || left == right { v }
                else { raw(log,Address{table:right,key}) }
     }),
 {
     let at=Address{table:left,key};
-    let entry=Entry::Write {at,value:v};
+    let entry=Entry{at,value:v};
     last_write(log,entry,at);
     last_write(log,entry,Address{table:right,key});
 }

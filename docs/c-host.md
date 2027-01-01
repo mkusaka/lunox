@@ -101,7 +101,9 @@ Two differences remain, and the script normalizes only those.
   beyond its current capacity. Long strings count delimiter bytes and normalize
   newlines. Long comments count scanned delimiters and reset the buffer
   after a newline. Quoted strings count both quotes and temporary escape
-  bytes, then keep only decoded bytes in the buffer.
+  bytes, then keep only decoded bytes in the buffer. Invalid escapes reserve
+  space for the diagnostic's terminating NUL after reading the byte that
+  follows the invalid spelling.
   A numeral also reserves its terminating NUL after reading the next
   byte. The loader matrix checks lengths that grow the buffer from 32
   through 48 and 72 to 108 bytes. It checks contiguous inputs and split

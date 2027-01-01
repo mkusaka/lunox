@@ -156,31 +156,24 @@ impl FileChange<'_> {
 }
 
 impl TempFiles {
-    fn missing() -> WriteError {
-        WriteError::Io(std::io::Error::from_raw_os_error(2))
-    }
-
-    fn check(&self, name: &[u8]) -> WriteResult {
-        // A flat workspace has no directories to create an entry in.
-        if name.is_empty() || (!self.tree && name.contains(&b'/')) {
-            return Err(Self::missing());
-        }
-        if name.len() > 255
+    fn check(&self, name: &[u8]) -> Result<(), String> {
+        if name.is_empty()
+            || name.len() > 255
             || matches!(name, b"." | b"..")
             || (self.tree
                 && name
                     .split(|b| *b == b'/')
                     .any(|c| matches!(c, b"" | b"." | b"..")))
+            || (!self.tree && name.contains(&b'/'))
             || name.iter().any(|b| matches!(b, b'\\' | b':' | 0))
         {
-            return Err(WriteError::Message(
-                "expected a single virtual filename".into(),
-            ));
+            return Err("expected a single virtual filename".into());
         }
         Ok(())
     }
 
     fn change(&mut self, change: FileChange<'_>, limit: usize) -> WriteResult {
+        let missing = || WriteError::Io(std::io::Error::from_raw_os_error(2));
         match change {
             FileChange::Create(name) => {
                 if self.data.contains_key(name) {
@@ -189,7 +182,7 @@ impl TempFiles {
                 self.change(FileChange::Write { name, data: &[] }, limit)?;
             }
             FileChange::Write { name, data } => {
-                self.check(name)?;
+                self.check(name).map_err(WriteError::Message)?;
                 if let Some(file) = self.data.get(name) {
                     return file.replace(data, limit).map_err(WriteError::Message);
                 }
@@ -209,11 +202,11 @@ impl TempFiles {
                 self.data.insert(name.to_vec(), file);
             }
             FileChange::Remove(name) => {
-                self.data.remove(name).ok_or_else(Self::missing)?;
+                self.data.remove(name).ok_or_else(missing)?;
             }
             FileChange::Rename { from, to } => {
-                self.check(to)?;
-                let file = self.data.remove(from).ok_or_else(Self::missing)?;
+                self.check(to).map_err(WriteError::Message)?;
+                let file = self.data.remove(from).ok_or_else(missing)?;
                 self.data.insert(to.to_vec(), file);
             }
         }
