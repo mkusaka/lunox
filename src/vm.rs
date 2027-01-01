@@ -2479,24 +2479,42 @@ impl Lua {
                 }
                 return true;
             }
+            #[cfg(all(feature = "c-host", target_os = "linux"))]
+            if anchor.is_some()
+                && let Some(id) = _parser_closure
+                && matches!(event, ChildPrototype | CloseChild)
+            {
+                let saved = self.debug_state.failed.as_ref().map_or(0, Vec::len);
+                if let Err(error) = self.host_parser_child(id, matches!(event, CloseChild)) {
+                    failure = Some(self.reader_error(error, saved));
+                    return false;
+                }
+            }
             if matches!(event, CloseChild) {
                 #[cfg(all(feature = "c-host", target_os = "linux"))]
-                if let Some((id, _)) = anchor
-                    && let Some(cache) = children.pop()
-                {
-                    self.set(id, Key::Table(cache), Value::Nil);
+                if let Some((id, _)) = anchor {
+                    if _c_load {
+                        match refill(self, level - depth, event) {
+                            Ok(ControlFlow::Continue(_)) => {}
+                            Ok(ControlFlow::Break(values)) => {
+                                failure = Some(Ok(values));
+                                return false;
+                            }
+                            Err(error) => {
+                                failure = Some(Err(error));
+                                return false;
+                            }
+                        }
+                    }
+                    if let Some(cache) = children.pop() {
+                        self.set(id, Key::Table(cache), Value::Nil);
+                    }
                 }
                 return true;
             }
             #[cfg(all(feature = "c-host", target_os = "linux"))]
-            if let Some(id) = _parser_closure
-                && matches!(event, ChildPrototype)
-            {
-                let saved = self.debug_state.failed.as_ref().map_or(0, Vec::len);
-                if let Err(error) = self.host_parser_child(id) {
-                    failure = Some(self.reader_error(error, saved));
-                    return false;
-                }
+            if _c_load && anchor.is_none() && matches!(event, ChildPrototype) {
+                return true;
             }
             let piece = refill(self, level - depth, event).and_then(|piece| match piece {
                 ControlFlow::Continue(piece) => {
@@ -2809,7 +2827,7 @@ impl Lua {
                             }
                         };
                     #[cfg(all(feature = "c-host", target_os = "linux"))]
-                    if closure.id.is_some() || (allow_fixed && materialized_cache) {
+                    if materialized_cache {
                         let saved = self.debug_state.failed.as_ref().map_or(0, Vec::len);
                         if let Err(error) =
                             self.host_finish_parser(closure.id, function.proto.code.len())
@@ -2911,7 +2929,7 @@ impl Lua {
                 {
                     self.transfer_resume(*id, *caller);
                 }
-                self.native_library(name, args)
+                self.native_library(name, args, caller.copied())
             }
             "pcall" | "xpcall" => self.native_protected(name, args, caller, None),
             _ => self.native_base(name, args),
@@ -3726,13 +3744,18 @@ impl Lua {
     }
 
     #[inline(never)]
-    fn native_library(&mut self, name: &str, mut args: Values) -> Result<Values> {
+    fn native_library(
+        &mut self,
+        name: &str,
+        mut args: Values,
+        caller: Option<gc::Mark>,
+    ) -> Result<Values> {
         let v = match name {
             name if name.starts_with("T.") => {
                 let dispatch = self.test_dispatch.ok_or("test API disabled")?;
                 return (dispatch.native)(self, name, args);
             }
-            _ if name.starts_with("table.") => return self.table_lib(name, args),
+            _ if name.starts_with("table.") => return self.table_lib(name, args, caller),
             "package.loadlib" => return self.load_library(args),
             "package.searchpath" => return self.search_path(args),
             "package.lua_searcher" | "package.native_searcher" | "package.root_searcher" => {

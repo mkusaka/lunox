@@ -6887,6 +6887,7 @@ let (result, installed) = scoped(self, active, |vm: &mut Self| {
                     | "ipairsaux"
                     | "math.min"
                     | "math.max"
+                    | "table.concat"
             ) | Value::Function(_)
         )
         && let Some(Activation::Lua(caller)) = stack.last()
@@ -6897,7 +6898,15 @@ let (result, installed) = scoped(self, active, |vm: &mut Self| {
         let label = name
             .take()
             .map(|(n, k): (&str, &'static str)| (n.as_bytes(), k));
-        vm.invoke_scoped(target.clone(), args, label, false)
+        // A protected activation has no caller argument registers
+        // to move. concat replaces these roots with its editable row.
+        vm.invoke_scoped_with_transfer(
+            target.clone(),
+            args,
+            label,
+            false,
+            target == Value::Native("table.concat"),
+        )
     };
     if let Ok(values) = &outcome {
         vm.roots.values(values);
