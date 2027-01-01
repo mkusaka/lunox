@@ -186,7 +186,9 @@ proof fn last_write(log:Seq<Entry>, entry:Entry, addr:Address)
     assert(log.push(entry).drop_last() =~= log);
 }
 
-spec fn supported_key(v:Value) -> bool { v is Int || v is Text || v is Table }
+spec fn supported_key(v:Value) -> bool {
+    v is Bool || v is Int || v is Text || v is Table || v is Opaque || v is Closure
+}
 
 spec fn valid(l:&Layout, cells:Seq<Value>, action:Action) -> bool {
     match action {
