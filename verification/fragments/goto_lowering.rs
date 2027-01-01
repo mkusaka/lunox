@@ -220,7 +220,9 @@ fn mark_and_patch(label:&mut kernels::Label,code:&mut [u32],start:usize,at:usize
                 #[trigger] reaches(l,final(code)@,d,(d.0,d.1,d.2,at as int))
     }),
 {
-    label.mark(at);
+    let mut last_label_pc=0;
+    label.mark(at,&mut last_label_pc);
+    assert(last_label_pc==at);
     label.patch(code,start)?;
     proof {
         assert forall |l:Layout,d:Snapshot| 0<=d.3<code.len() && l.regs.len()<=d.0.len()

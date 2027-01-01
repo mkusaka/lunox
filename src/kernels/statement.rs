@@ -1028,17 +1028,25 @@ pub(crate) fn local_declaration(
     Ok(())
 }
 
-// Fuse two adjacent LOADNIL words whose registers touch. Both come from
-// straight-line declarations or assignments, so no jump lands between
-// them, and no flushed instruction is removed.
+// A marked entry may start at the first LOADNIL, but never at the removed one.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires 0 < pc, old(g)@.code.len() == pc + 1,
-    ensures out.is_ok() ==> if touching(old(g)@.code[pc - 1], old(g)@.code[pc as int]) {
-        exists |w: u32| covers(w, old(g)@.code[pc - 1], old(g)@.code[pc as int])
-            && final(g)@ == (Gen { code: #[trigger] old(g)@.code.take(pc - 1).push(w), ..old(g)@ })
-    } else { final(g)@ == old(g)@ },
+    ensures out.is_ok() ==> {
+        &&& forall |at:int| 0<=at<old(g)@.code.len() && at<=old(g).last_label_pc ==> {
+            &&& at<final(g)@.code.len()
+            &&& #[trigger] final(g)@.code[at] == old(g)@.code[at] || at==pc-1
+        }
+        &&& final(g)@!=old(g)@ ==> old(g).last_label_pc<pc
+        &&& if pc>old(g).last_label_pc && touching(old(g)@.code[pc - 1], old(g)@.code[pc as int]) {
+            exists |w: u32| covers(w, old(g)@.code[pc - 1], old(g)@.code[pc as int])
+                && final(g)@ == (Gen { code: #[trigger] old(g)@.code.take(pc - 1).push(w), ..old(g)@ })
+        } else { final(g)@ == old(g)@ }
+    },
 ))]
 pub(crate) fn merge_nil(g: &mut Generator<'_>, pc: usize) -> Result<()> {
+    if pc <= g.last_label_pc {
+        return Ok(());
+    }
     let prev = g.proto.code[pc - 1];
     let curr = g.proto.code[pc];
     let (a, b) = ((prev >> 7) & 255, (prev >> 16) & 255);
