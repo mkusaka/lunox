@@ -18,9 +18,11 @@ mod label_witnesses;
 pub(crate) mod source_layout;
 use source_layout::*;
 #[path = "statement_runs.rs"]
-mod statement_runs;
+pub(super) mod statement_runs;
 use statement_runs::*;
-use super::goto_lowering::{active_mark,active_mark_name,marked_active,pending_scope};
+use super::goto_lowering::{active_mark,active_mark_name,marked_active,pending_scope,label_stack,label_stack_extends,
+    label_stack_kept,label_stack_same,kept_label_stack,marks_match,marks_append,marks_complete};
+use super::goto_lowering::kernels::Labels;
 
 #[path = "../../src/kernels/scan_closer.rs"]
 mod close_scan;
@@ -4726,14 +4728,6 @@ impl Generator<'_> {
 
     // The flags of the prototype decide the C of a return.
     pub(crate) fn return_adjustment(&self) -> usize { 0 }
-
-    // Assumed: gotos are patched only in the block that is closing.
-    pub(crate) fn close_labels(&mut self, start: usize) -> (out: Result<()>)
-        ensures
-            final(self)@ == (Gen { code: final(self)@.code, ..old(self)@ }),
-            final(self)@.code.len() == old(self)@.code.len(),
-            forall |i: int| 0 <= i < start && i < old(self)@.code.len() ==> #[trigger] final(self)@.code[i] == old(self)@.code[i],
-    { Ok(()) }
 
     // Assumed, not proved: the lowering of the other statements performs
     // other_step, whatever that is.

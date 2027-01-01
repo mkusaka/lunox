@@ -10,7 +10,6 @@ use crate::kernels::emitter::byte;
 use crate::kernels::environment::child_environment;
 use crate::kernels::expression::expression;
 use crate::kernels::global_declaration::global_declaration;
-use crate::kernels::goto_lowering::{Labels, patch_labels};
 use crate::kernels::main_lowering::main_environment;
 #[cfg(any(test, kani))]
 use crate::kernels::operands::short_constant;
@@ -241,7 +240,6 @@ pub(crate) struct Generator<'a> {
     pub(crate) line: u32,
     pub(crate) previous_line: u32,
     pub(crate) last_line: u32,
-    pub(crate) labels: Vec<Labels>,
     pub(crate) last_label_pc: usize,
     pub(crate) proto: Proto,
     pub(crate) top: usize,
@@ -339,7 +337,6 @@ impl Generator<'_> {
             line: info.first,
             previous_line: info.first,
             last_line: info.first,
-            labels: Vec::new(),
             last_label_pc: 0,
             proto: Proto {
                 source: source.or_else(|| info.source.as_deref().cloned()),
@@ -377,7 +374,7 @@ impl Generator<'_> {
         // The terminal RETURN belongs to the function scope. Leave
         // local debug ranges open through that instruction. A pending
         // to-be-closed slot prevents shortening this return.
-        statements(&mut child, body, false)?;
+        statements(&mut child, &mut Vec::new(), body, false)?;
         child.line = info.return_line;
         // A also bounds the visible temporary registers in a stripped
         // return hook, even though B=1 transfers no values.
@@ -392,12 +389,6 @@ impl Generator<'_> {
             &child.captured,
         )?;
         Ok(child.finish())
-    }
-
-    #[cold]
-    pub(crate) fn close_labels(&mut self, start: usize) -> Result<()> {
-        let labels = self.labels.pop().ok_or("missing label scope")?;
-        patch_labels(&labels.entries, &mut self.proto.code, start)
     }
 
     // The statements whose lowering has no theorem yet; the rest are
@@ -455,7 +446,6 @@ fn main_generator(lines: Option<&[u32]>, source: Option<Vec<u8>>) -> Generator<'
         line: u32::from(lines.is_some()),
         previous_line: 0,
         last_line: 0,
-        labels: Vec::new(),
         last_label_pc: 0,
         proto: Proto {
             source,
@@ -490,7 +480,7 @@ pub(crate) fn lower_main(
     generator.reserve_body();
     generator.emit_vararg_prep()?;
     // As for nested functions, the implicit return still sees locals.
-    statements(&mut generator, block, false)?;
+    statements(&mut generator, &mut Vec::new(), block, false)?;
     if !generator.exits.is_empty() {
         return Err("break outside loop".into());
     }
@@ -1865,8 +1855,9 @@ print(obj:sum(1),get():sum(2),obj:abcdefghijklmnopqrstuvwxyz0123456789abcdef(3),
     fn unlabeled_blocks_keep_the_label_stack_unallocated() -> Result<()> {
         let block = compile(b"do local x=1 if x then print(x) end end")?;
         let mut generator = main_generator(None, None);
-        statements(&mut generator, &block, false)?;
-        assert_eq!(generator.labels.capacity(), 0);
+        let mut labels = Vec::new();
+        statements(&mut generator, &mut labels, &block, false)?;
+        assert_eq!(labels.capacity(), 0);
         Ok(())
     }
 
@@ -1875,9 +1866,10 @@ print(obj:sum(1),get():sum(2),obj:abcdefghijklmnopqrstuvwxyz0123456789abcdef(3),
         use crate::kernels::statement::merge_nil;
 
         let mut g = main_generator(None, None);
-        g.declare_labels(&compile(b"::entry::")?, false)?;
+        let mut labels = Vec::new();
+        g.declare_labels(&mut labels, &compile(b"::entry::")?, false)?;
         g.emit(Op::Loadnil, 0, 0, 0)?;
-        g.mark_label("entry")?;
+        g.mark_label(&mut labels, "entry")?;
         g.emit(Op::Loadnil, 1, 0, 0)?;
         let marked = g.proto.code.clone();
         merge_nil(&mut g, 1)?;

@@ -38,6 +38,7 @@ pub(super) proof fn span_more(ss:Seq<Stmt>,lo:int,i:int,g:Scope)
 
 pub(super) open spec fn group_site(r:RunGroup,p:LayoutSite) -> bool {
     p.left==r.pre.code.len() && p.right==r.post.code.len()
+        && (p.jump_words.is_some() ==> p.jump_words==Some((r.pre,r.post)) && p.right==p.left+2)
 }
 
 pub(crate) closed spec fn grouped_runs(ss:Seq<Stmt>,sites:Seq<LayoutSite>,groups:Seq<RunGroup>,a:Gen,b:Gen) -> bool {
@@ -76,7 +77,8 @@ pub(super) proof fn no_groups(ss:Seq<Stmt>,a:Gen)
 #[verifier::spinoff_prover]
 pub(super) proof fn append_group(ss:Seq<Stmt>,sites:Seq<LayoutSite>,groups:Seq<RunGroup>,a:Gen,b:Gen,f:Gen,p:LayoutSite)
     requires grouped_runs(ss,sites,groups,a,b), sites.len()<ss.len(), entered(b,f),
-        steps(b,f,one(ss[sites.len() as int],b.scope)), p.left==b.code.len(), p.right==f.code.len(),
+        steps(b,f,one(ss[sites.len() as int],b.scope)),
+        group_site(RunGroup {from:sites.len() as int,to:sites.len() as int+1,pre:b,post:f},p),
     ensures grouped_runs(ss,sites.push(p),groups.push(RunGroup {from:sites.len() as int,to:sites.len() as int+1,pre:b,post:f}),a,f),
 {
     let n=groups.len() as int;
@@ -115,7 +117,14 @@ pub(super) proof fn append_group(ss:Seq<Stmt>,sites:Seq<LayoutSite>,groups:Seq<R
     }
 }
 
+proof fn fused_group_site(old:RunGroup,new:RunGroup,p:LayoutSite)
+    requires group_site(old,p), old.post.code.len()==old.pre.code.len()+1,
+        new.pre==old.pre, new.post.code.len()==old.post.code.len(),
+    ensures group_site(new,p),
+{}
+
 #[verifier::spinoff_prover]
+#[verifier::rlimit(35)]
 pub(super) proof fn fuse_group(ss:Seq<Stmt>,sites:Seq<LayoutSite>,groups:Seq<RunGroup>,a:Gen,b:Gen,f:Gen,p:LayoutSite)
     requires grouped_runs(ss,sites,groups,a,b), 0<groups.len(), sites.len()<ss.len(),
         ({let r=groups.last();
@@ -127,6 +136,7 @@ pub(super) proof fn fuse_group(ss:Seq<Stmt>,sites:Seq<LayoutSite>,groups:Seq<Run
         to:sites.len() as int+1,post:f,..groups.last()
     }),a,f),
 {
+    hide(group_site);
     let n=groups.len()-1;
     let r=groups.last();
     let new=RunGroup {to:sites.len() as int+1,post:f,..r};
@@ -157,9 +167,13 @@ pub(super) proof fn fuse_group(ss:Seq<Stmt>,sites:Seq<LayoutSite>,groups:Seq<Run
     }
     assert forall |k:int,j:int| 0<=k<next.len() && next[k].from<=j<next[k].to implies
         group_site(#[trigger] next[k],#[trigger] positions[j]) by {
-        assert(next[k].pre==groups[k].pre && next[k].post.code.len()==groups[k].post.code.len());
-        if j<sites.len() { assert(sites[j]==positions[j] && j<groups[k].to); }
-        else { assert(k==n && positions[j]==p); }
+        if j<sites.len() {
+            assert(sites[j]==positions[j] && j<groups[k].to);
+            if k==n { fused_group_site(r,new,sites[j]); }
+        } else {
+            assert(k==n && positions[j]==p);
+            fused_group_site(r,new,p);
+        }
     }
 }
 
@@ -178,6 +192,14 @@ pub(super) proof fn group_at(ss:Seq<Stmt>,sites:Seq<LayoutSite>,groups:Seq<RunGr
     assert(0<=k<groups.len() && groups[k].to>i);
     if k>0 { assert(groups[k-1].to<=i); }
     groups[k]
+}
+
+pub(in super::super) proof fn goto_group_image(ss:Seq<Stmt>,l:LayoutBlock,a:Gen,i:int)
+    requires grouped_runs(ss,l.sites,l.runs,a,layout_image(l,a)), 0<=i<l.sites.len(), l.sites[i].jump_words.is_some(),
+    ensures prefix(l.sites[i].jump_words.unwrap().1.code,layout_image(l,a).code),
+{
+    let r=group_at(ss,l.sites,l.runs,a,layout_image(l,a),i);
+    assert(l.sites[i].jump_words==Some((r.pre,r.post)));
 }
 
 // At an alias in a fused group, the source prefix has advanced, but
