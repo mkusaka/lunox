@@ -1225,17 +1225,53 @@ pub(crate) closed spec fn calls_with(a: Gen, b: Gen, expr: Expr, base: int, op: 
 
 // The words of `return es`. The C of the RETURN depends on the flags of the
 // prototype and is not stated.
-pub(crate) closed spec fn returned(a: Gen, b: Gen, es: Seq<Expr>) -> bool {
-    // One bare local is returned from its own register.
-    ||| es.len() == 1 && (exists|name: String, reg: usize, adj: int| bare(es[0]) == Expr::Var(name)
-            && slot(name@, a.scope) == Some(reg)
-            && #[trigger] appended_word(a, b, 70, reg as int, 2, adj, true) && #[trigger] name@.len() >= 0)
-    // A single call outside closing scopes is a tail call.
-    ||| es.len() == 1 && (es[0] is Call || es[0] is Method)
-            && exists|m: Gen, c1: int, c2: int| #[trigger] calls_with(a, m, es[0], a.top, 69, c1, true)
-                && #[trigger] appended_word(m, b, 70, a.top, 0, c2, true)
-    ||| exists|m: Gen, n: int, adj: int| #[trigger] valued_list(a, m, es, a.top, n) && grows(a, m)
+pub(crate) closed spec fn returned(a: Gen, b: Gen, es: Seq<Expr>, closing: bool) -> bool {
+    if es.len() == 1 && bare(es[0]) is Var && slot(bare(es[0])->Var_0@, a.scope).is_some() {
+        // One bare local is returned from its own register.
+        exists|adj: int| #[trigger] appended_word(a, b, 70, slot(bare(es[0])->Var_0@, a.scope).unwrap() as int, 2, adj, true)
+    } else if !closing && es.len() == 1 && (es[0] is Call || es[0] is Method) {
+        // A single call outside closing scopes is a tail call.
+        exists|m: Gen, c1: int, c2: int| #[trigger] calls_with(a, m, es[0], a.top, 69, c1, true)
+            && #[trigger] appended_word(m, b, 70, a.top, 0, c2, true)
+    } else {
+        exists|m: Gen, n: int, adj: int| #[trigger] valued_list(a, m, es, a.top, n) && grows(a, m)
             && #[trigger] appended_word(m, b, 70, a.top, n, adj, true)
+    }
+}
+
+// A CALL with fixed arguments, run. The callee is the premise calls::valid on
+// the machine state at the word: a Lua function of the fixed-call model
+// whose body terminates. Its results are then placed as calls::writes says,
+// and the log is unchanged.
+proof fn call_executes(a: Gen, b: Gen, expr: Expr, base: int, count: int, x: Ctx, code: Seq<u32>, c: Snapshot)
+    requires
+        calls_with(a, b, expr, base, 68, count, false), expr is Call, !tail_open(expr->Call_1@),
+        starts(a.code.len() as int, b, x, code, c),
+        evals(seq![*expr->Call_0] + expr->Call_1@, a.scope, x, store(b, x, c)).is_some(),
+    ensures
+        exists|d: Snapshot| {
+            &&& #[trigger] holds(x, code, c, d,
+                    evals(seq![*expr->Call_0] + expr->Call_1@, a.scope, x, store(b, x, c)).unwrap().0,
+                    base, b.code.len() - 1)
+            &&& super::super::calls::valid(&x.l, d.0, code[d.3]) ==> reaches(x.l, code, c,
+                    (super::super::calls::writes(&x.l, d.0, code[d.3]), d.1, d.2, b.code.len() as int))
+        },
+{
+    let es = seq![*expr->Call_0] + expr->Call_1@;
+    let (m, argc) = choose|m: Gen, argc: int| #[trigger] operands(a, m, expr, base, argc) && grows(a, m)
+        && appended_word(m, b, 68, base, argc, count, false);
+    assert(computed(a, m, es, base));
+    earlier(a.code.len() as int, m, b, x, code, c);
+    let vs = evals(es, a.scope, x, store(m, x, c)).unwrap().0;
+    let d = choose|d: Snapshot| #[trigger] holds(x, code, c, d, vs, base, m.code.len() as int);
+    assert(code[d.3] == b.code[d.3]);
+    if super::super::calls::valid(&x.l, d.0, code[d.3]) {
+        let w = code[d.3];
+        assert(tag(w) == 68);
+        assert(!super::super::numeric::supported(w)) by { reveal(super::super::numeric::supported); }
+        once(x.l, code, d);
+        join(x.l, code, c, d, (super::super::calls::writes(&x.l, d.0, w), d.1, d.2, d.3 + 1));
+    }
 }
 
 proof fn rebased(a: Gen, e: Gen, m: Gen, es: Seq<Expr>, base: int)

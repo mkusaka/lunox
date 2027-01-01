@@ -447,7 +447,7 @@ fn return_values(g: &mut Generator<'_>, base: usize, count: usize) -> Result<()>
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires sane(old(g)@), old(g)@.top <= 255,
-    ensures out.is_ok() ==> returned(old(g)@, final(g)@, exprs@),
+    ensures out.is_ok() ==> returned(old(g)@, final(g)@, exprs@, old(g).inside_closing_scope),
 ))]
 pub(crate) fn return_statement(g: &mut Generator<'_>, exprs: &[Expr]) -> Result<()> {
     #[cfg(verus_keep_ghost)]
@@ -462,23 +462,20 @@ pub(crate) fn return_statement(g: &mut Generator<'_>, exprs: &[Expr]) -> Result<
                 proof! {
                     let adj = choose|adj: int| #[trigger] appended_word(start, g@, 70, reg as int, 2, adj, true);
                     assert(bare(exprs@[0]) == Expr::Var(*name));
-                    assert(appended_word(start, g@, 70, reg as int, 2, adj, true) && name@.len() >= 0);
-                    assert(returned(start, g@, exprs@));
+                    assert(appended_word(start, g@, 70, reg as int, 2, adj, true));
                 }
                 return Ok(());
             }
         }
     }
     let base = g.top;
+    let closing = g.inside_closing_scope;
     g.register(base)?;
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost framed = g@; }
     // Only a bare, single call can transfer its frame. An iterator
     // may still have a pending close operation, even in nested blocks.
-    if !g.inside_closing_scope
-        && exprs.len() == 1
-        && matches!(exprs[0], Expr::Call(..) | Expr::Method(..))
-    {
+    if !closing && exprs.len() == 1 && matches!(exprs[0], Expr::Call(..) | Expr::Method(..)) {
         let argc = call_operands(g, &exprs[0], base)?;
         let adjustment = g.return_adjustment();
         #[cfg(verus_keep_ghost)]
@@ -494,7 +491,7 @@ pub(crate) fn return_statement(g: &mut Generator<'_>, exprs: &[Expr]) -> Result<
             let adj = choose|adj: int| #[trigger] appended_word(called, g@, 70, base as int, 0, adj, true);
             assert(calls_with(start, called, exprs@[0], start.top, 69, adjustment as int, true));
             assert(appended_word(called, g@, 70, start.top, 0, adj, true));
-            assert(returned(start, g@, exprs@));
+            assert(returned(start, g@, exprs@, closing));
         }
         Ok(())
     } else {
@@ -508,7 +505,7 @@ pub(crate) fn return_statement(g: &mut Generator<'_>, exprs: &[Expr]) -> Result<
             let adj = choose|adj: int| #[trigger] appended_word(ready, g@, 70, base as int, b as int, adj, true);
             assert(valued_list(start, ready, exprs@, start.top, b as int) && grows(start, ready)
                 && appended_word(ready, g@, 70, start.top, b as int, adj, true));
-            assert(returned(start, g@, exprs@));
+            assert(returned(start, g@, exprs@, closing));
         }
         Ok(())
     }
