@@ -239,6 +239,7 @@ lunox::kernels::stack::range::<alloc::rcs::rc::Rc<alloc::vec::Vec<alloc::rcs::rc
 lunox::kernels::stack::store_results::<alloc::rcs::rc::Rc<alloc::vec::Vec<alloc::rcs::rc::Rc<core::cell::RefCell<lunox::vm::Value>>>>>
 lunox::kernels::statement::call
 lunox::kernels::statement::call_operands
+lunox::kernels::statement::multiple
 lunox::kernels::statement::statements
 lunox::kernels::upvalues::upvalue_slot
 lunox::lexer::keyword
