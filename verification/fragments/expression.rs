@@ -2911,6 +2911,19 @@ proof fn not_operand(a: Gen, begin: Gen, b: Gen, e: Expr, dest: int)
     }
 }
 
+proof fn not_fresh_value(e:Expr,g:Scope,x:Ctx,s:Store)
+    requires e is Unary, e->Unary_0@=="not"@, s.id<usize::MAX, s.log.len()<usize::MAX,
+        *e->Unary_1 is Function || *e->Unary_1 is Table && (*e->Unary_1)->Table_0@==seq![(None,Expr::Int(1))],
+    ensures eval(e,g,x,s).is_some(), eval(e,g,x,s).unwrap().0==Value::Bool(false),
+        eval(e,g,x,s).unwrap().1.id==s.id+1,
+{
+    let inner=*e->Unary_1;
+    if inner is Table { table_lowering::singleton_table_value(inner->Table_0@,g,x,s,1); }
+    let (v,t)=eval(inner,g,x,s).unwrap();
+    assert(live(v) && t.id==s.id+1);
+    assert(eval(e,g,x,s)==unary_action("not"@)(x,v,t));
+}
+
 proof fn negated_literal(a: Gen, b: Gen, e: Expr, truth_value: bool, dest: int)
     requires truth(e) == Some(truth_value), emitted(a, b, if truth_value { 5 } else { 7 }, dest, 0, 0, false), 0 <= dest < b.stack,
     ensures
