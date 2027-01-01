@@ -6,10 +6,14 @@ cd "$(dirname "$0")/.."
 tool=${1:-cargo}
 shift || true
 out=${CARGO_TARGET_DIR:-target}/release
-# Static libraries default to position-independent code for shared objects.
-# Its TLS calls would add the dynamic loader as a dependency on x86-64.
-"$tool" rustc --locked --release --example cli_entry -- \
-    -C symbol-mangling-version=v0 -C relocation-model=pie
+# Compile the CLI and its dependencies for an executable, not a shared
+# object: local references need fewer GOT entries and no dynamic TLS lookup.
+if [[ ${CARGO_ENCODED_RUSTFLAGS+x} ]]; then
+    export CARGO_ENCODED_RUSTFLAGS="${CARGO_ENCODED_RUSTFLAGS:+$CARGO_ENCODED_RUSTFLAGS$'\x1f'}-Crelocation-model=pie"
+else
+    export RUSTFLAGS="${RUSTFLAGS--Clink-arg=-fuse-ld=mold} -Crelocation-model=pie"
+fi
+"$tool" rustc --locked --release --example cli_entry -- -C symbol-mangling-version=v0
 archive=$out/libcli_entry.a
 cp "$out/examples/libcli_entry.a" "$archive"
 # ThinLTO makes the entry local. Read its actual v0 name and fail on
