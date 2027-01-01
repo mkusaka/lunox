@@ -1670,6 +1670,82 @@ mod tests {
     use crate::chunk::{Upvalue, dump};
     use crate::kernels::metamethod_site::concat_pair;
 
+    // Failed-close recovery snapshots the live markers and keeps detached
+    // markers across retries. Each of two nonadjacent registers has no marker
+    // (0), a live alias (1) or a detached slot (2).
+    #[test]
+    fn failed_close_detachment_keeps_markers_across_retries() {
+        for (low, high) in (0..3).flat_map(|low| (0..3).map(move |high| (low, high))) {
+            check_failed_close_detachment(low, high);
+        }
+    }
+
+    fn check_failed_close_detachment(low: u8, high: u8) {
+        use crate::chunk::NameOwners;
+
+        let proto = Proto {
+            max_stack: 3,
+            ..Proto::default()
+        };
+        let function = ByteFn::with_names(proto, Value::Nil, &NameOwners::new());
+        let mut frame = Frame::new(Rc::new(function), vec![]).unwrap();
+
+        let registers = [0, 2];
+        let targets = [Value::Table(1), Value::Table(2)];
+        let states = [low, high];
+        let mut originals = [None, None];
+        for (i, reg) in registers.into_iter().enumerate() {
+            frame.regs[reg].replace(targets[i].clone());
+            if states[i] != 0 {
+                let marker = if states[i] == 1 {
+                    frame.regs[reg].clone()
+                } else {
+                    // Equal payload, different slot. Only identity ties a
+                    // marker to its live register.
+                    slot(targets[i].clone())
+                };
+                originals[i] = Some(marker.clone());
+                frame.closers.registers.push(reg);
+                frame.closers.values.push(marker);
+            }
+        }
+
+        assert_eq!(frame.detach_failed_closers(), low == 1 || high == 1);
+        let mut detached = [None, None];
+        let mut marker_index = 0;
+        for (i, reg) in registers.into_iter().enumerate() {
+            assert!(*frame.regs[reg].borrow() == targets[i]);
+            if let Some(original) = &originals[i] {
+                let marker = &frame.closers.values[marker_index];
+                assert_eq!(frame.closers.registers[marker_index], reg);
+                assert!(!Rc::ptr_eq(&frame.regs[reg], marker));
+                assert_eq!(Rc::ptr_eq(original, marker), states[i] == 2);
+                detached[marker_index] = Some(marker.clone());
+                marker_index += 1;
+            }
+            frame.regs[reg].replace(Value::Nil);
+        }
+        assert_eq!(frame.closers.registers.len(), marker_index);
+        assert_eq!(frame.closers.values.len(), marker_index);
+
+        assert!(!frame.detach_failed_closers());
+        for (marker, saved) in frame.closers.values.iter().zip(detached) {
+            assert!(Rc::ptr_eq(marker, &saved.unwrap()));
+        }
+        if high != 0 {
+            assert!(matches!(frame.next_closer(), Some(Value::Table(2))));
+        }
+        assert!(!frame.detach_failed_closers());
+        if low != 0 {
+            assert!(matches!(frame.next_closer(), Some(Value::Table(1))));
+        }
+        assert!(frame.closers.registers.is_empty());
+        assert!(frame.closers_empty());
+        assert!(frame.next_closer().is_none());
+        assert!(!frame.detach_failed_closers());
+        assert!(frame.next_closer().is_none());
+    }
+
     #[test]
     fn metamethod_yields_commit_only_on_return_and_keep_the_error_site() -> Result<()> {
         let source = br#"
