@@ -5260,7 +5260,9 @@ The remaining assumptions are claims about the whole VM: running code can
 root and link only what it can reach, what a running batch hands it or what it
 has allocated; it cannot take a pending batch off the deferred lane; every
 root, edge and registration names an allocated object; and no mark runs while
-a thread holds frames in `unwound`, whose part no test reaches.
+a thread holds frames in `unwound`. An assertion of that last claim did not
+fire in the Rust tests, `c-host.sh`, `upstream.py`, `native_cases.py` or
+`full_suite.py`.
 The reordering in `host_gc_step` is a step that keeps the same entries.
 
 ## Refused allocations
