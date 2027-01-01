@@ -1262,6 +1262,23 @@ impl Lua {
         )
     }
 
+    // Opening the main text function anchors its constant cache before
+    // scanning the first token. Only the host anchor storage needs resizing.
+    #[cfg(target_os = "linux")]
+    pub(super) fn host_grow_text_parser_anchor(&mut self, anchor: usize) -> Result<()> {
+        let peer = self.peer.as_ref().ok_or("no host")?;
+        if !peer.custom_allocator {
+            return Ok(());
+        }
+        let wire = *peer
+            .identities
+            .get(&super::gc::Object::Table(anchor))
+            .ok_or("missing parser anchor")?;
+        let layout = super::storage::capacity_blocks(0, 2);
+        let approved = Self::host_approve(Reply::BeginResize, wire, layout)?;
+        self.host_finish_resize(Some((wire, approved)), Ok(()))
+    }
+
     #[cfg(target_os = "linux")]
     pub(super) fn host_reset_frames(&self) -> Result<()> {
         let id = self.threads.current;

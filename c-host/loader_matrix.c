@@ -64,9 +64,10 @@ static int reset_loader(lua_State *L) {
 typedef struct {
     char binary[512];
     size_t length;
-    void *anchor_node;
+    void *anchor_node, *grown_anchor;
     int live, reads, anchor_attempts, refusals, protos, main_closure, phase;
     int binary_mode, enabled, seed_anchor, code_quota, code_attempts;
+    int growth_quota, growth_attempts;
 } ParserQuota;
 
 static void *parser_alloc(void *ud, void *ptr, size_t old, size_t size) {
@@ -74,24 +75,31 @@ static void *parser_alloc(void *ud, void *ptr, size_t old, size_t size) {
     if (!size) {
         if (ptr) --probe->live;
         if (ptr == probe->anchor_node) probe->anchor_node = NULL;
+        if (ptr == probe->grown_anchor) probe->grown_anchor = NULL;
         free(ptr);
         return NULL;
     }
     int fresh = ptr == NULL;
-    int anchor_node = 0;
+    int anchor_node = 0, grown_anchor = 0;
     if (probe->enabled && fresh) {
         if (old == LUA_TFUNCTION && !probe->main_closure) {
             probe->main_closure = 1;
             probe->phase = 1;
         } else if (probe->phase == 1 && old == 0 && size == 24) {
             ++probe->anchor_attempts;
-            if (!probe->code_quota && probe->anchor_attempts <= probe->refusals) return NULL;
+            if (!probe->code_quota && !probe->growth_quota &&
+                probe->anchor_attempts <= probe->refusals) return NULL;
             anchor_node = 1;
             probe->phase = 2;
         } else if (old == LUA_NUMTYPES + 1) {
             assert(probe->phase == 2);
             ++probe->protos;
             probe->phase = 3;
+        } else if (probe->growth_quota && probe->phase == 3 && old == 0 && size == 48) {
+            assert(probe->reads == 1 && probe->anchor_node);
+            if (++probe->growth_attempts <= probe->refusals) return NULL;
+            grown_anchor = 1;
+            probe->phase = 5;
         } else if (probe->code_quota && probe->phase == 3 && old == 0 && size == 32) {
             probe->phase = 4;
         } else if (probe->code_quota && probe->phase == 4 && old == 0 && size == 16) {
@@ -103,6 +111,7 @@ static void *parser_alloc(void *ud, void *ptr, size_t old, size_t size) {
     void *next = realloc(ptr, size);
     if (next && fresh) ++probe->live;
     if (anchor_node) probe->anchor_node = next;
+    if (grown_anchor) probe->grown_anchor = next;
     return next;
 }
 
@@ -132,6 +141,7 @@ static const char *read_parser_quota(lua_State *L, void *ud, size_t *len) {
         return "return ";
     }
     if (probe->reads == 2) {
+        if (probe->growth_quota) assert(!probe->anchor_node && probe->grown_anchor);
         if (probe->binary_mode) {
             *len = probe->length - 41;
             return probe->binary + 41;
@@ -152,9 +162,12 @@ static int guest_parser_quota_reader(lua_State *L) {
 }
 
 static void guest_parser_anchor_quota(void) {
-    for (int binary = 0; binary <= 1; ++binary) {
+    for (int mode = 0; mode < 3; ++mode) {
+        int binary = mode == 1, growth = mode == 2;
         for (int refusals = 0; refusals <= 2; ++refusals) {
-            ParserQuota probe = {.binary_mode = binary, .refusals = refusals};
+            ParserQuota probe = {
+                .binary_mode = binary, .refusals = refusals, .growth_quota = growth
+            };
             lua_State *L = lua_newstate(parser_alloc, &probe, 42);
             assert(L);
             luaL_requiref(L, LUA_GNAME, luaopen_base, 1);
@@ -173,17 +186,18 @@ static void guest_parser_anchor_quota(void) {
             assert(lua_pcall(L, 2, 2, 0) == LUA_OK);
             probe.enabled = 0;
             if (refusals == 2) {
-                assert(lua_isnil(L, 1) && probe.protos == 0 && probe.reads == 1);
+                assert(lua_isnil(L, 1) && probe.protos == growth && probe.reads == 1);
                 assert(!strcmp(lua_tostring(L, 2), "not enough memory"));
             } else {
                 assert(lua_isfunction(L, 1) && lua_isnil(L, 2) && probe.protos == 1);
                 assert(probe.reads == (binary ? 2 : 3));
                 lua_gc(L, LUA_GCCOLLECT);
-                assert(!probe.anchor_node);
+                assert(!probe.anchor_node && !probe.grown_anchor);
                 lua_pop(L, 1);
                 assert(lua_pcall(L, 0, 1, 0) == LUA_OK && lua_tointeger(L, 1) == 42);
             }
-            assert(probe.anchor_attempts == (refusals ? 2 : 1));
+            assert(probe.anchor_attempts == (refusals && !growth ? 2 : 1));
+            assert(probe.growth_attempts == (growth ? (refusals ? 2 : 1) : 0));
             lua_close(L);
             assert(probe.live == 0);
         }

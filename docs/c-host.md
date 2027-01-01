@@ -86,7 +86,9 @@ Two differences remain, and the script normalizes only those.
   and retries the load. C text loads also reserve the initial 32-byte lexer
   buffer before the next reader call and release it at the protected load
   boundary. The main text prototype reserves its initial 16-byte
-  instruction vector before the next reader call. Lexer growth, guest
+  instruction vector before the next reader call. Guest text loads also
+  reserve the first scanner-anchor rehash before refilling the reader.
+  Lexer growth, guest
   lexer and instruction buffers, instruction-vector resizing, child
   prototype storage and other scanner allocations remain open.
   The `load-reader` and `api-reader` rows compare the distinct outcomes
