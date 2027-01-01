@@ -134,4 +134,23 @@ fn lower_global_check(g:&mut Generator<'_>, p:Place, dest:usize, key:usize) -> (
     Ok(())
 }
 
+fn lower_plain_globals(g:&mut Generator<'_>, bindings:&mut Vec<Binding>, prefix:Vec<Binding>, last:Binding)
+    -> (out:Result<Stmt>)
+    requires sane(old(g)@),
+    ensures out.is_ok() ==> final(g)@==old(g)@ && final(bindings)@==old(bindings)@+prefix@+seq![last]
+        && forall |x:Ctx,s:Store| #[trigger] statement::stmt_step(out.unwrap(),old(g)@.scope,x,s)
+            ==Some((old(g)@.scope,statement::Outcome::Normal,s)),
+{
+    let st=kernels::plain_globals(bindings,prefix,last);
+    let Stmt::Do(body)=&st else { return failure("expected empty declaration"); };
+    statement::scope(g,body)?;
+    proof {
+        assert forall |x:Ctx,s:Store| #[trigger] statement::stmt_step(st,old(g)@.scope,x,s)
+            ==Some((old(g)@.scope,statement::Outcome::Normal,s)) by {
+            statement::empty_do(st,old(g)@.scope,x,s);
+        }
+    }
+    Ok(st)
+}
+
 } // verus!

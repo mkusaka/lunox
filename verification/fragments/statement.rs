@@ -2228,7 +2228,14 @@ pub(crate) closed spec fn block_run(b: Block, g: Scope, x: Ctx, s: Store) -> Run
 }
 
 pub(crate) closed spec fn block_meaning(b: Block, g: Scope) -> Blocks { |x: Ctx, s: Store| block_run(b, g, x, s) }
-pub(crate) closed spec fn empty_block(b: Block) -> bool { b@.len() == 0 }
+pub(crate) open spec fn empty_block(b: Block) -> bool { b@.len() == 0 }
+
+pub(super) proof fn empty_do(st:Stmt,g:Scope,x:Ctx,s:Store)
+    requires st is Do, empty_block(st->Do_0),
+    ensures stmt_step(st,g,x,s)==Some((g,Outcome::Normal,s)),
+{
+    assert(s.locals.take(s.locals.len() as int) =~= s.locals);
+}
 
 // The words a break jumps from, between these two states.
 pub(crate) closed spec fn stopped(a: Gen, b: Gen, i: int) -> bool {
@@ -5002,7 +5009,7 @@ proof fn counted_step(a: Gen, b: Gen, st: Stmt, name: String, first: Expr, last:
 
 #[path = "../../src/kernels/statement.rs"]
 mod kernels;
-pub(crate) use kernels::{call, concat, multiple, store_field};
+pub(crate) use kernels::{call, concat, multiple, scope, store_field};
 
 verus! {
 pub(crate) proof fn constructor_places(t:usize,k:usize)

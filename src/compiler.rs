@@ -1228,9 +1228,11 @@ impl<const STREAM: bool> Parser<'_, STREAM> {
         }
         let default = self.global_attribute(Attribute::Mutable)?;
         if self.eat("*") {
-            self.bindings
-                .push(Binding::Wildcard(default == Attribute::Const));
-            return Ok(Stmt::Do(Vec::new()));
+            return Ok(crate::kernels::declarations::plain_globals(
+                &mut self.bindings,
+                Vec::new(),
+                Binding::Wildcard(default == Attribute::Const),
+            ));
         }
         let mut names = Vec::new();
         // Keep the final binding outside the prefix vector. A single
@@ -1256,7 +1258,11 @@ impl<const STREAM: bool> Parser<'_, STREAM> {
             self.parser_depth = depth;
             Stmt::Global(names, values)
         } else {
-            Stmt::Do(Vec::new())
+            return Ok(crate::kernels::declarations::plain_globals(
+                &mut self.bindings,
+                prefix,
+                last,
+            ));
         };
         self.bindings.extend(prefix);
         self.bindings.push(last);

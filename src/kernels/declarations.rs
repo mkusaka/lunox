@@ -4,7 +4,7 @@ use super::*;
 #[cfg(not(verus_keep_ghost))]
 use crate::{
     codegen::{Generator, Result},
-    compiler::{Attribute, Binding, LocalKind},
+    compiler::{Attribute, Binding, LocalKind, Stmt},
     opcode::Opcode as Op,
 };
 
@@ -53,6 +53,22 @@ fn global_kind(read_only: bool) -> LocalKind {
     } else {
         LocalKind::Mutable
     }
+}
+
+// The parser has consumed the scopes and attributes, but a plain
+// declaration only installs bindings. Its lowered body is empty.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures final(bindings)@==old(bindings)@+prefix@+seq![last], out is Do,
+        out->Do_0@==Seq::<Stmt>::empty(),
+))]
+pub(crate) fn plain_globals(
+    bindings: &mut Vec<Binding>,
+    mut prefix: Vec<Binding>,
+    last: Binding,
+) -> Stmt {
+    bindings.append(&mut prefix);
+    bindings.push(last);
+    Stmt::Do(Vec::new())
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
