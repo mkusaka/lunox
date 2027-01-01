@@ -190,6 +190,63 @@ static void run_empty_selection(int existing, int binary) {
     lua_close(L);
 }
 
+static int fresh_preload_collected;
+static int fresh_preload_grew;
+
+static void hook_fresh_preload(lua_State *L, lua_Debug *ar) {
+    assert(ar->event == LUA_HOOKCALL && !hooked++ && lua_gettop(L) == 4);
+    if (fresh_preload_collected) {
+        for (int i = 1; i <= 4; ++i) assert(lua_isnil(L, i));
+        return;
+    }
+    assert(lua_getfield(L, LUA_REGISTRYINDEX, LUA_PRELOAD_TABLE) == LUA_TTABLE);
+    assert(lua_rawequal(L, 1, -1) && lua_rawequal(L, 2, -1));
+    lua_pop(L, 1);
+    if (fresh_preload_grew) {
+        assert(lua_type(L, 3) == LUA_TSTRING);
+        assert(!strcmp(lua_tostring(L, 3), LUA_PRELOAD_TABLE));
+        assert(lua_rawequal(L, 4, LUA_REGISTRYINDEX));
+    } else {
+        assert(lua_isnil(L, 3) && lua_isnil(L, 4));
+    }
+}
+
+static void run_fresh_preload(int binary, int sentinel, int collect, int spare) {
+    lua_State *L = luaL_newstate();
+    assert(L);
+    if (sentinel) lua_pushinteger(L, 99);
+    assert(luaL_loadstring(L, "return function() local a,b,c,d = 1,2,3,4 end") == LUA_OK);
+    if (binary) {
+        struct chunk chunk = {0};
+        assert(lua_dump(L, write_chunk, &chunk, 0) == LUA_OK);
+        lua_pop(L, 1);
+        assert(luaL_loadbufferx(L, chunk.bytes, chunk.len, "=fresh-preload", "b") == LUA_OK);
+    }
+    lua_call(L, 0, 1);
+    lua_gc(L, LUA_GCSTOP);
+    if (spare) {
+        // Three hash entries leave one vacant slot in the registry.
+        for (int i = 0; i < 3; ++i) {
+            char key[] = "extra0";
+            key[5] += i;
+            lua_pushinteger(L, i);
+            lua_setfield(L, LUA_REGISTRYINDEX, key);
+        }
+    }
+    lua_gc(L, LUA_GCCOLLECT);
+    luaL_openselectedlibs(L, 0, 0);
+    if (collect) lua_gc(L, LUA_GCCOLLECT);
+    hooked = 0;
+    fresh_preload_collected = collect;
+    fresh_preload_grew = !spare;
+    lua_sethook(L, hook_fresh_preload, LUA_MASKCALL, 0);
+    assert(lua_pcall(L, 0, 0, 0) == LUA_OK);
+    lua_sethook(L, NULL, 0, 0);
+    assert(hooked == 1 && lua_gettop(L) == sentinel);
+    if (sentinel) assert(lua_tointeger(L, 1) == 99);
+    lua_close(L);
+}
+
 static void hook_cached_selection(lua_State *L, lua_Debug *ar) {
     assert(ar->event == LUA_HOOKCALL && !hooked++);
     assert(lua_gettop(L) == 5);
@@ -300,9 +357,14 @@ static void run_scalar(int nested) {
 int main(void) {
     for (int binary = 0; binary <= 1; ++binary) {
         run_scalar(0);
+        run_scalar(1);
         run_cached_selection(binary);
         for (int existing = 0; existing <= 2; ++existing)
             run_empty_selection(existing, binary);
+        for (int sentinel = 0; sentinel <= 1; ++sentinel)
+            for (int collect = 0; collect <= 1; ++collect)
+                for (int spare = 0; spare <= 1; ++spare)
+                    run_fresh_preload(binary, sentinel, collect, spare);
         for (int resume = 0; resume <= 1; ++resume) {
             run(binary, resume, 0, 0);
             run(binary, resume, 1, 0);

@@ -128,9 +128,10 @@ wrapper) calls its close methods one native level above its caller, as
 `reset-close-depth.lua` and `c-host/boundaries.c` compare, including the
 close lists of C functions parked by a yield or `lua_callk`.
 
-Between the 200th and the 220th native level, where Lua's handlers run on a
-reserve, Lunox refuses every metamethod call. An `__index` chain in a message
-handler entered 196 `pcall` deep counts 0 calls where Lua counts 17.
+Native calls fail at level 200 and at 220 or higher; message handlers
+can use levels 201 through 219. `handler-reserve.lua` compares the call
+counts and failure messages with Lua, including the `__index` chain in a
+handler entered 196 `pcall` deep (17 calls; previously none in Lunox).
 
 A close list of a parked C function that recovery runs after a resume leaves
 one level more than in Lua (195 against 194 from the top).
@@ -180,6 +181,18 @@ status 1, where `lua.c` ends by SIGPIPE. The binary from
 `scripts/linux-dynamic.sh` follows `lua.c`. Both exit with status 1 when the
 last flush of standard output fails, which `lua.c` ignores.
 The standalone Rust `lexer::lex` API rejects unrecognized bytes directly.
+
+An oversized numeric `for` reports a generic bytecode index error instead
+of the parser span diagnostic. Reproduction for the lowering lane:
+
+```lua
+local _, message = load("local x=0; for i=1,1 do " .. ("x=x+1;"):rep(65536) .. " end", "=loop")
+print(message)
+```
+
+Lua prints `loop:1: control structure too long near 'end'`; Lunox prints
+`bytecode index out of range`. `numeric_loop` in `src/kernels/statement.rs`
+propagates the failed 17-bit encoding without the parser location.
 
 When a Lua comparator fails with a runtime error inside `table.sort`, the
 traceback seen by an `xpcall` handler has one extra entry without a line
@@ -455,6 +468,9 @@ can request additional debug commands. The interpreter does not export
 C symbols or give guest programs raw pointers.
 
 When comparing limits, account for VM-specific frame sizes.
+`local function f(n) if n > 0 then f(n - 1) end end; f(8000); print(42)`
+prints `42` in Lua but fails with `coroutine stack overflow` in Lunox's
+heap dispatcher (`FRAME_LIMIT = 4096`); reported to the coroutine lane.
 `table.unpack` caps the result count at one million and allocation may
 fail earlier. The C limit also depends on available stack slots. With
 explicit indices, both evaluate the sequence length first, including

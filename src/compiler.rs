@@ -329,7 +329,7 @@ fn parse_tokens<'a, const STREAM: bool>(
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Attribute {
+pub(crate) enum Attribute {
     Mutable,
     Const,
     Close,
@@ -396,7 +396,7 @@ impl Expr {
         use crate::Value::{Float, Int};
         match result {
             Int(_) => Some(result),
-            Float(n) if n != 0.0 && !n.is_nan() => Some(result),
+            Float(n) if crate::kernels::float::foldable_float(n) => Some(result),
             _ => None,
         }
     }
@@ -1156,38 +1156,8 @@ impl<const STREAM: bool> Parser<'_, STREAM> {
     }
 
     fn resolve(&self, name: &str) -> Parsed<(bool, LocalKind)> {
-        let global = |ro| {
-            (
-                true,
-                if ro {
-                    LocalKind::ReadOnly
-                } else {
-                    LocalKind::Mutable
-                },
-            )
-        };
-        let mut wildcard = None;
-        let mut strict = false;
-        for binding in self.bindings.iter().rev() {
-            match binding {
-                Binding::Local(n, kind) if n == name => {
-                    return Ok((false, kind.clone()));
-                }
-                Binding::Global(n, ro) if n == name => return Ok(global(*ro)),
-                Binding::Global(..) => strict = true,
-                Binding::Wildcard(ro) if wildcard.is_none() => wildcard = Some(*ro),
-                _ => {}
-            }
-        }
-        // The implicit main binding predates every declaration. An
-        // explicit local or global _ENV above always takes precedence.
-        if name == "_ENV" {
-            return Ok((false, LocalKind::Mutable));
-        }
-        if strict && wildcard.is_none() {
-            return Err(self.semantic_error(&format!("variable '{name}' not declared")));
-        }
-        Ok(global(wildcard.unwrap_or(false)))
+        crate::kernels::declarations::resolve_binding(&self.bindings, name)
+            .ok_or_else(|| self.semantic_error(&format!("variable '{name}' not declared")))
     }
 
     // Identify a named vararg before lowering implicit environment
@@ -1217,7 +1187,7 @@ impl<const STREAM: bool> Parser<'_, STREAM> {
         } else {
             matches!(self.peek(), Token::Sym("=" | ","))
         };
-        if assignment && direct && kind != LocalKind::Mutable {
+        if crate::kernels::declarations::rejects_assignment(&kind, assignment, direct) {
             return Err(
                 self.semantic_error(&format!("attempt to assign to const variable '{name}'"))
             );
@@ -1523,11 +1493,10 @@ impl<const STREAM: bool> Parser<'_, STREAM> {
             if attr == Attribute::Close && close.replace(names.len()).is_some() {
                 return Err(self.semantic_error("multiple to-be-closed variables in local list"));
             }
-            let kind = match attr {
-                Attribute::Mutable => LocalKind::Mutable,
-                Attribute::Const if self.peek() == &Token::Sym("=") => LocalKind::Foldable,
-                _ => LocalKind::ReadOnly,
-            };
+            let kind = crate::kernels::declarations::local_attribute_kind(
+                attr,
+                self.peek() == &Token::Sym("="),
+            );
             let binding = Binding::Local(name.clone(), kind);
             names.push(name);
             if !self.eat(",") {

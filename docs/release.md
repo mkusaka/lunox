@@ -316,8 +316,14 @@ work found is larger than its row.
 | --- | --- | --- |
 | Allocation refusal | The parser and call hook differences listed in [c-host.md](c-host.md#operating-limits). Recursion matches | The `alloc_test.inc` table matches without normalizing the parser and hook rows |
 | Compiler refinement | Source has one execution path, the register VM. Most lowering rules have tests or partial models only | One stated theorem per lowering rule |
-| Register dispatch composition | Metamethod calls, effects and errors after a primitive fails | The register simulation covers all 85 tags including the calling cases |
-| Suspension, protection and reentry | Derivation of model inputs from concrete frames | Transition proofs whose inputs come from shared kernels |
+| Register dispatch composition | A table of the 85 tags that names, for each, the step theorem of the simulation and, for calling tags, the composition of call, return delivery and failure. Empty cells are the remaining work | The register simulation covers all 85 tags including the calling cases |
+| Suspension, protection and reentry | Steps of `any_sequence` and `heap_sequence` that the proof unit still writes out itself: pushing and popping Lua and substitution frames, the loop of `finish_close`, the charge of a coroutine's close method, the effects of each arm in `follow_step` and `after_return`, and the loop that parks and takes children with its thread table | Transition proofs whose inputs come from shared kernels |
+
+Both proof entries close on their criterion plus a list of what stays
+assumed, as the heap entry did: trait contracts that only tests check
+(`Cells`, `ScopeSlot`, `Closing`) and claims about the rest of the VM, such
+as hooks and collection between steps. A simulation of the whole concrete
+VM is not part of either entry.
 
 Unwritten registers in the innermost Lua frame after an unprotected
 loader failure closed on `cc74ba06806ac88678fc4d92b17ec63ce6b0d640`.

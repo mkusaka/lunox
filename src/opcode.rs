@@ -10,6 +10,31 @@ macro_rules! opcodes {
         const OPCODES: &[Opcode] = &[$(Opcode::$op),+];
         pub const NAMES: &[&str] = &[$($name),+];
 
+        // NAMES is a table of pointers, which a start would have to relocate.
+        // Lookups inside the crate slice one string instead.
+        const TEXT: &str = concat!($($name),+);
+        const ENDS: [u16; OPCODES.len()] = {
+            assert!(TEXT.len() <= u16::MAX as usize);
+            let lengths = [$($name.len()),+];
+            let mut ends = [0; OPCODES.len()];
+            let (mut i, mut end) = (0, 0);
+            while i < lengths.len() {
+                end += lengths[i];
+                ends[i] = end as u16;
+                i += 1;
+            }
+            ends
+        };
+
+        pub(crate) fn text(tag: usize) -> Option<&'static str> {
+            let end = *ENDS.get(tag)? as usize;
+            let start = match tag.checked_sub(1) {
+                Some(previous) => usize::from(ENDS[previous]),
+                None => 0,
+            };
+            TEXT.get(start..end)
+        }
+
         // Public assembly accepts text. The compiler uses the typed
         // discriminant directly, with the same wire numbering.
         fn mnemonic(name: &str) -> Option<Opcode> {
@@ -121,10 +146,7 @@ impl Instruction {
     }
 
     pub fn name(self) -> Result<&'static str, String> {
-        NAMES
-            .get((self.0 & 127) as usize)
-            .copied()
-            .ok_or_else(|| "invalid opcode".into())
+        text((self.0 & 127) as usize).ok_or_else(|| "invalid opcode".into())
     }
 
     pub const fn a(self) -> usize {
@@ -173,34 +195,6 @@ impl Instruction {
 
     pub const fn sj(self) -> i64 {
         self.ax() as i64 - 16777215
-    }
-
-    // vABC has six count bits. Reject excess bits rather than letting
-    // them alias the low bits of the array hint or SETLIST offset.
-    pub(crate) fn table_words(
-        new: bool,
-        dest: u8,
-        count: u8,
-        offset: u32,
-    ) -> Option<(Self, Option<Self>)> {
-        if count >= 64 {
-            return None;
-        }
-        let extra = offset >> 10;
-        let tag = if new {
-            Opcode::Newtable
-        } else {
-            Opcode::Setlist
-        };
-        // The fields occupy disjoint 7/8/1/6/10-bit intervals. Addition
-        // cannot carry between them, even with the maximum legal inputs.
-        let word = tag as u32
-            + (u32::from(dest) << 7)
-            + (u32::from(extra != 0) << 15)
-            + (u32::from(count) << 16)
-            + ((offset & 1023) << 22);
-        let suffix = (new || extra != 0).then_some(Self(Opcode::Extraarg as u32 + (extra << 7)));
-        Some((Self(word), suffix))
     }
 
     pub(crate) fn table_offset(self, extra: usize) -> Option<usize> {

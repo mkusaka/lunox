@@ -4,7 +4,7 @@ use super::gmatch::{SubstitutionFrame, SubstitutionStep};
 use super::{DeferredMap, Lua, Rc, Result, Slot, Value, Values, bytes, locals::Bindings};
 use crate::collectable::ThreadParts;
 use crate::kernels::accounting::{
-    DispatchDepth, charge_substitution, enter_dispatch_depth, leave_dispatch_depth,
+    DispatchDepth, charge_substitution, enter_dispatch_depth, enter_run, leave_dispatch_depth,
     protected_dispatch_floor, repay_boundary, repay_call, repay_region, repay_substitution,
 };
 #[cfg(feature = "c-host")]
@@ -12,10 +12,13 @@ use crate::kernels::host_threads::resume_count;
 pub(super) use crate::kernels::protected::forward_protected_overflow;
 use crate::kernels::protected::{charged_depth, normal_close_depth, resume_closer, suspend_closer};
 use crate::kernels::reachability::{ThreadPart, scan_thread};
+use crate::kernels::return_route::{ReturnTo, return_to};
+use crate::kernels::scoped::scoped;
 use crate::kernels::transitions::{
     Failure, Follow, State, Unwound, begin_close, begin_resume, catching_boundary, enter_pairs,
-    enter_protected, enter_resume_guards, exchange, follow, forget_pairs, leave_boundary,
-    leave_frame, park_activation, protected_count, publish, rejoin_unwound, unwind_step,
+    enter_protected, enter_resume_guards, enter_resume_level, exchange, follow, kind,
+    leave_boundary, leave_frame, park_activation, park_child, protected_count, publish,
+    rebase_pairs, rejoin_unwound, resume_body_error, resume_refusal, take_child, unwind_step,
 };
 
 pub(crate) enum Activation {
@@ -652,7 +655,6 @@ struct ResumeCall {
 }
 
 // What entering a thread changed, for leaving it.
-#[derive(Clone, Copy)]
 struct Entry {
     id: usize,
     caller: (usize, bool),
@@ -833,7 +835,7 @@ impl Lua {
     }
 
     fn run_library_callback(&mut self, mut stack: Stack, action: ByteExit) -> Result<Values> {
-        let floor = self.native_depth;
+        let floor = enter_run(&mut self.native_depth, 0);
         let dispatches = self.sync_dispatches;
         let mut traced = Vec::new();
         self.library_dispatches += 1;
@@ -972,6 +974,7 @@ impl Lua {
         traced: &mut Vec<usize>,
         synchronous_library: bool,
     ) -> Result<Stop> {
+        debug_assert!(native_floor <= self.native_depth);
         let mut redirects = 0;
         let mut tail = false;
         #[cfg(all(feature = "c-host", target_os = "linux"))]
@@ -1050,8 +1053,11 @@ impl Lua {
                         self.roots.slot(slot);
                     }
                     let charged = method.is_some();
-                    if charged && super::native_call_full(self.native_depth, self.sync_dispatches) {
-                        return Err("C stack overflow".into());
+                    if charged
+                        && let Some(error) =
+                            super::native_call_full(self.native_depth, self.sync_dispatches)
+                    {
+                        return Err(error.into());
                     }
                     enter_pairs(
                         stack,
@@ -1200,13 +1206,14 @@ impl Lua {
                             let base = self.debug_state.locals.last().unwrap().bindings.len();
                             let mut slots = super::meta::NativeCallbackSlots::new(Some(mark));
                             slots.expose(self, &args);
-                            if super::native_call_full(self.native_depth, self.sync_dispatches) {
-                                let site = self.error_location(0);
-                                return Err(self.operand_error(
-                                    site,
-                                    "C stack overflow".into(),
-                                    None,
-                                ));
+                            if let Some(error) =
+                                super::native_call_full(self.native_depth, self.sync_dispatches)
+                            {
+                                if error == "C stack overflow" {
+                                    let site = self.error_location(0);
+                                    return Err(self.operand_error(site, error.into(), None));
+                                }
+                                return Err(error.into());
                             }
                             let bindings = self.debug_state.locals.last().unwrap().bindings.clone();
                             enter_pairs(
@@ -1399,7 +1406,7 @@ impl Lua {
                                     | "string.gsub"
                             )
                         );
-                        let saved = if reader || library {
+                        let active = if reader || library {
                             protected_dispatch_floor(stack, self.sync_dispatches).and_then(
                                 |(index, floor)| {
                                     let Activation::Protected(handler, base) = &stack[index] else {
@@ -1423,85 +1430,74 @@ impl Lua {
                                         }
                                         active
                                     });
-                                    Some((
-                                        exchange(&mut self.close_handler, active),
-                                        exchange(&mut self.close_dispatch_floor, floor),
-                                    ))
+                                    Some((active, floor))
                                 },
                             )
                         } else {
                             None
                         };
                         let trace_library = library
-                            && saved.is_some()
-                            && self.close_handler.is_some()
-                            && self.debug_state.failed.is_none();
-                        if trace_library {
-                            self.debug_state.failed = Some(Vec::new());
-                        }
-                        // Every frame has a debug slot. Count the storage of the
-                        // activations themselves.
-                        let previous_usage = if let Some(memory) = &mut self.test_heap
-                            && self.threads.yield_depth != Some(self.depth + 1)
-                        {
-                            let active = memory.frames.active;
-                            memory.frames.active += stack.capacity();
-                            Some(active)
-                        } else {
-                            None
-                        };
-                        let rows = self.debug_state.stack.len();
-                        let result = if !tail
-                            && redirects == 0
-                            && name.is_none()
-                            && matches!(
-                                target,
-                                Value::Native(
-                                    "coroutine.resume"
-                                        | "string.gsub"
-                                        | "string.format"
-                                        | "print"
-                                        | "tostring"
-                                        | "ipairsaux"
-                                        | "math.min"
-                                        | "math.max"
-                                ) | Value::Function(_)
-                            )
-                            && let Some(Activation::Lua(caller)) = stack.last()
-                            && caller.release_arguments(self, &target, &args)
-                        {
-                            let outcome = self.invoke_transferred(target.clone(), args);
-                            if let Ok(values) = &outcome {
-                                self.roots.values(values);
-                            }
-                            outcome
-                        } else {
-                            let label = name
-                                .take()
-                                .map(|(n, k): (&str, &'static str)| (n.as_bytes(), k));
-                            let outcome = self.invoke_scoped(target.clone(), args, label, false);
-                            if let Ok(values) = &outcome {
-                                self.roots.values(values);
-                            }
-                            outcome
-                        };
-                        if let Some(usage) = previous_usage {
-                            self.test_heap_mut().frames.active = usage;
-                        }
-                        if trace_library {
-                            self.debug_state.failed = None;
-                        }
-                        if let Some((previous, floor)) = saved {
-                            self.close_dispatch_floor = floor;
-                            if library && result.is_err() {
-                                *resumed_error =
-                                    self.close_handler.as_ref().is_some_and(|h| h.transformed);
-                            }
-                            let defer = self
-                                .close_handler
+                            && active
                                 .as_ref()
-                                .is_some_and(|handler| handler.defer_closers);
-                            exchange(&mut self.close_handler, previous);
+                                .is_some_and(|(handler, _)| handler.is_some())
+                            && self.debug_state.failed.is_none();
+                        let rows = self.debug_state.stack.len();
+                        let (result, installed) = scoped(self, active, |vm: &mut Self| {
+                            if trace_library {
+                                vm.debug_state.failed = Some(Vec::new());
+                            }
+                            // Every frame has a debug slot. Count the storage of the activations.
+                            let previous_usage = if let Some(memory) = &mut vm.test_heap
+                                && vm.threads.yield_depth != Some(vm.depth + 1)
+                            {
+                                let active = memory.frames.active;
+                                memory.frames.active += stack.capacity();
+                                Some(active)
+                            } else {
+                                None
+                            };
+                            let outcome = if !tail
+                                && redirects == 0
+                                && name.is_none()
+                                && matches!(
+                                    target,
+                                    Value::Native(
+                                        "coroutine.resume"
+                                            | "string.gsub"
+                                            | "string.format"
+                                            | "print"
+                                            | "tostring"
+                                            | "ipairsaux"
+                                            | "math.min"
+                                            | "math.max"
+                                    ) | Value::Function(_)
+                                )
+                                && let Some(Activation::Lua(caller)) = stack.last()
+                                && caller.release_arguments(vm, &target, &args)
+                            {
+                                vm.invoke_transferred(target.clone(), args)
+                            } else {
+                                let label = name
+                                    .take()
+                                    .map(|(n, k): (&str, &'static str)| (n.as_bytes(), k));
+                                vm.invoke_scoped(target.clone(), args, label, false)
+                            };
+                            if let Ok(values) = &outcome {
+                                vm.roots.values(values);
+                            }
+                            if let Some(usage) = previous_usage {
+                                vm.test_heap_mut().frames.active = usage;
+                            }
+                            if trace_library {
+                                vm.debug_state.failed = None;
+                            }
+                            outcome
+                        });
+                        if let Some((handler, _)) = installed {
+                            if library && result.is_err() {
+                                *resumed_error = handler.as_ref().is_some_and(|h| h.transformed);
+                            }
+                            let defer = handler.is_some_and(|h| h.defer_closers);
                             if defer
                                 && result.is_err()
                                 && !self.threads.closing_self()
@@ -1538,8 +1534,11 @@ impl Lua {
                         continue;
                     }
                 }
-                ByteExit::Return(mut values) => match stack.last_mut() {
-                    Some(Activation::Lua(frame)) => {
+                ByteExit::Return(mut values) => match return_to(kind(stack.last())) {
+                    ReturnTo::Accept => {
+                        let Some(Activation::Lua(frame)) = stack.last_mut() else {
+                            return Err("missing coroutine frame".into());
+                        };
                         repay_call(
                             &mut self.native_depth,
                             native_floor,
@@ -1548,15 +1547,19 @@ impl Lua {
                         self.collector.charge_result(&values);
                         frame.accept(values)?;
                     }
-                    Some(Activation::Substitution(frame)) => {
+                    ReturnTo::Substitute => {
+                        let Some(Activation::Substitution(frame)) = stack.last_mut() else {
+                            return Err("missing substitution frame".into());
+                        };
                         if repay_substitution(&mut self.sync_dispatches, &mut frame.charged) {
                             frame.accept(self, super::at(&values, 0))?;
                         }
                         action = match frame.advance(self)? {
                             SubstitutionStep::Call(target, args, event) => {
-                                if super::native_call_full(self.native_depth, self.sync_dispatches)
+                                if let Some(error) =
+                                    super::native_call_full(self.native_depth, self.sync_dispatches)
                                 {
-                                    return Err("C stack overflow".into());
+                                    return Err(error.into());
                                 }
                                 charge_substitution(&mut self.sync_dispatches, &mut frame.charged);
                                 name = event.map(|event| (event, "metamethod"));
@@ -1579,7 +1582,7 @@ impl Lua {
                         };
                         continue;
                     }
-                    Some(Activation::Api(_)) => {
+                    ReturnTo::Api => {
                         let Some(Activation::Api(continuation)) = stack.pop() else {
                             return Err("missing API frame".into());
                         };
@@ -1601,15 +1604,13 @@ impl Lua {
                         continue;
                     }
                     #[cfg(feature = "c-host")]
-                    Some(Activation::Call(_)) => {
+                    ReturnTo::HostCall => {
                         stack.pop();
                         values.insert(0, Value::Bool(true));
                         action = ByteExit::Return(values);
                         continue;
                     }
-                    Some(
-                        Activation::Pairs(_) | Activation::Forward | Activation::Protected(_, _),
-                    ) => {
+                    ReturnTo::Leave => {
                         let _pairs = match leave_frame(stack, &mut self.native_depth, native_floor)
                         {
                             Some(Activation::Pairs(row)) => {
@@ -1646,13 +1647,13 @@ impl Lua {
                         action = ByteExit::Return(values);
                         continue;
                     }
-                    Some(Activation::Closers(..)) => return Err("missing coroutine frame".into()),
-                    Some(Activation::Closing(..)) => {
+                    ReturnTo::RaiseMissing => return Err("missing coroutine frame".into()),
+                    ReturnTo::RaiseClose => {
                         let message = resume_closer(stack, &mut self.pending_error, resumed_error)
                             .ok_or("missing close continuation")?;
                         return Err(message);
                     }
-                    None => return Ok(Stop::Return(values)),
+                    ReturnTo::Done => return Ok(Stop::Return(values)),
                 },
             }
             redirects = 0;
@@ -1673,7 +1674,11 @@ impl Lua {
             ) {
                 Follow::Park => return Ok(Stop::Yield(vec![])),
                 Follow::Raise(error) => return Err(error),
-                Follow::Overflow => {
+                Follow::InvalidCharge => return Err("native charge already held".into()),
+                Follow::Overflow(error) => {
+                    if error != "C stack overflow" {
+                        return Err(error.into());
+                    }
                     if let Some((f, pc)) = frame.last_instruction() {
                         self.debug_state.byte_line(f, pc);
                     }
@@ -1685,7 +1690,7 @@ impl Lua {
                     {
                         site = Some(b"?:?: ".to_vec());
                     }
-                    return Err(self.operand_error(site, "C stack overflow".into(), None));
+                    return Err(self.operand_error(site, error.into(), None));
                 }
                 Follow::Enter(target, args, call_name) => {
                     name = call_name;
@@ -1753,9 +1758,8 @@ impl Lua {
     fn run_protected_stack(&mut self, stack: &mut Stack, action: ByteExit) -> Result<Stop> {
         // A fresh synchronous entry includes the host protection record.
         // Only this native invocation pays for it.
-        let outer = self.native_depth;
         let guards = self.debug_state.guards;
-        self.native_depth += charged_depth(stack);
+        let outer = enter_run(&mut self.native_depth, charged_depth(stack));
         self.debug_state.add_guards(protected_count(stack));
         let mut traced = Vec::new();
         let result = self.resume_traced(stack, action, outer, false, &mut traced, false);
@@ -1894,15 +1898,16 @@ impl Lua {
         );
         // The library call would have entered one Rust level.
         match self.enter_resume(thread, args, false, self.depth + 1) {
-            Ok((stack, action, start, _, entry)) => {
-                children.push(Child {
+            Ok((stack, action, start, _, entry)) => park_child(
+                children,
+                Child {
                     stack,
                     entry,
                     call,
                     dispatch_depth,
-                });
-                start.map(|()| action)
-            }
+                },
+                start.map(|()| action),
+            ),
             Err(error) => {
                 leave_dispatch_depth(
                     &mut self.native_depth,
@@ -1919,7 +1924,7 @@ impl Lua {
     #[inline(always)]
     fn leave_child(&mut self, child: Child, stop: Result<Stop>) -> Result<ByteExit> {
         let thread = child.entry.id;
-        let result = self.leave_resume(child.stack, stop, &child.entry);
+        let result = self.leave_resume(child.stack, stop, child.entry);
         leave_dispatch_depth(
             &mut self.native_depth,
             &mut self.sync_dispatches,
@@ -1939,7 +1944,7 @@ impl Lua {
         result: std::result::Result<Values, Value>,
     ) -> Result<Values> {
         // A failed wrapper resets its thread from inside the library call.
-        self.depth += 1;
+        let depth = enter_resume_level(&mut self.depth);
         let result = match result {
             Ok(mut values) => {
                 if !call.wrapper {
@@ -1952,7 +1957,7 @@ impl Lua {
         };
         let result = self.return_hook(result);
         let result = self.leave_debug_call(result, false);
-        self.depth -= 1;
+        exchange(&mut self.depth, depth);
         self.finish_resume_call(call, result)
     }
 
@@ -1992,7 +1997,7 @@ impl Lua {
             next = match stop {
                 Ok(Stop::Resume(request)) => self.enter_child(request, &mut children),
                 stop => {
-                    let Some(child) = children.pop() else {
+                    let Some(child) = take_child(&mut children) else {
                         return stop;
                     };
                     self.leave_child(child, stop)
@@ -2012,6 +2017,7 @@ impl Lua {
         traced: &mut Vec<usize>,
         synchronous_library: bool,
     ) -> Result<Stop> {
+        debug_assert!(native_floor <= self.native_depth);
         // A close method that recovery may not call fails in its place.
         let (mut action, mut refused) = match start {
             Ok(action) => (action, None),
@@ -2084,8 +2090,7 @@ impl Lua {
             // message handler saw the failing depth, while recovery runs
             // from the resumer's saved level, even without an earlier yield.
             if coroutine_resume {
-                self.native_depth = native_floor;
-                forget_pairs(stack);
+                rebase_pairs(stack, &mut self.native_depth, native_floor);
             } else {
                 repay_region(
                     stack,
@@ -2200,22 +2205,22 @@ impl Lua {
         remote_main: bool,
         call_depth: usize,
     ) -> std::result::Result<(Stack, ByteExit, Result<()>, usize, Entry), Value> {
-        if (id == 0 && !remote_main) || matches!(self.threads.states.get(&id), Some(State::Active))
-        {
-            return Err(bytes("cannot resume non-suspended coroutine"));
-        }
-        if !remote_main && self.threads.status(id) != "suspended" {
-            return Err(bytes("cannot resume dead coroutine"));
-        }
         // lua_resume refuses a resumer at the limit and leaves the thread.
         #[cfg(feature = "c-host")]
         let counted = self.peer.is_none();
         #[cfg(not(feature = "c-host"))]
         let counted = true;
-        if counted && self.native_depth >= super::NATIVE_LIMIT {
-            return Err(bytes("C stack overflow"));
-        }
         let state = self.threads.states.get_mut(&id);
+        if let Some(error) = resume_refusal(
+            id,
+            self.threads.current,
+            remote_main,
+            state.as_deref(),
+            counted,
+            self.native_depth,
+        ) {
+            return Err(bytes(error));
+        }
         let Some((mut stack, mut action)) = state.and_then(|state| begin_resume(state, args))
         else {
             return Err(bytes("cannot resume dead coroutine"));
@@ -2226,7 +2231,7 @@ impl Lua {
         let mark = self.roots.mark();
         self.roots.value(&Value::Thread(id));
         self.activate_stack(&mut stack);
-        let depth = self.threads.yield_depth.replace(self.depth + 1);
+        let depth = exchange(&mut self.threads.yield_depth, Some(self.depth + 1));
         // Hook yields have no native activation to return from. Resume the
         // interrupted instruction without consuming any values as results.
         let hook = matches!(stack.last(), Some(Activation::Lua(frame)) if frame.paused_hook())
@@ -2244,8 +2249,7 @@ impl Lua {
             Ok(())
         };
         // lua_resume enters one native level even on the remote main state.
-        let outer_depth = self.native_depth;
-        self.native_depth += 1;
+        let outer_depth = enter_resume_level(&mut self.native_depth);
         #[cfg(feature = "c-host")]
         let parent = (
             std::mem::take(&mut self.threads.peer_recovered),
@@ -2256,12 +2260,9 @@ impl Lua {
         // can add or remove a native level during this resume.
         let native_floor = self.native_depth;
         // The body of a new coroutine is one more call.
-        let start = start.and_then(|()| {
-            if counted && new && native_floor >= super::NATIVE_LIMIT {
-                Err("C stack overflow".into())
-            } else {
-                Ok(())
-            }
+        let start = start.and_then(|()| match resume_body_error(counted, new, native_floor) {
+            Some(error) => Err(error.into()),
+            None => Ok(()),
         });
         let entry = Entry {
             id,
@@ -2289,7 +2290,7 @@ impl Lua {
             let traced = &mut Vec::new();
             self.resume_traced(&mut stack, action, native_floor, true, traced, false)
         });
-        self.leave_resume(stack, outcome, &entry)
+        self.leave_resume(stack, outcome, entry)
     }
 
     #[inline(always)]
@@ -2297,7 +2298,7 @@ impl Lua {
         &mut self,
         mut stack: Stack,
         mut outcome: Result<Stop>,
-        entry: &Entry,
+        entry: Entry,
     ) -> std::result::Result<Values, Value> {
         let Entry {
             id,
@@ -2309,14 +2310,13 @@ impl Lua {
             native_floor: _,
             #[cfg(feature = "c-host")]
             parent,
-        } = *entry;
+        } = entry;
         self.debug_state.guards = guards;
         #[cfg(feature = "c-host")]
         {
             (self.threads.peer_recovered, self.threads.peer_resume_depth) = parent;
         }
-        self.native_depth = outer_depth;
-        forget_pairs(&mut stack);
+        rebase_pairs(&mut stack, &mut self.native_depth, outer_depth);
         if !self.threads.unwound.is_empty() {
             // The reset closes them from the top of the restored stack.
             let mut frames = std::mem::take(&mut self.threads.unwound);
@@ -2355,7 +2355,7 @@ impl Lua {
             #[cfg(feature = "c-host")]
             self.threads.peer_prefix.remove(&id);
         }
-        self.threads.yield_depth = depth;
+        exchange(&mut self.threads.yield_depth, depth);
         self.roots.restore(mark);
         self.threads.leave(caller, &mut self.debug_state);
         let outcome = match outcome {
@@ -3958,8 +3958,8 @@ impl Lua {
         handler_slot: Option<super::Slot>,
         protected: bool,
     ) -> Result<(bool, Values)> {
-        if self.native_depth + 1 >= super::NATIVE_LIMIT {
-            return Ok((false, vec![Value::Bool(false), bytes("C stack overflow")]));
+        if let Some(error) = super::native_call_full(self.native_depth, self.sync_dispatches) {
+            return Ok((false, vec![Value::Bool(false), bytes(error)]));
         }
         let original = self.debug_state.stack.len();
         let handler = match handler_slot {
@@ -4218,7 +4218,12 @@ impl Lua {
             if let Value::Function(owner) = body
                 && self.byte_functions.contains_key(&owner)
             {
-                self.peer.as_mut().unwrap().windows.enter_api(id, owner, i);
+                let frame = self.debug_state.stack.len();
+                self.peer
+                    .as_mut()
+                    .unwrap()
+                    .windows
+                    .enter_api(id, frame, owner, i);
             }
             self.threads.states.insert(id, State::New(body));
         }
