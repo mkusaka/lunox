@@ -14,7 +14,9 @@ use crate::kernels::goto_lowering::{Label, collect_labels, label_scope};
 use crate::kernels::main_lowering::main_environment;
 #[cfg(any(test, kani))]
 use crate::kernels::operands::short_constant;
-use crate::kernels::sequence::{has_closer, specialize_code};
+#[cfg(test)]
+use crate::kernels::sequence::has_closer;
+use crate::kernels::sequence::specialize_code;
 use crate::kernels::statement::{adjust, parameter_slots, statements, store};
 #[cfg(test)]
 use crate::kernels::upvalues::child_upvalue;
@@ -505,11 +507,6 @@ impl Generator<'_> {
             .ok_or("missing label")?
             .record(pc);
         Ok(())
-    }
-
-    // Whether a word since `start` leaves something to close.
-    pub(crate) fn closer_since(&self, start: usize) -> bool {
-        has_closer(&self.proto.code[start..])
     }
 }
 

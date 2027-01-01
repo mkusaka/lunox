@@ -1253,6 +1253,43 @@ pub(crate) closed spec fn reaches(l: Layout, code: Seq<u32>, a: Snapshot, b: Sna
     exists |n: nat| #[trigger] world_trace(l, a, code, n) == Some(b)
 }
 
+proof fn drain_calls_keeps_registrations(l: Layout,d: Snapshot,code: Seq<u32>,top: Option<int>,fuel: nat,b: Snapshot)
+    requires drain_calls(l,d,code,top,fuel) == Some(b),
+    ensures bind::close_slots(b.1) == bind::close_slots(d.1),
+    decreases fuel,
+{
+    if let Some((next,hi)) = open_step(l,d,code,top) {
+        assert(bind::close_slots(next.1) == bind::close_slots(d.1));
+        drain_calls_keeps_registrations(l,next,code,Some(hi),(fuel-1) as nat,b);
+    }
+}
+
+proof fn drain_keeps_lower_registrations(level: usize, regs: Seq<Value>, h: Heap, reply: (Option<Value>,Heap), base: int)
+    requires (level <= base || !close_pending(h.log,base)), drain_scope(level,regs,h,None) == Some(reply),
+    ensures !close_pending(reply.1.log,base),
+{
+    reveal(drain_scope);
+    if close_pending(h.log,level as int) {
+        let active = bind::close_slots(h.log);
+        let n = choose |n: int| #[trigger] closing::cut_at(active,level,n);
+        let values = active.map_values(|slot: usize| regs[slot as int]);
+        let (vs,next) = ask(Request::Close(level,active,None),closing::newest_first(values),h).unwrap();
+        let left = if vs.len() == 0 { n } else { 0int };
+        let stamp = Entry::Closers(Ghost(active.take(left)));
+        bind::close_slots_after(next.log,stamp);
+        if let Some(err) = reply.0 {
+            bind::close_slots_after(next.log.push(stamp),Entry::CloseError(err));
+        }
+        assert(bind::close_slots(reply.1.log) == active.take(left));
+        if left > 0 {
+            assert((active.take(left)).last() == active[left-1]);
+            assert(active[left-1] < level <= base);
+        }
+    } else if close_pending(h.log,base) {
+        assert(close_pending(h.log,level as int));
+    }
+}
+
 proof fn concat_keeps_registrations(l: Layout, vs: Seq<Value>, h: Heap, reply: (Value,Heap))
     requires concat_reduce(l,vs,h) == Some(reply),
     ensures bind::close_slots(reply.1.log) == bind::close_slots(h.log),
@@ -1260,6 +1297,57 @@ proof fn concat_keeps_registrations(l: Layout, vs: Seq<Value>, h: Heap, reply: (
 {
     if vs.len() >= 2 {
         concat_keeps_registrations(l,vs.skip(1),h,concat_reduce(l,vs.skip(1),h).unwrap());
+    }
+}
+
+// Without a registration word, the mixed trace cannot add a closer.
+#[verifier::spinoff_prover]
+proof fn trace_without_tbc(l: Layout, code: Seq<u32>, a: Snapshot, d: Snapshot, n: nat, level: int)
+    requires world_trace(l,a,code,n) == Some(d), !close_pending(a.1,level),
+        forall |i: int| 0 <= i < code.len() ==> tag(#[trigger] code[i]) != 55,
+    ensures !close_pending(d.1,level),
+    decreases n,
+{
+    if n > 0 {
+        let b = world_step(l,a,code);
+        assert(world_enabled(l,a,code));
+        assert(0 <= a.3 < code.len());
+        let w = code[a.3];
+        if tag(w) == 54 {
+            let h = heap(l,a);
+            let reply = drain_scope(a_of(w) as usize,a.0.take(l.regs.len() as int),h,None).unwrap();
+            drain_keeps_lower_registrations(a_of(w) as usize,a.0.take(l.regs.len() as int),h,reply,level);
+        } else if indexed_answer(l,a,code).is_some() {
+            assert(bind::close_slots(b.1) == bind::close_slots(a.1));
+        } else if numeric_answer(l,a,code).is_some() {
+            assert(b.1 == a.1);
+        } else if valid(&l,a.0,a.1,a.2,a.3,code) {
+            transition_keeps_registrations(&l,a.0,a.1,a.2,a.3,code);
+        } else if asks(l,a,code) {
+            assert(bind::close_slots(b.1) == bind::close_slots(a.1));
+        } else if tag(w) == 76 {
+            assert(iterator_answer(l,a,code).is_some());
+            assert(bind::close_slots(b.1) == bind::close_slots(a.1));
+        } else if tag(w) == 68 || tag(w) == 80 {
+            drain_calls_keeps_registrations(l,a,code,None,(code.len()-a.3) as nat,b);
+        } else {
+            assert(drained(l,a,code).is_none()) by {
+                assert(open_step(l,a,code,None).is_none());
+            }
+            if tag(w) == 53 {
+                assert(concat_answer(l,a,code).is_some());
+                let k = a_of(w);
+                concat_keeps_registrations(l,a.0.subrange(k,k+b_of(w)),heap(l,a),concat_answer(l,a,code).unwrap());
+            } else if 57 <= tag(w) <= 65 {
+                assert(compare_answer(l,a,code).is_some());
+                assert(bind::close_slots(b.1) == bind::close_slots(a.1));
+            } else {
+                assert(math_answer(l,a,code).is_some());
+                assert(bind::close_slots(b.1) == bind::close_slots(a.1));
+            }
+        }
+        assert(!close_pending(b.1,level));
+        trace_without_tbc(l,code,b,d,(n-1) as nat,level);
     }
 }
 

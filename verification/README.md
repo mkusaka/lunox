@@ -2852,8 +2852,12 @@ branch (or `else`) to its ordinary `block_run`. The selected branch alone
 adopts its CLOSE reply. It reaches the join on success and propagates a
 close error without running the continuation.
 
-A loop passes the store after its test to the body or exit. A repeat
-reads its condition while the iteration locals are still in scope.
+A loop passes the store after its test to the body or exit. For `while`,
+`looped_out` closes a break at the patched destination, not at a lexical
+CLOSE the jump bypassed. `body_without_tbc` shows that omitting the
+post-loop CLOSE cannot leave a registration in the exited suffix.
+
+A repeat reads its condition while the iteration locals are still in scope.
 `repeat_tested` drains the reached CLOSE before a retry and stops on a
 close error. For a true test or a break, `repeat_left` carries the live
 register prefix to the final CLOSE, then projects it out of the ordinary

@@ -11,6 +11,9 @@ use crate::places::{adjusted_arity, key, overwritten, rewrite_conflict, rewritte
 mod generic;
 use generic::*;
 
+#[path = "../../src/kernels/scan_closer.rs"]
+mod close_scan;
+
 verus! {
 pub(crate) type Act = spec_fn(Ctx, Store) -> Option<Store>;
 
@@ -243,6 +246,7 @@ pub(crate) closed spec fn field_of(op: Op, t: usize, k: usize) -> Option<Place> 
     }
 }
 
+#[verifier::spinoff_prover]
 proof fn store_step(g: Gen, x: Ctx, code: Seq<u32>, d: Snapshot, p: Place, r: Ref, value: int, k: bool)
     requires
         serves(x, g), 0 <= d.3 < code.len(), x.l.regs.len() <= d.0.len(), denotes(x, d.0, p, r), store_word(code[d.3], p, value, k),
@@ -2523,7 +2527,7 @@ pub(crate) closed spec fn whirl(test: Expr, g: Scope, round: spec_fn(Store) -> R
             Some(out) => if !live(out.0) { Some((Outcome::Normal, out.1)) } else {
                 match round(out.1) {
                     Some((o, t)) => if o is Normal { whirl(test, g, round, (n - 1) as nat, x, t) }
-                        else { Some((loop_outcome(o), t)) },
+                        else { Some((o, t)) },
                     None => None,
                 }
             },
@@ -2533,7 +2537,7 @@ pub(crate) closed spec fn whirl(test: Expr, g: Scope, round: spec_fn(Store) -> R
 
 pub(crate) closed spec fn settle(test: Expr, g: Scope, round: spec_fn(Store) -> Run, x: Ctx, s: Store) -> Run {
     if exists|n: nat| #[trigger] whirl(test, g, round, n, x, s).is_some() {
-        legacy_loop_exit(s, whirl(test, g, round, choose|n: nat| #[trigger] whirl(test, g, round, n, x, s).is_some(), x, s))
+        while_leave(s,whirl(test,g,round,choose|n: nat| #[trigger] whirl(test,g,round,n,x,s).is_some(),x,s))
     } else { None }
 }
 
@@ -3580,9 +3584,7 @@ proof fn same_loop(test: Expr, g: Scope, round: spec_fn(Store) -> Run, m: nat, n
 }
 
 proof fn whirl_iterates(test: Expr, body: Block, g: Scope, n: nat, x: Ctx, s: Store)
-    ensures whirl(test, g, rounds(body, g, x), n, x, s) == match iterated(test,body,g,n,x,s) {
-        Some((o,t)) => Some((loop_outcome(o),t)), None => None,
-    },
+    ensures whirl(test, g, rounds(body, g, x), n, x, s) == iterated(test,body,g,n,x,s),
     decreases n,
 {
     let round = rounds(body, g, x);
@@ -3678,7 +3680,7 @@ proof fn while_step(a: Gen, b: Gen, st: Stmt, test: Expr, body: Block)
         let n = choose |n: nat| #[trigger] whirl(test, a.scope, round, n, x, s).is_some();
         let (o, t) = settle(test, a.scope, round, x, s).unwrap();
         whirl_iterates(test, body, a.scope, n, x, s);
-        assert(left_loop(test, body, a.scope, n)(x,s) == legacy_loop_exit(s,whirl(test,a.scope,round,n,x,s)));
+        assert(left_loop(test, body, a.scope, n)(x,s) == while_leave(s,whirl(test,a.scope,round,n,x,s)));
         assert(runs(a, b, left_loop(test, body, a.scope, n)));
         assert(left_loop(test, body, a.scope, n)(x, s) == Some((o, t)));
         let d = choose |d: Snapshot| #[trigger] arrived(a, b, x, code, c, d, o, t, to);
@@ -4059,7 +4061,6 @@ pub(crate) closed spec fn children_capture(children: Seq<Proto>, first: int, end
 }
 
 impl Generator<'_> {
-    pub(crate) fn closer_since(&self, start: usize) -> bool { false }
     // Line records do not change the trace.
     // Debug records take the names of the ending bindings, so only the
     // bindings below top keep theirs.
@@ -4146,7 +4147,9 @@ proof fn served(x: Ctx, a: Gen, b: Gen)
 
 proof fn scope_word(a: Gen, inner: Gen, b: Gen, x: Ctx, code: Seq<u32>, c: Snapshot, d: Snapshot,
     t: Store, to: int) -> (f: Snapshot)
-    requires ended(inner,x,code,c,d,t), b.top == a.top <= inner.top <= x.l.regs.len() <= c.0.len(),
+    requires reaches(x.l,code,c,d), d.3 == inner.code.len(), d.0.len() == c.0.len(),
+        b.top == a.top <= t.locals.len() <= x.l.regs.len() <= c.0.len(),
+        t.locals == d.0.take(t.locals.len() as int), store_heap(t) == heap(x.l,d),
         a.code.len() <= inner.code.len(), b.code.len() == inner.code.len()+1,
         0 <= d.3 < code.len(), word(code[d.3],54,a.top,0,0,false),
         leave_store(a.top as usize,t).is_some(),
@@ -4347,9 +4350,17 @@ pub(crate) closed spec fn looped(test: Expr, body: Block, g: Scope, n: nat) -> B
     |x: Ctx, s: Store| iterated(test, body, g, n, x, s)
 }
 
-// The loop once its breaks are patched.
+// A break contributes the still-live operands, not just the surviving locals.
+closed spec fn while_leave(s: Store, run: Run) -> Run {
+    if close_pending(s.log,s.locals.len() as int) { None } else { match run {
+        Some((Outcome::Broke(regs),t)) => leave_store(s.locals.len() as usize,Store{ locals:regs, ..t }),
+        Some((Outcome::Normal,t)) => leave_store(s.locals.len() as usize,t),
+        _ => run,
+    } }
+}
+
 pub(crate) closed spec fn left_loop(test: Expr, body: Block, g: Scope, n: nat) -> Blocks {
-    left(looped(test,body,g,n))
+    |x: Ctx,s: Store| while_leave(s,iterated(test,body,g,n,x,s))
 }
 
 // The parts of the finished loop: the test, unless literally true, the
@@ -4369,6 +4380,58 @@ pub(crate) closed spec fn loop_parts(a: Gen, t: Gen, h: Gen, f: Gen, test: Expr,
     }
 }
 
+// Replay the body in a code buffer containing no TBC outside its words.
+// Pendings are relative jumps, so neither padding nor the destination word
+// is needed to justify the same source outcome.
+#[verifier::spinoff_prover]
+proof fn body_without_tbc(a: Gen,b: Gen,x: Ctx,code: Seq<u32>,c: Snapshot,to: int,act: Blocks,o: Outcome,t: Store)
+    requires widened(a,b), halts(a,b,x,code,c,to), runs(a,b,act), act(x,store(a,x,c)) == Some((o,t)),
+        o is Broke || o is Normal, !close_pending(c.1,a.top),
+        forall |i: int| a.code.len() <= i < b.code.len() ==> tag(#[trigger] code[i]) != 55,
+    ensures !close_pending(t.log,a.top),
+{
+    assert(tag(83u32) == 83) by {
+        assert((83u32 & 127u32) == 83u32) by (bit_vector);
+    }
+    let words = Seq::new(code.len(), |i: int| if a.code.len() <= i < b.code.len() { code[i] } else { 83u32 });
+    assert forall |i: int| a.code.len() <= i < b.code.len() implies #[trigger] words[i] == code[i] by {};
+    assert(starts(a.code.len() as int,aim(a,b,code),x,code,c));
+    assert(words.len() == code.len());
+    if x.l.hidden || b.scope.flags == 2 {
+        assert(tag(code[0]) == 83);
+        assert(tag(words[0]) == 83) by { if words[0] == 83u32 { assert(tag(83u32)==83); } }
+    }
+    assert(halts(a,b,x,words,c,to)) by {
+        assert forall |j: int| a.exits.len() <= j < b.exits.len() implies
+            jumps_to(words,#[trigger] b.exits[j] as int,to) by {
+            assert(a.code.len() <= b.exits[j] < b.code.len());
+        }
+        assert(begins(a.code.len() as int,aim(a,b,words),x,words,c)) by {
+            assert forall |i: int| a.code.len() <= i < b.code.len() implies #[trigger] words[i] == aim(a,b,words).code[i] by {
+                assert(code[i] == aim(a,b,code).code[i]);
+            }
+        }
+    }
+    let d = choose |d: Snapshot| #[trigger] arrived(a,b,x,words,c,d,o,t,to);
+    let n = choose |n: nat| #[trigger] world_trace(x.l,c,words,n) == Some(d);
+    assert forall |i: int| 0 <= i < words.len() implies tag(#[trigger] words[i]) != 55 by {
+        if !(a.code.len() <= i < b.code.len()) { assert(tag(83u32) == 83); }
+    }
+    trace_without_tbc(x.l,words,c,d,n,a.top);
+}
+
+pub(crate) closed spec fn no_tbc_words(a: Gen,b: Gen,start: int) -> bool {
+    forall |i: int| start <= i < b.code.len() && !stopped(a,b,i) ==> tag(#[trigger] b.code[i]) != 55
+}
+
+pub(crate) closed spec fn no_tbc_exit(a: Gen,b: Gen,start: int,act: Blocks) -> bool {
+    forall |x: Ctx,code: Seq<u32>,c: Snapshot,to: int|
+        #[trigger] halts(a,b,x,code,c,to) && !close_pending(c.1,a.top)
+        && (#[trigger] act(x,store(a,x,c))).is_some()
+        && (act(x,store(a,x,c)).unwrap().0 is Normal || (no_tbc_words(a,b,start) && act(x,store(a,x,c)).unwrap().0 is Broke))
+        ==> !close_pending(act(x,store(a,x,c)).unwrap().1.log,a.top)
+}
+
 #[verifier::spinoff_prover]
 #[verifier::rlimit(60)]
 proof fn iterations(a: Gen, t: Gen, h: Gen, f: Gen, test: Expr, body: Block, n: nat, x: Ctx, code: Seq<u32>,
@@ -4377,8 +4440,11 @@ proof fn iterations(a: Gen, t: Gen, h: Gen, f: Gen, test: Expr, body: Block, n: 
         sane(a), loop_parts(a, t, h, f, test, body), halts(a, f, x, code, c, to),
         iterated(test, body, a.scope, n, x, store(a, x, c)) == Some((o, out)),
     ensures exists |d: Snapshot| #[trigger] arrived(a, f, x, code, c, d, o, out, to),
+        !close_pending(c.1,a.top) && (o is Normal || (no_tbc_words(a,f,t.code.len() as int) && o is Broke))
+            ==> !close_pending(out.log,a.top),
     decreases n,
 {
+    let silent = !close_pending(c.1,a.top) && (o is Normal || (no_tbc_words(a,f,t.code.len() as int) && o is Broke));
     let start = a.code.len() as int;
     let last = h.code.len() as int;
     let s = store(a, x, c);
@@ -4413,6 +4479,10 @@ proof fn iterations(a: Gen, t: Gen, h: Gen, f: Gen, test: Expr, body: Block, n: 
         d
     };
     assert(store(a, x, d) == got.1);
+    if silent {
+        eval_locals(test,a.scope,x,s);
+        assert(!close_pending(d.1,a.top));
+    }
     if !live(got.0) {
         assert(arrived(a, f, x, code, c, d, o, out, to));
     } else {
@@ -4427,6 +4497,24 @@ proof fn iterations(a: Gen, t: Gen, h: Gen, f: Gen, test: Expr, body: Block, n: 
         assert(d.3 == t.code.len());
         assert(halts(t, h, x, code, d, to));
         assert(store(t, x, d) == got.1);
+        if silent && r.0 is Normal && !empty_block(body) {
+            let (_,_,before) = stmt_run(body@,a.scope,x,got.1).unwrap();
+            let base = a.top as usize;
+            let reply = drain_scope(base,before.locals,store_heap(before),None).unwrap();
+            drain_keeps_lower_registrations(base,before.locals,store_heap(before),reply,a.top);
+        }
+        if silent && r.0 is Broke {
+            assert forall |i: int| t.code.len() <= i < h.code.len() implies tag(#[trigger] code[i]) != 55 by {
+                if stopped(a,f,i) {
+                    let j = choose |j: int| a.exits.len() <= j < f.exits.len() && #[trigger] f.exits[j] == i;
+                    assert(jumps_to(code,f.exits[j] as int,to));
+                } else {
+                    assert(tag(f.code[i]) != 55);
+                    assert(code[i] == f.code[i]);
+                }
+            }
+            body_without_tbc(t,h,x,code,d,to,block_meaning(body,a.scope),r.0,r.1);
+        }
         let e = choose |e: Snapshot| #[trigger] arrived(t, h, x, code, d, e, r.0, r.1, to);
         prepend_arrival(t, h, x, code, c, d, e, r.0, r.1, to);
         if !(r.0 is Normal) {
@@ -4458,7 +4546,8 @@ proof fn loop_runs(a: Gen, t: Gen, h: Gen, g3: Gen, f: Gen, test: Expr, body: Bl
         g3 == (Gen { code: h.code.push(g3.code.last()), ..h }), tag(g3.code.last()) == 56,
         h.code.len() + 1 + delta(g3.code.last()) == a.code.len(),
         if t == a { f == g3 } else { patched(g3, f, t.code.len() - 1) },
-    ensures widened(a, f), forall |n: nat| runs(a, f, #[trigger] looped(test, body, a.scope, n)),
+    ensures widened(a, f), forall |n: nat| runs(a, f, #[trigger] looped(test, body, a.scope, n))
+        && no_tbc_exit(a,f,t.code.len() as int,looped(test,body,a.scope,n)),
 {
     truth_value(test);
     let start = a.code.len() as int;
@@ -4496,7 +4585,8 @@ proof fn loop_runs(a: Gen, t: Gen, h: Gen, g3: Gen, f: Gen, test: Expr, body: Bl
         }
     }
     assert(loop_parts(a, t, h, f, test, body));
-    assert forall |n: nat| runs(a, f, #[trigger] looped(test, body, a.scope, n)) by {
+    assert forall |n: nat| runs(a, f, #[trigger] looped(test, body, a.scope, n))
+        && no_tbc_exit(a,f,t.code.len() as int,looped(test,body,a.scope,n)) by {
         let act = looped(test, body, a.scope, n);
         assert forall |x: Ctx, code: Seq<u32>, c: Snapshot, to: int|
             #[trigger] halts(a, f, x, code, c, to)
@@ -4504,6 +4594,14 @@ proof fn loop_runs(a: Gen, t: Gen, h: Gen, g3: Gen, f: Gen, test: Expr, body: Bl
             ran(a, f, x, code, c, to, act(x, store(a, x, c)).unwrap().0, act(x, store(a, x, c)).unwrap().1) by {
             let (o, out) = act(x, store(a, x, c)).unwrap();
             iterations(a, t, h, f, test, body, n, x, code, c, o, out, to);
+        }
+        assert forall |x: Ctx,code: Seq<u32>,c: Snapshot,to: int|
+            #[trigger] halts(a,f,x,code,c,to) && !close_pending(c.1,a.top)
+            && (#[trigger] act(x,store(a,x,c))).is_some()
+            && (act(x,store(a,x,c)).unwrap().0 is Normal || (no_tbc_words(a,f,t.code.len() as int) && act(x,store(a,x,c)).unwrap().0 is Broke))
+            implies !close_pending(act(x,store(a,x,c)).unwrap().1.log,a.top) by {
+            let (o,out) = act(x,store(a,x,c)).unwrap();
+            iterations(a,t,h,f,test,body,n,x,code,c,o,out,to);
         }
     }
 }
@@ -4858,27 +4956,73 @@ proof fn last_branch(a: Gen, g: Gen, h: Gen, f: Gen, bs: Seq<(Expr, Block)>, fal
     }
 }
 
-// The words with their breaks sent to the end, then closed or not.
-proof fn looped_out(a: Gen, w: Gen, f: Gen, b: Gen, test: Expr, body: Block)
+// The while exit owns both paths to the epilogue: failed test and break.
+#[verifier::spinoff_prover]
+proof fn looped_out(a: Gen, w: Gen, f: Gen, b: Gen, start: int, test: Expr, body: Block)
     requires
-        sane(a), widened(a, w), forall |n: nat| runs(a, w, #[trigger] looped(test, body, a.scope, n)),
+        sane(a), widened(a,w), forall |n: nat| runs(a,w,#[trigger] looped(test,body,a.scope,n))
+            && no_tbc_exit(a,w,start,looped(test,body,a.scope,n)),
         sane(f), f == (Gen { code: f.code, exits: a.exits, ..w }), f.code.len() == w.code.len(),
-        forall |k: int| 0 <= k < w.code.len() && !stopped(a, w, k) ==> #[trigger] f.code[k] == w.code[k],
+        forall |k: int| 0 <= k < w.code.len() && !stopped(a,w,k) ==> #[trigger] f.code[k] == w.code[k],
         forall |j: int| a.exits.len() <= j < w.exits.len() ==>
-            jumps_to(f.code, #[trigger] w.exits[j] as int, w.code.len() as int),
-        b == f || emitted(f, b, 54, a.top, 0, 0, false),
-    ensures grows(a, b), forall |n: nat| runs(a, b, #[trigger] left_loop(test, body, a.scope, n)),
+            jumps_to(f.code,#[trigger] w.exits[j] as int,w.code.len() as int),
+        b == f || emitted(f,b,54,a.top,0,0,false),
+        b == f && a.exits.len() < w.exits.len() ==> no_tbc_words(a,w,start),
+    ensures grows(a,b), forall |n: nat| runs(a,b,#[trigger] left_loop(test,body,a.scope,n)),
 {
-    assert forall |n: nat| runs(a, b, #[trigger] left_loop(test, body, a.scope, n)) by {
-        assert forall |x: Ctx, s: Store| (#[trigger] looped(test, body, a.scope, n)(x, s)).is_some() implies
-            looped(test, body, a.scope, n)(x, s).unwrap().1.locals.len() <= s.locals.len() by {
-            iterated_locals(test, body, a.scope, n, x, s);
+    assert(grows(a,b)) by {
+        assert(later(0,a,b)) by {
+            assert forall |i: int| 0 <= i < a.code.len() implies #[trigger] b.code[i] == a.code[i] by {
+                assert(!stopped(a,w,i));
+                assert(f.code[i] == w.code[i]);
+            }
+            assert(prefix(a.constants,b.constants) && prefix(a.captured,b.captured));
         }
-        exited(a, w, f, b, looped(test, body, a.scope, n));
-        assert(left_loop(test, body, a.scope, n) == left(looped(test, body, a.scope, n)));
     }
-    assert(runs(a, b, left_loop(test, body, a.scope, 0)));
-    assert(grows(a, b)) by { assert(runs(a, w, looped(test, body, a.scope, 0))); exited(a, w, f, b, looped(test, body, a.scope, 0)); }
+    assert forall |n: nat| runs(a,b,#[trigger] left_loop(test,body,a.scope,n)) by {
+        let act = looped(test,body,a.scope,n);
+        let after = left_loop(test,body,a.scope,n);
+        assert forall |x: Ctx,code: Seq<u32>,c: Snapshot,to: int|
+            #[trigger] halts(a,b,x,code,c,to) && after(x,store(a,x,c)).is_some() implies
+            ran(a,b,x,code,c,to,after(x,store(a,x,c)).unwrap().0,after(x,store(a,x,c)).unwrap().1) by {
+            plain(a,b,x,code,c,to);
+            let s = store(a,x,c);
+            let (o,t) = act(x,s).unwrap();
+            let end = w.code.len() as int;
+            let aw = aim(a,w,code);
+            served(x,aw,b);
+            assert forall |i: int| a.code.len() <= i < aw.code.len() implies #[trigger] code[i] == aw.code[i] by {
+                assert(code[i] == b.code[i] && b.code[i] == f.code[i]);
+            }
+            assert forall |j: int| a.exits.len() <= j < w.exits.len() implies
+                jumps_to(code,#[trigger] w.exits[j] as int,end) by {
+                let i = w.exits[j] as int;
+                assert(jumps_to(f.code,i,end) && code[i] == b.code[i] && b.code[i] == f.code[i]);
+            }
+            assert(halts(a,w,x,code,c,end));
+            let d = choose |d: Snapshot| #[trigger] arrived(a,w,x,code,c,d,o,t,end);
+            if o is Returned || o is Raised {
+                assert(arrived(a,b,x,code,c,d,o,t,to));
+            } else {
+                let live = if o is Broke { o->Broke_0 } else { t.locals };
+                let input = Store{ locals:live, ..t };
+                assert(leave_store(a.top as usize,input) == after(x,s));
+                assert(heap(x.l,d) == store_heap(input));
+                if b == f {
+                    assert(no_tbc_exit(a,w,start,act));
+                    assert(!close_pending(t.log,a.top));
+                    let reply = drain_scope(a.top as usize,live,store_heap(input),None).unwrap();
+                    assert(reply == (None,store_heap(input))) by { reveal(drain_scope); }
+                    let post = after(x,s).unwrap().1;
+                    assert(post.locals =~= d.0.take(a.top));
+                    assert(arrived(a,b,x,code,c,d,Outcome::Normal,post,to));
+                } else {
+                    assert(code[end] == b.code[end]);
+                    scope_word(a,f,b,x,code,c,d,input,to);
+                }
+            }
+        }
+    }
 }
 
 // Loop epilogues not yet connected to an active drain can only consume
