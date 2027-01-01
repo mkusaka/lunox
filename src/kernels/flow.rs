@@ -2,7 +2,10 @@
 #[cfg(verus_keep_ghost)]
 use super::*;
 #[cfg(not(verus_keep_ghost))]
-use crate::kernels::{fetch::fetch_word, operands::branch_target};
+use crate::kernels::{
+    fetch::{fetch_extra_index, fetch_word},
+    operands::branch_target,
+};
 #[cfg(not(verus_keep_ghost))]
 use crate::opcode::Instruction;
 #[cfg(not(verus_keep_ghost))]
@@ -171,11 +174,7 @@ pub(crate) fn target(
         *final(pc)==*old(pc)+(if *old(pc)<code.len() {1int} else {0int}),
 ))]
 pub(crate) fn fetch_extra(code: &[u32], pc: &mut usize) -> Result<usize> {
-    let word = fetch_word(code, pc).ok_or("missing instruction")?;
-    if word.opcode()? != Opcode::Extraarg {
-        return Err("expected EXTRAARG".into());
-    }
-    Ok(word.ax())
+    Ok(fetch_extra_index(code, pc)?)
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>

@@ -539,17 +539,33 @@ static int guest_lexer_quota_reader(lua_State *L) {
     return 1;
 }
 
-static void parser_lexer_quota(int numeral) {
+typedef enum { LEXER_IDENTIFIER, LEXER_NUMERAL, LEXER_LONG_STRING, LEXER_LONG_COMMENT } LexerToken;
+
+static void parser_lexer_quota(LexerToken token) {
+    static const struct {
+        size_t prefix;
+        char fill;
+        const char *format;
+    } cases[] = {
+        [LEXER_IDENTIFIER] = {6, 'a', "local %s=42;return %s"},
+        [LEXER_NUMERAL] = {7, '0', "return %s"},
+        [LEXER_LONG_STRING] = {8, 'a', "return #[[%s]]-37"},
+        [LEXER_LONG_COMMENT] = {2, '=', "--[%s[body\r\n]%s] return 42"},
+    };
     char spelling[81];
-    memset(spelling, numeral ? '0' : 'a', sizeof(spelling) - 1);
-    if (numeral) memcpy(spelling + sizeof(spelling) - 3, "42", 2);
+    memset(spelling, cases[token].fill, sizeof(spelling) - 1);
+    if (token == LEXER_NUMERAL) memcpy(spelling + sizeof(spelling) - 3, "42", 2);
+    if (token == LEXER_LONG_STRING) {
+        memcpy(spelling + 20, "\r\n", 2);
+        memcpy(spelling + 60, "]=", 2);
+    }
     spelling[sizeof(spelling) - 1] = '\0';
     for (int guest = 0; guest <= 1; ++guest) {
         for (int stream = 0; stream <= 1; ++stream) {
             for (int refusals = 0; refusals <= 2; ++refusals) {
-                LexerQuota probe = {.prefix = numeral ? 7 : 6, .refusals = refusals};
-                int length = numeral ? snprintf(probe.source, sizeof(probe.source), "return %s", spelling)
-                    : snprintf(probe.source, sizeof(probe.source), "local %s=42;return %s", spelling, spelling);
+                LexerQuota probe = {.prefix = cases[token].prefix, .refusals = refusals};
+                int length = snprintf(probe.source, sizeof(probe.source), cases[token].format,
+                                      spelling, spelling);
                 assert(length > 0 && (size_t)length < sizeof(probe.source));
                 probe.length = (size_t)length;
                 lua_State *L = lua_newstate(lexer_alloc, &probe, 42);
@@ -896,8 +912,10 @@ int main(int argc, char **argv) {
     parser_initial_code_quota();
     parser_child_quota();
     c_parser_child_caches();
-    parser_lexer_quota(0);
-    parser_lexer_quota(1);
+    parser_lexer_quota(LEXER_IDENTIFIER);
+    parser_lexer_quota(LEXER_NUMERAL);
+    parser_lexer_quota(LEXER_LONG_STRING);
+    parser_lexer_quota(LEXER_LONG_COMMENT);
     guest_parser_quota(0);
     for (int growth = 0; growth <= 1; ++growth) {
         guest_parser_cache_quota(growth);

@@ -13,6 +13,7 @@ use crate::kernels::handler_frames::{enter_library_heap, leave_library_heap, nat
 use crate::kernels::hook_count::charge_step;
 #[cfg(all(feature = "c-host", target_os = "linux"))]
 use crate::kernels::host_stack::library_worker_limit;
+use crate::kernels::iterator_return::iterator_results;
 pub(crate) use crate::kernels::ordinary::{CloseDecision, CloseHandler};
 use crate::kernels::ordinary::{
     begin_close_error, defer_error_closers, finish_close_error, record_close_success,
@@ -3491,14 +3492,11 @@ impl Lua {
     }
 
     fn iterator_result(&mut self, index: Value, value: Value) -> Values {
-        if value != Value::Nil {
-            return vec![index, value];
-        }
-        // A nil return leaves the (possibly edited) index before it.
-        if self.debug_state.return_slots() {
+        let (results, temporary) = iterator_results(index, value, self.debug_state.return_slots());
+        if let Some(index) = temporary {
             self.debug_state.retain_native(std::iter::once(index));
         }
-        vec![Value::Nil]
+        results
     }
 
     #[inline(never)]

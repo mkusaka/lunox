@@ -2157,6 +2157,26 @@ assert(ok==false and line==origin and calls==2)
     }
 
     #[test]
+    fn extraarg_fetch_checks_tag_and_consumes_only_present_words() {
+        let mut pc = 1;
+        let code = [0, 84 | (33_554_431 << 7), 83, 85];
+        assert_eq!(fetch_extra(&code, &mut pc), Ok(33_554_431));
+        assert_eq!(pc, 2);
+        assert_eq!(
+            fetch_extra(&code, &mut pc).unwrap_err(),
+            "expected EXTRAARG"
+        );
+        assert_eq!(pc, 3);
+        assert_eq!(fetch_extra(&code, &mut pc).unwrap_err(), "invalid opcode");
+        assert_eq!(pc, 4);
+        assert_eq!(
+            fetch_extra(&code, &mut pc).unwrap_err(),
+            "missing instruction"
+        );
+        assert_eq!(pc, 4);
+    }
+
+    #[test]
     fn paired_test_jumps_over_a_complete_extended_load() -> Result<()> {
         for condition in [false, true] {
             let mut p = Proto {

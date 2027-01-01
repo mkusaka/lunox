@@ -523,10 +523,14 @@ impl<I: Input> Scanner<I> {
                 break first;
             }
             self.advance(2);
-            if self.take(b'[') {
-                let equals = self.equals();
-                if self.take(b'[') {
-                    self.long_string(equals, true)?;
+            if self.peek() == Some(b'[') {
+                let mut scratch = 0;
+                let equals = self.bracket_prefix(b'[', &mut scratch)?;
+                // The attempted opener affects capacity, but comments discard
+                // that prefix before saving the second opening bracket.
+                scratch = 0;
+                if self.take_saved(b'[', &mut scratch)? {
+                    self.long_string(equals, scratch, true)?;
                     continue;
                 }
             }
@@ -535,10 +539,10 @@ impl<I: Input> Scanner<I> {
             }
         };
         if first == b'[' {
-            self.advance(1);
-            let equals = self.equals();
-            return if self.take(b'[') {
-                self.long_string(equals, false).map(Token::Bytes)
+            let mut scratch = 0;
+            let equals = self.bracket_prefix(b'[', &mut scratch)?;
+            return if self.take_saved(b'[', &mut scratch)? {
+                self.long_string(equals, scratch, false).map(Token::Bytes)
             } else if equals == 0 {
                 Ok(Token::Sym("["))
             } else {
@@ -605,43 +609,84 @@ impl<I: Input> Scanner<I> {
         }
     }
 
-    fn equals(&mut self) -> usize {
-        let start = self.pos;
-        while self.take(b'=') {}
-        self.pos - start
+    fn reserve_lexeme(&mut self, len: usize) -> Result<(), &'static str> {
+        if I::STREAMING && !self.input.reserve_lexeme(len) {
+            return Err("cannot grow lexer buffer");
+        }
+        Ok(())
     }
 
-    fn plain(&mut self, delimiter: u8, escape: u8) {
+    fn take_saved(&mut self, expected: u8, scratch: &mut usize) -> Result<bool, &'static str> {
+        if self.peek() != Some(expected) {
+            return Ok(false);
+        }
+        *scratch += 1;
+        self.reserve_lexeme(*scratch)?;
+        self.advance(1);
+        Ok(true)
+    }
+
+    fn bracket_prefix(&mut self, bracket: u8, scratch: &mut usize) -> Result<usize, &'static str> {
+        self.take_saved(bracket, scratch)?;
+        let start = self.pos;
+        while self.take_saved(b'=', scratch)? {}
+        Ok(self.pos - start)
+    }
+
+    fn plain(
+        &mut self,
+        delimiter: u8,
+        escape: u8,
+        scratch: Option<&mut usize>,
+    ) -> Result<(), &'static str> {
+        let mut scratch = scratch;
         loop {
             let rest = self.rest();
             let n = literal_run(rest, delimiter, escape);
             let boundary = I::STREAMING && n != 0 && n == rest.len();
+            if let Some(scratch) = scratch.as_deref_mut() {
+                *scratch += n;
+                self.reserve_lexeme(*scratch)?;
+            }
             self.advance(n);
             if !boundary {
-                break;
+                return Ok(());
             }
         }
     }
 
-    fn long_string(&mut self, equals: usize, comment: bool) -> Result<Vec<u8>, &'static str> {
+    fn long_string(
+        &mut self,
+        equals: usize,
+        mut scratch: usize,
+        comment: bool,
+    ) -> Result<Vec<u8>, &'static str> {
         self.newline();
         let mut bytes = Vec::new();
         loop {
             let start = self.pos;
-            self.plain(b']', b']');
+            self.plain(b']', b']', (!comment).then_some(&mut scratch))?;
             if !comment {
                 bytes.extend_from_slice(&self.input.as_ref()[start..self.pos]);
             }
             let start = self.pos;
-            if self.take(b']') {
-                if self.equals() == equals && self.take(b']') {
+            if self.peek() == Some(b']') {
+                if self.bracket_prefix(b']', &mut scratch)? == equals
+                    && self.take_saved(b']', &mut scratch)?
+                {
                     return Ok(bytes);
                 }
                 if !comment {
                     bytes.extend_from_slice(&self.input.as_ref()[start..self.pos]);
                 }
-            } else if self.newline() {
-                if !comment {
+            } else if matches!(self.peek(), Some(b'\n' | b'\r')) {
+                // Lua saves one normalized byte before reading the next line.
+                scratch += 1;
+                self.reserve_lexeme(scratch)?;
+                self.newline();
+                if comment {
+                    scratch = 0;
+                } else {
                     bytes.push(b'\n');
                 }
             } else {
@@ -658,7 +703,7 @@ impl<I: Input> Scanner<I> {
         let mut bytes = Vec::new();
         loop {
             let start = self.pos;
-            self.plain(quote, b'\\');
+            self.plain(quote, b'\\', None)?;
             let end = self.pos;
             if self.take(quote) {
                 if bytes.is_empty() {
@@ -1051,6 +1096,21 @@ mod tests {
         let mut scanner = Scanner::stream(spelling, &mut refill);
         assert_eq!(scanner.read(0), Ok((Int(42), 1)));
         assert_eq!(growth, [(33, 48)]);
+    }
+
+    #[test]
+    fn long_comment_discards_opening_prefix_and_resets_on_newline() {
+        let mut source = b"--[=[".to_vec();
+        source.extend([b']'; 30]);
+        source.extend_from_slice(b"\r\n");
+        source.extend([b']'; 29]);
+        source.extend_from_slice(b"]=]42");
+        let mut refill = |_: &mut Vec<u8>, _, event| match event {
+            ParseEvent::Refill => false,
+            _ => panic!("long comment exceeded the initial lexer capacity"),
+        };
+        let mut scanner = Scanner::stream(source, &mut refill);
+        assert_eq!(scanner.read(0), Ok((Int(42), 2)));
     }
 
     #[test]

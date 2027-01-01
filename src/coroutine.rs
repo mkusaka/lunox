@@ -1359,6 +1359,7 @@ impl Lua {
                     self.trace_heap_entry(stack, traced);
                     self.debug_state.push(target.clone());
                     self.debug_state.set_call_name(name.take());
+                    self.debug_state.locals.last_mut().unwrap().redirects = redirects;
                     self.entry_hook(&target, &mut args)?;
                     if !tail
                         && redirects == 0
@@ -1408,6 +1409,7 @@ impl Lua {
                                     Some(IteratorLookup { mark, prefix: base }),
                                 ),
                             );
+                            redirects = 0;
                             action = ByteExit::TailCall(method, arguments);
                         }
                         Err(message) => {
@@ -1457,6 +1459,8 @@ impl Lua {
                         && (synchronous_library
                             && self.check_call_chain(&target).is_ok_and(|resolved| {
                                 resolved == Value::Native("string.gsub")
+                                    || (resolved == Value::Native("ipairsaux")
+                                        && self.standalone_library_callbacks())
                             })
                             || !self.forwarded_native(&target, true)) =>
                 {

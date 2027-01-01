@@ -1516,6 +1516,9 @@ integer local as ADDI with its MMBINI suffix, including the original
 operand-order flag. The model executes both fragments, checks
 wrapping addition and proves the combined PC advance. The shared
 expression kernel selects the load, local and immediate branches.
+For LOADKX, the register simulation reads the encoded index and advances
+past EXTRAARG using `fetch_extra_index`, the same kernel called by the VM.
+Constant lookup and the destination write still use the register model.
 The projection assumes the expression still has a resolved local
 at lowering time and that the interned index names the right
 constant. Constant propagation, large-immediate arithmetic
@@ -5621,8 +5624,16 @@ refinement proof for the full substitution activation remains open.
 Standalone `ipairsaux` uses the same native level accounting as
 `pairs` for a parked lookup. The transition unit models the charge,
 repayment and stack position of the parked frame. It treats the saved
-root mark and editable operand row as opaque. The iterator differential
-tests check exhaustion, callback names, edited result indices and
+root mark and editable operand row as opaque. The [iterator return
+unit](iterator_return.rs) composes the shared first-result read with
+the result-shaping kernel used by both iterator paths. An empty return
+or a nil first value produces exactly one nil and keeps the live index
+as a separate temporary when return slots are enabled. Any other first
+value, including false, returns exactly the live index and that value.
+The proof takes the live index, callback results and hook flag as
+inputs. The differential tests check the protected callable path with
+an edited index, empty results and discarded extra results. They also
+check exhaustion, callback names, edited result indices and
 collection of discarded operands. A separate mixed callback case
 checks recovery and close order through 96 callbacks. These tests
 cover source and stripped bytecode. They leave full refinement of
