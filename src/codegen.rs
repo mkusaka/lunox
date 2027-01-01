@@ -526,6 +526,20 @@ impl Generator<'_> {
         Ok(())
     }
 
+    pub(crate) fn for_end_line(&mut self) -> Result<u32> {
+        let Some(lines) = self.lines else {
+            return Ok(1);
+        };
+        let (&line, remaining) = lines.split_first().ok_or("missing for end line")?;
+        self.lines = Some(remaining);
+        Ok(line)
+    }
+
+    #[cold]
+    pub(crate) fn for_span_error(line: u32) -> String {
+        format!("chunk:{line}: control structure too long near 'end'")
+    }
+
     pub(crate) fn end_statement_lines(&mut self, outer_line: u32) {
         self.flush_lines();
         // A trailing label emits nothing but still advances the line.

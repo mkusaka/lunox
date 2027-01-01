@@ -1111,7 +1111,14 @@ impl Lua {
                 message
             }
         })?;
-        let main = Self::lower_source(&body, &lines, &identifiers, &label, Value::Table(0))?;
+        let main = Self::lower_source(&body, &lines, &identifiers, &label, Value::Table(0))
+            .map_err(|message| {
+                if self.command_diagnostics && name != b"=?" && message.starts_with("chunk:") {
+                    String::from_utf8_lossy(&Self::parse_diagnostic(name, &message)).into_owned()
+                } else {
+                    message
+                }
+            })?;
         self.run_register_main(main, args)
     }
 
@@ -2674,7 +2681,12 @@ impl Lua {
                         match Self::lower_source(&body, &lines, &identifiers, &label, env) {
                             Ok(function) => function,
                             Err(message) => {
-                                return self.load_diagnostic(allow_fixed, message.into_bytes());
+                                let message = if message.starts_with("chunk:") {
+                                    Self::parse_diagnostic(&label, &message)
+                                } else {
+                                    message.into_bytes()
+                                };
+                                return self.load_diagnostic(allow_fixed, message);
                             }
                         };
                     #[cfg(all(feature = "c-host", target_os = "linux"))]

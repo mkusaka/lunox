@@ -1522,9 +1522,10 @@ pub(crate) fn numeric_loop(
     if g.captures_register(first_child, base + 2) {
         g.emit(Op::Close, base + 2, 0, 0)?;
     }
+    let end = g.for_end_line()?;
     let (header, back) = match loop_words(byte(base)?, pc, g.position(), false) {
         Some(words) => words,
-        None => return failure("bytecode index out of range"),
+        None => return Err(Generator::for_span_error(end)),
     };
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost closed = g@; }
@@ -1637,9 +1638,10 @@ pub(crate) fn generic_loop(
     if g.captures_since(first_child) {
         g.emit(Op::Close, base + 3, 0, 0)?;
     }
+    let end = g.for_end_line()?;
     let (header, back) = match loop_words(byte(base)?, prep, g.position(), true) {
         Some(words) => words,
-        None => return failure("bytecode index out of range"),
+        None => return Err(Generator::for_span_error(end)),
     };
     g.proto.code[prep] = header;
     g.emit(Op::Tforcall, base, 0, names.len())?;

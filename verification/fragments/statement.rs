@@ -3433,6 +3433,8 @@ impl Generator<'_> {
     { failure("not modeled") }
     pub(crate) fn current_line(&self) -> u32 { 0 }
     pub(crate) fn statement_line(&mut self) -> (out: Result<()>) ensures final(self)@ == old(self)@ { Ok(()) }
+    pub(crate) fn for_end_line(&mut self) -> (out: Result<u32>) ensures final(self)@ == old(self)@ { Ok(1) }
+    pub(crate) fn for_span_error(line: u32) {}
     pub(crate) fn end_statement_lines(&mut self, outer_line: u32) ensures final(self)@ == old(self)@ {}
     pub(crate) fn fused_word(&mut self, pc: usize) ensures final(self)@ == old(self)@ {}
     // Assumed: gotos are patched only in the block that is closing.
