@@ -1,5 +1,6 @@
 //! Interpreter state, native libraries and Lua's adjustment of result lists.
 use crate::cells::Selector;
+use crate::collectable::Arena;
 use crate::compiler::Block;
 use crate::kernels::at::at;
 use crate::kernels::bootstrap::stream_binding;
@@ -10,7 +11,7 @@ use crate::kernels::handler_frames::{enter_library_heap, leave_library_heap, nat
 use crate::kernels::host_stack::library_worker_limit;
 pub(crate) use crate::kernels::ordinary::{CloseDecision, CloseHandler};
 use crate::kernels::ordinary::{begin_close_error, finish_close_error, record_close_success};
-use crate::kernels::reachability::take_slot;
+use crate::kernels::reachability::allocate_slot;
 pub(super) use crate::kernels::retry::{protected_native_error, reject_protected_overflow};
 use crate::kernels::selection::{select_offset, selector_prefix, vararg_count, vararg_space};
 use crate::kernels::transitions::exchange;
@@ -179,6 +180,24 @@ mod test_memory;
 use storage::Table;
 
 type TableSlot = std::cell::LazyCell<Table>;
+
+// The two arenas: the table slots, and the count of function slots.
+impl Arena for Vec<TableSlot> {
+    #[inline]
+    fn grow(&mut self) -> usize {
+        let id = self.len();
+        self.push(TableSlot::default());
+        id
+    }
+}
+
+impl Arena for usize {
+    #[inline]
+    fn grow(&mut self) -> usize {
+        *self += 1;
+        *self - 1
+    }
+}
 type TableFactories = [fn() -> Table; Builtin::Os.id() + 1];
 
 // The initial arena is reserved before the first guest allocation.
@@ -781,10 +800,7 @@ impl Lua {
     }
 
     fn alloc_function(&mut self) -> usize {
-        take_slot(&mut self.free_functions).unwrap_or_else(|| {
-            self.functions += 1;
-            self.functions - 1
-        })
+        allocate_slot(&mut self.free_functions, &mut self.functions).0
     }
 
     /// Set the global arg table. The script name occupies index zero.
@@ -993,14 +1009,10 @@ impl Lua {
     }
 
     fn alloc(&mut self) -> usize {
-        if let Some(id) = take_slot(&mut self.free_tables) {
-            if id <= Builtin::Os.id() {
-                self.original_libraries = false;
-            }
-            return id;
+        let (id, reused) = allocate_slot(&mut self.free_tables, &mut self.tables);
+        if reused && id <= Builtin::Os.id() {
+            self.original_libraries = false;
         }
-        let id = self.tables.len();
-        self.tables.push(TableSlot::default());
         id
     }
 

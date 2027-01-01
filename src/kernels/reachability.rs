@@ -2,7 +2,9 @@
 #[cfg(verus_keep_ghost)]
 use super::*;
 #[cfg(not(verus_keep_ghost))]
-use crate::collectable::{Cells, Collectable, Finalizing, Marks, Rows, Sweeping, ThreadParts};
+use crate::collectable::{
+    Arena, Cells, Collectable, Finalizing, Marks, Rows, Sweeping, ThreadParts,
+};
 #[cfg(not(verus_keep_ghost))]
 use crate::kernels::edges::{Object, Target, endpoint_live, entry_edges};
 #[cfg(not(verus_keep_ghost))]
@@ -741,6 +743,23 @@ pub(crate) fn sweep_slice<H: Sweeping>(heap: &mut H, budget: usize, charge_field
 ))]
 pub(crate) fn take_slot(free: &mut Vec<usize>) -> Option<usize> {
     free.pop()
+}
+
+/// The index of an allocation: a free slot, else a new one at the end of the
+/// arena. True when the slot is reused.
+#[inline(always)]
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures
+        old(free)@.len()>0 ==> out.1 && out.0==old(free)@.last()
+            && final(free)@==old(free)@.drop_last() && final(arena).size()==old(arena).size(),
+        old(free)@.len()==0 ==> !out.1 && out.0==old(arena).size()
+            && final(free)@==old(free)@ && final(arena).size()==old(arena).size()+1,
+))]
+pub(crate) fn allocate_slot<A: Arena>(free: &mut Vec<usize>, arena: &mut A) -> (usize, bool) {
+    match take_slot(free) {
+        Some(id) => (id, true),
+        None => (arena.grow(), false),
+    }
 }
 
 /// The sweep list otherwise: the free slots join the marks.

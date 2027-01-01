@@ -148,6 +148,13 @@ trait ThreadParts {
                 == (old(self).visited().contains(x) || old(self).holds(part).contains(x));
 }
 
+// A table or function arena: only its length matters here.
+trait Arena {
+    spec fn size(&self)->nat;
+    fn grow(&mut self)->(id:usize)
+        ensures id==old(self).size(), final(self).size()==old(self).size()+1;
+}
+
 trait Sweeping: Sized {
     // The sweep list and the two free lists.
     spec fn waiting(&self) -> Seq<Object>;
@@ -2068,20 +2075,60 @@ proof fn swept_is_sweep<H:Sweeping>(before:&H,after:&H,a:System,b:System)
 {
 }
 
-// take_slot on either free list. A new slot of a grown arena has no kernel.
-proof fn taken_is_allocation(a:System,b:System,out:Option<usize>,table:bool)
+spec fn empty_slot(h:Heap<Object>,x:Object) -> bool {
+    &&& forall |v:Object| !#[trigger] h.edges.contains((x,v))
+    &&& forall |k:Object,v:Object| !#[trigger] h.weak_keys.contains((x,k,v))
+    &&& forall |u:Object,v:Object| !#[trigger] h.weak_keys.contains((u,x,v))
+}
+
+// The whole allocation step, on a free slot or a new one at the end of the
+// arena. What the kernel cannot see stays a premise: the slot it takes has
+// no edge left, since release empties it and the mark cleared its weak rows.
+fn allocate_step<A:Arena>(free:&mut Vec<usize>,arena:&mut A,table:bool,Ghost(a):Ghost<System>)
+    -> (out:(usize,bool))
     requires
-        out is Some,
+        safe(a),
+        old(free)@==if table { a.free_tables } else { a.free_functions },
+        old(arena).size()==if table { a.tables } else { a.functions },
+        old(arena).size()<usize::MAX,
         ({
-            let before=if table { a.free_tables } else { a.free_functions };
-            let after=if table { b.free_tables } else { b.free_functions };
-            before.len()>0 && out==Some(before.last()) && after==before.drop_last()
+            let id=if old(free)@.len()>0 { old(free)@.last() } else { old(arena).size() as usize };
+            empty_slot(a.heap,if table { Object::Table(id) } else { Object::Function(id) })
         }),
-        table ==> b.free_functions==a.free_functions,
-        !table ==> b.free_tables==a.free_tables,
-        b.tables==a.tables, b.functions==a.functions,
-    ensures allocated(a,b,if table { Object::Table(out->0) } else { Object::Function(out->0) }),
+    ensures
+        ({
+            let x=if table { Object::Table(out.0) } else { Object::Function(out.0) };
+            let size=final(arena).size() as usize;
+            let b=if table { System { free_tables:final(free)@, tables:size, ..a } }
+                  else { System { free_functions:final(free)@, functions:size, ..a } };
+            transition(a,b,Transition::Allocate { object:x })
+        }),
+        out.1==(old(free)@.len()>0),
 {
+    let out=allocate_slot(free,arena);
+    proof! {
+        let x=if table { Object::Table(out.0) } else { Object::Function(out.0) };
+        let known=reachable(held(a)).union(ISet::empty().insert(x));
+        reachable_least(held(a));
+        assert(closed(held(a),reachable(held(a))));
+        roots_reached(held(a));
+        let id=if old(free)@.len()>0 { old(free)@.last() } else { old(arena).size() as usize };
+        assert(out.0==id);
+        assert(empty_slot(a.heap,x));
+        assert forall |u:Object,v:Object| #[trigger] a.heap.edges.contains((u,v)) && known.contains(u)
+            implies known.contains(v) by {
+            assert(u!=x);
+            assert(held(a).edges.contains((u,v)));
+        }
+        assert forall |u:Object,k:Object,v:Object| #[trigger] a.heap.weak_keys.contains((u,k,v))
+            && known.contains(u) && known.contains(k) implies known.contains(v) by {
+            assert(u!=x && k!=x);
+            assert(held(a).weak_keys.contains((u,k,v)));
+        }
+        assert forall |y:Object| #[trigger] objects(a.deferred).contains(y)
+            implies a.heap.roots.contains(y) by {}
+    }
+    out
 }
 
 spec fn ids(regs:Seq<Registration>) -> Seq<usize> {

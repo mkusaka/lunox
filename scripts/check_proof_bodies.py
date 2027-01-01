@@ -3262,21 +3262,14 @@ impl Sweeping for Lua {
             raise ValueError("review sweep length and empty table projection")
         vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
         table_alloc = """    fn alloc(&mut self) -> usize {
-        if let Some(id) = take_slot(&mut self.free_tables) {
-            if id <= Builtin::Os.id() {
-                self.original_libraries = false;
-            }
-            return id;
+        let (id, reused) = allocate_slot(&mut self.free_tables, &mut self.tables);
+        if reused && id <= Builtin::Os.id() {
+            self.original_libraries = false;
         }
-        let id = self.tables.len();
-        self.tables.push(TableSlot::default());
         id
     }"""
         function_alloc = """    fn alloc_function(&mut self) -> usize {
-        take_slot(&mut self.free_functions).unwrap_or_else(|| {
-            self.functions += 1;
-            self.functions - 1
-        })
+        allocate_slot(&mut self.free_functions, &mut self.functions).0
     }"""
         if vm.count(table_alloc) != 1 or vm.count(function_alloc) != 1:
             raise ValueError("table or function arena reuse changed")
@@ -6071,7 +6064,7 @@ let method = method?;
                 or definition.count("directory: native_directory(FIELDS, $module.len() + 1),") != 1
                 or vm.count("original_libraries: true,") != 1
                 or vm.count("table.install_natives(LIBRARY.name.len() + 1, LIBRARY.fields);") != 1
-                or vm.count("take_slot(&mut self.free_tables)") != 1):
+                or vm.count("allocate_slot(&mut self.free_tables, ") != 1):
             raise ValueError("review deferred module initialization and slot reuse")
         for slot, group in modules:
             _, *fields = re.findall(r'"([^"]+)"', group)
