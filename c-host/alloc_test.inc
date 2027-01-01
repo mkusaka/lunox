@@ -4292,6 +4292,13 @@ static void load_anchors(lua_State *L, Ledger *state) {
     assert(probe.calls==1 && lua_gettop(L)==2);
     lua_pop(L,1);
     probe=(LoadProbe){0};
+    state->reject_tag=LUA_NUMTYPES+1;
+    assert(lua_load(L,anchored_reader,&probe,"=anchor","t")==LUA_ERRMEM);
+    state->reject_tag=0;
+    assert(probe.calls==1 && lua_gettop(L)==2);
+    assert(lua_tointeger(L,1)==79 && !strcmp(lua_tostring(L,-1),"not enough memory"));
+    lua_pop(L,1);
+    probe=(LoadProbe){0};
     assert(lua_load(L,anchored_reader,&probe,"=anchor","t")==LUA_OK);
     if (sizeof(void *)==8) assert(state->function_bytes==40);
     assert(probe.calls==3 && lua_gettop(L)==2 && lua_isfunction(L,2));

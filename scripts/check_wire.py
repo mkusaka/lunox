@@ -18,6 +18,7 @@ def check(src):
               "OFFSET_sBx": 65535, "OFFSET_sJ": 16777215, "sizeof(Instruction)": 4}
     values.update({"sizeof(Table)": 48, "sizeof(Node)": 24, "sizeof(Value)": 8,
                    "sizeof(unsigned)": 4, "sizeof(Node *)": 8,
+                   "sizeof(Proto)": 128, "LUA_VPROTO": 10,
                    "offsetof(LClosure, upvals)": 32, "sizeof(UpVal *)": 8, "sizeof(UpVal)": 40,
                    "offsetof(CClosure, upvalue)": 32, "sizeof(TValue)": 16,
                    "offsetof(TString, contents)": 24, "offsetof(TString, falloc)": 32,
