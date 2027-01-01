@@ -902,12 +902,22 @@ proof fn push_good(depth: int, floor: int, sync: int, s: Seq<Activation>, g: Log
         !(a is Substitution && a->Substitution_0.charged),
     ensures good(depth + took, floor, sync, s.push(a), entered(g, took), coroutine),
 {
-    let h = entered(g, took);
+    assert(pending(s) + registered(a) =~= pending(s));
+    push_good_registrations(depth, floor, sync, s, g, coroutine, a, took, g.made);
+}
+
+proof fn push_good_registrations(depth: int, floor: int, sync: int, s: Seq<Activation>, g: Log,
+    coroutine: bool, a: Activation, took: nat, made: nat)
+    requires good(depth, floor, sync, s, g, coroutine), took == room(a, s.len() as int, coroutine),
+        took >= held(a, s.len() as int), !(a is Substitution && a->Substitution_0.charged),
+        counted(pending(s) + registered(a), g.ran, made),
+    ensures good(depth + took, floor, sync, s.push(a), Log { made, ..entered(g, took) }, coroutine),
+{
+    let h = Log { made, ..entered(g, took) };
     let t = s.push(a);
     sum_push(g.fresh, took);
     match_enter(g.live, g.entered, g.left);
     pending_push(s, a);
-    assert(pending(t) =~= pending(s));
     assert(t.drop_last() =~= s);
     assert forall|i: int| 0 <= i <= s.len() implies #[trigger] h.fresh.take(i) =~= g.fresh.take(i) by {}
     assert(h.fresh.take(s.len() + 1 as int) =~= h.fresh);
@@ -1990,24 +2000,20 @@ fn move_substitution_call(stack: &mut Stack, depth: usize, floor: usize, sync: &
     }
 }
 
-// OP_TBC, park_api and retain_closers add to the newest frame's list.
+// An OP_TBC registration belongs to an active Lua frame.
 fn move_register(stack: &mut Stack, depth: usize, floor: usize, Ghost(sync): Ghost<int>, made: &mut u64,
     Ghost(g): Ghost<Log>, Ghost(coroutine): Ghost<bool>) -> (out: Ghost<Log>)
     requires good(depth as int, floor as int, sync, old(stack)@, g, coroutine), g.made == *old(made),
         *old(made) < u64::MAX - 1, old(stack)@.len() > 0,
-        old(stack)@.last() is Lua || old(stack)@.last() is Api || old(stack)@.last() is Closers,
+        old(stack)@.last() is Lua,
     ensures good(depth as int, floor as int, sync, final(stack)@, out@, coroutine),
         out@.made == *final(made), out@.ran == g.ran, pending(final(stack)@) == pending(old(stack)@).push(out@.made),
 {
     let ghost s = stack@;
     let slot = Slot(Value::Token(*made));
     *made += 1;
-    match stack.pop() {
-        Some(Activation::Lua(mut frame)) => { frame.closers.push(slot); stack.push(Activation::Lua(frame)); }
-        Some(Activation::Api(mut frame)) => { frame.close.push(slot); stack.push(Activation::Api(frame)); }
-        Some(Activation::Closers(mut slots, detached)) => { slots.push(slot); stack.push(Activation::Closers(slots, detached)); }
-        _ => {}
-    }
+    let Some(Activation::Lua(frame)) = stack.last_mut() else { assert(false); return Ghost(g); };
+    frame.closers.push(slot);
     let ghost h = Log { made: g.made + 1, ..g };
     proof {
         let t = stack@;
@@ -2018,6 +2024,37 @@ fn move_register(stack: &mut Stack, depth: usize, floor: usize, Ghost(sync): Gho
         top_good(depth as int, floor as int, sync, s, t, g, h, coroutine);
     }
     Ghost(h)
+}
+
+// An imported list is already registered in its native caller. Install it
+// with the frame; the guest frame cannot append to a parked or retained list.
+fn move_import(stack: &mut Stack, depth: usize, floor: usize, Ghost(sync): Ghost<int>, made: &mut u64,
+    api: bool, detached: bool, Ghost(g): Ghost<Log>, Ghost(coroutine): Ghost<bool>) -> (out: Ghost<Log>)
+    requires good(depth as int, floor as int, sync, old(stack)@, g, coroutine),
+        g.made == *old(made), *old(made) < u64::MAX - 1, old(stack)@.len() < usize::MAX,
+    ensures good(depth as int, floor as int, sync, final(stack)@, out@, coroutine),
+        out@.made == *final(made), out@.ran == g.ran,
+        pending(final(stack)@) == pending(old(stack)@).push(out@.made),
+{
+    let ghost s = stack@;
+    let slots = vec![Slot(Value::Token(*made))];
+    *made += 1;
+    let frame = if api { Activation::Api(ApiContinuation { close: slots }) }
+        else { Activation::Closers(slots, detached) };
+    proof {
+        assert(registered(frame) =~= seq![g.made + 1]);
+        register_one(pending(s), g.ran, g.made);
+        assert(pending(s) + registered(frame) =~= pending(s).push(g.made + 1));
+        push_good_registrations(depth as int, floor as int, sync, s, g, coroutine, frame, 0, g.made + 1);
+        pending_push(s, frame);
+    }
+    if api {
+        let _ = park_activation(stack, frame, Vec::new(), Some(Value::Nil), Vec::new());
+        assert(stack@ =~= s.push(frame));
+    } else {
+        push_frame(stack, frame);
+    }
+    Ghost(Log { made: g.made + 1, ..entered(g, 0) })
 }
 
 // CLOSE and RETURN take the newest registration of the running frame.
@@ -2399,7 +2436,7 @@ fn accept_then_follow(stack: &mut Stack, depth: &mut usize, floor: usize, sync: 
 enum Move {
     Forward, Parked(u8),
     Enter, Call, Return(bool), ReturnAgain, Pairs(bool), Protect, Leave, End, Substitute, SubstitutionCall,
-    ApiPark, Retain, Register, Close, Raise, CloserReturns, Yield, SelfClose,
+    ApiPark(bool), Retain(bool), Register, Close, Raise, CloserReturns, Yield, SelfClose,
 }
 
 // Any sequence of the steps above from an empty thread or from the one frame
@@ -2515,11 +2552,15 @@ fn run_moves(moves: &Vec<Move>, run: FrameRun, floor: usize, method: Option<Valu
             Move::Substitute => if room_left {
                 next = move_push(&mut stack, Activation::Substitution(Substitution { charged: false }), depth, floor, Ghost(sync as int), next, Ghost(coroutine));
             },
-            Move::ApiPark => if room_left {
-                next = move_push(&mut stack, Activation::Api(ApiContinuation { close: Vec::new() }), depth, floor, Ghost(sync as int), next, Ghost(coroutine));
+            Move::ApiPark(with_close) => if room_left {
+                if with_close && made < u64::MAX - 1 {
+                    next = move_import(&mut stack, depth, floor, Ghost(sync as int), &mut made, true, false, next, Ghost(coroutine));
+                } else {
+                    next = move_push(&mut stack, Activation::Api(ApiContinuation { close: Vec::new() }), depth, floor, Ghost(sync as int), next, Ghost(coroutine));
+                }
             },
-            Move::Retain => if room_left {
-                next = move_push(&mut stack, Activation::Closers(Vec::new(), false), depth, floor, Ghost(sync as int), next, Ghost(coroutine));
+            Move::Retain(detached) => if room_left && made < u64::MAX - 1 {
+                next = move_import(&mut stack, depth, floor, Ghost(sync as int), &mut made, false, detached, next, Ghost(coroutine));
             },
             Move::Pairs(charged) => if room_left {
                 next = move_pairs(&mut stack, &mut depth, floor, Ghost(sync as int), charged, next, Ghost(coroutine));
@@ -2551,7 +2592,7 @@ fn run_moves(moves: &Vec<Move>, run: FrameRun, floor: usize, method: Option<Valu
                 let returning = matches!(&stack[len - 1], Activation::Substitution(f) if f.charged);
                 move_substitution_call(&mut stack, depth, floor, &mut sync, returning, next, Ghost(coroutine));
             },
-            Move::Register => if made < u64::MAX - 1 && len > 0 && matches!(&stack[len - 1], Activation::Lua(_) | Activation::Api(_) | Activation::Closers(_, _)) {
+            Move::Register => if made < u64::MAX - 1 && len > 0 && matches!(&stack[len - 1], Activation::Lua(_)) {
                 next = move_register(&mut stack, depth, floor, Ghost(sync as int), &mut made, next, Ghost(coroutine));
             },
             Move::Close => if len > 0 && matches!(&stack[len - 1], Activation::Lua(f) if f.closers.len() > 0) {
