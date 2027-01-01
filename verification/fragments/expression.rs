@@ -357,6 +357,18 @@ proof fn once(l: Layout, code: Seq<u32>, a: Snapshot)
     assert(world_trace(l, a, code, 1) == Some(b));
 }
 
+// With a world that never answers, this is the mixed trace itself.
+proof fn unanswered(l: Layout, a: Snapshot, code: Seq<u32>, n: nat)
+    requires forall |r: Request, o: Seq<Value>, h: Heap| (#[trigger] world(r, o, h)).is_none(),
+    ensures world_trace(l, a, code, n) == trace(&l, a.0, a.1, a.2, a.3, code, n),
+    decreases n,
+{
+    assert(!asks(l, a, code));
+    if n > 0 && valid(&l, a.0, a.1, a.2, a.3, code) {
+        unanswered(l, transition(&l, a.0, a.1, a.2, a.3, code), code, (n - 1) as nat);
+    }
+}
+
 // One CALL that the world answers.
 proof fn answers(l: Layout, code: Seq<u32>, a: Snapshot)
     requires asks(l, a, code),
