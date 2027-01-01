@@ -451,7 +451,7 @@ impl Lua {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn host_open_empty(&mut self, top: usize) -> Result<()> {
+    fn host_open_empty(&mut self, top: usize) -> Result<()> {
         let thread = self.threads.current;
         let registry = Table(self.registry);
         let field = Key::literal(b"_PRELOAD");
@@ -473,6 +473,64 @@ impl Lua {
             windows.discard_api(thread);
         }
         opened.map(|_| ())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn host_open_base(&mut self, mask: i64, top: usize) -> Result<()> {
+        let mask = mask & ((1 << LIBRARIES.len()) - 1);
+        if mask == 0 {
+            return self.host_open_empty(top);
+        }
+
+        let footprint = self.cached_open_footprint(mask);
+        let thread = self.threads.current;
+        if footprint.is_none() {
+            self.peer.as_mut().unwrap().windows.discard_api(thread);
+        }
+        let result = self.host_open(mask);
+        let windows = &mut self.peer.as_mut().unwrap().windows;
+        match (result.is_ok(), footprint) {
+            (true, Some(values)) => windows.save_api(thread, top, &values),
+            (false, _) => windows.discard_api(thread),
+            (true, None) => {}
+        }
+        result
+    }
+
+    #[cfg(target_os = "linux")]
+    fn cached_open_footprint(&self, mask: i64) -> Option<[Value; 3]> {
+        let Table(preload) = self.get(self.registry, bytes("_PRELOAD")) else {
+            return None;
+        };
+        let Table(loaded) = self.get(self.registry, bytes("_LOADED")) else {
+            return None;
+        };
+        let globals = self.host_globals();
+        let Table(global_table) = globals else {
+            return None;
+        };
+        if [self.registry, loaded, global_table]
+            .into_iter()
+            .any(|id| self.raw_metatable(&Table(id)).is_some())
+        {
+            return None;
+        }
+        let mut last = Nil;
+        for (i, &name) in LIBRARIES.iter().enumerate() {
+            if mask & (1 << i) != 0 {
+                let key = Key::literal(name);
+                last = self.get(loaded, key.value());
+                // An opener, metamethod or table growth can write deeper
+                // scratch slots. Restrict this footprint to cache hits
+                // that replace entries already present in the globals.
+                if !truth(&last) || self.get(global_table, key.value()) == Nil {
+                    return None;
+                }
+            }
+        }
+        // requiref rotates LOADED below the result out of the stack.
+        // Setting the global then overwrites that slot with the result.
+        Some([Table(preload), last.clone(), last])
     }
 
     pub(super) fn host_open(&mut self, mask: i64) -> Result<()> {
