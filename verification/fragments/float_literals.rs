@@ -4,7 +4,7 @@ use super::*;
 
 #[path = "../../src/kernels/float.rs"]
 mod kernels;
-pub(crate) use kernels::small_float;
+pub(crate) use kernels::{foldable_float, small_float};
 
 verus! {
 

@@ -142,10 +142,12 @@ pub(crate) struct Proto {
     pub(crate) code: Vec<u32>, pub(crate) constants: Vec<Constant>, pub(crate) num_params: u8, pub(crate) max_stack: u8,
     pub(crate) flags: u8,
     pub(crate) protos: Vec<Proto>, pub(crate) debug: DebugInfo,
+    pub(crate) line_defined: u32, pub(crate) last_line_defined: u32,
 }
 
 pub(crate) struct DebugInfo {
     pub(crate) line_deltas: Vec<i8>, pub(crate) absolute_lines: Vec<(u32,u32)>, pub(crate) locals: Vec<Local>,
+    pub(crate) upvalue_names: Vec<Option<Vec<u8>>>,
 }
 
 pub(crate) struct Local {
@@ -157,7 +159,7 @@ pub(crate) struct Generator<'a> {
     pub(crate) top: usize, pub(crate) locals: Vec<(String, usize)>, pub(crate) inside_closing_scope: bool,
     pub(crate) exits: Vec<usize>,
     pub(crate) captured: Vec<String>, pub(crate) outer: HashSet<String>, pub(crate) lines: Option<&'a [u32]>,
-    pub(crate) line: u32, pub(crate) previous_line: u32, pub(crate) debug_slots: Vec<usize>,
+    pub(crate) line: u32, pub(crate) previous_line: u32, pub(crate) last_line: u32, pub(crate) debug_slots: Vec<usize>,
 }
 
 pub(crate) proof fn name_captured(a: Gen, b: Gen, outer: &HashSet<String>, name: Seq<char>, id: Option<usize>)

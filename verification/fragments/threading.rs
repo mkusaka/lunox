@@ -174,7 +174,7 @@ pub(crate) proof fn corresponding_exit(a:Seq<u32>, b:Seq<u32>, p:int, q:int)
 
 // Tests and comparisons consume their following JMP in the same step.
 // The displacement may change, so compare their successors after silent JMPs.
-proof fn after_edge(code:Seq<u32>, p:int, q:int)
+pub(crate) proof fn after_edge(code:Seq<u32>, p:int, q:int)
     requires edge(code,p),
     ensures has_exit(code,p,q) == has_exit(code,target_pc(code,p),q),
 {

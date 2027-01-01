@@ -21,13 +21,19 @@ pub(crate) closed spec fn begins(start: int, g: Gen, x: Ctx, code: Seq<u32>, c: 
         && forall |i: int, j: int| 0 <= i < j < x.l.up.len() ==> #[trigger] x.l.up@[i] != #[trigger] x.l.up@[j]
 }
 
+pub(super) proof fn begins_frame(start:int,g:Gen,x:Ctx,code:Seq<u32>,c:Snapshot)
+    requires begins(start,g,x,code,c),
+    ensures starts(start,g,x,code,c),
+{
+}
+
 pub(crate) closed spec fn ended(g: Gen, x: Ctx, code: Seq<u32>, c: Snapshot, d: Snapshot, t: Store) -> bool {
     reaches(x.l, code, c, d) && d.3 == g.code.len() && d.0.len() == c.0.len() && store(g, x, d) == t
 }
 
 pub(super) proof fn ended_at(g: Gen, x: Ctx, code: Seq<u32>, c: Snapshot, d: Snapshot, t: Store)
     requires ended(g,x,code,c,d,t),
-    ensures reaches(x.l,code,c,d), d.3==g.code.len(), store(g,x,d)==t,
+    ensures reaches(x.l,code,c,d), d.3==g.code.len(), d.0.len()==c.0.len(), store(g,x,d)==t,
 {
 }
 
@@ -1450,6 +1456,7 @@ pub(crate) closed spec fn scoped(a: Gen, b: Gen, names: Seq<String>) -> bool {
     let n = a.scope.locals.len();
     &&& sane(b) && b.top == a.top + names.len() && b.outer == a.outer
     &&& b.scope.vararg == a.scope.vararg && b.scope.fixed == a.scope.fixed && b.scope.flags == a.scope.flags
+    &&& b.scope.table_slot == a.scope.table_slot
     &&& b.scope.locals.len() == n + names.len() && prefix(a.scope.locals, b.scope.locals)
     &&& forall |i: int| 0 <= i < names.len() ==> b.scope.locals[n + i].0 == #[trigger] names[i]
         && b.scope.locals[n + i].1 == a.top + i
@@ -1775,6 +1782,23 @@ pub(crate) closed spec fn open_yields(start: int, b: Gen, m: ValuesMeaning, base
             Some(out) => exists |first: Snapshot, d: Snapshot, n: nat| #[trigger] open_lands(b, x, code, c, first, d, n, out, base),
             None => true,
         }
+}
+
+pub(super) proof fn open_yields_at(start:int,b:Gen,m:ValuesMeaning,base:int,x:Ctx,code:Seq<u32>,c:Snapshot)
+    -> (r:(Snapshot,Snapshot,nat))
+    requires open_yields(start,b,m,base), starts(start,b,x,code,c), m(x,store(b,x,c)).is_some(),
+    ensures ({
+        let (first,d,n)=r;
+        let (values,t)=m(x,store(b,x,c)).unwrap();
+        &&& n>0 && reaches(x.l,code,c,first)
+        &&& open_run(x.l,first,code,None,n)==Some((d,Some(base+values.len())))
+        &&& d.3==b.code.len() && frame(x,c.0,d.0,base,0,false)
+        &&& 0<=base<=base+values.len()<=x.l.regs.len() && d.0.subrange(base,base+values.len())==values
+        &&& reflects(b,x,c,d,t)
+    }),
+{
+    let v=m(x,store(b,x,c)).unwrap();
+    choose |first:Snapshot,d:Snapshot,n:nat| #[trigger] open_lands(b,x,code,c,first,d,n,v,base)
 }
 
 proof fn open_args_emitted(a: Gen, m: Gen, b: Gen, base: int)
@@ -2493,11 +2517,17 @@ pub(crate) closed spec fn block_run(b: Block, g: Scope, x: Ctx, s: Store) -> Run
 }
 
 pub(crate) closed spec fn block_meaning(b: Block, g: Scope) -> Blocks { |x: Ctx, s: Store| block_run(b, g, x, s) }
+
+pub(super) proof fn block_means(b:Block,g:Scope,x:Ctx,s:Store)
+    ensures block_meaning(b,g)(x,s)==block_run(b,g,x,s),
+{
+}
 pub(crate) open spec fn empty_block(b: Block) -> bool { b@.len() == 0 }
 
 pub(super) proof fn empty_do(st:Stmt,g:Scope,x:Ctx,s:Store)
     requires st is Do, empty_block(st->Do_0),
-    ensures stmt_step(st,g,x,s)==Some((g,Outcome::Normal,s)),
+    ensures block_run(st->Do_0,g,x,s)==Some((Outcome::Normal,s)),
+        stmt_step(st,g,x,s)==Some((g,Outcome::Normal,s)),
 {
     assert(s.locals.take(s.locals.len() as int) =~= s.locals);
 }
@@ -3777,6 +3807,7 @@ pub(crate) closed spec fn entered(a: Gen, b: Gen) -> bool {
     &&& prefix(a.constants, b.constants) && prefix(a.captured, b.captured)
     &&& prefix(a.scope.locals, b.scope.locals)
     &&& a.scope.vararg == b.scope.vararg && a.scope.fixed == b.scope.fixed && a.scope.flags == b.scope.flags
+    &&& a.scope.table_slot == b.scope.table_slot
     &&& prefix(a.exits, b.exits)
     &&& forall |j: int| a.exits.len() <= j < b.exits.len() ==> a.code.len() <= #[trigger] b.exits[j] < b.code.len()
 }
@@ -3787,6 +3818,12 @@ pub(crate) closed spec fn widened(a: Gen, b: Gen) -> bool { entered(a, b) && a.s
 // Only the local bindings differ.
 pub(crate) closed spec fn renamed(a: Gen, b: Gen, locals: Seq<(String, usize)>) -> bool {
     b == (Gen { scope: Scope { locals: locals, ..a.scope }, ..a })
+}
+
+pub(super) proof fn renamed_fields(a:Gen,b:Gen,locals:Seq<(String,usize)>)
+    requires b==(Gen { scope:Scope {locals,..a.scope},..a }),
+    ensures renamed(a,b,locals),
+{
 }
 
 // Ending the locals from top on keeps the bindings the statement found.
@@ -3813,8 +3850,6 @@ impl Generator<'_> {
     pub(crate) fn captures_since(&self, first: usize) -> bool { false }
     pub(crate) fn captures_register(&self, first: usize, reg: usize) -> bool { false }
     // Line records do not change the trace.
-    pub(crate) fn enter_last_line(&mut self) -> (line: u32) ensures final(self)@ == old(self)@ { 0 }
-    pub(crate) fn leave_line(&mut self, line: u32) ensures final(self)@ == old(self)@ {}
     // Debug records take the names of the ending bindings, so only the
     // bindings below top keep theirs.
     pub(crate) fn end_locals(&mut self, top: usize)
@@ -3825,7 +3860,9 @@ impl Generator<'_> {
                 &&& #[trigger] final(self).locals@[i].1 == old(self).locals@[i].1
                 &&& old(self).locals@[i].1 < top ==> final(self).locals@[i] == old(self).locals@[i]
             },
-    {}
+    {
+        self.end_locals_encoded(top, |_:String| Vec::<u8>::new());
+    }
 
     // The flags of the prototype decide the C of a return.
     pub(crate) fn return_adjustment(&self) -> usize { 0 }
@@ -3834,10 +3871,6 @@ impl Generator<'_> {
     pub(crate) fn declare_labels(&mut self, body: &Block, repeat: bool) -> (out: Result<bool>)
         ensures final(self)@ == old(self)@, out.is_ok() ==> out.unwrap() == declares_label(body@),
     { failure("not modeled") }
-    pub(crate) fn current_line(&self) -> u32 { 0 }
-    pub(crate) fn statement_line(&mut self) -> (out: Result<()>) ensures final(self)@ == old(self)@ { Ok(()) }
-    pub(crate) fn end_statement_lines(&mut self, outer_line: u32) ensures final(self)@ == old(self)@ {}
-    pub(crate) fn fused_word(&mut self, pc: usize) ensures final(self)@ == old(self)@ {}
     // Assumed: gotos are patched only in the block that is closing.
     pub(crate) fn close_labels(&mut self, start: usize) -> (out: Result<()>)
         ensures

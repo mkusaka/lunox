@@ -1,6 +1,6 @@
 //! Jump threading preserves the replied-to lowering trace, not hook events.
 use super::*;
-use crate::branch::threading::{corresponding_exit,exit_in,has_exit,is_jump,same_jump_exits,threaded_successor,unchanged_non_jump};
+use crate::branch::threading::{after_edge,corresponding_exit,edge,exit_in,has_exit,is_jump,same_jump_exits,threaded_successor,unchanged_non_jump};
 
 verus! {
 
@@ -74,6 +74,75 @@ proof fn silent_world_prefix(l:Layout,code:Seq<u32>,s:Snapshot,at:int,n:nat)
         assert(world_step(l,s,code)==d);
         silent_world_prefix(l,code,d,at,(n-1) as nat);
     }
+}
+
+proof fn trace_entry_size(l:Layout,code:Seq<u32>,s:Snapshot,n:nat)
+    requires n>0, world_trace(l,s,code,n).is_some(),
+    ensures l.regs.len()<=s.0.len(), 0<=s.3<code.len(),
+{
+    if drained(l,s,code).is_some() {
+        reveal_with_fuel(drain_calls,2);
+        assert(open_step(l,s,code,None).is_some());
+    }
+}
+
+// Replay a finite reached non-JMP state with JMP counts erased. A test
+// can enter different JMP chains, so induction relates their exits.
+#[verifier::spinoff_prover]
+#[verifier::rlimit(25)]
+proof fn replay_to_visible(l:Layout,a:Seq<u32>,b:Seq<u32>,s:Snapshot,t:Snapshot,out:Snapshot,n:nat)
+    requires same_jump_exits(a,b), world_trace(l,s,a,n)==Some(out),
+        0<=out.3<a.len(), !is_jump(a,out.3), l.regs.len()<=out.0.len(),
+        (s.0,s.1,s.2)==(t.0,t.1,t.2),
+        forall |q:int| #[trigger] has_exit(a,s.3,q)==#[trigger] has_exit(b,t.3,q),
+    ensures reaches(l,b,t,out),
+    decreases n,
+{
+    if n>0 { trace_entry_size(l,a,s,n); }
+    let p=s.3;
+    if is_jump(a,p) {
+        assert(n>0 && edge(a,p));
+        let next=world_step(l,s,a);
+        assert(s.0.take(l.regs.len() as int)+s.0.skip(l.regs.len() as int) =~= s.0);
+        assert(next==(s.0,s.1,s.2,p+1+delta(a[p])));
+        assert forall |q:int| #[trigger] has_exit(a,next.3,q)==#[trigger] has_exit(b,t.3,q) by {
+            after_edge(a,p,q);
+        }
+        replay_to_visible(l,a,b,next,t,out,(n-1) as nat);
+    } else {
+        assert(exit_in(a,p,p,0));
+        assert(has_exit(a,p,p));
+        assert(has_exit(b,t.3,p));
+        let k=choose |k:nat| #[trigger] exit_in(b,t.3,p,k);
+        silent_world_prefix(l,b,t,p,k);
+        assert(reaches(l,b,t,s));
+        if n>0 {
+            let x=world_step(l,s,a);
+            let y=world_step(l,s,b);
+            assert forall |q:int| #[trigger] has_exit(a,x.3,q)==#[trigger] has_exit(b,y.3,q) by {
+                threaded_world_step(l,a,b,s,q);
+            }
+            threaded_world_step(l,a,b,s,out.3);
+            assert(world_enabled(l,s,a) && world_enabled(l,s,b));
+            assert(world_trace(l,y,b,0)==Some(y));
+            assert(world_trace(l,s,b,1)==Some(y));
+            replay_to_visible(l,a,b,x,y,out,(n-1) as nat);
+            assert(reaches(l,b,s,y));
+            join(l,b,s,y,out);
+            join(l,b,t,s,out);
+        }
+    }
+}
+
+pub(super) proof fn threaded_reaches(l:Layout,a:Seq<u32>,b:Seq<u32>,s:Snapshot,d:Snapshot)
+    requires same_jump_exits(a,b), reaches(l,a,s,d), 0<=d.3<a.len(), !is_jump(a,d.3), l.regs.len()<=d.0.len(),
+    ensures reaches(l,b,s,d),
+{
+    assert forall |q:int| #[trigger] has_exit(a,s.3,q)==#[trigger] has_exit(b,s.3,q) by {
+        corresponding_exit(a,b,s.3,q);
+    }
+    let steps=choose |n:nat| #[trigger] world_trace(l,s,a,n)==Some(d);
+    replay_to_visible(l,a,b,s,s,d,steps);
 }
 
 // Positions and their stores are observable at non-JMP dispatches, even

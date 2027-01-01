@@ -83,6 +83,44 @@ fn finalize_implicit_return(g:&mut Generator<'_>,adjustment:usize,flags:u8,
     Ok(())
 }
 
+// A normal source exit reaches the appended implicit return. Both final
+// rewrites preserve arrival there and its empty result before Closing.
+proof fn fallthrough_returns_empty(a:Gen,body:Gen,raw:Gen,st:Block,x:Ctx,c:Snapshot,
+    adjustment:int,special:Seq<u32>,finished:Seq<u32>) -> (d:Snapshot)
+    requires body.exits==a.exits, implicit_return(body,raw,adjustment), body.top<=x.l.regs.len(),
+        statement::runs(a,Gen { top:a.top,..body },statement::block_meaning(st,a.scope)),
+        statement::begins(a.code.len() as int,Gen { top:a.top,..body },x,raw.code,c),
+        capture::detached(&x.l,a.top),
+        statement::block_run(st,a.scope,x,store(a,x,c)).is_some(),
+        statement::block_run(st,a.scope,x,store(a,x,c)).unwrap().0 is Normal,
+        raw.code.len()==special.len(), forall |i:int| 0<=i<raw.code.len() ==>
+            crate::lowering::fixed::sequence::rewritten(raw.code[i],#[trigger] special[i]),
+        crate::branch::same_jump_exits(special,finished),
+    ensures
+        return_trace(x.l,finished,c,d,Seq::empty(),heap(x.l,d)), d.3==body.code.len(),
+        store(Gen { top:a.top,..body },x,d)==statement::block_run(st,a.scope,x,store(a,x,c)).unwrap().1,
+{
+    let clipped=Gen { top:a.top,..body };
+    let meaning=statement::block_meaning(st,a.scope);
+    statement::block_means(st,a.scope,x,store(a,x,c));
+    statement::begins_frame(a.code.len() as int,clipped,x,raw.code,c);
+    statement::unbroken_runs(a,clipped,meaning,x,raw.code,c);
+    let t=meaning(x,store(a,x,c)).unwrap().1;
+    let d=choose |d:Snapshot| #[trigger] statement::ended(clipped,x,raw.code,c,d,t);
+    statement::ended_at(clipped,x,raw.code,c,d,t);
+    assert(raw.code[d.3]==raw.code.last());
+    assert(crate::lowering::fixed::sequence::rewritten(raw.code[d.3],special[d.3]));
+    assert(tag(special[d.3])==70 || tag(special[d.3])==71);
+    super::exit_rewrite::rewritten_reaches(x.l,c,d,raw.code,special);
+    super::world_threading::threaded_reaches(x.l,special,finished,c,d);
+    crate::branch::threading::unchanged_non_jump(special,finished,d.3);
+    assert(return_at(x.l,d,finished,None)==Some((Seq::<Value>::empty(),heap(x.l,d)))) by {
+        assert(d.0.subrange(body.top,body.top) =~= Seq::<Value>::empty());
+    }
+    assert(open_run(x.l,d,finished,None,0)==Some((d,None)));
+    d
+}
+
 // When the executable layout supplies the selected child's descriptors,
 // the closure points at their live cells, not at copies of the values.
 proof fn installed_closure(a:Gen,b:Gen,dest:int,child:int,l:&Layout,cells:Seq<Value>,log:Seq<Entry>,id:usize)
