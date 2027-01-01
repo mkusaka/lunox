@@ -2995,6 +2995,95 @@ proof fn walk_agrees(b:Block,entry:Scope,base:int,repeat:bool,pc:int,g:Scope,x:C
     }
 }
 
+// The index in an edge certificate is a source index, not a machine PC.
+// Emission supplies the two PC projections; induction uses fuel so a target
+// is allowed to precede its source index.
+type WalkEntry = spec_fn(int,Scope,Store) -> Snapshot;
+type WalkExit = spec_fn(Scope,Outcome,Store) -> Snapshot;
+
+closed spec fn walk_edges(b:Block,entry:Scope,base:int,repeat:bool,x:Ctx,code:Seq<u32>,at:WalkEntry,out:WalkExit) -> bool {
+    forall |pc:int,g:Scope,s:Store| 0<=pc<b.len() && #[trigger] step_in(b@[pc],g,x,s,true).is_some() ==> ({
+        let from=at(pc,g,s);
+        let (h,o,t)=step_in(b@[pc],g,x,s,true).unwrap();
+        match o {
+            Outcome::Normal => reaches(x.l,code,from,at(pc+1,h,t)),
+            Outcome::Goto(name,live) => match label_index(b@,name) {
+                None => reaches(x.l,code,from,out(h,o,t)),
+                Some(i) => {
+                    let k=label_frontier(b@,i,repeat);
+                    let target=lexical_prefix(b@,k,entry,base);
+                    match leave_jump(base+goto_lowering::declared_slots(b@,k),live) {
+                        Some((Outcome::Normal,u)) => reaches(x.l,code,from,at(i+1,target,u)),
+                        Some((exit,u)) => reaches(x.l,code,from,out(target,exit,u)),
+                        None => true,
+                    }
+                },
+            },
+            _ => reaches(x.l,code,from,out(h,o,t)),
+        }
+    })
+}
+
+proof fn walk_first(b:Block,entry:Scope,base:int,repeat:bool,pc:int,g:Scope,x:Ctx,s:Store,n:nat)
+    requires pc!=b.len(), label_walk(b,entry,base,repeat,pc,g,x,s,n).is_some(),
+    ensures 0<=pc<b.len(), n>0, step_in(b@[pc],g,x,s,true).is_some(),
+{
+    reveal(label_walk);
+}
+
+proof fn walk_stops(b:Block,entry:Scope,base:int,repeat:bool,pc:int,g:Scope,x:Ctx,s:Store,n:nat,h:Scope,o:Outcome,t:Store)
+    requires 0<=pc<b.len(), n>0, step_in(b@[pc],g,x,s,true)==Some((h,o,t)),
+        !(o is Normal), o is Goto ==> label_index(b@,o->Goto_0).is_none(),
+    ensures label_walk(b,entry,base,repeat,pc,g,x,s,n)==Some((h,o,t)),
+{
+    reveal(label_walk);
+}
+
+#[verifier::spinoff_prover]
+proof fn walk_reaches(b:Block,entry:Scope,base:int,repeat:bool,pc:int,g:Scope,x:Ctx,s:Store,n:nat,
+    code:Seq<u32>,at:WalkEntry,out:WalkExit)
+    requires walk_edges(b,entry,base,repeat,x,code,at,out),
+        forall |h:Scope,t:Store| #[trigger] at(b.len() as int,h,t)==out(h,Outcome::Normal,t),
+        label_walk(b,entry,base,repeat,pc,g,x,s,n).is_some(),
+    ensures ({ let (h,o,t)=label_walk(b,entry,base,repeat,pc,g,x,s,n).unwrap();
+        reaches(x.l,code,at(pc,g,s),out(h,o,t)) }),
+    decreases n,
+{
+    hide(step_in);
+    let f=at(pc,g,s);
+    if pc==b.len() {
+        walk_end(b,entry,base,repeat,g,x,s,n);
+        stay(x.l,code,f);
+        assert(f==out(g,Outcome::Normal,s));
+    } else {
+        walk_first(b,entry,base,repeat,pc,g,x,s,n);
+        let (h,o,t)=step_in(b@[pc],g,x,s,true).unwrap();
+        if o is Normal {
+            walk_next(b,entry,base,repeat,pc,g,x,s,n,h,t);
+            let next=at(pc+1,h,t);
+            walk_reaches(b,entry,base,repeat,pc+1,h,x,t,(n-1) as nat,code,at,out);
+            let (z,y,u)=label_walk(b,entry,base,repeat,pc+1,h,x,t,(n-1) as nat).unwrap();
+            join(x.l,code,f,next,out(z,y,u));
+        } else if let Outcome::Goto(name,live)=o {
+            if let Some(i)=label_index(b@,name) {
+                walk_jump(b,entry,base,repeat,pc,g,x,s,n,h,name,live,t,i);
+                let k=label_frontier(b@,i,repeat);
+                let target=lexical_prefix(b@,k,entry,base);
+                if let Some((Outcome::Normal,u))=leave_jump(base+goto_lowering::declared_slots(b@,k),live) {
+                    let next=at(i+1,target,u);
+                    walk_reaches(b,entry,base,repeat,i+1,target,x,u,(n-1) as nat,code,at,out);
+                    let (z,y,v)=label_walk(b,entry,base,repeat,i+1,target,x,u,(n-1) as nat).unwrap();
+                    join(x.l,code,f,next,out(z,y,v));
+                }
+            } else {
+                walk_stops(b,entry,base,repeat,pc,g,x,s,n,h,o,t);
+            }
+        } else {
+            walk_stops(b,entry,base,repeat,pc,g,x,s,n,h,o,t);
+        }
+    }
+}
+
 #[verifier::opaque]
 pub(crate) closed spec fn block_steps(b:Block,g:Scope,x:Ctx,s:Store,repeat:bool) -> Step
     decreases b,1int,0nat,
@@ -3051,6 +3140,47 @@ proof fn ordinary_exit(b:Block,g:Scope,x:Ctx,s:Store,h:Scope,o:Outcome,t:Store)
 {
     reveal(block_run);
     reveal(run_block);
+}
+
+#[verifier::spinoff_prover]
+proof fn ordinary_has_steps(b:Block,g:Scope,x:Ctx,s:Store)
+    requires b@.len()>0, block_run(b,g,x,s).is_some(),
+    ensures !close_pending(s.log,s.locals.len() as int), block_steps(b,g,x,s,false).is_some(),
+{
+    reveal(block_run);
+    assert(run_block(b,g,x,s,true).is_some());
+    reveal(run_block);
+    if close_pending(s.log,s.locals.len() as int) || block_steps(b,g,x,s,false).is_none() {
+        assert(run_block(b,g,x,s,true).is_none());
+    }
+}
+
+// Local certificates compose to ordinary block_run, including a backwards
+// edge taken repeatedly. The epilogue certificate owns the final scope cut.
+#[verifier::spinoff_prover]
+proof fn walk_refines_block(b:Block,g:Scope,x:Ctx,s:Store,code:Seq<u32>,at:WalkEntry,out:WalkExit,
+    finish:spec_fn(Outcome,Store)->Snapshot)
+    requires b@.len()>0, block_run(b,g,x,s).is_some(), walk_edges(b,g,s.locals.len() as int,false,x,code,at,out),
+        forall |h:Scope,t:Store| #[trigger] at(b.len() as int,h,t)==out(h,Outcome::Normal,t),
+        forall |h:Scope,o:Outcome,t:Store| ({
+            let d=#[trigger] out(h,o,t);
+            let r=if o is Normal {leave_store(s.locals.len() as usize,t)} else {Some((o,clip(t,s.locals.len() as int)))};
+            r.is_some() ==> reaches(x.l,code,d,finish(r.unwrap().0,r.unwrap().1))
+        }),
+    ensures reaches(x.l,code,at(0,g,s),finish(block_run(b,g,x,s).unwrap().0,block_run(b,g,x,s).unwrap().1)),
+{
+    hide(step_in);
+    hide(walk_edges);
+    ordinary_has_steps(b,g,x,s);
+    let base=s.locals.len() as int;
+    reveal(block_steps);
+    let n=choose |n:nat| #[trigger] label_walk(b,g,base,false,0,g,x,s,n).is_some();
+    assert(label_walk(b,g,base,false,0,g,x,s,n)==block_steps(b,g,x,s,false));
+    walk_reaches(b,g,base,false,0,g,x,s,n,code,at,out);
+    let (h,o,t)=block_steps(b,g,x,s,false).unwrap();
+    ordinary_exit(b,g,x,s,h,o,t);
+    let (end,post)=block_run(b,g,x,s).unwrap();
+    join(x.l,code,at(0,g,s),out(h,o,t),finish(end,post));
 }
 
 proof fn walk_end(b:Block,entry:Scope,base:int,repeat:bool,g:Scope,x:Ctx,s:Store,fuel:nat)

@@ -400,6 +400,15 @@ proof fn resolved_goto_reaches_label(a:Gen,b:Gen,jump:Stmt,label:Stmt,level:int,
     assert(c.0.take(a.top).take(level) =~= c.0.take(level));
 }
 
+proof fn jump_at(l:Layout,code:Seq<u32>,d:Snapshot,at:int)
+    requires 0<=d.3<code.len(), 0<=at<code.len(), l.regs.len()<=d.0.len(),
+        tag(code[d.3])==56, d.3+1+delta(code[d.3])==at,
+    ensures reaches(l,code,d,(d.0,d.1,d.2,at)),
+{
+    assert(d.0.take(l.regs.len() as int)+d.0.skip(l.regs.len() as int) =~= d.0);
+    once(l,code,d);
+}
+
 // A close is an external boundary. Once Closing supplies its outgoing
 // state at the recorded site, the patched JMP must take that state to
 // the marked PC without another write, whether the close had effects or not.
@@ -409,8 +418,7 @@ proof fn transfer_after_closing(a:Seq<u32>,b:Seq<u32>,sites:Seq<usize>,site:int,
     ensures reaches(l,b,d,(d.0,d.1,d.2,at)),
 {
     assert(tag(b[site])==56 && site+1+delta(b[site])==at);
-    assert(d.0.take(l.regs.len() as int)+d.0.skip(l.regs.len() as int) =~= d.0);
-    once(l,b,d);
+    jump_at(l,b,d,at);
 }
 
 // The declaring label supplies the scope frontier. The source's named
@@ -480,10 +488,10 @@ proof fn reached_goto_close(a:Gen,b:Gen,name:Seq<char>,level:usize,pc:int,target
 // The following JMP only changes PC; it cannot reattach the held cells.
 #[verifier::spinoff_prover]
 proof fn goto_leaves_scope<R:crate::aliasing::Detach>(a:Gen,b:Gen,name:Seq<char>,level:usize,pc:int,target:int,
-    sites:Seq<usize>,original:Seq<u32>,code:Seq<u32>,x:Ctx,c:Snapshot,before:R,detached:R,held:Seq<int>) -> (d:Snapshot)
-    requires level<a.top, goto_words(a,b,level as int,pc), prefix(b.code,original),
-        patched_label(original,code,sites,target), 0<=target<code.len(), sites.contains(pc as usize),
-        forall |i:int| 0<=i<sites.len() ==> tag(#[trigger] original[sites[i] as int])==56,
+    code:Seq<u32>,x:Ctx,c:Snapshot,before:R,detached:R,held:Seq<int>) -> (d:Snapshot)
+    requires level<a.top, goto_words(a,b,level as int,pc),
+        0<=pc-1<pc<code.len(), 0<=target<code.len(),
+        word(code[pc-1],54,level as int,0,0,false), tag(code[pc])==56, pc+1+delta(code[pc])==target,
         c.3==a.code.len(), a.top<=x.l.regs.len()<=c.0.len(), goto_after_close(name,level,store(a,x,c)).is_some(),
         before.ids().len()==x.l.regs.len(), crate::aliasing::released(before,detached,level as int,before.ids().len() as int),
         forall |i:int| 0<=i<held.len() ==> before.heap().dom().contains(#[trigger] held[i]),
@@ -496,7 +504,6 @@ proof fn goto_leaves_scope<R:crate::aliasing::Detach>(a:Gen,b:Gen,name:Seq<char>
     }),
 {
     use super::statement::{ended_here, leave_store, scope_projection};
-    goto_close_word(a,b,level,pc,target,sites,original,code);
     let entry=Gen{top:level as int,..a};
     let after_close=Gen{code:b.code.take(pc),..entry};
     let live=store(a,x,c);
@@ -507,11 +514,94 @@ proof fn goto_leaves_scope<R:crate::aliasing::Detach>(a:Gen,b:Gen,name:Seq<char>
     assert(goto_after_close(name,level,live)==Some((if o is Normal {Outcome::Goto(name,s)} else {o},s)));
     if o is Raised { d } else {
         assert(d.3==pc);
-        transfer_after_closing(original,code,sites,pc,target,x.l,d);
+        jump_at(x.l,code,d,target);
         let f=(d.0,d.1,d.2,target);
         join(x.l,code,c,d,f);
         f
     }
+}
+
+proof fn scoped_goto_words(a:Gen,b:Gen,pc:usize,label:(String,kernels::Label),
+    all:Set<(String,kernels::Label)>,raw:Seq<u32>,code:Seq<u32>)
+    requires all.contains(label), label.1.jumps@.contains(pc), patched_scope(raw,code,all),
+        goto_words(a,b,label.1.level as int,pc as int), prefix(b.code,raw),
+        forall |p:(String,kernels::Label),k:usize| #[trigger] all.contains(p) && #[trigger] p.1.jumps@.contains(k) ==>
+            tag(raw[k as int])==56,
+    ensures pc<code.len(), tag(code[pc as int])==56, pc+1+delta(code[pc as int])==label.1.pc,
+        label.1.level<a.top ==> 0<=pc-1 && word(code[(pc-1) as int],54,label.1.level as int,0,0,false),
+{
+    if label.1.level<a.top {
+        let i=pc as int-1;
+        assert(raw[i]==b.code[i]);
+        if owns_site(all,i as usize) {
+            let p=choose |p:(String,kernels::Label)| #[trigger] all.contains(p) && p.1.jumps@.contains(i as usize);
+            assert(tag(raw[i])==56);
+        }
+        assert(code[i]==raw[i]);
+    }
+}
+
+// A reached source goto uses the whole scope patch, including unrelated
+// names. Only its own JMP and the immediately preceding CLOSE are read.
+#[verifier::spinoff_prover]
+proof fn source_goto_patched<R:crate::aliasing::Detach>(a:Gen,b:Gen,ast:Block,base:int,entry:Scope,repeat:bool,
+    at:int,to:int,fuel:nat,plan:Map<String,kernels::Label>,label:(String,kernels::Label),i:int,
+    all:Set<(String,kernels::Label)>,raw:Seq<u32>,code:Seq<u32>,start:usize,x:Ctx,c:Snapshot,before:R,detached:R,held:Seq<int>) -> (d:Snapshot)
+    requires label_plan(plan,ast@,repeat,base), label_index(ast@,label.0@)==Some(to),
+        0<=at<ast.len(), ast@[at] is Goto, ast@[at]->Goto_0@==label.0@, fuel>0,
+        all.contains(label), scope_sites(all,raw,start), patched_scope(raw,code,all), label.1.pc<code.len(),
+        0<=i<label.1.jumps.len(), label.1.origins@[i].top==a.top,
+        label.1.level==plan[ast@[to]->Label_0].level, goto_words(a,b,label.1.level as int,label.1.jumps@[i] as int),
+        prefix(b.code,raw), forall |p:(String,kernels::Label),k:usize| #[trigger] all.contains(p) && #[trigger] p.1.jumps@.contains(k) ==>
+            tag(raw[k as int])==56,
+        c.3==a.code.len(), a.top<=x.l.regs.len()<=c.0.len(), leave_jump(label.1.level as int,store(a,x,c)).is_some(),
+        before.ids().len()==x.l.regs.len(),
+        if label.1.level<a.top {crate::aliasing::released(before,detached,label.1.level as int,before.ids().len() as int)}
+            else {detached==before},
+        forall |j:int| 0<=j<held.len() ==> before.heap().dom().contains(#[trigger] held[j]),
+    ensures ({
+        let (o,s)=leave_jump(label.1.level as int,store(a,x,c)).unwrap();
+        let k=label_frontier(ast@,to,repeat);
+        let h=super::statement::lexical_prefix(ast@,k,entry,base);
+        &&& reaches(x.l,code,c,d) && d.3==if o is Raised {-1int} else {label.1.pc as int}
+        &&& (d.0.take(label.1.level as int),heap(x.l,d),super::statement::held_cells(detached,held))
+            ==(s.locals,store_heap(s),super::statement::held_cells(before,held))
+        &&& super::statement::label_walk(ast,entry,base,repeat,at,a.scope,x,store(a,x,c),fuel)==
+            if o is Normal {super::statement::label_walk(ast,entry,base,repeat,to+1,h,x,s,(fuel-1) as nat)}
+            else {Some((h,o,s))}
+    }),
+{
+    let pc=label.1.jumps@[i];
+    let level=label.1.level;
+    let target=label.1.pc as int;
+    let s=store(a,x,c);
+    assert(label.1.jumps@.contains(pc));
+    scoped_goto_words(a,b,pc,label,all,raw,code);
+    planned_target(plan,ast@,repeat,base,label.0@);
+    super::statement::source_goto(ast,entry,base,repeat,at,a.scope,x,s,fuel,label.0@,to);
+    super::statement::leave_jump_view(level,s);
+    if level<a.top {
+        goto_leaves_scope(a,b,label.0@,level,pc as int,target,code,x,c,before,detached,held)
+    } else {
+        assert(c.3==pc && s.locals.len()==level);
+        jump_at(x.l,code,c,target);
+        (c.0,c.1,c.2,target)
+    }
+}
+
+// A same-name mark is an entry point, not an executable word.
+proof fn source_label_entry(a:Gen,ast:Block,entry:Scope,base:int,repeat:bool,i:int,fuel:nat,
+    label:(String,kernels::Label),x:Ctx,code:Seq<u32>,c:Snapshot)
+    requires 0<=i<ast.len(), ast@[i] is Label, ast@[i]->Label_0==label.0, fuel>0,
+        label.1.marked@==Some(label.1.pc), c.3==label.1.pc,
+    ensures reaches(x.l,code,c,c), ({
+        let s=store(a,x,c);
+        super::statement::label_walk(ast,entry,base,repeat,i,a.scope,x,s,fuel)==
+            super::statement::label_walk(ast,entry,base,repeat,i+1,a.scope,x,s,(fuel-1) as nat)
+    }),
+{
+    super::statement::source_label(ast,entry,base,repeat,i,a.scope,x,store(a,x,c),fuel);
+    stay(x.l,code,c);
 }
 
 // Recording the goto under its resolved name supplies the patch site;
