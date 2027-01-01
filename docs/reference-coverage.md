@@ -99,7 +99,7 @@ union of the baseline and the separately profiled fixture comparisons.
 | `ltm.c` | 161/162 → 162/162 | 89/97 → 97/97 | None in this graph | None |
 | `ldebug.c` | 372/417 → 411/417 | 244/296 → 290/296 | Allocation failure and yielding C hooks | Tail name fixed; two lowering diagnostics reported |
 | `lvm.c` | 860/916 → 907/916 | 735/1011 → 992/1011 | C comparison API, allocation/size limits and opcode invariants | Operand attribution after index redirects fixed |
-| `ldo.c` | 428/459 → 437/459 | 170/210 → 186/210 | C callbacks, allocator failures and stack reserve | Two stack-limit reproductions reported |
+| `ldo.c` | 428/459 → 438/459 | 170/210 → 187/210 | C callbacks, allocator failures and stack reserve | Stack-limit reproductions reported |
 | `lgc.c` | 704/719 → 707/719 | 447/512 → 472/512 | C API, emergency collection and marking invariants | Native closure debug metadata reported |
 | `lstring.c` | 146/161 → 151/161 | 71/88 → 74/88 | Allocation failure, size limits, C userdata and fixed headers | None |
 | `lzio.c` | 28/35 → 28/35 | 12/16 → 12/16 | C-only fixed buffer cursor | None |
@@ -300,14 +300,15 @@ that disables hooks in `ldebug-coverage.lua`. Remaining counters:
   call-info reservation or stack reallocation.
 - 126, 131–144, 151: panic or base-level throw without a protected entry;
   script execution and script-created coroutines have a protected entry.
-- 368–369, 424: stack-limit gates. A second raising growth inside the
-  message handler diverges (see [porting.md](porting.md)). The `stackinuse`
-  calculation adds one to the last live address, so the remaining shrink
-  guard needs a live top at `MAXSTACK` or in the overflow reserve.
-- 763: this `checkstackp` runs only when `getCcalls(L) >= LUAI_MAXCCALLS`,
-  and it grows only if `top >= stack_last` at that entry. This combined
-  C-depth/value-stack limit is not the ordinary `__call` growth reached
-  at 700 and 743. Lunox's independent stack accounting is reported above.
+- 424: a message handler can run GC with live values still in Lua's
+  overflow reserve. The reference reaches the no-shrink branch; Lunox
+  rejects the expanded arguments before the collection. The fixture
+  instead compares raising growth beyond the reserve at 368–369.
+- 763: this `checkstackp` runs only when `getCcalls(L) >= LUAI_MAXCCALLS`
+  and grows only if `top >= stack_last` at that entry. The wide-frame
+  reproduction in [porting.md](porting.md) hits arc 0 on the reference;
+  Lunox hits its C-call cap first. Neither failing comparison was added
+  to the passing union.
 - 841–843, 927–933, 936–938, 980, 1023, 1029–1035: native closers
   yielding on return, yielding C hooks, `lua_yieldk` with a continuation,
   or `lua_resume` with null `from`. Lua's `coroutine.resume` passes its
@@ -454,7 +455,7 @@ that line. Ranges in the line column include only unhit executable lines.
 | `ltm.c` | — | — |
 | `ldebug.c` | `953–954,972–975` | `862[0] 917[0] 952[0] 971[0] 972[0,1]` |
 | `lvm.c` | `526,577–580,712–713,1970,1972` | `525[0] 578[0,1,2,3] 700[2] 711[0] 853[0,2,3] 1451[11] 1455[11] 1459[11] 1464[11] 1468[7] 1472[7] 1477[11] 1972[0,1]` |
-| `ldo.c` | `114,131–137,140,142,144,343–345,369,843,931–933,938,1030,1035` | `113[0] 126[1] 135[0,1] 140[0,1] 151[1] 231[2] 233[2] 342[0] 344[0,1] 368[0] 424[1] 763[0] 841[0] 927[0] 936[0] 980[1] 1023[1] 1029[0] 1136[0] 1139[0] 1142[1]` |
+| `ldo.c` | `114,131–137,140,142,144,343–345,843,931–933,938,1030,1035` | `113[0] 126[1] 135[0,1] 140[0,1] 151[1] 231[2] 233[2] 342[0] 344[0,1] 424[1] 763[0] 841[0] 927[0] 936[0] 980[1] 1023[1] 1029[0] 1136[0] 1139[0] 1142[1]` |
 | `lgc.c` | `157,170,173,631,633–637,733,1694,1699` | `115[8] 132[0] 164[5,6] 258[1] 341[4] 358[1] 443[1] 444[1,3] 520[1] 610[4] 633[0,1,2,3] 634[0,1] 635[0,1,2,3] 674[1] 700[1] 709[1] 731[1,6] 838[9] 863[0] 936[1] 1070[3] 1296[3] 1553[1,2] 1622[8] 1670[3] 1697[6,7] 1749[2] 1790[3]` |
 | `lstring.c` | `103–104,202–204,255,291,298,328–329` | `102[0] 103[0,1] 201[0] 203[0,1] 206[1] 254[0] 290[0,2] 292[0] 297[0] 313[0] 327[0]` |
 | `lzio.c` | `79,81,83,85–88` | `81[0,1] 83[0,1]` |
