@@ -13,8 +13,8 @@ use crate::kernels::constructor::list_key;
 use crate::kernels::continuation::error_argument;
 use crate::kernels::detach_listed::detach_listed;
 use crate::kernels::dispatch::{
-    call, close_call, concat_step, execute, retry_arithmetic, return_values, set_list, vararg,
-    vararg_prep,
+    call, close_call, concat_step, dispatch_word, execute, retry_arithmetic, return_values,
+    set_list, vararg, vararg_prep,
 };
 use crate::kernels::fallback::arithmetic_operands;
 use crate::kernels::fetch::fetch_word;
@@ -1630,26 +1630,7 @@ impl Lua {
                 // The returned values begin at A, not at maxstacksize.
                 locals.registers(&f, r.pc - 1, &r.regs, extra, a);
             }
-            match name {
-                Opcode::Setlist => set_list(self, r, ins)?,
-                Opcode::Call | Opcode::Tailcall => {
-                    if let Some(step) = call(self, r, name, a, b, c)? {
-                        return Ok(step);
-                    }
-                }
-                Opcode::Return => {
-                    if let Some(step) = return_values(self, r, a, b)? {
-                        return Ok(step);
-                    }
-                }
-                Opcode::Varargprep => vararg_prep(self, r)?,
-                Opcode::Vararg => vararg(self, r, ins)?,
-                _ => {
-                    if let Some(step) = execute(self, r, name, ins)? {
-                        return Ok(step);
-                    }
-                }
-            }
+            dispatch_word!(self, r, name, ins, (a, b, c), step => return Ok(step));
         }
     }
 }
