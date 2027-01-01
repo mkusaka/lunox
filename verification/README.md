@@ -3421,9 +3421,17 @@ composition then rejoins native frames recorded innermost first and proves
 that publication and resume preserve the resulting stack in order and
 deliver the supplied resume arguments. The second composition proves that
 reset of a failed run takes the rejoined frames in order with the published
-error, or without that error on shutdown. Root activation, guard accounting,
-and execution of the selected action in the VM dispatch loop remain outside
-these proofs.
+error, or without that error on shutdown. Root activation and execution of
+the selected action in the VM dispatch loop remain outside these proofs.
+
+`nested_resume_guards` uses the runtime's `enter_resume_guards` to
+establish the guard count of each resumed stack. Entry saves the caller's
+optional count and installs the exact number of protected activations,
+including zero when the stack has none. Given arbitrary changes to both
+active counts during dispatch, the two restoration stores restore the
+most recent caller's count first and then the original count. The stores
+project the assignment in `leave_resume`. Guard updates during a dispatch
+are outside this composition.
 
 ### Register steps and close lists
 

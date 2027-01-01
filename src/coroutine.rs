@@ -13,8 +13,8 @@ use crate::kernels::protected::{charged_depth, normal_close_depth, resume_closer
 use crate::kernels::reachability::{ThreadPart, scan_thread};
 use crate::kernels::transitions::{
     Failure, Follow, State, Unwound, begin_close, begin_resume, catching_boundary, enter_pairs,
-    enter_protected, exchange, follow, forget_pairs, leave_boundary, leave_frame, park_activation,
-    protected_count, publish, rejoin_unwound, unwind_step,
+    enter_protected, enter_resume_guards, exchange, follow, forget_pairs, leave_boundary,
+    leave_frame, park_activation, protected_count, publish, rejoin_unwound, unwind_step,
 };
 
 pub(crate) enum Activation {
@@ -2192,7 +2192,7 @@ impl Lua {
         // interrupted instruction without consuming any values as results.
         let hook = matches!(stack.last(), Some(Activation::Lua(frame)) if frame.paused_hook())
             || matches!(stack.last(),Some(Activation::Api(frame)) if frame.direct);
-        let guards = self.debug_state.guards.replace(protected_count(&stack));
+        let guards = enter_resume_guards(&mut self.debug_state.guards, &stack);
         let start = if let ByteExit::Return(values) = &mut action
             && !hook
         {

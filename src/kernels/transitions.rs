@@ -294,6 +294,20 @@ pub(crate) fn protected_count(stack: &[Activation]) -> usize {
     count
 }
 
+// Resume starts a new guard scope, even if the caller tracks no guards.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out == *old(active), *final(active) == Some(guards(acts(stack@)) as usize),
+))]
+pub(crate) fn enter_resume_guards(
+    active: &mut Option<usize>,
+    stack: &[Activation],
+) -> Option<usize> {
+    let outer = *active;
+    *active = Some(protected_count(stack));
+    outer
+}
+
 // A pairs call parks its operands. Only a __pairs method takes a native level.
 #[inline]
 #[cfg_attr(verus_keep_ghost, verus_spec(

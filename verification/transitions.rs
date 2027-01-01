@@ -318,6 +318,27 @@ fn yield_and_resume(stack: Stack, values: Values, args: Values, Ghost(m): Ghost<
     out.unwrap()
 }
 
+// Nested resume saves each caller's guard count independently.
+fn nested_resume_guards(
+    active: &mut Option<usize>,
+    outer_stack: &[Activation],
+    inner_stack: &[Activation],
+    outer_after_dispatch: Option<usize>,
+    inner_after_dispatch: Option<usize>,
+)
+    ensures *final(active) == *old(active),
+{
+    let caller_guards = enter_resume_guards(active, outer_stack);
+    assert(*active == Some(guards(acts(outer_stack@)) as usize));
+    *active = outer_after_dispatch;
+    let outer_guards = enter_resume_guards(active, inner_stack);
+    assert(*active == Some(guards(acts(inner_stack@)) as usize));
+    *active = inner_after_dispatch;
+    *active = outer_guards;
+    assert(*active == outer_after_dispatch);
+    *active = caller_guards;
+}
+
 // The production stack operations used on the yield path preserve the
 // continuation below its peer callee, then restore innermost-first records.
 fn parked_api_resume(
