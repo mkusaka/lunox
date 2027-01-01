@@ -4,9 +4,17 @@ use super::float_literals::{may_fold_float,foldable_float};
 
 #[path = "../../src/kernels/folding.rs"]
 mod kernels;
-pub(super) use kernels::folded_number;
 
 verus! {
+// The parser and emitter call this same fold walk, with the two native
+// adapters pinned by check_proof_bodies.py. Only those leaves are abstract.
+pub(super) fn folded_number(expr: &Expr) -> (out: Option<Constant>)
+    ensures out.is_some() ==> folds_to(*expr,out.unwrap()) && !(bare(*expr) is Var)
+        && unfolded_number(*expr)==Some(number_constant(out.unwrap())),
+{
+    kernels::fold_number(expr, &fold_native_unary, &fold_native_binary)
+}
+
 // Numbers premise: abstract just the native calls in src/compiler.rs.
 #[verifier::external]
 fn fold_native_unary(_: &'static str, _: Constant) -> Option<Constant> { unimplemented!() }
