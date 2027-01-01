@@ -2542,11 +2542,14 @@ Only the frame's locals are unchanged by evaluation; the heap, table log
 and allocation id are passed to the next expression.
 
 For both binary `..` and the `Concat` list, the shared lowerer computes
-parts left to right, then one CONCAT leaves their joined bytes in the
-first register. Its execution theorem uses the register model: the parts
-must be strings, and its immutable pool must have a canonical entry for
-each concatenated suffix. This does not cover number coercion, allocation
-or `__concat`.
+parts left to right, then one CONCAT reduces the register window from
+the right. `execute_concat` composes the primitive string batch and the
+world model: each `__concat` receives the unreversed operands and its
+first result and heap feed the next pair. Integer coercion checks the
+answer against signed base-ten digits and an unchanged heap. Pure string
+suffixes and coerced results need their canonical entries in the model's
+immutable pool. This states lowering and model execution, not runtime
+allocation, the standard formatter, float conversion or hook execution.
 
 The helper methods of `Generator` that append words, patch jumps, grow the
 frame, intern literals, resolve names and move a pending result are the
