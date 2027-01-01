@@ -64,7 +64,7 @@ pub(crate) enum Failure {
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub(crate) enum Follow<E> {
     // The thread suspends and keeps the frame.
-    Park,
+    Park(Values),
     // The error goes to the nearest boundary.
     Raise(E),
     // A running frame must not still own the previous call's charge.
@@ -72,7 +72,7 @@ pub(crate) enum Follow<E> {
     // A metamethod or iterator call has no native level left. The frame
     // takes no charge and the run loop raises.
     Overflow(&'static str),
-    Enter(Value, Values, CallName),
+    Enter(ByteExit, CallName),
     // The frame leaves and runs its remaining close methods.
     Leave(ByteExit),
 }
@@ -90,15 +90,15 @@ pub(crate) enum Follow<E> {
                 out == Follow::<E>::Overflow(native_call_error_at(*old(depth) as int + pending as int + 1).unwrap())
                     && *final(depth) == *old(depth) && *final(charged) == *old(charged)
             } else {
-                &&& out == Follow::<E>::Enter(target, args, name)
+                &&& out == Follow::<E>::Enter(ByteExit::TailCall(target, args), name)
                 &&& *final(depth) == *old(depth) + if name.is_some() { 1int } else { 0int }
                 &&& *final(charged) == (*old(charged) || name.is_some())
             },
-        _ => *final(depth) == *old(depth) && *final(charged) == *old(charged) && out == match step {
-            Ok(Step::HookYield) => Follow::<E>::Park,
-            Ok(Step::End(exit)) => Follow::Leave(exit),
-            Err(error) => Follow::Raise(error),
-            Ok(Step::Call(..)) => arbitrary(),
+        _ => *final(depth) == *old(depth) && *final(charged) == *old(charged) && match step {
+            Ok(Step::HookYield) => out matches Follow::Park(values) && values@.len() == 0,
+            Ok(Step::End(exit)) => out == Follow::Leave(exit),
+            Err(error) => out == Follow::Raise(error),
+            Ok(Step::Call(..)) => false,
         },
     },
 ))]
@@ -109,7 +109,7 @@ pub(crate) fn follow<E>(
     charged: &mut bool,
 ) -> Follow<E> {
     match step {
-        Ok(Step::HookYield) => Follow::Park,
+        Ok(Step::HookYield) => Follow::Park(Vec::new()),
         Ok(Step::Call(target, args, name)) => {
             if name.is_some() {
                 if *charged {
@@ -120,7 +120,7 @@ pub(crate) fn follow<E>(
                 }
                 charge_call(depth, charged);
             }
-            Follow::Enter(target, args, name)
+            Follow::Enter(ByteExit::TailCall(target, args), name)
         }
         Ok(Step::End(exit)) => Follow::Leave(exit),
         Err(error) => Follow::Raise(error),

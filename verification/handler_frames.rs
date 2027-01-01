@@ -1403,9 +1403,9 @@ verus! {
 //     self.sync_dispatches,
 //     &mut frame.native_dispatch,
 // ) {
-//     Follow::Park => return Ok(Stop::Yield(vec![])),
-//     Follow::Raise(error) => return Err(error),
-//     Follow::InvalidCharge => return Err("native charge already held".into()),
+// END heap_marker_named_step
+
+// BEGIN heap_overflow_diagnostic
 //     Follow::Overflow(error) => {
 //         if error != "C stack overflow" {
 //             return Err(error.into());
@@ -1423,11 +1423,7 @@ verus! {
 //         }
 //         return Err(self.operand_error(site, error.into(), None));
 //     }
-//     Follow::Enter(target, args, call_name) => {
-//         name = call_name;
-//         ByteExit::TailCall(target, args)
-//     }
-// END heap_marker_named_step
+// END heap_overflow_diagnostic
 
 // BEGIN heap_marker_repay_recovery
 // if coroutine_resume {

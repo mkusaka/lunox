@@ -1780,7 +1780,7 @@ impl Lua {
                 self.sync_dispatches,
                 &mut frame.native_dispatch,
             ) {
-                Follow::Park => return Ok(Stop::Yield(vec![])),
+                Follow::Park(values) => return Ok(Stop::Yield(values)),
                 Follow::Raise(error) => return Err(error),
                 Follow::InvalidCharge => return Err("native charge already held".into()),
                 Follow::Overflow(error) => {
@@ -1800,9 +1800,9 @@ impl Lua {
                     }
                     return Err(self.operand_error(site, error.into(), None));
                 }
-                Follow::Enter(target, args, call_name) => {
+                Follow::Enter(action, call_name) => {
                     name = call_name;
-                    ByteExit::TailCall(target, args)
+                    action
                 }
                 Follow::Leave(mut exit) => {
                     let Some(Activation::Lua(frame)) = pop_frame(stack) else {

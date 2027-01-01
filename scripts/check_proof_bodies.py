@@ -7518,6 +7518,7 @@ def check_handler_frames():
         ("coroutine", "heap_marker_fresh_spare"),
         ("coroutine", "heap_marker_accept"),
         ("coroutine", "heap_marker_named_step"),
+        ("coroutine", "heap_overflow_diagnostic"),
         ("coroutine", "heap_marker_repay_recovery"),
         ("coroutine", "heap_marker_sync_floor"),
         ("coroutine", "heap_hook_entry_guard"),
