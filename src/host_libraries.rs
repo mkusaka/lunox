@@ -457,18 +457,31 @@ impl Lua {
         let field = Key::literal(b"_PRELOAD");
         let old = self.get(self.registry, field.value());
         let plain = self.raw_metatable(&registry).is_none();
+        let slow_insert =
+            plain && old == Nil && !self.tables[self.registry].fast_vacancy(&field, false);
         let opened = self.module_registry(b"_PRELOAD");
         let windows = &mut self.peer.as_mut().unwrap().windows;
         if let (true, Ok(table)) = (plain, &opened) {
             // luaL_getsubtable leaves its result at the current top, and
-            // when creating a table it also pushes a copy. A missing key
-            // can use additional scratch slots if the registry must grow.
+            // when creating a table it also pushes a copy. A slow
+            // insertion pushes the field and anchors the target table.
             if old == Nil {
                 windows.discard_api(thread, frame);
             }
             let table = Table(*table);
-            let count = if matches!(old, Table(_)) { 1 } else { 2 };
-            windows.save_api(thread, frame, top, &[table.clone(), table][..count]);
+            let count = if slow_insert {
+                4
+            } else if matches!(old, Table(_)) {
+                1
+            } else {
+                2
+            };
+            windows.save_api(
+                thread,
+                frame,
+                top,
+                &[table.clone(), table, field.value(), registry][..count],
+            );
         } else {
             windows.discard_api(thread, frame);
         }
