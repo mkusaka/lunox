@@ -22,7 +22,7 @@ pub(crate) fn invoke(mut cells:Vec<Value>,up:Vec<usize>,arg:Value,write:u32,read
     cells.push(Value::Nil);
     let l = Layout {
         strings:Vec::new(),descriptors:Vec::new(),bodies:Vec::new(),arity:Vec::new(),
-        budget:Vec::new(),hidden:false,fixed:1,args:Vec::new(),n_token:0,regs,up,
+        budget:Vec::new(),hidden:false,fixed:1,args:Vec::new(),spill:0,n_token:0,regs,up,
         constants:Vec::new(),
     };
     let mut s = State {next:0,cells,log:Vec::new()};

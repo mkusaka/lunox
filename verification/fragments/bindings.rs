@@ -21,6 +21,7 @@ struct Layout {
     hidden:bool,
     fixed:usize,
     args:Vec<Value>,
+    spill:usize,
     n_token:u64,
     regs:Vec<usize>,
     up:Vec<usize>,

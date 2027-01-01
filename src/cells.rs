@@ -16,6 +16,8 @@ pub(crate) trait Cells {
     fn push(&mut self, value: Value);
     /// Drop cells from the end, or append nil cells.
     fn resize(&mut self, len: usize);
+    #[cfg(feature = "c-host")]
+    fn truncate(&mut self, end: usize);
 }
 
 /// Picks from a suffix of an argument list of len values, or None when the
@@ -70,5 +72,11 @@ impl Cells for Rc<Vec<Slot>> {
 
     fn resize(&mut self, len: usize) {
         Rc::make_mut(self).resize_with(len, || Rc::new(RefCell::new(Value::Nil)));
+    }
+
+    #[cfg(feature = "c-host")]
+    #[inline]
+    fn truncate(&mut self, end: usize) {
+        Rc::make_mut(self).truncate(end);
     }
 }

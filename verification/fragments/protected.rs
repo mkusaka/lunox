@@ -40,6 +40,7 @@ pub(crate) enum Activation {
     Closing(Value,String),
 }
 type Stack=Vec<Activation>;
+type ProtectedHandler=Value;
 pub(crate) enum ByteExit { TailCall(Value,Vec<Value>) }
 
 pub(crate) open spec fn boundary(stack:Seq<Activation>,n:nat) -> Option<(usize,Option<usize>)>
@@ -986,21 +987,16 @@ pub(crate) open spec fn depth(stack:Seq<Activation>,n:nat) -> nat
     }
 }
 
-    fn recovery_handler(frame: &Activation, resumed: bool) -> (out: Option<Value>)
+    fn held_handler(frame: &Activation, resumed: bool) -> (out: Option<Value>)
         ensures out == match *frame {
             Activation::Protected(handler,_) if !resumed => handler,
             _ => None,
         },
     {
-        // START RUST
-        if resumed {
-            return None;
+        match recovery_handler(frame, resumed) {
+            Some(handler) => Some(*handler),
+            None => None,
         }
-        match frame {
-            Activation::Protected(handler, _) => handler.clone(),
-            _ => None,
-        }
-        // END RUST
     }
 
 pub(crate) open spec fn target(method:Option<Value>) -> Value {
@@ -1107,7 +1103,7 @@ fn unwind(prefix:&mut Stack,closers:&mut CloseStack,handler:Option<Value>,base:O
     let marker=Activation::Protected(handler,base);
     let index=prefix.len();
     prefix.push(marker);
-    let mut current=chosen_exec(initial,recovery_handler(&prefix[index],false));
+    let mut current=chosen_exec(initial,held_handler(&prefix[index],false));
     let mut calls=Vec::new();
     let ghost items=closers.values@;
     while calls.len()<reports.len()
@@ -1145,7 +1141,7 @@ fn unwind(prefix:&mut Stack,closers:&mut CloseStack,handler:Option<Value>,base:O
         }
         let (at,_)=protected_boundary(prefix)?;
         assert(at==index);
-        let apply=recovery_handler(&prefix[at],resumed);
+        let apply=held_handler(&prefix[at],resumed);
         current=match report.replacement {
             None => pending?,
             Some(error) => chosen_exec(error,apply),
@@ -1240,7 +1236,7 @@ fn nested_calls(stack:&mut Stack,pauses:&mut Vec<Pause>,pending:&mut Option<Valu
         None=>Some(resume_closer(stack,pending,&mut resumed)?),
     };
     assert(stack@==mark);
-    let handler=recovery_handler(&stack[at],resumed);
+    let handler=held_handler(&stack[at],resumed);
     stack.pop();
     let error=(*pending)?;
     let ghost before=trace@;

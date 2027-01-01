@@ -510,7 +510,52 @@ print(xpcall(f, f))
 Lua prints `false` and `stack:1: stack overflow`; Lunox prints `false`
 and `error in error handling`. Stopping automatic collection keeps the
 reference overflow reserve from being shrunk while the handler runs.
-The heap dispatcher accounts for the handler's stack differently.
+The heap dispatcher accounts for the handler's stack differently. The
+reference can also collect while those reserve slots are live. With the
+same `f` and automatic collection stopped, run:
+
+```lua
+local handler = assert(load([[
+    local visit = ...
+    return function(...a) a.n = 1000001; return visit(...) end
+]], "=handler"))(function(...args)
+    collectgarbage("collect")
+    return args.n
+end)
+print(xpcall(f, handler))
+```
+
+Lua prints `false, 1000001` and hits the no-shrink branch at `ldo.c:424`.
+Lunox prints `false, error in error handling` before the explicit collection.
+
+A near-full value stack can also overflow while entering a metamethod
+at the C-call limit. On the pinned amd64 reference this hits the growth
+branch at `ldo.c:763`; Lunox reaches its C-call limit first. The unused
+locals keep the frame wide without affecting how many slots the guest
+actually uses at the recursive call:
+
+```lua
+local source = [[collectgarbage("stop")
+local meta = setmetatable({}, {__add = function() return 42 end})
+local reached, failure = 0, nil
+local function dive()
+    reached = reached + 1
+    if reached < 0 then local PADDING end
+    if reached == 197 then return meta + 1 end
+    local ok, why = pcall(dive)
+    if not ok and not failure then failure = why end
+end
+local co = coroutine.create(function(...args) dive(); return args.n end)
+print(coroutine.resume(co, table.unpack({}, 1, 999345)))
+print(reached, failure)]]
+local names = {}
+for i = 1, 60 do names[i] = "p" .. i end
+assert(load((source:gsub("PADDING", table.concat(names, ","))), "=depth"))()
+```
+
+Both print `true, 999345` first; Lua then prints `197, depth:7: stack overflow`
+and Lunox prints `197, depth:7: C stack overflow`.
+
 `local ok,x = pcall(string.byte, ('x'):rep(1000000), 1, -1); print(ok,x)`
 prints `false, stack overflow (string slice too long)` in Lua and
 `true, 120` in Lunox: the result vector does not use Lua's shared stack

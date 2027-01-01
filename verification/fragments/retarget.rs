@@ -143,11 +143,51 @@ proof fn retargets_mixed_result(a:Gen,b:Gen,start:int,at:int,from:int,to:int,l:&
     if tag(w)==81 {
         assert(at>0);
         assert(a.code[0]==b.code[0]);
-        bind::variadic::retargets_index(l,s.0,w,v);
+        bind::variadic::retargets_index(l,s.0,s.1,w,v);
     } else {
         assert(a.code[at+1]==b.code[at+1]);
         bind::numeric::retargets(l,s.0,w,v);
     }
+}
+
+// Reply operands and the resumed heap are unchanged by rewriting only A.
+proof fn retargets_math_reply(a:Gen,b:Gen,start:int,at:int,from:int,to:int,l:Layout,s:Snapshot)
+    requires 0<=start, retargeted(a,b,start,from,to), pending_at(a,start,from,at),
+        s.3==at, math_answer(l,s,a.code).is_some(), 0<=to<l.regs.len(),
+    ensures math_answer(l,s,a.code)==math_answer(l,s,b.code),
+        math_answered(l,s,b.code)==({
+            let old=math_answered(l,s,a.code);
+            (s.0.take(l.regs.len() as int).update(to,old.0[from])+old.0.skip(l.regs.len() as int),old.1,old.2,old.3)
+        }),
+{
+    selected_word(a,b,start,at,from,to);
+    if at+1<a.code.len() { assert(a.code[at+1]==b.code[at+1]); }
+    let n=l.regs.len() as int;
+    let (vs,h)=math_answer(l,s,a.code).unwrap();
+    let r=s.0.take(n).update(from,first_result(vs))+h.outside;
+    assert(r[from]==first_result(vs));
+    assert(r.skip(n) =~= h.outside);
+}
+
+proof fn retargets_index_reply(a:Gen,b:Gen,start:int,at:int,from:int,to:int,l:Layout,s:Snapshot)
+    requires 0<=start, retargeted(a,b,start,from,to), pending_at(a,start,from,at),
+        s.3==at, 11<=tag(a.code[at])<=14, indexed_answer(l,s,a.code).is_some(),
+        0<=to<l.regs.len(), forall |i:int| 0<=i<l.regs.len() ==> #[trigger] l.regs@[i]==i,
+    ensures indexed_answer(l,s,b.code)==Some(({
+            let old=indexed_answer(l,s,a.code).unwrap();
+            let n=l.regs.len() as int;
+            s.0.take(n).update(to,old.0[from])+old.0.skip(n)
+        },indexed_answer(l,s,a.code).unwrap().1,indexed_answer(l,s,a.code).unwrap().2,at+1)),
+{
+    selected_word(a,b,start,at,from,to);
+    let w=a.code[at];
+    let v=b.code[at];
+    let act=bind::decode_spec(w);
+    assert(act is Load && !act->Load_3);
+    assert(bind::decode_spec(v)==bind::Action::Load(to as usize,act->Load_1,act->Load_2,false));
+    let old=indexed_answer(l,s,a.code).unwrap();
+    let n=l.regs.len() as int;
+    assert(old.0.take(n) =~= s.0.take(n).update(from,old.0[from]));
 }
 
 } // verus!

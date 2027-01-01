@@ -113,15 +113,12 @@ pub(crate) fn emit_immediate(code: &mut Vec<u32>, i: Immediate, dest: u8, reg: u
 // Closing a debug slot consumes the last lexical binding only when
 // both refer to that register. Hidden loop controls have no binding.
 #[cfg_attr(verus_keep_ghost, verus_spec(next =>
-    requires
-        n <= locals.len(),
-        n > 0 ==> locals@[n - 1].1 <= reg,
-        forall |i:int| 0 <= i < n - 1 ==> #[trigger] locals@[i].1 < locals@[n - 1].1,
+    requires n <= locals.len(),
     ensures
-        next <= n,
-        next < n ==> next + 1 == n && locals@[next as int].1 == reg,
-        forall |i:int| 0 <= i < next ==> #[trigger] locals@[i].1 < reg,
-        forall |i:int| 0 <= i < n ==> (#[trigger] locals@[i].1 == reg <==> i == next),
+        next == if n>0 && locals@[n-1].1==reg { n-1 } else { n as int },
+        (n>0 && locals@[n-1].1<=reg && forall |i:int| 0<=i<n-1 ==> #[trigger] locals@[i].1<locals@[n-1].1)
+            ==> (forall |i:int| 0<=i<next ==> #[trigger] locals@[i].1<reg)
+                && (forall |i:int| 0<=i<n ==> (#[trigger] locals@[i].1==reg <==> i==next)),
 ))]
 pub(crate) fn ending_binding(locals: &[(String, usize)], n: usize, reg: usize) -> usize {
     if n > 0 && locals[n - 1].1 == reg {

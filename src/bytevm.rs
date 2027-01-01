@@ -333,20 +333,18 @@ impl Frame {
         &mut self,
         debug: &mut super::debug::DebugState,
         message: &mut String,
-    ) -> Option<Values> {
+    ) -> Option<(Values, Option<Value>)> {
         if debug.stack.last()? != &Value::Function(self.owner?) {
             return None;
         }
         let pc = self.pc.checked_sub(1)?;
-        let mut slots: Values = self.regs.iter().map(|cell| cell.borrow().clone()).collect();
-        if let Some(label) = self.operand_label() {
+        let slots = stack::failed_register_values(&self.regs);
+        let label = self.operand_label().and_then(|label| {
             if message.ends_with(" value") {
                 message.push_str(&label);
             }
-            if message.ends_with(&label) {
-                slots.push(super::bytes(&label));
-            }
-        }
+            message.ends_with(&label).then(|| super::bytes(&label))
+        });
         if let Some(locals) = debug.locals.last_mut() {
             locals.registers(
                 &self.function,
@@ -357,7 +355,7 @@ impl Frame {
             );
         }
         self.exposed_error = Some(std::cell::Cell::new(self.regs.len()));
-        Some(slots)
+        Some((slots, label))
     }
 
     #[cfg(feature = "c-host")]
@@ -1557,8 +1555,7 @@ impl Lua {
     ) -> String {
         #[cfg(feature = "c-host")]
         if self.peer.is_some() && self.unrecoverable() {
-            r.materialize_spill();
-            Rc::make_mut(&mut r.regs).truncate(_end);
+            stack::materialize_failed(&mut r.regs, &mut r.spill, &mut r.spill_extent, _end);
         }
         self.register_error(r, a, err)
     }

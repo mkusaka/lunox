@@ -10,18 +10,15 @@ use crate::kernels::constructor::constructor_hints;
 use crate::kernels::emitter::byte;
 use crate::kernels::environment::child_environment;
 use crate::kernels::expression::{expression, global, read};
-use crate::kernels::goto_lowering::patch_label;
+use crate::kernels::goto_lowering::{Label, collect_labels, label_scope};
 use crate::kernels::main_lowering::main_environment;
 #[cfg(any(test, kani))]
 use crate::kernels::operands::short_constant;
 use crate::kernels::sequence::{captures_stack, has_closer, specialize_code};
-use crate::kernels::statement::{
-    adjust, generic_loop, local_declaration, parameter_slots, return_statement, statements, store,
-};
+use crate::kernels::statement::{adjust, local_declaration, parameter_slots, statements, store};
 use crate::kernels::upvalues::{child_upvalue, resolve_parent};
 #[cfg(any(test, kani))]
-use crate::opcode::Instruction;
-use crate::opcode::Opcode as Op;
+use crate::opcode::{Instruction, Opcode as Op};
 use std::collections::HashSet;
 
 #[path = "lowering.rs"]
@@ -29,7 +26,7 @@ mod lowering;
 
 // The two mutually exclusive vararg storage kinds in Lua 5.5's lobject.h.
 const PF_VAHID: u8 = 1;
-const PF_VATAB: u8 = 2;
+pub(crate) const PF_VATAB: u8 = 2;
 
 pub(crate) type Result<T> = std::result::Result<T, String>;
 
@@ -39,11 +36,7 @@ pub(crate) fn failure<T>(message: &str) -> Result<T> {
 }
 
 pub(crate) fn folded_number(expr: &Expr) -> Option<Constant> {
-    match expr.numeric_constant()? {
-        crate::Value::Int(i) => Some(Constant::Int(i)),
-        crate::Value::Float(f) => Some(Constant::Float(f)),
-        _ => None,
-    }
+    expr.numeric_constant()
 }
 
 #[cfg(kani)]
@@ -112,12 +105,6 @@ fn setlist_words_preserve_batch_and_offset() {
             Some(offset as usize)
         );
     }
-}
-
-struct Label {
-    level: usize,
-    pc: usize,
-    jumps: Vec<usize>,
 }
 
 // Keep integer, float and string literals distinct. Float bit patterns
@@ -255,7 +242,7 @@ pub(crate) struct Generator<'a> {
     pub(crate) lines: Option<&'a [u32]>,
     pub(crate) line: u32,
     pub(crate) previous_line: u32,
-    last_line: u32,
+    pub(crate) last_line: u32,
     labels: Vec<std::collections::HashMap<String, Label>>,
     pub(crate) proto: Proto,
     pub(crate) top: usize,
@@ -283,46 +270,22 @@ impl Generator<'_> {
     }
 
     pub(crate) fn end_locals(&mut self, top: usize) {
-        // Each caller discards the ending bindings immediately afterwards.
-        // Both stacks are register-ordered. Hidden loop state has a debug
-        // slot but no lexical binding, so leave the next name for its slot.
-        let mut remaining = self.locals.len();
-        while self.debug_slots.len() > top {
-            if let Some(i) = self.debug_slots.pop() {
-                let reg = self.debug_slots.len();
-                let next = lowering::ending_binding(&self.locals, remaining, reg);
-                let name = if next == remaining {
-                    b"(for state)".to_vec()
-                } else {
-                    remaining = next;
-                    std::mem::take(&mut self.locals[next].0).into_bytes()
-                };
-                let local = &mut self.proto.debug.locals[i];
-                local.name = Some(name);
-                local.end_pc = self.proto.code.len() as u32;
-            }
-        }
+        self.end_locals_encoded(top, String::into_bytes);
     }
 
     // All child descriptors have resolved their captures before this
     // point. Transfer each UTF-8 allocation directly to the debug record.
     fn finish(mut self) -> Lowered {
-        self.end_locals(0);
-        self.flush_lines();
-        self.proto.debug.upvalue_names = self
-            .captured
-            .into_iter()
-            .map(|name| Some(name.into_bytes()))
-            .collect();
+        self.finish_debug(String::into_bytes, |captures| {
+            captures
+                .into_iter()
+                .map(|name| Some(name.into_bytes()))
+                .collect()
+        });
         Lowered {
             proto: self.proto,
             children: self.children,
         }
-    }
-
-    // Index the hidden vararg table with the key in dest.
-    pub(crate) fn emit_vararg_lookup(&mut self, dest: usize) -> Result<()> {
-        self.emit(Op::Getvarg, dest, usize::from(self.proto.num_params), dest)
     }
 
     pub(crate) fn return_adjustment(&self) -> usize {
@@ -443,86 +406,15 @@ impl Generator<'_> {
         Ok(child.finish())
     }
 
-    #[cold]
-    fn open_labels(&mut self, body: &Block, repeat: bool) -> Result<()> {
-        // Labels at the end of a block are outside its locals, except
-        // before 'until', where the condition can still use those locals.
-        let mut labels = std::collections::HashMap::new();
-        let mut level = self.top;
-        let last = if repeat {
-            Some(body.len())
-        } else {
-            body.iter().rposition(|s| !matches!(s, Stmt::Label(_)))
-        };
-        for (index, stmt) in body.iter().enumerate() {
-            match stmt {
-                Stmt::Local(names, _) | Stmt::CloseLocal(names, _, _) => level += names.len(),
-                Stmt::LocalFunction(_, _) => level += 1,
-                Stmt::Label(name) => {
-                    let level = if last.is_some_and(|end| index < end) {
-                        level
-                    } else {
-                        self.top
-                    };
-                    let label = Label {
-                        level,
-                        pc: 0,
-                        jumps: Vec::new(),
-                    };
-                    if labels.insert(name.clone(), label).is_some() {
-                        return Err("duplicate label".into());
-                    }
-                }
-                _ => {}
-            }
-        }
-        self.labels.push(labels);
-        Ok(())
-    }
-
     // Labels of a block are declared only when it has some, which keeps the
     // label stack unallocated in most functions.
     pub(crate) fn declare_labels(&mut self, body: &Block, repeat: bool) -> Result<bool> {
         // Empty label scopes never shadow an outer target.
         let declared = body.iter().any(|s| matches!(s, Stmt::Label(_)));
         if declared {
-            self.open_labels(body, repeat)?;
+            self.labels.push(collect_labels(body, self.top, repeat)?);
         }
         Ok(declared)
-    }
-
-    pub(crate) fn current_line(&self) -> u32 {
-        self.line
-    }
-
-    pub(crate) fn statement_line(&mut self) -> Result<()> {
-        if let Some(lines) = self.lines {
-            self.flush_lines();
-            let (&line, remaining) = lines.split_first().ok_or("missing statement line")?;
-            self.lines = Some(remaining);
-            self.line = line;
-            if self.proto.line_defined != 0 {
-                self.proto.last_line_defined = self.proto.last_line_defined.max(self.line);
-            }
-        }
-        Ok(())
-    }
-
-    pub(crate) fn end_statement_lines(&mut self, outer_line: u32) {
-        self.flush_lines();
-        // A trailing label emits nothing but still advances the line.
-        self.last_line = self.previous_line.max(self.line);
-        self.line = outer_line;
-    }
-
-    // Locals that began after a fused LOADNIL now begin at it.
-    pub(crate) fn fused_word(&mut self, pc: usize) {
-        for local in self.proto.debug.locals.iter_mut().rev() {
-            if local.start_pc as usize <= pc {
-                break;
-            }
-            local.start_pc = pc as u32;
-        }
     }
 
     #[cold]
@@ -533,7 +425,7 @@ impl Generator<'_> {
             .ok_or("missing label scope")?
             .into_values()
         {
-            patch_label(&mut self.proto.code, &label.jumps, start, label.pc)?;
+            label.patch(&mut self.proto.code, start)?;
         }
         Ok(())
     }
@@ -560,20 +452,6 @@ impl Generator<'_> {
         })
     }
 
-    // Lua closes a block and jumps out of it before consuming 'end' or
-    // 'else', so these instructions stay on the line of the body.
-    // ponytail: the last emitted line, not the last token of the body.
-    // They differ only when the final statement spans several lines.
-    pub(crate) fn enter_last_line(&mut self) -> u32 {
-        self.flush_lines();
-        std::mem::replace(&mut self.line, self.last_line)
-    }
-
-    pub(crate) fn leave_line(&mut self, line: u32) {
-        self.flush_lines();
-        self.line = line;
-    }
-
     // The statements whose lowering has no theorem yet; the rest are
     // dispatched by \`statement\` in kernels/statement.rs.
     pub(crate) fn other_statement(&mut self, stmt: &Stmt) -> Result<()> {
@@ -583,7 +461,6 @@ impl Generator<'_> {
                 local_declaration(self, names, exprs, Some(*index))
             }
             Stmt::LocalFunction(name, expr) => self.local_function(name, expr),
-            Stmt::Return(exprs) => return_statement(self, exprs),
             Stmt::Label(name) => self.mark_label(name),
             Stmt::Goto(name) => self.jump_to(name),
             Stmt::Local(..)
@@ -593,9 +470,10 @@ impl Generator<'_> {
             | Stmt::While(..)
             | Stmt::Repeat(..)
             | Stmt::For(..)
+            | Stmt::ForIn(..)
             | Stmt::Break
-            | Stmt::Call(_) => Err("statement dispatched by the kernel".into()),
-            Stmt::ForIn(names, values, body) => generic_loop(self, names, values, body),
+            | Stmt::Call(_)
+            | Stmt::Return(_) => Err("statement dispatched by the kernel".into()),
         }
     }
 
@@ -641,36 +519,25 @@ impl Generator<'_> {
             .last_mut()
             .and_then(|m| m.get_mut(name))
             .ok_or("missing label")?;
-        label.pc = self.proto.code.len();
+        label.mark(self.proto.code.len());
         Ok(())
     }
 
     #[cold]
     fn jump_to(&mut self, name: &str) -> Result<()> {
-        let scope = self
-            .labels
-            .iter()
-            .rposition(|m| m.contains_key(name))
-            .ok_or("unresolved goto")?;
+        let scope = label_scope(&self.labels, name).ok_or("unresolved goto")?;
         let level = self.labels[scope][name].level;
         let pc = self.reserve_goto(level)?;
         self.labels[scope]
             .get_mut(name)
             .ok_or("missing label")?
-            .jumps
-            .push(pc);
+            .record(pc);
         Ok(())
     }
 
     // Whether a word since `start` leaves something to close.
     pub(crate) fn closer_since(&self, start: usize) -> bool {
         has_closer(&self.proto.code[start..])
-    }
-
-    pub(crate) fn varargs(&mut self, dest: usize, count: usize) -> Result<()> {
-        let table = self.proto.flags == PF_VATAB;
-        let reg = usize::from(self.proto.num_params);
-        self.emit_k(Op::Vararg, dest, reg, count, table)
     }
 }
 
@@ -1840,7 +1707,38 @@ print(obj:sum(1),get():sum(2),obj:abcdefghijklmnopqrstuvwxyz0123456789abcdef(3),
     }
 
     #[test]
+    fn integer_folds_match_runtime_operators() -> Result<()> {
+        use crate::Value::Int;
+
+        for op in ["+", "-", "*", "//", "%", "&", "|", "~", "<<", ">>"] {
+            for (x, y) in [(i64::MIN, -1), (i64::MAX, 2), (-5, 2), (5, -2), (3, 64)] {
+                let e = Expr::Binary(op, Box::new(Expr::Int(x)), Box::new(Expr::Int(y)), None);
+                let Int(expected) = crate::ops::binary(op, Int(x), Int(y))? else {
+                    unreachable!();
+                };
+                assert!(matches!(folded_number(&e), Some(Constant::Int(n)) if n==expected));
+            }
+        }
+        for op in ["-", "~"] {
+            let e = Expr::Unary(op, Box::new(Expr::Int(i64::MIN)));
+            let Int(expected) = crate::ops::unary(op, Int(i64::MIN))? else {
+                unreachable!();
+            };
+            assert!(matches!(folded_number(&e), Some(Constant::Int(n)) if n==expected));
+        }
+        for op in ["//", "%", "/"] {
+            let e = Expr::Binary(op, Box::new(Expr::Int(1)), Box::new(Expr::Int(0)), None);
+            assert!(folded_number(&e).is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn small_numbers_keep_their_type_and_negative_zero() -> Result<()> {
+        use crate::kernels::emitter::small_number;
+
+        assert_eq!(small_number(&Constant::Float(0.0)), Some((0, true)));
+        assert_eq!(small_number(&Constant::Float(-0.0)), None);
         let values = vec![
             Expr::Int(-65_535),
             Expr::Int(65_536),

@@ -8,9 +8,30 @@ use crate::vm::Value;
 #[cfg(not(verus_keep_ghost))]
 use crate::vm::bytevm::ByteExit;
 #[cfg(not(verus_keep_ghost))]
-use crate::vm::coroutine::Activation;
-#[cfg(not(verus_keep_ghost))]
-use crate::vm::coroutine::Stack;
+use crate::vm::coroutine::{Activation, ProtectedHandler, Stack};
+
+// A successful recovery close returns the same error, already transformed.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out == if resumed { None } else { handler },
+))]
+pub(crate) fn pending_handler<T>(handler: Option<T>, resumed: bool) -> Option<T> {
+    if resumed { None } else { handler }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures match *frame {
+        Activation::Protected(Some(handler), _) if !resumed => out == Some(&handler),
+        _ => out is None,
+    },
+))]
+pub(crate) fn recovery_handler(frame: &Activation, resumed: bool) -> Option<&ProtectedHandler> {
+    let handler = match frame {
+        Activation::Protected(Some(handler), _) => Some(handler),
+        _ => None,
+    };
+    pending_handler(handler, resumed)
+}
 
 // The failed guest call may be inside a normal CLOSE or RETURN.
 // A protected unwind has already left that native invocation.
