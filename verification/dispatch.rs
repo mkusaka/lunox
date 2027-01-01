@@ -2354,14 +2354,32 @@ fn helper_follow(vm: &mut Lua, r: &mut Frame, helper: Instruction, target: usize
     (follow_result(step, depth, pending, charged), Ghost(result))
 }
 
-fn concat_follow(vm: &mut Lua, r: &mut Frame, start: usize, end: usize,
-                 depth: &mut usize, pending: usize, charged: &mut bool)
+spec fn pending_concat(v: Lua, r: Frame) -> bool {
+    let (start, end) = r.concat->0;
+    r.concat is Some && start + 2 <= end <= 511 && run_ok(v, start, end)
+}
+
+spec fn pending_concat_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, out: Result<Option<Step>>) -> bool {
+    let (start, end) = r0.concat->0;
+    concat_post(v0, v1, Frame { concat: None, ..r0 }, r1, start, end, out)
+}
+
+// Same Option::take as the runtime: last reduction must leave no old window.
+fn pending_concat_step(vm: &mut Lua, r: &mut Frame) -> (out: Result<Option<Step>>)
+    requires pending_concat(*old(vm), *old(r)),
+    ensures pending_concat_post(*old(vm), *final(vm), *old(r), *final(r), out),
+{
+    let Some((start, end)) = r.concat.take() else { return fail(); };
+    concat_step(vm, r, start, end)
+}
+
+fn concat_follow(vm: &mut Lua, r: &mut Frame, depth: &mut usize, pending: usize, charged: &mut bool)
     -> (out: (Option<Follow<Error>>, Ghost<Result<Option<Step>>>))
-    requires start + 2 <= end <= 511, run_ok(*old(vm), start, end),
-    ensures concat_post(*old(vm), *final(vm), *old(r), *final(r), start, end, out.1@),
+    requires pending_concat(*old(vm), *old(r)),
+    ensures pending_concat_post(*old(vm), *final(vm), *old(r), *final(r), out.1@),
         routed(out.1@, out.0, *old(depth), *final(depth), pending, *old(charged), *final(charged)),
 {
-    let step = concat_step(vm, r, start, end);
+    let step = pending_concat_step(vm, r);
     let ghost result = step;
     (follow_result(step, depth, pending, charged), Ghost(result))
 }
@@ -2473,13 +2491,13 @@ fn helper_call_and_return(vm: &mut Lua, r: &mut Frame, helper: Instruction, targ
     (step, returned, Ghost(parked_frame))
 }
 
-fn concat_call_and_return(vm: &mut Lua, r: &mut Frame, start: usize, end: usize, values: Values)
+fn concat_call_and_return(vm: &mut Lua, r: &mut Frame, values: Values)
     -> (out: (Result<Option<Step>>, Option<Result<()>>, Ghost<Frame>))
-    requires start + 2 <= end <= 511, run_ok(*old(vm), start, end),
-    ensures concat_post(*old(vm), *final(vm), *old(r), out.2@, start, end, out.0),
+    requires pending_concat(*old(vm), *old(r)),
+    ensures pending_concat_post(*old(vm), *final(vm), *old(r), out.2@, out.0),
         answered(out.0, out.2@, *final(r), values@, out.1),
 {
-    let step = concat_step(vm, r, start, end);
+    let step = pending_concat_step(vm, r);
     let ghost parked_frame = *r;
     let returned = return_after_call(r, &step, values);
     (step, returned, Ghost(parked_frame))
