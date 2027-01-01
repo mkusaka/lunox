@@ -389,7 +389,9 @@ objects, with counters from seven independently compared fixtures added.
 Each fixture matched stdout, stderr, and status on source, reference
 chunks, and Lunox chunks. No unit-test profiles were merged. Across 137
 reported files, lines went from 21,573 to 21,612 of 25,960 and regions from
-26,118 to 26,187 of 33,296.
+26,118 to 26,187 of 33,296. The recorded `after-summary.tsv` and
+`after-uncovered.tsv` in `target/lunox-coverage/` retain every file and
+remaining zero-hit span, including files not listed in the table.
 
 | File | Lines before → after | Regions before → after |
 | --- | ---: | ---: |
@@ -447,6 +449,14 @@ LLVM can emit regions from a Rust object that the final C link discards.
 | `src/kernels/string_batch.rs` | `pack_field_fits` and most `repeat_overflow` branches already hit. | The exact `repeat_overflow` maximum with an empty separator is a script-reachable boundary, not a demonstrated invariant. |
 | `src/kernels/dispatch.rs` | Covered through the tested VM operations, not by running Rust tests. | Paused arithmetic retry requires the test or C hook API. Unhandled opcode arms are guarded by the VM's dispatch split (`CALL`, `RETURN`, `SETLIST`, `VARARG*` are handled outside `execute`). |
 | `src/coroutine.rs`, `src/codegen.rs`, lowering kernels | Report only; no implementation edits in this pass. | Zero-hit spans are retained in `uncovered.tsv`; the owning lane should resolve them against its VM and compiler tests. |
+
+In `bytevm.rs`, `Frame::new`'s parameter-width guard is covered by the
+loader's `max_stack >= num_params` descriptor check for loaded chunks.
+The fetch, extra-word, register and constant-index errors are defensive
+for compiler-produced instructions, but are not proved unreachable for
+arbitrary input bytes: `chunk::validate` does not validate every operand.
+A Lua `load` call can supply bytes, so those errors must not be classified
+as Rust-API-only or deleted based on this inventory.
 
 The raw inventory still contains spans that have not been classified or
 covered by a reduced fixture. A zero count alone is not grounds for deleting
