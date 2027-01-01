@@ -2504,6 +2504,24 @@ pub(crate) closed spec fn stmt_run(ss: Seq<Stmt>, g: Scope, x: Ctx, s: Store) ->
     }
 }
 
+pub(super) proof fn label_fallthrough(label: Stmt, tail: Seq<Stmt>, g: Scope, x: Ctx, s: Store)
+    requires label is Label,
+    ensures stmt_run(seq![label] + tail, g, x, s) == stmt_run(tail, g, x, s),
+    decreases tail.len(),
+{
+    let all = seq![label] + tail;
+    assert(all.len() == tail.len()+1);
+    reveal_with_fuel(stmt_run, 2);
+    if tail.len() == 0 {
+        assert(all.last() == label && all.drop_last() =~= Seq::<Stmt>::empty());
+        assert(stmt_step(label, g, x, s) == Some((g, Outcome::Normal, s)));
+    } else {
+        assert(all.last() == tail.last());
+        assert(all.drop_last() =~= seq![label] + tail.drop_last());
+        label_fallthrough(label, tail.drop_last(), g, x, s);
+    }
+}
+
 // The locals of the block end with it.
 pub(crate) closed spec fn block_run(b: Block, g: Scope, x: Ctx, s: Store) -> Run
     decreases b, 0int, 0nat,

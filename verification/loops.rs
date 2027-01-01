@@ -10,6 +10,9 @@ pub(crate) use kernels::*;
 mod countdown_kernel;
 pub(crate) use countdown_kernel::*;
 
+#[path = "fragments/float_loop.rs"]
+mod float_loop;
+
 verus! {
     proof fn increasing(start:int, end:int, step:int)
         requires start <= end, step > 0,

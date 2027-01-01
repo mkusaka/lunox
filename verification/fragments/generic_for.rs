@@ -269,6 +269,47 @@ proof fn iterator_body_result(a: Gen, p: Gen, q: Gen, w: Gen, names: Seq<String>
     }
 }
 
+proof fn iterator_fetch(a: Gen, p: Gen, q: Gen, w: Gen, names: Seq<String>, body: Block,
+                        x: Ctx, code: Seq<u32>, origin: Snapshot, c: Snapshot, to: int,
+                        reply: Seq<Value>, h: Heap) -> (d: Snapshot)
+    requires iterator_words(a, p, q, w, names, body), halts(a, w, x, code, origin, to),
+        c.3 == w.code.len()-2 && c.0.len() == origin.0.len() && names.len() > 0,
+        iterator_request(x.l, heap(x.l, c), c.0[a.top], c.0[a.top+1], c.0[a.top+3], names.len() as int)
+            == Some((reply, h)),
+    ensures reaches(x.l, code, c, d), heap(x.l, d) == h, d.0.len() == c.0.len(),
+        d.3 == if padded(reply, names.len() as int)[0] == Value::Nil { w.code.len() as int } else { p.code.len() as int },
+        d.0.take(a.top) == c.0.take(a.top), d.0.take(p.top) == c.0.take(a.top+3) + padded(reply, names.len() as int),
+{
+    let call = c.3;
+    let aw = aim(a, w, code);
+    assert(!stopped(a, w, call) && !stopped(a, w, call + 1)) by {
+        assert forall |j: int| a.exits.len() <= j < w.exits.len() implies #[trigger] w.exits[j] < q.code.len() by {
+            assert(w.exits[j] == q.exits[j]);
+            assert(q.exits[j] < q.code.len());
+        }
+    }
+    assert(code[call] == w.code[call] && code[call+1] == w.code[call+1]) by {
+        assert(code[call] == aw.code[call] && code[call+1] == aw.code[call+1]);
+    }
+    let d = iterator_footer(x.l, code, c, a.top, names.len() as int, p.code.len() as int, reply, h);
+    assert(d.0.take(a.top) =~= c.0.take(a.top));
+    let base = a.top;
+    let count = names.len() as int;
+    let slots = padded(reply, count);
+    let window = c.0.take(base+3) + slots;
+    assert(base + 3 + count == p.top && slots.len() == count);
+    assert(d.0.take(p.top) =~= window) by {
+        assert forall |i: int| 0 <= i < p.top implies d.0.take(p.top)[i] == #[trigger] window[i] by {
+            if i < base+3 {
+                assert(d.0[i] == c.0[i]);
+            } else {
+                assert(d.0[base+3+(i-base-3)] == slots[i-base-3]);
+            }
+        }
+    }
+    d
+}
+
 #[verifier::spinoff_prover]
 #[verifier::rlimit(70)]
 proof fn generic_passes(a: Gen, p: Gen, q: Gen, w: Gen, names: Seq<String>, body: Block,
@@ -293,30 +334,16 @@ proof fn generic_passes(a: Gen, p: Gen, q: Gen, w: Gen, names: Seq<String>, body
     let (o, t) = advance(round, x, s, f, state, close, ctrl, count, n).unwrap();
     let (reply, h) = iterator_round(round, x, s, f, state, close, ctrl, count, n);
     let slots = padded(reply, count);
-    let call = c.3;
-    let aw = aim(a, w, code);
-    assert(!stopped(a, w, call) && !stopped(a, w, call + 1)) by {
-        assert forall |j: int| a.exits.len() <= j < w.exits.len() implies #[trigger] w.exits[j] < q.code.len() by {
-            assert(w.exits[j] == q.exits[j]);
-            assert(q.exits[j] < q.code.len());
-        }
-    }
-    assert(code[call] == w.code[call] && code[call+1] == w.code[call+1]) by {
-        assert(code[call] == aw.code[call] && code[call+1] == aw.code[call+1]);
-    }
-    assert(base + 3 + count == p.top <= w.stack <= x.l.regs.len());
     assert(heap(x.l, c) == store_heap(s));
-    let d = iterator_footer(x.l, code, c, base, count, p.code.len() as int, reply, h);
-    assert(d.0.take(base) =~= s.locals);
+    let d = iterator_fetch(a, p, q, w, names, body, x, code, origin, c, to, reply, h);
     if slots[0] == Value::Nil {
         assert(o is Normal && store(w, x, d) == t);
         assert(arrived(a, w, x, code, c, d, o, t, to));
         return;
     }
     let u = Store { locals: s.locals + seq![f, state, close] + slots, outside: h.outside, log: h.log, id: h.id };
-    assert(d.0.take(p.top) =~= u.locals) by {
-        assert forall |i: int| 0 <= i < count implies d.0[base+3+i] == #[trigger] slots[i] by {};
-    }
+    assert(c.0.take(base+3) =~= s.locals + seq![f, state, close]);
+    assert(d.0.take(p.top) == u.locals);
     assert(store(p, x, d) == u);
     let (bo, v) = round(u).unwrap();
     assert(block_meaning(body, p.scope)(x, u) == Some((bo, v)));

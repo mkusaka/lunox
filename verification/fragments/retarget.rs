@@ -190,4 +190,41 @@ proof fn retargets_index_reply(a:Gen,b:Gen,start:int,at:int,from:int,to:int,l:La
     assert(old.0.take(n) =~= s.0.take(n).update(from,old.0[from]));
 }
 
+// At a reached final lookup, the relocated result survives GETUPVAL;
+// GETUPVAL reads the receiver from the heap after the key's reply.
+#[verifier::spinoff_prover]
+proof fn captured_after_index_reply(a: Gen, b: Gen, c: Gen, start: int, from: int, to: int, id: int,
+                                    x: Ctx, s: Snapshot) -> (f: Snapshot)
+    requires 0 <= start, retargeted(a, b, start, from, to), pending_at(a, start, from, s.3),
+        s.3+1 == b.code.len(), 11 <= tag(a.code[s.3]) <= 14, indexed_answer(x.l, s, a.code).is_some(),
+        emitted(b, c, 9, from, id, 0, false), serves(x, c),
+        0 <= from < x.l.regs.len() && 0 <= to < x.l.regs.len() && from != to,
+        0 <= id < x.l.up.len(), x.l.regs.len() <= x.l.up@[id] < s.0.len(),
+    ensures reaches(x.l, c.code, s, f), f.3 == c.code.len(),
+        f.0[to] == indexed_answer(x.l, s, a.code).unwrap().0[from],
+        f.0[from] == indexed_answer(x.l, s, a.code).unwrap().0[x.l.up@[id] as int],
+        heap(x.l, f) == heap(x.l, indexed_answer(x.l, s, a.code).unwrap()),
+{
+    let l = x.l;
+    let at = s.3;
+    let n = l.regs.len() as int;
+    let original = indexed_answer(l, s, a.code).unwrap();
+    assert forall |i: int| 0 <= i < l.regs.len() implies #[trigger] l.regs@[i] == i by {};
+    retargets_index_reply(a, b, start, at, from, to, l, s);
+    assert(b.code[at] == c.code[at]);
+    let d = indexed_answer(l, s, b.code).unwrap();
+    assert(indexed_answer(l, s, c.code) == Some(d));
+    assert(world_trace(l, d, c.code, 0) == Some(d));
+    assert(world_trace(l, s, c.code, 1) == Some(d));
+    assert(reaches(l, c.code, s, d));
+    assert(d.0.skip(n) =~= original.0.skip(n));
+    let slot = l.up@[id] as int;
+    assert(d.0[slot] == original.0[slot]);
+    upvalue_step(c, x, c.code, d, from, id);
+    let f = (d.0.update(from, d.0[slot]), d.1, d.2, d.3+1);
+    assert(f.0.skip(n) =~= d.0.skip(n));
+    join(l, c.code, s, d, f);
+    f
+}
+
 } // verus!

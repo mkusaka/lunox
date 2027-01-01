@@ -1,5 +1,6 @@
 //! One label's patched sites, and goto's scope-exit instruction order.
 use super::*;
+use super::statement::{Outcome, Step, label_fallthrough, stmt_run};
 use vstd::std_specs::hash::{group_hash_axioms,hash_map_inv};
 
 #[path = "../../src/kernels/goto_lowering.rs"]
@@ -173,6 +174,38 @@ proof fn transfer_after_closing(a:Seq<u32>,b:Seq<u32>,sites:Seq<usize>,site:int,
     assert(tag(b[site])==56 && site+1+delta(b[site])==at);
     assert(d.0.take(l.regs.len() as int)+d.0.skip(l.regs.len() as int) =~= d.0);
     once(l,b,d);
+}
+
+closed spec fn resume_label(ss: Seq<Stmt>, at: int, g: Scope, x: Ctx, outcome: Outcome, s: Store) -> Step {
+    if 0 <= at < ss.len() && outcome is Goto && ss[at] is Label && ss[at]->Label_0@ == outcome->Goto_0 {
+        stmt_run(ss.skip(at), g, x, s)
+    } else { None }
+}
+
+// The incoming block must actually have produced the named goto. Once a
+// label site and its post-close state are related, the source suffix starts
+// after that label and the bytecode starts at its marked PC.
+#[verifier::spinoff_prover]
+proof fn resume_patched_label(prefix: Seq<Stmt>, ss: Seq<Stmt>, index: int, from: Scope, label_scope: Scope,
+    x: Ctx, s: Store, incoming: Store, name: Seq<char>,
+    a: Seq<u32>, b: Seq<u32>, label: kernels::Label, d: Snapshot)
+    requires
+        stmt_run(prefix, from, x, s) == Some((from, Outcome::Goto(name), incoming)),
+        0 <= index < ss.len(), ss[index] is Label, ss[index]->Label_0@ == name,
+        patched_label(a, b, label.jumps@, label.pc as int), label.pc < b.len(), label.jumps@.contains(d.3 as usize),
+        0 <= d.3 < b.len(), label.level <= x.l.regs.len() <= d.0.len(),
+    ensures reaches(x.l, b, d, (d.0, d.1, d.2, label.pc as int)), ({
+        let outgoing = Store { locals: d.0.take(label.level as int), outside: d.0.skip(x.l.regs.len() as int), log: d.1, id: d.2 };
+        resume_label(ss, index, label_scope, x, Outcome::Goto(name), outgoing)
+            == stmt_run(ss.skip(index+1), label_scope, x, outgoing)
+    }),
+{
+    transfer_after_closing(a, b, label.jumps@, d.3, label.pc as int, x.l, d);
+    let tail = ss.skip(index);
+    let rest = ss.skip(index+1);
+    assert(tail =~= seq![ss[index]] + rest);
+    let outgoing = Store { locals: d.0.take(label.level as int), outside: d.0.skip(x.l.regs.len() as int), log: d.1, id: d.2 };
+    label_fallthrough(ss[index], rest, label_scope, x, outgoing);
 }
 
 fn mark_and_patch(label:&mut kernels::Label,code:&mut [u32],start:usize,at:usize) -> (out:Result<()>)
