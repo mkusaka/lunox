@@ -480,10 +480,9 @@ fn arithmetic_resume_consumes_the_suffix_and_destination_once() {
 }
 
 // Failed-close recovery snapshots the live markers and keeps detached
-// markers across retries. Model up to two markers at nonadjacent registers.
-#[kani::proof]
-#[kani::unwind(6)]
-fn failed_close_detaches_live_markers_and_drains_once_in_reverse_order() {
+// markers across retries. Check each pair separately so Kani does not
+// have to track all possible Rc and Vec layouts in one solver query.
+fn check_failed_close_detachment<const LOW: u8, const HIGH: u8>() {
     use super::{ByteFn, Frame, Proto, Rc, Value, slot};
     use crate::chunk::NameOwners;
 
@@ -493,9 +492,8 @@ fn failed_close_detaches_live_markers_and_drains_once_in_reverse_order() {
     };
     let function = ByteFn::with_names(proto, Value::Nil, &NameOwners::new());
     let mut frame = Frame::new(Rc::new(function), vec![]).unwrap();
-    let low = kani::any::<u8>();
-    let high = kani::any::<u8>();
-    kani::assume(low < 3 && high < 3);
+    let low = LOW;
+    let high = HIGH;
 
     let registers = [0, 2];
     let targets = [Value::Table(1), Value::Table(2)];
@@ -552,3 +550,29 @@ fn failed_close_detaches_live_markers_and_drains_once_in_reverse_order() {
     assert!(!frame.detach_failed_closers());
     assert!(frame.next_closer().is_none());
 }
+
+macro_rules! failed_close_cases {
+    ($($name:ident: ($low:literal, $high:literal)),+ $(,)?) => {
+        $(
+            #[kani::proof]
+            #[kani::unwind(6)]
+            fn $name() {
+                check_failed_close_detachment::<$low, $high>();
+            }
+        )+
+    };
+}
+
+// Each register has no marker (0), a live alias (1), or a detached slot (2).
+// Keep the full Cartesian product for the two nonadjacent registers.
+failed_close_cases!(
+    failed_close_none_none: (0, 0),
+    failed_close_none_live: (0, 1),
+    failed_close_none_detached: (0, 2),
+    failed_close_live_none: (1, 0),
+    failed_close_live_live: (1, 1),
+    failed_close_live_detached: (1, 2),
+    failed_close_detached_none: (2, 0),
+    failed_close_detached_live: (2, 1),
+    failed_close_detached_detached: (2, 2),
+);
