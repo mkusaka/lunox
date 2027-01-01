@@ -13,9 +13,27 @@ pub(super) use crate::kernels::{
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kernels::branch::{compare_pool, compare_small, comparison_order, relation};
+    use crate::kernels::branch::{
+        compare_pool, compare_small, comparison_order, relation, thread_word,
+    };
     use crate::kernels::lowering::{immediate, indexed_event, indexed_pair};
     use crate::opcode::Instruction;
+
+    #[test]
+    fn threading_stops_at_the_first_non_jump_or_the_step_limit() {
+        let next = jump_word(0, 1).unwrap();
+        let stop = 71; // RETURN0
+        let mut code = vec![next; 101];
+        code.push(stop);
+        assert_eq!(thread_word(&code, 0), Ok(jump_word(0, 100).unwrap()));
+        assert_eq!(thread_word(&code, 1), Ok(jump_word(1, 101).unwrap()));
+        assert_eq!(thread_word(&code, 101), Ok(stop));
+
+        let cycle = [next, jump_word(1, 0).unwrap()];
+        assert_eq!(thread_word(&cycle, 0), Ok(next));
+        assert_eq!(thread_word(&[next], 0), Err("jump out of range"));
+        assert_eq!(thread_word(&[next, 85], 0), Err("invalid opcode"));
+    }
 
     #[test]
     fn hidden_registers_do_not_consume_lexical_names() {

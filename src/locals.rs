@@ -65,6 +65,14 @@ pub(super) struct Locals {
     hidden_fixed: Option<u8>,
     original: Option<Box<[Value]>>,
     view: Option<RegisterView>,
+    #[cfg(all(feature = "c-host", target_os = "linux"))]
+    pub(super) direct_call: Option<(usize, usize)>,
+    #[cfg(all(feature = "c-host", target_os = "linux"))]
+    pub(super) hook_caller_base: Option<usize>,
+    #[cfg(all(feature = "c-host", target_os = "linux"))]
+    pub(super) retired_window: Option<super::host_windows::Window>,
+    #[cfg(all(feature = "c-host", target_os = "linux"))]
+    pub(super) entry_window: Option<(usize, super::host_windows::Window)>,
 }
 
 impl Locals {
@@ -86,6 +94,15 @@ impl Locals {
             original,
             // These cells belong to the register frame, which roots them.
             view: _,
+            #[cfg(all(feature = "c-host", target_os = "linux"))]
+                direct_call: _,
+            #[cfg(all(feature = "c-host", target_os = "linux"))]
+                hook_caller_base: _,
+            // These windows contain only inactive stack values.
+            #[cfg(all(feature = "c-host", target_os = "linux"))]
+                retired_window: _,
+            #[cfg(all(feature = "c-host", target_os = "linux"))]
+                entry_window: _,
         } = self;
         if let Some(slots) = original {
             slots.iter().for_each(&mut *visit);
@@ -153,6 +170,14 @@ impl Locals {
             hidden_fixed: None,
             original: None,
             view: None,
+            #[cfg(all(feature = "c-host", target_os = "linux"))]
+            direct_call: None,
+            #[cfg(all(feature = "c-host", target_os = "linux"))]
+            hook_caller_base: None,
+            #[cfg(all(feature = "c-host", target_os = "linux"))]
+            retired_window: None,
+            #[cfg(all(feature = "c-host", target_os = "linux"))]
+            entry_window: None,
         }
     }
 
@@ -228,6 +253,14 @@ impl Locals {
         }
     }
 
+    #[cfg(all(feature = "c-host", target_os = "linux"))]
+    pub(super) fn hidden_call_slots(&self) -> usize {
+        self.hidden_fixed.map_or(0, |fixed| {
+            let extra = self.extra.as_ref().map_or(0, |args| args.borrow().len());
+            usize::from(fixed) + extra + 1
+        })
+    }
+
     // Lower bound for the part of this frame below its callee. For
     // ordinary register calls the saved A operand is the exact cut.
     pub(super) fn caller_slots(&self) -> usize {
@@ -280,25 +313,31 @@ impl Locals {
     // Result transfer then overwrites its requested destination range.
     #[cfg(all(feature = "c-host", target_os = "linux"))]
     pub(super) fn restore_call_window(&self, owner: usize, child: impl Iterator<Item = Value>) {
-        use crate::opcode::{Instruction, Opcode};
         let Some(view) = &self.view else { return };
-        let Some(&word) = view.function.proto.code.get(view.pc) else {
+        let Some(base) = self.registered_call_base(owner) else {
             return;
         };
-        let ins = Instruction(word);
-        let a = ins.a();
-        if !matches!(ins.opcode(), Ok(Opcode::Call))
-            || a != view.limit
-            || !view
-                .regs
-                .get(a)
-                .is_some_and(|cell| matches!(*cell.borrow(), Value::Function(id) if id == owner))
-        {
-            return;
-        }
-        for (dst, value) in view.regs[a + 1..].iter().zip(child) {
+        for (dst, value) in view.regs[base..].iter().zip(child) {
             dst.replace(value);
         }
+    }
+
+    #[cfg(all(feature = "c-host", target_os = "linux"))]
+    pub(super) fn registered_call_base(&self, owner: usize) -> Option<usize> {
+        use crate::opcode::{Instruction, Opcode};
+        if let Some((callee, base)) = self.direct_call {
+            return (callee == owner).then_some(base);
+        }
+        let view = self.view.as_ref()?;
+        let ins = Instruction(*view.function.proto.code.get(view.pc)?);
+        let a = ins.a();
+        (matches!(ins.opcode(), Ok(Opcode::Call))
+            && a == view.limit
+            && view
+                .regs
+                .get(a)
+                .is_some_and(|cell| matches!(*cell.borrow(), Value::Function(id) if id == owner)))
+        .then_some(a + 1)
     }
 
     pub(super) fn hook_registers(&self) -> Option<Rc<Vec<Slot>>> {

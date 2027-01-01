@@ -6,6 +6,26 @@ use crate::vm::Value;
 #[cfg(not(verus_keep_ghost))]
 use crate::vm::Values;
 
+// A zero budget rejects the step without changing the counter.
+#[cfg_attr(verus_keep_ghost, verus_spec(allowed =>
+    ensures
+        allowed == (*old(budget) != Some(0u64)),
+        *final(budget) == match *old(budget) {
+            Some(n) if n > 0 => Some((n - 1) as u64),
+            other => other,
+        },
+))]
+#[inline]
+pub(crate) fn charge_step(budget: &mut Option<u64>) -> bool {
+    if let Some(n) = budget {
+        let Some(remaining) = n.checked_sub(1) else {
+            return false;
+        };
+        *n = remaining;
+    }
+    true
+}
+
 // Hook callbacks suppress recursive delivery, but their own instructions
 // still advance the counter and reload it when a period elapses.
 #[cfg_attr(verus_keep_ghost, verus_spec(fire =>

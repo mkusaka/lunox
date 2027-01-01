@@ -8,6 +8,7 @@ use crate::kernels::border::sparse_border;
 use crate::kernels::closing::close_each;
 use crate::kernels::finalization::close_arguments;
 use crate::kernels::handler_frames::{enter_library_heap, leave_library_heap, native_call_full};
+use crate::kernels::hook_count::charge_step;
 #[cfg(all(feature = "c-host", target_os = "linux"))]
 use crate::kernels::host_stack::library_worker_limit;
 pub(crate) use crate::kernels::ordinary::{CloseDecision, CloseHandler};
@@ -38,10 +39,48 @@ impl BuildHasher for DeferredSeed {
 
 type DeferredMap<K, V> = HashMap<K, V, DeferredSeed>;
 
+#[cfg(all(feature = "c-host", target_os = "linux"))]
+#[path = "host_windows.rs"]
+mod host_windows;
+
 // A reader's next piece, empty at the end of input, or load's results.
 type LoadPiece = ControlFlow<Values, Rc<Vec<u8>>>;
 type LoadRefill<'a> = &'a mut dyn FnMut(&mut Lua, usize) -> Result<LoadPiece>;
-type PrepareTextClosure<'a> = &'a mut dyn FnMut(&mut Lua) -> Result<usize>;
+type ReserveLoadClosure<'a> = &'a mut dyn FnMut(&mut Lua, usize) -> Result<usize>;
+
+struct LoadClosure<'a> {
+    reserve: Option<ReserveLoadClosure<'a>>,
+    id: Option<usize>,
+}
+
+impl LoadClosure<'_> {
+    fn prepare(&mut self, vm: &mut Lua, upvalues: usize) -> Result<ControlFlow<Values>> {
+        if let Some(reserve) = self.reserve.take() {
+            let saved = vm.debug_state.failed.as_ref().map_or(0, Vec::len);
+            match reserve(vm, upvalues) {
+                Ok(id) => self.id = Some(id),
+                Err(error) => return vm.reader_error(error, saved).map(ControlFlow::Break),
+            }
+        }
+        Ok(ControlFlow::Continue(()))
+    }
+
+    fn binary(&mut self, vm: &mut Lua, data: &[u8]) -> Result<ControlFlow<Values>> {
+        if self.reserve.is_some()
+            && let Some(upvalues) = crate::chunk::binary_upvalue_count(data)
+        {
+            return self.prepare(vm, upvalues);
+        }
+        Ok(ControlFlow::Continue(()))
+    }
+
+    fn finish(self, vm: &mut Lua) -> Result<usize> {
+        match self.id {
+            Some(id) => Ok(id),
+            None => vm.guest_function(),
+        }
+    }
+}
 
 // Lua 5.5 LUAI_MAXCCALLS. Protected calls and handler retries consume
 // native frames even when the register VM stores them on the heap.
@@ -1126,8 +1165,8 @@ impl Lua {
         if self.command_diagnostics && crate::interrupt_pending() {
             return Err("interrupted!".into());
         }
-        if let Some(n) = &mut self.budget {
-            *n = n.checked_sub(1).ok_or("execution budget exceeded")?;
+        if !charge_step(&mut self.budget) {
+            return Err("execution budget exceeded".into());
         }
         Ok(())
     }
@@ -1650,11 +1689,21 @@ impl Lua {
                 }
             };
             if std::mem::take(&mut tail) && self.byte_functions.contains_key(&id) {
+                #[cfg(all(feature = "c-host", target_os = "linux"))]
+                let hook_caller_base = self
+                    .debug_state
+                    .locals
+                    .last()
+                    .and_then(|locals| locals.hook_caller_base);
                 self.debug_state.pop();
                 self.debug_state.push(f.clone());
                 if let Some(locals) = self.debug_state.locals.last_mut() {
                     locals.redirects = redirects;
                     locals.tail_call = true;
+                    #[cfg(all(feature = "c-host", target_os = "linux"))]
+                    {
+                        locals.hook_caller_base = hook_caller_base;
+                    }
                 }
                 self.transfer_hook("tail call", &mut args)?;
             }
@@ -2126,35 +2175,19 @@ impl Lua {
             }
             let mark = self.roots.mark();
             self.roots.value(&Value::Table(anchor));
-            let mut prepared = false;
-            let mut prepare_text = |vm: &mut Self| {
+            let mut reserve = |vm: &mut Self, upvalues| {
                 let id = vm.guest_function()?;
                 vm.roots.value(&Value::Function(id));
-                vm.host_new_closure(id, 1)?;
-                prepared = true;
+                vm.host_new_closure(id, upvalues)?;
                 Ok(id)
             };
-            let result = self.parse_input(
-                args,
-                mode,
-                allow_fixed,
-                slots,
-                None,
-                Some(&mut prepare_text),
-            );
+            let result = self.parse_input(args, mode, allow_fixed, slots, None, Some(&mut reserve));
             self.roots.restore(mark);
             let result = result?;
-            if let [Value::Function(id)] = result.as_slice() {
-                if !prepared {
-                    // A dumped function can have any upvalue count, including none.
-                    let slots = self.byte_functions.get(id).map_or(0, |f| f.upvalues.len());
-                    if let Err(error) = self.host_new_closure(*id, slots) {
-                        return self.reader_error(error, saved);
-                    }
-                }
-                if let Err(error) = self.host_loaded_literals(*id) {
-                    return self.reader_error(error, saved);
-                }
+            if let [Value::Function(id)] = result.as_slice()
+                && let Err(error) = self.host_loaded_literals(*id)
+            {
+                return self.reader_error(error, saved);
             }
             return Ok(result);
         }
@@ -2276,11 +2309,15 @@ impl Lua {
         slots: Option<&meta::NativeCallbackSlots>,
         mut next: Rc<Vec<u8>>,
         mut decoded: Option<&mut Option<crate::chunk::Decoded>>,
+        closure: &mut LoadClosure,
     ) -> Result<ControlFlow<Values, Vec<u8>>> {
         let mut buffer = Vec::new();
         let mut threshold = 1;
         while !next.is_empty() {
             if let Some(error) = self.extend_load_buffer(&mut buffer, &next)? {
+                return Ok(ControlFlow::Break(error));
+            }
+            if let ControlFlow::Break(error) = closure.binary(self, &buffer)? {
                 return Ok(ControlFlow::Break(error));
             }
             if buffer.len() >= threshold {
@@ -2351,12 +2388,13 @@ impl Lua {
     fn load_binary_input(
         &mut self,
         args: &[Value],
-        data: &[u8],
+        input: (&[u8], Option<crate::chunk::Decoded>),
         env: Value,
         fixed: bool,
         allow_fixed: bool,
-        decoded: Option<crate::chunk::Decoded>,
+        closure: LoadClosure,
     ) -> Result<Values> {
+        let (data, decoded) = input;
         let mut literals = Vec::new();
         let decoded = match decoded {
             Some(decoded) => Ok(decoded),
@@ -2396,7 +2434,7 @@ impl Lua {
         if fixed {
             self.host_fixed_literals(literals)?;
         }
-        let id = self.guest_function()?;
+        let id = closure.finish(self)?;
         self.byte_functions
             .insert(id, Rc::new(bytevm::ByteFn::with_names(proto, env, &names)));
         Ok(vec![Value::Function(id)])
@@ -2409,8 +2447,12 @@ impl Lua {
         allow_fixed: bool,
         slots: Option<&meta::NativeCallbackSlots>,
         refill: Option<LoadRefill>,
-        prepare_text: Option<PrepareTextClosure>,
+        reserve_closure: Option<ReserveLoadClosure>,
     ) -> Result<Values> {
+        let mut closure = LoadClosure {
+            reserve: reserve_closure,
+            id: None,
+        };
         let fixed = allow_fixed && mode.contains(&b'B');
         let permitted = |binary| {
             if binary {
@@ -2446,6 +2488,7 @@ impl Lua {
                         slots,
                         first,
                         (!fixed).then_some(&mut decoded),
+                        &mut closure,
                     )? {
                         ControlFlow::Break(values) => return Ok(values),
                         ControlFlow::Continue(input) => input,
@@ -2484,19 +2527,16 @@ impl Lua {
                 .map_or(data.len(), |(first, _)| first.len()),
         )?;
         if binary_chunk {
-            self.load_binary_input(args, data, env(), fixed, allow_fixed, decoded)
+            if let ControlFlow::Break(error) = closure.binary(self, data)? {
+                return Ok(error);
+            }
+            self.load_binary_input(args, (data, decoded), env(), fixed, allow_fixed, closure)
         } else {
             // The first reader block selects text mode. Lua reserves the
             // closure before lexing that block or asking for another.
-            let reserved = if let Some(prepare) = prepare_text {
-                let trace_len = self.debug_state.failed.as_ref().map_or(0, Vec::len);
-                match prepare(self) {
-                    Ok(id) => Some(id),
-                    Err(error) => return self.reader_error(error, trace_len),
-                }
-            } else {
-                None
-            };
+            if let ControlFlow::Break(error) = closure.prepare(self, 1)? {
+                return Ok(error);
+            }
             let label = match args.get(1) {
                 Some(Value::Bytes(s)) => self.source_labels.intern(s),
                 _ => match args.first() {
@@ -2537,10 +2577,7 @@ impl Lua {
                                 return self.load_diagnostic(allow_fixed, message.into_bytes());
                             }
                         };
-                    let id = match reserved {
-                        Some(id) => id,
-                        None => self.guest_function()?,
-                    };
+                    let id = closure.finish(self)?;
                     self.byte_functions.insert(id, Rc::new(function));
                     Ok(vec![Value::Function(id)])
                 }

@@ -755,33 +755,112 @@ static void guest_reader_closure_quota(void) {
     assert(!ledger.live);
 }
 
-static int hook_stack_calls;
+static int hook_stack_calls, hook_stack_nested;
 
 static void hook_stack_probe(lua_State *L,lua_Debug *ar) {
-    assert(ar->event==LUA_HOOKCALL && lua_gettop(L)==24);
+    assert(ar->event==LUA_HOOKCALL);
+    int top=hook_stack_nested ? (hook_stack_calls ? 12 : 13) : 24;
+    assert(lua_gettop(L)==top);
     ++hook_stack_calls;
 }
 
 static void hook_stack_quota(void) {
-    Ledger ledger={0};
-    lua_State *L=lua_newstate(tracked_alloc,&ledger,42);
-    assert(L);
-    lua_gc(L,LUA_GCSTOP);
-    assert(!luaL_loadstring(L,"local a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,q,r,s,t,u,v,w,x; x=42; return x"));
-    lua_sethook(L,hook_stack_probe,LUA_MASKCALL,0);
-    hook_stack_calls=0;
-    lua_pushvalue(L,1);
-    ledger.limit=ledger.watch_stack=(2*LUA_MINSTACK+5)*16;
-    assert(lua_pcall(L,0,1,0)==LUA_ERRMEM);
-    ledger.limit=0;
-    assert(hook_stack_calls==0 && ledger.resized>ledger.watch_stack);
-    assert(!strcmp(lua_tostring(L,-1),"not enough memory"));
-    lua_pop(L,1);
+    static const char *const scripts[]={
+        "local a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,q,r,s,t,u,v,w,x; x=42; return x",
+        "local function inner() local a,b,c,d,e,f,g,h,i,j,k,l; l=42; return l end "
+        "return function() local a,b,c,d,e,f,g,h,i,j,k,l; local r=inner(); return r end"
+    };
+    for (int nested=0;nested<=1;nested++) {
+        Ledger ledger={0};
+        lua_State *L=lua_newstate(tracked_alloc,&ledger,42);
+        assert(L);
+        lua_gc(L,LUA_GCSTOP);
+        assert(!luaL_loadstring(L,scripts[nested]));
+        if (nested) assert(lua_pcall(L,0,1,0)==LUA_OK);
+        lua_sethook(L,hook_stack_probe,LUA_MASKCALL,0);
+        hook_stack_calls=0;
+        hook_stack_nested=nested;
+        lua_pushvalue(L,1);
+        ledger.limit=ledger.watch_stack=(2*LUA_MINSTACK+5)*16;
+        assert(lua_pcall(L,0,1,0)==LUA_ERRMEM);
+        ledger.limit=0;
+        assert(hook_stack_calls==nested && ledger.resized>ledger.watch_stack);
+        assert(!strcmp(lua_tostring(L,-1),"not enough memory"));
+        lua_pop(L,1);
 
-    assert(lua_pcall(L,0,1,0)==LUA_OK);
-    assert(hook_stack_calls==1 && lua_tointeger(L,1)==42);
-    lua_close(L);
-    assert(!ledger.live);
+        hook_stack_calls=0;
+        assert(lua_pcall(L,0,1,0)==LUA_OK);
+        assert(hook_stack_calls==1+nested && lua_tointeger(L,1)==42);
+        lua_close(L);
+        assert(!ledger.live);
+    }
+}
+
+static int vararg_hook_tops[3], vararg_hook_events[3], vararg_hook_calls;
+
+static void vararg_hook_probe(lua_State *L,lua_Debug *ar) {
+    assert(vararg_hook_calls<3);
+    vararg_hook_tops[vararg_hook_calls]=lua_gettop(L);
+    vararg_hook_events[vararg_hook_calls++]=ar->event;
+}
+
+static void vararg_hook_stack_quota(void) {
+    static const struct {
+        const char *source;
+        int args, entered, calls, top[3], tail, result;
+    } cases[]={
+        {"return function(...) local a,b,c,d,e,f,g,h,i,j,k,p; p=42; "
+         "return p + (... or 0) end", 2, 0, 1, {14}, 0, 43},
+        {"local function f(x,...) local a,b,c,d,e,f,g,h,i,j,k,l; l=42; "
+         "local t=...; return l+x+t end; return function() "
+         "local a,b,c,d,e,v,g,h,i; local r=f(1,2,3); return r end",
+         0, 1, 2, {13,16}, 0, 45},
+        {"local function f(x,...t) local a,b,c,d,e,f,g,h,i,j,k,l; l=42; "
+         "return l+x+t[1] end; return function() "
+         "local a,b,c,d,e,v,g,h,i; local r=f(1,2,3); return r end",
+         0, 1, 2, {13,16}, 0, 45},
+        {"local function f(x,...) local a,b,c,d,e,f,g,h,i,j,k,l; l=42; "
+         "local t=...; return l+x+t end; return function() "
+         "local a,b,c,d,e,v,g,h,i; return f(1,2,3) end",
+         0, 1, 2, {13,16}, 1, 45},
+        {"local function f(x) local a,b,c,d,e,f,g,h,i,j,k; k=42; return k+x end; "
+         "local function g() return f(1) end; return function() "
+         "local a,b,c,d,e,v,g0,h,i; local r=g(); return r end",
+         0, 2, 3, {10,2,13}, 1, 43},
+    };
+    for (size_t i=0;i<sizeof(cases)/sizeof(*cases);i++) {
+        Ledger ledger={0};
+        lua_State *L=lua_newstate(tracked_alloc,&ledger,42);
+        assert(L);
+        lua_gc(L,LUA_GCSTOP);
+        assert(!luaL_loadstring(L,cases[i].source));
+        assert(lua_pcall(L,0,1,0)==LUA_OK);
+        lua_sethook(L,vararg_hook_probe,LUA_MASKCALL,0);
+        for (int retry=0;retry<2;retry++) {
+            lua_pushvalue(L,1);
+            for (int j=1;j<=cases[i].args;j++) lua_pushinteger(L,j);
+            vararg_hook_calls=0;
+            ledger.watch_stack=(2*LUA_MINSTACK+5)*16;
+            ledger.limit=retry ? 0 : ledger.watch_stack;
+            int status=lua_pcall(L,cases[i].args,1,0);
+            assert(lua_gettop(L)==2);
+            if (retry) {
+                assert(status==LUA_OK && lua_tointeger(L,-1)==cases[i].result);
+            } else {
+                assert(status==LUA_ERRMEM && ledger.resized>ledger.watch_stack);
+                assert(!strcmp(lua_tostring(L,-1),"not enough memory"));
+            }
+            assert(vararg_hook_calls==(retry ? cases[i].calls : cases[i].entered));
+            for (int j=0;j<vararg_hook_calls;j++) {
+                assert(vararg_hook_tops[j]==cases[i].top[j]);
+                int tail=cases[i].tail && j==cases[i].calls-1;
+                assert(vararg_hook_events[j]==(tail ? LUA_HOOKTAILCALL : LUA_HOOKCALL));
+            }
+            lua_pop(L,1);
+        }
+        lua_close(L);
+        assert(!ledger.live);
+    }
 }
 
 static void loop_quota(lua_State *L, Ledger *state) {
@@ -4280,6 +4359,13 @@ static void load_anchors(lua_State *L, Ledger *state) {
     assert(probe.calls==1 && lua_gettop(L)==2);
     lua_pop(L,1);
     probe=(LoadProbe){0};
+    state->reject_tag=LUA_NUMTYPES+1;
+    assert(lua_load(L,anchored_reader,&probe,"=anchor","t")==LUA_ERRMEM);
+    state->reject_tag=0;
+    assert(probe.calls==1 && lua_gettop(L)==2);
+    assert(lua_tointeger(L,1)==79 && !strcmp(lua_tostring(L,-1),"not enough memory"));
+    lua_pop(L,1);
+    probe=(LoadProbe){0};
     assert(lua_load(L,anchored_reader,&probe,"=anchor","t")==LUA_OK);
     if (sizeof(void *)==8) assert(state->function_bytes==40);
     assert(probe.calls==3 && lua_gettop(L)==2 && lua_isfunction(L,2));
@@ -4380,6 +4466,16 @@ static const char *prefix_reader(lua_State *L,void *ud,size_t *n) {
     }
     *n=0;
     return NULL;
+}
+
+static int guest_binary_reader(lua_State *L) {
+    PrefixReader *r=lua_touserdata(L,lua_upvalueindex(1));
+    if (r->calls==1) lua_gc(L,LUA_GCCOLLECT);
+    size_t n;
+    const char *part=prefix_reader(L,r,&n);
+    if (!part) return 0;
+    lua_pushlstring(L,part,n);
+    return 1;
 }
 
 static void binary_closure_quota(lua_State *L,Ledger *state) {
@@ -6719,10 +6815,12 @@ static void guest_load_quotas(lua_State *L, Ledger *state) {
         "return load('return 42')",
         "return load(...)"
     };
-    assert(!luaL_loadstring(L,"return 42"));
+    assert(!luaL_loadstring(L,"return function() return 42 end"));
+    lua_call(L,0,1);
     ConstructorChunk chunk={0};
     assert(!lua_dump(L,save_constructor,&chunk,0));
     lua_pop(L,1);
+    assert(chunk.used>41 && chunk.bytes[40]==0);
     for (int binary=0;binary<=1;binary++) {
         assert(!luaL_loadstring(L,scripts[binary]));
         for (int trial=0;trial<3;trial++) {
@@ -6748,6 +6846,30 @@ static void guest_load_quotas(lua_State *L, Ledger *state) {
         }
         lua_pop(L,1);
     }
+    assert(!luaL_loadstring(L,"return load(..., '=guest-binary-reader', 'b')"));
+    for (size_t split=40;split<=41;split++) {
+        PrefixReader r={&chunk,split,0};
+        lua_pushlightuserdata(L,&r);
+        lua_pushcclosure(L,guest_binary_reader,1);
+        lua_pushvalue(L,1);
+        lua_pushvalue(L,2);
+        state->reject_tag=LUA_TFUNCTION;
+        assert(lua_pcall(L,1,2,0)==LUA_OK);
+        state->reject_tag=0;
+        assert(r.calls==(split==40 ? 2 : 1));
+        assert(lua_isnil(L,-2) && !strcmp(lua_tostring(L,-1),"not enough memory"));
+        if (sizeof(void *)==8) assert(state->function_bytes==32);
+        lua_pop(L,2);
+        r.calls=0;
+        lua_pushvalue(L,1);
+        lua_pushvalue(L,2);
+        assert(lua_pcall(L,1,2,0)==LUA_OK);
+        assert(r.calls==2 && lua_isfunction(L,-2) && lua_isnil(L,-1));
+        lua_pop(L,1);
+        assert(lua_pcall(L,0,1,0)==LUA_OK && lua_tointeger(L,-1)==42);
+        lua_pop(L,2);
+    }
+    lua_pop(L,1);
 }
 
 typedef struct {
@@ -11125,6 +11247,7 @@ static void alloc_test(void) {
     callback_text_quota();
     guest_reader_closure_quota();
     hook_stack_quota();
+    vararg_hook_stack_quota();
     upvalue_conversion_quota();
     upvalue_conversion_gc();
     source_quota();

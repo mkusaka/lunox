@@ -86,6 +86,48 @@ impl Lua {
             && self.threads.yield_depth == Some(self.depth + 1)
     }
 
+    // A direct Lua CALL contributes the caller's function slot and the
+    // registers below the callee. The API base already includes the first
+    // Lua function, so stop at the first non-Lua or non-CALL boundary.
+    #[cfg(target_os = "linux")]
+    fn hook_call_prefix(&mut self) -> usize {
+        let mut frames = self
+            .debug_state
+            .stack
+            .iter()
+            .zip(&self.debug_state.locals)
+            .rev();
+        let Some((Function(owner), locals)) = frames.next() else {
+            return 0;
+        };
+        if !self.byte_functions.contains_key(owner) {
+            return 0;
+        }
+        let mut owner = *owner;
+        let mut prefix = locals.hidden_call_slots();
+        let mut caller_base = locals.hook_caller_base;
+        let mut entry_base = None;
+        for (index, (caller, locals)) in frames.enumerate() {
+            let Function(caller) = caller else { break };
+            if !self.byte_functions.contains_key(caller) {
+                break;
+            }
+            let Some(base) = caller_base.or_else(|| locals.registered_call_base(owner)) else {
+                break;
+            };
+            if index == 0 {
+                entry_base = Some(base);
+            }
+            prefix += base + locals.hidden_call_slots();
+            caller_base = locals.hook_caller_base;
+            owner = *caller;
+        }
+        if let Some(locals) = self.debug_state.locals.last_mut() {
+            locals.hook_caller_base = entry_base;
+        }
+        prefix
+    }
+
     // A native hook runs in the interrupted frame, with no call/return
     // events or debug-visible trampoline between it and the interrupted code.
     pub(in super::super) fn host_hook(
@@ -115,7 +157,12 @@ impl Lua {
             } else {
                 base
             };
-            if !self.callback_space(thread, prefix, values.len())? {
+            let nested = if matches!(event, "call" | "tail call") {
+                self.hook_call_prefix()
+            } else {
+                0
+            };
+            if !self.callback_space(thread, prefix + nested, values.len())? {
                 self.host_quota_error()?;
             }
         }

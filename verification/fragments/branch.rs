@@ -6,6 +6,65 @@ mod kernels;
 pub(crate) use kernels::*;
 
 verus! {
+// The endpoint after exactly `steps` ordinary VM JMP transfers.
+spec fn jump_walk(code:Seq<u32>, start:int, steps:nat) -> Option<int>
+    decreases steps,
+{
+    if steps==0 {
+        Some(start)
+    } else {
+        match jump_walk(code,start,(steps-1) as nat) {
+            Some(pc) if 0<=pc<code.len() && tag(code[pc])==56 => {
+                let dest=next_pc(code[pc],pc,Seq::empty(),Seq::empty(),code);
+                if 0<=dest<code.len() { Some(dest) } else { None }
+            }
+            _ => None,
+        }
+    }
+}
+
+proof fn jump_walk_starts_with_jump(code:Seq<u32>, start:int, steps:nat)
+    requires steps>0, jump_walk(code,start,steps).is_some(),
+    ensures 0<=start<code.len(), tag(code[start])==56,
+    decreases steps,
+{
+    reveal_with_fuel(jump_walk, 2);
+    if steps>1 {
+        assert(jump_walk(code,start,(steps-1) as nat).is_some());
+        jump_walk_starts_with_jump(code,start,(steps-1) as nat);
+    }
+}
+
+spec fn rewrites_at(code:Seq<u32>, pc:int, replacement:u32, steps:nat) -> bool {
+    let reached = jump_walk(code,pc,steps);
+    let target = reached.unwrap();
+    reached.is_some() && 0<=target<code.len() && steps<=100
+        && (steps==100 || tag(code[target])!=56)
+        && (if target==pc {
+            replacement==code[pc]
+        } else {
+            tag(code[pc])==56 && tag(replacement)==56 && pc+1+delta(replacement)==target
+        })
+}
+
+pub(crate) closed spec fn threaded_word(code:Seq<u32>, pc:int, replacement:u32) -> bool {
+    exists |steps:nat| #[trigger] rewrites_at(code,pc,replacement,steps)
+}
+
+proof fn threaded_dispatch(code:Seq<u32>, pc:int, replacement:u32, regs:Seq<Value>, constants:Seq<Value>)
+    requires
+        0<=pc<code.len(), threaded_word(code,pc,replacement), replacement!=code[pc],
+    ensures
+        valid(replacement,regs,constants,pc,code),
+        update(replacement,regs,constants,code,pc)==regs,
+        exists |steps:nat| 0<steps<=100 && #[trigger] jump_walk(code,pc,steps)==
+            Some(next_pc(replacement,pc,regs,constants,code)),
+{
+    let steps = choose |steps:nat| rewrites_at(code,pc,replacement,steps);
+    assert(steps > 0);
+    assert(jump_walk(code,pc,steps) == Some(next_pc(replacement,pc,regs,constants,code)));
+}
+
 proof fn displacement(b:u32)
     requires b <= 33554431,
     ensures tag(56u32 | (b << 7)) == 56, delta(56u32 | (b << 7)) == b-16777215,

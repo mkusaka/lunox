@@ -901,6 +901,8 @@ impl Lua {
     ) -> Result<Stop> {
         let mut redirects = 0;
         let mut tail = false;
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        let mut hook_caller_base = None;
         let mut name = None;
         let recovering = self.threads.overflow_handler == Some(self.threads.current);
         // The first heap activation already has a debug slot. Charge the
@@ -1178,6 +1180,10 @@ impl Lua {
                             if let Some(locals) = self.debug_state.locals.last_mut() {
                                 locals.redirects = redirects;
                                 locals.tail_call = tail;
+                                #[cfg(all(feature = "c-host", target_os = "linux"))]
+                                {
+                                    locals.hook_caller_base = hook_caller_base.take();
+                                }
                             }
                             self.transfer_hook(if tail { "tail call" } else { "call" }, &mut args)?;
                         } else if tail && let Some(row) = self.debug_state.stack.last_mut() {
@@ -1186,6 +1192,10 @@ impl Lua {
                             if let Some(locals) = self.debug_state.locals.last_mut() {
                                 locals.redirects = redirects;
                                 locals.tail_call = true;
+                                #[cfg(all(feature = "c-host", target_os = "linux"))]
+                                {
+                                    locals.hook_caller_base = hook_caller_base.take();
+                                }
                             }
                         }
                         // The entry hook is finished. Transfer ownership
@@ -1199,6 +1209,10 @@ impl Lua {
                         let mut frame = Frame::new(f, args)?;
                         if let Value::Function(id) = target {
                             frame.owner = Some(id);
+                        }
+                        #[cfg(all(feature = "c-host", target_os = "linux"))]
+                        {
+                            frame.inactive = self.enter_call_window(frame.owner);
                         }
                         stack.push(Activation::Lua(Box::new(frame)));
                     } else {
@@ -1486,11 +1500,28 @@ impl Lua {
                         return Err("missing coroutine frame".into());
                     };
                     tail = matches!(exit, ByteExit::TailCall(Value::Function(_), _));
+                    #[cfg(all(feature = "c-host", target_os = "linux"))]
+                    {
+                        // A tail call keeps the frame's position relative
+                        // to its original caller.
+                        hook_caller_base = if tail && self.peer.is_some() {
+                            self.debug_state
+                                .locals
+                                .last()
+                                .and_then(|locals| locals.hook_caller_base)
+                        } else {
+                            None
+                        };
+                    }
                     if self.threads.yield_depth == Some(self.depth + 1) {
                         if let ByteExit::Return(values) = &mut exit {
                             self.transfer_hook("return", values)?;
                         }
                         self.debug_state.pop();
+                    }
+                    #[cfg(all(feature = "c-host", target_os = "linux"))]
+                    if matches!(exit, ByteExit::Return(_)) && self.shares_call_window() {
+                        frame.save_return_window(self);
                     }
                     #[cfg(all(feature = "c-host", target_os = "linux"))]
                     if matches!(exit, ByteExit::Return(_))
@@ -1567,6 +1598,14 @@ impl Lua {
             // Closing the running thread bypasses pcall recovery points.
             let closing = self.threads.closing_self();
             let Some((index, base)) = catching_boundary(stack, closing) else {
+                #[cfg(all(feature = "c-host", target_os = "linux"))]
+                if self.unrecoverable() {
+                    for entry in &mut *stack {
+                        if let Activation::Lua(frame) = entry {
+                            frame.reveal_inactive();
+                        }
+                    }
+                }
                 return Err(message);
             };
             // xpcall inspects the failing frames before unwinding. A

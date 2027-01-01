@@ -2143,7 +2143,9 @@ verus! {
 //     if (!closure) client_oom(L);
 //     int64_t id=push_reserved_closure(L,handle,n,closure,bytes);
 //     if (!id || id==INT64_MIN) abort();
-//     publish_function(L,id<0 ? -id : id,closure,bytes,fn);
+//     closure->bytes=bytes;
+//     closure->prototype=NULL;
+//     publish_function(L,id<0 ? -id : id,closure);
 //     if (id<0) R("allocationgc",0,0);
 // }
 // END client_closure_checkpoint
