@@ -61,8 +61,9 @@ static void release_identity(lua_State *L, Identity **slot) {
 #include "../c-host/resize.inc"
 
 static void transaction(size_t hash, size_t array, size_t h, size_t a,
-                        int existing, int custom, int deny, int confirm) {
+                        int existing, int custom, int parser, int deny, int confirm) {
     lua_State L = {.alloc = !custom};
+    int backed = custom || parser;
     object = (ObjectAddress){.identity = {NULL, 3}};
     entry = existing ? &object.identity : NULL;
     attempts = created = 0;
@@ -75,8 +76,8 @@ static void transaction(size_t hash, size_t array, size_t h, size_t a,
         if (old[i]) object.capacity[i] = (Capacity){&tokens[i], old[i]};
     }
     PendingResize pending = {0};
-    int ok = begin_resize(&L, &pending, 3, layout);
-    int required = !existing + (custom && h != 0) + (custom && a && a != old[1]);
+    int ok = begin_resize(&L, &pending, 3, layout, constructor_alloc, parser);
+    int required = !existing + (backed && h != 0) + (backed && a && a != old[1]);
     assert(ok == (deny == 0 || deny > required));
     if (ok) {
         assert(pending.address == &object && pending.id == 3);
@@ -89,10 +90,10 @@ static void transaction(size_t hash, size_t array, size_t h, size_t a,
     if (entry) assert(entry == &object.identity && entry->id == 3);
     for (int i = 0; i < 2; ++i) {
         Capacity part = object.capacity[i];
-        size_t expected = !commit ? old[i] : (custom ? (size_t)layout[i] : 0);
+        size_t expected = !commit ? old[i] : (backed ? (size_t)layout[i] : 0);
         assert(part.bytes == expected);
         assert((part.data != NULL) == (expected != 0));
-        if (!commit || (custom && i == 1 && array == a && existing))
+        if (!commit || (backed && i == 1 && array == a && existing))
             assert(part.data == (old[i] ? &tokens[i] : NULL));
         else if (expected)
             assert(part.data == &tokens[2] || part.data == &tokens[3]);
@@ -118,14 +119,16 @@ static size_t any_size(void) {
 }
 int main(void) {
     transaction(any_size(), any_size(), any_size(), any_size(),
-                any_size() != 0, any_size() != 0, (int)(any_size() % 4), any_size() != 0);
+                any_size() != 0, any_size() != 0, any_size() != 0,
+                (int)(any_size() % 4), any_size() != 0);
 }
 #else
 int main(void) {
     const size_t cases[] = {0, 1, 31, 1024, SIZE_MAX};
     for (int i = 0; i < 625; ++i)
-        for (int b = 0; b < 32; ++b)
+        for (int b = 0; b < 64; ++b)
             transaction(cases[i % 5], cases[(i / 5) % 5], cases[(i / 25) % 5],
-                        cases[i / 125], b & 1, (b >> 1) & 1, (b >> 2) & 3, b >> 4);
+                        cases[i / 125], b & 1, (b >> 1) & 1, (b >> 2) & 1,
+                        (b >> 3) & 3, b >> 5);
 }
 #endif

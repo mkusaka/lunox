@@ -335,7 +335,9 @@ These premises may stay, by name, in any rule:
   heap. The dispatch entry covers how they are requested and delivered;
 - closing: leaving a scope runs its close methods under the `Closing`
   contract. The suspension entry covers their execution;
-- numbers: conversion between decimal text and binary64 is exact;
+- numbers: conversion between decimal text and binary64 is exact, and a
+  binary64 operation is a fixed function of its operands. The folder and
+  the VM must be shown to call the same one;
 - resources: allocation succeeds and a new table is fresh;
 - observers: line records, local names and hooks change no value. Tests
   compare what they report.

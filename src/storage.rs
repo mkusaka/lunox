@@ -733,6 +733,18 @@ impl Table {
         Ok(())
     }
 
+    #[cfg(all(feature = "c-host", target_os = "linux"))]
+    pub(super) fn parser_cache_blocks(&self) -> Result<[u64; 2]> {
+        // The client stores the main closure's node, while the worker
+        // owns the scanner entries and the newly anchored cache.
+        let occupied = self.sparse.len() - self.holes;
+        let slots = growth::round_slots(occupied + 2, false).ok_or("table overflow")?;
+        Ok(capacity_blocks(
+            self.array.capacity(),
+            self.sparse.capacity().max(slots),
+        ))
+    }
+
     // Pointer-free equivalent of Lua's size histogram. Only recompute it
     // when both insertion areas are full. A long dense prefix can grow in
     // place; appends do not scan or rebuild the existing entries.

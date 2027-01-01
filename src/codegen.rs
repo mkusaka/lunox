@@ -2,22 +2,24 @@
 //! Each expression owns its destination register and all higher temporaries.
 use crate::chunk::{Constant, MAX_SHORT_STRING, Proto};
 use crate::compiler::{Block, Expr, FunctionLines, Stmt};
-use crate::kernels::assignment::Place;
 use crate::kernels::branch::thread_jumps;
 use crate::kernels::closure_lowering::child_vararg_flags;
 #[cfg(kani)]
 use crate::kernels::constructor::constructor_hints;
 use crate::kernels::emitter::byte;
 use crate::kernels::environment::child_environment;
-use crate::kernels::expression::{expression, global, read};
-use crate::kernels::goto_lowering::{Label, collect_labels, label_scope};
+use crate::kernels::expression::expression;
+use crate::kernels::global_declaration::global_declaration;
+use crate::kernels::goto_lowering::{
+    Label, collect_labels, goto_level, patch_labels, record_scoped_goto,
+};
 use crate::kernels::main_lowering::main_environment;
 #[cfg(any(test, kani))]
 use crate::kernels::operands::short_constant;
 #[cfg(test)]
 use crate::kernels::sequence::has_closer;
 use crate::kernels::sequence::specialize_code;
-use crate::kernels::statement::{adjust, parameter_slots, statements, store};
+use crate::kernels::statement::{parameter_slots, statements};
 #[cfg(test)]
 use crate::kernels::upvalues::child_upvalue;
 use crate::kernels::upvalues::descriptors;
@@ -187,7 +189,9 @@ impl Lowered {
         if let Some(ids) = identifiers
             && !ids.names.is_empty()
         {
-            origin.bind_identifiers(&mut self.proto, &ids.names);
+            self.proto
+                .bind_literal_owners(&|bytes| ids.names.get(bytes.as_ref()).cloned());
+            origin.bind_debug_identifiers(&self.proto, &ids.names);
         }
         (self.proto, origin)
     }
@@ -209,15 +213,7 @@ impl Origin {
 
     // The label, if long, already occupies the first slot. Only the
     // scanner's identifiers and literals share an ownership domain.
-    fn bind_identifiers(&mut self, proto: &mut Proto, ids: &HashSet<std::rc::Rc<Vec<u8>>>) {
-        for item in &mut proto.constants {
-            if let Constant::Bytes(bytes) = item
-                && bytes.len() > MAX_SHORT_STRING
-                && let Some(owner) = ids.get(bytes.as_ref())
-            {
-                *bytes = owner.clone();
-            }
-        }
+    fn bind_debug_identifiers(&mut self, proto: &Proto, ids: &HashSet<std::rc::Rc<Vec<u8>>>) {
         for name in Self::names(proto).skip(usize::from(proto.source.is_some())) {
             if name.len() > MAX_SHORT_STRING {
                 self.names.push(
@@ -230,16 +226,16 @@ impl Origin {
         if let Some(children) = &mut self.children {
             for (child, body) in std::rc::Rc::make_mut(children)
                 .iter_mut()
-                .zip(&mut proto.protos)
+                .zip(&proto.protos)
             {
-                child.bind_identifiers(body, ids);
+                child.bind_debug_identifiers(body, ids);
             }
         }
     }
 }
 
 pub(crate) struct Generator<'a> {
-    children: Vec<Origin>,
+    pub(crate) children: Vec<Origin>,
     pub(crate) literals: Option<std::collections::HashMap<Literal, usize>>,
     pub(crate) debug_slots: Vec<usize>,
     pub(crate) indexed_vararg: Option<String>,
@@ -248,6 +244,7 @@ pub(crate) struct Generator<'a> {
     pub(crate) previous_line: u32,
     pub(crate) last_line: u32,
     labels: Vec<std::collections::HashMap<String, Label>>,
+    pub(crate) last_label_pc: usize,
     pub(crate) proto: Proto,
     pub(crate) top: usize,
     pub(crate) locals: Vec<(String, usize)>,
@@ -277,19 +274,13 @@ impl Generator<'_> {
         self.end_locals_encoded(top, String::into_bytes);
     }
 
-    // All child descriptors have resolved their captures before this
-    // point. Transfer each UTF-8 allocation directly to the debug record.
-    fn finish(mut self) -> Lowered {
-        self.finish_debug(String::into_bytes, |captures| {
+    fn finish(self) -> Lowered {
+        self.finish_with_names(String::into_bytes, |captures| {
             captures
                 .into_iter()
                 .map(|name| Some(name.into_bytes()))
                 .collect()
-        });
-        Lowered {
-            proto: self.proto,
-            children: self.children,
-        }
+        })
     }
 
     pub(crate) fn return_adjustment(&self) -> usize {
@@ -351,6 +342,7 @@ impl Generator<'_> {
             previous_line: info.first,
             last_line: info.first,
             labels: Vec::new(),
+            last_label_pc: 0,
             proto: Proto {
                 source: source.or_else(|| info.source.as_deref().cloned()),
                 line_defined: info.first,
@@ -417,22 +409,15 @@ impl Generator<'_> {
 
     #[cold]
     pub(crate) fn close_labels(&mut self, start: usize) -> Result<()> {
-        for label in self
-            .labels
-            .pop()
-            .ok_or("missing label scope")?
-            .into_values()
-        {
-            label.patch(&mut self.proto.code, start)?;
-        }
-        Ok(())
+        let labels = self.labels.pop().ok_or("missing label scope")?;
+        patch_labels(labels, &mut self.proto.code, start)
     }
 
     // The statements whose lowering has no theorem yet; the rest are
     // dispatched by \`statement\` in kernels/statement.rs.
     pub(crate) fn other_statement(&mut self, stmt: &Stmt) -> Result<()> {
         match stmt {
-            Stmt::Global(names, exprs) => self.global_declaration(names, exprs),
+            Stmt::Global(names, exprs) => global_declaration(self, names, exprs),
             Stmt::LocalFunction(name, expr) => self.local_function(name, expr),
             Stmt::Label(name) => self.mark_label(name),
             Stmt::Goto(name) => self.jump_to(name),
@@ -451,33 +436,6 @@ impl Generator<'_> {
         }
     }
 
-    #[inline(never)]
-    fn global_declaration(&mut self, names: &[String], exprs: &[Expr]) -> Result<()> {
-        let base = self.top;
-        let mut next = base;
-        let mut globals = Vec::with_capacity(names.len());
-        for name in names {
-            globals.push(global(self, name, &mut next)?);
-        }
-        adjust(self, exprs, next, names.len())?;
-        for (i, (place, key)) in globals.into_iter().enumerate().rev() {
-            // checkglobal builds a fresh access after the RHS. A long
-            // captured key has separate GETUPVALs for its check and store.
-            let temp = next + i + 1;
-            self.register(temp)?;
-            let check = if matches!(place, Place::Index(..)) {
-                let mut scratch = temp;
-                global(self, &names[i], &mut scratch)?.0
-            } else {
-                place
-            };
-            read(self, temp, check)?;
-            self.emit_global_check(temp, key)?;
-            store(self, place, next + i)?;
-        }
-        Ok(())
-    }
-
     fn local_function(&mut self, name: &str, expr: &Expr) -> Result<()> {
         let base = self.top;
         self.bind_child_slot(name);
@@ -493,20 +451,15 @@ impl Generator<'_> {
             .last_mut()
             .and_then(|m| m.get_mut(name))
             .ok_or("missing label")?;
-        label.mark(self.proto.code.len());
+        label.mark(self.proto.code.len(), &mut self.last_label_pc);
         Ok(())
     }
 
     #[cold]
     fn jump_to(&mut self, name: &str) -> Result<()> {
-        let scope = label_scope(&self.labels, name).ok_or("unresolved goto")?;
-        let level = self.labels[scope][name].level;
+        let (scope, level) = goto_level(&self.labels, name).ok_or("unresolved goto")?;
         let pc = self.reserve_goto(level)?;
-        self.labels[scope]
-            .get_mut(name)
-            .ok_or("missing label")?
-            .record(pc);
-        Ok(())
+        record_scoped_goto(&mut self.labels, scope, name.to_owned(), pc)
     }
 }
 
@@ -534,6 +487,7 @@ fn main_generator(lines: Option<&[u32]>, source: Option<Vec<u8>>) -> Generator<'
         previous_line: 0,
         last_line: 0,
         labels: Vec::new(),
+        last_label_pc: 0,
         proto: Proto {
             source,
             flags: PF_VAHID,
@@ -608,7 +562,13 @@ mod tests {
                     false,
                 )?;
                 let lowered = lower_main(&body, Some(&lines), Some((*label).clone()))?;
-                let (proto, root) = lowered.into_source(&lines, &ids);
+                let (mut proto, root) = lowered.into_source(&lines, &ids);
+                let (without_lines, _) =
+                    lower_main(&body, None, Some((*label).clone()))?.into_source(&lines, &ids);
+                assert!(!proto.debug.line_deltas.is_empty());
+                assert!(without_lines.debug.line_deltas.is_empty());
+                proto.debug = without_lines.debug.clone();
+                assert_eq!(proto, without_lines);
                 let child = &root.children()[0];
                 if n == 40 {
                     assert!(ids.is_none());
@@ -622,7 +582,12 @@ mod tests {
                 assert!(Rc::ptr_eq(&child.names[0], &label));
                 assert!(!Rc::ptr_eq(owner, &label));
                 assert!(Rc::ptr_eq(owner, &child.names[1]));
-                for p in [&proto, &proto.protos[0]] {
+                for p in [
+                    &proto,
+                    &proto.protos[0],
+                    &without_lines,
+                    &without_lines.protos[0],
+                ] {
                     assert!(
                         p.constants
                             .iter()
@@ -1806,6 +1771,19 @@ print(obj:sum(1),get():sum(2),obj:abcdefghijklmnopqrstuvwxyz0123456789abcdef(3),
     }
 
     #[test]
+    fn binary_spans_do_not_depend_on_line_recording() -> Result<()> {
+        let (body, lines) =
+            crate::compiler::parse(b"local a = 7\nreturn a +\n 1, a ==\n 7, a and\n 2")?;
+        let mut recorded = lower(&body, Some(&lines), None)?;
+        let unrecorded = lower(&body, None, None)?;
+        assert!(recorded.debug.line_deltas.iter().any(|&delta| delta != 0));
+        assert!(unrecorded.debug.line_deltas.is_empty());
+        recorded.debug = unrecorded.debug.clone();
+        assert_eq!(recorded, unrecorded);
+        Ok(())
+    }
+
+    #[test]
     fn large_line_jumps_reset_the_absolute_record_interval() -> Result<()> {
         let source = format!(
             "return function(x) x=x+1; {}{}end",
@@ -1915,6 +1893,28 @@ print(obj:sum(1),get():sum(2),obj:abcdefghijklmnopqrstuvwxyz0123456789abcdef(3),
         let mut generator = main_generator(None, None);
         statements(&mut generator, &block, false)?;
         assert_eq!(generator.labels.capacity(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn nil_fusion_keeps_the_marked_entry() -> Result<()> {
+        use crate::kernels::statement::merge_nil;
+
+        let mut g = main_generator(None, None);
+        g.declare_labels(&compile(b"::entry::")?, false)?;
+        g.emit(Op::Loadnil, 0, 0, 0)?;
+        g.mark_label("entry")?;
+        g.emit(Op::Loadnil, 1, 0, 0)?;
+        let marked = g.proto.code.clone();
+        merge_nil(&mut g, 1)?;
+        assert_eq!(g.proto.code, marked);
+
+        g.emit(Op::Loadnil, 0, 0, 0)?;
+        merge_nil(&mut g, 2)?;
+        assert_eq!(g.proto.code.len(), 2);
+        assert_eq!(g.proto.code[0], marked[0]);
+        let fused = Instruction(g.proto.code[1]);
+        assert_eq!((fused.a(), fused.b()), (0, 1));
         Ok(())
     }
 
@@ -2125,6 +2125,10 @@ print(obj:sum(1),get():sum(2),obj:abcdefghijklmnopqrstuvwxyz0123456789abcdef(3),
             ),
             ("(-p)", vec![("UNM", 2)]),
             ("not p", vec![("NOT", 2)]),
+            (
+                "not (true and p)",
+                vec![("LOADFALSE", 1), ("TEST", 1), ("JMP", 0), ("NOT", 2)],
+            ),
             ("p.x", vec![("GETFIELD", 2)]),
             ("p[p]", vec![("GETTABLE", 2)]),
             ("nil or -p", vec![("UNM", 2)]),
@@ -2134,6 +2138,10 @@ print(obj:sum(1),get():sum(2),obj:abcdefghijklmnopqrstuvwxyz0123456789abcdef(3),
             ("(p())", vec![("MOVE", 1), ("CALL", 1)]),
             ("p..p", vec![("MOVE", 1), ("MOVE", 2), ("CONCAT", 1)]),
             ("p and -p", vec![("TESTSET", 1), ("JMP", 0), ("UNM", 1)]),
+            (
+                "not (p and p)",
+                vec![("NOT", 1), ("TEST", 1), ("JMP", 0), ("NOT", 1)],
+            ),
         ];
         for (keys, table) in [(&pending[..], 1), (&settled[..], 2)] {
             for (key, words) in keys {

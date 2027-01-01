@@ -7,22 +7,27 @@ use crate::kernels::accounting::{
     DispatchDepth, charge_substitution, enter_dispatch_depth, enter_run, leave_dispatch_depth,
     protected_dispatch_floor, repay_boundary, repay_call, repay_region, repay_substitution,
 };
+use crate::kernels::handler_frames::{
+    finish_traced_rows, pop_traced_row, trace_entry, traced_at, trim_traced_rows,
+};
 #[cfg(feature = "c-host")]
 use crate::kernels::host_threads::resume_count;
 pub(super) use crate::kernels::protected::forward_protected_overflow;
-use crate::kernels::protected::{charged_depth, normal_close_depth, resume_closer};
+use crate::kernels::protected::{
+    charged_depth, normal_close_depth, recovery_handler, resume_closer,
+};
 use crate::kernels::reachability::{ThreadPart, scan_thread};
 use crate::kernels::return_route::{ReturnTo, return_to};
 use crate::kernels::scoped::scoped;
 #[cfg(feature = "c-host")]
 use crate::kernels::transitions::host_entry;
 use crate::kernels::transitions::{
-    ChildStep, Failure, Follow, ResetStep, State, Unwound, begin_close, catching_boundary,
-    drive_children, enter_pairs, enter_protected, enter_resume_guards, enter_resume_level,
-    exchange, follow, kind, leave_boundary, leave_frame, pairs_results, park_activation,
-    park_child, pop_frame, protected_count, publish, push_frame, rebase_pairs, recover_closer,
-    recover_frames, rejoin_unwound, reset_frames, resume_body_error, resume_refusal, resume_state,
-    return_success, store_state,
+    ChildStep, Failure, Follow, ResetStep, State, Unwound, begin_thread_close, catching_boundary,
+    close_refusal, drive_children, enter_pairs, enter_protected, enter_resume_guards,
+    enter_resume_level, exchange, follow, kind, leave_boundary, leave_frame, pairs_results,
+    park_activation, park_child, pop_frame, protected_count, publish, push_frame, rebase_pairs,
+    recover_closer, recover_frames, rejoin_unwound, reset_frames, resume_body_error,
+    resume_thread_state, return_success, store_state,
 };
 
 pub(crate) enum Activation {
@@ -138,16 +143,6 @@ impl ProtectedHandler {
             #[cfg(feature = "c-host")]
             Self::Slot(cell) => roots.slot(cell),
         }
-    }
-}
-
-fn recovery_handler(frame: &Activation, resumed: bool) -> Option<&ProtectedHandler> {
-    if resumed {
-        return None;
-    }
-    match frame {
-        Activation::Protected(handler, _) => handler.as_ref(),
-        _ => None,
     }
 }
 
@@ -679,6 +674,22 @@ struct Child {
     dispatch_depth: DispatchDepth,
 }
 
+pub(crate) trait FailedRows<T> {
+    fn inspectable(entry: &T) -> bool;
+    fn publish_failed(&mut self, entry: T) -> bool;
+}
+
+pub(crate) trait HeapRows {
+    fn pop_heap_row(&mut self);
+}
+
+impl HeapRows for super::debug::DebugState {
+    #[inline(always)]
+    fn pop_heap_row(&mut self) {
+        self.pop();
+    }
+}
+
 pub(crate) trait ChildLoop<C, A, R, S> {
     fn step(&mut self, children: &mut Vec<C>, action: A) -> ChildStep<R, S>;
     fn push_child(&mut self, children: &mut Vec<C>, request: R) -> A;
@@ -822,7 +833,7 @@ impl ResetClosing for Lua {
         let outcome = match step {
             // The call of the close method is itself a native level.
             Unwound::Closer(value) => {
-                match super::protected_native_error(self.native_depth - 1, self.sync_dispatches) {
+                match close_refusal(self.native_depth, self.sync_dispatches) {
                     Some(error) => {
                         self.pending_error = None;
                         Err(error.into())
@@ -1040,9 +1051,7 @@ impl Lua {
         }
         self.native_depth = floor;
         self.sync_dispatches = dispatches;
-        for _ in traced {
-            self.debug_state.pop();
-        }
+        finish_traced_rows(traced, &mut self.debug_state);
         match result {
             Ok(Stop::Return(values)) => Ok(values),
             Ok(Stop::Yield(_) | Stop::Resume(_)) => {
@@ -1135,14 +1144,11 @@ impl Lua {
     // later activation gets its own, and keeps it through return or
     // recovery.
     fn trace_heap_entry(&self, stack: &[Activation], traced: &mut Vec<usize>) -> bool {
-        if self.threads.yield_depth == Some(self.depth + 1) {
-            return true;
-        }
-        if stack.is_empty() {
-            return false;
-        }
-        traced.push(stack.len());
-        true
+        trace_entry(
+            traced,
+            stack.len(),
+            self.threads.yield_depth == Some(self.depth + 1),
+        )
     }
 
     fn run_stack(
@@ -1322,13 +1328,10 @@ impl Lua {
                         self.debug_state.drop_guard();
                         self.native_depth -= 1;
                         let mut values = vec![Value::Bool(false), error];
-                        let traced_return = traced.last() == Some(&stack.len());
+                        let traced_return = traced_at(traced, stack.len());
                         if self.threads.yield_depth == Some(self.depth + 1) || traced_return {
                             self.transfer_hook("return", &mut values)?;
-                            self.debug_state.pop();
-                            if traced_return {
-                                traced.pop();
-                            }
+                            pop_traced_row(traced, &mut self.debug_state, traced_return);
                         }
                         action = ByteExit::Return(values);
                         continue;
@@ -1750,10 +1753,9 @@ impl Lua {
                             }
                             SubstitutionStep::Return(mut values) => {
                                 let mark = frame.mark();
-                                if traced.last() == Some(&(stack.len() - 1)) {
+                                if traced_at(traced, stack.len() - 1) {
                                     self.transfer_hook("return", &mut values)?;
-                                    self.debug_state.pop();
-                                    traced.pop();
+                                    pop_traced_row(traced, &mut self.debug_state, true);
                                 }
                                 pop_frame(stack);
                                 self.roots.restore(mark);
@@ -1817,13 +1819,10 @@ impl Lua {
                             }
                             _ => None,
                         };
-                        let traced_return = traced.last() == Some(&stack.len());
+                        let traced_return = traced_at(traced, stack.len());
                         if self.threads.yield_depth == Some(self.depth + 1) || traced_return {
                             self.transfer_hook("return", &mut values)?;
-                            self.debug_state.pop();
-                            if traced_return {
-                                traced.pop();
-                            }
+                            pop_traced_row(traced, &mut self.debug_state, traced_return);
                         }
                         action = ByteExit::Return(values);
                         continue;
@@ -1921,12 +1920,11 @@ impl Lua {
                             frame.restore_caller(owner, caller);
                         }
                     }
-                    if traced.last() == Some(&stack.len()) {
+                    if traced_at(traced, stack.len()) {
                         if let ByteExit::Return(values) = &mut exit {
                             self.transfer_hook("return", values)?;
                         }
-                        self.debug_state.pop();
-                        traced.pop();
+                        pop_traced_row(traced, &mut self.debug_state, true);
                     }
                     frame.close(self, Ok(exit))?
                 }
@@ -1944,12 +1942,10 @@ impl Lua {
         self.debug_state.add_guards(protected_count(stack));
         let mut traced = Vec::new();
         let result = self.resume_traced(stack, action, outer, false, &mut traced, false);
-        self.debug_state.guards = guards;
-        self.native_depth = outer;
+        exchange(&mut self.debug_state.guards, guards);
+        exchange(&mut self.native_depth, outer);
         if result.is_ok() || !self.unrecoverable() {
-            for _ in traced {
-                self.debug_state.pop();
-            }
+            finish_traced_rows(traced, &mut self.debug_state);
         }
         result
     }
@@ -2287,10 +2283,7 @@ impl Lua {
         }
         // Keep the register frames for pending closers, but remove
         // failed activations from the debugger before entering __close.
-        while traced.last().is_some_and(|slot| *slot > index) {
-            traced.pop();
-            self.debug_state.pop();
-        }
+        trim_traced_rows(traced, &mut self.debug_state, index);
         if let Some(depth) = base {
             while self.debug_state.stack.len() > depth {
                 self.debug_state.pop()
@@ -2358,20 +2351,8 @@ impl Lua {
         let counted = self.peer.is_none();
         #[cfg(not(feature = "c-host"))]
         let counted = true;
-        let Some(state) = self.threads.states.get_mut(&id) else {
-            let message = resume_refusal(
-                id,
-                self.threads.current,
-                remote_main,
-                None,
-                counted,
-                self.native_depth,
-            )
-            .unwrap_or("cannot resume dead coroutine");
-            return Err(bytes(message));
-        };
-        let (mut stack, mut action) = resume_state(
-            state,
+        let (mut stack, mut action) = resume_thread_state(
+            &mut self.threads.states,
             args,
             id,
             self.threads.current,
@@ -2466,7 +2447,7 @@ impl Lua {
             #[cfg(feature = "c-host")]
             parent,
         } = entry;
-        self.debug_state.guards = guards;
+        exchange(&mut self.debug_state.guards, guards);
         #[cfg(feature = "c-host")]
         {
             (self.threads.peer_recovered, self.threads.peer_resume_depth) = parent;
@@ -2640,8 +2621,8 @@ impl Lua {
         if !remote_main && id == 0 {
             return Err("cannot close a normal coroutine".into());
         }
-        let state = self.threads.states.entry(id).or_insert(State::Dead);
-        let Some((mut stack, error)) = begin_close(state, shutdown) else {
+        let Some((mut stack, error)) = begin_thread_close(&mut self.threads.states, id, shutdown)
+        else {
             return Err(format!(
                 "cannot close a {} coroutine",
                 self.threads.status(id)
@@ -3831,12 +3812,14 @@ impl Lua {
                     if pending.is_none() {
                         *message = text;
                     }
-                    if let Some(registers) = registers {
+                    if let Some((registers, label)) = registers {
                         slots = registers;
                         let error = pending.unwrap_or_else(|| self.generated_diagnostic(message));
-                        if !self.host_allocation_error(&error) {
-                            slots.push(error.clone());
-                        }
+                        let diagnostic =
+                            (!self.host_allocation_error(&error)).then(|| error.clone());
+                        crate::kernels::handler_frames::finish_diagnostic_row(
+                            &mut slots, label, diagnostic,
+                        );
                         self.pending_error = Some(error);
                     } else {
                         self.pending_error = pending;

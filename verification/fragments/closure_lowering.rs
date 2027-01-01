@@ -91,14 +91,14 @@ proof fn fallthrough_returns_empty(a:Gen,body:Gen,raw:Gen,st:Block,x:Ctx,c:Snaps
         statement::runs(a,Gen { top:a.top,..body },statement::block_meaning(st,a.scope)),
         statement::begins(a.code.len() as int,Gen { top:a.top,..body },x,raw.code,c),
         capture::detached(&x.l,a.top),
-        statement::block_run(st,a.scope,x,store(a,x,c)).is_some(),
-        statement::block_run(st,a.scope,x,store(a,x,c)).unwrap().0 is Normal,
+        statement::linear_block_run(st,a.scope,x,store(a,x,c)).is_some(),
+        statement::linear_block_run(st,a.scope,x,store(a,x,c)).unwrap().0 is Normal,
         raw.code.len()==special.len(), forall |i:int| 0<=i<raw.code.len() ==>
             crate::lowering::fixed::sequence::rewritten(raw.code[i],#[trigger] special[i]),
         crate::branch::same_jump_exits(special,finished),
     ensures
         return_trace(x.l,finished,c,d,Seq::empty(),heap(x.l,d)), d.3==body.code.len(),
-        store(Gen { top:a.top,..body },x,d)==statement::block_run(st,a.scope,x,store(a,x,c)).unwrap().1,
+        store(Gen { top:a.top,..body },x,d)==statement::linear_block_run(st,a.scope,x,store(a,x,c)).unwrap().1,
 {
     let clipped=Gen { top:a.top,..body };
     let meaning=statement::block_meaning(st,a.scope);

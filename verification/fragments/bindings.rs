@@ -39,7 +39,6 @@ struct Layout {
     hidden:bool,
     fixed:usize,
     args:Vec<Value>,
-    spill:usize,
     n_token:u64,
     regs:Vec<usize>,
     up:Vec<usize>,
@@ -146,13 +145,70 @@ fn resolve(l:&Layout, cells:&Vec<Value>, src:Source) -> (v:Value)
     }
 }
 
+// Exact integer binary64 keys alias integer keys, including both zeros.
+pub(super) open spec fn float_key(bits:u64) -> Option<Value> {
+    let mag=bits & 0x7fff_ffff_ffff_ffffu64;
+    let e=mag >> 52u64;
+    let sig=(mag & 0x000f_ffff_ffff_ffffu64) | (1u64 << 52u64);
+    let neg=bits>>63u64!=0;
+    if mag>0x7ff0_0000_0000_0000u64 { None }
+    else if mag==0 { Some(Value::Int(0)) }
+    else if !(1023<=e<=1086) { Some(Value::FloatBits(bits)) }
+    else {
+        let n=if e<=1075 { sig >> ((1075-e) as u64) } else { sig << ((e-1075) as u64) };
+        if (e<=1075 && (n << ((1075-e) as u64))!=sig) || (!neg && n>i64::MAX as u64)
+            || (neg && n>(1u64<<63u64)) { Some(Value::FloatBits(bits)) }
+        else { Some(Value::Int(if neg { (-(n as int)) as i64 } else { n as i64 })) }
+    }
+}
+
+pub(super) open spec fn table_key(v:Value) -> Option<Value> {
+    match v {
+        Value::Nil => None,
+        Value::FloatBits(bits) => float_key(bits),
+        Value::FloatImmediate(n) => Some(Value::Int(n)),
+        _ => Some(v),
+    }
+}
+
+fn normalize_key(v:Value) -> (out:Option<Value>)
+    ensures out==table_key(v),
+{
+    match v {
+        Value::Nil => None,
+        Value::FloatImmediate(n) => Some(Value::Int(n)),
+        Value::FloatBits(bits) => {
+            let mag=bits & 0x7fff_ffff_ffff_ffffu64;
+            if mag>0x7ff0_0000_0000_0000u64 { return None; }
+            if mag==0 { return Some(Value::Int(0)); }
+            let e=mag >> 52u64;
+            if !(1023<=e && e<=1086) { return Some(v); }
+            let sig=(mag & 0x000f_ffff_ffff_ffffu64) | (1u64 << 52u64);
+            let n=if e<=1075 {
+                let shift=1075-e;
+                let n=sig >> shift;
+                if (n << shift)!=sig { return Some(v); }
+                n
+            } else { sig << (e-1075) };
+            let neg=bits>>63u64!=0;
+            if (!neg && n>i64::MAX as u64) || (neg && n>(1u64<<63u64)) { return Some(v); }
+            Some(Value::Int(if neg { (-(n as i128)) as i64 } else { n as i64 }))
+        },
+        _ => Some(v),
+    }
+}
+
+spec fn same_address(a:Address,b:Address) -> bool {
+    a.table==b.table && table_key(a.key).is_some() && table_key(a.key)==table_key(b.key)
+}
+
 // A nil write shadows every earlier binding, including a non-nil one.
 spec fn raw(log:Seq<Entry>, addr:Address) -> Value
     decreases log.len()
 {
     if log.len()==0 { Value::Nil } else {
         match log.last() {
-            Entry::Write { at, value } if at == addr => value,
+            Entry::Write { at, value } if same_address(at, addr) => value,
             _ => raw(log.drop_last(),addr),
         }
     }
@@ -161,10 +217,11 @@ spec fn raw(log:Seq<Entry>, addr:Address) -> Value
 fn lookup(log:&Vec<Entry>, addr:Address) -> (v:Value)
     ensures v==raw(log@,addr),
 {
+    let key=normalize_key(addr.key);
     let mut n=log.len();
     assert(log@.take(n as int) =~= log@);
     while n > 0
-        invariant n<=log.len(), raw(log@.take(n as int),addr)==raw(log@,addr),
+        invariant n<=log.len(), key==table_key(addr.key), raw(log@.take(n as int),addr)==raw(log@,addr),
         decreases n,
     {
         let ghost prefix = log@.take(n as int);
@@ -172,7 +229,9 @@ fn lookup(log:&Vec<Entry>, addr:Address) -> (v:Value)
         let e=log[n];
         assert(prefix.last()==e);
         if let Entry::Write { at, value } = e {
-            if at == addr { return value; }
+            let hit=at.table==addr.table && key.is_some() && normalize_key(at.key)==key;
+            assert(hit == same_address(at,addr));
+            if hit { return value; }
         }
         assert(prefix.drop_last() =~= log@.take(n as int));
     }
@@ -181,20 +240,20 @@ fn lookup(log:&Vec<Entry>, addr:Address) -> (v:Value)
 
 proof fn last_write(log:Seq<Entry>, entry:Entry, addr:Address)
     ensures raw(log.push(entry),addr) == match entry {
-        Entry::Write { at, value } if at == addr => value, _ => raw(log,addr),
+        Entry::Write { at, value } if same_address(at,addr) => value, _ => raw(log,addr),
     },
 {
     assert(log.push(entry).drop_last() =~= log);
 }
 
-spec fn supported_key(v:Value) -> bool { v is Int || v is Text || v is Table }
+spec fn supported_key(v:Value) -> bool { table_key(v).is_some() }
 
 spec fn valid(l:&Layout, cells:Seq<Value>, action:Action) -> bool {
     match action {
         Action::Copy(a,b,_) => readable(l,cells,Source::Reg(a)) && readable(l,cells,Source::Up(b)),
         Action::Load(a,base,key,copy) =>
             readable(l,cells,base) && read(l,cells,base) is Table
-            && readable(l,cells,key) && supported_key(read(l,cells,key))
+            && readable(l,cells,key)
             && readable(l,cells,Source::Reg(a))
             && (!copy || (a < usize::MAX && readable(l,cells,Source::Reg((a+1) as usize)))),
         Action::Store(base,key,value) =>

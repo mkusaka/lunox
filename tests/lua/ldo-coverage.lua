@@ -55,6 +55,12 @@ local function recover(...args)
 end
 print(recover(table.unpack({}, 1, 520000)))
 
+-- A second expansion beyond even the overflow reserve must fail in the handler.
+local handler = assert(load("return function(...args) args.n=2000000; return ... end", "=handler"))()
+collectgarbage("stop")
+print(xpcall(overflow, handler, 1000001))
+collectgarbage("restart")
+
 -- Forwarding an open vararg range can fill the stack up to the limit;
 -- resolving __call must reserve one additional slot for its receiver.
 local callable = setmetatable({}, {__call = function(_, ...args) return args.n end})

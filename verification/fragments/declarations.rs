@@ -43,7 +43,7 @@ pub(crate) closed spec fn resolve_inner(b:Seq<Binding>,name:Seq<char>,n:nat,wild
     }
 }
 
-pub(crate) closed spec fn emits_global_check(a:Gen,b:Gen,dest:int,key:int) -> bool {
+pub(crate) open spec fn emits_global_check(a:Gen,b:Gen,dest:int,key:int) -> bool {
     let w=b.code.last();
     pushed(a,b,w) && tag(w)==82 && a_of(w)==dest && bx_of(w)==if key<131071 { key+1 } else { 0 }
 }

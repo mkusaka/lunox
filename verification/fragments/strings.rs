@@ -46,6 +46,26 @@ pub(super) closed spec fn name(l:&Layout,bytes:Seq<u8>) -> Option<usize> {
     locate(l,bytes,l.strings@.len())
 }
 
+proof fn located_data(l:&Layout,bytes:Seq<u8>,n:nat,i:usize)
+    requires n<=l.strings@.len(), locate(l,bytes,n)==Some(i),
+    ensures i<n, l.strings@[i as int]@==bytes,
+    decreases n,
+{
+    vstd::std_specs::vec::axiom_spec_len(&l.strings);
+    reveal_with_fuel(locate,2);
+    assert(0<n<=usize::MAX);
+    if l.strings@[n-1]@!=bytes { located_data(l,bytes,(n-1) as nat,i); }
+    else { assert(locate(l,bytes,n)==Some((n-1) as usize)); }
+}
+
+pub(super) proof fn named_data(l:&Layout,bytes:Seq<u8>)
+    requires name(l,bytes).is_some(),
+    ensures name(l,bytes).unwrap()<l.strings@.len(),
+        data(l,Value::Text(name(l,bytes).unwrap() as u64,bytes.len() as usize))==bytes,
+{
+    located_data(l,bytes,l.strings@.len(),name(l,bytes).unwrap());
+}
+
 fn intern(l:&Layout,bytes:&Vec<u8>) -> (id:usize)
     requires name(l,bytes@).is_some(),
     ensures name(l,bytes@)==Some(id), id<l.strings.len(), l.strings@[id as int]@==bytes@,
@@ -102,15 +122,20 @@ spec fn decimal_digits(n:nat) -> Seq<u8>
     else { decimal_digits((n / 10) as nat).push((48+n%10) as u8) }
 }
 
+// Numeric string coercion observes the same native formatting operation
+// from source concatenation and from the emitted CONCAT word.
+pub(super) uninterp spec fn formatted_float(v:Value) -> Seq<u8>;
+
 spec fn bytes(l:&Layout, v:Value) -> Option<Seq<u8>> {
     if present(l,v) { Some(data(l,v)) }
     else if let Value::Int(i) = v {
         Some(if i < 0 { seq![45u8] + decimal_digits((- (i as int)) as nat) }
             else { decimal_digits(i as nat) })
-    } else { None }
+    } else if v is FloatImmediate || v is FloatBits { Some(formatted_float(v)) }
+    else { None }
 }
 
-// Exact byte join, including base-ten integer coercions. The immutable
+// Exact byte join, with concrete integer and abstract binary64 formatting. The immutable
 // pool represents the interning of the result, not its allocation cost.
 pub(super) closed spec fn joined(l:&Layout,a:Value,b:Value) -> Option<Value> {
     match (bytes(l,a),bytes(l,b)) {
@@ -121,6 +146,26 @@ pub(super) closed spec fn joined(l:&Layout,a:Value,b:Value) -> Option<Value> {
         _ => None,
     }
 }
+
+pub(super) proof fn token_bytes(l:&Layout, i:usize)
+    requires i<l.strings.len(),
+    ensures data(l,Value::Text(i as u64,l.strings@[i as int].len())) == l.strings@[i as int]@,
+{}
+
+pub(super) proof fn named_last(l:&Layout, bytes:Seq<u8>)
+    requires l.strings.len()>0, l.strings@.last()@ == bytes,
+    ensures name(l,bytes) == Some((l.strings.len()-1) as usize),
+{
+    assert(l.strings@[l.strings.len()-1] == l.strings@.last());
+}
+
+pub(super) proof fn formatted_join(l:&Layout, a:Value, b:Value)
+    requires a is FloatBits || a is FloatImmediate,
+        b is Text, b->Text_0<l.strings.len(), b->Text_1==data(l,b).len(),
+        name(l,formatted_float(a)+data(l,b)).is_some(),
+    ensures joined(l,a,b) == Some(Value::Text(name(l,formatted_float(a)+data(l,b)).unwrap() as u64,
+        (formatted_float(a).len()+data(l,b).len()) as usize)),
+{}
 
 pub(super) closed spec fn result(l:&Layout, parts:Seq<Value>) -> Option<Value> {
     if ready(l,parts,0,parts.len() as int) { Some(item(l,parts,0,parts.len() as int)) } else { None }

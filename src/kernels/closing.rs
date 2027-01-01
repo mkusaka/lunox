@@ -1,8 +1,12 @@
-//! The close list loop of one unwind, proved by verification/closing.rs.
+//! Registered close slots and the close list loop of one unwind.
 #[cfg(verus_keep_ghost)]
 use super::*;
 #[cfg(not(verus_keep_ghost))]
 use crate::vm::Closing;
+
+#[path = "close_registers.rs"]
+mod registers;
+pub(crate) use registers::{close_register_in_order, pop_close_register, push_close_register};
 
 /// What became of the targets that did not run.
 #[cfg_attr(verus_keep_ghost, verus_verify)]

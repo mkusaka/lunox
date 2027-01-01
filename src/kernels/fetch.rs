@@ -6,7 +6,7 @@ use crate::opcode::Instruction;
 
 #[path = "fetch_at.rs"]
 mod exact;
-use exact::fetch_at;
+pub(crate) use exact::fetch_at;
 
 // These transitions are shared with the control-flow harnesses. A jump's
 // offset is relative to the next word, including the JMP in a test pair.

@@ -2,10 +2,14 @@
 use super::*;
 
 verus! {
-pub(super) closed spec fn iterable(body: Block, g: Scope, x: Ctx) -> spec_fn(Store) -> Run
-    decreases body, 2int, 0nat,
+closed spec fn iterable_in(body:Block,g:Scope,x:Ctx,resolve:bool) -> spec_fn(Store) -> Run
+    decreases body,3int,0nat,
 {
-    |s: Store| block_run(body, g, x, s)
+    |s:Store| run_block(body,g,x,s,resolve)
+}
+
+pub(super) closed spec fn iterable(body:Block,g:Scope,x:Ctx) -> spec_fn(Store) -> Run {
+    iterable_in(body,g,x,false)
 }
 
 #[verifier::opaque]
@@ -49,11 +53,13 @@ pub(super) closed spec fn enter_iterator(names: Seq<String>, vals: Seq<Expr>, g:
 
 pub(super) type IteratorBody = spec_fn(Scope, Ctx) -> spec_fn(Store) -> Run;
 
-pub(super) closed spec fn iterator_body(body: Block) -> IteratorBody
-    decreases body, 3int, 0nat,
+pub(super) closed spec fn iterator_body_in(body:Block,resolve:bool) -> IteratorBody
+    decreases body,4int,0nat,
 {
-    |g: Scope, x: Ctx| iterable(body, g, x)
+    |g:Scope,x:Ctx| iterable_in(body,g,x,resolve)
 }
+
+pub(super) closed spec fn iterator_body(body:Block) -> IteratorBody { iterator_body_in(body,false) }
 
 closed spec fn iterator_admission(it: Seq<Value>,t: Store) -> Option<(Option<Value>,Store)> {
     if !live(it[3]) { Some((None,t)) } else {
@@ -88,11 +94,15 @@ closed spec fn generic_fuel(names: Seq<String>, vals: Seq<Expr>, round: Iterator
     } else { None }
 }
 
-pub(super) closed spec fn generic_done(names: Seq<String>, vals: Seq<Expr>, round: IteratorBody, g: Scope, x: Ctx, s: Store) -> Run {
-    match generic_fuel(names, vals, round, g, x, s) {
-        Some(n) => for_exit(s,generic_at(names,vals,round,g,n,x,s)),
+pub(super) closed spec fn generic_done_in(names:Seq<String>,vals:Seq<Expr>,round:IteratorBody,g:Scope,x:Ctx,s:Store,resolve:bool) -> Run {
+    match generic_fuel(names,vals,round,g,x,s) {
+        Some(n) => for_exit_in(s,generic_at(names,vals,round,g,n,x,s),resolve),
         None => None,
     }
+}
+
+pub(super) closed spec fn generic_done(names:Seq<String>,vals:Seq<Expr>,round:IteratorBody,g:Scope,x:Ctx,s:Store) -> Run {
+    generic_done_in(names,vals,round,g,x,s,false)
 }
 
 pub(crate) closed spec fn generic_meaning(names: Seq<String>, vals: Seq<Expr>, body: Block, g: Scope) -> Blocks {

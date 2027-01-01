@@ -36,11 +36,10 @@ fn exiting_tail_return(vm: &mut Lua,r: &mut Frame,caller: &mut Frame,ins: Instru
 #[verifier::spinoff_prover]
 fn retained_tail_return<C: stacks::Cells>(vm: &mut Lua, r: &mut Frame,
     c: &mut C, spill: &mut stacks::Spill, extent: &mut usize, top: &mut Option<usize>,
-    code: &[(Opcode, Instruction)], base: usize, reply: Values) -> (out: Result<Option<Step>>)
-    requires inv(*old(r)), code.len() == old(r).codelen, old(r).pc < code.len(),
-        forall |i: int| 0 <= i < code.len() ==> ins_ok(#[trigger] code@[i].1),
-        code@[old(r).pc as int].0 == Opcode::Return,
-        code@[old(r).pc as int].1.ra == base && code@[old(r).pc as int].1.rb == 0,
+    base: usize, reply: Values) -> (out: Result<Option<Step>>)
+    requires inv(*old(r)), old(r).pc < old(r).code.len(),
+        old(r).code@[old(r).pc as int].0 == Opcode::Return,
+        old(r).code@[old(r).pc as int].1.ra == base && old(r).code@[old(r).pc as int].1.rb == 0,
         old(r).suspension.waiting == Some(Destination::Results(base, 0)),
         old(r).no_closers,
         refines(*old(c), *old(spill), *old(extent), *old(top), *old(r)),
@@ -62,7 +61,7 @@ fn retained_tail_return<C: stacks::Cells>(vm: &mut Lua, r: &mut Frame,
     assert(in_stack(*r, base as int, base + values.len()));
     assert(stack(*r).subrange(base as int, base + values.len()) == values);
     let ghost ready = *r;
-    let step = register_step(vm, r, code);
+    let step = register_step(vm, r);
     assert(return_post(*old(vm), *vm, fetched(ready), *r, base, 0, step));
     step
 }

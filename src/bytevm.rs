@@ -3,11 +3,13 @@
 pub(crate) mod register_loop;
 
 use super::locals::{extra_field, shared_extra, with_extra};
-pub(crate) use super::meta::{Operation, numeric_primitive};
+pub(crate) use super::meta::{AssignmentKey, Operation, integer_operand, numeric_primitive};
 use super::{Key, Lua, Rc, RefCell, Result, Slot, Value, Values, at, table_id};
 use crate::cells::Detach;
 use crate::chunk::{Constant, Proto};
 use crate::kernels::arguments::{argument_gap, hole_prefix};
+use crate::kernels::binary_fallback::arithmetic_helper_operation;
+use crate::kernels::closing::{close_register_in_order, pop_close_register, push_close_register};
 use crate::kernels::concat::concat_window;
 use crate::kernels::constructor::list_key;
 use crate::kernels::continuation::error_argument;
@@ -59,22 +61,17 @@ pub(crate) fn take_close_target(cell: Slot) -> Value {
 
 impl CloseStack {
     fn add(&mut self, vm: &Lua, reg: usize, cell: &Slot, value: &Value, name: &str) -> Result<()> {
-        if matches!(self.registers.last(), Some(&last) if last >= reg) {
+        if !close_register_in_order(&self.registers, reg) {
             return Err("out of order to-be-closed register".into());
         }
         if vm.needs_close(name, value)? {
-            self.values.push(cell.clone());
-            self.registers.push(reg);
+            push_close_register(&mut self.registers, &mut self.values, reg, cell.clone());
         }
         Ok(())
     }
 
     pub(crate) fn pop_from(&mut self, reg: usize) -> Option<Slot> {
-        if *self.registers.last()? < reg {
-            return None;
-        }
-        self.registers.pop();
-        self.values.pop()
+        pop_close_register(&mut self.registers, &mut self.values, reg)
     }
 }
 
@@ -185,7 +182,7 @@ pub(crate) struct Frame {
     // A yielding __close may suspend either CLOSE or RETURN. The latter
     // keeps the original result count across all handler calls. The
     // final values are read back from the detached live registers.
-    closing: PendingClose,
+    pub(crate) closing: PendingClose,
     mark: Option<super::gc::Mark>,
     regs: Rc<Vec<Slot>>,
     #[cfg(all(feature = "c-host", target_os = "linux"))]
@@ -336,20 +333,18 @@ impl Frame {
         &mut self,
         debug: &mut super::debug::DebugState,
         message: &mut String,
-    ) -> Option<Values> {
+    ) -> Option<(Values, Option<Value>)> {
         if debug.stack.last()? != &Value::Function(self.owner?) {
             return None;
         }
         let pc = self.pc.checked_sub(1)?;
-        let mut slots: Values = self.regs.iter().map(|cell| cell.borrow().clone()).collect();
-        if let Some(label) = self.operand_label() {
+        let slots = stack::failed_register_values(&self.regs);
+        let label = self.operand_label().and_then(|label| {
             if message.ends_with(" value") {
                 message.push_str(&label);
             }
-            if message.ends_with(&label) {
-                slots.push(super::bytes(&label));
-            }
-        }
+            message.ends_with(&label).then(|| super::bytes(&label))
+        });
         if let Some(locals) = debug.locals.last_mut() {
             locals.registers(
                 &self.function,
@@ -360,7 +355,7 @@ impl Frame {
             );
         }
         self.exposed_error = Some(std::cell::Cell::new(self.regs.len()));
-        Some(slots)
+        Some((slots, label))
     }
 
     #[cfg(feature = "c-host")]
@@ -1223,24 +1218,20 @@ impl Lua {
     }
 
     pub(crate) fn prepare_register_unary(&mut self, op: &str, value: Value) -> Result<Operation> {
-        let operation = self.prepare_unary(op, value)?;
-        if let Operation::Call(method, _, event) = &operation {
-            // A rejected metamethod call still belongs to the unary instruction.
-            // Report it before exposing a call activation to the error handler.
-            self.check_callable(method).map_err(|err| {
-                if !err.ends_with(" value") {
-                    return err;
-                }
-                let suffix = format!(" (metamethod '{event}')");
-                if let Some(raw) = self.debug_state.operand_bytes(&err) {
-                    self.debug_state
-                        .argument_text([raw.as_ref(), suffix.as_bytes()].concat())
-                } else {
-                    err + &suffix
-                }
-            })?;
+        crate::kernels::unary_fallback::register_unary(self, op, value)
+    }
+
+    pub(crate) fn unary_rejected(&mut self, err: String, event: &str) -> String {
+        if !err.ends_with(" value") {
+            return err;
         }
-        Ok(operation)
+        let suffix = format!(" (metamethod '{event}')");
+        if let Some(raw) = self.debug_state.operand_bytes(&err) {
+            self.debug_state
+                .argument_text([raw.as_ref(), suffix.as_bytes()].concat())
+        } else {
+            err + &suffix
+        }
     }
 
     pub(crate) fn arithmetic_helper(
@@ -1248,20 +1239,11 @@ impl Lua {
         r: &Frame,
         helper: Instruction,
     ) -> Result<Operation> {
-        // The compiler can flip operands or replace subtraction
-        // with addition of the negated immediate. The helper
-        // carries the original operation and operand order.
-        let original = [
-            "+", "-", "*", "%", "^", "/", "//", "&", "|", "~", "<<", ">>",
-        ];
-        let event = helper
-            .c()
-            .checked_sub(6)
-            .and_then(|i| original.get(i))
-            .ok_or("invalid binary metamethod")?;
-        let (left, right) = arithmetic_operands(r, helper)?;
-        self.prepare_binary_fallback(event, left, right)
-            .map_err(|err| self.arithmetic_error(r, helper, err))
+        arithmetic_helper_operation(self, r, helper)
+    }
+
+    pub(crate) fn invalid_arithmetic_helper(&self) -> String {
+        "invalid binary metamethod".into()
     }
 
     fn live_upvalues<'a>(&'a self, frame: &'a Frame) -> &'a [Slot] {
@@ -1314,6 +1296,11 @@ impl Lua {
             && !self.debug_state.hook_enabled
             && matches!(argv, [Value::Table(id), Value::Table(_) | Value::Nil]
                 if self.table_metatable(*id).is_none())
+    }
+
+    #[cold]
+    pub(crate) fn missing_close_method() -> String {
+        "attempt to call a nil value (metamethod 'close')".into()
     }
 
     #[cold]
@@ -1567,8 +1554,7 @@ impl Lua {
     ) -> String {
         #[cfg(feature = "c-host")]
         if self.peer.is_some() && self.unrecoverable() {
-            r.materialize_spill();
-            Rc::make_mut(&mut r.regs).truncate(_end);
+            stack::materialize_failed(&mut r.regs, &mut r.spill, &mut r.spill_extent, _end);
         }
         self.register_error(r, a, err)
     }
@@ -1609,11 +1595,7 @@ impl Lua {
                         locals.registers(&f, pc, &r.regs, extra, r.regs.len());
                     }
                     self.debug_state.byte_line(f.clone(), pc);
-                    let Some(handler) = self.close_metamethod(&value) else {
-                        r.closing = None;
-                        return Err("attempt to call a nil value (metamethod 'close')".into());
-                    };
-                    return Ok(close_call(r, handler, super::close_arguments(value, None)));
+                    return close_call(r, self.close_metamethod(&value), value);
                 }
                 CloseAction::Return(count) => {
                     let mut values = vec![Value::Nil; count];
@@ -2231,6 +2213,155 @@ assert(ok==false and line==origin and calls==2)
                 output,
                 args.into_iter().map(Value::bytes).collect::<Vec<_>>()
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unnamed_open_varargs_feed_the_exact_return_window() -> Result<()> {
+        let proto = Proto {
+            flags: 1,
+            max_stack: 4,
+            num_params: 2,
+            code: vec![
+                abc("VARARGPREP", 2, 0, 0)?,
+                // The hidden bulk read ignores B, even outside the window.
+                abc("VARARG", 2, 255, 0)?,
+                abc("RETURN", 1, 0, 3)?,
+            ],
+            ..Proto::default()
+        };
+        crate::validate::validate(&proto)?;
+        let function = Rc::new(ByteFn::loaded(proto, Value::Nil));
+        let mut vm = Lua::new();
+        let mut scalar = vec![Value::Nil; 260];
+        scalar[0] = Value::Int(17);
+        scalar[259] = Value::Int(19);
+        let mut collectable = scalar.clone();
+        collectable[259] = Value::Table(vm.guest_table()?);
+
+        for (extra, physical, spill) in [
+            (vec![], 4, 0),
+            (vec![Value::Nil, Value::Bool(false)], 4, 0),
+            (scalar, 4, 258),
+            (collectable, 262, 0),
+        ] {
+            let mut expected = vec![Value::Bool(true)];
+            expected.extend_from_slice(&extra);
+            let args = std::iter::once(Value::Int(7))
+                .chain(expected.iter().cloned())
+                .collect();
+            let mut frame = Frame::new(function.clone(), args)?;
+
+            // Stop immediately before RETURN to inspect the live producer.
+            vm.set_budget(Some(2));
+            assert_eq!(
+                vm.step_frame_inner(&mut frame).err().as_deref(),
+                Some("execution budget exceeded")
+            );
+            assert_eq!(frame.pc, 2);
+            assert_eq!(frame.top, Some(2 + extra.len()));
+            assert_eq!(frame.regs.len(), physical);
+            assert_eq!(frame.spill_extent, spill);
+            assert_eq!(frame.read(0)?, Value::Int(7));
+            assert_eq!(frame.range(1, 2 + extra.len())?, expected);
+
+            vm.set_budget(Some(1));
+            let Step::End(ByteExit::Return(actual)) = vm.step_frame_inner(&mut frame)? else {
+                panic!("expected the open return");
+            };
+            assert_eq!(actual, expected);
+            assert_eq!(frame.pc, 3);
+            assert_eq!(frame.top, None);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn open_setlist_writes_the_live_vararg_window() -> Result<()> {
+        const BASE: i64 = 1027;
+        let proto = Proto {
+            flags: 1,
+            max_stack: 4,
+            num_params: 2,
+            code: vec![
+                abc("VARARGPREP", 2, 0, 0)?,
+                abc("VARARG", 2, 0, 0)?,
+                // The high bits of B encode the low offset, leaving the count open.
+                Instruction::abc("SETLIST", 0, 192, 0, true)?.0,
+                abc("EXTRAARG", 1, 0, 0)?,
+                abc("RETURN", 0, 2, 3)?,
+            ],
+            ..Proto::default()
+        };
+        crate::validate::validate(&proto)?;
+        let function = Rc::new(ByteFn::loaded(proto, Value::Nil));
+        let mut scalar = vec![Value::Nil; 260];
+        scalar[1] = Value::Int(17);
+        scalar[259] = Value::Int(19);
+
+        for (mut extra, has_table, physical, spill) in [
+            (vec![], false, 4, 0),
+            (vec![Value::Nil, Value::Bool(false)], false, 4, 0),
+            (scalar.clone(), false, 4, 258),
+            (scalar, true, 262, 0),
+        ] {
+            let mut vm = Lua::new();
+            let id = vm.guest_table()?;
+            if has_table {
+                extra[259] = Value::Table(vm.guest_table()?);
+            }
+            let table = Value::Table(id);
+            let mut expected = vec![Value::Bool(true)];
+            expected.extend(extra);
+            let after = BASE + expected.len() as i64 + 1;
+            vm.set(id, Key::Int(BASE), Value::Int(31));
+            vm.set(id, Key::Int(after), Value::Int(37));
+            if expected.len() > 1 {
+                vm.set(id, Key::Int(BASE + 2), Value::Int(41));
+            }
+            let args = std::iter::once(table.clone())
+                .chain(expected.iter().cloned())
+                .collect();
+            let mut frame = Frame::new(function.clone(), args)?;
+            let top = 1 + expected.len();
+
+            vm.set_budget(Some(2));
+            assert_eq!(
+                vm.step_frame_inner(&mut frame).err().as_deref(),
+                Some("execution budget exceeded")
+            );
+            assert_eq!(frame.pc, 2);
+            assert_eq!(frame.top, Some(top));
+            assert_eq!(frame.regs.len(), physical);
+            assert_eq!(frame.spill_extent, spill);
+            assert_eq!(frame.read(0)?, table);
+            assert_eq!(frame.range(1, top)?, expected);
+
+            vm.set_budget(Some(1));
+            assert_eq!(
+                vm.step_frame_inner(&mut frame).err().as_deref(),
+                Some("execution budget exceeded")
+            );
+            assert_eq!(frame.pc, 4);
+            assert_eq!(frame.top, None);
+            assert_eq!(frame.regs.len(), physical);
+            assert_eq!(frame.spill_extent, spill);
+            assert_eq!(frame.range(1, top)?, expected);
+            assert_eq!(vm.get(id, Value::Int(BASE)), Value::Int(31));
+            for (offset, value) in expected.iter().enumerate() {
+                let key = BASE + offset as i64 + 1;
+                assert_eq!(&vm.get(id, Value::Int(key)), value, "table key {key}");
+            }
+            assert_eq!(vm.get(id, Value::Int(after)), Value::Int(37));
+
+            vm.set_budget(Some(1));
+            let Step::End(ByteExit::Return(actual)) = vm.step_frame_inner(&mut frame)? else {
+                panic!("expected to return the SETLIST table");
+            };
+            assert_eq!(actual, [table]);
+            assert_eq!(frame.pc, 5);
+            assert_eq!(frame.top, None);
         }
         Ok(())
     }

@@ -251,6 +251,11 @@ pub(super) closed spec fn correct(i:Immediate,event:usize,flip:bool,v:i64) -> bo
     && i.fast == (if event == 7 || (event == 16 && !flip) { 127-v } else { v+127 })
 }
 
+pub(super) proof fn immediate_primary(i:Immediate,event:usize,flip:bool,v:i64)
+    requires correct(i,event,flip,v),
+    ensures i.op==21 || i.op==32 || i.op==33,
+{}
+
 pub(super) closed spec fn fallback(i:Immediate,reg:u8) -> u32 {
     packed(47,reg,i.original,i.event) | ((i.flip as u32) << 15)
 }
@@ -371,7 +376,12 @@ pub(super) proof fn emitted_words(code:Seq<u32>,i:Immediate,dest:u8,reg:u8)
         forall |j:int| 0 <= j < code.len() ==> #[trigger] emitted(code,i,dest,reg)[j] == code[j],
         emitted(code,i,dest,reg)[code.len() as int] == emitted(Seq::empty(),i,dest,reg)[0],
         emitted(code,i,dest,reg)[code.len() as int + 1] == emitted(Seq::empty(),i,dest,reg)[1],
+        i.op<=127 ==> tag(emitted(code,i,dest,reg)[code.len() as int])==i.op
+            && a_of(emitted(code,i,dest,reg)[code.len() as int])==dest,
+        tag(emitted(code,i,dest,reg)[code.len() as int+1])==47,
 {
+    if i.op<=127 { fields(i.op,dest,reg,i.fast); }
+    fallback_fields(reg,i.original,i.event,i.flip);
 }
 
 // One dispatch of an emitted arithmetic pair, for any surrounding code.

@@ -73,8 +73,10 @@ static inline int reply_frame_fits(int64_t status, int64_t value, int64_t n,
     case LX_RETAIN_FRAME: case LX_RELEASE_FRAME: return value>=0 && !n;
     case LX_READ_TEXT: return (value==0 || value==1) && !n;
     case LX_PARSER_CHILD: return value>0 && !n;
-    case LX_PARSER_UPVALUES:
-    case LX_PARSER_LEXER: return value>0 && n==1;
+    case LX_PARSER_CACHE: return value>=3 && !n;
+    case LX_PARSER_RESIZE: return value>=3 && n==16;
+    case LX_PARSER_UPVALUES: return value>0 && n==1;
+    case LX_PARSER_LEXER: return (value==1 || value>=3) && n==8;
     case LX_SEARCH_STEP: return (value==0 || value==1) && !n;
     case LX_PRINT: return value ? n==16 : n==0;
     case LX_WRITE_STRING: return value<0 && value!=INT64_MIN && n==16;

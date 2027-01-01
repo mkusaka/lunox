@@ -1398,9 +1398,11 @@ impl Lua {
         let original = self.pending_error.take();
         // Finalizer errors are warnings. Keep them out of any enclosing
         // message handler, including its overflow traceback position.
-        let failed = self.debug_state.failed.take();
-        let failed_at = self.debug_state.failed_at.take();
-        let overflow_site = self.debug_state.overflow_site.take();
+        let failures = crate::kernels::handler_frames::take_failure(
+            &mut self.debug_state.failed,
+            &mut self.debug_state.failed_at,
+            &mut self.debug_state.overflow_site,
+        );
         let busy = begin_finalization(&mut self.finalizers.busy, &mut self.debug_state.busy);
         let mark = self.roots.mark();
         self.debug_state.add_guards(1);
@@ -1417,9 +1419,12 @@ impl Lua {
         self.debug_state.busy = busy;
         self.finalizers.busy = false;
         self.pending_error = original;
-        self.debug_state.failed = failed;
-        self.debug_state.failed_at = failed_at;
-        self.debug_state.overflow_site = overflow_site;
+        crate::kernels::handler_frames::restore_failure(
+            &mut self.debug_state.failed,
+            &mut self.debug_state.failed_at,
+            &mut self.debug_state.overflow_site,
+            failures,
+        );
     }
 
     // Only at owning shutdown: no subsequent GC step can inspect the
@@ -1744,6 +1749,15 @@ impl Lua {
         self.collector.debt = 0;
         self.mark_live(true);
         self.sweep(usize::MAX);
+    }
+
+    #[cfg(all(feature = "c-host", target_os = "linux"))]
+    pub(super) fn host_gc_stopped_between_cycles(&self) -> bool {
+        self.gc_paused
+            && self.collector.mode == Mode::Incremental
+            && self.collector.after_atomic.is_none()
+            && self.collector.work.is_empty()
+            && !self.finalizers.busy
     }
 
     // Record only arena indices. Intervening mutations are observed by

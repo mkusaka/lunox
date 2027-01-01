@@ -16,10 +16,13 @@ mod kernels;
 pub(crate) use kernels::*;
 
 #[path = "retarget.rs"]
-mod retarget;
+pub(crate) mod retarget;
 
 #[path = "line_records.rs"]
 mod line_records;
+
+#[path = "prototype_lines.rs"]
+mod prototype_lines;
 
 verus! {
 pub(crate) enum Op {
@@ -141,11 +144,10 @@ fn same_key(a: &Literal, b: &Literal) -> (out: bool)
 pub(crate) struct Proto {
     pub(crate) code: Vec<u32>, pub(crate) constants: Vec<Constant>, pub(crate) num_params: u8, pub(crate) max_stack: u8,
     pub(crate) flags: u8,
-    pub(crate) protos: Vec<Proto>, pub(crate) upvalues: Vec<ChildCapture>, pub(crate) debug: DebugInfo,
+    pub(crate) upvalues: Vec<crate::lowering::fixed::sequence::Upvalue>,
+    pub(crate) protos: Vec<Proto>, pub(crate) debug: DebugInfo,
     pub(crate) line_defined: u32, pub(crate) last_line_defined: u32,
 }
-
-pub(crate) struct ChildCapture { pub(crate) in_stack: bool, pub(crate) index: u8 }
 
 pub(crate) struct DebugInfo {
     pub(crate) line_deltas: Vec<i8>, pub(crate) absolute_lines: Vec<(u32,u32)>, pub(crate) locals: Vec<Local>,
@@ -156,10 +158,15 @@ pub(crate) struct Local {
     pub(crate) name: Option<Vec<u8>>, pub(crate) start_pc: u32, pub(crate) end_pc: u32,
 }
 
+// The owner tree is moved intact; its representation is not needed here.
+pub(crate) struct Lowered { pub(crate) proto: Proto, pub(crate) children: Vec<usize> }
+
 pub(crate) struct Generator<'a> {
+    pub(crate) children: Vec<usize>,
     pub(crate) literals: Option<HashMap>, pub(crate) indexed_vararg: Option<String>, pub(crate) proto: Proto,
     pub(crate) top: usize, pub(crate) locals: Vec<(String, usize)>, pub(crate) inside_closing_scope: bool,
     pub(crate) exits: Vec<usize>,
+    pub(crate) last_label_pc: usize,
     pub(crate) captured: Vec<String>, pub(crate) outer: HashSet<String>, pub(crate) lines: Option<&'a [u32]>,
     pub(crate) line: u32, pub(crate) previous_line: u32, pub(crate) last_line: u32, pub(crate) debug_slots: Vec<usize>,
 }

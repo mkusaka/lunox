@@ -2,7 +2,7 @@
 #[cfg(verus_keep_ghost)]
 use super::*;
 #[cfg(not(verus_keep_ghost))]
-use crate::kernels::accounting::{charge_call, repay_boundary};
+use crate::kernels::accounting::repay_boundary;
 #[cfg(not(verus_keep_ghost))]
 use crate::kernels::handler_frames::native_call_full;
 #[cfg(not(verus_keep_ghost))]
@@ -13,8 +13,7 @@ use crate::kernels::return_route::FrameKind;
 use crate::vm::Values;
 #[cfg(not(verus_keep_ghost))]
 use crate::vm::bytevm::ByteExit;
-#[cfg(not(verus_keep_ghost))]
-use crate::vm::bytevm::{CallName, Step};
+
 #[cfg(not(verus_keep_ghost))]
 use crate::vm::bytevm::{live_result, take_close_target};
 #[cfg(not(verus_keep_ghost))]
@@ -27,8 +26,11 @@ use crate::vm::coroutine::Stack;
 use crate::vm::coroutine::{ChildLoop, ProtectedHandler, RecoveryClosing, ResetClosing};
 #[cfg(not(verus_keep_ghost))]
 use crate::vm::{NATIVE_LIMIT, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
 use std::hash::BuildHasher;
+
+#[cfg(verus_keep_ghost)]
+verus! { broadcast use {group_hash_axioms, vstd::laws_eq::group_laws_eq}; }
 
 #[inline(always)]
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
@@ -60,72 +62,11 @@ pub(crate) enum Failure {
     Exposed,
 }
 
-// What the run loop does next with the Lua frame on top of the stack.
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-pub(crate) enum Follow<E> {
-    // The thread suspends and keeps the frame.
-    Park(Values),
-    // The error goes to the nearest boundary.
-    Raise(E),
-    // A running frame must not still own the previous call's charge.
-    InvalidCharge,
-    // A metamethod or iterator call has no native level left. The frame
-    // takes no charge and the run loop raises.
-    Overflow(&'static str),
-    Enter(ByteExit, CallName),
-    // The frame leaves and runs its remaining close methods.
-    Leave(ByteExit),
-}
-
-// Lua enters metamethods and generic iterators through luaD_call. Ordinary
-// CALL (including __call redirects) continues in the interpreter without
-// that native level.
-#[inline(always)]
-#[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    ensures match step {
-        Ok(Step::Call(target, args, name)) =>
-            if name.is_some() && *old(charged) {
-                out is InvalidCharge && *final(depth) == *old(depth) && *final(charged)
-            } else if name.is_some() && native_call_error_at(*old(depth) as int + pending as int + 1).is_some() {
-                out == Follow::<E>::Overflow(native_call_error_at(*old(depth) as int + pending as int + 1).unwrap())
-                    && *final(depth) == *old(depth) && *final(charged) == *old(charged)
-            } else {
-                &&& out == Follow::<E>::Enter(ByteExit::TailCall(target, args), name)
-                &&& *final(depth) == *old(depth) + if name.is_some() { 1int } else { 0int }
-                &&& *final(charged) == (*old(charged) || name.is_some())
-            },
-        _ => *final(depth) == *old(depth) && *final(charged) == *old(charged) && match step {
-            Ok(Step::HookYield) => out matches Follow::Park(values) && values@.len() == 0,
-            Ok(Step::End(exit)) => out == Follow::Leave(exit),
-            Err(error) => out == Follow::Raise(error),
-            Ok(Step::Call(..)) => false,
-        },
-    },
-))]
-pub(crate) fn follow<E>(
-    step: Result<Step, E>,
-    depth: &mut usize,
-    pending: usize,
-    charged: &mut bool,
-) -> Follow<E> {
-    match step {
-        Ok(Step::HookYield) => Follow::Park(Vec::new()),
-        Ok(Step::Call(target, args, name)) => {
-            if name.is_some() {
-                if *charged {
-                    return Follow::InvalidCharge;
-                }
-                if let Some(error) = native_call_full(*depth, pending) {
-                    return Follow::Overflow(error);
-                }
-                charge_call(depth, charged);
-            }
-            Follow::Enter(ByteExit::TailCall(target, args), name)
-        }
-        Ok(Step::End(exit)) => Follow::Leave(exit),
-        Err(error) => Follow::Raise(error),
-    }
-}
+#[path = "step_follow.rs"]
+mod step_follow;
+#[cfg(verus_keep_ghost)]
+pub(crate) use step_follow::charge_call;
+pub(crate) use step_follow::{Follow, follow};
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub(crate) enum State {
@@ -140,7 +81,7 @@ pub(crate) enum State {
 // string. An active thread cannot be a new child, even for the host.
 #[inline(always)]
 #[cfg_attr(verus_keep_ghost, verus_spec(error =>
-    ensures error == resume_error(id, current, remote, state, counted, native),
+    ensures error == resume_error(id, current, remote, match state { Some(s) => Some(*s), None => None }, counted, native),
 ))]
 pub(crate) fn resume_refusal(
     id: usize,
@@ -283,18 +224,10 @@ pub(crate) fn begin_resume(state: &mut State, args: Values) -> Option<(Stack, By
 // Test admission and take the frames in the same state-slot operation.
 #[inline(always)]
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    ensures match resume_error(id, current, remote, Some(old(state)), counted, native) {
-        Some(error) => out == Err::<(Stack, ByteExit), &str>(error) && *final(state) == *old(state),
-        None => match *old(state) {
-            State::New(value) => out matches Ok((stack, ByteExit::TailCall(target, values)))
-                && stack@.len() == 0 && target == value && values == args && *final(state) is Active,
-            State::Suspended(stack) => out == Ok::<(Stack, ByteExit), &str>((stack, ByteExit::Return(args)))
-                && *final(state) is Active,
-            _ => out == Err::<(Stack, ByteExit), &str>("cannot resume dead coroutine") && *final(state) == *old(state),
-        },
-    },
+    ensures resume_outcome(id, current, remote, Some(*old(state)), counted, native, args, out),
+        *final(state) == if out.is_ok() { State::Active } else { *old(state) },
 ))]
-pub(crate) fn resume_state(
+fn resume_state(
     state: &mut State,
     args: Values,
     id: usize,
@@ -309,6 +242,33 @@ pub(crate) fn resume_state(
     begin_resume(state, args).ok_or("cannot resume dead coroutine")
 }
 
+// Borrow the occupied entry once. Admission errors do not replace the
+// slot, and a missing entry is never inserted by a resume.
+#[inline(always)]
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires hash_map_inv(old(states)), builds_valid_hashers::<S>(),
+    ensures hash_map_inv(final(states)),
+        resume_outcome(id, current, remote, old(states)@.get(id), counted, native, args, out),
+        final(states)@ == if out.is_ok() { old(states)@.insert(id, State::Active) } else { old(states)@ },
+))]
+pub(crate) fn resume_thread_state<S: BuildHasher>(
+    states: &mut HashMap<usize, State, S>,
+    args: Values,
+    id: usize,
+    current: usize,
+    remote: bool,
+    counted: bool,
+    native: usize,
+) -> Result<(Stack, ByteExit), &'static str> {
+    match states.entry(id) {
+        Entry::Occupied(slot) => {
+            resume_state(slot.into_mut(), args, id, current, remote, counted, native)
+        }
+        Entry::Vacant(_) => Err(resume_refusal(id, current, remote, None, counted, native)
+            .unwrap_or("cannot resume dead coroutine")),
+    }
+}
+
 #[inline(always)]
 #[cfg_attr(verus_keep_ghost, verus_spec(
     requires hash_map_inv(old(states)), builds_valid_hashers::<S>(),
@@ -319,8 +279,6 @@ pub(crate) fn store_state<S: BuildHasher>(
     id: usize,
     state: State,
 ) {
-    #[cfg(verus_keep_ghost)]
-    verus! { broadcast use {group_hash_axioms, vstd::laws_eq::group_laws_eq}; }
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost before = states@; }
     states.insert(id, state);
@@ -376,6 +334,24 @@ pub(crate) fn begin_close(state: &mut State, shutdown: bool) -> Option<(Stack, O
         State::Failed(stack, error, _) => (stack, if shutdown { None } else { Some(error) }),
         _ => (Vec::new(), None),
     })
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires hash_map_inv(old(states)), builds_valid_hashers::<S>(),
+    ensures hash_map_inv(final(states)), final(states)@ == old(states)@.insert(id, State::Active),
+        match old(states)@.get(id) {
+            Some(State::Suspended(stack)) => out == Some((stack, None::<Value>)),
+            Some(State::Failed(stack, error, _)) => out == Some((stack, if shutdown { None } else { Some(error) })),
+            Some(State::Active) => out.is_none(),
+            _ => out.is_some() && out.unwrap().0@.len() == 0 && out.unwrap().1.is_none(),
+        },
+))]
+pub(crate) fn begin_thread_close<S: BuildHasher>(
+    states: &mut HashMap<usize, State, S>,
+    id: usize,
+    shutdown: bool,
+) -> Option<(Stack, Option<Value>)> {
+    begin_close(states.entry(id).or_insert(State::Dead), shutdown)
 }
 
 // The temporary host boundary belongs to the existing callback.
@@ -587,6 +563,16 @@ pub(crate) fn reset_frames<E: ResetClosing>(
     (outcome, interrupted == Some(true))
 }
 
+// The enclosing close scope already owns the level of this call.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires level > 0,
+    ensures out == native_call_error_at(level as int + pending as int),
+))]
+pub(crate) fn close_refusal(level: usize, pending: usize) -> Option<&'static str> {
+    native_call_full(level - 1, pending)
+}
+
 // Coroutine recovery calls the closer from the saved resumer level.
 // Even a refused call leaves a continuation for the new error to unwind.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
@@ -606,9 +592,8 @@ pub(crate) fn recover_closer(
     cause: (Value, String),
 ) -> (ByteExit, Option<&'static str>) {
     let refusal = if coroutine {
-        let refusal = native_call_full(*depth, pending);
         *depth += 1;
-        refusal
+        close_refusal(*depth, pending)
     } else {
         None
     };

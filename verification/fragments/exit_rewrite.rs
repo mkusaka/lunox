@@ -3,7 +3,7 @@ use super::*;
 use crate::lowering::fixed::sequence::{eligible, rewritten, specialize_code, Proto};
 
 verus! {
-proof fn rewritten_exit(l: Layout, d: Snapshot, old: Seq<u32>, new: Seq<u32>, top: Option<int>)
+proof fn rewritten_exit(l: Layout, d: Snapshot, old: Seq<u32>, new: Seq<u32>, top: Option<OpenTop>)
     requires old.len() == new.len(), 0 <= d.3 < old.len(), rewritten(old[d.3], new[d.3]),
         return_at(l, d, old, top).is_some(),
     ensures return_at(l, d, new, top) == return_at(l, d, old, top),
@@ -11,7 +11,7 @@ proof fn rewritten_exit(l: Layout, d: Snapshot, old: Seq<u32>, new: Seq<u32>, to
     let (w, v) = (old[d.3], new[d.3]);
     let a = a_of(w);
     if tag(w) == 69 {
-        assert(call_limit(l, d, old, top) == call_limit(l, d, new, top));
+        assert(call_args(l, d, old, top) == call_args(l, d, new, top));
     } else if tag(w) == 70 && c_of(w) == 0 && 1 <= b_of(w) <= 2 {
         assert(top.is_none());
         if b_of(w) == 1 {
@@ -35,7 +35,7 @@ proof fn unchanged(old: Seq<u32>, new: Seq<u32>, at: int)
     assert(rewritten(old[at], new[at]));
 }
 
-proof fn still_open(l: Layout, d: Snapshot, old: Seq<u32>, new: Seq<u32>, top: Option<int>)
+proof fn still_open(l: Layout, d: Snapshot, old: Seq<u32>, new: Seq<u32>, top: Option<OpenTop>)
     requires same_program(old, new),
     ensures open_step(l, d, old, top) == open_step(l, d, new, top),
         top.is_some() ==> close_open(l, d, old, top.unwrap()) == close_open(l, d, new, top.unwrap()),
@@ -44,12 +44,20 @@ proof fn still_open(l: Layout, d: Snapshot, old: Seq<u32>, new: Seq<u32>, top: O
         unchanged(old, new, d.3);
         unchanged(old, new, 0);
         if old[d.3] == new[d.3] {
-            assert(call_limit(l, d, old, top) == call_limit(l, d, new, top));
+            assert(call_args(l, d, old, top) == call_args(l, d, new, top));
+        }
+        if let Some(hi)=top {
+            if d.3+1<old.len() { unchanged(old,new,d.3+1); }
+            table_lowering::same_settle_list(l,d,old,new,hi);
+            if tag(old[d.3])==78 || tag(new[d.3])==78 {
+                assert(old[d.3]==new[d.3]);
+            }
+            assert(close_open(l,d,old,hi)==close_open(l,d,new,hi));
         }
     }
 }
 
-proof fn rewritten_open(l: Layout, d: Snapshot, old: Seq<u32>, new: Seq<u32>, top: Option<int>, n: nat)
+proof fn rewritten_open(l: Layout, d: Snapshot, old: Seq<u32>, new: Seq<u32>, top: Option<OpenTop>, n: nat)
     requires same_program(old, new),
     ensures open_run(l, d, new, top, n) == open_run(l, d, old, top, n),
     decreases n,
@@ -62,7 +70,7 @@ proof fn rewritten_open(l: Layout, d: Snapshot, old: Seq<u32>, new: Seq<u32>, to
     }
 }
 
-proof fn still_drains(l: Layout, d: Snapshot, old: Seq<u32>, new: Seq<u32>, top: Option<int>, n: nat)
+proof fn still_drains(l: Layout, d: Snapshot, old: Seq<u32>, new: Seq<u32>, top: Option<OpenTop>, n: nat)
     requires same_program(old, new),
     ensures drain_calls(l, d, old, top, n) == drain_calls(l, d, new, top, n),
     decreases n,
@@ -131,7 +139,7 @@ proof fn rewritten_prefix(l: Layout, d: Snapshot, old: Seq<u32>, new: Seq<u32>, 
 // The specializer preserves the closed prefix, open suffix and terminal
 // result selection, including the heap from an answered tail call.
 pub(super) proof fn rewritten_return(l: Layout, c: Snapshot, first: Snapshot, d: Snapshot,
-                                     old: Seq<u32>, new: Seq<u32>, n: nat, top: Option<int>)
+                                     old: Seq<u32>, new: Seq<u32>, n: nat, top: Option<OpenTop>)
     requires old.len() == new.len(),
         forall |i: int| 0 <= i < old.len() ==> rewritten(old[i], #[trigger] new[i]),
         reaches(l, old, c, first), open_run(l, first, old, None, n) == Some((d, top)),
@@ -166,7 +174,7 @@ fn specialize_preserves(flags: u8, children: &[Proto], code: &mut Vec<u32>,
     proof {
         if ok && eligible(flags, children@, before) {
             let (l, c, d, vs, h) = frame;
-            let (first, top, n) = choose |first: Snapshot, top: Option<int>, n: nat|
+            let (first, top, n) = choose |first: Snapshot, top: Option<OpenTop>, n: nat|
                 #![trigger open_run(l, first, before, None, n), return_at(l, d, before, top)]
                 reaches(l, before, c, first) && open_run(l, first, before, None, n) == Some((d, top))
                     && return_at(l, d, before, top) == Some((vs, h));

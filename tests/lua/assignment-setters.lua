@@ -226,6 +226,22 @@ do
     check(last.updated == 72 and first.key == nil and middle.key == nil)
 end
 
+-- A relocated key's reply can replace the captured receiver before GETUPVAL.
+do
+    local before, after = {slot = "old"}, {slot = "new"}
+    local base = before
+    local function reply()
+        base = after
+        return "slot"
+    end
+    local key = setmetatable({}, {__index = reply, __add = reply})
+    local function lookup(k) return base[k.value] end
+    local function addition(k) return base[k + 1] end
+    assert(lookup(key) == "new")
+    base = before
+    assert(addition(key) == "new")
+end
+
 -- A computed destination lives across later targets, the RHS and
 -- setters. Nested writes must drain only their own operand suffix.
 do

@@ -2,6 +2,7 @@
 //! already committed prefix. Only diagnostic formatting is projected.
 use super::{Fault,capacity,current_error,handled,recover_tables,ready,sample};
 use super::{Lua,Value,Slot,CloseStack,field_at,sorted};
+use crate::closing::{close_register_in_order, push_close_register};
 use crate::drain;
 use vstd::prelude::*;
 use Value::{Nil,Bool};
@@ -58,16 +59,13 @@ impl CloseStack {
             }
         }),
     {
-        // START RUST
-        if matches!(self.registers.last(), Some(&last) if last >= reg) {
+        if !close_register_in_order(&self.registers, reg) {
             return Err(Reason::Order);
         }
         if vm.needs_close(name, value)? {
-            self.values.push(cell.clone());
-            self.registers.push(reg);
+            push_close_register(&mut self.registers, &mut self.values, reg, cell.clone());
         }
         Ok(())
-        // END RUST
     }
 }
 // TBC selects both the live value and slot identity from A. The
