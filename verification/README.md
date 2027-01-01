@@ -3773,10 +3773,6 @@ normal leave, repayment and error recovery in the transition projection;
 register projection. API continuation and substitution effects are not
 proved by the routing theorem.
 
-The two driver functions below do not report what each supplied request did:
-`heap_sequence` would still verify if admission refused every resume. The
-results concern the entries that were admitted.
-
 `any_sequence` runs any sequence of frame entry and exit, metamethod call and
 return, protected call, `pairs`, substitution, registration, normal close,
 error, close method return, yield and resume, self-close and reset from an
@@ -3804,13 +3800,20 @@ between, and in every catch of a coroutine run, which recovers at the
 resumer's level as Lua does, the depth is the floor.
 
 `heap_sequence` uses the runtime's admission, counter, child push/pop and
-thread-state kernels. For every finite projected schedule (drained at the
-end), it checks that a listed thread stays Active and is not listed twice,
+thread-state kernels. For every resume in a finite projected schedule, its
+result includes the exact admission reply for the caller, thread state, and
+combined native and dispatch depth at that request. A request creates a
+child ticket exactly when its target is a new or suspended non-main thread
+other than the caller and that combined depth is below 200. Admission
+returns the stack and initial action on success or the kernel's refusal
+reason on failure. The projection supplies empty resume arguments.
+The schedule drains at the end. A listed thread stays Active and is not listed twice,
 each successful entry leaves once in LIFO order, and each leave restores
 its caller, native depth, pending dispatches, close floor and yield depth. It carries
 `any_sequence`'s frame/registration result for the supplied frame trace of
 each started invocation. The scheduler projection does not derive those
-traces or the thread table from `run_thread`, nor model hooks or GC roots.
+traces or the thread table from `run_thread`, nor does it check the child
+reply delivered to its caller, model hooks or track GC roots.
 The finite drain is not a termination proof for a running guest.
 
 `parked_api_resume` and `rejoined_failure_reset` compose the production stack
