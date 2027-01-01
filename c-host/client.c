@@ -43,12 +43,17 @@ typedef union { LUAI_MAXALIGN; } HostAlign;
 
 /* Negative local IDs distinguish variable-size closure records. */
 typedef struct {
+    void *initial_code;
+} PrototypeAddress;
+
+typedef struct {
     Identity identity;
     size_t bytes;
-    void *prototype;
+    PrototypeAddress *prototype;
 } FunctionAddress;
 _Static_assert(sizeof(FunctionAddress)==32,"closure_extent LP64 header");
-enum { PROTOTYPE_TAG=LUA_NUMTYPES+1, PROTOTYPE_BYTES=128 };
+enum { PROTOTYPE_TAG=LUA_NUMTYPES+1, PROTOTYPE_BYTES=128,
+       ANCHOR_NODE_BYTES=24, INITIAL_CODE_BYTES=16 };
 
 #include "hook_updates.h"
 _Static_assert(ATOMIC_INT_LOCK_FREE == 2, "signal-safe hook publication");
@@ -309,7 +314,11 @@ static Identity *identity(lua_State *L, int64_t id, int tag) {
 }
 
 static void release_function(lua_State *L,FunctionAddress *fn) {
-    if (fn->prototype) client_resize(L,fn->prototype,PROTOTYPE_BYTES,0);
+    if (fn->prototype) {
+        if (fn->prototype->initial_code)
+            client_resize(L,fn->prototype->initial_code,INITIAL_CODE_BYTES,0);
+        client_resize(L,fn->prototype,PROTOTYPE_BYTES,0);
+    }
     client_resize(L,fn,fn->bytes,0);
 }
 
@@ -345,21 +354,36 @@ static void *constructor_alloc(lua_State *L,int tag,size_t bytes) {
 
 static int register_constructor(lua_State *L,int64_t id,int function,uint64_t layout[2]) {
     if (function) {
-        /* Loads supply a prototype extent in place of the closure kind
-         * flag. Reserve both objects before publishing the closure. */
-        int parser_prototype=layout[1]==PROTOTYPE_BYTES;
-        size_t bytes=closure_extent(layout[0],parser_prototype ? 0 : layout[1]);
+        /* A parser closure carries the anchor identity in place of the
+         * closure kind flag. Reserve the anchor node before the prototype. */
+        ObjectAddress *anchor=NULL;
+        if (layout[1]>=3) {
+            if (layout[1]>INT64_MAX) return 0;
+            Identity *node=*identity_slot(L,(int64_t)layout[1]);
+            if (!node || node->id<0) return 0;
+            anchor=(ObjectAddress *)node;
+        }
+        size_t bytes=closure_extent(layout[0],anchor ? 0 : layout[1]);
         if (!bytes) return 0;
         FunctionAddress *fn=constructor_alloc(L,LUA_TFUNCTION,bytes);
         if (!fn) return 0;
         fn->bytes=bytes;
         fn->prototype=NULL;
-        if (parser_prototype && shared(L)->alloc!=luaL_alloc) {
+        if (anchor && shared(L)->alloc!=luaL_alloc) {
+            if (!anchor->capacity[0].data) {
+                void *data=constructor_alloc(L,0,ANCHOR_NODE_BYTES);
+                if (!data) {
+                    release_function(L,fn);
+                    return 0;
+                }
+                anchor->capacity[0]=(Capacity){data,ANCHOR_NODE_BYTES};
+            }
             fn->prototype=constructor_alloc(L,PROTOTYPE_TAG,PROTOTYPE_BYTES);
             if (!fn->prototype) {
                 release_function(L,fn);
                 return 0;
             }
+            fn->prototype->initial_code=NULL;
         }
         publish_function(L,id,fn);
         return 1;
@@ -2331,13 +2355,13 @@ static void reserve_parser_closure(lua_State *L,const char *source,size_t size,
         /* Anchoring the main closure inserts the first hash node before
          * the prototype allocation. The parser table owns that storage. */
         if (!anchor->capacity[0].data) {
-            enum { ANCHOR_NODE_BYTES=24 };
             void *node=retry_resize(L,NULL,0,ANCHOR_NODE_BYTES);
             if (!node) client_oom(L);
             anchor->capacity[0]=(Capacity){node,ANCHOR_NODE_BYTES};
         }
         fn->prototype=retry_resize(L,NULL,PROTOTYPE_TAG,PROTOTYPE_BYTES);
         if (!fn->prototype) client_oom(L);
+        fn->prototype->initial_code=NULL;
     }
 }
 
@@ -2431,6 +2455,12 @@ static int protected_load(lua_State *L,lua_Reader read_fn,void *ud,
             shared(L)->alloc!=luaL_alloc) {
             lexer_buffer=retry_resize(L,NULL,0,LEXER_BUFFER_BYTES);
             if (!lexer_buffer) client_oom(L);
+            /* VARARGPREP grows code to four instructions before the
+             * lexer reads the first token. The prototype owns the block. */
+            if (pending->prototype) {
+                pending->prototype->initial_code=retry_resize(L,NULL,0,INITIAL_CODE_BYTES);
+                if (!pending->prototype->initial_code) client_oom(L);
+            }
         }
         const char *label=name ? name : "?";
         int64_t namesize=(int64_t)strlen(label);

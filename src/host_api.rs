@@ -1240,17 +1240,25 @@ impl Lua {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn host_new_closure(
+    pub(super) fn host_new_closure(&mut self, id: usize, slots: usize) -> Result<()> {
+        self.host_register_object(super::gc::Object::Function(id), [slots as u64, 0])
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn host_new_parser_closure(
         &mut self,
         id: usize,
         slots: usize,
-        parser_prototype: bool,
+        anchor: usize,
     ) -> Result<()> {
-        // A loader creates the main prototype with its first closure.
-        let prototype_bytes = if parser_prototype { 128 } else { 0 };
+        let wire = self
+            .peer
+            .as_ref()
+            .and_then(|peer| peer.identities.get(&super::gc::Object::Table(anchor)))
+            .ok_or("missing parser anchor")?;
         self.host_register_object(
             super::gc::Object::Function(id),
-            [slots as u64, prototype_bytes],
+            [slots as u64, *wire as u64],
         )
     }
 

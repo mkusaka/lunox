@@ -115,6 +115,13 @@ Readers that recursively enter `load` can still reach the interpreter
 recursion limit first. In standalone Lunox, a recursion from the refill
 after `return ` stops after 25 loads, where Lua permits 99. More active
 parser levels lower this limit, since they share the same Rust stack.
+A custom allocator can refuse the guest text parser's first scanner-anchor
+rehash in Lua 5.5.1. For a guest reader returning `"return "`, then
+`"42"`, track the first closure, 24-byte anchor node and prototype.
+Refuse the first two subsequent fresh requests with old size zero
+and new size 48. Lua returns nil and `not enough memory` after one
+reader call. Lunox reaches the next reader block because the compiler
+does not expose that rehash to the C allocator.
 A return hook that observes the `debug.sethook` call installing it sees
 one temporary table there, where Lua shows the arguments and two tables.
 In the C host, a C function called from Lua code keeps its arguments

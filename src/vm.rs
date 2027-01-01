@@ -2178,7 +2178,7 @@ impl Lua {
             let mut reserve = |vm: &mut Self, upvalues| {
                 let id = vm.guest_function()?;
                 vm.roots.value(&Value::Function(id));
-                vm.host_new_closure(id, upvalues, true)?;
+                vm.host_new_parser_closure(id, upvalues, anchor)?;
                 Ok(id)
             };
             let result = self.parse_input(args, mode, allow_fixed, slots, None, Some(&mut reserve));

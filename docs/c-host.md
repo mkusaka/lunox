@@ -85,8 +85,10 @@ Two differences remain, and the script normalizes only those.
   and before requesting more input, for source and binary chunks. The comparison refuses that allocation
   and retries the load. C text loads also reserve the initial 32-byte lexer
   buffer before the next reader call and release it at the protected load
-  boundary. Lexer growth, guest lexer buffers, and other prototype,
-  instruction and scanner allocations still lack equivalent requests.
+  boundary. The main text prototype reserves its initial 16-byte
+  instruction vector before the next reader call. Lexer growth, guest
+  lexer and instruction buffers, instruction-vector resizing, child
+  prototype storage and other scanner allocations remain open.
   The `load-reader` and `api-reader` rows compare the distinct outcomes
   instead of request positions.
 * `lua_gettop` in a C call hook on a Lua function counts its registers in
