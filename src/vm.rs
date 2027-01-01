@@ -2,6 +2,7 @@
 use crate::cells::Selector;
 use crate::collectable::Arena;
 use crate::compiler::Block;
+use crate::kernels::accounting::{enter_dispatch_depth, leave_dispatch_depth};
 use crate::kernels::at::at;
 use crate::kernels::bootstrap::stream_binding;
 use crate::kernels::border::sparse_border;
@@ -1926,6 +1927,14 @@ impl Lua {
             error.map(|_| exchange(&mut self.sync_dispatches, self.close_dispatch_floor));
         let result = self.call_named(method, args, name);
         if let Some(saved) = dispatches {
+            // A replacement error belongs to the closer's dispatch
+            // context. The suspended charges still belong to its caller.
+            if saved > self.close_dispatch_floor
+                && let Err(message) = &result
+            {
+                let transformed = self.prepare_close_error(message);
+                record_close_success(&mut self.close_handler, transformed);
+            }
             self.sync_dispatches = saved;
         }
         if let Some(frames) = suspended {
@@ -3147,14 +3156,18 @@ impl Lua {
     // dispatch. Restore the caller even when a handler returns an error.
     #[inline]
     fn with_dispatch_depth<T>(&mut self, run: impl FnOnce(&mut Self) -> T) -> T {
-        let dispatches = std::mem::take(&mut self.sync_dispatches);
-        let close_dispatch_floor = std::mem::take(&mut self.close_dispatch_floor);
-        let outer = self.native_depth;
-        self.native_depth += dispatches;
+        let saved = enter_dispatch_depth(
+            &mut self.native_depth,
+            &mut self.sync_dispatches,
+            &mut self.close_dispatch_floor,
+        );
         let result = run(self);
-        self.native_depth = outer;
-        self.sync_dispatches = dispatches;
-        self.close_dispatch_floor = close_dispatch_floor;
+        leave_dispatch_depth(
+            &mut self.native_depth,
+            &mut self.sync_dispatches,
+            &mut self.close_dispatch_floor,
+            saved,
+        );
         result
     }
 

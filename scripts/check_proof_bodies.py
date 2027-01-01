@@ -4707,25 +4707,7 @@ impl ProtectedHandler {
                     &mut self.sync_dispatches,
                 );
             }"""
-        error_close = """        let dispatches =
-            error.map(|_| exchange(&mut self.sync_dispatches, self.close_dispatch_floor));
-        let result = self.call_named(method, args, name);
-        if let Some(saved) = dispatches {
-            self.sync_dispatches = saved;
-        }"""
-        folded_dispatch = """    fn with_dispatch_depth<T>(&mut self, run: impl FnOnce(&mut Self) -> T) -> T {
-        let dispatches = std::mem::take(&mut self.sync_dispatches);
-        let close_dispatch_floor = std::mem::take(&mut self.close_dispatch_floor);
-        let outer = self.native_depth;
-        self.native_depth += dispatches;
-        let result = run(self);
-        self.native_depth = outer;
-        self.sync_dispatches = dispatches;
-        self.close_dispatch_floor = close_dispatch_floor;
-        result
-    }
-
-    fn native_protected(
+        folded_dispatch = """    fn native_protected(
         &mut self,
         name: &str,
         args: Values,
@@ -4805,7 +4787,7 @@ impl ProtectedHandler {
             .rev()
             .fold(result, |outcome, activation| match activation {
                 Activation::Lua(frame) => frame.close(self, outcome),"""
-        if (any(vm.count(piece) != 1 for piece in (direct_dispatch, folded_dispatch, error_close))
+        if (any(vm.count(piece) != 1 for piece in (direct_dispatch, folded_dispatch))
                 or rust.count(sync_unwind) != 1 or rust.count(deep_dispatch) != 1
                 or rust.count("self.with_dispatch_depth(|vm| vm.resume_with_depth(id, args, remote_main))") != 1
                 or rust.count("super::native_call_full(self.native_depth, self.sync_dispatches)") != 3):

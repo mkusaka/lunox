@@ -4,8 +4,8 @@ use super::gmatch::{SubstitutionFrame, SubstitutionStep};
 use super::{DeferredMap, Lua, Rc, Result, Slot, Value, Values, bytes, locals::Bindings};
 use crate::collectable::ThreadParts;
 use crate::kernels::accounting::{
-    charge_substitution, protected_dispatch_floor, repay_boundary, repay_call, repay_region,
-    repay_substitution,
+    DispatchDepth, charge_substitution, enter_dispatch_depth, leave_dispatch_depth,
+    protected_dispatch_floor, repay_boundary, repay_call, repay_region, repay_substitution,
 };
 #[cfg(feature = "c-host")]
 use crate::kernels::host_threads::resume_count;
@@ -649,9 +649,7 @@ struct Child {
     stack: Stack,
     entry: Entry,
     call: ResumeCall,
-    native_depth: usize,
-    sync_dispatches: usize,
-    close_dispatch_floor: usize,
+    dispatch_depth: DispatchDepth,
 }
 
 impl Lua {
@@ -1862,10 +1860,11 @@ impl Lua {
         children: &mut Vec<Child>,
     ) -> Result<ByteExit> {
         let ResumeRequest { thread, args, call } = request;
-        let sync_dispatches = std::mem::take(&mut self.sync_dispatches);
-        let close_dispatch_floor = std::mem::take(&mut self.close_dispatch_floor);
-        let native_depth = self.native_depth;
-        self.native_depth += sync_dispatches;
+        let dispatch_depth = enter_dispatch_depth(
+            &mut self.native_depth,
+            &mut self.sync_dispatches,
+            &mut self.close_dispatch_floor,
+        );
         // The library call would have entered one Rust level.
         match self.enter_resume(thread, args, false, self.depth + 1) {
             Ok((stack, action, start, _, entry)) => {
@@ -1873,16 +1872,17 @@ impl Lua {
                     stack,
                     entry,
                     call,
-                    native_depth,
-                    sync_dispatches,
-                    close_dispatch_floor,
+                    dispatch_depth,
                 });
                 start.map(|()| action)
             }
             Err(error) => {
-                self.native_depth = native_depth;
-                self.sync_dispatches = sync_dispatches;
-                self.close_dispatch_floor = close_dispatch_floor;
+                leave_dispatch_depth(
+                    &mut self.native_depth,
+                    &mut self.sync_dispatches,
+                    &mut self.close_dispatch_floor,
+                    dispatch_depth,
+                );
                 let result = self.resumed(thread, &call, Err(error));
                 result.map(ByteExit::Return)
             }
@@ -1890,13 +1890,15 @@ impl Lua {
     }
 
     #[inline(always)]
-    fn leave_child(&mut self, child: &mut Child, stop: Result<Stop>) -> Result<ByteExit> {
+    fn leave_child(&mut self, child: Child, stop: Result<Stop>) -> Result<ByteExit> {
         let thread = child.entry.id;
-        let stack = std::mem::take(&mut child.stack);
-        let result = self.leave_resume(stack, stop, &child.entry);
-        self.native_depth = child.native_depth;
-        self.sync_dispatches = child.sync_dispatches;
-        self.close_dispatch_floor = child.close_dispatch_floor;
+        let result = self.leave_resume(child.stack, stop, &child.entry);
+        leave_dispatch_depth(
+            &mut self.native_depth,
+            &mut self.sync_dispatches,
+            &mut self.close_dispatch_floor,
+            child.dispatch_depth,
+        );
         self.resumed(thread, &child.call, result)
             .map(ByteExit::Return)
     }
@@ -1963,12 +1965,10 @@ impl Lua {
             next = match stop {
                 Ok(Stop::Resume(request)) => self.enter_child(request, &mut children),
                 stop => {
-                    let Some(child) = children.last_mut() else {
+                    let Some(child) = children.pop() else {
                         return stop;
                     };
-                    let next = self.leave_child(child, stop);
-                    children.pop();
-                    next
+                    self.leave_child(child, stop)
                 }
             };
         }

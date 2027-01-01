@@ -6,6 +6,57 @@ use crate::kernels::protected::{charged_boundary, repay_native};
 #[cfg(not(verus_keep_ghost))]
 use crate::vm::coroutine::Activation;
 
+// A protected call or a resumed child counts its caller's pending
+// dispatches as native depth. Its own unwind floor starts fresh.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub(crate) struct DispatchDepth {
+    pub(crate) depth: usize,
+    pub(crate) pending: usize,
+    pub(crate) close_floor: usize,
+}
+
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(saved =>
+    requires *old(depth) + *old(pending) <= usize::MAX,
+    ensures
+        saved.depth == *old(depth), saved.pending == *old(pending),
+        saved.close_floor == *old(close_floor),
+        *final(depth) == *old(depth) + *old(pending),
+        *final(pending) == 0, *final(close_floor) == 0,
+))]
+pub(crate) fn enter_dispatch_depth(
+    depth: &mut usize,
+    pending: &mut usize,
+    close_floor: &mut usize,
+) -> DispatchDepth {
+    let saved = DispatchDepth {
+        depth: *depth,
+        pending: *pending,
+        close_floor: *close_floor,
+    };
+    *depth += saved.pending;
+    *pending = 0;
+    *close_floor = 0;
+    saved
+}
+
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    ensures
+        *final(depth) == saved.depth, *final(pending) == saved.pending,
+        *final(close_floor) == saved.close_floor,
+))]
+pub(crate) fn leave_dispatch_depth(
+    depth: &mut usize,
+    pending: &mut usize,
+    close_floor: &mut usize,
+    saved: DispatchDepth,
+) {
+    *depth = saved.depth;
+    *pending = saved.pending;
+    *close_floor = saved.close_floor;
+}
+
 // A metamethod or generic iterator call takes a native level and leaves the
 // charge on the calling frame.
 #[inline]

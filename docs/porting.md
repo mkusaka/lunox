@@ -97,6 +97,11 @@ handler and receive the transformed error in reverse activation order.
 The targets become collectible afterwards. Alternating substitution
 with `table.sort`, `table.concat` or `math.min` can still reach the
 interpreter limit before consuming the Lua native budget.
+When a yieldable `xpcall` in a resumed `__pairs` method unwinds a
+nested `table.sort` callback, a failing first `__close` receives the
+transformed error at the reference depth. Its replacement error reaches
+the message handler with 194 protected calls available in Lunox and
+195 in Lua. The next closer and its message handler see 195 in both VMs.
 
 A `coroutine.resume` or wrapper call made by a coroutine body runs from heap
 frames and reaches Lua's levels. It still takes a Rust level under the C

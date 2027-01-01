@@ -3466,12 +3466,22 @@ activation and subtracts exactly the parked substitution charges above it.
 The transition unit checks that calculation for an arbitrary activation
 slice with a consistent dispatch count. The message handler sees all live
 charges, and the error closer temporarily uses the saved protected floor.
-Normal completion restores the surrounding dispatch state. The differential
-fixture checks the handler, both closers, and subsequent calls through
-`table.sort` and `math.min` with one or two `gsub` callbacks, on the main
-thread and after a resume. It runs from source and bytecode. The kernel
-proof assumes the dispatch ledger represents the active frames and leaves
-the effects of the handler and closers to the runtime.
+A replacement error thrown by a closer reaches the message handler
+before the suspended dispatch charges are restored. The differential
+fixture checks the original error, replacement errors from two closers,
+and subsequent calls through `pairs`, `ipairsaux`, `string.gsub`,
+`table.sort`, `table.concat` and `math.min` with one or two enclosing
+`gsub` callbacks, on the main thread and after a resume. It runs from
+source and bytecode.
+
+The production `enter_dispatch_depth` and `leave_dispatch_depth` kernels
+also check the native-depth transfer used by synchronous protection,
+message handling and heap coroutine resume. Entry folds pending
+dispatches into native depth and starts with zero pending charges and
+a zero close floor. Exit restores all three saved counters even if
+the guest action changes them. These contracts require the incoming
+aggregate depth to fit in the machine counter and leave handler and
+closer execution to the runtime.
 
 ### Progress
 
