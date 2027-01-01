@@ -3098,6 +3098,16 @@ enters the tail. The [register tests](../tests/register_loop.rs) compare
 budgeted and unbudgeted execution of stripped and unstripped chunks.
 Cases include open calls, varargs, constructors and debug hook access.
 
+The bounded frame test `unnamed_open_varargs_feed_the_exact_return_window`
+validates and dispatches VARARGPREP, unnamed VARARG with C=0, and an open
+RETURN starting one register below the producer. It checks the live top,
+preserved fixed arguments, and the exact returned list for empty extras,
+an in-register list, a sparse scalar spill, and a spill with a table that
+requires register materialization. RETURN consumes that top. This fixture
+checks the concrete producer and consumer for these four lists. The mixed
+model still lacks open VARARG, and arbitrary lists and hook or collection
+interleavings remain outside the fixture.
+
 The register evaluator can use `select_tail` for a native
 `select` count or a suffix available in the borrowed tail.
 [selection.rs](selection.rs) checks `pick_tail`, which `select_tail`
