@@ -14,6 +14,9 @@ pub(crate) use register_kernel::*;
 mod countdown_kernel;
 pub(crate) use countdown_kernel::*;
 
+#[path = "aliasing.rs"]
+mod aliasing;
+
 verus! {
 type Result<T> = core::result::Result<T, ()>;
 

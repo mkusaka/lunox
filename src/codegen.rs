@@ -14,7 +14,7 @@ use crate::kernels::goto_lowering::{Label, collect_labels, label_scope};
 use crate::kernels::main_lowering::main_environment;
 #[cfg(any(test, kani))]
 use crate::kernels::operands::short_constant;
-use crate::kernels::sequence::{captures_stack, has_closer, specialize_code};
+use crate::kernels::sequence::{has_closer, specialize_code};
 use crate::kernels::statement::{adjust, parameter_slots, statements, store};
 #[cfg(test)]
 use crate::kernels::upvalues::child_upvalue;
@@ -424,28 +424,6 @@ impl Generator<'_> {
             label.patch(&mut self.proto.code, start)?;
         }
         Ok(())
-    }
-
-    pub(crate) fn child_count(&self) -> usize {
-        self.proto.protos.len()
-    }
-
-    // An earlier child cannot capture a later lexical slot. Children
-    // with only inherited upvalues need no stack detachment either.
-    pub(crate) fn captures_since(&self, first: usize) -> bool {
-        self.proto.protos[first..]
-            .iter()
-            .any(|child| captures_stack(&child.upvalues))
-    }
-
-    // Whether a closure made since `first` captures `reg`.
-    pub(crate) fn captures_register(&self, first: usize, reg: usize) -> bool {
-        self.proto.protos[first..].iter().any(|child| {
-            child
-                .upvalues
-                .iter()
-                .any(|u| u.in_stack && usize::from(u.index) == reg)
-        })
     }
 
     // The statements whose lowering has no theorem yet; the rest are
