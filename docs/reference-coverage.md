@@ -54,6 +54,7 @@ separately profiled source and generated-binary comparisons.
 | `loslib.c` | 117/137 → 126/137 | 43/50 → 46/50 | Shell capability, temp-name refusal and unreachable returns |
 | `liolib.c` | 104/323 → 310/323 | 25/139 → 131/139 | Pipe capability, temp-file refusal and unreachable growth |
 | `lcorolib.c` | 94/100 → 95/100 | 31/37 → 33/37 | Stack and allocation refusal, unreachable status default |
+| `ldblib.c` | 235/245 → 241/245 | 91/106 → 101/106 | Stack refusal, C userdata slots and external hooks |
 
 `base-coverage.lua` reaches the conversion failures and signed radix paths,
 finalizer GC rejection, loading modes and environments, and the `dofile`
@@ -124,6 +125,12 @@ argument errors, and forwarding a non-string wrapper error. Remaining
 counters at 35–45 are stack-capacity refusals during result or argument
 transfer; 84 needs `LUA_ERRMEM`; the default at 179 follows the exhaustive
 status cases (self-close does not return).
+
+`debug-coverage.lua` compares cross-thread active lines, upvalue identities
+and joining errors, and the debug console at EOF. The CLI syntax-error
+probe sends a separate console input stream. The remaining counters are
+stack-capacity refusal (37–38), success with userdata uservalue slots
+(70–83, only C-created with slots) and a C-installed hook (408–409).
 
 ## Full baseline
 

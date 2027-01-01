@@ -267,6 +267,8 @@ for probe in ("gc-closure-delta", "gc-shared-captures", "gc-string-delta", "gc-t
 def lunox_args(name):
     if name == "script-base-file-errors":
         return ("--allow-files",)
+    if name == "script-debug-coverage":
+        return ("--allow-files", "--temp-files")
     # File probes use the in-memory file API, without host filesystem writes.
     return ("--temp-files",) if name in {"script-base-coverage", "script-debug-options",
                                         "script-table-sites", "script-deep-dofile-hook",

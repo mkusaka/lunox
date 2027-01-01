@@ -95,6 +95,7 @@ CASES = [
     Case("interrupted-input", ("-i",), b"a.\n", banner=True, diagnostic=b"near <eof>"),
     Case("long-string", ("-i", "--"), b"x=[[line1\nline2]]\nx\n", banner=True),
     Case("debug-console", ("-e", "debug.debug()"), b"io.stderr:write(1000)\ncont\n", files=True),
+    Case("debug-console-syntax", ("-e", "debug.debug()"), b"local =\ncont\n", files=True),
     Case("custom-prompts", ("-e", "_PROMPT='A>' _PROMPT2='B>'", "-i"),
          b"x=\n10\nx\n", banner=True),
     Case("dynamic-prompt", ("-e", "n=0;_PROMPT=setmetatable({},{__tostring=function() "
