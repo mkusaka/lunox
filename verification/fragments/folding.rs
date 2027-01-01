@@ -9,8 +9,8 @@ verus! {
 // The parser and emitter call this same fold walk, with the two native
 // adapters pinned by check_proof_bodies.py. Only those leaves are abstract.
 pub(super) fn folded_number(expr: &Expr) -> (out: Option<Constant>)
-    ensures out.is_some() ==> folds_to(*expr,out.unwrap()) && !(bare(*expr) is Var)
-        && unfolded_number(*expr)==Some(number_constant(out.unwrap())),
+    ensures number_option(out)==unfolded_number(*expr),
+        out.is_some() ==> folds_to(*expr,out.unwrap()) && !(bare(*expr) is Var),
 {
     kernels::fold_number(expr, &fold_native_unary, &fold_native_binary)
 }
@@ -23,13 +23,11 @@ fn fold_native_unary(_: &'static str, _: Constant) -> Option<Constant> { unimple
 fn fold_native_binary(_: &'static str, _: Constant, _: Constant) -> Option<Constant> { unimplemented!() }
 
 assume_specification[fold_native_unary](op: &'static str, v: Constant) -> (out: Option<Constant>)
-    ensures v is Float && out.is_some() ==> Some(number_constant(out.unwrap()))
-        == numeric_unary_reply(op@, number_constant(v));
+    ensures v is Float ==> number_option(out)==numeric_unary(op@,number_constant(v));
 
 assume_specification[fold_native_binary](op: &'static str, l: Constant, r: Constant) -> (out: Option<Constant>)
-    ensures (l is Int || l is Float) && (r is Int || r is Float) && out.is_some()
-        ==> Some(number_constant(out.unwrap()))
-            == numeric_binary(event(op@).unwrap(), number_constant(l), number_constant(r));
+    ensures (l is Int || l is Float) && (r is Int || r is Float) && event(op@).is_some()
+        ==> number_option(out)==numeric_binary(event(op@).unwrap(),number_constant(l),number_constant(r));
 
 // The numbers premise fixes these two replies for the original typed
 // inputs. No identity such as commutativity of the opaque part is assumed.
@@ -85,12 +83,54 @@ pub(crate) open spec fn numeric_binary(e:usize, l:Value, r:Value) -> Option<Valu
     }
 }
 
-pub(super) open spec fn unfolded_unary(op:Seq<char>, v:Constant) -> Option<Value> {
-    numeric_unary(op,number_constant(v))
+pub(crate) open spec fn number_option(k:Option<Constant>) -> Option<Value> {
+    match k { Some(n) => Some(number_constant(n)), None => None }
+}
+
+pub(super) open spec fn zero_number(v:Value) -> bool {
+    v==Value::Int(0) || v==Value::FloatImmediate(0) || v==Value::FloatBits(1u64<<63)
+}
+
+pub(super) open spec fn keep_number(out:Option<Value>) -> Option<Value> {
+    match out {
+        Some(Value::Int(i)) => Some(Value::Int(i)),
+        Some(Value::FloatImmediate(i)) if i!=0 => Some(Value::FloatImmediate(i)),
+        Some(Value::FloatBits(b)) if may_fold_float(b) => Some(Value::FloatBits(b)),
+        _ => None,
+    }
+}
+
+proof fn float_foldability(bits:u64)
+    ensures
+        keep_number(Some(float_result(bits))).is_some()==may_fold_float(bits),
+        zero_number(float_result(bits))==(bits<<1u64==0),
+{
+    super::float_literals::immediate_zero(bits);
+    if bits==1u64<<63 {
+        super::float_literals::foldable_magnitude(bits);
+    }
+    assert((bits<<1u64==0)==(bits==0 || bits==1u64<<63)) by(bit_vector);
+}
+
+pub(super) proof fn folding_predicates(k:Constant)
+    ensures
+        keep_number(Some(number_constant(k))).is_some()==match k {
+            Constant::Int(_) => true, Constant::Float(f) => may_fold_float(f.to_bits_spec()), _ => false,
+        },
+        zero_number(number_constant(k))==match k {
+            Constant::Int(i) => i==0, Constant::Float(f) => f.to_bits_spec()<<1u64==0, _ => false,
+        },
+{
+    if let Constant::Float(f)=k { float_foldability(f.to_bits_spec()); }
+}
+
+pub(super) open spec fn literal_binary(e:usize,l:Value,r:Value) -> Option<Value> {
+    if (e==9 || e==11 || e==12) && zero_number(r) { None }
+    else { keep_number(numeric_binary(e,l,r)) }
 }
 
 pub(super) open spec fn unfolded_binary(op:Seq<char>, l:Constant, r:Constant) -> Option<Value> {
-    match event(op) { Some(e) => numeric_binary(e,number_constant(l),number_constant(r)), None => None }
+    match event(op) { Some(e) => literal_binary(e,number_constant(l),number_constant(r)), None => None }
 }
 
 pub(crate) closed spec fn unfolded_number(e:Expr) -> Option<Value>
@@ -101,11 +141,11 @@ pub(crate) closed spec fn unfolded_number(e:Expr) -> Option<Value>
         Expr::Float(f) => Some(float_result(f.to_bits_spec())),
         Expr::Paren(v) => unfolded_number(*v),
         Expr::Unary(op,v) => match unfolded_number(*v) {
-            Some(v) => numeric_unary(op@,v),
+            Some(v) => keep_number(numeric_unary(op@,v)),
             None => None,
         },
         Expr::Binary(op,l,r,_) => match (event(op@),unfolded_number(*l),unfolded_number(*r)) {
-            (Some(e),Some(a),Some(b)) => numeric_binary(e,a,b),
+            (Some(e),Some(a),Some(b)) => literal_binary(e,a,b),
             _ => None,
         },
         Expr::Chain(first,steps) => match unfolded_number(*first) {
@@ -124,6 +164,12 @@ pub(super) proof fn constructor_does_not_fold(e:Expr)
     if let Expr::Paren(inner)=e { constructor_does_not_fold(*inner); }
 }
 
+proof fn computed_zero_is_not_a_foldable_literal()
+    requires numeric_binary_reply(7,Value::FloatImmediate(1),Value::FloatImmediate(1))
+        ==Some(Value::FloatImmediate(0)),
+    ensures literal_binary(7,Value::FloatImmediate(1),Value::FloatImmediate(1)).is_none(),
+{}
+
 pub(super) proof fn unfolded_atom(e:Expr)
     ensures match e {
         Expr::Int(i)=>unfolded_number(e)==Some(Value::Int(i)),
@@ -139,19 +185,32 @@ pub(super) closed spec fn unfolded_chain(first:Value, steps:Seq<(&'static str,Ex
     if steps.len()==0 { Some(first) } else {
         let (op,e)=steps.last();
         match (event(op@),unfolded_chain(first,steps.drop_last()),unfolded_number(e)) {
-            (Some(e),Some(a),Some(b)) => numeric_binary(e,a,b),
+            (Some(e),Some(a),Some(b)) => literal_binary(e,a,b),
             _ => None,
         }
     }
 }
 
-pub(super) proof fn unfolded_chain_step(first:Value, steps:Seq<(&'static str,Expr)>, i:int, a:Constant,b:Constant,r:Constant)
-    requires 0<=i<steps.len(), unfolded_chain(first,steps.take(i))==Some(number_constant(a)),
-        unfolded_number(steps[i].1)==Some(number_constant(b)), unfolded_binary(steps[i].0@,a,b)==Some(number_constant(r)),
-    ensures unfolded_chain(first,steps.take(i+1))==Some(number_constant(r)),
+pub(super) proof fn unfolded_chain_next(first:Value, steps:Seq<(&'static str,Expr)>, i:int, a:Value, e:usize, b:Value)
+    requires 0<=i<steps.len(), unfolded_chain(first,steps.take(i))==Some(a),
+        unfolded_number(steps[i].1)==Some(b), event(steps[i].0@)==Some(e),
+    ensures unfolded_chain(first,steps.take(i+1))==literal_binary(e,a,b),
 {
     assert(steps.take(i+1).drop_last() =~= steps.take(i));
     assert(steps.take(i+1).last()==steps[i]);
+}
+
+pub(super) proof fn unfolded_chain_prefix(first:Value, steps:Seq<(&'static str,Expr)>, n:int)
+    requires unfolded_chain(first,steps).is_some(), 0<=n<=steps.len(),
+    ensures unfolded_chain(first,steps.take(n)).is_some(),
+    decreases steps.len(),
+{
+    if n==steps.len() {
+        assert(steps.take(n) =~= steps);
+    } else {
+        unfolded_chain_prefix(first,steps.drop_last(),n);
+        assert(steps.take(n) =~= steps.drop_last().take(n));
+    }
 }
 
 pub(super) proof fn unfolded_refines(e:Expr,k:Constant)

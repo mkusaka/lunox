@@ -35,8 +35,11 @@ fn integer(event: usize, x: i64, y: i64) -> i64 {
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     ensures out==match k { Constant::Int(_) => Some(k),
         Constant::Float(f) if may_fold_float(f.to_bits_spec()) => Some(k), _ => None },
+        number_option(out)==keep_number(Some(number_constant(k))),
 ))]
 fn keep(k: Constant) -> Option<Constant> {
+    #[cfg(verus_keep_ghost)]
+    proof! { folding_predicates(k); }
     match k {
         Constant::Int(_) => Some(k),
         Constant::Float(f) if foldable_float(f) => Some(k),
@@ -48,10 +51,10 @@ fn keep(k: Constant) -> Option<Constant> {
     requires super::event(op@)==Some(event), left is Int || left is Float, right is Int || right is Float,
         forall |op:&'static str,l:Constant,r:Constant| #[trigger] native.requires((op,l,r)),
         forall |op:&'static str,l:Constant,r:Constant,o:Option<Constant>|
-            (l is Int || l is Float) && (r is Int || r is Float) && o.is_some()
-            && #[trigger] native.ensures((op,l,r),o) ==> Some(number_constant(o.unwrap()))
+            (l is Int || l is Float) && (r is Int || r is Float) && super::event(op@).is_some()
+            && #[trigger] native.ensures((op,l,r),o) ==> number_option(o)
                 ==numeric_binary(super::event(op@).unwrap(),number_constant(l),number_constant(r)),
-    ensures out.is_some() ==> ({
+    ensures number_option(out)==unfolded_binary(op@,left,right), out.is_some() ==> ({
         let k=out.unwrap();
         &&& unfolded_binary(op@,left,right)==Some(number_constant(k))
         &&& k is Int || k is Float
@@ -66,6 +69,8 @@ fn binary(
     right: Constant,
     native: &impl Fn(&'static str, Constant, Constant) -> Option<Constant>,
 ) -> Option<Constant> {
+    #[cfg(verus_keep_ghost)]
+    proof! { folding_predicates(right); }
     if matches!(event, 9 | 11 | 12)
         && match &right {
             Constant::Int(y) => *y == 0,
@@ -87,13 +92,13 @@ fn binary(
     requires forall |op:&'static str,v:Constant| #[trigger] native_unary.requires((op,v)),
         forall |op:&'static str,l:Constant,r:Constant| #[trigger] native_binary.requires((op,l,r)),
         forall |op:&'static str,v:Constant,o:Option<Constant>|
-            v is Float && o.is_some() && #[trigger] native_unary.ensures((op,v),o) ==> Some(number_constant(o.unwrap()))
-                ==numeric_unary_reply(op@,number_constant(v)),
+            v is Float && #[trigger] native_unary.ensures((op,v),o) ==> number_option(o)
+                ==numeric_unary(op@,number_constant(v)),
         forall |op:&'static str,l:Constant,r:Constant,o:Option<Constant>|
-            (l is Int || l is Float) && (r is Int || r is Float) && o.is_some()
-            && #[trigger] native_binary.ensures((op,l,r),o) ==> Some(number_constant(o.unwrap()))
+            (l is Int || l is Float) && (r is Int || r is Float) && super::event(op@).is_some()
+            && #[trigger] native_binary.ensures((op,l,r),o) ==> number_option(o)
                 ==numeric_binary(super::event(op@).unwrap(),number_constant(l),number_constant(r)),
-    ensures out.is_some() ==> ({
+    ensures number_option(out)==unfolded_number(*expr), out.is_some() ==> ({
         let k=out.unwrap();
         &&& unfolded_number(*expr)==Some(number_constant(k))
         &&& folds_to(*expr,k) && !(bare(*expr) is Var)
@@ -156,29 +161,34 @@ pub(crate) fn fold_number(
                     forall |op:&'static str,v:Constant| #[trigger] native_unary.requires((op,v)),
                     forall |op:&'static str,l:Constant,r:Constant| #[trigger] native_binary.requires((op,l,r)),
                     forall |op:&'static str,v:Constant,o:Option<Constant>|
-                        v is Float && o.is_some() && #[trigger] native_unary.ensures((op,v),o) ==> Some(number_constant(o.unwrap()))
-                            ==numeric_unary_reply(op@,number_constant(v)),
+                        v is Float && #[trigger] native_unary.ensures((op,v),o) ==> number_option(o)
+                            ==numeric_unary(op@,number_constant(v)),
                     forall |op:&'static str,l:Constant,r:Constant,o:Option<Constant>|
-                        (l is Int || l is Float) && (r is Int || r is Float) && o.is_some()
-                        && #[trigger] native_binary.ensures((op,l,r),o) ==> Some(number_constant(o.unwrap()))
+                        (l is Int || l is Float) && (r is Int || r is Float) && super::event(op@).is_some()
+                        && #[trigger] native_binary.ensures((op,l,r),o) ==> number_option(o)
                             ==numeric_binary(super::event(op@).unwrap(),number_constant(l),number_constant(r)),
                     integral_tree(*expr) ==> v is Int && integer_chain(*expr,i as int,v->Int_0),
                 decreases steps.len()-i,
             ))]
             while i < steps.len() {
                 let (op, rhs) = &steps[i];
-                let event = arithmetic(op)?;
                 #[cfg(verus_keep_ghost)]
-                proof! { chain_subexpression(*expr,i as int); }
+                proof! {
+                    chain_subexpression(*expr,i as int);
+                    if unfolded_chain(initial,steps@).is_some() {
+                        unfolded_chain_prefix(initial,steps@,i+1);
+                        assert(steps@.take(i+1).last()==steps@[i as int]);
+                    }
+                }
+                let event = arithmetic(op)?;
                 let r = fold_number(rhs, native_unary, native_binary)?;
                 #[cfg(verus_keep_ghost)]
                 proof_decl! { let ghost a=v; let ghost b=r; }
+                #[cfg(verus_keep_ghost)]
+                proof! { unfolded_chain_next(initial,steps@,i as int,number_constant(a),event,number_constant(b)); }
                 v = binary(op, event, v, r, native_binary)?;
                 #[cfg(verus_keep_ghost)]
-                proof! {
-                    folded_chain_step(*expr,i as int,a,b,v);
-                    unfolded_chain_step(initial,steps@,i as int,a,b,v);
-                }
+                proof! { folded_chain_step(*expr,i as int,a,b,v); }
                 i += 1;
             }
             #[cfg(verus_keep_ghost)]

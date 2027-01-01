@@ -46,6 +46,30 @@ pub(crate) open spec fn immediate_float(bits:u64) -> Option<i64> {
     if bits == (1u64 << 63u64) { None } else { integral_float(bits,-65535,65536) }
 }
 
+pub(super) proof fn immediate_zero(bits:u64)
+    ensures immediate_float(bits)==Some(0i64) <==> bits==0,
+        immediate_float(bits).is_some() ==> may_fold_float(bits)==(bits!=0),
+{
+    fraction_bound(bits);
+    let e=exponent(bits);
+    let f=fraction(bits);
+    let sig=f | 1u64<<52u64;
+    assert((e==0 && f==0)==(bits<<1u64==0)) by(bit_vector)
+        requires e==(bits>>52u64)&0x7ffu64, f==bits&0x000f_ffff_ffff_ffffu64;
+    assert((bits<<1u64==0)==(bits==0 || bits==1u64<<63)) by(bit_vector);
+    if bits==0 {
+        assert(immediate_float(0)==Some(0i64)) by(compute_only);
+    } else if 1023<=e<=1054 {
+        let abs=sig>>((1075-e) as u64);
+        magnitude_bound(e,f,abs);
+        assert(abs>0) by(bit_vector)
+            requires abs==sig>>((1075-e) as u64), sig==f | 1u64<<52u64, 1023<=e<=1054, f<1u64<<52u64;
+        assert(immediate_float(bits)!=Some(0i64));
+    } else {
+        assert(immediate_float(bits)!=Some(0i64));
+    }
+}
+
 proof fn fraction_bound(bits:u64)
     ensures fraction(bits) < (1u64 << 52u64),
 {
