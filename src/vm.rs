@@ -1,4 +1,5 @@
 //! Interpreter state, native libraries and Lua's adjustment of result lists.
+use crate::cells::Selector;
 use crate::compiler::Block;
 use crate::kernels::at::at;
 use crate::kernels::bootstrap::stream_binding;
@@ -12,6 +13,7 @@ use crate::kernels::ordinary::{begin_close_error, finish_close_error, record_clo
 use crate::kernels::reachability::take_slot;
 pub(super) use crate::kernels::retry::{protected_native_error, reject_protected_overflow};
 use crate::kernels::selection::{select_offset, selector_prefix, vararg_count, vararg_space};
+use crate::kernels::transitions::exchange;
 use crate::ops::{binary, render, truth, unary};
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
@@ -1111,24 +1113,6 @@ impl Lua {
             return n;
         }
         sparse_border(table)
-    }
-
-    // Select can read directly from an open list. Only a suffix entirely
-    // available in the borrowed tail is eligible. Invalid indices and
-    // conversions must run the ordinary native error path.
-    fn select_tail(&self, index: &Value, len: usize, tail: &[Value]) -> Option<Values> {
-        if self.debug_state.hook_enabled
-            || self.budget.is_some()
-            || self.test_heap.is_some()
-            || self.depth >= 16
-        {
-            return None;
-        }
-        match index {
-            Value::Bytes(s) if s.starts_with(b"#") => Some(vec![Value::Int(len as i64)]),
-            Value::Int(i) => Some(tail[select_offset(*i, len, tail.len())?..].to_vec()),
-            _ => None,
-        }
     }
 
     // Lua reserves the base stack slot and each activation has a
@@ -3018,7 +3002,7 @@ impl Lua {
             active
         });
         // An inner pcall must mask an outer xpcall as well.
-        let previous = std::mem::replace(&mut self.close_handler, active);
+        let previous = exchange(&mut self.close_handler, active);
         // A protected Lua call consumes its arguments. xpcall's
         // retained slots are traced by DebugState::trace.
         // Direct host calls have no such native frame.
@@ -3039,7 +3023,7 @@ impl Lua {
         } else {
             self.call(first, arguments)
         };
-        let handler = std::mem::replace(&mut self.close_handler, previous);
+        let handler = exchange(&mut self.close_handler, previous);
         // The protected native frame is live until its message
         // handler finishes, including any recursive attempts.
         let result = match outcome {
@@ -3408,6 +3392,26 @@ impl Lua {
             _ => return crate::stdlib::call(name, args),
         };
         Ok(vec![v])
+    }
+}
+
+// Select can read directly from an open list. Only a suffix entirely
+// available in the borrowed tail is eligible. Invalid indices and
+// conversions must run the ordinary native error path.
+impl Selector for Lua {
+    fn select_tail(&self, index: &Value, len: usize, tail: &[Value]) -> Option<Values> {
+        if self.debug_state.hook_enabled
+            || self.budget.is_some()
+            || self.test_heap.is_some()
+            || self.depth >= 16
+        {
+            return None;
+        }
+        match index {
+            Value::Bytes(s) if s.starts_with(b"#") => Some(vec![Value::Int(len as i64)]),
+            Value::Int(i) => Some(tail[select_offset(*i, len, tail.len())?..].to_vec()),
+            _ => None,
+        }
     }
 }
 

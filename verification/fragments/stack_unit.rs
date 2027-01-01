@@ -33,6 +33,8 @@ impl Default for Spill {
 
 pub trait Cells: Sized {
     spec fn view(&self) -> Seq<Value>;
+    // Every index has a cell no other index has.
+    spec fn distinct(&self) -> bool;
     fn width(&self) -> (n: usize)
         ensures n == self.view().len();
     fn get(&self, n: usize) -> (out: Value)
@@ -40,11 +42,27 @@ pub trait Cells: Sized {
         ensures out == self.view()[n as int];
     fn set(&mut self, n: usize, value: Value)
         requires n < old(self).view().len(),
-        ensures final(self).view() == old(self).view().update(n as int, value);
+        ensures final(self).view() == old(self).view().update(n as int, value),
+            old(self).distinct() ==> final(self).distinct();
     fn push(&mut self, value: Value)
-        ensures final(self).view() == old(self).view().push(value);
+        ensures final(self).view() == old(self).view().push(value),
+            old(self).distinct() ==> final(self).distinct();
     fn resize(&mut self, len: usize)
-        ensures final(self).view() == padded(old(self).view(), len as int);
+        ensures final(self).view() == padded(old(self).view(), len as int),
+            old(self).distinct() ==> final(self).distinct();
+}
+
+// A pick that a suffix answers is the pick from the whole list.
+pub trait Selector {
+    spec fn chosen(&self, index: Value, len: usize, tail: Seq<Value>) -> Option<Seq<Value>>;
+    proof fn suffix(&self, index: Value, len: usize, head: Seq<Value>, tail: Seq<Value>)
+        ensures self.chosen(index, len, tail) is Some
+            ==> self.chosen(index, len, head + tail) == self.chosen(index, len, tail);
+    fn select_tail(&self, index: &Value, len: usize, tail: &[Value]) -> (out: Option<Values>)
+        ensures match out {
+            Some(values) => self.chosen(*index, len, tail@) == Some(values@),
+            None => self.chosen(*index, len, tail@) is None,
+        };
 }
 
 // The model type of adopt_prefix's contract, as in verification/open_results.rs.

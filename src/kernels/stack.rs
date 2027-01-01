@@ -4,6 +4,8 @@ use super::*;
 #[cfg(not(verus_keep_ghost))]
 use crate::cells::Cells;
 #[cfg(not(verus_keep_ghost))]
+use crate::cells::Selector;
+#[cfg(not(verus_keep_ghost))]
 use crate::kernels::arguments::{hole_prefix, snapshot_holes};
 #[cfg(not(verus_keep_ghost))]
 use crate::kernels::at::at;
@@ -284,6 +286,54 @@ pub(crate) fn transfer_range<C: Cells>(
     Ok(values)
 }
 
+// The selection select('#', ...) or GETVARG takes from the open results. The
+// materialized tail is tried first; a pick that starts in the nil run needs
+// its holes, even when every picked value is nil.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires wf(*old(spill)),
+    ensures wf(*final(spill)), over(*final(spill)) == over(*old(spill)),
+        match out {
+            Some(values) => used <= over(*old(spill)).len()
+                && vm.chosen(*index, len, over(*old(spill)).take(used as int)) == Some(values@),
+            None => used > over(*old(spill)).len()
+                || vm.chosen(*index, len, over(*old(spill)).take(used as int)) is None,
+        },
+))]
+pub(crate) fn select_open<S: Selector>(
+    spill: &mut Spill,
+    vm: &S,
+    index: &Value,
+    len: usize,
+    used: usize,
+) -> Option<Values> {
+    let (_holes, keep) = split_holes(used, spill.holes);
+    if keep > spill.tail().len() {
+        return None;
+    }
+    let tail = &spill.tail()[..keep];
+    let values = vm.select_tail(index, len, tail);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        let all = over(*spill).take(used as int);
+        assert(all =~= nils(_holes as int) + tail@);
+        vm.suffix(*index, len, nils(_holes as int), tail@);
+    }
+    if values.is_some() || spill.holes == 0 {
+        #[cfg(verus_keep_ghost)]
+        proof! { if spill.holes == 0 { assert(over(*spill).take(used as int) =~= tail@); } }
+        return values;
+    }
+    spill.expand();
+    if used > spill.tail().len() {
+        return None;
+    }
+    let tail = &spill.tail()[..used];
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(over(*spill).take(used as int) =~= tail@); }
+    vm.select_tail(index, len, tail)
+}
+
 // Turn the open results into cells, for readers that address the stack by
 // slot and for the collector.
 #[cfg_attr(verus_keep_ghost, verus_spec(
@@ -292,6 +342,7 @@ pub(crate) fn transfer_range<C: Cells>(
     ensures wf(*final(spill)), *final(extent) == 0, over(*final(spill)).len() == 0,
         final(regs).view().len() >= old(regs).view().len(),
         *old(extent) == 0 ==> final(regs).view() == old(regs).view(),
+        old(regs).distinct() ==> final(regs).distinct(),
         *old(extent) != 0 ==> final(regs).view()
             == padded(stack(old(regs).view(), *old(spill)), old(regs).view().len() + *old(extent)),
 ))]
@@ -305,6 +356,7 @@ pub(crate) fn materialize<C: Cells>(regs: &mut C, spill: &mut Spill, extent: &mu
         let mut i = taken.prefix;
         #[cfg_attr(verus_keep_ghost, verus_spec(
             invariant taken.prefix <= i <= taken.buffer.len(),
+                old(regs).distinct() ==> regs.distinct(),
                 regs.view() == padded(old(regs).view(), old(regs).view().len() + taken.holes)
                     + taken.buffer@.subrange(taken.prefix as int, i as int),
             decreases taken.buffer.len() - i,
@@ -337,7 +389,9 @@ pub(crate) fn materialize<C: Cells>(regs: &mut C, spill: &mut Spill, extent: &mu
         stored(old(regs).view(), *old(spill), final(regs).view(), *final(spill), *final(top),
             start as int, count as int, vals@, out is Ok),
         final(regs).view().len() >= old(regs).view().len(),
+        old(regs).distinct() ==> final(regs).distinct(),
 ))]
+#[cfg_attr(verus_keep_ghost, verifier::rlimit(40))]
 pub(crate) fn store_results<C: Cells>(
     regs: &mut C,
     spill: &mut Spill,
@@ -406,6 +460,7 @@ pub(crate) fn store_results<C: Cells>(
     let mut i = 0;
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant i <= n, regs.view().len() == mid.len(),
+            old(regs).distinct() ==> regs.distinct(),
             wf(*spill), over(*spill).len() <= *extent, mid.len() >= old(regs).view().len(),
             count == 0 ==> n == 0 || start + n <= mid.len(),
             count != 0 ==> n == count - 1 && mid == old(regs).view() && *spill == *old(spill),
@@ -438,6 +493,7 @@ pub(crate) fn store_results<C: Cells>(
         stored(old(regs).view(), *old(spill), final(regs).view(), *final(spill), *final(top),
             start as int, count as int, vals@, out is Ok),
         final(regs).view().len() >= old(regs).view().len(),
+        old(regs).distinct() ==> final(regs).distinct(),
 ))]
 // The kernels verify under edition 2021, which has no let chains.
 #[allow(clippy::collapsible_if)]
@@ -463,6 +519,7 @@ pub(crate) fn store_owned<C: Cells>(
                 let mut i = 0;
                 #[cfg_attr(verus_keep_ghost, verus_spec(
                     invariant i <= fixed, start + fixed == width, width == regs.view().len(),
+                        old(regs).distinct() ==> regs.distinct(),
                         fixed < vals.len(), vals.len() == old_vals.len(),
                         forall |j: int| 0 <= j < width ==> #[trigger] regs.view()[j]
                             == if start <= j < start + i { old_vals[j - start] }
@@ -504,12 +561,14 @@ pub(crate) fn store_owned<C: Cells>(
 // keys through a collection in the callee.
 #[cfg_attr(verus_keep_ghost, verus_spec(
     ensures final(regs).view() == padded(cut(old(regs).view(), from as int), old(regs).view().len() as int),
+        old(regs).distinct() ==> final(regs).distinct(),
 ))]
 pub(crate) fn clear_from<C: Cells>(regs: &mut C, from: usize) {
     let width = regs.width();
     let mut i = if from < width { from } else { width };
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant i <= width, width == regs.view().len(), width == old(regs).view().len(),
+            old(regs).distinct() ==> regs.distinct(),
             from < width ==> from <= i, from >= width ==> i == width,
             forall |j: int| 0 <= j < width ==> #[trigger] regs.view()[j]
                 == if from <= j < i { Value::Nil } else { old(regs).view()[j] },
