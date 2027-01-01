@@ -572,6 +572,24 @@ pub(super) closed spec fn eval_table(fs:Seq<(Option<Expr>,Expr)>,width:int,g:Sco
     }
 }
 
+proof fn singleton_table_child(fields:Seq<(Option<Expr>,Expr)>,g:Scope,x:Ctx,s:Store,v:Value,t:Store)
+    requires fields.len()==1, fields[0].0.is_none(), !open_field(fields), s.id<usize::MAX,
+        eval(fields[0].1,g,x,Store {id:(s.id+1) as usize,..s})==Some((v,t)),
+        t.log.len()<usize::MAX, t.locals==s.locals,
+    ensures eval_table(fields,constructor_width(x,s.id),g,x,s)==Some((Value::Table(s.id),Store {
+        log:t.log.push(Entry::Write {at:Address {table:s.id,key:Value::Int(1)},value:v}),..t
+    })),
+{
+    assert(fields.last()==fields[0]);
+    table::publish_one(t.log,s.id,v);
+    table::publish_empty(t.log.push(Entry::Write {at:Address {table:s.id,key:Value::Int(1)},value:v}),
+        s.id,1,Seq::empty());
+    reveal_with_fuel(source_prefix,2);
+    reveal(field_progress);
+    reveal(queue_field);
+    reveal(eval_table);
+}
+
 pub(super) proof fn singleton_table_value(fields:Seq<(Option<Expr>,Expr)>,g:Scope,x:Ctx,s:Store,v:i64)
     requires fields==seq![(None,Expr::Int(v))], s.id<usize::MAX, s.log.len()<usize::MAX,
     ensures eval_table(fields,constructor_width(x,s.id),g,x,s)==Some((Value::Table(s.id),Store {
@@ -579,17 +597,22 @@ pub(super) proof fn singleton_table_value(fields:Seq<(Option<Expr>,Expr)>,g:Scop
         id:(s.id+1) as usize,..s
     })),
 {
-    let width=constructor_width(x,s.id);
-    assert(fields.last()==fields[0]);
-    table::publish_one(s.log,s.id,Value::Int(v));
-    table::publish_empty(s.log.push(Entry::Write {at:Address {table:s.id,key:Value::Int(1)},value:Value::Int(v)}),
-        s.id,1,Seq::empty());
-    let mem=Store {id:(s.id+1) as usize,..s};
-    assert(eval(fields[0].1,g,x,mem)==Some((Value::Int(v),mem)));
-    reveal_with_fuel(source_prefix,2);
-    reveal(field_progress);
-    reveal(queue_field);
-    reveal(eval_table);
+    let t=Store {id:(s.id+1) as usize,..s};
+    singleton_table_child(fields,g,x,s,Value::Int(v),t);
+}
+
+proof fn closure_list_value(e:Expr,g:Scope,x:Ctx,s:Store)
+    requires e is Table, e->Table_0@.len()==1, e->Table_0@[0].0.is_none(), e->Table_0@[0].1 is Function,
+        s.id+1<usize::MAX, s.log.len()<usize::MAX,
+    ensures eval(e,g,x,s)==Some((Value::Table(s.id),Store {
+        log:s.log.push(Entry::Write {at:Address {table:s.id,key:Value::Int(1)},
+            value:Value::Closure((s.id+1) as usize,child_prototype::child_index(x,(s.id+1) as usize))}),
+        id:(s.id+2) as usize,..s
+    })),
+{
+    let t=Store {id:(s.id+1) as usize,..s};
+    let (v,u)=child_prototype::make_source_closure(x,t).unwrap();
+    singleton_table_child(e->Table_0@,g,x,s,v,u);
 }
 
 proof fn record_view(g:Scope,x:Ctx,id:usize,f:(Option<Expr>,Expr),s:Store,key_slot:Option<int>,value_slot:Option<int>)

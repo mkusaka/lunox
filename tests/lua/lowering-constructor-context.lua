@@ -8,6 +8,12 @@ local mixed = {11, 22, field = 33}
 assert(mixed[1] == 11 and mixed[2] == 22 and mixed.field == 33)
 assert(mixed[0] == nil and mixed[3] == nil and mixed.other == nil)
 
+local function list_values()
+  return 9, nil, function() return 12 end
+end
+local listed = {function() return 5 end, list_values()}
+assert(listed[1]() == 5 and listed[2] == 9 and listed[3] == nil and listed[4]() == 12)
+
 -- A record write overlapping a list slot sees Lua's actual flush order.
 local fields = '{1,2,3,4,5,6,7,8,9,10,11,12,[1]="record"}'
 local function from_params(n)
