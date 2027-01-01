@@ -62,7 +62,13 @@ impl Activation {
     }
 }
 
-pub(crate) struct PairsSlots(Bindings, pub(crate) bool);
+// pairs and ipairs park editable operands and use the same native charge.
+pub(crate) struct PairsSlots(Bindings, pub(crate) bool, Option<IteratorLookup>);
+
+struct IteratorLookup {
+    mark: super::gc::Mark,
+    prefix: usize,
+}
 
 impl Drop for PairsSlots {
     fn drop(&mut self) {
@@ -788,22 +794,29 @@ impl Lua {
         self.threads.unwound.push(Activation::Lua(Box::new(frame)));
     }
 
-    // The outer native call already has a debug frame. Nested substitutions
+    // The outer native call already has a debug frame. Nested library calls
     // and their Lua callbacks own separate slots in the same execution loop.
     pub(super) fn run_substitution(&mut self, frame: Box<SubstitutionFrame>) -> Result<Values> {
+        self.run_library_callback(
+            vec![Activation::Substitution(frame)],
+            ByteExit::Return(Vec::new()),
+        )
+    }
+
+    pub(super) fn run_iterator_callback(&mut self, method: Value, args: Values) -> Result<Values> {
+        self.sync_dispatches += 1;
+        let result =
+            self.run_library_callback(vec![Activation::Forward], ByteExit::TailCall(method, args));
+        self.sync_dispatches -= 1;
+        result
+    }
+
+    fn run_library_callback(&mut self, mut stack: Stack, action: ByteExit) -> Result<Values> {
         let floor = self.native_depth;
         let dispatches = self.sync_dispatches;
-        let mut stack = vec![Activation::Substitution(frame)];
         let mut traced = Vec::new();
         self.library_dispatches += 1;
-        let mut result = self.resume_traced(
-            &mut stack,
-            ByteExit::Return(Vec::new()),
-            floor,
-            false,
-            &mut traced,
-            true,
-        );
+        let mut result = self.resume_traced(&mut stack, action, floor, false, &mut traced, true);
         self.library_dispatches -= 1;
         if let Err(message) = result {
             if self.unrecoverable() {
@@ -839,6 +852,9 @@ impl Lua {
                     match activation {
                         Activation::Lua(frame) => outcome = frame.close(self, outcome),
                         Activation::Substitution(frame) => self.roots.restore(frame.mark()),
+                        Activation::Pairs(PairsSlots(_, _, Some(IteratorLookup { mark, .. }))) => {
+                            self.roots.restore(mark)
+                        }
                         _ => {}
                     }
                 }
@@ -1023,7 +1039,11 @@ impl Lua {
                     if charged && super::native_call_full(self.native_depth, self.sync_dispatches) {
                         return Err("C stack overflow".into());
                     }
-                    enter_pairs(stack, &mut self.native_depth, PairsSlots(bindings, charged));
+                    enter_pairs(
+                        stack,
+                        &mut self.native_depth,
+                        PairsSlots(bindings, charged, None),
+                    );
                     action = if let Some(method) = method {
                         ByteExit::TailCall(method, vec![value])
                     } else {
@@ -1126,6 +1146,71 @@ impl Lua {
                         return Err(error.into());
                     }
                     action = ByteExit::TailCall(target, args.collect());
+                    continue;
+                }
+                ByteExit::TailCall(target @ Value::Native("ipairsaux"), mut args)
+                    if synchronous_library && self.heap_iterator_callback() =>
+                {
+                    let mark = self.roots.mark();
+                    self.roots.values(&args);
+                    self.trace_heap_entry(stack, traced);
+                    self.debug_state.push(target.clone());
+                    self.debug_state.set_call_name(name.take());
+                    self.entry_hook(&target, &mut args)?;
+                    if !tail
+                        && redirects == 0
+                        && let Some(Activation::Lua(caller)) = stack.last()
+                    {
+                        caller.release_arguments(self, &target, &args);
+                    }
+                    let index = match crate::stdlib::integer(&super::at(&args, 1)) {
+                        Ok(number) => Value::Int(number.wrapping_add(1)),
+                        Err(reason) => {
+                            return self
+                                .base_integer_error("ipairsaux", args, 2, &reason)
+                                .map(Stop::Return);
+                        }
+                    };
+                    match self.lookup_op(super::at(&args, 0), index.clone()) {
+                        Ok(super::meta::Operation::Ready(value)) => {
+                            let mut values = self.iterator_result(index, value);
+                            self.transfer_hook("return", &mut values)?;
+                            self.debug_state.pop();
+                            traced.pop();
+                            self.roots.restore(mark);
+                            self.roots.values(&values);
+                            action = ByteExit::Return(values);
+                        }
+                        Ok(super::meta::Operation::Call(method, arguments, _)) => {
+                            args.push(index);
+                            let base = self.debug_state.locals.last().unwrap().bindings.len();
+                            let mut slots = super::meta::NativeCallbackSlots::new(Some(mark));
+                            slots.expose(self, &args);
+                            if super::native_call_full(self.native_depth, self.sync_dispatches) {
+                                let site = self.error_location(0);
+                                return Err(self.operand_error(
+                                    site,
+                                    "C stack overflow".into(),
+                                    None,
+                                ));
+                            }
+                            let bindings = self.debug_state.locals.last().unwrap().bindings.clone();
+                            enter_pairs(
+                                stack,
+                                &mut self.native_depth,
+                                PairsSlots(
+                                    bindings,
+                                    true,
+                                    Some(IteratorLookup { mark, prefix: base }),
+                                ),
+                            );
+                            action = ByteExit::TailCall(method, arguments);
+                        }
+                        Err(message) => {
+                            args.push(index);
+                            return self.primitive_failure(args, message).map(Stop::Return);
+                        }
+                    }
                     continue;
                 }
                 ByteExit::TailCall(target @ Value::Native("string.gsub"), mut args)
@@ -1488,7 +1573,15 @@ impl Lua {
                         let _pairs = match leave_frame(stack, &mut self.native_depth, native_floor)
                         {
                             Some(Activation::Pairs(row)) => {
-                                values.resize(4, Value::Nil);
+                                if let Some(IteratorLookup { mark, prefix }) = row.2 {
+                                    let index = row.0.last().unwrap().1.borrow().clone();
+                                    let frame = self.debug_state.locals.last_mut().unwrap();
+                                    Rc::make_mut(&mut frame.bindings).truncate(prefix);
+                                    values = self.iterator_result(index, super::at(&values, 0));
+                                    self.roots.restore(mark);
+                                } else {
+                                    values.resize(4, Value::Nil);
+                                }
                                 Some(row)
                             }
                             Some(Activation::Protected(_, base)) => {
@@ -2009,6 +2102,13 @@ impl Lua {
                     }
                     Unwound::Frame(Activation::Substitution(frame)) => {
                         self.roots.restore(frame.mark());
+                    }
+                    Unwound::Frame(Activation::Pairs(PairsSlots(
+                        _,
+                        _,
+                        Some(IteratorLookup { mark, .. }),
+                    ))) => {
+                        self.roots.restore(mark);
                     }
                     Unwound::Frame(_) => {}
                 }

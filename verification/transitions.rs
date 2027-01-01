@@ -86,8 +86,8 @@ impl Frame {
     }
 }
 
-// Bindings, then whether the frame holds a native level.
-struct PairsSlots((), bool);
+// Opaque bindings and lookup state surround the native-level charge.
+struct PairsSlots((), bool, Option<()>);
 struct Substitution { charged: bool }
 struct ApiContinuation { close:Vec<Slot> }
 enum ProtectedHandler { Value(Value), Slot(Slot) }
@@ -1663,7 +1663,7 @@ fn move_pairs(stack: &mut Stack, depth: &mut usize, floor: usize, Ghost(sync): G
     ensures out@.made == g.made, good(*final(depth) as int, floor as int, sync, final(stack)@, out@, coroutine),
 {
     let ghost s = stack@;
-    let row = PairsSlots((), charged);
+    let row = PairsSlots((), charged, None);
     enter_pairs(stack, depth, row);
     let ghost took: nat = if charged { 1 } else { 0 };
     proof {
@@ -2074,7 +2074,7 @@ fn any_sequence(moves: &Vec<Move>, floor: usize, method: Option<Value>, error: u
                 let frame = if kind == 0 {
                     Activation::Lua(Frame { closers: Vec::new(), native_dispatch: true, closing: false })
                 } else if kind == 1 {
-                    Activation::Pairs(PairsSlots((), true))
+                    Activation::Pairs(PairsSlots((), true, None))
                 } else if kind == 2 {
                     Activation::Protected(None, None)
                 } else if kind == 3 {

@@ -79,33 +79,25 @@ thread and after 195 in a coroutine, matching Lua 5.5.1. The test also
 checks editable substitution slots and closing order after a failure 96
 callbacks deep. Other synchronous library callbacks can still reach
 the interpreter recursion limit before consuming their Lua native budget.
-For example, start in `string.gsub` under `pcall` and alternate the
-replacement callback with an `ipairs` iterator's `__index` callback.
-With one replacement or lookup per activation, the overflow arrives
-after 42 callbacks on the main thread and 43 in a resumed coroutine.
-Lua 5.5.1 reaches 196 and 195, respectively. Alternating with
-`table.sort`, `table.concat` or `math.min` also reaches the interpreter
-limit early, while alternating `string.gsub` and `__pairs` reaches the
-Lua limit in this probe.
+The standalone `ipairsaux` iterator parks its `__index` call in the
+same dispatch loop as substitution. Pure iterator recursion and chains
+alternating with `string.gsub` in either entry order reach 196 callbacks
+on the main thread and 195 in a resumed coroutine. The pending lookup
+owns the editable arguments and incremented index. A successful return
+uses the edited index and the first lookup result. A nil lookup result
+leaves the index visible to the return hook. The C host and the test API
+still use their synchronous callback path.
 
 The mixed-callback regression exercises both entry orders for
 `ipairsaux`, `table.sort`, `table.concat` and `math.min`, on the main
-thread and after a yield and resume. At callback depths 1, 2, 11 and 12,
-an error reaches the handler before any closer runs. All pending close
-targets survive collection in the handler. The transformed error reaches
-the closers in reverse activation order, and the targets become
-collectible afterwards. These are bounded source and stripped-bytecode
-checks, with exhaustion still open for these mixed chains.
+thread and after a yield and resume. At callback depths 1, 2, 11 and 12
+and at depth 96 for `ipairsaux`, an error reaches the handler before any
+closer runs. All pending close targets survive collection in the
+handler and receive the transformed error in reverse activation order.
+The targets become collectible afterwards. Alternating substitution
+with `table.sort`, `table.concat` or `math.min` can still reach the
+interpreter limit before consuming the Lua native budget.
 
-The `ipairsaux` lookup is a candidate for the first new heap
-continuation. A callback needs one native charge, an editable row
-holding the iterator arguments and incremented index, and a return step
-that reads the edited index and consumes the first lookup result. Nil
-results also expose the index to the return hook. The same row needs
-ownership and cleanup during protected recovery. A continuation used
-only within an existing substitution runner would cover
-`gsub` → `ipairsaux` but leave the reversed entry order on the
-recursive library path.
 A `coroutine.resume` or wrapper call made by a coroutine body runs from heap
 frames and reaches Lua's levels. It still takes a Rust level under the C
 host, under the test API, through `__call`, and from a synchronous library

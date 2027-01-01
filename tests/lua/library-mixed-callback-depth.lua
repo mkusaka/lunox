@@ -55,8 +55,9 @@ local function check(first, second, limit)
     assert(next(weak) == nil)
 end
 
-for _, family in ipairs(families) do
-    for _, depth in ipairs{1, 2, 11, 12} do
+for i, family in ipairs(families) do
+    local depths = i == 1 and {1, 2, 11, 12, 96} or {1, 2, 11, 12}
+    for _, depth in ipairs(depths) do
         check(replace, family, depth)
         check(family, replace, depth)
         local co = coroutine.create(function()

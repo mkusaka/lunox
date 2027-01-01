@@ -5096,6 +5096,16 @@ debug row ledger and native-depth recovery. End-to-end differential
 tests exercise nested replacements and rooting of editable slots. A
 refinement proof for the full substitution activation remains open.
 
+Standalone `ipairsaux` uses the same native level accounting as
+`pairs` for a parked lookup. The transition unit models the charge,
+repayment and stack position of the parked frame. It treats the saved
+root mark and editable operand row as opaque. The iterator differential
+tests check exhaustion, callback names, edited result indices and
+collection of discarded operands. A separate mixed callback case
+checks recovery and close order through 96 callbacks. These tests
+cover source and stripped bytecode. They leave full refinement of
+native callback effects open.
+
 The source-name cache uses the low 32 address bits as its key.
 `host_entries::label_row` checks the remainder and bounds of the row
 for every such key. `cache_label` checks a long label against both

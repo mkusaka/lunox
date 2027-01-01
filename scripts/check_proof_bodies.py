@@ -867,7 +867,7 @@ def check(module, model, name):
     if name == "native_call_full":
         if (verus.count("const NATIVE_LIMIT: usize = 200;") != 1
                 or rust.count("const NATIVE_LIMIT: usize = 200;") != 1
-                or rust.count("native_call_full(self.native_depth, self.sync_dispatches)") != 5
+                or rust.count("native_call_full(self.native_depth, self.sync_dispatches)") != 6
                 or rust.count("let result = if native_call_full(self.native_depth, self.sync_dispatches)") != 1):
             raise ValueError("review native admission threshold and reader boundary")
     if name == "binding_space":
@@ -4807,7 +4807,7 @@ impl ProtectedHandler {
         if (any(vm.count(piece) != 1 for piece in (direct_dispatch, folded_dispatch, error_close))
                 or rust.count(sync_unwind) != 1 or rust.count(deep_dispatch) != 1
                 or rust.count("self.with_dispatch_depth(|vm| vm.resume_with_depth(id, args, remote_main))") != 1
-                or rust.count("super::native_call_full(self.native_depth, self.sync_dispatches)") != 2):
+                or rust.count("super::native_call_full(self.native_depth, self.sync_dispatches)") != 3):
             raise ValueError("review synchronous dispatch admission, transfer and failure cleanup")
         if (any(rust.count(piece) != 1 for piece in (leave_dispatch,))
                 or vm.count("const NATIVE_LIMIT: usize = 200;") != 1
@@ -5218,7 +5218,11 @@ impl ProtectedHandler {
                     if charged && super::native_call_full(self.native_depth, self.sync_dispatches) {
                         return Err("C stack overflow".into());
                     }
-                    enter_pairs(stack, &mut self.native_depth, PairsSlots(bindings, charged));
+                    enter_pairs(
+                        stack,
+                        &mut self.native_depth,
+                        PairsSlots(bindings, charged, None),
+                    );
                     action = if let Some(method) = method {
                         ByteExit::TailCall(method, vec![value])
                     } else {
@@ -5229,7 +5233,15 @@ impl ProtectedHandler {
         heap_pairs_return = """                        let _pairs = match leave_frame(stack, &mut self.native_depth, native_floor)
                         {
                             Some(Activation::Pairs(row)) => {
-                                values.resize(4, Value::Nil);
+                                if let Some(IteratorLookup { mark, prefix }) = row.2 {
+                                    let index = row.0.last().unwrap().1.borrow().clone();
+                                    let frame = self.debug_state.locals.last_mut().unwrap();
+                                    Rc::make_mut(&mut frame.bindings).truncate(prefix);
+                                    values = self.iterator_result(index, super::at(&values, 0));
+                                    self.roots.restore(mark);
+                                } else {
+                                    values.resize(4, Value::Nil);
+                                }
                                 Some(row)
                             }"""
         heap_pairs_recover = """            if coroutine_resume {
@@ -5268,19 +5280,29 @@ impl ProtectedHandler {
         ipairs_scope = """            Ok(meta::Operation::Call(method, arguments, event)) => {
                 args.push(index);
                 let mut slots = meta::NativeCallbackSlots::new(caller);
-                self.library_dispatches += 1;
-                let results = slots.call(
-                    self,
-                    method,
-                    arguments,
-                    Some((event, "metamethod")),
-                    &mut args,
-                );
-                self.library_dispatches -= 1;
+                let results = if self.heap_iterator_callback()
+                    && !native_call_full(self.native_depth, self.sync_dispatches)
+                {
+                    slots.expose(self, &args);
+                    let result = self.run_iterator_callback(method, arguments);
+                    slots.read(&mut args);
+                    result
+                } else {
+                    self.library_dispatches += 1;
+                    let result = slots.call(
+                        self,
+                        method,
+                        arguments,
+                        Some((event, "metamethod")),
+                        &mut args,
+                    );
+                    self.library_dispatches -= 1;
+                    result
+                };
                 slots.finish(self);
                 (args.pop().unwrap(), at(&results?, 0))
             }"""
-        if (coroutine.count("struct PairsSlots(Bindings, pub(crate) bool);") != 1
+        if (coroutine.count("struct PairsSlots(Bindings, pub(crate) bool, Option<IteratorLookup>);") != 1
                 or coroutine.count(heap_pairs_enter) != 1
                 or coroutine.count(heap_pairs_return) != 1
                 or coroutine.count(heap_pairs_recover) != 1
@@ -6095,7 +6117,7 @@ let method = method?;
             ("RANGE", rust, r"^    pub\(super\) fn integer_range\(.*?^    \}"),
             ("RANGE STEPS", (ROOT / "src/table.rs").read_text(), r"^                let mut steps = Vec::new\(\);.*?^                steps\.dedup\(\);.*?^                \}"),
             ("LUA RAWSET", vm, r'^            "rawset" => \{.*?^            \}'),
-            ("LUA IPAIRSAUX", vm, r"^    fn native_ipairs_next\(.*?^    \}"),
+            ("LUA IPAIRSAUX", vm, r"^    fn native_ipairs_next\(.*?^    \}\n\n    fn iterator_result\(.*?^    \}"),
             ("PRIMITIVE FAILURE", vm, r'^    fn primitive_failure\(.*?^    \}'),
             ("RAW NEXT", vm, r'^    fn raw_next\(.*?^    \}'),
             ("LUA NEXT", vm, r'^            "next" => \{.*?^            \}'),
@@ -6141,7 +6163,8 @@ let method = method?;
             methods = re.findall(pattern, source, re.M | re.S)
             if len(blocks) != 1 or len(methods) != 1:
                 raise ValueError(f"{label} needs one runtime body and one model excerpt")
-            excerpt = "\n".join(line.removeprefix("    // ") for line in blocks[0].splitlines())
+            excerpt = "\n".join(line.removeprefix("    // ") if line != "    //" else ""
+                                for line in blocks[0].splitlines())
             if dedent(methods[0]).rstrip() != excerpt:
                 raise ValueError(f"review {label} against the mixed key model")
     if name == "compact_sparse":
@@ -7009,7 +7032,7 @@ fn publish_integer(cell: &Slot, value: i64) {
                 or bytevm.count("native_tail_return(&self.function.proto.code, self.pc, a)") != 2
                 or bytevm.count("self.invoke_transferred(callee, args)") != 1
                 or coroutine.count("caller.release_arguments(self, &Value::Native(name), &args);") != 1
-                or coroutine.count("caller.release_arguments(self, &target, &args);") != 3
+                or coroutine.count("caller.release_arguments(self, &target, &args);") != 4
                 or coroutine.count("&& caller.release_arguments(self, &target, &args)") != 1
                 or coroutine.count("self.invoke_transferred(target.clone(), args)") != 1
                 or coroutine.count("self.roots.restore(caller);\n            self.roots.value(&Value::Thread(id));") != 1):
@@ -7629,7 +7652,7 @@ def check_handler_frames():
         ):
             raise ValueError(f"review protected peer boundary in {name}")
     coroutine = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
-    if coroutine.count("self.trace_heap_entry(stack, traced)") != 5:
+    if coroutine.count("self.trace_heap_entry(stack, traced)") != 6:
         raise ValueError("review synchronous heap hook entry and debug slot ownership")
     print("handler activation transfer matches")
 
