@@ -500,6 +500,13 @@ Lua prints `false` and `stack:1: stack overflow`; Lunox prints `false`
 and `error in error handling`. The heap dispatcher uses different
 stack/reserve accounting, including while a protected handler runs.
 
+The C closures exposed by a wrapped coroutine and `string.gmatch` have
+other debug upvalue counts in the portable VM. For example,
+`debug.getinfo(coroutine.wrap(function() end), 'u').nups` is 1 in Lua
+and 0 in Lunox; `debug.getinfo(string.gmatch('ab', '.'), 'u').nups`
+is 3 and 2. Lua stores the thread or match state in C closure slots;
+Lunox retains those objects through its wrapper and iterator state.
+
 `table.unpack` caps the result count at one million and allocation may
 fail earlier. The C limit also depends on available stack slots. With
 explicit indices, both evaluate the sequence length first, including

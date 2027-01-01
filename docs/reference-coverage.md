@@ -100,6 +100,7 @@ union of the baseline and the separately profiled fixture comparisons.
 | `ldebug.c` | 372/417 → 411/417 | 244/296 → 290/296 | Allocation failure and yielding C hooks | Tail name fixed; two lowering diagnostics reported |
 | `lvm.c` | 860/916 → 907/916 | 735/1011 → 992/1011 | C comparison API, allocation/size limits and opcode invariants | Operand attribution after index redirects fixed |
 | `ldo.c` | 428/459 → 437/459 | 170/210 → 186/210 | C callbacks, allocator failures and stack reserve | Two stack-limit reproductions reported |
+| `lgc.c` | 704/719 → 707/719 | 447/512 → 472/512 | C API, emergency collection and marking invariants | Native closure debug metadata reported |
 
 `llex-coverage.lua` compares the EOF errors inside `load` in both source
 and binary runs. `load('return "' .. string.char(92), '=lexer')` reported
@@ -304,6 +305,34 @@ that disables hooks in `ldebug-coverage.lua`. Remaining counters:
 - 1136, 1139, 1142: Lua's loader enters a reserved C frame, anchors the
   table before reading, and starts with an empty `ZIO`; fixed mode `B`
   requires the C API.
+
+`lgc-coverage.lua` compares retained weak strings, ephemeron convergence,
+replaced open upvalues, minor and full cycles, and finalizer handling.
+The incremental probes vary the step boundary while keeping the observable
+retention and finalizer results independent of the hash seed. The remainder:
+
+- 115, 157, 164, 341, 610, 731, 838, 1622, 1749, 1790: default
+  arcs excluded by GC object tags, the four weak modes and the GC enums.
+- 132, 170–173, 358, 631–637, 731–733, 863: nonzero userdata uservalue
+  storage requires `lua_newuserdatauv` through C. The built-in file,
+  buffer, random and match userdata use zero uservalue slots.
+- 258: the incremental sweep barrier arm cannot observe a mutator in
+  `KGC_GENMINOR` sweep; minor collection finishes synchronously.
+- 443–444, 1553: full marking starts with the main thread and registry
+  as roots; the registry is always a collectable table, already found
+  during root marking. Lua can edit its entries, not replace the root.
+- 520: `gcvalarr` returns null for noncollectable entries, otherwise
+  the tagged collectable pointer is nonnull. Nil and scalar array
+  entries in the fixture exercise the former path before the test.
+- 674, 700, 709, 936: partially constructed closure/thread or disabled
+  maintenance can be observed on emergency allocation collection.
+- 1070: `luaC_checkfinalizer` is called only with a nonnull metatable.
+- 1296, 1670: finalization refused for lack of C stack/CallInfo reserve;
+  the fixture exercises scheduled calls, not allocator refusal or an
+  exhausted C call budget inside collection.
+- 1694–1699: the normal collector passes `fast=1` and GCC specializes
+  those calls; the remaining out-of-line paths require the GC phase
+  control in the C test library.
 
 ## Full baseline
 
