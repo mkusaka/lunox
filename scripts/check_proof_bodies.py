@@ -4409,11 +4409,7 @@ impl Sweeping for Lua {
                 self.native_depth = outer;"""
         recover = """            if coroutine_resume {
                 self.native_depth = native_floor;
-                for entry in stack.iter_mut() {
-                    if let Activation::Pairs(row) = entry {
-                        row.1 = false;
-                    }
-                }
+                forget_pairs(stack);
             }"""
         closer = """                        if coroutine_resume {
                             self.native_depth += 1;
@@ -5242,11 +5238,7 @@ impl ProtectedHandler {
                             }"""
         heap_pairs_recover = """            if coroutine_resume {
                 self.native_depth = native_floor;
-                for entry in stack.iter_mut() {
-                    if let Activation::Pairs(row) = entry {
-                        row.1 = false;
-                    }
-                }
+                forget_pairs(stack);
             } else {
                 repay_region(
                     stack,
@@ -5257,11 +5249,7 @@ impl ProtectedHandler {
                 );
             }"""
         heap_pairs_park = """        self.native_depth = outer_depth;
-        for entry in &mut stack {
-            if let Activation::Pairs(row) = entry {
-                row.1 = false;
-            }
-        }"""
+        forget_pairs(&mut stack);"""
         library_heap_route = """            if self.depth >= 20
                 && self.byte_functions.contains_key(&id)
                 && let Some(outer) = enter_library_heap(

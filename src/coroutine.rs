@@ -3,7 +3,9 @@ use super::bytevm::{ByteExit, Frame, Step};
 use super::gmatch::{SubstitutionFrame, SubstitutionStep};
 use super::{DeferredMap, Lua, Rc, Result, Slot, Value, Values, bytes, locals::Bindings};
 use crate::collectable::ThreadParts;
-use crate::kernels::accounting::{charge_call, repay_boundary, repay_call, repay_region};
+use crate::kernels::accounting::{
+    charge_call, charge_substitution, repay_boundary, repay_call, repay_region, repay_substitution,
+};
 #[cfg(feature = "c-host")]
 use crate::kernels::host_threads::resume_count;
 pub(super) use crate::kernels::protected::forward_protected_overflow;
@@ -11,7 +13,7 @@ use crate::kernels::protected::{charged_depth, normal_close_depth, resume_closer
 use crate::kernels::reachability::{ThreadPart, scan_thread};
 use crate::kernels::transitions::{
     Failure, State, Unwound, begin_close, begin_resume, catching_boundary, enter_pairs,
-    enter_protected, exchange, leave_boundary, leave_frame, protected_count, publish,
+    enter_protected, exchange, forget_pairs, leave_boundary, leave_frame, protected_count, publish,
     rejoin_unwound, unwind_step,
 };
 
@@ -1343,8 +1345,7 @@ impl Lua {
                         frame.accept(values)?;
                     }
                     Some(Activation::Substitution(frame)) => {
-                        if std::mem::take(&mut frame.charged) {
-                            self.sync_dispatches -= 1;
+                        if repay_substitution(&mut self.sync_dispatches, &mut frame.charged) {
                             frame.accept(self, super::at(&values, 0))?;
                         }
                         action = match frame.advance(self)? {
@@ -1353,8 +1354,7 @@ impl Lua {
                                 {
                                     return Err("C stack overflow".into());
                                 }
-                                self.sync_dispatches += 1;
-                                frame.charged = true;
+                                charge_substitution(&mut self.sync_dispatches, &mut frame.charged);
                                 name = event.map(|event| (event, "metamethod"));
                                 redirects = 0;
                                 tail = false;
@@ -1606,11 +1606,7 @@ impl Lua {
             // from the resumer's saved level, even without an earlier yield.
             if coroutine_resume {
                 self.native_depth = native_floor;
-                for entry in stack.iter_mut() {
-                    if let Activation::Pairs(row) = entry {
-                        row.1 = false;
-                    }
-                }
+                forget_pairs(stack);
             } else {
                 repay_region(
                     stack,
@@ -1758,11 +1754,7 @@ impl Lua {
             (self.threads.peer_recovered, self.threads.peer_resume_depth) = parent;
         }
         self.native_depth = outer_depth;
-        for entry in &mut stack {
-            if let Activation::Pairs(row) = entry {
-                row.1 = false;
-            }
-        }
+        forget_pairs(&mut stack);
         if !self.threads.unwound.is_empty() {
             // The reset closes them from the top of the restored stack.
             let mut frames = std::mem::take(&mut self.threads.unwound);

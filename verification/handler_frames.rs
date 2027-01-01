@@ -1277,11 +1277,7 @@ verus! {
 // // from the resumer's saved level, even without an earlier yield.
 // if coroutine_resume {
 //     self.native_depth = native_floor;
-//     for entry in stack.iter_mut() {
-//         if let Activation::Pairs(row) = entry {
-//             row.1 = false;
-//         }
-//     }
+//     forget_pairs(stack);
 // } else {
 //     repay_region(
 //         stack,
@@ -1399,11 +1395,7 @@ verus! {
 // BEGIN heap_marker_repay_recovery
 // if coroutine_resume {
 //     self.native_depth = native_floor;
-//     for entry in stack.iter_mut() {
-//         if let Activation::Pairs(row) = entry {
-//             row.1 = false;
-//         }
-//     }
+//     forget_pairs(stack);
 // } else {
 //     repay_region(
 //         stack,

@@ -921,32 +921,6 @@ fn run_list(list: Vec<Slot>, Ghost(below): Ghost<Seq<nat>>, Ghost(g): Ghost<Log>
     Ghost(h)
 }
 
-// The stores resume_with_depth and a coroutine's catch make: no older charge
-// can be repaid again.
-fn forget_pairs(stack: &mut Stack)
-    ensures final(stack)@.len() == old(stack)@.len(),
-        forall|i: int| 0 <= i < old(stack)@.len() ==> match old(stack)@[i] {
-            Activation::Pairs(_) => #[trigger] final(stack)@[i] is Pairs && !final(stack)@[i]->Pairs_0.1,
-            a => final(stack)@[i] == a,
-        },
-{
-    let mut i = 0;
-    while i < stack.len()
-        invariant i <= stack.len(), stack@.len() == old(stack)@.len(),
-            forall|j: int| 0 <= j < i ==> match old(stack)@[j] {
-                Activation::Pairs(_) => #[trigger] stack@[j] is Pairs && !stack@[j]->Pairs_0.1,
-                a => stack@[j] == a,
-            },
-            forall|j: int| i <= j < stack.len() ==> #[trigger] stack@[j] == old(stack)@[j],
-        decreases stack.len() - i,
-    {
-        if let Activation::Pairs(row) = &mut stack[i] {
-            row.1 = false;
-        }
-        i += 1;
-    }
-}
-
 spec fn resumed(g: Log) -> Log {
     Log { fresh: Seq::new(g.fresh.len(), |i: int| 0nat), run: g.run + 1, ..g }
 }
@@ -1706,11 +1680,10 @@ fn move_substitution_call(stack: &mut Stack, depth: usize, floor: usize, sync: &
     let Some(Activation::Substitution(mut frame)) = stack.pop() else { return; };
     // run_stack: take the charge of a returned callback, or charge the next.
     if frame.charged {
-        frame.charged = false;
-        if *sync > 0 { *sync -= 1; }
+        assert(substitutions(s) > 0);
+        repay_substitution(sync, &mut frame.charged);
     } else {
-        frame.charged = true;
-        *sync += 1;
+        charge_substitution(sync, &mut frame.charged);
     }
     stack.push(Activation::Substitution(frame));
     proof {

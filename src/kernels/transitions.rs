@@ -275,6 +275,35 @@ pub(crate) fn catching_boundary(
     protected_boundary(stack)
 }
 
+// A resume and a coroutine's catch leave no iterator charge that a later
+// return could give back.
+#[allow(clippy::ptr_arg)]
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    ensures final(stack)@.len() == old(stack)@.len(),
+        forall |i: int| 0 <= i < old(stack)@.len() ==> match old(stack)@[i] {
+            Activation::Pairs(_) => #[trigger] final(stack)@[i] is Pairs && !final(stack)@[i]->Pairs_0.1,
+            a => final(stack)@[i] == a,
+        },
+))]
+pub(crate) fn forget_pairs(stack: &mut Stack) {
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= stack.len(), stack@.len() == old(stack)@.len(),
+            forall |j: int| 0 <= j < i ==> match old(stack)@[j] {
+                Activation::Pairs(_) => #[trigger] stack@[j] is Pairs && !stack@[j]->Pairs_0.1,
+                a => stack@[j] == a,
+            },
+            forall |j: int| i <= j < stack.len() ==> #[trigger] stack@[j] == old(stack)@[j],
+        decreases stack.len() - i,
+    ))]
+    while i < stack.len() {
+        if let Activation::Pairs(row) = &mut stack[i] {
+            row.1 = false;
+        }
+        i += 1;
+    }
+}
+
 // Install a synchronous message handler, or put the previous one back.
 #[inline]
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
