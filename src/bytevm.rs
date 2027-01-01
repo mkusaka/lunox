@@ -2225,6 +2225,66 @@ assert(ok==false and line==origin and calls==2)
     }
 
     #[test]
+    fn unnamed_open_varargs_feed_the_exact_return_window() -> Result<()> {
+        let proto = Proto {
+            flags: 1,
+            max_stack: 4,
+            num_params: 2,
+            code: vec![
+                abc("VARARGPREP", 2, 0, 0)?,
+                // The hidden bulk read ignores B, even outside the window.
+                abc("VARARG", 2, 255, 0)?,
+                abc("RETURN", 1, 0, 3)?,
+            ],
+            ..Proto::default()
+        };
+        crate::validate::validate(&proto)?;
+        let function = Rc::new(ByteFn::loaded(proto, Value::Nil));
+        let mut vm = Lua::new();
+        let mut scalar = vec![Value::Nil; 260];
+        scalar[0] = Value::Int(17);
+        scalar[259] = Value::Int(19);
+        let mut collectable = scalar.clone();
+        collectable[259] = Value::Table(vm.guest_table()?);
+
+        for (extra, physical, spill) in [
+            (vec![], 4, 0),
+            (vec![Value::Nil, Value::Bool(false)], 4, 0),
+            (scalar, 4, 258),
+            (collectable, 262, 0),
+        ] {
+            let mut expected = vec![Value::Bool(true)];
+            expected.extend_from_slice(&extra);
+            let args = std::iter::once(Value::Int(7))
+                .chain(expected.iter().cloned())
+                .collect();
+            let mut frame = Frame::new(function.clone(), args)?;
+
+            // Stop immediately before RETURN to inspect the live producer.
+            vm.set_budget(Some(2));
+            assert_eq!(
+                vm.step_frame_inner(&mut frame).err().as_deref(),
+                Some("execution budget exceeded")
+            );
+            assert_eq!(frame.pc, 2);
+            assert_eq!(frame.top, Some(2 + extra.len()));
+            assert_eq!(frame.regs.len(), physical);
+            assert_eq!(frame.spill_extent, spill);
+            assert_eq!(frame.read(0)?, Value::Int(7));
+            assert_eq!(frame.range(1, 2 + extra.len())?, expected);
+
+            vm.set_budget(Some(1));
+            let Step::End(ByteExit::Return(actual)) = vm.step_frame_inner(&mut frame)? else {
+                panic!("expected the open return");
+            };
+            assert_eq!(actual, expected);
+            assert_eq!(frame.pc, 3);
+            assert_eq!(frame.top, None);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn final_results_require_the_complete_live_range() {
         let regs = [slot(Value::Nil), slot(Value::Int(7)), slot(Value::Int(9))];
         let mut values = [Value::Bool(false), Value::Nil];
