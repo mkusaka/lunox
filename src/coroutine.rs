@@ -10,7 +10,7 @@ use crate::kernels::accounting::{
 #[cfg(feature = "c-host")]
 use crate::kernels::host_threads::resume_count;
 pub(super) use crate::kernels::protected::forward_protected_overflow;
-use crate::kernels::protected::{charged_depth, normal_close_depth, resume_closer, suspend_closer};
+use crate::kernels::protected::{charged_depth, normal_close_depth, resume_closer};
 use crate::kernels::reachability::{ThreadPart, scan_thread};
 use crate::kernels::return_route::{ReturnTo, return_to};
 use crate::kernels::scoped::scoped;
@@ -18,8 +18,8 @@ use crate::kernels::transitions::{
     Failure, Follow, State, Unwound, begin_close, begin_resume, catching_boundary, enter_pairs,
     enter_protected, enter_resume_guards, enter_resume_level, exchange, follow, kind,
     leave_boundary, leave_frame, park_activation, park_child, pop_frame, protected_count, publish,
-    push_frame, rebase_pairs, rejoin_unwound, resume_body_error, resume_refusal, take_child,
-    unwind_step,
+    push_frame, rebase_pairs, recover_closer, rejoin_unwound, resume_body_error, resume_refusal,
+    take_child, unwind_step,
 };
 
 pub(crate) enum Activation {
@@ -2124,18 +2124,17 @@ impl Lua {
                         let method = self.metamethod(&value, "__close");
                         let error = self.take_protected_error(&message);
                         self.roots.value(&error);
-                        if coroutine_resume {
-                            self.native_depth += 1;
-                        }
-                        action = suspend_closer(stack, method, value, error, message);
-                        // The close call is itself a native level, as in a
-                        // reset.
-                        if coroutine_resume
-                            && let Some(error) = super::protected_native_error(
-                                self.native_depth - 1,
-                                self.sync_dispatches,
-                            )
-                        {
+                        let (next, refusal) = recover_closer(
+                            stack,
+                            &mut self.native_depth,
+                            self.sync_dispatches,
+                            coroutine_resume,
+                            method,
+                            value,
+                            (error, message),
+                        );
+                        action = next;
+                        if let Some(error) = refusal {
                             self.pending_error = None;
                             refused = Some(error.into());
                         }

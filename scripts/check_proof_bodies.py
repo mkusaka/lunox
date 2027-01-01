@@ -4417,12 +4417,8 @@ impl Sweeping for Lua {
         recover = """            if coroutine_resume {
                 rebase_pairs(stack, &mut self.native_depth, native_floor);
             }"""
-        closer = """                        if coroutine_resume {
-                            self.native_depth += 1;
-                        }
-                        action = suspend_closer(stack, method, value, error, message);"""
-        if (any(rust.count(piece) != 1 for piece in (handler, recover, closer))
-                or not rust.index(handler) < rust.index(recover) < rust.index(closer)):
+        if (any(rust.count(piece) != 1 for piece in (handler, recover))
+                or not rust.index(handler) < rust.index(recover)):
             raise ValueError("review message handler and coroutine recovery depth")
         exit_states = (
             "let outcome = match outcome {",
@@ -4814,7 +4810,6 @@ impl ProtectedHandler {
             raise ValueError("review active versus suspended protection charges")
         for call in ("catching_boundary(stack, closing) else {",
                      "recovery_handler(&stack[index], resumed_error)",
-                     "suspend_closer(stack, method, value, error, message)",
                      "resume_closer(stack, &mut self.pending_error, resumed_error)",
                      "self.host_allocation_error(e)"):
             if call not in rust:

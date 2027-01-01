@@ -1369,17 +1369,17 @@ fn settle(stack: &mut Stack, depth: &mut usize, floor: usize, sync: &mut usize, 
 // a close method has to run.
 #[verifier::spinoff_prover]
 #[verifier::rlimit(60)]
-fn unwind_above(stack: &mut Stack, depth: &mut usize, floor: usize, Ghost(sync): Ghost<int>,
+fn unwind_above(stack: &mut Stack, depth: &mut usize, floor: usize, pending_depth: usize,
     index: usize, method: Option<Value>, error: Value, message: String, coroutine: bool,
     Ghost(g): Ghost<Log>) -> (out: (bool, Ghost<Log>))
-    requires good(*old(depth) as int, floor as int, sync, old(stack)@, g, coroutine),
+    requires good(*old(depth) as int, floor as int, pending_depth as int, old(stack)@, g, coroutine),
         index < old(stack)@.len() < usize::MAX, floor < usize::MAX,
         old(stack)@[index as int] is Protected,
         forall|j: int| index < j < old(stack)@.len() ==> !(#[trigger] old(stack)@[j] is Protected),
         forall|j: int| index < j < old(stack)@.len() ==> #[trigger] g.fresh[j] == 0,
         coroutine ==> *old(depth) == floor,
     ensures
-        good(*final(depth) as int, floor as int, sync, final(stack)@, out.1@, coroutine),
+        good(*final(depth) as int, floor as int, pending_depth as int, final(stack)@, out.1@, coroutine),
         newest_first(g, out.1@, pending(final(stack)@)),
         drawn(g, out.1@, pending(old(stack)@)),
         out.0 ==> final(stack)@.len() > 0 && final(stack)@.last() is Closing,
@@ -1392,13 +1392,14 @@ fn unwind_above(stack: &mut Stack, depth: &mut usize, floor: usize, Ghost(sync):
         },
 {
     let ghost i = index as int;
+    let ghost sync = pending_depth as int;
     let ghost whole = stack@;
     let ghost mut h = g;
     assert(g.ran.take(g.ran.len() as int) =~= g.ran);
     loop
         invariant
             index < stack@.len() <= whole.len(), index == i, whole.len() < usize::MAX, floor < usize::MAX,
-            whole == old(stack)@, stack@ == whole.take(stack@.len() as int), whole[i] is Protected,
+            sync == pending_depth as int, whole == old(stack)@, stack@ == whole.take(stack@.len() as int), whole[i] is Protected,
             forall|j: int| i < j < whole.len() ==> !(#[trigger] whole[j] is Protected),
             forall|j: int| i < j < stack@.len() ==> #[trigger] h.fresh[j] == 0,
             h.fresh.take(i + 1) == g.fresh.take(i + 1), h.began.take(i + 1) == g.began.take(i + 1),
@@ -1428,10 +1429,8 @@ fn unwind_above(stack: &mut Stack, depth: &mut usize, floor: usize, Ghost(sync):
                     drawn_more(g, was, h, pending(whole), pending(before));
                 }
                 let ghost s = stack@;
-                suspend_closer(stack, method, value, error, message);
-                if coroutine {
-                    *depth += 1;
-                }
+                let (_action, _refusal) = recover_closer(stack, depth, pending_depth, coroutine, method, value,
+                    (error, message));
                 let ghost took: nat = if coroutine { 1 } else { 0 };
                 proof {
                     let closing = stack@.last();
@@ -1546,7 +1545,7 @@ fn raise(stack: &mut Stack, depth: &mut usize, floor: usize, sync: &mut usize, m
     let ghost settled = stack@;
     assert(k.ran.take(k.ran.len() as int) =~= k.ran);
     proof { assert(settled[i] is Protected); }
-    let (suspended, Ghost(h)) = unwind_above(stack, depth, floor, Ghost(*sync as int), index, method,
+    let (suspended, Ghost(h)) = unwind_above(stack, depth, floor, *sync, index, method,
         error, message, coroutine, Ghost(k));
     if suspended {
         return Ghost(h);

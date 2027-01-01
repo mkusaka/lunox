@@ -6,7 +6,7 @@ use crate::kernels::accounting::{charge_call, repay_boundary};
 #[cfg(not(verus_keep_ghost))]
 use crate::kernels::handler_frames::native_call_full;
 #[cfg(not(verus_keep_ghost))]
-use crate::kernels::protected::{protected_boundary, repay_native};
+use crate::kernels::protected::{protected_boundary, repay_native, suspend_closer};
 #[cfg(not(verus_keep_ghost))]
 use crate::kernels::return_route::FrameKind;
 #[cfg(not(verus_keep_ghost))]
@@ -383,6 +383,37 @@ pub(crate) fn unwind_step(stack: &mut Stack, floor: usize) -> Option<Unwound> {
     #[cfg(verus_keep_ghost)]
     proof! { kept(old(stack)@,stack@); }
     Some(Unwound::Frame(stack.pop()?))
+}
+
+// Coroutine recovery calls the closer from the saved resumer level.
+// Even a refused call leaves a continuation for the new error to unwind.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires old(stack).len() < usize::MAX, coroutine ==> *old(depth) < usize::MAX,
+    ensures final(stack)@ == old(stack)@.push(Activation::Closing(cause.0, cause.1)),
+        out.0->TailCall_0 == target(method), out.0->TailCall_1@ == seq![value, cause.0],
+        *final(depth) == *old(depth) + if coroutine { 1int } else { 0 },
+        out.1 == if coroutine { native_call_error_at(*old(depth) as int + pending as int + 1) } else { None },
+))]
+pub(crate) fn recover_closer(
+    stack: &mut Stack,
+    depth: &mut usize,
+    pending: usize,
+    coroutine: bool,
+    method: Option<Value>,
+    value: Value,
+    cause: (Value, String),
+) -> (ByteExit, Option<&'static str>) {
+    let refusal = if coroutine {
+        let refusal = native_call_full(*depth, pending);
+        *depth += 1;
+        refusal
+    } else {
+        None
+    };
+    (
+        suspend_closer(stack, method, value, cause.0, cause.1),
+        refusal,
+    )
 }
 
 // The caught error returns through pcall's own frame. A host boundary
