@@ -480,22 +480,33 @@ impl Generator<'_> {
     #[cold]
     #[cfg_attr(verus_keep_ghost, verus_spec(out =>
         requires sane(old(self)@),
-        ensures out.is_ok() ==> emitted_site(old(self)@,final(self)@,old(self).labels@,final(self).labels@,name@),
+        ensures out.is_ok() ==> emitted_site(old(self)@,final(self)@,old(self).labels@,final(self).labels@,name@)
+            && final(site)@.name==name@ && final(site)@.top==old(self).top
+            && final(site)@.scope<final(site)@.depth
+            && goto_words(old(self)@,final(self)@,final(site)@.level as int,final(site)@.pc as int),
     ))]
-    pub(crate) fn jump_to(&mut self, name: &str) -> Result<()> {
+    pub(crate) fn jump_to(
+        &mut self,
+        name: &str,
+        #[cfg(verus_keep_ghost)] site: &mut Ghost<SiteOrigin>,
+    ) -> Result<()> {
         let Some((scope, index, level)) = goto_site(&self.labels, name) else {
             return failure("unresolved goto");
         };
         let pc = self.reserve_goto(level)?;
+        #[cfg(verus_keep_ghost)]
+        {
+            *site = verus_exec_expr!(Ghost(SiteOrigin {
+                pc,name:name@,scope,level,depth:old(self).labels.len(),top:old(self).top,
+            }));
+        }
         record_scoped_goto(
             &mut self.labels,
             scope,
             index,
             pc,
             #[cfg(verus_keep_ghost)]
-            verus_exec_expr!(Ghost(SiteOrigin {
-                pc,name:name@,scope,level,depth:old(self).labels.len(),top:old(self).top,
-            })),
+            verus_exec_expr!(Ghost(site@)),
         );
         #[cfg(verus_keep_ghost)]
         proof! { selected_site(old(self)@,self@,old(self).labels@,self.labels@,name@,scope,index,level,pc); }

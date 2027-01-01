@@ -406,8 +406,8 @@ impl Generator<'_> {
         match stmt {
             Stmt::Global(names, exprs) => global_declaration(self, names, exprs),
             Stmt::LocalFunction(name, expr) => self.local_function(name, expr),
-            Stmt::Goto(name) => self.jump_to(name),
             Stmt::Label(..)
+            | Stmt::Goto(..)
             | Stmt::Local(..)
             | Stmt::CloseLocal(..)
             | Stmt::Assign(..)

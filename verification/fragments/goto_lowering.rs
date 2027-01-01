@@ -581,6 +581,13 @@ pub(crate) closed spec fn goto_words(a:Gen,b:Gen,level:int,pc:int) -> bool {
     }
 }
 
+pub(super) proof fn goto_word_view(a:Gen,b:Gen,level:int,pc:int)
+    requires goto_words(a,b,level,pc),
+    ensures grows(a,b), 0<=level<=a.top, 0<=pc<b.code.len(), tag(b.code[pc])==56,
+        if level<a.top {pc==a.code.len()+1 && b.code.len()==pc+1 && word(b.code[pc-1],54,level,0,0,false)}
+            else {pc==a.code.len() && b.code.len()==pc+2},
+{}
+
 pub(super) proof fn emitted_goto(a:Gen,mid:Gen,j:Gen,b:Gen,level:int,pc:int)
     requires 0<=level<=a.top,
         if level<a.top { emitted(a,mid,54,level,0,0,false) } else { mid==a && grows(a,a) },

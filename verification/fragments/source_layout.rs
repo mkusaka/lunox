@@ -7,6 +7,7 @@ pub(crate) struct LayoutBlock {
     pub left: int,
     pub right: int,
     pub sites: Seq<LayoutSite>,
+    pub runs: Seq<RunGroup>,
 }
 
 pub(crate) struct LayoutSite {
@@ -14,10 +15,11 @@ pub(crate) struct LayoutSite {
     pub right: int,
     pub blocks: Seq<LayoutBlock>,
     pub mark: Option<(String,goto_lowering::kernels::Label)>,
+    pub jump: Option<goto_lowering::SiteOrigin>,
 }
 
 pub(crate) open spec fn empty_layout(pc:int) -> LayoutBlock {
-    LayoutBlock {left:pc,right:pc,sites:Seq::empty()}
+    LayoutBlock {left:pc,right:pc,sites:Seq::empty(),runs:Seq::empty()}
 }
 
 pub(crate) open spec fn child_at(l:LayoutBlock,lo:int,hi:int) -> bool {
@@ -33,6 +35,13 @@ pub(crate) open spec fn layout_site(st:Stmt,p:LayoutSite) -> bool
             && p.mark.unwrap().0@==name@ && p.mark.unwrap().1.pc==p.left
             && p.mark.unwrap().1.marked@==Some(p.left as usize),
         _ => p.mark.is_none(),
+    }
+    &&& match st {
+        Stmt::Goto(name) => p.jump.is_some() && ({let o=p.jump.unwrap();
+            o.name==name@ && o.level<=o.top && o.scope<o.depth && p.right==p.left+2
+                && o.pc==p.left+if o.level<o.top {1int} else {0int}
+        }),
+        _ => p.jump.is_none(),
     }
     &&& match st {
         Stmt::Do(b) | Stmt::While(_,b) | Stmt::Repeat(b,_) | Stmt::For(_,_,_,_,b) | Stmt::ForIn(_,_,b) =>

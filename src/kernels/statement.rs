@@ -1103,6 +1103,9 @@ pub(crate) fn merge_nil(g: &mut Generator<'_>, pc: usize) -> Result<()> {
             && (forall |j:usize| j<old(g).labels.len()
                 && pending_scope(old(g).labels@[j as int].entries@,j,old(g).proto.code.len() as int)
                 ==> #[trigger] pending_scope(final(g).labels@[j as int].entries@,j,final(g).proto.code.len() as int)))
+        && (*stmt is Goto ==> goto_lowering::goto_words(old(g)@,final(g)@,
+            final(layout)@.jump.unwrap().level as int,final(layout)@.jump.unwrap().pc as int)
+            && goto_lowering::emitted_site(old(g)@,final(g)@,old(g).labels@,final(g).labels@,stmt->Goto_0@))
         && (*stmt is Local || *stmt is CloseLocal || *stmt is Assign ==> final(g)@.exits == old(g)@.exits),
     decreases stmt, 5int,
 ))]
@@ -1120,6 +1123,8 @@ pub(crate) fn statement(
     proof_decl! { let ghost start = g@; let ghost before_labels=g.labels@; }
     #[cfg(verus_keep_ghost)]
     let mut blocks = verus_exec_expr!(Ghost(Seq::<LayoutBlock>::empty()));
+    #[cfg(verus_keep_ghost)]
+    let mut jump: Ghost<Option<goto_lowering::SiteOrigin>> = verus_exec_expr!(Ghost(None));
     let out = match stmt {
         Stmt::Local(names, exprs) => {
             local_declaration(g, names, exprs, None)?;
@@ -1277,24 +1282,47 @@ pub(crate) fn statement(
             }
             Ok(())
         }
+        Stmt::Goto(name) => {
+            #[cfg(verus_keep_ghost)]
+            let mut site = verus_exec_expr!(Ghost(goto_lowering::SiteOrigin {
+                name:name@,pc:0,scope:0,depth:0,top:0,level:0,
+            }));
+            g.jump_to(
+                name,
+                #[cfg(verus_keep_ghost)]
+                &mut site,
+            )?;
+            #[cfg(verus_keep_ghost)]
+            {
+                proof! {
+                    goto_statement(start,g@,*stmt,site@);
+                    goto_lowering::goto_word_view(start,g@,site@.level as int,site@.pc as int);
+                }
+                jump = verus_exec_expr!(Ghost(Some(site@)));
+            }
+            Ok(())
+        }
         _ => g.other_statement(stmt),
     };
     #[cfg(verus_keep_ghost)]
     {
         *layout = verus_exec_expr!(Ghost(LayoutSite {
             left:start.code.len() as int,right:g@.code.len() as int,blocks:blocks@,
-            mark:if *stmt is Label {Some(active_mark(g.labels@))} else {None},
+            mark:if *stmt is Label {Some(active_mark(g.labels@))} else {None}, jump:jump@,
         }));
     }
     out
 }
 
 // The statements of a block, whose locals stay declared.
+#[cfg_attr(verus_keep_ghost, verifier::rlimit(45))]
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires sane(old(g)@),
     ensures out.is_ok() ==> entered(old(g)@, final(g)@) && housed(old(g)@, final(g)@)
         && runs(old(g)@, Gen { top: old(g)@.top, ..final(g)@ }, body_meaning(*body, old(g)@.scope))
         && out.unwrap() == declares_closer(body@, body@.len() as int)
+        && grouped_runs(body@,final(layout)@.sites,final(layout)@.runs,old(g)@,layout_image(final(layout)@,old(g)@))
+        && layout_image(final(layout)@,old(g)@).code.len()==final(g)@.code.len()
         && layout_block(*body, final(layout)@) && final(layout)@.left == old(g)@.code.len()
         && final(layout)@.right == final(g)@.code.len()
         && (empty_block(*body) ==> final(g)@ == old(g)@)
@@ -1320,15 +1348,19 @@ pub(crate) fn statements(
     proof_decl! {
         let ghost mut m = first;
         let ghost mut sites = Seq::<LayoutSite>::empty();
+        let ghost mut groups = Seq::<RunGroup>::empty();
         let ghost mut before = upto(body@, first.scope, 0);
         let ghost mut last: spec_fn(Scope) -> Steps = |h: Scope| one(body@[0], h);
     }
     #[cfg(verus_keep_ghost)]
-    proof! { no_statements(first, body@); }
+    proof! { no_statements(first, body@); no_groups(body@, first); }
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant i <= body.len(), sane(first), entered(first, g@), housed(first, g@),
             steps(first, g@, upto(body@, first.scope, i as int)),
             sites.len() == i, ordered_sites(sites), tiled_sites(sites,first.code.len() as int,g@.code.len() as int),
+            grouped_runs(body@,sites,groups,first,g@),
+            previous_nil ==> groups.len()>0 && groups.last().pre==m
+                && last(m.scope)==span(body@,groups.last().from,i as int,m.scope),
             forall |j:int| 0<=j<i ==> ({
                 let p=#[trigger] sites[j]; first.code.len()<=p.left<=p.right<=g@.code.len() && layout_site(body@[j],p)
             }),
@@ -1350,6 +1382,7 @@ pub(crate) fn statements(
             right: 0,
             blocks: Seq::empty(),
             mark: None,
+            jump: None,
         }));
         statement(
             g,
@@ -1374,9 +1407,10 @@ pub(crate) fn statements(
                 let next: spec_fn(Scope) -> Steps = |h: Scope| one(body@[i as int], h);
                 assert(new_gen.code =~= old_gen.code.push(new_gen.code.last()));
                 if fuse && g@ != new_gen {
-                    let all = chain(last(m.scope), next);
                     let joined: spec_fn(Scope) -> Steps = |h: Scope| chain(last(h), next);
                     fused_step(first, m, old_gen, new_gen, g@, before, last, next, body@, i as int);
+                    group_image(body@,sites,groups,first,old_gen);
+                    span_more(body@,groups.last().from,i as int,m.scope);
                     last = joined;
                 } else {
                     m = old_gen;
@@ -1398,7 +1432,18 @@ pub(crate) fn statements(
             if current_nil { assert(p.left+1==p.right && p.right==g@.code.len()); }
             assert(p.right==g@.code.len());
             tile_append(sites,p,first.code.len() as int,old_gen.code.len() as int);
-            let next = LayoutBlock {left:first.code.len() as int,right:g@.code.len() as int,sites:sites.push(p)};
+            if fuse && g@ != new_gen {
+                let r=groups.last();
+                assert(r.post==old_gen && group_site(r,p));
+                assert(last(m.scope)==span(body@,r.from,i as int+1,m.scope));
+                fuse_group(body@,sites,groups,first,old_gen,g@,p);
+                groups=groups.update(groups.len()-1,RunGroup {to:i as int+1,post:g@,..r});
+            } else {
+                append_group(body@,sites,groups,first,old_gen,g@,p);
+                groups=groups.push(RunGroup {from:i as int,to:i as int+1,pre:old_gen,post:g@});
+                if current_nil { span_one(body@,i as int,m.scope); }
+            }
+            let next = LayoutBlock {left:first.code.len() as int,right:g@.code.len() as int,sites:sites.push(p),runs:groups};
             layout_append(*body,sites,next,p);
             sites = next.sites;
         }
@@ -1421,8 +1466,11 @@ pub(crate) fn statements(
     }
     #[cfg(verus_keep_ghost)]
     {
-        *layout = verus_exec_expr!(Ghost(LayoutBlock {left:first.code.len() as int,right:g@.code.len() as int,sites}));
-        proof! { layout_finish(*body,layout@); }
+        *layout = verus_exec_expr!(Ghost(LayoutBlock {left:first.code.len() as int,right:g@.code.len() as int,sites,runs:groups}));
+        proof! {
+            group_image(body@,sites,groups,first,ran);
+            layout_finish(*body,layout@);
+        }
     }
     Ok(close_local)
 }
