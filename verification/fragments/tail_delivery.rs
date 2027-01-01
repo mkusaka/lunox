@@ -14,6 +14,7 @@ fn retained_tail_return(vm: &mut Lua, r: &mut Frame, base: usize, reply: Values)
         store_valid(*old(r), base, 0, reply@),
     ensures (returns(out, reply@)), final(r).suspension.waiting is None,
 {
+    reveal(result_contents);
     let ghost values = reply@;
     let delivery = deliver_lua_return(r, reply);
     assert(delivery.is_ok() && stored_as(*r, base, 0, values));

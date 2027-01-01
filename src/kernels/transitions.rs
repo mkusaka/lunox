@@ -1,5 +1,7 @@
 //! Kernels proved by verification/transitions.rs.
 #[cfg(verus_keep_ghost)]
+pub(crate) use super::return_route::pop_frame;
+#[cfg(verus_keep_ghost)]
 use super::*;
 #[cfg(not(verus_keep_ghost))]
 use crate::kernels::accounting::{enter_run, repay_boundary};
@@ -11,8 +13,6 @@ use crate::kernels::protected::{charged_depth, protected_boundary, repay_native,
 use crate::kernels::return_route::FrameKind;
 #[cfg(not(verus_keep_ghost))]
 pub(crate) use crate::kernels::return_route::pop_frame;
-#[cfg(verus_keep_ghost)]
-pub(crate) use super::return_route::pop_frame;
 #[cfg(not(verus_keep_ghost))]
 use crate::vm::Values;
 #[cfg(not(verus_keep_ghost))]

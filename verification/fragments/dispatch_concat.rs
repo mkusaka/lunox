@@ -138,27 +138,33 @@ proof fn append_reduction(initial: Seq<Frame>, offered: Seq<ConcatAnswer>, left:
     }
 }
 
+type ConcatRun = (ConcatStop, Ghost<Seq<Reduction>>);
+
+spec fn concat_run_post(initial: Seq<Frame>, after: Seq<Frame>, offered: Seq<ConcatAnswer>, left: Seq<ConcatAnswer>,
+                        before_vm: Lua, after_vm: Lua, depth: usize, pending: usize, out: ConcatRun) -> bool {
+    &&& concat_history(initial, after, offered, left, out.1@, before_vm, after_vm, depth, pending)
+    &&& if out.1@.len() > 0 && !next_reduction(out.1@.last().out) {
+        out.0 is Interrupted
+    } else {
+        &&& after.len() == 1
+        &&& match after.last().concat {
+            None => {
+                let start = (initial.last().concat->0).0;
+                start < after.last().regs.len() && out.0 == ConcatStop::Value(after.last().regs@[start as int])
+            },
+            Some((start, end)) => concat_window_live(after.last()) && start == (initial.last().concat->0).0
+                && if left.len() == 0 { out.0 is NeedAnswer }
+                   else { out.0 is BadRun && !run_in_window(left.last().run, start, end) },
+        }
+    }
+}
+
 #[verifier::spinoff_prover]
 fn reduce_concat(vm: &mut Lua, frames: &mut Vec<Frame>, answers: &mut Vec<ConcatAnswer>, depth: usize, pending: usize)
-    -> (out: (ConcatStop, Ghost<Seq<Reduction>>))
+    -> (out: ConcatRun)
     requires old(frames).len() == 1, concat_window_live(old(frames)@.last()),
-    ensures concat_history(old(frames)@, final(frames)@, old(answers)@, final(answers)@, out.1@, *old(vm), *final(vm), depth, pending),
-        if out.1@.len() > 0 && !next_reduction(out.1@.last().out) {
-            out.0 is Interrupted
-        } else {
-            &&& final(frames).len() == 1
-            &&& match final(frames)@.last().concat {
-                None => {
-                    let start = (old(frames)@.last().concat->0).0;
-                    start < final(frames)@.last().regs.len()
-                        && out.0 == ConcatStop::Value(final(frames)@.last().regs@[start as int])
-                },
-                Some((start, end)) => concat_window_live(final(frames)@.last())
-                    && start == (old(frames)@.last().concat->0).0
-                    && if final(answers).len() == 0 { out.0 is NeedAnswer }
-                       else { out.0 is BadRun && !run_in_window(final(answers)@.last().run, start, end) },
-            }
-        },
+    ensures concat_run_post(old(frames)@, final(frames)@, old(answers)@, final(answers)@,
+        *old(vm), *final(vm), depth, pending, out),
 {
     let Some((start, _)) = frames.last().unwrap().concat else { unreachable!() };
     let ghost initial = frames@;
@@ -188,9 +194,43 @@ fn reduce_concat(vm: &mut Lua, frames: &mut Vec<Frame>, answers: &mut Vec<Concat
         let ghost edge = Reduction { before, after: frames@, vm: concat_answers(vm0, supplied), next_vm: *vm, out: step };
         proof { append_reduction(initial, offered, was, h@, edge, entry_vm, vm0, depth, pending); }
         h = Ghost(h@.push(edge));
-        if !can_reduce_next(&step) { return (ConcatStop::Interrupted, h); }
+        assert(h@.last() == edge);
+        if !can_reduce_next(&step) {
+            assert(!next_reduction(h@.last().out));
+            return (ConcatStop::Interrupted, h);
+        }
         reveal(reduction_effect);
     }
+}
+
+// Compose the fetched CONCAT with its own installed window and every
+// subsequent reduction. No call outcome or window comes from another frame.
+#[verifier::spinoff_prover]
+fn register_concat_outcome(vm: &mut Lua, frames: &mut Vec<Frame>, answers: &mut Vec<ConcatAnswer>,
+                           depth: usize, pending: usize) -> (out: (ConcatRun, Ghost<Seq<Frame>>))
+    requires old(frames).len() == 1, inv(old(frames)@.last()),
+        ({
+            let r = old(frames)@.last();
+            let (tag, i) = r.code@[r.pc as int];
+            r.pc < r.code.len() && tag == Opcode::Concat && 2 <= i.rb && i.ra + i.rb <= r.regs.len()
+        }),
+    ensures ({
+            let r = old(frames)@.last();
+            let (_, i) = r.code@[r.pc as int];
+            &&& out.1@.len() == 1
+            &&& fetched_post(*old(vm), *old(vm), r, out.1@.last(), r.code@, Ok(None))
+            &&& out.1@.last().concat == Some((i.ra, (i.ra + i.rb) as usize))
+            &&& concat_run_post(out.1@, final(frames)@, old(answers)@, final(answers)@,
+                  *old(vm), *final(vm), depth, pending, out.0)
+        }),
+{
+    let step = register_step(vm, frames.last_mut().unwrap());
+    assert(step == Ok(None));
+    let ghost origin = old(frames)@.last();
+    let ghost ins = origin.code@[origin.pc as int].1;
+    let ghost installed = frames@;
+    assert(installed.last().concat == Some((ins.ra, (ins.ra + ins.rb) as usize)));
+    (reduce_concat(vm, frames, answers, depth, pending), Ghost(installed))
 }
 
 }

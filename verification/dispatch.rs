@@ -11,7 +11,8 @@
 //! (same value in a new cell), save_concat (concat::concat_window), end
 //! (operands::result_end: an open list consumes top) and pause_hook.
 //! Registers are a vector, so no two indexes share a cell and nothing else
-//! writes them. store_results is arbitrary in registers, top and spill.
+//! writes them. The model uses the shared result store on this vector and
+//! a logical spill; the runtime's physical cells and extent are adapters.
 //!
 //! range, transfer_range, clip_spill, clear_dead, store_owned and
 //! store_results are not assumed of the kernels: transfer_refines shows that
@@ -46,8 +47,8 @@
 //! The unary path uses register_unary, with primitive results, raw method
 //! lookup, and rejection diagnostics supplied by the VM.
 //!
-//! primitive_math, Control::prepare and Control::advance are arbitrary
-//! functions of their arguments.
+//! The primary arithmetic answer is supplied in Lua. Control::prepare
+//! and Control::advance are arbitrary functions of their arguments.
 #![feature(proc_macro_hygiene)]
 use vstd::prelude::*;
 
@@ -134,7 +135,7 @@ pub struct Number { pub bits: i64, pub exact: bool }
 // value, which is all numeric_primitive reads of it.
 #[derive(Clone,Copy,PartialEq,Eq,Structural)]
 pub enum Value { Nil, Bool(bool), Int(i64), Float(Number), Bytes(u64), Table(usize),
-    Userdata(u64), Native(u64), Function(u64) }
+    Userdata(u64), Native(u64), Function(u64), Thread(usize), UpvalueId(u64) }
 
 #[derive(Clone,Copy,PartialEq,Eq,Structural)]
 #[repr(u8)]
@@ -247,7 +248,7 @@ impl Suspension {
 struct Frame {
     regs: Vec<Value>, consts: Vec<Value>, pc: usize, code: Vec<Word>, max_stack: usize,
     top: Option<usize>, suspension: Suspension, concat: Option<(usize,usize)>, closing: PendingClose,
-    stored: Ghost<Option<(usize,usize,Seq<Value>)>>, store_ok: bool, detached: Ghost<Set<int>>,
+    stored: Ghost<Option<(usize,usize,Seq<Value>)>>, detached: Ghost<Set<int>>,
     // Open results past the registers that are not yet cells, and what a
     // result store may leave behind.
     spill: Vec<Value>,
@@ -255,7 +256,7 @@ struct Frame {
     // about them.
     is_variadic: bool, is_vatab: bool, params: usize, no_closers: bool,
     captured: Result<()>, tail_return: Result<bool>, dropped: Ghost<bool>,
-    varargs_stored: Ghost<Option<(usize,usize)>>,
+    varargs: Values,
 }
 spec fn stored_as(r: Frame, start: usize, count: usize, vals: Seq<Value>) -> bool {
     r.stored@ is Some && (r.stored@->0).0 == start && (r.stored@->0).1 == count && (r.stored@->0).2 =~= vals
@@ -284,6 +285,13 @@ fn copy(v: &Vec<Value>) -> (w: Vec<Value>) ensures w@ == v@ {
 
 // The stack the transfer kernel speaks about: registers, then open results.
 spec fn stack(r: Frame) -> Seq<Value> { r.regs@ + r.spill@ }
+// A physical spill extent can materialize additional nil cells. The
+// logical range that was readable before materialization keeps its values.
+spec fn materialized_prefix(r0: Frame, r1: Frame) -> bool {
+    &&& r1 == Frame { regs: r1.regs, spill: r1.spill, ..r0 }
+    &&& r1.spill.len() == 0 && stack(r0).len() <= r1.regs.len()
+    &&& r1.regs@.take(stack(r0).len() as int) == stack(r0)
+}
 spec fn in_stack(r: Frame, begin: int, end: int) -> bool {
     begin <= r.regs@.len() && begin <= end && (end <= r.regs@.len() || end <= stack(r).len())
 }
@@ -364,21 +372,26 @@ spec fn store_valid(r: Frame, start: usize, count: usize, vals: Seq<Value>) -> b
     &&& stack(r).len() + vals.len() <= usize::MAX
     &&& if count == 0 { start <= r.regs.len() } else { count == 1 || start + count - 1 <= r.regs.len() }
 }
+#[verifier::opaque]
+spec fn result_contents(regs: Seq<Value>, spill: Seq<Value>, r: Frame, start: usize, count: usize,
+                        vals: Seq<Value>) -> bool {
+    if count == 0 {
+        &&& r.top == Some((start + vals.len()) as usize)
+        &&& start + vals.len() <= stack(r).len()
+        &&& stack(r).subrange(start as int, start + vals.len()) == vals
+        &&& stack(r).take(start as int) == (regs + spill).take(start as int)
+    } else {
+        &&& r.regs.len() == regs.len() && r.spill@ == spill
+        &&& forall |j: int| 0 <= j < regs.len() ==> #[trigger] r.regs@[j]
+            == if start <= j < start + count - 1 { stacks::value_at(vals, j - start) } else { regs[j] }
+    }
+}
 spec fn store_allowed(r0: Frame, r1: Frame, start: usize, count: usize, vals: Seq<Value>, ok: bool) -> bool {
     &&& ok == store_valid(r0, start, count, vals)
     &&& r1.stored@ == Some((start, count, vals))
     &&& r1.regs@.len() >= r0.regs@.len()
     &&& stored_frame(r0, r1)
-    &&& ok ==> if count == 0 {
-        &&& r1.top == Some((start + vals.len()) as usize)
-        &&& start + vals.len() <= stack(r1).len()
-        &&& stack(r1).subrange(start as int, start + vals.len()) == vals
-        &&& stack(r1).take(start as int) == stack(r0).take(start as int)
-    } else {
-        &&& r1.regs.len() == r0.regs.len() && r1.spill@ == r0.spill@
-        &&& forall |j: int| 0 <= j < r0.regs.len() ==> #[trigger] r1.regs@[j]
-            == if start <= j < start + count - 1 { stacks::value_at(vals, j - start) } else { r0.regs@[j] }
-    }
+    &&& ok ==> result_contents(r0.regs@, r0.spill@, r1, start, count, vals)
 }
 
 pub struct ModelCells(pub Vec<Value>);
@@ -504,14 +517,15 @@ impl Frame {
     fn vatab(&self) -> (out: bool) ensures out == self.is_vatab { self.is_vatab }
     fn fixed(&self) -> (out: usize) ensures out == self.params { self.params }
     fn drop_varargs(&mut self)
-        ensures final(self).dropped@, *final(self) == (Frame { dropped: final(self).dropped, ..*old(self) }),
-    { self.dropped = Ghost(true); }
+        ensures final(self).dropped@, final(self).varargs.len() == 0,
+            *final(self) == (Frame { dropped: final(self).dropped, varargs: final(self).varargs, ..*old(self) }),
+    { self.dropped = Ghost(true); self.varargs.clear(); }
     fn refresh(&mut self, vm: &mut Lua)
         ensures *final(self) == *old(self), logged(*old(vm), *final(vm), Ev::Refresh),
             *final(vm) == (Lua { log: final(vm).log, ..*old(vm) }),
     { vm.record(Ghost(Ev::Refresh)) }
-    // What these two store is verification/stack.rs's theorem. Here only
-    // the request is recorded.
+    // The borrowed and owned production paths have the same logical
+    // result-store contract (`transfer_refines`).
     fn store_owned(&mut self, start: usize, count: usize, vals: Vec<Value>) -> (out: Result<()>)
         ensures store_allowed(*old(self), *final(self), start, count, vals@, out is Ok),
             stored_as(*final(self), start, count, vals@),
@@ -519,11 +533,10 @@ impl Frame {
         self.store_results(start, count, vals.as_slice())
     }
     fn store_varargs(&mut self, a: usize, c: usize) -> (out: Result<()>)
-        ensures (out is Ok) == old(self).store_ok,
-            *final(self) == (Frame { varargs_stored: Ghost(Some((a, c))), ..*old(self) }),
+        ensures store_allowed(*old(self), *final(self), a, c, old(self).varargs@, out is Ok),
     {
-        self.varargs_stored = Ghost(Some((a, c)));
-        if self.store_ok { Ok(()) } else { fail() }
+        let values = copy(&self.varargs);
+        self.store_results(a, c, values.as_slice())
     }
     fn read(&self, n: usize) -> (out: Result<Value>) ensures out == got(self.regs@, n as int) {
         if n < self.regs.len() { Ok(self.regs[n]) } else { fail() }
@@ -595,6 +608,7 @@ impl Frame {
     fn store_results(&mut self, start: usize, count: usize, vals: &[Value]) -> (out: Result<()>)
         ensures store_allowed(*old(self), *final(self), start, count, vals@, out is Ok),
     {
+        reveal(result_contents);
         self.stored = Ghost(Some((start, count, vals@)));
         let mut extent = self.spill.len();
         let Some(width) = self.regs.len().checked_add(extent) else { return fail(); };
@@ -625,7 +639,7 @@ spec fn refines<C: stacks::Cells>(c: C, s: stacks::Spill, extent: usize, top: Op
 
 // The operations the runtime's Frame methods forward to a kernel.
 enum Transfer {
-    Range(usize, usize), Arguments(usize, usize, bool), Clip(usize), Clear(usize),
+    Range(usize, usize), Arguments(usize, usize, bool), Clip(usize), Clear(usize), Materialize,
     Store(usize, usize, Vec<Value>), Owned(usize, usize, Vec<Value>),
 }
 spec fn stored_len(op: Transfer) -> int {
@@ -637,6 +651,7 @@ spec fn allowed(r0: Frame, r1: Frame, op: Transfer, ok: bool, values: Seq<Value>
         Transfer::Arguments(b, e, returning) => transfer_allowed(r0, r1, b, e, returning, ok, values),
         Transfer::Clip(e) => ok && clip_allowed(r0, r1, e),
         Transfer::Clear(from) => ok && clear_allowed(r0, r1, from),
+        Transfer::Materialize => ok && materialized_prefix(r0, r1),
         Transfer::Store(start, count, v) | Transfer::Owned(start, count, v) =>
             store_allowed(r0, r1, start, count, v@, ok),
     }
@@ -701,9 +716,13 @@ fn transfer_refines<C: stacks::Cells>(c: &mut C, s: &mut stacks::Spill, extent: 
             Transfer::Store(start, count, v) | Transfer::Owned(start, count, v) =>
                 stacks::stored(old(c).view(), *old(s), final(c).view(), *final(s), *final(top),
                     start as int, count as int, v@, out.0),
+            Transfer::Materialize => *final(extent) == 0
+                && (forall |j: int| 0 <= j < old(c).view().len()
+                    ==> #[trigger] final(c).ids()[j] == old(c).ids()[j]),
             _ => true,
         },
 {
+    reveal(result_contents);
     let mut ok = true;
     let mut values = Vec::new();
     match op {
@@ -730,6 +749,12 @@ fn transfer_refines<C: stacks::Cells>(c: &mut C, s: &mut stacks::Spill, extent: 
             stacks::clear_from(c, from);
             r.regs = cells_view(c);
             assert(r.regs@ =~= cleared(old(r).regs@, from as int));
+        }
+        Transfer::Materialize => {
+            stacks::materialize(c, s, extent);
+            r.regs = cells_view(c);
+            r.spill = spill_view(s);
+            assert(r.regs@.take(stack(*old(r)).len() as int) =~= stack(*old(r)));
         }
         Transfer::Store(start, count, vals) => {
             r.stored = Ghost(Some((start, count, vals@)));
@@ -800,7 +825,7 @@ struct Lua {
     log: Ghost<Seq<Ev>>,
     // Answers, arbitrary in the initial state.
     up: Result<Value>, unit: Result<()>, made: Result<Value>,
-    run: Result<Option<(usize,Value)>>, hook_on: bool, yielded: Result<bool>, edited: Vec<Value>,
+    run: Result<Option<(usize,Value)>>, primary: Option<Value>, hook_on: bool, yielded: Result<bool>, edited: Vec<Value>,
     // The values that have a metatable, and whether this is a c-host
     // state that can no longer recover (false without the feature).
     meta: Vec<Value>, unrecoverable: bool,
@@ -823,6 +848,13 @@ spec fn upvalue_write(vm: Lua, r0: Frame, r1: Frame, v: Value) -> bool {
     match vm.alias {
         Some(k) if vm.unit is Ok && k < r0.regs.len() => written(r0, r1, k as int, v, true),
         _ => r1 == r0,
+    }
+}
+spec fn setupval_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, ins: Instruction, out: Result<Option<Step>>) -> bool {
+    match got(r0.regs@, ins.ra as int) {
+        Ok(v) => logged(v0, v1, Ev::WriteUp(ins.rb, v)) && upvalue_write(v0, r0, r1, v)
+            && out == match v0.unit { Ok(()) => Ok::<Option<Step>, Error>(None), Err(e) => Err(e) },
+        Err(e) => v1.log@ == v0.log@ && r1 == r0 && out == Err::<Option<Step>, Error>(e),
     }
 }
 spec fn blamed(b: Blame, e: Error, pc: usize) -> Error { Error { blame: b, cause: e.cause, pc } }
@@ -1533,10 +1565,10 @@ fn arithmetic(n: Opcode) -> (out: Option<&'static str>) ensures out == arith_nam
         _ => None,
     }
 }
-uninterp spec fn prim(n: Opcode, l: Value, r: Value) -> Option<Value>;
-#[verifier::external_body]
-fn primitive_math(n: Opcode, l: &Value, r: &Value) -> (out: Option<Value>) ensures out == prim(n, *l, *r) {
-    unimplemented!()
+impl Lua {
+    fn primary_math(&self) -> (out: Option<Value>)
+        ensures out == self.primary,
+    { self.primary }
 }
 // meta::numeric_primitive: bitwise operators need integer operands, the
 // others numbers. No coercion from strings.
@@ -1893,7 +1925,7 @@ spec fn math_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, name: Opcode, ins: Ins
         let x = rhs->Ok_0;
         let dest = Destination::Register(ins.ra);
         let log = if v0.hook_on && !primitive_ok(op->0, l, x) { v0.log@.push(Ev::Hook) } else { v0.log@ };
-        match prim(name, l, x) {
+        match v0.primary {
             Some(v) => v1.log@ == v0.log@ && completed(rh, r1, dest, v, out is Ok)
                 && (out is Ok ==> out->Ok_0 is None),
             None => {
@@ -1905,8 +1937,10 @@ spec fn math_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, name: Opcode, ins: Ins
                         && r1.regs@ == overlay(rh.regs@, v0.edited@) && r1.pc == rh.pc
                 } else if hooked && v0.yielded->Ok_0 {
                     out == Ok::<Option<Step>,Error>(Some(Step::HookYield)) && v1.log@ == v0.log@.push(Ev::Hook)
-                        && r1.regs@ == overlay(rh.regs@, v0.edited@) && r1.pc == rh.pc
-                        && r1.suspension.paused_hook == Some(Pause::Arithmetic(h, ins.ra))
+                        && r1.regs@ == overlay(rh.regs@, v0.edited@)
+                        && r1 == (Frame { regs: r1.regs, suspension: Suspension {
+                            waiting: Some(Destination::Discard), paused_hook: Some(Pause::Arithmetic(h, ins.ra))
+                        }, ..rh })
                 } else if !primitive && (hooked || v0.meta@.contains(l) || v0.meta@.contains(x)) {
                     // The helper reads the registers as the hook left them.
                     exists |rm: Frame| #![trigger framed(rh, rm)] framed(rh, rm)
@@ -2113,6 +2147,7 @@ spec fn transfer_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, name: Opcode, a: u
             &&& (out is Ok) == (w + cut(r0.spill@, end - w).len() + vals.len() <= usize::MAX
                 && (c == 0 || c == 1 || a + c - 1 <= w))
             &&& out is Ok ==> out->Ok_0 is None && v1.log@ == exposed.push(Ev::Refresh)
+                && result_contents(r0.regs@, cut(r0.spill@, end - w), r1, a, c, vals)
         } else if !in_stack(r0, a + 1, end as int) {
             out is Err && v1.log@ == exposed && r1.regs == r0.regs
         } else {
@@ -2173,8 +2208,7 @@ spec fn vararg_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, ins: Instruction, ou
         if !r0.is_variadic {
             out is Err && r1 == r0 && v1.log@ == v0.log@
         } else {
-            &&& r1 == Frame { varargs_stored: Ghost(Some((ins.ra, ins.rc))), ..r0 }
-            &&& (out is Ok) == r0.store_ok
+            &&& store_allowed(r0, r1, ins.ra, ins.rc, r0.varargs@, out is Ok)
             &&& done(v0.log@)
         }
     } else if !(ins.rb < r0.regs@.len()) {
@@ -2209,7 +2243,8 @@ spec fn prep_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, out: Result<()>) -> bo
                 Err(e) => out == Err::<(),Error>(e) && r1 == r0,
                 Ok(v) => (out is Ok) == (r0.params < r0.regs@.len()) && if out is Ok {
                     r1.regs@ == r0.regs@.update(r0.params as int, v) && r1.dropped@
-                        && r1 == Frame { regs: r1.regs, dropped: r1.dropped, ..r0 }
+                        && r1.varargs.len() == 0
+                        && r1 == Frame { regs: r1.regs, dropped: r1.dropped, varargs: r1.varargs, ..r0 }
                 } else {
                     r1 == r0
                 },
@@ -2311,6 +2346,16 @@ fn register_step(vm: &mut Lua, r: &mut Frame) -> (out: Result<Option<Step>>)
     dispatch_decoded(vm, r, name, ins)
 }
 
+// Bind the exact cell request, status and local register effect to the
+// instruction at PC; neither the source nor the upvalue index is supplied.
+fn register_setupval(vm: &mut Lua, r: &mut Frame) -> (out: Result<Option<Step>>)
+    requires inv(*old(r)), old(r).pc < old(r).code.len(), old(r).code@[old(r).pc as int].0 == Opcode::Setupval,
+    ensures setupval_post(*old(vm), *final(vm), fetched(*old(r)), *final(r), old(r).code@[old(r).pc as int].1, out),
+        final(r).pc == old(r).pc + 1,
+{
+    register_step(vm, r)
+}
+
 spec fn consuming_suffix(name: Opcode, ins: Instruction) -> Option<SuffixKind> {
     if arith_name(name) is Some { Some(SuffixKind::Arithmetic) }
     else if name == Opcode::Loadkx || name == Opcode::Newtable || (name == Opcode::Setlist && ins.flag) {
@@ -2329,6 +2374,7 @@ spec fn reaches_suffix(v: Lua, r: Frame, name: Opcode, ins: Instruction) -> bool
 // The suffix step belongs to the instruction at pc, not to an independent
 // dispatch at pc+1. Even an unexpected word is consumed if we reach it.
 #[verifier::spinoff_prover]
+#[verifier::rlimit(20)]
 fn register_suffix_step(vm: &mut Lua, r: &mut Frame) -> (out: Result<Option<Step>>)
     requires inv(*old(r)), old(r).pc < old(r).code.len(),
         consuming_suffix(old(r).code@[old(r).pc as int].0, old(r).code@[old(r).pc as int].1) is Some,
@@ -2547,8 +2593,7 @@ spec fn saved_return(r: Frame) -> Option<usize> {
 }
 
 spec fn materialized_for_close(r0: Frame, r1: Frame) -> bool {
-    &&& r1 == Frame { regs: r1.regs, spill: r1.spill, ..r0 }
-    &&& r1.regs@ == stack(r0) && r1.spill.len() == 0
+    materialized_prefix(r0, r1) && r1.regs@ == stack(r0)
 }
 
 fn materialize_for_close(r: &mut Frame)
@@ -2565,6 +2610,8 @@ fn materialize_for_close(r: &mut Frame)
         stacks::materialize(&mut regs, &mut spill, &mut extent);
         r.regs = regs.0;
     }
+    assert(r.regs@ =~= stack(*old(r)));
+    assert(r.regs@.take(stack(*old(r)).len() as int) =~= stack(*old(r)));
 }
 
 spec fn closing_step(r0: Frame, r1: Frame, c0: CloseStack, c1: CloseStack, handler: Option<Value>,
@@ -2702,11 +2749,7 @@ spec fn step_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, name: Opcode, ins: Ins
             && (forall |i: int| 0 <= i < r0.regs.len() ==> #[trigger] r1.regs@[i]
                     == if a <= i <= a + b { Value::Nil } else { r0.regs@[i] }),
         Opcode::Getupval => logged(v0, v1, Ev::ReadUp(ins.rb)) && load(v0.up),
-        Opcode::Setupval => match got(r0.regs@, a) {
-            Ok(v) => logged(v0, v1, Ev::WriteUp(ins.rb, v)) && upvalue_write(v0, r0, r1, v)
-                && out == match v0.unit { Ok(()) => Ok::<Option<Step>, Error>(None), Err(e) => Err(e) },
-            Err(e) => silent && r1 == r0 && out == Err::<Option<Step>, Error>(e),
-        },
+        Opcode::Setupval => setupval_post(v0, v1, r0, r1, ins, out),
         Opcode::Gettabup | Opcode::Gettable | Opcode::Geti | Opcode::Getfield | Opcode::SelfOp =>
             read_post(v0, v1, r0, r1, name, ins, out),
         Opcode::Settabup | Opcode::Settable | Opcode::Seti | Opcode::Setfield =>
@@ -2720,12 +2763,13 @@ spec fn step_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, name: Opcode, ins: Ins
             }
         },
         Opcode::Unm | Opcode::Bnot | Opcode::Not | Opcode::Len => unary_post(v0, v1, r0, r1, name, ins, out),
-        Opcode::Concat => silent && done && ((out is Ok) == (b >= 2))
+        Opcode::Concat => v1 == v0 && done && ((out is Ok) == (b >= 2))
             && r1 == if b >= 2 { Frame { concat: Some((ins.ra, (a + b) as usize)), ..r0 } } else { r0 },
-        Opcode::Close => logged(v0, v1, Ev::Close(ins.ra)) && done && r1.regs == r0.regs && r1.pc == r0.pc
-            && r1.closing == (if v0.unit is Ok { Some((ins.ra, None)) } else { r0.closing })
+        Opcode::Close => logged(v0, v1, Ev::Close(ins.ra))
+            && r1 == (Frame { detached: r1.detached,
+                closing: if v0.unit is Ok { Some((ins.ra, None)) } else { r0.closing }, ..r0 })
             && (forall |i: int| a <= i < r0.regs.len() ==> #[trigger] r1.detached@.contains(i))
-            && ((out is Ok) == (v0.unit is Ok)),
+            && out == match v0.unit { Ok(()) => Ok::<Option<Step>, Error>(None), Err(e) => Err(e) },
         Opcode::Tbc => logged(v0, v1, Ev::Track(ins.ra)) && r1 == r0 && out == match v0.unit {
             Ok(()) => Ok::<Option<Step>, Error>(None),
             Err(e) => Err::<Option<Step>, Error>(e),

@@ -829,7 +829,7 @@ out or keeps the caller waiting at A with an open result count, never C.
 The latter uses the VM's answer about native retention and the matching
 successor. [`retained_tail_return`](fragments/tail_delivery.rs) uses
 `deliver_lua_return` (and thus `return_to` and `accept_return`), realizes
-its destination with the concrete stack kernel over `Cells`, and fetches
+its destination with the shared stack kernel over the model `Cells`, and fetches
 the matching open RETURN at the retained PC. The returned sequence is
 the entire reply, even for an empty reply or a spill. The model assumes
 no intervening observer mutation and does not compose the exiting
@@ -1080,8 +1080,9 @@ arithmetic continuation. `step_post` is one step theorem over the tags of
 `execute`; SETLIST, CALL with TAILCALL, RETURN, VARARG and VARARGPREP have
 `list_post`, `transfer_post`, `return_post`, `vararg_post` and `prep_post`.
 They state which stack slots become the arguments, results and list items,
-what is cleared, parked or recorded, and every error exit. The values a
-store leaves behind are the theorem of the next section. For the index, assignment, unary, comparison,
+what is cleared, parked or recorded, and the modeled error exits. The
+logical result-store effect uses the shared register transfer kernel below.
+For the index, assignment, unary, comparison,
 arithmetic and concatenation families it states which operation is selected
 and in what operand order, that a metamethod call publishes the caller site,
 parks the destination and writes no register, and that a failed selection
@@ -1094,44 +1095,46 @@ jump target.
 The kernel is the running code. The `Frame` and `Lua` it is checked
 against are models. The header of [dispatch.rs](dispatch.rs) lists every
 assumed method. Each either follows the contract of the kernel it calls or
-returns an arbitrary answer from the initial state. `primitive_math` and the
-two numeric loop steps are arbitrary functions of their arguments.
+returns a supplied answer. The primary arithmetic result or miss is an
+explicit step input. Numeric loop preparation and advance remain
+uninterpreted functions of their operands: the proof checks how every
+answer is used, not that an ordinary numeric loop gets a successful answer.
+The model distinguishes thread and upvalue-ID tokens from full userdata;
+only tables and full userdata are eligible for distinct-object `__eq`
+fallback. Runtime type-metatable lookup and the identity projection are
+adapter contracts, not proved by these tags.
 
 The register window of the model frame is joined to the transfer kernels of
 the next section. The unit compiles the same
 [fragments/stack_unit.rs](fragments/stack_unit.rs) with its own Value, and
-`transfer_refines` shows that `range`, `transfer_range`, the spill clip,
-dead slot clearing and both result stores, over any `Cells`, leave a window
-that the model methods' contracts allow. It assumes regs + extent + stored
-values fits in usize and that each runtime `Frame` method is that kernel call.
+`transfer_refines` connects `range`, `transfer_range`, the spill clip,
+dead slot clearing, both result stores and spill materialization over any
+`Cells` to the model's window. Materializing a larger physical extent
+preserves the whole logical prefix and the original cell identities. The
+proof assumes regs + extent + stored values fits in usize and that each
+runtime `Frame` method is the indicated kernel call.
 
-The theorem therefore assumes that the other runtime methods behave like those
-models, including lookup, the metamethod choice inside a `prepare_*` call,
-error text, hooks and GC, and that the shared cells of a frame behave like
-its vector of registers. GC polls, the native select, the choice of the
-next closer and resumption beyond the next paragraph are arbitrary answers or
-outside this unit.
+The model assumes that runtime adapters supply the actual raw and cached
+fields, primitive answers, callable resolution, live cells, hook edits and
+error objects. The shared selectors choose the log, operation and local
+continuation from those answers. The unit does not prove GC, stack and
+root publication, or the runtime implementations of those adapters.
 
-Composition is two functions of the unit that call the kernels. `trace` runs
-any sequence of validated steps of one frame, including the delivery of a
-returned value, a CONCAT reduction and the call of a __close method, and shows that the constants, code length and frame size do
-not change, the registers never shrink below the frame size, the pc stays in
-the code and every step that leaves for a call or a hook has a destination to
-resume with. It stops at the first error. `call_then_resume` shows that a
-metamethod call followed by its result vector leaves the frame as an
-immediate first value (or nil for an empty return) would. Both proofs use
-the runtime's `accept_return` kernel. Its dispatch contract also covers
-failed stores and invalid destinations. It consumes the saved destination
-even if completion fails, and passes the whole vector to an ordinary call's
-result store. These statements assume the coroutine or synchronous call
-driver has delivered the callee's return vector to the right frame.
+`trace` checks frame invariants on the successful prefix of an externally
+scheduled action list. Its `Resume` and `Retry` inputs do not establish
+that a selected action actually resumes. `call_then_resume` starts at an
+already selected metamethod and checks its first result (nil for an empty
+return). Neither theorem is the call/reply composition. The matrix below
+names the fetched-step and reply theorems separately. `accept_return`
+consumes the destination even when completion fails; ordinary calls pass
+the whole vector to the shared result store.
 
 The register reads and order checks of CONCAT, SELF, CLOSE and TFORCALL may
 differ from a plain reading of the opcode only on code that `validate`
 rejects; `rejects_the_shapes_the_dispatch_kernel_assumes_away` in
 src/validate.rs holds that assumption.
-The table in the next section describes the mixed model and does not count
-this unit.
+The separate mixed-interpreter coverage inventory below is not the
+coverage matrix for this unit.
 
 [unary-metamethod-errors.lua](../tests/lua/unary-metamethod-errors.lua)
 checks that a rejected `__len`, `__unm` or `__bnot` target preserves
@@ -1144,16 +1147,18 @@ this runtime callability check.
 
 ### Register simulation closing matrix
 
-The rows are in [wire order](../src/opcode.rs). A blank is an open proof
-obligation; `—` means the column does not apply. The step column does not
-count decoder coverage or the isolated `execute`/`step_post` family of
-contracts. The failure column includes local errors (e.g. a rejected
-close registration) even where there is no metamethod. Decoder, bounds
-and validation assumptions are common; a `—` in the last column means
-no additional VM answer is used by the opcode, not that the concrete
-frame or the surrounding loop is proved.
+The rows are in [wire order](../src/opcode.rs). The step column names a
+fetched step or a step consuming its suffix or pending state, not 85
+separate executor proofs. The call column covers the modeled selected
+call and reply, not the callee's execution. The local column includes
+selection and pre-call errors; it does not imply that a callee was
+entered. A blank is an open proof obligation; `—` means not applicable
+(at the validated operand boundary for malformed-code errors). Decoder,
+validation, live identities and fitting lengths/counters are common
+premises. The table does not qualify the release or prove the concrete
+heap-loop placement, including delivery through non-Lua receivers.
 
-Existing partial evidence in [dispatch.rs](dispatch.rs):
+Evidence and limits in [dispatch.rs](dispatch.rs) and its fragments:
 
 - The old `trace` only preserved a frame invariant on success: setting
   `pc = 1` instead of advancing it verified (203/0). `register_step`
@@ -1192,34 +1197,61 @@ Existing partial evidence in [dispatch.rs](dispatch.rs):
   parked stack and yield values; a supplied later completion uses the
   same receiver and routes. `example_call` checks an ordinary fixed CALL
   that yields then either returns a value and nil padding or raises a
-  distinct object. Independently replacing the callee error with a raw
-  token, reporting success without accepting the vector, dropping the
-  completion after yield, and leaving the departing tail frame on the
-  stack each fail Verus (329 verified / 1 error each).
+  distinct object. `example_tail` checks the lower receiver's open list;
+  `example_refusal` checks both native-admission refusals on TFORCALL.
+  Replacing the callee error with a raw token, skipping acceptance,
+  dropping the later completion, retaining the departing tail frame,
+  suppressing the recovery pop, and entering despite either Overflow
+  or InvalidCharge independently fail Verus with one error each. On
+  the audit revision, clearing the open top in the model result store
+  and suppressing the production frame pop both passed dispatch (315/0
+  each); the same changes now fail (353 verified / 1 error each).
+  Independently making any one of R, H, K, D or T send an empty success
+  vector instead of the supplied outcome fails that wrapper's targeted
+  Verus check (0 verified / 1 error each). The direct open `select` path
+  makes no callee request: `transfer_post` relates its supplied vector to
+  the stored slots and open top. `example_select` checks both. Clearing
+  top after that store passed on the audit baseline (315/0) but fails
+  `call` now (353 verified / 1 error).
 - **R** is `register_call_outcome` for the fetched word; **H** is
-  `helper_call_outcome` taking the actual arithmetic pause that
-  `math_post` installs on the frame; **K** is `concat_call_outcome` taking
+  `helper_call_outcome` acknowledging the hook's Discard destination
+  before taking the actual arithmetic pause that `math_post` installs;
+  `example_helper` checks the resumed call sees the hook's edited thread
+  operand. **K** is `concat_call_outcome` taking
   the installed pending window; **D** is `closer_call_outcome` taking
-  the pending close step; **T** is `tail_call_outcome` for a fetched
+  the pending close step (`register_close_outcome` links fetched CLOSE
+  to D, and `example_close_error` checks the selected closer's error);
+  **T** is `tail_call_outcome` for a fetched
   TAILCALL. For a leaving tail call the Lua receiver is the next frame
   in the same modeled stack, or there is no receiver at the root. For a
   retained tail call the original frame still accepts open results.
   Admission charge is an outgoing decision. Callee execution, recovery
   boundary selection, intervening handlers and closes, repayment and
   concrete frame/stack mapping are not proved by this composition.
-- `reduce_concat` starts with the installed window, consumes one supplied
-  answer per checked reduction, and relates the processed prefix to the
-  exact sequence of register and call effects. Successful reductions
-  shrink the window or yield the final value in A. A local or callee
+- `register_concat_outcome` fetches CONCAT, binds its A and B to the
+  installed window `[A, A+B)`, and feeds that window on the same frame
+  into `reduce_concat`. The latter consumes one supplied answer per
+  checked reduction and relates the processed prefix to the exact
+  sequence of register and call effects. Successful reductions shrink
+  the window or produce the final value in A. A local or callee
   failure, refusal, or yield without a later completion stops at that
   edge, without consuming the remaining answers. An exhausted script
   reports the still-pending window, not a successful result.
   `example_concat` fetches CONCAT for three tables, reduces through two
   selected `__concat` calls, and checks both the final string and the
   second callee's original error. Skipping the saved smaller window
-  fails `concat_step` (342 verified / 1 failing function, 2 diagnostics);
-  treating a recovered error as an accepted result fails `can_reduce_next`
-  (342 verified / 1 error).
+  fails `concat_step` (1 failing function, 2 diagnostics); treating a
+  recovered error as an accepted result fails `can_reduce_next` (1 error).
+  The old invariant-only `trace` still verified when it stopped after one
+  action (315/0 on audit revision `74b01535`). Its corresponding early-stop
+  change in the reduction driver, stopping after an accepted call, now
+  fails `can_reduce_next` (353 verified / 1 error). Clearing the model's
+  method answers in the shared step while another reduction is pending
+  is a matched mutation: the targeted `concat_step` check passed on the
+  audit revision (1/0) but now fails (0/1). Substituting a scheduler's
+  `[0, 2)` window for the fetched window passed in the old `trace`
+  (315/0); substituting it in `register_concat_outcome` fails the checked
+  fetched-window equality (355 verified / 1 error).
 - The binary fallback column names the step's local contract. `math_post`,
   `helper_selected`, `compare_post` and `concat_post` now use the running
   `binary_route`, `arithmetic_helper_operation` and `binary_fallback`.
@@ -1227,16 +1259,26 @@ Existing partial evidence in [dispatch.rs](dispatch.rs):
   operands (including flips), left-before-right raw field selection,
   admission before a call, and the local error or parked destination.
   Wrong routing, swapped helper operands, right-first lookup and a wrong
-  suffix event offset each fail Verus (217/1).
-- SETUPVAL reports the same resolution error without writing, or writes
-  the source value through the cell resolved for B. The Cells adapter
+  suffix event offset each fail Verus (217/1). `example_primitive_add`
+  fetches ADD and its MMBIN and consumes a supplied successful primitive
+  answer without a call. The audit's always-miss mutation, replacing the
+  model adapter and its contract with `None`, now fails `calculate` (352
+  verified / 1 failing function, 3 diagnostics; 316/0 on the audit
+  baseline). `example_helper` also checks the thread equality route;
+  admitting a distinct-thread `__eq` fallback fails the shared selector
+  (352 verified / 1 failing function, 3 diagnostics).
+- `register_setupval` fetches SETUPVAL at PC, consumes it, and applies
+  `setupval_post` to that word's A and B. It reports the same resolution
+  error without writing, or writes the source value through the cell
+  resolved for B. The Cells adapter
   supplies that remapped cell, including captured/joined bindings; if
   it aliases modeled register `k`, only `k` changes. A cell outside the
   register window is a requested write, not a modeled heap update.
   `example_setupval` uses B=1 with alias register 2 and checks success
   and refusal. Dropping the `set_upvalue` status in `execute` fails the
   targeted check (1 verified / 1 error); writing B instead of the
-  resolved alias fails the dispatch unit (335 verified / 1 error).
+  resolved alias fails the dispatch unit (352 verified / 1 error). Both
+  variants verified on the audit baseline (315/0 each).
 - `read_post` uses `lookup_chain` for GETTABUP, GETTABLE, GETI, GETFIELD
   and SELF. It gives the first raw hit priority, resolves function-valued
   handlers with the current receiver and original key, and distinguishes
@@ -1261,40 +1303,47 @@ Existing partial evidence in [dispatch.rs](dispatch.rs):
   (`unary-metamethod-errors.lua`, `ltm-coverage.lua`).
 - **E** is `register_follow`: it joins the indicated local contract to
   the runtime's `follow`. An `Err(e)` becomes `Follow::Raise(e)` without
-  another token or a native level change. E also applies to the named
-  contracts for fetched words below. `helper_follow` and `concat_follow`
-  are the corresponding deferred cases. Replacing a fault with a raw
-  token, suppressing Raise, skipping the native charge, and delivering
-  on a non-enter action each fail Verus (241/1). The common failure
-  theorem `follow_step` in [transitions.rs](transitions.rs) consumes that
-  `Raise(e)`: `raise` and `unwind_above` use `catching_boundary`,
-  `recover_frames` and `leave_boundary` to give the innermost protection
-  the original payload and remove its upper frames on completed unwind.
-  Without protection the payload escapes unchanged. The failed coroutine
-  keeps its frames until reset, and a suspending closer postpones the
-  unwind; `failed-thread-frames.lua` and
-  `close_can_suspend_during_return_and_protected_error` exercise both.
-  Handler replacements are not asserted to equal the original payload
-  (`protected_calls_preserve_error_objects_and_multiple_results`).
-  Substituting the separately supplied overflow token for `e` breaks the
-  `follow_step` postcondition. This common proof applies to every raising
-  row; it does not decide which primitive or metamethod produced the error.
-- `normal_close_step` takes one qualifying slot with `advance_close`,
-  materializes the logical spill through `stack::materialize` before
-  requesting its method, and uses `commit_return` with A from the saved
-  RETURN after the last closer. `closer_follow` routes a missing method
-  to Raise. `return_with_closers` starts at the fetched RETURN and proves
-  that its full result window survives any nonempty list of successful
-  close replies (including a yield followed by success). The result
-  cells must not be edited by a closer or hook: the runtime reads the
-  live cells, including `debug.setlocal` edits, at commit. The live slot,
-  handler lookup, spare physical extent and scheduling are adapters.
-  `example_open_return` verifies two closers (one yields) and returns
-  `[7, 42]`, with `42` initially in spill. Omitting materialization, the
-  audit's open-return omission, fails `normal_close_step` (334 verified /
-  1 failing function, 2 postcondition diagnostics).
+  another token or a native level change. `helper_follow`, `concat_follow`
+  and `closer_follow` route the analogous local errors of pending steps.
+  These are local routes, separate from errors returned by selected
+  callees. `follow_step` in [transitions.rs](transitions.rs) uses a
+  different stack and error projection. Its catcher and unwind lemmas
+  are not a refinement bridge from these register frames, nor a proof of
+  the error object eventually delivered after a handler or failing
+  recovery closer. `failed-thread-frames.lua` and
+  `close_can_suspend_during_return_and_protected_error` exercise the
+  runtime's retention on failed or suspended unwinds.
+- `normal_close_step` takes a qualifying slot with `advance_close` and
+  calls [the same `stack::materialize` kernel](../src/kernels/stack.rs)
+  as [`Frame::materialize_spill`](../src/bytevm.rs), before requesting the
+  method. It uses `commit_return` with A from the saved
+  RETURN after the last closer. `return_with_closers` starts at the fetched
+  RETURN and relates each visited slot to its actual reply and admission
+  decision through D. It returns the full original window when all close
+  calls succeed, including yields with later success. A method error,
+  missing method, admission refusal, or yield without a completion
+  interrupts at that visit with its exact outcome and leaves the
+  remaining replies and slots unvisited. The result cells must not be edited by
+  a closer or hook: the runtime reads the live cells, including
+  `debug.setlocal` edits, at commit. Live slots, handler lookup, spare
+  physical extent and scheduling are adapters.
+  `example_open_return` checks `[7, 42]` across three closers (one yields),
+  with `42` initially in spill. It also checks an error, an outstanding
+  yield, overflow and a missing method at the second slot, while the
+  third remains unvisited. On `74b01535` the audit probe verified that the
+  omitted materialization led to a raw error (317/0). The same closer
+  call arm without materialization verifies on that revision (315/0),
+  but now fails `normal_close_step` (353 verified / 1 failing function,
+  2 diagnostics). Giving the closer an empty success vector instead of
+  its arbitrary reply fails `run_close_reply` (353 verified / 1 error).
 
-| Tag | Register step | Call → `return_to` → `accept_return` | Primitive fallback / raised error | Extra contracts and VM answers |
+- `vararg_post` passes the hidden list, or the successful named-table
+  expansion, to the shared store. `example_vararg` checks the hidden
+  list in open and fixed forms, including top and nil padding. Replacing
+  the hidden vector by an empty one fails `store_varargs` (352 verified /
+  1 error). Source-list binding, packing and expansion are VM adapters.
+
+| Tag | Register step | Selected call / reply | Local selection / errors | Extra contracts and VM answers |
 | --- | --- | --- | --- | --- |
 | 0 MOVE | `register_step` | — | — | — |
 | 1 LOADI | `register_step` | — | — | — |
@@ -1305,18 +1354,18 @@ Existing partial evidence in [dispatch.rs](dispatch.rs):
 | 6 LFALSESKIP | `register_step` | — | — | — |
 | 7 LOADTRUE | `register_step` | — | — | — |
 | 8 LOADNIL | `register_step` | — | — | — |
-| 9 GETUPVAL | `register_step` | — | — | Cells, upvalue read |
-| 10 SETUPVAL | `register_step` | — | `step_post` + E | Cells remaps B to the writable cell or supplies the resolution error |
-| 11 GETTABUP | `register_step` | R | `read_post` (local) | Cells, upvalue read, constant key, raw probes, blame |
-| 12 GETTABLE | `register_step` | R | `read_post` (local) | key normalization, raw probes, blame |
-| 13 GETI | `register_step` | R | `read_post` (local) | integer key, raw probes, blame |
-| 14 GETFIELD | `register_step` | R | `read_post` (local) | constant key, raw probes, blame |
+| 9 GETUPVAL | `register_step` | — | `step_post` + E | Cells, upvalue read |
+| 10 SETUPVAL | `register_setupval` (`register_step`) | — | `setupval_post` + E | Cells remaps B to the writable cell or supplies the resolution error |
+| 11 GETTABUP | `register_step` | R | `read_post` + E | Cells, upvalue read, constant key, raw probes, blame |
+| 12 GETTABLE | `register_step` | R | `read_post` + E | key normalization, raw probes, blame |
+| 13 GETI | `register_step` | R | `read_post` + E | integer key, raw probes, blame |
+| 14 GETFIELD | `register_step` | R | `read_post` + E | constant key, raw probes, blame |
 | 15 SETTABUP | `register_step` | R | `write_post` + E | Cells, upvalue read, normalized key, cache/storage replies, blame |
 | 16 SETTABLE | `register_step` | R | `write_post` + E | normalized key, cache/storage replies, blame |
 | 17 SETI | `register_step` | R | `write_post` + E | integer key, cache/storage replies, blame |
 | 18 SETFIELD | `register_step` | R | `write_post` + E | constant key, cache/storage replies, blame |
 | 19 NEWTABLE | S | — | `step_post` + E | allocation |
-| 20 SELF | `register_step` | R | `read_post` (local) | constant key, raw probes, blame |
+| 20 SELF | `register_step` | R | `read_post` + E | constant key, raw probes, blame |
 | 21 ADDI | `register_step` | R, H | `math_post` | arithmetic answers (below) |
 | 22 ADDK | `register_step` | R, H | `math_post` | arithmetic answers |
 | 23 SUBK | `register_step` | R, H | `math_post` | arithmetic answers |
@@ -1349,15 +1398,15 @@ Existing partial evidence in [dispatch.rs](dispatch.rs):
 | 50 BNOT | `register_step` | R | `unary_post` + E | integer classification, primitive result, metatable fields, callable check, blame |
 | 51 NOT | `register_step` | — | — | — |
 | 52 LEN | `register_step` | R | `unary_post` + E | primitive result, metatable fields, callable check, blame |
-| 53 CONCAT | `register_step`, `pending_concat_step`, `reduce_concat` | K | `concat_post` + `concat_follow` | binary answers, primitive run, text charge, blame |
-| 54 CLOSE | `register_step`, `normal_close_step` | D | `close_request` + `closer_follow` | Cells, ScopeSlot, Closing, closer answers |
+| 53 CONCAT | `register_concat_outcome` (`register_step`, `reduce_concat`) | K | `concat_post` + `concat_follow` | binary answers, primitive run, text charge, blame |
+| 54 CLOSE | `register_step`, `normal_close_step`, `register_close_outcome` | D | `step_post` + E, `closer_follow` | Cells, ScopeSlot, Closing, closer answers |
 | 55 TBC | `register_step` | — | `step_post` + E | ScopeSlot, close registration answer |
 | 56 JMP | `register_step` | — | — | — |
 | 57 EQ | `register_step` | R | `compare_post` | binary answers |
 | 58 LT | `register_step` | R | `compare_post` | binary answers |
 | 59 LE | `register_step` | R | `compare_post` | binary answers |
-| 60 EQK | `register_step` | — | — | primitive equality with scalar constant |
-| 61 EQI | `register_step` | — | — | primitive equality with scalar immediate |
+| 60 EQK | `register_step` | — for validated constants | `compare_post` + E | equality answer and materialization as nil, boolean, number or bytes |
+| 61 EQI | `register_step` | — | `compare_post` + E | equality answer and numeric immediate representation |
 | 62 LTI | `register_step` | R | `compare_post` | binary answers |
 | 63 LEI | `register_step` | R | `compare_post` | binary answers |
 | 64 GTI | `register_step` | R | `compare_post` | binary answers |
@@ -1366,17 +1415,17 @@ Existing partial evidence in [dispatch.rs](dispatch.rs):
 | 67 TESTSET | `register_step` | — | — | — |
 | 68 CALL | `register_step` | R | `transfer_post` + E (preflight) | Cells, callable/admission answers, select, blame |
 | 69 TAILCALL | `register_step` | R, T | `transfer_post` + E (preflight) | Cells, callable/admission answers, select, caller retention, blame |
-| 70 RETURN | `register_step`, `normal_close_step` | D | `return_post` + `closer_follow` | Cells, ScopeSlot, Closing, closer answers |
+| 70 RETURN | `register_step`, `normal_close_step`, `return_with_closers` | D | `return_post` + E, `closer_follow` | Cells, ScopeSlot, Closing, closer answers; preserved result cells for the composed success theorem |
 | 71 RETURN0 | `register_step` | — | — | caller delivery is outside the returning step |
 | 72 RETURN1 | `register_step` | — | — | caller delivery is outside the returning step |
-| 73 FORLOOP | `register_step` | — | `forloop_post` + E | numeric loop advance |
-| 74 FORPREP | `register_step` | — | `forprep_post` + E | numeric loop preparation, acceleration, blame |
+| 73 FORLOOP | `register_step` | — | `forloop_post` + E | conditional on the numeric advance: no proof the loop iterates |
+| 74 FORPREP | `register_step` | — | `forprep_post` + E | conditional on numeric preparation, acceleration, blame |
 | 75 TFORPREP | `register_step` | — | `step_post` + E | ScopeSlot, iterator close registration |
 | 76 TFORCALL | `register_step` | R | `step_post` + E | Cells, iterator callability/admission |
 | 77 TFORLOOP | `register_step` | — | — | — |
 | 78 SETLIST | `register_step`, S when wide | — | `list_post` + E | Cells, list target/reserve/element writes |
 | 79 CLOSURE | `register_step` | — | `step_post` + E | Cells, closure capture/allocation |
-| 80 VARARG | `register_step` | — | `vararg_post` + E | Cells, variadic table expansion, blame |
+| 80 VARARG | `register_step` | — | `vararg_post` + E | Cells, hidden list projection or named-table expansion, blame |
 | 81 GETVARG | `register_step` | — | `step_post` + E | hidden argument lookup |
 | 82 ERRNNIL | `register_step` | — | `step_post` + E | global diagnostic |
 | 83 VARARGPREP | `register_step` | — | `prep_post` + E | Cells, hook varargs, table packing |
@@ -1393,7 +1442,7 @@ The named executable checks exercise them; they are not refinement proofs.
 | Field effects: normalize the original key, supply actual raw fields and metatables, implement negative-cache reads/updates and commit the selected write. | `metatable_chains_use_raw_access_and_preserve_identity`, `assignment-setters.lua`, `chain-capacity.lua`, `lowering-index.lua` |
 | Allocation and table-list effects: table/closure creation, list target/reservation/element writes and closure capture return the actual result or error. | `allocation_budgets_cover_library_constructors_and_recycled_slots`, `open_results_cross_calls_varargs_and_table_constructors`, `deep_non_tail_calls_preserve_capture_and_unwind` |
 | Primitive and metamethod answers: concrete arithmetic, unary, comparison and CONCAT results, primitive suffix reduction/text charge, raw method fields and callable resolution. | `ltm-coverage.lua`, `unary-metamethod-errors.lua`, `pending_concat_fits_every_instruction_and_its_reductions` |
-| Variadics and select: packing, expansion, hidden argument lookup and selected values agree with the actual arguments and hooks. | `named_varargs_track_updates_across_both_execution_paths`, `select_open_suffix_and_rebound_callee` |
+| Variadics and select: the hidden list projects the actual arguments; packing, expansion, hidden argument lookup and select agree with the actual arguments and hooks. | `open_results_cross_calls_varargs_and_table_constructors`, `named_varargs_track_updates_across_both_execution_paths`, `select_open_suffix_and_rebound_callee` |
 | ScopeSlot/Closing: registration, live slots, detach/mark effects, pending close state and method lookup reflect the actual frame. | `backward_goto_rebinds_locals_and_unwinds_close_handlers`, `removed_close_method_dispatches_nil_or_raises_a_new_error`, `failed_close_discards_the_return_and_unwinds_outer_resources_once` |
 | Call driver: publish the caller site and live roots, retain the correct lower receiver, and supply actual callee/handler returns, yields, errors and effects. | `call_roots_follow_transfer_hooks_and_open_results`, `mutual_tail_calls_through_methods_reach_host_callbacks`, `protected_calls_preserve_error_objects_and_multiple_results`, `close_can_suspend_during_return_and_protected_error` |
 | Diagnostics: construct the actual error object and message, including blame/site and global or local names. | `binary_close_error_names_the_offending_local`, `unary-metamethod-errors.lua`, `protected_calls_preserve_error_objects_and_multiple_results` |

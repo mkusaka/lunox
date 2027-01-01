@@ -251,6 +251,12 @@ fn calculate(vm: &mut Lua, r: &mut Frame, name: Opcode, ins: Instruction) -> Res
         _ => r.read(ins.c())?,
     };
     let helper = r.helper()?;
+    #[cfg(verus_keep_ghost)]
+    let primitive_math = {
+        let reply = vm.primary_math();
+        verus_exec_expr!(move |_: Opcode, _: &Value, _: &Value| -> (out: Option<Value>)
+            ensures out == reply, { reply })
+    };
     if let Some(value) = primitive_math(name, &lhs, &rhs) {
         r.write(ins.a(), value)?;
         return Ok(None);

@@ -68,7 +68,10 @@ fn complete_call(stack: &mut Vec<Frame>, reply: Completion, unwind: bool) -> (ou
             let ghost vals = values@;
             let Some(frame) = stack.last_mut() else {
                 assert(stack@ =~= before);
-                return CompletedCall::Returned(values);
+                if let ReturnTo::Done = return_to(FrameKind::Empty) {
+                    return CompletedCall::Returned(values);
+                }
+                unreachable!()
             };
             let result = deliver_lua_return(frame, values);
             assert(replaced(before, stack@)) by { assert(stack@.drop_last() =~= before.drop_last()); }
@@ -113,11 +116,15 @@ fn receive_call(stack: &mut Vec<Frame>, reply: CalleeReply, unwind: bool) -> (ou
     }
 }
 
-spec fn call_effect(parked: Seq<Frame>, after: Seq<Frame>, action: Option<Follow<Error>>,
-                    reply: CalleeReply, unwind: bool, out: CallEffect) -> bool {
-    match action {
-        Some(Follow::Enter(..)) => received(parked, after, reply, unwind, out),
-        Some(Follow::Leave(ByteExit::TailCall(..))) => received(parked.drop_last(), after, reply, unwind, out),
+spec fn call_effect(step: Result<Option<Step>>, parked: Seq<Frame>, after: Seq<Frame>,
+                    action: Option<Follow<Error>>, reply: CalleeReply, unwind: bool, out: CallEffect) -> bool {
+    match step {
+        Ok(Some(Step::Call(..))) => match action {
+            Some(Follow::Enter(..)) => received(parked, after, reply, unwind, out),
+            Some(Follow::Overflow(..) | Follow::InvalidCharge) => out == CallEffect::NotEntered(reply) && after == parked,
+            _ => false,
+        },
+        Ok(Some(Step::End(ByteExit::TailCall(..)))) => received(parked.drop_last(), after, reply, unwind, out),
         _ => out == CallEffect::NotEntered(reply) && after == parked,
     }
 }
@@ -133,7 +140,7 @@ spec fn call_run(before: Seq<Frame>, after: Seq<Frame>, depth: usize, pending: u
     let a = out.2@;
     &&& replaced(before, a.parked)
     &&& routed(a.step, out.0, depth, a.depth, pending, charged, a.charged)
-    &&& call_effect(a.parked, after, out.0, reply, unwind, out.1)
+    &&& call_effect(a.step, a.parked, after, out.0, reply, unwind, out.1)
 }
 
 fn compose_call(stack: &mut Vec<Frame>, step: Result<Option<Step>>, depth: usize, pending: usize,
@@ -190,13 +197,13 @@ fn tail_call_outcome(vm: &mut Lua, stack: &mut Vec<Frame>, depth: usize, pending
 }
 
 spec fn took_pause(r0: Frame) -> Frame {
-    Frame { suspension: Suspension { paused_hook: None, ..r0.suspension }, ..r0 }
+    Frame { suspension: Suspension { waiting: None, paused_hook: None }, ..r0 }
 }
 
 // H starts on the very frame the arithmetic hook paused (`math_post`).
 fn helper_call_outcome(vm: &mut Lua, stack: &mut Vec<Frame>, depth: usize, pending: usize,
-                       charged: bool, reply: CalleeReply, unwind: bool) -> (out: CallRun)
-    requires old(stack).len() > 0,
+                       charged: bool, hook_values: Values, reply: CalleeReply, unwind: bool) -> (out: CallRun)
+    requires old(stack).len() > 0, old(stack)@.last().suspension.waiting == Some(Destination::Discard),
         old(stack)@.last().suspension.paused_hook matches Some(Pause::Arithmetic(..)),
     ensures call_run(old(stack)@, final(stack)@, depth, pending, charged, reply, unwind, out),
         ({
@@ -208,6 +215,12 @@ fn helper_call_outcome(vm: &mut Lua, stack: &mut Vec<Frame>, depth: usize, pendi
 {
     let ghost before = stack@;
     let r = stack.last_mut().unwrap();
+    let ghost held = *r;
+    let ghost incoming = hook_values@;
+    assert(held.suspension.waiting == Some(Destination::Discard));
+    let resumed = deliver_lua_return(r, hook_values);
+    assert(delivered(held, *r, incoming, resumed));
+    assert(resumed is Ok);
     let pause = r.suspension.paused_hook.take();
     assert(pause matches Some(Pause::Arithmetic(..)));
     let Some(Pause::Arithmetic(h, a)) = pause else { unreachable!() };
@@ -245,6 +258,33 @@ fn closer_call_outcome(stack: &mut Vec<Frame>, slots: &mut CloseStack, handler: 
     let step = normal_close_step(stack.last_mut().unwrap(), slots, handler, scratch);
     assert(stack@.drop_last() =~= before.drop_last());
     compose_call(stack, step, depth, pending, charged, reply, unwind)
+}
+
+// A fetched CLOSE installs the threshold that D uses on the same frame.
+// A fetched RETURN connects to D through return_with_closers.
+fn register_close_outcome(vm: &mut Lua, stack: &mut Vec<Frame>, slots: &mut CloseStack,
+                          handler: Option<Value>, depth: usize, pending: usize, charged: bool,
+                          reply: CalleeReply, unwind: bool) -> (out: (CallRun, Ghost<Seq<Frame>>))
+    requires old(stack).len() > 0, inv(old(stack)@.last()), old(vm).unit is Ok,
+        old(stack)@.last().pc < old(stack)@.last().code.len(),
+        old(stack)@.last().code@[old(stack)@.last().pc as int].0 == Opcode::Close,
+        crate::stack(old(stack)@.last()).len() <= usize::MAX,
+        old(slots).registers.len() == old(slots).values.len(),
+    ensures fetched_post(*old(vm), *final(vm), old(stack)@.last(), out.1@.last(),
+            old(stack)@.last().code@, Ok(None)),
+        replaced(old(stack)@, out.1@),
+        call_run(out.1@, final(stack)@, depth, pending, charged, reply, unwind, out.0),
+        closing_step(out.1@.last(), out.0.2@.parked.last(), *old(slots), *final(slots), handler, out.0.2@.step),
+{
+    let ghost before = stack@;
+    let ghost origin = before.last();
+    let step = register_step(vm, stack.last_mut().unwrap());
+    assert(step == Ok(None));
+    assert(stack@.last().closing == Some((origin.code@[origin.pc as int].1.ra, None)));
+    assert(stack@.drop_last() =~= before.drop_last());
+    let ghost installed = stack@;
+    let run = closer_call_outcome(stack, slots, handler, Vec::new(), depth, pending, charged, reply, unwind);
+    (run, Ghost(installed))
 }
 
 }
