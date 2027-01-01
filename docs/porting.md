@@ -493,8 +493,11 @@ For standalone GC, enter generational mode, stop automatic collection,
 then fill a table with `for i=1,4096 do rawset(t,i,i) end` and call
 `collectgarbage('step', math.maxinteger)`. Lua returns false after a minor
 step; Lunox returns whether its sweep queue emptied (true here), not
-whether the Lua collector entered `GCSpause`. Matching the signal needs
-matching the generational phase transitions.
+whether the Lua collector entered `GCSpause`. Returning false for every
+generational step would also differ: with `minormajor` set to 1 and a
+retained batch of 2,048 new tables, the reference reports both false and
+true on consecutive steps. Matching the signal needs Lua's promotion
+and minor-to-major phase accounting, not a different sweep-queue test.
 
 `table.unpack` checks result space before reading elements. With
 explicit indices, both evaluate the sequence length first, including
