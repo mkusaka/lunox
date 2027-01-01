@@ -252,22 +252,83 @@ pub(crate) closed spec fn hidden_name(name: Seq<char>, g: Scope) -> bool {
 
 pub(crate) closed spec fn meaning(e: Expr, g: Scope) -> M { |x: Ctx, s: Store| eval(e, g, x, s) }
 
-// Reachability in the mixed trace, with the number of dispatches hidden.
+// Everything outside the function. What a request does is not known, and
+// both the source and the machine ask with the same operands and heap.
+pub(crate) enum Request {
+    // A call of the first operand with the others, for this many results.
+    Call(int),
+}
+
+// The part of a Store, and of a machine state, that the frame does not hold.
+pub(crate) struct Heap { outside: Seq<Value>, log: Seq<Entry>, id: usize }
+
+// The results and the heap afterwards. None is no answer, which includes an
+// error: nothing is stated about such a run.
+pub(crate) uninterp spec fn world(r: Request, operands: Seq<Value>, h: Heap) -> Option<(Seq<Value>, Heap)>;
+
+// No answer may add or drop a cell outside the frame.
+pub(crate) closed spec fn ask(r: Request, operands: Seq<Value>, h: Heap) -> Option<(Seq<Value>, Heap)> {
+    match world(r, operands, h) {
+        Some(out) => if out.1.outside.len() == h.outside.len() { Some(out) } else { None },
+        None => None,
+    }
+}
+
+pub(crate) closed spec fn heap(l: Layout, a: Snapshot) -> Heap {
+    Heap { outside: a.0.skip(l.regs.len() as int), log: a.1, id: a.2 }
+}
+
+// A CALL of a callee outside the fixed-call model, for a fixed number of
+// arguments and results, that the world answers. Operands are read from the
+// fields of the word.
+pub(crate) closed spec fn asks(l: Layout, a: Snapshot, code: Seq<u32>) -> bool {
+    let w = code[a.3];
+    let n = l.regs.len();
+    &&& 0 <= a.3 < code.len() && n <= a.0.len()
+    &&& tag(w) == 68 && b_of(w) > 0 && c_of(w) > 0 && a_of(w) + b_of(w) <= n && a_of(w) + c_of(w) - 1 <= n
+    &&& super::super::calls::external(&l, a.0[a_of(w) as int])
+    &&& ask(Request::Call(c_of(w) - 1), a.0.subrange(a_of(w) as int, a_of(w) + b_of(w)), heap(l, a)).is_some()
+}
+
+// The results from A, padded with nil. Registers above the arguments are
+// dead and become nil, as in the fixed-call model.
+pub(crate) closed spec fn answered(l: Layout, a: Snapshot, code: Seq<u32>) -> Snapshot {
+    let w = code[a.3];
+    let n = l.regs.len() as int;
+    let at = a_of(w) as int;
+    let out = ask(Request::Call(c_of(w) - 1), a.0.subrange(at, at + b_of(w)), heap(l, a)).unwrap();
+    let regs = Seq::new(n as nat, |i: int| if at <= i < at + c_of(w) - 1 {
+        if i - at < out.0.len() { out.0[i - at] } else { Value::Nil }
+    } else if at + b_of(w) <= i { Value::Nil } else { a.0[i] });
+    (regs + out.1.outside, out.1.log, out.1.id, a.3 + 1)
+}
+
+// The mixed trace, which asks the world where its own step does not apply.
+pub(crate) closed spec fn world_step(l: Layout, a: Snapshot, code: Seq<u32>) -> Snapshot {
+    if valid(&l, a.0, a.1, a.2, a.3, code) { transition(&l, a.0, a.1, a.2, a.3, code) }
+    else { answered(l, a, code) }
+}
+
+pub(crate) closed spec fn world_trace(l: Layout, a: Snapshot, code: Seq<u32>, n: nat) -> Option<Snapshot>
+    decreases n,
+{
+    if n == 0 { Some(a) }
+    else if !(valid(&l, a.0, a.1, a.2, a.3, code) || asks(l, a, code)) { None }
+    else { world_trace(l, world_step(l, a, code), code, (n - 1) as nat) }
+}
+
+// Reachability in that trace, with the number of dispatches hidden.
 pub(crate) closed spec fn reaches(l: Layout, code: Seq<u32>, a: Snapshot, b: Snapshot) -> bool {
-    exists |n: nat| #[trigger] trace(&l, a.0, a.1, a.2, a.3, code, n) == Some(b)
+    exists |n: nat| #[trigger] world_trace(l, a, code, n) == Some(b)
 }
 
 proof fn split(l: Layout, code: Seq<u32>, a: Snapshot, n: nat, m: nat)
-    requires trace(&l, a.0, a.1, a.2, a.3, code, n).is_some(),
-    ensures ({
-        let b = trace(&l, a.0, a.1, a.2, a.3, code, n).unwrap();
-        trace(&l, a.0, a.1, a.2, a.3, code, n + m) == trace(&l, b.0, b.1, b.2, b.3, code, m)
-    }),
+    requires world_trace(l, a, code, n).is_some(),
+    ensures world_trace(l, a, code, n + m) == world_trace(l, world_trace(l, a, code, n).unwrap(), code, m),
     decreases n,
 {
     if n > 0 {
-        let b = transition(&l, a.0, a.1, a.2, a.3, code);
-        split(l, code, b, (n - 1) as nat, m);
+        split(l, code, world_step(l, a, code), (n - 1) as nat, m);
     }
 }
 
@@ -275,16 +336,16 @@ proof fn join(l: Layout, code: Seq<u32>, a: Snapshot, b: Snapshot, c: Snapshot)
     requires reaches(l, code, a, b), reaches(l, code, b, c),
     ensures reaches(l, code, a, c),
 {
-    let n = choose |n: nat| #[trigger] trace(&l, a.0, a.1, a.2, a.3, code, n) == Some(b);
-    let m = choose |m: nat| #[trigger] trace(&l, b.0, b.1, b.2, b.3, code, m) == Some(c);
+    let n = choose |n: nat| #[trigger] world_trace(l, a, code, n) == Some(b);
+    let m = choose |m: nat| #[trigger] world_trace(l, b, code, m) == Some(c);
     split(l, code, a, n, m);
-    assert(trace(&l, a.0, a.1, a.2, a.3, code, n + m) == Some(c));
+    assert(world_trace(l, a, code, n + m) == Some(c));
 }
 
 proof fn stay(l: Layout, code: Seq<u32>, a: Snapshot)
     ensures reaches(l, code, a, a),
 {
-    assert(trace(&l, a.0, a.1, a.2, a.3, code, 0) == Some(a));
+    assert(world_trace(l, a, code, 0) == Some(a));
 }
 
 proof fn once(l: Layout, code: Seq<u32>, a: Snapshot)
@@ -292,8 +353,34 @@ proof fn once(l: Layout, code: Seq<u32>, a: Snapshot)
     ensures reaches(l, code, a, transition(&l, a.0, a.1, a.2, a.3, code)),
 {
     let b = transition(&l, a.0, a.1, a.2, a.3, code);
-    assert(trace(&l, b.0, b.1, b.2, b.3, code, 0) == Some(b));
-    assert(trace(&l, a.0, a.1, a.2, a.3, code, 1) == Some(b));
+    assert(world_trace(l, b, code, 0) == Some(b));
+    assert(world_trace(l, a, code, 1) == Some(b));
+}
+
+// With a world that never answers, this is the mixed trace itself.
+proof fn unanswered(l: Layout, a: Snapshot, code: Seq<u32>, n: nat)
+    requires forall |r: Request, o: Seq<Value>, h: Heap| (#[trigger] world(r, o, h)).is_none(),
+    ensures world_trace(l, a, code, n) == trace(&l, a.0, a.1, a.2, a.3, code, n),
+    decreases n,
+{
+    assert(!asks(l, a, code));
+    if n > 0 && valid(&l, a.0, a.1, a.2, a.3, code) {
+        unanswered(l, transition(&l, a.0, a.1, a.2, a.3, code), code, (n - 1) as nat);
+    }
+}
+
+// One CALL that the world answers.
+proof fn answers(l: Layout, code: Seq<u32>, a: Snapshot)
+    requires asks(l, a, code),
+    ensures reaches(l, code, a, answered(l, a, code)),
+{
+    let b = answered(l, a, code);
+    let w = code[a.3];
+    super::super::calls::unmodelled(&l, a.0, w);
+    assert(!super::super::numeric::supported(w)) by { reveal(super::super::numeric::supported); }
+    assert(!valid(&l, a.0, a.1, a.2, a.3, code));
+    assert(world_trace(l, b, code, 0) == Some(b));
+    assert(world_trace(l, a, code, 1) == Some(b));
 }
 
 pub(crate) closed spec fn scalar(w: u32) -> bool {
