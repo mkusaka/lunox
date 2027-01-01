@@ -1603,6 +1603,19 @@ spec fn validated(x: Action) -> bool {
     }
 }
 
+// The runtime expands this same match inside its loop, so each exit
+// remains in its arm. This wrapper gives the expansion a proof contract.
+fn dispatch_decoded(vm: &mut Lua, r: &mut Frame, name: Opcode, ins: Instruction)
+    -> (out: Result<Option<Step>>)
+    requires ins_ok(ins), 0 < old(r).pc < 1_000_000_000,
+    ensures word_post(*old(vm), *final(vm), *old(r), *final(r), name, ins, out),
+        parked(out, *final(r)), out is Ok ==> kept(*old(r), *final(r)),
+{
+    let (a, b, c) = (ins.a(), ins.b(), ins.c());
+    dispatch_word!(vm, r, name, ins, (a, b, c), step => return Ok(Some(step)));
+    Ok(None)
+}
+
 spec fn fetched_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, code: Seq<(Opcode, Instruction)>,
                      out: Result<Option<Step>>) -> bool {
     &&& parked(out, r1)
@@ -1627,7 +1640,7 @@ fn register_step(vm: &mut Lua, r: &mut Frame, code: &[(Opcode, Instruction)])
 {
     let Some((name, ins)) = fetch_at(code, &mut r.pc) else { return fail(); };
     assert(*r == fetched(*old(r)));
-    dispatch_word(vm, r, name, ins, (ins.a(), ins.b(), ins.c()))
+    dispatch_decoded(vm, r, name, ins)
 }
 
 // Any sequence of validated steps of one frame, including the delivery of a
@@ -1793,8 +1806,14 @@ spec fn step_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, name: Opcode, ins: Ins
             read_post(v0, v1, r0, r1, name, ins, out),
         Opcode::Settabup | Opcode::Settable | Opcode::Seti | Opcode::Setfield =>
             write_post(v0, v1, r0, r1, name, ins, out),
-        Opcode::Newtable => done && (out is Err && v0.made is Err ==> r1.regs == r0.regs)
-            && (out is Ok ==> v0.made is Ok && r1.regs@ == r0.regs@.update(a, v0.made->Ok_0) && r1.pc == r0.pc + 1),
+        Opcode::Newtable => done && if r0.pc >= r0.codelen || r0.extra_word is None {
+            silent && out == Err::<Option<Step>, Error>(raw()) && r1 == fetched(r0)
+        } else {
+            logged(v0, v1, Ev::Table(ins, r0.extra_word->0)) && match v0.made {
+                Ok(v) => written(fetched(r0), r1, a, v, out is Ok),
+                Err(e) => out == Err::<Option<Step>, Error>(e) && r1 == fetched(r0),
+            }
+        },
         Opcode::Unm | Opcode::Bnot | Opcode::Not | Opcode::Len => unary_post(v0, v1, r0, r1, name, ins, out),
         Opcode::Concat => silent && done && ((out is Ok) == (b >= 2))
             && r1 == if b >= 2 { Frame { concat: Some((ins.ra, (a + b) as usize)), ..r0 } } else { r0 },
@@ -1842,13 +1861,28 @@ spec fn step_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, name: Opcode, ins: Ins
         },
         // A generic for call publishes the call site and parks C results at
         // A+3 without writing any register.
-        Opcode::Tforcall => r1.regs == r0.regs && r1.pc == r0.pc && (out is Ok ==>
-            a + 3 < r0.regs.len()
-            && v1.log@ == v0.log@.push(Ev::Expose((r0.pc - 1) as usize, ins.ra)).push(Ev::CheckIterator(r0.regs@[a]))
-            && r1.suspension.waiting == Some(Destination::Results((a + 3) as usize, (ins.rc + 1) as usize))
-            && iterates(out, r0.regs@[a], seq![r0.regs@[a + 1], r0.regs@[a + 3]])),
-        Opcode::Tforloop => silent && done && r1.regs == r0.regs && (out is Ok ==> a + 3 < r0.regs.len()
-            && r1.pc == if r0.regs@[a + 3] != Value::Nil { r0.pc - ins.ubx } else { r0.pc as int }),
+        Opcode::Tforcall => {
+            let expose = v0.log@.push(Ev::Expose((r0.pc - 1) as usize, ins.ra));
+            match got(r0.regs@, a) {
+                Err(e) => v1.log@ == expose && out == Err::<Option<Step>, Error>(e) && r1 == r0,
+                Ok(f) => v1.log@ == expose.push(Ev::CheckIterator(f)) && match v0.unit {
+                    Err(e) => out == Err::<Option<Step>, Error>(e) && r1 == r0,
+                    Ok(()) => if a + 3 >= r0.regs.len() {
+                        out == Err::<Option<Step>, Error>(raw()) && r1 == r0
+                    } else {
+                        let dest = Destination::Results((a + 3) as usize, (ins.rc + 1) as usize);
+                        r1 == Frame { suspension: Suspension { waiting: Some(dest), ..r0.suspension }, ..r0 }
+                            && iterates(out, f, seq![r0.regs@[a + 1], r0.regs@[a + 3]])
+                    },
+                },
+            }
+        },
+        Opcode::Tforloop => silent && done && match got(r0.regs@, a + 3) {
+            Err(e) => out == Err::<Option<Step>, Error>(e) && r1 == r0,
+            Ok(Value::Nil) => out is Ok && r1 == r0,
+            Ok(_) => (out is Ok) == target(r0, -(ins.ubx as int))
+                && r1 == if out is Ok { moved(r0, r0.pc - ins.ubx) } else { r0 },
+        },
         Opcode::Closure => logged(v0, v1, Ev::Closure(ins.ubx)) && load(v0.made),
         Opcode::Getvarg => logged(v0, v1, Ev::Hidden(ins.rc)) && load(v0.made),
         Opcode::Errnnil => done && r1 == r0 && silent && match got(r0.regs@, a) {

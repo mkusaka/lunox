@@ -1145,13 +1145,19 @@ Existing partial evidence in [dispatch.rs](dispatch.rs):
   `pc = 1` instead of advancing it verified (203/0). `register_step`
   now fetches at the current PC and runs the same `dispatch_word` as
   the runtime, relating the result to the fetched instruction. The same
-  mutation in the shared fetch fails (205/1), as does bypassing the
-  VARARGPREP arm of `dispatch_word` (205/1). The proof uses decoded code
-  and the Frame/VM models. MMBIN, MMBINI, MMBINK and EXTRAARG still need
-  their suffix reads tied to that code, rather than an independent arm.
-  `register_step` inherits gaps in the local contracts: NEWTABLE lacks
-  exact failure effects, TFORCALL lacks failure effects, and TFORLOOP
-  does not require success when its reads and branch target are valid.
+  mutation in the shared fetch fails (205/1). `dispatch_word` expands the
+  same match in the loop and the proof; bypassing its VARARGPREP arm
+  fails (206/1). The earlier inline-function form increased Callgrind
+  `step_frame_inner` instructions; expansion with a separate exit in
+  each arm restores the exact count in all five source benchmark cases.
+  The proof uses decoded code and the Frame/VM models. MMBIN, MMBINI,
+  MMBINK and EXTRAARG still need their suffix reads tied to that code,
+  rather than an independent arm.
+- NEWTABLE, TFORCALL and TFORLOOP now state failed suffix consumption,
+  allocation failure, iterator rejection and missing operands, and
+  success for a valid iterator loop target. Removing allocation,
+  ignoring iterator rejection, or dropping the TFORLOOP branch fails
+  the opcode postcondition (206/1 each).
 - `call_then_resume` starts at an already selected `Operation::Call` and
   uses `deliver_lua_return` (`return_to` then `accept_return`). Skipping
   delivery fails its postcondition (202/1). It does not compose the
@@ -1193,7 +1199,7 @@ Existing partial evidence in [dispatch.rs](dispatch.rs):
 | 16 SETTABLE | `register_step` | R | | assignment, blame |
 | 17 SETI | `register_step` | R | | assignment, blame |
 | 18 SETFIELD | `register_step` | R | | assignment, blame |
-| 19 NEWTABLE | | — | | allocation |
+| 19 NEWTABLE | `register_step` | — | | allocation |
 | 20 SELF | `register_step` | R | | constant lookup, blame |
 | 21 ADDI | `register_step` | R | | arithmetic answers (below) |
 | 22 ADDK | `register_step` | R | | arithmetic answers |
@@ -1250,8 +1256,8 @@ Existing partial evidence in [dispatch.rs](dispatch.rs):
 | 73 FORLOOP | `register_step` | — | | numeric loop advance |
 | 74 FORPREP | `register_step` | — | | numeric loop preparation, acceleration, blame |
 | 75 TFORPREP | `register_step` | — | | ScopeSlot, iterator close registration |
-| 76 TFORCALL | | R | | Cells, iterator callability/admission |
-| 77 TFORLOOP | | — | — | — |
+| 76 TFORCALL | `register_step` | R | | Cells, iterator callability/admission |
+| 77 TFORLOOP | `register_step` | — | — | — |
 | 78 SETLIST | `register_step` | — | | Cells, list target/reserve/element writes |
 | 79 CLOSURE | `register_step` | — | | Cells, closure capture/allocation |
 | 80 VARARG | `register_step` | — | | Cells, variadic table expansion, blame |

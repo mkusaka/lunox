@@ -12,7 +12,10 @@ use crate::kernels::concat::concat_window;
 use crate::kernels::constructor::list_key;
 use crate::kernels::continuation::error_argument;
 use crate::kernels::detach_listed::detach_listed;
-use crate::kernels::dispatch::{close_call, concat_step, dispatch_word, retry_arithmetic};
+use crate::kernels::dispatch::{
+    call, close_call, concat_step, dispatch_word, execute, retry_arithmetic, return_values,
+    set_list, vararg, vararg_prep,
+};
 use crate::kernels::fallback::arithmetic_operands;
 use crate::kernels::fetch::fetch_word;
 use crate::kernels::flow::{
@@ -1627,9 +1630,7 @@ impl Lua {
                 // The returned values begin at A, not at maxstacksize.
                 locals.registers(&f, r.pc - 1, &r.regs, extra, a);
             }
-            if let Some(step) = dispatch_word(self, r, name, ins, (a, b, c))? {
-                return Ok(step);
-            }
+            dispatch_word!(self, r, name, ins, (a, b, c), step => return Ok(step));
         }
     }
 }
