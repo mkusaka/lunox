@@ -132,7 +132,8 @@ proof fn resolved_goto_reaches_label(a:Gen,b:Gen,jump:Stmt,label:Stmt,level:int,
         prefix(b.code,original), sites.contains(pc as usize),
         forall |i:int| 0<=i<sites.len() ==> tag(#[trigger] original[sites[i] as int])==56,
         0<=target<code.len(), c.3==a.code.len(), a.top<=x.l.regs.len()<=c.0.len(),
-        level<a.top ==> detached(&x.l,level) && super::super::super::capture::detached(&x.l,level),
+        level<a.top ==> detached(&x.l,level) && super::super::super::capture::detached(&x.l,level)
+            && !close_pending(c.1,level),
         named_exit(jump,label,level,target,store(a,x,c)).is_some(),
     ensures reaches(x.l,code,c,(c.0,c.1,c.2,target)),
         named_exit(jump,label,level,target,store(a,x,c))==Some((Store {

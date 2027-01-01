@@ -21,7 +21,7 @@ impl Generator<'_> {
             final(self).proto.flags==old(self).proto.flags,
             final(self).proto.max_stack==old(self).proto.max_stack,
             final(self).proto.num_params==old(self).proto.num_params,
-            statement::live_names_kept(old(self).locals@,final(self).locals@,top),
+            statement::local_names_kept(old(self).locals@,final(self).locals@,top),
     ))]
     pub(crate) fn end_locals_encoded(&mut self, top: usize, bytes: impl Fn(String) -> Vec<u8>) {
         let mut remaining = self.locals.len();

@@ -71,6 +71,47 @@ pub(crate) closed spec fn register_closer(slot: usize, value: Value, h: Heap) ->
 
 pub(crate) closed spec fn registrations(s: Store) -> Seq<usize> { bind::close_slots(s.log) }
 
+pub(crate) closed spec fn close_pending(log: Seq<Entry>, level: int) -> bool {
+    let slots = bind::close_slots(log);
+    slots.len() > 0 && slots.last() >= level
+}
+
+// The reply runs the requested suffix, or on failure also unwinds the
+// rest of this frame. An empty result is success; one value is the error.
+#[verifier::opaque]
+pub(crate) closed spec fn drain_scope(level: usize, regs: Seq<Value>, h: Heap, incoming: Option<Value>)
+    -> Option<(Option<Value>, Heap)>
+{
+    let active = bind::close_slots(h.log);
+    if !close_pending(h.log, level as int) {
+        Some((incoming, if incoming.is_some() { Heap { log: h.log.push(Entry::CloseError(incoming.unwrap())), ..h } } else { h }))
+    }
+    else if (forall |i: int| 0 <= i < active.len() ==> #[trigger] active[i] < regs.len())
+        && (exists |n: int| #[trigger] closing::cut_at(active, level, n)) {
+        let n = choose |n: int| #[trigger] closing::cut_at(active, level, n);
+        let values = active.map_values(|slot: usize| regs[slot as int]);
+        match ask(Request::Close(level, active, incoming), closing::newest_first(values), h) {
+            Some((vs, next)) if vs.len() <= 1 && (incoming.is_some() ==> vs.len() == 1) => {
+                let error = if vs.len() == 0 { None } else { Some(vs[0]) };
+                let left = if error.is_none() { n } else { 0int };
+                let answer = closing::CloseAnswer {
+                    slots: closing::newest_first(active.skip(left)),
+                    targets: closing::newest_first(values.skip(left)), error,
+                };
+                match closing::leave(active, values, level, answer) {
+                    Some(closing::CloseEvent::Closed(reply)) => {
+                        let log = next.log.push(Entry::Closers(Ghost(active.take(left))));
+                        let log = if reply.error.is_some() { log.push(Entry::CloseError(reply.error.unwrap())) } else { log };
+                        Some((reply.error, Heap { log, ..next }))
+                    },
+                    None => None,
+                }
+            },
+            _ => None,
+        }
+    } else { None }
+}
+
 pub(crate) enum Ref { Slot(int), Outside(int), Field(Address) }
 
 pub(crate) closed spec fn deref(r: Ref, s: Store) -> Value {
@@ -537,6 +578,7 @@ pub(crate) enum Request {
     // The number-spelling/interning interface, checked against joined bytes.
     ConcatNumber,
     CheckCloser(usize),
+    Close(usize, Seq<usize>, Option<Value>),
 }
 
 // The part of a Store, and of a machine state, that the frame does not hold.
@@ -1133,21 +1175,42 @@ proof fn answer_iterator(l: Layout, d: Snapshot, code: Seq<u32>, e: Snapshot)
     assert(world_trace(l, d, code, 1) == Some(e));
 }
 
+pub(crate) closed spec fn admit_closer(slot: usize, regs: Seq<Value>, h: Heap) -> Option<(Option<Value>, Heap)> {
+    if slot >= regs.len() || close_pending(h.log, slot as int) { None } else {
+        match register_closer(slot, regs[slot as int], h) {
+            Some(log) => Some((None, Heap { log, ..h })),
+            None => match check_closer(slot, regs[slot as int], h) {
+                Some(closing::CloseEvent::Closed(answer)) if answer.error.is_some() =>
+                    drain_scope(0, regs, h, answer.error),
+                _ => None,
+            },
+        }
+    }
+}
+
 #[verifier::opaque]
-pub(crate) closed spec fn tbc_answer(l: Layout, a: Snapshot, w: u32) -> Option<Seq<Entry>> {
+pub(crate) closed spec fn tbc_answer(l: Layout, a: Snapshot, w: u32) -> Option<(Option<Value>, Heap)> {
     let slot = a_of(w);
     if slot < l.regs.len() <= a.0.len() && live(a.0[slot]) {
-        register_closer(slot as usize, a.0[slot], heap(l, a))
+        admit_closer(slot as usize, a.0.take(l.regs.len() as int), heap(l, a))
     } else { None }
 }
 
 // The mixed trace, which asks the world where its own step does not apply.
 pub(crate) closed spec fn world_step(l: Layout, a: Snapshot, code: Seq<u32>) -> Snapshot {
-    if let Some(out) = indexed_answer(l, a, code) { out }
+    let w = code[a.3];
+    if tag(w) == 54 && close_pending(a.1, a_of(w)) {
+        let (error, h) = drain_scope(a_of(w) as usize, a.0.take(l.regs.len() as int), heap(l, a), None).unwrap();
+        (a.0.take(l.regs.len() as int) + h.outside, h.log, h.id, if error.is_none() { a.3+1 } else { -1int })
+    }
+    else if let Some(out) = indexed_answer(l, a, code) { out }
     else if numeric_answer(l,a,code).is_some() { math_answered(l,a,code) }
     else if valid(&l, a.0, a.1, a.2, a.3, code) { transition(&l, a.0, a.1, a.2, a.3, code) }
     else if asks(l, a, code) { answered(l, a, code) }
-    else if tag(code[a.3]) == 55 { (a.0, tbc_answer(l, a, code[a.3]).unwrap(), a.2, a.3+1) }
+    else if tag(code[a.3]) == 55 {
+        let (error,h) = tbc_answer(l,a,w).unwrap();
+        (a.0.take(l.regs.len() as int) + h.outside, h.log, h.id, if error.is_none() { a.3+1 } else { -1int })
+    }
     else if tag(code[a.3]) == 76 { iterator_answer(l, a, code).unwrap() }
     else if tag(code[a.3]) == 68 || tag(code[a.3]) == 80 { drained(l, a, code).unwrap() }
     else if tag(code[a.3]) == 53 { concat_answered(l, a, code) }
@@ -1156,11 +1219,16 @@ pub(crate) closed spec fn world_step(l: Layout, a: Snapshot, code: Seq<u32>) -> 
 }
 
 pub(super) open spec fn world_enabled(l:Layout,a:Snapshot,code:Seq<u32>) -> bool {
+    if tag(code[a.3]) == 54 && close_pending(a.1, a_of(code[a.3])) {
+        0 <= a.3 < code.len() && l.regs.len() <= a.0.len() && a_of(code[a.3]) <= l.regs.len()
+            && drain_scope(a_of(code[a.3]) as usize, a.0.take(l.regs.len() as int), heap(l,a), None).is_some()
+    } else {
     valid(&l,a.0,a.1,a.2,a.3,code) || asks(l,a,code) || math_answer(l,a,code).is_some()
         || concat_answer(l,a,code).is_some() || compare_answer(l,a,code).is_some()
         || indexed_answer(l,a,code).is_some() || iterator_answer(l,a,code).is_some() || drained(l,a,code).is_some()
         || (0 <= a.3 < code.len() && l.regs.len() <= a.0.len() && tag(code[a.3]) == 55
             && tbc_answer(l,a,code[a.3]).is_some())
+    }
 }
 
 pub(crate) closed spec fn world_trace(l: Layout, a: Snapshot, code: Seq<u32>, n: nat) -> Option<Snapshot>
@@ -1204,6 +1272,7 @@ proof fn stay(l: Layout, code: Seq<u32>, a: Snapshot)
 
 proof fn once(l: Layout, code: Seq<u32>, a: Snapshot)
     requires valid(&l, a.0, a.1, a.2, a.3, code), indexed_answer(l, a, code).is_none(), numeric_answer(l,a,code).is_none(),
+        tag(code[a.3]) == 54 ==> !close_pending(a.1, a_of(code[a.3])),
     ensures reaches(l, code, a, transition(&l, a.0, a.1, a.2, a.3, code)),
 {
     let b = transition(&l, a.0, a.1, a.2, a.3, code);
@@ -1211,28 +1280,103 @@ proof fn once(l: Layout, code: Seq<u32>, a: Snapshot)
     assert(world_trace(l, a, code, 1) == Some(b));
 }
 
-proof fn registered_step(l: Layout, code: Seq<u32>, a: Snapshot, slot: int, log: Seq<Entry>)
+// Use the same close answer on the source's local bank and the target's
+// full register bank; only registered slots are read by the request.
+proof fn drain_prefix(level: usize, regs: Seq<Value>, locals: Seq<Value>, h: Heap,
+                      incoming: Option<Value>, reply: (Option<Value>, Heap))
+    requires regs.take(locals.len() as int) == locals, locals.len() <= regs.len(),
+        drain_scope(level, locals, h, incoming) == Some(reply),
+    ensures drain_scope(level, regs, h, incoming) == Some(reply), reply.1.outside.len() == h.outside.len(),
+        incoming.is_some() ==> reply.0.is_some(),
+        reply.0.is_some() ==> reply.1.log.len() > 0 && reply.1.log.last() == Entry::CloseError(reply.0.unwrap()),
+{
+    reveal(drain_scope);
+    if close_pending(h.log, level as int) {
+        let active = bind::close_slots(h.log);
+        assert forall |i: int| 0 <= i < active.len() implies regs[#[trigger] active[i] as int] == locals[active[i] as int] by {};
+        assert(active.map_values(|slot: usize| regs[slot as int]) =~= active.map_values(|slot: usize| locals[slot as int]));
+    }
+}
+
+proof fn drained_step(l: Layout, code: Seq<u32>, a: Snapshot, level: int, reply: (Option<Value>, Heap)) -> (b: Snapshot)
+    requires 0 <= a.3 < code.len(), word(code[a.3],54,level,0,0,false),
+        0 <= level <= l.regs.len() <= a.0.len(),
+        drain_scope(level as usize,a.0.take(l.regs.len() as int),heap(l,a),None) == Some(reply),
+        !close_pending(a.1,level) ==> (
+            detached(&l,level) && super::super::capture::detached(&l,level)
+            && forall |i: int| 0 <= i < l.up.len() ==> l.regs.len() <= #[trigger] l.up@[i]
+        ),
+    ensures reaches(l,code,a,b), b.0.len() == a.0.len(), heap(l,b) == reply.1,
+        b.0.take(l.regs.len() as int) == a.0.take(l.regs.len() as int),
+        b.3 == if reply.0.is_none() { a.3+1 } else { -1int },
+{
+    let n = l.regs.len() as int;
+    let regs = a.0.take(n);
+    assert(regs.take(regs.len() as int) =~= regs);
+    drain_prefix(level as usize,regs,regs,heap(l,a),None,reply);
+    if close_pending(a.1,level) {
+        let b = (regs + reply.1.outside, reply.1.log, reply.1.id, if reply.0.is_none() { a.3+1 } else { -1int });
+        assert(world_trace(l,b,code,0) == Some(b));
+        assert(world_trace(l,a,code,1) == Some(b));
+        assert(b.0.skip(n) =~= reply.1.outside);
+        b
+    } else {
+        assert(reply == (None,heap(l,a))) by { reveal(drain_scope); }
+        assert(!super::super::numeric::supported(code[a.3])) by { reveal(super::super::numeric::supported); }
+        once(l,code,a);
+        assert(regs + a.0.skip(n) =~= a.0);
+        (a.0,a.1,a.2,a.3+1)
+    }
+}
+
+proof fn admission_prefix(slot: usize, regs: Seq<Value>, locals: Seq<Value>, h: Heap, reply: (Option<Value>, Heap))
+    requires slot < locals.len() <= regs.len(), regs.take(locals.len() as int) == locals,
+        admit_closer(slot,locals,h) == Some(reply),
+    ensures admit_closer(slot,regs,h) == Some(reply), reply.1.outside.len() == h.outside.len(),
+        reply.0.is_some() ==> reply.1.log.len() > 0 && reply.1.log.last() == Entry::CloseError(reply.0.unwrap()),
+        reply.0.is_none() ==> bind::close_slots(reply.1.log)
+            == if live(regs[slot as int]) { bind::close_slots(h.log).push(slot) } else { bind::close_slots(h.log) },
+{
+    assert(regs[slot as int] == locals[slot as int]);
+    if let Some(log) = register_closer(slot,regs[slot as int],h) {
+        if live(regs[slot as int]) {
+            let stamp = Entry::Closers(Ghost(bind::close_slots(h.log).push(slot)));
+            assert(log == h.log.push(stamp));
+            bind::close_slots_after(h.log,stamp);
+        }
+    } else {
+        let closing::CloseEvent::Closed(answer) = check_closer(slot,regs[slot as int],h).unwrap();
+        drain_prefix(0,regs,locals,h,answer.error,reply);
+    }
+}
+
+proof fn registered_step(l: Layout, code: Seq<u32>, a: Snapshot, slot: int, reply: (Option<Value>,Heap)) -> (d:Snapshot)
     requires 0 <= a.3 < code.len(), word(code[a.3], 55, slot, 0, 0, false),
         0 <= slot < l.regs.len() <= a.0.len(),
-        register_closer(slot as usize, a.0[slot], heap(l, a)) == Some(log),
-    ensures reaches(l, code, a, (a.0, log, a.2, a.3+1)),
-        bind::close_slots(log) == if live(a.0[slot]) { bind::close_slots(a.1).push(slot as usize) } else { bind::close_slots(a.1) },
+        admit_closer(slot as usize,a.0.take(l.regs.len() as int),heap(l,a)) == Some(reply),
+    ensures reaches(l,code,a,d), d.0.len()==a.0.len(), heap(l,d)==reply.1,
+        d.0.take(l.regs.len() as int) == a.0.take(l.regs.len() as int),
+        d.3 == if reply.0.is_none() { a.3+1 } else { -1int },
 {
     let w = code[a.3];
+    let n = l.regs.len() as int;
+    let regs = a.0.take(n);
+    assert(regs.take(n) =~= regs);
+    admission_prefix(slot as usize,regs,regs,heap(l,a),reply);
     if live(a.0[slot]) {
-        let stamp = Entry::Closers(Ghost(bind::close_slots(a.1).push(slot as usize)));
-        assert(log == a.1.push(stamp));
-        bind::close_slots_after(a.1, stamp);
         assert(!super::super::numeric::supported(w)) by { reveal(super::super::numeric::supported); }
         assert(!valid(&l, a.0, a.1, a.2, a.3, code));
-        let d = (a.0, log, a.2, a.3+1);
-        assert(tbc_answer(l, a, w) == Some(log)) by { reveal(tbc_answer); }
-        assert(world_trace(l, d, code, 0) == Some(d));
-        assert(world_trace(l, a, code, 1) == Some(d));
+        let d = (regs + reply.1.outside, reply.1.log, reply.1.id, if reply.0.is_none() { a.3+1 } else { -1int });
+        assert(tbc_answer(l, a, w) == Some(reply)) by { reveal(tbc_answer); }
+        assert(world_trace(l,d,code,0) == Some(d));
+        assert(world_trace(l,a,code,1) == Some(d));
+        assert(d.0.skip(n) =~= reply.1.outside);
+        d
     } else {
-        assert(log == a.1);
-        assert(a.0.take(l.regs.len() as int) + a.0.skip(l.regs.len() as int) =~= a.0);
-        scalar_step(l, code, a, a.0.take(l.regs.len() as int), a.3+1);
+        assert(reply == (None,heap(l,a)));
+        assert(regs + a.0.skip(n) =~= a.0);
+        scalar_step(l,code,a,regs,a.3+1);
+        (a.0,a.1,a.2,a.3+1)
     }
 }
 
@@ -1248,16 +1392,18 @@ proof fn unanswered_drain(l: Layout, a: Snapshot, code: Seq<u32>, top: Option<in
     }
 }
 
-// Without either external boundary this is the exact mixed trace.
+// Without CLOSE or either external boundary this is the exact mixed trace.
 proof fn unanswered(l: Layout, a: Snapshot, code: Seq<u32>, n: nat)
     requires forall |r: Request, o: Seq<Value>, h: Heap| (#[trigger] world(r, o, h)).is_none(),
         forall |a:Snapshot| (#[trigger] numeric_answer(l,a,code)).is_none(),
+        forall |i: int| 0 <= i < code.len() ==> tag(#[trigger] code[i]) != 54,
     ensures world_trace(l, a, code, n) == trace(&l, a.0, a.1, a.2, a.3, code, n),
     decreases n,
 {
     assert(!asks(l, a, code));
     assert(math_answer(l, a, code).is_none());
     let w = code[a.3];
+    assert(0 <= a.3 < code.len() ==> tag(w) != 54);
     unanswered_concat(l, a.0.subrange(a_of(w), a_of(w) + b_of(w)), heap(l, a));
     assert(concat_answer(l, a, code).is_none());
     assert(compare_answer(l, a, code).is_none());

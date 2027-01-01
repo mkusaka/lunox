@@ -44,6 +44,7 @@ pub(super) closed spec fn fresh(l:&Layout,cells:Seq<Value>,log:Seq<Entry>,id:usi
     &&& unused(log,id)
     &&& forall |i:int| 0 <= i < log.len() ==> match #[trigger] log[i] {
         Entry::Write { at, value } => !(at.key is Table) && (value is Table ==> value->Table_0 < id),
+        Entry::CloseError(v) => v is Table ==> v->Table_0 < id,
         Entry::Closers(_) => true,
     }
 }
