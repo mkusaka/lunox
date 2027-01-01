@@ -80,6 +80,10 @@ impl Finalizing for Batch<'_> {
     fn defer_batch(&mut self, rest: &mut Vec<usize>) {
         self.lua.finalizers.deferred.append(rest);
     }
+
+    fn publish(&mut self, left: usize) {
+        self.lua.finalizers.unrun = left;
+    }
 }
 
 impl Reserving for Lua {
@@ -314,6 +318,14 @@ impl Collectable for Trace<'_> {
     fn drop_dead_values(&mut self, table: usize, marked: &BTreeSet<Object>) {
         self.lua.tables[table]
             .retain(|_, v| edges::endpoint_live(Object::from_value(v), |o| marked.contains(&o)));
+    }
+
+    fn sweep_left(&self) -> usize {
+        self.lua.collector.work.len()
+    }
+
+    fn batch_left(&self) -> usize {
+        self.lua.finalizers.unrun
     }
 }
 
@@ -1245,6 +1257,9 @@ pub(super) struct Finalizers {
     // Lua ends the finalizer phase when an emergency collection inside a
     // callback completes the cycle. The rest wait for the next collection.
     interrupted: bool,
+    // Of the running batch, those not yet started. Nothing roots them, so
+    // no mark runs while there are any.
+    unrun: usize,
 }
 
 fn low_registration(low: u64, id: usize, active: bool) -> Option<(u64, bool)> {
@@ -2125,7 +2140,9 @@ impl Lua {
             }
             return;
         }
-        let (marked, finalizing) = collect(&mut heap);
+        let Some((marked, finalizing)) = collect(&mut heap) else {
+            return;
+        };
         let weak_tables = heap.weak_tables;
         if let Some(obs) = &mut self.collector.observations {
             obs.finish(&marked, full, self.collector.mode == Mode::Generational)
@@ -2497,6 +2514,25 @@ mod tests {
 
     // A failed thread keeps its close list in `unwound` until its resume
     // drains it. No guest path is known to mark in between.
+    // A mark that found sweep work or a batch would forget the listed slots
+    // and condemn the objects the batch has still to finalize.
+    #[test]
+    fn a_mark_over_sweep_work_or_a_batch_changes_nothing() {
+        let mut vm = Lua::new();
+        vm.collect_live();
+        vm.alloc();
+        vm.finalizers.unrun = 1;
+        vm.trace_live(true, false);
+        assert!(vm.collector.work.is_empty());
+        vm.finalizers.unrun = 0;
+        vm.trace_live(true, false);
+        let work = vm.collector.work.clone();
+        assert!(!work.is_empty());
+        vm.alloc();
+        vm.trace_live(true, false);
+        assert!(vm.collector.work == work);
+    }
+
     #[test]
     fn a_mark_reads_the_frames_a_failed_thread_still_holds() {
         let mut vm = Lua::new();

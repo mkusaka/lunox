@@ -3160,7 +3160,9 @@ impl HostStrings {
             }
             return;
         }
-        let (marked, finalizing) = collect(&mut heap);
+        let Some((marked, finalizing)) = collect(&mut heap) else {
+            return;
+        };
         let weak_tables = heap.weak_tables;"""
         if code.count(entry) != 1:
             raise ValueError("collector entry to the marking kernels changed")

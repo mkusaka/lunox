@@ -38,11 +38,17 @@ pub(crate) trait Finalizing {
     fn run_finalizer(&mut self, id: usize) -> bool;
     fn interrupted(&self) -> bool;
     fn defer_batch(&mut self, rest: &mut Vec<usize>);
+    /// Records how many registrations of the batch have not started.
+    fn publish(&mut self, left: usize);
 }
 
 /// The heap as the collector reads it. verification/reachability.rs gives
 /// each method a contract over one graph and assumes it of src/gc.rs.
 pub(crate) trait Collectable {
+    /// Objects the last mark condemned that are still to be swept.
+    fn sweep_left(&self) -> usize;
+    /// Finalizers of a running batch that have not started.
+    fn batch_left(&self) -> usize;
     fn lane(&self, lane: Lane, queue: &mut Vec<Object>);
     fn scan(
         &mut self,

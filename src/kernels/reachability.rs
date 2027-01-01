@@ -854,6 +854,7 @@ pub(crate) fn sweep_list_sparse(
 #[cfg_attr(verus_keep_ghost, verus_spec(rest =>
     ensures
         rest@.len()>0 ==> final(vm).exiting(),
+        final(vm).unrun()==0,
         exists |n:int,added:Seq<usize>|
             #[trigger] batch_ran(old(vm),final(vm),pending@,rest@,n,added),
 ))]
@@ -880,10 +881,14 @@ pub(crate) fn run_batch<F: Finalizing>(vm: &mut F, mut pending: Vec<usize>) -> V
         let Some(id) = pending.pop() else {
             break;
         };
+        vm.publish(pending.len());
         #[cfg(verus_keep_ghost)]
         proof_decl! {
             let ghost before = *vm;
         }
+        // A collection inside the handler reads this and skips its mark.
+        #[cfg(verus_keep_ghost)]
+        proof! { assert(vm.unrun()==pending@.len()); }
         let stop = vm.run_finalizer(id);
         #[cfg(verus_keep_ghost)]
         proof! {
@@ -902,6 +907,9 @@ pub(crate) fn run_batch<F: Finalizing>(vm: &mut F, mut pending: Vec<usize>) -> V
             proof! { deferred = true; }
         }
     }
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(batch_ran(&first,vm,all,pending@,n,added)); }
+    vm.publish(0);
     #[cfg(verus_keep_ghost)]
     proof! { assert(batch_ran(&first,vm,all,pending@,n,added)); }
     pending
@@ -930,13 +938,21 @@ pub(crate) fn survives(
 }
 
 /// One atomic mark. Returns the marks and the objects to finalize, which
-/// are marked again together with everything they reach.
+/// are marked again together with everything they reach. None, and no change,
+/// while a slot waits to be swept or a finalizer of a batch has not started:
+/// the new sweep list would replace the old one and nothing roots the batch.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires lawful(), bounded(old(heap)),
     ensures
-        collected(old(heap),final(heap),out.0@,out.1@), btree_set_inv(&out.0),
+        out is None <==> old(heap).unswept()>0 || old(heap).unrun()>0,
+        out is None ==> *final(heap)==*old(heap),
+        out matches Some(o) ==> collected(old(heap),final(heap),o.0@,o.1@)
+            && btree_set_inv(&o.0),
 ))]
-pub(crate) fn collect<H: Collectable>(heap: &mut H) -> (BTreeSet<Object>, Vec<usize>) {
+pub(crate) fn collect<H: Collectable>(heap: &mut H) -> Option<(BTreeSet<Object>, Vec<usize>)> {
+    if heap.sweep_left() != 0 || heap.batch_left() != 0 {
+        return None;
+    }
     let mut queue = Vec::new();
     let mut marked = BTreeSet::new();
     let mut pending = BTreeMap::new();
@@ -991,5 +1007,5 @@ pub(crate) fn collect<H: Collectable>(heap: &mut H) -> (BTreeSet<Object>, Vec<us
         #[cfg(verus_keep_ghost)]
         proof! { resurrected(old(heap),&cleared,first,dead@,stack,marked@); }
     }
-    (marked, dead)
+    Some((marked, dead))
 }

@@ -503,6 +503,15 @@ trait Graph: Sized {
 }
 
 trait Collectable: Graph {
+    spec fn unswept(&self)->nat;
+    spec fn unrun(&self)->nat;
+
+    fn sweep_left(&self)->(out:usize)
+        ensures out==self.unswept();
+
+    fn batch_left(&self)->(out:usize)
+        ensures out==self.unrun();
+
     fn lane(&self,lane:Lane,queue:&mut Vec<Object>)
         ensures forall |x:Object| #[trigger] final(queue)@.contains(x) ==
             (old(queue)@.contains(x) || self.lane_roots(lane).contains(x));
@@ -809,10 +818,13 @@ trait Finalizing {
     // The deferred batches. The next batch is taken from the back.
     spec fn waiting(&self) -> Seq<usize>;
     spec fn exiting(&self) -> bool;
+    spec fn unrun(&self)->nat;
     // A collection inside the handler can only add newer batches in front.
     fn run_finalizer(&mut self,id:usize) -> (stop:bool)
         ensures
             final(self).calls()==old(self).calls().push(id),
+            // A nested batch is refused while one runs.
+            final(self).unrun()==old(self).unrun(),
             exists |added:Seq<usize>| final(self).waiting()==added+old(self).waiting(),
             stop ==> final(self).exiting();
     fn interrupted(&self) -> bool;
@@ -820,7 +832,14 @@ trait Finalizing {
         ensures
             final(self).calls()==old(self).calls(),
             final(self).waiting()==old(self).waiting()+old(rest)@,
-            final(rest)@.len()==0;
+            final(rest)@.len()==0,
+            final(self).unrun()==old(self).unrun();
+    fn publish(&mut self,left:usize)
+        ensures
+            final(self).unrun()==left,
+            final(self).calls()==old(self).calls(),
+            final(self).waiting()==old(self).waiting(),
+            final(self).exiting()==old(self).exiting();
 }
 
 // pending[n..] ran once each, from the back. pending[..n] is returned or
@@ -1949,6 +1968,37 @@ proof fn collector_safe(run:Seq<System>,steps:Seq<Transition>,i:int)
         assert(registrations(run[i]).count(r)<=1);
     }
     run[i].called.lemma_multiset_has_no_duplicates_conv();
+}
+
+// Every mark goes through collect. It either changes nothing or finds no slot
+// to sweep and no finalizer of a batch to start, as marking requires.
+fn mark_step<H:Collectable>(heap:&mut H,Ghost(s):Ghost<System>,Ghost(minor):Ghost<bool>)
+    -> (out:Option<(BTreeSet<Object>,Vec<usize>)>)
+    requires
+        lawful(), bounded(old(heap)),
+        graph(old(heap),roots(old(heap)))==lanes(s,minor),
+        old(heap).registered()==s.registered.map_values(|r:Registration| r.0),
+        old(heap).unswept()==s.work.len(), old(heap).unrun()==s.batch.len(),
+    ensures
+        out is None <==> s.work.len()>0 || s.batch.len()>0,
+        out is None ==> *final(heap)==*old(heap),
+        out matches Some(o) ==> {
+            &&& s.work.len()==0 && s.batch.len()==0
+            &&& o.1@==s.registered.filter(unreached(s,minor)).map_values(|r:Registration| r.0)
+            &&& final(heap).registered()
+                    ==s.registered.filter(reached(s,minor)).map_values(|r:Registration| r.0)
+            &&& forall |x:Object| #[trigger] o.0@.contains(x)
+                    == reachable(resurrecting(s,minor,s.registered.filter(unreached(s,minor)))).contains(x)
+        },
+{
+    let out=collect(heap);
+    proof! {
+        if out is Some {
+            let o=out->0;
+            collected_is_mark(&*old(heap),&*heap,o.0@,o.1@,s,minor,s.registered);
+        }
+    }
+    out
 }
 
 // The mark step is what collect ensures, for a heap whose lanes are those of
