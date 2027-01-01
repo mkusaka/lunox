@@ -162,7 +162,9 @@ impl Generator<'_> {
     }
 
     // A scope's exit words belong to the last emitted line of its body.
-    #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures final(self)@==old(self)@))]
+    #[cfg_attr(verus_keep_ghost, verus_spec(out =>
+        ensures final(self)@==old(self)@, final(self).proto.protos@==old(self).proto.protos@,
+    ))]
     pub(crate) fn enter_last_line(&mut self) -> u32 {
         self.flush_lines();
         let line = self.line;
@@ -170,7 +172,9 @@ impl Generator<'_> {
         line
     }
 
-    #[cfg_attr(verus_keep_ghost, verus_spec(ensures final(self)@==old(self)@))]
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        ensures final(self)@==old(self)@, final(self).proto.protos@==old(self).proto.protos@,
+    ))]
     pub(crate) fn leave_line(&mut self, line: u32) {
         self.move_to_line(line);
     }

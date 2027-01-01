@@ -1202,7 +1202,7 @@ pub(crate) closed spec fn tbc_answer(l: Layout, a: Snapshot, w: u32) -> Option<(
 // The mixed trace, which asks the world where its own step does not apply.
 pub(crate) closed spec fn world_step(l: Layout, a: Snapshot, code: Seq<u32>) -> Snapshot {
     let w = code[a.3];
-    if tag(w) == 54 && close_pending(a.1, a_of(w)) {
+    if tag(w) == 54 {
         let (error, h) = drain_scope(a_of(w) as usize, a.0.take(l.regs.len() as int), heap(l, a), None).unwrap();
         (a.0.take(l.regs.len() as int) + h.outside, h.log, h.id, if error.is_none() { a.3+1 } else { -1int })
     }
@@ -1222,7 +1222,7 @@ pub(crate) closed spec fn world_step(l: Layout, a: Snapshot, code: Seq<u32>) -> 
 }
 
 pub(super) open spec fn world_enabled(l:Layout,a:Snapshot,code:Seq<u32>) -> bool {
-    if tag(code[a.3]) == 54 && close_pending(a.1, a_of(code[a.3])) {
+    if tag(code[a.3]) == 54 {
         0 <= a.3 < code.len() && l.regs.len() <= a.0.len() && a_of(code[a.3]) <= l.regs.len()
             && drain_scope(a_of(code[a.3]) as usize, a.0.take(l.regs.len() as int), heap(l,a), None).is_some()
     } else {
@@ -1279,6 +1279,14 @@ proof fn once(l: Layout, code: Seq<u32>, a: Snapshot)
     ensures reaches(l, code, a, transition(&l, a.0, a.1, a.2, a.3, code)),
 {
     let b = transition(&l, a.0, a.1, a.2, a.3, code);
+    if tag(code[a.3]) == 54 {
+        let regs = a.0.take(l.regs.len() as int);
+        assert(drain_scope(a_of(code[a.3]) as usize, regs, heap(l,a), None) == Some((None,heap(l,a)))) by {
+            reveal(drain_scope);
+        }
+        assert(regs + a.0.skip(l.regs.len() as int) =~= a.0);
+        assert(b == (a.0,a.1,a.2,a.3+1));
+    }
     assert(world_trace(l, b, code, 0) == Some(b));
     assert(world_trace(l, a, code, 1) == Some(b));
 }
@@ -1302,13 +1310,9 @@ proof fn drain_prefix(level: usize, regs: Seq<Value>, locals: Seq<Value>, h: Hea
 }
 
 proof fn drained_step(l: Layout, code: Seq<u32>, a: Snapshot, level: int, reply: (Option<Value>, Heap)) -> (b: Snapshot)
-    requires 0 <= a.3 < code.len(), word(code[a.3],54,level,0,0,false),
+    requires 0 <= a.3 < code.len(), tag(code[a.3]) == 54, a_of(code[a.3]) == level,
         0 <= level <= l.regs.len() <= a.0.len(),
         drain_scope(level as usize,a.0.take(l.regs.len() as int),heap(l,a),None) == Some(reply),
-        !close_pending(a.1,level) ==> (
-            detached(&l,level) && super::super::capture::detached(&l,level)
-            && forall |i: int| 0 <= i < l.up.len() ==> l.regs.len() <= #[trigger] l.up@[i]
-        ),
     ensures reaches(l,code,a,b), b.0.len() == a.0.len(), heap(l,b) == reply.1,
         b.0.take(l.regs.len() as int) == a.0.take(l.regs.len() as int),
         b.3 == if reply.0.is_none() { a.3+1 } else { -1int },
@@ -1317,19 +1321,11 @@ proof fn drained_step(l: Layout, code: Seq<u32>, a: Snapshot, level: int, reply:
     let regs = a.0.take(n);
     assert(regs.take(regs.len() as int) =~= regs);
     drain_prefix(level as usize,regs,regs,heap(l,a),None,reply);
-    if close_pending(a.1,level) {
-        let b = (regs + reply.1.outside, reply.1.log, reply.1.id, if reply.0.is_none() { a.3+1 } else { -1int });
-        assert(world_trace(l,b,code,0) == Some(b));
-        assert(world_trace(l,a,code,1) == Some(b));
-        assert(b.0.skip(n) =~= reply.1.outside);
-        b
-    } else {
-        assert(reply == (None,heap(l,a))) by { reveal(drain_scope); }
-        assert(!super::super::numeric::supported(code[a.3])) by { reveal(super::super::numeric::supported); }
-        once(l,code,a);
-        assert(regs + a.0.skip(n) =~= a.0);
-        (a.0,a.1,a.2,a.3+1)
-    }
+    let b = (regs + reply.1.outside, reply.1.log, reply.1.id, if reply.0.is_none() { a.3+1 } else { -1int });
+    assert(world_trace(l,b,code,0) == Some(b));
+    assert(world_trace(l,a,code,1) == Some(b));
+    assert(b.0.skip(n) =~= reply.1.outside);
+    b
 }
 
 proof fn admission_prefix(slot: usize, regs: Seq<Value>, locals: Seq<Value>, h: Heap, reply: (Option<Value>, Heap))
