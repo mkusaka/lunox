@@ -105,13 +105,15 @@ proof fn compared_choice(a: Gen, t: Gen, b: Gen, e: Expr)
         let out = m(x, s).unwrap();
         let d = choose |d: Snapshot| #[trigger] decides(t, x, code, c, out, d, a.top, false);
         assert(code[d.3] == o.code[d.3]);
-        let n = x.l.regs.len() as int;
-        let regs = d.0.take(n);
-        let pc = if follows(code[d.3], regs, x.l.constants@) { d.3 + 2 + delta(code[d.3 + 1]) } else { d.3 + 2 };
-        scalar_step(x.l, code, d, regs, pc);
-        assert(regs + d.0.skip(n) =~= d.0);
-        let f: Snapshot = (d.0, d.1, d.2, pc);
+        let (on, h) = compare_vote(x.l, d, code[d.3]).unwrap();
+        let f = compare_step(x, code, d, on, h);
         join(x.l, code, c, d, f);
+        let n = x.l.regs.len() as int;
+        let regs = f.0.take(n);
+        assert forall |j: int| 0 <= j < a.top && j < n implies #[trigger] f.0[j] == c.0[j] by {
+            assert(f.0[j] == regs[j] && regs[j] == d.0.take(n)[j]);
+            assert(d.0.take(n)[j] == d.0[j] && d.0[j] == c.0[j]);
+        }
         assert(forked(b, x, code, c, out.0, f, a.top));
     }
 }
@@ -2231,6 +2233,8 @@ proof fn window_run(a: Gen, m: Gen, expr: Expr, base: int, argc: int, x: Ctx, co
     choose|d: Snapshot| #[trigger] holds(x, code, c, d, vs, base, m.code.len() as int) && reflects(m, x, c, d, t)
 }
 
+#[verifier::spinoff_prover]
+#[verifier::rlimit(60)]
 proof fn call_step(a: Gen, b: Gen, st: Stmt, expr: Expr)
     requires
         sane(a), st == Stmt::Call(expr), grows(a, b), calls_with(a, b, expr, a.top as int, 68, 1, false),

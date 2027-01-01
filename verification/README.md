@@ -2551,6 +2551,13 @@ suffixes and coerced results need their canonical entries in the model's
 immutable pool. This states lowering and model execution, not runtime
 allocation, the standard formatter, float conversion or hook execution.
 
+`compare_vote` uses the request result's truth value and the word's K bit
+for both materialized booleans and direct branches. LT/LE preserve the
+canonical operand order (including swapped immediate GTI/GEI); EQ requests
+apply to distinct tables, never to EQK. The answer's heap feeds the branch
+or the enclosing expression. Integer primitive comparisons remain in the
+register model.
+
 The helper methods of `Generator` that append words, patch jumps, grow the
 frame, intern literals, resolve names and move a pending result are the
 kernel [emitter.rs](../src/kernels/emitter.rs), checked by

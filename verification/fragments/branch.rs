@@ -168,7 +168,9 @@ pub(super) proof fn relation_word_fields(op:Seq<char>,a:u8,b:u8,jump:bool)
     ensures ({
         let w = relation_word(op,a,b,jump);
         let swapped = op==">"@ || op==">="@;
-        &&& 57 <= tag(w) <= 59
+        &&& tag(w) == (if op == "=="@ || op == "~="@ { 57u32 }
+            else if op == "<"@ || op == ">"@ { 58u32 } else { 59u32 })
+        &&& (w & (1u32 << 15) != 0) == ((op == "~="@) != jump)
         &&& a_of(w) == if swapped { b } else { a }
         &&& b_of(w) == if swapped { a } else { b }
         &&& forall |regs:Seq<Value>,constants:Seq<Value>|
