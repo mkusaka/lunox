@@ -83,11 +83,14 @@ Two differences remain, and the script normalizes only those.
 
 * C and guest loaders reserve the main prototype after its closure
   and before requesting more input, for source and binary chunks. The comparison refuses that allocation
-  and retries the load. C text loads also reserve the initial 32-byte lexer
-  buffer before the next reader call and release it at the protected load
-  boundary. The main text prototype reserves its initial 16-byte
-  instruction vector before the next reader call. Guest text loads also
-  reserve the first scanner-anchor rehash before refilling the reader.
+  and retries the load. C text loads reserve the source name after the
+  main prototype and before the initial 32-byte lexer buffer. The lexer
+  buffer is released at the protected load boundary. The short and long
+  source name tests cover allocator retry, a nested load, collection from
+  a reader and the published function's debug source. The main text
+  prototype reserves its initial 16-byte instruction vector before the
+  next reader call. Guest text loads also reserve the first scanner-anchor
+  rehash before refilling the reader.
   Streamed C and guest text loads reserve each child prototype header
   on entry to its body, before parsing the parameter list. The comparison
   refuses the second child allocation and checks whether the reader
@@ -101,16 +104,20 @@ Two differences remain, and the script normalizes only those.
   checks allocator refusal and retry for streamed and contiguous
   buffers.
   The `load-reader` and `api-reader` rows compare the distinct outcomes
-  for the full trace. Their first seven and eight failed requests,
-  respectively for `api-reader` and `load-reader`, also compare raw
-  ordinals, sizes, status, stack values and finalizers. In the no-refusal
-  rows Lua makes 24 and 31 requests. Lunox makes 16 and 22. The first
-  request-size differences are at ordinals 14 and 16, where Lua allocates
-  the source name before initializing the lexer.
+  for the full trace. Hard refusals through ordinal 15 in both rows
+  also compare raw ordinals, sizes, request counts, status,
+  stack values and finalizers. The three recovered rows in each calling
+  mode compare the same fields with the total request count omitted. In the
+  no-refusal rows Lua makes 31 and 24 requests. Lunox makes 22 and 16.
+  The first request-size differences are at ordinal 16. The guest
+  path reaches its scanner anchor rehash while Lua allocates the source
+  name. The C path reaches its instruction vector while Lua allocates
+  the main function's constant cache, then grows the scanner anchor.
 * `lua_gettop` in a C call hook on a Lua function counts its registers in
-  Lua, including stale values. In the `api-hook` row these are two tables
-  left on the stack by `luaL_openlibs`. A full collection clears them in
-  Lua. Lunox always shows nil. The `api-hook` row drops these two slots.
+  Lua, including stale values. In the `api-hook` row these are the
+  global `string` table and the string type's metatable, left on the
+  stack by `luaL_openlibs`. A full collection clears them in Lua. Lunox
+  always shows nil. The `api-hook` row drops these two slots.
   The `api-hook-after-gc` row collects before the protected call and
   compares the complete success and refusal traces with the slots intact.
 

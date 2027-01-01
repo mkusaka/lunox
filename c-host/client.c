@@ -1566,7 +1566,8 @@ retry_request:
             collect_conversion=(value&2)!=0;
             continue;
         }
-        int ordinary = status == LX_DONE && string_id(value).kind==STRING_COPY && !strcmp(op,"tostring");
+        int ordinary = status == LX_DONE && string_id(value).kind==STRING_COPY &&
+            (!strcmp(op,"tostring") || !strcmp(op,"parsersource"));
         /* An empty payload either reuses the published ID or installs
          * the first ordinary empty string, which has a real header. */
         if (ordinary && !n && *copy_slot(L,value)) {
@@ -1587,7 +1588,7 @@ retry_request:
                 if (status == LX_OUTPUT) continue;
                 if (ordinary) {
                     /* Finish draining the failed export before collecting.
-                     * The stack slot still owns the converted string. */
+                     * The stack slot or load scope still owns the string. */
                     request(L,"forgetstring",value,0,NULL,0);
                     if (!retried) {
                         retried=1;
@@ -2505,8 +2506,12 @@ static int protected_load(lua_State *L,lua_Reader read_fn,void *ud,
         if (!read_fn && pending && len && source[0]==LUA_SIGNATURE[0]) {
             reserve_binary_anchor_array(L,source,len,mode && strchr(mode,'B'),anchor);
         }
+        const char *label=name ? name : "?";
         if (pending && (!len || source[0]!=LUA_SIGNATURE[0]) &&
             shared(L)->alloc!=luaL_alloc) {
+            /* The prototype acquires its source before lexer setup. */
+            unsigned bucket=(unsigned)(uintptr_t)label % 53;
+            request(L,"parsersource",bucket,0,label,strlen(label));
             lexer_buffer=retry_resize(L,NULL,0,LEXER_BUFFER_BYTES);
             if (!lexer_buffer) client_oom(L);
             /* VARARGPREP grows code to four instructions before the
@@ -2516,7 +2521,6 @@ static int protected_load(lua_State *L,lua_Reader read_fn,void *ud,
                 if (!pending->prototype->initial_code) client_oom(L);
             }
         }
-        const char *label=name ? name : "?";
         int64_t namesize=(int64_t)strlen(label);
         int64_t modesize=mode ? (int64_t)strlen(mode) : -1;
         if (label==source && (size_t)namesize==len) {

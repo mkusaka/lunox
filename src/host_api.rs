@@ -63,6 +63,8 @@ pub(super) struct Peer {
     allocation_error: std::rc::Weak<Vec<u8>>,
     external: Vec<(Handle, std::rc::Weak<Vec<u8>>, bool)>,
     copies: host_copies::Copies,
+    // The C protected load holds its source across emergency GC and refills.
+    pub(super) load_sources: Vec<Option<Rc<Vec<u8>>>>,
     pub(super) custom_allocator: bool,
     pub(super) extra_string_kib: u32,
     streams: std::collections::HashMap<i64, host_random::Stream>,
@@ -416,6 +418,7 @@ impl Lua {
             allocation_error: std::rc::Weak::new(),
             external: vec![],
             copies: host_copies::Copies::initial()?,
+            load_sources: Vec::new(),
             custom_allocator: false,
             extra_string_kib: 0,
             #[cfg(target_os = "linux")]
@@ -2448,12 +2451,32 @@ impl Lua {
                 if op == "loadtop" {
                     // lua_load catches every error up to "loadend".
                     self.debug_state.add_guards(1);
+                    if let Some(peer) = &mut self.peer {
+                        peer.load_sources.push(None);
+                    }
                 }
                 n = s.top();
             }
             "loadend" => {
                 self.debug_state.drop_guard();
+                if let Some(peer) = &mut self.peer {
+                    peer.load_sources.pop();
+                }
                 n = s.top();
+            }
+            "parsersource" => {
+                let peer = self.peer.as_mut().ok_or("no host")?;
+                let slot = peer.load_sources.last_mut().ok_or("missing load scope")?;
+                // An allocation retry reuses the same source object.
+                let label = match slot {
+                    Some(label) => label.clone(),
+                    None => {
+                        let label = peer.copies.c_string(a, data)?;
+                        *slot = Some(label.clone());
+                        label
+                    }
+                };
+                return peer.copies.expose(&label);
             }
             "toclose" | "closeslot" => {
                 let slot = count(if a < 0 { s.top() + 1 + a } else { a })?;

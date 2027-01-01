@@ -69,6 +69,8 @@ typedef struct {
     int binary_mode, enabled, seed_anchor, code_quota, code_attempts;
     int growth_quota, growth_attempts;
     int child_quota, child_attempts;
+    size_t source_bytes;
+    int source_attempts;
 } ParserQuota;
 
 static void *parser_alloc(void *ud, void *ptr, size_t old, size_t size) {
@@ -88,7 +90,7 @@ static void *parser_alloc(void *ud, void *ptr, size_t old, size_t size) {
             probe->phase = 1;
         } else if (probe->phase == 1 && old == 0 && size == 24) {
             ++probe->anchor_attempts;
-            if (!probe->code_quota && !probe->growth_quota && !probe->child_quota &&
+            if (!probe->code_quota && !probe->growth_quota && !probe->child_quota && !probe->source_bytes &&
                 probe->anchor_attempts <= probe->refusals) return NULL;
             anchor_node = 1;
             probe->phase = 2;
@@ -100,6 +102,11 @@ static void *parser_alloc(void *ud, void *ptr, size_t old, size_t size) {
             }
             ++probe->protos;
             probe->phase = 3;
+        } else if (probe->source_bytes && probe->phase == 3 && old == LUA_TSTRING &&
+                   size == probe->source_bytes) {
+            assert(probe->reads == 1);
+            if (++probe->source_attempts <= probe->refusals) return NULL;
+            probe->phase = 4;
         } else if (probe->growth_quota && probe->phase == 3 && old == 0 && size == 48) {
             assert(probe->reads == 1 && probe->anchor_node);
             if (++probe->growth_attempts <= probe->refusals) return NULL;
@@ -151,6 +158,14 @@ static const char *read_parser_quota(lua_State *L, void *ud, size_t *len) {
         return "return ";
     }
     if (probe->reads == 2) {
+        if (probe->source_bytes) {
+            // The outer source survives a nested load and collection before EOF.
+            probe->enabled = 0;
+            assert(luaL_loadbufferx(L, "return", 6, "=nested reader", "t") == LUA_OK);
+            lua_pop(L, 1);
+            lua_gc(L, LUA_GCCOLLECT);
+            probe->enabled = 1;
+        }
         if (probe->growth_quota) assert(!probe->anchor_node && probe->grown_anchor);
         if (probe->binary_mode) {
             *len = probe->length - 41;
@@ -261,6 +276,42 @@ static void parser_anchor_quota(void) {
     assert(lua_pcall(L, 0, 1, 0) == LUA_OK && lua_tointeger(L, 1) == 42);
     lua_close(L);
     assert(probe.live == 0);
+}
+
+static void parser_source_quota(void) {
+    static const char *names[] = {
+        "=reader source",
+        "=a longer source name for an incremental Lua reader",
+    };
+    for (size_t i = 0; i < sizeof(names) / sizeof(*names); ++i) {
+        const char *name = names[i];
+        for (int refusals = 0; refusals <= 2; ++refusals) {
+            size_t bytes = strlen(name) + 1 + (strlen(name) <= 40 ? 24 : 32);
+            ParserQuota probe = {.source_bytes = bytes, .refusals = refusals};
+            lua_State *L = lua_newstate(parser_alloc, &probe, 42);
+            assert(L);
+            lua_gc(L, LUA_GCSTOP);
+            lua_pushinteger(L, 19);
+            probe.enabled = 1;
+            int status = lua_load(L, read_parser_quota, &probe, name, "t");
+            probe.enabled = 0;
+            assert(lua_gettop(L) == 2 && lua_tointeger(L, 1) == 19);
+            assert(probe.source_attempts == (refusals ? 2 : 1));
+            if (refusals == 2) {
+                assert(status == LUA_ERRMEM && probe.reads == 1);
+                assert(!strcmp(lua_tostring(L, 2), "not enough memory"));
+            } else {
+                assert(status == LUA_OK && probe.reads == 3);
+                lua_gc(L, LUA_GCCOLLECT);
+                lua_pushvalue(L, -1);
+                lua_Debug ar;
+                assert(lua_getinfo(L, ">S", &ar) && !strcmp(ar.source, name));
+                assert(lua_pcall(L, 0, 1, 0) == LUA_OK && lua_tointeger(L, 2) == 42);
+            }
+            lua_close(L);
+            assert(probe.live == 0);
+        }
+    }
 }
 
 static void parser_initial_code_quota(void) {
@@ -392,6 +443,7 @@ static void binary_anchor_array_quota(int streamed, const char *mode) {
 
 int main(void) {
     parser_anchor_quota();
+    parser_source_quota();
     parser_initial_code_quota();
     parser_child_quota();
     guest_parser_quota();

@@ -1613,7 +1613,8 @@ verus! {
 // END client_string_push
 
 // BEGIN client_string_export
-// int ordinary = status == LX_DONE && string_id(value).kind==STRING_COPY && !strcmp(op,"tostring");
+// int ordinary = status == LX_DONE && string_id(value).kind==STRING_COPY &&
+//     (!strcmp(op,"tostring") || !strcmp(op,"parsersource"));
 // /* An empty payload either reuses the published ID or installs
 //  * the first ordinary empty string, which has a real header. */
 // if (ordinary && !n && *copy_slot(L,value)) {
@@ -1634,7 +1635,7 @@ verus! {
 //         if (status == LX_OUTPUT) continue;
 //         if (ordinary) {
 //             /* Finish draining the failed export before collecting.
-//              * The stack slot still owns the converted string. */
+//              * The stack slot or load scope still owns the string. */
 //             request(L,"forgetstring",value,0,NULL,0);
 //             if (!retried) {
 //                 retried=1;
@@ -1989,6 +1990,9 @@ verus! {
 //     if op == "loadtop" {
 //         // lua_load catches every error up to "loadend".
 //         self.debug_state.add_guards(1);
+//         if let Some(peer) = &mut self.peer {
+//             peer.load_sources.push(None);
+//         }
 //     }
 //     n = s.top();
 // }

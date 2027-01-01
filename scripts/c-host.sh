@@ -38,14 +38,21 @@ for name in compare extra threads streams loader_matrix boundaries; do
                     sed -E 's/ #[0-9]+:/:/; s/requests=.* slots=/slots=/' | sort -u
             } >"$out/alloc-outcomes.$exe"
         done
-        # These refusals terminate before the allocators' traces diverge.
+        # These hard refusals terminate before the respective traces diverge.
         # Keep ordinal, request size, retry count and stack values.
-        reader_prefix='^(api-reader (source|binary) #[1-7]|load-reader (source|binary) #[1-8]):'
+        reader_prefix='^(api-reader (source|binary) #([1-7]|1[1-5])|load-reader (source|binary) #([1-8]|1[2-5])):'
+        # The intermediate optional allocations recover. Later requests
+        # differ, so preserve the refused request and omit only the total.
+        reader_retry='^(api-reader (source|binary) #([89]|10)|load-reader (source|binary) #(9|1[01])):'
         for exe in reference candidate; do
             grep -E "$reader_prefix" "$out/alloc-callbacks.$exe" >"$out/alloc-prefix.$exe"
-            test "$(wc -l <"$out/alloc-prefix.$exe")" = 30
+            test "$(wc -l <"$out/alloc-prefix.$exe")" = 48
+            grep -E "$reader_retry" "$out/alloc-callbacks.$exe" |
+                sed -E 's/ requests=[0-9]+//' >"$out/alloc-retries.$exe"
+            test "$(wc -l <"$out/alloc-retries.$exe")" = 12
         done
         diff -u "$out/alloc-prefix.reference" "$out/alloc-prefix.candidate"
+        diff -u "$out/alloc-retries.reference" "$out/alloc-retries.candidate"
         diff -u "$out/alloc-outcomes.reference" "$out/alloc-outcomes.candidate"
     fi
     if [[ $name == streams ]]; then
