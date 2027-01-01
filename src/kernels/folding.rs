@@ -50,7 +50,7 @@ fn keep(k: Constant) -> Option<Constant> {
         forall |op:&'static str,l:Constant,r:Constant,o:Option<Constant>|
             (l is Int || l is Float) && (r is Int || r is Float) && o.is_some()
             && #[trigger] native.ensures((op,l,r),o) ==> Some(number_constant(o.unwrap()))
-                ==numeric_binary_reply(super::event(op@).unwrap(),number_constant(l),number_constant(r)),
+                ==numeric_binary(super::event(op@).unwrap(),number_constant(l),number_constant(r)),
     ensures out.is_some() ==> ({
         let k=out.unwrap();
         &&& unfolded_binary(op@,left,right)==Some(number_constant(k))
@@ -92,7 +92,7 @@ fn binary(
         forall |op:&'static str,l:Constant,r:Constant,o:Option<Constant>|
             (l is Int || l is Float) && (r is Int || r is Float) && o.is_some()
             && #[trigger] native_binary.ensures((op,l,r),o) ==> Some(number_constant(o.unwrap()))
-                ==numeric_binary_reply(super::event(op@).unwrap(),number_constant(l),number_constant(r)),
+                ==numeric_binary(super::event(op@).unwrap(),number_constant(l),number_constant(r)),
     ensures out.is_some() ==> ({
         let k=out.unwrap();
         &&& unfolded_number(*expr)==Some(number_constant(k))
@@ -161,7 +161,7 @@ pub(crate) fn fold_number(
                     forall |op:&'static str,l:Constant,r:Constant,o:Option<Constant>|
                         (l is Int || l is Float) && (r is Int || r is Float) && o.is_some()
                         && #[trigger] native_binary.ensures((op,l,r),o) ==> Some(number_constant(o.unwrap()))
-                            ==numeric_binary_reply(super::event(op@).unwrap(),number_constant(l),number_constant(r)),
+                            ==numeric_binary(super::event(op@).unwrap(),number_constant(l),number_constant(r)),
                     integral_tree(*expr) ==> v is Int && integer_chain(*expr,i as int,v->Int_0),
                 decreases steps.len()-i,
             ))]

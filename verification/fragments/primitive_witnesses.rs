@@ -212,6 +212,35 @@ fn unanswered_table_index()
     }
 }
 
+fn boolean_arithmetic(Ghost(x): Ghost<Ctx>)
+    requires super::super::super::capture::detached(&x.l,0),
+        ask(Request::Arithmetic(1),seq![Value::Bool(true),Value::Int(0)],
+            Heap { outside:Seq::empty(),log:Seq::empty(),id:0 })
+            ==Some((seq![Value::Int(42)],Heap { outside:Seq::empty(),log:Seq::empty(),id:0 })),
+{
+    let left=Expr::Bool(true);
+    let right=Expr::Int(0);
+    let ghost a=left;
+    let ghost b=right;
+    let e=Expr::Binary("-",Box::new(left),Box::new(right),None);
+    let ghost g=Scope { locals:Seq::empty(),vararg:None,fixed:0,flags:0,table_slot:None };
+    let ghost s=Store { locals:Seq::empty(),outside:Seq::empty(),log:Seq::empty(),id:0 };
+    proof {
+        words();
+        assert(request_value(x,Request::Arithmetic(1),seq![Value::Bool(true),Value::Int(0)],s)
+            ==Some((Value::Int(42),s)));
+        reveal_strlit("-");
+        assert(!logical("-"@) && event("-"@)==Some(7usize));
+        assert(binary_effect(x,"-"@,Value::Bool(true),Value::Int(0),s)==Some((Value::Int(42),s))) by {
+            reveal(binary_effect);
+        };
+        assert(eval(a,g,x,s)==Some((Value::Bool(true),s)));
+        assert(eval(b,g,x,s)==Some((Value::Int(0),s)));
+        assert(combine("-"@,Value::Bool(true),b,g,x,s)==Some((Value::Int(42),s))) by { reveal(combine); };
+        assert(eval(e,g,x,s)==combine("-"@,Value::Bool(true),b,g,x,s));
+    }
+}
+
 fn float_concat()
     requires strings::formatted_float(Value::FloatBits(0x3ff8_0000_0000_0000u64))
         == seq![49u8, 46u8, 53u8], // Native formatting of 1.5.

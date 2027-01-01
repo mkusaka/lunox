@@ -525,7 +525,7 @@ pub(crate) closed spec fn binary_effect(x: Ctx, op: Seq<char>, a: Value, b: Valu
         match primitive {
             Some(v) => Some((v, s)),
             None => match event(op) {
-                Some(e) => if a is Table || b is Table {
+                Some(e) => if !folding::arithmetic_inputs(e,a,b) {
                     request_value(x, Request::Arithmetic((e - 6) as usize), seq![a, b], s)
                 } else { None },
                 None => comparison_effect(x, op, a, b, s),
@@ -886,9 +886,8 @@ proof fn open_run_position(l: Layout, d: Snapshot, code: Seq<u32>, top: Option<O
     }
 }
 
-// Model of an arithmetic fallback without hooks. A table operand rules
-// out the primitive paths, including numeric coercions. The actual
-// operand decoder is covered by fallback::prepare.
+// A fallback sees the original operation and operands. Its reply runs
+// the selected handler (including the string library's coercion).
 pub(crate) closed spec fn arithmetic_packet(l: Layout, a: Snapshot, code: Seq<u32>)
     -> Option<(Request, Seq<Value>)> {
     let w = code[a.3];
@@ -900,7 +899,7 @@ pub(crate) closed spec fn arithmetic_packet(l: Layout, a: Snapshot, code: Seq<u3
             else if 34 <= tag(w) <= 45 { 46u32 } else { 0u32 })
         && 46 <= tag(helper) <= 48 {
         match super::super::fallback::plan(helper, a.0.take(n), l.constants@) {
-            Ok((event, left, right)) => if left is Table || right is Table {
+            Ok((event, left, right)) => if !folding::arithmetic_inputs((event + 6) as usize,left,right) {
                 Some((Request::Arithmetic(event), seq![left, right]))
             } else { None },
             Err(_) => None,
@@ -2765,7 +2764,7 @@ proof fn register_request(l: Layout, a: Snapshot, code: Seq<u32>, event: usize, 
     ensures
         a_of(code[a.3]) == dest,
         numeric_answer(l,a,code)==native_binary(event,a.0[left as int],a.0[right as int]),
-        a.0[left as int] is Table || a.0[right as int] is Table ==>
+        !folding::arithmetic_inputs(event,a.0[left as int],a.0[right as int]) ==>
             !valid(&l, a.0, a.1, a.2, a.3, code) && arithmetic_packet(l, a, code) ==
                 Some((Request::Arithmetic((event - 6) as usize),seq![a.0[left as int], a.0[right as int]])),
 {
@@ -2774,9 +2773,9 @@ proof fn register_request(l: Layout, a: Snapshot, code: Seq<u32>, event: usize, 
     let w = code[a.3];
     let regs = a.0.take(l.regs.len() as int);
     assert(regs[left as int] == a.0[left as int] && regs[right as int] == a.0[right as int]);
-    if a.0[left as int] is Table || a.0[right as int] is Table {
+    if !folding::arithmetic_inputs(event,a.0[left as int],a.0[right as int]) {
         if super::super::numeric::supported(w) {
-            super::super::numeric::rejects_table(&l, a.0, w);
+            super::super::numeric::rejects_nonnumber(&l, a.0, w);
         } else {
             assert(!crate::valid(w, regs, l.constants@, a.3, code));
         }
@@ -2813,7 +2812,9 @@ proof fn immediate_request(l: Layout, a: Snapshot, code: Seq<u32>, event: usize,
         0 <= a.3 && a.3 + 1 < code.len(), l.regs.len() <= a.0.len(), dest < l.regs.len(), reg < l.regs.len(),
         code[a.3] == lowering::emitted(Seq::empty(), immediate, dest, reg)[0],
         code[a.3 + 1] == lowering::emitted(Seq::empty(), immediate, dest, reg)[1],
-        a.0[reg as int] is Table,
+        !folding::arithmetic_inputs(event,
+            if flip { Value::Int(value) } else { a.0[reg as int] },
+            if flip { a.0[reg as int] } else { Value::Int(value) }),
     ensures
         a_of(code[a.3]) == dest, !valid(&l, a.0, a.1, a.2, a.3, code),
         arithmetic_packet(l, a, code) == Some((Request::Arithmetic((event - 6) as usize),
@@ -2830,7 +2831,8 @@ proof fn indexed_request(l: Layout, a: Snapshot, code: Seq<u32>, event: usize, f
         tag(code[a.3]) == event + 16, a_of(code[a.3]) == dest, b_of(code[a.3]) == reg, c_of(code[a.3]) == k,
         tag(code[a.3 + 1]) == 48, a_of(code[a.3 + 1]) == reg, b_of(code[a.3 + 1]) == k,
         c_of(code[a.3 + 1]) == event, (code[a.3 + 1] & (1u32 << 15) != 0) == flip,
-        a.0[reg] is Table || l.constants@[k] is Table,
+        !folding::arithmetic_inputs(event,if flip { l.constants@[k] } else { a.0[reg] },
+            if flip { a.0[reg] } else { l.constants@[k] }),
     ensures
         !valid(&l, a.0, a.1, a.2, a.3, code),
         arithmetic_packet(l, a, code) == Some((Request::Arithmetic((event - 6) as usize),
@@ -2840,7 +2842,7 @@ proof fn indexed_request(l: Layout, a: Snapshot, code: Seq<u32>, event: usize, f
     let regs = a.0.take(l.regs.len() as int);
     assert(regs[reg] == a.0[reg]);
     if super::super::numeric::supported(w) {
-        super::super::numeric::rejects_table(&l, a.0, w);
+        super::super::numeric::rejects_nonnumber(&l, a.0, w);
     } else {
         assert(!crate::valid(w, regs, l.constants@, a.3, code));
     }

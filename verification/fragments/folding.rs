@@ -29,7 +29,7 @@ assume_specification[fold_native_unary](op: &'static str, v: Constant) -> (out: 
 assume_specification[fold_native_binary](op: &'static str, l: Constant, r: Constant) -> (out: Option<Constant>)
     ensures (l is Int || l is Float) && (r is Int || r is Float) && out.is_some()
         ==> Some(number_constant(out.unwrap()))
-            == numeric_binary_reply(event(op@).unwrap(), number_constant(l), number_constant(r));
+            == numeric_binary(event(op@).unwrap(), number_constant(l), number_constant(r));
 
 // The numbers premise fixes these two replies for the original typed
 // inputs. No identity such as commutativity of the opaque part is assumed.
@@ -61,8 +61,22 @@ pub(crate) open spec fn numeric_unary(op:Seq<char>, v:Value) -> Option<Value> {
     }
 }
 
+pub(crate) open spec fn as_exact_integer(v:Value) -> Option<Value> {
+    if model_number(v) {
+        match bind::table_key(v) { Some(Value::Int(n)) => Some(Value::Int(n)), _ => None }
+    } else { None }
+}
+
+pub(crate) open spec fn arithmetic_inputs(e:usize,l:Value,r:Value) -> bool {
+    if 13<=e<=17 { as_exact_integer(l).is_some() && as_exact_integer(r).is_some() }
+    else { 6<=e<=12 && model_number(l) && model_number(r) }
+}
+
 pub(crate) open spec fn numeric_binary(e:usize, l:Value, r:Value) -> Option<Value> {
-    if !(6<=e<=17 && model_number(l) && model_number(r)) { None }
+    if !arithmetic_inputs(e,l,r) { None }
+    else if 13<=e<=17 {
+        Some(lowering::binary(e,as_exact_integer(l).unwrap(),as_exact_integer(r).unwrap()))
+    }
     else if l is Int && r is Int && e!=10 && e!=11 {
         if (e==9 || e==12) && r->Int_0==0 { None }
         else { Some(lowering::binary(e,l,r)) }
