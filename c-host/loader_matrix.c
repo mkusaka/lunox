@@ -853,18 +853,24 @@ static void parser_initial_vector_quota(int guest, int contiguous, size_t bytes)
 typedef struct {
     ParserQuota quota;
     size_t old, size;
-    int attempts, refusals;
+    int attempts, refusals, fresh;
+    void *cell;
 } ParserFinishQuota;
 
 static void *parser_finish_alloc(void *ud, void *ptr, size_t old, size_t size) {
     ParserFinishQuota *probe = ud;
-    if (probe->quota.enabled && ptr && old == probe->old && size == probe->size) {
+    if (!size && ptr == probe->cell) probe->cell = NULL;
+    int target = probe->quota.enabled && (ptr == NULL) == probe->fresh &&
+                 old == probe->old && size == probe->size;
+    if (target) {
         assert(probe->quota.reads == 2);
         if (++probe->attempts == 1) assert(probe->quota.retry_garbage);
         else assert(!probe->quota.retry_garbage);
         if (probe->attempts <= probe->refusals) return NULL;
     }
-    return parser_alloc(&probe->quota, ptr, old, size);
+    void *result = parser_alloc(&probe->quota, ptr, old, size);
+    if (target && probe->fresh) probe->cell = result;
+    return result;
 }
 
 static const char *read_parser_finish(lua_State *L, void *ud, size_t *len) {
@@ -880,11 +886,14 @@ static const char *read_parser_finish(lua_State *L, void *ud, size_t *len) {
 }
 
 static void parser_finish_quota(void) {
-    static const size_t vectors[][2] = {{16, 8}, {4, 2}, {64, 16}};
-    for (size_t i = 0; i < sizeof(vectors)/sizeof(vectors[0]); ++i) {
+    static const size_t requests[][2] = {
+        {16, 8}, {4, 2}, {64, 16}, {LUA_NUMTYPES, 40}
+    };
+    for (size_t i = 0; i < sizeof(requests)/sizeof(requests[0]); ++i) {
         for (int refusals = 0; refusals <= 2; ++refusals) {
             ParserFinishQuota probe = {
-                .old = vectors[i][0], .size = vectors[i][1], .refusals = refusals
+                .old = requests[i][0], .size = requests[i][1], .refusals = refusals,
+                .fresh = requests[i][0] == LUA_NUMTYPES
             };
             lua_State *L = lua_newstate(parser_finish_alloc, &probe, 42);
             assert(L);
@@ -898,7 +907,17 @@ static void parser_finish_quota(void) {
             if (refusals == 2) {
                 assert(status == LUA_ERRMEM && !strcmp(lua_tostring(L, 2), "not enough memory"));
             } else {
-                assert(status == LUA_OK && lua_pcall(L, 0, 0, 0) == LUA_OK);
+                assert(status == LUA_OK);
+                if (probe.fresh) {
+                    assert(probe.cell);
+                    lua_gc(L, LUA_GCCOLLECT);
+                    assert(probe.cell);
+                }
+                assert(lua_pcall(L, 0, 0, 0) == LUA_OK);
+            }
+            if (probe.fresh) {
+                lua_gc(L, LUA_GCCOLLECT);
+                assert(!probe.cell);
             }
             lua_close(L);
             assert(!probe.quota.live && !probe.quota.retry_garbage);

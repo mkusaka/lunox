@@ -48,6 +48,7 @@ typedef struct PrototypeAddress {
     struct PrototypeAddress *next_child;
     Capacity upvalues;
     Capacity lexer;
+    void *environment_cell;
 } PrototypeAddress;
 
 typedef struct {
@@ -58,8 +59,9 @@ typedef struct {
 _Static_assert(sizeof(FunctionAddress)==32,"closure_extent LP64 header");
 enum { PROTOTYPE_TAG=LUA_NUMTYPES+1, PROTOTYPE_BYTES=128,
        ANCHOR_NODE_BYTES=24, INITIAL_CODE_BYTES=16, INITIAL_LINEINFO_BYTES=4,
-       ANCHOR_ARRAY_BYTES=13,
+       ANCHOR_ARRAY_BYTES=13, UPVALUE_TAG=LUA_NUMTYPES, UPVALUE_BYTES=40,
        INITIAL_UPVALUE_BYTES=64, MAIN_UPVALUE_BYTES=16, LEXER_BUFFER_BYTES=32 };
+_Static_assert(sizeof(PrototypeAddress)<=PROTOTYPE_BYTES,"prototype allocation coverage");
 
 #include "hook_updates.h"
 _Static_assert(ATOMIC_INT_LOCK_FREE == 2, "signal-safe hook publication");
@@ -331,6 +333,8 @@ static void release_function(lua_State *L,FunctionAddress *fn) {
             client_resize(L,prototype->lineinfo.data,prototype->lineinfo.bytes,0);
         if (prototype->upvalues.data)
             client_resize(L,prototype->upvalues.data,prototype->upvalues.bytes,0);
+        if (prototype->environment_cell)
+            client_resize(L,prototype->environment_cell,UPVALUE_BYTES,0);
         client_resize(L,prototype,PROTOTYPE_BYTES,0);
         prototype=next;
     }
@@ -1579,7 +1583,7 @@ retry_request:
         if (status == LX_NEW_TABLE || status == LX_NEW_CLOSURE || status == LX_BEGIN_RESIZE ||
             status == LX_PARSER_CHILD || status == LX_PARSER_UPVALUES || status == LX_PARSER_LEXER ||
             status == LX_PARSER_CACHE || status == LX_PARSER_RESIZE || status == LX_PARSER_CODE ||
-            status == LX_PARSER_FINISH) {
+            status == LX_PARSER_FINISH || status == LX_PARSER_CELL) {
             int accepted;
             if (status == LX_PARSER_CHILD) {
                 accepted=reserve_parser_child(L,value);
@@ -1587,6 +1591,12 @@ retry_request:
                 unsigned char lineinfo;
                 if (n!=1 || !transfer(L->fd,&lineinfo,1,0) || lineinfo>1) abort();
                 accepted=reserve_parser_code(L,value,lineinfo);
+            } else if (status == LX_PARSER_CELL) {
+                PrototypeAddress *main=reader && reader->pending ? reader->pending->prototype : NULL;
+                if (!main || main->environment_cell) abort();
+                /* Keep the reservation with the unpublished closure through retry. */
+                main->environment_cell=constructor_alloc_once(L,UPVALUE_TAG,UPVALUE_BYTES);
+                accepted=main->environment_cell!=NULL;
             } else if (status == LX_PARSER_FINISH) {
                 unsigned char instructions;
                 if (!transfer(L->fd,&instructions,1,0) || !instructions ||

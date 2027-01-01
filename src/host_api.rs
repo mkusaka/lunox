@@ -1324,6 +1324,18 @@ impl Lua {
     }
 
     #[cfg(target_os = "linux")]
+    pub(super) fn host_c_parser_cell(&mut self) -> Result<()> {
+        if Self::host_reserve(Reply::ParserCell, 1, &[])? {
+            return Ok(());
+        }
+        self.host_parser_retry()?;
+        if Self::host_reserve(Reply::ParserCell, 1, &[])? {
+            return Ok(());
+        }
+        self.host_quota_error()
+    }
+
+    #[cfg(target_os = "linux")]
     pub(super) fn host_parser_upvalues(&mut self, closure: usize, finish: bool) -> Result<()> {
         let peer = self.peer.as_ref().ok_or("no host")?;
         if !peer.custom_allocator {
