@@ -10,7 +10,7 @@ use super::Value;
 struct Address { table:usize, key:Value }
 
 #[derive(Clone, Copy)]
-enum Entry { Write { at: Address, value: Value }, Closers(Ghost<Seq<usize>>) }
+enum Entry { Write { at: Address, value: Value }, Closers(Ghost<Seq<usize>>), CloseError(Value) }
 
 // A snapshot and its source Store share the close stack. Raw table
 // reads skip its entries, and only TBC/CLOSE may change the stack.
@@ -187,7 +187,7 @@ proof fn last_write(log:Seq<Entry>, entry:Entry, addr:Address)
     assert(log.push(entry).drop_last() =~= log);
 }
 
-spec fn supported_key(v:Value) -> bool { v is Int || v is Text }
+spec fn supported_key(v:Value) -> bool { v is Int || v is Text || v is Table }
 
 spec fn valid(l:&Layout, cells:Seq<Value>, action:Action) -> bool {
     match action {

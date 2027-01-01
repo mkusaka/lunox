@@ -23,11 +23,7 @@ impl Generator<'_> {
             final(self).proto.flags==old(self).proto.flags,
             final(self).proto.max_stack==old(self).proto.max_stack,
             final(self).proto.num_params==old(self).proto.num_params,
-            final(self).locals@.len()==old(self).locals@.len(),
-            forall |i:int| 0<=i<old(self).locals@.len() ==> {
-                &&& (#[trigger] final(self).locals@[i]).1==old(self).locals@[i].1
-                &&& old(self).locals@[i].1<top ==> final(self).locals@[i]==old(self).locals@[i]
-            },
+            statement::local_names_kept(old(self).locals@,final(self).locals@,top),
     ))]
     pub(crate) fn end_locals_encoded(&mut self, top: usize, bytes: impl Fn(String) -> Vec<u8>) {
         let mut remaining = self.locals.len();
@@ -87,7 +83,12 @@ impl Generator<'_> {
             }
         }
         #[cfg(verus_keep_ghost)]
-        proof! { statement::renamed_fields(old(self)@,self@,self.locals@); }
+        proof! {
+            statement::renamed_fields(old(self)@,self@,self.locals@);
+            assert(statement::local_names_kept(old(self).locals@,self.locals@,top)) by {
+                reveal(statement::local_names_kept);
+            }
+        }
     }
 
     #[cfg_attr(verus_keep_ghost, verus_spec(

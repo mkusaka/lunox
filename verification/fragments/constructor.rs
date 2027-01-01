@@ -43,7 +43,9 @@ pub(super) closed spec fn fresh(l:&Layout,cells:Seq<Value>,log:Seq<Entry>,id:usi
     &&& prior(cells,id) && prior(l.constants@,id) && prior(l.args@,id)
     &&& unused(log,id)
     &&& forall |i:int| 0 <= i < log.len() ==> match #[trigger] log[i] {
-        Entry::Write { at, value } => !(at.key is Table) && (value is Table ==> value->Table_0 < id),
+        Entry::Write { at, value } => (at.key is Table ==> at.key->Table_0 < id)
+            && (value is Table ==> value->Table_0 < id),
+        Entry::CloseError(v) => v is Table ==> v->Table_0 < id,
         Entry::Closers(_) => true,
     }
 }

@@ -104,7 +104,11 @@ pub(crate) fn store_field(
         #[cfg(verus_keep_ghost)]
         proof_decl! { let ghost constant = literal; }
         #[cfg(verus_keep_ghost)]
-        proof! { literal_constant(*value, constant); }
+        proof! {
+            if table_lowering::fixed_table(*value) { folding::constructor_does_not_fold(*value); }
+            assert(!table_lowering::fixed_table(*value));
+            literal_constant(*value, constant);
+        }
         let k = g.constant(literal);
         #[cfg(verus_keep_ghost)]
         proof_decl! { let ghost pooled = g@; }
@@ -729,6 +733,7 @@ fn assign_local(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Result<bool>
         #[cfg(verus_keep_ghost)]
         proof! {
             folded_load(start, start, g@, *expr, literal, dest as int);
+            folded_local_store(start,g@,*expr,dest as int);
             lowered(start, g@, *expr, dest as int);
         }
         return Ok(true);
@@ -915,7 +920,7 @@ fn assign_places(
             && close_declaration(old(g)@, final(g)@, names@, exprs@, close.unwrap() as int)
             && scoped(old(g)@, final(g)@, names@) && entered(old(g)@, final(g)@) && housed(old(g)@, final(g)@)
             && final(g)@.exits == old(g)@.exits
-            && performs(old(g)@, final(g)@, close_init(names@, exprs@, old(g)@.scope, close.unwrap())),
+            && steps(old(g)@, final(g)@, close_init(names@, exprs@, old(g)@.scope, close.unwrap())),
 ))]
 pub(crate) fn local_declaration(
     g: &mut Generator<'_>,
@@ -961,7 +966,7 @@ pub(crate) fn local_declaration(
         proof_decl! { let ghost bound = g@; }
         g.emit(Op::Tbc, base + index, 0, 0)?;
         #[cfg(verus_keep_ghost)]
-        proof! { declared_close(start,bound,g@,names@,exprs@,index as int); }
+        proof! { declared_close(start,bound,g@,names@,exprs@,index); }
     }
     Ok(())
 }
@@ -1114,18 +1119,20 @@ pub(crate) fn statement(g: &mut Generator<'_>, stmt: &Stmt) -> Result<()> {
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires sane(old(g)@),
     ensures out.is_ok() ==> entered(old(g)@, final(g)@) && housed(old(g)@, final(g)@)
-        && runs(old(g)@, Gen { top: old(g)@.top, ..final(g)@ }, block_meaning(*body, old(g)@.scope))
+        && runs(old(g)@, Gen { top: old(g)@.top, ..final(g)@ }, body_meaning(*body, old(g)@.scope))
+        && out.unwrap() == declares_closer(body@, body@.len() as int)
         && (empty_block(*body) ==> final(g)@ == old(g)@)
         && (!declares_label(body@) ==>
             steps(old(g)@, final(g)@, upto(body@, old(g)@.scope, body@.len() as int))),
     decreases body, 1int,
 ))]
-pub(crate) fn statements(g: &mut Generator<'_>, body: &Block, repeat: bool) -> Result<()> {
+pub(crate) fn statements(g: &mut Generator<'_>, body: &Block, repeat: bool) -> Result<bool> {
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost first = g@; }
     let declared = g.declare_labels(body, repeat)?;
     let start = g.position();
     let outer_line = g.current_line();
+    let mut close_local = false;
     let mut previous_nil = false;
     let mut i = 0;
     #[cfg(verus_keep_ghost)]
@@ -1139,6 +1146,7 @@ pub(crate) fn statements(g: &mut Generator<'_>, body: &Block, repeat: bool) -> R
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant i <= body.len(), sane(first), entered(first, g@), housed(first, g@),
             steps(first, g@, upto(body@, first.scope, i as int)),
+            close_local == declares_closer(body@, i as int),
             i == 0 ==> g@ == first && !previous_nil,
             previous_nil ==> i>0 && !(body@[i as int-1] is Label)
                 && open_nil(first, m, g@, before, last, upto(body@, first.scope, i as int)),
@@ -1180,6 +1188,7 @@ pub(crate) fn statements(g: &mut Generator<'_>, body: &Block, repeat: bool) -> R
             }
         }
         previous_nil = current_nil;
+        close_local |= matches!(body[i], Stmt::CloseLocal(..));
         i += 1;
     }
     g.end_statement_lines(outer_line);
@@ -1195,7 +1204,7 @@ pub(crate) fn statements(g: &mut Generator<'_>, body: &Block, repeat: bool) -> R
         #[cfg(verus_keep_ghost)]
         proof! { relabelled(first, ran, g@, *body); }
     }
-    Ok(())
+    Ok(close_local)
 }
 
 // A block. Its locals leave scope again and captured slots are closed.
@@ -1214,10 +1223,10 @@ pub(crate) fn scope(g: &mut Generator<'_>, body: &Block) -> Result<()> {
     let locals = g.locals.len();
     let top = g.top;
     let previous = g.inside_closing_scope;
-    statements(g, body, false)?;
+    let direct_close = statements(g, body, false)?;
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost inner = g@; }
-    if g.top > top && (g.inside_closing_scope || g.captures_since(first_child)) {
+    if g.top > top && (direct_close || g.inside_closing_scope || g.captures_since(first_child)) {
         let line = g.enter_last_line();
         let closed = g.emit(Op::Close, top, 0, 0);
         g.leave_line(line);
@@ -1229,10 +1238,13 @@ pub(crate) fn scope(g: &mut Generator<'_>, body: &Block) -> Result<()> {
     g.end_locals(top);
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost named = g.locals@; }
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(local_names_kept(closed.scope.locals,named,top)); }
     g.locals.truncate(locals);
     g.top = top;
     #[cfg(verus_keep_ghost)]
     proof! {
+        reveal(local_names_kept);
         assert forall |i: int| 0 <= i < start.scope.locals.len() implies
             #[trigger] g@.scope.locals[i] == start.scope.locals[i] by {
             assert(start.scope.locals[i].1 < start.top);
@@ -1497,19 +1509,13 @@ pub(crate) fn repeat_loop(g: &mut Generator<'_>, body: &Block, until: &Expr) -> 
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost named = g.locals@; }
     #[cfg(verus_keep_ghost)]
-    proof! {
-        assert(named.len() == closed.scope.locals.len());
-        assert forall |i: int| 0 <= i < named.len() implies
-            #[trigger] named[i].1 == closed.scope.locals[i].1 by {}
-        assert forall |i: int| 0 <= i < named.len() && closed.scope.locals[i].1 < base implies
-            #[trigger] named[i] == closed.scope.locals[i] by { assert(named[i].1 == closed.scope.locals[i].1); }
-    }
+    proof! { assert(local_names_kept(closed.scope.locals,named,base)); }
     g.locals.truncate(locals);
     g.top = base;
     g.inside_closing_scope = previous;
     #[cfg(verus_keep_ghost)]
     proof! {
-        same_prefix(start.scope.locals, closed.scope.locals, named, base as int);
+        same_prefix(start.scope.locals, closed.scope.locals, named, base);
         assert(g@.scope.locals =~= start.scope.locals);
         assert(g@ == outside(start, closed));
     }
@@ -1576,12 +1582,7 @@ pub(crate) fn numeric_loop(
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost named = g.locals@; }
     #[cfg(verus_keep_ghost)]
-    proof! {
-        assert forall |i: int| 0 <= i < named.len() implies {
-            &&& #[trigger] named[i].1 == ended.scope.locals[i].1
-            &&& ended.scope.locals[i].1 < base ==> named[i] == ended.scope.locals[i]
-        } by { assert(named[i].1 == g.locals@[i].1); }
-    }
+    proof! { assert(local_names_kept(ended.scope.locals,named,base)); }
     g.locals.pop();
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost words = g@; }
@@ -1625,7 +1626,7 @@ pub(crate) fn numeric_loop(
     #[cfg(verus_keep_ghost)]
     proof! {
         assert(g@.exits =~= start.exits);
-        same_prefix(start.scope.locals, ended.scope.locals, named, base as int);
+        same_prefix(start.scope.locals, ended.scope.locals, named, base);
         assert(g@.scope.locals =~= start.scope.locals);
         assert(g@.scope == start.scope);
     }
@@ -1790,12 +1791,14 @@ pub(crate) fn generic_loop(
     g.end_locals(base);
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost named = g.locals@; }
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(local_names_kept(ended.scope.locals,named,base)); }
     g.locals.truncate(locals);
     g.top = base;
     #[cfg(verus_keep_ghost)]
     proof! {
         assert(g@.exits =~= start.exits);
-        same_prefix(start.scope.locals, ended.scope.locals, named, base as int);
+        same_prefix(start.scope.locals, ended.scope.locals, named, base);
         assert(g@.scope.locals =~= start.scope.locals);
         assert(g@ == outside(start, ended));
         assert(words.exits.take(outer as int) =~= start.exits);
