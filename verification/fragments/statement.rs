@@ -1657,23 +1657,31 @@ pub(crate) closed spec fn rounds(body: Block, g: Scope, x: Ctx) -> spec_fn(Store
     |t: Store| block_run(body, g, x, t)
 }
 
-// A call statement that the world answers: the callee, then the arguments
-// left to right, then one request for no results. Open argument lists, method
-// calls, callees of the fixed-call model and unanswered calls have no meaning.
-pub(crate) closed spec fn called(e: Expr, g: Scope, x: Ctx, s: Store) -> Option<Store> {
+// The values a call with fixed arguments puts in its window: the callee and
+// the arguments, or the method, the receiver and the arguments.
+pub(crate) closed spec fn window(e: Expr, g: Scope, x: Ctx, s: Store) -> Option<Seq<Value>> {
     match e {
         Expr::Call(func, args, _) => if tail_open(args@) { None } else {
-            match evals(seq![*func] + args@, g, x, s) {
-                Some((vs, t)) => if super::super::calls::external(&x.l, vs[0]) {
-                    match ask(Request::Call(0), vs, Heap { outside: t.outside, log: t.log, id: t.id }) {
-                        Some((_, h)) => Some(Store { locals: t.locals, outside: h.outside, log: h.log, id: h.id }),
-                        None => None,
-                    }
-                } else { None },
+            match evals(seq![*func] + args@, g, x, s) { Some((vs, _)) => Some(vs), None => None }
+        },
+        Expr::Method(obj, key, args, _) => if tail_open(args@) { None }
+            else { method_values(*obj, key@, args@, g, x, s) },
+        _ => None,
+    }
+}
+
+// A call statement that the world answers: one request for no results, after
+// the window. Open argument lists, callees of the fixed-call model and
+// unanswered calls have no meaning.
+pub(crate) closed spec fn called(e: Expr, g: Scope, x: Ctx, s: Store) -> Option<Store> {
+    match window(e, g, x, s) {
+        Some(vs) => if super::super::calls::external(&x.l, vs[0]) {
+            match ask(Request::Call(0), vs, Heap { outside: s.outside, log: s.log, id: s.id }) {
+                Some((_, h)) => Some(Store { locals: s.locals, outside: h.outside, log: h.log, id: h.id }),
                 None => None,
             }
-        },
-        _ => None,
+        } else { None },
+        None => None,
     }
 }
 
@@ -2007,17 +2015,30 @@ proof fn call_step(a: Gen, b: Gen, st: Stmt, expr: Expr)
         plain(a, b, x, code, c, to);
         let s = store(a, x, c);
         assert(act(x, s) == stmt_step(st, a.scope, x, s));
-        let args = expr->Call_1@;
-        let es = seq![*expr->Call_0] + args;
         let base = a.top as int;
         let (m, argc) = choose|m: Gen, argc: int| #[trigger] operands(a, m, expr, base, argc) && grows(a, m)
             && appended_word(m, b, 68, base, argc, 1, false);
-        assert(computed(a, m, es, base));
         earlier(a.code.len() as int, m, b, x, code, c);
         assert(store(m, x, c) == s);
-        evals_pure(es, a.scope, x, s);
-        let vs = evals(es, a.scope, x, s).unwrap().0;
+        let vs = window(expr, a.scope, x, s).unwrap();
+        assert(argc == vs.len() && vs.len() > 0) by {
+            match expr {
+                Expr::Call(func, args, _) => { evals_pure(seq![*func] + args@, a.scope, x, s); },
+                Expr::Method(obj, key, args, _) => {
+                    pure(*obj, a.scope, x, s);
+                    evals_pure(args@, a.scope, x, s);
+                },
+                _ => {},
+            }
+        }
         let d = choose|d: Snapshot| #[trigger] holds(x, code, c, d, vs, base, m.code.len() as int);
+        assert(holds(x, code, c, d, vs, base, m.code.len() as int)) by {
+            match expr {
+                Expr::Call(func, args, _) => { assert(computed(a, m, seq![*func] + args@, base)); },
+                Expr::Method(obj, key, args, _) => { assert(selected(a, m, *obj, key@, args@, base)); },
+                _ => {},
+            }
+        }
         assert(code[d.3] == b.code[d.3]);
         let w = code[d.3];
         let n = x.l.regs.len() as int;
