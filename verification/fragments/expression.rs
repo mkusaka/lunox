@@ -4365,3 +4365,6 @@ pub(crate) use kernels::*;
 
 #[path = "statement.rs"]
 mod statement;
+
+#[path = "exit_rewrite.rs"]
+mod exit_rewrite;

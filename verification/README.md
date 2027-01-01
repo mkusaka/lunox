@@ -2557,7 +2557,10 @@ table is outside the model.
 TAILCALL at the terminal word. `Returned` propagates through statement
 lists, blocks, branches and all four loop forms. The model works in
 logical register coordinates and stops before return cleanup; it neither
-verifies frame reuse nor executes pending close handlers.
+verifies frame reuse nor executes pending close handlers. The
+`specialize_preserves` harness runs the shared return specializer and
+preserves that trace, including the closed prefix, dynamic top and
+logical exit results. Ineligible prototypes are unchanged.
 
 `generic_loop` proves the generic-for header, body and footer through
 `generic_parts`. TFORPREP moves the control past the closing slot;
