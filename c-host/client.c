@@ -1603,17 +1603,31 @@ retry_request:
                 }
                 accepted=cell!=NULL;
             } else if (status == LX_PARSER_FINISH) {
-                unsigned char instructions;
-                if (!transfer(L->fd,&instructions,1,0) || !instructions ||
-                    instructions>INITIAL_LINEINFO_BYTES) abort();
-                PrototypeAddress *main=reader && reader->pending ? reader->pending->prototype : NULL;
-                if (!main || !main->code.data || !main->lineinfo.data || !main->upvalues.data)
-                    abort();
-                Capacity *block=value==1 ? &main->code :
-                                value==2 ? &main->lineinfo : &main->upvalues;
-                size_t bytes=value==1 ? sizeof(uint32_t)*instructions :
-                             value==2 ? instructions : MAIN_UPVALUE_BYTES;
-                accepted=resize_parser_vector(L,block,bytes);
+                unsigned char request[2];
+                if (!transfer(L->fd,request,sizeof(request),0) || request[0]<1 || request[0]>3 ||
+                    !request[1] || request[1]>INITIAL_LINEINFO_BYTES) abort();
+                PrototypeAddress *main;
+                if (value==1) {
+                    main=reader && reader->pending ? reader->pending->prototype : NULL;
+                } else {
+                    Identity *node=*identity_slot(L,value);
+                    if (!node || node->id>=0) abort();
+                    main=((FunctionAddress *)node)->prototype;
+                }
+                /* A guest reader may have installed a custom allocator after
+                 * its parser was created without materialized vectors. */
+                if (!main) {
+                    if (value==1) abort();
+                    accepted=1;
+                } else {
+                    if (!main->code.data || !main->lineinfo.data || !main->upvalues.data)
+                        abort();
+                    Capacity *block=request[0]==1 ? &main->code :
+                                    request[0]==2 ? &main->lineinfo : &main->upvalues;
+                    size_t bytes=request[0]==1 ? sizeof(uint32_t)*request[1] :
+                                 request[0]==2 ? request[1] : MAIN_UPVALUE_BYTES;
+                    accepted=resize_parser_vector(L,block,bytes);
+                }
             } else if (status == LX_PARSER_CACHE) {
                 if (n) abort();
                 accepted=register_table_header(L,value,0)!=NULL;

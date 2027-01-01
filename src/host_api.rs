@@ -1327,17 +1327,33 @@ impl Lua {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn host_finish_short_parser(&mut self, instructions: usize) -> Result<()> {
-        // Larger vectors require modeling their growth during parsing first.
-        if !(1..=4).contains(&instructions) {
+    pub(super) fn host_finish_parser(
+        &mut self,
+        closure: Option<usize>,
+        instructions: usize,
+    ) -> Result<()> {
+        let peer = self.peer.as_ref().ok_or("no host")?;
+        if !peer.custom_allocator {
             return Ok(());
         }
-        let payload = [instructions as u8];
+        // Larger vectors require modeling their growth during parsing first.
+        if !(1..=4).contains(&instructions) {
+            return closure.map_or(Ok(()), |id| self.host_parser_upvalues(id, true));
+        }
+        let wire = if let Some(id) = closure {
+            *peer
+                .identities
+                .get(&super::gc::Object::Function(id))
+                .ok_or("missing parser closure")?
+        } else {
+            1 // An unpublished C load uses the active reader's prototype.
+        };
         // Lua closes code, line information and then the _ENV descriptors.
         for vector in 1..=3 {
-            if !Self::host_reserve(Reply::ParserFinish, vector, &payload)? {
+            let payload = [vector, instructions as u8];
+            if !Self::host_reserve(Reply::ParserFinish, wire, &payload)? {
                 self.host_parser_retry()?;
-                if !Self::host_reserve(Reply::ParserFinish, vector, &payload)? {
+                if !Self::host_reserve(Reply::ParserFinish, wire, &payload)? {
                     return self.host_quota_error();
                 }
             }

@@ -138,22 +138,21 @@ Two differences remain, and the script normalizes only those.
   buffers, both outcomes of a retry, and heap balance. For C and guest
   readers it checks reclamation before retrying the 48-byte anchor growth.
   The main prototype reserves a 64-byte descriptor vector for `_ENV`.
-  On C text loads whose main code fits in the initial vectors, closing the
+  On C and guest text loads whose main code fits in the initial vectors, closing the
   parser resizes code and line info to the lowered instruction count and
   shrinks the descriptor vector to 16 bytes. The final vector fixture
-  verifies immediate success, reclaiming userdata before a successful retry,
-  permanent refusal and heap balance. Under a custom allocator, C and
+  verifies immediate success, reclamation of userdata before retry, permanent
+  refusal and heap balance. Guest coverage includes a contiguous source
+  and a reader that drops the userdata at EOF. Under a custom allocator, C and
   guest text and binary loads reserve each 40-byte closed upvalue cell
   after parsing. The allocator matrix refuses the sole source cell or
   the second binary cell. It compares recovery, permanent refusal, and
   reclamation of the first binary cell on a later sweep. The same matrix
   joins the loaded closure's cell to a surviving closure, collects the
   donor, and checks that the shared cell remains allocated until its last
-  owner disappears. The no-refusal C source reader row matches all 24
-  requests. Guest text loads also shrink the descriptor vector after
-  EOF. Their late refusal checks request sizes, retry count, status,
-  stack values and finalizers. The next unmatched request on successful
-  guest source loads is the code resize after EOF.
+  owner disappears. The successful short source reader rows compare 24
+  requests through `lua_load` and 31 through guest `load`. The guest
+  comparison also checks the full trace when each request is refused.'
 * `lua_gettop` in a C call hook on a Lua function counts its registers in
   Lua, including stale values. In the `api-hook` row these are the
   global `string` table and the string type's metatable, left on the

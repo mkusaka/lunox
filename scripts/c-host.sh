@@ -46,6 +46,8 @@ for name in compare extra threads streams loader_matrix boundaries; do
         reader_retry='^(api-reader (source|binary) #([89]|10)|load-reader (source|binary) #(9|1[01])):'
         for exe in reference candidate; do
             grep -E "$reader_prefix" "$out/alloc-callbacks.$exe" >"$out/alloc-prefix.$exe"
+            grep '^load-reader source #' "$out/alloc-callbacks.$exe" >"$out/guest-source.$exe"
+            test "$(wc -l <"$out/guest-source.$exe")" = 32
             test "$(wc -l <"$out/alloc-prefix.$exe")" = 72
             grep -E "$reader_retry" "$out/alloc-callbacks.$exe" |
                 sed -E 's/ requests=[0-9]+//' >"$out/alloc-retries.$exe"
@@ -57,6 +59,7 @@ for name in compare extra threads streams loader_matrix boundaries; do
             test "$(wc -l <"$out/alloc-upvalues.$exe")" = 2
         done
         diff -u "$out/alloc-prefix.reference" "$out/alloc-prefix.candidate"
+        diff -u "$out/guest-source.reference" "$out/guest-source.candidate"
         diff -u "$out/alloc-retries.reference" "$out/alloc-retries.candidate"
         diff -u "$out/alloc-upvalues.reference" "$out/alloc-upvalues.candidate"
         diff -u "$out/alloc-outcomes.reference" "$out/alloc-outcomes.candidate"
@@ -75,9 +78,11 @@ for name in compare extra threads streams loader_matrix boundaries; do
         for exe in reference candidate; do
             timeout 15 "$out/$exe" guest-retry-gc >"$out/guest-retry-gc.$exe"
             timeout 15 "$out/$exe" parser-cells >"$out/parser-cells.$exe"
+            timeout 15 "$out/$exe" guest-finish-vectors >"$out/guest-finish-vectors.$exe"
         done
         diff -u "$out/guest-retry-gc.reference" "$out/guest-retry-gc.candidate"
         diff -u "$out/parser-cells.reference" "$out/parser-cells.candidate"
+        diff -u "$out/guest-finish-vectors.reference" "$out/guest-finish-vectors.candidate"
         tail -n 1 "$out/$name.actual"
     else
         cat "$out/$name.actual"

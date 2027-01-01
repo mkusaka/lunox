@@ -2809,15 +2809,16 @@ impl Lua {
                             }
                         };
                     #[cfg(all(feature = "c-host", target_os = "linux"))]
-                    if let Some(id) = closure.id {
+                    if closure.id.is_some() || (allow_fixed && materialized_cache) {
                         let saved = self.debug_state.failed.as_ref().map_or(0, Vec::len);
-                        if let Err(error) = self.host_parser_upvalues(id, true) {
+                        if let Err(error) =
+                            self.host_finish_parser(closure.id, function.proto.code.len())
+                        {
+                            if allow_fixed {
+                                return Err(error);
+                            }
                             return self.reader_error(error, saved);
                         }
-                    }
-                    #[cfg(all(feature = "c-host", target_os = "linux"))]
-                    if allow_fixed && materialized_cache {
-                        self.host_finish_short_parser(function.proto.code.len())?;
                     }
                     #[cfg(all(feature = "c-host", target_os = "linux"))]
                     {
