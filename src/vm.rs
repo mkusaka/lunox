@@ -2481,11 +2481,28 @@ impl Lua {
             }
             if matches!(event, CloseChild) {
                 #[cfg(all(feature = "c-host", target_os = "linux"))]
-                if let Some((id, _)) = anchor
-                    && let Some(cache) = children.pop()
-                {
-                    self.set(id, Key::Table(cache), Value::Nil);
+                if let Some((id, _)) = anchor {
+                    if _c_load {
+                        match refill(self, level - depth, event) {
+                            Ok(ControlFlow::Continue(_)) => {}
+                            Ok(ControlFlow::Break(values)) => {
+                                failure = Some(Ok(values));
+                                return false;
+                            }
+                            Err(error) => {
+                                failure = Some(Err(error));
+                                return false;
+                            }
+                        }
+                    }
+                    if let Some(cache) = children.pop() {
+                        self.set(id, Key::Table(cache), Value::Nil);
+                    }
                 }
+                return true;
+            }
+            #[cfg(all(feature = "c-host", target_os = "linux"))]
+            if _c_load && anchor.is_none() && matches!(event, ChildPrototype) {
                 return true;
             }
             #[cfg(all(feature = "c-host", target_os = "linux"))]

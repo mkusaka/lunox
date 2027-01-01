@@ -1336,12 +1336,14 @@ impl Lua {
         instructions: usize,
     ) -> Result<()> {
         let peer = self.peer.as_ref().ok_or("no host")?;
-        if !peer.custom_allocator {
-            return Ok(());
-        }
-        // Larger vectors require modeling their growth during parsing first.
-        if !(1..=4).contains(&instructions) {
-            return closure.map_or(Ok(()), |id| self.host_parser_upvalues(id, true));
+        let small = (1..=4).contains(&instructions);
+        if let Some(id) = closure {
+            if !peer.custom_allocator {
+                return Ok(());
+            }
+            if !small {
+                return self.host_parser_upvalues(id, true);
+            }
         }
         let wire = if let Some(id) = closure {
             *peer
@@ -1351,9 +1353,16 @@ impl Lua {
         } else {
             1 // An unpublished C load uses the active reader's prototype.
         };
-        // Lua closes code, line information and then the _ENV descriptors.
-        for vector in 1..=3 {
-            let payload = [vector, instructions as u8];
+        // The pointer vector is between line info and _ENV descriptors.
+        let vectors: &[u8] = if closure.is_some() {
+            &[1, 2, 3]
+        } else if small && peer.custom_allocator {
+            &[1, 2, 4, 3]
+        } else {
+            &[4]
+        };
+        for &vector in vectors {
+            let payload = [vector, if small { instructions as u8 } else { 1 }];
             if !Self::host_reserve(Reply::ParserFinish, wire, &payload)? {
                 self.host_parser_retry()?;
                 if !Self::host_reserve(Reply::ParserFinish, wire, &payload)? {
@@ -2156,10 +2165,12 @@ impl Lua {
         parser_levels: usize,
         event: crate::lexer::ParseEvent,
     ) -> Result<LoadPiece> {
-        let child = matches!(event, crate::lexer::ParseEvent::ChildPrototype);
-        if child && self.peer.as_ref().is_none_or(|peer| !peer.custom_allocator) {
-            return Ok(ControlFlow::Continue(Rc::default()));
-        }
+        let event = match event {
+            crate::lexer::ParseEvent::Refill => 0,
+            crate::lexer::ParseEvent::ChildPrototype => 1,
+            crate::lexer::ParseEvent::CloseChild => 2,
+            crate::lexer::ParseEvent::GrowLexer(_) => unreachable!(),
+        };
         let mut response = FileReply {
             #[cfg(target_os = "linux")]
             marker: false,
@@ -2169,14 +2180,14 @@ impl Lua {
         self.roots.update_host_stack(s);
         self.sync_dispatches += parser_levels;
         self.depth += parser_levels / 2;
-        let outcome = send(Reply::ReadText, i64::from(child), &[])
+        let outcome = send(Reply::ReadText, event, &[])
             .and_then(|()| self.host_run(s, vec![], Some(&mut response)));
         self.depth -= parser_levels / 2;
         self.sync_dispatches -= parser_levels;
         self.roots.update_host_stack(s);
         let closing = outcome?;
         let result = match response.received {
-            Some((0, 0, data)) if !child || data.is_empty() => {
+            Some((0, 0, data)) if event == 0 || data.is_empty() => {
                 return Ok(ControlFlow::Continue(Rc::new(data)));
             }
             #[cfg(target_os = "linux")]
