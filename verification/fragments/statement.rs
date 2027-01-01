@@ -43,6 +43,13 @@ pub(crate) closed spec fn ended(g: Gen, x: Ctx, code: Seq<u32>, c: Snapshot, d: 
     reaches(x.l, code, c, d) && d.3 == g.code.len() && d.0.len() == c.0.len() && store(g, x, d) == t
 }
 
+pub(super) proof fn ended_here(g:Gen,x:Ctx,code:Seq<u32>,c:Snapshot)
+    requires c.3==g.code.len(),
+    ensures ended(g,x,code,c,c,store(g,x,c)),
+{
+    stay(x.l,code,c);
+}
+
 pub(super) proof fn ended_at(g: Gen, x: Ctx, code: Seq<u32>, c: Snapshot, d: Snapshot, t: Store)
     requires ended(g,x,code,c,d,t),
     ensures reaches(x.l,code,c,d), d.3==g.code.len(), d.0.len()==c.0.len(), store(g,x,d)==t,
@@ -2809,7 +2816,7 @@ pub(crate) closed spec fn body_meaning(b: Block, g: Scope) -> Blocks {
 }
 
 // A normal exit closes the live suffix before dropping its local slots.
-closed spec fn leave_store(level: usize, t: Store) -> Run {
+pub(super) closed spec fn leave_store(level: usize, t: Store) -> Run {
     match drain_scope(level, t.locals, store_heap(t), None) {
         Some((error, h)) => Some((if error.is_none() { Outcome::Normal } else { Outcome::Raised(error.unwrap()) },
             Store { locals: clip(t, level as int).locals, outside: h.outside, log: h.log, id: h.id })),
@@ -2881,7 +2888,8 @@ pub(super) closed spec fn leave_jump(level:int,s:Store) -> Run {
 }
 
 pub(super) proof fn leave_jump_view(level:usize,s:Store)
-    ensures leave_jump(level as int,s)==if level>s.locals.len() { None }
+    ensures level<s.locals.len() ==> leave_jump(level as int,s)==leave_store(level,s),
+        leave_jump(level as int,s)==if level>s.locals.len() { None }
         else if level==s.locals.len() { Some((Outcome::Normal,s)) }
         else { match drain_scope(level,s.locals,store_heap(s),None) {
             Some((error,h)) => Some((if error.is_none() {Outcome::Normal} else {Outcome::Raised(error.unwrap())},
@@ -4626,11 +4634,11 @@ pub(crate) closed spec fn scope_boundary(a: Gen, inner: Gen, b: Gen, first: usiz
 // `released` is the Closing premise for detachment, not a condition on
 // which locals may be captured. `held` names the cells the closures hold,
 // not the registers that used to name them.
-closed spec fn held_cells<R: crate::aliasing::Detach>(r: R, held: Seq<int>) -> Seq<(int,int)> {
+pub(super) closed spec fn held_cells<R: crate::aliasing::Detach>(r: R, held: Seq<int>) -> Seq<(int,int)> {
     held.map_values(|id: int| (id,r.heap()[id]))
 }
 
-proof fn scope_projection<R: crate::aliasing::Detach>(a: Gen, inner: Gen, b: Gen, x: Ctx, code: Seq<u32>,
+pub(super) proof fn scope_projection<R: crate::aliasing::Detach>(a: Gen, inner: Gen, b: Gen, x: Ctx, code: Seq<u32>,
     c: Snapshot, d: Snapshot, t: Store, to: int, before: R, detached: R, held: Seq<int>) -> (f: Snapshot)
     requires ended(inner,x,code,c,d,t), b.top == a.top <= inner.top <= x.l.regs.len() <= c.0.len(),
         a.code.len() <= inner.code.len(), b.code.len() == inner.code.len()+1,
@@ -4641,6 +4649,8 @@ proof fn scope_projection<R: crate::aliasing::Detach>(a: Gen, inner: Gen, b: Gen
     ensures ({
         let (out,s) = leave_store(a.top as usize,t).unwrap();
         &&& arrived(a,b,x,code,c,f,out,s,to)
+        &&& reaches(x.l,code,c,f) && f.0.len()==c.0.len()
+        &&& f.3==if out is Raised {-1int} else {b.code.len() as int}
         &&& (f.0.take(a.top),heap(x.l,f),held_cells(detached,held)) == (s.locals,store_heap(s),held_cells(before,held))
         &&& forall |i: int| a.top <= i < detached.ids().len() ==> !before.heap().dom().contains(#[trigger] detached.ids()[i])
     }),

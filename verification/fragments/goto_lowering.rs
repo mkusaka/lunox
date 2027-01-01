@@ -422,6 +422,21 @@ closed spec fn goto_after_close(name:Seq<char>,level:usize,s:Store) -> Option<(O
     }
 }
 
+proof fn goto_close_word(a:Gen,b:Gen,level:usize,pc:int,target:int,
+    sites:Seq<usize>,original:Seq<u32>,code:Seq<u32>)
+    requires level<a.top, goto_words(a,b,level as int,pc), prefix(b.code,original),
+        patched_label(original,code,sites,target),
+        forall |i:int| 0<=i<sites.len() ==> tag(#[trigger] original[sites[i] as int])==56,
+    ensures 0<=pc-1<code.len(), word(code[pc-1],54,level as int,0,0,false),
+{
+    assert(original[pc-1]==b.code[pc-1]);
+    if sites.contains((pc-1) as usize) {
+        let i=choose |i:int| 0<=i<sites.len() && sites[i]==(pc-1) as usize;
+        assert(tag(original[sites[i] as int])==56);
+    }
+    assert(code[pc-1]==original[pc-1]);
+}
+
 #[verifier::spinoff_prover]
 proof fn reached_goto_close(a:Gen,b:Gen,name:Seq<char>,level:usize,pc:int,target:int,
     sites:Seq<usize>,original:Seq<u32>,code:Seq<u32>,x:Ctx,c:Snapshot) -> (d:Snapshot)
@@ -440,12 +455,7 @@ proof fn reached_goto_close(a:Gen,b:Gen,name:Seq<char>,level:usize,pc:int,target
     let (out,post)=goto_after_close(name,level,s).unwrap();
     super::statement::leave_jump_view(level,s);
     let at=if level<a.top {
-        assert(original[pc-1]==b.code[pc-1]);
-        if sites.contains((pc-1) as usize) {
-            let i=choose |i:int| 0<=i<sites.len() && sites[i]==(pc-1) as usize;
-            assert(tag(original[sites[i] as int])==56);
-        }
-        assert(code[pc-1]==original[pc-1]);
+        goto_close_word(a,b,level,pc,target,sites,original,code);
         let reply=drain_scope(level,s.locals,store_heap(s),None).unwrap();
         let regs=c.0.take(x.l.regs.len() as int);
         assert(regs.take(a.top) =~= s.locals);
@@ -463,6 +473,44 @@ proof fn reached_goto_close(a:Gen,b:Gen,name:Seq<char>,level:usize,pc:int,target
         let d=(at.0,at.1,at.2,target);
         join(x.l,code,c,at,d);
         d
+    }
+}
+
+// A nonlocal goto uses the very same CLOSE projection as a lexical exit.
+// The following JMP only changes PC; it cannot reattach the held cells.
+#[verifier::spinoff_prover]
+proof fn goto_leaves_scope<R:crate::aliasing::Detach>(a:Gen,b:Gen,name:Seq<char>,level:usize,pc:int,target:int,
+    sites:Seq<usize>,original:Seq<u32>,code:Seq<u32>,x:Ctx,c:Snapshot,before:R,detached:R,held:Seq<int>) -> (d:Snapshot)
+    requires level<a.top, goto_words(a,b,level as int,pc), prefix(b.code,original),
+        patched_label(original,code,sites,target), 0<=target<code.len(), sites.contains(pc as usize),
+        forall |i:int| 0<=i<sites.len() ==> tag(#[trigger] original[sites[i] as int])==56,
+        c.3==a.code.len(), a.top<=x.l.regs.len()<=c.0.len(), goto_after_close(name,level,store(a,x,c)).is_some(),
+        before.ids().len()==x.l.regs.len(), crate::aliasing::released(before,detached,level as int,before.ids().len() as int),
+        forall |i:int| 0<=i<held.len() ==> before.heap().dom().contains(#[trigger] held[i]),
+    ensures ({
+        let (o,s)=goto_after_close(name,level,store(a,x,c)).unwrap();
+        &&& reaches(x.l,code,c,d) && d.3==if o is Raised {-1int} else {target}
+        &&& (d.0.take(level as int),heap(x.l,d),super::statement::held_cells(detached,held))
+            ==(s.locals,store_heap(s),super::statement::held_cells(before,held))
+        &&& forall |i:int| level<=i<detached.ids().len() ==> !before.heap().dom().contains(#[trigger] detached.ids()[i])
+    }),
+{
+    use super::statement::{ended_here, leave_store, scope_projection};
+    goto_close_word(a,b,level,pc,target,sites,original,code);
+    let entry=Gen{top:level as int,..a};
+    let after_close=Gen{code:b.code.take(pc),..entry};
+    let live=store(a,x,c);
+    ended_here(a,x,code,c);
+    super::statement::leave_jump_view(level,live);
+    let (o,s)=leave_store(level,live).unwrap();
+    let d=scope_projection(entry,a,after_close,x,code,c,c,live,target,before,detached,held);
+    assert(goto_after_close(name,level,live)==Some((if o is Normal {Outcome::Goto(name,s)} else {o},s)));
+    if o is Raised { d } else {
+        assert(d.3==pc);
+        transfer_after_closing(original,code,sites,pc,target,x.l,d);
+        let f=(d.0,d.1,d.2,target);
+        join(x.l,code,c,d,f);
+        f
     }
 }
 
