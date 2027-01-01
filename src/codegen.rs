@@ -4,6 +4,7 @@ use crate::chunk::{Constant, MAX_SHORT_STRING, Proto, Upvalue};
 use crate::compiler::{Block, Expr, FunctionLines, Stmt};
 use crate::kernels::assignment::Place;
 use crate::kernels::branch::thread_jumps;
+use crate::kernels::closure_lowering::child_vararg_flags;
 use crate::kernels::emitter::{bx, byte, jump};
 use crate::kernels::environment::child_environment;
 use crate::kernels::expression::{expression, global, read};
@@ -395,10 +396,6 @@ impl Generator<'_> {
         crate::validate::vararg_adjustment(self.proto.flags, self.proto.num_params)
     }
 
-    fn return_values(&mut self, base: usize, count: usize) -> Result<()> {
-        self.emit_k(Op::Return, base, count, self.return_adjustment(), true)
-    }
-
     // Specialize after lowering the whole body. Even a later closure can
     // capture a local before a backwards jump reaches an earlier return.
     fn specialize_returns(&mut self) -> Result<()> {
@@ -434,13 +431,8 @@ impl Generator<'_> {
                     .ok_or_else(|| "unresolved parent upvalue".into())
             },
         )?;
-        let index = self.proto.protos.len();
         self.children.push(Origin::source(info, lowered.children));
-        self.proto.protos.push(lowered.proto);
-        self.proto
-            .code
-            .push(bx(crate::opcode::Opcode::Closure, dest, index)?);
-        Ok(())
+        self.install_child(lowered.proto, dest)
     }
 
     fn child_proto(
@@ -468,12 +460,7 @@ impl Generator<'_> {
                 line_defined: info.first,
                 last_line_defined: info.last,
                 num_params: byte(params.len())?,
-                flags: match variadic {
-                    None => 0,
-                    Some("") => PF_VAHID,
-                    Some(_) if indexed.is_some() => PF_VAHID,
-                    Some(_) => PF_VATAB,
-                },
+                flags: child_vararg_flags(variadic, indexed.is_some()),
                 max_stack: byte(params.len().max(2))?,
                 ..Proto::default()
             },
@@ -492,14 +479,13 @@ impl Generator<'_> {
         child.begin_locals();
         if let Some(name) = variadic {
             child.register(params.len())?;
-            child.emit(Op::Varargprep, 0, 0, 0)?;
+            child.emit_vararg_prep()?;
             let label = if name.is_empty() {
                 "(vararg table)"
             } else {
                 name
             };
-            child.locals.push((label.to_owned(), child.top));
-            child.top += 1;
+            child.bind_child_slot(label);
         }
         child.begin_locals();
         // The terminal RETURN belongs to the function scope. Leave
@@ -509,7 +495,7 @@ impl Generator<'_> {
         child.line = info.return_line;
         // A also bounds the visible temporary registers in a stripped
         // return hook, even though B=1 transfers no values.
-        child.return_values(child.top, 1)?;
+        child.emit_implicit_return(child.return_adjustment())?;
         child.specialize_returns()?;
         child.thread_jumps()?;
         byte(child.captured.len())?;
@@ -717,8 +703,7 @@ impl Generator<'_> {
 
     fn local_function(&mut self, name: &str, expr: &Expr) -> Result<()> {
         let base = self.top;
-        self.locals.push((name.to_owned(), base));
-        self.top += 1;
+        self.bind_child_slot(name);
         expression(self, expr, base)?;
         self.begin_locals();
         Ok(())
@@ -900,7 +885,7 @@ pub(crate) fn lower_main(
         return Err("break outside loop".into());
     }
     generator.line = info.map_or(0, |info| info.return_line);
-    generator.return_values(generator.top, 1)?;
+    generator.emit_implicit_return(generator.return_adjustment())?;
     generator.specialize_returns()?;
     generator.thread_jumps()?;
     Ok(generator.finish())

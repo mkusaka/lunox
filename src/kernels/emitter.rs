@@ -55,6 +55,8 @@ const _: () = assert!(
         && Op::Jmp as u8 == 56
         && Op::Test as u8 == 66
         && Op::Testset as u8 == 67
+        && Op::Closure as u8 == 79
+        && Op::Varargprep as u8 == 83
 );
 
 // Pools up to this size are searched, larger ones use a hash index.
@@ -185,6 +187,7 @@ impl Generator<'_> {
         requires sane(old(self)@),
         ensures pushed(old(self)@, final(self)@, word),
             final(self)@ == (Gen { code: old(self)@.code.push(word), ..old(self)@ }),
+            final(self).proto.protos@ == old(self).proto.protos@,
     ))]
     pub(crate) fn push(&mut self, word: u32) {
         self.proto.code.push(word);
@@ -213,10 +216,11 @@ impl Generator<'_> {
 
     #[cfg_attr(verus_keep_ghost, verus_spec(out =>
         requires sane(old(self)@),
-        ensures out.is_ok() ==> ({
-            let w = final(self)@.code.last();
-            pushed(old(self)@, final(self)@, w) && tag(w) == op.number() && a_of(w) == dest && bx_of(w) == index
-        }),
+        ensures final(self).proto.protos@ == old(self).proto.protos@,
+            out.is_ok() ==> ({
+                let w = final(self)@.code.last();
+                pushed(old(self)@, final(self)@, w) && tag(w) == op.number() && a_of(w) == dest && bx_of(w) == index
+            }),
     ))]
     pub(crate) fn emit_bx(&mut self, op: Op, dest: usize, index: usize) -> Result<()> {
         self.push(bx(op, dest, index)?);

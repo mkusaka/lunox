@@ -20,6 +20,9 @@ use float_literals::*;
 #[path = "table_lowering.rs"]
 mod table_lowering;
 
+#[path = "closure_lowering.rs"]
+mod closure_lowering;
+
 verus! {
 pub(crate) type M = spec_fn(Ctx, Store) -> Option<(Value, Store)>;
 
