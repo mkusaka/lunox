@@ -2,7 +2,7 @@
 // Verus reads kernels as edition 2021, which has no let chains.
 #![allow(clippy::collapsible_if)]
 #[cfg(verus_keep_ghost)]
-use super::statement::call;
+use super::statement::{call, called_value};
 #[cfg(verus_keep_ghost)]
 use super::*;
 #[cfg(not(verus_keep_ghost))]
@@ -1251,7 +1251,13 @@ pub(crate) fn expression(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Res
                 _ => call(g, expr, dest, 2)?,
             }
             #[cfg(verus_keep_ghost)]
-            proof! { no_value(start, begin, g@, *expr, dest as int); }
+            proof! {
+                if expr is Call || expr is Method {
+                    called_value(start, begin, g@, *expr, dest as int);
+                } else {
+                    no_value(start, begin, g@, *expr, dest as int);
+                }
+            }
             Ok(())
         }
     }

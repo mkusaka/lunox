@@ -178,8 +178,73 @@ pub(crate) closed spec fn eval(e: Expr, g: Scope, x: Ctx, s: Store) -> Option<(V
             Some((v, t)) => apply(steps@, v, g, x, t),
             None => None,
         },
+        Expr::Call(func, args, _) => if statement::tail_open(args@) { None } else {
+            match eval(*func, g, x, s) {
+                Some((f, t)) => match evals(args@, g, x, t) {
+                    Some((vs, u)) => requested(seq![f] + vs, x, u),
+                    None => None,
+                },
+                None => None,
+            }
+        },
+        Expr::Method(obj, key, args, _) => if statement::tail_open(args@) { None } else {
+            match eval(*obj, g, x, s) {
+                Some((t, u)) => match field(t, text(x.l, vstd::utf8::encode_utf8(key@))) {
+                    Some(r) => match evals(args@, g, x, u) {
+                        Some((vs, w)) => requested(seq![deref(r, u), t] + vs, x, w),
+                        None => None,
+                    },
+                    None => None,
+                },
+                None => None,
+            }
+        },
         _ => None,
     }
+}
+
+// The value of a call: one request for one result, nil when the answer is
+// empty. The world cannot write a register of this frame, so no closure may
+// have captured one. A callee of the fixed-call model has no meaning here.
+pub(crate) closed spec fn requested(vs: Seq<Value>, x: Ctx, s: Store) -> Option<(Value, Store)> {
+    if super::super::calls::external(&x.l, vs[0]) && super::super::capture::detached(&x.l, 0) {
+        match ask(Request::Call(1), vs, Heap { outside: s.outside, log: s.log, id: s.id }) {
+            Some((out, h)) => Some((if out.len() > 0 { out[0] } else { Value::Nil },
+                Store { locals: s.locals, outside: h.outside, log: h.log, id: h.id })),
+            None => None,
+        }
+    } else { None }
+}
+
+pub(crate) closed spec fn evals(es: Seq<Expr>, g: Scope, x: Ctx, s: Store) -> Option<(Seq<Value>, Store)>
+    decreases es, 3int,
+{
+    if es.len() == 0 { Some((Seq::empty(), s)) } else {
+        match evals(es.drop_last(), g, x, s) {
+            Some((vs, t)) => match eval(es.last(), g, x, t) { Some((v, u)) => Some((vs.push(v), u)), None => None },
+            None => None,
+        }
+    }
+}
+
+// No call can run while e is evaluated, so the store stays as it was.
+pub(crate) closed spec fn calls_free(e: Expr) -> bool
+    decreases e,
+{
+    match e {
+        Expr::Call(..) | Expr::Method(..) => false,
+        Expr::Paren(inner) => calls_free(*inner),
+        Expr::Unary(_, inner) => calls_free(*inner),
+        Expr::Index(table, key) => calls_free(*table) && calls_free(*key),
+        Expr::Binary(_, left, right, _) => calls_free(*left) && calls_free(*right),
+        Expr::Chain(first, steps) => calls_free(*first)
+            && forall |i: int| 0 <= i < steps@.len() ==> calls_free(#[trigger] steps@[i].1),
+        _ => true,
+    }
+}
+
+pub(crate) closed spec fn quiet_list(es: Seq<Expr>) -> bool {
+    forall |i: int| 0 <= i < es.len() ==> calls_free(#[trigger] es[i])
 }
 
 pub(crate) closed spec fn combine(op: Seq<char>, v: Value, right: Expr, g: Scope, x: Ctx, s: Store) -> Option<(Value, Store)>
@@ -230,8 +295,10 @@ pub(crate) struct Scope { locals: Seq<(String, usize)>, vararg: Option<Seq<char>
 
 // Emission of these keys ends by moving the pending result to another
 // register, as luaK_indexed does. That edit has no theorem yet.
+// An upvalue table is read after its key, as the reference does. A key that
+// can call might assign the upvalue, so that order has no meaning either.
 pub(crate) closed spec fn pending(table: Expr, key: Expr, g: Scope, x: Ctx) -> bool {
-    unplaced(key) && match table {
+    (unplaced(key) || !calls_free(key)) && match table {
         Expr::Var(name) => slot(name@, g).is_none() && find(x.cap, name@).is_some(),
         _ => false,
     }
@@ -2120,6 +2187,7 @@ proof fn register_test(a: Gen, mid: Gen, read: Gen, b: Gen, e: Expr, op: Seq<cha
 
 proof fn literal_some(e: Expr, g: Scope, var: Expr, literal: Expr, swap: bool, k: Constant, x: Ctx, s: Store)
     requires swapped(e, var, literal, swap), meaning(e, g)(x, s).is_some(), stands_constant(literal, k), known(e->Binary_0@),
+        var is Var,
     ensures eval(literal, g, x, s) == Some((constant_value(k, x.l), s)),
 {
     words();
@@ -2154,6 +2222,7 @@ proof fn materialized(a: Gen, t: Gen, b: Gen, e: Expr, dest: int)
 
 // Nothing in the domain has side effects yet.
 proof fn pure(e: Expr, g: Scope, x: Ctx, s: Store)
+    requires calls_free(e),
     ensures
         eval(e, g, x, s).is_some() ==> eval(e, g, x, s).unwrap().1 == s,
         place_of(e, g, x, s).is_some() ==> place_of(e, g, x, s).unwrap().1 == s,
@@ -2187,11 +2256,16 @@ proof fn pure(e: Expr, g: Scope, x: Ctx, s: Store)
 }
 
 proof fn pure_steps(steps: Seq<(&'static str, Expr)>, v: Value, g: Scope, x: Ctx, s: Store)
+    requires forall |i: int| 0 <= i < steps.len() ==> calls_free(#[trigger] steps[i].1),
     ensures apply(steps, v, g, x, s).is_some() ==> apply(steps, v, g, x, s).unwrap().1 == s,
     decreases steps, 3int,
 {
     if steps.len() > 0 {
+        assert forall |i: int| 0 <= i < steps.drop_last().len() implies calls_free(#[trigger] steps.drop_last()[i].1) by {
+            assert(steps.drop_last()[i] == steps[i]);
+        }
         pure_steps(steps.drop_last(), v, g, x, s);
+        assert(steps.last() == steps[steps.len() - 1]);
         pure(steps.last().1, g, x, s);
         if let Some((w, _)) = apply(steps.drop_last(), v, g, x, s) {
             assert(apply(steps, v, g, x, s) == combine(steps.last().0@, w, steps.last().1, g, x, s));
@@ -2509,14 +2583,13 @@ proof fn loaded_place(a: Gen, begin: Gen, located: Gen, b: Gen, e: Expr, p: Plac
         exists |d: Snapshot| #[trigger] lands(b, x, code, c, m(x, store(b, x, c)).unwrap(), d, dest, dest, false) by {
         earlier(start, located, b, x, code, c);
         let s = store(b, x, c);
-        let r = target(e, a.scope)(x, s).unwrap().0;
-        pure(e, a.scope, x, s);
-        assert(eval(e, a.scope, x, s) == Some((deref(r, s), s)));
+        let (r, u) = target(e, a.scope)(x, s).unwrap();
+        assert(eval(e, a.scope, x, s) == Some((deref(r, u), u)));
         let d = choose |d: Snapshot| #[trigger] moved(x, code, c, d, located.code.len() as int, dest) && denotes(x, d.0, p, r)
-            && reflects(located, x, c, d, s);
+            && reflects(located, x, c, d, u);
         assert(code[d.3] == b.code[d.3]);
         load_place(b, x, code, d, p, r, dest);
-        let v = deref(r, s);
+        let v = deref(r, u);
         let f: Snapshot = (d.0.update(dest, v), d.1, d.2, d.3 + 1);
         join(x.l, code, c, d, f);
         assert(f.0.skip(x.l.regs.len() as int) =~= d.0.skip(x.l.regs.len() as int));
@@ -2541,16 +2614,18 @@ proof fn moved_on(x: Ctx, code: Seq<u32>, c: Snapshot, d: Snapshot, e: Snapshot,
 proof fn index_target(e: Expr, key: Expr, g: Scope, x: Ctx, s: Store)
     requires e is Index, stands_for(key, *e->Index_1), target(e, g)(x, s).is_some(),
     ensures
-        !pending(*e->Index_0, *e->Index_1, g, x), eval(*e->Index_0, g, x, s).is_some(), eval(key, g, x, s).is_some(),
-        eval(*e->Index_0, g, x, s).unwrap().1 == s, eval(key, g, x, s).unwrap().1 == s,
-        target(e, g)(x, s).unwrap() ==
-            (field(eval(*e->Index_0, g, x, s).unwrap().0, eval(key, g, x, s).unwrap().0).unwrap(), s),
-        field(eval(*e->Index_0, g, x, s).unwrap().0, eval(key, g, x, s).unwrap().0).is_some(),
+        !pending(*e->Index_0, *e->Index_1, g, x), eval(*e->Index_0, g, x, s).is_some(),
+        ({
+            let (v, t) = eval(*e->Index_0, g, x, s).unwrap();
+            &&& eval(key, g, x, t).is_some()
+            &&& field(v, eval(key, g, x, t).unwrap().0).is_some()
+            &&& target(e, g)(x, s).unwrap()
+                == (field(v, eval(key, g, x, t).unwrap().0).unwrap(), eval(key, g, x, t).unwrap().1)
+        }),
 {
-    pure(*e->Index_0, g, x, s);
-    pure(*e->Index_1, g, x, s);
     assert(place_of(e, g, x, s).is_some());
-    assert(eval(*e->Index_1, g, x, s).is_some());
+    let (v, t) = eval(*e->Index_0, g, x, s).unwrap();
+    assert(eval(*e->Index_1, g, x, t).is_some());
 }
 
 proof fn captured_value(g: Gen, table: Expr, id: int, x: Ctx, c: Snapshot, start: int, code: Seq<u32>)
@@ -2589,21 +2664,21 @@ proof fn string_place(a: Gen, begin: Gen, read: Gen, pool: Gen, b: Gen, e: Expr,
     let n = target(e, a.scope);
     assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(start, b, x, code, c)
         && n(x, store(b, x, c)).is_some() implies
-        n(x, store(b, x, c)).unwrap().1 == store(b, x, c)
-        && exists |d: Snapshot| #[trigger] moved(x, code, c, d, b.code.len() as int, lo)
+        exists |d: Snapshot| #[trigger] moved(x, code, c, d, b.code.len() as int, lo)
             && denotes(x, d.0, p, n(x, store(b, x, c)).unwrap().0)
             && reflects(b, x, c, d, n(x, store(b, x, c)).unwrap().1) by {
         let s = store(b, x, c);
         index_target(e, key, a.scope, x, s);
-        let v = eval(table, a.scope, x, s).unwrap().0;
+        let (v, t) = eval(table, a.scope, x, s).unwrap();
+        if from is Upvalue { pure(table, a.scope, x, s); }
         let kv = constant_value(pool.constants[k], x.l);
-        assert(eval(key, a.scope, x, s) == Some((kv, s)));
+        assert(eval(key, a.scope, x, t) == Some((kv, t)));
         match from {
             TableSource::Register(reg) => {
                 earlier(start, read, b, x, code, c);
                 let bound = if low == lo { 255 } else { lo };
                 let d = run(start, read, meaning(table, a.scope), reg as int, bound, false, x, code, c);
-                resumed(start, read, b, x, code, c, (v, s), d, reg as int, bound);
+                resumed(start, read, b, x, code, c, (v, t), d, reg as int, bound);
                 assert(starts(pool.code.len() as int, b, x, code, d));
                 assert(source_ok(from, x, low));
                 let f = choose |f: Snapshot| #[trigger] moved(x, code, d, f, b.code.len() as int, low)
@@ -2638,8 +2713,7 @@ proof fn integer_place(a: Gen, begin: Gen, b: Gen, e: Expr, key: Expr, reg: int,
     let p = Place::Integer(reg as usize, index as usize);
     assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(start, b, x, code, c)
         && n(x, store(b, x, c)).is_some() implies
-        n(x, store(b, x, c)).unwrap().1 == store(b, x, c)
-        && exists |d: Snapshot| #[trigger] moved(x, code, c, d, b.code.len() as int, lo)
+        exists |d: Snapshot| #[trigger] moved(x, code, c, d, b.code.len() as int, lo)
             && denotes(x, d.0, p, n(x, store(b, x, c)).unwrap().0)
             && reflects(b, x, c, d, n(x, store(b, x, c)).unwrap().1) by {
         let s = store(b, x, c);
@@ -2667,15 +2741,14 @@ proof fn register_place(a: Gen, b: Gen, e: Expr, key: Expr, t: int, k: int, lo: 
     let (m1, m2) = (meaning(*e->Index_0, a.scope), meaning(key, a.scope));
     assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(start, b, x, code, c)
         && n(x, store(b, x, c)).is_some() implies
-        n(x, store(b, x, c)).unwrap().1 == store(b, x, c)
-        && exists |d: Snapshot| #[trigger] moved(x, code, c, d, b.code.len() as int, lo)
+        exists |d: Snapshot| #[trigger] moved(x, code, c, d, b.code.len() as int, lo)
             && denotes(x, d.0, p, n(x, store(b, x, c)).unwrap().0)
             && reflects(b, x, c, d, n(x, store(b, x, c)).unwrap().1) by {
         let s = store(b, x, c);
         index_target(e, key, a.scope, x, s);
-        let v = m1(x, s).unwrap().0;
-        assert(m1(x, s) == Some((v, s)));
-        let d = choose |d: Snapshot| #[trigger] lands(b, x, code, c, m2(x, s).unwrap(), d, k, lo, false)
+        let (v, u) = m1(x, s).unwrap();
+        assert(m2(x, u) == eval(key, a.scope, x, u));
+        let d = choose |d: Snapshot| #[trigger] lands(b, x, code, c, m2(x, u).unwrap(), d, k, lo, false)
             && 0 <= t < x.l.regs.len() && d.0[t] == v;
         assert(moved(x, code, c, d, b.code.len() as int, lo));
         assert(denotes(x, d.0, p, n(x, s).unwrap().0));
@@ -2731,13 +2804,17 @@ proof fn captured_last(a: Gen, mid: Gen, read: Gen, ready: Gen, b: Gen, e: Expr,
     let hi = if next == klo { 255 } else { klo };
     assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(start, b, x, code, c)
         && n(x, store(b, x, c)).is_some() implies
-        n(x, store(b, x, c)).unwrap().1 == store(b, x, c)
-        && exists |d: Snapshot| #[trigger] moved(x, code, c, d, b.code.len() as int, lo)
+        exists |d: Snapshot| #[trigger] moved(x, code, c, d, b.code.len() as int, lo)
             && denotes(x, d.0, p, n(x, store(b, x, c)).unwrap().0)
             && reflects(b, x, c, d, n(x, store(b, x, c)).unwrap().1) by {
         let s = store(b, x, c);
         index_target(e, key, a.scope, x, s);
+        served(x, b, (*e->Index_0)->Var_0@, id);
+        assert(calls_free(*e->Index_1));
         captured_value(b, table, id, x, c, start, code);
+        pure(table, a.scope, x, s);
+        pure(*e->Index_1, a.scope, x, s);
+        assert(eval(key, a.scope, x, s) == eval(*e->Index_1, a.scope, x, s));
         earlier(start, read, b, x, code, c);
         let d = run(start, read, meaning(key, a.scope), k, hi, false, x, code, c);
         assert(code[d.3] == b.code[d.3]);
@@ -2798,7 +2875,7 @@ proof fn literal_constant(e: Expr, k: Constant)
 proof fn no_value(a: Gen, begin: Gen, b: Gen, e: Expr, dest: int)
     requires
         grows(a, begin), a.code == begin.code, grows(begin, b), dest <= 255, match e {
-            Expr::Vararg | Expr::Table(_) | Expr::Concat(_) | Expr::Call(..) | Expr::Method(..) | Expr::Function(..) => true,
+            Expr::Vararg | Expr::Table(_) | Expr::Concat(_) | Expr::Function(..) => true,
             Expr::Index(table, _) => hidden(*table, a.scope),
             _ => false,
         },

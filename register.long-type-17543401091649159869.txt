@@ -1,0 +1,2 @@
+((vstd::seq::Seq<Value>, bindings::interleave::expression::Store), bindings::interleave::expression::Store)
+(vstd::seq::Seq<Value>, bindings::interleave::expression::Store): vstd::prelude::SpecEq<((vstd::seq::Seq<Value>, bindings::interleave::expression::Store), bindings::interleave::expression::Store)>
