@@ -13,7 +13,8 @@ use crate::{
         constants::can_emit_self,
         emitter::{byte, jump},
         expression::{
-            compare, expression, literal_truth, load, local_math, operand, place, read, unparen,
+            compare, expression, fallthrough_operand, literal_truth, load, local_math, operand,
+            place, read, unparen,
         },
         loop_words::loop_words,
         operands::short_constant,
@@ -321,10 +322,12 @@ pub(crate) fn call_operands(g: &mut Generator<'_>, expr: &Expr, base: usize) -> 
     proof! { same(start); }
     let (args, offset) = match expr {
         Expr::Call(func, args, _) => {
-            expression(g, func, base)?;
+            let target = fallthrough_operand(func);
+            expression(g, target, base)?;
             #[cfg(verus_keep_ghost)]
             proof! {
                 callee = g@;
+                equivalent_operand(start, callee, *target, **func, base as int);
                 let es = seq![**func];
                 no_values(start, start, es, base as int);
                 next_value(start, start, start, callee, es, 0, base as int);

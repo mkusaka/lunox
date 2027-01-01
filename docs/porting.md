@@ -194,12 +194,6 @@ Lua prints `loop:1: control structure too long near 'end'`; Lunox prints
 `bytecode index out of range`. `numeric_loop` in `src/kernels/statement.rs`
 propagates the failed 17-bit encoding without the parser location.
 
-`print(pcall(assert(load("local q = ''; return (false or q)()", "=name"))))`
-reports `name:1: attempt to call a string value` in both, but only
-Lua appends ` (local 'q')`. Lua folds the left operand away, leaving
-an unconditional `MOVE` from `q`. Lunox emits a `TEST` and jump past
-that move, so symbolic lookup cannot attribute the conditional write.
-
 When a Lua comparator fails with a runtime error inside `table.sort`, the
 traceback seen by an `xpcall` handler has one extra entry without a line
 number. `luaL_dofile` on an absolute path reports errors with the file name

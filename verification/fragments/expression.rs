@@ -1635,6 +1635,20 @@ pub(crate) closed spec fn emits(a: Gen, b: Gen, e: Expr, r: int, lo: int, direct
     yields(a.code.len() as int, b, meaning(e, a.scope), r, lo, direct)
 }
 
+pub(crate) proof fn equivalent_operand(a: Gen, b: Gen, target: Expr, original: Expr, dest: int)
+    requires stands_for(target, original), emits(a, b, target, dest, dest, false),
+    ensures emits(a, b, original, dest, dest, false),
+{
+    assert forall |x: Ctx, code: Seq<u32>, c: Snapshot|
+        #[trigger] starts(a.code.len() as int, b, x, code, c)
+        && meaning(original, a.scope)(x, store(b, x, c)).is_some()
+        implies exists |d: Snapshot| #[trigger] lands(b, x, code, c,
+            meaning(original, a.scope)(x, store(b, x, c)).unwrap(), d, dest, dest, false) by {
+        assert(meaning(target, a.scope)(x, store(b, x, c))
+            == meaning(original, a.scope)(x, store(b, x, c)));
+    }
+}
+
 pub(crate) closed spec fn constant(k: Constant) -> M { |x: Ctx, s: Store| Some((constant_value(k, x.l), s)) }
 
 pub(crate) closed spec fn negation(m: M) -> M { unary_meaning("not"@, m) }
