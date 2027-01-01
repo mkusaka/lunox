@@ -95,6 +95,9 @@ pub(super) struct DebugState {
     pub(super) parked_nonyieldable: bool,
     pub(super) hook_yield: bool,
     pub(super) native_yield: bool,
+    // Function slot of the call currently being dispatched, on this Lua thread.
+    pub(super) stack_func: usize,
+    pub(super) stack_error_top: Option<usize>,
     pub(super) stack: Values,
     sites: Vec<CallSite>,
     pub(super) locals: Vec<super::locals::Locals>,
@@ -441,6 +444,8 @@ impl DebugState {
             parked_nonyieldable: _,
             hook_yield: _,
             native_yield: _,
+            stack_func: _,
+            stack_error_top: _,
             stack,
             // Prototypes and names only.
             sites: _,
@@ -576,6 +581,16 @@ impl Lua {
                 self.debug_state.sites.last().map(|s| &s.position),
                 Some(Position::Byte(..))
             );
+        let previous_slot = self.debug_state.stack_func;
+        if instruction {
+            if !crate::kernels::stack_limit::stack_fits(previous_slot, 20, self.lua_stack_limit()) {
+                let error = self.stack_limit_error(previous_slot);
+                let site = self.error_location(0);
+                return Err(self.operand_error(site, error, None));
+            }
+            // hookf leaves the registry's hook table below the callback.
+            self.debug_state.stack_func += usize::from(!external);
+        }
         let extra = if !external
             && instruction
             && let table @ Value::Table(_) = self.get_literal(self.registry, b"_HOOKKEY")
@@ -606,6 +621,7 @@ impl Lua {
             self.debug_state.hook_window = None;
             self.roots.restore(mark);
         }
+        self.debug_state.stack_func = previous_slot;
         let state = &mut self.debug_state;
         end_hook(
             &mut state.busy,
@@ -1417,7 +1433,15 @@ impl Lua {
                 params = usize::from(p.num_params);
                 vararg = p.flags & 3 != 0;
             } else if let Some(slots) = self.callback_slots.get(&index) {
-                nups = slots.len();
+                // The portable gmatch iterator keeps Lua's third slot
+                // (the match state) in its Rust callback instead.
+                nups = slots.len()
+                    + usize::from(matches!(
+                        self.callbacks.get(&index),
+                        Some(super::Callback::Gmatch(_))
+                    ));
+            } else if self.threads.wrapper(index).is_some() {
+                nups = 1; // the thread retained by coroutine.wrap
             }
         }
         if opts.contains(&b'L')

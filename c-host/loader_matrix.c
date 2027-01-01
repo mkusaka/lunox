@@ -460,7 +460,7 @@ static void c_parser_child_caches(void) {
 typedef struct {
     char source[192];
     void *lexer, *garbage;
-    size_t length, capacity, released;
+    size_t length, prefix, second_piece_end, capacity, released;
     int reads, live, growths, attempts, refusals, enabled, capture_garbage;
     int freed_before_retry;
 } LexerQuota;
@@ -505,9 +505,10 @@ static void *lexer_alloc(void *ud, void *ptr, size_t old, size_t size) {
 
 static const char *read_lexer_quota(lua_State *L, void *ud, size_t *size) {
     LexerQuota *probe = ud;
+    size_t first = probe->prefix + 32, second = probe->prefix + probe->second_piece_end;
     switch (++probe->reads) {
     case 1:
-        *size = 6 + 32;  /* "local " and exactly 32 identifier bytes. */
+        *size = first;
         return probe->source;
     case 2:
         assert(!probe->growths);
@@ -516,12 +517,12 @@ static const char *read_lexer_quota(lua_State *L, void *ud, size_t *size) {
         probe->capture_garbage = 0;
         assert(probe->garbage);
         lua_pop(L, 1);
-        *size = 40;
-        return probe->source + 6 + 32;
+        *size = second - first;
+        return probe->source + first;
     case 3:
         assert(probe->growths == 2);
-        *size = probe->length - (6 + 72);
-        return probe->source + 6 + 72;
+        *size = probe->length - second;
+        return probe->source + second;
     default:
         assert(probe->reads == 4 && probe->growths == 3);
         *size = 0;
@@ -538,15 +539,48 @@ static int guest_lexer_quota_reader(lua_State *L) {
     return 1;
 }
 
-static void parser_lexer_quota(void) {
-    char name[81];
-    memset(name, 'a', sizeof(name) - 1);
-    name[sizeof(name) - 1] = '\0';
+typedef enum {
+    LEXER_IDENTIFIER, LEXER_NUMERAL, LEXER_LONG_STRING, LEXER_LONG_COMMENT, LEXER_QUOTED_STRING,
+    LEXER_QUOTED_ESCAPES
+} LexerToken;
+
+static void parser_lexer_quota(LexerToken token) {
+    static const struct {
+        size_t prefix;
+        char fill;
+        const char *format;
+    } cases[] = {
+        [LEXER_IDENTIFIER] = {6, 'a', "local %s=42;return %s"},
+        [LEXER_NUMERAL] = {7, '0', "return %s"},
+        [LEXER_LONG_STRING] = {8, 'a', "return #[[%s]]-37"},
+        [LEXER_QUOTED_STRING] = {8, 'a', "return #\"%s\"-38"},
+        [LEXER_QUOTED_ESCAPES] = {8, 'a', "return #'%s'-29"},
+        [LEXER_LONG_COMMENT] = {2, '=', "--[%s[body\r\n]%s] return 42"},
+    };
+    char spelling[81];
+    memset(spelling, cases[token].fill, sizeof(spelling) - 1);
+    if (token == LEXER_NUMERAL) memcpy(spelling + sizeof(spelling) - 3, "42", 2);
+    if (token == LEXER_LONG_STRING) {
+        memcpy(spelling + 20, "\r\n", 2);
+        memcpy(spelling + 60, "]=", 2);
+    }
+    if (token == LEXER_QUOTED_ESCAPES) {
+        // The first hex digit grows the 48-byte buffer while it is saved
+        // alongside the backslash and 'x'. The closing quote then needs 73 bytes.
+        memcpy(spelling + 45, "\\x41", 4);
+        memcpy(spelling + 66, "\\u{041}", 7);
+    }
+    spelling[sizeof(spelling) - 1] = '\0';
     for (int guest = 0; guest <= 1; ++guest) {
         for (int stream = 0; stream <= 1; ++stream) {
             for (int refusals = 0; refusals <= 2; ++refusals) {
-                LexerQuota probe = {.refusals = refusals};
-                int length = snprintf(probe.source, sizeof(probe.source), "local %s=42;return %s", name, name);
+                LexerQuota probe = {
+                    .prefix = cases[token].prefix,
+                    .second_piece_end = token == LEXER_QUOTED_ESCAPES ? 49 : 72,
+                    .refusals = refusals,
+                };
+                int length = snprintf(probe.source, sizeof(probe.source), cases[token].format,
+                                      spelling, spelling);
                 assert(length > 0 && (size_t)length < sizeof(probe.source));
                 probe.length = (size_t)length;
                 lua_State *L = lua_newstate(lexer_alloc, &probe, 42);
@@ -893,7 +927,12 @@ int main(int argc, char **argv) {
     parser_initial_code_quota();
     parser_child_quota();
     c_parser_child_caches();
-    parser_lexer_quota();
+    parser_lexer_quota(LEXER_IDENTIFIER);
+    parser_lexer_quota(LEXER_NUMERAL);
+    parser_lexer_quota(LEXER_LONG_STRING);
+    parser_lexer_quota(LEXER_LONG_COMMENT);
+    parser_lexer_quota(LEXER_QUOTED_STRING);
+    parser_lexer_quota(LEXER_QUOTED_ESCAPES);
     guest_parser_quota(0);
     for (int growth = 0; growth <= 1; ++growth) {
         guest_parser_cache_quota(growth);

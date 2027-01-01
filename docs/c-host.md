@@ -97,11 +97,16 @@ Two differences remain, and the script normalizes only those.
   refills, including a successful allocator retry. The main closure
   owns these reservations. Guest constructor retries use the constructor
   acknowledgment path. C and guest text loads resize the lexer buffer
-  when scanning an identifier beyond its current capacity. The loader
-  matrix checks lengths that grow the buffer from 32 through 48 and 72
-  to 108 bytes. It checks contiguous inputs and split readers, emergency
-  reclamation before retry, and release of the old buffer after a second
-  refusal. Buffer growth for other token classes, guest instruction buffers,
+  when scanning an identifier, numeral, quoted string, long string or long comment
+  beyond its current capacity. Long strings count delimiter bytes and normalize
+  newlines. Long comments count scanned delimiters and reset the buffer
+  after a newline. Quoted strings count both quotes and temporary escape
+  bytes, then keep only decoded bytes in the buffer.
+  A numeral also reserves its terminating NUL after reading the next
+  byte. The loader matrix checks lengths that grow the buffer from 32
+  through 48 and 72 to 108 bytes. It checks contiguous inputs and split
+  readers, emergency reclamation before retry, and release of the old
+  buffer after a second refusal. Guest instruction buffers,
   instruction-vector resizing, child prototype lifetimes, contiguous
   child prototypes, child arrays and other scanner allocations remain open.
   Ordinary and fixed C binary loaders reserve the anchor array for the
@@ -171,8 +176,11 @@ Two differences remain, and the script normalizes only those.
   the last library. The fourth slot retains its userdata through a full
   collection, while userdata displaced from the third slot finalizes
   during that collection. The fixture compares source and binary
-  closures. A fresh string-only selection exposes eight scratch slots
-  with the default allocator, plain empty globals and loaded tables, and
+  closures. A fresh string-only selection exposes eight scratch slots.
+  A single fresh coroutine, debug, OS, table, or UTF-8 library exposes
+  six, including the last field stored by its initializer when the
+  loaded table has spare hash capacity. These comparisons use the
+  default allocator, plain empty globals and loaded tables, and
   incremental collection stopped between cycles. The fixture installs
   the hook after opening the library. It checks four combinations of
   spare hash capacity, retained values beyond the written slots, and

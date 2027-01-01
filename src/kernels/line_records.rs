@@ -18,6 +18,8 @@ impl Generator<'_> {
             final(self).proto.code@==old(self).proto.code@,
             final(self).proto.constants@==old(self).proto.constants@,
             final(self).proto.protos@==old(self).proto.protos@,
+            final(self).proto.upvalues@==old(self).proto.upvalues@,
+            final(self).children@==old(self).children@,
             final(self).proto.flags==old(self).proto.flags,
             final(self).proto.max_stack==old(self).proto.max_stack,
             final(self).proto.num_params==old(self).proto.num_params,
@@ -30,6 +32,8 @@ impl Generator<'_> {
                 forall |name:String| #[trigger] bytes.requires((name,)),
                 self@==(Gen {scope:Scope {locals:self.locals@,..old(self)@.scope},..old(self)@}),
                 self.proto.protos@==old(self).proto.protos@,
+                self.proto.upvalues@==old(self).proto.upvalues@,
+                self.children@==old(self).children@,
                 forall |i:int| 0<=i<self.locals.len() ==> {
                     &&& #[trigger] self.locals@[i].1==old(self).locals@[i].1
                     &&& old(self).locals@[i].1<top ==> self.locals@[i]==old(self).locals@[i]
@@ -93,6 +97,8 @@ impl Generator<'_> {
         ensures final(self).proto.code@==old(self).proto.code@,
             final(self).proto.constants@==old(self).proto.constants@,
             final(self).proto.protos@==old(self).proto.protos@,
+            final(self).proto.upvalues@==old(self).proto.upvalues@,
+            final(self).children@==old(self).children@,
             final(self).proto.flags==old(self).proto.flags,
             final(self).proto.max_stack==old(self).proto.max_stack,
             final(self).proto.num_params==old(self).proto.num_params,
@@ -128,6 +134,42 @@ impl Generator<'_> {
             }
         }
         Ok(())
+    }
+
+    // Consume the closing token without changing the loop's emitted lines.
+    #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+        final(self)@ == old(self)@, final(self).line == old(self).line,
+        final(self).proto.protos@ == old(self).proto.protos@,
+        match old(self).lines {
+            Some(lines) => if lines@.len() == 0 {
+                out.is_err() && final(self).lines.is_some() && final(self).lines.unwrap()@.len() == 0
+            } else {
+                out == Ok(lines@[0]) && final(self).lines.is_some()
+                    && final(self).lines.unwrap()@ == lines@.skip(1)
+            },
+            None => out == Ok(1) && final(self).lines.is_none(),
+        },
+    ))]
+    pub(crate) fn for_end_line(&mut self) -> Result<u32> {
+        let Some(lines) = self.lines else {
+            return Ok(1);
+        };
+        let Some((&line, remaining)) = lines.split_first() else {
+            return failure("missing for end line");
+        };
+        self.lines = Some(remaining);
+        Ok(line)
+    }
+
+    #[cold]
+    #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out.is_err()))]
+    pub(crate) fn for_span_error<T>(line: u32) -> Result<T> {
+        #[cfg(not(verus_keep_ghost))]
+        return Err(format!(
+            "chunk:{line}: control structure too long near 'end'"
+        ));
+        #[cfg(verus_keep_ghost)]
+        failure("control structure too long near 'end'")
     }
 
     #[cfg_attr(verus_keep_ghost, verus_spec(ensures final(self)@==old(self)@))]
@@ -166,8 +208,9 @@ impl Generator<'_> {
         line
     }
 
-    #[cfg_attr(verus_keep_ghost, verus_spec(
-        ensures final(self)@==old(self)@, final(self).proto.protos@==old(self).proto.protos@,
+    #[cfg_attr(verus_keep_ghost, verus_spec(ensures
+        final(self)@ == old(self)@, final(self).proto.protos@ == old(self).proto.protos@,
+        final(self).line == line,
     ))]
     pub(crate) fn leave_line(&mut self, line: u32) {
         self.move_to_line(line);
@@ -177,6 +220,7 @@ impl Generator<'_> {
     // record restarts the 128-word interval, even after a large jump.
     #[cfg_attr(verus_keep_ghost, verus_spec(
         ensures final(self)@ == old(self)@, final(self).proto.protos@ == old(self).proto.protos@,
+            final(self).proto.upvalues@ == old(self).proto.upvalues@, final(self).children@ == old(self).children@,
             debug_anchor(old(self).proto.debug.absolute_lines@) <= old(self).proto.debug.line_deltas.len()
                 ==> debug_anchor(final(self).proto.debug.absolute_lines@) <= final(self).proto.debug.line_deltas.len(),
             old(self).lines.is_some() && old(self).proto.debug.line_deltas.len() <= old(self).proto.code.len()
@@ -226,6 +270,7 @@ impl Generator<'_> {
 
     #[cfg_attr(verus_keep_ghost, verus_spec(
         ensures final(self)@ == old(self)@, final(self).proto.protos@ == old(self).proto.protos@,
+            final(self).line == line,
     ))]
     pub(crate) fn move_to_line(&mut self, line: u32) {
         self.flush_lines();

@@ -217,7 +217,7 @@ pub(crate) enum Stmt {
     For(String, Expr, Expr, Box<Expr>, Block),
     ForIn(Vec<String>, Vec<Expr>, Block),
 }
-pub(crate) struct FunctionLines { first: u32 }
+pub(crate) struct FunctionLines { first: u32, pub(crate) last: u32 }
 pub(crate) enum Expr {
     Nil,
     Bool(bool),
@@ -2046,6 +2046,20 @@ proof fn same(a: Gen)
 
 pub(crate) closed spec fn emits(a: Gen, b: Gen, e: Expr, r: int, lo: int, direct: bool) -> bool {
     yields(a.code.len() as int, b, meaning(e, a.scope), r, lo, direct)
+}
+
+pub(crate) proof fn equivalent_operand(a: Gen, b: Gen, target: Expr, original: Expr, dest: int)
+    requires stands_for(target, original), emits(a, b, target, dest, dest, false),
+    ensures emits(a, b, original, dest, dest, false),
+{
+    assert forall |x: Ctx, code: Seq<u32>, c: Snapshot|
+        #[trigger] starts(a.code.len() as int, b, x, code, c)
+        && meaning(original, a.scope)(x, store(b, x, c)).is_some()
+        implies exists |d: Snapshot| #[trigger] lands(b, x, code, c,
+            meaning(original, a.scope)(x, store(b, x, c)).unwrap(), d, dest, dest, false) by {
+        assert(meaning(target, a.scope)(x, store(b, x, c))
+            == meaning(original, a.scope)(x, store(b, x, c)));
+    }
 }
 
 proof fn fixed_arg(a: Gen, m: Gen, b: Gen, dest: int)
@@ -4735,6 +4749,10 @@ impl View for Generator<'_> {
 }
 
 }
+
+#[path = "binary_lines.rs"]
+mod binary_lines;
+use binary_lines::{binary_span_erasure, without_binary_span};
 
 #[path = "emitter.rs"]
 mod emitter;

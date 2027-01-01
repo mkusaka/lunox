@@ -155,7 +155,6 @@ SHARED = [
     ("gmatch", "pattern_capture", "unchanged_subject_slot"),
     ("vm", "selection", "select_offset"),
     ("locals", "selection", "extra_index"),
-    ("vm", "selection", "vararg_space"),
     ("vm", "selection", "vararg_count"),
     ("vm", "selection", "selector_prefix"),
     ("diagnostics", "redirect", "next_redirect"),
@@ -327,7 +326,7 @@ def check(module, model, name):
     if name in ("identifier_len", "literal_run"):
         scan = """        let n = identifier_len(self.rest());
         if n != 0 {
-            if !self.input.reserve_identifier(n) {
+            if !self.input.reserve_lexeme(n) {
                 return Err("cannot grow lexer buffer");
             }
             self.advance(n);
@@ -336,7 +335,7 @@ def check(module, model, name):
                     .peek()
                     .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_')
                 {
-                    if !self.input.reserve_identifier(self.pos - self.token + 1) {
+                    if !self.input.reserve_lexeme(self.pos - self.token + 1) {
                         return Err("cannot grow lexer buffer");
                     }
                     self.advance(1);
@@ -968,11 +967,6 @@ def check(module, model, name):
         ):
             if code.count(expression) != 1:
                 raise ValueError("review normalized key and live extra lookup")
-    if name == "vararg_space":
-        compact = "".join(rust.split())
-        if (compact.count("ifwanted.is_none()&&!vararg_space(self.vararg_top(live),count){") != 1
-                or compact.count("used+=frame.caller_slots();") != 1):
-            raise ValueError("review open vararg capacity and stack projection")
     if name == "vararg_count":
         compact = "".join(rust.split())
         uses = (
@@ -2027,15 +2021,7 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
     }"""),
             (vm, "let (proto, origin) = lowered.into_source(lines, identifiers);"),
             (vm, "Ok(bytevm::ByteFn::with_origin(proto, env, origin))"),
-            (codegen, """    fn bind_identifiers(&mut self, proto: &mut Proto, ids: &HashSet<std::rc::Rc<Vec<u8>>>) {
-        for item in &mut proto.constants {
-            if let Constant::Bytes(bytes) = item
-                && bytes.len() > MAX_SHORT_STRING
-                && let Some(owner) = ids.get(bytes.as_ref())
-            {
-                *bytes = owner.clone();
-            }
-        }
+            (codegen, """    fn bind_debug_identifiers(&mut self, proto: &Proto, ids: &HashSet<std::rc::Rc<Vec<u8>>>) {
         for name in Self::names(proto).skip(usize::from(proto.source.is_some())) {
             if name.len() > MAX_SHORT_STRING {
                 self.names.push(
@@ -2048,9 +2034,9 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
         if let Some(children) = &mut self.children {
             for (child, body) in std::rc::Rc::make_mut(children)
                 .iter_mut()
-                .zip(&mut proto.protos)
+                .zip(&proto.protos)
             {
-                child.bind_identifiers(body, ids);
+                child.bind_debug_identifiers(body, ids);
             }
         }
     }"""),
@@ -2076,10 +2062,11 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
             (codegen, "(!children.is_empty()).then(|| std::rc::Rc::new(children))"),
             (codegen, "self.children.as_deref().map_or(&[], Vec::as_slice)"),
             (codegen, ".map(|child| Self::decoded(child, owners))"),
-            (codegen, "self.install_child(lowered.proto, dest)"),
+            (codegen, "self.install_child(lowered.proto, dest, info.last)"),
             ((ROOT / "src/kernels/closure_lowering.rs").read_text(encoding="utf8"), "self.proto.protos.push(child);"),
             (codegen, "let mut origin = Origin::source(info, self.children);"),
-            (codegen, "origin.bind_identifiers(&mut self.proto, &ids.names);"),
+            (codegen, ".bind_literal_owners(&|bytes| ids.names.get(bytes.as_ref()).cloned());"),
+            (codegen, "origin.bind_debug_identifiers(&self.proto, &ids.names);"),
             (bytevm, "let origin = crate::codegen::Origin::decoded(&proto, names);"),
             (bytevm, "origin: f.origin.children()[index].clone(),"),
             (bytevm + (ROOT / "src/kernels/dispatch.rs").read_text(encoding="utf8"), "Opcode::Closure => r.write(a, vm.new_closure(r, ins.bx())?)?,"),
@@ -5119,6 +5106,7 @@ impl Sweeping for Lua {
     }
 
     pub(super) fn take_protected_error(&mut self, message: &str) -> Value {
+        self.debug_state.stack_error_top = None;
         match self.pending_error.take() {
             Some(Value::Nil) => self.generated_diagnostic("<no error object>"),
             Some(value) => value,
@@ -5126,8 +5114,8 @@ impl Sweeping for Lua {
         }
     }"""
         entry = """        let previous = self.threads.overflow_handler;
-        // Explicit error objects can have the same text as a VM overflow.
-        if self.pending_error.is_none() && message == super::coroutine::STACK_OVERFLOW {
+        let overflow_top = self.debug_state.stack_error_top.take();
+        if overflow_top.is_some() && super::coroutine::is_stack_overflow(message) {
             self.threads.overflow_handler = Some(self.threads.current);
         }
         let mut error = self
@@ -5148,14 +5136,21 @@ impl Sweeping for Lua {
         api = (ROOT / "src/host_api.rs").read_text(encoding="utf8")
         if rust.count(diagnostic) != 1 or api.count(marker) != 1:
             raise ValueError("review generated diagnostics, nil substitution and allocation identity")
-        loop = """        if let Some(heap) = &mut self.test_heap
-            && matches!(&error, Value::Bytes(s) if s.as_slice() == b"not enough memory")
-        {
-            heap.handler_outcome = None;
+        loop = """        let memory_message = |value: &Value| matches!(value, Value::Bytes(s) if s.as_slice() == b"not enough memory");
+        let portable = self.standalone_library_callbacks();
+        // Ordinary portable byte strings have Lua's short-string identity.
+        if memory_message(&error) && (portable || self.test_heap.is_some()) {
+            if let Some(heap) = &mut self.test_heap {
+                heap.handler_outcome = None;
+            }
             self.threads.overflow_handler = previous;
             return error;
         }
         let initial = self.native_depth;
+        let previous_slot = self.debug_state.stack_func;
+        if let Some(top) = overflow_top {
+            self.debug_state.stack_func = top;
+        }
         let mut exhausted = true;
         let mut result = super::bytes("error in error handling");
         let mark = self.roots.mark();
@@ -5198,6 +5193,24 @@ impl Sweeping for Lua {
                 }
                 // The callers go on to the reset. Nobody handles this error.
                 Err(_) if self.threads.closing_self() => break,
+                Err(msg)
+                    if portable
+                        && self
+                            .pending_error
+                            .as_ref()
+                            .map_or(msg == "not enough memory", memory_message) =>
+                {
+                    result = self.take_protected_error(&msg);
+                    exhausted = false;
+                    break;
+                }
+                Err(msg)
+                    if self.threads.overflow_handler == Some(self.threads.current)
+                        && msg.ends_with("error in error handling")
+                        && self.pending_error.is_none() =>
+                {
+                    break;
+                }
                 Err(msg) => {
                     // Root the live cells, not the original argument. The
                     // handler may have overwritten its parameter before failing.
@@ -5233,6 +5246,7 @@ impl Sweeping for Lua {
         self.roots.restore(mark);
         self.roots.value(&result);
         self.native_depth = initial;
+        self.debug_state.stack_func = previous_slot;
         self.threads.overflow_handler = previous;
         result"""
         if rust.count(entry + loop) != 1:
@@ -6376,6 +6390,7 @@ fn publish_integer(cell: &Slot, value: i64) {
                 vm.call(first, arguments)
             }
         });
+        self.debug_state.stack_func = protected_slot;
         let handler = handler.flatten();"""
         if (vm.count('"pcall" | "xpcall" => self.native_protected(name, args, caller, None),') != 1
                 or vm.count("            library_heap_active: false,") != 1
