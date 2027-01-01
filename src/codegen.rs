@@ -14,7 +14,9 @@ use crate::kernels::goto_lowering::{Label, collect_labels, goto_level, record_na
 use crate::kernels::main_lowering::main_environment;
 #[cfg(any(test, kani))]
 use crate::kernels::operands::short_constant;
-use crate::kernels::sequence::{has_closer, specialize_code};
+#[cfg(test)]
+use crate::kernels::sequence::has_closer;
+use crate::kernels::sequence::specialize_code;
 use crate::kernels::statement::{parameter_slots, statements};
 #[cfg(test)]
 use crate::kernels::upvalues::child_upvalue;
@@ -463,11 +465,6 @@ impl Generator<'_> {
         let (scope, level) = goto_level(&self.labels, name).ok_or("unresolved goto")?;
         let pc = self.reserve_goto(level)?;
         record_named_goto(&mut self.labels[scope], name.to_owned(), pc)
-    }
-
-    // Whether a word since `start` leaves something to close.
-    pub(crate) fn closer_since(&self, start: usize) -> bool {
-        has_closer(&self.proto.code[start..])
     }
 }
 

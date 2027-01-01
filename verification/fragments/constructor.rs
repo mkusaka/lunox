@@ -77,6 +77,27 @@ spec fn stores(log:Seq<Entry>,cells:Seq<Value>,a:int,base:int,n:nat) -> Seq<Entr
     }
 }
 
+proof fn stores_keep_registrations(log:Seq<Entry>,cells:Seq<Value>,a:int,base:int,n:nat)
+    ensures super::close_slots(stores(log,cells,a,base,n)) == super::close_slots(log),
+    decreases n,
+{
+    if n > 0 {
+        let prefix = stores(log,cells,a,base,(n-1) as nat);
+        let entry = Entry::Write { at: Address{table:cells[a]->Table_0,key:Value::Int((base+n) as i64)}, value:cells[a+n] };
+        stores_keep_registrations(log,cells,a,base,(n-1) as nat);
+        super::close_slots_after(prefix,entry);
+    }
+}
+
+pub(super) proof fn effect_keeps_registrations(cells:Seq<Value>,log:Seq<Entry>,id:usize,w:u32,hi:int)
+    requires supported(w),
+    ensures super::close_slots(effect(cells,log,id,w,hi).1) == super::close_slots(log),
+{
+    if tag(w) == 78 {
+        stores_keep_registrations(log,cells,a_of(w),offset(w,hi),count(w) as nat);
+    }
+}
+
 // Source publication of a batch, in list order, without reference to registers.
 pub(super) closed spec fn publish_values(log:Seq<Entry>,id:usize,base:int,values:Seq<Value>,n:nat) -> Seq<Entry>
     decreases n,
@@ -85,6 +106,17 @@ pub(super) closed spec fn publish_values(log:Seq<Entry>,id:usize,base:int,values
     else {
         let at=Address{table:id,key:Value::Int((base+n) as i64)};
         publish_values(log,id,base,values,(n-1) as nat).push(Entry::Write {at,value:values[n-1]})
+    }
+}
+
+pub(super) proof fn publish_keeps_registrations(log:Seq<Entry>,id:usize,base:int,values:Seq<Value>,n:nat)
+    ensures super::close_slots(publish_values(log,id,base,values,n)) == super::close_slots(log),
+    decreases n,
+{
+    if n > 0 {
+        publish_keeps_registrations(log,id,base,values,(n-1) as nat);
+        super::close_slots_after(publish_values(log,id,base,values,(n-1) as nat),
+            Entry::Write { at: Address{table:id,key:Value::Int((base+n) as i64)}, value:values[n-1] });
     }
 }
 

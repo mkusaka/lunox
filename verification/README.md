@@ -2894,8 +2894,8 @@ is in scope. Effects of each target and each value reach the next one.
 An already resolved field remains in scope only when those evaluations do
 not change a captured cell containing its receiver: an `Upfield` reads that
 cell at the store, and the premise also conservatively covers other field
-places that could alias it. To-be-closed locals and return execution remain
-outside these contracts.
+places that could alias it. Physical replacement of a tail caller's frame
+is separate from the logical return-window proof.
 
 A block means the fold of its statements: `statements`, `statement` and
 `merge_nil` compose local declarations, assignments, `scope` (Do),
@@ -2957,21 +2957,43 @@ installs shared scanner owners for long literals, independently of debug
 names. That step preserves constant bytes, not pointer identity when
 compared to an unbound prototype. The trace model omits debug observers.
 
-A loop passes the store after its test to the body or exit. A repeat
-evaluates its condition in the scope the body ends
-in. A numeric for evaluates its three control expressions in order and
+A loop passes the store after its test to the body or exit. For `while`,
+`looped_out` closes a break at the patched destination, not at a lexical
+CLOSE the jump bypassed. `body_without_tbc` shows that omitting the
+post-loop CLOSE cannot leave a registration in the exited suffix.
+
+A repeat reads its condition while the iteration locals are still in scope.
+`repeat_tested` drains the reached CLOSE before a retry and stops on a
+close error. For a true test or a break, `repeat_left` carries the live
+register prefix to the final CLOSE, then projects it out of the ordinary
+statement result. A break does not evaluate the condition.
+
+`break_step` carries the live register prefix to the destination selected
+by `finish_loop`. `exited` consumes it at the final CLOSE of a counted or
+generic loop, including a close-handler error. This does not establish
+admission of the iterator's fourth value; that belongs to generic for.
+
+An abrupt return keeps its live register prefix while lexical scopes pass
+it on. At the function boundary, `closing_executes` connects the emitted
+RETURN k to `finish_block_return` on ordinary `block_run`. The shared drain
+completes before `closing::returned` reads the selected window; a failed
+close produces no result list.
+
+A numeric for evaluates its three control expressions in order and
 passes their final store to the first iteration or the zero-trip exit. It
 is stated for integer control values and a nonzero step: the number of
 passes is that of the `countdown` kernel. Its count and step sit in two
 registers that no name refers to, and its meaning is defined only when the
 body leaves them alone and leaves an integer in the loop variable, because
-`other_step` is arbitrary. `generic_loop` is a kernel only so far: its
-contract restores the scope, the top and the pending breaks.
+`other_step` is arbitrary. `generic_loop` evaluates all four inputs before
+TFORPREP. `iterator_prep_step` admits the fourth input at A+2 before the
+swap, or unwinds with the rejected admission's error without calling the
+iterator. Exhaustion and break reach the same final CLOSE; the loop body
+uses the shared lexical close before the next TFORCALL.
 
-The recursion over statements in statement.rs terminates, by the structure
-of the statement tree. That leaves out the recursions behind
-`other_statement`: through closures, and through the body of a generic for,
-whose kernel has no measure.
+Statement lowering, including the body of a generic for, recurses on the
+statement tree. The termination proof does not cover closure recursion
+behind `other_statement`.
 
 `parameter_slots` shows that parameter locals, an empty pool and visible
 captures satisfy the emitter invariant. That the generator constructors in

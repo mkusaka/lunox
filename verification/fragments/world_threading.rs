@@ -59,6 +59,11 @@ proof fn threaded_world_step(l:Layout,a:Seq<u32>,b:Seq<u32>,x:Snapshot,q:int)
     unchanged_non_jump(a,b,p);
     unchanged_non_jump(a,b,p+1);
     super::super::threaded_step(&l,x.0,x.1,x.2,a,b,p,q);
+    if tag(a[p]) == 75 {
+        let target = p+1+bx_of(a[p]);
+        unchanged_non_jump(a,b,target);
+        assert(iterator_prep_answer(l,x,a) == iterator_prep_answer(l,x,b)) by { reveal(iterator_prep_answer); }
+    }
     threaded_comparison(l,a,b,x,q);
     threaded_open_calls(l,a,b,x,None,(a.len()-p) as nat);
     assert(arithmetic_packet(l,x,a)==arithmetic_packet(l,x,b));

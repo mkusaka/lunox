@@ -177,6 +177,9 @@ proof fn replied_preceding_step(a:Seq<u32>,b:Seq<u32>,at:int,l:Layout,s:Snapshot
     assert(arithmetic_packet(l,s,a)==arithmetic_packet(l,s,b));
     assert(numeric_answer(l,s,a)==numeric_answer(l,s,b));
     assert(compare_answer(l,s,a)==compare_answer(l,s,b));
+    assert(iterator_prep_answer(l,s,a)==iterator_prep_answer(l,s,b)) by {
+        reveal(iterator_prep_answer);
+    }
 }
 
 // Probe a proper prefix against the real boundary word. A self jump
@@ -220,9 +223,14 @@ proof fn probe_agrees(l:Layout,code:Seq<u32>,s:Snapshot,at:int,cut:int)
             assert(probe[q]==sentinel());
             assert(tag(sentinel())==56) by(bit_vector);
         }
-        assert(vm::valid(&l,s.0,s.1,s.2,pc,probe));
-        assert(q<=cut);
+        assert(vm::valid(&l,s.0,s.1,s.2,pc,probe) || iterator_prep_answer(l,s,probe).is_some()) by {
+            reveal(world_enabled);
+        }
+        assert(0<=q<=cut) by { reveal(iterator_prep_answer); }
         assert(probe[q]==code[q]);
+        assert(iterator_prep_answer(l,s,probe)==iterator_prep_answer(l,s,code)) by {
+            reveal(iterator_prep_answer);
+        }
     }
     assert(vm::valid(&l,s.0,s.1,s.2,pc,probe)==vm::valid(&l,s.0,s.1,s.2,pc,code));
     assert(vm::valid(&l,s.0,s.1,s.2,pc,probe) ==>
