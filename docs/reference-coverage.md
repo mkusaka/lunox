@@ -55,6 +55,7 @@ separately profiled source and generated-binary comparisons.
 | `liolib.c` | 104/323 → 310/323 | 25/139 → 131/139 | Pipe capability, temp-file refusal and unreachable growth |
 | `lcorolib.c` | 94/100 → 95/100 | 31/37 → 33/37 | Stack and allocation refusal, unreachable status default |
 | `ldblib.c` | 235/245 → 241/245 | 91/106 → 101/106 | Stack refusal, C userdata slots and external hooks |
+| `loadlib.c` | 155/216 → 214/216 | 49/82 → 81/82 | Successful native root search unavailable in generic build |
 
 `base-coverage.lua` reaches the conversion failures and signed radix paths,
 finalizer GC rejection, loading modes and environments, and the `dofile`
@@ -131,6 +132,12 @@ and joining errors, and the debug console at EOF. The CLI syntax-error
 probe sends a separate console input stream. The remaining counters are
 stack-capacity refusal (37–38), success with userdata uservalue slots
 (70–83, only C-created with slots) and a C-installed hook (408–409).
+
+`package-coverage.lua` compares Lua loading failures and default results,
+path substitution, and the generic native-loader outcomes. The CLI probes
+exercise default path expansion at both startup buffer boundaries. The
+native root search success arm (591, 599–600) needs an actual resolved
+symbol; the generic build can only return an error there.
 
 ## Full baseline
 

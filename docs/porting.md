@@ -226,8 +226,10 @@ and pipes. The same check covers 35 nested entries in the reference
 including searchers, metatables and stream methods. This measures names
 and types only. The I/O and command integration tests exercise finalizer
 timing, iterator reachability and exit statuses without launching a shell.
-Environment initialization is opt-in. Lunox accepts `-h` as a help
-option. Parse error wording and C stack frames visible to error-object
+Environment initialization is opt-in. With `LUA_CPATH='prefix;;suffix'`,
+`--allow-env -e 'print(package.cpath)'` expands `;;` with Lunox's empty
+native search default; the reference inserts its compiled-in native paths.
+Lunox accepts `-h` as a help option. Parse error wording and C stack frames visible to error-object
 formatters can differ. The CLI comparison checks selected diagnostic
 fragments where program names and stack frames vary.
 The register boundary fixture checks the function slot, method receiver,

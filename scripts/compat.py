@@ -272,7 +272,8 @@ def lunox_args(name):
     # File probes use the in-memory file API, without host filesystem writes.
     return ("--temp-files",) if name in {"script-base-coverage", "script-debug-options",
                                         "script-table-sites", "script-deep-dofile-hook",
-                                        "script-io-coverage", "script-os-coverage"} else ()
+                                        "script-io-coverage", "script-os-coverage",
+                                        "script-package-coverage"} else ()
 
 
 def run(binary, source, *args):
