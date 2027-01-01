@@ -24,14 +24,15 @@ static void finish_resize(lua_State *L,PendingResize *pending,int commit) {
     *pending=(PendingResize){0};
 }
 
-static int begin_resize(lua_State *L,PendingResize *pending,int64_t id,uint64_t layout[2]) {
+static int begin_resize(lua_State *L,PendingResize *pending,int64_t id,uint64_t layout[2],
+                        void *(*allocate)(lua_State *,int,size_t)) {
     Identity **slot=identity_slot(L,id);
     ObjectAddress *address=(ObjectAddress *)*slot;
     /* An earlier lua_topointer could have failed after the peer
      * assigned its wire ID. Publish a local address on this retry. */
     int fresh=!address;
     if (fresh) {
-        address=constructor_alloc(L,LUA_TTABLE,sizeof(*address));
+        address=allocate(L,LUA_TTABLE,sizeof(*address));
         if (!address) return 0;
         *address=(ObjectAddress){.identity={NULL,id}};
         *slot=&address->identity;
@@ -45,7 +46,7 @@ static int begin_resize(lua_State *L,PendingResize *pending,int64_t id,uint64_t 
             pending->replacement[i]=address->capacity[i];
             continue;
         }
-        void *part=layout[i]<=SIZE_MAX ? constructor_alloc(L,0,(size_t)layout[i]) : NULL;
+        void *part=layout[i]<=SIZE_MAX ? allocate(L,0,(size_t)layout[i]) : NULL;
         if (!part) {
             finish_resize(L,pending,0);
             return 0;

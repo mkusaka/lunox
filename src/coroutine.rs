@@ -17,12 +17,12 @@ use crate::kernels::scoped::scoped;
 #[cfg(feature = "c-host")]
 use crate::kernels::transitions::host_entry;
 use crate::kernels::transitions::{
-    ChildStep, Failure, Follow, ResetStep, State, Unwound, begin_close, catching_boundary,
-    drive_children, enter_pairs, enter_protected, enter_resume_guards, enter_resume_level,
-    exchange, follow, kind, leave_boundary, leave_frame, pairs_results, park_activation,
-    park_child, pop_frame, protected_count, publish, push_frame, rebase_pairs, recover_closer,
-    recover_frames, rejoin_unwound, reset_frames, resume_body_error, resume_refusal, resume_state,
-    return_success, store_state,
+    ChildStep, Failure, Follow, ResetStep, State, Unwound, begin_thread_close, catching_boundary,
+    close_refusal, drive_children, enter_pairs, enter_protected, enter_resume_guards,
+    enter_resume_level, exchange, follow, kind, leave_boundary, leave_frame, pairs_results,
+    park_activation, park_child, pop_frame, protected_count, publish, push_frame, rebase_pairs,
+    recover_closer, recover_frames, rejoin_unwound, reset_frames, resume_body_error,
+    resume_thread_state, return_success, store_state,
 };
 
 pub(crate) enum Activation {
@@ -825,7 +825,7 @@ impl ResetClosing for Lua {
         let outcome = match step {
             // The call of the close method is itself a native level.
             Unwound::Closer(value) => {
-                match super::protected_native_error(self.native_depth - 1, self.sync_dispatches) {
+                match close_refusal(self.native_depth, self.sync_dispatches) {
                     Some(error) => {
                         self.pending_error = None;
                         Err(error.into())
@@ -1911,8 +1911,8 @@ impl Lua {
         let mut traced = Vec::new();
         let result = self.resume_traced(stack, action, outer, false, &mut traced, false);
         self.debug_state.guards = guards;
-        self.debug_state.stack_func = stack_func;
-        self.native_depth = outer;
+        exchange(&mut self.debug_state.stack_func, stack_func);
+        exchange(&mut self.native_depth, outer);
         if result.is_ok() || !self.unrecoverable() {
             for _ in traced {
                 self.debug_state.pop();
@@ -2032,7 +2032,7 @@ impl Lua {
         result
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     fn enter_child(
         &mut self,
         request: ResumeRequest,
@@ -2069,7 +2069,7 @@ impl Lua {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     fn leave_child(&mut self, child: Child, stop: Result<Stop>) -> Result<ByteExit> {
         let thread = child.entry.id;
         let result = self.leave_resume(child.stack, stop, child.entry);
@@ -2148,9 +2148,9 @@ impl Lua {
             Ok(action) => (action, None),
             Err(message) => (ByteExit::Return(Vec::new()), Some(message)),
         };
-        'resume: loop {
+        loop {
             let mut resumed_error = false;
-            let mut message = match refused.take() {
+            let message = match refused.take() {
                 Some(message) => message,
                 None => match self.run_stack(
                     stack,
@@ -2164,105 +2164,129 @@ impl Lua {
                     Err(msg) => msg,
                 },
             };
-            // Closing the running thread bypasses pcall recovery points.
-            let closing = self.threads.closing_self();
-            let Some((index, base)) = catching_boundary(stack, closing) else {
-                #[cfg(all(feature = "c-host", target_os = "linux"))]
-                if self.unrecoverable() {
-                    for entry in &mut *stack {
-                        if let Activation::Lua(frame) = entry {
-                            frame.reveal_inactive();
-                        }
-                    }
-                }
-                return Err(message);
-            };
-            // xpcall inspects the failing frames before unwinding. A
-            // successful __close resumes an already transformed error.
-            #[cfg(feature = "c-host")]
-            let resumed_error = resumed_error
-                || self
-                    .pending_error
-                    .as_ref()
-                    .is_some_and(|e| self.host_allocation_error(e));
-            if let Some(handler) = recovery_handler(&stack[index], resumed_error) {
-                // API protection has no Lua xpcall frame of its own.
-                let (handler, slot) = handler.resolve();
-                let slot = slot.or_else(|| {
-                    if base.is_none()
-                        && (synchronous_library || self.threads.yield_depth == Some(self.depth + 1))
-                    {
-                        self.debug_state.handler_slot()
-                    } else {
-                        None
-                    }
-                });
-                let outer = self.native_depth;
-                if !coroutine_resume {
-                    self.native_depth += normal_close_depth(stack);
-                }
-                self.pending_error = Some(if synchronous_library {
-                    self.with_dispatch_depth(|vm| vm.retry_handler(handler, slot, &message))
-                } else {
-                    self.retry_handler(handler, slot, &message)
-                });
-                self.native_depth = outer;
-                if self.threads.closing_self() {
-                    return Err(message);
-                }
-            }
-            // lua_resume catches the throw outside the native calls. The
-            // message handler saw the failing depth, while recovery runs
-            // from the resumer's saved level, even without an earlier yield.
-            if coroutine_resume {
-                rebase_pairs(stack, &mut self.native_depth, native_floor);
-            } else {
-                repay_region(
-                    stack,
-                    index + 1,
-                    &mut self.native_depth,
-                    native_floor,
-                    &mut self.sync_dispatches,
-                );
-            }
-            // Keep the register frames for pending closers, but remove
-            // failed activations from the debugger before entering __close.
-            while traced.last().is_some_and(|slot| *slot > index) {
-                traced.pop();
-                self.debug_state.pop();
-            }
-            if let Some(depth) = base {
-                while self.debug_state.stack.len() > depth {
-                    self.debug_state.pop()
-                }
-            } else if self.threads.yield_depth == Some(self.depth + 1) {
-                drop(self.debug_state.suspend_failed());
-            }
-            self.detach_failed_region(stack, index + 1);
-            let mut recovery = Recovering {
-                vm: self,
-                coroutine: coroutine_resume,
-            };
-            match recover_frames(stack, &mut recovery, index + 1, message) {
-                Ok(next) => message = next,
-                Err(next) => {
-                    let (next, refusal) = next?;
-                    action = next;
-                    if let Some(error) = refusal {
-                        self.pending_error = None;
-                        refused = Some(error.into());
-                    }
-                    continue 'resume;
-                }
-            }
-            let error = self.take_protected_error(&message);
-            // The protected region has ended, but pcall's return hook is
-            // still observable. An error there belongs to the outer caller.
-            leave_boundary(stack, base);
-            self.debug_state.drop_guard();
-            repay_boundary(&mut self.native_depth, native_floor, index, base);
-            action = ByteExit::Return(vec![Value::Bool(false), error]);
+            (action, refused) = self.recover_thread(
+                stack,
+                message,
+                resumed_error,
+                native_floor,
+                coroutine_resume,
+                traced,
+                synchronous_library,
+            )?;
         }
+    }
+
+    // Transfer to the protected call that catches the message, or return
+    // it. Its locals must not occupy the frame that nested runs recurse on.
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn recover_thread(
+        &mut self,
+        stack: &mut Stack,
+        message: String,
+        resumed_error: bool,
+        native_floor: usize,
+        coroutine_resume: bool,
+        traced: &mut Vec<usize>,
+        synchronous_library: bool,
+    ) -> Result<(ByteExit, Option<String>)> {
+        // Closing the running thread bypasses pcall recovery points.
+        let closing = self.threads.closing_self();
+        let Some((index, base)) = catching_boundary(stack, closing) else {
+            #[cfg(all(feature = "c-host", target_os = "linux"))]
+            if self.unrecoverable() {
+                for entry in &mut *stack {
+                    if let Activation::Lua(frame) = entry {
+                        frame.reveal_inactive();
+                    }
+                }
+            }
+            return Err(message);
+        };
+        // xpcall inspects the failing frames before unwinding. A
+        // successful __close resumes an already transformed error.
+        #[cfg(feature = "c-host")]
+        let resumed_error = resumed_error
+            || self
+                .pending_error
+                .as_ref()
+                .is_some_and(|e| self.host_allocation_error(e));
+        if let Some(handler) = recovery_handler(&stack[index], resumed_error) {
+            // API protection has no Lua xpcall frame of its own.
+            let (handler, slot) = handler.resolve();
+            let slot = slot.or_else(|| {
+                if base.is_none()
+                    && (synchronous_library || self.threads.yield_depth == Some(self.depth + 1))
+                {
+                    self.debug_state.handler_slot()
+                } else {
+                    None
+                }
+            });
+            let outer = self.native_depth;
+            if !coroutine_resume {
+                self.native_depth += normal_close_depth(stack);
+            }
+            self.pending_error = Some(if synchronous_library {
+                self.with_dispatch_depth(|vm| vm.retry_handler(handler, slot, &message))
+            } else {
+                self.retry_handler(handler, slot, &message)
+            });
+            self.native_depth = outer;
+            if self.threads.closing_self() {
+                return Err(message);
+            }
+        }
+        // lua_resume catches the throw outside the native calls. The
+        // message handler saw the failing depth, while recovery runs
+        // from the resumer's saved level, even without an earlier yield.
+        if coroutine_resume {
+            rebase_pairs(stack, &mut self.native_depth, native_floor);
+        } else {
+            repay_region(
+                stack,
+                index + 1,
+                &mut self.native_depth,
+                native_floor,
+                &mut self.sync_dispatches,
+            );
+        }
+        // Keep the register frames for pending closers, but remove
+        // failed activations from the debugger before entering __close.
+        while traced.last().is_some_and(|slot| *slot > index) {
+            traced.pop();
+            self.debug_state.pop();
+        }
+        if let Some(depth) = base {
+            while self.debug_state.stack.len() > depth {
+                self.debug_state.pop()
+            }
+        } else if self.threads.yield_depth == Some(self.depth + 1) {
+            drop(self.debug_state.suspend_failed());
+        }
+        self.detach_failed_region(stack, index + 1);
+        let mut recovery = Recovering {
+            vm: self,
+            coroutine: coroutine_resume,
+        };
+        let message = match recover_frames(stack, &mut recovery, index + 1, message) {
+            Ok(message) => message,
+            Err(next) => {
+                let (next, refusal) = next?;
+                if refusal.is_some() {
+                    self.pending_error = None;
+                }
+                return Ok((next, refusal.map(Into::into)));
+            }
+        };
+        let error = self.take_protected_error(&message);
+        // The protected region has ended, but pcall's return hook is
+        // still observable. An error there belongs to the outer caller.
+        leave_boundary(stack, base);
+        self.debug_state.drop_guard();
+        repay_boundary(&mut self.native_depth, native_floor, index, base);
+        Ok((ByteExit::Return(vec![Value::Bool(false), error]), None))
     }
 
     fn resume_thread(&mut self, id: usize, args: Values) -> std::result::Result<Values, Value> {
@@ -2287,7 +2311,7 @@ impl Lua {
     }
 
     // Depth is the Rust level of the library call that resumes.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     #[allow(clippy::type_complexity)]
     fn enter_resume(
         &mut self,
@@ -2301,20 +2325,8 @@ impl Lua {
         let counted = self.peer.is_none();
         #[cfg(not(feature = "c-host"))]
         let counted = true;
-        let Some(state) = self.threads.states.get_mut(&id) else {
-            let message = resume_refusal(
-                id,
-                self.threads.current,
-                remote_main,
-                None,
-                counted,
-                self.native_depth,
-            )
-            .unwrap_or("cannot resume dead coroutine");
-            return Err(bytes(message));
-        };
-        let (mut stack, mut action) = resume_state(
-            state,
+        let (mut stack, mut action) = resume_thread_state(
+            &mut self.threads.states,
             args,
             id,
             self.threads.current,
@@ -2391,7 +2403,7 @@ impl Lua {
         self.leave_resume(stack, outcome, entry)
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     fn leave_resume(
         &mut self,
         mut stack: Stack,
@@ -2583,8 +2595,8 @@ impl Lua {
         if !remote_main && id == 0 {
             return Err("cannot close a normal coroutine".into());
         }
-        let state = self.threads.states.entry(id).or_insert(State::Dead);
-        let Some((mut stack, error)) = begin_close(state, shutdown) else {
+        let Some((mut stack, error)) = begin_thread_close(&mut self.threads.states, id, shutdown)
+        else {
             return Err(format!(
                 "cannot close a {} coroutine",
                 self.threads.status(id)

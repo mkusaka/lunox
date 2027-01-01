@@ -2,6 +2,8 @@
 use super::{
     Key, Lua, Result, Value, Values, at, binary, gc, locals::Bindings, render, truth, unary,
 };
+use crate::kernels::binary_fallback::{BinaryRoute, binary_fallback, binary_route};
+use crate::kernels::index_chain::lookup_chain;
 
 // The native call starts with ordinary argument roots. On the first
 // guest callback, editable debug cells take over the live values.
@@ -301,7 +303,7 @@ impl Lua {
         }
     }
 
-    pub(super) fn metamethod(&self, v: &Value, field: &'static str) -> Option<Value> {
+    pub(crate) fn metamethod(&self, v: &Value, field: &'static str) -> Option<Value> {
         let mt = self.raw_metatable(v)?;
         // Printing plain strings and looking up methods need not build
         // the entire default metatable. Any field edit forces the slot.
@@ -503,33 +505,19 @@ impl Lua {
 
     pub(super) fn lookup_chain(
         &self,
-        mut base: Value,
+        base: Value,
         probe: impl Fn(usize) -> Option<Value>,
         key: impl FnOnce() -> Value,
     ) -> Result<Operation> {
-        for _ in 0..2000 {
-            if let Value::Table(id) = base
-                && let Some(raw) = probe(id)
-            {
-                return Ok(Operation::Ready(raw));
-            }
-            match self.metamethod(&base, "__index") {
-                None if matches!(base, Value::Table(_)) => return Ok(Operation::Ready(Value::Nil)),
-                None => return Err(index_error(&base)),
-                Some(f @ (Value::Function(_) | Value::Native(_))) => {
-                    return Ok(Operation::Call(f, vec![base, key()], "index"));
-                }
-                Some(other) => base = other,
-            }
-        }
-        // Each redirect ends with a raw lookup. The final one can
-        // still hit, but cannot start another metamethod dispatch.
-        if let Value::Table(id) = base
-            && let Some(raw) = probe(id)
-        {
-            return Ok(Operation::Ready(raw));
-        }
-        Err("'__index' chain too long; possible loop".into())
+        lookup_chain(self, base, probe, key)
+    }
+
+    pub(crate) fn index_error(&self, base: &Value) -> String {
+        index_error(base)
+    }
+
+    pub(crate) fn index_chain_error(&self) -> String {
+        "'__index' chain too long; possible loop".into()
     }
 
     // Generic rawset invalidates the negative handler cache even on
@@ -759,9 +747,10 @@ impl Lua {
     }
 
     pub(crate) fn prepare_binary(&mut self, op: &str, a: Value, b: Value) -> Result<Operation> {
-        let number = |v: &Value| matches!(v, Value::Int(_) | Value::Float(_));
-        let stringlike = |v: &Value| number(v) || matches!(v, Value::Bytes(_));
-        if op == ".." && stringlike(&a) && stringlike(&b) {
+        let route = binary_route(self, op, &a, &b);
+        if route == BinaryRoute::Join {
+            #[cfg(all(feature = "c-host", target_os = "linux"))]
+            let number = |v: &Value| matches!(v, Value::Int(_) | Value::Float(_));
             #[cfg(all(feature = "c-host", target_os = "linux"))]
             let (b, a) = if self.peer.is_some() {
                 let mut convert = |v: Value| -> Result<Value> {
@@ -801,13 +790,7 @@ impl Lua {
             self.host_concat_result(&value)?;
             return Ok(Operation::Ready(value));
         }
-        if numeric_primitive(op, &a, &b)
-            || (matches!(op, "<" | "<=" | ">" | ">=")
-                && matches!((&a, &b), (Value::Bytes(_), Value::Bytes(_))))
-            || (!matches!((&a, &b), (Value::Bytes(_), _) | (_, Value::Bytes(_)))
-                && self.raw_metatable(&a).is_none()
-                && self.raw_metatable(&b).is_none())
-        {
+        if route == BinaryRoute::Primitive {
             return binary(op, a, b).map(Operation::Ready);
         }
         self.prepare_binary_fallback(op, a, b)
@@ -818,95 +801,70 @@ impl Lua {
     pub(super) fn prepare_binary_fallback(
         &self,
         op: &str,
+        a: Value,
+        b: Value,
+    ) -> Result<Operation> {
+        binary_fallback(self, op, a, b)
+    }
+
+    pub(crate) fn binary_primitive(&self, op: &str, a: Value, b: Value) -> Result<Value> {
+        binary(op, a, b)
+    }
+
+    pub(crate) fn binary_fallback_reject(&self, err: String, event: &str) -> String {
+        format!("{err} (metamethod '{event}')")
+    }
+
+    pub(crate) fn binary_fallback_miss(
+        &self,
+        op: &str,
         mut a: Value,
         mut b: Value,
-    ) -> Result<Operation> {
+    ) -> Result<Value> {
         let number = |v: &Value| matches!(v, Value::Int(_) | Value::Float(_));
         let stringlike = |v: &Value| number(v) || matches!(v, Value::Bytes(_));
+        if numeric_primitive(op, &a, &b) {
+            let message = if matches!(op, "&" | "|" | "~" | "<<" | ">>") {
+                "number has no integer representation"
+            } else {
+                "attempt to perform arithmetic on a number value"
+            };
+            return Err(self.operand_message(message.into(), &b));
+        }
         if matches!(op, ">" | ">=") {
             std::mem::swap(&mut a, &mut b);
         }
-        let event = match op {
-            "==" | "~="
-                if a == b
-                    || !matches!(
-                        (&a, &b),
-                        (Value::Table(_), Value::Table(_))
-                            | (Value::Userdata(_), Value::Userdata(_))
-                    ) =>
-            {
-                return binary(op, a, b).map(Operation::Ready);
-            }
-            "==" | "~=" => "__eq",
-            "<" | ">" => "__lt",
-            "<=" | ">=" => "__le",
-            "+" => "__add",
-            "-" => "__sub",
-            "*" => "__mul",
-            "/" => "__div",
-            "//" => "__idiv",
-            "^" => "__pow",
-            "%" => "__mod",
-            "&" => "__band",
-            "|" => "__bor",
-            "~" => "__bxor",
-            "<<" => "__shl",
-            ">>" => "__shr",
-            ".." => "__concat",
-            _ => return binary(op, a, b).map(Operation::Ready),
-        };
-        let Some(f) = self
-            .metamethod(&a, event)
-            .or_else(|| self.metamethod(&b, event))
-        else {
-            if numeric_primitive(op, &a, &b) {
-                let message = if matches!(op, "&" | "|" | "~" | "<<" | ">>") {
-                    "number has no integer representation"
-                } else {
-                    "attempt to perform arithmetic on a number value"
-                };
-                return Err(self.operand_message(message.into(), &b));
-            }
-            if matches!(op, ">" | ">=") {
-                std::mem::swap(&mut a, &mut b);
-            }
-            if matches!(op, "<" | ">" | "<=" | ">=") {
-                let (left, right) = (self.type_bytes(&a), self.type_bytes(&b));
-                let raw = if left == right {
-                    [b"attempt to compare two ".as_slice(), &left, b" values"].concat()
-                } else {
-                    [b"attempt to compare ".as_slice(), &left, b" with ", &right].concat()
-                };
-                return Err(self.debug_state.argument_text(raw));
-            }
-            if op != ".." && matches!((&a, &b), (Value::Bytes(_), _) | (_, Value::Bytes(_))) {
-                let operand = if number(&a) { &b } else { &a };
-                let kind = if matches!(op, "&" | "|" | "~" | "<<" | ">>") {
-                    "bitwise operation"
-                } else {
-                    "arithmetic"
-                };
-                return Err(self.typed_message(
-                    format!("attempt to perform {kind} on a ").as_bytes(),
-                    operand,
-                    b" value",
-                ));
-            }
-            let operand = if stringlike(&a) { &b } else { &a };
-            if matches!(
+        if matches!(op, "<" | ">" | "<=" | ">=") {
+            let (left, right) = (self.type_bytes(&a), self.type_bytes(&b));
+            let raw = if left == right {
+                [b"attempt to compare two ".as_slice(), &left, b" values"].concat()
+            } else {
+                [b"attempt to compare ".as_slice(), &left, b" with ", &right].concat()
+            };
+            return Err(self.debug_state.argument_text(raw));
+        }
+        if op != ".." && matches!((&a, &b), (Value::Bytes(_), _) | (_, Value::Bytes(_))) {
+            let operand = if number(&a) { &b } else { &a };
+            let kind = if matches!(op, "&" | "|" | "~" | "<<" | ">>") {
+                "bitwise operation"
+            } else {
+                "arithmetic"
+            };
+            return Err(self.typed_message(
+                format!("attempt to perform {kind} on a ").as_bytes(),
                 operand,
-                Value::Table(_) | Value::Userdata(_) | Value::UpvalueId(_)
-            ) {
-                let value = operand.clone();
-                return binary(op, a, b)
-                    .map(Operation::Ready)
-                    .map_err(|err| self.operand_message(err, &value));
-            }
-            return binary(op, a, b).map(Operation::Ready);
-        };
-        self.check_callable(&f)
-            .map_err(|err| format!("{err} (metamethod '{}')", &event[2..]))?;
-        Ok(Operation::Call(f, vec![a, b], &event[2..]))
+                b" value",
+            ));
+        }
+        let operand = if stringlike(&a) { &b } else { &a };
+        if matches!(
+            operand,
+            Value::Table(_) | Value::Userdata(_) | Value::UpvalueId(_)
+        ) {
+            let value = operand.clone();
+            return binary(op, a, b).map_err(|err| self.operand_message(err, &value));
+        }
+        binary(op, a, b)
     }
 }
 

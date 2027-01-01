@@ -117,6 +117,12 @@ pub(super) closed spec fn writes(l:&Layout,cells:Seq<Value>,w:u32) -> Seq<Value>
     cells.update(a_of(w),Value::FloatImmediate(z))
 }
 
+pub(super) proof fn retargets(l:&Layout,cells:Seq<Value>,w:u32,v:u32)
+    requires admitted(l,cells,w), tag(v)==tag(w), b_of(v)==b_of(w), c_of(v)==c_of(w), a_of(v)<l.regs.len(),
+    ensures admitted(l,cells,v), writes(l,cells,v)==cells.update(a_of(v),writes(l,cells,w)[a_of(w)]),
+{
+}
+
 pub(super) fn apply(l:&Layout,cells:&mut Vec<Value>,w:u32)
     requires admitted(l,old(cells)@,w),
     ensures final(cells)@==writes(l,old(cells)@,w),final(cells).len()==old(cells).len(),

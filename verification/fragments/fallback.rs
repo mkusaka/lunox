@@ -36,12 +36,22 @@ pub(crate) open spec fn plan(w:u32, regs:Seq<Value>, constants:Seq<Value>) -> Re
     }
 }
 
+pub(crate) open spec fn fallback_operands_ok(h:Instruction) -> bool {
+    46 <= tag(h.0) <= 48 && 6 <= c_of(h.0) <= 17
+}
+
+pub(crate) open spec fn fallback_operands_post(r:Frame, h:Instruction, out:Result<(Value,Value)>) -> bool {
+    plan(h.0,r.regs@,r.constants@) == match out {
+        Ok((x,y)) => Ok(((c_of(h.0)-6) as usize,x,y)),
+        Err(_) => Err(()),
+    }
+}
+
 fn prepare(r:&Frame, helper:Instruction) -> (out:Result<Plan>)
     requires 46 <= tag(helper.0) <= 48,
     ensures out == plan(helper.0,r.regs@,r.constants@),
 {
-    let event = helper.c().checked_sub(6).ok_or(())?;
-    if event >= 12 { return Err(()); }
+    let event = arithmetic_event_index(helper.c()).ok_or(())?;
     let (x,y) = arithmetic_operands(r,helper)?;
     Ok((event,x,y))
 }

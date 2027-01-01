@@ -21,6 +21,12 @@ pub(crate) closed spec fn ended(g: Gen, x: Ctx, code: Seq<u32>, c: Snapshot, d: 
     reaches(x.l, code, c, d) && d.3 == g.code.len() && d.0.len() == c.0.len() && store(g, x, d) == t
 }
 
+pub(super) proof fn ended_at(g: Gen, x: Ctx, code: Seq<u32>, c: Snapshot, d: Snapshot, t: Store)
+    requires ended(g,x,code,c,d,t),
+    ensures reaches(x.l,code,c,d), d.3==g.code.len(), store(g,x,d)==t,
+{
+}
+
 // The simulation theorem for a statement. Scratch registers above the
 // locals are free afterwards.
 pub(crate) closed spec fn performs(a: Gen, b: Gen, act: Act) -> bool {
@@ -285,38 +291,57 @@ pub(crate) closed spec fn keeps_receivers(x: Ctx, refs: Seq<Ref>, before: Store,
 }
 
 // Evaluate the value above the place's registers, then store it.
-pub(crate) closed spec fn field_stored(a: Gen, b: Gen, p: Place, e: Expr) -> bool {
+pub(crate) closed spec fn field_stored(a: Gen, b: Gen, p: Place, e: Expr, lo: int) -> bool {
     forall |x: Ctx, code: Seq<u32>, c: Snapshot, r: Ref| #[trigger] starts(a.code.len() as int, b, x, code, c)
         && #[trigger] denotes(x, c.0, p, r) && eval(e, a.scope, x, store(b, x, c)).is_some()
-        && keeps_receiver(x, r, store(b, x, c).outside, eval(e, a.scope, x, store(b, x, c)).unwrap().1.outside)
+        && (!(p is Upfield) || keeps_receiver(x, r, store(b, x, c).outside, eval(e, a.scope, x, store(b, x, c)).unwrap().1.outside))
         && put_ref(x, eval(e, a.scope, x, store(b, x, c)).unwrap().1, r,
             eval(e, a.scope, x, store(b, x, c)).unwrap().0).is_some() ==>
         exists |d: Snapshot| #[trigger] field_done(x, code, c, d, r, eval(e, a.scope, x, store(b, x, c)).unwrap().0,
-            eval(e, a.scope, x, store(b, x, c)).unwrap().1, b.code.len() as int, a.top)
+            eval(e, a.scope, x, store(b, x, c)).unwrap().1, b.code.len() as int, lo)
 }
 
-proof fn constant_field(a: Gen, mid: Gen, b: Gen, op: Op, t: usize, i: usize, e: Expr, k: Constant, at: int)
+pub(super) proof fn run_field_store(a: Gen, b: Gen, x: Ctx, code: Seq<u32>, c: Snapshot, p: Place, r: Ref,
+                                     e: Expr, lo: int, v: Value, s: Store) -> (d: Snapshot)
+    requires field_stored(a,b,p,e,lo), starts(a.code.len() as int,b,x,code,c), denotes(x,c.0,p,r),
+        eval(e,a.scope,x,store(b,x,c))==Some((v,s)), put_ref(x,s,r,v).is_some(), 0<=b.top<=lo,
+        p is Upfield ==> keeps_receiver(x,r,store(b,x,c).outside,s.outside),
+    ensures reaches(x.l,code,c,d), d.3==b.code.len(), frame(x,c.0,d.0,lo,0,false),
+        store(b,x,d)==put_ref(x,s,r,v).unwrap(),
+{
+    let d=choose |d:Snapshot| #[trigger] field_done(x,code,c,d,r,v,s,b.code.len() as int,lo);
+    eval_locals(e,a.scope,x,store(b,x,c));
+    assert(s.locals==c.0.take(b.top));
+    assert(c.0.take(b.top).len()==b.top && d.0.take(b.top).len()==b.top);
+    assert forall |j:int| 0<=j<b.top implies #[trigger] d.0.take(b.top)[j]==s.locals[j] by {
+        assert(d.0[j]==c.0[j]);
+    }
+    assert(d.0.take(b.top) =~= s.locals);
+    d
+}
+
+proof fn constant_field(a: Gen, mid: Gen, b: Gen, op: Op, t: usize, i: usize, e: Expr, k: Constant, at: int, lo: int)
     requires
         sane(a), extended(a, mid), stands_constant(e, k), 0 <= at < mid.constants.len(), same_constant(mid.constants[at], k),
         emitted(mid, b, op.number(), t as int, i as int, at, true),
-    ensures grows(a, b), forall |p: Place| #[trigger] field_of(op, t, i) == Some(p) ==> field_stored(a, b, p, e),
+    ensures grows(a, b), forall |p: Place| #[trigger] field_of(op, t, i) == Some(p) ==> field_stored(a, b, p, e, lo),
 {
     grown(a, mid, b);
     if let Some(p) = field_of(op, t, i) {
         assert forall |x: Ctx, code: Seq<u32>, c: Snapshot, r: Ref| #[trigger] starts(a.code.len() as int, b, x, code, c)
             && #[trigger] denotes(x, c.0, p, r) && eval(e, a.scope, x, store(b, x, c)).is_some()
-            && keeps_receiver(x, r, store(b, x, c).outside, eval(e, a.scope, x, store(b, x, c)).unwrap().1.outside)
+            && (!(p is Upfield) || keeps_receiver(x, r, store(b, x, c).outside, eval(e, a.scope, x, store(b, x, c)).unwrap().1.outside))
             && put_ref(x, eval(e, a.scope, x, store(b, x, c)).unwrap().1, r,
                 eval(e, a.scope, x, store(b, x, c)).unwrap().0).is_some() implies
             exists |d: Snapshot| #[trigger] field_done(x, code, c, d, r, eval(e, a.scope, x, store(b, x, c)).unwrap().0,
-                eval(e, a.scope, x, store(b, x, c)).unwrap().1, b.code.len() as int, a.top) by {
+                eval(e, a.scope, x, store(b, x, c)).unwrap().1, b.code.len() as int, lo) by {
             assert(code[c.3] == b.code[c.3]);
             assert(b.constants[at] == mid.constants[at]);
             assert(x.l.constants@[at] == constant_value(b.constants[at], x.l));
             store_step(b, x, code, c, p, r, at, true);
             let d = written(x, c, r, x.l.constants@[at], c.3 + 1);
             let out = eval(e, a.scope, x, store(b, x, c)).unwrap();
-            field_committed(x, code, c, c, d, r, out.0, out.1, b.code.len() as int, a.top);
+            field_committed(x, code, c, c, d, r, out.0, out.1, b.code.len() as int, lo);
         }
     }
 }
@@ -327,7 +352,7 @@ proof fn register_field(a: Gen, begin: Gen, read: Gen, b: Gen, op: Op, t: usize,
         emitted(read, b, op.number(), t as int, i as int, reg, false),
     ensures
         grows(a, b),
-        forall |p: Place| #[trigger] field_of(op, t, i) == Some(p) && settled(p, lo) ==> field_stored(a, b, p, e),
+        forall |p: Place| #[trigger] field_of(op, t, i) == Some(p) && settled(p, lo) ==> field_stored(a, b, p, e, lo),
 {
     grown(a, begin, read);
     grown(a, read, b);
@@ -337,11 +362,11 @@ proof fn register_field(a: Gen, begin: Gen, read: Gen, b: Gen, op: Op, t: usize,
         if settled(p, lo) {
             assert forall |x: Ctx, code: Seq<u32>, c: Snapshot, r: Ref| #[trigger] starts(start, b, x, code, c)
                 && #[trigger] denotes(x, c.0, p, r) && eval(e, a.scope, x, store(b, x, c)).is_some()
-                && keeps_receiver(x, r, store(b, x, c).outside, eval(e, a.scope, x, store(b, x, c)).unwrap().1.outside)
+                && (!(p is Upfield) || keeps_receiver(x, r, store(b, x, c).outside, eval(e, a.scope, x, store(b, x, c)).unwrap().1.outside))
                 && put_ref(x, eval(e, a.scope, x, store(b, x, c)).unwrap().1, r,
                     eval(e, a.scope, x, store(b, x, c)).unwrap().0).is_some() implies
                 exists |d: Snapshot| #[trigger] field_done(x, code, c, d, r, eval(e, a.scope, x, store(b, x, c)).unwrap().0,
-                    eval(e, a.scope, x, store(b, x, c)).unwrap().1, b.code.len() as int, a.top) by {
+                    eval(e, a.scope, x, store(b, x, c)).unwrap().1, b.code.len() as int, lo) by {
                 let s = store(b, x, c);
                 earlier(start, read, b, x, code, c);
                 let d = run(start, read, meaning(e, a.scope), reg, low, false, x, code, c);
@@ -351,7 +376,7 @@ proof fn register_field(a: Gen, begin: Gen, read: Gen, b: Gen, op: Op, t: usize,
                 store_step(b, x, code, d, p, r, reg, false);
                 let f = written(x, d, r, out.0, d.3 + 1);
                 join(x.l, code, c, d, f);
-                field_committed(x, code, c, d, f, r, out.0, out.1, b.code.len() as int, a.top);
+                field_committed(x, code, c, d, f, r, out.0, out.1, b.code.len() as int, lo);
             }
         }
     }
@@ -363,7 +388,7 @@ proof fn register_field(a: Gen, begin: Gen, read: Gen, b: Gen, op: Op, t: usize,
 proof fn kept_place(x: Ctx, a: Seq<Value>, b: Seq<Value>, p: Place, r: Ref, lo: int)
     requires
         frame(x, a, b, lo, 0, false), denotes(x, a, p, r), settled(p, lo), x.l.regs.len() <= a.len(),
-        keeps_receiver(x, r, a.skip(x.l.regs.len() as int), b.skip(x.l.regs.len() as int)),
+        p is Upfield ==> keeps_receiver(x, r, a.skip(x.l.regs.len() as int), b.skip(x.l.regs.len() as int)),
         forall |i: int| 0 <= i < x.l.up.len() ==> x.l.regs.len() <= #[trigger] x.l.up@[i] < a.len(),
     ensures denotes(x, b, p, r),
 {
@@ -1169,8 +1194,8 @@ proof fn stored_all(a: Gen, ready: Gen, b: Gen, places: Seq<Place>, values: Seq<
     }
 }
 
-proof fn one_field(a: Gen, b: Gen, places: Seq<Place>, values: Seq<Expr>)
-    requires places.len() == 1, values.len() == 1, grows(a, b), field_stored(a, b, places[0], values[0]),
+proof fn one_field(a: Gen, b: Gen, places: Seq<Place>, values: Seq<Expr>, lo: int)
+    requires places.len() == 1, values.len() == 1, grows(a, b), a.top <= lo, field_stored(a, b, places[0], values[0], lo),
         !(places[0] is Local || places[0] is Upvalue),
     ensures fills(a, b, places, values),
 {
@@ -1188,7 +1213,7 @@ proof fn one_field(a: Gen, b: Gen, places: Seq<Place>, values: Seq<Expr>)
         assert(vs[0] == v);
         assert(keeps_receiver(x, refs[0], s.outside, u.outside));
         puts_one(x, u, refs, vs);
-        let d = choose |d: Snapshot| #[trigger] field_done(x, code, c, d, refs[0], v, u, b.code.len() as int, a.top);
+        let d = choose |d: Snapshot| #[trigger] field_done(x, code, c, d, refs[0], v, u, b.code.len() as int, lo);
         eval_locals(values[0], a.scope, x, s);
         assert(d.0.take(b.top) =~= u.locals);
         assert(ended(b, x, code, c, d, put_ref(x, u, refs[0], v).unwrap()));
@@ -1416,7 +1441,7 @@ proof fn all_declared(a: Gen, ready: Gen, b: Gen, names: Seq<String>, values: Se
 // reads. What the callee does with the window is any effect at all.
 
 // A call or `...` last in a list leaves all its values.
-pub(crate) closed spec fn opens(e: Expr) -> bool { e is Call || e is Method || e is Vararg }
+pub(crate) open spec fn opens(e: Expr) -> bool { e is Call || e is Method || e is Vararg }
 
 pub(crate) closed spec fn tail_open(es: Seq<Expr>) -> bool { es.len() > 0 && opens(es.last()) }
 
@@ -3282,7 +3307,7 @@ pub(crate) closed spec fn runs(a: Gen, b: Gen, act: Blocks) -> bool {
 }
 
 // Words with no pending break run off their end, as `performs` says.
-proof fn unbroken_runs(a: Gen, b: Gen, act: Blocks, x: Ctx, code: Seq<u32>, c: Snapshot)
+pub(super) proof fn unbroken_runs(a: Gen, b: Gen, act: Blocks, x: Ctx, code: Seq<u32>, c: Snapshot)
     requires runs(a, b, act), a.exits == b.exits, begins(a.code.len() as int, b, x, code, c),
         super::super::capture::detached(&x.l, a.top), act(x, store(a, x, c)).is_some(),
     ensures ({
@@ -4935,7 +4960,7 @@ proof fn counted_step(a: Gen, b: Gen, st: Stmt, name: String, first: Expr, last:
 
 #[path = "../../src/kernels/statement.rs"]
 mod kernels;
-pub(crate) use kernels::{call, concat, store_field};
+pub(crate) use kernels::{call, concat, multiple, store_field};
 
 verus! {
 pub(crate) proof fn constructor_places(t:usize,k:usize)

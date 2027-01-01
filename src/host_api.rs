@@ -46,6 +46,12 @@ struct FileReply {
     received: Option<(i64, i64, Vec<u8>)>,
 }
 
+#[derive(Default)]
+pub(super) struct LoadScope {
+    pub(super) source: Option<Rc<Vec<u8>>>,
+    pub(super) cache: Option<(usize, usize)>,
+}
+
 pub(super) struct Peer {
     #[cfg(target_os = "linux")]
     pub(super) windows: super::host_windows::Windows,
@@ -63,8 +69,8 @@ pub(super) struct Peer {
     allocation_error: std::rc::Weak<Vec<u8>>,
     external: Vec<(Handle, std::rc::Weak<Vec<u8>>, bool)>,
     copies: host_copies::Copies,
-    // The C protected load holds its source across emergency GC and refills.
-    pub(super) load_sources: Vec<Option<Rc<Vec<u8>>>>,
+    // C protected loads can nest within a reader.
+    pub(super) loads: Vec<LoadScope>,
     pub(super) custom_allocator: bool,
     pub(super) extra_string_kib: u32,
     streams: std::collections::HashMap<i64, host_random::Stream>,
@@ -418,7 +424,7 @@ impl Lua {
             allocation_error: std::rc::Weak::new(),
             external: vec![],
             copies: host_copies::Copies::initial()?,
-            load_sources: Vec::new(),
+            loads: Vec::new(),
             custom_allocator: false,
             extra_string_kib: 0,
             #[cfg(target_os = "linux")]
@@ -1325,6 +1331,65 @@ impl Lua {
     }
 
     #[cfg(target_os = "linux")]
+    pub(super) fn host_parser_cache(&mut self) -> Result<usize> {
+        let cache = self.guest_table()?;
+        // Keep the cache live until the guest parser finishes or the C
+        // parser anchors it, including collection between attempts.
+        self.roots.value(&Table(cache));
+        let object = super::gc::Object::Table(cache);
+        let wire = self.peer.as_mut().ok_or("no host")?.identity(object)?;
+        if Self::host_reserve(Reply::ParserCache, wire, &[])? {
+            return Ok(cache);
+        }
+        self.host_parser_retry()?;
+        if Self::host_reserve(Reply::ParserCache, wire, &[])? {
+            return Ok(cache);
+        }
+        self.peer.as_mut().unwrap().identities.remove(&object);
+        self.host_quota_error().map(|()| cache)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn host_c_parser_cache(&mut self, anchor: usize, old_hash_bytes: u64) -> Result<()> {
+        let cache = self.host_parser_cache()?;
+        let key = Key::Table(cache);
+        let layout = self.tables[anchor].parser_cache_blocks()?;
+        let wire = *self
+            .peer
+            .as_ref()
+            .and_then(|peer| peer.identities.get(&super::gc::Object::Table(anchor)))
+            .ok_or("missing parser anchor")?;
+        let approved = if layout[0] > old_hash_bytes {
+            Some((wire, self.host_approve_parser_resize(wire, layout)?))
+        } else {
+            None
+        };
+        let result = if matches!(approved, Some((_, false))) {
+            Ok(())
+        } else {
+            self.tables[anchor].prepare_insert(&key)
+        };
+        self.host_finish_resize(approved, result)?;
+        self.set(anchor, key, Table(cache));
+        let scope = self
+            .peer
+            .as_mut()
+            .and_then(|peer| peer.loads.last_mut())
+            .ok_or("missing load scope")?;
+        scope.cache = Some((anchor, cache));
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn host_approve_parser_resize(&mut self, wire: i64, layout: [u64; 2]) -> Result<bool> {
+        if Self::host_approve(Reply::ParserResize, wire, layout)? {
+            return Ok(true);
+        }
+        self.host_parser_retry()?;
+        Self::host_approve(Reply::ParserResize, wire, layout)
+    }
+
+    #[cfg(target_os = "linux")]
     fn host_parser_retry(&mut self) -> Result<()> {
         // Parser roots still own the partly constructed closure and anchor.
         // The client has acknowledged the refusal and can process frees.
@@ -1351,7 +1416,7 @@ impl Lua {
             .get(&super::gc::Object::Table(anchor))
             .ok_or("missing parser anchor")?;
         let layout = super::storage::capacity_blocks(0, 2);
-        let approved = Self::host_approve(Reply::BeginResize, wire, layout)?;
+        let approved = self.host_approve_parser_resize(wire, layout)?;
         self.host_finish_resize(Some((wire, approved)), Ok(()))
     }
 
@@ -2589,7 +2654,7 @@ impl Lua {
                     // lua_load catches every error up to "loadend".
                     self.debug_state.add_guards(1);
                     if let Some(peer) = &mut self.peer {
-                        peer.load_sources.push(None);
+                        peer.loads.push(LoadScope::default());
                     }
                 }
                 n = s.top();
@@ -2597,13 +2662,13 @@ impl Lua {
             "loadend" => {
                 self.debug_state.drop_guard();
                 if let Some(peer) = &mut self.peer {
-                    peer.load_sources.pop();
+                    peer.loads.pop();
                 }
                 n = s.top();
             }
             "parsersource" => {
                 let peer = self.peer.as_mut().ok_or("no host")?;
-                let slot = peer.load_sources.last_mut().ok_or("missing load scope")?;
+                let slot = &mut peer.loads.last_mut().ok_or("missing load scope")?.source;
                 // An allocation retry reuses the same source object.
                 let label = match slot {
                     Some(label) => label.clone(),
@@ -2614,6 +2679,12 @@ impl Lua {
                     }
                 };
                 return peer.copies.expose(&label);
+            }
+            #[cfg(target_os = "linux")]
+            "parsercache" => {
+                let anchor = table_id(s.get(-1))?;
+                let hash_bytes = u64::try_from(a).map_err(|_| "invalid parser anchor layout")?;
+                self.host_c_parser_cache(anchor, hash_bytes)?;
             }
             "toclose" | "closeslot" => {
                 let slot = count(if a < 0 { s.top() + 1 + a } else { a })?;
@@ -2905,6 +2976,15 @@ impl Lua {
                         let Function(id) = function else {
                             return Err("missing loaded function".into());
                         };
+                        if let Some((anchor, cache)) = self
+                            .peer
+                            .as_mut()
+                            .and_then(|peer| peer.loads.last_mut()?.cache.take())
+                        {
+                            // Closing the parser clears the key. When it aborts,
+                            // a reader that retained the anchor keeps the cache.
+                            self.set(anchor, Key::Table(cache), Nil);
+                        }
                         #[cfg(target_os = "linux")]
                         self.host_loaded_literals(id)?;
                         n = -self

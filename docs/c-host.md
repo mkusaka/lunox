@@ -104,23 +104,32 @@ Two differences remain, and the script normalizes only those.
   checks allocator refusal and retry for streamed and contiguous
   buffers.
   The `load-reader` and `api-reader` rows compare the distinct outcomes
-  for the full trace. Hard refusals through ordinal 17 for the guest reader
-  and ordinal 15 for the C reader compare raw ordinals, sizes, request
+  for the full trace. Hard refusals through ordinal 19 for the guest reader
+  and ordinal 18 for the C reader compare raw ordinals, sizes, request
   counts, status, stack values and finalizers. The three recovered rows
   in each calling mode compare the same fields with the total request
   count omitted. The guest parser reserves the initial 32-byte lexer
-  buffer after the source name and before growing the scanner anchor.
-  A refusal runs emergency GC before retry, and the parser releases
-  the buffer when the protected load finishes. Its main prototype reserves a 64-byte
+  buffer and 48-byte main constant-cache table header after the source
+  name and before growing the scanner anchor. A refusal of these allocations
+  or the anchor growth runs emergency GC before retry. The parser releases
+  the buffer when the protected load finishes. The cache becomes collectible.
+  The quota fixture checks the cache remains live across collections in the
+  reader and that the retry can reclaim the first reader's discarded userdata.
+  The C parser also reserves the main cache and adds it to the scanner
+  anchor with the cache itself as the key and value. A successful parse
+  removes the entry. After a syntax error, the entry survives while a
+  reader holds the anchor. The matrix checks nested reads, contiguous
+  buffers, both outcomes of a retry, and heap balance. For C and guest
+  readers it checks reclamation before retrying the 48-byte anchor growth.
+  The main prototype reserves a 64-byte
   descriptor vector for `_ENV`, then shrinks it to 16 bytes after EOF.
   The late refusal compares request sizes, retry count, status, stack
   values and finalizers. The quota fixture also checks heap balance
   after accepting the shrink immediately, accepting its retry, and
   refusing both attempts. In the no-refusal rows Lua makes 31 and 24
-  requests. Lunox makes 25 and 16. The guest reader next differs at
-  ordinal 18, where Lua allocates the constant cache. The C reader
-  differs at ordinal 16, where Lua allocates the constant cache
-  before growing the scanner anchor and instruction vector.
+  requests. Lunox makes 26 and 18. The guest reader next differs at
+  ordinal 20, where Lua first grows the main instruction vector. The C
+  reader next differs at ordinal 19, where Lua grows the line delta vector.
 * `lua_gettop` in a C call hook on a Lua function counts its registers in
   Lua, including stale values. In the `api-hook` row these are the
   global `string` table and the string type's metatable, left on the
@@ -157,8 +166,14 @@ Two differences remain, and the script normalizes only those.
   the last library. The fourth slot retains its userdata through a full
   collection, while userdata displaced from the third slot finalizes
   during that collection. The fixture compares source and binary
-  closures. Fresh library opens can leave deeper scratch values from
-  table growth and library initializers. Their projections remain open.
+  closures. A fresh string-only selection exposes eight scratch slots
+  with the default allocator, plain empty globals and loaded tables, and
+  incremental collection stopped between cycles. The fixture installs
+  the hook after opening the library. It checks four combinations of
+  spare hash capacity, retained values beyond the written slots, and
+  clearing by full collection, with source and binary closures and an
+  optional caller slot. Other fresh library opens can leave deeper scratch
+  values from table growth and library initializers.
   A scalar integer push followed by a pop preserves an already saved inactive
   suffix in both the base C call window and a nested C-to-Lua call window; the
   fixture checks its marker, userdata root and finalizer timing. Each native

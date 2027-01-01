@@ -1,8 +1,9 @@
 //! Lowered NEWTABLE/SETLIST words and their successful raw-table steps.
 use super::*;
 use crate::bindings::constructor as table;
+use table::{constructor_batch,constructor_hints};
 use crate::bindings::interleave as vm;
-use super::statement::{constructor_places,field_of,field_stored,store_field};
+use super::statement::{constructor_places,field_of,field_stored,store_field,run_field_store,put_ref,multiple,opens};
 
 #[path = "../../src/kernels/table_lowering.rs"]
 mod kernels;
@@ -166,6 +167,99 @@ proof fn constructor_publishes_batch(a:Gen,b:Gen,l:&Layout,cells:Seq<Value>,log:
     reveal_with_fuel(vm::trace,2);
 }
 
+// Live part of a constructor frame. The receiver and queued values must
+// survive a field evaluation; scratch registers start just above them.
+spec fn list_window(cells:Seq<Value>,dest:int,id:usize,values:Seq<Value>) -> bool {
+    &&& 0<=dest<=dest+values.len()<cells.len()
+    &&& cells[dest]==Value::Table(id)
+    &&& forall |i:int| 0<=i<values.len() ==> #[trigger] cells[dest+1+i]==values[i]
+}
+
+proof fn list_field_evaluates(a:Gen,b:Gen,e:Expr,x:Ctx,code:Seq<u32>,c:Snapshot,dest:int,id:usize,values:Seq<Value>)
+    -> (d:Snapshot)
+    requires
+        grows(a,b), a.top<=dest,
+        emits(a,b,e,dest+1+values.len(),dest+1+values.len(),false),
+        starts(a.code.len() as int,b,x,code,c), list_window(c.0,dest,id,values),
+        eval(e,a.scope,x,store(a,x,c)).is_some(),
+    ensures ({
+        let (v,s)=eval(e,a.scope,x,store(a,x,c)).unwrap();
+        &&& lands(b,x,code,c,(v,s),d,dest+1+values.len(),dest+1+values.len(),false)
+        &&& list_window(d.0,dest,id,values.push(v))
+        &&& store(b,x,d)==s
+    }),
+{
+    earlier(a.code.len() as int,a,b,x,code,c);
+    let next=dest+1+values.len();
+    let (v,s)=eval(e,a.scope,x,store(a,x,c)).unwrap();
+    let d=run(a.code.len() as int,b,meaning(e,a.scope),next,next,false,x,code,c);
+    assert(d.0.take(b.top) =~= c.0.take(b.top));
+    assert forall |i:int| 0<=i<values.push(v).len() implies
+        #[trigger] d.0[dest+1+i]==values.push(v)[i] by {
+        if i<values.len() { assert(d.0[dest+1+i]==c.0[dest+1+i]); }
+    }
+    d
+}
+
+// Publication is independent of how pending expressions were lowered.
+// Keep the exact resulting log for the next field, not just key readback.
+proof fn flush_list_window(a:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,
+                           dest:int,id:usize,stored:int,values:Seq<Value>)
+    requires
+        table_emitted(a,b,false,dest,values.len() as int,stored),
+        starts(a.code.len() as int,b,x,code,c), list_window(c.0,dest,id,values),
+        0<values.len(), dest+values.len()<x.l.regs.len(), c.1.len()+values.len()<=usize::MAX,
+    ensures reaches(x.l,code,c,(c.0,table::publish_values(c.1,id,stored,values,values.len()),c.2,b.code.len() as int)),
+{
+    let start=a.code.len() as int;
+    let words=choose |words:(Instruction,Option<Instruction>)| table_tail(a,b,words)
+        && table_words_shape(false,dest,values.len() as int,stored,words);
+    let w=words.0.0;
+    assert(code[start]==b.code[start]==w);
+    assert(1u32<<15u32==32768u32) by(bit_vector);
+    assert(table::extended(w)==words.1.is_some());
+    if words.1.is_some() { assert(code[start+1]==b.code[start+1]==words.1.unwrap().0); }
+    let hi=table::high(w,code,start);
+    assert(hi==stored/1024);
+    assert(stored==(stored/1024)*1024+stored%1024);
+    table::admit_setlist(&x.l,c.0,c.1,c.2,w,hi);
+    table::setlist_publish(&x.l,c.0,c.1,c.2,w,hi,values);
+    once(x.l,code,c);
+}
+
+// One completed batch iteration: the list expression is evaluated only
+// once and all queued values are then published at their source positions.
+proof fn list_batch_finishes(a:Gen,m:Gen,b:Gen,e:Expr,x:Ctx,code:Seq<u32>,c:Snapshot,
+                             dest:int,id:usize,stored:int,values:Seq<Value>)
+    -> (done:Snapshot)
+    requires
+        grows(a,m), a.top<=dest,
+        emits(a,m,e,dest+1+values.len(),dest+1+values.len(),false),
+        table_emitted(m,b,false,dest,values.len() as int+1,stored),
+        starts(a.code.len() as int,b,x,code,c), list_window(c.0,dest,id,values),
+        eval(e,a.scope,x,store(a,x,c)).is_some(),
+        eval(e,a.scope,x,store(a,x,c)).unwrap().1.log.len()+values.len()+1<=usize::MAX,
+    ensures ({
+        let (v,s)=eval(e,a.scope,x,store(a,x,c)).unwrap();
+        &&& reaches(x.l,code,c,done) && done.3==b.code.len()
+        &&& list_window(done.0,dest,id,values.push(v))
+        &&& frame(x,c.0,done.0,dest+1+values.len(),0,false)
+        &&& store(b,x,done)==Store { log:table::publish_values(s.log,id,stored,values.push(v),values.len()+1), ..s }
+    }),
+{
+    let start=a.code.len() as int;
+    let next=dest+1+values.len();
+    earlier(start,m,b,x,code,c);
+    let d=list_field_evaluates(a,m,e,x,code,c,dest,id,values);
+    let (v,s)=eval(e,a.scope,x,store(a,x,c)).unwrap();
+    resume(start,m,b,x,code,c,(v,s),d,next,next);
+    let queued=values.push(v);
+    flush_list_window(m,b,x,code,d,dest,id,stored,queued);
+    let done=(d.0,table::publish_values(s.log,id,stored,queued,queued.len()),d.2,b.code.len() as int);
+    join(x.l,code,c,d,done);
+    done
+}
+
 pub(crate) closed spec fn specialized_key(b:Gen,e:Expr,op:Op,i:usize) -> bool {
     i<=255 && exists |source:Expr| #[trigger] stands_for(source,e) && (
         (op is Setfield && source is Bytes && i<b.constants.len()
@@ -201,7 +295,7 @@ spec fn field_parts(a:Gen,mid:Gen,b:Gen,t:usize,key:Expr,value:Expr,next:int,
     &&& if op is Settable { placed(a,mid,key,i as int,next,end) }
         else { end==next && extended(a,mid) && specialized_key(mid,key,op,i) }
     &&& field_of(op,t,i).is_some()
-    &&& field_stored(mid,b,field_of(op,t,i).unwrap(),value)
+    &&& field_stored(mid,b,field_of(op,t,i).unwrap(),value,end)
 }
 
 pub(crate) closed spec fn constructor_field_words(a:Gen,b:Gen,t:usize,key:Expr,value:Expr,next:int) -> bool {
@@ -210,7 +304,7 @@ pub(crate) closed spec fn constructor_field_words(a:Gen,b:Gen,t:usize,key:Expr,v
 
 pub(super) proof fn emit_specialized_field(a:Gen,mid:Gen,b:Gen,t:usize,key:Expr,value:Expr,op:Op,i:usize,next:int)
     requires extended(a,mid), grows(mid,b), t<next, specialized_key(mid,key,op,i),
-        field_of(op,t,i).is_some(), field_stored(mid,b,field_of(op,t,i).unwrap(),value),
+        field_of(op,t,i).is_some(), field_stored(mid,b,field_of(op,t,i).unwrap(),value,next),
     ensures grows(a,b), constructor_field_words(a,b,t,key,value,next),
 {
     grown(a,mid,b);
@@ -220,7 +314,7 @@ pub(super) proof fn emit_specialized_field(a:Gen,mid:Gen,b:Gen,t:usize,key:Expr,
 pub(super) proof fn emit_computed_field(a:Gen,pooled:Gen,mid:Gen,b:Gen,t:usize,key:Expr,value:Expr,i:usize,next:int,end:int)
     requires extended(a,pooled), grows(pooled,mid), grows(mid,b), t<next, a.top<=next,
         placed(pooled,mid,key,i as int,next,end),
-        field_stored(mid,b,Place::Index(t,i),value),
+        field_stored(mid,b,Place::Index(t,i),value,end),
     ensures grows(a,b), constructor_field_words(a,b,t,key,value,next),
 {
     constructor_places(t,i);
@@ -228,6 +322,383 @@ pub(super) proof fn emit_computed_field(a:Gen,pooled:Gen,mid:Gen,b:Gen,t:usize,k
     grown(a,mid,b);
     assert(placed(a,mid,key,i as int,next,end));
     assert(field_parts(a,mid,b,t,key,value,next,Op::Settable,i,end));
+}
+
+// Source behavior of a record field: key, value, then write.
+spec fn record_value(g:Scope,x:Ctx,id:usize,key:Expr,value:Expr,s:Store) -> Option<Store> {
+    match eval(key,g,x,s) {
+        Some((k,t)) => match (field(Value::Table(id),k),eval(value,g,x,t)) {
+            (Some(r),Some((v,u))) => put_ref(x,u,r,v),
+            _ => None,
+        },
+        None => None,
+    }
+}
+
+proof fn literal_key_value(g:Gen,x:Ctx,key:Expr,op:Op,i:usize,s:Store)
+    requires serves(x,g), specialized_key(g,key,op,i), eval(key,g.scope,x,s).is_some(),
+    ensures eval(key,g.scope,x,s) == Some((if op is Setfield { x.l.constants@[i as int] } else {
+        Value::Int(i as i64)
+    },s)),
+{
+    let e=choose |e:Expr| #[trigger] stands_for(e,key) && (
+        (op is Setfield && e is Bytes && i<g.constants.len()
+            && constant_key(g.constants[i as int])==Key::Bytes(e->Bytes_0@) && e->Bytes_0@.len()<=MAX_SHORT_STRING)
+        || (op is Seti && folds_to(e,Constant::Int(i as i64)))
+    );
+    assert(eval(e,g.scope,x,s)==eval(key,g.scope,x,s));
+    if op is Setfield {
+        let k=g.constants[i as int];
+        assert(k is Bytes && k->Bytes_0@==e->Bytes_0@);
+        assert(x.l.constants@[i as int]==constant_value(k,x.l));
+    }
+}
+
+proof fn record_field_finishes(a:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,dest:usize,id:usize,
+                              key:Expr,value:Expr,queued:Seq<Value>) -> (d:Snapshot)
+    requires
+        a.top<=dest, dest+queued.len()<x.l.regs.len(), list_window(c.0,dest as int,id,queued),
+        starts(a.code.len() as int,b,x,code,c),
+        constructor_field_words(a,b,dest,key,value,dest+1+queued.len()),
+        record_value(a.scope,x,id,key,value,store(a,x,c)).is_some(),
+    ensures
+        reaches(x.l,code,c,d), d.3==b.code.len(),
+        frame(x,c.0,d.0,dest+1+queued.len(),0,false), list_window(d.0,dest as int,id,queued),
+        store(b,x,d)==record_value(a.scope,x,id,key,value,store(a,x,c)).unwrap(),
+{
+    let start=a.code.len() as int;
+    let next=dest+1+queued.len();
+    let (mid,op,i,end)=choose |mid:Gen,op:Op,i:usize,end:int| #[trigger] field_parts(a,mid,b,dest,key,value,next,op,i,end);
+    let p=field_of(op,dest,i).unwrap();
+    earlier(start,mid,b,x,code,c);
+    let s=store(a,x,c);
+    let (k,t)=eval(key,a.scope,x,s).unwrap();
+    let r=field(Value::Table(id),k).unwrap();
+    constructor_places(dest,i);
+    let ready=if op is Settable {
+        let low=if next==end {255int} else {next};
+        let read=run(start,mid,meaning(key,a.scope),i as int,low,false,x,code,c);
+        resume(start,mid,b,x,code,c,(k,t),read,i as int,low);
+        assert(frame(x,c.0,read.0,next,0,false));
+        assert(read.0[dest as int]==Value::Table(id));
+        read
+    } else {
+        literal_key_value(mid,x,key,op,i,s);
+        assert(mid.code==a.code);
+        stay(x.l,code,c);
+        c
+    };
+    assert(!(p is Upfield));
+    assert(denotes(x,ready.0,p,r));
+    assert(starts(mid.code.len() as int,b,x,code,ready));
+    assert(store(b,x,ready)==t);
+    let (v,u)=eval(value,a.scope,x,t).unwrap();
+    assert(a.top==b.top && next<=end);
+    let d=run_field_store(mid,b,x,code,ready,p,r,value,end,v,u);
+    join(x.l,code,c,ready,d);
+    assert forall |j:int| 0<=j<c.0.len() && j<next && j<x.l.regs.len() implies #[trigger] d.0[j]==c.0[j] by {
+        assert(d.0[j]==ready.0[j] && ready.0[j]==c.0[j]);
+    }
+    assert forall |j:int| 0<=j<queued.len() implies #[trigger] d.0[dest+1+j]==queued[j] by {
+        assert(c.0[dest+1+j]==queued[j]);
+    }
+    eval_locals(key,a.scope,x,s);
+    eval_locals(value,a.scope,x,t);
+    assert(d.0.take(b.top) =~= c.0.take(a.top));
+    d
+}
+
+// Lua's maxtostore is contextual: when a record key overlaps a list
+// index, batches and record stores need not commute. Carry that width
+// in the source constructor judgment, rather than pretending they do.
+pub(crate) open spec fn batch_width(dest:int) -> int {
+    let free=254-dest;
+    if free>=160 { free/5 } else if free>=80 { 10 } else { 1 }
+}
+
+struct Progress { mem:Store, stored:int, queued:Seq<Value> }
+
+spec fn publish_pending(id:usize,p:Progress) -> Store {
+    Store { log:table::publish_values(p.mem.log,id,p.stored,p.queued,p.queued.len()), ..p.mem }
+}
+
+spec fn field_progress(id:usize,width:int,g:Scope,x:Ctx,p:Progress,f:(Option<Expr>,Expr)) -> Option<Progress> {
+    match f.0 {
+        Some(key) => match record_value(g,x,id,key,f.1,p.mem) {
+            Some(mem) => Some(Progress { mem, ..p }),
+            None => None,
+        },
+        None => match eval(f.1,g,x,p.mem) {
+            Some((v,mem)) => {
+                let q=Progress { mem, queued:p.queued.push(v), ..p };
+                if q.queued.len()==width {
+                    if q.mem.log.len()+q.queued.len()>usize::MAX { None }
+                    else { Some(Progress { mem:publish_pending(id,q), stored:q.stored+width, queued:Seq::empty() }) }
+                } else { Some(q) }
+            },
+            None => None,
+        },
+    }
+}
+
+spec fn source_prefix(fs:Seq<(Option<Expr>,Expr)>,i:nat,width:int,g:Scope,x:Ctx,s:Store) -> Option<Progress>
+    decreases i,
+{
+    if i==0 { Some(Progress { mem:Store{ id:(s.id+1) as usize, ..s },stored:0,queued:Seq::empty() }) }
+    else {
+        match source_prefix(fs,(i-1) as nat,width,g,x,s) {
+            Some(p) => field_progress(s.id,width,g,x,p,fs[i-1]),
+            None => None,
+        }
+    }
+}
+
+spec fn source_constructor(fs:Seq<(Option<Expr>,Expr)>,dest:int,g:Scope,x:Ctx,s:Store) -> Option<(Value,Store)> {
+    match source_prefix(fs,fs.len(),batch_width(dest),g,x,s) {
+        Some(p) => if p.mem.log.len()+p.queued.len()<=usize::MAX {
+            Some((Value::Table(s.id),publish_pending(s.id,p)))
+        } else { None },
+        None => None,
+    }
+}
+
+spec fn header_written(a:Gen,h:Gen,fs:Seq<(Option<Expr>,Expr)>,dest:int) -> bool {
+    let array=array_fields(fs,fs.len());
+    let hash=fs.len()-array;
+    let bits=if hash==0 {0int} else {usize::BITS - ((hash-1) as usize).leading_zeros() + 1};
+    0<=bits<=32 && table_emitted(a,h,true,dest,bits,array-(if open_field(fs) {1int} else {0int}))
+}
+
+pub(crate) closed spec fn constructor_header(a:Gen,b:Gen,fs:Seq<(Option<Expr>,Expr)>,dest:int) -> bool {
+    exists |h:Gen| #[trigger] header_written(a,h,fs,dest) && grows(h,b)
+}
+
+spec fn constructor_starts(a:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,dest:int) -> bool {
+    &&& starts(a.code.len() as int,b,x,code,c)
+    &&& 0<=a.top<=dest<x.l.regs.len()
+    &&& table::fresh(&x.l,c.0,c.1,c.2)
+}
+
+spec fn prefix_landed(a:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,d:Snapshot,p:Progress,dest:int,stored:int,pending:int) -> bool {
+    &&& reaches(x.l,code,c,d) && d.3==b.code.len()
+    &&& frame(x,c.0,d.0,dest,0,false)
+    &&& store(b,x,d)==p.mem
+    &&& p.stored==stored && p.queued.len()==pending
+    &&& dest+pending<x.l.regs.len() && list_window(d.0,dest,c.2,p.queued)
+}
+
+pub(crate) closed spec fn constructor_prefix(a:Gen,b:Gen,fs:Seq<(Option<Expr>,Expr)>,dest:int,i:nat,stored:int,pending:int) -> bool {
+    forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] constructor_starts(a,b,x,code,c,dest)
+        && source_prefix(fs,i,batch_width(dest),a.scope,x,store(a,x,c)).is_some() ==>
+        exists |d:Snapshot| #[trigger] prefix_landed(a,b,x,code,c,d,
+            source_prefix(fs,i,batch_width(dest),a.scope,x,store(a,x,c)).unwrap(),dest,stored,pending)
+}
+
+pub(crate) closed spec fn constructed(a:Gen,b:Gen,fs:Seq<(Option<Expr>,Expr)>,dest:int) -> bool {
+    forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] constructor_starts(a,b,x,code,c,dest)
+        && source_constructor(fs,dest,a.scope,x,store(a,x,c)).is_some() ==>
+        exists |d:Snapshot| #[trigger] lands(b,x,code,c,source_constructor(fs,dest,a.scope,x,store(a,x,c)).unwrap(),d,dest,dest,false)
+}
+
+// Reserving the expression destination changes the frame watermark,
+// not the original source state or the start of the code range.
+pub(super) proof fn constructor_expression(a:Gen,m:Gen,b:Gen,fs:Seq<(Option<Expr>,Expr)>,dest:int)
+    requires grows(a,m), a.code==m.code, constructor_header(m,b,fs,dest),
+        !open_field(fs) ==> constructed(m,b,fs,dest),
+    ensures constructor_header(a,b,fs,dest), !open_field(fs) ==> constructed(a,b,fs,dest),
+{
+    let h=choose |h:Gen| header_written(m,h,fs,dest) && grows(h,b);
+    let array=array_fields(fs,fs.len());
+    let hash=fs.len()-array;
+    let bits=if hash==0 {0int} else {usize::BITS-((hash-1) as usize).leading_zeros()+1};
+    let fixed=array-(if open_field(fs) {1int} else {0int});
+    assert(table_emitted(m,h,true,dest,bits,fixed));
+    let words=choose |w:(Instruction,Option<Instruction>)| table_tail(m,h,w) && table_words_shape(true,dest,bits,fixed,w);
+    grown(a,m,h);
+    assert(table_tail(a,h,words));
+    assert(table_emitted(a,h,true,dest,bits,fixed));
+    assert(header_written(a,h,fs,dest));
+    if open_field(fs) { return; }
+    assert forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] constructor_starts(a,b,x,code,c,dest)
+        && source_constructor(fs,dest,a.scope,x,store(a,x,c)).is_some() implies
+        exists |d:Snapshot| #[trigger] lands(b,x,code,c,source_constructor(fs,dest,a.scope,x,store(a,x,c)).unwrap(),d,dest,dest,false) by {
+        assert(constructor_starts(m,b,x,code,c,dest));
+        assert(store(a,x,c)==store(m,x,c));
+    }
+}
+
+// The current open-call model uses a single window for fixed slots
+// and the spill. A nonempty CallAll reply needs a larger window than
+// `serves` permits. This is a model limit, not a property of Lua calls.
+proof fn fixed_window_has_no_nonempty_open_answer(x:Ctx,g:Gen,args:Seq<Value>,h:Heap)
+    requires serves(x,g), all_answer(x.l,args,h).is_some(),
+    ensures all_answer(x.l,args,h).unwrap().0.len()==0,
+{
+}
+
+pub(super) proof fn last_open(fs:Seq<(Option<Expr>,Expr)>,i:nat)
+    requires i+1==fs.len(), fs[i as int].0.is_none(), opens(fs[i as int].1),
+    ensures open_field(fs),
+{
+    assert(fs.last()==fs[i as int]);
+}
+
+pub(super) proof fn constructor_grows(a:Gen,m:Gen,b:Gen,fs:Seq<(Option<Expr>,Expr)>,dest:int)
+    requires grows(a,m), grows(m,b), constructor_header(a,m,fs,dest),
+    ensures grows(a,b), constructor_header(a,b,fs,dest),
+{
+    let h=choose |h:Gen| #[trigger] header_written(a,h,fs,dest) && grows(h,m);
+    grown(a,m,b);
+    grown(h,m,b);
+}
+
+// Instantiates the NEWTABLE target at the exact code range of the source
+// header, including the suffix consumed by the VM.
+proof fn open_constructor(a:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,dest:int,count:int,array:int) -> (d:Snapshot)
+    requires table_emitted(a,b,true,dest,count,array), count<=32, constructor_starts(a,b,x,code,c,dest),
+    ensures reaches(x.l,code,c,d), d== (c.0.update(dest,Value::Table(c.2)),c.1,(c.2+1) as usize,b.code.len() as int),
+{
+    let start=a.code.len() as int;
+    let words=choose |words:(Instruction,Option<Instruction>)| table_tail(a,b,words)
+        && table_words_shape(true,dest,count,array,words);
+    let w=words.0.0;
+    assert(code[start]==b.code[start]==w && code[start+1]==b.code[start+1]==words.1.unwrap().0);
+    assert(1u32<<15u32==32768u32) by(bit_vector);
+    let hi=table::high(w,code,start);
+    assert(hi==array/1024);
+    table::admit_newtable(&x.l,c.0,c.1,c.2,w,hi);
+    table::newtable_empty(&x.l,c.0,c.1,c.2,w,hi,Value::Int(0));
+    once(x.l,code,c);
+    (c.0.update(dest,Value::Table(c.2)),c.1,(c.2+1) as usize,b.code.len() as int)
+}
+
+pub(super) proof fn started_constructor(a:Gen,b:Gen,fs:Seq<(Option<Expr>,Expr)>,dest:int,count:int,array:int,width:int)
+    requires
+        table_emitted(a,b,true,dest,count,array), 0<=count<=32, width==batch_width(dest),
+        array==array_fields(fs,fs.len())-(if open_field(fs) {1int} else {0int}),
+        count==if fs.len()==array_fields(fs,fs.len()) {0int} else {
+            usize::BITS - ((fs.len()-array_fields(fs,fs.len())-1) as usize).leading_zeros()+1
+        },
+    ensures grows(a,b), constructor_header(a,b,fs,dest), constructor_prefix(a,b,fs,dest,0,0,0),
+{
+    same(b);
+    assert(header_written(a,b,fs,dest));
+    assert forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] constructor_starts(a,b,x,code,c,dest)
+        implies exists |d:Snapshot| #[trigger] prefix_landed(a,b,x,code,c,d,
+            source_prefix(fs,0,width,a.scope,x,store(a,x,c)).unwrap(),dest,0,0) by {
+        let d=open_constructor(a,b,x,code,c,dest,count,array);
+        assert(d.0.take(b.top) =~= c.0.take(a.top));
+        assert(d.0.skip(x.l.regs.len() as int) =~= c.0.skip(x.l.regs.len() as int));
+        assert(prefix_landed(a,b,x,code,c,d,source_prefix(fs,0,width,a.scope,x,store(a,x,c)).unwrap(),dest,0,0));
+    }
+}
+
+proof fn prefix_end(a:Gen,m:Gen,b:Gen,fs:Seq<(Option<Expr>,Expr)>,dest:int,i:nat,stored:int,pending:int,
+                    x:Ctx,code:Seq<u32>,c:Snapshot,p:Progress) -> (d:Snapshot)
+    requires grows(a,m), grows(m,b), constructor_prefix(a,m,fs,dest,i,stored,pending), constructor_starts(a,b,x,code,c,dest),
+        source_prefix(fs,i,batch_width(dest),a.scope,x,store(a,x,c))==Some(p),
+    ensures prefix_landed(a,m,x,code,c,d,p,dest,stored,pending),
+        starts(m.code.len() as int,b,x,code,d), store(b,x,d)==p.mem,
+{
+    earlier(a.code.len() as int,m,b,x,code,c);
+    assert(constructor_starts(a,m,x,code,c,dest));
+    let d=choose |d:Snapshot| #[trigger] prefix_landed(a,m,x,code,c,d,p,dest,stored,pending);
+    assert(d.0.len()==c.0.len());
+    assert(d.3>=a.code.len());
+    assert(starts(d.3,b,x,code,d));
+    d
+}
+
+pub(super) proof fn constructor_record(a:Gen,m:Gen,b:Gen,fs:Seq<(Option<Expr>,Expr)>,dest:int,i:nat,stored:int,pending:int)
+    requires grows(m,b), constructor_header(a,m,fs,dest), grows(a,m),
+        0<=dest<=usize::MAX, i<fs.len(), fs[i as int].0.is_some(), constructor_prefix(a,m,fs,dest,i,stored,pending),
+        constructor_field_words(m,b,dest as usize,fs[i as int].0.unwrap(),fs[i as int].1,dest+1+pending),
+    ensures grows(a,b), constructor_header(a,b,fs,dest), constructor_prefix(a,b,fs,dest,i+1,stored,pending),
+{
+    constructor_grows(a,m,b,fs,dest);
+    let start=a.code.len() as int;
+    let width=batch_width(dest);
+    assert forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] constructor_starts(a,b,x,code,c,dest)
+        && source_prefix(fs,i+1,width,a.scope,x,store(a,x,c)).is_some() implies
+        exists |d:Snapshot| #[trigger] prefix_landed(a,b,x,code,c,d,
+            source_prefix(fs,i+1,width,a.scope,x,store(a,x,c)).unwrap(),dest,stored,pending) by {
+        let p=source_prefix(fs,i,width,a.scope,x,store(a,x,c)).unwrap();
+        let z=prefix_end(a,m,b,fs,dest,i,stored,pending,x,code,c,p);
+        let (key,value)=fs[i as int];
+        let d=record_field_finishes(m,b,x,code,z,dest as usize,c.2,key.unwrap(),value,p.queued);
+        join(x.l,code,c,z,d);
+        assert forall |j:int| 0<=j<dest && j<x.l.regs.len() implies #[trigger] d.0[j]==c.0[j] by {
+            assert(d.0[j]==z.0[j] && z.0[j]==c.0[j]);
+        }
+        assert(prefix_landed(a,b,x,code,c,d,source_prefix(fs,i+1,width,a.scope,x,store(a,x,c)).unwrap(),dest,stored,pending));
+    }
+}
+
+pub(super) proof fn constructor_list(a:Gen,m:Gen,r:Gen,b:Gen,fs:Seq<(Option<Expr>,Expr)>,dest:int,i:nat,stored:int,pending:int)
+    requires grows(a,m), grows(m,r), grows(r,b), constructor_header(a,m,fs,dest),
+        i<fs.len(), fs[i as int].0.is_none(), 0<=pending<batch_width(dest),
+        constructor_prefix(a,m,fs,dest,i,stored,pending),
+        emits(m,r,fs[i as int].1,dest+1+pending,dest+1+pending,false),
+        if pending+1==batch_width(dest) { table_emitted(r,b,false,dest,pending+1,stored) } else { b==r },
+    ensures grows(a,b), constructor_header(a,b,fs,dest),
+        (if pending+1==batch_width(dest) { constructor_prefix(a,b,fs,dest,i+1,stored+pending+1,0) }
+         else { constructor_prefix(a,b,fs,dest,i+1,stored,pending+1) }),
+{
+    grown(m,r,b);
+    constructor_grows(a,m,b,fs,dest);
+    let width=batch_width(dest);
+    let flush=pending+1==width;
+    let done_stored=if flush {stored+pending+1} else {stored};
+    let done_pending=if flush {0int} else {pending+1};
+    assert forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] constructor_starts(a,b,x,code,c,dest)
+        && source_prefix(fs,i+1,width,a.scope,x,store(a,x,c)).is_some() implies
+        exists |d:Snapshot| #[trigger] prefix_landed(a,b,x,code,c,d,
+            source_prefix(fs,i+1,width,a.scope,x,store(a,x,c)).unwrap(),dest,done_stored,done_pending) by {
+        let p=source_prefix(fs,i,width,a.scope,x,store(a,x,c)).unwrap();
+        let z=prefix_end(a,m,b,fs,dest,i,stored,pending,x,code,c,p);
+        let e=fs[i as int].1;
+        let next=dest+1+pending;
+        let (v,s)=eval(e,m.scope,x,p.mem).unwrap();
+        let d=if flush {
+            list_batch_finishes(m,r,b,e,x,code,z,dest,c.2,stored,p.queued)
+        } else {
+            list_field_evaluates(m,b,e,x,code,z,dest,c.2,p.queued)
+        };
+        join(x.l,code,c,z,d);
+        assert forall |j:int| 0<=j<dest && j<x.l.regs.len() implies #[trigger] d.0[j]==c.0[j] by {
+            assert(d.0[j]==z.0[j] && z.0[j]==c.0[j]);
+        }
+        if flush { assert(Seq::<Value>::empty().len()==0); }
+        assert(prefix_landed(a,b,x,code,c,d,source_prefix(fs,i+1,width,a.scope,x,store(a,x,c)).unwrap(),dest,done_stored,done_pending));
+    }
+    assert(constructor_prefix(a,b,fs,dest,i+1,done_stored,done_pending));
+}
+
+pub(super) proof fn finish_constructor(a:Gen,m:Gen,b:Gen,fs:Seq<(Option<Expr>,Expr)>,dest:int,stored:int,pending:int)
+    requires grows(a,m), grows(m,b), constructor_header(a,m,fs,dest), 0<=pending,
+        constructor_prefix(a,m,fs,dest,fs.len(),stored,pending),
+        if pending>0 {table_emitted(m,b,false,dest,pending,stored)} else {b==m},
+    ensures grows(a,b), constructor_header(a,b,fs,dest), constructed(a,b,fs,dest),
+{
+    constructor_grows(a,m,b,fs,dest);
+    assert forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] constructor_starts(a,b,x,code,c,dest)
+        && source_constructor(fs,dest,a.scope,x,store(a,x,c)).is_some() implies
+        exists |d:Snapshot| #[trigger] lands(b,x,code,c,source_constructor(fs,dest,a.scope,x,store(a,x,c)).unwrap(),d,dest,dest,false) by {
+        let p=source_prefix(fs,fs.len(),batch_width(dest),a.scope,x,store(a,x,c)).unwrap();
+        let z=prefix_end(a,m,b,fs,dest,fs.len(),stored,pending,x,code,c,p);
+        let log=publish_pending(c.2,p).log;
+        let d=(z.0,log,z.2,b.code.len() as int);
+        if pending>0 {
+            flush_list_window(m,b,x,code,z,dest,c.2,stored,p.queued);
+        } else {
+            table::publish_empty(p.mem.log,c.2,p.stored,p.queued);
+            assert(d==z);
+            stay(x.l,code,z);
+        }
+        join(x.l,code,c,z,d);
+        assert(d.0.take(b.top) =~= c.0.take(a.top));
+        assert(lands(b,x,code,c,source_constructor(fs,dest,a.scope,x,store(a,x,c)).unwrap(),d,dest,dest,false));
+    }
 }
 
 } // verus!

@@ -8,6 +8,8 @@ use super::{Key, Lua, Rc, RefCell, Result, Slot, Value, Values, at, table_id};
 use crate::cells::Detach;
 use crate::chunk::{Constant, Proto};
 use crate::kernels::arguments::{argument_gap, hole_prefix};
+use crate::kernels::binary_fallback::arithmetic_helper_operation;
+use crate::kernels::closing::{close_register_in_order, pop_close_register, push_close_register};
 use crate::kernels::concat::concat_window;
 use crate::kernels::constructor::list_key;
 use crate::kernels::continuation::error_argument;
@@ -60,22 +62,17 @@ pub(crate) fn take_close_target(cell: Slot) -> Value {
 
 impl CloseStack {
     fn add(&mut self, vm: &Lua, reg: usize, cell: &Slot, value: &Value, name: &str) -> Result<()> {
-        if matches!(self.registers.last(), Some(&last) if last >= reg) {
+        if !close_register_in_order(&self.registers, reg) {
             return Err("out of order to-be-closed register".into());
         }
         if vm.needs_close(name, value)? {
-            self.values.push(cell.clone());
-            self.registers.push(reg);
+            push_close_register(&mut self.registers, &mut self.values, reg, cell.clone());
         }
         Ok(())
     }
 
     pub(crate) fn pop_from(&mut self, reg: usize) -> Option<Slot> {
-        if *self.registers.last()? < reg {
-            return None;
-        }
-        self.registers.pop();
-        self.values.pop()
+        pop_close_register(&mut self.registers, &mut self.values, reg)
     }
 }
 
@@ -1429,20 +1426,11 @@ impl Lua {
         r: &Frame,
         helper: Instruction,
     ) -> Result<Operation> {
-        // The compiler can flip operands or replace subtraction
-        // with addition of the negated immediate. The helper
-        // carries the original operation and operand order.
-        let original = [
-            "+", "-", "*", "%", "^", "/", "//", "&", "|", "~", "<<", ">>",
-        ];
-        let event = helper
-            .c()
-            .checked_sub(6)
-            .and_then(|i| original.get(i))
-            .ok_or("invalid binary metamethod")?;
-        let (left, right) = arithmetic_operands(r, helper)?;
-        self.prepare_binary_fallback(event, left, right)
-            .map_err(|err| self.arithmetic_error(r, helper, err))
+        arithmetic_helper_operation(self, r, helper)
+    }
+
+    pub(crate) fn invalid_arithmetic_helper(&self) -> String {
+        "invalid binary metamethod".into()
     }
 
     fn live_upvalues<'a>(&'a self, frame: &'a Frame) -> &'a [Slot] {
@@ -1866,6 +1854,82 @@ mod tests {
     use super::*;
     use crate::chunk::{Upvalue, dump};
     use crate::kernels::metamethod_site::concat_pair;
+
+    // Failed-close recovery snapshots the live markers and keeps detached
+    // markers across retries. Each of two nonadjacent registers has no marker
+    // (0), a live alias (1) or a detached slot (2).
+    #[test]
+    fn failed_close_detachment_keeps_markers_across_retries() {
+        for (low, high) in (0..3).flat_map(|low| (0..3).map(move |high| (low, high))) {
+            check_failed_close_detachment(low, high);
+        }
+    }
+
+    fn check_failed_close_detachment(low: u8, high: u8) {
+        use crate::chunk::NameOwners;
+
+        let proto = Proto {
+            max_stack: 3,
+            ..Proto::default()
+        };
+        let function = ByteFn::with_names(proto, Value::Nil, &NameOwners::new());
+        let mut frame = Frame::new(Rc::new(function), vec![]).unwrap();
+
+        let registers = [0, 2];
+        let targets = [Value::Table(1), Value::Table(2)];
+        let states = [low, high];
+        let mut originals = [None, None];
+        for (i, reg) in registers.into_iter().enumerate() {
+            frame.regs[reg].replace(targets[i].clone());
+            if states[i] != 0 {
+                let marker = if states[i] == 1 {
+                    frame.regs[reg].clone()
+                } else {
+                    // Equal payload, different slot. Only identity ties a
+                    // marker to its live register.
+                    slot(targets[i].clone())
+                };
+                originals[i] = Some(marker.clone());
+                frame.closers.registers.push(reg);
+                frame.closers.values.push(marker);
+            }
+        }
+
+        assert_eq!(frame.detach_failed_closers(), low == 1 || high == 1);
+        let mut detached = [None, None];
+        let mut marker_index = 0;
+        for (i, reg) in registers.into_iter().enumerate() {
+            assert!(*frame.regs[reg].borrow() == targets[i]);
+            if let Some(original) = &originals[i] {
+                let marker = &frame.closers.values[marker_index];
+                assert_eq!(frame.closers.registers[marker_index], reg);
+                assert!(!Rc::ptr_eq(&frame.regs[reg], marker));
+                assert_eq!(Rc::ptr_eq(original, marker), states[i] == 2);
+                detached[marker_index] = Some(marker.clone());
+                marker_index += 1;
+            }
+            frame.regs[reg].replace(Value::Nil);
+        }
+        assert_eq!(frame.closers.registers.len(), marker_index);
+        assert_eq!(frame.closers.values.len(), marker_index);
+
+        assert!(!frame.detach_failed_closers());
+        for (marker, saved) in frame.closers.values.iter().zip(detached) {
+            assert!(Rc::ptr_eq(marker, &saved.unwrap()));
+        }
+        if high != 0 {
+            assert!(matches!(frame.next_closer(), Some(Value::Table(2))));
+        }
+        assert!(!frame.detach_failed_closers());
+        if low != 0 {
+            assert!(matches!(frame.next_closer(), Some(Value::Table(1))));
+        }
+        assert!(frame.closers.registers.is_empty());
+        assert!(frame.closers_empty());
+        assert!(frame.next_closer().is_none());
+        assert!(!frame.detach_failed_closers());
+        assert!(frame.next_closer().is_none());
+    }
 
     #[test]
     fn metamethod_yields_commit_only_on_return_and_keep_the_error_site() -> Result<()> {

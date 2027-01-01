@@ -1,0 +1,12 @@
+warn("@on")
+local function finalize_with(value)
+    local object = setmetatable({}, {__gc = function() error(value, 0) end})
+end
+finalize_with({})
+collectgarbage("collect")
+finalize_with(("long-warning-"):rep(5))
+collectgarbage("collect")
+warn("@off")
+finalize_with("hidden")
+collectgarbage("collect")
+print("warnings complete")

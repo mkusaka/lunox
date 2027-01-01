@@ -1,0 +1,32 @@
+//! Structural close-list projection used by both finalization and transitions.
+use super::Slot;
+use crate::closing::pop_close_register;
+use vstd::prelude::*;
+
+verus! {
+pub(crate) struct CloseSlots {
+    pub(crate) registers: Vec<usize>,
+    pub(crate) values: Vec<Slot>,
+}
+
+impl CloseSlots {
+    pub(crate) fn pop_from(&mut self, reg: usize) -> (out: Option<Slot>)
+        requires old(self).registers.len() == old(self).values.len(),
+        ensures ({
+            let regs = old(self).registers@;
+            let vals = old(self).values@;
+            if regs.len() > 0 && regs.last() >= reg {
+                &&& out == Some(vals.last())
+                &&& final(self).registers@ == regs.drop_last()
+                &&& final(self).values@ == vals.drop_last()
+            } else {
+                &&& out.is_none()
+                &&& final(self).registers@ == regs
+                &&& final(self).values@ == vals
+            }
+        }),
+    {
+        pop_close_register(&mut self.registers, &mut self.values, reg)
+    }
+}
+}

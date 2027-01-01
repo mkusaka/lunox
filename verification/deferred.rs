@@ -1662,6 +1662,8 @@ verus! {
     //     } else {
     //         r.read(b)?
     //     };
+    //     #[cfg(verus_keep_ghost)]
+    //     proof_decl! { let ghost receiver = base; }
     //     let found = match name {
     //         Opcode::Gettable => vm.lookup_op(base, r.read(c)?),
     //         Opcode::Geti => vm.lookup_op(base, Value::Int(c as i64)),
@@ -1684,6 +1686,15 @@ verus! {
     //     };
     //     #[cfg(verus_keep_ghost)]
     //     proof! {
+    //         let reads_upvalue = name == Opcode::Gettabup;
+    //         let log = if reads_upvalue { old(vm).log@.push(Ev::ReadUp(b)) } else { old(vm).log@ };
+    //         let blame = if reads_upvalue { Blame::Upvalue(b) } else { Blame::Register(b) };
+    //         let event = index_key(mid, name, ins, receiver)->0;
+    //         let replies = index_answers(*old(vm));
+    //         assert(index_request(replies, mid, event, found));
+    //         assert(lookup_selected(replies, *vm, mid, *r, log, event, Destination::Register(a), blame, out)) by {
+    //             assert(selected(log.push(event), found, *vm, mid, *r, Destination::Register(a), None, Some(blame), out));
+    //         }
     //         if name == Opcode::SelfOp {
     //             assert(witness(mid));
     //             assert(self_call(*old(vm), *vm, *old(r), mid, *r, ins,
@@ -1697,35 +1708,80 @@ verus! {
     // BEGIN LOOKUP CHAIN
     // pub(super) fn lookup_chain(
     //     &self,
-    //     mut base: Value,
+    //     base: Value,
     //     probe: impl Fn(usize) -> Option<Value>,
     //     key: impl FnOnce() -> Value,
     // ) -> Result<Operation> {
-    //     for _ in 0..2000 {
-    //         if let Value::Table(id) = base
-    //             && let Some(raw) = probe(id)
-    //         {
-    //             return Ok(Operation::Ready(raw));
+    //     lookup_chain(self, base, probe, key)
+    // }
+    // END LOOKUP CHAIN
+
+    // BEGIN LOOKUP ERRORS
+    // pub(crate) fn index_error(&self, base: &Value) -> String {
+    //     index_error(base)
+    // }
+    //
+    // pub(crate) fn index_chain_error(&self) -> String {
+    //     "'__index' chain too long; possible loop".into()
+    // }
+    // END LOOKUP ERRORS
+
+    // BEGIN LOOKUP WALK
+    // pub(crate) fn lookup_chain(
+    //     vm: &Lua,
+    //     root: Value,
+    //     probe: impl Fn(usize) -> Option<Value>,
+    //     key: impl FnOnce() -> Value,
+    //     #[cfg(verus_keep_ghost)] key_view: Ghost<Value>,
+    // ) -> Result<Operation> {
+    //     let mut base = root;
+    //     let mut hop = 0;
+    //     macro_rules! found {
+    //         ($reply:expr) => {{
+    //             let out = $reply;
+    //             #[cfg(verus_keep_ghost)]
+    //             proof! { lookup_exit(index_answers(*vm), root, base, key_view@, hop as nat, out); }
+    //             return out;
+    //         }};
+    //     }
+    //     #[cfg_attr(verus_keep_ghost, verus_spec(
+    //         invariant 0 <= hop <= 2000,
+    //             forall |id: usize| probe.requires((id,)),
+    //             forall |id: usize, v: Option<Value>| #[trigger] probe.ensures((id,), v) ==> v == index_raw(index_answers(*vm), id, key_view@),
+    //             key.requires(()), forall |k: Value| #[trigger] key.ensures((), k) ==> k == key_view@,
+    //             index_reached(index_answers(*vm), root, key_view@, hop as nat) == Some(base),
+    //         decreases 2000 - hop,
+    //     ))]
+    //     while hop < 2000 {
+    //         let raw = match base {
+    //             Value::Table(id) => probe(id),
+    //             _ => None,
+    //         };
+    //         if let Some(raw) = raw {
+    //             found!(Ok(Operation::Ready(raw)));
     //         }
-    //         match self.metamethod(&base, "__index") {
-    //             None if matches!(base, Value::Table(_)) => return Ok(Operation::Ready(Value::Nil)),
-    //             None => return Err(index_error(&base)),
+    //         match vm.metamethod(&base, "__index") {
+    //             None if matches!(base, Value::Table(_)) => found!(Ok(Operation::Ready(Value::Nil))),
+    //             None => found!(Err(vm.index_error(&base))),
     //             Some(f @ (Value::Function(_) | Value::Native(_))) => {
-    //                 return Ok(Operation::Call(f, vec![base, key()], "index"));
+    //                 found!(Ok(Operation::Call(f, vec![base, key()], "index")));
     //             }
     //             Some(other) => base = other,
     //         }
+    //         hop += 1;
     //     }
     //     // Each redirect ends with a raw lookup. The final one can
     //     // still hit, but cannot start another metamethod dispatch.
-    //     if let Value::Table(id) = base
-    //         && let Some(raw) = probe(id)
-    //     {
-    //         return Ok(Operation::Ready(raw));
+    //     let raw = match base {
+    //         Value::Table(id) => probe(id),
+    //         _ => None,
+    //     };
+    //     if let Some(raw) = raw {
+    //         found!(Ok(Operation::Ready(raw)));
     //     }
-    //     Err("'__index' chain too long; possible loop".into())
+    //     found!(Err(vm.index_chain_error()));
     // }
-    // END LOOKUP CHAIN
+    // END LOOKUP WALK
 
     // BEGIN ASSIGN
     // pub(crate) fn assign_op(&mut self, base: Value, key: Value, value: Value) -> Result<Operation> {

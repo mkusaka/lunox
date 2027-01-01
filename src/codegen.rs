@@ -5,6 +5,8 @@ use crate::compiler::{Block, Expr, FunctionLines, Stmt};
 use crate::kernels::assignment::Place;
 use crate::kernels::branch::thread_jumps;
 use crate::kernels::closure_lowering::child_vararg_flags;
+#[cfg(kani)]
+use crate::kernels::constructor::constructor_hints;
 use crate::kernels::emitter::byte;
 use crate::kernels::environment::child_environment;
 use crate::kernels::expression::{expression, global, read};
@@ -16,7 +18,6 @@ use crate::kernels::sequence::{captures_stack, has_closer, specialize_code};
 use crate::kernels::statement::{
     adjust, generic_loop, local_declaration, parameter_slots, return_statement, statements, store,
 };
-use crate::kernels::table_lowering::constructor_shape;
 use crate::kernels::upvalues::{child_upvalue, resolve_parent};
 #[cfg(any(test, kani))]
 use crate::opcode::Instruction;
@@ -56,18 +57,6 @@ fn integral_float_matches_cast() {
         ((f64::from(low)..=f64::from(high)).contains(&n) && n.fract() == 0.0).then_some(n as i64);
     assert_eq!(small_float(n, low, high), expected);
     assert_eq!(foldable_float(n), n != 0.0 && !n.is_nan());
-}
-
-fn constructor_hints(hash: usize, array: usize, open: bool) -> Option<(usize, usize)> {
-    let bits = if hash == 0 {
-        0
-    } else {
-        (usize::BITS - (hash - 1).leading_zeros()) as usize + 1
-    };
-    if bits > 32 {
-        return None;
-    }
-    Some((bits, array.checked_sub(usize::from(open))?))
 }
 
 #[cfg(kani)]
@@ -334,11 +323,6 @@ impl Generator<'_> {
     // Index the hidden vararg table with the key in dest.
     pub(crate) fn emit_vararg_lookup(&mut self, dest: usize) -> Result<()> {
         self.emit(Op::Getvarg, dest, usize::from(self.proto.num_params), dest)
-    }
-
-    pub(crate) fn move_to_line(&mut self, line: u32) {
-        self.flush_lines();
-        self.line = line;
     }
 
     pub(crate) fn return_adjustment(&self) -> usize {
@@ -707,56 +691,6 @@ impl Generator<'_> {
         let table = self.proto.flags == PF_VATAB;
         let reg = usize::from(self.proto.num_params);
         self.emit_k(Op::Vararg, dest, reg, count, table)
-    }
-
-    pub(crate) fn multiple(&mut self, expr: &Expr, base: usize, count: usize) -> Result<bool> {
-        crate::kernels::statement::multiple(self, expr, base, count)
-    }
-
-    pub(crate) fn constructor(
-        &mut self,
-        fields: &[(Option<Expr>, Expr)],
-        dest: usize,
-    ) -> Result<()> {
-        let (hash, array, open) = constructor_shape(fields);
-        let (bits, fixed) = constructor_hints(hash, array, open).ok_or("table too large")?;
-        self.table_instruction(true, dest, bits, fixed)?;
-        // Match maxtostore in Lua's lparser.c. Keep list values in
-        // order across record fields and release registers per batch.
-        let batch = crate::compiler::constructor_batch(255 - (dest + 1));
-        let mut stored = 0;
-        let mut pending = 0;
-        for (i, (key, value)) in fields.iter().enumerate() {
-            let next = dest + 1 + pending;
-            if let Some(key) = key {
-                self.constructor_field(dest, key, value, next)?;
-            } else if i + 1 == fields.len() && self.multiple(value, next, 0)? {
-                // Publishing open results continues on the final call
-                // line when the closing brace shares that line.
-                let previous = self.line;
-                if let Expr::Call(_, _, line) | Expr::Method(_, _, _, line) = value {
-                    self.line = *line;
-                }
-                self.table_instruction(false, dest, 0, stored)?;
-                if self.line != previous {
-                    self.flush_lines();
-                    self.line = previous;
-                }
-                pending = 0;
-            } else {
-                expression(self, value, next)?;
-                pending += 1;
-                if pending == batch {
-                    self.table_instruction(false, dest, pending, stored)?;
-                    stored += pending;
-                    pending = 0;
-                }
-            }
-        }
-        if pending != 0 {
-            self.table_instruction(false, dest, pending, stored)?;
-        }
-        Ok(())
     }
 }
 
