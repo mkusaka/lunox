@@ -1297,7 +1297,13 @@ operand. Both optimized paths write only the capture scratch slot.
 A pool index above 255 selects register lowering when no immediate
 applies. The shared expression kernel makes the selection and the checker
 follows the patched jumps.
-The later pass that shortens chains of jumps is outside this slice.
+The same branch proof unit checks the production jump-threading kernel
+for each instruction in the current code snapshot. On success, a changed
+word is a JMP to the endpoint of at most 100 original JMP transfers.
+The walk stops at the first non-JMP or at the step limit, including cycles.
+If the walk reaches its start, the original word is kept.
+This local theorem does not prove whole-pass composition or preservation
+of instruction counts, hook events, or execution budgets.
 Pool interning, equality of text content tokens and resolved upvalues
 are inputs to the refinement. Signed zero produced by unary minus
 and NaN-producing division keep ordinary expression evaluation.
