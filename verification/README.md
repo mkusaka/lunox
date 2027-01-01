@@ -1113,6 +1113,137 @@ The differential and bytecode suites exercise the case with source and
 chunks from both compilers. The dispatch proof assumes the outcome of
 this runtime callability check.
 
+### Register simulation closing matrix
+
+The rows are in [wire order](../src/opcode.rs). A blank is an open proof
+obligation; `—` means the column does not apply. The step column does not
+count decoder coverage or the isolated `execute`/`step_post` family of
+contracts. The failure column includes local errors (e.g. a rejected
+close registration) even where there is no metamethod. Decoder, bounds
+and validation assumptions are common; a `—` in the last column means
+no additional VM answer is used by the opcode, not that the concrete
+frame or the surrounding loop is proved.
+
+Existing partial evidence in [dispatch.rs](dispatch.rs):
+
+- `trace` composes opcode kernels but only preserves a frame invariant
+  on success. Replacing `pc += 1` in the proof driver with `pc = 1`
+  still verifies (203/0); it is not a tag-by-tag step theorem. MMBIN,
+  MMBINI, MMBINK and EXTRAARG need a suffix step, not an independent arm.
+- `call_then_resume` starts at an already selected `Operation::Call` and
+  uses `deliver_lua_return` (`return_to` then `accept_return`). Skipping
+  delivery fails its postcondition (202/1). It does not compose the
+  originating opcode with the call or raise. In particular it excludes
+  `Results`; `transfer_post` and the TFORCALL arm of `step_post` only
+  describe call preparation, not delivery.
+- `read_post`, `write_post`, `unary_post`, `compare_post`, `math_post`
+  and `concat_post` constrain ordered requests, parked destinations and
+  local failures given VM answers. `retry_arithmetic` checks composition
+  with the helper answer, not how that answer was selected.
+- `close_call` describes Discard and the request for one selected
+  closer; `return_post` covers preparation, not closer resolution and
+  return/error delivery. The ERRNNIL arm of `step_post` constrains the
+  local error but not its raise.
+
+| Tag | Register step | Call → `return_to` → `accept_return` | Primitive fallback / raised error | Extra contracts and VM answers |
+| --- | --- | --- | --- | --- |
+| 0 MOVE | | — | — | — |
+| 1 LOADI | | — | — | — |
+| 2 LOADF | | — | — | integer-to-float representation |
+| 3 LOADK | | — | — | constant materialization |
+| 4 LOADKX | | — | — | constant materialization |
+| 5 LOADFALSE | | — | — | — |
+| 6 LFALSESKIP | | — | — | — |
+| 7 LOADTRUE | | — | — | — |
+| 8 LOADNIL | | — | — | — |
+| 9 GETUPVAL | | — | — | Cells, upvalue read |
+| 10 SETUPVAL | | — | — | Cells, upvalue write/alias |
+| 11 GETTABUP | | | | Cells, upvalue read, constant lookup, blame |
+| 12 GETTABLE | | | | key lookup, blame |
+| 13 GETI | | | | integer key lookup, blame |
+| 14 GETFIELD | | | | constant lookup, blame |
+| 15 SETTABUP | | | | Cells, upvalue read, assignment, blame |
+| 16 SETTABLE | | | | assignment, blame |
+| 17 SETI | | | | assignment, blame |
+| 18 SETFIELD | | | | assignment, blame |
+| 19 NEWTABLE | | — | | allocation |
+| 20 SELF | | | | constant lookup, blame |
+| 21 ADDI | | | | arithmetic answers (below) |
+| 22 ADDK | | | | arithmetic answers |
+| 23 SUBK | | | | arithmetic answers |
+| 24 MULK | | | | arithmetic answers |
+| 25 MODK | | | | arithmetic answers |
+| 26 POWK | | | | arithmetic answers |
+| 27 DIVK | | | | arithmetic answers |
+| 28 IDIVK | | | | arithmetic answers |
+| 29 BANDK | | | | arithmetic answers |
+| 30 BORK | | | | arithmetic answers |
+| 31 BXORK | | | | arithmetic answers |
+| 32 SHLI | | | | arithmetic answers |
+| 33 SHRI | | | | arithmetic answers |
+| 34 ADD | | | | arithmetic answers |
+| 35 SUB | | | | arithmetic answers |
+| 36 MUL | | | | arithmetic answers |
+| 37 MOD | | | | arithmetic answers |
+| 38 POW | | | | arithmetic answers |
+| 39 DIV | | | | arithmetic answers |
+| 40 IDIV | | | | arithmetic answers |
+| 41 BAND | | | | arithmetic answers |
+| 42 BOR | | | | arithmetic answers |
+| 43 BXOR | | | | arithmetic answers |
+| 44 SHL | | | | arithmetic answers |
+| 45 SHR | | | | arithmetic answers |
+| 46 MMBIN | | | | arithmetic answers; register helper |
+| 47 MMBINI | | | | arithmetic answers; immediate helper |
+| 48 MMBINK | | | | arithmetic answers; constant helper |
+| 49 UNM | | | | unary answer, blame |
+| 50 BNOT | | | | unary answer, blame |
+| 51 NOT | | — | — | unary answer currently modeled |
+| 52 LEN | | | | unary answer, blame |
+| 53 CONCAT | | | | primitive run, pair answer, text charge, blame |
+| 54 CLOSE | | | | Cells, ScopeSlot, Closing, closer answers |
+| 55 TBC | | — | | ScopeSlot, close registration answer |
+| 56 JMP | | — | — | — |
+| 57 EQ | | | | binary comparison answer |
+| 58 LT | | | | binary comparison answer |
+| 59 LE | | | | binary comparison answer |
+| 60 EQK | | — | — | binary comparison answer currently modeled |
+| 61 EQI | | — | — | binary comparison answer currently modeled |
+| 62 LTI | | | | binary comparison answer |
+| 63 LEI | | | | binary comparison answer |
+| 64 GTI | | | | binary comparison answer |
+| 65 GEI | | | | binary comparison answer |
+| 66 TEST | | — | — | — |
+| 67 TESTSET | | — | — | — |
+| 68 CALL | | | | Cells, callable/admission answers, select, blame |
+| 69 TAILCALL | | | | Cells, callable/admission answers, select, caller retention, blame |
+| 70 RETURN | | | | Cells, ScopeSlot, Closing, closer answers |
+| 71 RETURN0 | | — | — | caller delivery is outside the returning step |
+| 72 RETURN1 | | — | — | caller delivery is outside the returning step |
+| 73 FORLOOP | | — | | numeric loop advance |
+| 74 FORPREP | | — | | numeric loop preparation, acceleration, blame |
+| 75 TFORPREP | | — | | ScopeSlot, iterator close registration |
+| 76 TFORCALL | | | | Cells, iterator callability/admission |
+| 77 TFORLOOP | | — | — | — |
+| 78 SETLIST | | — | | Cells, list target/reserve/element writes |
+| 79 CLOSURE | | — | | Cells, closure capture/allocation |
+| 80 VARARG | | — | | Cells, variadic table expansion, blame |
+| 81 GETVARG | | — | | hidden argument lookup |
+| 82 ERRNNIL | | — | | global diagnostic |
+| 83 VARARGPREP | | — | | Cells, hook varargs, table packing |
+| 84 EXTRAARG | | — | — | allocation/list answers belong to the consuming tag |
+
+Arithmetic answers: `primitive_math`, float integrality, metatable
+presence, hook yield/error and intervening register edits, binary or
+helper selection, and arithmetic blame. All tags assume validated code
+and frame entry, concrete Cells/ScopeSlot/Closing contracts where used,
+and hooks and GC between steps. Calling rows also depend on publication
+of the caller site, the selected VM/callee's effects, and the answer
+(return, yield or error) that the call driver supplies. Concrete error
+object construction, message formatting and hook delivery are not
+proved by the dispatch model. Assumed VM answers do not justify copying
+runtime control flow into a proof model.
+
 ## Register transfer kernel
 
 Run `verus --crate-type lib verification/stack.rs`. The unit verifies
