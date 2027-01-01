@@ -94,12 +94,12 @@ wrapper) calls its close methods one native level above its caller, as
 `reset-close-depth.lua` and `c-host/boundaries.c` compare, including the
 close lists of C functions parked by a yield or `lua_callk`.
 
-When an error after a resume reaches a `pcall` inside the coroutine, the
-close methods run during that recovery are not checked against the level
-limit: resumed from 195 nested `pcall` in standalone Lua (196 under the C
-host), Lua reports `C stack overflow` without running them, and Lunox runs
-them. A close list of a parked C function also leaves one level more there
-than in Lua (195 against 194 from the top).
+Between the 200th and the 220th native level, where Lua's handlers run on a
+reserve, Lunox refuses every metamethod call. An `__index` chain in a message
+handler entered 196 `pcall` deep counts 0 calls where Lua counts 17.
+
+A close list of a parked C function that recovery runs after a resume leaves
+one level more than in Lua (195 against 194 from the top).
 
 A coroutine that fails without a recovery point keeps its frames, including
 those inside a synchronous library callback such as a `require` loader, a

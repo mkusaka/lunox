@@ -4656,14 +4656,20 @@ impl ProtectedHandler {
         rust = rust.replace("Activation::Protected(handler, _) => handler.as_ref(),",
                             "Activation::Protected(handler, _) => handler.clone(),")
     if name == "protected_boundary":
-        run_stack = """            let mut message = match self.run_stack(
-                stack,
-                action,
-                &mut resumed_error,
-                native_floor,
-                traced,
-                synchronous_library,
-            ) {"""
+        run_stack = """            let mut message = match refused.take() {
+                Some(message) => message,
+                None => match self.run_stack(
+                    stack,
+                    action,
+                    &mut resumed_error,
+                    native_floor,
+                    traced,
+                    synchronous_library,
+                ) {
+                    Ok(stop) => return Ok(stop),
+                    Err(msg) => msg,
+                },
+            };"""
         leave_dispatch = """                        repay_call(
                             &mut self.native_depth,
                             native_floor,

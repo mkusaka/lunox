@@ -1551,18 +1551,23 @@ impl Lua {
         traced: &mut Vec<usize>,
         synchronous_library: bool,
     ) -> Result<Stop> {
+        // A close method that recovery may not call fails in its place.
+        let mut refused = None;
         'resume: loop {
             let mut resumed_error = false;
-            let mut message = match self.run_stack(
-                stack,
-                action,
-                &mut resumed_error,
-                native_floor,
-                traced,
-                synchronous_library,
-            ) {
-                Ok(stop) => return Ok(stop),
-                Err(msg) => msg,
+            let mut message = match refused.take() {
+                Some(message) => message,
+                None => match self.run_stack(
+                    stack,
+                    action,
+                    &mut resumed_error,
+                    native_floor,
+                    traced,
+                    synchronous_library,
+                ) {
+                    Ok(stop) => return Ok(stop),
+                    Err(msg) => msg,
+                },
             };
             // Closing the running thread bypasses pcall recovery points.
             let closing = self.threads.closing_self();
@@ -1644,6 +1649,17 @@ impl Lua {
                             self.native_depth += 1;
                         }
                         action = suspend_closer(stack, method, value, error, message);
+                        // The close call is itself a native level, as in a
+                        // reset.
+                        if coroutine_resume
+                            && let Some(error) = super::protected_native_error(
+                                self.native_depth - 1,
+                                self.sync_dispatches,
+                            )
+                        {
+                            self.pending_error = None;
+                            refused = Some(error.into());
+                        }
                         continue 'resume;
                     }
                     Unwound::Frame(Activation::Api(frame)) => {
