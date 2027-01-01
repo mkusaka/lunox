@@ -2220,7 +2220,79 @@ proof fn materialized(a: Gen, t: Gen, b: Gen, e: Expr, dest: int)
     }
 }
 
-// Nothing in the domain has side effects yet.
+// Calls can change the heap but cannot write this frame's locals.
+proof fn eval_locals(e: Expr, g: Scope, x: Ctx, s: Store)
+    ensures eval(e, g, x, s).is_some() ==> eval(e, g, x, s).unwrap().1.locals == s.locals,
+    decreases e, 1int,
+{
+    reveal(combine);
+    let preserved = eval(e, g, x, s).is_some() ==> eval(e, g, x, s).unwrap().1.locals == s.locals;
+    match e {
+        Expr::Paren(inner) => { eval_locals(*inner, g, x, s); assert(preserved); },
+        Expr::Unary(_, inner) => { eval_locals(*inner, g, x, s); assert(preserved); },
+        Expr::Var(_) => {
+            assert(place_of(e, g, x, s).is_some() ==> place_of(e, g, x, s).unwrap().1.locals == s.locals);
+        },
+        Expr::Index(table, key) => {
+            eval_locals(*table, g, x, s);
+            if let Some((_, t)) = eval(*table, g, x, s) { eval_locals(*key, g, x, t); }
+            assert(place_of(e, g, x, s).is_some() ==> place_of(e, g, x, s).unwrap().1.locals == s.locals);
+        },
+        Expr::Binary(op, left, right, _) => {
+            eval_locals(*left, g, x, s);
+            if let Some((v, t)) = eval(*left, g, x, s) {
+                eval_locals(*right, g, x, t);
+                assert(eval(e, g, x, s) == combine(op@, v, *right, g, x, t));
+            }
+            assert(preserved);
+        },
+        Expr::Chain(first, steps) => {
+            eval_locals(*first, g, x, s);
+            if let Some((v, t)) = eval(*first, g, x, s) { apply_locals(steps@, v, g, x, t); }
+            assert(preserved);
+        },
+        Expr::Call(first, args, _) => {
+            reveal(requested);
+            eval_locals(*first, g, x, s);
+            if let Some((_, t)) = eval(*first, g, x, s) { evals_locals(args@, g, x, t); }
+            assert(preserved);
+        },
+        Expr::Method(first, _, args, _) => {
+            reveal(requested);
+            eval_locals(*first, g, x, s);
+            if let Some((_, t)) = eval(*first, g, x, s) { evals_locals(args@, g, x, t); }
+            assert(preserved);
+        },
+        _ => { assert(preserved); },
+    }
+}
+
+proof fn apply_locals(steps: Seq<(&'static str, Expr)>, v: Value, g: Scope, x: Ctx, s: Store)
+    ensures apply(steps, v, g, x, s).is_some() ==> apply(steps, v, g, x, s).unwrap().1.locals == s.locals,
+    decreases steps, 3int,
+{
+    if steps.len() > 0 {
+        apply_locals(steps.drop_last(), v, g, x, s);
+        assert(steps.last() == steps[steps.len() - 1]);
+        if let Some((w, t)) = apply(steps.drop_last(), v, g, x, s) {
+            eval_locals(steps.last().1, g, x, t);
+            assert(apply(steps, v, g, x, s) == combine(steps.last().0@, w, steps.last().1, g, x, t));
+        }
+    }
+}
+
+proof fn evals_locals(es: Seq<Expr>, g: Scope, x: Ctx, s: Store)
+    ensures evals(es, g, x, s).is_some() ==> evals(es, g, x, s).unwrap().1.locals == s.locals,
+    decreases es, 3int,
+{
+    if es.len() > 0 {
+        evals_locals(es.drop_last(), g, x, s);
+        assert(es.last() == es[es.len() - 1]);
+        if let Some((_, t)) = evals(es.drop_last(), g, x, s) { eval_locals(es.last(), g, x, t); }
+    }
+}
+
+// A call-free expression leaves the entire store unchanged.
 proof fn pure(e: Expr, g: Scope, x: Ctx, s: Store)
     requires calls_free(e),
     ensures
