@@ -302,7 +302,9 @@ pub(crate) closed spec fn place_of(e: Expr, g: Scope, x: Ctx, s: Store) -> Optio
         Expr::Index(table, key) => if hidden(*table, g) || pending(*table, *key, g, x) { None } else {
             match eval(*table, g, x, s) {
                 Some((t, u)) => match eval(*key, g, x, u) {
-                    Some((k, w)) => match field(t, k) { Some(r) => Some((r, w)), None => None },
+                    Some((k, w)) => if stable_receiver(*table, g, x, u, w) {
+                        match field(t, k) { Some(r) => Some((r, w)), None => None }
+                    } else { None },
                     None => None,
                 },
                 None => None,
@@ -318,12 +320,26 @@ pub(crate) struct Scope { locals: Seq<(String, usize)>, vararg: Option<Seq<char>
 
 // Emission of these keys ends by moving the pending result to another
 // register, as luaK_indexed does. That edit has no theorem yet.
-// An upvalue table is read after its key, as the reference does. A key that
-// can call might assign the upvalue, so that order has no meaning either.
 pub(crate) closed spec fn pending(table: Expr, key: Expr, g: Scope, x: Ctx) -> bool {
-    (unplaced(key) || !calls_free(key)) && match table {
-        Expr::Var(name) => slot(name@, g).is_none() && find(x.cap, name@).is_some(),
-        _ => false,
+    unplaced(key) && captured_receiver(table, g, x).is_some()
+}
+
+pub(crate) closed spec fn captured_receiver(table: Expr, g: Scope, x: Ctx) -> Option<int> {
+    match table {
+        Expr::Var(name) => if slot(name@, g).is_none() { find(x.cap, name@) } else { None },
+        _ => None,
+    }
+}
+
+// Some emitted forms read the captured receiver after evaluating the key.
+// A key's effects are allowed as long as the receiver itself did not move.
+pub(crate) closed spec fn stable_receiver(table: Expr, g: Scope, x: Ctx, before: Store, after: Store) -> bool {
+    match captured_receiver(table, g, x) {
+        Some(id) => {
+            let at = x.l.up@[id] - x.l.regs.len();
+            before.outside[at] == after.outside[at]
+        },
+        None => true,
     }
 }
 
@@ -3007,8 +3023,8 @@ proof fn moved_on(x: Ctx, code: Seq<u32>, c: Snapshot, d: Snapshot, e: Snapshot,
     }
 }
 
-// Table and key are both values before the lookup. Neither evaluation
-// can change what the other one reads in this domain.
+// Table and key are both values before the lookup. The key may change the
+// store without changing a captured receiver.
 proof fn index_target(e: Expr, key: Expr, g: Scope, x: Ctx, s: Store)
     requires e is Index, stands_for(key, *e->Index_1), target(e, g)(x, s).is_some(),
     ensures
@@ -3017,6 +3033,7 @@ proof fn index_target(e: Expr, key: Expr, g: Scope, x: Ctx, s: Store)
             let (v, t) = eval(*e->Index_0, g, x, s).unwrap();
             &&& eval(key, g, x, t).is_some()
             &&& field(v, eval(key, g, x, t).unwrap().0).is_some()
+            &&& stable_receiver(*e->Index_0, g, x, t, eval(key, g, x, t).unwrap().1)
             &&& target(e, g)(x, s).unwrap()
                 == (field(v, eval(key, g, x, t).unwrap().0).unwrap(), eval(key, g, x, t).unwrap().1)
         }),
@@ -3208,17 +3225,18 @@ proof fn captured_last(a: Gen, mid: Gen, read: Gen, ready: Gen, b: Gen, e: Expr,
         let s = store(b, x, c);
         index_target(e, key, a.scope, x, s);
         served(x, b, (*e->Index_0)->Var_0@, id);
-        assert(calls_free(*e->Index_1));
         captured_value(b, table, id, x, c, start, code);
         pure(table, a.scope, x, s);
-        pure(*e->Index_1, a.scope, x, s);
+        assert(captured_receiver(table, a.scope, x) == Some(id));
         assert(eval(key, a.scope, x, s) == eval(*e->Index_1, a.scope, x, s));
         earlier(start, read, b, x, code, c);
         let d = run(start, read, meaning(key, a.scope), k, hi, false, x, code, c);
         assert(code[d.3] == b.code[d.3]);
         upvalue_step(b, x, code, d, t, id);
         let v = c.0[x.l.up@[id] as int];
-        assert(d.0.skip(x.l.regs.len() as int)[x.l.up@[id] - x.l.regs.len()] == c.0.skip(x.l.regs.len() as int)[x.l.up@[id] - x.l.regs.len()]);
+        let at = x.l.up@[id] - x.l.regs.len();
+        assert(stable_receiver(table, a.scope, x, s, eval(key, a.scope, x, s).unwrap().1));
+        assert(d.0.skip(x.l.regs.len() as int)[at] == c.0.skip(x.l.regs.len() as int)[at]);
         assert(d.0[x.l.up@[id] as int] == v);
         let f: Snapshot = (d.0.update(t, v), d.1, d.2, d.3 + 1);
         join(x.l, code, c, d, f);
