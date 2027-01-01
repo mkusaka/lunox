@@ -840,8 +840,8 @@ def check(module, model, name):
         ):
             if compact.count(site) != 1:
                 raise ValueError("review constructor prefix or SETLIST batch accounting")
-        emit = "".join((ROOT / "src/codegen.rs").read_text().split())
-        if emit.count("letbatch=crate::compiler::constructor_batch(255-(dest+1));") != 1:
+        emit = "".join((ROOT / "src/kernels/table_lowering.rs").read_text().split())
+        if emit.count("letbatch=constructor_batch(255-(dest+1));") != 1:
             raise ValueError("review emitter constructor batch capacity")
     if name == "parser_advance":
         compact = "".join(rust.split())
@@ -5561,7 +5561,7 @@ impl ProtectedHandler {
         if (chunk.count("constMAX_SHORT_STRING:usize=40;") != 1
                 or table.count("letindex=immediate_key(source)?;") != 1
                 or table.count("Some((Op::Seti,usize::from(index)))") != 1
-                or emitter.count("self.constructor_field(dest,key,value,next)?;") != 1
+                or table.count("self.constructor_field(dest,field,next)?;") != 1
                 or emitter.count("letcheck=ifmatches!(place,Place::Index(..)){") != 1
                 or emitter.count("global(self,&names[i],&mutscratch)?.0") != 1
                 or emitter.count("read(self,temp,check)?;") != 1):

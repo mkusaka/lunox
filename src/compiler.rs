@@ -1,6 +1,6 @@
 //! Lua source parser. Expressions use the binding powers from Lua's lparser.c.
 use crate::kernels::captures::capture_route;
-pub(crate) use crate::kernels::prototype::constructor_batch;
+pub(crate) use crate::kernels::constructor::constructor_batch;
 use crate::kernels::prototype::{binding_space, constructor_room, list_field, parser_advance};
 use crate::lexer::{Token, lex_with_lines};
 

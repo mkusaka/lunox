@@ -7,10 +7,11 @@ use crate::{
     codegen::{Generator, Result, failure},
     compiler::Expr,
     kernels::{
+        constructor::{constructor_batch, constructor_hints},
         emitter::byte,
-        expression::{fallthrough_operand, immediate_key, operand},
+        expression::{expression, fallthrough_operand, immediate_key, operand},
         operands::short_constant,
-        statement::store_field,
+        statement::{multiple, store_field},
     },
     opcode::{Instruction, Opcode, Opcode as Op},
 };
@@ -142,17 +143,20 @@ impl Generator<'_> {
     }
 
     #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-        requires sane(old(self)@), old(self)@.top <= next, table < next,
+        requires sane(old(self)@), old(self)@.top <= next, table < next, field.0.is_some(),
         ensures out.is_ok() ==> grows(old(self)@,final(self)@)
-            && constructor_field_words(old(self)@,final(self)@,table,*key,*value,next as int),
+            && constructor_field_words(old(self)@,final(self)@,table,field.0.unwrap(),field.1,next as int),
+        decreases field, 6int,
     ))]
     pub(crate) fn constructor_field(
         &mut self,
         table: usize,
-        key: &Expr,
-        value: &Expr,
+        field: &(Option<Expr>, Expr),
         next: usize,
     ) -> Result<()> {
+        let (Some(key), value) = field else {
+            return failure("missing record key");
+        };
         let choice = self.key_operand(key);
         #[cfg(verus_keep_ghost)]
         proof_decl! { let ghost pooled = self@; }
@@ -178,6 +182,95 @@ impl Generator<'_> {
                 emit_computed_field(old(self)@,pooled,ready,self@,table,*key,*value,index,next as int,end as int);
             }
         }
+        Ok(())
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(out =>
+        requires sane(old(self)@), old(self)@.top <= dest < old(self)@.stack, dest < 255,
+        ensures out.is_ok() ==> grows(old(self)@,final(self)@)
+            && constructor_header(old(self)@,final(self)@,fields@,dest as int)
+            && (!open_field(fields@) ==> constructed(old(self)@,final(self)@,fields@,dest as int)),
+        decreases fields@, 0int,
+    ))]
+    pub(crate) fn constructor(
+        &mut self,
+        fields: &[(Option<Expr>, Expr)],
+        dest: usize,
+    ) -> Result<()> {
+        #[cfg(verus_keep_ghost)]
+        proof_decl! { let ghost start=self@; }
+        let (hash, array, open) = constructor_shape(fields);
+        let Some((bits, fixed)) = constructor_hints(hash, array, open) else {
+            return failure("table too large");
+        };
+        self.table_instruction(true, dest, bits, fixed)?;
+        // Lua's maxtostore keeps array slots live across record fields.
+        let batch = constructor_batch(255 - (dest + 1));
+        let mut stored = 0;
+        let mut pending = 0;
+        let mut i = 0;
+        #[cfg(verus_keep_ghost)]
+        proof! { started_constructor(start,self@,fields@,dest as int,bits as int,fixed as int,batch as int); }
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant
+                start==old(self)@, start.top<=dest<start.stack, dest<255,
+                batch==batch_width(dest as int), 0<batch<=51, pending<batch,
+                255-(dest+1)>0 ==> batch<=255-(dest+1),
+                i<=fields.len(), stored+pending<=i, open==open_field(fields@),
+                grows(start,self@), constructor_header(start,self@,fields@,dest as int),
+                constructor_prefix(start,self@,fields@,dest as int,i as nat,stored as int,pending as int),
+            decreases fields.len()-i,
+        ))]
+        while i < fields.len() {
+            #[cfg(verus_keep_ghost)]
+            proof_decl! { let ghost before=self@; let ghost kept=stored as int; let ghost queued=pending as int; }
+            let field = &fields[i];
+            let next = dest + 1 + pending;
+            if field.0.is_some() {
+                self.constructor_field(dest, field, next)?;
+                #[cfg(verus_keep_ghost)]
+                proof! { constructor_record(start,before,self@,fields@,dest as int,i as nat,kept,queued); }
+            } else if i + 1 == fields.len() && multiple(self, &field.1, next, 0)? {
+                // Publish open results on the final call's line.
+                let previous = self.line;
+                if let Expr::Call(_, _, line) | Expr::Method(_, _, _, line) = &field.1 {
+                    self.line = *line;
+                }
+                #[cfg(verus_keep_ghost)]
+                proof_decl! { let ghost tail=self@; }
+                self.table_instruction(false, dest, 0, stored)?;
+                if self.line != previous {
+                    self.move_to_line(previous);
+                }
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    last_open(fields@,i as nat);
+                    grown(before,tail,self@);
+                    constructor_grows(start,before,self@,fields@,dest as int);
+                }
+                return Ok(());
+            } else {
+                expression(self, &field.1, next)?;
+                #[cfg(verus_keep_ghost)]
+                proof_decl! { let ghost evaluated=self@; }
+                pending += 1;
+                if pending == batch {
+                    self.table_instruction(false, dest, pending, stored)?;
+                    stored += pending;
+                    pending = 0;
+                }
+                #[cfg(verus_keep_ghost)]
+                proof! { constructor_list(start,before,evaluated,self@,fields@,dest as int,i as nat,kept,queued); }
+            }
+            i += 1;
+        }
+        #[cfg(verus_keep_ghost)]
+        proof_decl! { let ghost before=self@; }
+        if pending != 0 {
+            self.table_instruction(false, dest, pending, stored)?;
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! { finish_constructor(start,before,self@,fields@,dest as int,stored as int,pending as int); }
         Ok(())
     }
 }

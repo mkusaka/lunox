@@ -295,6 +295,25 @@ pub(crate) closed spec fn field_stored(a: Gen, b: Gen, p: Place, e: Expr, lo: in
             eval(e, a.scope, x, store(b, x, c)).unwrap().1, b.code.len() as int, lo)
 }
 
+pub(super) proof fn run_field_store(a: Gen, b: Gen, x: Ctx, code: Seq<u32>, c: Snapshot, p: Place, r: Ref,
+                                     e: Expr, lo: int, v: Value, s: Store) -> (d: Snapshot)
+    requires field_stored(a,b,p,e,lo), starts(a.code.len() as int,b,x,code,c), denotes(x,c.0,p,r),
+        eval(e,a.scope,x,store(b,x,c))==Some((v,s)), put_ref(x,s,r,v).is_some(), 0<=b.top<=lo,
+        p is Upfield ==> keeps_receiver(x,r,store(b,x,c).outside,s.outside),
+    ensures reaches(x.l,code,c,d), d.3==b.code.len(), frame(x,c.0,d.0,lo,0,false),
+        store(b,x,d)==put_ref(x,s,r,v).unwrap(),
+{
+    let d=choose |d:Snapshot| #[trigger] field_done(x,code,c,d,r,v,s,b.code.len() as int,lo);
+    eval_locals(e,a.scope,x,store(b,x,c));
+    assert(s.locals==c.0.take(b.top));
+    assert(c.0.take(b.top).len()==b.top && d.0.take(b.top).len()==b.top);
+    assert forall |j:int| 0<=j<b.top implies #[trigger] d.0.take(b.top)[j]==s.locals[j] by {
+        assert(d.0[j]==c.0[j]);
+    }
+    assert(d.0.take(b.top) =~= s.locals);
+    d
+}
+
 proof fn constant_field(a: Gen, mid: Gen, b: Gen, op: Op, t: usize, i: usize, e: Expr, k: Constant, at: int, lo: int)
     requires
         sane(a), extended(a, mid), stands_constant(e, k), 0 <= at < mid.constants.len(), same_constant(mid.constants[at], k),
@@ -1416,7 +1435,7 @@ proof fn all_declared(a: Gen, ready: Gen, b: Gen, names: Seq<String>, values: Se
 // reads. What the callee does with the window is any effect at all.
 
 // A call or `...` last in a list leaves all its values.
-pub(crate) closed spec fn opens(e: Expr) -> bool { e is Call || e is Method || e is Vararg }
+pub(crate) open spec fn opens(e: Expr) -> bool { e is Call || e is Method || e is Vararg }
 
 pub(crate) closed spec fn tail_open(es: Seq<Expr>) -> bool { es.len() > 0 && opens(es.last()) }
 
@@ -4933,7 +4952,7 @@ proof fn counted_step(a: Gen, b: Gen, st: Stmt, name: String, first: Expr, last:
 
 #[path = "../../src/kernels/statement.rs"]
 mod kernels;
-pub(crate) use kernels::{call, concat, store_field};
+pub(crate) use kernels::{call, concat, multiple, store_field};
 
 verus! {
 pub(crate) proof fn constructor_places(t:usize,k:usize)

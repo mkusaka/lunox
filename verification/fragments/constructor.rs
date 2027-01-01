@@ -34,7 +34,7 @@ spec fn prior(values:Seq<Value>,id:usize) -> bool {
         ==> values[i]->Table_0 < id
 }
 
-spec fn fresh(l:&Layout,cells:Seq<Value>,log:Seq<Entry>,id:usize) -> bool {
+pub(super) closed spec fn fresh(l:&Layout,cells:Seq<Value>,log:Seq<Entry>,id:usize) -> bool {
     &&& id < usize::MAX
     &&& prior(cells,id) && prior(l.constants@,id) && prior(l.args@,id)
     &&& unused(log,id)
@@ -79,6 +79,11 @@ pub(super) closed spec fn publish_values(log:Seq<Entry>,id:usize,base:int,values
         let at=Address{table:id,key:Value::Int((base+n) as i64)};
         publish_values(log,id,base,values,(n-1) as nat).push(Entry{at,value:values[n-1]})
     }
+}
+
+pub(super) proof fn publish_empty(log:Seq<Entry>,id:usize,base:int,values:Seq<Value>)
+    ensures publish_values(log,id,base,values,0)==log,
+{
 }
 
 proof fn stores_publish(log:Seq<Entry>,cells:Seq<Value>,a:int,base:int,n:nat,values:Seq<Value>)
@@ -170,6 +175,13 @@ pub(super) closed spec fn effect(cells:Seq<Value>,log:Seq<Entry>,id:usize,w:u32,
     } else {
         (cells,stores(log,cells,a_of(w),offset(w,hi),count(w) as nat),id)
     }
+}
+
+pub(super) proof fn admit_newtable(l:&Layout,cells:Seq<Value>,log:Seq<Entry>,id:usize,w:u32,hi:int)
+    requires tag(w)==19, l.regs.len()<=cells.len(), 0<=hi<=4194303,
+        (w & (1u32 << 15) != 0)==(hi!=0), count(w)<=32, a_of(w)<l.regs.len(), fresh(l,cells,log,id),
+    ensures admitted(l,cells,log,id,w,hi), id<usize::MAX,
+{
 }
 
 pub(super) proof fn newtable_empty(l:&Layout,cells:Seq<Value>,log:Seq<Entry>,id:usize,w:u32,hi:int,key:Value)

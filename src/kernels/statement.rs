@@ -80,6 +80,7 @@ pub(crate) fn store(g: &mut Generator<'_>, place: Place, value: usize) -> Result
     ensures out.is_ok() ==> grows(old(g)@, final(g)@) && forall |p: Place|
         #[trigger] field_of(op, table, key) == Some(p) && settled(p, next as int)
             ==> field_stored(old(g)@, final(g)@, p, *value, next as int),
+    decreases value, 5int,
 ))]
 pub(crate) fn store_field(
     g: &mut Generator<'_>,
