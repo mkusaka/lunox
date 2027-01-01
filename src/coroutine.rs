@@ -4,8 +4,8 @@ use super::gmatch::{SubstitutionFrame, SubstitutionStep};
 use super::{DeferredMap, Lua, Rc, Result, Slot, Value, Values, bytes, locals::Bindings};
 use crate::collectable::ThreadParts;
 use crate::kernels::accounting::{
-    DispatchDepth, charge_substitution, enter_dispatch_depth, enter_run, leave_dispatch_depth,
-    protected_dispatch_floor, repay_boundary, repay_call, repay_region, repay_substitution,
+    DispatchDepth, enter_dispatch_depth, enter_run, leave_dispatch_depth, protected_dispatch_floor,
+    repay_boundary, repay_call, repay_region, repay_substitution,
 };
 use crate::kernels::handler_frames::{
     pop_heap_rows, pop_traced_row, trace_entry, traced_at, trim_traced_rows,
@@ -18,12 +18,13 @@ use crate::kernels::reachability::{ThreadPart, scan_thread};
 use crate::kernels::return_route::{ReturnTo, return_to};
 use crate::kernels::scoped::scoped;
 use crate::kernels::transitions::{
-    ChildStep, Failure, Follow, ResetStep, State, Unwound, begin_thread_close, catching_boundary,
-    close_refusal, drive_children, enter_pairs, enter_protected, enter_protected_run,
-    enter_resume_guards, enter_resume_level, exchange, follow, kind, leave_boundary, leave_frame,
-    leave_protected_run, pairs_results, park_activation, park_child, pop_frame, publish,
-    push_frame, rebase_pairs, recover_closer, recover_frames, rejoin_unwound, reset_frames,
-    resume_body_error, resume_reply, resume_thread_state, return_success, store_state,
+    ChildStep, Failure, Follow, ResetStep, State, Unwound, admit_substitution, begin_thread_close,
+    catching_boundary, close_refusal, drive_children, enter_pairs, enter_protected,
+    enter_protected_run, enter_resume_guards, enter_resume_level, exchange, follow, kind,
+    leave_boundary, leave_frame, leave_protected_run, pairs_results, park_activation, park_child,
+    pop_frame, publish, push_frame, rebase_pairs, recover_closer, recover_frames, rejoin_unwound,
+    reset_frames, resume_body_error, resume_reply, resume_thread_state, return_success,
+    store_state,
 };
 #[cfg(feature = "c-host")]
 use crate::kernels::transitions::{host_entry, protected_count};
@@ -1715,12 +1716,13 @@ impl Lua {
                         }
                         action = match frame.advance(self)? {
                             SubstitutionStep::Call(target, args, event) => {
-                                if let Some(error) =
-                                    super::native_call_full(self.native_depth, self.sync_dispatches)
-                                {
+                                if let Some(error) = admit_substitution(
+                                    self.native_depth,
+                                    &mut self.sync_dispatches,
+                                    &mut frame.charged,
+                                ) {
                                     return Err(error.into());
                                 }
-                                charge_substitution(&mut self.sync_dispatches, &mut frame.charged);
                                 name = event.map(|event| (event, "metamethod"));
                                 redirects = 0;
                                 tail = false;

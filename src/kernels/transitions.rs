@@ -2,7 +2,7 @@
 #[cfg(verus_keep_ghost)]
 use super::*;
 #[cfg(not(verus_keep_ghost))]
-use crate::kernels::accounting::{enter_run, repay_boundary};
+use crate::kernels::accounting::{charge_substitution, enter_run, repay_boundary};
 #[cfg(not(verus_keep_ghost))]
 use crate::kernels::handler_frames::native_call_full;
 #[cfg(not(verus_keep_ghost))]
@@ -67,6 +67,26 @@ mod step_follow;
 #[cfg(verus_keep_ghost)]
 pub(crate) use step_follow::charge_call;
 pub(crate) use step_follow::{Follow, follow};
+
+// A synchronous gsub call holds its charge separately from native_depth.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(error =>
+    ensures
+        error == native_call_error_at(depth as int + *old(sync) as int + 1),
+        error.is_some() ==> *final(sync) == *old(sync) && *final(charged) == *old(charged),
+        error.is_none() ==> *final(sync) == *old(sync) + 1 && *final(charged),
+))]
+pub(crate) fn admit_substitution(
+    depth: usize,
+    sync: &mut usize,
+    charged: &mut bool,
+) -> Option<&'static str> {
+    if let Some(error) = native_call_full(depth, *sync) {
+        return Some(error);
+    }
+    charge_substitution(sync, charged);
+    None
+}
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub(crate) enum State {
