@@ -4,7 +4,7 @@ use super::*;
 
 verus! {
 
-spec fn is_jump(code:Seq<u32>, pc:int) -> bool {
+pub(crate) open spec fn is_jump(code:Seq<u32>, pc:int) -> bool {
     0 <= pc < code.len() && tag(code[pc]) == 56
 }
 
@@ -33,7 +33,7 @@ spec fn exit_in(code:Seq<u32>, pc:int, out:int, n:nat) -> bool
     else { edge(code,pc) && exit_in(code,target_pc(code,pc),out,(n-1) as nat) }
 }
 
-spec fn has_exit(code:Seq<u32>, pc:int, out:int) -> bool {
+pub(crate) closed spec fn has_exit(code:Seq<u32>, pc:int, out:int) -> bool {
     exists |n:nat| #[trigger] exit_in(code,pc,out,n)
 }
 
@@ -156,6 +156,22 @@ pub(super) proof fn replace_jump(a:Seq<u32>, pc:int, word:u32)
     }
 }
 
+pub(crate) proof fn unchanged_non_jump(a:Seq<u32>, b:Seq<u32>, p:int)
+    requires same_jump_exits(a,b),
+    ensures a.len()==b.len(), is_jump(a,p)==is_jump(b,p),
+        0<=p<a.len() ==> tag(a[p])==tag(b[p]) && (!is_jump(a,p) ==> a[p]==b[p]),
+{
+}
+
+pub(crate) proof fn corresponding_exit(a:Seq<u32>, b:Seq<u32>, p:int, q:int)
+    requires same_jump_exits(a,b),
+    ensures has_exit(a,p,q)==has_exit(b,p,q), has_exit(a,p,q) ==> !is_jump(a,q),
+{
+    if has_exit(a,p,q) {
+        exit_is_not_jump(a,p,q,choose |n:nat| exit_in(a,p,q,n));
+    }
+}
+
 // Tests and comparisons consume their following JMP in the same step.
 // The displacement may change, so compare their successors after silent JMPs.
 proof fn after_edge(code:Seq<u32>, p:int, q:int)
@@ -172,7 +188,7 @@ proof fn after_edge(code:Seq<u32>, p:int, q:int)
     }
 }
 
-proof fn register_observation(a:Seq<u32>, b:Seq<u32>, k:Seq<Value>, r:Seq<Value>, p:int, q:int)
+pub(crate) proof fn register_observation(a:Seq<u32>, b:Seq<u32>, k:Seq<Value>, r:Seq<Value>, p:int, q:int)
     requires same_jump_exits(a,b), 0<=p<a.len(), !is_jump(a,p),
     ensures
         valid(a[p],r,k,p,a) == valid(b[p],r,k,p,b),

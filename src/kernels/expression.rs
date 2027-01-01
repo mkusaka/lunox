@@ -1124,6 +1124,12 @@ pub(crate) fn read(g: &mut Generator<'_>, dest: usize, place: Place) -> Result<(
         &&& old(g)@.top <= dest ==> emits(old(g)@, final(g)@, *expr, dest as int, dest as int, false)
         &&& direct(*expr, old(g)@.scope) ==> emits(old(g)@, final(g)@, *expr, dest as int, 255, true)
         &&& *expr is Float ==> float_words(final(g)@, old(g)@.code.len() as int, dest as int, (*expr)->Float_0.to_bits_spec())
+        &&& *expr is Table ==> {
+            let fields = (*expr)->Table_0@;
+            table_lowering::constructor_header(old(g)@, final(g)@, fields, dest as int)
+                && (!table_lowering::open_field(fields) ==>
+                    table_lowering::constructed(old(g)@, final(g)@, fields, dest as int))
+        }
     }),
     decreases expr, 3int,
 ))]
@@ -1190,7 +1196,10 @@ pub(crate) fn expression(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Res
         Expr::Table(fields) => {
             g.constructor(fields, dest)?;
             #[cfg(verus_keep_ghost)]
-            proof! { no_value(start, begin, g@, *expr, dest as int); }
+            proof! {
+                no_value(start, begin, g@, *expr, dest as int);
+                table_lowering::constructor_expression(start, begin, g@, fields@, dest as int);
+            }
             Ok(())
         }
         Expr::Index(table, key) if g.hidden_table(table) => {
