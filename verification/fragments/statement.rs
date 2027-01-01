@@ -1476,10 +1476,31 @@ pub(crate) closed spec fn rounds(body: Block, g: Scope, x: Ctx) -> spec_fn(Store
     |t: Store| block_run(body, g, x, t)
 }
 
+// A call statement that the world answers: the callee, then the arguments
+// left to right, then one request for no results. Open argument lists, method
+// calls, callees of the fixed-call model and unanswered calls have no meaning.
+pub(crate) closed spec fn called(e: Expr, g: Scope, x: Ctx, s: Store) -> Option<Store> {
+    match e {
+        Expr::Call(func, args, _) => if tail_open(args@) { None } else {
+            match evals(seq![*func] + args@, g, x, s) {
+                Some((vs, t)) => if super::super::calls::external(&x.l, vs[0]) {
+                    match ask(Request::Call(0), vs, Heap { outside: t.outside, log: t.log, id: t.id }) {
+                        Some((_, h)) => Some(Store { locals: t.locals, outside: h.outside, log: h.log, id: h.id }),
+                        None => None,
+                    }
+                } else { None },
+                None => None,
+            }
+        },
+        _ => None,
+    }
+}
+
 pub(crate) closed spec fn stmt_step(st: Stmt, g: Scope, x: Ctx, s: Store) -> Step
     decreases st, 0int, 0nat,
 {
     match st {
+        Stmt::Call(expr) => kept(g, normal(called(expr, g, x, s))),
         Stmt::Local(names, values) => match evals(values@, g, x, s) {
             Some((vs, t)) => Some((bound(g, names@, s.locals.len() as int), Outcome::Normal,
                 Store { locals: t.locals + padded(vs, names@.len() as int), ..t })),
@@ -1674,7 +1695,7 @@ proof fn no_statements(a: Gen, ss: Seq<Stmt>)
         let s = store(a, x, c);
         assert(stmt_run(ss.take(0), a.scope, x, s) == Some((a.scope, Outcome::Normal, s)));
         assert(upto(ss, a.scope, 0)(x, s) == Some((a.scope, Outcome::Normal, s)));
-        assert(reaches(x.l, code, c, c)) by { assert(trace(&x.l, c.0, c.1, c.2, c.3, code, 0) == Some(c)); }
+        stay(x.l, code, c);
         assert(arrived(a, a, x, code, c, c, Outcome::Normal, s, to));
         witness(a, a, x, code, c, c, Outcome::Normal, s, to);
         assert(stepped(a, a, x, code, c, to, (a.scope, Outcome::Normal, s)));
@@ -1792,6 +1813,97 @@ proof fn assigned_step(a: Gen, b: Gen, st: Stmt, targets: Vec<Expr>, values: Vec
 }
 
 // A break is its pending jump. The CLOSE behind it is never reached.
+proof fn call_step(a: Gen, b: Gen, st: Stmt, expr: Expr)
+    requires
+        sane(a), st == Stmt::Call(expr), grows(a, b), calls_with(a, b, expr, a.top as int, 68, 1, false),
+    ensures entered(a, b), steps(a, b, one(st, a.scope)),
+{
+    let act = one(st, a.scope);
+    assert forall |x: Ctx, code: Seq<u32>, c: Snapshot, to: int|
+        #[trigger] halts(a, b, x, code, c, to) && super::super::capture::detached(&x.l, a.top)
+            && act(x, store(a, x, c)).is_some() implies
+        stepped(a, b, x, code, c, to, act(x, store(a, x, c)).unwrap()) by {
+        plain(a, b, x, code, c, to);
+        let s = store(a, x, c);
+        assert(act(x, s) == stmt_step(st, a.scope, x, s));
+        let args = expr->Call_1@;
+        let es = seq![*expr->Call_0] + args;
+        let base = a.top as int;
+        let (m, argc) = choose|m: Gen, argc: int| #[trigger] operands(a, m, expr, base, argc) && grows(a, m)
+            && appended_word(m, b, 68, base, argc, 1, false);
+        assert(computed(a, m, es, base));
+        earlier(a.code.len() as int, m, b, x, code, c);
+        assert(store(m, x, c) == s);
+        evals_pure(es, a.scope, x, s);
+        let vs = evals(es, a.scope, x, s).unwrap().0;
+        let d = choose|d: Snapshot| #[trigger] holds(x, code, c, d, vs, base, m.code.len() as int);
+        assert(code[d.3] == b.code[d.3]);
+        let w = code[d.3];
+        let n = x.l.regs.len() as int;
+        assert(d.0.subrange(base, base + argc) =~= vs);
+        assert(d.0.skip(n) =~= c.0.skip(n));
+        assert(d.0[base] == vs[0]);
+        assert(asks(x.l, d, code));
+        answers(x.l, code, d);
+        let e = answered(x.l, d, code);
+        join(x.l, code, c, d, e);
+        let t = called(expr, a.scope, x, s).unwrap();
+        assert(e.0.take(b.top as int) =~= t.locals);
+        assert(e.0.skip(n) =~= t.outside);
+        assert(ended(b, x, code, c, e, t));
+        assert(arrived(a, b, x, code, c, e, Outcome::Normal, t, to));
+        witness(a, b, x, code, c, e, Outcome::Normal, t, to);
+    }
+}
+
+// `1(2); 3(4)` computed: the second request sees the heap the first one left.
+proof fn two_requests(first: Stmt, second: Stmt, ss: Seq<Stmt>, g: Scope, x: Ctx, s: Store,
+                      two: Vec<Expr>, four: Vec<Expr>, h: Heap, k: Heap)
+    requires
+        first == Stmt::Call(Expr::Call(Box::new(Expr::Int(1)), two, 1)), two@ == seq![Expr::Int(2)],
+        second == Stmt::Call(Expr::Call(Box::new(Expr::Int(3)), four, 1)), four@ == seq![Expr::Int(4)],
+        ss == seq![first, second],
+        world(Request::Call(0), seq![Value::Int(1), Value::Int(2)],
+              Heap { outside: s.outside, log: s.log, id: s.id }) == Some((Seq::<Value>::empty(), h)),
+        world(Request::Call(0), seq![Value::Int(3), Value::Int(4)], h) == Some((Seq::<Value>::empty(), k)),
+        h.outside.len() == s.outside.len(), k.outside.len() == s.outside.len(),
+    ensures stmt_run(ss, g, x, s)
+        == Some((g, Outcome::Normal, Store { locals: s.locals, outside: k.outside, log: k.log, id: k.id })),
+{
+    let t = Store { locals: s.locals, outside: h.outside, log: h.log, id: h.id };
+    one_request(1, 2, two, g, x, s, h);
+    one_request(3, 4, four, g, x, t, k);
+    assert(ss.drop_last() =~= seq![first]);
+    assert(seq![first].drop_last() =~= Seq::<Stmt>::empty());
+    assert(stmt_run(Seq::<Stmt>::empty(), g, x, s) == Some((g, Outcome::Normal, s)));
+    assert(seq![first].last() == first);
+    assert(stmt_step(first, g, x, s) == Some((g, Outcome::Normal, t)));
+    assert(stmt_run(seq![first], g, x, s) == Some((g, Outcome::Normal, t)));
+    assert(ss.last() == second);
+    assert(stmt_step(second, g, x, t)
+        == Some((g, Outcome::Normal, Store { locals: s.locals, outside: k.outside, log: k.log, id: k.id })));
+}
+
+proof fn one_request(f: i64, v: i64, args: Vec<Expr>, g: Scope, x: Ctx, s: Store, h: Heap)
+    requires
+        args@ == seq![Expr::Int(v)], h.outside.len() == s.outside.len(),
+        world(Request::Call(0), seq![Value::Int(f), Value::Int(v)],
+              Heap { outside: s.outside, log: s.log, id: s.id }) == Some((Seq::<Value>::empty(), h)),
+    ensures called(Expr::Call(Box::new(Expr::Int(f)), args, 1), g, x, s)
+        == Some(Store { locals: s.locals, outside: h.outside, log: h.log, id: h.id }),
+{
+    let es = seq![Expr::Int(f)] + args@;
+    assert(es.drop_last() =~= seq![Expr::Int(f)]);
+    assert(es.drop_last().drop_last() =~= Seq::<Expr>::empty());
+    assert(eval(Expr::Int(f), g, x, s) == Some((Value::Int(f), s)));
+    assert(eval(Expr::Int(v), g, x, s) == Some((Value::Int(v), s)));
+    assert(evals(Seq::<Expr>::empty(), g, x, s) == Some((Seq::<Value>::empty(), s)));
+    assert(es.drop_last().last() == Expr::Int(f));
+    assert(evals(es.drop_last(), g, x, s) == Some((seq![Value::Int(f)], s)));
+    assert(es.last() == Expr::Int(v));
+    assert(evals(es, g, x, s).unwrap().0 =~= seq![Value::Int(f), Value::Int(v)]);
+}
+
 proof fn break_step(a: Gen, b: Gen, st: Stmt)
     requires
         sane(a), st == Stmt::Break, sane(b), a.code.len() <= usize::MAX, b.code.len() == a.code.len() + 2,
@@ -2011,7 +2123,7 @@ spec fn self_jump() -> u32 { 56u32 | (16777214u32 << 7) }
 
 proof fn held(l: Layout, code: Seq<u32>, a: Snapshot, n: nat)
     requires 0 <= a.3 < code.len(), code[a.3] == self_jump(), l.regs.len() <= a.0.len(),
-    ensures trace(&l, a.0, a.1, a.2, a.3, code, n) == Some(a),
+    ensures world_trace(l, a, code, n) == Some(a),
     decreases n,
 {
     let w = self_jump();
@@ -2056,7 +2168,7 @@ proof fn one_nil(m: Gen, b: Gen, act: Steps, x: Ctx, code: Seq<u32>, c: Snapshot
     let out = act(x, store(m, x, c)).unwrap();
     let d = choose |d: Snapshot| #[trigger] arrived(m, b, x, probe, c, d, out.1, out.2, 0);
     assert(ended(b, x, probe, c, d, out.2));
-    let n = choose |n: nat| #[trigger] trace(&x.l, c.0, c.1, c.2, c.3, probe, n) == Some(d);
+    let n = choose |n: nat| #[trigger] world_trace(x.l, c, probe, n) == Some(d);
     assert(d.3 == at + 1);
     assert(n > 0);
     nil_step(x.l, probe, c);
@@ -2317,7 +2429,7 @@ impl Generator<'_> {
     // other_step, whatever that is.
     pub(crate) fn other_statement(&mut self, stmt: &Stmt) -> (out: Result<()>)
         requires sane(old(self)@),
-            !(*stmt is Local || *stmt is Assign || *stmt is Do || *stmt is If || *stmt is While || *stmt is Repeat || *stmt is For || *stmt is Break),
+            !(*stmt is Local || *stmt is Assign || *stmt is Do || *stmt is If || *stmt is While || *stmt is Repeat || *stmt is For || *stmt is Break || *stmt is Call),
         ensures out.is_ok() ==> entered(old(self)@, final(self)@) && housed(old(self)@, final(self)@)
             && final(self)@.exits == old(self)@.exits
             && steps(old(self)@, final(self)@, one(*stmt, old(self)@.scope)),

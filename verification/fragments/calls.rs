@@ -182,6 +182,21 @@ spec fn cell(cells:Seq<Value>, n:int, w:u32, reply:Seq<Value>, i:int) -> Value {
     else { cells[i] }
 }
 
+// A callee that is none of the bodies of the fixed-call model.
+pub(super) open spec fn external(l:&Layout, f:Value) -> bool {
+    match f {
+        Value::Closure(_,p) => l.bodies.len() <= p,
+        Value::Opaque(t) => l.bodies.len() <= t,
+        _ => true,
+    }
+}
+
+pub(super) proof fn unmodelled(l:&Layout, cells:Seq<Value>, w:u32)
+    requires external(l,cells[a_of(w)]),
+    ensures !valid(l,cells,w),
+{
+}
+
 pub(super) closed spec fn writes(l:&Layout, cells:Seq<Value>, w:u32) -> Seq<Value> {
     Seq::new(cells.len(), |i:int| cell(cells,l.regs.len() as int,w,result(l,cells,w),i))
 }

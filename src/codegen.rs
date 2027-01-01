@@ -675,7 +675,6 @@ impl Generator<'_> {
             }
             Stmt::LocalFunction(name, expr) => self.local_function(name, expr),
             Stmt::Return(exprs) => return_statement(self, exprs),
-            Stmt::Call(expr) => self.call(expr, self.top, 1),
             Stmt::Label(name) => self.mark_label(name),
             Stmt::Goto(name) => self.jump_to(name),
             Stmt::Local(..)
@@ -685,7 +684,8 @@ impl Generator<'_> {
             | Stmt::While(..)
             | Stmt::Repeat(..)
             | Stmt::For(..)
-            | Stmt::Break => Err("statement dispatched by the kernel".into()),
+            | Stmt::Break
+            | Stmt::Call(_) => Err("statement dispatched by the kernel".into()),
             Stmt::ForIn(names, values, body) => generic_loop(self, names, values, body),
         }
     }

@@ -965,6 +965,12 @@ pub(crate) fn statement(g: &mut Generator<'_>, stmt: &Stmt) -> Result<()> {
             proof! { while_step(start, g@, *stmt, *condition, *body); }
             Ok(())
         }
+        Stmt::Call(expr) => {
+            call(g, expr, g.top, 1)?;
+            #[cfg(verus_keep_ghost)]
+            proof! { call_step(start, g@, *stmt, *expr); }
+            Ok(())
+        }
         Stmt::Break => {
             let pc = g.reserve_jump()?;
             // lparser.c reserves an unreachable CLOSE after each jump.
