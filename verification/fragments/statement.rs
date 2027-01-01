@@ -2511,12 +2511,6 @@ pub(crate) closed spec fn bound(g: Scope, names: Seq<String>, base: int) -> Scop
     Scope { locals: g.locals + Seq::new(names.len(), |i: int| (names[i], (base + i) as usize)), ..g }
 }
 
-// A while loop whose body does `round`, when it ends within n tests. A break
-// in the body ends the loop.
-pub(crate) closed spec fn loop_outcome(o: Outcome) -> Outcome {
-    if o is Broke { Outcome::Normal } else { o }
-}
-
 pub(crate) closed spec fn whirl(test: Expr, g: Scope, round: spec_fn(Store) -> Run, n: nat,
                                 x: Ctx, s: Store) -> Run
     decreases n,
@@ -5025,20 +5019,22 @@ proof fn looped_out(a: Gen, w: Gen, f: Gen, b: Gen, start: int, test: Expr, body
     }
 }
 
-// Loop epilogues not yet connected to an active drain can only consume
-// a normal/break exit with no closer at their level.
-pub(super) closed spec fn legacy_loop_exit(s: Store, run: Run) -> Run {
+// A break closes the locals it bypassed. A normal counted/iterator exit
+// still uses the scalar path (the iterator's fourth slot is inactive).
+pub(super) closed spec fn for_exit(s: Store, run: Run) -> Run {
     match run {
-        Some((o,t)) if o is Returned || o is Raised || (!(o is RepeatDone) && !close_pending(t.log,s.locals.len() as int)) =>
-            Some((loop_outcome(o),t)),
+        Some((Outcome::Broke(regs),t)) => leave_store(s.locals.len() as usize,Store{ locals:regs, ..t }),
+        Some((Outcome::Normal,t)) if !close_pending(t.log,s.locals.len() as int) => run,
+        Some((o,_)) if o is Returned || o is Raised => run,
         _ => None,
     }
 }
 
 pub(crate) closed spec fn left(act: Blocks) -> Blocks {
-    |x: Ctx, s: Store| legacy_loop_exit(s,act(x,s))
+    |x: Ctx, s: Store| for_exit(s,act(x,s))
 }
 
+#[verifier::spinoff_prover]
 proof fn exited(a: Gen, w: Gen, f: Gen, b: Gen, act: Blocks)
     requires
         sane(a), widened(a, w), runs(a, w, act),
@@ -5048,6 +5044,7 @@ proof fn exited(a: Gen, w: Gen, f: Gen, b: Gen, act: Blocks)
         forall |j: int| a.exits.len() <= j < w.exits.len() ==>
             jumps_to(f.code, #[trigger] w.exits[j] as int, w.code.len() as int),
         b == f || emitted(f, b, 54, a.top, 0, 0, false),
+        b == f ==> w.exits == a.exits,
     ensures grows(a, b), runs(a, b, left(act)),
 {
     assert(later(0, a, b)) by {
@@ -5067,7 +5064,7 @@ proof fn exited(a: Gen, w: Gen, f: Gen, b: Gen, act: Blocks)
             plain(a, b, x, code, c, to);
             let s = store(a, x, c);
             let (o, t) = act(x, s).unwrap();
-            assert(o is Returned || o is Raised || !close_pending(t.log,a.top));
+            assert(o is Broke || o is Returned || o is Raised || (o is Normal && !close_pending(t.log,a.top)));
             let end = w.code.len() as int;
             let aw = aim(a, w, code);
             served(x, aw, b);
@@ -5086,8 +5083,12 @@ proof fn exited(a: Gen, w: Gen, f: Gen, b: Gen, act: Blocks)
             let d = choose |d: Snapshot| #[trigger] arrived(a, w, x, code, c, d, o, t, end);
             if o is Returned || o is Raised {
                 assert(arrived(a, b, x, code, c, d, o, t, to));
+            } else if let Outcome::Broke(regs) = o {
+                assert(b != f && code[end] == b.code[end]);
+                let input = Store{ locals:regs, ..t };
+                assert(heap(x.l,d) == store_heap(input));
+                scope_word(a,f,b,x,code,c,d,input,to);
             } else {
-                if o is Broke { assert(clip(t, a.top).locals =~= t.locals); }
                 assert(ended(f, x, code, c, d, t));
                 if b == f {
                     assert(arrived(a, b, x, code, c, d, Outcome::Normal, t, to));
@@ -6088,6 +6089,7 @@ proof fn counted_left(a: Gen, w: Gen, f: Gen, b: Gen, name: String, first: Expr,
         forall |j: int| a.exits.len() <= j < w.exits.len() ==>
             jumps_to(f.code, #[trigger] w.exits[j] as int, w.code.len() as int),
         b == f || emitted(f, b, 54, a.top, 0, 0, false),
+        b == f ==> w.exits == a.exits,
     ensures grows(a, b), runs(a, b, left(counted(name, first, last, step, body, a.scope))),
 {
     let act = counted(name, first, last, step, body, a.scope);

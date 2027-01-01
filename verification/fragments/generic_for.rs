@@ -76,7 +76,7 @@ closed spec fn generic_fuel(names: Seq<String>, vals: Seq<Expr>, round: Iterator
 
 pub(super) closed spec fn generic_done(names: Seq<String>, vals: Seq<Expr>, round: IteratorBody, g: Scope, x: Ctx, s: Store) -> Run {
     match generic_fuel(names, vals, round, g, x, s) {
-        Some(n) => legacy_loop_exit(s,generic_at(names,vals,round,g,n,x,s)),
+        Some(n) => for_exit(s,generic_at(names,vals,round,g,n,x,s)),
         None => None,
     }
 }

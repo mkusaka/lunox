@@ -2863,6 +2863,11 @@ close error. For a true test or a break, `repeat_left` carries the live
 register prefix to the final CLOSE, then projects it out of the ordinary
 statement result. A break does not evaluate the condition.
 
+`break_step` carries the live register prefix to the destination selected
+by `finish_loop`. `exited` consumes it at the final CLOSE of a counted or
+generic loop, including a close-handler error. This does not establish
+admission of the iterator's fourth value; that belongs to generic for.
+
 A numeric for evaluates its three control expressions in order and
 passes their final store to the first iteration or the zero-trip exit. It
 is stated for integer control values and a nonzero step: the number of
