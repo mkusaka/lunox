@@ -87,6 +87,7 @@ pub(crate) mod stack;
 pub(crate) mod stack_limit;
 pub(crate) mod statement;
 pub(crate) mod string_batch;
+pub(crate) mod suffix;
 pub(crate) mod table_lowering;
 pub(crate) mod table_move;
 pub(crate) mod table_sort;
