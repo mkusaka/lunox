@@ -229,10 +229,23 @@ pub fn binary(op: &str, a: Value, b: Value) -> Result<Value, String> {
         }
     }
     let (x, y) = (as_float(&x)?, as_float(&y)?);
-    Ok(Float(match op {
+    binary64(op, x, y, <f64 as std::ops::Mul>::mul)
+        .map(Float)
+        .ok_or_else(|| format!("unsupported operator {op}"))
+}
+
+// Both the register fast path and the primitive used by folding end here.
+#[inline]
+pub(crate) fn binary64(
+    op: &str,
+    x: f64,
+    y: f64,
+    multiply: impl FnOnce(f64, f64) -> f64,
+) -> Option<f64> {
+    Some(match op {
         "+" => x + y,
         "-" => x - y,
-        "*" => x * y,
+        "*" => multiply(x, y),
         "/" => x / y,
         "//" => (x / y).floor(),
         "%" => {
@@ -244,8 +257,8 @@ pub fn binary(op: &str, a: Value, b: Value) -> Result<Value, String> {
             }
         }
         "^" => x.powf(y),
-        _ => return Err(format!("unsupported operator {op}")),
-    }))
+        _ => return None,
+    })
 }
 
 #[cfg(test)]
