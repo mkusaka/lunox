@@ -102,6 +102,19 @@ static void continuations(lua_State *L) {
           "assert(forward(function() return 21 end)==22); "
           "assert(protect(function() return 21 end)==23); return coroutine.yield(6)",8);
 }
+static void load_failed_call(lua_State *T,const char *source,int binary) {
+    assert(luaL_loadstring(T,source)==LUA_OK);
+    if (!binary) return;
+    lua_getglobal(T,"string");
+    lua_getfield(T,-1,"dump");
+    lua_remove(T,-2);
+    lua_insert(T,1);
+    lua_call(T,1,1);
+    size_t size;
+    const char *chunk=lua_tolstring(T,1,&size);
+    assert(chunk && luaL_loadbufferx(T,chunk,size,"=failed call","b")==LUA_OK);
+    lua_remove(T,1);
+}
 static void failed_call_rows(lua_State *L) {
     const char *const chunks[]={
         "local f=false; f(7,nil,9); return 91",
@@ -112,18 +125,7 @@ static void failed_call_rows(lua_State *L) {
     for (int run=0; run<8; ++run) {
         int i=run%4;
         lua_State *T=lua_newthread(L);
-        assert(luaL_loadstring(T,chunks[i])==LUA_OK);
-        if (run>=4) {
-            lua_getglobal(T,"string");
-            lua_getfield(T,-1,"dump");
-            lua_remove(T,-2);
-            lua_insert(T,1);
-            lua_call(T,1,1);
-            size_t size;
-            const char *chunk=lua_tolstring(T,1,&size);
-            assert(chunk && luaL_loadbufferx(T,chunk,size,"=failed call","b")==LUA_OK);
-            lua_remove(T,1);
-        }
+        load_failed_call(T,chunks[i],run>=4);
         if (i==3) {
             lua_pushinteger(T,7);
             lua_pushnil(T);
@@ -137,6 +139,24 @@ static void failed_call_rows(lua_State *L) {
         assert(lua_type(T,-3)==LUA_TSTRING && !strcmp(lua_tostring(T,-3)," (local 'f')"));
         assert(lua_type(T,-1)==LUA_TSTRING && lua_rawequal(T,-2,-1));
         assert(strstr(lua_tostring(T,-1),"attempt to call a boolean value (local 'f')"));
+        assert(lua_closethread(T,L)==LUA_ERRRUN);
+        lua_pop(L,1);
+    }
+    /* Expanding open arguments must not replace an already captured cell. */
+    for (int binary=0; binary<2; ++binary) {
+        lua_State *T=lua_newthread(L);
+        load_failed_call(T,"local x=9; function read_failed_x() return x end; "
+            "local function args() return 7,nil,9 end; local f=false; f(args()); return x",binary);
+        int n;
+        assert(lua_resume(T,L,0,&n)==LUA_ERRRUN);
+        lua_Debug frame;
+        assert(lua_getstack(T,0,&frame));
+        lua_pushinteger(T,44);
+        assert(lua_setlocal(T,&frame,1));
+        lua_getglobal(L,"read_failed_x");
+        lua_call(L,0,1);
+        assert(lua_tointeger(L,-1)==44);
+        lua_pop(L,1);
         assert(lua_closethread(T,L)==LUA_ERRRUN);
         lua_pop(L,1);
     }

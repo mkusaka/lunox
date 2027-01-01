@@ -143,6 +143,12 @@ those inside a synchronous library callback such as a `require` loader, a
 `coroutine.close`, in both source and register execution. Unnamed register
 slots can read as nil where Lua still holds the value of a finished call.
 
+In C-host, load `local f=false; return f(21,nil,98)` onto a new thread,
+then have the custom allocator refuse all `LUA_TSTRING` requests before
+calling `lua_resume`. Both VMs return `LUA_ERRMEM`. Pinned Lua 5.5.1
+leaves six slots on the stopped thread; Lunox leaves seven, with an
+additional string slot before the final error object.
+
 When a failed `table.sort` comparator has two Lua <close> locals in
 one frame, that frame can keep the newer target alive during the older
 target's closer. Lua 5.5.1 can collect the newer target at that point.
