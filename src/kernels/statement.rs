@@ -218,6 +218,7 @@ pub(crate) fn adjust(
     requires sane(old(g)@), old(g)@.top <= base <= 255,
     ensures out.is_ok() ==> grows(old(g)@, final(g)@)
         && valued_list(old(g)@, final(g)@, exprs@, base as int, out.unwrap() as int),
+    decreases exprs@, 0int,
 ))]
 pub(crate) fn list(g: &mut Generator<'_>, exprs: &[Expr], base: usize) -> Result<usize> {
     #[cfg(verus_keep_ghost)]
@@ -269,6 +270,7 @@ pub(crate) fn list(g: &mut Generator<'_>, exprs: &[Expr], base: usize) -> Result
     requires sane(old(g)@), old(g)@.top <= base <= 255,
     ensures out.is_ok() ==> grows(old(g)@, final(g)@)
         && operands(old(g)@, final(g)@, *expr, base as int, out.unwrap() as int),
+    decreases expr, 1int,
 ))]
 pub(crate) fn call_operands(g: &mut Generator<'_>, expr: &Expr, base: usize) -> Result<usize> {
     #[cfg(verus_keep_ghost)]
@@ -395,6 +397,7 @@ pub(crate) fn emit_call(
     requires sane(old(g)@), old(g)@.top <= base <= 255,
     ensures out.is_ok() ==> grows(old(g)@, final(g)@)
         && calls_with(old(g)@, final(g)@, *expr, base as int, 68, count as int, false),
+    decreases expr, 2int,
 ))]
 pub(crate) fn call(g: &mut Generator<'_>, expr: &Expr, base: usize, count: usize) -> Result<()> {
     #[cfg(verus_keep_ghost)]

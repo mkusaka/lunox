@@ -4273,3 +4273,4 @@ proof fn counted_step(a: Gen, b: Gen, st: Stmt, name: String, first: Expr, last:
 
 #[path = "../../src/kernels/statement.rs"]
 mod kernels;
+pub(crate) use kernels::call;

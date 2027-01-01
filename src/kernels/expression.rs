@@ -2,6 +2,8 @@
 // Verus reads kernels as edition 2021, which has no let chains.
 #![allow(clippy::collapsible_if)]
 #[cfg(verus_keep_ghost)]
+use super::statement::call;
+#[cfg(verus_keep_ghost)]
 use super::*;
 #[cfg(not(verus_keep_ghost))]
 use crate::{
@@ -14,6 +16,7 @@ use crate::{
         emitter::{byte, small_load, small_number},
         lowering::{immediate, indexed_event, indexed_pair},
         operands::short_constant,
+        statement::call,
     },
     opcode::Opcode as Op,
 };
@@ -1245,7 +1248,7 @@ pub(crate) fn expression(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Res
                 Expr::Function(params, vararg, body, info) => {
                     g.closure(params, vararg, body, info, dest)?
                 }
-                _ => g.call(expr, dest, 2)?,
+                _ => call(g, expr, dest, 2)?,
             }
             #[cfg(verus_keep_ghost)]
             proof! { no_value(start, begin, g@, *expr, dest as int); }

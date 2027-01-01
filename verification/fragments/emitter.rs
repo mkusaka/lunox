@@ -314,13 +314,14 @@ impl Generator<'_> {
     pub(crate) fn varargs(&mut self, dest: usize, count: usize) -> (out: Result<()>)
         requires sane(old(self)@), ensures out.is_ok() ==> grows(old(self)@, final(self)@), { Ok(()) }
     pub(crate) fn multiple(&mut self, expr: &Expr, base: usize, count: usize) -> (out: Result<bool>)
-        requires sane(old(self)@),
+        requires sane(old(self)@), old(self)@.top <= base <= 255,
         ensures out.is_ok() ==> if out.unwrap() {
             grows(old(self)@, final(self)@) && (*expr is Call || *expr is Method || *expr is Vararg)
         } else { final(self)@ == old(self)@ && !(*expr is Call || *expr is Method || *expr is Vararg) },
+        decreases expr, 3int,
     {
         match expr {
-            Expr::Call(..) | Expr::Method(..) => self.call(expr, base, count)?,
+            Expr::Call(..) | Expr::Method(..) => super::statement::call(self, expr, base, count)?,
             Expr::Vararg => {
                 self.register(base)?;
                 let ghost framed = self@;
@@ -336,8 +337,6 @@ impl Generator<'_> {
     pub(crate) fn constructor(&mut self, fields: &Vec<(Option<Expr>, Expr)>, dest: usize) -> (out: Result<()>)
         requires sane(old(self)@), ensures out.is_ok() ==> grows(old(self)@, final(self)@), { Ok(()) }
     pub(crate) fn concat(&mut self, parts: &Vec<Expr>, dest: usize) -> (out: Result<()>)
-        requires sane(old(self)@), ensures out.is_ok() ==> grows(old(self)@, final(self)@), { Ok(()) }
-    pub(crate) fn call(&mut self, expr: &Expr, base: usize, count: usize) -> (out: Result<()>)
         requires sane(old(self)@), ensures out.is_ok() ==> grows(old(self)@, final(self)@), { Ok(()) }
     pub(crate) fn closure(&mut self, params: &Vec<String>, vararg: &Option<String>, body: &Block, info: &FunctionLines, dest: usize)
         -> (out: Result<()>)
