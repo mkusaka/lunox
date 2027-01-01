@@ -2643,7 +2643,7 @@ impl Lua {
                         _ => b"bt",
                     };
                     let mut refill = |vm: &mut Self, levels| vm.host_read_text(s, levels);
-                    self.parse_input(&args, flags, true, None, Some(&mut refill))?
+                    self.parse_input(&args, flags, true, None, Some(&mut refill), None)?
                 } else {
                     self.load_input(&args, true)?
                 };
