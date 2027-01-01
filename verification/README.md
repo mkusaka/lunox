@@ -603,6 +603,22 @@ A further check uses two ordered positive handles and distinct callback scopes.
 It verifies that resuming the child preserves its parent and cancelling
 newer continuations keeps the checkpoint alive. It checks the saved
 payload and selection of a separate reply buffer while suspended.
+The three-record recovery check places a retained cleanup record
+between a protected continuation and a younger continuation. For all
+ordered positive handles and every saved context, it verifies that
+cleanup cannot pass the younger record until cancellation removes it.
+Cancellation preserves both the retained marker and the protected
+continuation. Cleanup then releases exactly the retained record, and
+resuming the protected continuation consumes it once with its original
+payload. This checks the production list operations on that topology
+with the scopes already departed. The C boundary regression exercises
+a related runtime path: a C addition method yields, raises the resumed
+object, and enters a message handler that makes a nested protected call.
+The transformed object reaches the pending close method and the outer
+C continuation in the same order in source and stripped bytecode.
+The bounded check assumes the supplied records and checkpoint describe
+the unwind region. Guest execution, transport and root discovery are
+outside the list check.
 The two-record check also models successive failures of a child and
 its caller. Neither failed record can be acquired as a continuation,
 even across cancellation at the initial checkpoint. Reset makes both

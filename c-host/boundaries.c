@@ -60,6 +60,17 @@ static int park(lua_State *L) {
     if(called) { lua_pushvalue(L,1); lua_callk(L,0,0,0,parkdone); return 0; }
     return lua_yieldk(L,0,0,parkdone);
 }
+/* Suspend directly from a C metamethod, then raise the resumed object. */
+static int add_error(lua_State *L,int status,lua_KContext ctx) {
+    assert(status==LUA_YIELD && ctx==53);
+    assert(lua_gettop(L)==3);
+    return lua_error(L);
+}
+static int add_pause(lua_State *L) {
+    assert(lua_gettop(L)==2 && lua_istable(L,1) && lua_tointeger(L,2)==7);
+    lua_pushliteral(L,"metamethod pause");
+    return lua_yieldk(L,1,53,add_error);
+}
 static const char *chunk =
 "local function d() local n=0 local t=setmetatable({}, {__index=function(t,k) n=n+1 return t[k] end}) pcall(function() return t.x end) return n end\n"
 "local function short(e) return (tostring(e):gsub('\\n.*',''):gsub('^.-:%d+: ','')) end\n"
@@ -86,6 +97,32 @@ static const char *chunk =
 "drive('ckerr', function() print(pcall(function() ck(function() y(1) print(d()) error('e4',0) end) end)) return d() end)\n"
 "drive('pc', function() print(pc(function() return d() end)) print(pc(function() print(pcall(y,1)) print(d()) error('e5',0) end)) return d() end)\n"
 "print('pc-main', pc(function() print(d()) error('m') end)) print(d())\n"
+/* A protected C continuation catches a resumed C metamethod failure.
+ * The message handler performs another protected reentry while the
+ * failing operation and its close list are still live. */
+"for _, strip in ipairs{false,true} do\n"
+"  local trace, token, replacement = {}, {}, {}\n"
+"  local function body(t, close) local resource <close> = close; return t + 7 end\n"
+"  if strip then body=assert(load(string.dump(body,true))) end\n"
+"  local t=setmetatable({}, {__add=add_pause})\n"
+"  local resource=setmetatable({}, {__close=function(_, e)\n"
+"    assert(e==replacement); trace[#trace+1]='close'\n"
+"  end})\n"
+"  local co=coroutine.create(function()\n"
+"    return xk(function(e)\n"
+"      assert(e==token); trace[#trace+1]='handler'\n"
+"      local status, value=pc(function() return replacement end)\n"
+"      assert(status==0 and value==replacement)\n"
+"      return value\n"
+"    end, body, t, resource)\n"
+"  end)\n"
+"  local ok, pause=coroutine.resume(co)\n"
+"  assert(ok and pause=='metamethod pause' and #trace==0)\n"
+"  collectgarbage('collect')\n"
+"  local resumed, status, value=coroutine.resume(co,token)\n"
+"  assert(resumed and status==2 and value==replacement, tostring(resumed)..':'..tostring(status))\n"
+"  assert(table.concat(trace,',')=='handler,close')\n"
+"end\n"
 "-- close a thread suspended behind each boundary\n"
 "for _, f in ipairs{pk, ck} do\n"
 "  local co=coroutine.create(function() local o<close> =setmetatable({}, {__close=function() print('outer close', d()) end}) f(function() local a<close> =setmetatable({}, {__close=function() print('inner close', d()) end}) pcall(function() local b<close> =setmetatable({}, {__close=function() print('deep close', d()) end}) y(1) end) end) end)\n"
@@ -138,6 +175,7 @@ int main(void) {
     lua_register(L,"shut",shut);
     lua_register(L,"lists",lists);
     lua_register(L,"park",park);
+    lua_register(L,"add_pause",add_pause);
     if(luaL_dostring(L,chunk)) { printf("error %s\n",lua_tostring(L,-1)); return 1; }
     lua_close(L);
     return 0;
