@@ -1,7 +1,8 @@
 //! One label's patched sites, and goto's scope-exit instruction order.
 use super::*;
 use super::statement::{Outcome, Step, label_fallthrough, stmt_run};
-use vstd::std_specs::hash::{group_hash_axioms,hash_map_inv};
+use vstd::std_specs::cmp::PartialEqSpec;
+use vstd::std_specs::hash::{group_hash_axioms,hash_map_inv,OccupiedEntrySpecFns};
 
 #[path = "../../src/kernels/goto_lowering.rs"]
 mod kernels;
@@ -53,6 +54,28 @@ pub(super) proof fn planned(m:Map<String,kernels::Label>,ss:Seq<Stmt>,repeat:boo
 
 pub(crate) open spec fn has_label(m:Map<String,kernels::Label>,name:Seq<char>) -> bool {
     exists |s:String| #[trigger] m.dom().contains(s) && s@==name
+}
+
+pub(crate) closed spec fn resolved_level(scopes:Seq<std::collections::HashMap<String,kernels::Label>>,
+    name:Seq<char>,out:Option<(usize,usize)>) -> bool {
+    match out {
+        None => forall |i:int| 0<=i<scopes.len() ==> !has_label(#[trigger] scopes[i]@,name),
+        Some((scope,level)) => {
+            &&& scope<scopes.len()
+            &&& forall |i:int| scope<i<scopes.len() ==> !has_label(#[trigger] scopes[i]@,name)
+            &&& exists |key:String| #[trigger] scopes[scope as int]@.contains_key(key)
+                && key@==name && scopes[scope as int]@[key].level==level
+        },
+    }
+}
+
+pub(crate) closed spec fn recorded_name(a:Map<String,kernels::Label>,b:Map<String,kernels::Label>,name:Seq<char>,pc:usize) -> bool {
+    &&& has_label(a,name) && a.dom()==b.dom()
+    &&& forall |key:String| a.dom().contains(key) ==> {
+        let next=#[trigger] b[key];
+        if key@==name { next.level==a[key].level && next.pc==a[key].pc && next.jumps@==a[key].jumps@.push(pc) }
+        else { next==a[key] }
+    }
 }
 
 pub(crate) closed spec fn patched_label(a:Seq<u32>,b:Seq<u32>,jumps:Seq<usize>,target:int) -> bool {
@@ -175,6 +198,86 @@ proof fn transfer_after_closing(a:Seq<u32>,b:Seq<u32>,sites:Seq<usize>,site:int,
     assert(tag(b[site])==56 && site+1+delta(b[site])==at);
     assert(d.0.take(l.regs.len() as int)+d.0.skip(l.regs.len() as int) =~= d.0);
     once(l,b,d);
+}
+
+// The declaring label supplies the scope frontier. The source's named
+// jump keeps that name through a successful close, but an error aborts it.
+closed spec fn goto_after_close(name:Seq<char>,level:usize,s:Store) -> Option<(Outcome,Store)> {
+    if level>s.locals.len() { None }
+    else if level==s.locals.len() { Some((Outcome::Goto(name),s)) }
+    else {
+        match drain_scope(level,s.locals,store_heap(s),None) {
+            Some((error,h)) => Some((if let Some(v)=error {Outcome::Raised(v)} else {Outcome::Goto(name)},
+                Store {locals:s.locals.take(level as int),outside:h.outside,log:h.log,id:h.id})),
+            None => None,
+        }
+    }
+}
+
+#[verifier::spinoff_prover]
+proof fn reached_goto_close(a:Gen,b:Gen,name:Seq<char>,level:usize,pc:int,target:int,
+    sites:Seq<usize>,original:Seq<u32>,code:Seq<u32>,x:Ctx,c:Snapshot) -> (d:Snapshot)
+    requires goto_words(a,b,level as int,pc), patched_label(original,code,sites,target),
+        prefix(b.code,original), sites.contains(pc as usize),
+        forall |i:int| 0<=i<sites.len() ==> tag(#[trigger] original[sites[i] as int])==56,
+        0<=target<code.len(), c.3==a.code.len(), a.top<=x.l.regs.len()<=c.0.len(),
+        goto_after_close(name,level,store(a,x,c)).is_some(),
+    ensures ({
+        let (o,s)=goto_after_close(name,level,store(a,x,c)).unwrap();
+        &&& reaches(x.l,code,c,d) && d.0.take(level as int)==s.locals && heap(x.l,d)==store_heap(s)
+        &&& d.3==if o is Raised {-1int} else {target}
+    }),
+{
+    let s=store(a,x,c);
+    let (out,post)=goto_after_close(name,level,s).unwrap();
+    let at=if level<a.top {
+        assert(original[pc-1]==b.code[pc-1]);
+        if sites.contains((pc-1) as usize) {
+            let i=choose |i:int| 0<=i<sites.len() && sites[i]==(pc-1) as usize;
+            assert(tag(original[sites[i] as int])==56);
+        }
+        assert(code[pc-1]==original[pc-1]);
+        let reply=drain_scope(level,s.locals,store_heap(s),None).unwrap();
+        let regs=c.0.take(x.l.regs.len() as int);
+        assert(regs.take(a.top) =~= s.locals);
+        drain_prefix(level,regs,s.locals,store_heap(s),None,reply);
+        drained_step(x.l,code,c,level as int,reply)
+    } else {
+        stay(x.l,code,c);
+        c
+    };
+    assert(at.0.take(level as int) =~= post.locals);
+    assert(heap(x.l,at)==store_heap(post));
+    if out is Raised { at } else {
+        assert(at.3==pc);
+        transfer_after_closing(original,code,sites,pc,target,x.l,at);
+        let d=(at.0,at.1,at.2,target);
+        join(x.l,code,c,at,d);
+        d
+    }
+}
+
+// Recording the goto under its resolved name supplies the patch site;
+// the label's own mark supplies the destination, not the CLOSE reply.
+proof fn recorded_goto_reaches(a:Gen,b:Gen,name:String,pc:usize,
+    before:Map<String,kernels::Label>,after:Map<String,kernels::Label>,
+    original:Seq<u32>,code:Seq<u32>,x:Ctx,c:Snapshot) -> (d:Snapshot)
+    requires recorded_name(before,after,name@,pc), before.dom().contains(name),
+        goto_words(a,b,after[name].level as int,pc as int), prefix(b.code,original),
+        patched_label(original,code,after[name].jumps@,after[name].pc as int),
+        forall |i:int| 0<=i<after[name].jumps.len() ==> tag(#[trigger] original[after[name].jumps@[i] as int])==56,
+        after[name].pc<code.len(), c.3==a.code.len(), a.top<=x.l.regs.len()<=c.0.len(),
+        goto_after_close(name@,after[name].level,store(a,x,c)).is_some(),
+    ensures ({
+        let label=after[name];
+        let (o,s)=goto_after_close(name@,label.level,store(a,x,c)).unwrap();
+        &&& reaches(x.l,code,c,d) && d.0.take(label.level as int)==s.locals && heap(x.l,d)==store_heap(s)
+        &&& d.3==if o is Raised {-1int} else {label.pc as int}
+    }),
+{
+    let label=after[name];
+    assert(label.jumps@.last()==pc && label.jumps@.contains(pc));
+    reached_goto_close(a,b,name@,label.level,pc as int,label.pc as int,label.jumps@,original,code,x,c)
 }
 
 closed spec fn resume_label(ss: Seq<Stmt>, at: int, g: Scope, x: Ctx, outcome: Outcome, s: Store) -> Step {

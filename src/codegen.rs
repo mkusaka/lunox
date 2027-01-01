@@ -10,7 +10,7 @@ use crate::kernels::constructor::constructor_hints;
 use crate::kernels::emitter::byte;
 use crate::kernels::environment::child_environment;
 use crate::kernels::expression::{expression, global, read};
-use crate::kernels::goto_lowering::{Label, collect_labels, label_scope};
+use crate::kernels::goto_lowering::{Label, collect_labels, goto_level, record_named_goto};
 use crate::kernels::main_lowering::main_environment;
 #[cfg(any(test, kani))]
 use crate::kernels::operands::short_constant;
@@ -499,14 +499,9 @@ impl Generator<'_> {
 
     #[cold]
     fn jump_to(&mut self, name: &str) -> Result<()> {
-        let scope = label_scope(&self.labels, name).ok_or("unresolved goto")?;
-        let level = self.labels[scope][name].level;
+        let (scope, level) = goto_level(&self.labels, name).ok_or("unresolved goto")?;
         let pc = self.reserve_goto(level)?;
-        self.labels[scope]
-            .get_mut(name)
-            .ok_or("missing label")?
-            .record(pc);
-        Ok(())
+        record_named_goto(&mut self.labels[scope], name.to_owned(), pc)
     }
 
     // Whether a word since `start` leaves something to close.

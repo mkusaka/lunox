@@ -148,6 +148,70 @@ pub(crate) fn label_scope(
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires forall |i:int| 0<=i<scopes.len() ==> hash_map_inv(#[trigger] &scopes@[i]),
+    ensures resolved_level(scopes@,name@,out),
+))]
+pub(crate) fn goto_level(
+    scopes: &[std::collections::HashMap<String, Label>],
+    name: &str,
+) -> Option<(usize, usize)> {
+    #[cfg(verus_keep_ghost)]
+    proof! { broadcast use {group_hash_axioms, vstd::laws_eq::group_laws_eq}; }
+    let scope = label_scope(scopes, name)?;
+    let label = scopes[scope].get(name)?;
+    Some((scope, label.level))
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires hash_map_inv(old(labels)),
+    ensures out.is_ok()==has_label(old(labels)@,name@),
+        out.is_ok() ==> recorded_name(old(labels)@,final(labels)@,name@,pc),
+))]
+pub(crate) fn record_named_goto(
+    labels: &mut std::collections::HashMap<String, Label>,
+    name: String,
+    pc: usize,
+) -> Result<()> {
+    #[cfg(verus_keep_ghost)]
+    proof! { broadcast use {group_hash_axioms, vstd::laws_eq::group_laws_eq}; }
+    #[cfg(verus_keep_ghost)]
+    proof_decl! { let ghost before=labels@; let ghost needle=name@; }
+    match labels.entry(name) {
+        std::collections::hash_map::Entry::Occupied(entry) => {
+            #[cfg(verus_keep_ghost)]
+            proof_decl! { let ghost key=entry.spec_key(); let ghost previous=entry.value(); let ghost mut new_value=previous; }
+            {
+                let label = entry.into_mut();
+                label.record(pc);
+                #[cfg(verus_keep_ghost)]
+                proof! { new_value=*label; }
+            }
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(key@==needle);
+                assert(before.dom().contains(key));
+                assert(previous==before[key]);
+                assert(new_value.level==previous.level && new_value.pc==previous.pc && new_value.jumps@==previous.jumps@.push(pc));
+                let after=labels@;
+                assert(after==before.insert(key,new_value));
+                assert(after.dom() =~= before.dom());
+                assert forall |k:String| before.dom().contains(k) implies {
+                    let updated=#[trigger] after[k];
+                    if k@==needle { updated.level==before[k].level && updated.pc==before[k].pc
+                        && updated.jumps@==before[k].jumps@.push(pc) }
+                    else { updated==before[k] }
+                } by {
+                    if k@==needle && key!=k { assert(!k.eq_spec(&key)); }
+                }
+                assert(recorded_name(before,after,needle,pc));
+            }
+            Ok(())
+        }
+        std::collections::hash_map::Entry::Vacant(_) => failure("missing label"),
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires forall |i:int| 0<=i<jumps.len() ==> start<=#[trigger] jumps@[i]<old(code).len(),
     ensures out.is_ok() ==> patched_label(old(code)@,final(code)@,jumps@,target as int),
 ))]
