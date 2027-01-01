@@ -361,6 +361,102 @@ static void c_parser_cache_quota(int growth) {
     }
 }
 
+typedef struct {
+    uintptr_t cache[5];  /* Scanner table, then main and three child caches. */
+    unsigned allocated, live, growth;
+    int enabled, tracked, reads, saved_anchor, syntax, refusals, attempts;
+} ChildCaches;
+
+static void *child_cache_alloc(void *ud, void *ptr, size_t old, size_t size) {
+    ChildCaches *probe = ud;
+    if (!size) {
+        if (ptr) {
+            --probe->live;
+            for (int i = 0; i < probe->tracked; ++i) {
+                if (probe->cache[i] == (uintptr_t)ptr) probe->allocated &= ~(1u << i);
+            }
+        }
+        free(ptr);
+        return NULL;
+    }
+    int fresh = ptr == NULL;
+    int cache = probe->enabled && fresh && old == LUA_TTABLE && size == 48;
+    if (cache && probe->tracked == 4 && ++probe->attempts <= probe->refusals) return NULL;
+    if (probe->enabled && fresh && old == 0) {
+        if (size == 96) probe->growth |= 1;
+        if (size == 200) probe->growth |= 2;
+    }
+    void *result = realloc(ptr, size);
+    if (result && fresh) ++probe->live;
+    if (result && cache) {
+        assert(probe->tracked < 5);
+        probe->cache[probe->tracked] = (uintptr_t)result;
+        probe->allocated |= 1u << probe->tracked++;
+    }
+    return result;
+}
+
+static unsigned child_caches_in_anchor(lua_State *L, const ChildCaches *probe) {
+    unsigned result = 0;
+    for (int i = 1; i < probe->tracked; ++i) {
+        unsigned bit = 1u << i;
+        if ((probe->allocated & bit) && cache_in_anchor(L, probe->cache[i])) result |= bit;
+    }
+    return result;
+}
+
+static const char *read_child_caches(lua_State *L, void *ud, size_t *size) {
+    ChildCaches *probe = ud;
+    static const char *const pieces[] = {
+        "return function() return function() return function( ",
+        ") return 42 end, ", "2 end, ", "3 end, ", "4", NULL,
+    };
+    static const unsigned masks[] = {0, 0x1e, 0x0e, 0x06, 0x02, 0x02};
+    int read = probe->reads++;
+    assert(read < (int)(sizeof(pieces) / sizeof(*pieces)));
+    if (read == 0) {
+        lua_pushvalue(L, -1);
+        probe->saved_anchor = luaL_ref(L, LUA_REGISTRYINDEX);
+    } else {
+        lua_gc(L, LUA_GCCOLLECT);
+        assert(child_caches_in_anchor(L, probe) == masks[read]);
+    }
+    const char *piece = probe->syntax && read == 2 ? ") " : pieces[read];
+    *size = piece ? strlen(piece) : 0;
+    return piece;
+}
+
+static void c_parser_child_caches(void) {
+    for (int mode = 0; mode < 4; ++mode) {
+        ChildCaches probe = {.syntax = mode == 1, .refusals = mode >= 2 ? mode - 1 : 0};
+        lua_State *L = lua_newstate(child_cache_alloc, &probe, 42);
+        assert(L);
+        lua_gc(L, LUA_GCSTOP);
+        lua_pushinteger(L, 528);
+        probe.enabled = 1;
+        int status = lua_load(L, read_child_caches, &probe, "=child caches", "t");
+        probe.enabled = 0;
+        assert(lua_gettop(L) == 2 && lua_tointeger(L, 1) == 528);
+        assert(probe.attempts == (probe.refusals ? 2 : 1));
+        if (probe.refusals == 2) {
+            assert(status == LUA_ERRMEM && probe.reads == 1 && probe.growth == 1);
+            assert(!strcmp(lua_tostring(L, -1), "not enough memory"));
+        } else {
+            assert(status == (probe.syntax ? LUA_ERRSYNTAX : LUA_OK));
+            assert(probe.reads == (probe.syntax ? 3 : 6) && probe.growth == 3);
+        }
+        lua_gc(L, LUA_GCCOLLECT);
+        assert(lua_rawgeti(L, LUA_REGISTRYINDEX, probe.saved_anchor) == LUA_TTABLE);
+        assert(child_caches_in_anchor(L, &probe) == (probe.syntax || probe.refusals == 2 ? 0x0e : 0));
+        lua_pop(L, 1);
+        luaL_unref(L, LUA_REGISTRYINDEX, probe.saved_anchor);
+        lua_gc(L, LUA_GCCOLLECT);
+        assert(!probe.allocated);
+        lua_close(L);
+        assert(!probe.live);
+    }
+}
+
 static void guest_parser_cache_quota(int growth) {
     for (int refusals = 0; refusals <= 2; ++refusals) {
         ParserQuota probe = {.cache_quota = 1, .growth_quota = growth, .refusals = refusals};
@@ -661,6 +757,7 @@ int main(int argc, char **argv) {
     parser_source_quota();
     parser_initial_code_quota();
     parser_child_quota();
+    c_parser_child_caches();
     guest_parser_quota(0);
     for (int growth = 0; growth <= 1; ++growth) {
         guest_parser_cache_quota(growth);
