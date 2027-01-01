@@ -16,7 +16,7 @@ proof fn selected_word(a:Gen, b:Gen, start:int, pc:int, from:int, to:int)
     requires 0<=start, retargeted(a,b,start,from,to), pending_at(a,start,from,pc),
     ensures
         0<=pc<a.code.len()==b.code.len(), 0<=to<=255,
-        b.code == a.code.update(pc,b.code[pc]),
+        b == (Gen { code:a.code.update(pc,b.code[pc]), ..a }),
         tag(b.code[pc])==tag(a.code[pc]), a_of(b.code[pc])==to, b_of(b.code[pc])==b_of(a.code[pc]),
         c_of(b.code[pc])==c_of(a.code[pc]), bx_of(b.code[pc])==bx_of(a.code[pc]),
         b.code[pc] & 32768u32 == a.code[pc] & 32768u32,
@@ -114,8 +114,8 @@ proof fn retarget_preserves_predecessors(a:Gen,b:Gen,start:int,at:int,from:int,t
 // This is the ending word of an ordinary single-result expression, not
 // an instruction that consumes an open result or belongs to another word.
 pub(crate) open spec fn result_word(w:u32) -> bool {
-    primitive_result(w) || 21<=tag(w)<=45 || tag(w)==9 || 11<=tag(w)<=14
-        || tag(w)==81 || tag(w)==80 && c_of(w)>0
+    primitive_result(w) && tag(w)!=4 || 21<=tag(w)<=45 || tag(w)==9 || 11<=tag(w)<=14
+        || tag(w)==81 || tag(w)==80 && c_of(w)==2
 }
 
 proof fn same_open_before(l:Layout,a:Seq<u32>,b:Seq<u32>,s:Snapshot,at:int,top:Option<OpenTop>,n:nat)
@@ -147,26 +147,36 @@ proof fn same_open_before(l:Layout,a:Seq<u32>,b:Seq<u32>,s:Snapshot,at:int,top:O
     }
 }
 
-proof fn replied_preceding_step(a:Gen,b:Gen,start:int,at:int,from:int,to:int,l:Layout,s:Snapshot)
-    requires 0<=start, retargeted(a,b,start,from,to), pending_at(a,start,from,at), result_word(a.code[at]),
-        0<=s.3<at,
-    ensures world_enabled(l,s,a.code)==world_enabled(l,s,b.code),
-        world_enabled(l,s,a.code) ==> world_step(l,s,a.code)==world_step(l,s,b.code),
+pub(crate) closed spec fn same_except(a:Seq<u32>,b:Seq<u32>,at:int) -> bool {
+    &&& 0<=at<a.len()==b.len() && tag(a[at])==tag(b[at])
+    &&& result_word(a[at]) && result_word(b[at])
+    &&& forall |p:int| 0<=p<a.len() && p!=at ==> #[trigger] a[p]==b[p]
+}
+
+proof fn replied_preceding_step(a:Seq<u32>,b:Seq<u32>,at:int,l:Layout,s:Snapshot)
+    requires same_except(a,b,at), 0<=s.3<at,
+    ensures world_enabled(l,s,a)==world_enabled(l,s,b),
+        world_enabled(l,s,a) ==> world_step(l,s,a)==world_step(l,s,b),
 {
-    selected_word(a,b,start,at,from,to);
-    assert(result_word(b.code[at]));
-    assert forall |p:int| 0<=p<a.code.len() && p!=at implies #[trigger] a.code[p]==b.code[p] by {};
     let pc=s.3;
-    assert(a.code[pc]==b.code[pc]);
-    preceding_step(a,b,start,at,from,to,&l,s);
-    same_open_before(l,a.code,b.code,s,at,None,(a.code.len()-pc) as nat);
-    assert(drained(l,s,a.code)==drained(l,s,b.code));
+    let w=a[pc];
+    assert(a[pc]==b[pc] && a[0]==b[0]);
+    same_open_before(l,a,b,s,at,None,(a.len()-pc) as nat);
+    assert(drained(l,s,a)==drained(l,s,b));
     if pc+1==at {
-        assert(!(46<=tag(a.code[at])<=48) && tag(a.code[at])!=56);
-    } else { assert(a.code[pc+1]==b.code[pc+1]); }
-    assert(arithmetic_packet(l,s,a.code)==arithmetic_packet(l,s,b.code));
-    assert(numeric_answer(l,s,a.code)==numeric_answer(l,s,b.code));
-    assert(compare_answer(l,s,a.code)==compare_answer(l,s,b.code));
+        assert(tag(a[at])==tag(b[at]) && !(46<=tag(a[at])<=48) && tag(a[at])!=56);
+    } else { assert(a[pc+1]==b[pc+1]); }
+    if tag(w)==75 && 0<=pc+1+bx_of(w)<a.len() {
+        let q=pc+1+bx_of(w);
+        if q==at { assert(tag(a[q])==tag(b[q])); }
+        else { assert(a[q]==b[q]); }
+    }
+    assert(vm::valid(&l,s.0,s.1,s.2,pc,a)==vm::valid(&l,s.0,s.1,s.2,pc,b));
+    assert(vm::valid(&l,s.0,s.1,s.2,pc,a) ==>
+        vm::transition(&l,s.0,s.1,s.2,pc,a)==vm::transition(&l,s.0,s.1,s.2,pc,b));
+    assert(arithmetic_packet(l,s,a)==arithmetic_packet(l,s,b));
+    assert(numeric_answer(l,s,a)==numeric_answer(l,s,b));
+    assert(compare_answer(l,s,a)==compare_answer(l,s,b));
 }
 
 // Probe a proper prefix against the real boundary word. A self jump
@@ -190,12 +200,12 @@ pub(crate) proof fn probe_starts(start:int,b:Gen,x:Ctx,code:Seq<u32>,s:Snapshot,
     }
 }
 
-proof fn probe_agrees(l:Layout,code:Seq<u32>,s:Snapshot,at:int)
-    requires 0<=s.3<at<code.len(), result_word(code[at]), world_enabled(l,s,tail_probe(code,at)),
-    ensures world_enabled(l,s,code), world_step(l,s,tail_probe(code,at))==world_step(l,s,code),
+proof fn probe_agrees(l:Layout,code:Seq<u32>,s:Snapshot,at:int,cut:int)
+    requires 0<=s.3<at<=cut<code.len(), result_word(code[at]), world_enabled(l,s,tail_probe(code,cut)),
+    ensures world_enabled(l,s,code), world_step(l,s,tail_probe(code,cut))==world_step(l,s,code),
 {
     let pc=s.3;
-    let probe=tail_probe(code,at);
+    let probe=tail_probe(code,cut);
     let w=code[pc];
     assert forall |i:int| 0<=i<=at implies #[trigger] probe[i]==code[i] by {};
     assert(probe[pc]==code[pc] && probe[pc+1]==code[pc+1] && probe[0]==code[0]);
@@ -206,12 +216,12 @@ proof fn probe_agrees(l:Layout,code:Seq<u32>,s:Snapshot,at:int)
     assert(compare_answer(l,s,probe)==compare_answer(l,s,code));
     if tag(w)==75 {
         let q=pc+1+bx_of(w);
-        if at<q<code.len() {
+        if cut<q<code.len() {
             assert(probe[q]==sentinel());
             assert(tag(sentinel())==56) by(bit_vector);
         }
         assert(vm::valid(&l,s.0,s.1,s.2,pc,probe));
-        assert(q<=at);
+        assert(q<=cut);
         assert(probe[q]==code[q]);
     }
     assert(vm::valid(&l,s.0,s.1,s.2,pc,probe)==vm::valid(&l,s.0,s.1,s.2,pc,code));
@@ -255,13 +265,14 @@ pub(crate) proof fn prefix_from_probe(l:Layout,code:Seq<u32>,s:Snapshot,at:int,n
         if s.3>at { beyond_probe(l,code,s,at,n); }
         super::super::world_threading::trace_entry_size(l,probe,s,n);
         assert(0<=s.3<at);
-        probe_agrees(l,code,s,at);
+        probe_agrees(l,code,s,at,at);
         prefix_from_probe(l,code,world_step(l,s,code),at,(n-1) as nat,d);
     }
 }
 
 pub(crate) proof fn immediate_tail(a:Gen,b:Gen,m:M,dest:int)
     requires b.code.len()==a.code.len()+1, a_of(b.code.last())==dest, result_word(b.code.last()),
+        !(21<=tag(b.code.last())<=45),
     ensures tail_for(a.code.len() as int,b,m,dest,a.code.len() as int),
 {
     assert forall |x:Ctx,code:Seq<u32>,s:Snapshot| #[trigger] starts(a.code.len() as int,b,x,code,s)
@@ -281,6 +292,18 @@ pub(crate) proof fn lift_probe(l:Layout,code:Seq<u32>,s:Snapshot,at:int,d:Snapsh
 {
     let n=choose |n:nat| #[trigger] world_trace(l,s,tail_probe(code,at),n)==Some(d);
     prefix_from_probe(l,code,s,at,n,d);
+}
+
+proof fn replay_probe_prefix(l:Layout,code:Seq<u32>,s:Snapshot,at:int,cut:int,n:nat,d:Snapshot)
+    requires 0<=at<=cut<code.len(), result_word(code[at]), replied_prefix_to(l,tail_probe(code,cut),s,at,n)==Some(d),
+    ensures replied_prefix_to(l,code,s,at,n)==Some(d),
+    decreases n,
+{
+    if s.3!=at {
+        assert(n>0 && 0<=s.3<at && world_enabled(l,s,tail_probe(code,cut))) by { reveal(replied_prefix_to); }
+        probe_agrees(l,code,s,at,cut);
+        replay_probe_prefix(l,code,world_step(l,s,code),at,cut,(n-1) as nat,d);
+    }
 }
 
 pub(crate) closed spec fn executes_word(l:Layout,code:Seq<u32>,s:Snapshot,at:int,n:nat) -> bool
@@ -388,17 +411,43 @@ proof fn literal_test_first_visit(l:Layout,code:Seq<u32>,s:Snapshot)
     reveal_with_fuel(replied_prefix_to,3);
 }
 
-pub(super) proof fn retarget_preserves_replied_prefix(a:Gen,b:Gen,start:int,at:int,from:int,to:int,l:Layout,s:Snapshot,n:nat)
-    requires 0<=start, retargeted(a,b,start,from,to), pending_at(a,start,from,at), result_word(a.code[at]),
-    ensures replied_prefix_to(l,a.code,s,at,n)==replied_prefix_to(l,b.code,s,at,n),
+pub(crate) proof fn replay_prefix(a:Seq<u32>,b:Seq<u32>,at:int,l:Layout,s:Snapshot,n:nat)
+    requires same_except(a,b,at),
+    ensures replied_prefix_to(l,a,s,at,n)==replied_prefix_to(l,b,s,at,n),
     decreases n,
 {
     if n>0 && 0<=s.3<at {
-        replied_preceding_step(a,b,start,at,from,to,l,s);
-        if world_enabled(l,s,a.code) {
-            retarget_preserves_replied_prefix(a,b,start,at,from,to,l,world_step(l,s,a.code),(n-1) as nat);
-        }
+        replied_preceding_step(a,b,at,l,s);
+        if world_enabled(l,s,a) { replay_prefix(a,b,at,l,world_step(l,s,a),(n-1) as nat); }
     }
+}
+
+pub(super) proof fn retarget_preserves_replied_prefix(a:Gen,b:Gen,start:int,at:int,from:int,to:int,l:Layout,s:Snapshot,n:nat)
+    requires 0<=start, retargeted(a,b,start,from,to), pending_at(a,start,from,at), result_word(a.code[at]),
+    ensures replied_prefix_to(l,a.code,s,at,n)==replied_prefix_to(l,b.code,s,at,n),
+{
+    selected_word(a,b,start,at,from,to);
+    replay_prefix(a.code,b.code,at,l,s,n);
+}
+
+proof fn tail_step_restrict(l:Layout,code:Seq<u32>,end:int,s:Snapshot)
+    requires 0<=s.3<end<=code.len(), result_word(code[s.3]),
+        21<=tag(code[s.3])<=45 ==> s.3+1<end,
+    ensures world_enabled(l,s,code)==world_enabled(l,s,code.take(end)),
+        world_enabled(l,s,code) ==> world_step(l,s,code)==world_step(l,s,code.take(end)),
+{
+    let short=code.take(end);
+    let p=s.3;
+    let w=code[p];
+    assert(short[p]==w && short[0]==code[0]);
+    if 21<=tag(w)<=45 { assert(short[p+1]==code[p+1]); }
+    assert(open_step(l,s,code,None).is_none() && open_step(l,s,short,None).is_none());
+    assert(drained(l,s,code).is_none() && drained(l,s,short).is_none());
+    assert(arithmetic_packet(l,s,code)==arithmetic_packet(l,s,short));
+    assert(numeric_answer(l,s,code)==numeric_answer(l,s,short));
+    assert(vm::valid(&l,s.0,s.1,s.2,p,code)==vm::valid(&l,s.0,s.1,s.2,p,short));
+    assert(vm::valid(&l,s.0,s.1,s.2,p,code) ==>
+        vm::transition(&l,s.0,s.1,s.2,p,code)==vm::transition(&l,s.0,s.1,s.2,p,short));
 }
 
 proof fn retarget_preserves_binding_result(a:Gen, b:Gen, start:int, pc:int,
@@ -451,6 +500,21 @@ proof fn retargets_mixed_result(a:Gen,b:Gen,start:int,at:int,from:int,to:int,l:&
     }
 }
 
+proof fn undo_retarget(a:Gen,b:Gen,start:int,at:int,from:int,to:int)
+    requires sane(a), 0<=start, retargeted(a,b,start,from,to), pending_at(a,start,from,at),
+    ensures retargeted(b,a,start,to,from), pending_at(b,start,to,at),
+{
+    selected_word(a,b,start,at,from,to);
+    assert(a.code =~= b.code.update(at,a.code[at]));
+    assert(a == (Gen { code:b.code.update(at,a.code[at]),..b }));
+    assert(pending_at(b,start,to,at));
+    let w=a.code[at];
+    assert(a_of(w)==from);
+    assert((w >> 7) & 255u32 <= 255) by(bit_vector);
+    assert(0<=from<=255);
+    reveal(retargeted);
+}
+
 // Reply operands and the resumed heap are unchanged by rewriting only A.
 proof fn retargets_math_reply(a:Gen,b:Gen,start:int,at:int,from:int,to:int,l:Layout,s:Snapshot)
     requires 0<=start, retargeted(a,b,start,from,to), pending_at(a,start,from,at),
@@ -489,6 +553,184 @@ proof fn retargets_index_reply(a:Gen,b:Gen,start:int,at:int,from:int,to:int,l:La
     let old=indexed_answer(l,s,a.code).unwrap();
     let n=l.regs.len() as int;
     assert(old.0.take(n) =~= s.0.take(n).update(from,old.0[from]));
+}
+
+proof fn retarget_selected_step(a:Gen,b:Gen,start:int,from:int,to:int,l:Layout,s:Snapshot)
+    requires sane(a), 0<=start, retargeted(a,b,start,from,to), pending_at(a,start,from,s.3), result_word(a.code[s.3]),
+        0<=from<l.regs.len()<=s.0.len(), 0<=to<l.regs.len(),
+        forall |i:int| 0<=i<l.regs.len() ==> #[trigger] l.regs@[i]==i,
+        world_enabled(l,s,a.code),
+    ensures world_enabled(l,s,b.code), ({
+        let old=world_step(l,s,a.code);
+        let w=a.code[s.3];
+        let n=l.regs.len() as int;
+        &&& old.3==s.3+if 21<=tag(w)<=45 {2int} else {1int}
+        &&& n<=old.0.len() && old.0.take(n)==s.0.take(n).update(from,old.0[from])
+        &&& world_step(l,s,b.code)==(s.0.take(n).update(to,old.0[from])+old.0.skip(n),old.1,old.2,old.3)
+    }),
+{
+    let at=s.3;
+    let w=a.code[at];
+    let v=b.code[at];
+    let n=l.regs.len() as int;
+    let regs=s.0.take(n);
+    selected_word(a,b,start,at,from,to);
+    if at+1<a.code.len() { assert(a.code[at+1]==b.code[at+1]); }
+    if indexed_answer(l,s,a.code).is_some() {
+        retargets_index_reply(a,b,start,at,from,to,l,s);
+        let old=indexed_answer(l,s,a.code).unwrap();
+        assert(old.0.take(n) =~= regs.update(from,old.0[from]));
+    } else {
+        if indexed_answer(l,s,b.code).is_some() {
+            undo_retarget(a,b,start,at,from,to);
+            retargets_index_reply(b,a,start,at,to,from,l,s);
+            assert(false);
+        }
+        assert(arithmetic_packet(l,s,a.code)==arithmetic_packet(l,s,b.code));
+        assert(numeric_answer(l,s,a.code)==numeric_answer(l,s,b.code));
+        if numeric_answer(l,s,a.code).is_some() {
+            retargets_math_reply(a,b,start,at,from,to,l,s);
+        } else if vm::valid(&l,s.0,s.1,s.2,at,a.code) {
+            let old=vm::transition(&l,s.0,s.1,s.2,at,a.code);
+            if tag(w)==9 || 11<=tag(w)<=14 {
+                retarget_preserves_binding_result(a,b,start,at,from,to,&l,s.0,s.1,s.2);
+                reveal_with_fuel(vm::trace,2);
+            } else if tag(w)==80 || tag(w)==81 || bind::numeric::supported(w) {
+                retargets_mixed_result(a,b,start,at,from,to,&l,s);
+            } else {
+                retarget_preserves_primitive_result(a,b,start,at,from,to,regs,l.constants@);
+                reveal_with_fuel(crate::trace,2);
+            }
+            assert(old.0==s.0.update(from,old.0[from])) by {
+                if 11<=tag(w)<=14 { assert(bind::decode_spec(w) matches bind::Action::Load(dest,_,_,false) && dest==from); }
+                else if tag(w)==81 { bind::variadic::indexed_value(&l,s.0,s.1,w); }
+                else if tag(w)==80 {
+                    let args=bind::variadic::bulk(&l,s.0,s.1,w).unwrap();
+                    bind::variadic::one_value(&l,s.0,s.1,w,args);
+                } else if bind::numeric::supported(w) {
+                    bind::numeric::retargets(&l,s.0,w,w);
+                } else if tag(w)!=9 {
+                    let res=crate::update(w,regs,l.constants@,a.code,at);
+                    assert(res==regs.update(from,res[from]));
+                    assert(res+s.0.skip(n) =~= s.0.update(from,res[from]));
+                }
+            }
+            assert(s.0.update(to,old.0[from]) =~= regs.update(to,old.0[from])+s.0.skip(n));
+            assert(old.0.skip(n) =~= s.0.skip(n));
+            assert(old.0.take(n) =~= regs.update(from,old.0[from]));
+        } else {
+            assert(open_step(l,s,a.code,None).is_none() && open_step(l,s,b.code,None).is_none());
+            assert(drained(l,s,a.code).is_none() && drained(l,s,b.code).is_none());
+            assert(math_answer(l,s,a.code).is_some());
+            retargets_math_reply(a,b,start,at,from,to,l,s);
+            assert(!vm::valid(&l,s.0,s.1,s.2,at,b.code)) by {
+                if vm::valid(&l,s.0,s.1,s.2,at,b.code) {
+                    undo_retarget(a,b,start,at,from,to);
+                    if bind::numeric::supported(v) {
+                        retargets_mixed_result(b,a,start,at,to,from,&l,s);
+                    } else {
+                        retarget_preserves_primitive_result(b,a,start,at,to,from,regs,l.constants@);
+                        reveal_with_fuel(crate::trace,2);
+                    }
+                    assert(false);
+                }
+            }
+        }
+    }
+}
+
+proof fn dispatch_on_run(l:Layout,code:Seq<u32>,s:Snapshot,d:Snapshot,done:Snapshot,at:int,witness:nat,n:nat)
+    requires replied_prefix_to(l,code,s,at,witness)==Some(d), at<done.3, world_trace(l,s,code,n)==Some(done),
+    ensures world_enabled(l,d,code), reaches(l,code,world_step(l,d,code),done),
+    decreases n,
+{
+    assert(s.3<=at) by { reveal(replied_prefix_to); }
+    assert(n>0);
+    let next=world_step(l,s,code);
+    if s.3==at {
+        assert(d==s);
+        assert(world_trace(l,next,code,(n-1) as nat)==Some(done));
+    } else {
+        dispatch_on_run(l,code,next,d,done,at,(witness-1) as nat,(n-1) as nat);
+    }
+}
+
+// The real continuation's first word may access the receiver after the
+// key reply. Freeze it for the original key observation, then replay only
+// the stopped prefix and relocate the one reached result in the real code.
+#[verifier::spinoff_prover]
+#[verifier::rlimit(75)]
+pub(in crate::bindings::interleave::expression) proof fn read_captured_after_key(a:Gen,read:Gen,b:Gen,edit:Gen,end:Gen,e:Expr,from:int,to:int,id:int,at:int,
+                                         x:Ctx,code:Seq<u32>,c:Snapshot) -> (f:Snapshot)
+    requires grows(a,read), grows(read,b), b.code==read.code, expression_emitted(a,read,e,from),
+        tail_reached(a,read,e,from,at), at==relocation_pc(e,read.code.len() as int),
+        retargeted(b,edit,a.code.len() as int,from,to), emitted(edit,end,9,from,id,0,false),
+        a.top<=from<to<end.stack, 0<=id<x.l.up.len(), starts(a.code.len() as int,end,x,code,c),
+        eval(e,a.scope,x,store(a,x,c)).is_some(),
+        if e is Binary || e is Chain { 21<=tag(b.code[at])<=45 } else { !(21<=tag(b.code[at])<=45) },
+    ensures ({
+        let out=eval(e,a.scope,x,store(a,x,c)).unwrap();
+        &&& moved(x,code,c,f,end.code.len() as int,from)
+        &&& reflects(end,x,c,f,out.1)
+        &&& f.0[to]==out.0 && f.0[from]==out.1.outside[x.l.up@[id]-x.l.regs.len()]
+    }),
+{
+    let start=a.code.len() as int;
+    let cut=b.code.len()-1;
+    let l=x.l;
+    let n=l.regs.len() as int;
+    assert(pending_at(b,start,from,at));
+    selected_word(b,edit,start,at,from,to);
+    earlier(start,edit,end,x,code,c);
+    assert(code[at]==edit.code[at]);
+    let original=code.update(at,b.code[at]);
+    assert(same_except(original,code,at));
+    assert(starts(start,b,x,original,c));
+    earlier(start,read,b,x,original,c);
+    retarget::probe_starts(start,read,x,original,c,cut);
+    let probe=tail_probe(original,cut);
+    let out=eval(e,a.scope,x,store(a,x,c)).unwrap();
+    let done=run(start,read,meaning(e,a.scope),from,from,false,x,probe,c);
+    let fuel=choose |m:nat| #[trigger] replied_prefix_to(l,probe,c,at,m).is_some();
+    let d=replied_prefix_to(l,probe,c,at,fuel).unwrap();
+    let run_fuel=choose |m:nat| #[trigger] world_trace(l,c,probe,m)==Some(done);
+    dispatch_on_run(l,probe,c,d,done,at,fuel,run_fuel);
+    replay_probe_prefix(l,original,c,at,cut,fuel,d);
+    replay_prefix(original,code,at,l,c,fuel);
+    replied_prefix_reaches(l,code,c,at,fuel,d);
+    let before=Gen {code:probe.take(b.code.len() as int),..b};
+    let after=Gen {code:code.take(edit.code.len() as int),..edit};
+    assert(pending_at(before,start,from,at));
+    assert(retargeted(before,after,start,from,to)) by {
+        assert(after.code =~= before.code.update(at,after.code[at]));
+        assert(after==(Gen {code:before.code.update(at,after.code[at]),..before}));
+    }
+    tail_step_restrict(l,probe,b.code.len() as int,d);
+    tail_step_restrict(l,code,edit.code.len() as int,d);
+    retarget_selected_step(before,after,start,from,to,l,d);
+    let old=world_step(l,d,probe);
+    assert(old.3==b.code.len());
+    let suffix=choose |m:nat| #[trigger] world_trace(l,old,probe,m)==Some(done);
+    beyond_probe(l,original,old,cut,suffix);
+    assert(old==done);
+    assert(done.0.take(n)==d.0.take(n).update(from,done.0[from]));
+    let replaced=world_step(l,d,code);
+    assert(world_trace(l,d,code,1)==Some(replaced)) by { reveal_with_fuel(world_trace,2); }
+    join(l,code,c,d,replaced);
+    assert(replaced.0.skip(n) =~= out.1.outside);
+    assert(replaced.0[to]==out.0);
+    let slot=l.up@[id] as int;
+    assert(replaced.0[slot]==out.1.outside[slot-n]);
+    upvalue_step(end,x,code,replaced,from,id);
+    let f=(replaced.0.update(from,replaced.0[slot]),replaced.1,replaced.2,replaced.3+1);
+    join(l,code,c,replaced,f);
+    assert(f.0.skip(n) =~= out.1.outside);
+    assert forall |i:int| 0<=i<from implies #[trigger] f.0[i]==c.0[i] by {
+        assert(d.0.take(n)[i]==done.0.take(n)[i]);
+        assert(f.0[i]==d.0[i] && done.0[i]==c.0[i]);
+    }
+    assert(f.0.take(end.top) =~= c.0.take(end.top));
+    f
 }
 
 proof fn retarget_replied_lookup(a:Gen,b:Gen,start:int,at:int,from:int,to:int,l:Layout,c:Snapshot,n:nat)

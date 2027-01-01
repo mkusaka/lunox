@@ -1072,10 +1072,7 @@ pub(crate) fn place(g: &mut Generator<'_>, expr: &Expr, next: &mut usize) -> Res
                     grown(begin, read, ready);
                     retarget::reaches_selected(begin,read,ready,edited,*key,first as int,second as int,
                         relocation_pc(*key,read.code.len() as int));
-                    moved_result(begin, ready, edited);
-                    grown(begin, edited, g@);
-                    still_unplaced(**source, *key);
-                    pending_place(start, begin, g@, *expr, Place::Index(first, second), id as int, lo);
+                    relocated_place(start,begin,read,ready,edited,g@,*expr,*key,id as int,lo);
                 }
                 return Ok(Place::Index(first, second));
             }
@@ -1105,7 +1102,7 @@ pub(crate) fn immediate_key(expr: &Expr) -> Option<u8> {
 // These keys can be loaded after a captured receiver. An evaluated
 // call result instead occupies its register before GETUPVAL.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    ensures *expr is Var ==> out,
+    ensures *expr is Var ==> out, out && !(*expr is Var) ==> pure_key(*expr),
 ))]
 fn deferred_key(expr: &Expr) -> bool {
     match expr {
@@ -1115,7 +1112,15 @@ fn deferred_key(expr: &Expr) -> bool {
         | Expr::Float(_)
         | Expr::Bytes(_)
         | Expr::Var(_) => true,
-        Expr::Unary(op, value) if *op == "not" && key_truth(value).is_some() => true,
+        Expr::Unary(op, value) if *op == "not" => {
+            if let Some(_truth) = key_truth(value) {
+                #[cfg(verus_keep_ghost)]
+                proof! { pure_not_key(*expr,_truth); }
+                true
+            } else {
+                folded_number(expr).is_some()
+            }
+        }
         _ => folded_number(expr).is_some(),
     }
 }

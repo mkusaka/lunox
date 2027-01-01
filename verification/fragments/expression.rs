@@ -431,7 +431,18 @@ pub(crate) closed spec fn place_of(e: Expr, g: Scope, x: Ctx, s: Store) -> Optio
 {
     match e {
         Expr::Var(name) => match variable(name@, g.locals, x, s) { Some(r) => Some((r, s)), None => None },
-        Expr::Index(table, key) => if hidden(*table, g) || pending(*table, *key, g, x) { None } else {
+        Expr::Index(table, key) => if hidden(*table, g) { None }
+        else if pending(*table,*key,g,x) {
+            let id=captured_receiver(*table,g,x).unwrap();
+            if !(0<=id<x.l.up.len()) { None } else {
+                let at=x.l.up@[id]-x.l.regs.len();
+                match eval(*key,g,x,s) {
+                    Some((k,t)) if 0<=at<t.outside.len() =>
+                        match field(t.outside[at],k) { Some(r)=>Some((r,t)), None=>None },
+                    _=>None,
+                }
+            }
+        } else {
             match eval(*table, g, x, s) {
                 Some((t, u)) => match eval(*key, g, x, u) {
                     Some((k, w)) => if stable_receiver(*table, g, x, u, w) {
@@ -476,8 +487,7 @@ proof fn prepared_args(g: Gen, x: Ctx, d: Snapshot, w: u32, vs: Seq<Value>)
     }
 }
 
-// Emission of these keys ends by moving the pending result to another
-// register, as luaK_indexed does. That edit has no theorem yet.
+// These captured receivers are read after the key's operation and reply.
 pub(crate) closed spec fn pending(table: Expr, key: Expr, g: Scope, x: Ctx) -> bool {
     unplaced(key) && captured_receiver(table, g, x).is_some()
 }
@@ -2146,6 +2156,7 @@ pub(crate) closed spec fn expression_emitted(a:Gen,b:Gen,e:Expr,dest:int) -> boo
 
 pub(crate) closed spec fn result_suffix(b:Gen,dest:int,at:int) -> bool {
     &&& 0<=at<b.code.len() && a_of(b.code[at])==dest && retarget::result_word(b.code[at])
+    &&& b.code.len()==at+if 21<=tag(b.code[at])<=45 {2int} else {1int}
     &&& forall |i:int| at<i<b.code.len() ==> fallback_word(#[trigger] b.code[i])
 }
 
@@ -4078,10 +4089,13 @@ proof fn eval_locals(e: Expr, g: Scope, x: Ctx, s: Store)
             assert(place_of(e, g, x, s).is_some() ==> place_of(e, g, x, s).unwrap().1.locals == s.locals);
         },
         Expr::Index(table, key) => {
-            if hidden(*table, g) { eval_locals(*key, g, x, s); }
-            eval_locals(*table, g, x, s);
-            if let Some((_, t)) = eval(*table, g, x, s) { eval_locals(*key, g, x, t); }
-            assert(place_of(e, g, x, s).is_some() ==> place_of(e, g, x, s).unwrap().1.locals == s.locals);
+            if hidden(*table,g) || pending(*table,*key,g,x) {
+                eval_locals(*key,g,x,s);
+            } else {
+                eval_locals(*table,g,x,s);
+                if let Some((_,t))=eval(*table,g,x,s) { eval_locals(*key,g,x,t); }
+            }
+            assert(place_of(e,g,x,s).is_some() ==> place_of(e,g,x,s).unwrap().1.locals==s.locals);
         },
         Expr::Binary(op, left, right, _) => {
             eval_locals(*left, g, x, s);
@@ -4588,10 +4602,25 @@ proof fn moved_on(x: Ctx, code: Seq<u32>, c: Snapshot, d: Snapshot, e: Snapshot,
 
 // Table and key are both values before the lookup. The key may change the
 // store without changing a captured receiver.
+pub(crate) closed spec fn pure_key(key:Expr) -> bool {
+    forall |g:Scope,x:Ctx,s:Store| (#[trigger] eval(key,g,x,s)).is_some() ==> eval(key,g,x,s).unwrap().1==s
+}
+
+proof fn pure_not_key(e:Expr,b:bool)
+    requires e is Unary, e->Unary_0@=="not"@, known_truth(*e->Unary_1,b),
+    ensures pure_key(e),
+{
+    assert forall |g:Scope,x:Ctx,s:Store| (#[trigger] eval(e,g,x,s)).is_some()
+        implies eval(e,g,x,s).unwrap().1==s by {
+        assert(eval(*e->Unary_1,g,x,s).is_some());
+    }
+}
+
 proof fn index_target(e: Expr, key: Expr, g: Scope, x: Ctx, s: Store)
     requires e is Index, stands_for(key, *e->Index_1), target(e, g)(x, s).is_some(),
+        pending(*e->Index_0,*e->Index_1,g,x) ==> pure_key(key),
     ensures
-        !pending(*e->Index_0, *e->Index_1, g, x), eval(*e->Index_0, g, x, s).is_some(),
+        eval(*e->Index_0, g, x, s).is_some(),
         ({
             let (v, t) = eval(*e->Index_0, g, x, s).unwrap();
             &&& eval(key, g, x, t).is_some()
@@ -4602,8 +4631,40 @@ proof fn index_target(e: Expr, key: Expr, g: Scope, x: Ctx, s: Store)
         }),
 {
     assert(place_of(e, g, x, s).is_some());
+    if pending(*e->Index_0,*e->Index_1,g,x) {
+        assert(eval(*e->Index_1,g,x,s).is_some());
+        assert(eval(key,g,x,s)==eval(*e->Index_1,g,x,s));
+        assert(eval(key,g,x,s).unwrap().1==s);
+        pure(*e->Index_0,g,x,s);
+        assert(eval(*e->Index_0,g,x,s).unwrap().1==s);
+    }
     let (v, t) = eval(*e->Index_0, g, x, s).unwrap();
     assert(eval(*e->Index_1, g, x, t).is_some());
+}
+
+proof fn target_after_key(e:Expr,key:Expr,g:Scope,x:Ctx,s:Store,id:int)
+    requires e is Index, stands_for(key,*e->Index_1), target(e,g)(x,s).is_some(),
+        captured_receiver(*e->Index_0,g,x)==Some(id), 0<=id<x.l.up.len(),
+    ensures ({
+        let out=eval(key,g,x,s);
+        let at=x.l.up@[id]-x.l.regs.len();
+        &&& out.is_some()
+        &&& field(out.unwrap().1.outside[at],out.unwrap().0).is_some()
+        &&& target(e,g)(x,s)==Some((field(out.unwrap().1.outside[at],out.unwrap().0).unwrap(),out.unwrap().1))
+    }),
+{
+    let table=*e->Index_0;
+    let at=x.l.up@[id]-x.l.regs.len();
+    assert(table is Var);
+    if pending(table,*e->Index_1,g,x) {
+        let (k,u)=eval(*e->Index_1,g,x,s).unwrap();
+        assert(eval(key,g,x,s)==Some((k,u)));
+    } else {
+        index_target(e,key,g,x,s);
+        pure(table,g,x,s);
+        assert(place_of(table,g,x,s)==Some((Ref::Outside(at),s)));
+        assert(eval(table,g,x,s)==Some((s.outside[at],s)));
+    }
 }
 
 proof fn captured_value(g: Gen, table: Expr, id: int, x: Ctx, c: Snapshot, start: int, code: Seq<u32>)
@@ -4640,6 +4701,7 @@ proof fn string_place(a: Gen, begin: Gen, read: Gen, pool: Gen, b: Gen, e: Expr,
     let start = a.code.len() as int;
     let table = *e->Index_0;
     let n = target(e, a.scope);
+    assert(pure_key(key));
     assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(start, b, x, code, c)
         && n(x, store(b, x, c)).is_some() implies
         exists |d: Snapshot| #[trigger] moved(x, code, c, d, b.code.len() as int, lo)
@@ -4693,6 +4755,7 @@ proof fn integer_place(a: Gen, begin: Gen, b: Gen, e: Expr, key: Expr, reg: int,
     let table = *e->Index_0;
     let n = target(e, a.scope);
     let p = Place::Integer(reg as usize, index as usize);
+    assert(pure_key(key));
     assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(start, b, x, code, c)
         && n(x, store(b, x, c)).is_some() implies
         exists |d: Snapshot| #[trigger] moved(x, code, c, d, b.code.len() as int, lo)
@@ -4715,6 +4778,8 @@ proof fn register_place(a: Gen, b: Gen, e: Expr, key: Expr, t: int, k: int, lo: 
     requires
         e is Index, stands_for(key, *e->Index_1), 0 <= t <= usize::MAX, 0 <= k <= usize::MAX,
         paired(a.code.len() as int, b, meaning(*e->Index_0, a.scope), meaning(key, a.scope), t, k, lo),
+        pure_key(key) || !(*e->Index_0 is Var) || slot((*e->Index_0)->Var_0@,a.scope).is_some()
+            || !visible(b.outer,(*e->Index_0)->Var_0@),
     ensures locates(a.code.len() as int, b, target(e, a.scope), Place::Index(t as usize, k as usize), lo),
 {
     let start = a.code.len() as int;
@@ -4727,6 +4792,14 @@ proof fn register_place(a: Gen, b: Gen, e: Expr, key: Expr, t: int, k: int, lo: 
             && denotes(x, d.0, p, n(x, store(b, x, c)).unwrap().0)
             && reflects(b, x, c, d, n(x, store(b, x, c)).unwrap().1) by {
         let s = store(b, x, c);
+        if !pure_key(key) && *e->Index_0 is Var && slot((*e->Index_0)->Var_0@,a.scope).is_none() {
+            let name=(*e->Index_0)->Var_0@;
+            assert forall |i:int| 0<=i<x.cap.len() implies #[trigger] x.cap[i]@!=name by {
+                assert(visible(b.outer,x.cap[i]@));
+            }
+            find_none(x.cap,name);
+            assert(captured_receiver(*e->Index_0,a.scope,x).is_none());
+        }
         index_target(e, key, a.scope, x, s);
         let (v, u) = m1(x, s).unwrap();
         assert(m2(x, u) == eval(key, a.scope, x, u));
@@ -4742,6 +4815,7 @@ proof fn index_place(a: Gen, begin: Gen, read: Gen, b: Gen, e: Expr, key: Expr, 
         extended(a, begin), grows(begin, read), grows(read, b), e is Index, stands_for(key, *e->Index_1),
         placed(begin, read, *e->Index_0, t, lo, low), placed(read, b, key, k, low, next), a.top <= lo,
         t <= usize::MAX, k <= usize::MAX,
+        *e->Index_0 is Var && slot((*e->Index_0)->Var_0@,a.scope).is_none() ==> !visible(a.outer,(*e->Index_0)->Var_0@),
     ensures grows(a, b), locates(a.code.len() as int, b, target(e, a.scope), Place::Index(t as usize, k as usize), lo),
 {
     grown(a, begin, read);
@@ -4756,7 +4830,7 @@ proof fn captured_first(a: Gen, mid: Gen, read: Gen, b: Gen, e: Expr, key: Expr,
         extended(a, mid), e is Index, stands_for(key, *e->Index_1), *e->Index_0 is Var, grows(read, b),
         slot((*e->Index_0)->Var_0@, a.scope).is_none(), captures(mid, (*e->Index_0)->Var_0@, id),
         emitted(mid, read, 9, lo, id, 0, false), placed(read, b, key, k, lo + 1, next), a.top <= lo < read.stack, lo < 255,
-        k <= usize::MAX,
+        k <= usize::MAX, pure_key(key),
     ensures grows(a, b), locates(a.code.len() as int, b, target(e, a.scope), Place::Index(lo as usize, k as usize), lo),
 {
     upvalue_read(a, mid, read, *e->Index_0, id, lo);
@@ -4790,21 +4864,15 @@ proof fn captured_last(a: Gen, mid: Gen, read: Gen, ready: Gen, b: Gen, e: Expr,
             && denotes(x, d.0, p, n(x, store(b, x, c)).unwrap().0)
             && reflects(b, x, c, d, n(x, store(b, x, c)).unwrap().1) by {
         let s = store(b, x, c);
-        index_target(e, key, a.scope, x, s);
         served(x, b, (*e->Index_0)->Var_0@, id);
-        captured_value(b, table, id, x, c, start, code);
-        pure(table, a.scope, x, s);
-        assert(captured_receiver(table, a.scope, x) == Some(id));
-        assert(eval(key, a.scope, x, s) == eval(*e->Index_1, a.scope, x, s));
+        target_after_key(e,key,a.scope,x,s,id);
         earlier(start, read, b, x, code, c);
         let d = run(start, read, meaning(key, a.scope), k, hi, false, x, code, c);
         assert(code[d.3] == b.code[d.3]);
         upvalue_step(b, x, code, d, t, id);
-        let v = c.0[x.l.up@[id] as int];
+        let v = d.0[x.l.up@[id] as int];
         let at = x.l.up@[id] - x.l.regs.len();
-        assert(stable_receiver(table, a.scope, x, s, eval(key, a.scope, x, s).unwrap().1));
-        assert(d.0.skip(x.l.regs.len() as int)[at] == c.0.skip(x.l.regs.len() as int)[at]);
-        assert(d.0[x.l.up@[id] as int] == v);
+        assert(d.0.skip(x.l.regs.len() as int)[at] == v);
         let f: Snapshot = (d.0.update(t, v), d.1, d.2, d.3 + 1);
         join(x.l, code, c, d, f);
         assert(moved(x, code, c, f, b.code.len() as int, lo));
@@ -4813,19 +4881,36 @@ proof fn captured_last(a: Gen, mid: Gen, read: Gen, ready: Gen, b: Gen, e: Expr,
     }
 }
 
-proof fn pending_place(a: Gen, mid: Gen, b: Gen, e: Expr, p: Place, id: int, lo: int)
+proof fn relocated_place(a:Gen,mid:Gen,read:Gen,ready:Gen,edit:Gen,b:Gen,e:Expr,key:Expr,id:int,lo:int)
     requires
-        e is Index, unplaced(*e->Index_1), *e->Index_0 is Var, slot((*e->Index_0)->Var_0@, a.scope).is_none(),
-        captures(mid, (*e->Index_0)->Var_0@, id), extended(a, mid), grows(mid, b),
-    ensures grows(a, b), locates(a.code.len() as int, b, target(e, a.scope), p, lo),
+        e is Index, stands_for(key,*e->Index_1), *e->Index_0 is Var, slot((*e->Index_0)->Var_0@,a.scope).is_none(),
+        captures(mid,(*e->Index_0)->Var_0@,id), extended(a,mid), grows(mid,read), grows(read,ready), ready.code==read.code,
+        expression_emitted(mid,read,key,lo), tail_reached(mid,read,key,lo,relocation_pc(key,read.code.len() as int)),
+        retargeted(ready,edit,mid.code.len() as int,lo,lo+1), emitted(edit,b,9,lo,id,0,false),
+        later(0,Gen {code:ready.code.take(mid.code.len() as int),..ready},edit),
+        a.top<=lo && lo+1<b.stack,
+    ensures grows(a,b), locates(a.code.len() as int,b,target(e,a.scope),Place::Index(lo as usize,(lo+1) as usize),lo),
 {
-    grown(a, mid, b);
-    let name = (*e->Index_0)->Var_0@;
-    captures_later(mid, b, name, id);
-    assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(a.code.len() as int, b, x, code, c) implies
-        target(e, a.scope)(x, store(b, x, c)).is_none() by {
-        served(x, b, name, id);
-        assert(place_of(e, a.scope, x, store(b, x, c)).is_none());
+    grown(mid,read,ready);
+    moved_result(mid,ready,edit);
+    grown(mid,edit,b);
+    grown(a,mid,b);
+    let name=(*e->Index_0)->Var_0@;
+    captures_later(mid,b,name,id);
+    let start=a.code.len() as int;
+    let at=relocation_pc(key,read.code.len() as int);
+    let n=target(e,a.scope);
+    let p=Place::Index(lo as usize,(lo+1) as usize);
+    assert forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] starts(start,b,x,code,c)
+        && n(x,store(b,x,c)).is_some() implies
+        exists |f:Snapshot| #[trigger] moved(x,code,c,f,b.code.len() as int,lo)
+            && denotes(x,f.0,p,n(x,store(b,x,c)).unwrap().0)
+            && reflects(b,x,c,f,n(x,store(b,x,c)).unwrap().1) by {
+        let s=store(b,x,c);
+        served(x,b,name,id);
+        target_after_key(e,key,a.scope,x,s,id);
+        let f=retarget::read_captured_after_key(mid,read,ready,edit,b,key,lo,lo+1,id,at,x,code,c);
+        assert(denotes(x,f.0,p,n(x,s).unwrap().0));
     }
 }
 }
