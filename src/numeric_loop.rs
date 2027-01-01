@@ -1,7 +1,7 @@
 //! FORPREP stores the remaining count as an unsigned bit pattern for integer
 //! loops. Floating loops instead retain the comparison bound.
 use crate::Value::{self, Float, Int};
-use crate::kernels::countdown::{integer_next, integer_remaining};
+use crate::kernels::countdown::{float_next, integer_next, integer_remaining};
 
 pub(crate) struct Control {
     pub counter: Value,
@@ -92,9 +92,9 @@ impl Control {
                 } else {
                     *end <= next
                 };
-                if !active {
+                let Some(next) = float_next(next, active) else {
                     return Ok(false);
-                }
+                };
                 *x = next;
             }
             _ => return Err("invalid numeric loop state".into()),

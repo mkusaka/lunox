@@ -79,12 +79,19 @@ fn opt_int(value: Option<&Value>, fallback: i64) -> Result<i64, String> {
     }
 }
 
-pub(crate) fn as_float(value: &Value) -> Result<f64, String> {
-    match numeric(value) {
-        Some(Float(n)) => Ok(n),
-        Some(Int(n)) => Ok(n as f64),
-        _ => Err("number expected".into()),
+pub(crate) fn promote_number(value: &Value) -> Option<f64> {
+    match value {
+        Float(n) => Some(*n),
+        Int(n) => Some(*n as f64),
+        _ => None,
     }
+}
+
+pub(crate) fn as_float(value: &Value) -> Result<f64, String> {
+    numeric(value)
+        .as_ref()
+        .and_then(promote_number)
+        .ok_or_else(|| "number expected".into())
 }
 
 fn rounded(n: f64) -> Value {

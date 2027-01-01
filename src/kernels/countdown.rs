@@ -26,3 +26,12 @@ pub(crate) fn integer_next(count: u64, x: i64, delta: i64) -> Option<(u64, i64)>
     }
     Some((count - 1, x.wrapping_add(delta)))
 }
+
+// FORLOOP commits the candidate only if the floating comparison admits it.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out == if within { Some(next) } else { None },
+))]
+pub(crate) fn float_next<T>(next: T, within: bool) -> Option<T> {
+    if within { Some(next) } else { None }
+}

@@ -15,8 +15,10 @@ use crate::kernels::main_lowering::main_environment;
 #[cfg(any(test, kani))]
 use crate::kernels::operands::short_constant;
 use crate::kernels::sequence::{captures_stack, has_closer, specialize_code};
-use crate::kernels::statement::{adjust, local_declaration, parameter_slots, statements, store};
-use crate::kernels::upvalues::{child_upvalue, resolve_parent};
+use crate::kernels::statement::{adjust, parameter_slots, statements, store};
+#[cfg(test)]
+use crate::kernels::upvalues::child_upvalue;
+use crate::kernels::upvalues::descriptors;
 #[cfg(any(test, kani))]
 use crate::opcode::{Instruction, Opcode as Op};
 use std::collections::HashSet;
@@ -315,30 +317,26 @@ impl Generator<'_> {
         dest: usize,
     ) -> Result<()> {
         let outer = child_environment(&self.outer, &self.captured, &self.locals);
-        let lowered = Self::child_proto(
+        let lowered = self.child_proto(
             params,
             variadic.as_deref(),
             body,
             info,
             self.proto.source.clone(),
             outer,
-            |name| {
-                resolve_parent(&self.locals, &mut self.captured, &self.outer, name)
-                    .ok_or_else(|| "unresolved parent upvalue".into())
-            },
         )?;
         self.children.push(Origin::source(info, lowered.children));
         self.install_child(lowered.proto, dest, info.last)
     }
 
     fn child_proto(
+        &mut self,
         params: &[String],
         variadic: Option<&str>,
         body: &Block,
         info: &FunctionLines,
         source: Option<Vec<u8>>,
         outer: HashSet<String>,
-        mut resolve: impl FnMut(&str) -> Result<(bool, usize)>,
     ) -> Result<Lowered> {
         let indexed = variadic.filter(|n| crate::vararg::indexed_only(n, body));
         let mut child = Generator {
@@ -395,14 +393,12 @@ impl Generator<'_> {
         child.specialize_returns()?;
         child.thread_jumps()?;
         byte(child.captured.len())?;
-        child.proto.upvalues.reserve_exact(child.captured.len());
-        for name in &child.captured {
-            let (in_stack, index) = resolve(name)?;
-            child
-                .proto
-                .upvalues
-                .push(child_upvalue(in_stack, index).ok_or("bytecode operand overflow")?);
-        }
+        child.proto.upvalues = descriptors(
+            &self.locals,
+            &mut self.captured,
+            &self.outer,
+            &child.captured,
+        )?;
         Ok(child.finish())
     }
 
@@ -457,13 +453,11 @@ impl Generator<'_> {
     pub(crate) fn other_statement(&mut self, stmt: &Stmt) -> Result<()> {
         match stmt {
             Stmt::Global(names, exprs) => self.global_declaration(names, exprs),
-            Stmt::CloseLocal(names, exprs, index) => {
-                local_declaration(self, names, exprs, Some(*index))
-            }
             Stmt::LocalFunction(name, expr) => self.local_function(name, expr),
             Stmt::Label(name) => self.mark_label(name),
             Stmt::Goto(name) => self.jump_to(name),
             Stmt::Local(..)
+            | Stmt::CloseLocal(..)
             | Stmt::Assign(..)
             | Stmt::Do(_)
             | Stmt::If(..)
@@ -1730,6 +1724,42 @@ print(obj:sum(1),get():sum(2),obj:abcdefghijklmnopqrstuvwxyz0123456789abcdef(3),
             let e = Expr::Binary(op, Box::new(Expr::Int(1)), Box::new(Expr::Int(0)), None);
             assert!(folded_number(&e).is_none());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn folded_unary_numbers_match_unfolded_register_execution() -> Result<()> {
+        let source = br#"
+            local function check(folded, runtime)
+                assert(math.type(folded) == math.type(runtime))
+                local fmt = math.type(folded) == 'integer' and '>j' or '>d'
+                assert(string.pack(fmt, folded) == string.pack(fmt, runtime))
+            end
+            local function add(x,y) return -(x+y) end
+            local function subtract(x,y) return -(x-y) end
+            local function multiply(x,y) return -(x*y) end
+            local function power(x,y) return -(x^y) end
+            local function floormod(x,y) return ~(x%y+x//y) end
+            check(-(9007199254740993+1.5), add(9007199254740993,1.5))
+            check(-(0.5-3), subtract(0.5,3))
+            check(-(-3*0.25), multiply(-3,0.25))
+            check(-(2^3.5), power(2,3.5))
+            check(~(-13.0%5+-13.0//5), floormod(-13.0,5))
+            local function immediate(x) return x-0 end
+            local function registers(x,y) return x-y end
+            local function negative_zero() return -0.0 end
+            -- The reference ADDI and the unfolded SUB differ at this zero.
+            assert(1/immediate(negative_zero()) == math.huge)
+            assert(1/registers(negative_zero(),0) == 0-math.huge)
+        "#;
+        let proto = compile_chunk(source, b"=unary-fold")?;
+        assert!(
+            !proto
+                .code
+                .iter()
+                .any(|&w| { matches!(Instruction(w).opcode(), Ok(Op::Unm | Op::Bnot)) })
+        );
+        crate::Lua::new().run_bytecode(&crate::chunk::dump(&proto, true)?)?;
         Ok(())
     }
 

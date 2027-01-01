@@ -827,8 +827,13 @@ reads exactly local A for every encoded C. A resolved TAILCALL uses its
 fixed or open B window for arguments; it either transfers that window
 out or keeps the caller waiting at A with an open result count, never C.
 The latter uses the VM's answer about native retention and the matching
-successor. These theorems do not compose the exiting transfer with frame
-replacement, or the retained caller with delivery and its next fetch.
+successor. [`retained_tail_return`](fragments/tail_delivery.rs) uses
+`deliver_lua_return` (and thus `return_to` and `accept_return`), realizes
+its destination with the concrete stack kernel over `Cells`, and fetches
+the matching open RETURN at the retained PC. The returned sequence is
+the entire reply, even for an empty reply or a spill. The model assumes
+no intervening observer mutation and does not compose the exiting
+transfer with physical frame replacement.
 
 For a validated open CALL or native TAILCALL followed by a matching
 open RETURN, `spilled_return` connects the selected PC, logical top

@@ -50,6 +50,58 @@ pub(crate) fn bind_slots(
     Ok(slots)
 }
 
+// Publish child descriptors in first-use order; appending a parent capture
+// cannot change any earlier descriptor's selection.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires hash_set_inv(outer), old(captured).len()+names.len()<=usize::MAX,
+    ensures
+        (names.len()<=255 && old(captured).len()+names.len()<=256
+            && forall |j:int| 0<=j<names.len() ==>
+                available(locals@,old(captured)@,outer,#[trigger] names@[j]@)) ==> out.is_ok(),
+        extends(old(captured)@,final(captured)@),
+        final(captured).len()<=old(captured).len()+names.len(),
+        out.is_ok() ==> out.unwrap().len()==names.len() && forall |j:int| 0<=j<names.len() ==>
+            selects(locals@,final(captured)@,names@[j]@,#[trigger] out.unwrap()@[j]),
+))]
+pub(crate) fn descriptors(
+    locals: &[(String, usize)],
+    captured: &mut Vec<String>,
+    outer: &HashSet<String>,
+    names: &[String],
+) -> std::result::Result<Vec<Upvalue>, &'static str> {
+    let mut slots = Vec::with_capacity(names.len());
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            hash_set_inv(outer), slots.len()<=names.len(), old(captured).len()+names.len()<=usize::MAX,
+            extends(old(captured)@,captured@), captured.len()<=old(captured).len()+slots.len(),
+            forall |j:int| 0<=j<slots.len() ==>
+                selects(locals@,captured@,names@[j]@,#[trigger] slots@[j]),
+        decreases names.len()-slots.len(),
+    ))]
+    while slots.len() < names.len() {
+        let i = slots.len();
+        let name = names[i].as_str();
+        #[cfg(verus_keep_ghost)]
+        proof_decl! { let ghost before=captured@; }
+        let (stack, index) =
+            resolve_parent(locals, captured, outer, name).ok_or("unresolved parent upvalue")?;
+        let slot = child_upvalue(stack, index).ok_or("bytecode operand overflow")?;
+        #[cfg(verus_keep_ghost)]
+        proof_decl! { let ghost prior=slots@; }
+        slots.push(slot);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(extends(before,captured@));
+            assert(selects(locals@,captured@,name@,slot));
+            assert forall |j:int| 0<=j<slots.len() implies
+                selects(locals@,captured@,names@[j]@,#[trigger] slots@[j]) by {
+                if j<i { stable(locals@,before,captured@,names@[j]@,prior[j]); }
+            }
+        }
+    }
+    Ok(slots)
+}
+
 // Preserve first-use order, including transitive captures from children.
 #[cfg_attr(verus_keep_ghost, verus_spec(slot =>
     requires hash_set_inv(outer), ensures interned(old(captured)@,final(captured)@,outer,name@,slot),
