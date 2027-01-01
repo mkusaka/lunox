@@ -5672,10 +5672,13 @@ impl ProtectedHandler {
         api = (ROOT / "src/host_api.rs").read_text(encoding="utf8")
         if rust.count(diagnostic) != 1 or api.count(marker) != 1:
             raise ValueError("review generated diagnostics, nil substitution and allocation identity")
-        loop = """        if let Some(heap) = &mut self.test_heap
-            && matches!(&error, Value::Bytes(s) if s.as_slice() == b"not enough memory")
-        {
-            heap.handler_outcome = None;
+        loop = """        let memory_message = |value: &Value| matches!(value, Value::Bytes(s) if s.as_slice() == b"not enough memory");
+        let portable = self.standalone_library_callbacks();
+        // Ordinary portable byte strings have Lua's short-string identity.
+        if memory_message(&error) && (portable || self.test_heap.is_some()) {
+            if let Some(heap) = &mut self.test_heap {
+                heap.handler_outcome = None;
+            }
             self.threads.overflow_handler = previous;
             return error;
         }
@@ -5726,6 +5729,17 @@ impl ProtectedHandler {
                 }
                 // The callers go on to the reset. Nobody handles this error.
                 Err(_) if self.threads.closing_self() => break,
+                Err(msg)
+                    if portable
+                        && self
+                            .pending_error
+                            .as_ref()
+                            .map_or(msg == "not enough memory", memory_message) =>
+                {
+                    result = self.take_protected_error(&msg);
+                    exhausted = false;
+                    break;
+                }
                 Err(msg)
                     if self.threads.overflow_handler == Some(self.threads.current)
                         && msg.ends_with("error in error handling")

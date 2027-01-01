@@ -501,12 +501,6 @@ and 0 in Lunox; `debug.getinfo(string.gmatch('ab', '.'), 'u').nups`
 is 3 and 2. Lua stores the thread or match state in C closure slots;
 Lunox retains those objects through its wrapper and iterator state.
 
-`print(xpcall(function() error('not enough memory', 0) end,
-function() return 'handler' end))` prints `false, not enough memory` in Lua
-but `false, handler` in Lunox. `lua_error` raises `LUA_ERRMEM` for that
-interned object before entering the message handler; Lunox treats an
-explicit error object as an ordinary throw.
-
 For standalone GC, enter generational mode, stop automatic collection,
 then fill a table with `for i=1,4096 do rawset(t,i,i) end` and call
 `collectgarbage('step', math.maxinteger)`. Lua returns false after a minor
