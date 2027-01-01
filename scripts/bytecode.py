@@ -51,6 +51,7 @@ VM_CASES = {
     **COMPILER_CASES,
     "ipairs-callback-depth": (ROOT / "tests/lua/ipairs-callback-depth.lua").read_bytes(),
     "library-protected-close-depth": (ROOT / "tests/lua/library-protected-close-depth.lua").read_bytes(),
+    "library-resumed-close-depth": (ROOT / "tests/lua/library-resumed-close-depth.lua").read_bytes(),
     "closure": b"local n=20; local function f(x) return n+x end print(f(22))",
     "library": b"print(string.sub('abcdef', 2, 4))",
 }

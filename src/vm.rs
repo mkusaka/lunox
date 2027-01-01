@@ -13,7 +13,9 @@ use crate::kernels::hook_count::charge_step;
 #[cfg(all(feature = "c-host", target_os = "linux"))]
 use crate::kernels::host_stack::library_worker_limit;
 pub(crate) use crate::kernels::ordinary::{CloseDecision, CloseHandler};
-use crate::kernels::ordinary::{begin_close_error, finish_close_error, record_close_success};
+use crate::kernels::ordinary::{
+    begin_close_error, defer_error_closers, finish_close_error, record_close_success,
+};
 use crate::kernels::reachability::allocate_slot;
 pub(super) use crate::kernels::retry::{protected_native_error, reject_protected_overflow};
 use crate::kernels::selection::{pick_tail, selector_prefix, vararg_count, vararg_space};
@@ -505,7 +507,7 @@ pub(crate) trait Closing<C> {
     fn exits(&mut self) -> bool;
     /// Run the message handler on the error the next target receives.
     fn prepare(&mut self);
-    /// That handler left the rest to a reset.
+    /// Leave the rest to the coroutine recovery loop or a reset.
     fn leaves_rest(&mut self) -> bool;
     fn failed(&self) -> bool;
     /// Hand targets to the thread, above its older registrations.
@@ -521,6 +523,7 @@ struct Unwinding<'a, T> {
     shutdown: Option<ExitRequest>,
     clean_exit: bool,
     transformed: bool,
+    deferred: bool,
     // Check each call against the level limit, as a reset does.
     reset: bool,
 }
@@ -552,16 +555,24 @@ impl<T, C: CloseTarget> Closing<C> for Unwinding<'_, T> {
     }
 
     fn leaves_rest(&mut self) -> bool {
-        self.vm.leaves_closers()
+        self.deferred = defer_error_closers(&mut self.vm.close_handler, self.transformed);
+        self.deferred || self.vm.leaves_closers()
     }
 
     fn failed(&self) -> bool {
         self.outcome.is_err()
     }
 
-    fn retain(&mut self, rest: Vec<C>) {
+    fn retain(&mut self, mut rest: Vec<C>) {
+        if self.deferred {
+            // The message handler could edit the live cells. The pending
+            // registrations now belong to recovery, separately from captures.
+            C::detach(&mut rest);
+        }
         let slots = rest.into_iter().map(C::into_slot);
-        self.vm.threads.retain_closers(slots.collect());
+        self.vm
+            .threads
+            .retain_closers(slots.collect(), self.deferred);
     }
 
     // xpcall can still edit the failing frame. After that handler
@@ -1847,6 +1858,7 @@ impl Lua {
             depth: self.native_depth,
             finalizing: self.finalizing(),
             transformed: false,
+            defer_closers: false,
         }
     }
 
@@ -1962,6 +1974,7 @@ impl Lua {
             shutdown: None,
             clean_exit: false,
             transformed: false,
+            deferred: false,
             reset,
         };
         close_each(&mut unwinding, closers);
@@ -3305,7 +3318,7 @@ impl Lua {
         Ok(results)
     }
 
-    fn heap_iterator_callback(&self) -> bool {
+    fn standalone_library_callbacks(&self) -> bool {
         #[cfg(all(feature = "c-host", target_os = "linux"))]
         if self.peer.is_some() {
             return false;
@@ -3324,7 +3337,7 @@ impl Lua {
             Ok(meta::Operation::Call(method, arguments, event)) => {
                 args.push(index);
                 let mut slots = meta::NativeCallbackSlots::new(caller);
-                let results = if self.heap_iterator_callback()
+                let results = if self.standalone_library_callbacks()
                     && !native_call_full(self.native_depth, self.sync_dispatches)
                 {
                     slots.expose(self, &args);
@@ -3932,6 +3945,7 @@ print(temps())
                 depth: 1,
                 finalizing: false,
                 transformed: true,
+                defer_closers: false,
             });
             let decision = begin_close_error(
                 &mut handler,

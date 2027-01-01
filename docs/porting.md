@@ -97,11 +97,13 @@ handler and receive the transformed error in reverse activation order.
 The targets become collectible afterwards. Alternating substitution
 with `table.sort`, `table.concat` or `math.min` can still reach the
 interpreter limit before consuming the Lua native budget.
-When a yieldable `xpcall` in a resumed `__pairs` method unwinds a
-nested `table.sort` callback, a failing first `__close` receives the
-transformed error at the reference depth. Its replacement error reaches
-the message handler with 194 protected calls available in Lunox and
-195 in Lua. The next closer and its message handler see 195 in both VMs.
+A yieldable `xpcall` in a resumed coroutine runs its message handler
+while a synchronous library callback's failing frames are live. Pending
+close targets then return to the coroutine recovery loop. The resumed
+library close regression checks that a nested protected error in a
+closer resets the native depth before the closer rethrows. It also
+checks a closer that yields, ordered error replacement, and collection
+of the close targets after recovery.
 
 A `coroutine.resume` or wrapper call made by a coroutine body runs from heap
 frames and reaches Lua's levels. It still takes a Rust level under the C

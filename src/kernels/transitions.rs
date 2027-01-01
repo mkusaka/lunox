@@ -14,9 +14,9 @@ use crate::vm::Values;
 #[cfg(not(verus_keep_ghost))]
 use crate::vm::bytevm::ByteExit;
 #[cfg(not(verus_keep_ghost))]
-use crate::vm::bytevm::live_result;
-#[cfg(not(verus_keep_ghost))]
 use crate::vm::bytevm::{CallName, Step};
+#[cfg(not(verus_keep_ghost))]
+use crate::vm::bytevm::{live_result, take_close_target};
 #[cfg(not(verus_keep_ghost))]
 use crate::vm::coroutine::Activation;
 #[cfg(not(verus_keep_ghost))]
@@ -241,7 +241,11 @@ pub(crate) fn unwind_step(stack: &mut Stack, floor: usize) -> Option<Unwound> {
     }
     let closer = match stack.last_mut() {
         Some(Activation::Lua(frame)) => frame.next_closer(),
-        Some(Activation::Closers(slots)) => slots.pop().as_ref().map(live_result),
+        Some(Activation::Closers(slots, detached)) => match slots.pop() {
+            Some(slot) if *detached => Some(take_close_target(slot)),
+            Some(slot) => Some(live_result(&slot)),
+            None => None,
+        },
         _ => None,
     };
     if let Some(value) = closer {

@@ -50,6 +50,12 @@ pub(crate) fn live_result(cell: &Slot) -> Value {
     cell.borrow().clone()
 }
 
+// Clear the detached cell as the recovery stack transfers its target to
+// the close call. A root registered for that cell may outlive the call.
+pub(crate) fn take_close_target(cell: Slot) -> Value {
+    cell.replace(Value::Nil)
+}
+
 impl CloseStack {
     fn add(&mut self, vm: &Lua, reg: usize, cell: &Slot, value: &Value, name: &str) -> Result<()> {
         if matches!(self.registers.last(), Some(&last) if last >= reg) {

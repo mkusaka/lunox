@@ -57,6 +57,12 @@ fn live_result(cell:&Slot) -> (out:Value)
     cell.0
 }
 
+fn take_close_target(cell:Slot) -> (out:Value)
+    ensures out==cell.0,
+{
+    cell.0
+}
+
 struct Frame {
     closers:Vec<Slot>,
     native_dispatch:bool,
@@ -102,7 +108,7 @@ enum Activation {
     Protected(Option<ProtectedHandler>,Option<usize>),
     Call(usize),
     Closing(Value,String),
-    Closers(Vec<Slot>),
+    Closers(Vec<Slot>, bool),
 }
 type Stack=Vec<Activation>;
 enum ByteExit { Return(Values), TailCall(Value,Values) }
@@ -123,7 +129,7 @@ spec fn act(a:Activation) -> Act {
     match a {
         Activation::Lua(f) => Act::Frame(tokens(f.closers@)),
         Activation::Api(f) => Act::Frame(tokens(f.close@)),
-        Activation::Closers(slots) => Act::Frame(tokens(slots@)),
+        Activation::Closers(slots, _) => Act::Frame(tokens(slots@)),
         Activation::Protected(_,base) => Act::Protected(base.is_none()),
         Activation::Closing(error,_) => Act::Closing(token(error)),
         Activation::Pairs(_) => Act::Quiet,
@@ -158,7 +164,7 @@ spec fn unwound(before:Seq<Activation>,after:Seq<Activation>,out:Unwound) -> boo
             &&& match (last,after.last()) {
                 (Activation::Lua(a),Activation::Lua(b)) => a.closers@.len()>0 && value==a.closers@.last().0
                     && b.closers@==a.closers@.drop_last() && b.native_dispatch==a.native_dispatch,
-                (Activation::Closers(a),Activation::Closers(b)) => a@.len()>0 && value==a@.last().0
+                (Activation::Closers(a, _),Activation::Closers(b, _)) => a@.len()>0 && value==a@.last().0
                     && b@==a@.drop_last(),
                 _ => false,
             }
@@ -179,7 +185,7 @@ proof fn kept(before:Seq<Activation>,after:Seq<Activation>)
         forall |i:int| 0<=i<before.len()-1 ==> #[trigger] after[i]==before[i],
         match (before.last(),after.last()) {
             (Activation::Lua(a),Activation::Lua(b)) => a.closers@.len()==0 && b.closers@==a.closers@,
-            (Activation::Closers(a),Activation::Closers(b)) => a@.len()==0 && b@==a@,
+            (Activation::Closers(a, _),Activation::Closers(b, _)) => a@.len()==0 && b@==a@,
             (a,b) => a==b && !(a is Lua) && !(a is Closers),
         },
     ensures unwound(before,after.drop_last(),Unwound::Frame(after.last())),
@@ -195,7 +201,7 @@ proof fn consumed(before:Seq<Activation>,after:Seq<Activation>,value:Value)
             (Activation::Lua(a),Activation::Lua(b)) => a.closers.len()>0
                 && b.closers@==a.closers@.drop_last() && value==a.closers@.last().0
                 && b.native_dispatch==a.native_dispatch,
-            (Activation::Closers(a),Activation::Closers(b)) => a.len()>0
+            (Activation::Closers(a, _),Activation::Closers(b, _)) => a.len()>0
                 && b@==a@.drop_last() && value==a@.last().0,
             _ => false,
         },
@@ -599,7 +605,7 @@ spec fn registered(a: Activation) -> Seq<nat> {
     match a {
         Activation::Lua(f) => tokens(f.closers@),
         Activation::Api(f) => tokens(f.close@),
-        Activation::Closers(slots) => tokens(slots@),
+        Activation::Closers(slots, _) => tokens(slots@),
         _ => Seq::empty(),
     }
 }
@@ -930,7 +936,7 @@ proof fn take_good(depth: int, floor: int, sync: int, s: Seq<Activation>, t: Seq
         match (s.last(), t.last()) {
             (Activation::Lua(a), Activation::Lua(b)) => a.closers@.len() > 0
                 && b.closers@ == a.closers@.drop_last(),
-            (Activation::Closers(a), Activation::Closers(b)) => a@.len() > 0 && b@ == a@.drop_last(),
+            (Activation::Closers(a, _), Activation::Closers(b, _)) => a@.len() > 0 && b@ == a@.drop_last(),
             _ => false,
         },
     ensures registered(s.last()).len() > 0,
@@ -1699,7 +1705,7 @@ fn move_push(stack: &mut Stack, frame: Activation, depth: usize, floor: usize, G
             Activation::Lua(f) => !f.native_dispatch && f.closers@.len() == 0,
             Activation::Substitution(f) => !f.charged,
             Activation::Api(f) => f.close@.len() == 0,
-            Activation::Closers(slots) => slots@.len() == 0,
+            Activation::Closers(slots, _) => slots@.len() == 0,
             Activation::Forward => true,
             _ => false,
         },
@@ -1796,7 +1802,7 @@ fn move_register(stack: &mut Stack, depth: usize, floor: usize, Ghost(sync): Gho
     match stack.pop() {
         Some(Activation::Lua(mut frame)) => { frame.closers.push(slot); stack.push(Activation::Lua(frame)); }
         Some(Activation::Api(mut frame)) => { frame.close.push(slot); stack.push(Activation::Api(frame)); }
-        Some(Activation::Closers(mut slots)) => { slots.push(slot); stack.push(Activation::Closers(slots)); }
+        Some(Activation::Closers(mut slots, detached)) => { slots.push(slot); stack.push(Activation::Closers(slots, detached)); }
         _ => {}
     }
     let ghost h = Log { made: g.made + 1, ..g };
@@ -2154,7 +2160,7 @@ fn any_sequence(moves: &Vec<Move>, floor: usize, method: Option<Value>, error: u
                 next = move_push(&mut stack, Activation::Api(ApiContinuation { close: Vec::new() }), depth, floor, Ghost(sync as int), next, Ghost(coroutine));
             },
             Move::Retain => if room_left {
-                next = move_push(&mut stack, Activation::Closers(Vec::new()), depth, floor, Ghost(sync as int), next, Ghost(coroutine));
+                next = move_push(&mut stack, Activation::Closers(Vec::new(), false), depth, floor, Ghost(sync as int), next, Ghost(coroutine));
             },
             Move::Pairs(charged) => if room_left {
                 next = move_pairs(&mut stack, &mut depth, floor, Ghost(sync as int), charged, next, Ghost(coroutine));
@@ -2181,7 +2187,7 @@ fn any_sequence(moves: &Vec<Move>, floor: usize, method: Option<Value>, error: u
             Move::SubstitutionCall => if sync < usize::MAX && len > 0 && matches!(&stack[len - 1], Activation::Substitution(_)) {
                 move_substitution_call(&mut stack, depth, floor, &mut sync, next, Ghost(coroutine));
             },
-            Move::Register => if made < u64::MAX - 1 && len > 0 && matches!(&stack[len - 1], Activation::Lua(_) | Activation::Api(_) | Activation::Closers(_)) {
+            Move::Register => if made < u64::MAX - 1 && len > 0 && matches!(&stack[len - 1], Activation::Lua(_) | Activation::Api(_) | Activation::Closers(_, _)) {
                 next = move_register(&mut stack, depth, floor, Ghost(sync as int), &mut made, next, Ghost(coroutine));
             },
             Move::Close => if len > 0 && matches!(&stack[len - 1], Activation::Lua(f) if f.closers.len() > 0) {

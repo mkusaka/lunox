@@ -2550,7 +2550,7 @@ mod tests {
         let id = vm.alloc();
         let value = Value::Table(id);
         vm.threads
-            .retain_closers(vec![super::Slot::new(value.into())]);
+            .retain_closers(vec![super::Slot::new(value.into())], false);
         vm.mark_live(true);
         assert!(!vm.collector.work.contains(&Object::Table(id)));
     }

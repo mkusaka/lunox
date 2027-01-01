@@ -23,6 +23,8 @@ pub(crate) struct CloseHandler {
     pub(crate) depth: usize,
     pub(crate) finalizing: bool,
     pub(crate) transformed: bool,
+    // The handler runs on the callback stack, but coroutine recovery owns the closers.
+    pub(crate) defer_closers: bool,
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
@@ -85,4 +87,22 @@ pub(crate) fn finish_close_error(active: Option<CloseHandler>) -> Option<Value> 
         Some(handler) if !handler.transformed => Some(handler.function),
         _ => None,
     }
+}
+
+// Return the callback's pending close targets to the coroutine only
+// after its message handler has transformed the error.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures
+        out == (transformed && old(active).is_some() && old(active).unwrap().defer_closers),
+        *final(active) == if out { Some(updated(old(active).unwrap(), true)) } else { *old(active) },
+))]
+pub(crate) fn defer_error_closers(active: &mut Option<CloseHandler>, transformed: bool) -> bool {
+    let (true, Some(handler)) = (transformed, active) else {
+        return false;
+    };
+    if !handler.defer_closers {
+        return false;
+    }
+    handler.transformed = true;
+    true
 }

@@ -4254,7 +4254,7 @@ impl Sweeping for Lua {
         #[cfg(feature = "c-host")]
         if !base.is_empty() {
             let slots = base.into_iter().map(|value| Slot::new(value.into()));
-            stack.insert(0, Activation::Closers(slots.collect()));
+            stack.insert(0, Activation::Closers(slots.collect(), false));
         }
         let outer = self.threads.resetting.replace(self.threads.current);
         while let Some(step) = unwind_step(&mut stack, 0) {
@@ -4635,6 +4635,13 @@ impl ProtectedHandler {
         handler_direct = """                                    let active = handler.as_ref().map(|handler| {
                                         let (value, slot) = handler.resolve();
                                         let mut active = self.active_handler(value, lua);
+                                        // Recovery of a yieldable protection runs on the
+                                        // resume loop after the native callback has unwound.
+                                        active.defer_closers = library
+                                            && !synchronous_library
+                                            && self.standalone_library_callbacks()
+                                            && self.threads.yield_depth == Some(self.depth + 1)
+                                            && base.is_none();
                                         if slot.is_some() {
                                             active.slot = slot;
                                         }
@@ -5263,7 +5270,7 @@ impl ProtectedHandler {
         ipairs_scope = """            Ok(meta::Operation::Call(method, arguments, event)) => {
                 args.push(index);
                 let mut slots = meta::NativeCallbackSlots::new(caller);
-                let results = if self.heap_iterator_callback()
+                let results = if self.standalone_library_callbacks()
                     && !native_call_full(self.native_depth, self.sync_dispatches)
                 {
                     slots.expose(self, &args);
@@ -7472,6 +7479,13 @@ let saved = if reader || library {
             let active = handler.as_ref().map(|handler| {
                 let (value, slot) = handler.resolve();
                 let mut active = self.active_handler(value, lua);
+                // Recovery of a yieldable protection runs on the
+                // resume loop after the native callback has unwound.
+                active.defer_closers = library
+                    && !synchronous_library
+                    && self.standalone_library_callbacks()
+                    && self.threads.yield_depth == Some(self.depth + 1)
+                    && base.is_none();
                 if slot.is_some() {
                     active.slot = slot;
                 }
@@ -7551,7 +7565,20 @@ if let Some((previous, floor)) = saved {
         *resumed_error =
             self.close_handler.as_ref().is_some_and(|h| h.transformed);
     }
+    let defer = self
+        .close_handler
+        .as_ref()
+        .is_some_and(|handler| handler.defer_closers);
     exchange(&mut self.close_handler, previous);
+    if defer
+        && result.is_err()
+        && !self.threads.closing_self()
+        && !self.threads.unwound.is_empty()
+    {
+        let mut frames = std::mem::take(&mut self.threads.unwound);
+        self.activate_stack(&mut frames);
+        rejoin_unwound(stack, frames);
+    }
 }
 if std::mem::take(&mut self.debug_state.native_yield) {"""
     if len(dispatcher) != 1 or dispatcher[0].count(indent(boundary, " " * 24)) != 1:

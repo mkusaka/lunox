@@ -3455,8 +3455,8 @@ value returns, are still the unit's description of `run_stack`.
 [close_each](../src/kernels/closing.rs) over its list. Each listed target is
 handed to `call` at most once, newest first. The call runs its close method,
 or in a reset past the level limit refuses it. The older ones either stay in
-their order with the thread, when a reset will close them, or are dropped by
-an exiting state, or none are left. The effects are the `Closing` trait in
+their order with the thread for a reset or coroutine recovery, or are
+dropped by an exiting state, or none are left. The effects are the `Closing` trait in
 src/vm.rs. Their contracts are assumed: none changes which registrations
 the list names, and `retain` receives them in order.
 
@@ -3465,14 +3465,26 @@ production `protected_dispatch_floor` kernel finds the nearest protected
 activation and subtracts exactly the parked substitution charges above it.
 The transition unit checks that calculation for an arbitrary activation
 slice with a consistent dispatch count. The message handler sees all live
-charges, and the error closer temporarily uses the saved protected floor.
-A replacement error thrown by a closer reaches the message handler
-before the suspended dispatch charges are restored. The differential
+charges. In synchronous protection, the error closer temporarily uses
+the saved protected floor. Its replacement error reaches the message
+handler before the suspended dispatch charges are restored. The differential
 fixture checks the original error, replacement errors from two closers,
 and subsequent calls through `pairs`, `ipairsaux`, `string.gsub`,
 `table.sort`, `table.concat` and `math.min` with one or two enclosing
 `gsub` callbacks, on the main thread and after a resume. It runs from
 source and bytecode.
+
+For a standalone yieldable `xpcall`, [defer_error_closers](../src/kernels/ordinary.rs)
+selects retention only after transformation and preserves the handled
+marker for the recovery loop. The transition proof for `rejoin_unwound`
+preserves the ordering of the retained suffix as it moves back to the
+resume stack. Recovery consumes each detached target cell when it forms
+the close call, and the stack model checks which target it consumes.
+The differential fixture `library-resumed-close-depth.lua`
+checks the live targets, resumed closer yields, and handler depth after
+nested protected failure in a closer. These proofs cover the marker and
+stack operations. The differential checks exercise their integration
+with the callback dispatcher, the native-depth reset and the collector.
 
 The production `enter_dispatch_depth` and `leave_dispatch_depth` kernels
 also check the native-depth transfer used by synchronous protection,
