@@ -2597,13 +2597,13 @@ impl Lua {
             }
             _ => return Err("load expects a string or reader function".into()),
         };
-        // load installs the environment after parsing, so any reader
-        // call can still replace the argument.
-        let env = || {
+        // Readers can replace either the explicit argument or the
+        // registry's default environment before loading finishes.
+        let env = |vm: &Self| {
             slots
                 .and_then(|slots| slots.get(3))
                 .or_else(|| args.get(3).cloned())
-                .unwrap_or(Value::Table(0))
+                .unwrap_or_else(|| vm.get(vm.registry, Value::Int(2)))
         };
         let binary_chunk = data.first() == Some(&0x1b);
         if !permitted(binary_chunk) {
@@ -2622,7 +2622,8 @@ impl Lua {
             if let ControlFlow::Break(error) = closure.binary(self, data)? {
                 return Ok(error);
             }
-            self.load_binary_input(args, (data, decoded), env(), fixed, allow_fixed, closure)
+            let env = env(self);
+            self.load_binary_input(args, (data, decoded), env, fixed, allow_fixed, closure)
         } else {
             // The first reader block selects text mode. Lua reserves the
             // closure before lexing that block or asking for another.
@@ -2659,7 +2660,7 @@ impl Lua {
                     Some(self.native_depth + self.sync_dispatches),
                 )
             };
-            let env = env();
+            let env = env(self);
             #[cfg(feature = "c-host")]
             if self.peer.is_some()
                 && let Ok((_, _, count)) = &parsed
