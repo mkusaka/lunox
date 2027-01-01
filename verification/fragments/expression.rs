@@ -29,6 +29,9 @@ mod declarations;
 #[path = "goto_lowering.rs"]
 mod goto_lowering;
 
+#[path = "world_threading.rs"]
+mod world_threading;
+
 verus! {
 pub(crate) type M = spec_fn(Ctx, Store) -> Option<(Value, Store)>;
 
@@ -176,8 +179,16 @@ pub(crate) closed spec fn eval(e: Expr, g: Scope, x: Ctx, s: Store) -> Option<(V
         Expr::Nil => Some((Value::Nil, s)),
         Expr::Bool(b) => Some((Value::Bool(b), s)),
         Expr::Int(i) => Some((Value::Int(i), s)),
+        Expr::Float(f) => Some((float_result(f.to_bits_spec()), s)),
         Expr::Bytes(b) => Some((text(x.l, b@), s)),
         Expr::Paren(inner) => eval(*inner, g, x, s),
+        Expr::Vararg => match extra_values(g, x.l, s) { Some(vs) => Some((first_result(vs), s)), None => None },
+        Expr::Index(table, key) if hidden(*table, g) => if hidden_args(g, x.l) {
+            match eval(*key, g, x, s) {
+                Some((v, t)) => Some((super::variadic::indexed(&x.l, v), t)),
+                _ => None,
+            }
+        } else { None },
         Expr::Var(_) | Expr::Index(..) => match place_of(e, g, x, s) {
             Some((r, t)) => read_ref(x, r, t),
             None => None,
@@ -245,7 +256,9 @@ pub(crate) closed spec fn call_window(e: Expr, g: Scope, x: Ctx, s: Store) -> Op
 pub(crate) closed spec fn eval_all(e: Expr, g: Scope, x: Ctx, s: Store) -> Option<(Seq<Value>, Store)>
     decreases e, 2int,
 {
-    match call_window(e, g, x, s) {
+    if e is Vararg {
+        match extra_values(g, x.l, s) { Some(vs) if vs.len() <= x.l.spill => Some((vs, s)), _ => None }
+    } else { match call_window(e, g, x, s) {
         Some((args, t)) => if super::super::calls::external(&x.l, args[0]) && super::super::capture::detached(&x.l, 0) {
             match all_answer(x.l, args, store_heap(t)) {
                 Some((vs, h)) => Some((vs, Store { outside: h.outside, log: h.log, id: h.id, ..t })),
@@ -253,7 +266,7 @@ pub(crate) closed spec fn eval_all(e: Expr, g: Scope, x: Ctx, s: Store) -> Optio
             }
         } else { None },
         None => None,
-    }
+    } }
 }
 
 // The value of a call: one request for one result, nil when the answer is
@@ -364,7 +377,29 @@ pub(crate) closed spec fn place_of(e: Expr, g: Scope, x: Ctx, s: Store) -> Optio
 
 // The scope seen by an expression. The parser rejects every use of the
 // hidden vararg table other than an index, which has its own opcode.
-pub(crate) struct Scope { locals: Seq<(String, usize)>, vararg: Option<Seq<char>>, fixed: int }
+pub(crate) struct Scope { locals: Seq<(String, usize)>, vararg: Option<Seq<char>>, fixed: int, flags: u8 }
+
+pub(crate) closed spec fn hidden_args(g: Scope, l: Layout) -> bool {
+    g.flags == 1 && l.hidden && l.fixed == g.fixed && l.fixed < l.regs.len() && l.args.len() <= i64::MAX
+}
+
+pub(crate) closed spec fn extra_values(g: Scope, l: Layout, s: Store) -> Option<Seq<Value>> {
+    if hidden_args(g, l) { Some(l.args@) }
+    else if g.flags == 2 && !l.hidden && l.fixed == g.fixed && l.fixed < l.regs.len() && l.fixed < s.locals.len() {
+        super::variadic::packed(&l, s.log, s.locals[g.fixed])
+    } else { None }
+}
+
+proof fn prepared_args(g: Gen, x: Ctx, d: Snapshot, w: u32, vs: Seq<Value>)
+    requires extra_values(g.scope, x.l, store(g, x, d)) == Some(vs),
+        b_of(w) == g.scope.fixed && (w & 32768u32 != 0) == (g.scope.flags == 2),
+        0 <= g.top <= x.l.regs.len() <= d.0.len(),
+    ensures super::variadic::bulk(&x.l, d.0, d.1, w) == Some(vs), x.l.fixed < x.l.regs.len(),
+{
+    if !hidden_args(g.scope, x.l) {
+        assert(store(g, x, d).locals[g.scope.fixed] == d.0[g.scope.fixed]);
+    }
+}
 
 // Emission of these keys ends by moving the pending result to another
 // register, as luaK_indexed does. That edit has no theorem yet.
@@ -548,11 +583,11 @@ pub(crate) closed spec fn answered(l: Layout, a: Snapshot, code: Seq<u32>) -> Sn
     (regs + out.1.outside, out.1.log, out.1.id, a.3 + 1)
 }
 
-// The abstract register window includes space for the dynamic spill. A
-// bytecode register base is at most 255, so this bound works for any base.
+// The abstract window reserves a suffix beyond the highest emitted
+// static slot for dynamic results, independent of the producer's base.
 pub(crate) closed spec fn all_answer(l: Layout, args: Seq<Value>, h: Heap) -> Option<(Seq<Value>, Heap)> {
     match ask(Request::CallAll, args, h) {
-        Some(out) => if 255 + out.0.len() <= l.regs.len() { Some(out) } else { None },
+        Some(out) => if out.0.len() <= l.spill { Some(out) } else { None },
         None => None,
     }
 }
@@ -560,7 +595,7 @@ pub(crate) closed spec fn all_answer(l: Layout, args: Seq<Value>, h: Heap) -> Op
 pub(crate) closed spec fn call_limit(l: Layout, d: Snapshot, code: Seq<u32>, top: Option<int>) -> Option<int> {
     let w = code[d.3];
     let a = a_of(w);
-    if !(0 <= d.3 < code.len() && tag(w) == 68 && l.regs.len() <= d.0.len()) { None }
+    if !(0 <= d.3 < code.len() && (tag(w) == 68 || tag(w) == 69) && l.regs.len() <= d.0.len()) { None }
     else {
         let end = if top.is_some() { top.unwrap() } else { a + b_of(w) };
         if (b_of(w) == 0) == top.is_some() && a < end <= l.regs.len()
@@ -571,7 +606,17 @@ pub(crate) closed spec fn call_limit(l: Layout, d: Snapshot, code: Seq<u32>, top
 pub(crate) closed spec fn open_step(l: Layout, d: Snapshot, code: Seq<u32>, top: Option<int>) -> Option<(Snapshot, int)> {
     let w = code[d.3];
     let a = a_of(w);
-    if c_of(w) != 0 { None } else {
+    if tag(w) == 80 && c_of(w) == 0 && top.is_none() && l.fixed < l.regs.len() <= d.0.len()
+        && 0 < d.3 < code.len() && tag(code[0]) == 83 {
+        match super::variadic::bulk(&l, d.0, d.1, w) {
+            Some(vs) if a + vs.len() <= l.regs.len() => {
+                let end = a + vs.len();
+                let cells = Seq::new(d.0.len(), |i: int| if a <= i < end { vs[i-a] } else { d.0[i] });
+                Some(((cells, d.1, d.2, d.3 + 1), end))
+            },
+            _ => None,
+        }
+    } else if tag(w) != 68 || c_of(w) != 0 { None } else {
         match call_limit(l, d, code, top) {
             Some(end) => match all_answer(l, d.0.subrange(a, end), heap(l, d)) {
                 Some((vs, h)) => {
@@ -592,7 +637,7 @@ pub(crate) closed spec fn close_open(l: Layout, d: Snapshot, code: Seq<u32>, top
     let a = a_of(w);
     let count = c_of(w) - 1;
     let n = l.regs.len();
-    if !(0 <= count && a + count <= n) { None } else {
+    if !(tag(w) == 68 && 0 <= count && a + count <= n) { None } else {
         match call_limit(l, d, code, Some(top)) {
             Some(end) => match ask(Request::Call(count), d.0.subrange(a, end), heap(l, d)) {
                 Some((vs, h)) => {
@@ -631,6 +676,45 @@ pub(crate) closed spec fn drain_calls(l: Layout, d: Snapshot, code: Seq<u32>, to
             None => if let Some(hi) = top { close_open(l, d, code, hi) } else { None },
         }
     }
+}
+
+// Logical return values before any cleanup. The frame layout already
+// uses logical register indices (including a vararg frame's adjustment).
+pub(crate) closed spec fn return_at(l: Layout, d: Snapshot, code: Seq<u32>, top: Option<int>) -> Option<(Seq<Value>, Heap)> {
+    let w = code[d.3];
+    let a = a_of(w);
+    let n = l.regs.len();
+    let h = heap(l, d);
+    if !(0 <= d.3 < code.len() && n <= d.0.len()) { None }
+    else if tag(w) == 69 {
+        match call_limit(l, d, code, top) {
+            Some(end) => all_answer(l, d.0.subrange(a, end), h),
+            None => None,
+        }
+    } else if tag(w) == 71 && top.is_none() { Some((Seq::empty(), h)) }
+    else if tag(w) == 72 && a < n && top.is_none() { Some((seq![d.0[a]], h)) }
+    else if tag(w) == 70 && (b_of(w) == 0) == top.is_some() {
+        let end = if top.is_some() { top.unwrap() } else { a + b_of(w) - 1 };
+        if a <= end <= n { Some((d.0.subrange(a, end), h)) } else { None }
+    } else { None }
+}
+
+pub(crate) closed spec fn return_trace(l: Layout, code: Seq<u32>, c: Snapshot, d: Snapshot, values: Seq<Value>, h: Heap) -> bool {
+    exists |first: Snapshot, top: Option<int>, n: nat| #![trigger open_run(l, first, code, None, n), return_at(l, d, code, top)]
+        reaches(l, code, c, first) && open_run(l, first, code, None, n) == Some((d, top))
+            && return_at(l, d, code, top) == Some((values, h))
+}
+
+proof fn return_prepend(l: Layout, code: Seq<u32>, c: Snapshot, prev: Snapshot, d: Snapshot, values: Seq<Value>, h: Heap)
+    requires reaches(l, code, c, prev), return_trace(l, code, prev, d, values, h),
+    ensures return_trace(l, code, c, d, values, h),
+{
+    let (first, top, n) = choose |first: Snapshot, top: Option<int>, n: nat|
+        #![trigger open_run(l, first, code, None, n), return_at(l, d, code, top)]
+        reaches(l, code, prev, first) && open_run(l, first, code, None, n) == Some((d, top))
+            && return_at(l, d, code, top) == Some((values, h));
+    join(l, code, c, prev, first);
+    assert(open_run(l, first, code, None, n) == Some((d, top)));
 }
 
 pub(crate) closed spec fn drained(l: Layout, d: Snapshot, code: Seq<u32>) -> Option<Snapshot> {
@@ -732,7 +816,7 @@ pub(crate) closed spec fn math_answered(l: Layout, a: Snapshot, code: Seq<u32>) 
 pub(crate) closed spec fn concat_pair_result(l: Layout, left: Value, right: Value, h: Heap) -> Option<(Value, Heap)> {
     if left is Text && right is Text {
         match super::super::strings::joined(&l, left, right) { Some(v) => Some((v, h)), None => None }
-    } else if left is FloatImmediate || right is FloatImmediate { None }
+    } else if left is FloatImmediate || right is FloatImmediate || left is FloatBits || right is FloatBits { None }
     else if (left is Text || left is Int) && (right is Text || right is Int) {
         match ask(Request::ConcatNumber, seq![left, right], h) {
             Some((vs, t)) => if t == h && super::super::strings::joined(&l, left, right) == Some(first_result(vs)) {
@@ -848,8 +932,9 @@ pub(crate) closed spec fn compare_packet(l: Layout, a: Snapshot, w: u32) -> Opti
     if a_of(w) < n <= a.0.len() {
         let (op, left, right) = if 57 <= tag <= 59 && b_of(w) < n {
             (tag, v, a.0[b_of(w)])
-        } else if 62 <= tag <= 65 && c_of(w) == 0 {
-            let i = Value::Int((b_of(w) - 127) as i64);
+        } else if 62 <= tag <= 65 && c_of(w) <= 1 {
+            let n = (b_of(w) - 127) as i64;
+            let i = if c_of(w) == 0 { Value::Int(n) } else { Value::FloatImmediate(n) };
             if tag <= 63 { ((tag - 4) as u32, v, i) } else { ((tag - 6) as u32, i, v) }
         } else { (0u32, Value::Nil, Value::Nil) };
         if comparison_pair(op, left, right) { Some((Request::Compare(op), seq![left, right])) } else { None }
@@ -936,24 +1021,64 @@ pub(crate) closed spec fn indexed_answer(l: Layout, a: Snapshot, code: Seq<u32>)
     }
 }
 
+pub(crate) closed spec fn iterator_request(l: Layout, h: Heap, f: Value, state: Value, ctrl: Value, n: int)
+    -> Option<(Seq<Value>, Heap)> {
+    if super::super::calls::external(&l, f) { ask(Request::Call(n), seq![f, state, ctrl], h) } else { None }
+}
+
+pub(crate) closed spec fn iterator_answer(l: Layout, d: Snapshot, code: Seq<u32>) -> Option<Snapshot> {
+    let w = code[d.3];
+    let a = a_of(w);
+    let count = c_of(w);
+    let n = l.regs.len() as int;
+    if 0 <= d.3 < code.len() && tag(w) == 76 && 0 < count && a + 3 + count <= n <= d.0.len() {
+        match iterator_request(l, heap(l, d), d.0[a], d.0[a+1], d.0[a+3], count) {
+            Some((vs, h)) => {
+                let regs = Seq::new(n as nat, |i: int| if a+3 <= i < a+3+count {
+                    super::variadic::padded(vs, i-a-3)
+                } else { d.0[i] });
+                Some((regs + h.outside, h.log, h.id, d.3 + 1))
+            },
+            None => None,
+        }
+    } else { None }
+}
+
+proof fn answer_iterator(l: Layout, d: Snapshot, code: Seq<u32>, e: Snapshot)
+    requires iterator_answer(l, d, code) == Some(e),
+    ensures reaches(l, code, d, e),
+{
+    let w = code[d.3];
+    super::super::calls::unmodelled(&l, d.0, w);
+    assert(!super::super::numeric::supported(w)) by { reveal(super::super::numeric::supported); }
+    assert(!valid(&l, d.0, d.1, d.2, d.3, code) && !asks(l, d, code));
+    assert(world_trace(l, e, code, 0) == Some(e));
+    assert(world_trace(l, d, code, 1) == Some(e));
+}
+
 // The mixed trace, which asks the world where its own step does not apply.
 pub(crate) closed spec fn world_step(l: Layout, a: Snapshot, code: Seq<u32>) -> Snapshot {
     if let Some(out) = indexed_answer(l, a, code) { out }
     else if valid(&l, a.0, a.1, a.2, a.3, code) { transition(&l, a.0, a.1, a.2, a.3, code) }
     else if asks(l, a, code) { answered(l, a, code) }
-    else if tag(code[a.3]) == 68 { drained(l, a, code).unwrap() }
+    else if tag(code[a.3]) == 76 { iterator_answer(l, a, code).unwrap() }
+    else if tag(code[a.3]) == 68 || tag(code[a.3]) == 80 { drained(l, a, code).unwrap() }
     else if tag(code[a.3]) == 53 { concat_answered(l, a, code) }
     else if 57 <= tag(code[a.3]) <= 65 { compare_answer(l, a, code).unwrap() }
     else { math_answered(l, a, code) }
+}
+
+pub(super) open spec fn world_enabled(l:Layout,a:Snapshot,code:Seq<u32>) -> bool {
+    valid(&l,a.0,a.1,a.2,a.3,code) || asks(l,a,code) || math_answer(l,a,code).is_some()
+        || concat_answer(l,a,code).is_some() || compare_answer(l,a,code).is_some()
+        || indexed_answer(l,a,code).is_some() || iterator_answer(l,a,code).is_some() || drained(l,a,code).is_some()
 }
 
 pub(crate) closed spec fn world_trace(l: Layout, a: Snapshot, code: Seq<u32>, n: nat) -> Option<Snapshot>
     decreases n,
 {
     if n == 0 { Some(a) }
-    else if !(valid(&l, a.0, a.1, a.2, a.3, code) || asks(l, a, code) || math_answer(l, a, code).is_some()
-        || concat_answer(l, a, code).is_some() || compare_answer(l, a, code).is_some() || indexed_answer(l, a, code).is_some()
-        || drained(l, a, code).is_some()) { None }
+    else if !world_enabled(l,a,code) { None }
     else { world_trace(l, world_step(l, a, code), code, (n - 1) as nat) }
 }
 
@@ -997,6 +1122,18 @@ proof fn once(l: Layout, code: Seq<u32>, a: Snapshot)
     assert(world_trace(l, a, code, 1) == Some(b));
 }
 
+proof fn unanswered_drain(l: Layout, a: Snapshot, code: Seq<u32>, top: Option<int>, fuel: nat)
+    requires forall |r: Request, o: Seq<Value>, h: Heap| (#[trigger] world(r, o, h)).is_none(),
+    ensures drain_calls(l, a, code, top, fuel).is_none(),
+    decreases fuel,
+{
+    if fuel > 0 {
+        if let Some((next, hi)) = open_step(l, a, code, top) {
+            unanswered_drain(l, next, code, Some(hi), (fuel - 1) as nat);
+        }
+    }
+}
+
 // With a world that never answers, this is the mixed trace itself.
 proof fn unanswered(l: Layout, a: Snapshot, code: Seq<u32>, n: nat)
     requires forall |r: Request, o: Seq<Value>, h: Heap| (#[trigger] world(r, o, h)).is_none(),
@@ -1010,8 +1147,8 @@ proof fn unanswered(l: Layout, a: Snapshot, code: Seq<u32>, n: nat)
     assert(concat_answer(l, a, code).is_none());
     assert(compare_answer(l, a, code).is_none());
     assert(indexed_answer(l, a, code).is_none());
-    assert(open_step(l, a, code, None).is_none());
-    assert(drained(l, a, code).is_none());
+    assert(iterator_answer(l, a, code).is_none());
+    unanswered_drain(l, a, code, None, (code.len() - a.3) as nat);
     if n > 0 && valid(&l, a.0, a.1, a.2, a.3, code) {
         unanswered(l, transition(&l, a.0, a.1, a.2, a.3, code), code, (n - 1) as nat);
     }
@@ -1057,8 +1194,8 @@ proof fn answer_open(l: Layout, first: Snapshot, code: Seq<u32>, n: nat, last: S
 {
     assert(open_step(l, first, code, None).is_some());
     let w = code[first.3];
-    assert(tag(w) == 68 && c_of(w) == 0 && b_of(w) > 0);
-    super::super::calls::unmodelled(&l, first.0, w);
+    assert(c_of(w) == 0 && (tag(w) == 80 || tag(w) == 68 && b_of(w) > 0));
+    if tag(w) == 68 { super::super::calls::unmodelled(&l, first.0, w); }
     assert(!super::super::numeric::supported(w)) by { reveal(super::super::numeric::supported); }
     assert(!valid(&l, first.0, first.1, first.2, first.3, code));
     open_run_position(l, first, code, None, n);
@@ -1123,7 +1260,8 @@ pub(crate) enum Constant { Nil, Bool(bool), Int(i64), Float(f64), Bytes(Rc<Vec<u
 
 pub(crate) closed spec fn constant_value(k: Constant, l: Layout) -> Value {
     match k {
-        Constant::Nil | Constant::Float(_) => Value::Nil,
+        Constant::Nil => Value::Nil,
+        Constant::Float(f) => float_result(f.to_bits_spec()),
         Constant::Bool(b) => Value::Bool(b),
         Constant::Int(i) => Value::Int(i),
         Constant::Bytes(b) => text(l, b@),
@@ -1152,8 +1290,8 @@ pub(crate) closed spec fn serves(x: Ctx, g: Gen) -> bool {
     &&& forall |i: int| 0 <= i < x.cap.len() ==> visible(g.outer, #[trigger] x.cap[i]@)
     &&& g.constants.len() <= x.l.constants.len()
     &&& forall |i: int| 0 <= i < g.constants.len() ==>
-        #[trigger] g.constants[i] is Float || x.l.constants@[i] == constant_value(g.constants[i], x.l)
-    &&& g.stack <= x.l.regs.len() <= 255
+        x.l.constants@[i] == constant_value(#[trigger] g.constants[i], x.l)
+    &&& g.stack + x.l.spill <= x.l.regs.len() <= 255
     &&& forall |i: int| 0 <= i < x.l.regs.len() ==> #[trigger] x.l.regs@[i] == i
 }
 
@@ -1162,6 +1300,7 @@ pub(crate) closed spec fn serves(x: Ctx, g: Gen) -> bool {
 pub(crate) closed spec fn starts(start: int, g: Gen, x: Ctx, code: Seq<u32>, c: Snapshot) -> bool {
     &&& serves(x, g)
     &&& g.code.len() < code.len()
+    &&& (x.l.hidden || g.scope.flags == 2 ==> tag(code[0]) == 83)
     &&& forall |i: int| start <= i < g.code.len() ==> #[trigger] code[i] == g.code[i]
     &&& c.3 == start
     &&& g.top <= x.l.regs.len() <= c.0.len()
@@ -1216,7 +1355,7 @@ proof fn earlier(start: int, a: Gen, b: Gen, x: Ctx, code: Seq<u32>, c: Snapshot
     ensures starts(start, a, x, code, c), store(a, x, c) == store(b, x, c),
 {
     assert forall |i: int| 0 <= i < a.constants.len() implies
-        #[trigger] a.constants[i] is Float || x.l.constants@[i] == constant_value(a.constants[i], x.l) by {
+        x.l.constants@[i] == constant_value(#[trigger] a.constants[i], x.l) by {
         assert(b.constants[i] == a.constants[i]);
     }
     assert forall |i: int| 0 <= i < a.captured.len() implies #[trigger] x.cap[i] == a.captured[i] by {
@@ -1413,15 +1552,9 @@ pub(crate) closed spec fn known_truth(e: Expr, b: bool) -> bool {
         ==> live(eval(e, g, x, s).unwrap().0) == b && eval(e, g, x, s).unwrap().1 == s
 }
 
-// A folded number is the value of the whole expression. Floats are
-// outside the domain, so an expression that folds to one has no value.
+// A folded number is the value of the whole expression.
 pub(crate) closed spec fn folds_to(e: Expr, k: Constant) -> bool {
-    match k {
-        Constant::Int(i) => forall |g: Scope, x: Ctx, s: Store| (#[trigger] eval(e, g, x, s)).is_some()
-            ==> eval(e, g, x, s) == Some((Value::Int(i), s)),
-        Constant::Float(_) => forall |g: Scope, x: Ctx, s: Store| (#[trigger] eval(e, g, x, s)).is_none(),
-        _ => false,
-    }
+    (k is Int || k is Float) && stands_constant(e,k)
 }
 
 proof fn bare_value(e: Expr)
@@ -1635,6 +1768,66 @@ pub(crate) closed spec fn emits(a: Gen, b: Gen, e: Expr, r: int, lo: int, direct
     yields(a.code.len() as int, b, meaning(e, a.scope), r, lo, direct)
 }
 
+proof fn fixed_arg(a: Gen, m: Gen, b: Gen, dest: int)
+    requires grows(a, m), a.code == m.code, 0 <= dest < m.stack,
+        emitted(m, b, 80, dest, m.scope.fixed, 2, m.scope.flags == 2),
+    ensures grows(a, b), emits(a, b, Expr::Vararg, dest, dest, false),
+{
+    grown(a, m, b);
+    let start = a.code.len() as int;
+    assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(start, b, x, code, c)
+        && eval(Expr::Vararg, a.scope, x, store(b, x, c)).is_some() implies
+        exists |d: Snapshot| #[trigger] lands(b, x, code, c, eval(Expr::Vararg, a.scope, x, store(b, x, c)).unwrap(),
+            d, dest, dest, false) by {
+        let w = code[c.3];
+        let vs = extra_values(a.scope, x.l, store(b, x, c)).unwrap();
+        let v = first_result(vs);
+        assert(word(w, 80, dest, m.scope.fixed, 2, m.scope.flags == 2));
+        assert(x.l.hidden || b.scope.flags == 2);
+        assert(0 < c.3 < code.len() && 0 <= dest < x.l.regs.len() <= c.0.len());
+        prepared_args(b, x, c, w, vs);
+        assert(super::variadic::valid(&x.l, c.0, c.1, w, c.3, code));
+        assert(valid(&x.l, c.0, c.1, c.2, c.3, code));
+        assert(super::variadic::padded(vs, 0) == v);
+        super::variadic::one_value(&x.l, c.0, c.1, w, vs);
+        once(x.l, code, c);
+        landed(b, x, code, c, start, dest, v);
+        let d: Snapshot = (c.0.update(dest, v), c.1, c.2, b.code.len() as int);
+        let out = eval(Expr::Vararg, a.scope, x, store(b, x, c)).unwrap();
+        assert(out == (v, store(b, x, c)));
+        assert(lands(b, x, code, c, out, d, dest, dest, false));
+    }
+}
+
+proof fn hidden_lookup(a: Gen, m: Gen, b: Gen, e: Expr, table: Expr, key: Expr, dest: int)
+    requires grows(a, m), hidden(table, a.scope), a.top <= dest < m.stack,
+        e matches Expr::Index(t, k) && *t == table && *k == key,
+        emits(a, m, key, dest, dest, false), emitted(m, b, 81, dest, m.scope.fixed, dest, false),
+    ensures grows(a, b), emits(a, b, e, dest, dest, false),
+{
+    grown(a, m, b);
+    let start = a.code.len() as int;
+    assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(start, b, x, code, c)
+        && eval(e, a.scope, x, store(b, x, c)).is_some() implies
+        exists |f: Snapshot| #[trigger] lands(b, x, code, c, eval(e, a.scope, x, store(b, x, c)).unwrap(),
+            f, dest, dest, false) by {
+        earlier(start, m, b, x, code, c);
+        let out = eval(key, a.scope, x, store(m, x, c)).unwrap();
+        let d = choose |d: Snapshot| #[trigger] lands(m, x, code, c, out, d, dest, dest, false);
+        let w = code[d.3];
+        let v = super::variadic::indexed(&x.l, out.0);
+        assert(word(w, 81, dest, m.scope.fixed, dest, false) && d.3 > 0);
+        assert(valid(&x.l, d.0, d.1, d.2, d.3, code));
+        super::variadic::indexed_value(&x.l, d.0, d.1, w);
+        once(x.l, code, d);
+        primitive_completed(x, code, d, v, out.1, dest, b.code.len() as int);
+        let f = land_action(m, b, x, code, c, d, out, (v, out.1), dest, dest, dest);
+        let result = eval(e, a.scope, x, store(b, x, c)).unwrap();
+        assert(result == (v, out.1));
+        assert(lands(b, x, code, c, result, f, dest, dest, false));
+    }
+}
+
 pub(crate) closed spec fn constant(k: Constant) -> M { |x: Ctx, s: Store| Some((constant_value(k, x.l), s)) }
 
 pub(crate) closed spec fn negation(m: M) -> M { unary_meaning("not"@, m) }
@@ -1672,17 +1865,19 @@ proof fn landed(b: Gen, x: Ctx, code: Seq<u32>, c: Snapshot, start: int, dest: i
 
 pub(crate) closed spec fn stands_constant(e: Expr, k: Constant) -> bool {
     forall |g: Scope, x: Ctx, s: Store| (#[trigger] eval(e, g, x, s)).is_some()
-        ==> !(k is Float) && eval(e, g, x, s) == Some((constant_value(k, x.l), s))
+        ==> eval(e, g, x, s) == Some((constant_value(k, x.l), s))
 }
 
 proof fn small_loaded(a: Gen, b: Gen, value: Constant, dest: int)
     requires
         pushed(a, b, b.code.last()), 0 <= dest < a.stack, a_of(b.code.last()) == dest,
         value is Int ==> tag(b.code.last()) == 1 && bx_of(b.code.last()) == value->Int_0 + 65535,
+        value is Float ==> tag(b.code.last()) == 2 && immediate_float(value->Float_0.to_bits_spec())
+            == Some((bx_of(b.code.last()) - 65535) as i64),
         value is Int || value is Float,
-    ensures value is Float || yields(a.code.len() as int, b, constant(value), dest, 255, true),
+    ensures yields(a.code.len() as int, b, constant(value), dest, 255, true),
 {
-    if value is Int {
+    {
         let start = a.code.len() as int;
         assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(start, b, x, code, c) implies
             exists |d: Snapshot| #[trigger] lands(b, x, code, c, constant(value)(x, store(b, x, c)).unwrap(), d, dest, 255, true) by {
@@ -1700,10 +1895,10 @@ proof fn pool_loaded(a: Gen, mid: Gen, b: Gen, value: Constant, index: int, dest
     requires
         sane(a), extended(a, mid), 0 <= index < mid.constants.len(), same_constant(mid.constants[index], value),
         index_load(mid, b, dest, index), dest < a.stack,
-    ensures grows(a, b), value is Float || yields(a.code.len() as int, b, constant(value), dest, 255, true),
+    ensures grows(a, b), yields(a.code.len() as int, b, constant(value), dest, 255, true),
 {
     grown(a, mid, b);
-    if !(value is Float) {
+    {
         let start = a.code.len() as int;
         assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(start, b, x, code, c) implies
             exists |d: Snapshot| #[trigger] lands(b, x, code, c, constant(value)(x, store(b, x, c)).unwrap(), d, dest, 255, true) by {
@@ -1723,19 +1918,15 @@ proof fn pool_loaded(a: Gen, mid: Gen, b: Gen, value: Constant, index: int, dest
 proof fn folded_load(a: Gen, begin: Gen, b: Gen, e: Expr, k: Constant, dest: int)
     requires
         grows(a, begin), a.code == begin.code, grows(begin, b), stands_constant(e, k) || folds_to(e, k), dest < 255,
-        k is Float || yields(begin.code.len() as int, b, constant(k), dest, 255, true),
+        yields(begin.code.len() as int, b, constant(k), dest, 255, true),
     ensures grows(a, b), emits(a, b, e, dest, 255, true), emits(a, b, e, dest, dest, false),
 {
     grown(a, begin, b);
     let m = meaning(e, a.scope);
-    if k is Float {
-        assert forall |x: Ctx, s: Store| (#[trigger] m(x, s)).is_none() by { assert(eval(e, a.scope, x, s).is_none()); }
-    } else {
-        assert forall |x: Ctx, s: Store| (#[trigger] m(x, s)).is_some() implies constant(k)(x, s) == m(x, s) by {
-            assert(eval(e, a.scope, x, s).is_some());
-        }
-        weaken(a.code.len() as int, b, constant(k), m, dest, 255, true);
+    assert forall |x: Ctx, s: Store| (#[trigger] m(x, s)).is_some() implies constant(k)(x, s) == m(x, s) by {
+        assert(eval(e, a.scope, x, s).is_some());
     }
+    weaken(a.code.len() as int, b, constant(k), m, dest, 255, true);
     settle(a, b, e, dest, 255, true);
 }
 
@@ -2622,19 +2813,25 @@ proof fn pair_binary(a: Gen, first: Gen, second: Gen, b: Gen, e: Expr, l: int, n
 // A literal operand travels in the instruction or in the pool.
 
 pub(crate) closed spec fn against(op: Seq<char>, flip: bool, i: i64) -> ValueAction {
-    |x: Ctx, v: Value, s: Store| if flip { binary_effect(x, op, Value::Int(i), v, s) }
-        else { binary_effect(x, op, v, Value::Int(i), s) }
+    against_constant(op, flip, Constant::Int(i))
 }
 
-proof fn against_meaning(e: Expr, g: Scope, flip: bool, i: i64)
+spec fn against_constant(op: Seq<char>, flip: bool, k: Constant) -> ValueAction {
+    |x: Ctx, v: Value, s: Store| {
+        let n=constant_value(k,x.l);
+        if flip { binary_effect(x,op,n,v,s) } else { binary_effect(x,op,v,n,s) }
+    }
+}
+
+proof fn against_meaning(e: Expr, g: Scope, flip: bool, k: Constant)
     requires
         e is Binary, event(e->Binary_0@).is_some(),
-        folds_to(if flip { *e->Binary_1 } else { *e->Binary_2 }, Constant::Int(i)),
+        folds_to(if flip { *e->Binary_1 } else { *e->Binary_2 }, k),
     ensures refines(meaning(e, g),
-        acted(meaning(if flip { *e->Binary_2 } else { *e->Binary_1 }, g), against(e->Binary_0@, flip, i))),
+        acted(meaning(if flip { *e->Binary_2 } else { *e->Binary_1 }, g), against_constant(e->Binary_0@, flip, k))),
 {
     let input = if flip { *e->Binary_2 } else { *e->Binary_1 };
-    let m = acted(meaning(input, g), against(e->Binary_0@, flip, i));
+    let m = acted(meaning(input, g), against_constant(e->Binary_0@, flip, k));
     assert forall |x: Ctx, s: Store| (#[trigger] meaning(e, g)(x, s)).is_some() implies m(x, s) == meaning(e, g)(x, s) by {
         let (v, u) = eval(*e->Binary_1, g, x, s).unwrap();
         assert(eval(e, g, x, s) == combine(e->Binary_0@, v, *e->Binary_2, g, x, u));
@@ -2649,22 +2846,22 @@ pub(crate) closed spec fn math_done(a: Gen, b: Gen, e: Expr, dest: int) -> bool 
     &&& reads_local(*e->Binary_1, a.scope) || reads_local(*e->Binary_2, a.scope) ==> emits(a, b, e, dest, 255, true)
 }
 
-proof fn literal_math(a: Gen, begin: Gen, read: Gen, b: Gen, e: Expr, flip: bool, i: i64, reg: int, dest: int, next: int)
+proof fn literal_math(a: Gen, begin: Gen, read: Gen, b: Gen, e: Expr, flip: bool, k: Constant, reg: int, dest: int, next: int)
     requires
         grows(a, begin), a.code == begin.code, grows(begin, read), e is Binary, event(e->Binary_0@).is_some(),
-        folds_to(if flip { *e->Binary_1 } else { *e->Binary_2 }, Constant::Int(i)),
+        folds_to(if flip { *e->Binary_1 } else { *e->Binary_2 }, k),
         !(bare(if flip { *e->Binary_1 } else { *e->Binary_2 }) is Var),
         placed(begin, read, if flip { *e->Binary_2 } else { *e->Binary_1 }, reg, dest, next),
-        stepped(read, b, against(e->Binary_0@, flip, i), dest, reg), 0 <= dest < b.stack,
+        stepped(read, b, against_constant(e->Binary_0@, flip, k), dest, reg), 0 <= dest < b.stack,
     ensures math_done(a, b, e, dest),
 {
     let input = if flip { *e->Binary_2 } else { *e->Binary_1 };
-    let f = against(e->Binary_0@, flip, i);
+    let f = against_constant(e->Binary_0@, flip, k);
     let start = a.code.len() as int;
     grown(a, begin, read);
     operand_step(begin, read, b, input, f, reg, dest, next);
     grown(a, begin, b);
-    against_meaning(e, a.scope, flip, i);
+    against_meaning(e, a.scope, flip, k);
     let m = acted(meaning(input, a.scope), f);
     if a.top <= dest { weaken(start, b, m, meaning(e, a.scope), dest, dest, false); }
     if next == dest { weaken(start, b, m, meaning(e, a.scope), dest, 255, true); }
@@ -2702,7 +2899,7 @@ proof fn immediate_math(a: Gen, read: Gen, b: Gen, e: Expr, event_id: usize, fli
         }
     }
     same(a);
-    literal_math(a, a, read, b, e, flip, i, reg, dest, next);
+    literal_math(a, a, read, b, e, flip, Constant::Int(i), reg, dest, next);
 }
 
 #[verifier::spinoff_prover]
@@ -2723,17 +2920,18 @@ proof fn indexed_math(a: Gen, pooled: Gen, read: Gen, b: Gen, e: Expr, event_id:
 {
     let op = e->Binary_0@;
     words();
-    if let Constant::Int(i) = value {
-        let f = against(op, flip, i);
+    {
+        let f = against_constant(op, flip, value);
         assert forall |x: Ctx, code: Seq<u32>, d: Snapshot| #[trigger] starts(read.code.len() as int, b, x, code, d)
             && reg < x.l.regs.len() && f(x, d.0[reg], store(b, x, d)).is_some() implies
             completed_value(x, code, d, store(b, x, d), f(x, d.0[reg], store(b, x, d)).unwrap(), dest, b.code.len() as int) by {
             assert(code[d.3] == b.code[d.3] && code[d.3 + 1] == b.code[d.3 + 1]);
             assert(read.constants[index] == pooled.constants[index]);
             assert(b.constants[index] == pooled.constants[index]);
-            assert(x.l.constants@[index] == Value::Int(i));
+            let operand=constant_value(value,x.l);
+            assert(x.l.constants@[index] == operand);
             let s = store(b, x, d);
-            let (left, right) = if flip { (Value::Int(i), d.0[reg]) } else { (d.0[reg], Value::Int(i)) };
+            let (left, right) = if flip { (operand, d.0[reg]) } else { (d.0[reg], operand) };
             if let Some(v) = operate(op, left, right) {
                 let regs = d.0.take(x.l.regs.len() as int);
                 lowering::indexed_math(event_id, flip, dest as u8, reg as u8, index as u8, w, helper, regs, x.l.constants@,
@@ -2745,18 +2943,7 @@ proof fn indexed_math(a: Gen, pooled: Gen, read: Gen, b: Gen, e: Expr, event_id:
                 arithmetic_completed(x, code, d, s, op, event_id, left, right, dest);
             }
         }
-        literal_math(a, pooled, read, b, e, flip, i, reg, dest, next);
-    } else {
-        grown(a, pooled, read);
-        grown(a, read, b);
-        let m = meaning(e, a.scope);
-        assert forall |x: Ctx, s: Store| (#[trigger] m(x, s)).is_none() by {
-            if eval(*e->Binary_1, a.scope, x, s).is_some() {
-                let (v, u) = eval(*e->Binary_1, a.scope, x, s).unwrap();
-                assert(eval(e, a.scope, x, s) == combine(op, v, *e->Binary_2, a.scope, x, u));
-                assert(!flip ==> eval(*e->Binary_2, a.scope, x, u).is_none());
-            }
-        }
+        literal_math(a, pooled, read, b, e, flip, value, reg, dest, next);
     }
 }
 
@@ -3092,6 +3279,26 @@ pub(crate) closed spec fn against_literal(w: u32, g: Gen, op: Seq<char>, a: int,
     } else { tag(w) == branch::small_tag(op) && b_of(w) - 127 == i && c_of(w) == 0 }
 }
 
+spec fn against_float(w:u32,op:Seq<char>,a:int,k:Constant,jump:bool) -> bool {
+    comparison_event(op)==Some(57) || (a_of(w)==a && tag(w)==branch::small_tag(op) && c_of(w)==1
+        && float_result(k->Float_0.to_bits_spec())==Value::FloatImmediate((b_of(w)-127) as i64)
+        && (w & (1u32 << 15) != 0)==((op == "~="@) != jump))
+}
+
+proof fn float_vote(x:Ctx,d:Snapshot,w:u32,op:Seq<char>,r:int,k:Constant,jump:bool,s:Store,o:(Value,Store))
+    requires known(op), k is Float, against_float(w,op,r,k,jump), 0<=r<x.l.regs.len()<=d.0.len(),
+        heap(x.l,d)==store_heap(s), compared_with(op,constant_value(k,x.l))(x,d.0[r],s)==Some(o),
+    ensures o.0 is Bool, compare_vote(x.l,d,w)==Some((live(o.0)==jump,store_heap(o.1))),
+{
+    words();
+    let v=d.0[r];
+    let f=constant_value(k,x.l);
+    assert(v is Table && comparison_event(op)!=Some(57));
+    branch::small_tags(op);
+    let args=if op==">"@ || op==">="@ { seq![f,v] } else { seq![v,f] };
+    compare_request_vote(x,d,w,op,v,f,jump,s,o,args);
+}
+
 proof fn literal_vote(x: Ctx, d: Snapshot, w: u32, g: Gen, op: Seq<char>, r: int, i: i64, jump: bool, s: Store, out: (Value, Store))
     requires
         known(op), against_literal(w, g, op, r, i, jump), serves(x, g), 0 <= r < x.l.regs.len() <= d.0.len(),
@@ -3125,6 +3332,7 @@ proof fn literal_test(a: Gen, read: Gen, b: Gen, e: Expr, op: Seq<char>, var: Ex
     requires
         swapped(e, var, literal, swap), reorders(e->Binary_0@, op, swap), stands_constant(literal, k), var is Var,
         grows(a, read), pushed(read, b, w), k is Int ==> against_literal(w, read, op, reg, k->Int_0, jump),
+        k is Float ==> against_float(w,op,reg,k,jump),
         k is Int || k is Float || comparison_event(op) == Some(57),
         yields(a.code.len() as int, read, meaning(var, a.scope), reg, scratch, false)
             || yields(a.code.len() as int, read, meaning(var, a.scope), reg, 255, false),
@@ -3136,17 +3344,19 @@ proof fn literal_test(a: Gen, read: Gen, b: Gen, e: Expr, op: Seq<char>, var: Ex
     ordered_meaning(e, a.scope, op, var, literal, swap, k);
     words();
     if yields(start, read, mv, reg, 255, false) { relax(start, read, mv, reg, 255, false, scratch); }
-    if k is Int {
-        let i = k->Int_0;
+    if k is Int || k is Float {
         assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(start, b, x, code, c)
             && m(x, store(b, x, c)).is_some() implies
             exists |d: Snapshot| #[trigger] decides(b, x, code, c, m(x, store(b, x, c)).unwrap(), d, scratch, jump) by {
             earlier(start, read, b, x, code, c);
             let out = mv(x, store(b, x, c)).unwrap();
-            assert(m(x, store(b, x, c)) == acted(mv, compared_with(op, Value::Int(i)))(x, store(b, x, c)));
+            let fixed=constant_value(k,x.l);
+            assert(m(x, store(b, x, c)) == acted(mv, compared_with(op, fixed))(x, store(b, x, c)));
             let d = run(start, read, mv, reg, scratch, false, x, code, c);
             assert(b.code.last() == w);
-            literal_vote(x, d, w, read, op, reg, i, jump, out.1, m(x, store(b, x, c)).unwrap());
+            let result=m(x,store(b,x,c)).unwrap();
+            if k is Int { literal_vote(x,d,w,read,op,reg,k->Int_0,jump,out.1,result); }
+            else { float_vote(x,d,w,op,reg,k,jump,out.1,result); }
             assert(decides(b, x, code, c, m(x, store(b, x, c)).unwrap(), d, scratch, jump));
         }
     } else {
@@ -3262,6 +3472,7 @@ proof fn eval_locals(e: Expr, g: Scope, x: Ctx, s: Store)
             assert(place_of(e, g, x, s).is_some() ==> place_of(e, g, x, s).unwrap().1.locals == s.locals);
         },
         Expr::Index(table, key) => {
+            if hidden(*table, g) { eval_locals(*key, g, x, s); }
             eval_locals(*table, g, x, s);
             if let Some((_, t)) = eval(*table, g, x, s) { eval_locals(*key, g, x, t); }
             assert(place_of(e, g, x, s).is_some() ==> place_of(e, g, x, s).unwrap().1.locals == s.locals);
@@ -3707,7 +3918,8 @@ proof fn load_place(g: Gen, x: Ctx, code: Seq<u32>, d: Snapshot, p: Place, r: Re
 
 proof fn loaded_place(a: Gen, begin: Gen, located: Gen, b: Gen, e: Expr, p: Place, dest: int)
     requires
-        grows(a, begin), a.code == begin.code, grows(begin, located), e is Var || e is Index,
+        grows(a, begin), a.code == begin.code, grows(begin, located),
+        e is Var || (e matches Expr::Index(table, _) && !hidden(*table, a.scope)),
         locates(begin.code.len() as int, located, target(e, a.scope), p, dest),
         pushed(located, b, b.code.last()), loads(b.code.last(), p, dest), 0 <= dest < b.stack, a.top <= dest,
     ensures grows(a, b), emits(a, b, e, dest, dest, false),
@@ -4010,7 +4222,7 @@ proof fn literal_constant(e: Expr, k: Constant)
             Expr::Nil => k is Nil,
             Expr::Bool(b) => k == Constant::Bool(b),
             Expr::Int(i) => k == Constant::Int(i),
-            Expr::Float(_) => k is Float,
+            Expr::Float(f) => k is Float && k->Float_0.to_bits_spec() == f.to_bits_spec(),
             Expr::Bytes(s) => k is Bytes && k->Bytes_0@ == s@,
             _ => false,
         },
@@ -4021,15 +4233,14 @@ proof fn literal_constant(e: Expr, k: Constant)
 proof fn no_value(a: Gen, begin: Gen, b: Gen, e: Expr, dest: int)
     requires
         grows(a, begin), a.code == begin.code, grows(begin, b), dest <= 255, match e {
-            Expr::Vararg | Expr::Table(_) | Expr::Function(..) => true,
-            Expr::Index(table, _) => hidden(*table, a.scope),
+            Expr::Table(_) | Expr::Function(..) => true,
             _ => false,
         },
     ensures grows(a, b), emits(a, b, e, dest, dest, false),
 {
     grown(a, begin, b);
     assert forall |g: Scope, x: Ctx, s: Store| (#[trigger] eval(e, g, x, s)).is_none() || g != a.scope by {
-        if e is Index && g == a.scope { assert(place_of(e, g, x, s).is_none()); }
+
     }
     outside(a, b, e, dest);
 }
@@ -4047,6 +4258,7 @@ proof fn comparison(a: Gen, ready: Gen, read: Gen, b: Gen, e: Expr, op: Seq<char
         if carried {
             &&& k is Int || k is Float || comparison_event(op) == Some(57)
             &&& k is Int ==> against_literal(w, read, op, reg, k->Int_0, jump)
+            &&& k is Float ==> against_float(w,op,reg,k,jump)
         } else {
             emits(ready, read, literal, scratch, scratch, false)
                 && w == branch::relation_word(op, reg as u8, scratch as u8, jump)
@@ -4193,7 +4405,7 @@ impl View for Generator<'_> {
             scope: Scope {
                 locals: self.locals@,
                 vararg: match self.indexed_vararg { Some(name) => Some(name@), None => None },
-                fixed: self.proto.num_params as int,
+                fixed: self.proto.num_params as int, flags: self.proto.flags,
             },
             top: self.top as int, stack: self.proto.max_stack as int, exits: self.exits@,
         }
@@ -4212,3 +4424,6 @@ pub(crate) use kernels::*;
 
 #[path = "statement.rs"]
 mod statement;
+
+#[path = "exit_rewrite.rs"]
+mod exit_rewrite;

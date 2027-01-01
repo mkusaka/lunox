@@ -8,11 +8,11 @@ pub(crate) open spec fn is_jump(code:Seq<u32>, pc:int) -> bool {
     0 <= pc < code.len() && tag(code[pc]) == 56
 }
 
-spec fn target_pc(code:Seq<u32>, pc:int) -> int {
+pub(crate) open spec fn target_pc(code:Seq<u32>, pc:int) -> int {
     pc + 1 + delta(code[pc])
 }
 
-spec fn edge(code:Seq<u32>, pc:int) -> bool {
+pub(crate) open spec fn edge(code:Seq<u32>, pc:int) -> bool {
     is_jump(code,pc) && 0 <= target_pc(code,pc) < code.len()
 }
 
@@ -26,14 +26,14 @@ spec fn same_sites(a:Seq<u32>, b:Seq<u32>) -> bool {
     }
 }
 
-spec fn exit_in(code:Seq<u32>, pc:int, out:int, n:nat) -> bool
+pub(crate) open spec fn exit_in(code:Seq<u32>, pc:int, out:int, n:nat) -> bool
     decreases n,
 {
     if n == 0 { pc == out && !is_jump(code,pc) }
     else { edge(code,pc) && exit_in(code,target_pc(code,pc),out,(n-1) as nat) }
 }
 
-pub(crate) closed spec fn has_exit(code:Seq<u32>, pc:int, out:int) -> bool {
+pub(crate) open spec fn has_exit(code:Seq<u32>, pc:int, out:int) -> bool {
     exists |n:nat| #[trigger] exit_in(code,pc,out,n)
 }
 
@@ -185,6 +185,18 @@ proof fn after_edge(code:Seq<u32>, p:int, q:int)
     if has_exit(code,target_pc(code,p),q) {
         let n = choose |n:nat| exit_in(code,target_pc(code,p),q,n);
         assert(exit_in(code,p,q,n+1));
+    }
+}
+
+pub(crate) proof fn threaded_successor(a:Seq<u32>,b:Seq<u32>,p:int,q:int)
+    requires same_jump_exits(a,b), is_jump(a,p),
+    ensures edge(a,p)==edge(b,p), edge(a,p) ==>
+        has_exit(a,p+1+delta(a[p]),q)==has_exit(b,p+1+delta(b[p]),q),
+{
+    if edge(a,p) {
+        after_edge(a,p,q);
+        after_edge(b,p,q);
+        corresponding_exit(a,b,p,q);
     }
 }
 

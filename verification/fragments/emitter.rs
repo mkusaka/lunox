@@ -26,7 +26,10 @@ pub(crate) enum Op {
     Move = 0, Loadi = 1, Loadf = 2, Loadfalse = 5, Loadtrue = 7, Loadnil = 8, Getupval = 9, Gettabup = 11,
     Gettable = 12, Geti = 13, Getfield = 14, Unm = 49, Bnot = 50, Not = 51, Len = 52, Concat = 53, Jmp = 56,
     Test = 66, Testset = 67, Setupval = 10, Settabup = 15, Settable = 16, Seti = 17, Setfield = 18, Close = 54, Tbc = 55, Tforcall = 76, SelfOp = 20, Call = 68, Tailcall = 69, Return = 70, Closure = 79, Errnnil = 82, Varargprep = 83,
+    Vararg = 80, Getvarg = 81,
 }
+
+pub(crate) const PF_VATAB: u8 = 2;
 
 impl Op {
     pub(crate) open spec fn number(self) -> u32 {
@@ -36,6 +39,7 @@ impl Op {
             Op::Unm => 49, Op::Bnot => 50, Op::Not => 51, Op::Len => 52, Op::Concat => 53,
             Op::Jmp => 56, Op::Test => 66, Op::Testset => 67,
             Op::Setupval => 10, Op::Settabup => 15, Op::Settable => 16, Op::Seti => 17, Op::Setfield => 18, Op::Close => 54, Op::Tbc => 55, Op::Tforcall => 76, Op::SelfOp => 20, Op::Call => 68, Op::Tailcall => 69, Op::Return => 70, Op::Closure => 79, Op::Errnnil => 82, Op::Varargprep => 83,
+            Op::Vararg => 80, Op::Getvarg => 81,
         }
     }
 
@@ -48,6 +52,7 @@ impl Op {
             Op::Unm => 49, Op::Bnot => 50, Op::Not => 51, Op::Len => 52, Op::Concat => 53,
             Op::Jmp => 56, Op::Test => 66, Op::Testset => 67,
             Op::Setupval => 10, Op::Settabup => 15, Op::Settable => 16, Op::Seti => 17, Op::Setfield => 18, Op::Close => 54, Op::Tbc => 55, Op::Tforcall => 76, Op::SelfOp => 20, Op::Call => 68, Op::Tailcall => 69, Op::Return => 70, Op::Closure => 79, Op::Errnnil => 82, Op::Varargprep => 83,
+            Op::Vararg => 80, Op::Getvarg => 81,
         }
     }
 }
@@ -135,6 +140,7 @@ fn same_key(a: &Literal, b: &Literal) -> (out: bool)
 
 pub(crate) struct Proto {
     pub(crate) code: Vec<u32>, pub(crate) constants: Vec<Constant>, pub(crate) num_params: u8, pub(crate) max_stack: u8,
+    pub(crate) flags: u8,
     pub(crate) protos: Vec<Proto>, pub(crate) debug: DebugInfo,
 }
 
@@ -320,10 +326,6 @@ pub(crate) fn failure<T>(message: &str) -> (out: Result<T>) ensures out.is_err()
 
 impl Generator<'_> {
     // Not modeled: these only promise to append code in the same scope.
-    pub(crate) fn varargs(&mut self, dest: usize, count: usize) -> (out: Result<()>)
-        requires sane(old(self)@), ensures out.is_ok() ==> grows(old(self)@, final(self)@), { Ok(()) }
-    pub(crate) fn emit_vararg_lookup(&mut self, dest: usize) -> (out: Result<()>)
-        requires sane(old(self)@), ensures out.is_ok() ==> grows(old(self)@, final(self)@), { Ok(()) }
     pub(crate) fn closure(&mut self, params: &Vec<String>, vararg: &Option<String>, body: &Block, info: &FunctionLines, dest: usize)
         -> (out: Result<()>)
         requires sane(old(self)@), ensures out.is_ok() ==> grows(old(self)@, final(self)@), { Ok(()) }

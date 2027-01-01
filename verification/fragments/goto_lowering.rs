@@ -1,10 +1,58 @@
 //! One label's patched sites, and goto's scope-exit instruction order.
 use super::*;
+use vstd::std_specs::hash::{group_hash_axioms,hash_map_inv};
 
 #[path = "../../src/kernels/goto_lowering.rs"]
 mod kernels;
 
 verus! {
+
+pub(crate) open spec fn last_statement(ss:Seq<Stmt>,i:int) -> bool {
+    &&& 0<=i<=ss.len()
+    &&& i>0 ==> i<ss.len() && !(ss[i] is Label)
+    &&& forall |j:int| i<j<ss.len() ==> #[trigger] ss[j] is Label
+}
+
+pub(crate) open spec fn limits_labels(ss:Seq<Stmt>,repeat:bool,limit:int) -> bool {
+    if repeat { limit==ss.len() } else { last_statement(ss,limit) }
+}
+
+pub(crate) closed spec fn declared_slots(ss:Seq<Stmt>,n:nat) -> nat
+    decreases n,
+{
+    if n==0 {0} else {
+        declared_slots(ss,(n-1) as nat)+match ss[n-1] {
+            Stmt::Local(names,_) | Stmt::CloseLocal(names,_,_) => names.len() as nat,
+            Stmt::LocalFunction(..) => 1nat,
+            _ => 0nat,
+        }
+    }
+}
+
+pub(crate) open spec fn predeclared(m:Map<String,kernels::Label>,ss:Seq<Stmt>,i:int,top:int,limit:int) -> bool {
+    &&& forall |j:int| 0<=j<i && #[trigger] ss[j] is Label ==> ({
+        let name=ss[j]->Label_0;
+        m.dom().contains(name) && m[name].level==top+if j<limit {declared_slots(ss,j as nat) as int} else {0}
+            && m[name].pc==0 && m[name].jumps@==Seq::<usize>::empty()
+    })
+    &&& forall |name:String| #[trigger] m.dom().contains(name) ==>
+        exists |j:int| 0<=j<i && #[trigger] ss[j] is Label && ss[j]->Label_0==name
+}
+
+pub(crate) closed spec fn label_plan(m:Map<String,kernels::Label>,ss:Seq<Stmt>,repeat:bool,top:int) -> bool {
+    exists |limit:int| limits_labels(ss,repeat,limit) && #[trigger] predeclared(m,ss,ss.len() as int,top,limit)
+}
+
+pub(super) proof fn planned(m:Map<String,kernels::Label>,ss:Seq<Stmt>,repeat:bool,top:int,limit:int)
+    requires limits_labels(ss,repeat,limit), predeclared(m,ss,ss.len() as int,top,limit),
+    ensures label_plan(m,ss,repeat,top),
+{
+    assert(exists |i:int| limits_labels(ss,repeat,i) && #[trigger] predeclared(m,ss,ss.len() as int,top,i));
+}
+
+pub(crate) open spec fn has_label(m:Map<String,kernels::Label>,name:Seq<char>) -> bool {
+    exists |s:String| #[trigger] m.dom().contains(s) && s@==name
+}
 
 pub(crate) closed spec fn patched_label(a:Seq<u32>,b:Seq<u32>,jumps:Seq<usize>,target:int) -> bool {
     &&& a.len()==b.len()<=usize::MAX

@@ -4,9 +4,117 @@ use super::*;
 #[cfg(not(verus_keep_ghost))]
 use crate::{
     codegen::{Generator, Result, failure},
+    compiler::{Block, Stmt},
     kernels::emitter::jump,
     opcode::Opcode as Op,
 };
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub(crate) struct Label {
+    pub(crate) level: usize,
+    pub(crate) pc: usize,
+    pub(crate) jumps: Vec<usize>,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures repeat ==> out==body.len(), !repeat ==> last_statement(body@,out as int),
+))]
+fn label_limit(body: &Block, repeat: bool) -> usize {
+    if repeat {
+        return body.len();
+    }
+    let mut i = body.len();
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant !repeat, i<=body.len(), forall |j:int| i<=j<body.len() ==> #[trigger] body@[j] is Label,
+        decreases i,
+    ))]
+    while i != 0 {
+        let at = i - 1;
+        if !matches!(body[at], Stmt::Label(_)) {
+            return at;
+        }
+        i = at;
+    }
+    0
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out.is_ok() ==> label_plan(out.unwrap()@,body@,repeat,top as int),
+))]
+pub(crate) fn collect_labels(
+    body: &Block,
+    top: usize,
+    repeat: bool,
+) -> Result<std::collections::HashMap<String, Label>> {
+    #[cfg(verus_keep_ghost)]
+    proof! { broadcast use {group_hash_axioms, vstd::laws_eq::group_laws_eq}; }
+    let mut labels = std::collections::HashMap::new();
+    let mut level = top;
+    let limit = label_limit(body, repeat);
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i<=body.len(), level==top+declared_slots(body@,i as nat),
+            limits_labels(body@,repeat,limit as int), hash_map_inv(&labels),
+            predeclared(labels@,body@,i as int,top as int,limit as int),
+        decreases body.len()-i,
+    ))]
+    while i < body.len() {
+        let n = match &body[i] {
+            Stmt::Local(names, _) | Stmt::CloseLocal(names, _, _) => names.len(),
+            Stmt::LocalFunction(_, _) => 1,
+            Stmt::Label(name) => {
+                let at = if i < limit { level } else { top };
+                let label = Label {
+                    level: at,
+                    pc: 0,
+                    jumps: Vec::new(),
+                };
+                if labels.insert(name.clone(), label).is_some() {
+                    return failure("duplicate label");
+                }
+                0
+            }
+            _ => 0,
+        };
+        let Some(next) = level.checked_add(n) else {
+            return failure("too many locals");
+        };
+        level = next;
+        i += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! { planned(labels@,body@,repeat,top as int,limit as int); }
+    Ok(labels)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires forall |i:int| 0<=i<scopes.len() ==> hash_map_inv(#[trigger] &scopes@[i]),
+    ensures match out {
+        Some(i) => i<scopes.len() && has_label(scopes@[i as int]@,name@)
+            && forall |j:int| i<j<scopes.len() ==> !has_label(#[trigger] scopes@[j]@,name@),
+        None => forall |j:int| 0<=j<scopes.len() ==> !has_label(#[trigger] scopes@[j]@,name@),
+    },
+))]
+pub(crate) fn label_scope(
+    scopes: &[std::collections::HashMap<String, Label>],
+    name: &str,
+) -> Option<usize> {
+    let mut n = scopes.len();
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant n<=scopes.len(),
+            forall |i:int| 0<=i<scopes.len() ==> hash_map_inv(#[trigger] &scopes@[i]),
+            forall |i:int| n<=i<scopes.len() ==> !has_label(#[trigger] scopes@[i]@,name@),
+        decreases n,
+    ))]
+    while n != 0 {
+        let i = n - 1;
+        if scopes[i].contains_key(name) {
+            return Some(i);
+        }
+        n = i;
+    }
+    None
+}
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires forall |i:int| 0<=i<jumps.len() ==> start<=#[trigger] jumps@[i]<old(code).len(),
@@ -19,6 +127,8 @@ pub(crate) fn patch_label(
     target: usize,
 ) -> Result<()> {
     let mut i = 0;
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(jumps@.take(0) =~= Seq::<usize>::empty()); }
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant i<=jumps.len(),
             forall |j:int| 0<=j<jumps.len() ==> start<=#[trigger] jumps@[j]<old(code).len(),

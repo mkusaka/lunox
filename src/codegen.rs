@@ -10,18 +10,15 @@ use crate::kernels::constructor::constructor_hints;
 use crate::kernels::emitter::byte;
 use crate::kernels::environment::child_environment;
 use crate::kernels::expression::{expression, global, read};
-use crate::kernels::goto_lowering::patch_label;
+use crate::kernels::goto_lowering::{Label, collect_labels, label_scope, patch_label};
 use crate::kernels::main_lowering::main_environment;
 #[cfg(any(test, kani))]
 use crate::kernels::operands::short_constant;
 use crate::kernels::sequence::{captures_stack, has_closer, specialize_code};
-use crate::kernels::statement::{
-    adjust, generic_loop, local_declaration, parameter_slots, return_statement, statements, store,
-};
+use crate::kernels::statement::{adjust, local_declaration, parameter_slots, statements, store};
 use crate::kernels::upvalues::{child_upvalue, resolve_parent};
 #[cfg(any(test, kani))]
-use crate::opcode::Instruction;
-use crate::opcode::Opcode as Op;
+use crate::opcode::{Instruction, Opcode as Op};
 use std::collections::HashSet;
 
 #[path = "lowering.rs"]
@@ -29,7 +26,7 @@ mod lowering;
 
 // The two mutually exclusive vararg storage kinds in Lua 5.5's lobject.h.
 const PF_VAHID: u8 = 1;
-const PF_VATAB: u8 = 2;
+pub(crate) const PF_VATAB: u8 = 2;
 
 pub(crate) type Result<T> = std::result::Result<T, String>;
 
@@ -112,12 +109,6 @@ fn setlist_words_preserve_batch_and_offset() {
             Some(offset as usize)
         );
     }
-}
-
-struct Label {
-    level: usize,
-    pc: usize,
-    jumps: Vec<usize>,
 }
 
 // Keep integer, float and string literals distinct. Float bit patterns
@@ -320,11 +311,6 @@ impl Generator<'_> {
         }
     }
 
-    // Index the hidden vararg table with the key in dest.
-    pub(crate) fn emit_vararg_lookup(&mut self, dest: usize) -> Result<()> {
-        self.emit(Op::Getvarg, dest, usize::from(self.proto.num_params), dest)
-    }
-
     pub(crate) fn return_adjustment(&self) -> usize {
         crate::validate::vararg_adjustment(self.proto.flags, self.proto.num_params)
     }
@@ -443,50 +429,13 @@ impl Generator<'_> {
         Ok(child.finish())
     }
 
-    #[cold]
-    fn open_labels(&mut self, body: &Block, repeat: bool) -> Result<()> {
-        // Labels at the end of a block are outside its locals, except
-        // before 'until', where the condition can still use those locals.
-        let mut labels = std::collections::HashMap::new();
-        let mut level = self.top;
-        let last = if repeat {
-            Some(body.len())
-        } else {
-            body.iter().rposition(|s| !matches!(s, Stmt::Label(_)))
-        };
-        for (index, stmt) in body.iter().enumerate() {
-            match stmt {
-                Stmt::Local(names, _) | Stmt::CloseLocal(names, _, _) => level += names.len(),
-                Stmt::LocalFunction(_, _) => level += 1,
-                Stmt::Label(name) => {
-                    let level = if last.is_some_and(|end| index < end) {
-                        level
-                    } else {
-                        self.top
-                    };
-                    let label = Label {
-                        level,
-                        pc: 0,
-                        jumps: Vec::new(),
-                    };
-                    if labels.insert(name.clone(), label).is_some() {
-                        return Err("duplicate label".into());
-                    }
-                }
-                _ => {}
-            }
-        }
-        self.labels.push(labels);
-        Ok(())
-    }
-
     // Labels of a block are declared only when it has some, which keeps the
     // label stack unallocated in most functions.
     pub(crate) fn declare_labels(&mut self, body: &Block, repeat: bool) -> Result<bool> {
         // Empty label scopes never shadow an outer target.
         let declared = body.iter().any(|s| matches!(s, Stmt::Label(_)));
         if declared {
-            self.open_labels(body, repeat)?;
+            self.labels.push(collect_labels(body, self.top, repeat)?);
         }
         Ok(declared)
     }
@@ -583,7 +532,6 @@ impl Generator<'_> {
                 local_declaration(self, names, exprs, Some(*index))
             }
             Stmt::LocalFunction(name, expr) => self.local_function(name, expr),
-            Stmt::Return(exprs) => return_statement(self, exprs),
             Stmt::Label(name) => self.mark_label(name),
             Stmt::Goto(name) => self.jump_to(name),
             Stmt::Local(..)
@@ -593,9 +541,10 @@ impl Generator<'_> {
             | Stmt::While(..)
             | Stmt::Repeat(..)
             | Stmt::For(..)
+            | Stmt::ForIn(..)
             | Stmt::Break
-            | Stmt::Call(_) => Err("statement dispatched by the kernel".into()),
-            Stmt::ForIn(names, values, body) => generic_loop(self, names, values, body),
+            | Stmt::Call(_)
+            | Stmt::Return(_) => Err("statement dispatched by the kernel".into()),
         }
     }
 
@@ -647,11 +596,7 @@ impl Generator<'_> {
 
     #[cold]
     fn jump_to(&mut self, name: &str) -> Result<()> {
-        let scope = self
-            .labels
-            .iter()
-            .rposition(|m| m.contains_key(name))
-            .ok_or("unresolved goto")?;
+        let scope = label_scope(&self.labels, name).ok_or("unresolved goto")?;
         let level = self.labels[scope][name].level;
         let pc = self.reserve_goto(level)?;
         self.labels[scope]
@@ -665,12 +610,6 @@ impl Generator<'_> {
     // Whether a word since `start` leaves something to close.
     pub(crate) fn closer_since(&self, start: usize) -> bool {
         has_closer(&self.proto.code[start..])
-    }
-
-    pub(crate) fn varargs(&mut self, dest: usize, count: usize) -> Result<()> {
-        let table = self.proto.flags == PF_VATAB;
-        let reg = usize::from(self.proto.num_params);
-        self.emit_k(Op::Vararg, dest, reg, count, table)
     }
 }
 
@@ -1841,6 +1780,10 @@ print(obj:sum(1),get():sum(2),obj:abcdefghijklmnopqrstuvwxyz0123456789abcdef(3),
 
     #[test]
     fn small_numbers_keep_their_type_and_negative_zero() -> Result<()> {
+        use crate::kernels::emitter::small_number;
+
+        assert_eq!(small_number(&Constant::Float(0.0)), Some((0, true)));
+        assert_eq!(small_number(&Constant::Float(-0.0)), None);
         let values = vec![
             Expr::Int(-65_535),
             Expr::Int(65_536),
