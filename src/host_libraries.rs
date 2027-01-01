@@ -12,6 +12,13 @@ const SEARCHERS: [&str; 4] = [
     "package.root_searcher",
 ];
 
+#[cfg(target_os = "linux")]
+struct FreshStringOpen {
+    globals: usize,
+    slow_globals: bool,
+    slow_loaded: bool,
+}
+
 pub(super) fn package_entry(name: &str) -> bool {
     name == "require" || SEARCHERS.contains(&name)
 }
@@ -496,8 +503,9 @@ impl Lua {
         }
 
         let footprint = self.cached_open_footprint(mask);
+        let fresh = self.fresh_string_open(mask);
         let thread = self.threads.current;
-        if footprint.is_none() {
+        if footprint.is_none() && fresh.is_none() {
             self.peer
                 .as_mut()
                 .unwrap()
@@ -505,13 +513,106 @@ impl Lua {
                 .discard_api(thread, frame);
         }
         let result = self.host_open(mask);
+        let fresh_footprint = result
+            .as_ref()
+            .ok()
+            .and_then(|_| self.fresh_string_open_footprint(fresh.as_ref()?));
         let windows = &mut self.peer.as_mut().unwrap().windows;
-        match (result.is_ok(), footprint) {
-            (true, Some(values)) => windows.save_api(thread, frame, top, &values),
-            (false, _) => windows.discard_api(thread, frame),
-            (true, None) => {}
+        match (result.is_ok(), footprint, fresh_footprint) {
+            (true, Some(values), _) => windows.save_api(thread, frame, top, &values),
+            (true, None, Some(values)) => windows.save_api(thread, frame, top, &values),
+            (false, _, _) => windows.discard_api(thread, frame),
+            (true, None, None) if fresh.is_some() => windows.discard_api(thread, frame),
+            (true, None, None) => {}
         }
         result
+    }
+
+    #[cfg(target_os = "linux")]
+    fn fresh_string_open(&self, mask: i64) -> Option<FreshStringOpen> {
+        if mask.count_ones() != 1
+            || LIBRARIES[mask.trailing_zeros() as usize] != b"string"
+            || !self.host_gc_stopped_between_cycles()
+            || self.peer.as_ref()?.custom_allocator
+            || self.debug_state.hook_mask != 0
+            || self.raw_metatable(&Table(self.registry)).is_some()
+        {
+            return None;
+        }
+        let Table(globals) = self.host_globals() else {
+            return None;
+        };
+        if globals == self.registry
+            || self.raw_metatable(&Table(globals)).is_some()
+            || self.tables[globals].len() != 0
+        {
+            return None;
+        }
+        let key = Key::literal(b"string");
+        let slow_loaded = match self.get(self.registry, bytes("_LOADED")) {
+            Nil => true,
+            Table(id)
+                if id != self.registry
+                    && id != globals
+                    && self.raw_metatable(&Table(id)).is_none()
+                    && self.tables[id].len() == 0 =>
+            {
+                !self.tables[id].fast_vacancy(&key, false)
+            }
+            _ => return None,
+        };
+        let slow_globals = !self.tables[globals].fast_vacancy(&key, false);
+        Some(FreshStringOpen {
+            globals,
+            slow_globals,
+            slow_loaded,
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn fresh_string_open_footprint(&self, open: &FreshStringOpen) -> Option<[Value; 8]> {
+        let preload @ Table(_) = self.get(self.registry, bytes("_PRELOAD")) else {
+            return None;
+        };
+        let loaded @ Table(id) = self.get(self.registry, bytes("_LOADED")) else {
+            return None;
+        };
+        let key = bytes("string");
+        let module @ Table(_) = self.get(id, key.clone()) else {
+            return None;
+        };
+        let metatable = Table(self.raw_metatable(&key)?);
+        // The opener leaves its table and the string metatable in the
+        // inactive suffix. A slow setfield leaves its key and the table
+        // being written in the next two slots. The final global write
+        // overlaps the earlier loaded-table write by one slot.
+        let [fourth, fifth] = if open.slow_globals {
+            [key, Table(open.globals)]
+        } else {
+            [
+                module.clone(),
+                if open.slow_loaded {
+                    key
+                } else {
+                    module.clone()
+                },
+            ]
+        };
+        let sixth = if open.slow_loaded {
+            loaded
+        } else {
+            metatable.clone()
+        };
+        Some([
+            preload,
+            module.clone(),
+            module.clone(),
+            fourth,
+            fifth,
+            sixth,
+            module,
+            metatable,
+        ])
     }
 
     #[cfg(target_os = "linux")]
