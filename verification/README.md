@@ -1570,6 +1570,9 @@ integer local as ADDI with its MMBINI suffix, including the original
 operand-order flag. The model executes both fragments, checks
 wrapping addition and proves the combined PC advance. The shared
 expression kernel selects the load, local and immediate branches.
+For LOADKX, the register simulation reads the encoded index and advances
+past EXTRAARG using `next_suffix`, the same kernel called by the VM.
+Constant lookup and the destination write still use the register model.
 The projection assumes the expression still has a resolved local
 at lowering time and that the interned index names the right
 constant. Constant propagation, large-immediate arithmetic
@@ -4953,6 +4956,22 @@ earlier owners. The handler's normal-close supplement counts only closes
 whose frames lack a dispatch charge. Yield and unhandled failure restore
 the outer native depth before publishing stored frames.
 
+`protected_reentry_after_yield` in [transitions.rs](transitions.rs) composes
+the synchronous runner's shared entry and exit kernels with suspension,
+resume guard installation, the resume level, and a second synchronous
+entry. The parked stack and resume arguments survive the yield. The
+resumed guard count includes every parked protection. The second
+synchronous entry adds the guard count of its supplied frames and only
+their charge-eligible native levels. Both exits restore the caller's
+native depth and guard scope, even with arbitrary counter values at
+the end of dispatch. The proof assumes that counter arithmetic fits
+and takes the suspended, reentry and post-dispatch stacks as inputs.
+It leaves callback execution, host continuation routing and debug-row
+cleanup to the runtime. The C differential in `boundaries.c` checks
+successful and failing protected reentry in the message handler after a
+C metamethod yields, including the native depth before, inside and after
+reentry and the error seen by the closer.
+
 Direct interpreter dispatches use a separate counter. The admission
 guard for both direct and named heap dispatches uses the sum of that
 counter and the base depth. A protected call or coroutine materializes
@@ -5684,8 +5703,16 @@ refinement proof for the full substitution activation remains open.
 Standalone `ipairsaux` uses the same native level accounting as
 `pairs` for a parked lookup. The transition unit models the charge,
 repayment and stack position of the parked frame. It treats the saved
-root mark and editable operand row as opaque. The iterator differential
-tests check exhaustion, callback names, edited result indices and
+root mark and editable operand row as opaque. The [iterator return
+unit](iterator_return.rs) composes the shared first-result read with
+the result-shaping kernel used by both iterator paths. An empty return
+or a nil first value produces exactly one nil and keeps the live index
+as a separate temporary when return slots are enabled. Any other first
+value, including false, returns exactly the live index and that value.
+The proof takes the live index, callback results and hook flag as
+inputs. The differential tests check the protected callable path with
+an edited index, empty results and discarded extra results. They also
+check exhaustion, callback names, edited result indices and
 collection of discarded operands. A separate mixed callback case
 checks recovery and close order through 96 callbacks. These tests
 cover source and stripped bytecode. They leave full refinement of

@@ -80,11 +80,12 @@ checks editable substitution slots and closing order after a failure 96
 callbacks deep. Other synchronous library callbacks can still reach
 the interpreter recursion limit before consuming their Lua native budget.
 The standalone `ipairsaux` iterator parks its `__index` call in the
-same dispatch loop as substitution. Pure iterator recursion and chains
-alternating with `string.gsub` in either entry order reach 196 callbacks
-on the main thread and 195 in a resumed coroutine. The pending lookup
-owns the editable arguments and incremented index. A successful return
-uses the edited index and the first lookup result. A nil lookup result
+same dispatch loop as substitution. Direct iterator recursion, iterator
+recursion through a table's `__call`, and chains alternating with
+`string.gsub` in either entry order reach 196 callbacks on the main
+thread and 195 in a resumed coroutine. The pending lookup owns the
+editable arguments and incremented index. A successful return uses the
+edited index and the first lookup result. A nil lookup result
 leaves the index visible to the return hook. The C host and the test API
 still use their synchronous callback path.
 
@@ -175,6 +176,11 @@ the scanner anchor. A reader that keeps the anchor can inspect the cache
 during a refill and after a syntax error. A successful parse removes the
 cache entry even when the reader keeps the anchor alive. The individual
 cached constants remain outside this model.
+The loader matrix compares allocator refusal while scanning quoted strings,
+long string bodies and long comment delimiters in contiguous and split C
+and guest loads. A quoted-string case triggers growth while temporarily
+saving a hexadecimal escape and again while saving the closing quote.
+
 The loader matrix also checks emergency reclamation on the guest text
 parser's main `_ENV` descriptor shrink from 64 to 16 bytes. With automatic
 GC stopped, the EOF reader drops an unfinalizable userdata. Both Lua
