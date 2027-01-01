@@ -1,10 +1,10 @@
-local function make(width, vararg)
+local function make(width, vararg, meta)
   local names = {}
   for i = 1, width do names[i] = 'v' .. i end
-  local params = vararg and 'n, ...' or 'n'
+  local params = meta and 'self, n' or vararg and 'n, ...' or 'n'
   local recurse = vararg and 'n - 1, ...' or 'n - 1'
-  return assert(load(('local function f(%s) local %s; if n > 0 then f(%s) end end; return f')
-    :format(params, table.concat(names, ','), recurse), '=stack-slots'))()
+  return assert(load(('local function f(%s) local %s; if n > 0 then %s(%s) end end; return f')
+    :format(params, table.concat(names, ','), meta and 'self' or 'f', recurse), '=stack-slots'))()
 end
 
 local function boundary(label, invoke, low, high)
@@ -30,9 +30,13 @@ local function handler(message)
   return message
 end
 boundary('fixed xpcall', function(n) return xpcall(f, handler, n) end, 24385, 24392)
-local co = coroutine.create(g)
-debug.sethook(co, function() end, '', 4096)
-print('hooked recursion', coroutine.resume(co, 15000))
+boundary('hooked varargs', function(n)
+  local co = coroutine.create(g)
+  debug.sethook(co, function() end, '', 4096)
+  return coroutine.resume(co, n, nil, 9, nil)
+end, 15620, 15627)
+local proxy = setmetatable({}, {__call = make(70, false, true)})
+boundary('Lua __call', function(n) return pcall(proxy, n) end, 13694, 13701)
 
 local expand = assert(load([[
   (function(...) print(select('#', ...)) end)(table.unpack({}, 1, 520000))
