@@ -188,6 +188,9 @@ and control flow through callbacks.
   reservations. With a
   custom allocator, guest `load` and `loadfile` report allocation failures
   for the anchor or resulting closure as nil and an error message.
+  A guest text reader also stops after its first block when the allocator
+  refuses the parser closure. The comparison retries the load on the same
+  state and executes the resulting closure.
   Short identifiers and debug names are interned on load. A live
   prototype keeps its short names available across a collection.
   Source and binary loads reserve ordinary string literals, including

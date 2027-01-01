@@ -1899,7 +1899,7 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
             (vm, """        if !allow_fixed && self.peer.is_some() {
             self.collector.parser_tables = self.collector.parser_tables.saturating_add(1);
         }
-        self.parse_input(args, mode, allow_fixed, slots, None)"""),
+        self.parse_input(args, mode, allow_fixed, slots, None, None)"""),
             (vm, """            if self.peer.is_some()
                 && let Ok((_, _, count)) = &parsed
             {

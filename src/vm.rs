@@ -39,6 +39,7 @@ type DeferredMap<K, V> = HashMap<K, V, DeferredSeed>;
 // A reader's next piece, empty at the end of input, or load's results.
 type LoadPiece = ControlFlow<Values, Rc<Vec<u8>>>;
 type LoadRefill<'a> = &'a mut dyn FnMut(&mut Lua, usize) -> Result<LoadPiece>;
+type PrepareTextClosure<'a> = &'a mut dyn FnMut(&mut Lua) -> Result<usize>;
 
 // Lua 5.5 LUAI_MAXCCALLS. Protected calls and handler retries consume
 // native frames even when the register VM stores them on the heap.
@@ -2044,17 +2045,33 @@ impl Lua {
             }
             let mark = self.roots.mark();
             self.roots.value(&Value::Table(anchor));
-            let result = self.parse_input(args, mode, allow_fixed, slots, None);
+            let mut prepared = false;
+            let mut prepare_text = |vm: &mut Self| {
+                let id = vm.guest_function()?;
+                vm.roots.value(&Value::Function(id));
+                vm.host_new_closure(id, 1)?;
+                prepared = true;
+                Ok(id)
+            };
+            let result = self.parse_input(
+                args,
+                mode,
+                allow_fixed,
+                slots,
+                None,
+                Some(&mut prepare_text),
+            );
             self.roots.restore(mark);
             let result = result?;
             if let [Value::Function(id)] = result.as_slice() {
-                // A text chunk has one _ENV upvalue. A dumped function
-                // can have any number, including none.
-                let slots = self.byte_functions.get(id).map_or(1, |f| f.upvalues.len());
-                if let Err(error) = self
-                    .host_new_closure(*id, slots)
-                    .and_then(|()| self.host_loaded_literals(*id))
-                {
+                if !prepared {
+                    // A dumped function can have any upvalue count, including none.
+                    let slots = self.byte_functions.get(id).map_or(0, |f| f.upvalues.len());
+                    if let Err(error) = self.host_new_closure(*id, slots) {
+                        return self.reader_error(error, saved);
+                    }
+                }
+                if let Err(error) = self.host_loaded_literals(*id) {
                     return self.reader_error(error, saved);
                 }
             }
@@ -2066,7 +2083,7 @@ impl Lua {
         if !allow_fixed && self.peer.is_some() {
             self.collector.parser_tables = self.collector.parser_tables.saturating_add(1);
         }
-        self.parse_input(args, mode, allow_fixed, slots, None)
+        self.parse_input(args, mode, allow_fixed, slots, None, None)
     }
 
     // C lua_load reserves the diagnostic in its own protected
@@ -2311,6 +2328,7 @@ impl Lua {
         allow_fixed: bool,
         slots: Option<&meta::NativeCallbackSlots>,
         refill: Option<LoadRefill>,
+        prepare_text: Option<PrepareTextClosure>,
     ) -> Result<Values> {
         let fixed = allow_fixed && mode.contains(&b'B');
         let permitted = |binary| {
@@ -2387,6 +2405,17 @@ impl Lua {
         if binary_chunk {
             self.load_binary_input(args, data, env(), fixed, allow_fixed, decoded)
         } else {
+            // The first reader block selects text mode. Lua reserves the
+            // closure before lexing that block or asking for another.
+            let reserved = if let Some(prepare) = prepare_text {
+                let trace_len = self.debug_state.failed.as_ref().map_or(0, Vec::len);
+                match prepare(self) {
+                    Ok(id) => Some(id),
+                    Err(error) => return self.reader_error(error, trace_len),
+                }
+            } else {
+                None
+            };
             let label = match args.get(1) {
                 Some(Value::Bytes(s)) => self.source_labels.intern(s),
                 _ => match args.first() {
@@ -2427,7 +2456,10 @@ impl Lua {
                                 return self.load_diagnostic(allow_fixed, message.into_bytes());
                             }
                         };
-                    let id = self.guest_function()?;
+                    let id = match reserved {
+                        Some(id) => id,
+                        None => self.guest_function()?,
+                    };
                     self.byte_functions.insert(id, Rc::new(function));
                     Ok(vec![Value::Function(id)])
                 }
