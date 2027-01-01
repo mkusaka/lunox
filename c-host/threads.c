@@ -154,6 +154,35 @@ static void protected_stack_guards(lua_State *L) {
         lua_pop(L,1);
     }
 }
+static int reset_order;
+static int record_reset(lua_State *L) {
+    lua_getfield(L,1,"order");
+    reset_order=10*reset_order+(int)luaL_checkinteger(L,-1);
+    return 0;
+}
+static void base_marker_order(lua_State *L) {
+    lua_register(L,"record_reset",record_reset);
+    for(int binary=0;binary<2;++binary) {
+        reset_order=0;
+        lua_State *T=lua_newthread(L);
+        load_chunk(T,"local g <close> = setmetatable({order=2}, {__close=record_reset}); "
+            "coroutine.yield()",binary);
+        lua_newtable(T);
+        lua_pushinteger(T,1);
+        lua_setfield(T,-2,"order");
+        lua_newtable(T);
+        lua_pushcfunction(T,record_reset);
+        lua_setfield(T,-2,"__close");
+        lua_setmetatable(T,-2);
+        lua_insert(T,1);
+        lua_toclose(T,1);
+        int n;
+        assert(lua_resume(T,L,0,&n)==LUA_YIELD && n==0);
+        assert(lua_closethread(T,L)==LUA_OK);
+        assert(reset_order==21);
+        lua_pop(L,1);
+    }
+}
 static void failed_call_rows(lua_State *L) {
     const char *const chunks[]={
         "local f=false; f(7,nil,9); return 91",
@@ -217,6 +246,7 @@ int main(void) {
     continuations(L);
     failed_call_rows(L);
     protected_stack_guards(L);
+    base_marker_order(L);
     lua_close(L);
     puts("threads ok");
 }
