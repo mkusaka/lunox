@@ -22,8 +22,8 @@ pub(super) open spec fn high(w:u32,code:Seq<u32>,pc:int) -> int {
     if extended(w) { delta(code[pc+1])+16777215 } else { 0 }
 }
 
-spec fn count(w:u32) -> int { ((w >> 16) & 63u32) as int }
-spec fn offset(w:u32,hi:int) -> int { ((w >> 22) & 1023u32) as int + hi*1024 }
+pub(super) open spec fn count(w:u32) -> int { ((w >> 16) & 63u32) as int }
+pub(super) open spec fn offset(w:u32,hi:int) -> int { ((w >> 22) & 1023u32) as int + hi*1024 }
 
 spec fn unused(log:Seq<Entry>,id:usize) -> bool {
     forall |i:int| 0 <= i < log.len() ==> #[trigger] log[i].at.table < id
@@ -70,7 +70,7 @@ spec fn stores(log:Seq<Entry>,cells:Seq<Value>,a:int,base:int,n:nat) -> Seq<Entr
     }
 }
 
-spec fn observed(log:Seq<Entry>,cells:Seq<Value>,a:int,base:int,n:nat,addr:Address) -> Value {
+pub(super) closed spec fn observed(log:Seq<Entry>,cells:Seq<Value>,a:int,base:int,n:nat,addr:Address) -> Value {
     if addr.table == cells[a]->Table_0 && addr.key is Int
         && base < addr.key->Int_0 <= base+n {
         cells[a+(addr.key->Int_0-base)]
@@ -146,6 +146,23 @@ pub(super) closed spec fn effect(cells:Seq<Value>,log:Seq<Entry>,id:usize,w:u32,
     } else {
         (cells,stores(log,cells,a_of(w),offset(w,hi),count(w) as nat),id)
     }
+}
+
+pub(super) proof fn newtable_empty(l:&Layout,cells:Seq<Value>,log:Seq<Entry>,id:usize,w:u32,hi:int,key:Value)
+    requires admitted(l,cells,log,id,w,hi), tag(w)==19,
+    ensures raw(log,Address{table:id,key})==Value::Nil,
+        effect(cells,log,id,w,hi)==(cells.update(a_of(w),Value::Table(id)),log,(id+1) as usize),
+{
+    empty(log,id,key);
+}
+
+pub(super) proof fn setlist_readback(l:&Layout,cells:Seq<Value>,log:Seq<Entry>,id:usize,w:u32,hi:int,at:Address)
+    requires admitted(l,cells,log,id,w,hi), tag(w)==78, 0<=offset(w,hi)<=u32::MAX,
+    ensures effect(cells,log,id,w,hi).0==cells, effect(cells,log,id,w,hi).2==id,
+        raw(effect(cells,log,id,w,hi).1,at)==observed(log,cells,a_of(w),offset(w,hi),count(w) as nat,at),
+{
+    assert(((w>>16u32)&63u32)<=63) by(bit_vector);
+    readback(log,cells,a_of(w),offset(w,hi),count(w) as nat,at);
 }
 
 pub(super) fn apply(l:&Layout,s:&mut State,w:u32,hi:usize)

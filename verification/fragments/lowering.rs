@@ -329,18 +329,21 @@ pub(super) fn compile_literal(r:&mut Frame,event:usize,flip:bool,v:i64,dest:u8,r
 }
 }
 
-// Expose only the decoded helper fields to the fallback proof. The
-// Immediate representation stays private to the lowering module.
+// Expose the opcode and destination of the primary and the decoded
+// helper fields to the fallback proof.
 verus! {
 pub(super) proof fn immediate_fields(i:Immediate,event:usize,flip:bool,v:i64,dest:u8,reg:u8)
     requires correct(i,event,flip,v),
     ensures ({
         let words = emitted(Seq::empty(),i,dest,reg);
         let w = words[1];
-        words.len() == 2 && tag(w) == 47 && a_of(w) == reg && b_of(w)-127 == v
+        words.len() == 2 && a_of(words[0]) == dest && b_of(words[0]) == reg
+            && tag(words[0]) == (if event <= 7 { 21u32 } else if flip { 32u32 } else { 33u32 })
+            && tag(w) == 47 && a_of(w) == reg && b_of(w)-127 == v
             && c_of(w) == event && (w & (1u32 << 15) != 0) == flip
     }),
 {
+    fields(i.op,dest,reg,i.fast);
     fallback_fields(reg,i.original,i.event,i.flip);
     assert(1u32 << 15 == 32768u32) by(bit_vector);
 }
@@ -359,6 +362,8 @@ pub(super) closed spec fn binary(event:usize,x:Value,y:Value) -> Value {
 pub(super) proof fn emitted_words(code:Seq<u32>,i:Immediate,dest:u8,reg:u8)
     ensures emitted(code,i,dest,reg).len() == code.len()+2,
         forall |j:int| 0 <= j < code.len() ==> #[trigger] emitted(code,i,dest,reg)[j] == code[j],
+        emitted(code,i,dest,reg)[code.len() as int] == emitted(Seq::empty(),i,dest,reg)[0],
+        emitted(code,i,dest,reg)[code.len() as int + 1] == emitted(Seq::empty(),i,dest,reg)[1],
 {
 }
 

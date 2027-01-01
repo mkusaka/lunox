@@ -1,0 +1,68 @@
+//! Install a lowered child, and bind slots visible during child lowering.
+#[cfg(verus_keep_ghost)]
+use super::*;
+#[cfg(not(verus_keep_ghost))]
+use crate::{
+    chunk::Proto,
+    codegen::{Generator, Result},
+    opcode::Opcode as Op,
+};
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out == match variadic {
+        None => 0,
+        Some(name) => if name@.len()==0 || indexed {1u8} else {2u8},
+    },
+))]
+pub(crate) fn child_vararg_flags(variadic: Option<&str>, indexed: bool) -> u8 {
+    match variadic {
+        None => 0,
+        Some(name) if name.is_empty() || indexed => 1,
+        Some(_) => 2,
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl Generator<'_> {
+    #[cfg_attr(verus_keep_ghost, verus_spec(out =>
+        requires sane(old(self)@),
+        ensures final(self).proto.protos@ == old(self).proto.protos@.push(child),
+            out.is_ok() ==> installs_child(old(self)@,final(self)@,dest as int,old(self).proto.protos.len() as int),
+    ))]
+    pub(crate) fn install_child(&mut self, child: Proto, dest: usize) -> Result<()> {
+        let index = self.proto.protos.len();
+        self.proto.protos.push(child);
+        self.emit_bx(Op::Closure, dest, index)
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        requires sane(old(self)@), old(self).top < usize::MAX,
+        ensures binds_child_slot(old(self)@,final(self)@,name@),
+    ))]
+    pub(crate) fn bind_child_slot(&mut self, name: &str) {
+        let base = self.top;
+        self.locals.push((name.to_owned(), base));
+        self.top += 1;
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(self@.scope.locals.drop_last() =~= old(self)@.scope.locals);
+            local_for_child(old(self)@,self@,name@);
+        }
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(out =>
+        requires sane(old(self)@),
+        ensures out.is_ok() ==> emits_vararg_prep(old(self)@,final(self)@),
+    ))]
+    pub(crate) fn emit_vararg_prep(&mut self) -> Result<()> {
+        self.emit(Op::Varargprep, 0, 0, 0)
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(out =>
+        requires sane(old(self)@),
+        ensures out.is_ok() ==> implicit_return(old(self)@,final(self)@,adjustment as int),
+    ))]
+    pub(crate) fn emit_implicit_return(&mut self, adjustment: usize) -> Result<()> {
+        self.emit_k(Op::Return, self.top, 1, adjustment, true)
+    }
+}

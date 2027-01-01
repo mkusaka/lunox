@@ -218,6 +218,7 @@ pub(crate) fn adjust(
     requires sane(old(g)@), old(g)@.top <= base <= 255,
     ensures out.is_ok() ==> grows(old(g)@, final(g)@)
         && valued_list(old(g)@, final(g)@, exprs@, base as int, out.unwrap() as int),
+    decreases exprs@, 0int,
 ))]
 pub(crate) fn list(g: &mut Generator<'_>, exprs: &[Expr], base: usize) -> Result<usize> {
     #[cfg(verus_keep_ghost)]
@@ -269,6 +270,7 @@ pub(crate) fn list(g: &mut Generator<'_>, exprs: &[Expr], base: usize) -> Result
     requires sane(old(g)@), old(g)@.top <= base <= 255,
     ensures out.is_ok() ==> grows(old(g)@, final(g)@)
         && operands(old(g)@, final(g)@, *expr, base as int, out.unwrap() as int),
+    decreases expr, 1int,
 ))]
 pub(crate) fn call_operands(g: &mut Generator<'_>, expr: &Expr, base: usize) -> Result<usize> {
     #[cfg(verus_keep_ghost)]
@@ -395,6 +397,7 @@ pub(crate) fn emit_call(
     requires sane(old(g)@), old(g)@.top <= base <= 255,
     ensures out.is_ok() ==> grows(old(g)@, final(g)@)
         && calls_with(old(g)@, final(g)@, *expr, base as int, 68, count as int, false),
+    decreases expr, 2int,
 ))]
 pub(crate) fn call(g: &mut Generator<'_>, expr: &Expr, base: usize, count: usize) -> Result<()> {
     #[cfg(verus_keep_ghost)]
@@ -415,8 +418,11 @@ pub(crate) fn call(g: &mut Generator<'_>, expr: &Expr, base: usize, count: usize
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires sane(old(g)@), old(g)@.top <= dest <= 255,
     ensures out.is_ok() ==> grows(old(g)@, final(g)@)
-        && exists|m: Gen| grows(old(g)@, m) && #[trigger] computed(old(g)@, m, parts@, dest as int)
-            && appended_word(m, final(g)@, 53, dest as int, parts@.len() as int, 0, false),
+        && (exists|m: Gen| grows(old(g)@, m) && #[trigger] computed(old(g)@, m, parts@, dest as int)
+            && appended_word(m, final(g)@, 53, dest as int, parts@.len() as int, 0, false))
+        && yields(old(g)@.code.len() as int, final(g)@,
+            |x: Ctx, s: Store| concatenate(parts@, old(g)@.scope, x, s), dest as int, dest as int, false),
+    decreases parts@, 0int,
 ))]
 pub(crate) fn concat(g: &mut Generator<'_>, parts: &[Expr], dest: usize) -> Result<()> {
     if parts.len() < 2 {
@@ -437,6 +443,8 @@ pub(crate) fn concat(g: &mut Generator<'_>, parts: &[Expr], dest: usize) -> Resu
     while i < parts.len() {
         #[cfg(verus_keep_ghost)]
         proof_decl! { let ghost before = g@; }
+        #[cfg(verus_keep_ghost)]
+        proof! { assert(decreases_to!(parts@ => parts@[i as int])); }
         expression(g, &parts[i], dest + i)?;
         #[cfg(verus_keep_ghost)]
         proof! {
@@ -452,7 +460,10 @@ pub(crate) fn concat(g: &mut Generator<'_>, parts: &[Expr], dest: usize) -> Resu
     proof! { assert(parts@.take(i as int) =~= parts@); }
     g.emit(Op::Concat, dest, parts.len(), 0)?;
     #[cfg(verus_keep_ghost)]
-    proof! { grown(start, listed, g@); }
+    proof! {
+        grown(start, listed, g@);
+        concat_computed(start, listed, g@, parts@, dest as int);
+    }
     Ok(())
 }
 
@@ -838,6 +849,8 @@ fn assign_places(
         && entered(old(g)@, final(g)@) && housed(old(g)@, final(g)@)
         && final(g)@.exits == old(g)@.exits
         && performs(old(g)@, final(g)@, declaration(names@, exprs@, old(g)@.scope)),
+        out.is_ok() && close.is_some() ==> final(g).inside_closing_scope
+            && close_declaration(old(g)@, final(g)@, names@, exprs@, close.unwrap() as int),
 ))]
 pub(crate) fn local_declaration(
     g: &mut Generator<'_>,
@@ -879,7 +892,11 @@ pub(crate) fn local_declaration(
             return failure("invalid to-be-closed local index");
         }
         g.inside_closing_scope = true;
+        #[cfg(verus_keep_ghost)]
+        proof_decl! { let ghost bound = g@; }
         g.emit(Op::Tbc, base + index, 0, 0)?;
+        #[cfg(verus_keep_ghost)]
+        proof! { declared_close(start,bound,g@,names@,exprs@,index as int); }
     }
     Ok(())
 }
@@ -1152,7 +1169,7 @@ pub(crate) fn scope(g: &mut Generator<'_>, body: &Block) -> Result<()> {
 // such a state satisfies the invariant every operation assumes.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     ensures out@.len() == params@.len(),
-        forall |j: int| 0 <= j < out@.len() ==> #[trigger] out@[j].1 == j,
+        forall |j: int| 0 <= j < out@.len() ==> (#[trigger] out@[j]).1 == j && out@[j].0@ == params@[j]@,
         forall |g: Gen| made(g, out@, params@.len() as int) ==> #[trigger] sane(g),
 ))]
 pub(crate) fn parameter_slots(params: &[String]) -> Vec<(String, usize)> {
@@ -1160,12 +1177,21 @@ pub(crate) fn parameter_slots(params: &[String]) -> Vec<(String, usize)> {
     let mut i = 0;
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant i <= params.len(), locals@.len() == i,
-            forall |j: int| 0 <= j < i ==> #[trigger] locals@[j].1 == j,
+            forall |j: int| 0 <= j < i ==> (#[trigger] locals@[j]).1 == j && locals@[j].0@ == params@[j]@,
         decreases params.len() - i,
     ))]
     while i < params.len() {
         locals.push((params[i].clone(), i));
         i += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert forall |j: int| 0 <= j < locals@.len() implies (#[trigger] locals@[j]).1 == j
+            && locals@[j].0@ == params@[j]@ by {
+            assert(j < i);
+            assert(locals@[j].1 == j);
+            assert(locals@[j].0@ == params@[j]@);
+        }
     }
     locals
 }

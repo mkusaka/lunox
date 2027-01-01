@@ -5,6 +5,11 @@ use super::*;
 mod kernels;
 pub(crate) use kernels::*;
 
+#[path = "threading.rs"]
+mod threading;
+use threading::*;
+pub(crate) use threading::same_jump_exits;
+
 verus! {
 // The endpoint after exactly `steps` ordinary VM JMP transfers.
 spec fn jump_walk(code:Seq<u32>, start:int, steps:nat) -> Option<int>
