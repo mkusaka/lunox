@@ -3599,21 +3599,12 @@ Theorems over every event sequence:
   the error current at its call, or none after a clean exit or a
   self-close.
 
-The runtime shares [the kernels](../src/kernels/transitions.rs) that take
-these steps. The functions `resume`, `reset`, `recover`,
-`closer_returned` and `reset_step` compose them in the runtime's order
-and refine one machine step each. The order of the calls in
-`resume_with_depth`, `resume_traced` and `finish_close` is not proved. The
-run's end goes through `publish`: a yield parks the very frames, so a resume
-gives back the same stack with its protected calls and handlers
-(`yield_and_resume`), and an error leaves them for the reset. A hook callback
-ends through `end_hook` in [hook_count.rs](../src/kernels/hook_count.rs), which
-lets hooks run again after a return or an error. The message handler of a
-synchronous protected call is installed and put back through `exchange`, and
-`exchange_round_trip` shows the slot returns to its value whatever the call
-wrote to it. The remaining events (register, normal close, self-close and
-drop) are inputs of the machine without a refinement, and `any_sequence`
-below covers them on the frame stack only.
+The transition lemmas `resume`, `reset`, `recover`, `closer_returned` and
+`reset_step` compose [production kernels](../src/kernels/transitions.rs)
+and relate selected individual steps to the abstract machine. Register,
+normal close and self-close are also checked over frame traces below;
+the machine's owner-drop event is still abstract. This is not a refinement
+of the VM's complete dispatch, hook and collection behavior.
 The count-only instruction entry model in [hook_count.rs](hook_count.rs)
 composes the production budget debit and hook countdown. With the initial
 exit, host, and interrupt checks successful, a fresh entry at zero budget
@@ -3677,13 +3668,6 @@ each started invocation. The scheduler projection does not derive those
 traces or the thread table from `run_thread`, nor model hooks or GC roots.
 The finite drain is not a termination proof for a running guest.
 
-The theorem is about the order of kernel calls written in the unit. Lua and
-substitution frame pushes and pops, `finish_close`'s loop and the charge of
-a coroutine's close method are copies of straight-line
-runtime code. A close method's own frames are more steps of the same
-sequence. Machine-counter arithmetic must fit; the floor bound follows
-from entry and accounting in the projection, not from a concrete VM refinement.
-
 `parked_api_resume` and `rejoined_failure_reset` compose the production stack
 kernels separately from that state machine. The first uses the direct-yield
 branch of `park_activation`, which returns the original values for
@@ -3701,10 +3685,10 @@ the selected action in the VM dispatch loop remain outside these proofs.
 establish the guard count of each resumed stack. Entry saves the caller's
 optional count and installs the exact number of protected activations,
 including zero when the stack has none. Given arbitrary changes to both
-active counts during dispatch, the two restoration stores restore the
-most recent caller's count first and then the original count. The stores
-project the assignment in `leave_resume`. Guard updates during a dispatch
-are outside this composition.
+active counts during dispatch, the shared `exchange` operation (also used by
+`leave_resume`) restores the most recent caller's count first and then the
+original count. Guard updates during guest dispatch are outside this
+composition.
 
 `scoped` exchanges the synchronous handler (and, for heap library calls,
 its close floor) or the running hook's busy/yieldable flags and puts the saved
@@ -3725,10 +3709,10 @@ flag, or rejects without changing the counters. `accept_then_follow` derives
 the clear flag after a successful return in the frame projection. Fresh
 synchronous entries use `enter_run`, which proves the floor bound for a
 fitting charge, and resume starts at the level assigned by `enter_resume_level`.
-Debug assertions check the bound on concrete reentry. `follow_step` runs
-the decision kernel and then the moves
-of the arm it chose. The chosen route on both sides is shared; the effects
-in `follow_step` and `after_return` are the unit's projection of `run_stack`.
+Debug assertions check the bound on concrete reentry. `follow_step` and
+`after_return` compose the routing kernels with shared frame, depth and
+result operations. The proof supplies the next register or host outcome;
+it does not run `run_stack`.
 
 [closing.rs](closing.rs) covers the loop of `vm.unwind`, which runs
 [close_each](../src/kernels/closing.rs) over its list. Each listed target is
@@ -3773,6 +3757,34 @@ a zero close floor. Exit restores all three saved counters even if
 the guest action changes them. These contracts require the incoming
 aggregate depth to fit in the machine counter and leave handler and
 closer execution to the runtime.
+
+### Closing evidence: suspension, protection and native reentry
+
+| Verified claim | Executable operations it binds |
+| --- | --- |
+| On each admitted frame move, a frame stays on the stack or leaves once. Pending close registrations are disjoint from those visited; a close selects the newest outstanding registration. | `any_sequence` composes `push_frame`, `pop_frame`, `leave_frame`, `follow`, `return_to` and the return-effect kernels, `close_register_in_order`, `push_close_register`, `pop_close_register` and `advance_close`. The proof carries the close index and slot vectors with each frame; it does not rebuild the indices on pop. |
+| The innermost protection catches. The prefix beneath it survives; only the charges of the affected region are repaid, never lowering the depth below its floor. An interrupted close leaves the not-yet-run suffix in order. | `catching_boundary`, `repay_region`, `rebase_pairs`, `recover_frames`, `recover_closer`, `leave_boundary`, `repay_boundary`, `close_each` and `reset_frames`. The standalone two-sided accounting lemma `boundary_catches` still represents a completed close as a truncated prefix; it is not evidence for either close loop. |
+| Yield and failure park the same stack, with its handler frames. A later resume delivers the supplied arguments; reset takes the stopped frames with the saved error except during shutdown. A parked API continuation precedes its peer's frames, and native unwind records rejoin in reverse recording order. | `park_activation`, `rejoin_unwound`, `publish`, `begin_resume`, `begin_close`. |
+| In a finite, explicitly drained child schedule, no active child is listed twice. Entries leave in reverse order and restore the caller and its depth, dispatch, close-floor and yield state. A later start takes the stack that its earlier yield published. | `heap_sequence` uses `drive_children`, `park_child`, `resume_thread_state`, `begin_thread_close`, `store_state`, `enter_dispatch_depth`, `leave_dispatch_depth`, `enter_resume_level`, `rebase_pairs`, `exchange` and `publish`. The frame ledger follows the same stack across starts; the ledger itself is proof state. |
+| Nested resumes restore each saved guard count; nested handler or hook scopes restore the caller's slot despite callback writes. A finalizer cannot overwrite the enclosing handler's saved failure state. | `enter_resume_guards`, `exchange`, `scoped`, `end_hook`, `take_failure` and `restore_failure`. |
+| Visible failure rows restore in reverse capture order, without changing the old prefix; overflow and rendered-only rows reject restoration. A synchronous wrapper removes only its own rows on return or recovery. | `restore_exposed`, `trace_entry`, `traced_at`, `pop_traced_row`, `trim_traced_rows`, `finish_traced_rows`. |
+
+The proofs assume that production adapters satisfy their trait contracts:
+`Cells` reads and writes the same bindings; `Closing` preserves registration
+identity on detach and retains older targets in order; `RecoveryClosing`
+and `ResetClosing` perform only their permitted changes, including a restart
+after self-close; `ChildLoop` dispatches and supplies the kernel its next
+stop or request; `ScopeSlot` and `ScopeCall` exchange the intended slot and
+return the supplied outcome; and `FailedRows` and `HeapRows` publish or remove
+the corresponding debugger rows. The proofs use valid frame, slot, marker
+and thread identities, stable map hashing and equality, and machine counters
+and lengths that fit. Actions, targets and return values are supplied by the
+caller, as are handler and closer results, guest dispatch effects and the
+finite schedule. They do not prove that runtime hooks, register dispatch,
+root marks, the collector, host callbacks or allocation failures produce
+those inputs or satisfy the adapters. No guest termination, fairness,
+shutdown visitation order or whole-VM simulation follows from the finite
+traces. Body pins at those boundaries are maintenance checks, not proofs.
 
 ### Progress
 
@@ -4711,8 +4723,9 @@ protected caller prefix after nested attempts. The retry composition
 places all children of a failed handler above that handler and preserves
 the earlier failure block below it. Mixed traces containing
 a rendered-only position and the emergency stack-overflow route stay
-unchanged. The guard checks the runtime transfer against its model
-excerpt.
+unchanged. The runtime and proof call `restore_exposed` for admission and
+restoration order; materialization, rooting and row publication are adapter
+contracts.
 A failed call to a non-callable value materializes any extra arguments
 and truncates the register row to the actual argument end.
 The proof assumes valid argument bounds and register contents. It does
@@ -4720,9 +4733,10 @@ not execute the close callbacks.
 
 The model also verifies that a finalizer batch starts with
 an empty failure trace, insertion point and overflow site, then restores
-all three for arbitrary callback writes. The guard checks the corresponding
-save and restore blocks. The projection assumes a valid snapshot and
-rooted live slots.
+all three for arbitrary callback writes. The executable `take_failure` and
+`restore_failure` implement the two transfers. The checker still guards their
+placement around the finalizer batch. The projection assumes a valid
+snapshot and rooted live slots.
 It does not prove capture completeness, GC reachability, or the
 availability of every failed activation during overflow.
 

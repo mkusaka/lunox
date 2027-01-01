@@ -118,34 +118,19 @@ fn take_close_target(cell:Slot) -> (out:Value)
     cell
 }
 
-// Frame-life traces observe relative marker order, not absolute register
-// numbers. A full-frame CLOSE uses level zero in either representation.
-fn project_close_stack(slots: &mut Vec<Slot>) -> (out: CloseStack)
-    ensures out.values@ == old(slots)@, out.registers.len() == old(slots).len(),
-        final(slots)@.len() == 0,
-        forall|i: int| 0 <= i < out.registers.len() ==> #[trigger] out.registers@[i] == i,
-{
-    let count = slots.len();
-    let mut registers = Vec::new();
-    while registers.len() < count
-        invariant registers.len() <= count,
-            forall|i: int| 0 <= i < registers.len() ==> #[trigger] registers@[i] == i,
-        decreases count - registers.len(),
-    {
-        registers.push(registers.len());
-    }
-    let mut values = Vec::new();
-    std::mem::swap(&mut values, slots);
-    CloseStack { registers, values }
-}
-
 struct Frame {
-    closers:Vec<Slot>,
+    closers:CloseStack,
     native_dispatch:bool,
     closing:bool,
 }
 
 impl Frame {
+    #[verifier::type_invariant]
+    spec fn close_registers_match_slots(&self) -> bool {
+        &&& self.closers.registers.len() == self.closers.values.len()
+        &&& forall |i:int| 0 <= i < self.closers.registers.len() ==> #[trigger] self.closers.registers@[i] == i
+    }
+
     fn normal_close(&self) -> (out:bool)
         ensures out==self.closing,
     {
@@ -157,13 +142,15 @@ impl Frame {
         ensures
             final(self).native_dispatch==old(self).native_dispatch,
             final(self).closing==old(self).closing,
-            old(self).closers.len()==0 ==> out.is_none() && final(self).closers@==old(self).closers@,
-            old(self).closers.len()>0 ==> out==Some(old(self).closers@.last())
-                && final(self).closers@==old(self).closers@.drop_last(),
+            old(self).closers.values.len()==0 ==> out.is_none() && final(self).closers.values@==old(self).closers.values@,
+            old(self).closers.values.len()>0 ==> out==Some(old(self).closers.values@.last())
+                && final(self).closers.values@==old(self).closers.values@.drop_last(),
     {
-        let mut closers = project_close_stack(&mut self.closers);
+        proof { use_type_invariant(&*self); }
+        let mut closers = CloseStack { registers: Vec::new(), values: Vec::new() };
+        std::mem::swap(&mut self.closers, &mut closers);
         let slot = closers.pop_from(0);
-        self.closers = closers.values;
+        self.closers = closers;
         match slot {
             Some(slot) => Some(live_result(&slot)),
             None => None,
@@ -207,7 +194,7 @@ spec fn tokens(slots:Seq<Slot>) -> Seq<nat> {
 
 spec fn act(a:Activation) -> Act {
     match a {
-        Activation::Lua(f) => Act::Frame(tokens(f.closers@)),
+        Activation::Lua(f) => Act::Frame(tokens(f.closers.values@)),
         Activation::Api(f) => Act::Frame(tokens(f.close@)),
         Activation::Closers(slots, _) => Act::Frame(tokens(slots@)),
         Activation::Protected(_,base) => Act::Protected(base.is_none()),
@@ -242,8 +229,8 @@ spec fn unwound(before:Seq<Activation>,after:Seq<Activation>,out:Unwound) -> boo
             &&& token(value)==act(last)->Frame_0.last()
             &&& after.len()==before.len() && after.drop_last()==before.drop_last()
             &&& match (last,after.last()) {
-                (Activation::Lua(a),Activation::Lua(b)) => a.closers@.len()>0 && value==a.closers@.last()
-                    && b.closers@==a.closers@.drop_last() && b.native_dispatch==a.native_dispatch,
+                (Activation::Lua(a),Activation::Lua(b)) => a.closers.values@.len()>0 && value==a.closers.values@.last()
+                    && b.closers.values@==a.closers.values@.drop_last() && b.native_dispatch==a.native_dispatch,
                 (Activation::Closers(a, _),Activation::Closers(b, _)) => a@.len()>0 && value==a@.last()
                     && b@==a@.drop_last(),
                 _ => false,
@@ -264,7 +251,7 @@ proof fn kept(before:Seq<Activation>,after:Seq<Activation>)
         before.len()>0,after.len()==before.len(),
         forall |i:int| 0<=i<before.len()-1 ==> #[trigger] after[i]==before[i],
         match (before.last(),after.last()) {
-            (Activation::Lua(a),Activation::Lua(b)) => a.closers@.len()==0 && b.closers@==a.closers@,
+            (Activation::Lua(a),Activation::Lua(b)) => a.closers.values@.len()==0 && b.closers.values@==a.closers.values@,
             (Activation::Closers(a, _),Activation::Closers(b, _)) => a@.len()==0 && b@==a@,
             (a,b) => a==b && !(a is Lua) && !(a is Closers),
         },
@@ -278,8 +265,8 @@ proof fn consumed(before:Seq<Activation>,after:Seq<Activation>,value:Value)
         before.len()>0,after.len()==before.len(),
         forall |i:int| 0<=i<before.len()-1 ==> #[trigger] after[i]==before[i],
         match (before.last(),after.last()) {
-            (Activation::Lua(a),Activation::Lua(b)) => a.closers.len()>0
-                && b.closers@==a.closers@.drop_last() && value==a.closers@.last()
+            (Activation::Lua(a),Activation::Lua(b)) => a.closers.values.len()>0
+                && b.closers.values@==a.closers.values@.drop_last() && value==a.closers.values@.last()
                 && b.native_dispatch==a.native_dispatch,
             (Activation::Closers(a, _),Activation::Closers(b, _)) => a.len()>0
                 && b@==a@.drop_last() && value==a@.last(),
@@ -420,9 +407,9 @@ fn nested_resume_guards(
     let outer_guards = enter_resume_guards(active, inner_stack);
     assert(*active == Some(guards(acts(inner_stack@)) as usize));
     *active = inner_after_dispatch;
-    *active = outer_guards;
+    exchange(active, outer_guards);
     assert(*active == outer_after_dispatch);
-    *active = caller_guards;
+    exchange(active, caller_guards);
 }
 
 // The production stack operations used on the yield path preserve the
@@ -709,7 +696,7 @@ ghost struct Log {
 
 spec fn registered(a: Activation) -> Seq<nat> {
     match a {
-        Activation::Lua(f) => tokens(f.closers@),
+        Activation::Lua(f) => tokens(f.closers.values@),
         Activation::Api(f) => tokens(f.close@),
         Activation::Closers(slots, _) => tokens(slots@),
         _ => Seq::empty(),
@@ -1050,8 +1037,8 @@ proof fn take_good(depth: int, floor: int, sync: int, s: Seq<Activation>, t: Seq
         t.drop_last() == s.drop_last(),
         held(t.last(), s.len() - 1) == held(s.last(), s.len() - 1),
         match (s.last(), t.last()) {
-            (Activation::Lua(a), Activation::Lua(b)) => a.closers@.len() > 0
-                && b.closers@ == a.closers@.drop_last(),
+            (Activation::Lua(a), Activation::Lua(b)) => a.closers.values@.len() > 0
+                && b.closers.values@ == a.closers.values@.drop_last(),
             (Activation::Closers(a, _), Activation::Closers(b, _)) => a@.len() > 0 && b@ == a@.drop_last(),
             _ => false,
         },
@@ -1789,7 +1776,7 @@ proof fn level_good(depth: int, new_depth: int, floor: int, sync: int, s: Seq<Ac
     t: Seq<Activation>, g: Log, coroutine: bool, took: nat)
     requires good(depth, floor, sync, s, g, coroutine), s.len() > 0, t.len() == s.len(),
         t.drop_last() == s.drop_last(), s.last() is Lua, t.last() is Lua,
-        t.last()->Lua_0.closers@ == s.last()->Lua_0.closers@,
+        t.last()->Lua_0.closers.values@ == s.last()->Lua_0.closers.values@,
         took <= held(t.last(), s.len() - 1),
         new_depth == depth - g.fresh.last() + took,
         took < held(t.last(), s.len() - 1) ==> new_depth == floor,
@@ -1888,7 +1875,7 @@ fn move_end(stack: &mut Stack, depth: &mut usize, floor: usize, Ghost(sync): Gho
     requires good(*old(depth) as int, floor as int, sync, old(stack)@, g, coroutine),
         old(stack)@.len() > 0,
         match old(stack)@.last() {
-            Activation::Lua(f) => !f.native_dispatch && f.closers@.len() == 0,
+            Activation::Lua(f) => !f.native_dispatch && f.closers.values@.len() == 0,
             Activation::Substitution(f) => !f.charged,
             _ => false,
         },
@@ -1926,7 +1913,7 @@ fn move_leave_with_list(stack: &mut Stack, depth: usize, floor: usize, Ghost(syn
         pop_good(depth as int, floor as int, sync, s, g, coroutine);
     }
     let list = match pop_frame(stack) {
-        Some(Activation::Lua(frame)) => frame.closers,
+        Some(Activation::Lua(frame)) => frame.closers.values,
         Some(Activation::Api(frame)) => frame.close,
         _ => { assert(false); return Ghost(g); },
     };
@@ -1944,7 +1931,7 @@ fn move_push(stack: &mut Stack, frame: Activation, depth: usize, floor: usize, G
     requires good(depth as int, floor as int, sync, old(stack)@, g, coroutine),
         old(stack)@.len() < usize::MAX,
         match frame {
-            Activation::Lua(f) => !f.native_dispatch && f.closers@.len() == 0,
+            Activation::Lua(f) => !f.native_dispatch && f.closers.values@.len() == 0,
             Activation::Substitution(f) => !f.charged,
             Activation::Api(f) => f.close@.len() == 0,
             Activation::Closers(slots, _) => slots@.len() == 0,
@@ -2049,12 +2036,14 @@ fn move_register(stack: &mut Stack, depth: usize, floor: usize, Ghost(sync): Gho
     let slot = Value::Token(*made);
     *made += 1;
     let Some(Activation::Lua(frame)) = stack.last_mut() else { assert(false); return Ghost(g); };
-    let mut closers = project_close_stack(&mut frame.closers);
+    proof { use_type_invariant(&*frame); }
+    let mut closers = CloseStack { registers: Vec::new(), values: Vec::new() };
+    std::mem::swap(&mut frame.closers, &mut closers);
     let reg = closers.registers.len();
     let allowed = close_register_in_order(&closers.registers, reg);
     assert(allowed);
     push_close_register(&mut closers.registers, &mut closers.values, reg, slot);
-    frame.closers = closers.values;
+    frame.closers = closers;
     let ghost h = Log { made: g.made + 1, ..g };
     proof {
         let t = stack@;
@@ -2102,22 +2091,24 @@ fn move_import(stack: &mut Stack, depth: usize, floor: usize, Ghost(sync): Ghost
 fn move_close(stack: &mut Stack, depth: usize, floor: usize, Ghost(sync): Ghost<int>,
     Ghost(g): Ghost<Log>, Ghost(coroutine): Ghost<bool>) -> (out: Ghost<Log>)
     requires good(depth as int, floor as int, sync, old(stack)@, g, coroutine),
-        old(stack)@.len() > 0, old(stack)@.last() is Lua, old(stack)@.last()->Lua_0.closers@.len() > 0,
+        old(stack)@.len() > 0, old(stack)@.last() is Lua, old(stack)@.last()->Lua_0.closers.values@.len() > 0,
     ensures good(depth as int, floor as int, sync, final(stack)@, out@, coroutine),
         out@.ran.len() == g.ran.len() + 1, newest_first(g, out@, pending(final(stack)@)),
         out@.left == g.left, out@.live == g.live,
         final(stack)@.len() == old(stack)@.len(), final(stack)@.drop_last() == old(stack)@.drop_last(),
         final(stack)@.last() is Lua,
         final(stack)@.last()->Lua_0.native_dispatch == old(stack)@.last()->Lua_0.native_dispatch,
-        final(stack)@.last()->Lua_0.closers@ == old(stack)@.last()->Lua_0.closers@.drop_last(),
+        final(stack)@.last()->Lua_0.closers.values@ == old(stack)@.last()->Lua_0.closers.values@.drop_last(),
 {
     let ghost s = stack@;
     let Some(Activation::Lua(frame)) = stack.last_mut() else { return Ghost(g); };
-    let mut closers = project_close_stack(&mut frame.closers);
+    proof { use_type_invariant(&*frame); }
+    let mut closers = CloseStack { registers: Vec::new(), values: Vec::new() };
+    std::mem::swap(&mut frame.closers, &mut closers);
     let mut pending = Some((0, None));
     let action = advance_close(&mut closers, &mut pending);
-    assert(action == CloseAction::Call(s.last()->Lua_0.closers@.last()));
-    frame.closers = closers.values;
+    assert(action == CloseAction::Call(s.last()->Lua_0.closers.values@.last()));
+    frame.closers = closers;
     proof {
         assert(stack@.drop_last() =~= s.drop_last());
         take_good(depth as int, floor as int, sync, s, stack@, g, coroutine);
@@ -2372,7 +2363,7 @@ fn follow_step(stack: &mut Stack, depth: &mut usize, floor: usize, sync: &mut us
         Follow::Enter(action, _) => {
             assert(action is TailCall);
             let ghost called = stack@;
-            let frame = Frame { closers: Vec::new(), native_dispatch: false, closing: false };
+            let frame = Frame { closers: CloseStack { registers: Vec::new(), values: Vec::new() }, native_dispatch: false, closing: false };
             let h = move_push(stack, Activation::Lua(frame), *depth, floor, Ghost(*sync as int), h, Ghost(coroutine));
             assert(stack@.drop_last() == called);
             h
@@ -2381,7 +2372,7 @@ fn follow_step(stack: &mut Stack, depth: &mut usize, floor: usize, sync: &mut us
             let h = move_leave_with_list(stack, *depth, floor, Ghost(*sync as int), h, Ghost(coroutine));
             if matches!(exit, ByteExit::TailCall(..)) {
                 let ghost below = stack@;
-                let frame = Frame { closers: Vec::new(), native_dispatch: false, closing: false };
+                let frame = Frame { closers: CloseStack { registers: Vec::new(), values: Vec::new() }, native_dispatch: false, closing: false };
                 let h = move_push(stack, Activation::Lua(frame), *depth, floor, Ghost(*sync as int), h, Ghost(coroutine));
                 assert(stack@.drop_last() == below);
                 return h;
@@ -2586,7 +2577,7 @@ fn run_moves(moves: &Vec<Move>, run: FrameRun, floor: usize, method: Option<Valu
             },
             Move::Parked(kind) => if coroutine && room_left {
                 let frame = if kind == 0 {
-                    Activation::Lua(Frame { closers: Vec::new(), native_dispatch: true, closing: false })
+                    Activation::Lua(Frame { closers: CloseStack { registers: Vec::new(), values: Vec::new() }, native_dispatch: true, closing: false })
                 } else if kind == 1 {
                     Activation::Pairs(PairsSlots((), true, None))
                 } else if kind == 2 {
@@ -2600,7 +2591,7 @@ fn run_moves(moves: &Vec<Move>, run: FrameRun, floor: usize, method: Option<Valu
                 next = move_parked(&mut stack, &mut depth, floor, Ghost(sync as int), frame, next, Ghost(coroutine));
             },
             Move::Enter => if room_left {
-                let frame = Frame { closers: Vec::new(), native_dispatch: false, closing: false };
+                let frame = Frame { closers: CloseStack { registers: Vec::new(), values: Vec::new() }, native_dispatch: false, closing: false };
                 next = move_push(&mut stack, Activation::Lua(frame), depth, floor, Ghost(sync as int), next, Ghost(coroutine));
             },
             Move::Substitute => if room_left {
@@ -2636,7 +2627,7 @@ fn run_moves(moves: &Vec<Move>, run: FrameRun, floor: usize, method: Option<Valu
                 next = move_leave(&mut stack, &mut depth, floor, Ghost(sync as int), next, Ghost(coroutine));
             },
             Move::End => if len > 0 && match &stack[len - 1] {
-                Activation::Lua(f) => !f.native_dispatch && f.closers.len() == 0,
+                Activation::Lua(f) => !f.native_dispatch && f.closers.values.len() == 0,
                 Activation::Substitution(f) => !f.charged,
                 _ => false,
             } {
@@ -2649,7 +2640,7 @@ fn run_moves(moves: &Vec<Move>, run: FrameRun, floor: usize, method: Option<Valu
             Move::Register => if made < u64::MAX - 1 && len > 0 && matches!(&stack[len - 1], Activation::Lua(_)) {
                 next = move_register(&mut stack, depth, floor, Ghost(sync as int), &mut made, next, Ghost(coroutine));
             },
-            Move::Close => if len > 0 && matches!(&stack[len - 1], Activation::Lua(f) if f.closers.len() > 0) {
+            Move::Close => if len > 0 && matches!(&stack[len - 1], Activation::Lua(f) if f.closers.values.len() > 0) {
                 next = move_close(&mut stack, depth, floor, Ghost(sync as int), next, Ghost(coroutine));
             },
             Move::Raise => if room_left {
@@ -2741,6 +2732,7 @@ struct Waiting {
     caller: usize,
     saved_yield: Option<usize>,
     saved_depth: DispatchDepth,
+    outer: usize,
     floor: usize,
     frames: FrameRun,
 }
@@ -2773,6 +2765,7 @@ spec fn parked_children(s: Seq<Waiting>, states: Map<usize, State>, root: usize,
         &&& states.dom().contains(c.id) && states[c.id] is Active
         &&& c.caller == current_of(s.take(j), root)
         &&& c.saved_yield == yield_of(s.take(j), base_yield, here)
+        &&& c.outer + 1 == c.floor
         &&& c.floor == c.saved_depth.depth + c.saved_depth.pending + 1
         &&& c.floor <= 200
         &&& frames_good(c.frames, c.floor, true)
@@ -2803,6 +2796,7 @@ proof fn parked_at(s: Seq<Waiting>, states: Map<usize, State>, root: usize,
         states.dom().contains(s[j].id), states[s[j].id] is Active,
         s[j].caller == current_of(s.take(j), root),
         s[j].saved_yield == yield_of(s.take(j), base_yield, here),
+        s[j].outer + 1 == s[j].floor,
         s[j].floor == s[j].saved_depth.depth + s[j].saved_depth.pending + 1,
         s[j].floor <= 200,
         frames_good(s[j].frames, s[j].floor, true),
@@ -2828,7 +2822,7 @@ proof fn parked_push(s: Seq<Waiting>, states: Map<usize, State>, root: usize,
     requires parked_children(s, states, root, base, base_yield, here),
         c.id != root, !(states.dom().contains(c.id) && states[c.id] is Active),
         c.caller == current_of(s, root), c.saved_yield == yield_of(s, base_yield, here),
-        c.floor == c.saved_depth.depth + c.saved_depth.pending + 1, c.floor <= 200,
+        c.outer + 1 == c.floor, c.floor == c.saved_depth.depth + c.saved_depth.pending + 1, c.floor <= 200,
         frames_good(c.frames, c.floor, true),
         c.saved_depth.depth >= if s.len() > 0 { s.last().floor as int } else { 0int },
         s.len() == 0 ==> (c.saved_depth.depth, c.saved_depth.pending) == base && c.saved_depth.close_floor == 0,
@@ -2848,6 +2842,7 @@ proof fn parked_push(s: Seq<Waiting>, states: Map<usize, State>, root: usize,
         &&& updated.dom().contains(row.id) && updated[row.id] is Active
         &&& row.caller == current_of(t.take(j), root)
         &&& row.saved_yield == yield_of(t.take(j), base_yield, here)
+        &&& row.outer + 1 == row.floor
         &&& row.floor == row.saved_depth.depth + row.saved_depth.pending + 1
         &&& row.floor <= 200
         &&& frames_good(row.frames, row.floor, true)
@@ -3032,7 +3027,7 @@ impl<'a> ChildLoop<Waiting, (), &'a HeapMove, HeapStop> for HeapTrace<'a> {
                     assert(self.states@ == table.insert(*id, State::Active));
                     let caller = exchange(&mut self.current, *id);
                     let saved_yield = exchange(&mut self.yield_depth, Some(here));
-                    let _outer = enter_resume_level(&mut self.native);
+                    let outer = enter_resume_level(&mut self.native);
                     let error = resume_body_error(true, matches!(action, ByteExit::TailCall(..)), self.native);
                     let saved = self.frame_logs.remove(id);
                     proof {
@@ -3054,7 +3049,7 @@ impl<'a> ChildLoop<Waiting, (), &'a HeapMove, HeapStop> for HeapTrace<'a> {
                         run_moves(moves, initial, self.native, None, 0, true)
                     } else { initial };
                     let waiting = Waiting { id: *id, ticket: Ghost(i as nat), caller,
-                        saved_yield, saved_depth, floor: self.native, frames };
+                        saved_yield, saved_depth, outer, floor: self.native, frames };
                     proof {
                         parked_push(s, table, root, base, base_yield, here, waiting);
                         ticket_push(s, waiting, self.started@, self.left@, i as nat);
@@ -3129,7 +3124,7 @@ impl<'a> ChildLoop<Waiting, (), &'a HeapMove, HeapStop> for HeapTrace<'a> {
             saved_log_at(table, logs, child.id);
         }
         let FrameRun { mut stack, depth, ledger } = child.frames;
-        let outer = child.floor - 1;
+        let outer = child.outer;
         let ghost before = stack@;
         rebase_pairs(&mut stack, &mut self.native, outer);
         let ghost rebased = resumed(ledger.log@);
@@ -3240,7 +3235,7 @@ fn boundary_returns(stack: &mut Stack, depth: &mut usize, floor: usize)
         balanced(*final(depth) as int, floor as int, final(stack)@),
 {
     proof { total_split(stack@); }
-    let Some(Activation::Protected(_, base)) = stack.pop() else { return; };
+    let Some(Activation::Protected(_, base)) = pop_frame(stack) else { return; };
     repay_boundary(depth, floor, stack.len(), base);
 }
 

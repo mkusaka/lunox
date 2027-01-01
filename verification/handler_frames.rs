@@ -8,6 +8,8 @@ use vstd::prelude::*;
 #[path = "../src/kernels/handler_frames.rs"]
 mod kernels;
 pub(crate) use kernels::*;
+#[path = "../src/kernels/operands.rs"]
+mod operands;
 
 verus! {
     const NATIVE_LIMIT: usize = 200;
@@ -35,16 +37,12 @@ verus! {
         ensures *final(trace)==*old(trace), *final(insertion)==*old(insertion),
                 *final(overflow)==*old(overflow),
     {
-        let failed=trace.take();
-        let failed_at=insertion.take();
-        let overflow_site=overflow.take();
+        let saved = take_failure(trace, insertion, overflow);
         assert(*trace==None && *insertion==None && *overflow==None);
         *trace=effects.0;
         *insertion=effects.1;
         *overflow=effects.2;
-        *trace=failed;
-        *insertion=failed_at;
-        *overflow=overflow_site;
+        restore_failure(trace, insertion, overflow, saved);
     }
 
     // Dispatch depth and a Lua target are separate admission conditions.
@@ -86,6 +84,21 @@ verus! {
         Some((leave_library_heap(active, outer, outcome), nested))
     }
 
+    impl FailedRows<Option<Frame>> for Vec<Frame> {
+        type Row = Frame;
+        spec fn failed_row(entry: Option<Frame>) -> Option<Frame> { entry }
+        spec fn rows(&self) -> Seq<Frame> { self@ }
+        fn inspectable(entry: &Option<Frame>) -> bool { entry.is_some() }
+        fn publish_failed(&mut self, entry: Option<Frame>) -> bool {
+            if let Some(frame) = entry {
+                self.push(frame);
+                true
+            } else {
+                false
+            }
+        }
+    }
+
     fn expose(live:&mut Vec<Frame>,trace:&mut Vec<Option<Frame>>,overflow:bool)
         -> (ok:bool)
         requires old(live).len()+old(trace).len()<=usize::MAX,
@@ -94,45 +107,24 @@ verus! {
             ok ==> final(trace).len()==0 && extension(old(live)@,old(trace)@,final(live)@),
             !ok ==> final(trace)@==old(trace)@ && final(live)@==old(live)@,
     {
-        if overflow {return false;}
-        let mut i=0usize;
-        while i<trace.len()
-            invariant
-                !overflow, i<=trace.len(), trace@==old(trace)@, live@==old(live)@,
-                forall |j:int| 0<=j<i ==> #[trigger] trace@[j]!=None,
-            decreases trace.len()-i,
-        {
-            if trace[i].is_none() {
-                assert(!restorable(trace@,overflow));
-                return false;
+        let ok = restore_exposed(live, trace, overflow);
+        proof {
+            if !overflow {
+                if ok {
+                    assert forall |i:int| 0 <= i < old(trace).len()
+                        implies #[trigger] old(trace)@[i] != None by {
+                        assert(<Vec<Frame> as FailedRows<Option<Frame>>>::failed_row(old(trace)@[i]).is_some());
+                    }
+                } else if restorable(old(trace)@, overflow) {
+                    assert forall |i:int| 0 <= i < old(trace).len()
+                        implies #[trigger] <Vec<Frame> as FailedRows<Option<Frame>>>::failed_row(old(trace)@[i]).is_some() by {
+                        assert(old(trace)@[i] != None);
+                    }
+                    assert(false);
+                }
             }
-            i+=1;
         }
-        assert(restorable(old(trace)@,overflow));
-        let base=live.len();
-        let count=trace.len();
-        while trace.len()>0
-            invariant
-                restorable(old(trace)@,overflow),
-                base==old(live).len(), count==old(trace).len(),
-                base+count<=usize::MAX,
-                trace.len()<=count, live.len()+trace.len()==base+count,
-                trace@==old(trace)@.take(trace.len() as int),
-                forall |j:int| 0<=j<live.len() ==> {
-                    let row=#[trigger] live@[j];
-                    if j<base {row==old(live)@[j]}
-                    else {Some(row)==old(trace)@[base+count-1-j]}
-                },
-            decreases trace.len(),
-        {
-            let ghost last=trace.len()-1;
-            assert(trace@[last]==old(trace)@[last]);
-            assert(trace@[last]!=None);
-            let frame=trace.pop().unwrap().unwrap();
-            assert(trace@ =~= old(trace)@.take(last));
-            live.push(frame);
-        }
-        true
+        ok
     }
 
     // The handler that threw remains below all of its children and
@@ -192,12 +184,7 @@ verus! {
                 && end.is_some() == (callee + arity <= usize::MAX)
                 && (end.is_some() ==> end.unwrap() == callee + arity),
     {
-        let start = callee + 1;
-        if arity == 0 {
-            top.take()
-        } else {
-            start.checked_add(arity - 1)
-        }
+        operands::result_end(top, callee + 1, arity)
     }
 
     // Apply the failure branch's materialize_spill and truncate. The
@@ -379,32 +366,6 @@ verus! {
     }
 }
 
-// BEGIN restore_handler_frames
-// pub(in crate::vm) fn restore_handler_frames(&mut self) {
-//     let state = &mut self.debug_state;
-//     let Some(trace) = &mut state.failed else {
-//         return;
-//     };
-//     if state.failed_at.is_some() || trace.iter().any(|entry| entry.activation.is_none()) {
-//         return;
-//     }
-//     // Failed frames arrive innermost first. Materialize shared slots
-//     // before publishing the frame so a handler can edit a binding,
-//     // collect, and inspect the new value again.
-//     while let Some(entry) = trace.pop() {
-//         let Some(mut frame) = entry.activation else {
-//             break;
-//         };
-//         frame.locals.materialize();
-//         frame.locals.root_for_hook(&mut self.roots);
-//         self.roots.value(&frame.function);
-//         state.stack.push(frame.function);
-//         state.sites.push(frame.site);
-//         state.locals.push(frame.locals);
-//     }
-// }
-// END restore_handler_frames
-
 // BEGIN operand_label
 // fn operand_label(&self) -> Option<String> {
 //     let pc = self.pc.checked_sub(1)?;
@@ -480,12 +441,6 @@ verus! {
 //     self.register_error(r, a, err)
 // }
 // END failed_call_uncallable
-
-// BEGIN failed_call_end
-// pub(crate) fn end(&mut self, start: usize, count: usize) -> Result<usize> {
-//     result_end(&mut self.top, start, count).ok_or_else(|| "missing open result list".into())
-// }
-// END failed_call_end
 
 // BEGIN failed_call_register_label
 // pub(crate) fn register_error(&mut self, r: &Frame, reg: usize, err: String) -> String {
@@ -877,28 +832,34 @@ verus! {
     // triple. Hook edits can change that row's contents, so they are
     // deliberately not part of its identity.
     type HookRow = u64;
-    type HookSlot = (usize, HookRow);
+    impl HeapRows for Vec<HookRow> {
+        type Row = HookRow;
+        spec fn rows(&self) -> Seq<HookRow> { self@ }
+        fn pop_heap_row(&mut self) { self.pop(); }
+    }
+
+    // Pair each tracked depth with its row in the debugger suffix.
 
     spec fn hook_slots(
-        slots: Seq<HookSlot>, rows: Seq<HookRow>, caller: Seq<HookRow>,
+        slots: Seq<usize>, rows: Seq<HookRow>, caller: Seq<HookRow>,
     ) -> bool {
         &&& rows.len() == caller.len() + slots.len()
         &&& rows.take(caller.len() as int) == caller
         &&& forall |i:int| 0 <= i < slots.len() ==>
-            #[trigger] slots[i].0 > 0 && rows[caller.len() + i] == slots[i].1
+            #[trigger] slots[i] > 0
         &&& forall |i:int,j:int| 0 <= i < j < slots.len() ==>
-            #[trigger] slots[i].0 < #[trigger] slots[j].0
+            #[trigger] slots[i] < #[trigger] slots[j]
     }
 
-    spec fn hooks_fit_heap(slots: Seq<HookSlot>, heap_depth: int) -> bool {
-        slots.len() == 0 || slots.last().0 < heap_depth
+    spec fn hooks_fit_heap(slots: Seq<usize>, heap_depth: int) -> bool {
+        slots.len() == 0 || slots.last() < heap_depth
     }
 
     // The resumable path publishes its normal debugger row without a
     // synchronous ledger entry. An empty synchronous heap is already
     // represented by the enclosing dispatcher.
     fn trace_heap_slots(
-        slots: &mut Vec<HookSlot>, rows: &mut Vec<HookRow>,
+        slots: &mut Vec<usize>, rows: &mut Vec<HookRow>,
         depth: usize, resumable: bool, row: HookRow, Ghost(caller): Ghost<Seq<HookRow>>,
     ) -> (publish: bool)
         requires
@@ -912,44 +873,25 @@ verus! {
             publish == (resumable || depth > 0),
             ({
                 let synchronous = !resumable && publish;
-                &&& final(slots)@ == if synchronous { old(slots)@.push((depth, row)) } else { old(slots)@ }
+                &&& final(slots)@ == if synchronous { old(slots)@.push(depth) } else { old(slots)@ }
                 &&& final(rows)@ == if synchronous { old(rows)@.push(row) } else { old(rows)@ }
                 &&& (synchronous ==> hooks_fit_heap(final(slots)@, depth + 1))
             }),
     {
-        if resumable {
-            return true;
-        }
-        if depth == 0 {
-            return false;
-        }
         let ghost before = slots@;
-        slots.push((depth, row));
+        let publish = trace_entry(slots, depth, resumable);
+        if resumable || !publish { return publish; }
         rows.push(row);
         proof {
             assert(rows@.take(caller.len() as int) =~= caller);
             assert forall |i:int,j:int| 0 <= i < j < slots@.len() implies
-                #[trigger] slots@[i].0 < #[trigger] slots@[j].0 by {
+                #[trigger] slots@[i] < #[trigger] slots@[j] by {
                 if j == before.len() && i != j - 1 {
-                    assert(before[i].0 < before[j - 1].0);
+                    assert(before[i] < before[j - 1]);
                 }
             }
         }
         true
-    }
-
-    fn pop_heap_slot(
-        slots: &mut Vec<HookSlot>, rows: &mut Vec<HookRow>, Ghost(caller): Ghost<Seq<HookRow>>,
-    )
-        requires hook_slots(old(slots)@, old(rows)@, caller), old(slots)@.len() > 0,
-        ensures
-            hook_slots(final(slots)@, final(rows)@, caller),
-            final(slots)@ == old(slots)@.drop_last(),
-            final(rows)@ == old(rows)@.drop_last(),
-    {
-        slots.pop();
-        rows.pop();
-        assert(rows@.take(caller.len() as int) =~= caller);
     }
 
     // A completed tracked return pops its ownership record even if
@@ -957,7 +899,7 @@ verus! {
     // the recovery loop or the wrapper cleanup. Returning a tail call
     // skips the return hook and supplies ok=true for the pop.
     fn traced_heap_return(
-        slots: &mut Vec<HookSlot>, rows: &mut Vec<HookRow>, depth: usize, ok: bool,
+        slots: &mut Vec<usize>, rows: &mut Vec<HookRow>, depth: usize, ok: bool,
         Ghost(caller): Ghost<Seq<HookRow>>,
     ) -> (matched: bool)
         requires
@@ -965,7 +907,7 @@ verus! {
             hooks_fit_heap(old(slots)@, depth + 1),
         ensures
             hook_slots(final(slots)@, final(rows)@, caller),
-            matched == (old(slots)@.len() > 0 && old(slots)@.last().0 == depth),
+            matched == (old(slots)@.len() > 0 && old(slots)@.last() == depth),
             ok ==> hooks_fit_heap(final(slots)@, depth as int),
             if matched && ok {
                 &&& final(slots)@ == old(slots)@.drop_last()
@@ -975,17 +917,15 @@ verus! {
                 &&& final(rows)@ == old(rows)@
             },
     {
-        let matched = match slots.last() {
-            Some(slot) => slot.0 == depth,
-            None => false,
-        };
+        let matched = traced_at(slots, depth);
         if matched && ok {
             let ghost before = slots@;
-            pop_heap_slot(slots, rows, Ghost(caller));
+            pop_traced_row(slots, rows, true);
             proof {
+                assert(rows@.take(caller.len() as int) =~= caller);
                 if slots@.len() > 0 {
                     assert(slots@.last() == before[before.len() - 2]);
-                    assert(before[before.len() - 2].0 < before.last().0);
+                    assert(before[before.len() - 2] < before.last());
                 }
             }
         }
@@ -996,7 +936,7 @@ verus! {
     // handler, then removes the suffix above the protected activation
     // before running closers. The protected row survives to its return.
     fn recover_heap_slots(
-        slots: &mut Vec<HookSlot>, rows: &mut Vec<HookRow>, index: usize,
+        slots: &mut Vec<usize>, rows: &mut Vec<HookRow>, index: usize,
         Ghost(caller): Ghost<Seq<HookRow>>,
     )
         requires hook_slots(old(slots)@, old(rows)@, caller),
@@ -1006,44 +946,12 @@ verus! {
             final(slots)@ == old(slots)@.take(final(slots)@.len() as int),
             final(rows)@ == old(rows)@.take(final(rows)@.len() as int),
             forall |i:int| 0 <= i < old(slots)@.len() ==>
-                (i < final(slots)@.len()) == (#[trigger] old(slots)@[i].0 <= index),
+                (i < final(slots)@.len()) == (#[trigger] old(slots)@[i] <= index),
     {
-        let ghost before = slots@;
-        let ghost initial_rows = rows@;
-        loop
-            invariant
-                hook_slots(slots@, rows@, caller),
-                before == old(slots)@, initial_rows == old(rows)@,
-                slots@.len() <= before.len(), rows@.len() <= initial_rows.len(),
-                slots@ == before.take(slots@.len() as int),
-                rows@ == initial_rows.take(rows@.len() as int),
-                forall |i:int| slots@.len() <= i < before.len() ==>
-                    #[trigger] before[i].0 > index,
-            decreases slots@.len(),
-        {
-            match slots.last() {
-                Some(slot) if slot.0 > index => {
-                    let ghost depth = slot.0;
-                    assert(before[slots@.len() - 1].0 == depth);
-                    pop_heap_slot(slots, rows, Ghost(caller));
-                    assert(slots@ =~= before.take(slots@.len() as int));
-                    assert(rows@ =~= initial_rows.take(rows@.len() as int));
-                },
-                _ => {
-                    proof {
-                        assert forall |i:int| 0 <= i < slots@.len() implies #[trigger] before[i].0 <= index by {
-                            if i < slots@.len() - 1 {
-                                assert(slots@[i].0 < slots@.last().0);
-                            }
-                        }
-                    }
-                    assert(slots@ == old(slots)@.take(slots@.len() as int));
-                    assert(rows@ == old(rows)@.take(rows@.len() as int));
-                    assert forall |i:int| 0 <= i < old(slots)@.len() implies
-                        (i < slots@.len()) == (#[trigger] old(slots)@[i].0 <= index) by {};
-                    return;
-                },
-            }
+        trim_traced_rows(slots, rows, index);
+        assert(rows@.take(caller.len() as int) =~= caller);
+        if slots.len() != 0 {
+            assert(slots@.last() == old(slots)@[slots.len() - 1]);
         }
     }
 
@@ -1051,33 +959,14 @@ verus! {
     // still owned by this dispatch. A resumable dispatch starts with
     // an empty synchronous ledger and uses its separate restore path.
     fn finish_heap_slots(
-        slots: &mut Vec<HookSlot>, rows: &mut Vec<HookRow>, Ghost(caller): Ghost<Seq<HookRow>>,
+        slots: Vec<usize>, rows: &mut Vec<HookRow>, Ghost(caller): Ghost<Seq<HookRow>>,
     )
-        requires hook_slots(old(slots)@, old(rows)@, caller),
-        ensures final(slots)@.len() == 0, final(rows)@ == caller,
+        requires hook_slots(slots@, old(rows)@, caller),
+        ensures final(rows)@ == caller,
     {
-        while slots.len() > 0
-            invariant hook_slots(slots@, rows@, caller),
-            decreases slots@.len(),
-        {
-            pop_heap_slot(slots, rows, Ghost(caller));
-        }
-        assert(rows@.take(caller.len() as int) =~= rows@);
+        finish_traced_rows(slots, rows);
     }
 }
-
-// BEGIN heap_hook_entry_guard
-// fn trace_heap_entry(&self, stack: &[Activation], traced: &mut Vec<usize>) -> bool {
-//     if self.threads.yield_depth == Some(self.depth + 1) {
-//         return true;
-//     }
-//     if stack.is_empty() {
-//         return false;
-//     }
-//     traced.push(stack.len());
-//     true
-// }
-// END heap_hook_entry_guard
 
 // BEGIN heap_hook_dofile_entry
 // ByteExit::TailCall(Value::Native("dofile"), mut args) => {
@@ -1167,13 +1056,10 @@ verus! {
 //     self.debug_state.drop_guard();
 //     self.native_depth -= 1;
 //     let mut values = vec![Value::Bool(false), error];
-//     let traced_return = traced.last() == Some(&stack.len());
+//     let traced_return = traced_at(traced, stack.len());
 //     if self.threads.yield_depth == Some(self.depth + 1) || traced_return {
 //         self.transfer_hook("return", &mut values)?;
-//         self.debug_state.pop();
-//         if traced_return {
-//             traced.pop();
-//         }
+//         pop_traced_row(traced, &mut self.debug_state, traced_return);
 //     }
 //     action = ByteExit::Return(values);
 //     continue;
@@ -1222,13 +1108,10 @@ verus! {
 //         }
 //         _ => None,
 //     };
-//     let traced_return = traced.last() == Some(&stack.len());
+//     let traced_return = traced_at(traced, stack.len());
 //     if self.threads.yield_depth == Some(self.depth + 1) || traced_return {
 //         self.transfer_hook("return", &mut values)?;
-//         self.debug_state.pop();
-//         if traced_return {
-//             traced.pop();
-//         }
+//         pop_traced_row(traced, &mut self.debug_state, traced_return);
 //     }
 //     action = ByteExit::Return(values);
 //     continue;
@@ -1236,12 +1119,11 @@ verus! {
 // END heap_hook_native_return
 
 // BEGIN heap_hook_lua_return
-// if traced.last() == Some(&stack.len()) {
+// if traced_at(traced, stack.len()) {
 //     if let ByteExit::Return(values) = &mut exit {
 //         self.transfer_hook("return", values)?;
 //     }
-//     self.debug_state.pop();
-//     traced.pop();
+//     pop_traced_row(traced, &mut self.debug_state, true);
 // }
 // frame.close(self, Ok(exit))?
 // END heap_hook_lua_return
@@ -1308,10 +1190,7 @@ verus! {
 // }
 // // Keep the register frames for pending closers, but remove
 // // failed activations from the debugger before entering __close.
-// while traced.last().is_some_and(|slot| *slot > index) {
-//     traced.pop();
-//     self.debug_state.pop();
-// }
+// trim_traced_rows(traced, &mut self.debug_state, index);
 // if let Some(depth) = base {
 //     while self.debug_state.stack.len() > depth {
 //         self.debug_state.pop()

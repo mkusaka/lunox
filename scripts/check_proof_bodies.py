@@ -2961,9 +2961,11 @@ impl HostStrings {
         let original = self.pending_error.take();
         // Finalizer errors are warnings. Keep them out of any enclosing
         // message handler, including its overflow traceback position.
-        let failed = self.debug_state.failed.take();
-        let failed_at = self.debug_state.failed_at.take();
-        let overflow_site = self.debug_state.overflow_site.take();
+        let failures = crate::kernels::handler_frames::take_failure(
+            &mut self.debug_state.failed,
+            &mut self.debug_state.failed_at,
+            &mut self.debug_state.overflow_site,
+        );
         let busy = begin_finalization(&mut self.finalizers.busy, &mut self.debug_state.busy);
         let mark = self.roots.mark();
         self.debug_state.add_guards(1);
@@ -2971,9 +2973,12 @@ impl HostStrings {
         let mut batch = Batch {"""
         restored = """        self.finalizers.busy = false;
         self.pending_error = original;
-        self.debug_state.failed = failed;
-        self.debug_state.failed_at = failed_at;
-        self.debug_state.overflow_site = overflow_site;
+        crate::kernels::handler_frames::restore_failure(
+            &mut self.debug_state.failed,
+            &mut self.debug_state.failed_at,
+            &mut self.debug_state.overflow_site,
+            failures,
+        );
     }"""
         if rust.count(dispatch) != 1 or rust.count(restored) != 1:
             raise ValueError("review deferred finalizer retry, dispatch and handler restoration")
@@ -4348,11 +4353,9 @@ impl Sweeping for Lua {
         self.debug_state.add_guards(protected_count(stack));
         let mut traced = Vec::new();
         let result = self.resume_traced(stack, action, outer, false, &mut traced, false);
-        self.debug_state.guards = guards;"""
+        exchange(&mut self.debug_state.guards, guards);"""
         cleanup = """        if result.is_ok() || !self.unrecoverable() {
-            for _ in traced {
-                self.debug_state.pop();
-            }
+            finish_traced_rows(traced, &mut self.debug_state);
         }
         result"""
         replay = """        let outcome = start.and_then(|()| {
@@ -4488,13 +4491,10 @@ impl Sweeping for Lua {
                         self.debug_state.drop_guard();
                         self.native_depth -= 1;
                         let mut values = vec![Value::Bool(false), error];
-                        let traced_return = traced.last() == Some(&stack.len());
+                        let traced_return = traced_at(traced, stack.len());
                         if self.threads.yield_depth == Some(self.depth + 1) || traced_return {
                             self.transfer_hook("return", &mut values)?;
-                            self.debug_state.pop();
-                            if traced_return {
-                                traced.pop();
-                            }
+                            pop_traced_row(traced, &mut self.debug_state, traced_return);
                         }
                         action = ByteExit::Return(values);
                         continue;
@@ -7477,7 +7477,6 @@ def without_fields(rust):
 def check_handler_frames():
     model = (ROOT / "verification/handler_frames.rs").read_text(encoding="utf8")
     for module, signature in (
-        ("traceback", "pub(in crate::vm) fn restore_handler_frames"),
         ("bytevm", "fn operand_label"),
     ):
         rust = (ROOT / f"src/{module}.rs").read_text(encoding="utf8")
@@ -7500,7 +7499,6 @@ def check_handler_frames():
         ("coroutine", "heap_marker_named_step"),
         ("coroutine", "heap_overflow_diagnostic"),
         ("coroutine", "heap_marker_repay_recovery"),
-        ("coroutine", "heap_hook_entry_guard"),
         ("coroutine", "heap_hook_dofile_entry"),
         ("coroutine", "heap_hook_pairs_entry"),
         ("coroutine", "heap_hook_protected_entry"),
@@ -7534,7 +7532,6 @@ def check_handler_frames():
         ("coroutine", "heap_boundary_failed_thread"),
         ("kernels/dispatch", "failed_callable_arguments"),
         ("bytevm", "failed_call_uncallable"),
-        ("bytevm", "failed_call_end"),
         ("bytevm", "failed_call_register_label"),
         ("diagnostics", "failed_call_operand_error"),
     ):
