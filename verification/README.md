@@ -2822,6 +2822,14 @@ built-in arithmetic method and parses its bytes; unsuccessful coercion
 or a replaced method uses the ordinary ordered reply, not an assumed
 number.
 
+Small comparisons, EQK and register comparisons decode to the same
+primitive comparison as source evaluation. The model uses byte equality
+and lexicographic byte order (the C locale); binary64 order uses the
+existing numeric adapter. NaN is unordered and unequal, signed zeros
+compare equal, and equality consults a handler only for distinct pairs
+of tables or full userdata. An order metamethod sees the normalized
+left/right order. `comparison_examples` witnesses all three word forms.
+
 A fixed-argument call or method call obtains its callee and arguments in
 order, then requests one result. A method looks up the method before
 its arguments and passes the evaluated receiver as the first argument. Both

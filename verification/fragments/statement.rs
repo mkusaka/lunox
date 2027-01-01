@@ -5462,7 +5462,7 @@ pub(crate) closed spec fn counted_parts(a: Gen, v1: Gen, v2: Gen, v3: Gen, p: Ge
 
 // From the start of the body, with n further passes to go.
 #[verifier::spinoff_prover]
-#[verifier::rlimit(40)]
+#[verifier::rlimit(70)]
 proof fn counted_passes(a: Gen, v1: Gen, v2: Gen, v3: Gen, p: Gen, q: Gen, w: Gen, name: String,
                         first: Expr, last: Expr, step: Expr, body: Block, x: Ctx, code: Seq<u32>,
                         c: Snapshot, n: u64, k: i64, o: Outcome, out: Store, to: int)

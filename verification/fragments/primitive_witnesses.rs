@@ -362,6 +362,63 @@ fn boolean_arithmetic(Ghost(x): Ghost<Ctx>)
     }
 }
 
+fn comparison_examples() {
+    let a_bytes=vec![107u8];
+    let b_bytes=vec![122u8];
+    let ghost (sign_a,sign_b)=(a_bytes@,b_bytes@);
+    let l=Layout { strings:vec![b_bytes,a_bytes],descriptors:Vec::new(),bodies:Vec::new(),
+        arity:Vec::new(),budget:Vec::new(),hidden:false,fixed:0,args:Vec::new(),n_token:0,
+        regs:vec![0usize,1usize],up:Vec::new(),constants:Vec::new() };
+    let xn="x".to_string();
+    let yn="y".to_string();
+    let x1=Expr::Var("x".to_string());
+    let x2=Expr::Var("x".to_string());
+    let x3=Expr::Var("x".to_string());
+    let by=Expr::Var("y".to_string());
+    let key=Expr::Bytes(Rc::new(vec![107u8]));
+    let ghost (a,b,c,d,k)=(x1,x2,x3,by,key);
+    let imm=Expr::Binary("<",Box::new(x1),Box::new(Expr::Int(4)),None);
+    let pool=Expr::Binary("==",Box::new(x2),Box::new(key),None);
+    let regs=Expr::Binary("<",Box::new(x3),Box::new(by),None);
+    proof {
+        words(); reveal_strlit("<"); reveal_strlit("=="); reveal_strlit("x"); reveal_strlit("y");
+        let x=Ctx { l,cap:Seq::empty() };
+        let g=Scope { locals:seq![(xn,0usize),(yn,1usize)],vararg:None,fixed:0,flags:0,table_slot:None };
+        let s=Store { locals:seq![Value::Text(1,1),Value::Text(0,1)],outside:Seq::empty(),log:Seq::empty(),id:0 };
+        let t=Store { locals:seq![Value::FloatImmediate(3),Value::Nil],..s };
+        assert("x"@[0]!="y"@[0]);
+        assert(lookup(g.locals,"x"@,2)==Some(0usize)) by { reveal_with_fuel(lookup,3); };
+        assert(lookup(g.locals,"y"@,2)==Some(1usize));
+        assert(variable("x"@,g.locals,x,s)==Some(Ref::Slot(0)) && variable("y"@,g.locals,x,s)==Some(Ref::Slot(1)));
+        assert(variable("x"@,g.locals,x,t)==Some(Ref::Slot(0)));
+        assert(place_of(a,g,x,t)==Some((Ref::Slot(0),t)));
+        assert(place_of(b,g,x,s)==Some((Ref::Slot(0),s)) && place_of(c,g,x,s)==Some((Ref::Slot(0),s)));
+        assert(place_of(d,g,x,s)==Some((Ref::Slot(1),s)));
+        assert(eval(a,g,x,t)==Some((Value::FloatImmediate(3),t)));
+        assert(eval(b,g,x,s)==Some((Value::Text(1,1),s)) && eval(c,g,x,s)==Some((Value::Text(1,1),s)));
+        assert(eval(d,g,x,s)==Some((Value::Text(0,1),s)));
+        let bytes=seq![107u8];
+        assert(l.strings@[1]@ =~= sign_a);
+        assert(l.strings@[0]@ =~= sign_b);
+        assert(l.strings@[0]@ =~= seq![122u8]);
+        assert(l.strings@.last()==l.strings@[1]);
+        assert(l.strings@[1]@ =~= bytes);
+        strings::named_last(&l,bytes);
+        assert(text(l,bytes)==Value::Text(1,1));
+        assert(k->Bytes_0@ =~= bytes);
+        assert(eval(k,g,x,s)==Some((Value::Text(1,1),s)));
+        strings::token_bytes(&l,0); strings::token_bytes(&l,1);
+        comparison::scalar(l,58,Value::FloatImmediate(3),Value::Int(4));
+        comparison::text_example(l,Value::Text(1,1),Value::Text(0,1));
+        assert(combine("<"@,Value::FloatImmediate(3),Expr::Int(4),g,x,t)==Some((Value::Bool(true),t))) by { reveal(combine); };
+        assert(combine("=="@,Value::Text(1,1),k,g,x,s)==Some((Value::Bool(true),s))) by { reveal(combine); };
+        assert(combine("<"@,Value::Text(1,1),d,g,x,s)==Some((Value::Bool(true),s))) by { reveal(combine); };
+        assert(eval(imm,g,x,t)==Some((Value::Bool(true),t)));
+        assert(eval(pool,g,x,s)==Some((Value::Bool(true),s)));
+        assert(eval(regs,g,x,s)==Some((Value::Bool(true),s)));
+    }
+}
+
 fn float_concat()
     requires strings::formatted_float(Value::FloatBits(0x3ff8_0000_0000_0000u64))
         == seq![49u8, 46u8, 53u8], // Native formatting of 1.5.

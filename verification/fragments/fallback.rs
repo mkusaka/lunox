@@ -103,7 +103,7 @@ pub(super) struct Metatables {
 
 spec fn owner(m:&Metatables, v:Value) -> Option<usize> {
     match v {
-        Value::Table(t) => if t<m.objects.len() { m.objects@[t as int] } else { None },
+        Value::Table(t) | Value::Userdata(t) => if t<m.objects.len() { m.objects@[t as int] } else { None },
         Value::Nil => m.nil,
         Value::Bool(_) => m.boolean,
         Value::Int(_) | Value::FloatImmediate(_) | Value::FloatBits(_) => m.number,
@@ -123,7 +123,7 @@ fn method(m:&Metatables, log:&Vec<Entry>, v:Value, key:Value) -> (out:Value)
     ensures out == field(log@,owner(m,v),key),
 {
     let mt=match v {
-        Value::Table(t) => if t<m.objects.len() { m.objects[t] } else { None },
+        Value::Table(t) | Value::Userdata(t) => if t<m.objects.len() { m.objects[t] } else { None },
         Value::Nil => m.nil,
         Value::Bool(_) => m.boolean,
         Value::Text(_,_) => m.string,

@@ -555,19 +555,23 @@ pub(crate) closed spec fn comparison_event(op: Seq<char>) -> Option<u32> {
 // Raw equality of the same table does not invoke __eq. An order request
 // involving a table uses the original operands, including immediate forms.
 pub(crate) closed spec fn comparison_pair(event: u32, a: Value, b: Value) -> bool {
-    if event == 57 { a is Table && b is Table && a != b }
-    else { (event == 58 || event == 59) && (a is Table || b is Table) }
+    if event == 57 { ((a is Table && b is Table) || (a is Userdata && b is Userdata)) && a != b }
+    else { (event == 58 || event == 59) && !(folding::model_number(a) && folding::model_number(b))
+        && !(a is Text && b is Text) }
 }
 
 pub(crate) closed spec fn comparison_effect(x: Ctx, op: Seq<char>, a: Value, b: Value, s: Store) -> Option<(Value, Store)> {
     match comparison_event(op) {
-        Some(event) => if comparison_pair(event, a, b) {
-            let args = if op == ">"@ || op == ">="@ { seq![b, a] } else { seq![a, b] };
-            match request_value(x, Request::Compare(event), args, s) {
-                Some((v, t)) => Some((Value::Bool(live(v) != (op == "~="@)), t)),
-                None => None,
-            }
-        } else { None },
+        Some(event) => {
+            let (left,right)=if op==">"@ || op==">="@ { (b,a) } else { (a,b) };
+            if let Some(v)=comparison::compare(x.l,event,left,right) {
+                Some((Value::Bool(v!=(op=="~="@)),s))
+            } else if comparison_pair(event,left,right) {
+                match request_value(x,Request::Compare(event),seq![left,right],s) {
+                    Some((v,t)) => Some((Value::Bool(live(v)!=(op=="~="@)),t)), None => None,
+                }
+            } else { None }
+        },
         None => None,
     }
 }
@@ -1097,31 +1101,42 @@ proof fn concat_keeps_size(l: Layout, vs: Seq<Value>, h: Heap)
 }
 
 // Decode the event and order from the comparison word, before applying K.
-pub(crate) closed spec fn compare_packet(l: Layout, a: Snapshot, w: u32) -> Option<(Request, Seq<Value>)> {
+closed spec fn comparison_operands(l:Layout,a:Snapshot,w:u32) -> Option<(u32,Value,Value)> {
     let tag = tag(w);
     let n = l.regs.len();
     let v = a.0[a_of(w)];
     if a_of(w) < n <= a.0.len() {
-        let (op, left, right) = if 57 <= tag <= 59 && b_of(w) < n {
-            (tag, v, a.0[b_of(w)])
-        } else if 62 <= tag <= 65 && c_of(w) <= 1 {
-            let n = (b_of(w) - 127) as i64;
-            let i = if c_of(w) == 0 { Value::Int(n) } else { Value::FloatImmediate(n) };
-            if tag <= 63 { ((tag - 4) as u32, v, i) } else { ((tag - 6) as u32, i, v) }
-        } else { (0u32, Value::Nil, Value::Nil) };
-        if comparison_pair(op, left, right) { Some((Request::Compare(op), seq![left, right])) } else { None }
+        if 57<=tag<=59 && b_of(w)<n { Some((tag,v,a.0[b_of(w)])) }
+        else if tag==60 && b_of(w)<l.constants.len() { Some((57u32,v,l.constants@[b_of(w)])) }
+        else if 61<=tag<=65 && c_of(w)<=1 {
+            let n=(b_of(w)-127) as i64;
+            let i=if c_of(w)==0 { Value::Int(n) } else { Value::FloatImmediate(n) };
+            if tag==61 { Some((57u32,v,i)) }
+            else if tag<=63 { Some(((tag-4) as u32,v,i)) }
+            else { Some(((tag-6) as u32,i,v)) }
+        } else { None }
     } else { None }
+}
+
+pub(crate) closed spec fn compare_packet(l:Layout,a:Snapshot,w:u32) -> Option<(Request,Seq<Value>)> {
+    match comparison_operands(l,a,w) {
+        Some((op,left,right)) if comparison_pair(op,left,right) => Some((Request::Compare(op),seq![left,right])),
+        _ => None,
+    }
 }
 
 pub(crate) closed spec fn compare_vote(l: Layout, a: Snapshot, w: u32) -> Option<(bool, Heap)> {
     let regs = a.0.take(l.regs.len() as int);
     let h = heap(l, a);
     if ready(w, regs, l.constants@) { Some((follows(w, regs, l.constants@), h)) } else {
-        match compare_packet(l, a, w) {
-            Some((req, args)) => match ask(req, args, h) {
-                Some((vs, t)) => Some((live(first_result(vs)) == (w & 32768u32 != 0), t)),
-                None => None,
-            },
+        let jump= w & 32768u32 != 0;
+        match comparison_operands(l,a,w) {
+            Some((op,left,right)) => if let Some(v)=comparison::compare(l,op,left,right) { Some((v==jump,h)) }
+            else if comparison_pair(op,left,right) {
+                match ask(Request::Compare(op),seq![left,right],h) {
+                    Some((vs,t)) => Some((live(first_result(vs))==jump,t)), None => None,
+                }
+            } else { None },
             None => None,
         }
     }
@@ -1133,7 +1148,7 @@ pub(crate) closed spec fn comparison_end(code: Seq<u32>, pc: int, jump: bool) ->
 
 pub(crate) closed spec fn compare_answer(l: Layout, a: Snapshot, code: Seq<u32>) -> Option<Snapshot> {
     let w = code[a.3];
-    if 0 <= a.3 && a.3 + 2 < code.len() && tag(code[a.3 + 1]) == 56 && compare_packet(l, a, w).is_some() {
+    if 0 <= a.3 && a.3 + 2 < code.len() && tag(code[a.3 + 1]) == 56 && l.regs.len()<=a.0.len() {
         match compare_vote(l, a, w) {
             Some((take, h)) => {
                 let pc = comparison_end(code, a.3, take);
@@ -3070,24 +3085,45 @@ proof fn materialize(t: Gen, b: Gen, x: Ctx, code: Seq<u32>, d: Snapshot, dest: 
     f
 }
 
-proof fn compare_request_vote(x: Ctx, d: Snapshot, w: u32, op: Seq<char>, l: Value, r: Value, jump: bool,
-                              s: Store, out: (Value, Store), args: Seq<Value>)
+proof fn decoded_vote(x:Ctx,d:Snapshot,w:u32,op:Seq<char>,l:Value,r:Value,jump:bool,s:Store,out:(Value,Store))
     requires
-        known(op), operate(op, l, r).is_none(), binary_effect(x, op, l, r, s) == Some(out),
-        args == (if op == ">"@ || op == ">="@ { seq![r, l] } else { seq![l, r] }),
-        compare_packet(x.l, d, w) == Some((Request::Compare(comparison_event(op).unwrap()), args)),
-        (w & (1u32 << 15) != 0) == ((op == "~="@) != jump),
-        heap(x.l, d) == (Heap { outside: s.outside, log: s.log, id: s.id }),
+        known(op), binary_effect(x,op,l,r,s)==Some(out), heap(x.l,d)==store_heap(s),
+        x.l.regs.len()<=d.0.len(),
+        comparison_operands(x.l,d,w)==Some((comparison_event(op).unwrap(),
+            if op==">"@ || op==">="@ { r } else { l }, if op==">"@ || op==">="@ { l } else { r })),
+        (w & 32768u32 != 0)==((op=="~="@)!=jump),
     ensures
-        compare_vote(x.l, d, w) == Some((live(out.0) == jump,
-            Heap { outside: out.1.outside, log: out.1.log, id: out.1.id })),
+        out.0 is Bool, out.1.locals==s.locals, out.1.outside.len()==s.outside.len(),
+        compare_vote(x.l,d,w)==Some((live(out.0)==jump,store_heap(out.1))),
 {
     words();
-    assert(!ready(w, d.0.take(x.l.regs.len() as int), x.l.constants@));
-    let req = Request::Compare(comparison_event(op).unwrap());
-    let (vs, h) = ask(req, args, heap(x.l, d)).unwrap();
-    assert(1u32 << 15 == 32768u32) by(bit_vector);
-    assert((live(first_result(vs)) == (w & 32768u32 != 0)) == (live(out.0) == jump));
+    let (e,a,b)=comparison_operands(x.l,d,w).unwrap();
+    if l is Int && r is Int {
+        comparison::scalar(x.l,e,a,b);
+        assert(comparison::compare(x.l,e,a,b)==Some(live(out.0)!=(op=="~="@)));
+    }
+    assert(binary_effect(x,op,l,r,s)==comparison_effect(x,op,l,r,s));
+    let regs=d.0.take(x.l.regs.len() as int);
+    if ready(w,regs,x.l.constants@) {
+        assert(regs[a_of(w)]==d.0[a_of(w)]);
+        if 57<=tag(w)<=59 { assert(regs[b_of(w)]==d.0[b_of(w)]); }
+        comparison::scalar(x.l,e,a,b);
+        assert(comparison::compare(x.l,e,a,b)==Some(crate::compare(w,regs,x.l.constants@)));
+    }
+    assert(1u32<<15==32768u32) by(bit_vector);
+    let k=w & 32768u32 != 0;
+    if let Some(v)=comparison::compare(x.l,e,a,b) {
+        assert(out==(Value::Bool(v!=(op=="~="@)),s));
+        assert(compare_vote(x.l,d,w)==Some((v==k,store_heap(s))));
+    } else {
+        let args=seq![a,b];
+        assert(comparison_pair(e,a,b));
+        let req=Request::Compare(e);
+        let (vs,h)=ask(req,args,heap(x.l,d)).unwrap();
+        assert(request_value(x,req,args,s)==Some((first_result(vs),out.1)));
+        assert(out.0==Value::Bool(live(first_result(vs))!=(op=="~="@)));
+        assert(compare_vote(x.l,d,w)==Some((live(first_result(vs))==k,h)));
+    }
 }
 
 proof fn register_vote(x: Ctx, d: Snapshot, w: u32, op: Seq<char>, l: int, r: int, jump: bool, s: Store, out: (Value, Store))
@@ -3103,14 +3139,8 @@ proof fn register_vote(x: Ctx, d: Snapshot, w: u32, op: Seq<char>, l: int, r: in
 {
     words();
     branch::relation_word_fields(op, l as u8, r as u8, jump);
-    let regs = d.0.take(x.l.regs.len() as int);
-    assert(regs[l] == d.0[l] && regs[r] == d.0[r]);
-    if regs[l] is Int && regs[r] is Int {
-        assert(follows(w, regs, x.l.constants@) == (branch::holds(op, regs[l]->Int_0, regs[r]->Int_0) == jump));
-    } else {
-        let args = if op == ">"@ || op == ">="@ { seq![d.0[r], d.0[l]] } else { seq![d.0[l], d.0[r]] };
-        compare_request_vote(x, d, w, op, d.0[l], d.0[r], jump, s, out, args);
-    }
+    assert(1u32<<15==32768u32) by(bit_vector);
+    decoded_vote(x,d,w,op,d.0[l],d.0[r],jump,s,out);
 }
 
 proof fn relation_operated(a: Gen, t: Gen, b: Gen, op: Seq<char>, dest: int, l: int, r: int, w: u32)
@@ -3726,7 +3756,7 @@ pub(crate) closed spec fn compared_with(op: Seq<char>, k: Value) -> ValueAction 
 }
 
 proof fn reorder_literal_comparison(source: Seq<char>, op: Seq<char>, swap: bool, v: Value, k: Value, x: Ctx, s: Store)
-    requires reorders(source, op, swap), !(k is Table),
+    requires reorders(source, op, swap), !(k is Table || k is Userdata),
     ensures binary_effect(x, op, v, k, s) == if swap { binary_effect(x, source, k, v, s) }
         else { binary_effect(x, source, v, k, s) },
 {
@@ -3734,6 +3764,7 @@ proof fn reorder_literal_comparison(source: Seq<char>, op: Seq<char>, swap: bool
     assert(branch::holds(op, 0, 0) == branch::holds(source, 0, 0));
     assert(branch::holds(op, 0, 1) == if swap { branch::holds(source, 1, 0) } else { branch::holds(source, 0, 1) });
     assert(branch::holds(op, 1, 0) == if swap { branch::holds(source, 0, 1) } else { branch::holds(source, 1, 0) });
+    if comparison_event(source)==Some(57) && swap { comparison::symmetric(x.l,v,k); }
     if v is Int && k is Int {
         let i = k->Int_0;
         assert(branch::holds(op, v->Int_0, i) == if swap { branch::holds(source, i, v->Int_0) }
@@ -3762,76 +3793,37 @@ proof fn ordered_meaning(e: Expr, g: Scope, op: Seq<char>, var: Expr, literal: E
     }
 }
 
-proof fn no_test(start: int, g: Gen, m: M, lo: int, jump: bool)
-    requires forall |x: Ctx, s: Store| (#[trigger] m(x, s)).is_none(),
-    ensures tests(start, g, m, lo, jump),
-{
+spec fn against_encoded(w:u32,g:Gen,op:Seq<char>,a:int,k:Constant,jump:bool) -> bool {
+    &&& a_of(w)==a && (w & 32768u32 != 0)==((op=="~="@)!=jump)
+    &&& if tag(w)==60 {
+        comparison_event(op)==Some(57) && 0<=b_of(w)<g.constants.len() && same_constant(g.constants[b_of(w)],k)
+    } else {
+        tag(w)==branch::small_tag(op) && match k {
+            Constant::Int(i) => c_of(w)==0 && b_of(w)-127==i,
+            Constant::Float(f) => c_of(w)==1 && float_result(f.to_bits_spec())==Value::FloatImmediate((b_of(w)-127) as i64),
+            _ => false,
+        }
+    }
 }
 
-// The word compares register a with an integer that it holds or names.
-pub(crate) closed spec fn against_literal(w: u32, g: Gen, op: Seq<char>, a: int, i: i64, jump: bool) -> bool {
-    &&& a_of(w) == a && (w & (1u32 << 15) != 0) == ((op == "~="@) != jump)
-    &&& if tag(w) == 60 {
-        (op == "=="@ || op == "~="@) && 0 <= b_of(w) < g.constants.len()
-            && g.constants[b_of(w)] == Constant::Int(i)
-    } else { tag(w) == branch::small_tag(op) && b_of(w) - 127 == i && c_of(w) == 0 }
-}
-
-spec fn against_float(w:u32,op:Seq<char>,a:int,k:Constant,jump:bool) -> bool {
-    comparison_event(op)==Some(57) || (a_of(w)==a && tag(w)==branch::small_tag(op) && c_of(w)==1
-        && float_result(k->Float_0.to_bits_spec())==Value::FloatImmediate((b_of(w)-127) as i64)
-        && (w & (1u32 << 15) != 0)==((op == "~="@) != jump))
-}
-
-proof fn float_vote(x:Ctx,d:Snapshot,w:u32,op:Seq<char>,r:int,k:Constant,jump:bool,s:Store,o:(Value,Store))
-    requires known(op), k is Float, against_float(w,op,r,k,jump), 0<=r<x.l.regs.len()<=d.0.len(),
-        heap(x.l,d)==store_heap(s), compared_with(op,constant_value(k,x.l))(x,d.0[r],s)==Some(o),
-    ensures o.0 is Bool, compare_vote(x.l,d,w)==Some((live(o.0)==jump,store_heap(o.1))),
+proof fn literal_vote(x:Ctx,d:Snapshot,w:u32,g:Gen,op:Seq<char>,r:int,k:Constant,jump:bool,s:Store,out:(Value,Store))
+    requires known(op), against_encoded(w,g,op,r,k,jump), serves(x,g), 0<=r<x.l.regs.len()<=d.0.len(),
+        heap(x.l,d)==store_heap(s), compared_with(op,constant_value(k,x.l))(x,d.0[r],s)==Some(out),
+    ensures out.0 is Bool, compare_vote(x.l,d,w)==Some((live(out.0)==jump,store_heap(out.1))),
 {
     words();
-    let v=d.0[r];
-    let f=constant_value(k,x.l);
-    assert(v is Table && comparison_event(op)!=Some(57));
-    branch::small_tags(op);
-    let args=if op==">"@ || op==">="@ { seq![f,v] } else { seq![v,f] };
-    compare_request_vote(x,d,w,op,v,f,jump,s,o,args);
-}
-
-proof fn literal_vote(x: Ctx, d: Snapshot, w: u32, g: Gen, op: Seq<char>, r: int, i: i64, jump: bool, s: Store, out: (Value, Store))
-    requires
-        known(op), against_literal(w, g, op, r, i, jump), serves(x, g), 0 <= r < x.l.regs.len() <= d.0.len(),
-        heap(x.l, d) == (Heap { outside: s.outside, log: s.log, id: s.id }),
-        compared_with(op, Value::Int(i))(x, d.0[r], s) == Some(out),
-    ensures
-        out.0 is Bool,
-        compare_vote(x.l, d, w) == Some((live(out.0) == jump,
-            Heap { outside: out.1.outside, log: out.1.log, id: out.1.id })),
-{
-    words();
-    let v = d.0[r];
-    let regs = d.0.take(x.l.regs.len() as int);
-    assert(regs[r] == v);
-    if tag(w) == 60 {
-        assert(x.l.constants@[b_of(w)] == Value::Int(i));
-    } else {
-        branch::small_word_compares(op, w, i, jump);
-        branch::small_tags(op);
-    }
-    if v is Int {
-        assert(follows(w, regs, x.l.constants@) == (branch::holds(op, v->Int_0, i) == jump));
-    } else {
-        let args = if op == ">"@ || op == ">="@ { seq![Value::Int(i), v] } else { seq![v, Value::Int(i)] };
-        compare_request_vote(x, d, w, op, v, Value::Int(i), jump, s, out, args);
-    }
+    if tag(w)==60 {
+        assert(x.l.constants@[b_of(w)]==constant_value(g.constants[b_of(w)],x.l));
+        assert(constant_value(g.constants[b_of(w)],x.l)==constant_value(k,x.l));
+    } else { branch::small_tags(op); }
+    decoded_vote(x,d,w,op,d.0[r],constant_value(k,x.l),jump,s,out);
 }
 
 proof fn literal_test(a: Gen, read: Gen, b: Gen, e: Expr, op: Seq<char>, var: Expr, literal: Expr, swap: bool, k: Constant,
                       reg: int, scratch: int, jump: bool, w: u32)
     requires
         swapped(e, var, literal, swap), reorders(e->Binary_0@, op, swap), stands_constant(literal, k), var is Var,
-        grows(a, read), pushed(read, b, w), k is Int ==> against_literal(w, read, op, reg, k->Int_0, jump),
-        k is Float ==> against_float(w,op,reg,k,jump),
-        k is Int || k is Float || comparison_event(op) == Some(57),
+        grows(a, read), pushed(read, b, w), against_encoded(w,read,op,reg,k,jump),
         yields(a.code.len() as int, read, meaning(var, a.scope), reg, scratch, false)
             || yields(a.code.len() as int, read, meaning(var, a.scope), reg, 255, false),
     ensures grows(a, b), tests(a.code.len() as int, b, meaning(e, a.scope), scratch, jump),
@@ -3842,35 +3834,18 @@ proof fn literal_test(a: Gen, read: Gen, b: Gen, e: Expr, op: Seq<char>, var: Ex
     ordered_meaning(e, a.scope, op, var, literal, swap, k);
     words();
     if yields(start, read, mv, reg, 255, false) { relax(start, read, mv, reg, 255, false, scratch); }
-    if k is Int || k is Float {
-        assert forall |x: Ctx, code: Seq<u32>, c: Snapshot| #[trigger] starts(start, b, x, code, c)
-            && m(x, store(b, x, c)).is_some() implies
-            exists |d: Snapshot| #[trigger] decides(b, x, code, c, m(x, store(b, x, c)).unwrap(), d, scratch, jump) by {
-            earlier(start, read, b, x, code, c);
-            let out = mv(x, store(b, x, c)).unwrap();
-            let fixed=constant_value(k,x.l);
-            assert(m(x, store(b, x, c)) == acted(mv, compared_with(op, fixed))(x, store(b, x, c)));
-            let d = run(start, read, mv, reg, scratch, false, x, code, c);
-            assert(b.code.last() == w);
-            let result=m(x,store(b,x,c)).unwrap();
-            if k is Int { literal_vote(x,d,w,read,op,reg,k->Int_0,jump,out.1,result); }
-            else { float_vote(x,d,w,op,reg,k,jump,out.1,result); }
-            assert(decides(b, x, code, c, m(x, store(b, x, c)).unwrap(), d, scratch, jump));
-        }
-    } else {
-        assert forall |x: Ctx, s: Store| (#[trigger] m(x, s)).is_none() by {
-            if m(x, s).is_some() {
-                let (v, t) = eval(*e->Binary_1, a.scope, x, s).unwrap();
-                assert(eval(e, a.scope, x, s) == combine(e->Binary_0@, v, *e->Binary_2, a.scope, x, t));
-                assert(eval(*e->Binary_2, a.scope, x, t).is_some());
-                assert(eval(literal, a.scope, x, if swap { s } else { t }).is_some());
-                assert(!(k is Float));
-                let fixed = constant_value(k, x.l);
-                assert(!(fixed is Int || fixed is Table));
-                assert(acted(mv, compared_with(op, fixed))(x, s).is_none());
-            }
-        }
-        no_test(start, b, m, scratch, jump);
+    assert forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] starts(start,b,x,code,c)
+        && m(x,store(b,x,c)).is_some() implies
+        exists |d:Snapshot| #[trigger] decides(b,x,code,c,m(x,store(b,x,c)).unwrap(),d,scratch,jump) by {
+        earlier(start,read,b,x,code,c);
+        let out=mv(x,store(b,x,c)).unwrap();
+        let fixed=constant_value(k,x.l);
+        assert(m(x,store(b,x,c))==acted(mv,compared_with(op,fixed))(x,store(b,x,c)));
+        let d=run(start,read,mv,reg,scratch,false,x,code,c);
+        assert(b.code.last()==w);
+        let result=m(x,store(b,x,c)).unwrap();
+        literal_vote(x,d,w,read,op,reg,k,jump,out.1,result);
+        assert(decides(b,x,code,c,m(x,store(b,x,c)).unwrap(),d,scratch,jump));
     }
 }
 
@@ -4757,11 +4732,7 @@ proof fn comparison(a: Gen, ready: Gen, read: Gen, b: Gen, e: Expr, op: Seq<char
             Some(r) => r == reg && (carried ==> read == ready),
             None => carried && reg == scratch && emits(a, read, var, scratch, scratch, false),
         },
-        if carried {
-            &&& k is Int || k is Float || comparison_event(op) == Some(57)
-            &&& k is Int ==> against_literal(w, read, op, reg, k->Int_0, jump)
-            &&& k is Float ==> against_float(w,op,reg,k,jump)
-        } else {
+        if carried { against_encoded(w,read,op,reg,k,jump) } else {
             emits(ready, read, literal, scratch, scratch, false)
                 && w == branch::relation_word(op, reg as u8, scratch as u8, jump)
         },
@@ -4923,3 +4894,5 @@ mod primitive_witnesses;
 
 #[path = "source_arithmetic.rs"]
 mod source_arithmetic;
+#[path = "comparison.rs"]
+mod comparison;
