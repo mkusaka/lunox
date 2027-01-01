@@ -92,6 +92,16 @@ impl Reserving for Lua {
         self.finalizers.busy
     }
 
+    #[inline]
+    fn batch_left(&self) -> usize {
+        self.finalizers.unrun
+    }
+
+    #[inline]
+    fn publish(&mut self, left: usize) {
+        self.finalizers.unrun = left;
+    }
+
     fn reserve_frames(&mut self) -> bool {
         self.test_heap.is_none() || self.reserve_finalizer().is_ok()
     }

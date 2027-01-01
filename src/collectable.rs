@@ -77,6 +77,9 @@ pub(crate) trait Staged {
 /// The VM as it accepts or refuses a finalizer batch.
 pub(crate) trait Reserving {
     fn running(&self) -> bool;
+    /// Finalizers of a running batch that have not started.
+    fn batch_left(&self) -> usize;
+    fn publish(&mut self, left: usize);
     fn reserve_frames(&mut self) -> bool;
     fn reserve_host(&mut self) -> bool;
     fn defer(&mut self, pending: Vec<usize>);

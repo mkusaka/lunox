@@ -14,12 +14,18 @@ mod edges;
 mod queue;
 #[path = "../src/kernels/reachability.rs"]
 mod kernels;
+#[path = "../src/kernels/refusal.rs"]
+mod refusal;
+#[path = "fragments/refusal_traits.rs"]
+mod refusal_traits;
 #[path = "../src/kernels/finalization.rs"]
 mod finalization;
 pub(crate) use edges::*;
 pub(crate) use queue::*;
 use finalization::pend_finalizer;
 use kernels::*;
+use refusal::offer;
+use refusal_traits::*;
 
 #[path = "fragments/gc_graph.rs"]
 mod gc_graph;
@@ -2082,29 +2088,70 @@ spec fn ids(regs:Seq<Registration>) -> Seq<usize> {
     regs.map_values(|r:Registration| r.0)
 }
 
-// offer, called with the deferred lane already moved into pending. A batch
-// that runs excludes an older one: offer refuses while one runs, so
-// a.batch is empty (the caller's finalizers.busy).
-proof fn offered_is_offer(a:System,b:System,pending:Seq<usize>,out:Option<Seq<usize>>,
-                          deferred_after:Seq<usize>)
+// offer, called with the deferred lane already moved into pending. Its
+// refusal of an unstarted batch and the count it publishes are read from the
+// kernel, so a.batch is empty and the batch handed out is the deferred lane.
+fn offer_step<R:Reserving>(vm:&mut R,pending:Vec<usize>,Ghost(a):Ghost<System>)
+    -> (out:Option<Vec<usize>>)
     requires
-        pending==ids(a.deferred),
-        match out {
-            Some(batch) => batch==pending && deferred_after.len()==0,
-            None => deferred_after==pending,
-        },
-        out is Some ==> {
-            &&& a.batch.len()==0
-            &&& b.batch==a.deferred
-            &&& ids(b.deferred)==deferred_after
-        },
-        out is None ==> b==a,
-        b.registered==a.registered, b.called==a.called, b.next==a.next,
-        shrinks(a.heap,b.heap), b.old_set==a.old_set, same_slots(a,b),
+        old(vm).deferred().len()==0, old(vm).unrun()==a.batch.len(), pending@==ids(a.deferred),
     ensures
-        out is Some ==> transition(a,b,Transition::Offer),
-        out is None ==> ids(b.deferred)==deferred_after,
+        final(vm).registered()==old(vm).registered(),
+        match out {
+            Some(batch) => {
+                let b=System { batch:a.deferred, deferred:Seq::empty(), ..a };
+                &&& transition(a,b,Transition::Offer)
+                &&& batch@==ids(b.batch) && final(vm).unrun()==b.batch.len()
+                &&& final(vm).deferred()==ids(b.deferred)
+            }
+            None => final(vm).deferred()==ids(a.deferred) && final(vm).unrun()==a.batch.len(),
+        },
 {
+    let out=offer(vm,pending);
+    proof! {
+        assert(ids(Seq::<Registration>::empty()) =~= Seq::<usize>::empty());
+        assert(vm.deferred().len()==0 ==> vm.deferred() =~= Seq::<usize>::empty());
+    }
+    out
+}
+
+// sweep_slice from a's lists. h is the heap after the release.
+fn sweep_step<H:Sweeping>(heap:&mut H,budget:usize,charge:bool,Ghost(a):Ghost<System>,
+                          Ghost(h):Ghost<Heap<Object>>)
+    requires
+        a.work==old(heap).waiting(), a.free_tables==old(heap).free_tables(),
+        a.free_functions==old(heap).free_functions(),
+        shrinks(a.heap,h), h.roots==a.heap.roots,
+    ensures transition(a,System { work:final(heap).waiting(), free_tables:final(heap).free_tables(),
+        free_functions:final(heap).free_functions(), heap:h, ..a },
+        Transition::Sweep { left:final(heap).waiting().len() as int }),
+{
+    sweep_slice(heap,budget,charge);
+    proof! {
+        swept_is_sweep(&*old(heap),&*heap,a,System { work:heap.waiting(),
+            free_tables:heap.free_tables(), free_functions:heap.free_functions(), heap:h, ..a });
+    }
+}
+
+// run_batch hands batch_is_calls its outcome. added is what the marks inside
+// the handlers deferred, so only then is a.deferred known.
+fn run_step<F:Finalizing>(vm:&mut F,pending:Vec<usize>,Ghost(a):Ghost<System>) -> (rest:Vec<usize>)
+    requires pending@==ids(a.batch), old(vm).calls()==ids(a.called), safe(a),
+    ensures
+        final(vm).unrun()==0,
+        exists |n:int,added:Seq<usize>|
+            #[trigger] batch_ran(old(vm),final(vm),pending@,rest@,n,added),
+{
+    let ghost all=pending@;
+    let rest=run_batch(vm,pending);
+    proof! {
+        let (n,added)=choose |n:int,added:Seq<usize>|
+            #[trigger] batch_ran(&*old(vm),&*vm,all,rest@,n,added);
+        if added+old(vm).waiting()==ids(a.deferred) {
+            batch_is_calls(&*old(vm),&*vm,all,rest@,n,added,a);
+        }
+    }
+    rest
 }
 
 // a after j finalizers of its batch were begun.
