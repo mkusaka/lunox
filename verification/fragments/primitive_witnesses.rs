@@ -51,6 +51,81 @@ fn boolean_raw_key(Ghost(x): Ghost<Ctx>) {
     }
 }
 
+fn integral_float_key(Ghost(x): Ghost<Ctx>) {
+    let table_name = "t".to_string();
+    let key_name = "k".to_string();
+    let left = Expr::Var("t".to_string());
+    let right = Expr::Var("k".to_string());
+    let ghost a = left;
+    let ghost b = right;
+    let index = Expr::Index(Box::new(left), Box::new(right));
+    let ghost g = Scope { locals: seq![(table_name, 0usize), (key_name, 1usize)],
+        vararg: None, fixed: 0, flags: 0, table_slot: None };
+    let ghost float = Value::FloatBits(0x40f0_0010_0000_0000u64); // 65537.0
+    let ghost written = Address { table: 1, key: Value::Int(65537) };
+    let ghost at = Address { table: 1, key: float };
+    let ghost entry = Entry::Write { at: written, value: Value::Int(7) };
+    let ghost s = Store { locals: seq![Value::Table(1), float], outside: Seq::empty(),
+        log: seq![entry], id: 2 };
+    proof {
+        reveal_strlit("t");
+        reveal_strlit("k");
+        assert(lookup(g.locals, "t"@, 2) == Some(0usize)) by { reveal_with_fuel(lookup, 3); };
+        assert(variable("t"@, g.locals, x, s) == Some(Ref::Slot(0)));
+        assert(variable("k"@, g.locals, x, s) == Some(Ref::Slot(1)));
+        assert(place_of(a, g, x, s) == Some((Ref::Slot(0), s)));
+        assert(place_of(b, g, x, s) == Some((Ref::Slot(1), s)));
+        assert(eval(a, g, x, s) == Some((Value::Table(1), s)));
+        assert(eval(b, g, x, s) == Some((float, s)));
+        assert(bind::table_key(Value::FloatBits(0x40f0_0010_0000_0000u64)) == Some(Value::Int(65537))) by (compute_only);
+        assert(bind::table_key(Value::FloatBits(1u64 << 63)) == Some(Value::Int(0))) by (compute_only);
+        assert(bind::table_key(Value::FloatBits(0x7ff8_0000_0000_0000u64)).is_none()) by (compute_only);
+        assert(bind::table_key(Value::Nil).is_none()) by (compute_only);
+        assert(field(Value::Table(1), float) == Some(Ref::Field(at)));
+        assert(!hidden(a, g) && !pending(a, b, g, x));
+        assert(place_of(index, g, x, s) == Some((Ref::Field(at), s))) by { reveal(place_of); };
+        assert(raw(s.log, at) == Value::Int(7)) by {
+            bind::last_write(Seq::empty(), entry, at);
+            assert(Seq::<Entry>::empty().push(entry) =~= s.log);
+        }
+        assert(!needs_field(Request::Index, at, store_heap(s)));
+        assert(read_ref(x, Ref::Field(at), s) == Some((Value::Int(7), s)));
+        assert(eval(index, g, x, s) == Some((Value::Int(7), s)));
+    }
+}
+
+fn hidden_vararg_float_key() {
+    let mut args = vec![Value::Nil; 65536usize];
+    args.push(Value::Int(7));
+    let l = Layout { strings: Vec::new(), descriptors: Vec::new(), bodies: Vec::new(),
+        arity: Vec::new(), budget: Vec::new(), hidden: true, fixed: 0, args, n_token: 0,
+        regs: vec![0usize, 1usize], up: Vec::new(), constants: Vec::new() };
+    let vararg = "args".to_string();
+    let name = "k".to_string();
+    let left = Expr::Var("args".to_string());
+    let right = Expr::Var("k".to_string());
+    let ghost a = left;
+    let ghost b = right;
+    let index = Expr::Index(Box::new(left), Box::new(right));
+    let ghost x = Ctx { l, cap: Seq::empty(), native_numbers: false };
+    let ghost g = Scope { locals: seq![(vararg, 0usize), (name, 1usize)],
+        vararg: Some("args"@), fixed: 0, flags: 1, table_slot: None };
+    let ghost key = Value::FloatBits(0x40f0_0010_0000_0000u64);
+    let ghost s = Store { locals: seq![Value::Nil, key], outside: Seq::empty(), log: Seq::empty(), id: 0 };
+    proof {
+        reveal_strlit("args");
+        reveal_strlit("k");
+        assert(lookup(g.locals, "args"@, 2) == Some(0usize)) by { reveal_with_fuel(lookup, 3); };
+        assert(hidden(a, g) && hidden_args(g, l));
+        assert(variable("k"@, g.locals, x, s) == Some(Ref::Slot(1)));
+        assert(place_of(b, g, x, s) == Some((Ref::Slot(1), s)));
+        assert(eval(b, g, x, s) == Some((key, s)));
+        assert(bind::table_key(Value::FloatBits(0x40f0_0010_0000_0000u64)) == Some(Value::Int(65537))) by (compute_only);
+        super::super::super::variadic::normalized_numeric_index(&l, key, 65537);
+        assert(eval(index, g, x, s) == Some((Value::Int(7), s)));
+    }
+}
+
 fn float_concat()
     requires strings::formatted_float(Value::FloatBits(0x3ff8_0000_0000_0000u64))
         == seq![49u8, 46u8, 53u8], // Native formatting of 1.5.

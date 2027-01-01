@@ -179,6 +179,7 @@ pub(super) fn select_method(r:&Frame, helper:Instruction, m:&Metatables, log:&Ve
 // A hook writing the left event can redirect lookup to the right by
 // deleting it. With a shared metatable the deletion clears both choices.
 proof fn after_write(log:Seq<Entry>, left:usize, right:usize, key:Value, v:Value)
+    requires super::table_key(key).is_some(),
     ensures ({
         let entry=Entry::Write {at:Address{table:left,key},value:v};
         choose_method(log.push(entry),Some(left),Some(right),key)

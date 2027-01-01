@@ -107,11 +107,9 @@ proof fn stores_publish(log:Seq<Entry>,cells:Seq<Value>,a:int,base:int,n:nat,val
 }
 
 pub(super) closed spec fn observed(log:Seq<Entry>,cells:Seq<Value>,a:int,base:int,n:nat,addr:Address) -> Value {
-    if addr.table == cells[a]->Table_0 && addr.key is Int
-        && base < addr.key->Int_0 <= base+n {
-        cells[a+(addr.key->Int_0-base)]
-    } else {
-        raw(log,addr)
+    match super::table_key(addr.key) {
+        Some(Value::Int(k)) if addr.table==cells[a]->Table_0 && base<k<=base+n => cells[a+(k-base)],
+        _ => raw(log,addr),
     }
 }
 
