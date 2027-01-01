@@ -1862,7 +1862,7 @@ pub(crate) closed spec fn reads_local(e: Expr, g: Scope) -> bool {
 
 pub(crate) closed spec fn direct(e: Expr, g: Scope) -> bool {
     match e {
-        Expr::Nil | Expr::Bool(_) | Expr::Int(_) | Expr::Float(_) | Expr::Bytes(_) => true,
+        Expr::Nil | Expr::Bool(_) | Expr::Int(_) | Expr::Float(_) | Expr::Bytes(_) | Expr::Function(..) => true,
         Expr::Unary(_, v) => reads_local(*v, g),
         _ => false,
     }
@@ -4688,14 +4688,14 @@ proof fn literal_constant(e: Expr, k: Constant)
 proof fn closure_expression(a:Gen,begin:Gen,b:Gen,e:Expr,dest:int)
     requires grows(a,begin), a.code==begin.code, child_prototype::appended_closure(begin,b,dest),
         e is Function, 0<=dest<begin.stack,
-    ensures grows(a,b), emits(a,b,e,dest,dest,false),
+    ensures grows(a,b), emits(a,b,e,dest,dest,false), emits(a,b,e,dest,255,true),
 {
     grown(a,begin,b);
     let start=a.code.len() as int;
     let m=meaning(e,a.scope);
     assert forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] starts(start,b,x,code,c)
         && m(x,store(b,x,c)).is_some() implies
-            exists |d:Snapshot| #[trigger] lands(b,x,code,c,m(x,store(b,x,c)).unwrap(),d,dest,dest,false) by {
+            exists |d:Snapshot| #[trigger] lands(b,x,code,c,m(x,store(b,x,c)).unwrap(),d,dest,255,true) by {
         assert(code[c.3]==b.code.last());
         stay(x.l,code,c);
         assert(valid(&x.l,c.0,c.1,c.2,c.3,code)
@@ -4706,8 +4706,9 @@ proof fn closure_expression(a:Gen,begin:Gen,b:Gen,e:Expr,dest:int)
         super::capture::closure_write(c.0,c.2,code[c.3]);
         assert(d==transition(&x.l,c.0,c.1,c.2,c.3,code));
         assert(d.0.skip(x.l.regs.len() as int) =~= c.0.skip(x.l.regs.len() as int));
-        assert(lands(b,x,code,c,m(x,store(b,x,c)).unwrap(),d,dest,dest,false));
+        assert(lands(b,x,code,c,m(x,store(b,x,c)).unwrap(),d,dest,255,true));
     }
+    settle(a,b,e,dest,255,true);
 }
 
 proof fn no_value(a: Gen, begin: Gen, b: Gen, e: Expr, dest: int)

@@ -7,7 +7,6 @@ use crate::kernels::child_prototype::emit_child;
 use crate::kernels::constructor::constructor_hints;
 #[cfg(test)]
 use crate::kernels::environment::child_environment;
-use crate::kernels::expression::expression;
 use crate::kernels::function_body::lower_main_prototype;
 use crate::kernels::global_declaration::global_declaration;
 use crate::kernels::goto_lowering::{Label, collect_labels, label_scope};
@@ -335,10 +334,10 @@ impl Generator<'_> {
     pub(crate) fn other_statement(&mut self, stmt: &Stmt) -> Result<()> {
         match stmt {
             Stmt::Global(names, exprs) => global_declaration(self, names, exprs),
-            Stmt::LocalFunction(name, expr) => self.local_function(name, expr),
             Stmt::Label(name) => self.mark_label(name),
             Stmt::Goto(name) => self.jump_to(name),
             Stmt::Local(..)
+            | Stmt::LocalFunction(..)
             | Stmt::CloseLocal(..)
             | Stmt::Assign(..)
             | Stmt::Do(_)
@@ -351,14 +350,6 @@ impl Generator<'_> {
             | Stmt::Call(_)
             | Stmt::Return(_) => Err("statement dispatched by the kernel".into()),
         }
-    }
-
-    fn local_function(&mut self, name: &str, expr: &Expr) -> Result<()> {
-        let base = self.top;
-        self.bind_child_slot(name);
-        expression(self, expr, base)?;
-        self.begin_locals();
-        Ok(())
     }
 
     #[cold]

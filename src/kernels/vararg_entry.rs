@@ -183,7 +183,7 @@ pub(crate) fn child_vararg_entry(g: &mut Generator<'_>, name: Option<&str>) -> R
         } else {
             name
         };
-        g.bind_child_slot(label);
+        g.bind_child_slot(label.to_owned());
         #[cfg(verus_keep_ghost)]
         proof! { entry_words(a,ready,prep,g@,name@); }
     } else {

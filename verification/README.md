@@ -2903,7 +2903,10 @@ closure identity to the installed executable body; the `CLOSURE` proof
 uses the exact descriptor order and projects the live lexical cell
 addresses, not their current contents. The shared function-body theorem
 handles execution with the related child entry frame. Calls from other
-code remain under **replies**.
+code remain under **replies**. A [local function](fragments/local_function.rs)
+uses the same emitter after binding its name at the old top. The recursive
+capture therefore names the exact cell `CLOSURE` writes, and a following
+ordinary source return reads the newly allocated closure from that cell.
 
 [Prototype publication](fragments/prototype_lines.rs) preserves instruction
 words, constant contents, upvalue descriptors and frame sizes at every

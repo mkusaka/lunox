@@ -15,6 +15,7 @@ use crate::{
         expression::{
             compare, expression, literal_truth, load, local_math, operand, place, read, unparen,
         },
+        local_function::local_function,
         loop_words::loop_words,
         operands::short_constant,
     },
@@ -1116,6 +1117,7 @@ pub(crate) fn statement(g: &mut Generator<'_>, stmt: &Stmt) -> Result<()> {
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost start = g@; }
     match stmt {
+        Stmt::LocalFunction(name, rhs) => local_function(g, name, rhs),
         Stmt::Local(names, exprs) => {
             local_declaration(g, names, exprs, None)?;
             #[cfg(verus_keep_ghost)]

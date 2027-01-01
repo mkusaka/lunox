@@ -58,6 +58,7 @@ pub(crate) mod line_fields;
 pub(crate) mod line_records;
 pub(crate) mod live_close;
 pub(crate) mod loaded_name;
+pub(crate) mod local_function;
 pub(crate) mod loop_match;
 pub(crate) mod loop_words;
 pub(crate) mod loops;

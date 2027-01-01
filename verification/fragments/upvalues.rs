@@ -74,6 +74,11 @@ pub(crate) closed spec fn selects(locals:Seq<(String,usize)>,parent:Seq<String>,
     }
 }
 
+pub(crate) proof fn selected_local(locals:Seq<(String,usize)>,parent:Seq<String>,name:Seq<char>,d:Upvalue,at:usize)
+    requires selects(locals,parent,name,d), lowering::lookup(locals,name,locals.len())==Some(at),
+    ensures d.in_stack && d.index==at,
+{ reveal(selects); }
+
 pub(crate) closed spec fn available(locals:Seq<(String,usize)>,before:Seq<String>,outer:&HashSet<String>,name:Seq<char>) -> bool {
     match lowering::lookup(locals,name,locals.len()) {
         Some(reg) => reg<=255,

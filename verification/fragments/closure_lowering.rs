@@ -12,15 +12,30 @@ pub(super) use main_lowering::kernels::main_generator;
 verus! {
 
 pub(crate) closed spec fn binds_child_slot(a:Gen,b:Gen,name:Seq<char>) -> bool {
-    &&& sane(b) && b.top==a.top+1 && b.code==a.code
+    &&& sane(b) && b==(Gen {top:a.top+1,scope:Scope {locals:b.scope.locals,..a.scope},..a})
     &&& b.scope.locals.drop_last()==a.scope.locals
     &&& b.scope.locals.last().0@==name && b.scope.locals.last().1==a.top
     &&& slot(name,b.scope)==Some(a.top as usize)
 }
 
+pub(crate) closed spec fn binds_named_slot(a:Gen,b:Gen,name:String) -> bool {
+    b.scope.locals==a.scope.locals.push((name,a.top as usize))
+}
+
+pub(super) proof fn named_slot_exact(a:Gen,b:Gen,name:String)
+    requires binds_named_slot(a,b,name),
+    ensures b.scope.locals==a.scope.locals.push((name,a.top as usize)),
+{ reveal(binds_named_slot); }
+
+pub(super) proof fn child_slot_is_visible(a:Gen,b:Gen,name:Seq<char>)
+    requires binds_child_slot(a,b,name),
+    ensures slot(name,b.scope)==Some(a.top as usize),
+{ reveal(binds_child_slot); }
+
 pub(super) proof fn child_slot_layout(a:Gen,b:Gen,name:Seq<char>)
     requires binds_child_slot(a,b,name),
     ensures sane(b), b.top==a.top+1, b.code==a.code,
+        b==(Gen {top:a.top+1,scope:Scope {locals:b.scope.locals,..a.scope},..a}),
         b.scope.locals.drop_last()==a.scope.locals,
         b.scope.locals.last().0@==name, b.scope.locals.last().1==a.top,
 { reveal(binds_child_slot); }

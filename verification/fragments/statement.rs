@@ -11,6 +11,10 @@ use crate::places::{adjusted_arity, key, overwritten, rewrite_conflict, rewritte
 mod generic;
 use generic::*;
 
+#[path = "local_function.rs"]
+mod local_functions;
+use local_functions::kernels::local_function;
+
 verus! {
 pub(crate) type Act = spec_fn(Ctx, Store) -> Option<Store>;
 
@@ -2502,7 +2506,6 @@ pub(crate) type Steps = spec_fn(Ctx, Store) -> Step;
 
 // The statements without a theorem. Their lowering is assumed to perform
 // this, about which nothing is known.
-pub(crate) uninterp spec fn other_step(st: Stmt, g: Scope, x: Ctx, s: Store) -> Option<(Scope, Store)>;
 
 // A label makes the block's jumps patchable after its statements, so such
 // a block has no meaning here.
@@ -2615,6 +2618,7 @@ pub(crate) closed spec fn stmt_step(st: Stmt, g: Scope, x: Ctx, s: Store) -> Ste
         },
         Stmt::Assign(targets, values) => kept(g, normal(assignment(targets@, values@, g)(x, s))),
         Stmt::Global(names, values) => super::global_declaration::globals(names@, values@, g, x, s),
+        Stmt::LocalFunction(name,rhs) => local_functions::local_definition(name,rhs,g,x,s),
         Stmt::CloseLocal(names, values, i) => close_init(names@,values@,g,i)(x,s),
         Stmt::Do(body) => kept(g, block_run(body, g, x, s)),
         Stmt::If(branches, fallback) => match first_true(branches@, g, x, s) {
@@ -2632,10 +2636,6 @@ pub(crate) closed spec fn stmt_step(st: Stmt, g: Scope, x: Ctx, s: Store) -> Ste
         Stmt::Goto(name) => Some((g, Outcome::Goto(name@), s)),
         Stmt::Return(es) => match argument_values(es@, g, x, s) {
             Some((vs, t)) => Some((g, Outcome::Returned(vs), t)), None => None,
-        },
-        _ => match other_step(st, g, x, s) {
-            Some((h, t)) if no_live_exit(s, t) => Some((h, Outcome::Normal, t)),
-            _ => None,
         },
     };
     // Only a declaration in this block can leave a new registration
