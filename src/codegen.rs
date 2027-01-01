@@ -2,20 +2,20 @@
 //! Each expression owns its destination register and all higher temporaries.
 use crate::chunk::{Constant, MAX_SHORT_STRING, Proto};
 use crate::compiler::{Block, Expr, FunctionLines, Stmt};
-use crate::kernels::assignment::Place;
 use crate::kernels::branch::thread_jumps;
 use crate::kernels::closure_lowering::child_vararg_flags;
 #[cfg(kani)]
 use crate::kernels::constructor::constructor_hints;
 use crate::kernels::emitter::byte;
 use crate::kernels::environment::child_environment;
-use crate::kernels::expression::{expression, global, read};
+use crate::kernels::expression::expression;
+use crate::kernels::global_declaration::global_declaration;
 use crate::kernels::goto_lowering::{Label, collect_labels, label_scope};
 use crate::kernels::main_lowering::main_environment;
 #[cfg(any(test, kani))]
 use crate::kernels::operands::short_constant;
 use crate::kernels::sequence::{captures_stack, has_closer, specialize_code};
-use crate::kernels::statement::{adjust, parameter_slots, statements, store};
+use crate::kernels::statement::{parameter_slots, statements};
 #[cfg(test)]
 use crate::kernels::upvalues::child_upvalue;
 use crate::kernels::upvalues::descriptors;
@@ -440,7 +440,7 @@ impl Generator<'_> {
     // dispatched by \`statement\` in kernels/statement.rs.
     pub(crate) fn other_statement(&mut self, stmt: &Stmt) -> Result<()> {
         match stmt {
-            Stmt::Global(names, exprs) => self.global_declaration(names, exprs),
+            Stmt::Global(names, exprs) => global_declaration(self, names, exprs),
             Stmt::LocalFunction(name, expr) => self.local_function(name, expr),
             Stmt::Label(name) => self.mark_label(name),
             Stmt::Goto(name) => self.jump_to(name),
@@ -457,33 +457,6 @@ impl Generator<'_> {
             | Stmt::Call(_)
             | Stmt::Return(_) => Err("statement dispatched by the kernel".into()),
         }
-    }
-
-    #[inline(never)]
-    fn global_declaration(&mut self, names: &[String], exprs: &[Expr]) -> Result<()> {
-        let base = self.top;
-        let mut next = base;
-        let mut globals = Vec::with_capacity(names.len());
-        for name in names {
-            globals.push(global(self, name, &mut next)?);
-        }
-        adjust(self, exprs, next, names.len())?;
-        for (i, (place, key)) in globals.into_iter().enumerate().rev() {
-            // checkglobal builds a fresh access after the RHS. A long
-            // captured key has separate GETUPVALs for its check and store.
-            let temp = next + i + 1;
-            self.register(temp)?;
-            let check = if matches!(place, Place::Index(..)) {
-                let mut scratch = temp;
-                global(self, &names[i], &mut scratch)?.0
-            } else {
-                place
-            };
-            read(self, temp, check)?;
-            self.emit_global_check(temp, key)?;
-            store(self, place, next + i)?;
-        }
-        Ok(())
     }
 
     fn local_function(&mut self, name: &str, expr: &Expr) -> Result<()> {

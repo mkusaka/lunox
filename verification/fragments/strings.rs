@@ -46,6 +46,26 @@ pub(super) closed spec fn name(l:&Layout,bytes:Seq<u8>) -> Option<usize> {
     locate(l,bytes,l.strings@.len())
 }
 
+proof fn located_data(l:&Layout,bytes:Seq<u8>,n:nat,i:usize)
+    requires n<=l.strings@.len(), locate(l,bytes,n)==Some(i),
+    ensures i<n, l.strings@[i as int]@==bytes,
+    decreases n,
+{
+    vstd::std_specs::vec::axiom_spec_len(&l.strings);
+    reveal_with_fuel(locate,2);
+    assert(0<n<=usize::MAX);
+    if l.strings@[n-1]@!=bytes { located_data(l,bytes,(n-1) as nat,i); }
+    else { assert(locate(l,bytes,n)==Some((n-1) as usize)); }
+}
+
+pub(super) proof fn named_data(l:&Layout,bytes:Seq<u8>)
+    requires name(l,bytes).is_some(),
+    ensures name(l,bytes).unwrap()<l.strings@.len(),
+        data(l,Value::Text(name(l,bytes).unwrap() as u64,bytes.len() as usize))==bytes,
+{
+    located_data(l,bytes,l.strings@.len(),name(l,bytes).unwrap());
+}
+
 fn intern(l:&Layout,bytes:&Vec<u8>) -> (id:usize)
     requires name(l,bytes@).is_some(),
     ensures name(l,bytes@)==Some(id), id<l.strings.len(), l.strings@[id as int]@==bytes@,

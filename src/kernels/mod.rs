@@ -35,6 +35,7 @@ pub(crate) mod flow;
 pub(crate) mod folding;
 pub(crate) mod frame;
 pub(crate) mod frame_lookup;
+pub(crate) mod global_declaration;
 pub(crate) mod goto_lowering;
 pub(crate) mod guest_layout;
 pub(crate) mod handler_frames;

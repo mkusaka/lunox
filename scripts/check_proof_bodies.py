@@ -5461,16 +5461,16 @@ impl ProtectedHandler {
         if any(chunk.count(block) != 1 for block in blocks) or dump.count(call) != 1:
             raise ValueError("review writer literal tags, callback order and directory bounds")
     if name == "constant_words":
-        emitter = "".join(rust.split())
+        globals_ = "".join((ROOT / "src/kernels/global_declaration.rs").read_text().split())
         chunk = "".join((ROOT / "src/chunk.rs").read_text().split())
         table = "".join((ROOT / "src/kernels/table_lowering.rs").read_text().split())
         if (chunk.count("constMAX_SHORT_STRING:usize=40;") != 1
                 or table.count("letindex=immediate_key(source)?;") != 1
                 or table.count("Some((Op::Seti,usize::from(index)))") != 1
                 or table.count("self.constructor_field(dest,field,next)?;") != 1
-                or emitter.count("letcheck=ifmatches!(place,Place::Index(..)){") != 1
-                or emitter.count("global(self,&names[i],&mutscratch)?.0") != 1
-                or emitter.count("read(self,temp,check)?;") != 1):
+                or globals_.count("letcheck=ifmatches!(place,Place::Index(..)){") != 1
+                or globals_.count("global(g,name,&mutscratch)?.0") != 1
+                or globals_.count("read(g,temp,check)?;") != 1):
             raise ValueError("review long names and global declarations")
     if name == "callback_target":
         resume = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")

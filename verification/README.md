@@ -2844,6 +2844,19 @@ label declaration leaves the trace alone. A CLOSE is covered for layouts where n
 closure of the function captures a register from the block on. While and
 repeat theorems cover runs that end within any number of tests.
 
+[Checked global declarations](fragments/global_declaration.rs) refine the
+shared emitter to `block_run` for a singleton `Stmt::Global`. In the
+model, preparation and initializer evaluation follow the mixed machine;
+then the emitted loads, checks, and stores run in reverse declaration
+order. A wide captured receiver is saved before evaluating the values;
+the check rebuilds its lookup against the live binding. Direct field
+operands still use a live cell. Rejection stops at the reached `ERRNNIL`
+and reports the encoded global name (or `?` for a zero operand), without
+executing the store. This models the declaration's error exit, not the
+caller's protected unwind or its source-location prefix. The source
+premises are syntax, replies and resources; the frame relates the literal
+bytes to the VM string pool.
+
 [Prototype publication](fragments/prototype_lines.rs) preserves instruction
 words, constant contents, upvalue descriptors and frame sizes at every
 child index. Debug finalization moves the exact constants and children;
