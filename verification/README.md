@@ -2793,11 +2793,13 @@ integer zero preserves negative zero. The fixture
 that distinction, the string coercion path, and the immediate and pooled
 literal boundaries against the reference.
 
-The selection is not yet substituted into the ordinary lowering theorem.
-Pinned Lua makes the same numeric choice across a newline; Lunox does not
-([reproduction](../docs/porting.md#signed-zero-in-multiline-subtraction)).
-Claiming that the same syntax-only rule already covers both would hide
-that behavioral difference.
+A recorded line span no longer disables these binary instruction forms.
+Arithmetic and its fallback carry the operator line, as does a binary
+concatenation; comparison and its jump carry the right operand's end
+line. `scripts/opcode_cases.py` compares the emitted words, decoded source
+lines and error lines against the reference across four line-break
+placements. The selection is not yet substituted into the ordinary
+lowering theorem.
 
 A fixed-argument call or method call obtains its callee and arguments in
 order, then requests one result. A method looks up the method before

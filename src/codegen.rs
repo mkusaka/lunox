@@ -820,17 +820,22 @@ mod tests {
             let proto = compile_chunk(source.as_bytes(), b"=negated-comparison")?;
             for (child, single) in proto.protos.iter().zip([true, false]) {
                 let words: Vec<_> = child.code.iter().copied().map(Instruction).collect();
-                let [load, compare, jump, no, yes, next, ..] = words.as_slice() else {
+                let [compare, jump, no, yes, next, ..] = words.as_slice() else {
                     panic!("expected a materialized comparison");
                 };
-                assert_eq!((load.opcode()?, load.a(), load.b()), (Op::Move, 2, 1));
                 assert!(matches!(compare.opcode()?, Op::Eq | Op::Lt | Op::Le));
+                let operands = if matches!(op, ">" | ">=") {
+                    (1, 0)
+                } else {
+                    (0, 1)
+                };
+                assert_eq!((compare.a(), compare.b()), operands);
                 assert_eq!((jump.opcode()?, jump.sj()), (Op::Jmp, 1));
                 assert_eq!((no.opcode()?, no.a()), (Op::Lfalseskip, 2));
                 assert_eq!((yes.opcode()?, yes.a()), (Op::Loadtrue, 2));
                 if single {
                     assert_eq!((next.opcode()?, next.a(), next.b()), (Op::Not, 2, 2));
-                    assert_eq!((words[6].opcode()?, words[6].a()), (Op::Return1, 2));
+                    assert_eq!((words[5].opcode()?, words[5].a()), (Op::Return1, 2));
                 } else {
                     assert_eq!((next.opcode()?, next.a()), (Op::Return1, 2));
                 }

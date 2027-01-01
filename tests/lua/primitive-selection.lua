@@ -1,9 +1,15 @@
 local function immediate(x) return x - 0 end
 local function registers(x, k) return x - k end
+local function multiline(x)
+    return x -
+           0
+end
 
 assert(1 / immediate(-0.0) == math.huge)
+assert(1 / multiline(-0.0) == math.huge)
 assert(1 / registers(-0.0, 0) == -math.huge)
 assert(1 / immediate('-0.0') == -math.huge)
+assert(1 / multiline('-0.0') == -math.huge)
 assert(1 / registers('-0.0', 0) == -math.huge)
 
 local function boundaries(x)
