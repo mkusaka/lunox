@@ -5180,9 +5180,10 @@ defer, drop) and mode switches. Over any run from a safe state, a sweep slice
 releases nothing that the program or a running batch can reach, and no
 registration is called twice. This is a model: `System` and each step
 predicate are stated in Verus, not executed. `collected_is_mark` derives the
-mark step from what `collect` ensures; the sweep, allocation and registration
-steps restate `sweep_slice`, `take_slot`, `offer` and `run_batch` without a
-lemma that derives them. It assumes that no mark runs while the sweep list or
+marks and the registration split of the mark step from what `collect`
+ensures. The rest of that step and the sweep, allocation, offer and call steps
+restate `sweep_list_*`, `age_marks`, `sweep_slice`, `take_slot`, `offer` and
+`run_batch` without a lemma that derives them. It assumes that no mark runs while the sweep list or
 a batch is nonempty (the `finalizers.busy` guards and the drain in
 `gc_step`, `collect_live` and `control_gc`), and that running code can root
 and link only what it can reach, what a batch hands it or what it allocated.
