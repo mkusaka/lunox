@@ -50,6 +50,7 @@ separately profiled source and generated-binary comparisons.
 | `lstrlib.c` | 667/821 → 820/821 | 367/586 → 577/586 | One line and nine arcs, classified below |
 | `ltablib.c` | 175/182 → 182/182 | 96/115 → 115/115 | None in this graph |
 | `lmathlib.c` | 136/205 → 205/205 | 39/66 → 66/66 | None in this graph |
+| `lutf8lib.c` | 111/129 → 128/129 | 63/120 → 118/120 | Decode bound (71), oversized slice (131–132) |
 
 `base-coverage.lua` reaches the conversion failures and signed radix paths,
 finalizer GC rejection, loading modes and environments, and the `dofile`
@@ -92,6 +93,11 @@ sort compares the resulting sequence, not libc-dependent pivot choices.
 `math-coverage.lua` covers the scalar routines and the PRNG's argument,
 float and rejection paths. It compares seeded draws exactly; only the
 return types of the unspecified default seed are checked.
+`utf8-coverage.lua` checks strict and lax decoding, iterator failure, and
+position bounds. After rejecting lead bytes at or above `0xfe`, the decoder
+has at most 31 payload bits, so the value cannot exceed `MAXUTF`. The slice
+size guard needs at least `INT_MAX + 1` bytes, beyond the test allocation
+budget.
 
 ## Full baseline
 
