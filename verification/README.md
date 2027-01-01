@@ -2563,6 +2563,11 @@ register model.
 uses `field_handler` to distinguish no handler (raw nil) from a handler
 with no answer (outside the source domain). In a method call the lookup
 and its heap precede the arguments; the original receiver is retained.
+For a field store, `write_field` similarly chooses a raw write or an
+answered `__newindex`, keeping the returned heap and discarding reply
+values. `stores_down` composes these effects right to left. Across a
+setter response an earlier captured receiver must stay stable; writes
+from the explicit assignment itself use the existing conflict protection.
 The model does not verify metatable lookup or non-table receivers.
 
 The helper methods of `Generator` that append words, patch jumps, grow the

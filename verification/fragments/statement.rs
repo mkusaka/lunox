@@ -164,11 +164,24 @@ pub(crate) closed spec fn put(s: Store, r: Ref, v: Value) -> Store {
     }
 }
 
+pub(crate) closed spec fn put_ref(x: Ctx, s: Store, r: Ref, v: Value) -> Option<Store> {
+    match r {
+        Ref::Field(at) => match write_field(x.l, at, v, store_heap(s)) {
+            Some(h) => Some(Store { outside: h.outside, log: h.log, id: h.id, ..s }),
+            None => None,
+        },
+        _ => Some(put(s, r, v)),
+    }
+}
+
 pub(crate) closed spec fn written(x: Ctx, d: Snapshot, r: Ref, v: Value, pc: int) -> Snapshot {
     match r {
         Ref::Slot(i) => (d.0.update(i, v), d.1, d.2, pc),
         Ref::Outside(i) => (d.0.update(x.l.regs.len() + i, v), d.1, d.2, pc),
-        Ref::Field(at) => (d.0, d.1.push(Entry { at, value: v }), d.2, pc),
+        Ref::Field(at) => match write_field(x.l, at, v, heap(x.l, d)) {
+            Some(h) => (d.0.take(x.l.regs.len() as int) + h.outside, h.log, h.id, pc),
+            None => (d.0, d.1.push(Entry { at, value: v }), d.2, pc),
+        },
     }
 }
 
@@ -221,18 +234,42 @@ proof fn store_step(g: Gen, x: Ctx, code: Seq<u32>, d: Snapshot, p: Place, r: Re
             Place::Integer(t, _) | Place::Field(t, _) => { assert(x.l.regs@[t as int] == t); },
             _ => {},
         }
-        once(x.l, code, d);
         let act = bind::decode_spec(w);
         assert(bind::valid(&x.l, d.0, act));
-        assert(transition(&x.l, d.0, d.1, d.2, d.3, code) == written(x, d, r, v, d.3 + 1));
+        let f = written(x, d, r, v, d.3 + 1);
+        if indexed_answer(x.l, d, code).is_some() {
+            assert(indexed_answer(x.l, d, code) == Some(f));
+            assert(world_trace(x.l, f, code, 0) == Some(f));
+            assert(world_trace(x.l, d, code, 1) == Some(f));
+        } else {
+            once(x.l, code, d);
+            if r is Field { assert(f.0 =~= d.0); }
+            assert(transition(&x.l, d.0, d.1, d.2, d.3, code) == f);
+        }
     }
 }
 
 pub(crate) closed spec fn field_done(x: Ctx, code: Seq<u32>, c: Snapshot, d: Snapshot, r: Ref, v: Value, t: Store, pc: int,
                                      lo: int) -> bool {
-    &&& reaches(x.l, code, c, d) && d.3 == pc && frame(x, c.0, d.0, lo, 0, false) && d.2 == t.id
-    &&& d.0.skip(x.l.regs.len() as int) == t.outside
-    &&& r is Field && d.1 == t.log.push(Entry { at: r->Field_0, value: v })
+    &&& reaches(x.l, code, c, d) && d.3 == pc && frame(x, c.0, d.0, lo, 0, false)
+    &&& r is Field && write_field(x.l, r->Field_0, v, store_heap(t)) == Some(heap(x.l, d))
+}
+
+proof fn field_committed(x: Ctx, code: Seq<u32>, c: Snapshot, d: Snapshot, f: Snapshot, r: Ref, v: Value, t: Store,
+                         pc: int, lo: int)
+    requires
+        reaches(x.l, code, c, f), frame(x, c.0, d.0, lo, 0, false), x.l.regs.len() <= d.0.len(),
+        r is Field, heap(x.l, d) == store_heap(t), write_field(x.l, r->Field_0, v, store_heap(t)).is_some(),
+        f == written(x, d, r, v, pc),
+    ensures field_done(x, code, c, f, r, v, t, pc, lo),
+{
+    let n = x.l.regs.len() as int;
+    let h = write_field(x.l, r->Field_0, v, store_heap(t)).unwrap();
+    assert(h.outside.len() == t.outside.len());
+    assert(f.0.skip(n) =~= h.outside);
+    assert forall |j: int| 0 <= j < lo && j < n implies #[trigger] f.0[j] == c.0[j] by {
+        assert(d.0[j] == c.0[j]);
+    }
 }
 
 // An Upfield reads its receiver at store time. Exclude changes to captured
@@ -251,7 +288,9 @@ pub(crate) closed spec fn keeps_receivers(x: Ctx, refs: Seq<Ref>, before: Store,
 pub(crate) closed spec fn field_stored(a: Gen, b: Gen, p: Place, e: Expr) -> bool {
     forall |x: Ctx, code: Seq<u32>, c: Snapshot, r: Ref| #[trigger] starts(a.code.len() as int, b, x, code, c)
         && #[trigger] denotes(x, c.0, p, r) && eval(e, a.scope, x, store(b, x, c)).is_some()
-        && keeps_receiver(x, r, store(b, x, c).outside, eval(e, a.scope, x, store(b, x, c)).unwrap().1.outside) ==>
+        && keeps_receiver(x, r, store(b, x, c).outside, eval(e, a.scope, x, store(b, x, c)).unwrap().1.outside)
+        && put_ref(x, eval(e, a.scope, x, store(b, x, c)).unwrap().1, r,
+            eval(e, a.scope, x, store(b, x, c)).unwrap().0).is_some() ==>
         exists |d: Snapshot| #[trigger] field_done(x, code, c, d, r, eval(e, a.scope, x, store(b, x, c)).unwrap().0,
             eval(e, a.scope, x, store(b, x, c)).unwrap().1, b.code.len() as int, a.top)
 }
@@ -266,7 +305,9 @@ proof fn constant_field(a: Gen, mid: Gen, b: Gen, op: Op, t: usize, i: usize, e:
     if let Some(p) = field_of(op, t, i) {
         assert forall |x: Ctx, code: Seq<u32>, c: Snapshot, r: Ref| #[trigger] starts(a.code.len() as int, b, x, code, c)
             && #[trigger] denotes(x, c.0, p, r) && eval(e, a.scope, x, store(b, x, c)).is_some()
-            && keeps_receiver(x, r, store(b, x, c).outside, eval(e, a.scope, x, store(b, x, c)).unwrap().1.outside) implies
+            && keeps_receiver(x, r, store(b, x, c).outside, eval(e, a.scope, x, store(b, x, c)).unwrap().1.outside)
+            && put_ref(x, eval(e, a.scope, x, store(b, x, c)).unwrap().1, r,
+                eval(e, a.scope, x, store(b, x, c)).unwrap().0).is_some() implies
             exists |d: Snapshot| #[trigger] field_done(x, code, c, d, r, eval(e, a.scope, x, store(b, x, c)).unwrap().0,
                 eval(e, a.scope, x, store(b, x, c)).unwrap().1, b.code.len() as int, a.top) by {
             assert(code[c.3] == b.code[c.3]);
@@ -274,8 +315,8 @@ proof fn constant_field(a: Gen, mid: Gen, b: Gen, op: Op, t: usize, i: usize, e:
             assert(x.l.constants@[at] == constant_value(b.constants[at], x.l));
             store_step(b, x, code, c, p, r, at, true);
             let d = written(x, c, r, x.l.constants@[at], c.3 + 1);
-            assert(field_done(x, code, c, d, r, eval(e, a.scope, x, store(b, x, c)).unwrap().0,
-                eval(e, a.scope, x, store(b, x, c)).unwrap().1, b.code.len() as int, a.top));
+            let out = eval(e, a.scope, x, store(b, x, c)).unwrap();
+            field_committed(x, code, c, c, d, r, out.0, out.1, b.code.len() as int, a.top);
         }
     }
 }
@@ -297,7 +338,8 @@ proof fn register_field(a: Gen, begin: Gen, read: Gen, b: Gen, op: Op, t: usize,
             assert forall |x: Ctx, code: Seq<u32>, c: Snapshot, r: Ref| #[trigger] starts(start, b, x, code, c)
                 && #[trigger] denotes(x, c.0, p, r) && eval(e, a.scope, x, store(b, x, c)).is_some()
                 && keeps_receiver(x, r, store(b, x, c).outside, eval(e, a.scope, x, store(b, x, c)).unwrap().1.outside)
-                implies
+                && put_ref(x, eval(e, a.scope, x, store(b, x, c)).unwrap().1, r,
+                    eval(e, a.scope, x, store(b, x, c)).unwrap().0).is_some() implies
                 exists |d: Snapshot| #[trigger] field_done(x, code, c, d, r, eval(e, a.scope, x, store(b, x, c)).unwrap().0,
                     eval(e, a.scope, x, store(b, x, c)).unwrap().1, b.code.len() as int, a.top) by {
                 let s = store(b, x, c);
@@ -309,7 +351,7 @@ proof fn register_field(a: Gen, begin: Gen, read: Gen, b: Gen, op: Op, t: usize,
                 store_step(b, x, code, d, p, r, reg, false);
                 let f = written(x, d, r, out.0, d.3 + 1);
                 join(x.l, code, c, d, f);
-                assert(field_done(x, code, c, f, r, out.0, out.1, b.code.len() as int, a.top));
+                field_committed(x, code, c, d, f, r, out.0, out.1, b.code.len() as int, a.top);
             }
         }
     }
@@ -761,10 +803,28 @@ proof fn filled(a: Gen, mid: Gen, b: Gen, es: Seq<Expr>, base: int, count: int)
 
 // Assignments
 
-pub(crate) closed spec fn puts(s: Store, refs: Seq<Ref>, vs: Seq<Value>, i: int) -> Store
+// A reply must keep any captured table that can still be used by an
+// earlier target. Explicit upvalue stores are handled by `protect` instead.
+pub(crate) closed spec fn safe_field_write(x: Ctx, refs: Seq<Ref>, i: int, v: Value, h: Heap) -> bool {
+    if let Ref::Field(at) = refs[i] {
+        if needs_field(Request::NewIndex, at, h) {
+            match write_field(x.l, at, v, h) {
+                Some(t) => forall |j: int| 0 <= j < i ==> keeps_receiver(x, #[trigger] refs[j], h.outside, t.outside),
+                None => false,
+            }
+        } else { true }
+    } else { true }
+}
+
+pub(crate) closed spec fn puts(x: Ctx, s: Store, refs: Seq<Ref>, vs: Seq<Value>, i: int) -> Option<Store>
     decreases refs.len() - i,
 {
-    if i >= refs.len() { s } else { put(puts(s, refs, vs, i + 1), refs[i], vs[i]) }
+    if i >= refs.len() { Some(s) } else {
+        match puts(x, s, refs, vs, i + 1) {
+            Some(t) => if safe_field_write(x, refs, i, vs[i], store_heap(t)) { put_ref(x, t, refs[i], vs[i]) } else { None },
+            None => None,
+        }
+    }
 }
 
 // A lone indexed store evaluates a call for exactly one result. Other
@@ -775,15 +835,26 @@ pub(crate) closed spec fn assignment_values(refs: Seq<Ref>, es: Seq<Expr>, g: Sc
     else { sourced(es, g, x, s) }
 }
 
+pub(crate) closed spec fn assign_values(x: Ctx, refs: Seq<Ref>, values: Seq<Expr>, g: Scope, s: Store) -> Option<Store> {
+    match assignment_values(refs, values, g, x, s) {
+        Some((vs, t)) => if keeps_receivers(x, refs, s, t) { puts(x, t, refs, padded(vs, refs.len() as int), 0) }
+            else { None },
+        None => None,
+    }
+}
+
+proof fn puts_one(x: Ctx, s: Store, refs: Seq<Ref>, vs: Seq<Value>)
+    requires refs.len() == 1, vs.len() == 1,
+    ensures puts(x, s, refs, vs, 0) == put_ref(x, s, refs[0], vs[0]),
+{
+    assert(puts(x, s, refs, vs, 1) == Some(s));
+}
+
 // Every target and value is computed before the first store, and the
 // stores run from the right.
 pub(crate) closed spec fn assignment(targets: Seq<Expr>, values: Seq<Expr>, g: Scope) -> Act {
     |x: Ctx, s: Store| match places_of(targets, g, x, s) {
-        Some((refs, t)) => match assignment_values(refs, values, g, x, t) {
-            Some((vs, u)) => if keeps_receivers(x, refs, t, u) { Some(puts(u, refs, padded(vs, refs.len() as int), 0)) }
-                else { None },
-            None => None,
-        },
+        Some((refs, t)) => assign_values(x, refs, values, g, t),
         None => None,
     }
 }
@@ -882,16 +953,26 @@ pub(crate) closed spec fn done(x: Ctx, d: Snapshot, refs: Seq<Ref>, srcs: Seq<in
     }
 }
 
+pub(crate) closed spec fn ready_writes(x: Ctx, d: Snapshot, refs: Seq<Ref>, srcs: Seq<int>, i: int) -> bool
+    decreases refs.len() - i,
+{
+    if i >= refs.len() { true } else {
+        let e = done(x, d, refs, srcs, i + 1, d.3);
+        ready_writes(x, d, refs, srcs, i + 1) && safe_field_write(x, refs, i, e.0[srcs[i]], heap(x.l, e))
+    }
+}
+
 pub(crate) closed spec fn stores_down(a: Gen, b: Gen, places: Seq<Place>, srcs: Seq<int>, i: int) -> bool {
     forall |x: Ctx, code: Seq<u32>, d: Snapshot, refs: Seq<Ref>| #[trigger] begins(a.code.len() as int, b, x, code, d)
-        && #[trigger] aimed(x, d.0, places, refs, srcs) ==> reaches(x.l, code, d, done(x, d, refs, srcs, i, b.code.len() as int))
+        && #[trigger] aimed(x, d.0, places, refs, srcs) && ready_writes(x, d, refs, srcs, i)
+        ==> reaches(x.l, code, d, done(x, d, refs, srcs, i, b.code.len() as int))
 }
 
 proof fn no_stores(a: Gen, places: Seq<Place>, srcs: Seq<int>)
     ensures stores_down(a, a, places, srcs, places.len() as int),
 {
     assert forall |x: Ctx, code: Seq<u32>, d: Snapshot, refs: Seq<Ref>| #[trigger] begins(a.code.len() as int, a, x, code, d)
-        && #[trigger] aimed(x, d.0, places, refs, srcs) implies
+        && #[trigger] aimed(x, d.0, places, refs, srcs) && ready_writes(x, d, refs, srcs, places.len() as int) implies
         reaches(x.l, code, d, done(x, d, refs, srcs, places.len() as int, a.code.len() as int)) by {
         stay(x.l, code, d);
     }
@@ -902,9 +983,10 @@ proof fn quiet(g: Gen, x: Ctx, code: Seq<u32>, d: Snapshot, places: Seq<Place>, 
     requires
         begins(d.3, g, x, code, d), aimed(x, d.0, places, refs, srcs), apart(places, g.top), 0 <= i <= places.len(),
         forall |j: int| 0 <= j < srcs.len() - 1 ==> g.top <= #[trigger] srcs[j],
+        ready_writes(x, d, refs, srcs, i),
     ensures ({
         let e = done(x, d, refs, srcs, i, pc);
-        &&& e.0.len() == d.0.len() && e.2 == d.2 && e.3 == pc
+        &&& e.0.len() == d.0.len() && e.3 == pc
         &&& forall |j: int| 0 <= j < i ==> denotes(x, e.0, #[trigger] places[j], refs[j])
         &&& forall |j: int| 0 <= j < i ==> e.0[#[trigger] srcs[j]] == d.0[srcs[j]]
     }),
@@ -914,11 +996,21 @@ proof fn quiet(g: Gen, x: Ctx, code: Seq<u32>, d: Snapshot, places: Seq<Place>, 
         quiet(g, x, code, d, places, refs, srcs, i + 1, pc);
         let e = done(x, d, refs, srcs, i + 1, pc);
         let f = done(x, d, refs, srcs, i, pc);
+        other_end(x, d, refs, srcs, i + 1, pc, d.3);
+        assert(safe_field_write(x, refs, i, e.0[srcs[i]], heap(x.l, e)));
         assert(denotes(x, e.0, places[i], refs[i]));
         assert(homed(places[i], g.top));
         assert forall |j: int| 0 <= j < i implies denotes(x, f.0, #[trigger] places[j], refs[j]) by {
             assert(denotes(x, e.0, places[j], refs[j]));
             assert(!conflicts(places[j], places[i]));
+            if refs[i] is Field {
+                let n = x.l.regs.len() as int;
+                assert(f.0.take(n) =~= e.0.take(n));
+                assert(keeps_receiver(x, refs[j], e.0.skip(n), f.0.skip(n)));
+                assert(0 <= j < i);
+                assert(settled(places[j], n));
+                kept_place(x, e.0, f.0, places[j], refs[j], n);
+            }
         }
         assert forall |j: int| 0 <= j < i implies f.0[#[trigger] srcs[j]] == d.0[srcs[j]] by {
             assert(e.0[srcs[j]] == d.0[srcs[j]]);
@@ -936,7 +1028,7 @@ proof fn next_store(a: Gen, mid: Gen, b: Gen, places: Seq<Place>, srcs: Seq<int>
     grown(a, mid, b);
     let start = a.code.len() as int;
     assert forall |x: Ctx, code: Seq<u32>, d: Snapshot, refs: Seq<Ref>| #[trigger] begins(start, b, x, code, d)
-        && #[trigger] aimed(x, d.0, places, refs, srcs) implies
+        && #[trigger] aimed(x, d.0, places, refs, srcs) && ready_writes(x, d, refs, srcs, i) implies
         reaches(x.l, code, d, done(x, d, refs, srcs, i, b.code.len() as int)) by {
         earlier(start, mid, b, x, code, d);
         assert(begins(start, mid, x, code, d));
@@ -986,7 +1078,10 @@ proof fn mirrored(g: Gen, x: Ctx, code: Seq<u32>, d: Snapshot, places: Seq<Place
         begins(d.3, g, x, code, d), aimed(x, d.0, places, refs, srcs), apart(places, g.top), 0 <= i <= places.len(),
         0 <= g.top, forall |j: int| 0 <= j < srcs.len() - 1 ==> g.top <= #[trigger] srcs[j], vs.len() == srcs.len(),
         forall |j: int| 0 <= j < srcs.len() ==> d.0[#[trigger] srcs[j]] == vs[j],
-    ensures store(g, x, done(x, d, refs, srcs, i, pc)) == puts(store(g, x, d), refs, vs, i),
+        puts(x, store(g, x, d), refs, vs, i).is_some(),
+    ensures
+        ready_writes(x, d, refs, srcs, i),
+        puts(x, store(g, x, d), refs, vs, i) == Some(store(g, x, done(x, d, refs, srcs, i, pc))),
     decreases places.len() - i,
 {
     if i < places.len() {
@@ -998,6 +1093,8 @@ proof fn mirrored(g: Gen, x: Ctx, code: Seq<u32>, d: Snapshot, places: Seq<Place
         assert(denotes(x, e.0, places[i], refs[i]));
         assert(homed(places[i], g.top));
         assert(e.0[srcs[i]] == vs[i]);
+        other_end(x, d, refs, srcs, i + 1, pc, d.3);
+        assert(safe_field_write(x, refs, i, vs[i], heap(x.l, e)));
         match refs[i] {
             Ref::Slot(r) => {
                 assert(f.0.take(g.top) =~= e.0.take(g.top).update(r, vs[i]));
@@ -1011,7 +1108,10 @@ proof fn mirrored(g: Gen, x: Ctx, code: Seq<u32>, d: Snapshot, places: Seq<Place
                 assert(f.0.take(g.top) =~= e.0.take(g.top));
                 assert(f.0.skip(n) =~= e.0.skip(n).update(r, vs[i]));
             },
-            Ref::Field(_) => {},
+            Ref::Field(_) => {
+                assert(f.0.take(g.top) =~= e.0.take(g.top));
+                assert(f.0.skip(n) =~= put_ref(x, store(g, x, e), refs[i], vs[i]).unwrap().outside);
+            },
         }
     }
 }
@@ -1020,10 +1120,9 @@ proof fn mirrored(g: Gen, x: Ctx, code: Seq<u32>, d: Snapshot, places: Seq<Place
 pub(crate) closed spec fn fills(a: Gen, b: Gen, places: Seq<Place>, values: Seq<Expr>) -> bool {
     forall |x: Ctx, code: Seq<u32>, c: Snapshot, refs: Seq<Ref>| #[trigger] begins(a.code.len() as int, b, x, code, c)
         && #[trigger] pointed(x, c.0, places, refs) ==>
-        match assignment_values(refs, values, a.scope, x, store(b, x, c)) {
+        match assign_values(x, refs, values, a.scope, store(b, x, c)) {
             None => true,
-            Some(out) => keeps_receivers(x, refs, store(b, x, c), out.1) ==> exists |d: Snapshot| #[trigger] ended(b, x, code, c, d,
-                puts(out.1, refs, padded(out.0, refs.len() as int), 0)),
+            Some(t) => exists |d: Snapshot| #[trigger] ended(b, x, code, c, d, t),
         }
 }
 
@@ -1039,11 +1138,8 @@ proof fn stored_all(a: Gen, ready: Gen, b: Gen, places: Seq<Place>, values: Seq<
     grown(a, ready, b);
     let start = a.code.len() as int;
     assert forall |x: Ctx, code: Seq<u32>, c: Snapshot, refs: Seq<Ref>| #[trigger] begins(start, b, x, code, c)
-        && #[trigger] pointed(x, c.0, places, refs) && assignment_values(refs, values, a.scope, x, store(b, x, c)).is_some()
-        && keeps_receivers(x, refs, store(b, x, c), assignment_values(refs, values, a.scope, x, store(b, x, c)).unwrap().1)
-        implies exists |d: Snapshot| #[trigger] ended(b, x, code, c, d,
-            puts(assignment_values(refs, values, a.scope, x, store(b, x, c)).unwrap().1, refs,
-                padded(assignment_values(refs, values, a.scope, x, store(b, x, c)).unwrap().0, refs.len() as int), 0)) by {
+        && #[trigger] pointed(x, c.0, places, refs) && assign_values(x, refs, values, a.scope, store(b, x, c)).is_some()
+        implies exists |d: Snapshot| #[trigger] ended(b, x, code, c, d, assign_values(x, refs, values, a.scope, store(b, x, c)).unwrap()) by {
         let s = store(b, x, c);
         if refs.len() == 1 && refs[0] is Field && values.len() == 1 {
             assert(denotes(x, c.0, places[0], refs[0]));
@@ -1066,10 +1162,10 @@ proof fn stored_all(a: Gen, ready: Gen, b: Gen, places: Seq<Place>, values: Seq<
         assert(aimed(x, d.0, places, refs, srcs));
         assert(begins(ready.code.len() as int, b, x, code, d));
         let e = done(x, d, refs, srcs, 0, b.code.len() as int);
-        quiet(b, x, code, d, places, refs, srcs, 0, b.code.len() as int);
         mirrored(b, x, code, d, places, refs, srcs, vs, 0, b.code.len() as int);
+        quiet(b, x, code, d, places, refs, srcs, 0, b.code.len() as int);
         join(x.l, code, c, d, e);
-        assert(ended(b, x, code, c, e, puts(u, refs, vs, 0)));
+        assert(ended(b, x, code, c, e, puts(x, u, refs, vs, 0).unwrap()));
     }
 }
 
@@ -1079,11 +1175,8 @@ proof fn one_field(a: Gen, b: Gen, places: Seq<Place>, values: Seq<Expr>)
     ensures fills(a, b, places, values),
 {
     assert forall |x: Ctx, code: Seq<u32>, c: Snapshot, refs: Seq<Ref>| #[trigger] begins(a.code.len() as int, b, x, code, c)
-        && #[trigger] pointed(x, c.0, places, refs) && assignment_values(refs, values, a.scope, x, store(b, x, c)).is_some()
-        && keeps_receivers(x, refs, store(b, x, c), assignment_values(refs, values, a.scope, x, store(b, x, c)).unwrap().1)
-        implies exists |d: Snapshot| #[trigger] ended(b, x, code, c, d,
-            puts(assignment_values(refs, values, a.scope, x, store(b, x, c)).unwrap().1, refs,
-                padded(assignment_values(refs, values, a.scope, x, store(b, x, c)).unwrap().0, refs.len() as int), 0)) by {
+        && #[trigger] pointed(x, c.0, places, refs) && assign_values(x, refs, values, a.scope, store(b, x, c)).is_some()
+        implies exists |d: Snapshot| #[trigger] ended(b, x, code, c, d, assign_values(x, refs, values, a.scope, store(b, x, c)).unwrap()) by {
         let s = store(b, x, c);
         assert(values.drop_last() =~= Seq::empty());
         assert(evals(values.drop_last(), a.scope, x, s) == Some((Seq::<Value>::empty(), s)));
@@ -1094,12 +1187,11 @@ proof fn one_field(a: Gen, b: Gen, places: Seq<Place>, values: Seq<Expr>)
         let vs = padded(assignment_values(refs, values, a.scope, x, s).unwrap().0, 1);
         assert(vs[0] == v);
         assert(keeps_receiver(x, refs[0], s.outside, u.outside));
+        puts_one(x, u, refs, vs);
         let d = choose |d: Snapshot| #[trigger] field_done(x, code, c, d, refs[0], v, u, b.code.len() as int, a.top);
         eval_locals(values[0], a.scope, x, s);
         assert(d.0.take(b.top) =~= u.locals);
-        assert(puts(u, refs, vs, 1) == u);
-        assert(puts(u, refs, vs, 0) == put(u, refs[0], v));
-        assert(ended(b, x, code, c, d, puts(u, refs, vs, 0)));
+        assert(ended(b, x, code, c, d, put_ref(x, u, refs[0], v).unwrap()));
     }
 }
 
@@ -1223,8 +1315,8 @@ proof fn local_assigned(a: Gen, b: Gen, targets: Seq<Expr>, values: Seq<Expr>, d
         assert(vs[0] == out.0);
         let u = out.1;
         assert(u.locals == c.0.take(b.top));
-        assert(puts(u, refs, vs, 1) == u);
-        assert(puts(u, refs, vs, 0) == put(u, Ref::Slot(dest), out.0));
+        puts_one(x, u, refs, vs);
+        assert(puts(x, u, refs, vs, 0) == Some(put(u, Ref::Slot(dest), out.0)));
         assert(d.0.take(b.top) =~= c.0.take(b.top).update(dest, out.0));
         assert(ended(b, x, code, c, d, act(x, s).unwrap()));
     }
@@ -2505,8 +2597,8 @@ proof fn two_operands(op: &'static str, e: Expr, first: Expr, second: Expr, none
     assert(sourced(values, g, x, s) == Some((Seq::<Value>::empty().push(r), u)));
     let vs = padded(Seq::<Value>::empty().push(r), 1);
     assert(vs[0] == r);
-    assert(puts(u, refs, vs, 1) == u);
-    assert(puts(u, refs, vs, 0) == put(u, Ref::Slot(0), r));
+    puts_one(x, u, refs, vs);
+    assert(puts(x, u, refs, vs, 0) == Some(put(u, Ref::Slot(0), r)));
 }
 
 // `local y = t[f()]`: the table is found first and read in the heap f left.
@@ -2553,6 +2645,7 @@ proof fn assigned_by_calls(targets: Seq<Expr>, values: Seq<Expr>, table: Expr, f
             == Some((seq![Value::Int(5)], h)),
         world(Request::Call(1), seq![Value::Int(2)], h) == Some((seq![v], k)),
         keeps_receiver(x, Ref::Field(Address { table: id, key: Value::Int(5) }), h.outside, k.outside),
+        !needs_field(Request::NewIndex, Address { table: id, key: Value::Int(5) }, k),
     ensures assignment(targets, values, g)(x, s) == Some(Store {
         locals: s.locals, outside: k.outside, id: k.id,
         log: k.log.push(Entry { at: Address { table: id, key: Value::Int(5) }, value: v }) }),
@@ -2576,7 +2669,8 @@ proof fn assigned_by_calls(targets: Seq<Expr>, values: Seq<Expr>, table: Expr, f
         }
     }
     let vs = padded(Seq::<Value>::empty().push(v), 1);
-    assert(puts(u, refs, vs, 1) == u && vs[0] == v);
+    puts_one(x, u, refs, vs);
+    assert(vs[0] == v);
 }
 
 proof fn break_step(a: Gen, b: Gen, st: Stmt)

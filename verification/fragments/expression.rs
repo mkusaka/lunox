@@ -409,6 +409,7 @@ pub(crate) enum Request {
     Unary(u32),
     Compare(u32),
     Index,
+    NewIndex,
     Concat,
     // The number-spelling/interning interface, checked against joined bytes.
     ConcatNumber,
@@ -456,6 +457,16 @@ pub(crate) closed spec fn read_ref(x: Ctx, r: Ref, s: Store) -> Option<(Value, S
         } else { Some((deref(r, s), s)) },
         _ => Some((deref(r, s), s)),
     }
+}
+
+pub(crate) closed spec fn write_field(l: Layout, at: Address, value: Value, h: Heap) -> Option<Heap> {
+    if needs_field(Request::NewIndex, at, h) {
+        if super::super::capture::detached(&l, 0) {
+            match ask(Request::NewIndex, seq![Value::Table(at.table), at.key, value], h) {
+                Some((_, t)) => Some(t), None => None,
+            }
+        } else { None }
+    } else { Some(Heap { log: h.log.push(Entry { at, value }), ..h }) }
 }
 
 pub(crate) closed spec fn heap(l: Layout, a: Snapshot) -> Heap {
@@ -706,7 +717,7 @@ pub(crate) closed spec fn index_registers(l: Layout, regs: Seq<Value>, dest: usi
 
 pub(crate) closed spec fn indexed_answer(l: Layout, a: Snapshot, code: Seq<u32>) -> Option<Snapshot> {
     let w = code[a.3];
-    if !(0 <= a.3 < code.len() && l.regs.len() <= a.0.len() && (11 <= tag(w) <= 14 || tag(w) == 20)) { None }
+    if !(0 <= a.3 < code.len() && l.regs.len() <= a.0.len() && (11 <= tag(w) <= 18 || tag(w) == 20)) { None }
     else {
         let act = bind::decode_spec(w);
         if !bind::valid(&l, a.0, act) { None } else {
@@ -723,6 +734,18 @@ pub(crate) closed spec fn indexed_answer(l: Layout, a: Snapshot, code: Seq<u32>)
                                 let regs = index_registers(l, a.0.take(l.regs.len() as int), dest, copy, v, first_result(vs));
                                 Some((regs + t.outside, t.log, t.id, a.3 + 1))
                             },
+                            None => None,
+                        }
+                    }
+                },
+                bind::Action::Store(base, key, value) => {
+                    let v = bind::read(&l, a.0, base);
+                    let k = bind::read(&l, a.0, key);
+                    let at = Address { table: v->Table_0, key: k };
+                    let h = heap(l, a);
+                    if !needs_field(Request::NewIndex, at, h) { None } else {
+                        match write_field(l, at, bind::read(&l, a.0, value), h) {
+                            Some(t) => Some((a.0.take(l.regs.len() as int) + t.outside, t.log, t.id, a.3 + 1)),
                             None => None,
                         }
                     }
