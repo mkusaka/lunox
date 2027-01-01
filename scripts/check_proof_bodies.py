@@ -4175,12 +4175,12 @@ impl Sweeping for Lua {
                     let level = if last.is_some_and(|end| index < end) {
                         level"""
         jump = """let level = self.labels[scope][name].level;
-        if level > self.top {
-            return Err("goto enters a local scope".into());
-        }
-        if level < self.top {
-            self.emit(Op::Close, level, 0, 0)?;"""
-        if compiler.count(levels) != 1 or compiler.count(jump) != 1:
+        let pc = self.reserve_goto(level)?;"""
+        kernel = (ROOT / "src/kernels/goto_lowering.rs").read_text(encoding="utf8")
+        close = """if level < self.top {
+            self.emit(Op::Close, level, 0, 0)?;
+        }"""
+        if compiler.count(levels) != 1 or compiler.count(jump) != 1 or kernel.count(close) != 1:
             raise ValueError("review nonterminal label level and CLOSE emission")
     if model == "fragments/registration":
         if name == "truth":

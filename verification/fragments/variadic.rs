@@ -49,6 +49,12 @@ pub(super) closed spec fn writes(l:&Layout, cells:Seq<Value>, w:u32) -> Seq<Valu
     }
 }
 
+pub(super) proof fn prep_keeps_cells(l:&Layout,cells:Seq<Value>,w:u32)
+    requires tag(w)==83,
+    ensures writes(l,cells,w)==cells,
+{
+}
+
 fn read(l:&Layout,key:Value) -> (out:Value)
     requires l.args.len() <= i64::MAX, key is Int || key is Text,
     ensures out == indexed(l,key),

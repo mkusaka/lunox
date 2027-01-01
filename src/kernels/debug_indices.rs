@@ -25,6 +25,24 @@ pub(crate) fn temporary(index: usize, argc: usize, write: bool, thread: bool) ->
     index < argc && (!write || index < if thread { 4 } else { 3 })
 }
 
+// ldebug.c:getfuncname declines attribution for a tail-call frame even
+// when the caller has a name. The caller has already located the frame.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out == (requested && !tail_call),
+))]
+pub(crate) fn call_name_requested(requested: bool, tail_call: bool) -> bool {
+    requested && !tail_call
+}
+
+// finishget/finishset name the bytecode operand only if it is still
+// the receiver at the type error, not after a metatable redirect.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out == !(index_type_error && redirected),
+))]
+pub(crate) fn name_index_operand(index_type_error: bool, redirected: bool) -> bool {
+    !index_type_error || !redirected
+}
+
 // VARARGPREP moves the function past its arguments. The old function
 // and cleared parameters are distinct from the live copies. The extras
 // still alias the callee's negative positions.

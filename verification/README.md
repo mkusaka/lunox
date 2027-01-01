@@ -1128,6 +1128,155 @@ The differential and bytecode suites exercise the case with source and
 chunks from both compilers. The dispatch proof assumes the outcome of
 this runtime callability check.
 
+### Register simulation closing matrix
+
+The rows are in [wire order](../src/opcode.rs). A blank is an open proof
+obligation; `—` means the column does not apply. The step column does not
+count decoder coverage or the isolated `execute`/`step_post` family of
+contracts. The failure column includes local errors (e.g. a rejected
+close registration) even where there is no metamethod. Decoder, bounds
+and validation assumptions are common; a `—` in the last column means
+no additional VM answer is used by the opcode, not that the concrete
+frame or the surrounding loop is proved.
+
+Existing partial evidence in [dispatch.rs](dispatch.rs):
+
+- The old `trace` only preserved a frame invariant on success: setting
+  `pc = 1` instead of advancing it verified (203/0). `register_step`
+  now fetches at the current PC and runs the same `dispatch_word` as
+  the runtime, relating the result to the fetched instruction. The same
+  mutation in the shared fetch fails (205/1). `dispatch_word` expands the
+  same match in the loop and the proof; bypassing its VARARGPREP arm
+  fails (206/1). The earlier inline-function form increased Callgrind
+  `step_frame_inner` instructions; expansion with a separate exit in
+  each arm restores the exact count in all five source benchmark cases.
+  The proof uses decoded code and the Frame/VM models. MMBIN, MMBINI,
+  MMBINK and EXTRAARG still need their suffix reads tied to that code,
+  rather than an independent arm.
+- NEWTABLE, TFORCALL and TFORLOOP now state failed suffix consumption,
+  allocation failure, iterator rejection and missing operands, and
+  success for a valid iterator loop target. Removing allocation,
+  ignoring iterator rejection, or dropping the TFORLOOP branch fails
+  the opcode postcondition (206/1 each).
+- `call_then_resume` starts at an already selected `Operation::Call` and
+  uses `deliver_lua_return` (`return_to` then `accept_return`). Skipping
+  delivery fails its postcondition (202/1). It does not compose the
+  originating opcode with the call or raise. In the table, **R** names
+  `register_call_and_return`: it runs `register_step` (including `call`
+  for CALL/TAILCALL) then applies the runtime return route and consumer
+  to the exact parked frame, including `Results`. Skipping the consumer
+  and reporting success fails (206/1). R assumes successful admission
+  and a reply vector from the selected callee; it does not deliver after
+  a local step error, a hook yield, or a tail exit. Tail transfer and
+  deferred CONCAT/close calls still need separate composition.
+- `read_post`, `write_post`, `unary_post`, `compare_post`, `math_post`
+  and `concat_post` constrain ordered requests, parked destinations and
+  local failures given VM answers. `retry_arithmetic` checks composition
+  with the helper answer, not how that answer was selected.
+- `close_call` describes Discard and the request for one selected
+  closer; `return_post` covers preparation, not closer resolution and
+  return/error delivery. The ERRNNIL arm of `step_post` constrains the
+  local error but not its raise.
+
+| Tag | Register step | Call → `return_to` → `accept_return` | Primitive fallback / raised error | Extra contracts and VM answers |
+| --- | --- | --- | --- | --- |
+| 0 MOVE | `register_step` | — | — | — |
+| 1 LOADI | `register_step` | — | — | — |
+| 2 LOADF | `register_step` | — | — | integer-to-float representation |
+| 3 LOADK | `register_step` | — | — | constant materialization |
+| 4 LOADKX | `register_step` | — | — | constant materialization |
+| 5 LOADFALSE | `register_step` | — | — | — |
+| 6 LFALSESKIP | `register_step` | — | — | — |
+| 7 LOADTRUE | `register_step` | — | — | — |
+| 8 LOADNIL | `register_step` | — | — | — |
+| 9 GETUPVAL | `register_step` | — | — | Cells, upvalue read |
+| 10 SETUPVAL | `register_step` | — | — | Cells, upvalue write/alias |
+| 11 GETTABUP | `register_step` | R | | Cells, upvalue read, constant lookup, blame |
+| 12 GETTABLE | `register_step` | R | | key lookup, blame |
+| 13 GETI | `register_step` | R | | integer key lookup, blame |
+| 14 GETFIELD | `register_step` | R | | constant lookup, blame |
+| 15 SETTABUP | `register_step` | R | | Cells, upvalue read, assignment, blame |
+| 16 SETTABLE | `register_step` | R | | assignment, blame |
+| 17 SETI | `register_step` | R | | assignment, blame |
+| 18 SETFIELD | `register_step` | R | | assignment, blame |
+| 19 NEWTABLE | `register_step` | — | | allocation |
+| 20 SELF | `register_step` | R | | constant lookup, blame |
+| 21 ADDI | `register_step` | R | | arithmetic answers (below) |
+| 22 ADDK | `register_step` | R | | arithmetic answers |
+| 23 SUBK | `register_step` | R | | arithmetic answers |
+| 24 MULK | `register_step` | R | | arithmetic answers |
+| 25 MODK | `register_step` | R | | arithmetic answers |
+| 26 POWK | `register_step` | R | | arithmetic answers |
+| 27 DIVK | `register_step` | R | | arithmetic answers |
+| 28 IDIVK | `register_step` | R | | arithmetic answers |
+| 29 BANDK | `register_step` | R | | arithmetic answers |
+| 30 BORK | `register_step` | R | | arithmetic answers |
+| 31 BXORK | `register_step` | R | | arithmetic answers |
+| 32 SHLI | `register_step` | R | | arithmetic answers |
+| 33 SHRI | `register_step` | R | | arithmetic answers |
+| 34 ADD | `register_step` | R | | arithmetic answers |
+| 35 SUB | `register_step` | R | | arithmetic answers |
+| 36 MUL | `register_step` | R | | arithmetic answers |
+| 37 MOD | `register_step` | R | | arithmetic answers |
+| 38 POW | `register_step` | R | | arithmetic answers |
+| 39 DIV | `register_step` | R | | arithmetic answers |
+| 40 IDIV | `register_step` | R | | arithmetic answers |
+| 41 BAND | `register_step` | R | | arithmetic answers |
+| 42 BOR | `register_step` | R | | arithmetic answers |
+| 43 BXOR | `register_step` | R | | arithmetic answers |
+| 44 SHL | `register_step` | R | | arithmetic answers |
+| 45 SHR | `register_step` | R | | arithmetic answers |
+| 46 MMBIN | | | | arithmetic answers; register helper |
+| 47 MMBINI | | | | arithmetic answers; immediate helper |
+| 48 MMBINK | | | | arithmetic answers; constant helper |
+| 49 UNM | `register_step` | R | | unary answer, blame |
+| 50 BNOT | `register_step` | R | | unary answer, blame |
+| 51 NOT | `register_step` | — | — | unary answer currently modeled |
+| 52 LEN | `register_step` | R | | unary answer, blame |
+| 53 CONCAT | `register_step` (open window) | | | primitive run, pair answer, text charge, blame |
+| 54 CLOSE | `register_step` (start close) | | | Cells, ScopeSlot, Closing, closer answers |
+| 55 TBC | `register_step` | — | | ScopeSlot, close registration answer |
+| 56 JMP | `register_step` | — | — | — |
+| 57 EQ | `register_step` | R | | binary comparison answer |
+| 58 LT | `register_step` | R | | binary comparison answer |
+| 59 LE | `register_step` | R | | binary comparison answer |
+| 60 EQK | `register_step` | — | — | binary comparison answer currently modeled |
+| 61 EQI | `register_step` | — | — | binary comparison answer currently modeled |
+| 62 LTI | `register_step` | R | | binary comparison answer |
+| 63 LEI | `register_step` | R | | binary comparison answer |
+| 64 GTI | `register_step` | R | | binary comparison answer |
+| 65 GEI | `register_step` | R | | binary comparison answer |
+| 66 TEST | `register_step` | — | — | — |
+| 67 TESTSET | `register_step` | — | — | — |
+| 68 CALL | `register_step` | R | | Cells, callable/admission answers, select, blame |
+| 69 TAILCALL | `register_step` | R (retained caller only) | | Cells, callable/admission answers, select, caller retention, blame |
+| 70 RETURN | `register_step` (prepare return) | | | Cells, ScopeSlot, Closing, closer answers |
+| 71 RETURN0 | `register_step` | — | — | caller delivery is outside the returning step |
+| 72 RETURN1 | `register_step` | — | — | caller delivery is outside the returning step |
+| 73 FORLOOP | `register_step` | — | | numeric loop advance |
+| 74 FORPREP | `register_step` | — | | numeric loop preparation, acceleration, blame |
+| 75 TFORPREP | `register_step` | — | | ScopeSlot, iterator close registration |
+| 76 TFORCALL | `register_step` | R | | Cells, iterator callability/admission |
+| 77 TFORLOOP | `register_step` | — | — | — |
+| 78 SETLIST | `register_step` | — | | Cells, list target/reserve/element writes |
+| 79 CLOSURE | `register_step` | — | | Cells, closure capture/allocation |
+| 80 VARARG | `register_step` | — | | Cells, variadic table expansion, blame |
+| 81 GETVARG | `register_step` | — | | hidden argument lookup |
+| 82 ERRNNIL | `register_step` | — | | global diagnostic |
+| 83 VARARGPREP | `register_step` | — | | Cells, hook varargs, table packing |
+| 84 EXTRAARG | | — | — | allocation/list answers belong to the consuming tag |
+
+Arithmetic answers: `primitive_math`, float integrality, metatable
+presence, hook yield/error and intervening register edits, binary or
+helper selection, and arithmetic blame. All tags assume validated code
+and frame entry, concrete Cells/ScopeSlot/Closing contracts where used,
+and hooks and GC between steps. Calling rows also depend on publication
+of the caller site, the selected VM/callee's effects, and the answer
+(return, yield or error) that the call driver supplies. Concrete error
+object construction, message formatting and hook delivery are not
+proved by the dispatch model. Assumed VM answers do not justify copying
+runtime control flow into a proof model.
+
 ## Register transfer kernel
 
 Run `verus --crate-type lib verification/stack.rs`. The unit verifies
@@ -2541,6 +2690,15 @@ of cells outside the frame, and no closure may capture a frame register.
 Only the frame's locals are unchanged by evaluation; the heap, table log
 and allocation id are passed to the next expression.
 
+An unparenthesized final call or method call can request all results.
+`open_lands` records where the contiguous producer/consumer run begins
+and its dynamic top; `answer_open` consumes that top at CALL B=0, including
+when there are no results or a nil hole. `multiple`, `list` and
+`call_operands` are the shared lowering functions. The model reserves room
+for the returned values after any byte-sized base, and does not model
+physical spill allocation or hooks between the words. A VARARG producer
+is not yet connected to this trace.
+
 For both binary `..` and the `Concat` list, the shared lowerer computes
 parts left to right, then one CONCAT reduces the register window from
 the right. `execute_concat` composes the primitive string batch and the
@@ -2550,6 +2708,25 @@ answer against signed base-ten digits and an unchanged heap. Pure string
 suffixes and coerced results need their canonical entries in the model's
 immutable pool. This states lowering and model execution, not runtime
 allocation, the standard formatter, float conversion or hook execution.
+
+`compare_vote` uses the request result's truth value and the word's K bit
+for both materialized booleans and direct branches. LT/LE preserve the
+canonical operand order (including swapped immediate GTI/GEI); EQ requests
+apply to distinct tables, never to EQK. The answer's heap feeds the branch
+or the enclosing expression. Integer primitive comparisons remain in the
+register model.
+
+`read_binding` connects GETTABLE/GETI/GETFIELD/GETTABUP and SELF to
+`read_ref`. A non-nil raw table entry wins; otherwise the world model
+uses `field_handler` to distinguish no handler (raw nil) from a handler
+with no answer (outside the source domain). In a method call the lookup
+and its heap precede the arguments; the original receiver is retained.
+For a field store, `write_field` similarly chooses a raw write or an
+answered `__newindex`, keeping the returned heap and discarding reply
+values. `stores_down` composes these effects right to left. Across a
+setter response an earlier captured receiver must stay stable; writes
+from the explicit assignment itself use the existing conflict protection.
+The model does not verify metatable lookup or non-table receivers.
 
 The helper methods of `Generator` that append words, patch jumps, grow the
 frame, intern literals, resolve names and move a pending result are the

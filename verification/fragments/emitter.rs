@@ -18,6 +18,9 @@ pub(crate) use kernels::*;
 #[path = "retarget.rs"]
 mod retarget;
 
+#[path = "line_records.rs"]
+mod line_records;
+
 verus! {
 pub(crate) enum Op {
     Move = 0, Loadi = 1, Loadf = 2, Loadfalse = 5, Loadtrue = 7, Loadnil = 8, Getupval = 9, Gettabup = 11,
@@ -132,7 +135,15 @@ fn same_key(a: &Literal, b: &Literal) -> (out: bool)
 
 pub(crate) struct Proto {
     pub(crate) code: Vec<u32>, pub(crate) constants: Vec<Constant>, pub(crate) num_params: u8, pub(crate) max_stack: u8,
-    pub(crate) protos: Vec<Proto>,
+    pub(crate) protos: Vec<Proto>, pub(crate) debug: DebugInfo,
+}
+
+pub(crate) struct DebugInfo {
+    pub(crate) line_deltas: Vec<i8>, pub(crate) absolute_lines: Vec<(u32,u32)>, pub(crate) locals: Vec<Local>,
+}
+
+pub(crate) struct Local {
+    pub(crate) name: Option<Vec<u8>>, pub(crate) start_pc: u32, pub(crate) end_pc: u32,
 }
 
 pub(crate) struct Generator<'a> {
@@ -140,6 +151,7 @@ pub(crate) struct Generator<'a> {
     pub(crate) top: usize, pub(crate) locals: Vec<(String, usize)>, pub(crate) inside_closing_scope: bool,
     pub(crate) exits: Vec<usize>,
     pub(crate) captured: Vec<String>, pub(crate) outer: HashSet<String>, pub(crate) lines: Option<&'a [u32]>,
+    pub(crate) line: u32, pub(crate) previous_line: u32, pub(crate) debug_slots: Vec<usize>,
 }
 
 pub(crate) proof fn name_captured(a: Gen, b: Gen, outer: &HashSet<String>, name: Seq<char>, id: Option<usize>)
@@ -307,34 +319,12 @@ pub(crate) proof fn kept_below(a: Gen, b: Gen, start: int)
 pub(crate) fn failure<T>(message: &str) -> (out: Result<T>) ensures out.is_err() { Err(()) }
 
 impl Generator<'_> {
-    // Debug slots do not change the trace.
-    pub(crate) fn begin_locals(&mut self) ensures final(self)@ == old(self)@ {}
-
     // Line records do not change the trace.
     pub(crate) fn move_to_line(&mut self, line: u32) ensures final(self)@ == old(self)@ {}
 
     // Not modeled: these only promise to append code in the same scope.
     pub(crate) fn varargs(&mut self, dest: usize, count: usize) -> (out: Result<()>)
         requires sane(old(self)@), ensures out.is_ok() ==> grows(old(self)@, final(self)@), { Ok(()) }
-    pub(crate) fn multiple(&mut self, expr: &Expr, base: usize, count: usize) -> (out: Result<bool>)
-        requires sane(old(self)@), old(self)@.top <= base <= 255,
-        ensures out.is_ok() ==> if out.unwrap() {
-            grows(old(self)@, final(self)@) && (*expr is Call || *expr is Method || *expr is Vararg)
-        } else { final(self)@ == old(self)@ && !(*expr is Call || *expr is Method || *expr is Vararg) },
-        decreases expr, 3int,
-    {
-        match expr {
-            Expr::Call(..) | Expr::Method(..) => super::statement::call(self, expr, base, count)?,
-            Expr::Vararg => {
-                self.register(base)?;
-                let ghost framed = self@;
-                self.varargs(base, count)?;
-                proof { grown(old(self)@, framed, self@); }
-            }
-            _ => { return Ok(false); }
-        }
-        Ok(true)
-    }
     pub(crate) fn emit_vararg_lookup(&mut self, dest: usize) -> (out: Result<()>)
         requires sane(old(self)@), ensures out.is_ok() ==> grows(old(self)@, final(self)@), { Ok(()) }
     pub(crate) fn constructor(&mut self, fields: &Vec<(Option<Expr>, Expr)>, dest: usize) -> (out: Result<()>)
