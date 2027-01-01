@@ -142,6 +142,10 @@ those inside a synchronous library callback such as a `require` loader, a
 `coroutine.close`, in both source and register execution. Unnamed register
 slots can read as nil where Lua still holds the value of a finished call.
 
+When a failed `table.sort` comparator has two Lua <close> locals in
+one frame, that frame can keep the newer target alive during the older
+target's closer. Lua 5.5.1 can collect the newer target at that point.
+
 Text readers for `load` and `lua_load` run when the parser needs their next
 byte, at the native depth of its active frames. `load-reader-order.lua` and
 `compare.c` compare reader calls, errors and that depth with Lua 5.5.1.

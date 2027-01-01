@@ -49,8 +49,8 @@ pub(super) struct Windows {
 }
 
 impl Windows {
-    // A plain lua_settop shrink leaves the removed values in physical
-    // slots. Record only operations with a known write footprint.
+    // Record the retired values from operations with a known footprint,
+    // preserving any previous values beyond their last written slot.
     pub(super) fn save_api(&mut self, thread: usize, top: usize, popped: &[Value]) {
         let (start, values) = self.api.entry(thread).or_default();
         let end = top + popped.len();

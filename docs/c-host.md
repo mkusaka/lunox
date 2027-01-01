@@ -143,8 +143,13 @@ Two differences remain, and the script normalizes only those.
   Pre-collection clears both windows before hook entry. The fixture
   checks source and binary closures, consecutive pops, and a caller
   slot below the protected function. Lunox records explicit shrinks of
-  base API frames. Other writes to inactive physical slots, including
-  those made by `luaL_openlibs`, still need corresponding projections.
+  base API frames. The fixture also compares the first two slots after
+  an empty library selection with a plain registry. It covers a missing
+  preload table, a non-table entry and reuse of an existing table. Reusing
+  the table leaves the second slot intact and keeps its userdata alive
+  during collection in the hook. The other implicit writes, including
+  deeper scratch slots and those made by `luaL_openlibs`, still need
+  corresponding projections.
 
 The run also refuses new call records at every depth of a recursion through
 plain calls, tail calls, metamethods, coroutines, `pcall`, `string.gsub`

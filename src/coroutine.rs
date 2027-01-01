@@ -81,6 +81,27 @@ impl Drop for PairsSlots {
 
 pub(crate) type Stack = Vec<Activation>;
 
+// Copy live close registrations into private cells before recovery. Root
+// the resulting cells only after this handoff, so consuming one can clear it.
+fn detach_recovery_slots(stack: &mut [Activation]) -> bool {
+    let mut changed = false;
+    for activation in stack {
+        match activation {
+            Activation::Lua(frame) => changed |= frame.detach_failed_closers(),
+            Activation::Closers(slots, detached) if !*detached => {
+                for slot in slots {
+                    let value = slot.borrow().clone();
+                    *slot = Slot::new(value.into());
+                }
+                *detached = true;
+                changed = true;
+            }
+            _ => {}
+        }
+    }
+    changed
+}
+
 pub(crate) enum ProtectedHandler {
     Value(Value),
     #[cfg(feature = "c-host")]
@@ -864,21 +885,7 @@ impl Lua {
     }
 
     fn detach_failed_region(&mut self, stack: &mut Stack, base: usize) {
-        let mut changed = false;
-        for activation in &mut stack[base..] {
-            match activation {
-                Activation::Lua(frame) => changed |= frame.detach_failed_closers(),
-                Activation::Closers(slots, false) => {
-                    for slot in slots {
-                        let value = slot.borrow().clone();
-                        *slot = Slot::new(value.into());
-                    }
-                    changed = true;
-                }
-                _ => {}
-            }
-        }
-        if changed {
+        if detach_recovery_slots(&mut stack[base..]) {
             self.activate_stack(stack);
         }
     }
@@ -2529,6 +2536,7 @@ impl Lua {
         let caller = self.threads.enter(id, self.depth, &mut self.debug_state);
         let mark = self.roots.mark();
         self.roots.value(&Value::Thread(id));
+        detach_recovery_slots(&mut stack);
         self.activate_stack(&mut stack);
         let depth = self.threads.yield_depth.take();
         // Lua calls the close methods one native level above lua_closethread.
