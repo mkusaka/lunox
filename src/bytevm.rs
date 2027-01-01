@@ -1445,28 +1445,44 @@ impl Lua {
         Ok(())
     }
 
-    pub(crate) fn track_local(&self, r: &mut Frame, a: usize) -> Result<()> {
-        let pc = (r.pc - 1) as u32;
-        let name = r
-            .function
-            .proto
-            .debug
-            .active_locals(pc)
-            .nth(a)
-            .and_then(|v| v.name.as_deref())
-            .unwrap_or(b"?");
-        let cell = r.regs.get(a).ok_or("invalid register")?;
-        r.closers.add(
-            self,
-            a,
-            cell,
-            &cell.borrow(),
-            &String::from_utf8_lossy(name),
-        )
+    pub(crate) fn track_local(&mut self, r: &mut Frame, a: usize) -> Result<()> {
+        self.track_close(r, a, None)
     }
 
-    pub(crate) fn track_iterator(&self, r: &mut Frame, reg: usize, value: &Value) -> Result<()> {
-        r.closers.add(self, reg, &r.regs[reg], value, "(for state)")
+    pub(crate) fn track_iterator(
+        &mut self,
+        r: &mut Frame,
+        reg: usize,
+        value: &Value,
+    ) -> Result<()> {
+        self.track_close(r, reg, Some(value))
+    }
+
+    fn track_close(&mut self, r: &mut Frame, reg: usize, value: Option<&Value>) -> Result<()> {
+        let pc = (r.pc - 1) as u32;
+        let debug = &r.function.proto.debug;
+        let fallback = if value.is_some() && !debug.locals.is_empty() {
+            b"(for state)".as_slice()
+        } else {
+            b"(temporary)"
+        };
+        let name = debug
+            .active_locals(pc)
+            .nth(reg)
+            .and_then(|v| v.name.as_deref())
+            .unwrap_or(fallback);
+        let result = {
+            let cell = r.regs.get(reg).ok_or("invalid register")?;
+            let contents = cell.borrow();
+            r.closers.add(
+                self,
+                reg,
+                cell,
+                value.unwrap_or(&contents),
+                &String::from_utf8_lossy(name),
+            )
+        };
+        result.map_err(|error| self.instruction_error(r, error))
     }
 
     #[cold]

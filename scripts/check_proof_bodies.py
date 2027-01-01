@@ -8464,24 +8464,44 @@ fn primitive_math_with_mul(
             or validate.count(for_tail_validate) != 1
             or register_loop.count(for_acceleration_guard) != 1):
         raise ValueError("review scalar numeric FORPREP and FORLOOP dispatch")
-    tbc_dispatch = """    pub(crate) fn track_local(&self, r: &mut Frame, a: usize) -> Result<()> {
+    tbc_dispatch = """    pub(crate) fn track_local(&mut self, r: &mut Frame, a: usize) -> Result<()> {
+        self.track_close(r, a, None)
+    }
+
+    pub(crate) fn track_iterator(
+        &mut self,
+        r: &mut Frame,
+        reg: usize,
+        value: &Value,
+    ) -> Result<()> {
+        self.track_close(r, reg, Some(value))
+    }
+
+    fn track_close(&mut self, r: &mut Frame, reg: usize, value: Option<&Value>) -> Result<()> {
         let pc = (r.pc - 1) as u32;
-        let name = r
-            .function
-            .proto
-            .debug
+        let debug = &r.function.proto.debug;
+        let fallback = if value.is_some() && !debug.locals.is_empty() {
+            b"(for state)".as_slice()
+        } else {
+            b"(temporary)"
+        };
+        let name = debug
             .active_locals(pc)
-            .nth(a)
+            .nth(reg)
             .and_then(|v| v.name.as_deref())
-            .unwrap_or(b"?");
-        let cell = r.regs.get(a).ok_or("invalid register")?;
-        r.closers.add(
-            self,
-            a,
-            cell,
-            &cell.borrow(),
-            &String::from_utf8_lossy(name),
-        )
+            .unwrap_or(fallback);
+        let result = {
+            let cell = r.regs.get(reg).ok_or("invalid register")?;
+            let contents = cell.borrow();
+            r.closers.add(
+                self,
+                reg,
+                cell,
+                value.unwrap_or(&contents),
+                &String::from_utf8_lossy(name),
+            )
+        };
+        result.map_err(|error| self.instruction_error(r, error))
     }"""
     errnnil_dispatch = """        Opcode::Errnnil if r.read(a)? != Value::Nil => {
             return Err(vm.global_error(r, ins.bx()));
