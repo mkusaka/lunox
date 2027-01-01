@@ -427,6 +427,15 @@ family; the reduced return-hook reproduction is in [porting.md](porting.md). The
 exited 0. The combined LLVM report warned of mismatched function profile
 data, so the counts do not establish completeness for every instantiation.
 
+The single amd64 full gate exited 1: nextest passed 798/800, failing
+`enforce_limits_and_preserve_guest_status` and
+`oversized_string_buffers_are_catchable_inside_the_guest`; the seeded
+properties also failed as above. Every other gate command passed,
+including C-host with and without UBSan, the native suite with
+`--rust-suite`, and the full upstream suite. The gate does not run
+`edge_cases.py`; its mismatch remains separate. No new Verus or Kani
+claim was made by the coverage fixtures.
+
 ### Runtime region triage
 
 These are source-region dispositions, not proofs that the rest of each
@@ -436,7 +445,7 @@ LLVM can emit regions from a Rust object that the final C link discards.
 
 | File | Newly exercised by a compared Lua fixture | Other checked regions |
 | --- | --- | --- |
-| `src/bytevm.rs` | `bytevm-coverage.lua`: `bind_arguments` with a long nil prefix; `step_frame_inner` after removing `__close`. | `run_bytecode_with_args` is a Rust entry point (the CLI calls `run_bytecode_values`). Hook suspension and arithmetic retry require `T.sethook` from `Lua::enable_test_api`. `take_destination`'s no-call guard rejects a resume without a saved destination; its error also has a direct Rust test. |
+| `src/bytevm.rs` | `bytevm-coverage.lua`: `bind_arguments` with a long nil prefix; `step_frame_inner` after removing `__close`. | `run_bytecode_with_args` is a Rust entry point (the CLI calls `run_bytecode_values`). Hook suspension and arithmetic retry require a yielding hook from `T.sethook` (`Lua::enable_test_api`) or the C hook API. `take_destination`'s no-call guard rejects a resume without a saved destination; its error also has a direct Rust test. |
 | `src/vm.rs` | `vm-load-coverage.lua`: mode/name validation, numeric mode, reader error, non-string return, and binary rejection before parsing. | `register_close` and `close_scope` serve the `T.testC` API; `register_close` also serves C `lua_toclose`. Callback dispatch requires `Lua::set_function`; the embedding quotas use `Lua::set_allocation_budget`, `Lua::set_output_limit`, and `Lua::set_budget`. |
 | `src/debug.rs` | `debug-transfer-coverage.lua`: call-hook transfer from a fixed function with a missing argument and from a variadic function. | Test hook varargs require `Lua::enable_test_api`. Writing userdata user values needs a userdata source such as the C API `lua_newuserdatauv` or `T.newuserdata`; ordinary tables do not enter the userdata arm. |
 | `src/storage.rs` | `storage-coverage.lua`: resume `next` inside a dense integer range and then delete entries and traverse the materialized table. | `query` is `T.querytab`; `growth_bytes` supports test-memory accounting enabled through `Lua::enable_test_api`. Boot installation assertions rely on unindexed destination tables and unique static definitions; migration assertions rely on capacity reserved before `adopt`. |
