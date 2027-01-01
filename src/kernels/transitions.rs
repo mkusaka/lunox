@@ -14,9 +14,9 @@ use crate::vm::Values;
 #[cfg(not(verus_keep_ghost))]
 use crate::vm::bytevm::ByteExit;
 #[cfg(not(verus_keep_ghost))]
-use crate::vm::bytevm::live_result;
-#[cfg(not(verus_keep_ghost))]
 use crate::vm::bytevm::{CallName, Step};
+#[cfg(not(verus_keep_ghost))]
+use crate::vm::bytevm::{live_result, take_close_target};
 #[cfg(not(verus_keep_ghost))]
 use crate::vm::coroutine::Activation;
 #[cfg(not(verus_keep_ghost))]
@@ -44,7 +44,7 @@ pub(crate) fn kind(frame: Option<&Activation>) -> FrameKind {
         Some(Activation::Protected(..)) => FrameKind::Protected,
         Some(Activation::Forward) => FrameKind::Forward,
         Some(Activation::Closing(..)) => FrameKind::Closing,
-        Some(Activation::Closers(_)) => FrameKind::Closers,
+        Some(Activation::Closers(..)) => FrameKind::Closers,
     }
 }
 
@@ -158,28 +158,6 @@ pub(crate) fn resume_refusal(
     } else {
         None
     }
-}
-
-// The heap path crosses the same native boundary as with_dispatch_depth.
-#[inline(always)]
-#[cfg_attr(verus_keep_ghost, verus_spec(saved =>
-    requires *old(native) as int + *old(sync) as int <= usize::MAX,
-    ensures saved == (*old(native), *old(sync)),
-        *final(native) == *old(native) + *old(sync), *final(sync) == 0,
-))]
-pub(crate) fn fold_resume_depth(native: &mut usize, sync: &mut usize) -> (usize, usize) {
-    let pending = exchange(sync, 0);
-    let depth = *native;
-    *native += pending;
-    (depth, pending)
-}
-
-#[inline(always)]
-#[cfg_attr(verus_keep_ghost, verus_spec(
-    ensures (*final(native), *final(sync)) == saved,
-))]
-pub(crate) fn restore_resume_depth(native: &mut usize, sync: &mut usize, saved: (usize, usize)) {
-    (*native, *sync) = saved;
 }
 
 #[inline(always)]
@@ -300,6 +278,30 @@ pub(crate) fn begin_close(state: &mut State, shutdown: bool) -> Option<(Stack, O
     })
 }
 
+// The continuation stays below the frames of a callee that already ran.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures final(stack)@ == old(stack)@.push(continuation) + callee@,
+        out == match target {
+            Some(value) => Ok(ByteExit::TailCall(value, args)),
+            None => Err(args),
+        },
+))]
+#[inline]
+pub(crate) fn park_activation(
+    stack: &mut Stack,
+    continuation: Activation,
+    mut callee: Stack,
+    target: Option<Value>,
+    args: Values,
+) -> Result<ByteExit, Values> {
+    stack.push(continuation);
+    stack.append(&mut callee);
+    match target {
+        Some(value) => Ok(ByteExit::TailCall(value, args)),
+        None => Err(args),
+    }
+}
+
 // Frames that left the native stack are recorded innermost first.
 #[cfg_attr(verus_keep_ghost, verus_spec(
     ensures final(stack)@==old(stack)@+frames@.reverse(),
@@ -339,7 +341,11 @@ pub(crate) fn unwind_step(stack: &mut Stack, floor: usize) -> Option<Unwound> {
     }
     let closer = match stack.last_mut() {
         Some(Activation::Lua(frame)) => frame.next_closer(),
-        Some(Activation::Closers(slots)) => slots.pop().as_ref().map(live_result),
+        Some(Activation::Closers(slots, detached)) => match slots.pop() {
+            Some(slot) if *detached => Some(take_close_target(slot)),
+            Some(slot) => Some(live_result(&slot)),
+            None => None,
+        },
         _ => None,
     };
     if let Some(value) = closer {
@@ -390,6 +396,20 @@ pub(crate) fn protected_count(stack: &[Activation]) -> usize {
     #[cfg(verus_keep_ghost)]
     proof! { assert(stack@.take(i as int)=~=stack@); }
     count
+}
+
+// Resume starts a new guard scope, even if the caller tracks no guards.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out == *old(active), *final(active) == Some(guards(acts(stack@)) as usize),
+))]
+pub(crate) fn enter_resume_guards(
+    active: &mut Option<usize>,
+    stack: &[Activation],
+) -> Option<usize> {
+    let outer = *active;
+    *active = Some(protected_count(stack));
+    outer
 }
 
 // A pairs call parks its operands. Only a __pairs method takes a native level.

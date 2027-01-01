@@ -118,7 +118,7 @@ pub(super) fn agree(stack:&mut super::CloseStack,handler:Value,depth:usize,threa
         }),
 {
     let mut prefix=Vec::new();
-    let owner=CloseHandler{function:handler,slot:None,thread,depth,finalizing,transformed:false};
+    let owner=CloseHandler{function:handler,slot:None,thread,depth,finalizing,transformed:false,defer_closers:false};
     let events=ordinary(owner,initial,reports);
     let (calls,result)=super::unwind(&mut prefix,stack,Some(handler),None,initial,reports)?;
     assert(events@[reports.len() as int].1==result);

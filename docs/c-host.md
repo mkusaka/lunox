@@ -83,29 +83,73 @@ Two differences remain, and the script normalizes only those.
 
 * C and guest loaders reserve the main prototype after its closure
   and before requesting more input, for source and binary chunks. The comparison refuses that allocation
-  and retries the load. C text loads also reserve the initial 32-byte lexer
-  buffer before the next reader call and release it at the protected load
-  boundary. The main text prototype reserves its initial 16-byte
-  instruction vector before the next reader call. Guest text loads also
-  reserve the first scanner-anchor rehash before refilling the reader.
-  Lexer growth, guest
-  lexer and instruction buffers, instruction-vector resizing, child
-  prototype storage and other scanner allocations remain open.
-  Streamed C text loads also reserve each child prototype header on entry
-  to its body, before parsing the parameter list. The main closure owns
-  these reservations. Independent child prototype lifetimes, other load
-  paths for child prototypes, child arrays and other scanner allocations
-  remain open.
+  and retries the load. C text loads reserve the source name after the
+  main prototype and before the initial 32-byte lexer buffer. The lexer
+  buffer is released at the protected load boundary. The short and long
+  source name tests cover allocator retry, a nested load, collection from
+  a reader and the published function's debug source. The main text
+  prototype reserves its initial 16-byte instruction vector before the
+  next reader call. Guest text loads also reserve the first scanner-anchor
+  rehash before refilling the reader.
+  Streamed C and guest text loads reserve each child prototype header
+  on entry to its body, before parsing the parameter list. The comparison
+  refuses the second child allocation and checks whether the reader
+  refills, including a successful allocator retry. The main closure
+  owns these reservations. Guest constructor retries use the constructor
+  acknowledgment path. Lexer growth, guest instruction buffers,
+  instruction-vector resizing, child prototype lifetimes, contiguous
+  child prototypes, child arrays and other scanner allocations remain open.
   Ordinary and fixed C binary loaders reserve the anchor array for the
   first saved string before requesting more input. The comparison
   checks allocator refusal and retry for streamed and contiguous
   buffers.
   The `load-reader` and `api-reader` rows compare the distinct outcomes
-  instead of request positions.
+  for the full trace. Hard refusals through ordinal 17 for the guest reader
+  and ordinal 15 for the C reader compare raw ordinals, sizes, request
+  counts, status, stack values and finalizers. The three recovered rows
+  in each calling mode compare the same fields with the total request
+  count omitted. The guest parser reserves the initial 32-byte lexer
+  buffer after the source name and before growing the scanner anchor.
+  A refusal runs emergency GC before retry, and the parser releases
+  the buffer when the protected load finishes. Its main prototype reserves a 64-byte
+  descriptor vector for `_ENV`, then shrinks it to 16 bytes after EOF.
+  The late refusal compares request sizes, retry count, status, stack
+  values and finalizers. The quota fixture also checks heap balance
+  after accepting the shrink immediately, accepting its retry, and
+  refusing both attempts. In the no-refusal rows Lua makes 31 and 24
+  requests. Lunox makes 25 and 16. The guest reader next differs at
+  ordinal 18, where Lua allocates the constant cache. The C reader
+  differs at ordinal 16, where Lua allocates the constant cache
+  before growing the scanner anchor and instruction vector.
 * `lua_gettop` in a C call hook on a Lua function counts its registers in
-  Lua, including stale values. In the `api-hook` row these are two tables
-  left on the stack by `luaL_openlibs`. A full collection clears them in
-  Lua. Lunox always shows nil. The `api-hook` row drops these two slots.
+  Lua, including stale values. In the `api-hook` row these are the
+  global `string` table and the string type's metatable, left on the
+  stack by `luaL_openlibs`. A full collection clears them in Lua. Lunox
+  always shows nil. The `api-hook` row drops these two slots.
+  The `api-hook-after-gc` row collects before the protected call and
+  compares the complete success and refusal traces with the slots intact.
+  A separate test replaces a fixed parameter through lua_replace
+  and lua_setlocal from a C call hook. A full collection finalizes
+  the displaced userdata during the hook and preserves the replacement
+  until after Lua returns it. Both source and binary functions run
+  through the same checks.
+  The `hook_window` fixture parks a different integer and userdata at
+  the same inactive offsets on the main thread and a coroutine. Both
+  implementations expose the selected thread's pair during a direct
+  protected call or initial resume of a fixed-arity Lua function. Full
+  collection in the hook finalizes the other thread's userdata, and a
+  later collection finalizes the selected thread's userdata. Replacing
+  the exposed userdata with nil lets both finalize during the hook.
+  Pre-collection clears both windows before hook entry. The fixture
+  checks source and binary closures, consecutive pops, and a caller
+  slot below the protected function. Lunox records explicit shrinks of
+  base API frames. The fixture also compares the first two slots after
+  an empty library selection with a plain registry. It covers a missing
+  preload table, a non-table entry and reuse of an existing table. Reusing
+  the table leaves the second slot intact and keeps its userdata alive
+  during collection in the hook. The other implicit writes, including
+  deeper scratch slots and those made by `luaL_openlibs`, still need
+  corresponding projections.
 
 The run also refuses new call records at every depth of a recursion through
 plain calls, tail calls, metamethods, coroutines, `pcall`, `string.gsub`
@@ -343,6 +387,8 @@ and control flow through callbacks.
   clears stale references to edited guards before collecting. A separate
   case collects between the returning call and the failed call and checks
   that the inactive reference neither prevents finalization nor reappears.
+  Another case checks that a short returning call leaves an earlier
+  temporary beyond its register range visible when the next call fails.
   C package openers take default paths from the client's Lua headers.
   Versioned `LUA_PATH` and `LUA_CPATH` variables take precedence over the
   corresponding unversioned variables. A truthy registry `LUA_NOENV`

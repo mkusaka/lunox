@@ -9,7 +9,7 @@ use crate::vm::Closing;
 pub(crate) enum Stopped {
     /// Every target ran.
     Done,
-    /// The thread keeps the rest for a reset.
+    /// The thread keeps the rest for recovery or reset.
     Retained,
     /// The state is exiting and drops the rest.
     Exited,
@@ -72,8 +72,8 @@ pub(crate) fn close_each<C, E: Closing<C>>(effects: &mut E, list: Vec<C>) -> Sto
         }
         effects.prepare();
         if effects.leaves_rest() {
-            // The message handler closed the coroutine before this
-            // target could run.
+            // The message handler left this target to coroutine recovery
+            // or closed the coroutine before the target could run.
             rest.push(target);
             #[cfg(verus_keep_ghost)]
             proof! { assert(ids(rest@) =~= ids(left)); }

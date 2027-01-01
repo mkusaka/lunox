@@ -63,6 +63,8 @@ pub(super) struct Peer {
     allocation_error: std::rc::Weak<Vec<u8>>,
     external: Vec<(Handle, std::rc::Weak<Vec<u8>>, bool)>,
     copies: host_copies::Copies,
+    // The C protected load holds its source across emergency GC and refills.
+    pub(super) load_sources: Vec<Option<Rc<Vec<u8>>>>,
     pub(super) custom_allocator: bool,
     pub(super) extra_string_kib: u32,
     streams: std::collections::HashMap<i64, host_random::Stream>,
@@ -416,6 +418,7 @@ impl Lua {
             allocation_error: std::rc::Weak::new(),
             external: vec![],
             copies: host_copies::Copies::initial()?,
+            load_sources: Vec::new(),
             custom_allocator: false,
             extra_string_kib: 0,
             #[cfg(target_os = "linux")]
@@ -1262,6 +1265,79 @@ impl Lua {
         )
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn host_parser_child(&mut self, closure: usize) -> Result<()> {
+        let peer = self.peer.as_ref().ok_or("no host")?;
+        if !peer.custom_allocator {
+            return Ok(());
+        }
+        let wire = *peer
+            .identities
+            .get(&super::gc::Object::Function(closure))
+            .ok_or("missing parser closure")?;
+        if !Self::host_reserve(Reply::ParserChild, wire, &[])? {
+            return self.host_quota_error();
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn host_parser_upvalues(&mut self, closure: usize, finish: bool) -> Result<()> {
+        let peer = self.peer.as_ref().ok_or("no host")?;
+        if !peer.custom_allocator {
+            return Ok(());
+        }
+        let wire = *peer
+            .identities
+            .get(&super::gc::Object::Function(closure))
+            .ok_or("missing parser closure")?;
+        let payload = [u8::from(finish)];
+        if Self::host_reserve(Reply::ParserUpvalues, wire, &payload)? {
+            return Ok(());
+        }
+        if finish {
+            self.host_parser_retry()?;
+            if Self::host_reserve(Reply::ParserUpvalues, wire, &payload)? {
+                return Ok(());
+            }
+        }
+        self.host_quota_error()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn host_parser_lexer(&mut self, closure: usize, finish: bool) -> Result<()> {
+        let wire = *self
+            .peer
+            .as_ref()
+            .and_then(|peer| peer.identities.get(&super::gc::Object::Function(closure)))
+            .ok_or("missing parser closure")?;
+        let payload = [u8::from(finish)];
+        if Self::host_reserve(Reply::ParserLexer, wire, &payload)? {
+            return Ok(());
+        }
+        if !finish {
+            self.host_parser_retry()?;
+            if Self::host_reserve(Reply::ParserLexer, wire, &payload)? {
+                return Ok(());
+            }
+        }
+        self.host_quota_error()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn host_parser_retry(&mut self) -> Result<()> {
+        // Parser roots still own the partly constructed closure and anchor.
+        // The client has acknowledged the refusal and can process frees.
+        if self.finalizing() {
+            self.interrupt_finalizers();
+        } else {
+            self.emergency_collection();
+            self.host_release_swept_identities()?;
+            self.host_dispose_swept()?;
+        }
+        Ok(())
+    }
+
     // Opening the main text function anchors its constant cache before
     // scanning the first token. Only the host anchor storage needs resizing.
     #[cfg(target_os = "linux")]
@@ -1566,6 +1642,53 @@ impl Lua {
                 None
             };
             let close = exposed.as_mut().unwrap_or(close);
+            #[cfg(target_os = "linux")]
+            let base_row = !borrowed
+                && stack.status != "HOOK"
+                && if current {
+                    self.debug_state.stack.is_empty()
+                } else {
+                    self.threads
+                        .saved_debug(id)
+                        .is_none_or(|d| d.stack.is_empty())
+                };
+            #[cfg(target_os = "linux")]
+            if base_row {
+                let windows = &mut self.peer.as_mut().unwrap().windows;
+                match op.as_str() {
+                    "resize" if close.is_empty() => {
+                        let size = if a < 0 { stack.top() + 1 + a } else { a };
+                        if let Ok(size) = count(size) {
+                            match stack.values.get(size..) {
+                                Some(popped) if !popped.is_empty() => {
+                                    windows.save_api(id, size, popped);
+                                }
+                                Some(_) => {}
+                                None => windows.discard_api(id),
+                            }
+                        }
+                    }
+                    "call" | "pcall" | "callk" | "pcallk" => {
+                        let base = count(a)
+                            .ok()
+                            .and_then(|nargs| stack.values.len().checked_sub(nargs + 1));
+                        if let Some(base) = base.filter(|base| *base > 0)
+                            && let Some(Function(owner)) = stack.values.get(base - 1)
+                            && self.byte_functions.contains_key(owner)
+                        {
+                            windows.enter_api(id, *owner, base);
+                        } else {
+                            windows.discard_api(id);
+                        }
+                    }
+                    "open" if a == 0 => {}
+                    "resume" | "callhandler" | "top" | "dbhook" | "dbgethook" | "dbcount"
+                    | "dbmask" | "status" | "gc" | "gcparam" | "emergency" | "type" | "integer"
+                    | "truth" | "toint" | "tonum" | "checkstack" | "stackbytes" | "framebytes" => {}
+                    _ => windows.discard_api(id),
+                }
+            }
+
             let result = match op.as_str() {
                 // The caller has drained its previous reply. Keep both
                 // stacks rooted, skip hooks and defer guest finalizers.
@@ -1689,8 +1812,16 @@ impl Lua {
                     Ok((i64::from(truth(&at(&r, 0))), vec![]))
                 }
                 "checkstack" => Ok((reserve_stack(stack, prefix, a, b), vec![])),
+                #[cfg(target_os = "linux")]
+                "open" if a == 0 && base_row => self
+                    .on_host_thread(id, |vm| vm.host_open_empty(stack.values.len()))
+                    .map(|()| (0, vec![])),
                 _ => self.on_host_thread(id, |vm| vm.host_step(stack, &op, a, b, data, close)),
             };
+            #[cfg(target_os = "linux")]
+            if base_row && (direct || op == "resume") {
+                self.peer.as_mut().unwrap().windows.discard_api(id);
+            }
             if let Some(indices) = exposed
                 && let Some(frame) = self.threads.direct_frame(id)
             {
@@ -1912,21 +2043,34 @@ impl Lua {
                 peer.stack_bytes.remove(&id);
                 send(Reply::ReleaseThread, id as i64, &[])?;
             }
-            for id in peer.released_identities.drain(..) {
-                send(Reply::ReleaseIdentity, id, &[])?;
-            }
-            for handle in peer.disposed.drain(..) {
-                #[cfg(target_os = "linux")]
-                peer.files.remove(&handle);
-                #[cfg(target_os = "linux")]
-                peer.caller_userdata.remove(&handle);
-                peer.streams.remove(&handle);
-                send(Reply::Dispose, handle, &[])?;
-            }
+            self.host_release_swept_identities()?;
+            self.host_dispose_swept()?;
         }
         let output = self.take_output();
         if !output.is_empty() {
             send(Reply::Output, 0, &output)?
+        }
+        Ok(())
+    }
+
+    fn host_release_swept_identities(&mut self) -> Result<()> {
+        let peer = self.peer.as_mut().ok_or("no host")?;
+        for id in peer.released_identities.drain(..) {
+            send(Reply::ReleaseIdentity, id, &[])?;
+        }
+        Ok(())
+    }
+
+    fn host_dispose_swept(&mut self) -> Result<()> {
+        let peer = self.peer.as_mut().ok_or("no host")?;
+        for handle in peer.disposed.drain(..) {
+            peer.patterns.remove(&handle);
+            #[cfg(target_os = "linux")]
+            peer.files.remove(&handle);
+            #[cfg(target_os = "linux")]
+            peer.caller_userdata.remove(&handle);
+            peer.streams.remove(&handle);
+            send(Reply::Dispose, handle, &[])?;
         }
         Ok(())
     }
@@ -2432,12 +2576,32 @@ impl Lua {
                 if op == "loadtop" {
                     // lua_load catches every error up to "loadend".
                     self.debug_state.add_guards(1);
+                    if let Some(peer) = &mut self.peer {
+                        peer.load_sources.push(None);
+                    }
                 }
                 n = s.top();
             }
             "loadend" => {
                 self.debug_state.drop_guard();
+                if let Some(peer) = &mut self.peer {
+                    peer.load_sources.pop();
+                }
                 n = s.top();
+            }
+            "parsersource" => {
+                let peer = self.peer.as_mut().ok_or("no host")?;
+                let slot = peer.load_sources.last_mut().ok_or("missing load scope")?;
+                // An allocation retry reuses the same source object.
+                let label = match slot {
+                    Some(label) => label.clone(),
+                    None => {
+                        let label = peer.copies.c_string(a, data)?;
+                        *slot = Some(label.clone());
+                        label
+                    }
+                };
+                return peer.copies.expose(&label);
             }
             "toclose" | "closeslot" => {
                 let slot = count(if a < 0 { s.top() + 1 + a } else { a })?;
@@ -2469,6 +2633,10 @@ impl Lua {
                     self.host_close_slots(s, closing.split_off(start))?;
                 }
                 s.values.resize(size, Nil)
+            }
+            "callhandler" => {
+                // Transport metadata is not a physical Lua stack write.
+                s.values.push(x);
             }
             "copy" => s.put(b, x)?,
             "rotate" => {

@@ -18,6 +18,30 @@ for _, as_table in ipairs{false, true} do
     assert(ok and depth == 195)
 end
 
+local function mixed_overflow()
+    local count, state = 0
+    local function descend()
+        count = count + 1
+        if count % 2 == 1 then
+            return pairs(state)
+        end
+        return string.gsub("a", ".", descend)
+    end
+    state = setmetatable({}, {__pairs = descend})
+    local ok, reason = pcall(string.gsub, "a", ".", descend)
+    assert(not ok and reason:find("C stack overflow", 1, true))
+    return count
+end
+
+assert(mixed_overflow() == 196)
+local resumed = coroutine.create(function()
+    coroutine.yield()
+    return mixed_overflow()
+end)
+assert(coroutine.resume(resumed))
+local success, depth = coroutine.resume(resumed)
+assert(success and depth == 195)
+
 local token, transformed = {}, {}
 local entered, closed, seen = 0, 0, 0
 local n = 96

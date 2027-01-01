@@ -23,7 +23,7 @@
 //! VM, arbitrary answers that leave the frame's registers, pc, top and
 //! spill alone except where said: upvalue, set_upvalue (which may write the value to one
 //! register, the case of a cell shared with this frame), lookup_op, lookup_constant, assign_op,
-//! prepare_unary, prepare_binary, arithmetic_helper, new_table,
+//! prepare_register_unary, prepare_binary, arithmetic_helper, new_table,
 //! new_closure, hidden_argument, start_close, track_local, track_iterator,
 //! expose, hooked, has_metatable, concat_registers (a run it returns
 //! starts inside the window, an assumption of concat_step), charge_text,
@@ -701,7 +701,7 @@ impl Lua {
     fn assign_op(&mut self, base: Value, key: Value, value: Value) -> (out: Result<Operation>)
         ensures out == answer(*old(self)), logged(*old(self), *final(self), Ev::Assign(base, key, value)),
     { self.take(Ghost(Ev::Assign(base, key, value))) }
-    fn prepare_unary(&mut self, op: &'static str, value: Value) -> (out: Result<Operation>)
+    fn prepare_register_unary(&mut self, op: &'static str, value: Value) -> (out: Result<Operation>)
         ensures out == answer(*old(self)), logged(*old(self), *final(self), Ev::Unary(op, value)),
     { self.take(Ghost(Ev::Unary(op, value))) }
     fn prepare_binary(&mut self, op: &'static str, a: Value, b: Value) -> (out: Result<Operation>)

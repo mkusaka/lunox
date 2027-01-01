@@ -1128,7 +1128,11 @@ verus! {
 //     {
 //         return Err(error.into());
 //     }
-//     enter_pairs(stack, &mut self.native_depth, PairsSlots(bindings, charged));
+//     enter_pairs(
+//         stack,
+//         &mut self.native_depth,
+//         PairsSlots(bindings, charged, None),
+//     );
 //     action = if let Some(method) = method {
 //         ByteExit::TailCall(method, vec![value])
 //     } else {
@@ -1217,7 +1221,15 @@ verus! {
 //     let _pairs = match leave_frame(stack, &mut self.native_depth, native_floor)
 //     {
 //         Some(Activation::Pairs(row)) => {
-//             values.resize(4, Value::Nil);
+//             if let Some(IteratorLookup { mark, prefix }) = row.2 {
+//                 let index = row.0.last().unwrap().1.borrow().clone();
+//                 let frame = self.debug_state.locals.last_mut().unwrap();
+//                 Rc::make_mut(&mut frame.bindings).truncate(prefix);
+//                 values = self.iterator_result(index, super::at(&values, 0));
+//                 self.roots.restore(mark);
+//             } else {
+//                 values.resize(4, Value::Nil);
+//             }
 //             Some(row)
 //         }
 //         Some(Activation::Protected(_, base)) => {

@@ -63,6 +63,12 @@ fn live_result(cell:&Slot) -> (out:Value)
     cell.0
 }
 
+fn take_close_target(cell:Slot) -> (out:Value)
+    ensures out==cell.0,
+{
+    cell.0
+}
+
 struct Frame {
     closers:Vec<Slot>,
     native_dispatch:bool,
@@ -92,8 +98,8 @@ impl Frame {
     }
 }
 
-// Bindings, then whether the frame holds a native level.
-struct PairsSlots((), bool);
+// Opaque bindings and lookup state surround the native-level charge.
+struct PairsSlots((), bool, Option<()>);
 struct Substitution { charged: bool }
 struct ApiContinuation { close:Vec<Slot> }
 enum ProtectedHandler { Value(Value), Slot(Slot) }
@@ -108,7 +114,7 @@ enum Activation {
     Protected(Option<ProtectedHandler>,Option<usize>),
     Call(usize),
     Closing(Value,String),
-    Closers(Vec<Slot>),
+    Closers(Vec<Slot>, bool),
 }
 type Stack=Vec<Activation>;
 enum ByteExit { Return(Values), TailCall(Value,Values) }
@@ -129,7 +135,7 @@ spec fn act(a:Activation) -> Act {
     match a {
         Activation::Lua(f) => Act::Frame(tokens(f.closers@)),
         Activation::Api(f) => Act::Frame(tokens(f.close@)),
-        Activation::Closers(slots) => Act::Frame(tokens(slots@)),
+        Activation::Closers(slots, _) => Act::Frame(tokens(slots@)),
         Activation::Protected(_,base) => Act::Protected(base.is_none()),
         Activation::Closing(error,_) => Act::Closing(token(error)),
         Activation::Pairs(_) => Act::Quiet,
@@ -164,7 +170,7 @@ spec fn unwound(before:Seq<Activation>,after:Seq<Activation>,out:Unwound) -> boo
             &&& match (last,after.last()) {
                 (Activation::Lua(a),Activation::Lua(b)) => a.closers@.len()>0 && value==a.closers@.last().0
                     && b.closers@==a.closers@.drop_last() && b.native_dispatch==a.native_dispatch,
-                (Activation::Closers(a),Activation::Closers(b)) => a@.len()>0 && value==a@.last().0
+                (Activation::Closers(a, _),Activation::Closers(b, _)) => a@.len()>0 && value==a@.last().0
                     && b@==a@.drop_last(),
                 _ => false,
             }
@@ -185,7 +191,7 @@ proof fn kept(before:Seq<Activation>,after:Seq<Activation>)
         forall |i:int| 0<=i<before.len()-1 ==> #[trigger] after[i]==before[i],
         match (before.last(),after.last()) {
             (Activation::Lua(a),Activation::Lua(b)) => a.closers@.len()==0 && b.closers@==a.closers@,
-            (Activation::Closers(a),Activation::Closers(b)) => a@.len()==0 && b@==a@,
+            (Activation::Closers(a, _),Activation::Closers(b, _)) => a@.len()==0 && b@==a@,
             (a,b) => a==b && !(a is Lua) && !(a is Closers),
         },
     ensures unwound(before,after.drop_last(),Unwound::Frame(after.last())),
@@ -201,7 +207,7 @@ proof fn consumed(before:Seq<Activation>,after:Seq<Activation>,value:Value)
             (Activation::Lua(a),Activation::Lua(b)) => a.closers.len()>0
                 && b.closers@==a.closers@.drop_last() && value==a.closers@.last().0
                 && b.native_dispatch==a.native_dispatch,
-            (Activation::Closers(a),Activation::Closers(b)) => a.len()>0
+            (Activation::Closers(a, _),Activation::Closers(b, _)) => a.len()>0
                 && b@==a@.drop_last() && value==a@.last().0,
             _ => false,
         },
@@ -322,6 +328,64 @@ fn yield_and_resume(stack: Stack, values: Values, args: Values, Ghost(m): Ghost<
     proof { assert(parked_as(state, step(m, Event::Yield).unwrap())); }
     let out = begin_resume(&mut state, args);
     out.unwrap()
+}
+
+// Nested resume saves each caller's guard count independently.
+fn nested_resume_guards(
+    active: &mut Option<usize>,
+    outer_stack: &[Activation],
+    inner_stack: &[Activation],
+    outer_after_dispatch: Option<usize>,
+    inner_after_dispatch: Option<usize>,
+)
+    ensures *final(active) == *old(active),
+{
+    let caller_guards = enter_resume_guards(active, outer_stack);
+    assert(*active == Some(guards(acts(outer_stack@)) as usize));
+    *active = outer_after_dispatch;
+    let outer_guards = enter_resume_guards(active, inner_stack);
+    assert(*active == Some(guards(acts(inner_stack@)) as usize));
+    *active = inner_after_dispatch;
+    *active = outer_guards;
+    assert(*active == outer_after_dispatch);
+    *active = caller_guards;
+}
+
+// The production stack operations used on the yield path preserve the
+// continuation below its peer callee, then restore innermost-first records.
+fn parked_api_resume(
+    mut stack: Stack,
+    continuation: ApiContinuation,
+    peer_callee: Stack,
+    unwound: Stack,
+    values: Values,
+    args: Values,
+) -> (out: (Stack, ByteExit))
+    ensures
+        out.0@ == stack@.push(Activation::Api(continuation)) + peer_callee@ + unwound@.reverse(),
+        out.1 == ByteExit::Return(args),
+{
+    let values = park_activation(&mut stack, Activation::Api(continuation), peer_callee, None, values)
+        .err().unwrap();
+    rejoin_unwound(&mut stack, unwound);
+    let (mut state, _) = publish(stack, Ok((values, true)));
+    begin_resume(&mut state, args).unwrap()
+}
+
+// A failed run retains the same rejoined frames for reset, with its error.
+fn rejoined_failure_reset(
+    mut stack: Stack,
+    unwound: Stack,
+    error: Value,
+    kind: Failure,
+    shutdown: bool,
+) -> (out: (Stack, Option<Value>))
+    ensures out.0@ == stack@ + unwound@.reverse(),
+        out.1 == if shutdown { None } else { Some(error) },
+{
+    rejoin_unwound(&mut stack, unwound);
+    let (mut state, _) = publish(stack, Err((error, kind)));
+    begin_close(&mut state, shutdown).unwrap()
 }
 
 enum Recovery { Failed, Call(ByteExit), Next, Caught, Api(ApiContinuation) }
@@ -547,7 +611,7 @@ spec fn registered(a: Activation) -> Seq<nat> {
     match a {
         Activation::Lua(f) => tokens(f.closers@),
         Activation::Api(f) => tokens(f.close@),
-        Activation::Closers(slots) => tokens(slots@),
+        Activation::Closers(slots, _) => tokens(slots@),
         _ => Seq::empty(),
     }
 }
@@ -878,7 +942,7 @@ proof fn take_good(depth: int, floor: int, sync: int, s: Seq<Activation>, t: Seq
         match (s.last(), t.last()) {
             (Activation::Lua(a), Activation::Lua(b)) => a.closers@.len() > 0
                 && b.closers@ == a.closers@.drop_last(),
-            (Activation::Closers(a), Activation::Closers(b)) => a@.len() > 0 && b@ == a@.drop_last(),
+            (Activation::Closers(a, _), Activation::Closers(b, _)) => a@.len() > 0 && b@ == a@.drop_last(),
             _ => false,
         },
     ensures registered(s.last()).len() > 0,
@@ -1648,7 +1712,7 @@ fn move_push(stack: &mut Stack, frame: Activation, depth: usize, floor: usize, G
             Activation::Lua(f) => !f.native_dispatch && f.closers@.len() == 0,
             Activation::Substitution(f) => !f.charged,
             Activation::Api(f) => f.close@.len() == 0,
-            Activation::Closers(slots) => slots@.len() == 0,
+            Activation::Closers(slots, _) => slots@.len() == 0,
             Activation::Forward => true,
             _ => false,
         },
@@ -1670,7 +1734,7 @@ fn move_pairs(stack: &mut Stack, depth: &mut usize, floor: usize, Ghost(sync): G
     ensures out@.made == g.made, good(*final(depth) as int, floor as int, sync, final(stack)@, out@, coroutine),
 {
     let ghost s = stack@;
-    let row = PairsSlots((), charged);
+    let row = PairsSlots((), charged, None);
     enter_pairs(stack, depth, row);
     let ghost took: nat = if charged { 1 } else { 0 };
     proof {
@@ -1745,7 +1809,7 @@ fn move_register(stack: &mut Stack, depth: usize, floor: usize, Ghost(sync): Gho
     match stack.pop() {
         Some(Activation::Lua(mut frame)) => { frame.closers.push(slot); stack.push(Activation::Lua(frame)); }
         Some(Activation::Api(mut frame)) => { frame.close.push(slot); stack.push(Activation::Api(frame)); }
-        Some(Activation::Closers(mut slots)) => { slots.push(slot); stack.push(Activation::Closers(slots)); }
+        Some(Activation::Closers(mut slots, detached)) => { slots.push(slot); stack.push(Activation::Closers(slots, detached)); }
         _ => {}
     }
     let ghost h = Log { made: g.made + 1, ..g };
@@ -2038,7 +2102,7 @@ spec fn frame_kind(frame: Option<&Activation>) -> FrameKind {
             Activation::Protected(..) => FrameKind::Protected,
             Activation::Forward => FrameKind::Forward,
             Activation::Closing(..) => FrameKind::Closing,
-            Activation::Closers(_) => FrameKind::Closers,
+            Activation::Closers(..) => FrameKind::Closers,
         },
     }
 }
@@ -2131,7 +2195,7 @@ fn any_sequence(moves: &Vec<Move>, floor: usize, method: Option<Value>, error: u
                 let frame = if kind == 0 {
                     Activation::Lua(Frame { closers: Vec::new(), native_dispatch: true, closing: false })
                 } else if kind == 1 {
-                    Activation::Pairs(PairsSlots((), true))
+                    Activation::Pairs(PairsSlots((), true, None))
                 } else if kind == 2 {
                     Activation::Protected(None, None)
                 } else if kind == 3 {
@@ -2153,7 +2217,7 @@ fn any_sequence(moves: &Vec<Move>, floor: usize, method: Option<Value>, error: u
                 next = move_push(&mut stack, Activation::Api(ApiContinuation { close: Vec::new() }), depth, floor, Ghost(sync as int), next, Ghost(coroutine));
             },
             Move::Retain => if room_left {
-                next = move_push(&mut stack, Activation::Closers(Vec::new()), depth, floor, Ghost(sync as int), next, Ghost(coroutine));
+                next = move_push(&mut stack, Activation::Closers(Vec::new(), false), depth, floor, Ghost(sync as int), next, Ghost(coroutine));
             },
             Move::Pairs(charged) => if room_left {
                 next = move_pairs(&mut stack, &mut depth, floor, Ghost(sync as int), charged, next, Ghost(coroutine));
@@ -2180,7 +2244,7 @@ fn any_sequence(moves: &Vec<Move>, floor: usize, method: Option<Value>, error: u
             Move::SubstitutionCall => if sync < usize::MAX && len > 0 && matches!(&stack[len - 1], Activation::Substitution(_)) {
                 move_substitution_call(&mut stack, depth, floor, &mut sync, next, Ghost(coroutine));
             },
-            Move::Register => if made < u64::MAX - 1 && len > 0 && matches!(&stack[len - 1], Activation::Lua(_) | Activation::Api(_) | Activation::Closers(_)) {
+            Move::Register => if made < u64::MAX - 1 && len > 0 && matches!(&stack[len - 1], Activation::Lua(_) | Activation::Api(_) | Activation::Closers(_, _)) {
                 next = move_register(&mut stack, depth, floor, Ghost(sync as int), &mut made, next, Ghost(coroutine));
             },
             Move::Close => if len > 0 && matches!(&stack[len - 1], Activation::Lua(f) if f.closers.len() > 0) {
@@ -2233,7 +2297,7 @@ struct Waiting {
     frame_run: Ghost<Option<Log>>,
     caller: usize,
     saved_yield: Option<usize>,
-    saved_depth: (usize, usize),
+    saved_depth: DispatchDepth,
     floor: usize,
     stack: Stack,
 }
@@ -2242,7 +2306,7 @@ enum HeapMove {
     New(usize),
     Resume(usize, Vec<Move>),
     // Counters left by the projected in-thread run before another resume.
-    Run(usize, usize),
+    Run(usize, usize, usize),
     Yield,
     Return,
     Raise,
@@ -2266,10 +2330,12 @@ spec fn parked_children(s: Seq<Waiting>, states: Map<usize, State>, root: usize,
         &&& states.dom().contains(c.id) && states[c.id] is Active
         &&& c.caller == current_of(s.take(j), root)
         &&& c.saved_yield == yield_of(s.take(j), base_yield, here)
-        &&& c.floor == c.saved_depth.0 + c.saved_depth.1 + 1
+        &&& c.floor == c.saved_depth.depth + c.saved_depth.pending + 1
         &&& c.floor <= 200
         &&& c.frame_run@ is Some ==> completed_run(c.frame_run@->Some_0)
-        &&& if j == 0 { c.saved_depth == base } else { c.saved_depth.0 >= s[j - 1].floor }
+        &&& if j == 0 {
+            (c.saved_depth.depth, c.saved_depth.pending) == base && c.saved_depth.close_floor == 0
+        } else { c.saved_depth.depth >= s[j - 1].floor }
     }
     &&& forall |j: int, k: int| 0 <= j < k < s.len() ==> (#[trigger] s[j]).id != (#[trigger] s[k]).id
 }
@@ -2294,10 +2360,12 @@ proof fn parked_at(s: Seq<Waiting>, states: Map<usize, State>, root: usize,
         states.dom().contains(s[j].id), states[s[j].id] is Active,
         s[j].caller == current_of(s.take(j), root),
         s[j].saved_yield == yield_of(s.take(j), base_yield, here),
-        s[j].floor == s[j].saved_depth.0 + s[j].saved_depth.1 + 1,
+        s[j].floor == s[j].saved_depth.depth + s[j].saved_depth.pending + 1,
         s[j].floor <= 200,
         s[j].frame_run@ is Some ==> completed_run(s[j].frame_run@->Some_0),
-        if j == 0 { s[j].saved_depth == base } else { s[j].saved_depth.0 >= s[j - 1].floor },
+        if j == 0 {
+            (s[j].saved_depth.depth, s[j].saved_depth.pending) == base && s[j].saved_depth.close_floor == 0
+        } else { s[j].saved_depth.depth >= s[j - 1].floor },
 {
     reveal(parked_children);
 }
@@ -2316,10 +2384,10 @@ proof fn parked_push(s: Seq<Waiting>, states: Map<usize, State>, root: usize,
     requires parked_children(s, states, root, base, base_yield, here),
         c.id != root, !(states.dom().contains(c.id) && states[c.id] is Active),
         c.caller == current_of(s, root), c.saved_yield == yield_of(s, base_yield, here),
-        c.floor == c.saved_depth.0 + c.saved_depth.1 + 1, c.floor <= 200,
+        c.floor == c.saved_depth.depth + c.saved_depth.pending + 1, c.floor <= 200,
         c.frame_run@ is Some ==> completed_run(c.frame_run@->Some_0),
-        c.saved_depth.0 >= if s.len() > 0 { s.last().floor as int } else { 0int },
-        s.len() == 0 ==> c.saved_depth == base,
+        c.saved_depth.depth >= if s.len() > 0 { s.last().floor as int } else { 0int },
+        s.len() == 0 ==> (c.saved_depth.depth, c.saved_depth.pending) == base && c.saved_depth.close_floor == 0,
     ensures parked_children(s.push(c), states.insert(c.id, State::Active), root, base, base_yield, here),
 {
     reveal(parked_children);
@@ -2336,10 +2404,12 @@ proof fn parked_push(s: Seq<Waiting>, states: Map<usize, State>, root: usize,
         &&& updated.dom().contains(row.id) && updated[row.id] is Active
         &&& row.caller == current_of(t.take(j), root)
         &&& row.saved_yield == yield_of(t.take(j), base_yield, here)
-        &&& row.floor == row.saved_depth.0 + row.saved_depth.1 + 1
+        &&& row.floor == row.saved_depth.depth + row.saved_depth.pending + 1
         &&& row.floor <= 200
         &&& row.frame_run@ is Some ==> completed_run(row.frame_run@->Some_0)
-        &&& if j == 0 { row.saved_depth == base } else { row.saved_depth.0 >= t[j - 1].floor }
+        &&& if j == 0 {
+            (row.saved_depth.depth, row.saved_depth.pending) == base && row.saved_depth.close_floor == 0
+        } else { row.saved_depth.depth >= t[j - 1].floor }
     }) by {
         if j < s.len() {
             assert(t[j] == s[j]);
@@ -2419,6 +2489,7 @@ fn heap_sequence(events: &Vec<HeapMove>, root: usize, base: (usize, usize),
     let mut current = root;
     let mut native = base.0;
     let mut sync = base.1;
+    let mut close_floor = 0usize;
     let mut yield_depth = base_yield;
     let ghost mut started = Set::<nat>::empty();
     let ghost mut left = Set::<nat>::empty();
@@ -2434,7 +2505,7 @@ fn heap_sequence(events: &Vec<HeapMove>, root: usize, base: (usize, usize),
             parked_children(children@, states@, root, base, base_yield, here),
             lifecycle(children@, started, left, i as nat),
             current == current_of(children@, root), yield_depth == yield_of(children@, base_yield, here),
-            children@.len() == 0 ==> (native, sync) == base,
+            children@.len() == 0 ==> (native, sync) == base && close_floor == 0,
             children@.len() > 0 ==> native >= children@.last().floor,
             (native as int + sync as int) < usize::MAX,
             (base.0 as int + base.1 as int) < usize::MAX,
@@ -2455,7 +2526,7 @@ fn heap_sequence(events: &Vec<HeapMove>, root: usize, base: (usize, usize),
                 }
             },
             HeapMove::Resume(id, moves) => {
-                let saved_depth = fold_resume_depth(&mut native, &mut sync);
+                let saved_depth = enter_dispatch_depth(&mut native, &mut sync, &mut close_floor);
                 let admitted = *id != root && resume_refusal(*id, current, false,
                     states.get(id), true, native).is_none();
                 if admitted {
@@ -2487,15 +2558,16 @@ fn heap_sequence(events: &Vec<HeapMove>, root: usize, base: (usize, usize),
                     }
                     park_child(&mut children, waiting, ());
                 } else {
-                    restore_resume_depth(&mut native, &mut sync, saved_depth);
+                    leave_dispatch_depth(&mut native, &mut sync, &mut close_floor, saved_depth);
                 }
             },
-            HeapMove::Run(depth, pending) => {
+            HeapMove::Run(depth, pending, close) => {
                 if children.len() > 0 && *depth >= children[children.len() - 1].floor
                     && *depth < usize::MAX - *pending
                 {
                     native = *depth;
                     sync = *pending;
+                    close_floor = *close;
                 }
             },
             HeapMove::Reset(id) if children.len() == 0 || *id != current => {
@@ -2527,10 +2599,11 @@ fn heap_sequence(events: &Vec<HeapMove>, root: usize, base: (usize, usize),
                     states.insert(child.id, state);
                     exchange(&mut yield_depth, child.saved_yield);
                     exchange(&mut current, child.caller);
-                    restore_resume_depth(&mut native, &mut sync, child.saved_depth);
+                    let ghost saved = child.saved_depth;
+                    leave_dispatch_depth(&mut native, &mut sync, &mut close_floor, child.saved_depth);
                     proof {
-                        assert((native, sync, current, yield_depth) ==
-                            (child.saved_depth.0, child.saved_depth.1, child.caller, child.saved_yield));
+                        assert((native, sync, close_floor, current, yield_depth) ==
+                            (saved.depth, saved.pending, saved.close_floor, child.caller, child.saved_yield));
                         left = left.insert(child.ticket@);
                         assert(children@ =~= s.take((s.len() - 1) as int));
                     }
