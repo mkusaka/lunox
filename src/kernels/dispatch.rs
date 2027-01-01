@@ -152,7 +152,7 @@ fn unary(vm: &mut Lua, r: &mut Frame, name: Opcode, ins: Instruction) -> Result<
         Opcode::Not => "not",
         _ => "#",
     };
-    match vm.prepare_unary(op, r.read(ins.b())?) {
+    match vm.prepare_register_unary(op, r.read(ins.b())?) {
         Ok(operation) => finish(vm, r, operation, Destination::Register(ins.a()), None),
         Err(err) => Err(vm.register_error(r, ins.b(), err)),
     }

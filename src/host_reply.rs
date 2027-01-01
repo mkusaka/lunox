@@ -103,4 +103,10 @@ pub(crate) enum Reply {
     #[cfg(target_os = "linux")]
     ReserveFrames = 232,
     ReadText = 233,
+    #[cfg(target_os = "linux")]
+    ParserChild = 234,
+    #[cfg(target_os = "linux")]
+    ParserUpvalues = 235,
+    #[cfg(target_os = "linux")]
+    ParserLexer = 236,
 }

@@ -196,6 +196,48 @@ static void check_nested(int64_t first, int64_t second) {
     assert(!frame_busy(&parent));
 }
 
+#if !defined(VERIFY_FRAMES) || FRAME_COUNT == 0
+/* Project a protected callback and two nested effects into three
+ * records. The middle effect still owes cleanup after its C stack
+ * has unwound. Cancellation removes the younger continuation, but
+ * must leave both that cleanup and the protected continuation intact. */
+static void check_recovery(int64_t boundary, int64_t younger, int64_t ctx) {
+    jmp_buf outer_scope, inner_scope;
+    CallFrame inner={.handler=&inner_scope,.callback=3};
+    CallFrame effect={.next=&inner};
+    CallFrame outer={.next=&effect,.handler=&outer_scope,.callback=1};
+    Continuation protected={NULL,boundary,7,ctx,resume_callback};
+    Continuation interrupted={NULL,younger,7,0,resume_callback};
+    unsigned char local[40];
+
+    assert(retain_record(&outer));
+    assert(effect.callback==INT64_MIN);
+    assert(suspend_frame(&outer,&outer_scope,protected));
+    assert(suspend_frame(&outer,&inner_scope,interrupted));
+    outer.handler=NULL;
+    inner.handler=NULL;
+
+    assert(!release_record(&outer));
+    assert(effect.callback==INT64_MIN);
+    assert(parked_frame(&outer,younger)==&inner);
+    cancel_frames(&outer,boundary);
+    assert(!parked_frame(&outer,younger));
+    assert(effect.callback==INT64_MIN && !frame_busy(&inner));
+
+    assert(release_record(&outer));
+    assert(!frame_busy(&effect) && !frame_busy(&inner));
+    assert(!release_record(&outer));
+    assert(frame_reply(&outer,local)==local);
+    assert(unpark_frame(&outer,boundary)==&outer);
+    assert(!unpark_frame(&outer,boundary));
+    assert(!frame_busy(&outer) && outer.next==&effect && effect.next==&inner);
+    assert(outer.suspended.handle==boundary && outer.suspended.ctx==ctx);
+    assert(outer.suspended.tid==7 && outer.suspended.resume==resume_callback);
+    assert(!outer.suspended.next);
+}
+
+#endif
+
 int main(void) {
 #ifdef VERIFY_FRAMES
     _Static_assert(FRAME_COUNT <= 6 && ACTIVE_COUNT <= FRAME_COUNT, "invalid prefix");
@@ -219,6 +261,9 @@ int main(void) {
     __CPROVER_havoc_object(&second);
     __CPROVER_assume(0<first && first<second);
     check_nested(first,second);
+    int64_t ctx;
+    __CPROVER_havoc_object(&ctx);
+    check_recovery(first,second,ctx);
 #endif
 #else
     for (fail_at=0;fail_at<=2;fail_at++)
@@ -233,5 +278,6 @@ int main(void) {
     check_owner(1,0);
     check_owner(INT64_MAX,1);
     check_nested(1,INT64_MAX);
+    check_recovery(1,INT64_MAX,INT64_MIN);
 #endif
 }

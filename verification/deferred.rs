@@ -2736,15 +2736,25 @@ verus! {
     //         Ok(meta::Operation::Call(method, arguments, event)) => {
     //             args.push(index);
     //             let mut slots = meta::NativeCallbackSlots::new(caller);
-    //             self.library_dispatches += 1;
-    //             let results = slots.call(
-    //                 self,
-    //                 method,
-    //                 arguments,
-    //                 Some((event, "metamethod")),
-    //                 &mut args,
-    //             );
-    //             self.library_dispatches -= 1;
+    //             let results = if self.standalone_library_callbacks()
+    //                 && !native_call_full(self.native_depth, self.sync_dispatches)
+    //             {
+    //                 slots.expose(self, &args);
+    //                 let result = self.run_iterator_callback(method, arguments);
+    //                 slots.read(&mut args);
+    //                 result
+    //             } else {
+    //                 self.library_dispatches += 1;
+    //                 let result = slots.call(
+    //                     self,
+    //                     method,
+    //                     arguments,
+    //                     Some((event, "metamethod")),
+    //                     &mut args,
+    //                 );
+    //                 self.library_dispatches -= 1;
+    //                 result
+    //             };
     //             slots.finish(self);
     //             (args.pop().unwrap(), at(&results?, 0))
     //         }
@@ -2753,14 +2763,18 @@ verus! {
     //             return self.primitive_failure(args, message);
     //         }
     //     };
+    //     Ok(self.iterator_result(index, value))
+    // }
+    //
+    // fn iterator_result(&mut self, index: Value, value: Value) -> Values {
     //     if value != Value::Nil {
-    //         return Ok(vec![index, value]);
+    //         return vec![index, value];
     //     }
     //     // A nil return leaves the (possibly edited) index before it.
     //     if self.debug_state.return_slots() {
     //         self.debug_state.retain_native(std::iter::once(index));
     //     }
-    //     Ok(vec![Value::Nil])
+    //     vec![Value::Nil]
     // }
     // END LUA IPAIRSAUX
 

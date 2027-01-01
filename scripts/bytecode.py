@@ -44,9 +44,14 @@ COMPILER_CASES = {
     "sum": b"local n=0; for i=1,5 do n=n+i end print(n)",
     "branch": b"if 2<3 then print('ok') end",
     "array": b"local t={1,2}; print(t[1])",
+    "yielding-comparisons": (ROOT / "tests/lua/yielding-comparisons.lua").read_bytes(),
+    "unary-metamethod-errors": (ROOT / "tests/lua/unary-metamethod-errors.lua").read_bytes(),
 }
 VM_CASES = {
     **COMPILER_CASES,
+    "ipairs-callback-depth": (ROOT / "tests/lua/ipairs-callback-depth.lua").read_bytes(),
+    "library-protected-close-depth": (ROOT / "tests/lua/library-protected-close-depth.lua").read_bytes(),
+    "library-resumed-close-depth": (ROOT / "tests/lua/library-resumed-close-depth.lua").read_bytes(),
     "closure": b"local n=20; local function f(x) return n+x end print(f(22))",
     "library": b"print(string.sub('abcdef', 2, 4))",
 }

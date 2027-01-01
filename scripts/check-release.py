@@ -22,7 +22,6 @@ REQUIRED = [
 # Retire an entry with its implementation and verification evidence.
 OPEN = {
     "in-process-abi": [
-        "Unwritten registers of the innermost Lua frame after an unprotected loader failure",
         "Allocation refusal in the parser and C call hooks on Lua functions",
     ],
     "vm-refinement": [

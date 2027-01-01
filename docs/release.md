@@ -314,11 +314,23 @@ work found is larger than its row.
 
 | OPEN entry | Known remaining work | Closing evidence |
 | --- | --- | --- |
-| Unwritten registers of a failed frame | In 96 of the 480 `loader_matrix.lua` cases, Lua shows values of the previous finished call where Lunox reads nil. Carrying them over in a prototype matched all 480 cases but added 30% instructions to Lua calls made from C inside a coroutine | The 480 cases match without the `stale` exclusion |
 | Allocation refusal | The parser and call hook differences listed in [c-host.md](c-host.md#operating-limits). Recursion matches | The `alloc_test.inc` table matches without normalizing the parser and hook rows |
 | Compiler refinement | Source has one execution path, the register VM. Most lowering rules have tests or partial models only | One stated theorem per lowering rule |
 | Register dispatch composition | Metamethod calls, effects and errors after a primitive fails | The register simulation covers all 85 tags including the calling cases |
 | Suspension, protection and reentry | Derivation of model inputs from concrete frames | Transition proofs whose inputs come from shared kernels |
+
+Unwritten registers in the innermost Lua frame after an unprotected
+loader failure closed on `cc74ba06806ac88678fc4d92b17ec63ce6b0d640`.
+The [Linux CI job](https://github.com/mkusaka/lunox/actions/runs/53092559890/job/164411567145)
+ran the [loader matrix](../c-host/loader_matrix.lua) in the normal and UBSan
+C ABI tests. Both runs compared all 480 transcripts directly against
+Lua 5.5.1, including the unwritten register values.
+[Extended checks](https://github.com/mkusaka/lunox/actions/runs/53092559797)
+passed on the same revision. The [register windows](../src/host_windows.rs)
+preserve overlapping slots from direct non-variadic calls and clear
+inactive values during collection. The matrix also checks collection
+between return and failure, and a short intervening call that leaves an
+older temporary visible.
 
 Callback depth on the fallback worker stacks closed on `6014284`. The 46-row
 table in `alloc_test.inc` matches the reference on both stack sizes in its

@@ -1573,6 +1573,48 @@ mod tests {
     }
 
     #[test]
+    fn reset_releases_consumed_native_closer_before_the_next_call() -> Result<()> {
+        let source = br#"
+            local weak = setmetatable({}, {__mode = "v"})
+            local err = {}
+            local seen = 0
+            local function target(name)
+                local value = setmetatable({}, {__close = function(self, e)
+                    assert(e == err and weak[name] == self)
+                    collectgarbage()
+                    if name == "outer" then
+                        assert(weak.inner == nil)
+                    end
+                    seen = seen + 1
+                end})
+                weak[name] = value
+                return value
+            end
+            local co = coroutine.create(T.makeCfunc("toclose 1; toclose 2; pushvalue 3; error"))
+            local function resume()
+                return coroutine.resume(co, target("outer"), target("inner"), err)
+            end
+            local ok, e = resume()
+            assert(not ok and e == err and seen == 0)
+            collectgarbage()
+            assert(weak.outer and weak.inner)
+            ok, e = coroutine.close(co)
+            assert(not ok and e == err and seen == 2)
+        "#;
+        for binary in [false, true] {
+            let mut vm = Lua::new();
+            vm.enable_test_api()?;
+            if binary {
+                let proto = crate::codegen::compile_chunk(source, b"=reset-close-gc")?;
+                vm.run_bytecode(&crate::chunk::dump(&proto, false)?)?;
+            } else {
+                vm.run(source)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn equality_uses_userdata_fallback_and_distinguishes_light_handles() -> Result<()> {
         let mut vm = Lua::new();
         vm.enable_test_api()?;

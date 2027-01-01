@@ -49,7 +49,13 @@ The differential corpus exercises direct recursion in sort and math
 comparisons, protected recursion inside library callbacks, and a blocked
 yield caught by the innermost protection boundary. The iterator and library
 error cases edit native slots, collect during the handler, and check that
-weak references clear after recovery. For table sequence metamethods,
+weak references clear after recovery. In a nested `__pairs` and
+`ipairs` iterator failure, both native frames retain edited slots during
+the handler and their overwritten extra arguments can already be
+collected. The depth probe sees 194 recursive protected calls in the
+iterator callback and 193 in the handler, both reduced by one after a
+coroutine resume. The differential case also runs from stripped bytecode.
+For table sequence metamethods,
 the resumed `xpcall` handler observes the failing native call depth
 while the table function's frame is still visible. The admission model in
 `verification/handler_frames.rs` checks the saved runner flag and result
@@ -73,33 +79,61 @@ thread and after 195 in a coroutine, matching Lua 5.5.1. The test also
 checks editable substitution slots and closing order after a failure 96
 callbacks deep. Other synchronous library callbacks can still reach
 the interpreter recursion limit before consuming their Lua native budget.
-The same limit stops a coroutine that resumes a new coroutine from its
-body after 63 levels (62 under the C host), where Lua permits 197 (198),
-and a close method that closes another coroutine from inside a reset
-after 28 levels, where Lua permits 196.
+The standalone `ipairsaux` iterator parks its `__index` call in the
+same dispatch loop as substitution. Pure iterator recursion and chains
+alternating with `string.gsub` in either entry order reach 196 callbacks
+on the main thread and 195 in a resumed coroutine. The pending lookup
+owns the editable arguments and incremented index. A successful return
+uses the edited index and the first lookup result. A nil lookup result
+leaves the index visible to the return hook. The C host and the test API
+still use their synchronous callback path.
 
-The interpreter limit is 64 Rust levels. A nested resume takes one, a
+The mixed-callback regression exercises both entry orders for
+`ipairsaux`, `table.sort`, `table.concat` and `math.min`, on the main
+thread and after a yield and resume. At callback depths 1, 2, 11 and 12
+and at depth 96 for `ipairsaux`, an error reaches the handler before any
+closer runs. All pending close targets survive collection in the
+handler and receive the transformed error in reverse activation order.
+The targets become collectible afterwards. Alternating substitution
+with `table.sort`, `table.concat` or `math.min` can still reach the
+interpreter limit before consuming the Lua native budget.
+A yieldable `xpcall` in a resumed coroutine runs its message handler
+while a synchronous library callback's failing frames are live. Pending
+close targets then return to the coroutine recovery loop. The resumed
+library close regression checks that a nested protected error in a
+closer resets the native depth before the closer rethrows. It also
+checks a closer that yields, ordered error replacement, and collection
+of the close targets after recovery.
+
+A `coroutine.resume` or wrapper call made by a coroutine body runs from heap
+frames and reaches Lua's levels. It still takes a Rust level under the C
+host, under the test API, through `__call`, and from a synchronous library
+callback: under the C host a coroutine that resumes a new coroutine from its
+body stops after 62 levels, where Lua permits 198. A close method that closes
+another coroutine from inside a reset stops after 28 levels, where Lua
+permits 196.
+
+The interpreter limit is 64 Rust levels. A recursive resume takes one, a
 nested close two. On macOS arm64 a level takes 29.2 KiB of stack in a debug
 build and 5.5 KiB in release for a resume, and 35.5 and 8.4 KiB per closed
-coroutine. Reaching Lua's levels would take 5.6 MiB (resume) and 6.8 MiB
-(close) in debug, 1.1 and 1.6 MiB in release. The library runs on the
-embedder's thread, whose stack size it cannot learn (a Rust thread has
-2 MiB by default, and 64 debug levels already span 1.8 MiB), so the limit
-stays. Matching needs both nested calls to run from heap frames, which
-means splitting `resume_with_depth`, the reset loop and the library call
-around the run loop.
+coroutine. Reaching Lua's levels would take 6.8 MiB (close) in debug and
+1.6 MiB in release. The library runs on the embedder's thread, whose stack
+size it cannot learn (a Rust thread has 2 MiB by default, and 64 debug
+levels already span 1.8 MiB), so the limit stays. Matching a nested close
+needs the reset loop, a Rust loop that calls its close methods, to become a
+resumable state like the run loop's.
 
 A reset (`coroutine.close`, `lua_closethread`, a self-close or a failed
 wrapper) calls its close methods one native level above its caller, as
 `reset-close-depth.lua` and `c-host/boundaries.c` compare, including the
 close lists of C functions parked by a yield or `lua_callk`.
 
-When an error after a resume reaches a `pcall` inside the coroutine, the
-close methods run during that recovery are not checked against the level
-limit: resumed from 195 nested `pcall` in standalone Lua (196 under the C
-host), Lua reports `C stack overflow` without running them, and Lunox runs
-them. A close list of a parked C function also leaves one level more there
-than in Lua (195 against 194 from the top).
+Between the 200th and the 220th native level, where Lua's handlers run on a
+reserve, Lunox refuses every metamethod call. An `__index` chain in a message
+handler entered 196 `pcall` deep counts 0 calls where Lua counts 17.
+
+A close list of a parked C function that recovery runs after a resume leaves
+one level more than in Lua (195 against 194 from the top).
 
 A coroutine that fails without a recovery point keeps its frames, including
 those inside a synchronous library callback such as a `require` loader, a
@@ -107,6 +141,10 @@ those inside a synchronous library callback such as a `require` loader, a
 `debug.traceback(co)` lists them, and their `<close>` variables run only at
 `coroutine.close`, in both source and register execution. Unnamed register
 slots can read as nil where Lua still holds the value of a finished call.
+
+When a failed `table.sort` comparator has two Lua <close> locals in
+one frame, that frame can keep the newer target alive during the older
+target's closer. Lua 5.5.1 can collect the newer target at that point.
 
 Text readers for `load` and `lua_load` run when the parser needs their next
 byte, at the native depth of its active frames. `load-reader-order.lua` and
@@ -121,6 +159,15 @@ The loader matrix checks the 48-byte reservation and retry against Lua
 5.5.1. A permanent refusal returns nil and `not enough memory` before the
 next reader call. The constant-cache table header and later scanner growth
 still lack matching reservations.
+The loader matrix also checks emergency reclamation on the guest text
+parser's main `_ENV` descriptor shrink from 64 to 16 bytes. With automatic
+GC stopped, the EOF reader drops an unfinalizable userdata. Both Lua
+5.5.1 and Lunox free it between the first refusal and the retry, for a
+successful retry and a second refusal. The same test also drops an empty
+table in the EOF reader and checks its allocator release before the retry.
+The worker delivers swept identities and userdata disposals at that point.
+Other guest parser reservations still retry locally. Reclaimed string
+copies and thread allocations still follow the ordinary release boundary.
 A return hook that observes the `debug.sethook` call installing it sees
 one temporary table there, where Lua shows the arguments and two tables.
 In the C host, a C function called from Lua code keeps its arguments
