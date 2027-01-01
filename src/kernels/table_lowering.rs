@@ -189,7 +189,8 @@ impl Generator<'_> {
         requires sane(old(self)@), old(self)@.top <= dest < old(self)@.stack, dest < 255,
         ensures out.is_ok() ==> grows(old(self)@,final(self)@)
             && constructor_header(old(self)@,final(self)@,fields@,dest as int)
-            && (!open_field(fields@) ==> constructed(old(self)@,final(self)@,fields@,dest as int)),
+            && (!open_field(fields@) ==> constructed(old(self)@,final(self)@,fields@,dest as int))
+            && (open_field(fields@) ==> constructed_open_call(old(self)@,final(self)@,fields@,dest as int)),
         decreases fields@, 0int,
     ))]
     pub(crate) fn constructor(
@@ -216,7 +217,7 @@ impl Generator<'_> {
                 start==old(self)@, start.top<=dest<start.stack, dest<255,
                 batch==batch_width(dest as int), 0<batch<=51, pending<batch,
                 255-(dest+1)>0 ==> batch<=255-(dest+1),
-                i<=fields.len(), stored+pending<=i, open==open_field(fields@),
+                i<=fields.len(), stored+pending<=i, open==open_field(fields@), open ==> i<fields.len(),
                 grows(start,self@), constructor_header(start,self@,fields@,dest as int),
                 constructor_prefix(start,self@,fields@,dest as int,i as nat,stored as int,pending as int),
             decreases fields.len()-i,
@@ -227,6 +228,8 @@ impl Generator<'_> {
             let field = &fields[i];
             let next = dest + 1 + pending;
             if field.0.is_some() {
+                #[cfg(verus_keep_ghost)]
+                proof! { if i+1==fields.len() { assert(!open_field(fields@)); } }
                 self.constructor_field(dest, field, next)?;
                 #[cfg(verus_keep_ghost)]
                 proof! { constructor_record(start,before,self@,fields@,dest as int,i as nat,kept,queued); }
@@ -247,9 +250,12 @@ impl Generator<'_> {
                     last_open(fields@,i as nat);
                     grown(before,tail,self@);
                     constructor_grows(start,before,self@,fields@,dest as int);
+                    finish_open_constructor(start,before,tail,self@,fields@,dest as int,i as nat,kept,queued);
                 }
                 return Ok(());
             } else {
+                #[cfg(verus_keep_ghost)]
+                proof! { if i+1==fields.len() { assert(!open_field(fields@)); } }
                 expression(self, &field.1, next)?;
                 #[cfg(verus_keep_ghost)]
                 proof_decl! { let ghost evaluated=self@; }

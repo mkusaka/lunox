@@ -138,6 +138,7 @@ pub(crate) fn store_field(
     requires sane(old(g)@), old(g)@.top <= base <= 255,
     ensures out.is_ok() ==> if out.unwrap() {
         grows(old(g)@, final(g)@) && opens(*expr)
+        && ((*expr is Call || *expr is Method) ==> calls_with(old(g)@,final(g)@,*expr,base as int,68,count as int,false))
         && (count == 0 ==> open_yields(old(g)@.code.len() as int, final(g)@,
             |x: Ctx, s: Store| eval_all(*expr, old(g)@.scope, x, s), base as int))
     } else { final(g)@ == old(g)@ && !opens(*expr) },

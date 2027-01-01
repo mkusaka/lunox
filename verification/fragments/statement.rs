@@ -2591,6 +2591,36 @@ proof fn finish_call(a: Gen, m: Gen, b: Gen, expr: Expr, base: int, argc: int, c
     e
 }
 
+// Expose the prepared operands without asking for an all-results reply
+// inside the fixed window. The enclosing open consumer chooses its model.
+pub(super) proof fn open_call_input(a:Gen,b:Gen,e:Expr,base:int,x:Ctx,code:Seq<u32>,c:Snapshot)
+    -> (r:(Snapshot,Snapshot,Option<int>,nat))
+    requires 0<=base, calls_with(a,b,e,base,68,0,false), starts(a.code.len() as int,b,x,code,c),
+        call_window(e,a.scope,x,store(a,x,c)).is_some(),
+        super::super::calls::external(&x.l,call_window(e,a.scope,x,store(a,x,c)).unwrap().0[0]),
+    ensures ({
+        let (first,d,top,n)=r;
+        let (args,s)=call_window(e,a.scope,x,store(a,x,c)).unwrap();
+        &&& reaches(x.l,code,c,first) && open_run(x.l,first,code,None,n)==Some((d,top))
+        &&& d.3==b.code.len()-1 && a_of(code[d.3])==base && c_of(code[d.3])==0
+        &&& call_limit(x.l,d,code,top)==Some(base+args.len())
+        &&& d.0.subrange(base,base+args.len())==args && heap(x.l,d)==store_heap(s)
+        &&& s.locals==store(a,x,c).locals
+        &&& frame(x,c.0,d.0,base,0,false)
+    }),
+{
+    let start=a.code.len() as int;
+    let (m,k)=choose |m:Gen,k:int| #[trigger] operands(a,m,e,base,k) && grows(a,m)
+        && appended_word(m,b,68,base,k,0,false);
+    grown(a,m,b);
+    earlier(start,m,b,x,code,c);
+    let (first,d,top,n)=prepare_input(a,m,e,base,k,x,code,c);
+    assert(code[d.3]==b.code[d.3]);
+    let (args,s)=call_window(e,a.scope,x,store(a,x,c)).unwrap();
+    assert(d.0[base]==args[0]);
+    (first,d,top,n)
+}
+
 proof fn open_call_emitted(a: Gen, b: Gen, expr: Expr, base: int)
     requires a.top <= base, calls_with(a, b, expr, base, 68, 0, false),
     ensures open_yields(a.code.len() as int, b, |x: Ctx, s: Store| eval_all(expr, a.scope, x, s), base),

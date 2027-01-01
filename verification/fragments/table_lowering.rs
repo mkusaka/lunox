@@ -527,6 +527,168 @@ pub(super) proof fn constructor_expression(a:Gen,m:Gen,b:Gen,fs:Seq<(Option<Expr
     }
 }
 
+// The pending CALL/VARARG result lives beside the fixed frame. Only
+// the following SETLIST may consume this window in this transition.
+struct ListTail { base:int, values:Seq<Value> }
+
+closed spec fn produce_list_tail(l:Layout,c:Snapshot,code:Seq<u32>,top:Option<int>) -> Option<(Snapshot,ListTail)> {
+    let w=code[c.3];
+    let a=a_of(w);
+    if !(0<=c.3<code.len() && a<l.regs.len()<=c.0.len() && c_of(w)==0) { None }
+    else if tag(w)==80 && top.is_none() && l.hidden && b_of(w)==l.fixed && w & (1u32<<15)==0 {
+        Some(((c.0,c.1,c.2,c.3+1),ListTail {base:a,values:l.args@}))
+    } else if let Some(end)=call_limit(l,c,code,top) {
+        match ask(Request::CallAll,c.0.subrange(a,end),heap(l,c)) {
+            Some((values,h)) => Some(((c.0.take(l.regs.len() as int)+h.outside,h.log,h.id,c.3+1),ListTail {base:a,values})),
+            None => None,
+        }
+    } else { None }
+}
+
+closed spec fn consume_list_tail(l:Layout,c:Snapshot,code:Seq<u32>,tail:ListTail) -> Option<Snapshot> {
+    let w=code[c.3];
+    let a=a_of(w);
+    let extended=table::extended(w);
+    let values=c.0.subrange(a+1,tail.base)+tail.values;
+    let offset=table::offset(w,table::high(w,code,c.3));
+    if 0<=c.3<code.len() && tag(w)==78 && table::count(w)==0
+        && (!extended || (c.3+1<code.len() && tag(code[c.3+1])==84))
+        && a+1<=tail.base<l.regs.len()<=c.0.len() && c.0[a] is Table
+        && 0<=offset && offset+values.len()<=usize::MAX && c.1.len()+values.len()<=usize::MAX
+    {
+        Some((c.0,table::publish_values(c.1,c.0[a]->Table_0,offset,values,values.len()),c.2,
+            c.3+if extended {2int} else {1int}))
+    } else { None }
+}
+
+closed spec fn open_list_edge(l:Layout,c:Snapshot,code:Seq<u32>,top:Option<int>) -> Option<Snapshot> {
+    match produce_list_tail(l,c,code,top) {
+        Some((d,tail)) => consume_list_tail(l,d,code,tail),
+        None => None,
+    }
+}
+
+// In particular this admits nonempty replies even when all 255 slots
+// of the fixed frame are present. The bounds are allocation bounds.
+proof fn open_call_publishes(a:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,top:Option<int>,dest:int,
+    stored:int,id:usize,queued:Seq<Value>,reply:Seq<Value>,h:Heap)
+    requires
+        table_emitted(a,b,false,dest,0,stored), 0<=c.3+1==a.code.len(),
+        b.code.len()<=code.len(), forall |i:int| a.code.len()<=i<b.code.len() ==> #[trigger] code[i]==b.code[i],
+        0<=c.3, c_of(code[c.3])==0, a_of(code[c.3])==dest+1+queued.len(),
+        call_limit(x.l,c,code,top).is_some(),
+        ask(Request::CallAll,c.0.subrange(dest+1+queued.len(),call_limit(x.l,c,code,top).unwrap()),heap(x.l,c))==Some((reply,h)),
+        list_window(c.0,dest,id,queued), stored+queued.len()+reply.len()<=usize::MAX,
+        h.log.len()+queued.len()+reply.len()<=usize::MAX,
+    ensures open_list_edge(x.l,c,code,top)==Some((c.0.take(x.l.regs.len() as int)+h.outside,
+        table::publish_values(h.log,id,stored,queued+reply,queued.len()+reply.len()),h.id,b.code.len() as int)),
+{
+    let pc=c.3+1;
+    let words=choose |w:(Instruction,Option<Instruction>)| table_tail(a,b,w) && table_words_shape(false,dest,0,stored,w);
+    let w=code[pc];
+    assert(w==words.0.0);
+    if words.1.is_some() { assert(code[pc+1]==words.1.unwrap().0); }
+    let base=dest+1+queued.len();
+    let cells=c.0.take(x.l.regs.len() as int)+h.outside;
+    let d=(cells,h.log,h.id,pc);
+    let tail=ListTail {base,values:reply};
+    assert(produce_list_tail(x.l,c,code,top)==Some((d,tail)));
+    assert(1u32<<15u32==32768u32) by(bit_vector);
+    assert(table::extended(w)==words.1.is_some());
+    assert(table::high(w,code,pc)==stored/1024);
+    assert(stored==(stored/1024)*1024+stored%1024);
+    assert(table::offset(w,table::high(w,code,pc))==stored);
+    assert(pc+if table::extended(w) {2int} else {1int} == b.code.len());
+    assert(cells[dest]==Value::Table(id));
+    assert(cells.subrange(dest+1,base) =~= queued) by {
+        assert forall |i:int| 0<=i<queued.len() implies #[trigger] cells.subrange(dest+1,base)[i]==queued[i] by {
+            assert(cells[dest+1+i]==c.0[dest+1+i]);
+        }
+    }
+}
+
+// An open result is a two-part trace: ordinary execution up to the
+// open chain, followed by the chain and the SETLIST consumer.
+spec fn open_constructor_lands(a:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,f:Snapshot,dest:int,t:Store) -> bool {
+    &&& f.3==b.code.len() && f.0[dest]==Value::Table(c.2) && store(b,x,f)==t
+    &&& frame(x,c.0,f.0,dest,0,false)
+    &&& exists |first:Snapshot,call:Snapshot,top:Option<int>,n:nat|
+        #![trigger open_run(x.l,first,code,None,n), open_list_edge(x.l,call,code,top)]
+        reaches(x.l,code,c,first) && open_run(x.l,first,code,None,n)==Some((call,top))
+            && open_list_edge(x.l,call,code,top)==Some(f)
+}
+
+spec fn open_constructor_result(a:Gen,fs:Seq<(Option<Expr>,Expr)>,dest:int,x:Ctx,s:Store) -> Option<Store> {
+    if !open_field(fs) { None }
+    else if let Some(p)=source_prefix(fs,(fs.len()-1) as nat,batch_width(dest),a.scope,x,s) {
+        match call_window(fs.last().1,a.scope,x,p.mem) {
+            Some((args,t)) if super::super::super::calls::external(&x.l,args[0]) =>
+                match ask(Request::CallAll,args,store_heap(t)) {
+                    Some((reply,h)) if p.stored+p.queued.len()+reply.len()<=usize::MAX
+                        && h.log.len()+p.queued.len()+reply.len()<=usize::MAX => {
+                        let values=p.queued+reply;
+                        Some(Store { locals:t.locals, outside:h.outside, id:h.id,
+                            log:table::publish_values(h.log,s.id,p.stored,values,values.len()) })
+                    },
+                    _ => None,
+                },
+            _ => None,
+        }
+    } else { None }
+}
+
+pub(crate) closed spec fn constructed_open_call(a:Gen,b:Gen,fs:Seq<(Option<Expr>,Expr)>,dest:int) -> bool {
+    forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] constructor_starts(a,b,x,code,c,dest)
+        && open_constructor_result(a,fs,dest,x,store(a,x,c)).is_some() ==>
+        exists |f:Snapshot| #[trigger] open_constructor_lands(a,b,x,code,c,f,dest,
+            open_constructor_result(a,fs,dest,x,store(a,x,c)).unwrap())
+}
+
+pub(super) proof fn finish_open_constructor(a:Gen,m:Gen,tail:Gen,b:Gen,fs:Seq<(Option<Expr>,Expr)>,dest:int,i:nat,stored:int,pending:int)
+    requires grows(a,m), grows(m,tail), i+1==fs.len(), open_field(fs),
+        0<=pending, constructor_prefix(a,m,fs,dest,i,stored,pending),
+        (fs.last().1 is Call || fs.last().1 is Method) ==>
+            statement::calls_with(m,tail,fs.last().1,dest+1+pending,68,0,false),
+        table_emitted(tail,b,false,dest,0,stored),
+    ensures constructed_open_call(a,b,fs,dest),
+{
+    grown(m,tail,b);
+    let base=dest+1+pending;
+    assert forall |x:Ctx,code:Seq<u32>,c:Snapshot| #[trigger] constructor_starts(a,b,x,code,c,dest)
+        && open_constructor_result(a,fs,dest,x,store(a,x,c)).is_some() implies
+        exists |f:Snapshot| #[trigger] open_constructor_lands(a,b,x,code,c,f,dest,
+            open_constructor_result(a,fs,dest,x,store(a,x,c)).unwrap()) by {
+        let s=store(a,x,c);
+        let p=source_prefix(fs,i,batch_width(dest),a.scope,x,s).unwrap();
+        let d=prefix_end(a,m,b,fs,dest,i,stored,pending,x,code,c,p);
+        let e=fs.last().1;
+        let (args,t)=call_window(e,a.scope,x,p.mem).unwrap();
+        assert(e is Call || e is Method);
+        earlier(m.code.len() as int,tail,b,x,code,d);
+        let (first,call,top,n)=statement::open_call_input(m,tail,e,base,x,code,d);
+        let (reply,h)=ask(Request::CallAll,args,store_heap(t)).unwrap();
+        assert(list_window(call.0,dest,c.2,p.queued)) by {
+            assert forall |j:int| 0<=j<p.queued.len() implies #[trigger] call.0[dest+1+j]==p.queued[j] by {
+                assert(call.0[dest+1+j]==d.0[dest+1+j]);
+            }
+        }
+        open_call_publishes(tail,b,x,code,call,top,dest,stored,c.2,p.queued,reply,h);
+        let f=open_list_edge(x.l,call,code,top).unwrap();
+        join(x.l,code,c,d,first);
+        assert(f.0.take(b.top) =~= c.0.take(a.top));
+        assert(f.0.skip(x.l.regs.len() as int) =~= h.outside);
+        assert forall |j:int| 0<=j<dest && j<x.l.regs.len() implies #[trigger] f.0[j]==c.0[j] by {
+            assert(f.0[j]==call.0[j] && call.0[j]==d.0[j] && d.0[j]==c.0[j]);
+        }
+        assert(f.3==b.code.len() && f.0[dest]==Value::Table(c.2));
+        let expected=open_constructor_result(a,fs,dest,x,s).unwrap();
+        assert(t.locals==s.locals);
+        assert(store(b,x,f)==expected);
+        assert(frame(x,c.0,f.0,dest,0,false));
+        assert(open_constructor_lands(a,b,x,code,c,f,dest,expected));
+    }
+}
+
 // The current open-call model uses a single window for fixed slots
 // and the spill. A nonempty CallAll reply needs a larger window than
 // `serves` permits. This is a model limit, not a property of Lua calls.
