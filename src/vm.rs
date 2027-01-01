@@ -3169,6 +3169,24 @@ impl Lua {
         }
     }
 
+    fn byte_slice_space(&mut self, args: &[Value]) -> Result<bool> {
+        #[cfg(all(feature = "c-host", target_os = "linux"))]
+        if self.peer.is_some() {
+            return self.host_slice_space(args, false);
+        }
+        let Some(Value::Bytes(source)) = args.first() else {
+            return Ok(true);
+        };
+        if self.native_results_fit(args.len(), source.len()) {
+            return Ok(true);
+        }
+        // Near the limit only the requested, clamped slice must fit.
+        let len = source.len() as i64;
+        let [start, end] = crate::stdlib::slice_positions(args, len, false).map_err(|(_, e)| e)?;
+        let count = (end.min(len) - (start.max(1) - 1)).max(0) as usize;
+        Ok(count == 0 || self.native_results_fit(args.len(), count))
+    }
+
     fn native_chars(&mut self, name: &str, args: Values) -> Result<Values> {
         let utf8 = name == "utf8.char";
         #[cfg(all(feature = "c-host", target_os = "linux"))]
@@ -3665,15 +3683,13 @@ impl Lua {
                     {
                         return self.base_integer_error(name, args, 3, &reason);
                     }
-                    #[cfg(all(feature = "c-host", target_os = "linux"))]
-                    if name == "string.byte"
-                        && self.peer.is_some()
-                        && !self.host_slice_space(&args, false)?
-                    {
-                        return self.host_located_error(
-                            args,
-                            b"stack overflow (string slice too long)".to_vec(),
-                        );
+                    if name == "string.byte" && !self.byte_slice_space(&args)? {
+                        let message = "stack overflow (string slice too long)";
+                        #[cfg(all(feature = "c-host", target_os = "linux"))]
+                        if self.peer.is_some() {
+                            return self.host_located_error(args, message.as_bytes().to_vec());
+                        }
+                        return Err(self.caller_location(message.into()));
                     }
                     crate::stdlib::string(name, &args, self.pattern_work)?
                 };

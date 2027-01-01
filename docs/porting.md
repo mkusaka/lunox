@@ -489,11 +489,6 @@ reference reserve from being shrunk while the handler runs. As shown above,
 both return the original overflow message, as tested in
 `tests/lua/stack-slot-limit.lua`.
 
-`local ok,x = pcall(string.byte, ('x'):rep(1000000), 1, -1); print(ok,x)`
-prints `false, stack overflow (string slice too long)` in Lua and
-`true, 120` in Lunox: the result vector does not use Lua's shared stack
-budget.
-
 The C closures exposed by a wrapped coroutine and `string.gmatch` have
 other debug upvalue counts in the portable VM. For example,
 `debug.getinfo(coroutine.wrap(function() end), 'u').nups` is 1 in Lua
@@ -508,8 +503,7 @@ step; Lunox returns whether its sweep queue emptied (true here), not
 whether the Lua collector entered `GCSpause`. Matching the signal needs
 matching the generational phase transitions.
 
-`table.unpack` caps the result count at one million and allocation may
-fail earlier. The C limit also depends on available stack slots. With
+`table.unpack` checks result space before reading elements. With
 explicit indices, both evaluate the sequence length first, including
 errors and mutations from `__len`. For an eligible optimized integer
 loop, interrupt checks can be up to 1,024 iterations apart. Budgeting

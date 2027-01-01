@@ -1093,12 +1093,25 @@ impl Lua {
     }
 
     #[inline]
-    pub(super) fn check_native_stack(&mut self, nargs: usize) -> Result<()> {
-        let top = self
-            .debug_state
+    fn native_argument_top(&self, nargs: usize) -> usize {
+        self.debug_state
             .stack_func
+            .max(1)
             .saturating_add(nargs)
-            .saturating_add(1);
+            .saturating_add(1)
+    }
+
+    pub(super) fn native_results_fit(&self, nargs: usize, results: usize) -> bool {
+        stack_fits(
+            self.native_argument_top(nargs),
+            results,
+            self.lua_stack_limit(),
+        )
+    }
+
+    #[inline]
+    pub(super) fn check_native_stack(&mut self, nargs: usize) -> Result<()> {
+        let top = self.native_argument_top(nargs);
         // luaD_precallC guarantees LUA_MINSTACK slots beyond the argument top.
         if !stack_fits(top, 20, MAX_STACK) {
             self.check_stack_reserve(top, 20, 0)?;
