@@ -486,6 +486,20 @@ When comparing limits, account for VM-specific frame sizes.
 `local function f(n) if n > 0 then f(n - 1) end end; f(8000); print(42)`
 prints `42` in Lua but fails with `coroutine stack overflow` in Lunox's
 heap dispatcher (`FRAME_LIMIT = 4096`); reported to the coroutine lane.
+Lua also charges both argument ranges in
+`(function(...) print(select('#', ...)) end)(table.unpack({}, 1, 520000))`:
+Lua raises `stack overflow`, while Lunox prints `520000`.
+A second oversized expansion in the error handler differs as well:
+
+```lua
+local f = assert(load("return function(...a) a.n=1000001; return ... end", "=stack"))()
+print(xpcall(f, f))
+```
+
+Lua prints `false` and `stack:1: stack overflow`; Lunox prints `false`
+and `error in error handling`. The heap dispatcher uses different
+stack/reserve accounting, including while a protected handler runs.
+
 `table.unpack` caps the result count at one million and allocation may
 fail earlier. The C limit also depends on available stack slots. With
 explicit indices, both evaluate the sequence length first, including

@@ -109,4 +109,4 @@ print(ok)
 -- oldpc update. The interrupted short frame still holds the line mask.
 local disable = assert(load("return function(event) if event == 'count' then local x = 0; "
     .. ("x=x+1;"):rep(64) .. " debug.sethook() end end"))()
-print(assert(load("debug.sethook(...); return 42", "=short"))(disable, "l", 1))
+print(assert(load("debug.sethook(...)\nreturn 42", "=short"))(disable, "l", 1))

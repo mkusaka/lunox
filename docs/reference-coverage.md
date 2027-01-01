@@ -99,6 +99,7 @@ union of the baseline and the separately profiled fixture comparisons.
 | `ltm.c` | 161/162 → 162/162 | 89/97 → 97/97 | None in this graph | None |
 | `ldebug.c` | 372/417 → 411/417 | 244/296 → 290/296 | Allocation failure and yielding C hooks | Tail name fixed; two lowering diagnostics reported |
 | `lvm.c` | 860/916 → 907/916 | 735/1011 → 992/1011 | C comparison API, allocation/size limits and opcode invariants | Operand attribution after index redirects fixed |
+| `ldo.c` | 428/459 → 437/459 | 170/210 → 186/210 | C callbacks, allocator failures and stack reserve | Two stack-limit reproductions reported |
 
 `llex-coverage.lua` compares the EOF errors inside `load` in both source
 and binary runs. `load('return "' .. string.char(92), '=lexer')` reported
@@ -280,6 +281,29 @@ type error and a redirect flag: no guest handler has executed when this
 error is returned, so a handler on the original receiver implies a
 redirect. It does not prove the chain implementation. Reversing the
 redirect test makes Verus reject its postcondition.
+
+`ldo-coverage.lua` compares dead-thread results, mode rejection, protected
+continuation with many results, a native return hook after buffer close,
+and stack growth and reserve behavior. The row includes the callback
+that disables hooks in `ldebug-coverage.lua`. Remaining counters:
+
+- 113–114, 231, 233, 342–345: allocator refusal in error construction,
+  call-info reservation or stack reallocation.
+- 126, 131–144, 151: panic or base-level throw without a protected entry;
+  script execution and script-created coroutines have a protected entry.
+- 368–369, 424: stack-error reserve gates. A second raising growth inside
+  the message handler diverges (see [porting.md](porting.md)); collection
+  with live use above `MAXSTACK` needs that extra reserve still occupied.
+- 763: reentry with `EXTRA_STACK` already consumed before `ccall`;
+  the ordinary `__call` growth cases hit `checkstackp` at 700 and 743.
+  The unguarded C callback entry is outside this lane's comparisons.
+- 841–843, 927–933, 936–938, 980, 1023, 1029–1035: native closers
+  yielding on return, yielding C hooks, `lua_yieldk` with a continuation,
+  or `lua_resume` with null `from`. Lua's `coroutine.resume` passes its
+  caller and `coroutine.yield` passes no continuation.
+- 1136, 1139, 1142: Lua's loader enters a reserved C frame, anchors the
+  table before reading, and starts with an empty `ZIO`; fixed mode `B`
+  requires the C API.
 
 ## Full baseline
 
