@@ -103,6 +103,22 @@ impl Lua {
             frame.materialize();
             values.extend(frame.bindings.iter().map(|(_, slot)| slot.borrow().clone()));
         }
+        // Lua protects the interrupted registers and reserves LUA_MINSTACK
+        // on top before running the hook. Refusing that growth raises in
+        // the interrupted call, without invoking the client callback.
+        #[cfg(target_os = "linux")]
+        {
+            let thread = self.threads.current;
+            let base = thread_prefix(&self.peer.as_ref().unwrap().call_bases, thread);
+            let prefix = if base == 0 {
+                self.threads.resumed_prefix(thread)
+            } else {
+                base
+            };
+            if !self.callback_space(thread, prefix, values.len())? {
+                self.host_quota_error()?;
+            }
+        }
         // A C hook receives a number. The event name is a Lua string only
         // for hooks installed by debug.sethook.
         let event = HOOK_EVENTS

@@ -51,10 +51,8 @@
 <lunox::chunk::Writer<false>>::count
 <lunox::chunk::Writer<false>>::proto
 <lunox::chunk::Writer<false>>::string
-<lunox::codegen::Generator>::call_operands
 <lunox::codegen::Generator>::closure
 <lunox::codegen::Generator>::constant
-<lunox::codegen::Generator>::emit_call
 <lunox::codegen::Generator>::emit_k
 <lunox::codegen::Generator>::end_locals
 <lunox::codegen::Generator>::finish
@@ -220,6 +218,8 @@ lunox::kernels::expression::string_field
 lunox::kernels::flow::top_flow
 lunox::kernels::stack::range::<alloc::rcs::rc::Rc<alloc::vec::Vec<alloc::rcs::rc::Rc<core::cell::RefCell<lunox::vm::Value>>>>>
 lunox::kernels::stack::store_results::<alloc::rcs::rc::Rc<alloc::vec::Vec<alloc::rcs::rc::Rc<core::cell::RefCell<lunox::vm::Value>>>>>
+lunox::kernels::statement::call
+lunox::kernels::statement::call_operands
 lunox::kernels::statement::statements
 lunox::kernels::upvalues::upvalue_slot
 lunox::lexer::keyword

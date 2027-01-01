@@ -11,6 +11,11 @@ mod open_results;
 use open_results::{Slot,expanded,visible};
 
 verus! {
+// The standard library property pick_tail relies on.
+pub assume_specification<T: Clone>[<[T]>::to_vec](s: &[T]) -> (out: Vec<T>)
+    ensures out@.len() == s@.len(),
+        forall |k: int| 0 <= k < s@.len() ==> cloned::<T>(s@[k], #[trigger] out@[k]);
+
 fn read_extra<T:Copy>(values:&[T],key:i64) -> (out:Option<T>)
     ensures out == if 1 <= key <= values@.len() {Some(values@[key-1])} else {None},
 {

@@ -73,6 +73,15 @@ thread and after 195 in a coroutine, matching Lua 5.5.1. The test also
 checks editable substitution slots and closing order after a failure 96
 callbacks deep. Other synchronous library callbacks can still reach
 the interpreter recursion limit before consuming their Lua native budget.
+The same limit stops a coroutine that resumes a new coroutine from its
+body after 63 levels (62 under the C host), where Lua permits 197 (198),
+and a close method that closes another coroutine from inside a reset
+after 28 levels, where Lua permits 196.
+
+A reset (`coroutine.close`, `lua_closethread`, a self-close or a failed
+wrapper) calls its close methods one native level above its caller, as
+`reset-close-depth.lua` and `c-host/boundaries.c` compare. The close
+lists that a parked C function owns are not checked against that limit.
 
 A coroutine that fails without a recovery point keeps its frames, including
 those inside a synchronous library callback such as a `require` loader, a

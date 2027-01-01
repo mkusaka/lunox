@@ -13,7 +13,7 @@ bash scripts/build-host.sh
 cc "${flags[@]}" -pthread c-host/rejection.c -o "$out/rejection"
 timeout 15 "$out/rejection"
 printf '! 25 0x1.8p+2%%tail\n%02048d\nvia lines\n%01026da\0b' 0 1 >"$out/input"
-for name in compare extra threads streams loader_matrix; do
+for name in compare extra threads streams loader_matrix boundaries; do
     cc "${flags[@]}" -c "c-host/$name.c" -o "$out/$name.o"
     cc "${flags[@]}" "$out/$name.o" "$src/liblua.a" -lm -ldl -o "$out/reference"
     cc "${flags[@]}" "$out/$name.o" -L"$out" -llunox-host -Wl,-rpath,'$ORIGIN' -o "$out/candidate"

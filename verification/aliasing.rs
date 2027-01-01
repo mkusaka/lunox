@@ -17,6 +17,10 @@ use detach_kernel::*;
 mod listed_kernel;
 use listed_kernel::*;
 
+#[path = "fragments/distinct.rs"]
+mod cells;
+use cells::distinct_ids;
+
 verus! {
 pub struct Upvalue { pub in_stack: bool, pub index: u8, pub kind: u8 }
 
@@ -35,7 +39,7 @@ pub trait Detach: Sized {
 // Each register has a live cell of its own.
 pub open spec fn valid<R: Detach>(r: R) -> bool {
     &&& forall |i: int| 0 <= i < r.ids().len() ==> r.heap().dom().contains(#[trigger] r.ids()[i])
-    &&& forall |i: int, j: int| 0 <= i < j < r.ids().len() ==> r.ids()[i] != r.ids()[j]
+    &&& distinct_ids(r.ids())
 }
 pub open spec fn width_of<R: Detach>(r: R) -> int { r.ids().len() as int }
 

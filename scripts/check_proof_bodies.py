@@ -1007,7 +1007,7 @@ def check(module, model, name):
         }
         match index {
             Value::Bytes(s) if s.starts_with(b"#") => Some(vec![Value::Int(len as i64)]),
-            Value::Int(i) => Some(tail[select_offset(*i, len, tail.len())?..].to_vec()),
+            Value::Int(i) => pick_tail(*i, len, tail),
             _ => None,
         }
     }"""
@@ -1899,7 +1899,7 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
             (vm, """        if !allow_fixed && self.peer.is_some() {
             self.collector.parser_tables = self.collector.parser_tables.saturating_add(1);
         }
-        self.parse_input(args, mode, allow_fixed, slots, None)"""),
+        self.parse_input(args, mode, allow_fixed, slots, None, None)"""),
             (vm, """            if self.peer.is_some()
                 && let Ok((_, _, count)) = &parsed
             {
@@ -3162,7 +3162,9 @@ impl HostStrings {
             }
             return;
         }
-        let (marked, finalizing) = collect(&mut heap);
+        let Some((marked, finalizing)) = collect(&mut heap) else {
+            return;
+        };
         let weak_tables = heap.weak_tables;"""
         if code.count(entry) != 1:
             raise ValueError("collector entry to the marking kernels changed")
@@ -3262,21 +3264,14 @@ impl Sweeping for Lua {
             raise ValueError("review sweep length and empty table projection")
         vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
         table_alloc = """    fn alloc(&mut self) -> usize {
-        if let Some(id) = take_slot(&mut self.free_tables) {
-            if id <= Builtin::Os.id() {
-                self.original_libraries = false;
-            }
-            return id;
+        let (id, reused) = allocate_slot(&mut self.free_tables, &mut self.tables);
+        if reused && id <= Builtin::Os.id() {
+            self.original_libraries = false;
         }
-        let id = self.tables.len();
-        self.tables.push(TableSlot::default());
         id
     }"""
         function_alloc = """    fn alloc_function(&mut self) -> usize {
-        take_slot(&mut self.free_functions).unwrap_or_else(|| {
-            self.functions += 1;
-            self.functions - 1
-        })
+        allocate_slot(&mut self.free_functions, &mut self.functions).0
     }"""
         if vm.count(table_alloc) != 1 or vm.count(function_alloc) != 1:
             raise ValueError("table or function arena reuse changed")
@@ -4243,13 +4238,25 @@ impl Sweeping for Lua {
         while let Some(step) = unwind_step(&mut stack, 0) {
             let failed = outcome.is_err();
             outcome = match step {
-                Unwound::Closer(value) => self.unwind(vec![value], outcome),
+                // The call of the close method is itself a native level.
+                Unwound::Closer(value) => {
+                    match super::protected_native_error(self.native_depth - 1, self.sync_dispatches)
+                    {
+                        Some(error) => {
+                            self.pending_error = None;
+                            Err(error.into())
+                        }
+                        None => self.unwind(vec![value], outcome),
+                    }
+                }
                 Unwound::Frame(Activation::Api(frame)) => frame.close(self, outcome),
                 Unwound::Frame(Activation::Lua(frame)) => frame.close(self, outcome),
                 Unwound::Frame(_) => continue,
             };
             if self.threads.closing_self() {
                 self.threads.self_close = None;
+                self.native_depth = self.threads.self_close_depth + 1;
+                self.sync_dispatches = 0;
                 self.pending_error = None;
                 interrupted.get_or_insert(failed);
                 outcome = Ok(());
@@ -4271,7 +4278,7 @@ impl Sweeping for Lua {
             raise ValueError("review base marker selection and activation close order")
         bytevm = (ROOT / "src/bytevm.rs").read_text(encoding="utf8")
         suspended = "let Some((mut stack, error)) = begin_close(state, shutdown) else {"
-        reset = "let closed = self.finish_close(stack, outcome, None);"
+        reset = "vm.finish_close(stack, outcome, None)"
         frame_close = "let result = vm.unwind(self.closers.values, outcome);"
         if (coroutine.count(suspended) != 1 or coroutine.count(reset) != 1
                 or coroutine.index(suspended) >= coroutine.index(reset) or bytevm.count(frame_close) != 1):
@@ -4399,11 +4406,7 @@ impl Sweeping for Lua {
                 self.native_depth = outer;"""
         recover = """            if coroutine_resume {
                 self.native_depth = native_floor;
-                for entry in stack.iter_mut() {
-                    if let Activation::Pairs(row) = entry {
-                        row.1 = false;
-                    }
-                }
+                forget_pairs(stack);
             }"""
         closer = """                        if coroutine_resume {
                             self.native_depth += 1;
@@ -5232,11 +5235,7 @@ impl ProtectedHandler {
                             }"""
         heap_pairs_recover = """            if coroutine_resume {
                 self.native_depth = native_floor;
-                for entry in stack.iter_mut() {
-                    if let Activation::Pairs(row) = entry {
-                        row.1 = false;
-                    }
-                }
+                forget_pairs(stack);
             } else {
                 repay_region(
                     stack,
@@ -5247,11 +5246,7 @@ impl ProtectedHandler {
                 );
             }"""
         heap_pairs_park = """        self.native_depth = outer_depth;
-        for entry in &mut stack {
-            if let Activation::Pairs(row) = entry {
-                row.1 = false;
-            }
-        }"""
+        forget_pairs(&mut stack);"""
         library_heap_route = """            if self.depth >= 20
                 && self.byte_functions.contains_key(&id)
                 && let Some(outer) = enter_library_heap(
@@ -6071,7 +6066,7 @@ let method = method?;
                 or definition.count("directory: native_directory(FIELDS, $module.len() + 1),") != 1
                 or vm.count("original_libraries: true,") != 1
                 or vm.count("table.install_natives(LIBRARY.name.len() + 1, LIBRARY.fields);") != 1
-                or vm.count("take_slot(&mut self.free_tables)") != 1):
+                or vm.count("allocate_slot(&mut self.free_tables, ") != 1):
             raise ValueError("review deferred module initialization and slot reuse")
         for slot, group in modules:
             _, *fields = re.findall(r'"([^"]+)"', group)
