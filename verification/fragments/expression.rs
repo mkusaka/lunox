@@ -586,6 +586,7 @@ pub(crate) enum Request {
     Arithmetic(usize),
     // UNM, BNOT or LEN. Lua supplies the same operand twice.
     Unary(u32),
+    RawLength,
     Compare(u32),
     Index,
     NewIndex,
@@ -636,6 +637,28 @@ closed spec fn binary_reply(l:Layout,event:usize,args:Seq<Value>,h:Heap) -> Opti
             _ => ask(Request::Arithmetic(event),args,h),
         }
     } else { ask(Request::Arithmetic(event),args,h) }
+}
+
+// Storage may choose any border for a holey table. The observer supplies
+// that choice, while the model checks both neighboring raw entries.
+pub(crate) uninterp spec fn length_handler(table:usize,h:Heap) -> bool;
+
+pub(crate) closed spec fn table_border(table:usize,n:i64,h:Heap) -> bool {
+    0<=n && (n==0 || raw(h.log,Address { table,key:Value::Int(n) })!=Value::Nil)
+        && (n==i64::MAX || raw(h.log,Address { table,key:Value::Int((n+1) as i64) })==Value::Nil)
+}
+
+closed spec fn raw_length_answer(table:usize,h:Heap) -> Option<Value> {
+    match ask(Request::RawLength,seq![Value::Table(table)],h) {
+        Some((vs,t)) if t==h && vs.len()==1 && vs[0] is Int && table_border(table,vs[0]->Int_0,h) => Some(vs[0]),
+        _ => None,
+    }
+}
+
+closed spec fn unary_reply(op:u32,v:Value,h:Heap) -> Option<(Seq<Value>,Heap)> {
+    if op==52 && v is Table && !length_handler(v->Table_0,h) {
+        match raw_length_answer(v->Table_0,h) { Some(n) => Some((seq![n],h)), None => None }
+    } else { ask(Request::Unary(op),seq![v,v],h) }
 }
 
 // A requested value cannot write any cell of the current register frame.
@@ -1000,8 +1023,8 @@ pub(crate) closed spec fn math_answer(l: Layout, a: Snapshot, code: Seq<u32>) ->
         let packet = if unary_tag(code[a.3]) { unary_packet(l, a, code) } else { arithmetic_packet(l, a, code) };
         match packet {
             Some((Request::Arithmetic(event),args)) => binary_reply(l,event,args,heap(l,a)),
-            Some((request, args)) => ask(request, args, heap(l, a)),
-            None => None,
+            Some((Request::Unary(op),args)) => unary_reply(op,args[0],heap(l,a)),
+            _ => None,
         }
     }
 }
@@ -1487,7 +1510,7 @@ proof fn answer_unary(l: Layout, a: Snapshot, code: Seq<u32>, op: u32, v: Value,
     requires
         !valid(&l, a.0, a.1, a.2, a.3, code), a_of(code[a.3]) == dest, unary_tag(code[a.3]),
         unary_packet(l, a, code) == Some((Request::Unary(op), seq![v, v])), numeric_answer(l,a,code).is_none(),
-        ask(Request::Unary(op), seq![v, v], heap(l, a)) == Some((vs, h)),
+        unary_reply(op,v,heap(l,a))==Some((vs,h)),
     ensures reaches(l, code, a,
         (a.0.take(l.regs.len() as int).update(dest, first_result(vs)) + h.outside, h.log, h.id, a.3 + 1)),
 {
@@ -1749,7 +1772,9 @@ pub(crate) closed spec fn acted(m: M, f: ValueAction) -> M {
 pub(crate) closed spec fn unary_action(op: Seq<char>) -> ValueAction {
     |x: Ctx, v: Value, s: Store| match unary(op,v) {
         Some(w) => Some((w, s)),
-        None => if op == "-"@ || op == "~"@ || op == "#"@ {
+        None => if op=="#"@ && v is Table && !length_handler(v->Table_0,store_heap(s)) {
+            match raw_length_answer(v->Table_0,store_heap(s)) { Some(n) => Some((n,s)), None => None }
+        } else if op == "-"@ || op == "~"@ || op == "#"@ {
             request_value(x, Request::Unary(unary_code(op)), seq![v, v], s)
         } else { None },
     }
@@ -2534,7 +2559,7 @@ proof fn unary_step(a: Gen, b: Gen, op: Seq<char>, dest: int, src: int)
             }
         } else {
             let req = Request::Unary(unary_code(op));
-            let (vs, h) = ask(req, seq![v, v], heap(x.l, d)).unwrap();
+            let (vs,h)=unary_reply(unary_code(op),v,heap(x.l,d)).unwrap();
             let regs = d.0.take(x.l.regs.len() as int);
             assert(regs[src] == v);
             assert(numeric_answer(x.l,d,code).is_none());

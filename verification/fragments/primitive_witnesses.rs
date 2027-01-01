@@ -362,6 +362,28 @@ fn boolean_arithmetic(Ghost(x): Ghost<Ctx>)
     }
 }
 
+fn raw_table_length(Ghost(x):Ghost<Ctx>,Ghost(h):Ghost<Heap>)
+    requires !length_handler(1,h),
+        raw(h.log,Address { table:1,key:Value::Int(1) })==Value::Bool(true),
+        raw(h.log,Address { table:1,key:Value::Int(2) })==Value::Nil,
+        ask(Request::RawLength,seq![Value::Table(1)],h)==Some((seq![Value::Int(1)],h)),
+{
+    let name="t".to_string();
+    let v=Expr::Var("t".to_string());
+    let ghost a=v;
+    let e=Expr::Unary("#",Box::new(v));
+    proof {
+        words(); reveal_strlit("t"); reveal_strlit("#");
+        let g=Scope { locals:seq![(name,0usize)],vararg:None,fixed:0,flags:0,table_slot:None };
+        let s=Store { locals:seq![Value::Table(1)],outside:h.outside,log:h.log,id:h.id };
+        assert(variable("t"@,g.locals,x,s)==Some(Ref::Slot(0)));
+        assert(place_of(a,g,x,s)==Some((Ref::Slot(0),s)));
+        assert(eval(a,g,x,s)==Some((Value::Table(1),s)));
+        assert(table_border(1,1,h));
+        assert(eval(e,g,x,s)==Some((Value::Int(1),s)));
+    }
+}
+
 fn comparison_examples() {
     let a_bytes=vec![107u8];
     let b_bytes=vec![122u8];

@@ -2830,6 +2830,16 @@ compare equal, and equality consults a handler only for distinct pairs
 of tables or full userdata. An order metamethod sees the normalized
 left/right order. `comparison_examples` witnesses all three word forms.
 
+For `#t` with no `__len`, the source and LEN consume the same raw storage
+observation without a call or a change to the visible heap. The observer
+may choose among valid borders for tables with holes. The model checks
+both adjacent raw entries, including the zero and `math.maxinteger`
+boundaries. An installed `__len` instead uses its ordered unary reply; an
+unanswered handler cannot use the raw observation. `raw_table_length`
+witnesses a length-one table. This does not prove which sparse border the
+storage algorithm chooses; its shared search kernel is checked separately
+in `verification/border.rs`.
+
 A fixed-argument call or method call obtains its callee and arguments in
 order, then requests one result. A method looks up the method before
 its arguments and passes the evaluated receiver as the first argument. Both
