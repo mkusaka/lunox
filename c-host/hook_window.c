@@ -300,6 +300,7 @@ static void run_scalar(int nested) {
 int main(void) {
     for (int binary = 0; binary <= 1; ++binary) {
         run_scalar(0);
+        run_scalar(1);
         run_cached_selection(binary);
         for (int existing = 0; existing <= 2; ++existing)
             run_empty_selection(existing, binary);

@@ -4218,7 +4218,12 @@ impl Lua {
             if let Value::Function(owner) = body
                 && self.byte_functions.contains_key(&owner)
             {
-                self.peer.as_mut().unwrap().windows.enter_api(id, owner, i);
+                let frame = self.debug_state.stack.len();
+                self.peer
+                    .as_mut()
+                    .unwrap()
+                    .windows
+                    .enter_api(id, frame, owner, i);
             }
             self.threads.states.insert(id, State::New(body));
         }

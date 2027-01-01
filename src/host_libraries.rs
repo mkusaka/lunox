@@ -451,7 +451,7 @@ impl Lua {
     }
 
     #[cfg(target_os = "linux")]
-    fn host_open_empty(&mut self, top: usize) -> Result<()> {
+    fn host_open_empty(&mut self, top: usize, frame: usize) -> Result<()> {
         let thread = self.threads.current;
         let registry = Table(self.registry);
         let field = Key::literal(b"_PRELOAD");
@@ -464,34 +464,38 @@ impl Lua {
             // when creating a table it also pushes a copy. A missing key
             // can use additional scratch slots if the registry must grow.
             if old == Nil {
-                windows.discard_api(thread);
+                windows.discard_api(thread, frame);
             }
             let table = Table(*table);
             let count = if matches!(old, Table(_)) { 1 } else { 2 };
-            windows.save_api(thread, top, &[table.clone(), table][..count]);
+            windows.save_api(thread, frame, top, &[table.clone(), table][..count]);
         } else {
-            windows.discard_api(thread);
+            windows.discard_api(thread, frame);
         }
         opened.map(|_| ())
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn host_open_base(&mut self, mask: i64, top: usize) -> Result<()> {
+    pub(super) fn host_open_base(&mut self, mask: i64, top: usize, frame: usize) -> Result<()> {
         let mask = mask & ((1 << LIBRARIES.len()) - 1);
         if mask == 0 {
-            return self.host_open_empty(top);
+            return self.host_open_empty(top, frame);
         }
 
         let footprint = self.cached_open_footprint(mask);
         let thread = self.threads.current;
         if footprint.is_none() {
-            self.peer.as_mut().unwrap().windows.discard_api(thread);
+            self.peer
+                .as_mut()
+                .unwrap()
+                .windows
+                .discard_api(thread, frame);
         }
         let result = self.host_open(mask);
         let windows = &mut self.peer.as_mut().unwrap().windows;
         match (result.is_ok(), footprint) {
-            (true, Some(values)) => windows.save_api(thread, top, &values),
-            (false, _) => windows.discard_api(thread),
+            (true, Some(values)) => windows.save_api(thread, frame, top, &values),
+            (false, _) => windows.discard_api(thread, frame),
             (true, None) => {}
         }
         result

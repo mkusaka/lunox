@@ -749,12 +749,17 @@ impl Lua {
         #[cfg(all(feature = "c-host", target_os = "linux"))]
         let (inactive_start, mut inactive) = if fixed_arguments
             && self.debug_state.hook_token > 0
-            && self.debug_state.locals.len() == 1
+            && !self.debug_state.locals.is_empty()
             && let Some(Value::Function(function)) = self.debug_state.stack.last()
             && let Some(peer) = &mut self.peer
         {
+            // A hook entered from a native callback belongs to the caller's
+            // API frame, one row below the newly pushed Lua frame. Base
+            // calls use frame zero; nested C calls use their caller depth.
+            let frame = self.debug_state.stack.len().saturating_sub(1);
             peer.windows.take_api(
                 self.threads.current,
+                frame,
                 *function,
                 register_top.unwrap_or_default(),
             )
