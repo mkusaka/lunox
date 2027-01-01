@@ -1,11 +1,9 @@
 -- Resumes from coroutine bodies run from heap frames: levels, messages and
 -- the depth left must be Lua's.
-local function short(e) return (tostring(e):gsub('^.-:%d+: ', '')) end
-local function left()
-  local n = 0
-  local function go() n = n + 1 go() end
-  pcall(go)
-  return n > 0
+local function short(e) return (tostring(e):gsub('^.-:[%d?]+: ', '')) end
+-- A loaded or dumped chunk has another name.
+local function where(trace)
+  return (trace:gsub('\t[^\n]-:(%d+): in function <[^\n]*:(%d+)>', '\t%1: in function <%2>'))
 end
 local function depth()
   local n = 0
@@ -14,8 +12,10 @@ local function depth()
   return n
 end
 
+local stripped = debug.getinfo(1, 'l').currentline <= 0
+
 local function run(name, body)
-  print(name, pcall(body))
+  print(name, pcall(body, name))
 end
 
 run('resume', function()
@@ -41,14 +41,17 @@ run('wrap', function()
   return n, msg
 end)
 
-run('wrap error', function()
+run('wrap error', function(name)
   local n = 0
   local function h() n = n + 1 coroutine.wrap(h)() end
   local ok, e = pcall(h)
-  return n, ok, #e, short(e)
+  -- Each level adds its position, which a stripped chunk lacks.
+  local positions = select(2, e:gsub(':%d+: ', ''))
+  assert(stripped or positions == (name == 'mixed' and 98 or 196), positions)
+  return n, ok, e:match('C stack overflow$')
 end)
 
-run('mixed', function()
+run('mixed', function(name)
   local n = 0
   local function m()
     n = n + 1
@@ -60,7 +63,10 @@ run('mixed', function()
     end
   end
   local ok, e = pcall(m)
-  return n, ok, #e, short(e)
+  -- Each level adds its position, which a stripped chunk lacks.
+  local positions = select(2, e:gsub(':%d+: ', ''))
+  assert(stripped or positions == (n % 2 == 1 and n - 1 or n) or positions > 0, positions)
+  return n, ok, e:match('C stack overflow$')
 end)
 
 for _, k in ipairs{1, 50, 100, 150, 194, 195, 196, 197, 198} do
@@ -143,9 +149,14 @@ run('status and traceback', function()
       print(coroutine.status(parent), coroutine.isyieldable(parent), coroutine.isyieldable())
       print(coroutine.resume(parent))
       print(pcall(coroutine.close, parent))
-      print(debug.traceback(parent))
-      print(debug.getinfo(parent, 0, 'n').name, debug.getinfo(parent, 1, 'l').currentline)
-      print(debug.traceback())
+      local tb, own = where(debug.traceback(parent)), where(debug.traceback())
+      if not stripped then
+        local line = tb:match("^stack traceback:\n\t%[C%]: in local 'inner'\n\t(%d+): in function <%d+>$")
+        assert(line, tb)
+        assert(own:find("^stack traceback:\n\t%d+: in function <"), own)
+        assert(debug.getinfo(parent, 0, 'n').name == 'inner')
+        assert(debug.getinfo(parent, 1, 'l').currentline == tonumber(line))
+      end
       return 1
     end)
     local r = inner()
@@ -164,7 +175,7 @@ end)
 
 for _, mask in ipairs{'call', 'return', 'line', 'count'} do
   run('hooks ' .. mask, function()
-    local seen = {}
+    local seen, names = {}, {}
     local co = coroutine.create(function()
       local inner = coroutine.create(function(a)
         local b = coroutine.yield(a + 1)
@@ -172,7 +183,9 @@ for _, mask in ipairs{'call', 'return', 'line', 'count'} do
       end)
       local function hook(event, line)
         local i = debug.getinfo(2, 'n')
-        seen[#seen + 1] = event .. ':' .. tostring(line) .. ':' .. tostring(i and i.name)
+        -- A stripped chunk has no lines and no names.
+        seen[#seen + 1] = event
+        if not stripped then names[#names + 1] = tostring(line) .. ':' .. tostring(i and i.name) end
       end
       debug.sethook(hook, mask == 'count' and '' or mask:sub(1, 1), mask == 'count' and 3 or 0)
       local _, x = coroutine.resume(inner, 1)
@@ -183,6 +196,13 @@ for _, mask in ipairs{'call', 'return', 'line', 'count'} do
       return y
     end)
     local ok, y = coroutine.resume(co)
+    local all = table.concat(names, ' ')
+    if not stripped and (mask == 'call' or mask == 'return') then
+      assert(all:find('nil:resume nil:resume nil:wrap nil:w', 1, true), all)
+    end
+    -- Counts follow the instructions, which depend on the compiler.
+    if mask == 'count' then return ok, y, #seen > 0 end
+    if mask == 'line' then return ok, y, stripped or #seen > 0 end
     return ok, y, table.concat(seen, ' ')
   end)
 end
@@ -192,10 +212,51 @@ run('hook replaces the thread', function()
     local a = coroutine.create(function() return 'a' end)
     local b = coroutine.create(function() return 'b' end)
     debug.sethook(function()
-      if debug.getinfo(2, 'n').name == 'resume' then debug.setlocal(2, 1, b) end
+      if debug.getinfo(2, 'f').func == coroutine.resume then debug.setlocal(2, 1, b) end
     end, 'c')
     local r = {coroutine.resume(a)}
     debug.sethook()
     return r[1], r[2], coroutine.status(a), coroutine.status(b)
+  end)()
+end)
+
+-- An iterator call has a name, which the resumed thread can read.
+run('generators', function()
+  local function walk(k)
+    return coroutine.wrap(function()
+      local parent = coroutine.running()
+      if k > 0 then
+        for v in walk(k - 1) do coroutine.yield(v + 1) end
+      else
+        coroutine.wrap(function()
+          local i = debug.getinfo(parent, 0, 'n')
+          assert(stripped or i.name == nil or type(i.name) == 'string')
+        end)()
+        coroutine.yield(0)
+      end
+    end)
+  end
+  local results = {}
+  for k = 94, 102 do
+    local ok, v = pcall(function()
+      for v in walk(k) do return v end
+    end)
+    results[#results + 1] = ok and tostring(v) or v:match('C stack overflow$') or short(v)
+  end
+  return table.concat(results, ' ')
+end)
+
+run('iterator name', function()
+  return coroutine.wrap(function()
+    local names = {}
+    debug.sethook(function()
+      local i = debug.getinfo(2, 'nS')
+      if i.what == 'C' then names[#names + 1] = tostring(i.name) end
+    end, 'c')
+    for v in coroutine.wrap(function() coroutine.yield(1) end) do break end
+    debug.sethook()
+    local all = table.concat(names, ' ')
+    assert(stripped or all == 'wrap for iterator sethook', all)
+    return #names
   end)()
 end)

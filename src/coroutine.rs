@@ -1245,8 +1245,10 @@ impl Lua {
                         }
                         stack.push(Activation::Lua(Box::new(frame)));
                     } else {
-                        if name.is_none() && redirects == 0 && self.flat_resume(&target, &args) {
-                            match self.start_resume_call(stack, target, args, !tail) {
+                        if redirects == 0 && self.flat_resume(&target, &args) {
+                            let transfer = !tail && name.is_none();
+                            let label = name.take().map(|(n, k)| (n.as_bytes(), k));
+                            match self.start_resume_call(stack, target, args, transfer, label) {
                                 Ok(request) => return Ok(Stop::Resume(request)),
                                 Err(result) => action = ByteExit::Return(result?),
                             }
@@ -1632,6 +1634,7 @@ impl Lua {
         target: Value,
         mut args: Values,
         transfer: bool,
+        name: Option<(&[u8], &'static str)>,
     ) -> std::result::Result<ResumeRequest, Result<Values>> {
         let wrapper = matches!(target, Value::Function(_));
         let transfer = transfer
@@ -1656,7 +1659,7 @@ impl Lua {
         if let Err(message) = self.enter_function(target.clone()) {
             return Err(self.finish_resume_call(call, Err(message)));
         }
-        self.debug_state.set_lexical_name(None);
+        self.debug_state.set_lexical_name(name);
         if self.debug_state.hook_enabled {
             let exposed = match self.entry_hook(&target, &mut args) {
                 Ok(exposed) => exposed,
