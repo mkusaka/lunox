@@ -1303,6 +1303,34 @@ fn finalizer_membership_changes_only_the_requested_id() {
     assert_eq!((next >> i) & 1 != 0, expected);
 }
 
+// The order laws verification/reachability.rs assumes as lawful(), on the
+// derived impls, for every variant and index.
+#[cfg(kani)]
+#[kani::proof]
+fn object_order_is_lawful() {
+    use std::cmp::Ordering::{Equal, Greater, Less};
+    let any = || {
+        let (tag, id): (u8, usize) = (kani::any(), kani::any());
+        match tag % 3 {
+            0 => Object::Table(id),
+            1 => Object::Function(id),
+            _ => Object::Thread(id),
+        }
+    };
+    let (a, b, c) = (any(), any(), any());
+    assert!(a.cmp(&a) == Equal);
+    assert!((a.cmp(&b) == Equal) == (a == b));
+    assert!((a == b) == (b == a));
+    if a.cmp(&b) == Equal {
+        assert!(a.cmp(&c) == b.cmp(&c) && c.cmp(&a) == c.cmp(&b));
+    }
+    assert!((a.cmp(&b) == Less) == (b.cmp(&a) == Greater));
+    assert!(a.partial_cmp(&b) == Some(a.cmp(&b)));
+    if a.cmp(&b) == Less && b.cmp(&c) == Less {
+        assert!(a.cmp(&c) == Less);
+    }
+}
+
 impl Lua {
     pub(super) fn install_metatable(&mut self, id: usize, mt: usize) {
         if let Some(obs) = &mut self.collector.observations {
@@ -1576,6 +1604,9 @@ impl Lua {
     // Rust handles carry no lifetime, so keep each exported object pinned
     // until the host explicitly releases the whole set or drops this VM.
     pub(super) fn collect_after_chunk(&mut self, returned: &[Value]) {
+        // Only the Rust API gets here, and no guest code holds a Lua to call
+        // it with: no finalizer batch is running.
+        debug_assert!(!self.finalizers.busy);
         self.pending_error = None;
         self.exported
             .extend(returned.iter().filter_map(Object::from_value));
@@ -1656,6 +1687,7 @@ impl Lua {
     pub(super) fn emergency_collection(&mut self) {
         #[cfg(feature = "c-host")]
         let checkpoint_due = self.peer.is_some() && !self.gc_paused && self.collector.due();
+        debug_assert!(!self.finalizers.busy);
         self.finalizers.busy = true;
         self.collect_live();
         self.finalizers.busy = false;
@@ -2064,6 +2096,7 @@ impl Lua {
     }
 
     fn mark_live(&mut self, full: bool) {
+        debug_assert!(self.collector.work.is_empty());
         self.trace_live(full, false)
     }
     fn trace_live(&mut self, full: bool, stop_before_atomic: bool) {
@@ -2745,6 +2778,258 @@ mod tests {
             assert(table.concat(log,",")=="sethook,collectgarbage,collectgarbage,sethook")
         "#,
         )?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_finalizer_batch_keeps_its_rest_while_a_finalizer_asks_for_collections()
+    -> super::super::Result<()> {
+        let mut lua = Lua::new();
+        lua.run(
+            br#"
+            log={}
+            for i=1,3 do
+                setmetatable({i},{__gc=function(o)
+                    for _=1,3 do collectgarbage("collect"); collectgarbage("step") end
+                    assert(load("local t={} for i=1,100 do t[i]={} end"))()
+                    log[#log+1]=o[1]
+                end})
+            end
+            collectgarbage()
+            assert(table.concat(log,",")=="3,2,1")
+        "#,
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn release_frees_only_its_victim_and_pushes_the_slot() -> super::super::Result<()> {
+        let mut lua = Lua::new();
+        let made = lua.run(
+            b"local function f() local x={} return function() return x end end
+              local mt={} return setmetatable({1,2},mt), setmetatable({3},mt), f(), f()",
+        )?;
+        let [
+            Value::Table(a),
+            Value::Table(b),
+            Value::Function(f),
+            Value::Function(g),
+        ] = made[..]
+        else {
+            panic!("{made:?}")
+        };
+        let (free_tables, free_functions) = (lua.free_tables.clone(), lua.free_functions.clone());
+        let metatable = lua.metatables[&b];
+        assert_eq!(
+            super::Sweeping::release(&mut lua, super::Object::Table(a)),
+            2
+        );
+        assert_eq!(
+            super::Sweeping::release(&mut lua, super::Object::Function(f)),
+            0
+        );
+        assert_eq!(lua.free_tables, [free_tables, vec![a]].concat());
+        assert_eq!(lua.free_functions, [free_functions, vec![f]].concat());
+        assert!(lua.tables[a].len() == 0 && !lua.metatables.contains_key(&a));
+        assert!(!lua.byte_functions.contains_key(&f));
+        assert!(lua.tables[b].len() == 1 && lua.metatables[&b] == metatable);
+        assert!(lua.byte_functions.contains_key(&g));
+        Ok(())
+    }
+
+    #[test]
+    fn registrations_and_weak_rows_change_only_as_their_contracts_say() {
+        let mut lua = Lua::new();
+        let (weak, live, dead) = (lua.alloc(), lua.alloc(), lua.alloc());
+        lua.set(weak, Key::Int(1), Value::Table(live));
+        lua.set(weak, Key::Int(2), Value::Table(dead));
+        lua.set(weak, Key::Int(3), Value::Int(7));
+        lua.finalizers.order = super::Cow::Borrowed(&[3, 4]);
+        let mut heap = super::Trace {
+            lua: &mut lua,
+            full: true,
+            minor: false,
+            stop_before_atomic: false,
+            weak_tables: vec![(weak, true)],
+            mode_key: Key::literal(b"__mode"),
+        };
+        let mut marked = super::BTreeSet::from([3, 4].map(super::Object::Table));
+        // Nothing to separate: the borrowed list is not copied.
+        assert!(super::Collectable::take_registrations(&mut heap, &marked).is_none());
+        marked.remove(&super::Object::Table(4));
+        let taken = super::Collectable::take_registrations(&mut heap, &marked);
+        assert_eq!(taken, Some(vec![3, 4]));
+        assert!(heap.lua.finalizers.order.is_empty());
+        super::Collectable::restore_registrations(&mut heap, vec![3]);
+        assert_eq!(&heap.lua.finalizers.order[..], [3]);
+        assert_eq!(super::Collectable::weak_count(&heap), 1);
+        assert_eq!(super::Collectable::weak_table(&heap, 0), (weak, true));
+        let marked = super::BTreeSet::from([super::Object::Table(live)]);
+        super::Collectable::drop_dead_values(&mut heap, weak, &marked);
+        assert_eq!(lua.get(weak, Value::Int(1)), Value::Table(live));
+        assert_eq!(lua.get(weak, Value::Int(2)), Value::Nil);
+        assert_eq!(lua.get(weak, Value::Int(3)), Value::Int(7));
+        assert_eq!(lua.tables[weak].len(), 2);
+    }
+
+    // The lanes no script can set alone. Each plants a fresh table into one
+    // source, and the drop leaves the table to the next cycle. The c-host
+    // stacks are covered by the alloc-callbacks comparison of c-host.sh.
+    #[test]
+    fn every_root_lane_keeps_its_object_until_dropped() {
+        use super::Object;
+        type Step = fn(&mut Lua, usize);
+        let lanes: [(&str, Step, Step); 11] = [
+            (
+                "exported",
+                |lua, id| _ = lua.exported.insert(Object::Table(id)),
+                |lua, id| _ = lua.exported.remove(&Object::Table(id)),
+            ),
+            (
+                "values",
+                |lua, id| lua.roots.value(&Value::Table(id)),
+                |lua, _| lua.roots.restore(Default::default()),
+            ),
+            (
+                "varargs",
+                |lua, id| {
+                    let extra = std::rc::Rc::new(std::cell::RefCell::new(vec![Value::Table(id)]));
+                    lua.roots.extra(&extra)
+                },
+                |lua, _| lua.roots.restore(Default::default()),
+            ),
+            (
+                "cells",
+                |lua, id| {
+                    lua.roots
+                        .slot(&std::rc::Rc::new(std::cell::RefCell::new(Value::Table(id))))
+                },
+                |lua, _| lua.roots.restore(Default::default()),
+            ),
+            (
+                "pending error",
+                |lua, id| lua.pending_error = Some(Value::Table(id)),
+                |lua, _| lua.pending_error = None,
+            ),
+            (
+                "debug",
+                |lua, id| lua.debug_state.push(Value::Table(id)),
+                |lua, _| lua.debug_state.pop(),
+            ),
+            (
+                "primitives",
+                |lua, id| lua.primitive_metatables[0] = Some(id),
+                |lua, _| lua.primitive_metatables[0] = None,
+            ),
+            (
+                "streams",
+                |lua, id| {
+                    lua.exported.insert(Object::Table(lua.stdout_id));
+                    lua.stdout_id = id
+                },
+                |lua, _| lua.stdout_id = 0,
+            ),
+            (
+                "registry",
+                |lua, id| {
+                    lua.exported.insert(Object::Table(lua.registry));
+                    lua.registry = id
+                },
+                |lua, _| lua.registry = 0,
+            ),
+            (
+                "modules",
+                |lua, id| {
+                    lua.exported.insert(Object::Table(lua.modules[0]));
+                    lua.modules[0] = id
+                },
+                |lua, _| lua.modules[0] = 0,
+            ),
+            (
+                "deferred",
+                |lua, id| lua.finalizers.deferred.push(id),
+                |lua, _| lua.finalizers.deferred.clear(),
+            ),
+        ];
+        let globals: (&str, Step, Step) = (
+            "globals",
+            // _G is also in the registry and the module tables.
+            |lua, id| {
+                lua.set(0, Key::Int(1), Value::Table(id));
+                let empty = lua.alloc();
+                (lua.registry, lua.modules) = (empty, [empty; 3]);
+            },
+            |lua, _| lua.set(0, Key::Int(1), Value::Nil),
+        );
+        for (name, plant, forget) in lanes.into_iter().chain([globals]) {
+            let mut lua = Lua::new();
+            let id = lua.alloc();
+            plant(&mut lua, id);
+            lua.collect_live();
+            assert!(!lua.free_tables.contains(&id), "{name} lost");
+            forget(&mut lua, id);
+            lua.collect_live();
+            assert!(lua.free_tables.contains(&id), "{name} kept");
+        }
+        // The old set is a lane of minor cycles only.
+        let mut lua = Lua::new();
+        let id = lua.alloc();
+        lua.collector.mode = super::Mode::Generational;
+        lua.collector.old.insert(Object::Table(id));
+        for kept in [true, false] {
+            if !kept {
+                lua.collector.old.remove(&Object::Table(id));
+            }
+            lua.collector.major = false;
+            lua.mark_live(false);
+            lua.sweep(usize::MAX);
+            assert_eq!(!lua.free_tables.contains(&id), kept, "tenured");
+        }
+    }
+
+    // The test library's slots of a thread, which xmove fills.
+    #[test]
+    fn a_threads_api_slots_keep_their_object_until_moved_out() -> super::super::Result<()> {
+        let mut lua = Lua::new();
+        lua.enable_test_api()?;
+        lua.run(
+            br#"
+            local w=setmetatable({},{__mode="v"})
+            local co=coroutine.create(print)
+            local function plant() local o={} w[1]=o T.testC("xmove 0 2 1",co,o) end
+            plant()
+            collectgarbage() collectgarbage()
+            assert(w[1]~=nil,"slot lost")
+            T.testC("xmove 2 0 1",co)
+            collectgarbage() collectgarbage()
+            assert(w[1]==nil,"slot kept")
+        "#,
+        )?;
+        Ok(())
+    }
+
+    // The registry also holds the main thread, so it is replaced to leave
+    // the lane as the only way to its slots.
+    #[test]
+    fn the_main_threads_api_slots_keep_their_object_without_the_registry()
+    -> super::super::Result<()> {
+        let mut lua = Lua::new();
+        lua.enable_test_api()?;
+        lua.run(
+            br#"
+            W=setmetatable({},{__mode="v"})
+            local function plant()
+                local o={} W[1]=o T.testC("xmove 0 2 1",(coroutine.running()),o)
+            end
+            plant()
+        "#,
+        )?;
+        let empty = lua.alloc();
+        (lua.registry, lua.modules) = (empty, [empty; 3]);
+        lua.collect_live();
+        lua.run(b"collectgarbage() assert(W[1]~=nil,'main thread slot lost')")?;
+        lua.run(b"T.testC('xmove 2 0 1',(coroutine.running())) collectgarbage() collectgarbage()")?;
+        lua.run(b"assert(W[1]==nil,'main thread slot kept')")?;
         Ok(())
     }
 

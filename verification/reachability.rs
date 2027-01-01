@@ -1414,7 +1414,8 @@ proof fn deferred_survive<H:Graph>(before:&H,after:&H,marked:Set<Object>,dead:Se
 
 // The collector over a sequence of its transitions. This is a model: each
 // step states what the named kernels ensure and what the runtime around them
-// is assumed to do. collected_is_mark ties the mark step to collect.
+// is assumed to do. The lemmas after collected_is_mark tie the mark, sweep,
+// allocate, offer, call and defer steps to the runtime kernels.
 
 // An object and the number of one registration of it.
 type Registration = (usize,nat);
@@ -1989,6 +1990,149 @@ proof fn collected_is_mark<H:Graph>(before:&H,after:&H,marked:Set<Object>,dead:S
     }
     assert(graph(before,kept).roots =~= resurrecting(s,minor,moved).roots);
     assert(graph(before,kept)==resurrecting(s,minor,moved));
+}
+
+// The other steps, from the ensures of the kernel the runtime calls for each.
+// What a kernel does not state (the heap, the arenas and the other lists) is
+// a premise of its lemma.
+
+proof fn swept_is_sweep<H:Sweeping>(before:&H,after:&H,a:System,b:System)
+    requires
+        after.waiting().len()<=before.waiting().len(),
+        after.waiting()==before.waiting().take(after.waiting().len() as int),
+        released(before,after,after.waiting().len() as int),
+        a.work==before.waiting(), a.free_tables==before.free_tables(),
+        a.free_functions==before.free_functions(),
+        b.work==after.waiting(), b.free_tables==after.free_tables(),
+        b.free_functions==after.free_functions(),
+        b.tables==a.tables, b.functions==a.functions,
+        shrinks(a.heap,b.heap), b.heap.roots==a.heap.roots, b.old_set==a.old_set,
+        same_lists(a,b),
+    ensures transition(a,b,Transition::Sweep { left:after.waiting().len() as int }),
+{
+}
+
+// take_slot on either free list. A new slot of a grown arena has no kernel.
+proof fn taken_is_allocation(a:System,b:System,out:Option<usize>,table:bool)
+    requires
+        out is Some,
+        ({
+            let before=if table { a.free_tables } else { a.free_functions };
+            let after=if table { b.free_tables } else { b.free_functions };
+            before.len()>0 && out==Some(before.last()) && after==before.drop_last()
+        }),
+        table ==> b.free_functions==a.free_functions,
+        !table ==> b.free_tables==a.free_tables,
+        b.tables==a.tables, b.functions==a.functions,
+    ensures allocated(a,b,if table { Object::Table(out->0) } else { Object::Function(out->0) }),
+{
+}
+
+spec fn ids(regs:Seq<Registration>) -> Seq<usize> {
+    regs.map_values(|r:Registration| r.0)
+}
+
+// offer, called with the deferred lane already moved into pending. A batch
+// that runs excludes an older one: offer refuses while one runs, so
+// a.batch is empty (the caller's finalizers.busy).
+proof fn offered_is_offer(a:System,b:System,pending:Seq<usize>,out:Option<Seq<usize>>,
+                          deferred_after:Seq<usize>)
+    requires
+        pending==ids(a.deferred),
+        match out {
+            Some(batch) => batch==pending && deferred_after.len()==0,
+            None => deferred_after==pending,
+        },
+        out is Some ==> {
+            &&& a.batch.len()==0
+            &&& b.batch==a.deferred
+            &&& ids(b.deferred)==deferred_after
+        },
+        out is None ==> b==a,
+        b.registered==a.registered, b.called==a.called, b.next==a.next,
+        shrinks(a.heap,b.heap), b.old_set==a.old_set, same_slots(a,b),
+    ensures
+        out is Some ==> transition(a,b,Transition::Offer),
+        out is None ==> ids(b.deferred)==deferred_after,
+{
+}
+
+// a after j finalizers of its batch were begun.
+spec fn begun(a:System,j:int) -> System {
+    let cut=a.batch.len()-j;
+    System {
+        batch: a.batch.take(cut),
+        called: a.called+a.batch.skip(cut).reverse(),
+        heap: Heap { roots: a.heap.roots.union(objects(a.batch.skip(cut))), ..a.heap },
+        ..a
+    }
+}
+
+proof fn begun_calls(a:System,j:int)
+    requires 0<=j<a.batch.len(),
+    ensures transition(begun(a,j),begun(a,j+1),Transition::Call),
+{
+    let cut=a.batch.len()-j;
+    let s=begun(a,j);
+    let t=begun(a,j+1);
+    let last=a.batch[cut-1];
+    assert(s.batch.last()==last);
+    assert(t.batch =~= s.batch.drop_last());
+    assert(a.batch.skip(cut-1).reverse() =~= a.batch.skip(cut).reverse().push(last));
+    assert(t.called =~= s.called.push(last));
+    assert forall |x:Object| t.heap.roots.contains(x)
+        == #[trigger] s.heap.roots.insert(Object::Table(last.0)).contains(x) by {
+        let now=a.batch.skip(cut-1);
+        let was=a.batch.skip(cut);
+        if objects(now).contains(x) {
+            let i=choose |i:int| 0<=i<now.len() && x==Object::Table((#[trigger] now[i]).0);
+            if i>0 { assert(was[i-1]==now[i]); }
+        }
+        if objects(was).contains(x) {
+            let i=choose |i:int| 0<=i<was.len() && x==Object::Table((#[trigger] was[i]).0);
+            assert(now[i+1]==was[i]);
+        }
+        if x==Object::Table(last.0) { assert(now[0]==last); }
+    }
+    assert(t.heap.roots =~= s.heap.roots.insert(Object::Table(last.0)));
+}
+
+// run_batch is a Call for each finalizer it started, then a Defer or a Drop.
+// The marks its finalizers cause are their own steps: a is the state whose
+// deferred lane already has the batches they added.
+proof fn batch_is_calls<F:Finalizing>(before:&F,after:&F,pending:Seq<usize>,rest:Seq<usize>,
+                                     n:int,added:Seq<usize>,a:System)
+    requires
+        batch_ran(before,after,pending,rest,n,added),
+        pending==ids(a.batch),
+        before.calls()==ids(a.called),
+        added+before.waiting()==ids(a.deferred),
+        safe(a),
+    ensures
+        forall |j:int| 0<=j<pending.len()-n
+            ==> transition(#[trigger] begun(a,j),begun(a,j+1),Transition::Call),
+        after.calls()==ids(begun(a,pending.len()-n).called),
+        ({
+            let s=begun(a,pending.len()-n);
+            ||| rest==ids(s.batch) && after.waiting()==ids(s.deferred)
+                && transition(s,System { batch:Seq::empty(), ..s },Transition::Drop)
+            ||| rest.len()==0 && after.waiting()==ids(s.deferred+s.batch)
+                && transition(s,System { batch:Seq::empty(), deferred:s.deferred+s.batch,
+                       heap:Heap { roots:s.heap.roots.union(objects(s.batch)), ..s.heap }, ..s },
+                   Transition::Defer)
+        }),
+{
+    let s=begun(a,pending.len()-n);
+    assert forall |j:int| 0<=j<pending.len()-n
+        implies transition(#[trigger] begun(a,j),begun(a,j+1),Transition::Call) by {
+        begun_calls(a,j);
+    }
+    assert(a.batch.len()==pending.len());
+    assert(ids(s.called) =~= ids(a.called)+pending.skip(n).reverse());
+    assert(ids(s.batch) =~= pending.take(n));
+    assert(ids(s.deferred+s.batch) =~= ids(a.deferred)+pending.take(n));
+    assert forall |x:Object| #[trigger] objects(s.deferred).contains(x)
+        implies a.heap.roots.contains(x) ==> s.heap.roots.contains(x) by {}
 }
 
 proof fn map_filter(s:Seq<Registration>,f:spec_fn(Registration)->usize,

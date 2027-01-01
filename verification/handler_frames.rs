@@ -840,6 +840,7 @@ verus! {
 
 // BEGIN gc_exposed_atomic_entry
 // fn mark_live(&mut self, full: bool) {
+//     debug_assert!(self.collector.work.is_empty());
 //     self.trace_live(full, false)
 // }
 // END gc_exposed_atomic_entry

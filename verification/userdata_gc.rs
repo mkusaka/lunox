@@ -1878,6 +1878,7 @@ verus! {
 // pub(super) fn emergency_collection(&mut self) {
 //     #[cfg(feature = "c-host")]
 //     let checkpoint_due = self.peer.is_some() && !self.gc_paused && self.collector.due();
+//     debug_assert!(!self.finalizers.busy);
 //     self.finalizers.busy = true;
 //     self.collect_live();
 //     self.finalizers.busy = false;
