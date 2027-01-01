@@ -43,6 +43,14 @@ static int shut(lua_State *L) {
     lua_pushinteger(L,lua_closethread(co,L));
     return 1;
 }
+/* Mark every argument to be closed, then return or raise. The list runs
+ * once each, newest first, also when a method raises or closes its thread. */
+static int lists(lua_State *L) {
+    int raise=lua_toboolean(L,1), n=lua_gettop(L);
+    for(int i=2;i<=n;i++) lua_toclose(L,i);
+    if(raise) { lua_pushliteral(L,"raised"); return lua_error(L); }
+    return 0;
+}
 static const char *chunk =
 "local function d() local n=0 local t=setmetatable({}, {__index=function(t,k) n=n+1 return t[k] end}) pcall(function() return t.x end) return n end\n"
 "local function short(e) return (tostring(e):gsub('\\n.*',''):gsub('^.-:%d+: ','')) end\n"
@@ -76,6 +84,15 @@ static const char *chunk =
 "end\n"
 "local co=coroutine.create(function() local a <close> = setmetatable({}, {__close=function() print('closethread', d()) end}) y(1) end)\n"
 "print(coroutine.resume(co)) print(pcall(pcall, shut, co)) print(d())\n"
+"local function tbc(tag, f) return setmetatable({}, {__close=function(_,e) print('ran', tag, short(e)) if f then f() end end}) end\n"
+"local bad=function() error('bad',0) end\n"
+"print(pcall(lists, false, tbc(1), tbc(2), tbc(3)))\n"
+"print(pcall(lists, true, tbc(1), tbc(2), tbc(3)))\n"
+"print(pcall(lists, false, tbc(1), tbc(2, bad), tbc(3)))\n"
+"for _, raise in ipairs{false, true} do\n"
+"  local co=coroutine.create(function() local o <close> = tbc('outer') lists(raise, tbc(1), tbc(2, function() coroutine.close() end), tbc(3)) end)\n"
+"  print(coroutine.resume(co)) print(coroutine.status(co))\n"
+"end\n"
 "-- recursion through each boundary to the C level limit\n"
 "for _, e in ipairs{{'pk',pk}, {'ck',ck}, {'pc',pc}} do\n"
 "  local name,f=e[1],e[2]\n"
@@ -103,6 +120,7 @@ int main(void) {
     luaL_openlibs(L);
     lua_register(L,"pk",pk); lua_register(L,"ck",ck); lua_register(L,"pc",pc); lua_register(L,"xk",xk);
     lua_register(L,"shut",shut);
+    lua_register(L,"lists",lists);
     if(luaL_dostring(L,chunk)) { printf("error %s\n",lua_tostring(L,-1)); return 1; }
     lua_close(L);
     return 0;
