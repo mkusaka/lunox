@@ -2603,7 +2603,7 @@ impl Lua {
                 .then(|| self.peer.as_ref()?.load_sources.last()?.clone())
                 .flatten();
             #[cfg(not(feature = "c-host"))]
-            let prepared_label = None;
+            let prepared_label: Option<Rc<Vec<u8>>> = Option::default();
             let label = prepared_label.unwrap_or_else(|| match args.get(1) {
                 Some(Value::Bytes(s)) => self.source_labels.intern(s),
                 _ => match args.first() {
