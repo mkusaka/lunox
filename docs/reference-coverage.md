@@ -58,6 +58,7 @@ separately profiled source and generated-binary comparisons.
 | `loadlib.c` | 155/216 → 214/216 | 49/82 → 81/82 | Successful native root search unavailable in generic build |
 | `lvm.c` | 857/916 → 907/916 | 720/1011 → 948/1011 | C API, size and bytecode guards; remaining dispatch/GC arcs |
 | `ldo.c` | 428/459 → 433/459 | 170/210 → 174/210 | Stack and allocation limits; C-only calls, continuations and hooks |
+| `ldebug.c` | 372/417 → 410/417 | 243/296 → 268/296 | Yielding C hook and wide-instruction name inference; residual debug-state arcs |
 
 `base-coverage.lua` reaches the conversion failures and signed radix paths,
 finalizer GC rejection, loading modes and environments, and the `dofile`
@@ -155,6 +156,12 @@ error paths include allocator refusal (113–114, 231–233, 342–345), panic
 outside a protected entry (126–144), stack growth/capacity (363–425, 700–763),
 C close-return flags (586–609, 841–843), and a C hook or `lua_yieldk`
 continuation (927–938, 1023–1035).
+
+`debug-core-coverage.lua` checks debug line tables for regular, variadic and
+stripped functions, names of metamethods, hook and finalizer calls, and
+upvalue operand diagnostics. The residual lines are the `LOADKX` name
+lookup (528, requiring a wide constant at a debug-sensitive site) and the
+C hook-yield path (953–954, 972–975); a Lua debug hook cannot yield there.
 
 ## Full baseline
 
