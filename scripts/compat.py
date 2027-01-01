@@ -273,7 +273,8 @@ def lunox_args(name):
     return ("--temp-files",) if name in {"script-base-coverage", "script-debug-options",
                                         "script-table-sites", "script-deep-dofile-hook",
                                         "script-io-coverage", "script-os-coverage",
-                                        "script-package-coverage"} else ()
+                                        "script-do-coverage", "script-package-coverage",
+                                        "script-vm-coverage"} else ()
 
 
 def run(binary, source, *args):
@@ -282,7 +283,7 @@ def run(binary, source, *args):
         input=source.encode(),
         env={**os.environ, "LC_ALL": "C", "TZ": "UTC", "LUA_INIT": "", "LUA_INIT_5_5": ""},
         capture_output=True,
-        timeout=5,
+        timeout=30 if "LLVM_PROFILE_FILE" in os.environ else 5,
         check=False,
     )
 

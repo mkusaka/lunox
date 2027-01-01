@@ -1,0 +1,16 @@
+assert(load([[
+  local function bad(f, ...)
+    local ok, err = pcall(f, ...)
+    print(ok, err)
+  end
+  bad(string.pack, {})
+  bad(string.unpack, 'B', {})
+  bad(string.pack, 'f', {})
+  bad(string.pack, 'c2', {})
+  bad(string.packsize, string.char(128))
+  bad(string.format, {})
+  bad(string.format, '%s', setmetatable({}, {__tostring = function() error('conversion failed', 0) end}))
+  bad(string.packsize, 'X!')
+  bad(string.packsize, 'X!17')
+  print(string.packsize('B\0j'))
+]], '=format-coverage'))()
