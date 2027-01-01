@@ -21,9 +21,13 @@ impl Label {
     #[cfg_attr(verus_keep_ghost, verus_spec(
         ensures final(self).pc==pc, final(self).level==old(self).level,
             final(self).jumps@==old(self).jumps@,
+            *final(last_label_pc)==if pc>*old(last_label_pc) {pc} else {*old(last_label_pc)},
     ))]
-    pub(crate) fn mark(&mut self, pc: usize) {
+    pub(crate) fn mark(&mut self, pc: usize, last_label_pc: &mut usize) {
         self.pc = pc;
+        if pc > *last_label_pc {
+            *last_label_pc = pc;
+        }
     }
 
     #[cfg_attr(verus_keep_ghost, verus_spec(

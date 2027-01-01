@@ -166,6 +166,7 @@ pub(crate) struct Generator<'a> {
     pub(crate) literals: Option<HashMap>, pub(crate) indexed_vararg: Option<String>, pub(crate) proto: Proto,
     pub(crate) top: usize, pub(crate) locals: Vec<(String, usize)>, pub(crate) inside_closing_scope: bool,
     pub(crate) exits: Vec<usize>,
+    pub(crate) last_label_pc: usize,
     pub(crate) captured: Vec<String>, pub(crate) outer: HashSet<String>, pub(crate) lines: Option<&'a [u32]>,
     pub(crate) line: u32, pub(crate) previous_line: u32, pub(crate) last_line: u32, pub(crate) debug_slots: Vec<usize>,
 }

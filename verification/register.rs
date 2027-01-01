@@ -19,6 +19,9 @@ use fetch_kernel::fetch_at;
 #[path = "../src/kernels/suffix.rs"]
 mod suffix_kernel;
 
+#[path = "aliasing.rs"]
+mod aliasing;
+
 verus! {
 type Result<T> = core::result::Result<T, ()>;
 

@@ -117,7 +117,7 @@ impl Generator<'_> {
     #[cfg_attr(verus_keep_ghost, verus_spec(out =>
         requires sane(old(self)@),
         ensures extended(old(self)@,final(self)@),
-            out.is_some() ==> !fixed_table(*key) && specialized_key(final(self)@,*key,out.unwrap().0,out.unwrap().1),
+            out.is_some() ==> !table_expr(*key) && specialized_key(final(self)@,*key,out.unwrap().0,out.unwrap().1),
     ))]
     fn key_operand(&mut self, key: &Expr) -> Option<(Op, usize)> {
         let source = fallthrough_operand(key);
@@ -137,7 +137,7 @@ impl Generator<'_> {
         #[cfg(verus_keep_ghost)]
         proof! {
             same(self@);
-            if fixed_table(*key) { folding::constructor_does_not_fold(*source); }
+            if table_expr(*key) { folding::constructor_does_not_fold(*source); }
         }
         let index = immediate_key(source)?;
         #[cfg(verus_keep_ghost)]

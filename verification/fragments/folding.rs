@@ -6,9 +6,40 @@ use super::float_literals::{may_fold_float,foldable_float};
 mod kernels;
 
 verus! {
+// The parser and emitter call this same fold walk, with the two native
+// adapters pinned by check_proof_bodies.py. Only those leaves are abstract.
+pub(super) fn folded_number(expr: &Expr) -> (out: Option<Constant>)
+    ensures out.is_some() ==> folds_to(*expr,out.unwrap()) && !(bare(*expr) is Var)
+        && unfolded_number(*expr)==Some(number_constant(out.unwrap())),
+{
+    kernels::fold_number(expr, &fold_native_unary, &fold_native_binary)
+}
+
+// Numbers premise: abstract just the native calls in src/compiler.rs.
+#[verifier::external]
+fn fold_native_unary(_: &'static str, _: Constant) -> Option<Constant> { unimplemented!() }
+
+#[verifier::external]
+fn fold_native_binary(_: &'static str, _: Constant, _: Constant) -> Option<Constant> { unimplemented!() }
+
+assume_specification[fold_native_unary](op: &'static str, v: Constant) -> (out: Option<Constant>)
+    ensures v is Float && out.is_some() ==> Some(number_constant(out.unwrap()))
+        == numeric_unary_reply(op@, number_constant(v));
+
+assume_specification[fold_native_binary](op: &'static str, l: Constant, r: Constant) -> (out: Option<Constant>)
+    ensures (l is Int || l is Float) && (r is Int || r is Float) && out.is_some()
+        ==> Some(number_constant(out.unwrap()))
+            == numeric_binary_reply(event(op@).unwrap(), number_constant(l), number_constant(r));
+
 // The numbers premise fixes these two replies for the original typed
 // inputs. No identity such as commutativity of the opaque part is assumed.
-pub(crate) uninterp spec fn numeric_unary_reply(op:Seq<char>, v:Value) -> Option<Value>;
+pub(crate) uninterp spec fn binary64_negation(v:Value) -> Option<Value>;
+pub(crate) open spec fn numeric_unary_reply(op:Seq<char>, v:Value) -> Option<Value> {
+    if op=="~"@ {
+        match bind::table_key(v) { Some(Value::Int(i)) => Some(Value::Int(!i)), _ => None }
+    } else if op=="-"@ { binary64_negation(v) }
+    else { None }
+}
 pub(crate) uninterp spec fn numeric_binary_reply(event:usize, l:Value, r:Value) -> Option<Value>;
 
 pub(crate) open spec fn model_number(v:Value) -> bool { v is Int || v is FloatBits || v is FloatImmediate }

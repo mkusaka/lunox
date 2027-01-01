@@ -14,7 +14,7 @@ use crate::kernels::goto_lowering::{Label, collect_labels, label_scope};
 use crate::kernels::main_lowering::main_environment;
 #[cfg(any(test, kani))]
 use crate::kernels::operands::short_constant;
-use crate::kernels::sequence::{captures_stack, has_closer, specialize_code};
+use crate::kernels::sequence::{has_closer, specialize_code};
 use crate::kernels::statement::{adjust, parameter_slots, statements, store};
 #[cfg(test)]
 use crate::kernels::upvalues::child_upvalue;
@@ -240,6 +240,7 @@ pub(crate) struct Generator<'a> {
     pub(crate) previous_line: u32,
     pub(crate) last_line: u32,
     labels: Vec<std::collections::HashMap<String, Label>>,
+    pub(crate) last_label_pc: usize,
     pub(crate) proto: Proto,
     pub(crate) top: usize,
     pub(crate) locals: Vec<(String, usize)>,
@@ -337,6 +338,7 @@ impl Generator<'_> {
             previous_line: info.first,
             last_line: info.first,
             labels: Vec::new(),
+            last_label_pc: 0,
             proto: Proto {
                 source: source.or_else(|| info.source.as_deref().cloned()),
                 line_defined: info.first,
@@ -414,28 +416,6 @@ impl Generator<'_> {
         Ok(())
     }
 
-    pub(crate) fn child_count(&self) -> usize {
-        self.proto.protos.len()
-    }
-
-    // An earlier child cannot capture a later lexical slot. Children
-    // with only inherited upvalues need no stack detachment either.
-    pub(crate) fn captures_since(&self, first: usize) -> bool {
-        self.proto.protos[first..]
-            .iter()
-            .any(|child| captures_stack(&child.upvalues))
-    }
-
-    // Whether a closure made since `first` captures `reg`.
-    pub(crate) fn captures_register(&self, first: usize, reg: usize) -> bool {
-        self.proto.protos[first..].iter().any(|child| {
-            child
-                .upvalues
-                .iter()
-                .any(|u| u.in_stack && usize::from(u.index) == reg)
-        })
-    }
-
     // The statements whose lowering has no theorem yet; the rest are
     // dispatched by \`statement\` in kernels/statement.rs.
     pub(crate) fn other_statement(&mut self, stmt: &Stmt) -> Result<()> {
@@ -501,7 +481,7 @@ impl Generator<'_> {
             .last_mut()
             .and_then(|m| m.get_mut(name))
             .ok_or("missing label")?;
-        label.mark(self.proto.code.len());
+        label.mark(self.proto.code.len(), &mut self.last_label_pc);
         Ok(())
     }
 
@@ -547,6 +527,7 @@ fn main_generator(lines: Option<&[u32]>, source: Option<Vec<u8>>) -> Generator<'
         previous_line: 0,
         last_line: 0,
         labels: Vec::new(),
+        last_label_pc: 0,
         proto: Proto {
             source,
             flags: PF_VAHID,
@@ -839,17 +820,22 @@ mod tests {
             let proto = compile_chunk(source.as_bytes(), b"=negated-comparison")?;
             for (child, single) in proto.protos.iter().zip([true, false]) {
                 let words: Vec<_> = child.code.iter().copied().map(Instruction).collect();
-                let [load, compare, jump, no, yes, next, ..] = words.as_slice() else {
+                let [compare, jump, no, yes, next, ..] = words.as_slice() else {
                     panic!("expected a materialized comparison");
                 };
-                assert_eq!((load.opcode()?, load.a(), load.b()), (Op::Move, 2, 1));
                 assert!(matches!(compare.opcode()?, Op::Eq | Op::Lt | Op::Le));
+                let operands = if matches!(op, ">" | ">=") {
+                    (1, 0)
+                } else {
+                    (0, 1)
+                };
+                assert_eq!((compare.a(), compare.b()), operands);
                 assert_eq!((jump.opcode()?, jump.sj()), (Op::Jmp, 1));
                 assert_eq!((no.opcode()?, no.a()), (Op::Lfalseskip, 2));
                 assert_eq!((yes.opcode()?, yes.a()), (Op::Loadtrue, 2));
                 if single {
                     assert_eq!((next.opcode()?, next.a(), next.b()), (Op::Not, 2, 2));
-                    assert_eq!((words[6].opcode()?, words[6].a()), (Op::Return1, 2));
+                    assert_eq!((words[5].opcode()?, words[5].a()), (Op::Return1, 2));
                 } else {
                     assert_eq!((next.opcode()?, next.a()), (Op::Return1, 2));
                 }
@@ -1952,6 +1938,28 @@ print(obj:sum(1),get():sum(2),obj:abcdefghijklmnopqrstuvwxyz0123456789abcdef(3),
         let mut generator = main_generator(None, None);
         statements(&mut generator, &block, false)?;
         assert_eq!(generator.labels.capacity(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn nil_fusion_keeps_the_marked_entry() -> Result<()> {
+        use crate::kernels::statement::merge_nil;
+
+        let mut g = main_generator(None, None);
+        g.declare_labels(&compile(b"::entry::")?, false)?;
+        g.emit(Op::Loadnil, 0, 0, 0)?;
+        g.mark_label("entry")?;
+        g.emit(Op::Loadnil, 1, 0, 0)?;
+        let marked = g.proto.code.clone();
+        merge_nil(&mut g, 1)?;
+        assert_eq!(g.proto.code, marked);
+
+        g.emit(Op::Loadnil, 0, 0, 0)?;
+        merge_nil(&mut g, 2)?;
+        assert_eq!(g.proto.code.len(), 2);
+        assert_eq!(g.proto.code[0], marked[0]);
+        let fused = Instruction(g.proto.code[1]);
+        assert_eq!((fused.a(), fused.b()), (0, 1));
         Ok(())
     }
 

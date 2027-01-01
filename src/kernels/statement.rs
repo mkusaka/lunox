@@ -22,6 +22,63 @@ use crate::{
     opcode::Opcode as Op,
 };
 
+impl Generator<'_> {
+    #[cfg_attr(verus_keep_ghost, verus_spec(n =>
+        ensures n == self.proto.protos.len(),
+    ))]
+    pub(crate) fn child_count(&self) -> usize {
+        self.proto.protos.len()
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(found =>
+        ensures found == children_capture(self.proto.protos@,first as int,self.proto.protos.len() as int,reg),
+    ))]
+    fn captures_child(&self, first: usize, reg: Option<usize>) -> bool {
+        let mut i = first;
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant first <= i, i == first || i <= self.proto.protos.len(),
+                !children_capture(self.proto.protos@,first as int,i as int,reg),
+            decreases self.proto.protos.len()-i,
+        ))]
+        while i < self.proto.protos.len() {
+            let child = &self.proto.protos[i];
+            let mut j = 0;
+            #[cfg_attr(verus_keep_ghost, verus_spec(
+                invariant i < self.proto.protos.len(), first <= i, j <= child.upvalues.len(),
+                    *child == self.proto.protos@[i as int],
+                    !has_capture(*child,reg,j as int),
+                decreases child.upvalues.len()-j,
+            ))]
+            while j < child.upvalues.len() {
+                let slot = &child.upvalues[j];
+                if slot.in_stack && (reg.is_none() || usize::from(slot.index) == reg.unwrap()) {
+                    #[cfg(verus_keep_ghost)]
+                    proof! { assert(has_capture(*child,reg,child.upvalues.len() as int)); }
+                    return true;
+                }
+                j += 1;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    // Inherited upvalues do not name a slot of this frame.
+    #[cfg_attr(verus_keep_ghost, verus_spec(found =>
+        ensures found == children_capture(self.proto.protos@,first as int,self.proto.protos.len() as int,None),
+    ))]
+    pub(crate) fn captures_since(&self, first: usize) -> bool {
+        self.captures_child(first, None)
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(found =>
+        ensures found == children_capture(self.proto.protos@,first as int,self.proto.protos.len() as int,Some(reg)),
+    ))]
+    pub(crate) fn captures_register(&self, first: usize, reg: usize) -> bool {
+        self.captures_child(first, Some(reg))
+    }
+}
+
 // Emit a test that jumps when the condition is false and return the
 // position of the unpatched jump.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
@@ -106,8 +163,8 @@ pub(crate) fn store_field(
         proof_decl! { let ghost constant = literal; }
         #[cfg(verus_keep_ghost)]
         proof! {
-            if table_lowering::fixed_table(*value) { folding::constructor_does_not_fold(*value); }
-            assert(!table_lowering::fixed_table(*value));
+            if table_lowering::table_expr(*value) { folding::constructor_does_not_fold(*value); }
+            assert(!table_lowering::table_expr(*value));
             literal_constant(*value, constant);
         }
         let k = g.constant(literal);
@@ -977,17 +1034,25 @@ pub(crate) fn local_declaration(
     Ok(())
 }
 
-// Fuse two adjacent LOADNIL words whose registers touch. Both come from
-// straight-line declarations or assignments, so no jump lands between
-// them, and no flushed instruction is removed.
+// A marked entry may start at the first LOADNIL, but never at the removed one.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires 0 < pc, old(g)@.code.len() == pc + 1,
-    ensures out.is_ok() ==> if touching(old(g)@.code[pc - 1], old(g)@.code[pc as int]) {
-        exists |w: u32| covers(w, old(g)@.code[pc - 1], old(g)@.code[pc as int])
-            && final(g)@ == (Gen { code: #[trigger] old(g)@.code.take(pc - 1).push(w), ..old(g)@ })
-    } else { final(g)@ == old(g)@ },
+    ensures out.is_ok() ==> {
+        &&& forall |at:int| 0<=at<old(g)@.code.len() && at<=old(g).last_label_pc ==> {
+            &&& at<final(g)@.code.len()
+            &&& #[trigger] final(g)@.code[at] == old(g)@.code[at] || at==pc-1
+        }
+        &&& final(g)@!=old(g)@ ==> old(g).last_label_pc<pc
+        &&& if pc>old(g).last_label_pc && touching(old(g)@.code[pc - 1], old(g)@.code[pc as int]) {
+            exists |w: u32| covers(w, old(g)@.code[pc - 1], old(g)@.code[pc as int])
+                && final(g)@ == (Gen { code: #[trigger] old(g)@.code.take(pc - 1).push(w), ..old(g)@ })
+        } else { final(g)@ == old(g)@ }
+    },
 ))]
 pub(crate) fn merge_nil(g: &mut Generator<'_>, pc: usize) -> Result<()> {
+    if pc <= g.last_label_pc {
+        return Ok(());
+    }
     let prev = g.proto.code[pc - 1];
     let curr = g.proto.code[pc];
     let (a, b) = ((prev >> 7) & 255, (prev >> 16) & 255);
@@ -1218,7 +1283,8 @@ pub(crate) fn statements(g: &mut Generator<'_>, body: &Block, repeat: bool) -> R
     requires sane(old(g)@),
     ensures out.is_ok() ==> widened(old(g)@, final(g)@)
         && runs(old(g)@, final(g)@, block_meaning(*body, old(g)@.scope))
-        && (empty_block(*body) ==> final(g)@ == old(g)@),
+        && (empty_block(*body) ==> final(g)@ == old(g)@)
+        && (exists |inner: Gen| #[trigger] scope_boundary(old(g)@,inner,final(g)@,old(g).proto.protos.len(),final(g).proto.protos@)),
     decreases body, 2int,
 ))]
 pub(crate) fn scope(g: &mut Generator<'_>, body: &Block) -> Result<()> {
@@ -1231,12 +1297,15 @@ pub(crate) fn scope(g: &mut Generator<'_>, body: &Block) -> Result<()> {
     let previous = g.inside_closing_scope;
     let direct_close = statements(g, body, false)?;
     #[cfg(verus_keep_ghost)]
-    proof_decl! { let ghost inner = g@; }
+    proof_decl! { let ghost inner = g@; let ghost children = g.proto.protos@; }
     if g.top > top && (direct_close || g.inside_closing_scope || g.captures_since(first_child)) {
         let line = g.enter_last_line();
         let closed = g.emit(Op::Close, top, 0, 0);
         g.leave_line(line);
         closed?;
+    } else {
+        #[cfg(verus_keep_ghost)]
+        proof! { assert(inner.top <= start.top || !children_capture(children,first_child as int,children.len() as int,None)); }
     }
     #[cfg(verus_keep_ghost)]
     proof_decl! { let ghost closed = g@; }
@@ -1262,6 +1331,8 @@ pub(crate) fn scope(g: &mut Generator<'_>, body: &Block) -> Result<()> {
         }
         assert(g@.scope.locals =~= start.scope.locals);
         left_block(start, inner, closed, g@, *body);
+        assert(first_child == old(g).proto.protos.len() && children == g.proto.protos@);
+        assert(scope_boundary(start,inner,g@,first_child,children));
     }
     Ok(())
 }

@@ -2779,6 +2779,28 @@ constructors and closures, and a key whose result `retarget` moves after
 loading a captured table. A calling key on a captured receiver needs the
 receiver to stay stable across its effects.
 
+[Source arithmetic selection](fragments/source_arithmetic.rs) states the
+numeric choice independently of emitted instructions: subtracting a
+literal integer from −127 through 127 adds its negation; for addition and
+multiplication with only the left operand a numeric literal, that literal
+is taken as the right operand. This selects the primitive on evaluated
+numbers; a metamethod still receives the original operation and operand
+order. `integer_selection` proves equality on integer operands. The
+`signed_zero_selection` witness uses the two observed binary64 answers:
+adding integer zero to negative zero yields positive zero, but subtracting
+integer zero preserves negative zero. The fixture
+[`primitive-selection.lua`](../tests/lua/primitive-selection.lua) checks
+that distinction, the string coercion path, and the immediate and pooled
+literal boundaries against the reference.
+
+A recorded line span no longer disables these binary instruction forms.
+Arithmetic and its fallback carry the operator line, as does a binary
+concatenation; comparison and its jump carry the right operand's end
+line. `scripts/opcode_cases.py` compares the emitted words, decoded source
+lines and error lines against the reference across four line-break
+placements. The selection is not yet substituted into the ordinary
+lowering theorem.
+
 A fixed-argument call or method call obtains its callee and arguments in
 order, then requests one result. A method looks up the method before
 its arguments and passes the evaluated receiver as the first argument. Both
@@ -2926,9 +2948,12 @@ are outside these theorems.
 
 Assumed about `codegen.rs`: `other_statement` performs `other_step` and
 leaves no break pending; `close_labels` patches only words of its own block;
-label declaration leaves the trace alone. A CLOSE is covered for layouts where no
-closure of the function captures a register from the block on. While and
-repeat theorems cover runs that end within any number of tests.
+label declaration leaves the trace alone. At a lexical CLOSE,
+`scope_boundary` identifies the register cut and `scope_projection` observes
+only surviving locals, the reply heap, and the cells retained by closures
+under the `Detach` contract. `scope_continuation` does not constrain the
+contents of the reused suffix. While and repeat theorems cover runs that end
+within any number of tests.
 
 [Prototype publication](fragments/prototype_lines.rs) preserves instruction
 words, constant contents, upvalue descriptors and frame sizes at every
@@ -2938,8 +2963,13 @@ installs shared scanner owners for long literals, independently of debug
 names. That step preserves constant bytes, not pointer identity when
 compared to an unbound prototype. The trace model omits debug observers.
 
-An `if` or a loop passes the store after its test to the selected branch,
-body or exit. A repeat evaluates its condition in the scope the body ends
+`chosen_first`, `conditional`, and `if_step` connect the first true source
+branch (or `else`) to its ordinary `block_run`. The selected branch alone
+adopts its CLOSE reply. It reaches the join on success and propagates a
+close error without running the continuation.
+
+A loop passes the store after its test to the body or exit. A repeat
+evaluates its condition in the scope the body ends
 in. A numeric for evaluates its three control expressions in order and
 passes their final store to the first iteration or the zero-trip exit. It
 is stated for integer control values and a nonzero step: the number of
