@@ -15,6 +15,9 @@ use vstd::float::FloatBitsProperties;
 mod kernels;
 pub(crate) use kernels::*;
 
+#[path = "retarget.rs"]
+mod retarget;
+
 verus! {
 pub(crate) enum Op {
     Move = 0, Loadi = 1, Loadf = 2, Loadfalse = 5, Loadtrue = 7, Loadnil = 8, Getupval = 9, Gettabup = 11,
@@ -257,13 +260,17 @@ pub(crate) open spec fn with_a(w: u32, a: u8) -> u32 {
 
 pub(crate) open spec fn fallback_word(w: u32) -> bool { 46 <= (w & 127u32) <= 48 }
 
+spec fn pending_at(a: Gen, start: int, from: int, pc: int) -> bool {
+    &&& start <= pc < a.code.len() && !fallback_word(a.code[pc])
+    &&& forall |i: int| pc < i < a.code.len() ==> fallback_word(#[trigger] a.code[i])
+    &&& a_of(a.code[pc]) == from
+}
+
 // Field A of the last instruction after start that is no fallback moves
 // from one register to another. Every other bit of the code stays.
 pub(crate) closed spec fn retargeted(a: Gen, b: Gen, start: int, from: int, to: int) -> bool {
     exists |pc: int| #![trigger a.code[pc]] {
-        &&& start <= pc < a.code.len() && !fallback_word(a.code[pc])
-        &&& forall |i: int| pc < i < a.code.len() ==> fallback_word(#[trigger] a.code[i])
-        &&& ((a.code[pc] >> 7u32) & 255u32) == from
+        &&& pending_at(a, start, from, pc)
         &&& b == (Gen { code: a.code.update(pc, b.code[pc]), ..a })
         &&& tag(b.code[pc]) == tag(a.code[pc]) && a_of(b.code[pc]) == to && b_of(b.code[pc]) == b_of(a.code[pc])
             && c_of(b.code[pc]) == c_of(a.code[pc]) && bx_of(b.code[pc]) == bx_of(a.code[pc])
