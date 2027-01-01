@@ -742,6 +742,15 @@ including after hook writes. The statement covers original argument
 order and immediates even when the primary opcode uses negation.
 It assumes that execution reaches the helper.
 
+The lowering trace in [expression.rs](fragments/expression.rs) also
+models an arithmetic fallback for a table operand without hooks.
+`register_request`, `immediate_request` and `indexed_request` relate the
+emitted helper to the ordered request `(event, left, right)`;
+`answer_math` puts the first answer (or nil) in the primary instruction's
+destination and continues after the helper with the answer's heap.
+This model leaves metamethod selection and invocation to `world` and is
+not yet connected to the source expression's `eval`.
+
 `select_method` composes those reconstructed operands with raw lookup in
 the binding write log. Table metatables use individual slots, numbers
 share a slot and opaque tokens here stand for functions. The first

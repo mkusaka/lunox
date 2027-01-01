@@ -104,6 +104,14 @@ pub(super) closed spec fn admitted(l:&Layout,cells:Seq<Value>,w:u32) -> bool {
     &&& allowed(number(x),number(y),tag(w)==26 || tag(w)==38)
 }
 
+pub(super) proof fn rejects_table(l:&Layout,cells:Seq<Value>,w:u32)
+    requires cells[b_of(w)] is Table || (if tag(w)==26 || tag(w)==27 {
+        l.constants@[c_of(w)]
+    } else { cells[c_of(w)] }) is Table,
+    ensures !admitted(l,cells,w),
+{
+}
+
 pub(super) closed spec fn writes(l:&Layout,cells:Seq<Value>,w:u32) -> Seq<Value> {
     let z=answer(number(cells[b_of(w)]),number(rhs(l,cells,w)),tag(w)==26 || tag(w)==38);
     cells.update(a_of(w),Value::FloatImmediate(z))

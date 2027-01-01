@@ -324,6 +324,8 @@ pub(crate) closed spec fn meaning(e: Expr, g: Scope) -> M { |x: Ctx, s: Store| e
 pub(crate) enum Request {
     // A call of the first operand with the others, for this many results.
     Call(int),
+    // Select and invoke the binary metamethod for this event (ADD = 0).
+    Arithmetic(usize),
 }
 
 // The part of a Store, and of a machine state, that the frame does not hold.
@@ -370,17 +372,57 @@ pub(crate) closed spec fn answered(l: Layout, a: Snapshot, code: Seq<u32>) -> Sn
     (regs + out.1.outside, out.1.log, out.1.id, a.3 + 1)
 }
 
+// Model of an arithmetic fallback without hooks. A table operand rules
+// out the primitive paths, including numeric coercions. The actual
+// operand decoder is covered by fallback::prepare.
+pub(crate) closed spec fn arithmetic_packet(l: Layout, a: Snapshot, code: Seq<u32>)
+    -> Option<(Request, Seq<Value>)> {
+    let w = code[a.3];
+    let helper = code[a.3 + 1];
+    let n = l.regs.len() as int;
+    if 0 <= a.3 && a.3 + 1 < code.len() && a_of(w) < n <= a.0.len()
+        && tag(helper) == (if 22 <= tag(w) <= 31 { 48u32 }
+            else if tag(w) == 21 || 32 <= tag(w) <= 33 { 47u32 }
+            else if 34 <= tag(w) <= 45 { 46u32 } else { 0u32 })
+        && 46 <= tag(helper) <= 48 {
+        match super::super::fallback::plan(helper, a.0.take(n), l.constants@) {
+            Ok((event, left, right)) => if left is Table || right is Table {
+                Some((Request::Arithmetic(event), seq![left, right]))
+            } else { None },
+            Err(_) => None,
+        }
+    } else { None }
+}
+
+pub(crate) closed spec fn math_answer(l: Layout, a: Snapshot, code: Seq<u32>) -> Option<(Seq<Value>, Heap)> {
+    match arithmetic_packet(l, a, code) {
+        Some((request, args)) => ask(request, args, heap(l, a)),
+        None => None,
+    }
+}
+
+pub(crate) closed spec fn first_result(vs: Seq<Value>) -> Value {
+    if vs.len() == 0 { Value::Nil } else { vs[0] }
+}
+
+pub(crate) closed spec fn math_answered(l: Layout, a: Snapshot, code: Seq<u32>) -> Snapshot {
+    let (vs, h) = math_answer(l, a, code).unwrap();
+    let n = l.regs.len() as int;
+    (a.0.take(n).update(a_of(code[a.3]), first_result(vs)) + h.outside, h.log, h.id, a.3 + 2)
+}
+
 // The mixed trace, which asks the world where its own step does not apply.
 pub(crate) closed spec fn world_step(l: Layout, a: Snapshot, code: Seq<u32>) -> Snapshot {
     if valid(&l, a.0, a.1, a.2, a.3, code) { transition(&l, a.0, a.1, a.2, a.3, code) }
-    else { answered(l, a, code) }
+    else if asks(l, a, code) { answered(l, a, code) }
+    else { math_answered(l, a, code) }
 }
 
 pub(crate) closed spec fn world_trace(l: Layout, a: Snapshot, code: Seq<u32>, n: nat) -> Option<Snapshot>
     decreases n,
 {
     if n == 0 { Some(a) }
-    else if !(valid(&l, a.0, a.1, a.2, a.3, code) || asks(l, a, code)) { None }
+    else if !(valid(&l, a.0, a.1, a.2, a.3, code) || asks(l, a, code) || math_answer(l, a, code).is_some()) { None }
     else { world_trace(l, world_step(l, a, code), code, (n - 1) as nat) }
 }
 
@@ -431,9 +473,28 @@ proof fn unanswered(l: Layout, a: Snapshot, code: Seq<u32>, n: nat)
     decreases n,
 {
     assert(!asks(l, a, code));
+    assert(math_answer(l, a, code).is_none());
     if n > 0 && valid(&l, a.0, a.1, a.2, a.3, code) {
         unanswered(l, transition(&l, a.0, a.1, a.2, a.3, code), code, (n - 1) as nat);
     }
+}
+
+// One arithmetic request; the model fetches the event and operands from
+// the emitted helper, writes the first result to A of the primary and
+// continues after the pair.
+proof fn answer_math(l: Layout, a: Snapshot, code: Seq<u32>, event: usize, left: Value, right: Value, dest: int,
+                     vs: Seq<Value>, h: Heap)
+    requires
+        !valid(&l, a.0, a.1, a.2, a.3, code), a_of(code[a.3]) == dest,
+        arithmetic_packet(l, a, code) == Some((Request::Arithmetic(event), seq![left, right])),
+        ask(Request::Arithmetic(event), seq![left, right], heap(l, a)) == Some((vs, h)),
+    ensures reaches(l, code, a,
+        (a.0.take(l.regs.len() as int).update(dest, first_result(vs)) + h.outside, h.log, h.id, a.3 + 2)),
+{
+    assert(!asks(l, a, code));
+    let b = math_answered(l, a, code);
+    assert(world_trace(l, b, code, 0) == Some(b));
+    assert(world_trace(l, a, code, 1) == Some(b));
 }
 
 // One CALL that the world answers.
@@ -1547,6 +1608,72 @@ proof fn outside(a: Gen, b: Gen, e: Expr, dest: int)
 
 verus! {
 // Arithmetic
+
+// Model requests for the three emitted helper forms. These statements
+// stop short of integrating metamethod results into eval.
+proof fn register_request(l: Layout, a: Snapshot, code: Seq<u32>, event: usize, dest: u8, left: u8, right: u8)
+    requires
+        6 <= event <= 17, 0 <= a.3 && a.3 + 1 < code.len(), l.regs.len() <= a.0.len(),
+        dest < l.regs.len(), left < l.regs.len(), right < l.regs.len(),
+        code[a.3] == lowering::packed((event + 28) as u32, dest, left, right),
+        code[a.3 + 1] == lowering::packed(46, left, right, event as u8),
+        a.0[left as int] is Table || a.0[right as int] is Table,
+    ensures
+        a_of(code[a.3]) == dest, !valid(&l, a.0, a.1, a.2, a.3, code),
+        arithmetic_packet(l, a, code) == Some((Request::Arithmetic((event - 6) as usize),
+            seq![a.0[left as int], a.0[right as int]])),
+{
+    lowering::fields((event + 28) as u32, dest, left, right);
+    lowering::fields(46, left, right, event as u8);
+    let w = code[a.3];
+    let regs = a.0.take(l.regs.len() as int);
+    assert(regs[left as int] == a.0[left as int] && regs[right as int] == a.0[right as int]);
+    if super::super::numeric::supported(w) {
+        super::super::numeric::rejects_table(&l, a.0, w);
+    } else {
+        assert(!crate::valid(w, regs, l.constants@, a.3, code));
+    }
+}
+
+proof fn immediate_request(l: Layout, a: Snapshot, code: Seq<u32>, event: usize, flip: bool, value: i64,
+                           immediate: lowering::Immediate, dest: u8, reg: u8)
+    requires
+        lowering::encodable(event, flip, value), lowering::correct(immediate, event, flip, value),
+        0 <= a.3 && a.3 + 1 < code.len(), l.regs.len() <= a.0.len(), dest < l.regs.len(), reg < l.regs.len(),
+        code[a.3] == lowering::emitted(Seq::empty(), immediate, dest, reg)[0],
+        code[a.3 + 1] == lowering::emitted(Seq::empty(), immediate, dest, reg)[1],
+        a.0[reg as int] is Table,
+    ensures
+        a_of(code[a.3]) == dest, !valid(&l, a.0, a.1, a.2, a.3, code),
+        arithmetic_packet(l, a, code) == Some((Request::Arithmetic((event - 6) as usize),
+            if flip { seq![Value::Int(value), a.0[reg as int]] } else { seq![a.0[reg as int], Value::Int(value)] })),
+{
+    lowering::immediate_fields(immediate, event, flip, value, dest, reg);
+    assert(a.0.take(l.regs.len() as int)[reg as int] == a.0[reg as int]);
+}
+
+proof fn indexed_request(l: Layout, a: Snapshot, code: Seq<u32>, event: usize, flip: bool, dest: int, reg: int, k: int)
+    requires
+        6 <= event <= 15, 0 <= a.3 && a.3 + 1 < code.len(), l.regs.len() <= a.0.len(),
+        0 <= dest < l.regs.len(), 0 <= reg < l.regs.len(), 0 <= k < l.constants.len(),
+        tag(code[a.3]) == event + 16, a_of(code[a.3]) == dest, b_of(code[a.3]) == reg, c_of(code[a.3]) == k,
+        tag(code[a.3 + 1]) == 48, a_of(code[a.3 + 1]) == reg, b_of(code[a.3 + 1]) == k,
+        c_of(code[a.3 + 1]) == event, (code[a.3 + 1] & (1u32 << 15) != 0) == flip,
+        a.0[reg] is Table || l.constants@[k] is Table,
+    ensures
+        !valid(&l, a.0, a.1, a.2, a.3, code),
+        arithmetic_packet(l, a, code) == Some((Request::Arithmetic((event - 6) as usize),
+            if flip { seq![l.constants@[k], a.0[reg]] } else { seq![a.0[reg], l.constants@[k]] })),
+{
+    let w = code[a.3];
+    let regs = a.0.take(l.regs.len() as int);
+    assert(regs[reg] == a.0[reg]);
+    if super::super::numeric::supported(w) {
+        super::super::numeric::rejects_table(&l, a.0, w);
+    } else {
+        assert(!crate::valid(w, regs, l.constants@, a.3, code));
+    }
+}
 
 proof fn math_operated(a: Gen, b: Gen, op: Seq<char>, e: usize, dest: int, l: int, r: int)
     requires
