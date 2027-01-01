@@ -25,7 +25,7 @@ static void finish_resize(lua_State *L,PendingResize *pending,int commit) {
 }
 
 static int begin_resize(lua_State *L,PendingResize *pending,int64_t id,uint64_t layout[2],
-                        void *(*allocate)(lua_State *,int,size_t)) {
+                        void *(*allocate)(lua_State *,int,size_t),int parser) {
     Identity **slot=identity_slot(L,id);
     ObjectAddress *address=(ObjectAddress *)*slot;
     /* An earlier lua_topointer could have failed after the peer
@@ -39,7 +39,9 @@ static int begin_resize(lua_State *L,PendingResize *pending,int64_t id,uint64_t 
     }
     if (address->identity.id!=id) abort();
     *pending=(PendingResize){.address=address,.id=id,.fresh=fresh};
-    if (shared(L)->alloc==luaL_alloc) return 1;
+    /* Parser anchors can outlive a reader's allocator change. Keep the
+     * backing that the worker's parser layout describes. */
+    if (!parser && shared(L)->alloc==luaL_alloc) return 1;
     for (int i=0; i<2; ++i) {
         if (!layout[i]) continue;
         if (i==1 && layout[i]==address->capacity[i].bytes) {

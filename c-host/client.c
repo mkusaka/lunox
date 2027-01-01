@@ -1560,7 +1560,8 @@ retry_request:
                 if (status==LX_BEGIN_RESIZE || status==LX_PARSER_RESIZE) {
                     accepted=begin_resize(L,&pending,value,layout,
                                           status==LX_PARSER_RESIZE ? constructor_alloc_once
-                                                                   : constructor_alloc);
+                                                                   : constructor_alloc,
+                                          status==LX_PARSER_RESIZE);
                 } else {
                     accepted=register_constructor(L,value,status==LX_NEW_CLOSURE,layout);
                 }
@@ -2600,7 +2601,7 @@ static int protected_load(lua_State *L,lua_Reader read_fn,void *ud,
         TextReader reader={read_fn,ud,pending};
         int64_t result=exchange_scope(L,text ? "loadreader" : "loadbuffer",namesize,modesize,
                                       source,len,label,mode,read_fn ? parts : &contiguous,
-                                      NULL,NULL,text ? &reader : NULL);
+                                      NULL,NULL,&reader);
         if (result<0 && result!=INT64_MIN) {
             if (pending) {
                 publish_function(L,-result,pending);

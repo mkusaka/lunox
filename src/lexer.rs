@@ -276,10 +276,11 @@ impl Input for &[u8] {
 pub(crate) enum ParseEvent {
     Refill,
     ChildPrototype,
+    CloseChild,
 }
 
 // A refill appends bytes at the given native depth and returns false
-// at EOF. A prototype event returns false when the allocator refuses it.
+// at EOF. A parser event returns false when it cannot proceed.
 pub(crate) type Refill<'a> = dyn FnMut(&mut Vec<u8>, usize, ParseEvent) -> bool + 'a;
 
 pub(crate) struct Stream<'a> {
@@ -326,8 +327,8 @@ impl<'a> Scanner<Stream<'a>> {
         self.input.as_ref()
     }
 
-    pub(crate) fn child_prototype(&mut self, depth: usize) -> bool {
-        (self.input.refill)(&mut self.input.source, depth, ParseEvent::ChildPrototype)
+    pub(crate) fn event(&mut self, depth: usize, event: ParseEvent) -> bool {
+        (self.input.refill)(&mut self.input.source, depth, event)
     }
 
     pub(crate) fn read(&mut self, depth: usize) -> Result<(Token, u32), String> {
