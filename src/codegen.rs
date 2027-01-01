@@ -1794,6 +1794,19 @@ print(obj:sum(1),get():sum(2),obj:abcdefghijklmnopqrstuvwxyz0123456789abcdef(3),
     }
 
     #[test]
+    fn binary_spans_do_not_depend_on_line_recording() -> Result<()> {
+        let (body, lines) =
+            crate::compiler::parse(b"local a = 7\nreturn a +\n 1, a ==\n 7, a and\n 2")?;
+        let mut recorded = lower(&body, Some(&lines), None)?;
+        let unrecorded = lower(&body, None, None)?;
+        assert!(recorded.debug.line_deltas.iter().any(|&delta| delta != 0));
+        assert!(unrecorded.debug.line_deltas.is_empty());
+        recorded.debug = unrecorded.debug.clone();
+        assert_eq!(recorded, unrecorded);
+        Ok(())
+    }
+
+    #[test]
     fn large_line_jumps_reset_the_absolute_record_interval() -> Result<()> {
         let source = format!(
             "return function(x) x=x+1; {}{}end",
