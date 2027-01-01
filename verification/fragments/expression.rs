@@ -2279,6 +2279,9 @@ proof fn tail_after_value(a:Gen,m:Gen,b:Gen,source:M,dest:int,prefix_value:M,r:i
         retarget::probe_starts(start,m,x,code,c,at);
         let d=run(start,m,prefix_value,r,lo,false,x,probe,c);
         retarget::lift_probe(x.l,code,c,at,d);
+    }
+}
+
 pub(crate) proof fn equivalent_operand(a: Gen, b: Gen, target: Expr, original: Expr, dest: int)
     requires stands_for(target, original), emits(a, b, target, dest, dest, false),
     ensures emits(a, b, original, dest, dest, false),
@@ -2290,7 +2293,6 @@ pub(crate) proof fn equivalent_operand(a: Gen, b: Gen, target: Expr, original: E
             meaning(original, a.scope)(x, store(b, x, c)).unwrap(), d, dest, dest, false) by {
         assert(meaning(target, a.scope)(x, store(b, x, c))
             == meaning(original, a.scope)(x, store(b, x, c)));
-
     }
 }
 
