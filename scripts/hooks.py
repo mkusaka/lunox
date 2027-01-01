@@ -14,6 +14,29 @@ from upstream import LUA, RELEASE
 
 
 PROBES = {
+    "return-local-transfer": r"""
+local function fixed(a)
+    local result = a + 1
+    return result
+end
+local function variadic(a, ...)
+    local result = a + 1
+    return result
+end
+for _, work in ipairs{fixed, variadic} do
+    local co = coroutine.create(work)
+    debug.sethook(co, function(event)
+        local info = debug.getinfo(2, 'fr')
+        if event == 'return' and info.func == work then
+            local name, value = debug.getlocal(2, info.ftransfer)
+            print(info.ftransfer, info.ntransfer, name, value)
+            assert(name == 'result' and value == 4 and info.ntransfer == 1)
+            assert(debug.setlocal(2, info.ftransfer, 42) == 'result')
+        end
+    end, 'r')
+    assert(select(2, coroutine.resume(co, 3, 8)) == 42)
+end
+""",
     "nested-count-periods": r"""
 local f=function()
     local x=0

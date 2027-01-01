@@ -759,6 +759,11 @@ impl Lua {
             frame.replace_extra(super::locals::shared_extra(tail.to_vec()))
         });
         let registers = frame.hook_registers();
+        let return_base = if returning && lua {
+            frame.return_base()
+        } else {
+            None
+        };
         frame.materialize();
         let slots = Rc::make_mut(&mut frame.bindings);
         let retained = slots.len();
@@ -778,14 +783,20 @@ impl Lua {
                 _ => {}
             }
         }
-        let base = slots.len();
-        let prefix = base - retained;
+        let base = return_base.unwrap_or(slots.len());
         frame.transfer = (base + 1, count);
         for i in 0..count {
-            slots.push((
-                names.get(i).cloned().unwrap_or_else(|| Rc::from(temporary)),
-                Rc::new(RefCell::new(at(values, i))),
-            ));
+            let value = at(values, i);
+            // RETURN can use an active local as its first result. Keep
+            // its name and let edits of that slot change the result.
+            if let Some((_, slot)) = slots.get(base + i) {
+                slot.replace(value);
+            } else {
+                slots.push((
+                    names.get(i).cloned().unwrap_or_else(|| Rc::from(temporary)),
+                    Rc::new(RefCell::new(value)),
+                ));
+            }
         }
         if let Some(slot) = &vararg_slot {
             slots.push(slot.clone());
@@ -849,22 +860,17 @@ impl Lua {
             if values.len() < count {
                 values.resize(count, Value::Nil);
             }
-            for (value, (_, slot)) in values
-                .iter_mut()
-                .take(count)
-                .zip(Rc::make_mut(&mut frame.bindings).drain(base..))
-            {
+            let slots = Rc::make_mut(&mut frame.bindings);
+            for (value, (_, slot)) in values.iter_mut().take(count).zip(slots.iter().skip(base)) {
                 *value = slot.borrow().clone();
             }
+            slots.truncate(retained);
             if let Some(saved) = saved_extra
                 && let Some(extra) = frame.replace_extra(saved)
             {
                 for (value, edit) in values.iter_mut().skip(count).zip(extra.borrow().iter()) {
                     value.clone_from(edit);
                 }
-            }
-            if prefix > 0 {
-                Rc::make_mut(&mut frame.bindings).truncate(base - prefix);
             }
             frame.transfer = (0, 0);
         }

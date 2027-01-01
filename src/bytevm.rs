@@ -1554,6 +1554,11 @@ impl Lua {
                     // through debug.setlocal, including across a suspension.
                     let start = Instruction(p.code[r.pc - 1]).a();
                     commit_return(start, &r.regs, &mut values).ok_or("invalid return registers")?;
+                    if self.debug_state.hook_enabled
+                        && let Some(locals) = self.debug_state.locals.last_mut()
+                    {
+                        locals.registers(&f, r.pc - 1, &r.regs, extra, start);
+                    }
                     return Ok(Step::End(ByteExit::Return(values)));
                 }
                 CloseAction::Continue => {}

@@ -4959,14 +4959,20 @@ impl ProtectedHandler {
             raise ValueError("review pending table root and named argument retirement")
     if name == "hook_top":
         order = (
-            "let base = slots.len();",
+            "let return_base = if returning && lua {",
+            "frame.return_base()",
+            "let retained = slots.len();",
+            "let base = return_base.unwrap_or(slots.len());",
             "frame.transfer = (base + 1, count);",
+            "if let Some((_, slot)) = slots.get(base + i) {",
+            "slot.replace(value);",
             "let limit = hook_top(slots.len(), top, values.len(), fixed_arguments);",
             "for i in slots.len()..limit {",
             "if (!lua || register_top.is_some())",
             "slots.push((Rc::from(temporary), Rc::new(RefCell::new(table))));",
             "let result = self.hook(event);",
-            ".take(count)\n                .zip(Rc::make_mut(&mut frame.bindings).drain(base..))",
+            "for (value, (_, slot)) in values.iter_mut().take(count).zip(slots.iter().skip(base)) {",
+            "slots.truncate(retained);",
         )
         transfer = rust.split("fn transfer_values(", 1)[1].split("fn peer_entry(", 1)[0]
         if (any(transfer.count(step) != 1 for step in order)
