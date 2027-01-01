@@ -5196,12 +5196,7 @@ impl ProtectedHandler {
                                     let frame = self.debug_state.locals.last_mut().unwrap();
                                     Rc::make_mut(&mut frame.bindings).truncate(prefix);
                                     values = self.iterator_result(index, super::at(&values, 0));
-                                    self.roots.restore(mark);
-                                } else {
-                                    values.resize(4, Value::Nil);
-                                }
-                                Some(row)
-                            }"""
+                                    self.roots.restore(mark);"""
         heap_pairs_recover = """            if coroutine_resume {
                 rebase_pairs(stack, &mut self.native_depth, native_floor);
             } else {

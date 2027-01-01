@@ -257,6 +257,7 @@ pub(crate) fn drive_children<C, A, R, S, E: ChildLoop<C, A, R, S>>(
 
 // Take the parked frames of a thread that can run. A refusal must leave
 // the state alone, since a failed thread still owns its close list.
+#[inline(always)]
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     ensures match *old(state) {
         State::New(target) => *final(state) is Active && out.is_some()
@@ -649,6 +650,35 @@ pub(crate) fn enter_protected(
 ) {
     *depth += 1;
     stack.push(Activation::Protected(handler, None));
+}
+
+#[inline(always)]
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    requires old(values).len() < usize::MAX,
+    ensures final(values)@ == seq![Value::Bool(true)] + old(values)@,
+))]
+pub(crate) fn return_success(values: &mut Values) {
+    values.insert(0, Value::Bool(true));
+}
+
+#[inline(always)]
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    ensures final(values)@.len() == 4,
+        forall|i: int| 0 <= i < 4 ==> #[trigger] final(values)@[i]
+            == if i < old(values)@.len() { old(values)@[i] } else { Value::Nil },
+))]
+pub(crate) fn pairs_results(values: &mut Values) {
+    values.truncate(4);
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant values@.len() <= 4,
+            values@.len() >= if old(values)@.len() < 4 { old(values)@.len() } else { 4nat },
+            forall|i: int| 0 <= i < values@.len() ==> #[trigger] values@[i]
+                == if i < old(values)@.len() { old(values)@[i] } else { Value::Nil },
+        decreases 4 - values.len(),
+    ))]
+    while values.len() < 4 {
+        values.push(Value::Nil);
+    }
 }
 
 // Values returned to the frame on top, which has no code of its own left to

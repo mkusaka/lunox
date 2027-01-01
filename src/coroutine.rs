@@ -17,9 +17,10 @@ use crate::kernels::scoped::scoped;
 use crate::kernels::transitions::{
     ChildStep, Failure, Follow, ResetStep, State, Unwound, begin_close, catching_boundary,
     drive_children, enter_pairs, enter_protected, enter_resume_guards, enter_resume_level,
-    exchange, follow, kind, leave_boundary, leave_frame, park_activation, park_child, pop_frame,
-    protected_count, publish, push_frame, rebase_pairs, recover_closer, rejoin_unwound,
-    reset_frames, resume_body_error, resume_state, store_state, unwind_step,
+    exchange, follow, kind, leave_boundary, leave_frame, pairs_results, park_activation,
+    park_child, pop_frame, protected_count, publish, push_frame, rebase_pairs, recover_closer,
+    rejoin_unwound, reset_frames, resume_body_error, resume_refusal, resume_state, return_success,
+    store_state, unwind_step,
 };
 
 pub(crate) enum Activation {
@@ -1713,8 +1714,8 @@ impl Lua {
                     }
                     #[cfg(feature = "c-host")]
                     ReturnTo::HostCall => {
-                        pop_frame(stack);
-                        values.insert(0, Value::Bool(true));
+                        leave_frame(stack, &mut self.native_depth, native_floor);
+                        return_success(&mut values);
                         action = ByteExit::Return(values);
                         continue;
                     }
@@ -1729,13 +1730,13 @@ impl Lua {
                                     values = self.iterator_result(index, super::at(&values, 0));
                                     self.roots.restore(mark);
                                 } else {
-                                    values.resize(4, Value::Nil);
+                                    pairs_results(&mut values);
                                 }
                                 Some(row)
                             }
                             Some(Activation::Protected(_, base)) => {
                                 self.debug_state.drop_guard();
-                                values.insert(0, Value::Bool(true));
+                                return_success(&mut values);
                                 if base.is_some() {
                                     action = ByteExit::Return(values);
                                     continue;
@@ -2294,8 +2295,20 @@ impl Lua {
         let counted = self.peer.is_none();
         #[cfg(not(feature = "c-host"))]
         let counted = true;
+        let Some(state) = self.threads.states.get_mut(&id) else {
+            let message = resume_refusal(
+                id,
+                self.threads.current,
+                remote_main,
+                None,
+                counted,
+                self.native_depth,
+            )
+            .unwrap_or("cannot resume dead coroutine");
+            return Err(bytes(message));
+        };
         let (mut stack, mut action) = resume_state(
-            self.threads.states.get_mut(&id).unwrap_or(&mut State::Dead),
+            state,
             args,
             id,
             self.threads.current,

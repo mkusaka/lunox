@@ -1211,24 +1211,6 @@ verus! {
 // END heap_hook_lua_entry
 
 // BEGIN heap_hook_native_return
-// ReturnTo::Leave => {
-//     let _pairs = match leave_frame(stack, &mut self.native_depth, native_floor)
-//     {
-//         Some(Activation::Pairs(row)) => {
-//             if let Some(IteratorLookup { mark, prefix }) = row.2 {
-//                 let index = row.0.last().unwrap().1.borrow().clone();
-//                 let frame = self.debug_state.locals.last_mut().unwrap();
-//                 Rc::make_mut(&mut frame.bindings).truncate(prefix);
-//                 values = self.iterator_result(index, super::at(&values, 0));
-//                 self.roots.restore(mark);
-//             } else {
-//                 values.resize(4, Value::Nil);
-//             }
-//             Some(row)
-//         }
-//         Some(Activation::Protected(_, base)) => {
-//             self.debug_state.drop_guard();
-//             values.insert(0, Value::Bool(true));
 //             if base.is_some() {
 //                 action = ByteExit::Return(values);
 //                 continue;

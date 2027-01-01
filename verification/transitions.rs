@@ -75,7 +75,7 @@ mod progress;
 
 verus! {
 #[derive(Clone,Copy,PartialEq,Eq,Structural)]
-enum Value { Nil, Token(u64) }
+enum Value { Nil, Token(u64), Bool(bool) }
 type Values=Vec<Value>;
 
 struct Slot(Value);
@@ -147,7 +147,8 @@ type CallName = Option<u8>;
 enum Step { HookYield, Call(Value,Values,CallName), End(ByteExit) }
 
 spec fn token(v:Value) -> nat {
-    match v {Value::Nil => 0,Value::Token(n) => n as nat+1}
+    match v { Value::Nil => 0, Value::Token(n) => n as nat + 1,
+        Value::Bool(b) => u64::MAX as nat + if b { 2nat } else { 3nat } }
 }
 
 spec fn tokens(slots:Seq<Slot>) -> Seq<nat> {
@@ -1760,7 +1761,13 @@ fn move_leave(stack: &mut Stack, depth: &mut usize, floor: usize, Ghost(sync): G
         }
         pop_good(*depth as int, floor as int, sync, s, g, coroutine);
     }
-    let _left = leave_frame(stack, depth, floor);
+    let left = leave_frame(stack, depth, floor);
+    let mut values = Vec::new();
+    match left {
+        Some(Activation::Pairs(row)) if row.2.is_none() => pairs_results(&mut values),
+        Some(Activation::Protected(..) | Activation::Call(_)) => return_success(&mut values),
+        _ => {},
+    }
     Ghost(exited(g))
 }
 
@@ -1880,21 +1887,23 @@ fn move_protect(stack: &mut Stack, depth: &mut usize, floor: usize, Ghost(sync):
 
 // The synchronous gsub callback counts outside native_depth.
 fn move_substitution_call(stack: &mut Stack, depth: usize, floor: usize, sync: &mut usize,
-    Ghost(g): Ghost<Log>, Ghost(coroutine): Ghost<bool>)
+    returning: bool, Ghost(g): Ghost<Log>, Ghost(coroutine): Ghost<bool>)
     requires good(depth as int, floor as int, *old(sync) as int, old(stack)@, g, coroutine),
-        old(stack)@.len() > 0, old(stack)@.last() is Substitution, *old(sync) < usize::MAX,
+        old(stack)@.len() > 0, old(stack)@.last() is Substitution,
+        !returning ==> *old(sync) < usize::MAX,
     ensures good(depth as int, floor as int, *final(sync) as int, final(stack)@, g, coroutine),
+        final(stack)@.len() == old(stack)@.len(), final(stack)@.last() is Substitution,
+        final(stack)@.drop_last() == old(stack)@.drop_last(),
+        final(stack)@.last()->Substitution_0.charged == !returning,
 {
     let ghost s = stack@;
-    let Some(Activation::Substitution(mut frame)) = stack.pop() else { return; };
-    // run_stack: take the charge of a returned callback, or charge the next.
-    if frame.charged {
-        assert(substitutions(s) > 0);
+    let Some(Activation::Substitution(frame)) = stack.last_mut() else { return; };
+    if returning {
+        assert(frame.charged ==> substitutions(s) > 0);
         repay_substitution(sync, &mut frame.charged);
     } else {
         charge_substitution(sync, &mut frame.charged);
     }
-    stack.push(Activation::Substitution(frame));
     proof {
         let t = stack@;
         let top = s.len() - 1;
@@ -2249,7 +2258,7 @@ spec fn frame_kind(frame: Option<&Activation>) -> FrameKind {
 // register unit proves accept_return; here its error is an input, as are
 // the effects of the API continuation and substitution runner.
 fn after_return(stack: &mut Stack, depth: &mut usize, floor: usize, sync: &mut usize,
-    method: Option<Value>, error: u64, rejected: bool, coroutine: bool, Ghost(g): Ghost<Log>) -> (out: Ghost<Log>)
+    method: Option<Value>, error: u64, rejected: bool, repeat: bool, coroutine: bool, Ghost(g): Ghost<Log>) -> (out: Ghost<Log>)
     requires good(*old(depth) as int, floor as int, *old(sync) as int, old(stack)@, g, coroutine),
         old(stack)@.len() < usize::MAX - 1, *old(depth) < usize::MAX - 1,
     ensures good(*final(depth) as int, floor as int, *final(sync) as int, final(stack)@, out@, coroutine),
@@ -2259,6 +2268,9 @@ fn after_return(stack: &mut Stack, depth: &mut usize, floor: usize, sync: &mut u
             && final(stack)@.len() == old(stack)@.len() && *final(depth) <= *old(depth),
         old(stack)@.len() > 0 && (old(stack)@.last() is Pairs || old(stack)@.last() is Forward
             || old(stack)@.last() is Protected || old(stack)@.last() is Call) ==>
+            final(stack)@ == old(stack)@.drop_last() && out@.left == g.left.insert(g.live.last()),
+        old(stack)@.len() > 0 && !rejected && !repeat
+            && (old(stack)@.last() is Substitution || old(stack)@.last() is Api) ==>
             final(stack)@ == old(stack)@.drop_last() && out@.left == g.left.insert(g.live.last()),
 {
     match return_to(kind(stack.last())) {
@@ -2276,7 +2288,34 @@ fn after_return(stack: &mut Stack, depth: &mut usize, floor: usize, sync: &mut u
         ReturnTo::RaiseClose => move_closer_returns(stack, depth, floor, sync, method, coroutine, Ghost(g)),
         ReturnTo::RaiseMissing => raise(stack, depth, floor, sync, method, Value::Token(error),
             String::new(), coroutine, Ghost(g)),
-        ReturnTo::Substitute | ReturnTo::Api => Ghost(g),
+        ReturnTo::Substitute => {
+            move_substitution_call(stack, *depth, floor, sync, true, Ghost(g), Ghost(coroutine));
+            if rejected || (repeat && native_call_full(*depth, *sync).is_some()) {
+                raise(stack, depth, floor, sync, method, Value::Token(error), String::new(), coroutine, Ghost(g))
+            } else if repeat {
+                move_substitution_call(stack, *depth, floor, sync, false, Ghost(g), Ghost(coroutine));
+                Ghost(g)
+            } else {
+                move_end(stack, depth, floor, Ghost(*sync as int), Ghost(g), Ghost(coroutine))
+            }
+        },
+        ReturnTo::Api => {
+            if repeat && !rejected && coroutine {
+                // This continuation yields again with its same close list.
+                let ghost s = stack@;
+                let Some(api @ Activation::Api(_)) = pop_frame(stack) else { assert(false); return Ghost(g); };
+                let Err(values) = park_activation(stack, api, Vec::new(), None, Vec::new()) else {
+                    assert(false); return Ghost(g);
+                };
+                assert(stack@ =~= s);
+                yield_again(stack, depth, floor, values, Ghost(*sync as int), Ghost(g), Ghost(coroutine))
+            } else {
+                let h = move_leave_with_list(stack, *depth, floor, Ghost(*sync as int), Ghost(g), Ghost(coroutine));
+                if rejected {
+                    raise(stack, depth, floor, sync, method, Value::Token(error), String::new(), coroutine, h)
+                } else { h }
+            }
+        },
     }
 }
 
@@ -2289,14 +2328,14 @@ fn accept_then_follow(stack: &mut Stack, depth: &mut usize, floor: usize, sync: 
         *old(depth) < usize::MAX - 1, step matches Ok(Step::HookYield) ==> coroutine,
     ensures good(*final(depth) as int, floor as int, *final(sync) as int, final(stack)@, out@, coroutine),
 {
-    let h = after_return(stack, depth, floor, sync, method, error, false, coroutine, Ghost(g));
+    let h = after_return(stack, depth, floor, sync, method, error, false, false, coroutine, Ghost(g));
     follow_step(stack, depth, floor, sync, method, error, step, h, coroutine)
 }
 
 #[derive(Clone,Copy)]
 enum Move {
     Forward, Parked(u8),
-    Enter, Call, Return(bool), Pairs(bool), Protect, Leave, End, Substitute, SubstitutionCall,
+    Enter, Call, Return(bool), ReturnAgain, Pairs(bool), Protect, Leave, End, Substitute, SubstitutionCall,
     ApiPark, Retain, Register, Close, Raise, CloserReturns, Yield, SelfClose,
 }
 
@@ -2387,7 +2426,10 @@ fn any_sequence(moves: &Vec<Move>, floor: usize, method: Option<Value>, error: u
                 next = move_call(&mut stack, &mut depth, floor, Ghost(sync as int), next, Ghost(coroutine));
             },
             Move::Return(rejected) => if room_left {
-                next = after_return(&mut stack, &mut depth, floor, &mut sync, method, error, rejected, coroutine, next);
+                next = after_return(&mut stack, &mut depth, floor, &mut sync, method, error, rejected, false, coroutine, next);
+            },
+            Move::ReturnAgain => if room_left {
+                next = after_return(&mut stack, &mut depth, floor, &mut sync, method, error, false, true, coroutine, next);
             },
             Move::Leave => if len > 0 && matches!(&stack[len - 1], Activation::Pairs(_) | Activation::Forward | Activation::Protected(_, _) | Activation::Call(_)) {
                 next = move_leave(&mut stack, &mut depth, floor, Ghost(sync as int), next, Ghost(coroutine));
@@ -2400,7 +2442,8 @@ fn any_sequence(moves: &Vec<Move>, floor: usize, method: Option<Value>, error: u
                 next = move_end(&mut stack, &mut depth, floor, Ghost(sync as int), next, Ghost(coroutine));
             },
             Move::SubstitutionCall => if sync < usize::MAX && len > 0 && matches!(&stack[len - 1], Activation::Substitution(_)) {
-                move_substitution_call(&mut stack, depth, floor, &mut sync, next, Ghost(coroutine));
+                let returning = matches!(&stack[len - 1], Activation::Substitution(f) if f.charged);
+                move_substitution_call(&mut stack, depth, floor, &mut sync, returning, next, Ghost(coroutine));
             },
             Move::Register => if made < u64::MAX - 1 && len > 0 && matches!(&stack[len - 1], Activation::Lua(_) | Activation::Api(_) | Activation::Closers(_, _)) {
                 next = move_register(&mut stack, depth, floor, Ghost(sync as int), &mut made, next, Ghost(coroutine));
