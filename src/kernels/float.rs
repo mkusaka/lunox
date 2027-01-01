@@ -6,6 +6,7 @@ use super::*;
     ensures out == integral_float(bits.to_bits_spec(), low as int, high as int),
         out.is_some() ==> low <= out.unwrap() <= high,
 ))]
+#[allow(clippy::manual_range_contains)]
 pub(crate) fn small_float(bits: f64, low: i32, high: i32) -> Option<i64> {
     let bits = bits.to_bits();
     let exponent = (bits >> 52) & 0x7ff;
