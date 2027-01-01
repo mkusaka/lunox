@@ -109,6 +109,18 @@ pub(crate) closed spec fn source_at(b:Block,path:Seq<int>) -> Option<Stmt>
     }
 }
 
+// Proper enclosing blocks of a statement path, inner to outer. The
+// root is the declaring block and is not a crossed boundary.
+pub(crate) closed spec fn enclosing_blocks(b:Block,path:Seq<int>) -> Seq<Block>
+    decreases path.len(),
+{
+    if path.len()>1 && 0<=path[0]<b.len() {
+        if let Some(child)=source_child(b@[path[0]],path[1]) {
+            enclosing_blocks(child,path.skip(2)).push(child)
+        } else {Seq::empty()}
+    } else {Seq::empty()}
+}
+
 pub(crate) proof fn source_at_root(b:Block,i:int)
     requires 0<=i<b.len(),
     ensures source_at(b,seq![i])==Some(b@[i]),
@@ -147,7 +159,8 @@ pub(crate) proof fn layout_mark(b:Block,l:LayoutBlock,path:Seq<int>) -> (pair:(S
 
 pub(crate) proof fn label_resume_pc(b:Block,l:LayoutBlock,i:int)
     requires layout_block(b,l), 0<=i<b.len(), b@[i] is Label,
-    ensures layout_map(l)[seq![i]]==if i+1==b.len() {l.right} else {l.sites[i+1].left},
+    ensures layout_at(l,seq![i])==Some(l.sites[i]),
+        layout_map(l)[seq![i]]==if i+1==b.len() {l.right} else {l.sites[i+1].left},
 {
     source_at_root(b,i);
     layout_lookup(b,l,seq![i]);

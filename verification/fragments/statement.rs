@@ -2711,7 +2711,7 @@ pub(crate) closed spec fn called(e: Expr, g: Scope, x: Ctx, s: Store) -> Option<
     }
 }
 
-closed spec fn step_in(st:Stmt,g:Scope,x:Ctx,s:Store,resolve:bool) -> Step
+pub(super) closed spec fn step_in(st:Stmt,g:Scope,x:Ctx,s:Store,resolve:bool) -> Step
     decreases st, 0int, 0nat,
 {
     let result = match st {
@@ -2935,7 +2935,7 @@ pub(crate) closed spec fn label_walk(b:Block,entry:Scope,base:int,repeat:bool,pc
     }
 }
 
-proof fn walk_jump(b:Block,entry:Scope,base:int,repeat:bool,pc:int,g:Scope,x:Ctx,s:Store,fuel:nat,
+pub(super) proof fn walk_jump(b:Block,entry:Scope,base:int,repeat:bool,pc:int,g:Scope,x:Ctx,s:Store,fuel:nat,
     h:Scope,name:Seq<char>,live:Store,t:Store,i:int)
     requires 0<=pc<b.len(), fuel>0, step_in(b@[pc],g,x,s,true)==Some((h,Outcome::Goto(name,live),t)),
         label_index(b@,name)==Some(i),
@@ -3149,6 +3149,19 @@ proof fn ordinary_exit(b:Block,g:Scope,x:Ctx,s:Store,h:Scope,o:Outcome,t:Store)
 {
     reveal(block_run);
     reveal(run_block);
+}
+
+// An escaping goto bypasses the block's fallthrough CLOSE. Only the
+// visible view is clipped here: the eventual jump-site CLOSE still sees
+// the whole frame and the original registration list in Outcome::Goto.
+pub(super) proof fn escaping_goto(b:Block,g:Scope,x:Ctx,s:Store,h:Scope,name:Seq<char>,live:Store,visible:int)
+    requires b.len()>0, !close_pending(s.log,s.locals.len() as int),
+        0<=s.locals.len()<=visible<=live.locals.len(),
+        block_steps(b,g,x,s,false)==Some((h,Outcome::Goto(name,live),clip(live,visible))),
+    ensures block_run(b,g,x,s)==Some((Outcome::Goto(name,live),clip(live,s.locals.len() as int))),
+{
+    ordinary_exit(b,g,x,s,h,Outcome::Goto(name,live),clip(live,visible));
+    assert(clip(clip(live,visible),s.locals.len() as int).locals =~= live.locals.take(s.locals.len() as int));
 }
 
 #[verifier::spinoff_prover]
