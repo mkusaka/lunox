@@ -163,7 +163,6 @@ SHARED = [
     ("gmatch", "pattern_capture", "unchanged_subject_slot"),
     ("vm", "selection", "select_offset"),
     ("locals", "selection", "extra_index"),
-    ("vm", "selection", "vararg_space"),
     ("vm", "selection", "vararg_count"),
     ("vm", "selection", "selector_prefix"),
     ("diagnostics", "redirect", "next_redirect"),
@@ -971,17 +970,13 @@ def check(module, model, name):
         ):
             if code.count(expression) != 1:
                 raise ValueError("review normalized key and live extra lookup")
-    if name == "vararg_space":
-        compact = "".join(rust.split())
-        if (compact.count("ifwanted.is_none()&&!vararg_space(self.vararg_top(live),count){") != 1
-                or compact.count("used+=frame.caller_slots();") != 1):
-            raise ValueError("review open vararg capacity and stack projection")
     if name == "vararg_count":
         compact = "".join(rust.split())
         uses = (
             'letid=table_id(value)?;letcount=matchself.get_literal(id,b"n"){'
             'Value::Int(n)=>vararg_count(n,wanted),_=>None,}',
             'Ok((1..=count).map(|i|self.get(id,Value::Int(iasi64))).collect())',
+            'lettop=self.debug_state.stack_func+live;ifwanted.is_none()&&!stack_fits(top,count,self.lua_stack_limit()){',
         )
         regs = "".join((ROOT / "src/kernels/dispatch.rs").read_text(encoding="utf8").split())
         if (any(compact.count(edge) != 1 for edge in uses)
@@ -4256,7 +4251,7 @@ impl Sweeping for Lua {
         bytevm = (ROOT / "src/bytevm.rs").read_text(encoding="utf8")
         suspended = "let Some((mut stack, error)) = begin_close(state, shutdown) else {"
         reset = "vm.finish_close(stack, outcome, None)"
-        frame_close = "let result = vm.unwind(self.closers.values, outcome);"
+        frame_close = "vm.unwind(std::mem::take(&mut self.closers.values), outcome)"
         if (coroutine.count(suspended) != 1 or coroutine.count(reset) != 1
                 or coroutine.index(suspended) >= coroutine.index(reset) or bytevm.count(frame_close) != 1):
             raise ValueError("review suspended reset and remaining frame registrations")
@@ -4337,11 +4332,13 @@ impl Sweeping for Lua {
                 raise ValueError("review native close depth or transformation timing")
     if name == "charged_depth":
         bracket = """        let guards = self.debug_state.guards;
+        let stack_func = self.debug_state.stack_func;
         let outer = enter_run(&mut self.native_depth, charged_depth(stack));
         self.debug_state.add_guards(protected_count(stack));
         let mut traced = Vec::new();
         let result = self.resume_traced(stack, action, outer, false, &mut traced, false);
         self.debug_state.guards = guards;
+        self.debug_state.stack_func = stack_func;
         self.native_depth = outer;
         if result.is_ok() || !self.unrecoverable() {
             for _ in traced {
@@ -4453,7 +4450,7 @@ impl Sweeping for Lua {
                         super::protected_native_error(self.native_depth, self.sync_dispatches);
                     if let Some(error) = overflow
                         && forward_protected_overflow(
-                            stack.len() == limit,
+                            false,
                             handler.is_some(),
                             self.threads.yield_depth == Some(self.depth + 1),
                         )
@@ -4464,39 +4461,12 @@ impl Sweeping for Lua {
         charge_protect = """                    if let Some(f) = &handler {
                         self.roots.value(f);
                     }"""
-        full_protect = """                    if stack.len() == limit {
-                        let message = if recovering {
-                            "error in error handling"
-                        } else {
-                            STACK_OVERFLOW
-                        };
-                        self.native_depth += 1;
-                        self.debug_state.add_guards(1);
-                        let error = match handler {
-                            Some(handler) => self.with_overflow_stack(stack, |vm| {
-                                vm.apply_handler(handler, message)
-                            }),
-                            None => bytes(message),
-                        };
-                        self.debug_state.drop_guard();
-                        self.native_depth -= 1;
-                        let mut values = vec![Value::Bool(false), error];
-                        let traced_return = traced.last() == Some(&stack.len());
-                        if self.threads.yield_depth == Some(self.depth + 1) || traced_return {
-                            self.transfer_hook("return", &mut values)?;
-                            self.debug_state.pop();
-                            if traced_return {
-                                traced.pop();
-                            }
-                        }
-                        action = ByteExit::Return(values);
-                        continue;
-                    }"""
+        place_protected_call = """                    self.debug_state.stack_func += if handler.is_some() { 4 } else { 2 };"""
         caught_protect = """            leave_boundary(stack, base);
             self.debug_state.drop_guard();
             repay_boundary(&mut self.native_depth, native_floor, index, base);"""
         admission_steps = (
-            protect_admission, forward_error, charge_protect, full_protect, protect, handler, recover,
+            protect_admission, forward_error, charge_protect, place_protected_call, protect, handler, recover,
             caught_protect,
         )
         if (any(rust.count(step) != 1 for step in admission_steps)
@@ -4691,7 +4661,7 @@ impl ProtectedHandler {
             })
             .count();
         if let Err(message) = &result
-            && message == STACK_OVERFLOW
+            && is_stack_overflow(message)
             && self.pending_error.is_none()
             && self.close_handler.is_some()
         {
@@ -4711,14 +4681,14 @@ impl ProtectedHandler {
             super::record_close_success(&mut self.close_handler, transformed);
         }
         self.sync_dispatches = dispatches;
-        if result.as_ref().is_err_and(|e| e == STACK_OVERFLOW) {
+        if result.as_ref().is_err_and(|e| is_stack_overflow(e)) {
             self.debug_state.shrink_slots();
         }
         stack
             .into_iter()
             .rev()
             .fold(result, |outcome, activation| match activation {
-                Activation::Lua(frame) => frame.close(self, outcome),"""
+                Activation::Lua(mut frame) => frame.close(self, outcome),"""
         if (any(vm.count(piece) != 1 for piece in (direct_dispatch, folded_dispatch))
                 or rust.count(sync_unwind) != 1 or rust.count(deep_dispatch) != 1
                 or rust.count("self.with_dispatch_depth(|vm| vm.resume_with_depth(id, args, remote_main))") != 1
@@ -5664,6 +5634,7 @@ impl ProtectedHandler {
     }
 
     pub(super) fn take_protected_error(&mut self, message: &str) -> Value {
+        self.debug_state.stack_error_top = None;
         match self.pending_error.take() {
             Some(Value::Nil) => self.generated_diagnostic("<no error object>"),
             Some(value) => value,
@@ -5671,8 +5642,8 @@ impl ProtectedHandler {
         }
     }"""
         entry = """        let previous = self.threads.overflow_handler;
-        // Explicit error objects can have the same text as a VM overflow.
-        if self.pending_error.is_none() && message == super::coroutine::STACK_OVERFLOW {
+        let overflow_top = self.debug_state.stack_error_top.take();
+        if overflow_top.is_some() && super::coroutine::is_stack_overflow(message) {
             self.threads.overflow_handler = Some(self.threads.current);
         }
         let mut error = self
@@ -5701,6 +5672,10 @@ impl ProtectedHandler {
             return error;
         }
         let initial = self.native_depth;
+        let previous_slot = self.debug_state.stack_func;
+        if let Some(top) = overflow_top {
+            self.debug_state.stack_func = top;
+        }
         let mut exhausted = true;
         let mut result = super::bytes("error in error handling");
         let mark = self.roots.mark();
@@ -5743,6 +5718,13 @@ impl ProtectedHandler {
                 }
                 // The callers go on to the reset. Nobody handles this error.
                 Err(_) if self.threads.closing_self() => break,
+                Err(msg)
+                    if self.threads.overflow_handler == Some(self.threads.current)
+                        && msg.ends_with("error in error handling")
+                        && self.pending_error.is_none() =>
+                {
+                    break;
+                }
                 Err(msg) => {
                     // Root the live cells, not the original argument. The
                     // handler may have overwritten its parameter before failing.
@@ -5778,6 +5760,7 @@ impl ProtectedHandler {
         self.roots.restore(mark);
         self.roots.value(&result);
         self.native_depth = initial;
+        self.debug_state.stack_func = previous_slot;
         self.threads.overflow_handler = previous;
         result"""
         if rust.count(entry + loop) != 1:
@@ -6918,6 +6901,7 @@ fn publish_integer(cell: &Slot, value: i64) {
                 vm.call(first, arguments)
             }
         });
+        self.debug_state.stack_func = protected_slot;
         let handler = handler.flatten();"""
         if (vm.count('"pcall" | "xpcall" => self.native_protected(name, args, caller, None),') != 1
                 or vm.count("            library_heap_active: false,") != 1
@@ -7486,7 +7470,6 @@ def check_handler_frames():
         ("coroutine", "heap_hook_dofile_entry"),
         ("coroutine", "heap_hook_pairs_entry"),
         ("coroutine", "heap_hook_protected_entry"),
-        ("coroutine", "heap_hook_protected_immediate"),
         ("coroutine", "heap_hook_lua_entry"),
         ("coroutine", "heap_hook_native_return"),
         ("coroutine", "heap_hook_lua_return"),

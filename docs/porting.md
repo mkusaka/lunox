@@ -483,23 +483,21 @@ The API covers the commands used by these programs. Other upstream files
 can request additional debug commands. The interpreter does not export
 C symbols or give guest programs raw pointers.
 
-When comparing limits, account for VM-specific frame sizes.
-`local function f(n) if n > 0 then f(n - 1) end end; f(8000); print(42)`
-prints `42` in Lua but fails with `coroutine stack overflow` in Lunox's
-heap dispatcher (`FRAME_LIMIT = 4096`); reported to the coroutine lane.
-Lua also charges both argument ranges in
-`(function(...) print(select('#', ...)) end)(table.unpack({}, 1, 520000))`:
-Lua raises `stack overflow`, while Lunox prints `520000`.
-A second oversized expansion in the error handler differs as well:
+VM stack boundaries still depend on the register layout and live call
+windows emitted by each compiler. The value-stack bound is separate
+from the native call limit. One remaining reserve difference depends on
+whether collection shrinks Lua's emergency stack before its handler:
 
 ```lua
 local f = assert(load("return function(...a) a.n=1000001; return ... end", "=stack"))()
 print(xpcall(f, f))
 ```
 
-Lua prints `false` and `stack:1: stack overflow`; Lunox prints `false`
-and `error in error handling`. The heap dispatcher uses different
-stack/reserve accounting, including while a protected handler runs.
+The pinned reference can print `false` and `error in error handling`
+with its default collector; Lunox keeps the reserve and prints `false`
+and `stack:1: stack overflow`. With `collectgarbage('stop')` before the
+probe, both return the original overflow message, as tested in
+`tests/lua/stack-slot-limit.lua`.
 
 `table.unpack` caps the result count at one million and allocation may
 fail earlier. The C limit also depends on available stack slots. With

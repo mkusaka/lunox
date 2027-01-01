@@ -20,7 +20,8 @@ use crate::kernels::ordinary::{
 use crate::kernels::reachability::allocate_slot;
 pub(super) use crate::kernels::retry::reject_protected_overflow;
 use crate::kernels::scoped::scoped;
-use crate::kernels::selection::{pick_tail, selector_prefix, vararg_count, vararg_space};
+use crate::kernels::selection::{pick_tail, selector_prefix, vararg_count};
+use crate::kernels::stack_limit::stack_fits;
 use crate::kernels::transitions::exchange;
 use crate::ops::{binary, render, truth, unary};
 use crate::scope_slot::ScopeSlot;
@@ -1335,6 +1336,7 @@ impl Lua {
 
     // Lua reserves the base stack slot and each activation has a
     // function slot. Omit unknown source temporaries and native prefixes.
+    #[cfg(feature = "c-host")]
     fn vararg_top(&self, live: usize) -> usize {
         let depth = self.debug_state.stack.len();
         let mut used = 1 + depth + live;
@@ -1347,7 +1349,7 @@ impl Lua {
     // Named varargs are mutable tables. Expansion uses raw integer lookup
     // and the current n field, independent of shadowing and metamethods.
     pub(crate) fn expand_varargs(
-        &self,
+        &mut self,
         value: Value,
         wanted: Option<usize>,
         live: usize,
@@ -1360,8 +1362,9 @@ impl Lua {
         .ok_or("vararg table has no proper 'n'")?;
         // An open result cannot occupy the entire Lua stack. Fixed
         // operands instead inspect only the validated prefix above.
-        if wanted.is_none() && !vararg_space(self.vararg_top(live), count) {
-            return Err("stack overflow".into());
+        let top = self.debug_state.stack_func + live;
+        if wanted.is_none() && !stack_fits(top, count, self.lua_stack_limit()) {
+            return Err(self.stack_limit_error(top));
         }
         Ok((1..=count)
             .map(|i| self.get(id, Value::Int(i as i64)))
@@ -2713,6 +2716,13 @@ impl Lua {
 
     #[inline]
     fn native_at(&mut self, name: &str, args: Values, caller: Option<&gc::Mark>) -> Result<Values> {
+        self.check_native_stack(args.len()).map_err(|error| {
+            if coroutine::is_stack_overflow(&error) {
+                self.caller_location(error)
+            } else {
+                error
+            }
+        })?;
         // Library functions acquire a call record before any effect.
         #[cfg(all(feature = "c-host", target_os = "linux"))]
         if self.peer.as_ref().is_some_and(|peer| peer.custom_allocator) {
@@ -3265,6 +3275,10 @@ impl Lua {
         // retained slots are traced by DebugState::trace.
         // Direct host calls have no such native frame.
         let arguments = arguments.collect();
+        let protected_slot = self.debug_state.stack_func;
+        if caller.is_some() {
+            self.debug_state.stack_func += if name == "xpcall" { 4 } else { 2 };
+        }
         // Some(None) masks an outer xpcall for an inner pcall.
         let (outcome, handler) = scoped(self, Some(active), |vm: &mut Self| {
             if let Some(error) = overflow {
@@ -3282,6 +3296,7 @@ impl Lua {
                 vm.call(first, arguments)
             }
         });
+        self.debug_state.stack_func = protected_slot;
         let handler = handler.flatten();
         // The protected native frame is live until its message
         // handler finishes, including any recursive attempts.

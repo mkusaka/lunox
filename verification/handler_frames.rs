@@ -544,7 +544,7 @@ verus! {
 // END heap_boundary_fresh_stack
 
 // BEGIN heap_boundary_push_lua
-// let mut frame = Frame::new(f, args)?;
+// let mut frame = Frame::new_at(f, args, slots)?;
 // if let Value::Function(id) = target {
 //     frame.owner = Some(id);
 // }
@@ -637,6 +637,8 @@ verus! {
 //         #[cfg(all(feature = "c-host", target_os = "linux"))]
 //             inactive: _,
 //         pc: _,
+//         function_slot: _,
+//         register_base: _,
 //         top: _,
 //         // Scalars only.
 //         spill: _,
@@ -658,8 +660,12 @@ verus! {
 // END heap_boundary_refresh_trace
 
 // BEGIN heap_boundary_close_restore
-// pub(super) fn close<T>(self, vm: &mut Lua, outcome: Result<T>) -> Result<T> {
-//     let result = vm.unwind(self.closers.values, outcome);
+// pub(super) fn close<T>(&mut self, vm: &mut Lua, outcome: Result<T>) -> Result<T> {
+//     let result = if self.closers.values.is_empty() {
+//         outcome
+//     } else {
+//         vm.unwind(std::mem::take(&mut self.closers.values), outcome)
+//     };
 //     if let Some(mark) = self.mark {
 //         vm.roots.restore(mark);
 //     }
@@ -1149,39 +1155,16 @@ verus! {
 // }
 // END heap_hook_protected_entry
 
-// BEGIN heap_hook_protected_immediate
-// if stack.len() == limit {
-//     let message = if recovering {
-//         "error in error handling"
-//     } else {
-//         STACK_OVERFLOW
-//     };
-//     self.native_depth += 1;
-//     self.debug_state.add_guards(1);
-//     let error = match handler {
-//         Some(handler) => self.with_overflow_stack(stack, |vm| {
-//             vm.apply_handler(handler, message)
-//         }),
-//         None => bytes(message),
-//     };
-//     self.debug_state.drop_guard();
-//     self.native_depth -= 1;
-//     let mut values = vec![Value::Bool(false), error];
-//     let traced_return = traced.last() == Some(&stack.len());
-//     if self.threads.yield_depth == Some(self.depth + 1) || traced_return {
-//         self.transfer_hook("return", &mut values)?;
-//         self.debug_state.pop();
-//         if traced_return {
-//             traced.pop();
-//         }
-//     }
-//     action = ByteExit::Return(values);
-//     continue;
-// }
-// END heap_hook_protected_immediate
-
 // BEGIN heap_hook_lua_entry
 // if let Some(f) = f {
+//     let slots = self.check_call_stack(&f, args.len()).map_err(|error| {
+//         match stack.last() {
+//             Some(Activation::Lua(caller)) if is_stack_overflow(&error) => {
+//                 self.instruction_error(caller, error)
+//             }
+//             _ => error,
+//         }
+//     })?;
 //     if self.trace_heap_entry(stack, traced) {
 //         if let Err(error) = self.enter_function(target.clone()) {
 //             if traced.last() == Some(&stack.len()) {
@@ -1429,11 +1412,13 @@ verus! {
 //     // A fresh synchronous entry includes the host protection record.
 //     // Only this native invocation pays for it.
 //     let guards = self.debug_state.guards;
+//     let stack_func = self.debug_state.stack_func;
 //     let outer = enter_run(&mut self.native_depth, charged_depth(stack));
 //     self.debug_state.add_guards(protected_count(stack));
 //     let mut traced = Vec::new();
 //     let result = self.resume_traced(stack, action, outer, false, &mut traced, false);
 //     self.debug_state.guards = guards;
+//     self.debug_state.stack_func = stack_func;
 //     self.native_depth = outer;
 //     if result.is_ok() || !self.unrecoverable() {
 //         for _ in traced {

@@ -79,6 +79,7 @@ pub(crate) mod scoped;
 pub(crate) mod selection;
 pub(crate) mod sequence;
 pub(crate) mod stack;
+pub(crate) mod stack_limit;
 pub(crate) mod statement;
 pub(crate) mod string_batch;
 pub(crate) mod table_lowering;
