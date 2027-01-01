@@ -11,7 +11,7 @@ use crate::kernels::environment::child_environment;
 use crate::kernels::expression::expression;
 use crate::kernels::global_declaration::global_declaration;
 use crate::kernels::goto_lowering::{
-    Label, collect_labels, goto_level, patch_labels, record_scoped_goto,
+    Labels, collect_labels, goto_site, mark_named_label, patch_labels, record_scoped_goto,
 };
 use crate::kernels::main_lowering::main_environment;
 #[cfg(any(test, kani))]
@@ -243,7 +243,7 @@ pub(crate) struct Generator<'a> {
     pub(crate) line: u32,
     pub(crate) previous_line: u32,
     pub(crate) last_line: u32,
-    labels: Vec<std::collections::HashMap<String, Label>>,
+    labels: Vec<Labels>,
     pub(crate) last_label_pc: usize,
     pub(crate) proto: Proto,
     pub(crate) top: usize,
@@ -410,7 +410,7 @@ impl Generator<'_> {
     #[cold]
     pub(crate) fn close_labels(&mut self, start: usize) -> Result<()> {
         let labels = self.labels.pop().ok_or("missing label scope")?;
-        patch_labels(labels, &mut self.proto.code, start)
+        patch_labels(&labels.entries, &mut self.proto.code, start)
     }
 
     // The statements whose lowering has no theorem yet; the rest are
@@ -446,20 +446,16 @@ impl Generator<'_> {
 
     #[cold]
     fn mark_label(&mut self, name: &str) -> Result<()> {
-        let label = self
-            .labels
-            .last_mut()
-            .and_then(|m| m.get_mut(name))
-            .ok_or("missing label")?;
-        label.mark(&self.proto.code, &mut self.last_label_pc);
-        Ok(())
+        let labels = self.labels.last_mut().ok_or("missing label")?;
+        mark_named_label(labels, name, &self.proto.code, &mut self.last_label_pc)
     }
 
     #[cold]
     fn jump_to(&mut self, name: &str) -> Result<()> {
-        let (scope, level) = goto_level(&self.labels, name).ok_or("unresolved goto")?;
+        let (scope, index, level) = goto_site(&self.labels, name).ok_or("unresolved goto")?;
         let pc = self.reserve_goto(level)?;
-        record_scoped_goto(&mut self.labels, scope, name.to_owned(), pc)
+        record_scoped_goto(&mut self.labels, scope, index, pc);
+        Ok(())
     }
 }
 

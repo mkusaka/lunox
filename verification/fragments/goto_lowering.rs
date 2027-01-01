@@ -1,10 +1,9 @@
 //! One label's patched sites, and goto's scope-exit instruction order.
 use super::*;
+use vstd::std_specs::cmp::PartialEqSpec;
+use vstd::std_specs::hash::{group_hash_axioms,hash_set_inv};
 use super::statement::{Outcome, Step, label_fallthrough, label_frontier, label_index, leave_jump, stmt_run};
 use super::statement::source_layout::{LayoutBlock,layout_block,layout_map,source_at};
-use vstd::std_specs::cmp::PartialEqSpec;
-use vstd::std_specs::hash::{group_hash_axioms,hash_map_inv,OccupiedEntrySpecFns};
-use vstd::std_specs::iter::IteratorSpec;
 
 #[path = "../../src/kernels/goto_lowering.rs"]
 mod kernels;
@@ -64,149 +63,175 @@ pub(super) proof fn no_declared_slots(ss:Seq<Stmt>)
 {
 }
 
-pub(crate) open spec fn predeclared(m:Map<String,kernels::Label>,ss:Seq<Stmt>,i:int,top:int,limit:int) -> bool {
-    &&& forall |j:int| 0<=j<i && #[trigger] ss[j] is Label ==> ({
-        let name=ss[j]->Label_0;
-        m.dom().contains(name) && m[name].level==top+if j<limit {declared_slots(ss,j as nat) as int} else {0}
-            && m[name].pc==0 && m[name].jumps@==Seq::<usize>::empty()
-            && m[name].marked@.is_none() && m[name].origins@==Seq::<SiteOrigin>::empty()
-            && m[name].declaration@==name@
+pub(crate) type LabelEntries = Seq<(String,kernels::Label)>;
+
+pub(crate) open spec fn has_label(a:LabelEntries,name:Seq<char>) -> bool {
+    exists |j:int| 0<=j<a.len() && (#[trigger] a[j]).0@==name
+}
+
+proof fn fresh_name(a:LabelEntries,known:Set<String>,name:String)
+    requires forall |key:String| #[trigger] known.contains(key) ==> !name.eq_spec(&key),
+        forall |j:int| 0<=j<a.len() ==> known.contains((#[trigger] a[j]).0),
+    ensures !has_label(a,name@),
+{
+    if has_label(a,name@) {
+        let j=choose |j:int| 0<=j<a.len() && (#[trigger] a[j]).0@==name@;
+        assert(name.eq_spec(&a[j].0));
+    }
+}
+
+pub(crate) open spec fn unique_labels(a:LabelEntries) -> bool {
+    forall |j:int,k:int| 0<=j<k<a.len() ==> (#[trigger] a[j]).0@!=(#[trigger] a[k]).0@
+}
+
+pub(crate) open spec fn predeclared(a:LabelEntries,ss:Seq<Stmt>,i:int,top:int,limit:int) -> bool {
+    &&& unique_labels(a)
+    &&& forall |j:int,k:int| 0<=j<k<i && (#[trigger] ss[j]) is Label && (#[trigger] ss[k]) is Label ==>
+        ss[j]->Label_0@!=ss[k]->Label_0@
+    &&& forall |j:int| 0<=j<i && #[trigger] ss[j] is Label ==> has_label(a,ss[j]->Label_0@)
+    &&& forall |k:int| 0<=k<a.len() ==> ({
+        let p=#[trigger] a[k];
+        &&& p.1.pc==0 && p.1.jumps@.len()==0 && p.1.marked@.is_none() && p.1.origins@.len()==0
+        &&& p.1.declaration@==p.0@
+        &&& exists |j:int| 0<=j<i && #[trigger] ss[j] is Label && ss[j]->Label_0@==p.0@
+            && p.1.level==top+if j<limit { declared_slots(ss,j as nat) as int } else { 0 }
     })
-    &&& forall |name:String| #[trigger] m.dom().contains(name) ==>
-        exists |j:int| 0<=j<i && #[trigger] ss[j] is Label && ss[j]->Label_0==name
 }
 
-pub(crate) closed spec fn label_plan(m:Map<String,kernels::Label>,ss:Seq<Stmt>,repeat:bool,top:int) -> bool {
-    exists |limit:int| limits_labels(ss,repeat,limit) && #[trigger] predeclared(m,ss,ss.len() as int,top,limit)
-}
-
-pub(super) proof fn planned(m:Map<String,kernels::Label>,ss:Seq<Stmt>,repeat:bool,top:int,limit:int)
-    requires limits_labels(ss,repeat,limit), predeclared(m,ss,ss.len() as int,top,limit),
-    ensures label_plan(m,ss,repeat,top), forall |owner:usize| #[trigger] pending_scope(m,owner,0),
+pub(super) proof fn advance_plan(a:LabelEntries,b:LabelEntries,ss:Seq<Stmt>,i:int,top:int,limit:int)
+    requires 0<=i<ss.len(), predeclared(a,ss,i,top,limit),
+        if ss[i] is Label { let p=b.last();
+            &&& b==a.push(p) && p.0@==ss[i]->Label_0@ && !has_label(a,p.0@)
+            &&& p.1.pc==0 && p.1.jumps@.len()==0 && p.1.marked@.is_none() && p.1.origins@.len()==0
+            &&& p.1.declaration@==p.0@ && p.1.level==top+if i<limit {declared_slots(ss,i as nat) as int} else {0}
+        } else { b==a },
+    ensures predeclared(b,ss,i+1,top,limit),
 {
-    assert(exists |i:int| limits_labels(ss,repeat,i) && #[trigger] predeclared(m,ss,ss.len() as int,top,i));
-    assert forall |key:String| #[trigger] m.dom().contains(key) implies ({
-        let l=m[key]; l.jumps.len()==0 && l.origins@.len()==0 && l.marked@.is_none()
-    }) by {
-        let i=choose |j:int| 0<=j<ss.len() && #[trigger] ss[j] is Label && ss[j]->Label_0==key;
-        assert(ss[i]->Label_0==key);
+    assert forall |j:int| 0<=j<=i && #[trigger] ss[j] is Label implies has_label(b,ss[j]->Label_0@) by {
+        if j<i {
+            let k=choose |k:int| 0<=k<a.len() && (#[trigger] a[k]).0@==ss[j]->Label_0@;
+            assert(b[k]==a[k]);
+        } else { assert(b[a.len() as int]==b.last()); }
     }
-    assert(forall |owner:usize| #[trigger] pending_scope(m,owner,0));
+    assert forall |k:int| 0<=k<b.len() implies ({
+        let p=#[trigger] b[k];
+        &&& p.1.pc==0 && p.1.jumps@.len()==0 && p.1.marked@.is_none() && p.1.origins@.len()==0
+        &&& p.1.declaration@==p.0@
+        &&& exists |j:int| 0<=j<=i && #[trigger] ss[j] is Label && ss[j]->Label_0@==p.0@
+            && p.1.level==top+if j<limit {declared_slots(ss,j as nat) as int} else {0}
+    }) by { if k<a.len() { assert(a[k]==b[k]); } }
+    assert forall |j:int,k:int| 0<=j<k<=i && (#[trigger] ss[j]) is Label && (#[trigger] ss[k]) is Label
+        implies ss[j]->Label_0@!=ss[k]->Label_0@ by {
+        if k==i { assert(has_label(a,ss[j]->Label_0@)); }
+    }
+    assert forall |j:int,k:int| 0<=j<k<b.len() implies (#[trigger] b[j]).0@!=(#[trigger] b[k]).0@ by {
+        assert(b[j]==a[j]);
+        if k<a.len() { assert(b[k]==a[k]); }
+        else { assert(b[k]==b.last()); }
+    }
 }
 
-pub(crate) open spec fn has_label(m:Map<String,kernels::Label>,name:Seq<char>) -> bool {
-    exists |s:String| #[trigger] m.dom().contains(s) && s@==name
+pub(crate) closed spec fn label_plan(a:LabelEntries,ss:Seq<Stmt>,repeat:bool,top:int) -> bool {
+    exists |limit:int| limits_labels(ss,repeat,limit) && #[trigger] predeclared(a,ss,ss.len() as int,top,limit)
 }
 
-pub(super) proof fn planned_target(m:Map<String,kernels::Label>,ss:Seq<Stmt>,repeat:bool,top:int,name:Seq<char>)
-    requires label_plan(m,ss,repeat,top),
-    ensures has_label(m,name)==label_index(ss,name).is_some(),
-        label_index(ss,name).is_some() ==> ({
-            let i=label_index(ss,name).unwrap();
-            let key=ss[i]->Label_0;
-            &&& m.dom().contains(key)
-            &&& m[key].level==top+declared_slots(ss,label_frontier(ss,i,repeat))
-        }),
+pub(super) proof fn planned(a:LabelEntries,ss:Seq<Stmt>,repeat:bool,top:int,limit:int)
+    requires limits_labels(ss,repeat,limit), predeclared(a,ss,ss.len() as int,top,limit),
+    ensures label_plan(a,ss,repeat,top), forall |owner:usize| #[trigger] pending_scope(a,owner,0),
 {
-    let limit=choose |limit:int| limits_labels(ss,repeat,limit) && #[trigger] predeclared(m,ss,ss.len() as int,top,limit);
+    assert(exists |i:int| limits_labels(ss,repeat,i) && #[trigger] predeclared(a,ss,ss.len() as int,top,i));
+    assert(forall |owner:usize| #[trigger] pending_scope(a,owner,0));
+}
+
+pub(super) proof fn planned_target(a:LabelEntries,ss:Seq<Stmt>,repeat:bool,top:int,name:Seq<char>,k:int)
+    requires label_plan(a,ss,repeat,top), 0<=k<a.len(), a[k].0@==name,
+    ensures label_index(ss,name).is_some(), a[k].1.level==top+declared_slots(ss,label_frontier(ss,label_index(ss,name).unwrap(),repeat)),
+{
+    let limit=choose |limit:int| limits_labels(ss,repeat,limit) && #[trigger] predeclared(a,ss,ss.len() as int,top,limit);
     super::statement::label_index_view(ss,name);
-    if let Some(i)=label_index(ss,name) {
-        let key=ss[i]->Label_0;
-        assert(m.dom().contains(key));
-        assert(has_label(m,name));
-        if !repeat && i<limit {
-            assert(!(ss[limit] is Label));
-        }
-        if !repeat && i>=limit {
-            assert(forall |j:int| i<j<ss.len() ==> #[trigger] ss[j] is Label);
-        }
-    } else if has_label(m,name) {
-        let key=choose |s:String| #[trigger] m.dom().contains(s) && s@==name;
-        assert(exists |j:int| 0<=j<ss.len() && #[trigger] ss[j] is Label && ss[j]->Label_0==key);
-        assert(false);
-    }
+    let p=a[k];
+    let i=choose |i:int| 0<=i<ss.len() && #[trigger] ss[i] is Label && ss[i]->Label_0@==name
+        && p.1.level==top+if i<limit {declared_slots(ss,i as nat) as int} else {0};
+    assert(label_index(ss,name).is_some());
+    let j=label_index(ss,name).unwrap();
+    assert(i==j);
+    if !repeat && i<limit { assert(!(ss[limit] is Label)); }
+    if !repeat && i>=limit { assert(forall |p:int| i<p<ss.len() ==> #[trigger] ss[p] is Label); }
 }
 
-pub(crate) closed spec fn resolved_level(scopes:Seq<std::collections::HashMap<String,kernels::Label>>,
-    name:Seq<char>,out:Option<(usize,usize)>) -> bool {
+pub(crate) closed spec fn resolved_site(scopes:Seq<kernels::Labels>,name:Seq<char>,out:Option<(usize,usize,usize)>) -> bool {
     match out {
-        None => forall |i:int| 0<=i<scopes.len() ==> !has_label(#[trigger] scopes[i]@,name),
-        Some((scope,level)) => {
-            &&& scope<scopes.len()
-            &&& forall |i:int| scope<i<scopes.len() ==> !has_label(#[trigger] scopes[i]@,name)
-            &&& exists |key:String| #[trigger] scopes[scope as int]@.contains_key(key)
-                && key@==name && scopes[scope as int]@[key].level==level
+        None => forall |i:int| 0<=i<scopes.len() ==> !has_label(#[trigger] scopes[i].entries@,name),
+        Some((s,k,l)) => {
+            &&& s<scopes.len() && k<scopes[s as int].entries.len()
+            &&& scopes[s as int].entries@[k as int].0@==name && scopes[s as int].entries@[k as int].1.level==l
+            &&& forall |i:int| s<i<scopes.len() ==> !has_label(#[trigger] scopes[i].entries@,name)
         },
     }
 }
 
-pub(crate) closed spec fn recorded_name(a:Map<String,kernels::Label>,b:Map<String,kernels::Label>,name:Seq<char>,pc:usize) -> bool {
-    &&& has_label(a,name) && a.dom()==b.dom()
-    &&& forall |key:String| a.dom().contains(key) ==> {
-        let next=#[trigger] b[key];
-        if key@==name { next.level==a[key].level && next.pc==a[key].pc && next.jumps@==a[key].jumps@.push(pc) }
-        else { next==a[key] }
-    }
+pub(crate) closed spec fn marked_name(a:LabelEntries,b:LabelEntries,name:Seq<char>,pc:usize,i:int) -> bool {
+    0<=i<a.len() && a[i].0@==name
+        && b==a.update(i,(a[i].0,b[i].1))
+        && b[i].1.marked@==Some(pc) && b[i].1.pc==pc && b[i].1.declaration@==a[i].1.declaration@
+        && b[i].1.origins@==a[i].1.origins@ && b[i].1.jumps@==a[i].1.jumps@ && b[i].1.level==a[i].1.level
 }
 
-pub(crate) closed spec fn recorded_origin(a:Map<String,kernels::Label>,b:Map<String,kernels::Label>,o:SiteOrigin) -> bool {
-    forall |key:String| a.dom().contains(key) && key@==o.name ==>
-        (#[trigger] b[key]).origins@==a[key].origins@.push(o) && b[key].marked@==a[key].marked@
-        && b[key].declaration@==a[key].declaration@
+pub(crate) closed spec fn recorded_site(a:LabelEntries,b:LabelEntries,k:int,o:SiteOrigin) -> bool {
+    &&& 0<=k<a.len() && a[k].0@==o.name && a[k].1.level==o.level
+    &&& b==a.update(k,(a[k].0,b[k].1))
+    &&& b[k].1.level==a[k].1.level && b[k].1.pc==a[k].1.pc && b[k].1.marked@==a[k].1.marked@
+    &&& b[k].1.declaration@==a[k].1.declaration@
+    &&& b[k].1.jumps@==a[k].1.jumps@.push(o.pc) && b[k].1.origins@==a[k].1.origins@.push(o)
 }
 
-pub(crate) closed spec fn pending_scope(m:Map<String,kernels::Label>,owner:usize,end:int) -> bool {
-    &&& forall |key:String| m.dom().contains(key) ==> {
-        let l=#[trigger] m[key];
-        &&& l.origins@.len()==l.jumps.len() && l.declaration@==key@
-        &&& l.marked@.is_some() ==> l.marked@==Some(l.pc) && l.pc<=end
+pub(crate) closed spec fn pending_scope(a:LabelEntries,owner:usize,end:int) -> bool {
+    &&& unique_labels(a)
+    &&& forall |k:int| 0<=k<a.len() ==> {
+        let p=#[trigger] a[k];
+        &&& p.1.origins@.len()==p.1.jumps.len() && p.1.declaration@==p.0@
+        &&& p.1.marked@.is_some() ==> p.1.marked@==Some(p.1.pc) && p.1.pc<=end
     }
-    &&& forall |key:String,i:int| m.dom().contains(key) && 0<=i<m[key].jumps.len() ==> {
-        let l=m[key];
-        let o=#[trigger] m[key].origins@[i];
-        &&& o.pc==l.jumps@[i] && o.pc<end && o.name==key@ && o.scope==owner && owner<o.depth
-        &&& o.level==l.level<=o.top
+    &&& forall |k:int,i:int| 0<=k<a.len() && 0<=i<a[k].1.jumps.len() ==> {
+        let p=a[k];
+        let o=#[trigger] a[k].1.origins@[i];
+        &&& o.pc==p.1.jumps@[i] && o.pc<end && o.name==p.0@ && o.scope==owner && owner<o.depth
+        &&& o.level==p.1.level<=o.top
     }
-    &&& forall |p:String,q:String,pc:usize| m.dom().contains(p) && m.dom().contains(q) && p!=q
-        && #[trigger] m[p].jumps@.contains(pc) ==> !(#[trigger] m[q].jumps@.contains(pc))
+    &&& forall |p:int,q:int,pc:usize| 0<=p<a.len() && 0<=q<a.len() && p!=q
+        && #[trigger] a[p].1.jumps@.contains(pc) ==> !(#[trigger] a[q].1.jumps@.contains(pc))
 }
 
 #[verifier::spinoff_prover]
-pub(super) proof fn recorded_preserves_scope(a:Map<String,kernels::Label>,b:Map<String,kernels::Label>,o:SiteOrigin)
-    requires pending_scope(a,o.scope,o.pc as int), recorded_name(a,b,o.name,o.pc), recorded_origin(a,b,o),
-        o.scope<o.depth, o.level<=o.top,
-        forall |key:String| a.dom().contains(key) && key@==o.name ==> (#[trigger] a[key]).level==o.level,
-        forall |p:String,q:String| a.dom().contains(p) && a.dom().contains(q) && p@==o.name && q@==o.name ==> p==q,
+pub(super) proof fn recorded_preserves_scope(a:LabelEntries,b:LabelEntries,k:int,o:SiteOrigin)
+    requires pending_scope(a,o.scope,o.pc as int), recorded_site(a,b,k,o), o.scope<o.depth, o.level<=o.top,
     ensures pending_scope(b,o.scope,o.pc+1),
 {
-    assert forall |key:String,i:int| b.dom().contains(key) && 0<=i<b[key].jumps.len() implies ({
-        let l=b[key];
-        let z=#[trigger] b[key].origins@[i];
-        &&& z.pc==l.jumps@[i] && z.pc<o.pc+1 && z.name==key@ && z.scope==o.scope && z.scope<z.depth
-        &&& z.level==l.level<=z.top
+    assert forall |p:int,q:int| 0<=p<q<b.len() implies (#[trigger] b[p]).0@!=(#[trigger] b[q]).0@ by {
+        assert(b[p].0==a[p].0 && b[q].0==a[q].0);
+    }
+    assert forall |j:int,i:int| 0<=j<b.len() && 0<=i<b[j].1.jumps.len() implies ({
+        let p=b[j];
+        let z=#[trigger] b[j].1.origins@[i];
+        &&& z.pc==p.1.jumps@[i] && z.pc<o.pc+1 && z.name==p.0@ && z.scope==o.scope && z.scope<z.depth
+        &&& z.level==p.1.level<=z.top
     }) by {
-        if key@==o.name {
-            let old=a[key];
-            if i<old.jumps.len() {
-                assert(b[key].origins@[i]==old.origins@[i]);
-                assert(b[key].jumps@[i]==old.jumps@[i]);
-            } else { assert(i==old.jumps.len()); }
+        if j==k {
+            if i<a[k].1.jumps.len() {
+                assert(b[k].1.origins@[i]==a[k].1.origins@[i]);
+                assert(b[k].1.jumps@[i]==a[k].1.jumps@[i]);
+            } else { assert(i==a[k].1.jumps.len()); }
         }
     }
-    assert forall |p:String,q:String,pc:usize| b.dom().contains(p) && b.dom().contains(q) && p!=q
-        && #[trigger] b[p].jumps@.contains(pc) implies !(#[trigger] b[q].jumps@.contains(pc)) by {
-        if b[q].jumps@.contains(pc) {
+    assert forall |p:int,q:int,pc:usize| 0<=p<b.len() && 0<=q<b.len() && p!=q
+        && #[trigger] b[p].1.jumps@.contains(pc) implies !(#[trigger] b[q].1.jumps@.contains(pc)) by {
+        if b[q].1.jumps@.contains(pc) {
             if pc==o.pc {
-                if a[p].jumps@.contains(pc) {
-                    let j=choose |j:int| 0<=j<a[p].jumps.len() && a[p].jumps@[j]==pc;
-                    assert(a[p].origins@[j].pc==pc && a[p].origins@[j].pc<o.pc);
-                }
-                if a[q].jumps@.contains(pc) {
-                    let j=choose |j:int| 0<=j<a[q].jumps.len() && a[q].jumps@[j]==pc;
-                    assert(a[q].origins@[j].pc==pc && a[q].origins@[j].pc<o.pc);
-                }
-                assert(p@==o.name && q@==o.name);
-            } else { assert(a[p].jumps@.contains(pc) && a[q].jumps@.contains(pc)); }
+                let j=if p==k {q} else {p};
+                assert(a[j].1.jumps@.contains(pc));
+                let n=choose |i:int| 0<=i<a[j].1.jumps.len() && a[j].1.jumps@[i]==pc;
+                assert(a[j].1.origins@[n].pc==pc && a[j].1.origins@[n].pc<o.pc);
+            } else { assert(a[p].1.jumps@.contains(pc) && a[q].1.jumps@.contains(pc)); }
         }
     }
 }
@@ -262,24 +287,34 @@ pub(crate) closed spec fn scope_sites(pairs:Set<(String,kernels::Label)>,code:Se
             !q.1.jumps@.contains(k)
 }
 
-pub(super) proof fn finished_scope(m:Map<String,kernels::Label>,owner:usize,code:Seq<u32>,start:usize)
-    requires pending_scope(m,owner,code.len() as int),
-        forall |key:String| m.dom().contains(key) ==> (#[trigger] m[key]).marked@.is_some(),
-        forall |key:String,i:int| m.dom().contains(key) && 0<=i<m[key].jumps.len() ==> start<=#[trigger] m[key].jumps@[i],
-    ensures scope_sites(m.kv_pairs(),code,start),
+pub(super) proof fn finished_scope(a:LabelEntries,owner:usize,code:Seq<u32>,start:usize)
+    requires pending_scope(a,owner,code.len() as int),
+        forall |j:int| 0<=j<a.len() ==> (#[trigger] a[j]).1.marked@.is_some(),
+        forall |j:int,i:int| 0<=j<a.len() && 0<=i<a[j].1.jumps.len() ==> start<=#[trigger] a[j].1.jumps@[i],
+    ensures scope_sites(a.to_set(),code,start), a.no_duplicates(),
+        forall |j:int,i:int| 0<=j<a.len() && 0<=i<a[j].1.jumps.len() ==> start<=#[trigger] a[j].1.jumps@[i]<code.len(),
 {
-    assert forall |p:(String,kernels::Label)| #[trigger] m.kv_pairs().contains(p) implies m.dom().contains(p.0) && m[p.0]==p.1 by {};
-    assert forall |p:(String,kernels::Label),i:int| #[trigger] m.kv_pairs().contains(p) && 0<=i<p.1.jumps.len() implies ({
+    assert forall |p:(String,kernels::Label)| #[trigger] a.to_set().contains(p) implies
+        p.1.marked@==Some(p.1.pc) && p.1.origins@.len()==p.1.jumps.len() by {
+        let j=choose |j:int| 0<=j<a.len() && #[trigger] a[j]==p;
+        assert(a[j]==p);
+    }
+    assert forall |p:(String,kernels::Label),i:int| #[trigger] a.to_set().contains(p) && 0<=i<p.1.jumps.len() implies ({
         let pc=#[trigger] p.1.jumps@[i];
         let o=p.1.origins@[i];
         &&& start<=pc<code.len()
         &&& o.pc==pc && o.name==p.0@ && o.scope<o.depth && o.level==p.1.level<=o.top
-    }) by { assert(m[p.0].origins@[i]==p.1.origins@[i]); }
+    }) by { let j=choose |j:int| 0<=j<a.len() && #[trigger] a[j]==p; assert(a[j].1.origins@[i]==p.1.origins@[i]); }
     assert forall |p:(String,kernels::Label),q:(String,kernels::Label),pc:usize|
-        #[trigger] m.kv_pairs().contains(p) && #[trigger] m.kv_pairs().contains(q) && p!=q && #[trigger] p.1.jumps@.contains(pc)
+        #[trigger] a.to_set().contains(p) && #[trigger] a.to_set().contains(q) && p!=q && #[trigger] p.1.jumps@.contains(pc)
         implies !q.1.jumps@.contains(pc) by {
-        assert(p.0!=q.0);
-        assert(m[p.0].jumps@.contains(pc));
+        let j=choose |j:int| 0<=j<a.len() && #[trigger] a[j]==p;
+        let k=choose |k:int| 0<=k<a.len() && #[trigger] a[k]==q;
+        assert(j!=k && a[j].1.jumps@.contains(pc));
+    }
+    assert forall |j:int,i:int| 0<=j<a.len() && 0<=i<a[j].1.jumps.len()
+        implies start<=#[trigger] a[j].1.jumps@[i]<code.len() by {
+        assert(a[j].1.origins@[i].pc==a[j].1.jumps@[i]);
     }
 }
 
@@ -563,13 +598,13 @@ proof fn scoped_goto_words(a:Gen,b:Gen,pc:usize,label:(String,kernels::Label),
 // names. Only its own JMP and the immediately preceding CLOSE are read.
 #[verifier::spinoff_prover]
 proof fn source_goto_patched<R:crate::aliasing::Detach>(a:Gen,b:Gen,ast:Block,base:int,entry:Scope,repeat:bool,
-    at:int,to:int,fuel:nat,plan:Map<String,kernels::Label>,label:(String,kernels::Label),i:int,
+    at:int,to:int,fuel:nat,plan:LabelEntries,key:int,label:(String,kernels::Label),i:int,
     all:Set<(String,kernels::Label)>,raw:Seq<u32>,code:Seq<u32>,start:usize,x:Ctx,c:Snapshot,before:R,detached:R,held:Seq<int>) -> (d:Snapshot)
     requires label_plan(plan,ast@,repeat,base), label_index(ast@,label.0@)==Some(to),
         0<=at<ast.len(), ast@[at] is Goto, ast@[at]->Goto_0@==label.0@, fuel>0,
         all.contains(label), scope_sites(all,raw,start), patched_scope(raw,code,all), label.1.pc<code.len(),
         0<=i<label.1.jumps.len(), label.1.origins@[i].top==a.top,
-        label.1.level==plan[ast@[to]->Label_0].level, goto_words(a,b,label.1.level as int,label.1.jumps@[i] as int),
+        0<=key<plan.len(), plan[key].0@==label.0@, label.1.level==plan[key].1.level, goto_words(a,b,label.1.level as int,label.1.jumps@[i] as int),
         prefix(b.code,raw), forall |p:(String,kernels::Label),k:usize| #[trigger] all.contains(p) && #[trigger] p.1.jumps@.contains(k) ==>
             tag(raw[k as int])==56,
         c.3==a.code.len(), a.top<=x.l.regs.len()<=c.0.len(), leave_jump(label.1.level as int,store(a,x,c)).is_some(),
@@ -595,7 +630,7 @@ proof fn source_goto_patched<R:crate::aliasing::Detach>(a:Gen,b:Gen,ast:Block,ba
     let s=store(a,x,c);
     assert(label.1.jumps@.contains(pc));
     scoped_goto_words(a,b,pc,label,all,raw,code);
-    planned_target(plan,ast@,repeat,base,label.0@);
+    planned_target(plan,ast@,repeat,base,label.0@,key);
     super::statement::source_goto(ast,entry,base,repeat,at,a.scope,x,s,fuel,label.0@,to);
     super::statement::leave_jump_view(level,s);
     if level<a.top {
@@ -625,10 +660,10 @@ proof fn source_label_entry(a:Gen,ast:Block,entry:Scope,base:int,repeat:bool,i:i
 // Recording the goto under its resolved name supplies the patch site;
 // the label's own mark supplies the destination, not the CLOSE reply.
 proof fn recorded_goto_reaches(a:Gen,b:Gen,name:String,pc:usize,
-    before:Map<String,kernels::Label>,after:Map<String,kernels::Label>,label:kernels::Label,
+    before:LabelEntries,after:LabelEntries,k:int,origin:SiteOrigin,label:kernels::Label,
     original:Seq<u32>,code:Seq<u32>,x:Ctx,c:Snapshot) -> (d:Snapshot)
-    requires recorded_name(before,after,name@,pc), before.dom().contains(name),
-        label.level==after[name].level, label.jumps@==after[name].jumps@,
+    requires recorded_site(before,after,k,origin), origin.name==name@, origin.pc==pc,
+        label.level==after[k].1.level, label.jumps@==after[k].1.jumps@,
         goto_words(a,b,label.level as int,pc as int), prefix(b.code,original),
         patched_label(original,code,label.jumps@,label.pc as int),
         forall |i:int| 0<=i<label.jumps.len() ==> tag(#[trigger] original[label.jumps@[i] as int])==56,
@@ -640,9 +675,7 @@ proof fn recorded_goto_reaches(a:Gen,b:Gen,name:String,pc:usize,
         &&& d.3==if o is Raised {-1int} else {label.pc as int}
     }),
 {
-    reveal(recorded_name);
-    assert(after[name].jumps@==before[name].jumps@.push(pc));
-    assert(label.jumps@==before[name].jumps@.push(pc));
+    assert(label.jumps@==before[k].1.jumps@.push(pc));
     assert(label.jumps@[label.jumps.len()-1]==pc);
     assert(label.jumps@.last()==pc && label.jumps@.contains(pc));
     reached_goto_close(a,b,name@,label.level,pc as int,label.pc as int,label.jumps@,original,code,x,c)
@@ -652,12 +685,13 @@ proof fn recorded_goto_reaches(a:Gen,b:Gen,name:String,pc:usize,
 // establish the binding from the source indices to these two bytecode PCs.
 #[verifier::spinoff_prover]
 proof fn source_goto_edge(a:Gen,b:Gen,ast:Block,base:int,entry:Scope,repeat:bool,at:int,to:int,fuel:nat,
-    plan:Map<String,kernels::Label>,before:Map<String,kernels::Label>,after:Map<String,kernels::Label>,
+    plan:LabelEntries,key:int,before:LabelEntries,after:LabelEntries,k:int,origin:SiteOrigin,
     name:String,label:kernels::Label,pc:usize,raw:Seq<u32>,code:Seq<u32>,x:Ctx,c:Snapshot) -> (d:Snapshot)
     requires label_plan(plan,ast@,repeat,base), label_index(ast@,name@)==Some(to),
         0<=at<ast.len(), ast@[at] is Goto, ast@[at]->Goto_0@==name@, fuel>0,
-        before.dom().contains(name), recorded_name(before,after,name@,pc),
-        label.level==after[name].level==plan[ast@[to]->Label_0].level, label.jumps@==after[name].jumps@,
+        recorded_site(before,after,k,origin), origin.name==name@, origin.pc==pc,
+        0<=key<plan.len(), plan[key].0@==name@,
+        label.level==after[k].1.level==plan[key].1.level, label.jumps@==after[k].1.jumps@,
         goto_words(a,b,label.level as int,pc as int), prefix(b.code,raw),
         patched_label(raw,code,label.jumps@,label.pc as int), label.pc<code.len(),
         forall |i:int| 0<=i<label.jumps.len() ==> tag(#[trigger] raw[label.jumps@[i] as int])==56,
@@ -674,10 +708,10 @@ proof fn source_goto_edge(a:Gen,b:Gen,ast:Block,base:int,entry:Scope,repeat:bool
             else {Some((h,o,s))}
     }),
 {
-    planned_target(plan,ast@,repeat,base,name@);
+    planned_target(plan,ast@,repeat,base,name@,key);
     super::statement::source_goto(ast,entry,base,repeat,at,a.scope,x,store(a,x,c),fuel,name@,to);
     super::statement::leave_jump_view(label.level,store(a,x,c));
-    recorded_goto_reaches(a,b,name,pc,before,after,label,raw,code,x,c)
+    recorded_goto_reaches(a,b,name,pc,before,after,k,origin,label,raw,code,x,c)
 }
 
 closed spec fn resume_label(ss: Seq<Stmt>, at: int, g: Scope, x: Ctx, outcome: Outcome, s: Store) -> Step {

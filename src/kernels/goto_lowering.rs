@@ -23,6 +23,12 @@ pub(crate) struct Label {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
+pub(crate) struct Labels {
+    pub(crate) entries: Vec<(String, Label)>,
+    pub(crate) next_mark: usize,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 impl Label {
     #[inline]
     #[cfg_attr(verus_keep_ghost, verus_spec(
@@ -106,31 +112,38 @@ fn label_limit(body: &Block, repeat: bool) -> usize {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    ensures out.is_ok() ==> label_plan(out.unwrap()@,body@,repeat,top as int)
-        && forall |owner:usize| #[trigger] pending_scope(out.unwrap()@,owner,0),
+    ensures out.is_ok() ==> label_plan(out.unwrap().entries@,body@,repeat,top as int)
+        && out.unwrap().next_mark==0
+        && forall |owner:usize| #[trigger] pending_scope(out.unwrap().entries@,owner,0),
 ))]
-pub(crate) fn collect_labels(
-    body: &Block,
-    top: usize,
-    repeat: bool,
-) -> Result<std::collections::HashMap<String, Label>> {
+pub(crate) fn collect_labels(body: &Block, top: usize, repeat: bool) -> Result<Labels> {
+    let mut labels = Vec::new();
+    let mut names = std::collections::HashSet::<String>::new();
     #[cfg(verus_keep_ghost)]
-    proof! { broadcast use {group_hash_axioms, vstd::laws_eq::group_laws_eq}; }
-    let mut labels = std::collections::HashMap::new();
+    proof! { broadcast use group_hash_axioms; }
     let mut level = top;
     let limit = label_limit(body, repeat);
     let mut i = 0;
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant i<=body.len(), level==top+declared_slots(body@,i as nat),
-            limits_labels(body@,repeat,limit as int), hash_map_inv(&labels),
+            limits_labels(body@,repeat,limit as int),
             predeclared(labels@,body@,i as int,top as int,limit as int),
+            hash_set_inv(&names),
+            forall |j:int| 0<=j<labels.len() ==> names@.contains((#[trigger] labels@[j]).0),
         decreases body.len()-i,
     ))]
     while i < body.len() {
+        #[cfg(verus_keep_ghost)]
+        proof_decl! { let ghost before = labels@; let ghost known = names@; }
         let n = match &body[i] {
             Stmt::Local(names, _) | Stmt::CloseLocal(names, _, _) => names.len(),
             Stmt::LocalFunction(_, _) => 1,
             Stmt::Label(name) => {
+                if !names.insert(name.clone()) {
+                    return failure("duplicate label");
+                }
+                #[cfg(verus_keep_ghost)]
+                proof! { fresh_name(before,known,*name); }
                 let at = if i < limit { level } else { top };
                 let label = Label {
                     level: at,
@@ -143,13 +156,18 @@ pub(crate) fn collect_labels(
                     #[cfg(verus_keep_ghost)]
                     declaration: verus_exec_expr!(Ghost(name@)),
                 };
-                if labels.insert(name.clone(), label).is_some() {
-                    return failure("duplicate label");
-                }
+                labels.push((name.clone(), label));
                 0
             }
             _ => 0,
         };
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            advance_plan(before,labels@,body@,i as int,top as int,limit as int);
+            assert forall |j:int| 0<=j<labels.len() implies names@.contains((#[trigger] labels@[j]).0) by {
+                if j<before.len() { assert(labels@[j]==before[j]); }
+            }
+        }
         let Some(next) = level.checked_add(n) else {
             return failure("too many locals");
         };
@@ -158,159 +176,118 @@ pub(crate) fn collect_labels(
     }
     #[cfg(verus_keep_ghost)]
     proof! { planned(labels@,body@,repeat,top as int,limit as int); }
-    Ok(labels)
+    Ok(Labels {
+        entries: labels,
+        next_mark: 0,
+    })
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    requires forall |i:int| 0<=i<scopes.len() ==> hash_map_inv(#[trigger] &scopes@[i]),
-    ensures match out {
-        Some(i) => i<scopes.len() && has_label(scopes@[i as int]@,name@)
-            && forall |j:int| i<j<scopes.len() ==> !has_label(#[trigger] scopes@[j]@,name@),
-        None => forall |j:int| 0<=j<scopes.len() ==> !has_label(#[trigger] scopes@[j]@,name@),
-    },
+    requires start<=labels.len(),
+    ensures out.is_some()==has_label(labels@.skip(start as int),name@),
+        out.is_some() ==> start<=out.unwrap()<labels.len() && labels@[out.unwrap() as int].0@==name@,
 ))]
-pub(crate) fn label_scope(
-    scopes: &[std::collections::HashMap<String, Label>],
-    name: &str,
-) -> Option<usize> {
+fn find_label(labels: &[(String, Label)], start: usize, name: &str) -> Option<usize> {
+    let mut i = start;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant start<=i<=labels.len(), forall |j:int| start<=j<i ==> (#[trigger] labels@[j]).0@!=name@,
+        decreases labels.len()-i,
+    ))]
+    while i < labels.len() {
+        if labels[i].0.as_str() == name {
+            #[cfg(verus_keep_ghost)]
+            proof! { assert(labels@.skip(start as int)[(i-start) as int]==labels@[i as int]); }
+            return Some(i);
+        }
+        i += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! { assert forall |j:int| 0<=j<labels.len()-start implies
+        (#[trigger] labels@.skip(start as int)[j]).0@!=name@ by {
+        assert(labels@.skip(start as int)[j]==labels@[j+start]);
+    } }
+    None
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures resolved_site(scopes@,name@,out)))]
+pub(crate) fn goto_site(scopes: &[Labels], name: &str) -> Option<(usize, usize, usize)> {
     let mut n = scopes.len();
     #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant n<=scopes.len(),
-            forall |i:int| 0<=i<scopes.len() ==> hash_map_inv(#[trigger] &scopes@[i]),
-            forall |i:int| n<=i<scopes.len() ==> !has_label(#[trigger] scopes@[i]@,name@),
+        invariant n<=scopes.len(), forall |j:int| n<=j<scopes.len() ==> !has_label(#[trigger] scopes@[j].entries@,name@),
         decreases n,
     ))]
     while n != 0 {
-        let i = n - 1;
-        if scopes[i].contains_key(name) {
-            return Some(i);
+        let scope = n - 1;
+        #[cfg(verus_keep_ghost)]
+        proof! { assert(scopes@[scope as int].entries@.skip(0) =~= scopes@[scope as int].entries@); }
+        if let Some(index) = find_label(&scopes[scope].entries, 0, name) {
+            return Some((scope, index, scopes[scope].entries[index].1.level));
         }
-        n = i;
+        n = scope;
     }
     None
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    requires forall |i:int| 0<=i<scopes.len() ==> hash_map_inv(#[trigger] &scopes@[i]),
-    ensures resolved_level(scopes@,name@,out),
+    requires names_position(position@,name@,code.len() as int),
+        old(labels).next_mark<=old(labels).entries.len(),
+        forall |j:int| 0<=j<old(labels).entries.len() ==>
+            (#[trigger] old(labels).entries@[j]).1.declaration@==old(labels).entries@[j].0@,
+    ensures out.is_ok()==has_label(old(labels).entries@.skip(old(labels).next_mark as int),name@),
+        final(labels).entries.len()==old(labels).entries.len(),
+        out.is_ok() ==> marked_name(old(labels).entries@,final(labels).entries@,name@,code.len(),final(labels).next_mark as int-1),
+        out.is_ok() ==> *final(last_label_pc)==if code.len()>*old(last_label_pc) {code.len()} else {*old(last_label_pc)},
 ))]
-pub(crate) fn goto_level(
-    scopes: &[std::collections::HashMap<String, Label>],
+pub(crate) fn mark_named_label(
+    labels: &mut Labels,
     name: &str,
-) -> Option<(usize, usize)> {
-    #[cfg(verus_keep_ghost)]
-    proof! { broadcast use {group_hash_axioms, vstd::laws_eq::group_laws_eq}; }
-    let scope = label_scope(scopes, name)?;
-    let label = scopes[scope].get(name)?;
-    Some((scope, label.level))
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    requires hash_map_inv(old(labels)), origin@.name==name@, origin@.pc==pc,
-    ensures hash_map_inv(final(labels)), out.is_ok()==has_label(old(labels)@,name@),
-        out.is_ok() ==> recorded_name(old(labels)@,final(labels)@,name@,pc)
-            && recorded_origin(old(labels)@,final(labels)@,origin@),
-))]
-pub(crate) fn record_named_goto(
-    labels: &mut std::collections::HashMap<String, Label>,
-    name: String,
-    pc: usize,
-    #[cfg(verus_keep_ghost)] origin: Ghost<SiteOrigin>,
+    code: &[u32],
+    last_label_pc: &mut usize,
+    #[cfg(verus_keep_ghost)] position: Ghost<LabelPosition>,
 ) -> Result<()> {
-    #[cfg(verus_keep_ghost)]
-    proof! { broadcast use {group_hash_axioms, vstd::laws_eq::group_laws_eq}; }
-    #[cfg(verus_keep_ghost)]
-    proof_decl! { let ghost before=labels@; let ghost needle=name@; }
-    match labels.entry(name) {
-        std::collections::hash_map::Entry::Occupied(entry) => {
-            #[cfg(verus_keep_ghost)]
-            proof_decl! { let ghost key=entry.spec_key(); let ghost previous=entry.value(); let ghost mut new_value=previous; }
-            {
-                let label = entry.into_mut();
-                label.record(
-                    pc,
-                    #[cfg(verus_keep_ghost)]
-                    origin,
-                );
-                #[cfg(verus_keep_ghost)]
-                proof! { new_value=*label; }
-            }
-            #[cfg(verus_keep_ghost)]
-            proof! {
-                assert(key@==needle);
-                assert(before.dom().contains(key));
-                assert(previous==before[key]);
-                assert(new_value.level==previous.level && new_value.pc==previous.pc && new_value.jumps@==previous.jumps@.push(pc));
-                let after=labels@;
-                assert(after==before.insert(key,new_value));
-                assert(after.dom() =~= before.dom());
-                assert forall |k:String| before.dom().contains(k) implies {
-                    let updated=#[trigger] after[k];
-                    if k@==needle { updated.level==before[k].level && updated.pc==before[k].pc
-                        && updated.jumps@==before[k].jumps@.push(pc) }
-                    else { updated==before[k] }
-                } by {
-                    if k@==needle && key!=k { assert(!k.eq_spec(&key)); }
-                }
-                assert(recorded_name(before,after,needle,pc));
-                assert(recorded_origin(before,after,origin@)) by {
-                    assert forall |k:String| before.dom().contains(k) && k@==needle implies
-                        (#[trigger] after[k]).origins@==before[k].origins@.push(origin@)
-                        && after[k].marked@==before[k].marked@
-                        && after[k].declaration@==before[k].declaration@ by {
-                        if k!=key { assert(!k.eq_spec(&key)); }
-                    }
-                }
-            }
-            Ok(())
-        }
-        std::collections::hash_map::Entry::Vacant(_) => failure("missing label"),
-    }
+    // Declarations and marks follow source order within each scope.
+    let Some(index) = find_label(&labels.entries, labels.next_mark, name) else {
+        return failure("missing label");
+    };
+    labels.entries[index].1.mark(
+        code,
+        last_label_pc,
+        #[cfg(verus_keep_ghost)]
+        position,
+    );
+    labels.next_mark = index + 1;
+    Ok(())
 }
 
 #[inline]
-#[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    requires scope<old(scopes).len(), hash_map_inv(&old(scopes)@[scope as int]),
-        origin@.name==name@, origin@.pc==pc, origin@.scope==scope, origin@.depth==old(scopes).len(),
-        origin@.level<=origin@.top, resolved_level(old(scopes)@,name@,Some((scope,origin@.level))),
-        pending_scope(old(scopes)@[scope as int]@,scope,pc as int),
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    requires origin@.scope<old(scopes).len(), index<old(scopes)@[origin@.scope as int].entries.len(),
+        origin@.scope==scope, origin@.depth==old(scopes).len(), origin@.pc==pc,
+        old(scopes)@[scope as int].entries@[index as int].0@==origin@.name,
+        old(scopes)@[scope as int].entries@[index as int].1.level==origin@.level,
+        origin@.level<=origin@.top, pending_scope(old(scopes)@[scope as int].entries@,scope,pc as int),
     ensures final(scopes)@.len()==old(scopes)@.len(),
         forall |i:int| 0<=i<old(scopes).len() && i!=scope ==> #[trigger] final(scopes)@[i]==old(scopes)@[i],
-        out.is_ok() ==> recorded_origin(old(scopes)@[scope as int]@,final(scopes)@[scope as int]@,origin@)
-            && recorded_name(old(scopes)@[scope as int]@,final(scopes)@[scope as int]@,name@,pc)
-            && pending_scope(final(scopes)@[scope as int]@,scope,pc+1),
+        final(scopes)@[scope as int].next_mark==old(scopes)@[scope as int].next_mark,
+        recorded_site(old(scopes)@[scope as int].entries@,final(scopes)@[scope as int].entries@,index as int,origin@),
+        pending_scope(final(scopes)@[scope as int].entries@,scope,pc+1),
 ))]
 pub(crate) fn record_scoped_goto(
-    scopes: &mut [std::collections::HashMap<String, Label>],
+    scopes: &mut [Labels],
     scope: usize,
-    name: String,
+    index: usize,
     pc: usize,
     #[cfg(verus_keep_ghost)] origin: Ghost<SiteOrigin>,
-) -> Result<()> {
+) {
     #[cfg(verus_keep_ghost)]
-    proof_decl! { let ghost before=scopes@[scope as int]@; let ghost needle=name@; }
-    #[cfg(verus_keep_ghost)]
-    proof! {
-        broadcast use {group_hash_axioms, vstd::laws_eq::group_laws_eq};
-        reveal(resolved_level);
-        let key=choose |k:String| #[trigger] before.contains_key(k) && k@==needle && before[k].level==origin@.level;
-        assert forall |k:String| before.contains_key(k) && k@==needle implies (#[trigger] before[k]).level==origin@.level by {
-            if k!=key { assert(!k.eq_spec(&key)); }
-        }
-        assert forall |p:String,q:String| before.contains_key(p) && before.contains_key(q) && p@==needle && q@==needle implies p==q by {
-            if p!=q { assert(!p.eq_spec(&q)); }
-        }
-    }
-    record_named_goto(
-        &mut scopes[scope],
-        name,
+    proof_decl! { let ghost before=scopes@[scope as int].entries@; }
+    scopes[scope].entries[index].1.record(
         pc,
         #[cfg(verus_keep_ghost)]
         origin,
-    )?;
+    );
     #[cfg(verus_keep_ghost)]
-    proof! { recorded_preserves_scope(before,scopes@[scope as int]@,origin@); }
-    Ok(())
+    proof! { recorded_preserves_scope(before,scopes@[scope as int].entries@,index as int,origin@); }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
@@ -348,70 +325,45 @@ pub(crate) fn patch_label(
     Ok(())
 }
 
-// The map's iteration order is irrelevant: each JMP belongs to one label.
+// Each JMP belongs to one label, so patching in declaration order is safe.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    requires hash_map_inv(&labels), pending_scope(labels@,owner@,old(code).len() as int),
-        forall |key:String| labels@.dom().contains(key) ==> (#[trigger] labels@[key]).marked@.is_some(),
-        forall |key:String,i:int| labels@.dom().contains(key) && 0<=i<labels@[key].jumps.len() ==>
-            start<=#[trigger] labels@[key].jumps@[i],
-    ensures out.is_ok() ==> patched_scope(old(code)@,final(code)@,labels@.kv_pairs()),
+    requires pending_scope(labels@,owner@,old(code).len() as int),
+        forall |j:int| 0<=j<labels.len() ==> (#[trigger] labels@[j]).1.marked@.is_some(),
+        forall |j:int,i:int| 0<=j<labels.len() && 0<=i<labels@[j].1.jumps.len() ==>
+            start<=#[trigger] labels@[j].1.jumps@[i],
+    ensures out.is_ok() ==> patched_scope(old(code)@,final(code)@,labels@.to_set()),
 ))]
-#[cfg_attr(verus_keep_ghost, verifier::loop_isolation(false))]
 pub(crate) fn patch_labels(
-    labels: std::collections::HashMap<String, Label>,
+    labels: &[(String, Label)],
     code: &mut [u32],
     start: usize,
     #[cfg(verus_keep_ghost)] owner: Ghost<usize>,
 ) -> Result<()> {
     #[cfg(verus_keep_ghost)]
     proof! {
-        broadcast use group_hash_axioms;
         finished_scope(labels@,owner@,code@,start);
+        assert(labels@.take(0).to_set() =~= Set::empty());
+        assert(patched_scope(old(code)@,code@,labels@.take(0).to_set()));
     }
-    #[cfg(verus_keep_ghost)]
-    proof_decl! { let ghost pairs = labels@.kv_pairs(); }
-    let mut iter = labels.into_iter();
-    #[cfg(verus_keep_ghost)]
-    proof_decl! { let ghost order = iter.remaining(); let ghost mut n = 0nat; }
-    #[cfg(verus_keep_ghost)]
-    proof! {
-        assert(order.take(0).to_set() =~= Set::empty());
-        assert(patched_scope(old(code)@,code@,order.take(0).to_set()));
-    }
+    let mut n = 0;
     #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant n<=order.len(), order.no_duplicates(), order.to_set()==pairs,
-            iter.remaining()==order.skip(n as int), scope_sites(pairs,old(code)@,start),
-            patched_scope(old(code)@,code@,order.take(n as int).to_set()),
-        decreases order.len()-n,
+        invariant n<=labels.len(), labels@.no_duplicates(), scope_sites(labels@.to_set(),old(code)@,start),
+            forall |j:int,i:int| 0<=j<labels.len() && 0<=i<labels@[j].1.jumps.len() ==>
+                start<=#[trigger] labels@[j].1.jumps@[i]<code.len(),
+            patched_scope(old(code)@,code@,labels@.take(n as int).to_set()),
+        decreases labels.len()-n,
     ))]
-    loop {
+    while n < labels.len() {
         #[cfg(verus_keep_ghost)]
         proof_decl! { let ghost before=code@; }
-        let label = {
-            let Some((_key, label)) = iter.next() else {
-                #[cfg(verus_keep_ghost)]
-                proof! {
-                    assert(n==order.len());
-                    assert(order.take(n as int) =~= order);
-                    assert(patched_scope(old(code)@,code@,pairs));
-                }
-                return Ok(());
-            };
-            #[cfg(verus_keep_ghost)]
-            proof! {
-                assert(n<order.len());
-                assert((_key,label)==order[n as int]);
-                assert(pairs.contains(order[n as int]));
-            }
-            label
-        };
-        label.patch(code, start)?;
+        labels[n].1.patch(code, start)?;
         #[cfg(verus_keep_ghost)]
-        proof! {
-            patch_scope_next(old(code)@,before,code@,order,n,pairs,start);
-            n = n + 1;
-        }
+        proof! { patch_scope_next(old(code)@,before,code@,labels@,n as nat,labels@.to_set(),start); }
+        n += 1;
     }
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(labels@.take(n as int) =~= labels@); }
+    Ok(())
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]

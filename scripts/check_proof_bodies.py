@@ -4135,7 +4135,7 @@ impl Sweeping for Lua {
     if model == "fragments/registration" and name == "needs_close":
         compiler = (ROOT / "src/codegen.rs").read_text(encoding="utf8")
         levels = "self.labels.push(collect_labels(body, self.top, repeat)?);"
-        jump = """let (scope, level) = goto_level(&self.labels, name).ok_or("unresolved goto")?;
+        jump = """let (scope, index, level) = goto_site(&self.labels, name).ok_or("unresolved goto")?;
         let pc = self.reserve_goto(level)?;"""
         kernel = (ROOT / "src/kernels/goto_lowering.rs").read_text(encoding="utf8")
         close = """if level < self.top {
