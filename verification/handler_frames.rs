@@ -840,6 +840,7 @@ verus! {
 
 // BEGIN gc_exposed_atomic_entry
 // fn mark_live(&mut self, full: bool) {
+//     debug_assert!(self.collector.work.is_empty());
 //     self.trace_live(full, false)
 // }
 // END gc_exposed_atomic_entry
@@ -1110,13 +1111,10 @@ verus! {
 //         self.roots.slot(slot);
 //     }
 //     let charged = method.is_some();
-//     if charged {
-//         if super::native_call_full(self.native_depth, self.sync_dispatches) {
-//             return Err("C stack overflow".into());
-//         }
-//         self.native_depth += 1;
+//     if charged && super::native_call_full(self.native_depth, self.sync_dispatches) {
+//         return Err("C stack overflow".into());
 //     }
-//     stack.push(Activation::Pairs(PairsSlots(bindings, charged)));
+//     enter_pairs(stack, &mut self.native_depth, PairsSlots(bindings, charged));
 //     action = if let Some(method) = method {
 //         ByteExit::TailCall(method, vec![value])
 //     } else {
@@ -1143,6 +1141,7 @@ verus! {
 //     } else {
 //         STACK_OVERFLOW
 //     };
+//     self.native_depth += 1;
 //     self.debug_state.add_guards(1);
 //     let error = match handler {
 //         Some(handler) => self.with_overflow_stack(stack, |vm| {
@@ -1195,20 +1194,14 @@ verus! {
 // Some(
 //     Activation::Pairs(_) | Activation::Forward | Activation::Protected(_, _),
 // ) => {
-//     let _pairs = match stack.pop() {
+//     let _pairs = match leave_frame(stack, &mut self.native_depth, native_floor)
+//     {
 //         Some(Activation::Pairs(row)) => {
-//             repay_native(&mut self.native_depth, native_floor, row.1);
 //             values.resize(4, Value::Nil);
 //             Some(row)
 //         }
 //         Some(Activation::Protected(_, base)) => {
 //             self.debug_state.drop_guard();
-//             repay_boundary(
-//                 &mut self.native_depth,
-//                 native_floor,
-//                 stack.len(),
-//                 base,
-//             );
 //             values.insert(0, Value::Bool(true));
 //             if base.is_some() {
 //                 action = ByteExit::Return(values);
@@ -1243,7 +1236,7 @@ verus! {
 // END heap_hook_lua_return
 
 // BEGIN heap_hook_protected_recovery
-// let Some((index, base)) = protected_boundary(stack) else {
+// let Some((index, base)) = catching_boundary(stack, closing) else {
 //     return Err(message);
 // };
 // // xpcall inspects the failing frames before unwinding. A

@@ -329,7 +329,7 @@ fn compressed_nil_prefix_preserves_every_visible_value() {
     let holes = kani::any::<usize>();
     let stored = kani::any::<usize>();
     let used = kani::any::<usize>();
-    let (visible, keep) = super::split_holes(used, holes);
+    let (visible, keep) = crate::kernels::open_results::split_holes(used, holes);
     assert_eq!(visible + keep, used);
     assert_eq!(
         keep <= stored,

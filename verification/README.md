@@ -1097,11 +1097,19 @@ readable from its start and set top after it, or fill a fixed count with nil
 padding, and keep everything below the start. Materializing the spill does
 not change the stack.
 
+`select_open`, the `select('#', ...)` and GETVARG pick from the open results,
+returns what the pick from the whole logical list returns, also when it stops
+at the materialized tail. It assumes of `Lua::select_tail` that a pick which
+a suffix answers is the pick from the whole list.
+
 The registers are behind the `Cells` trait. Its five contracts are assumed of
 [src/cells.rs](../src/cells.rs): one value per index, and a write changes
-only that index. Who else holds a cell (an open upvalue, a parked root) is
-outside them. The unit does not cover `Spill::select`, the detachment of
-captured cells (next section but one) or the callers that compute the bounds.
+only that index. `distinct` says no two indices share a cell. Writes, new
+cells and truncation are assumed to keep it, and materialization, result
+stores and dead slot clearing are proved to keep it because they use nothing
+else. Who else holds a cell (an open upvalue, a parked root) is outside these
+contracts. The unit does not cover the detachment of captured cells (next
+section but one) or the callers that compute the bounds.
 
 ## Register cells and upvalues
 
@@ -3296,9 +3304,11 @@ gives back the same stack with its protected calls and handlers
 (`yield_and_resume`), and an error leaves them for the reset. A hook callback
 ends through `end_hook` in [hook_count.rs](../src/kernels/hook_count.rs), which
 lets hooks run again after a return or an error. The message handler of a
-synchronous protected call is swapped out and back in straight-line code that
-no theorem covers. The remaining events (enter, register, normal close, raise,
-self-close and drop) are inputs of the machine without a refinement.
+synchronous protected call is installed and put back through `exchange`, and
+`exchange_round_trip` shows the slot returns to its value whatever the call
+wrote to it. The remaining events (register, normal close, self-close and
+drop) are inputs of the machine without a refinement, and `any_sequence`
+below covers them on the frame stack only.
 Frames project to their registrations and native charge. The machine has
 no hook or handler state. `repay_native` never takes the native depth
 below its floor. The runtime restores the entry value by assignment. The
@@ -3306,27 +3316,43 @@ debt of nested frames is a separate model, see
 [Error recovery](protected-errors.md).
 
 The levels that frames hold move through
-[accounting.rs](../src/kernels/accounting.rs): a metamethod call charges its
-caller, the callee's return and a protected call's exit repay, and
-`repay_region` repays everything above a catching boundary. `balanced` says
-the depth is at least the level a run entered at and at most that level plus
-the charges its frames hold. The unit shows that a call and return restore
-the depth and the stack, that a returning or catching protected call keeps
-`balanced` for what remains, that a resume which charges only protected calls
-starts balanced, and that an empty stack is back at its floor. The upper
-bound is not an equality because a yield leaves stale charges on frames.
-`boundary_catches` truncates where the runtime pops one frame at a time
-through `unwind_step`. `depth_trace` runs any sequence of frame entry, metamethod call and return,
-protected call, its return and a caught error on one stack, keeping
-`balanced`, so the depth is the floor whenever no frame remains. It does not
-show that a catch returns to the depth the protected call started at, only the
-bound. It leaves out `pairs`, synchronous substitution, yields and close
-methods, and `boundary_catches` is the branch without `coroutine_resume`,
-which assigns the floor.
+[accounting.rs](../src/kernels/accounting.rs) and the transition kernels: a
+metamethod call charges its caller, the callee's return repays,
+`enter_pairs` and `enter_protected` push and charge, `leave_frame` pops and
+repays, `catching_boundary` picks the protected call that catches and
+`repay_region` repays everything above it.
 
-The push sites of protected and `pairs` calls, the `depth += 1` beside them
-and, for the runtime, `floor <= depth`, the substitution count and the
-absence of overflow that the kernels require are assumed.
+`any_sequence` runs any sequence of frame entry and exit, metamethod call and
+return, protected call, `pairs`, substitution, registration, normal close,
+error, close method return, yield and resume, self-close and reset from an
+empty thread, and resets it at the end. Steps that do not apply are skipped.
+`good` holds after every step:
+
+- Every frame that entered has left exactly once or is still on the stack.
+- Every registration is pending or has run, never both and never twice. A
+  step that runs closers takes them newest first, each newer than everything
+  still pending, also across an error or a yield inside a close method.
+- The depth is the floor plus exactly the levels frames took since the last
+  resume. A frame with an older charge has no such level at or below it, so
+  repaying it finds the floor.
+
+`boundary_returns` and `boundary_catches` keep the weaker two-sided bound
+across a protected call's return and catch, also at a host boundary.
+`any_sequence` covers only protected calls without a `base`.
+
+`raise` adds that once a catch has run its close methods the depth is the
+depth at which the protected call began. If the thread was resumed in
+between, and in every catch of a coroutine run, which recovers at the
+resumer's level as Lua does, the depth is the floor.
+
+The theorem is about the order of kernel calls written in the unit. Lua and
+substitution frame pushes and pops, the resume's stores, `finish_close`'s
+loop and the charge of a coroutine's close method are copies of straight-line
+runtime code. API close lists run in the order `vec::IntoIter::next_back`
+gives, a standard library property. A close method's own frames are more
+steps of the same sequence. A parked callee appended by `park_api` and frames
+rejoined from `unwound` are not steps. Also assumed are the absence of
+overflow and that `floor <= depth` when a run is entered.
 
 ### Progress
 
@@ -5249,14 +5275,33 @@ slices, allocation, stores, registration, the finalizer batch (offer, call,
 defer, drop) and mode switches. Over any run from a safe state, a sweep slice
 releases nothing that the program or a running batch can reach, and no
 registration is called twice. This is a model: `System` and each step
-predicate are stated in Verus, not executed. `collected_is_mark` derives the
-marks and the registration split of the mark step from what `collect`
-ensures. The rest of that step and the sweep, allocation, offer and call steps
-restate `sweep_list_*`, `age_marks`, `sweep_slice`, `take_slot`, `offer` and
-`run_batch` without a lemma that derives them. It assumes that no mark runs while the sweep list or
-a batch is nonempty (the `finalizers.busy` guards and the drain in
-`gc_step`, `collect_live` and `control_gc`), and that running code can root
-and link only what it can reach, what a batch hands it or what it allocated.
+predicate are stated in Verus, not executed. Lemmas derive the list effects of
+these steps from the `ensures` of the kernels the runtime calls:
+`collected_is_mark` from `collect`, `swept_is_sweep` from `sweep_slice`,
+`taken_is_allocation` from `take_slot`, `offered_is_offer` from `offer` and
+`batch_is_calls` from `run_batch`, which is one `Call` per finalizer begun
+and then a `Defer` or a `Drop`. What those kernels do not state (the heap, the
+arenas, the other lists, a slot of a grown arena) stays a premise, and the
+sweep list and ageing clauses of the mark step restate `sweep_list_*` and
+`age_marks`.
+
+The model assumes that no mark starts while the sweep list or a batch is
+nonempty. `mark_live`, `emergency_collection` and `collect_after_chunk`
+assert it in debug builds, which the Rust tests run, and
+`a_finalizer_batch_keeps_its_rest_while_a_finalizer_asks_for_collections`
+asks for collections from inside a batch. It is not a proof. The guest cannot
+reach `collect_after_chunk` from a finalizer: only `run`, `run_bytecode`,
+`require_as` and `run_command_script` call it, each needs `&mut Lua`, and a
+host function receives only its arguments. `T.doremote` runs a script in a
+separate state that is not running one.
+
+The remaining assumptions are claims about the whole VM: running code can
+root and link only what it can reach, what a running batch hands it or what it
+has allocated; it cannot take a pending batch off the deferred lane; every
+root, edge and registration names an allocated object; and no mark runs while
+a thread holds frames in `unwound`. An assertion of that last claim did not
+fire in the Rust tests, `c-host.sh`, `upstream.py`, `native_cases.py` or
+`full_suite.py`.
 The reordering in `host_gc_step` is a step that keeps the same entries.
 
 ## Refused allocations
@@ -5329,8 +5374,17 @@ whole list unless every entry is marked, `restore_registrations` stores
 it, `drop_dead_values` removes exactly the unmarked values of one table
 and `next_row` yields each stored entry once. The theorem also requires
 `lawful()`, the order laws of `Object`, and that every root, edge and
-registration is allocated. Nothing discharges these for `src/gc.rs`. Its
-derived equality is outside the proof. `Trace::scan` is not verified as a
+registration is allocated. The Kani harness `object_order_is_lawful` checks
+the order laws on the derived impls for every variant and index; the link to
+Verus's `obeys_cmp_spec` is by reading. Nothing discharges the contracts for
+`src/gc.rs`. Tests exercise them:
+`every_root_lane_keeps_its_object_until_dropped`,
+`every_script_root_source_keeps_its_object_until_dropped` and the two thread
+slot tests for lanes and edges, `release_frees_only_its_victim_and_pushes_the_slot`,
+`registrations_and_weak_rows_change_only_as_their_contracts_say` and
+`bounded_table_migrations_preserve_each_prefix`, which also checks that
+`stored_entries` yields each stored entry once. The derived equality is
+outside the proof. `Trace::scan` is not verified as a
 whole: the metatable edge, the wrapper lookup, the choice of a function's cell
 lists and the walk inside each part of a thread stay assumed. The frame, continuation and
 substitution traces list every field, so a new one stops the build.

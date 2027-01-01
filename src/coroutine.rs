@@ -7,13 +7,11 @@ use crate::kernels::accounting::{charge_call, repay_boundary, repay_call, repay_
 #[cfg(feature = "c-host")]
 use crate::kernels::host_threads::resume_count;
 pub(super) use crate::kernels::protected::forward_protected_overflow;
-use crate::kernels::protected::{
-    charged_depth, normal_close_depth, protected_boundary, repay_native, resume_closer,
-    suspend_closer,
-};
+use crate::kernels::protected::{charged_depth, normal_close_depth, resume_closer, suspend_closer};
 use crate::kernels::reachability::{ThreadPart, scan_thread};
 use crate::kernels::transitions::{
-    Failure, State, Unwound, begin_close, begin_resume, leave_boundary, protected_count, publish,
+    Failure, State, Unwound, begin_close, begin_resume, catching_boundary, enter_pairs,
+    enter_protected, exchange, leave_boundary, leave_frame, protected_count, publish,
     rejoin_unwound, unwind_step,
 };
 
@@ -971,13 +969,10 @@ impl Lua {
                         self.roots.slot(slot);
                     }
                     let charged = method.is_some();
-                    if charged {
-                        if super::native_call_full(self.native_depth, self.sync_dispatches) {
-                            return Err("C stack overflow".into());
-                        }
-                        self.native_depth += 1;
+                    if charged && super::native_call_full(self.native_depth, self.sync_dispatches) {
+                        return Err("C stack overflow".into());
                     }
-                    stack.push(Activation::Pairs(PairsSlots(bindings, charged)));
+                    enter_pairs(stack, &mut self.native_depth, PairsSlots(bindings, charged));
                     action = if let Some(method) = method {
                         ByteExit::TailCall(method, vec![value])
                     } else {
@@ -1033,7 +1028,6 @@ impl Lua {
                         action = ByteExit::Return(vec![Value::Bool(false), bytes(error)]);
                         continue;
                     }
-                    self.native_depth += 1;
                     if let Some(f) = &handler {
                         self.roots.value(f);
                     }
@@ -1046,6 +1040,7 @@ impl Lua {
                         } else {
                             STACK_OVERFLOW
                         };
+                        self.native_depth += 1;
                         self.debug_state.add_guards(1);
                         let error = match handler {
                             Some(handler) => self.with_overflow_stack(stack, |vm| {
@@ -1067,10 +1062,11 @@ impl Lua {
                         action = ByteExit::Return(values);
                         continue;
                     }
-                    stack.push(Activation::Protected(
+                    enter_protected(
+                        stack,
+                        &mut self.native_depth,
                         handler.map(ProtectedHandler::Value),
-                        None,
-                    ));
+                    );
                     self.debug_state.add_guards(1);
                     if let Some(error) = overflow {
                         // Recovery runs the installed handler. When the
@@ -1237,7 +1233,7 @@ impl Lua {
                                     }
                                     active
                                 });
-                                Some(std::mem::replace(&mut self.close_handler, active))
+                                Some(exchange(&mut self.close_handler, active))
                             })
                         } else {
                             None
@@ -1306,7 +1302,7 @@ impl Lua {
                                 *resumed_error =
                                     self.close_handler.as_ref().is_some_and(|h| h.transformed);
                             }
-                            self.close_handler = previous;
+                            exchange(&mut self.close_handler, previous);
                         }
                         if std::mem::take(&mut self.debug_state.native_yield) {
                             action = match self.park_api(stack, result?)? {
@@ -1408,20 +1404,14 @@ impl Lua {
                     Some(
                         Activation::Pairs(_) | Activation::Forward | Activation::Protected(_, _),
                     ) => {
-                        let _pairs = match stack.pop() {
+                        let _pairs = match leave_frame(stack, &mut self.native_depth, native_floor)
+                        {
                             Some(Activation::Pairs(row)) => {
-                                repay_native(&mut self.native_depth, native_floor, row.1);
                                 values.resize(4, Value::Nil);
                                 Some(row)
                             }
                             Some(Activation::Protected(_, base)) => {
                                 self.debug_state.drop_guard();
-                                repay_boundary(
-                                    &mut self.native_depth,
-                                    native_floor,
-                                    stack.len(),
-                                    base,
-                                );
                                 values.insert(0, Value::Bool(true));
                                 if base.is_some() {
                                     action = ByteExit::Return(values);
@@ -1571,10 +1561,8 @@ impl Lua {
                 Err(msg) => msg,
             };
             // Closing the running thread bypasses pcall recovery points.
-            if self.threads.closing_self() {
-                return Err(message);
-            }
-            let Some((index, base)) = protected_boundary(stack) else {
+            let closing = self.threads.closing_self();
+            let Some((index, base)) = catching_boundary(stack, closing) else {
                 return Err(message);
             };
             // xpcall inspects the failing frames before unwinding. A

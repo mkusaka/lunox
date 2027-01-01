@@ -1,6 +1,6 @@
 //! The boundary between a frame's register file and the transfer kernels.
 
-use crate::vm::{Slot, Value};
+use crate::vm::{Slot, Value, Values};
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -16,6 +16,12 @@ pub(crate) trait Cells {
     fn push(&mut self, value: Value);
     /// Drop cells from the end, or append nil cells.
     fn resize(&mut self, len: usize);
+}
+
+/// Picks from a suffix of an argument list of len values, or None when the
+/// pick needs the whole list.
+pub(crate) trait Selector {
+    fn select_tail(&self, index: &Value, len: usize, tail: &[Value]) -> Option<Values>;
 }
 
 /// Registers that can take a new cell. verification/aliasing.rs gives both

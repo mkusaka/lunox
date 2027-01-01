@@ -22,7 +22,6 @@ use crate::kernels::flow::{
     fetch_arithmetic, fetch_extra, jump_pc, native_tail_return, paired_jump,
 };
 use crate::kernels::live_close::rebind_closers;
-use crate::kernels::open_results::split_holes;
 #[cfg(kani)]
 use crate::kernels::open_results::{adopt_prefix, return_len};
 use crate::kernels::operands::{result_end, split_range};
@@ -219,21 +218,6 @@ pub(super) fn bind_arguments(
         return Vec::new();
     }
     args.collect()
-}
-
-impl Spill {
-    // Try the visible suffix first. A selection starting in the nil run
-    // needs all its holes, even when the result list consists solely of nil.
-    fn select(&mut self, vm: &Lua, index: &Value, len: usize, used: usize) -> Option<Values> {
-        let (_, keep) = split_holes(used, self.holes);
-        let tail = self.tail().get(..keep)?;
-        let values = vm.select_tail(index, len, tail);
-        if values.is_some() || self.holes == 0 {
-            return values;
-        }
-        self.expand();
-        vm.select_tail(index, len, self.tail().get(..used)?)
-    }
 }
 
 #[cfg(kani)]
@@ -780,7 +764,13 @@ impl Frame {
             return Ok(None);
         }
         let index = self.read(a + 1)?;
-        Ok(self.spill.select(vm, &index, end - a - 2, end - width))
+        Ok(stack::select_open(
+            &mut self.spill,
+            vm,
+            &index,
+            end - a - 2,
+            end - width,
+        ))
     }
 
     pub(crate) fn closers_empty(&self) -> bool {
@@ -1908,7 +1898,7 @@ assert(ok==false and line==origin and calls==2)
         assert_eq!(frame.range(1, 4097)?, args);
         args[4095] = Value::Int(1);
         let vm = Lua::new();
-        let selected = frame.spill.select(&vm, &Value::Int(-2), 4094, 4094);
+        let selected = stack::select_open(&mut frame.spill, &vm, &Value::Int(-2), 4094, 4094);
         assert_eq!(selected, Some(vec![Value::Nil, Value::Bool(false)]));
         frame.store_results(1, 0, &args)?;
         assert_eq!(frame.spill.holes, 4093);
