@@ -265,9 +265,16 @@ for probe in ("gc-closure-delta", "gc-shared-captures", "gc-string-delta", "gc-t
 
 
 def lunox_args(name):
+    if name == "script-base-file-errors":
+        return ("--allow-files",)
+    if name == "script-debug-coverage":
+        return ("--allow-files", "--temp-files")
     # File probes use the in-memory file API, without host filesystem writes.
     return ("--temp-files",) if name in {"script-base-coverage", "script-debug-options",
-                                        "script-table-sites", "script-deep-dofile-hook"} else ()
+                                        "script-table-sites", "script-deep-dofile-hook",
+                                        "script-io-coverage", "script-os-coverage",
+                                        "script-do-coverage", "script-package-coverage",
+                                        "script-vm-coverage"} else ()
 
 
 def run(binary, source, *args):
@@ -276,7 +283,7 @@ def run(binary, source, *args):
         input=source.encode(),
         env={**os.environ, "LC_ALL": "C", "TZ": "UTC", "LUA_INIT": "", "LUA_INIT_5_5": ""},
         capture_output=True,
-        timeout=5,
+        timeout=30 if "LLVM_PROFILE_FILE" in os.environ else 5,
         check=False,
     )
 

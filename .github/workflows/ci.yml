@@ -81,6 +81,10 @@ jobs:
       - if: ${{ !cancelled() }}
         run: python3 scripts/opcode_cases.py
       - if: ${{ !cancelled() }}
+        run: |
+          python3 scripts/edge_cases.py
+          python3 scripts/edge_cases.py --binary
+      - if: ${{ !cancelled() }}
         run: python3 scripts/properties.py
       - if: ${{ !cancelled() }}
         run: python3 scripts/upstream.py --individual math pm strings utf8 tpack literals bitwise sort vararg events gc gengc goto constructs nextvar locals attrib coroutine closure cstack calls verybig errors db files

@@ -21,6 +21,34 @@ use crate::vm::{Lua, Value, Values};
 #[cfg(not(verus_keep_ghost))]
 type Result<T> = std::result::Result<T, String>;
 
+// Keep each early exit in its arm: joining the results into a single
+// Result<Option<Step>> in the running loop costs an extra dispatch.
+macro_rules! dispatch_word {
+    ($vm:expr, $r:expr, $name:expr, $ins:expr, ($a:expr, $b:expr, $c:expr), $step:ident => $leave:expr) => {
+        match $name {
+            Opcode::Setlist => set_list($vm, $r, $ins)?,
+            Opcode::Call | Opcode::Tailcall => {
+                if let Some($step) = call($vm, $r, $name, $a, $b, $c)? {
+                    $leave
+                }
+            }
+            Opcode::Return => {
+                if let Some($step) = return_values($vm, $r, $a, $b)? {
+                    $leave
+                }
+            }
+            Opcode::Varargprep => vararg_prep($vm, $r)?,
+            Opcode::Vararg => vararg($vm, $r, $ins)?,
+            _ => {
+                if let Some($step) = execute($vm, $r, $name, $ins)? {
+                    $leave
+                }
+            }
+        }
+    };
+}
+pub(crate) use dispatch_word;
+
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     ensures completed(*old(r), *final(r), dest, value, out is Ok),
         out is Ok ==> kept(*old(r), *final(r)),

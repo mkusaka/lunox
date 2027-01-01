@@ -49,8 +49,9 @@ impl NativeCallbackSlots {
     ) -> Result<Value> {
         // luaL_callmeta crosses a non-yieldable native call boundary.
         let charged = vm.debug_state.locals.last().is_some();
-        if charged && super::native_call_full(vm.native_depth, vm.sync_dispatches) {
-            return Err("C stack overflow".into());
+        if charged && let Some(error) = super::native_call_full(vm.native_depth, vm.sync_dispatches)
+        {
+            return Err(error.into());
         }
         vm.native_depth += usize::from(charged);
         let outcome = self.call(vm, method, vec![value], None, args);
@@ -173,6 +174,8 @@ pub(crate) fn numeric_primitive(op: &str, a: &Value, b: &Value) -> bool {
     }
 }
 
+pub(super) const INDEX_ERROR_PREFIX: &str = "attempt to index a ";
+
 fn index_error(v: &Value) -> String {
     let kind = match v {
         Value::Nil => "nil",
@@ -184,7 +187,7 @@ fn index_error(v: &Value) -> String {
         Value::Table(_) => "table",
         Value::Userdata(_) | Value::UpvalueId(_) => "userdata",
     };
-    format!("attempt to index a {kind} value")
+    format!("{INDEX_ERROR_PREFIX}{kind} value")
 }
 
 pub(super) const STRING_PRIMITIVE: usize = 3;

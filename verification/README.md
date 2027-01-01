@@ -1128,6 +1128,155 @@ The differential and bytecode suites exercise the case with source and
 chunks from both compilers. The dispatch proof assumes the outcome of
 this runtime callability check.
 
+### Register simulation closing matrix
+
+The rows are in [wire order](../src/opcode.rs). A blank is an open proof
+obligation; `—` means the column does not apply. The step column does not
+count decoder coverage or the isolated `execute`/`step_post` family of
+contracts. The failure column includes local errors (e.g. a rejected
+close registration) even where there is no metamethod. Decoder, bounds
+and validation assumptions are common; a `—` in the last column means
+no additional VM answer is used by the opcode, not that the concrete
+frame or the surrounding loop is proved.
+
+Existing partial evidence in [dispatch.rs](dispatch.rs):
+
+- The old `trace` only preserved a frame invariant on success: setting
+  `pc = 1` instead of advancing it verified (203/0). `register_step`
+  now fetches at the current PC and runs the same `dispatch_word` as
+  the runtime, relating the result to the fetched instruction. The same
+  mutation in the shared fetch fails (205/1). `dispatch_word` expands the
+  same match in the loop and the proof; bypassing its VARARGPREP arm
+  fails (206/1). The earlier inline-function form increased Callgrind
+  `step_frame_inner` instructions; expansion with a separate exit in
+  each arm restores the exact count in all five source benchmark cases.
+  The proof uses decoded code and the Frame/VM models. MMBIN, MMBINI,
+  MMBINK and EXTRAARG still need their suffix reads tied to that code,
+  rather than an independent arm.
+- NEWTABLE, TFORCALL and TFORLOOP now state failed suffix consumption,
+  allocation failure, iterator rejection and missing operands, and
+  success for a valid iterator loop target. Removing allocation,
+  ignoring iterator rejection, or dropping the TFORLOOP branch fails
+  the opcode postcondition (206/1 each).
+- `call_then_resume` starts at an already selected `Operation::Call` and
+  uses `deliver_lua_return` (`return_to` then `accept_return`). Skipping
+  delivery fails its postcondition (202/1). It does not compose the
+  originating opcode with the call or raise. In the table, **R** names
+  `register_call_and_return`: it runs `register_step` (including `call`
+  for CALL/TAILCALL) then applies the runtime return route and consumer
+  to the exact parked frame, including `Results`. Skipping the consumer
+  and reporting success fails (206/1). R assumes successful admission
+  and a reply vector from the selected callee; it does not deliver after
+  a local step error, a hook yield, or a tail exit. Tail transfer and
+  deferred CONCAT/close calls still need separate composition.
+- `read_post`, `write_post`, `unary_post`, `compare_post`, `math_post`
+  and `concat_post` constrain ordered requests, parked destinations and
+  local failures given VM answers. `retry_arithmetic` checks composition
+  with the helper answer, not how that answer was selected.
+- `close_call` describes Discard and the request for one selected
+  closer; `return_post` covers preparation, not closer resolution and
+  return/error delivery. The ERRNNIL arm of `step_post` constrains the
+  local error but not its raise.
+
+| Tag | Register step | Call → `return_to` → `accept_return` | Primitive fallback / raised error | Extra contracts and VM answers |
+| --- | --- | --- | --- | --- |
+| 0 MOVE | `register_step` | — | — | — |
+| 1 LOADI | `register_step` | — | — | — |
+| 2 LOADF | `register_step` | — | — | integer-to-float representation |
+| 3 LOADK | `register_step` | — | — | constant materialization |
+| 4 LOADKX | `register_step` | — | — | constant materialization |
+| 5 LOADFALSE | `register_step` | — | — | — |
+| 6 LFALSESKIP | `register_step` | — | — | — |
+| 7 LOADTRUE | `register_step` | — | — | — |
+| 8 LOADNIL | `register_step` | — | — | — |
+| 9 GETUPVAL | `register_step` | — | — | Cells, upvalue read |
+| 10 SETUPVAL | `register_step` | — | — | Cells, upvalue write/alias |
+| 11 GETTABUP | `register_step` | R | | Cells, upvalue read, constant lookup, blame |
+| 12 GETTABLE | `register_step` | R | | key lookup, blame |
+| 13 GETI | `register_step` | R | | integer key lookup, blame |
+| 14 GETFIELD | `register_step` | R | | constant lookup, blame |
+| 15 SETTABUP | `register_step` | R | | Cells, upvalue read, assignment, blame |
+| 16 SETTABLE | `register_step` | R | | assignment, blame |
+| 17 SETI | `register_step` | R | | assignment, blame |
+| 18 SETFIELD | `register_step` | R | | assignment, blame |
+| 19 NEWTABLE | `register_step` | — | | allocation |
+| 20 SELF | `register_step` | R | | constant lookup, blame |
+| 21 ADDI | `register_step` | R | | arithmetic answers (below) |
+| 22 ADDK | `register_step` | R | | arithmetic answers |
+| 23 SUBK | `register_step` | R | | arithmetic answers |
+| 24 MULK | `register_step` | R | | arithmetic answers |
+| 25 MODK | `register_step` | R | | arithmetic answers |
+| 26 POWK | `register_step` | R | | arithmetic answers |
+| 27 DIVK | `register_step` | R | | arithmetic answers |
+| 28 IDIVK | `register_step` | R | | arithmetic answers |
+| 29 BANDK | `register_step` | R | | arithmetic answers |
+| 30 BORK | `register_step` | R | | arithmetic answers |
+| 31 BXORK | `register_step` | R | | arithmetic answers |
+| 32 SHLI | `register_step` | R | | arithmetic answers |
+| 33 SHRI | `register_step` | R | | arithmetic answers |
+| 34 ADD | `register_step` | R | | arithmetic answers |
+| 35 SUB | `register_step` | R | | arithmetic answers |
+| 36 MUL | `register_step` | R | | arithmetic answers |
+| 37 MOD | `register_step` | R | | arithmetic answers |
+| 38 POW | `register_step` | R | | arithmetic answers |
+| 39 DIV | `register_step` | R | | arithmetic answers |
+| 40 IDIV | `register_step` | R | | arithmetic answers |
+| 41 BAND | `register_step` | R | | arithmetic answers |
+| 42 BOR | `register_step` | R | | arithmetic answers |
+| 43 BXOR | `register_step` | R | | arithmetic answers |
+| 44 SHL | `register_step` | R | | arithmetic answers |
+| 45 SHR | `register_step` | R | | arithmetic answers |
+| 46 MMBIN | | | | arithmetic answers; register helper |
+| 47 MMBINI | | | | arithmetic answers; immediate helper |
+| 48 MMBINK | | | | arithmetic answers; constant helper |
+| 49 UNM | `register_step` | R | | unary answer, blame |
+| 50 BNOT | `register_step` | R | | unary answer, blame |
+| 51 NOT | `register_step` | — | — | unary answer currently modeled |
+| 52 LEN | `register_step` | R | | unary answer, blame |
+| 53 CONCAT | `register_step` (open window) | | | primitive run, pair answer, text charge, blame |
+| 54 CLOSE | `register_step` (start close) | | | Cells, ScopeSlot, Closing, closer answers |
+| 55 TBC | `register_step` | — | | ScopeSlot, close registration answer |
+| 56 JMP | `register_step` | — | — | — |
+| 57 EQ | `register_step` | R | | binary comparison answer |
+| 58 LT | `register_step` | R | | binary comparison answer |
+| 59 LE | `register_step` | R | | binary comparison answer |
+| 60 EQK | `register_step` | — | — | binary comparison answer currently modeled |
+| 61 EQI | `register_step` | — | — | binary comparison answer currently modeled |
+| 62 LTI | `register_step` | R | | binary comparison answer |
+| 63 LEI | `register_step` | R | | binary comparison answer |
+| 64 GTI | `register_step` | R | | binary comparison answer |
+| 65 GEI | `register_step` | R | | binary comparison answer |
+| 66 TEST | `register_step` | — | — | — |
+| 67 TESTSET | `register_step` | — | — | — |
+| 68 CALL | `register_step` | R | | Cells, callable/admission answers, select, blame |
+| 69 TAILCALL | `register_step` | R (retained caller only) | | Cells, callable/admission answers, select, caller retention, blame |
+| 70 RETURN | `register_step` (prepare return) | | | Cells, ScopeSlot, Closing, closer answers |
+| 71 RETURN0 | `register_step` | — | — | caller delivery is outside the returning step |
+| 72 RETURN1 | `register_step` | — | — | caller delivery is outside the returning step |
+| 73 FORLOOP | `register_step` | — | | numeric loop advance |
+| 74 FORPREP | `register_step` | — | | numeric loop preparation, acceleration, blame |
+| 75 TFORPREP | `register_step` | — | | ScopeSlot, iterator close registration |
+| 76 TFORCALL | `register_step` | R | | Cells, iterator callability/admission |
+| 77 TFORLOOP | `register_step` | — | — | — |
+| 78 SETLIST | `register_step` | — | | Cells, list target/reserve/element writes |
+| 79 CLOSURE | `register_step` | — | | Cells, closure capture/allocation |
+| 80 VARARG | `register_step` | — | | Cells, variadic table expansion, blame |
+| 81 GETVARG | `register_step` | — | | hidden argument lookup |
+| 82 ERRNNIL | `register_step` | — | | global diagnostic |
+| 83 VARARGPREP | `register_step` | — | | Cells, hook varargs, table packing |
+| 84 EXTRAARG | | — | — | allocation/list answers belong to the consuming tag |
+
+Arithmetic answers: `primitive_math`, float integrality, metatable
+presence, hook yield/error and intervening register edits, binary or
+helper selection, and arithmetic blame. All tags assume validated code
+and frame entry, concrete Cells/ScopeSlot/Closing contracts where used,
+and hooks and GC between steps. Calling rows also depend on publication
+of the caller site, the selected VM/callee's effects, and the answer
+(return, yield or error) that the call driver supplies. Concrete error
+object construction, message formatting and hook delivery are not
+proved by the dispatch model. Assumed VM answers do not justify copying
+runtime control flow into a proof model.
+
 ## Register transfer kernel
 
 Run `verus --crate-type lib verification/stack.rs`. The unit verifies
@@ -3497,7 +3646,12 @@ The levels that frames hold move through
 metamethod call charges its caller, the callee's return repays,
 `enter_pairs` and `enter_protected` push and charge, `leave_frame` pops and
 repays, `catching_boundary` picks the protected call that catches and
-`repay_region` repays everything above it.
+`repay_region` repays everything above it. `return_to` classifies a result
+by its receiving frame's kind. `after_return` composes that decision with
+normal leave, repayment and error recovery in the transition projection;
+`deliver_lua_return` composes the Lua route with `accept_return` in the
+register projection. API continuation and substitution effects are not
+proved by the routing theorem.
 
 `any_sequence` runs any sequence of frame entry and exit, metamethod call and
 return, protected call, `pairs`, substitution, registration, normal close,
@@ -3515,19 +3669,29 @@ empty thread, and resets it at the end. Steps that do not apply are skipped.
 
 `boundary_returns` and `boundary_catches` keep the weaker two-sided bound
 across a protected call's return and catch, also at a host boundary.
-`any_sequence` covers only protected calls without a `base`.
+`any_sequence` can start with either a host protection or an open host call.
 
 `raise` adds that once a catch has run its close methods the depth is the
 depth at which the protected call began. If the thread was resumed in
 between, and in every catch of a coroutine run, which recovers at the
 resumer's level as Lua does, the depth is the floor.
 
+`heap_sequence` uses the runtime's admission, counter, child push/pop and
+thread-state kernels. For every finite projected schedule (drained at the
+end), it checks that a listed thread stays Active and is not listed twice,
+each successful entry leaves once in LIFO order, and each leave restores
+its caller, native depth, pending dispatches, close floor and yield depth. It carries
+`any_sequence`'s frame/registration result for the supplied frame trace of
+each started invocation. The scheduler projection does not derive those
+traces or the thread table from `run_thread`, nor model hooks or GC roots.
+The finite drain is not a termination proof for a running guest.
+
 The theorem is about the order of kernel calls written in the unit. Lua and
-substitution frame pushes and pops, the resume's stores, `finish_close`'s
-loop and the charge of a coroutine's close method are copies of straight-line
-runtime code. A close method's own frames are more
-steps of the same sequence. The sequence assumes absence of overflow and
-`floor <= depth` when a run is entered.
+substitution frame pushes and pops, `finish_close`'s loop and the charge of
+a coroutine's close method are copies of straight-line
+runtime code. A close method's own frames are more steps of the same
+sequence. Machine-counter arithmetic must fit; the floor bound follows
+from entry and accounting in the projection, not from a concrete VM refinement.
 
 `parked_api_resume` and `rejoined_failure_reset` compose the production stack
 kernels separately from that state machine. The first uses the direct-yield
@@ -3551,14 +3715,29 @@ most recent caller's count first and then the original count. The stores
 project the assignment in `leave_resume`. Guard updates during a dispatch
 are outside this composition.
 
+`scoped` exchanges the synchronous handler (and, for heap library calls,
+its close floor) or the running hook's busy/yieldable flags and puts the saved
+values back before delivering any callback result. Its theorem holds even if
+the callback overwrites the slot. `scoped_then_leave` composes the exchange
+with `rebase_pairs`, which restores the native depth and clears parked
+iterator charges. The runtime swap adapters use `exchange`; their mapping
+onto the trait's slot and all other callback effects are tested, not proved
+for the concrete VM. `end_hook` independently clears a failed callback's
+pending hook yield.
+
 ### Register steps and close lists
 
 `run_stack` asks [follow](../src/kernels/transitions.rs) what comes after a
 register step: suspend, raise, enter the callee, or let the frame leave. A
-metamethod or iterator call takes its level there, or reports that none is
-left and takes nothing. `follow_step` runs that function and then the moves
-of the arm it chose. The moves, and the dispatch on the frame below once a
-value returns, are still the unit's description of `run_stack`.
+metamethod or iterator call takes its level there only from a clear charge
+flag, or rejects without changing the counters. `accept_then_follow` derives
+the clear flag after a successful return in the frame projection. Fresh
+synchronous entries use `enter_run`, which proves the floor bound for a
+fitting charge, and resume starts at the level assigned by `enter_resume_level`.
+Debug assertions check the bound on concrete reentry. `follow_step` runs
+the decision kernel and then the moves
+of the arm it chose. The chosen route on both sides is shared; the effects
+in `follow_step` and `after_return` are the unit's projection of `run_stack`.
 
 [closing.rs](closing.rs) covers the loop of `vm.unwind`, which runs
 [close_each](../src/kernels/closing.rs) over its list. Each listed target is
@@ -4517,10 +4696,11 @@ exactly representable. Larger magnitudes still round to at least 2^53
 without changing sign and therefore cannot cross or tie that fraction.
 
 The [native call guard](handler_frames.rs) proves the admission test for
-every pair of machine-sized counters. It rejects precisely when the
-mathematical sum of native depth, pending dispatches and one new call
-is at least 200. Short-circuit subtraction avoids overflowing the sum.
-The executable guard is shared. The source checker pins its uses in the
+every pair of machine-sized counters. For the mathematical sum of native
+depth, pending dispatches and one new call, it returns `C stack overflow`
+at 200, `error in error handling` at 220 or higher, and admits the call
+otherwise. Saturating addition preserves this classification. The
+executable guard is shared. The source checker pins its uses in the
 interpreter, register dispatcher and native conversions. Which calls
 must be charged is a separate refinement obligation.
 

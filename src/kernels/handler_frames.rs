@@ -4,14 +4,27 @@ use super::*;
 #[cfg(not(verus_keep_ghost))]
 use crate::vm::NATIVE_LIMIT;
 
-// Keep the admission check total even if an outer error handler has
-// already exhausted the ordinary native budget.
+// luaE_checkcstack rejects entry at the ordinary limit and at the
+// end of the error-handler reserve, but admits calls between them.
 #[inline]
-#[cfg_attr(verus_keep_ghost, verus_spec(full =>
-    ensures full == (depth as int + pending as int + 1 >= 200),
+#[cfg_attr(verus_keep_ghost, verus_spec(error =>
+    ensures error == native_call_error_at(depth as int + pending as int + 1),
 ))]
-pub(crate) fn native_call_full(depth: usize, pending: usize) -> bool {
-    depth >= NATIVE_LIMIT - 1 || pending >= NATIVE_LIMIT - 1 - depth
+pub(crate) fn native_call_full(depth: usize, pending: usize) -> Option<&'static str> {
+    match depth.saturating_add(pending).saturating_add(1) {
+        NATIVE_LIMIT => Some("C stack overflow"),
+        level if level >= NATIVE_LIMIT / 10 * 11 => Some("error in error handling"),
+        _ => None,
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+    pub(crate) open spec fn native_call_error_at(level: int) -> Option<&'static str> {
+        if level == 200 { Some("C stack overflow") }
+        else if level >= 220 { Some("error in error handling") }
+        else { None }
+    }
 }
 
 // Admit one direct library runner. Nested synchronous callbacks need

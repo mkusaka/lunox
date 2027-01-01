@@ -96,7 +96,7 @@ spec fn owner(m:&Metatables, v:Value) -> Option<usize> {
         Value::Table(t) => if t<m.objects.len() { m.objects@[t as int] } else { None },
         Value::Nil => m.nil,
         Value::Bool(_) => m.boolean,
-        Value::Int(_) | Value::FloatImmediate(_) => m.number,
+        Value::Int(_) | Value::FloatImmediate(_) | Value::FloatBits(_) => m.number,
         Value::Text(_,_) => m.string,
         Value::Opaque(_) | Value::Closure(_,_) => m.function,
     }
@@ -117,7 +117,7 @@ fn method(m:&Metatables, log:&Vec<Entry>, v:Value, key:Value) -> (out:Value)
         Value::Nil => m.nil,
         Value::Bool(_) => m.boolean,
         Value::Text(_,_) => m.string,
-        Value::Int(_) | Value::FloatImmediate(_) => m.number,
+        Value::Int(_) | Value::FloatImmediate(_) | Value::FloatBits(_) => m.number,
         Value::Opaque(_) | Value::Closure(_,_) => m.function,
     };
     match mt {

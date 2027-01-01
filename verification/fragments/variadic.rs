@@ -85,6 +85,18 @@ pub(super) proof fn indexed_value(l:&Layout, cells:Seq<Value>, log:Seq<Entry>, w
 {
 }
 
+pub(super) proof fn retargets_index(l:&Layout,cells:Seq<Value>,log:Seq<Entry>,w:u32,v:u32)
+    requires tag(w)==81, tag(v)==81, c_of(v)==c_of(w), a_of(w)<cells.len(),
+    ensures writes(l,cells,log,v)==cells.update(a_of(v),writes(l,cells,log,w)[a_of(w)]),
+{
+}
+
+pub(super) proof fn prep_keeps_cells(l:&Layout,cells:Seq<Value>,log:Seq<Entry>,w:u32)
+    requires tag(w)==83,
+    ensures writes(l,cells,log,w)==cells,
+{
+}
+
 fn read(l:&Layout,key:Value) -> (out:Value)
     requires l.args.len() <= i64::MAX,
     ensures out == indexed(l,key),

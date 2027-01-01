@@ -1,0 +1,175 @@
+//! One label's patched sites, and goto's scope-exit instruction order.
+use super::*;
+use vstd::std_specs::hash::{group_hash_axioms,hash_map_inv};
+
+#[path = "../../src/kernels/goto_lowering.rs"]
+mod kernels;
+
+verus! {
+
+pub(crate) open spec fn last_statement(ss:Seq<Stmt>,i:int) -> bool {
+    &&& 0<=i<=ss.len()
+    &&& i>0 ==> i<ss.len() && !(ss[i] is Label)
+    &&& forall |j:int| i<j<ss.len() ==> #[trigger] ss[j] is Label
+}
+
+pub(crate) open spec fn limits_labels(ss:Seq<Stmt>,repeat:bool,limit:int) -> bool {
+    if repeat { limit==ss.len() } else { last_statement(ss,limit) }
+}
+
+pub(crate) closed spec fn declared_slots(ss:Seq<Stmt>,n:nat) -> nat
+    decreases n,
+{
+    if n==0 {0} else {
+        declared_slots(ss,(n-1) as nat)+match ss[n-1] {
+            Stmt::Local(names,_) | Stmt::CloseLocal(names,_,_) => names.len() as nat,
+            Stmt::LocalFunction(..) => 1nat,
+            _ => 0nat,
+        }
+    }
+}
+
+pub(crate) open spec fn predeclared(m:Map<String,kernels::Label>,ss:Seq<Stmt>,i:int,top:int,limit:int) -> bool {
+    &&& forall |j:int| 0<=j<i && #[trigger] ss[j] is Label ==> ({
+        let name=ss[j]->Label_0;
+        m.dom().contains(name) && m[name].level==top+if j<limit {declared_slots(ss,j as nat) as int} else {0}
+            && m[name].pc==0 && m[name].jumps@==Seq::<usize>::empty()
+    })
+    &&& forall |name:String| #[trigger] m.dom().contains(name) ==>
+        exists |j:int| 0<=j<i && #[trigger] ss[j] is Label && ss[j]->Label_0==name
+}
+
+pub(crate) closed spec fn label_plan(m:Map<String,kernels::Label>,ss:Seq<Stmt>,repeat:bool,top:int) -> bool {
+    exists |limit:int| limits_labels(ss,repeat,limit) && #[trigger] predeclared(m,ss,ss.len() as int,top,limit)
+}
+
+pub(super) proof fn planned(m:Map<String,kernels::Label>,ss:Seq<Stmt>,repeat:bool,top:int,limit:int)
+    requires limits_labels(ss,repeat,limit), predeclared(m,ss,ss.len() as int,top,limit),
+    ensures label_plan(m,ss,repeat,top),
+{
+    assert(exists |i:int| limits_labels(ss,repeat,i) && #[trigger] predeclared(m,ss,ss.len() as int,top,i));
+}
+
+pub(crate) open spec fn has_label(m:Map<String,kernels::Label>,name:Seq<char>) -> bool {
+    exists |s:String| #[trigger] m.dom().contains(s) && s@==name
+}
+
+pub(crate) closed spec fn patched_label(a:Seq<u32>,b:Seq<u32>,jumps:Seq<usize>,target:int) -> bool {
+    &&& a.len()==b.len()<=usize::MAX
+    &&& forall |p:int| 0<=p<a.len() ==> {
+        let w=#[trigger] b[p];
+        if jumps.contains(p as usize) { tag(w)==56 && p+1+delta(w)==target }
+        else { w==a[p] }
+    }
+}
+
+pub(super) proof fn patch_next(a:Seq<u32>,mid:Seq<u32>,b:Seq<u32>,jumps:Seq<usize>,i:int,target:int)
+    requires 0<=i<jumps.len(), jumps[i]<a.len()==b.len(), patched_label(a,mid,jumps.take(i),target),
+        b==mid.update(jumps[i] as int,b[jumps[i] as int]),
+        tag(b[jumps[i] as int])==56, jumps[i]+1+delta(b[jumps[i] as int])==target,
+    ensures patched_label(a,b,jumps.take(i+1),target),
+{
+    assert(jumps.take(i+1) =~= jumps.take(i).push(jumps[i]));
+    assert forall |p:int| 0<=p<a.len() implies {
+        let w=#[trigger] b[p];
+        if jumps.take(i+1).contains(p as usize) { tag(w)==56 && p+1+delta(w)==target }
+        else { w==a[p] }
+    } by {
+        let before=jumps.take(i);
+        let after=jumps.take(i+1);
+        let site=p as usize;
+        if after.contains(site) {
+            let k=choose |k:int| 0<=k<after.len() && after[k]==site;
+            if k<i { assert(before[k]==site); } else { assert(site==jumps[i]); }
+        }
+        if before.contains(site) {
+            let k=choose |k:int| 0<=k<before.len() && before[k]==site;
+            assert(after[k]==site);
+        }
+        if p==jumps[i] { assert(after[i]==site); }
+        else { assert(b[p]==mid[p]); }
+    }
+}
+
+pub(crate) closed spec fn goto_words(a:Gen,b:Gen,level:int,pc:int) -> bool {
+    &&& grows(a,b) && 0<=level<=a.top
+    &&& tag(b.code[pc])==56
+    &&& if level<a.top {
+        pc==a.code.len()+1 && b.code.len()==pc+1 && word(b.code[pc-1],54,level,0,0,false)
+    } else {
+        pc==a.code.len() && b.code.len()==pc+2 && word(b.code[pc+1],54,0,1,0,false)
+    }
+}
+
+pub(super) proof fn emitted_goto(a:Gen,mid:Gen,j:Gen,b:Gen,level:int,pc:int)
+    requires 0<=level<=a.top,
+        if level<a.top { emitted(a,mid,54,level,0,0,false) } else { mid==a && grows(a,a) },
+        pc==mid.code.len(), pushed(mid,j,j.code.last()), tag(j.code.last())==56,
+        if level==a.top { emitted(j,b,54,0,1,0,false) } else { b==j },
+    ensures goto_words(a,b,level,pc),
+{
+    grown(a,mid,j);
+    if level==a.top { grown(a,j,b); }
+    assert(b.code[pc]==j.code.last());
+}
+
+// A named edge retains its name until the declaring block handles it.
+// This judgment handles one resolved edge, not label search or unwind.
+closed spec fn named_exit(jump:Stmt,label:Stmt,level:int,target:int,s:Store) -> Option<(Store,int)> {
+    match (jump,label) {
+        (Stmt::Goto(from),Stmt::Label(to)) if from@==to@ && 0<=level<=s.locals.len() =>
+            Some((Store { locals:s.locals.take(level),..s },target)),
+        _ => None,
+    }
+}
+
+// Entries to the suffix have no live capture or close callback modeled
+// there. Under that projection, CLOSE only removes source-scope slots.
+proof fn resolved_goto_reaches_label(a:Gen,b:Gen,jump:Stmt,label:Stmt,level:int,pc:int,target:int,
+    sites:Seq<usize>,original:Seq<u32>,code:Seq<u32>,x:Ctx,c:Snapshot)
+    requires goto_words(a,b,level,pc), patched_label(original,code,sites,target),
+        prefix(b.code,original), sites.contains(pc as usize),
+        forall |i:int| 0<=i<sites.len() ==> tag(#[trigger] original[sites[i] as int])==56,
+        0<=target<code.len(), c.3==a.code.len(), a.top<=x.l.regs.len()<=c.0.len(),
+        level<a.top ==> detached(&x.l,level) && super::super::super::capture::detached(&x.l,level),
+        named_exit(jump,label,level,target,store(a,x,c)).is_some(),
+    ensures reaches(x.l,code,c,(c.0,c.1,c.2,target)),
+        named_exit(jump,label,level,target,store(a,x,c))==Some((Store {
+            locals:c.0.take(level),..store(a,x,c)
+        },target)),
+{
+    let at=(c.0,c.1,c.2,pc);
+    if level<a.top {
+        assert(original[pc-1]==b.code[pc-1]);
+        if sites.contains((pc-1) as usize) {
+            let i=choose |i:int| 0<=i<sites.len() && sites[i]==(pc-1) as usize;
+            assert(tag(original[sites[i] as int])==56);
+        }
+        assert(code[pc-1]==original[pc-1]);
+        let regs=c.0.take(x.l.regs.len() as int);
+        assert(regs+c.0.skip(x.l.regs.len() as int) =~= c.0);
+        once(x.l,code,c);
+        assert(transition(&x.l,c.0,c.1,c.2,c.3,code)==at);
+    } else {
+        assert(c==at);
+        stay(x.l,code,c);
+    }
+    assert(0<=pc<code.len());
+    assert(tag(code[pc])==56 && pc+1+delta(code[pc])==target);
+    once(x.l,code,at);
+    assert(c.0.take(x.l.regs.len() as int)+c.0.skip(x.l.regs.len() as int) =~= c.0);
+    join(x.l,code,c,at,(c.0,c.1,c.2,target));
+    assert(c.0.take(a.top).take(level) =~= c.0.take(level));
+}
+
+// At a patched site the scalar VM really transfers to the label, with
+// a non-observable CLOSE placeholder after a same-level branch.
+proof fn patched_jump_transfer(a:Seq<u32>,b:Seq<u32>,jumps:Seq<usize>,target:int,pc:int,
+                               r:Seq<Value>,k:Seq<Value>)
+    requires patched_label(a,b,jumps,target), 0<=pc<b.len(), 0<=target<b.len(), jumps.contains(pc as usize),
+    ensures crate::trace(b,k,r,pc,1)==Some((r,target)),
+{
+    reveal_with_fuel(crate::trace,2);
+}
+
+} // verus!

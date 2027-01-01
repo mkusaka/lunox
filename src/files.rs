@@ -1,23 +1,67 @@
 //! Explicit host capability for loadfile and dofile.
 use super::{Key, Lua, Result, Value, Values, at, bytes, render};
-use std::io::Read;
+use std::io::{self, Read};
 
-pub(super) type FileLoader = Box<dyn Fn(Option<&[u8]>) -> Result<Vec<u8>>>;
+pub(crate) type FileRead = std::result::Result<Vec<u8>, FileError>;
+pub(super) type FileLoader = Box<dyn Fn(Option<&[u8]>) -> FileRead>;
 
-fn cli_read(name: Option<&[u8]>) -> Result<Vec<u8>> {
+pub(crate) enum FileError {
+    Open(io::Error),
+    Read(io::Error),
+    Missing,
+    Message(String),
+}
+
+impl From<FileError> for String {
+    fn from(error: FileError) -> Self {
+        match error {
+            FileError::Open(error) => format!("cannot open file: {error}"),
+            FileError::Read(error) => error.to_string(),
+            FileError::Missing => "no such file".into(),
+            FileError::Message(message) => message,
+        }
+    }
+}
+
+impl FileError {
+    fn load_message(self, filename: Option<&[u8]>) -> Value {
+        let open_error = match self {
+            Self::Open(error) => Some(error),
+            Self::Missing => Some(io::Error::from_raw_os_error(2)),
+            // luaL_loadfilex clears errno before checking the read failure.
+            Self::Read(_) => None,
+            Self::Message(message) => return bytes(&message),
+        };
+        let mut detail = if open_error.is_some() {
+            b"cannot open ".to_vec()
+        } else {
+            b"cannot read ".to_vec()
+        };
+        detail.extend_from_slice(filename.unwrap_or(b"stdin"));
+        if let Some(error) = open_error.filter(|error| error.raw_os_error() != Some(0)) {
+            detail.extend_from_slice(b": ");
+            detail.extend_from_slice(super::reader::io_error_text(&error).as_bytes());
+        }
+        Value::bytes(detail)
+    }
+}
+
+fn cli_read(name: Option<&[u8]>) -> FileRead {
+    let mut data = Vec::new();
     if let Some(path) = name {
         #[cfg(unix)]
         let path = <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(path);
         #[cfg(not(unix))]
-        let path = std::str::from_utf8(path).map_err(|_| "invalid filename encoding")?;
-        std::fs::read(path).map_err(|err| format!("cannot open file: {err}"))
-    } else {
-        let mut data = Vec::new();
-        std::io::stdin()
+        let path = std::str::from_utf8(path)
+            .map_err(|_| FileError::Message("invalid filename encoding".into()))?;
+        std::fs::File::open(path)
+            .map_err(FileError::Open)?
             .read_to_end(&mut data)
-            .map_err(|err| err.to_string())?;
-        Ok(data)
+    } else {
+        io::stdin().read_to_end(&mut data)
     }
+    .map_err(FileError::Read)?;
+    Ok(data)
 }
 
 pub(super) fn script(mut data: Vec<u8>) -> Vec<u8> {
@@ -48,6 +92,13 @@ impl Lua {
     where
         F: Fn(Option<&[u8]>) -> Result<Vec<u8>> + 'static,
     {
+        self.install_file_loader(move |name| reader(name).map_err(FileError::Message));
+    }
+
+    pub(crate) fn install_file_loader(
+        &mut self,
+        reader: impl Fn(Option<&[u8]>) -> FileRead + 'static,
+    ) {
         self.file_loader = Some(Box::new(reader));
         self.install_file_searcher();
         self.install_readers();
@@ -58,7 +109,7 @@ impl Lua {
 
     /// Grant unrestricted file reads and stdin access. Only for trusted scripts.
     pub fn enable_cli_files(&mut self) {
-        self.set_file_loader(cli_read);
+        self.install_file_loader(cli_read);
     }
 
     /// Permit CLI reads while keeping all mutations in a private workspace.
@@ -141,16 +192,7 @@ impl Lua {
         let data = match reader(filename.as_deref()) {
             Ok(data) if self.input_fits(data.len()) => data,
             Ok(_) => return Ok(vec![Value::Nil, bytes("file data limit exceeded")]),
-            #[cfg(feature = "c-host")]
-            Err(message) if self.peer.is_some() && message == "no such file" => {
-                let reason = super::reader::io_failure(std::io::Error::from_raw_os_error(2));
-                let mut detail = b"cannot open ".to_vec();
-                detail.extend_from_slice(filename.as_deref().unwrap_or(b"stdin"));
-                detail.extend_from_slice(b": ");
-                detail.extend_from_slice(&render(&reason[1]));
-                return Ok(vec![Value::Nil, Value::bytes(detail)]);
-            }
-            Err(message) => return Ok(vec![Value::Nil, bytes(&message)]),
+            Err(error) => return Ok(vec![Value::Nil, error.load_message(filename.as_deref())]),
         };
         let label = filename.map_or_else(
             || bytes("=stdin"),

@@ -15,11 +15,17 @@ use vstd::float::FloatBitsProperties;
 mod kernels;
 pub(crate) use kernels::*;
 
+#[path = "retarget.rs"]
+mod retarget;
+
+#[path = "line_records.rs"]
+mod line_records;
+
 verus! {
 pub(crate) enum Op {
     Move = 0, Loadi = 1, Loadf = 2, Loadfalse = 5, Loadtrue = 7, Loadnil = 8, Getupval = 9, Gettabup = 11,
     Gettable = 12, Geti = 13, Getfield = 14, Unm = 49, Bnot = 50, Not = 51, Len = 52, Concat = 53, Jmp = 56,
-    Test = 66, Testset = 67, Setupval = 10, Settabup = 15, Settable = 16, Seti = 17, Setfield = 18, Close = 54, Tbc = 55, Tforcall = 76, SelfOp = 20, Call = 68, Tailcall = 69, Return = 70,
+    Test = 66, Testset = 67, Setupval = 10, Settabup = 15, Settable = 16, Seti = 17, Setfield = 18, Close = 54, Tbc = 55, Tforcall = 76, SelfOp = 20, Call = 68, Tailcall = 69, Return = 70, Closure = 79, Errnnil = 82, Varargprep = 83,
     Vararg = 80, Getvarg = 81,
 }
 
@@ -32,7 +38,7 @@ impl Op {
             Op::Getupval => 9, Op::Gettabup => 11, Op::Gettable => 12, Op::Geti => 13, Op::Getfield => 14,
             Op::Unm => 49, Op::Bnot => 50, Op::Not => 51, Op::Len => 52, Op::Concat => 53,
             Op::Jmp => 56, Op::Test => 66, Op::Testset => 67,
-            Op::Setupval => 10, Op::Settabup => 15, Op::Settable => 16, Op::Seti => 17, Op::Setfield => 18, Op::Close => 54, Op::Tbc => 55, Op::Tforcall => 76, Op::SelfOp => 20, Op::Call => 68, Op::Tailcall => 69, Op::Return => 70,
+            Op::Setupval => 10, Op::Settabup => 15, Op::Settable => 16, Op::Seti => 17, Op::Setfield => 18, Op::Close => 54, Op::Tbc => 55, Op::Tforcall => 76, Op::SelfOp => 20, Op::Call => 68, Op::Tailcall => 69, Op::Return => 70, Op::Closure => 79, Op::Errnnil => 82, Op::Varargprep => 83,
             Op::Vararg => 80, Op::Getvarg => 81,
         }
     }
@@ -45,7 +51,7 @@ impl Op {
             Op::Getupval => 9, Op::Gettabup => 11, Op::Gettable => 12, Op::Geti => 13, Op::Getfield => 14,
             Op::Unm => 49, Op::Bnot => 50, Op::Not => 51, Op::Len => 52, Op::Concat => 53,
             Op::Jmp => 56, Op::Test => 66, Op::Testset => 67,
-            Op::Setupval => 10, Op::Settabup => 15, Op::Settable => 16, Op::Seti => 17, Op::Setfield => 18, Op::Close => 54, Op::Tbc => 55, Op::Tforcall => 76, Op::SelfOp => 20, Op::Call => 68, Op::Tailcall => 69, Op::Return => 70,
+            Op::Setupval => 10, Op::Settabup => 15, Op::Settable => 16, Op::Seti => 17, Op::Setfield => 18, Op::Close => 54, Op::Tbc => 55, Op::Tforcall => 76, Op::SelfOp => 20, Op::Call => 68, Op::Tailcall => 69, Op::Return => 70, Op::Closure => 79, Op::Errnnil => 82, Op::Varargprep => 83,
             Op::Vararg => 80, Op::Getvarg => 81,
         }
     }
@@ -135,6 +141,15 @@ fn same_key(a: &Literal, b: &Literal) -> (out: bool)
 pub(crate) struct Proto {
     pub(crate) code: Vec<u32>, pub(crate) constants: Vec<Constant>, pub(crate) num_params: u8, pub(crate) max_stack: u8,
     pub(crate) flags: u8,
+    pub(crate) protos: Vec<Proto>, pub(crate) debug: DebugInfo,
+}
+
+pub(crate) struct DebugInfo {
+    pub(crate) line_deltas: Vec<i8>, pub(crate) absolute_lines: Vec<(u32,u32)>, pub(crate) locals: Vec<Local>,
+}
+
+pub(crate) struct Local {
+    pub(crate) name: Option<Vec<u8>>, pub(crate) start_pc: u32, pub(crate) end_pc: u32,
 }
 
 pub(crate) struct Generator<'a> {
@@ -142,6 +157,7 @@ pub(crate) struct Generator<'a> {
     pub(crate) top: usize, pub(crate) locals: Vec<(String, usize)>, pub(crate) inside_closing_scope: bool,
     pub(crate) exits: Vec<usize>,
     pub(crate) captured: Vec<String>, pub(crate) outer: HashSet<String>, pub(crate) lines: Option<&'a [u32]>,
+    pub(crate) line: u32, pub(crate) previous_line: u32, pub(crate) debug_slots: Vec<usize>,
 }
 
 pub(crate) proof fn name_captured(a: Gen, b: Gen, outer: &HashSet<String>, name: Seq<char>, id: Option<usize>)
@@ -263,13 +279,17 @@ pub(crate) open spec fn with_a(w: u32, a: u8) -> u32 {
 
 pub(crate) open spec fn fallback_word(w: u32) -> bool { 46 <= (w & 127u32) <= 48 }
 
+spec fn pending_at(a: Gen, start: int, from: int, pc: int) -> bool {
+    &&& start <= pc < a.code.len() && !fallback_word(a.code[pc])
+    &&& forall |i: int| pc < i < a.code.len() ==> fallback_word(#[trigger] a.code[i])
+    &&& a_of(a.code[pc]) == from
+}
+
 // Field A of the last instruction after start that is no fallback moves
 // from one register to another. Every other bit of the code stays.
 pub(crate) closed spec fn retargeted(a: Gen, b: Gen, start: int, from: int, to: int) -> bool {
     exists |pc: int| #![trigger a.code[pc]] {
-        &&& start <= pc < a.code.len() && !fallback_word(a.code[pc])
-        &&& forall |i: int| pc < i < a.code.len() ==> fallback_word(#[trigger] a.code[i])
-        &&& ((a.code[pc] >> 7u32) & 255u32) == from
+        &&& pending_at(a, start, from, pc)
         &&& b == (Gen { code: a.code.update(pc, b.code[pc]), ..a })
         &&& tag(b.code[pc]) == tag(a.code[pc]) && a_of(b.code[pc]) == to && b_of(b.code[pc]) == b_of(a.code[pc])
             && c_of(b.code[pc]) == c_of(a.code[pc]) && bx_of(b.code[pc]) == bx_of(a.code[pc])
@@ -304,21 +324,8 @@ pub(crate) proof fn kept_below(a: Gen, b: Gen, start: int)
 
 pub(crate) fn failure<T>(message: &str) -> (out: Result<T>) ensures out.is_err() { Err(()) }
 
-// Whether a float is a whole number in range. Floats have no value here.
-fn small_float(n: f64, low: i32, high: i32) -> (out: Option<i64>)
-    ensures out.is_some() ==> low <= out.unwrap() <= high,
-{ None }
-
 impl Generator<'_> {
-    // Debug slots do not change the trace.
-    pub(crate) fn begin_locals(&mut self) ensures final(self)@ == old(self)@ {}
-
-    // Line records do not change the trace.
-    pub(crate) fn move_to_line(&mut self, line: u32) ensures final(self)@ == old(self)@ {}
-
     // Not modeled: these only promise to append code in the same scope.
-    pub(crate) fn constructor(&mut self, fields: &Vec<(Option<Expr>, Expr)>, dest: usize) -> (out: Result<()>)
-        requires sane(old(self)@), ensures out.is_ok() ==> grows(old(self)@, final(self)@), { Ok(()) }
     pub(crate) fn closure(&mut self, params: &Vec<String>, vararg: &Option<String>, body: &Block, info: &FunctionLines, dest: usize)
         -> (out: Result<()>)
         requires sane(old(self)@), ensures out.is_ok() ==> grows(old(self)@, final(self)@), { Ok(()) }

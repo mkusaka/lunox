@@ -20,7 +20,7 @@ OUT = ROOT / 'target/reference-coverage'
 SRC = OUT / 'lua/src'
 LUA = SRC / 'lua'
 ORACLE = PIN / 'src/lua'
-SETUP = ('compat', 'generated', 'bytecode', 'properties', 'hooks', 'opcode_cases')
+SETUP = ('compat', 'generated', 'bytecode', 'properties', 'hooks', 'opcode_cases', 'edge_cases')
 
 
 def suite(log, name, lua, *args):
@@ -116,6 +116,7 @@ def main():
         if name == 'entry_cases':
             args += ('--plain', ROOT / 'target/release/lunox-plain')
         failed |= suite('compared', name, LUA, *args)
+    failed |= suite('compared-binary', 'edge_cases', LUA, '--lua-setup', setup, '--binary')
     compared = snapshot('compared')
     failed |= suite('setup', 'upstream', setup, '--compile-inventory')
     assert (counters / 'lua.gcda').is_file(), 'setup counters missing'

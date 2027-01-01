@@ -151,6 +151,7 @@ def main():
     parser.add_argument('--count', type=int, default=500)
     parser.add_argument('--hex-count', type=int, default=2500)
     parser.add_argument('--bin-dir', type=Path, default=ROOT / 'target/release')
+    parser.add_argument('--lunoxc', type=Path, help='compiler used to prepare Lunox chunks')
     parser.add_argument('--lua', type=Path, default=ROOT / 'target/reference/lua-5.5.1/src/lua')
     parser.add_argument('--lua-setup', type=Path, help='Lua for chunk preparation')
     tools = parser.parse_args()
@@ -159,7 +160,7 @@ def main():
     tools.lua = tools.lua.resolve()
     tools.lua_setup = (tools.lua_setup or tools.lua).resolve()
     tools.lunox = tools.bin_dir.resolve() / 'lunox'
-    tools.lunoxc = tools.bin_dir.resolve() / 'lunoxc'
+    tools.lunoxc = (tools.lunoxc or tools.bin_dir / 'lunoxc').resolve()
     rng = random.Random(tools.seed)
     cases = [generate(rng, i) for i in range(tools.count)]
     # Independent streams preserve both families when either count changes.

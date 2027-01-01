@@ -22,8 +22,8 @@ pub(super) open spec fn high(w:u32,code:Seq<u32>,pc:int) -> int {
     if extended(w) { delta(code[pc+1])+16777215 } else { 0 }
 }
 
-spec fn count(w:u32) -> int { ((w >> 16) & 63u32) as int }
-spec fn offset(w:u32,hi:int) -> int { ((w >> 22) & 1023u32) as int + hi*1024 }
+pub(super) open spec fn count(w:u32) -> int { ((w >> 16) & 63u32) as int }
+pub(super) open spec fn offset(w:u32,hi:int) -> int { ((w >> 22) & 1023u32) as int + hi*1024 }
 
 spec fn unused(log:Seq<Entry>,id:usize) -> bool {
     forall |i:int| 0 <= i < log.len() ==> #[trigger] log[i].at.table < id
@@ -34,7 +34,7 @@ spec fn prior(values:Seq<Value>,id:usize) -> bool {
         ==> values[i]->Table_0 < id
 }
 
-spec fn fresh(l:&Layout,cells:Seq<Value>,log:Seq<Entry>,id:usize) -> bool {
+pub(super) closed spec fn fresh(l:&Layout,cells:Seq<Value>,log:Seq<Entry>,id:usize) -> bool {
     &&& id < usize::MAX
     &&& prior(cells,id) && prior(l.constants@,id) && prior(l.args@,id)
     &&& unused(log,id)
@@ -70,7 +70,36 @@ spec fn stores(log:Seq<Entry>,cells:Seq<Value>,a:int,base:int,n:nat) -> Seq<Entr
     }
 }
 
-spec fn observed(log:Seq<Entry>,cells:Seq<Value>,a:int,base:int,n:nat,addr:Address) -> Value {
+// Source publication of a batch, in list order, without reference to registers.
+pub(super) closed spec fn publish_values(log:Seq<Entry>,id:usize,base:int,values:Seq<Value>,n:nat) -> Seq<Entry>
+    decreases n,
+{
+    if n==0 { log }
+    else {
+        let at=Address{table:id,key:Value::Int((base+n) as i64)};
+        publish_values(log,id,base,values,(n-1) as nat).push(Entry{at,value:values[n-1]})
+    }
+}
+
+pub(super) proof fn publish_empty(log:Seq<Entry>,id:usize,base:int,values:Seq<Value>)
+    ensures publish_values(log,id,base,values,0)==log,
+{
+}
+
+proof fn stores_publish(log:Seq<Entry>,cells:Seq<Value>,a:int,base:int,n:nat,values:Seq<Value>)
+    requires 0<=a<=a+n<cells.len(), cells[a] is Table, n<=values.len(),
+        forall |i:int| 0<=i<n ==> #[trigger] cells[a+1+i]==values[i],
+    ensures stores(log,cells,a,base,n)==publish_values(log,cells[a]->Table_0,base,values,n),
+    decreases n,
+{
+    if n>0 {
+        stores_publish(log,cells,a,base,(n-1) as nat,values);
+        let i=n as int-1;
+        assert(cells[a+1+i]==values[i]);
+    }
+}
+
+pub(super) closed spec fn observed(log:Seq<Entry>,cells:Seq<Value>,a:int,base:int,n:nat,addr:Address) -> Value {
     if addr.table == cells[a]->Table_0 && addr.key is Int
         && base < addr.key->Int_0 <= base+n {
         cells[a+(addr.key->Int_0-base)]
@@ -146,6 +175,49 @@ pub(super) closed spec fn effect(cells:Seq<Value>,log:Seq<Entry>,id:usize,w:u32,
     } else {
         (cells,stores(log,cells,a_of(w),offset(w,hi),count(w) as nat),id)
     }
+}
+
+pub(super) proof fn admit_newtable(l:&Layout,cells:Seq<Value>,log:Seq<Entry>,id:usize,w:u32,hi:int)
+    requires tag(w)==19, l.regs.len()<=cells.len(), 0<=hi<=4194303,
+        (w & (1u32 << 15) != 0)==(hi!=0), count(w)<=32, a_of(w)<l.regs.len(), fresh(l,cells,log,id),
+    ensures admitted(l,cells,log,id,w,hi), id<usize::MAX,
+{
+}
+
+pub(super) proof fn newtable_empty(l:&Layout,cells:Seq<Value>,log:Seq<Entry>,id:usize,w:u32,hi:int,key:Value)
+    requires admitted(l,cells,log,id,w,hi), tag(w)==19,
+    ensures raw(log,Address{table:id,key})==Value::Nil,
+        effect(cells,log,id,w,hi)==(cells.update(a_of(w),Value::Table(id)),log,(id+1) as usize),
+{
+    empty(log,id,key);
+}
+
+pub(super) proof fn setlist_readback(l:&Layout,cells:Seq<Value>,log:Seq<Entry>,id:usize,w:u32,hi:int,at:Address)
+    requires admitted(l,cells,log,id,w,hi), tag(w)==78, 0<=offset(w,hi)<=u32::MAX,
+    ensures effect(cells,log,id,w,hi).0==cells, effect(cells,log,id,w,hi).2==id,
+        raw(effect(cells,log,id,w,hi).1,at)==observed(log,cells,a_of(w),offset(w,hi),count(w) as nat,at),
+{
+    assert(((w>>16u32)&63u32)<=63) by(bit_vector);
+    readback(log,cells,a_of(w),offset(w,hi),count(w) as nat,at);
+}
+
+pub(super) proof fn admit_setlist(l:&Layout,cells:Seq<Value>,log:Seq<Entry>,id:usize,w:u32,hi:int)
+    requires tag(w)==78, l.regs.len()<=cells.len(), 0<=hi<=4194303,
+        (w & (1u32 << 15) != 0)==(hi!=0), count(w)>0,
+        a_of(w)+count(w)<l.regs.len(), cells[a_of(w)] is Table, log.len()+count(w)<=usize::MAX,
+    ensures admitted(l,cells,log,id,w,hi),
+{
+}
+
+// Unlike readback, this also identifies the full append log. The
+// expression trace threads that log into the next field evaluation.
+pub(super) proof fn setlist_publish(l:&Layout,cells:Seq<Value>,log:Seq<Entry>,id:usize,w:u32,hi:int,values:Seq<Value>)
+    requires admitted(l,cells,log,id,w,hi), tag(w)==78, values.len()==count(w),
+        forall |i:int| 0<=i<values.len() ==> #[trigger] cells[a_of(w)+1+i]==values[i],
+    ensures effect(cells,log,id,w,hi)==(cells,
+        publish_values(log,cells[a_of(w)]->Table_0,offset(w,hi),values,values.len()),id),
+{
+    stores_publish(log,cells,a_of(w),offset(w,hi),values.len(),values);
 }
 
 pub(super) fn apply(l:&Layout,s:&mut State,w:u32,hi:usize)

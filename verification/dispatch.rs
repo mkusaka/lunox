@@ -55,6 +55,12 @@ mod at_kernel;
 pub(crate) use at_kernel::*;
 #[path = "../src/kernels/continuation.rs"]
 mod continuation_kernel;
+#[path = "../src/kernels/fetch_at.rs"]
+mod fetch_kernel;
+use fetch_kernel::fetch_at;
+#[path = "../src/kernels/return_route.rs"]
+mod return_route;
+use return_route::{FrameKind, ReturnTo, return_to};
 pub(crate) use continuation_kernel::*;
 
 verus! {
@@ -74,7 +80,8 @@ enum Opcode { Move, Loadi, Loadf, Loadk, Loadkx, Loadfalse, Lfalseskip, Loadtrue
     Shli, Shri, Add, Sub, Mul, Mod, Pow, Div, Idiv, Band, Bor, Bxor, Shl, Shr,
     Unm, Bnot, Not, Len, Concat, Close, Tbc, Jmp, Eq, Lt, Le, Eqk, Eqi, Lti, Lei, Gti, Gei,
     Test, Testset, Return0, Return1, Forloop, Forprep, Tforprep, Tforcall, Tforloop, Closure,
-    Getvarg, Errnnil, Call, Tailcall }
+    Getvarg, Errnnil, Call, Tailcall, Return, Setlist, Vararg, Varargprep,
+    Mmbin, Mmbini, Mmbink, Extraarg }
 
 // Decoded operands. The decoder itself is proved in instruction.rs.
 #[derive(Clone,Copy,PartialEq,Eq,Structural)]
@@ -1581,8 +1588,7 @@ spec fn parked(out: Result<Option<Step>>, r: Frame) -> bool {
 }
 
 enum Action {
-    Execute(Opcode, Instruction), SetList(Instruction), Call(Opcode, usize, usize, usize),
-    Return(usize, usize), Vararg(Instruction), Prep, Resume(Values), Retry(Instruction, usize),
+    Word, Resume(Values), Retry(Instruction, usize),
     // One pass over a CONCAT window, with the primitive run the VM answers
     // for it, and the call of a __close method. Neither fetches a word.
     Concat(usize, usize, Result<Option<(usize,Value)>>), CloseCall(Value, Values),
@@ -1591,69 +1597,78 @@ enum Action {
 // What validation gives an instruction before it reaches a kernel.
 spec fn validated(x: Action) -> bool {
     match x {
-        Action::Execute(_, ins) => ins_ok(ins),
-        Action::SetList(ins) | Action::Vararg(ins) => ins_ok(ins),
-        Action::Call(name, a, b, c) => (name == Opcode::Call || name == Opcode::Tailcall)
-            && a <= 255 && b <= 255 && c <= 255,
-        Action::Return(a, b) => a <= 255 && b <= 255,
         Action::Concat(start, end, run) => start + 2 <= end <= 511
             && (run is Ok && run->Ok_0 is Some ==> start <= (run->Ok_0->0).0 < end - 1),
         _ => true,
     }
 }
 
+// The runtime expands this same match inside its loop, so each exit
+// remains in its arm. This wrapper gives the expansion a proof contract.
+fn dispatch_decoded(vm: &mut Lua, r: &mut Frame, name: Opcode, ins: Instruction)
+    -> (out: Result<Option<Step>>)
+    requires ins_ok(ins), 0 < old(r).pc < 1_000_000_000,
+    ensures word_post(*old(vm), *final(vm), *old(r), *final(r), name, ins, out),
+        parked(out, *final(r)), out is Ok ==> kept(*old(r), *final(r)),
+{
+    let (a, b, c) = (ins.a(), ins.b(), ins.c());
+    dispatch_word!(vm, r, name, ins, (a, b, c), step => return Ok(Some(step)));
+    Ok(None)
+}
+
+spec fn fetched_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, code: Seq<(Opcode, Instruction)>,
+                     out: Result<Option<Step>>) -> bool {
+    &&& parked(out, r1)
+    &&& (out is Ok ==> kept(r0, r1))
+    &&& if r0.pc >= code.len() {
+        out == Err::<Option<Step>, Error>(raw()) && r1 == r0 && v1.log@ == v0.log@
+    } else {
+        let (name, ins) = code[r0.pc as int];
+        word_post(v0, v1, fetched(r0), r1, name, ins, out)
+    }
+}
+
+// One fetched instruction in the decoded program model. The running loop
+// fetches raw words with fetch_word (which calls fetch_at), then decodes.
+// This theorem assumes decoding and the hook/GC prologue are done at the
+// specified boundaries; it does not treat the requested opcode as independent of PC.
+fn register_step(vm: &mut Lua, r: &mut Frame, code: &[(Opcode, Instruction)])
+    -> (out: Result<Option<Step>>)
+    requires inv(*old(r)), code.len() == old(r).codelen,
+        forall |i: int| 0 <= i < code.len() ==> ins_ok(#[trigger] code@[i].1),
+    ensures fetched_post(*old(vm), *final(vm), *old(r), *final(r), code@, out),
+{
+    let Some((name, ins)) = fetch_at(code, &mut r.pc) else { return fail(); };
+    assert(*r == fetched(*old(r)));
+    dispatch_decoded(vm, r, name, ins)
+}
+
 // Any sequence of validated steps of one frame, including the delivery of a
 // returned value after a call. It stops at the first error.
-fn trace(vm: &mut Lua, r: &mut Frame, steps: &Vec<Action>) -> (ok: bool)
-    requires inv(*old(r)), forall |i: int| 0 <= i < steps.len() ==> validated(#[trigger] steps@[i]),
+fn trace(vm: &mut Lua, r: &mut Frame, code: &[(Opcode, Instruction)], steps: &Vec<Action>) -> (ok: bool)
+    requires inv(*old(r)), code.len() == old(r).codelen,
+        forall |i: int| 0 <= i < code.len() ==> ins_ok(#[trigger] code@[i].1),
+        forall |i: int| 0 <= i < steps.len() ==> validated(#[trigger] steps@[i]),
     ensures ok ==> inv(*final(r)) && kept(*old(r), *final(r)),
 {
     let mut i = 0;
     while i < steps.len()
-        invariant i <= steps.len(), inv(*r), kept(*old(r), *r),
+        invariant i <= steps.len(), inv(*r), kept(*old(r), *r), code.len() == r.codelen,
+            forall |j: int| 0 <= j < code.len() ==> ins_ok(#[trigger] code@[j].1),
             forall |j: int| 0 <= j < steps.len() ==> validated(#[trigger] steps@[j]),
         decreases steps.len() - i,
     {
         let ghost before = *r;
-        let fetches = !matches!(&steps[i],
-            Action::Resume(_) | Action::Retry(_, _) | Action::Concat(_, _, _) | Action::CloseCall(_, _));
-        // Fetch the instruction word.
-        if fetches {
-            if r.pc >= r.codelen { return false; }
-            r.pc = r.pc + 1;
-        }
         match &steps[i] {
-            Action::Execute(name, ins) => {
-                let out = execute(vm, r, *name, *ins);
+            Action::Word => {
+                let out = register_step(vm, r, code);
                 if out.is_err() { return false; }
                 assert(kept(before, *r));
                 assert(parked(out, *r));
-            }
-            Action::SetList(ins) => {
-                if set_list(vm, r, *ins).is_err() { return false; }
-                assert(kept(before, *r));
-            }
-            Action::Call(name, a, b, c) => {
-                let out = call(vm, r, *name, *a, *b, *c);
-                if out.is_err() { return false; }
-                assert(kept(before, *r));
-                assert(parked(out, *r));
-            }
-            Action::Return(a, b) => {
-                if return_values(vm, r, *a, *b).is_err() { return false; }
-                assert(kept(before, *r));
-            }
-            Action::Vararg(ins) => {
-                if vararg(vm, r, *ins).is_err() { return false; }
-                assert(kept(before, *r));
-            }
-            Action::Prep => {
-                if vararg_prep(vm, r).is_err() { return false; }
-                assert(kept(before, *r));
             }
             // A callee or metamethod returned, possibly after yielding.
             Action::Resume(values) => {
-                if accept_return(r, copy(values)).is_err() { return false; }
+                if deliver_lua_return(r, copy(values)).is_err() { return false; }
                 assert(kept(before, *r));
             }
             Action::Concat(start, end, run) => {
@@ -1680,6 +1695,44 @@ fn trace(vm: &mut Lua, r: &mut Frame, steps: &Vec<Action>) -> (ok: bool)
     true
 }
 
+// The heap loop's Lua return route feeds the same destination consumer
+// used by the register trace. Concrete Frame/VM adapters are separate.
+fn deliver_lua_return(r: &mut Frame, values: Values) -> (out: Result<()>)
+    requires can_accept(*old(r), values@),
+    ensures delivered(*old(r), *final(r), values@, out),
+{
+    if let ReturnTo::Accept = return_to(FrameKind::Lua) {
+        accept_return(r, values)
+    } else {
+        assert(false);
+        Err(Error { blame: Blame::Raw, cause: 0, pc: 0 })
+    }
+}
+
+// The driver answers an actual call of the fetched opcode with this return
+// vector, possibly after yielding. Do not deliver it on another outcome.
+// An exiting tail call is not a call returning to this frame.
+fn register_call_and_return(vm: &mut Lua, r: &mut Frame, code: &[(Opcode, Instruction)], values: Values)
+    -> (out: (Result<Option<Step>>, Option<Result<()>>, Ghost<Frame>))
+    requires inv(*old(r)), code.len() == old(r).codelen,
+        forall |i: int| 0 <= i < code.len() ==> ins_ok(#[trigger] code@[i].1),
+    ensures fetched_post(*old(vm), *final(vm), *old(r), out.2@, code@, out.0),
+        if out.0 matches Ok(Some(Step::Call(..))) {
+            out.1 is Some && delivered(out.2@, *final(r), values@, out.1->0)
+        } else {
+            out.1 is None && *final(r) == out.2@
+        },
+{
+    let step = register_step(vm, r, code);
+    let ghost parked_frame = *r;
+    let returned = if matches!(&step, Ok(Some(Step::Call(..)))) {
+        Some(deliver_lua_return(r, values))
+    } else {
+        None
+    };
+    (step, returned, Ghost(parked_frame))
+}
+
 // A metamethod call followed by its returned values leaves the frame as
 // an immediate first value (or nil) would. CONCAT saves its window
 // before the call and the result destination belongs to that window.
@@ -1691,11 +1744,24 @@ fn call_then_resume(vm: &mut Lua, r: &mut Frame, f: Value, args: Values, event: 
 {
     let out = finish(vm, r, Operation::Call(f, args, event), dest, None);
     assert(out is Ok);
-    accept_return(r, values).is_ok()
+    deliver_lua_return(r, values).is_ok()
 }
 
-// Every tag of the kernel: CALL, TAILCALL, RETURN, SETLIST and the two
-// variadic setups stay in the dispatcher.
+spec fn word_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, name: Opcode, ins: Instruction,
+                  out: Result<Option<Step>>) -> bool {
+    let unit = match out { Ok(_) => Ok(()), Err(e) => Err(e) };
+    let done = out is Ok ==> out->Ok_0 is None;
+    match name {
+        Opcode::Setlist => done && list_post(v0, v1, r0, r1, ins, unit),
+        Opcode::Call | Opcode::Tailcall => transfer_post(v0, v1, r0, r1, name, ins.ra, ins.rb, ins.rc, out),
+        Opcode::Return => return_post(v0, v1, r0, r1, ins.ra, ins.rb, out),
+        Opcode::Vararg => done && vararg_post(v0, v1, r0, r1, ins, unit),
+        Opcode::Varargprep => done && prep_post(v0, v1, r0, r1, unit),
+        _ => step_post(v0, v1, r0, r1, name, ins, out),
+    }
+}
+
+// The tags that dispatch_word routes to execute.
 spec fn step_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, name: Opcode, ins: Instruction,
                   out: Result<Option<Step>>) -> bool {
     let a = ins.ra as int;
@@ -1740,8 +1806,14 @@ spec fn step_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, name: Opcode, ins: Ins
             read_post(v0, v1, r0, r1, name, ins, out),
         Opcode::Settabup | Opcode::Settable | Opcode::Seti | Opcode::Setfield =>
             write_post(v0, v1, r0, r1, name, ins, out),
-        Opcode::Newtable => done && (out is Err && v0.made is Err ==> r1.regs == r0.regs)
-            && (out is Ok ==> v0.made is Ok && r1.regs@ == r0.regs@.update(a, v0.made->Ok_0) && r1.pc == r0.pc + 1),
+        Opcode::Newtable => done && if r0.pc >= r0.codelen || r0.extra_word is None {
+            silent && out == Err::<Option<Step>, Error>(raw()) && r1 == fetched(r0)
+        } else {
+            logged(v0, v1, Ev::Table(ins, r0.extra_word->0)) && match v0.made {
+                Ok(v) => written(fetched(r0), r1, a, v, out is Ok),
+                Err(e) => out == Err::<Option<Step>, Error>(e) && r1 == fetched(r0),
+            }
+        },
         Opcode::Unm | Opcode::Bnot | Opcode::Not | Opcode::Len => unary_post(v0, v1, r0, r1, name, ins, out),
         Opcode::Concat => silent && done && ((out is Ok) == (b >= 2))
             && r1 == if b >= 2 { Frame { concat: Some((ins.ra, (a + b) as usize)), ..r0 } } else { r0 },
@@ -1789,13 +1861,28 @@ spec fn step_post(v0: Lua, v1: Lua, r0: Frame, r1: Frame, name: Opcode, ins: Ins
         },
         // A generic for call publishes the call site and parks C results at
         // A+3 without writing any register.
-        Opcode::Tforcall => r1.regs == r0.regs && r1.pc == r0.pc && (out is Ok ==>
-            a + 3 < r0.regs.len()
-            && v1.log@ == v0.log@.push(Ev::Expose((r0.pc - 1) as usize, ins.ra)).push(Ev::CheckIterator(r0.regs@[a]))
-            && r1.suspension.waiting == Some(Destination::Results((a + 3) as usize, (ins.rc + 1) as usize))
-            && iterates(out, r0.regs@[a], seq![r0.regs@[a + 1], r0.regs@[a + 3]])),
-        Opcode::Tforloop => silent && done && r1.regs == r0.regs && (out is Ok ==> a + 3 < r0.regs.len()
-            && r1.pc == if r0.regs@[a + 3] != Value::Nil { r0.pc - ins.ubx } else { r0.pc as int }),
+        Opcode::Tforcall => {
+            let expose = v0.log@.push(Ev::Expose((r0.pc - 1) as usize, ins.ra));
+            match got(r0.regs@, a) {
+                Err(e) => v1.log@ == expose && out == Err::<Option<Step>, Error>(e) && r1 == r0,
+                Ok(f) => v1.log@ == expose.push(Ev::CheckIterator(f)) && match v0.unit {
+                    Err(e) => out == Err::<Option<Step>, Error>(e) && r1 == r0,
+                    Ok(()) => if a + 3 >= r0.regs.len() {
+                        out == Err::<Option<Step>, Error>(raw()) && r1 == r0
+                    } else {
+                        let dest = Destination::Results((a + 3) as usize, (ins.rc + 1) as usize);
+                        r1 == Frame { suspension: Suspension { waiting: Some(dest), ..r0.suspension }, ..r0 }
+                            && iterates(out, f, seq![r0.regs@[a + 1], r0.regs@[a + 3]])
+                    },
+                },
+            }
+        },
+        Opcode::Tforloop => silent && done && match got(r0.regs@, a + 3) {
+            Err(e) => out == Err::<Option<Step>, Error>(e) && r1 == r0,
+            Ok(Value::Nil) => out is Ok && r1 == r0,
+            Ok(_) => (out is Ok) == target(r0, -(ins.ubx as int))
+                && r1 == if out is Ok { moved(r0, r0.pc - ins.ubx) } else { r0 },
+        },
         Opcode::Closure => logged(v0, v1, Ev::Closure(ins.ubx)) && load(v0.made),
         Opcode::Getvarg => logged(v0, v1, Ev::Hidden(ins.rc)) && load(v0.made),
         Opcode::Errnnil => done && r1 == r0 && silent && match got(r0.regs@, a) {

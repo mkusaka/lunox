@@ -188,15 +188,19 @@ pub(crate) fn relational(op: &str) -> bool {
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires sane(old(g)@), dest < 255, dest < old(g)@.stack,
     ensures out.is_ok() ==> grows(old(g)@, final(g)@)
-        && (value is Float || yields(old(g)@.code.len() as int, final(g)@, constant(value), dest as int, 255, true)),
+        && yields(old(g)@.code.len() as int, final(g)@, constant(value), dest as int, 255, true)
+        && (value is Float ==> float_words(final(g)@, old(g)@.code.len() as int, dest as int, value->Float_0.to_bits_spec())),
 ))]
 pub(crate) fn load(g: &mut Generator<'_>, dest: usize, value: Constant) -> Result<()> {
     #[cfg(verus_keep_ghost)]
-    proof_decl! { let ghost start = g@; }
+    proof_decl! { let ghost start = g@; let ghost input = value; }
     if let Some((op, biased)) = small_load(&value) {
         g.emit_bx(op, dest, biased)?;
         #[cfg(verus_keep_ghost)]
-        proof! { small_loaded(start, g@, value, dest as int); }
+        proof! {
+            small_loaded(start, g@, value, dest as int);
+            if let Constant::Float(f) = value { emitted_immediate_float(start, g@, dest as int, f); }
+        }
         return Ok(());
     }
     let index = g.constant(value);
@@ -204,7 +208,10 @@ pub(crate) fn load(g: &mut Generator<'_>, dest: usize, value: Constant) -> Resul
     proof_decl! { let ghost pooled = g@; }
     g.load_index(dest, index)?;
     #[cfg(verus_keep_ghost)]
-    proof! { pool_loaded(start, pooled, g@, value, index as int, dest as int); }
+    proof! {
+        pool_loaded(start, pooled, g@, input, index as int, dest as int);
+        if let Constant::Float(f) = input { emitted_pool_float(start, pooled, g@, dest as int, f, index as int); }
+    }
     Ok(())
 }
 
@@ -508,7 +515,15 @@ pub(crate) fn compare(
         None => scratch,
     };
     let word = if let Some((n, float)) = small {
-        compare_small(op, byte(a)?, n, float, jump_on_true)
+        let word = compare_small(op, byte(a)?, n, float, jump_on_true);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            if value is Float && word.is_some() {
+                assert(float_result(value->Float_0.to_bits_spec()) == Value::FloatImmediate(n));
+                assert(against_float(word.unwrap(),op@,a as int,value,jump_on_true));
+            }
+        }
+        word
     } else if let Some(index) = pooled {
         compare_pool(op, byte(a)?, byte(index)?, jump_on_true)
     } else if local.is_some() {
@@ -539,6 +554,10 @@ pub(crate) fn compare(
     g.push(word);
     #[cfg(verus_keep_ghost)]
     proof! {
+        if value is Float && (small.is_some() || pooled.is_some()) {
+            words();
+            assert(against_float(word,op@,a as int,value,jump_on_true));
+        }
         comparison(start, ready, read, g@, *expr, op@, var, *literal, swap, value, local, a as int, scratch as int,
             jump_on_true, word, small.is_some() || pooled.is_some());
     }
@@ -1116,6 +1135,13 @@ pub(crate) fn read(g: &mut Generator<'_>, dest: usize, place: Place) -> Result<(
         &&& grows(old(g)@, final(g)@) && dest < 255 && dest < final(g)@.stack
         &&& old(g)@.top <= dest ==> emits(old(g)@, final(g)@, *expr, dest as int, dest as int, false)
         &&& direct(*expr, old(g)@.scope) ==> emits(old(g)@, final(g)@, *expr, dest as int, 255, true)
+        &&& *expr is Float ==> float_words(final(g)@, old(g)@.code.len() as int, dest as int, (*expr)->Float_0.to_bits_spec())
+        &&& *expr is Table ==> {
+            let fields = (*expr)->Table_0@;
+            table_lowering::constructor_header(old(g)@, final(g)@, fields, dest as int)
+                && (!table_lowering::open_field(fields) ==>
+                    table_lowering::constructed(old(g)@, final(g)@, fields, dest as int))
+        }
     }),
     decreases expr, 3int,
 ))]
@@ -1182,7 +1208,10 @@ pub(crate) fn expression(g: &mut Generator<'_>, expr: &Expr, dest: usize) -> Res
         Expr::Table(fields) => {
             g.constructor(fields, dest)?;
             #[cfg(verus_keep_ghost)]
-            proof! { no_value(start, begin, g@, *expr, dest as int); }
+            proof! {
+                no_value(start, begin, g@, *expr, dest as int);
+                table_lowering::constructor_expression(start, begin, g@, fields@, dest as int);
+            }
             Ok(())
         }
         Expr::Index(table, key) if g.hidden_table(table) => {

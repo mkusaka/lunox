@@ -25,6 +25,12 @@ pub(crate) closed spec fn ended(g: Gen, x: Ctx, code: Seq<u32>, c: Snapshot, d: 
     reaches(x.l, code, c, d) && d.3 == g.code.len() && d.0.len() == c.0.len() && store(g, x, d) == t
 }
 
+pub(super) proof fn ended_at(g: Gen, x: Ctx, code: Seq<u32>, c: Snapshot, d: Snapshot, t: Store)
+    requires ended(g,x,code,c,d,t),
+    ensures reaches(x.l,code,c,d), d.3==g.code.len(), store(g,x,d)==t,
+{
+}
+
 // The simulation theorem for a statement. Scratch registers above the
 // locals are free afterwards.
 pub(crate) closed spec fn performs(a: Gen, b: Gen, act: Act) -> bool {
@@ -289,38 +295,57 @@ pub(crate) closed spec fn keeps_receivers(x: Ctx, refs: Seq<Ref>, before: Store,
 }
 
 // Evaluate the value above the place's registers, then store it.
-pub(crate) closed spec fn field_stored(a: Gen, b: Gen, p: Place, e: Expr) -> bool {
+pub(crate) closed spec fn field_stored(a: Gen, b: Gen, p: Place, e: Expr, lo: int) -> bool {
     forall |x: Ctx, code: Seq<u32>, c: Snapshot, r: Ref| #[trigger] starts(a.code.len() as int, b, x, code, c)
         && #[trigger] denotes(x, c.0, p, r) && eval(e, a.scope, x, store(b, x, c)).is_some()
-        && keeps_receiver(x, r, store(b, x, c).outside, eval(e, a.scope, x, store(b, x, c)).unwrap().1.outside)
+        && (!(p is Upfield) || keeps_receiver(x, r, store(b, x, c).outside, eval(e, a.scope, x, store(b, x, c)).unwrap().1.outside))
         && put_ref(x, eval(e, a.scope, x, store(b, x, c)).unwrap().1, r,
             eval(e, a.scope, x, store(b, x, c)).unwrap().0).is_some() ==>
         exists |d: Snapshot| #[trigger] field_done(x, code, c, d, r, eval(e, a.scope, x, store(b, x, c)).unwrap().0,
-            eval(e, a.scope, x, store(b, x, c)).unwrap().1, b.code.len() as int, a.top)
+            eval(e, a.scope, x, store(b, x, c)).unwrap().1, b.code.len() as int, lo)
 }
 
-proof fn constant_field(a: Gen, mid: Gen, b: Gen, op: Op, t: usize, i: usize, e: Expr, k: Constant, at: int)
+pub(super) proof fn run_field_store(a: Gen, b: Gen, x: Ctx, code: Seq<u32>, c: Snapshot, p: Place, r: Ref,
+                                     e: Expr, lo: int, v: Value, s: Store) -> (d: Snapshot)
+    requires field_stored(a,b,p,e,lo), starts(a.code.len() as int,b,x,code,c), denotes(x,c.0,p,r),
+        eval(e,a.scope,x,store(b,x,c))==Some((v,s)), put_ref(x,s,r,v).is_some(), 0<=b.top<=lo,
+        p is Upfield ==> keeps_receiver(x,r,store(b,x,c).outside,s.outside),
+    ensures reaches(x.l,code,c,d), d.3==b.code.len(), frame(x,c.0,d.0,lo,0,false),
+        store(b,x,d)==put_ref(x,s,r,v).unwrap(),
+{
+    let d=choose |d:Snapshot| #[trigger] field_done(x,code,c,d,r,v,s,b.code.len() as int,lo);
+    eval_locals(e,a.scope,x,store(b,x,c));
+    assert(s.locals==c.0.take(b.top));
+    assert(c.0.take(b.top).len()==b.top && d.0.take(b.top).len()==b.top);
+    assert forall |j:int| 0<=j<b.top implies #[trigger] d.0.take(b.top)[j]==s.locals[j] by {
+        assert(d.0[j]==c.0[j]);
+    }
+    assert(d.0.take(b.top) =~= s.locals);
+    d
+}
+
+proof fn constant_field(a: Gen, mid: Gen, b: Gen, op: Op, t: usize, i: usize, e: Expr, k: Constant, at: int, lo: int)
     requires
         sane(a), extended(a, mid), stands_constant(e, k), 0 <= at < mid.constants.len(), same_constant(mid.constants[at], k),
         emitted(mid, b, op.number(), t as int, i as int, at, true),
-    ensures grows(a, b), forall |p: Place| #[trigger] field_of(op, t, i) == Some(p) ==> field_stored(a, b, p, e),
+    ensures grows(a, b), forall |p: Place| #[trigger] field_of(op, t, i) == Some(p) ==> field_stored(a, b, p, e, lo),
 {
     grown(a, mid, b);
     if let Some(p) = field_of(op, t, i) {
         assert forall |x: Ctx, code: Seq<u32>, c: Snapshot, r: Ref| #[trigger] starts(a.code.len() as int, b, x, code, c)
             && #[trigger] denotes(x, c.0, p, r) && eval(e, a.scope, x, store(b, x, c)).is_some()
-            && keeps_receiver(x, r, store(b, x, c).outside, eval(e, a.scope, x, store(b, x, c)).unwrap().1.outside)
+            && (!(p is Upfield) || keeps_receiver(x, r, store(b, x, c).outside, eval(e, a.scope, x, store(b, x, c)).unwrap().1.outside))
             && put_ref(x, eval(e, a.scope, x, store(b, x, c)).unwrap().1, r,
                 eval(e, a.scope, x, store(b, x, c)).unwrap().0).is_some() implies
             exists |d: Snapshot| #[trigger] field_done(x, code, c, d, r, eval(e, a.scope, x, store(b, x, c)).unwrap().0,
-                eval(e, a.scope, x, store(b, x, c)).unwrap().1, b.code.len() as int, a.top) by {
+                eval(e, a.scope, x, store(b, x, c)).unwrap().1, b.code.len() as int, lo) by {
             assert(code[c.3] == b.code[c.3]);
             assert(b.constants[at] == mid.constants[at]);
             assert(x.l.constants@[at] == constant_value(b.constants[at], x.l));
             store_step(b, x, code, c, p, r, at, true);
             let d = written(x, c, r, x.l.constants@[at], c.3 + 1);
             let out = eval(e, a.scope, x, store(b, x, c)).unwrap();
-            field_committed(x, code, c, c, d, r, out.0, out.1, b.code.len() as int, a.top);
+            field_committed(x, code, c, c, d, r, out.0, out.1, b.code.len() as int, lo);
         }
     }
 }
@@ -331,7 +356,7 @@ proof fn register_field(a: Gen, begin: Gen, read: Gen, b: Gen, op: Op, t: usize,
         emitted(read, b, op.number(), t as int, i as int, reg, false),
     ensures
         grows(a, b),
-        forall |p: Place| #[trigger] field_of(op, t, i) == Some(p) && settled(p, lo) ==> field_stored(a, b, p, e),
+        forall |p: Place| #[trigger] field_of(op, t, i) == Some(p) && settled(p, lo) ==> field_stored(a, b, p, e, lo),
 {
     grown(a, begin, read);
     grown(a, read, b);
@@ -341,11 +366,11 @@ proof fn register_field(a: Gen, begin: Gen, read: Gen, b: Gen, op: Op, t: usize,
         if settled(p, lo) {
             assert forall |x: Ctx, code: Seq<u32>, c: Snapshot, r: Ref| #[trigger] starts(start, b, x, code, c)
                 && #[trigger] denotes(x, c.0, p, r) && eval(e, a.scope, x, store(b, x, c)).is_some()
-                && keeps_receiver(x, r, store(b, x, c).outside, eval(e, a.scope, x, store(b, x, c)).unwrap().1.outside)
+                && (!(p is Upfield) || keeps_receiver(x, r, store(b, x, c).outside, eval(e, a.scope, x, store(b, x, c)).unwrap().1.outside))
                 && put_ref(x, eval(e, a.scope, x, store(b, x, c)).unwrap().1, r,
                     eval(e, a.scope, x, store(b, x, c)).unwrap().0).is_some() implies
                 exists |d: Snapshot| #[trigger] field_done(x, code, c, d, r, eval(e, a.scope, x, store(b, x, c)).unwrap().0,
-                    eval(e, a.scope, x, store(b, x, c)).unwrap().1, b.code.len() as int, a.top) by {
+                    eval(e, a.scope, x, store(b, x, c)).unwrap().1, b.code.len() as int, lo) by {
                 let s = store(b, x, c);
                 earlier(start, read, b, x, code, c);
                 let d = run(start, read, meaning(e, a.scope), reg, low, false, x, code, c);
@@ -355,7 +380,7 @@ proof fn register_field(a: Gen, begin: Gen, read: Gen, b: Gen, op: Op, t: usize,
                 store_step(b, x, code, d, p, r, reg, false);
                 let f = written(x, d, r, out.0, d.3 + 1);
                 join(x.l, code, c, d, f);
-                field_committed(x, code, c, d, f, r, out.0, out.1, b.code.len() as int, a.top);
+                field_committed(x, code, c, d, f, r, out.0, out.1, b.code.len() as int, lo);
             }
         }
     }
@@ -367,7 +392,7 @@ proof fn register_field(a: Gen, begin: Gen, read: Gen, b: Gen, op: Op, t: usize,
 proof fn kept_place(x: Ctx, a: Seq<Value>, b: Seq<Value>, p: Place, r: Ref, lo: int)
     requires
         frame(x, a, b, lo, 0, false), denotes(x, a, p, r), settled(p, lo), x.l.regs.len() <= a.len(),
-        keeps_receiver(x, r, a.skip(x.l.regs.len() as int), b.skip(x.l.regs.len() as int)),
+        p is Upfield ==> keeps_receiver(x, r, a.skip(x.l.regs.len() as int), b.skip(x.l.regs.len() as int)),
         forall |i: int| 0 <= i < x.l.up.len() ==> x.l.regs.len() <= #[trigger] x.l.up@[i] < a.len(),
     ensures denotes(x, b, p, r),
 {
@@ -1255,8 +1280,8 @@ proof fn stored_all(a: Gen, ready: Gen, b: Gen, places: Seq<Place>, values: Seq<
     }
 }
 
-proof fn one_field(a: Gen, b: Gen, places: Seq<Place>, values: Seq<Expr>)
-    requires places.len() == 1, values.len() == 1, grows(a, b), field_stored(a, b, places[0], values[0]),
+proof fn one_field(a: Gen, b: Gen, places: Seq<Place>, values: Seq<Expr>, lo: int)
+    requires places.len() == 1, values.len() == 1, grows(a, b), a.top <= lo, field_stored(a, b, places[0], values[0], lo),
         !(places[0] is Local || places[0] is Upvalue),
     ensures fills(a, b, places, values),
 {
@@ -1274,7 +1299,7 @@ proof fn one_field(a: Gen, b: Gen, places: Seq<Place>, values: Seq<Expr>)
         assert(vs[0] == v);
         assert(keeps_receiver(x, refs[0], s.outside, u.outside));
         puts_one(x, u, refs, vs);
-        let d = choose |d: Snapshot| #[trigger] field_done(x, code, c, d, refs[0], v, u, b.code.len() as int, a.top);
+        let d = choose |d: Snapshot| #[trigger] field_done(x, code, c, d, refs[0], v, u, b.code.len() as int, lo);
         eval_locals(values[0], a.scope, x, s);
         assert(d.0.take(b.top) =~= u.locals);
         assert(ended(b, x, code, c, d, put_ref(x, u, refs[0], v).unwrap()));
@@ -1430,6 +1455,27 @@ pub(crate) closed spec fn scoped(a: Gen, b: Gen, names: Seq<String>) -> bool {
         && b.scope.locals[n + i].1 == a.top + i
 }
 
+pub(crate) closed spec fn close_declaration(a:Gen,b:Gen,names:Seq<String>,values:Seq<Expr>,i:int) -> bool {
+    0<=i<names.len() && exists |mid:Gen| #[trigger] scoped(a,mid,names)
+        && performs(a,mid,declaration(names,values,a.scope))
+        && emitted(mid,b,55,a.top+i,0,0,false)
+}
+
+proof fn declared_close(a:Gen,mid:Gen,b:Gen,names:Seq<String>,values:Seq<Expr>,i:int)
+    requires 0<=i<names.len(), scoped(a,mid,names), performs(a,mid,declaration(names,values,a.scope)),
+        emitted(mid,b,55,a.top+i,0,0,false),
+    ensures close_declaration(a,b,names,values,i),
+{
+}
+
+// The no-registration arm of TBC: nil and false leave the frame alone.
+proof fn tbc_inactive(a:Gen,b:Gen,base:int,regs:Seq<Value>,pool:Seq<Value>)
+    requires emitted(a,b,55,base,0,0,false), 0<=base<regs.len(), !live(regs[base]),
+    ensures crate::trace(b.code,pool,regs,a.code.len() as int,1)==Some((regs,b.code.len() as int)),
+{
+    reveal_with_fuel(crate::trace,2);
+}
+
 pub(crate) closed spec fn declared(a: Gen, b: Gen, names: Seq<String>) -> bool {
     scoped(a, b, names) && b == (Gen { scope: b.scope, top: b.top, ..a })
 }
@@ -1483,7 +1529,7 @@ proof fn all_declared(a: Gen, ready: Gen, b: Gen, names: Seq<String>, values: Se
 // reads. What the callee does with the window is any effect at all.
 
 // A call or `...` last in a list leaves all its values.
-pub(crate) closed spec fn opens(e: Expr) -> bool { e is Call || e is Method || e is Vararg }
+pub(crate) open spec fn opens(e: Expr) -> bool { e is Call || e is Method || e is Vararg }
 
 pub(crate) closed spec fn tail_open(es: Seq<Expr>) -> bool { es.len() > 0 && opens(es.last()) }
 
@@ -2284,9 +2330,9 @@ proof fn appended(a: Gen, m: Gen, b: Gen, es1: Seq<Expr>, es2: Seq<Expr>, base: 
 
 // The scope after a statement and the store it leaves, when it runs to its
 // end.
-pub(crate) enum Outcome { Normal, Broke, Returned(Seq<Value>) }
+pub(crate) enum Outcome { Normal, Broke, Goto(Seq<char>), Returned(Seq<Value>) }
 
-// A statement or a block can fall through, break or return values.
+// An abrupt exit is propagated until a construct handles it.
 pub(crate) type Run = Option<(Outcome, Store)>;
 pub(crate) type Blocks = spec_fn(Ctx, Store) -> Run;
 pub(crate) type Step = Option<(Scope, Outcome, Store)>;
@@ -2414,6 +2460,8 @@ pub(crate) closed spec fn stmt_step(st: Stmt, g: Scope, x: Ctx, s: Store) -> Ste
             kept(g, left(counted(name, first, last, *step, body, g))(x, s)),
         Stmt::ForIn(names, vals, body) => kept(g, generic_done(names@, vals@, iterator_body(body), g, x, s)),
         Stmt::Break => Some((g, Outcome::Broke, s)),
+        Stmt::Label(_) => Some((g, Outcome::Normal, s)),
+        Stmt::Goto(name) => Some((g, Outcome::Goto(name@), s)),
         Stmt::Return(es) => match argument_values(es@, g, x, s) {
             Some((vs, t)) => Some((g, Outcome::Returned(vs), t)), None => None,
         },
@@ -2445,7 +2493,14 @@ pub(crate) closed spec fn block_run(b: Block, g: Scope, x: Ctx, s: Store) -> Run
 }
 
 pub(crate) closed spec fn block_meaning(b: Block, g: Scope) -> Blocks { |x: Ctx, s: Store| block_run(b, g, x, s) }
-pub(crate) closed spec fn empty_block(b: Block) -> bool { b@.len() == 0 }
+pub(crate) open spec fn empty_block(b: Block) -> bool { b@.len() == 0 }
+
+pub(super) proof fn empty_do(st:Stmt,g:Scope,x:Ctx,s:Store)
+    requires st is Do, empty_block(st->Do_0),
+    ensures stmt_step(st,g,x,s)==Some((g,Outcome::Normal,s)),
+{
+    assert(s.locals.take(s.locals.len() as int) =~= s.locals);
+}
 
 // The words a break jumps from, between these two states.
 pub(crate) closed spec fn stopped(a: Gen, b: Gen, i: int) -> bool {
@@ -2481,6 +2536,7 @@ pub(crate) closed spec fn arrived(a: Gen, b: Gen, x: Ctx, code: Seq<u32>, c: Sna
         Outcome::Returned(vs) => return_trace(x.l, code, c, d, vs, store_heap(t))
             && a.code.len() <= d.3 < b.code.len() && d.0.len() == c.0.len()
             && d.0.take(a.top) == clip(t, a.top).locals,
+        Outcome::Goto(_) => false,
     }
 }
 
@@ -2876,6 +2932,36 @@ proof fn fixed_call_emitted(a: Gen, b: Gen, expr: Expr, base: int, count: int)
         assert(holds(x, code, c, e, out.0, base, b.code.len() as int));
         assert(reflects(b, x, c, e, out.1));
     }
+}
+
+// Expose the prepared operands without asking for an all-results reply
+// inside the fixed window. The enclosing open consumer chooses its model.
+pub(super) proof fn open_call_input(a:Gen,b:Gen,e:Expr,base:int,x:Ctx,code:Seq<u32>,c:Snapshot)
+    -> (r:(Snapshot,Snapshot,Option<int>,nat))
+    requires 0<=base, calls_with(a,b,e,base,68,0,false), starts(a.code.len() as int,b,x,code,c),
+        call_window(e,a.scope,x,store(a,x,c)).is_some(),
+        super::super::calls::external(&x.l,call_window(e,a.scope,x,store(a,x,c)).unwrap().0[0]),
+    ensures ({
+        let (first,d,top,n)=r;
+        let (args,s)=call_window(e,a.scope,x,store(a,x,c)).unwrap();
+        &&& reaches(x.l,code,c,first) && open_run(x.l,first,code,None,n)==Some((d,top))
+        &&& d.3==b.code.len()-1 && a_of(code[d.3])==base && c_of(code[d.3])==0
+        &&& call_limit(x.l,d,code,top)==Some(base+args.len())
+        &&& d.0.subrange(base,base+args.len())==args && heap(x.l,d)==store_heap(s)
+        &&& s.locals==store(a,x,c).locals
+        &&& frame(x,c.0,d.0,base,0,false)
+    }),
+{
+    let start=a.code.len() as int;
+    let (m,k)=choose |m:Gen,k:int| #[trigger] operands(a,m,e,base,k) && grows(a,m)
+        && appended_word(m,b,68,base,k,0,false);
+    grown(a,m,b);
+    earlier(start,m,b,x,code,c);
+    let (first,d,top,n)=prepare_input(a,m,e,base,k,x,code,c);
+    assert(code[d.3]==b.code[d.3]);
+    let (args,s)=call_window(e,a.scope,x,store(a,x,c)).unwrap();
+    assert(d.0[base]==args[0]);
+    (first,d,top,n)
 }
 
 proof fn open_call_emitted(a: Gen, b: Gen, expr: Expr, base: int)
@@ -3595,8 +3681,8 @@ pub(crate) closed spec fn runs(a: Gen, b: Gen, act: Blocks) -> bool {
         }
 }
 
-// A run that neither returns nor has a pending break runs off its end.
-proof fn unbroken_runs(a: Gen, b: Gen, act: Blocks, x: Ctx, code: Seq<u32>, c: Snapshot)
+// Words with no pending break run off their end, as `performs` says.
+pub(super) proof fn unbroken_runs(a: Gen, b: Gen, act: Blocks, x: Ctx, code: Seq<u32>, c: Snapshot)
     requires runs(a, b, act), a.exits == b.exits, begins(a.code.len() as int, b, x, code, c),
         super::super::capture::detached(&x.l, a.top), act(x, store(a, x, c)).is_some(),
         !(act(x, store(a, x, c)).unwrap().0 is Returned),
@@ -3802,7 +3888,7 @@ proof fn served(x: Ctx, a: Gen, b: Gen)
     ensures serves(x, a),
 {
     assert forall |i: int| 0 <= i < a.constants.len() implies
-        #[trigger] a.constants[i] is Float || x.l.constants@[i] == constant_value(a.constants[i], x.l) by {
+        x.l.constants@[i] == constant_value(#[trigger] a.constants[i], x.l) by {
         assert(b.constants[i] == a.constants[i]);
     }
     assert forall |i: int| 0 <= i < a.captured.len() implies #[trigger] x.cap[i] == a.captured[i] by {
@@ -4649,7 +4735,7 @@ proof fn repeat_tested(a: Gen, h: Gen, r: Gen, w: Gen, test: Expr, x: Ctx, code:
     assert(serves(x, r)) by {
         assert(serves(x, av));
         assert forall |i: int| 0 <= i < r.constants.len() implies
-            #[trigger] r.constants[i] is Float || x.l.constants@[i] == constant_value(r.constants[i], x.l) by {
+            x.l.constants@[i] == constant_value(#[trigger] r.constants[i], x.l) by {
             assert(av.constants[i] == r.constants[i]);
         }
     }
@@ -5008,7 +5094,7 @@ proof fn counted_passes(a: Gen, v1: Gen, v2: Gen, v3: Gen, p: Gen, q: Gen, w: Ge
         jumps_to(code, #[trigger] q.exits[j] as int, to) by { assert(v.exits[j] == q.exits[j]); }
     assert(serves(x, pq)) by {
         assert forall |i: int| 0 <= i < pq.constants.len() implies
-            #[trigger] pq.constants[i] is Float || x.l.constants@[i] == constant_value(pq.constants[i], x.l) by {
+            x.l.constants@[i] == constant_value(#[trigger] pq.constants[i], x.l) by {
             assert(av.constants[i] == pq.constants[i]);
         }
     }
@@ -5119,7 +5205,7 @@ proof fn counted_values(a: Gen, v1: Gen, v2: Gen, v3: Gen, w: Gen, first: Expr, 
     grown(a, v2, v3);
     assert(serves(x, v3)) by {
         assert forall |i: int| 0 <= i < v3.constants.len() implies
-            #[trigger] v3.constants[i] is Float || x.l.constants@[i] == constant_value(v3.constants[i], x.l) by {
+            x.l.constants@[i] == constant_value(#[trigger] v3.constants[i], x.l) by {
             assert(av.constants[i] == v3.constants[i]);
         }
     }
@@ -5258,4 +5344,13 @@ proof fn counted_step(a: Gen, b: Gen, st: Stmt, name: String, first: Expr, last:
 
 #[path = "../../src/kernels/statement.rs"]
 mod kernels;
-pub(crate) use kernels::{call, concat};
+pub(crate) use kernels::{call, concat, multiple, scope, store_field};
+
+verus! {
+pub(crate) proof fn constructor_places(t:usize,k:usize)
+    ensures field_of(Op::Settable,t,k)==Some(Place::Index(t,k)),
+        field_of(Op::Seti,t,k)==Some(Place::Integer(t,k)),
+        field_of(Op::Setfield,t,k)==Some(Place::Field(t,k)),
+{
+}
+}

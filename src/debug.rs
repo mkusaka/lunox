@@ -1,6 +1,6 @@
 //! Call/return hooks and inspection of active Lua functions.
 use super::{Key, Lua, Result, Slot, Value, Values, at, bytes, render};
-use crate::kernels::debug_indices::upvalue_replacement;
+use crate::kernels::debug_indices::{call_name_requested, upvalue_replacement};
 pub(super) use crate::kernels::frame_lookup::frame_index;
 use crate::kernels::hook_count::{
     count_event, end_hook, hook_flags, hook_top, take_named, transfer_status,
@@ -9,6 +9,9 @@ use crate::kernels::host_entries::short_span;
 use crate::kernels::host_upvalues::next_upvalue;
 use crate::kernels::info_options::info_extent;
 use crate::kernels::retry::overflow_site;
+use crate::kernels::scoped::scoped;
+use crate::kernels::transitions::exchange;
+use crate::scope_slot::ScopeSlot;
 use crate::stdlib::integer;
 use std::borrow::Cow;
 
@@ -490,6 +493,17 @@ impl DebugState {
     }
 }
 
+impl ScopeSlot<(bool, bool)> for Lua {
+    #[inline(always)]
+    fn swap_slot(&mut self, (busy, yieldable): (bool, bool)) -> (bool, bool) {
+        let state = &mut self.debug_state;
+        (
+            exchange(&mut state.busy, busy),
+            exchange(&mut state.yieldable_hook, yieldable),
+        )
+    }
+}
+
 impl Lua {
     #[inline]
     pub(super) const fn open_registry(factories: &mut super::TableFactories) {
@@ -535,66 +549,71 @@ impl Lua {
             self.hook_function(self.threads.current)
         };
         if external || matches!(f, Value::Function(_) | Value::Native(_)) {
-            self.debug_state.busy = true;
-            let line = if event == "line" {
-                self.debug_state
-                    .sites
-                    .last()
-                    .map(CallSite::line)
-                    .filter(|line| *line >= 0)
-                    .map_or(Value::Nil, Value::Int)
-            } else {
-                Value::Nil
-            };
-            self.debug_state.yieldable_hook = matches!(event, "line" | "count");
-            // Register transfers already include the hook table. For
-            // instruction events, keep the suffix apart.
-            let instruction = matches!(event, "line" | "count")
-                && matches!(
-                    self.debug_state.sites.last().map(|s| &s.position),
-                    Some(Position::Byte(..))
-                );
-            let extra = if !external
-                && instruction
-                && let table @ Value::Table(_) = self.get_literal(self.registry, b"_HOOKKEY")
-            {
-                let mark = self.roots.mark();
-                self.debug_state.hook_window = Some(super::locals::HookWindow::new(
-                    self.debug_state.stack.len(),
-                    table,
-                    &mut self.roots,
-                ));
-                Some(mark)
-            } else {
-                None
-            };
-            #[cfg(feature = "c-host")]
-            let result = if external {
-                self.host_hook(self.debug_state.hook_token, event, line)
-            } else {
-                self.library_name(event.as_bytes()).and_then(|()| {
-                    let args = vec![bytes(event), line];
-                    self.with_native_call(|vm| vm.call_named(f, args, Some(("?", "hook"))))
-                })
-            };
-            #[cfg(not(feature = "c-host"))]
-            let result = self.with_native_call(|vm| {
-                vm.call_named(f, vec![bytes(event), line], Some(("?", "hook")))
+            let yieldable = matches!(event, "line" | "count");
+            let (result, _) = scoped(self, Some((true, yieldable)), |vm: &mut Self| {
+                vm.run_hook(f, external, event)
             });
-            if let Some(mark) = extra {
-                self.debug_state.hook_window = None;
-                self.roots.restore(mark);
-            }
-            let state = &mut self.debug_state;
-            end_hook(
-                &mut state.busy,
-                &mut state.yieldable_hook,
-                &mut state.hook_yield,
-                result.is_err(),
-            );
             result?;
         }
         Ok(())
+    }
+
+    fn run_hook(&mut self, f: Value, external: bool, event: &str) -> Result<()> {
+        let line = if event == "line" {
+            self.debug_state
+                .sites
+                .last()
+                .map(CallSite::line)
+                .filter(|line| *line >= 0)
+                .map_or(Value::Nil, Value::Int)
+        } else {
+            Value::Nil
+        };
+        // Register transfers already include the hook table. For
+        // instruction events, keep the suffix apart.
+        let instruction = matches!(event, "line" | "count")
+            && matches!(
+                self.debug_state.sites.last().map(|s| &s.position),
+                Some(Position::Byte(..))
+            );
+        let extra = if !external
+            && instruction
+            && let table @ Value::Table(_) = self.get_literal(self.registry, b"_HOOKKEY")
+        {
+            let mark = self.roots.mark();
+            self.debug_state.hook_window = Some(super::locals::HookWindow::new(
+                self.debug_state.stack.len(),
+                table,
+                &mut self.roots,
+            ));
+            Some(mark)
+        } else {
+            None
+        };
+        #[cfg(feature = "c-host")]
+        let result = if external {
+            self.host_hook(self.debug_state.hook_token, event, line)
+        } else {
+            self.library_name(event.as_bytes()).and_then(|()| {
+                let args = vec![bytes(event), line];
+                self.with_native_call(|vm| vm.call_named(f, args, Some(("?", "hook"))))
+            })
+        };
+        #[cfg(not(feature = "c-host"))]
+        let result = self
+            .with_native_call(|vm| vm.call_named(f, vec![bytes(event), line], Some(("?", "hook"))));
+        if let Some(mark) = extra {
+            self.debug_state.hook_window = None;
+            self.roots.restore(mark);
+        }
+        let state = &mut self.debug_state;
+        end_hook(
+            &mut state.busy,
+            &mut state.yieldable_hook,
+            &mut state.hook_yield,
+            result.is_err(),
+        );
+        result.map(|_| ())
     }
 
     pub(super) fn count_hook(&mut self) -> Result<()> {
@@ -1339,7 +1358,12 @@ impl Lua {
                     return Ok(Value::Nil);
                 };
                 let f = &state.stack[index];
-                if opts.contains(&b'n')
+                if let Some(locals) = state.locals.iter().rev().nth(level as usize) {
+                    extraargs = i64::from(locals.redirects);
+                    tail_call = locals.tail_call;
+                    transfer = locals.transfer;
+                }
+                if call_name_requested(opts.contains(&b'n'), tail_call)
                     && let Some((label, kind)) = self.inspected_name(state, index)
                 {
                     let text = std::rc::Rc::new(label.to_vec());
@@ -1352,11 +1376,6 @@ impl Lua {
                     }
                     name = Value::Bytes(text);
                     namewhat = kind;
-                }
-                if let Some(locals) = state.locals.iter().rev().nth(level as usize) {
-                    extraargs = i64::from(locals.redirects);
-                    tail_call = locals.tail_call;
-                    transfer = locals.transfer;
                 }
                 currentline = state
                     .sites

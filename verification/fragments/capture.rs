@@ -77,6 +77,12 @@ pub(super) closed spec fn detached(l:&Layout,base:int) -> bool {
         ==> !(base<=#[trigger] address(l,l.descriptors@[p]@[i])<l.regs.len())
 }
 
+pub(super) proof fn detached_without_children(l:&Layout,base:int)
+    requires l.descriptors.len()==0,
+    ensures detached(l,base),
+{
+}
+
 pub(super) proof fn detached_above(l:&Layout,base:int,from:int)
     requires detached(l,base), base<=from,
     ensures detached(l,from),
@@ -98,6 +104,11 @@ pub(super) closed spec fn admitted(l:&Layout,cells:Seq<Value>,log:Seq<super::Ent
 
 pub(super) closed spec fn writes(cells:Seq<Value>,id:usize,w:u32) -> Seq<Value> {
     cells.update(crate::a_of(w),Value::Closure(id,crate::bx_of(w) as usize))
+}
+
+pub(super) proof fn closure_write(cells:Seq<Value>,id:usize,w:u32)
+    ensures writes(cells,id,w)==cells.update(crate::a_of(w),Value::Closure(id,crate::bx_of(w) as usize)),
+{
 }
 
 pub(super) fn create(l:&Layout,s:&mut super::State,w:u32) -> (refs:Vec<usize>)

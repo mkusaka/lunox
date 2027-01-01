@@ -11,10 +11,11 @@ use crate::kernels::arguments::{argument_gap, hole_prefix};
 use crate::kernels::concat::concat_window;
 use crate::kernels::constructor::list_key;
 use crate::kernels::continuation::error_argument;
+use crate::kernels::debug_indices::name_index_operand;
 use crate::kernels::detach_listed::detach_listed;
 use crate::kernels::dispatch::{
-    call, close_call, concat_step, execute, retry_arithmetic, return_values, set_list, vararg,
-    vararg_prep,
+    call, close_call, concat_step, dispatch_word, execute, retry_arithmetic, return_values,
+    set_list, vararg, vararg_prep,
 };
 use crate::kernels::fallback::arithmetic_operands;
 use crate::kernels::fetch::fetch_word;
@@ -1122,7 +1123,7 @@ impl Lua {
             return None;
         }
         self.debug_state.byte_line(r.function.clone(), r.pc - 1);
-        // Unlike luaL_where, luaG_addinfo marks errors without debug records.
+        // Lua still marks a runtime error when the prototype has no source.
         if r.function.proto.source.is_none() {
             Some(b"?:?: ".to_vec())
         } else {
@@ -1151,8 +1152,34 @@ impl Lua {
         self.operand_error(prefix, err, None)
     }
 
+    // An index type error is returned before running guest code. A
+    // handler on the initial receiver means the failing value was reached
+    // by redirection, not read from the instruction's register or upvalue.
+    fn index_error_names_operand(
+        &self,
+        r: &Frame,
+        err: &str,
+        original: impl FnOnce() -> Result<Value>,
+    ) -> bool {
+        let type_error = err.starts_with(super::meta::INDEX_ERROR_PREFIX);
+        let redirected = type_error && {
+            let op = Instruction(r.function.proto.code[r.pc - 1]).opcode();
+            let event = match op {
+                Ok(Opcode::Settabup | Opcode::Settable | Opcode::Seti | Opcode::Setfield) => {
+                    "__newindex"
+                }
+                _ => "__index",
+            };
+            original().is_ok_and(|value| self.metamethod(&value, event).is_some())
+        };
+        name_index_operand(type_error, redirected)
+    }
+
     #[cold]
     pub(crate) fn register_error(&mut self, r: &Frame, reg: usize, err: String) -> String {
+        if !self.index_error_names_operand(r, &err, || r.read(reg)) {
+            return self.instruction_error(r, err);
+        }
         let prefix = self.instruction_prefix(r);
         let label = super::symbols::register(&r.function.proto, r.pc - 1, reg);
         self.operand_error(prefix, err, label)
@@ -1160,6 +1187,9 @@ impl Lua {
 
     #[cold]
     pub(crate) fn upvalue_error(&mut self, r: &Frame, index: usize, err: String) -> String {
+        if !self.index_error_names_operand(r, &err, || self.upvalue(r, index)) {
+            return self.instruction_error(r, err);
+        }
         let prefix = self.instruction_prefix(r);
         let name = super::symbols::upvalue(&r.function.proto, index);
         self.operand_error(prefix, err, Some((name, "upvalue")))
@@ -1445,28 +1475,44 @@ impl Lua {
         Ok(())
     }
 
-    pub(crate) fn track_local(&self, r: &mut Frame, a: usize) -> Result<()> {
+    fn track_close(&mut self, r: &mut Frame, reg: usize, value: Option<&Value>) -> Result<()> {
         let pc = (r.pc - 1) as u32;
-        let name = r
-            .function
-            .proto
-            .debug
+        let debug = &r.function.proto.debug;
+        let name = debug
             .active_locals(pc)
-            .nth(a)
+            .nth(reg)
             .and_then(|v| v.name.as_deref())
-            .unwrap_or(b"?");
-        let cell = r.regs.get(a).ok_or("invalid register")?;
-        r.closers.add(
-            self,
-            a,
-            cell,
-            &cell.borrow(),
-            &String::from_utf8_lossy(name),
-        )
+            // Source lowering omits the synthetic iterator locals.
+            .unwrap_or(if value.is_some() && !debug.line_deltas.is_empty() {
+                b"(for state)"
+            } else {
+                b"(temporary)"
+            });
+        let cell = r.regs.get(reg).ok_or("invalid register")?;
+        let local;
+        let value = match value {
+            Some(value) => value,
+            None => {
+                local = cell.borrow();
+                &local
+            }
+        };
+        r.closers
+            .add(self, reg, cell, value, &String::from_utf8_lossy(name))
+            .map_err(|err| self.instruction_error(r, err))
     }
 
-    pub(crate) fn track_iterator(&self, r: &mut Frame, reg: usize, value: &Value) -> Result<()> {
-        r.closers.add(self, reg, &r.regs[reg], value, "(for state)")
+    pub(crate) fn track_local(&mut self, r: &mut Frame, reg: usize) -> Result<()> {
+        self.track_close(r, reg, None)
+    }
+
+    pub(crate) fn track_iterator(
+        &mut self,
+        r: &mut Frame,
+        reg: usize,
+        value: &Value,
+    ) -> Result<()> {
+        self.track_close(r, reg, Some(value))
     }
 
     #[cold]
@@ -1576,6 +1622,8 @@ impl Lua {
                     // through debug.setlocal, including across a suspension.
                     let start = Instruction(p.code[r.pc - 1]).a();
                     commit_return(start, &r.regs, &mut values).ok_or("invalid return registers")?;
+                    // The return hook reports these values, not the locals
+                    // published for the last close method.
                     if self.debug_state.hook_enabled
                         && let Some(locals) = self.debug_state.locals.last_mut()
                     {
@@ -1619,26 +1667,7 @@ impl Lua {
                 // The returned values begin at A, not at maxstacksize.
                 locals.registers(&f, r.pc - 1, &r.regs, extra, a);
             }
-            match name {
-                Opcode::Setlist => set_list(self, r, ins)?,
-                Opcode::Call | Opcode::Tailcall => {
-                    if let Some(step) = call(self, r, name, a, b, c)? {
-                        return Ok(step);
-                    }
-                }
-                Opcode::Return => {
-                    if let Some(step) = return_values(self, r, a, b)? {
-                        return Ok(step);
-                    }
-                }
-                Opcode::Varargprep => vararg_prep(self, r)?,
-                Opcode::Vararg => vararg(self, r, ins)?,
-                _ => {
-                    if let Some(step) = execute(self, r, name, ins)? {
-                        return Ok(step);
-                    }
-                }
-            }
+            dispatch_word!(self, r, name, ins, (a, b, c), step => return Ok(step));
         }
     }
 }
@@ -1648,6 +1677,82 @@ mod tests {
     use super::*;
     use crate::chunk::{Upvalue, dump};
     use crate::kernels::metamethod_site::concat_pair;
+
+    // Failed-close recovery snapshots the live markers and keeps detached
+    // markers across retries. Each of two nonadjacent registers has no marker
+    // (0), a live alias (1) or a detached slot (2).
+    #[test]
+    fn failed_close_detachment_keeps_markers_across_retries() {
+        for (low, high) in (0..3).flat_map(|low| (0..3).map(move |high| (low, high))) {
+            check_failed_close_detachment(low, high);
+        }
+    }
+
+    fn check_failed_close_detachment(low: u8, high: u8) {
+        use crate::chunk::NameOwners;
+
+        let proto = Proto {
+            max_stack: 3,
+            ..Proto::default()
+        };
+        let function = ByteFn::with_names(proto, Value::Nil, &NameOwners::new());
+        let mut frame = Frame::new(Rc::new(function), vec![]).unwrap();
+
+        let registers = [0, 2];
+        let targets = [Value::Table(1), Value::Table(2)];
+        let states = [low, high];
+        let mut originals = [None, None];
+        for (i, reg) in registers.into_iter().enumerate() {
+            frame.regs[reg].replace(targets[i].clone());
+            if states[i] != 0 {
+                let marker = if states[i] == 1 {
+                    frame.regs[reg].clone()
+                } else {
+                    // Equal payload, different slot. Only identity ties a
+                    // marker to its live register.
+                    slot(targets[i].clone())
+                };
+                originals[i] = Some(marker.clone());
+                frame.closers.registers.push(reg);
+                frame.closers.values.push(marker);
+            }
+        }
+
+        assert_eq!(frame.detach_failed_closers(), low == 1 || high == 1);
+        let mut detached = [None, None];
+        let mut marker_index = 0;
+        for (i, reg) in registers.into_iter().enumerate() {
+            assert!(*frame.regs[reg].borrow() == targets[i]);
+            if let Some(original) = &originals[i] {
+                let marker = &frame.closers.values[marker_index];
+                assert_eq!(frame.closers.registers[marker_index], reg);
+                assert!(!Rc::ptr_eq(&frame.regs[reg], marker));
+                assert_eq!(Rc::ptr_eq(original, marker), states[i] == 2);
+                detached[marker_index] = Some(marker.clone());
+                marker_index += 1;
+            }
+            frame.regs[reg].replace(Value::Nil);
+        }
+        assert_eq!(frame.closers.registers.len(), marker_index);
+        assert_eq!(frame.closers.values.len(), marker_index);
+
+        assert!(!frame.detach_failed_closers());
+        for (marker, saved) in frame.closers.values.iter().zip(detached) {
+            assert!(Rc::ptr_eq(marker, &saved.unwrap()));
+        }
+        if high != 0 {
+            assert!(matches!(frame.next_closer(), Some(Value::Table(2))));
+        }
+        assert!(!frame.detach_failed_closers());
+        if low != 0 {
+            assert!(matches!(frame.next_closer(), Some(Value::Table(1))));
+        }
+        assert!(frame.closers.registers.is_empty());
+        assert!(frame.closers_empty());
+        assert!(frame.next_closer().is_none());
+        assert!(!frame.detach_failed_closers());
+        assert!(frame.next_closer().is_none());
+    }
 
     #[test]
     fn metamethod_yields_commit_only_on_return_and_keep_the_error_site() -> Result<()> {
@@ -2447,50 +2552,72 @@ print(coroutine.resume(co))
 
     #[test]
     fn resuming_an_arithmetic_hook_uses_live_operands_before_the_next_tick() -> Result<()> {
-        let mut vm = Lua::new();
-        let mut values = vm.run(
-            br#"
-            local handler = function() return 42 end
-            return setmetatable({}, {__add = handler}), handler
-        "#,
-        )?;
-        let handler = values.pop().unwrap();
-        let operand = values.pop().unwrap();
-        let helper = Instruction(abc("MMBINI", 1, 129, 6)?);
+        let helper = Instruction(abc("MMBINI", 2, 129, 6)?);
         let proto = Proto {
-            max_stack: 2,
-            code: vec![abc("ADDI", 0, 1, 129)?, helper.0, abc("RETURN1", 0, 0, 0)?],
+            max_stack: 3,
+            code: vec![abc("ADDI", 1, 2, 129)?, helper.0, abc("RETURN1", 1, 0, 0)?],
             ..Proto::default()
         };
-        let mut frame = Frame::new(Rc::new(ByteFn::loaded(proto, Value::Nil)), vec![])?;
-        frame.pc = 2;
-        // The first opcode and hook have run. The suspended hook can change
-        // the operand before the helper looks up the metamethod.
-        assert!(matches!(
-            frame.suspension.pause_hook(Pause::Arithmetic(helper, 0)),
-            Step::HookYield
-        ));
-        frame.write(1, operand.clone())?;
-        frame.accept(vec![Value::Bool(false)])?;
-        vm.set_budget(Some(0));
-        match vm.step_frame_inner(&mut frame)? {
-            Step::Call(callee, args, _) => {
-                assert_eq!(callee, handler);
-                assert_eq!(args, [operand, Value::Int(2)]);
+        let function = Rc::new(ByteFn::loaded(proto, Value::Nil));
+        for (results, expected) in [
+            (vec![], Value::Nil),
+            (vec![Value::Int(42)], Value::Int(42)),
+            (vec![Value::Int(42), Value::Int(99)], Value::Int(42)),
+        ] {
+            let mut vm = Lua::new();
+            let mut values = vm.run(
+                br#"
+                local handler = function() return 42 end
+                return setmetatable({}, {__add = handler}), handler
+            "#,
+            )?;
+            let handler = values.pop().unwrap();
+            let operand = values.pop().unwrap();
+            let mut frame = Frame::new(function.clone(), vec![])?;
+            frame.pc = 2;
+            frame.write(0, Value::Int(11))?;
+            frame.write(1, Value::Int(22))?;
+            // The first opcode and hook have run. The suspended hook can
+            // change the operand before the helper looks up the metamethod.
+            assert!(matches!(
+                frame.suspension.pause_hook(Pause::Arithmetic(helper, 1)),
+                Step::HookYield
+            ));
+            frame.write(2, operand.clone())?;
+            frame.accept(vec![Value::Bool(false)])?;
+            vm.set_budget(Some(0));
+            match vm.step_frame_inner(&mut frame)? {
+                Step::Call(callee, args, _) => {
+                    assert_eq!(callee, handler);
+                    assert_eq!(args, [operand.clone(), Value::Int(2)]);
+                }
+                _ => panic!("expected the arithmetic metamethod call"),
             }
-            _ => panic!("expected the arithmetic metamethod call"),
-        }
-        assert!(!frame.paused_hook());
-        assert_eq!(frame.pc, 2);
-        assert_eq!(frame.read(0)?, Value::Nil);
+            assert!(!frame.paused_hook());
+            assert_eq!(frame.pc, 2);
+            assert_eq!(frame.read(1)?, Value::Int(22));
 
-        frame.accept(vec![Value::Int(42)])?;
-        assert_eq!(frame.read(0)?, Value::Int(42));
-        assert_eq!(
-            vm.step_frame_inner(&mut frame).err().as_deref(),
-            Some("execution budget exceeded")
-        );
-        assert_eq!(frame.pc, 2);
+            frame.accept(results)?;
+            assert_eq!(
+                frame.accept(vec![Value::Int(100)]).err().as_deref(),
+                Some("no suspended call")
+            );
+            assert_eq!(frame.read(0)?, Value::Int(11));
+            assert_eq!(frame.read(1)?, expected);
+            assert_eq!(frame.read(2)?, operand);
+            assert_eq!(
+                vm.step_frame_inner(&mut frame).err().as_deref(),
+                Some("execution budget exceeded")
+            );
+            assert_eq!(frame.pc, 2);
+
+            vm.set_budget(Some(1));
+            assert!(matches!(
+                vm.step_frame_inner(&mut frame)?,
+                Step::End(ByteExit::Return(values)) if values == [expected]
+            ));
+            assert_eq!(frame.pc, 3);
+        }
         Ok(())
     }
 

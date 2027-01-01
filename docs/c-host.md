@@ -147,7 +147,11 @@ Two differences remain, and the script normalizes only those.
   an empty library selection with a plain registry. It covers a missing
   preload table, a non-table entry and reuse of an existing table. Reusing
   the table leaves the second slot intact and keeps its userdata alive
-  during collection in the hook. The cached `luaL_openlibs` fixture
+  during collection in the hook. Creating the preload table in a fresh
+  registry also exposes the `_PRELOAD` key and registry table in slots
+  three and four. A registry with spare hash capacity leaves those slots
+  nil in the fixture. Full collection before the call clears all four
+  slots. The cached `luaL_openlibs` fixture
   covers a repeated open with plain registry, loaded and global tables.
   The first three slots contain the preload table and two copies of
   the last library. The fourth slot retains its userdata through a full
