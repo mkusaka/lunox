@@ -1988,13 +1988,14 @@ proof fn collector_safe(run:Seq<System>,steps:Seq<Transition>,i:int)
 fn mark_step<H:Collectable>(heap:&mut H,Ghost(s):Ghost<System>,Ghost(minor):Ghost<bool>)
     -> (out:Option<(BTreeSet<Object>,Vec<usize>)>)
     requires
-        lawful(), bounded(old(heap)),
+        lawful(), bounded(old(heap)), safe(s),
         graph(old(heap),roots(old(heap)))==lanes(s,minor),
         old(heap).registered()==s.registered.map_values(|r:Registration| r.0),
         old(heap).unswept()==s.work.len(), old(heap).unrun()==s.batch.len(),
     ensures
         out is None <==> s.work.len()>0 || s.batch.len()>0,
-        out is None ==> *final(heap)==*old(heap),
+        // A skipped mark is a step that changes nothing.
+        out is None ==> *final(heap)==*old(heap) && transition(s,s,Transition::Mutate),
         out matches Some(o) ==> {
             &&& s.work.len()==0 && s.batch.len()==0
             &&& o.1@==s.registered.filter(unreached(s,minor)).map_values(|r:Registration| r.0)
@@ -2006,6 +2007,11 @@ fn mark_step<H:Collectable>(heap:&mut H,Ghost(s):Ghost<System>,Ghost(minor):Ghos
 {
     let out=collect(heap);
     proof! {
+        reachable_least(held(s));
+        roots_reached(held(s));
+        assert(closed(held(s),reachable(held(s))));
+        assert forall |y:Object| #[trigger] objects(s.deferred).contains(y)
+            implies s.heap.roots.contains(y) by {}
         if out is Some {
             let o=out->0;
             collected_is_mark(&*old(heap),&*heap,o.0@,o.1@,s,minor,s.registered);
@@ -2138,15 +2144,17 @@ spec fn ids(regs:Seq<Registration>) -> Seq<usize> {
 // offer, called with the deferred lane already moved into pending. Its
 // refusal of an unstarted batch and the count it publishes are read from the
 // kernel, so a.batch is empty and the batch handed out is the deferred lane.
-fn offer_step<R:Reserving>(vm:&mut R,pending:Vec<usize>,Ghost(a):Ghost<System>)
-    -> (out:Option<Vec<usize>>)
+// h is the heap once the batch has left the deferred lane.
+fn offer_step<R:Reserving>(vm:&mut R,pending:Vec<usize>,Ghost(a):Ghost<System>,
+                           Ghost(h):Ghost<Heap<Object>>) -> (out:Option<Vec<usize>>)
     requires
         old(vm).deferred().len()==0, old(vm).unrun()==a.batch.len(), pending@==ids(a.deferred),
+        shrinks(a.heap,h),
     ensures
         final(vm).registered()==old(vm).registered(),
         match out {
             Some(batch) => {
-                let b=System { batch:a.deferred, deferred:Seq::empty(), ..a };
+                let b=System { batch:a.deferred, deferred:Seq::empty(), heap:h, ..a };
                 &&& transition(a,b,Transition::Offer)
                 &&& batch@==ids(b.batch) && final(vm).unrun()==b.batch.len()
                 &&& final(vm).deferred()==ids(b.deferred)
@@ -2180,14 +2188,16 @@ fn sweep_step<H:Sweeping>(heap:&mut H,budget:usize,charge:bool,Ghost(a):Ghost<Sy
     }
 }
 
-// run_batch hands batch_is_calls its outcome. added is what the marks inside
-// the handlers deferred, so only then is a.deferred known.
+// run_batch from a's batch. added is what the marks inside the handlers
+// deferred, so only after the run is a.deferred known.
 fn run_step<F:Finalizing>(vm:&mut F,pending:Vec<usize>,Ghost(a):Ghost<System>) -> (rest:Vec<usize>)
     requires pending@==ids(a.batch), old(vm).calls()==ids(a.called), safe(a),
     ensures
         final(vm).unrun()==0,
         exists |n:int,added:Seq<usize>|
-            #[trigger] batch_ran(old(vm),final(vm),pending@,rest@,n,added),
+            #[trigger] batch_ran(old(vm),final(vm),pending@,rest@,n,added)
+            && (added+old(vm).waiting()==ids(a.deferred)
+                ==> run_steps(final(vm),pending@,rest@,n,a)),
 {
     let ghost all=pending@;
     let rest=run_batch(vm,pending);
@@ -2241,6 +2251,21 @@ proof fn begun_calls(a:System,j:int)
     assert(t.heap.roots =~= s.heap.roots.insert(Object::Table(last.0)));
 }
 
+spec fn run_steps<F:Finalizing>(after:&F,pending:Seq<usize>,rest:Seq<usize>,n:int,a:System) -> bool {
+    &&& forall |j:int| 0<=j<pending.len()-n
+            ==> transition(#[trigger] begun(a,j),begun(a,j+1),Transition::Call)
+    &&& after.calls()==ids(begun(a,pending.len()-n).called)
+    &&& ({
+        let s=begun(a,pending.len()-n);
+        ||| rest==ids(s.batch) && after.waiting()==ids(s.deferred)
+            && transition(s,System { batch:Seq::empty(), ..s },Transition::Drop)
+        ||| rest.len()==0 && after.waiting()==ids(s.deferred+s.batch)
+            && transition(s,System { batch:Seq::empty(), deferred:s.deferred+s.batch,
+                   heap:Heap { roots:s.heap.roots.union(objects(s.batch)), ..s.heap }, ..s },
+               Transition::Defer)
+    })
+}
+
 // run_batch is a Call for each finalizer it started, then a Defer or a Drop.
 // The marks its finalizers cause are their own steps: a is the state whose
 // deferred lane already has the batches they added.
@@ -2252,19 +2277,7 @@ proof fn batch_is_calls<F:Finalizing>(before:&F,after:&F,pending:Seq<usize>,rest
         before.calls()==ids(a.called),
         added+before.waiting()==ids(a.deferred),
         safe(a),
-    ensures
-        forall |j:int| 0<=j<pending.len()-n
-            ==> transition(#[trigger] begun(a,j),begun(a,j+1),Transition::Call),
-        after.calls()==ids(begun(a,pending.len()-n).called),
-        ({
-            let s=begun(a,pending.len()-n);
-            ||| rest==ids(s.batch) && after.waiting()==ids(s.deferred)
-                && transition(s,System { batch:Seq::empty(), ..s },Transition::Drop)
-            ||| rest.len()==0 && after.waiting()==ids(s.deferred+s.batch)
-                && transition(s,System { batch:Seq::empty(), deferred:s.deferred+s.batch,
-                       heap:Heap { roots:s.heap.roots.union(objects(s.batch)), ..s.heap }, ..s },
-                   Transition::Defer)
-        }),
+    ensures run_steps(after,pending,rest,n,a),
 {
     let s=begun(a,pending.len()-n);
     assert forall |j:int| 0<=j<pending.len()-n

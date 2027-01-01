@@ -5289,6 +5289,14 @@ weaker kernel contract fails the unit:
 | Offer | `offer_step` | `offer` |
 | one `Call` per finalizer begun, then `Defer` or `Drop` | `run_step` | `run_batch` |
 
+`collect` gives `mark_step` the reached and separated registrations, the
+marks and the two empty lists. The sweep list that follows and ageing are
+still restated from `sweep_list_*` and `age_marks`, not derived. A skipped
+mark is a `Mutate` step that changes nothing. Two paths do not call
+`collect`: `T.gcstate("enteratomic")` propagates marks for observation and
+builds no sweep list, and the stable branch of `string_loop_checkpoint`
+traces nothing.
+
 A mark is only a step while the sweep list is empty and every finalizer of a
 running batch has started. `collect` tests both in release builds and
 otherwise changes nothing; `trace_live` then returns before it touches the
