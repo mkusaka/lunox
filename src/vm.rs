@@ -1,5 +1,6 @@
 //! Interpreter state, native libraries and Lua's adjustment of result lists.
 use crate::cells::Selector;
+use crate::collectable::Arena;
 use crate::compiler::Block;
 use crate::kernels::at::at;
 use crate::kernels::bootstrap::stream_binding;
@@ -11,7 +12,7 @@ use crate::kernels::handler_frames::{enter_library_heap, leave_library_heap, nat
 use crate::kernels::host_stack::library_worker_limit;
 pub(crate) use crate::kernels::ordinary::{CloseDecision, CloseHandler};
 use crate::kernels::ordinary::{begin_close_error, finish_close_error, record_close_success};
-use crate::kernels::reachability::take_slot;
+use crate::kernels::reachability::allocate_slot;
 pub(super) use crate::kernels::retry::{protected_native_error, reject_protected_overflow};
 use crate::kernels::selection::{pick_tail, selector_prefix, vararg_count, vararg_space};
 use crate::kernels::transitions::exchange;
@@ -40,6 +41,7 @@ type DeferredMap<K, V> = HashMap<K, V, DeferredSeed>;
 // A reader's next piece, empty at the end of input, or load's results.
 type LoadPiece = ControlFlow<Values, Rc<Vec<u8>>>;
 type LoadRefill<'a> = &'a mut dyn FnMut(&mut Lua, usize) -> Result<LoadPiece>;
+type PrepareTextClosure<'a> = &'a mut dyn FnMut(&mut Lua) -> Result<usize>;
 
 // Lua 5.5 LUAI_MAXCCALLS. Protected calls and handler retries consume
 // native frames even when the register VM stores them on the heap.
@@ -180,6 +182,24 @@ mod test_memory;
 use storage::Table;
 
 type TableSlot = std::cell::LazyCell<Table>;
+
+// The two arenas: the table slots, and the count of function slots.
+impl Arena for Vec<TableSlot> {
+    #[inline]
+    fn grow(&mut self) -> usize {
+        let id = self.len();
+        self.push(TableSlot::default());
+        id
+    }
+}
+
+impl Arena for usize {
+    #[inline]
+    fn grow(&mut self) -> usize {
+        *self += 1;
+        *self - 1
+    }
+}
 type TableFactories = [fn() -> Table; Builtin::Os.id() + 1];
 
 // The initial arena is reserved before the first guest allocation.
@@ -904,10 +924,7 @@ impl Lua {
     }
 
     fn alloc_function(&mut self) -> usize {
-        take_slot(&mut self.free_functions).unwrap_or_else(|| {
-            self.functions += 1;
-            self.functions - 1
-        })
+        allocate_slot(&mut self.free_functions, &mut self.functions).0
     }
 
     /// Set the global arg table. The script name occupies index zero.
@@ -1116,14 +1133,10 @@ impl Lua {
     }
 
     fn alloc(&mut self) -> usize {
-        if let Some(id) = take_slot(&mut self.free_tables) {
-            if id <= Builtin::Os.id() {
-                self.original_libraries = false;
-            }
-            return id;
+        let (id, reused) = allocate_slot(&mut self.free_tables, &mut self.tables);
+        if reused && id <= Builtin::Os.id() {
+            self.original_libraries = false;
         }
-        let id = self.tables.len();
-        self.tables.push(TableSlot::default());
         id
     }
 
@@ -2113,17 +2126,33 @@ impl Lua {
             }
             let mark = self.roots.mark();
             self.roots.value(&Value::Table(anchor));
-            let result = self.parse_input(args, mode, allow_fixed, slots, None);
+            let mut prepared = false;
+            let mut prepare_text = |vm: &mut Self| {
+                let id = vm.guest_function()?;
+                vm.roots.value(&Value::Function(id));
+                vm.host_new_closure(id, 1)?;
+                prepared = true;
+                Ok(id)
+            };
+            let result = self.parse_input(
+                args,
+                mode,
+                allow_fixed,
+                slots,
+                None,
+                Some(&mut prepare_text),
+            );
             self.roots.restore(mark);
             let result = result?;
             if let [Value::Function(id)] = result.as_slice() {
-                // A text chunk has one _ENV upvalue. A dumped function
-                // can have any number, including none.
-                let slots = self.byte_functions.get(id).map_or(1, |f| f.upvalues.len());
-                if let Err(error) = self
-                    .host_new_closure(*id, slots)
-                    .and_then(|()| self.host_loaded_literals(*id))
-                {
+                if !prepared {
+                    // A dumped function can have any upvalue count, including none.
+                    let slots = self.byte_functions.get(id).map_or(0, |f| f.upvalues.len());
+                    if let Err(error) = self.host_new_closure(*id, slots) {
+                        return self.reader_error(error, saved);
+                    }
+                }
+                if let Err(error) = self.host_loaded_literals(*id) {
                     return self.reader_error(error, saved);
                 }
             }
@@ -2135,7 +2164,7 @@ impl Lua {
         if !allow_fixed && self.peer.is_some() {
             self.collector.parser_tables = self.collector.parser_tables.saturating_add(1);
         }
-        self.parse_input(args, mode, allow_fixed, slots, None)
+        self.parse_input(args, mode, allow_fixed, slots, None, None)
     }
 
     // C lua_load reserves the diagnostic in its own protected
@@ -2380,6 +2409,7 @@ impl Lua {
         allow_fixed: bool,
         slots: Option<&meta::NativeCallbackSlots>,
         refill: Option<LoadRefill>,
+        prepare_text: Option<PrepareTextClosure>,
     ) -> Result<Values> {
         let fixed = allow_fixed && mode.contains(&b'B');
         let permitted = |binary| {
@@ -2456,6 +2486,17 @@ impl Lua {
         if binary_chunk {
             self.load_binary_input(args, data, env(), fixed, allow_fixed, decoded)
         } else {
+            // The first reader block selects text mode. Lua reserves the
+            // closure before lexing that block or asking for another.
+            let reserved = if let Some(prepare) = prepare_text {
+                let trace_len = self.debug_state.failed.as_ref().map_or(0, Vec::len);
+                match prepare(self) {
+                    Ok(id) => Some(id),
+                    Err(error) => return self.reader_error(error, trace_len),
+                }
+            } else {
+                None
+            };
             let label = match args.get(1) {
                 Some(Value::Bytes(s)) => self.source_labels.intern(s),
                 _ => match args.first() {
@@ -2496,7 +2537,10 @@ impl Lua {
                                 return self.load_diagnostic(allow_fixed, message.into_bytes());
                             }
                         };
-                    let id = self.guest_function()?;
+                    let id = match reserved {
+                        Some(id) => id,
+                        None => self.guest_function()?,
+                    };
                     self.byte_functions.insert(id, Rc::new(function));
                     Ok(vec![Value::Function(id)])
                 }

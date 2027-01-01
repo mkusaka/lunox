@@ -5295,33 +5295,49 @@ slices, allocation, stores, registration, the finalizer batch (offer, call,
 defer, drop) and mode switches. Over any run from a safe state, a sweep slice
 releases nothing that the program or a running batch can reach, and no
 registration is called twice. This is a model: `System` and each step
-predicate are stated in Verus, not executed. Lemmas derive the list effects of
-these steps from the `ensures` of the kernels the runtime calls:
-`collected_is_mark` from `collect`, `swept_is_sweep` from `sweep_slice`,
-`taken_is_allocation` from `take_slot`, `offered_is_offer` from `offer` and
-`batch_is_calls` from `run_batch`, which is one `Call` per finalizer begun
-and then a `Defer` or a `Drop`. What those kernels do not state (the heap, the
-arenas, the other lists, a slot of a grown arena) stays a premise, and the
-sweep list and ageing clauses of the mark step restate `sweep_list_*` and
-`age_marks`.
+predicate are stated in Verus, not executed.
 
-The model assumes that no mark starts while the sweep list or a batch is
-nonempty. `mark_live`, `emergency_collection` and `collect_after_chunk`
-assert it in debug builds, which the Rust tests run, and
-`a_finalizer_batch_keeps_its_rest_while_a_finalizer_asks_for_collections`
-asks for collections from inside a batch. It is not a proof. The guest cannot
-reach `collect_after_chunk` from a finalizer: only `run`, `run_bytecode`,
-`require_as` and `run_command_script` call it, each needs `&mut Lua`, and a
-host function receives only its arguments. `T.doremote` runs a script in a
-separate state that is not running one.
+The list effects of five steps come from the kernels the runtime calls. Each
+has a proved wrapper that calls the kernel and concludes the step, so a
+weaker kernel contract fails the unit:
+
+| Step | Wrapper | Kernel |
+| --- | --- | --- |
+| Mark | `mark_step` | `collect` |
+| Sweep | `sweep_step` | `sweep_slice` |
+| Allocate, on a free slot or a new one | `allocate_step` | `allocate_slot` |
+| Offer | `offer_step` | `offer` |
+| one `Call` per finalizer begun, then `Defer` or `Drop` | `run_step` | `run_batch` |
+
+`collect` gives `mark_step` the reached and separated registrations, the
+marks and the two empty lists. The sweep list that follows and ageing are
+still restated from `sweep_list_*` and `age_marks`, not derived. A skipped
+mark is a `Mutate` step that changes nothing. Two paths do not call
+`collect`: `T.gcstate("enteratomic")` propagates marks for observation and
+builds no sweep list, and the stable branch of `string_loop_checkpoint`
+traces nothing.
+
+A mark is only a step while the sweep list is empty and every finalizer of a
+running batch has started. `collect` tests both in release builds and
+otherwise changes nothing; `trace_live` then returns before it touches the
+sweep list, weak rows or finalizers. `offer` publishes the size of an
+accepted batch and `run_batch` the number left before each call, so
+`mark_step` assumes no longer that no mark meets either. The unit assumes
+that `src/gc.rs` reads and writes that count and the sweep list as the trait
+contracts say.
+
+What the kernels do not see stays a premise: the heap after a release, that a
+slot being allocated holds no edge and keys no weak row, the other lists, and
+that the lists of `System` are those of the VM. The sweep list and ageing
+clauses of the mark step restate `sweep_list_*` and `age_marks`.
 
 The remaining assumptions are claims about the whole VM: running code can
 root and link only what it can reach, what a running batch hands it or what it
-has allocated; it cannot take a pending batch off the deferred lane; every
-root, edge and registration names an allocated object; and no mark runs while
-a thread holds frames in `unwound`. An assertion of that last claim did not
-fire in the Rust tests, `c-host.sh`, `upstream.py`, `native_cases.py` or
-`full_suite.py`.
+has allocated; it cannot take a pending batch off the deferred lane; and
+every root, edge and registration names an allocated object. A mark reads the
+frames a failed thread holds in `unwound`
+(`a_mark_reads_the_frames_a_failed_thread_still_holds`); no guest path is
+known to mark while there are any, and no proof says there is none.
 The reordering in `host_gc_step` is a step that keeps the same entries.
 
 ## Refused allocations
@@ -5332,8 +5348,8 @@ change as approval, reservation and write: a refusal leaves the table's
 entries as they were and a success leaves what the write intended. Raw
 stores (`checked_set`), list growth and every path of the hash growth go
 through it. `offer` hands a finalizer batch back to run only when both
-reservations succeed; otherwise the batch is on the deferred list, which is
-a root lane, and no registration changed.
+reservations succeed and no batch is running; otherwise the batch is on the
+deferred list, which is a root lane, and no registration changed.
 
 Assumed: `approve` and `reserve` change no entry and `commit` makes the
 intended one without allocating (std containers within reserved capacity).

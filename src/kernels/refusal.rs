@@ -33,15 +33,18 @@ pub(crate) fn staged<S: Staged>(change: &mut S) -> Result<(), S::Error> {
     ensures
         final(vm).registered() == old(vm).registered(),
         match out {
-            Some(batch) => batch@ == pending@ && final(vm).deferred() == old(vm).deferred(),
-            None => final(vm).deferred() == pending@,
+            Some(batch) => batch@ == pending@ && final(vm).deferred() == old(vm).deferred()
+                && old(vm).unrun() == 0 && final(vm).unrun() == batch@.len(),
+            None => final(vm).deferred() == pending@ && final(vm).unrun() == old(vm).unrun(),
         },
 ))]
 pub(crate) fn offer<R: Reserving>(vm: &mut R, pending: Vec<usize>) -> Option<Vec<usize>> {
-    if vm.running() || !vm.reserve_frames() || !vm.reserve_host() {
+    if vm.batch_left() != 0 || vm.running() || !vm.reserve_frames() || !vm.reserve_host() {
         vm.defer(pending);
         None
     } else {
+        // No mark may run from here until the batch has started.
+        vm.publish(pending.len());
         Some(pending)
     }
 }

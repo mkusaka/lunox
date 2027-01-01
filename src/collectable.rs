@@ -18,6 +18,12 @@ pub(crate) trait ThreadParts {
     fn part(&mut self, part: ThreadPart);
 }
 
+/// The slots of one object kind, free or in use.
+pub(crate) trait Arena {
+    /// Appends an empty slot and returns its index.
+    fn grow(&mut self) -> usize;
+}
+
 /// The sweep list and the free lists as one slice of the sweep uses them.
 pub(crate) trait Sweeping {
     fn next_victim(&mut self) -> Option<Object>;
@@ -38,11 +44,17 @@ pub(crate) trait Finalizing {
     fn run_finalizer(&mut self, id: usize) -> bool;
     fn interrupted(&self) -> bool;
     fn defer_batch(&mut self, rest: &mut Vec<usize>);
+    /// Records how many registrations of the batch have not started.
+    fn publish(&mut self, left: usize);
 }
 
 /// The heap as the collector reads it. verification/reachability.rs gives
 /// each method a contract over one graph and assumes it of src/gc.rs.
 pub(crate) trait Collectable {
+    /// Objects the last mark condemned that are still to be swept.
+    fn sweep_left(&self) -> usize;
+    /// Finalizers of a running batch that have not started.
+    fn batch_left(&self) -> usize;
     fn lane(&self, lane: Lane, queue: &mut Vec<Object>);
     fn scan(
         &mut self,
@@ -71,6 +83,9 @@ pub(crate) trait Staged {
 /// The VM as it accepts or refuses a finalizer batch.
 pub(crate) trait Reserving {
     fn running(&self) -> bool;
+    /// Finalizers of a running batch that have not started.
+    fn batch_left(&self) -> usize;
+    fn publish(&mut self, left: usize);
     fn reserve_frames(&mut self) -> bool;
     fn reserve_host(&mut self) -> bool;
     fn defer(&mut self, pending: Vec<usize>);
