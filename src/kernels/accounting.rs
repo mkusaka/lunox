@@ -95,3 +95,30 @@ pub(crate) fn repay_region(
     #[cfg(verus_keep_ghost)]
     proof! { assert(region.take(i - from) =~= region); }
 }
+
+// gsub's callback counts outside native_depth, on the frame that runs it.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    requires *old(sync) < usize::MAX,
+    ensures *final(sync) == *old(sync) + 1, *final(charged),
+))]
+pub(crate) fn charge_substitution(sync: &mut usize, charged: &mut bool) {
+    *sync += 1;
+    *charged = true;
+}
+
+// The callback returned. Says whether there was one to accept.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires *old(charged) ==> *old(sync) > 0,
+    ensures out == *old(charged), !*final(charged),
+        *final(sync) == *old(sync) - if *old(charged) { 1int } else { 0int },
+))]
+pub(crate) fn repay_substitution(sync: &mut usize, charged: &mut bool) -> bool {
+    let was = *charged;
+    *charged = false;
+    if was {
+        *sync -= 1;
+    }
+    was
+}

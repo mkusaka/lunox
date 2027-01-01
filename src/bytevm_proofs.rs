@@ -79,7 +79,7 @@ fn borrowed_select_is_the_same_suffix_as_full_dispatch() {
         i128::from(i).min(n as i128 + 1)
     };
     let skipped = n - tail;
-    let offset = super::super::select_offset(i, n, tail);
+    let offset = crate::kernels::selection::select_offset(i, n, tail);
     assert!(offset.is_some() == (first > skipped as i128));
     if let Some(start) = offset {
         assert!(start <= tail);

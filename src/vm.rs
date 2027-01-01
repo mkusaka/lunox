@@ -12,7 +12,7 @@ pub(crate) use crate::kernels::ordinary::{CloseDecision, CloseHandler};
 use crate::kernels::ordinary::{begin_close_error, finish_close_error, record_close_success};
 use crate::kernels::reachability::take_slot;
 pub(super) use crate::kernels::retry::{protected_native_error, reject_protected_overflow};
-use crate::kernels::selection::{select_offset, selector_prefix, vararg_count, vararg_space};
+use crate::kernels::selection::{pick_tail, selector_prefix, vararg_count, vararg_space};
 use crate::kernels::transitions::exchange;
 use crate::ops::{binary, render, truth, unary};
 use std::cell::{OnceCell, RefCell};
@@ -3409,7 +3409,7 @@ impl Selector for Lua {
         }
         match index {
             Value::Bytes(s) if s.starts_with(b"#") => Some(vec![Value::Int(len as i64)]),
-            Value::Int(i) => Some(tail[select_offset(*i, len, tail.len())?..].to_vec()),
+            Value::Int(i) => pick_tail(*i, len, tail),
             _ => None,
         }
     }

@@ -3,7 +3,9 @@ use super::bytevm::{ByteExit, Frame, Step};
 use super::gmatch::{SubstitutionFrame, SubstitutionStep};
 use super::{DeferredMap, Lua, Rc, Result, Slot, Value, Values, bytes, locals::Bindings};
 use crate::collectable::ThreadParts;
-use crate::kernels::accounting::{charge_call, repay_boundary, repay_call, repay_region};
+use crate::kernels::accounting::{
+    charge_call, charge_substitution, repay_boundary, repay_call, repay_region, repay_substitution,
+};
 #[cfg(feature = "c-host")]
 use crate::kernels::host_threads::resume_count;
 pub(super) use crate::kernels::protected::forward_protected_overflow;
@@ -11,7 +13,7 @@ use crate::kernels::protected::{charged_depth, normal_close_depth, resume_closer
 use crate::kernels::reachability::{ThreadPart, scan_thread};
 use crate::kernels::transitions::{
     Failure, State, Unwound, begin_close, begin_resume, catching_boundary, enter_pairs,
-    enter_protected, exchange, leave_boundary, leave_frame, protected_count, publish,
+    enter_protected, exchange, forget_pairs, leave_boundary, leave_frame, protected_count, publish,
     rejoin_unwound, unwind_step,
 };
 
@@ -192,6 +194,8 @@ pub(super) struct Threads {
     pub(super) overflow_handler: Option<usize>,
     debug: DeferredMap<usize, super::debug::DebugState>,
     self_close: Option<usize>,
+    // The native level of the latest self-close. Its reset runs from there.
+    self_close_depth: usize,
     // The thread whose frames finish_close is closing.
     resetting: Option<usize>,
     pub(super) yield_depth: Option<usize>,
@@ -1341,8 +1345,7 @@ impl Lua {
                         frame.accept(values)?;
                     }
                     Some(Activation::Substitution(frame)) => {
-                        if std::mem::take(&mut frame.charged) {
-                            self.sync_dispatches -= 1;
+                        if repay_substitution(&mut self.sync_dispatches, &mut frame.charged) {
                             frame.accept(self, super::at(&values, 0))?;
                         }
                         action = match frame.advance(self)? {
@@ -1351,8 +1354,7 @@ impl Lua {
                                 {
                                     return Err("C stack overflow".into());
                                 }
-                                self.sync_dispatches += 1;
-                                frame.charged = true;
+                                charge_substitution(&mut self.sync_dispatches, &mut frame.charged);
                                 name = event.map(|event| (event, "metamethod"));
                                 redirects = 0;
                                 tail = false;
@@ -1604,11 +1606,7 @@ impl Lua {
             // from the resumer's saved level, even without an earlier yield.
             if coroutine_resume {
                 self.native_depth = native_floor;
-                for entry in stack.iter_mut() {
-                    if let Activation::Pairs(row) = entry {
-                        row.1 = false;
-                    }
-                }
+                forget_pairs(stack);
             } else {
                 repay_region(
                     stack,
@@ -1756,11 +1754,7 @@ impl Lua {
             (self.threads.peer_recovered, self.threads.peer_resume_depth) = parent;
         }
         self.native_depth = outer_depth;
-        for entry in &mut stack {
-            if let Activation::Pairs(row) = entry {
-                row.1 = false;
-            }
-        }
+        forget_pairs(&mut stack);
         if !self.threads.unwound.is_empty() {
             // The reset closes them from the top of the restored stack.
             let mut frames = std::mem::take(&mut self.threads.unwound);
@@ -1778,8 +1772,13 @@ impl Lua {
             self.pending_error = None;
             self.threads.yield_depth = None;
             // The close call that got here had no error to interrupt.
+            // The self-close left every native level of the thread. Its close
+            // methods still run from the one that asked for the reset.
             outcome = self
-                .finish_close(std::mem::take(&mut stack), Ok(()), Some(false))
+                .with_dispatch_depth(|vm| {
+                    vm.native_depth = vm.threads.self_close_depth + 1;
+                    vm.finish_close(std::mem::take(&mut stack), Ok(()), Some(false))
+                })
                 .and_then(|(outcome, _)| outcome)
                 .map(|()| Stop::Return(Vec::new()));
             // The initiating C callback has already unwound. Shrink
@@ -1865,13 +1864,25 @@ impl Lua {
         while let Some(step) = unwind_step(&mut stack, 0) {
             let failed = outcome.is_err();
             outcome = match step {
-                Unwound::Closer(value) => self.unwind(vec![value], outcome),
+                // The call of the close method is itself a native level.
+                Unwound::Closer(value) => {
+                    match super::protected_native_error(self.native_depth - 1, self.sync_dispatches)
+                    {
+                        Some(error) => {
+                            self.pending_error = None;
+                            Err(error.into())
+                        }
+                        None => self.unwind(vec![value], outcome),
+                    }
+                }
                 Unwound::Frame(Activation::Api(frame)) => frame.close(self, outcome),
                 Unwound::Frame(Activation::Lua(frame)) => frame.close(self, outcome),
                 Unwound::Frame(_) => continue,
             };
             if self.threads.closing_self() {
                 self.threads.self_close = None;
+                self.native_depth = self.threads.self_close_depth + 1;
+                self.sync_dispatches = 0;
                 self.pending_error = None;
                 interrupted.get_or_insert(failed);
                 outcome = Ok(());
@@ -1934,6 +1945,7 @@ impl Lua {
                 return Err("cannot close main thread".into());
             }
             self.threads.self_close = Some(id);
+            self.threads.self_close_depth = self.native_depth + self.sync_dispatches;
             return Err("coroutine closed itself".into());
         }
         if !remote_main && id == 0 {
@@ -1957,7 +1969,11 @@ impl Lua {
         self.roots.value(&Value::Thread(id));
         self.activate_stack(&mut stack);
         let depth = self.threads.yield_depth.take();
-        let closed = self.finish_close(stack, outcome, None);
+        // Lua calls the close methods one native level above lua_closethread.
+        let closed = self.with_dispatch_depth(|vm| {
+            vm.native_depth += 1;
+            vm.finish_close(stack, outcome, None)
+        });
         self.threads.yield_depth = depth;
         self.roots.restore(mark);
         self.threads.leave(caller, &mut self.debug_state);
@@ -3692,6 +3708,7 @@ impl Lua {
         // too. Limit this exception to the active C host entry.
         if id == 0 && self.threads.current == id && self.debug_state.guards.is_some() {
             self.threads.self_close = Some(id);
+            self.threads.self_close_depth = self.native_depth + self.sync_dispatches;
             return Err("coroutine closed itself".into());
         }
         let failed = self.close_error(id, slots);
