@@ -218,6 +218,7 @@ pub(crate) fn adjust(
     requires sane(old(g)@), old(g)@.top <= base <= 255,
     ensures out.is_ok() ==> grows(old(g)@, final(g)@)
         && valued_list(old(g)@, final(g)@, exprs@, base as int, out.unwrap() as int),
+    decreases exprs@, 0int,
 ))]
 pub(crate) fn list(g: &mut Generator<'_>, exprs: &[Expr], base: usize) -> Result<usize> {
     #[cfg(verus_keep_ghost)]
@@ -269,6 +270,7 @@ pub(crate) fn list(g: &mut Generator<'_>, exprs: &[Expr], base: usize) -> Result
     requires sane(old(g)@), old(g)@.top <= base <= 255,
     ensures out.is_ok() ==> grows(old(g)@, final(g)@)
         && operands(old(g)@, final(g)@, *expr, base as int, out.unwrap() as int),
+    decreases expr, 1int,
 ))]
 pub(crate) fn call_operands(g: &mut Generator<'_>, expr: &Expr, base: usize) -> Result<usize> {
     #[cfg(verus_keep_ghost)]
@@ -395,6 +397,7 @@ pub(crate) fn emit_call(
     requires sane(old(g)@), old(g)@.top <= base <= 255,
     ensures out.is_ok() ==> grows(old(g)@, final(g)@)
         && calls_with(old(g)@, final(g)@, *expr, base as int, 68, count as int, false),
+    decreases expr, 2int,
 ))]
 pub(crate) fn call(g: &mut Generator<'_>, expr: &Expr, base: usize, count: usize) -> Result<()> {
     #[cfg(verus_keep_ghost)]
@@ -415,8 +418,11 @@ pub(crate) fn call(g: &mut Generator<'_>, expr: &Expr, base: usize, count: usize
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires sane(old(g)@), old(g)@.top <= dest <= 255,
     ensures out.is_ok() ==> grows(old(g)@, final(g)@)
-        && exists|m: Gen| grows(old(g)@, m) && #[trigger] computed(old(g)@, m, parts@, dest as int)
-            && appended_word(m, final(g)@, 53, dest as int, parts@.len() as int, 0, false),
+        && (exists|m: Gen| grows(old(g)@, m) && #[trigger] computed(old(g)@, m, parts@, dest as int)
+            && appended_word(m, final(g)@, 53, dest as int, parts@.len() as int, 0, false))
+        && yields(old(g)@.code.len() as int, final(g)@,
+            |x: Ctx, s: Store| concatenate(parts@, old(g)@.scope, x, s), dest as int, dest as int, false),
+    decreases parts@, 0int,
 ))]
 pub(crate) fn concat(g: &mut Generator<'_>, parts: &[Expr], dest: usize) -> Result<()> {
     if parts.len() < 2 {
@@ -437,6 +443,8 @@ pub(crate) fn concat(g: &mut Generator<'_>, parts: &[Expr], dest: usize) -> Resu
     while i < parts.len() {
         #[cfg(verus_keep_ghost)]
         proof_decl! { let ghost before = g@; }
+        #[cfg(verus_keep_ghost)]
+        proof! { assert(decreases_to!(parts@ => parts@[i as int])); }
         expression(g, &parts[i], dest + i)?;
         #[cfg(verus_keep_ghost)]
         proof! {
@@ -452,7 +460,10 @@ pub(crate) fn concat(g: &mut Generator<'_>, parts: &[Expr], dest: usize) -> Resu
     proof! { assert(parts@.take(i as int) =~= parts@); }
     g.emit(Op::Concat, dest, parts.len(), 0)?;
     #[cfg(verus_keep_ghost)]
-    proof! { grown(start, listed, g@); }
+    proof! {
+        grown(start, listed, g@);
+        concat_computed(start, listed, g@, parts@, dest as int);
+    }
     Ok(())
 }
 

@@ -12,8 +12,8 @@ use crate::kernels::expression::{
 use crate::kernels::operands::short_constant;
 use crate::kernels::sequence::{captures_stack, has_closer, specialize_code};
 use crate::kernels::statement::{
-    adjust, call, concat, generic_loop, local_declaration, parameter_slots, return_statement,
-    statements, store, store_field,
+    adjust, call, generic_loop, local_declaration, parameter_slots, return_statement, statements,
+    store, store_field,
 };
 use crate::kernels::upvalues::{child_upvalue, resolve_parent};
 use crate::opcode::{Instruction, Opcode as Op};
@@ -758,10 +758,6 @@ impl Generator<'_> {
     // Whether a word since `start` leaves something to close.
     pub(crate) fn closer_since(&self, start: usize) -> bool {
         has_closer(&self.proto.code[start..])
-    }
-
-    pub(crate) fn concat(&mut self, parts: &[Expr], dest: usize) -> Result<()> {
-        concat(self, parts, dest)
     }
 
     pub(crate) fn varargs(&mut self, dest: usize, count: usize) -> Result<()> {
