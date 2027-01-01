@@ -472,6 +472,9 @@ can request additional debug commands. The interpreter does not export
 C symbols or give guest programs raw pointers.
 
 When comparing limits, account for VM-specific frame sizes.
+`local function f(n) if n > 0 then f(n - 1) end end; f(8000); print(42)`
+prints `42` in Lua but fails with `coroutine stack overflow` in Lunox's
+heap dispatcher (`FRAME_LIMIT = 4096`); reported to the coroutine lane.
 `table.unpack` caps the result count at one million and allocation may
 fail earlier. The C limit also depends on available stack slots. With
 explicit indices, both evaluate the sequence length first, including

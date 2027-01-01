@@ -95,6 +95,7 @@ union of the baseline and the separately profiled fixture comparisons.
 | `ldump.c` | 130/130 → 130/130 | 41/42 → 41/42 | Nonzero C writer status | None |
 | `lobject.c` | 225/259 → 234/259 | 147/193 → 167/193 | C API, locale, assertion, allocation and size limits | Existing local `strtod` differences confirmed |
 | `ltable.c` | 453/470 → 466/470 | 294/314 → 307/314 | Table size limits, allocation failure and resize invariant | None |
+| `lfunc.c` | 152/159 → 159/159 | 60/69 → 65/69 | Fixed buffers and live-stack/color invariants | Close diagnostics fixed; deep frame cap reported |
 
 `llex-coverage.lua` compares the EOF errors inside `load` in both source
 and binary runs. `load('return "' .. string.char(92), '=lexer')` reported
@@ -215,6 +216,18 @@ there is no mandated single length for a table with holes. The remainder:
   zero there.
 - 577, 733–735: allocation refusal and hash rollback after a failed
   array allocation.
+
+`lfunc-coverage.lua` compares close registration errors, collection of two
+open upvalues from a suspended thread, and a to-be-closed value beyond a
+65535-slot delta. Both explicit and iterator registration now use the
+instruction error location and the stripped `'(temporary)'` name. Wide
+frames keep the delta test below Lunox's separate frame cap (see
+[porting.md](porting.md)). The remaining arcs:
+
+- 56: closed upvalues are freshly allocated white before the barrier.
+- 132: the checked value is in a live stack slot; `luaG_findlocal`
+  supplies its declared name or `'(temporary)'`, not null.
+- 276, 286: `PF_FIXED` comes only from C API mode `B`.
 
 ## Full baseline
 
