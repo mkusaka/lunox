@@ -102,7 +102,7 @@ static void continuations(lua_State *L) {
           "assert(forward(function() return 21 end)==22); "
           "assert(protect(function() return 21 end)==23); return coroutine.yield(6)",8);
 }
-static void load_failed_call(lua_State *T,const char *source,int binary) {
+static void load_chunk(lua_State *T,const char *source,int binary) {
     assert(luaL_loadstring(T,source)==LUA_OK);
     if (!binary) return;
     lua_getglobal(T,"string");
@@ -112,8 +112,47 @@ static void load_failed_call(lua_State *T,const char *source,int binary) {
     lua_call(T,1,1);
     size_t size;
     const char *chunk=lua_tolstring(T,1,&size);
-    assert(chunk && luaL_loadbufferx(T,chunk,size,"=failed call","b")==LUA_OK);
+    assert(chunk && luaL_loadbufferx(T,chunk,size,"=thread fixture","b")==LUA_OK);
     lua_remove(T,1);
+}
+static int guard_closed;
+static int guard_closer(lua_State *L) {
+    (void)L;
+    ++guard_closed;
+    return 0;
+}
+static int guard_throw(lua_State *L) {
+    lua_newtable(L);
+    lua_newtable(L);
+    lua_pushcfunction(L,guard_closer);
+    lua_setfield(L,-2,"__close");
+    lua_setmetatable(L,-2);
+    lua_toclose(L,-1);
+    lua_pushinteger(L,47);
+    return lua_error(L);
+}
+static int guard_continuation(lua_State *L,int status,lua_KContext ctx) {
+    (void)ctx;
+    assert(status==LUA_ERRRUN);
+    assert(guard_closed==1 && lua_tointeger(L,-1)==47);
+    return 1;
+}
+static int guard_protect(lua_State *L) {
+    lua_pushcfunction(L,guard_throw);
+    int status=lua_pcallk(L,0,0,0,0,guard_continuation);
+    return guard_continuation(L,status,0);
+}
+static void protected_stack_guards(lua_State *L) {
+    lua_register(L,"guard_protect",guard_protect);
+    for(int binary=0;binary<2;++binary) {
+        guard_closed=0;
+        lua_State *T=lua_newthread(L);
+        load_chunk(T,"return guard_protect()",binary);
+        int n;
+        assert(lua_resume(T,L,0,&n)==LUA_OK && n==1 && lua_tointeger(T,-1)==47);
+        assert(lua_closethread(T,L)==LUA_OK);
+        lua_pop(L,1);
+    }
 }
 static void failed_call_rows(lua_State *L) {
     const char *const chunks[]={
@@ -125,7 +164,7 @@ static void failed_call_rows(lua_State *L) {
     for (int run=0; run<8; ++run) {
         int i=run%4;
         lua_State *T=lua_newthread(L);
-        load_failed_call(T,chunks[i],run>=4);
+        load_chunk(T,chunks[i],run>=4);
         if (i==3) {
             lua_pushinteger(T,7);
             lua_pushnil(T);
@@ -145,7 +184,7 @@ static void failed_call_rows(lua_State *L) {
     /* Expanding open arguments must not replace an already captured cell. */
     for (int binary=0; binary<2; ++binary) {
         lua_State *T=lua_newthread(L);
-        load_failed_call(T,"local x=9; function read_failed_x() return x end; "
+        load_chunk(T,"local x=9; function read_failed_x() return x end; "
             "local function args() return 7,nil,9 end; local f=false; f(args()); return x",binary);
         int n;
         assert(lua_resume(T,L,0,&n)==LUA_ERRRUN);
@@ -177,6 +216,7 @@ int main(void) {
     run(L,"return pause_k(...)+2",30);
     continuations(L);
     failed_call_rows(L);
+    protected_stack_guards(L);
     lua_close(L);
     puts("threads ok");
 }
