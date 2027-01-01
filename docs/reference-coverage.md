@@ -48,6 +48,7 @@ separately profiled source and generated-binary comparisons.
 | --- | --- | --- | --- |
 | `lbaselib.c` | 267/278 → 278/278 | 91/109 → 109/109 | None in this graph |
 | `lstrlib.c` | 667/821 → 820/821 | 367/586 → 577/586 | One line and nine arcs, classified below |
+| `ltablib.c` | 175/182 → 182/182 | 96/115 → 115/115 | None in this graph |
 
 `base-coverage.lua` reaches the conversion failures and signed radix paths,
 finalizer GC rejection, loading modes and environments, and the `dofile`
@@ -83,6 +84,10 @@ Remaining `lstrlib.c` counters in this build:
   the comparison uses the C locale.
 - 1636 and 1797: unused switch defaults. The option parser supplies only
   the handled `KOption` values or raises an error.
+
+`table-coverage.lua` checks read-only, write-only and full sequence proxies,
+argument and result-count errors, and a deliberately imbalanced sort. The
+sort compares the resulting sequence, not libc-dependent pivot choices.
 
 ## Full baseline
 
