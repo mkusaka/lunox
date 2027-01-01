@@ -60,7 +60,8 @@ run entry_cases --lua-only --entry "$candidate"
 run edge_cases --lunox "$candidate"
 run edge_cases-binary --lunox "$candidate" --binary
 
-cargo llvm-cov report --release --object "$candidate" --json --output-path "$out/coverage.json"
+cargo llvm-cov report --release --include-examples --object "$candidate" --object "$codec" \
+    --json --output-path "$out/coverage.json"
 python3 - "$out" <<'PY'
 from pathlib import Path
 import json
