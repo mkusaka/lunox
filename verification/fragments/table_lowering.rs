@@ -306,8 +306,7 @@ spec fn field_parts(a:Gen,mid:Gen,b:Gen,t:usize,key:Expr,value:Expr,next:int,
 
 pub(crate) closed spec fn constructor_field_words(a:Gen,b:Gen,t:usize,key:Expr,value:Expr,next:int) -> bool {
     exists |mid:Gen,op:Op,i:usize,end:int| #[trigger] field_parts(a,mid,b,t,key,value,next,op,i,end)
-        && if op is Settable { record_placement_refines(a,b,t,key,value,next,Some(next),end) }
-            else { record_placement_refines(a,b,t,key,value,next,None,next) }
+        && record_placement_refines(a,b,t,key,value,next)
 }
 
 pub(super) proof fn emit_specialized_field(a:Gen,mid:Gen,b:Gen,t:usize,key:Expr,value:Expr,op:Op,i:usize,next:int)
@@ -338,31 +337,17 @@ pub(super) proof fn emit_computed_field(a:Gen,pooled:Gen,mid:Gen,b:Gen,t:usize,k
 }
 
 // Source behavior of a record field: key, value, then write.
-spec fn record_at_slot(g:Scope,x:Ctx,id:usize,f:(Option<Expr>,Expr),s:Store,key_slot:Option<int>,value_slot:Option<int>) -> Option<Store>
+#[verifier::opaque]
+spec fn record_value(g:Scope,x:Ctx,id:usize,f:(Option<Expr>,Expr),s:Store) -> Option<Store>
     decreases f,0int,
 {
-    let value_scope=match value_slot { Some(d)=>at_slot(f.1,g,d), None=>g };
-    let key_scope=match key_slot { Some(d)=>at_slot(f.0.unwrap(),g,d), None=>g };
-    if f.0.is_none() { None } else { match eval(f.0.unwrap(),key_scope,x,s) {
-        Some((k,t)) => match (field(Value::Table(id),k),eval(f.1,value_scope,x,t)) {
+    if f.0.is_none() { None } else { match eval(f.0.unwrap(),g,x,s) {
+        Some((k,t)) => match (field(Value::Table(id),k),eval(f.1,g,x,t)) {
             (Some(r),Some((v,u))) => put_ref(x,u,r,v),
             _ => None,
         },
         None => None,
     } }
-}
-
-spec fn record_slots(f:(Option<Expr>,Expr),next:int) -> (Option<int>,Option<int>) {
-    // A constructor-valued key is never specialized or a reusable local.
-    if f.0.is_some() && table_expr(f.0.unwrap()) { (Some(next),Some(next+1)) }
-    else { (None,None) }
-}
-
-spec fn record_value(g:Scope,x:Ctx,id:usize,f:(Option<Expr>,Expr),s:Store,next:int) -> Option<Store>
-    decreases f,1int,
-{
-    let (key,value) = record_slots(f,next);
-    record_at_slot(g,x,id,f,s,key,value)
 }
 
 proof fn literal_key_value(g:Gen,x:Ctx,key:Expr,op:Op,i:usize,s:Store)
@@ -384,30 +369,26 @@ proof fn literal_key_value(g:Gen,x:Ctx,key:Expr,op:Op,i:usize,s:Store)
     }
 }
 
-spec fn record_key_slot(op:Op,next:int) -> Option<int> {
-    if op is Settable { Some(next) } else { None }
-}
-
 proof fn record_field_at(a:Gen,mid:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,dest:usize,id:usize,
                          key:Expr,value:Expr,queued:Seq<Value>,op:Op,i:usize,end:int) -> (d:Snapshot)
     requires
         a.top<=dest, dest+queued.len()<x.l.regs.len(), list_window(c.0,dest as int,id,queued),
         starts(a.code.len() as int,b,x,code,c),
         field_parts(a,mid,b,dest,key,value,dest+1+queued.len(),op,i,end),
-        (table_expr(value) || op is Settable && table_expr(key)) ==> fresh_path(x.l,code,c),
-        record_at_slot(a.scope,x,id,(Some(key),value),store(a,x,c),record_key_slot(op,dest+1+queued.len()),Some(end)).is_some(),
+        record_value(a.scope,x,id,(Some(key),value),store(a,x,c)).is_some(),
     ensures
         reaches(x.l,code,c,d), d.3==b.code.len(),
         frame(x,c.0,d.0,dest+1+queued.len(),0,false), list_window(d.0,dest as int,id,queued),
-        store(b,x,d)==record_at_slot(a.scope,x,id,(Some(key),value),store(a,x,c),record_key_slot(op,dest+1+queued.len()),Some(end)).unwrap(),
+        store(b,x,d)==record_value(a.scope,x,id,(Some(key),value),store(a,x,c)).unwrap(),
 {
+    reveal(record_value);
     let start=a.code.len() as int;
     let next=dest+1+queued.len();
     let p=field_of(op,dest,i).unwrap();
     earlier(start,mid,b,x,code,c);
     let s=store(a,x,c);
-    let scope=if op is Settable { at_slot(key,a.scope,next) } else { a.scope };
-    let (k,t)=eval(key,scope,x,s).unwrap();
+    started_fresh(start,b,x,code,c);
+    let (k,t)=eval(key,a.scope,x,s).unwrap();
     let r=field(Value::Table(id),k).unwrap();
     constructor_places(dest,i);
     let ready=if op is Settable {
@@ -427,8 +408,7 @@ proof fn record_field_at(a:Gen,mid:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,dest
     assert(denotes(x,ready.0,p,r));
     assert(starts(mid.code.len() as int,b,x,code,ready));
     assert(store(b,x,ready)==t);
-    assert(eval(value,at_slot(value,a.scope,end),x,t).is_some()) by {};
-    let (v,u)=eval(value,at_slot(value,a.scope,end),x,t).unwrap();
+    let (v,u)=eval(value,a.scope,x,t).unwrap();
     if table_expr(value) { fresh_suffix(x.l,code,c,ready); }
     assert(a.top==b.top && next<=end);
     let d=run_field_store(mid,b,x,code,ready,p,r,value,end,v,u);
@@ -439,36 +419,33 @@ proof fn record_field_at(a:Gen,mid:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,dest
     assert forall |j:int| 0<=j<queued.len() implies #[trigger] d.0[dest+1+j]==queued[j] by {
         assert(c.0[dest+1+j]==queued[j]);
     }
-    eval_locals(key,scope,x,s);
-    eval_locals(value,at_slot(value,a.scope,end),x,t);
+    eval_locals(key,a.scope,x,s);
+    eval_locals(value,a.scope,x,t);
     assert(d.0.take(b.top) =~= c.0.take(a.top));
     d
 }
 
-spec fn record_placement_refines(a:Gen,b:Gen,t:usize,key:Expr,value:Expr,next:int,key_slot:Option<int>,end:int) -> bool {
+spec fn record_placement_refines(a:Gen,b:Gen,t:usize,key:Expr,value:Expr,next:int) -> bool {
     forall |x:Ctx,code:Seq<u32>,c:Snapshot,id:usize,q:Seq<Value>|
         #[trigger] starts(a.code.len() as int,b,x,code,c) && next==t+1+q.len()
         && a.top<=t && t+q.len()<x.l.regs.len() && #[trigger] list_window(c.0,t as int,id,q)
-        && (table_expr(value) || key_slot.is_some() && table_expr(key) ==> fresh_path(x.l,code,c))
-        && record_at_slot(a.scope,x,id,(Some(key),value),store(a,x,c),key_slot,Some(end)).is_some() ==>
+        && record_value(a.scope,x,id,(Some(key),value),store(a,x,c)).is_some() ==>
         exists |d:Snapshot| #[trigger] reaches(x.l,code,c,d) && d.3==b.code.len()
             && frame(x,c.0,d.0,next,0,false) && list_window(d.0,t as int,id,q)
-            && store(b,x,d)==record_at_slot(a.scope,x,id,(Some(key),value),store(a,x,c),key_slot,Some(end)).unwrap()
+            && store(b,x,d)==record_value(a.scope,x,id,(Some(key),value),store(a,x,c)).unwrap()
 }
 
 proof fn record_placement(a:Gen,mid:Gen,b:Gen,t:usize,key:Expr,value:Expr,next:int,op:Op,i:usize,end:int)
     requires field_parts(a,mid,b,t,key,value,next,op,i,end),
-    ensures record_placement_refines(a,b,t,key,value,next,record_key_slot(op,next),end),
+    ensures record_placement_refines(a,b,t,key,value,next),
 {
-    let key_slot=record_key_slot(op,next);
     assert forall |x:Ctx,code:Seq<u32>,c:Snapshot,id:usize,q:Seq<Value>|
         #[trigger] starts(a.code.len() as int,b,x,code,c) && next==t+1+q.len()
         && a.top<=t && t+q.len()<x.l.regs.len() && #[trigger] list_window(c.0,t as int,id,q)
-        && (table_expr(value) || key_slot.is_some() && table_expr(key) ==> fresh_path(x.l,code,c))
-        && record_at_slot(a.scope,x,id,(Some(key),value),store(a,x,c),key_slot,Some(end)).is_some() implies
+        && record_value(a.scope,x,id,(Some(key),value),store(a,x,c)).is_some() implies
         exists |d:Snapshot| #[trigger] reaches(x.l,code,c,d) && d.3==b.code.len()
             && frame(x,c.0,d.0,next,0,false) && list_window(d.0,t as int,id,q)
-            && store(b,x,d)==record_at_slot(a.scope,x,id,(Some(key),value),store(a,x,c),key_slot,Some(end)).unwrap() by {
+            && store(b,x,d)==record_value(a.scope,x,id,(Some(key),value),store(a,x,c)).unwrap() by {
         record_field_at(a,mid,b,x,code,c,t,id,key,value,q,op,i,end);
     }
 }
@@ -479,16 +456,14 @@ proof fn record_field_finishes(a:Gen,b:Gen,x:Ctx,code:Seq<u32>,c:Snapshot,dest:u
         a.top<=dest, dest+queued.len()<x.l.regs.len(), list_window(c.0,dest as int,id,queued),
         starts(a.code.len() as int,b,x,code,c),
         constructor_field_words(a,b,dest,key,value,dest+1+queued.len()),
-        table_expr(key) ==> fresh_path(x.l,code,c),
-        record_value(a.scope,x,id,(Some(key),value),store(a,x,c),dest+1+queued.len()).is_some(),
+        record_value(a.scope,x,id,(Some(key),value),store(a,x,c)).is_some(),
     ensures
         reaches(x.l,code,c,d), d.3==b.code.len(),
         frame(x,c.0,d.0,dest+1+queued.len(),0,false), list_window(d.0,dest as int,id,queued),
-        store(b,x,d)==record_value(a.scope,x,id,(Some(key),value),store(a,x,c),dest+1+queued.len()).unwrap(),
+        store(b,x,d)==record_value(a.scope,x,id,(Some(key),value),store(a,x,c)).unwrap(),
 {
     let next=dest+1+queued.len();
     let (mid,op,i,end)=choose |mid:Gen,op:Op,i:usize,end:int| #[trigger] field_parts(a,mid,b,dest,key,value,next,op,i,end);
-    started_fresh(a.code.len() as int,b,x,code,c);
     record_field_at(a,mid,b,x,code,c,dest,id,key,value,queued,op,i,end)
 }
 
@@ -517,15 +492,16 @@ spec fn queue_field(id:usize,width:int,p:Progress,v:Value,mem:Store) -> Option<P
 spec fn field_progress(id:usize,width:int,g:Scope,x:Ctx,p:Progress,f:(Option<Expr>,Expr)) -> Option<Progress>
     decreases f,2int,
 {
-    match f.0 {
-        Some(_) => match record_value(g,x,id,f,p.mem,0) {
+    if f.0.is_some() {
+        match record_value(g,x,id,f,p.mem) {
             Some(mem) => Some(Progress { mem, ..p }),
             None => None,
-        },
-        None => match eval(f.1,at_slot(f.1,g,0),x,p.mem) {
+        }
+    } else {
+        match eval(f.1,g,x,p.mem) {
             Some((v,mem)) => queue_field(id,width,p,v,mem),
             None => None,
-        },
+        }
     }
 }
 
@@ -615,48 +591,34 @@ proof fn closure_list_value(e:Expr,g:Scope,x:Ctx,s:Store)
     singleton_table_child(e->Table_0@,g,x,s,v,u);
 }
 
-proof fn record_view(g:Scope,x:Ctx,id:usize,f:(Option<Expr>,Expr),s:Store,key_slot:Option<int>,value_slot:Option<int>)
-    ensures record_at_slot(g,x,id,f,s,key_slot,value_slot) == ({
-        let kg = match key_slot { Some(d)=>at_slot(f.0.unwrap(),g,d), None=>g };
-        let vg = match value_slot { Some(d)=>at_slot(f.1,g,d), None=>g };
-        if f.0.is_none() { None } else { match eval(f.0.unwrap(),kg,x,s) {
-            Some((k,t)) => match (field(Value::Table(id),k),eval(f.1,vg,x,t)) {
-                (Some(r),Some((v,u))) => put_ref(x,u,r,v),
-                _ => None,
-            },
-            None => None,
-        } }
-    }),
+proof fn record_view(g:Scope,x:Ctx,id:usize,f:(Option<Expr>,Expr),s:Store)
+    ensures record_value(g,x,id,f,s)==(if f.0.is_none() { None } else { match eval(f.0.unwrap(),g,x,s) {
+        Some((k,t)) => match (field(Value::Table(id),k),eval(f.1,g,x,t)) {
+            (Some(r),Some((v,u))) => put_ref(x,u,r,v),
+            _ => None,
+        },
+        None => None,
+    } }),
 {
+    reveal(record_value);
 }
 
 #[verifier::spinoff_prover]
-proof fn record_keeps_registrations(g:Scope,x:Ctx,id:usize,f:(Option<Expr>,Expr),s:Store,key_slot:Option<int>,value_slot:Option<int>)
-    requires f.0.is_some(), record_at_slot(g,x,id,f,s,key_slot,value_slot).is_some(),
-    ensures registrations(record_at_slot(g,x,id,f,s,key_slot,value_slot).unwrap()) == registrations(s),
+proof fn record_keeps_registrations(g:Scope,x:Ctx,id:usize,f:(Option<Expr>,Expr),s:Store)
+    requires f.0.is_some(), record_value(g,x,id,f,s).is_some(),
+    ensures registrations(record_value(g,x,id,f,s).unwrap()) == registrations(s),
     decreases f,0int,
 {
     hide(eval);
-    hide(record_at_slot);
-    record_view(g,x,id,f,s,key_slot,value_slot);
-    let kg = match key_slot { Some(d)=>at_slot(f.0.unwrap(),g,d), None=>g };
-    let vg = match value_slot { Some(d)=>at_slot(f.1,g,d), None=>g };
-    if let Some((k,t)) = eval(f.0.unwrap(),kg,x,s) {
-        if let (Some(r),Some((v,u))) = (field(Value::Table(id),k),eval(f.1,vg,x,t)) {
-            eval_locals(f.0.unwrap(),kg,x,s);
-            eval_locals(f.1,vg,x,t);
+    hide(record_value);
+    record_view(g,x,id,f,s);
+    if let Some((k,t))=eval(f.0.unwrap(),g,x,s) {
+        if let (Some(r),Some((v,u)))=(field(Value::Table(id),k),eval(f.1,g,x,t)) {
+            eval_locals(f.0.unwrap(),g,x,s);
+            eval_locals(f.1,g,x,t);
             statement::field_put_keeps_registrations(x,u,r,v);
         }
     }
-}
-
-proof fn record_progress_view(id:usize,width:int,g:Scope,x:Ctx,p:Progress,f:(Option<Expr>,Expr))
-    requires f.0.is_some(),
-    ensures field_progress(id,width,g,x,p,f) == (match record_value(g,x,id,f,p.mem,0) {
-        Some(mem) => Some(Progress { mem, ..p }), None => None,
-    }),
-{
-    hide(eval);
 }
 
 proof fn array_progress_view(id:usize,width:int,g:Scope,x:Ctx,p:Progress,e:Expr)
@@ -681,17 +643,6 @@ proof fn array_field_keeps_registrations(id:usize,width:int,g:Scope,x:Ctx,p:Prog
 }
 
 #[verifier::spinoff_prover]
-proof fn record_value_keeps_registrations(g:Scope,x:Ctx,id:usize,f:(Option<Expr>,Expr),s:Store,next:int)
-    requires f.0.is_some(), record_value(g,x,id,f,s,next).is_some(),
-    ensures registrations(record_value(g,x,id,f,s,next).unwrap()) == registrations(s),
-    decreases f,1int,
-{
-    let (key,value) = record_slots(f,next);
-    assert(record_value(g,x,id,f,s,next) == record_at_slot(g,x,id,f,s,key,value));
-    record_keeps_registrations(g,x,id,f,s,key,value);
-}
-
-#[verifier::spinoff_prover]
 proof fn prefix_keeps_registrations(fs:Seq<(Option<Expr>,Expr)>,i:nat,width:int,g:Scope,x:Ctx,s:Store)
     requires source_prefix(fs,i,width,g,x,s).is_some(),
     ensures registrations(source_prefix(fs,i,width,g,x,s).unwrap().mem) == registrations(s),
@@ -706,8 +657,11 @@ proof fn prefix_keeps_registrations(fs:Seq<(Option<Expr>,Expr)>,i:nat,width:int,
         prefix_keeps_registrations(fs,(i-1) as nat,width,g,x,s);
         let f = fs[i-1];
         if f.0.is_some() {
-            record_progress_view(s.id,width,g,x,p,f);
-            record_value_keeps_registrations(g,x,s.id,f,p.mem,0);
+            assert(record_value(g,x,s.id,f,p.mem).is_some()
+                && source_prefix(fs,i,width,g,x,s).unwrap().mem==record_value(g,x,s.id,f,p.mem).unwrap()) by {
+                reveal(field_progress);
+            }
+            record_keeps_registrations(g,x,s.id,f,p.mem);
         }
         else {
             let e = f.1;

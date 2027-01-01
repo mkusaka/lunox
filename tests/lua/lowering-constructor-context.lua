@@ -14,6 +14,10 @@ end
 local listed = {function() return 5 end, list_values()}
 assert(listed[1]() == 5 and listed[2] == 9 and listed[3] == nil and listed[4]() == 12)
 
+local record = {[{}] = function() return 17 end}
+local key, value = next(record)
+assert(type(key) == 'table' and key ~= record and value() == 17)
+
 -- A record write overlapping a list slot sees Lua's actual flush order.
 local fields = '{1,2,3,4,5,6,7,8,9,10,11,12,[1]="record"}'
 local function from_params(n)
