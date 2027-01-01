@@ -7,6 +7,9 @@ use crate::kernels::accounting::{
     DispatchDepth, charge_substitution, enter_dispatch_depth, enter_run, leave_dispatch_depth,
     protected_dispatch_floor, repay_boundary, repay_call, repay_region, repay_substitution,
 };
+use crate::kernels::handler_frames::{
+    finish_traced_rows, pop_traced_row, trace_entry, traced_at, trim_traced_rows,
+};
 #[cfg(feature = "c-host")]
 use crate::kernels::host_threads::resume_count;
 pub(super) use crate::kernels::protected::forward_protected_overflow;
@@ -142,13 +145,11 @@ impl ProtectedHandler {
 }
 
 fn recovery_handler(frame: &Activation, resumed: bool) -> Option<&ProtectedHandler> {
-    if resumed {
-        return None;
-    }
-    match frame {
+    let handler = match frame {
         Activation::Protected(handler, _) => handler.as_ref(),
         _ => None,
-    }
+    };
+    crate::kernels::protected::pending_handler(handler, resumed)
 }
 
 /// Diagnostics keep an empty allocation for subsequent deep calls. Never
@@ -682,6 +683,22 @@ struct Child {
     dispatch_depth: DispatchDepth,
 }
 
+pub(crate) trait FailedRows<T> {
+    fn inspectable(entry: &T) -> bool;
+    fn publish_failed(&mut self, entry: T) -> bool;
+}
+
+pub(crate) trait HeapRows {
+    fn pop_heap_row(&mut self);
+}
+
+impl HeapRows for super::debug::DebugState {
+    #[inline(always)]
+    fn pop_heap_row(&mut self) {
+        self.pop();
+    }
+}
+
 pub(crate) trait ChildLoop<C, A, R, S> {
     fn step(&mut self, children: &mut Vec<C>, action: A) -> ChildStep<R, S>;
     fn push_child(&mut self, children: &mut Vec<C>, request: R) -> A;
@@ -1043,9 +1060,7 @@ impl Lua {
         }
         self.native_depth = floor;
         self.sync_dispatches = dispatches;
-        for _ in traced {
-            self.debug_state.pop();
-        }
+        finish_traced_rows(traced, &mut self.debug_state);
         match result {
             Ok(Stop::Return(values)) => Ok(values),
             Ok(Stop::Yield(_) | Stop::Resume(_)) => {
@@ -1138,14 +1153,11 @@ impl Lua {
     // later activation gets its own, and keeps it through return or
     // recovery.
     fn trace_heap_entry(&self, stack: &[Activation], traced: &mut Vec<usize>) -> bool {
-        if self.threads.yield_depth == Some(self.depth + 1) {
-            return true;
-        }
-        if stack.is_empty() {
-            return false;
-        }
-        traced.push(stack.len());
-        true
+        trace_entry(
+            traced,
+            stack.len(),
+            self.threads.yield_depth == Some(self.depth + 1),
+        )
     }
 
     fn run_stack(
@@ -1711,10 +1723,9 @@ impl Lua {
                             }
                             SubstitutionStep::Return(mut values) => {
                                 let mark = frame.mark();
-                                if traced.last() == Some(&(stack.len() - 1)) {
+                                if traced_at(traced, stack.len() - 1) {
                                     self.transfer_hook("return", &mut values)?;
-                                    self.debug_state.pop();
-                                    traced.pop();
+                                    pop_traced_row(traced, &mut self.debug_state, true);
                                 }
                                 pop_frame(stack);
                                 self.roots.restore(mark);
@@ -1778,13 +1789,10 @@ impl Lua {
                             }
                             _ => None,
                         };
-                        let traced_return = traced.last() == Some(&stack.len());
+                        let traced_return = traced_at(traced, stack.len());
                         if self.threads.yield_depth == Some(self.depth + 1) || traced_return {
                             self.transfer_hook("return", &mut values)?;
-                            self.debug_state.pop();
-                            if traced_return {
-                                traced.pop();
-                            }
+                            pop_traced_row(traced, &mut self.debug_state, traced_return);
                         }
                         action = ByteExit::Return(values);
                         continue;
@@ -1817,7 +1825,17 @@ impl Lua {
                 Follow::Park(values) => return Ok(Stop::Yield(values)),
                 Follow::Raise(error) => return Err(error),
                 Follow::InvalidCharge => return Err("native charge already held".into()),
-                Follow::Overflow(error) => {
+                Follow::Overflow(error, nargs) => {
+                    // luaD_call checks its argument top before checking C depth.
+                    let top = frame.call_slot().saturating_add(nargs).saturating_add(1);
+                    if top > self.lua_stack_limit() {
+                        let error = self.stack_limit_error(top);
+                        return Err(if is_stack_overflow(&error) {
+                            self.instruction_error(frame, error)
+                        } else {
+                            error
+                        });
+                    }
                     if error != "C stack overflow" {
                         return Err(error.into());
                     }
@@ -1886,12 +1904,11 @@ impl Lua {
                             frame.restore_caller(owner, caller);
                         }
                     }
-                    if traced.last() == Some(&stack.len()) {
+                    if traced_at(traced, stack.len()) {
                         if let ByteExit::Return(values) = &mut exit {
                             self.transfer_hook("return", values)?;
                         }
-                        self.debug_state.pop();
-                        traced.pop();
+                        pop_traced_row(traced, &mut self.debug_state, true);
                     }
                     frame.close(self, Ok(exit))?
                 }
@@ -1910,13 +1927,11 @@ impl Lua {
         self.debug_state.add_guards(protected_count(stack));
         let mut traced = Vec::new();
         let result = self.resume_traced(stack, action, outer, false, &mut traced, false);
-        self.debug_state.guards = guards;
+        exchange(&mut self.debug_state.guards, guards);
         exchange(&mut self.debug_state.stack_func, stack_func);
         exchange(&mut self.native_depth, outer);
         if result.is_ok() || !self.unrecoverable() {
-            for _ in traced {
-                self.debug_state.pop();
-            }
+            finish_traced_rows(traced, &mut self.debug_state);
         }
         result
     }
@@ -2254,10 +2269,7 @@ impl Lua {
         }
         // Keep the register frames for pending closers, but remove
         // failed activations from the debugger before entering __close.
-        while traced.last().is_some_and(|slot| *slot > index) {
-            traced.pop();
-            self.debug_state.pop();
-        }
+        trim_traced_rows(traced, &mut self.debug_state, index);
         if let Some(depth) = base {
             while self.debug_state.stack.len() > depth {
                 self.debug_state.pop()
@@ -2421,7 +2433,7 @@ impl Lua {
             #[cfg(feature = "c-host")]
             parent,
         } = entry;
-        self.debug_state.guards = guards;
+        exchange(&mut self.debug_state.guards, guards);
         #[cfg(feature = "c-host")]
         {
             (self.threads.peer_recovered, self.threads.peer_resume_depth) = parent;
@@ -3780,12 +3792,14 @@ impl Lua {
                     if pending.is_none() {
                         *message = text;
                     }
-                    if let Some(registers) = registers {
+                    if let Some((registers, label)) = registers {
                         slots = registers;
                         let error = pending.unwrap_or_else(|| self.generated_diagnostic(message));
-                        if !self.host_allocation_error(&error) {
-                            slots.push(error.clone());
-                        }
+                        let diagnostic =
+                            (!self.host_allocation_error(&error)).then(|| error.clone());
+                        crate::kernels::handler_frames::finish_diagnostic_row(
+                            &mut slots, label, diagnostic,
+                        );
                         self.pending_error = Some(error);
                     } else {
                         self.pending_error = pending;

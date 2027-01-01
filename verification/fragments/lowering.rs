@@ -37,10 +37,8 @@ spec fn typed(s:Assignment, regs:Seq<Value>) -> bool {
     && ((s.event == 9 || s.event == 12) ==> regs[s.rhs as int]->Int_0 != 0)
 }
 
-spec fn assign(s:Assignment, regs:Seq<Value>) -> Seq<Value> {
-    let x = regs[s.lhs as int]->Int_0;
-    let y = regs[s.rhs as int]->Int_0;
-    regs.update(s.dest as int, Value::Int(match s.event {
+pub(super) open spec fn integer_value(event:usize,x:i64,y:i64) -> i64 {
+    match event {
         6 => x.wrapping_add(y),
         7 => x.wrapping_sub(y),
         8 => x.wrapping_mul(y),
@@ -51,7 +49,11 @@ spec fn assign(s:Assignment, regs:Seq<Value>) -> Seq<Value> {
         15 => x ^ y,
         16 => shifted(x,y),
         _ => shifted(x,0i64.wrapping_sub(y)),
-    }))
+    }
+}
+
+spec fn assign(s:Assignment, regs:Seq<Value>) -> Seq<Value> {
+    regs.update(s.dest as int,Value::Int(integer_value(s.event,regs[s.lhs as int]->Int_0,regs[s.rhs as int]->Int_0)))
 }
 
 spec fn placed(s:Assignment,code:Seq<u32>,pc:int) -> bool {
@@ -357,6 +359,11 @@ pub(super) open spec fn allowed(event:usize,flip:bool,integer:bool) -> bool {
 
 pub(super) closed spec fn binary(event:usize,x:Value,y:Value) -> Value {
     assign(Assignment{event,dest:0,lhs:0,rhs:1},seq![x,y])[0]
+}
+
+pub(super) proof fn binary_integer(event:usize,x:i64,y:i64)
+    ensures binary(event,Value::Int(x),Value::Int(y))==Value::Int(integer_value(event,x,y)),
+{
 }
 
 pub(super) proof fn emitted_words(code:Seq<u32>,i:Immediate,dest:u8,reg:u8)

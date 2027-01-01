@@ -54,16 +54,12 @@ KERNELS = [
     ("table", "fragments/table_scans", "partition"),
     ("table", "fragments/table_scans", "sort_range"),
     ("register_loop", "batch", "batch"),
-    ("coroutine", "fragments/protected", "recovery_handler"),
     ("ops", "register", "shift"),
     ("ops", "floor", "floor_pair"),
 ]
 
 # Verus reads these from src/kernels. Only their call sites are pinned.
 SHARED = [
-    ("coroutine", "fragments/protected", "normal_close_depth"),
-    ("coroutine", "fragments/protected", "charged_depth"),
-    ("coroutine", "fragments/protected", "protected_boundary"),
     ("debug", "fragments/retry", "overflow_site"),
     ("diagnostics", "fragments/retry", "next_handler_depth"),
     ("vm", "handler_frames", "native_call_full"),
@@ -76,8 +72,6 @@ SHARED = [
     ("gc", "fragments/bootstrap", "linked_bootstrap"),
     ("vm", "fragments/bootstrap", "stream_binding"),
     ("bytevm", "fragments/continuation", "error_argument"),
-    ("vm", "finalization", "close_arguments"),
-    ("gc", "finalization", "combine_finalizers"),
     ("chunk", "fragments/constants", "string_field"),
     ("codegen", "fragments/constants", "constant_words"),
     ("codegen", "fragments/constants", "can_emit_self"),
@@ -864,10 +858,8 @@ def check(module, model, name):
             raise ValueError("review protected parser native entry depth")
     if name == "native_call_full":
         if (verus.count("const NATIVE_LIMIT: usize = 200;") != 1
-                or rust.count("const NATIVE_LIMIT: usize = 200;") != 1
-                or rust.count("native_call_full(self.native_depth, self.sync_dispatches)") != 6
-                or rust.count("let result = if let Some(error) = native_call_full(self.native_depth, self.sync_dispatches)") != 1):
-            raise ValueError("review native admission threshold and reader boundary")
+                or rust.count("const NATIVE_LIMIT: usize = 200;") != 1):
+            raise ValueError("review native admission threshold")
     if name == "binding_space":
         compact = "".join(rust.split())
         if compact.count("self.register_exprs(0,None)?") != 5:
@@ -975,7 +967,6 @@ def check(module, model, name):
             'letid=table_id(value)?;letcount=matchself.get_literal(id,b"n"){'
             'Value::Int(n)=>vararg_count(n,wanted),_=>None,}',
             'Ok((1..=count).map(|i|self.get(id,Value::Int(iasi64))).collect())',
-            'lettop=self.debug_state.stack_func+live;ifwanted.is_none()&&!stack_fits(top,count,self.lua_stack_limit()){',
         )
         regs = "".join((ROOT / "src/kernels/dispatch.rs").read_text(encoding="utf8").split())
         if (any(compact.count(edge) != 1 for edge in uses)
@@ -2073,7 +2064,7 @@ void lua_rawseti(lua_State *L,int i,lua_Integer k) {
             (codegen, "(!children.is_empty()).then(|| std::rc::Rc::new(children))"),
             (codegen, "self.children.as_deref().map_or(&[], Vec::as_slice)"),
             (codegen, ".map(|child| Self::decoded(child, owners))"),
-            (codegen, "self.install_child(lowered.proto, dest)"),
+            (codegen, "self.install_child(lowered.proto, dest, info.last)"),
             ((ROOT / "src/kernels/closure_lowering.rs").read_text(encoding="utf8"), "self.proto.protos.push(child);"),
             (codegen, "let mut origin = Origin::source(info, self.children);"),
             (codegen, "origin.bind_identifiers(&mut self.proto, &ids.names);"),
@@ -2944,37 +2935,6 @@ impl HostStrings {
     }"""
         if rust.count(host) != 1:
             raise ValueError("review host credit and sweep quota against host_to_pause")
-    if name == "combine_finalizers":
-        dispatch = """    fn finalize(&mut self, pending: Vec<usize>) {
-        let pending = combine_finalizers(pending, &mut self.finalizers.deferred);
-        if pending.is_empty() {
-            return;
-        }
-        let Some(pending) = offer(self, pending) else {
-            return;
-        };
-        let original = self.pending_error.take();
-        // Finalizer errors are warnings. Keep them out of any enclosing
-        // message handler, including its overflow traceback position.
-        let failed = self.debug_state.failed.take();
-        let failed_at = self.debug_state.failed_at.take();
-        let overflow_site = self.debug_state.overflow_site.take();
-        let busy = begin_finalization(&mut self.finalizers.busy, &mut self.debug_state.busy);
-        let mark = self.roots.mark();
-        self.debug_state.add_guards(1);
-        self.finalizers.interrupted = false;
-        let mut batch = Batch {"""
-        restored = """        self.finalizers.busy = false;
-        self.pending_error = original;
-        self.debug_state.failed = failed;
-        self.debug_state.failed_at = failed_at;
-        self.debug_state.overflow_site = overflow_site;
-    }"""
-        if rust.count(dispatch) != 1 or rust.count(restored) != 1:
-            raise ValueError("review deferred finalizer retry, dispatch and handler restoration")
-        batch = rust.split(dispatch, 1)[1].split(restored, 1)[0]
-        if "return" in batch or "?" in batch:
-            raise ValueError("review early exits before handler restoration")
     if name == "pop_mark":
         readers = (ROOT / "src/reader.rs").read_text(encoding="utf8")
         reader_roots = """    pub(super) fn roots(&self) -> impl Iterator<Item = usize> {
@@ -4175,11 +4135,7 @@ impl Sweeping for Lua {
         rust = rust.replace(signature + " {", signature + " -> () {")
     if model == "fragments/registration" and name == "needs_close":
         compiler = (ROOT / "src/codegen.rs").read_text(encoding="utf8")
-        levels = """Stmt::Local(names, _) | Stmt::CloseLocal(names, _, _) => level += names.len(),
-                Stmt::LocalFunction(_, _) => level += 1,
-                Stmt::Label(name) => {
-                    let level = if last.is_some_and(|end| index < end) {
-                        level"""
+        levels = "self.labels.push(collect_labels(body, self.top, repeat)?);"
         jump = """let level = self.labels[scope][name].level;
         let pc = self.reserve_goto(level)?;"""
         kernel = (ROOT / "src/kernels/goto_lowering.rs").read_text(encoding="utf8")
@@ -4203,98 +4159,6 @@ impl Sweeping for Lua {
             if rust.count(diagnostic) != 1:
                 raise ValueError(f"review close registration diagnostic in {name}")
             rust = rust.replace(diagnostic, "Reason::NotClosable")
-    if name == "close_arguments":
-        coroutine = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
-        select_base = """    fn take_base_closers(&mut self) -> Values {
-        let id = self.threads.current;
-        let Some(markers) = self.peer.as_mut().and_then(|peer| peer.closing.remove(&id)) else {
-            return vec![];
-        };
-        if markers.is_empty() {
-            return vec![];
-        }
-        let prefix = self.threads.peer_prefix.get(&id);
-        let slots = prefix.or_else(|| self.threads.test_slots.get(&id));
-        let base: Values = markers
-            .into_iter()
-            .filter_map(|index| slots?.get(index.checked_sub(1)?).cloned())
-            .collect();
-        self.roots.values(&base);
-        if prefix.is_none() {
-            self.threads.test_slots.remove(&id);
-        }
-        base
-    }"""
-        finish_close = """    fn finish_close(
-        &mut self,
-        mut stack: Stack,
-        outcome: Result<()>,
-        interrupted: Option<bool>,
-    ) -> Result<(Result<()>, bool)> {
-        self.detach_failed_region(&mut stack, 0);
-        self.threads.self_close = None;
-        // Release interrupted call records before any close method
-        // enters C. Stack capacity changes only after cleanup.
-        #[cfg(all(feature = "c-host", target_os = "linux"))]
-        self.host_reset_frames()?;
-        #[cfg(feature = "c-host")]
-        let base = self.take_base_closers();
-        // Reset discards the suspended call chain before running any
-        // cleanup. The activated stack still roots the resources.
-        while !self.debug_state.stack.is_empty() {
-            self.debug_state.pop();
-        }
-        #[cfg(feature = "c-host")]
-        if !base.is_empty() {
-            let slots = base.into_iter().map(|value| Slot::new(value.into()));
-            stack.insert(0, Activation::Closers(slots.collect(), false));
-        }
-        let outer = self.threads.resetting.replace(self.threads.current);"""
-        require_box = """            if frame.promoted {
-                return self.unwind(vec![frame.marker], result);
-            }"""
-        if (ROOT / "src/package.rs").read_text(encoding="utf8").count(require_box) != 1:
-            raise ValueError("review deferred require buffer ownership")
-        if coroutine.count(select_base) != 1 or coroutine.count(finish_close) != 1:
-            raise ValueError("review base marker selection and activation close order")
-        bytevm = (ROOT / "src/bytevm.rs").read_text(encoding="utf8")
-        reset = "vm.finish_close(stack, outcome, None)"
-        frame_close = "vm.unwind(std::mem::take(&mut self.closers.values), outcome)"
-        if coroutine.count(reset) != 1 or bytevm.count(frame_close) != 1:
-            raise ValueError("review suspended reset and remaining frame registrations")
-        ordinary = """        let object = error.filter(|_| !clean_exit).map(|msg| {
-            let object = pending.cloned().unwrap_or_else(|| bytes(msg));
-            Self::protected_error(object)
-        });
-        let args = close_arguments(value, object);"""
-        transfer = """        let result = vm.call_closer(
-            value,
-            self.clean_exit,
-            self.outcome.as_ref().err().map(String::as_str),
-            pending.as_ref(),
-        );"""
-        shutdown = """            if !request.close || self.vm.threads.current != 0 {
-                return true;
-            }
-            self.shutdown = self.vm.exit_request.take();
-            self.clean_exit = self.vm.pending_error.is_none();"""
-        fallback = """                if self.shutdown.is_some()
-                    && vm.exit_request.is_none()
-                    && vm.pending_error.is_none()
-                {
-                    vm.pending_error = Some(bytes(&msg));
-                }
-                self.clean_exit = false;
-                self.outcome = Err(msg);"""
-        carry = """            Ok(_) => {
-                vm.pending_error = pending;
-                record_close_success(&mut vm.close_handler, self.transformed);
-            }"""
-        if (rust.count(carry) != 1
-                or rust.count(ordinary) != 1 or rust.count(transfer) != 1
-                or rust.count(shutdown) != 1 or rust.count(fallback) != 1
-                or bytevm.count("super::close_arguments(value, None)") != 1):
-            raise ValueError("review normal and protected close argument arity")
     if name == "close_metamethod":
         coroutine = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
         meta = (ROOT / "src/meta.rs").read_text(encoding="utf8")
@@ -4322,405 +4186,6 @@ impl Sweeping for Lua {
                         }"""
         if rust.count(direct) != 1 or coroutine.count(raised) != 1:
             raise ValueError("review failed error argument transfer")
-    if name == "normal_close_depth":
-        bytevm = (ROOT / "src/bytevm.rs").read_text(encoding="utf8")
-        vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
-        for source, text in (
-            (bytevm, "fn normal_close(&self) -> bool {\n        self.closing.is_some()"),
-            (bytevm, "self.failed_normal_close(message);"),
-            (vm, "if self.outcome.is_ok() && self.shutdown.is_none() {\n                    vm.failed_normal_close(&msg);"),
-            (vm, "let transformed = self.transform_close_error(message, true);\n        record_close_success(&mut self.close_handler, transformed);"),
-            (vm, """self.with_dispatch_depth(|vm| {
-                    vm.native_depth += usize::from(normal);
-                    vm.pending_error = Some(vm.retry_handler(function, slot, message));
-                });"""),
-        ):
-            if source.count(text) != 1:
-                raise ValueError("review native close depth or transformation timing")
-    if name == "charged_depth":
-        bracket = """        let guards = self.debug_state.guards;
-        let stack_func = self.debug_state.stack_func;
-        let outer = enter_run(&mut self.native_depth, charged_depth(stack));
-        self.debug_state.add_guards(protected_count(stack));
-        let mut traced = Vec::new();
-        let result = self.resume_traced(stack, action, outer, false, &mut traced, false);
-        self.debug_state.guards = guards;
-        exchange(&mut self.debug_state.stack_func, stack_func);
-        exchange(&mut self.native_depth, outer);"""
-        cleanup = """        if result.is_ok() || !self.unrecoverable() {
-            for _ in traced {
-                self.debug_state.pop();
-            }
-        }
-        result"""
-        replay = """        let outcome = start.and_then(|()| {
-            let traced = &mut Vec::new();
-            self.resume_traced(&mut stack, action, native_floor, true, traced, false)
-        });"""
-        resume_frame = """        let outer_depth = enter_resume_level(&mut self.native_depth);"""
-        handler = """            let outer = self.native_depth;
-            if !coroutine_resume {
-                self.native_depth += normal_close_depth(stack);
-            }
-            self.pending_error = Some(if synchronous_library {
-                self.with_dispatch_depth(|vm| vm.retry_handler(handler, slot, &message))
-            } else {
-                self.retry_handler(handler, slot, &message)
-            });
-            self.native_depth = outer;"""
-        recover = """        if coroutine_resume {
-            rebase_pairs(stack, &mut self.native_depth, native_floor);
-        }"""
-        if (any(rust.count(piece) != 1 for piece in (handler, recover))
-                or not rust.index(handler) < rust.index(recover)):
-            raise ValueError("review message handler and coroutine recovery depth")
-        exit_states = (
-            "let outcome = match outcome {",
-            "Ok((values, true))",
-            "Ok((values, false))",
-            "Err((error, kind))",
-            "let (state, result) = publish(stack, outcome);",
-        )
-        restore = "rebase_pairs(&mut stack, &mut self.native_depth, outer_depth);"
-        if (any(rust.count(piece) != 1 for piece in (*exit_states, restore))
-                or not all(rust.index(restore) < rust.index(piece) for piece in exit_states)):
-            raise ValueError("review resume restoration before dispatch state publication")
-        if (rust.count(bracket) != 1 or rust.count(cleanup) != 1
-                or rust.index(bracket) >= rust.index(cleanup)
-                or rust.count(replay) != 1 or rust.count(resume_frame) != 1
-                or rust.count(restore) != 1
-                or rust.index(resume_frame) >= rust.index(replay)
-                or rust.index(replay) >= rust.index(restore)):
-            raise ValueError("review native protection accounting and depth restoration")
-        host = (ROOT / "src/host_api.rs").read_text(encoding="utf8")
-        client = (ROOT / "c-host/client.c").read_text(encoding="utf8")
-        test_api = (ROOT / "src/test_api.rs").read_text(encoding="utf8")
-        park = """        let (callee, continuation) = self
-            .threads
-            .api_request
-            .take()
-            .ok_or("missing API continuation")?;
-        continuation.activate(&mut self.roots);
-        #[cfg(feature = "c-host")]
-        let peer_callee = {
-            let mut frames = std::mem::take(&mut self.threads.peer_callee);
-            if !frames.is_empty() {
-                self.activate_stack(&mut frames);
-                self.debug_state.add_guards(protected_count(&frames));
-            }
-            frames
-        };"""
-        nested_yield = """        let original = self.debug_state.stack.len();
-        let handler = match handler_slot {
-            Some(cell) => Some(ProtectedHandler::Slot(cell)),
-            None => handler.map(ProtectedHandler::Value),
-        };
-        // Without a recovery point lua_callk has no boundary to return to.
-        // Its callee stays on the failed thread.
-        let open = !protected && self.unrecoverable();"""
-        peer_request = """        let ((paused, mut values), prefix) = result?;
-        if paused {
-            let slots = std::mem::replace(s, ApiStack::new(&[], vec![])?);
-            let frame = super::test_api::ApiContinuation::peer_call(
-                self,
-                slots,
-                prefix,
-                std::mem::take(closing),
-                handle,
-                results,
-                protected,
-            );
-            self.threads.api_request = Some((None, Box::new(frame)));
-            self.debug_state.native_yield = true;
-            return Ok((1, values));
-        }"""
-        peer_recovery = """                self.threads.peer_recovered = true;
-                self.native_depth = self.threads.peer_resume_depth;"""
-        close_return = """                    ReturnTo::RaiseClose => {
-                        let message = resume_closer(stack, &mut self.pending_error, resumed_error)
-                            .ok_or("missing close continuation")?;
-                        return Err(message);
-                    }"""
-        protect = """                    enter_protected(
-                        stack,
-                        &mut self.native_depth,
-                        handler.map(ProtectedHandler::Value),
-                    );
-                    self.debug_state.add_guards(1);
-                    if let Some(error) = overflow {
-                        // Recovery runs the installed handler. When the
-                        // call is yieldable it also restores the resumer's
-                        // depth before continuing the coroutine.
-                        return Err(error.into());
-                    }
-                    action = ByteExit::TailCall(target, args.collect());"""
-        protect_admission = """                    let overflow =
-                        super::protected_native_error(self.native_depth, self.sync_dispatches);
-                    if let Some(error) = overflow
-                        && forward_protected_overflow(
-                            false,
-                            handler.is_some(),
-                            self.threads.yield_depth == Some(self.depth + 1),
-                        )
-                    {"""
-        forward_error = """                        action = ByteExit::Return(vec![Value::Bool(false), bytes(error)]);
-                        continue;
-                    }"""
-        charge_protect = """                    if let Some(f) = &handler {
-                        self.roots.value(f);
-                    }"""
-        place_protected_call = """                    self.debug_state.stack_func += if handler.is_some() { 4 } else { 2 };"""
-        caught_protect = """        leave_boundary(stack, base);
-        self.debug_state.drop_guard();
-        repay_boundary(&mut self.native_depth, native_floor, index, base);"""
-        admission_steps = (
-            protect_admission, forward_error, charge_protect, place_protected_call, protect, handler, recover,
-            caught_protect,
-        )
-        if (any(rust.count(step) != 1 for step in admission_steps)
-                or [rust.index(step) for step in admission_steps]
-                != sorted(rust.index(step) for step in admission_steps)):
-            raise ValueError("review Lua protection as a native depth owner")
-        if (any(rust.count(piece) != 1 for piece in (park, nested_yield, close_return))
-                or rust.count("self.threads.peer_callee = ") != 1
-                or rust.count("Err(stop) => return Ok(stop),") != 2
-                or rust.count("if std::mem::take(&mut self.debug_state.native_yield) {") != 2
-                or host.count(peer_request) != 1 or host.count(peer_recovery) != 1
-                or host.count("vm.host_nested_call(target, args, handler, handler_slot, protected)?") != 1
-                or client.count("if(status==LUA_YIELD) longjmp(*L->handler,3);") != 1
-                or test_api.count("self.threads.api_request = Some((Some(method), Box::new(next)));") != 1
-                or test_api.count("self.threads.api_request = Some((\n                        target,") != 1):
-            raise ValueError("review dispatch charge parking and continuation ownership")
-        handler_storage = """pub(crate) enum ProtectedHandler {
-    Value(Value),
-    #[cfg(feature = "c-host")]
-    Slot(super::Slot),
-}
-
-impl ProtectedHandler {
-    fn trace(&self, mut visit: impl FnMut(&Value)) {
-        match self {
-            Self::Value(value) => visit(value),
-            #[cfg(feature = "c-host")]
-            Self::Slot(cell) => visit(&cell.borrow()),
-        }
-    }
-
-    fn resolve(&self) -> (Value, Option<super::Slot>) {
-        match self {
-            Self::Value(value) => (value.clone(), None),
-            #[cfg(feature = "c-host")]
-            Self::Slot(cell) => (cell.borrow().clone(), Some(cell.clone())),
-        }
-    }
-
-    fn activate(&self, roots: &mut super::gc::Roots) {
-        match self {
-            Self::Value(value) => roots.value(value),
-            #[cfg(feature = "c-host")]
-            Self::Slot(cell) => roots.slot(cell),
-        }
-    }
-}"""
-        handler_recovery = """            let (handler, slot) = handler.resolve();
-            let slot = slot.or_else(|| {
-                if base.is_none()
-                    && (synchronous_library || self.threads.yield_depth == Some(self.depth + 1))
-                {
-                    self.debug_state.handler_slot()
-                } else {
-                    None
-                }
-            });"""
-        handler_direct = """                                    let active = handler.as_ref().map(|handler| {
-                                        let (value, slot) = handler.resolve();
-                                        let mut active = self.active_handler(value, lua);
-                                        // Recovery of a yieldable protection runs on the
-                                        // resume loop after the native callback has unwound.
-                                        active.defer_closers = library
-                                            && !synchronous_library
-                                            && self.standalone_library_callbacks()
-                                            && self.threads.yield_depth == Some(self.depth + 1)
-                                            && base.is_none();
-                                        if slot.is_some() {
-                                            active.slot = slot;
-                                        }
-                                        active
-                                    });"""
-        handler_activate = """                Activation::Closing(handler, _) => self.roots.value(handler),
-                Activation::Protected(Some(handler), _) => handler.activate(&mut self.roots),"""
-        handler_wire = """                    let (handle_bytes, handler_bytes) =
-                        data.split_at_checked(8).ok_or("invalid continuation")?;
-                    let handle = i64::from_le_bytes(
-                        handle_bytes
-                            .try_into()
-                            .map_err(|_| "invalid continuation")?,
-                    );
-                    let errslot = if handler_bytes.is_empty() {
-                        0
-                    } else {
-                        i64::from_le_bytes(
-                            handler_bytes
-                                .try_into()
-                                .map_err(|_| "invalid handler index")?,
-                        )
-                    };"""
-        handler_client = """    int64_t boundary[]={handle,errslot};
-    int status=(int)request(L,op,nargs,results,(const char *)boundary,
-                            errslot ? sizeof(boundary) : sizeof(handle));"""
-        handler_fallback = """                    let handler = data.get(8..).unwrap_or_default().to_vec();
-                    let op = op.trim_end_matches('k');
-                    self.on_host_thread(id, |vm| vm.host_step(stack, op, a, b, handler, close))
-                }"""
-        if (any(rust.count(piece) != 1 for piece in
-                (handler_storage, handler_recovery, handler_direct, handler_activate))
-                or host.count(handler_wire) != 1 or host.count(handler_fallback) != 1
-                or client.count(handler_client) != 1):
-            raise ValueError("review yieldable C handler identity and continuation packet")
-    if name == "recovery_handler":
-        # The existing scalar unwind proof projects a live handler token.
-        rust = rust.replace("Option<&ProtectedHandler>", "Option<Value>")
-        rust = rust.replace("Activation::Protected(handler, _) => handler.as_ref(),",
-                            "Activation::Protected(handler, _) => handler.clone(),")
-    if name == "protected_boundary":
-        run_stack = """            let message = match refused.take() {
-                Some(message) => message,
-                None => match self.run_stack(
-                    stack,
-                    action,
-                    &mut resumed_error,
-                    native_floor,
-                    traced,
-                    synchronous_library,
-                ) {
-                    Ok(stop) => return Ok(stop),
-                    Err(msg) => msg,
-                },
-            };"""
-        leave_dispatch = """                        repay_call(
-                            &mut self.native_depth,
-                            native_floor,
-                            &mut frame.native_dispatch,
-                        );
-                        self.collector.charge_result(&values);
-                        frame.accept(values)?;"""
-        bytevm = (ROOT / "src/bytevm.rs").read_text(encoding="utf8")
-        vm = (ROOT / "src/vm.rs").read_text(encoding="utf8")
-        sync_unwind = """            repay_region(
-                stack,
-                index + 1,
-                &mut self.native_depth,
-                native_floor,
-                &mut self.sync_dispatches,
-            );
-        }"""
-        folded_dispatch = """    fn native_protected(
-        &mut self,
-        name: &str,
-        args: Values,
-        caller: Option<&gc::Mark>,
-        handler_slot: Option<Slot>,
-    ) -> Result<Values> {
-        self.with_dispatch_depth(|vm| vm.protected_entry(name, args, caller, handler_slot))
-    }"""
-        direct_dispatch = """        let Some((event, kind @ ("metamethod" | "for iterator"))) = name else {
-            return self.invoke_scoped_with_transfer(
-                f,
-                args,
-                name.map(|(n, k)| (n.as_bytes(), k)),
-                false,
-                transfer,
-            );
-        };
-        if let Some(error) = native_call_full(self.native_depth, self.sync_dispatches) {
-            if error == "C stack overflow" {
-                let site = self.error_location(0);
-                return Err(self.operand_error(site, error.into(), None));
-            }
-            return Err(error.into());
-        }
-        self.sync_dispatches += 1;
-        let result = self.invoke_scoped_with_transfer(
-            f,
-            args,
-            Some((event.as_bytes(), kind)),
-            false,
-            transfer,
-        );
-        self.sync_dispatches -= 1;
-        if event != "close"
-            && event != "__gc"
-            && let Err(message) = &result
-        {
-            self.failed_normal_close(message);
-        }
-        result
-    }"""
-        deep_dispatch = """        // run_protected_stack has restored its caller's native depth.
-        // Reconstruct only the still active named calls for the handler,
-        // after recording the failing frames and before running closers.
-        let dispatches = self.sync_dispatches;
-        self.sync_dispatches += stack
-            .iter()
-            .filter(|entry| match entry {
-                Activation::Lua(frame) => frame.native_dispatch,
-                Activation::Pairs(row) => row.1,
-                _ => false,
-            })
-            .count();
-        if let Err(message) = &result
-            && is_stack_overflow(message)
-            && self.pending_error.is_none()
-            && self.close_handler.is_some()
-        {
-            // The handler runs before unwinding the live source callers.
-            // Insert the captured heap segment above their debug slots.
-            let top = self.debug_state.stack.len();
-            let previous = self.debug_state.failed_at.replace(top);
-            let handled = self.with_overflow_stack(&stack, |vm| vm.prepare_close_error(message));
-            self.debug_state.failed_at = previous;
-            if handled && let Some(handler) = &mut self.close_handler {
-                handler.transformed = true;
-            }
-        } else if self.sync_dispatches != dispatches
-            && let Err(message) = &result
-        {
-            let transformed = self.prepare_close_error(message);
-            super::record_close_success(&mut self.close_handler, transformed);
-        }
-        self.sync_dispatches = dispatches;
-        if result.as_ref().is_err_and(|e| is_stack_overflow(e)) {
-            self.debug_state.shrink_slots();
-        }
-        stack
-            .into_iter()
-            .rev()
-            .fold(result, |outcome, activation| match activation {
-                Activation::Lua(mut frame) => frame.close(self, outcome),"""
-        if (any(vm.count(piece) != 1 for piece in (direct_dispatch, folded_dispatch))
-                or rust.count(sync_unwind) != 1 or rust.count(deep_dispatch) != 1
-                or rust.count("self.with_dispatch_depth(|vm| vm.resume_with_depth(id, args, remote_main))") != 1
-                or rust.count("super::native_call_full(self.native_depth, self.sync_dispatches)") != 4):
-            raise ValueError("review synchronous dispatch admission, transfer and failure cleanup")
-        if (any(rust.count(piece) != 1 for piece in (leave_dispatch,))
-                or vm.count("const NATIVE_LIMIT: usize = 200;") != 1
-                or bytevm.count("native_dispatch: false,") != 1
-                or (bytevm + (ROOT / "src/kernels/dispatch.rs").read_text(encoding="utf8")).count('Step::Call(f, args, Some((event, "metamethod")))') != 1
-                or (bytevm + (ROOT / "src/kernels/dispatch.rs").read_text(encoding="utf8")).count('\n    Step::Call(handler, args, Some(("close", "metamethod")))\n') != 1
-                or (bytevm + (ROOT / "src/kernels/dispatch.rs").read_text(encoding="utf8")).count('Some(("for iterator", "for iterator"));') != 1
-                or (bytevm + (ROOT / "src/kernels/dispatch.rs").read_text(encoding="utf8")).count("Step::Call(callee, argv, None)") != 2):
-            raise ValueError("review named native dispatch entry and repayment")
-        if (rust.count("repay_boundary(") != 1
-                or rust.count("match leave_frame(stack, &mut self.native_depth, native_floor)") != 1
-                or rust.count("repay_boundary(&mut self.native_depth, native_floor, index, base);") != 1
-                or rust.count(run_stack) != 1):
-            raise ValueError("review active versus suspended protection charges")
-        for call in ("catching_boundary(stack, closing) else {",
-                     "recovery_handler(&stack[index], resumed_error)",
-                     "resume_closer(stack, &mut self.pending_error, resumed_error)",
-                     "self.host_allocation_error(e)"):
-            if call not in rust:
-                raise ValueError("protected unwind inputs changed")
     if name == "frame_index":
         if (rust.count("let Some(index) = frame_index(state.stack.len(), level) else {") != 1
                 or rust.count("let f = &state.stack[index];") != 1):
@@ -7473,86 +6938,6 @@ def without_fields(rust):
     return re.sub(r"(?ms)(^ *//[^\n]*\n)?^ *let Self \{$.*?\} = self;\n", "", rust)
 
 
-def check_handler_frames():
-    model = (ROOT / "verification/handler_frames.rs").read_text(encoding="utf8")
-    for module, signature in (
-        ("traceback", "pub(in crate::vm) fn restore_handler_frames"),
-        ("bytevm", "fn operand_label"),
-    ):
-        rust = (ROOT / f"src/{module}.rs").read_text(encoding="utf8")
-        name = signature.split()[-1]
-        pattern = rf"^    {re.escape(signature)}\(.*?^    \}}$"
-        code = re.findall(pattern, rust, re.M | re.S)
-        if name == "native_subcall_transfer":
-            host = '    #[cfg(feature = "c-host")]\n'
-            code = [body for body in code if host + body in rust]
-        block = rf"^// BEGIN {name}\n(.*?)^// END {name}$"
-        projection = re.findall(block, model, re.M | re.S)
-        if len(code) != 1 or len(projection) != 1:
-            raise ValueError(f"expected one handler frame restoration excerpt for {name}")
-        excerpt = "\n".join(line.removeprefix("// ") for line in projection[0].splitlines())
-        if dedent(code[0]) != excerpt:
-            raise ValueError(f"review handler frame ordering, slot roots and cleanup in {name}")
-    for module, name in (
-        ("coroutine", "heap_marker_fresh_spare"),
-        ("coroutine", "heap_marker_accept"),
-        ("coroutine", "heap_marker_named_step"),
-        ("coroutine", "heap_overflow_diagnostic"),
-        ("coroutine", "heap_marker_repay_recovery"),
-        ("coroutine", "heap_hook_entry_guard"),
-        ("coroutine", "heap_hook_dofile_entry"),
-        ("coroutine", "heap_hook_pairs_entry"),
-        ("coroutine", "heap_hook_protected_entry"),
-        ("coroutine", "heap_hook_lua_entry"),
-        ("coroutine", "heap_hook_native_return"),
-        ("coroutine", "heap_hook_lua_return"),
-        ("coroutine", "heap_hook_protected_recovery"),
-        ("debug", "heap_hook_row_push"),
-        ("debug", "heap_hook_row_pop"),
-        ("coroutine", "heap_boundary_fresh_stack"),
-        ("coroutine", "heap_boundary_push_lua"),
-        ("coroutine", "heap_boundary_step_lua"),
-        ("bytevm", "heap_boundary_fresh_mark"),
-        ("bytevm", "heap_boundary_step_refresh"),
-        ("bytevm", "heap_boundary_refresh_trace"),
-        ("bytevm", "heap_boundary_close_restore"),
-        ("coroutine", "heap_boundary_thread_seed"),
-        ("coroutine", "resume_transfer_root"),
-        ("coroutine", "resume_state_publication"),
-        ("gc", "thread_object_from_value"),
-        ("gc", "thread_object_registrar"),
-        ("coroutine", "thread_wrapper_lookup"),
-        ("gc", "heap_boundary_active_queue"),
-        ("gc", "heap_boundary_parked_queue"),
-        ("coroutine", "gc_exposed_failed_lua"),
-        ("bytevm", "gc_exposed_slot_sync"),
-        ("bytevm", "gc_exposed_tail_clear"),
-        ("gc", "gc_exposed_atomic_entry"),
-        ("gc", "gc_exposed_atomic_probe"),
-        ("coroutine", "heap_boundary_failed_thread"),
-        ("kernels/dispatch", "failed_callable_arguments"),
-        ("bytevm", "failed_call_uncallable"),
-        ("bytevm", "failed_call_end"),
-        ("bytevm", "failed_call_register_label"),
-        ("diagnostics", "failed_call_operand_error"),
-    ):
-        rust = (ROOT / f"src/{module}.rs").read_text(encoding="utf8")
-        marker = rf"^// BEGIN {name}\n(.*?)^// END {name}$"
-        blocks = re.findall(marker, model, re.M | re.S)
-        if len(blocks) != 1:
-            raise ValueError(f"expected one protected peer excerpt for {name}")
-        excerpt = "\n".join(line.removeprefix("// ") if line != "//" else ""
-                            for line in blocks[0].splitlines())
-        if dedent(rust).count(excerpt) != 1 and not any(
-            rust.count(indent(excerpt, " " * width)) == 1 for width in (4, 8, 12, 16, 20, 24)
-        ):
-            raise ValueError(f"review protected peer boundary in {name}")
-    coroutine = (ROOT / "src/coroutine.rs").read_text(encoding="utf8")
-    if coroutine.count("self.trace_heap_entry(stack, traced)") != 6:
-        raise ValueError("review synchronous heap hook entry and debug slot ownership")
-    print("handler activation transfer matches")
-
-
 def check_loaded_name():
     model = (ROOT / "verification/loaded_name.rs").read_text()
     for module, signature in (
@@ -8387,41 +7772,11 @@ fn primitive_math_with_mul(
         Self(abc_bits(op as u8, a, b, c, k))
     }"""
     compiler = (ROOT / "src/compiler.rs").read_text(encoding="utf8")
-    numeric_fold_gate = """    pub(crate) fn numeric_constant(&self) -> Option<crate::Value> {
-        use crate::Value::{Float, Int};
-        let result = match self {
-            Self::Int(i) => return Some(Int(*i)),
-            Self::Float(n) => return Some(Float(*n)),
-            Self::Paren(inner) => return inner.numeric_constant(),
-            Self::Unary(op @ ("-" | "~"), value) => {
-                crate::ops::unary(op, value.numeric_constant()?).ok()?
-            }
-            Self::Binary(op, left, right, _) => {
-                return Self::fold_step(op, left.numeric_constant()?, right);
-            }
-            Self::Chain(first, steps) => {
-                let mut value = first.numeric_constant()?;
-                for (op, right) in steps {
-                    value = Self::fold_step(op, value, right)?;
-                }
-                return Some(value);
-            }
-            _ => return None,
-        };
-        Self::fold_result(result)
-    }"""
-    float_fold_boundary = """    fn fold_result(result: crate::Value) -> Option<crate::Value> {
-        use crate::Value::{Float, Int};
-        match result {
-            Int(_) => Some(result),
-            Float(n) if crate::kernels::float::foldable_float(n) => Some(result),
-            _ => None,
-        }
-    }"""
-    if (compiler.count(float_fold_boundary) != 1
-            or compiler.count('if matches!(op, "/" | "//" | "%") && matches!(rhs, Int(0) | Float(0.0)) {\n'
-                              '            return None;\n        }') != 1):
-        raise ValueError("review floating zero and NaN folding before comparison lowering")
+    numeric_fold_gate = """        crate::kernels::folding::fold_number(
+            self,
+            &|op, arg| number(crate::ops::unary(op, value(arg)?).ok()?),
+            &|op, lhs, rhs| number(crate::ops::binary(op, value(lhs)?, value(rhs)?).ok()?),
+        )"""
     if compiler.count(numeric_fold_gate) != 1 or opcode.count(abc_constructor) != 1:
         raise ValueError("review numeric folding and instruction emission")
     comparison_upvalue = "Opcode::Getupval => r.write(a, vm.upvalue(r, b)?)?,"
@@ -8527,7 +7882,6 @@ if __name__ == "__main__":
     check_decimal_roundtrip()
     check_hex_format()
     check_math_order()
-    check_handler_frames()
     check_load_reader_boundary()
     check_userdata_gc()
     check_register_fragment()

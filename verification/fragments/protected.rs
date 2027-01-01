@@ -992,15 +992,11 @@ pub(crate) open spec fn depth(stack:Seq<Activation>,n:nat) -> nat
             _ => None,
         },
     {
-        // START RUST
-        if resumed {
-            return None;
-        }
-        match frame {
-            Activation::Protected(handler, _) => handler.clone(),
+        let handler = match frame {
+            Activation::Protected(handler, _) => *handler,
             _ => None,
-        }
-        // END RUST
+        };
+        pending_handler(handler, resumed)
     }
 
 pub(crate) open spec fn target(method:Option<Value>) -> Value {

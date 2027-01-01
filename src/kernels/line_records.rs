@@ -2,10 +2,211 @@
 #[cfg(verus_keep_ghost)]
 use super::*;
 #[cfg(not(verus_keep_ghost))]
-use crate::{chunk::Local, codegen::Generator};
+use crate::{
+    chunk::Local,
+    codegen::{Generator, Result, failure},
+    kernels::lowering::ending_binding,
+};
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl Generator<'_> {
+    // The byte representation of a moved name is debug-only. Take the
+    // spelling out of its dead slot before handing it to that encoder.
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        requires forall |name:String| #[trigger] bytes.requires((name,)),
+        ensures statement::renamed(old(self)@,final(self)@,final(self).locals@),
+            final(self).proto.code@==old(self).proto.code@,
+            final(self).proto.constants@==old(self).proto.constants@,
+            final(self).proto.protos@==old(self).proto.protos@,
+            final(self).proto.flags==old(self).proto.flags,
+            final(self).proto.max_stack==old(self).proto.max_stack,
+            final(self).proto.num_params==old(self).proto.num_params,
+            final(self).locals@.len()==old(self).locals@.len(),
+            forall |i:int| 0<=i<old(self).locals@.len() ==> {
+                &&& #[trigger] final(self).locals@[i].1==old(self).locals@[i].1
+                &&& old(self).locals@[i].1<top ==> final(self).locals@[i]==old(self).locals@[i]
+            },
+    ))]
+    pub(crate) fn end_locals_encoded(&mut self, top: usize, bytes: impl Fn(String) -> Vec<u8>) {
+        let mut remaining = self.locals.len();
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant remaining<=self.locals.len()==old(self).locals.len(),
+                forall |name:String| #[trigger] bytes.requires((name,)),
+                self@==(Gen {scope:Scope {locals:self.locals@,..old(self)@.scope},..old(self)@}),
+                self.proto.protos@==old(self).proto.protos@,
+                forall |i:int| 0<=i<self.locals.len() ==> {
+                    &&& #[trigger] self.locals@[i].1==old(self).locals@[i].1
+                    &&& old(self).locals@[i].1<top ==> self.locals@[i]==old(self).locals@[i]
+                },
+            decreases self.debug_slots.len(),
+        ))]
+        while self.debug_slots.len() > top {
+            #[cfg(verus_keep_ghost)]
+            proof_decl! { let ghost before=self.locals@; let ghost count=self.debug_slots.len(); let ghost n=remaining; }
+            let i = self.debug_slots.pop().unwrap();
+            #[cfg(verus_keep_ghost)]
+            proof! { assert(self.debug_slots.len()+1==count); }
+            let reg = self.debug_slots.len();
+            let next = ending_binding(&self.locals, remaining, reg);
+            let mut name = if next == remaining {
+                "(for state)".to_owned()
+            } else {
+                String::new()
+            };
+            if next != remaining {
+                remaining = next;
+                #[cfg(verus_keep_ghost)]
+                proof! { assert(before[next as int].1==reg && reg>=top); }
+                std::mem::swap(&mut self.locals[next].0, &mut name);
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    assert(self.locals@[next as int].1==before[next as int].1);
+                    assert forall |i:int| 0<=i<before.len() && i!=next implies
+                        #[trigger] self.locals@[i]==before[i] by {}
+                }
+            }
+            if i < self.proto.debug.locals.len() {
+                let local = &mut self.proto.debug.locals[i];
+                local.name = Some(bytes(name));
+                local.end_pc = self.proto.code.len() as u32;
+            }
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert forall |j:int| 0<=j<self.locals.len() implies {
+                    &&& #[trigger] self.locals@[j].1==old(self).locals@[j].1
+                    &&& old(self).locals@[j].1<top ==> self.locals@[j]==old(self).locals@[j]
+                } by {
+                    assert(before[j].1==old(self).locals@[j].1);
+                    if next==n || j!=next { assert(self.locals@[j]==before[j]); }
+                    else { assert(before[j].1==reg && reg>=top); }
+                }
+            }
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! { statement::renamed_fields(old(self)@,self@,self.locals@); }
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        requires forall |name:String| #[trigger] bytes.requires((name,)),
+            forall |captures:Vec<String>| #[trigger] names.requires((captures,)),
+        ensures final(self).proto.code@==old(self).proto.code@,
+            final(self).proto.constants@==old(self).proto.constants@,
+            final(self).proto.protos@==old(self).proto.protos@,
+            final(self).proto.flags==old(self).proto.flags,
+            final(self).proto.max_stack==old(self).proto.max_stack,
+            final(self).proto.num_params==old(self).proto.num_params,
+    ))]
+    pub(crate) fn finish_debug(
+        &mut self,
+        bytes: impl Fn(String) -> Vec<u8>,
+        names: impl FnOnce(Vec<String>) -> Vec<Option<Vec<u8>>>,
+    ) {
+        self.end_locals_encoded(0, bytes);
+        self.flush_lines();
+        let mut captures = Vec::new();
+        std::mem::swap(&mut captures, &mut self.captured);
+        self.proto.debug.upvalue_names = names(captures);
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out==self.line))]
+    pub(crate) fn current_line(&self) -> u32 {
+        self.line
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures final(self)@==old(self)@))]
+    pub(crate) fn statement_line(&mut self) -> Result<()> {
+        if let Some(lines) = self.lines {
+            self.flush_lines();
+            let Some((&line, remaining)) = lines.split_first() else {
+                return failure("missing statement line");
+            };
+            self.lines = Some(remaining);
+            self.line = line;
+            if self.proto.line_defined != 0 {
+                self.proto.last_line_defined = self.proto.last_line_defined.max(self.line);
+            }
+        }
+        Ok(())
+    }
+
+    // Consume the closing token without changing the loop's emitted lines.
+    #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+        final(self)@ == old(self)@, final(self).line == old(self).line,
+        final(self).proto.protos@ == old(self).proto.protos@,
+        match old(self).lines {
+            Some(lines) => if lines@.len() == 0 {
+                out.is_err() && final(self).lines.is_some() && final(self).lines.unwrap()@.len() == 0
+            } else {
+                out == Ok(lines@[0]) && final(self).lines.is_some()
+                    && final(self).lines.unwrap()@ == lines@.skip(1)
+            },
+            None => out == Ok(1) && final(self).lines.is_none(),
+        },
+    ))]
+    pub(crate) fn for_end_line(&mut self) -> Result<u32> {
+        let Some(lines) = self.lines else {
+            return Ok(1);
+        };
+        let Some((&line, remaining)) = lines.split_first() else {
+            return failure("missing for end line");
+        };
+        self.lines = Some(remaining);
+        Ok(line)
+    }
+
+    #[cold]
+    #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out.is_err()))]
+    pub(crate) fn for_span_error<T>(line: u32) -> Result<T> {
+        #[cfg(not(verus_keep_ghost))]
+        return Err(format!(
+            "chunk:{line}: control structure too long near 'end'"
+        ));
+        #[cfg(verus_keep_ghost)]
+        failure("control structure too long near 'end'")
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(ensures final(self)@==old(self)@))]
+    pub(crate) fn end_statement_lines(&mut self, outer_line: u32) {
+        self.flush_lines();
+        // A trailing label emits nothing but still advances the line.
+        self.last_line = self.previous_line.max(self.line);
+        self.line = outer_line;
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(ensures final(self)@==old(self)@))]
+    pub(crate) fn fused_word(&mut self, pc: usize) {
+        let mut i = self.proto.debug.locals.len();
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant self@==old(self)@, i<=self.proto.debug.locals.len(),
+            decreases i,
+        ))]
+        while i != 0 {
+            i -= 1;
+            let local = &mut self.proto.debug.locals[i];
+            if local.start_pc as usize <= pc {
+                break;
+            }
+            local.start_pc = pc as u32;
+        }
+    }
+
+    // A scope's exit words belong to the last emitted line of its body.
+    #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures final(self)@==old(self)@))]
+    pub(crate) fn enter_last_line(&mut self) -> u32 {
+        self.flush_lines();
+        let line = self.line;
+        self.line = self.last_line;
+        line
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(ensures
+        final(self)@ == old(self)@, final(self).proto.protos@ == old(self).proto.protos@,
+        final(self).line == line,
+    ))]
+    pub(crate) fn leave_line(&mut self, line: u32) {
+        self.move_to_line(line);
+    }
+
     // Lua reserves -128 for an absolute line record. Every absolute
     // record restarts the 128-word interval, even after a large jump.
     #[cfg_attr(verus_keep_ghost, verus_spec(
@@ -59,6 +260,7 @@ impl Generator<'_> {
 
     #[cfg_attr(verus_keep_ghost, verus_spec(
         ensures final(self)@ == old(self)@, final(self).proto.protos@ == old(self).proto.protos@,
+            final(self).line == line,
     ))]
     pub(crate) fn move_to_line(&mut self, line: u32) {
         self.flush_lines();

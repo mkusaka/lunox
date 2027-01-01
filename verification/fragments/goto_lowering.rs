@@ -1,10 +1,58 @@
 //! One label's patched sites, and goto's scope-exit instruction order.
 use super::*;
+use vstd::std_specs::hash::{group_hash_axioms,hash_map_inv};
 
 #[path = "../../src/kernels/goto_lowering.rs"]
 mod kernels;
 
 verus! {
+
+pub(crate) open spec fn last_statement(ss:Seq<Stmt>,i:int) -> bool {
+    &&& 0<=i<=ss.len()
+    &&& i>0 ==> i<ss.len() && !(ss[i] is Label)
+    &&& forall |j:int| i<j<ss.len() ==> #[trigger] ss[j] is Label
+}
+
+pub(crate) open spec fn limits_labels(ss:Seq<Stmt>,repeat:bool,limit:int) -> bool {
+    if repeat { limit==ss.len() } else { last_statement(ss,limit) }
+}
+
+pub(crate) closed spec fn declared_slots(ss:Seq<Stmt>,n:nat) -> nat
+    decreases n,
+{
+    if n==0 {0} else {
+        declared_slots(ss,(n-1) as nat)+match ss[n-1] {
+            Stmt::Local(names,_) | Stmt::CloseLocal(names,_,_) => names.len() as nat,
+            Stmt::LocalFunction(..) => 1nat,
+            _ => 0nat,
+        }
+    }
+}
+
+pub(crate) open spec fn predeclared(m:Map<String,kernels::Label>,ss:Seq<Stmt>,i:int,top:int,limit:int) -> bool {
+    &&& forall |j:int| 0<=j<i && #[trigger] ss[j] is Label ==> ({
+        let name=ss[j]->Label_0;
+        m.dom().contains(name) && m[name].level==top+if j<limit {declared_slots(ss,j as nat) as int} else {0}
+            && m[name].pc==0 && m[name].jumps@==Seq::<usize>::empty()
+    })
+    &&& forall |name:String| #[trigger] m.dom().contains(name) ==>
+        exists |j:int| 0<=j<i && #[trigger] ss[j] is Label && ss[j]->Label_0==name
+}
+
+pub(crate) closed spec fn label_plan(m:Map<String,kernels::Label>,ss:Seq<Stmt>,repeat:bool,top:int) -> bool {
+    exists |limit:int| limits_labels(ss,repeat,limit) && #[trigger] predeclared(m,ss,ss.len() as int,top,limit)
+}
+
+pub(super) proof fn planned(m:Map<String,kernels::Label>,ss:Seq<Stmt>,repeat:bool,top:int,limit:int)
+    requires limits_labels(ss,repeat,limit), predeclared(m,ss,ss.len() as int,top,limit),
+    ensures label_plan(m,ss,repeat,top),
+{
+    assert(exists |i:int| limits_labels(ss,repeat,i) && #[trigger] predeclared(m,ss,ss.len() as int,top,i));
+}
+
+pub(crate) open spec fn has_label(m:Map<String,kernels::Label>,name:Seq<char>) -> bool {
+    exists |s:String| #[trigger] m.dom().contains(s) && s@==name
+}
 
 pub(crate) closed spec fn patched_label(a:Seq<u32>,b:Seq<u32>,jumps:Seq<usize>,target:int) -> bool {
     &&& a.len()==b.len()<=usize::MAX
@@ -112,6 +160,42 @@ proof fn resolved_goto_reaches_label(a:Gen,b:Gen,jump:Stmt,label:Stmt,level:int,
     assert(c.0.take(x.l.regs.len() as int)+c.0.skip(x.l.regs.len() as int) =~= c.0);
     join(x.l,code,c,at,(c.0,c.1,c.2,target));
     assert(c.0.take(a.top).take(level) =~= c.0.take(level));
+}
+
+// A close is an external boundary. Once Closing supplies its outgoing
+// state at the recorded site, the patched JMP must take that state to
+// the marked PC without another write, whether the close had effects or not.
+proof fn transfer_after_closing(a:Seq<u32>,b:Seq<u32>,sites:Seq<usize>,site:int,at:int,l:Layout,d:Snapshot)
+    requires patched_label(a,b,sites,at), 0<=site<b.len(), 0<=at<b.len(), sites.contains(site as usize),
+        d.3==site, l.regs.len()<=d.0.len(),
+    ensures reaches(l,b,d,(d.0,d.1,d.2,at)),
+{
+    assert(tag(b[site])==56 && site+1+delta(b[site])==at);
+    assert(d.0.take(l.regs.len() as int)+d.0.skip(l.regs.len() as int) =~= d.0);
+    once(l,b,d);
+}
+
+fn mark_and_patch(label:&mut kernels::Label,code:&mut [u32],start:usize,at:usize) -> (out:Result<()>)
+    requires
+        at<old(code).len(),
+        forall |i:int| 0<=i<old(label).jumps.len() ==> start<=#[trigger] old(label).jumps@[i]<old(code).len(),
+    ensures out.is_ok() ==> ({
+        &&& final(label).level==old(label).level && final(label).pc==at && final(label).jumps@==old(label).jumps@
+        &&& forall |l:Layout,d:Snapshot| 0<=d.3<final(code).len() && l.regs.len()<=d.0.len()
+            && old(label).jumps@.contains(d.3 as usize) ==>
+                #[trigger] reaches(l,final(code)@,d,(d.0,d.1,d.2,at as int))
+    }),
+{
+    label.mark(at);
+    label.patch(code,start)?;
+    proof {
+        assert forall |l:Layout,d:Snapshot| 0<=d.3<code.len() && l.regs.len()<=d.0.len()
+            && old(label).jumps@.contains(d.3 as usize) implies
+                #[trigger] reaches(l,code@,d,(d.0,d.1,d.2,at as int)) by {
+            transfer_after_closing(old(code)@,code@,label.jumps@,d.3,at as int,l,d);
+        }
+    }
+    Ok(())
 }
 
 // At a patched site the scalar VM really transfers to the label, with

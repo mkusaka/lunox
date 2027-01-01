@@ -130,7 +130,7 @@ pub fn unary(op: &str, a: Value) -> Result<Value, String> {
     }
 }
 
-fn shift(x: i64, n: i64) -> i64 {
+pub(crate) fn shift(x: i64, n: i64) -> i64 {
     match n {
         0..=63 => x.wrapping_shl(n as u32),
         -63..=-1 => ((x as u64) >> (-n as u32)) as i64,
@@ -154,6 +154,10 @@ fn floor_pair(a: i64, b: i64) -> Option<(i64, i64)> {
     } else {
         Some((q, r))
     }
+}
+
+pub(crate) fn fold_floor_pair(a: i64, b: i64) -> (i64, i64) {
+    floor_pair(a, b).expect("constant folding checks the divisor")
 }
 
 fn div_rem(a: i64, b: i64) -> Result<(i64, i64), String> {

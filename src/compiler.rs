@@ -1,4 +1,5 @@
 //! Lua source parser. Expressions use the binding powers from Lua's lparser.c.
+use crate::chunk::Constant;
 use crate::kernels::captures::capture_route;
 pub(crate) use crate::kernels::constructor::constructor_batch;
 use crate::kernels::prototype::{binding_space, constructor_room, list_field, parser_advance};
@@ -351,55 +352,27 @@ pub(crate) enum LocalKind {
 }
 
 impl Expr {
-    // lcode.c constfolding: use the VM's integer wrapping and float rules,
-    // but leave exceptional operations, zero divisors, NaN and signed floating
-    // zero for the VM. Never evaluate a string coercion or a metamethod here.
-    pub(crate) fn numeric_constant(&self) -> Option<crate::Value> {
-        use crate::Value::{Float, Int};
-        let result = match self {
-            Self::Int(i) => return Some(Int(*i)),
-            Self::Float(n) => return Some(Float(*n)),
-            Self::Paren(inner) => return inner.numeric_constant(),
-            Self::Unary(op @ ("-" | "~"), value) => {
-                crate::ops::unary(op, value.numeric_constant()?).ok()?
+    // Only the floating-point cases need the interpreter's native backend.
+    pub(crate) fn numeric_constant(&self) -> Option<Constant> {
+        fn value(k: Constant) -> Option<crate::Value> {
+            match k {
+                Constant::Int(n) => Some(crate::Value::Int(n)),
+                Constant::Float(n) => Some(crate::Value::Float(n)),
+                _ => None,
             }
-            Self::Binary(op, left, right, _) => {
-                return Self::fold_step(op, left.numeric_constant()?, right);
+        }
+        fn number(v: crate::Value) -> Option<Constant> {
+            match v {
+                crate::Value::Int(n) => Some(Constant::Int(n)),
+                crate::Value::Float(n) => Some(Constant::Float(n)),
+                _ => None,
             }
-            Self::Chain(first, steps) => {
-                let mut value = first.numeric_constant()?;
-                for (op, right) in steps {
-                    value = Self::fold_step(op, value, right)?;
-                }
-                return Some(value);
-            }
-            _ => return None,
-        };
-        Self::fold_result(result)
-    }
-
-    fn fold_step(op: &str, lhs: crate::Value, right: &Expr) -> Option<crate::Value> {
-        use crate::Value::{Float, Int};
-        if !matches!(
-            op,
-            "+" | "-" | "*" | "/" | "//" | "%" | "^" | "&" | "|" | "~" | "<<" | ">>"
-        ) {
-            return None;
         }
-        let rhs = right.numeric_constant()?;
-        if matches!(op, "/" | "//" | "%") && matches!(rhs, Int(0) | Float(0.0)) {
-            return None;
-        }
-        Self::fold_result(crate::ops::binary(op, lhs, rhs).ok()?)
-    }
-
-    fn fold_result(result: crate::Value) -> Option<crate::Value> {
-        use crate::Value::{Float, Int};
-        match result {
-            Int(_) => Some(result),
-            Float(n) if crate::kernels::float::foldable_float(n) => Some(result),
-            _ => None,
-        }
+        crate::kernels::folding::fold_number(
+            self,
+            &|op, arg| number(crate::ops::unary(op, value(arg)?).ok()?),
+            &|op, lhs, rhs| number(crate::ops::binary(op, value(lhs)?, value(rhs)?).ok()?),
+        )
     }
 }
 
@@ -1229,9 +1202,11 @@ impl<const STREAM: bool> Parser<'_, STREAM> {
         }
         let default = self.global_attribute(Attribute::Mutable)?;
         if self.eat("*") {
-            self.bindings
-                .push(Binding::Wildcard(default == Attribute::Const));
-            return Ok(Stmt::Do(Vec::new()));
+            return Ok(crate::kernels::declarations::plain_globals(
+                &mut self.bindings,
+                Vec::new(),
+                Binding::Wildcard(default == Attribute::Const),
+            ));
         }
         let mut names = Vec::new();
         // Keep the final binding outside the prefix vector. A single
@@ -1257,7 +1232,11 @@ impl<const STREAM: bool> Parser<'_, STREAM> {
             self.parser_depth = depth;
             Stmt::Global(names, values)
         } else {
-            Stmt::Do(Vec::new())
+            return Ok(crate::kernels::declarations::plain_globals(
+                &mut self.bindings,
+                prefix,
+                last,
+            ));
         };
         self.bindings.extend(prefix);
         self.bindings.push(last);
@@ -1535,8 +1514,8 @@ impl<const STREAM: bool> Parser<'_, STREAM> {
                     Some(Expr::Bool(b)) => LocalKind::Bool(*b),
                     Some(Expr::Bytes(s)) => LocalKind::Text(s.clone()),
                     Some(expr) => match expr.numeric_constant() {
-                        Some(crate::Value::Int(i)) => LocalKind::Int(i),
-                        Some(crate::Value::Float(n)) => LocalKind::Float(n.to_bits()),
+                        Some(Constant::Int(i)) => LocalKind::Int(i),
+                        Some(Constant::Float(n)) => LocalKind::Float(n.to_bits()),
                         _ => LocalKind::ReadOnly,
                     },
                     _ => LocalKind::ReadOnly,
